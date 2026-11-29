@@ -187,7 +187,7 @@ def heal_vendor_ete4_binding(
         warnings.append(f"写入 {pth_file} 失败: {exc}")
 
     # 核验预编译扩展与当前解释器 ABI 是否匹配（例如 cp313 扩展在 3.11 下无法导入）
-    from .ete4_runtime import build_hint, missing_compiled_modules
+    from ..core.ete4_runtime import build_hint, missing_compiled_modules
 
     missing_ext = missing_compiled_modules(vendor_ete4)
     if missing_ext:

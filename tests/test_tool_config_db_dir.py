@@ -1,6 +1,10 @@
 from pathlib import Path
 
+import pytest
+
 from src.workbench.models.tool_config import ToolConfig
+
+pytestmark = pytest.mark.offline
 
 
 def _touch_files(root: Path, names: tuple[str, ...]) -> None:

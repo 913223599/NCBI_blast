@@ -432,7 +432,7 @@ class TaxonomyProvider:
 
     def _ensure_ete4_path(self):
         """确保当前解释器可用的 ete4 位于 sys.path，并给出可操作的失败提示。"""
-        from .ete4_runtime import build_hint, ensure_vendor_on_path, vendor_ete4_dir
+        from ..core.ete4_runtime import build_hint, ensure_vendor_on_path, vendor_ete4_dir
 
         project_root = Path(__file__).resolve().parents[2]
         if ensure_vendor_on_path(project_root):

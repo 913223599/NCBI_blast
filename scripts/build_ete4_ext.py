@@ -29,12 +29,19 @@ MODULES = (
 )
 
 SETUP_TEMPLATE = """\
+import sys
+
 from setuptools import Extension, setup
+
+if sys.platform == "win32":
+    EXTRA_ARGS = ["/openmp", "/EHsc"]
+else:
+    EXTRA_ARGS = ["-fopenmp"]
 
 FLAGS = dict(
     language="c++",
     define_macros=[("PY_SSIZE_T_CLEAN", None)],
-    extra_compile_args=["/openmp", "/EHsc"],
+    extra_compile_args=EXTRA_ARGS,
 )
 
 setup(
@@ -79,6 +86,7 @@ def main() -> int:
             [sys.executable, "setup.py", "build_ext", "--inplace"],
             cwd=workdir,
             text=True,
+            encoding="utf-8",
         )
         if proc.returncode != 0:
             print("[ERROR] 编译失败：请确认已安装 MSVC C++ 工具链 (Visual Studio Build Tools)。")

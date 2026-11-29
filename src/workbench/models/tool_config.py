@@ -231,7 +231,7 @@ class ToolConfig:
         # 2. Inject vendor python paths（仅在当前解释器可加载其预编译扩展时注入，
         #    避免用 ABI 不匹配的副本覆盖 site-packages 中可用的 ete4）
         try:
-            from ...utils.ete4_runtime import build_hint, ensure_vendor_on_path, vendor_ete4_dir
+            from ...core.ete4_runtime import build_hint, ensure_vendor_on_path, vendor_ete4_dir
 
             if not ensure_vendor_on_path(cls.PROJECT_ROOT):
                 logger.warning(build_hint(vendor_ete4_dir(cls.PROJECT_ROOT)))
