@@ -156,6 +156,26 @@ def test_complement_from_gbk_gpu_probe_cleanup_and_log_detection(tmp_path: Path)
         ),
         patch("src.assembly.engine.runner.CommandRunner", return_value=fake_runner),
         patch("src.assembly.env.wsl_manager.WSLManager.ensure_project_link"),
+        patch(
+            "src.assembly.env.wsl_manager.WSLManager.run_wsl_bash_b64",
+            AsyncMock(return_value=SimpleNamespace(returncode=0, stdout="", stderr="")),
+        ),
+        patch(
+            "src.assembly.env.wsl_manager.WSLManager.sync_scratch_outputs_to_windows",
+            AsyncMock(return_value=0),
+        ),
+        patch(
+            "src.assembly.env.wsl_manager.WSLManager.cleanup_wsl_scratch_dir",
+            AsyncMock(),
+        ),
+        patch(
+            "src.assembly.env.wsl_manager.WSLManager.resolve_wsl_db_dir",
+            AsyncMock(return_value=("/ncbi_blast_link/phold_db", "drvfs")),
+        ),
+        patch(
+            "src.assembly.env.wsl_manager.WSLManager.compute_wsl_thread_budget",
+            AsyncMock(return_value=4),
+        ),
         patch("src.assembly.env.wsl_manager.WSLManager.to_wsl_path", side_effect=lambda p: p),
         patch("src.workbench.models.tool_config.ToolConfig.get_db_dir", return_value=tmp_path),
     ):
