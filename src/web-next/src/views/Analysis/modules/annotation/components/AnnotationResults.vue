@@ -32,6 +32,9 @@ const {
   acrList,
   hasSafetyAudit,
   totalSafetyHits,
+  isDegraded,
+  degradationReasons,
+  actualPrimaryEngine,
   openResultsFolder,
   toggleExpand,
   copyText,
@@ -50,6 +53,7 @@ const {
         </svg>
         <span class="task-title-text">{{ task.task_name }}</span>
         <span class="wb-chip info">{{ task.sample_type }}</span>
+        <span class="wb-chip warn" v-if="isDegraded">已降级运行</span>
       </div>
 
       <div class="action-right">
@@ -80,6 +84,20 @@ const {
           </button>
         </div>
       </div>
+    </div>
+
+    <div class="degradation-alert-banner" v-if="isDegraded">
+      <div class="degrade-alert-head">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+          <line x1="12" y1="9" x2="12" y2="13" />
+          <line x1="12" y1="17" x2="12.01" y2="17" />
+        </svg>
+        <span>引擎降级提示（当前主引擎：{{ actualPrimaryEngine }}）：请检查 WSL 运行状态或外部数据库完整度后按需重跑</span>
+      </div>
+      <ul class="degrade-reason-list" v-if="degradationReasons.length > 0">
+        <li v-for="(reason, idx) in degradationReasons" :key="idx">{{ reason }}</li>
+      </ul>
     </div>
 
     <div class="wb-kpi-grid" v-if="task.summary">
@@ -377,6 +395,9 @@ const {
 .results-action-bar, .table-toolbar, .pagination-bar, .safety-header, .seq-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
 .results-action-bar { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 12px 18px; }
 .task-badge-title, .action-right, .export-dropdown-group, .filter-controls, .filter-group, .safety-title, .safety-summary-badges, .page-size-wrap, .page-nav { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.degradation-alert-banner { background: #fffbeb; border: 1px solid #f59e0b; border-radius: 10px; padding: 10px 14px; color: #92400e; display: flex; flex-direction: column; gap: 6px; }
+.degrade-alert-head { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; }
+.degrade-reason-list { margin: 0; padding-left: 22px; font-size: 12px; line-height: 1.5; color: #78350f; }
 .task-title-text { font-size: 16px; font-weight: 700; color: #1e293b; }
 .viewer-btn, .structure-btn { display: inline-flex; align-items: center; gap: 6px; color: #ffffff; border: none; padding: 7px 14px; border-radius: 6px; font-size: 13px; font-weight: 700; cursor: pointer; transition: background-color 0.2s; }
 .viewer-btn { background: #10b981; }

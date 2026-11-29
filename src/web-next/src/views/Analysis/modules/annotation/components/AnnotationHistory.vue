@@ -147,6 +147,11 @@ function getStatusText(item: AnnotationTaskItem) {
         <div v-if="item.summary && item.status === 'completed'" class="task-summary-mini">
           <span>CDS: {{ item.summary.cds_count }}</span>
           <span>GC: {{ item.summary.gc_content }}%</span>
+          <span
+            v-if="item.summary.degraded"
+            class="degraded-mini-tag"
+            title="该任务执行期间发生引擎降级，建议检查 WSL 后重跑"
+          >已降级</span>
         </div>
 
         <button type="button" 
@@ -371,9 +376,20 @@ function getStatusText(item: AnnotationTaskItem) {
   margin-top: 6px;
   display: flex;
   gap: 12px;
+  align-items: center;
   font-size: 11px;
   color: #475569;
   font-weight: 600;
+}
+
+.degraded-mini-tag {
+  background: #fef3c7;
+  color: #b45309;
+  border: 1px solid #fcd34d;
+  border-radius: 4px;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 700;
 }
 
 .delete-btn {

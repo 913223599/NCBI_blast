@@ -50,6 +50,8 @@ class AnnotationPipeline:
         self._current_max_progress = 0
         # 逐阶段诊断：记录每个引擎/数据库是"已执行 / 被跳过 / 执行异常"，避免静默降级
         self.diagnostics: List[Dict[str, Any]] = []
+        self.degradation_reasons: List[str] = []
+        self._actual_primary_engine: str = "builtin"
 
     def cancel(self) -> None:
         self._is_cancelled = True
@@ -85,7 +87,9 @@ class AnnotationPipeline:
         entry: Dict[str, Any] = {"stage": stage, "status": status, "detail": detail}
         entry.update(extra)
         self.diagnostics.append(entry)
-        icon = {"ok": "[OK]", "skipped": "[SKIP]", "no-hit": "[INFO]", "failed": "[FAIL]"}.get(status, "-")
+        icon = {"ok": "[OK]", "skipped": "[SKIP]", "no-hit": "[INFO]", "failed": "[FAIL]", "degraded": "[WARN]"}.get(
+            status, "-"
+        )
         message = f"{icon} {stage}: {detail}"
         logger.info("[流程诊断] %s", message)
         try:
@@ -137,16 +141,19 @@ class AnnotationPipeline:
         files: Dict[str, str] = {}
         actual_engine = "builtin"
         primary_success = False
+        stage1_skip_reasons: List[str] = []
 
         for engine_key, engine_label, engine_cls in self._resolve_primary_engine_plan(
             primary_engine_choice, req.sample_type
         ):
             engine = engine_cls()
             if not await engine.is_available():
+                reason_detail = engine.unavailable_reason or f"{engine_label} 引擎不可用"
+                stage1_skip_reasons.append(f"{engine_label}: {reason_detail}")
                 self._record_stage(
                     f"阶段1 主引擎 {engine_label}",
                     "skipped",
-                    engine.unavailable_reason or f"{engine_label} 引擎不可用",
+                    reason_detail,
                 )
                 continue
             try:
@@ -163,9 +170,17 @@ class AnnotationPipeline:
                 break
             except Exception as exc:
                 logger.warning("%s 运行异常，准备自动降级: %s", engine_label, exc)
+                stage1_skip_reasons.append(f"{engine_label}: 运行异常 ({exc})")
                 self._record_stage(f"阶段1 主引擎 {engine_label}", "failed", f"运行异常，已降级: {exc}")
 
         if not primary_success or not features:
+            if primary_engine_choice != "builtin":
+                degrade_reason = (
+                    "主注释引擎未执行（已自动降级为内置 Builtin 引擎）："
+                    f"{'；'.join(stage1_skip_reasons) or '候选外部引擎未产出有效特征'}"
+                )
+                self.degradation_reasons.append(degrade_reason)
+                self._record_stage("阶段1 降级告警", "degraded", degrade_reason)
             builtin_eng = BuiltinEngine()
             features, files = await builtin_eng.run(
                 input_fasta=input_fasta,
@@ -177,6 +192,7 @@ class AnnotationPipeline:
             )
             actual_engine = "builtin"
 
+        self._actual_primary_engine = actual_engine
         return features, files, actual_engine
 
     @staticmethod
@@ -189,7 +205,7 @@ class AnnotationPipeline:
             if not info.get("ready"):
                 summary_bits.append(f"{label} 未就绪({info.get('path')})")
             elif info.get("added") or info.get("assigned"):
-                summary_bits.append(f"{label} +{info.get('added') or info.get('assigned')}")
+                summary_bits.append(f"{label} 命中{info.get('assigned') or info.get('added')}")
             elif info.get("hits"):
                 summary_bits.append(f"{label} 命中{info.get('hits')}")
             else:
@@ -239,7 +255,7 @@ class AnnotationPipeline:
                 self._record_stage(
                     "阶段2 同源打捞",
                     "ok",
-                    f"成功为 {updated_cnt} 个基因赋予真实功能（{db_summary}）",
+                    f"新增补全 {updated_cnt} 个未注释基因功能（同源库命中明细：{db_summary}）",
                     databases=db_diag,
                 )
             else:
@@ -349,7 +365,10 @@ class AnnotationPipeline:
 
         phold_eng = PholdEngine()
         if not await phold_eng.is_available():
-            self._record_stage("阶段4 Phold 3D", "skipped", phold_eng.unavailable_reason or "Phold 引擎不可用")
+            phold_reason = phold_eng.unavailable_reason or "Phold 引擎不可用"
+            if any(kw in phold_reason for kw in ("WSL", "LxssManager", "超时", "异常", "挂起")):
+                self.degradation_reasons.append(f"Phold 3D 增强未执行：{phold_reason}")
+            self._record_stage("阶段4 Phold 3D", "skipped", phold_reason)
             return features, files
 
         stage4_progress = self._make_stage_progress(74, 88, "【阶段 4/5: 3D构象感知】")
@@ -373,6 +392,7 @@ class AnnotationPipeline:
             )
         except Exception as exc:
             logger.warning("Phold 3D 空间结构增强阶段异常: %s", exc)
+            self.degradation_reasons.append(f"Phold 3D 增强执行异常：{exc}")
             self._record_stage("阶段4 Phold 3D", "failed", f"执行异常: {exc}")
         return features, files
 
@@ -445,6 +465,10 @@ class AnnotationPipeline:
             records_len_dict=records_len_dict, full_seq=full_seq, features=features
         )
         summary_dict = comprehensive_summary.model_dump()
+        is_degraded = bool(self.degradation_reasons)
+        summary_dict["actual_primary_engine"] = self._actual_primary_engine
+        summary_dict["degraded"] = is_degraded
+        summary_dict["degradation_reasons"] = list(self.degradation_reasons)
         summary_dict["pipeline_diagnostics"] = self.diagnostics
         summary_file = self.work_dir / "summary.json"
         with open(summary_file, "w", encoding="utf-8") as f:
@@ -456,10 +480,11 @@ class AnnotationPipeline:
             json.dump([feat.model_dump() for feat in features], f, ensure_ascii=False)
         files["features_json"] = str(features_file.resolve())
 
+        degraded_suffix = " [已降级运行，请检查 WSL/引擎状态]" if is_degraded else ""
         self._broadcast_progress(
             100,
             f"注释全部完成 (总特征数: {len(features)}, 已知功能: {comprehensive_summary.annotated_count}, "
-            f"未知: {comprehensive_summary.hypothetical_count})",
+            f"未知: {comprehensive_summary.hypothetical_count}){degraded_suffix}",
         )
         annotation_db.mark_completed(
             task_id=self.task_id,

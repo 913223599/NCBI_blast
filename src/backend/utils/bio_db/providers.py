@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, ClassVar, Dict, List, Optional, Tuple
 
+from ....core.bio_db_markers import PHAROKKA_DB_MARKERS, PHOLD_DB_MARKERS, find_missing_markers
 from ....core.http_guard import validate_http_url
 from ....utils.archive_guard import TarReadMode, safe_extract_tar
 from ....workbench.models.tool_config import ToolConfig
@@ -45,13 +46,17 @@ class BioDatabase:
 
     _DIR_INFO_TTL = 120.0
     _dir_info_cache: ClassVar[Dict[str, Tuple[float, str, float]]] = {}
+    required_marker_files: ClassVar[Tuple[str, ...]] = ()
 
     def __init__(self, db_id: str, config: Dict[str, Any]):
         self.db_id = db_id
         self.config = config
         self.name = str(config.get("name", db_id))
         self.last_error: Optional[str] = None
-        self.base_dir = ToolConfig.get_db_dir(str(config.get("local_folder", db_id)))
+        self.base_dir = ToolConfig.get_db_dir(
+            str(config.get("local_folder", db_id)),
+            required_files=self.required_marker_files or None,
+        )
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
     @classmethod
@@ -417,9 +422,16 @@ class _WslScriptDatabase(BioDatabase):
     wsl_requirement_hint: ClassVar[str] = "需要 WSL 才能运行与部署"
 
     def get_status(self) -> Dict[str, Any]:
-        is_installed = self.base_dir.exists() and any(self.base_dir.iterdir())
+        missing: List[str] = []
+        if self.required_marker_files:
+            missing = find_missing_markers(self.base_dir, self.required_marker_files) if self.base_dir.exists() else list(self.required_marker_files)
+            is_installed = self.base_dir.exists() and not missing
+        else:
+            is_installed = self.base_dir.exists() and any(self.base_dir.iterdir())
         status = super().get_status()
         status.update({"installed": is_installed, "path": str(self.base_dir) if is_installed else None})
+        if not is_installed and missing:
+            status["missing_markers"] = missing[:6]
         return status
 
     async def update_database(
@@ -465,11 +477,13 @@ class _WslScriptDatabase(BioDatabase):
 class PharokkaDatabase(_WslScriptDatabase):
     script_filename: ClassVar[str] = "setup_pharokka.sh"
     wsl_requirement_hint: ClassVar[str] = "需要 WSL 才能运行与部署"
+    required_marker_files: ClassVar[Tuple[str, ...]] = PHAROKKA_DB_MARKERS
 
 
 class PholdDatabase(_WslScriptDatabase):
     script_filename: ClassVar[str] = "setup_phold.sh"
     wsl_requirement_hint: ClassVar[str] = "需要 WSL + GPU 环境才能运行与部署"
+    required_marker_files: ClassVar[Tuple[str, ...]] = PHOLD_DB_MARKERS
 
 
 class FastaProtDatabase(BioDatabase):

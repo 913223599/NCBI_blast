@@ -146,6 +146,10 @@ export function useAnnotationResults(
 
   const totalSafetyHits = computed(() => amrList.value.length + vfList.value.length + acrList.value.length)
 
+  const isDegraded = computed(() => Boolean(props.task.summary?.degraded))
+  const degradationReasons = computed(() => props.task.summary?.degradation_reasons || [])
+  const actualPrimaryEngine = computed(() => props.task.summary?.actual_primary_engine || props.task.engine)
+
   return {
     searchQuery,
     selectedTypeFilter,
@@ -166,6 +170,9 @@ export function useAnnotationResults(
     acrList,
     hasSafetyAudit,
     totalSafetyHits,
+    isDegraded,
+    degradationReasons,
+    actualPrimaryEngine,
     openResultsFolder,
     toggleExpand,
     copyText,

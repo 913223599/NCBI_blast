@@ -7,6 +7,7 @@ import asyncio
 import gc
 import json
 import logging
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -16,6 +17,7 @@ from Bio import SeqIO
 from .base import BaseAnnotationEngine
 from ..fuser import AnnotationFuser
 from ..types import AnnotationRunRequest, FeatureItem
+from ....core.bio_db_markers import PHOLD_DB_MARKERS, find_missing_markers
 
 logger = logging.getLogger("analysis.annotation.engines.phold")
 
@@ -82,8 +84,9 @@ class PholdEngine(BaseAnnotationEngine):
         """探测 WSL root 上下文中 phold 实际解释器的 GPU 与 CUDA kernel 可用性。"""
         from ....assembly.env.wsl_manager import WSLManager
 
-        if not WSLManager.is_available():
-            return {"ok": False, "error": "WSL unavailable"}
+        ready, wsl_reason = await WSLManager.ensure_ready(retries=1, timeout=8.0)
+        if not ready:
+            return {"ok": False, "error": wsl_reason}
 
         distro = WSLManager.get_best_distro()
         py_one_liner = (
@@ -155,19 +158,28 @@ class PholdEngine(BaseAnnotationEngine):
         from ....assembly.env.wsl_manager import WSLManager
         from ....workbench.models.tool_config import ToolConfig
 
-        db_dir = ToolConfig.get_db_dir("phold_db")
+        db_dir = ToolConfig.get_db_dir("phold_db", required_files=PHOLD_DB_MARKERS)
         if not (db_dir.exists() and any(db_dir.iterdir())):
             self.unavailable_reason = f"Phold 数据库未就绪: {db_dir}"
             logger.warning(self.unavailable_reason)
             return False
 
-        if not WSLManager.is_available():
-            self.unavailable_reason = "未检测到可用的 WSL 发行版，无法调用 phold（数据库文件已存在）"
+        missing = find_missing_markers(db_dir, PHOLD_DB_MARKERS)
+        if missing:
+            self.unavailable_reason = (
+                f"Phold 数据库不完整（{db_dir} 缺少 {', '.join(missing[:4])} 等 {len(missing)} 项）"
+            )
+            logger.warning(self.unavailable_reason)
+            return False
+
+        ready, wsl_reason = await WSLManager.ensure_ready(retries=2, timeout=8.0)
+        if not ready:
+            self.unavailable_reason = f"{wsl_reason}，无法调用 phold（数据库文件已存在）"
             logger.warning(self.unavailable_reason)
             return False
 
         runner = CommandRunner(step_name="PholdCheck", logger=logger, is_wsl=True)
-        available = (await runner.run_command(["which", "phold"], silence_errors=True)) == 0
+        available = (await runner.run_command(["which", "phold"], silence_errors=True, timeout=15.0)) == 0
         if not available:
             self.unavailable_reason = "WSL 中未安装 phold，请先运行 scripts/setup_phold.sh"
             logger.warning(self.unavailable_reason)
@@ -242,16 +254,45 @@ class PholdEngine(BaseAnnotationEngine):
             on_progress(72, probe_msg, probe_msg)
 
         # 建立项目根目录的无空格软链接（不再硬编码特定盘符，兼容项目迁移）
-        WSLManager.ensure_project_link()
+        await asyncio.to_thread(WSLManager.ensure_project_link)
+        wsl_threads = await WSLManager.compute_wsl_thread_budget(threads, reserve_vcpus=1)
 
-        # 将路径转换为 WSL 路径，并直接使用磁盘上真实的 Phold 数据库目录
+        # 优先使用已校验指纹的 WSL ext4 数据库缓存，未配置或不一致时自动回退 drvfs
+        db_dir = ToolConfig.get_db_dir("phold_db", required_files=PHOLD_DB_MARKERS)
+        wsl_db, db_mode = await WSLManager.resolve_wsl_db_dir(
+            "phold_db", db_dir, required_files=PHOLD_DB_MARKERS
+        )
         wsl_gbk = WSLManager.to_wsl_path(str(input_gbk))
-        wsl_out = WSLManager.to_wsl_path(str(out_dir))
-        wsl_db = WSLManager.to_wsl_path(str(ToolConfig.get_db_dir("phold_db")))
+
+        scratch_root = WSLManager.build_wsl_scratch_dir("phold", input_gbk.stem)
+        scratch_in = f"{scratch_root}/input.gbk"
+        scratch_out = f"{scratch_root}/out"
+
+        prep_res = await WSLManager.run_wsl_bash_b64(
+            f"set -e\nmkdir -p {shlex.quote(scratch_root)}\ncp -f {shlex.quote(wsl_gbk)} {shlex.quote(scratch_in)}\n",
+            timeout=60.0,
+        )
+        if prep_res.returncode != 0:
+            await WSLManager.cleanup_wsl_scratch_dir(scratch_root)
+            err = (prep_res.stderr or prep_res.stdout or "").strip()
+            raise RuntimeError(f"初始化 Phold WSL 沙盒工作区失败: {err}")
+
+        logger.info(
+            "Phold 调度参数: db=%s (mode=%s), threads=%d (requested=%d), scratch=%s",
+            wsl_db,
+            db_mode,
+            wsl_threads,
+            threads,
+            scratch_out,
+        )
 
         cmd = [
             "bash", "-c",
-            f"export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 && phold run -i \"{wsl_gbk}\" -o \"{wsl_out}\" -d \"{wsl_db}\" -t {threads} -f"
+            (
+                "export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 && "
+                f"phold run -i {shlex.quote(scratch_in)} -o {shlex.quote(scratch_out)} "
+                f"-d {shlex.quote(wsl_db)} -t {wsl_threads} -f"
+            ),
         ]
 
         current_phold_pct = 5
@@ -277,7 +318,8 @@ class PholdEngine(BaseAnnotationEngine):
                 current_phold_pct = max(current_phold_pct, 25)
                 on_progress(current_phold_pct, "Phold AI [1/4]: 正在构建蛋白质空间特征数据库 (Foldseek)...", clean_l)
             elif "easy-search" in clean_l or "structure match" in clean_l or "searching" in lower_l:
-                current_phold_pct = max(current_phold_pct, 50)
+                current_pct_next = max(current_phold_pct, 50)
+                current_phold_pct = current_pct_next
                 on_progress(current_phold_pct, "Phold AI [2/4]: 正在执行 Foldseek 三维构象空间比对...", clean_l)
             elif "predict" in clean_l or "ESM" in clean_l or "prostt5" in clean_l or "embedding" in lower_l:
                 current_phold_pct = max(current_phold_pct, 75)
@@ -288,10 +330,17 @@ class PholdEngine(BaseAnnotationEngine):
             else:
                 on_progress(current_phold_pct, f"Phold AI 正在运行: {clean_l[:55]}...", clean_l)
 
-        ret = await runner.run_command(cmd, cwd=work_dir, on_output=on_phold_output)
-        
-        # 强制显存垃圾清理
-        self._cleanup_gpu_memory()
+        try:
+            ret = await runner.run_command(cmd, cwd=work_dir, on_output=on_phold_output)
+            await WSLManager.sync_scratch_outputs_to_windows(
+                scratch_out,
+                out_dir,
+                ("phold.gbk", "*.gbk", "*.gff", "*.tsv", "*.json", "*.log"),
+            )
+        finally:
+            await WSLManager.cleanup_wsl_scratch_dir(scratch_root)
+            # 强制显存垃圾清理
+            self._cleanup_gpu_memory()
 
         phold_gbk = out_dir / "phold.gbk"
         if ret != 0 or not phold_gbk.exists() or phold_gbk.stat().st_size == 0:

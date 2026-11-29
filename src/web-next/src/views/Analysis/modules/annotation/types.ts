@@ -81,6 +81,10 @@ export interface AnnotationSummary {
   avg_gene_length: number;
   engine_contributions?: Record<string, number>;
   category_distribution?: Record<string, number>;
+  actual_primary_engine?: string;
+  degraded?: boolean;
+  degradation_reasons?: string[];
+  pipeline_diagnostics?: Array<{ stage: string; status: string; detail: string }>;
 }
 
 export interface SafetyHitItem {

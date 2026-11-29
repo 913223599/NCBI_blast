@@ -3,7 +3,9 @@
 Pharokka 噬菌体专用全特征注释引擎 (PharokkaEngine)
 结合 PHROGs 噬菌体特异性模型、tRNA-scan、MinCED CRISPR 探测与末端基因识别
 """
+import asyncio
 import logging
+import shlex
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Callable
 from Bio import SeqIO
@@ -11,42 +13,9 @@ from Bio import SeqIO
 from .base import BaseAnnotationEngine
 from ..types import FeatureItem, AnnotationRunRequest
 from ..builtin_annotator import BuiltinAnnotator
+from ....core.bio_db_markers import PHAROKKA_DB_MARKERS, find_missing_markers
 
 logger = logging.getLogger("analysis.annotation.engines.pharokka")
-
-# pharokka_runner.databases.check_db_installation 会逐一校验这些文件，
-# 缺任意一个都会直接判为数据库未安装并以非零码退出。
-PHAROKKA_DB_MARKERS = (
-    "VERSION_1_8_0",
-    "phrogs_profile_db",
-    "phrogs_profile_db.dbtype",
-    "phrogs_profile_db.index",
-    "phrogs_profile_db.lookup",
-    "phrogs_profile_db.source",
-    "phrogs_profile_db_h",
-    "phrogs_profile_db_h.dbtype",
-    "phrogs_profile_db_h.index",
-    "vfdb",
-    "vfdb.dbtype",
-    "vfdb.index",
-    "vfdb.lookup",
-    "vfdb.source",
-    "vfdb_h",
-    "vfdb_h.dbtype",
-    "vfdb_h.index",
-    "VFDBclusterRes_cluster.tsv",
-    "VFDBclusterRes_rep_seq.fasta",
-    "CARD",
-    "CARD.dbtype",
-    "CARD.index",
-    "CARD.lookup",
-    "CARD.source",
-    "CARD_h",
-    "CARD_h.dbtype",
-    "CARD_h.index",
-    "all_phrogs.h3m",
-    "phrog_annot_v4.tsv",
-)
 
 
 class PharokkaEngine(BaseAnnotationEngine):
@@ -67,7 +36,7 @@ class PharokkaEngine(BaseAnnotationEngine):
             logger.warning(self.unavailable_reason)
             return False
 
-        missing = [name for name in PHAROKKA_DB_MARKERS if not (db_dir / name).exists()]
+        missing = find_missing_markers(db_dir, PHAROKKA_DB_MARKERS)
         if missing:
             self.unavailable_reason = (
                 f"Pharokka 数据库不完整（{db_dir} 缺少 {', '.join(missing[:4])} 等 {len(missing)} 项），"
@@ -76,13 +45,14 @@ class PharokkaEngine(BaseAnnotationEngine):
             logger.warning(self.unavailable_reason)
             return False
 
-        if not WSLManager.is_available():
-            self.unavailable_reason = "未检测到可用的 WSL 发行版，无法调用 pharokka.py（数据库文件已存在）"
+        ready, wsl_reason = await WSLManager.ensure_ready(retries=2, timeout=8.0)
+        if not ready:
+            self.unavailable_reason = f"{wsl_reason}，无法调用 pharokka.py（数据库文件已存在）"
             logger.warning(self.unavailable_reason)
             return False
 
         runner = CommandRunner(step_name="PharokkaCheck", logger=logger, is_wsl=True)
-        available = (await runner.run_command(["which", "pharokka.py"], silence_errors=True)) == 0
+        available = (await runner.run_command(["which", "pharokka.py"], silence_errors=True, timeout=15.0)) == 0
         if not available:
             self.unavailable_reason = "WSL 中未安装 pharokka.py，请先运行 scripts/setup_pharokka.sh"
             logger.warning(self.unavailable_reason)
@@ -105,19 +75,45 @@ class PharokkaEngine(BaseAnnotationEngine):
         out_dir = work_dir / "pharokka_out"
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        # 直接使用磁盘上真实的 Pharokka 数据库目录，不再依赖 /opt/pharokka_db 软链；
-        # required_files 保证在 database/ 与 database/database/ 之间选中"完整"的那份
+        await asyncio.to_thread(WSLManager.ensure_project_link)
+        wsl_threads = await WSLManager.compute_wsl_thread_budget(threads, reserve_vcpus=1)
+
+        # 优先使用已校验指纹的 WSL ext4 数据库缓存，未配置或不一致时自动回退 drvfs
         db_dir = ToolConfig.get_db_dir("pharokka_db", required_files=PHAROKKA_DB_MARKERS)
-        wsl_db = WSLManager.to_wsl_path(str(db_dir))
-        wsl_out = WSLManager.to_wsl_path(str(out_dir))
+        wsl_db, db_mode = await WSLManager.resolve_wsl_db_dir(
+            "pharokka_db", db_dir, required_files=PHAROKKA_DB_MARKERS
+        )
         wsl_fasta = WSLManager.to_wsl_path(str(input_fasta))
+
+        # 使用 WSL /tmp 沙盒作为 Pharokka -o 运行目录，消除 MMseqs2/PyHMMER 对 9p/drvfs 的高频随机写压力
+        scratch_root = WSLManager.build_wsl_scratch_dir("pharokka", prefix)
+        scratch_in = f"{scratch_root}/input.fasta"
+        scratch_out = f"{scratch_root}/out"
+
+        prep_res = await WSLManager.run_wsl_bash_b64(
+            f"set -e\nmkdir -p {shlex.quote(scratch_root)}\ncp -f {shlex.quote(wsl_fasta)} {shlex.quote(scratch_in)}\n",
+            timeout=60.0,
+        )
+        if prep_res.returncode != 0:
+            await WSLManager.cleanup_wsl_scratch_dir(scratch_root)
+            err = (prep_res.stderr or prep_res.stdout or "").strip()
+            raise RuntimeError(f"初始化 Pharokka WSL 沙盒工作区失败: {err}")
+
+        logger.info(
+            "Pharokka 调度参数: db=%s (mode=%s), threads=%d (requested=%d), scratch=%s",
+            wsl_db,
+            db_mode,
+            wsl_threads,
+            threads,
+            scratch_out,
+        )
 
         cmd = [
             "pharokka.py",
-            "-i", wsl_fasta,
-            "-o", wsl_out,
+            "-i", scratch_in,
+            "-o", scratch_out,
             "-d", wsl_db,
-            "-t", str(threads),
+            "-t", str(wsl_threads),
             "-p", prefix,
             "-f"
         ]
@@ -160,9 +156,26 @@ class PharokkaEngine(BaseAnnotationEngine):
             elif "Running" in clean_l or "INFO" in clean_l:
                 on_progress(current_pct, f"Pharokka 正在运行: {clean_l[:55]}...", clean_l)
 
-        ret = await runner.run_command(cmd, cwd=work_dir, on_output=on_pharokka_line)
-        if ret != 0:
-            logger.warning(f"Pharokka 基础运行异常: {ret}，尝试降级参数...")
+        try:
+            ret = await runner.run_command(cmd, cwd=work_dir, on_output=on_pharokka_line)
+            if ret != 0:
+                logger.warning(f"Pharokka 基础运行异常: {ret}，尝试检索已生成产物...")
+            await WSLManager.sync_scratch_outputs_to_windows(
+                scratch_out,
+                out_dir,
+                (
+                    "*.gbk",
+                    "*.gff",
+                    "*.faa",
+                    "*.ffn",
+                    "*_cds_functions.tsv",
+                    "*_top_hits_mmseqs2.tsv",
+                    "*_length_gc_cds_density.tsv",
+                    "pharokka.log",
+                ),
+            )
+        finally:
+            await WSLManager.cleanup_wsl_scratch_dir(scratch_root)
 
         gbk_file = out_dir / f"{prefix}.gbk"
         if not gbk_file.exists():

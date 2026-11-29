@@ -180,10 +180,13 @@ def run_git_cmd(args: List[str], cwd: Optional[Path] = None, timeout: int = 30) 
         env=env,
     )
 
+_GIT_QUICK_CMD_TIMEOUT = 15
+
+
 def _resolve_git_dir(project_root: Path) -> Optional[Path]:
     """解析当前仓库的 .git 目录路径（兼容相对路径返回）。"""
     try:
-        res = run_git_cmd(["rev-parse", "--git-dir"], cwd=project_root, timeout=5)
+        res = run_git_cmd(["rev-parse", "--git-dir"], cwd=project_root, timeout=_GIT_QUICK_CMD_TIMEOUT)
         if res.returncode != 0 or not res.stdout.strip():
             return None
         raw = Path(res.stdout.strip())
@@ -220,7 +223,7 @@ def _get_unmerged_files(project_root: Path) -> List[str]:
 def _get_stash_top_ref(project_root: Path) -> str:
     """返回 refs/stash 顶部提交哈希；若无 stash 返回空字符串。"""
     try:
-        res = run_git_cmd(["rev-parse", "-q", "--verify", "refs/stash"], cwd=project_root, timeout=5)
+        res = run_git_cmd(["rev-parse", "-q", "--verify", "refs/stash"], cwd=project_root, timeout=_GIT_QUICK_CMD_TIMEOUT)
         return res.stdout.strip() if res.returncode == 0 else ""
     except Exception:
         return ""
@@ -326,7 +329,7 @@ def get_git_info(project_root: Optional[Path] = None) -> Dict[str, Any]:
 
     try:
         # 1. 验证是否为 git 仓库
-        check_repo = run_git_cmd(["rev-parse", "--is-inside-work-tree"], cwd=project_root, timeout=5)
+        check_repo = run_git_cmd(["rev-parse", "--is-inside-work-tree"], cwd=project_root, timeout=_GIT_QUICK_CMD_TIMEOUT)
         if check_repo.returncode != 0 or check_repo.stdout.strip() != "true":
             result["error"] = "当前项目目录不是有效的 Git 仓库"
             return result
@@ -334,33 +337,37 @@ def get_git_info(project_root: Optional[Path] = None) -> Dict[str, Any]:
         result["is_git_repo"] = True
 
         # 2. 当前分支
-        branch_res = run_git_cmd(["branch", "--show-current"], cwd=project_root, timeout=5)
+        branch_res = run_git_cmd(["branch", "--show-current"], cwd=project_root, timeout=_GIT_QUICK_CMD_TIMEOUT)
         if branch_res.returncode == 0 and branch_res.stdout.strip():
             result["branch"] = branch_res.stdout.strip()
 
         # 3. Commit 短哈希与完整哈希
-        hash_res = run_git_cmd(["rev-parse", "--short", "HEAD"], cwd=project_root, timeout=5)
+        hash_res = run_git_cmd(["rev-parse", "--short", "HEAD"], cwd=project_root, timeout=_GIT_QUICK_CMD_TIMEOUT)
         if hash_res.returncode == 0:
             result["commit_hash"] = hash_res.stdout.strip()
 
-        full_hash_res = run_git_cmd(["rev-parse", "HEAD"], cwd=project_root, timeout=5)
+        full_hash_res = run_git_cmd(["rev-parse", "HEAD"], cwd=project_root, timeout=_GIT_QUICK_CMD_TIMEOUT)
         if full_hash_res.returncode == 0:
             result["commit_full"] = full_hash_res.stdout.strip()
 
         # 4. 最近一次提交说明与时间
-        log_res = run_git_cmd(["log", "-1", "--pretty=format:%s%x09%cd", "--date=iso"], cwd=project_root, timeout=5)
+        log_res = run_git_cmd(
+            ["log", "-1", "--pretty=format:%s%x09%cd", "--date=iso"],
+            cwd=project_root,
+            timeout=_GIT_QUICK_CMD_TIMEOUT,
+        )
         if log_res.returncode == 0 and log_res.stdout.strip():
             parts = log_res.stdout.strip().split("\t")
             result["commit_message"] = parts[0] if len(parts) > 0 else ""
             result["commit_date"] = parts[1] if len(parts) > 1 else ""
 
         # 5. Remote URL
-        remote_res = run_git_cmd(["remote", "get-url", "origin"], cwd=project_root, timeout=5)
+        remote_res = run_git_cmd(["remote", "get-url", "origin"], cwd=project_root, timeout=_GIT_QUICK_CMD_TIMEOUT)
         if remote_res.returncode == 0:
             result["remote_url"] = remote_res.stdout.strip()
 
         # 6. 未提交更改与冲突检测
-        status_res = run_git_cmd(["status", "--porcelain"], cwd=project_root, timeout=5)
+        status_res = run_git_cmd(["status", "--porcelain"], cwd=project_root, timeout=_GIT_QUICK_CMD_TIMEOUT)
         if status_res.returncode == 0:
             result["has_uncommitted_changes"] = bool(status_res.stdout.strip())
 
@@ -462,7 +469,11 @@ def check_remote_update(project_root: Optional[Path] = None, timeout: int = 35) 
                     })
 
         # 获取远程最新 Commit Hash
-        remote_hash_res = run_git_cmd(["rev-parse", "--short", f"origin/{branch}"], cwd=project_root, timeout=5)
+        remote_hash_res = run_git_cmd(
+            ["rev-parse", "--short", f"origin/{branch}"],
+            cwd=project_root,
+            timeout=_GIT_QUICK_CMD_TIMEOUT,
+        )
         remote_head = remote_hash_res.stdout.strip() if remote_hash_res.returncode == 0 else ""
 
         return {

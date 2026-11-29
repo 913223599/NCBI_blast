@@ -25,13 +25,14 @@ class ProkkaEngine(BaseAnnotationEngine):
         from ....assembly.engine.runner import CommandRunner
         from ....assembly.env.wsl_manager import WSLManager
 
-        if not WSLManager.is_available():
-            self.unavailable_reason = "未检测到可用的 WSL 发行版，无法调用 prokka"
+        ready, wsl_reason = await WSLManager.ensure_ready(retries=2, timeout=8.0)
+        if not ready:
+            self.unavailable_reason = f"{wsl_reason}，无法调用 prokka"
             logger.warning(self.unavailable_reason)
             return False
 
         runner = CommandRunner(step_name="ProkkaCheck", logger=logger, is_wsl=True)
-        available = (await runner.run_command(["which", "prokka"], silence_errors=True)) == 0
+        available = (await runner.run_command(["which", "prokka"], silence_errors=True, timeout=15.0)) == 0
         if not available:
             self.unavailable_reason = "WSL 中未安装 prokka，请先运行 scripts/setup_assembly_env.sh"
             logger.warning(self.unavailable_reason)
@@ -50,6 +51,7 @@ class ProkkaEngine(BaseAnnotationEngine):
         from ....assembly.engine.runner import CommandRunner
 
         runner = CommandRunner(step_name="Prokka", logger=logger, is_wsl=True)
+        wsl_threads = await WSLManager.compute_wsl_thread_budget(threads, reserve_vcpus=1)
         out_dir = work_dir / "prokka_out"
         out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -60,7 +62,7 @@ class ProkkaEngine(BaseAnnotationEngine):
             "prokka",
             "--outdir", wsl_out,
             "--prefix", prefix,
-            "--cpus", str(threads),
+            "--cpus", str(wsl_threads),
             "--mincontiglen", "0",
             "--force"
         ]

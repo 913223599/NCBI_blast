@@ -210,6 +210,7 @@ src/test_shm.py
 !/scripts/build_cdd_rps_index.py
 !/scripts/build_ete4_ext.py
 !/scripts/build_downloaded_dbs.py
+!/scripts/sync_db_to_wsl_ext4.py
 !/scripts/process_user_downloads.py
 !/scripts/verify_and_install_deps.py
 !/scripts/verify_consensus_algorithm.py

@@ -2,7 +2,7 @@
 """
 功能注释数据模型定义
 """
-from typing import List, Dict, Optional
+from typing import Any, List, Dict, Optional
 from pydantic import BaseModel, Field
 
 
@@ -97,6 +97,10 @@ class AnnotationSummary(BaseModel):
     avg_gene_length: float = 0.0
     engine_contributions: Dict[str, int] = Field(default_factory=dict)
     category_distribution: Dict[str, int] = Field(default_factory=dict)
+    actual_primary_engine: Optional[str] = None
+    degraded: bool = False
+    degradation_reasons: List[str] = Field(default_factory=list)
+    pipeline_diagnostics: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class SafetyHitItem(BaseModel):
