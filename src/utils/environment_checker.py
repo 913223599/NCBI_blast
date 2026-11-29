@@ -6,9 +6,61 @@
 import os
 import platform
 import sys
+from pathlib import Path
 from typing import List, Optional, Tuple
 import logging
 logger = logging.getLogger(__name__)
+
+
+def check_wslg_gui_compat(
+    platform_name: Optional[str] = None,
+    windows_build: Optional[int] = None,
+    program_files: Optional[str] = None,
+    user_profile: Optional[str] = None,
+) -> Optional[str]:
+    """检测 Windows 10 上 WSLg 未关闭的情况，返回可打印的告警文案。
+
+    WSL 3.x 自带 WSLg（Linux GUI），其远程桌面客户端在 Windows 10 上会因
+    ActiveX（rdclientax.dll）加载失败而弹出「远程桌面 / RemoteApp」错误。
+    在 .wslconfig 的 [wsl2] 段设置 guiApplications=false 即可关闭；Windows 11 不受影响。
+    """
+    effective_platform = platform_name if platform_name is not None else os.name
+    if effective_platform != "nt":
+        return None
+
+    build = windows_build
+    if build is None:
+        if os.name != "nt":
+            return None
+        build = sys.getwindowsversion().build
+    if build >= 22000:
+        return None
+
+    program_files_dir = Path(program_files or os.environ.get("ProgramFiles") or r"C:\Program Files")
+    if not (program_files_dir / "WSL" / "wslg.exe").is_file():
+        return None
+
+    home_dir = Path(user_profile or os.environ.get("USERPROFILE") or str(Path.home()))
+    config_path = home_dir / ".wslconfig"
+    gui_disabled = False
+    if config_path.is_file():
+        try:
+            raw = config_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            raw = ""
+        normalized = raw.replace(" ", "").replace("\t", "").lower()
+        gui_disabled = "guiapplications=false" in normalized
+
+    if gui_disabled:
+        return None
+
+    return (
+        "检测到 Windows 10 已安装带 WSLg 的 WSL，但 "
+        f"{config_path} 未设置 guiApplications=false："
+        "WSL 启动时会尝试拉起远程桌面客户端并弹出「远程桌面 / RemoteApp」错误。"
+        "Windows 10 不支持 WSLg，请在 .wslconfig 的 [wsl2] 段加入 guiApplications=false "
+        "后执行 wsl --shutdown。"
+    )
 
 
 class EnvironmentChecker:
@@ -200,6 +252,17 @@ class EnvironmentChecker:
             self.warnings.append(f"外部生信工具检查异常: {exc}")
             return True
 
+    def check_wsl_gui_compat(self) -> bool:
+        """检查 Windows 10 上 WSLg 是否已关闭（避免启动时弹出远程桌面错误）"""
+        try:
+            warning = check_wslg_gui_compat()
+        except Exception as exc:
+            self.warnings.append(f"WSL GUI 兼容性检查异常: {exc}")
+            return True
+        if warning:
+            self.warnings.append(warning)
+        return True
+
     def check_all(self) -> Tuple[bool, List[str], List[str]]:
         """执行所有检查"""
         self.errors = []
@@ -215,6 +278,7 @@ class EnvironmentChecker:
             self.check_electron_shell(),
             self.check_headless_browser(),
             self.check_bio_tools(),
+            self.check_wsl_gui_compat(),
         ]
         
         overall_success = all(results) and len(self.errors) == 0

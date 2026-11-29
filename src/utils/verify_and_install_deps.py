@@ -386,12 +386,16 @@ def main():
     detect_blast_installation(project_root)
     try:
         from src.utils.bio_tools_healer import inspect_wsl_and_gpu_capabilities
+        from src.utils.environment_checker import check_wslg_gui_compat
 
         cap = inspect_wsl_and_gpu_capabilities()
         if cap.get("wsl_available"):
             ready_cnt = sum(1 for v in cap.get("wsl_tools", {}).values() if v)
             total_cnt = len(cap.get("wsl_tools", {}))
             print(f"[信息] WSL 环境就绪 ({', '.join(cap.get('wsl_distros', []))}, 生信工具 {ready_cnt}/{total_cnt} 可用)。")
+            wslg_warning = check_wslg_gui_compat()
+            if wslg_warning:
+                print(f"[警告] {wslg_warning}")
         else:
             print("[提示] 未检测到可用的 WSL 发行版（Pharokka/Phold/WSL 组装功能将使用内置降级模式）。")
         if cap.get("cuda_available"):

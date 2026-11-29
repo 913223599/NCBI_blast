@@ -287,3 +287,66 @@ def test_annotation_pipeline_records_explicit_degradation_and_hit_wording(tmp_pa
 
 def test_git_updater_quick_cmd_timeout_increased() -> None:
     assert git_updater._GIT_QUICK_CMD_TIMEOUT >= 15
+
+
+def test_wslg_gui_compat_warns_only_on_windows10_without_disable(tmp_path: Path) -> None:
+    from src.utils.environment_checker import check_wslg_gui_compat
+
+    program_files = tmp_path / "Program Files"
+    (program_files / "WSL").mkdir(parents=True)
+    wslg_exe = program_files / "WSL" / "wslg.exe"
+    wslg_exe.write_text("stub", encoding="utf-8")
+
+    home = tmp_path / "home"
+    home.mkdir()
+
+    warning = check_wslg_gui_compat(
+        platform_name="nt",
+        windows_build=19045,
+        program_files=str(program_files),
+        user_profile=str(home),
+    )
+    assert warning is not None
+    assert "guiApplications=false" in warning
+
+    (home / ".wslconfig").write_text("[wsl2]\nguiApplications = false\n", encoding="utf-8")
+    assert (
+        check_wslg_gui_compat(
+            platform_name="nt",
+            windows_build=19045,
+            program_files=str(program_files),
+            user_profile=str(home),
+        )
+        is None
+    )
+
+    (home / ".wslconfig").write_text("[wsl2]\n", encoding="utf-8")
+    assert (
+        check_wslg_gui_compat(
+            platform_name="nt",
+            windows_build=22631,
+            program_files=str(program_files),
+            user_profile=str(home),
+        )
+        is None
+    )
+    assert (
+        check_wslg_gui_compat(
+            platform_name="posix",
+            windows_build=19045,
+            program_files=str(program_files),
+            user_profile=str(home),
+        )
+        is None
+    )
+
+    wslg_exe.unlink()
+    assert (
+        check_wslg_gui_compat(
+            platform_name="nt",
+            windows_build=19045,
+            program_files=str(program_files),
+            user_profile=str(home),
+        )
+        is None
+    )
