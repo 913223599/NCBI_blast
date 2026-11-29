@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
 from scipy.cluster.hierarchy import dendrogram, leaves_list, linkage
 from scipy.spatial.distance import squareform
@@ -95,7 +96,7 @@ def _draw_viridic_dual(
     af: np.ndarray,
     lengths: List[int],
     req: ViridicRenderRequest,
-) -> plt.Figure:
+) -> Figure:
     n = len(labels)
     sim_cmap = _SIM_CMAP_MONO if req.palette == "monochrome" else _SIM_CMAP_NATURE
     cell_px = max(0.36, min(0.55, 8.8 / max(4, n)))
@@ -208,7 +209,7 @@ def _draw_tree_triangle(
     wg: np.ndarray,
     cluster_info: Optional[Dict[str, Any]],
     req: ViridicRenderRequest,
-) -> plt.Figure:
+) -> Figure:
     n = len(labels)
     pal = get_journal_palette(req.palette)
     tri_cmap = LinearSegmentedColormap.from_list(

@@ -12,6 +12,7 @@ import matplotlib.text as mtext
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.figure import Figure  # noqa: E402
 
 from ..phylo.delivery.publication_palettes import (  # noqa: E402
     PALETTES,
@@ -143,14 +144,14 @@ def draw_text(ax: Any, x: float, y: float, text: str, **kwargs: Any) -> Any:
     return ax.text(x, y, text, **kwargs)
 
 
-def draw_suptitle(fig: plt.Figure, text: str, **kwargs: Any) -> Any:
+def draw_suptitle(fig: Figure, text: str, **kwargs: Any) -> Any:
     """自动按文本字符集路由字体并绘制居中总标题，彻底消除中文 PDF 缺字告警。"""
     if "fontfamily" not in kwargs and "family" not in kwargs:
         kwargs["fontfamily"] = pick_font_family(text)
     return fig.suptitle(text, **kwargs)
 
 
-def ensure_figure_text_fonts(fig: plt.Figure) -> int:
+def ensure_figure_text_fonts(fig: Figure) -> int:
     """扫描整张图形中的所有 Text 元素，将含 CJK 字符的刻度、标题与图例自动切换为中文字体。"""
     latin = resolve_latin_font()
     cjk = resolve_cjk_font()
@@ -168,7 +169,7 @@ def ensure_figure_text_fonts(fig: plt.Figure) -> int:
 
 
 def save_publication_figure(
-    fig: plt.Figure,
+    fig: Figure,
     out_dir: Path,
     prefix: str,
     formats: Sequence[str] = ("pdf", "svg", "png"),

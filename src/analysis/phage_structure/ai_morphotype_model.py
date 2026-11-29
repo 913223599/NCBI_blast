@@ -940,6 +940,7 @@ def predict_contig_morphotype_ai(
             cal_probs = deep_cal[0]
             mode_tag = "ai_deep_only"
         else:
+            assert fine_max_9 is not None
             has_hit = np.array([[0.0 if rule_prediction.morphotype_code == "Incomplete" else 1.0]], dtype=np.float32)
             x_meta_v2 = build_fusion_meta_v2_features(
                 deep_cal,

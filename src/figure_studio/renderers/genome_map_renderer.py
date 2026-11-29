@@ -11,7 +11,8 @@ from typing import List, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.patches import Circle, Patch, Polygon, Wedge
+from matplotlib.figure import Figure
+from matplotlib.patches import Circle, Patch, Polygon, Rectangle, Wedge
 
 from ..models import GenomeFeatureItem, GenomeMapRenderRequest, ParsedGenomeInput
 from ..palette import (
@@ -101,7 +102,7 @@ def _select_key_labels(features: List[GenomeFeatureItem], genome_len: int, max_l
     return picked
 
 
-def _draw_circular_map(genome: ParsedGenomeInput, req: GenomeMapRenderRequest) -> plt.Figure:
+def _draw_circular_map(genome: ParsedGenomeInput, req: GenomeMapRenderRequest) -> Figure:
     g_len = max(1, genome.length)
     pos, gc_vals, skew_vals = _compute_gc_tracks(genome.sequence, g_len, req.gc_window)
     mean_gc = float(np.mean(gc_vals)) if len(gc_vals) else 50.0
@@ -236,7 +237,7 @@ def _draw_circular_map(genome: ParsedGenomeInput, req: GenomeMapRenderRequest) -
     return fig
 
 
-def _draw_linear_multitrack(genome: ParsedGenomeInput, req: GenomeMapRenderRequest) -> plt.Figure:
+def _draw_linear_multitrack(genome: ParsedGenomeInput, req: GenomeMapRenderRequest) -> Figure:
     g_len = max(1, genome.length)
     pos, gc_vals, skew_vals = _compute_gc_tracks(genome.sequence, g_len, req.gc_window)
     mean_gc = float(np.mean(gc_vals)) if len(gc_vals) else 50.0
@@ -275,7 +276,7 @@ def _draw_linear_multitrack(genome: ParsedGenomeInput, req: GenomeMapRenderReque
             pts = [(en, y_mid - h * 0.5), (st + head, y_mid - h * 0.5), (st, y_mid), (st + head, y_mid + h * 0.5), (en, y_mid + h * 0.5)]
         ax_cds.add_patch(Polygon(pts, closed=True, facecolor="#cbd5e1" if cat == "unknown function" else col, edgecolor="#334155", linewidth=0.45, zorder=3))
         # 下贴 PHROGs 功能色带
-        ax_cds.add_patch(plt.Rectangle((st, -0.06), max(1.0, en - st), 0.09, facecolor=col, edgecolor="none", zorder=3))
+        ax_cds.add_patch(Rectangle((st, -0.06), max(1.0, en - st), 0.09, facecolor=col, edgecolor="none", zorder=3))
 
     # 坐标刻度
     for frac in (0.0, 0.25, 0.5, 0.75, 1.0):

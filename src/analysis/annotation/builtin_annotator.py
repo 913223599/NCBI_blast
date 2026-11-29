@@ -5,7 +5,7 @@
 """
 import math
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Tuple, Callable
+from typing import List, Dict, Any, Optional, Tuple, Callable, cast
 from Bio.Seq import Seq
 from Bio.SeqRecord import SeqRecord
 from Bio.SeqFeature import SeqFeature, FeatureLocation, ExactPosition
@@ -169,7 +169,7 @@ class BuiltinAnnotator:
 
                         # 翻译蛋白
                         try:
-                            aa_seq = str(Seq(orf_nt).translate(table=self.genetic_code, to_stop=True))
+                            aa_seq = str(Seq(orf_nt).translate(table=cast(Any, self.genetic_code), to_stop=True))
                         except Exception:
                             aa_seq = ""
 

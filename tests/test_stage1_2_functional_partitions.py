@@ -3,7 +3,7 @@
 Stage 1.2 功能基因分区蒸馏、三源合一客观标注、多尺度稀有病毒补强与防暴露偏差精修器单元测试。
 """
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 import numpy as np
 import pytest
 import torch
@@ -416,7 +416,7 @@ def test_end_to_end_stage1_2_functional_distillation_and_scanner(tmp_path: Path)
         ends = d["ends"]
         labels = d["labels"]
 
-        contig_orfs: dict[str, list[dict[str, Any]]] = {}
+        contig_orfs: dict[str, list[tuple[int, int, int, dict[str, Any]]]] = {}
         for wi in range(len(labels)):
             cid = str(cids[wi])
             ws, we = int(starts[wi]), int(ends[wi])
@@ -438,7 +438,7 @@ def test_end_to_end_stage1_2_functional_distillation_and_scanner(tmp_path: Path)
         tgt = build_window_and_orf_functional_targets(
             cids, starts, ends, labels, tokens, counts, contig_orfs,
         )
-        np.savez_compressed(tr_feat / f"train_{part}_functional.npz", **tgt)
+        np.savez_compressed(tr_feat / f"train_{part}_functional.npz", **cast(dict[str, Any], tgt))
 
     stu_dir = tmp_path / "student_stage1_2"
     rep = train_distilled_student_v4(

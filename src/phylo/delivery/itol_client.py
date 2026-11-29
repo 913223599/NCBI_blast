@@ -144,7 +144,7 @@ class ItolBatchClient:
         enriched_meta = enrich_node_metadata(node_metadata, leaf_orig_names)
         label_display_entries: Dict[str, str] = {}
         for orig_name in leaf_orig_names:
-            ascii_key = orig_to_ascii.get(orig_name, orig_name)
+            ascii_key = str(orig_to_ascii.get(orig_name) or orig_name)
             disp = format_leaf_label(orig_name, enriched_meta.get(orig_name), label_format)
             if disp and disp != ascii_key:
                 label_display_entries[ascii_key] = disp

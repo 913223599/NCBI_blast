@@ -60,7 +60,10 @@ class TestPipelineIntegration(unittest.TestCase):
                     SampleInputItem(sample_id='phage_1', sample_name='Phage 1', source_type='external_file', file_path=str(gbk1), file_type='gbk'),
                     SampleInputItem(sample_id='phage_2', sample_name='Phage 2', source_type='external_file', file_path=str(gbk2), file_type='gbk'),
                     SampleInputItem(sample_id='phage_3', sample_name='Phage 3', source_type='external_file', file_path=str(gbk3), file_type='gbk')
-                ]
+                ],
+                identity_threshold=0.5,
+                coverage_threshold=0.5,
+                threads=None,
             )
 
             engine = PanGenomicsEngine()
@@ -72,7 +75,7 @@ class TestPipelineIntegration(unittest.TestCase):
 
             # phage_1 与 phage_2 亲缘极近，ANI 应该在 99% 以上
             ani_1_2 = res.ani_matrix['phage_1']['phage_2']
-            self.assertIsNotNone(ani_1_2)
+            assert ani_1_2 is not None
             self.assertGreaterEqual(ani_1_2, 99.0)
 
             # phage_1 与 phage_3 异属远缘，ANI 为 None

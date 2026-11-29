@@ -6,15 +6,17 @@ gpu_accelerator.py - 基于 PyTorch CUDA 的 GPU 批量张量序列相似度加�
 """
 import gc
 import logging
-from typing import List, Optional, Set, Tuple
+from typing import Any, List, Optional, Set, Tuple
 import numpy as np
 
 logger = logging.getLogger("analysis.pan_genomics.gpu_accelerator")
 
+torch: Any = None
 try:
-    import torch
+    import torch as _torch
+    torch = _torch
     HAS_TORCH = True
-    CUDA_AVAILABLE = torch.cuda.is_available()
+    CUDA_AVAILABLE = bool(torch.cuda.is_available())
 except ImportError:
     HAS_TORCH = False
     CUDA_AVAILABLE = False

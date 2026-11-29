@@ -143,7 +143,8 @@ def find_task_reads(
 
     # 4. 任务配置声明路径
     if task_config and isinstance(task_config, dict):
-        params = task_config.get("params") if isinstance(task_config.get("params"), dict) else {}
+        raw_params = task_config.get("params")
+        params: Dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
         if not r1:
             r1 = _valid_file(task_config.get("r1")) or _valid_file(params.get("r1"))
         if not r2:
@@ -510,9 +511,11 @@ def backfill_manifest_contig_depths(
     for idx, c in enumerate(sorted_contigs, start=1):
         cname = str(c.get("name") or f"contig_{idx}")
         clen = int(c.get("length", 0))
-        cgc = float(c.get("gc_percent") if c.get("gc_percent") is not None else c.get("gc", 0.0))
+        raw_gc = c.get("gc_percent") if c.get("gc_percent") is not None else c.get("gc", 0.0)
+        cgc = float(raw_gc if raw_gc is not None else 0.0)
         ccirc = bool(c.get("is_circular", c.get("circular", False)))
-        cdepth = round(float(depths.get(cname, c.get("depth", 0.0))), 1)
+        raw_depth = depths.get(cname, c.get("depth", 0.0))
+        cdepth = round(float(raw_depth if raw_depth is not None else 0.0), 1)
 
         total_len += clen
         weighted_depth_sum += cdepth * clen

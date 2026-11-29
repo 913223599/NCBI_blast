@@ -11,6 +11,7 @@ from typing import Dict, List, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.figure import Figure
 from matplotlib.patches import Patch, Rectangle
 from scipy.cluster.hierarchy import dendrogram, leaves_list, linkage
 
@@ -38,7 +39,7 @@ def _draw_dual_tree_heatmap(
     col_labels: List[str],
     mat: np.ndarray,
     req: HostMatrixRenderRequest,
-) -> plt.Figure:
+) -> Figure:
     nr, nc = mat.shape
     pal = get_journal_palette(req.palette)
     cmap = _HEAT_MONO if req.palette == "monochrome" else _HEAT_CMAP
@@ -157,7 +158,7 @@ def _draw_sparse_specificity(
     mat: np.ndarray,
     col_groups: List[str],
     req: HostMatrixRenderRequest,
-) -> plt.Figure:
+) -> Figure:
     nr, nc = mat.shape
     pal = get_journal_palette(req.palette)
 

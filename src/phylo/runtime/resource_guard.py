@@ -2,7 +2,7 @@
 """
 向后兼容导出层：统一委托至公共硬件资源守卫 src.utils.resource_guard。
 """
-from src.utils.resource_guard import (
+from ...core.resource_guard import (
     DEFAULT_RESERVED_CORES,
     MIN_RESERVED_CORES_HARD,
     GpuGuard,

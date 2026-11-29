@@ -24,6 +24,7 @@ from typing import Dict
 import numpy as np
 import torch
 from torch import nn
+from torch.amp.autocast_mode import autocast
 from torch.utils.data import DataLoader, TensorDataset
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -66,7 +67,7 @@ def _extract_shared_base_embeddings(
             lens = lens.to(device, dtype=torch.long)
             st = st.to(device, dtype=torch.float32)
             vc = vc.to(device, dtype=torch.long)
-            with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.bfloat16):
+            with autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.bfloat16):
                 h_base = model(ids, lens, st, vc, active_experts=(), return_experts=True)["h_base"]
             chunks.append(h_base.to(torch.float16).cpu().numpy())
     return np.concatenate(chunks, axis=0)
@@ -107,7 +108,7 @@ def _extract_r2_teacher_logits(
             lens = lens.to(device, dtype=torch.long)
             st = st.to(device, dtype=torch.float32)
             vc = vc.to(device, dtype=torch.long)
-            with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.bfloat16):
+            with autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.bfloat16):
                 f_log, _ = m_r2(ids, lens, st, vc)
             chunks.append(f_log.to(torch.float16).cpu().numpy())
     del m_r2

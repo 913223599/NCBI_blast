@@ -11,8 +11,8 @@
 """
 
 import asyncio
-import email
 import email.utils
+from email.message import EmailMessage
 import json
 import tempfile
 from pathlib import Path
@@ -207,7 +207,7 @@ def _make_mime_mail(
     date_str: str = "Wed, 11 Nov 2026 10:00:00 +0800",
     attachments=None,
 ) -> bytes:
-    msg = email.message.EmailMessage()
+    msg = EmailMessage()
     msg["From"] = sender
     msg["Subject"] = subject
     msg["Date"] = date_str

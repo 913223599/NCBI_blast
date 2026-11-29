@@ -13,7 +13,7 @@ import os
 import string
 import tempfile
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 
@@ -66,7 +66,8 @@ def _load_ngcs_config_entries(config_path: Optional[Path] = None) -> tuple[List[
     if not isinstance(data, dict):
         return [], []
 
-    tool_paths = data.get("tool_paths") if isinstance(data.get("tool_paths"), dict) else {}
+    raw_tool_paths = data.get("tool_paths")
+    tool_paths: Dict[str, Any] = raw_tool_paths if isinstance(raw_tool_paths, dict) else {}
     raw_roots = [
         data.get("ngcs_root"),
         tool_paths.get("ngcs_root"),

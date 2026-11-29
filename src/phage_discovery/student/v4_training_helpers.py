@@ -238,6 +238,7 @@ def setup_v4_model_and_optimizer(
 ) -> Dict[str, Any]:
     """初始化 V4 学生网络、热启动权重、优化器、学习率调度与正类权重张量。"""
     import torch
+    from torch.amp.grad_scaler import GradScaler
 
     feats_tr = tr["feats_tr"]
     y_tr = tr["y_tr"]
@@ -291,7 +292,7 @@ def setup_v4_model_and_optimizer(
     opt = torch.optim.AdamW(param_groups, lr=lr)
     steps_per_ep = max(1, int(np.ceil(len(y_tr) / batch_size)))
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=max_lrs, total_steps=max(1, epochs * steps_per_ep))
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+    scaler = GradScaler("cuda", enabled=device.type == "cuda")
 
     pos_w = float(np.clip(float(np.sum(y_tr == 0)) / max(1.0, float(np.sum(y_tr == 1))), 0.5, 4.0))
     sem_pos_weight = torch.tensor([1.5, 1.5, 2.0, 1.5], dtype=torch.float32, device=device)

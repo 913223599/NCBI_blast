@@ -5,8 +5,8 @@ test_mail_download.py - 邮箱附件下载工具链自动化测试
 覆盖"自动回传工作流"邮件环节前半段：IMAP 收件 → 发件人/主题/附件筛选 → 附件落地 + manifest。
 全部测试使用 FakeIMAP（注入式模拟邮箱），不触碰真实邮箱账号与授权码。
 """
-import email
 import email.utils
+from email.message import EmailMessage
 import json
 import sys
 import tempfile
@@ -36,7 +36,7 @@ FASTA_BODY = ">contig_1\nACGTACGTACGTACGTACGT\n>contig_2\nTTTTGGGGAAAACCCC\n"
 
 def make_mail(sender: str, subject: str, attachments, date=None):
     """构造一封 MIME 邮件字节流。attachments: [(filename, payload_bytes|str)]"""
-    msg = email.message.EmailMessage()
+    msg = EmailMessage()
     msg["From"] = sender
     msg["Subject"] = subject
     msg["Date"] = date or email.utils.formatdate(localtime=True)

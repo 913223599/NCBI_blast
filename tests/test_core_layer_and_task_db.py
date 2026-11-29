@@ -70,21 +70,29 @@ def test_shared_base_task_db_lifecycle(tmp_path: Path):
 
     anno_db.create_task("A1", "sample_a", "PHAGE", "auto")
     anno_db.update_progress("A1", 40, "running_step", "running")
-    assert anno_db.get_task("A1")["progress"] == 40
+    a1 = anno_db.get_task("A1")
+    assert a1 is not None
+    assert a1["progress"] == 40
     anno_db.reset_interrupted_tasks()
-    assert anno_db.get_task("A1")["status"] == "cancelled"
+    a1_after = anno_db.get_task("A1")
+    assert a1_after is not None
+    assert a1_after["status"] == "cancelled"
     anno_db.delete_task("A1")
     assert anno_db.get_task("A1") is None
 
     finder_db.create_task("F1", "sample_f", "v4", "4.2", "cpu", True)
     finder_db.update_progress("F1", 55, "scanning", "running")
     finder_db.mark_failed("F1", "boom")
-    assert finder_db.get_task("F1")["status"] == "failed"
+    f1 = finder_db.get_task("F1")
+    assert f1 is not None
+    assert f1["status"] == "failed"
 
     struct_db.create_task("S1", "sample_s", "file")
     struct_db.update_progress("S1", 70, "hmm", "running")
     assert struct_db.reset_interrupted_tasks() == 1
-    assert struct_db.get_task("S1")["status"] == "cancelled"
+    s1 = struct_db.get_task("S1")
+    assert s1 is not None
+    assert s1["status"] == "cancelled"
 
 
 def test_resource_guard_facade_identity():
@@ -148,7 +156,7 @@ def test_zero_bidirectional_package_cycles_in_src():
                         tgt_pkg = parts[1]
                         tgt_mod = alias.name
             if tgt_pkg and tgt_pkg in top_pkgs and tgt_pkg != src_pkg:
-                edges[(src_pkg, tgt_pkg)].append(f"{rel}:{node.lineno} -> {tgt_mod}")
+                edges[(src_pkg, tgt_pkg)].append(f"{rel}:{getattr(node, 'lineno', 0)} -> {tgt_mod}")
 
     bidir = sorted({tuple(sorted((a, b))) for (a, b) in edges if (b, a) in edges})
     assert not bidir, "检测到包级双向循环依赖:\n" + "\n".join(
@@ -220,7 +228,8 @@ def test_serial_queue_base_classes_lifecycle():
         pq.pause()
         assert pq.is_paused is True
         q_ref = pq._queue
-        pq._queue.extend([{"task_id": "p1"}, {"task_id": "p2"}, {"task_id": "p3"}])
+        assert q_ref is not None
+        q_ref.extend([{"task_id": "p1"}, {"task_id": "p2"}, {"task_id": "p3"}])
         pq._queued_ids.update({"p1", "p2", "p3"})
         pq.reorder_queue(["p3", "p1", "p2"])
         assert pq._remove_task_inplace("p1")

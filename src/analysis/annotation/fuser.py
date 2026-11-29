@@ -410,7 +410,8 @@ class AnnotationFuser:
     def _apply_anti_crispr_audit(cls, feat_map: Dict[str, Any], entries: List[Dict[str, Any]]) -> int:
         updated_count = 0
         for acr in entries:
-            target_feat = feat_map.get(acr.get("cds_id"))
+            cds_id = acr.get("cds_id")
+            target_feat = feat_map.get(str(cds_id)) if cds_id is not None else None
             if not target_feat:
                 continue
             acr_source = str(acr.get("source") or "Acrank_er").strip()
@@ -449,7 +450,8 @@ class AnnotationFuser:
     ) -> int:
         updated_count = 0
         for item in entries:
-            target_feat = feat_map.get(item.get("cds_id"))
+            cds_id = item.get("cds_id")
+            target_feat = feat_map.get(str(cds_id)) if cds_id is not None else None
             if not target_feat:
                 continue
             desc = item.get("description") or default_desc

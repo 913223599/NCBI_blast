@@ -3,10 +3,11 @@
 V3 蛋白验证门控与端到端双阶段扫描器单元测试
 """
 from pathlib import Path
-from typing import Dict, Sequence, Tuple
+from typing import Dict, Sequence, Tuple, cast
 
 import numpy as np
 import torch
+from torch import nn
 
 from src.phage_discovery.benchmark.metrics import PredictedRegion
 from src.phage_discovery.features.window_features import FEATURE_NAMES
@@ -92,8 +93,11 @@ def test_genome_scanner_loads_checkpoint_and_scans(tmp_path: Path):
     )
     # 设偏置让输出分数确定落在一个可控区间
     with torch.no_grad():
-        model.win_head[-1].bias.fill_(5.0)
-        model.sub_head[-1].bias.fill_(4.0)
+        win_last = cast(nn.Linear, model.win_head[-1])
+        sub_last = cast(nn.Conv1d, model.sub_head[-1])
+        assert win_last.bias is not None and sub_last.bias is not None
+        win_last.bias.fill_(5.0)
+        sub_last.bias.fill_(4.0)
     pt_path = tmp_path / "student_distilled.pt"
     torch.save(model.state_dict(), pt_path)
 

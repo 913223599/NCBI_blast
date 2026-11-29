@@ -166,7 +166,7 @@ sec.left_margin = Cm(2.5)
 sec.right_margin = Cm(2.5)
 
 
-def set_font(run, cn='宋体', en='Times New Roman', size=12, bold=False, color=RGBColor(0, 0, 0)):
+def set_font(run, cn='宋体', en='Times New Roman', size: int | float = 12, bold=False, color=RGBColor(0, 0, 0)):
     run.font.name = en
     run._element.rPr.rFonts.set(qn('w:eastAsia'), cn)
     run.font.size = Pt(size)

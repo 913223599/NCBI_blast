@@ -7,15 +7,16 @@ Python 环境依赖自动校验与国内镜像源补齐模块
 3. 遵循无 Emoji 规范与 UTF-8 编码。
 """
 
+import io
 import sys
 import subprocess
 import importlib.util
 from pathlib import Path
 
 # 强制 UTF-8 标准输出
-if hasattr(sys.stdout, "reconfigure"):
+if isinstance(sys.stdout, io.TextIOWrapper):
     sys.stdout.reconfigure(encoding="utf-8")
-if hasattr(sys.stderr, "reconfigure"):
+if isinstance(sys.stderr, io.TextIOWrapper):
     sys.stderr.reconfigure(encoding="utf-8")
 
 # 包名称与 import 导入名称映射表（与 src/utils/verify_and_install_deps.py 保持一致）

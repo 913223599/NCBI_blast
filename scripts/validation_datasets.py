@@ -443,7 +443,7 @@ def build_and_freeze_suite_e(
         if acc in all_prior_excluded or acc in local_fasta:
             raise AssertionError(f"Suite E 外部株 {acc} 与本地或先前基准重叠！")
         fa_p, gb_p = _download_ncbi_pair(acc, fasta_ext_dir, gbk_ext_dir)
-        rec = {
+        rec: Dict[str, object] = {
             "acc": acc,
             "origin": "ncbi_post_202508",
             "family": fam,
@@ -465,7 +465,7 @@ def build_and_freeze_suite_e(
         acc = str(item["acc"])
         fa_p = Path(str(item["fasta_path"]))
         gb_p = Path(str(item["gbk_path"]))
-        rec = {
+        rec: Dict[str, object] = {
             "acc": acc,
             "origin": "local_unseen_pool",
             "family": item["family"],

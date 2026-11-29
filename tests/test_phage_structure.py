@@ -1166,7 +1166,7 @@ def test_t2_2_unified_judge_ai_classifier_and_blind_rescue() -> None:
 
         mm = StructuralModuleMatrix(head_packaging_count=1, major_tail_count=1)
         cp = ConnectorProfile()
-        comp = CompletenessAssessment(status="complete", score=0.9, summary="ok")
+        comp = CompletenessAssessment(status="complete", score=0.9, reasons=["ok"])
         s_vec = extract_structured_morph_features(
             mm, cp, [], [], comp, length_bp=pos + 500, total_orfs=len(synth_prots)
         )

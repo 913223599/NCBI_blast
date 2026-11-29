@@ -8,7 +8,9 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.axes import Axes
 from matplotlib.collections import LineCollection
+from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
 
 from ..models.schemas import PublicationFigureRequest
@@ -63,7 +65,7 @@ def _assign_rectangular_y_positions(root: "PhyloNode", leaves: List["PhyloNode"]
 
 
 def _draw_clade_shading(
-    ax_tree: plt.Axes,
+    ax_tree: Axes,
     clades: List[MonophyleticClade],
     depths: Dict[int, float],
     max_depth: float,
@@ -111,7 +113,7 @@ def _draw_clade_shading(
 
 
 def _draw_rectangular_branches(
-    ax_tree: plt.Axes,
+    ax_tree: Axes,
     root: "PhyloNode",
     depths: Dict[int, float],
     y_pos: Dict[int, float],
@@ -157,7 +159,7 @@ def _draw_rectangular_branches(
 
 
 def _draw_rectangular_leaf_tips(
-    ax_tree: plt.Axes,
+    ax_tree: Axes,
     leaves: List["PhyloNode"],
     depths: Dict[int, float],
     y_pos: Dict[int, float],
@@ -216,7 +218,7 @@ def _draw_rectangular_leaf_tips(
 
 
 def _draw_support_values(
-    ax_tree: plt.Axes,
+    ax_tree: Axes,
     root: "PhyloNode",
     depths: Dict[int, float],
     y_pos: Dict[int, float],
@@ -269,7 +271,7 @@ def _draw_support_values(
 
 
 def _draw_taxon_strip(
-    ax_s: plt.Axes,
+    ax_s: Axes,
     leaves: List["PhyloNode"],
     y_pos: Dict[int, float],
     node_metadata: Dict[str, Dict[str, Any]],
@@ -342,7 +344,7 @@ def _draw_taxon_strip(
 
 
 def _draw_metadata_strips(
-    strip_axes: Dict[str, plt.Axes],
+    strip_axes: Dict[str, Axes],
     leaves: List["PhyloNode"],
     y_pos: Dict[int, float],
     node_metadata: Dict[str, Dict[str, Any]],
@@ -418,8 +420,8 @@ def _draw_metadata_strips(
 
 
 def _draw_rectangular_on_axes(
-    ax_tree: plt.Axes,
-    strip_axes: Dict[str, plt.Axes],
+    ax_tree: Axes,
+    strip_axes: Dict[str, Axes],
     root: "PhyloNode",
     leaves: List["PhyloNode"],
     node_metadata: Dict[str, Dict[str, Any]],
@@ -512,7 +514,7 @@ def _render_rectangular(
     palette: JournalPalette,
     req: PublicationFigureRequest,
     subtitle: str,
-) -> plt.Figure:
+) -> Figure:
     n_leaves = len(leaves)
     has_meta = bool(node_metadata)
     dense_mode = n_leaves > 45
@@ -629,7 +631,7 @@ def _render_composite(
     palette: JournalPalette,
     req: PublicationFigureRequest,
     subtitle: str,
-) -> plt.Figure:
+) -> Figure:
     """
     顶刊复合双拼模式（Panel a 全局多环环形概览 + Panel b Query 局部聚焦高精度矩形详图 + 统一图例）。
     - Panel a 宏观按 ICTV Family（科）着色呈现宏观谱系；

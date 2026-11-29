@@ -130,6 +130,7 @@ pan_req = PanGenomicsRunRequest(
     ],
     identity_threshold=0.5,
     coverage_threshold=0.5,
+    threads=None,
 )
 pan_engine = PanGenomicsEngine(PROJECT_ROOT)
 pan_res = pan_engine.run_analysis(pan_req)
@@ -149,7 +150,7 @@ sec.left_margin = Cm(2.5)
 sec.right_margin = Cm(2.5)
 
 
-def set_font(run, cn="宋体", en="Times New Roman", size=12, bold=False, color=RGBColor(0, 0, 0)):
+def set_font(run, cn="宋体", en="Times New Roman", size: int | float = 12, bold=False, color=RGBColor(0, 0, 0)):
     run.font.name = en
     run._element.rPr.rFonts.set(qn("w:eastAsia"), cn)
     run.font.size = Pt(size)
@@ -416,8 +417,8 @@ heading(2, "2.2 全基因组同源性（OrthoANI）、共线性与结构缺失�
 para("基于国际标准 OrthoANIu（1,020 bp 切片双向最佳比对 RBH）计算的四株全基因组平均核苷酸一致性（ANI，上三角/对角线）"
      "与基因组对齐覆盖度（AF，括号内数值）矩阵如下表所示：")
 
-ani_mat = pan_res.ani_matrix
-af_mat = pan_res.af_matrix
+ani_mat = pan_res.ani_matrix or {}
+af_mat = pan_res.af_matrix or {}
 tids = [S_DATA[k]["task_id"] for k in keys_order]
 labels = [S_DATA[k]["label"] for k in keys_order]
 ani_rows = []

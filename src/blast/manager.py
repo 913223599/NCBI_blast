@@ -145,7 +145,7 @@ class BlastTask:
         self.error = None
         self.start_time: Optional[datetime] = datetime.now()
         self.end_time: Optional[datetime] = None
-        self.engine = None
+        self.engine: Optional[Any] = None
         self.created_at = time.time() # For FIFO in same priority
 
     def transition_to(self, new_status: TaskStatus, error_msg: Optional[str] = None):

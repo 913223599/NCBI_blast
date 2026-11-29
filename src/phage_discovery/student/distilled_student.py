@@ -395,6 +395,7 @@ def train_distilled_student(
     import onnx
     import torch
     from sklearn.metrics import average_precision_score
+    from torch.amp.grad_scaler import GradScaler
 
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
@@ -484,7 +485,7 @@ def train_distilled_student(
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
     steps_per_ep = int(np.ceil(len(y_tr) / batch_size))
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=epochs * steps_per_ep)
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+    scaler = GradScaler("cuda", enabled=device.type == "cuda")
     neg_mass = float(np.sum(sw_tr[y_tr == 0]))
     pos_mass = max(1e-6, float(np.sum(sw_tr[y_tr == 1])))
     pos_weight = neg_mass / pos_mass

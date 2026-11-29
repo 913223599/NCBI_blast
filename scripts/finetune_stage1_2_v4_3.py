@@ -25,12 +25,14 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple, cast
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from sklearn.metrics import average_precision_score
+from torch.amp.autocast_mode import autocast
+from torch.amp.grad_scaler import GradScaler
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -143,7 +145,7 @@ def build_or_load_hard_dna_cache(pd_root: Path, *, workers: int = 16) -> Dict[st
         "kinds": np.concatenate([p["kinds"] for p in parts], axis=0),
     }
     tmp = cache_p.with_name(f".{cache_p.stem}.tmp.{os.getpid()}.npz")
-    np.savez(tmp, **out)
+    np.savez(tmp, **cast(Dict[str, Any], out))
     tmp.replace(cache_p)
     logger.info("V4.3 DNA 硬负窗口构建完成: %d 窗 -> %s", len(out["codes"]), cache_p)
     return out
@@ -465,7 +467,7 @@ def finetune_stage1_2_v4_3(
         max_lr=[lr * 0.15, lr],
         total_steps=max(1, epochs * steps_per_ep),
     )
-    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
+    scaler = GradScaler("cuda", enabled=(device.type == "cuda"))
     rng = np.random.default_rng(42)
 
     pos_cnt = float(np.sum(tr_y == 1))
@@ -512,7 +514,7 @@ def finetune_stage1_2_v4_3(
             tm_t = torch.from_numpy(t_sem[safe_idx].astype(np.float32)).to(device)
 
             opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.float16):
+            with autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.float16):
                 out_d = model(oh, tb_t, lengths=ln_t, orf_tokens=tk_t, orf_counts=cn_t, return_aux=True)
             w_log = out_d["win_logit"].float()
             s_log = out_d["sub_logits"].float()

@@ -16,7 +16,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 import requests
 
@@ -77,7 +77,11 @@ class PhageReferenceCurator:
             except Exception as _exc:
                 logger.debug("PhageReferenceCurator 日志回调执行失败: %s", _exc)
 
-    def _build_candidate_from_record(self, rec: Any, role: str) -> ReferenceCandidate:
+    def _build_candidate_from_record(
+        self,
+        rec: Any,
+        role: Literal["query", "ictv_rep", "neighbor", "outgroup"],
+    ) -> ReferenceCandidate:
         return ReferenceCandidate(
             accession=rec.accession,
             name=f"{rec.accession} ({rec.genus})" if rec.genus else rec.accession,

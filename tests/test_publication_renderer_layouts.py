@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from src.phylo.delivery.publication_renderer import PublicationTreeRenderer
-from src.phylo.models.schemas import PublicationFigureRequest
+from src.phylo.models.schemas import PublicationFigureRequest, PublicationLayoutType
 
 pytestmark = pytest.mark.offline
 
@@ -70,7 +70,7 @@ SAMPLE_METADATA = {
 
 
 @pytest.mark.parametrize("layout", ["circular", "half_circular", "rectangular", "composite"])
-def test_publication_renderer_all_layouts_export_svg(tmp_path: Path, layout: str):
+def test_publication_renderer_all_layouts_export_svg(tmp_path: Path, layout: PublicationLayoutType):
     req = PublicationFigureRequest(
         layout=layout,
         formats=["svg"],

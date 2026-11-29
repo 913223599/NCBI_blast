@@ -22,11 +22,13 @@ import sys
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, cast
 
 import numpy as np
 import torch
 from torch import nn
+from torch.amp.autocast_mode import autocast
+from torch.amp.grad_scaler import GradScaler
 from torch.utils.data import DataLoader, TensorDataset
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -537,7 +539,7 @@ def _compute_multilabel_metrics(
         pos_n = int(np.sum(y_c))
         if pos_n == 0 or pos_n == len(y_c):
             continue
-        f1 = float(f1_score(y_c, ypred[:, ci], zero_division=0))
+        f1 = float(f1_score(y_c, ypred[:, ci], zero_division=cast(Any, 0)))
         auprc = float(average_precision_score(y_c, yp[:, ci]))
         auroc = float(roc_auc_score(y_c, yp[:, ci]))
         per_class[cname] = {
@@ -554,7 +556,7 @@ def _compute_multilabel_metrics(
         pred_top1 = np.argmax(yp[has_p08, :9], axis=1)
         true_mat = yt[has_p08, :9] > 0.5
         top1_acc = float(np.mean(true_mat[np.arange(len(pred_top1)), pred_top1]))
-        micro_f1_9 = float(f1_score((yt[:, :9] > 0.5).astype(np.int32), ypred[:, :9], average="micro", zero_division=0))
+        micro_f1_9 = float(f1_score((yt[:, :9] > 0.5).astype(np.int32), ypred[:, :9], average="micro", zero_division=cast(Any, 0)))
     else:
         top1_acc = 0.0
         micro_f1_9 = 0.0
@@ -597,6 +599,7 @@ def _train_single_variant(
     tr_emb_idx_arr = None
     distill_dim = PROSTT5_EMBED_DIM
     if use_distill:
+        assert prostt5_idx_path is not None
         p5 = np.load(prostt5_idx_path, allow_pickle=False)
         emb_table_t = torch.from_numpy(p5["emb_table"].astype(np.float32))
         tr_emb_idx_arr = p5["tr_emb_idx"]
@@ -661,7 +664,7 @@ def _train_single_variant(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
     bce_none = nn.BCEWithLogitsLoss(reduction="none", pos_weight=pos_weight_t)
     bce_phage = nn.BCEWithLogitsLoss(reduction="none")
-    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
+    scaler = GradScaler("cuda", enabled=(device.type == "cuda"))
 
     best_score = -1.0
     best_epoch = 0
@@ -688,7 +691,7 @@ def _train_single_variant(
             ph = ph.to(device, dtype=torch.float32, non_blocking=True)
             kn = kn.to(device, dtype=torch.float32, non_blocking=True)
 
-            with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.bfloat16):
+            with autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.bfloat16):
                 w_core_logit = None
                 if arch == "r3":
                     out_tup = model(ids, lens, st, vc, return_seq_distill=use_distill, return_win_core=True)
@@ -758,7 +761,7 @@ def _train_single_variant(
                 lens = lens.to(device, dtype=torch.long, non_blocking=True)
                 st = st.to(device, dtype=torch.float32, non_blocking=True)
                 vc = vc.to(device, dtype=torch.long, non_blocking=True)
-                with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.bfloat16):
+                with autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.bfloat16):
                     f_log, p_log = model(ids, lens, st, vc)
                 pos = torch.arange(CTX_WIN_ORFS, device=device)[None, :]
                 vm = (pos < vc[:, None]).cpu().numpy() & (unseen_m.numpy() > 0.5)
@@ -986,7 +989,7 @@ def _infer_val_logits_for_ckpt(
             lens = lens.to(device, dtype=torch.long)
             st = st.to(device, dtype=torch.float32)
             vc = vc.to(device, dtype=torch.long)
-            with torch.amp.autocast("cuda", enabled=(str(device).startswith("cuda")), dtype=torch.bfloat16):
+            with autocast("cuda", enabled=(str(device).startswith("cuda")), dtype=torch.bfloat16):
                 f_log, p_log = model(ids, lens, st, vc)
             f_list.append(f_log.float().cpu().numpy())
             p_list.append(p_log.float().cpu().numpy())

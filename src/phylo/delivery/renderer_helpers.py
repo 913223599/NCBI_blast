@@ -9,6 +9,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.axes import Axes
 
 from ..models.schemas import PublicationFigureRequest
 from .clade_detector import MonophyleticClade
@@ -43,7 +44,7 @@ def _configure_matplotlib_fonts() -> None:
     plt.rcParams["pdf.fonttype"] = 42
 
 
-def _draw_text(ax: plt.Axes, x: float, y: float, text: str, **kwargs: Any) -> Any:
+def _draw_text(ax: Axes, x: float, y: float, text: str, **kwargs: Any) -> Any:
     """按文本字符集自动路由 Arial / 中文字体，彻底规避 PDF Type 42 缺字警告。"""
     kw = dict(kwargs)
     kw.setdefault("fontfamily", pick_font_family(text))
@@ -249,7 +250,7 @@ def _deconflict_query_angles(
     return res
 
 
-def _draw_section_header(ax: plt.Axes, y_top: float, title: str, line_w: float = 0.72) -> None:
+def _draw_section_header(ax: Axes, y_top: float, title: str, line_w: float = 0.72) -> None:
     """绘制出版级带纤细底横线的图例小节标题（仿 Nature Communications Fig. 4a）。"""
     _draw_text(ax, 0.02, y_top, title, fontsize=8.4, fontweight="bold", color="#0f172a", va="top")
     ax.plot([0.02, 0.02 + line_w], [y_top - 0.023, y_top - 0.023], color="#334155", linewidth=0.65)

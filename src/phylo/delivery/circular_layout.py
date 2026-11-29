@@ -9,7 +9,9 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.axes import Axes
 from matplotlib.collections import LineCollection
+from matplotlib.figure import Figure
 from matplotlib.patches import Arc, Wedge
 
 from ..models.schemas import PublicationFigureRequest
@@ -40,7 +42,7 @@ if TYPE_CHECKING:
 
 
 def _draw_scale_and_clade_layers(
-    ax: plt.Axes,
+    ax: Axes,
     clades: List[MonophyleticClade],
     norm_r: Dict[int, float],
     palette: JournalPalette,
@@ -97,7 +99,7 @@ def _draw_scale_and_clade_layers(
 
 
 def _draw_polar_branches_and_leaves(
-    ax: plt.Axes,
+    ax: Axes,
     root: "PhyloNode",
     leaves: List["PhyloNode"],
     angles: Dict[int, float],
@@ -248,7 +250,7 @@ def _draw_polar_branches_and_leaves(
 
 
 def _draw_support_markers(
-    ax: plt.Axes,
+    ax: Axes,
     root: "PhyloNode",
     angles: Dict[int, float],
     norm_r: Dict[int, float],
@@ -309,7 +311,7 @@ def _draw_support_markers(
 
 
 def _draw_concentric_rings(
-    ax: plt.Axes,
+    ax: Axes,
     leaves: List["PhyloNode"],
     angles: Dict[int, float],
     node_metadata: Dict[str, Dict[str, Any]],
@@ -441,7 +443,7 @@ def _draw_concentric_rings(
 
 
 def _draw_focus_arc_and_query_callouts(
-    ax: plt.Axes,
+    ax: Axes,
     leaves: List["PhyloNode"],
     angles: Dict[int, float],
     display_labels: Dict[str, str],
@@ -565,7 +567,7 @@ def _draw_focus_arc_and_query_callouts(
 
 
 def _draw_circular_on_axes(
-    ax: plt.Axes,
+    ax: Axes,
     root: "PhyloNode",
     leaves: List["PhyloNode"],
     node_metadata: Dict[str, Dict[str, Any]],
@@ -718,7 +720,7 @@ def _render_circular(
     palette: JournalPalette,
     req: PublicationFigureRequest,
     subtitle: str,
-) -> plt.Figure:
+) -> Figure:
     n_leaves = len(leaves)
     if req.journal_width == "single_col":
         fig_side = max(7.2, min(9.8, 6.4 + n_leaves * 0.04))
@@ -807,7 +809,7 @@ def _render_half_circular(
     palette: JournalPalette,
     req: PublicationFigureRequest,
     subtitle: str,
-) -> plt.Figure:
+) -> Figure:
     """180 度上半圆扇形宏观多环进化树，宽幅双栏排版比例契合顶刊横版版面。"""
     n_leaves = len(leaves)
     if req.journal_width == "single_col":

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import numpy as np
 
@@ -417,8 +417,8 @@ def build_subbin_context_refiner(
                 nn.Conv1d(64, 1, kernel_size=1),
             )
             # 零初始化最后一层保证 epoch=0 严格退化为无偏中心加权基线，平稳收敛
-            nn.init.zeros_(self.head[-1].weight)
-            nn.init.zeros_(self.head[-1].bias)
+            nn.init.zeros_(cast(torch.Tensor, self.head[-1].weight))
+            nn.init.zeros_(cast(torch.Tensor, self.head[-1].bias))
 
         def forward(
             self,

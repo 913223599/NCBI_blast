@@ -29,7 +29,8 @@ class TestPanGenomicsEngine(unittest.TestCase):
         req = PanGenomicsRunRequest(
             samples=[s1, s2, s3],
             identity_threshold=0.5,
-            coverage_threshold=0.5
+            coverage_threshold=0.5,
+            threads=None,
         )
 
         # 注入 mock 数据给 engine._load_sample_features
@@ -85,7 +86,7 @@ class TestPanGenomicsEngine(unittest.TestCase):
         
         # Major capsid 在 3 个样本全共有 -> 应归类为 Core
         capsid_cluster = next((c for c in res.clusters if "capsid" in c.representative_product.lower()), None)
-        self.assertIsNotNone(capsid_cluster)
+        assert capsid_cluster is not None
         self.assertEqual(capsid_cluster.cluster_type, "Core")
         self.assertEqual(capsid_cluster.sample_count, 3)
 

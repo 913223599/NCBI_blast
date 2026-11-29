@@ -93,7 +93,8 @@ def test_unified_phage_model_conditional_routing_skips_inactive_host_contigs():
     bundle = {"r3_stat": m_stat, "r3_seq": m_seq, "calibrator": None, "r2_seq": None, "unified_mode": True, "device": "cpu"}
 
     class _StubUnified(UnifiedPhageModel):
-        def _run_dna_backbone(self, contig_seqs):
+        def _run_dna_backbone(self, contig_seqs, *, executor=None):
+            del executor
             wps = [
                 WindowPrediction("c_host1", 0, 5000, 0.02),
                 WindowPrediction("c_phage", 0, 5000, 0.96),

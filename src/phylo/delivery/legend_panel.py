@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+from matplotlib.axes import Axes
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch, Rectangle
 
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 
 def _draw_legend_panel(
-    ax: plt.Axes,
+    ax: Axes,
     leaves: List["PhyloNode"],
     node_metadata: Dict[str, Dict[str, Any]],
     taxon_colors: Dict[str, str],

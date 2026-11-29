@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any, Dict
 from unittest.mock import AsyncMock, patch
 
 # 添加项目根路径
@@ -51,8 +52,8 @@ def _disable_external_engines():
                  new=AsyncMock(return_value=False))
 
 
-def _default_req(**kw) -> AnnotationRunRequest:
-    base = dict(
+def _default_req(**kw: Any) -> AnnotationRunRequest:
+    base: Dict[str, Any] = dict(
         sample_type="PHAGE",
         engine="builtin",
         enable_waterfall=True,
@@ -61,7 +62,7 @@ def _default_req(**kw) -> AnnotationRunRequest:
         enable_safety_audit=False,
     )
     base.update(kw)
-    return AnnotationRunRequest(**base)
+    return AnnotationRunRequest.model_validate(base)
 
 
 class TestAutoReturnWorkflow(unittest.TestCase):

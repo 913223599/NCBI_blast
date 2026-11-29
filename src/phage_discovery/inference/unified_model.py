@@ -239,7 +239,8 @@ def _reconcile_segmented_region_list(
         seg_idx = int(rec.get("segment_idx", 0))
         seg_count = int(rec.get("segment_count", 1))
         seg_s = int(rec.get("seg_start", 0))
-        seg_e = int(rec.get("seg_end") if rec.get("seg_end") is not None else (rec.get("bp") or 0))
+        raw_seg_e = rec.get("seg_end")
+        seg_e = int(raw_seg_e if raw_seg_e is not None else (rec.get("bp") or 0))
         own_s = int(rec.get("own_start", seg_s))
         own_e = int(rec.get("own_end", seg_e))
         anns = rec.get(ann_field, {}) if ann_field else {}

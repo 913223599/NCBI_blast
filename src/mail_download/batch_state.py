@@ -71,7 +71,8 @@ def is_test_batch(batch_dir: Path, manifest: Optional[Dict[str, Any]] = None) ->
     if batch_dir.name.endswith("_TEST"):
         return True
     mf = manifest if manifest is not None else load_batch_manifest(batch_dir)
-    mail_meta = mf.get("mail") if isinstance(mf.get("mail"), dict) else {}
+    raw_mail = mf.get("mail")
+    mail_meta: Dict[str, Any] = raw_mail if isinstance(raw_mail, dict) else {}
     sender = str(mail_meta.get("sender") or "").strip().lower()
     return sender == "local-test-input" or str(mail_meta.get("seq") or "").strip().upper() == "TEST"
 
@@ -221,8 +222,9 @@ def mark_batch_pipeline_state(
             "attachments": [],
         }
 
-    prev = data.get("pipeline") if isinstance(data.get("pipeline"), dict) else {}
-    merged = {
+    raw_prev = data.get("pipeline")
+    prev: Dict[str, Any] = dict(raw_prev) if isinstance(raw_prev, dict) else {}
+    merged: Dict[str, Any] = {
         **prev,
         "status": status,
         "updated_at": datetime.now().isoformat(timespec="seconds"),
@@ -263,7 +265,8 @@ def mark_batch_ignored(
         }
 
     now_iso = datetime.now().isoformat(timespec="seconds")
-    prev = dict(data.get("pipeline")) if isinstance(data.get("pipeline"), dict) else {}
+    raw_prev = data.get("pipeline")
+    prev: Dict[str, Any] = dict(raw_prev) if isinstance(raw_prev, dict) else {}
 
     if ignored:
         cur_status = str(prev.get("status") or "").strip()

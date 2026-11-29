@@ -144,7 +144,7 @@ def _encode_protein_22(aa_seq: str) -> np.ndarray:
 def _codon_gc_counts(cds_dna: str, strand: int) -> Tuple[int, int, int, int, int, int, int, int, int]:
     """按编码链方向统计密码子 1/2/3 位的 G/C 与有效碱基计数。"""
     if len(cds_dna) < 3:
-        return (0,) * 9
+        return (0, 0, 0, 0, 0, 0, 0, 0, 0)
     if strand < 0:
         comp = cds_dna.translate(str.maketrans("ACGTNacgtn", "TGCANtgcan"))[::-1]
         s = comp[: (len(comp) // 3) * 3]

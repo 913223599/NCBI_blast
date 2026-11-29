@@ -259,13 +259,14 @@ def _fit_expert_b_fold(
 ) -> Tuple[Any, int, float, List[Dict[str, Any]], float, float]:
     import torch
     from sklearn.metrics import average_precision_score
+    from torch.amp.grad_scaler import GradScaler
 
     rng = np.random.default_rng(seed)
     model = build_model(channels=channels, n_blocks=n_blocks).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
     steps_per_epoch = max(1, int(np.ceil(len(y_tr) / batch_size)))
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=max(1, epochs * steps_per_epoch))
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+    scaler = GradScaler("cuda", enabled=device.type == "cuda")
 
     pos_cnt = float(np.sum(y_tr == 1))
     neg_cnt = float(np.sum(y_tr == 0))

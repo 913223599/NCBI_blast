@@ -278,7 +278,7 @@ def test_predict_unified_cli_end_to_end_exports_consistent_bio_artifacts(tmp_pat
             m.judge_arch = "unified_v4_3"
             return m
 
-        def _run_dna_backbone(self, contig_seqs, executor=None):
+        def _run_dna_backbone(self, contig_seqs, *, executor=None):
             del contig_seqs, executor
             wps = [
                 WindowPrediction("pos_ctg", 4000, 9000, 0.96),

@@ -25,6 +25,8 @@ import numpy as np
 import torch
 from sklearn.metrics import roc_auc_score
 from torch import nn
+from torch.amp.autocast_mode import autocast
+from torch.amp.grad_scaler import GradScaler
 from torch.utils.data import DataLoader, Subset, TensorDataset
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -101,7 +103,7 @@ def _extract_teacher_anchors(
             lens = lens.to(device, dtype=torch.long)
             st = st.to(device, dtype=torch.float32)
             vc = vc.to(device, dtype=torch.long)
-            with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.bfloat16):
+            with autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.bfloat16):
                 f_log, p_log = model(ids, lens, st, vc)
             f_chunks.append(f_log.to(torch.float16).cpu().numpy())
             p_chunks.append(p_log.to(torch.float16).cpu().numpy())
@@ -431,7 +433,7 @@ def train_unified_v4_3(
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
     bce_10 = nn.BCEWithLogitsLoss(reduction="none", pos_weight=pw_10)
     bce_bin = nn.BCEWithLogitsLoss(reduction="none")
-    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
+    scaler = GradScaler("cuda", enabled=(device.type == "cuda"))
 
     best_score = -1e9
     best_sd: Dict[str, torch.Tensor] = {}
@@ -455,7 +457,7 @@ def train_unified_v4_3(
             r3_f = r3_f.to(device, dtype=torch.float32, non_blocking=True)
             r2_f = r2_f.to(device, dtype=torch.float32, non_blocking=True)
 
-            with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.bfloat16):
+            with autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.bfloat16):
                 exp = model(ids, lens, st, vc, return_experts=True)
                 f_log = exp["func10_logits"]
                 p_log = exp["phage_logits"]
@@ -551,7 +553,7 @@ def train_unified_v4_3(
                 lens = lens.to(device, dtype=torch.long)
                 st = st.to(device, dtype=torch.float32)
                 vc = vc.to(device, dtype=torch.long)
-                with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.bfloat16):
+                with autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.bfloat16):
                     f_log, p_log = model(ids, lens, st, vc)
                 pos = torch.arange(CTX_WIN_ORFS, device=device)[None, :]
                 vm = (pos < vc.to(device)[:, None]).cpu().numpy() & (unseen.numpy() > 0.5)
@@ -581,7 +583,7 @@ def train_unified_v4_3(
                     t_ln = lens.to(device, dtype=torch.long)
                     t_st = st.to(device, dtype=torch.float32)
                     t_vc = vc.to(device, dtype=torch.long)
-                    with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.bfloat16):
+                    with autocast("cuda", enabled=(device.type == "cuda"), dtype=torch.bfloat16):
                         _, p_log = model(t_id, t_ln, t_st, t_vc)
                     pos = torch.arange(CTX_WIN_ORFS, device=device)[None, :]
                     vm_h = pos < t_vc[:, None]

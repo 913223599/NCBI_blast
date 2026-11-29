@@ -163,7 +163,8 @@ def heal_headless_browser_config(
             changed = True
             actions.append(f"纠偏 headless_browser.{bool_key} 布尔配置")
 
-    engine = (hb.get("engine") if isinstance(hb.get("engine"), str) else "").strip().lower()
+    raw_engine = hb.get("engine")
+    engine = raw_engine.strip().lower() if isinstance(raw_engine, str) else ""
     if engine != "chromium":
         hb["engine"] = "chromium"
         changed = True

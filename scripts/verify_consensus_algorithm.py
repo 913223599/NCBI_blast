@@ -46,6 +46,7 @@ def test_consensus_unified_probability_format():
         {"species": "Staphylococcus sciuri", "similarity": "99.8%", "evalue": "0.0"},
     ]
     best_single = select_consensus_hit(mock_hits_single)
+    assert best_single is not None
     print(f"    -> 单一优势物种输出: '{best_single.get('species')}'")
     assert best_single.get("species") == "Mammaliicoccus sciuri(100%)", f"单一物种未统一为(100%): {best_single.get('species')}"
 
@@ -55,9 +56,11 @@ def test_consensus_unified_probability_format():
         {"species": "Vibrio harveyi", "similarity": "99.8%", "evalue": "0.0"},
     ]
     best_multi = select_consensus_hit(mock_hits_multi)
-    print(f"    -> 多物种分布输出: '{best_multi.get('species')}'")
-    assert "Vibrio owensii(" in best_multi.get("species") and "Vibrio harveyi(" in best_multi.get("species")
-    assert "%" in best_multi.get("species")
+    assert best_multi is not None
+    multi_species = str(best_multi.get("species") or "")
+    print(f"    -> 多物种分布输出: '{multi_species}'")
+    assert "Vibrio owensii(" in multi_species and "Vibrio harveyi(" in multi_species
+    assert "%" in multi_species
     print("    -> 统一概率分布格式验证通过！")
 
 def test_no_emojis_in_blast_utils():

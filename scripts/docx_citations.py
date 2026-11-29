@@ -22,9 +22,9 @@ import zipfile
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, NoReturn
 
-from lxml import etree
+from lxml import etree  # type: ignore[attr-defined]
 
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -1398,7 +1398,7 @@ _xref_PPR_ORDER = ["pStyle", "keepNext", "keepLines", "pageBreakBefore", "frameP
              "outlineLvl", "divId", "cnfStyle", "rPr", "sectPr", "pPrChange"]
 
 
-def _xref_fail(message: str) -> None:
+def _xref_fail(message: str) -> NoReturn:
     raise CitationError(message)
 
 
@@ -1476,7 +1476,10 @@ def _xref_paragraph_label(pkg, document, paragraph):
                 or len(overrides[0]) != 1 or overrides[0][0].tag != W + "startOverride"):
             _xref_fail("unsupported level override")
         start = _xref_value(overrides[0], "w:startOverride")
+    count = 0
     try:
+        if start is None:
+            raise ValueError("missing start")
         count = int(start) - 1
     except (TypeError, ValueError):
         _xref_fail("invalid list starting number")
@@ -1761,7 +1764,7 @@ def _xref_cite(pkg, document, op):
         _xref_fail("superscript must be boolean")
     boundary = start if anchor.get("position", "after") == "before" else end
     seg = next(s for s in segments if s.safe and s.start <= boundary <= s.end)
-    original = seg.run.find(W + "rPr")
+    original = seg.run.find(W + "rPr") if seg.run is not None else None
     rpr = copy.deepcopy(original) if original is not None else etree.Element(W + "rPr")
     for v in rpr.findall(W + "vertAlign"):
         rpr.remove(v)

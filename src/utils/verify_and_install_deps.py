@@ -12,6 +12,7 @@ NCBI BLAST Pro - 环境自愈与依赖自动补齐模块
 8. 遵循无 Emoji 规范与 UTF-8 编码
 """
 
+import io
 import os
 import sys
 import shutil
@@ -23,9 +24,9 @@ import logging
 logger = logging.getLogger(__name__)
 
 # 强制控制台输出使用 UTF-8 编码，防止 Windows 控制台编码不一致
-if hasattr(sys.stdout, "reconfigure"):
+if isinstance(sys.stdout, io.TextIOWrapper):
     sys.stdout.reconfigure(encoding="utf-8")
-if hasattr(sys.stderr, "reconfigure"):
+if isinstance(sys.stderr, io.TextIOWrapper):
     sys.stderr.reconfigure(encoding="utf-8")
 
 # 直接以脚本方式执行 (python src/utils/verify_and_install_deps.py) 时确保项目根目录在 sys.path 中
