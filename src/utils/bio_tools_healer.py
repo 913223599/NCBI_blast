@@ -186,15 +186,19 @@ def heal_vendor_ete4_binding(
     except OSError as exc:
         warnings.append(f"写入 {pth_file} 失败: {exc}")
 
-    # 若 vendor/ete4 仅含特定 Python 版本预编译扩展 (*.cp313-win_amd64.pyd)，核验 ABI 匹配性
-    if os.name == "nt":
-        pyd_files = list((vendor_ete4 / "ete4").rglob("*.pyd"))
-        cur_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
-        if pyd_files and not any(cur_tag in p.name.lower() for p in pyd_files):
-            warnings.append(
-                f"检测到 vendor/ete4 预编译扩展面向 Python 3.13 ({pyd_files[0].name})，"
-                f"当前解释器为 Python {sys.version_info.major}.{sys.version_info.minor}（建议使用 Python 3.13 运行）"
-            )
+    # 核验预编译扩展与当前解释器 ABI 是否匹配（例如 cp313 扩展在 3.11 下无法导入）
+    from .ete4_runtime import build_hint, missing_compiled_modules
+
+    missing_ext = missing_compiled_modules(vendor_ete4)
+    if missing_ext:
+        try:
+            import ete4  # noqa: F401
+
+            ete4_ready = True
+        except Exception:
+            ete4_ready = False
+        if not ete4_ready:
+            warnings.append(build_hint(vendor_ete4))
 
     return {"ready": True, "path": expected_line, "pth_file": str(pth_file), "actions": actions, "warnings": warnings}
 

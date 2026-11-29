@@ -121,10 +121,22 @@ class PholdEngine(BaseAnnotationEngine):
             f"OUT=$(echo '{encoded_py}' | base64 -d | \"$PY_BIN\" - 2>/dev/null || true); "
             "if [ -z \"$OUT\" ]; then echo '{\"ok\":false,\"error\":\"probe failed\"}'; else echo \"$OUT\"; fi"
         )
+        # 整个脚本经 base64 传输：Windows -> WSL 的 argv 传递会吃掉/展开 $VAR 与引号，
+        # 直接传原始脚本会让 head -n 1 "$PHOLD_BIN" 变成 head -n 1 ""
+        encoded_script = base64.b64encode(bash_script.encode("utf-8")).decode("ascii")
         try:
             res = await asyncio.to_thread(
                 subprocess.run,
-                ["wsl", "-d", distro, "-u", "root", "bash", "-lc", bash_script],
+                [
+                    "wsl",
+                    "-d",
+                    distro,
+                    "-u",
+                    "root",
+                    "bash",
+                    "-lc",
+                    f"echo {encoded_script} | base64 -d | bash",
+                ],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

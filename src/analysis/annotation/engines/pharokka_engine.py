@@ -14,6 +14,40 @@ from ..builtin_annotator import BuiltinAnnotator
 
 logger = logging.getLogger("analysis.annotation.engines.pharokka")
 
+# pharokka_runner.databases.check_db_installation 会逐一校验这些文件，
+# 缺任意一个都会直接判为数据库未安装并以非零码退出。
+PHAROKKA_DB_MARKERS = (
+    "VERSION_1_8_0",
+    "phrogs_profile_db",
+    "phrogs_profile_db.dbtype",
+    "phrogs_profile_db.index",
+    "phrogs_profile_db.lookup",
+    "phrogs_profile_db.source",
+    "phrogs_profile_db_h",
+    "phrogs_profile_db_h.dbtype",
+    "phrogs_profile_db_h.index",
+    "vfdb",
+    "vfdb.dbtype",
+    "vfdb.index",
+    "vfdb.lookup",
+    "vfdb.source",
+    "vfdb_h",
+    "vfdb_h.dbtype",
+    "vfdb_h.index",
+    "VFDBclusterRes_cluster.tsv",
+    "VFDBclusterRes_rep_seq.fasta",
+    "CARD",
+    "CARD.dbtype",
+    "CARD.index",
+    "CARD.lookup",
+    "CARD.source",
+    "CARD_h",
+    "CARD_h.dbtype",
+    "CARD_h.index",
+    "all_phrogs.h3m",
+    "phrog_annot_v4.tsv",
+)
+
 
 class PharokkaEngine(BaseAnnotationEngine):
     """Pharokka 噬菌体特征引擎"""
@@ -27,9 +61,18 @@ class PharokkaEngine(BaseAnnotationEngine):
         from ....assembly.env.wsl_manager import WSLManager
         from ....workbench.models.tool_config import ToolConfig
 
-        db_dir = ToolConfig.get_db_dir("pharokka_db")
+        db_dir = ToolConfig.get_db_dir("pharokka_db", required_files=PHAROKKA_DB_MARKERS)
         if not (db_dir.exists() and any(db_dir.iterdir())):
             self.unavailable_reason = f"Pharokka 数据库未就绪: {db_dir}"
+            logger.warning(self.unavailable_reason)
+            return False
+
+        missing = [name for name in PHAROKKA_DB_MARKERS if not (db_dir / name).exists()]
+        if missing:
+            self.unavailable_reason = (
+                f"Pharokka 数据库不完整（{db_dir} 缺少 {', '.join(missing[:4])} 等 {len(missing)} 项），"
+                "请补齐 CARD/VFDB/PHROG 校验文件"
+            )
             logger.warning(self.unavailable_reason)
             return False
 
@@ -62,8 +105,9 @@ class PharokkaEngine(BaseAnnotationEngine):
         out_dir = work_dir / "pharokka_out"
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        # 直接使用磁盘上真实的 Pharokka 数据库目录，不再依赖 /opt/pharokka_db 软链
-        db_dir = ToolConfig.get_db_dir("pharokka_db")
+        # 直接使用磁盘上真实的 Pharokka 数据库目录，不再依赖 /opt/pharokka_db 软链；
+        # required_files 保证在 database/ 与 database/database/ 之间选中"完整"的那份
+        db_dir = ToolConfig.get_db_dir("pharokka_db", required_files=PHAROKKA_DB_MARKERS)
         wsl_db = WSLManager.to_wsl_path(str(db_dir))
         wsl_out = WSLManager.to_wsl_path(str(out_dir))
         wsl_fasta = WSLManager.to_wsl_path(str(input_fasta))

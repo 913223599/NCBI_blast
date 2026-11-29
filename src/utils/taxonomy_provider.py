@@ -1,5 +1,4 @@
 import os
-import sys
 import hashlib
 import logging
 import time
@@ -432,12 +431,13 @@ class TaxonomyProvider:
     # ────────── 内部工具 ──────────
 
     def _ensure_ete4_path(self):
-        """确保 vendor/ete4 在 sys.path 中。"""
-        vendor_path = os.path.join(
-            os.path.dirname(__file__), "..", "..", "vendor", "ete4"
-        )
-        if os.path.exists(vendor_path) and vendor_path not in sys.path:
-            sys.path.insert(0, vendor_path)
+        """确保当前解释器可用的 ete4 位于 sys.path，并给出可操作的失败提示。"""
+        from .ete4_runtime import build_hint, ensure_vendor_on_path, vendor_ete4_dir
+
+        project_root = Path(__file__).resolve().parents[2]
+        if ensure_vendor_on_path(project_root):
+            return
+        raise RuntimeError(build_hint(vendor_ete4_dir(project_root)))
 
 
 # ────────── 单例入口 ──────────

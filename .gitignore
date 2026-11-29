@@ -208,6 +208,7 @@ src/test_shm.py
 !/scripts/download_externals.ps1
 !/scripts/generate_project_tree.ps1
 !/scripts/build_cdd_rps_index.py
+!/scripts/build_ete4_ext.py
 !/scripts/build_downloaded_dbs.py
 !/scripts/process_user_downloads.py
 !/scripts/verify_and_install_deps.py

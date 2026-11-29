@@ -2,10 +2,9 @@ import json
 import logging
 import os
 import shutil
-import sys
 from pathlib import Path
 from ...core.resource_guard import get_safe_cpu_budget
-from typing import ClassVar, Dict, Any, Optional
+from typing import ClassVar, Dict, Any, Iterable, Optional
 
 logger = logging.getLogger("ToolConfig")
 
@@ -73,22 +72,41 @@ class ToolConfig:
             return False
 
     @classmethod
-    def get_db_dir(cls, rel_folder: str) -> Path:
+    def _dir_has_files(cls, path: Path, required_files: Iterable[str]) -> bool:
+        """目录存在且包含全部必需条目"""
+        try:
+            if not path.is_dir():
+                return False
+            return all((path / name).exists() for name in required_files)
+        except OSError:
+            return False
+
+    @classmethod
+    def get_db_dir(
+        cls,
+        rel_folder: str,
+        required_files: Optional[Iterable[str]] = None,
+    ) -> Path:
         """
         解析数据库物理目录（唯一权威入口）。
 
-        优先 database/<rel_folder>；若该目录缺失或为空，则回退到历史遗留的
-        database/database/<rel_folder>。这样无论历史安装是否多套了一层目录，
-        都能连接到同一份已下载的库。
+        优先 database/<rel_folder>；若该目录缺失、为空或缺少必需文件，则回退到历史遗留的
+        database/database/<rel_folder>。required_files 用于识别"目录存在但内容残缺"的
+        半成品（例如 Pharokka 目录只拷贝了 PHROG 索引，却缺少 CARD/VFDB 校验文件），
+        避免"库存在却校验失败"的假就绪。
         """
         rel = Path(str(rel_folder).replace("\\", "/"))
-        primary = cls.DATABASE_ROOT / rel
-        legacy = cls.LEGACY_DATABASE_ROOT / rel
-        if cls._dir_has_content(primary):
-            return primary
-        if cls._dir_has_content(legacy):
-            return legacy
-        return primary
+        candidates = (cls.DATABASE_ROOT / rel, cls.LEGACY_DATABASE_ROOT / rel)
+        for candidate in candidates:
+            if not cls._dir_has_content(candidate):
+                continue
+            if not required_files or cls._dir_has_files(candidate, required_files):
+                return candidate
+        # 两处都不完整时保持旧行为：优先主目录，其次历史目录；由调用方决定是否降级
+        for candidate in candidates:
+            if cls._dir_has_content(candidate):
+                return candidate
+        return candidates[0]
 
     @classmethod
     def resolve_bio_tool(cls, tool_name: str) -> Optional[Path]:
@@ -210,14 +228,15 @@ class ToolConfig:
         if os.name == 'nt' and 'HOME' not in os.environ:
             os.environ['HOME'] = os.environ.get('USERPROFILE', '')
             
-        # 2. Inject vendor python paths
-        vendor_ete4 = cls.PROJECT_ROOT / "vendor" / "ete4"
-        if vendor_ete4.exists() and str(vendor_ete4) not in sys.path:
-            sys.path.insert(0, str(vendor_ete4))
-            # Also ensure sub-ete4 is reachable if it's nested
-            if (vendor_ete4 / "ete4").exists():
-                 # Should already be reachable if parent is added
-                 pass
+        # 2. Inject vendor python paths（仅在当前解释器可加载其预编译扩展时注入，
+        #    避免用 ABI 不匹配的副本覆盖 site-packages 中可用的 ete4）
+        try:
+            from ...utils.ete4_runtime import build_hint, ensure_vendor_on_path, vendor_ete4_dir
+
+            if not ensure_vendor_on_path(cls.PROJECT_ROOT):
+                logger.warning(build_hint(vendor_ete4_dir(cls.PROJECT_ROOT)))
+        except Exception as exc:  # 环境自愈失败不应阻断主流程
+            logger.debug(f"vendor/ete4 路径绑定失败（已忽略）: {exc}")
 
     @classmethod
     def get_tool_path(cls, tool_name: str) -> Path:
