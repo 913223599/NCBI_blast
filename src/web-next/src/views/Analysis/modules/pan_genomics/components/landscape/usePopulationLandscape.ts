@@ -17,6 +17,14 @@ import {
   type HierarchicalClusteringResult,
 } from '../../utils/clustering'
 import { exportCompleteFigure } from '../../utils/exportLandscapeFigure'
+import {
+  buildLifestyleTooltip,
+  buildSafetyTooltip,
+  getLifestyleMeta,
+  getSafetyMeta,
+  type LifestyleDisplayMeta,
+  type SafetyDisplayMeta,
+} from '../../utils/lifestyleDisplay'
 import type {
   ArmsRaceEntry,
   EnrichedOrthologCluster,
@@ -232,14 +240,29 @@ export function usePopulationLandscape(
     return 24
   })
 
-  // 元数据映射
+  // 元数据映射（统一生活史四态与生物安全三态）
   const sampleAnnotations = computed(() => {
-    const map: Record<string, { lifestyle: string; safe: boolean; acrCount: number }> = {}
+    const map: Record<string, {
+      lifestyle: string
+      lifestyleMeta: LifestyleDisplayMeta
+      lifestyleTitle: string
+      safe: boolean
+      safetyMeta: SafetyDisplayMeta
+      safetyTitle: string
+      acrCount: number
+    }> = {}
     props.lifestyles?.forEach(l => {
+      const arms = props.armsRaceMatrix?.[l.sample_id]
+      const lifestyleMeta = getLifestyleMeta(l.lifestyle)
+      const safetyMeta = getSafetyMeta(l, arms)
       map[l.sample_id] = {
-        lifestyle: l.lifestyle || 'Lytic',
-        safe: l.is_safe_for_therapy !== false,
-        acrCount: props.armsRaceMatrix?.[l.sample_id]?.acr_count || 0,
+        lifestyle: lifestyleMeta.code,
+        lifestyleMeta,
+        lifestyleTitle: buildLifestyleTooltip(l),
+        safe: safetyMeta.isSafe,
+        safetyMeta,
+        safetyTitle: buildSafetyTooltip(l, arms),
+        acrCount: arms?.acr_count || 0,
       }
     })
     return map
@@ -472,6 +495,7 @@ export function usePopulationLandscape(
         sortedGeneClusters: sortedGeneClusters.value,
         aniMatrix: props.aniMatrix,
         lifestyles: props.lifestyles,
+        armsRaceMatrix: props.armsRaceMatrix,
         treeRoot: activeClustering.value?.root,
         sortOrder: sampleSortOrder.value,
         isPhylogenyTrackVisible: isPhylogenyTrackVisible.value,

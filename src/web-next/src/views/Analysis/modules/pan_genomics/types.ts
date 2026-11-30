@@ -42,10 +42,33 @@ export interface EnrichedOrthologCluster extends OrthologCluster {
   _variantMap: Record<string, ClusterVariantInfo>
 }
 
+export interface LifestyleMarkerEntry {
+  type?: string
+  pathway?: string
+  tier?: string
+  locus_tag?: string
+  product?: string
+  length_aa?: number
+  matched_field?: string
+  reason?: string
+}
+
 export interface PhageLifestyleEntry {
   sample_id: string
+  sample_name?: string
   lifestyle?: string
+  confidence?: number
   is_safe_for_therapy?: boolean
+  safety_status?: 'safe' | 'caution' | 'risk' | string
+  integrase_count?: number
+  repressor_count?: number
+  transposase_count?: number
+  plasmid_marker_count?: number
+  amr_count?: number
+  vf_count?: number
+  risk_reasons?: string[]
+  markers?: LifestyleMarkerEntry[]
+  explanation?: string
   has_toxin?: boolean
   has_integrase?: boolean
   anti_crispr_count?: number
@@ -53,7 +76,10 @@ export interface PhageLifestyleEntry {
 }
 
 export interface ArmsRaceEntry {
+  sample_name?: string
   acr_count?: number
+  amr_count?: number
+  vf_count?: number
   [key: string]: unknown
 }
 

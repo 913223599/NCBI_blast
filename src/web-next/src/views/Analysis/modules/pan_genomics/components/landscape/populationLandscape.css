@@ -782,8 +782,11 @@
 }
 
 .bg-lytic { background: #10b981; }
+.bg-uncertain { background: #d97706; }
+.bg-temperate { background: #ea580c; }
+.bg-unknown { background: #64748b; }
 .bg-safe { background: #0284c7; }
-.bg-temperate { background: #f59e0b; }
+.bg-caution { background: #d97706; }
 .bg-risk { background: #f43f5e; }
 
 .td-ani-val-cell {

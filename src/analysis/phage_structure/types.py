@@ -259,7 +259,7 @@ class MorphotypePrediction(BaseModel):
     confidence: float
     class_scores: Dict[str, float] = Field(default_factory=dict)
     decision_basis: str
-    lifestyle_hint: Literal["Temperate", "Lytic", "Unknown"] = "Unknown"
+    lifestyle_hint: Literal["Temperate", "Uncertain", "Lytic", "Unknown"] = "Unknown"
     estimated_tail_length_nm: Optional[float] = None
     estimated_tail_range_nm: List[float] = Field(default_factory=list)
     evidence_chain: List[EvidenceItem] = Field(default_factory=list)

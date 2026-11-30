@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from ..lifestyle_classifier import LifestyleCode, classify_phage_lifestyle
 from .completeness_gate import evaluate_contig_completeness
 from .thresholds import (
     CompletenessThresholds,
@@ -554,19 +555,36 @@ def _resolve_decision_and_warnings(
     genetic_code_auto_selected: bool,
     sparse_rescued_orfs: int,
     thresholds: MorphotypeClassifierThresholds,
-) -> Tuple[str, float, str, str]:
+) -> Tuple[str, float, str, LifestyleCode]:
     """汇总得分决断、置信度、生活史提示并追加辅助印证与告警。"""
     best_code = max(scores, key=lambda k: scores[k])
     best_score = scores[best_code]
     sorted_vals = sorted(scores.values(), reverse=True)
     second_score = sorted_vals[1] if len(sorted_vals) > 1 else 0.0
 
-    if mm.integrase_count > 0:
-        lifestyle = "Temperate"
-    elif len(proteins) >= 20 and mm.head_packaging_count >= 2:
-        lifestyle = "Lytic"
-    else:
-        lifestyle = "Unknown"
+    lifestyle_features = [
+        {
+            "locus_tag": p.locus_tag,
+            "feature_type": "CDS",
+            "product": p.product,
+            "length_aa": p.length_aa,
+            "start": p.start,
+            "end": p.end,
+            "translation": p.translation,
+            "notes": p.phrog_category,
+        }
+        for p in proteins
+    ]
+    lifestyle_assessment = classify_phage_lifestyle(
+        lifestyle_features,
+        is_incomplete=(mm.head_packaging_count < 2),
+        min_cds_for_lytic=20,
+    )
+    lifestyle = lifestyle_assessment.lifestyle
+    if lifestyle == "Uncertain":
+        warnings.append(
+            f"生活史存在疑似溶原/转座信号，建议复核：{lifestyle_assessment.explanation}"
+        )
 
     if best_score < thresholds.incomplete_score_cutoff:
         best_code = "Incomplete"
@@ -735,7 +753,7 @@ def classify_morphotype(
         confidence=conf,
         class_scores={k: round(v, 2) for k, v in scores.items()},
         decision_basis=basis,
-        lifestyle_hint=lifestyle,  # type: ignore[arg-type]
+        lifestyle_hint=lifestyle,
         estimated_tail_length_nm=est_len_nm,
         estimated_tail_range_nm=est_range_nm,
         evidence_chain=sorted(evidence, key=lambda x: -x.weight),

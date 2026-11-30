@@ -6,6 +6,7 @@
 import { FUNCTIONAL_CATEGORIES } from '../../viewer/utils/render'
 import { computeExportTreeLayout, getAniColor } from './exportLandscapeTree'
 import { buildFigureSvg, type ExportFigureDimensions, type ExportFigureOptions } from './exportLandscapeSvg'
+import { getLifestyleMeta, getSafetyMeta } from './lifestyleDisplay'
 
 export type { ExportFigureOptions }
 
@@ -273,28 +274,30 @@ function drawSampleRows(
 
     if (isMetadataTrackVisible) {
       const lifeInfo = lifestyles.find((l) => l.sample_id === rowId)
-      const isLytic = lifeInfo?.lifestyle?.toLowerCase() === 'lytic'
-      const isSafe = lifeInfo?.is_safe_for_therapy !== false
+      const arms = options.armsRaceMatrix?.[rowId]
+      const lifeMeta = getLifestyleMeta(lifeInfo?.lifestyle)
+      const safeMeta = getSafetyMeta(lifeInfo, arms)
+      const acrCnt = arms?.acr_count ?? lifeInfo?.anti_crispr_count ?? 0
 
       ctx.save()
-      ctx.fillStyle = isLytic ? '#10b981' : '#f59e0b'
+      ctx.fillStyle = lifeMeta.fillColor
       roundRect(ctx, cellX + (metaColWidth - 32) / 2, rowY + (rowHeight - 15) / 2, 32, 15, 2.5, true, false)
       ctx.fillStyle = '#ffffff'
       ctx.font = 'bold 8px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
       ctx.textAlign = 'center'
       ctx.textBaseline = 'middle'
-      ctx.fillText(isLytic ? '烈性' : '温和', cellX + metaColWidth / 2, rowY + rowHeight / 2)
+      ctx.fillText(lifeMeta.shortLabel, cellX + metaColWidth / 2, rowY + rowHeight / 2)
       cellX += metaColWidth
 
-      ctx.fillStyle = isSafe ? '#0284c7' : '#f43f5e'
+      ctx.fillStyle = safeMeta.fillColor
       roundRect(ctx, cellX + (metaColWidth - 32) / 2, rowY + (rowHeight - 15) / 2, 32, 15, 2.5, true, false)
       ctx.fillStyle = '#ffffff'
-      ctx.fillText(isSafe ? '安全' : '警示', cellX + metaColWidth / 2, rowY + rowHeight / 2)
+      ctx.fillText(safeMeta.shortLabel, cellX + metaColWidth / 2, rowY + rowHeight / 2)
       cellX += metaColWidth
 
       ctx.fillStyle = '#334155'
       ctx.font = 'bold 9.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
-      ctx.fillText(String(lifeInfo?.anti_crispr_count ?? 0), cellX + metaColWidth / 2, rowY + rowHeight / 2)
+      ctx.fillText(String(acrCnt), cellX + metaColWidth / 2, rowY + rowHeight / 2)
       cellX += metaColWidth
       ctx.restore()
     }
@@ -432,15 +435,15 @@ export async function exportCompleteFigure(options: ExportFigureOptions): Promis
 
   const treeLayout = options.isPhylogenyTrackVisible
     ? computeExportTreeLayout({
-        visibleSampleIds: options.visibleSampleIds,
-        treeRoot: options.treeRoot,
-        sortOrder: options.sortOrder,
-        similarityMatrix: options.activeSimilarityMatrix,
-        startX: paddingX,
-        startY: curY,
-        treeColWidth,
-        rowHeight,
-      })
+      visibleSampleIds: options.visibleSampleIds,
+      treeRoot: options.treeRoot,
+      sortOrder: options.sortOrder,
+      similarityMatrix: options.activeSimilarityMatrix,
+      startX: paddingX,
+      startY: curY,
+      treeColWidth,
+      rowHeight,
+    })
     : { branches: [], tips: [] }
 
   drawSampleRows(ctx, options, dims, tableWidth, curY)

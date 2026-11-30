@@ -10,6 +10,15 @@
  */
 import { computed } from 'vue'
 import type { ArmsRaceEntry, OrthologCluster, PhageLifestyleEntry } from '../types'
+import {
+  buildLifestyleTooltip,
+  buildSafetyTooltip,
+  getLifestyleMeta,
+  getSafetyMeta,
+  resolveAmrCount,
+  resolveSafetyStatus,
+  resolveVfCount,
+} from '../utils/lifestyleDisplay'
 
 const props = defineProps<{
   lifestyles: PhageLifestyleEntry[]
@@ -67,10 +76,25 @@ const pairwiseComparison = computed(() => {
   // 4. 裂解系统相似度 (Lysis Identity)
   const lysisIdent = props.lysisMatrix?.[s1]?.[s2] ?? 100
 
-  // 5. 安全性判定
+  // 5. 安全性判定（联合生活史、AMR 与 VFDB）
   const life1 = props.lifestyles?.find(l => l.sample_id === s1)
   const life2 = props.lifestyles?.find(l => l.sample_id === s2)
-  const bothSafe = (life1?.is_safe_for_therapy !== false) && (life2?.is_safe_for_therapy !== false)
+  const arms1 = props.armsRaceMatrix?.[s1]
+  const arms2 = props.armsRaceMatrix?.[s2]
+  const safeStatus1 = resolveSafetyStatus(life1, arms1)
+  const safeStatus2 = resolveSafetyStatus(life2, arms2)
+  const bothSafe = safeStatus1 === 'safe' && safeStatus2 === 'safe'
+  const pairRiskSummary = [life1, life2]
+    .map((lf, idx) => {
+      const arms = idx === 0 ? arms1 : arms2
+      const st = idx === 0 ? safeStatus1 : safeStatus2
+      if (st === 'safe') return ''
+      const sName = idx === 0 ? name1 : name2
+      const meta = getSafetyMeta(lf, arms)
+      return `[${sName}: ${meta.fullLabel} (${meta.reasonSummary})]`
+    })
+    .filter(Boolean)
+    .join('；')
 
   // 6. 分层科学判定 (Stratified Scientific Verdict)
   let verdict = '中度演化分化菌株 (Divergent Lineages)'
@@ -79,35 +103,37 @@ const pairwiseComparison = computed(() => {
   let interpretation = '两株噬菌体在全基因组宏观距离与功能基因家族均表现出标准的协同演化分化。'
 
   if (ani >= 85 && tailIdent < 50) {
-    verdict = '近缘骨架 / 受体正交互补组合 (Genome-conserved / Receptor-divergent)'
-    verdictTag = '理想协同候选'
-    verdictClass = 'verdict-emerald'
-    interpretation = `两株噬菌体共享高达 ${ani.toFixed(1)}% 的主基因组骨架与复制系统，但宿主识别结构域分化程度高达 ${(100 - tailIdent).toFixed(1)}%，预测识别完全不同的宿主表面抗原，极具扩大杀菌谱的联合制剂价值。`
+    verdict = bothSafe
+      ? '近缘骨架 / 受体正交互补组合 (Genome-conserved / Receptor-divergent)'
+      : '受体正交互补组合（含生物安全警示，需去风险改造或复核）'
+    verdictTag = bothSafe ? '理想协同候选' : '受体互补 / 安全受限'
+    verdictClass = bothSafe ? 'verdict-emerald' : 'verdict-amber'
+    interpretation = `两株噬菌体共享高达 ${ani.toFixed(1)}% 的主基因组骨架，宿主识别结构域分化度高达 ${(100 - tailIdent).toFixed(1)}%。${bothSafe ? '预测可安全联合拓宽杀菌谱。' : `但注意生物安全门控拦截：${pairRiskSummary}。`}`
   } else if (ani >= 95 && tailIdent >= 90) {
     verdict = '高度近缘同源株 (Highly Redundant Pair)'
-    verdictTag = '冗余变体'
-    verdictClass = 'verdict-gray'
-    interpretation = `全基因组与宿主受体结合区一致性均 ≥ 90%，在宿主范围与生物学表型上高度重叠，无需重复进行耗时体外实验。`
+    verdictTag = bothSafe ? '冗余变体' : '同源冗余 / 含风险'
+    verdictClass = bothSafe ? 'verdict-gray' : 'verdict-amber'
+    interpretation = `全基因组与宿主受体结合区一致性均 ≥ 90%，在宿主范围与生物学表型上高度重叠。${bothSafe ? '无需重复进行耗时体外实验。' : `此外触发安全门控：${pairRiskSummary}。`}`
   } else if (!bothSafe) {
-    verdict = '含温和型/毒力风险组合 (Safety Concern)'
-    verdictTag = '安全风险'
+    verdict = '含溶原 / 耐药 / 毒力生物安全风险组合 (Biosafety Gate)'
+    verdictTag = safeStatus1 === 'risk' || safeStatus2 === 'risk' ? '安全风险' : '待核查'
     verdictClass = 'verdict-amber'
-    interpretation = `检测到样本中存在整合酶/阻遏蛋白，临床治疗应用前需进行基因工程修饰以敲除溶源化风险元件。`
+    interpretation = `生物安全审计发现风险信号：${pairRiskSummary}。在临床治疗应用前必须剔除危险毒株，或经基因工程敲除整合酶/转座与毒力相关元件后方可复评。`
   }
 
   // 7. 推荐科研下一步行动 (Recommended Next Action)
   let actions: Array<{ categoryLabel: string; text: string; type: 'green' | 'yellow' | 'blue' }> = []
-  let confidence = 'High (高置信度)'
+  const confidence = 'High (高置信度)'
 
   if (ani >= 95 && tailIdent >= 90) {
     actions = [
-      { categoryLabel: '优先建议', text: `建议优先挑选代表株 [${name1}] 进行后续噬斑表型实验与深层电镜表征`, type: 'green' },
-      { categoryLabel: '归档监控', text: `次要株 [${name2}] 作为同源变体库保留监控，无需在初期投入重复的体外耗时实验`, type: 'yellow' },
-      { categoryLabel: '精细排查', text: '若两株在宿主谱裂解范围上存在微弱差异，应重点排查 Tail fibre 局部点突变而非宏观差异', type: 'blue' }
+      { categoryLabel: '优先建议', text: `建议优先挑选安全评分更优的代表株 [${safeStatus1 === 'safe' ? name1 : name2}] 进行后续表型验证`, type: 'green' },
+      { categoryLabel: '归档监控', text: `另一同源株作为克隆变体备份监控，无需在初期投入重复的体外耗时实验`, type: 'yellow' },
+      { categoryLabel: '精细排查', text: '若两株在宿主谱裂解范围上存在微弱差异，应重点排查 Tail fibre 局部点突变', type: 'blue' }
     ]
   } else if (ani >= 80 && tailIdent < 60) {
     actions = [
-      { categoryLabel: '联合制剂', text: `强烈建议将 [${name1}] 与 [${name2}] 共同纳入多价噬菌体生物制剂配对候选库`, type: 'green' },
+      { categoryLabel: '联合制剂', text: bothSafe ? `强烈建议将 [${name1}] 与 [${name2}] 共同纳入多价噬菌体生物制剂配对候选库` : `两株具备受体互补价值，但须先解除安全门控阻塞（${pairRiskSummary}）方可进入制剂库`, type: bothSafe ? 'green' : 'yellow' },
       { categoryLabel: '表型验证', text: '建议针对两株样本开展体外交叉裂解谱实验 (Cross-infection Matrix Assay)', type: 'blue' },
       { categoryLabel: '序列比对', text: '对 Tail/RBP 区域进行多重序列比对，定位受体结合结构域 (RBD) 的关键突变位点', type: 'yellow' }
     ]
@@ -116,6 +142,14 @@ const pairwiseComparison = computed(() => {
       { categoryLabel: '独立表征', text: '两株噬菌体分属不同亚群，建议作为独立系统发育分支进行全套表型表征', type: 'green' },
       { categoryLabel: '动力学测定', text: '分别测定两株噬菌体的一步生长曲线（潜伏期与裂解量指标）', type: 'blue' }
     ]
+  }
+
+  if (!bothSafe) {
+    actions.unshift({
+      categoryLabel: '安全门控',
+      text: `生物安全提示：${pairRiskSummary}`,
+      type: 'yellow',
+    })
   }
 
   return {
@@ -174,25 +208,38 @@ const pairwiseComparison = computed(() => {
                 <code>{{ l.sample_id }}</code>
               </td>
               <td>
-                <span :class="['lifestyle-badge', l.lifestyle === 'Lytic' ? 'badge-lytic' : 'badge-temperate']">
-                  {{ l.lifestyle === 'Lytic' ? '专性烈性 (Lytic)' : '温和型 (Temperate)' }}
+                <span
+                  :class="['lifestyle-badge', getLifestyleMeta(l.lifestyle).tableBadgeClass]"
+                  :title="buildLifestyleTooltip(l)"
+                >
+                  {{ getLifestyleMeta(l.lifestyle).fullLabel }}
                 </span>
               </td>
               <td>
-                <span :class="['safe-pill', l.is_safe_for_therapy ? 'pill-safe' : 'pill-risk']">
-                  {{ l.is_safe_for_therapy ? '安全合规' : '需剔除整合酶 (风险)' }}
+                <span
+                  :class="['safe-pill', getSafetyMeta(l, armsRaceMatrix?.[l.sample_id]).pillClass]"
+                  :title="buildSafetyTooltip(l, armsRaceMatrix?.[l.sample_id])"
+                >
+                  {{ getSafetyMeta(l, armsRaceMatrix?.[l.sample_id]).fullLabel }}
                 </span>
               </td>
               <td>
                 <strong class="text-blue">{{ armsRaceMatrix?.[l.sample_id]?.acr_count || 0 }}</strong> 个 Acr 因子
               </td>
               <td>
-                <span v-if="(armsRaceMatrix?.[l.sample_id]?.amr_count || 0) === 0" class="text-green">0 (无风险)</span>
-                <span v-else class="text-red">{{ armsRaceMatrix?.[l.sample_id]?.amr_count }} 个耐药基因</span>
+                <span
+                  v-if="resolveAmrCount(l, armsRaceMatrix?.[l.sample_id]) === 0 && resolveVfCount(l, armsRaceMatrix?.[l.sample_id]) === 0"
+                  class="text-green"
+                >
+                  0 AMR / 0 VF (无风险)
+                </span>
+                <span v-else class="text-red">
+                  AMR: {{ resolveAmrCount(l, armsRaceMatrix?.[l.sample_id]) }} · VF: {{ resolveVfCount(l, armsRaceMatrix?.[l.sample_id]) }}
+                </span>
               </td>
               <td>
                 <span class="tail-strategy-tag">
-                  {{ l.lifestyle === 'Lytic' ? '标准吸附型' : '溶源整合型' }}
+                  {{ getLifestyleMeta(l.lifestyle).strategyLabel }}
                 </span>
               </td>
               <td>
@@ -442,7 +489,9 @@ const pairwiseComparison = computed(() => {
 }
 
 .badge-lytic { background: #dcfce7; color: #166534; }
-.badge-temperate { background: #ede9fe; color: #6d28d9; }
+.badge-uncertain { background: #fef3c7; color: #92400e; }
+.badge-temperate { background: #ffedd5; color: #c2410c; }
+.badge-unknown { background: #f1f5f9; color: #475569; }
 
 .safe-pill {
   font-size: 9px;
@@ -452,6 +501,7 @@ const pairwiseComparison = computed(() => {
 }
 
 .pill-safe { background: #e0f2fe; color: #0369a1; }
+.pill-caution { background: #fef3c7; color: #92400e; }
 .pill-risk { background: #fee2e2; color: #b91c1c; }
 
 .text-blue { color: #2563eb; }

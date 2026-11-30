@@ -8,6 +8,7 @@ import {
   type CocktailDeRedundancyProps,
   type DeRedundancySample,
 } from './cocktail/useCocktailDeRedundancy'
+import { getLifestyleMeta } from '../utils/lifestyleDisplay'
 
 export type { DeRedundancySample }
 
@@ -264,7 +265,10 @@ const {
                 机制正交度: <b>{{ (hoveredScatterSample.orthoX ?? 100).toFixed(0) }}%</b> (与骨干 ANI {{ hoveredScatterSample.ani_to_rep.toFixed(1) }}%)
               </span>
               <span v-else>
-                安全评级: <b style="color: #f43f5e;">{{ hoveredScatterSample.lifestyle }} (未通过)</b>
+                安全评级:
+                <b style="color: #f43f5e;">
+                  {{ getLifestyleMeta(hoveredScatterSample.lifestyle).fullLabel }} ({{ hoveredScatterSample.safety_status === 'caution' ? '待核查' : '未通过' }})
+                </b>
               </span>
               <span>受体谱系: <b>{{ hoveredScatterSample.receptor_label }}</b></span>
             </div>
@@ -449,8 +453,8 @@ const {
 
               <!-- 6. 生活史 -->
               <td>
-                <span :class="['badge-lifestyle', item.lifestyle.toLowerCase()]">
-                  {{ item.lifestyle === 'Lytic' ? '烈性 (Lytic)' : '温和 (Temperate)' }}
+                <span :class="['badge-lifestyle', getLifestyleMeta(item.lifestyle).cocktailClass]" :title="item.safety_explanation">
+                  {{ getLifestyleMeta(item.lifestyle).fullLabel }}
                 </span>
               </td>
 
@@ -570,8 +574,11 @@ const {
             <div class="safety-grid">
               <div class="safety-item">
                 <span class="s-label">生活周期</span>
-                <span class="s-val" :class="selectedDrawerSample.lifestyle === 'Lytic' ? 'c-emerald' : 'c-rose'">
-                  {{ selectedDrawerSample.lifestyle === 'Lytic' ? '专性烈性 (Lytic)' : '温和溶源 (Temperate)' }}
+                <span
+                  class="s-val"
+                  :class="selectedDrawerSample.lifestyle === 'Lytic' ? 'c-emerald' : selectedDrawerSample.safety_status === 'caution' ? 'c-warning' : 'c-rose'"
+                >
+                  {{ getLifestyleMeta(selectedDrawerSample.lifestyle).fullLabel }}
                 </span>
               </div>
               <div class="safety-item">
@@ -579,16 +586,37 @@ const {
                 <span class="s-val">{{ selectedDrawerSample.acr_count }} 个</span>
               </div>
               <div class="safety-item">
-                <span class="s-label">整合酶 / 切除酶</span>
-                <span class="s-val" :class="selectedDrawerSample.is_safe ? 'c-emerald' : 'c-rose'">
-                  {{ selectedDrawerSample.is_safe ? '未检出 (安全)' : '检出整合元件 (风险)' }}
+                <span class="s-label">整合 / 转座 / 溶原元件</span>
+                <span
+                  class="s-val"
+                  :class="!selectedDrawerSample.has_lysogeny_elements ? 'c-emerald' : selectedDrawerSample.lifestyle === 'Uncertain' ? 'c-warning' : 'c-rose'"
+                >
+                  {{
+                    !selectedDrawerSample.has_lysogeny_elements
+                      ? '未检出 (安全)'
+                      : selectedDrawerSample.lifestyle === 'Uncertain'
+                        ? '疑似转座/调控元件 (待核查)'
+                        : '检出溶原整合元件 (风险)'
+                  }}
                 </span>
               </div>
               <div class="safety-item">
-                <span class="s-label">毒力因子 / 毒素</span>
-                <span class="s-val c-emerald">未检出 (安全)</span>
+                <span class="s-label">耐药 / 毒力因子 (AMR/VF)</span>
+                <span
+                  class="s-val"
+                  :class="selectedDrawerSample.amr_count === 0 && selectedDrawerSample.vf_count === 0 ? 'c-emerald' : 'c-rose'"
+                >
+                  {{
+                    selectedDrawerSample.amr_count === 0 && selectedDrawerSample.vf_count === 0
+                      ? '未检出 (AMR=0, VF=0)'
+                      : `检出风险 (AMR=${selectedDrawerSample.amr_count}, VF=${selectedDrawerSample.vf_count})`
+                  }}
+                </span>
               </div>
             </div>
+            <p v-if="selectedDrawerSample.safety_explanation" class="safety-explanation-note">
+              {{ selectedDrawerSample.safety_explanation }}
+            </p>
           </div>
 
           <!-- 最终科学建议 -->
@@ -604,8 +632,11 @@ const {
               <p v-else-if="selectedDrawerSample.decision === 'SYNERGISTIC'">
                 <b>保留为协同备选株。</b> 携带受体关键突变或额外 Acr 攻防基因，建议用于突变逃逸宿主的协同配伍。
               </p>
+              <p v-else-if="selectedDrawerSample.safety_status === 'caution'">
+                <b>暂缓直接纳入治疗配方，建议先人工复核。</b> {{ selectedDrawerSample.safety_explanation }}
+              </p>
               <p v-else>
-                <b>严禁用于活性治疗鸡尾酒。</b> 存在温和溶源整合或切除风险，严禁进入临床/治疗级制剂。
+                <b>严禁用于活性治疗鸡尾酒。</b> {{ selectedDrawerSample.risk_reasons.join('；') || selectedDrawerSample.safety_explanation }}
               </p>
             </div>
           </div>

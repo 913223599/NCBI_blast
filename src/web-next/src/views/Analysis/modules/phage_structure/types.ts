@@ -259,7 +259,7 @@ export interface MorphotypePrediction {
   confidence: number
   class_scores: Record<string, number>
   decision_basis: string
-  lifestyle_hint: 'Temperate' | 'Lytic' | 'Unknown'
+  lifestyle_hint: 'Temperate' | 'Uncertain' | 'Lytic' | 'Unknown'
   estimated_tail_length_nm: number | null
   estimated_tail_range_nm: number[]
   evidence_chain: EvidenceItem[]

@@ -143,9 +143,9 @@ _ROLE_RULES: List[Tuple[str, re.Pattern[str]]] = [
     ("HEAD_SCAFFOLD_PROTEASE", re.compile(r"\b(?:head\s+maturation\s+protease|prohead\s+protease|head\s+scaffolding|scaffolding\s+protein|head\s+decoration|hoc-like|minor\s+(?:head|capsid)|head\s+morphogenesis|head\s+closure|virion\s+structural\s+protein)\b", re.I)),
     # 8. 裂解与整合
     ("LYSIS", re.compile(r"\b(?:endolysin|holin|antiholin|spanin|rz-like|rz1|lysozyme|muramidase|amidase)\b", re.I)),
-    ("INTEGRASE", re.compile(r"\b(?:integrase|excisionase|site-specific\s+recombinase)\b", re.I)),
+    ("INTEGRASE", re.compile(r"\b(?:integrase|site[- ]specific\s+recombinase)\b", re.I)),
     # 9. 非尾部代谢、核酸加工及调控酶类（位于结构/裂解角色之后，杜绝在长尾区伪装成未注释 TMP）
-    ("NON_TAIL_ENZYME", re.compile(r"\b(?:homing\s+endonuclease|lipase|acylhydrolase|dna\s+polymerase|rna\s+polymerase|dna\s+helicase|dna\s+methyltransferase|methylase|ribonucleoside[- ]diphosphate\s+reductase|ribonucleotide\s+reductase|exonuclease|endonuclease|topoisomerase|dna\s+ligase|primase|resolvase|helicase|transcriptional\s+(?:regulator|repressor|activator)|anti-?repressor|anti-?crispr|nucleotide\s+kinase|dutpase)\b", re.I)),
+    ("NON_TAIL_ENZYME", re.compile(r"\b(?:homing\s+endonuclease|lipase|acylhydrolase|dna\s+polymerase|rna\s+polymerase|dna\s+helicase|dna\s+methyltransferase|methylase|ribonucleoside[- ]diphosphate\s+reductase|ribonucleotide\s+reductase|exonuclease|endonuclease|topoisomerase|dna\s+ligase|primase|resolvase|helicase|excisionase|transcriptional\s+(?:regulator|repressor|activator)|anti-?repressor|anti-?crispr|nucleotide\s+kinase|dutpase)\b", re.I)),
 ]
 
 

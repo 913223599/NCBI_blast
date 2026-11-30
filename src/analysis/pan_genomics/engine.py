@@ -30,6 +30,7 @@ from .types import (
 )
 from ..annotation.manager import get_annotation_manager
 from ..annotation.fuser import AnnotationFuser
+from ..lifestyle_classifier import classify_phage_lifestyle
 from .fast_matcher import fast_seq_identity, get_kmers
 from .clusterer import ParallelOrthologClusterer
 from .clustering_tree import upgma_hierarchical_clustering, analyze_receptor_orthology
@@ -271,6 +272,8 @@ class PanGenomicsEngine:
                 "locus_tag": locus,
                 "feature_type": f.get("feature_type", "CDS"),
                 "product": prod,
+                "function": str(f.get("function") or ""),
+                "phrog": str(f.get("phrog") or ""),
                 "category": cat,
                 "translation": seq,
                 "length_aa": len(seq) if seq else max(1, (end - start + 1) // 3),
@@ -453,7 +456,7 @@ class PanGenomicsEngine:
         return tail_list, identity_matrix
 
     def _analyze_lifestyles_and_defense(self, sample_data: Dict[str, Dict[str, Any]]) -> Tuple[List[LifestyleItem], Dict[str, Dict[str, Any]]]:
-        """生活史安全评级与宿主攻防武器库"""
+        """生活史四态评估、联合生物安全门控与宿主攻防武器库"""
         lifestyles: List[LifestyleItem] = []
         arms_race_matrix: Dict[str, Dict[str, Any]] = {}
 
@@ -462,85 +465,46 @@ class PanGenomicsEngine:
             features = sinfo["features"]
             safety = sinfo.get("safety_audit") or {}
 
-            # 1. 关键溶源整合酶识别 (必须具备介导染色体插入的催化核心)
-            essential_integrases = []
-            # 2. 关键溶源维持阻遏开关 (必须具备维持前噬菌体休眠转录调控)
-            essential_repressors = []
-            # 3. 辅助/切除/可移动遗迹元件 (无主整合酶时不足以触发溶源整合)
-            remnant_elements = []
-
-            for f in features:
-                p_lower = f["product"].lower()
-                
-                # A. 关键整合酶 (Integrase / Tyrosine-Serine Recombinase / Site-specific Recombinase)
-                if re.search(r"\b(?:integrase|site-specific\s+recombinase|tyrosine(?:-type)?\s+recombinase|serine\s+recombinase)\b", p_lower) or re.search(r"\brecombinase\b", p_lower) and not re.search(r"\b(?:exonuclease|endonuclease|nuclease|junction|holliday|rusa|ruvc|recu|uvsx|reca|rad51|homologous)\b", p_lower):
-                    essential_integrases.append(f)
-                # B. 关键溶原阻遏蛋白 (CI / CII / Cro / Imm / Lysogeny Repressor)
-                elif re.search(r"\b(?:ci\s+repressor|cro\s+repressor|cii(?:-like)?\s+regulator|lysogeny\s+repressor|imm\s+repressor|c1\s+repressor|temperate\s+repressor|prophage\s+repressor)\b", p_lower):
-                    essential_repressors.append(f)
-                # C. 次要/切除酶/转座遗迹 (Excisionase / RDF / Transposase)
-                elif re.search(r"\b(?:excisionase|recombination\s+directionality\s+factor|rdf|transposase|insertion\s+element)\b", p_lower):
-                    remnant_elements.append(f)
-
-            int_cnt = len(essential_integrases)
-            rep_cnt = len(essential_repressors)
-            rem_cnt = len(remnant_elements)
-
-            # 核心评级：只有存在关键溶原整合酶或阻遏开关时，才判定为不可用 (Temperate / Risk)
-            if int_cnt > 0 or rep_cnt > 0:
-                lifestyle = "Temperate"
-                is_safe = False
-                conf = 0.95 if int_cnt > 0 else 0.85
-                exp = f"检测到关键溶原整合元件 (整合酶/重组酶 {int_cnt} 个，溶原阻遏蛋白 {rep_cnt} 个)，具备前噬菌体整合潜能，临床治疗不可直接使用。"
-            elif rem_cnt > 0:
-                # 仅有孤立切除酶或转座元件，无主整合酶，判定为安全可用裂解型 (带遗迹)
-                lifestyle = "Lytic"
-                is_safe = True
-                conf = 0.92
-                exp = f"检测到 {rem_cnt} 个孤立切除酶/转座遗迹，因基因组缺失核心整合酶 (Integrase) 及溶原开关，无法主动建立溶原整合，符合裂解型治疗安全标准。"
-            else:
-                lifestyle = "Lytic"
-                is_safe = True
-                conf = 0.98
-                exp = "未检测到任何整合酶、重组酶及溶原阻遏蛋白，为专性烈性噬菌体，治疗安全性高。"
-
-            markers = [
-                {"type": "Essential Integrase", "locus_tag": f["locus_tag"], "product": f["product"]}
-                for f in essential_integrases
-            ] + [
-                {"type": "Essential Repressor", "locus_tag": f["locus_tag"], "product": f["product"]}
-                for f in essential_repressors
-            ] + [
-                {"type": "Remnant Marker", "locus_tag": f["locus_tag"], "product": f["product"]}
-                for f in remnant_elements
-            ]
-
-            lifestyles.append(LifestyleItem(
-                sample_id=sid,
-                sample_name=sname,
-                lifestyle=lifestyle,
-                confidence=conf,
-                is_safe_for_therapy=is_safe,
-                integrase_count=int_cnt,
-                repressor_count=rep_cnt,
-                markers=markers,
-                explanation=exp
-            ))
-
-            acr_genes = safety.get("anti_crispr_genes", [])
-            amr_genes = safety.get("amr_genes", [])
-            vf_genes = safety.get("virulent_factors", [])
+            acr_genes = list(safety.get("anti_crispr_genes") or [])
+            amr_genes = list(safety.get("amr_genes") or [])
+            vf_genes = list(safety.get("virulent_factors") or [])
 
             if not acr_genes:
                 for f in features:
-                    product_text = (f.get("product") or "").lower()
-                    notes_text = (f.get("notes") or "").lower()
+                    product_text = str(f.get("product") or "").lower()
+                    notes_text = str(f.get("notes") or "").lower()
                     if "anti-crispr" in product_text or "anti-crispr" in notes_text:
                         acr_genes.append({
                             "cds_id": f["locus_tag"],
                             "source": f["product"],
                             "identity": 90.0
                         })
+
+            dna_seq = str(sinfo.get("dna_sequence") or "")
+            assessment = classify_phage_lifestyle(
+                features,
+                dna_length_bp=len(dna_seq),
+                amr_genes=amr_genes,
+                vf_genes=vf_genes,
+            )
+
+            lifestyles.append(LifestyleItem(
+                sample_id=sid,
+                sample_name=sname,
+                lifestyle=assessment.lifestyle,
+                confidence=assessment.confidence,
+                is_safe_for_therapy=assessment.is_safe_for_therapy,
+                integrase_count=assessment.integrase_count,
+                repressor_count=assessment.repressor_count,
+                transposase_count=assessment.transposase_count,
+                plasmid_marker_count=assessment.plasmid_marker_count,
+                amr_count=assessment.amr_count,
+                vf_count=assessment.vf_count,
+                safety_status=assessment.safety_status,
+                risk_reasons=assessment.risk_reasons,
+                markers=[dict(m) for m in assessment.markers],
+                explanation=assessment.explanation,
+            ))
 
             arms_race_matrix[sid] = {
                 "sample_name": sname,
@@ -769,7 +733,11 @@ class PanGenomicsEngine:
     ) -> Dict[str, Any]:
         """AI/规则驱动的多样本比较基因组学科研综合评估报告"""
         lytic_cnt = sum(1 for item in lifestyles if item.lifestyle == "Lytic")
+        safe_lytic_cnt = sum(1 for item in lifestyles if item.is_safe_for_therapy)
         temp_cnt = sum(1 for item in lifestyles if item.lifestyle == "Temperate")
+        uncertain_cnt = sum(1 for item in lifestyles if item.lifestyle == "Uncertain")
+        unknown_cnt = sum(1 for item in lifestyles if item.lifestyle == "Unknown")
+        amr_vf_risk_cnt = sum(1 for item in lifestyles if item.amr_count > 0 or item.vf_count > 0)
         total_acr = sum(v.get("acr_count", 0) for v in arms_race_matrix.values())
 
         report_summary = (
@@ -778,6 +746,17 @@ class PanGenomicsEngine:
             f"附属基因 (Accessory) {summary.accessory_clusters_count} 个，特异基因 (Unique) {summary.unique_clusters_count} 个。"
         )
 
+        safety_parts = [
+            f"共检出 {lytic_cnt} 株专性烈性噬菌体（其中 {safe_lytic_cnt} 株完全符合安全合规标准，AMR=0 且 VF=0）",
+            f"{temp_cnt} 株确证温和型噬菌体",
+        ]
+        if uncertain_cnt > 0:
+            safety_parts.append(f"{uncertain_cnt} 株存在转座/阻遏或截短可疑信号（待人工核查）")
+        if unknown_cnt > 0:
+            safety_parts.append(f"{unknown_cnt} 株因序列不完整标记为未知")
+        if amr_vf_risk_cnt > 0:
+            safety_parts.append(f"另有 {amr_vf_risk_cnt} 株携带耐药或毒力因子需重点拦截")
+
         insights = [
             {
                 "title": "泛基因组特征与保守中枢",
@@ -785,7 +764,7 @@ class PanGenomicsEngine:
             },
             {
                 "title": "生活史安全性与治疗合规评价",
-                "content": f"所选样本中包含 {lytic_cnt} 株专性烈性噬菌体与 {temp_cnt} 株温和型噬菌体。专性烈性毒株未检测出任何整合酶/阻遏蛋白，具备优良的临床生物治疗合规性；温和型毒株建议在应用前敲除整合酶。"
+                "content": "；".join(safety_parts) + "。温和型、疑似转座/溶原及携带 AMR/VF 风险株均已通过生物安全门控拦截。"
             },
             {
                 "title": "宿主识别特异性与鸡尾酒制剂配方推荐",
@@ -802,7 +781,11 @@ class PanGenomicsEngine:
             "report_summary": report_summary,
             "insights": insights,
             "lytic_count": lytic_cnt,
+            "safe_lytic_count": safe_lytic_cnt,
             "temperate_count": temp_cnt,
+            "uncertain_count": uncertain_cnt,
+            "unknown_count": unknown_cnt,
+            "amr_vf_risk_count": amr_vf_risk_cnt,
             "total_acr_count": total_acr
         }
 

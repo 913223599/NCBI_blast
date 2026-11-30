@@ -654,7 +654,22 @@
 }
 
 .badge-lifestyle.lytic { background: #dcfce7; color: #166534; }
-.badge-lifestyle.temperate { background: #fef3c7; color: #92400e; }
+.badge-lifestyle.uncertain { background: #fef3c7; color: #92400e; }
+.badge-lifestyle.temperate { background: #ffedd5; color: #c2410c; }
+.badge-lifestyle.unknown { background: #f1f5f9; color: #475569; }
+
+.c-warning { color: #d97706; }
+
+.safety-explanation-note {
+  margin: 8px 0 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #475569;
+  background: #f8fafc;
+  border-left: 3px solid #94a3b8;
+  padding: 6px 8px;
+  border-radius: 3px;
+}
 
 .chip-acr {
   font-size: 10px;

@@ -539,18 +539,18 @@ const {
               <template v-if="isMetadataTrackVisible">
                 <td class="td-meta-col">
                   <span
-                    :class="['meta-badge', (sampleAnnotations[rowId]?.lifestyle === 'Lytic') ? 'bg-lytic' : 'bg-temperate']"
-                    :title="sampleAnnotations[rowId]?.lifestyle === 'Lytic' ? '专性烈性噬菌体' : '检出温和溶源整合元件'"
+                    :class="['meta-badge', sampleAnnotations[rowId]?.lifestyleMeta.badgeClass || 'bg-unknown']"
+                    :title="sampleAnnotations[rowId]?.lifestyleTitle || '暂无生活史注释'"
                   >
-                    {{ sampleAnnotations[rowId]?.lifestyle === 'Lytic' ? '烈性' : '温和' }}
+                    {{ sampleAnnotations[rowId]?.lifestyleMeta.shortLabel || '未知' }}
                   </span>
                 </td>
                 <td class="td-meta-col">
                   <span
-                    :class="['meta-badge', sampleAnnotations[rowId]?.safe ? 'bg-safe' : 'bg-risk']"
-                    :title="sampleAnnotations[rowId]?.safe ? '治疗应用安全' : '含有潜在毒力或整合风险元件'"
+                    :class="['meta-badge', sampleAnnotations[rowId]?.safetyMeta.badgeClass || 'bg-caution']"
+                    :title="sampleAnnotations[rowId]?.safetyTitle || '暂无安全审计数据'"
                   >
-                    {{ sampleAnnotations[rowId]?.safe ? '安全' : '警示' }}
+                    {{ sampleAnnotations[rowId]?.safetyMeta.shortLabel || '复核' }}
                   </span>
                 </td>
                 <td class="td-meta-col">

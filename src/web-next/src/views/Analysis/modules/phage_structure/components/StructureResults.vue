@@ -99,6 +99,19 @@ watch(
   { immediate: true }
 )
 
+function formatLifestyleHint(hint?: string): string {
+  switch (hint) {
+    case 'Lytic':
+      return '专性烈性 (Lytic)'
+    case 'Temperate':
+      return '温和溶源 (Temperate)'
+    case 'Uncertain':
+      return '疑似温和/待核查 (Uncertain)'
+    default:
+      return '未知/序列不足 (Unknown)'
+  }
+}
+
 const activeContig = computed<ContigStructureResult | null>(() => {
   const list = props.result?.contigs || []
   if (!list.length) return null
@@ -226,7 +239,7 @@ const filteredProteins = computed(() => {
         <div class="kpi-card">
           <div class="k-lbl">置信度</div>
           <div class="k-val">{{ (activeContig.prediction.confidence * 100).toFixed(1) }}%</div>
-          <div class="k-sub">生活史: {{ activeContig.prediction.lifestyle_hint }}</div>
+          <div class="k-sub">生活史: {{ formatLifestyleHint(activeContig.prediction.lifestyle_hint) }}</div>
         </div>
         <div class="kpi-card">
           <div class="k-lbl">尾长</div>

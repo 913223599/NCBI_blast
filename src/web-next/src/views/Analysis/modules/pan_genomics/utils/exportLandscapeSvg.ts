@@ -1,8 +1,9 @@
 /**
  * exportLandscapeSvg.ts - Figure 1 矢量 SVG 导出构建器
  */
-import type { ClusteringTreeNodeLike, OrthologCluster, PhageLifestyleEntry } from '../types'
+import type { ArmsRaceEntry, ClusteringTreeNodeLike, OrthologCluster, PhageLifestyleEntry } from '../types'
 import { computeExportTreeLayout, getAniColor } from './exportLandscapeTree'
+import { getLifestyleMeta, getSafetyMeta } from './lifestyleDisplay'
 
 export interface ExportFigureDimensions {
   totalWidth: number
@@ -30,6 +31,7 @@ export interface ExportFigureOptions {
   sortedGeneClusters: OrthologCluster[]
   aniMatrix?: Record<string, Record<string, number | null>>
   lifestyles?: PhageLifestyleEntry[]
+  armsRaceMatrix?: Record<string, ArmsRaceEntry>
   treeRoot?: ClusteringTreeNodeLike | null
   sortOrder?: 'natural' | 'cluster'
   isPhylogenyTrackVisible: boolean
@@ -47,6 +49,7 @@ export function buildFigureSvg(options: ExportFigureOptions, dims: ExportFigureD
     sampleNames,
     sortedGeneClusters,
     lifestyles = [],
+    armsRaceMatrix = {},
     treeRoot,
     sortOrder = 'cluster',
     isPhylogenyTrackVisible,
@@ -145,15 +148,17 @@ export function buildFigureSvg(options: ExportFigureOptions, dims: ExportFigureD
 
     if (isMetadataTrackVisible) {
       const life = lifestyles.find((l: PhageLifestyleEntry) => l.sample_id === rowId)
-      const isLytic = life?.lifestyle?.toLowerCase() === 'lytic'
-      const isSafe = life?.is_safe_for_therapy !== false
-      svg += `  <rect x="${rowX + (metaColWidth - 32) / 2}" y="${rowY + 3.5}" width="32" height="15" rx="2.5" fill="${isLytic ? '#10b981' : '#f59e0b'}" />\n`
-      svg += `  <text x="${rowX + metaColWidth / 2}" y="${rowY + 14}" class="f-pill-txt">${isLytic ? '烈性' : '温和'}</text>\n`
+      const arms = armsRaceMatrix?.[rowId]
+      const lifeMeta = getLifestyleMeta(life?.lifestyle)
+      const safeMeta = getSafetyMeta(life, arms)
+      const acrCnt = arms?.acr_count ?? life?.anti_crispr_count ?? 0
+      svg += `  <rect x="${rowX + (metaColWidth - 32) / 2}" y="${rowY + 3.5}" width="32" height="15" rx="2.5" fill="${lifeMeta.fillColor}" />\n`
+      svg += `  <text x="${rowX + metaColWidth / 2}" y="${rowY + 14}" class="f-pill-txt">${lifeMeta.shortLabel}</text>\n`
       rowX += metaColWidth
-      svg += `  <rect x="${rowX + (metaColWidth - 32) / 2}" y="${rowY + 3.5}" width="32" height="15" rx="2.5" fill="${isSafe ? '#0284c7' : '#f43f5e'}" />\n`
-      svg += `  <text x="${rowX + metaColWidth / 2}" y="${rowY + 14}" class="f-pill-txt">${isSafe ? '安全' : '警示'}</text>\n`
+      svg += `  <rect x="${rowX + (metaColWidth - 32) / 2}" y="${rowY + 3.5}" width="32" height="15" rx="2.5" fill="${safeMeta.fillColor}" />\n`
+      svg += `  <text x="${rowX + metaColWidth / 2}" y="${rowY + 14}" class="f-pill-txt">${safeMeta.shortLabel}</text>\n`
       rowX += metaColWidth
-      svg += `  <text x="${rowX + metaColWidth / 2}" y="${rowY + 15}" text-anchor="middle" class="f-row-name">${life?.anti_crispr_count ?? 0}</text>\n`
+      svg += `  <text x="${rowX + metaColWidth / 2}" y="${rowY + 15}" text-anchor="middle" class="f-row-name">${acrCnt}</text>\n`
       rowX += metaColWidth
     }
 

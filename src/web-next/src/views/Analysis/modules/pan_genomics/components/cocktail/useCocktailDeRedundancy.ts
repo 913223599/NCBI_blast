@@ -4,12 +4,27 @@
  */
 import { ref, computed } from 'vue'
 import type { ArmsRaceEntry, OrthologCluster, PhageLifestyleEntry } from '../../types'
+import {
+  getLifestyleMeta,
+  getSafetyMeta,
+  resolveAmrCount,
+  resolveSafetyStatus,
+  resolveVfCount,
+  type NormalizedSafetyStatus,
+} from '../../utils/lifestyleDisplay'
 
 interface SampleEvaluationSummary {
   sid: string
   name: string
   lifestyle: string
   isSafe: boolean
+  safetyStatus: NormalizedSafetyStatus
+  safetyLabel: string
+  riskReasons: string[]
+  explanation: string
+  hasLysogenyElements: boolean
+  amrCount: number
+  vfCount: number
   acrCnt: number
   uniq: number
   total: number
@@ -31,6 +46,12 @@ export interface DeRedundancySample {
   confidence: number
   lifestyle: string
   is_safe: boolean
+  safety_status: NormalizedSafetyStatus
+  has_lysogeny_elements: boolean
+  amr_count: number
+  vf_count: number
+  risk_reasons: string[]
+  safety_explanation: string
   acr_count: number
   unique_genes: number
   total_genes: number
@@ -82,13 +103,22 @@ export function useCocktailDeRedundancy(
     const sampleMap: Record<string, SampleEvaluationSummary> = {}
     ids.forEach(sid => {
       const life = props.lifestyles?.find((l: PhageLifestyleEntry) => l.sample_id === sid)
-      const isSafe = life
-        ? life.lifestyle === 'Lytic' &&
-        !life.has_toxin &&
-        !life.has_integrase &&
-        life.is_safe_for_therapy !== false
-        : true
-      const acrCnt = props.armsRaceMatrix?.[sid]?.acr_count || 0
+      const arms = props.armsRaceMatrix?.[sid]
+      const safetyStatus = resolveSafetyStatus(life, arms)
+      const safetyMeta = getSafetyMeta(life, arms)
+      const lifeMeta = getLifestyleMeta(life?.lifestyle)
+      const amrCount = resolveAmrCount(life, arms)
+      const vfCount = resolveVfCount(life, arms)
+      const hasLysogenyElements =
+        lifeMeta.code === 'Temperate' ||
+        lifeMeta.code === 'Uncertain' ||
+        Boolean(life?.has_integrase) ||
+        (life?.integrase_count ?? 0) > 0 ||
+        (life?.transposase_count ?? 0) > 0 ||
+        (life?.repressor_count ?? 0) > 0 ||
+        (life?.plasmid_marker_count ?? 0) > 0
+      const isSafe = safetyStatus === 'safe'
+      const acrCnt = arms?.acr_count || 0
 
       let uniq = 0
       let total = 0
@@ -103,8 +133,15 @@ export function useCocktailDeRedundancy(
       sampleMap[sid] = {
         sid,
         name: props.sampleNames[sid] || sid,
-        lifestyle: life?.lifestyle || 'Lytic',
+        lifestyle: lifeMeta.code,
         isSafe,
+        safetyStatus,
+        safetyLabel: safetyMeta.fullLabel,
+        riskReasons: Array.isArray(life?.risk_reasons) ? life.risk_reasons : [safetyMeta.reasonSummary],
+        explanation: life?.explanation || safetyMeta.reasonSummary,
+        hasLysogenyElements,
+        amrCount,
+        vfCount,
         acrCnt,
         uniq,
         total,
@@ -144,29 +181,51 @@ export function useCocktailDeRedundancy(
       unsafeMembers.forEach(sid => {
         const info = sampleMap[sid]
         if (!info) return
+        const isCaution = info.safetyStatus === 'caution'
+        const chips: string[] = []
+        if (info.hasLysogenyElements) {
+          chips.push(info.lifestyle === 'Uncertain' ? '[警示] 疑似溶原/转座元件(待核查)' : '[警示] 检出溶原或前噬菌体整合元件')
+        }
+        if (info.amrCount > 0 || info.vfCount > 0) {
+          chips.push(`[警示] 检出 AMR=${info.amrCount}, VF=${info.vfCount}`)
+        }
+        if (info.lifestyle === 'Unknown') {
+          chips.push('[警示] 基因组完整度不足(Unknown)')
+        }
+        if (chips.length === 0) {
+          chips.push(`[警示] ${info.safetyLabel}`)
+        }
+        chips.push(`安全筛查: ${isCaution ? '待复核' : '未通过'} (${info.lifestyle})`)
+
         results.push({
           sample_id: sid,
           sample_name: info.name,
           decision: 'REJECT',
-          decision_label: '安全剔除',
+          decision_label: isCaution ? '待核查隔离' : '安全剔除',
           role: '安全风险',
           cluster_id: clusterNum,
           receptor_label: receptorTag,
           ani_to_rep: 0,
           tail_to_rep: 0,
           receptor_divergence: 0,
-          confidence: 96,
+          confidence: isCaution ? 78 : 96,
           lifestyle: info.lifestyle,
           is_safe: false,
+          safety_status: info.safetyStatus,
+          has_lysogeny_elements: info.hasLysogenyElements,
+          amr_count: info.amrCount,
+          vf_count: info.vfCount,
+          risk_reasons: info.riskReasons,
+          safety_explanation: info.explanation,
           acr_count: info.acrCnt,
           unique_genes: info.uniq,
           total_genes: info.total,
-          evidence_chips: ['[警示] 检出关键溶原整合元件', '安全筛查: 未通过 (Temperate/Risk)'],
+          evidence_chips: chips,
           detailed_reasons: {
-            genome_ani: '不适用 (安全性否决)',
+            genome_ani: '不适用 (安全性门控拦截)',
             receptor_mechanism: `${receptorTag} 识别域存在`,
-            coverage: '0% (严禁用于活性治疗)',
-            unique_signals: '检测到核心整合酶 (Integrase)、整合重组酶或溶原阻遏蛋白等关键温和标志物',
+            coverage: isCaution ? '暂缓纳入 (需人工复核后方可放行)' : '0% (严禁用于活性治疗)',
+            unique_signals: info.explanation,
           },
         })
       })
@@ -201,6 +260,12 @@ export function useCocktailDeRedundancy(
         confidence: 95,
         lifestyle: repInfo.lifestyle,
         is_safe: true,
+        safety_status: repInfo.safetyStatus,
+        has_lysogeny_elements: repInfo.hasLysogenyElements,
+        amr_count: repInfo.amrCount,
+        vf_count: repInfo.vfCount,
+        risk_reasons: repInfo.riskReasons,
+        safety_explanation: repInfo.explanation,
         acr_count: repInfo.acrCnt,
         unique_genes: repInfo.uniq,
         total_genes: repInfo.total,
@@ -245,6 +310,12 @@ export function useCocktailDeRedundancy(
             confidence: 92,
             lifestyle: info.lifestyle,
             is_safe: true,
+            safety_status: info.safetyStatus,
+            has_lysogeny_elements: info.hasLysogenyElements,
+            amr_count: info.amrCount,
+            vf_count: info.vfCount,
+            risk_reasons: info.riskReasons,
+            safety_explanation: info.explanation,
             acr_count: info.acrCnt,
             unique_genes: info.uniq,
             total_genes: info.total,
@@ -277,6 +348,12 @@ export function useCocktailDeRedundancy(
             confidence: 88,
             lifestyle: info.lifestyle,
             is_safe: true,
+            safety_status: info.safetyStatus,
+            has_lysogeny_elements: info.hasLysogenyElements,
+            amr_count: info.amrCount,
+            vf_count: info.vfCount,
+            risk_reasons: info.riskReasons,
+            safety_explanation: info.explanation,
             acr_count: info.acrCnt,
             unique_genes: info.uniq,
             total_genes: info.total,

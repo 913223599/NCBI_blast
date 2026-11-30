@@ -53,14 +53,20 @@ class OrthologGroup(BaseModel):
 
 
 class LifestyleItem(BaseModel):
-    """单个样本的生活史判定结果"""
+    """单个样本的生活史与治疗生物安全判定结果"""
     sample_id: str
     sample_name: str
-    lifestyle: str  # 'Lytic' (烈性) | 'Temperate' (温和型) | 'Uncertain'
+    lifestyle: str  # 'Lytic' (烈性) | 'Temperate' (温和型) | 'Uncertain' (疑似温和/待核查) | 'Unknown' (未知)
     confidence: float
     is_safe_for_therapy: bool
     integrase_count: int
     repressor_count: int
+    transposase_count: int = 0
+    plasmid_marker_count: int = 0
+    amr_count: int = 0
+    vf_count: int = 0
+    safety_status: str = "safe"  # 'safe' | 'caution' | 'risk'
+    risk_reasons: List[str] = Field(default_factory=list)
     markers: List[Dict[str, Any]]
     explanation: str
 

@@ -22,6 +22,7 @@ import type {
   PanGenomicsSampleApiItem,
   PhageLifestyleEntry,
 } from './types'
+import { resolveSafetyStatus } from './utils/lifestyleDisplay'
 import { createLogger } from '../../../../utils/logger'
 const logger = createLogger('PanGenomicsModule')
 
@@ -85,8 +86,14 @@ const pairSummary = computed(() => {
 
   const life1 = analysisResult.value.lifestyles?.find((l: PhageLifestyleEntry) => l.sample_id === s1)
   const life2 = analysisResult.value.lifestyles?.find((l: PhageLifestyleEntry) => l.sample_id === s2)
-  const isSafe = (life1?.is_safe_for_therapy !== false) && (life2?.is_safe_for_therapy !== false)
-  const safetyStatus = isSafe ? '安全兼容 (裂解型)' : '含潜在风险标记'
+  const st1 = resolveSafetyStatus(life1, analysisResult.value.arms_race_matrix?.[s1])
+  const st2 = resolveSafetyStatus(life2, analysisResult.value.arms_race_matrix?.[s2])
+  let safetyStatus = '安全兼容 (专性烈性)'
+  if (st1 === 'risk' || st2 === 'risk') {
+    safetyStatus = '含溶原或毒力/耐药风险'
+  } else if (st1 === 'caution' || st2 === 'caution') {
+    safetyStatus = '含待核查/序列不全标记'
+  }
 
   return {
     s1, s2, name1, name2,
