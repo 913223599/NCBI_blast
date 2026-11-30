@@ -1560,7 +1560,7 @@ def test_blast_engine_respects_explicit_max_workers(monkeypatch):
             return "h1"
 
     monkeypatch.setattr(engine_mod, "ThreadPoolExecutor", DummyExecutor)
-    monkeypatch.setattr(engine_mod, "get_annotation_manager", lambda: DummyMgr())
+    monkeypatch.setattr(engine_mod, "get_blast_label_cache", lambda: DummyMgr())
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)

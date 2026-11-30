@@ -21,7 +21,9 @@ class PanGenomicsRunRequest(BaseModel):
     samples: List[SampleInputItem]
     identity_threshold: float = Field(0.5, description="正交聚类相似度阈值 (0.3 ~ 0.95)")
     coverage_threshold: float = Field(0.5, description="正交聚类覆盖度阈值 (0.3 ~ 0.9)")
-    threads: Optional[int] = Field(None, description="并行计算线程数")
+    threads: Optional[int] = Field(default=None, ge=1, le=64, description="并行计算线程数")
+    task_name: Optional[str] = Field(default=None, description="可选分析任务名称")
+    async_mode: bool = Field(default=False, description="是否异步入队后立即返回 task_id")
 
 
 class OrthologGeneItem(BaseModel):
@@ -79,6 +81,7 @@ class TailProteinItem(BaseModel):
     locus_tag: str
     product: str
     tail_type: str  # 'Tail Fiber' | 'Tail Spike' | 'RBP' | 'Major Tail' | 'Tape Measure'
+    category: str = "Tail & Host Interaction"
     length_aa: int
     sequence: str
 
@@ -91,6 +94,7 @@ class LysisProteinItem(BaseModel):
     locus_tag: str
     product: str
     lysis_role: str  # 'Endolysin' | 'Holin' | 'Spanin' | 'Antiholin'
+    category: str = "Lysis"
     length_aa: int
     start: int = 0
     end: int = 0

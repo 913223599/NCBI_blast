@@ -13,9 +13,10 @@ import numpy as np
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
-from scipy.cluster.hierarchy import dendrogram, leaves_list, linkage
-from scipy.spatial.distance import squareform
+from scipy.cluster.hierarchy import dendrogram
 
+from ...core.bio_runtime.ictv_thresholds import ICTV_SPECIES_ANI_THRESHOLD
+from ...core.bio_runtime.upgma import upgma_cluster_from_distance
 from ..models import ViridicRenderRequest
 from ..palette import apply_journal_rcparams, draw_suptitle, draw_text, get_journal_palette, save_publication_figure
 import logging
@@ -76,10 +77,10 @@ def _reorder_data(
 
     dist = np.clip(100.0 - 0.5 * (wg + wg.T), 0.0, 100.0)
     np.fill_diagonal(dist, 0.0)
-    condensed = squareform(dist, checks=False)
-    Z = linkage(condensed, method="average")
+    upgma_res = upgma_cluster_from_distance(dist, labels, use_gpu=False)
+    Z = np.asarray(upgma_res["linkage_matrix"], dtype=float)
     if cluster_reorder:
-        order = list(leaves_list(Z))
+        order = list(upgma_res["ordered_indices"])
         return (
             [labels[i] for i in order],
             wg[np.ix_(order, order)],
@@ -167,7 +168,7 @@ def _draw_viridic_dual(
                         ha="center",
                         va="center",
                         color=t_col,
-                        fontweight="bold" if i == j or sim_val >= 95.0 else "normal",
+                        fontweight="bold" if i == j or sim_val >= ICTV_SPECIES_ANI_THRESHOLD else "normal",
                     )
             else:
                 af_row = float(af[i, j]) / 100.0
@@ -384,7 +385,7 @@ def _draw_tree_triangle(
                     ha="center",
                     va="center",
                     color=t_col,
-                    fontweight="bold" if val >= 95.0 else "normal",
+                    fontweight="bold" if val >= ICTV_SPECIES_ANI_THRESHOLD else "normal",
                 )
 
     # 右上方附连续 ANI 图例色条

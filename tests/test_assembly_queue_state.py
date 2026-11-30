@@ -11,7 +11,7 @@ import pytest
 
 from src.backend.routes import assembly as assembly_route
 from src.backend.utils import persistent_queue as pq_mod
-from src.backend.utils.assembly_db import AssemblyDB
+from src.core.assembly_db import AssemblyDB
 from src.backend.utils.persistent_queue import PersistentAssemblyQueue
 
 pytestmark = pytest.mark.offline

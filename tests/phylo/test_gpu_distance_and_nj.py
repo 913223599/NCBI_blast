@@ -129,7 +129,7 @@ def test_cuda_tree_clustering_matches_cpu_nj_bionj_upgma(tmp_path: Path):
         should_use_cuda_for_tree,
     )
     from src.phylo.pipeline.postprocess import parse_newick
-    from src.phylo.runtime.resource_guard import GpuGuard
+    from src.core.resource_guard import GpuGuard
 
     n = 80
     labels = [f"T{i:03d}" for i in range(n)]

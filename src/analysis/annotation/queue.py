@@ -9,7 +9,6 @@
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
@@ -27,7 +26,10 @@ class AnnotationQueue(BasePausableSerialQueue):
     _instance: Optional["AnnotationQueue"] = None
     _initialized: bool
     broadcast_label = "annotation_queue_broadcast"
+    engine_label = "Annotation"
     _broadcast_on_pause_resume = True
+    _pause_log_message = "[QUEUE] Queue paused."
+    _resume_log_message = "[QUEUE] Queue resumed."
 
     def __new__(cls) -> "AnnotationQueue":
         if cls._instance is None:
@@ -42,54 +44,41 @@ class AnnotationQueue(BasePausableSerialQueue):
         self._init_base_state()
         self._initialized = True
 
+    def _get_db(self) -> Any:
+        return annotation_db
+
     def _clean_gpu_cache(self) -> None:
         """安全回收 GPU 显存，防止混合计算库显存溢出"""
-        release_gpu_memory()
+        self.release_gpu_memory()
 
     async def start_workers(self, processor_func: Callable[[Dict[str, Any]], Awaitable[None]]) -> None:
         """
         启动队列处理器 (包含服务重启状态自愈)
         :param processor_func: 实际执行注释管线的异步回调
         """
-        self._ensure_queue()
-        self._processor = processor_func
-
-        if self._is_running:
-            return
-
-        self._is_running = True
-        logger.info("[QUEUE] Annotation queue engine initializing...")
-
-        try:
-            exclude_ids = [self._current_task_id] if self._current_task_id else []
-            annotation_db.reset_interrupted_tasks(exclude_task_ids=exclude_ids)
-            logger.info("[QUEUE] Previous interrupted running tasks reconciled to cancelled.")
-        except Exception as e:
-            logger.warning(f"[QUEUE] Self-healing reset error: {e}")
-
-        self._worker_task = asyncio.create_task(self._worker_loop())
-        await self._broadcast_status()
-        logger.info("[QUEUE] Annotation queue engine worker started successfully.")
+        already_running = (
+            self._is_running
+            and self._worker_task is not None
+            and not self._worker_task.done()
+            and self._get_running_loop_or_none() is getattr(self, "_loop", None)
+        )
+        if not already_running:
+            logger.info("[QUEUE] Annotation queue engine initializing...")
+        await super().start_workers(processor_func)
+        if not already_running:
+            logger.info("[QUEUE] Annotation queue engine worker started successfully.")
 
     async def add_task(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """将新注释任务加入等待队列"""
-        queue, new_task_event, _ = self._get_queue_parts()
         task_id = payload.get("task_id")
-        if not task_id or not isinstance(task_id, str):
+        accepted, position, is_duplicate = await self._enqueue_payload(payload)
+        if not accepted:
             return {"success": False, "error": "Missing or invalid task_id in payload"}
-
-        if task_id in self._queued_ids:
-            logger.info(f"[QUEUE] Task {task_id} is already queued, ignoring duplicate.")
+        if is_duplicate:
+            logger.info("[QUEUE] Task %s is already queued, ignoring duplicate.", task_id)
             return {"success": True, "task_id": task_id, "status": "queued"}
 
-        self._queued_ids.add(task_id)
-        queue.append(payload)
-        new_task_event.set()
-
-        position = len(queue)
-        logger.info(f"[QUEUE] Task enqueued: {task_id}, position: #{position}")
-
-        await self._broadcast_status()
+        logger.info("[QUEUE] Task enqueued: %s, position: #%s", task_id, position)
         return {
             "success": True,
             "task_id": task_id,
@@ -101,76 +90,63 @@ class AnnotationQueue(BasePausableSerialQueue):
         current_task = annotation_db.get_task(task_id)
         if not current_task or current_task.get("status") in ("cancelled", "failed", "completed"):
             logger.info(
-                f"[QUEUE] Task {task_id} status is "
-                f"{current_task.get('status') if current_task else 'None'}, skipping execution."
+                "[QUEUE] Task %s status is %s, skipping execution.",
+                task_id,
+                current_task.get("status") if current_task else "None",
             )
             return False
 
-        logger.info(f"[QUEUE] Dispatching annotation task: {task_id}")
+        logger.info("[QUEUE] Dispatching annotation task: %s", task_id)
         annotation_db.update_progress(task_id, 5, "正在初始化注释工作区与输入序列...", "running")
         await self._broadcast_status()
-        self._clean_gpu_cache()
         return True
 
     async def _on_dispatch_cancelled(self, task_id: str) -> None:
-        logger.warning(f"[QUEUE] Task {task_id} was cancelled during execution.")
+        logger.warning("[QUEUE] Task %s was cancelled during execution.", task_id)
         annotation_db.mark_cancelled(task_id)
 
     async def _on_dispatch_error(self, task_id: str, exc: Exception) -> None:
-        logger.error(f"[QUEUE] Task {task_id} execution failure: {exc}", exc_info=True)
+        logger.error("[QUEUE] Task %s execution failure: %s", task_id, exc, exc_info=True)
         annotation_db.mark_failed(task_id, str(exc))
 
     async def _after_dispatch(self, task_id: str) -> None:
-        self._clean_gpu_cache()
-        logger.info(f"[QUEUE] Task {task_id} lifecycle finished.")
+        logger.info("[QUEUE] Task %s lifecycle finished.", task_id)
 
     def remove_task_from_queue(self, task_id: str) -> bool:
         """从等待队列中移除指定任务"""
         if self._remove_task_inplace(task_id):
             annotation_db.mark_cancelled(task_id)
             self._schedule_broadcast()
-            logger.info(f"[QUEUE] Task {task_id} removed from waiting queue.")
+            logger.info("[QUEUE] Task %s removed from waiting queue.", task_id)
             return True
         return False
 
     def reorder_queue(self, task_ids: List[str]) -> None:
         """根据传入的 task_id 列表对等待队列进行重排"""
         super().reorder_queue(task_ids)
-        logger.info(f"[QUEUE] Waiting queue reordered: {len(self._queue or [])} tasks.")
+        logger.info("[QUEUE] Waiting queue reordered: %s tasks.", len(self._queue or []))
 
-    def pause(self) -> None:
-        """暂停队列派发"""
-        was_paused = self._paused
-        super().pause()
-        if not was_paused:
-            logger.info("[QUEUE] Queue paused.")
-
-    def resume(self) -> None:
-        """恢复队列派发"""
-        was_paused = self._paused
-        super().resume()
-        if was_paused:
-            logger.info("[QUEUE] Queue resumed.")
-
-    async def get_queue_status(self) -> Dict[str, Any]:
-        """获取当前队列状态快照"""
-        waiting_tasks = []
+    def get_queue_snapshot(self) -> Dict[str, Any]:
+        """生成标准化队列快照，完整保留既有字段并补齐跨工作台统一字段。"""
+        waiting_tasks: List[Dict[str, Any]] = []
         for idx, item in enumerate(self._queue or []):
             tid = item.get("task_id")
             if not tid or not isinstance(tid, str):
                 continue
             meta = annotation_db.get_task(tid) or {}
-            waiting_tasks.append({
-                "task_id": tid,
-                "task_name": meta.get("task_name") or item.get("task_name") or tid,
-                "sample_type": meta.get("sample_type") or item.get("sample_type", "BACTERIA"),
-                "engine": meta.get("engine") or item.get("engine", "auto"),
-                "status": "queued",
-                "position": idx + 1,
-                "created_at": meta.get("created_at", ""),
-            })
+            waiting_tasks.append(
+                {
+                    "task_id": tid,
+                    "task_name": meta.get("task_name") or item.get("task_name") or tid,
+                    "sample_type": meta.get("sample_type") or item.get("sample_type", "BACTERIA"),
+                    "engine": meta.get("engine") or item.get("engine", "auto"),
+                    "status": "queued",
+                    "position": idx + 1,
+                    "created_at": meta.get("created_at", ""),
+                }
+            )
 
-        current_info = None
+        current_info: Optional[Dict[str, Any]] = None
         if self._current_task_id:
             curr_meta = annotation_db.get_task(self._current_task_id) or {}
             current_info = {
@@ -181,22 +157,33 @@ class AnnotationQueue(BasePausableSerialQueue):
                 "current_step": curr_meta.get("current_step", ""),
             }
 
-        return {
-            "is_busy": self._current_task_id is not None,
-            "is_paused": self._paused,
-            "current_task": current_info,
-            "waiting_count": len(waiting_tasks),
-            "waiting_tasks": waiting_tasks,
-        }
+        return self._build_standard_snapshot(
+            running_tasks=[current_info] if current_info is not None else [],
+            waiting_tasks=waiting_tasks,
+            paused=self._paused,
+            max_workers=self.max_workers,
+            id_key="task_id",
+            current_task_id=self._current_task_id,
+            extra={
+                "is_busy": self._current_task_id is not None,
+                "is_paused": self._paused,
+                "current_task": current_info,
+            },
+        )
+
+    async def get_queue_status(self) -> Dict[str, Any]:
+        """获取当前队列状态快照"""
+        return self.get_queue_snapshot()
 
     async def _broadcast_status(self) -> None:
         """广播最新队列状态快照给前端"""
         try:
-            snapshot = await self.get_queue_status()
+            snapshot = self.get_queue_snapshot()
             broadcaster.broadcast_sync("annotation_queue_status", snapshot)
-        except Exception as e:
-            logger.debug(f"[QUEUE] Broadcast queue status error: {e}")
+        except Exception as exc:
+            logger.debug("[QUEUE] Broadcast queue status error: %s", exc)
 
 
 # 全局单例
 annotation_queue = AnnotationQueue()
+__all__ = ["AnnotationQueue", "annotation_queue", "release_gpu_memory"]

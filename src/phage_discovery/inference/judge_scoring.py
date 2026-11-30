@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 from ..student.judge_calibration import apply_blended_logit_calibration
 from ..student.orf_functional_judge import (
     JUDGE_CLASS_NAMES,

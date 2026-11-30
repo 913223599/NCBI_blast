@@ -12,14 +12,17 @@ from typing import Any, Callable, Dict, List, Optional, Set
 
 import numpy as np
 
+from ....core.bio_runtime.upgma import (
+    GPU_TREE_MIN_FREE_VRAM_MB as GPU_TREE_MIN_FREE_VRAM_MB,
+    GPU_TREE_MIN_TAXA as GPU_TREE_MIN_TAXA,
+    should_use_cuda_for_upgma,
+    upgma_cluster_from_distance,
+)
 from ...models.errors import InvalidInputError, PhyloCancelledError
-from ...runtime.resource_guard import GpuGuard, get_safe_cpu_budget
+from ....core.resource_guard import GpuGuard, get_safe_cpu_budget
 from ..distance.matrix_gpu import DistanceMatrixCalculator, encode_alignment
 
 logger = logging.getLogger("phylo.nj")
-
-GPU_TREE_MIN_TAXA = 64
-GPU_TREE_MIN_FREE_VRAM_MB = 512
 
 
 @dataclass
@@ -46,82 +49,21 @@ def _node_to_newick(node: _Node, is_root: bool = True) -> str:
 
 def should_use_cuda_for_tree(n: int, use_gpu: bool) -> bool:
     """判定当前矩阵规模与空闲显存是否适合启用 PyTorch CUDA 聚类加速。"""
-    if not use_gpu or n < GPU_TREE_MIN_TAXA:
-        return False
-    gpu_info = GpuGuard.probe()
-    if not gpu_info.get("available"):
-        return False
-    free_vram_mb = int(gpu_info.get("free_vram_mb", 0))
-    if free_vram_mb < GPU_TREE_MIN_FREE_VRAM_MB:
-        return False
-    est_bytes = 3 * 8 * n * n + n * n
-    budget_bytes = int(free_vram_mb * 0.4 * 1024 * 1024)
-    return est_bytes <= budget_bytes
+    return should_use_cuda_for_upgma(n, use_gpu)
 
 
-def _build_upgma_tree_cuda(ids: List[str], dist_matrix: np.ndarray) -> _Node:
-    """PyTorch CUDA 原地槽位复用加速 UPGMA 超度量聚类。"""
-    import torch
-
-    n = len(ids)
-    if n < 3:
-        raise InvalidInputError(f"距离法构树至少需要 3 条序列，当前仅 {n} 条。")
-
-    D_np = np.array(dist_matrix, dtype=np.float64, copy=True)
-    D_np = 0.5 * (D_np + D_np.T)
-    D_np = np.maximum(0.0, D_np)
-    np.fill_diagonal(D_np, np.inf)
-
-    nodes: List[_Node] = [_Node(name=sid) for sid in ids]
-    sizes: List[int] = [1] * n
-    heights: List[float] = [0.0] * n
-
-    device = torch.device("cuda")
-    D: Any = None
-    active: Any = None
-    rem: Any = None
-    d_new: Any = None
-
-    try:
-        with torch.no_grad():
-            D = torch.from_numpy(D_np).to(device=device, dtype=torch.float64)
-            active = torch.ones(n, dtype=torch.bool, device=device)
-
-            for step in range(n - 1):
-                flat_idx = int(torch.argmin(D).item())
-                i, j = divmod(flat_idx, n)
-                if i > j:
-                    i, j = j, i
-
-                d_ij = float(D[i, j].item())
-                new_height = max(heights[i], heights[j], 0.5 * d_ij)
-                nodes[i].length = max(0.0, new_height - heights[i])
-                nodes[j].length = max(0.0, new_height - heights[j])
-                merged = _Node(children=[nodes[i], nodes[j]])
-
-                w_i = float(sizes[i])
-                w_j = float(sizes[j])
-                nodes[i] = merged
-                sizes[i] = sizes[i] + sizes[j]
-                heights[i] = new_height
-                active[j] = False
-
-                if step < n - 2:
-                    rem = active.clone()
-                    rem[i] = False
-                    d_new = torch.clamp((w_i * D[i, rem] + w_j * D[j, rem]) / (w_i + w_j), min=0.0)
-                    D[i, :] = float("inf")
-                    D[:, i] = float("inf")
-                    D[i, rem] = d_new
-                    D[rem, i] = d_new
-                    D[j, :] = float("inf")
-                    D[:, j] = float("inf")
-
-            root_idx = int(torch.nonzero(active, as_tuple=False).flatten()[0].item())
-            return nodes[root_idx]
-    finally:
-        del D, active, rem, d_new
-        GpuGuard.release_vram()
+def _tree_dict_to_node(tree_dict: Dict[str, Any], *, is_root: bool = True) -> _Node:
+    children_dicts = tree_dict.get("children") or []
+    if not children_dicts:
+        return _Node(
+            name=str(tree_dict.get("name") or ""),
+            length=0.0 if is_root else float(tree_dict.get("length", 0.0)),
+        )
+    return _Node(
+        name=None,
+        length=0.0 if is_root else float(tree_dict.get("length", 0.0)),
+        children=[_tree_dict_to_node(ch, is_root=False) for ch in children_dicts],
+    )
 
 
 def _build_nj_bionj_tree_cuda(
@@ -249,75 +191,22 @@ def build_upgma_tree_from_distance_matrix(
 ) -> _Node:
     """
     向量化实现 UPGMA（超度量算数平均聚类）：
-    当满足显存与规模条件且 use_gpu=True 时启用 PyTorch CUDA 加速，否则走 NumPy CPU。
+    委托 src.core.bio_runtime.upgma 执行，满足条件且 use_gpu=True 时自动启用 CUDA 加速。
     保证所有叶节点到根节点的路径高度相等，适合千株级 ViPTree 风格环形外缘齐平可视化。
     """
     n = len(ids)
     if n < 3:
         raise InvalidInputError(f"距离法构树至少需要 3 条序列，当前仅 {n} 条。")
 
-    if should_use_cuda_for_tree(n, use_gpu):
-        try:
-            return _build_upgma_tree_cuda(ids, dist_matrix)
-        except Exception as exc:
-            logger.warning(f"CUDA UPGMA 聚类回退至 NumPy CPU 引擎: {exc}")
-            GpuGuard.release_vram()
+    try:
+        res = upgma_cluster_from_distance(dist_matrix, ids, use_gpu=use_gpu)
+    except ValueError as exc:
+        raise InvalidInputError(str(exc)) from exc
 
-    D = np.array(dist_matrix, dtype=np.float64, copy=True)
-    D = 0.5 * (D + D.T)
-    D = np.maximum(0.0, D)
-    np.fill_diagonal(D, 0.0)
-
-    nodes: List[_Node] = [_Node(name=sid) for sid in ids]
-    sizes: List[int] = [1] * n
-    heights: List[float] = [0.0] * n
-
-    while len(nodes) > 1:
-        r = len(nodes)
-        Q = D.copy()
-        np.fill_diagonal(Q, np.inf)
-        flat_idx = int(np.argmin(Q))
-        i, j = divmod(flat_idx, r)
-        if i > j:
-            i, j = j, i
-
-        d_ij = float(D[i, j])
-        new_height = max(heights[i], heights[j], 0.5 * d_ij)
-        nodes[i].length = max(0.0, new_height - heights[i])
-        nodes[j].length = max(0.0, new_height - heights[j])
-        merged = _Node(children=[nodes[i], nodes[j]])
-
-        mask = np.ones(r, dtype=bool)
-        mask[i] = False
-        mask[j] = False
-
-        if r == 2:
-            nodes = [merged]
-            break
-
-        w_i = float(sizes[i])
-        w_j = float(sizes[j])
-        d_new = (w_i * D[i, mask] + w_j * D[j, mask]) / (w_i + w_j)
-        d_new = np.maximum(0.0, d_new)
-
-        rem_nodes = [nodes[idx] for idx in range(r) if mask[idx]]
-        rem_nodes.append(merged)
-        rem_sizes = [sizes[idx] for idx in range(r) if mask[idx]]
-        rem_sizes.append(sizes[i] + sizes[j])
-        rem_heights = [heights[idx] for idx in range(r) if mask[idx]]
-        rem_heights.append(new_height)
-
-        D_sub = D[np.ix_(mask, mask)]
-        D_next = np.zeros((r - 1, r - 1), dtype=np.float64)
-        D_next[:-1, :-1] = D_sub
-        D_next[:-1, -1] = d_new
-        D_next[-1, :-1] = d_new
-        D = D_next
-        nodes = rem_nodes
-        sizes = rem_sizes
-        heights = rem_heights
-
-    return nodes[0]
+    tree_dict = res.get("tree_dict")
+    if not isinstance(tree_dict, dict):
+        raise InvalidInputError("UPGMA 聚类未能生成有效的树结构")
+    return _tree_dict_to_node(tree_dict, is_root=True)
 
 
 def build_tree_from_distance_matrix(

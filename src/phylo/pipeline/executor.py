@@ -13,9 +13,11 @@ import logging
 import threading
 import time
 import uuid
+from collections import deque
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from ..core.checkpoint import CheckpointManager, StageCache
 from ..core.eta_estimator import PhyloEtaEstimator
@@ -41,7 +43,7 @@ from ..models.schemas import (
     SequenceProfile,
     StageState,
 )
-from ..runtime.resource_guard import GpuGuard, get_safe_cpu_budget, get_total_logical_cores
+from ...core.resource_guard import GpuGuard, get_safe_cpu_budget, get_total_logical_cores
 from ..runtime.tool_registry import get_tool_registry
 from ..storage.archive_store import PhyloArchiveStore, get_phylo_store
 from .phage_workflow import PhageTaxonomyWorkflow, run_ani_screening
@@ -50,6 +52,44 @@ from .postprocess import compute_tree_metrics, reroot_midpoint, reroot_outgroup
 logger = logging.getLogger("phylo.executor")
 
 EventCallback = Callable[[str, Dict[str, Any]], None]
+
+
+@dataclass
+class _PendingJobEntry:
+    job_id: str
+    queued_fasta_path: Path
+    cancel_event: threading.Event
+
+
+def _write_queued_fasta(fasta_path: Path, records: List[Tuple[str, str]]) -> None:
+    """将解析后的序列记录流式快照落盘为 FASTA，防止排队期间工作区变更且避免内存囤积。"""
+    fasta_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(fasta_path, "w", encoding="utf-8", newline="\n") as fh:
+        for seq_id, seq in records:
+            safe_id = " ".join(str(seq_id).splitlines()).strip()
+            fh.write(f">{safe_id}\n{seq}\n")
+
+
+def _read_queued_fasta(fasta_path: Path) -> List[Tuple[str, str]]:
+    """从 queued_input.fasta 快照流式恢复 (seq_id, seq) 序列列表。"""
+    records: List[Tuple[str, str]] = []
+    cur_id: Optional[str] = None
+    seq_parts: List[str] = []
+    with open(fasta_path, "r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if cur_id is not None and seq_parts:
+                    records.append((cur_id, "".join(seq_parts)))
+                cur_id = line[1:].strip()
+                seq_parts = []
+            else:
+                seq_parts.append(line)
+        if cur_id is not None and seq_parts:
+            records.append((cur_id, "".join(seq_parts)))
+    return records
 
 
 class _ActiveJobHandle:
@@ -79,18 +119,31 @@ class PhyloJobExecutor:
         self,
         store: Optional[PhyloArchiveStore] = None,
         on_event: Optional[EventCallback] = None,
+        max_concurrent_jobs: Optional[int] = None,
+        max_queue_size: Optional[int] = None,
     ) -> None:
         if getattr(self, "_initialized", False):
             if store is not None:
                 self.store = store
             if on_event is not None:
                 self.on_event = on_event
+            if max_concurrent_jobs is not None:
+                self.max_concurrent_jobs = max(1, int(max_concurrent_jobs))
+            if max_queue_size is not None:
+                self.max_queue_size = max(1, int(max_queue_size))
             return
         self._initialized = True
         self.store = store or get_phylo_store()
         self.on_event: Optional[EventCallback] = on_event
+        self.max_concurrent_jobs: int = (
+            max(1, int(max_concurrent_jobs)) if max_concurrent_jobs is not None else 1
+        )
+        self.max_queue_size: int = (
+            max(1, int(max_queue_size)) if max_queue_size is not None else 16
+        )
         self._jobs_lock = threading.Lock()
         self._active_jobs: Dict[str, _ActiveJobHandle] = {}
+        self._pending_queue: Deque[_PendingJobEntry] = deque()
         try:
             recovered = self.store.recover_interrupted_jobs()
             if recovered > 0:
@@ -282,77 +335,219 @@ class PhyloJobExecutor:
             scope=scope or DeliveryScopeConfig(),
         )
 
+    def get_queue_snapshot(self) -> Dict[str, Any]:
+        """获取当前进化树任务运行槽位与等待队列快照。"""
+        with self._jobs_lock:
+            running_ids = list(self._active_jobs.keys())
+            pending_ids = [entry.job_id for entry in self._pending_queue]
+            max_conc = self.max_concurrent_jobs
+            max_q = self.max_queue_size
+
+        queued_jobs: List[Dict[str, Any]] = []
+        for idx, jid in enumerate(pending_ids, start=1):
+            rec = self.store.get_job(jid)
+            queued_jobs.append(
+                {
+                    "job_id": jid,
+                    "title": rec.title if rec else jid,
+                    "status": "pending",
+                    "queue_position": idx,
+                    "created_at": rec.created_at if rec else 0.0,
+                }
+            )
+
+        return {
+            "max_concurrent_jobs": max_conc,
+            "max_queue_size": max_q,
+            "is_busy": len(running_ids) >= max_conc or len(queued_jobs) > 0,
+            "running_count": len(running_ids),
+            "queued_count": len(queued_jobs),
+            "running_jobs": running_ids,
+            "queued_jobs": queued_jobs,
+        }
+
+    def _emit_queue_update(self) -> None:
+        self._emit("phylo_queue_update", self.get_queue_snapshot())
+
+    def _sync_pending_positions_to_store(self, pending_ids: List[str]) -> None:
+        for idx, jid in enumerate(pending_ids, start=1):
+            try:
+                rec = self.store.get_job(jid)
+                if rec is not None and rec.status == "pending" and rec.queue_position != idx:
+                    rec.queue_position = idx
+                    rec.message = f"前面已有任务在运行，当前排队第 {idx} 位..."
+                    self.store.save_job(rec)
+            except Exception as exc:
+                logger.debug("更新排队位置失败 (%s): %s", jid, exc)
+
+    def _dispatch_next_locked(self) -> Tuple[Optional[threading.Thread], List[str]]:
+        """在持有 self._jobs_lock 时尝试从等待队列拉起下一个未取消任务。"""
+        while len(self._active_jobs) < self.max_concurrent_jobs and self._pending_queue:
+            entry = self._pending_queue.popleft()
+            if entry.cancel_event.is_set():
+                continue
+            handle = _ActiveJobHandle(job_id=entry.job_id, cancel_event=entry.cancel_event)
+            self._active_jobs[entry.job_id] = handle
+            worker = threading.Thread(
+                target=self._run_job_worker,
+                args=(entry.job_id, None, handle),
+                kwargs={"dispatch_next": True},
+                name=f"phylo-worker-{entry.job_id}",
+                daemon=True,
+            )
+            handle.thread = worker
+            remaining_ids = [item.job_id for item in self._pending_queue]
+            return worker, remaining_ids
+        return None, [item.job_id for item in self._pending_queue]
+
     # ─── 提交与取消 ─────────────────────────────────────────
     def submit_job(self, config: PhyloJobConfig) -> PhyloJobRecord:
         with self._jobs_lock:
-            if self._active_jobs:
-                running_id = next(iter(self._active_jobs.keys()))
-                raise PhyloError(f"已有分析任务正在运行 ({running_id})，请先等待完成或手动终止。", code="JOB_CONFLICT")
-
-            paths = self.store.get_workspace_paths(config.files)
-            if not paths:
-                raise InvalidInputError("工作区为空，请先上传或导入序列。")
-
-            profile, records = SequenceProfiler.profile_files(paths)
-            resolved_track: str = (
-                profile.recommended_track if config.track == "auto" else config.track
-            )
-            if resolved_track not in ("genome", "gene", "phage_taxonomy"):
-                resolved_track = "gene"
-
-            min_required = 1 if resolved_track == "phage_taxonomy" else 3
-            if profile.sequence_count < min_required:
-                raise InvalidInputError(
-                    f"有效序列不足 {min_required} 条（当前 {profile.sequence_count} 条），无法启动分析。"
+            if (
+                len(self._active_jobs) >= self.max_concurrent_jobs
+                and len(self._pending_queue) >= self.max_queue_size
+            ):
+                raise PhyloError(
+                    f"进化树分析等待队列已满（最大排队数 {self.max_queue_size}），请稍后再试。",
+                    code="QUEUE_FULL",
                 )
 
-            job_id = f"phylo_{datetime.now().strftime('%y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-            job_dir = self.store.jobs_dir / job_id
-            job_dir.mkdir(parents=True, exist_ok=True)
+        paths = self.store.get_workspace_paths(config.files)
+        if not paths:
+            raise InvalidInputError("工作区为空，请先上传或导入序列。")
 
-            title = (config.title or "").strip() or (
-                paths[0].stem if len(paths) == 1 else f"{paths[0].stem} 等 {len(paths)} 个文件"
-            )
-            stages = self._build_initial_stages(resolved_track, config)
-            record = PhyloJobRecord(
-                job_id=job_id,
-                title=title,
-                status="pending",
-                resolved_track=resolved_track,  # type: ignore[arg-type]
-                config=config,
-                profile=profile,
-                stages=stages,
-                progress=0,
-                current_stage="pending",
-                message="任务已入队，准备启动...",
-                created_at=time.time(),
-                job_dir=str(job_dir),
-            )
-            self.store.save_job(record)
-
-            cancel_event = threading.Event()
-            handle = _ActiveJobHandle(job_id=job_id, cancel_event=cancel_event)
-            self._active_jobs[job_id] = handle
-
-        worker = threading.Thread(
-            target=self._run_job_worker,
-            args=(job_id, records, handle),
-            name=f"phylo-worker-{job_id}",
-            daemon=True,
+        profile, records = SequenceProfiler.profile_files(paths)
+        resolved_track: str = (
+            profile.recommended_track if config.track == "auto" else config.track
         )
-        handle.thread = worker
-        worker.start()
+        if resolved_track not in ("genome", "gene", "phage_taxonomy"):
+            resolved_track = "gene"
+
+        min_required = 1 if resolved_track == "phage_taxonomy" else 3
+        if profile.sequence_count < min_required:
+            raise InvalidInputError(
+                f"有效序列不足 {min_required} 条（当前 {profile.sequence_count} 条），无法启动分析。"
+            )
+
+        job_id = f"phylo_{datetime.now().strftime('%y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        job_dir = self.store.jobs_dir / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+
+        title = (config.title or "").strip() or (
+            paths[0].stem if len(paths) == 1 else f"{paths[0].stem} 等 {len(paths)} 个文件"
+        )
+        stages = self._build_initial_stages(resolved_track, config)
+
+        worker_to_start: Optional[threading.Thread] = None
+        should_emit_queue = False
+
+        with self._jobs_lock:
+            if len(self._active_jobs) < self.max_concurrent_jobs:
+                record = PhyloJobRecord(
+                    job_id=job_id,
+                    title=title,
+                    status="pending",
+                    resolved_track=resolved_track,  # type: ignore[arg-type]
+                    config=config,
+                    profile=profile,
+                    stages=stages,
+                    progress=0,
+                    current_stage="pending",
+                    queue_position=None,
+                    message="任务已入队，准备启动...",
+                    created_at=time.time(),
+                    job_dir=str(job_dir),
+                )
+                self.store.save_job(record)
+
+                cancel_event = threading.Event()
+                handle = _ActiveJobHandle(job_id=job_id, cancel_event=cancel_event)
+                self._active_jobs[job_id] = handle
+                worker_to_start = threading.Thread(
+                    target=self._run_job_worker,
+                    args=(job_id, records, handle),
+                    kwargs={"dispatch_next": True},
+                    name=f"phylo-worker-{job_id}",
+                    daemon=True,
+                )
+                handle.thread = worker_to_start
+            elif len(self._pending_queue) < self.max_queue_size:
+                queued_fasta = job_dir / "queued_input.fasta"
+                _write_queued_fasta(queued_fasta, records)
+                cancel_event = threading.Event()
+                self._pending_queue.append(
+                    _PendingJobEntry(
+                        job_id=job_id,
+                        queued_fasta_path=queued_fasta,
+                        cancel_event=cancel_event,
+                    )
+                )
+                queue_pos = len(self._pending_queue)
+                record = PhyloJobRecord(
+                    job_id=job_id,
+                    title=title,
+                    status="pending",
+                    resolved_track=resolved_track,  # type: ignore[arg-type]
+                    config=config,
+                    profile=profile,
+                    stages=stages,
+                    progress=0,
+                    current_stage="pending",
+                    queue_position=queue_pos,
+                    message=f"前面已有任务在运行，当前排队第 {queue_pos} 位...",
+                    created_at=time.time(),
+                    job_dir=str(job_dir),
+                )
+                self.store.save_job(record)
+                should_emit_queue = True
+            else:
+                raise PhyloError(
+                    f"进化树分析等待队列已满（最大排队数 {self.max_queue_size}），请稍后再试。",
+                    code="QUEUE_FULL",
+                )
+
+        if worker_to_start is not None:
+            worker_to_start.start()
+        if should_emit_queue:
+            self._emit_queue_update()
         return record
 
     def cancel_job(self, job_id: str, wait_timeout: float = 0.0) -> bool:
+        removed_pending = False
+        remaining_pending_ids: List[str] = []
         with self._jobs_lock:
-            handle = self._active_jobs.get(job_id)
-            runner = handle.active_runner if handle is not None else None
+            for item in list(self._pending_queue):
+                if item.job_id == job_id:
+                    item.cancel_event.set()
+                    self._pending_queue.remove(item)
+                    removed_pending = True
+                    break
+            if removed_pending:
+                remaining_pending_ids = [item.job_id for item in self._pending_queue]
+                handle = None
+                runner = None
+            else:
+                handle = self._active_jobs.get(job_id)
+                runner = handle.active_runner if handle is not None else None
+
+        if removed_pending:
+            rec = self.store.get_job(job_id)
+            if rec is not None:
+                rec.status = "cancelled"
+                rec.queue_position = None
+                rec.finished_at = time.time()
+                rec.message = "排队中的任务已取消"
+                self.store.save_job(rec)
+            self._sync_pending_positions_to_store(remaining_pending_ids)
+            self._emit("phylo_cancelled", {"job_id": job_id, "message": "排队中的任务已取消"})
+            self._emit_queue_update()
+            return True
 
         if handle is None:
             rec = self.store.get_job(job_id)
             if rec and rec.status in ("pending", "running"):
                 rec.status = "cancelled"
+                rec.queue_position = None
                 rec.finished_at = time.time()
                 rec.message = "任务已标记取消"
                 self.store.save_job(rec)
@@ -433,7 +628,7 @@ class PhyloJobExecutor:
         )
         self.store.save_job(record)
         handle = _ActiveJobHandle(job_id=job_id, cancel_event=threading.Event())
-        self._run_job_worker(job_id, records, handle)
+        self._run_job_worker(job_id, records, handle, dispatch_next=False)
         return self.store.get_job(job_id) or record
 
     def _execute_genome_track(
@@ -705,25 +900,61 @@ class PhyloJobExecutor:
         log_fn(f"任务完成，共 {metrics.leaf_count} 个叶节点，总耗时 {record.elapsed_sec:.2f}s")
         self._emit("phylo_finished", {"job_id": job_id, "record": record.model_dump()})
 
+    def _release_and_dispatch(self, job_id: str, dispatch_next: bool) -> None:
+        next_worker: Optional[threading.Thread] = None
+        remaining_ids: List[str] = []
+        with self._jobs_lock:
+            self._active_jobs.pop(job_id, None)
+            if dispatch_next:
+                next_worker, remaining_ids = self._dispatch_next_locked()
+        if remaining_ids:
+            self._sync_pending_positions_to_store(remaining_ids)
+        if next_worker is not None:
+            next_worker.start()
+        if dispatch_next and (next_worker is not None or remaining_ids):
+            self._emit_queue_update()
+
+    @staticmethod
+    def _resolve_worker_records(
+        job_dir: Path,
+        records: Optional[List[Tuple[str, str]]],
+        cancel_ev: threading.Event,
+    ) -> List[Tuple[str, str]]:
+        if cancel_ev.is_set():
+            raise PhyloCancelledError("任务在启动前被取消")
+        if records is not None:
+            return records
+        queued_fasta = job_dir / "queued_input.fasta"
+        if not queued_fasta.is_file():
+            raise InvalidInputError("排队任务输入序列快照缺失，无法恢复执行。")
+        return _read_queued_fasta(queued_fasta)
+
     def _run_job_worker(
         self,
         job_id: str,
-        records: List[tuple[str, str]],
+        records: Optional[List[Tuple[str, str]]],
         handle: _ActiveJobHandle,
+        *,
+        dispatch_next: bool = True,
     ) -> None:
         loaded_record = self.store.get_job(job_id)
         if loaded_record is None:
+            self._release_and_dispatch(job_id, dispatch_next)
             return
         record: PhyloJobRecord = loaded_record
         job_dir = Path(record.job_dir)
         ckp = CheckpointManager(job_dir)
         cache = StageCache(self.store.cache_dir)
         start_ts = time.time()
+        was_queued = record.queue_position is not None
         record.status = "running"
+        record.queue_position = None
         record.started_at = start_ts
         with handle.lock:
             handle.live_record = record
         self.store.save_job(record)
+        if was_queued:
+            self._emit_queue_update()
 
         log_path = job_dir / "job.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -819,12 +1050,13 @@ class PhyloJobExecutor:
 
         try:
             cancel_ev = handle.cancel_event
-            prof = record.profile or SequenceProfiler.profile_records(records)
+            resolved_records = self._resolve_worker_records(job_dir, records, cancel_ev)
+            prof = record.profile or SequenceProfiler.profile_records(resolved_records)
 
             if record.resolved_track == "phage_taxonomy":
                 PhageTaxonomyWorkflow.execute(
                     record=record,
-                    records=records,
+                    records=resolved_records,
                     job_dir=job_dir,
                     ckp=ckp,
                     cache=cache,
@@ -847,7 +1079,7 @@ class PhyloJobExecutor:
             _stage_update("preprocess", "running", 10, "执行序列质控与安全短 ID 编码...")
             sanitized_fasta = job_dir / "sanitized.fasta"
             id_map_path = job_dir / "id_map.json"
-            _, codec = SequenceProfiler.write_sanitized_fasta(records, sanitized_fasta, id_map_path)
+            _, codec = SequenceProfiler.write_sanitized_fasta(resolved_records, sanitized_fasta, id_map_path)
             ckp.set_artifact("sanitized_fasta", str(sanitized_fasta))
             ckp.set_artifact("id_map", str(id_map_path))
             _log(f"序列预处理完成: {prof.sequence_count} 条 {prof.mol_type.upper()} 序列 (最长 {prof.max_length:,} bp)")
@@ -961,8 +1193,7 @@ class PhyloJobExecutor:
             GpuGuard.release_vram()
             with handle.lock:
                 handle.live_record = None
-            with self._jobs_lock:
-                self._active_jobs.pop(job_id, None)
+            self._release_and_dispatch(job_id, dispatch_next)
 
     def reroot_saved_job(self, job_id: str, mode: str = "midpoint", node_name: Optional[str] = None) -> PhyloJobRecord:
         from ..delivery.label_formatter import enrich_node_metadata

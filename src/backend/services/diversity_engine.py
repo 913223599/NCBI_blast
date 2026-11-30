@@ -20,7 +20,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from ...utils.resource_guard import get_safe_cpu_budget, get_total_logical_cores
+from ...core.resource_guard import get_safe_cpu_budget, get_total_logical_cores
 from .diversity_filter import DiversityNoiseFilter
 from .diversity_metrics import (
     calc_alpha_diversity,

@@ -28,8 +28,8 @@ async def get_annotations(hashes: str):
     from ...utils.translation.biology_translator import get_global_biology_translator
     try:
         hash_list = json.loads(hashes)
-        from ...workbench.models.annotation_manager import get_annotation_manager
-        am = get_annotation_manager()
+        from ...blast.label_cache import get_blast_label_cache
+        am = get_blast_label_cache()
         mapping = am.get_annotations_by_hashes(hash_list)
         
         raw_names = []

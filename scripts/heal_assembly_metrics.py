@@ -13,8 +13,8 @@ project_root = Path(__file__).resolve().parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
-from src.backend.utils.assembly_db import assembly_db
-from src.backend.utils.assembly_storage import AssemblyStorage
+from src.core.assembly_db import assembly_db
+from src.core.assembly_storage import AssemblyStorage
 from src.backend.routes.assembly import find_assembly_fasta, parse_assembly_fasta_metrics
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")

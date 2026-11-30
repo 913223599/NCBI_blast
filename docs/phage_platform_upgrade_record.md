@@ -164,3 +164,68 @@ Phase 1 先完成公共生信服务底座与类型契约扩展，再拆分为 4 
      - `lint:electron` & `eslint src`：零错误退出码 `0`；
      - `vitest --run`：`Test Files 26 passed (26)`，`Tests 105 passed (105)`（含 `phase1AnnotationUi.test.ts` 5/5 passed）；
      - `vue-tsc -b && vite build`：1150 modules transformed，`built in 53.24s`（退出码 `0`）。
+
+---
+
+## Phase 2：架构消重、基础设施收口与前后端底座统一（已完成）
+
+### 1. 阶段实施概况
+
+Phase 2 按照 Wave 2A（核心底座并发搭建）-> Wave 2B（4 路文件互斥子智能体重构接入）-> Wave 2C（11 个兼容薄壳清退、`api_server.py` 接线与全量 CI 验证）分波次执行完毕，完成了后端 7 大重复生信底座收口、11 个兼容转发薄壳清退、统一任务队列与 5 套任务数据库继承 `BaseTaskDB`、泛基因组持久化队列与 Heaps' Law 100 次置换、`PhyloJobExecutor` 并发排队保护，以及前端工作台壳/统一输入组件/SVG 渲染内核三大底座抽离。
+
+### 2. 分波次实施清单
+
+#### 2.1 Wave 2A：前后端共享核心底座搭建
+- **后端核心运行时 `src/core/bio_runtime/`（零上层包反向依赖）**：
+  - 新建 `__init__.py`、`wsl_paths.py`（`to_wsl_path`、`build_wsl_scratch_dir`）、`blast_runner.py`（`prepare_short_db_target`、`run_blast_cli`）、`phold_adapter.py`（`check_phold_db_ready`、`build_phold_proteins_predict_cmd`、`build_phold_proteins_compare_cmd`、`parse_phold_predictions_tsv` / `parse_phold_predictions_text`、`release_gpu_memory`）、`phrog_catalog.py`（`CorePhrogCatalog`、`get_core_phrog_catalog`）、`upgma.py`（`upgma_cluster_from_distance`、`upgma_cluster_from_similarity`）、`ictv_thresholds.py`（ICTV / OrthoANI / OrthoAAI 阈值常量与分类函数）、`category_classifier.py`（下沉 `AnnotationFuser` 纯字符串功能分类规则引擎）。
+  - 新增测试：`tests/test_phase2_bio_runtime.py`。
+- **前端统一 SVG 渲染内核 `genomeTrackKernel.ts` & 分类规则消重**：
+  - 新建 `src/web-next/src/utils/genomeTrackKernel.ts`，收口极坐标、比例尺、`1-2-5` 刻度步长、线性与环形双向箭头/高亮弧带路径、序列滑窗与波形多边形生成、`Ctrl/Meta + 滚轮` 缩放门控、SVG/PNG 导出及 `resolveFeatureCategory` 分类着色表。
+  - 将 `src/web-next/src/views/Analysis/modules/viewer/utils/render.ts`（382 行）删除 158+ 行过期复制正则并瘦身为 95 行兼容层；删除零引用孤儿 `src/web-next/src/views/Analysis/modules/viewer/core/TrackLayoutEngine.ts`（-126 行）。
+  - 统一改造 `GenomeViewerModule.vue`（修复普通滚轮 `preventDefault` 问题）、`useGenomeViewer.ts`、`calculations.ts`、`parser.ts`、`usePhageOverlayMap.ts`、`StructuralOperonTrack.vue`、`pangenomeVariants.ts` 与 `WorkspaceGenomeArchitecture.vue`（优先消费后端 `category` 字段）；新增 `src/web-next/src/utils/__tests__/genomeTrackKernel.test.ts`。
+
+#### 2.2 Wave 2B：四路并发领域接入、持久化与前端工作台重构
+- **W2.1-Adopt（`BlastLabelCache` 重命名与业务对接 `bio_runtime`）**：
+  - 将 `src/workbench/models/annotation_manager.py` 迁移重命名为 `src/blast/label_cache.py`（`BlastLabelCache` / `get_blast_label_cache`，修正 `root_dir = Path(__file__).resolve().parents[2]` 并删除空壳方法 `full_sync_from_disk` / `batch_update_from_blast`），物理删除原文件并更新 `src/blast/engine.py`、`src/backend/api_server.py`、`src/backend/routes/core.py`、`tests/test_other_tools_api.py`。
+  - 对接 `fuser.py`、`functional_assigner.py`、`deep_audit.py`、`protein_search/blast_runner.py`、`phage_dataset/indexer.py`、`contig_depth.py`、`phage_structure/phrog_catalog.py`、`phrog_teacher.py`、`terl_extractor.py`、`phold_engine.py`、`sequence_annotator.py`、`phold_teacher.py`、`viridic_ani.py`、`qc_auditor.py`、`nj.py` 与 `viridic_renderer.py` 至 `src/core/bio_runtime/` 与 `src/core/compat.py`；为 `phage_finder/exporter.py` 与 `phage_structure/exporter.py` 导出的 GBK `CDS` 补充 `/category` qualifier。
+  - 新增测试：`tests/test_phase2_blast_label_cache_and_adoptions.py`。
+- **W2.2-QueueDB（统一队列基座 & `AssemblyDB` 无损迁移继承 `BaseTaskDB`）**：
+  - 在 `src/core/task_db.py::BaseTaskDB` 参数化 `step_column`、`cancelled_status` 与 `_now_value()`；`src/core/assembly_db.py::AssemblyDB` 无损迁移继承 `BaseTaskDB`（保持表结构、动态 `DB_PATH`、`PRAGMA table_info` 迁移与 `None` 安全反序列化），`src/backend/utils/persistent_queue.py` 移除裸 `sqlite3.connect` 改用 `assembly_db.reset_interrupted_tasks()`。
+  - 在 `src/core/serial_queue.py` 提取 `UnifiedTaskQueueBase` 统一 `BaseAsyncTaskQueue` 与 `BasePausableSerialQueue`，收口事件循环自愈、DB 重置自愈、原地切片重排/剔除与 GPU 显存回收，并补齐四端队列快照标准兼容键；同步优化 `annotation/queue.py`、`phage_finder/queue.py`、`phage_structure/queue.py`。
+  - 新增测试：`tests/test_phase2_queue_and_assembly_db.py`。
+- **W2.2-PanPhylo（`pan_genomics` 异步持久化 + Heaps' Law 100 次置换 + `PhyloJobExecutor` 并发排队）**：
+  - 新建 `src/analysis/pan_genomics/{db.py,queue.py,manager.py}`（`PanGenomicsDB(BaseTaskDB)`、`PanGenomicsQueue(BaseAsyncTaskQueue)`、`PanGenomicsManager` 含 16 条有界 LRU 与磁盘 `result.json` 回读）；改造 `routes/pan_genomics.py` 移除无界 `_RESULTS_CACHE`，新增 `POST /submit`、`GET /history`、`GET /queue/status`、`GET /{task_id}/status`、`POST /{task_id}/cancel`、`DELETE /{task_id}` 并兼容 `async_mode=False/True`。
+  - `engine.py` 脱离 `os.getcwd()` 依赖，将 `_calculate_heaps_law_and_dilution_curve` 升级为固定种子 100 次随机排列置换统计并消除裸异常；`clustering_tree.py` 复用 `bio_runtime.upgma`；`ani_calculator.py` 复用 `ictv_thresholds` 并移除硬编码个人盘符路径；`types.py` 为尾部/裂解蛋白补齐默认 `category`。
+  - `src/phylo/pipeline/executor.py` 新增 `max_concurrent_jobs` / `max_queue_size` 有界队列、输入 FASTA 落盘隔离、优雅取消与任务结束自动接续调度；`archive_store.py` 开启 WAL；`routes/phylo.py` 新增 `GET /api/phylo/queue/status` 与 `QUEUE_FULL -> 429`；`src/web-next/src/modules/phylo/stores/usePhyloStore.ts` 补齐终态 WS 事件 `job_id` 校验防串台。
+  - 新增测试：`tests/test_phase2_pangenomics_and_phylo_queue.py`。
+- **W2.3-ShellInput（前端底座一 `AnalysisWorkbenchShell` + `useTaskQueueWorkbench` & 底座二 `UnifiedBioInput`）**：
+  - 新建 `useTaskQueueWorkbench.ts` 与 `AnalysisWorkbenchShell.vue` 统一四大工作台（`AnnotationModule`/`useAnnotation`、`PhageDiscoveryModule`/`usePhageDiscovery`、`PhageStructureModule`/`usePhageStructure`、`AssemblyView`/`useAssembly`），保留全部 HTTP/WS 竞态防倒退、终态锁定与轮询/日志自愈不变量，并为 `useAnnotation` 补齐兜底轮询与日志上限。
+  - 提升 `src/web-next/src/components/bio/ContigSelector.vue`、改造精简 `SearchableSampleSelect.vue`、新建 `UnifiedBioInput.vue` 替换 `AnnotationSetup` 与 `PhageDiscoverySetup` 的散落输入区，同时彻底清除两处硬编码 `results/assembly/${tid}/assemblerstep/assembly_run/assembly.fasta` 与裸 `fetch()`（同步更新 `annotationSetupHelpers.test.ts`）；并在 Figure Studio 4 工具（`GenomeMapTool`/`DiversityWindowTool`/`GeneNetworkTool`/`ViridicHeatmapTool`）接入 `SearchableSampleSelect.vue` 替换裸任务 `<select>`。
+  - 新增测试：`src/web-next/src/composables/__tests__/useTaskQueueWorkbench.test.ts` 与 `src/web-next/src/components/bio/__tests__/unifiedBioInput.test.ts`。
+
+#### 2.3 Wave 2C：11 个兼容薄壳清退与服务队列接线
+- 在 `src/backend/api_server.py` 将 `pan_genomics_queue` 注册至 `queue_registrations`，并在 `src/backend/utils/bio_db/__init__.py` 补齐导出 4 个新增 Provider 类。
+- 全仓迁移 71 个 `src/`/`tests/`/`scripts/` 文件及本地 `database/fetch_phagescope.py` 的导入至 `src.core.*`，并物理删除 11 个纯转发兼容薄壳：
+  - `src/backend/broadcaster.py`、`src/backend/utils/assembly_db.py`、`src/backend/utils/assembly_gbk_fixer.py`、`src/backend/utils/assembly_storage.py`、`src/backend/utils/bio_db/downloader.py`、`src/backend/utils/bio_db/parallel_downloader.py`、`src/backend/utils/blast_utils.py`、`src/backend/utils/compat.py`、`src/backend/utils/json_encoder.py`、`src/phylo/runtime/resource_guard.py`、`src/utils/resource_guard.py`。
+- 将 `tests/test_core_layer_and_task_db.py` 与 `tests/test_resource_guard_and_hygiene_p2.py` 升级为薄壳零回流 AST 守卫与 5 套 `BaseTaskDB` 家族验证。
+
+### 3. 全仓审阅与 CI 门禁最终验证结果
+
+1. **后端 Ruff 静态检查**：
+   - 命令：`ruff check src tests`
+   - 结果：`All checks passed!`（退出码 `0`）
+2. **后端 Pyright 类型检查**：
+   - 命令：`.\.venv\Scripts\pyright.exe -p pyrightconfig.ci.json`
+   - 结果：`0 errors, 0 warnings, 0 informations`（退出码 `0`）
+3. **后端全量离线回归 + 核心分层与安全守卫测试**：
+   - 命令：`$env:PYTHONPATH="."; $env:PYTHONUTF8="1"; .\.venv\Scripts\python.exe -m pytest -m offline -q`
+   - 结果：`355 passed in 217.50s (0:03:37)`（退出码 `0`，涵盖 Phase 2 全部新增离线测试、薄壳零回流/零循环依赖守卫、`test_static_safety_guards.py` 与 `test_repo_hygiene.py`）
+4. **Electron 语法与版本同步校验（前端代码定稿后实测）**：
+   - 命令：`node --check electron-shell/main.js && node --check electron-shell/preload.js && node --check electron-shell/dev-runner.js && node --check electron-shell/electron-builder.config.js && node scripts/sync_version.mjs --check`
+   - 结果：`[OK]`，版本 `2.1.0` 一致，退出码 `0`
+5. **前端 Electron Lint + ESLint + 全量 Vitest + vue-tsc + Vite 生产编译（前端代码定稿后实测）**：
+   - 命令：`Set-Location "src\web-next"; npm run lint:electron && npm run lint && npm run test -- --run && npm run build`
+   - 结果：
+     - `lint:electron` & `eslint src`：零错误退出码 `0`；
+     - `vitest --run`：`Test Files 29 passed (29)`，`Tests 131 passed (131)`（含 `genomeTrackKernel.test.ts`、`useTaskQueueWorkbench.test.ts` 与 `unifiedBioInput.test.ts`）；
+     - `vue-tsc -b && vite build`：1161 modules transformed，`built in 18.10s`（退出码 `0`）。

@@ -59,12 +59,12 @@ os.environ["XDG_DATA_HOME"] = str(PROJECT_ROOT / "database" / "taxonomy")
 os.environ["XDG_CONFIG_HOME"] = str(PROJECT_ROOT / "database" / "taxonomy")
 os.environ["XDG_CACHE_HOME"] = str(PROJECT_ROOT / "database" / "taxonomy")
 
-from .broadcaster import broadcaster  # noqa: E402
+from ..core.blast_utils import parse_blast_csv, select_consensus_hit  # noqa: E402
+from ..core.broadcaster import broadcaster  # noqa: E402
 from .utils.access_log_filter import (  # noqa: E402
     install_uvicorn_access_filter,
     silence_noisy_third_party_loggers,
 )
-from .utils.blast_utils import parse_blast_csv, select_consensus_hit  # noqa: E402
 
 # ─── 3. 日志配置 ────────────────────────────────────────
 logging.basicConfig(
@@ -164,6 +164,7 @@ def _start_core_engines_and_queues(app: FastAPI, bg_tasks: set[asyncio.Task]) ->
         ("src.analysis.annotation.manager", "get_annotation_manager", "annotation_queue", "Annotation 持久化任务队列引擎已启动 (max_workers=1)"),
         ("src.analysis.phage_finder.manager", "get_phage_discovery_manager", "phage_discovery_queue", "PhageDiscovery (V4.2) 队列引擎已启动 (max_workers=1)"),
         ("src.analysis.phage_structure.manager", "get_phage_structure_manager", "phage_structure_queue", "PhageStructure 结构预测队列引擎已启动 (max_workers=1)"),
+        ("src.analysis.pan_genomics.manager", "get_pan_genomics_manager", "pan_genomics_queue", "PanGenomics 泛基因组异步持久化队列引擎已启动 (max_workers=1)"),
     )
     for mod_path, getter_name, task_label, ready_msg in queue_registrations:
         try:
@@ -309,14 +310,14 @@ def _on_blast_result(task_id: str, data: dict):
     # 注释自动映射逻辑
     if best_hit:
         try:
-            from ..workbench.models.annotation_manager import get_annotation_manager
+            from ..blast.label_cache import get_blast_label_cache
             identity = best_hit.get('speciesName') or best_hit.get('species') or best_hit.get('title')
             if identity:
                 # 物种名学名规范化
                 match = re.search(r'^([A-Z][a-z]+(?:\s+[a-z]+)?)', identity.strip())
                 name = match.group(1) if match else identity.split(';')[0].strip()
                 seq_id = data.get('sequence_id', '')
-                get_annotation_manager().update_annotation(
+                get_blast_label_cache().update_annotation(
                     sequence_hash=str(seq_id),
                     last_known_id=str(seq_id),
                     blast_identity=name

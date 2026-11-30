@@ -29,9 +29,9 @@ from ....core.bio_services.checkv_service import locate_checkv_db
 from ....core.http_guard import validate_http_url
 from ....utils.archive_guard import TarReadMode, safe_extract_tar
 from ....workbench.models.tool_config import ToolConfig
-from ..compat import get_short_path_name
+from ....core.compat import get_short_path_name
 from .cloud_sync import sync_ncbi_blast_db_from_cloud
-from .downloader import (
+from ....core.download.downloader import (
     DownloadCancelledError,
     DownloadConfig,
     format_download_progress,

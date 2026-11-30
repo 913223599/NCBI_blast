@@ -12,7 +12,7 @@ import numpy as np
 
 from ...core.fasta_io import read_fasta_records
 from ...models.errors import PhyloCancelledError
-from ...runtime.resource_guard import GpuGuard
+from ....core.resource_guard import GpuGuard
 
 logger = logging.getLogger("phylo.distance_gpu")
 

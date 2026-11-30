@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { StructureProteinItem } from '../types'
-import { formatGenomeBp, getRoleTrackColor } from '../utils'
+import { getRoleTrackColor } from '../utils'
+import { buildLinearArrowPath, createLinearScale, formatBpAxis } from '../../../../../utils/genomeTrackKernel'
 
 const props = defineProps<{
   proteins: StructureProteinItem[]
@@ -21,32 +22,32 @@ const svgW = 820
 const padL = 24
 const padR = 24
 const spanW = svgW - padL - padR
+const linearScale = computed(() => createLinearScale(0, safeTotalBp.value, padL, spanW))
 
-function mapX(bp: number): number {
-  return padL + (Math.max(0, Math.min(bp, safeTotalBp.value)) / safeTotalBp.value) * spanW
-}
-
-function buildArrowPoints(p: StructureProteinItem): string {
-  const x1 = mapX(p.start)
-  const x2 = mapX(p.end)
-  const w = Math.max(4, x2 - x1)
-  const tip = Math.min(8, w * 0.4)
+function buildArrowPath(p: StructureProteinItem): string {
+  const clampedStart = Math.max(0, Math.min(p.start, safeTotalBp.value))
+  const clampedEnd = Math.max(0, Math.min(p.end, safeTotalBp.value))
+  const x1 = linearScale.value.toX(clampedStart)
+  const x2 = Math.max(x1 + 4, linearScale.value.toX(clampedEnd))
   const yMid = p.strand === '+' ? 42 : 76
   const h = 11
-
-  if (p.strand === '+') {
-    const endX = x1 + w
-    return `${x1},${yMid - h} ${endX - tip},${yMid - h} ${endX},${yMid} ${endX - tip},${yMid + h} ${x1},${yMid + h}`
-  }
-  const endX = x1 + w
-  return `${x1 + tip},${yMid - h} ${endX},${yMid - h} ${endX},${yMid + h} ${x1 + tip},${yMid + h} ${x1},${yMid}`
+  return buildLinearArrowPath({
+    x1,
+    x2,
+    yTop: yMid - h,
+    yBot: yMid + h,
+    strand: p.strand,
+    minWidthForArrow: 4,
+    maxArrowWidth: 8,
+    arrowRatio: 0.4,
+  })
 }
 </script>
 
 <template>
   <div class="operon-card">
     <div class="operon-head">
-      <h4>基因轨道 ({{ formatGenomeBp(safeTotalBp) }})</h4>
+      <h4>基因轨道 ({{ formatBpAxis(safeTotalBp) }})</h4>
       <label class="toggle-lbl">
         <input v-model="onlyStructural" type="checkbox" />
         <span>
@@ -69,10 +70,10 @@ function buildArrowPoints(p: StructureProteinItem): string {
     <div class="track-wrap">
       <svg :viewBox="`0 0 ${svgW} 112`" class="track-svg">
         <line :x1="padL" y1="59" :x2="svgW - padR" y2="59" stroke="#cbd5e1" stroke-width="1.5" />
-        <polygon
+        <path
           v-for="p in visibleProteins"
           :key="p.locus_tag"
-          :points="buildArrowPoints(p)"
+          :d="buildArrowPath(p)"
           :fill="getRoleTrackColor(p.structural_role)"
           :stroke="selectedProtein?.locus_tag === p.locus_tag ? '#0f172a' : '#ffffff'"
           :stroke-width="selectedProtein?.locus_tag === p.locus_tag ? 1.8 : 0.6"

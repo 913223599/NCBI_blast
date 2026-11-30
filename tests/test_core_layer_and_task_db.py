@@ -34,38 +34,96 @@ def test_no_reverse_imports_from_core_assembly_blast_to_backend():
     assert not violations, "检测到破坏单向分层原则的反向导入:\n" + "\n".join(violations)
 
 
-def test_core_and_backend_facade_identity():
-    """验证向后兼容门面与 src/core 实现保持严格同源。"""
-    from src.backend import broadcaster as backend_bc
-    from src.backend.utils import assembly_db as backend_adb
-    from src.backend.utils import assembly_storage as backend_as
-    from src.backend.utils import compat as backend_compat
-    from src.backend.utils import json_encoder as backend_je
+RETIRED_COMPAT_SHIMS: tuple[str, ...] = (
+    "src/backend/broadcaster.py",
+    "src/backend/utils/assembly_db.py",
+    "src/backend/utils/assembly_gbk_fixer.py",
+    "src/backend/utils/assembly_storage.py",
+    "src/backend/utils/bio_db/downloader.py",
+    "src/backend/utils/bio_db/parallel_downloader.py",
+    "src/backend/utils/blast_utils.py",
+    "src/backend/utils/compat.py",
+    "src/backend/utils/json_encoder.py",
+    "src/phylo/runtime/resource_guard.py",
+    "src/utils/resource_guard.py",
+)
+
+RETIRED_SHIM_MODULES: frozenset[str] = frozenset(
+    rel[:-3].replace("/", ".") for rel in RETIRED_COMPAT_SHIMS
+)
+
+
+def test_retired_compat_shims_removed_and_core_exports_ready():
+    """验证 Phase 2 已清退的 11 个纯转发兼容薄壳物理移除、全仓零残留引用，且 src/core 权威符号可用。"""
+    still_exists = [rel for rel in RETIRED_COMPAT_SHIMS if (PROJECT_ROOT / rel).exists()]
+    assert not still_exists, f"以下已清退兼容薄壳仍存在: {still_exists}"
+
+    residual_imports: list[str] = []
+    for base_name in ("src", "tests", "scripts"):
+        base_dir = PROJECT_ROOT / base_name
+        if not base_dir.exists():
+            continue
+        for py_file in sorted(base_dir.rglob("*.py")):
+            if any(part in {"__pycache__", "node_modules", "dist"} for part in py_file.parts):
+                continue
+            rel = py_file.relative_to(PROJECT_ROOT)
+            mod_parts = list(rel.with_suffix("").parts)
+            pkg_parts = mod_parts[:-1]
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    if node.level > 0:
+                        base_parts = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                        full = base_parts + (node.module.split(".") if node.module else [])
+                        mod = ".".join(full)
+                    else:
+                        mod = node.module or ""
+                    cands = [mod] + [f"{mod}.{a.name}" if mod else a.name for a in node.names]
+                    for cand in cands:
+                        if cand in RETIRED_SHIM_MODULES:
+                            residual_imports.append(f"{rel.as_posix()}:{node.lineno} -> {cand}")
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name in RETIRED_SHIM_MODULES:
+                            residual_imports.append(f"{rel.as_posix()}:{node.lineno} -> {alias.name}")
+    assert not residual_imports, "检测到指向已清退薄壳的残留导入:\n" + "\n".join(residual_imports)
+
     from src.core import assembly_db as core_adb
     from src.core import assembly_storage as core_as
+    from src.core import blast_utils as core_bu
     from src.core import broadcaster as core_bc
     from src.core import compat as core_compat
     from src.core import json_encoder as core_je
+    from src.core.download import downloader as core_dl
+    from src.core.resource_guard import GpuGuard, get_safe_cpu_budget
 
-    assert backend_bc.broadcaster is core_bc.broadcaster
-    assert backend_compat.get_short_path_name is core_compat.get_short_path_name
-    assert backend_je.BioJsonEncoder is core_je.BioJsonEncoder
-    assert backend_adb.assembly_db is core_adb.assembly_db
-    assert backend_as.AssemblyStorage is core_as.AssemblyStorage
+    assert core_bc.broadcaster is not None
+    assert callable(core_compat.get_short_path_name)
+    assert core_je.BioJsonEncoder is not None
+    assert core_adb.assembly_db is not None
+    assert core_as.AssemblyStorage is not None
+    assert callable(core_bu.parse_blast_csv)
+    assert callable(core_dl.stream_download_file)
+    assert callable(get_safe_cpu_budget)
+    assert GpuGuard is not None
 
 
 def test_shared_base_task_db_lifecycle(tmp_path: Path):
-    """验证继承自 BaseTaskDB 的 3 套分析任务 DB 均具备完整的创建/更新/自愈/删除能力。"""
+    """验证继承自 BaseTaskDB 的 5 套任务 DB 均具备完整的创建/更新/自愈/删除能力。"""
     from src.analysis.annotation.db import AnnotationDB
+    from src.analysis.pan_genomics.db import PanGenomicsDB
     from src.analysis.phage_finder.db import PhageDiscoveryDB
     from src.analysis.phage_structure.db import PhageStructureDB
+    from src.core.assembly_db import AssemblyDB
     from src.core.task_db import BaseTaskDB
 
     anno_db = AnnotationDB(str(tmp_path / "anno.db"))
     finder_db = PhageDiscoveryDB(tmp_path / "finder.db")
     struct_db = PhageStructureDB(tmp_path / "struct.db")
+    pan_db = PanGenomicsDB(tmp_path / "pan.db")
+    asm_db = AssemblyDB(tmp_path / "assembly.db")
 
-    for db in (anno_db, finder_db, struct_db):
+    for db in (anno_db, finder_db, struct_db, pan_db, asm_db):
         assert isinstance(db, BaseTaskDB)
 
     anno_db.create_task("A1", "sample_a", "PHAGE", "auto")
@@ -94,16 +152,27 @@ def test_shared_base_task_db_lifecycle(tmp_path: Path):
     assert s1 is not None
     assert s1["status"] == "cancelled"
 
+    pan_db.create_task("P1", "pan_sample", 4)
+    pan_db.update_progress("P1", 60, "ani", "running")
+    assert pan_db.reset_interrupted_tasks() == 1
+    p1 = pan_db.get_task("P1")
+    assert p1 is not None
+    assert p1["status"] == "cancelled"
 
-def test_resource_guard_facade_identity():
-    """验证 src.utils.resource_guard 与 src.core.resource_guard 保持严格同源。"""
-    from src.core.resource_guard import GpuGuard as CoreGpuGuard
-    from src.core.resource_guard import get_safe_cpu_budget as core_budget
-    from src.utils.resource_guard import GpuGuard as UtilsGpuGuard
-    from src.utils.resource_guard import get_safe_cpu_budget as utils_budget
+    asm_db.create_task("ASM1", "phage_asm", "S001", "PHAGE", "ILLUMINA", {})
+    asm_db.update_task_progress("ASM1", "spades", 35.0, "running")
+    assert asm_db.reset_interrupted_tasks() == 1
+    asm1 = asm_db.get_task("ASM1")
+    assert asm1 is not None
+    assert asm1["status"] == "aborted"
 
-    assert utils_budget is core_budget
-    assert UtilsGpuGuard is CoreGpuGuard
+
+def test_resource_guard_single_source_in_core():
+    """验证 src.core.resource_guard 作为全仓唯一硬件资源守卫入口可用。"""
+    from src.core.resource_guard import GpuGuard, get_safe_cpu_budget
+
+    assert callable(get_safe_cpu_budget)
+    assert GpuGuard is not None
 
 
 def test_zero_bidirectional_package_cycles_in_src():

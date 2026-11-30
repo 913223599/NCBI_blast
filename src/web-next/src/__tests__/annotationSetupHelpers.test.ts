@@ -29,9 +29,7 @@ describe('annotationSetupHelpers', () => {
     });
     expect(completed.map(getAssemblyTaskId)).toEqual(['a1', 'a3']);
     expect(resolveAssemblyFastaFallbackPath(completed[0]!, 'a1')).toBe('out/a1.fasta');
-    expect(resolveAssemblyFastaFallbackPath(completed[1]!, 'a3')).toBe(
-      'results/assembly/a3/assemblerstep/assembly_run/assembly.fasta'
-    );
+    expect(resolveAssemblyFastaFallbackPath(completed[1]!, 'a3')).toBe('');
   });
 
   it('能校验各输入模式及多 Contig 勾选要求并生成默认任务名', () => {

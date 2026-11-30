@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import ContigSelector from '../../annotation/components/ContigSelector.vue'
+import UnifiedBioInput from '../../../../../components/bio/UnifiedBioInput.vue'
 import type { PhageCapabilities, PhageContigInspectItem, PhageScanForm } from '../types'
 import { usePhageDiscoverySetup } from '../composables/usePhageDiscoverySetup'
 
@@ -22,11 +22,8 @@ const emit = defineEmits<{
 
 const {
   inputMode,
-  uploadedFileName,
   isUploading,
-  isDragging,
-  fileInputRef,
-  assemblyHistory,
+  assemblyHistoryOptions,
   isAssemblyLoading,
   selectedAssemblyTask,
   showAdvanced,
@@ -41,16 +38,10 @@ const {
   gateStatus,
   overallGcPercent,
   selectorContigs,
-  singleContig,
   switchMode,
-  getAssemblyTaskId,
-  formatAssemblyTime,
   onAssemblyTaskSelected,
-  triggerFileSelect,
-  onBrowserFileChange,
-  onDropFile,
+  onFileResolved,
   loadDemoSequence,
-  clearPasteData,
   browseCustomModelDir,
   browseBlastDbFile,
   applySavedPaths,
@@ -58,8 +49,6 @@ const {
   formatParamsCount,
   onSubmit,
 } = usePhageDiscoverySetup(props, emit)
-
-void fileInputRef
 </script>
 
 <template>
@@ -82,110 +71,43 @@ void fileInputRef
       <span>当前已有扫描任务正在执行或等待中：本次提交将严格串行加入等待队列，前序完成后自动启动。</span>
     </div>
 
-    <div class="wb-tabs-bar source-tabs">
-      <button type="button" class="wb-tab-btn soft" :class="{ active: inputMode === 'upload' }" @click="switchMode('upload')">
-        本地基因组文件
-      </button>
-      <button type="button" class="wb-tab-btn soft" :class="{ active: inputMode === 'paste' }" @click="switchMode('paste')">
-        直接粘贴 FASTA / GBK
-      </button>
-      <button type="button" class="wb-tab-btn soft" :class="{ active: inputMode === 'assembly' }" @click="switchMode('assembly')">
-        从组装拼接历史导入
-      </button>
-    </div>
-
-    <div class="source-content">
-      <div v-if="inputMode === 'upload'">
-        <input
-          ref="fileInputRef"
-          type="file"
-          accept=".fasta,.fa,.fna,.fsa,.gbk,.gb,.genbank,.gz"
-          style="display: none"
-          @change="onBrowserFileChange"
-        />
-        <div
-          class="wb-drop-zone drop-col"
-          :class="{ dragging: isDragging }"
-          @click="triggerFileSelect"
-          @dragover.prevent="isDragging = true"
-          @dragleave.prevent="isDragging = false"
-          @drop.prevent="onDropFile"
-        >
-          <div class="drop-icon">
-            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-              <polyline points="14 2 14 8 20 8" />
-              <line x1="12" y1="18" x2="12" y2="12" />
-              <polyline points="9 15 12 12 15 15" />
-            </svg>
-          </div>
-          <div class="drop-text">
-            <template v-if="isUploading">
-              <span class="file-name-highlight">正在上传序列文件至服务端...</span>
-            </template>
-            <template v-else-if="uploadedFileName">
-              <span class="file-name-highlight">{{ uploadedFileName }}</span>
-              <span v-if="form.fasta_path" class="file-path-hint" :title="form.fasta_path">{{ form.fasta_path }}</span>
-              <span class="sub-tip">点击重新选择或拖拽替换基因组文件</span>
-            </template>
-            <template v-else>
-              <span>拖拽细菌全基因组或拼接 Contigs 至此，或 <span class="browse-link">点击浏览文件</span></span>
-              <span class="sub-tip">支持 .fasta / .fa / .fna / .fasta.gz / .gbk / .gbff 格式</span>
-            </template>
-          </div>
-        </div>
-      </div>
-
-      <div v-else-if="inputMode === 'paste'" class="paste-zone">
-        <div class="paste-header">
-          <span>粘贴完整 FASTA 或 GenBank 核酸序列文本</span>
-          <div class="paste-actions">
-            <span>{{ form.fasta_content.length }} 字符</span>
-            <button type="button" class="wb-btn-outline" @click="clearPasteData">清空</button>
-          </div>
-        </div>
-        <textarea
-          v-model="form.fasta_content"
-          rows="5"
-          class="wb-textarea"
-          placeholder=">Chromosome_1&#10;ATGCGTACGTAGCTAGCTAG..."
-        ></textarea>
-      </div>
-
-      <div v-else class="wb-surface-muted">
-        <div v-if="isAssemblyLoading" class="zone-msg">正在获取已完成的基因组拼接任务...</div>
-        <div v-else-if="assemblyHistory.length === 0" class="zone-msg">
-          暂未检测到已完成的拼接产物，请通过文件选择或直接粘贴输入。
-        </div>
-        <div v-else class="form-group">
-          <label>选择已组装样本序列:</label>
-          <select v-model="selectedAssemblyTask" class="wb-select full-w" @change="onAssemblyTaskSelected">
-            <option value="">-- 请选择组装任务 --</option>
-            <option v-for="t in assemblyHistory" :key="getAssemblyTaskId(t)" :value="getAssemblyTaskId(t)">
-              [{{ t.sample_type || 'ASSEMBLY' }}] {{ t.name || getAssemblyTaskId(t) }}<template v-if="formatAssemblyTime(t.created_at)"> ({{ formatAssemblyTime(t.created_at) }})</template>
-            </option>
-          </select>
-          <div v-if="form.fasta_path" class="selected-path-hint">已锁定序列路径: {{ form.fasta_path }}</div>
-        </div>
-      </div>
-    </div>
-
-    <div v-if="isInspecting" class="inspect-banner">
-      <div class="mini-spin"></div>
-      <span>正在解析 Contig 结构与碱基统计信息...</span>
-    </div>
-    <ContigSelector
-      v-else-if="inspectedContigs.length > 1"
-      :contigs="selectorContigs"
-      :total-length="inspectTotalBp"
-      :overall-gc="overallGcPercent"
-      @update:selection="(val: string[]) => (form.selected_contigs = val)"
+    <UnifiedBioInput
+      :mode="inputMode"
+      v-model:fasta-path="form.fasta_path"
+      v-model:fasta-content="form.fasta_content"
+      v-model:selected-contigs="form.selected_contigs"
+      :selected-task-id="selectedAssemblyTask"
+      accept=".fasta,.fa,.fna,.fsa,.gbk,.gb,.genbank,.gz"
+      electron-file-type="phage"
+      upload-label="本地基因组文件"
+      paste-label="直接粘贴 FASTA / GBK"
+      assembly-label="从组装拼接历史导入"
+      upload-tip="拖拽细菌全基因组或拼接 Contigs 至此，或点击浏览文件"
+      upload-sub-tip="支持 .fasta / .fa / .fna / .fasta.gz / .gbk / .gbff 格式"
+      paste-tip="粘贴完整 FASTA 或 GenBank 核酸序列文本"
+      paste-placeholder=">Chromosome_1&#10;ATGCGTACGTAGCTAGCTAG..."
+      :paste-rows="5"
+      :paste-min-length="21"
+      :history-options="assemblyHistoryOptions"
+      :is-history-loading="isAssemblyLoading"
+      history-loading-text="正在获取已完成的基因组拼接任务..."
+      history-empty-text="暂未检测到已完成的拼接产物，请通过文件选择或直接粘贴输入。"
+      history-label="选择已组装样本序列:"
+      history-placeholder="-- 请选择组装任务 --"
+      history-path-label="已锁定序列路径:"
+      :is-inspecting="isInspecting"
+      inspect-loading-text="正在解析 Contig 结构与碱基统计信息..."
+      :inspected-contigs="selectorContigs"
+      :inspect-total-length="inspectTotalBp"
+      :inspect-gc="overallGcPercent"
+      :show-single-contig-bar="true"
+      :fallback-to-text-on-upload-fail="true"
+      @update:mode="switchMode"
+      @inspect="(p) => emit('inspect', p)"
+      @file-resolved="onFileResolved"
+      @history-selected="onAssemblyTaskSelected"
+      @uploading-change="(v) => (isUploading = v)"
     />
-    <div v-else-if="singleContig" class="single-contig-bar">
-      已解析单条序列: <strong>{{ singleContig.id }}</strong>
-      <span>长度 {{ singleContig.length.toLocaleString() }} bp</span>
-      <span>GC {{ singleContig.gc_percent }}%</span>
-    </div>
 
     <div class="engine-status-card" :class="{ missing: !activeV42Model }">
       <div class="engine-head">
@@ -369,28 +291,16 @@ void fileInputRef
 
 <style scoped>
 .setup-card { padding: 20px; gap: 16px; }
-.setup-header, .paste-header, .engine-head, .advanced-header-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.setup-header, .engine-head, .advanced-header-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
 .title-block h2 { margin: 0 0 4px; font-size: 16px; font-weight: 700; color: #1e293b; }
 .subtitle { margin: 0; font-size: 12px; color: #64748b; }
 .queue-busy-banner { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 8px; background: #fffbeb; border: 1px solid #fde68a; color: #b45309; font-size: 12px; font-weight: 600; }
-.source-tabs { border-bottom: 1px solid #e2e8f0; padding-bottom: 10px; }
-.drop-col { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 22px 16px; }
-.drop-icon { color: #64748b; }
-.drop-text, .paste-zone, .form-group { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: #334155; }
+.form-group { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: #334155; }
 .form-group label { font-size: 12px; font-weight: 600; color: #334155; }
-.file-name-highlight { font-weight: 700; color: #1d4ed8; }
-.file-path-hint, .selected-path-hint, .meta-path { font-size: 11px; color: #475569; font-family: ui-monospace, monospace; }
-.browse-link { color: #2563eb; font-weight: 700; }
-.sub-tip { font-size: 11px; color: #94a3b8; }
-.paste-header { font-size: 12px; color: #64748b; }
-.paste-actions, .engine-tools, .engine-title-row, .engine-selector-row, .input-with-btn { display: flex; align-items: center; gap: 8px; }
-.zone-msg { font-size: 12px; color: #64748b; text-align: center; }
+.meta-path { font-size: 11px; color: #475569; font-family: ui-monospace, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+.engine-tools, .engine-title-row, .engine-selector-row, .input-with-btn { display: flex; align-items: center; gap: 8px; }
 .full-w { width: 100%; height: 36px; }
 .flex-1 { flex: 1; min-width: 0; }
-.inspect-banner { display: flex; align-items: center; gap: 8px; background: #eff6ff; border: 1px solid #bfdbfe; padding: 10px 14px; border-radius: 8px; font-size: 12px; color: #1d4ed8; font-weight: 600; }
-.mini-spin { width: 14px; height: 14px; border: 2px solid #93c5fd; border-top-color: #1d4ed8; border-radius: 50%; animation: spin 0.9s linear infinite; }
-@keyframes spin { to { transform: rotate(360deg); } }
-.single-contig-bar { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 14px; font-size: 12px; color: #334155; }
 .engine-status-card { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
 .engine-status-card.missing { background: #fff7ed; border-color: #fdba74; }
 .version-pill { background: #4338ca; color: #ffffff; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 4px; }
@@ -400,7 +310,6 @@ void fileInputRef
 .engine-path-item { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11px; }
 .path-tag { flex-shrink: 0; padding: 1px 6px; border-radius: 4px; background: #e2e8f0; color: #475569; font-weight: 600; }
 .path-tag.ok { background: #dcfce7; color: #15803d; }
-.meta-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
 .engine-missing-tip { font-size: 12px; color: #9a3412; }
 .path-config-drawer { border-top: 1px solid #e2e8f0; padding-top: 10px; display: flex; flex-direction: column; gap: 10px; }
 .params-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }

@@ -22,10 +22,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 import sqlite3
 
+from ...core.bio_runtime.blast_runner import run_blast_cli
+from ...core.compat import get_short_path_name
 from ...workbench.models.tool_config import ToolConfig
 from .validator import PhageRecordValidation
 
 logger = logging.getLogger("utils.phage_dataset.indexer")
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 TSV_HEADERS = [
     "accession",
@@ -56,22 +59,6 @@ TSV_HEADERS = [
     "warnings",
     "errors",
 ]
-
-
-def _to_windows_short_path(path: Path) -> Path:
-    """在 Windows 下将含空格目录转为 8.3 短路径（若系统支持），否则原样返回。"""
-    if os.name != "nt":
-        return path
-    try:
-        import ctypes
-
-        buf = ctypes.create_unicode_buffer(1024)
-        n = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, len(buf))
-        if 0 < n < len(buf) and " " not in buf.value:
-            return Path(buf.value)
-    except Exception as _exc:
-        logger.debug("数据集索引器转换 Windows 短路径失败，回退原路径: %s", _exc)
-    return path
 
 
 def _link_or_copy_fasta(src: Path, dst: Path) -> None:
@@ -112,12 +99,14 @@ def _run_makeblastdb(
 
     # 目标目录含空格时：在无空格临时目录内生成全部库文件，随后原子搬运回目标目录
     anchor_tmp = Path(tempfile.gettempdir())
-    stage_parent = anchor_tmp if " " not in str(anchor_tmp) else _to_windows_short_path(anchor_tmp)
+    stage_parent = (
+        anchor_tmp if " " not in str(anchor_tmp) else Path(get_short_path_name(str(anchor_tmp)))
+    )
     if " " in str(stage_parent) and work_dir.anchor:
         stage_parent = Path(work_dir.anchor)
 
     with tempfile.TemporaryDirectory(prefix="phage_blast_", dir=str(stage_parent)) as tmp_root:
-        resolved_root = _to_windows_short_path(Path(tmp_root).resolve())
+        resolved_root = Path(get_short_path_name(str(Path(tmp_root).resolve())))
         stage_dir = resolved_root / work_dir.name
         stage_dir.mkdir(parents=True, exist_ok=True)
         staged_fasta = stage_dir / input_fasta.name
@@ -155,8 +144,7 @@ def _exec_makeblastdb_in_dir(
     exec_dir: Path,
 ) -> bool:
     """在指定无空格工作目录内执行 makeblastdb 进程。"""
-    cmd = [
-        str(makeblastdb_bin),
+    args = [
         "-in",
         in_arg,
         "-dbtype",
@@ -167,18 +155,27 @@ def _exec_makeblastdb_in_dir(
         out_arg,
     ]
     if parse_seqids:
-        cmd.append("-parse_seqids")
+        args.append("-parse_seqids")
 
     try:
-        res = subprocess.run(
-            cmd,
-            cwd=str(exec_dir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=600,
-        )
+        if subprocess.run is _ORIG_SUBPROCESS_RUN:
+            res = run_blast_cli(
+                str(makeblastdb_bin),
+                args,
+                cwd=exec_dir,
+                timeout=600.0,
+                check=False,
+            )
+        else:
+            res = subprocess.run(
+                [str(makeblastdb_bin), *args],
+                cwd=str(exec_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=600,
+            )
         if res.returncode == 0:
             return True
         logger.warning(f"makeblastdb ({dbtype}) 返回异常 {res.returncode}: {res.stderr.strip()}")

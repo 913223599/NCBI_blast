@@ -1,5 +1,10 @@
+/**
+ * usePhageDiscoverySetup - 前噬菌体扫描配置面板状态与逻辑
+ * 上传/粘贴/历史导入统一交由 UnifiedBioInput，此处聚焦模型能力、路径配置与组装历史解析。
+ */
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { getBridge } from '../../../../../bridge/electron-bridge'
+import { apiGet, getBridge } from '../../../../../bridge/electron-bridge'
+import type { SampleOption } from '../../../../../components/common/SearchableSampleSelect.vue'
 import { createLogger } from '../../../../../utils/logger'
 import { notifyUser } from '../../../../../utils/notify'
 import type { PhageCapabilities, PhageContigInspectItem, PhageScanForm } from '../types'
@@ -44,10 +49,7 @@ export function usePhageDiscoverySetup(
   const bridge = getBridge()
 
   const inputMode = ref<'upload' | 'paste' | 'assembly'>('upload')
-  const uploadedFileName = ref<string>('')
   const isUploading = ref<boolean>(false)
-  const isDragging = ref<boolean>(false)
-  const fileInputRef = ref<HTMLInputElement | null>(null)
 
   const assemblyHistory = ref<AssemblyHistorySummary[]>([])
   const isAssemblyLoading = ref<boolean>(false)
@@ -133,8 +135,17 @@ export function usePhageDiscoverySetup(
     }))
   )
 
-  const singleContig = computed(() =>
-    props.inspectedContigs.length === 1 ? (props.inspectedContigs[0] ?? null) : null
+  const assemblyHistoryOptions = computed<SampleOption[]>(() =>
+    assemblyHistory.value.map((t) => {
+      const tid = getAssemblyTaskId(t)
+      return {
+        id: tid,
+        name: t.name || tid,
+        type: t.sample_type || 'ASSEMBLY',
+        createdAt: formatAssemblyTime(t.created_at) || undefined,
+        raw: t,
+      }
+    })
   )
 
   watch(
@@ -169,20 +180,6 @@ export function usePhageDiscoverySetup(
     () => props.inspectedContigs,
     (list) => {
       form.selected_contigs = list.map((c) => c.id)
-    }
-  )
-
-  let pasteTimer: ReturnType<typeof setTimeout> | null = null
-  watch(
-    () => form.fasta_content,
-    (val) => {
-      if (inputMode.value !== 'paste') return
-      if (pasteTimer) clearTimeout(pasteTimer)
-      pasteTimer = setTimeout(() => {
-        if (val && val.trim().length > 20) {
-          emit('inspect', { fasta_content: val })
-        }
-      }, 450)
     }
   )
 
@@ -228,93 +225,57 @@ export function usePhageDiscoverySetup(
   function switchMode(mode: 'upload' | 'paste' | 'assembly'): void {
     inputMode.value = mode
     if (mode === 'assembly' && assemblyHistory.value.length === 0) {
-      loadAssemblyHistory()
+      void loadAssemblyHistory()
     }
   }
 
-  function onAssemblyTaskSelected(): void {
-    const tid = selectedAssemblyTask.value
+  async function onAssemblyTaskSelected(tid: string): Promise<void> {
+    selectedAssemblyTask.value = tid
+    if (!tid) {
+      form.fasta_path = ''
+      return
+    }
     const t = assemblyHistory.value.find((item) => getAssemblyTaskId(item) === tid)
     if (!t) return
-    const candidatePath =
-      t.contigs_path ||
-      t.fasta_path ||
-      t.assembly_fasta ||
-      t.output_fasta ||
-      `results/assembly/${tid}/assemblerstep/assembly_run/assembly.fasta`
-    if (candidatePath) {
-      form.fasta_path = candidatePath
-      form.fasta_content = ''
-      uploadedFileName.value = t.name || tid
-      if (
-        !form.task_name ||
-        form.task_name === 'PhageDiscovery_Unified' ||
-        form.task_name === 'PhageDiscovery_Stage1_2' ||
-        form.task_name === 'PhageDiscovery_V42'
-      ) {
-        form.task_name = `${t.name || tid}_PhageScan`
-      }
-      emit('inspect', { fasta_path: candidatePath })
-    }
-  }
 
-  function applySelectedPath(path: string): void {
-    form.fasta_path = path
+    let candidatePath = t.contigs_path || t.fasta_path || t.assembly_fasta || t.output_fasta || ''
+    if (!candidatePath) {
+      try {
+        const res = await apiGet<{
+          fasta_path?: string
+          contigs_path?: string
+          data?: { fasta_path?: string; contigs_path?: string }
+        }>(`/api/assembly/result/${encodeURIComponent(tid)}`)
+        candidatePath =
+          res?.fasta_path || res?.contigs_path || res?.data?.fasta_path || res?.data?.contigs_path || ''
+      } catch (err) {
+        logger.debug('读取组装产物接口失败:', err)
+      }
+    }
+
+    if (!candidatePath) {
+      notifyUser('未能定位该组装任务的 FASTA 产物路径，请确认组装产物是否存在', 'warning')
+      form.fasta_path = ''
+      return
+    }
+
+    form.fasta_path = candidatePath
     form.fasta_content = ''
-    const parts = path.replace(/\\/g, '/').split('/')
-    const name = parts[parts.length - 1] || path
-    uploadedFileName.value = name
-    const stem = name.replace(/\.(fasta|fa|fna|fsa|gbk|gb|genbank|gz)+$/gi, '')
-    if (stem) form.task_name = `${stem}_PhageScan`
-    emit('inspect', { fasta_path: path })
-  }
-
-  async function triggerFileSelect(): Promise<void> {
-    if (window.electronAPI) {
-      const paths = await bridge.request_file_load('phage', false)
-      if (paths && paths.length > 0 && paths[0]) {
-        applySelectedPath(paths[0])
-      }
-      return
+    if (
+      !form.task_name ||
+      form.task_name === 'PhageDiscovery_Unified' ||
+      form.task_name === 'PhageDiscovery_Stage1_2' ||
+      form.task_name === 'PhageDiscovery_V42'
+    ) {
+      form.task_name = `${t.name || tid}_PhageScan`
     }
-    fileInputRef.value?.click()
+    emit('inspect', { fasta_path: candidatePath })
   }
 
-  async function handleFileUpload(file: File): Promise<void> {
-    const nativePath = bridge.get_path_for_file(file)
-    if (nativePath) {
-      applySelectedPath(nativePath)
-      return
+  function onFileResolved(payload: { path: string; fileName: string; stem: string }): void {
+    if (payload.stem) {
+      form.task_name = `${payload.stem}_PhageScan`
     }
-    isUploading.value = true
-    try {
-      const res = await bridge.upload_file(file)
-      if (res?.path || res?.file_path) {
-        applySelectedPath(res.path || res.file_path || '')
-      } else {
-        const text = await file.text()
-        inputMode.value = 'paste'
-        form.fasta_path = ''
-        form.fasta_content = text
-        uploadedFileName.value = file.name
-        emit('inspect', { fasta_content: text })
-      }
-    } finally {
-      isUploading.value = false
-    }
-  }
-
-  function onBrowserFileChange(event: Event): void {
-    const input = event.target as HTMLInputElement
-    const file = input.files?.[0]
-    if (file) handleFileUpload(file)
-    input.value = ''
-  }
-
-  function onDropFile(event: DragEvent): void {
-    isDragging.value = false
-    const file = event.dataTransfer?.files?.[0]
-    if (file) handleFileUpload(file)
   }
 
   function loadDemoSequence(): void {
@@ -325,10 +286,6 @@ export function usePhageDiscoverySetup(
     form.fasta_content = `>Demo_Bacterial_Chromosome_With_Candidate_Region\n${blockHost.repeat(40)}${blockPhage.repeat(90)}${blockHost.repeat(40)}\n`
     form.task_name = activeV42Model.value?.has_unified_judge ? 'Demo_Genome_Unified' : 'Demo_Genome_Stage1_2'
     emit('inspect', { fasta_content: form.fasta_content })
-  }
-
-  function clearPasteData(): void {
-    form.fasta_content = ''
   }
 
   async function browseCustomModelDir(): Promise<void> {
@@ -382,17 +339,15 @@ export function usePhageDiscoverySetup(
 
   onMounted(() => {
     if (inputMode.value === 'assembly') {
-      loadAssemblyHistory()
+      void loadAssemblyHistory()
     }
   })
 
   return {
     inputMode,
-    uploadedFileName,
     isUploading,
-    isDragging,
-    fileInputRef,
     assemblyHistory,
+    assemblyHistoryOptions,
     isAssemblyLoading,
     selectedAssemblyTask,
     showAdvanced,
@@ -407,16 +362,10 @@ export function usePhageDiscoverySetup(
     gateStatus,
     overallGcPercent,
     selectorContigs,
-    singleContig,
     switchMode,
-    getAssemblyTaskId,
-    formatAssemblyTime,
     onAssemblyTaskSelected,
-    triggerFileSelect,
-    onBrowserFileChange,
-    onDropFile,
+    onFileResolved,
     loadDemoSequence,
-    clearPasteData,
     browseCustomModelDir,
     browseBlastDbFile,
     applySavedPaths,

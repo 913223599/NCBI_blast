@@ -15,7 +15,7 @@ import numpy as np
 from ...core.fasta_io import iter_fasta_records
 from ...models.errors import PhyloCancelledError, PhyloError, ToolUnavailableError
 from ...runtime.process_runner import ProcessRunner
-from ...runtime.resource_guard import get_safe_cpu_budget
+from ....core.resource_guard import get_safe_cpu_budget
 from ...runtime.tool_registry import get_tool_registry
 
 logger = logging.getLogger("phylo.mash")

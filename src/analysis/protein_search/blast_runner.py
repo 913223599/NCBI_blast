@@ -6,13 +6,13 @@
 from __future__ import annotations
 
 import concurrent.futures
-import ctypes
 import hashlib
 import json
 import os
-from ...utils.resource_guard import get_total_logical_cores
+from ...core.bio_runtime.blast_runner import run_blast_cli
+from ...core.compat import get_short_path_name
+from ...core.resource_guard import get_total_logical_cores
 import shutil
-import subprocess
 import tempfile
 import threading
 import time
@@ -45,21 +45,6 @@ BLAST_OUTFMT_FIELDS = (
     "bitscore",
 )
 BLAST_OUTFMT_SPEC = "6 " + " ".join(BLAST_OUTFMT_FIELDS)
-
-
-def get_windows_short_path(path: Path) -> str:
-    """在 Windows 下将含空格/非 ASCII 字符的路径转换为 8.3 短路径（不可用时回退绝对路径）。"""
-    abs_str = str(path.resolve())
-    if os.name != "nt":
-        return abs_str
-    try:
-        buf = ctypes.create_unicode_buffer(4096)
-        ret = ctypes.windll.kernel32.GetShortPathNameW(abs_str, buf, len(buf))
-        if ret > 0:
-            return buf.value
-    except Exception as exc:
-        logger.debug("Windows 短路径转换失败，回退原路径 (%s): %s", abs_str, exc)
-    return abs_str
 
 
 def compute_parallel_plan(
@@ -317,13 +302,13 @@ def _run_single_shard(
     t0 = time.perf_counter()
     preferred_dir = spec.fasta_path.parent / f"_tmp_{spec.shard_id}"
     preferred_dir.mkdir(parents=True, exist_ok=True)
-    preferred_short = get_windows_short_path(preferred_dir)
+    preferred_short = get_short_path_name(str(preferred_dir.resolve()))
 
     temp_fallback_dir: Path | None = None
     if _needs_ascii_no_space_fallback(preferred_short):
         temp_fallback_dir = Path(tempfile.mkdtemp(prefix=f"pblast_{spec.shard_id}_"))
         shard_work_dir = temp_fallback_dir
-        run_cwd = get_windows_short_path(shard_work_dir)
+        run_cwd = get_short_path_name(str(shard_work_dir.resolve()))
     else:
         shard_work_dir = preferred_dir
         run_cwd = preferred_short
@@ -333,9 +318,9 @@ def _run_single_shard(
         write_shard_fasta(shard_records, local_subject)
 
         db_prefix = "shard_db"
-        short_makeblastdb = get_windows_short_path(Path(makeblastdb_bin))
-        short_blast = get_windows_short_path(Path(blast_bin))
-        short_query = get_windows_short_path(query_fasta_abs)
+        short_makeblastdb = get_short_path_name(str(Path(makeblastdb_bin).resolve()))
+        short_blast = get_short_path_name(str(Path(blast_bin).resolve()))
+        short_query = get_short_path_name(str(query_fasta_abs.resolve()))
         if _needs_ascii_no_space_fallback(short_query):
             local_query = shard_work_dir / "query.fasta"
             shutil.copy2(query_fasta_abs, local_query)
@@ -343,8 +328,7 @@ def _run_single_shard(
         else:
             query_arg = short_query
 
-        mk_cmd = [
-            short_makeblastdb,
+        mk_args = [
             "-in",
             local_subject.name,
             "-dbtype",
@@ -354,15 +338,12 @@ def _run_single_shard(
             "-out",
             db_prefix,
         ]
-        mk_proc = subprocess.run(
-            mk_cmd,
-            cwd=run_cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+        mk_proc = run_blast_cli(
+            short_makeblastdb,
+            mk_args,
+            cwd=Path(run_cwd),
+            timeout=600.0,
             check=False,
-            timeout=600,
         )
         if mk_proc.returncode != 0:
             raise RuntimeError(
@@ -371,8 +352,7 @@ def _run_single_shard(
             )
 
         tmp_out = shard_work_dir / "hits.raw.tsv"
-        blast_cmd = [
-            short_blast,
+        blast_args = [
             "-query",
             query_arg,
             "-db",
@@ -389,19 +369,16 @@ def _run_single_shard(
             str(threads),
         ]
         if effective_dbsize > 0:
-            blast_cmd.extend(["-dbsize", str(effective_dbsize)])
+            blast_args.extend(["-dbsize", str(effective_dbsize)])
         if spec.program == "tblastn":
-            blast_cmd.extend(["-db_gencode", str(config.db_gencode)])
+            blast_args.extend(["-db_gencode", str(config.db_gencode)])
 
-        bl_proc = subprocess.run(
-            blast_cmd,
-            cwd=run_cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+        bl_proc = run_blast_cli(
+            short_blast,
+            blast_args,
+            cwd=Path(run_cwd),
+            timeout=1800.0,
             check=False,
-            timeout=1800,
         )
         if bl_proc.returncode != 0:
             raise RuntimeError(

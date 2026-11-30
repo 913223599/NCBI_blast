@@ -13,7 +13,8 @@ import logging
 import os
 import shutil
 import subprocess
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.bio_runtime.wsl_paths import to_wsl_path
+from ...core.resource_guard import get_safe_cpu_budget
 import tempfile
 from collections import defaultdict
 from pathlib import Path
@@ -33,10 +34,7 @@ def clear_depth_cache() -> None:
 
 
 def _to_wsl_path(path_str: str) -> str:
-    abs_path = os.path.abspath(path_str).replace("\\", "/")
-    if len(abs_path) >= 2 and abs_path[1] == ":":
-        return f"/mnt/{abs_path[0].lower()}" + abs_path[2:]
-    return abs_path
+    return to_wsl_path(path_str)
 
 
 def _get_safe_threads(threads: Optional[int] = None) -> int:

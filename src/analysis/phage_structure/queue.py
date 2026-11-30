@@ -12,7 +12,6 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Optional
 
-from ...core.broadcaster import broadcaster
 from ...core.serial_queue import BaseAsyncTaskQueue
 from ...core.task_db import release_gpu_memory
 from .db import PhageStructureDB, phage_structure_db
@@ -32,32 +31,16 @@ class PhageStructureQueue(BaseAsyncTaskQueue):
     cancel_running_message = "已发送中止请求，将在当前步骤安全退出"
     not_found_message = "任务不在队列中或已结束"
     _reset_state_on_start = True
+    _broadcast_on_task_failed = True
 
     def __init__(self, max_workers: int = 1, db: Optional[PhageStructureDB] = None):
         super().__init__(max_workers=max_workers, db=db if db is not None else phage_structure_db)
         self._logger = logger
 
-    def _build_task_meta(self, task_id: str, position: Optional[int] = None) -> Dict[str, Any]:
-        meta = self.db.get_task(task_id) or {}
-        item: Dict[str, Any] = {
-            "task_id": task_id,
-            "task_name": meta.get("task_name") or task_id,
+    def _extra_task_meta(self, meta: Dict[str, Any]) -> Dict[str, Any]:
+        return {
             "source_mode": meta.get("source_mode") or "file",
-            "status": meta.get("status") or ("queued" if position is not None else "running"),
-            "progress": meta.get("progress", 0),
-            "current_step": meta.get("current_step") or "",
-            "created_at": meta.get("created_at") or "",
         }
-        if position is not None:
-            item["position"] = position
-        return item
-
-    async def _on_task_failed(self, task_id: str, exc: Exception) -> None:
-        self.db.mark_failed(task_id, str(exc))
-        await broadcaster.broadcast(
-            "phage_structure_error",
-            {"task_id": task_id, "error": str(exc), "status": "failed"},
-        )
 
 
 phage_structure_queue = PhageStructureQueue(max_workers=1, db=phage_structure_db)

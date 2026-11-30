@@ -4,6 +4,11 @@ PhageDeliveryQcAuditor - 第 6 & 8 步：支持值/ANI-树一致性核查与 6 �
 """
 from typing import Any, Dict, List, Optional
 
+from ...core.bio_runtime.ictv_thresholds import (
+    ICTV_GENUS_AMBIGUOUS_MARGIN,
+    ICTV_GENUS_ANI_THRESHOLD,
+    ICTV_SPECIES_ANI_THRESHOLD,
+)
 from ..models.schemas import (
     AniScreenResult,
     DeliveryQcReport,
@@ -201,7 +206,7 @@ class PhageDeliveryQcAuditor:
                 c6_status = "pass"
                 c6_obs = f"ANI Top ({ani_top.accession}, {ani_top.wg_ani}%) 与树姐妹枝 ({', '.join(sisters[:3])}) 一致"
                 c6_exp = "全基因组 wgANI 聚类关系与标志基因系统发育拓扑高度自洽。"
-            elif ani_top.wg_ani < 70.0:
+            elif ani_top.wg_ani < ICTV_GENUS_ANI_THRESHOLD:
                 # 若 wgANI < 70% 属于独立新属，姐妹枝落在邻近已知属也是合理解释
                 consistent = True
                 c6_status = "pass"
@@ -294,7 +299,7 @@ class PhageDeliveryQcAuditor:
         genus_zh = ani_top.genus or (sister_genera[0] if sister_genera else "最接近已知属")
         genus_en = ani_top.genus or (sister_genera[0] if sister_genera else "nearest classified genus")
 
-        if top_wg >= 95.0:
+        if top_wg >= ICTV_SPECIES_ANI_THRESHOLD:
             zh = (
                 f"基于 ICTV 噬菌体分类标准（同种 wgANI >= 95%），{primary_q} 与参考株 {top_acc}"
                 + (f"（属 {ani_top.genus}）" if ani_top.genus else "")
@@ -305,8 +310,12 @@ class PhageDeliveryQcAuditor:
                 + (f" (genus {ani_top.genus})" if ani_top.genus else "")
                 + f" and forms a cohesive clade in the {marker_en} ML tree{model_en} ({sup_txt_en}), supporting assignment as an isolate of the same species."
             )
-        elif top_wg >= 70.0:
-            amb_note_zh = "（注：该数值接近 70% 属边界，已纳入邻近多属代表辅助界定边缘位置）" if abs(top_wg - 70.0) <= 5.0 else ""
+        elif top_wg >= ICTV_GENUS_ANI_THRESHOLD:
+            amb_note_zh = (
+                "（注：该数值接近 70% 属边界，已纳入邻近多属代表辅助界定边缘位置）"
+                if abs(top_wg - ICTV_GENUS_ANI_THRESHOLD) <= ICTV_GENUS_AMBIGUOUS_MARGIN
+                else ""
+            )
             zh = (
                 f"基于全基因组 wgANI 分析，{primary_q} 与 {genus_zh} 属代表 {top_acc} 相似性为 {top_wg:.2f}%（70%-95%，最低覆盖度 AF = {top_af:.1f}%）{amb_note_zh}；"
                 f"同时在基于 {marker_zh} 的系统发育树{model_zh}中稳健聚于该进化枝内（{sup_txt_zh}），提示其为 {genus_zh} 属下的候选新种。"

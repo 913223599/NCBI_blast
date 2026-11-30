@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel
 
-from ..broadcaster import broadcaster
+from ...core.broadcaster import broadcaster
 from ...phylo.delivery.itol_client import ITOL_UPLOAD_PAGE_URL, ItolBatchClient
 from ...phylo.delivery.label_formatter import enrich_node_metadata
 from ...phylo.delivery.publication_renderer import PublicationTreeRenderer
@@ -162,11 +162,22 @@ async def submit_phylo_job(config: PhyloJobConfig):
     except ToolUnavailableError as exc:
         raise HTTPException(status_code=400, detail=exc.message) from exc
     except PhyloError as exc:
-        status_code = 409 if exc.code == "JOB_CONFLICT" else 400
+        if exc.code == "QUEUE_FULL":
+            status_code = 429
+        elif exc.code == "JOB_CONFLICT":
+            status_code = 409
+        else:
+            status_code = 400
         raise HTTPException(status_code=status_code, detail=exc.message) from exc
     except Exception as exc:
         logger.exception(f"Submit phylo job unexpected error: {exc}")
         raise HTTPException(status_code=500, detail=f"提交分析任务失败: {exc}") from exc
+
+
+@router.get("/queue/status")
+async def get_phylo_queue_status():
+    """获取进化树任务运行槽位与等待队列快照"""
+    return get_phylo_executor().get_queue_snapshot()
 
 
 @router.get("/jobs")

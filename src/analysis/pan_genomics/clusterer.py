@@ -9,7 +9,7 @@ from collections import defaultdict
 
 from .fast_matcher import get_kmers, fast_seq_identity
 from .gpu_accelerator import GPUSequenceMatcher
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 from .types import OrthologGroup, OrthologGeneItem
 from ..annotation.fuser import AnnotationFuser
 

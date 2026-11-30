@@ -521,7 +521,7 @@ class AssemblyReportParser:
     def _enrich_from_db(self, report: dict):
         """从 SQLite 恢复流水线保存的深度审计结果"""
         try:
-            from .assembly_db import assembly_db
+            from ...core.assembly_db import assembly_db
             task_data = assembly_db.get_task(self.task_dir.name)
             if not task_data or not task_data.get("results"):
                 return

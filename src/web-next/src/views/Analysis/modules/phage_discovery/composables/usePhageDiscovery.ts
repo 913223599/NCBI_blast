@@ -1,8 +1,11 @@
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+/**
+ * usePhageDiscovery - 前噬菌体与噬菌体智能发现工作台 Composable
+ * 底层队列同步、日志裁剪与定时兜底轮询统一委托 useTaskQueueWorkbench。
+ */
+import { ref, type Ref } from 'vue'
 import { getBridge, onEvent } from '../../../../../bridge/electron-bridge'
+import { useTaskQueueWorkbench } from '../../../../../composables/useTaskQueueWorkbench'
 import { createLogger } from '../../../../../utils/logger'
-
-const log = createLogger('PhageDiscovery')
 import type {
   PhageCapabilities,
   PhageContigInspectItem,
@@ -14,111 +17,178 @@ import type {
   PhageTaskRecord,
 } from '../types'
 
+const log = createLogger('PhageDiscovery')
+
 function formatNowTime(): string {
   const now = new Date()
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`
 }
 
+interface PhageWsEventData {
+  task_id?: string
+  progress?: number
+  message?: string
+  status?: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  line?: string
+  level?: string
+  error?: string
+}
+
+const DEFAULT_QUEUE_SNAPSHOT: PhageQueueSnapshot = {
+  max_workers: 1,
+  running: [],
+  queued: [],
+  running_count: 0,
+  queued_count: 0,
+}
+
 export function usePhageDiscovery() {
   const bridge = getBridge()
 
   const capabilities = ref<PhageCapabilities | null>(null)
-  const historyList = ref<PhageTaskRecord[]>([])
-  const currentTask = ref<PhageTaskRecord | null>(null)
-  const currentResult = ref<PhageScanResultPayload | null>(null)
-  const queueStatus = ref<PhageQueueSnapshot>({
-    max_workers: 1,
-    running: [],
-    queued: [],
-    running_count: 0,
-    queued_count: 0,
-  })
-
-  const consoleLogs = ref<PhageLogItem[]>([])
   const errorMsg = ref<string>('')
   const isCapabilitiesLoading = ref<boolean>(false)
-  const isSubmitting = ref<boolean>(false)
-  const isResultLoading = ref<boolean>(false)
   const isInspecting = ref<boolean>(false)
 
   const inspectedContigs = ref<PhageContigInspectItem[]>([])
   const inspectTotalBp = ref<number>(0)
   const selectedContigIds = ref<string[]>([])
 
-  const isQueued = computed(() => {
-    return currentTask.value?.status === 'queued'
-  })
-
-  const isRunning = computed(() => {
-    return currentTask.value?.status === 'running'
-  })
-
-  const isQueueBusy = computed(() => {
-    return (
-      Boolean(queueStatus.value.is_busy) ||
-      queueStatus.value.running_count > 0 ||
-      queueStatus.value.queued_count > 0 ||
-      historyList.value.some((t) => t.status === 'running' || t.status === 'queued')
-    )
-  })
-
-  let unsubscribeWs: (() => void) | null = null
-  let pollingTimer: ReturnType<typeof setInterval> | null = null
-
-  function syncQueueSnapshot(snap: PhageQueueSnapshot): void {
-    queueStatus.value = snap
-    const runningSet = new Set(snap.running || [])
-    const waitingPosMap = new Map<string, number>()
-
+  function extractPhageQueueState(snap: PhageQueueSnapshot) {
+    const runningIds = snap.running || []
+    const waitingMap = new Map<string, number>()
     if (Array.isArray(snap.waiting_tasks) && snap.waiting_tasks.length > 0) {
       snap.waiting_tasks.forEach((w, idx) => {
-        waitingPosMap.set(w.task_id, typeof w.position === 'number' ? w.position : idx + 1)
+        waitingMap.set(w.task_id, typeof w.position === 'number' ? w.position : idx + 1)
       })
     } else {
-      ; (snap.queued || []).forEach((tid, idx) => {
-        waitingPosMap.set(tid, idx + 1)
+      ;(snap.queued || []).forEach((tid, idx) => {
+        waitingMap.set(tid, idx + 1)
       })
     }
-
-    const activeSnapshotIds = [...runningSet, ...waitingPosMap.keys()]
-    if (activeSnapshotIds.some((id) => !historyList.value.some((t) => t.task_id === id))) {
-      loadHistory()
-    }
-
-    historyList.value.forEach((item) => {
-      if (runningSet.has(item.task_id)) {
-        if (item.status !== 'completed' && item.status !== 'failed' && item.status !== 'cancelled') {
-          item.status = 'running'
-          delete item.queue_position
-        }
-      } else if (waitingPosMap.has(item.task_id)) {
-        const pos = waitingPosMap.get(item.task_id) || 1
-        item.status = 'queued'
-        item.queue_position = pos
-        item.current_step = `排队等待中 (#${pos})`
-      }
-    })
-
-    if (currentTask.value) {
-      const curId = currentTask.value.task_id
-      if (runningSet.has(curId)) {
-        if (
-          currentTask.value.status !== 'completed' &&
-          currentTask.value.status !== 'failed' &&
-          currentTask.value.status !== 'cancelled'
-        ) {
-          currentTask.value.status = 'running'
-          delete currentTask.value.queue_position
-        }
-      } else if (waitingPosMap.has(curId)) {
-        const pos = waitingPosMap.get(curId) || 1
-        currentTask.value.status = 'queued'
-        currentTask.value.queue_position = pos
-        currentTask.value.current_step = `排队等待中 (#${pos})`
-      }
-    }
+    return { runningIds, waitingMap }
   }
+
+  const wb = useTaskQueueWorkbench<PhageTaskRecord, PhageQueueSnapshot, PhageScanResultPayload, PhageLogItem>({
+    getTaskId: (t) => t.task_id,
+    getTaskStatus: (t) => t.status,
+    getTaskProgress: (t) => t.progress || 0,
+    initialQueueStatus: { ...DEFAULT_QUEUE_SNAPSHOT },
+    extractQueueState: extractPhageQueueState,
+    applyTaskQueueState: (task, state, position) => {
+      if (state === 'running') {
+        task.status = 'running'
+        delete task.queue_position
+      } else {
+        const pos = position ?? 1
+        task.status = 'queued'
+        task.queue_position = pos
+        task.current_step = `排队等待中 (#${pos})`
+      }
+    },
+    applyTaskHeal: (task, matched, targetState) => {
+      Object.assign(task, matched)
+      if (targetState === 'terminal') {
+        task.status = matched.status
+      }
+    },
+    isQueueBusyFn: (q, tasks) => {
+      const snap = q || DEFAULT_QUEUE_SNAPSHOT
+      return (
+        Boolean(snap.is_busy) ||
+        snap.running_count > 0 ||
+        snap.queued_count > 0 ||
+        tasks.some((t) => t.status === 'running' || t.status === 'queued')
+      )
+    },
+    fetchHistoryAndQueue: async () => {
+      const [histRes, snap] = await Promise.all([
+        bridge.get_phage_discovery_history(100).catch((err: unknown) => {
+          log.error('加载历史记录失败:', err)
+          return null
+        }),
+        bridge.get_phage_discovery_queue_status().catch((err: unknown) => {
+          log.error('拉取队列状态失败:', err)
+          return null
+        }),
+      ])
+      const tasks: PhageTaskRecord[] | undefined = Array.isArray(histRes?.tasks)
+        ? histRes.tasks
+        : undefined
+      const queue = (snap as PhageQueueSnapshot | null) || undefined
+      if (tasks && queue) {
+        const { runningIds, waitingMap } = extractPhageQueueState(queue)
+        const runningSet = new Set(runningIds)
+        tasks.forEach((item) => {
+          if (runningSet.has(item.task_id) && item.status === 'queued') {
+            item.status = 'running'
+          } else if (waitingMap.has(item.task_id) && item.status === 'queued') {
+            item.queue_position = waitingMap.get(item.task_id)
+          }
+        })
+      }
+      return { tasks, queue }
+    },
+    subscribeEvent: onEvent,
+    pollIntervalMs: 2500,
+    maxLogs: 300,
+    onMountInit: async (ctx) => {
+      await Promise.all([loadCapabilities(), ctx.fetchHistory()])
+    },
+    onWsEvent: (eventType, data, ctx) => {
+      if (eventType === 'phage_discovery_queue_update' && data && typeof data === 'object') {
+        ctx.syncQueueSnapshot(data as PhageQueueSnapshot)
+        return
+      }
+      if (!data || typeof data !== 'object') return
+      const payload = data as PhageWsEventData
+      if (!payload.task_id) return
+
+      const activeId = ctx.currentTask.value?.task_id
+      if (eventType === 'phage_discovery_progress') {
+        const targetInHist = ctx.historyTasks.value.find((t) => t.task_id === payload.task_id)
+        if (targetInHist && !ctx.isTerminal(targetInHist.status)) {
+          if (typeof payload.progress === 'number' && payload.progress >= 0) {
+            targetInHist.progress = Math.max(targetInHist.progress || 0, payload.progress)
+          }
+          if (payload.message) targetInHist.current_step = payload.message
+          if (payload.status) targetInHist.status = payload.status
+        }
+        if (activeId === payload.task_id && ctx.currentTask.value && !ctx.isTerminal(ctx.currentTask.value.status)) {
+          if (typeof payload.progress === 'number' && payload.progress >= 0) {
+            ctx.currentTask.value.progress = Math.max(ctx.currentTask.value.progress || 0, payload.progress)
+          }
+          if (payload.message) ctx.currentTask.value.current_step = payload.message
+          if (payload.status) ctx.currentTask.value.status = payload.status
+        }
+      } else if (eventType === 'phage_discovery_log') {
+        if (activeId === payload.task_id) {
+          ctx.markTaskRunningOnLog(payload.task_id)
+          ctx.appendLog({
+            time: formatNowTime(),
+            line: String(payload.line || ''),
+            level: String(payload.level || 'info'),
+          })
+        }
+      } else if (eventType === 'phage_discovery_done') {
+        void ctx.fetchHistory()
+        if (activeId === payload.task_id) {
+          void loadTaskResult(payload.task_id)
+        }
+      } else if (eventType === 'phage_discovery_error') {
+        void ctx.fetchHistory()
+        if (activeId === payload.task_id && ctx.currentTask.value) {
+          ctx.currentTask.value.status = payload.status || 'failed'
+          ctx.currentTask.value.error_msg = String(payload.error || '扫描任务执行异常')
+          ctx.currentTask.value.current_step =
+            ctx.currentTask.value.status === 'cancelled' ? '任务已中止' : '扫描失败'
+        }
+      }
+    },
+  })
+
+  const queueStatus = wb.queueStatus as Ref<PhageQueueSnapshot>
 
   async function loadCapabilities(): Promise<void> {
     isCapabilitiesLoading.value = true
@@ -132,66 +202,35 @@ export function usePhageDiscovery() {
     }
   }
 
-  async function loadQueueStatus(): Promise<void> {
-    try {
-      const snap: PhageQueueSnapshot = await bridge.get_phage_discovery_queue_status()
-      if (snap) syncQueueSnapshot(snap)
-    } catch (err) {
-      log.error('拉取队列状态失败:', err)
-    }
-  }
-
   async function loadHistory(): Promise<void> {
-    try {
-      const res = await bridge.get_phage_discovery_history(100)
-      historyList.value = Array.isArray(res?.tasks) ? res.tasks : []
-      const waitingPosMap = new Map<string, number>()
-        ; (queueStatus.value.queued || []).forEach((tid, idx) => waitingPosMap.set(tid, idx + 1))
-      const runningSet = new Set(queueStatus.value.running || [])
-
-      historyList.value.forEach((item) => {
-        if (runningSet.has(item.task_id) && item.status === 'queued') {
-          item.status = 'running'
-        } else if (waitingPosMap.has(item.task_id) && item.status === 'queued') {
-          item.queue_position = waitingPosMap.get(item.task_id)
-        }
-      })
-
-      if (currentTask.value) {
-        const refreshed = historyList.value.find((t) => t.task_id === currentTask.value?.task_id)
-        if (refreshed) {
-          currentTask.value = { ...currentTask.value, ...refreshed }
-        }
-      }
-    } catch (err) {
-      log.error('加载历史记录失败:', err)
-    }
+    await wb.fetchHistory()
   }
 
   async function loadTaskResult(taskId: string): Promise<void> {
-    isResultLoading.value = true
+    wb.isResultLoading.value = true
     try {
       const res = await bridge.get_phage_discovery_result(taskId)
       if (res?.task) {
-        currentTask.value = res.task
+        wb.currentTask.value = res.task
       }
-      currentResult.value = res?.result?.summary ? res.result : null
+      wb.resultData.value = res?.result?.summary ? res.result : null
     } catch (err) {
       errorMsg.value = `读取扫描结果失败: ${String(err)}`
     } finally {
-      isResultLoading.value = false
+      wb.isResultLoading.value = false
     }
   }
 
   async function selectTask(task: PhageTaskRecord): Promise<void> {
     errorMsg.value = ''
-    const isSwitching = currentTask.value?.task_id !== task.task_id
+    const isSwitching = wb.currentTask.value?.task_id !== task.task_id
     if (isSwitching) {
-      consoleLogs.value = []
+      wb.clearLogs()
     }
-    currentTask.value = { ...task }
-    currentResult.value = null
-    await loadQueueStatus()
+    wb.currentTask.value = { ...task }
+    wb.activeTaskId.value = task.task_id
+    wb.resultData.value = null
+    await wb.fetchHistory()
     if (task.status === 'completed') {
       await loadTaskResult(task.task_id)
     }
@@ -199,9 +238,10 @@ export function usePhageDiscovery() {
 
   function startNewTask(): void {
     errorMsg.value = ''
-    currentTask.value = null
-    currentResult.value = null
-    consoleLogs.value = []
+    wb.currentTask.value = null
+    wb.activeTaskId.value = ''
+    wb.resultData.value = null
+    wb.clearLogs()
   }
 
   async function inspectInput(payload: { fasta_path?: string; fasta_content?: string }): Promise<boolean> {
@@ -253,8 +293,8 @@ export function usePhageDiscovery() {
 
   async function submitTask(form: PhageScanForm): Promise<void> {
     errorMsg.value = ''
-    isSubmitting.value = true
-    consoleLogs.value = []
+    wb.isSubmitting.value = true
+    wb.clearLogs()
     try {
       const payload = {
         task_name: form.task_name.trim() || 'PhageDiscovery_Task',
@@ -281,7 +321,7 @@ export function usePhageDiscovery() {
       const taskId: string = res?.task_id
       if (taskId) {
         const queuePos = Number(res?.queue_position || 1)
-        const busy = Boolean(res?.is_busy || isQueueBusy.value || queuePos > 1)
+        const busy = Boolean(res?.is_busy || wb.isEngineBusy.value || queuePos > 1)
         const activeModel =
           (capabilities.value?.models || []).find((m) => m.model_id === payload.model_id) ||
           capabilities.value?.models?.[0]
@@ -302,20 +342,21 @@ export function usePhageDiscovery() {
           files: {},
           result_path: '',
         }
-        historyList.value = [placeholder, ...historyList.value.filter((t) => t.task_id !== taskId)]
-        currentTask.value = placeholder
-        currentResult.value = null
-        consoleLogs.value.push({
+        wb.historyTasks.value = [placeholder, ...wb.historyTasks.value.filter((t) => t.task_id !== taskId)]
+        wb.currentTask.value = placeholder
+        wb.activeTaskId.value = taskId
+        wb.resultData.value = null
+        wb.appendLog({
           time: formatNowTime(),
           line: `[QUEUE] 已提交扫描任务 ${taskId} (位次: #${queuePos}, 设备: ${placeholder.device})`,
           level: 'info',
         })
-        await Promise.all([loadHistory(), loadQueueStatus()])
+        await wb.fetchHistory()
       }
     } catch (err) {
       errorMsg.value = `提交扫描任务失败: ${String(err)}`
     } finally {
-      isSubmitting.value = false
+      wb.isSubmitting.value = false
     }
   }
 
@@ -323,17 +364,17 @@ export function usePhageDiscovery() {
     try {
       const res = await bridge.cancel_phage_discovery_task(taskId)
       if (res?.status === 'cancelled') {
-        if (currentTask.value?.task_id === taskId) {
-          currentTask.value.status = 'cancelled'
-          currentTask.value.current_step = '任务已取消'
+        if (wb.currentTask.value?.task_id === taskId) {
+          wb.currentTask.value.status = 'cancelled'
+          wb.currentTask.value.current_step = '任务已取消'
         }
-        const matched = historyList.value.find((t) => t.task_id === taskId)
+        const matched = wb.historyTasks.value.find((t) => t.task_id === taskId)
         if (matched) {
           matched.status = 'cancelled'
           matched.current_step = '任务已取消'
         }
       }
-      await Promise.all([loadHistory(), loadQueueStatus()])
+      await wb.fetchHistory()
     } catch (err) {
       errorMsg.value = `取消任务失败: ${String(err)}`
     }
@@ -342,10 +383,10 @@ export function usePhageDiscovery() {
   async function deleteTask(taskId: string): Promise<void> {
     try {
       await bridge.delete_phage_discovery_task(taskId)
-      if (currentTask.value?.task_id === taskId) {
+      if (wb.currentTask.value?.task_id === taskId) {
         startNewTask()
       }
-      await loadHistory()
+      await wb.fetchHistory()
     } catch (err) {
       errorMsg.value = `删除任务失败: ${String(err)}`
     }
@@ -403,106 +444,21 @@ export function usePhageDiscovery() {
     }
   }
 
-  interface PhageWsEventData {
-    task_id?: string
-    progress?: number
-    message?: string
-    status?: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
-    line?: string
-    level?: string
-    error?: string
-  }
-
-  function handleWsEvent(eventType: string, data: unknown): void {
-    if (eventType === 'phage_discovery_queue_update' && data && typeof data === 'object') {
-      syncQueueSnapshot(data as PhageQueueSnapshot)
-      return
-    }
-    if (!data || typeof data !== 'object') return
-    const payload = data as PhageWsEventData
-    if (!payload.task_id) return
-
-    const activeId = currentTask.value?.task_id
-    if (eventType === 'phage_discovery_progress') {
-      const targetInHist = historyList.value.find((t) => t.task_id === payload.task_id)
-      if (targetInHist) {
-        if (typeof payload.progress === 'number' && payload.progress >= 0) targetInHist.progress = payload.progress
-        if (payload.message) targetInHist.current_step = payload.message
-        if (payload.status) targetInHist.status = payload.status
-      }
-      if (activeId === payload.task_id && currentTask.value) {
-        if (typeof payload.progress === 'number' && payload.progress >= 0) {
-          currentTask.value.progress = payload.progress
-        }
-        if (payload.message) currentTask.value.current_step = payload.message
-        if (payload.status) currentTask.value.status = payload.status
-      }
-    } else if (eventType === 'phage_discovery_log') {
-      if (activeId === payload.task_id) {
-        consoleLogs.value.push({
-          time: formatNowTime(),
-          line: String(payload.line || ''),
-          level: String(payload.level || 'info'),
-        })
-        if (consoleLogs.value.length > 300) {
-          consoleLogs.value.splice(0, consoleLogs.value.length - 300)
-        }
-      }
-    } else if (eventType === 'phage_discovery_done') {
-      loadHistory()
-      loadQueueStatus()
-      if (activeId === payload.task_id) {
-        loadTaskResult(payload.task_id)
-      }
-    } else if (eventType === 'phage_discovery_error') {
-      loadHistory()
-      loadQueueStatus()
-      if (activeId === payload.task_id && currentTask.value) {
-        currentTask.value.status = payload.status || 'failed'
-        currentTask.value.error_msg = String(payload.error || '扫描任务执行异常')
-        currentTask.value.current_step =
-          currentTask.value.status === 'cancelled' ? '任务已中止' : '扫描失败'
-      }
-    }
-  }
-
-  onMounted(async () => {
-    unsubscribeWs = onEvent(handleWsEvent)
-    await Promise.all([loadCapabilities(), loadHistory(), loadQueueStatus()])
-    pollingTimer = setInterval(() => {
-      if (isQueueBusy.value || isQueued.value || isRunning.value) {
-        loadQueueStatus()
-        loadHistory()
-      }
-    }, 2500)
-  })
-
-  onUnmounted(() => {
-    if (unsubscribeWs) {
-      unsubscribeWs()
-      unsubscribeWs = null
-    }
-    if (pollingTimer) {
-      clearInterval(pollingTimer)
-      pollingTimer = null
-    }
-  })
-
   return {
     capabilities,
-    historyList,
-    currentTask,
-    currentResult,
+    historyList: wb.historyTasks,
+    currentTask: wb.currentTask,
+    currentResult: wb.resultData,
     queueStatus,
-    consoleLogs,
+    consoleLogs: wb.consoleLogs,
     errorMsg,
     isCapabilitiesLoading,
-    isSubmitting,
-    isResultLoading,
+    isSubmitting: wb.isSubmitting,
+    isResultLoading: wb.isResultLoading,
     isInspecting,
-    isQueued,
-    isRunning,
-    isQueueBusy,
+    isQueued: wb.isQueued,
+    isRunning: wb.isTaskRunning,
+    isQueueBusy: wb.isEngineBusy,
     inspectedContigs,
     inspectTotalBp,
     selectedContigIds,
@@ -523,4 +479,3 @@ export function usePhageDiscovery() {
     fetchFastaForAnnotation,
   }
 }
-

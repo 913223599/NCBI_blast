@@ -8,12 +8,18 @@ WSL2 GPU phold (ProstT5 3Di + Foldseek all_phold_structures) 结构同源离线�
 """
 from __future__ import annotations
 
-import csv
 import gzip
-import io
 import logging
 import os
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.bio_runtime.phold_adapter import (
+    HOST_ADVERSARIAL_SOURCES as HOST_ADVERSARIAL_SOURCES,
+    build_phold_proteins_compare_cmd,
+    build_phold_proteins_predict_cmd,
+    classify_phold_source_type,
+    parse_phold_predictions_text,
+    parse_phold_predictions_tsv as parse_phold_predictions_tsv,
+)
+from ...core.resource_guard import get_safe_cpu_budget
 import pickle
 import shlex
 import subprocess
@@ -25,80 +31,12 @@ from .checkv_teacher import to_wsl_path
 from .hmm_adversarial_teacher import _atomic_save_pickle_gz, default_project_db_root
 
 logger = logging.getLogger("phage_discovery.teachers.phold_teacher")
-
-HOST_ADVERSARIAL_SOURCES = frozenset({"card", "vfdb", "defensefinder", "netflax"})
+_classify_phold_source_type = classify_phold_source_type
 
 
 def default_phold_db_dir() -> Path:
     """按相对路径定位默认 phold_db 目录。"""
     return default_project_db_root() / "phold_db"
-
-
-def _classify_phold_source_type(phrog_val: str) -> str:
-    pv = (phrog_val or "").strip().lower()
-    if not pv or pv in {"no_phrog", "none", "nan"}:
-        return "none"
-    if pv.isdigit() or pv.startswith("phrog_"):
-        return "phrog"
-    for known in ("card", "vfdb", "defensefinder", "acr", "netflax"):
-        if known in pv:
-            return known
-    return pv
-
-
-def parse_phold_predictions_text(tsv_text: str) -> Dict[str, Dict[str, Any]]:
-    """直接从 TSV 文本解析 phold 结构比对结果。"""
-    out: Dict[str, Dict[str, Any]] = {}
-    if not tsv_text or not tsv_text.strip():
-        return out
-
-    reader = csv.DictReader(io.StringIO(tsv_text), delimiter="\t")
-    for row in reader:
-        qid = str(row.get("cds_id", "")).strip()
-        if not qid:
-            continue
-        phrog_raw = str(row.get("phrog", "")).strip()
-        func_raw = str(row.get("function", "")).strip()
-        prod_raw = str(row.get("product", "")).strip()
-        conf_raw = str(row.get("annotation_confidence", "")).strip().lower()
-        src_type = _classify_phold_source_type(phrog_raw)
-
-        if src_type == "none" and func_raw.lower() in {"", "unknown function"}:
-            continue
-
-        try:
-            bitscore = float(row.get("bitscore") or 0.0)
-        except (TypeError, ValueError):
-            bitscore = 0.0
-        try:
-            evalue = float(row.get("evalue") or 1.0)
-        except (TypeError, ValueError):
-            evalue = 1.0
-        try:
-            prostt5_conf = float(row.get("prostt5_confidence") or 0.0)
-        except (TypeError, ValueError):
-            prostt5_conf = 0.0
-
-        out[qid] = {
-            "source_type": src_type,
-            "phrog": phrog_raw,
-            "function": func_raw,
-            "product": prod_raw,
-            "confidence": conf_raw,
-            "bitscore": bitscore,
-            "evalue": evalue,
-            "prostt5_confidence": prostt5_conf,
-            "tophit_protein": str(row.get("tophit_protein", "")).strip(),
-        }
-    return out
-
-
-def parse_phold_predictions_tsv(tsv_path: Path) -> Dict[str, Dict[str, Any]]:
-    """解析 phold_per_cds_predictions.tsv 文件。"""
-    path = Path(tsv_path)
-    if not path.is_file():
-        return {}
-    return parse_phold_predictions_text(path.read_text(encoding="utf-8", errors="replace"))
 
 
 def _split_aa_by_length_buckets(
@@ -167,13 +105,28 @@ def run_phold_batch_wsl(
     try:
         db_q = shlex.quote(wsl_db)
         db_link = f"{stage}/phold_db_link"
+        pred_cmd = build_phold_proteins_predict_cmd(
+            f"{stage}/input.faa",
+            f"{stage}/pred",
+            db_link,
+            threads=n_threads,
+            batch_size=max(1, int(batch_size)),
+            force=True,
+        )
+        cmp_cmd = build_phold_proteins_compare_cmd(
+            f"{stage}/input.faa",
+            f"{stage}/pred",
+            f"{stage}/cmp",
+            db_link,
+            threads=n_threads,
+            evalue=float(evalue_cutoff),
+            force=True,
+        )
         cmd = (
             f"set -e; "
             f"ln -sfn {db_q} {db_link}; "
-            f"phold proteins-predict -i {stage}/input.faa -o {stage}/pred -d {db_link} "
-            f"--batch_size {max(1, int(batch_size))} -t {n_threads} -f 1>&2; "
-            f"phold proteins-compare -i {stage}/input.faa --predictions_dir {stage}/pred "
-            f"-o {stage}/cmp -d {db_link} -t {n_threads} -e {float(evalue_cutoff)} -f 1>&2; "
+            f"{shlex.join(pred_cmd)} 1>&2; "
+            f"{shlex.join(cmp_cmd)} 1>&2; "
             f"cat {stage}/cmp/phold_per_cds_predictions.tsv"
         )
         res = subprocess.run(

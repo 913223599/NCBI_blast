@@ -15,7 +15,7 @@ from Bio.Align import PairwiseAligner
 from matplotlib.patches import Patch, PathPatch, Polygon, Rectangle
 from matplotlib.path import Path as MplPath
 
-from ...phylo.runtime.resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 from ..models import ParsedGenomeInput, SyntenyRenderRequest
 from ..palette import (
     PHROG_CATEGORY_COLORS,

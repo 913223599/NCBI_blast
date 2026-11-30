@@ -62,13 +62,14 @@ export function extractCompletedAssemblyHistory(res: unknown): AssemblyHistoryIt
   );
 }
 
-export function resolveAssemblyFastaFallbackPath(task: AssemblyHistoryItem, tid: string): string {
+export function resolveAssemblyFastaFallbackPath(task: AssemblyHistoryItem, tid?: string): string {
+  void tid
   return (
     task.fasta_path ||
     task.assembly_fasta ||
     task.contigs_path ||
     task.output_fasta ||
-    `results/assembly/${tid}/assemblerstep/assembly_run/assembly.fasta`
+    ''
   );
 }
 

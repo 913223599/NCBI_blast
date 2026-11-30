@@ -9,9 +9,9 @@
  * 3. Layer 3 (Hotspot Zoom): 尾部受体/裂解操纵子/攻防岛 局部高精 ORF 构型与序列同源梯形带
  */
 import { ref, computed } from 'vue'
-import { inferCategoryFromText } from '../../viewer/utils/render'
+import { resolveFeatureCategory } from '../../../../../utils/genomeTrackKernel'
 import type { OrthologCluster, PanGenomicsProteinEntry } from '../types'
-import { getCatColor, inferClusterCategory } from '../utils/pangenomeVariants'
+import { getCatColor } from '../utils/pangenomeVariants'
 
 interface SyntenyGeneItem {
   locus_tag: string
@@ -84,7 +84,8 @@ const sampleGeneTracks = computed(() => {
       .forEach((lp) => {
         const coords = extractValidCoords(lp as Record<string, unknown>)
         if (!coords) return
-        const cat = inferCategoryFromText(lp.product) || 'Lysis'
+        const explicitCat = typeof lp.category === 'string' && lp.category.trim() ? lp.category : 'Lysis'
+        const cat = resolveFeatureCategory(explicitCat, lp.product)
         genes.push({
           locus_tag: lp.locus_tag,
           product: lp.product,
@@ -102,7 +103,11 @@ const sampleGeneTracks = computed(() => {
       .forEach((tp) => {
         const coords = extractValidCoords(tp as Record<string, unknown>)
         if (!coords || genes.some((exist) => exist.locus_tag === tp.locus_tag)) return
-        const cat = inferCategoryFromText(tp.product) || 'Tail & Host Interaction'
+        const explicitCat =
+          typeof tp.category === 'string' && tp.category.trim()
+            ? tp.category
+            : 'Tail & Host Interaction'
+        const cat = resolveFeatureCategory(explicitCat, tp.product)
         genes.push({
           locus_tag: tp.locus_tag,
           product: tp.product,
@@ -123,7 +128,12 @@ const sampleGeneTracks = computed(() => {
       if (!coords) return
       const locus = g.locus_tag || c.group_id || `CDS_${cIdx}`
       if (genes.some((exist) => exist.locus_tag === locus)) return
-      const cat = inferCategoryFromText(g.product, g.notes) || inferClusterCategory(c)
+      const explicitCat = typeof g.category === 'string' && g.category.trim() ? g.category : c.category
+      const cat = resolveFeatureCategory(
+        explicitCat,
+        g.product || c.representative_product,
+        g.notes || c.notes
+      )
       genes.push({
         locus_tag: locus,
         product: g.product,

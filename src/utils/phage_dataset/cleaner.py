@@ -13,7 +13,7 @@ import argparse
 import csv
 import json
 import logging
-from ..resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 import re
 import sqlite3
 import subprocess

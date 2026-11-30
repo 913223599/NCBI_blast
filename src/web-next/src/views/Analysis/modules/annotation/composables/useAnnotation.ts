@@ -1,9 +1,11 @@
 /**
  * useAnnotation - 功能注释 Composable 状态与逻辑编排
+ * 底层队列同步、日志裁剪与定时兜底轮询统一委托 useTaskQueueWorkbench。
  */
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed } from 'vue'
 import { getBridge } from '../../../../../bridge'
 import { onEvent } from '../../../../../bridge/electron-bridge'
+import { useTaskQueueWorkbench } from '../../../../../composables/useTaskQueueWorkbench'
 import { useAppStore } from '../../../../../stores/app'
 import { downloadFileFromUrl } from '../../../../../utils/fileDownloader'
 import { createLogger } from '../../../../../utils/logger'
@@ -46,40 +48,132 @@ interface AnnotationResultResp {
 }
 
 export function useAnnotation() {
-  const isRunning = ref<boolean>(false)
-  const currentTask = ref<AnnotationTaskItem | null>(null)
-  const historyTasks = ref<AnnotationTaskItem[]>([])
-  const activeTaskId = ref<string>('')
-  const error = ref<string | null>(null)
-  const consoleLogs = ref<string[]>([])
-  const isHistoryLoading = ref<boolean>(false)
-  const queueStatus = ref<AnnotationQueueStatus | null>(null)
-
-  const isEngineBusy = computed(
-    () => Boolean(queueStatus.value?.is_busy) || historyTasks.value.some((t) => t.status === 'running')
-  )
-
-  async function fetchHistory() {
-    isHistoryLoading.value = true
-    try {
+  const wb = useTaskQueueWorkbench<AnnotationTaskItem, AnnotationQueueStatus, AnnotationTaskItem, string>({
+    getTaskId: (t) => t.task_id,
+    getTaskStatus: (t) => t.status,
+    getTaskProgress: (t) => t.progress || 0,
+    isQueueBusyFn: (q, tasks) => Boolean(q?.is_busy) || tasks.some((t) => t.status === 'running'),
+    extractQueueState: (q) => {
+      const runningIds = q.current_task?.task_id ? [q.current_task.task_id] : []
+      const waitingMap = new Map<string, number>()
+      ;(q.waiting_tasks || []).forEach((w, idx) => {
+        waitingMap.set(w.task_id, typeof w.position === 'number' ? w.position : idx + 1)
+      })
+      return { runningIds, waitingMap }
+    },
+    applyTaskQueueState: (task, state, position) => {
+      if (state === 'queued') {
+        const pos = position ?? 1
+        task.status = 'queued'
+        task.position = pos
+        task.current_step = `排队等待中 #${pos}`
+      } else {
+        task.status = 'running'
+      }
+    },
+    applyTaskHeal: (task, matched, targetState) => {
+      if (targetState === 'running') {
+        task.status = 'running'
+        task.progress = Math.max(task.progress || 0, matched.progress || 0)
+        if (!task.current_step || task.current_step.includes('排队')) {
+          task.current_step = matched.current_step || '正在运行...'
+        }
+      } else {
+        task.status = matched.status
+        task.progress = matched.progress ?? task.progress
+        task.current_step = matched.current_step || task.current_step
+        if (matched.error_msg) task.error_msg = matched.error_msg
+      }
+    },
+    fetchHistoryAndQueue: async () => {
       const bridge = getBridge()
       const [histRes, qRes] = (await Promise.all([
         bridge.get_annotation_history(200),
         bridge.get_annotation_queue_status ? bridge.get_annotation_queue_status() : Promise.resolve(null),
       ])) as [AnnotationApiListResp | null, AnnotationQueueResp | null]
 
-      if (histRes && histRes.success) {
-        historyTasks.value = histRes.data || []
+      return {
+        tasks: histRes && histRes.success ? histRes.data || [] : undefined,
+        queue: qRes && qRes.success && qRes.data ? qRes.data : undefined,
       }
-      if (qRes && qRes.success && qRes.data) {
-        queueStatus.value = qRes.data
+    },
+    subscribeEvent: onEvent,
+    pollIntervalMs: 3000,
+    maxLogs: 500,
+    onPollTick: async (ctx) => {
+      await ctx.fetchHistory()
+      const focusId = ctx.activeTaskId.value
+      if (!focusId) return
+      const matched = ctx.historyTasks.value.find((t) => t.task_id === focusId)
+      if (
+        matched &&
+        (matched.status === 'completed' || matched.status === 'failed') &&
+        ctx.currentTask.value?.task_id === focusId &&
+        ctx.currentTask.value.status !== matched.status
+      ) {
+        ctx.isRunning.value = false
+        if (matched.status === 'completed') {
+          await loadTaskResult(focusId)
+        }
       }
-    } catch (e: unknown) {
-      logger.warn('获取历史记录失败:', e)
-    } finally {
-      isHistoryLoading.value = false
-    }
-  }
+    },
+    onWsEvent: (eventType, rawData, ctx) => {
+      if (!rawData) return
+
+      if (eventType === 'annotation_queue_status') {
+        ctx.syncQueueSnapshot(rawData as AnnotationQueueStatus)
+      } else if (eventType === 'annotation_progress') {
+        const payload = rawData as ProgressEventPayload
+        const isFocus = ctx.currentTask.value && ctx.currentTask.value.task_id === payload.task_id
+        if (isFocus && ctx.currentTask.value && !ctx.isTerminal(ctx.currentTask.value.status)) {
+          ctx.currentTask.value.status = 'running'
+          ctx.currentTask.value.progress = Math.max(ctx.currentTask.value.progress || 0, payload.progress)
+          ctx.currentTask.value.current_step = payload.current_step
+          ctx.isRunning.value = true
+          if (payload.log) {
+            ctx.appendLog(`[${new Date().toLocaleTimeString()}] ${payload.log}`)
+          }
+        }
+        const match = ctx.historyTasks.value.find((t) => t.task_id === payload.task_id)
+        if (match && !ctx.isTerminal(match.status)) {
+          match.progress = Math.max(match.progress || 0, payload.progress)
+          match.current_step = payload.current_step
+          if (payload.progress < 100) {
+            match.status = 'running'
+          }
+        }
+        if (payload.progress >= 100) {
+          if (ctx.activeTaskId.value === payload.task_id || ctx.currentTask.value?.task_id === payload.task_id) {
+            void loadTaskResult(payload.task_id)
+          }
+          void ctx.fetchHistory()
+        }
+      } else if (eventType === 'annotation_completed') {
+        const donePayload = rawData as { task_id?: string }
+        if (donePayload.task_id) {
+          if (ctx.activeTaskId.value === donePayload.task_id || ctx.currentTask.value?.task_id === donePayload.task_id) {
+            void loadTaskResult(donePayload.task_id)
+          }
+        }
+        void ctx.fetchHistory()
+      }
+    },
+  })
+
+  const {
+    isRunning,
+    isEngineBusy,
+    currentTask,
+    historyTasks,
+    activeTaskId,
+    queueStatus,
+    error,
+    consoleLogs,
+    isHistoryLoading,
+    fetchHistory,
+  } = wb
+
+  const resolvedQueueStatus = computed(() => queueStatus.value)
 
   async function submitTask(params: AnnotationRunParams) {
     error.value = null
@@ -114,7 +208,7 @@ export function useAnnotation() {
       historyTasks.value = [newTaskItem, ...historyTasks.value.filter((t) => t.task_id !== newTaskId)]
       activeTaskId.value = newTaskId
       currentTask.value = newTaskItem
-      consoleLogs.value.push(
+      wb.appendLog(
         `[${new Date().toLocaleTimeString()}] 任务已提交至队列，Task ID: ${newTaskId} (排队位次: #${position})`
       )
       await fetchHistory()
@@ -192,10 +286,11 @@ export function useAnnotation() {
     try {
       const bridge = getBridge()
       await bridge.cancel_annotation_task(tid)
-      consoleLogs.value.push(`[${new Date().toLocaleTimeString()}] 已向任务 ${tid} 发送取消请求`)
+      wb.appendLog(`[${new Date().toLocaleTimeString()}] 已向任务 ${tid} 发送取消请求`)
       if (currentTask.value && currentTask.value.task_id === tid) {
         currentTask.value.status = 'cancelled'
         currentTask.value.current_step = '已取消'
+        isRunning.value = false
       }
       const match = historyTasks.value.find((t) => t.task_id === tid)
       if (match) {
@@ -254,99 +349,13 @@ export function useAnnotation() {
     }
   }
 
-  let unsubEvents: (() => void) | null = null
-
-  onMounted(() => {
-    fetchHistory()
-
-    unsubEvents = onEvent((eventType: string, rawData: unknown) => {
-      if (!rawData) return
-
-      if (eventType === 'annotation_queue_status') {
-        const data = rawData as AnnotationQueueStatus
-        queueStatus.value = data
-        if (data.waiting_tasks) {
-          const waitingMap = new Map(data.waiting_tasks.map((t) => [t.task_id, t]))
-          const hasMissing = data.waiting_tasks.some(
-            (w) => !historyTasks.value.some((t) => t.task_id === w.task_id)
-          )
-          if (hasMissing) fetchHistory()
-
-          historyTasks.value.forEach((t) => {
-            const qItem = waitingMap.get(t.task_id)
-            if (qItem) {
-              t.status = 'queued'
-              t.position = qItem.position
-              t.current_step = `排队等待中 #${qItem.position}`
-            }
-          })
-
-          if (currentTask.value) {
-            const qItem = waitingMap.get(currentTask.value.task_id)
-            if (qItem) {
-              currentTask.value.status = 'queued'
-              currentTask.value.position = qItem.position
-              currentTask.value.current_step = `排队等待中 #${qItem.position}`
-            }
-          }
-        }
-        if (data.current_task) {
-          const runId = data.current_task.task_id
-          const match = historyTasks.value.find((t) => t.task_id === runId)
-          if (match && match.status !== 'completed') match.status = 'running'
-          if (currentTask.value && currentTask.value.task_id === runId) {
-            currentTask.value.status = 'running'
-            isRunning.value = true
-          }
-        }
-      } else if (eventType === 'annotation_progress') {
-        const payload = rawData as ProgressEventPayload
-        if (currentTask.value && currentTask.value.task_id === payload.task_id) {
-          currentTask.value.status = 'running'
-          currentTask.value.progress = payload.progress
-          currentTask.value.current_step = payload.current_step
-          isRunning.value = true
-          if (payload.log) {
-            consoleLogs.value.push(`[${new Date().toLocaleTimeString()}] ${payload.log}`)
-          }
-        }
-        const match = historyTasks.value.find((t) => t.task_id === payload.task_id)
-        if (match) {
-          match.progress = payload.progress
-          match.current_step = payload.current_step
-          if (payload.progress < 100 && match.status !== 'completed') {
-            match.status = 'running'
-          }
-        }
-        if (payload.progress >= 100) {
-          if (activeTaskId.value === payload.task_id || currentTask.value?.task_id === payload.task_id) {
-            loadTaskResult(payload.task_id)
-          }
-          fetchHistory()
-        }
-      } else if (eventType === 'annotation_completed') {
-        const donePayload = rawData as { task_id?: string }
-        if (donePayload.task_id) {
-          if (activeTaskId.value === donePayload.task_id || currentTask.value?.task_id === donePayload.task_id) {
-            loadTaskResult(donePayload.task_id)
-          }
-        }
-        fetchHistory()
-      }
-    })
-  })
-
-  onUnmounted(() => {
-    if (unsubEvents) unsubEvents()
-  })
-
   return {
     isRunning,
     isEngineBusy,
     currentTask,
     historyTasks,
     activeTaskId,
-    queueStatus,
+    queueStatus: resolvedQueueStatus,
     error,
     consoleLogs,
     isHistoryLoading,

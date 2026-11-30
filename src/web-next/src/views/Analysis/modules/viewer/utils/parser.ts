@@ -2,7 +2,7 @@
 /**
  * 序列与特征解析器 (支持 GenBank, GFF3, FASTA)
  */
-import { inferCategoryFromText, isHypotheticalName, FUNCTIONAL_CATEGORIES } from "./render";
+import { isHypotheticalName, resolveFeatureCategory } from "../../../../../utils/genomeTrackKernel";
 
 export interface GenomeFeature {
   type: string;
@@ -191,10 +191,8 @@ function finalizeFeature(feat: GenomeFeature) {
   const isCds = (feat.type || "").toUpperCase() === "CDS";
   if (isCds && isHypotheticalName(feat.product || "")) {
     feat.category = "Hypothetical";
-  } else if (q.category && FUNCTIONAL_CATEGORIES[q.category]) {
-    feat.category = q.category;
   } else {
-    feat.category = inferCategoryFromText(feat.product, feat.note);
+    feat.category = resolveFeatureCategory(q.category, feat.product, feat.note);
   }
 }
 

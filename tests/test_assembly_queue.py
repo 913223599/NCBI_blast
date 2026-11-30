@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from src.backend.routes import assembly as assembly_route
-from src.backend.utils.assembly_db import assembly_db
+from src.core.assembly_db import assembly_db
 from src.backend.utils.persistent_queue import PersistentAssemblyQueue
 import pytest
 

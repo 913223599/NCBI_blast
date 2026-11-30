@@ -20,7 +20,7 @@ from ...core.fasta_io import iter_fasta_records
 from ...models.errors import PhyloCancelledError, PhyloError, ToolUnavailableError
 from ...models.schemas import MarkerExtractionReport, MarkerHitItem
 from ...runtime.process_runner import ProcessRunner
-from ...runtime.resource_guard import get_safe_cpu_budget
+from ....core.resource_guard import get_safe_cpu_budget
 from ...runtime.tool_registry import get_tool_registry
 from ..tree.nj import NJBioNJEngine
 from .terl_extractor import TerlExtractor

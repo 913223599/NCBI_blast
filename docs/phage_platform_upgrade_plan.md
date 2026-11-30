@@ -1,6 +1,6 @@
 # NCBI Bio-Station 噬菌体研究能力补齐、架构消重与交互重做完整实施计划
 
-> 状态：已批准执行（Phase 0 与 Phase 1 已完成）
+> 状态：已批准执行（Phase 0、Phase 1 与 Phase 2 已完成）
 > 编写时间：2026-11-30
 > 适用范围：`src/`、`src/web-next/`、`database/`、`tests/`、`docs/`
 

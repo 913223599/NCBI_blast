@@ -432,14 +432,14 @@ def resolve_protein_gate_resources(
 
 def get_safe_workers(requested: Optional[int] = None) -> int:
     """动态计算多核安全并发数，委托全局资源守卫强制保留核心防止桌面主机卡死。"""
-    from ...utils.resource_guard import get_safe_cpu_budget
+    from ...core.resource_guard import get_safe_cpu_budget
 
     return get_safe_cpu_budget(requested=requested or 0, reserve_cores=2)
 
 
 def detect_compute_environment() -> Dict[str, Any]:
     """探测当前 GPU/CUDA 与 CPU 安全线程配置及显存容量信息（复用全局 GpuGuard）。"""
-    from ...utils.resource_guard import GpuGuard, get_total_logical_cores
+    from ...core.resource_guard import GpuGuard, get_total_logical_cores
 
     cpu_cnt = get_total_logical_cores()
     safe_workers = get_safe_workers()

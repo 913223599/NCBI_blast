@@ -3,7 +3,7 @@ import logging
 from fastapi import APIRouter
 from pydantic import BaseModel
 from typing import Optional, Dict
-from ..broadcaster import broadcaster
+from ...core.broadcaster import broadcaster
 
 logger = logging.getLogger("api_server")
 router = APIRouter(tags=["Settings"])

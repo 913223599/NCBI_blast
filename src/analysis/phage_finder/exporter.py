@@ -24,6 +24,7 @@ except ImportError:
     pyrodigal = None  # type: ignore[assignment]
 
 from ...phage_discovery.inference.protein_gate import RegionGateResult
+from ..annotation.fuser import AnnotationFuser
 from .model_registry import PROJECT_ROOT, _normalize_storage_path, _resolve_user_path
 
 if TYPE_CHECKING:
@@ -93,6 +94,7 @@ def _extract_gbk_features_from_record(rec: Any) -> List[Dict[str, Any]]:
         gene_name = str((q.get("gene") or q.get("Name") or [""])[0] or "")
         product = str((q.get("product") or q.get("description") or q.get("label") or [""])[0] or "")
         note = str((q.get("note") or q.get("inference") or [""])[0] or "")
+        category = str((q.get("category") or [""])[0] or "")
         idx += 1
         items.append({
             "index": idx,
@@ -104,6 +106,7 @@ def _extract_gbk_features_from_record(rec: Any) -> List[Dict[str, Any]]:
             "gene": gene_name,
             "product": product or ftype,
             "note": note,
+            "category": category,
             "source": "genbank",
         })
     return items
@@ -493,6 +496,7 @@ def _build_region_seq_record(
         qualifiers: Dict[str, Any] = {
             "locus_tag": [f"{clean_id}_ORF_{idx:04d}"],
             "product": [product],
+            "category": [AnnotationFuser.infer_category(product)],
         }
         aa = str(orf.get("translation") or "")
         if aa:
@@ -647,18 +651,26 @@ def build_contig_overlay_gbk(
         sb = max(0, min(len(contig_seq), feat["start_bp"]))
         eb = max(sb + 1, min(len(contig_seq), feat["end_bp"]))
         strand = 1 if feat.get("strand", 1) >= 0 else -1
+        ftype = feat.get("type") or "CDS"
+        prod_val = feat.get("product") or "hypothetical protein"
         qualifiers: Dict[str, Any] = {
             "locus_tag": [feat.get("locus_tag") or f"{clean_id}_F_{idx:05d}"],
-            "product": [feat.get("product") or "hypothetical protein"],
+            "product": [prod_val],
         }
         if feat.get("gene"):
             qualifiers["gene"] = [feat["gene"]]
         if feat.get("overlay_region_id"):
             qualifiers["note"] = [f"Inside predicted region {feat['overlay_region_id']}"]
+        if ftype == "CDS" and "category" not in qualifiers:
+            existing_cat = str(feat.get("category") or "").strip()
+            note_val = str((qualifiers.get("note") or [feat.get("note") or ""])[0] or "")
+            qualifiers["category"] = [
+                existing_cat if existing_cat else AnnotationFuser.infer_category(prod_val, note_val)
+            ]
         rec.features.append(
             SeqFeature(
                 FeatureLocation(sb, eb, strand=strand),
-                type=feat.get("type") or "CDS",
+                type=ftype,
                 qualifiers=qualifiers,
             )
         )

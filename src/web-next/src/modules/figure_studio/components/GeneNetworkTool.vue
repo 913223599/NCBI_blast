@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import SearchableSampleSelect, { type SampleOption } from '../../../components/common/SearchableSampleSelect.vue'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
 import { studioApi } from '../api/studioApi'
@@ -22,6 +23,15 @@ const loading = ref<boolean>(false)
 const renderResult = ref<StudioRenderResponse | null>(null)
 
 const hasValidInput = computed(() => Boolean(selectedJobId.value || edgesCsv.value.trim()))
+
+const phyloSelectOptions = computed<SampleOption[]>(() =>
+  phyloJobs.value.map((j) => ({
+    id: j.job_id,
+    name: j.title || j.job_id,
+    type: 'PHYLO',
+    countLabel: `${j.top_hits_count} hits`,
+  }))
+)
 
 async function loadSources(): Promise<void> {
   try {
@@ -79,12 +89,16 @@ onMounted(() => {
 
       <div class="field">
         <label>{{ t('studio.network.source_label') }}</label>
-        <select v-model="selectedJobId" class="neo-select">
-          <option value="">-- 请选择进化分析任务（或粘贴边表 CSV） --</option>
-          <option v-for="j in phyloJobs" :key="j.job_id" :value="j.job_id">
-            {{ j.title || j.job_id }} ({{ j.top_hits_count }} hits)
-          </option>
-        </select>
+        <SearchableSampleSelect
+          v-model="selectedJobId"
+          :options="phyloSelectOptions"
+          placeholder="-- 请选择进化分析任务（或粘贴边表 CSV） --"
+          :show-import-option="false"
+          :show-category-tabs="false"
+          search-placeholder="搜索进化任务名称 / ID..."
+          empty-text="未找到匹配的进化分析任务"
+          count-unit="个进化任务"
+        />
         <div v-if="!phyloJobs.length && !edgesCsv.trim()" class="empty-mini">
           暂无进化任务网络数据，请在下方粘贴边表 CSV 或点击右上角“{{ t('studio.common.load_demo') }}”。
         </div>

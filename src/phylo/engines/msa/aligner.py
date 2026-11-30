@@ -13,7 +13,7 @@ from ...core.fasta_io import read_fasta_records
 from ...models.errors import InvalidInputError, PhyloCancelledError, PhyloError, ToolUnavailableError
 from ...models.schemas import MsaStrategyType, MsaToolType
 from ...runtime.process_runner import ProcessRunner
-from ...runtime.resource_guard import get_safe_cpu_budget
+from ....core.resource_guard import get_safe_cpu_budget
 from ...runtime.tool_registry import get_tool_registry
 
 logger = logging.getLogger("phylo.msa")

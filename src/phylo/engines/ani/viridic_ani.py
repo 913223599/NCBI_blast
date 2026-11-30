@@ -16,11 +16,17 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ....core.bio_runtime.ictv_thresholds import (
+    ICTV_GENUS_AMBIGUOUS_MARGIN,
+    ICTV_GENUS_ANI_THRESHOLD,
+    ICTV_SPECIES_ANI_THRESHOLD,
+    classify_ictv_threshold as _core_classify_ictv_threshold,
+)
 from ...core.fasta_io import iter_fasta_records
 from ...models.errors import PhyloCancelledError, PhyloError, ToolUnavailableError
 from ...models.schemas import AniEngineType, AniHitRecord, AniScreenResult, DeliveryScopeConfig
 from ...runtime.process_runner import ProcessRunner
-from ...runtime.resource_guard import get_safe_cpu_budget
+from ....core.resource_guard import get_safe_cpu_budget
 from ...runtime.tool_registry import get_tool_registry
 from .inphared_index import InpharedIndex, InpharedRecord, get_inphared_index
 
@@ -122,8 +128,8 @@ def classify_ictv_threshold(
     aligned_ani: float,
     af_query: float,
     af_ref: float,
-    species_threshold: float = 95.0,
-    genus_threshold: float = 70.0,
+    species_threshold: float = ICTV_SPECIES_ANI_THRESHOLD,
+    genus_threshold: float = ICTV_GENUS_ANI_THRESHOLD,
 ) -> Tuple[str, bool]:
     """
     基于 ICTV Caudoviricetes 标准阈值判定初步分类地位与嵌合警告。
@@ -132,14 +138,15 @@ def classify_ictv_threshold(
     - 65%~70%: genus_boundary_ambiguous
     - <65%: novel_genus_candidate
     """
-    mosaic = min(af_query, af_ref) < 50.0 and aligned_ani >= 80.0
-    if wg_ani >= species_threshold:
-        return "same_species", mosaic
-    if abs(wg_ani - genus_threshold) <= 5.0:
-        return "genus_boundary_ambiguous", mosaic
-    if wg_ani >= genus_threshold:
-        return "same_genus_new_species", mosaic
-    return "novel_genus_candidate", mosaic
+    res = _core_classify_ictv_threshold(
+        wg_ani=wg_ani,
+        af_q=af_query,
+        af_r=af_ref,
+        aligned_ani=aligned_ani,
+        species_threshold=species_threshold,
+        genus_threshold=genus_threshold,
+    )
+    return str(res["status"]), bool(res["mosaic_warning"])
 
 
 class ViridicAniCalculator:
@@ -746,7 +753,7 @@ class ViridicAniCalculator:
                     + (f", 属 {top_hit.genus}" if top_hit.genus else "")
                     + ") >= 95% 种阈值：初步提示为已知种（或高度近缘株）。"
                 )
-            elif abs(top_wg - scope.ani_genus_threshold) <= 5.0:
+            elif abs(top_wg - scope.ani_genus_threshold) <= ICTV_GENUS_AMBIGUOUS_MARGIN:
                 ambiguous_zone = True
                 summary_call = (
                     f"最高 wgANI = {top_wg:.2f}% (对应 {top_hit.accession}"

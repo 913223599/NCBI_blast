@@ -14,7 +14,7 @@ from Bio.Align import PairwiseAligner
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.patches import Polygon, Rectangle
 
-from ...phylo.runtime.resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 from ..models import DiversityRenderRequest, GenomeFeatureItem, ParsedGenomeInput
 from ..palette import apply_journal_rcparams, draw_text, save_publication_figure
 

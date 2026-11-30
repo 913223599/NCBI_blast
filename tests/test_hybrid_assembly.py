@@ -87,7 +87,7 @@ class TestHybridAssemblyOrchestration(unittest.IsolatedAsyncioTestCase):
                 cmd_str = " ".join(called_cmd)
 
                 # 验证 Hybrid 模式参数（按实际安全 CPU 预算校验 -t，兼容低核 CI runner）
-                from src.utils.resource_guard import get_safe_cpu_budget
+                from src.core.resource_guard import get_safe_cpu_budget
 
                 expected_threads = get_safe_cpu_budget(requested=16, reserve_cores=2)
                 self.assertIn("--mode hybrid", cmd_str)

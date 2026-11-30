@@ -2,7 +2,7 @@
 """
 阶段 2 硬件资源守卫与代码健壮性守护测试
 覆盖：
-1. 全局 src.utils.resource_guard 与 phylo 向后兼容导出
+1. 全局统一 src.core.resource_guard 核心预算与 GPU 会话守卫
 2. 全仓 src/ 零 E722 bare-except（禁止裸 except: 吞噬 KeyboardInterrupt/SystemExit）
 """
 import ast
@@ -16,10 +16,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_global_resource_guard_reserves_cores():
-    from src.utils.resource_guard import get_safe_cpu_budget
-    from src.phylo.runtime.resource_guard import get_safe_cpu_budget as phylo_budget
-
-    assert get_safe_cpu_budget is phylo_budget
+    from src.core.resource_guard import get_safe_cpu_budget
 
     with patch("src.core.resource_guard.os.cpu_count", return_value=16):
         assert get_safe_cpu_budget(0) == 12
@@ -32,7 +29,7 @@ def test_global_resource_guard_reserves_cores():
 
 
 def test_gpu_guard_managed_session_runs_cleanly():
-    from src.utils.resource_guard import GpuGuard
+    from src.core.resource_guard import GpuGuard
 
     with GpuGuard.managed_session() as info:
         assert isinstance(info, dict)
@@ -78,7 +75,6 @@ def test_cpu_count_centralized_through_resource_guard():
     violations = []
     allowed = {
         PROJECT_ROOT / "src" / "core" / "resource_guard.py",
-        PROJECT_ROOT / "src" / "utils" / "resource_guard.py",
     }
     for p in (PROJECT_ROOT / "src").rglob("*.py"):
         if any(part in {"__pycache__", "node_modules", "dist"} for part in p.parts) or p in allowed:
@@ -91,4 +87,4 @@ def test_cpu_count_centralized_through_resource_guard():
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 if node.func.attr == "cpu_count":
                     violations.append(f"{p.relative_to(PROJECT_ROOT)}:{node.lineno}")
-    assert not violations, "发现绕过 src.utils.resource_guard 的直接 cpu_count() 调用:\n" + "\n".join(violations)
+    assert not violations, "发现绕过 src.core.resource_guard 的直接 cpu_count() 调用:\n" + "\n".join(violations)

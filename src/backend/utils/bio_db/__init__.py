@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """生物数据库下载、云端同步、状态中心与 Provider 模块包。"""
-from .cloud_sync import DEFAULT_NCBI_CLOUD_MIRRORS, NcbiCloudMirror, sync_ncbi_blast_db_from_cloud
-from .downloader import (
+from ....core.download.downloader import (
     CancelSignal,
     DownloadCancelledError,
     DownloadConfig,
@@ -9,17 +8,22 @@ from .downloader import (
     stream_download_file,
     stream_download_with_mirrors,
 )
+from .cloud_sync import DEFAULT_NCBI_CLOUD_MIRRORS, NcbiCloudMirror, sync_ncbi_blast_db_from_cloud
 from .providers import (
     BioDatabase,
     CardDatabase,
     CddPfamDatabase,
+    CheckVDatabase,
     DefenseFinderDatabase,
     FastaProtDatabase,
+    IctvVmrDatabase,
+    InpharedDatabase,
     Ncbi16SDatabase,
     PhageScopeDatabase,
     PharokkaDatabase,
     PholdDatabase,
     ProgressReporter,
+    PtfPfamDatabase,
     RdpDatabase,
     SilvaDatabase,
     create_database_provider,
@@ -36,6 +40,7 @@ __all__ = [
     "CancelSignal",
     "CardDatabase",
     "CddPfamDatabase",
+    "CheckVDatabase",
     "DEFAULT_NCBI_CLOUD_MIRRORS",
     "DbUpdateStateRegistry",
     "DefenseFinderDatabase",
@@ -43,12 +48,15 @@ __all__ = [
     "DownloadConfig",
     "DownloadProgressCallback",
     "FastaProtDatabase",
+    "IctvVmrDatabase",
+    "InpharedDatabase",
     "Ncbi16SDatabase",
     "NcbiCloudMirror",
     "PhageScopeDatabase",
     "PharokkaDatabase",
     "PholdDatabase",
     "ProgressReporter",
+    "PtfPfamDatabase",
     "RdpDatabase",
     "SilvaDatabase",
     "build_wsl_script_argv",

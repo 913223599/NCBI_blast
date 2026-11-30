@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
-from ..utils.resource_guard import get_total_logical_cores
+from ..core.resource_guard import get_total_logical_cores
 
 from Bio.Blast import NCBIXML
 from ..workbench.models.tool_config import ToolConfig

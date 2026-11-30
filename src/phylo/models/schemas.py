@@ -319,6 +319,7 @@ class PhyloJobRecord(BaseModel):
     stages: List[StageState] = Field(default_factory=list)
     progress: int = 0
     current_stage: str = "pending"
+    queue_position: Optional[int] = None
     message: str = ""
     error: Optional[str] = None
     created_at: float

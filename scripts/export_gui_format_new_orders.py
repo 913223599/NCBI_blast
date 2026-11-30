@@ -83,7 +83,7 @@ def main() -> None:
     os.chdir(PROJECT_ROOT)
     args = parse_args()
 
-    from src.backend.utils.blast_utils import parse_blast_csv, select_consensus_hit
+    from src.core.blast_utils import parse_blast_csv, select_consensus_hit
     from src.utils.translation.biology_translator import get_global_biology_translator
 
     translator = get_global_biology_translator()

@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 from ..core.base import BaseAssemblyStep
 from ..utils.file_handler import AssemblyFileHandler
 from ..utils.path_resolver import resolve_ngcs_cli, resolve_ngcs_root, resolve_safe_work_dir

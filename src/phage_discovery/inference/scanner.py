@@ -10,7 +10,7 @@
 """
 import concurrent.futures
 import logging
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 import time
 from dataclasses import dataclass, field
 from pathlib import Path

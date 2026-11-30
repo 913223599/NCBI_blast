@@ -17,7 +17,7 @@ from __future__ import annotations
 import concurrent.futures
 import gc
 import json
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field

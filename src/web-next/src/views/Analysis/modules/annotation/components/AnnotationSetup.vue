@@ -1,12 +1,16 @@
 <script setup lang="ts">
 /**
  * AnnotationSetup - 功能注释输入与参数配置面板
+ * 输入源选择与多 Contig 预检筛选统一复用 UnifiedBioInput。
  */
-import { nextTick, ref, reactive, watch, onMounted } from 'vue';
-import { getBridge } from '../../../../../bridge';
-import { useAppStore } from '../../../../../stores/app';
-import type { AnnotationRunParams, ContigMetaItem, FastaInspectResult } from '../types';
-import ContigSelector from './ContigSelector.vue';
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { getBridge } from '../../../../../bridge'
+import { apiGet } from '../../../../../bridge/electron-bridge'
+import UnifiedBioInput from '../../../../../components/bio/UnifiedBioInput.vue'
+import type { SampleOption } from '../../../../../components/common/SearchableSampleSelect.vue'
+import { useAppStore } from '../../../../../stores/app'
+import { createLogger } from '../../../../../utils/logger'
+import type { AnnotationRunParams, ContigMetaItem, FastaInspectResult } from '../types'
 import {
   type AssemblyHistoryItem,
   SAMPLE_FASTA,
@@ -16,28 +20,26 @@ import {
   getAssemblyTaskId,
   resolveAssemblyFastaFallbackPath,
   validateAnnotationSubmit,
-} from './annotationSetupHelpers';
-import { createLogger } from '../../../../../utils/logger'
-const logger = createLogger('AnnotationSetup')
+} from './annotationSetupHelpers'
 
-const appStore = useAppStore();
+const logger = createLogger('AnnotationSetup')
+const appStore = useAppStore()
 
 const props = defineProps<{
-  isRunning: boolean;
-  isBusy?: boolean;
-  initialFasta?: string;
-  initialName?: string;
-  initialSampleType?: 'PHAGE' | 'BACTERIA' | 'VIRUS' | 'GENERAL';
-}>();
+  isRunning: boolean
+  isBusy?: boolean
+  initialFasta?: string
+  initialName?: string
+  initialSampleType?: 'PHAGE' | 'BACTERIA' | 'VIRUS' | 'GENERAL'
+}>()
 
 const emit = defineEmits<{
-  (e: 'run', params: AnnotationRunParams): void;
-}>();
+  (e: 'run', params: AnnotationRunParams): void
+}>()
 
-// 输入来源模式
-const inputMode = ref<'upload' | 'paste' | 'assembly'>('upload');
+const bioInputRef = ref<InstanceType<typeof UnifiedBioInput> | null>(null)
+const inputMode = ref<'upload' | 'paste' | 'assembly'>('upload')
 
-// 表单状态
 const form = reactive<AnnotationRunParams>({
   task_name: 'Annotation_' + new Date().toISOString().slice(0, 10).replace(/-/g, ''),
   sample_type: 'BACTERIA',
@@ -55,263 +57,210 @@ const form = reactive<AnnotationRunParams>({
   enable_checkv: true,
   enable_defense_scan: true,
   auto_select_genetic_code: false,
-  enable_dnaapler: false
-});
+  enable_dnaapler: false,
+})
 
-// 文件上传状态
-const uploadedFileName = ref<string>('');
-const isUploading = ref<boolean>(false);
-const isDragging = ref<boolean>(false);
+const isUploading = ref<boolean>(false)
+const inspectedContigs = ref<ContigMetaItem[]>([])
+const inspectTotalLength = ref<number>(0)
+const inspectGc = ref<number>(0)
+const isInspecting = ref<boolean>(false)
+const selectedContigIds = ref<string[]>([])
 
-// FASTA 预扫描与 Contig 选择状态
-const inspectedContigs = ref<ContigMetaItem[]>([]);
-const inspectTotalLength = ref<number>(0);
-const inspectGc = ref<number>(0);
-const isInspecting = ref<boolean>(false);
-const selectedContigIds = ref<string[]>([]);
+const assemblyHistory = ref<AssemblyHistoryItem[]>([])
+const selectedAssemblyTask = ref<string>('')
+const isAssemblyLoading = ref<boolean>(false)
+const showAdvanced = ref<boolean>(false)
 
-// 组装历史列表 (从拼接管线导入)
-const assemblyHistory = ref<AssemblyHistoryItem[]>([]);
-const selectedAssemblyTask = ref<string>('');
-const isAssemblyLoading = ref<boolean>(false);
-
-// 高级参数折叠开关
-const showAdvanced = ref<boolean>(false);
+const assemblyHistoryOptions = computed<SampleOption[]>(() =>
+  assemblyHistory.value.map((t) => {
+    const tid = getAssemblyTaskId(t)
+    return {
+      id: tid,
+      name: t.name || tid,
+      type: t.sample_type || 'ASSEMBLY',
+      createdAt: formatHistoryTime(t.created_at) || undefined,
+      raw: t,
+    }
+  })
+)
 
 watch(
   () => [props.initialFasta, props.initialName, props.initialSampleType] as const,
   ([fasta, name, sampleType]) => {
-    if (!fasta || !fasta.trim()) return;
-    inputMode.value = 'paste';
-    form.fasta_path = '';
-    form.fasta_content = fasta;
-    if (name && name.trim()) form.task_name = name.trim();
-    if (sampleType) form.sample_type = sampleType;
-    void nextTick(() => void inspectCurrentFasta());
+    if (!fasta || !fasta.trim()) return
+    inputMode.value = 'paste'
+    form.fasta_path = ''
+    form.fasta_content = fasta
+    if (name && name.trim()) form.task_name = name.trim()
+    if (sampleType) form.sample_type = sampleType
+    void nextTick(() => void inspectCurrentFasta())
   },
   { immediate: true }
-);
+)
 
-function loadSampleData() {
-  inputMode.value = 'paste';
-  form.fasta_content = SAMPLE_FASTA;
-  form.task_name = 'Sample_Plasmid_Annotation';
-  inspectCurrentFasta();
+function loadSampleData(): void {
+  inputMode.value = 'paste'
+  form.fasta_path = ''
+  form.fasta_content = SAMPLE_FASTA
+  form.task_name = 'Sample_Plasmid_Annotation'
+  void inspectCurrentFasta()
 }
 
-function clearPasteData() {
-  form.fasta_content = '';
-  inspectedContigs.value = [];
-  selectedContigIds.value = [];
-}
+async function inspectCurrentFasta(overridePayload?: {
+  fasta_path?: string
+  fasta_content?: string
+}): Promise<void> {
+  const targetPath =
+    overridePayload?.fasta_path !== undefined
+      ? overridePayload.fasta_path
+      : (inputMode.value === 'upload' || inputMode.value === 'assembly') && form.fasta_path
+        ? form.fasta_path
+        : undefined
+  const targetContent =
+    overridePayload?.fasta_content !== undefined
+      ? overridePayload.fasta_content
+      : inputMode.value === 'paste' && form.fasta_content?.trim()
+        ? form.fasta_content
+        : undefined
 
-// 快速预扫描当前输入的 FASTA
-async function inspectCurrentFasta() {
-  const hasPath = (inputMode.value === 'upload' || inputMode.value === 'assembly') && !!form.fasta_path;
-  const hasContent = inputMode.value === 'paste' && !!form.fasta_content && form.fasta_content.trim().length > 0;
-
-  if (!hasPath && !hasContent) {
-    inspectedContigs.value = [];
-    selectedContigIds.value = [];
-    return;
+  if (!targetPath && !targetContent) {
+    inspectedContigs.value = []
+    selectedContigIds.value = []
+    return
   }
 
-  isInspecting.value = true;
+  isInspecting.value = true
   try {
-    const bridge = getBridge();
-    const payload = {
-      fasta_path: hasPath ? form.fasta_path : undefined,
-      fasta_content: hasContent ? form.fasta_content : undefined
-    };
-    const res: FastaInspectResult = await bridge.inspect_annotation_fasta(payload);
+    const bridge = getBridge()
+    const res: FastaInspectResult = await bridge.inspect_annotation_fasta({
+      fasta_path: targetPath,
+      fasta_content: targetContent,
+    })
     if (res && res.success && res.contigs) {
-      inspectedContigs.value = res.contigs;
-      inspectTotalLength.value = res.total_length;
-      inspectGc.value = res.gc_content;
-      selectedContigIds.value = res.contigs.map(c => c.id);
+      inspectedContigs.value = res.contigs
+      inspectTotalLength.value = res.total_length
+      inspectGc.value = res.gc_content
+      selectedContigIds.value = res.contigs.map((c) => c.id)
     } else {
-      inspectedContigs.value = [];
-      selectedContigIds.value = [];
+      inspectedContigs.value = []
+      selectedContigIds.value = []
     }
   } catch (e) {
-    logger.warn('[AnnotationSetup] 预检查 FASTA 异常:', e);
-    inspectedContigs.value = [];
-    selectedContigIds.value = [];
+    logger.warn('预检查 FASTA 异常:', e)
+    inspectedContigs.value = []
+    selectedContigIds.value = []
   } finally {
-    isInspecting.value = false;
+    isInspecting.value = false
   }
 }
 
-// 文件 input 引用
-const fileInputRef = ref<HTMLInputElement | null>(null);
-
-// 处理选择文件触发 (区分 Electron 原生对话框与 Web Input)
-async function handleUploadClick() {
-  const bridge = getBridge();
-  const isElectron = !!window.electronAPI;
-  
-  if (isElectron) {
-    const paths = await bridge.request_file_load('fasta', false);
-    if (paths && paths.length > 0 && paths[0]) {
-      setLocalFilePath(paths[0]);
-    }
-  } else {
-    fileInputRef.value?.click();
-  }
-}
-
-// 设置本地物理路径
-function setLocalFilePath(filePath: string) {
-  form.fasta_path = filePath;
-  const baseName = filePath.split(/[/\\]/).pop() || filePath;
-  uploadedFileName.value = baseName;
+function onFileResolved(payload: { path: string; fileName: string; stem: string }): void {
   if (!form.task_name || form.task_name.startsWith('Annotation_')) {
-    form.task_name = baseName.replace(/\.[^/.]+$/, '') + '_Anno';
+    form.task_name = `${payload.stem || payload.fileName}_Anno`
   }
-  inspectCurrentFasta();
 }
 
-// 处理 HTML input 选择文件
-async function handleFileSelected(e: Event) {
-  const input = e.target as HTMLInputElement | null;
-  const file = input?.files?.[0];
-  if (!file || !input) return;
-  await processFile(file);
-  input.value = '';
-}
-
-// 处理拖拽文件
-function handleFileDrop(e: DragEvent) {
-  isDragging.value = false;
-  const file = e.dataTransfer?.files?.[0];
-  if (!file) return;
-  processFile(file);
-}
-
-// 核心文件解析逻辑 (优先获取本地物理路径，纯 Web 下走 bridge.upload_file)
-async function processFile(file: File) {
-  const bridge = getBridge();
-  const baseName = file.name;
-  uploadedFileName.value = baseName;
-
-  // 1. Electron 桌面端环境：直接获取物理绝对路径
-  const localPath = bridge.get_path_for_file?.(file) || (file as File & { path?: string }).path || '';
-  if (localPath) {
-    setLocalFilePath(localPath);
-    return;
-  }
-
-  // 2. 纯 Web 浏览器环境：通过 bridge 执行上传
-  isUploading.value = true;
+async function fetchAssemblyHistory(): Promise<void> {
+  isAssemblyLoading.value = true
   try {
-    const res = await bridge.upload_file(file);
-    if (res && res.success && res.path) {
-      setLocalFilePath(res.path);
-    } else {
-      throw new Error(res?.error || '服务器暂存文件失败');
-    }
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    appStore.showNotification(`文件上传失败: ${msg}`, 'error');
-    uploadedFileName.value = '';
-    form.fasta_path = '';
-  } finally {
-    isUploading.value = false;
-  }
-}
-
-// 获取组装历史
-async function fetchAssemblyHistory() {
-  isAssemblyLoading.value = true;
-  try {
-    const bridge = getBridge();
-    let res: unknown = null;
+    const bridge = getBridge()
+    let res: unknown = null
     if (typeof bridge.fetchAssemblyHistory === 'function') {
-      res = await bridge.fetchAssemblyHistory();
+      res = await bridge.fetchAssemblyHistory()
     } else if (typeof bridge.get_assembly_history === 'function') {
-      res = await bridge.get_assembly_history();
+      res = await bridge.get_assembly_history()
     }
-    const completed = extractCompletedAssemblyHistory(res);
+    const completed = extractCompletedAssemblyHistory(res)
     if (completed.length > 0 || Array.isArray(res)) {
-      assemblyHistory.value = completed;
+      assemblyHistory.value = completed
     }
   } catch (e) {
-    logger.warn('[AnnotationSetup] 获取组装历史失败:', e);
+    logger.warn('获取组装历史失败:', e)
   } finally {
-    isAssemblyLoading.value = false;
+    isAssemblyLoading.value = false
   }
 }
 
-async function onAssemblyTaskSelected() {
-  const tid = selectedAssemblyTask.value;
-  if (!tid) return;
-  const task = assemblyHistory.value.find(t => getAssemblyTaskId(t) === tid);
-  if (task) {
-    let resolvedPath = task.fasta_path || task.assembly_fasta || task.contigs_path || task.output_fasta || '';
-    if (!resolvedPath) {
-      try {
-        const res = await fetch(`/api/assembly/result/${encodeURIComponent(tid)}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (data?.fasta_path) {
-            resolvedPath = data.fasta_path;
-          }
-        }
-      } catch (err) {
-        logger.debug('[AnnotationSetup] 读取组装产物结果接口回退默认路径:', err);
-      }
+async function onAssemblyTaskSelected(tid: string): Promise<void> {
+  selectedAssemblyTask.value = tid
+  if (!tid) {
+    form.fasta_path = ''
+    inspectedContigs.value = []
+    selectedContigIds.value = []
+    return
+  }
+  const task = assemblyHistory.value.find((t) => getAssemblyTaskId(t) === tid)
+  if (!task) return
+
+  let resolvedPath = resolveAssemblyFastaFallbackPath(task, tid)
+  if (!resolvedPath) {
+    try {
+      const res = await apiGet<{
+        fasta_path?: string
+        contigs_path?: string
+        data?: { fasta_path?: string; contigs_path?: string }
+      }>(`/api/assembly/result/${encodeURIComponent(tid)}`)
+      resolvedPath =
+        res?.fasta_path || res?.contigs_path || res?.data?.fasta_path || res?.data?.contigs_path || ''
+    } catch (err) {
+      logger.debug('读取组装产物结果接口异常:', err)
     }
-    form.fasta_path = resolvedPath || resolveAssemblyFastaFallbackPath(task, tid);
-    form.task_name = `${task.name || tid}_Anno`;
-    form.sample_type = task.sample_type || 'BACTERIA';
-    inspectCurrentFasta();
   }
+  if (!resolvedPath) {
+    appStore.showNotification('未能获取到该组装任务的 FASTA 产物路径，请确认产物文件存在', 'warning')
+    form.fasta_path = ''
+    return
+  }
+  form.fasta_path = resolvedPath
+  form.task_name = `${task.name || tid}_Anno`
+  form.sample_type = task.sample_type || 'BACTERIA'
+  void inspectCurrentFasta({ fasta_path: resolvedPath })
 }
 
-const isSubmitting = ref<boolean>(false);
+const isSubmitting = ref<boolean>(false)
 
-async function onSubmit() {
-  if (isSubmitting.value || isUploading.value || isInspecting.value) return;
+async function onSubmit(): Promise<void> {
+  if (isSubmitting.value || isUploading.value || isInspecting.value) return
 
   const validationError = validateAnnotationSubmit(
     inputMode.value,
     form,
     inspectedContigs.value.length,
     selectedContigIds.value.length
-  );
+  )
   if (validationError) {
-    appStore.showNotification(validationError, 'warning');
-    return;
+    appStore.showNotification(validationError, 'warning')
+    return
   }
 
-  isSubmitting.value = true;
+  isSubmitting.value = true
   try {
     emit('run', {
       ...form,
-      selected_contigs: inspectedContigs.value.length > 1 ? selectedContigIds.value : undefined
-    });
-
-    // 提交后重置当前文件与内容，更新默认任务名，便于用户立即提交下一个任务
-    resetFormAfterSubmit();
+      selected_contigs: inspectedContigs.value.length > 1 ? selectedContigIds.value : undefined,
+    })
+    resetFormAfterSubmit()
   } finally {
     setTimeout(() => {
-      isSubmitting.value = false;
-    }, 500);
+      isSubmitting.value = false
+    }, 500)
   }
 }
 
-function resetFormAfterSubmit() {
-  uploadedFileName.value = '';
-  form.fasta_path = '';
-  form.fasta_content = '';
-  inspectedContigs.value = [];
-  selectedContigIds.value = [];
-  form.task_name = buildAnnotationTaskName();
+function resetFormAfterSubmit(): void {
+  bioInputRef.value?.clearUploadedFile()
+  form.fasta_path = ''
+  form.fasta_content = ''
+  selectedAssemblyTask.value = ''
+  inspectedContigs.value = []
+  selectedContigIds.value = []
+  form.task_name = buildAnnotationTaskName()
 }
 
 onMounted(() => {
-  fetchAssemblyHistory();
-});
+  void fetchAssemblyHistory()
+})
 </script>
 
 <template>
@@ -331,139 +280,42 @@ onMounted(() => {
       </button>
     </div>
 
-    <!-- 1. 序列提交源切换 Tabs -->
-    <div class="source-tabs">
-      <button 
-        type="button" 
-        :class="['tab-btn', { active: inputMode === 'upload' }]"
-        @click="inputMode = 'upload'"
-      >
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-          <polyline points="17 8 12 3 7 8" />
-          <line x1="12" y1="3" x2="12" y2="15" />
-        </svg>
-        本地文件上传
-      </button>
-      <button 
-        type="button" 
-        :class="['tab-btn', { active: inputMode === 'paste' }]"
-        @click="inputMode = 'paste'"
-      >
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <polyline points="4 7 4 4 20 4 20 7" />
-          <line x1="9" y1="20" x2="15" y2="20" />
-          <line x1="12" y1="4" x2="12" y2="20" />
-        </svg>
-        粘贴 FASTA 序列
-      </button>
-      <button 
-        type="button" 
-        :class="['tab-btn', { active: inputMode === 'assembly' }]"
-        @click="inputMode = 'assembly'"
-      >
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
-        </svg>
-        从组装历史选择
-      </button>
-    </div>
-
-    <!-- 2. 序列输入主体 -->
     <div class="source-content">
-      <!-- 2.1 文件上传 / 本地选择 -->
-      <div 
-        v-if="inputMode === 'upload'" 
-        class="drop-zone"
-        :class="{ dragging: isDragging, 'has-file': !!uploadedFileName }"
-        @click="handleUploadClick"
-        @dragover.prevent="isDragging = true"
-        @dragleave.prevent="isDragging = false"
-        @drop.prevent="handleFileDrop"
-      >
-        <input 
-          type="file" 
-          ref="fileInputRef" 
-          hidden 
-          accept=".fasta,.fa,.fna,.fsa,.seq,.txt" 
-          @change="handleFileSelected" 
-        />
-        <div class="drop-label">
-          <div class="drop-icon">
-            <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="1.8">
-              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-              <polyline points="14 2 14 8 20 8" />
-              <line x1="12" y1="18" x2="12" y2="12" />
-              <polyline points="9 15 12 12 15 15" />
-            </svg>
-          </div>
-          <div class="drop-text">
-            <template v-if="uploadedFileName">
-              <span class="file-name-highlight">{{ uploadedFileName }}</span>
-              <span v-if="form.fasta_path" class="file-path-hint" :title="form.fasta_path">{{ form.fasta_path }}</span>
-              <span class="sub-tip">点击重新选择或拖拽替换文件</span>
-            </template>
-            <template v-else>
-              <span class="main-tip">拖拽 FASTA 序列文件至此处，或 <span class="browse-link">点击选择文件</span></span>
-              <span class="sub-tip">支持 .fasta / .fa / .fna / .fsa 格式（基因组 Contigs 或 Scaffolds）</span>
-            </template>
-          </div>
-        </div>
-      </div>
-
-      <!-- 2.2 粘贴文本 -->
-      <div v-else-if="inputMode === 'paste'" class="paste-zone">
-        <div class="paste-header">
-          <span class="paste-tip">请粘贴包含 > 头部或纯核酸的 FASTA 内容</span>
-          <div class="paste-actions">
-            <span class="char-count">{{ form.fasta_content?.length || 0 }} 字符</span>
-            <button class="clear-btn" type="button" @click="clearPasteData">清空</button>
-          </div>
-        </div>
-        <textarea
-          v-model="form.fasta_content"
-          placeholder=">Sequence_1&#10;ATGAAACGCATTAGCACCACCATTACCACCACCATCACCATT..."
-          rows="6"
-          class="fasta-textarea"
-        ></textarea>
-      </div>
-
-      <!-- 2.3 组装历史选择 -->
-      <div v-else class="assembly-zone">
-        <div v-if="isAssemblyLoading" class="zone-loading">正在拉取组装历史...</div>
-        <div v-else-if="assemblyHistory.length === 0" class="zone-empty">
-          暂未发现已完成的组装拼接任务，请使用文件上传或直接粘贴。
-        </div>
-        <div v-else class="assembly-select-wrapper">
-          <label class="select-label">选择组装任务产物:</label>
-          <select v-model="selectedAssemblyTask" @change="onAssemblyTaskSelected" class="custom-select">
-            <option value="">-- 请选择组装任务 --</option>
-            <option v-for="t in assemblyHistory" :key="getAssemblyTaskId(t)" :value="getAssemblyTaskId(t)">
-              [{{ t.sample_type || 'ASSEMBLY' }}] {{ t.name || getAssemblyTaskId(t) }}<template v-if="formatHistoryTime(t.created_at)"> ({{ formatHistoryTime(t.created_at) }})</template>
-            </option>
-          </select>
-          <div v-if="form.fasta_path" class="selected-path-hint">
-            产物路径: {{ form.fasta_path }}
-          </div>
-        </div>
-      </div>
+      <UnifiedBioInput
+        ref="bioInputRef"
+        v-model:mode="inputMode"
+        v-model:fasta-path="form.fasta_path"
+        v-model:fasta-content="form.fasta_content"
+        v-model:selected-contigs="selectedContigIds"
+        :selected-task-id="selectedAssemblyTask"
+        accept=".fasta,.fa,.fna,.fsa,.seq,.txt"
+        electron-file-type="fasta"
+        upload-label="本地文件上传"
+        paste-label="粘贴 FASTA 序列"
+        assembly-label="从组装历史选择"
+        upload-tip="拖拽 FASTA 序列文件至此处，或点击选择文件"
+        upload-sub-tip="支持 .fasta / .fa / .fna / .fsa 格式（基因组 Contigs 或 Scaffolds）"
+        paste-tip="请粘贴包含 > 头部或纯核酸的 FASTA 内容"
+        paste-placeholder=">Sequence_1&#10;ATGAAACGCATTAGCACCACCATTACCACCACCATCACCATT..."
+        :paste-min-length="1"
+        :history-options="assemblyHistoryOptions"
+        :is-history-loading="isAssemblyLoading"
+        history-loading-text="正在拉取组装历史..."
+        history-empty-text="暂未发现已完成的组装拼接任务，请使用文件上传或直接粘贴。"
+        history-label="选择组装任务产物:"
+        history-placeholder="-- 请选择组装任务 --"
+        history-path-label="产物路径:"
+        :is-inspecting="isInspecting"
+        inspect-loading-text="正在解析序列 Contig 列表与长度分布..."
+        :inspected-contigs="inspectedContigs"
+        :inspect-total-length="inspectTotalLength"
+        :inspect-gc="inspectGc"
+        @inspect="inspectCurrentFasta"
+        @file-resolved="onFileResolved"
+        @history-selected="onAssemblyTaskSelected"
+        @uploading-change="(v) => (isUploading = v)"
+      />
     </div>
-
-    <!-- 2.5 序列筛选与包含配置 (当序列数 > 1 时呈现) -->
-    <div v-if="isInspecting" class="inspect-loading-banner">
-      <svg class="spin-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2.5">
-        <path d="M21 12a9 9 0 1 1-6.219-8.56" />
-      </svg>
-      <span>正在解析序列 Contig 列表与长度分布...</span>
-    </div>
-    
-    <ContigSelector
-      v-else-if="inspectedContigs.length > 1"
-      :contigs="inspectedContigs"
-      :total-length="inspectTotalLength"
-      :overall-gc="inspectGc"
-      @update:selection="val => selectedContigIds = val"
-    />
 
     <!-- 3. 参数配置表单 -->
     <div class="params-grid">
@@ -503,12 +355,12 @@ onMounted(() => {
     <!-- 4. 高级参数抽屉 -->
     <div class="advanced-section">
       <button type="button" class="toggle-advanced-btn" @click="showAdvanced = !showAdvanced">
-        <svg 
-          width="14" 
-          height="14" 
-          viewBox="0 0 24 24" 
-          fill="none" 
-          stroke="currentColor" 
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
           stroke-width="2"
           :style="{ transform: showAdvanced ? 'rotate(90deg)' : 'none', transition: 'transform 0.2s' }"
         >
@@ -577,9 +429,9 @@ onMounted(() => {
 
     <!-- 5. 操作触发按钮 -->
     <div class="setup-actions">
-      <button 
-        type="button" 
-        class="submit-btn" 
+      <button
+        type="button"
+        class="submit-btn"
         :disabled="isUploading || isInspecting || isSubmitting"
         @click="onSubmit"
       >

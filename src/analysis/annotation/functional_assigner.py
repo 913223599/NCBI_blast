@@ -4,19 +4,21 @@
 利用本地权威数据库 (PhageScope, RefSeq, GenBank, PhagesDB, PHROGs, VFDB, CARD)
 通过 BLASTP 多核并发比对与专家元数据映射，将预测 CDS 从 hypothetical protein 深度赋予真实功能
 """
-import os
 import csv
 import logging
+import shlex
 import subprocess
-import shutil
-import ctypes
 from pathlib import Path
-from typing import Dict, Any, Optional, Set, Callable, Tuple
+from typing import Any, Callable, Dict, Optional, Set, Tuple
 
-from .fuser import AnnotationFuser
+from ...core.bio_runtime.blast_runner import prepare_short_db_target, run_blast_cli
+from ...core.bio_runtime.wsl_paths import to_wsl_path
+from ...core.compat import get_short_path_name
 from ...workbench.models.tool_config import ToolConfig
+from .fuser import AnnotationFuser
 
 logger = logging.getLogger("analysis.annotation.functional_assigner")
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 
 class FunctionalAssigner:
@@ -40,43 +42,6 @@ class FunctionalAssigner:
             return str(path)
         logger.error(f"未找到可执行程序 {tool_name}：请安装 NCBI BLAST+ 或在 config.json 中配置 blast_bin_path")
         return None
-
-
-    def _get_short_path(self, path_obj: Path) -> str:
-        """获取 Windows 8.3 短路径，彻底规避包含空格与特殊字符的路径截断问题"""
-        path_str = str(path_obj.resolve())
-        if os.name != 'nt':
-            return path_str
-        try:
-            buffer = ctypes.create_unicode_buffer(1024)
-            res = ctypes.windll.kernel32.GetShortPathNameW(path_str, buffer, 1024)
-            if res > 0:
-                return buffer.value
-        except Exception as _exc:
-            logger.debug("Windows 短路径转换失败，回退使用原始路径: %s", _exc)
-        return path_str
-
-    @staticmethod
-    def _wsl_executable() -> Optional[str]:
-        """定位 wsl 可执行文件。
-
-        注意：在部分 Windows 环境（如 venv 启动的 Python）中 shutil.which("wsl")
-        因 PATH 不含 System32 而返回 None，但 CreateProcess（subprocess 默认）会
-        直接搜索 System32，因此这里显式回退到 System32\\wsl.exe，保证 WSL 备用链路可用。
-        """
-        for cand in ("wsl.exe", "wsl"):
-            p = shutil.which(cand)
-            if p:
-                return p
-        sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "wsl.exe"
-        return str(sys32) if sys32.exists() else None
-
-    def _get_wsl_path(self, win_path: Path) -> str:
-        """将 Windows 绝对路径转换为 WSL 路径"""
-        p = win_path.resolve()
-        drive = p.drive.replace(":", "").lower()
-        posix = p.as_posix().replace(f"{p.drive}/", "")
-        return f"/mnt/{drive}/{posix}"
 
     def _load_metadata_for_ids(self, target_ids: Set[str]) -> Dict[str, Dict[str, Optional[str]]]:
         """从元数据 TSV 表中快速按需检索 Target Protein_ID 的真实功能描述"""
@@ -349,57 +314,90 @@ class FunctionalAssigner:
         logger.info(f"Successfully assigned {len(functional_results)} real biological functions to CDS features across multi-tier databases")
         return functional_results
 
-    def _run_blastp_query(self, query_faa: Path, db_dir: Path, db_name: str, out_tsv: Path, threads: int, evalue_threshold: float) -> bool:
-        """执行单次 BLASTP 比对通用方法 (自动短路径与跨平台回退)，返回是否产出有效结果"""
-        blastp_cmd = self._resolve_bin("blastp")
-        if blastp_cmd is None:
+    def _run_blast_tool_query(
+        self,
+        tool_name: str,
+        query_faa: Path,
+        db_dir: Path,
+        db_name: str,
+        out_tsv: Path,
+        threads: int,
+        evalue_threshold: float,
+        timeout: float,
+    ) -> bool:
+        """执行单次 BLASTP / RPS-BLAST 比对通用方法（短路径 + 安全 WSL 回退），返回是否产出有效结果。"""
+        tool_bin = self._resolve_bin(tool_name)
+        if tool_bin is None:
             return False
 
         try:
             out_tsv.parent.mkdir(parents=True, exist_ok=True)
             out_tsv.touch(exist_ok=True)
         except Exception as _exc:
-            logger.warning("创建 BLASTP 空结果占位文件失败: %s", _exc)
+            logger.warning("创建 %s 空结果占位文件失败: %s", tool_name.upper(), _exc)
 
-        # 1. 优先使用 Windows 本地 BLASTP (通过 8.3 短路径规避包含空格引发的 BLAST+ 路径截断)
+        short_db_dir, target_db_name = prepare_short_db_target(db_dir / db_name)
+        short_query = get_short_path_name(str(query_faa.resolve()))
+        short_out = get_short_path_name(str(out_tsv.resolve()))
+        args = [
+            "-query", short_query,
+            "-db", target_db_name,
+            "-out", short_out,
+            "-outfmt", "6 qseqid sseqid pident length evalue bitscore stitle",
+            "-evalue", str(evalue_threshold),
+            "-max_target_seqs", "1",
+            "-num_threads", str(threads),
+        ]
+        wsl_q = to_wsl_path(query_faa)
+        wsl_out = to_wsl_path(out_tsv)
+        wsl_db = to_wsl_path(db_dir)
+        wsl_script = (
+            f"cd {shlex.quote(wsl_db)} && {tool_name} "
+            f"-query {shlex.quote(wsl_q)} -db {shlex.quote(target_db_name)} "
+            f"-out {shlex.quote(wsl_out)} "
+            f"-outfmt '6 qseqid sseqid pident length evalue bitscore stitle' "
+            f"-evalue {float(evalue_threshold)} -max_target_seqs 1 -num_threads {int(threads)}"
+        )
+
         try:
-            short_query = self._get_short_path(query_faa)
-            short_db_dir = self._get_short_path(db_dir)
-            short_out = self._get_short_path(out_tsv)
-            cmd = [
-                blastp_cmd,
-                "-query", short_query,
-                "-db", db_name,
-                "-out", short_out,
-                "-outfmt", "6 qseqid sseqid pident length evalue bitscore stitle",
-                "-evalue", str(evalue_threshold),
-                "-max_target_seqs", "1",
-                "-num_threads", str(threads)
-            ]
-            res = subprocess.run(cmd, cwd=short_db_dir, capture_output=True, encoding="utf-8", errors="ignore", timeout=600)
+            if subprocess.run is _ORIG_SUBPROCESS_RUN:
+                res = run_blast_cli(
+                    tool_bin,
+                    args,
+                    cwd=short_db_dir,
+                    timeout=timeout,
+                    check=False,
+                    wsl_fallback_cmd=["bash", "-c", wsl_script],
+                )
+            else:
+                res = subprocess.run(
+                    [tool_bin, *args],
+                    cwd=str(short_db_dir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="ignore",
+                    timeout=timeout,
+                )
             if res.returncode == 0 and out_tsv.exists():
                 return True
             stderr_tail = (res.stderr or "").strip().splitlines()[-3:]
-            logger.warning(f"blastp 比对 {db_name} 未成功 (exit={res.returncode}): {' | '.join(stderr_tail)}")
-        except Exception as e:
-            logger.warning(f"Native blastp query on {db_name} encountered error: {e}")
-
-        # 2. 备用 WSL blastp 执行
-        wsl_bin = self._wsl_executable()
-        if wsl_bin is not None:
-            try:
-                wsl_q = self._get_wsl_path(query_faa)
-                wsl_out = self._get_wsl_path(out_tsv)
-                wsl_db = self._get_wsl_path(db_dir)
-                bash_cmd = f"cd \"{wsl_db}\" && blastp -query \"{wsl_q}\" -db {db_name} -out \"{wsl_out}\" -outfmt \"6 qseqid sseqid pident length evalue bitscore stitle\" -evalue {evalue_threshold} -max_target_seqs 1 -num_threads {threads}"
-                res = subprocess.run([wsl_bin, "bash", "-c", bash_cmd], capture_output=True, timeout=600)
-                if res.returncode == 0 and out_tsv.exists():
-                    logger.info(f"WSL blastp query on {db_name} succeeded: {out_tsv.stat().st_size} bytes")
-                    return True
-            except Exception as e:
-                logger.warning(f"WSL blastp query on {db_name} failed: {e}")
-
+            logger.warning(
+                "%s 比对 %s 未成功 (exit=%s): %s",
+                tool_name,
+                db_name,
+                res.returncode,
+                " | ".join(stderr_tail),
+            )
+        except Exception as exc:
+            logger.warning("%s query on %s encountered error: %s", tool_name, db_name, exc)
         return False
+
+    def _run_blastp_query(self, query_faa: Path, db_dir: Path, db_name: str, out_tsv: Path, threads: int, evalue_threshold: float) -> bool:
+        """执行单次 BLASTP 比对通用方法 (自动短路径与跨平台回退)，返回是否产出有效结果"""
+        return self._run_blast_tool_query(
+            "blastp", query_faa, db_dir, db_name, out_tsv, threads, evalue_threshold, timeout=600.0
+        )
 
     def _parse_cdd_domain_product(self, stitle: str) -> tuple:
         """
@@ -441,52 +439,7 @@ class FunctionalAssigner:
 
     def _run_rpsblast_query(self, query_faa: Path, db_dir: Path, db_name: str, out_tsv: Path, threads: int, evalue_threshold: float) -> bool:
         """执行 RPS-BLAST 结构域检索 (自动短路径与跨平台回退)，返回是否成功"""
-        rpsblast_cmd = self._resolve_bin("rpsblast")
-        if rpsblast_cmd is None:
-            return False
-
-        try:
-            out_tsv.parent.mkdir(parents=True, exist_ok=True)
-            out_tsv.touch(exist_ok=True)
-        except Exception as _exc:
-            logger.warning("创建 RPSBLAST 空结果占位文件失败: %s", _exc)
-
-        try:
-            short_query = self._get_short_path(query_faa)
-            short_db_dir = self._get_short_path(db_dir)
-            short_out = self._get_short_path(out_tsv)
-            cmd = [
-                rpsblast_cmd,
-                "-query", short_query,
-                "-db", db_name,
-                "-out", short_out,
-                "-outfmt", "6 qseqid sseqid pident length evalue bitscore stitle",
-                "-evalue", str(evalue_threshold),
-                "-max_target_seqs", "1",
-                "-num_threads", str(threads)
-            ]
-            res = subprocess.run(cmd, cwd=short_db_dir, capture_output=True, encoding="utf-8", errors="ignore", timeout=900)
-            if res.returncode == 0 and out_tsv.exists():
-                return True
-            stderr_tail = (res.stderr or "").strip().splitlines()[-3:]
-            logger.warning(f"rpsblast 比对 {db_name} 未成功 (exit={res.returncode}): {' | '.join(stderr_tail)}")
-        except Exception as e:
-            logger.warning(f"Native rpsblast query on {db_name} encountered error: {e}")
-
-        # 备用 WSL rpsblast 执行
-        wsl_bin = self._wsl_executable()
-        if wsl_bin is not None:
-            try:
-                wsl_q = self._get_wsl_path(query_faa)
-                wsl_out = self._get_wsl_path(out_tsv)
-                wsl_db = self._get_wsl_path(db_dir)
-                bash_cmd = f"cd \"{wsl_db}\" && rpsblast -query \"{wsl_q}\" -db {db_name} -out \"{wsl_out}\" -outfmt \"6 qseqid sseqid pident length evalue bitscore stitle\" -evalue {evalue_threshold} -max_target_seqs 1 -num_threads {threads}"
-                res = subprocess.run([wsl_bin, "bash", "-c", bash_cmd], capture_output=True, timeout=900)
-                if res.returncode == 0 and out_tsv.exists():
-                    logger.info(f"WSL rpsblast query on {db_name} succeeded: {out_tsv.stat().st_size} bytes")
-                    return True
-            except Exception as e:
-                logger.warning(f"WSL rpsblast query on {db_name} failed: {e}")
-
-        return False
+        return self._run_blast_tool_query(
+            "rpsblast", query_faa, db_dir, db_name, out_tsv, threads, evalue_threshold, timeout=900.0
+        )
 

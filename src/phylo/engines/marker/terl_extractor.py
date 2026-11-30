@@ -7,7 +7,6 @@ TerlExtractor - 第 3 步：大末端酶亚基 (TerL) 标志基因批量精准�
 3. 调用多核 prodigal-gv 并发预测所有候选基因组 ORF（结果按内容哈希缓存在 orf_cache/）；
 4. 调用多核 hmmsearch --domtblout 精准识别每株最佳 TerL 蛋白，生成 ExtractionReport 与 terl_proteins.faa。
 """
-import csv
 import hashlib
 import logging
 import os
@@ -16,11 +15,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional, Tuple
 
+from ....core.bio_runtime.phrog_catalog import get_core_phrog_catalog
 from ...core.fasta_io import iter_fasta_records
 from ...models.errors import PhyloCancelledError, PhyloError, ToolUnavailableError
 from ...models.schemas import MarkerExtractionReport, MarkerHitItem
 from ...runtime.process_runner import ProcessRunner
-from ...runtime.resource_guard import get_safe_cpu_budget
+from ....core.resource_guard import get_safe_cpu_budget
 from ...runtime.tool_registry import get_project_root, get_tool_registry
 
 logger = logging.getLogger("phylo.terl_extractor")
@@ -67,15 +67,8 @@ class TerlExtractor:
         tsv_path = self.pharokka_db_dir / "phrog_annot_v4.tsv"
         if not tsv_path.is_file():
             raise PhyloError(f"未找到 PHROG 注释表: {tsv_path}")
-        names: set[str] = set()
-        with open(tsv_path, "r", encoding="utf-8", errors="replace") as fh:
-            reader = csv.DictReader(fh, delimiter="\t")
-            for row in reader:
-                annot = (row.get("annot") or "").lower()
-                phrog_id = (row.get("phrog") or "").strip()
-                if phrog_id and "terminase large subunit" in annot:
-                    names.add(f"phrog_{phrog_id}")
-        return names
+        catalog = get_core_phrog_catalog(tsv_path)
+        return set(catalog.find_by_annot_keyword("terminase large subunit").keys())
 
     def ensure_terl_hmm_db(self) -> Path:
         """

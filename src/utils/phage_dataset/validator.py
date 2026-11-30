@@ -13,7 +13,7 @@
 import concurrent.futures
 import hashlib
 import logging
-from ..resource_guard import get_safe_cpu_budget, get_total_logical_cores
+from ...core.resource_guard import get_safe_cpu_budget, get_total_logical_cores
 import re
 from dataclasses import dataclass, field
 from pathlib import Path

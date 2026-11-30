@@ -40,6 +40,8 @@ class BaseTaskDB:
     id_column: str = "task_id"
     json_columns: Sequence[str] = ("summary_json", "files_json")
     pop_json_columns: bool = True
+    step_column: str = "current_step"
+    cancelled_status: str = "cancelled"
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
@@ -59,6 +61,10 @@ class BaseTaskDB:
     @staticmethod
     def _now_str() -> str:
         return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def _now_value(self) -> Any:
+        """返回 updated_at/created_at 使用的当前时间戳，子类可覆写（如 time.time）。"""
+        return self._now_str()
 
     @staticmethod
     def _safe_json_loads(raw: Any, default: Any = None) -> Any:
@@ -86,53 +92,55 @@ class BaseTaskDB:
         current_step: str,
         status: str = "running",
     ) -> None:
-        now_str = self._now_str()
+        now_val = self._now_value()
         with closing(self._connect()) as conn:
             if progress >= 0:
+                terminal_statuses = ("completed", "failed", self.cancelled_status)
+                placeholders = ",".join("?" for _ in terminal_statuses)
                 conn.execute(
                     f"""
                     UPDATE {self.table_name}
-                    SET progress = ?, current_step = ?,
-                        status = CASE WHEN status IN ('completed', 'failed', 'cancelled') THEN status ELSE ? END,
+                    SET progress = ?, {self.step_column} = ?,
+                        status = CASE WHEN status IN ({placeholders}) THEN status ELSE ? END,
                         updated_at = ?
                     WHERE {self.id_column} = ?
                     """,
-                    (progress, current_step, status, now_str, task_id),
+                    (progress, current_step, *terminal_statuses, status, now_val, task_id),
                 )
             else:
                 conn.execute(
                     f"""
                     UPDATE {self.table_name}
-                    SET current_step = ?, updated_at = ?
+                    SET {self.step_column} = ?, updated_at = ?
                     WHERE {self.id_column} = ?
                     """,
-                    (current_step, now_str, task_id),
+                    (current_step, now_val, task_id),
                 )
             conn.commit()
 
     def _mark_failed_with_step(self, task_id: str, error_msg: str, step_label: str) -> None:
-        now_str = self._now_str()
+        now_val = self._now_value()
         with closing(self._connect()) as conn:
             conn.execute(
                 f"""
                 UPDATE {self.table_name}
-                SET status = 'failed', current_step = ?, error_msg = ?, updated_at = ?
+                SET status = 'failed', {self.step_column} = ?, error_msg = ?, updated_at = ?
                 WHERE {self.id_column} = ?
                 """,
-                (step_label, error_msg, now_str, task_id),
+                (step_label, error_msg, now_val, task_id),
             )
             conn.commit()
 
     def _mark_cancelled_with_step(self, task_id: str, step_label: str = "已取消") -> None:
-        now_str = self._now_str()
+        now_val = self._now_value()
         with closing(self._connect()) as conn:
             conn.execute(
                 f"""
                 UPDATE {self.table_name}
-                SET status = 'cancelled', current_step = ?, updated_at = ?
+                SET status = ?, {self.step_column} = ?, updated_at = ?
                 WHERE {self.id_column} = ?
                 """,
-                (step_label, now_str, task_id),
+                (self.cancelled_status, step_label, now_val, task_id),
             )
             conn.commit()
 
@@ -140,33 +148,42 @@ class BaseTaskDB:
         self,
         *,
         statuses: Iterable[str],
-        step_label: str,
+        step_label: Optional[str] = None,
         exclude_task_ids: Optional[List[str]] = None,
     ) -> int:
-        now_str = self._now_str()
+        now_val = self._now_value()
         status_list = [s for s in statuses if s]
+        if not status_list:
+            return 0
         status_placeholders = ",".join("?" for _ in status_list)
         exclude = [tid for tid in (exclude_task_ids or []) if tid]
+        if step_label is not None:
+            set_clause = f"status = ?, {self.step_column} = ?, updated_at = ?"
+            set_params: List[Any] = [self.cancelled_status, step_label, now_val]
+        else:
+            set_clause = "status = ?, updated_at = ?"
+            set_params = [self.cancelled_status, now_val]
+
         with closing(self._connect()) as conn:
             if exclude:
                 ex_placeholders = ",".join("?" for _ in exclude)
                 cur = conn.execute(
                     f"""
                     UPDATE {self.table_name}
-                    SET status = 'cancelled', current_step = ?, updated_at = ?
+                    SET {set_clause}
                     WHERE status IN ({status_placeholders})
                       AND {self.id_column} NOT IN ({ex_placeholders})
                     """,
-                    [step_label, now_str, *status_list, *exclude],
+                    [*set_params, *status_list, *exclude],
                 )
             else:
                 cur = conn.execute(
                     f"""
                     UPDATE {self.table_name}
-                    SET status = 'cancelled', current_step = ?, updated_at = ?
+                    SET {set_clause}
                     WHERE status IN ({status_placeholders})
                     """,
-                    [step_label, now_str, *status_list],
+                    [*set_params, *status_list],
                 )
             conn.commit()
             return int(cur.rowcount or 0)

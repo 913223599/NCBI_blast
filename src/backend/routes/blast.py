@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from typing import Optional, List, Any
 from Bio.Blast import NCBIXML
 from Bio import SeqIO
-from ..utils.blast_utils import parse_blast_csv, select_consensus_hit
+from ...core.blast_utils import parse_blast_csv, select_consensus_hit
 
 # 获取项目根目录 (相对于 src/backend/routes/)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent

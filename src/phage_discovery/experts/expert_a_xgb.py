@@ -11,7 +11,7 @@ Expert A：基因组结构与宿主偏倚表格专家（XGBoost，CUDA 优先，
 import argparse
 import json
 import logging
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 import time
 from datetime import datetime
 from pathlib import Path

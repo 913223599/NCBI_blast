@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any, Dict, Optional
 
-from .resource_guard import GpuGuard, get_safe_cpu_budget, get_total_logical_cores
+from ..core.resource_guard import GpuGuard, get_safe_cpu_budget, get_total_logical_cores
 
 logger = logging.getLogger("utils.system_monitor")
 

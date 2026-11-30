@@ -10,7 +10,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from ...models.errors import PhyloCancelledError, PhyloError, ToolUnavailableError
 from ...runtime.process_runner import ProcessRunner
-from ...runtime.resource_guard import get_safe_cpu_budget
+from ....core.resource_guard import get_safe_cpu_budget
 from ...runtime.tool_registry import get_tool_registry
 from .inphared_index import InpharedIndex, InpharedRecord, get_inphared_index
 

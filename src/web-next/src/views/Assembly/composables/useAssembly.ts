@@ -1,8 +1,9 @@
 /**
- * useAssembly - 基因组组装 Composable 状态与逻辑编排 (纯净重构版)
+ * useAssembly - 基因组组装 Composable 状态与逻辑编排
+ * 底层队列同步、竞态防倒退、日志流自愈与定时兜底轮询统一委托 useTaskQueueWorkbench。
  */
-import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { apiDelete, apiGet, apiPost, onEvent } from '../../../bridge/electron-bridge'
+import { useTaskQueueWorkbench } from '../../../composables/useTaskQueueWorkbench'
 import { downloadFileFromUrl } from '../../../utils/fileDownloader'
 import { createLogger } from '../../../utils/logger'
 import type {
@@ -59,23 +60,49 @@ interface AssemblyRunApiResponse {
 }
 
 export function useAssembly() {
-  const isRunning = ref<boolean>(false)
-  const currentTask = ref<AssemblyTaskItem | null>(null)
-  const resultData = ref<AssemblyResultData | null>(null)
-  const historyTasks = ref<AssemblyTaskItem[]>([])
-  const activeTaskId = ref<string>('')
-  const error = ref<string | null>(null)
-  const consoleLogs = ref<string[]>([])
-  const isHistoryLoading = ref<boolean>(false)
-  const queueStatus = ref<AssemblyQueueStatus | null>(null)
+  function extractAssemblyQueueState(q: AssemblyQueueStatus) {
+    const runningIds = q.running_task?.id ? [q.running_task.id] : []
+    const waitingMap = new Map<string, number>()
+    ;(q.waiting_tasks || []).forEach((w, idx) => {
+      const itemPos = (w as { position?: number }).position ?? w.queue_position
+      waitingMap.set(w.id, typeof itemPos === 'number' ? itemPos : idx + 1)
+    })
+    return { runningIds, waitingMap }
+  }
 
-  const isEngineBusy = computed(
-    () => Boolean(queueStatus.value?.is_busy) || historyTasks.value.some((t) => t.status === 'running')
-  )
-
-  async function fetchHistory() {
-    isHistoryLoading.value = true
-    try {
+  const wb = useTaskQueueWorkbench<AssemblyTaskItem, AssemblyQueueStatus, AssemblyResultData, string>({
+    getTaskId: (t) => t.id,
+    getTaskStatus: (t) => t.status,
+    getTaskProgress: (t) => t.progress || 0,
+    isQueueBusyFn: (q, tasks) => Boolean(q?.is_busy) || tasks.some((t) => t.status === 'running'),
+    extractQueueState: extractAssemblyQueueState,
+    applyTaskQueueState: (task, state, position) => {
+      if (state === 'running') {
+        task.status = 'running'
+      } else {
+        const pos = position ?? 1
+        task.status = 'queued'
+        task.queue_position = pos
+        task.last_step = `排队中 (#${pos})`
+      }
+    },
+    applyTaskHeal: (task, matched, targetState) => {
+      if (targetState === 'running') {
+        task.status = 'running'
+        task.progress = Math.max(task.progress || 0, matched.progress || 0)
+        if (!task.last_step || task.last_step.includes('排队')) {
+          task.last_step = matched.last_step || '正在运行...'
+        }
+      } else {
+        task.status = matched.status
+        task.progress = matched.progress ?? task.progress
+        task.last_step = matched.last_step || task.last_step
+        if (matched.results) {
+          task.results = { ...(task.results || {}), ...matched.results }
+        }
+      }
+    },
+    fetchHistoryAndQueue: async () => {
       const [histRes, qRes] = await Promise.all([
         apiGet<AssemblyTaskItem[] | { data?: AssemblyTaskItem[]; tasks?: AssemblyTaskItem[] }>('/api/assembly/history'),
         apiGet<AssemblyQueueStatus & { data?: AssemblyQueueStatus }>('/api/assembly/queue'),
@@ -89,46 +116,114 @@ export function useAssembly() {
       } else if (histRes && Array.isArray(histRes.tasks)) {
         tasks = histRes.tasks
       }
-      historyTasks.value = tasks
+      const queue = qRes ? qRes.data || qRes : null
+      return { tasks, queue }
+    },
+    subscribeEvent: onEvent,
+    pollIntervalMs: 3000,
+    maxLogs: 2500,
+    trimBatch: 500,
+    onPollTick: async (ctx) => {
+      await ctx.fetchHistory()
+      if (ctx.activeTaskId.value) {
+        const matched = ctx.historyTasks.value.find((t) => t.id === ctx.activeTaskId.value)
+        if (
+          matched &&
+          (matched.status === 'completed' || matched.status === 'failed') &&
+          ctx.resultData.value?.task_id !== ctx.activeTaskId.value
+        ) {
+          ctx.isRunning.value = false
+          await loadTaskResult(ctx.activeTaskId.value)
+        }
+      }
+    },
+    onWsEvent: (type, rawData, ctx) => {
+      if (type === 'assembly_queue_status' && rawData) {
+        const data = rawData as AssemblyQueueEventPayload
+        const snapshotList = Array.isArray(data.queue) ? data.queue : []
+        const runningItem =
+          data.running_task ||
+          (snapshotList.find((item) => item.status === 'running' || item.id === data.current_task_id) as
+            | AssemblyQueueStatus['running_task']
+            | undefined) ||
+          null
+        const waitingItems = Array.isArray(data.waiting_tasks)
+          ? data.waiting_tasks
+          : (snapshotList.filter((item) => item.status === 'pending' || item.status === 'queued') as AssemblyQueueStatus['waiting_tasks'])
 
-      if (qRes) {
-        queueStatus.value = qRes.data || qRes
+        ctx.syncQueueSnapshot({
+          running_task: runningItem,
+          waiting_count: typeof data.waiting_count === 'number' ? data.waiting_count : waitingItems.length,
+          waiting_tasks: waitingItems,
+          is_busy: typeof data.is_busy === 'boolean' ? data.is_busy : Boolean(data.current_task_id || runningItem),
+        })
       }
 
-      if (currentTask.value) {
-        const focusId = activeTaskId.value || currentTask.value.id
-        const matched = tasks.find((t) => t.id === focusId)
-        if (matched) {
-          const curStatus = currentTask.value.status
-          const isCurTerminal = curStatus === 'completed' || curStatus === 'failed' || curStatus === 'aborted'
-          const isQueueRunningFocus = queueStatus.value?.running_task?.id === matched.id
-
-          if (!isCurTerminal) {
-            if (matched.status === 'running' || isQueueRunningFocus) {
-              currentTask.value.status = 'running'
-              isRunning.value = true
-              currentTask.value.progress = Math.max(currentTask.value.progress || 0, matched.progress || 0)
-              if (!currentTask.value.last_step || currentTask.value.last_step.includes('排队')) {
-                currentTask.value.last_step = matched.last_step || '正在运行...'
-              }
-            } else if (matched.status === 'completed' || matched.status === 'failed' || matched.status === 'aborted') {
-              currentTask.value.status = matched.status
-              currentTask.value.progress = matched.progress ?? currentTask.value.progress
-              currentTask.value.last_step = matched.last_step || currentTask.value.last_step
-              if (matched.results) {
-                currentTask.value.results = { ...(currentTask.value.results || {}), ...matched.results }
-              }
-              isRunning.value = false
-            }
+      if (type === 'assembly_log' && rawData) {
+        const { task_id, line } = rawData as AssemblyLogEventPayload
+        if (
+          task_id &&
+          (ctx.activeTaskId.value === task_id || (!ctx.activeTaskId.value && ctx.currentTask.value?.id === task_id))
+        ) {
+          ctx.markTaskRunningOnLog(task_id, '正在运行...')
+          if (line) {
+            ctx.appendLog(line)
           }
         }
       }
-    } catch (e: unknown) {
-      logger.warn('获取历史记录或队列失败:', e)
-    } finally {
-      isHistoryLoading.value = false
-    }
-  }
+
+      if (type === 'assembly_progress' && rawData) {
+        const { task_id, step, progress, status, stats } = rawData as AssemblyProgressEventPayload
+        if (!task_id) return
+        const matched = ctx.historyTasks.value.find((t) => t.id === task_id)
+        if (matched && !ctx.isTerminal(matched.status)) {
+          matched.progress = progress !== undefined ? Math.max(matched.progress || 0, progress) : matched.progress
+          matched.last_step = step || matched.last_step
+          matched.status = (status as AssemblyTaskItem['status']) || matched.status
+          if (stats) matched.results = stats
+        }
+
+        if (ctx.activeTaskId.value === task_id || (!ctx.activeTaskId.value && ctx.currentTask.value?.id === task_id)) {
+          if (ctx.currentTask.value && !ctx.isTerminal(ctx.currentTask.value.status)) {
+            ctx.currentTask.value.progress =
+              progress !== undefined ? Math.max(ctx.currentTask.value.progress || 0, progress) : ctx.currentTask.value.progress
+            ctx.currentTask.value.last_step = step || ctx.currentTask.value.last_step
+            ctx.currentTask.value.status = (status as AssemblyTaskItem['status']) || ctx.currentTask.value.status
+            if (stats) ctx.currentTask.value.results = stats
+          }
+          if (step) {
+            const logEntry = `> [${new Date().toLocaleTimeString()}] ${step}`
+            const lastLog = ctx.consoleLogs.value[ctx.consoleLogs.value.length - 1]
+            if (!lastLog || !lastLog.includes(step)) {
+              ctx.appendLog(logEntry)
+            }
+          }
+          if (status === 'success' || status === 'completed') {
+            ctx.isRunning.value = false
+            void loadTaskResult(task_id)
+          } else if (status === 'failed' || status === 'aborted') {
+            ctx.isRunning.value = false
+          } else if (status === 'running') {
+            ctx.isRunning.value = true
+          }
+        }
+      }
+    },
+  })
+
+  const {
+    isRunning,
+    isEngineBusy,
+    currentTask,
+    resultData,
+    historyTasks,
+    activeTaskId,
+    queueStatus,
+    error,
+    consoleLogs,
+    isHistoryLoading,
+    fetchHistory,
+  } = wb
 
   async function submitTask(params: AssemblyRunParams) {
     error.value = null
@@ -185,13 +280,13 @@ export function useAssembly() {
     isRunning.value = !isQueued
     resultData.value = null
 
-    consoleLogs.value.push(`[${new Date().toLocaleTimeString()}] 拼接任务已派发: ${taskId}`)
-    consoleLogs.value.push(
+    wb.appendLog(`[${new Date().toLocaleTimeString()}] 拼接任务已派发: ${taskId}`)
+    wb.appendLog(
       `[${new Date().toLocaleTimeString()}] 测序平台: ${params.tech} | 模式: ${params.mode} | R1: ${params.r1_path}`
     )
-    if (params.r2_path) consoleLogs.value.push(`[${new Date().toLocaleTimeString()}] 双端 R2: ${params.r2_path}`)
+    if (params.r2_path) wb.appendLog(`[${new Date().toLocaleTimeString()}] 双端 R2: ${params.r2_path}`)
     if (params.long_reads_path) {
-      consoleLogs.value.push(`[${new Date().toLocaleTimeString()}] 三代长读长: ${params.long_reads_path}`)
+      wb.appendLog(`[${new Date().toLocaleTimeString()}] 三代长读长: ${params.long_reads_path}`)
     }
 
     try {
@@ -206,17 +301,14 @@ export function useAssembly() {
       const backendIsBusy = Boolean(res.is_busy ?? res.data?.is_busy ?? false)
       const backendStatus = res.status || res.data?.status
 
-      const curStatus = currentTask.value?.id === taskId ? currentTask.value.status : null
-      const alreadyTerminal = curStatus === 'completed' || curStatus === 'failed' || curStatus === 'aborted'
-      const alreadyAdvancedToRunning =
-        curStatus === 'running' &&
-        ((currentTask.value?.progress || 0) > 0 || queueStatus.value?.running_task?.id === assignedTaskId)
-
-      const shouldWaitInQueue =
-        !alreadyTerminal &&
-        !alreadyAdvancedToRunning &&
-        backendStatus !== 'running' &&
-        (backendIsBusy || queuePos > 1 || (isQueued && backendStatus === 'queued'))
+      const { shouldWaitInQueue, alreadyTerminal } = wb.resolvePostSubmitStatus({
+        taskId: assignedTaskId,
+        optimisticQueued: isQueued,
+        backendStatus,
+        backendIsBusy,
+        queuePosition: queuePos,
+        runningTaskId: queueStatus.value?.running_task?.id,
+      })
 
       if (currentTask.value && currentTask.value.id === taskId && !alreadyTerminal) {
         currentTask.value.id = assignedTaskId
@@ -231,7 +323,7 @@ export function useAssembly() {
       if (!alreadyTerminal) isRunning.value = !shouldWaitInQueue
       activeTaskId.value = assignedTaskId
 
-      fetchHistory()
+      void fetchHistory()
       return res
     } catch (e: unknown) {
       const msg = toErrorMessage(e)
@@ -285,7 +377,7 @@ export function useAssembly() {
   async function cancelTask(taskId: string) {
     if (!taskId) return
     try {
-      consoleLogs.value.push(`[${new Date().toLocaleTimeString()}] 正在发送终止指令: ${taskId}...`)
+      wb.appendLog(`[${new Date().toLocaleTimeString()}] 正在发送终止指令: ${taskId}...`)
       await apiPost(`/api/assembly/stop/${taskId}`)
       if (currentTask.value && currentTask.value.id === taskId) {
         currentTask.value.status = 'aborted'
@@ -327,162 +419,6 @@ export function useAssembly() {
       logger.warn('打开产物目录失败:', e)
     }
   }
-
-  let unsubscribeProgress: (() => void) | null = null
-  let pollingTimer: ReturnType<typeof setInterval> | null = null
-
-  onMounted(async () => {
-    await fetchHistory()
-
-    unsubscribeProgress = onEvent((type: string, rawData: unknown) => {
-      if (type === 'assembly_queue_status' && rawData) {
-        const data = rawData as AssemblyQueueEventPayload
-        const snapshotList = Array.isArray(data.queue) ? data.queue : []
-        const runningItem =
-          data.running_task ||
-          (snapshotList.find((item) => item.status === 'running' || item.id === data.current_task_id) as
-            | AssemblyQueueStatus['running_task']
-            | undefined) ||
-          null
-        const waitingItems = Array.isArray(data.waiting_tasks)
-          ? data.waiting_tasks
-          : (snapshotList.filter((item) => item.status === 'pending' || item.status === 'queued') as AssemblyQueueStatus['waiting_tasks'])
-
-        queueStatus.value = {
-          running_task: runningItem,
-          waiting_count: typeof data.waiting_count === 'number' ? data.waiting_count : waitingItems.length,
-          waiting_tasks: waitingItems,
-          is_busy: typeof data.is_busy === 'boolean' ? data.is_busy : Boolean(data.current_task_id || runningItem),
-        }
-
-        const waitingMap = new Map<string, number>()
-        waitingItems.forEach((w, idx) => {
-          const itemPos = (w as { position?: number }).position ?? w.queue_position
-          waitingMap.set(w.id, typeof itemPos === 'number' ? itemPos : idx + 1)
-        })
-
-        historyTasks.value.forEach((t) => {
-          if (data.current_task_id && t.id === data.current_task_id) {
-            if (t.status !== 'completed' && t.status !== 'failed' && t.status !== 'aborted') {
-              t.status = 'running'
-            }
-          } else if (waitingMap.has(t.id)) {
-            const pos = waitingMap.get(t.id) || 1
-            t.status = 'queued'
-            t.queue_position = pos
-            t.last_step = `排队中 (#${pos})`
-          }
-        })
-
-        if (currentTask.value) {
-          if (data.current_task_id && currentTask.value.id === data.current_task_id) {
-            if (
-              currentTask.value.status !== 'completed' &&
-              currentTask.value.status !== 'failed' &&
-              currentTask.value.status !== 'aborted'
-            ) {
-              currentTask.value.status = 'running'
-              isRunning.value = true
-            }
-          } else if (waitingMap.has(currentTask.value.id)) {
-            const pos = waitingMap.get(currentTask.value.id) || 1
-            currentTask.value.status = 'queued'
-            currentTask.value.queue_position = pos
-            currentTask.value.last_step = `排队中 (#${pos})`
-            isRunning.value = false
-          }
-        }
-      }
-
-      if (type === 'assembly_log' && rawData) {
-        const { task_id, line } = rawData as AssemblyLogEventPayload
-        if (task_id && (activeTaskId.value === task_id || (!activeTaskId.value && currentTask.value?.id === task_id))) {
-          if (currentTask.value && (currentTask.value.status === 'queued' || currentTask.value.status === 'pending')) {
-            currentTask.value.status = 'running'
-            if (!currentTask.value.last_step || currentTask.value.last_step.includes('排队')) {
-              currentTask.value.last_step = '正在运行...'
-            }
-            isRunning.value = true
-          }
-          const matchedHist = historyTasks.value.find((t) => t.id === task_id)
-          if (matchedHist && (matchedHist.status === 'queued' || matchedHist.status === 'pending')) {
-            matchedHist.status = 'running'
-          }
-          if (line) {
-            consoleLogs.value.push(line)
-            if (consoleLogs.value.length > 2500) consoleLogs.value.splice(0, 500)
-          }
-        }
-      }
-
-      if (type === 'assembly_progress' && rawData) {
-        const { task_id, step, progress, status, stats } = rawData as AssemblyProgressEventPayload
-        if (!task_id) return
-        const matched = historyTasks.value.find((t) => t.id === task_id)
-        if (matched) {
-          matched.progress = progress !== undefined ? Math.max(matched.progress || 0, progress) : matched.progress
-          matched.last_step = step || matched.last_step
-          matched.status = (status as AssemblyTaskItem['status']) || matched.status
-          if (stats) matched.results = stats
-        }
-
-        if (activeTaskId.value === task_id || (!activeTaskId.value && currentTask.value?.id === task_id)) {
-          if (currentTask.value) {
-            currentTask.value.progress =
-              progress !== undefined ? Math.max(currentTask.value.progress || 0, progress) : currentTask.value.progress
-            currentTask.value.last_step = step || currentTask.value.last_step
-            currentTask.value.status = (status as AssemblyTaskItem['status']) || currentTask.value.status
-            if (stats) currentTask.value.results = stats
-          }
-          if (step) {
-            const logEntry = `> [${new Date().toLocaleTimeString()}] ${step}`
-            const lastLog = consoleLogs.value[consoleLogs.value.length - 1]
-            if (!lastLog || !lastLog.includes(step)) {
-              consoleLogs.value.push(logEntry)
-              if (consoleLogs.value.length > 2500) consoleLogs.value.splice(0, 500)
-            }
-          }
-          if (status === 'success' || status === 'completed') {
-            isRunning.value = false
-            loadTaskResult(task_id)
-          } else if (status === 'failed' || status === 'aborted') {
-            isRunning.value = false
-          } else if (status === 'running') {
-            isRunning.value = true
-          }
-        }
-      }
-    })
-
-    pollingTimer = setInterval(async () => {
-      const focusStatus = currentTask.value?.status
-      if (
-        isRunning.value ||
-        focusStatus === 'queued' ||
-        focusStatus === 'pending' ||
-        queueStatus.value?.is_busy ||
-        historyTasks.value.some((t) => t.status === 'running' || t.status === 'queued')
-      ) {
-        await fetchHistory()
-        if (activeTaskId.value) {
-          const matched = historyTasks.value.find((t) => t.id === activeTaskId.value)
-          if (
-            matched &&
-            (matched.status === 'completed' || matched.status === 'failed') &&
-            resultData.value?.task_id !== activeTaskId.value
-          ) {
-            isRunning.value = false
-            await loadTaskResult(activeTaskId.value)
-          }
-        }
-      }
-    }, 3000)
-  })
-
-  onUnmounted(() => {
-    if (unsubscribeProgress) unsubscribeProgress()
-    if (pollingTimer) clearInterval(pollingTimer)
-  })
 
   return {
     isRunning,

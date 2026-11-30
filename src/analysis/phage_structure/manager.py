@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from ...utils.resource_guard import get_total_logical_cores
+from ...core.resource_guard import get_total_logical_cores
 import secrets
 import shutil
 import time

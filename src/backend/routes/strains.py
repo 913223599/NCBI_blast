@@ -3,7 +3,7 @@ import time
 from fastapi import APIRouter, Header
 from pydantic import BaseModel
 from typing import Any, Optional
-from ..broadcaster import broadcaster
+from ...core.broadcaster import broadcaster
 
 logger = logging.getLogger("api_server")
 router = APIRouter(tags=["Strains & Taxonomy"])

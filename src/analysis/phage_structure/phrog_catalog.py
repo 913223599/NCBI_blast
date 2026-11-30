@@ -12,12 +12,12 @@ PHROGs 结构角色映射目录与精细形态学词典 (PHROG Structural Catalo
 """
 from __future__ import annotations
 
-import csv
 import logging
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from ...core.bio_runtime.phrog_catalog import CorePhrogCatalog, get_core_phrog_catalog
 from ...workbench.models.tool_config import ToolConfig
 
 logger = logging.getLogger("analysis.phage_structure.catalog")
@@ -155,54 +155,25 @@ class PhrogCatalog:
     def __init__(self, phrog_tsv: Optional[Path] = None, phold_tsv: Optional[Path] = None):
         if phrog_tsv is None or phold_tsv is None:
             pharokka_dir = ToolConfig.get_db_dir("pharokka_db")
-            self.phrog_tsv = phrog_tsv or (pharokka_dir / "phrog_annot_v4.tsv")
-            self.phold_tsv = phold_tsv or (pharokka_dir / "phold_annots_updated.tsv")
+            self.phrog_tsv = Path(phrog_tsv) if phrog_tsv is not None else (pharokka_dir / "phrog_annot_v4.tsv")
+            self.phold_tsv = Path(phold_tsv) if phold_tsv is not None else (pharokka_dir / "phold_annots_updated.tsv")
         else:
             self.phrog_tsv = Path(phrog_tsv)
             self.phold_tsv = Path(phold_tsv)
+        self._core: CorePhrogCatalog = get_core_phrog_catalog(self.phrog_tsv, self.phold_tsv)
         self._records: Dict[str, Tuple[str, str]] = {}
         self._loaded = False
 
     def ensure_loaded(self) -> None:
         if self._loaded:
             return
-        if self.phrog_tsv.is_file():
-            with self.phrog_tsv.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-                for row in csv.DictReader(fh, delimiter="\t"):
-                    raw_id = str(row.get("phrog") or "").strip()
-                    if not raw_id:
-                        continue
-                    key = raw_id if raw_id.startswith("phrog_") else f"phrog_{raw_id}"
-                    cat = str(row.get("category") or "").strip()
-                    annot = str(row.get("annot") or "").strip()
-                    if annot == "NA":
-                        annot = ""
-                    self._records[key] = (cat, annot)
-
-        if self.phold_tsv.is_file():
-            with self.phold_tsv.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-                for row in csv.DictReader(fh, delimiter="\t"):
-                    raw_id = str(row.get("phrog") or "").strip()
-                    if not raw_id:
-                        continue
-                    key = raw_id if raw_id.startswith("phrog_") else f"phrog_{raw_id}"
-                    func = str(row.get("function") or "").strip()
-                    prod = str(row.get("product") or "").strip()
-                    existing_cat, existing_ann = self._records.get(key, ("", ""))
-                    if not existing_ann and prod and prod.lower() not in {"na", "hypothetical protein"}:
-                        self._records[key] = (existing_cat or func, prod)
+        self._core.ensure_loaded()
+        self._records = self._core.to_tuple_map()
         self._loaded = True
 
     def get_phrog_info(self, phrog_id: str) -> Tuple[str, str]:
         self.ensure_loaded()
-        if not phrog_id:
-            return ("", "")
-        norm = phrog_id.strip()
-        if not norm:
-            return ("", "")
-        if not norm.startswith("phrog_") and norm.isdigit():
-            norm = f"phrog_{norm}"
-        return self._records.get(norm, ("", ""))
+        return self._core.get_entry(phrog_id)
 
     def structural_phrog_ids(self) -> set[str]:
         """抽取结构相关 PHROG 以及具备明确注释的非尾护卫家族（酶/代谢/调控）供 HMM 高速校验。"""

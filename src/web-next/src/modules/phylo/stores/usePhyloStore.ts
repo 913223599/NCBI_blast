@@ -744,6 +744,7 @@ export const usePhyloStore = defineStore('phylo', () => {
     }
     if (eventType === 'phylo_finished') {
       if (jid) terminatedJobIds.add(jid)
+      if (!activeJob.value || activeJob.value.job_id !== jid) return
       const rec = data.record as PhyloJobRecord
       activeJob.value = null
       isCancelling.value = false
@@ -759,6 +760,7 @@ export const usePhyloStore = defineStore('phylo', () => {
     }
     if (eventType === 'phylo_cancelled') {
       if (jid) terminatedJobIds.add(jid)
+      if (!activeJob.value || activeJob.value.job_id !== jid) return
       activeJob.value = null
       isCancelling.value = false
       refreshHistory()
@@ -767,6 +769,7 @@ export const usePhyloStore = defineStore('phylo', () => {
     }
     if (eventType === 'phylo_error') {
       if (jid) terminatedJobIds.add(jid)
+      if (!activeJob.value || activeJob.value.job_id !== jid) return
       activeJob.value = null
       isCancelling.value = false
       refreshHistory()

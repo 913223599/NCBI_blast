@@ -9,12 +9,15 @@ import subprocess
 from pathlib import Path
 from typing import Dict, Any, Optional
 
+from ...core.bio_runtime.blast_runner import prepare_short_db_target, run_blast_cli
 from ...core.bio_services import defense_scanner as _defense_scanner_mod
 from ...core.bio_services.defense_scanner import scan_defense_and_antidefense
+from ...core.compat import get_short_path_name
 from ...workbench.models.tool_config import ToolConfig
 
 logger = logging.getLogger("analysis.annotation.deep_audit")
 _ORIG_SCAN_DEFENSE = scan_defense_and_antidefense
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 
 class DeepSafetyAuditor:
@@ -27,12 +30,6 @@ class DeepSafetyAuditor:
         self.phagescope_dir = ToolConfig.get_db_dir("phagescope")
         self.meta_dir = self.phagescope_dir / "metadata"
         self.diagnostics: Dict[str, Any] = {}
-
-    def _get_wsl_path(self, win_path: Path) -> str:
-        p = win_path.resolve()
-        drive = p.drive.replace(":", "").lower()
-        posix = p.as_posix().replace(f"{p.drive}/", "")
-        return f"/mnt/{drive}/{posix}"
 
     @staticmethod
     def _load_meta_table(sub_dir: Path, id_col: str, desc_col: str) -> Dict[str, str]:
@@ -66,24 +63,33 @@ class DeepSafetyAuditor:
         try:
             out_file.parent.mkdir(parents=True, exist_ok=True)
             out_file.touch(exist_ok=True)
-            cmd = [
-                blastp_bin,
-                "-query", str(query_faa.resolve()),
-                "-db", db_name,
-                "-out", str(out_file.resolve()),
+            short_db_dir, target_db_name = prepare_short_db_target(db_dir / db_name)
+            args = [
+                "-query", get_short_path_name(str(query_faa.resolve())),
+                "-db", target_db_name,
+                "-out", get_short_path_name(str(out_file.resolve())),
                 "-outfmt", "6 qseqid sseqid pident length evalue bitscore stitle qlen slen qcovhsp",
                 "-evalue", evalue,
                 "-max_target_seqs", str(max_targets),
                 "-num_threads", str(threads),
             ]
-            res = subprocess.run(
-                cmd,
-                cwd=str(db_dir),
-                capture_output=True,
-                encoding="utf-8",
-                errors="ignore",
-                timeout=180,
-            )
+            if subprocess.run is _ORIG_SUBPROCESS_RUN:
+                res = run_blast_cli(
+                    blastp_bin,
+                    args,
+                    cwd=short_db_dir,
+                    timeout=180.0,
+                    check=False,
+                )
+            else:
+                res = subprocess.run(
+                    [blastp_bin, *args],
+                    cwd=str(short_db_dir),
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="ignore",
+                    timeout=180,
+                )
             return res.returncode == 0 and out_file.exists()
         except Exception as exc:
             logger.warning("本地安全审计 BLASTP 执行失败 (db=%s): %s", db_name, exc)

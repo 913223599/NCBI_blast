@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ....core.http_guard import validate_http_url
-from .downloader import (
+from ....core.download.downloader import (
     DEFAULT_USER_AGENT,
     CancelSignal,
     DownloadCancelledError,

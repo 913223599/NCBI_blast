@@ -23,7 +23,7 @@ from src.backend.utils.bio_db.cloud_sync import (
     NcbiCloudMirror,
     sync_ncbi_blast_db_from_cloud,
 )
-from src.backend.utils.bio_db.downloader import (
+from src.core.download.downloader import (
     DownloadCancelledError,
     stream_download_file,
     stream_download_with_mirrors,

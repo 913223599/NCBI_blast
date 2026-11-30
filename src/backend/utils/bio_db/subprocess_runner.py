@@ -15,8 +15,8 @@ from collections import deque
 from typing import List, Optional, Tuple
 
 from ....workbench.models.tool_config import ToolConfig
-from ..compat import get_short_path_name
-from .downloader import DownloadCancelledError, DownloadConfig
+from ....core.compat import get_short_path_name
+from ....core.download.downloader import DownloadCancelledError, DownloadConfig
 
 logger = logging.getLogger("api_server")
 

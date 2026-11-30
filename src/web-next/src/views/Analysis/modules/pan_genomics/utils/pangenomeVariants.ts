@@ -2,8 +2,15 @@
  * pangenomeVariants.ts - 泛基因组学变异形态探测与功能分类计算引擎
  * 提供全基因组同源基因家族众数长度计算、微观变异类型判别、氨基酸差异分析及分类归一化。
  */
-import { FUNCTIONAL_CATEGORIES, inferCategoryFromText, isHypotheticalName } from '../../viewer/utils/render'
+import {
+  CATEGORY_ALIAS_MAP,
+  FUNCTIONAL_CATEGORIES,
+  normalizeCategoryName,
+  resolveFeatureCategory,
+} from '../../../../../utils/genomeTrackKernel'
 import type { GenePresenceEntry, OrthologCluster } from '../types'
+
+export { CATEGORY_ALIAS_MAP, normalizeCategoryName }
 
 export interface ClusterVariantInfo {
   type: 'conserved' | 'truncated' | 'extended' | 'absent'
@@ -19,38 +26,6 @@ export interface AminoAcidVariationResult {
   badgeClass: string
   diffDetail: string
   lengthDelta: number
-}
-
-// 统一标准生物学分类别名映射字典
-export const CATEGORY_ALIAS_MAP: Record<string, string> = {
-  packaging: 'Head & Packaging',
-  structural: 'Head & Packaging',
-  capsid: 'Head & Packaging',
-  head: 'Head & Packaging',
-  'head & packaging': 'Head & Packaging',
-  tail: 'Tail & Host Interaction',
-  'tail & host interaction': 'Tail & Host Interaction',
-  fiber: 'Tail & Host Interaction',
-  lysis: 'Lysis',
-  'lysis system': 'Lysis',
-  integration: 'Integration & Excision',
-  'integration & excision': 'Integration & Excision',
-  excision: 'Integration & Excision',
-  defense: 'Defense & Host Interaction',
-  'defense & host interaction': 'Defense & Host Interaction',
-  acr: 'Defense & Host Interaction',
-  replication: 'Replication & Repair',
-  'replication & repair': 'Replication & Repair',
-  repair: 'Replication & Repair',
-  regulation: 'Transcription & Regulation',
-  transcription: 'Transcription & Regulation',
-  'transcription & regulation': 'Transcription & Regulation',
-  metabolism: 'Metabolism & AMG',
-  'metabolism & amg': 'Metabolism & AMG',
-  amg: 'Metabolism & AMG',
-  other: 'Other Functional',
-  'other functional': 'Other Functional',
-  hypothetical: 'Hypothetical'
 }
 
 export const CATEGORY_ORDER: Record<string, number> = {
@@ -85,38 +60,11 @@ export function getCategoryChinese(cat?: string): string {
   return CATEGORY_CHINESE_MAP[norm] || CATEGORY_CHINESE_MAP[cat] || cat
 }
 
-export function normalizeCategoryName(raw?: string): string {
-  if (!raw) return 'Hypothetical'
-  const key = raw.trim().toLowerCase()
-  return CATEGORY_ALIAS_MAP[key] || raw
-}
-
 export function inferClusterCategory(c: OrthologCluster | null | undefined): string {
   if (!c) return 'Hypothetical'
-
   const prod = c.representative_product || c.representative_annotation?.product || c.cluster_name || ''
   const notes = c.notes || c.representative_annotation?.notes || ''
-
-  // 0. 若代表产物本身明确为假定/未表征或未知功能结构域(DUF/UPF/PHA/ORF)，直接归为 Hypothetical
-  if (isHypotheticalName(prod)) {
-    return 'Hypothetical'
-  }
-
-  // 1. 优先依据代表性产物名称与结构化标签重新推断标准分类
-  const inferred = inferCategoryFromText(prod, notes)
-  if (inferred && inferred !== 'Other Functional' && inferred !== 'Hypothetical') {
-    return inferred
-  }
-
-  // 2. 若仅凭代表产物未匹配具体模块，参考后端已持久化的分类
-  if (c.category) {
-    const norm = normalizeCategoryName(c.category)
-    if (norm && norm !== 'Hypothetical') {
-      return norm
-    }
-  }
-
-  return inferred || 'Hypothetical'
+  return resolveFeatureCategory(c.category, prod, notes)
 }
 
 export function getCatColor(cat: string): string {

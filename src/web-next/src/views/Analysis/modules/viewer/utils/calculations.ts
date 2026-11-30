@@ -2,7 +2,11 @@
 /**
  * 序列生物信息学计算工具 (GC 含量、GC Skew 偏斜度、ORF、限制性内切酶)
  */
-import { polarToCartesian } from "./render";
+import {
+  buildCircularSplitBand,
+  buildCircularWaveform,
+  computeSequenceWindowBins,
+} from "../../../../../utils/genomeTrackKernel";
 
 export interface GCPathsResult {
   gcPathData: string;
@@ -15,16 +19,14 @@ export interface GCPathsResult {
 }
 
 export function calculateGC(
-  rawSequence: string, 
-  gcBounds: { innerR: number; outerR: number }, 
+  rawSequence: string,
+  gcBounds: { innerR: number; outerR: number },
   skewBounds: { innerR: number; outerR: number }
 ): GCPathsResult {
-  const seq = rawSequence.toUpperCase();
-  const len = seq.length;
-  
+  const len = rawSequence.length;
   const midGC = (gcBounds.innerR + gcBounds.outerR) / 2;
   const midSkew = (skewBounds.innerR + skewBounds.outerR) / 2;
-  
+
   if (!len) {
     return {
       gcPathData: "",
@@ -37,98 +39,41 @@ export function calculateGC(
     };
   }
 
-  // 1. 先计算全局平均 GC
-  let totalG = 0;
-  let totalC = 0;
-  for (let i = 0; i < len; i++) {
-    if (seq[i] === "G") totalG++;
-    if (seq[i] === "C") totalC++;
-  }
-  const avgGC = (totalG + totalC) / Math.max(1, len);
-
-  // 2. 窗口采样 (采样 300 ~ 600 个点)
-  const segments = Math.min(len, 400);
-  const windowSize = Math.max(1, Math.floor(len / segments));
-
-  const gcHighSegments: Array<{ p1: { x: number; y: number }; p2: { x: number; y: number }; base1: { x: number; y: number }; base2: { x: number; y: number } }> = [];
-  const gcLowSegments: Array<{ p1: { x: number; y: number }; p2: { x: number; y: number }; base1: { x: number; y: number }; base2: { x: number; y: number } }> = [];
-
-  const skewPosSegments: Array<{ p1: { x: number; y: number }; p2: { x: number; y: number }; base1: { x: number; y: number }; base2: { x: number; y: number } }> = [];
-  const skewNegSegments: Array<{ p1: { x: number; y: number }; p2: { x: number; y: number }; base1: { x: number; y: number }; base2: { x: number; y: number } }> = [];
-
-  const gcLinePts: Array<{ x: number; y: number }> = [];
-
-  for (let i = 0; i < segments; i++) {
-    const start = i * windowSize;
-    const end = Math.min(start + windowSize, len);
-    const chunk = seq.substring(start, end);
-
-    let g = 0;
-    let c = 0;
-    for (let j = 0; j < chunk.length; j++) {
-      if (chunk[j] === "G") g++;
-      if (chunk[j] === "C") c++;
-    }
-
-    const localGC = (g + c) / Math.max(1, chunk.length);
-    const localSkew = (g + c) === 0 ? 0 : (g - c) / (g + c);
-
-    const startAngle = (start / len) * 360;
-    const endAngle = (end / len) * 360;
-    const midAngle = ((start + end) / 2 / len) * 360;
-
-    // GC 偏离平均值的径向距离
-    const gcDiff = localGC - avgGC; // 正为高于平均，负为低于平均
-    const gcMaxDiff = 0.35; // 最大偏离容差
-    const gcRadius = midGC + (gcDiff / gcMaxDiff) * ((gcBounds.outerR - gcBounds.innerR) / 2);
-    const clampedGCRadius = Math.max(gcBounds.innerR, Math.min(gcBounds.outerR, gcRadius));
-
-    const gcPt = polarToCartesian(0, 0, clampedGCRadius, midAngle);
-    gcLinePts.push(gcPt);
-
-    const basePt1 = polarToCartesian(0, 0, midGC, startAngle);
-    const basePt2 = polarToCartesian(0, 0, midGC, endAngle);
-    const gcValPt1 = polarToCartesian(0, 0, clampedGCRadius, startAngle);
-    const gcValPt2 = polarToCartesian(0, 0, clampedGCRadius, endAngle);
-
-    if (gcDiff >= 0) {
-      gcHighSegments.push({ p1: gcValPt1, p2: gcValPt2, base1: basePt1, base2: basePt2 });
-    } else {
-      gcLowSegments.push({ p1: gcValPt1, p2: gcValPt2, base1: basePt1, base2: basePt2 });
-    }
-
-    // Skew 偏离 0 轴的径向距离
-    const skewRadius = midSkew + localSkew * ((skewBounds.outerR - skewBounds.innerR) / 2);
-    const clampedSkewRadius = Math.max(skewBounds.innerR, Math.min(skewBounds.outerR, skewRadius));
-
-    const skewBasePt1 = polarToCartesian(0, 0, midSkew, startAngle);
-    const skewBasePt2 = polarToCartesian(0, 0, midSkew, endAngle);
-    const skewValPt1 = polarToCartesian(0, 0, clampedSkewRadius, startAngle);
-    const skewValPt2 = polarToCartesian(0, 0, clampedSkewRadius, endAngle);
-
-    if (localSkew >= 0) {
-      skewPosSegments.push({ p1: skewValPt1, p2: skewValPt2, base1: skewBasePt1, base2: skewBasePt2 });
-    } else {
-      skewNegSegments.push({ p1: skewValPt1, p2: skewValPt2, base1: skewBasePt1, base2: skewBasePt2 });
-    }
-  }
-
-  // 构建闭合填充多边形路径
-  function buildPathFromSegments(segs: typeof gcHighSegments): string {
-    if (!segs.length) return "";
-    return segs
-      .map((s) => `M ${s.base1.x},${s.base1.y} L ${s.p1.x},${s.p1.y} L ${s.p2.x},${s.p2.y} L ${s.base2.x},${s.base2.y} Z`)
-      .join(" ");
-  }
+  const bins = computeSequenceWindowBins(rawSequence, 400);
+  const gcBand = buildCircularSplitBand({
+    samples: bins.map((b) => ({ startBp: b.startBp, endBp: b.endBp, value: b.gcDiff })),
+    totalLen: len,
+    innerR: gcBounds.innerR,
+    outerR: gcBounds.outerR,
+    maxAbsVal: 0.35
+  });
+  const skewBand = buildCircularSplitBand({
+    samples: bins.map((b) => ({ startBp: b.startBp, endBp: b.endBp, value: b.gcSkew })),
+    totalLen: len,
+    innerR: skewBounds.innerR,
+    outerR: skewBounds.outerR,
+    maxAbsVal: 1
+  });
+  const gcPathData = buildCircularWaveform({
+    samples: bins.map((b) => ({ bp: b.midBp, value: b.gcDiff / 0.35 })),
+    totalLen: len,
+    baseRadius: midGC,
+    amplitude: (gcBounds.outerR - gcBounds.innerR) / 2,
+    minVal: -1,
+    maxVal: 1,
+    minRadius: gcBounds.innerR,
+    maxRadius: gcBounds.outerR,
+    minSamples: 1
+  });
 
   return {
-    gcPathData: gcLinePts.length ? "M " + gcLinePts.map((p) => `${p.x},${p.y}`).join(" L ") + " Z" : "",
-    gcHighPathData: buildPathFromSegments(gcHighSegments),
-    gcLowPathData: buildPathFromSegments(gcLowSegments),
-    gcSkewPosPathData: buildPathFromSegments(skewPosSegments),
-    gcSkewNegPathData: buildPathFromSegments(skewNegSegments),
-    gcBaselineRadius: midGC,
-    skewBaselineRadius: midSkew
+    gcPathData,
+    gcHighPathData: gcBand.posPath,
+    gcLowPathData: gcBand.negPath,
+    gcSkewPosPathData: skewBand.posPath,
+    gcSkewNegPathData: skewBand.negPath,
+    gcBaselineRadius: gcBand.baselineRadius,
+    skewBaselineRadius: skewBand.baselineRadius
   };
 }
 

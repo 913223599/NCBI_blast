@@ -23,7 +23,7 @@ from ...core.fasta_io import iter_fasta_records, read_fasta_records
 from ...models.errors import PhyloCancelledError
 from ...models.schemas import AniScreenResult, DeliveryScopeConfig, ReferenceCandidate
 from ...runtime.process_runner import ProcessRunner
-from ...runtime.resource_guard import get_safe_cpu_budget
+from ....core.resource_guard import get_safe_cpu_budget
 from ...runtime.tool_registry import get_project_root, get_tool_registry
 from ..ani.inphared_index import InpharedIndex, get_inphared_index
 from src.core.bio_services.checkv_service import locate_checkv_db, parse_checkv_quality_summary

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from .schemas import SANGON_CSV_HEADERS
-from ...utils.blast_utils import parse_blast_csv, select_consensus_hit
+from ....core.blast_utils import parse_blast_csv, select_consensus_hit
 from ....utils.translation.biology_translator import get_global_biology_translator
 import logging
 logger = logging.getLogger(__name__)

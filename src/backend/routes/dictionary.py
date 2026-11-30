@@ -4,7 +4,7 @@ import threading
 from fastapi import APIRouter
 from pydantic import BaseModel
 from typing import Optional, List
-from ..broadcaster import broadcaster
+from ...core.broadcaster import broadcaster
 
 logger = logging.getLogger("api_server")
 router = APIRouter(tags=["Dictionary"])

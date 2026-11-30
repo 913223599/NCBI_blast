@@ -35,25 +35,16 @@ class PhageDiscoveryQueue(BaseAsyncTaskQueue):
         super().__init__(max_workers=max_workers, db=db if db is not None else phage_discovery_db)
         self._logger = logger
 
-    def _build_task_meta(self, task_id: str, position: Optional[int] = None) -> Dict[str, Any]:
-        meta = self.db.get_task(task_id) or {}
-        item: Dict[str, Any] = {
-            "task_id": task_id,
-            "task_name": meta.get("task_name") or task_id,
+    def _extra_task_meta(self, meta: Dict[str, Any]) -> Dict[str, Any]:
+        return {
             "model_version": meta.get("model_version") or "Stage 1.2",
             "device": meta.get("device") or "cpu",
             "apply_protein_gate": bool(meta.get("apply_protein_gate", False)),
-            "status": meta.get("status") or ("queued" if position is not None else "running"),
-            "progress": meta.get("progress", 0),
-            "current_step": meta.get("current_step") or "",
-            "created_at": meta.get("created_at") or "",
         }
-        if position is not None:
-            item["position"] = position
-        return item
 
     async def _on_task_started(self, task_id: str) -> None:
-        self.db.update_progress(task_id, 2, "正在调度计算引擎启动扫描...", status="running")
+        if self.db is not None:
+            self.db.update_progress(task_id, 2, "正在调度计算引擎启动扫描...", status="running")
         await broadcaster.broadcast(
             "phage_discovery_progress",
             {"task_id": task_id, "progress": 2, "message": "正在调度计算引擎启动扫描...", "status": "running"},

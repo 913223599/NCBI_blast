@@ -16,7 +16,7 @@ import concurrent.futures
 import json
 import logging
 import re
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 import shutil
 import sqlite3
 import subprocess

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import ClassVar, Dict, List, Any, Optional, Callable, Set
 
 from src.utils.file_handler import FileHandler
-from src.workbench.models.annotation_manager import get_annotation_manager
+from src.blast.label_cache import get_blast_label_cache
 from .executor import BlastExecutor
 from .parser import BlastResultParser
 from .result_converter import BlastResultConverter
@@ -110,7 +110,7 @@ class BlastEngine:
             csv_path = self.results_dir / "reports" / f"{safe_id}.csv"
             
             # 必须重算 Hash，否则缓存项将无法连接进化树
-            seq_hash = get_annotation_manager().generate_hash(query_str)
+            seq_hash = get_blast_label_cache().generate_hash(query_str)
             
             if self._verify_result_integrity(csv_path):
                 completed += 1
@@ -266,7 +266,7 @@ class BlastEngine:
                 query_str = orig_seq.get('sequence', '')
                 safe_id = re.sub(r'[^a-zA-Z0-9_\-]', '_', sid)
                 
-                seq_hash = get_annotation_manager().generate_hash(query_str)
+                seq_hash = get_blast_label_cache().generate_hash(query_str)
                 
                 # 保存单序列专属 XML，实现 100% 序列级物理隔离
                 seq_xml_path = self.results_dir / "xml_raw" / f"{safe_id}.xml"

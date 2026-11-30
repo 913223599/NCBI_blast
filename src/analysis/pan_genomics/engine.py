@@ -5,15 +5,16 @@
 生活史分型、尾部受体识别比对、裂解系统评估、攻防武器库与 AMG/tRNA 分析。
 全面升级：拓扑分级两阶段调度、倒排索引正交聚类、整型 K-mer C 扩展加速、分片落盘与断点保护。
 """
-import os
 import re
 import json
+import math
 import uuid
+import random
 import logging
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 from pathlib import Path
 from datetime import datetime
-from typing import Dict, List, Any, Optional, Tuple, Set
+from typing import Callable, Dict, List, Any, Optional, Tuple, Set
 
 from Bio import SeqIO
 import concurrent.futures
@@ -43,7 +44,7 @@ class PanGenomicsEngine:
     """多样本泛基因组与深度交叉对比计算引擎 (支持两阶段拓扑调度与分片落盘保护)"""
 
     def __init__(self, root_dir: Optional[Path] = None):
-        self.root_dir = Path(root_dir) if root_dir else Path(os.getcwd()).resolve()
+        self.root_dir = Path(root_dir).resolve() if root_dir else Path(__file__).resolve().parents[3]
         self.anno_manager = get_annotation_manager()
         self.results_dir = self.root_dir / "results" / "pan_genomics"
         self.results_dir.mkdir(parents=True, exist_ok=True)
@@ -68,19 +69,40 @@ class PanGenomicsEngine:
         except Exception as e:
             logger.warning(f"保存 Checkpoint 失败 (非阻塞): {e}")
 
-    def run_analysis(self, req: PanGenomicsRunRequest) -> PanGenomicsResult:
+    def run_analysis(
+        self,
+        req: PanGenomicsRunRequest,
+        *,
+        task_id: Optional[str] = None,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+        is_cancelled: Optional[Callable[[], bool]] = None,
+    ) -> PanGenomicsResult:
         """
         执行全套泛基因组与多维交叉对比分析
         采用拓扑分级两阶段调度架构 (Two-Stage Pipeline)：
         Stage 1: 异步快速并发执行轻量特征扫描 (生活史/武器库/AMG/分类统计)
-        Stage 2: 统一分配 30 核算力流水线执行重型比对 (ANI 矩阵/同源聚类/受体比对/裂解盒)
+        Stage 2: 统一分配安全核算力流水线执行重型比对 (ANI 矩阵/同源聚类/受体比对/裂解盒)
         """
         if len(req.samples) < 2:
             raise ValueError("泛基因组分析至少需要选择 2 个样本")
 
-        task_id = f"pan_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        def _check_cancel() -> None:
+            if is_cancelled is not None and is_cancelled():
+                raise InterruptedError("泛基因组分析任务已被用户取消")
+
+        def _report(pct: int, msg: str) -> None:
+            if progress_callback is not None:
+                try:
+                    progress_callback(pct, msg)
+                except Exception as exc:
+                    logger.debug("泛基因组进度回调异常（非阻塞）: %s", exc)
+
+        _check_cancel()
+        resolved_task_id = task_id or f"pan_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        max_workers = self._get_max_workers()
+        max_workers = self._get_max_workers(req.threads)
+
+        _report(5, "正在并发载入样本基因组特征与安全审计数据...")
 
         # 1. 并发载入各样本预测特征与安全审计数据
         sample_data: Dict[str, Dict[str, Any]] = {}
@@ -98,7 +120,9 @@ class PanGenomicsEngine:
         sample_id_list = list(sample_data.keys())
 
         # 分片落盘 Stage 0
-        self._save_checkpoint(task_id, "samples_loaded", {"sample_count": total_sample_count})
+        self._save_checkpoint(resolved_task_id, "samples_loaded", {"sample_count": total_sample_count})
+        _check_cancel()
+        _report(25, "正在执行正交同源基因家族聚类...")
 
         # 2. Stage 1: 优先执行正交同源聚类 (Ortholog Clustering) 并完成全群体同源共识赋权
         clusters = self._cluster_orthologs(
@@ -107,6 +131,9 @@ class PanGenomicsEngine:
             cov_thresh=req.coverage_threshold,
             max_workers=max_workers
         )
+
+        _check_cancel()
+        _report(45, "正在并行分析生活史安全性、攻防武器库与 AMG 代谢通路...")
 
         # 3. Stage 2: 并发执行基于统一共识特征的生物学决策分析与矩阵流水线
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as stage2_pool:
@@ -118,12 +145,18 @@ class PanGenomicsEngine:
             amg_genes, trna_profiles, amg_pathway_dist = fut_amg_trna.result()
             cat_distributions = fut_cats.result()
 
+        _check_cancel()
+        _report(60, "正在计算全基因组 OrthoANI / OrthoAAI 亲缘矩阵...")
+
         # 3.1 国际标准全基因组 OrthoANI / OrthoAAI 矩阵流水线
         ani_calc_res = self._calculate_ani_matrix(sample_data, max_workers=max_workers)
         ani_matrix = ani_calc_res.get("ani_matrix", {})
         af_matrix = ani_calc_res.get("af_matrix", {})
         ani_taxonomy_matrix = ani_calc_res.get("taxonomy_matrix", {})
         ani_metric_type = ani_calc_res.get("metric_type", "OrthoANI (DNA 1020bp RBH)")
+
+        _check_cancel()
+        _report(75, "正在比对尾部受体识别与裂解盒操纵子...")
 
         # 3.2 尾部受体识别结构域 (Tail/Spike/RBP) 比对
         tail_proteins, tail_identity_matrix = self._analyze_tail_operons(sample_data, max_workers=max_workers)
@@ -132,7 +165,9 @@ class PanGenomicsEngine:
         lysis_proteins, lysis_identity_matrix = self._analyze_lysis_cassette(sample_data, max_workers=max_workers)
 
         # 分片落盘 Stage 2 完成
-        self._save_checkpoint(task_id, "heavy_pipeline_done", {"cluster_count": len(clusters)})
+        self._save_checkpoint(resolved_task_id, "heavy_pipeline_done", {"cluster_count": len(clusters)})
+        _check_cancel()
+        _report(85, "正在执行 UPGMA 层次聚类与 Heaps' Law 100 次置换拟合...")
 
         # 4. 生信标准 UPGMA 层次聚类重排
         _, ani_clustering = upgma_hierarchical_clustering(ani_matrix, sample_id_list)
@@ -171,6 +206,8 @@ class PanGenomicsEngine:
             sample_names=sample_names
         )
 
+        _report(95, "正在生成多维度比较基因组学科研评估报告并持久化...")
+
         # 7. 生成科研综合综述报告
         scientific_report = self._generate_scientific_synthesis_report(
             summary=summary,
@@ -183,7 +220,7 @@ class PanGenomicsEngine:
         )
 
         result = PanGenomicsResult(
-            task_id=task_id,
+            task_id=resolved_task_id,
             created_at=created_at,
             summary=summary,
             sample_names=sample_names,
@@ -211,8 +248,9 @@ class PanGenomicsEngine:
         )
 
         # 最终结果落盘持久化
-        final_file = self.results_dir / task_id / "result.json"
+        final_file = self.results_dir / resolved_task_id / "result.json"
         try:
+            final_file.parent.mkdir(parents=True, exist_ok=True)
             with open(final_file, "w", encoding="utf-8") as f:
                 json.dump(result.model_dump(), f, ensure_ascii=False)
         except Exception as e:
@@ -799,44 +837,93 @@ class PanGenomicsEngine:
         clusters: List[OrthologGroup],
         sample_ids: List[str]
     ) -> Dict[str, Any]:
-        """计算泛基因组稀释曲线与 Heaps' Law 拟合"""
+        """计算泛基因组稀释曲线（100 次固定种子随机排列置换）与 Heaps' Law 拟合"""
         total_n = len(sample_ids)
         if total_n < 2:
             return {}
 
-        curve_points = []
-        for k in range(1, total_n + 1):
-            sub_samples = set(sample_ids[:k])
-            pan_cnt = sum(1 for c in clusters if any(sid in sub_samples for sid in c.samples_present))
-            core_cnt = sum(1 for c in clusters if all(sid in c.samples_present for sid in sub_samples))
-            curve_points.append({
-                "n": k,
-                "pan_count": pan_cnt,
-                "core_count": core_cnt
-            })
+        n_permutations = 100
+        rng = random.Random(42)
 
-        import math
-        try:
-            x_vals = [math.log(p["n"]) for p in curve_points if p["n"] > 0]
-            y_vals = [math.log(max(1, p["pan_count"])) for p in curve_points if p["n"] > 0]
-            if len(x_vals) >= 2:
-                x_mean = sum(x_vals) / len(x_vals)
+        sample_cluster_indices: Dict[str, Set[int]] = {sid: set() for sid in sample_ids}
+        for c_idx, c in enumerate(clusters):
+            for sid in c.samples_present:
+                if sid in sample_cluster_indices:
+                    sample_cluster_indices[sid].add(c_idx)
+
+        pan_by_k: List[List[int]] = [[] for _ in range(total_n)]
+        core_by_k: List[List[int]] = [[] for _ in range(total_n)]
+        gamma_samples: List[float] = []
+
+        x_vals = [math.log(k) for k in range(1, total_n + 1)]
+        x_mean = sum(x_vals) / len(x_vals)
+        denominator = sum((x - x_mean) ** 2 for x in x_vals)
+
+        for _ in range(n_permutations):
+            perm = list(sample_ids)
+            rng.shuffle(perm)
+
+            pan_set: Set[int] = set()
+            core_set: Optional[Set[int]] = None
+            perm_pan_counts: List[int] = []
+
+            for k_idx, sid in enumerate(perm):
+                cset = sample_cluster_indices[sid]
+                pan_set |= cset
+                if core_set is None:
+                    core_set = set(cset)
+                else:
+                    core_set &= cset
+
+                pan_cnt = len(pan_set)
+                core_cnt = len(core_set)
+                pan_by_k[k_idx].append(pan_cnt)
+                core_by_k[k_idx].append(core_cnt)
+                perm_pan_counts.append(pan_cnt)
+
+            if len(x_vals) >= 2 and denominator > 0 and max(perm_pan_counts) > 0:
+                y_vals = [math.log(max(1, cnt)) for cnt in perm_pan_counts]
                 y_mean = sum(y_vals) / len(y_vals)
                 numerator = sum((x - x_mean) * (y - y_mean) for x, y in zip(x_vals, y_vals))
-                denominator = sum((x - x_mean) ** 2 for x in x_vals)
-                gamma = (numerator / denominator) if denominator > 0 else 0.3
-            else:
-                gamma = 0.3
-        except Exception:
+                gamma_samples.append(numerator / denominator)
+
+        if gamma_samples:
+            gamma = sum(gamma_samples) / len(gamma_samples)
+        else:
+            logger.debug(
+                "Heaps' Law 拟合采样点不足或样本同源簇为空（samples=%s, clusters=%s），显式使用默认 gamma=0.3",
+                total_n,
+                len(clusters),
+            )
             gamma = 0.3
 
+        curve_points: List[Dict[str, Any]] = []
+        for k_idx in range(total_n):
+            p_vals = pan_by_k[k_idx]
+            c_vals = core_by_k[k_idx]
+            p_mean = sum(p_vals) / n_permutations
+            p_std = math.sqrt(sum((v - p_mean) ** 2 for v in p_vals) / n_permutations)
+            c_mean = sum(c_vals) / n_permutations
+            c_std = math.sqrt(sum((v - c_mean) ** 2 for v in c_vals) / n_permutations)
+            curve_points.append({
+                "n": k_idx + 1,
+                "pan_count": round(p_mean, 2),
+                "core_count": round(c_mean, 2),
+                "mean": round(p_mean, 2),
+                "std": round(p_std, 3),
+                "core_mean": round(c_mean, 2),
+                "core_std": round(c_std, 3),
+            })
+
+        gamma_rounded = round(gamma, 3)
         alpha = round(1.0 - gamma, 3)
         is_open = alpha < 1.0
 
         return {
             "alpha": alpha,
-            "gamma": round(gamma, 3),
+            "gamma": gamma_rounded,
             "is_open": is_open,
+            "n_permutations": n_permutations,
             "type_label": "开放型泛基因组 (Open Pan-Genome)" if is_open else "闭合型泛基因组 (Closed Pan-Genome)",
             "explanation": (
                 f"Heaps' Law 拟合参数 α = {alpha} (< 1.0)，表明随着新分离噬菌体基因组的加入，"

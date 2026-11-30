@@ -16,7 +16,7 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .thresholds import DEFAULT_THRESHOLDS, SplitTmpThresholds, TmpSelectionThresholds
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 from .tmp_split_merger import find_and_merge_split_tmps
 from .types import (
     HydrophobicSegment,

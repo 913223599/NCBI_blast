@@ -21,6 +21,7 @@ from Bio.Seq import Seq
 from Bio.SeqFeature import FeatureLocation, SeqFeature
 from Bio.SeqRecord import SeqRecord
 
+from ..annotation.fuser import AnnotationFuser
 from .types import PhageStructureResult
 
 
@@ -163,6 +164,8 @@ def export_structure_artifacts(
                 "product": [p.product],
                 "note": ["; ".join(note_parts)],
             }
+            if "category" not in quals:
+                quals["category"] = [AnnotationFuser.infer_category(p.product, "; ".join(note_parts))]
             if p.phrog_category:
                 quals["function"] = [p.phrog_category]
             if p.translation:

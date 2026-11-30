@@ -19,7 +19,7 @@ from ...core.bio_services import orf_predictor as _orf_predictor_mod
 from ...core.bio_services.checkv_service import run_checkv_quality
 from ...core.bio_services.orf_predictor import select_optimal_genetic_code
 from ...core.broadcaster import broadcaster
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 from .. import lifestyle_classifier as _lifestyle_classifier_mod
 from ..lifestyle_classifier import classify_phage_lifestyle
 from .builtin_annotator import BuiltinAnnotator

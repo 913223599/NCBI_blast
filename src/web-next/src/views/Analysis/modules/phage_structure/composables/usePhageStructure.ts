@@ -1,7 +1,12 @@
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+/**
+ * usePhageStructure - 噬菌体结构与尾型预测 Composable
+ * 底层队列同步、日志裁剪与定时兜底轮询统一委托 useTaskQueueWorkbench。
+ */
+import { ref, type Ref } from 'vue'
 import { getBridge, onEvent } from '../../../../../bridge/electron-bridge'
-import { notifyUser } from '../../../../../utils/notify'
+import { useTaskQueueWorkbench } from '../../../../../composables/useTaskQueueWorkbench'
 import { createLogger } from '../../../../../utils/logger'
+import { notifyUser } from '../../../../../utils/notify'
 import type {
   PhageStructureResult,
   StructureBatchRunPayload,
@@ -27,96 +32,159 @@ function nowTimeStr(): string {
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
 }
 
+const DEFAULT_STRUCTURE_QUEUE: StructureQueueSnapshot = {
+  max_workers: 1,
+  is_busy: false,
+  running: [],
+  queued: [],
+  running_count: 0,
+  queued_count: 0,
+}
+
 export function usePhageStructure() {
   const bridge = getBridge()
 
   const capabilities = ref<StructureCapabilities | null>(null)
   const linkedSources = ref<StructureLinkedSources>({ annotations: [], phage_discoveries: [] })
-  const historyList = ref<StructureTaskHistoryItem[]>([])
-  const currentTask = ref<StructureTaskHistoryItem | null>(null)
-  const currentResult = ref<PhageStructureResult | null>(null)
-  const queueStatus = ref<StructureQueueSnapshot>({
-    max_workers: 1,
-    is_busy: false,
-    running: [],
-    queued: [],
-    running_count: 0,
-    queued_count: 0,
-  })
-
-  const consoleLogs = ref<StructureLogLine[]>([])
   const errorMsg = ref<string>('')
   const isCapabilitiesLoading = ref<boolean>(false)
   const isSourcesLoading = ref<boolean>(false)
   const isInspecting = ref<boolean>(false)
-  const isSubmitting = ref<boolean>(false)
-  const isResultLoading = ref<boolean>(false)
 
   const inspectedContigs = ref<StructureInspectContig[]>([])
   const inspectTotalBp = ref<number>(0)
 
-  const isQueued = computed(() => currentTask.value?.status === 'queued')
-  const isRunning = computed(() => currentTask.value?.status === 'running')
-  const isQueueBusy = computed(
-    () =>
-      Boolean(queueStatus.value.is_busy) ||
-      queueStatus.value.running_count > 0 ||
-      queueStatus.value.queued_count > 0 ||
-      historyList.value.some((t) => t.status === 'running' || t.status === 'queued')
-  )
+  function extractStructureQueueState(snap: StructureQueueSnapshot) {
+    const runningIds = snap.running || []
+    const waitingMap = new Map<string, number>()
+    if (Array.isArray(snap.waiting_tasks) && snap.waiting_tasks.length > 0) {
+      snap.waiting_tasks.forEach((w, idx) => {
+        waitingMap.set(w.task_id, typeof w.position === 'number' ? w.position : idx + 1)
+      })
+    } else {
+      ;(snap.queued || []).forEach((tid, idx) => waitingMap.set(tid, idx + 1))
+    }
+    return { runningIds, waitingMap }
+  }
 
-  let unsubscribeWs: (() => void) | null = null
-  let pollingTimer: ReturnType<typeof setInterval> | null = null
+  const wb = useTaskQueueWorkbench<
+    StructureTaskHistoryItem,
+    StructureQueueSnapshot,
+    PhageStructureResult,
+    StructureLogLine
+  >({
+    getTaskId: (t) => t.task_id,
+    getTaskStatus: (t) => t.status,
+    getTaskProgress: (t) => t.progress || 0,
+    initialQueueStatus: { ...DEFAULT_STRUCTURE_QUEUE },
+    extractQueueState: extractStructureQueueState,
+    applyTaskQueueState: (task, state, position) => {
+      if (state === 'running') {
+        task.status = 'running'
+        delete task.queue_position
+      } else {
+        const pos = position ?? 1
+        task.status = 'queued'
+        task.queue_position = pos
+        task.current_step = `排队等待中 (#${pos})`
+      }
+    },
+    applyTaskHeal: (task, matched, targetState) => {
+      Object.assign(task, matched)
+      if (targetState === 'terminal') {
+        task.status = matched.status
+      }
+    },
+    isQueueBusyFn: (q, tasks) => {
+      const snap = q || DEFAULT_STRUCTURE_QUEUE
+      return (
+        Boolean(snap.is_busy) ||
+        snap.running_count > 0 ||
+        snap.queued_count > 0 ||
+        tasks.some((t) => t.status === 'running' || t.status === 'queued')
+      )
+    },
+    fetchHistoryAndQueue: async () => {
+      const [histRes, snap] = await Promise.all([
+        bridge.get_phage_structure_history(100).catch((err: unknown) => {
+          log.warn('加载历史列表失败:', err)
+          return null
+        }),
+        bridge.get_phage_structure_queue_status().catch((err: unknown) => {
+          log.warn('拉取队列状态失败:', err)
+          return null
+        }),
+      ])
+      return {
+        tasks: Array.isArray(histRes?.tasks) ? (histRes.tasks as StructureTaskHistoryItem[]) : undefined,
+        queue: (snap as StructureQueueSnapshot | null) || undefined,
+      }
+    },
+    subscribeEvent: onEvent,
+    pollIntervalMs: 2200,
+    maxLogs: 200,
+    isDuplicateLog: (last, next) => Boolean(last && last.line === next.line),
+    onMountInit: async (ctx) => {
+      await Promise.all([loadCapabilities(), loadLinkedSources(), ctx.fetchHistory()])
+    },
+    onWsEvent: (eventType, rawData, ctx) => {
+      if (eventType === 'phage_structure_queue_update' && rawData) {
+        ctx.syncQueueSnapshot(rawData as StructureQueueSnapshot)
+        return
+      }
+      const data = rawData as {
+        task_id?: string
+        progress?: number
+        current_step?: string
+        status?: StructureTaskHistoryItem['status']
+        error?: unknown
+      } | null
+      if (!data || !data.task_id) return
+
+      const activeId = ctx.currentTask.value?.task_id
+      if (eventType === 'phage_structure_progress') {
+        const h = ctx.historyTasks.value.find((t) => t.task_id === data.task_id)
+        if (h && !ctx.isTerminal(h.status)) {
+          if (typeof data.progress === 'number' && data.progress >= 0) {
+            h.progress = Math.max(h.progress || 0, data.progress)
+          }
+          if (data.current_step) h.current_step = data.current_step
+          if (data.status) h.status = data.status
+        }
+        if (activeId === data.task_id && ctx.currentTask.value && !ctx.isTerminal(ctx.currentTask.value.status)) {
+          if (typeof data.progress === 'number' && data.progress >= 0) {
+            ctx.currentTask.value.progress = Math.max(ctx.currentTask.value.progress || 0, data.progress)
+          }
+          if (data.current_step) {
+            ctx.currentTask.value.current_step = data.current_step
+            appendLog(data.current_step)
+          }
+          if (data.status) ctx.currentTask.value.status = data.status
+        }
+      } else if (eventType === 'phage_structure_completed') {
+        void ctx.fetchHistory()
+        if (activeId === data.task_id) {
+          appendLog('结构与形态预测完成，正在拉取分析报告...')
+          void loadTaskResult(data.task_id)
+        }
+      } else if (eventType === 'phage_structure_error') {
+        void ctx.fetchHistory()
+        if (activeId === data.task_id && ctx.currentTask.value) {
+          ctx.currentTask.value.status = data.status || 'failed'
+          ctx.currentTask.value.error_msg = String(data.error || '结构预测执行失败')
+          ctx.currentTask.value.current_step =
+            ctx.currentTask.value.status === 'cancelled' ? '任务已中止' : '分析异常失败'
+          appendLog(ctx.currentTask.value.error_msg)
+        }
+      }
+    },
+  })
+
+  const queueStatus = wb.queueStatus as Ref<StructureQueueSnapshot>
 
   function appendLog(line: string): void {
     if (!line) return
-    const last = consoleLogs.value[consoleLogs.value.length - 1]
-    if (last && last.line === line) return
-    consoleLogs.value.push({ time: nowTimeStr(), line })
-    if (consoleLogs.value.length > 200) {
-      consoleLogs.value.splice(0, consoleLogs.value.length - 200)
-    }
-  }
-
-  function syncQueueSnapshot(snap: StructureQueueSnapshot): void {
-    queueStatus.value = snap
-    const runningSet = new Set(snap.running || [])
-    const waitingPosMap = new Map<string, number>()
-
-    if (Array.isArray(snap.waiting_tasks) && snap.waiting_tasks.length > 0) {
-      snap.waiting_tasks.forEach((w, idx) => {
-        waitingPosMap.set(w.task_id, typeof w.position === 'number' ? w.position : idx + 1)
-      })
-    } else {
-      ;(snap.queued || []).forEach((tid, idx) => waitingPosMap.set(tid, idx + 1))
-    }
-
-    historyList.value.forEach((item) => {
-      if (runningSet.has(item.task_id)) {
-        if (!['completed', 'failed', 'cancelled'].includes(item.status)) {
-          item.status = 'running'
-          delete item.queue_position
-        }
-      } else if (waitingPosMap.has(item.task_id)) {
-        const pos = waitingPosMap.get(item.task_id) || 1
-        item.status = 'queued'
-        item.queue_position = pos
-        item.current_step = `排队等待中 (#${pos})`
-      }
-    })
-
-    if (currentTask.value) {
-      const cid = currentTask.value.task_id
-      if (runningSet.has(cid) && !['completed', 'failed', 'cancelled'].includes(currentTask.value.status)) {
-        currentTask.value.status = 'running'
-        delete currentTask.value.queue_position
-      } else if (waitingPosMap.has(cid)) {
-        const pos = waitingPosMap.get(cid) || 1
-        currentTask.value.status = 'queued'
-        currentTask.value.queue_position = pos
-        currentTask.value.current_step = `排队等待中 (#${pos})`
-      }
-    }
+    wb.appendLog({ time: nowTimeStr(), line })
   }
 
   async function loadCapabilities(): Promise<void> {
@@ -145,45 +213,24 @@ export function usePhageStructure() {
     }
   }
 
-  async function loadQueueStatus(): Promise<void> {
-    try {
-      const snap = await bridge.get_phage_structure_queue_status()
-      if (snap) syncQueueSnapshot(snap)
-    } catch (err) {
-      log.warn('拉取队列状态失败:', err)
-    }
-  }
-
   async function loadHistory(): Promise<void> {
-    try {
-      const res = await bridge.get_phage_structure_history(100)
-      historyList.value = Array.isArray(res?.tasks) ? res.tasks : []
-      syncQueueSnapshot(queueStatus.value)
-      if (currentTask.value) {
-        const fresh = historyList.value.find((t) => t.task_id === currentTask.value?.task_id)
-        if (fresh) {
-          currentTask.value = { ...currentTask.value, ...fresh }
-        }
-      }
-    } catch (err) {
-      log.warn('加载历史列表失败:', err)
-    }
+    await wb.fetchHistory()
   }
 
   async function loadTaskResult(taskId: string): Promise<void> {
-    isResultLoading.value = true
+    wb.isResultLoading.value = true
     try {
       const res = (await bridge.get_phage_structure_result(taskId)) as PhageStructureResult
-      currentResult.value = res
-      if (currentTask.value?.task_id === taskId) {
-        currentTask.value.status = 'completed'
-        currentTask.value.progress = 100
-        currentTask.value.summary = res.summary
+      wb.resultData.value = res
+      if (wb.currentTask.value?.task_id === taskId) {
+        wb.currentTask.value.status = 'completed'
+        wb.currentTask.value.progress = 100
+        wb.currentTask.value.summary = res.summary
       }
     } catch (err) {
       errorMsg.value = `加载结构预测结果失败: ${String(err)}`
     } finally {
-      isResultLoading.value = false
+      wb.isResultLoading.value = false
     }
   }
 
@@ -210,9 +257,9 @@ export function usePhageStructure() {
   }
 
   async function submitTask(form: StructureRunForm): Promise<void> {
-    isSubmitting.value = true
+    wb.isSubmitting.value = true
     errorMsg.value = ''
-    consoleLogs.value = []
+    wb.clearLogs()
     try {
       const payload = {
         task_name: form.task_name,
@@ -246,21 +293,22 @@ export function usePhageStructure() {
         current_step: res.is_busy ? `排队等待中 (#${res.queue_position})` : '正在初始化结构与尾部预测流程...',
         created_at: new Date().toISOString().slice(0, 19).replace('T', ' '),
       }
-      currentTask.value = created
-      currentResult.value = null
+      wb.currentTask.value = created
+      wb.activeTaskId.value = created.task_id
+      wb.resultData.value = null
       appendLog(created.current_step || '已提交结构预测任务')
-      await Promise.all([loadHistory(), loadQueueStatus()])
+      await wb.fetchHistory()
     } catch (err) {
       errorMsg.value = `提交预测任务失败: ${String(err)}`
     } finally {
-      isSubmitting.value = false
+      wb.isSubmitting.value = false
     }
   }
 
   async function submitBatchTasks(batchPayload: StructureBatchRunPayload): Promise<void> {
-    isSubmitting.value = true
+    wb.isSubmitting.value = true
     errorMsg.value = ''
-    consoleLogs.value = []
+    wb.clearLogs()
     try {
       const res = await bridge.run_phage_structure_batch(batchPayload)
       if (!res || res.success === false || !Array.isArray(res.tasks) || res.tasks.length === 0) {
@@ -269,7 +317,7 @@ export function usePhageStructure() {
       const first = res.tasks[0]
       const snap = res.queue as StructureQueueSnapshot | undefined
       if (snap) {
-        syncQueueSnapshot(snap)
+        wb.syncQueueSnapshot(snap)
       }
       const firstIsRunning = snap ? (snap.running || []).includes(first.task_id) : !first.is_busy
       const created: StructureTaskHistoryItem = {
@@ -284,29 +332,31 @@ export function usePhageStructure() {
           : `批量队列共 ${res.batch_count} 个样本，排队等待中 (#${first.queue_position || 1})`,
         created_at: new Date().toISOString().slice(0, 19).replace('T', ' '),
       }
-      currentTask.value = created
-      currentResult.value = null
+      wb.currentTask.value = created
+      wb.activeTaskId.value = created.task_id
+      wb.resultData.value = null
       appendLog(`已将 ${res.batch_count} 个结构与尾部形态预测任务按序加入后台排队队列`)
       notifyUser(
         `已批量导入 ${res.batch_count} 个预测任务到队列，系统将自动依次执行`,
         'success'
       )
-      await Promise.all([loadHistory(), loadQueueStatus()])
+      await wb.fetchHistory()
     } catch (err) {
       errorMsg.value = `批量提交排队任务失败: ${String(err)}`
     } finally {
-      isSubmitting.value = false
+      wb.isSubmitting.value = false
     }
   }
 
   async function selectTask(task: StructureTaskHistoryItem): Promise<void> {
     errorMsg.value = ''
-    if (currentTask.value?.task_id !== task.task_id) {
-      consoleLogs.value = []
+    if (wb.currentTask.value?.task_id !== task.task_id) {
+      wb.clearLogs()
     }
-    currentTask.value = { ...task }
-    currentResult.value = null
-    await loadQueueStatus()
+    wb.currentTask.value = { ...task }
+    wb.activeTaskId.value = task.task_id
+    wb.resultData.value = null
+    await wb.fetchHistory()
     if (task.status === 'completed') {
       await loadTaskResult(task.task_id)
     }
@@ -314,9 +364,10 @@ export function usePhageStructure() {
 
   function startNewTask(): void {
     errorMsg.value = ''
-    currentTask.value = null
-    currentResult.value = null
-    consoleLogs.value = []
+    wb.currentTask.value = null
+    wb.activeTaskId.value = ''
+    wb.resultData.value = null
+    wb.clearLogs()
     inspectedContigs.value = []
     inspectTotalBp.value = 0
   }
@@ -324,7 +375,7 @@ export function usePhageStructure() {
   async function cancelTask(taskId: string): Promise<void> {
     try {
       await bridge.cancel_phage_structure_task(taskId)
-      await Promise.all([loadHistory(), loadQueueStatus()])
+      await wb.fetchHistory()
     } catch (err) {
       errorMsg.value = `取消任务失败: ${String(err)}`
     }
@@ -333,10 +384,10 @@ export function usePhageStructure() {
   async function deleteTask(taskId: string): Promise<void> {
     try {
       await bridge.delete_phage_structure_task(taskId)
-      if (currentTask.value?.task_id === taskId) {
+      if (wb.currentTask.value?.task_id === taskId) {
         startNewTask()
       }
-      await loadHistory()
+      await wb.fetchHistory()
     } catch (err) {
       errorMsg.value = `删除任务失败: ${String(err)}`
     }
@@ -362,97 +413,23 @@ export function usePhageStructure() {
     return await bridge.get_phage_structure_gbk(taskId)
   }
 
-  function handleWsEvent(eventType: string, rawData: unknown): void {
-    if (eventType === 'phage_structure_queue_update' && rawData) {
-      syncQueueSnapshot(rawData as StructureQueueSnapshot)
-      return
-    }
-    const data = rawData as {
-      task_id?: string
-      progress?: number
-      current_step?: string
-      status?: StructureTaskHistoryItem['status']
-      error?: unknown
-    } | null
-    if (!data || !data.task_id) return
-
-    const activeId = currentTask.value?.task_id
-    if (eventType === 'phage_structure_progress') {
-      const h = historyList.value.find((t) => t.task_id === data.task_id)
-      if (h) {
-        if (typeof data.progress === 'number' && data.progress >= 0) h.progress = data.progress
-        if (data.current_step) h.current_step = data.current_step
-        if (data.status) h.status = data.status
-      }
-      if (activeId === data.task_id && currentTask.value) {
-        if (typeof data.progress === 'number' && data.progress >= 0) {
-          currentTask.value.progress = data.progress
-        }
-        if (data.current_step) {
-          currentTask.value.current_step = data.current_step
-          appendLog(data.current_step)
-        }
-        if (data.status) currentTask.value.status = data.status
-      }
-    } else if (eventType === 'phage_structure_completed') {
-      loadHistory()
-      loadQueueStatus()
-      if (activeId === data.task_id) {
-        appendLog('结构与形态预测完成，正在拉取分析报告...')
-        loadTaskResult(data.task_id)
-      }
-    } else if (eventType === 'phage_structure_error') {
-      loadHistory()
-      loadQueueStatus()
-      if (activeId === data.task_id && currentTask.value) {
-        currentTask.value.status = data.status || 'failed'
-        currentTask.value.error_msg = String(data.error || '结构预测执行失败')
-        currentTask.value.current_step =
-          currentTask.value.status === 'cancelled' ? '任务已中止' : '分析异常失败'
-        appendLog(currentTask.value.error_msg)
-      }
-    }
-  }
-
-  onMounted(async () => {
-    unsubscribeWs = onEvent(handleWsEvent)
-    await Promise.all([loadCapabilities(), loadLinkedSources(), loadHistory(), loadQueueStatus()])
-    pollingTimer = setInterval(() => {
-      if (isQueueBusy.value || isQueued.value || isRunning.value) {
-        loadQueueStatus()
-        loadHistory()
-      }
-    }, 2200)
-  })
-
-  onUnmounted(() => {
-    if (unsubscribeWs) {
-      unsubscribeWs()
-      unsubscribeWs = null
-    }
-    if (pollingTimer) {
-      clearInterval(pollingTimer)
-      pollingTimer = null
-    }
-  })
-
   return {
     capabilities,
     linkedSources,
-    historyList,
-    currentTask,
-    currentResult,
+    historyList: wb.historyTasks,
+    currentTask: wb.currentTask,
+    currentResult: wb.resultData,
     queueStatus,
-    consoleLogs,
+    consoleLogs: wb.consoleLogs,
     errorMsg,
     isCapabilitiesLoading,
     isSourcesLoading,
     isInspecting,
-    isSubmitting,
-    isResultLoading,
-    isQueued,
-    isRunning,
-    isQueueBusy,
+    isSubmitting: wb.isSubmitting,
+    isResultLoading: wb.isResultLoading,
+    isQueued: wb.isQueued,
+    isRunning: wb.isTaskRunning,
+    isQueueBusy: wb.isEngineBusy,
     inspectedContigs,
     inspectTotalBp,
     loadCapabilities,

@@ -14,7 +14,7 @@ import json
 import logging
 import os
 import pickle
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 import shlex
 import subprocess
 import time

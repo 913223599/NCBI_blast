@@ -4,6 +4,19 @@
  */
 import { computed, ref, watch } from 'vue'
 import { shouldSubmitOnEnter } from '../../../../../../utils/ime'
+import {
+  bpToAngle,
+  buildCircularArcPath,
+  buildCircularWaveform,
+  buildLinearArrowPath,
+  buildLinearWaveform,
+  calculateNiceTickStep,
+  createLinearScale,
+  exportSvgElement,
+  formatBpAxis,
+  polarToCartesian,
+  shouldHandleWheelZoom,
+} from '../../../../../../utils/genomeTrackKernel'
 import type {
   PhageBaseFeature,
   PhageBaseTrackBin,
@@ -13,6 +26,8 @@ import type {
   PhageRejectedCandidate,
   PhageScoreTrackBin,
 } from '../../types'
+
+export { formatBpAxis }
 
 export interface PhageOverlayMapProps {
   contigs: PhageContigSummary[]
@@ -51,57 +66,6 @@ export const CIRC_W = 640
 export const CIRC_H = 520
 export const CIRC_CX = 320
 export const CIRC_CY = 260
-
-export function formatBpAxis(bp: number): string {
-  if (bp >= 1_000_000) return `${(bp / 1_000_000).toFixed(2)} Mb`
-  if (bp >= 1_000) return `${(bp / 1_000).toFixed(1)} kb`
-  return `${bp} bp`
-}
-
-function polarPoint(cx: number, cy: number, r: number, angleDeg: number): { x: number; y: number } {
-  const rad = ((angleDeg - 90) * Math.PI) / 180
-  return { x: cx + r * Math.cos(rad), y: cy + r * Math.sin(rad) }
-}
-
-function buildArcBandPath(
-  startBp: number,
-  endBp: number,
-  totalLen: number,
-  innerR: number,
-  outerR: number,
-  withArrow = false,
-  strand = 1
-): string {
-  const sAng = (startBp / totalLen) * 360
-  const eAng = Math.min(359.95, Math.max(sAng + 0.15, (endBp / totalLen) * 360))
-  const diff = eAng - sAng
-  const large = diff > 180 ? 1 : 0
-
-  if (!withArrow || diff < 0.7) {
-    const p1 = polarPoint(0, 0, outerR, sAng)
-    const p2 = polarPoint(0, 0, outerR, eAng)
-    const p3 = polarPoint(0, 0, innerR, eAng)
-    const p4 = polarPoint(0, 0, innerR, sAng)
-    return `M ${p1.x.toFixed(2)} ${p1.y.toFixed(2)} A ${outerR} ${outerR} 0 ${large} 1 ${p2.x.toFixed(2)} ${p2.y.toFixed(2)} L ${p3.x.toFixed(2)} ${p3.y.toFixed(2)} A ${innerR} ${innerR} 0 ${large} 0 ${p4.x.toFixed(2)} ${p4.y.toFixed(2)} Z`
-  }
-
-  const arrowAng = Math.min(2.2, diff * 0.35)
-  const midR = 0.5 * (innerR + outerR)
-  if (strand >= 0) {
-    const p1 = polarPoint(0, 0, outerR, sAng)
-    const p2 = polarPoint(0, 0, outerR, eAng - arrowAng)
-    const pTip = polarPoint(0, 0, midR, eAng)
-    const p3 = polarPoint(0, 0, innerR, eAng - arrowAng)
-    const p4 = polarPoint(0, 0, innerR, sAng)
-    return `M ${p1.x.toFixed(2)} ${p1.y.toFixed(2)} A ${outerR} ${outerR} 0 ${large} 1 ${p2.x.toFixed(2)} ${p2.y.toFixed(2)} L ${pTip.x.toFixed(2)} ${pTip.y.toFixed(2)} L ${p3.x.toFixed(2)} ${p3.y.toFixed(2)} A ${innerR} ${innerR} 0 ${large} 0 ${p4.x.toFixed(2)} ${p4.y.toFixed(2)} Z`
-  }
-  const pTip = polarPoint(0, 0, midR, sAng)
-  const p1 = polarPoint(0, 0, outerR, sAng + arrowAng)
-  const p2 = polarPoint(0, 0, outerR, eAng)
-  const p3 = polarPoint(0, 0, innerR, eAng)
-  const p4 = polarPoint(0, 0, innerR, sAng + arrowAng)
-  return `M ${pTip.x.toFixed(2)} ${pTip.y.toFixed(2)} L ${p1.x.toFixed(2)} ${p1.y.toFixed(2)} A ${outerR} ${outerR} 0 ${large} 1 ${p2.x.toFixed(2)} ${p2.y.toFixed(2)} L ${p3.x.toFixed(2)} ${p3.y.toFixed(2)} A ${innerR} ${innerR} 0 ${large} 0 ${p4.x.toFixed(2)} ${p4.y.toFixed(2)} Z`
-}
 
 export function usePhageOverlayMap(props: PhageOverlayMapProps, emit: PhageOverlayMapEmits) {
   const viewMode = ref<'linear' | 'circular'>('linear')
@@ -325,23 +289,19 @@ export function usePhageOverlayMap(props: PhageOverlayMapProps, emit: PhageOverl
     return '#94a3b8'
   }
 
+  const linearScale = computed(() =>
+    createLinearScale(viewStartBp.value, viewEndBp.value, LIN_PAD_L, LIN_PLOT_W)
+  )
+
   function linX(bp: number): number {
-    const s = viewStartBp.value
-    const span = Math.max(1, viewEndBp.value - s)
-    return LIN_PAD_L + ((bp - s) / span) * LIN_PLOT_W
+    return linearScale.value.toX(bp)
   }
 
   const linearTicks = computed(() => {
     const s = viewStartBp.value
     const e = viewEndBp.value
     const span = Math.max(1, e - s)
-    const roughStep = span / 6
-    const mag = Math.pow(10, Math.floor(Math.log10(roughStep)))
-    const norm = roughStep / mag
-    let nice = 1
-    if (norm >= 5) nice = 5
-    else if (norm >= 2) nice = 2
-    const step = Math.max(100, Math.round(nice * mag))
+    const step = Math.max(100, calculateNiceTickStep(span, 6))
     const firstTick = Math.ceil(s / step) * step
     const ticks: { x: number; label: string; bp: number }[] = []
     for (let bp = firstTick; bp <= e; bp += step) {
@@ -375,20 +335,19 @@ export function usePhageOverlayMap(props: PhageOverlayMapProps, emit: PhageOverl
     return selected.map((feat) => {
       const rawX1 = Math.max(LIN_PAD_L, Math.min(LIN_W - LIN_PAD_R, linX(feat.start_bp)))
       const rawX2 = Math.max(rawX1 + 2.2, Math.min(LIN_W - LIN_PAD_R, linX(feat.end_bp)))
-      const w = rawX2 - rawX1
       const isPlus = feat.strand >= 0
       const yTop = isPlus ? 76 : 108
       const yBot = isPlus ? 96 : 128
-      const yMid = 0.5 * (yTop + yBot)
-      const aw = w >= 6 ? Math.min(6, w * 0.32) : 0
-      let pathD = ''
-      if (aw <= 0.1) {
-        pathD = `M ${rawX1.toFixed(1)} ${yTop} L ${rawX2.toFixed(1)} ${yTop} L ${rawX2.toFixed(1)} ${yBot} L ${rawX1.toFixed(1)} ${yBot} Z`
-      } else if (isPlus) {
-        pathD = `M ${rawX1.toFixed(1)} ${yTop} L ${(rawX2 - aw).toFixed(1)} ${yTop} L ${rawX2.toFixed(1)} ${yMid} L ${(rawX2 - aw).toFixed(1)} ${yBot} L ${rawX1.toFixed(1)} ${yBot} Z`
-      } else {
-        pathD = `M ${rawX1.toFixed(1)} ${yMid} L ${(rawX1 + aw).toFixed(1)} ${yTop} L ${rawX2.toFixed(1)} ${yTop} L ${rawX2.toFixed(1)} ${yBot} L ${(rawX1 + aw).toFixed(1)} ${yBot} Z`
-      }
+      const pathD = buildLinearArrowPath({
+        x1: rawX1,
+        x2: rawX2,
+        yTop,
+        yBot,
+        strand: isPlus ? '+' : '-',
+        minWidthForArrow: 6,
+        maxArrowWidth: 6,
+        arrowRatio: 0.32,
+      })
       const isMatched = matchedFeatureIndices.value.has(feat.index)
       return {
         feat,
@@ -444,26 +403,28 @@ export function usePhageOverlayMap(props: PhageOverlayMapProps, emit: PhageOverl
     const yTop = 152
     const yBase = 228
     const h = yBase - yTop
-    const pts: string[] = []
-    const meanPts: string[] = []
-    for (const b of useBins) {
-      const midBp = Math.max(vs, Math.min(ve, 0.5 * (b.start_bp + b.end_bp)))
-      const x = linX(midBp).toFixed(1)
-      const yMax = (yBase - Math.max(0, Math.min(1, b.max_prob)) * h).toFixed(1)
-      const yMean = (yBase - Math.max(0, Math.min(1, b.mean_prob)) * h).toFixed(1)
-      pts.push(`${x},${yMax}`)
-      meanPts.push(`${x},${yMean}`)
-    }
-    const firstPt = pts[0]
-    const lastPt = pts[pts.length - 1]
-    if (!firstPt || !lastPt) return null
-    const firstX = firstPt.split(',')[0]
-    const lastX = lastPt.split(',')[0]
-    const areaD = `M ${firstX} ${yBase} L ${pts.join(' L ')} L ${lastX} ${yBase} Z`
+    const scale = linearScale.value
+    const maxWf = buildLinearWaveform({
+      samples: useBins.map((b) => ({ bp: 0.5 * (b.start_bp + b.end_bp), value: b.max_prob })),
+      scale,
+      baselineY: yBase,
+      amplitude: h,
+      minVal: 0,
+      maxVal: 1,
+    })
+    const meanWf = buildLinearWaveform({
+      samples: useBins.map((b) => ({ bp: 0.5 * (b.start_bp + b.end_bp), value: b.mean_prob })),
+      scale,
+      baselineY: yBase,
+      amplitude: h,
+      minVal: 0,
+      maxVal: 1,
+    })
+    if (!maxWf.polyline) return null
     return {
-      polylineMax: pts.join(' '),
-      polylineMean: meanPts.join(' '),
-      areaD,
+      polylineMax: maxWf.polyline,
+      polylineMean: meanWf.polyline,
+      areaD: maxWf.areaPath,
       yHalf: yBase - 0.5 * h,
     }
   })
@@ -478,45 +439,50 @@ export function usePhageOverlayMap(props: PhageOverlayMapProps, emit: PhageOverl
 
     const gcMidY = 272
     const skewMidY = 326
-    const gcPts: string[] = []
-    const skewPts: string[] = []
     const meanGc = avgGcPct.value
+    const scale = linearScale.value
 
-    for (const b of useBins) {
-      const midBp = Math.max(vs, Math.min(ve, 0.5 * (b.start_bp + b.end_bp)))
-      const x = linX(midBp).toFixed(1)
-      const gcDelta = Math.max(-22, Math.min(22, b.gc_pct - meanGc))
-      const gcY = (gcMidY - (gcDelta / 22) * 20).toFixed(1)
-      gcPts.push(`${x},${gcY}`)
-
-      const sk = Math.max(-0.5, Math.min(0.5, b.gc_skew))
-      const skY = (skewMidY - (sk / 0.5) * 18).toFixed(1)
-      skewPts.push(`${x},${skY}`)
-    }
-
-    const fGc = gcPts[0]
-    const lGc = gcPts[gcPts.length - 1]
-    const fSk = skewPts[0]
-    const lSk = skewPts[skewPts.length - 1]
-    if (!fGc || !lGc || !fSk || !lSk) return null
+    const gcWf = buildLinearWaveform({
+      samples: useBins.map((b) => ({
+        bp: 0.5 * (b.start_bp + b.end_bp),
+        value: (b.gc_pct - meanGc) / 22,
+      })),
+      scale,
+      baselineY: gcMidY,
+      amplitude: 20,
+      minVal: -1,
+      maxVal: 1,
+    })
+    const skewWf = buildLinearWaveform({
+      samples: useBins.map((b) => ({
+        bp: 0.5 * (b.start_bp + b.end_bp),
+        value: b.gc_skew / 0.5,
+      })),
+      scale,
+      baselineY: skewMidY,
+      amplitude: 18,
+      minVal: -1,
+      maxVal: 1,
+    })
+    if (!gcWf.polyline || !skewWf.polyline) return null
 
     return {
-      gcPolyline: gcPts.join(' '),
-      gcAreaD: `M ${fGc.split(',')[0]} ${gcMidY} L ${gcPts.join(' L ')} L ${lGc.split(',')[0]} ${gcMidY} Z`,
-      skewPolyline: skewPts.join(' '),
-      skewAreaD: `M ${fSk.split(',')[0]} ${skewMidY} L ${skewPts.join(' L ')} L ${lSk.split(',')[0]} ${skewMidY} Z`,
+      gcPolyline: gcWf.polyline,
+      gcAreaD: gcWf.areaPath,
+      skewPolyline: skewWf.polyline,
+      skewAreaD: skewWf.areaPath,
     }
   })
 
   const circularTicks = computed(() => {
     const len = totalLenBp.value
-    const step = Math.max(1000, Math.round(len / 8))
+    const step = Math.max(1000, calculateNiceTickStep(len, 8))
     const list: { x1: number; y1: number; x2: number; y2: number; tx: number; ty: number; label: string; anchor: string }[] = []
     for (let pos = 0; pos < len; pos += step) {
-      const ang = (pos / len) * 360
-      const p1 = polarPoint(0, 0, 210, ang)
-      const p2 = polarPoint(0, 0, 217, ang)
-      const pt = polarPoint(0, 0, 229, ang)
+      const ang = bpToAngle(pos, len)
+      const p1 = polarToCartesian(0, 0, 210, ang)
+      const p2 = polarToCartesian(0, 0, 217, ang)
+      const pt = polarToCartesian(0, 0, 229, ang)
       let anchor = 'middle'
       if (ang > 12 && ang < 168) anchor = 'start'
       else if (ang > 192 && ang < 348) anchor = 'end'
@@ -552,7 +518,19 @@ export function usePhageOverlayMap(props: PhageOverlayMapProps, emit: PhageOverl
       const outerR = feat.strand >= 0 ? 199 : 181
       return {
         feat,
-        d: buildArcBandPath(feat.start_bp, feat.end_bp, len, innerR, outerR, feats.length < 400, feat.strand),
+        d: buildCircularArcPath({
+          startBp: feat.start_bp,
+          endBp: feat.end_bp,
+          totalLen: len,
+          innerR,
+          outerR,
+          strand: feat.strand,
+          withArrow: feats.length < 400,
+          minDegForArrow: 0.7,
+          maxArrowDeg: 2.2,
+          arrowRatio: 0.35,
+          minSpanDeg: 0.15,
+        }),
         color: getBaseFeatureColor(feat),
         isMatched: matchedFeatureIndices.value.has(feat.index),
       }
@@ -563,13 +541,21 @@ export function usePhageOverlayMap(props: PhageOverlayMapProps, emit: PhageOverl
     const len = totalLenBp.value
     return allRegions.value.map((reg) => {
       const midBp = 0.5 * (reg.start_bp + reg.end_bp)
-      const midAng = (midBp / len) * 360
-      const p1 = polarPoint(0, 0, 206, midAng)
-      const p2 = polarPoint(0, 0, 232, midAng)
+      const midAng = bpToAngle(midBp, len)
+      const p1 = polarToCartesian(0, 0, 206, midAng)
+      const p2 = polarToCartesian(0, 0, 232, midAng)
       const anchor = midAng >= 180 ? 'end' : 'start'
       return {
         reg,
-        d: buildArcBandPath(reg.start_bp, reg.end_bp, len, 163, 204),
+        d: buildCircularArcPath({
+          startBp: reg.start_bp,
+          endBp: reg.end_bp,
+          totalLen: len,
+          innerR: 163,
+          outerR: 204,
+          withArrow: false,
+          minSpanDeg: 0.15,
+        }),
         lineD: `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} L ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`,
         tx: p2.x + (anchor === 'start' ? 4 : -4),
         ty: p2.y,
@@ -585,54 +571,69 @@ export function usePhageOverlayMap(props: PhageOverlayMapProps, emit: PhageOverl
     return allRejected.value.map((rej, idx) => ({
       rej,
       idx,
-      d: buildArcBandPath(rej.start_bp, rej.end_bp, len, 164, 203),
+      d: buildCircularArcPath({
+        startBp: rej.start_bp,
+        endBp: rej.end_bp,
+        totalLen: len,
+        innerR: 164,
+        outerR: 203,
+        withArrow: false,
+        minSpanDeg: 0.15,
+      }),
     }))
   })
 
   const circularScoreRingPath = computed(() => {
     if (!showScoreCurve.value || allScoreBins.value.length === 0) return ''
-    const len = totalLenBp.value
-    const pts: string[] = []
-    for (const b of allScoreBins.value) {
-      const ang = ((0.5 * (b.start_bp + b.end_bp)) / len) * 360
-      const r = 128 + Math.max(0, Math.min(1, b.max_prob)) * 28
-      const p = polarPoint(0, 0, r, ang)
-      pts.push(`${p.x.toFixed(1)},${p.y.toFixed(1)}`)
-    }
-    return pts.length > 2 ? `M ${pts.join(' L ')} Z` : ''
+    return buildCircularWaveform({
+      samples: allScoreBins.value.map((b) => ({
+        bp: 0.5 * (b.start_bp + b.end_bp),
+        value: b.max_prob,
+      })),
+      totalLen: totalLenBp.value,
+      baseRadius: 128,
+      amplitude: 28,
+      minVal: 0,
+      maxVal: 1,
+      minSamples: 3,
+    })
   })
 
   const circularGcRingPath = computed(() => {
     if (!showGcTrack.value || allBaseBins.value.length === 0) return ''
-    const len = totalLenBp.value
     const meanGc = avgGcPct.value
-    const pts: string[] = []
-    for (const b of allBaseBins.value) {
-      const ang = ((0.5 * (b.start_bp + b.end_bp)) / len) * 360
-      const delta = Math.max(-22, Math.min(22, b.gc_pct - meanGc))
-      const r = 104 + (delta / 22) * 16
-      const p = polarPoint(0, 0, r, ang)
-      pts.push(`${p.x.toFixed(1)},${p.y.toFixed(1)}`)
-    }
-    return pts.length > 2 ? `M ${pts.join(' L ')} Z` : ''
+    return buildCircularWaveform({
+      samples: allBaseBins.value.map((b) => ({
+        bp: 0.5 * (b.start_bp + b.end_bp),
+        value: (b.gc_pct - meanGc) / 22,
+      })),
+      totalLen: totalLenBp.value,
+      baseRadius: 104,
+      amplitude: 16,
+      minVal: -1,
+      maxVal: 1,
+      minSamples: 3,
+    })
   })
 
   const circularSkewRingPath = computed(() => {
     if (!showGcSkew.value || allBaseBins.value.length === 0) return ''
-    const len = totalLenBp.value
-    const pts: string[] = []
-    for (const b of allBaseBins.value) {
-      const ang = ((0.5 * (b.start_bp + b.end_bp)) / len) * 360
-      const sk = Math.max(-0.5, Math.min(0.5, b.gc_skew))
-      const r = 78 + (sk / 0.5) * 12
-      const p = polarPoint(0, 0, r, ang)
-      pts.push(`${p.x.toFixed(1)},${p.y.toFixed(1)}`)
-    }
-    return pts.length > 2 ? `M ${pts.join(' L ')} Z` : ''
+    return buildCircularWaveform({
+      samples: allBaseBins.value.map((b) => ({
+        bp: 0.5 * (b.start_bp + b.end_bp),
+        value: b.gc_skew / 0.5,
+      })),
+      totalLen: totalLenBp.value,
+      baseRadius: 78,
+      amplitude: 12,
+      minVal: -1,
+      maxVal: 1,
+      minSamples: 3,
+    })
   })
 
   function onCanvasWheel(e: WheelEvent): void {
-    if (!e.ctrlKey && !e.metaKey) return
+    if (!shouldHandleWheelZoom(e)) return
     e.preventDefault()
     const factor = e.deltaY < 0 ? 1.28 : 1 / 1.28
     if (viewMode.value === 'circular') {
@@ -751,17 +752,11 @@ export function usePhageOverlayMap(props: PhageOverlayMapProps, emit: PhageOverl
 
   function exportSvgSnapshot(): void {
     if (!svgCanvasRef.value) return
-    const serializer = new XMLSerializer()
-    const raw = serializer.serializeToString(svgCanvasRef.value)
-    const blob = new Blob([`<?xml version="1.0" encoding="UTF-8"?>\n${raw}`], {
-      type: 'image/svg+xml;charset=utf-8',
-    })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `${props.overlayData?.contig_id || 'contig'}_phage_overlay_${viewMode.value}.svg`
-    a.click()
-    URL.revokeObjectURL(url)
+    exportSvgElement(
+      svgCanvasRef.value,
+      `${props.overlayData?.contig_id || 'contig'}_phage_overlay_${viewMode.value}`,
+      'svg'
+    )
   }
 
   const minimapIndicator = computed(() => {

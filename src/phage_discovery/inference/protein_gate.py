@@ -10,7 +10,7 @@
 """
 import logging
 import re
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 import subprocess
 import tempfile
 from dataclasses import asdict, dataclass, field

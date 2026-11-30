@@ -9,10 +9,10 @@ PHROGs Profile 遥远同源老师语义补全模块（离线训练监督增强�
 from __future__ import annotations
 
 import concurrent.futures
-import csv
 import logging
 import re
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.bio_runtime.phrog_catalog import CorePhrogCatalog, normalize_phrog_key
+from ...core.resource_guard import get_safe_cpu_budget
 import subprocess
 import tempfile
 import uuid
@@ -40,22 +40,12 @@ def load_phrog_annotations(annot_tsv: Path) -> Dict[str, Tuple[str, str]]:
     tsv_path = Path(annot_tsv).resolve()
     if not tsv_path.exists():
         raise FileNotFoundError(f"PHROGs 注释表不存在: {tsv_path}")
-    mapping: Dict[str, Tuple[str, str]] = {}
-    with open(tsv_path, "r", encoding="utf-8", errors="replace", newline="") as fh:
-        for row in csv.DictReader(fh, delimiter="\t"):
-            pid = str(row.get("phrog", "")).strip()
-            if not pid:
-                continue
-            key = pid if pid.startswith("phrog_") else f"phrog_{pid}"
-            cat = str(row.get("category", "")).strip()
-            annot = str(row.get("annot", "")).strip()
-            mapping[key] = (cat, annot)
-    return mapping
+    return CorePhrogCatalog(tsv_path).to_tuple_map()
 
 
 def classify_phrog_category(target_id: str, annots: Dict[str, Tuple[str, str]]) -> str:
     """将 PHROGs 命中映射为高特异度语义类别。"""
-    key = target_id if target_id.startswith("phrog_") else f"phrog_{target_id}"
+    key = normalize_phrog_key(target_id)
     cat, annot = annots.get(key, ("unknown function", ""))
     if annot and TRANSPOSASE_SQL_RE.search(annot):
         return "transposase"

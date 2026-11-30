@@ -12,15 +12,21 @@
 from __future__ import annotations
 
 import concurrent.futures
-import csv
-import gc
 import gzip
 import io
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.bio_runtime.phold_adapter import (
+    build_phold_proteins_compare_cmd,
+    build_phold_proteins_predict_cmd,
+    check_phold_db_ready,
+    parse_phold_predictions_tsv,
+    release_gpu_memory,
+)
+from ...core.resource_guard import get_safe_cpu_budget
 import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -708,7 +714,10 @@ def scan_proteins_with_pyhmmer(
 def check_phold_ready() -> bool:
     """检查离线 Phold 3D 折叠数据库与 WSL CLI 是否就绪。"""
     phold_db = ToolConfig.get_db_dir("phold_db")
-    if not (phold_db.is_dir() and (phold_db / "all_phold_structures").exists()):
+    db_ok = check_phold_db_ready(phold_db)[0] or (
+        phold_db.is_dir() and (phold_db / "all_phold_structures").exists()
+    )
+    if not db_ok:
         return False
     if not WSLManager.is_available():
         return False
@@ -727,16 +736,7 @@ def check_phold_ready() -> bool:
 
 
 def _cleanup_cuda_cache() -> None:
-    gc.collect()
-    try:
-        import importlib
-        torch = importlib.import_module("torch")
-        if hasattr(torch, "cuda") and torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            if hasattr(torch.cuda, "ipc_collect"):
-                torch.cuda.ipc_collect()
-    except Exception as exc:
-        logger.debug("清理 CUDA 显存缓存失败或未安装 torch: %s", exc)
+    release_gpu_memory()
 
 
 def enhance_with_phold_3d(
@@ -798,11 +798,26 @@ def enhance_with_phold_3d(
         wsl_cmp = WSLManager.to_wsl_path(str(cmp_dir))
         distro = WSLManager.get_best_distro()
 
-        omit_flag = " --omit_probs" if omit_probs else ""
+        pred_cmd = build_phold_proteins_predict_cmd(
+            wsl_faa,
+            wsl_pred,
+            wsl_db,
+            threads=max(1, workers),
+            batch_size=max(1, batch_size),
+            omit_probs=omit_probs,
+            force=True,
+        )
+        cmp_cmd = build_phold_proteins_compare_cmd(
+            wsl_faa,
+            wsl_pred,
+            wsl_cmp,
+            wsl_db,
+            threads=max(1, workers),
+            force=True,
+        )
         cmd_str = (
             "export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 && "
-            f"phold proteins-predict -i '{wsl_faa}' -o '{wsl_pred}' -d '{wsl_db}' -t {max(1, workers)} --batch_size {max(1, batch_size)}{omit_flag} -f && "
-            f"phold proteins-compare -i '{wsl_faa}' --predictions_dir '{wsl_pred}' -o '{wsl_cmp}' -d '{wsl_db}' -t {max(1, workers)} -f"
+            f"{shlex.join(pred_cmd)} && {shlex.join(cmp_cmd)}"
         )
         res = subprocess.run(
             ["wsl", "-d", distro, "-u", "root", "bash", "-lc", cmd_str],
@@ -823,29 +838,17 @@ def enhance_with_phold_3d(
                 return 0
             pred_tsv = found[0]
 
+        parsed_preds = parse_phold_predictions_tsv(pred_tsv)
         phold_hits: Dict[str, Tuple[str, str, str, float, float]] = {}
-        with pred_tsv.open("r", encoding="utf-8", errors="ignore") as fh:
-            reader = csv.DictReader(fh, delimiter="\t")
-            for row in reader:
-                cds_id = (row.get("cds_id") or "").strip()
-                prod = (row.get("product") or "").strip()
-                func = (row.get("function") or "").strip()
-                ph_raw = (row.get("phrog") or "").strip()
-                if not cds_id or not prod or _UNANNOTATED_RE.match(prod):
-                    continue
-                if ph_raw and ph_raw != "No_PHROG" and not ph_raw.startswith("phrog_"):
-                    ph_raw = f"phrog_{ph_raw}"
-                elif ph_raw == "No_PHROG":
-                    ph_raw = ""
-                try:
-                    sc = float(row.get("bitscore") or 0.0)
-                except ValueError:
-                    sc = 0.0
-                try:
-                    ev = float(row.get("evalue") or 1.0)
-                except ValueError:
-                    ev = 1.0
-                phold_hits[cds_id] = (ph_raw, func, prod, sc, ev)
+        for cds_id, entry in parsed_preds.items():
+            prod = str(entry.get("product") or "").strip()
+            if not prod or _UNANNOTATED_RE.match(prod):
+                continue
+            ph_id = str(entry.get("phrog_id") or "").strip()
+            func = str(entry.get("function") or "").strip()
+            sc = float(entry.get("bitscore") or 0.0)
+            ev = float(entry.get("evalue") or 1.0)
+            phold_hits[cds_id] = (ph_id, func, prod, sc, ev)
 
         for qid, cid, p in candidates:
             hit = phold_hits.get(qid)

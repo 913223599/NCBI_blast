@@ -6,6 +6,35 @@ clustering_tree.py - 论文级生信层次聚类算法 (Hierarchical Clustering 
 """
 from typing import Dict, List, Any, Tuple, Optional, Union
 
+from ...core.bio_runtime.upgma import upgma_cluster_from_similarity
+
+
+def _tree_dict_to_legacy_node(node: Dict[str, Any]) -> Dict[str, Any]:
+    """将 core.bio_runtime.upgma 的 tree_dict 节点转换为前端 PhylogenyTreeSvg 期望的二叉树结构。"""
+    children = node.get("children") or []
+    if not children:
+        leaf_id = str(node.get("name", ""))
+        return {
+            "id": leaf_id,
+            "leaves": [leaf_id],
+            "height": 0.0,
+            "left": None,
+            "right": None,
+        }
+
+    left_node = _tree_dict_to_legacy_node(children[0])
+    right_node = _tree_dict_to_legacy_node(children[1]) if len(children) > 1 else None
+    height = round(float(node.get("height", 0.0)), 2)
+    leaves = list(left_node["leaves"]) + (list(right_node["leaves"]) if right_node else [])
+    return {
+        "id": str(node.get("name", "")),
+        "leaves": leaves,
+        "height": height,
+        "left": left_node,
+        "right": right_node,
+        "distance": round(height * 2.0, 2),
+    }
+
 
 def upgma_hierarchical_clustering(
     matrix: Union[Dict[str, Dict[str, float]], Dict[str, Dict[str, Optional[float]]]],
@@ -24,107 +53,26 @@ def upgma_hierarchical_clustering(
     if n <= 1:
         return sample_ids, {"nodes": [], "ordered_ids": sample_ids}
 
-    # 1. 初始化距离矩阵 (Distance = 100.0 - Identity; 若为 None/无同源则赋予最大距离 100.0)
-    dist_matrix: Dict[str, Dict[str, float]] = {}
-    for s1 in sample_ids:
-        dist_matrix[s1] = {}
-        for s2 in sample_ids:
-            if s1 == s2:
-                dist = 0.0
-            else:
-                raw_val = matrix.get(s1, {}).get(s2)
-                ident = raw_val if raw_val is not None else 0.0
-                dist = max(0.0, 100.0 - ident)
-            dist_matrix[s1][s2] = dist
+    ordered_ids, core_res = upgma_cluster_from_similarity(matrix, sample_ids)
+    core_root = core_res.get("tree_dict") or core_res.get("root")
+    legacy_root = _tree_dict_to_legacy_node(core_root) if isinstance(core_root, dict) else None
 
-    # 2. 初始化聚类簇 (显式注解 Dict[str, Dict[str, Any]]，允许包含嵌套分支节点)
-    clusters: Dict[str, Dict[str, Any]] = {
-        sid: {
-            "id": sid,
-            "leaves": [sid],
-            "height": 0.0,
-            "left": None,
-            "right": None
+    merge_steps = [
+        {
+            "step": int(st.get("step", idx + 1)),
+            "cluster_a": st.get("cluster_a"),
+            "cluster_b": st.get("cluster_b"),
+            "distance": round(float(st.get("distance", 0.0)), 2),
+            "height": round(float(st.get("height", 0.0)), 2),
+            "size": int(st.get("size", st.get("count", 0))),
         }
-        for sid in sample_ids
-    }
-
-    merge_steps = []
-    cluster_ids = list(sample_ids)
-    node_counter = n
-
-    while len(cluster_ids) > 1:
-        min_dist = float('inf')
-        best_pair = (None, None)
-
-        for i in range(len(cluster_ids)):
-            c1_id = cluster_ids[i]
-            leaves1 = clusters[c1_id]["leaves"]
-            for j in range(i + 1, len(cluster_ids)):
-                c2_id = cluster_ids[j]
-                leaves2 = clusters[c2_id]["leaves"]
-
-                # 计算平均距离 (Average linkage)
-                total_d = sum(dist_matrix[l1][l2] for l1 in leaves1 for l2 in leaves2)
-                avg_d = total_d / (len(leaves1) * len(leaves2))
-
-                if avg_d < min_dist:
-                    min_dist = avg_d
-                    best_pair = (c1_id, c2_id)
-
-        c1_id, c2_id = best_pair
-        if c1_id is None or c2_id is None:
-            break
-
-        c1 = clusters[c1_id]
-        c2 = clusters[c2_id]
-        new_height = min_dist / 2.0
-
-        new_cluster_id = f"NODE_{node_counter}"
-        node_counter += 1
-
-        new_cluster = {
-            "id": new_cluster_id,
-            "leaves": c1["leaves"] + c2["leaves"],
-            "height": round(new_height, 2),
-            "left": c1,
-            "right": c2,
-            "distance": round(min_dist, 2)
-        }
-
-        merge_steps.append({
-            "step": len(merge_steps) + 1,
-            "cluster_a": c1_id,
-            "cluster_b": c2_id,
-            "distance": round(min_dist, 2),
-            "height": round(new_height, 2),
-            "size": len(new_cluster["leaves"])
-        })
-
-        clusters[new_cluster_id] = new_cluster
-        cluster_ids.remove(c1_id)
-        cluster_ids.remove(c2_id)
-        cluster_ids.append(new_cluster_id)
-
-    # 3. 递归遍历树以获得最佳叶子排序 (In-order traversal)
-    root = clusters[cluster_ids[0]]
-    ordered_ids = []
-
-    def traverse(node):
-        if node["left"] is None and node["right"] is None:
-            ordered_ids.append(node["id"])
-            return
-        if node["left"]:
-            traverse(node["left"])
-        if node["right"]:
-            traverse(node["right"])
-
-    traverse(root)
+        for idx, st in enumerate(core_res.get("merge_steps") or [])
+    ]
 
     return ordered_ids, {
-        "root": root,
+        "root": legacy_root,
         "merge_steps": merge_steps,
-        "ordered_ids": ordered_ids
+        "ordered_ids": ordered_ids,
     }
 
 

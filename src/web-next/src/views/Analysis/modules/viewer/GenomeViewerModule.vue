@@ -171,7 +171,7 @@
         </div>
 
         <div v-else class="svg-container" 
-          @wheel.prevent="handleZoom" 
+          @wheel="handleZoom" 
           @mousedown="startPan" 
           @mousemove="doPan" 
           @mouseup="endPan"
@@ -256,7 +256,7 @@
                   <path
                     v-for="(pf, pi) in prophageOverlayFeatures"
                     :key="'poverlay_' + pi"
-                    :d="getCircularPath({ ...pf, strand: '+' }, sequenceLength, { innerR: 175, outerR: 254 })"
+                    :d="buildCircularArcPath({ startBp: pf.start, endBp: pf.end, totalLen: sequenceLength, innerR: 175, outerR: 254, withArrow: false })"
                     fill="#0ea5e9"
                     :fill-opacity="selectedFeature === pf ? 0.28 : 0.16"
                     stroke="#0284c7"
@@ -275,7 +275,7 @@
                   <path 
                     v-for="(f, i) in baseTrackFeatures" 
                     :key="'feat_'+i"
-                    :d="getCircularPath(f, sequenceLength, f.strand === '+' ? { innerR: 215, outerR: 245 } : { innerR: 180, outerR: 210 })"
+                    :d="buildCircularArcPath({ startBp: f.start, endBp: f.end, totalLen: sequenceLength, innerR: f.strand === '+' ? 215 : 180, outerR: f.strand === '+' ? 245 : 210, strand: f.strand, withArrow: true })"
                     :fill="getFeatureColor(f.type, f.category, f.product)"
                     :class="['feature-glyph', { 
                       'is-selected': selectedFeature === f, 
@@ -292,7 +292,7 @@
                 <!-- 6. 选中基因高亮发光描边 -->
                 <path 
                   v-if="selectedFeature && selectedFeature.type !== 'prophage_region'"
-                  :d="getCircularPath(selectedFeature, sequenceLength, selectedFeature.strand === '+' ? { innerR: 215, outerR: 245 } : { innerR: 180, outerR: 210 })"
+                  :d="buildCircularArcPath({ startBp: selectedFeature.start, endBp: selectedFeature.end, totalLen: sequenceLength, innerR: selectedFeature.strand === '+' ? 215 : 180, outerR: selectedFeature.strand === '+' ? 245 : 210, strand: selectedFeature.strand, withArrow: true })"
                   fill="none" 
                   stroke="#ffffff" 
                   stroke-width="2.5"
@@ -373,7 +373,7 @@
                   <path 
                     v-for="(f, i) in baseTrackFeatures" 
                     :key="'lfeat_' + i"
-                    :d="getLinearPath(f, sequenceLength, computedLinearWidth, { linearY: f.strand === '+' ? -28 : 8, rowHeight: 20 })" 
+                    :d="buildLinearArrowPath({ x1: (f.start / sequenceLength) * computedLinearWidth, x2: (f.end / sequenceLength) * computedLinearWidth, yTop: f.strand === '+' ? -28 : 8, yBot: f.strand === '+' ? -8 : 28, strand: f.strand, minWidthForArrow: 3, maxArrowWidth: 8, arrowRatio: 0.35 })" 
                     :fill="getFeatureColor(f.type, f.category, f.product)"
                     :class="['feature-glyph', { 
                       'is-selected': selectedFeature === f, 
@@ -390,7 +390,7 @@
                 <!-- 线性选中高亮 -->
                 <path 
                   v-if="selectedFeature && selectedFeature.type !== 'prophage_region'"
-                  :d="getLinearPath(selectedFeature, sequenceLength, computedLinearWidth, { linearY: selectedFeature.strand === '+' ? -28 : 8, rowHeight: 20 })" 
+                  :d="buildLinearArrowPath({ x1: (selectedFeature.start / sequenceLength) * computedLinearWidth, x2: (selectedFeature.end / sequenceLength) * computedLinearWidth, yTop: selectedFeature.strand === '+' ? -28 : 8, yBot: selectedFeature.strand === '+' ? -8 : 28, strand: selectedFeature.strand, minWidthForArrow: 3, maxArrowWidth: 8, arrowRatio: 0.35 })" 
                   fill="none" 
                   stroke="#0f172a" 
                   stroke-width="2.5" 
@@ -531,13 +531,13 @@
 
 <script setup lang="ts">
 import {
-  getCircularPath,
-  getLinearPath,
-  getEnzymeCircularLabel,
-  getFeatureColor,
-  formatLength,
   FUNCTIONAL_CATEGORIES,
-} from './utils/render'
+  buildCircularArcPath,
+  buildLinearArrowPath,
+  formatLength,
+  getFeatureColor,
+} from '../../../../utils/genomeTrackKernel'
+import { getEnzymeCircularLabel } from './utils/render'
 import { useGenomeViewer } from './useGenomeViewer'
 
 const props = defineProps<{

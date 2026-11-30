@@ -4,7 +4,6 @@ Phold AI 蛋白质三维结构感知与折叠增强引擎 (PholdEngine)
 结合 ESMFold 深度学习空间折叠与 Foldseek 结构域比对，专司破解未知与假定蛋白 (hypothetical protein)
 """
 import asyncio
-import gc
 import json
 import logging
 import shlex
@@ -17,7 +16,8 @@ from Bio import SeqIO
 from .base import BaseAnnotationEngine
 from ..fuser import AnnotationFuser
 from ..types import AnnotationRunRequest, FeatureItem
-from ....core.bio_db_markers import PHOLD_DB_MARKERS, find_missing_markers
+from ....core.bio_db_markers import PHOLD_DB_MARKERS
+from ....core.bio_runtime.phold_adapter import check_phold_db_ready, release_gpu_memory
 
 logger = logging.getLogger("analysis.annotation.engines.phold")
 
@@ -164,8 +164,8 @@ class PholdEngine(BaseAnnotationEngine):
             logger.warning(self.unavailable_reason)
             return False
 
-        missing = find_missing_markers(db_dir, PHOLD_DB_MARKERS)
-        if missing:
+        db_ready, missing = check_phold_db_ready(db_dir)
+        if not db_ready:
             self.unavailable_reason = (
                 f"Phold 数据库不完整（{db_dir} 缺少 {', '.join(missing[:4])} 等 {len(missing)} 项）"
             )
@@ -187,15 +187,7 @@ class PholdEngine(BaseAnnotationEngine):
 
     def _cleanup_gpu_memory(self):
         """显存红线保护与垃圾回收"""
-        try:
-            import importlib
-            torch = importlib.import_module("torch")
-            if hasattr(torch, "cuda") and torch.cuda.is_available():
-                torch.cuda.empty_cache()
-                torch.cuda.ipc_collect()
-        except Exception as _exc:
-            logger.debug("PholdEngine 回收 GPU 显存缓存失败（已忽略）: %s", _exc)
-        gc.collect()
+        release_gpu_memory()
 
     async def run(
         self,

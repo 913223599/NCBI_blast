@@ -14,7 +14,7 @@ import concurrent.futures
 import gc
 import json
 import logging
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 import tempfile
 import time
 from datetime import datetime

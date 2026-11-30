@@ -11,12 +11,19 @@ ani_calculator.py - 国际标准全基因组平均核苷酸一致性 (OrthoANI) 
 """
 
 import os
-import glob
 import shutil
 import tempfile
 import subprocess
 import logging
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.bio_runtime.ictv_thresholds import (
+    ICTV_GENUS_ANI_THRESHOLD,
+    ICTV_SPECIES_ANI_THRESHOLD,
+    ORTHO_AAI_GENUS_AF,
+    ORTHO_AAI_GENUS_THRESHOLD,
+    ORTHO_AAI_SPECIES_AF,
+    classify_ortho_pair,
+)
+from ...core.resource_guard import get_safe_cpu_budget
 import concurrent.futures
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Any
@@ -47,7 +54,7 @@ class OrthoANICalculator:
     def __init__(
         self,
         slice_len: int = 1020,
-        min_identity: float = 70.0,
+        min_identity: float = ICTV_GENUS_ANI_THRESHOLD,
         min_coverage: float = 0.5,
         min_rbh_count: int = 3,
         min_af_threshold: float = 5.0
@@ -96,38 +103,39 @@ class OrthoANICalculator:
     def _resolve_blastn_binary() -> Optional[str]:
         """
         多层级智能定位 NCBI BLASTN 可执行文件:
-        1. 系统环境变量 PATH
-        2. 项目内置打包发布目录 (dist/NCBI_BLAST_GUI/_internal/bin) 与 vendor 目录
-        3. 常见操作系统独立安装目录 (C/D/E 盘 Program Files/NCBI/blast-*)
+        1. 优先委托 ToolConfig.resolve_bio_tool("blastn")
+        2. 系统环境变量 PATH (shutil.which)
+        3. 项目内置打包发布目录 (dist/NCBI_BLAST_GUI/_internal/bin) 与 vendor 目录
         """
         candidates: List[str] = []
 
-        # 1. 优先检查系统 PATH
+        # 1. 优先委托 ToolConfig.resolve_bio_tool("blastn")
+        try:
+            from ...workbench.models.tool_config import ToolConfig
+
+            resolved_tool = ToolConfig.resolve_bio_tool("blastn")
+            if resolved_tool is not None:
+                candidates.append(str(resolved_tool))
+        except Exception as exc:
+            logger.debug("ToolConfig.resolve_bio_tool('blastn') skipped: %s", exc)
+
+        # 2. 检查系统 PATH
         p_path = shutil.which("blastn")
         if p_path:
             candidates.append(p_path)
 
-        # 2. 检查项目工程内置打包目录与工具箱
-        root = Path(__file__).resolve().parent.parent.parent.parent
+        # 3. 检查项目工程内置打包目录与工具箱
+        root = Path(__file__).resolve().parents[3]
+        exe_name = "blastn.exe" if os.name == "nt" else "blastn"
         internal_candidates = [
-            root / "dist" / "NCBI_BLAST_GUI" / "_internal" / "bin" / "blastn.exe",
-            root / "tools" / "ncbi_dist" / "bin" / "blastn.exe",
-            root / "vendor" / "blast" / "bin" / "blastn.exe",
-            root / "src" / "workbench" / "bin" / "blastn.exe",
+            root / "dist" / "NCBI_BLAST_GUI" / "_internal" / "bin" / exe_name,
+            root / "tools" / "ncbi_dist" / "bin" / exe_name,
+            root / "vendor" / "blast" / "bin" / exe_name,
+            root / "src" / "workbench" / "bin" / exe_name,
         ]
         for candidate in internal_candidates:
             if candidate.exists() and os.access(str(candidate), os.R_OK):
                 candidates.append(str(candidate))
-
-        # 3. 扫描 Windows 常见独立安装目录
-        search_patterns = [
-            r"C:\Program Files\NCBI\blast-*\bin\blastn.exe",
-            r"D:\Program Files\NCBI\blast-*\bin\blastn.exe",
-            r"E:\Program Files\NCBI\blast-*\bin\blastn.exe",
-            r"C:\Program Files (x86)\NCBI\blast-*\bin\blastn.exe",
-        ]
-        for pat in search_patterns:
-            candidates.extend(glob.glob(pat))
 
         seen = set()
         for cand in candidates:
@@ -546,12 +554,7 @@ class OrthoANICalculator:
         ani = round(min(100.0, max(0.0, ani)), 2)
 
         # 4. ICTV 噬菌体分类等级推断
-        if ani >= 95.0 and af >= 85.0:
-            call = "同种噬菌体株系 (Same Species)"
-        elif ani >= 70.0 and af >= 20.0:
-            call = "同属噬菌体株系 (Same Genus)"
-        else:
-            call = "远缘 / 异属噬菌体 (Distinct Genus)"
+        call = classify_ortho_pair(ani, af)
 
         return {
             "s1": s1,
@@ -656,8 +659,13 @@ class OrthoANICalculator:
 
         # 严格以命中正交对数为分母
         mean_aai = round(sum(bbh_identities) / bbh_count, 2)
-        call = "同种噬菌体株系 (Same Species)" if mean_aai >= 95.0 and af_prot >= 80.0 else (
-            "同属噬菌体株系 (Same Genus)" if mean_aai >= 65.0 and af_prot >= 25.0 else "远缘 / 异属噬菌体 (Distinct Genus)"
+        call = classify_ortho_pair(
+            mean_aai,
+            af_prot,
+            species_threshold=ICTV_SPECIES_ANI_THRESHOLD,
+            genus_threshold=ORTHO_AAI_GENUS_THRESHOLD,
+            species_af=ORTHO_AAI_SPECIES_AF,
+            genus_af=ORTHO_AAI_GENUS_AF,
         )
 
         return {

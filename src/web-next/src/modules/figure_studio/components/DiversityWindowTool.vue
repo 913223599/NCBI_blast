@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import SearchableSampleSelect, { type SampleOption } from '../../../components/common/SearchableSampleSelect.vue'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
 import { studioApi } from '../api/studioApi'
@@ -25,6 +26,16 @@ const hasValidInput = computed(
   () =>
     (Boolean(refTaskId.value) && (compareIds.value.length > 0 || Boolean(fastaContent.value.trim()))) ||
     Boolean(fastaContent.value.trim())
+)
+
+const annoSelectOptions = computed<SampleOption[]>(() =>
+  annoTasks.value.map((task) => ({
+    id: task.task_id,
+    name: task.task_name,
+    type: task.sample_type || 'ANNOTATION',
+    cdsCount: task.feature_count,
+    createdAt: task.created_at,
+  }))
 )
 
 async function loadSources(): Promise<void> {
@@ -90,12 +101,15 @@ onMounted(() => {
 
       <div class="field">
         <label>{{ t('studio.diversity.ref_label') }}</label>
-        <select v-model="refTaskId" class="neo-select">
-          <option value="">-- 请选择参考基因组（或下方输入 FASTA） --</option>
-          <option v-for="task in annoTasks" :key="task.task_id" :value="task.task_id">
-            {{ task.task_name }} ({{ task.feature_count }} CDS)
-          </option>
-        </select>
+        <SearchableSampleSelect
+          v-model="refTaskId"
+          :options="annoSelectOptions"
+          placeholder="-- 请选择参考基因组（或下方输入 FASTA） --"
+          :show-import-option="false"
+          search-placeholder="搜索注释参考任务..."
+          empty-text="未找到匹配的注释参考任务"
+          count-unit="个参考任务"
+        />
         <div v-if="!annoTasks.length && !fastaContent.trim()" class="empty-mini">
           暂无注释参考任务，请在下方粘贴多序列比对 FASTA 或点击右上角“{{ t('studio.common.load_demo') }}”。
         </div>

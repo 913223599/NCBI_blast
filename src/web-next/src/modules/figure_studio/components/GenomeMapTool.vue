@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import SearchableSampleSelect, { type SampleOption } from '../../../components/common/SearchableSampleSelect.vue'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
 import { studioApi } from '../api/studioApi'
@@ -23,6 +24,16 @@ const loading = ref<boolean>(false)
 const renderResult = ref<StudioRenderResponse | null>(null)
 
 const hasValidInput = computed(() => Boolean(selectedTaskId.value || gbkContent.value.trim()))
+
+const annoSelectOptions = computed<SampleOption[]>(() =>
+  annoTasks.value.map((task) => ({
+    id: task.task_id,
+    name: task.task_name,
+    type: task.sample_type || 'ANNOTATION',
+    cdsCount: task.feature_count,
+    createdAt: task.created_at,
+  }))
+)
 
 async function loadSources(): Promise<void> {
   try {
@@ -95,12 +106,15 @@ onMounted(() => {
 
       <div class="field">
         <label>{{ t('studio.genome.source_label') }}</label>
-        <select v-model="selectedTaskId" class="neo-select">
-          <option value="">-- 请选择基因组注释任务（或上传 GBK 文件） --</option>
-          <option v-for="task in annoTasks" :key="task.task_id" :value="task.task_id">
-            {{ task.task_name }} ({{ task.feature_count }} CDS)
-          </option>
-        </select>
+        <SearchableSampleSelect
+          v-model="selectedTaskId"
+          :options="annoSelectOptions"
+          placeholder="-- 请选择基因组注释任务（或上传 GBK 文件） --"
+          :show-import-option="false"
+          search-placeholder="搜索注释任务名称 / ID..."
+          empty-text="未找到匹配的注释任务"
+          count-unit="个注释任务"
+        />
         <div v-if="!annoTasks.length && !gbkContent.trim()" class="empty-mini">
           暂无注释任务数据，请上传局部 GenBank 文件或点击右上角“{{ t('studio.common.load_demo') }}”。
         </div>

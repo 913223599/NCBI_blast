@@ -12,7 +12,7 @@ import concurrent.futures
 import csv
 import json
 import logging
-from ...utils.resource_guard import get_safe_cpu_budget
+from ...core.resource_guard import get_safe_cpu_budget
 import time
 from collections import defaultdict
 from datetime import datetime

@@ -5,7 +5,15 @@
 import { computed, ref, watch } from 'vue'
 import { parseGenBank, parseFasta, type GenomeFeature } from './utils/parser'
 import { calculateGC, calculateEnzymes } from './utils/calculations'
-import { formatTickLabel, polarToCartesian } from './utils/render'
+import {
+  bpToAngle,
+  calculateNiceTickStep,
+  createLinearScale,
+  exportSvgElement,
+  formatTickLabel,
+  polarToCartesian,
+  shouldHandleWheelZoom,
+} from '../../../../utils/genomeTrackKernel'
 import { extractFeatureSequence, translateDNA } from './utils/sequence'
 import { createLogger } from '../../../../utils/logger'
 const logger = createLogger('useGenomeViewer')
@@ -13,14 +21,6 @@ const logger = createLogger('useGenomeViewer')
 export interface GenomeViewerProps {
   initialGbk?: string
   initialName?: string
-}
-
-function calculateTickStep(len: number): number {
-  if (len < 5000) return 200
-  if (len < 20000) return 1000
-  if (len < 100000) return 5000
-  if (len < 500000) return 20000
-  return 50000
 }
 
 export function useGenomeViewer(props: GenomeViewerProps) {
@@ -61,7 +61,7 @@ export function useGenomeViewer(props: GenomeViewerProps) {
 
   const tooltipX = ref(0)
   const tooltipY = ref(0)
-  const svgRef = ref<SVGElement | null>(null)
+  const svgRef = ref<SVGSVGElement | null>(null)
 
   const computedLinearWidth = computed(() => Math.max(1200, sequenceLength.value * 0.08))
 
@@ -157,10 +157,10 @@ export function useGenomeViewer(props: GenomeViewerProps) {
   const circularTicks = computed(() => {
     if (!sequenceLength.value) return []
     const len = sequenceLength.value
-    const step = calculateTickStep(len)
+    const step = calculateNiceTickStep(len, 8)
     const ticks = []
     for (let pos = 0; pos < len; pos += step) {
-      const angle = (pos / len) * 360
+      const angle = bpToAngle(pos, len)
       const isMajor = pos % (step * 5) === 0 || pos === 0
       const p1 = polarToCartesian(0, 0, outerRadius + 8, angle)
       const p2 = polarToCartesian(0, 0, outerRadius + (isMajor ? 18 : 13), angle)
@@ -172,15 +172,15 @@ export function useGenomeViewer(props: GenomeViewerProps) {
   const majorCircularTicks = computed(() => {
     if (!sequenceLength.value) return []
     const len = sequenceLength.value
-    const step = calculateTickStep(len) * 5
+    const step = calculateNiceTickStep(len, 8) * 5
     const ticks = []
     for (let pos = 0; pos < len; pos += step) {
-      const angle = (pos / len) * 360
+      const angle = bpToAngle(pos, len)
       const p = polarToCartesian(0, 0, outerRadius + 32, angle)
       ticks.push({
         tx: p.x,
         ty: p.y,
-        label: formatTickLabel(pos),
+        label: formatTickLabel(pos, len),
         anchor: angle > 10 && angle < 170 ? 'start' : angle > 190 && angle < 350 ? 'end' : 'middle',
       })
     }
@@ -190,11 +190,11 @@ export function useGenomeViewer(props: GenomeViewerProps) {
   const linearTicks = computed(() => {
     if (!sequenceLength.value) return []
     const len = sequenceLength.value
-    const step = calculateTickStep(len)
-    const width = computedLinearWidth.value
+    const step = calculateNiceTickStep(len, 8)
+    const scale = createLinearScale(0, len, 0, computedLinearWidth.value)
     const ticks = []
     for (let pos = 0; pos <= len; pos += step) {
-      ticks.push({ x: (pos / len) * width, major: pos % (step * 5) === 0 || pos === 0, pos })
+      ticks.push({ x: scale.toX(pos), major: pos % (step * 5) === 0 || pos === 0, pos })
     }
     return ticks
   })
@@ -202,11 +202,11 @@ export function useGenomeViewer(props: GenomeViewerProps) {
   const majorLinearTicks = computed(() => {
     if (!sequenceLength.value) return []
     const len = sequenceLength.value
-    const step = calculateTickStep(len) * 5
-    const width = computedLinearWidth.value
+    const step = calculateNiceTickStep(len, 8) * 5
+    const scale = createLinearScale(0, len, 0, computedLinearWidth.value)
     const ticks = []
     for (let pos = 0; pos <= len; pos += step) {
-      ticks.push({ x: (pos / len) * width, label: formatTickLabel(pos) })
+      ticks.push({ x: scale.toX(pos), label: formatTickLabel(pos, len) })
     }
     return ticks
   })
@@ -234,6 +234,8 @@ export function useGenomeViewer(props: GenomeViewerProps) {
   }
 
   function handleZoom(e: WheelEvent) {
+    if (!shouldHandleWheelZoom(e)) return
+    e.preventDefault()
     const delta = e.deltaY > 0 ? -0.1 : 0.1
     zoomScale.value = Number(Math.min(Math.max(0.4, zoomScale.value + delta), 4.5).toFixed(2))
   }
@@ -345,49 +347,11 @@ export function useGenomeViewer(props: GenomeViewerProps) {
 
   function exportImage(format: 'png' | 'svg') {
     if (!svgRef.value) return
-    const svgEl = svgRef.value
-    const serializer = new XMLSerializer()
-    const svgString = serializer.serializeToString(svgEl)
-
-    if (format === 'svg') {
-      const svgHeader = '<?xml version="1.0" standalone="no"?>\r\n'
-      const blob = new Blob([svgHeader + svgString], { type: 'image/svg+xml;charset=utf-8' })
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = `${fileName.value || 'genome_map'}.svg`
-      link.click()
-      URL.revokeObjectURL(url)
-      showToast('SVG 矢量图已成功导出')
-    } else {
-      const canvas = document.createElement('canvas')
-      const bbox = svgEl.getBoundingClientRect()
-      const scale = 2
-      canvas.width = (bbox.width || 1200) * scale
-      canvas.height = (bbox.height || 900) * scale
-      const ctx = canvas.getContext('2d')
-      if (!ctx) return
-
-      ctx.scale(scale, scale)
-      ctx.fillStyle = '#ffffff'
-      ctx.fillRect(0, 0, canvas.width, canvas.height)
-
-      const img = new Image()
-      const svgBlob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' })
-      const url = URL.createObjectURL(svgBlob)
-
-      img.onload = () => {
-        ctx.drawImage(img, 0, 0, bbox.width, bbox.height)
-        URL.revokeObjectURL(url)
-        const pngUrl = canvas.toDataURL('image/png')
-        const link = document.createElement('a')
-        link.href = pngUrl
-        link.download = `${fileName.value || 'genome_map'}.png`
-        link.click()
-        showToast('PNG 高清图片已成功导出')
-      }
-      img.src = url
-    }
+    exportSvgElement(svgRef.value, fileName.value || 'genome_map', format, {
+      onExported: () => {
+        showToast(format === 'svg' ? 'SVG 矢量图已成功导出' : 'PNG 高清图片已成功导出')
+      },
+    })
   }
 
   watch(
