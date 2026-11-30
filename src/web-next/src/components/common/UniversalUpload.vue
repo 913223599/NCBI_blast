@@ -3,9 +3,10 @@
  * UniversalUpload - 通用文件上传/拖拽组件
  * 核心逻辑：屏蔽 Electron 和 Web 环境差异，统一输出后端可访问的文件路径
  */
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { getBridge } from '../../bridge'
 import { useAppStore } from '../../stores/app'
+import AppIcon, { isAppIconName, type AppIconName } from './AppIcon.vue'
 
 interface Props {
   accept?: string // 例如 ".fasta,.fas"
@@ -21,6 +22,16 @@ const props = withDefaults(defineProps<Props>(), {
   label: '点击或拖拽文件至此处',
   icon: '',
   type: 'all'
+})
+
+const resolvedIconName = computed<AppIconName | null>(() => {
+  const custom = (props.icon || '').trim()
+  if (custom) {
+    return isAppIconName(custom) ? custom : null
+  }
+  if (props.type === 'fasta') return 'dna'
+  if (props.type === 'tree') return 'tree'
+  return 'upload'
 })
 
 const emit = defineEmits<{
@@ -131,7 +142,10 @@ function handleDrop(e: DragEvent) {
     />
     
     <div class="upload-inner">
-      <span class="upload-icon">{{ icon }}</span>
+      <span class="upload-icon">
+        <AppIcon v-if="resolvedIconName" :name="resolvedIconName" :size="30" />
+        <template v-else>{{ icon }}</template>
+      </span>
       <span class="upload-text">{{ label }}</span>
       <slot name="extra"></slot>
     </div>

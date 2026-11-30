@@ -1,7 +1,7 @@
 <template>
   <div class="drag-overlay" v-if="visible">
     <div class="drag-content">
-      <div class="drag-icon"></div>
+      <div class="drag-icon"><AppIcon name="upload" :size="44" /></div>
       <h3>{{ title }}</h3>
       <p>{{ description }}</p>
     </div>
@@ -9,6 +9,8 @@
 </template>
 
 <script setup lang="ts">
+import AppIcon from '../common/AppIcon.vue'
+
 defineProps<{
   visible: boolean
   title?: string
@@ -41,12 +43,11 @@ defineProps<{
 }
 
 .drag-icon {
-  font-size: 4rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #2563eb;
   margin-bottom: 16px;
-}
-
-.drag-icon::before {
-  content: '';
 }
 
 .drag-content h3 {

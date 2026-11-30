@@ -3,14 +3,14 @@
     <div class="sidebar-header">
       <h3 class="sidebar-title">保藏管理</h3>
       <button type="button" class="btn-add-freezer" @click="emit('addFreezer')">
-        <span class="icon">+</span>
+        <span class="icon"><AppIcon name="plus" :size="15" /></span>
         <span>添加冰箱</span>
       </button>
     </div>
 
     <div class="freezer-list">
       <div v-if="strain.freezers.length === 0" class="empty-state">
-        <div class="empty-icon"></div>
+        <div class="empty-icon"><AppIcon name="freezer" :size="40" /></div>
         <p>暂无冰箱</p>
         <p class="empty-hint">点击"添加冰箱"开始管理</p>
       </div>
@@ -25,7 +25,7 @@
         @click="selectFreezer(freezer.id)"
         @keydown.enter.space.prevent="selectFreezer(freezer.id)"
       >
-        <div class="freezer-icon"></div>
+        <div class="freezer-icon"><AppIcon name="freezer" :size="22" /></div>
         <div class="freezer-info">
           <div class="freezer-name">{{ freezer.name }}</div>
           <div class="freezer-meta">
@@ -46,6 +46,7 @@
 </template>
 
 <script setup lang="ts">
+import AppIcon from '../common/AppIcon.vue'
 import { useStrainStore } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
 import { useConfirmDialog } from '../../composables/useConfirmDialog'
@@ -123,8 +124,10 @@ async function deleteFreezer(id: string) {
 }
 
 .icon {
-  font-size: 1.2rem;
-  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
 .freezer-list {
@@ -140,7 +143,9 @@ async function deleteFreezer(id: string) {
 }
 
 .empty-icon {
-  font-size: 3rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   margin-bottom: 12px;
   opacity: 0.5;
 }
@@ -181,8 +186,12 @@ async function deleteFreezer(id: string) {
 }
 
 .freezer-icon {
-  font-size: 2rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
+  color: #2563eb;
+  margin-top: 2px;
 }
 
 .freezer-info {

@@ -7,6 +7,7 @@
         :class="{ active: activePanel === 'import' && isSidebarOpen }"
         @click="togglePanel('import')"
       >
+        <AppIcon name="folder-import" :size="15" />
         <span class="label">数据导入</span>
       </button>
       <div class="tool-divider"></div>
@@ -16,6 +17,7 @@
         :class="{ active: activePanel === 'filter' && isSidebarOpen }"
         @click="togglePanel('filter')"
       >
+        <AppIcon name="filter" :size="15" />
         <span class="label">高级筛选</span>
       </button>
       <div class="tool-divider"></div>
@@ -25,6 +27,7 @@
         :class="{ active: activePanel === 'history' && isSidebarOpen }"
         @click="togglePanel('history')"
       >
+        <AppIcon name="history" :size="15" />
         <span class="label">导入历史</span>
       </button>
     </div>
@@ -40,10 +43,12 @@
       </div>
       <div class="toolbar-actions">
         <button type="button" class="btn-secondary" @click="handleExport" :disabled="strain.selectedCount === 0">
-          导出
+          <AppIcon name="download" :size="14" />
+          <span>导出</span>
         </button>
         <button type="button" class="btn-danger" @click="handleClear" :disabled="!strain.hasData">
-          清空
+          <AppIcon name="trash" :size="14" />
+          <span>清空</span>
         </button>
       </div>
     </div>
@@ -57,6 +62,7 @@ import { useAppStore } from '../../stores/app'
 import { useConfirmDialog } from '../../composables/useConfirmDialog'
 import { getBridge } from '../../bridge'
 import { createLogger } from '../../utils/logger'
+import AppIcon from '../common/AppIcon.vue'
 const logger = createLogger('StrainToolbar')
 
 const strain = useStrainStore()
@@ -204,6 +210,9 @@ async function handleClear() {
 
 .btn-secondary,
 .btn-danger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   padding: 8px 16px;
   border-radius: 8px;
   font-size: 0.82rem;

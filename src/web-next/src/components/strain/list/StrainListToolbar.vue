@@ -22,7 +22,7 @@
           @click="emit('deleteSelected')" 
           :disabled="selectedCount === 0"
         >
-          <span class="icon">删除</span>
+          <span class="icon"><AppIcon name="trash" :size="15" /></span>
           <span>批量删除</span>
         </button>
         <button type="button" 
@@ -30,7 +30,7 @@
           @click="emit('exportSelected')" 
           :disabled="selectedCount === 0"
         >
-          <span class="icon"></span>
+          <span class="icon"><AppIcon name="download" :size="15" /></span>
           <span>导出选中</span>
         </button>
       </div>
@@ -42,7 +42,7 @@
         :class="{ active: showAdvancedSearch }"
         @click="emit('toggleSearch')"
       >
-        <span class="icon"></span>
+        <span class="icon"><AppIcon name="filter" :size="15" /></span>
         <span>高级筛选</span>
         <span v-if="activeFilterCount > 0" class="filter-count">{{ activeFilterCount }}</span>
       </button>
@@ -51,6 +51,8 @@
 </template>
 
 <script setup lang="ts">
+import AppIcon from '../../common/AppIcon.vue'
+
 defineProps<{
   selectedCount: number
   totalCount: number
@@ -131,6 +133,13 @@ function toggleSelectAll(event: Event) {
   cursor: pointer;
   transition: all 0.2s;
   border: 1px solid transparent;
+}
+
+.btn-action .icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
 .btn-action:disabled {

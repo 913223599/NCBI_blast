@@ -4,7 +4,9 @@
       <!-- 1. 头部 -->
       <div class="dialog-header">
         <div class="header-left">
-          <div class="icon-wrapper"></div>
+          <div class="icon-wrapper">
+            <AppIcon :name="resolveSampleTypeIcon(form.sampleType)" :size="22" />
+          </div>
           <div>
             <h3 class="dialog-title">{{ t('strain.dialog.entry_title') }}</h3>
             <p class="dialog-subtitle">{{ positionPath }}</p>
@@ -95,7 +97,9 @@
           <!-- 3. 右侧：动态业务表单 (策略模式) -->
           <div class="layout-right">
             <div v-if="!form.sampleType" class="empty-state-panel">
-              <div class="empty-icon"></div>
+              <div class="empty-icon">
+                <AppIcon name="storage-grid" :size="40" />
+              </div>
               <h3>暂无业务元数据</h3>
               <p>请先在左侧选择 <strong>大类 (A)</strong> 或样本类型</p>
             </div>
@@ -156,6 +160,7 @@ import type { CodeGenerationRequest } from '../../types/codeSystem'
 import type { SampleCodeUpdatePayload } from './sampleCodeHelpers'
 
 // 子组件
+import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
 import SamplePositionBanner from './SamplePositionBanner.vue'
 import SequenceEntryPanel from './SequenceEntryPanel.vue'
 import BaseMetadataForm from './forms/BaseMetadataForm.vue'
@@ -557,11 +562,12 @@ function getSequenceTypeLabel() { return SEQUENCE_TYPE_OPTIONS.find(o => o.value
   width: 40px;
   height: 40px;
   background: #eff6ff;
+  color: #2563eb;
   border-radius: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 1.5rem;
+  flex-shrink: 0;
 }
 
 .dialog-title {
@@ -589,6 +595,24 @@ function getSequenceTypeLabel() { return SEQUENCE_TYPE_OPTIONS.find(o => o.value
   flex: 1.2;
   padding: 24px;
   background: #f8fafc;
+}
+
+.empty-state-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 48px 20px;
+  color: #64748b;
+}
+
+.empty-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 12px;
+  color: #94a3b8;
 }
 
 .form-section {

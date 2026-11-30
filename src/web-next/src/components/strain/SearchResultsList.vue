@@ -15,7 +15,9 @@
 
     <!-- 空状态 -->
     <div v-if="strain.filteredRecords.length === 0" class="empty-state">
-      <div class="empty-icon"></div>
+      <div class="empty-icon">
+        <AppIcon name="empty-search" :size="44" />
+      </div>
       <h3>没有找到匹配的样本</h3>
       <p>请尝试调整搜索条件或筛选器</p>
     </div>
@@ -91,6 +93,7 @@ import { useStrainStore } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
 import { useConfirmDialog } from '../../composables/useConfirmDialog'
 import type { StrainRecord } from '../../stores/strain'
+import AppIcon from '../common/AppIcon.vue'
 
 const strain = useStrainStore()
 const appStore = useAppStore()
@@ -246,8 +249,11 @@ function downloadFile(content: string, filename: string, type: string) {
 }
 
 .empty-icon {
-  font-size: 3rem;
+  display: flex;
+  justify-content: center;
+  align-items: center;
   margin-bottom: 12px;
+  color: #64748b;
   opacity: 0.6;
 }
 

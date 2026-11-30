@@ -154,7 +154,7 @@
                 </div>
 
                 <div class="config-hint-box">
-                  <span class="hint-icon"></span>
+                  <span class="hint-icon"><AppIcon name="info" :size="18" /></span>
                   <p>系统将自动根据上述配置生成层级化的存储空间模型。您可以稍后手动调整细节。</p>
                 </div>
               </div>
@@ -177,6 +177,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useStrainStore } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
+import AppIcon from '../common/AppIcon.vue'
 
 const strain = useStrainStore()
 const appStore = useAppStore()
@@ -481,7 +482,12 @@ function handleConfirm() {
 }
 
 .hint-icon {
-  font-size: 1rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: #2563eb;
+  margin-top: 1px;
 }
 
 .config-hint-box p {

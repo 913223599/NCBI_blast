@@ -221,17 +221,30 @@ watch(
   >
     <div class="brand" title="NCBI Bio-Station">
       <div class="logo-container" aria-hidden="true">
-        <svg class="logo-svg" viewBox="0 0 100 100">
+        <svg class="logo-svg" viewBox="0 0 128 128" fill="none">
           <defs>
-            <linearGradient id="logo-gradient" x1="0%" y1="0%" x2="100%" y2="100%">
+            <linearGradient id="logo-gradient" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
               <stop offset="0%" style="stop-color:#60a5fa" />
               <stop offset="100%" style="stop-color:#34d399" />
             </linearGradient>
           </defs>
-          <path d="M50 5 L90 27.5 L90 72.5 L50 95 L10 72.5 L10 27.5 Z" fill="none" stroke="url(#logo-gradient)" stroke-width="8" />
-          <path d="M35 30 C35 30, 65 30, 50 50 C35 70, 65 70, 65 70" fill="none" stroke="white" stroke-width="6" stroke-linecap="round" />
-          <circle cx="35" cy="30" r="4" fill="white" />
-          <circle cx="65" cy="70" r="4" fill="white" />
+          <polygon
+            points="64,14 98,33.5 98,72.5 64,92 30,72.5 30,33.5"
+            fill="#0f172a"
+            fill-opacity="0.35"
+            stroke="url(#logo-gradient)"
+            stroke-width="6.5"
+            stroke-linejoin="round"
+          />
+          <line x1="53" y1="39" x2="75" y2="39" stroke="#7dd3fc" stroke-width="3.2" stroke-linecap="round" />
+          <line x1="54" y1="49" x2="74" y2="49" stroke="#6ee7b7" stroke-width="3.2" stroke-linecap="round" />
+          <line x1="54" y1="59" x2="74" y2="59" stroke="#7dd3fc" stroke-width="3.2" stroke-linecap="round" />
+          <path d="M52 31 C78 42, 50 58, 76 69" stroke="#93c5fd" stroke-width="4.2" stroke-linecap="round" />
+          <path d="M76 31 C50 42, 78 58, 52 69" stroke="#34d399" stroke-width="4.2" stroke-linecap="round" />
+          <line x1="64" y1="92" x2="64" y2="109" stroke="white" stroke-width="5" stroke-linecap="round" />
+          <polyline points="62,109 44,113 36,120" stroke="#99f6e4" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round" />
+          <polyline points="66,109 84,113 92,120" stroke="#99f6e4" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round" />
+          <circle cx="64" cy="14" r="4" fill="#bae6fd" />
         </svg>
       </div>
       <span class="brand-text">Bio-Station <span class="brand-sub">NCBI</span></span>

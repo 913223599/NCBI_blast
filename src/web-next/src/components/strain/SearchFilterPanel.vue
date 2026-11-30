@@ -3,7 +3,9 @@
     <!-- 搜索栏 -->
     <div class="search-bar">
       <div class="search-input-wrapper">
-        <span class="search-icon"></span>
+        <span class="search-icon">
+          <AppIcon name="search" :size="16" />
+        </span>
         <input
           v-model="localFilters.keyword"
           class="search-input"
@@ -13,7 +15,9 @@
         <button type="button" v-if="localFilters.keyword" class="clear-btn" @click="clearKeyword"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
       </div>
       <button type="button" class="filter-toggle-btn" @click="showAdvanced = !showAdvanced">
-        <span class="filter-icon"></span>
+        <span class="filter-icon">
+          <AppIcon name="filter" :size="15" />
+        </span>
         <span>高级筛选</span>
         <span class="arrow" :class="{ open: showAdvanced }">▼</span>
       </button>
@@ -94,6 +98,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue'
 import { useStrainStore } from '../../stores/strain'
+import AppIcon from '../common/AppIcon.vue'
 
 const strain = useStrainStore()
 const emit = defineEmits(['update'])
@@ -207,7 +212,11 @@ onUnmounted(() => {
   left: 12px;
   top: 50%;
   transform: translateY(-50%);
-  font-size: 1rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #94a3b8;
+  pointer-events: none;
 }
 
 .search-input {
@@ -264,7 +273,9 @@ onUnmounted(() => {
 }
 
 .filter-icon {
-  font-size: 1rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .arrow {

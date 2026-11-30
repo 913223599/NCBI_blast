@@ -2,22 +2,22 @@
   <div class="position-actions-menu" :style="{ top: `${position.y}px`, left: `${position.x}px` }" @click.stop>
     <div v-if="isOccupied" class="menu-section">
       <div class="menu-item" @click="emit('view')">
-        <span class="menu-icon">查看</span>
+        <span class="menu-icon"><AppIcon name="eye" :size="15" /></span>
         <span class="menu-text">查看样本</span>
       </div>
       <div class="menu-item" @click="emit('edit')">
-        <span class="menu-icon">编辑</span>
+        <span class="menu-icon"><AppIcon name="edit" :size="15" /></span>
         <span class="menu-text">编辑样本</span>
       </div>
       <div class="menu-item" @click="emit('unbind')">
-        <span class="menu-icon"></span>
+        <span class="menu-icon"><AppIcon name="unlink" :size="15" /></span>
         <span class="menu-text">解除绑定</span>
       </div>
     </div>
     
     <div v-else class="menu-section">
       <div class="menu-item primary" @click="emit('add')">
-        <span class="menu-icon"></span>
+        <span class="menu-icon"><AppIcon name="plus" :size="15" /></span>
         <span class="menu-text">录入样本</span>
       </div>
     </div>
@@ -25,6 +25,8 @@
 </template>
 
 <script setup lang="ts">
+import AppIcon from '../common/AppIcon.vue'
+
 interface Props {
   position: { x: number; y: number }
   isOccupied: boolean
@@ -77,7 +79,10 @@ const emit = defineEmits(['view', 'edit', 'unbind', 'add'])
 }
 
 .menu-icon {
-  font-size: 1.1rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
 .menu-text {

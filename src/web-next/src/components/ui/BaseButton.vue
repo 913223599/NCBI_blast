@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import AppIcon, { isAppIconName } from '../common/AppIcon.vue'
 
 interface Props {
   variant?: 'primary' | 'secondary' | 'outline' | 'ghost' | 'danger' | 'icon'
@@ -33,7 +34,10 @@ const classes = computed(() => {
 <template>
   <button type="button" :class="classes" :disabled="disabled || loading" @click="emit('click', $event)">
     <span v-if="loading" class="spinner"></span>
-    <span v-else-if="icon" class="icon">{{ icon }}</span>
+    <span v-else-if="icon" class="icon">
+      <AppIcon v-if="isAppIconName(icon)" :name="icon" :size="15" />
+      <template v-else>{{ icon }}</template>
+    </span>
     <span class="content">
       <slot />
     </span>

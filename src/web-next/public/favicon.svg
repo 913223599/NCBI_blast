@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bgPlateGrad" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="55%" stop-color="#1d4ed8" />
+      <stop offset="100%" stop-color="#0d9488" />
+    </linearGradient>
+    <linearGradient id="capsidGrad" x1="34" y1="18" x2="94" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0f2fe" />
+      <stop offset="100%" stop-color="#a7f3d0" />
+    </linearGradient>
+    <linearGradient id="strandAGrad" x1="48" y1="30" x2="80" y2="70" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7dd3fc" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <linearGradient id="strandBGrad" x1="80" y1="30" x2="48" y2="70" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399" />
+      <stop offset="100%" stop-color="#2dd4bf" />
+    </linearGradient>
+  </defs>
+
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bgPlateGrad)" />
+  <rect x="8" y="8" width="112" height="112" rx="24" stroke="#bfdbfe" stroke-opacity="0.32" stroke-width="1.5" />
+
+  <!-- Phage hexagonal capsid -->
+  <polygon
+    points="64,19 91,34.5 91,65.5 64,81 37,65.5 37,34.5"
+    fill="#0f172a"
+    fill-opacity="0.32"
+    stroke="url(#capsidGrad)"
+    stroke-width="4.5"
+    stroke-linejoin="round"
+  />
+
+  <!-- DNA base-pair rungs -->
+  <line x1="55" y1="39" x2="73" y2="39" stroke="#67e8f9" stroke-width="2.6" stroke-linecap="round" />
+  <line x1="56" y1="47" x2="72" y2="47" stroke="#6ee7b7" stroke-width="2.6" stroke-linecap="round" />
+  <line x1="56" y1="55" x2="72" y2="55" stroke="#67e8f9" stroke-width="2.6" stroke-linecap="round" />
+  <line x1="55" y1="63" x2="73" y2="63" stroke="#6ee7b7" stroke-width="2.6" stroke-linecap="round" />
+
+  <!-- DNA double helix inside capsid -->
+  <path d="M54 33 C76 42, 52 58, 74 67" stroke="url(#strandAGrad)" stroke-width="3.4" stroke-linecap="round" />
+  <path d="M74 33 C52 42, 76 58, 54 67" stroke="url(#strandBGrad)" stroke-width="3.4" stroke-linecap="round" />
+
+  <!-- Phage tail sheath, baseplate and tail fibers -->
+  <line x1="64" y1="81" x2="64" y2="100" stroke="#f0fdfa" stroke-width="4.2" stroke-linecap="round" />
+  <line x1="58" y1="88" x2="70" y2="88" stroke="#a7f3d0" stroke-width="2.4" stroke-linecap="round" />
+  <line x1="58" y1="93.5" x2="70" y2="93.5" stroke="#a7f3d0" stroke-width="2.4" stroke-linecap="round" />
+
+  <polyline points="62,100 45,103 36,113" stroke="#99f6e4" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+  <polyline points="66,100 83,103 92,113" stroke="#99f6e4" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+  <polyline points="62.5,100.5 54,108 50,115" stroke="#99f6e4" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" />
+  <polyline points="65.5,100.5 74,108 78,115" stroke="#99f6e4" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" />
+
+  <circle cx="64" cy="19" r="3.2" fill="#bae6fd" />
+  <circle cx="64" cy="100" r="3.2" fill="#a7f3d0" />
+</svg>

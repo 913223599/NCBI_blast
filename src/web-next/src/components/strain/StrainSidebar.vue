@@ -3,7 +3,9 @@
     <!-- 搜索栏 -->
     <div class="search-section">
       <div class="search-input-wrapper">
-        <span class="search-icon"></span>
+        <span class="search-icon">
+          <AppIcon name="search" :size="15" />
+        </span>
         <input
           v-model="searchKeyword"
           class="search-input"
@@ -17,7 +19,9 @@
     <div class="sidebar-header">
       <h3 class="sidebar-title">{{ t('strain.sidebar.title') }}</h3>
       <button type="button" class="btn-add-freezer" @click="emit('addFreezer')">
-        <span class="icon">+</span>
+        <span class="icon">
+          <AppIcon name="plus" :size="15" />
+        </span>
         <span>{{ t('strain.sidebar.add_freezer') }}</span>
       </button>
     </div>
@@ -45,7 +49,9 @@
     <!-- 冰箱列表 -->
     <div v-show="viewMode === 'freezers'" class="freezer-list">
       <div v-if="strain.freezers.length === 0" class="empty-state">
-        <div class="empty-icon"></div>
+        <div class="empty-icon">
+          <AppIcon name="freezer" :size="38" />
+        </div>
         <p>{{ t('strain.sidebar.empty_freezers') }}</p>
         <p class="empty-hint">{{ t('strain.sidebar.empty_freezers_hint') }}</p>
       </div>
@@ -61,7 +67,9 @@
         @keydown.enter.prevent="selectFreezer(freezer.id)"
         @keydown.space.prevent="selectFreezer(freezer.id)"
       >
-        <div class="freezer-icon"></div>
+        <div class="freezer-icon">
+          <AppIcon name="freezer" :size="22" />
+        </div>
         <div class="freezer-info">
           <div class="freezer-name">{{ freezer.name }}</div>
           <div class="freezer-meta">
@@ -80,7 +88,9 @@
     <!-- 样本搜索结果 -->
     <div v-show="viewMode === 'samples'" class="sample-results">
       <div v-if="strain.filteredRecords.length === 0" class="empty-state">
-        <div class="empty-icon"></div>
+        <div class="empty-icon">
+          <AppIcon name="sample" :size="38" />
+        </div>
         <p>{{ t('strain.sidebar.empty_samples') }}</p>
         <p class="empty-hint">{{ t('strain.sidebar.empty_samples_hint') }}</p>
       </div>
@@ -95,7 +105,9 @@
         @keydown.enter.prevent="handleSampleClick(group.main)"
         @keydown.space.prevent="handleSampleClick(group.main)"
       >
-        <div class="sample-icon"></div>
+        <div class="sample-icon">
+          <AppIcon :name="resolveSampleTypeIcon(group.main.sampleType)" :size="20" />
+        </div>
         <div class="sample-info">
           <div class="sample-name text-with-badge">
             {{ group.main.name }}
@@ -132,6 +144,7 @@ import { useAppStore } from '../../stores/app'
 import { useConfirmDialog } from '../../composables/useConfirmDialog'
 import type { StrainRecord } from '../../stores/strain'
 import { getTotalCabinets, getTotalDrawers, getTotalBoxes } from '../../stores/strain/freezerStats'
+import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
 
 const { t } = useI18n()
 const strain = useStrainStore()
@@ -255,11 +268,11 @@ function getLocationPath(record: StrainRecord): string {
   left: 12px;
   top: 50%;
   transform: translateY(-50%);
-  font-size: 0.9rem;
-}
-
-.search-icon::before {
-  content: '';
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #94a3b8;
+  pointer-events: none;
 }
 
 .search-input {
@@ -334,8 +347,9 @@ function getLocationPath(record: StrainRecord): string {
 }
 
 .icon {
-  font-size: 1.2rem;
-  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 /* 视图切换 */
@@ -386,8 +400,11 @@ function getLocationPath(record: StrainRecord): string {
 }
 
 .empty-icon {
-  font-size: 3rem;
+  display: flex;
+  justify-content: center;
+  align-items: center;
   margin-bottom: 12px;
+  color: #64748b;
   opacity: 0.5;
 }
 
@@ -430,12 +447,12 @@ function getLocationPath(record: StrainRecord): string {
 }
 
 .freezer-icon {
-  font-size: 2rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #2563eb;
+  margin-top: 2px;
   flex-shrink: 0;
-}
-
-.freezer-icon::before {
-  content: '';
 }
 
 .freezer-info {
@@ -521,12 +538,12 @@ function getLocationPath(record: StrainRecord): string {
 }
 
 .sample-icon {
-  font-size: 1.5rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #059669;
+  margin-top: 2px;
   flex-shrink: 0;
-}
-
-.sample-icon::before {
-  content: '';
 }
 
 .sample-info {

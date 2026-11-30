@@ -3,7 +3,7 @@
     <!-- 头部 -->
     <div class="manager-header">
       <div class="header-title">
-        <span class="header-icon"></span>
+        <span class="header-icon"><AppIcon name="code-table" :size="20" /></span>
         <h3>编码对照表管理</h3>
       </div>
       <div class="header-actions">
@@ -63,7 +63,7 @@
                   <span class="node-code">{{ genus.code }}</span>
                   <span class="row-name">
                     {{ genus.name }}
-                    <span v-if="genus.verified" class="verified-badge" title="NCBI 官方分类学认证"></span>
+                    <span v-if="genus.verified" class="verified-badge" title="NCBI 官方分类学认证"><AppIcon name="verified" :size="14" /></span>
                   </span>
                   <span v-if="genus.latinName" class="node-latin">{{ genus.latinName }}</span>
                 </div>
@@ -103,7 +103,7 @@
                       <span class="node-code">{{ species.code }}</span>
                       <span class="row-name">
                         {{ species.name }}
-                        <span v-if="species.verified" class="verified-badge" title="NCBI 官方分类学认证"></span>
+                        <span v-if="species.verified" class="verified-badge" title="NCBI 官方分类学认证"><AppIcon name="verified" :size="14" /></span>
                       </span>
                       <span v-if="species.latinName" class="node-latin">{{ species.latinName }}</span>
                     </div>
@@ -290,7 +290,7 @@
     <div v-if="activeTab === 'maintenance'" class="tab-content">
       <div class="maintenance-card">
         <div class="card-header">
-          <span class="card-icon"></span>
+          <span class="card-icon"><AppIcon name="recalibrate" :size="20" /></span>
           <h4>流水号重校准</h4>
         </div>
         <p class="card-desc">
@@ -306,7 +306,7 @@
 
       <div class="maintenance-card warning">
         <div class="card-header">
-          <span class="card-icon"></span>
+          <span class="card-icon"><AppIcon name="broom" :size="20" /></span>
           <h4>清理冗余计数器</h4>
         </div>
         <p class="card-desc">
@@ -322,7 +322,7 @@
     <div v-if="isEditModalOpen" class="modal-overlay" @click.self="isEditModalOpen = false">
       <div class="edit-modal premium-card animate-slide-up">
         <div class="modal-header">
-          <span class="modal-icon">编辑</span>
+          <span class="modal-icon"><AppIcon name="edit" :size="18" /></span>
           <div class="header-text">
             <h3>手动修正分类名称</h3>
             <p>修正编码 {{ editingEntry?.code }} 对应的层级名称信息</p>
@@ -352,6 +352,7 @@
 
 <script setup lang="ts">
 import { ref, computed } from 'vue'
+import AppIcon from '../common/AppIcon.vue'
 import type { CategoryCode, CodeLookupEntry, ResolvedCode, SourceEntry } from '../../types/codeSystem'
 import { CATEGORY_MAP } from '../../types/codeSystem'
 import { useCodeGenerator } from '../../composables/useCodeGenerator'
@@ -641,3 +642,36 @@ async function handleTaxonomyAudit() {
 </script>
 
 <style scoped src="./codeLookupManager.css"></style>
+
+<style scoped>
+.header-icon,
+.card-icon,
+.verified-badge,
+.modal-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.header-icon,
+.card-icon {
+  color: #2563eb;
+}
+
+.verified-badge {
+  color: #16a34a;
+}
+
+.modal-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.14), rgba(168, 85, 247, 0.14));
+  -webkit-background-clip: border-box;
+  background-clip: border-box;
+  -webkit-text-fill-color: initial;
+  color: #6366f1;
+  font-size: initial;
+}
+</style>

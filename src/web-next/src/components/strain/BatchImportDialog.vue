@@ -42,7 +42,7 @@
               :class="{ active: importMode === 'auto' }"
               @click="importMode = 'auto'"
             >
-              <span class="mode-icon"></span>
+              <span class="mode-icon"><AppIcon name="auto-assign" :size="22" /></span>
               <div class="mode-info">
                 <div class="mode-name">自动分配位置</div>
                 <div class="mode-desc">系统自动查找空余位置</div>
@@ -54,7 +54,7 @@
               :class="{ active: importMode === 'manual' }"
               @click="importMode = 'manual'"
             >
-              <span class="mode-icon">定位</span>
+              <span class="mode-icon"><AppIcon name="location" :size="22" /></span>
               <div class="mode-info">
                 <div class="mode-name">指定位置</div>
                 <div class="mode-desc">手动选择具体位置</div>
@@ -218,6 +218,7 @@
 
 <script setup lang="ts">
 import AllocationReceiptDialog from '../../modules/BioSpatial-Coordinator/ui/AllocationReceiptDialog.vue'
+import AppIcon from '../common/AppIcon.vue'
 import { useBatchImport } from './useBatchImport'
 
 const emit = defineEmits<{
@@ -376,8 +377,10 @@ const {
 }
 
 .mode-icon {
-  font-size: 1.1rem;
-  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   color: #2563eb;
 }
 

@@ -29,6 +29,8 @@ module.exports = {
     'main.js',
     'preload.js',
     'package.json',
+    'assets/icon.ico',
+    'assets/icon.png',
     '!**/*.log*',
     '!**/*.old',
   ],
@@ -56,6 +58,7 @@ module.exports = {
   ],
   asar: true,
   win: {
+    icon: 'assets/icon.ico',
     target: [
       { target: 'nsis', arch: ['x64'] },
       { target: 'portable', arch: ['x64'] },

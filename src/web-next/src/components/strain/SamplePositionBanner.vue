@@ -1,6 +1,8 @@
 <template>
   <div class="position-banner">
-    <div class="position-icon">定位</div>
+    <div class="position-icon">
+      <AppIcon name="location" :size="18" />
+    </div>
     <div class="position-details">
       <div class="position-path">{{ path }}</div>
       <div class="position-label">{{ label }}</div>
@@ -9,6 +11,8 @@
 </template>
 
 <script setup lang="ts">
+import AppIcon from '../common/AppIcon.vue'
+
 defineProps<{
   path: string
   label: string
@@ -28,7 +32,11 @@ defineProps<{
 }
 
 .position-icon {
-  font-size: 1.5rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #2563eb;
+  flex-shrink: 0;
 }
 
 .position-path {

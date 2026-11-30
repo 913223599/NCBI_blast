@@ -344,7 +344,8 @@ function stopPythonSidecar() {
 function createWindow() {
     try {
         console.log('[Electron] 正在创建主窗口...');
-        mainWindow = new BrowserWindow({
+        const appIconPath = path.join(__dirname, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
+        const windowOptions = {
             width: 1280,
             height: 800,
             minWidth: 1024,
@@ -359,7 +360,11 @@ function createWindow() {
                 sandbox: true,
                 backgroundThrottling: false,
             }
-        });
+        };
+        if (fs.existsSync(appIconPath)) {
+            windowOptions.icon = appIconPath;
+        }
+        mainWindow = new BrowserWindow(windowOptions);
 
         // 注入 Content-Security-Policy 响应头（按开发/生产环境收口）
         const cspDirectives = IS_DEV

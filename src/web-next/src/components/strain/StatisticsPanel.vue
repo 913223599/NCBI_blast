@@ -3,28 +3,36 @@
     <!-- 统计卡片 -->
     <div class="stats-grid">
       <div class="stat-card primary">
-        <div class="stat-icon"></div>
+        <div class="stat-icon">
+          <AppIcon name="freezer" :size="26" />
+        </div>
         <div class="stat-content">
           <div class="stat-label">冰箱总数</div>
           <div class="stat-value">{{ strain.freezers.length }}</div>
         </div>
       </div>
       <div class="stat-card success">
-        <div class="stat-icon"></div>
+        <div class="stat-icon">
+          <AppIcon name="sample" :size="26" />
+        </div>
         <div class="stat-content">
           <div class="stat-label">样本总数</div>
           <div class="stat-value">{{ strain.records.length }}</div>
         </div>
       </div>
       <div class="stat-card warning">
-        <div class="stat-icon"></div>
+        <div class="stat-icon">
+          <AppIcon name="storage-grid" :size="26" />
+        </div>
         <div class="stat-content">
           <div class="stat-label">存储位总数</div>
           <div class="stat-value">{{ totalStorageCapacity }}</div>
         </div>
       </div>
       <div class="stat-card info">
-        <div class="stat-icon"></div>
+        <div class="stat-icon">
+          <AppIcon name="chart-gauge" :size="26" />
+        </div>
         <div class="stat-content">
           <div class="stat-label">使用率</div>
           <div class="stat-value">{{ usageRate }}%</div>
@@ -137,6 +145,7 @@ import { computed } from 'vue'
 import { useStrainStore } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
 import type { Freezer } from '../../stores/strain'
+import AppIcon from '../common/AppIcon.vue'
 
 const strain = useStrainStore()
 const appStore = useAppStore()
@@ -286,13 +295,20 @@ function downloadFile(content: string, filename: string, type: string) {
 }
 
 .stat-icon {
-  font-size: 2rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  background: #f8fafc;
+  flex-shrink: 0;
 }
 
-.stat-card.primary .stat-icon::before { content: ''; }
-.stat-card.success .stat-icon::before { content: ''; }
-.stat-card.warning .stat-icon::before { content: ''; }
-.stat-card.info .stat-icon::before { content: ''; }
+.stat-card.primary .stat-icon { color: #2563eb; background: #eff6ff; }
+.stat-card.success .stat-icon { color: #10b981; background: #ecfdf5; }
+.stat-card.warning .stat-icon { color: #f59e0b; background: #fffbeb; }
+.stat-card.info .stat-icon { color: #8b5cf6; background: #f5f3ff; }
 
 .stat-content {
   flex: 1;

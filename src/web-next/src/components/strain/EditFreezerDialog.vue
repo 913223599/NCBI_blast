@@ -3,7 +3,7 @@
     <div class="dialog-content">
       <div class="dialog-header">
         <div class="header-left">
-          <div class="icon-wrapper">编辑</div>
+          <div class="icon-wrapper"><AppIcon name="edit" :size="20" /></div>
           <div>
             <h3 class="dialog-title">编辑冰箱信息</h3>
             <p class="dialog-subtitle">修改冰箱名称、型号和存取位置</p>
@@ -69,6 +69,7 @@
 
 <script setup lang="ts">
 import { ref, computed } from 'vue'
+import AppIcon from '../common/AppIcon.vue'
 import { useStrainStore } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
 import type { Freezer } from '../../stores/strain'
@@ -154,7 +155,8 @@ function handleConfirm() {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 1.2rem;
+  flex-shrink: 0;
+  color: #b45309;
 }
 
 .dialog-title {

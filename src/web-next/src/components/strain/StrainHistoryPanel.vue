@@ -3,7 +3,9 @@
     <h3 class="panel-title">导入历史</h3>
 
     <div v-if="strain.importTasks.length === 0" class="empty-state">
-      <div class="empty-icon"></div>
+      <div class="empty-icon">
+        <AppIcon name="history" :size="40" />
+      </div>
       <p>暂无导入记录</p>
       <p class="empty-hint">导入数据后将在此显示历史记录</p>
     </div>
@@ -51,6 +53,7 @@
 import { useStrainStore } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
 import { useConfirmDialog } from '../../composables/useConfirmDialog'
+import AppIcon from '../common/AppIcon.vue'
 
 const strain = useStrainStore()
 const appStore = useAppStore()
@@ -125,8 +128,11 @@ function formatTime(isoString: string): string {
 }
 
 .empty-icon {
-  font-size: 3rem;
+  display: flex;
+  justify-content: center;
+  align-items: center;
   margin-bottom: 12px;
+  color: #64748b;
   opacity: 0.5;
 }
 

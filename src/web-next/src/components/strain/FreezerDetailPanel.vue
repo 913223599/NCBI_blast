@@ -2,7 +2,7 @@
   <div class="freezer-detail">
     <!-- 空状态 -->
     <div v-if="!strain.activeFreezer" class="empty-state">
-      <div class="empty-icon"></div>
+      <div class="empty-icon"><AppIcon name="freezer" :size="48" /></div>
       <h2>{{ t('strain.freezer.empty_title') }}</h2>
       <p>{{ t('strain.freezer.empty_desc') }}</p>
     </div>
@@ -12,7 +12,7 @@
       <!-- 冰箱信息头部 -->
       <div class="freezer-header">
         <div class="header-left">
-          <div class="freezer-icon-large"></div>
+          <div class="freezer-icon-large"><AppIcon name="freezer" :size="30" /></div>
           <div class="freezer-info">
             <h2 class="freezer-name">{{ strain.activeFreezer?.name }}</h2>
             <div class="freezer-meta">
@@ -314,7 +314,7 @@
                     <div class="preview-hint">{{ t('strain.freezer.preview_click_hint') }}</div>
                   </div>
                   <div v-else class="preview-placeholder">
-                    <div class="ph-icon"></div>
+                    <div class="ph-icon"><AppIcon name="hover-preview" :size="36" /></div>
                     <p>{{ t('strain.freezer.preview_hover_hint') }}</p>
                   </div>
                 </div>
@@ -388,6 +388,7 @@
 
 
 <script setup lang="ts">
+import AppIcon from '../common/AppIcon.vue'
 import SampleEntryDialog from './SampleEntryDialog.vue'
 import SampleDetailDialog from './SampleDetailDialog.vue'
 import EditFreezerDialog from './EditFreezerDialog.vue'
@@ -408,3 +409,27 @@ const {
 </script>
 
 <style scoped src="./freezer/freezerDetail.css"></style>
+
+<style scoped>
+.empty-icon,
+.freezer-icon-large,
+.ph-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.empty-icon,
+.ph-icon {
+  color: #64748b;
+}
+
+.freezer-icon-large {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  background: #eff6ff;
+  color: #2563eb;
+}
+</style>

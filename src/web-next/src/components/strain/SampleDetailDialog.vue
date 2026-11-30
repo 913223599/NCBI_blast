@@ -3,7 +3,9 @@
     <div class="wb-dialog-content detail-dialog">
       <div class="wb-dialog-header">
         <div class="header-left">
-          <div class="icon-wrapper"></div>
+          <div class="icon-wrapper">
+            <AppIcon :name="resolveSampleTypeIcon(record.sampleType)" :size="22" />
+          </div>
           <div>
             <h3 class="dialog-title">样本详情</h3>
             <p class="dialog-subtitle">{{ record.name }}</p>
@@ -107,7 +109,9 @@
 
       <div class="wb-dialog-body">
         <div class="position-banner">
-          <div class="position-icon">定位</div>
+          <div class="position-icon">
+            <AppIcon name="location" :size="18" />
+          </div>
           <div class="position-details">
             <div class="position-path">{{ positionPath }}</div>
             <div class="position-label">位置：{{ record.position || '未分配物理库位' }}</div>
@@ -648,6 +652,7 @@
 
 <script setup lang="ts">
 import type { StrainRecord } from '../../stores/strain'
+import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
 import BaseMetadataForm from './forms/BaseMetadataForm.vue'
 import MicrobeForm from './forms/MicrobeForm.vue'
 import GeneticForm from './forms/GeneticForm.vue'
@@ -720,7 +725,7 @@ const {
 <style scoped>
 .detail-dialog { width: 720px; }
 .header-left, .header-actions, .gene-main, .gene-actions, .mini-actions { display: flex; align-items: center; gap: 10px; }
-.icon-wrapper { width: 40px; height: 40px; background: linear-gradient(135deg, #f0fdf4, #dcfce7); border-radius: 10px; }
+.icon-wrapper { width: 40px; height: 40px; background: linear-gradient(135deg, #f0fdf4, #dcfce7); border-radius: 10px; display: flex; align-items: center; justify-content: center; color: #16a34a; flex-shrink: 0; }
 .dialog-title { font-size: 1.1rem; font-weight: 800; color: #0f172a; margin: 0 0 2px; }
 .dialog-subtitle { font-size: 0.75rem; color: #64748b; margin: 0; }
 .btn-save { padding: 6px 12px; border-radius: 6px; font-size: 0.8rem; font-weight: 600; border: none; color: #ffffff; background: #10b981; cursor: pointer; }
@@ -795,7 +800,7 @@ const {
 }
 
 .position-banner { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 12px 16px; margin-bottom: 20px; display: flex; align-items: center; gap: 12px; }
-.position-icon { font-size: 0.82rem; font-weight: 700; color: #1d4ed8; }
+.position-icon { display: inline-flex; align-items: center; justify-content: center; color: #1d4ed8; flex-shrink: 0; }
 .position-details { flex: 1; }
 .position-path { font-size: 0.85rem; color: #1e40af; font-weight: 600; margin-bottom: 2px; }
 .position-label { font-size: 0.75rem; color: #3b82f6; }
