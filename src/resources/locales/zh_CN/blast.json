@@ -5,7 +5,7 @@
     "blast.btn.vis": "可视化",
     "blast.btn.save": "入库",
     "blast.hist.clear": "清空全部历史记录",
-    "blast.hist.empty": "数据已准备就绪，请选择历史或发起新比对",
+    "blast.hist.empty": "暂无历史记录，可选择或新建比对",
     "blast.hist.title": "分析历史",
     "blast.input.drop": "点击或拖拽 FASTA",
     "blast.input.file": "批量文件",

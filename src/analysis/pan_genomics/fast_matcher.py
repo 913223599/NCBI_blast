@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-fast_matcher.py - 极速氨基酸序列相似度比对与 K-mer 剪枝加速器
-基于整型编码 K-mer 集合过滤、长度动态剪枝与 C 扩展 PairwiseAligner 对齐，全面释放 CPU 多核算力。
+fast_matcher.py - 氨基酸序列相似度比对与 K-mer 剪枝模块
+基于整型编码 K-mer 集合过滤、长度剪枝与 C 扩展 PairwiseAligner 对齐。
 """
 from typing import Set, Optional, Dict
 import functools
@@ -17,7 +17,7 @@ _AA_MAP: Dict[str, int] = {
     'X': 20, '*': 20, 'U': 20
 }
 
-# 线程局部存储，确保各工作线程独立复用 PairwiseAligner 实例（免加锁，C 扩展极速对齐）
+# 线程局部存储，各工作线程独立复用 PairwiseAligner 实例（免加锁）
 _THREAD_LOCAL = threading.local()
 
 
@@ -37,7 +37,7 @@ def get_thread_aligner() -> PairwiseAligner:
 def get_kmers(seq: str, k: int = 3) -> Set[int]:
     """
     生成序列的整型编码 k-mer 集合 (0 ~ 8000)
-    采用整数运算替代字符串切片，大幅减少内存分配与 GC 压力
+    采用整数运算替代字符串切片，减少内存分配与 GC 开销
     """
     if not seq or len(seq) < k:
         return set()
@@ -82,7 +82,7 @@ def fast_seq_identity(
     kmers2: Optional[Set[int]] = None
 ) -> float:
     """
-    极速计算两条氨基酸序列的一致性 (0.0 ~ 1.0)
+    计算两条氨基酸序列的一致性 (0.0 ~ 1.0)
     具备 4 级提前退出与剪枝优化：
     1. 长度覆盖度硬剪枝 (O(1))
     2. 3-mer Jaccard 理论下限剪枝 (整型位集合操作)
@@ -120,14 +120,14 @@ def fast_seq_identity(
             if kmer_ratio < kmer_cutoff:
                 return 0.0
 
-    # 3. 极短序列或等长序列直接比对加速
+    # 3. 短序列或等长序列直接比对
     if len1 == len2:
         matches = sum(1 for a, b in zip(seq1, seq2) if a == b)
         ratio = matches / len1
         if ratio >= ident_thresh:
             return ratio
         if ratio < ident_thresh * 0.7:
-            # 极大差异直接退出
+            # 差异过大直接退出
             return 0.0
 
     if max_len <= 15:

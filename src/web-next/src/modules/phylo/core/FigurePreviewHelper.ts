@@ -21,7 +21,7 @@ const FORMAT_ORDER: readonly string[] = ['pdf', 'svg', 'png', 'eps']
 const LAYOUT_LABELS: Record<string, string> = {
   composite: '复合双拼图 (a+b)',
   circular: '环形多环图',
-  half_circular: '180° 半圆全景树',
+  half_circular: '180° 半圆树',
   rectangular: '矩形多轨图',
 }
 

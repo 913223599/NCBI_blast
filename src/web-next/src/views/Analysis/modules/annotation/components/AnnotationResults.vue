@@ -324,7 +324,7 @@ const sendArtifact = computed<ArtifactInput>(() => {
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" :stroke="task.safety_audit.safety_passed ? '#10b981' : '#f59e0b'" stroke-width="2">
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
           </svg>
-          <span>生物安全性与宿主防御逃逸审计</span>
+          <span>生物安全性与宿主防御筛查</span>
           <span class="safety-badge" :class="task.safety_audit.safety_passed ? 'passed' : 'warning'">
             {{ task.safety_audit.safety_passed ? '安全合规 (未检出已知高危耐药/毒力)' : '注意 (检出潜在耐药/毒力风险)' }}
           </span>
@@ -373,7 +373,7 @@ const sendArtifact = computed<ArtifactInput>(() => {
           </div>
 
           <div class="wb-surface-muted" v-if="acrList.length">
-            <div class="box-title acr">Anti-CRISPR (Acr) 逃逸因子 (前 20 条)</div>
+            <div class="box-title acr">抗防御基因（Anti-CRISPR，前 20 条）</div>
             <div class="box-list">
               <div class="box-item" v-for="(item, idx) in acrList.slice(0, 20)" :key="idx">
                 <span class="tag-cds">{{ item.cds_id }}</span>
@@ -550,7 +550,7 @@ const sendArtifact = computed<ArtifactInput>(() => {
                 <td colspan="11">
                   <div class="expand-content">
                     <div class="evidence-box" v-if="feat.notes || feat.evidence_sources?.length || feat.ec_number">
-                      <div class="ev-header">注释特征属性与证据链:</div>
+                      <div class="ev-header">注释属性与证据:</div>
                       <div class="ev-items">
                         <div class="ev-row" v-if="feat.phrog">
                           <span class="ev-label">PHROG 编号:</span>
@@ -565,7 +565,7 @@ const sendArtifact = computed<ArtifactInput>(() => {
                           <span class="ev-val">{{ feat.cog }}</span>
                         </div>
                         <div class="ev-row" v-if="feat.evidence_sources?.length">
-                          <span class="ev-label">各引擎溯源证据:</span>
+                          <span class="ev-label">引擎来源:</span>
                           <div class="ev-source-list">
                             <span class="ev-src-tag" v-for="(ev, eIdx) in feat.evidence_sources" :key="eIdx">{{ ev }}</span>
                           </div>

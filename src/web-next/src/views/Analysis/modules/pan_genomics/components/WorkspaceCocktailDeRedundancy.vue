@@ -58,11 +58,11 @@ const evidenceSummary = computed(() => {
       <div class="storyline-main">
         <div class="storyline-badge">生物学决策结论</div>
         <h3 class="storyline-title">
-          共评估 {{ kpis.total }} 株基因组，优选收敛出 {{ kpis.core + kpis.syn }} 株非冗余核心骨干代表株。
+          共评估 {{ kpis.total }} 株基因组，筛选出 {{ kpis.core + kpis.syn }} 株非冗余代表株。
         </h3>
         <p class="storyline-desc">
-          全量捕获已知 {{ kpis.coveredClusters }} 大宿主受体谱系（覆盖率 100%）。
-          识别出 {{ kpis.red }} 株高 ANI 同质化克隆株并建议闲置冷冻归档，释放 {{ kpis.redundantRatio }}% 实验研发开销。
+          覆盖已知 {{ kpis.coveredClusters }} 类宿主受体谱系（100%）。
+          识别出 {{ kpis.red }} 株高 ANI 冗余克隆株建议冷冻归档，可减少 {{ kpis.redundantRatio }}% 重复实验。
         </p>
       </div>
 
@@ -349,7 +349,7 @@ const evidenceSummary = computed(() => {
           <div class="minimal-set-footer">
             <div class="footer-conclusion">
               <span class="dot-success"></span>
-              <span><b>优选精简鸡尾酒 = {{ kpis.core }} 株。</b> 其余 {{ kpis.red }} 株同质克隆边际生物学增益为 0%。</span>
+              <span><b>核心精简组合 = {{ kpis.core }} 株。</b> 其余 {{ kpis.red }} 株同质克隆边际增益为 0%。</span>
             </div>
           </div>
         </div>
@@ -357,7 +357,7 @@ const evidenceSummary = computed(() => {
     </section>
 
     <!-- ========================================================================= -->
-    <!-- 3. 样本决策层 (Decision-First 科研结构表格) -->
+    <!-- 3. 样本决策列表 -->
     <!-- ========================================================================= -->
     <section class="sample-decisions-section">
       <!-- 表格头部过滤器与搜索 -->
@@ -393,7 +393,7 @@ const evidenceSummary = computed(() => {
         </div>
       </div>
 
-      <!-- Decision-First 科研结构表格 -->
+      <!-- 样本决策表格 -->
       <div class="table-responsive-box">
         <table class="decision-table">
           <thead>
@@ -576,7 +576,7 @@ const evidenceSummary = computed(() => {
                 <span>尾丝受体一致性: <b>{{ selectedDrawerSample.tail_to_rep.toFixed(1) }}%</b></span>
               </div>
               <p class="comp-conclusion">
-                两株在宿主识别受体与裂解机制上完全重合，保留骨干代表株即可获得 100% 的功能覆盖，建议归档闲置此株。
+                两株宿主受体与裂解机制一致，保留代表株即可覆盖全部功能，此株可归档。
               </p>
             </div>
           </div>
@@ -632,9 +632,9 @@ const evidenceSummary = computed(() => {
             </p>
           </div>
 
-          <!-- 最终科学建议 -->
+          <!-- 处理建议 -->
           <div class="drawer-section">
-            <div class="section-label">科学行动建议</div>
+            <div class="section-label">处理建议</div>
             <div :class="['recommendation-callout', selectedDrawerSample.decision.toLowerCase()]">
               <p v-if="selectedDrawerSample.decision === 'KEEP'">
                 <b>保留为主力骨干株。</b> 拥有独立且完整的宿主受体识别谱系，建议优先进入核心鸡尾酒库。
@@ -643,7 +643,7 @@ const evidenceSummary = computed(() => {
                 <b>建议冷冻归档闲置。</b> 与【{{ selectedDrawerSample.redundant_with_name }}】表型机制一致，冷冻保存备份即可，无需重复实验。
               </p>
               <p v-else-if="selectedDrawerSample.decision === 'SYNERGISTIC'">
-                <b>保留为协同备选株。</b> 携带受体关键突变或额外 Acr 攻防基因，建议用于突变逃逸宿主的协同配伍。
+                <b>保留为协同备选株。</b> 携带受体突变或额外 Acr 基因，可用于应对宿主逃逸突变。
               </p>
               <p v-else-if="selectedDrawerSample.safety_status === 'caution'">
                 <b>暂缓直接纳入治疗配方，建议先人工复核。</b> {{ selectedDrawerSample.safety_explanation }}

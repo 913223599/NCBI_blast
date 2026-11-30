@@ -55,8 +55,8 @@ const {
   <div class="wb-card setup-card">
     <div class="setup-header">
       <div class="title-block">
-        <h2>前噬菌体与噬菌体边界精细扫描</h2>
-        <p class="subtitle">基于多尺度 DNA 序列与 ORF 语义上下文模型，结合 200bp SubBinRefiner 实现精确切割</p>
+        <h2>前噬菌体与噬菌体边界扫描</h2>
+        <p class="subtitle">基于 DNA 序列与 ORF 上下文模型，结合 200bp SubBinRefiner 识别边界</p>
       </div>
       <div class="header-actions">
         <button type="button" class="wb-btn-outline sample-btn" @click="loadDemoSequence">载入验证样本</button>
@@ -68,7 +68,7 @@ const {
         <circle cx="12" cy="12" r="10" />
         <polyline points="12 6 12 12 16 14" />
       </svg>
-      <span>当前已有扫描任务正在执行或等待中：本次提交将严格串行加入等待队列，前序完成后自动启动。</span>
+      <span>当前已有扫描任务正在运行或排队：本次提交将加入等待队列，前序完成后自动启动。</span>
     </div>
 
     <UnifiedBioInput
@@ -212,7 +212,7 @@ const {
       </label>
       <div class="gate-status-text">
         <span v-if="gateStatus?.ready" class="status-ok">已检测到 blastp 与蛋白参考库 ({{ gateStatus.blast_db }})</span>
-        <span v-else class="status-warn">未检测到完整的本地 blastp / phage_refseq_prot 库，当前默认采用纯神经引擎极速发现模式</span>
+        <span v-else class="status-warn">未检测到本地 blastp / phage_refseq_prot 库，默认仅使用神经引擎扫描</span>
       </div>
       <label class="checkbox-label checkv-sub-option">
         <input v-model="form.enable_checkv" type="checkbox" />
@@ -234,7 +234,7 @@ const {
           >
             <polyline points="9 18 15 12 9 6" />
           </svg>
-          边界精修解码参数调优 (种子阈值 / 滞回延伸 / 200bp 切割尺度)
+          边界解码参数 (种子阈值 / 延伸阈值 / 200bp 阈值)
         </button>
         <button v-if="showAdvanced" type="button" class="wb-btn-outline" @click="resetThresholds">恢复默认参数</button>
       </div>

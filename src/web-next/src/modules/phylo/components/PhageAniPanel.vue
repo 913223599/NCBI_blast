@@ -57,8 +57,8 @@ function cellColor(val: number): string {
           <label>ANI 精算引擎</label>
           <select v-model="store.config.ani_engine" class="neo-select">
             <option value="viridic_blastn">VIRIDIC-BLASTn (标准 wgANI)</option>
-            <option value="fastani">FastANI (高速)</option>
-            <option value="skani">skani (极速)</option>
+            <option value="fastani">FastANI</option>
+            <option value="skani">skani (快速)</option>
             <option value="mash">仅 Mash MinHash</option>
           </select>
         </div>
@@ -113,8 +113,8 @@ function cellColor(val: number): string {
       <div class="form-group">
         <label>参考群抽样策略</label>
         <select v-model="store.phageScope.sampling_mode" class="neo-select">
-          <option value="focused">精准属/种树（围绕近邻与同科代表）</option>
-          <option value="macro_family_host">宏观全景树（跨病毒科与宿主门分层抽样，支持千株以上规模）</option>
+          <option value="focused">属/种近邻树（近邻与同科代表）</option>
+          <option value="macro_family_host">跨科分层树（跨病毒科与宿主门抽样，支持千株以上）</option>
         </select>
       </div>
 
@@ -139,7 +139,7 @@ function cellColor(val: number): string {
       :disabled="store.isScreeningAni || !store.profile || store.profile.sequence_count < 1"
       @click="store.runPhageAniScreen()"
     >
-      {{ store.isScreeningAni ? '正在扫描 INPHARED 与计算 wgANI...' : '运行第 1 步：全库 ANI 快速预判' }}
+      {{ store.isScreeningAni ? '正在扫描 INPHARED 与计算 wgANI...' : '运行第 1 步：ANI 快速预筛' }}
     </button>
 
     <!-- 第 1 步预判结果 -->
@@ -228,7 +228,7 @@ function cellColor(val: number): string {
       </div>
 
       <button type="button" class="btn-next" @click="emit('next-step')">
-        进入第 2 步：审阅参考集与外群 ({{ store.referenceCandidates.length }} 条)
+        进入第 2 步：核对参考集与外群 ({{ store.referenceCandidates.length }} 条)
       </button>
     </template>
   </div>

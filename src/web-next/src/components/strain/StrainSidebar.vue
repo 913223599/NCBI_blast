@@ -169,8 +169,8 @@ const groupedRecords = computed(() => {
      }
   }
   
-  // 核心性能优化：仅显示前 300 条侧边栏记录，防止几万个 DOM 节点导致页面崩溃或卡死
-  // 同时，只有进入显示列表前 300 项的数据，我们才花时间去计算高开销的冰箱层级路径（getLocationPath）
+  // 仅显示前 300 条侧边栏记录，防止大量 DOM 节点导致卡顿
+  // 仅对展示列表前 300 项计算层级路径（getLocationPath）
   const results = Array.from(map.values()).slice(0, 300)
   for (const group of results) {
      // 最多只计算前 3 个位置，避免样本太多时展开的提示框占满屏幕并消耗性能
@@ -226,7 +226,7 @@ function handleSampleClick(record: StrainRecord) {
 function getLocationPath(record: StrainRecord): string {
   if (!record.freezerId || !record.position) return '-'
   
-  // 性能优化：使用全局预构建的 ID -> Name 映射字典，实现 O(1) 极速查找
+  // 使用预构建的 ID -> Name 映射字典快速查找
   const map = strain.locationMap
   const parts = [
     map[record.freezerId],

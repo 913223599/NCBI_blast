@@ -57,10 +57,10 @@ const minSeqRequired = computed(() => (isPhageMode.value ? 1 : 3))
 
 function formatModelLabel(model: string): string {
   if (molType.value === 'protein' && model === 'MFP') {
-    return 'MFP (核心蛋白快速集 · 推荐)'
+    return 'MFP (核心蛋白集 · 推荐)'
   }
   if (model === 'MFP_FULL') {
-    return 'MFP_FULL (全量 1232 模型 · 极慢)'
+    return 'MFP_FULL (全量 1232 模型 · 较慢)'
   }
   return model
 }
@@ -91,13 +91,13 @@ function formatModelLabel(model: string): string {
       <input v-model="store.config.title" class="neo-input" placeholder="留空将自动使用文件名" />
     </div>
 
-    <!-- 噬菌体 8 步科研模式专属配置 -->
+    <!-- 噬菌体分类流程配置 -->
     <template v-if="isPhageMode">
       <div class="form-group">
         <label>第 3 步：标志基因路径</label>
         <select v-model="store.config.marker_mode" class="neo-select">
-          <option value="terl">首选：大末端酶亚基 TerL (55 PHROGs HMM 精准提取)</option>
-          <option value="proteome">备选：全基因组蛋白质组树 (DIAMOND S_G，目/科级定位)</option>
+          <option value="terl">大末端酶亚基 TerL (55 PHROGs HMM 提取)</option>
+          <option value="proteome">全基因组蛋白质组树 (DIAMOND S_G，目/科级)</option>
         </select>
       </div>
 
@@ -188,7 +188,7 @@ function formatModelLabel(model: string): string {
           <label>蛋白质组树聚类算法</label>
           <select v-model="store.phageScope.proteome_tree_method" class="neo-select">
             <option value="bionj">BioNJ (经典邻接法，-ln(S_G) 进化距离)</option>
-            <option value="upgma">UPGMA (超度量外缘齐平，1 - S_G，适配环形全景图)</option>
+            <option value="upgma">UPGMA (超度量外缘齐平，1 - S_G，适配环形树)</option>
           </select>
         </div>
       </template>
@@ -200,7 +200,7 @@ function formatModelLabel(model: string): string {
         <label>分析赛道 (Track)</label>
         <select v-model="store.config.track" class="neo-select">
           <option value="auto">
-            自动智能分流 ({{ store.profile?.recommended_track === 'genome' ? '当前推荐: 全基因组 Mash' : '当前推荐: 经典比对' }})
+            自动分流 ({{ store.profile?.recommended_track === 'genome' ? '推荐: 全基因组 Mash' : '推荐: 经典比对' }})
           </option>
           <option value="genome">全基因组无对齐 (Mash MinHash + BioNJ/NJ)</option>
           <option value="gene">经典比对构树 (MSA + ML/NJ/Bayesian)</option>
@@ -209,7 +209,7 @@ function formatModelLabel(model: string): string {
 
       <template v-if="isGenomeTrack">
         <div class="track-tip">
-          全基因组模式将跳过耗时的全局 MSA，使用 Mash MinHash 在秒级计算全基因组演化距离。
+          全基因组模式跳过全局 MSA，使用 Mash MinHash 计算全基因组演化距离。
         </div>
         <div class="form-row">
           <div class="form-group">
@@ -315,7 +315,7 @@ function formatModelLabel(model: string): string {
       </label>
       <label class="chk">
         <input type="checkbox" v-model="store.config.use_cache" />
-        <span>启用阶段缓存复用 (回退重跑秒级命中)</span>
+        <span>启用阶段缓存复用 (重跑可跳过已完成步骤)</span>
       </label>
       <label class="chk">
         <input type="checkbox" v-model="store.config.midpoint_root" />
@@ -335,7 +335,7 @@ function formatModelLabel(model: string): string {
           store.isSubmitting
             ? '正在启动...'
             : isPhageMode
-              ? '启动 8 步科研建树与质检打包'
+              ? '启动完整分类建树流程'
               : '启动系统发育分析'
         }}
       </button>
@@ -346,7 +346,7 @@ function formatModelLabel(model: string): string {
         :disabled="store.isCancelling"
         @click="store.cancelActiveJob()"
       >
-        {{ store.isCancelling ? '正在强杀进程...' : '立即终止当前分析' }}
+        {{ store.isCancelling ? '正在终止...' : '终止当前分析' }}
       </button>
     </div>
   </div>

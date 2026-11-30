@@ -184,7 +184,7 @@ export const phyloApi = {
   ): Promise<PublicationRenderResponse> {
     return checkOk<PublicationRenderResponse>(
       apiPost(`/api/phylo/jobs/${encodeURIComponent(jobId)}/render-publication`, payload),
-      '离线出版级出图失败'
+      '本地矢量出图失败'
     )
   },
 

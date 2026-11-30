@@ -7,7 +7,7 @@ ani_calculator.py - 国际标准全基因组平均核苷酸一致性 (OrthoANI) 
 2. OrthoANIu 正交双向最佳对齐算法 (Lee et al., 2016; Yoon et al., 2017)
 3. 序列一致性 (ANI) 与基因组覆盖度 (Alignment Fraction, AF) 双轨解耦输出，严禁分母混杂稀释
 4. 远缘样本无同源区段时规范输出 None (显示为 -/NA)，杜绝 0%/1% 伪低值
-5. 支持系统 NCBI BLAST+ (2.16.0+) 多核安全并行流水线与纯 Python 优雅降级
+5. 支持系统 NCBI BLAST+ (2.16.0+) 多核并行与纯 Python 备用方案
 """
 
 import os
@@ -74,9 +74,9 @@ class OrthoANICalculator:
         self.min_af_threshold = min_af_threshold
         self.blastn_path = self._resolve_blastn_binary()
         if self.blastn_path:
-            logger.info(f"OrthoANI 成功定位并加载 NCBI BLASTN 引擎: {self.blastn_path}")
+            logger.info(f"OrthoANI 已定位 NCBI BLASTN 引擎: {self.blastn_path}")
         else:
-            logger.warning("未探测到本地 NCBI BLASTN，OrthoANI 将自适应平滑启用纯 Python/C 备用对齐器")
+            logger.warning("未探测到本地 NCBI BLASTN，OrthoANI 将切换为纯 Python 备用对齐器")
 
     @staticmethod
     def _is_runnable_blastn(binary_path: str) -> bool:
@@ -102,7 +102,7 @@ class OrthoANICalculator:
     @staticmethod
     def _resolve_blastn_binary() -> Optional[str]:
         """
-        多层级智能定位 NCBI BLASTN 可执行文件:
+        定位 NCBI BLASTN 可执行文件:
         1. 优先委托 ToolConfig.resolve_bio_tool("blastn")
         2. 系统环境变量 PATH (shutil.which)
         3. 项目内置打包发布目录 (dist/NCBI_BLAST_GUI/_internal/bin) 与 vendor 目录
@@ -321,7 +321,7 @@ class OrthoANICalculator:
                 total_len = 0
                 weighted_pid = 0.0
                 for h in hlist:
-                    # 检查与已选中区间的重叠（允许跨切片窗口的相邻片段无缝拼接）
+                    # 检查与已选中区间的重叠（允许跨切片窗口的相邻片段拼接）
                     overlap = any(max(h["qs"], s["qs"]) <= min(h["qe"], s["qe"]) for s in selected)
                     if not overlap:
                         selected.append(h)
@@ -384,11 +384,11 @@ class OrthoANICalculator:
         slices2: List[SliceItem]
     ) -> Dict[str, Any]:
         """
-        纯 Python 种子锚定双向切片对齐器 (无外部 BLAST+ 时的平滑高精度自备引擎):
-        1. 自动正反互补链极速判定与基准链对齐 (Auto Strand Orientation Correction)
+        纯 Python 种子锚定双向切片对齐器 (无外部 BLAST+ 时的备用实现):
+        1. 自动正反互补链判定与基准链对齐 (Auto Strand Orientation Correction)
         2. 环状染色体倍增展开 (Circular Permutation Wrap-Around Support)
-        3. K-mer 种子索引快速锚定目标物理区间
-        4. 局部核酸严格比对与正交双向验证 (Bi-directional RBH)
+        3. K-mer 种子索引定位目标物理区间
+        4. 局部核酸比对与正交双向验证 (Bi-directional RBH)
         """
         from collections import Counter
 
@@ -398,7 +398,7 @@ class OrthoANICalculator:
         if l1 == 0 or l2 == 0:
             return self._summarize_ani_metrics(s1, s2, [], l1, l2, 0, 0)
 
-        # 1. 宏观相对朝向极速采样探测 (正链 vs 反向互补链)
+        # 1. 相对朝向采样探测 (正链 vs 反向互补链)
         k_seed = 15
         sample_step = max(30, l1 // 100)
         km_sample = {clean1[i:i + k_seed] for i in range(0, min(l1 - k_seed + 1, 10000), sample_step)}
@@ -574,8 +574,8 @@ class OrthoANICalculator:
         prot_seqs2: List[Tuple[str, Any]]
     ) -> Dict[str, Any]:
         """
-        纯蛋白质组规范 OrthoAAI (严格基于双向最佳命中 BBH，以命中对数为分母)
-        适用于仅提供蛋白 FAA 而缺乏全长核苷酸序列时的自适应降级
+        纯蛋白质组规范 OrthoAAI (基于双向最佳命中 BBH，以命中对数为分母)
+        适用于仅提供蛋白 FAA 而缺乏全长核苷酸序列时的计算回退
         """
         if s1 == s2:
             return {
@@ -686,7 +686,7 @@ class OrthoANICalculator:
         max_workers: Optional[int] = None
     ) -> Dict[str, Any]:
         """
-        高并发计算全样本两两矩阵流水线
+        并发计算全样本两两矩阵
         """
         workers = self._get_safe_workers(max_workers)
         matrix: Dict[str, Dict[str, Optional[float]]] = {s1: {s2: None for s2 in sample_ids} for s1 in sample_ids}

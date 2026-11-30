@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-clusterer.py - 基于倒排索引、GPU张量与并查集 (Union-Find) 的极速正交同源聚类器
-保证同源判定逻辑与生物学规则 100% 绝对等价，同时利用 K-mer 倒排索引、长度分桶与多核并行获得极限加速。
+clusterer.py - 基于倒排索引、GPU 张量与并查集 (Union-Find) 的正交同源聚类器
+保持同源判定规则一致性，结合 K-mer 倒排索引、长度过滤与多核并行提升计算效率。
 """
 import concurrent.futures
 from typing import Dict, List, Any, Tuple, Set, Optional
@@ -293,10 +293,10 @@ class ParallelOrthologClusterer:
         cov_thresh: float = 0.5
     ) -> List[OrthologGroup]:
         """
-        执行多阶段高性能多核正交同源聚类 (与原生物学规则 100% 等价)
-        1. 快速抽取特征与预计算整型 K-mer
-        2. 倒排索引 + GPU/多核快速生成高置信候选对 (过滤 90%+ 无效组合)
-        3. 多核分块并行精确比对与并查集合并
+        执行多阶段多核正交同源聚类
+        1. 提取特征并预计算整型 K-mer
+        2. 通过倒排索引与 GPU/多核筛选候选基因对
+        3. 多核分块比对并合并并查集
         """
         all_cds_genes = self._flatten_cds_genes(sample_data)
         total_genes = len(all_cds_genes)

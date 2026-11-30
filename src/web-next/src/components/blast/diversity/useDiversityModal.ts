@@ -199,7 +199,7 @@ export function useDiversityModal(props: DiversityModalProps, emit: DiversityMod
     if (taxaList.length === 0 || isTranslating.value) return
 
     isTranslating.value = true
-    appStore.showNotification(`正在翻译 ${taxaList.length} 种物种拉丁名为规范中文译名...`, 'info')
+    appStore.showNotification(`正在翻译 ${taxaList.length} 个物种名称...`, 'info')
     try {
       const res = await apiPost('/api/diversity/translate', { taxa: taxaList })
       if (res && res.translations) {
@@ -695,7 +695,7 @@ export function useDiversityModal(props: DiversityModalProps, emit: DiversityMod
   async function exportExcel() {
     if (!taskId.value) return
     try {
-      appStore.showNotification('正在生成多工作表科研级 Excel 报告（还原界面卡片、分组及丰度矩阵）...', 'info')
+      appStore.showNotification('正在生成 Excel 分析报告...', 'info')
       const payload = {
         groups: activeGroups.value.map((g) => ({ name: g.name, pattern: g.pattern, matchedSamples: g.matchedSamples })),
         translations: translations.value,
@@ -715,7 +715,7 @@ export function useDiversityModal(props: DiversityModalProps, emit: DiversityMod
       a.click()
       document.body.removeChild(a)
       window.URL.revokeObjectURL(downloadUrl)
-      appStore.showNotification('Excel 综合分析报告已成功导出', 'success')
+      appStore.showNotification('Excel 报告已导出', 'success')
     } catch (e: unknown) {
       logger.warn('POST 导出失败，尝试 GET 回退下载:', e)
       window.open(`${API_BASE}/api/diversity/export_excel/${taskId.value}`, '_blank', 'noopener,noreferrer')

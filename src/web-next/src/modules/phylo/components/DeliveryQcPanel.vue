@@ -39,7 +39,7 @@ function downloadItol(filename: string) {
     <h3 class="panel-title">第 6-8 步：质检清单与交付导出</h3>
 
     <div v-if="!qc" class="empty-box">
-      当前展示的进化树尚未包含噬菌体交付质检报告（请先运行噬菌体 8 步分类流水线）。
+      当前进化树暂无噬菌体质检报告（请先运行噬菌体完整分类流程）。
     </div>
 
     <template v-else>
@@ -66,7 +66,7 @@ function downloadItol(filename: string) {
         </div>
       </div>
 
-      <!-- 如果 ANI 与树冲突或存在警告，支持一键退回调整参考集 -->
+      <!-- 存在冲突或警告时，支持退回调整参考集 -->
       <button
         type="button"
         v-if="!qc.ani_tree_consistent || qc.overall_status !== 'pass'"
@@ -91,13 +91,13 @@ function downloadItol(filename: string) {
         <div class="st-text">{{ qc.conclusion_en }}</div>
       </div>
 
-      <!-- 方案 C 离线出版级矢量图 + 方案 B 官方 iTOL 免费联动 -->
+      <!-- 方案 C 本地矢量出图 + 方案 B iTOL 联动 -->
       <PublicationExportCard />
 
       <!-- iTOL 注释模板逐项下载 -->
       <div v-if="qc.itol_files.length" class="itol-box">
         <div class="st-head">
-          <span>iTOL 注释模板文件 (可直接拖入 iTOL 上传区)</span>
+          <span>iTOL 注释模板文件 (可拖入 iTOL 上传区)</span>
         </div>
         <div class="itol-grid">
           <button

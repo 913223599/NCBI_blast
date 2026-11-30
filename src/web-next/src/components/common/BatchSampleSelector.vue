@@ -29,7 +29,7 @@ const props = withDefaults(defineProps<Props>(), {
   identityThreshold: 0.5,
   showThreshold: true,
   isRunning: false,
-  runButtonText: '开始全景分析',
+  runButtonText: '开始分析',
   minSelection: 2
 })
 
@@ -49,7 +49,7 @@ const showModalSelector = ref(false)
 // 模态框临时选中项
 const modalSelectedIds = ref<Set<string>>(new Set())
 
-// 已选 ID 集合用于极速比对
+// 已选 ID 集合
 const selectedIdSet = computed(() => {
   return new Set(props.modelValue.map(s => s.sample_id))
 })
@@ -244,12 +244,12 @@ function modalClearAll() {
             <polygon points="5 3 19 12 5 21 5 3" />
           </svg>
           <span v-if="isRunning" class="spinner-dot"></span>
-          {{ isRunning ? '正在全景聚类计算中...' : `${runButtonText} (${modelValue.length} 样本)` }}
+          {{ isRunning ? '正在聚类计算中...' : `${runButtonText} (${modelValue.length} 样本)` }}
         </button>
       </div>
     </div>
 
-    <!-- 2. 一体化高通量样本交互控制台 (去冗余一体化工作台) -->
+    <!-- 2. 样本选择与筛选区 -->
     <div class="available-pool-workspace">
       <!-- 过滤与批量操作工具栏 -->
       <div class="pool-toolbar">
@@ -337,12 +337,12 @@ function modalClearAll() {
             >
               清空已选
             </button>
-            <button type="button" class="btn-batch modal-trigger" @click="openModalSelector" title="打开高级大表穿梭挑选器">
+            <button type="button" class="btn-batch modal-trigger" @click="openModalSelector" title="打开批量样本选择器">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
                 <line x1="9" y1="3" x2="9" y2="21" />
               </svg>
-              高级挑选器
+              批量选择器
             </button>
           </div>
 
@@ -356,7 +356,7 @@ function modalClearAll() {
         </div>
       </div>
 
-      <!-- 样本胶囊标签滚动池 (一体化交互池：单击即选，无重复冗余) -->
+      <!-- 样本胶囊标签列表 -->
       <div class="samples-scroll-pool">
         <div 
           v-for="s in filteredSamples" 
@@ -380,20 +380,20 @@ function modalClearAll() {
 
         <!-- 无匹配结果 -->
         <div v-if="filteredSamples.length === 0" class="empty-pool-state">
-          <p v-if="selectedCategory === 'selected'">当前暂未勾选任何分析样本，请切换至“全部”或点击上方样本胶囊进行挑选</p>
+          <p v-if="selectedCategory === 'selected'">暂未勾选任何样本，请切换至“全部”或点击样本标签选择</p>
           <p v-else>未找到符合条件的样本</p>
           <button type="button" v-if="searchQuery" class="btn-reset-filter" @click="searchQuery = ''">清除搜索词</button>
         </div>
       </div>
     </div>
 
-    <!-- 4. 高级大表选择器模态弹窗 (Modal Transfer) -->
+    <!-- 4. 样本批量选择弹窗 -->
     <div v-if="showModalSelector" class="modal-backdrop" @click.self="showModalSelector = false">
       <div class="modal-container">
         <div class="modal-header">
           <div class="modal-title-group">
-            <h3>高级样本批量选择器</h3>
-            <span class="modal-subtitle">支持在海量样本库中快速过滤、排序并批量组合对比样本群</span>
+            <h3>样本批量选择器</h3>
+            <span class="modal-subtitle">在样本库中过滤、排序并批量选择对比样本</span>
           </div>
           <button type="button" class="btn-close-modal" @click="showModalSelector = false">&times;</button>
         </div>
@@ -459,7 +459,7 @@ function modalClearAll() {
           <div class="modal-footer-btns">
             <button type="button" class="btn-modal-cancel" @click="showModalSelector = false">取消</button>
             <button type="button" class="btn-modal-confirm" @click="applyModalSelection">
-              应用并确认选择 ({{ modalSelectedIds.size }})
+              确认选择 ({{ modalSelectedIds.size }})
             </button>
           </div>
         </div>

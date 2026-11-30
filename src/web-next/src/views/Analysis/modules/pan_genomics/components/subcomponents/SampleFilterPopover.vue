@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
- * SampleFilterPopover.vue - 样本显隐与高通量聚焦筛选浮层
- * 提供样本实时搜索、单株显隐切换、批量全选/反选/全不选及单株独立聚焦功能。
+ * SampleFilterPopover.vue - 样本筛选浮层
+ * 提供样本搜索、显隐切换、全选/反选/全不选及单株聚焦功能。
  */
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 
@@ -88,7 +88,7 @@ const searchableSamples = computed(() => {
       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
         <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
       </svg>
-      筛选样本
+      按样本筛选
       <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
         <polyline points="6 9 12 15 18 9" />
       </svg>

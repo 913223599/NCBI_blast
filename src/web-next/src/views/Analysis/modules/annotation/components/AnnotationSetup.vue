@@ -446,12 +446,12 @@ onMounted(() => {
       <div class="form-group">
         <label>注释引擎模式</label>
         <select v-model="form.engine" class="custom-select">
-          <option value="auto">全自动多引擎流式级联 (推荐: 主干预测 + 同源打捞 + 3D补漏)</option>
-          <option value="pharokka">Pharokka 噬菌体专用引擎 (主干基准 + 级联互补)</option>
-          <option value="prokka">Prokka 微生物标准注释引擎 (主干基准 + 级联互补)</option>
-          <option value="prodigal">Prodigal 机器学习极速 CDS 识别 (主干基准 + 级联互补)</option>
-          <option value="phold">Phold AI 3D 空间构象感知引擎 (结构折叠深度补漏)</option>
-          <option value="builtin">内置高精度多核引擎 (零依赖纯 Python 极速模式)</option>
+          <option value="auto">自动级联引擎 (推荐: 主干预测 + 同源比对 + 结构补全)</option>
+          <option value="pharokka">Pharokka (噬菌体专用)</option>
+          <option value="prokka">Prokka (微生物通用)</option>
+          <option value="prodigal">Prodigal (快速 CDS 识别)</option>
+          <option value="phold">Phold (3D 结构同源注释)</option>
+          <option value="builtin">内置 Python 引擎 (无外部依赖)</option>
         </select>
       </div>
 
@@ -475,7 +475,7 @@ onMounted(() => {
         >
           <polyline points="9 18 15 12 9 6" />
         </svg>
-        高级算法调优参数 (密码子表 / 过滤长度 / 流式级联开关)
+        高级参数 (密码子表 / 最小长度 / 流程开关)
       </button>
 
       <div v-show="showAdvanced" class="advanced-body">
@@ -497,29 +497,29 @@ onMounted(() => {
         </div>
 
         <div class="waterfall-options-box">
-          <div class="opt-box-title">多引擎流式级联与漏斗互补配置 (Streaming Waterfall Pipeline)</div>
+          <div class="opt-box-title">多引擎级联配置 (Streaming Waterfall Pipeline)</div>
           <div class="opt-checkbox-grid">
-            <label class="checkbox-label" title="开启后将按顺序流经各引擎，自动补全前序引擎标记为 hypothetical protein 的未知基因">
+            <label class="checkbox-label" title="按顺序流经各引擎，自动补全未知蛋白 (hypothetical protein)">
               <input type="checkbox" v-model="form.enable_waterfall" />
-              <span>启用多引擎流式级联互补 (推荐开启: 逐层漏斗式消除未知蛋白)</span>
+              <span>启用多引擎级联互补 (推荐: 逐层补全未知蛋白)</span>
             </label>
-            <label class="checkbox-label" title="利用 105 万权威 PhageScope 蛋白库进行多核 BLASTP 并行比对打捞">
+            <label class="checkbox-label" title="使用 PhageScope 参考蛋白库进行多核 BLASTP 比对">
               <input type="checkbox" v-model="form.enable_homology" />
-              <span>PhageScope 105万权威参考蛋白库同源打捞</span>
+              <span>PhageScope 参考蛋白库同源比对 (105万条)</span>
             </label>
-            <label class="checkbox-label" title="基于 ESMFold 三维空间折叠与 Foldseek 空间构象识别，破解同源弱的结构蛋白">
+            <label class="checkbox-label" title="基于 ESMFold 与 Foldseek 识别远缘结构同源蛋白">
               <input type="checkbox" v-model="form.enable_phold" />
-              <span>Phold AI 蛋白质三维结构折叠与空间感知增强 (Foldseek 3D补漏)</span>
+              <span>Phold 三维结构注释增强 (Foldseek)</span>
             </label>
-            <label class="checkbox-label" title="针对耐药基因、毒力因子及 Anti-CRISPR 防御逃逸系统进行深度安全审计">
+            <label class="checkbox-label" title="筛查耐药基因、毒力因子与 Anti-CRISPR 抗防御基因">
               <input type="checkbox" v-model="form.enable_safety_audit" />
-              <span>CARD耐药 / VFDB毒力 / Anti-CRISPR 生物安全性与防御系统审计</span>
+              <span>CARD 耐药 / VFDB 毒力 / Anti-CRISPR 安全筛查</span>
             </label>
-            <label class="checkbox-label" title="自动评估遗传密码表 11 / 4 / 15 编码完整性，适配重编码噬菌体">
+            <label class="checkbox-label" title="自动评估遗传密码表 11 / 4 / 15 编码完整性">
               <input type="checkbox" v-model="form.auto_select_genetic_code" />
-              <span>自动评估 11 / 4 / 15 遗传密码表（仅噬菌体/病毒自动择优）</span>
+              <span>自动评估 11 / 4 / 15 遗传密码表（仅噬菌体/病毒）</span>
             </label>
-            <label class="checkbox-label" title="启用 Pharokka --dnaapler 对闭环噬菌体基因组重新定向起始位点">
+            <label class="checkbox-label" title="启用 Pharokka --dnaapler 对闭环噬菌体基因组重排起始位点">
               <input type="checkbox" v-model="form.enable_dnaapler" />
               <span>启用 Pharokka 环状起始重排 (--dnaapler)</span>
             </label>
@@ -529,7 +529,7 @@ onMounted(() => {
             </label>
             <label class="checkbox-label" title="扫描 DefenseFinder 与 dbAPIS 抗防御/原核免疫 HMM 库">
               <input type="checkbox" v-model="form.enable_defense_scan" />
-              <span>DefenseFinder / dbAPIS 抗防御与宿主免疫因子扫描</span>
+              <span>DefenseFinder / dbAPIS 抗防御与宿主免疫扫描</span>
             </label>
           </div>
         </div>

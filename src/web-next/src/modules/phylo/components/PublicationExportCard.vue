@@ -32,7 +32,7 @@ const store = usePhyloStore()
 
 const job = computed(() => store.currentJob)
 
-// 方案 C：离线出版级渲染表单状态
+// 方案 C：本地矢量出图表单状态
 const pubLayout = ref<PublicationLayoutType>('composite')
 const pubSupportStyle = ref<PublicationSupportStyle>('dots')
 const pubLabelFormat = ref<LabelFormatType>('name_acc')
@@ -49,7 +49,7 @@ const showQueryStar = ref<boolean>(true)
 const showFigureTitle = ref<boolean>(false)
 const pubLoading = ref<boolean>(false)
 
-// 方案 B：iTOL 免费联动表单状态
+// 方案 B：iTOL 联动表单状态
 const itolTreeInput = ref<string>('')
 const itolFormat = ref<ItolExportFormatType>('pdf')
 const itolMode = ref<ItolDisplayModeType>('circular')
@@ -122,11 +122,11 @@ async function handleRenderPublication(): Promise<void> {
       store.openFigurePreview(previewTarget)
     }
     appStore.showNotification(
-      `已生成 ${res.figures.length} 个离线出版级图件 (${res.layout})，已在右侧打开预览`,
+      `已生成 ${res.figures.length} 个图件 (${res.layout})，已在右侧打开预览`,
       'success'
     )
   } catch (err) {
-    appStore.showNotification(`离线出版级出图失败: ${String(err)}`, 'error')
+    appStore.showNotification(`本地矢量出图失败: ${String(err)}`, 'error')
   } finally {
     pubLoading.value = false
   }
@@ -172,7 +172,7 @@ async function copyItolNewickText(): Promise<void> {
     const nwkText = await phyloApi.fetchItolNewickText(job.value.job_id)
     await navigator.clipboard.writeText(nwkText)
     appStore.showNotification(
-      '已复制纯 ASCII 版 Newick，请去 iTOL 上传页直接粘贴到 Tree text 框提交',
+      '已复制纯 ASCII Newick，请在 iTOL 上传页粘贴至 Tree text 提交',
       'success'
     )
   } catch (err) {
@@ -206,9 +206,9 @@ async function handlePullFromItol(): Promise<void> {
     store.refreshFigurePreviewVersion()
     if (isImagePreviewFormat(res.format) || isPdfPreviewFormat(res.format)) {
       store.openFigurePreview(res.filename)
-      appStore.showNotification(`已从官方 iTOL 拉取 ${res.filename}，已在右侧打开预览`, 'success')
+      appStore.showNotification(`已从 iTOL 拉取 ${res.filename}，已在右侧打开预览`, 'success')
     } else {
-      appStore.showNotification(`已从官方 iTOL 拉取 ${res.filename}`, 'success')
+      appStore.showNotification(`已从 iTOL 拉取 ${res.filename}`, 'success')
       window.open(phyloApi.getFigureUrl(job.value.job_id, res.filename), '_blank', 'noopener,noreferrer')
     }
   } catch (err) {
@@ -221,21 +221,21 @@ async function handlePullFromItol(): Promise<void> {
 
 <template>
   <div v-if="job && job.newick" class="pub-wrap">
-    <!-- 方案 C：本地离线出版级多环/矩形矢量出图 -->
+    <!-- 方案 C：本地矢量出图 -->
     <div class="pub-card">
       <div class="card-head">
-        <span>离线出版级矢量出图</span>
+        <span>本地矢量出图</span>
         <span class="tag-local">本地渲染 / 免联网</span>
       </div>
 
       <div class="form-row">
         <div class="field">
-          <label>出版图版式</label>
+          <label>版式布局</label>
           <select v-model="pubLayout" class="neo-select">
-            <option value="composite">复合双拼论文图 (a 全局环 + b 局部详图) [推荐]</option>
-            <option value="circular">环形多环出版树 (Circular)</option>
-            <option value="half_circular">180° 半圆扇形全景树 (双栏宽幅)</option>
-            <option value="rectangular">矩形多轨出版树 (Rectangular)</option>
+            <option value="composite">复合双拼图 (a 全局环 + b 局部详图) [推荐]</option>
+            <option value="circular">环形多环树 (Circular)</option>
+            <option value="half_circular">180° 半圆扇形树 (双栏宽幅)</option>
+            <option value="rectangular">矩形多轨树 (Rectangular)</option>
           </select>
         </div>
         <div class="field">
@@ -256,13 +256,13 @@ async function handlePullFromItol(): Promise<void> {
             <option value="nature">Nature / NPG (推荐)</option>
             <option value="lancet">The Lancet 柳叶刀</option>
             <option value="okabe_ito">Okabe-Ito (色盲安全)</option>
-            <option value="monochrome">MBE 黑白极简印刷</option>
+            <option value="monochrome">MBE 黑白印刷</option>
           </select>
         </div>
         <div class="field">
           <label>期刊栏宽预设</label>
           <select v-model="pubJournalWidth" class="neo-select">
-            <option value="auto">自适应标准画幅</option>
+            <option value="auto">自适应画幅</option>
             <option value="single_col">单栏紧凑 (89mm 比例)</option>
             <option value="double_col">双栏通栏 (183mm 比例)</option>
           </select>
@@ -271,9 +271,9 @@ async function handlePullFromItol(): Promise<void> {
 
       <div class="form-row">
         <div class="field">
-          <label>大规模环形标签密度</label>
+          <label>环形标签密度</label>
           <select v-model="pubLabelDensity" class="neo-select">
-            <option value="auto">智能适配 (N&gt;80 仅标查询株)</option>
+            <option value="auto">自动适配 (N&gt;80 仅标查询株)</option>
             <option value="smart_query">仅外圈引出标注查询株</option>
             <option value="all">全部叶节点显示标签</option>
           </select>
@@ -293,7 +293,7 @@ async function handlePullFromItol(): Promise<void> {
           <label>PNG 分辨率</label>
           <select v-model.number="pubDpi" class="neo-select">
             <option :value="300">300 DPI (期刊标准)</option>
-            <option :value="600">600 DPI (高清精印)</option>
+            <option :value="600">600 DPI (高分辨率)</option>
           </select>
         </div>
         <div class="field">
@@ -337,7 +337,7 @@ async function handlePullFromItol(): Promise<void> {
       </div>
 
       <button type="button" class="btn-primary" :disabled="pubLoading" @click="handleRenderPublication">
-        {{ pubLoading ? '正在渲染 PDF / SVG / PNG...' : '一键生成出版级 PDF / SVG / PNG' }}
+        {{ pubLoading ? '正在生成 PDF / SVG / PNG...' : '生成 PDF / SVG / PNG' }}
       </button>
 
       <div v-if="layoutGroups.length" class="figure-group-list">
@@ -389,14 +389,14 @@ async function handlePullFromItol(): Promise<void> {
       </div>
     </div>
 
-    <!-- 方案 B：免费官方 iTOL 联动出图 -->
+    <!-- 方案 B：iTOL 联动出图 -->
     <div class="pub-card">
       <div class="card-head">
-        <span>官方 iTOL 免费联动出图</span>
+        <span>iTOL 联动出图</span>
         <span class="tag-itol">免 API Key</span>
       </div>
       <div class="hint-text">
-        切勿把 .zip 直接传到 iTOL 的 Tree file 框。先点「复制 iTOL 树文本」去官网 Tree text 粘贴（或上传 .nwk），打开树后再解压 .zip 拖入注释 txt，最后粘贴 Tree ID 回填拉图。
+        请勿直接上传 .zip 至 Tree file。请先复制或上传 .nwk 打开树，再解压 .zip 拖入注释 txt，最后粘贴 Tree ID 拉图。
       </div>
 
       <div class="btn-pair">
@@ -439,7 +439,7 @@ async function handlePullFromItol(): Promise<void> {
       </label>
 
       <button type="button" class="btn-itol-pull" :disabled="itolLoading" @click="handlePullFromItol">
-        {{ itolLoading ? '正在连接 iTOL 导出成图...' : '从 iTOL 自动拉取出图' }}
+        {{ itolLoading ? '正在从 iTOL 导出...' : '从 iTOL 拉取出图' }}
       </button>
 
       <div v-if="itolExports.length" class="itol-export-list">

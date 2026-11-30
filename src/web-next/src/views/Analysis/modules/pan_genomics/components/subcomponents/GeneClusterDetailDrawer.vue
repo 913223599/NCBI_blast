@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
- * GeneClusterDetailDrawer.vue - 基因家族跨样本全景比对详细抽屉组件
- * 支持指定对照基准样本、氨基酸长度增删截短差、基因组物理位置坐标及功能产物全景比对。
+ * GeneClusterDetailDrawer.vue - 基因家族跨样本比对抽屉组件
+ * 支持选择参考株，对比氨基酸长度差异、物理位置及功能产物注释。
  */
 import { ref, watch } from 'vue'
 import { getCatColor, getCategoryChinese, getAminoAcidVariation } from '../../utils/pangenomeVariants'

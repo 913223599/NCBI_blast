@@ -117,7 +117,7 @@ class PanGenomicsSummary(BaseModel):
 
 
 class PanGenomicsResult(BaseModel):
-    """泛基因组与多维交叉对比完整结果"""
+    """泛基因组与比较分析完整结果"""
     task_id: str
     created_at: str
     summary: PanGenomicsSummary
@@ -154,8 +154,8 @@ class PanGenomicsResult(BaseModel):
     trna_profiles: Dict[str, List[Dict[str, Any]]]  # sample_id -> [tRNA items]
     amg_pathway_distributions: Optional[Dict[str, Dict[str, int]]] = None
     
-    # 6. 功能大类全景热图与宏观分布
+    # 6. 功能分类分布统计
     category_distributions: Dict[str, Dict[str, int]]  # sample_id -> { category: count }
 
-    # 7. AI/规则驱动的科研综合评估报告
+    # 7. 规则综合评估报告
     scientific_synthesis_report: Dict[str, Any]

@@ -1,12 +1,9 @@
 <script setup lang="ts">
 /**
- * WorkspaceBiologicalInterpretation.vue - 旗舰组合图 4: Four-Dimensional Evidence Stack & Decision Engine
- * (四维分层证据堆栈与科研决策模型)
- * 
- * 遵循 Nature / Science / Cell (N/S/C) 组学组合图语法 (Figure Grammar):
- * 1. 保留独立证据维度 (Genome + Function + Receptor + Safety/Phenotype)，拒绝单一模糊综合分
- * 2. 顶层群体证据综合看板 (Evidence Synthesis Board)
- * 3. 底层分层证据堆栈 (Layered Evidence Stack) ↔ 科研行动决策引擎 (Action Recommendation Engine)
+ * WorkspaceBiologicalInterpretation.vue - 生物学功能与安全解读
+ * 1. 保留独立证据维度 (Genome + Function + Receptor + Safety/Phenotype)
+ * 2. 群体证据综合看板 (Evidence Synthesis Board)
+ * 3. 分层证据堆栈 (Layered Evidence Stack) 与行动建议
  */
 import { computed } from 'vue'
 import type { ArmsRaceEntry, OrthologCluster, PhageLifestyleEntry } from '../types'
@@ -96,51 +93,51 @@ const pairwiseComparison = computed(() => {
     .filter(Boolean)
     .join('；')
 
-  // 6. 分层科学判定 (Stratified Scientific Verdict)
+  // 6. 分层判定
   let verdict = '中度演化分化菌株 (Divergent Lineages)'
   let verdictTag = 'Divergent Pair'
   let verdictClass = 'verdict-blue'
-  let interpretation = '两株噬菌体在全基因组宏观距离与功能基因家族均表现出标准的协同演化分化。'
+  let interpretation = '两株噬菌体在基因组距离与功能基因家族上均存在一定分化。'
 
   if (ani >= 85 && tailIdent < 50) {
     verdict = bothSafe
       ? '近缘骨架 / 受体正交互补组合 (Genome-conserved / Receptor-divergent)'
-      : '受体正交互补组合（含生物安全警示，需去风险改造或复核）'
+      : '受体正交互补组合（含生物安全警示，需改造或复核）'
     verdictTag = bothSafe ? '理想协同候选' : '受体互补 / 安全受限'
     verdictClass = bothSafe ? 'verdict-emerald' : 'verdict-amber'
-    interpretation = `两株噬菌体共享高达 ${ani.toFixed(1)}% 的主基因组骨架，宿主识别结构域分化度高达 ${(100 - tailIdent).toFixed(1)}%。${bothSafe ? '预测可安全联合拓宽杀菌谱。' : `但注意生物安全门控拦截：${pairRiskSummary}。`}`
+    interpretation = `两株噬菌体基因组骨架相似度为 ${ani.toFixed(1)}%，宿主识别结构域分化度为 ${(100 - tailIdent).toFixed(1)}%。${bothSafe ? '预测可联合拓宽杀菌谱。' : `存在安全提示：${pairRiskSummary}。`}`
   } else if (ani >= 95 && tailIdent >= 90) {
     verdict = '高度近缘同源株 (Highly Redundant Pair)'
     verdictTag = bothSafe ? '冗余变体' : '同源冗余 / 含风险'
     verdictClass = bothSafe ? 'verdict-gray' : 'verdict-amber'
-    interpretation = `全基因组与宿主受体结合区一致性均 ≥ 90%，在宿主范围与生物学表型上高度重叠。${bothSafe ? '无需重复进行耗时体外实验。' : `此外触发安全门控：${pairRiskSummary}。`}`
+    interpretation = `全基因组与宿主受体结合区一致性均 ≥ 90%，在宿主范围与表型上高度重叠。${bothSafe ? '无需重复体外实验。' : `此外触发安全提示：${pairRiskSummary}。`}`
   } else if (!bothSafe) {
     verdict = '含溶原 / 耐药 / 毒力生物安全风险组合 (Biosafety Gate)'
     verdictTag = safeStatus1 === 'risk' || safeStatus2 === 'risk' ? '安全风险' : '待核查'
     verdictClass = 'verdict-amber'
-    interpretation = `生物安全审计发现风险信号：${pairRiskSummary}。在临床治疗应用前必须剔除危险毒株，或经基因工程敲除整合酶/转座与毒力相关元件后方可复评。`
+    interpretation = `安全筛查发现风险：${pairRiskSummary}。用于治疗前需剔除风险株或敲除相关元件后复评。`
   }
 
-  // 7. 推荐科研下一步行动 (Recommended Next Action)
+  // 7. 推荐下一步行动
   let actions: Array<{ categoryLabel: string; text: string; type: 'green' | 'yellow' | 'blue' }> = []
   const confidence = 'High (高置信度)'
 
   if (ani >= 95 && tailIdent >= 90) {
     actions = [
-      { categoryLabel: '优先建议', text: `建议优先挑选安全评分更优的代表株 [${safeStatus1 === 'safe' ? name1 : name2}] 进行后续表型验证`, type: 'green' },
-      { categoryLabel: '归档监控', text: `另一同源株作为克隆变体备份监控，无需在初期投入重复的体外耗时实验`, type: 'yellow' },
-      { categoryLabel: '精细排查', text: '若两株在宿主谱裂解范围上存在微弱差异，应重点排查 Tail fibre 局部点突变', type: 'blue' }
+      { categoryLabel: '优先建议', text: `优先选择安全评估更优的代表株 [${safeStatus1 === 'safe' ? name1 : name2}] 进行表型验证`, type: 'green' },
+      { categoryLabel: '归档监控', text: `另一同源株可作备份，初期无需重复体外实验`, type: 'yellow' },
+      { categoryLabel: '精细排查', text: '若两株裂解谱存在微弱差异，可排查 Tail fibre 局部点突变', type: 'blue' }
     ]
   } else if (ani >= 80 && tailIdent < 60) {
     actions = [
-      { categoryLabel: '联合制剂', text: bothSafe ? `强烈建议将 [${name1}] 与 [${name2}] 共同纳入多价噬菌体生物制剂配对候选库` : `两株具备受体互补价值，但须先解除安全门控阻塞（${pairRiskSummary}）方可进入制剂库`, type: bothSafe ? 'green' : 'yellow' },
-      { categoryLabel: '表型验证', text: '建议针对两株样本开展体外交叉裂解谱实验 (Cross-infection Matrix Assay)', type: 'blue' },
-      { categoryLabel: '序列比对', text: '对 Tail/RBP 区域进行多重序列比对，定位受体结合结构域 (RBD) 的关键突变位点', type: 'yellow' }
+      { categoryLabel: '联合制剂', text: bothSafe ? `建议将 [${name1}] 与 [${name2}] 纳入多价噬菌体制剂候选组合` : `两株具备受体互补价值，须先处理安全风险（${pairRiskSummary}）后再纳入制剂`, type: bothSafe ? 'green' : 'yellow' },
+      { categoryLabel: '表型验证', text: '开展两株样本的体外交叉裂解谱实验 (Cross-infection Matrix Assay)', type: 'blue' },
+      { categoryLabel: '序列比对', text: '对 Tail/RBP 区域进行多序列比对，定位受体结合结构域 (RBD) 突变位点', type: 'yellow' }
     ]
   } else {
     actions = [
-      { categoryLabel: '独立表征', text: '两株噬菌体分属不同亚群，建议作为独立系统发育分支进行全套表型表征', type: 'green' },
-      { categoryLabel: '动力学测定', text: '分别测定两株噬菌体的一步生长曲线（潜伏期与裂解量指标）', type: 'blue' }
+      { categoryLabel: '独立表征', text: '两株分属不同亚群，建议分别进行表型测定', type: 'green' },
+      { categoryLabel: '动力学测定', text: '分别测定两株噬菌体的一步生长曲线（潜伏期与裂解量）', type: 'blue' }
     ]
   }
 
@@ -177,10 +174,10 @@ const pairwiseComparison = computed(() => {
     <div class="academic-panel synthesis-board-panel">
       <div class="panel-header">
         <div class="title-with-tag">
-          <span class="panel-tag">Figure 4 Flagship</span>
-          <h3>多组学群体证据综合看板 (Evidence Synthesis Board)</h3>
+          <span class="panel-tag">Figure 4</span>
+          <h3>生物学功能与安全解读 (Evidence Synthesis Board)</h3>
         </div>
-        <span class="panel-subtip">点击任意样本或样本对可生成四维分层证据堆栈与科研决策</span>
+        <span class="panel-subtip">选择样本或样本对以查看四维分层证据与配对建议</span>
       </div>
 
       <div class="board-table-wrap">
@@ -190,7 +187,7 @@ const pairwiseComparison = computed(() => {
               <th>噬菌体样本 (Sample)</th>
               <th>生活史预测 (Lifestyle)</th>
               <th>治疗安全性</th>
-              <th>攻防武器 (Acr)</th>
+              <th>抗防御基因 (Acr)</th>
               <th>耐药/毒力 (AMR/VF)</th>
               <th>宿主识别策略</th>
               <th>操作</th>
@@ -258,12 +255,12 @@ const pairwiseComparison = computed(() => {
 
     <!-- 下层双看板: 四维分层证据堆栈 (左) + 决策引擎与代谢自适应区 (右) -->
     <div class="bio-bottom-grid">
-      <!-- Panel B: 四维分层证据堆栈 (Four-Dimensional Evidence Stack) -->
+      <!-- Panel B: 四维分层证据 (Four-Dimensional Evidence Stack) -->
       <div class="academic-panel comparison-card-panel">
         <div class="panel-header">
           <div class="title-with-tag">
             <span class="panel-tag">Evidence Stack</span>
-            <h3>分层科研证据堆栈 (Four-Dimensional Evidence Stack)</h3>
+            <h3>四维分层证据 (Four-Dimensional Evidence Stack)</h3>
           </div>
           <span class="focus-pair-text" v-if="pairwiseComparison">
             {{ pairwiseComparison.name1 }} ↔ {{ pairwiseComparison.name2 }}
@@ -332,21 +329,21 @@ const pairwiseComparison = computed(() => {
         </div>
 
         <div class="empty-card-placeholder" v-else>
-          <p>请在上方【多组学证据看板】中选择任意两个样本，系统将自动生成四维独立证据链与科研推论。</p>
+          <p>请在上方表格中选择两个样本，生成四维证据对比。</p>
         </div>
       </div>
 
-      <!-- Panel C: 科研决策引擎与下一步行动指南 -->
+      <!-- Panel C: 后续行动建议 -->
       <div class="academic-panel decision-engine-panel">
         <div class="panel-header">
           <div class="title-with-tag">
             <span class="panel-tag">Decision Engine</span>
-            <h3>科研决策引擎与下一步行动建议 (Recommended Next Actions)</h3>
+            <h3>后续行动建议 (Recommended Next Actions)</h3>
           </div>
         </div>
 
         <div class="decision-body" v-if="pairwiseComparison">
-          <!-- 推荐科研行动列表 -->
+          <!-- 推荐行动列表 -->
           <div class="action-items-list">
             <div 
               v-for="(act, idx) in pairwiseComparison.actions" 
@@ -359,7 +356,7 @@ const pairwiseComparison = computed(() => {
             </div>
           </div>
 
-          <!-- 代谢基因自适应推断 -->
+          <!-- 代谢基因结论 -->
           <div class="amg-suppression-box" v-if="totalAmgCount === 0">
             <div class="supp-icon">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -369,14 +366,14 @@ const pairwiseComparison = computed(() => {
               </svg>
             </div>
             <div class="supp-content">
-              <h4>辅助代谢基因 (AMG) 自适应结论</h4>
-              <p>群体中未检测到宿主辅助代谢基因簇（AMG=0），提示该群噬菌体采取标准专性快速裂解模式，未演化出重塑宿主碳氮代谢的额外代谢负担。</p>
+              <h4>辅助代谢基因 (AMG) 结论</h4>
+              <p>群体中未检测到宿主辅助代谢基因（AMG=0），提示该群体采用常规裂解周期，未携带宿主代谢重塑基因。</p>
             </div>
           </div>
         </div>
 
         <div class="empty-card-placeholder" v-else>
-          <p>锁定对比样本对后，决策引擎将自动给出体外实验、测序验证与鸡尾酒制备行动建议。</p>
+          <p>选定对比样本对后，将显示实验验证与配伍建议。</p>
         </div>
       </div>
     </div>

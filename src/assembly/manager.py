@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-AssemblyManager - 纯净版基因组组装管理器
-全面收敛于 NGCS (Neural Genome Coordinate System) 组装引擎，提供高保真基因组拼接与指标解析服务。
+AssemblyManager - 基因组组装管理器
+基于 NGCS (Neural Genome Coordinate System) 组装引擎，提供基因组拼接与指标解析服务。
 """
 
 import asyncio
@@ -21,8 +21,8 @@ from src.core.bio_services.checkv_service import run_checkv_quality
 
 class AssemblyManager:
     """
-    轻量级高效基因组组装管理器
-    专注于 NGCS 核心组装流程调度与任务生命周期管理
+    基因组组装管理器
+    负责 NGCS 组装流程调度与任务生命周期管理
     """
     def __init__(self, project_root: Path):
         self.project_root = project_root

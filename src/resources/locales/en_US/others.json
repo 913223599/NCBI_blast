@@ -56,7 +56,7 @@
   "placeholder_dict_search": "Enter English or Chinese to search...",
   "placeholder_model_key": "Model Key (e.g. qwen-max-0522)",
   "placeholder_model_name": "Display Name",
-  "set_ai_desc": "Configure DashScope API for intelligent biological translation.",
+  "set_ai_desc": "Configure DashScope API for biological term translation.",
   "set_ai_model": "Select AI Model",
   "set_ai_model_desc": "Select the underlying LLM engine for translation",
   "set_ai_pan": "AI & Translation",
@@ -67,7 +67,7 @@
   "set_dict_search": "Search Entries",
   "set_dict_title": "Dictionary & Corrections",
   "set_model_mgr": "Model Management",
-  "set_model_mgr_desc": "Manage DashScope model list, add new ones or remove redundant ones",
+  "set_model_mgr_desc": "Manage DashScope model list (add or remove models)",
   "set_sys_pan": "System Params",
   "set_sys_path": "Local BLAST Path",
   "set_sys_threads": "Max Threads",
@@ -105,6 +105,6 @@
   "title_fix_trans": "Correct Translation",
   "title_retry_task": "Task Retry Confirmation",
   "use_ai_label": "Enable AI Translation/Explain",
-  "welcome_subtitle": "Professional Sequence Analysis Suite",
-  "welcome_title": "Welcome to NCBI BLAST Pro"
+  "welcome_subtitle": "Local Sequence Alignment & Genome Analysis Tool",
+  "welcome_title": "Welcome to NCBI Bio-Station"
 }

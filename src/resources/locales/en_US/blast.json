@@ -3,7 +3,7 @@
     "blast.btn.run": "▶ Run Alignment",
     "blast.btn.trans": "AI Translate",
     "blast.hist.clear": "Clear All",
-    "blast.hist.empty": "Ready. Select history or start a new task.",
+    "blast.hist.empty": "No history yet. Select a record or start a new task.",
     "blast.hist.title": "History",
     "blast.input.drop": "Click or Drop FASTA",
     "blast.input.file": "Batch Files",

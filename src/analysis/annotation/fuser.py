@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 功能注释特征融合与互补引擎 (AnnotationFuser)
-负责在多引擎级联流水线中，针对前序引擎未注释或仅有部分特征的 CDS，
-执行漏斗式属性互补、证据链整合、功能大类自动归并与置信度审计。
+负责在多引擎串联流水线中，对前序引擎未注释或特征不全的 CDS 执行属性补全、证据整合与功能分类。
 """
 import logging
 from typing import ClassVar, Dict, List, Any, Optional, Tuple
@@ -139,7 +138,7 @@ class AnnotationFuser:
         overlap_threshold: float = 0.7
     ) -> Tuple[List[FeatureItem], int]:
         """
-        基于物理坐标重叠度对两组特征进行流式互补
+        基于物理坐标重叠度对两组特征进行互补合并
         """
         updated_count = 0
         
@@ -193,7 +192,7 @@ class AnnotationFuser:
         full_seq: str,
         features: List[FeatureItem]
     ) -> AnnotationSummary:
-        """统计并生成全套基因组注释指标摘要"""
+        """统计并生成基因组注释指标摘要"""
         from .builtin_annotator import BuiltinAnnotator
 
         total_len = sum(records_len_dict.values())
@@ -371,8 +370,8 @@ class AnnotationFuser:
     @classmethod
     def integrate_safety_audit(cls, features: List[Any], safety_audit: Dict[str, Any]) -> int:
         """
-        将生物安全审计与 Anti-CRISPR/抗防御逃逸因子深度反向回写融合至各 FeatureItem (兼容对象与字典)，
-        把假定蛋白直接升级为明确的生物学功能描述 (如 anti-CRISPR / anti-defense protein)，并在注释记录中保留实验证据。
+        将生物安全审计与 Anti-CRISPR/抗防御相关基因结果回写至各 FeatureItem (兼容对象与字典)，
+        将假定蛋白更新为对应功能描述 (如 anti-CRISPR / anti-defense protein)，并在注释记录中保留检出证据。
         """
         if not safety_audit or not features:
             return 0

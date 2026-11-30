@@ -1,8 +1,7 @@
 /**
- * lifestyleDisplay.ts - 泛基因组生活史四态与治疗生物安全三态统一展示工具
+ * lifestyleDisplay.ts - 泛基因组生活史与治疗安全状态映射工具
  *
- * 为全景图谱、多组学综合看板、鸡尾酒去冗余、Canvas/SVG 导出器提供单一可信源，
- * 避免各组件对 Lytic/Temperate/Uncertain/Unknown 及 AMR/VF 安全门控逻辑重复定义。
+ * 为图谱、综合看板、去冗余与导出器提供统一映射，避免各组件重复定义。
  */
 import type { ArmsRaceEntry, LifestyleMarkerEntry, PhageLifestyleEntry } from '../types'
 
@@ -174,7 +173,7 @@ export function getSafetyMeta(
   const reason =
     life?.risk_reasons?.join('；') ||
     life?.explanation ||
-    '存在温和溶原元件、耐药基因或毒力因子，严禁直接用于临床治疗'
+    '检出溶原元件、耐药或毒力基因，不宜直接用于治疗'
 
   return {
     status: 'risk',

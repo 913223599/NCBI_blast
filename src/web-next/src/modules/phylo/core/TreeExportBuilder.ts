@@ -1,5 +1,5 @@
 /**
- * TreeExportBuilder.ts - 构建完整无裁切的系统发育树发表级导出 SVG
+ * TreeExportBuilder.ts - 构建无裁切的系统发育树导出 SVG
  */
 import type { LayoutBounds } from './TreeLayout'
 import type { PhyloTreeModel } from './TreeModel'

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * AnalysisView - 组装分析工作台入口
- * 职责：提供组装后的深度分析工具集（全场景共线性分析、序列交互式可视化、全基因组功能注释）
+ * 职责：提供组装后的分析工具集（多场景共线性分析、序列可视化、全基因组功能注释）
  * 遵循模块化设计，每个工具为一个独立的子组件。
  */
 import { computed, defineAsyncComponent, ref, watch } from 'vue'
@@ -336,8 +336,8 @@ function handleOpenStructureFromPhage(payload: { taskId: string; taskName: strin
         :initial-name="viewerInitialName"
       />
       <div v-else class="workspace-placeholder">
-        <h2>{{ tools.find((t) => t.id === activeTool)?.title }} 模块开发中</h2>
-        <p>正在拉取 {{ activeTool }} 算法引擎，请稍候...</p>
+        <h2>{{ tools.find((t) => t.id === activeTool)?.title }} 模块未就绪</h2>
+        <p>正在加载 {{ activeTool }} 模块，请稍候...</p>
       </div>
     </template>
   </WorkbenchHubLayout>

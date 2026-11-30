@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 AssemblerStep - NGCS 基因组组装核心步骤封装
-全面采用 NGCS (Neural Genome Coordinate System) 作为核心拼接引擎。
-支持二代 (Native C++20 欧拉残差流) 与 三代 (连续谱流形与 SIMD-POA) 测序数据的高保真组装。
+基于 NGCS (Neural Genome Coordinate System) 执行拼接。
+支持二代 (Native C++20 欧拉残差流) 与三代 (连续谱流形与 SIMD-POA) 测序数据组装。
 """
 
 import asyncio
@@ -35,10 +35,10 @@ _LONG_READ_BANNER_KEYS: Tuple[str, ...] = (
 # 表驱动进度遥测规则：(任意命中关键词元组, 进度百分比, 中文阶段描述)
 _HYBRID_PROGRESS_RULES: Tuple[Tuple[Tuple[str, ...], int, str], ...] = (
     (("[NGCS PRODUCTION HYBRID ENGINE]", "[Phase 00a]", "Fastp Quality Control"), 20, "二代短读长质控与接头过滤 (fastp)..."),
-    (("Short-Read High-Fidelity Unitig Assembly", "[Phase 00b]", "Residual Eulerian"), 35, "二代短读长 0-Indel Unitig 图拓扑构建..."),
+    (("Short-Read High-Fidelity Unitig Assembly", "[Phase 00b]", "Residual Eulerian"), 35, "二代短读长 0-Indel Unitig 图构建..."),
     (("[Phase 01]", "[Phase 02]", "De Bruijn"), 50, "欧拉残差流图化简与 Unitig 提取..."),
-    (("Long-Read Physical Bridging", "[Phase 02] Ingested", "minimap2"), 70, "三代长读长物理跨越与重复区桥接..."),
-    (("Synthesizing Chromosome Scaffolds", "[Phase 03]", "Circular closure"), 88, "染色体级骨架合成与环化闭环 (Loop Closure)..."),
+    (("Long-Read Physical Bridging", "[Phase 02] Ingested", "minimap2"), 70, "三代长读长跨越与重复区桥接..."),
+    (("Synthesizing Chromosome Scaffolds", "[Phase 03]", "Circular closure"), 88, "骨架合成与环化闭环 (Loop Closure)..."),
     (("Hybrid Assembly complete", "[SUCCESS]"), 98, "混合组装完成，生成组装报告与指标..."),
 )
 
@@ -49,15 +49,15 @@ _LONG_READ_PROGRESS_RULES: Tuple[Tuple[Tuple[str, ...], int, str], ...] = (
     (("[Phase 03]", "Disentangling Independent Molecular"), 55, "基因组子图聚类与流形分离..."),
     (("Solving Graph Laplacian", "Solving contiguous genomic backbones"), 65, "重叠图谱分析与骨架排序..."),
     (("[Phase 04]", "Executing Disjoint-Circular Scaffolding", "Scaffolding Complete:"), 80, "重叠群支架连接与分相解离..."),
-    (("[Phase 05]", "Unified Post-Processing"), 88, "全局拓扑治理、发卡解离与闭环环化 (AssemblyPostProcessor)..."),
-    (("[Phase 06]", "Consensus Polishing", "SIMD-POA Consensus Engine"), 94, "染色体全长一致性序列打磨校正..."),
-    (("Post-Polish Manifold Deduplication", "Restored"), 97, "打磨后双倍流形去冗余与产物整理..."),
+    (("[Phase 05]", "Unified Post-Processing"), 88, "图化简、发卡解离与环化闭环 (AssemblyPostProcessor)..."),
+    (("[Phase 06]", "Consensus Polishing", "SIMD-POA Consensus Engine"), 94, "一致性序列校正 (SIMD-POA)..."),
+    (("Post-Polish Manifold Deduplication", "Restored"), 97, "校正后序列去冗余与产物整理..."),
     (("Assembly complete", "[SUCCESS]"), 98, "组装完成，生成组装报告与指标..."),
 )
 
 _SHORT_READ_PROGRESS_RULES: Tuple[Tuple[Tuple[str, ...], int, str], ...] = (
     (("[Phase 00a]", "Fastp Quality Control"), 10, "测序数据质控与接头修剪 (Fastp)..."),
-    (("[Phase 00c]", "BayesHammer"), 18, "SPAdes BayesHammer 高保真读段纠错中..."),
+    (("[Phase 00c]", "BayesHammer"), 18, "SPAdes BayesHammer 读段纠错中..."),
     (("[Phase 00b]", "Residual Eulerian"), 25, "K-mer 频数统计与图分解..."),
     (("[Phase 01]",), 35, "读长流式载入与构建..."),
     (("[Phase 02]",), 50, "De Bruijn 图构建与欧拉路径求解..."),
@@ -97,11 +97,11 @@ def _match_ngcs_progress(
 class AssemblerStep(BaseAssemblyStep):
     """
     NGCS 基因组组装步骤封装
-    核心特性：
-    1. 全面基于 NGCS 架构：二代欧拉残差流 + 三代流形谱图拓扑与 SIMD-POA 分层打磨。
-    2. 多平台自适应路由：自动分流 Illumina/MGI 短读长双端与 Nanopore/PacBio 长读长单分子数据。
-    3. 流式进度遥测感知：实时捕获并解析底层多阶段日志，同步回传细粒度执行状态。
-    4. 学术级指标收割：计算加权平均深度、N50、环状拓扑结构、GC 含量与 Contigs 分布。
+    主要功能：
+    1. 封装 NGCS 引擎调用：支持二代短读长、三代长读长及混合组装模式。
+    2. 平台路由：自动选择 Illumina/MGI、Nanopore/PacBio 或混合组装流程。
+    3. 进度解析：读取底层多阶段日志并回传执行进度。
+    4. 指标统计：解析加权平均深度、N50、环状结构、GC 含量与 Contig 分布。
     """
 
     def is_completed(self) -> bool:
@@ -447,8 +447,8 @@ class AssemblerStep(BaseAssemblyStep):
 
     def _parse_assembly_stats(self, fasta_path: Path, work_dir: Optional[Path] = None) -> Dict[str, Any]:
         """
-        统一权威对接 NGCS 引擎产出的 assembly_manifest.json 与 assembly.fasta 指标
-        优先直接复用 NGCS 底层计算的真实深度、N50、环状结构与片段指标，杜绝业务层重复造轮子。
+        优先读取 NGCS 引擎产出的 assembly_manifest.json 指标（深度、N50、环状状态等），
+        缺失时基于 assembly.fasta 重新计算统计量。
         """
         stats: Dict[str, Any] = {
             "total_length": 0,

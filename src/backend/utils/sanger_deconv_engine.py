@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-Sanger 测序色谱峰图质量分析与智能解峰引擎 (Sanger Trace & Peak Deconvolution Engine)
+Sanger 测序色谱峰图质量分析与解峰引擎 (Sanger Trace & Peak Deconvolution Engine)
 支持：
 1. AB1 四通道荧光信号解析 (DATA9-12, FWO_1, PLOC1, PBAS1, PCON1)
 2. 质量滑动窗口裁剪与质控评分
 3. 次峰占比与信噪比统计
 4. 杂合 InDel 移码错位检测与相位位移解卷积 (Shift-Subtraction Deconvolution)
-5. 复合模板 / 混合菌主优势菌纯净序列提取与 IUPAC 简并序列生成
+5. 复合模板 / 混合菌主优势菌序列提取与 IUPAC 简并序列生成
 6. ZIP 压缩包批量并发处理
 """
 
@@ -46,7 +46,7 @@ class SangerDeconvEngine:
 
     @classmethod
     def parse_single_ab1_bytes(cls, ab1_bytes: bytes, filename: str = "sample.ab1", trim_q: int = 20) -> Dict[str, Any]:
-        """从内存字节解析单个 AB1 文件并执行全面质控与解峰诊断"""
+        """从内存字节解析单个 AB1 文件并执行质控与解峰分析"""
         try:
             record = AbiIO.AbiIterator(io.BytesIO(ab1_bytes)).__next__()
         except Exception as exc:
@@ -194,7 +194,7 @@ class SangerDeconvEngine:
 
         alleles = []
         if is_indel:
-            # InDel 杂合移码：通过相位位移解卷积拆分 (数学保真度极高，双链均可在 NCBI 获得极高分)
+            # InDel 杂合移码：通过相位位移解卷积拆分
             allele_a, allele_b = cls._deconvolute_indel_alleles(trimmed_primary_str, best_shift)
             alleles.append({
                 "allele_id": "Allele_A",
@@ -227,19 +227,19 @@ class SangerDeconvEngine:
                 "type": "secondary"
             })
         elif diagnosis_category == 'MIXED_TEMPLATE':
-            # 复合模板 / 双菌混合：提取高保真主优势菌，避免在主峰栅格上机械碎拼次峰产生嵌合假序列
+            # 复合模板 / 双菌混合：提取主优势菌序列，避免在主峰栅格上拼接次峰产生嵌合序列
             alleles.append({
                 "allele_id": "Primary_Dominant",
-                "label": "真·主优势菌序列 (高保真)",
+                "label": "主优势菌序列",
                 "sequence": trimmed_primary_str,
                 "length": len(trimmed_primary_str),
                 "type": "primary"
             })
         else:
-            # 纯净单峰正常样本：仅输出真·主峰纯净序列 (过滤机器误判)
+            # 单峰正常样本：仅输出主峰序列 (过滤机器误判)
             alleles.append({
                 "allele_id": "Primary_Clean",
-                "label": "真·主峰纯净序列 (过滤机器误判)",
+                "label": "主峰序列 (已质量裁剪)",
                 "sequence": trimmed_primary_str,
                 "length": len(trimmed_primary_str),
                 "type": "primary"
@@ -355,21 +355,21 @@ class SangerDeconvEngine:
         if avg_sec_ratio < 0.16 and high_sec_pct < 15.0:
             return (
                 "CLEAN_SINGLE",
-                "单峰极佳：色谱图纯净，次峰极少，属于高质量单一纯培养物。",
-                "常规质量裁剪后即可直接用于高精度 BLAST 比对与建树。"
+                "单峰信号清晰：色谱图基线稳定，次峰极少，符合单一培养物特征。",
+                "质量裁剪后可直接用于 BLAST 比对与系统发育分析。"
             )
         elif is_indel:
             shift_text = f"+{indel_shift}" if indel_shift > 0 else f"{indel_shift}"
             return (
                 "HETERO_INDEL",
                 f"杂合 InDel 移码错位：检测到显著的固定相移 ({shift_text} bp, 错位匹配度 {indel_rate*100:.0f}%)，系 rRNA 多拷贝异质性或插入缺失杂合导致。",
-                "通过相位位移减法解卷积完美拆分为两条单倍型序列 (Allele A 与 Allele B)。"
+                "通过相位位移减法解卷积拆分为两条单倍型序列 (Allele A 与 Allele B)。"
             )
         elif avg_sec_ratio >= 0.40 and high_sec_pct >= 55.0:
             return (
                 "MIXED_TEMPLATE",
                 "复合模板 / 混合菌群：全长次峰重叠弥散，系 2 种菌株混合扩增。",
-                "已提取高保真【主优势菌序列】送检（避免主峰栅格碎拼次峰产生嵌合假序列导致 No Hits）。"
+                "已提取主优势菌序列用于后续比对（避免拼接次峰产生嵌合假序列）。"
             )
         elif high_sec_pct >= 20.0:
             return (
@@ -381,7 +381,7 @@ class SangerDeconvEngine:
             return (
                 "LOW_SNR",
                 "低信噪比 / 末端衰减：信号存在基线抬升或弱荧光杂峰。",
-                "强化质量裁剪阈值后提取高置信度核心区。"
+                "提高质量裁剪阈值后提取高置信度核心区。"
             )
 
     @classmethod
@@ -403,7 +403,7 @@ class SangerDeconvEngine:
 
     @classmethod
     def _sample_trace_data(cls, raw_traces: Dict[str, np.ndarray], max_points: int = 2500) -> Dict[str, Any]:
-        """将庞大的色谱点进行均匀采样，以轻量级 JSON 传递给前端 Canvas 快速渲染"""
+        """对色谱采样点进行均匀降采样，用于前端 Canvas 渲染"""
         trace_len = len(raw_traces.get('A', []))
         if trace_len == 0:
             return {"length": 0, "step": 1, "traces": {}}

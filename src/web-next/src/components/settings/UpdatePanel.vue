@@ -226,7 +226,7 @@ onMounted(() => {
         </div>
         <div>
           <h2>软件在线更新</h2>
-          <p class="desc">直接同步 GitHub 官方仓库的最新发布与算法修正，支持安全暂存、分支比对与热重启。</p>
+          <p class="desc">从 GitHub 仓库拉取最新代码与更新，支持本地修改暂存与重启应用。</p>
         </div>
       </div>
     </header>
@@ -285,7 +285,7 @@ onMounted(() => {
         <div class="workspace-tag" :class="{ 'has-conflict': hasConflicts, 'has-mod': !hasConflicts && currentInfo?.has_uncommitted_changes }">
           <span class="ws-dot"></span>
           <span v-if="hasConflicts">检测到 {{ conflictFiles.length || currentInfo?.conflict_files?.length || 1 }} 个未合并冲突文件</span>
-          <span v-else>{{ currentInfo?.has_uncommitted_changes ? '工作区有本地修改 (已支持自动暂存保护)' : '本地工作区干净整洁' }}</span>
+          <span v-else>{{ currentInfo?.has_uncommitted_changes ? '工作区有本地修改 (支持自动暂存)' : '本地工作区无未提交修改' }}</span>
         </div>
       </div>
 
@@ -321,7 +321,7 @@ onMounted(() => {
       <div class="card-header-flex">
         <div>
           <h3>版本同步与检查</h3>
-          <p class="desc-sm">向 GitHub origin/master 发起查询，检测是否有未经拉取的特性提交。</p>
+          <p class="desc-sm">检查 GitHub origin/master 是否有未拉取的新提交。</p>
         </div>
         <button
           type="button"
@@ -361,7 +361,7 @@ onMounted(() => {
           </div>
           <div class="banner-body">
             <h4>当前已是最新版本</h4>
-            <p class="banner-desc">已与 GitHub origin/master 远端保持严格同步，无需执行拉取。</p>
+            <p class="banner-desc">已与 GitHub origin/master 同步，无需更新。</p>
           </div>
         </div>
 
@@ -446,17 +446,17 @@ onMounted(() => {
             </svg>
           </div>
           <div class="modal-title-box">
-            <h3>代码更新已顺利就绪！</h3>
-            <p>最新代码与算法逻辑已完整落盘并合并。</p>
+            <h3>更新已完成</h3>
+            <p>最新代码已写入本地。</p>
           </div>
         </div>
 
         <div class="modal-body">
           <p class="modal-p">
-            为了确保新的前端界面与 Python 业务计算进程加载最新特性，建议<strong>立即重启应用</strong>。
+            为加载最新的前端界面与后端代码，建议<strong>立即重启应用</strong>。
           </p>
           <div class="alert-box">
-            <span>应用将平稳关闭当前后台 Sidecar 进程，并在几秒钟内自动唤醒重新拉起。</span>
+            <span>应用将关闭后台进程并自动重启。</span>
           </div>
         </div>
 

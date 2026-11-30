@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * SangerTraceModule.vue
- * Sanger 测序色谱峰图质量分析与智能解峰工作台
+ * Sanger 测序色谱峰图质量分析与解峰工作台
  */
 import { ref, computed } from 'vue';
 import { useRouter } from 'vue-router';
@@ -301,7 +301,7 @@ async function handleSendToBlast(selectedSamples: SampleDeconvResult[]) {
           <h2>Sanger 测序峰图分析与突变检测</h2>
           <span class="version-tag">PRO</span>
         </div>
-        <p class="subtitle">针对目的基因测序中因 InDel 移码、多拷贝异质性或混合模板导致的重叠双峰，执行位移解卷积拆分与单倍型序列分离。</p>
+        <p class="subtitle">针对 InDel 移码、异质性或混合模板导致的重叠双峰，执行解卷积拆分并输出单倍型序列。</p>
       </div>
 
       <div class="header-actions">
@@ -329,12 +329,12 @@ async function handleSendToBlast(selectedSamples: SampleDeconvResult[]) {
       <div class="stat-card highlight-indel">
         <div class="stat-label">杂合 InDel 移码双峰</div>
         <div class="stat-value">{{ stats.indels }} <span class="unit">个</span></div>
-        <div class="stat-desc">可完美拆分双单倍型</div>
+        <div class="stat-desc">可拆分双单倍型</div>
       </div>
       <div class="stat-card highlight-mixed">
         <div class="stat-label">复合模板 / 混合菌</div>
         <div class="stat-value">{{ stats.mixed }} <span class="unit">个</span></div>
-        <div class="stat-desc">已拆分出主优势菌与次要共存菌</div>
+        <div class="stat-desc">已拆分主次序列</div>
       </div>
       <div class="stat-card">
         <div class="stat-label">单峰正常样本</div>
@@ -343,7 +343,7 @@ async function handleSendToBlast(selectedSamples: SampleDeconvResult[]) {
       <div class="stat-card highlight-diff">
         <div class="stat-label">修正仪器误判碱基</div>
         <div class="stat-value">+{{ stats.totalDiffs }} <span class="unit">bp</span></div>
-        <div class="stat-desc">大幅提升 BLAST 相似度</div>
+        <div class="stat-desc">提升 BLAST 匹配准确率</div>
       </div>
     </div>
 
@@ -401,7 +401,7 @@ async function handleSendToBlast(selectedSamples: SampleDeconvResult[]) {
         </svg>
       </div>
       <h3>点击或拖拽上传 Sanger 测序原始文件 (.ab1 / .zip)</h3>
-      <p>系统将自动解析四通道原始荧光信号、诊断双峰成因、执行 InDel 相位位移减法解卷积并输出纯净序列</p>
+      <p>自动解析四通道荧光信号，识别双峰成因并拆分输出单倍型序列</p>
       <button type="button" class="btn-select-file">选择 AB1 文件或 ZIP 压缩包</button>
     </div>
 

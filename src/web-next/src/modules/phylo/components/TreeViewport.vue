@@ -184,12 +184,12 @@ function handleExportNewick() {
             :disabled="!store.hasGeneratedFigures"
             :title="
               store.hasGeneratedFigures
-                ? '查看本地渲染或 iTOL 导出的出版级图件'
-                : '请先在左侧「出版级导出」面板生成图件'
+                ? '查看本地生成或 iTOL 导出的树形图件'
+                : '请先在左侧「图件导出」面板生成图件'
             "
             @click="store.openFigurePreview()"
           >
-            出版级成图预览
+            出图预览
             <span
               v-if="store.hasGeneratedFigures"
               class="mode-badge"
@@ -214,18 +214,18 @@ function handleExportNewick() {
         <button type="button" class="tb-btn" :disabled="!store.hasTree" @click="canvas.fitView()">适应窗口</button>
         <span class="tb-sep"></span>
         <button type="button" class="tb-btn" :disabled="!store.hasTree" @click="handleExportSvg">SVG</button>
-        <button type="button" class="tb-btn" :disabled="!store.hasTree" @click="handleExportPng">高清 PNG</button>
+        <button type="button" class="tb-btn" :disabled="!store.hasTree" @click="handleExportPng">PNG</button>
         <button type="button" class="tb-btn" :disabled="!store.hasTree" @click="handleExportNewick">Newick</button>
       </div>
       <div v-else class="toolbar-mode-hint">
-        正在预览出版级成图，可切换上方「交互式拓扑树」继续编辑节点
+        正在预览导出图件，可切换至「交互式拓扑树」编辑节点
       </div>
     </div>
 
     <!-- 画布容器（使用 v-show 保留 PhyloTreeCanvas 实例与缩放状态） -->
     <div v-show="store.viewportMode === 'interactive'" ref="hostRef" class="canvas-host"></div>
 
-    <!-- 出版级成图交互预览组件 -->
+    <!-- 出图预览组件 -->
     <PublicationFigurePreview v-if="store.viewportMode === 'publication'" />
 
     <!-- 空状态指引 -->
@@ -233,7 +233,7 @@ function handleExportNewick() {
       <div class="empty-card">
         <div class="empty-title">PhyloCore 系统发育工作台</div>
         <div class="empty-desc">
-          请在左侧导入序列（FASTA / ZIP / ABI / NWK）。系统会自动识别短基因或全基因组尺度并推荐最优构树赛道。
+          请在左侧导入序列（FASTA / ZIP / ABI / NWK）。系统将根据序列特征自动推荐构树模式。
         </div>
       </div>
     </div>

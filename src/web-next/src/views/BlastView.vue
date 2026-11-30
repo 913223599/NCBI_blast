@@ -379,7 +379,7 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <!-- 结果主区域: 单株鉴定结果 vs 16S多样性分析结果 (内嵌无缝切换，不再单开浮窗) -->
+      <!-- 结果主区域: 单株鉴定结果 vs 16S多样性分析结果 (内嵌切换) -->
       <BlastResultsTable v-if="blast.analysisTarget === 'isolate'" :is-translating="isTranslating"
         @view-all-hits="detailViewer.viewAllHits" @show-alignment-map="showAlignmentMap" @translate-all="translateAll"
         @export-results="exportResults" />

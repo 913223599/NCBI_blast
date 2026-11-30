@@ -28,7 +28,7 @@ function errMsg(e: unknown): string {
 export const usePhyloStore = defineStore('phylo', () => {
   const appStore = useAppStore()
 
-  // 工作台模式：噬菌体 8 步分类科研流 vs 通用系统发育树
+  // 工作台模式：噬菌体分类流程 vs 通用系统发育树
   const workbenchMode = ref<WorkbenchMode>('phage_taxonomy')
 
   // 系统能力与工具状态
@@ -108,7 +108,7 @@ export const usePhyloStore = defineStore('phylo', () => {
   const treeModel = shallowRef<PhyloTreeModel>(markRaw(new PhyloTreeModel()))
   const treeRevision = ref(0)
 
-  // 主视口预览模式：交互式拓扑树 vs 出版级成图预览
+  // 主视口预览模式：交互式拓扑树 vs 出图预览
   const viewportMode = ref<'interactive' | 'publication'>('interactive')
   const previewFigureFilename = ref<string | null>(null)
   const figurePreviewVersion = ref<number>(Date.now())
@@ -480,7 +480,7 @@ export const usePhyloStore = defineStore('phylo', () => {
         threads: config.threads,
       })
       aniResult.value = res
-      appStore.showNotification('ANI 全库初筛与 wgANI 矩阵精算完成', 'success')
+      appStore.showNotification('ANI 预筛与 wgANI 矩阵计算完成', 'success')
       await curatePhageReferences()
     } catch (e: unknown) {
       appStore.showNotification(`ANI 预判失败: ${errMsg(e)}`, 'error')
@@ -633,7 +633,7 @@ export const usePhyloStore = defineStore('phylo', () => {
           activeJob.value = latest
         }
       }
-      appStore.showNotification('已启动噬菌体分类鉴定 8 步科研流水线', 'info')
+      appStore.showNotification('已启动噬菌体分类完整流程', 'info')
     } catch (e: unknown) {
       appStore.showNotification(`启动失败: ${errMsg(e)}`, 'error')
     } finally {
@@ -646,7 +646,7 @@ export const usePhyloStore = defineStore('phylo', () => {
     isCancelling.value = true
     try {
       await phyloApi.cancelJob(activeJob.value.job_id)
-      appStore.showNotification('已发送强制终止指令，正在清理计算进程...', 'warning')
+      appStore.showNotification('已发送终止指令，正在清理进程...', 'warning')
     } catch (e: unknown) {
       appStore.showNotification(`取消失败: ${errMsg(e)}`, 'error')
       isCancelling.value = false

@@ -43,7 +43,7 @@ class AnnotationManager:
 
     def inspect_fasta(self, fasta_path: Optional[str] = None, fasta_content: Optional[str] = None) -> Dict[str, Any]:
         """
-        快速预检查并解析 FASTA 序列元信息（Contig ID, 长度, GC% 等）
+        快速解析 FASTA 序列元信息（Contig ID, 长度, GC% 等）
         用于前端展示序列选择列表
         """
         from Bio import SeqIO
@@ -219,7 +219,7 @@ class AnnotationManager:
         if not task:
             return None
 
-        # 性能极速优化：如果任务处于排队或等待中，无需进行任何磁盘扫描，直接秒级返回
+        # 性能优化：若任务处于排队或等待状态，无需扫描磁盘，直接返回状态
         if task.get("status") in ("queued", "pending"):
             waiting_ids = annotation_queue.get_waiting_ids()
             if task_id in waiting_ids:
@@ -243,7 +243,7 @@ class AnnotationManager:
             except Exception as e:
                 logger.error(f"Failed to read features.json for {task_id}: {e}")
 
-        # 深度融合生物安全审计证据与 Anti-CRISPR 功能赋名
+        # 合并生物安全审计证据与 Anti-CRISPR 功能注释
         safety_audit = task.get("safety_audit")
         if not safety_audit:
             audit_json_file = task_work_dir / "safety_audit.json"
@@ -390,7 +390,7 @@ class AnnotationManager:
             return None
 
     def get_task_file_path(self, task_id: str, file_type: str) -> Optional[Path]:
-        """获取指定任务的产物物理文件路径，支持多级非空智能优选与自动补全"""
+        """获取指定任务的产物物理文件路径，支持非空文件查找与自动补全"""
         task_work_dir = self.results_dir / task_id
         if not task_work_dir.exists():
             return None
@@ -432,7 +432,7 @@ class AnnotationManager:
         return None
 
     def delete_task(self, task_id: str) -> bool:
-        """彻底删除任务（含物理结果目录与数据库记录）"""
+        """删除任务（含结果目录与数据库记录）"""
         # 1. 取消正在运行的任务
         if task_id in self._active_pipelines:
             self._active_pipelines[task_id].cancel()

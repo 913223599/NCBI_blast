@@ -62,7 +62,7 @@ function onRoleChange(acc: string, ev: Event) {
     </div>
 
     <p class="hint-text">
-      要“代表性”不要“穷举”：需确保每个目标属含 1-2 条 ICTV 代表，且至少指定 1 条目标类群之外的外群。
+      每个目标属保留 1-2 条 ICTV 代表，并至少指定 1 条目标类群外的外群。
     </p>
 
     <div class="stats-bar">
@@ -91,8 +91,8 @@ function onRoleChange(acc: string, ev: Event) {
         <div class="t-field">
           <label>抽样策略</label>
           <select v-model="store.phageScope.sampling_mode" class="neo-input-sm">
-            <option value="focused">精准属/种树</option>
-            <option value="macro_family_host">宏观跨科/宿主分层全景树</option>
+            <option value="focused">属/种近邻树</option>
+            <option value="macro_family_host">跨科/宿主分层全貌树</option>
           </select>
         </div>
         <div class="tuning-grid">
@@ -167,7 +167,7 @@ function onRoleChange(acc: string, ev: Event) {
     />
 
     <div v-if="filteredCandidates.length === 0" class="empty-box">
-      请先执行第 1 步「ANI 快速预判」或点击右上角「自动生成推荐集」。
+      请先执行第 1 步「ANI 快速预筛」或点击右上角「自动生成推荐集」。
     </div>
 
     <div v-else class="ref-list">

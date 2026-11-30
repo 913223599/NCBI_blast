@@ -313,7 +313,7 @@ function onImageLoad(e: Event): void {
 
 function onImageError(): void {
   isLoading.value = false
-  loadError.value = '图件加载失败，请检查后端服务状态或尝试重新渲染。'
+  loadError.value = '图件加载失败，请检查服务状态或重试。'
 }
 
 function switchGroup(group: PublicationLayoutGroup): void {
@@ -474,7 +474,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- 统一样式配置实时同步栏 -->
+    <!-- 图形样式同步栏 -->
     <div class="pub-style-strip" data-testid="pub-unified-style-bar">
       <label class="style-chip">
         <span>字体</span>
@@ -546,7 +546,7 @@ onUnmounted(() => {
         />
 
         <div v-if="isLoading" class="stage-overlay">
-          <div class="overlay-card">正在加载高清出版图件...</div>
+          <div class="overlay-card">正在加载图件...</div>
         </div>
 
         <div v-if="loadError" class="stage-overlay">
@@ -562,14 +562,14 @@ onUnmounted(() => {
         :key="previewUrl"
         :src="previewUrl"
         class="pdf-frame"
-        title="出版图件 PDF 预览"
+        title="PDF 预览"
       />
 
       <div v-else class="stage-overlay">
         <div class="overlay-card">
           <div class="err-title">当前格式 ({{ activeTarget.format.toUpperCase() }}) 暂不支持网页内直接预览</div>
           <button type="button" class="tb-btn dl-btn" @click="downloadFile(activeTarget.filename)">
-            立即下载查看 ({{ activeTarget.filename }})
+            下载查看 ({{ activeTarget.filename }})
           </button>
         </div>
       </div>
@@ -581,8 +581,8 @@ onUnmounted(() => {
 
     <div v-else class="stage-overlay static-empty">
       <div class="overlay-card">
-        <div class="err-title">暂无可预览的出版级图件</div>
-        <div class="empty-sub">请先在左侧「出版级导出」卡片生成离线矢量图件或从 iTOL 拉取出图。</div>
+        <div class="err-title">暂无可预览图件</div>
+        <div class="empty-sub">请先在左侧「图件导出」生成矢量图件或从 iTOL 拉取。</div>
       </div>
     </div>
 
@@ -602,8 +602,8 @@ onUnmounted(() => {
       <div class="status-hint">
         {{
           isImageTarget
-            ? '滚轮以鼠标为中心缩放 · 左键拖拽平移 · 双击切换适应/原始比例'
-            : '可使用上方工具栏切换版式或直接下载本地文件'
+            ? '滚轮缩放 · 左键拖拽平移 · 双击切换适应/100%'
+            : '可使用上方工具栏切换版式或下载文件'
         }}
       </div>
     </div>

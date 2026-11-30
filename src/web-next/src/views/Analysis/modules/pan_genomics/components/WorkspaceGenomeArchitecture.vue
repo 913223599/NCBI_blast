@@ -1,12 +1,9 @@
 <script setup lang="ts">
 /**
- * WorkspaceGenomeArchitecture.vue - 旗舰组合图 2: Overview → Signal Density → Hotspot Zoom
- * (宏观共线性 → 变异信号密度轨 → 局部高精机制放大 三层联动体系)
- * 
- * 遵循 Nature / Science / Cell (N/S/C) 组学组合图语法 (Figure Grammar):
- * 1. Layer 1 (Global Synteny): 宏观基因组全景物理排列与共线性同源带
- * 2. Layer 2 (Signal Density): 基因组坐标上的变异密度与断点信号峰值标定
- * 3. Layer 3 (Hotspot Zoom): 尾部受体/裂解操纵子/攻防岛 局部高精 ORF 构型与序列同源梯形带
+ * WorkspaceGenomeArchitecture.vue - 基因组共线性与架构视图 (Overview → Signal Density → Hotspot Zoom)
+ * 1. Layer 1 (Global Synteny): 基因组物理排列与共线性
+ * 2. Layer 2 (Signal Density): 变异密度与断点信号分布
+ * 3. Layer 3 (Hotspot Zoom): 尾部受体 / 裂解操纵子 / 抗防御区局部 ORF 对比
  */
 import { ref, computed } from 'vue'
 import { resolveFeatureCategory } from '../../../../../utils/genomeTrackKernel'
@@ -321,9 +318,9 @@ const hotspotZoomData = computed(() => {
   const pairGenes1 = collectDefenseCards(s1)
   const pairGenes2 = s2 ? collectDefenseCards(s2) : []
   return {
-    title: '免疫防御与反防御岛 (Anti-CRISPR & Defense Hotspot)',
+    title: '抗防御基因区 (Anti-CRISPR & Defense)',
     coord: formatCoordSpan([...pairGenes1, ...pairGenes2]),
-    desc: '编码 Acr 蛋白对抗宿主 CRISPR-Cas 及限制修饰系统的防御相关基因簇。',
+    desc: '编码 Acr 蛋白以抑制宿主 CRISPR-Cas 与限制修饰系统的基因簇。',
     identity: '基于注释防御基因特征展示',
     pairGenes1,
     pairGenes2,
@@ -336,8 +333,8 @@ const hotspotZoomData = computed(() => {
     <!-- 控制与范围切换工具栏 -->
     <div class="academic-panel arch-control-bar">
       <div class="title-with-tag">
-        <span class="panel-tag">Figure 2 Flagship</span>
-        <h3>宏观共线性 → 变异信号密度 → 局部机制放大三层图 (Overview → Zoom Synteny)</h3>
+        <span class="panel-tag">Figure 2</span>
+        <h3>基因组共线性与架构 (Overview → Zoom Synteny)</h3>
       </div>
 
       <div class="track-toolbar">
@@ -353,7 +350,7 @@ const hotspotZoomData = computed(() => {
         </div>
 
         <div class="hotspot-group">
-          <label>聚焦机制区 (Hotspot):</label>
+          <label>功能热点区:</label>
           <button type="button" :class="['btn-hotspot', { active: activeHotspot === 'tail' }]"
             @click="activeHotspot = 'tail'">
             尾丝受体结合区 (Tail)
@@ -364,17 +361,17 @@ const hotspotZoomData = computed(() => {
           </button>
           <button type="button" :class="['btn-hotspot', { active: activeHotspot === 'defense' }]"
             @click="activeHotspot = 'defense'">
-            攻防岛 (Acr / Defense)
+            抗防御区 (Acr / Defense)
           </button>
         </div>
       </div>
     </div>
 
-    <!-- Layer 1: 全局宏观共线性多基因组图 (Global Genome Synteny Overview) -->
+    <!-- Layer 1: 全局共线性图 (Global Genome Synteny) -->
     <div class="academic-panel layer-panel layer-1-synteny">
       <div class="layer-header">
         <span class="layer-badge">Layer 1</span>
-        <h4>全基因组宏观共线性全景 (Global Synteny Architecture)</h4>
+        <h4>全基因组共线性排列 (Global Synteny)</h4>
         <span class="layer-subtip">
           {{ hasRealCoordinates ? `0 ~ ${(maxGenomeLength / 1000).toFixed(1)} kb 物理坐标排列` : '真实基因物理坐标缺失' }}
         </span>
@@ -410,7 +407,7 @@ const hotspotZoomData = computed(() => {
 
       <div v-else class="arch-empty-state" data-testid="arch-no-coords-empty">
         <strong>未检测到真实基因物理坐标 (start / end)</strong>
-        <p>当前泛基因组结果缺少有效的物理起止坐标，系统已拒绝使用估算位置绘制伪共线性图谱。请确保上游注释步骤产出了带真实坐标的 GenBank/GFF 特征数据。</p>
+        <p>当前泛基因组结果缺少有效起止坐标，未绘制共线性图谱。请提供带物理坐标的 GenBank/GFF 特征数据。</p>
       </div>
     </div>
 
@@ -418,8 +415,8 @@ const hotspotZoomData = computed(() => {
     <div class="academic-panel layer-panel layer-2-density">
       <div class="layer-header">
         <span class="layer-badge bg-amber">Layer 2</span>
-        <h4>全基因组变异信号与断点密度峰值轨 (Sequence Divergence & Breakpoint Signal Track)</h4>
-        <span class="layer-subtip">波峰代表跨样本同源缺失率较高区间；波谷代表高保守骨架</span>
+        <h4>变异信号与断点密度分布 (Sequence Divergence Track)</h4>
+        <span class="layer-subtip">波峰表示跨样本同源缺失率较高，波谷表示保守区域</span>
       </div>
 
       <div v-if="divergenceSignalBins.length > 0" class="density-bars-strip">
@@ -435,11 +432,11 @@ const hotspotZoomData = computed(() => {
 
       <div v-else class="arch-empty-state" data-testid="arch-no-density-empty">
         <strong>暂无可用于计算变异密度的真实坐标或对比样本</strong>
-        <p>需要至少 2 个样本且包含真实物理坐标的基因特征，方可统计区间同源保守性与变异密度分布。</p>
+        <p>需至少 2 个含真实物理坐标的样本，方可统计区间保守性与变异密度。</p>
       </div>
     </div>
 
-    <!-- Layer 3: 局部高精机制放大操纵子 (Hotspot Mechanism Zoom Operon) -->
+    <!-- Layer 3: 局部热点区基因对比 (Hotspot Operon Zoom) -->
     <div class="academic-panel layer-panel layer-3-zoom">
       <div class="layer-header">
         <div class="header-left">
@@ -451,7 +448,7 @@ const hotspotZoomData = computed(() => {
 
       <p class="hotspot-science-desc">{{ hotspotZoomData.desc }}</p>
 
-      <!-- 双轨局部高精对齐图谱 (Dual-Track High-Precision Alignment) -->
+      <!-- 双轨局部对比图 -->
       <div v-if="hotspotZoomData.pairGenes1.length > 0 || hotspotZoomData.pairGenes2.length > 0" class="zoom-dual-track-box">
         <!-- 样本 1 基因簇 -->
         <div class="zoom-sample-row">
@@ -487,7 +484,7 @@ const hotspotZoomData = computed(() => {
 
       <div v-else class="arch-empty-state" data-testid="arch-no-hotspot-empty">
         <strong>当前样本对在该热点功能区未检出真实基因特征</strong>
-        <p>未从传入的蛋白注释或同源簇数据中检索到匹配的基因记录，暂不展示局部共线性放大视图。</p>
+        <p>未检索到匹配的基因注释记录，暂无局部对比视图。</p>
       </div>
     </div>
 

@@ -48,7 +48,7 @@ const STEP_ITEMS: Array<{ id: StepId; num: number; label: string }> = [
   { id: 'input', num: 1, label: '1. 输入与样本' },
   { id: 'strategy', num: 2, label: '2. 模型与建树策略' },
   { id: 'execute', num: 3, label: '3. 任务执行与日志' },
-  { id: 'review', num: 4, label: '4. 交互审阅与出版导出' },
+  { id: 'review', num: 4, label: '4. 审阅与图件导出' },
 ]
 
 const stepUnlockedMap = computed<Record<StepId, boolean>>(() => {
@@ -115,13 +115,13 @@ async function consumeWorkflowPayload(): Promise<void> {
       return
     }
     if (artifact.sampleIds && artifact.sampleIds.length > 0) {
-      upstreamBusBanner.value = `已接收上游工作流样本集 (${artifact.sampleIds.length} 株): ${artifact.sampleIds.slice(0, 6).join(', ')}${artifact.sampleIds.length > 6 ? '...' : ''}`
+      upstreamBusBanner.value = `已接收上游样本集 (${artifact.sampleIds.length} 株): ${artifact.sampleIds.slice(0, 6).join(', ')}${artifact.sampleIds.length > 6 ? '...' : ''}`
       goToStep('input')
       appStore.showNotification(`已接收上游样本集 (${artifact.sampleIds.length} 株)`, 'info')
       return
     }
     if (artifact.matrixCsv?.trim()) {
-      upstreamBusBanner.value = `已接收上游距离/特征矩阵 (${artifact.label})，请确认样本或直接配置建树策略`
+      upstreamBusBanner.value = `已接收上游矩阵 (${artifact.label})，请确认样本或配置建树策略`
       goToStep('input')
       appStore.showNotification(`已接收上游矩阵: ${artifact.label}`, 'info')
     }
@@ -357,7 +357,7 @@ onUnmounted(() => {
           <div v-show="activeStep === 'execute'" class="step-pane" data-testid="phylo-step-pane-execute">
             <div class="exec-status-card">
               <div class="exec-head">
-                <strong>任务执行与实时日志</strong>
+                <strong>任务执行与日志</strong>
                 <span class="exec-badge" :class="store.isRunning ? 'running' : 'idle'">
                   {{ store.isRunning ? '运行中' : (store.currentJob ? '已完成' : '待启动') }}
                 </span>
@@ -367,7 +367,7 @@ onUnmounted(() => {
                 <div v-if="store.activeJob.message" class="exec-msg">{{ store.activeJob.message }}</div>
               </div>
               <div v-else class="exec-meta">
-                <span>暂无正在执行的构树任务，可在第 2 步发起构树或从历史记录载入。</span>
+                <span>暂无运行中的构树任务，可在第 2 步启动或从历史载入。</span>
               </div>
             </div>
 
@@ -383,7 +383,7 @@ onUnmounted(() => {
                 </button>
               </div>
               <pre v-if="store.liveLogs.length > 0" class="logs-pre">{{ store.liveLogs.slice(-80).join('\n') }}</pre>
-              <div v-else class="logs-empty">等待计算引擎输出日志...</div>
+              <div v-else class="logs-empty">等待输出日志...</div>
             </div>
 
             <HistoryPanel v-if="showExecuteHistory" />
@@ -401,7 +401,7 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- Step 4: 交互审阅与出版导出 -->
+          <!-- Step 4: 审阅与图件导出 -->
           <div v-show="activeStep === 'review'" class="step-pane" data-testid="phylo-step-pane-review">
             <div class="subtab-row">
               <button
@@ -431,9 +431,9 @@ onUnmounted(() => {
               </button>
             </div>
 
-            <!-- 统一样式配置卡片（与 PublicationFigurePreview 实时双向联动） -->
+            <!-- 图形样式配置（与出图预览联动） -->
             <div class="unified-style-card" data-testid="phylo-unified-style-card">
-              <div class="usc-title">出版级统一样式配置（画布与出版预览同步）</div>
+              <div class="usc-title">图形样式配置（与出图预览同步）</div>
               <div class="usc-grid">
                 <label class="usc-field">
                   <span>字体</span>

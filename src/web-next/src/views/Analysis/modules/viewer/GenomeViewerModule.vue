@@ -1,9 +1,9 @@
 <template>
   <div class="genome-viewer-module">
-    <!-- 全局高阶运算加载遮罩 -->
+    <!-- 加载遮罩 -->
     <div v-if="isComputing" class="loading-overlay">
       <div class="spinner-xl"></div>
-      <div class="loading-text">正在解析序列与构建多维特征轨迹...</div>
+      <div class="loading-text">正在解析序列与特征...</div>
     </div>
 
     <!-- 顶部轻量 Toast 提示 -->
@@ -104,7 +104,7 @@
           </div>
         </div>
 
-        <!-- 多维检索与分类筛选过滤 -->
+        <!-- 检索与分类筛选 -->
         <div class="filter-box">
           <div class="search-input-wrap">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="2">
@@ -116,7 +116,7 @@
 
           <div class="filter-selectors">
             <select v-model="selectedCategoryFilter" class="filter-select">
-              <option value="ALL">全部生物学大类 (All Categories)</option>
+              <option value="ALL">全部分类</option>
               <option v-for="(cat, key) in FUNCTIONAL_CATEGORIES" :key="key" :value="key">
                 {{ cat.label }}
               </option>
@@ -187,8 +187,8 @@
               <path d="M2 12h20" />
             </svg>
           </div>
-          <h3>科研级序列与基因组可视化工作台</h3>
-          <p>请点击左上角“打开序列文件”加载数据，或从注释任务直接跳转</p>
+          <h3>基因组图谱浏览器</h3>
+          <p>点击左上角“打开序列文件”加载数据，或从注释任务跳转</p>
           <div class="supported-formats">
             <span>支持格式:</span>
             <span class="fmt-tag">GenBank (.gbk/.gb)</span>
@@ -495,7 +495,7 @@
             </button>
           </div>
 
-          <!-- 7. 选中基因深度详情抽屉 (Gene Inspector) -->
+          <!-- 7. 基因详情抽屉 (Gene Inspector) -->
           <div class="feature-inspector-drawer" v-if="selectedFeature">
             <div class="drawer-header">
               <div class="drawer-title-group">

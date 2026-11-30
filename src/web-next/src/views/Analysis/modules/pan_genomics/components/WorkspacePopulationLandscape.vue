@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * WorkspacePopulationLandscape.vue - 旗舰组合图 1: Phylogenomic Evidence Matrix
+ * WorkspacePopulationLandscape.vue - 群体遗传景观与同源矩阵 (Phylogenomic Evidence Matrix)
  * 核心状态、聚类与导出逻辑已抽离至 landscape/usePopulationLandscape.ts，样式已抽离至 landscape/populationLandscape.css
  */
 import { FUNCTIONAL_CATEGORIES } from '../../viewer/utils/render'
@@ -73,14 +73,14 @@ const {
 
 <template>
   <div class="workspace-population-landscape" :class="['density-' + displayDensity]">
-    <!-- 顶刊旗舰组合图: Phylogenomic Evidence Matrix -->
+    <!-- 群体遗传景观与同源矩阵: Phylogenomic Evidence Matrix -->
     <div class="academic-panel flagship-matrix-panel">
       <!-- 1. 顶层主标题与全局视图控制带 -->
       <div class="panel-header-deck">
         <div class="deck-title-area">
           <div class="title-main-row">
             <span class="panel-tag-pill">Figure 1</span>
-            <h3 class="panel-heading-text">系统发育与泛基因组同源矩阵</h3>
+            <h3 class="panel-heading-text">群体遗传景观与同源矩阵</h3>
             <span class="matrix-scope-badge">
               {{ visibleSampleIds.length }} 株系 (共 {{ orderedSampleIds.length }}) · {{ sortedGeneClusters.length }} 基因家族
             </span>
@@ -151,7 +151,7 @@ const {
                 class="seg-btn"
                 :class="{ active: viewMode === 'chord' }"
                 @click="viewMode = 'chord'"
-                title="拓扑弦图 (展示样本间同源基因共享关联与分布)"
+                title="拓扑弦图 (样本间同源基因共享分布)"
               >
                 拓扑弦图
               </button>
@@ -192,7 +192,7 @@ const {
                 class="seg-btn btn-spacious"
                 :class="{ active: displayDensity === 'spacious' }"
                 @click="displayDensity = 'spacious'"
-                title="宽松模式 (行高 36px，适合 2~12 株小样本精细观察)"
+                title="宽松模式 (行高 36px，适合 2~12 株)"
               >
                 宽松
               </button>
@@ -243,14 +243,14 @@ const {
             {{ isLegendCollapsed ? '展开图注' : '收起图注' }}
           </button>
 
-          <!-- 整体完整导出图表按钮组 -->
+          <!-- 导出图表按钮组 -->
           <div class="export-figure-group">
             <button
               type="button"
               class="btn-export-fig"
               :disabled="isExporting"
               @click="handleExportFigure('png')"
-              title="将当前图表（含系统发育树、全部样本与全量同源基因家族）完整导出为超清科研图 (PNG)"
+              title="导出当前图表为 PNG 图片"
             >
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -264,7 +264,7 @@ const {
               class="btn-export-fig btn-export-svg"
               :disabled="isExporting"
               @click="handleExportFigure('svg')"
-              title="完整导出为无限缩放矢量图 (SVG)"
+              title="导出为 SVG 矢量图"
             >
               SVG
             </button>
@@ -374,7 +374,7 @@ const {
         </div>
       </div>
 
-      <!-- 3. 精炼学术图注条 (可一键收起/展开) -->
+      <!-- 3. 图注条 (可收起/展开) -->
       <div class="academic-legend-deck" v-show="!isLegendCollapsed && viewMode === 'matrix'">
         <div class="leg-col leg-col-function">
           <span class="leg-col-title">CDS 功能分类:</span>
@@ -581,7 +581,7 @@ const {
                 </td>
               </template>
 
-              <!-- 5. 同源基因家族存在/缺失方块矩阵 (纯静态零 Diff 渲染 + 绝对定位导轨极速联动) -->
+              <!-- 5. 同源基因家族存在/缺失方块矩阵 (静态渲染 + 垂直导轨联动) -->
               <template v-if="isGeneMatrixTrackVisible">
                 <td
                   v-for="c in sortedGeneClusters"
@@ -642,7 +642,7 @@ const {
               <line x1="12" y1="16" x2="12" y2="12" />
               <line x1="12" y1="8" x2="12.01" y2="8" />
             </svg>
-            将鼠标悬停在同源基因方块上，可在此实时预览详细功能注释与序列变异情况；点击方块可展开多样本同源基因比对详情。
+            悬停方块可预览功能注释与序列变异；点击可查看多样本比对详情。
           </span>
         </template>
       </div>

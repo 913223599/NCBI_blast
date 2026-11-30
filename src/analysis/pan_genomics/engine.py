@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-泛基因组与多样本多维比较分析引擎 (PanGenomicsEngine)
+泛基因组与比较基因组分析引擎 (PanGenomicsEngine)
 负责执行正交基因家族聚类 (Core / Accessory / Unique)、
-生活史分型、尾部受体识别比对、裂解系统评估、攻防武器库与 AMG/tRNA 分析。
-全面升级：拓扑分级两阶段调度、倒排索引正交聚类、整型 K-mer C 扩展加速、分片落盘与断点保护。
+生活史分型、尾部受体识别比对、裂解系统评估、抗防御基因与 AMG/tRNA 分析。
+支持两阶段任务调度、倒排索引聚类、整型 K-mer 过滤与检查点落盘。
 """
 import re
 import json
@@ -41,7 +41,7 @@ logger = logging.getLogger("analysis.pan_genomics.engine")
 
 
 class PanGenomicsEngine:
-    """多样本泛基因组与深度交叉对比计算引擎 (支持两阶段拓扑调度与分片落盘保护)"""
+    """多样本泛基因组比较分析引擎 (支持两阶段调度与检查点落盘)"""
 
     def __init__(self, root_dir: Optional[Path] = None):
         self.root_dir = Path(root_dir).resolve() if root_dir else Path(__file__).resolve().parents[3]
@@ -78,10 +78,10 @@ class PanGenomicsEngine:
         is_cancelled: Optional[Callable[[], bool]] = None,
     ) -> PanGenomicsResult:
         """
-        执行全套泛基因组与多维交叉对比分析
-        采用拓扑分级两阶段调度架构 (Two-Stage Pipeline)：
-        Stage 1: 异步快速并发执行轻量特征扫描 (生活史/武器库/AMG/分类统计)
-        Stage 2: 统一分配安全核算力流水线执行重型比对 (ANI 矩阵/同源聚类/受体比对/裂解盒)
+        执行泛基因组与多样本比较分析
+        采用两阶段调度流程：
+        Stage 1: 并发载入特征并执行轻量特征统计 (生活史/抗防御基因/AMG/分类分布)
+        Stage 2: 并发执行矩阵计算与序列比对 (ANI 矩阵/同源聚类/受体比对/裂解盒)
         """
         if len(req.samples) < 2:
             raise ValueError("泛基因组分析至少需要选择 2 个样本")
@@ -102,7 +102,7 @@ class PanGenomicsEngine:
         created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         max_workers = self._get_max_workers(req.threads)
 
-        _report(5, "正在并发载入样本基因组特征与安全审计数据...")
+        _report(5, "正在载入样本基因组特征与安全审计数据...")
 
         # 1. 并发载入各样本预测特征与安全审计数据
         sample_data: Dict[str, Dict[str, Any]] = {}
@@ -133,7 +133,7 @@ class PanGenomicsEngine:
         )
 
         _check_cancel()
-        _report(45, "正在并行分析生活史安全性、攻防武器库与 AMG 代谢通路...")
+        _report(45, "正在分析生活史安全性、抗防御基因与 AMG 代谢通路...")
 
         # 3. Stage 2: 并发执行基于统一共识特征的生物学决策分析与矩阵流水线
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as stage2_pool:
@@ -146,7 +146,7 @@ class PanGenomicsEngine:
             cat_distributions = fut_cats.result()
 
         _check_cancel()
-        _report(60, "正在计算全基因组 OrthoANI / OrthoAAI 亲缘矩阵...")
+        _report(60, "正在计算全基因组 OrthoANI / OrthoAAI 矩阵...")
 
         # 3.1 国际标准全基因组 OrthoANI / OrthoAAI 矩阵流水线
         ani_calc_res = self._calculate_ani_matrix(sample_data, max_workers=max_workers)
@@ -156,7 +156,7 @@ class PanGenomicsEngine:
         ani_metric_type = ani_calc_res.get("metric_type", "OrthoANI (DNA 1020bp RBH)")
 
         _check_cancel()
-        _report(75, "正在比对尾部受体识别与裂解盒操纵子...")
+        _report(75, "正在比对尾部受体识别与裂解盒基因...")
 
         # 3.2 尾部受体识别结构域 (Tail/Spike/RBP) 比对
         tail_proteins, tail_identity_matrix = self._analyze_tail_operons(sample_data, max_workers=max_workers)
@@ -167,7 +167,7 @@ class PanGenomicsEngine:
         # 分片落盘 Stage 2 完成
         self._save_checkpoint(resolved_task_id, "heavy_pipeline_done", {"cluster_count": len(clusters)})
         _check_cancel()
-        _report(85, "正在执行 UPGMA 层次聚类与 Heaps' Law 100 次置换拟合...")
+        _report(85, "正在执行 UPGMA 层次聚类与 Heaps' Law 置换拟合...")
 
         # 4. 生信标准 UPGMA 层次聚类重排
         _, ani_clustering = upgma_hierarchical_clustering(ani_matrix, sample_id_list)
@@ -206,7 +206,7 @@ class PanGenomicsEngine:
             sample_names=sample_names
         )
 
-        _report(95, "正在生成多维度比较基因组学科研评估报告并持久化...")
+        _report(95, "正在生成分析摘要并保存结果...")
 
         # 7. 生成科研综合综述报告
         scientific_report = self._generate_scientific_synthesis_report(
@@ -406,7 +406,7 @@ class PanGenomicsEngine:
         cov_thresh: float = 0.5,
         max_workers: Optional[int] = None
     ) -> List[OrthologGroup]:
-        """正交同源聚类 (基于倒排索引与多核并发加速)"""
+        """正交同源聚类 (基于倒排索引与多核并行)"""
         workers = max_workers or self._get_max_workers()
         clusterer = ParallelOrthologClusterer(max_workers=workers)
         return clusterer.cluster(
@@ -494,7 +494,7 @@ class PanGenomicsEngine:
         return tail_list, identity_matrix
 
     def _analyze_lifestyles_and_defense(self, sample_data: Dict[str, Dict[str, Any]]) -> Tuple[List[LifestyleItem], Dict[str, Dict[str, Any]]]:
-        """生活史四态评估、联合生物安全门控与宿主攻防武器库"""
+        """生活史四态评估、生物安全门控与抗防御基因统计"""
         lifestyles: List[LifestyleItem] = []
         arms_race_matrix: Dict[str, Dict[str, Any]] = {}
 
@@ -735,8 +735,8 @@ class PanGenomicsEngine:
         计算样本两两之间的全基因组 OrthoANI (DNA 核酸水平) 或全蛋白质组 OrthoAAI
         严格遵循 ICTV 噬菌体分类标准与 OrthoANIu 正交双向最佳切片比对体系：
         1. 针对 DNA 序列执行 1020 bp 标准切片正交双向最佳对齐 (RBH)
-        2. 若缺失 DNA 全长序列则自适应平滑降级为全蛋白质组双向 BBH (OrthoAAI)
-        3. 序列一致性 (ANI) 与基因组覆盖度 (AF) 严格解耦，远缘无显著同源输出 None
+        2. 若缺失 DNA 全长序列则切换为全蛋白质组双向 BBH (OrthoAAI)
+        3. 序列一致性 (ANI) 与基因组覆盖度 (AF) 解耦计算，远缘无显著同源输出 None
         """
         sample_ids = list(sample_data.keys())
         dna_dict = {sid: sample_data[sid].get("dna_sequence", "") for sid in sample_ids}
@@ -769,7 +769,7 @@ class PanGenomicsEngine:
         lysis_matrix: Dict[str, Dict[str, float]],
         sample_names: Dict[str, str]
     ) -> Dict[str, Any]:
-        """AI/规则驱动的多样本比较基因组学科研综合评估报告"""
+        """多样本比较基因组学规则评估报告"""
         lytic_cnt = sum(1 for item in lifestyles if item.lifestyle == "Lytic")
         safe_lytic_cnt = sum(1 for item in lifestyles if item.is_safe_for_therapy)
         temp_cnt = sum(1 for item in lifestyles if item.lifestyle == "Temperate")
@@ -779,21 +779,21 @@ class PanGenomicsEngine:
         total_acr = sum(v.get("acr_count", 0) for v in arms_race_matrix.values())
 
         report_summary = (
-            f"本次多样本比较基因组学分析共涵盖 {summary.total_samples} 个噬菌体基因组，累计分析 {summary.total_genes} 个预测 CDS 编码区。"
-            f"正交聚类共识别出 {summary.total_clusters} 个同源家族，其中核心基因集 (Core) 占 {summary.core_clusters_count} 个家族，"
+            f"本次比较分析共包含 {summary.total_samples} 个噬菌体基因组，累计 {summary.total_genes} 个预测 CDS 编码区。"
+            f"正交聚类共得到 {summary.total_clusters} 个同源家族，其中核心基因 (Core) {summary.core_clusters_count} 个，"
             f"附属基因 (Accessory) {summary.accessory_clusters_count} 个，特异基因 (Unique) {summary.unique_clusters_count} 个。"
         )
 
         safety_parts = [
-            f"共检出 {lytic_cnt} 株专性烈性噬菌体（其中 {safe_lytic_cnt} 株完全符合安全合规标准，AMR=0 且 VF=0）",
-            f"{temp_cnt} 株确证温和型噬菌体",
+            f"检出 {lytic_cnt} 株烈性噬菌体（其中 {safe_lytic_cnt} 株符合治疗安全标准，AMR=0 且 VF=0）",
+            f"{temp_cnt} 株温和型噬菌体",
         ]
         if uncertain_cnt > 0:
-            safety_parts.append(f"{uncertain_cnt} 株存在转座/阻遏或截短可疑信号（待人工核查）")
+            safety_parts.append(f"{uncertain_cnt} 株存在转座/阻遏或截短可疑信号（待核查）")
         if unknown_cnt > 0:
             safety_parts.append(f"{unknown_cnt} 株因序列不完整标记为未知")
         if amr_vf_risk_cnt > 0:
-            safety_parts.append(f"另有 {amr_vf_risk_cnt} 株携带耐药或毒力因子需重点拦截")
+            safety_parts.append(f"{amr_vf_risk_cnt} 株携带耐药或毒力基因需拦截")
 
         complementary_pairs = (
             host_range_prediction.get("orthogonal_pairs")
@@ -802,25 +802,25 @@ class PanGenomicsEngine:
         )
         insights = [
             {
-                "title": "泛基因组特征与保守中枢",
-                "content": f"核心基因 (Core) 占总基因家族的 {round(summary.core_clusters_count / max(1, summary.total_clusters) * 100, 1)}%，主要高度保守在主衣壳蛋白、终末酶大亚基及DNA聚合酶等结构与复制必需模块。"
+                "title": "泛基因组核心基因构成",
+                "content": f"核心基因 (Core) 占总基因家族的 {round(summary.core_clusters_count / max(1, summary.total_clusters) * 100, 1)}%，主要集中于主衣壳蛋白、终末酶大亚基及 DNA 聚合酶等结构与复制必需模块。"
             },
             {
-                "title": "生活史安全性与治疗合规评价",
-                "content": "；".join(safety_parts) + "。温和型、疑似转座/溶原及携带 AMR/VF 风险株均已通过生物安全门控拦截。"
+                "title": "生活史安全性与合规评估",
+                "content": "；".join(safety_parts) + "。温和型、疑似溶原及携带 AMR/VF 风险株已标记拦截。"
             },
             {
-                "title": "宿主识别特异性与鸡尾酒制剂配方推荐",
-                "content": f"受体识别模块对比显示共发现 {len(complementary_pairs)} 对优势互补配对组合。推荐选用尾丝 C 端存在显著差异的菌株联合制剂，以扩大对临床耐药菌株的覆盖广度。"
+                "title": "宿主识别与鸡尾酒配对建议",
+                "content": f"受体识别模块比对共发现 {len(complementary_pairs)} 对优势互补配对组合，可优先选择尾丝 C 端差异较大的菌株进行组合。"
             },
             {
-                "title": "宿主免疫攻防武器库 (Anti-CRISPR)",
-                "content": f"攻防模块共深度识别到 {total_acr} 个高置信度 Anti-CRISPR (Acr) 逃逸因子，赋予了优势毒株突破宿主细菌 CRISPR-Cas 防御体系的强效侵染能力。"
+                "title": "Anti-CRISPR (Acr) 抗防御基因",
+                "content": f"共检出 {total_acr} 个 Anti-CRISPR (Acr) 候选基因，提示相关菌株可能具有拮抗宿主 CRISPR-Cas 系统的潜能。"
             }
         ]
 
         return {
-            "report_title": f"{summary.total_samples} 个噬菌体多维度泛基因组学与比较交叉分析报告",
+            "report_title": f"{summary.total_samples} 株噬菌体比较基因组学分析报告",
             "report_summary": report_summary,
             "insights": insights,
             "lytic_count": lytic_cnt,
@@ -926,11 +926,9 @@ class PanGenomicsEngine:
             "n_permutations": n_permutations,
             "type_label": "开放型泛基因组 (Open Pan-Genome)" if is_open else "闭合型泛基因组 (Closed Pan-Genome)",
             "explanation": (
-                f"Heaps' Law 拟合参数 α = {alpha} (< 1.0)，表明随着新分离噬菌体基因组的加入，"
-                f"泛基因组容量持续扩张，展现出活跃的水平基因转移 (HGT) 与高度的遗传多样性。"
+                f"Heaps' Law 拟合参数 alpha = {alpha} (< 1.0)，泛基因组尚未饱和，新增基因组仍持续引入新基因家族。"
             ) if is_open else (
-                f"Heaps' Law 拟合参数 α = {alpha} (≥ 1.0)，表明该噬菌体群泛基因组已趋于饱和闭合，"
-                f"基因库相对稳定，新基因发现速率迅速衰减。"
+                f"Heaps' Law 拟合参数 alpha = {alpha} (>= 1.0)，泛基因组趋于饱和闭合，新增基因组引入新基因的速率明显下降。"
             ),
             "dilution_curve": curve_points
         }

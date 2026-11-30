@@ -56,7 +56,7 @@
     "placeholder_dict_search": "输入英文或中文进行检索...",
     "placeholder_model_key": "模型标识 (如 qwen-max-0522)",
     "placeholder_model_name": "模型显示名称",
-    "set_ai_desc": "配置 DashScope (通义千问) API 以启用智能生物学术语翻译。",
+    "set_ai_desc": "配置 DashScope API 以启用生物学术语翻译。",
     "set_ai_model": "选择 AI 模型",
     "set_ai_model_desc": "选择用于翻译的底层大语言模型引擎",
     "set_ai_pan": "AI & 翻译",
@@ -67,7 +67,7 @@
     "set_dict_search": "搜索词条",
     "set_dict_title": "词典与翻译修正",
     "set_model_mgr": "AI 模型库管理",
-    "set_model_mgr_desc": "管理通义百炼模型列表，可添加新发布的模型或移除冗余项",
+    "set_model_mgr_desc": "管理通义百炼模型列表，支持新增与移除",
     "set_sys_pan": "系统参数",
     "set_sys_path": "本地 BLAST 路径",
     "set_sys_threads": "最大并发线程",
@@ -95,7 +95,7 @@
     "tip.match_len_min": "指定在计算差异时必须满足的最小匹配片段长度。用于过滤随机相似性导致的噪声。",
     "tip.method": "选择距离或差异计算的具体数学统计模型",
     "tip.subgraph_iter_max": "子图优化迭代次数：算法通过迭代优化局部子图来改进树的拓扑结构。设为 0 关闭优化，增加此值可提高树的准确性但增加耗时。",
-    "tip.threads": "设置并行计算的核心数。增加此值可加速大规模矩阵计算，但会消耗更多内存与 CPU。",
+    "tip.threads": "设置并行计算核心数；数值越大计算越快，但内存与 CPU 占用也越高。",
     "tip.variance": "方差估算模型 (Variance)：用于最小二乘法的方差函数模型。'lin' (线性) 假设方差与距离成正比（推荐默认）；'sqr' (平方) 假设方差与距离的平方成正比；'const' 假设常数方差。",
     "tip.variance_min": "最小方差阈值：防止方差过小导致数值不稳定。用于设置方差函数的下界，通常保持默认 0 即可。",
     "tip.weight_attr": "权重属性 (Weight Attribute)：指定用于加权计算的属性名称（例如序列长度 length）。当存在此属性时，计算距离会考虑序列权重的差异。若无需加权可留空。",
@@ -105,6 +105,6 @@
     "title_fix_trans": "修正翻译",
     "title_retry_task": "任务重试确认",
     "use_ai_label": "启用 AI 辅助翻译与解释",
-    "welcome_subtitle": "专业序列比对与分析套件",
-    "welcome_title": "欢迎使用 NCBI BLAST Pro"
+    "welcome_subtitle": "本地序列比对与基因组分析工具",
+    "welcome_title": "欢迎使用 NCBI Bio-Station"
 }
