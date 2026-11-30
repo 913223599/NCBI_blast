@@ -86,12 +86,15 @@ class TestHybridAssemblyOrchestration(unittest.IsolatedAsyncioTestCase):
                 called_cmd = mock_run.call_args[0][0]
                 cmd_str = " ".join(called_cmd)
 
-                # 验证 Hybrid 模式参数
+                # 验证 Hybrid 模式参数（按实际安全 CPU 预算校验 -t，兼容低核 CI runner）
+                from src.utils.resource_guard import get_safe_cpu_budget
+
+                expected_threads = get_safe_cpu_budget(requested=16, reserve_cores=2)
                 self.assertIn("--mode hybrid", cmd_str)
                 self.assertIn("-1", called_cmd)
                 self.assertIn("-2", called_cmd)
                 self.assertIn("-i", called_cmd)
-                self.assertIn("-t 16", cmd_str)
+                self.assertIn(f"-t {expected_threads}", cmd_str)
                 self.assertIn("--min-len 1200", cmd_str)
                 self.assertIn("--min-contig-len 600", cmd_str)
 
