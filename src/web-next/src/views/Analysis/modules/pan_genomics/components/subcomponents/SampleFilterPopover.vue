@@ -3,7 +3,7 @@
  * SampleFilterPopover.vue - 样本显隐与高通量聚焦筛选浮层
  * 提供样本实时搜索、单株显隐切换、批量全选/反选/全不选及单株独立聚焦功能。
  */
-import { ref, computed } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 
 const props = defineProps<{
   isOpen: boolean
@@ -23,7 +23,34 @@ const emit = defineEmits<{
   (e: 'focus-single', sampleId: string): void
 }>()
 
+const wrapperRef = ref<HTMLElement | null>(null)
 const searchKeyword = ref('')
+
+function handleDocumentMousedown(event: MouseEvent): void {
+  if (!props.isOpen) return
+  const target = event.target as Node | null
+  if (wrapperRef.value && target && !wrapperRef.value.contains(target)) {
+    emit('update:isOpen', false)
+  }
+}
+
+function handleDocumentKeydown(event: KeyboardEvent): void {
+  if (!props.isOpen) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    emit('update:isOpen', false)
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('mousedown', handleDocumentMousedown)
+  document.addEventListener('keydown', handleDocumentKeydown)
+})
+
+onUnmounted(() => {
+  document.removeEventListener('mousedown', handleDocumentMousedown)
+  document.removeEventListener('keydown', handleDocumentKeydown)
+})
 
 function naturalSort(ids: string[]): string[] {
   return ids.toSorted((a, b) => {
@@ -50,7 +77,7 @@ const searchableSamples = computed(() => {
 </script>
 
 <template>
-  <div class="sample-dropdown-wrapper">
+  <div ref="wrapperRef" class="sample-dropdown-wrapper">
     <button
       type="button"
       class="btn-sample-action btn-filter-dropdown"

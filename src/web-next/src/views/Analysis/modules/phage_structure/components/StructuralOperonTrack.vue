@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { StructureProteinItem } from '../types'
 import { getRoleTrackColor } from '../utils'
 import { buildLinearArrowPath, createLinearScale, formatBpAxis } from '../../../../../utils/genomeTrackKernel'
@@ -7,14 +7,50 @@ import { buildLinearArrowPath, createLinearScale, formatBpAxis } from '../../../
 const props = defineProps<{
   proteins: StructureProteinItem[]
   genomeLengthBp: number
+  selectedLocusTag?: string
+}>()
+
+const emit = defineEmits<{
+  (e: 'select-locus', locusTag: string): void
 }>()
 
 const onlyStructural = ref<boolean>(true)
-const selectedProtein = ref<StructureProteinItem | null>(null)
+const hoveredProtein = ref<StructureProteinItem | null>(null)
+const localSelectedTag = ref<string>('')
+
+const effectiveSelectedTag = computed(() => props.selectedLocusTag ?? localSelectedTag.value)
+
+const activeSelectedProtein = computed<StructureProteinItem | null>(() => {
+  const tag = effectiveSelectedTag.value
+  if (!tag) return null
+  return props.proteins.find((p) => p.locus_tag === tag) || null
+})
+
+const bannerProtein = computed<StructureProteinItem | null>(
+  () => hoveredProtein.value || activeSelectedProtein.value
+)
+
+watch(
+  () => props.selectedLocusTag,
+  (tag) => {
+    if (tag) {
+      localSelectedTag.value = tag
+    }
+  },
+  { immediate: true }
+)
+
+function handleSelectGene(p: StructureProteinItem): void {
+  localSelectedTag.value = p.locus_tag
+  hoveredProtein.value = p
+  emit('select-locus', p.locus_tag)
+}
 
 const visibleProteins = computed(() => {
   if (!onlyStructural.value) return props.proteins
-  return props.proteins.filter((p) => p.structural_role !== 'OTHER' || p.ptf_is_tail)
+  return props.proteins.filter(
+    (p) => p.structural_role !== 'OTHER' || p.ptf_is_tail || p.locus_tag === effectiveSelectedTag.value
+  )
 })
 
 const safeTotalBp = computed(() => Math.max(1000, props.genomeLengthBp || 1))
@@ -67,7 +103,7 @@ function buildArrowPath(p: StructureProteinItem): string {
       <span class="lg-item"><i style="background:#e11d48"></i>裂解/整合</span>
     </div>
 
-    <div class="track-wrap">
+    <div class="track-wrap" @mouseleave="hoveredProtein = null">
       <svg :viewBox="`0 0 ${svgW} 112`" class="track-svg">
         <line :x1="padL" y1="59" :x2="svgW - padR" y2="59" stroke="#cbd5e1" stroke-width="1.5" />
         <path
@@ -75,25 +111,26 @@ function buildArrowPath(p: StructureProteinItem): string {
           :key="p.locus_tag"
           :d="buildArrowPath(p)"
           :fill="getRoleTrackColor(p.structural_role)"
-          :stroke="selectedProtein?.locus_tag === p.locus_tag ? '#0f172a' : '#ffffff'"
-          :stroke-width="selectedProtein?.locus_tag === p.locus_tag ? 1.8 : 0.6"
-          class="gene-poly"
-          @click="selectedProtein = p"
-          @mouseenter="selectedProtein = p"
+          :stroke="effectiveSelectedTag === p.locus_tag ? '#0f172a' : '#ffffff'"
+          :stroke-width="effectiveSelectedTag === p.locus_tag ? 2.2 : 0.6"
+          :data-locus="p.locus_tag"
+          :class="['gene-poly', { 'is-selected': effectiveSelectedTag === p.locus_tag }]"
+          @click="handleSelectGene(p)"
+          @mouseenter="hoveredProtein = p"
         />
       </svg>
     </div>
 
-    <div v-if="selectedProtein" class="selected-banner">
-      <span class="sb-locus">{{ selectedProtein.locus_tag }}</span>
-      <span class="sb-role">{{ selectedProtein.role_label_cn || selectedProtein.structural_role }}</span>
-      <span class="sb-coord">{{ selectedProtein.start }}..{{ selectedProtein.end }} bp ({{ selectedProtein.strand }}) · {{ selectedProtein.length_aa }} aa</span>
-      <span v-if="selectedProtein.phrog_id" class="sb-phrog">{{ selectedProtein.phrog_id }} (score {{ selectedProtein.hmm_score }})</span>
-      <span v-if="selectedProtein.ptf_is_tail" class="sb-phrog">
-        PTF 尾概率 {{ (selectedProtein.ptf_tail_prob * 100).toFixed(0) }}%
-        {{ selectedProtein.ptf_pfam ? `(${selectedProtein.ptf_pfam})` : '' }}
+    <div v-if="bannerProtein" class="selected-banner" data-testid="operon-selected-banner">
+      <span class="sb-locus">{{ bannerProtein.locus_tag }}</span>
+      <span class="sb-role">{{ bannerProtein.role_label_cn || bannerProtein.structural_role }}</span>
+      <span class="sb-coord">{{ bannerProtein.start }}..{{ bannerProtein.end }} bp ({{ bannerProtein.strand }}) · {{ bannerProtein.length_aa }} aa</span>
+      <span v-if="bannerProtein.phrog_id" class="sb-phrog">{{ bannerProtein.phrog_id }} (score {{ bannerProtein.hmm_score }})</span>
+      <span v-if="bannerProtein.ptf_is_tail" class="sb-phrog">
+        PTF 尾概率 {{ (bannerProtein.ptf_tail_prob * 100).toFixed(0) }}%
+        {{ bannerProtein.ptf_pfam ? `(${bannerProtein.ptf_pfam})` : '' }}
       </span>
-      <span class="sb-prod">{{ selectedProtein.product }}</span>
+      <span class="sb-prod">{{ bannerProtein.product }}</span>
     </div>
   </div>
 </template>

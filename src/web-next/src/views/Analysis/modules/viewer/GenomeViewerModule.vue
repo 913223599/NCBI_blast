@@ -80,11 +80,27 @@
 
     <div class="viewer-main">
       <!-- 2. 左侧特征浏览器 (Feature Explorer) -->
-      <aside class="features-sidebar">
+      <aside
+        class="features-sidebar"
+        :class="{ 'is-collapsed': isSidebarCollapsed }"
+        data-testid="viewer-features-sidebar"
+      >
         <div class="sidebar-header">
           <div class="sidebar-title-wrap">
             <span class="sidebar-title">基因特征定位</span>
-            <span class="feat-total-tag">{{ filteredFeatures.length }} / {{ baseTrackFeatures.length }} 个</span>
+            <div class="sidebar-head-right">
+              <span class="feat-total-tag">{{ filteredFeatures.length }} / {{ baseTrackFeatures.length }} 个</span>
+              <button
+                type="button"
+                class="sidebar-collapse-btn"
+                data-testid="viewer-sidebar-toggle"
+                :aria-expanded="!isSidebarCollapsed"
+                title="收起基因特征栏"
+                @click="toggleSidebar"
+              >
+                &laquo;
+              </button>
+            </div>
           </div>
         </div>
 
@@ -152,6 +168,17 @@
 
       <!-- 3. 画布核心区域 -->
       <section class="canvas-area" ref="canvasArea">
+        <button
+          v-if="isSidebarCollapsed"
+          type="button"
+          class="sidebar-expand-float"
+          data-testid="viewer-sidebar-expand"
+          :aria-expanded="false"
+          title="展开基因特征栏"
+          @click="toggleSidebar"
+        >
+          &raquo; 特征列表
+        </button>
         <div v-if="!sequenceLength" class="empty-state">
           <div class="empty-icon-pulse">
             <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#3b82f6" stroke-width="1.8">
@@ -317,7 +344,7 @@
           <!-- 线性视图 (Linear Genome View) -->
           <svg v-else ref="svgRef" width="100%" height="100%" class="genome-svg linear-svg">
             <svg x="0" y="50%" overflow="visible">
-              <g :transform="`translate(${panX}, 0) scale(${zoomScale}, 1)`">
+              <g :transform="`translate(${panX}, ${panY})`" data-testid="linear-viewport-group">
                 <!-- 线性骨架主轴 -->
                 <line x1="0" y1="0" :x2="computedLinearWidth" y2="0" class="linear-backbone" />
                 
@@ -547,17 +574,20 @@ const props = defineProps<{
 
 const {
   fileName, sequenceLength, rawSequence, viewMode, isComputing, toastMessage,
+  isSidebarCollapsed, canvasArea,
   searchQuery, selectedCategoryFilter, strandFilter, highlightedCategory, selectedFeature, hoverFeature,
   showGC, showEnzymes, showPositions, outerRadius, innerRadius, midSplitRadius, gcBaselineR,
   skewBaselineR, centerCardRadius, zoomScale, panX, panY, tooltipX, tooltipY, svgRef,
   computedLinearWidth, overallGC, prophageOverlayFeatures, baseTrackFeatures, categoryCounts,
   filteredFeatures, gcPaths, renderCircularEnzymes, circularTicks, majorCircularTicks,
   linearTicks, majorLinearTicks, isFeatureDimmed, selectFeature, toggleHighlightCategory,
+  toggleSidebar,
   handleCanvasClick, handleZoom, zoomIn, zoomOut, resetView, startPan, doPan, endPan,
   handleFileUpload, copySequence, copyTranslation, exportImage,
 } = useGenomeViewer(props)
 
 void svgRef
+void canvasArea
 </script>
 
 <style scoped src="./genomeViewer.css"></style>

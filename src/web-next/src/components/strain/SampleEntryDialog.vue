@@ -75,9 +75,14 @@
             <div class="form-section">
               <h4 class="section-label">来源与采集</h4>
               <div class="form-row">
-                <div class="form-group">
+                <div v-if="form.sampleType !== 'Phage'" class="form-group">
                   <label>{{ t('strain.label.host') }}</label>
-                  <input v-model="form.host" class="text-input" :placeholder="t('strain.placeholder.host')" />
+                  <input
+                    v-model="form.host"
+                    data-testid="common-host-input"
+                    class="text-input"
+                    :placeholder="t('strain.placeholder.host')"
+                  />
                 </div>
                 <div class="form-group">
                   <label>{{ t('strain.label.date') }}</label>
@@ -140,7 +145,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { useI18n } from '../../locales'
 import { useStrainStore, type SampleCategory } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
@@ -148,6 +153,7 @@ import { useSequenceStore } from '../../stores/sequence'
 import { useCodeGenerator } from '../../composables/useCodeGenerator'
 import { useTaxonomySync } from '../../composables/useTaxonomySync'
 import type { CodeGenerationRequest } from '../../types/codeSystem'
+import type { SampleCodeUpdatePayload } from './sampleCodeHelpers'
 
 // 子组件
 import SamplePositionBanner from './SamplePositionBanner.vue'
@@ -164,8 +170,14 @@ import { createLogger } from '../../utils/logger'
 const logger = createLogger('SampleEntryDialog')
 
 interface Props {
-  freezerId: string; shelfId: string; cabinetId: string; drawerId: string; boxId: string;
-  position: string; selectedPositions?: string[];
+  freezerId?: string
+  shelfId?: string
+  cabinetId?: string
+  drawerId?: string
+  boxId?: string
+  position?: string
+  selectedPositions?: string[]
+  logicalMode?: boolean
 }
 const props = defineProps<Props>()
 const emit = defineEmits(['close', 'saved'])
@@ -181,14 +193,6 @@ interface InitialCategorySelections {
   category?: string
   genus?: string
   species?: string
-}
-
-interface SampleCodeUpdatePayload {
-  sampleCode: string
-  codeCategory: string
-  codeGenus?: string
-  codeSpecies?: string
-  generationRequest?: CodeGenerationRequest | null
 }
 
 const form = ref({
@@ -212,13 +216,53 @@ const SEQUENCE_TYPE_OPTIONS = [
 const CATEGORY_CODE_TO_SAMPLE_TYPE: Record<string, SampleCategory> = { '1': 'Bacteria', '2': 'Virus', '3': 'Phage', '4': 'Fungi', '5': 'Plasmid', '6': 'CellLine', '7': 'GenomicDNA', '8': 'Protein', '9': 'Other' }
 
 // 逻辑计算
+const isLogicalEntry = computed(() => {
+  return Boolean(props.logicalMode || !props.freezerId || !props.boxId || !props.position)
+})
+
 const positionPath = computed(() => {
+  if (isLogicalEntry.value) return '逻辑样本库（未分配物理冻存盒）'
   const f = strain.freezers.find(f => f.id === props.freezerId); if (!f) return ''
   const s = f.shelves.find(s => s.id === props.shelfId); const b = s?.cabinets.find(c => c.id === props.cabinetId)?.drawers.find(d => d.id === props.drawerId)?.boxes.find(b => b.id === props.boxId)
   return `${f.name} → ${s?.name} → ... → ${b?.name}`
 })
-const positionLabel = computed(() => `位置：${props.position}`)
+const positionLabel = computed(() => {
+  return isLogicalEntry.value ? '位置：无物理库位（逻辑快速入库）' : `位置：${props.position}`
+})
 const canSubmit = computed(() => form.value.name.trim().length > 0 && form.value.sampleType !== '')
+
+watch(
+  () => form.value.sampleType,
+  (newType) => {
+    if (newType === 'Phage') {
+      const nextMeta: Record<string, unknown> = {
+        ...form.value.metadata,
+        titerUnit: 'PFU/mL',
+      }
+      if (!nextMeta.hostStrain && form.value.host) {
+        nextMeta.hostStrain = form.value.host
+      }
+      form.value.metadata = nextMeta
+      if (nextMeta.hostStrain) {
+        form.value.host = String(nextMeta.hostStrain)
+      }
+    } else if (newType === 'Virus') {
+      form.value.metadata = {
+        ...form.value.metadata,
+        titerUnit: 'TCID50/mL',
+      }
+    }
+  }
+)
+
+watch(
+  () => form.value.metadata.hostStrain,
+  (newHost) => {
+    if (form.value.sampleType === 'Phage') {
+      form.value.host = typeof newHost === 'string' ? newHost : String(newHost ?? '')
+    }
+  }
+)
 
 onMounted(async () => {
   if (strain.pendingBlastDraft) {
@@ -240,9 +284,12 @@ onMounted(async () => {
         // 关键修复：同步成功后，必须立即触发一次数据联动，否则 sampleType 为空导致无法提交
         handleCodeUpdate({
           sampleCode: '', // 初始占空，等待 SampleCodeInput 接管
-          codeCategory: syncRes.codeCategory,
-          codeGenus: syncRes.codeGenus,
-          codeSpecies: syncRes.codeSpecies,
+          codeSource: '',
+          codeCategory: syncRes.codeCategory || '',
+          codeGenus: syncRes.codeGenus || '',
+          codeSpecies: syncRes.codeSpecies || '',
+          codePassage: 0,
+          codeSerial: 0,
           generationRequest: null,
         })
       }
@@ -279,7 +326,18 @@ function getDynamicForm() {
 }
 
 function handleCodeUpdate(data: SampleCodeUpdatePayload) {
-  form.value.accession = data.sampleCode; pendingRequest.value = data.generationRequest || null
+  form.value.sampleCode = data.sampleCode || ''
+  if (data.sampleCode) {
+    form.value.accession = data.sampleCode
+  }
+  form.value.codeSource = data.codeSource || ''
+  form.value.codeCategory = data.codeCategory || ''
+  form.value.codeGenus = data.codeGenus || ''
+  form.value.codeSpecies = data.codeSpecies || ''
+  form.value.codePassage = data.codePassage ?? 0
+  form.value.codeSerial = data.codeSerial ?? 0
+
+  pendingRequest.value = data.generationRequest || null
   const inferred = CATEGORY_CODE_TO_SAMPLE_TYPE[data.codeCategory]; if (inferred) form.value.sampleType = inferred
   const res = codeGen.resolve(data.sampleCode)
   if (res && res.genusName !== '未知属') {
@@ -292,13 +350,22 @@ function handleCodeUpdate(data: SampleCodeUpdatePayload) {
   }
 }
 
-function handleConfirm() {
+async function handleConfirm() {
   if (!canSubmit.value) return
   if (pendingRequest.value) {
     try {
       const code = codeGen.commit(pendingRequest.value)
       form.value.sampleCode = code
       form.value.accession = code
+      form.value.codeSource = pendingRequest.value.sourceCode
+      form.value.codeCategory = pendingRequest.value.categoryCode
+      form.value.codeGenus = pendingRequest.value.genusCode
+      form.value.codeSpecies = pendingRequest.value.speciesCode
+      form.value.codePassage = pendingRequest.value.passage
+      const parsedSerial = parseInt(code.slice(-4), 10)
+      if (!Number.isNaN(parsedSerial)) {
+        form.value.codeSerial = parsedSerial
+      }
     } catch (err: unknown) {
       logger.error('[SampleEntryDialog] 编码提交失败:', err)
       const msg = err instanceof Error ? err.message : String(err)
@@ -313,7 +380,70 @@ function handleConfirm() {
     return
   }
 
-  // 计算目标位置列表
+  // 同步 Phage 唯一宿主字段与标准效价单位
+  const normalizedMetadata: Record<string, unknown> = { ...form.value.metadata }
+  if (form.value.sampleType === 'Phage') {
+    const resolvedHost = String(normalizedMetadata.hostStrain || form.value.host || '').trim()
+    form.value.host = resolvedHost
+    normalizedMetadata.hostStrain = resolvedHost
+    normalizedMetadata.titerUnit = normalizedMetadata.titerUnit || 'PFU/mL'
+  } else if (form.value.sampleType === 'Virus') {
+    normalizedMetadata.titerUnit = normalizedMetadata.titerUnit || 'TCID50/mL'
+  }
+  form.value.metadata = normalizedMetadata
+
+  const generateUUID = () => {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID()
+    }
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+      const r = Math.random() * 16 | 0
+      const v = c === 'x' ? r : (r & 0x3 | 0x8)
+      return v.toString(16)
+    })
+  }
+
+  if (isLogicalEntry.value) {
+    const count = Math.max(1, aliquotCount.value || 1)
+    const logicalRecords = Array.from({ length: count }, () => ({
+      ...form.value,
+      metadata: { ...normalizedMetadata },
+      sampleType: (form.value.sampleType || 'Other') as SampleCategory,
+      id: generateUUID(),
+      freezerId: '',
+      shelfId: '',
+      cabinetId: '',
+      drawerId: '',
+      boxId: '',
+      position: '',
+    }))
+
+    const savedOk = await strain.addLogicalRecords(logicalRecords)
+    if (!savedOk) {
+      appStore.showNotification('逻辑快速入库保存失败，请检查后端连接', 'error')
+      return
+    }
+
+    const firstLogical = logicalRecords[0]
+    if (firstLogical && syncToGeneDB.value && form.value.sequence) {
+      await sequenceStore.saveSequence({
+        sampleId: firstLogical.id,
+        sampleCode: form.value.sampleCode || form.value.accession,
+        seqType: geneInfo.value.seqType,
+        title: geneInfo.value.title || form.value.name,
+        sequence: form.value.sequence,
+        seqLen: form.value.sequence.length,
+        metadata: { autoSynced: true, syncedAt: new Date().toISOString() }
+      })
+    }
+
+    appStore.showNotification(`成功逻辑入库 ${logicalRecords.length} 条样本`, 'success')
+    emit('saved')
+    emit('close')
+    return
+  }
+
+  // 计算物理目标位置列表
   const f = strain.freezers.find(f => f.id === props.freezerId)
   const s = f?.shelves.find(s => s.id === props.shelfId)
   const c = s?.cabinets.find(c => c.id === props.cabinetId)
@@ -324,49 +454,39 @@ function handleConfirm() {
 
   const targetPositions = props.selectedPositions && props.selectedPositions.length > 1 ? [...props.selectedPositions] : []
   if (targetPositions.length === 0) {
-    let idx = box.positions.findIndex(p => p.label === props.position)
+    const posStr = props.position || ''
+    let idx = box.positions.findIndex(p => p.label === posStr)
     while (targetPositions.length < aliquotCount.value && idx >= 0 && idx < box.positions.length) {
       const p = box.positions[idx]
-      // 增加 p 的非空校验
-      if (p && (!p.occupied || p.label === props.position)) {
+      if (p && (!p.occupied || p.label === posStr)) {
         targetPositions.push(p.label)
       }
       idx++
     }
   }
 
-  // 1. 先准备记录并生成本地 ID (以便同步关联序列)
-  const generateUUID = () => {
-    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-      return crypto.randomUUID()
-    }
-    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-      const r = Math.random() * 16 | 0;
-      const v = c === 'x' ? r : (r & 0x3 | 0x8);
-      return v.toString(16);
-    });
-  }
-
   const records = targetPositions.map(pos => ({
     ...form.value,
+    metadata: { ...normalizedMetadata },
     sampleType: (form.value.sampleType || 'Other') as SampleCategory,
     id: generateUUID(),
-    freezerId: props.freezerId,
-    shelfId: props.shelfId,
-    cabinetId: props.cabinetId,
-    drawerId: props.drawerId,
-    boxId: props.boxId,
+    freezerId: props.freezerId || '',
+    shelfId: props.shelfId || '',
+    cabinetId: props.cabinetId || '',
+    drawerId: props.drawerId || '',
+    boxId: props.boxId || '',
     position: pos
   }))
 
   // 2. 提交到库
-  strain.addRecords(records)
+  await strain.addRecords(records)
+  strain.setIsUpdating(false)
 
   // 3. 处理序列同步 (增加显式首条记录校验)
   const firstRecord = records[0]
   if (firstRecord && syncToGeneDB.value && form.value.sequence) {
-    sequenceStore.saveSequence({
-      sampleId: firstRecord.id, // 现在 TS 可以确认 firstRecord 存在
+    await sequenceStore.saveSequence({
+      sampleId: firstRecord.id,
       sampleCode: form.value.sampleCode || form.value.accession,
       seqType: geneInfo.value.seqType,
       title: geneInfo.value.title || form.value.name,
@@ -378,7 +498,7 @@ function handleConfirm() {
 
   // 4. 更新位置占用
   targetPositions.forEach(p => {
-    if (p) {
+    if (p && props.freezerId && props.shelfId && props.cabinetId && props.drawerId && props.boxId) {
       strain.updatePositionOccupancy(props.freezerId, props.shelfId, props.cabinetId, props.drawerId, props.boxId, p, true)
     }
   })

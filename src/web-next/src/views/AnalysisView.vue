@@ -4,7 +4,8 @@
  * 职责：提供组装后的深度分析工具集（全场景共线性分析、序列交互式可视化、全基因组功能注释）
  * 遵循模块化设计，每个工具为一个独立的子组件。
  */
-import { computed, defineAsyncComponent, ref } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from '../locales'
 import AsyncModuleLoading from '../components/common/AsyncModuleLoading.vue'
 import AsyncModuleError from '../components/common/AsyncModuleError.vue'
@@ -99,6 +100,43 @@ const tools = computed<AnalysisTool[]>(() => [
 
 const activeTool = ref<string | null>(null)
 
+const ANALYSIS_TOOL_ROUTES: Record<string, string> = {
+  sanger_trace: '/sequence/sanger',
+  annotation: '/genome/annotation',
+  phage_discovery: '/genome/phage-discovery',
+  phage_structure: '/genome/phage-structure',
+  pan_genomics: '/comparative/pan-genomics',
+  viewer: '/genome/viewer',
+}
+
+const route = useRoute() as ReturnType<typeof useRoute> | undefined
+const router = useRouter() as ReturnType<typeof useRouter> | undefined
+
+function isValidToolId(raw: unknown): raw is string {
+  return typeof raw === 'string' && Object.prototype.hasOwnProperty.call(ANALYSIS_TOOL_ROUTES, raw)
+}
+
+function resolveToolFromRoute(): string | null {
+  const metaTool = route?.meta?.hubTool
+  if (isValidToolId(metaTool)) return metaTool
+  const rawQuery = route?.query?.tool
+  const queryTool = Array.isArray(rawQuery) ? rawQuery[0] : rawQuery
+  if (isValidToolId(queryTool)) return queryTool
+  return null
+}
+
+function navigateToolRoute(toolId: string | null): void {
+  if (!router || typeof router.push !== 'function') return
+  const targetPath = toolId ? ANALYSIS_TOOL_ROUTES[toolId] : '/analysis'
+  if (!targetPath) return
+  if (route?.path === targetPath && !(toolId === null && route?.query?.tool)) return
+  void Promise.resolve(router.push(targetPath)).catch(() => {
+    // 路由导航中止或无路由实例时保持本地状态可用
+  })
+}
+
+const currentToolTitle = computed(() => tools.value.find((item) => item.id === activeTool.value)?.title ?? '')
+
 // 传递给 GenomeViewer 与 Annotation 的跨模块数据
 const viewerInitialGbk = ref<string>('')
 const viewerInitialName = ref<string>('')
@@ -116,21 +154,37 @@ function resetHandoffPayloads() {
   structureInitialPayload.value = null
 }
 
+watch(
+  [() => route?.path, () => route?.meta?.hubTool, () => route?.query?.tool],
+  () => {
+    if (!route) return
+    const nextTool = resolveToolFromRoute()
+    if (nextTool === null && activeTool.value !== null) {
+      resetHandoffPayloads()
+    }
+    activeTool.value = nextTool
+  },
+  { immediate: true }
+)
+
 function selectTool(tool: AnalysisTool) {
   if (tool.status === 'coming_soon') return
   resetHandoffPayloads()
   activeTool.value = tool.id
+  navigateToolRoute(tool.id)
 }
 
 function handleBackToHub() {
   activeTool.value = null
   resetHandoffPayloads()
+  navigateToolRoute(null)
 }
 
 function handleOpenViewerFromAnnotation(payload: { gbkText: string; taskName: string }) {
   viewerInitialGbk.value = payload.gbkText
   viewerInitialName.value = payload.taskName
   activeTool.value = 'viewer'
+  navigateToolRoute('viewer')
 }
 
 const VALID_ANNOTATION_SAMPLE_TYPES = ['PHAGE', 'BACTERIA', 'VIRUS', 'GENERAL'] as const
@@ -148,6 +202,7 @@ function handleOpenAnnotationFromPhage(payload: { fastaText: string; taskName: s
   annotationInitialName.value = payload.taskName
   annotationInitialSampleType.value = toAnnotationSampleType(payload.sampleType)
   activeTool.value = 'annotation'
+  navigateToolRoute('annotation')
 }
 
 function handleOpenStructureFromAnnotation(payload: { taskId: string; taskName: string }) {
@@ -157,6 +212,7 @@ function handleOpenStructureFromAnnotation(payload: { taskId: string; taskName: 
     taskName: payload.taskName,
   }
   activeTool.value = 'phage_structure'
+  navigateToolRoute('phage_structure')
 }
 
 function handleOpenStructureFromPhage(payload: { taskId: string; taskName: string; regionIndex?: number }) {
@@ -167,6 +223,7 @@ function handleOpenStructureFromPhage(payload: { taskId: string; taskName: strin
     regionIndex: payload.regionIndex,
   }
   activeTool.value = 'phage_structure'
+  navigateToolRoute('phage_structure')
 }
 </script>
 
@@ -175,6 +232,7 @@ function handleOpenStructureFromPhage(payload: { taskId: string; taskName: strin
     :title="t('analysis.hub.title')"
     :subtitle="t('analysis.hub.subtitle')"
     :active="Boolean(activeTool)"
+    :active-title="currentToolTitle"
     :stat-label="t('analysis.hub.stat_label')"
     :stat-value="tools.length"
     :back-label="t('analysis.hub.back_label')"

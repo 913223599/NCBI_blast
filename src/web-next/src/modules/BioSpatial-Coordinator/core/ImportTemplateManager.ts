@@ -54,7 +54,13 @@ export class ImportTemplateManager {
     inactivationMethod: 'Heat',
     cellType: 'HeLa',
     medium: 'DMEM + 10% FBS',
-    authentication: 'STR验证通过'
+    authentication: 'STR验证通过',
+    lifestyle: 'Lytic',
+    morphology: 'Myovirus',
+    latentPeriod: '20',
+    burstSize: '120',
+    hostRange: 'E. coli MG1655',
+    containerType: '2mL 冻存管',
   };
 
   // 各类型特有字段定义
@@ -89,14 +95,29 @@ export class ImportTemplateManager {
     },
     Phage: {
       label: '噬菌体',
-      extraHeaders: ['hostStrain', 'titer'],
-      exampleMap: { 
-        name: 'Phage-T4', 
-        species: 'Enterobacteria phage T4', 
-        sampleType: 'Phage', 
+      extraHeaders: [
+        'hostStrain',
+        'titer',
+        'lifestyle',
+        'morphology',
+        'latentPeriod',
+        'burstSize',
+        'hostRange',
+        'containerType',
+      ],
+      exampleMap: {
+        name: 'Phage-T4',
+        species: 'Enterobacteria phage T4',
+        sampleType: 'Phage',
         sequenceType: 'DNA',
         hostStrain: 'E. coli B',
-        titer: '1e10 PFU/mL'
+        titer: '1e10 PFU/mL',
+        lifestyle: 'Lytic',
+        morphology: 'Myovirus',
+        latentPeriod: '25',
+        burstSize: '150',
+        hostRange: 'E. coli B, E. coli K-12',
+        containerType: '2mL 冻存管',
       }
     },
     Plasmid: {
@@ -145,7 +166,10 @@ export class ImportTemplateManager {
     const config = this.CONFIGS[type] || this.CONFIGS['General']!;
     
     // 合并表头：基础字段 + 类型特有字段
-    const headers = [...this.COMMON_HEADERS];
+    // 噬菌体类型使用唯一宿主字段 hostStrain，剔除通用字段中的重复 host 列
+    const headers = type === 'Phage'
+      ? this.COMMON_HEADERS.filter((h) => h !== 'host')
+      : [...this.COMMON_HEADERS];
     // 将特有字段插在 source 之后，看起来更自然
     const insertPos = headers.indexOf('source') + 1;
     headers.splice(insertPos, 0, ...config.extraHeaders);

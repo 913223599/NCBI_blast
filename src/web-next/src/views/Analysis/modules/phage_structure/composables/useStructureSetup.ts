@@ -1,5 +1,7 @@
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onActivated, reactive, ref, watch } from 'vue'
+import { getActivePinia } from 'pinia'
 import { getBridge } from '../../../../../bridge/electron-bridge'
+import { useWorkflowBusStore, type ArtifactRef } from '../../../../../stores/workflowBus'
 import type {
   StructureBatchQueuedEntry,
   StructureBatchRunPayload,
@@ -62,6 +64,11 @@ export function useStructureSetup(props: StructureSetupProps, emit: StructureSet
   const selectedDiscoveryIds = ref<string[]>([])
   const splitPhageRegions = ref<boolean>(false)
   const splitFastaRecords = ref<boolean>(false)
+  const handoffSampleId = ref<string>('')
+
+  function getWorkflowBusSafe() {
+    return getActivePinia() ? useWorkflowBusStore() : null
+  }
 
   const form = reactive<StructureRunForm>({
     task_name: 'PhageStructure_Analysis',
@@ -284,6 +291,93 @@ export function useStructureSetup(props: StructureSetupProps, emit: StructureSet
     mergeEntriesToBatch(cleanPaths.map((p) => buildEntryFromPath(p)), append)
   }
 
+  function applyWorkflowArtifact(artifact: ArtifactRef): void {
+    const sid = artifact.sampleId || artifact.sampleIds?.[0] || ''
+    if (sid) {
+      handoffSampleId.value = sid
+    }
+
+    const rawName =
+      (typeof artifact.metadata?.taskName === 'string' && artifact.metadata.taskName) ||
+      artifact.label ||
+      ''
+    const cleanStem = rawName ? rawName.replace(/\.(fasta|fa|fna|fsa|gbk|gb|gbff|genbank|gz)+$/i, '') : ''
+
+    const resolvedPath = (artifact.gbkPath || artifact.fastaPath || artifact.filePath || '').trim()
+    if (resolvedPath) {
+      uiTab.value = 'upload'
+      addPathsToQueue([resolvedPath], false)
+      if (cleanStem) {
+        const nextName = cleanStem.endsWith('_Structure') ? cleanStem : `${cleanStem}_Structure`
+        form.task_name = nextName
+        if (batchFiles.value[0]) {
+          batchFiles.value[0].task_name = nextName
+        }
+      }
+      return
+    }
+
+    if (artifact.sourceModule === 'annotation' && artifact.sourceTaskId) {
+      uiTab.value = 'annotation'
+      form.source_mode = 'annotation'
+      form.source_task_id = artifact.sourceTaskId
+      selectedAnnotationIds.value = [artifact.sourceTaskId]
+      form.region_index = undefined
+      form.task_name = cleanStem ? `${cleanStem}_Structure` : `${artifact.sourceTaskId}_Structure`
+      emit('refresh-sources')
+      triggerLinkedInspect()
+      return
+    }
+
+    if (artifact.sourceModule === 'phage_discovery' && artifact.sourceTaskId) {
+      uiTab.value = 'phage_discovery'
+      form.source_mode = 'phage_discovery'
+      form.source_task_id = artifact.sourceTaskId
+      selectedDiscoveryIds.value = [artifact.sourceTaskId]
+      form.region_index =
+        typeof artifact.metadata?.regionIndex === 'number' ? artifact.metadata.regionIndex : undefined
+      splitPhageRegions.value = false
+      form.task_name = cleanStem ? `${cleanStem}_Structure` : `${artifact.sourceTaskId}_Structure`
+      emit('refresh-sources')
+      triggerLinkedInspect()
+      return
+    }
+
+    if (artifact.sequenceText && artifact.sequenceText.trim()) {
+      uiTab.value = 'paste'
+      form.source_mode = 'paste'
+      form.fasta_path = ''
+      form.fasta_content = artifact.sequenceText
+      if (cleanStem) {
+        form.task_name = cleanStem.endsWith('_Structure') ? cleanStem : `${cleanStem}_Structure`
+      }
+      emit('inspect', { source_mode: 'paste', fasta_content: artifact.sequenceText })
+    }
+  }
+
+  function consumeWorkflowPayload(): void {
+    const bus = getWorkflowBusSafe()
+    if (!bus) return
+    const artifact = bus.consume('phage_structure')
+    if (artifact) {
+      applyWorkflowArtifact(artifact)
+    }
+  }
+
+  watch(
+    () => getWorkflowBusSafe()?.pendingByTarget.phage_structure,
+    (pending) => {
+      if (pending) {
+        consumeWorkflowPayload()
+      }
+    },
+    { immediate: true }
+  )
+
+  onActivated(() => {
+    consumeWorkflowPayload()
+  })
+
   async function triggerFileSelect(append: boolean = false): Promise<void> {
     uploadNotice.value = ''
     appendFileMode.value = append
@@ -484,8 +578,14 @@ export function useStructureSetup(props: StructureSetupProps, emit: StructureSet
 
   function onSubmit(): void {
     if (!canSubmit.value) return
+    const sid = handoffSampleId.value
     if (!isBatchSubmission.value) {
-      emit('submit', { ...form, selected_contigs: [...form.selected_contigs] })
+      emit('submit', {
+        ...form,
+        selected_contigs: [...form.selected_contigs],
+        ...(sid ? { sample_id: sid } : {}),
+      } as StructureRunForm)
+      handoffSampleId.value = ''
       return
     }
     const shared = buildSharedOptions()

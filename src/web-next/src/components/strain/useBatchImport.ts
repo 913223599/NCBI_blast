@@ -57,6 +57,136 @@ const SPECIAL_METADATA_FIELDS: Record<string, string> = {
   celltype: 'cellType',
   medium: 'medium',
   authentication: 'authentication',
+  lifestyle: 'lifestyle',
+  morphology: 'morphology',
+  latentperiod: 'latentPeriod',
+  burstsize: 'burstSize',
+  hostrange: 'hostRange',
+  containertype: 'containerType',
+}
+
+const LEGACY_LIFESTYLE_MAP: Record<string, string> = {
+  virulent: 'Lytic',
+  lytic: 'Lytic',
+  temperate: 'Temperate',
+  uncertain: 'Uncertain',
+  unknown: 'Unknown',
+}
+
+const LEGACY_MORPHOLOGY_MAP: Record<string, string> = {
+  myoviridae: 'Myovirus',
+  siphoviridae: 'Siphovirus',
+  podoviridae: 'Podovirus',
+  myovirus: 'Myovirus',
+  siphovirus: 'Siphovirus',
+  podovirus: 'Podovirus',
+  filamentous: 'Filamentous',
+  icosahedral: 'Icosahedral',
+  pleomorphic: 'Pleomorphic',
+  other: 'Other',
+}
+
+function normalizeImportHeader(header: string): string {
+  return header.trim().toLowerCase().replace(/[\s_]+/g, '')
+}
+
+export function detectSampleTypeFromHeaders(rawHeaders: string[]): string | null {
+  const headers = new Set(rawHeaders.map(normalizeImportHeader).filter(Boolean))
+  if (headers.has('backbone') || headers.has('vector')) return 'Plasmid'
+  if (
+    headers.has('hoststrain') ||
+    headers.has('lifestyle') ||
+    headers.has('burstsize') ||
+    headers.has('latentperiod')
+  ) {
+    return 'Phage'
+  }
+  if (
+    headers.has('titer') ||
+    headers.has('potency') ||
+    headers.has('serotype') ||
+    headers.has('inactivationmethod')
+  ) {
+    return 'Virus'
+  }
+  if (headers.has('resistance') && headers.has('culturecondition')) return 'Bacteria'
+  if (headers.has('celltype')) return 'CellLine'
+  return null
+}
+
+function normalizeSequenceType(raw: string): 'DNA' | 'RNA' | 'Protein' {
+  const upper = raw.trim().toUpperCase()
+  if (upper === 'RNA') return 'RNA'
+  if (upper === 'PROTEIN') return 'Protein'
+  return 'DNA'
+}
+
+export function normalizeImportRowToDraftFields(recordData: RawImportRow): {
+  sampleType: SampleCategory
+  sequenceType: 'DNA' | 'RNA' | 'Protein'
+  codePassage: number
+  host: string
+  metadata: Record<string, string>
+  normalizedData: Record<string, string>
+} {
+  const normalizedData: Record<string, string> = {}
+  for (const [key, val] of Object.entries(recordData)) {
+    normalizedData[normalizeImportHeader(key)] = String(val ?? '')
+  }
+
+  const rawType = normalizedData.sampletype || 'Other'
+  const sampleType = rawType as SampleCategory
+  const codePassage = Math.max(
+    0,
+    parseInt(normalizedData.codepassage || normalizedData.passagenumber || '0', 10) || 0
+  )
+
+  const metadata: Record<string, string> = {
+    biosafetyLevel: normalizedData.biosafetylevel || '',
+    passageNumber: normalizedData.passagenumber || String(codePassage || ''),
+    batchNumber: normalizedData.batchnumber || '',
+    storageDate: normalizedData.storagedate || '',
+    storageMedium: normalizedData.storagemedium || '',
+    description: normalizedData.description || '',
+  }
+
+  Object.entries(SPECIAL_METADATA_FIELDS).forEach(([rawKey, camelKey]) => {
+    const fieldVal = normalizedData[rawKey]
+    if (fieldVal && fieldVal !== '-') {
+      metadata[camelKey] = fieldVal
+    }
+  })
+
+  if (metadata.lifestyle) {
+    metadata.lifestyle = LEGACY_LIFESTYLE_MAP[metadata.lifestyle.trim().toLowerCase()] || metadata.lifestyle
+  }
+  if (metadata.morphology) {
+    metadata.morphology = LEGACY_MORPHOLOGY_MAP[metadata.morphology.trim().toLowerCase()] || metadata.morphology
+  }
+
+  let host = normalizedData.host || ''
+  if (sampleType === 'Phage') {
+    const resolvedHost = (host || metadata.hostStrain || '').trim()
+    host = resolvedHost
+    if (resolvedHost) {
+      metadata.hostStrain = resolvedHost
+    }
+    if (!metadata.titer && metadata.potency) {
+      metadata.titer = metadata.potency
+    }
+  }
+
+  const seqTypeRaw = normalizedData.sequencetype || normalizedData.seqtype || 'DNA'
+  const sequenceType = normalizeSequenceType(seqTypeRaw)
+
+  return {
+    sampleType,
+    sequenceType,
+    codePassage,
+    host,
+    metadata,
+    normalizedData,
+  }
 }
 
 const MAX_QUANTITY_PER_ROW = 50
@@ -77,6 +207,7 @@ async function parseXLSXFile(file: File): Promise<RawImportRow[]> {
   firstRow.eachCell((cell, colNumber) => {
     headers[colNumber] = cell.text.trim().toLowerCase()
   })
+  const detectedType = detectSampleTypeFromHeaders(headers.filter(Boolean))
 
   worksheet.eachRow((row, rowNumber) => {
     if (rowNumber === 1) return
@@ -90,6 +221,9 @@ async function parseXLSXFile(file: File): Promise<RawImportRow[]> {
     })
 
     if (Object.keys(record).length > 0) {
+      if (detectedType && !record.sampletype) {
+        record.sampletype = detectedType
+      }
       records.push(record)
     }
   })
@@ -97,20 +231,13 @@ async function parseXLSXFile(file: File): Promise<RawImportRow[]> {
   return records
 }
 
-function parseCSVContent(text: string): { records: RawImportRow[]; detectedType: string | null } {
+export function parseCSVContent(text: string): { records: RawImportRow[]; detectedType: string | null } {
   const lines = text.trim().split('\n')
   if (lines.length < 2) return { records: [], detectedType: null }
 
   const headers = lines[0]?.split(',').map((h) => h.trim().toLowerCase()) || []
   const records: RawImportRow[] = []
-
-  let detectedType: string | null = null
-  if (headers.includes('backbone') || headers.includes('vector')) detectedType = 'Plasmid'
-  else if (headers.includes('titer') || headers.includes('potency')) detectedType = 'Virus'
-  else if (headers.includes('resistance')) {
-    if (headers.includes('culturecondition')) detectedType = 'Bacteria'
-  } else if (headers.includes('celltype')) detectedType = 'CellLine'
-  else if (headers.includes('hoststrain') && !headers.includes('backbone')) detectedType = 'Phage'
+  const detectedType = detectSampleTypeFromHeaders(headers)
 
   for (let i = 1; i < lines.length; i++) {
     const values = lines[i]?.split(',').map((v) => v.trim()) || []
@@ -258,10 +385,14 @@ export function useBatchImport(emit: {
     const processedBatch: ImportDraftRecord[] = []
 
     for (const recordData of parsedRecords.value) {
-      const normalizedData: Record<string, string> = {}
-      for (const [key, val] of Object.entries(recordData)) {
-        normalizedData[key.toLowerCase().replace(/\s/g, '').replace(/_/g, '')] = String(val ?? '')
-      }
+      const {
+        sampleType,
+        sequenceType,
+        codePassage,
+        host,
+        metadata,
+        normalizedData,
+      } = normalizeImportRowToDraftFields(recordData)
 
       const qtyRaw =
         normalizedData.quantity ||
@@ -280,7 +411,6 @@ export function useBatchImport(emit: {
       }
 
       const rawType = normalizedData.sampletype || 'Other'
-      const sampleType = rawType as SampleCategory
       const species = normalizedData.species || 'Unknown'
       const genusName = TopologyScanner.getGenus(species)
       const speciesName = species.replace(genusName, '').trim() || 'sp.'
@@ -328,30 +458,10 @@ export function useBatchImport(emit: {
           categoryCode,
           genusCode: genusEntry.code,
           speciesCode: speciesEntry.code,
-          passage: parseInt(normalizedData.passagenumber || '0', 10) || 0,
+          passage: codePassage,
         })
         finalAccession = sampleCode
       }
-
-      const metadata: Record<string, string> = {
-        biosafetyLevel: normalizedData.biosafetylevel || '',
-        passageNumber: normalizedData.passagenumber || '',
-        batchNumber: normalizedData.batchnumber || '',
-        storageDate: normalizedData.storagedate || '',
-        storageMedium: normalizedData.storagemedium || '',
-        description: normalizedData.description || '',
-      }
-
-      Object.entries(SPECIAL_METADATA_FIELDS).forEach(([rawKey, camelKey]) => {
-        const fieldVal = normalizedData[rawKey]
-        if (fieldVal && fieldVal !== '-') {
-          metadata[camelKey] = fieldVal
-        }
-      })
-
-      const seqTypeRaw = normalizedData.sequencetype || normalizedData.sequence_type || 'DNA'
-      const sequenceType: 'DNA' | 'RNA' | 'Protein' =
-        seqTypeRaw === 'RNA' || seqTypeRaw === 'Protein' ? seqTypeRaw : 'DNA'
 
       for (let i = 0; i < quantity; i++) {
         processedBatch.push({
@@ -364,7 +474,7 @@ export function useBatchImport(emit: {
           sequenceType,
           sequence: normalizedData.sequence || '',
           source: normalizedData.source || '',
-          host: normalizedData.host || '',
+          host,
           country: normalizedData.country || '',
           collectionDate: normalizedData.collectiondate || '',
           metadata: { ...metadata },
@@ -373,7 +483,8 @@ export function useBatchImport(emit: {
           codeCategory: categoryCode,
           codeGenus: genusEntry.code,
           codeSpecies: speciesEntry.code,
-          codeSerial: parseInt(finalAccession.slice(-4), 10),
+          codePassage,
+          codeSerial: parseInt(finalAccession.slice(-4), 10) || 0,
         })
       }
     }

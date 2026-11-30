@@ -3,11 +3,15 @@
  * AssemblyResults - 基因组组装结果看板 (紧凑精致版 + Contig 分段明细)
  */
 import { ref, computed } from 'vue';
+import { getActivePinia } from 'pinia';
+import SendToMenu from '../../../components/common/SendToMenu.vue';
 import { useI18n } from '../../../locales';
+import type { ArtifactInput, WorkflowTargetModule } from '../../../stores/workflowBus';
 import { downloadFileFromUrl, downloadFileFromText } from '../../../utils/fileDownloader';
 import type { AssemblyResultData, AssemblyStats, AssemblyTaskItem, ContigDetailItem } from '../types';
 
 const { t } = useI18n();
+const hasActivePinia = Boolean(getActivePinia());
 
 const props = defineProps<{
   task: AssemblyTaskItem;
@@ -157,6 +161,46 @@ async function exportHtmlReport() {
   const filename = `${props.task.name || taskId}_assembly_report.html`;
   await downloadFileFromUrl(`/api/assembly/report/${encodeURIComponent(taskId)}/export?format=html`, filename);
 }
+
+const assemblySendTargets: WorkflowTargetModule[] = [
+  'annotation',
+  'phage_discovery',
+  'phage_structure',
+  'viewer',
+  'studio_genome_map',
+  'studio_synteny',
+];
+
+const assemblyFastaArtifact = computed<ArtifactInput>(() => {
+  const fastaPath = props.result?.fasta_path || undefined;
+  const fallbackSeq = !fastaPath
+    ? contigList.value
+        .filter((c) => Boolean(c.sequence))
+        .map((c) => `>${c.header || c.name}\n${c.sequence}`)
+        .join('\n')
+    : '';
+  const taskName = props.task.name || props.task.id || 'assembly';
+  return {
+    kind: 'fasta',
+    label: `${taskName}.fasta`,
+    sourceModule: 'assembly',
+    sourceTaskId: props.task.id || props.result?.task_id,
+    sampleId: props.task.sample_id || undefined,
+    filePath: fastaPath,
+    fastaPath,
+    sequenceText: fallbackSeq || undefined,
+    metadata: {
+      taskName,
+      sampleType: props.task.sample_type,
+      tech: props.task.tech,
+      stats: props.result?.stats || props.task.results || undefined,
+    },
+  };
+});
+
+const canSendAssemblyFasta = computed(() =>
+  Boolean(props.result?.fasta_path || props.result?.fasta_exists || assemblyFastaArtifact.value.sequenceText)
+);
 </script>
 
 <template>
@@ -191,6 +235,15 @@ async function exportHtmlReport() {
       </div>
 
       <div class="header-right">
+        <SendToMenu
+          v-if="hasActivePinia"
+          data-testid="assembly-send-to-menu"
+          :artifact="assemblyFastaArtifact"
+          :targets="assemblySendTargets"
+          :disabled="!canSendAssemblyFasta"
+          label="流转至..."
+          compact
+        />
         <button
           type="button"
           class="btn-secondary"

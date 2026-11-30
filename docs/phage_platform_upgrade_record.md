@@ -229,3 +229,75 @@ Phase 2 按照 Wave 2A（核心底座并发搭建）-> Wave 2B（4 路文件互�
      - `lint:electron` & `eslint src`：零错误退出码 `0`；
      - `vitest --run`：`Test Files 29 passed (29)`，`Tests 131 passed (131)`（含 `genomeTrackKernel.test.ts`、`useTaskQueueWorkbench.test.ts` 与 `unifiedBioInput.test.ts`）；
      - `vue-tsc -b && vite build`：1161 modules transformed，`built in 18.10s`（退出码 `0`）。
+
+- 本地基线提交：`9f8cf80`（`feat(phage-platform): 完成 Phase 2 架构消重、生信运行时收口、统一队列持久化与前端三大底座抽离`，共 165 个文件变更）。
+
+---
+
+## Phase 3：信息架构重塑、跨模块闭环与样本库升级（已完成）
+
+### 1. 阶段实施概况
+
+Phase 3 按照 Wave 3A（样本资产库后端升级与全局流转/任务中心底座）-> Wave 3B（正式嵌套路由与科研阶段导航、任务中心抽屉、样本库前端升级与 `HostMatrixTool` 联动）-> Wave 3C（全链路双向流转接线与分析关联回写、五大重型工作台交互精修）-> Wave 3D（全量前后端与 Electron CI 门禁校验与留档）分波次执行完毕，完成了全站信息架构升级、跨模块分析流转闭环、噬菌体样本资产库四维度扩展与五大重型分析工作台交互精修。
+
+### 2. 分波次实施清单
+
+#### 2.1 Wave 3A：样本库后端资产表升级与全局流转/任务中心底座
+- **W3.3-Backend（样本库子资产表、序列库兼容修复与新接口）**：
+  - 在 `src/backend/strain_db.py` `_init_db()` 中幂等新增 `phage_host_assays`、`sample_analysis_links`（含 `(sample_id, module, task_id)` 唯一约束）与 `sample_batches` 三张表及相关索引，在 `delete_freezer`、`delete_records_batch`、`clear_all` 中同步级联清理孤儿记录；保持 `/api/strain/load` 轻量加载，并新增详情查询、`build_host_matrix`（输出标准数值矩阵与 Figure Studio 可直接解析的 `matrix_csv`）、CRUD 辅助方法及线程隔离连接管理。
+  - 修复 `src/backend/sequence_db.py` `save_sequence` 仅读 snake_case 字段导致前端 camelCase 请求写入时 `sample_id` 落空（`NULL`）的缺陷，并补充 `gc_content` / `created_at` 幂等列迁移。
+  - 在 `src/backend/routes/strains.py`（严格遵守零 `api_server` 导入约束）新增 `GET /api/strain/record/{record_id}`、`GET/POST/DELETE /api/strain/assays`、`GET /api/strain/assays/matrix`、`GET/POST/DELETE /api/strain/links`、`GET/POST/DELETE /api/strain/batches*`、`POST /api/strain/import_text` 与 `POST /api/strain/import_ncbi`（`Accession` 白名单校验 + `src/core/http_guard.py::safe_urlopen`）。
+  - 新增离线测试：`tests/test_phase3_strain_assets.py`（8 项用例）。
+- **W3.2-CoreStores（全局流转总线 `workflowBus` 与全局任务中心 `taskCenter`）**：
+  - 新建 `src/web-next/src/stores/workflowBus.ts`：定义 `ArtifactRef`、`WorkflowTargetModule` 与 15 项正式路由 `WORKFLOW_ROUTE_MAP`，实现 `registerRouter`、`dispatchTo`（无路由容错）、单次消费防覆盖的 `consume` 与近期流转历史追踪。
+  - 新建 `src/web-next/src/stores/taskCenter.ts`：聚合 `assembly`、`annotation`、`phage_discovery`、`phage_structure`、`pan_genomics`、`phylo`（`/queue/status` + `/jobs/active`）与 BLAST 任务，订阅 `wsClient.ts` 事件并调用 `httpClient.ts`，兼容 `{}`/`null`/`undefined` 安全兜底，提供统一取消、清除完成态与全局抽屉控制。
+  - 新建通用动作组件 `src/web-next/src/components/common/SendToMenu.vue` 与自动回写辅助 `src/web-next/src/utils/analysisLinkRecorder.ts`。
+  - 新增单元测试：`src/web-next/src/stores/__tests__/workflowBus.test.ts` 与 `src/web-next/src/stores/__tests__/taskCenter.test.ts`（共 13 项用例）。
+
+#### 2.2 Wave 3B：正式嵌套路由重塑、任务中心抽屉与样本库前端全面升级
+- **W3.1-RoutingNavTaskCenter（按科研阶段重组路由导航与顶栏收敛）**：
+  - 重构 `src/web-next/src/router/index.ts` 建立 `/sequence/*`、`/genome/*`、`/comparative/*`、`/studio/*`、`/automation/*` 正式路由与子工具路由，保留 `/blast`、`/assembly`、`/tree`、`/other-tools`、`/analysis` 无损兼容重定向与查询参数。
+  - 更新 `App.vue` 保持 `<KeepAlive :max="6" :exclude="['HelpView']">`（保留 `FigureStudioView` 缓存且不挂死钩子），挂载 `workflowBus` 路由、全局 `taskCenter` 与新建 `src/web-next/src/components/common/TaskCenterDrawer.vue`。
+  - 更新 `AnalysisView.vue`、`FigureStudioView.vue`、`OtherToolsView.vue` 实现 URL 路由与本地 `activeTool` 双向同步及无 `vue-router` 单测环境自动降级；更新 `AppSidebar.vue`（保持 9 个顶级 `nav-item` 与科研阶段分组标题及窄屏自动折叠）、`AppHeader.vue`（阶段 > 页面语义面包屑与任务中心徽标按钮）、`WorkbenchHubLayout.vue`（子工具激活时收敛为紧凑操作条消除双层顶栏冗余）与 `CommandPaletteDialog.vue`（全站主路由、15 个二级子工具及活跃任务直达搜索）。
+  - 对称更新 `src/resources/locales/zh_CN/shell.json` 与 `src/resources/locales/en_US/shell.json`（均保持 188 个对称键）；新增 `src/web-next/src/router/__tests__/phase3RoutingAndNav.test.ts`。
+- **W3.3-StrainUiHostMatrix（样本库实体 UI 升级、表单与导入修复、`HostMatrixTool` 联动）**：
+  - 更新 `bridge/domains/settingsAndStrain.ts` 与 `stores/strain/{types,actions-sync,actions-records,actions-import,index}.ts` 对接全部新增资产接口与逻辑快速入库。
+  - 修复 `PhageForm.vue` 与 `SampleEntryDialog.vue`：消除 `Phage` 重复宿主输入框并双向同步 `host` / `metadata.hostStrain`；统一 `lifestyle`（`Lytic`/`Temperate`/`Uncertain`/`Unknown`，兼容 `Virulent -> Lytic`）、ICTV 形态词表与 `titer` 字段（兼容旧 `potency`）及 `PFU/mL`/`TCID50/mL` 默认单位联动；支持无物理库位快速逻辑入库并完整保存 `SampleCodeInput` 6 个编码细分字段。
+  - 修复 `useBatchImport.ts` 类型嗅探优先级与缺失列映射，同步修正 `ImportTemplateManager.ts` 模板列定义；完成 `StrainImportPanel.vue` 的文本导入（`importStrainText`）与 NCBI 导入（`importStrainNcbi`）实现。
+  - 升级 `SampleDetailDialog.vue` & `useSampleDetail.ts` 新增「宿主裂解谱 / EOP」、「传代批次与效价」、「关联生信分析」三大子资产 Tab 与顶部反向发起分析区；`StrainView.vue` 新增 `+ 快速入库`（`v-if="showQuickEntry"` 懒挂载）；`HostMatrixTool.vue` 在严守默认空态红线前提下新增「从样本库导入实测宿主谱」（`.btn-import-strain`）一键拉取实测宿主矩阵。
+  - 新增单元测试：`src/web-next/src/components/strain/__tests__/phase3StrainUpgrade.test.ts`（7 项用例）。
+
+#### 2.3 Wave 3C：全链路双向流转接线与五大重型工作台交互精修
+- **W3.2-HandoffWiring（双向流转发射/消费接线与关联自动回写）**：
+  - 在 `AssemblyResults.vue`、`AnnotationResults.vue`（保持纯细菌隐藏噬菌体专属动作规则）、`PhageDiscoveryResults.vue`（支持选中区段或整株 FASTA）统一接入 `<SendToMenu>`。
+  - 在 `AnnotationModule.vue` / `AnnotationSetup.vue`、`PhageDiscoveryModule.vue` / `usePhageDiscoverySetup.ts`、`PhageStructureModule.vue` / `useStructureSetup.ts` 及 Figure Studio（`DiversityWindowTool.vue`、`ViridicHeatmapTool.vue`、`GeneNetworkTool.vue`）通过 `watch(..., { immediate: true })` + `onActivated` 双保险接入 `workflowBus.consume(...)`，适配 `<KeepAlive>` 单次消费并严守无负载空态。
+  - 在 `AssemblyView.vue`、`AnnotationModule.vue`、`PhageDiscoveryModule.vue`、`PhageStructureModule.vue` 携 `sampleId` 完成分析后通过 `recordSampleAnalysisLink()` 自动幂等回写 `/api/strain/links`。
+  - 新增单元测试：`src/web-next/src/views/__tests__/phase3WorkflowHandoff.test.ts`。
+- **W3.4-WorkbenchPolish（五大重型工作台交互精修与联动打通）**：
+  - **噬菌体结构工作台（`StructureResults.vue` + 3 子图）**：拆分为 4 个清晰 Tab，落地 T3.2 三档证据等级徽章（`Tier 1` / `Tier 2` / `Tier 3`），打通 `TailMorphotypeDiagram`、`StructuralOperonTrack`、`TmpRulerChart` 与蛋白表共享高亮（`selectedLocusTag`），打开 `Protein3DViewerModal` 自动传入 `defaultResidueRange`。
+  - **比较基因组工作台（`PanGenomicsModule.vue` + `SampleFilterPopover.vue`）**：结果加载完成后自动折叠顶部样本栏，修正过时文案，接入 `workflowBus` 消费与 `<SendToMenu>`；修复 `SampleFilterPopover` 外部点击与 `Escape` 自动关闭及卸载清理。
+  - **系统发育工作台（`PhyloWorkbench.vue` + `PublicationFigurePreview.vue`）**：重组为 4 步引导 Stepper，抽离 `useSharedPhyloStyle()` 统一交互画布与出版导出样式配置，接入 `workflowBus` 消费与 `<SendToMenu>`。
+  - **Figure Studio（`StudioPreviewStage.vue`、`GenomeMapTool.vue`、`SyntenyRibbonTool.vue`）**：支持轨道拖拽及无障碍按钮重排、补全多套科研 `palette` 配色、接入 `workflowBus` 消费并在 `StudioPreviewStage` 新增最多 6 次渲染的快照历史对比条（保留 `is_demo` 水印）。
+  - **基因组浏览器（`GenomeViewerModule.vue` + `useGenomeViewer.ts` + `genomeViewer.css`）**：修复线性图谱切换偏移与自适应居中问题，新增 `features-sidebar` 折叠/展开按钮，接入 `workflowBus.consume('viewer')`。
+  - 新增单元测试：`src/web-next/src/views/__tests__/phase3WorkbenchPolish.test.ts`（5 项用例）。
+
+### 3. 全仓审阅与 CI 门禁最终验证结果
+
+1. **后端 Ruff 静态检查**：
+   - 命令：`ruff check src tests`
+   - 结果：`All checks passed!`（退出码 `0`）
+2. **后端 Pyright 类型检查**：
+   - 命令：`.\.venv\Scripts\pyright.exe -p pyrightconfig.ci.json`
+   - 结果：`0 errors, 0 warnings, 0 informations`（退出码 `0`）
+3. **后端全量离线回归 + 样本资产库 + 分层与安全守卫测试**：
+   - 命令：`$env:PYTHONPATH="."; $env:PYTHONUTF8="1"; .\.venv\Scripts\python.exe -m pytest -m offline -q`
+   - 结果：`363 passed in 232.39s (0:03:52)`（退出码 `0`）
+4. **Electron 语法与版本同步校验（前端定稿后实测）**：
+   - 命令：`node --check electron-shell/main.js && node --check electron-shell/preload.js && node --check electron-shell/dev-runner.js && node --check electron-shell/electron-builder.config.js && node scripts/sync_version.mjs --check`
+   - 结果：`[OK]`，版本 `2.1.0` 一致，退出码 `0`
+5. **前端 Electron Lint + ESLint + 全量 Vitest + vue-tsc + Vite 生产编译（前端定稿后实测）**：
+   - 命令：`Set-Location "src\web-next"; npm run lint:electron && npm run lint && npm run test -- --run && npm run build`
+   - 结果：
+     - `lint:electron` & `eslint src`：零错误退出码 `0`；
+     - `vitest --run`：`Test Files 35 passed (35)`，`Tests 163 passed (163)`；
+     - `vue-tsc -b && vite build`：1171 modules transformed，`built in 18.59s`（退出码 `0`）。

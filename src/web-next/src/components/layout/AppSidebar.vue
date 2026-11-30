@@ -2,13 +2,13 @@
 /**
  * AppSidebar - 应用侧边栏语义导航（无障碍键盘可达 + 折叠 Tooltip）
  */
-import { computed, watch } from 'vue'
+import { computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAppStore } from '../../stores/app'
 import { useI18n } from '../../locales'
 
-const router = useRouter()
-const route = useRoute()
+const router = useRouter() as ReturnType<typeof useRouter> | undefined
+const route = useRoute() as ReturnType<typeof useRoute> | undefined
 const appStore = useAppStore()
 const { t } = useI18n()
 
@@ -19,18 +19,107 @@ interface NavItem {
   route: string
   categoryKey: string
   category: string
+  exactPaths: string[]
+  prefixes?: string[]
 }
 
 const navItems = computed<NavItem[]>(() => [
-  { id: 'dashboard', label: t('nav.dashboard'), icon: 'dashboard', route: '/', categoryKey: 'main', category: t('nav.cat.main') },
-  { id: 'strain', label: t('nav.strain'), icon: 'strain', route: '/strain', categoryKey: 'tools', category: t('nav.cat.tools') },
-  { id: 'assembly', label: t('nav.assembly'), icon: 'assembly', route: '/assembly', categoryKey: 'tools', category: t('nav.cat.tools') },
-  { id: 'analysis', label: t('nav.analysis'), icon: 'analysis', route: '/analysis', categoryKey: 'tools', category: t('nav.cat.tools') },
-  { id: 'blast', label: t('nav.blast'), icon: 'blast', route: '/blast', categoryKey: 'tools', category: t('nav.cat.tools') },
-  { id: 'tree', label: t('nav.tree'), icon: 'tree', route: '/tree', categoryKey: 'tools', category: t('nav.cat.tools') },
-  { id: 'other_tools', label: t('nav.other_tools'), icon: 'other_tools', route: '/other-tools', categoryKey: 'tools', category: t('nav.cat.tools') },
-  { id: 'settings', label: t('nav.settings'), icon: 'settings', route: '/settings', categoryKey: 'system', category: t('nav.cat.system') },
-  { id: 'help', label: t('nav.help'), icon: 'help', route: '/help', categoryKey: 'system', category: t('nav.cat.system') },
+  {
+    id: 'dashboard',
+    label: t('nav.dashboard'),
+    icon: 'dashboard',
+    route: '/',
+    categoryKey: 'work_seq',
+    category: t('nav.cat.work_seq'),
+    exactPaths: ['/'],
+  },
+  {
+    id: 'blast',
+    label: t('nav.blast'),
+    icon: 'blast',
+    route: '/sequence/blast',
+    categoryKey: 'work_seq',
+    category: t('nav.cat.work_seq'),
+    exactPaths: ['/sequence/blast', '/blast'],
+    prefixes: ['/sequence/blast/'],
+  },
+  {
+    id: 'assembly',
+    label: t('nav.assembly'),
+    icon: 'assembly',
+    route: '/genome/assembly',
+    categoryKey: 'genome_bio',
+    category: t('nav.cat.genome_bio'),
+    exactPaths: ['/genome/assembly', '/assembly'],
+    prefixes: ['/genome/assembly/'],
+  },
+  {
+    id: 'analysis',
+    label: t('nav.analysis'),
+    icon: 'analysis',
+    route: '/analysis',
+    categoryKey: 'genome_bio',
+    category: t('nav.cat.genome_bio'),
+    exactPaths: [
+      '/analysis',
+      '/sequence/sanger',
+      '/genome/annotation',
+      '/genome/phage-discovery',
+      '/genome/phage-structure',
+      '/genome/viewer',
+      '/comparative/pan-genomics',
+    ],
+  },
+  {
+    id: 'tree',
+    label: t('nav.tree'),
+    icon: 'tree',
+    route: '/studio',
+    categoryKey: 'studio_strain',
+    category: t('nav.cat.studio_strain'),
+    exactPaths: ['/studio', '/tree', '/comparative/phylo'],
+    prefixes: ['/studio/'],
+  },
+  {
+    id: 'strain',
+    label: t('nav.strain'),
+    icon: 'strain',
+    route: '/strain',
+    categoryKey: 'studio_strain',
+    category: t('nav.cat.studio_strain'),
+    exactPaths: ['/strain'],
+    prefixes: ['/strain/'],
+  },
+  {
+    id: 'other_tools',
+    label: t('nav.other_tools'),
+    icon: 'other_tools',
+    route: '/automation',
+    categoryKey: 'auto_sys',
+    category: t('nav.cat.auto_sys'),
+    exactPaths: ['/automation', '/other-tools'],
+    prefixes: ['/automation/'],
+  },
+  {
+    id: 'settings',
+    label: t('nav.settings'),
+    icon: 'settings',
+    route: '/settings',
+    categoryKey: 'auto_sys',
+    category: t('nav.cat.auto_sys'),
+    exactPaths: ['/settings'],
+    prefixes: ['/settings/'],
+  },
+  {
+    id: 'help',
+    label: t('nav.help'),
+    icon: 'help',
+    route: '/help',
+    categoryKey: 'auto_sys',
+    category: t('nav.cat.auto_sys'),
+    exactPaths: ['/help'],
+    prefixes: ['/help/'],
+  },
 ])
 
 const categories = computed(() => {
@@ -46,22 +135,77 @@ const categories = computed(() => {
 })
 
 function navigateTo(item: NavItem): void {
-  router.push(item.route)
+  if (router && typeof router.push === 'function') {
+    void Promise.resolve(router.push(item.route)).catch(() => {
+      // 路由导航中止或无路由上下文时跳过
+    })
+  }
   appStore.setPageTitle(item.label)
 }
 
-function isActive(item: NavItem): boolean {
-  return route.path === item.route
+function isNavActive(item: NavItem): boolean {
+  const path = route?.path ?? '/'
+  if (item.exactPaths.includes(path)) return true
+  if (item.prefixes) {
+    return item.prefixes.some((prefix) => path.startsWith(prefix))
+  }
+  return false
 }
+
+// 窄屏自动折叠监听（无 matchMedia 的测试环境安全兜底，保持桌面默认展开）
+const NARROW_VIEWPORT_QUERY = '(max-width: 960px)'
+let viewportQuery: MediaQueryList | null = null
+let autoCollapsedByViewport = false
+
+function handleViewportChange(matches: boolean): void {
+  if (matches) {
+    if (!appStore.sidebarCollapsed) {
+      appStore.sidebarCollapsed = true
+      autoCollapsedByViewport = true
+    }
+  } else if (autoCollapsedByViewport) {
+    appStore.sidebarCollapsed = false
+    autoCollapsedByViewport = false
+  }
+}
+
+function onMediaQueryChange(event: MediaQueryListEvent): void {
+  handleViewportChange(event.matches)
+}
+
+onMounted(() => {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+  const mq = window.matchMedia(NARROW_VIEWPORT_QUERY)
+  if (!mq) return
+  viewportQuery = mq
+  if (mq.matches) {
+    handleViewportChange(true)
+  }
+  if (typeof mq.addEventListener === 'function') {
+    mq.addEventListener('change', onMediaQueryChange)
+  }
+})
+
+onUnmounted(() => {
+  if (viewportQuery && typeof viewportQuery.removeEventListener === 'function') {
+    viewportQuery.removeEventListener('change', onMediaQueryChange)
+  }
+  viewportQuery = null
+})
 
 // 路由直达、浏览器后退或切换界面语言时同步顶栏页面标题
 watch(
-  [() => route.path, () => appStore.locale],
-  ([path]) => {
-    const matched = navItems.value.find((item) => item.route === path)
+  [() => route?.path, () => appStore.locale],
+  () => {
+    const titleKey = route?.meta?.titleKey
+    if (typeof titleKey === 'string' && titleKey) {
+      appStore.setPageTitle(t(titleKey))
+      return
+    }
+    const matched = navItems.value.find((item) => isNavActive(item))
     if (matched) {
       appStore.setPageTitle(matched.label)
-    } else if (typeof route.meta?.title === 'string') {
+    } else if (typeof route?.meta?.title === 'string' && route.meta.title) {
       appStore.setPageTitle(route.meta.title)
     }
   },
@@ -101,10 +245,10 @@ watch(
           :key="item.id"
           type="button"
           class="nav-item"
-          :class="{ active: isActive(item) }"
+          :class="{ active: isNavActive(item) }"
           :title="appStore.sidebarCollapsed ? item.label : undefined"
           :aria-label="item.label"
-          :aria-current="isActive(item) ? 'page' : undefined"
+          :aria-current="isNavActive(item) ? 'page' : undefined"
           @click="navigateTo(item)"
         >
           <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">

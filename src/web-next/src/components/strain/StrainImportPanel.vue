@@ -23,26 +23,91 @@
 
     <!-- 文本输入模式 -->
     <div v-if="strain.inputMode === 'text'" class="input-section">
-      <textarea v-model="strain.importText" class="sequence-input"
-        placeholder="粘贴FASTA格式序列...&#10;&#10;>Sequence1&#10;ATCGATCGATCG&#10;&#10;>Sequence2&#10;GCTAGCTAGCTA" />
-      <button type="button" class="btn-primary" @click="handleImportText" :disabled="!strain.importText.trim()">
-        导入序列
+      <div class="inline-meta-row">
+        <div class="form-group">
+          <label>默认样本类型</label>
+          <select v-model="defaultSampleType" data-testid="import-sample-type" class="text-input">
+            <option value="Phage">噬菌体 (Phage)</option>
+            <option value="Bacteria">细菌 (Bacteria)</option>
+            <option value="Virus">病毒 (Virus)</option>
+            <option value="Plasmid">质粒 (Plasmid)</option>
+            <option value="Other">其他 (Other)</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>序列类型</label>
+          <select v-model="defaultSeqType" data-testid="import-seq-type" class="text-input">
+            <option value="DNA">DNA</option>
+            <option value="RNA">RNA</option>
+            <option value="Protein">Protein</option>
+          </select>
+        </div>
+      </div>
+      <textarea
+        v-model="strain.importText"
+        data-testid="import-text-area"
+        class="sequence-input"
+        placeholder="粘贴FASTA格式序列...&#10;&#10;>Sequence1&#10;ATCGATCGATCG&#10;&#10;>Sequence2&#10;GCTAGCTAGCTA"
+      />
+      <button
+        type="button"
+        data-testid="import-text-submit"
+        class="btn-primary"
+        @click="handleImportText"
+        :disabled="isImportingText || !strain.importText.trim()"
+      >
+        {{ isImportingText ? '正在导入...' : '导入序列' }}
       </button>
     </div>
 
     <!-- NCBI下载模式 -->
     <div v-if="strain.inputMode === 'ncbi'" class="input-section">
+      <div class="inline-meta-row">
+        <div class="form-group">
+          <label>NCBI 数据库</label>
+          <select v-model="ncbiDb" data-testid="ncbi-db-select" class="text-input">
+            <option value="nuccore">Nucleotide (nuccore)</option>
+            <option value="protein">Protein (protein)</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>样本类型</label>
+          <select v-model="defaultSampleType" class="text-input">
+            <option value="Phage">噬菌体 (Phage)</option>
+            <option value="Bacteria">细菌 (Bacteria)</option>
+            <option value="Virus">病毒 (Virus)</option>
+            <option value="Plasmid">质粒 (Plasmid)</option>
+            <option value="Other">其他 (Other)</option>
+          </select>
+        </div>
+      </div>
       <div class="form-group">
         <label>NCBI Accession / 登录号</label>
-        <input v-model="ncbiAccession" class="text-input" placeholder="例如：NC_045512.2, MN908947.3" />
+        <input
+          v-model="ncbiAccession"
+          data-testid="ncbi-accession-input"
+          class="text-input"
+          placeholder="例如：NC_045512.2, MN908947.3"
+        />
       </div>
       <div class="form-group">
         <label>批量导入（每行一个）</label>
-        <textarea v-model="ncbiBatchAccessions" class="sequence-input"
-          placeholder="NC_045512.2&#10;MN908947.3&#10;MT019530.1" rows="6" />
+        <textarea
+          v-model="ncbiBatchAccessions"
+          data-testid="ncbi-batch-input"
+          class="sequence-input"
+          placeholder="NC_045512.2&#10;MN908947.3&#10;MT019530.1"
+          rows="6"
+        />
       </div>
-      <button type="button" class="btn-primary" @click="handleNCBIDownload" :disabled="!canDownloadNCBI">
-        从NCBI下载
+      <button
+        type="button"
+        data-testid="ncbi-download-submit"
+        class="btn-primary"
+        @click="handleNCBIDownload"
+        :disabled="isImportingNcbi || !canDownloadNCBI"
+      >
+        {{ isImportingNcbi ? '正在从 NCBI 下载...' : '从NCBI下载' }}
       </button>
     </div>
 
@@ -65,16 +130,23 @@ import { ref, computed } from 'vue'
 import { useStrainStore } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
 import { getBridge } from '../../bridge'
+import { createLogger } from '../../utils/logger'
 import UniversalUpload from '../common/UniversalUpload.vue'
 
+const logger = createLogger('StrainImportPanel')
 const strain = useStrainStore()
 const appStore = useAppStore()
 
+const defaultSampleType = ref<'Phage' | 'Bacteria' | 'Virus' | 'Plasmid' | 'Other'>('Phage')
+const defaultSeqType = ref<'DNA' | 'RNA' | 'Protein'>('DNA')
+const ncbiDb = ref<'nuccore' | 'protein'>('nuccore')
 const ncbiAccession = ref('')
 const ncbiBatchAccessions = ref('')
+const isImportingText = ref(false)
+const isImportingNcbi = ref(false)
 
 const canDownloadNCBI = computed(() => {
-  return ncbiAccession.value.trim() || ncbiBatchAccessions.value.trim()
+  return Boolean(ncbiAccession.value.trim() || ncbiBatchAccessions.value.trim())
 })
 
 const pendingTasks = computed(() => {
@@ -91,46 +163,110 @@ async function onFilesUploaded(filePaths: string[]) {
   appStore.showNotification(`正在从 ${filePaths.length} 个文件中提取菌种信息...`, 'info')
   try {
     const bridge = getBridge()
-    // 调用后端的导入逻辑（假设后端已有处理路径的接口）
     if (typeof bridge.import_sequences_to_strains === 'function') {
       const res = await bridge.import_sequences_to_strains(filePaths)
       if (res && res.success) {
         appStore.showNotification(`导入成功: 新增 ${res.count} 条记录`, 'success')
-        // 刷新列表
-        await strain.initFromDatabase()
+        await strain.initFromDatabase(true)
       } else {
         appStore.showNotification(`导入失败: ${res?.error || '处理异常'}`, 'error')
       }
     } else {
-      // 临时方案：如果后端还没准备好批量路径接口，提示用户
       appStore.showNotification('后端批量导入接口对接中，请先使用文本模式', 'warning')
     }
-  } catch {
-    appStore.showNotification('导入过程出错', 'error')
+  } catch (err) {
+    logger.error('文件路径批量导入失败:', err)
+    appStore.showNotification(`导入过程出错: ${err instanceof Error ? err.message : String(err)}`, 'error')
   }
 }
 
-function handleImportText() {
-  if (!strain.importText.trim()) {
+async function handleImportText() {
+  const rawText = strain.importText.trim()
+  if (!rawText) {
     appStore.showNotification('请输入序列数据', 'warning')
     return
   }
+  if (isImportingText.value) return
 
-  // TODO: 实现文本序列解析和导入
-  appStore.showNotification('序列导入功能开发中', 'info')
-  strain.clearImportInput()
+  isImportingText.value = true
+  try {
+    const result = await strain.importStrainText({
+      text: rawText,
+      sampleType: defaultSampleType.value,
+      sequenceType: defaultSeqType.value,
+      source: 'text_import',
+    })
+    if (result.success) {
+      appStore.showNotification(`成功导入 ${result.count} 条样本序列`, 'success')
+      strain.clearImportInput()
+    } else {
+      appStore.showNotification(`文本导入失败: ${result.error || '请检查序列格式'}`, 'error')
+    }
+  } catch (err) {
+    logger.error('文本导入执行异常:', err)
+    appStore.showNotification(`文本导入异常: ${err instanceof Error ? err.message : String(err)}`, 'error')
+  } finally {
+    isImportingText.value = false
+  }
 }
 
-function handleNCBIDownload() {
-  if (!canDownloadNCBI.value) {
+function collectNcbiAccessions(): string[] {
+  const combined = `${ncbiAccession.value}\n${ncbiBatchAccessions.value}`
+  const tokens = combined
+    .split(/[\r\n,;\s]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+  return Array.from(new Set(tokens))
+}
+
+async function handleNCBIDownload() {
+  const accessions = collectNcbiAccessions()
+  if (accessions.length === 0) {
     appStore.showNotification('请输入NCBI登录号', 'warning')
     return
   }
+  if (isImportingNcbi.value) return
 
-  // TODO: 实现NCBI下载逻辑
-  appStore.showNotification('NCBI下载功能开发中', 'info')
-  ncbiAccession.value = ''
-  ncbiBatchAccessions.value = ''
+  isImportingNcbi.value = true
+  let totalImported = 0
+  const failedItems: Array<{ acc: string; reason: string }> = []
+
+  try {
+    for (const acc of accessions) {
+      const result = await strain.importStrainNcbi({
+        accession: acc,
+        db: ncbiDb.value,
+        sampleType: defaultSampleType.value,
+        seqType: ncbiDb.value === 'protein' ? 'Protein' : defaultSeqType.value,
+        source: 'NCBI',
+      })
+      if (result.success) {
+        totalImported += result.count || 1
+      } else {
+        failedItems.push({ acc, reason: result.error || '下载或入库失败' })
+      }
+    }
+
+    if (failedItems.length === 0) {
+      appStore.showNotification(`NCBI 下载并入库成功：共导入 ${totalImported} 条样本`, 'success')
+      ncbiAccession.value = ''
+      ncbiBatchAccessions.value = ''
+    } else if (totalImported > 0) {
+      const failedSummary = failedItems.map((f) => `${f.acc}(${f.reason})`).join('；')
+      appStore.showNotification(
+        `部分导入完成：成功 ${totalImported} 条，失败 ${failedItems.length} 条：${failedSummary}`,
+        'warning'
+      )
+    } else {
+      const failedSummary = failedItems.map((f) => `${f.acc}: ${f.reason}`).join('；')
+      appStore.showNotification(`NCBI 下载失败：${failedSummary}`, 'error')
+    }
+  } catch (err) {
+    logger.error('NCBI 下载导入异常:', err)
+    appStore.showNotification(`NCBI 下载异常: ${err instanceof Error ? err.message : String(err)}`, 'error')
+  } finally {
+    isImportingNcbi.value = false
+  }
 }
 </script>
 
@@ -185,6 +321,12 @@ function handleNCBIDownload() {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.inline-meta-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
 }
 
 .drop-zone {

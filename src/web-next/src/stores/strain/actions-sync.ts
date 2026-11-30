@@ -18,6 +18,17 @@ interface RawStrainRecordPayload extends Partial<StrainRecord> {
   cabinet_id?: string
   drawer_id?: string
   box_id?: string
+  sample_type?: StrainRecord['sampleType']
+  sequence_type?: StrainRecord['sequenceType']
+  collection_date?: string
+  sample_code?: string
+  code_source?: string
+  code_category?: string
+  code_genus?: string
+  code_species?: string
+  code_passage?: number
+  code_serial?: number
+  added_at?: string
   sequence?: string
 }
 
@@ -73,10 +84,10 @@ export function useSyncActions(
     sessionStorage.setItem('sync_cooldown', Date.now().toString())
   }
 
-  async function initFromDatabase() {
+  async function initFromDatabase(force = false) {
     const now = Date.now()
     const lastSync = getCooldown()
-    if (isLoading || now - lastSync < 2500) {
+    if (isLoading || (!force && now - lastSync < 2500)) {
       return
     }
 
@@ -85,102 +96,118 @@ export function useSyncActions(
 
     try {
       const bridge = getBridge()
-      bridge.db_load_all<StrainLoadAllPayload | string>((result) => {
-        if (!result) {
-          isLoading = false
-          return
-        }
-
-        try {
-          const data: StrainLoadAllPayload | null =
-            typeof result === 'string' ? (JSON.parse(result) as StrainLoadAllPayload) : result
-          if (!data) {
+      await Promise.resolve(
+        bridge.db_load_all<StrainLoadAllPayload | string>((result) => {
+          if (!result) {
             isLoading = false
             return
           }
 
-          if (data.status === 'throttled') {
-            _log.debug('[Sync] 后端节流中，保留当前内存数据')
+          try {
+            const data: StrainLoadAllPayload | null =
+              typeof result === 'string' ? (JSON.parse(result) as StrainLoadAllPayload) : result
+            if (!data) {
+              isLoading = false
+              return
+            }
+
+            if (data.status === 'throttled') {
+              _log.debug('[Sync] 后端节流中，保留当前内存数据')
+              isLoading = false
+              return
+            }
+
+            if (data.freezers) {
+              _log.debug('[Sync] 收到后端冰箱结构更新，准备同步数据...')
+              freezers.value = data.freezers
+            }
+
+            if (data.records) {
+              const processed = data.records.map((r) => {
+                const { sequence: _droppedSeq, ...rest } = r
+                return {
+                  ...rest,
+                  sampleType: r.sampleType || r.sample_type || 'Other',
+                  sequenceType: r.sequenceType || r.sequence_type || 'DNA',
+                  collectionDate: r.collectionDate || r.collection_date || '',
+                  sampleCode: r.sampleCode || r.sample_code || '',
+                  codeSource: r.codeSource || r.code_source || '',
+                  codeCategory: r.codeCategory || r.code_category || '',
+                  codeGenus: r.codeGenus || r.code_genus || '',
+                  codeSpecies: r.codeSpecies || r.code_species || '',
+                  codePassage: r.codePassage ?? r.code_passage ?? 0,
+                  codeSerial: r.codeSerial ?? r.code_serial ?? 0,
+                  addedAt: r.addedAt || r.added_at || '',
+                  freezerId: r.freezer_id || r.freezerId || '',
+                  shelfId: r.shelf_id || r.shelfId || '',
+                  cabinetId: r.cabinet_id || r.cabinetId || '',
+                  drawerId: r.drawer_id || r.drawerId || '',
+                  boxId: r.box_id || r.boxId || '',
+                  position: r.position || '',
+                } as StrainRecord
+              })
+              records.value = processed
+            }
+
+            if (typeof data.total_count === 'number') {
+              state.serverTotalCount.value = data.total_count
+            }
+
+            _log.debug('[Sync] 检查 codeLookup 数据:', Boolean(data.codeLookup))
+            if (data.codeLookup) {
+              const entries = data.codeLookup.entries || []
+              _log.debug(`[Sync] 加载 codeLookup: ${entries.length} 个条目`)
+
+              if (entries.length > 0) {
+                _log.debug('[Sync] Sample entries:')
+                entries.slice(0, 5).forEach((entry, idx) => {
+                  _log.debug(
+                    `  [${idx}] level=${entry.level}, fullPath="${entry.fullPath}", parentPath="${entry.parentPath}", name=${entry.name}`
+                  )
+                })
+                const levelCounts: Record<number, number> = {}
+                entries.forEach((e) => {
+                  const level = e.level || 0
+                  levelCounts[level] = (levelCounts[level] || 0) + 1
+                })
+                _log.debug('[Sync] Entries by level:', levelCounts)
+              }
+
+              codeLookupEntries.value = entries
+              sourceEntries.value = data.codeLookup.sources || []
+              serialCounters.value = data.codeLookup.counters || []
+              codeConfig.value = {
+                ...codeConfig.value,
+                ...(data.codeLookup.config || {}),
+              }
+            } else {
+              _log.warn('[Sync] 后端未返回 codeLookup 数据，使用空数组')
+              codeLookupEntries.value = []
+              sourceEntries.value = []
+              serialCounters.value = []
+            }
+
+            recordsActions.applyFilters()
+            _log.debug(`[Sync] 数据加载完成: ${records.value.length} 条样本, ${freezers.value.length} 个冰箱`)
+
+            if (freezerActions?.refreshFreezerOccupancy) {
+              _log.debug(`[Sync] 正在从 ${records.value.length} 条样本记录中恢复物理占用拓补...`)
+              freezerActions.refreshFreezerOccupancy(false)
+            }
+
+            isInitialized.value = true
+            _log.debug('[Sync] 系统初始化完成')
+          } catch (e) {
+            _log.error('[Sync] Parse Error', e)
+          } finally {
             isLoading = false
-            return
           }
-
-          if (data.freezers) {
-            _log.debug('[Sync] 收到后端冰箱结构更新，准备同步数据...')
-            freezers.value = data.freezers
-          }
-
-          if (data.records) {
-            const processed = data.records.map((r) => {
-              const { sequence: _droppedSeq, ...rest } = r
-              return {
-                ...rest,
-                freezerId: r.freezer_id || r.freezerId || '',
-                shelfId: r.shelf_id || r.shelfId || '',
-                cabinetId: r.cabinet_id || r.cabinetId || '',
-                drawerId: r.drawer_id || r.drawerId || '',
-                boxId: r.box_id || r.boxId || '',
-                position: r.position || '',
-              } as StrainRecord
-            })
-            records.value = processed
-          }
-
-          if (typeof data.total_count === 'number') {
-            state.serverTotalCount.value = data.total_count
-          }
-
-          _log.debug('[Sync] 检查 codeLookup 数据:', Boolean(data.codeLookup))
-          if (data.codeLookup) {
-            const entries = data.codeLookup.entries || []
-            _log.debug(`[Sync] 加载 codeLookup: ${entries.length} 个条目`)
-
-            if (entries.length > 0) {
-              _log.debug('[Sync] Sample entries:')
-              entries.slice(0, 5).forEach((entry, idx) => {
-                _log.debug(
-                  `  [${idx}] level=${entry.level}, fullPath="${entry.fullPath}", parentPath="${entry.parentPath}", name=${entry.name}`
-                )
-              })
-              const levelCounts: Record<number, number> = {}
-              entries.forEach((e) => {
-                const level = e.level || 0
-                levelCounts[level] = (levelCounts[level] || 0) + 1
-              })
-              _log.debug('[Sync] Entries by level:', levelCounts)
-            }
-
-            codeLookupEntries.value = entries
-            sourceEntries.value = data.codeLookup.sources || []
-            serialCounters.value = data.codeLookup.counters || []
-            codeConfig.value = {
-              ...codeConfig.value,
-              ...(data.codeLookup.config || {}),
-            }
-          } else {
-            _log.warn('[Sync] 后端未返回 codeLookup 数据，使用空数组')
-            codeLookupEntries.value = []
-            sourceEntries.value = []
-            serialCounters.value = []
-          }
-
-          recordsActions.applyFilters()
-          _log.debug(`[Sync] 数据加载完成: ${records.value.length} 条样本, ${freezers.value.length} 个冰箱`)
-
-          if (freezerActions?.refreshFreezerOccupancy) {
-            _log.debug(`[Sync] 正在从 ${records.value.length} 条样本记录中恢复物理占用拓补...`)
-            freezerActions.refreshFreezerOccupancy(false)
-          }
-
-          isInitialized.value = true
-          _log.debug('[Sync] 系统初始化完成')
-        } catch (e) {
-          _log.error('[Sync] Parse Error', e)
-        } finally {
-          isLoading = false
-        }
-      })
-    } catch {
+        })
+      )
+    } catch (err) {
+      _log.error('[Sync] initFromDatabase failed', err)
+      isLoading = false
+    } finally {
       isLoading = false
     }
   }

@@ -3,8 +3,11 @@
  * AnnotationModule - 基因组功能注释工作台主模块
  * 委托 AnalysisWorkbenchShell 实现双栏桌面工作台骨架与 5 态互斥调度。
  */
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onActivated, onMounted, ref, watch } from 'vue';
+import { getActivePinia } from 'pinia';
 import AnalysisWorkbenchShell from '../../../../components/workbench/AnalysisWorkbenchShell.vue';
+import { useWorkflowBusStore, type ArtifactRef } from '../../../../stores/workflowBus';
+import { recordSampleAnalysisLink } from '../../../../utils/analysisLinkRecorder';
 import { useAnnotation } from './composables/useAnnotation';
 import AnnotationHistory from './components/AnnotationHistory.vue';
 import AnnotationSetup from './components/AnnotationSetup.vue';
@@ -12,6 +15,15 @@ import AnnotationProgress from './components/AnnotationProgress.vue';
 import AnnotationResults from './components/AnnotationResults.vue';
 import AnnotationQueueCard from './components/AnnotationQueueCard.vue';
 import type { AnnotationTaskItem, AnnotationRunParams } from './types';
+
+export interface AnnotationBusHandoff {
+  fastaPath?: string;
+  fastaContent?: string;
+  taskName?: string;
+  sampleType?: 'PHAGE' | 'BACTERIA' | 'VIRUS' | 'GENERAL';
+  sampleId?: string;
+  nonce: number;
+}
 
 const props = defineProps<{
   initialFasta?: string;
@@ -43,6 +55,67 @@ const {
 } = useAnnotation();
 
 const showSetupForm = ref<boolean>(false);
+const pendingSampleId = ref<string>('');
+const pendingTargetTaskId = ref<string>('');
+const busHandoff = ref<AnnotationBusHandoff | null>(null);
+const taskSampleMap = new Map<string, string>();
+let handoffSeq = 0;
+
+function getWorkflowBusSafe() {
+  return getActivePinia() ? useWorkflowBusStore() : null;
+}
+
+function resolveAnnotationSampleType(raw: unknown): AnnotationBusHandoff['sampleType'] | undefined {
+  const upper = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  if (upper === 'PHAGE' || upper === 'BACTERIA' || upper === 'VIRUS' || upper === 'GENERAL') {
+    return upper;
+  }
+  return undefined;
+}
+
+function applyConsumedArtifact(artifact: ArtifactRef): void {
+  const sid = artifact.sampleId || artifact.sampleIds?.[0] || '';
+  if (sid) {
+    pendingSampleId.value = sid;
+  }
+
+  if (artifact.sourceModule === 'strain' && artifact.metadata?.linkId && artifact.sourceTaskId) {
+    pendingTargetTaskId.value = artifact.sourceTaskId;
+    if (historyTasks.value.some((t) => t.task_id === artifact.sourceTaskId)) {
+      showSetupForm.value = false;
+      void loadTaskResult(artifact.sourceTaskId);
+      pendingTargetTaskId.value = '';
+    }
+    return;
+  }
+
+  const rawName =
+    (typeof artifact.metadata?.taskName === 'string' && artifact.metadata.taskName) ||
+    artifact.label ||
+    '';
+  const taskName = rawName ? rawName.replace(/\.(fasta|fa|fna|fsa|gbk|gb|gz)+$/i, '') : '';
+  handoffSeq += 1;
+  busHandoff.value = {
+    fastaPath: artifact.fastaPath || artifact.filePath || '',
+    fastaContent: artifact.sequenceText || '',
+    taskName: taskName ? (taskName.endsWith('_Anno') ? taskName : `${taskName}_Anno`) : undefined,
+    sampleType:
+      resolveAnnotationSampleType(artifact.metadata?.sampleType) ||
+      (artifact.sourceModule === 'phage_discovery' ? 'PHAGE' : undefined),
+    sampleId: sid || undefined,
+    nonce: handoffSeq,
+  };
+  showSetupForm.value = true;
+}
+
+function consumeAnnotationHandoff(): void {
+  const bus = getWorkflowBusSafe();
+  if (!bus) return;
+  const artifact = bus.consume('annotation');
+  if (artifact) {
+    applyConsumedArtifact(artifact);
+  }
+}
 
 const viewState = computed(() => {
   if (showSetupForm.value || !currentTask.value) return 'setup';
@@ -64,19 +137,82 @@ watch(
   { immediate: true }
 );
 
+watch(
+  () => getWorkflowBusSafe()?.pendingByTarget.annotation,
+  (pending) => {
+    if (pending) {
+      consumeAnnotationHandoff();
+    }
+  },
+  { immediate: true }
+);
+
+onActivated(() => {
+  consumeAnnotationHandoff();
+});
+
+watch(
+  [
+    () => viewState.value,
+    () => currentTask.value?.task_id,
+    () => currentTask.value?.status,
+    () => currentTask.value?.files,
+  ],
+  ([state]) => {
+    if (state !== 'results' || !currentTask.value || currentTask.value.status !== 'completed') {
+      return;
+    }
+    const task = currentTask.value;
+    const hasDetails = Boolean(task.files) || Object.keys(task.summary || {}).length > 0;
+    if (!hasDetails) return;
+    const sampleId =
+      (task as AnnotationTaskItem & { sample_id?: string }).sample_id ||
+      taskSampleMap.get(task.task_id) ||
+      '';
+    if (!sampleId) return;
+    void recordSampleAnalysisLink({
+      sampleId,
+      module: 'annotation',
+      taskId: task.task_id,
+      taskName: task.task_name || task.task_id,
+      status: 'completed',
+      resultPath: task.files?.gbk || task.files?.gff || '',
+      metadata: {
+        summary: task.summary || {},
+      },
+    });
+  },
+  { immediate: true }
+);
+
 onMounted(async () => {
   await fetchHistory();
+  if (pendingTargetTaskId.value) {
+    const targetId = pendingTargetTaskId.value;
+    pendingTargetTaskId.value = '';
+    if (historyTasks.value.some((t) => t.task_id === targetId)) {
+      showSetupForm.value = false;
+      await loadTaskResult(targetId);
+      return;
+    }
+  }
   const firstTask = historyTasks.value[0];
-  if (firstTask && !activeTaskId.value && !props.initialFasta) {
+  if (firstTask && !activeTaskId.value && !props.initialFasta && !busHandoff.value && !showSetupForm.value) {
     await loadTaskResult(firstTask.task_id);
-  } else if (historyTasks.value.length === 0 || props.initialFasta) {
+  } else if (historyTasks.value.length === 0 || props.initialFasta || busHandoff.value) {
     showSetupForm.value = true;
   }
 });
 
-async function onRunTask(params: AnnotationRunParams) {
+async function onRunTask(params: AnnotationRunParams & { sample_id?: string }) {
+  const sid = params.sample_id || pendingSampleId.value;
   try {
     await submitTask(params);
+    if (sid && currentTask.value?.task_id) {
+      taskSampleMap.set(currentTask.value.task_id, sid);
+      pendingSampleId.value = '';
+    }
+    busHandoff.value = null;
     showSetupForm.value = false;
   } catch {
     // 错误已在 useAnnotation 中捕获
@@ -123,6 +259,8 @@ function onOpenStructure() {
 
 function onStartNew() {
   showSetupForm.value = true;
+  pendingSampleId.value = '';
+  busHandoff.value = null;
   activeTaskId.value = '';
   currentTask.value = null;
 }
@@ -167,6 +305,7 @@ function onStartNew() {
         :initial-fasta="props.initialFasta"
         :initial-name="props.initialName"
         :initial-sample-type="props.initialSampleType"
+        :bus-handoff="busHandoff"
         @run="onRunTask"
       />
     </template>

@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { getActivePinia } from 'pinia'
+import SendToMenu from '../../../../../components/common/SendToMenu.vue'
+import type { ArtifactInput, WorkflowTargetModule } from '../../../../../stores/workflowBus'
 import type {
   PhageContigOverlayData,
   PhageRegionItem,
@@ -8,6 +11,8 @@ import type {
 } from '../types'
 import { formatPhageModelBadge } from '../utils'
 import PhageOverlayMap from './PhageOverlayMap.vue'
+
+const hasActivePinia = Boolean(getActivePinia())
 
 const props = defineProps<{
   task: PhageTaskRecord
@@ -89,6 +94,66 @@ function formatBp(bp?: number): string {
 function resolveRegionAttSite(r: PhageRegionItem) {
   return r.att_site || r.functional_modules?.att_site || null
 }
+
+const sendScope = ref<'region' | 'genome'>('region')
+const phageSendTargets: WorkflowTargetModule[] = ['annotation', 'phage_structure', 'studio_genome_map']
+
+watch(
+  activeRegion,
+  (reg) => {
+    if (!reg && sendScope.value === 'region') {
+      sendScope.value = 'genome'
+    }
+  },
+  { immediate: true }
+)
+
+const phageSendArtifact = computed<ArtifactInput>(() => {
+  const files = props.result?.files || props.task.files || {}
+  const baseName = props.task.task_name || props.task.task_id
+  const sampleId = (props.task as PhageTaskRecord & { sample_id?: string }).sample_id || undefined
+  const reg = activeRegion.value
+
+  if (sendScope.value === 'region' && reg) {
+    const label = `${baseName}_${reg.region_id}`
+    return {
+      kind: reg.gbk_file ? 'gbk' : 'contig_subset',
+      label,
+      sourceModule: 'phage_discovery',
+      sourceTaskId: props.task.task_id,
+      sampleId,
+      gbkPath: reg.gbk_file || files.gbk || undefined,
+      fastaPath: files.fasta || undefined,
+      filePath: reg.gbk_file || files.fasta || undefined,
+      metadata: {
+        scope: 'region',
+        regionIndex: reg.index,
+        regionId: reg.region_id,
+        contigId: reg.contig_id,
+        startBp: reg.start_bp,
+        endBp: reg.end_bp,
+        sampleType: 'PHAGE',
+        taskName: label,
+      },
+    }
+  }
+
+  return {
+    kind: 'fasta',
+    label: `${baseName}.fasta`,
+    sourceModule: 'phage_discovery',
+    sourceTaskId: props.task.task_id,
+    sampleId,
+    fastaPath: files.fasta || props.task.result_path || undefined,
+    gbkPath: files.gbk || undefined,
+    filePath: files.fasta || files.gbk || props.task.result_path || undefined,
+    metadata: {
+      scope: 'genome',
+      sampleType: 'PHAGE',
+      taskName: baseName,
+    },
+  }
+})
 </script>
 
 <template>
@@ -128,6 +193,35 @@ function resolveRegionAttSite(r: PhageRegionItem) {
           >
             全部区段尾型预测
           </button>
+          <div v-if="hasActivePinia" class="send-to-group" data-testid="phage-discovery-send-to-wrap">
+            <div v-if="activeRegion" class="send-scope-pills" role="group" aria-label="选择流转范围">
+              <button
+                type="button"
+                class="scope-pill-btn"
+                :class="{ active: sendScope === 'region' }"
+                data-testid="pd-send-scope-region"
+                @click="sendScope = 'region'"
+              >
+                区段 {{ activeRegion.region_id }}
+              </button>
+              <button
+                type="button"
+                class="scope-pill-btn"
+                :class="{ active: sendScope === 'genome' }"
+                data-testid="pd-send-scope-genome"
+                @click="sendScope = 'genome'"
+              >
+                整株 FASTA
+              </button>
+            </div>
+            <SendToMenu
+              data-testid="phage-discovery-send-to-menu"
+              :artifact="phageSendArtifact"
+              :targets="phageSendTargets"
+              label="流转至..."
+              compact
+            />
+          </div>
           <button type="button" class="action-btn" @click="emit('download', 'fasta')">FASTA</button>
           <button type="button" class="action-btn" @click="emit('download', 'tsv')">TSV</button>
           <button type="button" class="action-btn" @click="emit('download', 'gff3')">GFF3</button>
@@ -630,5 +724,37 @@ function resolveRegionAttSite(r: PhageRegionItem) {
   font-size: 11px;
   color: #64748b;
   max-width: 260px;
+}
+
+.send-to-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+}
+
+.send-scope-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.scope-pill-btn {
+  border: none;
+  background: transparent;
+  color: #64748b;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.scope-pill-btn.active {
+  background: #2563eb;
+  color: #ffffff;
 }
 </style>

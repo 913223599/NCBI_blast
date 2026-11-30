@@ -3,12 +3,14 @@
  * AnnotationSetup - 功能注释输入与参数配置面板
  * 输入源选择与多 Contig 预检筛选统一复用 UnifiedBioInput。
  */
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onMounted, reactive, ref, watch } from 'vue'
+import { getActivePinia } from 'pinia'
 import { getBridge } from '../../../../../bridge'
 import { apiGet } from '../../../../../bridge/electron-bridge'
 import UnifiedBioInput from '../../../../../components/bio/UnifiedBioInput.vue'
 import type { SampleOption } from '../../../../../components/common/SearchableSampleSelect.vue'
 import { useAppStore } from '../../../../../stores/app'
+import { useWorkflowBusStore, type ArtifactRef } from '../../../../../stores/workflowBus'
 import { createLogger } from '../../../../../utils/logger'
 import type { AnnotationRunParams, ContigMetaItem, FastaInspectResult } from '../types'
 import {
@@ -25,16 +27,26 @@ import {
 const logger = createLogger('AnnotationSetup')
 const appStore = useAppStore()
 
+export interface AnnotationBusHandoffPayload {
+  fastaPath?: string
+  fastaContent?: string
+  taskName?: string
+  sampleType?: 'PHAGE' | 'BACTERIA' | 'VIRUS' | 'GENERAL'
+  sampleId?: string
+  nonce: number
+}
+
 const props = defineProps<{
   isRunning: boolean
   isBusy?: boolean
   initialFasta?: string
   initialName?: string
   initialSampleType?: 'PHAGE' | 'BACTERIA' | 'VIRUS' | 'GENERAL'
+  busHandoff?: AnnotationBusHandoffPayload | null
 }>()
 
 const emit = defineEmits<{
-  (e: 'run', params: AnnotationRunParams): void
+  (e: 'run', params: AnnotationRunParams & { sample_id?: string }): void
 }>()
 
 const bioInputRef = ref<InstanceType<typeof UnifiedBioInput> | null>(null)
@@ -69,8 +81,76 @@ const selectedContigIds = ref<string[]>([])
 
 const assemblyHistory = ref<AssemblyHistoryItem[]>([])
 const selectedAssemblyTask = ref<string>('')
+const selectedSampleId = ref<string>('')
 const isAssemblyLoading = ref<boolean>(false)
 const showAdvanced = ref<boolean>(false)
+
+function getWorkflowBusSafe() {
+  return getActivePinia() ? useWorkflowBusStore() : null
+}
+
+function resolveSampleType(raw: unknown): AnnotationRunParams['sample_type'] | undefined {
+  const upper = typeof raw === 'string' ? raw.trim().toUpperCase() : ''
+  if (upper === 'PHAGE' || upper === 'BACTERIA' || upper === 'VIRUS' || upper === 'GENERAL') {
+    return upper
+  }
+  return undefined
+}
+
+function applyHandoffPayload(payload: {
+  fastaPath?: string
+  fastaContent?: string
+  taskName?: string
+  sampleType?: AnnotationRunParams['sample_type']
+  sampleId?: string
+}): void {
+  if (payload.sampleId !== undefined) {
+    selectedSampleId.value = payload.sampleId
+  }
+  if (payload.taskName && payload.taskName.trim()) {
+    form.task_name = payload.taskName.trim()
+  }
+  if (payload.sampleType) {
+    form.sample_type = payload.sampleType
+  }
+  if (payload.fastaPath && payload.fastaPath.trim()) {
+    inputMode.value = 'upload'
+    form.fasta_path = payload.fastaPath.trim()
+    form.fasta_content = ''
+    void nextTick(() => void inspectCurrentFasta({ fasta_path: form.fasta_path }))
+  } else if (payload.fastaContent && payload.fastaContent.trim()) {
+    inputMode.value = 'paste'
+    form.fasta_path = ''
+    form.fasta_content = payload.fastaContent
+    void nextTick(() => void inspectCurrentFasta({ fasta_content: payload.fastaContent }))
+  }
+}
+
+function applyWorkflowArtifact(artifact: ArtifactRef): void {
+  const rawName =
+    (typeof artifact.metadata?.taskName === 'string' && artifact.metadata.taskName) ||
+    artifact.label ||
+    ''
+  const cleanName = rawName ? rawName.replace(/\.(fasta|fa|fna|fsa|gbk|gb|gz)+$/i, '') : ''
+  applyHandoffPayload({
+    fastaPath: artifact.fastaPath || artifact.filePath || '',
+    fastaContent: artifact.sequenceText || '',
+    taskName: cleanName ? (cleanName.endsWith('_Anno') ? cleanName : `${cleanName}_Anno`) : undefined,
+    sampleType:
+      resolveSampleType(artifact.metadata?.sampleType) ||
+      (artifact.sourceModule === 'phage_discovery' ? 'PHAGE' : undefined),
+    sampleId: artifact.sampleId || artifact.sampleIds?.[0] || '',
+  })
+}
+
+function consumeWorkflowAnnotation(): void {
+  const bus = getWorkflowBusSafe()
+  if (!bus) return
+  const artifact = bus.consume('annotation')
+  if (artifact) {
+    applyWorkflowArtifact(artifact)
+  }
+}
 
 const assemblyHistoryOptions = computed<SampleOption[]>(() =>
   assemblyHistory.value.map((t) => {
@@ -98,6 +178,29 @@ watch(
   },
   { immediate: true }
 )
+
+watch(
+  () => props.busHandoff,
+  (handoff) => {
+    if (!handoff) return
+    applyHandoffPayload(handoff)
+  },
+  { immediate: true }
+)
+
+watch(
+  () => getWorkflowBusSafe()?.pendingByTarget.annotation,
+  (pending) => {
+    if (pending) {
+      consumeWorkflowAnnotation()
+    }
+  },
+  { immediate: true }
+)
+
+onActivated(() => {
+  consumeWorkflowAnnotation()
+})
 
 function loadSampleData(): void {
   inputMode.value = 'paste'
@@ -215,6 +318,10 @@ async function onAssemblyTaskSelected(tid: string): Promise<void> {
   form.fasta_path = resolvedPath
   form.task_name = `${task.name || tid}_Anno`
   form.sample_type = task.sample_type || 'BACTERIA'
+  const taskSampleId = (task as AssemblyHistoryItem & { sample_id?: string }).sample_id
+  if (taskSampleId) {
+    selectedSampleId.value = taskSampleId
+  }
   void inspectCurrentFasta({ fasta_path: resolvedPath })
 }
 
@@ -238,6 +345,7 @@ async function onSubmit(): Promise<void> {
   try {
     emit('run', {
       ...form,
+      ...(selectedSampleId.value ? { sample_id: selectedSampleId.value } : {}),
       selected_contigs: inspectedContigs.value.length > 1 ? selectedContigIds.value : undefined,
     })
     resetFormAfterSubmit()
@@ -253,6 +361,7 @@ function resetFormAfterSubmit(): void {
   form.fasta_path = ''
   form.fasta_content = ''
   selectedAssemblyTask.value = ''
+  selectedSampleId.value = ''
   inspectedContigs.value = []
   selectedContigIds.value = []
   form.task_name = buildAnnotationTaskName()

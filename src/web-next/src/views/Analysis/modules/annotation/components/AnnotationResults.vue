@@ -1,7 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
+import { getActivePinia } from 'pinia'
+import SendToMenu from '../../../../../components/common/SendToMenu.vue'
+import type { ArtifactInput, WorkflowTargetModule } from '../../../../../stores/workflowBus'
 import type { AnnotationTaskItem } from '../types'
 import { useAnnotationResults } from '../composables/useAnnotationResults'
+
+const hasActivePinia = Boolean(getActivePinia())
 
 const props = defineProps<{
   task: AnnotationTaskItem
@@ -81,6 +86,57 @@ function formatCoverage(val?: number | null): string {
   if (val === undefined || val === null || Number.isNaN(Number(val))) return '-'
   return `${Number(val)}%`
 }
+
+type AnnotationSendFormat = 'gbk' | 'gff3' | 'fasta'
+const sendFormat = ref<AnnotationSendFormat>('gbk')
+const isBacteriaSample = computed(() => props.task.sample_type === 'BACTERIA')
+
+const sendTargets = computed<WorkflowTargetModule[]>(() => {
+  const sharedTargets: WorkflowTargetModule[] = [
+    'pan_genomics',
+    'viewer',
+    'studio_genome_map',
+    'studio_synteny',
+    'studio_gene_network',
+  ]
+  return isBacteriaSample.value ? sharedTargets : ['phage_structure', ...sharedTargets]
+})
+
+const sendArtifact = computed<ArtifactInput>(() => {
+  const files = props.task.files || {}
+  const gbkPath = files.gbk || files.genbank || undefined
+  const gff3Path = files.gff || files.gff3 || undefined
+  const fastaPath = files.ffn || files.fasta || files.fna || files.faa || undefined
+  const taskName = props.task.task_name || props.task.task_id
+  const sampleId = (props.task as AnnotationTaskItem & { sample_id?: string }).sample_id || undefined
+
+  const resolvedPath =
+    sendFormat.value === 'gbk'
+      ? gbkPath || gff3Path || fastaPath
+      : sendFormat.value === 'gff3'
+        ? gff3Path || gbkPath
+        : fastaPath || gbkPath
+
+  return {
+    kind: sendFormat.value,
+    label: `${taskName}.${sendFormat.value}`,
+    sourceModule: 'annotation',
+    sourceTaskId: props.task.task_id,
+    sampleId,
+    filePath: resolvedPath,
+    gbkPath,
+    fastaPath,
+    sequenceText: sendFormat.value === 'gbk' ? props.task.gbk_content || undefined : undefined,
+    metadata: {
+      taskName,
+      sampleType: props.task.sample_type,
+      engine: props.task.engine,
+      gbkPath,
+      gff3Path,
+      fastaPath,
+    },
+  }
+})
 </script>
 
 <template>
@@ -138,6 +194,45 @@ function formatCoverage(val?: number | null): string {
         >
           尾部形态与结构预测
         </button>
+
+        <div v-if="hasActivePinia" class="send-to-group" data-testid="annotation-send-to-wrap">
+          <div class="send-format-pills" role="group" aria-label="选择流转产物格式">
+            <button
+              type="button"
+              class="fmt-pill-btn"
+              :class="{ active: sendFormat === 'gbk' }"
+              data-testid="anno-send-fmt-gbk"
+              @click="sendFormat = 'gbk'"
+            >
+              GBK
+            </button>
+            <button
+              type="button"
+              class="fmt-pill-btn"
+              :class="{ active: sendFormat === 'gff3' }"
+              data-testid="anno-send-fmt-gff3"
+              @click="sendFormat = 'gff3'"
+            >
+              GFF3
+            </button>
+            <button
+              type="button"
+              class="fmt-pill-btn"
+              :class="{ active: sendFormat === 'fasta' }"
+              data-testid="anno-send-fmt-fasta"
+              @click="sendFormat = 'fasta'"
+            >
+              FASTA
+            </button>
+          </div>
+          <SendToMenu
+            data-testid="annotation-send-to-menu"
+            :artifact="sendArtifact"
+            :targets="sendTargets"
+            label="流转至..."
+            compact
+          />
+        </div>
 
         <div class="export-dropdown-group">
           <button type="button" class="wb-btn-primary export-primary" @click="emit('download', 'gbk')">下载 GenBank (.gbk)</button>
@@ -603,6 +698,10 @@ function formatCoverage(val?: number | null): string {
 .tag-desc { flex: 1; color: #334155; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tag-meta { font-size: 10px; color: #64748b; flex-shrink: 0; }
 .wb-chip.therapy-safe { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+.send-to-group { display: inline-flex; align-items: center; gap: 6px; padding: 2px 4px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; }
+.send-format-pills { display: inline-flex; align-items: center; gap: 2px; }
+.fmt-pill-btn { border: none; background: transparent; color: #64748b; font-size: 11px; font-weight: 700; padding: 3px 6px; border-radius: 4px; cursor: pointer; }
+.fmt-pill-btn.active { background: #2563eb; color: #ffffff; }
 .borderline-hits-panel { margin-top: 10px; padding: 10px 12px; background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; }
 .borderline-hint-note { font-size: 11px; color: #92400e; margin-bottom: 8px; }
 </style>

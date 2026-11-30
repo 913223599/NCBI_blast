@@ -7,8 +7,12 @@
  * - 上下方向键选择、Enter 执行时严格守卫中文输入法组字状态
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { getActivePinia } from 'pinia'
 import { shouldSubmitOnEnter } from '../../utils/ime'
 import { useI18n } from '../../locales'
+import { useTaskCenterStore } from '../../stores/taskCenter'
+
+export type PaletteAction = 'citations' | 'toggle-locale' | 'probe-health' | 'open-task-center'
 
 export interface PaletteCommand {
   id: string
@@ -17,7 +21,7 @@ export interface PaletteCommand {
   keywords: string
   shortcut?: string
   route?: string
-  action?: 'citations' | 'toggle-locale' | 'probe-health'
+  action?: PaletteAction
 }
 
 const props = defineProps<{
@@ -27,40 +31,91 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'update:open', val: boolean): void
   (e: 'navigate', route: string, title: string): void
-  (e: 'action', action: 'citations' | 'toggle-locale' | 'probe-health'): void
+  (e: 'action', action: PaletteAction): void
 }>()
 
 const { t } = useI18n()
+const activePinia = getActivePinia()
+const taskCenter = activePinia ? useTaskCenterStore(activePinia) : null
 const dialogRef = ref<HTMLDialogElement | null>(null)
 const searchInputRef = ref<HTMLInputElement | null>(null)
 const query = ref('')
 const activeIndex = ref(0)
 let pressedOutside = false
 
-const commands = computed<PaletteCommand[]>(() => [
-  { id: 'nav-dashboard', label: t('palette.cmd_dashboard'), group: t('palette.group_modules'), keywords: 'dashboard home 首页 概览', route: '/' },
-  { id: 'nav-blast', label: t('palette.cmd_blast'), group: t('palette.group_modules'), keywords: 'blast 16s 比对 序列 鉴定', route: '/blast' },
-  { id: 'nav-assembly', label: t('palette.cmd_assembly'), group: t('palette.group_modules'), keywords: 'assembly ngcs 拼接 组装 fastq', route: '/assembly' },
-  { id: 'nav-analysis', label: t('palette.cmd_analysis'), group: t('palette.group_modules'), keywords: 'analysis annotation phage structure pangenome sanger viewer 注释 噬菌体', route: '/analysis' },
-  { id: 'nav-tree', label: t('palette.cmd_tree'), group: t('palette.group_modules'), keywords: 'tree phylo figure studio viridic lovis4u clinker 绘图 发育树', route: '/tree' },
-  { id: 'nav-strain', label: t('palette.cmd_strain'), group: t('palette.group_modules'), keywords: 'strain freezer 3d 菌种 冰箱', route: '/strain' },
-  { id: 'nav-other', label: t('palette.cmd_other'), group: t('palette.group_modules'), keywords: 'other tools mail sangon 邮件 生工 自动化', route: '/other-tools' },
-  { id: 'nav-help', label: t('palette.cmd_help'), group: t('palette.group_modules'), keywords: 'help docs manual 帮助 手册', route: '/help' },
-  { id: 'nav-settings', label: t('palette.cmd_settings'), group: t('palette.group_modules'), keywords: 'settings config update lan 设置 配置 更新', route: '/settings' },
-  { id: 'act-citations', label: t('palette.cmd_citations'), group: t('palette.group_actions'), keywords: 'citation bibtex reference doi 引文 文献', action: 'citations' },
-  { id: 'act-locale', label: t('palette.cmd_locale'), group: t('palette.group_actions'), keywords: 'locale language zh en 语言 中英文', action: 'toggle-locale' },
-  { id: 'act-health', label: t('palette.cmd_health'), group: t('palette.group_actions'), keywords: 'health ping cpu gpu metrics 检测 健康', action: 'probe-health' },
-])
+const commands = computed<PaletteCommand[]>(() => {
+  const taskItems: PaletteCommand[] = (taskCenter?.tasks ?? []).map((task) => ({
+    id: `task-${task.uid}`,
+    label: `${task.engineLabel}: ${task.name} (${task.progress}%)`,
+    group: t('palette.group_tasks'),
+    keywords: `${task.name} ${task.engineLabel} ${task.engine} ${task.stageText} ${task.status} task 任务`,
+    route: task.routePath,
+  }))
+
+  return [
+    ...taskItems,
+    // 主路由工作台
+    { id: 'nav-dashboard', label: t('palette.cmd_dashboard'), group: t('palette.group_modules'), keywords: 'dashboard home 首页 概览 工作台', route: '/' },
+    { id: 'nav-blast', label: t('palette.cmd_blast'), group: t('palette.group_modules'), keywords: 'blast 16s sequence alignment 比对 序列 鉴定', route: '/sequence/blast' },
+    { id: 'nav-assembly', label: t('palette.cmd_assembly'), group: t('palette.group_modules'), keywords: 'assembly ngcs genome 拼接 组装 fastq', route: '/genome/assembly' },
+    { id: 'nav-analysis', label: t('palette.cmd_analysis'), group: t('palette.group_modules'), keywords: 'analysis hub workbench 分析 工作台', route: '/analysis' },
+    { id: 'nav-phylo', label: t('palette.cmd_phylo'), group: t('palette.group_modules'), keywords: 'phylo tree comparative iqtree mafft 进化树 系统发育', route: '/comparative/phylo' },
+    { id: 'nav-tree', label: t('palette.cmd_tree'), group: t('palette.group_modules'), keywords: 'figure studio publication plot 科研绘图 工坊', route: '/studio' },
+    { id: 'nav-strain', label: t('palette.cmd_strain'), group: t('palette.group_modules'), keywords: 'strain freezer 3d biobank 菌种 冰箱', route: '/strain' },
+    { id: 'nav-other', label: t('palette.cmd_other'), group: t('palette.group_modules'), keywords: 'automation pipeline 自动化 流水线', route: '/automation' },
+    { id: 'nav-help', label: t('palette.cmd_help'), group: t('palette.group_modules'), keywords: 'help docs manual 帮助 手册', route: '/help' },
+    { id: 'nav-settings', label: t('palette.cmd_settings'), group: t('palette.group_modules'), keywords: 'settings config update lan 设置 配置 更新', route: '/settings' },
+
+    // Analysis 6 个二级子工具
+    { id: 'sub-sanger', label: t('analysis.tool.sanger_trace.title'), group: t('palette.group_analysis_tools'), keywords: 'sanger ab1 chromatogram snv indel 测序 峰图 突变', route: '/sequence/sanger' },
+    { id: 'sub-annotation', label: t('analysis.tool.annotation.title'), group: t('palette.group_analysis_tools'), keywords: 'annotation prokka pharokka cds trna 注释 功能注释', route: '/genome/annotation' },
+    { id: 'sub-phage-discovery', label: t('analysis.tool.phage_discovery.title'), group: t('palette.group_analysis_tools'), keywords: 'prophage phage discovery scan 前噬菌体 发现 扫描', route: '/genome/phage-discovery' },
+    { id: 'sub-phage-structure', label: t('analysis.tool.phage_structure.title'), group: t('palette.group_analysis_tools'), keywords: 'phage structure tail morphotype virfam tmp 噬菌体 结构 尾型', route: '/genome/phage-structure' },
+    { id: 'sub-pan-genomics', label: t('analysis.tool.pan_genomics.title'), group: t('palette.group_analysis_tools'), keywords: 'pangenome pan genomics core accessory 泛基因组 比较', route: '/comparative/pan-genomics' },
+    { id: 'sub-viewer', label: t('analysis.tool.viewer.title'), group: t('palette.group_analysis_tools'), keywords: 'genome viewer genbank gff3 map 图谱 浏览器 可视化', route: '/genome/viewer' },
+
+    // FigureStudio 7 个二级子工具
+    { id: 'sub-studio-phylo', label: t('studio.tool.phylo_tree.title'), group: t('palette.group_studio_tools'), keywords: 'phylo tree circular multi-ring itol terl 进化树 多环', route: '/studio/phylo-tree' },
+    { id: 'sub-studio-viridic', label: t('studio.tool.viridic_heatmap.title'), group: t('palette.group_studio_tools'), keywords: 'viridic ani heatmap similarity 热图 相似性', route: '/studio/viridic' },
+    { id: 'sub-studio-genome-map', label: t('studio.tool.genome_map.title'), group: t('palette.group_studio_tools'), keywords: 'cgview proksee circular map gc skew 圈图', route: '/studio/genome-map' },
+    { id: 'sub-studio-synteny', label: t('studio.tool.synteny_ribbon.title'), group: t('palette.group_studio_tools'), keywords: 'synteny ribbon lovis4u clinker 共线性 丝带图', route: '/studio/synteny' },
+    { id: 'sub-studio-diversity', label: t('studio.tool.diversity_window.title'), group: t('palette.group_studio_tools'), keywords: 'diversity pi sliding window hotspot 多样性 热点图', route: '/studio/diversity' },
+    { id: 'sub-studio-gene-network', label: t('studio.tool.gene_network.title'), group: t('palette.group_studio_tools'), keywords: 'gene network vcontact2 waffle 基因共享网络 华夫格', route: '/studio/gene-network' },
+    { id: 'sub-studio-host-matrix', label: t('studio.tool.host_matrix.title'), group: t('palette.group_studio_tools'), keywords: 'host matrix eop depocatalog 宿主谱 矩阵', route: '/studio/host-matrix' },
+
+    // OtherTools 2 个二级子工具
+    { id: 'sub-auto-mail', label: t('other.tool.mail_pipeline.title'), group: t('palette.group_automation_tools'), keywords: 'mail imap smtp word report 邮件 自动 注释 报告', route: '/automation/mail' },
+    { id: 'sub-auto-sangon', label: t('other.tool.sangon_16s.title'), group: t('palette.group_automation_tools'), keywords: 'sangon 16s csv blast 生工 测序', route: '/automation/sangon-16s' },
+
+    // 快捷动作
+    { id: 'act-citations', label: t('palette.cmd_citations'), group: t('palette.group_actions'), keywords: 'citation bibtex reference doi 引文 文献', action: 'citations' },
+    { id: 'act-tasks', label: t('palette.cmd_tasks'), group: t('palette.group_actions'), keywords: 'task center drawer queue 任务中心 队列 抽屉', action: 'open-task-center' },
+    { id: 'act-locale', label: t('palette.cmd_locale'), group: t('palette.group_actions'), keywords: 'locale language zh en 语言 中英文', action: 'toggle-locale' },
+    { id: 'act-health', label: t('palette.cmd_health'), group: t('palette.group_actions'), keywords: 'health ping cpu gpu metrics 检测 健康', action: 'probe-health' },
+  ]
+})
 
 const filteredCommands = computed<PaletteCommand[]>(() => {
   const q = query.value.trim().toLowerCase()
   if (!q) return commands.value
-  return commands.value.filter(
-    (cmd) =>
-      cmd.label.toLowerCase().includes(q) ||
-      cmd.group.toLowerCase().includes(q) ||
-      cmd.keywords.toLowerCase().includes(q)
-  )
+
+  const scored: Array<{ cmd: PaletteCommand; score: number; order: number }> = []
+  commands.value.forEach((cmd, index) => {
+    const labelLower = cmd.label.toLowerCase()
+    const groupLower = cmd.group.toLowerCase()
+    const keywordsLower = cmd.keywords.toLowerCase()
+
+    if (labelLower.startsWith(q)) {
+      scored.push({ cmd, score: 0, order: index })
+    } else if (labelLower.includes(q)) {
+      scored.push({ cmd, score: 1, order: index })
+    } else if (keywordsLower.includes(q) || groupLower.includes(q)) {
+      scored.push({ cmd, score: 2, order: index })
+    }
+  })
+
+  scored.sort((a, b) => a.score - b.score || a.order - b.order)
+  return scored.map((entry) => entry.cmd)
 })
 
 watch(filteredCommands, () => {

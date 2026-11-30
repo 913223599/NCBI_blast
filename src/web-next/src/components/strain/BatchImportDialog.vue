@@ -168,7 +168,8 @@
                   <th>名称</th>
                   <th>Accession</th>
                   <th>物种</th>
-                  <th>类型</th>
+                  <th>样本大类</th>
+                  <th>序列类型</th>
                 </tr>
               </thead>
               <tbody>
@@ -176,9 +177,10 @@
                   <td>{{ record.name }}</td>
                   <td class="mono">{{ record.accession || '-' }}</td>
                   <td>{{ record.species || '-' }}</td>
+                  <td>{{ record.sampletype || record.sampleType || 'Other' }}</td>
                   <td>
-                    <span class="type-badge" :class="record.sequenceType?.toLowerCase()">
-                      {{ record.sequenceType || 'DNA' }}
+                    <span class="type-badge" :class="(record.sequencetype || record.sequenceType || 'DNA').toLowerCase()">
+                      {{ record.sequencetype || record.sequenceType || 'DNA' }}
                     </span>
                   </td>
                 </tr>

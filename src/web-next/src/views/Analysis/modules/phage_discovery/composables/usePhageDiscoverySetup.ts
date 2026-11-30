@@ -2,9 +2,11 @@
  * usePhageDiscoverySetup - 前噬菌体扫描配置面板状态与逻辑
  * 上传/粘贴/历史导入统一交由 UnifiedBioInput，此处聚焦模型能力、路径配置与组装历史解析。
  */
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onActivated, onMounted, reactive, ref, watch } from 'vue'
+import { getActivePinia } from 'pinia'
 import { apiGet, getBridge } from '../../../../../bridge/electron-bridge'
 import type { SampleOption } from '../../../../../components/common/SearchableSampleSelect.vue'
+import { useWorkflowBusStore, type ArtifactRef } from '../../../../../stores/workflowBus'
 import { createLogger } from '../../../../../utils/logger'
 import { notifyUser } from '../../../../../utils/notify'
 import type { PhageCapabilities, PhageContigInspectItem, PhageScanForm } from '../types'
@@ -36,7 +38,7 @@ export interface PhageDiscoverySetupProps {
 }
 
 export interface PhageDiscoverySetupEmits {
-  (e: 'submit', form: PhageScanForm): void
+  (e: 'submit', form: PhageScanForm & { sample_id?: string }): void
   (e: 'inspect', payload: { fasta_path?: string; fasta_content?: string }): void
   (e: 'save-config', payload: { default_model_dir?: string; blast_db?: string }): void
   (e: 'refresh-capabilities'): void
@@ -59,6 +61,11 @@ export function usePhageDiscoverySetup(
   const showPathConfig = ref<boolean>(false)
   const configModelDir = ref<string>('')
   const configBlastDb = ref<string>('')
+  const handoffSampleId = ref<string>('')
+
+  function getWorkflowBusSafe() {
+    return getActivePinia() ? useWorkflowBusStore() : null
+  }
 
   const form = reactive<PhageScanForm>({
     task_name: 'PhageDiscovery_Stage1_2',
@@ -261,6 +268,10 @@ export function usePhageDiscoverySetup(
 
     form.fasta_path = candidatePath
     form.fasta_content = ''
+    const asmSampleId = (t as AssemblyHistorySummary & { sample_id?: string }).sample_id
+    if (asmSampleId) {
+      handoffSampleId.value = asmSampleId
+    }
     if (
       !form.task_name ||
       form.task_name === 'PhageDiscovery_Unified' ||
@@ -271,6 +282,61 @@ export function usePhageDiscoverySetup(
     }
     emit('inspect', { fasta_path: candidatePath })
   }
+
+  function applyWorkflowArtifact(artifact: ArtifactRef): void {
+    const sid = artifact.sampleId || artifact.sampleIds?.[0] || ''
+    if (sid) {
+      handoffSampleId.value = sid
+    }
+
+    const rawName =
+      (typeof artifact.metadata?.taskName === 'string' && artifact.metadata.taskName) ||
+      artifact.label ||
+      ''
+    const cleanStem = rawName ? rawName.replace(/\.(fasta|fa|fna|fsa|gbk|gb|gz)+$/i, '') : ''
+    if (cleanStem) {
+      form.task_name = cleanStem.endsWith('_PhageScan') ? cleanStem : `${cleanStem}_PhageScan`
+    }
+
+    const resolvedPath = artifact.fastaPath || artifact.filePath || ''
+    if (resolvedPath.trim()) {
+      inputMode.value = 'upload'
+      form.fasta_path = resolvedPath.trim()
+      form.fasta_content = ''
+      emit('inspect', { fasta_path: form.fasta_path })
+      return
+    }
+
+    if (artifact.sequenceText && artifact.sequenceText.trim()) {
+      inputMode.value = 'paste'
+      form.fasta_path = ''
+      form.fasta_content = artifact.sequenceText
+      emit('inspect', { fasta_content: form.fasta_content })
+    }
+  }
+
+  function consumeWorkflowPayload(): void {
+    const bus = getWorkflowBusSafe()
+    if (!bus) return
+    const artifact = bus.consume('phage_discovery')
+    if (artifact) {
+      applyWorkflowArtifact(artifact)
+    }
+  }
+
+  watch(
+    () => getWorkflowBusSafe()?.pendingByTarget.phage_discovery,
+    (pending) => {
+      if (pending) {
+        consumeWorkflowPayload()
+      }
+    },
+    { immediate: true }
+  )
+
+  onActivated(() => {
+    consumeWorkflowPayload()
+  })
 
   function onFileResolved(payload: { path: string; fileName: string; stem: string }): void {
     if (payload.stem) {
@@ -334,7 +400,11 @@ export function usePhageDiscoverySetup(
       showPathConfig.value = true
       return
     }
-    emit('submit', { ...form })
+    emit('submit', {
+      ...form,
+      ...(handoffSampleId.value ? { sample_id: handoffSampleId.value } : {}),
+    })
+    handoffSampleId.value = ''
   }
 
   onMounted(() => {

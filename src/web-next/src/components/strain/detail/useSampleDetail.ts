@@ -1,10 +1,20 @@
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from '../../../locales'
 import { useStrainStore } from '../../../stores/strain'
-import type { StrainRecord } from '../../../stores/strain'
+import type {
+  HostAssayRecord,
+  SampleAnalysisLink,
+  SampleBatchRecord,
+  StrainRecord,
+  StrainRecordDetail,
+} from '../../../stores/strain'
 import { useAppStore } from '../../../stores/app'
 import { useSequenceStore } from '../../../stores/sequence'
+import { useWorkflowBusStore, type WorkflowTargetModule } from '../../../stores/workflowBus'
 import { useConfirmDialog } from '../../../composables/useConfirmDialog'
+import { createLogger } from '../../../utils/logger'
+
+const logger = createLogger('SampleDetail')
 
 export interface SampleDetailProps {
   record: StrainRecord
@@ -14,6 +24,9 @@ export interface SampleDetailEmits {
   (e: 'close'): void
   (e: 'deleted'): void
 }
+
+export type DetailTabKey = 'overview' | 'assays' | 'batches' | 'links'
+export type SampleAnalysisTarget = 'annotation' | 'phage_discovery' | 'phage_structure' | 'phylo'
 
 export const SAMPLE_TYPE_OPTIONS = [
   { value: 'Bacteria', label: '细菌 (Bacteria)' },
@@ -36,8 +49,8 @@ const TYPE_SPECIFIC_KEYS: Record<string, string[]> = {
   Bacteria: ['concentration', 'cultureCondition', 'growthTemp', 'resistance', 'genotype'],
   Fungi: ['concentration', 'cultureCondition', 'growthTemp', 'resistance', 'genotype'],
   Archaea: ['concentration', 'cultureCondition', 'growthTemp', 'resistance', 'genotype'],
-  Virus: ['potency', 'titer', 'serotype', 'envelope', 'inactivationMethod'],
-  Phage: ['potency', 'hostStrain', 'morphology', 'latentPeriod', 'burstSize', 'lifestyle'],
+  Virus: ['titer', 'potency', 'serotype', 'envelope', 'inactivationMethod'],
+  Phage: ['titer', 'hostStrain', 'morphology', 'latentPeriod', 'burstSize', 'lifestyle', 'hostRange'],
   Plasmid: ['concentration', 'hostStrain', 'backbone', 'insertName', 'plasmidSize', 'promoter', 'isExpression', 'marker'],
   GenomicDNA: ['concentration', 'hostStrain', 'backbone', 'insertName', 'plasmidSize', 'promoter', 'isExpression', 'marker'],
   RNA: ['concentration', 'hostStrain', 'backbone', 'insertName', 'plasmidSize', 'promoter', 'isExpression', 'marker'],
@@ -78,10 +91,32 @@ const METADATA_UNITS: Record<string, string | Record<string, string>> = {
   doublingTime: 'h',
   plasmidSize: 'bp',
   potency: { Virus: 'PFU/mL', Phage: 'PFU/mL' },
-  titer: 'TCID50/mL',
+  titer: { Virus: 'TCID50/mL', Phage: 'PFU/mL' },
   latentPeriod: 'min',
   burstSize: 'PFU/cell',
   passageNumber: '代',
+}
+
+const LEGACY_MORPHOLOGY_MAP: Record<string, string> = {
+  myoviridae: 'Myovirus',
+  siphoviridae: 'Siphovirus',
+  podoviridae: 'Podovirus',
+}
+
+const ANALYSIS_MODULE_MAP: Record<string, WorkflowTargetModule> = {
+  annotation: 'annotation',
+  phage_discovery: 'phage_discovery',
+  phage_structure: 'phage_structure',
+  phylo: 'phylo',
+  blast: 'blast',
+  assembly: 'assembly',
+  pan_genomics: 'pan_genomics',
+  viewer: 'viewer',
+  studio_host_matrix: 'studio_host_matrix',
+}
+
+function defaultTiterUnitForType(sampleType: string): string {
+  return sampleType === 'Virus' ? 'TCID50/mL' : 'PFU/mL'
 }
 
 export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmits) {
@@ -89,12 +124,44 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
   const strain = useStrainStore()
   const sequenceStore = useSequenceStore()
   const appStore = useAppStore()
+  const workflowBus = useWorkflowBusStore()
   const confirmDialog = useConfirmDialog()
 
+  const activeTab = ref<DetailTabKey>('overview')
   const isEditing = ref(false)
   const openDropdown = ref<string | null>(null)
   const associatedSequences = ref<Awaited<ReturnType<typeof sequenceStore.loadSequencesBySample>>>([])
   const showAddGeneForm = ref(false)
+  const detailRecord = ref<StrainRecordDetail | null>(null)
+  const dispatchingTarget = ref<SampleAnalysisTarget | null>(null)
+
+  const hostAssays = ref<HostAssayRecord[]>([])
+  const assaysLoading = ref(false)
+  const newAssay = reactive({
+    host_name: '',
+    host_species: '',
+    assay_type: 'spot' as 'spot' | 'eop' | 'liquid',
+    lysis_score: 3,
+    eop: '',
+    plaque_diameter_mm: '',
+    halo_diameter_mm: '',
+    notes: '',
+  })
+
+  const sampleBatches = ref<SampleBatchRecord[]>([])
+  const batchesLoading = ref(false)
+  const newBatch = reactive({
+    batch_code: '',
+    passage_number: 0,
+    initial_titer: '',
+    current_titer: '',
+    titer_unit: defaultTiterUnitForType(props.record.sampleType),
+    storage_temp: '-80°C',
+    notes: '',
+  })
+
+  const analysisLinks = ref<SampleAnalysisLink[]>([])
+  const linksLoading = ref(false)
 
   const newGene = reactive({
     seqType: '16S',
@@ -130,11 +197,26 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     metadata: {},
   })
 
+  const effectiveRecord = computed<StrainRecord>(() => detailRecord.value || props.record)
+
+  const resolvedSequenceText = computed(() => {
+    return (
+      detailRecord.value?.sequence ||
+      props.record.sequence ||
+      associatedSequences.value[0]?.sequence ||
+      ''
+    )
+  })
+
   const expectedMetadataKeys = computed(() => {
     const baseKeys = ['storageDate', 'storageMedium', 'biosafetyLevel', 'passageNumber', 'containerType', 'description']
     const specificKeys = TYPE_SPECIFIC_KEYS[props.record.sampleType] || []
     const actualKeys = props.record.metadata ? Object.keys(props.record.metadata) : []
-    return [...new Set([...baseKeys, ...specificKeys, ...actualKeys])]
+    const merged = [...new Set([...baseKeys, ...specificKeys, ...actualKeys])]
+    if (props.record.sampleType === 'Phage') {
+      return merged.filter((k) => k !== 'titerUnit' && (k !== 'potency' || !props.record.metadata?.titer))
+    }
+    return merged.filter((k) => k !== 'titerUnit')
   })
 
   const hasMetadata = computed(() => expectedMetadataKeys.value.length > 0)
@@ -142,15 +224,29 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
   const positionPath = computed(() => {
     const fId = props.record.freezerId || ''
     const bId = props.record.boxId || ''
+    if (!fId && !bId) return '逻辑样本库（未分配物理冻存盒）'
     const compositeKey = `${fId}|${bId}`
     if (strain.locationMap[compositeKey]) return strain.locationMap[compositeKey]
     if (strain.locationMap[bId]) return strain.locationMap[bId]
     const freezer = strain.freezers.find((f) => f.id === fId)
-    return freezer ? `${freezer.name} / 未索引层 / ${bId}` : '未知位置'
+    return freezer ? `${freezer.name} / 未索引层 / ${bId}` : '逻辑样本库（未分配物理库位）'
   })
 
   function formatMetadataValue(key: string, val: unknown): string {
+    if (key === 'titer' && (val === undefined || val === null || val === '')) {
+      const legacyPotency = props.record.metadata?.potency
+      if (legacyPotency !== undefined && legacyPotency !== null && legacyPotency !== '') {
+        return formatMetadataValue(key, legacyPotency)
+      }
+    }
     if (val === undefined || val === null || val === '') return '-'
+    if (key === 'lifestyle' && String(val).trim() === 'Virulent') {
+      return 'Lytic'
+    }
+    if (key === 'morphology') {
+      const mapped = LEGACY_MORPHOLOGY_MAP[String(val).trim().toLowerCase()]
+      if (mapped) return mapped
+    }
     const unitDef = METADATA_UNITS[key]
     if (!unitDef) return String(val)
     const unit = typeof unitDef === 'string' ? unitDef : unitDef[props.record.sampleType] || ''
@@ -162,6 +258,25 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
   }
 
   function toggleEditMode(): void {
+    const nextMeta: Record<string, unknown> = { ...(props.record.metadata || {}) }
+    if (props.record.sampleType === 'Phage') {
+      const resolvedHost = String(nextMeta.hostStrain || props.record.host || '').trim()
+      if (resolvedHost) nextMeta.hostStrain = resolvedHost
+      if (!nextMeta.titer && nextMeta.potency) {
+        nextMeta.titer = nextMeta.potency
+      }
+      if (nextMeta.lifestyle === 'Virulent') {
+        nextMeta.lifestyle = 'Lytic'
+      }
+      if (typeof nextMeta.morphology === 'string') {
+        const mappedMorph = LEGACY_MORPHOLOGY_MAP[nextMeta.morphology.trim().toLowerCase()]
+        if (mappedMorph) nextMeta.morphology = mappedMorph
+      }
+      nextMeta.titerUnit = 'PFU/mL'
+    } else if (props.record.sampleType === 'Virus') {
+      nextMeta.titerUnit = nextMeta.titerUnit || 'TCID50/mL'
+    }
+
     Object.assign(editForm, {
       name: props.record.name,
       accession: props.record.accession || '',
@@ -169,12 +284,14 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
       strain: props.record.strain || '',
       sampleType: props.record.sampleType,
       sequenceType: props.record.sequenceType,
-      sequence: props.record.sequence || '',
+      sequence: detailRecord.value?.sequence || props.record.sequence || '',
       source: props.record.source || '',
-      host: props.record.host || '',
+      host: props.record.sampleType === 'Phage'
+        ? String(nextMeta.hostStrain || props.record.host || '')
+        : (props.record.host || ''),
       country: props.record.country || '',
       collectionDate: props.record.collectionDate || '',
-      metadata: { ...(props.record.metadata || {}) },
+      metadata: nextMeta,
     })
     isEditing.value = true
   }
@@ -184,7 +301,25 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
       appStore.showNotification('样本名称不能为空', 'error')
       return
     }
-    const updatedCount = strain.updateRecord(props.record.id, { ...editForm })
+    const nextMetadata: Record<string, unknown> = { ...editForm.metadata }
+    let nextHost = editForm.host
+    if (editForm.sampleType === 'Phage') {
+      const resolvedHost = String(nextMetadata.hostStrain || editForm.host || '').trim()
+      nextHost = resolvedHost
+      nextMetadata.hostStrain = resolvedHost
+      nextMetadata.titerUnit = 'PFU/mL'
+      if (nextMetadata.lifestyle === 'Virulent') {
+        nextMetadata.lifestyle = 'Lytic'
+      }
+    } else if (editForm.sampleType === 'Virus') {
+      nextMetadata.titerUnit = nextMetadata.titerUnit || 'TCID50/mL'
+    }
+
+    const updatedCount = strain.updateRecord(props.record.id, {
+      ...editForm,
+      host: nextHost,
+      metadata: nextMetadata,
+    })
     if (updatedCount > 1) {
       const sampleCode = props.record.sampleCode || props.record.accession
       appStore.showNotification(`已同步更新 ${updatedCount} 条编号为「${sampleCode}」的备份菌株`, 'success')
@@ -244,6 +379,20 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
       editForm.sequenceType = value as 'DNA' | 'RNA' | 'Protein'
     } else {
       editForm.sampleType = value as StrainRecord['sampleType']
+      if (value === 'Phage') {
+        const resolvedHost = String(editForm.metadata.hostStrain || editForm.host || '').trim()
+        editForm.host = resolvedHost
+        editForm.metadata = {
+          ...editForm.metadata,
+          hostStrain: resolvedHost,
+          titerUnit: 'PFU/mL',
+        }
+      } else if (value === 'Virus') {
+        editForm.metadata = {
+          ...editForm.metadata,
+          titerUnit: 'TCID50/mL',
+        }
+      }
     }
     openDropdown.value = null
   }
@@ -253,7 +402,261 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
   }
 
   async function loadAssociatedGenes(): Promise<void> {
-    associatedSequences.value = await sequenceStore.loadSequencesBySample(props.record.id)
+    try {
+      associatedSequences.value = await sequenceStore.loadSequencesBySample(props.record.id)
+    } catch (err) {
+      logger.warn('加载关联基因序列失败:', err)
+    }
+  }
+
+  async function loadRecordDetail(): Promise<StrainRecordDetail | null> {
+    try {
+      const detail = await strain.fetchRecordDetail(props.record.id)
+      if (detail) {
+        detailRecord.value = detail
+      }
+      return detail
+    } catch (err) {
+      logger.warn('加载样本完整详情失败:', err)
+      return null
+    }
+  }
+
+  async function loadAssays(): Promise<void> {
+    assaysLoading.value = true
+    try {
+      hostAssays.value = await strain.loadHostAssays({ phage_sample_id: props.record.id })
+    } catch (err) {
+      logger.warn('加载宿主裂解谱失败:', err)
+    } finally {
+      assaysLoading.value = false
+    }
+  }
+
+  async function handleSaveAssay(): Promise<void> {
+    const hostName = newAssay.host_name.trim()
+    if (!hostName) {
+      appStore.showNotification('请填写宿主菌株名称', 'warning')
+      return
+    }
+    const toNum = (v: string): number | null => {
+      if (!v.trim()) return null
+      const parsed = Number(v)
+      return Number.isFinite(parsed) ? parsed : null
+    }
+
+    const saved = await strain.saveHostAssay({
+      phage_sample_id: props.record.id,
+      host_name: hostName,
+      host_species: newAssay.host_species.trim() || null,
+      assay_type: newAssay.assay_type,
+      lysis_score: Number(newAssay.lysis_score) || 0,
+      eop: toNum(newAssay.eop),
+      plaque_diameter_mm: toNum(newAssay.plaque_diameter_mm),
+      halo_diameter_mm: toNum(newAssay.halo_diameter_mm),
+      notes: newAssay.notes.trim() || null,
+    })
+
+    if (saved) {
+      appStore.showNotification('宿主裂解谱记录已保存', 'success')
+      newAssay.host_name = ''
+      newAssay.host_species = ''
+      newAssay.eop = ''
+      newAssay.plaque_diameter_mm = ''
+      newAssay.halo_diameter_mm = ''
+      newAssay.notes = ''
+      await loadAssays()
+    } else {
+      appStore.showNotification('保存宿主裂解谱失败，请检查输入或后端状态', 'error')
+    }
+  }
+
+  async function handleDeleteAssay(assayId: string): Promise<void> {
+    const ok = await confirmDialog.confirm({
+      title: '删除宿主测定记录',
+      message: '确定要移除该条宿主裂解谱测定记录吗？',
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
+    const deleted = await strain.deleteHostAssay(assayId)
+    if (deleted) {
+      appStore.showNotification('宿主测定记录已删除', 'success')
+      await loadAssays()
+    } else {
+      appStore.showNotification('删除宿主测定记录失败', 'error')
+    }
+  }
+
+  async function loadBatches(): Promise<void> {
+    batchesLoading.value = true
+    try {
+      sampleBatches.value = await strain.loadSampleBatches(props.record.id)
+    } catch (err) {
+      logger.warn('加载传代批次失败:', err)
+    } finally {
+      batchesLoading.value = false
+    }
+  }
+
+  async function handleSaveBatch(): Promise<void> {
+    const batchCode = newBatch.batch_code.trim()
+    if (!batchCode) {
+      appStore.showNotification('请填写批次编号 (Batch Code)', 'warning')
+      return
+    }
+    const toNum = (v: string): number | null => {
+      if (!v.trim()) return null
+      const parsed = Number(v)
+      return Number.isFinite(parsed) ? parsed : null
+    }
+
+    const saved = await strain.saveSampleBatch({
+      sample_id: props.record.id,
+      batch_code: batchCode,
+      passage_number: Number(newBatch.passage_number) || 0,
+      initial_titer: toNum(newBatch.initial_titer),
+      current_titer: toNum(newBatch.current_titer),
+      titer_unit: newBatch.titer_unit.trim() || defaultTiterUnitForType(props.record.sampleType),
+      storage_temp: newBatch.storage_temp.trim() || null,
+      notes: newBatch.notes.trim() || null,
+    })
+
+    if (saved) {
+      appStore.showNotification('传代批次记录已保存', 'success')
+      newBatch.batch_code = ''
+      newBatch.initial_titer = ''
+      newBatch.current_titer = ''
+      newBatch.notes = ''
+      await loadBatches()
+    } else {
+      appStore.showNotification('保存传代批次失败，请检查输入或后端状态', 'error')
+    }
+  }
+
+  async function handleDeleteBatch(batchId: string): Promise<void> {
+    const ok = await confirmDialog.confirm({
+      title: '删除批次记录',
+      message: '确定要删除该条传代批次与效价记录吗？',
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
+    const deleted = await strain.deleteSampleBatch(batchId)
+    if (deleted) {
+      appStore.showNotification('批次记录已删除', 'success')
+      await loadBatches()
+    } else {
+      appStore.showNotification('删除批次记录失败', 'error')
+    }
+  }
+
+  async function loadLinks(): Promise<void> {
+    linksLoading.value = true
+    try {
+      analysisLinks.value = await strain.loadAnalysisLinks({ sample_id: props.record.id })
+    } catch (err) {
+      logger.warn('加载分析联动记录失败:', err)
+    } finally {
+      linksLoading.value = false
+    }
+  }
+
+  async function handleDeleteLink(linkId: string): Promise<void> {
+    const ok = await confirmDialog.confirm({
+      title: '解除分析关联',
+      message: '确定要移除该条生信分析任务关联吗？',
+      confirmText: '确认移除',
+      danger: true,
+    })
+    if (!ok) return
+    const deleted = await strain.deleteAnalysisLink(linkId)
+    if (deleted) {
+      appStore.showNotification('分析关联已移除', 'success')
+      await loadLinks()
+    } else {
+      appStore.showNotification('移除分析关联失败', 'error')
+    }
+  }
+
+  function formatFastaPayload(rawSeq: string): string {
+    const trimmed = rawSeq.trim()
+    if (!trimmed) return ''
+    if (trimmed.startsWith('>')) return trimmed
+    const header = props.record.accession || props.record.sampleCode || props.record.name || props.record.id
+    return `>${header} ${props.record.species || ''}`.trim() + `\n${trimmed}`
+  }
+
+  async function handleDispatchAnalysis(target: SampleAnalysisTarget): Promise<void> {
+    if (dispatchingTarget.value) return
+    dispatchingTarget.value = target
+    try {
+      let seq = resolvedSequenceText.value
+      if (!seq) {
+        const fetched = await loadRecordDetail()
+        seq = fetched?.sequence || fetched?.sequences?.[0]?.sequence || ''
+      }
+
+      const fastaText = formatFastaPayload(seq)
+      workflowBus.dispatchTo(target, {
+        kind: 'fasta',
+        label: props.record.name || props.record.accession || props.record.id,
+        sourceModule: 'strain',
+        sampleId: props.record.id,
+        sampleIds: [props.record.id],
+        sequenceText: fastaText || undefined,
+        metadata: {
+          accession: props.record.accession,
+          sampleCode: props.record.sampleCode,
+          species: props.record.species,
+          sampleType: props.record.sampleType,
+        },
+      })
+
+      appStore.showNotification(
+        fastaText ? `已携带样本序列发送至分析模块` : `已携带样本编号发送至分析模块（暂无序列文本）`,
+        'success'
+      )
+      emit('close')
+    } catch (err) {
+      logger.error('发起分析流转失败:', err)
+      appStore.showNotification('发起分析失败，请重试', 'error')
+    } finally {
+      dispatchingTarget.value = null
+    }
+  }
+
+  function openAnalysisLinkResult(link: SampleAnalysisLink): void {
+    const target: WorkflowTargetModule = ANALYSIS_MODULE_MAP[link.module] || 'annotation'
+    workflowBus.dispatchTo(target, {
+      kind: 'fasta',
+      label: link.task_name || props.record.name || link.task_id,
+      sourceModule: 'strain',
+      sourceTaskId: link.task_id,
+      sampleId: props.record.id,
+      sampleIds: [props.record.id],
+      filePath: link.result_path || undefined,
+      sequenceText: formatFastaPayload(resolvedSequenceText.value) || undefined,
+      metadata: {
+        linkId: link.id,
+        module: link.module,
+        status: link.status,
+        summary: link.summary,
+      },
+    })
+    emit('close')
+  }
+
+  function formatLinkSummary(link: SampleAnalysisLink): string {
+    if (!link.summary && !link.summary_json) return '-'
+    if (typeof link.summary === 'string') return link.summary
+    if (link.summary && typeof link.summary === 'object') {
+      return Object.entries(link.summary)
+        .slice(0, 4)
+        .map(([k, v]) => `${k}: ${String(v)}`)
+        .join(' | ')
+    }
+    return link.summary_json || '-'
   }
 
   async function handleAddGene(): Promise<void> {
@@ -272,7 +675,7 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
       showAddGeneForm.value = false
       newGene.title = ''
       newGene.sequence = ''
-      loadAssociatedGenes()
+      await loadAssociatedGenes()
     }
   }
 
@@ -285,7 +688,7 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     })
     if (ok) {
       const success = await sequenceStore.deleteSequence(id)
-      if (success) loadAssociatedGenes()
+      if (success) await loadAssociatedGenes()
     }
   }
 
@@ -294,9 +697,29 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     appStore.showNotification('序列已复制到剪贴板', 'success')
   }
 
+  async function loadAllDetailAssets(): Promise<void> {
+    await Promise.all([
+      loadAssociatedGenes(),
+      loadRecordDetail(),
+      loadAssays(),
+      loadBatches(),
+      loadLinks(),
+    ])
+  }
+
+  watch(
+    () => props.record.id,
+    () => {
+      activeTab.value = 'overview'
+      detailRecord.value = null
+      newBatch.titer_unit = defaultTiterUnitForType(props.record.sampleType)
+      void loadAllDetailAssets()
+    }
+  )
+
   onMounted(() => {
     document.addEventListener('click', handleClickOutside)
-    loadAssociatedGenes()
+    void loadAllDetailAssets()
   })
 
   onUnmounted(() => {
@@ -304,9 +727,22 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
   })
 
   return {
+    activeTab,
     isEditing,
     openDropdown,
     associatedSequences,
+    detailRecord,
+    effectiveRecord,
+    resolvedSequenceText,
+    dispatchingTarget,
+    hostAssays,
+    assaysLoading,
+    newAssay,
+    sampleBatches,
+    batchesLoading,
+    newBatch,
+    analysisLinks,
+    linksLoading,
     showAddGeneForm,
     newGene,
     editForm,
@@ -328,5 +764,16 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     handleAddGene,
     handleDeleteGene,
     copySeq,
+    loadAssays,
+    handleSaveAssay,
+    handleDeleteAssay,
+    loadBatches,
+    handleSaveBatch,
+    handleDeleteBatch,
+    loadLinks,
+    handleDeleteLink,
+    handleDispatchAnalysis,
+    openAnalysisLinkResult,
+    formatLinkSummary,
   }
 }

@@ -7,10 +7,13 @@
  * Q3: Genome Architecture (差异发生在基因组什么空间位置与构型？)
  * Q4: Biological Interpretation (对宿主识别、裂解与安全性意味着什么？)
  */
-import { ref, onMounted, computed } from 'vue'
+import { computed, onActivated, onMounted, ref, watch } from 'vue'
 import { getBridge } from '../../../../bridge'
 import { downloadFileFromUrl } from '../../../../utils/fileDownloader'
 import BatchSampleSelector, { type BatchSampleItem } from '../../../../components/common/BatchSampleSelector.vue'
+import SendToMenu from '../../../../components/common/SendToMenu.vue'
+import { useAppStore } from '../../../../stores/app'
+import { useWorkflowBusStore, type ArtifactInput } from '../../../../stores/workflowBus'
 
 import WorkspacePopulationLandscape from './components/WorkspacePopulationLandscape.vue'
 import WorkspaceCocktailDeRedundancy from './components/WorkspaceCocktailDeRedundancy.vue'
@@ -25,12 +28,16 @@ import type {
 import { resolveSafetyStatus } from './utils/lifestyleDisplay'
 import { createLogger } from '../../../../utils/logger'
 const logger = createLogger('PanGenomicsModule')
+const appStore = useAppStore()
+const workflowBus = useWorkflowBusStore()
 
 const availableSamples = ref<BatchSampleItem[]>([])
 const selectedSamples = ref<BatchSampleItem[]>([])
 const isLoadingSamples = ref(false)
 const isRunning = ref(false)
 const errorMessage = ref<string | null>(null)
+const isSamplePanelCollapsed = ref(false)
+const pendingBusSampleIds = ref<string[]>([])
 
 const identityThreshold = ref<number>(0.5)
 const activeWorkspace = ref<string>('population')
@@ -125,8 +132,10 @@ async function loadAvailableSamples() {
         sample_type: item.sample_type || 'PHAGE'
       }))
 
-      // 默认选中前 5 个（若存在）
-      if (selectedSamples.value.length === 0 && availableSamples.value.length >= 2) {
+      // 若存在工作流总线待预选样本，优先匹配；否则默认选中前 5 个（若存在）
+      if (pendingBusSampleIds.value.length > 0) {
+        applyPendingBusSelection()
+      } else if (selectedSamples.value.length === 0 && availableSamples.value.length >= 2) {
         selectedSamples.value = availableSamples.value.slice(0, 5)
       }
     }
@@ -268,8 +277,91 @@ async function handleExportCsv() {
   await downloadFileFromUrl(downloadUrl, `pan_genomics_matrix_${taskId}.csv`)
 }
 
+function applyPendingBusSelection(): void {
+  if (!pendingBusSampleIds.value.length || !availableSamples.value.length) return
+  const idSet = new Set(pendingBusSampleIds.value)
+  const matched = availableSamples.value.filter(
+    (s) => idSet.has(s.sample_id) || (s.task_id ? idSet.has(s.task_id) : false) || idSet.has(s.sample_name)
+  )
+  if (matched.length > 0) {
+    selectedSamples.value = matched
+    pendingBusSampleIds.value = []
+  }
+}
+
+function consumeWorkflowPayload(): void {
+  const artifact = workflowBus.consume('pan_genomics')
+  if (!artifact) return
+
+  isSamplePanelCollapsed.value = false
+  if (artifact.sampleIds && artifact.sampleIds.length > 0) {
+    pendingBusSampleIds.value = [...artifact.sampleIds]
+    applyPendingBusSelection()
+    appStore.showNotification(`已接收上游工作流样本集 (${artifact.sampleIds.length} 株)`, 'info')
+  }
+
+  const incomingPath = artifact.gbkPath || artifact.filePath || artifact.fastaPath
+  if (incomingPath) {
+    const fname = incomingPath.split(/[\\/]/).pop() || 'Upstream_Sample.gbk'
+    const ext = fname.split('.').pop()?.toLowerCase() || 'gbk'
+    const exists = availableSamples.value.some((s) => s.file_path === incomingPath)
+    if (!exists) {
+      const newSample: BatchSampleItem = {
+        sample_id: `WF_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        sample_name: artifact.label || fname.replace(/\.[^/.]+$/, ''),
+        source_type: 'external_file',
+        file_path: incomingPath,
+        file_type: ext,
+        sample_type: 'EXTERNAL',
+      }
+      availableSamples.value.unshift(newSample)
+      selectedSamples.value = [...selectedSamples.value, newSample]
+    }
+    appStore.showNotification(`已接收上游文件: ${fname}`, 'info')
+  }
+}
+
+const sendToArtifact = computed<ArtifactInput>(() => {
+  const res = analysisResult.value
+  const ids = Object.keys(res?.sample_names || {})
+  return {
+    kind: 'sample_ids',
+    label: `泛基因组样本集 (${ids.length} 株)`,
+    sourceModule: 'pan_genomics',
+    sourceTaskId: res?.task_id,
+    sampleIds: ids,
+    metadata: {
+      selectedPair: selectedPair.value,
+      sampleNames: res?.sample_names,
+    },
+  }
+})
+
+watch(
+  () => Boolean(analysisResult.value),
+  (hasRes) => {
+    if (hasRes) {
+      isSamplePanelCollapsed.value = true
+    }
+  }
+)
+
+watch(
+  () => workflowBus.pendingByTarget.pan_genomics,
+  (pending) => {
+    if (pending) {
+      consumeWorkflowPayload()
+    }
+  }
+)
+
 onMounted(() => {
-  loadAvailableSamples()
+  consumeWorkflowPayload()
+  void loadAvailableSamples()
+})
+
+onActivated(() => {
+  consumeWorkflowPayload()
 })
 </script>
 
@@ -281,22 +373,38 @@ onMounted(() => {
         <div class="panel-title-area">
           <div class="main-title">比较基因组学分析工作区 (Comparative Genomics Workspace)</div>
           <div class="main-subtitle">
-            比较基因组学多维度分析流程：群体系统发育分群 → 泛基因组构成分析 → 功能模块与受体分化 → 空间共线性构型 → 生物学特性与综合评估。
+            比较基因组学多维度分析流程：群体系统发育分群 → 基因组去冗余优选 → 空间共线性构型 → 生物学特性与综合评估。
           </div>
+        </div>
+        <div class="panel-collapse-actions">
+          <span v-if="isSamplePanelCollapsed" class="collapsed-summary-chip">
+            已选 {{ selectedSamples.length }} 株 · 阈值 {{ Math.round(identityThreshold * 100) }}%
+          </span>
+          <button
+            type="button"
+            class="btn-toggle-sample-panel"
+            data-testid="pan-toggle-samples-btn"
+            :aria-expanded="!isSamplePanelCollapsed"
+            @click="isSamplePanelCollapsed = !isSamplePanelCollapsed"
+          >
+            {{ isSamplePanelCollapsed ? '展开样本配置' : '收起样本配置' }}
+          </button>
         </div>
       </div>
 
       <!-- 高通量样本选择工作台 -->
-      <BatchSampleSelector
-        v-model="selectedSamples"
-        :available-samples="availableSamples"
-        v-model:identity-threshold="identityThreshold"
-        :is-running="isRunning"
-        run-button-text="开始比较基因组学分析"
-        :min-selection="2"
-        @import="handleImportExternal"
-        @run="handleRunPanGenomics"
-      />
+      <div v-show="!isSamplePanelCollapsed" data-testid="pan-sample-selector-wrap">
+        <BatchSampleSelector
+          v-model="selectedSamples"
+          :available-samples="availableSamples"
+          v-model:identity-threshold="identityThreshold"
+          :is-running="isRunning"
+          run-button-text="开始比较基因组学分析"
+          :min-selection="2"
+          @import="handleImportExternal"
+          @run="handleRunPanGenomics"
+        />
+      </div>
 
       <!-- 报错提示 -->
       <div class="error-banner" v-if="errorMessage">
@@ -310,7 +418,7 @@ onMounted(() => {
       <div class="context-left">
         <span class="context-tag tag-gray">未选定对比配对</span>
         <span class="context-tip-main">
-          未选定对比样本。在下方视图（Q1 树/热图、Q3 分化网络、Q5 评估看板）中点击任意样本，即可在各工作区联动对比。
+          未选定对比样本。在下方视图（Q1 群体演化、Q2 去冗余、Q3 空间共线性、Q4 生物学评估）中点击任意样本，即可在各工作区联动对比。
         </span>
       </div>
       <div class="context-right">
@@ -375,14 +483,21 @@ onMounted(() => {
           </button>
         </div>
 
-        <button type="button" class="btn-export-csv" @click="handleExportCsv">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-            <polyline points="7 10 12 15 17 10" />
-            <line x1="12" y1="15" x2="12" y2="3" />
-          </svg>
-          导出同源基因矩阵 CSV
-        </button>
+        <div class="nav-right-actions">
+          <SendToMenu
+            :artifact="sendToArtifact"
+            :targets="['phylo', 'studio_synteny', 'studio_gene_network']"
+            compact
+          />
+          <button type="button" class="btn-export-csv" @click="handleExportCsv">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            导出同源基因矩阵 CSV
+          </button>
+        </div>
       </div>
 
       <!-- Workspace 视图视口 -->
@@ -485,7 +600,49 @@ onMounted(() => {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  margin-bottom: 14px;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.panel-collapse-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.collapsed-summary-chip {
+  font-size: 11px;
+  font-weight: 600;
+  color: #334155;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  padding: 3px 9px;
+  border-radius: 999px;
+}
+
+.btn-toggle-sample-panel {
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  color: #1e293b;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.btn-toggle-sample-panel:hover {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.nav-right-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .main-title {

@@ -128,3 +128,92 @@ export interface ImportTask {
   recordCount: number
   startTime: string
 }
+
+/** 噬菌体宿主谱测定记录 (phage_host_assays) */
+export interface HostAssayRecord {
+  id: string
+  phage_sample_id: string
+  host_strain_id?: string | null
+  host_name: string
+  host_species?: string | null
+  assay_type: 'spot' | 'eop' | 'liquid' | string
+  lysis_score: number
+  eop?: number | null
+  spot_grade?: string | null
+  plaque_diameter_mm?: number | null
+  halo_diameter_mm?: number | null
+  moi?: number | null
+  assay_date?: string | null
+  operator?: string | null
+  notes?: string | null
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+/** 聚合宿主谱热图矩阵响应 */
+export interface HostAssayMatrixData {
+  row_labels: string[]
+  col_labels: string[]
+  values: number[][]
+  col_groups: string[]
+  matrix_csv: string
+  assay_count: number
+}
+
+/** 样本与分析任务联动记录 (sample_analysis_links) */
+export interface SampleAnalysisLink {
+  id: string
+  sample_id: string
+  module: string
+  task_id: string
+  task_name?: string | null
+  status: string
+  summary_json?: string | null
+  summary?: Record<string, unknown> | unknown[] | string | null
+  result_path?: string | null
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+/** 样本传代与效价批次记录 (sample_batches) */
+export interface SampleBatchRecord {
+  id: string
+  sample_id: string
+  batch_code: string
+  passage_number: number
+  initial_titer?: number | null
+  current_titer?: number | null
+  titer_unit: string
+  volume_ul?: number | null
+  storage_temp?: string | null
+  measured_at?: string | null
+  expires_at?: string | null
+  notes?: string | null
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+/** 样本详情关联序列条目 */
+export interface StrainLinkedSequence {
+  id: string
+  sampleId?: string
+  sampleCode?: string
+  seqType?: string
+  title?: string
+  sequence?: string
+  seqLen?: number
+  gcContent?: number | null
+  metadata?: Record<string, unknown>
+  addedAt?: string
+}
+
+/** 单条样本完整详情响应 */
+export interface StrainRecordDetail extends StrainRecord {
+  sequences?: StrainLinkedSequence[]
+  sequence_count?: number
+  assay_count?: number
+  batch_count?: number
+  link_count?: number
+  success?: boolean
+  error?: string
+}

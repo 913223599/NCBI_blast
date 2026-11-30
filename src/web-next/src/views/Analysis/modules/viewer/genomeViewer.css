@@ -216,12 +216,67 @@
 /* 左侧侧边栏 */
 .features-sidebar {
   width: 340px;
+  min-width: 340px;
   background: #ffffff;
   border-right: 1px solid #e2e8f0;
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
   z-index: 10;
+  transition: width 0.2s ease, min-width 0.2s ease;
+  overflow: hidden;
+}
+
+.features-sidebar.is-collapsed {
+  width: 0;
+  min-width: 0;
+  border-right: none;
+}
+
+.sidebar-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sidebar-collapse-btn {
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #475569;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 2px 7px;
+  cursor: pointer;
+  line-height: 1.2;
+}
+
+.sidebar-collapse-btn:hover {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.sidebar-expand-float {
+  position: absolute;
+  left: 14px;
+  top: 14px;
+  z-index: 25;
+  border: 1px solid #cbd5e1;
+  background: rgba(255, 255, 255, 0.96);
+  color: #1e293b;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 10px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+  cursor: pointer;
+}
+
+.sidebar-expand-float:hover {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
 }
 
 .sidebar-header {
@@ -450,6 +505,7 @@
 /* 画布区域 */
 .canvas-area {
   flex: 1;
+  min-width: 0;
   background: #ffffff;
   position: relative;
   overflow: hidden;

@@ -6,10 +6,10 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAppStore } from '../../stores/app'
-import { useBlastStore } from '../../stores/blast'
+import { useTaskCenterStore } from '../../stores/taskCenter'
 import { apiGet } from '../../bridge/electron-bridge'
 import { useI18n } from '../../locales'
-import CommandPaletteDialog from '../common/CommandPaletteDialog.vue'
+import CommandPaletteDialog, { type PaletteAction } from '../common/CommandPaletteDialog.vue'
 import CitationsDialog from '../common/CitationsDialog.vue'
 
 interface SystemMetricsPayload {
@@ -33,10 +33,10 @@ interface SystemMetricsPayload {
   }
 }
 
-const router = useRouter()
-const route = useRoute()
+const router = useRouter() as ReturnType<typeof useRouter> | undefined
+const route = useRoute() as ReturnType<typeof useRoute> | undefined
 const appStore = useAppStore()
-const blastStore = useBlastStore()
+const taskCenter = useTaskCenterStore()
 const { t } = useI18n()
 
 const METRICS_POLL_INTERVAL_MS = 5000
@@ -48,9 +48,37 @@ const showCitationsDialog = ref(false)
 let metricsTimer: ReturnType<typeof setInterval> | null = null
 let isFetchingMetrics = false
 
-const runningBlastCount = computed(() =>
-  blastStore.tasks.filter((t) => t.status === 'running' || t.status === 'queued').length
-)
+const currentPath = computed(() => route?.path ?? '/')
+
+const stageLabel = computed(() => {
+  const meta = route?.meta
+  if (typeof meta?.stageKey === 'string' && meta.stageKey) {
+    return t(meta.stageKey)
+  }
+  if (typeof meta?.stage === 'string' && meta.stage) {
+    return meta.stage
+  }
+  return ''
+})
+
+const displayPageTitle = computed(() => {
+  const meta = route?.meta
+  if (typeof meta?.titleKey === 'string' && meta.titleKey) {
+    return t(meta.titleKey)
+  }
+  if (typeof meta?.title === 'string' && meta.title) {
+    return meta.title
+  }
+  return appStore.pageTitle || t('nav.dashboard')
+})
+
+function safePush(targetPath: string): void {
+  if (router && typeof router.push === 'function') {
+    void Promise.resolve(router.push(targetPath)).catch(() => {
+      // 路由跳转异常或无路由上下文时忽略
+    })
+  }
+}
 
 const hasMetrics = computed(
   () =>
@@ -185,11 +213,11 @@ function toggleLocale(): void {
 }
 
 function handlePaletteNavigate(path: string, title: string): void {
-  void router.push(path)
+  safePush(path)
   appStore.setPageTitle(title)
 }
 
-function handlePaletteAction(action: 'citations' | 'toggle-locale' | 'probe-health'): void {
+function handlePaletteAction(action: PaletteAction): void {
   if (action === 'citations') {
     showCitationsDialog.value = true
   } else if (action === 'toggle-locale') {
@@ -197,6 +225,8 @@ function handlePaletteAction(action: 'citations' | 'toggle-locale' | 'probe-heal
   } else if (action === 'probe-health') {
     void probeBackendHealth()
     void fetchSystemMetrics(true)
+  } else if (action === 'open-task-center') {
+    taskCenter.openDrawer()
   }
 }
 
@@ -236,16 +266,20 @@ onUnmounted(() => {
   <header class="app-header">
     <div class="header-left">
       <button
-        v-if="route.path !== '/'"
+        v-if="currentPath !== '/'"
         type="button"
         class="crumb-home"
         :aria-label="t('header.aria_home')"
-        @click="router.push('/')"
+        @click="safePush('/')"
       >
         {{ t('header.home') }}
       </button>
-      <span v-if="route.path !== '/'" class="crumb-sep" aria-hidden="true">/</span>
-      <span class="page-title">{{ appStore.pageTitle }}</span>
+      <span v-if="currentPath !== '/'" class="crumb-sep" aria-hidden="true">/</span>
+      <template v-if="currentPath !== '/' && stageLabel">
+        <span class="crumb-stage">{{ stageLabel }}</span>
+        <span class="crumb-sep" aria-hidden="true">/</span>
+      </template>
+      <span class="page-title">{{ displayPageTitle }}</span>
     </div>
 
     <div class="header-actions" :aria-label="t('header.aria_actions')">
@@ -277,14 +311,32 @@ onUnmounted(() => {
       </button>
 
       <button
-        v-if="runningBlastCount > 0"
         type="button"
-        class="header-pill pill-running"
-        :title="t('header.running_tasks_title')"
-        @click="router.push('/blast')"
+        class="header-pill task-center-btn"
+        :class="{ 'pill-running': taskCenter.activeCount > 0 }"
+        :title="t('header.task_center_title')"
+        :aria-label="t('header.task_center_aria')"
+        :aria-expanded="taskCenter.drawerOpen"
+        @click="taskCenter.toggleDrawer()"
       >
-        <span class="dot-pulse" aria-hidden="true"></span>
-        <span>{{ t('header.running_tasks_count', { count: runningBlastCount }) }}</span>
+        <span v-if="taskCenter.activeCount > 0" class="dot-pulse" aria-hidden="true"></span>
+        <svg
+          v-else
+          width="13"
+          height="13"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          aria-hidden="true"
+        >
+          <path d="M9 11l3 3L22 4" />
+          <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+        </svg>
+        <span>{{ t('header.task_center_label') }}</span>
+        <span v-if="taskCenter.activeCount > 0" class="task-count-badge">
+          {{ taskCenter.activeCount }}
+        </span>
       </button>
 
       <button
@@ -313,7 +365,7 @@ onUnmounted(() => {
         class="header-icon-btn"
         :title="t('header.help_title')"
         :aria-label="t('header.help_aria')"
-        @click="router.push('/help')"
+        @click="safePush('/help')"
       >
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
           <circle cx="12" cy="12" r="10" />
@@ -327,7 +379,7 @@ onUnmounted(() => {
         class="header-icon-btn"
         :title="t('header.settings_title')"
         :aria-label="t('header.settings_aria')"
-        @click="router.push('/settings')"
+        @click="safePush('/settings')"
       >
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
           <circle cx="12" cy="12" r="3" />
@@ -382,6 +434,13 @@ onUnmounted(() => {
 .crumb-sep {
   color: var(--text-muted);
   font-size: 0.85rem;
+}
+
+.crumb-stage {
+  font-size: 0.85rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .page-title {
@@ -469,6 +528,21 @@ onUnmounted(() => {
   background: #eff6ff;
   color: #1d4ed8;
   border-color: #bfdbfe;
+}
+
+.task-count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 0.7rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .status-dot,

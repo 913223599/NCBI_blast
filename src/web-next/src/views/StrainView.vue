@@ -41,6 +41,15 @@
           <button
             type="button"
             class="toolbar-btn action-btn"
+            data-testid="quick-entry-btn"
+            @click="showQuickEntry = true"
+          >
+            + 快速入库
+          </button>
+
+          <button
+            type="button"
+            class="toolbar-btn action-btn"
             @click="showBatchImport = true"
           >
             {{ t('strain.toolbar.batch_import') }}
@@ -89,6 +98,14 @@
       @imported="handleBatchImported()"
     />
 
+    <!-- 逻辑快速入库对话框（无物理库位，按需懒挂载） -->
+    <SampleEntryDialog
+      v-if="showQuickEntry"
+      :logical-mode="true"
+      @close="showQuickEntry = false"
+      @saved="handleQuickEntrySaved"
+    />
+
     <!-- 样本详情对话框 -->
     <SampleDetailDialog
       v-if="showSampleDetail && selectedSample"
@@ -130,6 +147,7 @@ import StrainListContainer from '../components/strain/list/StrainListContainer.v
 import AddFreezerDialog from '../components/strain/AddFreezerDialog.vue'
 import BatchImportDialog from '../components/strain/BatchImportDialog.vue'
 import SampleDetailDialog from '../components/strain/SampleDetailDialog.vue'
+import SampleEntryDialog from '../components/strain/SampleEntryDialog.vue'
 import KeyboardShortcutsHelp from '../components/strain/KeyboardShortcutsHelp.vue'
 import CodeLookupManager from '../components/strain/CodeLookupManager.vue'
 import { useStrainStore } from '../stores/strain'
@@ -139,6 +157,7 @@ const strain = useStrainStore()
 const { t } = useI18n()
 const showAddDialog = ref(false)
 const showBatchImport = ref(false)
+const showQuickEntry = ref(false)
 const showShortcutsHelp = ref(false)
 const showCodeManager = ref(false)
 const currentView = ref<'freezer' | 'stats' | 'list'>('freezer')
@@ -194,6 +213,13 @@ function handleBatchImported() {
   }
 }
 
+function handleQuickEntrySaved() {
+  showQuickEntry.value = false
+  if (currentView.value === 'freezer') {
+    strain.refreshFreezerOccupancy(false)
+  }
+}
+
 // 快捷键支持
 function handleKeyboard(e: KeyboardEvent) {
   // 忽略输入框中的按键
@@ -225,6 +251,7 @@ function handleKeyboard(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     showAddDialog.value = false
     showBatchImport.value = false
+    showQuickEntry.value = false
     showSampleDetail.value = false
     showShortcutsHelp.value = false
   }

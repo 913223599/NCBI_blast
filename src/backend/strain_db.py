@@ -1,40 +1,74 @@
+# -*- coding: utf-8 -*-
+import csv
+import io
 import json
 import logging
 import sqlite3
+import threading
+import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
 logger = logging.getLogger(__name__)
 
 
+def _pick(data: Dict[str, Any], *keys: str, default: Any = None) -> Any:
+    """按优先级从字典中提取首个非 None 值。"""
+    for key in keys:
+        if key in data and data[key] is not None:
+            return data[key]
+    return default
+
+
+def _to_float_or_none(value: Any) -> Optional[float]:
+    if value is None or value == "":
+        return None
+    return float(value)
+
+
+def _to_int_or_default(value: Any, default: int = 0) -> int:
+    if value is None or value == "":
+        return default
+    return int(value)
+
+
 class StrainDBManager:
-    def __init__(self, db_path="database/strain.db"):
+    def __init__(self, db_path: str | Path = "database/strain.db") -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.logger = logging.getLogger(__name__)
-        # 性能优化:使用连接池避免频繁打开关闭数据库
-        self._conn_cache = None
+        # 按线程隔离缓存数据库连接，避免 FastAPI 线程池跨线程复用 sqlite3.Connection 报错
+        self._local = threading.local()
+        self._conn_lock = threading.Lock()
+        self._tracked_conns: List[sqlite3.Connection] = []
         self._init_db()
 
-    def _get_connection(self):
-        """获取数据库连接(带缓存)"""
-        if self._conn_cache is None:
-            self._conn_cache = sqlite3.connect(self.db_path)
-            self._conn_cache.row_factory = sqlite3.Row
+    def _get_connection(self) -> sqlite3.Connection:
+        """获取当前线程的数据库连接(带缓存)。"""
+        conn: Optional[sqlite3.Connection] = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self.db_path)
+            conn.row_factory = sqlite3.Row
             # 开启高并发读写模式
-            self._conn_cache.execute('PRAGMA journal_mode=WAL')
-            self._conn_cache.execute('PRAGMA synchronous=NORMAL')
-        return self._conn_cache
-    
-    def _close_connection(self):
-        """关闭数据库连接"""
-        if self._conn_cache:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            self._local.conn = conn
+            with self._conn_lock:
+                self._tracked_conns.append(conn)
+        return conn
+
+    def _close_connection(self) -> None:
+        """关闭当前线程缓存连接及所有受管连接。"""
+        with self._conn_lock:
+            conns = list(self._tracked_conns)
+            self._tracked_conns.clear()
+        self._local.conn = None
+        for conn in conns:
             try:
-                self._conn_cache.close()
+                conn.close()
             except Exception as exc:
                 self.logger.debug("关闭 StrainDB 缓存连接失败: %s", exc)
-            finally:
-                self._conn_cache = None
 
     def _init_db(self):
         """初始化数据库表结构及版本迁移"""
@@ -121,7 +155,72 @@ class StrainDBManager:
                     updated_at TEXT
                 )
             ''')
-            
+
+            # 6. 噬菌体宿主谱测定表
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS phage_host_assays (
+                    id TEXT PRIMARY KEY,
+                    phage_sample_id TEXT NOT NULL,
+                    host_strain_id TEXT,
+                    host_name TEXT NOT NULL,
+                    host_species TEXT,
+                    assay_type TEXT NOT NULL DEFAULT 'spot',
+                    lysis_score INTEGER DEFAULT 0,
+                    eop REAL,
+                    spot_grade TEXT,
+                    plaque_diameter_mm REAL,
+                    halo_diameter_mm REAL,
+                    moi REAL,
+                    assay_date TEXT,
+                    operator TEXT,
+                    notes TEXT,
+                    created_at TEXT,
+                    updated_at TEXT
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_pha_phage ON phage_host_assays(phage_sample_id)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_pha_host ON phage_host_assays(host_name)')
+
+            # 7. 样本与分析任务联动表
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS sample_analysis_links (
+                    id TEXT PRIMARY KEY,
+                    sample_id TEXT NOT NULL,
+                    module TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    task_name TEXT,
+                    status TEXT DEFAULT 'completed',
+                    summary_json TEXT,
+                    result_path TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    UNIQUE(sample_id, module, task_id)
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_sal_sample ON sample_analysis_links(sample_id)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_sal_task ON sample_analysis_links(module, task_id)')
+
+            # 8. 样本传代与效价批次表
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS sample_batches (
+                    id TEXT PRIMARY KEY,
+                    sample_id TEXT NOT NULL,
+                    batch_code TEXT NOT NULL,
+                    passage_number INTEGER DEFAULT 0,
+                    initial_titer REAL,
+                    current_titer REAL,
+                    titer_unit TEXT DEFAULT 'PFU/mL',
+                    volume_ul REAL,
+                    storage_temp TEXT,
+                    measured_at TEXT,
+                    expires_at TEXT,
+                    notes TEXT,
+                    created_at TEXT,
+                    updated_at TEXT
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_sb_sample ON sample_batches(sample_id)')
+
             conn.commit()
             conn.close()
             self.logger.info(f"Strain database initialized at {self.db_path}")
@@ -153,13 +252,35 @@ class StrainDBManager:
             self.logger.error(f"Error saving freezer: {e}")
             return False
 
-    def delete_freezer(self, freezer_id):
-        """删除冰箱及其关联记录"""
+    def _cascade_delete_sample_children(self, cursor: sqlite3.Cursor, record_ids: List[str]) -> None:
+        """同步清理与样本记录关联的子表数据，防止孤儿记录。"""
+        if not record_ids:
+            return
+        pair_params = [(rid, rid) for rid in record_ids]
+        single_params = [(rid,) for rid in record_ids]
+        cursor.executemany(
+            "DELETE FROM phage_host_assays WHERE phage_sample_id = ? OR host_strain_id = ?",
+            pair_params,
+        )
+        cursor.executemany(
+            "DELETE FROM sample_analysis_links WHERE sample_id = ?",
+            single_params,
+        )
+        cursor.executemany(
+            "DELETE FROM sample_batches WHERE sample_id = ?",
+            single_params,
+        )
+
+    def delete_freezer(self, freezer_id: str) -> bool:
+        """删除冰箱及其关联记录和子表数据。"""
         try:
             conn = self._get_connection()
             cursor = conn.cursor()
-            cursor.execute('DELETE FROM records WHERE freezer_id = ?', (freezer_id,))
-            cursor.execute('DELETE FROM freezers WHERE id = ?', (freezer_id,))
+            cursor.execute("SELECT id FROM records WHERE freezer_id = ?", (freezer_id,))
+            record_ids = [row["id"] for row in cursor.fetchall()]
+            self._cascade_delete_sample_children(cursor, record_ids)
+            cursor.execute("DELETE FROM records WHERE freezer_id = ?", (freezer_id,))
+            cursor.execute("DELETE FROM freezers WHERE id = ?", (freezer_id,))
             conn.commit()
             return True
         except Exception as e:
@@ -176,37 +297,56 @@ class StrainDBManager:
             conn = self._get_connection()
             cursor = conn.cursor()
             now = datetime.now().isoformat()
-            
-            # 使用与 save_record 相同的字段映射逻辑
+
+            # 使用与 save_record 相同的字段映射逻辑，兼容 camelCase 与 snake_case
             fields_mapping = [
-                ('id', 'id'), ('name', 'name'), ('accession', 'accession'),
-                ('species', 'species'), ('strain', 'strain'), ('sample_type', 'sampleType'),
-                ('sequence_type', 'sequenceType'), ('source', 'source'), ('host', 'host'),
-                ('collection_date', 'collectionDate'), ('freezer_id', 'freezerId'),
-                ('shelf_id', 'shelfId'), ('cabinet_id', 'cabinetId'), ('drawer_id', 'drawerId'),
-                ('box_id', 'boxId'), ('position', 'position'), ('sample_code', 'sampleCode'),
-                ('code_source', 'codeSource'), ('code_category', 'codeCategory'),
-                ('code_genus', 'codeGenus'), ('code_species', 'codeSpecies'),
-                ('code_passage', 'codePassage'), ('code_serial', 'codeSerial'),
-                ('sequence', 'sequence'), ('country', 'country')
+                ("id", "id"),
+                ("name", "name"),
+                ("accession", "accession"),
+                ("species", "species"),
+                ("strain", "strain"),
+                ("sample_type", "sampleType"),
+                ("sequence_type", "sequenceType"),
+                ("source", "source"),
+                ("host", "host"),
+                ("collection_date", "collectionDate"),
+                ("freezer_id", "freezerId"),
+                ("shelf_id", "shelfId"),
+                ("cabinet_id", "cabinetId"),
+                ("drawer_id", "drawerId"),
+                ("box_id", "boxId"),
+                ("position", "position"),
+                ("sample_code", "sampleCode"),
+                ("code_source", "codeSource"),
+                ("code_category", "codeCategory"),
+                ("code_genus", "codeGenus"),
+                ("code_species", "codeSpecies"),
+                ("code_passage", "codePassage"),
+                ("code_serial", "codeSerial"),
+                ("sequence", "sequence"),
+                ("country", "country"),
             ]
-            col_names = [m[0] for m in fields_mapping] + ['metadata', 'added_at']
+            col_names = [m[0] for m in fields_mapping] + ["metadata", "added_at"]
             cols_str = ", ".join(col_names)
             placeholders = ", ".join(["?"] * len(col_names))
-            
+
             data_to_insert = []
             for record_data in records_list:
-                metadata = json.dumps(record_data.get('metadata', {}))
-                values = [record_data.get(m[1]) for m in fields_mapping]
+                raw_meta = record_data.get("metadata", {})
+                metadata = raw_meta if isinstance(raw_meta, str) else json.dumps(raw_meta or {}, ensure_ascii=False)
+                values = [_pick(record_data, m[1], m[0]) for m in fields_mapping]
                 values.append(metadata)
-                values.append(record_data.get('addedAt') or now)
+                values.append(_pick(record_data, "addedAt", "added_at", default=now))
                 data_to_insert.append(tuple(values))
 
-            cursor.executemany(f'''
+            cursor.executemany(
+                f"""
                 INSERT OR REPLACE INTO records ({cols_str})
                 VALUES ({placeholders})
-            ''', data_to_insert)
-            
+                """,
+                data_to_insert,
+            )
+
             conn.commit()
             return True
         except Exception as e:
@@ -218,16 +358,17 @@ class StrainDBManager:
         """删除单个样本记录"""
         return self.delete_records_batch([record_id])
 
-    def delete_records_batch(self, record_ids: List[str]):
-        """批量删除样本记录"""
+    def delete_records_batch(self, record_ids: List[str]) -> bool:
+        """批量删除样本记录并级联清理子表。"""
         if not record_ids:
             return True
         try:
             conn = self._get_connection()
             cursor = conn.cursor()
             # 规避 SQLite 默认变量绑定数量上限限制
+            self._cascade_delete_sample_children(cursor, record_ids)
             data_to_delete = [(rid,) for rid in record_ids]
-            cursor.executemany('DELETE FROM records WHERE id = ?', data_to_delete)
+            cursor.executemany("DELETE FROM records WHERE id = ?", data_to_delete)
             conn.commit()
             return True
         except Exception as e:
@@ -251,65 +392,113 @@ class StrainDBManager:
             self.logger.error(f"Error saving sys config {key}: {e}")
             return False
 
+    def _row_to_record_dict(self, row: sqlite3.Row, *, include_sequence: bool = False) -> Dict[str, Any]:
+        record: Dict[str, Any] = {
+            "id": row["id"],
+            "name": row["name"],
+            "accession": row["accession"],
+            "species": row["species"],
+            "strain": row["strain"],
+            "sampleType": row["sample_type"],
+            "sequenceType": row["sequence_type"],
+            "source": row["source"],
+            "host": row["host"],
+            "collectionDate": row["collection_date"],
+            "freezerId": row["freezer_id"],
+            "shelfId": row["shelf_id"],
+            "cabinetId": row["cabinet_id"],
+            "drawerId": row["drawer_id"],
+            "boxId": row["box_id"],
+            "position": row["position"],
+            "sampleCode": row["sample_code"],
+            "codeSource": row["code_source"],
+            "codeCategory": row["code_category"],
+            "codeGenus": row["code_genus"],
+            "codeSpecies": row["code_species"],
+            "codePassage": row["code_passage"],
+            "codeSerial": row["code_serial"],
+            "country": row["country"],
+            "metadata": json.loads(row["metadata"] or "{}"),
+            "addedAt": row["added_at"],
+        }
+        if include_sequence:
+            record["sequence"] = row["sequence"]
+        return record
+
+    def get_record_by_id(self, record_id: str) -> Optional[Dict[str, Any]]:
+        """按 ID 查询单条样本完整详情（含 sequence 字段）。"""
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM records WHERE id = ?", (record_id,))
+            row = cursor.fetchone()
+            if row is None:
+                return None
+            return self._row_to_record_dict(row, include_sequence=True)
+        except Exception as exc:
+            self.logger.error("Error getting record by id %s: %s", record_id, exc)
+            return None
+
+    def get_record_related_counts(self, record_id: str) -> Dict[str, int]:
+        """查询样本在宿主谱、分析联动与批次表中的关联计数。"""
+        counts = {"assay_count": 0, "batch_count": 0, "link_count": 0}
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT COUNT(*) AS cnt FROM phage_host_assays WHERE phage_sample_id = ? OR host_strain_id = ?",
+                (record_id, record_id),
+            )
+            counts["assay_count"] = int(cursor.fetchone()["cnt"])
+            cursor.execute(
+                "SELECT COUNT(*) AS cnt FROM sample_batches WHERE sample_id = ?",
+                (record_id,),
+            )
+            counts["batch_count"] = int(cursor.fetchone()["cnt"])
+            cursor.execute(
+                "SELECT COUNT(*) AS cnt FROM sample_analysis_links WHERE sample_id = ?",
+                (record_id,),
+            )
+            counts["link_count"] = int(cursor.fetchone()["cnt"])
+            return counts
+        except Exception as exc:
+            self.logger.error("Error counting related rows for %s: %s", record_id, exc)
+            return counts
+
     def load_all_data(self) -> Dict[str, Any]:
         """加载所有冰箱和记录数据"""
         try:
             conn = self._get_connection()
             cursor = conn.cursor()
-            
+
             # 加载冰箱
-            cursor.execute('SELECT * FROM freezers')
+            cursor.execute("SELECT * FROM freezers")
             freezers = []
             for row in cursor.fetchall():
-                freezers.append({
-                    'id': row['id'],
-                    'name': row['name'],
-                    'model': row['model'],
-                    'location': row['location'],
-                    'shelves': json.loads(row['structure'] or '[]'),
-                    'createdAt': row['created_at'],
-                    'updatedAt': row['updated_at']
-                })
-            
+                freezers.append(
+                    {
+                        "id": row["id"],
+                        "name": row["name"],
+                        "model": row["model"],
+                        "location": row["location"],
+                        "shelves": json.loads(row["structure"] or "[]"),
+                        "createdAt": row["created_at"],
+                        "updatedAt": row["updated_at"],
+                    }
+                )
+
             # 加载记录 (核心优化：列表不加载庞大的 sequence 字段，防止内存溢出)
-            cursor.execute('''
-                SELECT id, name, accession, species, strain, sample_type, sequence_type, 
-                       source, host, collection_date, freezer_id, shelf_id, cabinet_id, 
-                       drawer_id, box_id, position, sample_code, code_source, 
-                       code_category, code_genus, code_species, code_passage, 
-                       code_serial, country, metadata, added_at 
+            cursor.execute(
+                """
+                SELECT id, name, accession, species, strain, sample_type, sequence_type,
+                       source, host, collection_date, freezer_id, shelf_id, cabinet_id,
+                       drawer_id, box_id, position, sample_code, code_source,
+                       code_category, code_genus, code_species, code_passage,
+                       code_serial, country, metadata, added_at
                 FROM records
-            ''')
-            records = []
-            for row in cursor.fetchall():
-                records.append({
-                    'id': row['id'],
-                    'name': row['name'],
-                    'accession': row['accession'],
-                    'species': row['species'],
-                    'strain': row['strain'],
-                    'sampleType': row['sample_type'],
-                    'sequenceType': row['sequence_type'],
-                    'source': row['source'],
-                    'host': row['host'],
-                    'collectionDate': row['collection_date'],
-                    'freezerId': row['freezer_id'],
-                    'shelfId': row['shelf_id'],
-                    'cabinetId': row['cabinet_id'],
-                    'drawerId': row['drawer_id'],
-                    'boxId': row['box_id'],
-                    'position': row['position'],
-                    'sampleCode': row['sample_code'],
-                    'codeSource': row['code_source'],
-                    'codeCategory': row['code_category'],
-                    'codeGenus': row['code_genus'],
-                    'codeSpecies': row['code_species'],
-                    'codePassage': row['code_passage'],
-                    'codeSerial': row['code_serial'],
-                    'country': row['country'],
-                    'metadata': json.loads(row['metadata'] or '{}'),
-                    'addedAt': row['added_at']
-                })
+                """
+            )
+            records = [self._row_to_record_dict(row, include_sequence=False) for row in cursor.fetchall()]
             # 加载系统配置
             cursor.execute('SELECT * FROM sys_config WHERE key = "codeLookup"')
             row = cursor.fetchone()
@@ -576,26 +765,490 @@ class StrainDBManager:
             self.logger.error(f"Error deleting tree history: {e}")
             return False
 
-    def clear_all(self):
-        """清除所有数据"""
+    # ─── 宿主谱测定 (phage_host_assays) ─────────────────────────
+
+    @staticmethod
+    def _row_to_host_assay(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "phage_sample_id": row["phage_sample_id"],
+            "host_strain_id": row["host_strain_id"],
+            "host_name": row["host_name"],
+            "host_species": row["host_species"],
+            "assay_type": row["assay_type"],
+            "lysis_score": row["lysis_score"],
+            "eop": row["eop"],
+            "spot_grade": row["spot_grade"],
+            "plaque_diameter_mm": row["plaque_diameter_mm"],
+            "halo_diameter_mm": row["halo_diameter_mm"],
+            "moi": row["moi"],
+            "assay_date": row["assay_date"],
+            "operator": row["operator"],
+            "notes": row["notes"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_host_assays(
+        self,
+        phage_sample_id: Optional[str] = None,
+        host_name: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """查询宿主谱测定列表，支持按噬菌体样本 ID 与宿主名称过滤。"""
         try:
             conn = self._get_connection()
             cursor = conn.cursor()
-            cursor.execute('DELETE FROM records')
-            cursor.execute('DELETE FROM freezers')
+            clauses: List[str] = []
+            params: List[Any] = []
+            if phage_sample_id:
+                clauses.append("phage_sample_id = ?")
+                params.append(phage_sample_id)
+            if host_name:
+                clauses.append("host_name = ?")
+                params.append(host_name)
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            cursor.execute(
+                f"SELECT * FROM phage_host_assays {where_sql} ORDER BY updated_at DESC, created_at DESC",
+                tuple(params),
+            )
+            return [self._row_to_host_assay(row) for row in cursor.fetchall()]
+        except Exception as exc:
+            self.logger.error("Error listing host assays: %s", exc)
+            return []
+
+    def upsert_host_assay(self, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """新增或更新宿主谱测定记录，兼容 snake_case 与 camelCase 输入。"""
+        phage_sample_id = str(_pick(data, "phage_sample_id", "phageSampleId", default="") or "").strip()
+        host_name = str(_pick(data, "host_name", "hostName", default="") or "").strip()
+        if not phage_sample_id or not host_name:
+            self.logger.warning("upsert_host_assay 缺少必填字段 phage_sample_id 或 host_name")
+            return None
+
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            now = datetime.now().isoformat()
+            assay_id = str(_pick(data, "id", default="") or "").strip() or f"assay_{uuid.uuid4().hex[:12]}"
+
+            cursor.execute("SELECT created_at FROM phage_host_assays WHERE id = ?", (assay_id,))
+            existing = cursor.fetchone()
+            created_at = existing["created_at"] if existing else _pick(data, "created_at", "createdAt", default=now)
+            updated_at = now
+
+            params = (
+                assay_id,
+                phage_sample_id,
+                _pick(data, "host_strain_id", "hostStrainId"),
+                host_name,
+                _pick(data, "host_species", "hostSpecies"),
+                str(_pick(data, "assay_type", "assayType", default="spot") or "spot"),
+                _to_int_or_default(_pick(data, "lysis_score", "lysisScore"), 0),
+                _to_float_or_none(_pick(data, "eop")),
+                _pick(data, "spot_grade", "spotGrade"),
+                _to_float_or_none(_pick(data, "plaque_diameter_mm", "plaqueDiameterMm")),
+                _to_float_or_none(_pick(data, "halo_diameter_mm", "haloDiameterMm")),
+                _to_float_or_none(_pick(data, "moi")),
+                _pick(data, "assay_date", "assayDate"),
+                _pick(data, "operator"),
+                _pick(data, "notes"),
+                created_at,
+                updated_at,
+            )
+            cursor.execute(
+                """
+                INSERT OR REPLACE INTO phage_host_assays (
+                    id, phage_sample_id, host_strain_id, host_name, host_species,
+                    assay_type, lysis_score, eop, spot_grade, plaque_diameter_mm,
+                    halo_diameter_mm, moi, assay_date, operator, notes,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                params,
+            )
+            conn.commit()
+            cursor.execute("SELECT * FROM phage_host_assays WHERE id = ?", (assay_id,))
+            saved = cursor.fetchone()
+            return self._row_to_host_assay(saved) if saved else None
+        except Exception as exc:
+            self.logger.error("Error upserting host assay: %s", exc)
+            return None
+
+    def delete_host_assay(self, assay_id: str) -> bool:
+        """删除宿主谱测定记录。"""
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM phage_host_assays WHERE id = ?", (assay_id,))
+            conn.commit()
+            return cursor.rowcount > 0
+        except Exception as exc:
+            self.logger.error("Error deleting host assay %s: %s", assay_id, exc)
+            return False
+
+    def build_host_matrix(
+        self,
+        phage_ids: Optional[List[str]] = None,
+        metric: str = "lysis_score",
+    ) -> Dict[str, Any]:
+        """按噬菌体(行) x 宿主(列)聚合宿主谱矩阵及 HostMatrixTool 兼容 CSV。"""
+        if metric not in {"lysis_score", "eop"}:
+            raise ValueError(f"Unsupported metric: {metric}")
+
+        conn = self._get_connection()
+        cursor = conn.cursor()
+
+        rows: List[sqlite3.Row] = []
+        cleaned_ids = [pid.strip() for pid in (phage_ids or []) if pid and pid.strip()]
+        if cleaned_ids:
+            chunk_size = 500
+            for idx in range(0, len(cleaned_ids), chunk_size):
+                chunk = cleaned_ids[idx : idx + chunk_size]
+                placeholders = ", ".join(["?"] * len(chunk))
+                cursor.execute(
+                    f"""
+                    SELECT * FROM phage_host_assays
+                    WHERE phage_sample_id IN ({placeholders})
+                    ORDER BY updated_at ASC, created_at ASC, id ASC
+                    """,
+                    tuple(chunk),
+                )
+                rows.extend(cursor.fetchall())
+        else:
+            cursor.execute(
+                "SELECT * FROM phage_host_assays ORDER BY updated_at ASC, created_at ASC, id ASC"
+            )
+            rows = cursor.fetchall()
+
+        if not rows:
+            return {
+                "row_labels": [],
+                "col_labels": [],
+                "values": [],
+                "col_groups": [],
+                "matrix_csv": "",
+                "assay_count": 0,
+            }
+
+        # 解析噬菌体展示名
+        unique_pids = sorted({row["phage_sample_id"] for row in rows})
+        pid_to_raw_name: Dict[str, str] = {}
+        chunk_size = 500
+        for idx in range(0, len(unique_pids), chunk_size):
+            chunk = unique_pids[idx : idx + chunk_size]
+            placeholders = ", ".join(["?"] * len(chunk))
+            cursor.execute(
+                f"SELECT id, name, sample_code FROM records WHERE id IN ({placeholders})",
+                tuple(chunk),
+            )
+            for rec in cursor.fetchall():
+                pid_to_raw_name[rec["id"]] = rec["name"] or rec["sample_code"] or rec["id"]
+
+        name_counts: Dict[str, int] = {}
+        for pid in unique_pids:
+            base = pid_to_raw_name.get(pid, pid)
+            name_counts[base] = name_counts.get(base, 0) + 1
+
+        pid_to_label: Dict[str, str] = {}
+        for pid in unique_pids:
+            base = pid_to_raw_name.get(pid, pid)
+            pid_to_label[pid] = f"{base} ({pid[:6]})" if name_counts[base] > 1 else base
+
+        # 收集并排序列（按物种分组、宿主名称）
+        host_species_map: Dict[str, str] = {}
+        for row in rows:
+            h_name = str(row["host_name"])
+            h_sp = str(row["host_species"] or "").strip()
+            if h_name not in host_species_map or (h_sp and not host_species_map[h_name]):
+                host_species_map[h_name] = h_sp
+
+        sorted_hosts = sorted(host_species_map.keys(), key=lambda h: (host_species_map[h], h))
+        col_groups = [host_species_map[h] for h in sorted_hosts]
+        row_labels = sorted({pid_to_label[pid] for pid in unique_pids})
+
+        row_index = {lbl: i for i, lbl in enumerate(row_labels)}
+        col_index = {lbl: j for j, lbl in enumerate(sorted_hosts)}
+        default_val: float | int = 0 if metric == "lysis_score" else 0.0
+        values: List[List[Any]] = [[default_val for _ in sorted_hosts] for _ in row_labels]
+
+        for row in rows:
+            r_idx = row_index[pid_to_label[row["phage_sample_id"]]]
+            c_idx = col_index[str(row["host_name"])]
+            raw_val = row[metric]
+            if raw_val is not None:
+                values[r_idx][c_idx] = int(raw_val) if metric == "lysis_score" else float(raw_val)
+
+        csv_buf = io.StringIO()
+        writer = csv.writer(csv_buf, lineterminator="\n")
+        writer.writerow(["Phage", *sorted_hosts])
+        for r_lbl, r_vals in zip(row_labels, values):
+            writer.writerow([r_lbl, *r_vals])
+
+        return {
+            "row_labels": row_labels,
+            "col_labels": sorted_hosts,
+            "values": values,
+            "col_groups": col_groups,
+            "matrix_csv": csv_buf.getvalue().strip(),
+            "assay_count": len(rows),
+        }
+
+    # ─── 样本与分析任务联动 (sample_analysis_links) ─────────────
+
+    def _row_to_analysis_link(self, row: sqlite3.Row) -> Dict[str, Any]:
+        raw_summary = row["summary_json"]
+        parsed_summary: Any = None
+        if raw_summary:
+            try:
+                parsed_summary = json.loads(raw_summary)
+            except Exception as exc:
+                self.logger.debug("解析 analysis link summary_json 失败 (id=%s): %s", row["id"], exc)
+                parsed_summary = raw_summary
+
+        return {
+            "id": row["id"],
+            "sample_id": row["sample_id"],
+            "module": row["module"],
+            "task_id": row["task_id"],
+            "task_name": row["task_name"],
+            "status": row["status"],
+            "summary_json": raw_summary,
+            "summary": parsed_summary,
+            "result_path": row["result_path"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_analysis_links(
+        self,
+        sample_id: Optional[str] = None,
+        module: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """查询样本关联的分析任务记录。"""
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            clauses: List[str] = []
+            params: List[Any] = []
+            if sample_id:
+                clauses.append("sample_id = ?")
+                params.append(sample_id)
+            if module:
+                clauses.append("module = ?")
+                params.append(module)
+            if task_id:
+                clauses.append("task_id = ?")
+                params.append(task_id)
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            cursor.execute(
+                f"SELECT * FROM sample_analysis_links {where_sql} ORDER BY updated_at DESC, created_at DESC",
+                tuple(params),
+            )
+            return [self._row_to_analysis_link(row) for row in cursor.fetchall()]
+        except Exception as exc:
+            self.logger.error("Error listing analysis links: %s", exc)
+            return []
+
+    def upsert_analysis_link(self, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """按 (sample_id, module, task_id) 幂等新增或更新分析联动记录。"""
+        sample_id = str(_pick(data, "sample_id", "sampleId", default="") or "").strip()
+        module = str(_pick(data, "module", default="") or "").strip()
+        task_id = str(_pick(data, "task_id", "taskId", default="") or "").strip()
+        if not sample_id or not module or not task_id:
+            self.logger.warning("upsert_analysis_link 缺少 sample_id/module/task_id")
+            return None
+
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            now = datetime.now().isoformat()
+
+            cursor.execute(
+                "SELECT id, created_at FROM sample_analysis_links WHERE sample_id = ? AND module = ? AND task_id = ?",
+                (sample_id, module, task_id),
+            )
+            existing = cursor.fetchone()
+            if existing:
+                link_id = str(existing["id"])
+                created_at = existing["created_at"]
+            else:
+                link_id = str(_pick(data, "id", default="") or "").strip() or f"link_{uuid.uuid4().hex[:12]}"
+                created_at = _pick(data, "created_at", "createdAt", default=now)
+
+            raw_summary = _pick(data, "summary_json", "summaryJson", "summary")
+            if raw_summary is None:
+                summary_str = None
+            elif isinstance(raw_summary, str):
+                summary_str = raw_summary
+            else:
+                summary_str = json.dumps(raw_summary, ensure_ascii=False)
+
+            cursor.execute(
+                """
+                INSERT OR REPLACE INTO sample_analysis_links (
+                    id, sample_id, module, task_id, task_name, status,
+                    summary_json, result_path, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    link_id,
+                    sample_id,
+                    module,
+                    task_id,
+                    _pick(data, "task_name", "taskName"),
+                    str(_pick(data, "status", default="completed") or "completed"),
+                    summary_str,
+                    _pick(data, "result_path", "resultPath"),
+                    created_at,
+                    now,
+                ),
+            )
+            conn.commit()
+            cursor.execute("SELECT * FROM sample_analysis_links WHERE id = ?", (link_id,))
+            saved = cursor.fetchone()
+            return self._row_to_analysis_link(saved) if saved else None
+        except Exception as exc:
+            self.logger.error("Error upserting analysis link: %s", exc)
+            return None
+
+    def delete_analysis_link(self, link_id: str) -> bool:
+        """删除样本分析联动记录。"""
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM sample_analysis_links WHERE id = ?", (link_id,))
+            conn.commit()
+            return cursor.rowcount > 0
+        except Exception as exc:
+            self.logger.error("Error deleting analysis link %s: %s", link_id, exc)
+            return False
+
+    # ─── 样本传代与效价批次 (sample_batches) ────────────────────
+
+    @staticmethod
+    def _row_to_sample_batch(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "sample_id": row["sample_id"],
+            "batch_code": row["batch_code"],
+            "passage_number": row["passage_number"],
+            "initial_titer": row["initial_titer"],
+            "current_titer": row["current_titer"],
+            "titer_unit": row["titer_unit"],
+            "volume_ul": row["volume_ul"],
+            "storage_temp": row["storage_temp"],
+            "measured_at": row["measured_at"],
+            "expires_at": row["expires_at"],
+            "notes": row["notes"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_sample_batches(self, sample_id: str) -> List[Dict[str, Any]]:
+        """按样本 ID 查询所有传代与效价批次。"""
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM sample_batches WHERE sample_id = ? ORDER BY passage_number ASC, created_at DESC",
+                (sample_id,),
+            )
+            return [self._row_to_sample_batch(row) for row in cursor.fetchall()]
+        except Exception as exc:
+            self.logger.error("Error listing sample batches for %s: %s", sample_id, exc)
+            return []
+
+    def upsert_sample_batch(self, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """新增或更新样本传代效价批次记录。"""
+        sample_id = str(_pick(data, "sample_id", "sampleId", default="") or "").strip()
+        batch_code = str(_pick(data, "batch_code", "batchCode", default="") or "").strip()
+        if not sample_id or not batch_code:
+            self.logger.warning("upsert_sample_batch 缺少 sample_id 或 batch_code")
+            return None
+
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            now = datetime.now().isoformat()
+            batch_id = str(_pick(data, "id", default="") or "").strip() or f"batch_{uuid.uuid4().hex[:12]}"
+
+            cursor.execute("SELECT created_at FROM sample_batches WHERE id = ?", (batch_id,))
+            existing = cursor.fetchone()
+            created_at = existing["created_at"] if existing else _pick(data, "created_at", "createdAt", default=now)
+
+            cursor.execute(
+                """
+                INSERT OR REPLACE INTO sample_batches (
+                    id, sample_id, batch_code, passage_number, initial_titer,
+                    current_titer, titer_unit, volume_ul, storage_temp,
+                    measured_at, expires_at, notes, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    batch_id,
+                    sample_id,
+                    batch_code,
+                    _to_int_or_default(_pick(data, "passage_number", "passageNumber"), 0),
+                    _to_float_or_none(_pick(data, "initial_titer", "initialTiter")),
+                    _to_float_or_none(_pick(data, "current_titer", "currentTiter")),
+                    str(_pick(data, "titer_unit", "titerUnit", default="PFU/mL") or "PFU/mL"),
+                    _to_float_or_none(_pick(data, "volume_ul", "volumeUl")),
+                    _pick(data, "storage_temp", "storageTemp"),
+                    _pick(data, "measured_at", "measuredAt"),
+                    _pick(data, "expires_at", "expiresAt"),
+                    _pick(data, "notes"),
+                    created_at,
+                    now,
+                ),
+            )
+            conn.commit()
+            cursor.execute("SELECT * FROM sample_batches WHERE id = ?", (batch_id,))
+            saved = cursor.fetchone()
+            return self._row_to_sample_batch(saved) if saved else None
+        except Exception as exc:
+            self.logger.error("Error upserting sample batch: %s", exc)
+            return None
+
+    def delete_sample_batch(self, batch_id: str) -> bool:
+        """删除样本传代效价批次记录。"""
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM sample_batches WHERE id = ?", (batch_id,))
+            conn.commit()
+            return cursor.rowcount > 0
+        except Exception as exc:
+            self.logger.error("Error deleting sample batch %s: %s", batch_id, exc)
+            return False
+
+    def clear_all(self):
+        """清除所有数据（含子表级联清理）。"""
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM phage_host_assays")
+            cursor.execute("DELETE FROM sample_analysis_links")
+            cursor.execute("DELETE FROM sample_batches")
+            cursor.execute("DELETE FROM records")
+            cursor.execute("DELETE FROM freezers")
             conn.commit()
             return True
         except Exception as e:
             self.logger.error(f"Error clearing data: {e}")
             self._close_connection()
             return False
-    
+
     def cleanup(self):
         """清理数据库连接(在应用关闭时调用)"""
         self._close_connection()
         self.logger.info("StrainDB connection pool cleaned up")
 
+
 _strain_db_manager = None
+
 
 def get_strain_db_manager():
     global _strain_db_manager

@@ -3,7 +3,8 @@
  * FigureStudioView - 科研绘图工坊统一工具组工作台
  * 将系统发育树构建与多环出版出图，以及六大噬菌体顶刊核心图型整合为模块化卡片工具组。
  */
-import { computed, defineAsyncComponent, ref } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from '../locales'
 import AsyncModuleLoading from '../components/common/AsyncModuleLoading.vue'
 import AsyncModuleError from '../components/common/AsyncModuleError.vue'
@@ -116,12 +117,75 @@ const tools = computed<StudioToolCard[]>(() => [
   },
 ])
 
+const STUDIO_TOOL_ROUTES: Record<StudioToolId, string> = {
+  phylo_tree: '/studio/phylo-tree',
+  viridic_heatmap: '/studio/viridic',
+  genome_map: '/studio/genome-map',
+  synteny_ribbon: '/studio/synteny',
+  diversity_window: '/studio/diversity',
+  gene_network: '/studio/gene-network',
+  host_matrix: '/studio/host-matrix',
+}
+
+const STUDIO_QUERY_ALIASES: Record<string, StudioToolId> = {
+  'phylo-tree': 'phylo_tree',
+  viridic: 'viridic_heatmap',
+  'genome-map': 'genome_map',
+  synteny: 'synteny_ribbon',
+  diversity: 'diversity_window',
+  'gene-network': 'gene_network',
+  'host-matrix': 'host_matrix',
+}
+
+const route = useRoute() as ReturnType<typeof useRoute> | undefined
+const router = useRouter() as ReturnType<typeof useRouter> | undefined
+
+function toStudioToolId(raw: unknown): StudioToolId | null {
+  if (typeof raw !== 'string') return null
+  if (Object.prototype.hasOwnProperty.call(STUDIO_TOOL_ROUTES, raw)) {
+    return raw as StudioToolId
+  }
+  return STUDIO_QUERY_ALIASES[raw] ?? null
+}
+
+function resolveToolFromRoute(): StudioToolId | null {
+  const fromMeta = toStudioToolId(route?.meta?.hubTool)
+  if (fromMeta) return fromMeta
+  const rawQuery = route?.query?.tool
+  const queryVal = Array.isArray(rawQuery) ? rawQuery[0] : rawQuery
+  return toStudioToolId(queryVal)
+}
+
+function navigateStudioRoute(id: StudioToolId | null): void {
+  if (!router || typeof router.push !== 'function') return
+  const targetPath = id ? STUDIO_TOOL_ROUTES[id] : '/studio'
+  if (route?.path === targetPath && !(id === null && route?.query?.tool)) return
+  void Promise.resolve(router.push(targetPath)).catch(() => {
+    // 路由导航中止或无路由实例时保持本地状态可用
+  })
+}
+
 const activeTool = ref<StudioToolId | null>(null)
 const showCitationsDialog = ref(false)
 const currentToolObj = computed(() => tools.value.find((tItem) => tItem.id === activeTool.value) ?? null)
 
+watch(
+  [() => route?.path, () => route?.meta?.hubTool, () => route?.query?.tool],
+  () => {
+    if (!route) return
+    activeTool.value = resolveToolFromRoute()
+  },
+  { immediate: true }
+)
+
 function selectTool(id: StudioToolId): void {
   activeTool.value = id
+  navigateStudioRoute(id)
+}
+
+function handleBackToHub(): void {
+  activeTool.value = null
+  navigateStudioRoute(null)
 }
 </script>
 
@@ -134,12 +198,13 @@ function selectTool(id: StudioToolId): void {
         : t('studio.hub.subtitle')
     "
     :active="Boolean(activeTool)"
+    :active-title="currentToolObj ? currentToolObj.title : ''"
     :stat-label="t('studio.hub.stat_label')"
     :stat-value="tools.length"
     :back-label="t('studio.hub.back_label')"
     accent="teal"
     grid-min-width="310px"
-    @back="activeTool = null"
+    @back="handleBackToHub"
   >
     <template #header-extra>
       <button type="button" class="citations-btn" @click="showCitationsDialog = true">

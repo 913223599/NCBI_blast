@@ -1,9 +1,17 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue'
+import { computed, onActivated, ref, watch } from 'vue'
+import { getActivePinia } from 'pinia'
 import AnalysisWorkbenchShell from '../../../../components/workbench/AnalysisWorkbenchShell.vue'
 import { useAppStore } from '../../../../stores/app'
+import { useWorkflowBusStore, type ArtifactRef } from '../../../../stores/workflowBus'
+import { recordSampleAnalysisLink } from '../../../../utils/analysisLinkRecorder'
 import { usePhageStructure } from './composables/usePhageStructure'
-import type { StructureInitialPayload } from './types'
+import type {
+  StructureBatchRunPayload,
+  StructureInitialPayload,
+  StructureRunForm,
+  StructureTaskHistoryItem,
+} from './types'
 import StructureHistory from './components/StructureHistory.vue'
 import StructureProgress from './components/StructureProgress.vue'
 import StructureQueueCard from './components/StructureQueueCard.vue'
@@ -64,6 +72,102 @@ const totalQueueCount = computed(
   () => queueStatus.value.running_count + queueStatus.value.queued_count
 )
 
+const pendingSampleId = ref<string>('')
+const taskSampleMap = new Map<string, string>()
+
+function getWorkflowBusSafe() {
+  return getActivePinia() ? useWorkflowBusStore() : null
+}
+
+function handleIncomingHandoffPreview(pending: ArtifactRef): void {
+  const sid = pending.sampleId || pending.sampleIds?.[0] || ''
+  if (sid) {
+    pendingSampleId.value = sid
+  }
+  if (currentTask.value !== null) {
+    startNewTask()
+  }
+}
+
+watch(
+  () => getWorkflowBusSafe()?.pendingByTarget.phage_structure,
+  (pending) => {
+    if (pending) {
+      handleIncomingHandoffPreview(pending)
+    }
+  },
+  { immediate: true }
+)
+
+onActivated(() => {
+  const pending = getWorkflowBusSafe()?.peek('phage_structure')
+  if (pending) {
+    handleIncomingHandoffPreview(pending)
+  }
+})
+
+watch(
+  [
+    () => viewState.value,
+    () => currentTask.value?.task_id,
+    () => currentTask.value?.status,
+    () => currentResult.value?.task_id,
+  ],
+  ([state]) => {
+    if (state !== 'results' || !currentTask.value || currentTask.value.status !== 'completed') {
+      return
+    }
+    const task = currentTask.value
+    if (!currentResult.value || currentResult.value.task_id !== task.task_id) {
+      return
+    }
+    const sampleId =
+      (task as StructureTaskHistoryItem & { sample_id?: string }).sample_id ||
+      taskSampleMap.get(task.task_id) ||
+      ''
+    if (!sampleId) return
+    void recordSampleAnalysisLink({
+      sampleId,
+      module: 'phage_structure',
+      taskId: task.task_id,
+      taskName: task.task_name || task.task_id,
+      status: 'completed',
+      resultPath:
+        currentResult.value.files?.json ||
+        currentResult.value.files?.gbk ||
+        task.files?.json ||
+        '',
+      metadata: {
+        summary: currentResult.value.summary || task.summary || {},
+      },
+    })
+  },
+  { immediate: true }
+)
+
+async function handleSubmitTask(form: StructureRunForm & { sample_id?: string }): Promise<void> {
+  const sid = form.sample_id || pendingSampleId.value
+  await submitTask(form)
+  if (sid && currentTask.value?.task_id) {
+    taskSampleMap.set(currentTask.value.task_id, sid)
+    pendingSampleId.value = ''
+  }
+}
+
+async function handleSubmitBatch(payload: StructureBatchRunPayload & { sample_id?: string }): Promise<void> {
+  const sid = payload.sample_id || pendingSampleId.value
+  await submitBatchTasks(payload)
+  if (sid && currentTask.value?.task_id) {
+    taskSampleMap.set(currentTask.value.task_id, sid)
+    pendingSampleId.value = ''
+  }
+}
+
+function handleStartNewTask(): void {
+  pendingSampleId.value = ''
+  startNewTask()
+}
+
 function handleSelectTaskById(taskId: string): void {
   const found = historyList.value.find((t) => t.task_id === taskId)
   if (found) {
@@ -115,8 +219,8 @@ async function handleOpenViewer(): Promise<void> {
     :failed-message="currentTask?.error_msg || currentTask?.current_step || ''"
     failed-retry-label="返回重新配置"
     :is-cancelled="currentTask?.status !== 'failed'"
-    @new-task="startNewTask"
-    @retry="startNewTask"
+    @new-task="handleStartNewTask"
+    @retry="handleStartNewTask"
   >
     <template #sidebar-icon>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2">
@@ -164,8 +268,8 @@ async function handleOpenViewer(): Promise<void> {
         :inspected-contigs="inspectedContigs"
         :inspect-total-bp="inspectTotalBp"
         :initial-payload="initialPayload"
-        @submit="submitTask"
-        @submit-batch="submitBatchTasks"
+        @submit="handleSubmitTask"
+        @submit-batch="handleSubmitBatch"
         @inspect="inspectInput"
         @refresh-sources="loadLinkedSources"
       />

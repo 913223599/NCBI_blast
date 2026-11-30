@@ -1,9 +1,14 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { PolyXRegion, TandemRepeatUnit, TmpAnalysisItem } from '../types'
 
 const props = defineProps<{
   tmpList: TmpAnalysisItem[]
+  selectedLocusTag?: string
+}>()
+
+const emit = defineEmits<{
+  (e: 'select-locus', locusTag: string): void
 }>()
 
 const activeIdx = ref<number>(0)
@@ -11,6 +16,33 @@ const currentTmp = computed<TmpAnalysisItem | null>(() => {
   if (!props.tmpList.length) return null
   return props.tmpList[Math.min(activeIdx.value, props.tmpList.length - 1)] || null
 })
+
+const isCurrentTmpSelected = computed<boolean>(() => {
+  if (!currentTmp.value || !props.selectedLocusTag) return false
+  if (currentTmp.value.locus_tag === props.selectedLocusTag) return true
+  return Boolean(currentTmp.value.merged_loci?.includes(props.selectedLocusTag))
+})
+
+watch(
+  () => [props.selectedLocusTag, props.tmpList] as const,
+  ([tag, list]) => {
+    if (!tag || !list.length) return
+    const idx = list.findIndex(
+      (item) => item.locus_tag === tag || Boolean(item.merged_loci?.includes(tag))
+    )
+    if (idx >= 0) {
+      activeIdx.value = idx
+    }
+  },
+  { immediate: true }
+)
+
+function selectTmpCandidate(item: TmpAnalysisItem, idx: number): void {
+  activeIdx.value = idx
+  if (item.locus_tag) {
+    emit('select-locus', item.locus_tag)
+  }
+}
 
 const hoverInfo = ref<{ title: string; detail: string } | null>(null)
 
@@ -64,9 +96,21 @@ function onHoverTR(tr: TandemRepeatUnit): void {
 </script>
 
 <template>
-  <div class="tmp-card">
+  <div class="tmp-card" :class="{ 'is-locus-selected': isCurrentTmpSelected }">
     <div class="tmp-head">
-      <h4>TMP 标尺</h4>
+      <div class="tmp-title-group">
+        <h4>TMP 标尺</h4>
+        <button
+          v-if="currentTmp"
+          type="button"
+          class="tmp-focus-btn"
+          :class="{ active: isCurrentTmpSelected }"
+          data-testid="tmp-focus-locus-btn"
+          @click="emit('select-locus', currentTmp.locus_tag)"
+        >
+          {{ currentTmp.locus_tag }}
+        </button>
+      </div>
 
       <div v-if="tmpList.length > 1" class="tmp-switcher">
         <button
@@ -75,7 +119,8 @@ function onHoverTR(tr: TandemRepeatUnit): void {
           type="button"
           class="switch-btn"
           :class="{ active: idx === activeIdx }"
-          @click="activeIdx = idx"
+          :data-testid="`tmp-candidate-btn-${idx}`"
+          @click="selectTmpCandidate(item, idx)"
         >
           {{ item.locus_tag }} ({{ item.length_aa }} aa)
         </button>
@@ -204,6 +249,36 @@ function onHoverTR(tr: TandemRepeatUnit): void {
   border: 1px solid #e2e8f0;
   border-radius: 10px;
   padding: 10px 14px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.tmp-card.is-locus-selected {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14);
+}
+
+.tmp-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tmp-focus-btn {
+  padding: 2px 8px;
+  font-size: 0.75rem;
+  font-family: ui-monospace, monospace;
+  font-weight: 700;
+  border-radius: 999px;
+  border: 1px solid #fcd34d;
+  background: #fffbeb;
+  color: #b45309;
+  cursor: pointer;
+}
+
+.tmp-focus-btn.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
 }
 
 .tmp-head {

@@ -4,19 +4,30 @@
  * 负责整体布局：侧边栏 + 头部 + 路由视图
  */
 import { onMounted, onUnmounted } from 'vue'
+import { useRouter } from 'vue-router'
 import AppSidebar from './components/layout/AppSidebar.vue'
 import AppHeader from './components/layout/AppHeader.vue'
 import NotificationStack from './components/common/NotificationStack.vue'
 import AppConfirmDialog from './components/common/AppConfirmDialog.vue'
+import TaskCenterDrawer from './components/common/TaskCenterDrawer.vue'
 import { useAppStore } from './stores/app'
 import type { NotificationItem } from './stores/app'
 import { setupBridge, getBridge, getClientId, onEvent } from './bridge'
 import { useBlastStore } from './stores/blast'
 import { useStrainStore } from './stores/strain'
+import { useWorkflowBusStore } from './stores/workflowBus'
+import { useTaskCenterStore } from './stores/taskCenter'
 import { createLogger } from './utils/logger'
 
 const logger = createLogger('App')
 const appStore = useAppStore()
+const router = useRouter() as ReturnType<typeof useRouter> | undefined
+const workflowBus = useWorkflowBusStore()
+const taskCenterStore = useTaskCenterStore()
+
+if (router && typeof router.push === 'function') {
+  workflowBus.registerRouter(router)
+}
 
 interface BioStationWindow extends Window {
   app?: {
@@ -119,6 +130,7 @@ onMounted(async () => {
     const blastWithLoader = blastStore as typeof blastStore & { loadAllHistory?: () => Promise<void> }
     void Promise.allSettled([
       strainStore.initFromDatabase(),
+      taskCenterStore.init(),
       typeof blastWithLoader.loadAllHistory === 'function'
         ? blastWithLoader.loadAllHistory()
         : Promise.resolve(),
@@ -140,6 +152,7 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener('dragover', preventDefaultDrag, false)
   window.removeEventListener('drop', preventDefaultDrag, false)
+  taskCenterStore.dispose()
 })
 </script>
 
@@ -156,6 +169,7 @@ onUnmounted(() => {
         </RouterView>
       </main>
     </div>
+    <TaskCenterDrawer />
     <NotificationStack />
     <AppConfirmDialog />
   </div>

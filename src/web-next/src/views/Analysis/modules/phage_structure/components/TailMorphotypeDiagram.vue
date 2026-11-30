@@ -9,9 +9,34 @@ const props = defineProps<{
   moduleMatrix: StructuralModuleMatrix
   proteins: StructureProteinItem[]
   estimatedLengthNm?: number | null
+  selectedLocusTag?: string
+}>()
+
+const emit = defineEmits<{
+  (e: 'select-locus', locusTag: string): void
 }>()
 
 const roleMap = computed(() => summarizeRoleCounts(props.proteins))
+
+const HEAD_ROLES = ['MCP', 'PORTAL', 'TERL', 'TERS', 'HEAD_SCAFFOLD_PROTEASE']
+const CONNECTOR_ROLES = [
+  'CONN_AD1',
+  'CONN_AD2',
+  'CONN_AD3',
+  'CONN_HC1',
+  'CONN_HC2',
+  'CONN_HC3',
+  'CONN_NECK1',
+  'CONN_TAIL_TERM',
+  'CONN_GENERAL',
+  'COLLAR_PODO',
+]
+const TAIL_FIBER_ROLES = ['TAIL_FIBER_RBP', 'FIBRITIN_COLLAR']
+const NON_TAILED_ROLES = ['NON_TAILED_MARKER']
+
+const tailCoreRoles = computed(() =>
+  isPodo.value ? ['TTPA_B', 'INTERNAL_VIRION', 'TAIL_NEEDLE'] : ['TMP', 'TSP', 'MTP', 'TAP', 'BASEPLATE_MYO', 'TTP', 'DIT']
+)
 
 function collectLoci(roles: string[]): string[] {
   const found: string[] = []
@@ -24,6 +49,30 @@ function collectLoci(roles: string[]): string[] {
     }
   }
   return found
+}
+
+function resolvePrimaryLocus(roles: string[]): string {
+  if (props.selectedLocusTag) {
+    const matched = props.proteins.find(
+      (p) => p.locus_tag === props.selectedLocusTag && roles.includes(p.structural_role)
+    )
+    if (matched) return matched.locus_tag
+  }
+  return collectLoci(roles)[0] || ''
+}
+
+function isRoleGroupSelected(roles: string[]): boolean {
+  if (!props.selectedLocusTag) return false
+  return props.proteins.some(
+    (p) => p.locus_tag === props.selectedLocusTag && roles.includes(p.structural_role)
+  )
+}
+
+function selectPartByRoles(roles: string[]): void {
+  const locus = resolvePrimaryLocus(roles)
+  if (locus) {
+    emit('select-locus', locus)
+  }
 }
 
 function topLociFull(roles: string[]): string {
@@ -83,12 +132,17 @@ const coreTailTitle = computed(() => {
           </linearGradient>
         </defs>
         <!-- 紧凑二十面体无尾颗粒示意图 -->
-        <g transform="translate(88, 22)">
+        <g
+          transform="translate(88, 22)"
+          class="diagram-part-clickable"
+          data-testid="diagram-part-nontailed"
+          @click="selectPartByRoles(NON_TAILED_ROLES)"
+        >
           <polygon
             points="54,6 100,32 100,84 54,110 8,84 8,32"
             fill="url(#ntCapsidGrad)"
-            stroke="#6b21a8"
-            stroke-width="2"
+            :stroke="isRoleGroupSelected(NON_TAILED_ROLES) ? '#0f172a' : '#6b21a8'"
+            :stroke-width="isRoleGroupSelected(NON_TAILED_ROLES) ? 3 : 2"
             opacity="0.92"
           />
           <polygon points="54,6 100,32 54,58 8,32" fill="#ffffff" opacity="0.16" />
@@ -149,12 +203,17 @@ const coreTailTitle = computed(() => {
         </defs>
 
         <!-- 二十面体头部 (水平横排左置) -->
-        <g transform="translate(55, 16)">
+        <g
+          transform="translate(55, 16)"
+          class="diagram-part-clickable"
+          data-testid="diagram-part-head"
+          @click="selectPartByRoles(HEAD_ROLES)"
+        >
           <polygon
             points="65,8 120,38 120,96 65,126 10,96 10,38"
             :fill="hasHead ? 'url(#headGrad)' : '#cbd5e1'"
-            :stroke="hasHead ? '#0369a1' : '#94a3b8'"
-            stroke-width="2"
+            :stroke="isRoleGroupSelected(HEAD_ROLES) ? '#0f172a' : (hasHead ? '#0369a1' : '#94a3b8')"
+            :stroke-width="isRoleGroupSelected(HEAD_ROLES) ? 3 : 2"
             opacity="0.94"
           />
           <polygon points="65,8 120,38 65,68 10,38" fill="#ffffff" opacity="0.16" />
@@ -165,91 +224,109 @@ const coreTailTitle = computed(() => {
         </g>
 
         <!-- Portal & 连接器颈部 (严格贴合头部右顶点 x=175, y=83) -->
-        <rect
-          x="175"
-          y="67"
-          width="32"
-          height="32"
-          rx="5"
-          :fill="hasConnector ? 'url(#connGrad)' : '#f1f5f9'"
-          :stroke="hasConnector ? '#6d28d9' : '#94a3b8'"
-          :stroke-dasharray="hasConnector ? undefined : '4 3'"
-          stroke-width="1.5"
-        />
-        <rect
-          x="207"
-          y="62"
-          width="10"
-          height="42"
-          rx="3"
-          :fill="hasConnector ? '#a78bfa' : '#cbd5e1'"
-          :stroke="hasConnector ? '#7c3aed' : '#94a3b8'"
-          stroke-width="1"
-        />
+        <g
+          class="diagram-part-clickable"
+          data-testid="diagram-part-connector"
+          @click="selectPartByRoles(CONNECTOR_ROLES)"
+        >
+          <rect
+            x="175"
+            y="67"
+            width="32"
+            height="32"
+            rx="5"
+            :fill="hasConnector ? 'url(#connGrad)' : '#f1f5f9'"
+            :stroke="isRoleGroupSelected(CONNECTOR_ROLES) ? '#0f172a' : (hasConnector ? '#6d28d9' : '#94a3b8')"
+            :stroke-dasharray="hasConnector ? undefined : '4 3'"
+            :stroke-width="isRoleGroupSelected(CONNECTOR_ROLES) ? 2.6 : 1.5"
+          />
+          <rect
+            x="207"
+            y="62"
+            width="10"
+            height="42"
+            rx="3"
+            :fill="hasConnector ? '#a78bfa' : '#cbd5e1'"
+            :stroke="isRoleGroupSelected(CONNECTOR_ROLES) ? '#0f172a' : (hasConnector ? '#7c3aed' : '#94a3b8')"
+            :stroke-width="isRoleGroupSelected(CONNECTOR_ROLES) ? 2 : 1"
+          />
+        </g>
 
         <!-- A. 肌尾型 Myoviridae-like -->
         <template v-if="isMyo">
-          <rect x="217" y="77" width="294" height="12" fill="#f59e0b" opacity="0.9" />
-          <g v-for="idx in 13" :key="idx">
-            <rect
-              :x="222 + (idx - 1) * 21"
-              y="62"
-              width="17"
-              height="42"
-              rx="3"
-              fill="url(#sheathGrad)"
-              stroke="#eff6ff"
-              stroke-width="1"
-            />
+          <g class="diagram-part-clickable" data-testid="diagram-part-tail" @click="selectPartByRoles(tailCoreRoles)">
+            <rect x="217" y="77" width="294" height="12" fill="#f59e0b" opacity="0.9" />
+            <g v-for="idx in 13" :key="idx">
+              <rect
+                :x="222 + (idx - 1) * 21"
+                y="62"
+                width="17"
+                height="42"
+                rx="3"
+                fill="url(#sheathGrad)"
+                :stroke="isRoleGroupSelected(tailCoreRoles) ? '#0f172a' : '#eff6ff'"
+                :stroke-width="isRoleGroupSelected(tailCoreRoles) ? 1.8 : 1"
+              />
+            </g>
+            <polygon points="505,54 536,62 536,104 505,112" fill="#1e40af" stroke="#93c5fd" stroke-width="1.5" />
           </g>
-          <polygon points="505,54 536,62 536,104 505,112" fill="#1e40af" stroke="#93c5fd" stroke-width="1.5" />
-          <line x1="536" y1="64" x2="612" y2="30" stroke="#0d9488" stroke-width="3.2" stroke-linecap="round" />
-          <line x1="536" y1="74" x2="628" y2="55" stroke="#0d9488" stroke-width="3.2" stroke-linecap="round" />
-          <line x1="536" y1="92" x2="628" y2="111" stroke="#0d9488" stroke-width="3.2" stroke-linecap="round" />
-          <line x1="536" y1="102" x2="612" y2="136" stroke="#0d9488" stroke-width="3.2" stroke-linecap="round" />
+          <g class="diagram-part-clickable" data-testid="diagram-part-fiber" @click="selectPartByRoles(TAIL_FIBER_ROLES)">
+            <line x1="536" y1="64" x2="612" y2="30" :stroke="isRoleGroupSelected(TAIL_FIBER_ROLES) ? '#0f172a' : '#0d9488'" stroke-width="3.2" stroke-linecap="round" />
+            <line x1="536" y1="74" x2="628" y2="55" :stroke="isRoleGroupSelected(TAIL_FIBER_ROLES) ? '#0f172a' : '#0d9488'" stroke-width="3.2" stroke-linecap="round" />
+            <line x1="536" y1="92" x2="628" y2="111" :stroke="isRoleGroupSelected(TAIL_FIBER_ROLES) ? '#0f172a' : '#0d9488'" stroke-width="3.2" stroke-linecap="round" />
+            <line x1="536" y1="102" x2="612" y2="136" :stroke="isRoleGroupSelected(TAIL_FIBER_ROLES) ? '#0f172a' : '#0d9488'" stroke-width="3.2" stroke-linecap="round" />
+          </g>
         </template>
 
         <!-- B. 长尾型 Siphoviridae-like -->
         <template v-else-if="isSipho">
-          <path
-            d="M 217 83 C 295 67, 345 99, 422 83 C 488 69, 524 93, 568 83"
-            fill="none"
-            stroke="url(#siphoGrad)"
-            stroke-width="22"
-            stroke-linecap="round"
-          />
-          <path
-            d="M 217 83 C 295 67, 345 99, 422 83 C 488 69, 524 93, 568 83"
-            fill="none"
-            stroke="#fbbf24"
-            stroke-width="6.5"
-            stroke-dasharray="6 4"
-            stroke-linecap="round"
-          />
-          <polygon points="565,69 587,83 565,97" fill="#0f766e" />
-          <line x1="587" y1="83" x2="644" y2="50" stroke="#0d9488" stroke-width="3" stroke-linecap="round" />
-          <line x1="587" y1="83" x2="650" y2="83" stroke="#0d9488" stroke-width="3" stroke-linecap="round" />
-          <line x1="587" y1="83" x2="644" y2="116" stroke="#0d9488" stroke-width="3" stroke-linecap="round" />
+          <g class="diagram-part-clickable" data-testid="diagram-part-tail" @click="selectPartByRoles(tailCoreRoles)">
+            <path
+              d="M 217 83 C 295 67, 345 99, 422 83 C 488 69, 524 93, 568 83"
+              fill="none"
+              :stroke="isRoleGroupSelected(tailCoreRoles) ? '#0f172a' : 'url(#siphoGrad)'"
+              stroke-width="22"
+              stroke-linecap="round"
+            />
+            <path
+              d="M 217 83 C 295 67, 345 99, 422 83 C 488 69, 524 93, 568 83"
+              fill="none"
+              stroke="#fbbf24"
+              stroke-width="6.5"
+              stroke-dasharray="6 4"
+              stroke-linecap="round"
+            />
+            <polygon points="565,69 587,83 565,97" fill="#0f766e" />
+          </g>
+          <g class="diagram-part-clickable" data-testid="diagram-part-fiber" @click="selectPartByRoles(TAIL_FIBER_ROLES)">
+            <line x1="587" y1="83" x2="644" y2="50" :stroke="isRoleGroupSelected(TAIL_FIBER_ROLES) ? '#0f172a' : '#0d9488'" stroke-width="3" stroke-linecap="round" />
+            <line x1="587" y1="83" x2="650" y2="83" :stroke="isRoleGroupSelected(TAIL_FIBER_ROLES) ? '#0f172a' : '#0d9488'" stroke-width="3" stroke-linecap="round" />
+            <line x1="587" y1="83" x2="644" y2="116" :stroke="isRoleGroupSelected(TAIL_FIBER_ROLES) ? '#0f172a' : '#0d9488'" stroke-width="3" stroke-linecap="round" />
+          </g>
         </template>
 
         <!-- C. 短尾型 Podoviridae-like (紧凑圆锥短尾 + 内部通道核心 + 尾刺针 + 对称尾丝，绝不遮挡头部文字) -->
         <template v-else-if="isPodo">
           <!-- 对称短尾尾丝 / 吸附突刺 -->
-          <line x1="252" y1="67" x2="294" y2="36" stroke="#0d9488" stroke-width="3" stroke-linecap="round" />
-          <line x1="258" y1="73" x2="306" y2="53" stroke="#14b8a6" stroke-width="2.4" stroke-linecap="round" />
-          <line x1="258" y1="93" x2="306" y2="113" stroke="#14b8a6" stroke-width="2.4" stroke-linecap="round" />
-          <line x1="252" y1="99" x2="294" y2="130" stroke="#0d9488" stroke-width="3" stroke-linecap="round" />
+          <g class="diagram-part-clickable" data-testid="diagram-part-fiber" @click="selectPartByRoles(TAIL_FIBER_ROLES)">
+            <line x1="252" y1="67" x2="294" y2="36" :stroke="isRoleGroupSelected(TAIL_FIBER_ROLES) ? '#0f172a' : '#0d9488'" stroke-width="3" stroke-linecap="round" />
+            <line x1="258" y1="73" x2="306" y2="53" stroke="#14b8a6" stroke-width="2.4" stroke-linecap="round" />
+            <line x1="258" y1="93" x2="306" y2="113" stroke="#14b8a6" stroke-width="2.4" stroke-linecap="round" />
+            <line x1="252" y1="99" x2="294" y2="130" :stroke="isRoleGroupSelected(TAIL_FIBER_ROLES) ? '#0f172a' : '#0d9488'" stroke-width="3" stroke-linecap="round" />
+          </g>
           <!-- TTPA/B 紧凑圆锥短尾壳 -->
-          <polygon
-            points="217,64 268,72 268,94 217,102"
-            fill="url(#podoGrad)"
-            stroke="#c2410c"
-            stroke-width="1.5"
-          />
-          <!-- 内部 DNA 注射核心 (位于 Portal 与短尾管中轴通道，零文字穿模) -->
-          <rect x="200" y="78" width="58" height="10" rx="5" fill="url(#podoCoreGrad)" stroke="#d97706" stroke-width="1" />
-          <!-- 末端尾刺针 (Tail Needle) -->
-          <polygon points="268,76 312,83 268,90" fill="#dc2626" stroke="#b91c1c" stroke-width="1" />
+          <g class="diagram-part-clickable" data-testid="diagram-part-tail" @click="selectPartByRoles(tailCoreRoles)">
+            <polygon
+              points="217,64 268,72 268,94 217,102"
+              fill="url(#podoGrad)"
+              :stroke="isRoleGroupSelected(tailCoreRoles) ? '#0f172a' : '#c2410c'"
+              :stroke-width="isRoleGroupSelected(tailCoreRoles) ? 2.5 : 1.5"
+            />
+            <!-- 内部 DNA 注射核心 (位于 Portal 与短尾管中轴通道，零文字穿模) -->
+            <rect x="200" y="78" width="58" height="10" rx="5" fill="url(#podoCoreGrad)" stroke="#d97706" stroke-width="1" />
+            <!-- 末端尾刺针 (Tail Needle) -->
+            <polygon points="268,76 312,83 268,90" fill="#dc2626" stroke="#b91c1c" stroke-width="1" />
+          </g>
           <!-- 短尾部件示意引导字样（右置于尾部侧旁，避免压迫左侧衣壳图形） -->
           <text x="515" y="78" text-anchor="middle" class="svg-caption">
             短尾管 (TTPA/B) · 尾针
@@ -270,12 +347,18 @@ const coreTailTitle = computed(() => {
 
       <!-- 自适应 HTML 注释指引卡（防溢出/防裁切/紧凑基因编号） -->
       <div v-if="isNonTailed" class="callout-grid two-col">
-        <div class="callout-box purple">
+        <button
+          type="button"
+          class="callout-box purple"
+          :class="{ 'is-selected': isRoleGroupSelected(NON_TAILED_ROLES) }"
+          :disabled="!resolvePrimaryLocus(NON_TAILED_ROLES)"
+          @click="selectPartByRoles(NON_TAILED_ROLES)"
+        >
           <div class="c-title">无尾标记 ({{ moduleMatrix.non_tailed_marker_count }})</div>
-          <div class="c-sub" :title="topLociFull(['NON_TAILED_MARKER'])">
-            {{ topLociCompact(['NON_TAILED_MARKER']) }}
+          <div class="c-sub" :title="topLociFull(NON_TAILED_ROLES)">
+            {{ topLociCompact(NON_TAILED_ROLES) }}
           </div>
-        </div>
+        </button>
         <div class="callout-box slate">
           <div class="c-title">无尾器</div>
           <div class="c-sub">无 TSP/MTP/TMP</div>
@@ -283,33 +366,61 @@ const coreTailTitle = computed(() => {
       </div>
 
       <div v-else class="callout-grid four-col">
-        <div class="callout-box sky">
+        <button
+          type="button"
+          class="callout-box sky"
+          :class="{ 'is-selected': isRoleGroupSelected(HEAD_ROLES) }"
+          :disabled="!resolvePrimaryLocus(HEAD_ROLES)"
+          data-testid="callout-head"
+          @click="selectPartByRoles(HEAD_ROLES)"
+        >
           <div class="c-title">头部 ({{ moduleMatrix.head_packaging_count }})</div>
           <div class="c-sub" :title="topLociFull(['MCP', 'PORTAL', 'TERL'])">
             {{ topLociCompact(['MCP', 'PORTAL', 'TERL']) }}
           </div>
-        </div>
-        <div class="callout-box violet">
+        </button>
+        <button
+          type="button"
+          class="callout-box violet"
+          :class="{ 'is-selected': isRoleGroupSelected(CONNECTOR_ROLES) }"
+          :disabled="!resolvePrimaryLocus(CONNECTOR_ROLES)"
+          data-testid="callout-connector"
+          @click="selectPartByRoles(CONNECTOR_ROLES)"
+        >
           <div class="c-title">连接器 ({{ moduleMatrix.connector_count }})</div>
           <div
             class="c-sub"
-            :title="topLociFull(['CONN_AD1', 'CONN_AD2', 'CONN_AD3', 'CONN_HC1', 'CONN_HC2', 'CONN_HC3', 'CONN_NECK1', 'CONN_GENERAL', 'COLLAR_PODO'])"
+            :title="topLociFull(CONNECTOR_ROLES)"
           >
-            {{ topLociCompact(['CONN_AD1', 'CONN_AD2', 'CONN_AD3', 'CONN_HC1', 'CONN_HC2', 'CONN_HC3', 'CONN_NECK1', 'CONN_GENERAL', 'COLLAR_PODO']) }}
+            {{ topLociCompact(CONNECTOR_ROLES) }}
           </div>
-        </div>
-        <div class="callout-box amber">
+        </button>
+        <button
+          type="button"
+          class="callout-box amber"
+          :class="{ 'is-selected': isRoleGroupSelected(tailCoreRoles) }"
+          :disabled="!resolvePrimaryLocus(tailCoreRoles)"
+          data-testid="callout-tail"
+          @click="selectPartByRoles(tailCoreRoles)"
+        >
           <div class="c-title">{{ isPodo ? '短尾/注射' : '尾部/TMP' }}</div>
           <div class="c-sub" :title="coreTailTitle">
             {{ coreTailDisplay }}
           </div>
-        </div>
-        <div class="callout-box teal">
+        </button>
+        <button
+          type="button"
+          class="callout-box teal"
+          :class="{ 'is-selected': isRoleGroupSelected(TAIL_FIBER_ROLES) }"
+          :disabled="!resolvePrimaryLocus(TAIL_FIBER_ROLES)"
+          data-testid="callout-fiber"
+          @click="selectPartByRoles(TAIL_FIBER_ROLES)"
+        >
           <div class="c-title">尾丝/RBP ({{ moduleMatrix.tail_fiber_rbp_count }})</div>
-          <div class="c-sub" :title="topLociFull(['TAIL_FIBER_RBP', 'FIBRITIN_COLLAR'])">
-            {{ topLociCompact(['TAIL_FIBER_RBP', 'FIBRITIN_COLLAR']) }}
+          <div class="c-sub" :title="topLociFull(TAIL_FIBER_ROLES)">
+            {{ topLociCompact(TAIL_FIBER_ROLES) }}
           </div>
-        </div>
+        </button>
       </div>
     </div>
   </div>
@@ -411,6 +522,35 @@ h4 {
   border: 1px solid #cbd5e1;
   padding: 5px 8px;
   min-width: 0;
+  text-align: left;
+  transition: box-shadow 0.15s ease, transform 0.12s ease, border-color 0.15s ease;
+}
+
+button.callout-box {
+  cursor: pointer;
+}
+
+button.callout-box:disabled {
+  cursor: default;
+  opacity: 0.78;
+}
+
+button.callout-box:not(:disabled):hover {
+  transform: translateY(-1px);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+}
+
+.callout-box.is-selected {
+  border-color: #0f172a !important;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.25);
+}
+
+.diagram-part-clickable {
+  cursor: pointer;
+}
+
+.diagram-part-clickable:hover {
+  opacity: 0.9;
 }
 
 .callout-box.sky {

@@ -1,17 +1,36 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, onMounted, ref, watch } from 'vue'
 import SearchableSampleSelect, { type SampleOption } from '../../../components/common/SearchableSampleSelect.vue'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
+import { useWorkflowBusStore } from '../../../stores/workflowBus'
+import { createLogger } from '../../../utils/logger'
 import { studioApi } from '../api/studioApi'
 import type { StudioAnnotationSourceItem, StudioPaletteType, StudioRenderResponse } from '../types/studio'
 import StudioPreviewStage from './StudioPreviewStage.vue'
 
+interface GenomeTrackEntry {
+  id: string
+  label: string
+  kind: 'task' | 'gbk_content' | 'gbk_path'
+  taskId?: string
+  gbkContent?: string
+  gbkPath?: string
+}
+
+const log = createLogger('GenomeMapTool')
 const { t } = useI18n()
 const appStore = useAppStore()
+const workflowBus = useWorkflowBusStore()
+
 const annoTasks = ref<StudioAnnotationSourceItem[]>([])
 const selectedTaskId = ref<string>('')
 const gbkContent = ref<string>('')
+const prefilledGbkPath = ref<string>('')
+const trackQueue = ref<GenomeTrackEntry[]>([])
+const draggingTrackIdx = ref<number | null>(null)
+const pendingTaskIdFromBus = ref<string>('')
+
 const mode = ref<'circular' | 'linear_multitrack'>('circular')
 const palette = ref<StudioPaletteType>('nature')
 const showLabels = ref<boolean>(true)
@@ -23,7 +42,9 @@ const title = ref<string>('')
 const loading = ref<boolean>(false)
 const renderResult = ref<StudioRenderResponse | null>(null)
 
-const hasValidInput = computed(() => Boolean(selectedTaskId.value || gbkContent.value.trim()))
+const hasValidInput = computed(() =>
+  Boolean(selectedTaskId.value || gbkContent.value.trim() || prefilledGbkPath.value.trim())
+)
 
 const annoSelectOptions = computed<SampleOption[]>(() =>
   annoTasks.value.map((task) => ({
@@ -35,12 +56,177 @@ const annoSelectOptions = computed<SampleOption[]>(() =>
   }))
 )
 
+function syncPrimaryFromQueue(): void {
+  const first = trackQueue.value[0]
+  if (!first) {
+    selectedTaskId.value = ''
+    gbkContent.value = ''
+    prefilledGbkPath.value = ''
+    return
+  }
+  if (first.kind === 'task' && first.taskId) {
+    selectedTaskId.value = first.taskId
+    gbkContent.value = ''
+    prefilledGbkPath.value = ''
+  } else if (first.kind === 'gbk_content' && first.gbkContent) {
+    selectedTaskId.value = ''
+    gbkContent.value = first.gbkContent
+    prefilledGbkPath.value = ''
+  } else if (first.kind === 'gbk_path' && first.gbkPath) {
+    selectedTaskId.value = ''
+    gbkContent.value = ''
+    prefilledGbkPath.value = first.gbkPath
+  }
+}
+
+function upsertTrackEntry(entry: GenomeTrackEntry, prepend = false): void {
+  const existingIdx = trackQueue.value.findIndex((tItem) => tItem.id === entry.id)
+  if (existingIdx >= 0) {
+    trackQueue.value.splice(existingIdx, 1)
+  }
+  if (prepend) {
+    trackQueue.value.unshift(entry)
+  } else {
+    trackQueue.value.push(entry)
+  }
+  syncPrimaryFromQueue()
+}
+
+function moveTrack(idx: number, delta: -1 | 1): void {
+  const targetIdx = idx + delta
+  if (targetIdx < 0 || targetIdx >= trackQueue.value.length) return
+  const next = [...trackQueue.value]
+  const [moved] = next.splice(idx, 1)
+  if (!moved) return
+  next.splice(targetIdx, 0, moved)
+  trackQueue.value = next
+  syncPrimaryFromQueue()
+}
+
+function removeTrack(idx: number): void {
+  trackQueue.value.splice(idx, 1)
+  syncPrimaryFromQueue()
+}
+
+function onTrackDragStart(idx: number): void {
+  draggingTrackIdx.value = idx
+}
+
+function onTrackDrop(targetIdx: number): void {
+  const fromIdx = draggingTrackIdx.value
+  draggingTrackIdx.value = null
+  if (fromIdx === null || fromIdx === targetIdx) return
+  const next = [...trackQueue.value]
+  const [moved] = next.splice(fromIdx, 1)
+  if (!moved) return
+  next.splice(targetIdx, 0, moved)
+  trackQueue.value = next
+  syncPrimaryFromQueue()
+}
+
+function consumeWorkflowGenomePayload(): void {
+  try {
+    const artifact = workflowBus.consume('studio_genome_map')
+    if (!artifact) return
+    const path = artifact.gbkPath || artifact.filePath || ''
+    const seq = artifact.sequenceText?.trim() || ''
+    const taskId = artifact.sourceTaskId?.trim() || ''
+
+    if (seq) {
+      upsertTrackEntry(
+        {
+          id: `wf_content_${artifact.id}`,
+          label: artifact.label || '上游传递序列',
+          kind: 'gbk_content',
+          gbkContent: seq,
+        },
+        true
+      )
+      appStore.showNotification(`已载入上游传递序列: ${artifact.label}`, 'info')
+      return
+    }
+    if (path) {
+      upsertTrackEntry(
+        {
+          id: `wf_path_${path}`,
+          label: artifact.label || path.split(/[\\/]/).pop() || path,
+          kind: 'gbk_path',
+          gbkPath: path,
+        },
+        true
+      )
+      appStore.showNotification(`已预填上游路径: ${path}`, 'info')
+      return
+    }
+    if (taskId) {
+      pendingTaskIdFromBus.value = taskId
+      const matched = annoTasks.value.find((tItem) => tItem.task_id === taskId)
+      if (matched) {
+        upsertTrackEntry(
+          {
+            id: `task_${matched.task_id}`,
+            label: matched.task_name,
+            kind: 'task',
+            taskId: matched.task_id,
+          },
+          true
+        )
+        pendingTaskIdFromBus.value = ''
+      }
+      appStore.showNotification(`已关联上游注释任务: ${artifact.label}`, 'info')
+    }
+  } catch (err) {
+    log.warn('读取工作流总线基因组图谱载荷失败:', err)
+  }
+}
+
+watch(selectedTaskId, (newId) => {
+  if (!newId) return
+  const matched = annoTasks.value.find((tItem) => tItem.task_id === newId)
+  if (!matched) return
+  const exists = trackQueue.value.some((tItem) => tItem.id === `task_${newId}`)
+  if (!exists) {
+    trackQueue.value.unshift({
+      id: `task_${matched.task_id}`,
+      label: matched.task_name,
+      kind: 'task',
+      taskId: matched.task_id,
+    })
+  }
+})
+
+watch(
+  () => workflowBus.pendingByTarget.studio_genome_map,
+  (pending) => {
+    if (pending) {
+      consumeWorkflowGenomePayload()
+    }
+  }
+)
+
 async function loadSources(): Promise<void> {
   try {
     const res = await studioApi.getSources()
     annoTasks.value = res.annotation_tasks
-    if (annoTasks.value.length > 0 && !selectedTaskId.value) {
-      selectedTaskId.value = annoTasks.value[0]!.task_id
+    if (pendingTaskIdFromBus.value) {
+      const matched = annoTasks.value.find((tItem) => tItem.task_id === pendingTaskIdFromBus.value)
+      if (matched) {
+        upsertTrackEntry(
+          {
+            id: `task_${matched.task_id}`,
+            label: matched.task_name,
+            kind: 'task',
+            taskId: matched.task_id,
+          },
+          true
+        )
+        pendingTaskIdFromBus.value = ''
+        return
+      }
+    }
+    if (annoTasks.value.length > 0 && !selectedTaskId.value && !gbkContent.value && !prefilledGbkPath.value) {
+      const first = annoTasks.value[0]!
+      selectedTaskId.value = first.task_id
     }
   } catch (e) {
     appStore.showNotification(t('studio.common.load_anno_failed', { error: String(e) }), 'warning')
@@ -49,15 +235,25 @@ async function loadSources(): Promise<void> {
 
 function handleGbkUpload(ev: Event): void {
   const input = ev.target as HTMLInputElement
-  const file = input.files?.[0]
-  if (!file) return
-  const reader = new FileReader()
-  reader.onload = () => {
-    gbkContent.value = String(reader.result || '')
-    selectedTaskId.value = ''
-    appStore.showNotification(t('studio.genome.notify_gbk_loaded', { name: file.name }), 'info')
+  const files = input.files ? Array.from(input.files) : []
+  if (!files.length) return
+  for (const file of files) {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const content = String(reader.result || '')
+      upsertTrackEntry(
+        {
+          id: `file_${file.name}_${file.size}`,
+          label: file.name,
+          kind: 'gbk_content',
+          gbkContent: content,
+        },
+        true
+      )
+      appStore.showNotification(t('studio.genome.notify_gbk_loaded', { name: file.name }), 'info')
+    }
+    reader.readAsText(file, 'utf-8')
   }
-  reader.readAsText(file, 'utf-8')
 }
 
 async function handleRender(forceDemo = false): Promise<void> {
@@ -68,7 +264,8 @@ async function handleRender(forceDemo = false): Promise<void> {
     renderResult.value = await studioApi.renderGenomeMap({
       mode: mode.value,
       annotation_task_id: !forceDemo && selectedTaskId.value ? selectedTaskId.value : null,
-      gbk_content: !forceDemo && !selectedTaskId.value && gbkContent.value.trim() ? gbkContent.value.trim() : null,
+      gbk_path: !forceDemo && !selectedTaskId.value && prefilledGbkPath.value.trim() ? prefilledGbkPath.value.trim() : null,
+      gbk_content: !forceDemo && !selectedTaskId.value && !prefilledGbkPath.value.trim() && gbkContent.value.trim() ? gbkContent.value.trim() : null,
       use_demo: forceDemo,
       gc_window: 0,
       show_labels: showLabels.value,
@@ -89,7 +286,12 @@ async function handleRender(forceDemo = false): Promise<void> {
 }
 
 onMounted(() => {
-  loadSources()
+  consumeWorkflowGenomePayload()
+  void loadSources()
+})
+
+onActivated(() => {
+  consumeWorkflowGenomePayload()
 })
 </script>
 
@@ -115,14 +317,64 @@ onMounted(() => {
           empty-text="未找到匹配的注释任务"
           count-unit="个注释任务"
         />
-        <div v-if="!annoTasks.length && !gbkContent.trim()" class="empty-mini">
+        <div v-if="!annoTasks.length && !gbkContent.trim() && !prefilledGbkPath.trim()" class="empty-mini">
           暂无注释任务数据，请上传局部 GenBank 文件或点击右上角“{{ t('studio.common.load_demo') }}”。
         </div>
       </div>
 
       <div class="field">
         <label>{{ t('studio.genome.upload_label') }}</label>
-        <input type="file" accept=".gbk,.gb,.genbank" class="neo-file" @change="handleGbkUpload" />
+        <input type="file" accept=".gbk,.gb,.genbank" multiple class="neo-file" @change="handleGbkUpload" />
+      </div>
+
+      <div v-if="trackQueue.length > 0" class="field">
+        <label>文件/轨道顺序（首项为主渲染，支持拖拽或按键重排）</label>
+        <ul class="track-order-list" data-testid="genome-track-list">
+          <li
+            v-for="(trk, idx) in trackQueue"
+            :key="trk.id"
+            class="track-order-item"
+            :class="{ primary: idx === 0 }"
+            draggable="true"
+            :data-testid="`genome-track-item-${idx}`"
+            @dragstart="onTrackDragStart(idx)"
+            @dragover.prevent
+            @drop="onTrackDrop(idx)"
+          >
+            <span class="track-drag-handle" aria-hidden="true">::</span>
+            <span class="track-item-name" :title="trk.label">{{ idx + 1 }}. {{ trk.label }}</span>
+            <div class="track-item-btns">
+              <button
+                type="button"
+                class="track-move-btn"
+                :disabled="idx === 0"
+                :aria-label="`上移 ${trk.label}`"
+                :data-testid="`genome-track-up-${idx}`"
+                @click="moveTrack(idx, -1)"
+              >
+                上移
+              </button>
+              <button
+                type="button"
+                class="track-move-btn"
+                :disabled="idx === trackQueue.length - 1"
+                :aria-label="`下移 ${trk.label}`"
+                :data-testid="`genome-track-down-${idx}`"
+                @click="moveTrack(idx, 1)"
+              >
+                下移
+              </button>
+              <button
+                type="button"
+                class="track-move-btn danger"
+                :aria-label="`移除 ${trk.label}`"
+                @click="removeTrack(idx)"
+              >
+                ×
+              </button>
+            </div>
+          </li>
+        </ul>
       </div>
 
       <div class="field">
@@ -130,6 +382,16 @@ onMounted(() => {
         <select v-model="mode" class="neo-select">
           <option value="circular">{{ t('studio.genome.mode_circular') }}</option>
           <option value="linear_multitrack">{{ t('studio.genome.mode_linear') }}</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label>{{ t('studio.common.palette') }}</label>
+        <select v-model="palette" class="neo-select" data-testid="genome-palette-select">
+          <option value="nature">{{ t('studio.common.palette_nature') }}</option>
+          <option value="lancet">{{ t('studio.common.palette_lancet') }}</option>
+          <option value="okabe_ito">{{ t('studio.common.palette_okabe') }}</option>
+          <option value="monochrome">{{ t('studio.common.palette_monochrome') }}</option>
         </select>
       </div>
 
@@ -196,4 +458,13 @@ onMounted(() => {
 .btn-primary { margin-top: 4px; width: 100%; padding: 9px; border: none; border-radius: 8px; background: #0f766e; color: #fff; font-size: 12px; font-weight: 700; cursor: pointer; }
 .btn-primary:hover:not(:disabled) { background: #115e59; }
 .btn-primary:disabled { opacity: 0.6; cursor: not-allowed; }
+.track-order-list { list-style: none; margin: 0; padding: 4px; border: 1px solid #e2e8f0; border-radius: 6px; background: #f8fafc; display: flex; flex-direction: column; gap: 4px; max-height: 140px; overflow-y: auto; }
+.track-order-item { display: flex; align-items: center; gap: 6px; padding: 4px 6px; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 5px; font-size: 11px; cursor: grab; }
+.track-order-item.primary { border-color: #0f766e; background: #f0fdfa; }
+.track-drag-handle { color: #94a3b8; font-weight: 700; user-select: none; }
+.track-item-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #0f172a; font-weight: 600; }
+.track-item-btns { display: inline-flex; gap: 3px; flex-shrink: 0; }
+.track-move-btn { border: 1px solid #cbd5e1; background: #f8fafc; color: #334155; border-radius: 4px; font-size: 10px; padding: 1px 5px; cursor: pointer; }
+.track-move-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.track-move-btn.danger:hover { color: #dc2626; border-color: #fecaca; }
 </style>

@@ -3,6 +3,14 @@
  */
 import { API_BASE, apiDelete, apiGet, apiPost, getClientId } from '../httpClient'
 import { createLogger } from '../../utils/logger'
+import type {
+  HostAssayMatrixData,
+  HostAssayRecord,
+  SampleAnalysisLink,
+  SampleBatchRecord,
+  StrainRecord,
+  StrainRecordDetail,
+} from '../../stores/strain/types'
 
 const log = createLogger('Bridge:SettingsStrain')
 
@@ -42,6 +50,132 @@ export interface DbUpdateResponse {
   message?: string
   error?: string
   [key: string]: unknown
+}
+
+export interface StrainListResponse<T> {
+  items?: T[]
+  total?: number
+  success?: boolean
+  error?: string
+}
+
+export interface StrainUpsertResponse<T> {
+  success?: boolean
+  item?: T
+  error?: string
+  detail?: string
+}
+
+export interface StrainDeleteResponse {
+  success?: boolean
+  id?: string
+  error?: string
+}
+
+export interface ListHostAssaysParams {
+  phage_sample_id?: string
+  host_name?: string
+}
+
+export interface SaveHostAssayPayload {
+  id?: string
+  phage_sample_id: string
+  host_strain_id?: string | null
+  host_name: string
+  host_species?: string | null
+  assay_type?: string
+  lysis_score?: number
+  eop?: number | null
+  spot_grade?: string | null
+  plaque_diameter_mm?: number | null
+  halo_diameter_mm?: number | null
+  moi?: number | null
+  assay_date?: string | null
+  operator?: string | null
+  notes?: string | null
+}
+
+export interface GetHostAssayMatrixParams {
+  metric?: 'lysis_score' | 'eop'
+  phage_ids?: string[]
+}
+
+export interface HostAssayMatrixResponse extends HostAssayMatrixData {
+  success?: boolean
+  error?: string
+}
+
+export interface ListAnalysisLinksParams {
+  sample_id?: string
+  module?: string
+  task_id?: string
+}
+
+export interface SaveAnalysisLinkPayload {
+  id?: string
+  sample_id: string
+  module: string
+  task_id: string
+  task_name?: string | null
+  status?: string
+  summary_json?: string | null
+  summary?: Record<string, unknown> | unknown[] | string | null
+  result_path?: string | null
+}
+
+export interface SaveSampleBatchPayload {
+  id?: string
+  sample_id: string
+  batch_code: string
+  passage_number?: number
+  initial_titer?: number | null
+  current_titer?: number | null
+  titer_unit?: string
+  volume_ul?: number | null
+  storage_temp?: string | null
+  measured_at?: string | null
+  expires_at?: string | null
+  notes?: string | null
+}
+
+export interface ImportStrainTextPayload {
+  text: string
+  name?: string
+  sampleType?: string
+  sequenceType?: string
+  species?: string
+  strain?: string
+  host?: string
+  source?: string
+  accession?: string
+  country?: string
+  collectionDate?: string
+  freezerId?: string
+  position?: string
+  metadata?: Record<string, unknown>
+}
+
+export interface ImportStrainNcbiPayload {
+  accession: string
+  db?: string
+  name?: string
+  sampleType?: string
+  seqType?: string
+  host?: string
+  source?: string
+  freezerId?: string
+  position?: string
+  metadata?: Record<string, unknown>
+}
+
+export interface ImportStrainApiResponse {
+  success?: boolean
+  count?: number
+  accession?: string
+  record?: StrainRecord
+  records?: StrainRecord[]
+  error?: string
+  detail?: string
 }
 
 export const settingsAndStrainDomain = {
@@ -343,5 +477,76 @@ export const settingsAndStrainDomain = {
 
   async submit_assembly_batch<T = Record<string, unknown>>(params: Record<string, unknown>): Promise<T> {
     return await apiPost<T>('/api/assembly/batch', params)
+  },
+
+  async getStrainRecord(id: string): Promise<StrainRecordDetail> {
+    return await apiGet<StrainRecordDetail>(`/api/strain/record/${encodeURIComponent(id)}`)
+  },
+
+  async listHostAssays(params?: ListHostAssaysParams): Promise<StrainListResponse<HostAssayRecord>> {
+    const search = new URLSearchParams()
+    if (params?.phage_sample_id) search.set('phage_sample_id', params.phage_sample_id)
+    if (params?.host_name) search.set('host_name', params.host_name)
+    const query = search.toString()
+    return await apiGet<StrainListResponse<HostAssayRecord>>(`/api/strain/assays${query ? `?${query}` : ''}`)
+  },
+
+  async saveHostAssay(payload: SaveHostAssayPayload): Promise<StrainUpsertResponse<HostAssayRecord>> {
+    return await apiPost<StrainUpsertResponse<HostAssayRecord>>('/api/strain/assays', payload)
+  },
+
+  async deleteHostAssay(id: string): Promise<StrainDeleteResponse> {
+    return await apiDelete<StrainDeleteResponse>(`/api/strain/assays/${encodeURIComponent(id)}`)
+  },
+
+  async getHostAssayMatrix(params?: GetHostAssayMatrixParams): Promise<HostAssayMatrixResponse> {
+    const search = new URLSearchParams()
+    if (params?.metric) search.set('metric', params.metric)
+    if (params?.phage_ids && params.phage_ids.length > 0) {
+      for (const pid of params.phage_ids) {
+        if (pid.trim()) search.append('phage_ids', pid.trim())
+      }
+    }
+    const query = search.toString()
+    return await apiGet<HostAssayMatrixResponse>(`/api/strain/assays/matrix${query ? `?${query}` : ''}`)
+  },
+
+  async listAnalysisLinks(params?: ListAnalysisLinksParams): Promise<StrainListResponse<SampleAnalysisLink>> {
+    const search = new URLSearchParams()
+    if (params?.sample_id) search.set('sample_id', params.sample_id)
+    if (params?.module) search.set('module', params.module)
+    if (params?.task_id) search.set('task_id', params.task_id)
+    const query = search.toString()
+    return await apiGet<StrainListResponse<SampleAnalysisLink>>(`/api/strain/links${query ? `?${query}` : ''}`)
+  },
+
+  async saveAnalysisLink(payload: SaveAnalysisLinkPayload): Promise<StrainUpsertResponse<SampleAnalysisLink>> {
+    return await apiPost<StrainUpsertResponse<SampleAnalysisLink>>('/api/strain/links', payload)
+  },
+
+  async deleteAnalysisLink(id: string): Promise<StrainDeleteResponse> {
+    return await apiDelete<StrainDeleteResponse>(`/api/strain/links/${encodeURIComponent(id)}`)
+  },
+
+  async listSampleBatches(sampleId: string): Promise<StrainListResponse<SampleBatchRecord>> {
+    return await apiGet<StrainListResponse<SampleBatchRecord>>(
+      `/api/strain/batches/${encodeURIComponent(sampleId)}`
+    )
+  },
+
+  async saveSampleBatch(payload: SaveSampleBatchPayload): Promise<StrainUpsertResponse<SampleBatchRecord>> {
+    return await apiPost<StrainUpsertResponse<SampleBatchRecord>>('/api/strain/batches', payload)
+  },
+
+  async deleteSampleBatch(batchId: string): Promise<StrainDeleteResponse> {
+    return await apiDelete<StrainDeleteResponse>(`/api/strain/batches/${encodeURIComponent(batchId)}`)
+  },
+
+  async importStrainText(payload: ImportStrainTextPayload): Promise<ImportStrainApiResponse> {
+    return await apiPost<ImportStrainApiResponse>('/api/strain/import_text', payload)
+  },
+
+  async importStrainNcbi(payload: ImportStrainNcbiPayload): Promise<ImportStrainApiResponse> {
+    return await apiPost<ImportStrainApiResponse>('/api/strain/import_ncbi', payload)
   },
 }

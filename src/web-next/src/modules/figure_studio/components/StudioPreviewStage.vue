@@ -16,6 +16,19 @@ const props = defineProps<{
   emptyDesc?: string
 }>()
 
+interface SnapshotEntry {
+  id: string
+  renderId: string
+  title: string
+  toolId: string
+  createdAt: number
+  isDemo: boolean
+  thumbUrl: string
+  result: StudioRenderResponse
+}
+
+const MAX_SNAPSHOTS = 6
+
 const stageRef = ref<HTMLElement | null>(null)
 const selectedFilename = ref<string | null>(null)
 const version = ref<number>(Date.now())
@@ -29,6 +42,10 @@ const imgLoading = ref<boolean>(false)
 const loadError = ref<string>('')
 const isDragging = ref<boolean>(false)
 
+const snapshotHistory = ref<SnapshotEntry[]>([])
+const replayedSnapshotId = ref<string | null>(null)
+const compareSnapshotId = ref<string | null>(null)
+
 let dragStartX = 0
 let dragStartY = 0
 let originTx = 0
@@ -36,7 +53,20 @@ let originTy = 0
 let activePointerId: number | null = null
 let resizeObserver: ResizeObserver | null = null
 
-const figures = computed<StudioFigureFile[]>(() => props.result?.figures ?? [])
+const displayedResult = computed<StudioRenderResponse | null>(() => {
+  if (replayedSnapshotId.value) {
+    const snap = snapshotHistory.value.find((item) => item.id === replayedSnapshotId.value)
+    if (snap) return snap.result
+  }
+  return props.result
+})
+
+const compareSnapshot = computed<SnapshotEntry | null>(() => {
+  if (!compareSnapshotId.value) return null
+  return snapshotHistory.value.find((item) => item.id === compareSnapshotId.value) ?? null
+})
+
+const figures = computed<StudioFigureFile[]>(() => displayedResult.value?.figures ?? [])
 const pngFile = computed(() => figures.value.find((f) => f.format.toLowerCase() === 'png') ?? null)
 const svgFile = computed(() => figures.value.find((f) => f.format.toLowerCase() === 'svg') ?? null)
 
@@ -51,11 +81,11 @@ const activeFile = computed<StudioFigureFile | null>(() => {
 
 const isImage = computed(() => (activeFile.value ? isImagePreviewFormat(activeFile.value.format) : false))
 const isPdf = computed(() => (activeFile.value ? isPdfPreviewFormat(activeFile.value.format) : false))
-const isDemoResult = computed(() => Boolean(props.result?.metadata?.is_demo))
+const isDemoResult = computed(() => Boolean(displayedResult.value?.metadata?.is_demo))
 
 const previewUrl = computed(() => {
-  if (!props.result || !activeFile.value) return ''
-  return studioApi.getFileUrl(props.result.render_id, activeFile.value.filename, {
+  if (!displayedResult.value || !activeFile.value) return ''
+  return studioApi.getFileUrl(displayedResult.value.render_id, activeFile.value.filename, {
     inline: true,
     cacheBust: version.value,
   })
@@ -182,16 +212,58 @@ function onImageError(): void {
 }
 
 function downloadFile(fname: string): void {
-  if (!props.result) return
-  window.open(studioApi.getFileUrl(props.result.render_id, fname), '_blank', 'noopener,noreferrer')
+  if (!displayedResult.value) return
+  window.open(studioApi.getFileUrl(displayedResult.value.render_id, fname), '_blank', 'noopener,noreferrer')
+}
+
+function recordSnapshot(res: StudioRenderResponse): void {
+  if (!res.render_id || !res.figures.length) return
+  const preview =
+    res.figures.find((f) => f.format.toLowerCase() === 'png') ??
+    res.figures.find((f) => f.format.toLowerCase() === 'svg') ??
+    res.figures[0]
+  if (!preview) return
+  const entry: SnapshotEntry = {
+    id: `${res.render_id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    renderId: res.render_id,
+    title: res.title || res.tool_id || res.render_id,
+    toolId: res.tool_id,
+    createdAt: res.created_at || Date.now(),
+    isDemo: Boolean(res.metadata?.is_demo),
+    thumbUrl: studioApi.getFileUrl(res.render_id, preview.filename, { inline: true }),
+    result: res,
+  }
+  const deduped = snapshotHistory.value.filter((item) => item.renderId !== res.render_id)
+  snapshotHistory.value = [entry, ...deduped].slice(0, MAX_SNAPSHOTS)
+}
+
+function selectSnapshot(snap: SnapshotEntry): void {
+  replayedSnapshotId.value = snap.id
+  selectedFilename.value = null
+  version.value = Date.now()
+}
+
+function toggleCompareSnapshot(snapId: string): void {
+  compareSnapshotId.value = compareSnapshotId.value === snapId ? null : snapId
+}
+
+function clearSnapshots(): void {
+  snapshotHistory.value = []
+  replayedSnapshotId.value = null
+  compareSnapshotId.value = null
 }
 
 watch(
-  () => props.result?.render_id,
-  () => {
+  () => props.result,
+  (nextRes) => {
+    replayedSnapshotId.value = null
     selectedFilename.value = pngFile.value?.filename ?? svgFile.value?.filename ?? null
     version.value = Date.now()
-  }
+    if (nextRes) {
+      recordSnapshot(nextRes)
+    }
+  },
+  { immediate: true }
 )
 
 watch(
@@ -293,6 +365,27 @@ onUnmounted(() => {
         <div class="overlay-card">{{ t('studio.stage.rendering_overlay') }}</div>
       </div>
 
+      <div v-else-if="compareSnapshot && activeFile && isImage" class="compare-grid" data-testid="studio-compare-view">
+        <div class="compare-pane">
+          <div class="compare-pane-head">
+            <span>当前视图 · {{ displayedResult?.title || displayedResult?.render_id }}</span>
+            <span class="compare-badge">{{ activeFile.format.toUpperCase() }}</span>
+          </div>
+          <div class="compare-img-box">
+            <img :src="previewUrl" :alt="activeFile.filename" class="compare-img" />
+          </div>
+        </div>
+        <div class="compare-pane">
+          <div class="compare-pane-head">
+            <span>对比快照 · {{ compareSnapshot.title }}</span>
+            <button type="button" class="compare-close-btn" @click="compareSnapshotId = null">退出对比</button>
+          </div>
+          <div class="compare-img-box">
+            <img :src="compareSnapshot.thumbUrl" :alt="compareSnapshot.title" class="compare-img" />
+          </div>
+        </div>
+      </div>
+
       <template v-else-if="activeFile && isImage">
         <img
           v-show="!loadError"
@@ -332,6 +425,50 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
+    </div>
+
+    <!-- 出图快照对比历史条 (最多保留最近 6 次渲染) -->
+    <div v-if="snapshotHistory.length > 0" class="snapshot-history-bar" data-testid="studio-snapshot-bar">
+      <div class="snap-bar-left">
+        <span class="snap-bar-title">快照历史 ({{ snapshotHistory.length }}/6)</span>
+        <div class="snap-list">
+          <div
+            v-for="snap in snapshotHistory"
+            :key="snap.id"
+            class="snap-chip"
+            :class="{
+              active: (replayedSnapshotId && replayedSnapshotId === snap.id) || (!replayedSnapshotId && props.result?.render_id === snap.renderId),
+              compared: compareSnapshotId === snap.id,
+            }"
+            :data-testid="`snapshot-item-${snap.renderId}`"
+          >
+            <button
+              type="button"
+              class="snap-main-btn"
+              :title="`回放 ${snap.title}`"
+              @click="selectSnapshot(snap)"
+            >
+              <img :src="snap.thumbUrl" :alt="snap.title" class="snap-thumb" />
+              <span class="snap-meta">
+                <span class="snap-name">{{ snap.title }}</span>
+                <span v-if="snap.isDemo" class="snap-demo-tag">DEMO</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              class="snap-cmp-btn"
+              :class="{ active: compareSnapshotId === snap.id }"
+              :data-testid="`snapshot-compare-${snap.renderId}`"
+              @click="toggleCompareSnapshot(snap.id)"
+            >
+              {{ compareSnapshotId === snap.id ? '取消对比' : '对比' }}
+            </button>
+          </div>
+        </div>
+      </div>
+      <button type="button" class="snap-clear-btn" data-testid="snapshot-clear-btn" @click="clearSnapshots">
+        清空
+      </button>
     </div>
 
     <div v-if="activeFile" class="stage-statusbar">
@@ -383,4 +520,27 @@ onUnmounted(() => {
 .meta-name { font-family: monospace; font-weight: 600; color: #0f172a; }
 .meta-sep { color: #cbd5e1; }
 .meta-hint { color: #64748b; }
+.compare-grid { position: absolute; inset: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 12px; background: #cbd5e1; }
+.compare-pane { display: flex; flex-direction: column; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; overflow: hidden; min-height: 0; }
+.compare-pane-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; font-size: 11px; font-weight: 700; color: #0f172a; }
+.compare-badge { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: #dbeafe; color: #1d4ed8; }
+.compare-close-btn { border: 1px solid #cbd5e1; background: #ffffff; color: #334155; border-radius: 4px; font-size: 10.5px; padding: 2px 7px; cursor: pointer; }
+.compare-img-box { flex: 1; display: flex; align-items: center; justify-content: center; padding: 10px; overflow: auto; background: #f8fafc; }
+.compare-img { max-width: 100%; max-height: 100%; object-fit: contain; background: #ffffff; box-shadow: 0 4px 12px rgba(15, 23, 42, 0.1); }
+.snapshot-history-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 12px; background: #ffffff; border-top: 1px solid #cbd5e1; overflow-x: auto; }
+.snap-bar-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.snap-bar-title { font-size: 11px; font-weight: 700; color: #475569; white-space: nowrap; }
+.snap-list { display: flex; align-items: center; gap: 6px; overflow-x: auto; }
+.snap-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 5px; border: 1px solid #cbd5e1; border-radius: 6px; background: #f8fafc; flex-shrink: 0; }
+.snap-chip.active { border-color: #2563eb; background: #eff6ff; }
+.snap-chip.compared { border-color: #0f766e; background: #f0fdfa; }
+.snap-main-btn { display: inline-flex; align-items: center; gap: 5px; border: none; background: transparent; padding: 0; cursor: pointer; text-align: left; }
+.snap-thumb { width: 28px; height: 22px; object-fit: cover; border-radius: 3px; border: 1px solid #e2e8f0; background: #ffffff; }
+.snap-meta { display: inline-flex; align-items: center; gap: 4px; }
+.snap-name { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; font-weight: 600; color: #1e293b; }
+.snap-demo-tag { font-size: 9px; font-weight: 700; padding: 1px 4px; border-radius: 3px; background: #fef3c7; color: #b45309; }
+.snap-cmp-btn { border: 1px solid #cbd5e1; background: #ffffff; color: #475569; border-radius: 4px; font-size: 10px; font-weight: 600; padding: 2px 5px; cursor: pointer; }
+.snap-cmp-btn.active { background: #0f766e; border-color: #0f766e; color: #ffffff; }
+.snap-clear-btn { border: 1px solid #cbd5e1; background: #f8fafc; color: #475569; border-radius: 5px; font-size: 10.5px; font-weight: 600; padding: 3px 8px; cursor: pointer; flex-shrink: 0; }
+.snap-clear-btn:hover { background: #fef2f2; color: #dc2626; border-color: #fecaca; }
 </style>

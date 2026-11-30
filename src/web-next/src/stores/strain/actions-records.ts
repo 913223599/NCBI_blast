@@ -1,5 +1,20 @@
 import { getBridge } from '../../bridge'
-import type { StrainRecord } from './types'
+import type {
+  GetHostAssayMatrixParams,
+  ListAnalysisLinksParams,
+  ListHostAssaysParams,
+  SaveAnalysisLinkPayload,
+  SaveHostAssayPayload,
+  SaveSampleBatchPayload,
+} from '../../bridge/domains/settingsAndStrain'
+import type {
+  HostAssayMatrixData,
+  HostAssayRecord,
+  SampleAnalysisLink,
+  SampleBatchRecord,
+  StrainRecord,
+  StrainRecordDetail,
+} from './types'
 import type { StrainState } from './state'
 import { markRaw } from 'vue'
 import { useCodeGenerator } from '../../composables/useCodeGenerator'
@@ -219,6 +234,12 @@ export function useRecordsActions(state: StrainState, autoSave: () => void) {
   function addRecord(record: Omit<StrainRecord, 'id' | 'addedAt'>) {
     const newRecord: StrainRecord = {
       ...record,
+      freezerId: record.freezerId || '',
+      shelfId: record.shelfId || '',
+      cabinetId: record.cabinetId || '',
+      drawerId: record.drawerId || '',
+      boxId: record.boxId || '',
+      position: record.position || '',
       id: `record_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`,
       addedAt: new Date().toISOString()
     }
@@ -230,12 +251,32 @@ export function useRecordsActions(state: StrainState, autoSave: () => void) {
       getBridge().db_save_record(newRecord, () => {
         setIsUpdating(false)
       })
-    } catch {
+    } catch (err) {
+      logger.error('保存新增样本记录失败:', err)
       setIsUpdating(false)
     }
 
     applyFilters()
     return newRecord
+  }
+
+  /** 无物理库位逻辑快速入库（批量写入并在回调完成时自动释放同步护盾） */
+  async function addLogicalRecords(recordsToAdd: Array<Partial<StrainRecord>>): Promise<boolean> {
+    if (!recordsToAdd.length) return true
+    const normalized = recordsToAdd.map((item) => ({
+      ...item,
+      freezerId: item.freezerId || '',
+      shelfId: item.shelfId || '',
+      cabinetId: item.cabinetId || '',
+      drawerId: item.drawerId || '',
+      boxId: item.boxId || '',
+      position: item.position || '',
+    }))
+    try {
+      return await addRecords(normalized)
+    } finally {
+      setIsUpdating(false)
+    }
   }
 
   /** 批量添加样本记录 (带 Promise 支持，用于链式保存) */
@@ -316,6 +357,9 @@ export function useRecordsActions(state: StrainState, autoSave: () => void) {
         }
         return r
       })
+      if (activeRecord.value && (activeRecord.value.sampleCode || activeRecord.value.accession) === sampleCode) {
+        activeRecord.value = { ...activeRecord.value, ...updates }
+      }
       invalidateLookupMaps()
       
       // 将所有更新的记录保存到数据库
@@ -333,6 +377,9 @@ export function useRecordsActions(state: StrainState, autoSave: () => void) {
       invalidateLookupMaps()
       const record = records.value.find((r: StrainRecord) => r.id === id)
       if (record) {
+        if (activeRecord.value?.id === id) {
+          activeRecord.value = record
+        }
         try {
           getBridge().db_save_record(record)
         } catch (e) {
@@ -454,12 +501,179 @@ export function useRecordsActions(state: StrainState, autoSave: () => void) {
     if (autoSave) autoSave()
   }
 
+  async function fetchRecordDetail(id: string): Promise<StrainRecordDetail | null> {
+    if (!id) return null
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.getStrainRecord !== 'function') return null
+      const res = await bridge.getStrainRecord(id)
+      if (res && res.success === false) {
+        logger.warn('获取样本详情失败:', res.error)
+        return null
+      }
+      return res
+    } catch (err) {
+      logger.error('获取样本详情异常:', err)
+      return null
+    }
+  }
+
+  async function loadHostAssays(params?: ListHostAssaysParams): Promise<HostAssayRecord[]> {
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.listHostAssays !== 'function') return []
+      const res = await bridge.listHostAssays(params)
+      if (res && res.success === false) {
+        logger.warn('查询宿主谱测定失败:', res.error)
+        return []
+      }
+      return res?.items || []
+    } catch (err) {
+      logger.error('查询宿主谱测定异常:', err)
+      return []
+    }
+  }
+
+  async function saveHostAssay(payload: SaveHostAssayPayload): Promise<HostAssayRecord | null> {
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.saveHostAssay !== 'function') return null
+      const res = await bridge.saveHostAssay(payload)
+      if (res?.success && res.item) {
+        return res.item
+      }
+      logger.warn('保存宿主谱测定失败:', res?.error || res?.detail)
+      return null
+    } catch (err) {
+      logger.error('保存宿主谱测定异常:', err)
+      return null
+    }
+  }
+
+  async function deleteHostAssay(id: string): Promise<boolean> {
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.deleteHostAssay !== 'function') return false
+      const res = await bridge.deleteHostAssay(id)
+      return Boolean(res?.success)
+    } catch (err) {
+      logger.error('删除宿主谱测定异常:', err)
+      return false
+    }
+  }
+
+  async function fetchHostAssayMatrix(params?: GetHostAssayMatrixParams): Promise<HostAssayMatrixData | null> {
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.getHostAssayMatrix !== 'function') return null
+      const res = await bridge.getHostAssayMatrix(params)
+      if (res && 'success' in res && res.success === false) {
+        logger.warn('获取宿主谱矩阵失败:', res.error)
+        return null
+      }
+      return res
+    } catch (err) {
+      logger.error('获取宿主谱矩阵异常:', err)
+      return null
+    }
+  }
+
+  async function loadAnalysisLinks(params?: ListAnalysisLinksParams): Promise<SampleAnalysisLink[]> {
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.listAnalysisLinks !== 'function') return []
+      const res = await bridge.listAnalysisLinks(params)
+      if (res && res.success === false) {
+        logger.warn('查询样本分析联动失败:', res.error)
+        return []
+      }
+      return res?.items || []
+    } catch (err) {
+      logger.error('查询样本分析联动异常:', err)
+      return []
+    }
+  }
+
+  async function saveAnalysisLink(payload: SaveAnalysisLinkPayload): Promise<SampleAnalysisLink | null> {
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.saveAnalysisLink !== 'function') return null
+      const res = await bridge.saveAnalysisLink(payload)
+      if (res?.success && res.item) {
+        return res.item
+      }
+      logger.warn('保存样本分析联动失败:', res?.error || res?.detail)
+      return null
+    } catch (err) {
+      logger.error('保存样本分析联动异常:', err)
+      return null
+    }
+  }
+
+  async function deleteAnalysisLink(id: string): Promise<boolean> {
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.deleteAnalysisLink !== 'function') return false
+      const res = await bridge.deleteAnalysisLink(id)
+      return Boolean(res?.success)
+    } catch (err) {
+      logger.error('删除样本分析联动异常:', err)
+      return false
+    }
+  }
+
+  async function loadSampleBatches(sampleId: string): Promise<SampleBatchRecord[]> {
+    if (!sampleId) return []
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.listSampleBatches !== 'function') return []
+      const res = await bridge.listSampleBatches(sampleId)
+      if (res && res.success === false) {
+        logger.warn('查询样本批次失败:', res.error)
+        return []
+      }
+      return res?.items || []
+    } catch (err) {
+      logger.error('查询样本批次异常:', err)
+      return []
+    }
+  }
+
+  async function saveSampleBatch(payload: SaveSampleBatchPayload): Promise<SampleBatchRecord | null> {
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.saveSampleBatch !== 'function') return null
+      const res = await bridge.saveSampleBatch(payload)
+      if (res?.success && res.item) {
+        return res.item
+      }
+      logger.warn('保存样本批次失败:', res?.error || res?.detail)
+      return null
+    } catch (err) {
+      logger.error('保存样本批次异常:', err)
+      return null
+    }
+  }
+
+  async function deleteSampleBatch(batchId: string): Promise<boolean> {
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.deleteSampleBatch !== 'function') return false
+      const res = await bridge.deleteSampleBatch(batchId)
+      return Boolean(res?.success)
+    } catch (err) {
+      logger.error('删除样本批次异常:', err)
+      return false
+    }
+  }
+
   return {
     applyFilters,
     toggleSort,
     resetFilters,
     searchByCategory,
     addRecord,
+    addLogicalRecords,
     addRecords,
     updateRecord,
     removeRecord,
@@ -469,6 +683,17 @@ export function useRecordsActions(state: StrainState, autoSave: () => void) {
     selectAll,
     clearSelection,
     recalibrateCounters,
+    fetchRecordDetail,
+    loadHostAssays,
+    saveHostAssay,
+    deleteHostAssay,
+    fetchHostAssayMatrix,
+    loadAnalysisLinks,
+    saveAnalysisLink,
+    deleteAnalysisLink,
+    loadSampleBatches,
+    saveSampleBatch,
+    deleteSampleBatch,
     async clearAll() {
       const bridge = getBridge()
       await bridge.db_clear_all()

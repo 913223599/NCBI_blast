@@ -3,9 +3,12 @@
  * AssemblyView - 基因组组装工作台
  * 委托 AnalysisWorkbenchShell (layoutMode="full") 实现全高双栏独立滚动，全面对接 NGCS 引擎。
  */
-import { computed, onMounted, ref } from 'vue';
+import { computed, onActivated, onMounted, ref, watch } from 'vue';
+import { getActivePinia } from 'pinia';
 import AnalysisWorkbenchShell from '../components/workbench/AnalysisWorkbenchShell.vue';
 import { useI18n } from '../locales';
+import { useWorkflowBusStore } from '../stores/workflowBus';
+import { recordSampleAnalysisLink } from '../utils/analysisLinkRecorder';
 import { useAssembly } from './Assembly/composables/useAssembly';
 import AssemblyHistory from './Assembly/components/AssemblyHistory.vue';
 import AssemblySetup from './Assembly/components/AssemblySetup.vue';
@@ -36,11 +39,65 @@ const {
 
 const { t } = useI18n();
 const showSetupForm = ref<boolean>(false);
+const pendingSampleId = ref<string>('');
+const pendingTargetTaskId = ref<string>('');
+const taskSampleMap = new Map<string, string>();
+
+function getWorkflowBusSafe() {
+  return getActivePinia() ? useWorkflowBusStore() : null;
+}
+
+function consumeAssemblyHandoff(): void {
+  const bus = getWorkflowBusSafe();
+  if (!bus) return;
+  const artifact = bus.consume('assembly');
+  if (!artifact) return;
+
+  const sid = artifact.sampleId || artifact.sampleIds?.[0] || '';
+  if (sid) {
+    pendingSampleId.value = sid;
+  }
+
+  if (artifact.sourceModule === 'strain' && artifact.metadata?.linkId && artifact.sourceTaskId) {
+    pendingTargetTaskId.value = artifact.sourceTaskId;
+    if (historyTasks.value.some((item) => item.id === artifact.sourceTaskId)) {
+      showSetupForm.value = false;
+      void loadTaskResult(artifact.sourceTaskId);
+      pendingTargetTaskId.value = '';
+    }
+    return;
+  }
+
+  showSetupForm.value = true;
+}
+
+watch(
+  () => getWorkflowBusSafe()?.pendingByTarget.assembly,
+  (pending) => {
+    if (pending) {
+      consumeAssemblyHandoff();
+    }
+  },
+  { immediate: true }
+);
+
+onActivated(() => {
+  consumeAssemblyHandoff();
+});
 
 onMounted(async () => {
   await fetchHistory();
+  if (pendingTargetTaskId.value) {
+    const targetId = pendingTargetTaskId.value;
+    pendingTargetTaskId.value = '';
+    if (historyTasks.value.some((item) => item.id === targetId)) {
+      showSetupForm.value = false;
+      await loadTaskResult(targetId);
+      return;
+    }
+  }
   const firstTask = historyTasks.value[0];
-  if (firstTask && !activeTaskId.value) {
+  if (firstTask && !activeTaskId.value && !showSetupForm.value) {
     await loadTaskResult(firstTask.id);
   } else if (historyTasks.value.length === 0) {
     showSetupForm.value = true;
@@ -49,8 +106,13 @@ onMounted(async () => {
 
 async function onRunTask(params: AssemblyRunParams) {
   showSetupForm.value = false;
+  const sid = (params as AssemblyRunParams & { sample_id?: string }).sample_id || pendingSampleId.value;
   try {
     await submitTask(params);
+    if (sid && currentTask.value?.id) {
+      taskSampleMap.set(currentTask.value.id, sid);
+      pendingSampleId.value = '';
+    }
   } catch {
     // 错误已在 composable 中处理
   }
@@ -63,6 +125,7 @@ async function onSelectHistory(item: AssemblyTaskItem) {
 
 function onStartNew() {
   showSetupForm.value = true;
+  pendingSampleId.value = '';
   activeTaskId.value = '';
   currentTask.value = null;
   resultData.value = null;
@@ -93,6 +156,36 @@ const viewState = computed(() => {
   if (isFailedOrAbortedStatus(currentTask.value.status)) return 'failed';
   return 'results';
 });
+
+watch(
+  [
+    () => viewState.value,
+    () => currentTask.value?.id,
+    () => currentTask.value?.status,
+    () => resultData.value?.task_id,
+    () => resultData.value?.fasta_path,
+  ],
+  ([state]) => {
+    if (state !== 'results' || !currentTask.value) return;
+    const task = currentTask.value;
+    if (task.status !== 'completed' && resultData.value?.status !== 'completed') return;
+    if (!resultData.value || resultData.value.task_id !== task.id) return;
+    const sampleId = task.sample_id || taskSampleMap.get(task.id) || '';
+    if (!sampleId) return;
+    void recordSampleAnalysisLink({
+      sampleId,
+      module: 'assembly',
+      taskId: task.id,
+      taskName: task.name || task.id,
+      status: 'completed',
+      resultPath: resultData.value.fasta_path || '',
+      metadata: {
+        summary: resultData.value.stats || task.results || {},
+      },
+    });
+  },
+  { immediate: true }
+);
 
 async function handleDeleteTask(taskId: string) {
   await deleteTask(taskId);

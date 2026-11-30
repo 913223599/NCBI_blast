@@ -5,7 +5,29 @@ import { useSyncActions } from './actions-sync'
 import { useRecordsActions } from './actions-records'
 import { useFreezerActions } from './actions-freezer'
 import { useImportActions } from './actions-import'
-import type { PendingBlastDraft, SearchFilters, StrainRecord } from './types'
+import type {
+  HostAssayMatrixData,
+  HostAssayRecord,
+  PendingBlastDraft,
+  SampleAnalysisLink,
+  SampleBatchRecord,
+  SampleCategory,
+  SearchFilters,
+  StrainRecord,
+  StrainRecordDetail,
+} from './types'
+
+export type {
+  HostAssayMatrixData,
+  HostAssayRecord,
+  PendingBlastDraft,
+  SampleAnalysisLink,
+  SampleBatchRecord,
+  SampleCategory,
+  SearchFilters,
+  StrainRecord,
+  StrainRecordDetail,
+}
 
 export const useStrainStore = defineStore('strain', () => {
   // 1. 初始化基础状态
@@ -17,15 +39,22 @@ export const useStrainStore = defineStore('strain', () => {
   const autoSaveProxy = () => {
     if (realAutoSave) realAutoSave()
   }
+  let realRefreshDatabase: (() => Promise<void>) | null = null
+  const refreshDatabaseProxy = async () => {
+    if (realRefreshDatabase) {
+      await realRefreshDatabase()
+    }
+  }
 
   // 3. 初始化各模块 Actions
   const recordsModule = useRecordsActions(s, autoSaveProxy)
   const freezerModule = useFreezerActions(s)
-  const importModule = useImportActions(s)
+  const importModule = useImportActions(s, refreshDatabaseProxy)
   const syncModule = useSyncActions(s, recordsModule, freezerModule)
 
   // 绑定真正的实现
   realAutoSave = syncModule.autoSave
+  realRefreshDatabase = () => syncModule.initFromDatabase(true)
 
   // 启动同步监听
   syncModule.setupSync()

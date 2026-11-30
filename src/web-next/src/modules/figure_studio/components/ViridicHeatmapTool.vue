@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, onMounted, ref, watch } from 'vue'
+import { getActivePinia } from 'pinia'
 import SearchableSampleSelect, { type SampleOption } from '../../../components/common/SearchableSampleSelect.vue'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
+import { useWorkflowBusStore } from '../../../stores/workflowBus'
+import { createLogger } from '../../../utils/logger'
 import { studioApi } from '../api/studioApi'
 import type { StudioPaletteType, StudioPhyloSourceItem, StudioRenderResponse } from '../types/studio'
 import StudioPreviewStage from './StudioPreviewStage.vue'
 
+const log = createLogger('ViridicHeatmapTool')
 const { t } = useI18n()
 const appStore = useAppStore()
 const phyloJobs = ref<StudioPhyloSourceItem[]>([])
@@ -21,6 +25,56 @@ const loading = ref<boolean>(false)
 const renderResult = ref<StudioRenderResponse | null>(null)
 
 const hasValidInput = computed(() => Boolean(selectedJobId.value))
+
+function getWorkflowBusSafe() {
+  return getActivePinia() ? useWorkflowBusStore() : null
+}
+
+function consumeWorkflowViridic(): void {
+  const bus = getWorkflowBusSafe()
+  if (!bus) return
+  try {
+    const artifact = bus.consume('studio_viridic')
+    if (!artifact) return
+
+    const jobId =
+      (typeof artifact.metadata?.phyloJobId === 'string' && artifact.metadata.phyloJobId) ||
+      artifact.sourceTaskId ||
+      ''
+    let applied = false
+    if (jobId) {
+      selectedJobId.value = jobId
+      applied = true
+    }
+
+    if (artifact.metadata?.mode === 'viridic_dual' || artifact.metadata?.mode === 'tree_triangle') {
+      mode.value = artifact.metadata.mode
+    }
+    if (typeof artifact.metadata?.title === 'string' && artifact.metadata.title.trim()) {
+      title.value = artifact.metadata.title.trim()
+    }
+
+    if (applied) {
+      appStore.showNotification(`已载入工作流传递的 VIRIDIC 分析任务: ${artifact.label}`, 'info')
+    }
+  } catch (err) {
+    log.warn('消费工作流总线 VIRIDIC 负载失败:', err)
+  }
+}
+
+watch(
+  () => getWorkflowBusSafe()?.pendingByTarget.studio_viridic,
+  (pending) => {
+    if (pending) {
+      consumeWorkflowViridic()
+    }
+  },
+  { immediate: true }
+)
+
+onActivated(() => {
+  consumeWorkflowViridic()
+})
 
 const phyloSelectOptions = computed<SampleOption[]>(() =>
   phyloJobs.value.map((j) => ({

@@ -22,16 +22,99 @@
         </div>
       </div>
 
+      <!-- 顶部发起分析动作区 -->
+      <div v-if="!isEditing" class="dispatch-bar" data-testid="detail-dispatch-bar">
+        <span class="dispatch-label">发起分析</span>
+        <div class="dispatch-actions">
+          <button
+            type="button"
+            class="dispatch-btn"
+            data-testid="dispatch-annotation"
+            :disabled="Boolean(dispatchingTarget)"
+            @click="handleDispatchAnalysis('annotation')"
+          >
+            功能注释
+          </button>
+          <button
+            type="button"
+            class="dispatch-btn"
+            data-testid="dispatch-phage-discovery"
+            :disabled="Boolean(dispatchingTarget)"
+            @click="handleDispatchAnalysis('phage_discovery')"
+          >
+            前噬菌体扫描
+          </button>
+          <button
+            type="button"
+            class="dispatch-btn"
+            data-testid="dispatch-phage-structure"
+            :disabled="Boolean(dispatchingTarget)"
+            @click="handleDispatchAnalysis('phage_structure')"
+          >
+            噬菌体结构预测
+          </button>
+          <button
+            type="button"
+            class="dispatch-btn"
+            data-testid="dispatch-phylo"
+            :disabled="Boolean(dispatchingTarget)"
+            @click="handleDispatchAnalysis('phylo')"
+          >
+            系统发育树
+          </button>
+        </div>
+      </div>
+
+      <!-- 详情资产 Tabs -->
+      <div v-if="!isEditing" class="detail-tabs" data-testid="detail-asset-tabs">
+        <button
+          type="button"
+          class="detail-tab-btn"
+          :class="{ active: activeTab === 'overview' }"
+          data-testid="tab-overview"
+          @click="activeTab = 'overview'"
+        >
+          基本档案
+        </button>
+        <button
+          type="button"
+          class="detail-tab-btn"
+          :class="{ active: activeTab === 'assays' }"
+          data-testid="tab-assays"
+          @click="activeTab = 'assays'"
+        >
+          宿主裂解谱 / EOP ({{ hostAssays.length }})
+        </button>
+        <button
+          type="button"
+          class="detail-tab-btn"
+          :class="{ active: activeTab === 'batches' }"
+          data-testid="tab-batches"
+          @click="activeTab = 'batches'"
+        >
+          传代批次与效价 ({{ sampleBatches.length }})
+        </button>
+        <button
+          type="button"
+          class="detail-tab-btn"
+          :class="{ active: activeTab === 'links' }"
+          data-testid="tab-links"
+          @click="activeTab = 'links'"
+        >
+          关联生信分析 ({{ analysisLinks.length }})
+        </button>
+      </div>
+
       <div class="wb-dialog-body">
         <div class="position-banner">
           <div class="position-icon">定位</div>
           <div class="position-details">
             <div class="position-path">{{ positionPath }}</div>
-            <div class="position-label">位置：{{ record.position }}</div>
+            <div class="position-label">位置：{{ record.position || '未分配物理库位' }}</div>
           </div>
         </div>
 
-        <div v-if="!isEditing" class="view-mode">
+        <div v-if="!isEditing && activeTab === 'overview'" class="view-mode">
           <div class="info-section">
             <h4 class="section-label">基本信息</h4>
             <div class="info-grid">
@@ -93,7 +176,7 @@
             <div class="info-grid">
               <div class="info-item">
                 <span class="label">宿主</span>
-                <span class="value">{{ record.host || '-' }}</span>
+                <span class="value">{{ record.host || String(record.metadata?.hostStrain || '-') }}</span>
               </div>
               <div class="info-item">
                 <span class="label">来源国家</span>
@@ -110,10 +193,10 @@
             </div>
           </div>
 
-          <div v-if="record.sequence" class="info-section">
+          <div v-if="resolvedSequenceText" class="info-section">
             <h4 class="section-label">基础序列 (预览)</h4>
             <div class="wb-surface-muted">
-              <pre class="sequence-text">{{ record.sequence }}</pre>
+              <pre class="sequence-text">{{ resolvedSequenceText }}</pre>
             </div>
           </div>
 
@@ -184,6 +267,266 @@
               <div class="info-item">
                 <span class="label">记录 ID</span>
                 <span class="value mono">{{ record.id }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: 宿主裂解谱 / EOP -->
+        <div v-else-if="!isEditing && activeTab === 'assays'" class="asset-tab-panel" data-testid="panel-assays">
+          <div class="inline-asset-form">
+            <h4 class="section-label">录入宿主裂解谱测定</h4>
+            <div class="asset-form-grid">
+              <div class="mini-group">
+                <label>宿主名称 *</label>
+                <input
+                  v-model="newAssay.host_name"
+                  data-testid="assay-host-input"
+                  class="wb-input full-w"
+                  placeholder="如：E. coli MG1655"
+                />
+              </div>
+              <div class="mini-group">
+                <label>宿主物种</label>
+                <input
+                  v-model="newAssay.host_species"
+                  data-testid="assay-species-input"
+                  class="wb-input full-w"
+                  placeholder="如：Escherichia coli"
+                />
+              </div>
+              <div class="mini-group">
+                <label>测定法</label>
+                <select v-model="newAssay.assay_type" data-testid="assay-type-select" class="wb-select full-w">
+                  <option value="spot">点斑法 (spot)</option>
+                  <option value="eop">成斑率 (eop)</option>
+                  <option value="liquid">液体裂解 (liquid)</option>
+                </select>
+              </div>
+              <div class="mini-group">
+                <label>裂解评分 (0-3)</label>
+                <select v-model.number="newAssay.lysis_score" data-testid="assay-score-select" class="wb-select full-w">
+                  <option :value="0">0 - 无裂解 (-)</option>
+                  <option :value="1">1 - 浑浊微弱 (+)</option>
+                  <option :value="2">2 - 半透明 (++)</option>
+                  <option :value="3">3 - 清晰透明 (+++)</option>
+                </select>
+              </div>
+              <div class="mini-group">
+                <label>EOP 效价比</label>
+                <input
+                  v-model="newAssay.eop"
+                  data-testid="assay-eop-input"
+                  class="wb-input full-w"
+                  placeholder="如：0.85"
+                />
+              </div>
+              <div class="mini-group">
+                <label>噬斑直径 (mm)</label>
+                <input
+                  v-model="newAssay.plaque_diameter_mm"
+                  data-testid="assay-plaque-input"
+                  class="wb-input full-w"
+                  placeholder="如：2.4"
+                />
+              </div>
+              <div class="mini-group">
+                <label>晕环直径 (mm)</label>
+                <input
+                  v-model="newAssay.halo_diameter_mm"
+                  data-testid="assay-halo-input"
+                  class="wb-input full-w"
+                  placeholder="如：4.5"
+                />
+              </div>
+              <div class="mini-group">
+                <label>备注</label>
+                <input v-model="newAssay.notes" class="wb-input full-w" placeholder="可选备注" />
+              </div>
+            </div>
+            <div class="mini-actions">
+              <button
+                type="button"
+                class="btn-save"
+                data-testid="assay-submit-btn"
+                :disabled="!newAssay.host_name.trim()"
+                @click="handleSaveAssay"
+              >
+                保存测定记录
+              </button>
+            </div>
+          </div>
+
+          <div class="asset-list">
+            <div v-if="assaysLoading" class="gene-empty">正在加载宿主谱测定记录...</div>
+            <div v-else-if="hostAssays.length === 0" class="gene-empty">暂无宿主裂解谱测定记录</div>
+            <div v-for="assay in hostAssays" :key="assay.id" class="asset-item" data-testid="assay-row">
+              <div class="asset-item-main">
+                <div class="asset-item-title">
+                  <span class="gene-name">{{ assay.host_name }}</span>
+                  <span class="asset-chip">{{ assay.assay_type }}</span>
+                  <span class="asset-chip score">Score: {{ assay.lysis_score }}</span>
+                  <span v-if="assay.eop !== null && assay.eop !== undefined" class="asset-chip">EOP: {{ assay.eop }}</span>
+                </div>
+                <div class="asset-item-sub">
+                  <span v-if="assay.host_species">物种: {{ assay.host_species }}</span>
+                  <span v-if="assay.plaque_diameter_mm !== null && assay.plaque_diameter_mm !== undefined">
+                    噬斑: {{ assay.plaque_diameter_mm }} mm
+                  </span>
+                  <span v-if="assay.halo_diameter_mm !== null && assay.halo_diameter_mm !== undefined">
+                    晕环: {{ assay.halo_diameter_mm }} mm
+                  </span>
+                  <span v-if="assay.notes">{{ assay.notes }}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="btn-gene-del"
+                data-testid="assay-delete-btn"
+                @click="handleDeleteAssay(assay.id)"
+              >
+                删除
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 3: 传代批次与效价 -->
+        <div v-else-if="!isEditing && activeTab === 'batches'" class="asset-tab-panel" data-testid="panel-batches">
+          <div class="inline-asset-form">
+            <h4 class="section-label">登记传代批次与效价</h4>
+            <div class="asset-form-grid">
+              <div class="mini-group">
+                <label>批次编号 *</label>
+                <input
+                  v-model="newBatch.batch_code"
+                  data-testid="batch-code-input"
+                  class="wb-input full-w"
+                  placeholder="如：B2026-P3"
+                />
+              </div>
+              <div class="mini-group">
+                <label>传代代次</label>
+                <input
+                  v-model.number="newBatch.passage_number"
+                  data-testid="batch-passage-input"
+                  type="number"
+                  min="0"
+                  class="wb-input full-w"
+                />
+              </div>
+              <div class="mini-group">
+                <label>初始效价</label>
+                <input
+                  v-model="newBatch.initial_titer"
+                  data-testid="batch-initial-titer-input"
+                  class="wb-input full-w"
+                  placeholder="如：1e10"
+                />
+              </div>
+              <div class="mini-group">
+                <label>当前效价</label>
+                <input
+                  v-model="newBatch.current_titer"
+                  data-testid="batch-current-titer-input"
+                  class="wb-input full-w"
+                  placeholder="如：8e9"
+                />
+              </div>
+              <div class="mini-group">
+                <label>效价单位</label>
+                <input v-model="newBatch.titer_unit" class="wb-input full-w" placeholder="PFU/mL" />
+              </div>
+              <div class="mini-group">
+                <label>保存温度</label>
+                <input
+                  v-model="newBatch.storage_temp"
+                  data-testid="batch-temp-input"
+                  class="wb-input full-w"
+                  placeholder="如：-80°C / 4°C"
+                />
+              </div>
+            </div>
+            <div class="mini-actions">
+              <button
+                type="button"
+                class="btn-save"
+                data-testid="batch-submit-btn"
+                :disabled="!newBatch.batch_code.trim()"
+                @click="handleSaveBatch"
+              >
+                保存传代批次
+              </button>
+            </div>
+          </div>
+
+          <div class="asset-list">
+            <div v-if="batchesLoading" class="gene-empty">正在加载传代批次记录...</div>
+            <div v-else-if="sampleBatches.length === 0" class="gene-empty">暂无传代批次记录</div>
+            <div v-for="batch in sampleBatches" :key="batch.id" class="asset-item" data-testid="batch-row">
+              <div class="asset-item-main">
+                <div class="asset-item-title">
+                  <span class="gene-name mono">{{ batch.batch_code }}</span>
+                  <span class="asset-chip">P{{ batch.passage_number }}</span>
+                  <span v-if="batch.storage_temp" class="asset-chip">{{ batch.storage_temp }}</span>
+                </div>
+                <div class="asset-item-sub">
+                  <span v-if="batch.initial_titer !== null && batch.initial_titer !== undefined">
+                    初始: {{ batch.initial_titer }} {{ batch.titer_unit }}
+                  </span>
+                  <span v-if="batch.current_titer !== null && batch.current_titer !== undefined">
+                    当前: {{ batch.current_titer }} {{ batch.titer_unit }}
+                  </span>
+                  <span v-if="batch.notes">{{ batch.notes }}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="btn-gene-del"
+                data-testid="batch-delete-btn"
+                @click="handleDeleteBatch(batch.id)"
+              >
+                删除
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 4: 关联生信分析 -->
+        <div v-else-if="!isEditing && activeTab === 'links'" class="asset-tab-panel" data-testid="panel-links">
+          <div class="asset-list">
+            <div v-if="linksLoading" class="gene-empty">正在加载关联生信分析记录...</div>
+            <div v-else-if="analysisLinks.length === 0" class="gene-empty">
+              暂无关联生信分析任务，可通过顶部「发起分析」一键流转。
+            </div>
+            <div v-for="link in analysisLinks" :key="link.id" class="asset-item" data-testid="link-row">
+              <div class="asset-item-main">
+                <div class="asset-item-title">
+                  <span class="gene-name">{{ link.task_name || link.task_id }}</span>
+                  <span class="asset-chip">{{ link.module }}</span>
+                  <span class="asset-chip status">{{ link.status }}</span>
+                </div>
+                <div class="asset-item-sub">
+                  <span>摘要: {{ formatLinkSummary(link) }}</span>
+                </div>
+              </div>
+              <div class="gene-actions">
+                <button
+                  type="button"
+                  class="wb-btn-link"
+                  data-testid="link-open-btn"
+                  @click="openAnalysisLinkResult(link)"
+                >
+                  查看结果
+                </button>
+                <button
+                  type="button"
+                  class="btn-gene-del"
+                  data-testid="link-delete-btn"
+                  @click="handleDeleteLink(link.id)"
+                >
+                  移除
+                </button>
               </div>
             </div>
           </div>
@@ -268,9 +611,9 @@
           <div class="form-section">
             <h4 class="section-label">来源信息</h4>
             <div class="form-row">
-              <div class="form-group">
+              <div v-if="editForm.sampleType !== 'Phage'" class="form-group">
                 <label>宿主</label>
-                <input v-model="editForm.host" class="wb-input full-w" placeholder="例如：Human" />
+                <input v-model="editForm.host" data-testid="detail-common-host-input" class="wb-input full-w" placeholder="例如：Human" />
               </div>
               <div class="form-group">
                 <label>来源国家</label>
@@ -328,9 +671,20 @@ const emit = defineEmits<{
 }>()
 
 const {
+  activeTab,
   isEditing,
   openDropdown,
   associatedSequences,
+  resolvedSequenceText,
+  dispatchingTarget,
+  hostAssays,
+  assaysLoading,
+  newAssay,
+  sampleBatches,
+  batchesLoading,
+  newBatch,
+  analysisLinks,
+  linksLoading,
   showAddGeneForm,
   newGene,
   editForm,
@@ -352,20 +706,94 @@ const {
   handleAddGene,
   handleDeleteGene,
   copySeq,
+  handleSaveAssay,
+  handleDeleteAssay,
+  handleSaveBatch,
+  handleDeleteBatch,
+  handleDeleteLink,
+  handleDispatchAnalysis,
+  openAnalysisLinkResult,
+  formatLinkSummary,
 } = useSampleDetail(props, emit)
 </script>
 
 <style scoped>
-.detail-dialog { width: 640px; }
+.detail-dialog { width: 720px; }
 .header-left, .header-actions, .gene-main, .gene-actions, .mini-actions { display: flex; align-items: center; gap: 10px; }
 .icon-wrapper { width: 40px; height: 40px; background: linear-gradient(135deg, #f0fdf4, #dcfce7); border-radius: 10px; }
 .dialog-title { font-size: 1.1rem; font-weight: 800; color: #0f172a; margin: 0 0 2px; }
 .dialog-subtitle { font-size: 0.75rem; color: #64748b; margin: 0; }
 .btn-save { padding: 6px 12px; border-radius: 6px; font-size: 0.8rem; font-weight: 600; border: none; color: #ffffff; background: #10b981; cursor: pointer; }
-.btn-save:hover { background: #059669; }
+.btn-save:hover:not(:disabled) { background: #059669; }
+.btn-save:disabled { opacity: 0.55; cursor: not-allowed; }
 .footer-btn { padding: 9px 22px; font-size: 0.9rem; }
 .close-btn { background: none; border: none; color: #94a3b8; cursor: pointer; padding: 6px 8px; border-radius: 6px; }
 .close-btn:hover { background: #f1f5f9; color: #1e293b; }
+
+.dispatch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 24px;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+  flex-wrap: wrap;
+}
+.dispatch-label {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #334155;
+}
+.dispatch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.dispatch-btn {
+  padding: 5px 11px;
+  border-radius: 6px;
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.dispatch-btn:hover:not(:disabled) {
+  background: #dbeafe;
+  border-color: #2563eb;
+}
+.dispatch-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.detail-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 8px 24px 0;
+  background: #ffffff;
+  border-bottom: 1px solid #e2e8f0;
+}
+.detail-tab-btn {
+  padding: 8px 14px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: #64748b;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.detail-tab-btn:hover {
+  color: #0f172a;
+}
+.detail-tab-btn.active {
+  color: #2563eb;
+  border-bottom-color: #2563eb;
+}
+
 .position-banner { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 12px 16px; margin-bottom: 20px; display: flex; align-items: center; gap: 12px; }
 .position-icon { font-size: 0.82rem; font-weight: 700; color: #1d4ed8; }
 .position-details { flex: 1; }
@@ -381,7 +809,7 @@ const {
 .info-item.full-width { grid-column: 1 / -1; }
 .info-item .label { font-size: 0.75rem; font-weight: 600; color: #94a3b8; text-transform: uppercase; }
 .info-item .value { font-size: 0.9rem; color: #1e293b; font-weight: 500; }
-.info-item .value.mono, .sequence-text { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+.info-item .value.mono, .sequence-text, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
 .form-group label { font-size: 0.8rem; font-weight: 600; color: #475569; }
 .required { color: #dc2626; }
 .full-w { width: 100%; }
@@ -389,7 +817,7 @@ const {
 .type-badge.dna { background: #dbeafe; color: #1e40af; }
 .type-badge.rna { background: #fce7f3; color: #be185d; }
 .type-badge.protein { background: #fef3c7; color: #92400e; }
-.sequence-text { margin: 0; font-size: 0.84rem; line-height: 1.6; color: #1e293b; white-space: pre-wrap; word-break: break-all; }
+.sequence-text { margin: 0; font-size: 0.84rem; line-height: 1.6; color: #1e293b; white-space: pre-wrap; word-break: break-all; max-height: 180px; overflow-y: auto; }
 .metadata-section { background: #f8fafc; border-radius: 12px; padding: 16px; border: 1px solid #e2e8f0; }
 .sample-type-badge, .type-tag { display: inline-flex; align-items: center; background: #ffffff; border: 1px solid #e2e8f0; padding: 4px 10px; border-radius: 20px; font-size: 0.78rem; font-weight: 700; color: #475569; }
 .badge-group { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
@@ -410,13 +838,23 @@ const {
 .form-grid-mini { display: grid; grid-template-columns: 120px 1fr; gap: 12px; }
 .mini-group label { display: block; font-size: 0.72rem; color: #64748b; margin-bottom: 4px; }
 .mini-actions { justify-content: flex-end; margin-top: 12px; }
-.gene-list { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+.gene-list, .asset-list { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
 .gene-empty { text-align: center; font-size: 0.8rem; color: #94a3b8; padding: 12px; }
-.gene-item { display: flex; justify-content: space-between; align-items: center; background: #ffffff; padding: 10px 14px; border-radius: 8px; border: 1px solid #fce7f3; }
+.gene-item, .asset-item { display: flex; justify-content: space-between; align-items: center; background: #ffffff; padding: 10px 14px; border-radius: 8px; border: 1px solid #e2e8f0; gap: 12px; }
 .gene-badge { background: #db2777; color: #ffffff; font-size: 0.65rem; font-weight: 800; padding: 2px 6px; border-radius: 4px; }
 .gene-title-row { display: flex; flex-direction: column; }
 .gene-name { font-size: 0.85rem; font-weight: 700; color: #334155; }
 .gene-len { font-size: 0.7rem; color: #94a3b8; }
 .btn-gene-del { background: none; border: none; font-size: 0.75rem; color: #ef4444; cursor: pointer; padding: 2px 4px; }
 .mt-2 { margin-top: 8px; }
+
+.asset-tab-panel { display: flex; flex-direction: column; gap: 14px; }
+.inline-asset-form { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; }
+.asset-form-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+.asset-item-main { flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.asset-item-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.asset-item-sub { display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.76rem; color: #64748b; }
+.asset-chip { font-size: 0.7rem; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: #f1f5f9; color: #475569; }
+.asset-chip.score { background: #dcfce7; color: #166534; }
+.asset-chip.status { background: #dbeafe; color: #1e40af; }
 </style>

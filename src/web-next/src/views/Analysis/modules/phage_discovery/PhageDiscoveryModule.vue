@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onActivated, ref, watch } from 'vue'
+import { getActivePinia } from 'pinia'
 import AnalysisWorkbenchShell from '../../../../components/workbench/AnalysisWorkbenchShell.vue'
+import { useWorkflowBusStore, type ArtifactRef } from '../../../../stores/workflowBus'
+import { recordSampleAnalysisLink } from '../../../../utils/analysisLinkRecorder'
 import { createLogger } from '../../../../utils/logger'
 import { notifyUser } from '../../../../utils/notify'
 import { usePhageDiscovery } from './composables/usePhageDiscovery'
-import type { PhageContigOverlayData } from './types'
+import type { PhageContigOverlayData, PhageScanForm, PhageTaskRecord } from './types'
 import PhageDiscoveryHistory from './components/PhageDiscoveryHistory.vue'
 import PhageDiscoveryProgress from './components/PhageDiscoveryProgress.vue'
 import PhageDiscoveryQueueCard from './components/PhageDiscoveryQueueCard.vue'
@@ -68,6 +71,92 @@ const overlayData = ref<PhageContigOverlayData | null>(null)
 const isOverlayLoading = ref<boolean>(false)
 const overlayCache = new Map<string, PhageContigOverlayData>()
 let activeOverlayRequestKey = ''
+const pendingSampleId = ref<string>('')
+const taskSampleMap = new Map<string, string>()
+
+function getWorkflowBusSafe() {
+  return getActivePinia() ? useWorkflowBusStore() : null
+}
+
+function handleIncomingHandoffPreview(pending: ArtifactRef): void {
+  const sid = pending.sampleId || pending.sampleIds?.[0] || ''
+  if (sid) {
+    pendingSampleId.value = sid
+  }
+  if (currentTask.value !== null) {
+    startNewTask()
+  }
+}
+
+watch(
+  () => getWorkflowBusSafe()?.pendingByTarget.phage_discovery,
+  (pending) => {
+    if (pending) {
+      handleIncomingHandoffPreview(pending)
+    }
+  },
+  { immediate: true }
+)
+
+onActivated(() => {
+  const pending = getWorkflowBusSafe()?.peek('phage_discovery')
+  if (pending) {
+    handleIncomingHandoffPreview(pending)
+  }
+})
+
+watch(
+  [
+    () => viewState.value,
+    () => currentTask.value?.task_id,
+    () => currentTask.value?.status,
+    () => currentResult.value?.task_id,
+  ],
+  ([state]) => {
+    if (state !== 'results' || !currentTask.value || currentTask.value.status !== 'completed') {
+      return
+    }
+    const task = currentTask.value
+    if (!currentResult.value || currentResult.value.task_id !== task.task_id) {
+      return
+    }
+    const sampleId =
+      (task as PhageTaskRecord & { sample_id?: string }).sample_id ||
+      taskSampleMap.get(task.task_id) ||
+      ''
+    if (!sampleId) return
+    void recordSampleAnalysisLink({
+      sampleId,
+      module: 'phage_discovery',
+      taskId: task.task_id,
+      taskName: task.task_name || task.task_id,
+      status: 'completed',
+      resultPath:
+        task.result_path ||
+        currentResult.value.files?.gbk ||
+        currentResult.value.files?.fasta ||
+        '',
+      metadata: {
+        summary: currentResult.value.summary || task.summary || {},
+      },
+    })
+  },
+  { immediate: true }
+)
+
+async function handleSubmitTask(form: PhageScanForm & { sample_id?: string }): Promise<void> {
+  const sid = form.sample_id || pendingSampleId.value
+  await submitTask(form)
+  if (sid && currentTask.value?.task_id) {
+    taskSampleMap.set(currentTask.value.task_id, sid)
+    pendingSampleId.value = ''
+  }
+}
+
+function handleStartNewTask(): void {
+  pendingSampleId.value = ''
+  startNewTask()
+}
 
 async function loadOverlayForContig(contigId?: string): Promise<void> {
   const taskId = currentTask.value?.task_id
@@ -191,8 +280,8 @@ function handleOpenStructure(regionIndex?: number): void {
     :failed-message="currentTask?.error_msg || currentTask?.current_step || ''"
     failed-retry-label="返回新建扫描"
     :is-cancelled="currentTask?.status !== 'failed'"
-    @new-task="startNewTask"
-    @retry="startNewTask"
+    @new-task="handleStartNewTask"
+    @retry="handleStartNewTask"
   >
     <template #sidebar-icon>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2">
@@ -219,7 +308,7 @@ function handleOpenStructure(regionIndex?: number): void {
         :is-queue-busy="isQueueBusy"
         :inspected-contigs="inspectedContigs"
         :inspect-total-bp="inspectTotalBp"
-        @submit="submitTask"
+        @submit="handleSubmitTask"
         @inspect="inspectInput"
         @save-config="saveCustomConfig"
         @refresh-capabilities="loadCapabilities"

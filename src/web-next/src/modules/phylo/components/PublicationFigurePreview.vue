@@ -1,5 +1,75 @@
+<script lang="ts">
+import { reactive, watch } from 'vue'
+import { usePhyloStore } from '../stores/usePhyloStore'
+import type { JournalPaletteType } from '../types/phylo'
+
+export type PhyloFontFamilyType = 'sans-serif' | 'serif' | 'monospace'
+
+export interface SharedPhyloStyleState {
+  fontFamily: PhyloFontFamilyType
+  fontSize: number
+  journalTheme: JournalPaletteType
+  useBranchLengths: boolean
+  showSupport: boolean
+  showScaleBar: boolean
+}
+
+const sharedPhyloStyle = reactive<SharedPhyloStyleState>({
+  fontFamily: 'sans-serif',
+  fontSize: 13,
+  journalTheme: 'nature',
+  useBranchLengths: true,
+  showSupport: true,
+  showScaleBar: true,
+})
+
+let boundStoreRef: ReturnType<typeof usePhyloStore> | null = null
+
+export function useSharedPhyloStyle(): SharedPhyloStyleState {
+  const store = usePhyloStore()
+  if (boundStoreRef !== store) {
+    boundStoreRef = store
+    sharedPhyloStyle.fontSize = store.visual.fontSize
+    sharedPhyloStyle.journalTheme = store.visual.journalTheme
+    sharedPhyloStyle.useBranchLengths = store.visual.useBranchLengths
+    sharedPhyloStyle.showSupport = store.visual.showSupport
+
+    watch(
+      () => [
+        store.visual.fontSize,
+        store.visual.journalTheme,
+        store.visual.useBranchLengths,
+        store.visual.showSupport,
+      ] as const,
+      ([fontSize, theme, useLengths, showSupport]) => {
+        sharedPhyloStyle.fontSize = fontSize
+        sharedPhyloStyle.journalTheme = theme
+        sharedPhyloStyle.useBranchLengths = useLengths
+        sharedPhyloStyle.showSupport = showSupport
+      }
+    )
+
+    watch(
+      () => [
+        sharedPhyloStyle.fontSize,
+        sharedPhyloStyle.journalTheme,
+        sharedPhyloStyle.useBranchLengths,
+        sharedPhyloStyle.showSupport,
+      ] as const,
+      ([fontSize, theme, useLengths, showSupport]) => {
+        store.visual.fontSize = fontSize
+        store.visual.journalTheme = theme
+        store.visual.useBranchLengths = useLengths
+        store.visual.showSupport = showSupport
+      }
+    )
+  }
+  return sharedPhyloStyle
+}
+</script>
+
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch, type CSSProperties } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch as vueWatch, type CSSProperties } from 'vue'
 import { phyloApi } from '../api/phyloApi'
 import {
   formatFileSize,
@@ -8,13 +78,14 @@ import {
   isPdfPreviewFormat,
   type PublicationLayoutGroup,
 } from '../core/FigurePreviewHelper'
-import { usePhyloStore } from '../stores/usePhyloStore'
+import { usePhyloStore as usePhyloStoreSetup } from '../stores/usePhyloStore'
 import type { ItolPullResponse, PublicationFigureItem } from '../types/phylo'
 
 const MIN_SCALE = 0.08
 const MAX_SCALE = 8.0
 
-const store = usePhyloStore()
+const store = usePhyloStoreSetup()
+const sharedStyle = useSharedPhyloStyle()
 
 const stageRef = ref<HTMLElement | null>(null)
 const scale = ref<number>(1)
@@ -275,7 +346,7 @@ function reloadPreview(): void {
   store.refreshFigurePreviewVersion()
 }
 
-watch(
+vueWatch(
   previewUrl,
   (url) => {
     naturalW.value = 0
@@ -286,6 +357,16 @@ watch(
   },
   { immediate: true }
 )
+
+const stageThemeStyle = computed<CSSProperties>(() => ({
+  fontFamily:
+    sharedStyle.fontFamily === 'serif'
+      ? 'Georgia, "Times New Roman", serif'
+      : sharedStyle.fontFamily === 'monospace'
+        ? 'ui-monospace, SFMono-Regular, Menlo, monospace'
+        : '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+  fontSize: `${sharedStyle.fontSize}px`,
+}))
 
 onMounted(() => {
   if (stageRef.value && typeof ResizeObserver !== 'undefined') {
@@ -307,7 +388,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="pub-preview-wrap">
+  <div class="pub-preview-wrap" :class="`theme-${sharedStyle.journalTheme}`" :style="stageThemeStyle">
     <!-- 顶部子工具栏：图件/版式切换、PNG/SVG 源切换、缩放与快捷下载 -->
     <div class="pub-subbar">
       <div class="subbar-left">
@@ -393,6 +474,51 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- 统一样式配置实时同步栏 -->
+    <div class="pub-style-strip" data-testid="pub-unified-style-bar">
+      <label class="style-chip">
+        <span>字体</span>
+        <select v-model="sharedStyle.fontFamily" class="mini-select" data-testid="pub-style-font-select">
+          <option value="sans-serif">Sans-serif</option>
+          <option value="serif">Serif (Times)</option>
+          <option value="monospace">Monospace</option>
+        </select>
+      </label>
+      <label class="style-chip">
+        <span>字号 {{ sharedStyle.fontSize }}px</span>
+        <input
+          v-model.number="sharedStyle.fontSize"
+          type="range"
+          min="8"
+          max="22"
+          step="1"
+          class="mini-range"
+          data-testid="pub-style-fontsize-input"
+        />
+      </label>
+      <label class="style-chip">
+        <span>主题</span>
+        <select v-model="sharedStyle.journalTheme" class="mini-select" data-testid="pub-style-theme-select">
+          <option value="nature">Nature</option>
+          <option value="lancet">Lancet</option>
+          <option value="okabe_ito">Okabe-Ito</option>
+          <option value="monochrome">Monochrome</option>
+        </select>
+      </label>
+      <label class="style-chk">
+        <input v-model="sharedStyle.useBranchLengths" type="checkbox" data-testid="pub-style-branch-chk" />
+        <span>显示枝长</span>
+      </label>
+      <label class="style-chk">
+        <input v-model="sharedStyle.showSupport" type="checkbox" data-testid="pub-style-support-chk" />
+        <span>Bootstrap 自展值</span>
+      </label>
+      <label class="style-chk">
+        <input v-model="sharedStyle.showScaleBar" type="checkbox" data-testid="pub-style-scalebar-chk" />
+        <span>标尺</span>
+      </label>
+    </div>
+
     <!-- 预览舞台 -->
     <div
       v-if="activeTarget"
@@ -446,6 +572,10 @@ onUnmounted(() => {
             立即下载查看 ({{ activeTarget.filename }})
           </button>
         </div>
+      </div>
+      <div v-if="sharedStyle.showScaleBar && activeTarget" class="pub-scale-bar" data-testid="pub-scale-bar">
+        <span class="scale-line"></span>
+        <span class="scale-label">Scale · {{ sharedStyle.useBranchLengths ? 'Branch Length' : 'Cladogram' }} · {{ sharedStyle.journalTheme.toUpperCase() }}</span>
       </div>
     </div>
 
@@ -723,5 +853,74 @@ onUnmounted(() => {
 
 .status-hint {
   color: #64748b;
+}
+
+.pub-style-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 5px 14px;
+  background: #f8fafc;
+  border-bottom: 1px solid #cbd5e1;
+  font-size: 11px;
+  color: #334155;
+}
+
+.style-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+}
+
+.mini-select {
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 11px;
+  padding: 2px 6px;
+}
+
+.mini-range {
+  width: 72px;
+  accent-color: #2563eb;
+}
+
+.style-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  font-weight: 500;
+}
+
+.pub-scale-bar {
+  position: absolute;
+  left: 16px;
+  bottom: 14px;
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 4px 9px;
+  font-size: 11px;
+  color: #0f172a;
+  pointer-events: none;
+}
+
+.scale-line {
+  display: inline-block;
+  width: 36px;
+  height: 2px;
+  background: #0f172a;
+}
+
+.scale-label {
+  font-weight: 600;
 }
 </style>

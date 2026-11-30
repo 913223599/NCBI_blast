@@ -1,15 +1,25 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
+import { useWorkflowBusStore } from '../../../stores/workflowBus'
+import { getBridge } from '../../../bridge'
+import { createLogger } from '../../../utils/logger'
 import { studioApi } from '../api/studioApi'
 import type { StudioPaletteType, StudioRenderResponse } from '../types/studio'
 import StudioPreviewStage from './StudioPreviewStage.vue'
 
+const log = createLogger('HostMatrixTool')
 const { t } = useI18n()
 const appStore = useAppStore()
+const workflowBus = useWorkflowBusStore()
+
 const mode = ref<'dual_tree_heatmap' | 'sparse_specificity'>('dual_tree_heatmap')
 const matrixCsv = ref<string>('')
+const colGroups = ref<string[]>([])
+const assayMetric = ref<'lysis_score' | 'eop'>('lysis_score')
+const importingStrain = ref<boolean>(false)
+const importSummary = ref<string>('')
 const clusterRows = ref<boolean>(true)
 const clusterCols = ref<boolean>(true)
 const showValues = ref<boolean>(true)
@@ -21,15 +31,78 @@ const renderResult = ref<StudioRenderResponse | null>(null)
 
 const hasValidInput = computed(() => Boolean(matrixCsv.value.trim()))
 
+function consumeWorkflowMatrix(): void {
+  try {
+    const artifact = workflowBus.consume('studio_host_matrix')
+    if (!artifact) return
+    if (typeof artifact.matrixCsv === 'string' && artifact.matrixCsv.trim()) {
+      matrixCsv.value = artifact.matrixCsv.trim()
+      const metaGroups = artifact.metadata?.colGroups
+      if (Array.isArray(metaGroups)) {
+        colGroups.value = metaGroups.map((item) => String(item))
+      }
+      importSummary.value = artifact.label || '已从工作流总线接收宿主谱矩阵'
+      appStore.showNotification('已载入工作流传递的宿主谱矩阵', 'info')
+    }
+  } catch (err) {
+    log.warn('读取工作流总线宿主矩阵失败:', err)
+  }
+}
+
+watch(
+  () => workflowBus.pendingByTarget.studio_host_matrix,
+  (pending) => {
+    if (pending) {
+      consumeWorkflowMatrix()
+    }
+  }
+)
+
+onMounted(() => {
+  consumeWorkflowMatrix()
+})
+
 function handleCsvUpload(ev: Event): void {
   const file = (ev.target as HTMLInputElement).files?.[0]
   if (!file) return
   const reader = new FileReader()
   reader.onload = () => {
     matrixCsv.value = String(reader.result || '')
+    colGroups.value = []
+    importSummary.value = ''
     appStore.showNotification(t('studio.host.notify_loaded', { name: file.name }), 'info')
   }
   reader.readAsText(file, 'utf-8')
+}
+
+async function handleImportFromStrainDb(): Promise<void> {
+  if (importingStrain.value) return
+  importingStrain.value = true
+  try {
+    const bridge = getBridge()
+    if (typeof bridge.getHostAssayMatrix !== 'function') {
+      appStore.showNotification('样本库宿主谱矩阵接口尚未就绪', 'warning')
+      return
+    }
+    const res = await bridge.getHostAssayMatrix({ metric: assayMetric.value })
+    if (res && res.success === false) {
+      appStore.showNotification(`导入实测宿主谱失败: ${res.error || '请求异常'}`, 'error')
+      return
+    }
+    if (!res || !res.matrix_csv || !res.matrix_csv.trim()) {
+      appStore.showNotification('样本库中暂无实测宿主裂解谱记录，请先在样本详情中录入', 'info')
+      return
+    }
+    matrixCsv.value = res.matrix_csv.trim()
+    colGroups.value = Array.isArray(res.col_groups) ? res.col_groups : []
+    importSummary.value = `已导入 ${res.row_labels?.length || 0} 株噬菌体 x ${res.col_labels?.length || 0} 株宿主（${res.assay_count || 0} 条实测）`
+    appStore.showNotification(`已从样本库导入实测宿主谱（${res.assay_count || 0} 条测定）`, 'success')
+  } catch (err) {
+    log.error('从样本库导入宿主谱失败:', err)
+    appStore.showNotification(`导入实测宿主谱失败: ${err instanceof Error ? err.message : String(err)}`, 'error')
+  } finally {
+    importingStrain.value = false
+  }
 }
 
 async function handleRender(forceDemo = false): Promise<void> {
@@ -41,6 +114,7 @@ async function handleRender(forceDemo = false): Promise<void> {
       mode: mode.value,
       use_demo: forceDemo,
       matrix_csv: forceDemo ? null : matrixCsv.value.trim() || null,
+      col_groups: !forceDemo && colGroups.value.length > 0 ? colGroups.value : undefined,
       cluster_rows: clusterRows.value,
       cluster_cols: clusterCols.value,
       show_values: showValues.value,
@@ -68,6 +142,30 @@ async function handleRender(forceDemo = false): Promise<void> {
       <p class="sec-desc">
         {{ t('studio.host.desc') }}
       </p>
+
+      <div class="strain-import-box">
+        <div class="strain-import-row">
+          <select v-model="assayMetric" data-testid="strain-metric-select" class="neo-select metric-select">
+            <option value="lysis_score">裂解评分 (0-3)</option>
+            <option value="eop">成斑效率 (EOP)</option>
+          </select>
+          <button
+            type="button"
+            class="btn-import-strain"
+            data-testid="import-strain-matrix-btn"
+            :disabled="importingStrain"
+            @click="handleImportFromStrainDb"
+          >
+            {{ importingStrain ? '正在拉取...' : '从样本库导入实测宿主谱' }}
+          </button>
+        </div>
+        <div v-if="importSummary" class="strain-import-summary" data-testid="strain-import-summary">
+          {{ importSummary }}
+        </div>
+        <div v-if="colGroups.length > 0" class="col-group-preview">
+          宿主物种分组：{{ Array.from(new Set(colGroups.filter(Boolean))).join(' / ') || '未分组' }}
+        </div>
+      </div>
 
       <div class="field">
         <label>{{ t('studio.common.journal_layout') }}</label>
@@ -153,6 +251,14 @@ async function handleRender(forceDemo = false): Promise<void> {
 .sec-head h3 { margin: 0; font-size: 14px; color: #0f172a; }
 .btn-link { background: none; border: none; color: #2563eb; font-size: 11px; font-weight: 700; cursor: pointer; }
 .sec-desc { margin: 0; font-size: 11px; color: #64748b; line-height: 1.5; }
+.strain-import-box { display: flex; flex-direction: column; gap: 6px; padding: 8px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; }
+.strain-import-row { display: flex; gap: 6px; align-items: center; }
+.metric-select { flex: 0 0 118px; }
+.btn-import-strain { flex: 1; padding: 6px 8px; border: 1px solid #0f766e; border-radius: 6px; background: #f0fdfa; color: #0f766e; font-size: 11px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+.btn-import-strain:hover:not(:disabled) { background: #ccfbf1; }
+.btn-import-strain:disabled { opacity: 0.6; cursor: not-allowed; }
+.strain-import-summary { font-size: 11px; color: #0f766e; font-weight: 600; }
+.col-group-preview { font-size: 10px; color: #475569; }
 .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field label { font-size: 11px; font-weight: 600; color: #475569; }

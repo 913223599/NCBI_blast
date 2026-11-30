@@ -2,7 +2,7 @@
 /**
  * WorkbenchHubLayout - 多模块工作台可复用布局骨架
  * 统一封装顶栏标题/副标题、附加动作插槽、数量统计徽章、返回列表按钮、
- * 响应式工具卡片网格与具体工具工作区切换容器，消除跨工作台样板样式重复。
+ * 响应式工具卡片网格与具体工具工作区切换容器；子工具激活时自动收敛为紧凑瘦身条。
  */
 import { computed } from 'vue'
 import { useI18n } from '../../locales'
@@ -14,6 +14,7 @@ const props = withDefaults(
     title: string
     subtitle: string
     active: boolean
+    activeTitle?: string
     statLabel?: string
     statValue?: number | string
     backLabel?: string
@@ -21,6 +22,7 @@ const props = withDefaults(
     gridMinWidth?: string
   }>(),
   {
+    activeTitle: '',
     statLabel: '',
     statValue: '',
     backLabel: '',
@@ -31,6 +33,7 @@ const props = withDefaults(
 
 const resolvedStatLabel = computed(() => props.statLabel || t('common.available_tools'))
 const resolvedBackLabel = computed(() => props.backLabel || t('common.back_to_list'))
+const resolvedActiveTitle = computed(() => props.activeTitle || props.title)
 
 const emit = defineEmits<{
   (e: 'back'): void
@@ -39,7 +42,7 @@ const emit = defineEmits<{
 
 <template>
   <div class="hub-container" :class="`accent-${accent}`">
-    <header class="hub-header">
+    <header v-if="!active" class="hub-header">
       <div class="header-content">
         <h1>{{ title }}</h1>
         <p>{{ subtitle }}</p>
@@ -48,19 +51,26 @@ const emit = defineEmits<{
       <div class="header-actions-bar">
         <slot name="header-extra" />
 
-        <div v-if="!active && statValue !== ''" class="header-stats">
+        <div v-if="statValue !== ''" class="header-stats">
           <div class="stat-badge">
             <span class="label">{{ resolvedStatLabel }}</span>
             <span class="value">{{ statValue }}</span>
           </div>
         </div>
+      </div>
+    </header>
 
-        <template v-else-if="active">
-          <slot name="header-active-actions" />
-          <button type="button" class="back-btn" @click="emit('back')">
-            &larr; {{ resolvedBackLabel }}
-          </button>
-        </template>
+    <header v-else class="hub-header compact">
+      <div class="compact-left">
+        <button type="button" class="back-btn" @click="emit('back')">
+          &larr; {{ resolvedBackLabel }}
+        </button>
+        <span class="compact-tool-title">{{ resolvedActiveTitle }}</span>
+      </div>
+
+      <div class="header-actions-bar">
+        <slot name="header-active-actions" />
+        <slot name="header-extra" />
       </div>
     </header>
 
@@ -96,6 +106,28 @@ const emit = defineEmits<{
   justify-content: space-between;
   align-items: center;
   gap: 16px;
+}
+
+.hub-header.compact {
+  padding: 8px 20px;
+  min-height: 44px;
+  background: #f8fafc;
+}
+
+.compact-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.compact-tool-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #1e293b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .header-content h1 {
@@ -145,7 +177,7 @@ const emit = defineEmits<{
 .back-btn {
   background: #f1f5f9;
   border: 1px solid #cbd5e1;
-  padding: 6px 14px;
+  padding: 5px 12px;
   border-radius: 6px;
   color: #334155;
   font-size: 12px;

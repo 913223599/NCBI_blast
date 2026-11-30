@@ -1,17 +1,22 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, onMounted, ref, watch } from 'vue'
+import { getActivePinia } from 'pinia'
 import SearchableSampleSelect, { type SampleOption } from '../../../components/common/SearchableSampleSelect.vue'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
+import { useWorkflowBusStore } from '../../../stores/workflowBus'
+import { createLogger } from '../../../utils/logger'
 import { studioApi } from '../api/studioApi'
 import type { StudioAnnotationSourceItem, StudioPaletteType, StudioRenderResponse } from '../types/studio'
 import StudioPreviewStage from './StudioPreviewStage.vue'
 
+const log = createLogger('DiversityWindowTool')
 const { t } = useI18n()
 const appStore = useAppStore()
 const annoTasks = ref<StudioAnnotationSourceItem[]>([])
 const refTaskId = ref<string>('')
 const compareIds = ref<string[]>([])
+const phyloJobId = ref<string>('')
 const fastaContent = ref<string>('')
 const windowSize = ref<number>(250)
 const stepSize = ref<number>(50)
@@ -25,8 +30,98 @@ const renderResult = ref<StudioRenderResponse | null>(null)
 const hasValidInput = computed(
   () =>
     (Boolean(refTaskId.value) && (compareIds.value.length > 0 || Boolean(fastaContent.value.trim()))) ||
-    Boolean(fastaContent.value.trim())
+    Boolean(fastaContent.value.trim()) ||
+    Boolean(phyloJobId.value)
 )
+
+function getWorkflowBusSafe() {
+  return getActivePinia() ? useWorkflowBusStore() : null
+}
+
+function consumeWorkflowDiversity(): void {
+  const bus = getWorkflowBusSafe()
+  if (!bus) return
+  try {
+    const artifact = bus.consume('studio_diversity')
+    if (!artifact) return
+
+    let applied = false
+    if (typeof artifact.sequenceText === 'string' && artifact.sequenceText.trim()) {
+      fastaContent.value = artifact.sequenceText.trim()
+      applied = true
+    }
+
+    const metaRefId =
+      typeof artifact.metadata?.refTaskId === 'string' && artifact.metadata.refTaskId
+        ? artifact.metadata.refTaskId
+        : ''
+    if (metaRefId) {
+      refTaskId.value = metaRefId
+      applied = true
+    } else if (artifact.sourceModule === 'annotation' && artifact.sourceTaskId) {
+      refTaskId.value = artifact.sourceTaskId
+      applied = true
+    }
+
+    if (Array.isArray(artifact.metadata?.annotationTaskIds)) {
+      const ids = artifact.metadata.annotationTaskIds.map((x) => String(x)).filter(Boolean)
+      if (ids.length > 0) {
+        if (!refTaskId.value) {
+          refTaskId.value = ids[0]!
+          compareIds.value = ids.slice(1)
+        } else {
+          compareIds.value = ids.filter((id) => id !== refTaskId.value)
+        }
+        applied = true
+      }
+    }
+
+    if (Array.isArray(artifact.metadata?.compareTaskIds)) {
+      compareIds.value = artifact.metadata.compareTaskIds
+        .map((x) => String(x))
+        .filter((id) => Boolean(id) && id !== refTaskId.value)
+      applied = true
+    }
+
+    if (artifact.sourceModule === 'phylo' && artifact.sourceTaskId) {
+      phyloJobId.value = artifact.sourceTaskId
+      applied = true
+    } else if (typeof artifact.metadata?.phyloJobId === 'string' && artifact.metadata.phyloJobId) {
+      phyloJobId.value = artifact.metadata.phyloJobId
+      applied = true
+    }
+
+    if (typeof artifact.metadata?.windowSize === 'number' && artifact.metadata.windowSize >= 50) {
+      windowSize.value = artifact.metadata.windowSize
+    }
+    if (typeof artifact.metadata?.stepSize === 'number' && artifact.metadata.stepSize >= 10) {
+      stepSize.value = artifact.metadata.stepSize
+    }
+    if (typeof artifact.metadata?.title === 'string' && artifact.metadata.title.trim()) {
+      title.value = artifact.metadata.title.trim()
+    }
+
+    if (applied) {
+      appStore.showNotification(`已载入工作流传递的多样性分析输入: ${artifact.label}`, 'info')
+    }
+  } catch (err) {
+    log.warn('消费工作流总线多样性负载失败:', err)
+  }
+}
+
+watch(
+  () => getWorkflowBusSafe()?.pendingByTarget.studio_diversity,
+  (pending) => {
+    if (pending) {
+      consumeWorkflowDiversity()
+    }
+  },
+  { immediate: true }
+)
+
+onActivated(() => {
+  consumeWorkflowDiversity()
+})
 
 const annoSelectOptions = computed<SampleOption[]>(() =>
   annoTasks.value.map((task) => ({
@@ -42,7 +137,7 @@ async function loadSources(): Promise<void> {
   try {
     const res = await studioApi.getSources()
     annoTasks.value = res.annotation_tasks
-    if (annoTasks.value.length >= 2) {
+    if (annoTasks.value.length >= 2 && !refTaskId.value && !fastaContent.value.trim()) {
       refTaskId.value = annoTasks.value[0]!.task_id
       compareIds.value = annoTasks.value.slice(1, 5).map((item) => item.task_id)
     }
@@ -65,6 +160,7 @@ async function handleRender(forceDemo = false): Promise<void> {
     renderResult.value = await studioApi.renderDiversity({
       ref_annotation_task_id: forceDemo ? null : refTaskId.value || null,
       compare_annotation_task_ids: forceDemo ? [] : compareIds.value,
+      phylo_job_id: forceDemo ? null : phyloJobId.value || null,
       fasta_content: forceDemo ? null : fastaContent.value.trim() || null,
       use_demo: forceDemo,
       window_size: windowSize.value,

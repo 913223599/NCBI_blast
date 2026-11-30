@@ -2,7 +2,10 @@
  * useGenomeViewer - 基因组环形/线性序列图谱视口、解析、过滤、轨迹与导出状态管理
  * 从 GenomeViewerModule.vue 拆解而出，聚焦计算与交互逻辑。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onMounted, onUnmounted, ref, watch } from 'vue'
+import { getActivePinia } from 'pinia'
+import { getBridge } from '../../../../bridge'
+import { useWorkflowBusStore } from '../../../../stores/workflowBus'
 import { parseGenBank, parseFasta, type GenomeFeature } from './utils/parser'
 import { calculateGC, calculateEnzymes } from './utils/calculations'
 import {
@@ -24,6 +27,9 @@ export interface GenomeViewerProps {
 }
 
 export function useGenomeViewer(props: GenomeViewerProps) {
+  const activePinia = getActivePinia()
+  const workflowBus = activePinia ? useWorkflowBusStore(activePinia) : null
+
   const fileName = ref('')
   const sequenceLength = ref(0)
   const rawSequence = ref('')
@@ -31,6 +37,10 @@ export function useGenomeViewer(props: GenomeViewerProps) {
   const viewMode = ref<'circular' | 'linear'>('circular')
   const isComputing = ref(false)
   const toastMessage = ref('')
+  const isSidebarCollapsed = ref(false)
+  const canvasArea = ref<HTMLElement | null>(null)
+  const canvasWidth = ref(960)
+  let resizeObserver: ResizeObserver | null = null
 
   const searchQuery = ref('')
   const selectedCategoryFilter = ref('ALL')
@@ -63,7 +73,8 @@ export function useGenomeViewer(props: GenomeViewerProps) {
   const tooltipY = ref(0)
   const svgRef = ref<SVGSVGElement | null>(null)
 
-  const computedLinearWidth = computed(() => Math.max(1200, sequenceLength.value * 0.08))
+  const computedLinearBaseWidth = computed(() => Math.max(640, (canvasWidth.value || 960) - 96))
+  const computedLinearWidth = computed(() => Math.round(computedLinearBaseWidth.value * zoomScale.value))
 
   const overallGC = computed(() => {
     if (!rawSequence.value || rawSequence.value.length === 0) return 0
@@ -233,25 +244,76 @@ export function useGenomeViewer(props: GenomeViewerProps) {
     }, 2000)
   }
 
-  function handleZoom(e: WheelEvent) {
-    if (!shouldHandleWheelZoom(e)) return
-    e.preventDefault()
-    const delta = e.deltaY > 0 ? -0.1 : 0.1
-    zoomScale.value = Number(Math.min(Math.max(0.4, zoomScale.value + delta), 4.5).toFixed(2))
-  }
-
-  function zoomIn() {
-    zoomScale.value = Math.min(4.5, Number((zoomScale.value + 0.2).toFixed(2)))
-  }
-
-  function zoomOut() {
-    zoomScale.value = Math.max(0.4, Number((zoomScale.value - 0.2).toFixed(2)))
+  function updateCanvasWidth(): void {
+    const w = canvasArea.value?.clientWidth
+    if (typeof w === 'number' && w > 0) {
+      canvasWidth.value = w
+    }
   }
 
   function resetView() {
     zoomScale.value = 1
-    panX.value = 0
     panY.value = 0
+    if (viewMode.value === 'linear') {
+      updateCanvasWidth()
+      const vw = canvasWidth.value || 960
+      const targetW = computedLinearBaseWidth.value
+      panX.value = Math.max(24, Math.round((vw - targetW) / 2))
+    } else {
+      panX.value = 0
+    }
+  }
+
+  function toggleSidebar(): void {
+    isSidebarCollapsed.value = !isSidebarCollapsed.value
+    void nextTick(() => {
+      updateCanvasWidth()
+      if (viewMode.value === 'linear') {
+        resetView()
+      }
+    })
+  }
+
+  function handleZoom(e: WheelEvent) {
+    if (!shouldHandleWheelZoom(e)) return
+    e.preventDefault()
+    const delta = e.deltaY > 0 ? -0.1 : 0.1
+    const prevScale = zoomScale.value
+    const nextScale = Number(Math.min(Math.max(0.4, prevScale + delta), 4.5).toFixed(2))
+    if (viewMode.value === 'linear' && nextScale !== prevScale) {
+      const vw = canvasWidth.value || 960
+      const centerRatio = (vw / 2 - panX.value) / Math.max(1, computedLinearBaseWidth.value * prevScale)
+      zoomScale.value = nextScale
+      panX.value = Math.round(vw / 2 - centerRatio * computedLinearBaseWidth.value * nextScale)
+    } else {
+      zoomScale.value = nextScale
+    }
+  }
+
+  function zoomIn() {
+    const prevScale = zoomScale.value
+    const nextScale = Math.min(4.5, Number((prevScale + 0.2).toFixed(2)))
+    if (viewMode.value === 'linear' && nextScale !== prevScale) {
+      const vw = canvasWidth.value || 960
+      const centerRatio = (vw / 2 - panX.value) / Math.max(1, computedLinearBaseWidth.value * prevScale)
+      zoomScale.value = nextScale
+      panX.value = Math.round(vw / 2 - centerRatio * computedLinearBaseWidth.value * nextScale)
+    } else {
+      zoomScale.value = nextScale
+    }
+  }
+
+  function zoomOut() {
+    const prevScale = zoomScale.value
+    const nextScale = Math.max(0.4, Number((prevScale - 0.2).toFixed(2)))
+    if (viewMode.value === 'linear' && nextScale !== prevScale) {
+      const vw = canvasWidth.value || 960
+      const centerRatio = (vw / 2 - panX.value) / Math.max(1, computedLinearBaseWidth.value * prevScale)
+      zoomScale.value = nextScale
+      panX.value = Math.round(vw / 2 - centerRatio * computedLinearBaseWidth.value * nextScale)
+    } else {
+      zoomScale.value = nextScale
+    }
   }
 
   function startPan(e: MouseEvent) {
@@ -354,6 +416,82 @@ export function useGenomeViewer(props: GenomeViewerProps) {
     })
   }
 
+  async function consumeWorkflowArtifact(): Promise<void> {
+    if (!workflowBus) return
+    const artifact = workflowBus.consume('viewer')
+    if (!artifact) return
+    try {
+      if (artifact.sequenceText?.trim()) {
+        loadSequenceData(artifact.sequenceText.trim(), artifact.label || 'Upstream_Sequence.gbk')
+        showToast(`已载入上游序列: ${artifact.label || 'Upstream_Sequence.gbk'}`)
+        return
+      }
+      if (artifact.sourceModule === 'phage_structure' && artifact.sourceTaskId) {
+        const bridge = getBridge()
+        if (typeof bridge.get_phage_structure_gbk === 'function') {
+          const res = await bridge.get_phage_structure_gbk(artifact.sourceTaskId)
+          if (res?.gbkText) {
+            loadSequenceData(res.gbkText, artifact.label || res.taskName || 'Phage_Structure.gbk')
+            showToast(`已载入结构预测图谱: ${artifact.label || res.taskName}`)
+            return
+          }
+        }
+      }
+      const targetPath = artifact.gbkPath || artifact.fastaPath || artifact.filePath
+      if (targetPath && typeof window !== 'undefined' && window.electronAPI?.readFile) {
+        const content = await window.electronAPI.readFile(targetPath)
+        if (content) {
+          const fname = targetPath.split(/[\\/]/).pop() || artifact.label || 'Sequence.gbk'
+          loadSequenceData(content, fname)
+          showToast(`已载入上游文件: ${fname}`)
+        }
+      }
+    } catch (err) {
+      logger.warn('消费 workflowBus viewer 载荷失败:', err)
+    }
+  }
+
+  watch(viewMode, () => {
+    void nextTick(() => {
+      updateCanvasWidth()
+      resetView()
+    })
+  })
+
+  if (workflowBus) {
+    watch(
+      () => workflowBus.pendingByTarget.viewer,
+      (pending) => {
+        if (pending) {
+          void consumeWorkflowArtifact()
+        }
+      }
+    )
+  }
+
+  onMounted(() => {
+    updateCanvasWidth()
+    if (canvasArea.value && typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => {
+        updateCanvasWidth()
+      })
+      resizeObserver.observe(canvasArea.value)
+    }
+    void consumeWorkflowArtifact()
+  })
+
+  onActivated(() => {
+    updateCanvasWidth()
+    void consumeWorkflowArtifact()
+  })
+
+  onUnmounted(() => {
+    if (resizeObserver) {
+      resizeObserver.disconnect()
+      resizeObserver = null
+    }
+  })
+
   watch(
     () => props.initialGbk,
     (newGbk) => {
@@ -372,6 +510,9 @@ export function useGenomeViewer(props: GenomeViewerProps) {
     viewMode,
     isComputing,
     toastMessage,
+    isSidebarCollapsed,
+    canvasArea,
+    canvasWidth,
     searchQuery,
     selectedCategoryFilter,
     strandFilter,
@@ -409,6 +550,7 @@ export function useGenomeViewer(props: GenomeViewerProps) {
     isFeatureDimmed,
     selectFeature,
     toggleHighlightCategory,
+    toggleSidebar,
     handleCanvasClick,
     handleZoom,
     zoomIn,

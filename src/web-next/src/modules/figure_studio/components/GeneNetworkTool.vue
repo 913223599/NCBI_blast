@@ -1,16 +1,21 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, onMounted, ref, watch } from 'vue'
+import { getActivePinia } from 'pinia'
 import SearchableSampleSelect, { type SampleOption } from '../../../components/common/SearchableSampleSelect.vue'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
+import { useWorkflowBusStore } from '../../../stores/workflowBus'
+import { createLogger } from '../../../utils/logger'
 import { studioApi } from '../api/studioApi'
 import type { StudioPaletteType, StudioPhyloSourceItem, StudioRenderResponse } from '../types/studio'
 import StudioPreviewStage from './StudioPreviewStage.vue'
 
+const log = createLogger('GeneNetworkTool')
 const { t } = useI18n()
 const appStore = useAppStore()
 const phyloJobs = ref<StudioPhyloSourceItem[]>([])
 const selectedJobId = ref<string>('')
+const annotationTaskIds = ref<string[]>([])
 const edgesCsv = ref<string>('')
 const minWeight = ref<number>(0.25)
 const colorBy = ref<'family' | 'host'>('family')
@@ -22,7 +27,83 @@ const title = ref<string>('Gene-Sharing Viral Protein Cluster Network')
 const loading = ref<boolean>(false)
 const renderResult = ref<StudioRenderResponse | null>(null)
 
-const hasValidInput = computed(() => Boolean(selectedJobId.value || edgesCsv.value.trim()))
+const hasValidInput = computed(() =>
+  Boolean(selectedJobId.value || edgesCsv.value.trim() || annotationTaskIds.value.length > 0)
+)
+
+function getWorkflowBusSafe() {
+  return getActivePinia() ? useWorkflowBusStore() : null
+}
+
+function consumeWorkflowNetwork(): void {
+  const bus = getWorkflowBusSafe()
+  if (!bus) return
+  try {
+    const artifact = bus.consume('studio_gene_network')
+    if (!artifact) return
+
+    let applied = false
+    const csv =
+      typeof artifact.matrixCsv === 'string' && artifact.matrixCsv.trim()
+        ? artifact.matrixCsv.trim()
+        : typeof artifact.metadata?.edgesCsv === 'string' && artifact.metadata.edgesCsv.trim()
+          ? artifact.metadata.edgesCsv.trim()
+          : ''
+    if (csv) {
+      edgesCsv.value = csv
+      applied = true
+    }
+
+    const jobId =
+      (typeof artifact.metadata?.phyloJobId === 'string' && artifact.metadata.phyloJobId) ||
+      (artifact.sourceModule === 'phylo' ? artifact.sourceTaskId || '' : '')
+    if (jobId) {
+      selectedJobId.value = jobId
+      applied = true
+    }
+
+    if (Array.isArray(artifact.metadata?.annotationTaskIds)) {
+      const ids = artifact.metadata.annotationTaskIds.map((x) => String(x)).filter(Boolean)
+      if (ids.length > 0) {
+        annotationTaskIds.value = ids
+        applied = true
+      }
+    } else if (artifact.sourceModule === 'annotation' && artifact.sourceTaskId) {
+      annotationTaskIds.value = [artifact.sourceTaskId]
+      applied = true
+    }
+
+    if (artifact.metadata?.colorBy === 'family' || artifact.metadata?.colorBy === 'host') {
+      colorBy.value = artifact.metadata.colorBy
+    }
+    if (typeof artifact.metadata?.minWeight === 'number' && artifact.metadata.minWeight >= 0) {
+      minWeight.value = artifact.metadata.minWeight
+    }
+    if (typeof artifact.metadata?.title === 'string' && artifact.metadata.title.trim()) {
+      title.value = artifact.metadata.title.trim()
+    }
+
+    if (applied) {
+      appStore.showNotification(`已载入工作流传递的基因共享网络输入: ${artifact.label}`, 'info')
+    }
+  } catch (err) {
+    log.warn('消费工作流总线基因共享网络负载失败:', err)
+  }
+}
+
+watch(
+  () => getWorkflowBusSafe()?.pendingByTarget.studio_gene_network,
+  (pending) => {
+    if (pending) {
+      consumeWorkflowNetwork()
+    }
+  },
+  { immediate: true }
+)
+
+onActivated(() => {
+  consumeWorkflowNetwork()
+})
 
 const phyloSelectOptions = computed<SampleOption[]>(() =>
   phyloJobs.value.map((j) => ({
@@ -37,7 +118,12 @@ async function loadSources(): Promise<void> {
   try {
     const res = await studioApi.getSources()
     phyloJobs.value = res.phylo_jobs.filter((j) => j.has_ani_matrix)
-    if (phyloJobs.value.length > 0) {
+    if (
+      phyloJobs.value.length > 0 &&
+      !selectedJobId.value &&
+      !edgesCsv.value.trim() &&
+      annotationTaskIds.value.length === 0
+    ) {
       selectedJobId.value = phyloJobs.value[0]!.job_id
     }
   } catch (e) {
@@ -52,6 +138,11 @@ async function handleRender(forceDemo = false): Promise<void> {
   try {
     renderResult.value = await studioApi.renderNetwork({
       phylo_job_id: forceDemo ? null : selectedJobId.value || null,
+      annotation_task_ids: forceDemo
+        ? undefined
+        : annotationTaskIds.value.length > 0
+          ? annotationTaskIds.value
+          : undefined,
       edges_csv: forceDemo ? null : edgesCsv.value.trim() || null,
       use_demo: forceDemo,
       min_weight: minWeight.value,

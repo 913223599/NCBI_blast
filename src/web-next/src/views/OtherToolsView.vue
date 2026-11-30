@@ -6,7 +6,8 @@
  *   2. 生工 16S 测序结果自动化 BLAST 与导出流程
  * 遵循模块化设计，每个工具为一个独立的子组件，视觉风格对齐 AnalysisView.vue。
  */
-import { computed, defineAsyncComponent, ref } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from '../locales'
 import AsyncModuleLoading from '../components/common/AsyncModuleLoading.vue'
 import AsyncModuleError from '../components/common/AsyncModuleError.vue'
@@ -55,11 +56,67 @@ const tools = computed<OtherToolItem[]>(() => [
   }
 ])
 
-const activeTool = ref<'mail_pipeline' | 'sangon_16s' | null>(null)
+type OtherToolId = 'mail_pipeline' | 'sangon_16s'
+
+const OTHER_TOOL_ROUTES: Record<OtherToolId, string> = {
+  mail_pipeline: '/automation/mail',
+  sangon_16s: '/automation/sangon-16s',
+}
+
+const OTHER_QUERY_ALIASES: Record<string, OtherToolId> = {
+  mail: 'mail_pipeline',
+  'sangon-16s': 'sangon_16s',
+}
+
+const route = useRoute() as ReturnType<typeof useRoute> | undefined
+const router = useRouter() as ReturnType<typeof useRouter> | undefined
+
+function toOtherToolId(raw: unknown): OtherToolId | null {
+  if (typeof raw !== 'string') return null
+  if (Object.prototype.hasOwnProperty.call(OTHER_TOOL_ROUTES, raw)) {
+    return raw as OtherToolId
+  }
+  return OTHER_QUERY_ALIASES[raw] ?? null
+}
+
+function resolveToolFromRoute(): OtherToolId | null {
+  const fromMeta = toOtherToolId(route?.meta?.hubTool)
+  if (fromMeta) return fromMeta
+  const rawQuery = route?.query?.tool
+  const queryVal = Array.isArray(rawQuery) ? rawQuery[0] : rawQuery
+  return toOtherToolId(queryVal)
+}
+
+function navigateAutomationRoute(id: OtherToolId | null): void {
+  if (!router || typeof router.push !== 'function') return
+  const targetPath = id ? OTHER_TOOL_ROUTES[id] : '/automation'
+  if (route?.path === targetPath && !(id === null && route?.query?.tool)) return
+  void Promise.resolve(router.push(targetPath)).catch(() => {
+    // 路由导航中止或无路由实例时保持本地状态可用
+  })
+}
+
+const activeTool = ref<OtherToolId | null>(null)
+const currentToolTitle = computed(() => tools.value.find((item) => item.id === activeTool.value)?.title ?? '')
+
+watch(
+  [() => route?.path, () => route?.meta?.hubTool, () => route?.query?.tool],
+  () => {
+    if (!route) return
+    activeTool.value = resolveToolFromRoute()
+  },
+  { immediate: true }
+)
 
 function selectTool(tool: OtherToolItem): void {
   if (tool.status === 'coming_soon') return
   activeTool.value = tool.id
+  navigateAutomationRoute(tool.id)
+}
+
+function handleBackToHub(): void {
+  activeTool.value = null
+  navigateAutomationRoute(null)
 }
 </script>
 
@@ -68,12 +125,13 @@ function selectTool(tool: OtherToolItem): void {
     :title="t('other.hub.title')"
     :subtitle="t('other.hub.subtitle')"
     :active="Boolean(activeTool)"
+    :active-title="currentToolTitle"
     :stat-label="t('other.hub.stat_label')"
     :stat-value="tools.length"
     :back-label="t('other.hub.back_label')"
     accent="blue"
     grid-min-width="420px"
-    @back="activeTool = null"
+    @back="handleBackToHub"
   >
     <template #header-active-actions>
       <div class="tool-switcher">
@@ -83,7 +141,7 @@ function selectTool(tool: OtherToolItem): void {
           type="button"
           class="switch-tab"
           :class="{ active: activeTool === item.id }"
-          @click="activeTool = item.id"
+          @click="selectTool(item)"
         >
           {{ item.id === 'mail_pipeline' ? t('other.tab.mail_pipeline') : t('other.tab.sangon_16s') }}
         </button>
