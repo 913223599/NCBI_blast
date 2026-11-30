@@ -104,10 +104,14 @@ def test_no_create_subprocess_shell_or_is_shell_true_in_src() -> None:
     assert not violations, "检测到不安全的 shell 执行调用:\n" + "\n".join(violations)
 
 
-def test_build_wsl_script_argv_validation() -> None:
+def test_build_wsl_script_argv_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     """build_wsl_script_argv 应返回参数列表并拒绝非法脚本名。"""
-    from src.backend.utils.bio_db_manager import build_wsl_script_argv
+    from pathlib import PurePosixPath, PureWindowsPath
 
+    from src.backend.utils.bio_db_manager import build_wsl_script_argv
+    from src.workbench.models.tool_config import ToolConfig
+
+    monkeypatch.setattr(ToolConfig, "PROJECT_ROOT", PureWindowsPath("D:/NCBI_blast_mock"))
     with patch("src.assembly.env.wsl_manager.WSLManager.get_best_distro", return_value="Ubuntu"):
         argv = build_wsl_script_argv("setup_pharokka.sh")
         assert isinstance(argv, list)
@@ -118,6 +122,9 @@ def test_build_wsl_script_argv_validation() -> None:
         for bad in ("../evil.sh", "setup.sh; rm -rf /", "has space.sh", "a/b.sh", ""):
             with pytest.raises(ValueError, match="非法脚本名称"):
                 build_wsl_script_argv(bad)
+
+        monkeypatch.setattr(ToolConfig, "PROJECT_ROOT", PurePosixPath("/home/runner/work/NCBI_blast"))
+        assert build_wsl_script_argv("setup_pharokka.sh") is None
 
 
 def test_command_runner_uses_create_subprocess_exec() -> None:

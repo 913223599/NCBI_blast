@@ -2327,17 +2327,18 @@ def test_settings_browser_env_routes(monkeypatch):
             encoding="utf-8",
         )
         bdir = root / "vendor" / "ms-playwright"
-        chrome_dir = bdir / "chromium-1208" / "chrome-win64"
-        chrome_dir.mkdir(parents=True)
-        (chrome_dir / "chrome.exe").write_bytes(b"MZ")
+        chrome_exe = (bdir / "chromium-1208").joinpath(*hb_mgr._chromium_rel_candidates()[0])
+        chrome_exe.parent.mkdir(parents=True)
+        chrome_exe.write_bytes(b"MZ")
         (bdir / "chromium-1208" / "INSTALLATION_COMPLETE").write_text("", encoding="utf-8")
-        shell_dir = bdir / "chromium_headless_shell-1208" / "chrome-headless-shell-win64"
-        shell_dir.mkdir(parents=True)
-        (shell_dir / "chrome-headless-shell.exe").write_bytes(b"MZ")
+        shell_exe = (bdir / "chromium_headless_shell-1208").joinpath(*hb_mgr._headless_shell_rel_candidates()[0])
+        shell_exe.parent.mkdir(parents=True)
+        shell_exe.write_bytes(b"MZ")
         (bdir / "chromium_headless_shell-1208" / "INSTALLATION_COMPLETE").write_text("", encoding="utf-8")
 
         orig_project_root = hb_mgr.PROJECT_ROOT
         monkeypatch.setattr(hb_mgr, "PROJECT_ROOT", root)
+        monkeypatch.setattr(hb_mgr, "_detect_system_browser", lambda: None)
         monkeypatch.setattr(
             hb_mgr,
             "_read_playwright_package_info",

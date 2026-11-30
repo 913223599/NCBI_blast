@@ -95,6 +95,21 @@ def test_parse_query_proteins_preserves_duplicate_content_entries(tmp_path: Path
     assert recs[1].safe_id == "Q_0002"
 
 
+def _has_blast_binaries() -> bool:
+    from src.analysis.protein_search.blast_runner import resolve_blast_executable
+
+    for tool in ("makeblastdb", "blastp", "tblastn"):
+        try:
+            resolve_blast_executable(tool)
+        except FileNotFoundError:
+            return False
+    return True
+
+
+@pytest.mark.skipif(
+    not _has_blast_binaries(),
+    reason="需要本地 BLAST+ (makeblastdb/blastp/tblastn) 可执行文件",
+)
 def test_end_to_end_sharded_blast_marking_and_checkpoint_resume(tmp_path: Path) -> None:
     """
     端到端集成测试：

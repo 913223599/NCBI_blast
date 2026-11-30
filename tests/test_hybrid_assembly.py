@@ -70,8 +70,11 @@ class TestHybridAssemblyOrchestration(unittest.IsolatedAsyncioTestCase):
                     fa.write_text(">contig_1 length=5000\nACGT\n", encoding="utf-8")
                 return 0
 
+            fake_cli = tmp_p / "ngcs_cli.py"
+            fake_cli.write_text("# mock ngcs cli\n", encoding="utf-8")
+
             with patch.object(step, "is_completed", return_value=False), \
-                 patch.object(step, "_resolve_ngcs_cli", return_value=Path("E:/NGCS/ngcs/cli.py")), \
+                 patch.object(step, "_resolve_ngcs_cli", return_value=fake_cli), \
                  patch.object(step, "_parse_assembly_stats", return_value={"total_length": 5000, "contigs": 1}), \
                  patch.object(step.runner, "run_command", side_effect=fake_run_command) as mock_run:
 
