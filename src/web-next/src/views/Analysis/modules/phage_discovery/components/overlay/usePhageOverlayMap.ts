@@ -28,6 +28,7 @@ export interface PhageOverlayMapEmits {
   (e: 'open-overlay-viewer', contigId: string): void
   (e: 'open-region-viewer', regionIndex: number): void
   (e: 'open-annotation', regionIndex?: number): void
+  (e: 'open-structure', regionIndex: number): void
 }
 
 export interface LinearRenderedFeature {
@@ -147,6 +148,7 @@ export function usePhageOverlayMap(props: PhageOverlayMapProps, emit: PhageOverl
 
   const svgCanvasRef = ref<SVGSVGElement | null>(null)
   let dragActive = false
+  let dragMoved = false
   let dragStartX = 0
   let dragStartY = 0
   let dragOriginStartBp = 0
@@ -630,6 +632,8 @@ export function usePhageOverlayMap(props: PhageOverlayMapProps, emit: PhageOverl
   })
 
   function onCanvasWheel(e: WheelEvent): void {
+    if (!e.ctrlKey && !e.metaKey) return
+    e.preventDefault()
     const factor = e.deltaY < 0 ? 1.28 : 1 / 1.28
     if (viewMode.value === 'circular') {
       zoomCircular(factor)
@@ -647,6 +651,7 @@ export function usePhageOverlayMap(props: PhageOverlayMapProps, emit: PhageOverl
   function onCanvasMouseDown(e: MouseEvent): void {
     if (e.button !== 0) return
     dragActive = true
+    dragMoved = false
     dragStartX = e.clientX
     dragStartY = e.clientY
     dragOriginStartBp = viewStartBp.value
@@ -663,6 +668,9 @@ export function usePhageOverlayMap(props: PhageOverlayMapProps, emit: PhageOverl
     if (!dragActive) return
     const dx = e.clientX - dragStartX
     const dy = e.clientY - dragStartY
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+      dragMoved = true
+    }
     if (viewMode.value === 'circular') {
       circPanX.value = dragOriginPanX + dx
       circPanY.value = dragOriginPanY + dy
@@ -728,6 +736,17 @@ export function usePhageOverlayMap(props: PhageOverlayMapProps, emit: PhageOverl
       const reg = allRegions.value.find((r) => r.region_id === f.overlay_region_id)
       if (reg) emit('select-region', reg)
     }
+  }
+
+  function clearInspectedFeature(): void {
+    inspectedFeature.value = null
+  }
+
+  function onCanvasBlankClick(): void {
+    if (!dragMoved) {
+      inspectedFeature.value = null
+    }
+    dragMoved = false
   }
 
   function exportSvgSnapshot(): void {
@@ -837,6 +856,8 @@ export function usePhageOverlayMap(props: PhageOverlayMapProps, emit: PhageOverl
     showRegionTip,
     hideHoverTip,
     selectFeatureItem,
+    clearInspectedFeature,
+    onCanvasBlankClick,
     exportSvgSnapshot,
     minimapIndicator,
     onMinimapClick,

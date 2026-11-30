@@ -485,10 +485,9 @@ app.include_router(taxonomy.router)
 app.include_router(core.router)
 
 # 注册基因组拼接与数据库管理路由
-from .routes import assembly, database, analysis, annotation, phage_discovery, phage_structure, pan_genomics, sanger_trace, diversity, other_tools  # noqa: E402
+from .routes import assembly, database, annotation, phage_discovery, phage_structure, pan_genomics, sanger_trace, diversity, other_tools  # noqa: E402
 app.include_router(assembly.router, prefix="/api")
 app.include_router(database.router, prefix="/api")
-app.include_router(analysis.router, prefix="/api")
 app.include_router(annotation.router, prefix="/api")
 app.include_router(phage_discovery.router, prefix="/api")
 app.include_router(phage_structure.router, prefix="/api")

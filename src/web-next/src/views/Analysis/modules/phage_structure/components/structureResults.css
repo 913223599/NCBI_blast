@@ -61,6 +61,13 @@
   font-weight: 600;
 }
 
+.checkv-chip {
+  background: #ecfeff;
+  color: #0e7490;
+  border: 1px solid #a5f3fc;
+  font-weight: 600;
+}
+
 .tb-actions {
   display: flex;
   gap: 5px;

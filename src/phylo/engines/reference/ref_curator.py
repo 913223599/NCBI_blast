@@ -8,7 +8,6 @@ PhageReferenceCurator - 第 2 步：噬菌体参考序列集策展与断点续�
 4. 优先命中本地缓存 results/phylo/ref_cache/ 与自定义目录，缺失株经 NCBI E-utilities 断点续传下载；
 5. 支持可选 CheckV (completeness >= 95%) 完整性筛选。
 """
-import csv
 import hashlib
 import json
 import logging
@@ -27,6 +26,7 @@ from ...runtime.process_runner import ProcessRunner
 from ...runtime.resource_guard import get_safe_cpu_budget
 from ...runtime.tool_registry import get_project_root, get_tool_registry
 from ..ani.inphared_index import InpharedIndex, get_inphared_index
+from src.core.bio_services.checkv_service import locate_checkv_db, parse_checkv_quality_summary
 
 logger = logging.getLogger("phylo.ref_curator")
 
@@ -430,17 +430,9 @@ class PhageReferenceCurator:
     ) -> Tuple[Dict[str, Path], List[str]]:
         """可选运行 CheckV 过滤不完整参考基因组（查询株和明确外群豁免过滤）。"""
         desc = self.registry.get("checkv")
-        root = get_project_root()
-        checkv_db = root / "database" / "checkv_db"
-        if not desc.available or not checkv_db.is_dir():
+        db_target = locate_checkv_db()
+        if not desc.available or db_target is None or not db_target.is_dir():
             return genome_paths, ["CheckV 或数据库未就绪，已跳过完整性检查。"]
-
-        # 查找包含 checkv_db 内部版本子目录
-        db_target = checkv_db
-        for sub in checkv_db.iterdir():
-            if sub.is_dir() and (sub / "hmm_db").is_dir():
-                db_target = sub
-                break
 
         protected = {c.accession for c in candidates if c.role in ("query", "outgroup")}
         check_targets = [acc for acc in genome_paths if acc not in protected]
@@ -480,17 +472,11 @@ class PhageReferenceCurator:
             return genome_paths, ["CheckV 执行异常或未生成报告，已保留当前参考集继续执行。"]
 
         comp_map: Dict[str, float] = {}
-        with open(quality_tsv, "r", encoding="utf-8", errors="replace") as qfh:
-            reader = csv.DictReader(qfh, delimiter="\t")
-            for row in reader:
-                cid = (row.get("contig_id") or "").strip()
-                try:
-                    comp = float(row.get("completeness") or 0.0)
-                except ValueError:
-                    comp = 0.0
-                if cid:
-                    orig_acc = ascii_to_target.get(cid, cid)
-                    comp_map[orig_acc] = comp
+        parsed_cv = parse_checkv_quality_summary(quality_tsv)
+        for cid, cv_rec in parsed_cv.items():
+            if cv_rec.completeness is not None:
+                orig_acc = ascii_to_target.get(cid, cid)
+                comp_map[orig_acc] = cv_rec.completeness
 
         filtered = dict(genome_paths)
         dropped: List[str] = []

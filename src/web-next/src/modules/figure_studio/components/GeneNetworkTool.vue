@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
 import { studioApi } from '../api/studioApi'
@@ -21,6 +21,8 @@ const title = ref<string>('Gene-Sharing Viral Protein Cluster Network')
 const loading = ref<boolean>(false)
 const renderResult = ref<StudioRenderResponse | null>(null)
 
+const hasValidInput = computed(() => Boolean(selectedJobId.value || edgesCsv.value.trim()))
+
 async function loadSources(): Promise<void> {
   try {
     const res = await studioApi.getSources()
@@ -35,13 +37,13 @@ async function loadSources(): Promise<void> {
 
 async function handleRender(forceDemo = false): Promise<void> {
   if (loading.value) return
+  if (!forceDemo && !hasValidInput.value) return
   loading.value = true
   try {
-    const isDemo = forceDemo || (!selectedJobId.value && !edgesCsv.value.trim())
     renderResult.value = await studioApi.renderNetwork({
-      phylo_job_id: isDemo ? null : selectedJobId.value || null,
-      edges_csv: isDemo ? null : edgesCsv.value.trim() || null,
-      use_demo: Boolean(isDemo),
+      phylo_job_id: forceDemo ? null : selectedJobId.value || null,
+      edges_csv: forceDemo ? null : edgesCsv.value.trim() || null,
+      use_demo: forceDemo,
       min_weight: minWeight.value,
       color_by: colorBy.value,
       show_waffle: showWaffle.value,
@@ -78,11 +80,14 @@ onMounted(() => {
       <div class="field">
         <label>{{ t('studio.network.source_label') }}</label>
         <select v-model="selectedJobId" class="neo-select">
-          <option value="">{{ t('studio.network.source_demo') }}</option>
+          <option value="">-- 请选择进化分析任务（或粘贴边表 CSV） --</option>
           <option v-for="j in phyloJobs" :key="j.job_id" :value="j.job_id">
             {{ j.title || j.job_id }} ({{ j.top_hits_count }} hits)
           </option>
         </select>
+        <div v-if="!phyloJobs.length && !edgesCsv.trim()" class="empty-mini">
+          暂无进化任务网络数据，请在下方粘贴边表 CSV 或点击右上角“{{ t('studio.common.load_demo') }}”。
+        </div>
       </div>
 
       <div class="field">
@@ -142,7 +147,7 @@ onMounted(() => {
         <span>{{ t('studio.network.chk_labels') }}</span>
       </label>
 
-      <button type="button" class="btn-primary" :disabled="loading" @click="handleRender(false)">
+      <button type="button" class="btn-primary" :disabled="loading || !hasValidInput" @click="handleRender(false)">
         {{ loading ? t('studio.network.btn_rendering') : t('studio.network.btn_submit') }}
       </button>
     </aside>
@@ -166,6 +171,7 @@ onMounted(() => {
 .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field label { font-size: 11px; font-weight: 600; color: #475569; }
+.empty-mini { font-size: 11px; color: #64748b; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 6px; padding: 8px; line-height: 1.45; }
 .neo-select, .neo-input, .neo-textarea { width: 100%; border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px 8px; font-size: 12px; background: #fff; box-sizing: border-box; font-family: inherit; }
 .neo-textarea { font-family: monospace; font-size: 11px; resize: vertical; }
 .chk { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #334155; cursor: pointer; }

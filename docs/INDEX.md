@@ -7,6 +7,8 @@
 - [readme_update_record.md](readme_update_record.md) — README 更新留档
 - [engineering_optimization_record.md](engineering_optimization_record.md) — 工程化优化记录
 - [node_studio_records/implementation_plan.md](node_studio_records/implementation_plan.md) — 节点工作流实现方案与演进记录
+- [phage_platform_upgrade_plan.md](phage_platform_upgrade_plan.md) — 噬菌体研究能力补齐、架构消重与交互重做完整 5 阶段实施计划
+- [phage_platform_upgrade_record.md](phage_platform_upgrade_record.md) — 噬菌体平台升级实施与验证过程留档
 
 ## 2. 噬菌体结构预测、注释与数据集流水线
 - [phage_structure_optimization_plan.md](phage_structure_optimization_plan.md) — 噬菌体结构与尾型预测优化方案

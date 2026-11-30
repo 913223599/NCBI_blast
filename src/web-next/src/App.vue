@@ -18,25 +18,12 @@ import { createLogger } from './utils/logger'
 const logger = createLogger('App')
 const appStore = useAppStore()
 
-interface TreeViewGlobalHook {
-  loadNewick?: (content: string) => void
-  handleExternalFiles?: (paths: string[]) => void
-  setLoading?: (loading: boolean, message?: string, percent?: number) => void
-}
-
 interface BioStationWindow extends Window {
-  treeView?: TreeViewGlobalHook
   app?: {
     handleFileLoaded: (content: string, type: string, path: string) => Promise<void>
     handleFilesDropped: (paths: string[]) => Promise<void>
     showNotification: (msg: string, type?: NotificationItem['type']) => void
-    showLoading: (msg: string) => void
-    hideLoading: () => void
-    updateLoading: (percent: number, msg: string) => void
   }
-  showLoading?: (msg: string) => void
-  hideLoading?: () => void
-  updateLoading?: (percent: number, msg: string) => void
   _onDetailedResultsReady?: (hits: unknown) => void
 }
 
@@ -47,16 +34,8 @@ onMounted(async () => {
   const win = window as BioStationWindow
 
   const globalApp = {
-    handleFileLoaded: async (content: string, type: string, path: string) => {
-      const currentRoute = window.location.hash
-      if (currentRoute.includes('tree')) {
-        if (type === 'tree') {
-          win.treeView?.loadNewick?.(content)
-          appStore.showNotification(`已解析树结构: ${path.split(/[/\\]/).pop()}`, 'success')
-        } else {
-          appStore.showNotification('检测到序列文件，请在左侧面板点击“载入”', 'info')
-        }
-      } else if (type === 'fasta' || type === 'sequence' || !type) {
+    handleFileLoaded: async (_content: string, type: string, path: string) => {
+      if (type === 'fasta' || type === 'sequence' || !type) {
         if (path.toLowerCase().endsWith('.zip')) {
           appStore.showNotification(`正在解压并识别序列: ${path.split(/[/\\]/).pop()}`, 'info')
           const res = await getBridge().process_blast_files([path])
@@ -68,43 +47,27 @@ onMounted(async () => {
           blastStore.addFile(path)
           appStore.showNotification(`已添加序列文件: ${path.split(/[/\\]/).pop()}`, 'success')
         }
+      } else {
+        appStore.showNotification('检测到非序列文件，请在对应工作台面板中载入', 'info')
       }
     },
     handleFilesDropped: async (paths: string[]) => {
-      const currentRoute = window.location.hash
-      if (currentRoute.includes('tree')) {
-        appStore.showNotification(`正在导入 ${paths.length} 个项目到进化树工作区...`, 'info')
-        win.treeView?.handleExternalFiles?.(paths)
+      appStore.showNotification(`正在处理 ${paths.length} 个比对项...`, 'info')
+      const res = await getBridge().process_blast_files(paths)
+      if (res && res.success && res.paths) {
+        res.paths.forEach((p: string) => blastStore.addFile(p))
+        appStore.showNotification(`成功导入 ${res.paths.length} 个比对文件`, 'success')
       } else {
-        appStore.showNotification(`正在处理 ${paths.length} 个比对项...`, 'info')
-        const res = await getBridge().process_blast_files(paths)
-        if (res && res.success && res.paths) {
-          res.paths.forEach((p: string) => blastStore.addFile(p))
-          appStore.showNotification(`成功导入 ${res.paths.length} 个比对文件`, 'success')
-        } else {
-          paths.forEach((p) => blastStore.addFile(p))
-        }
+        paths.forEach((p) => blastStore.addFile(p))
       }
     },
     showNotification: (msg: string, type: NotificationItem['type'] = 'info') => {
       appStore.showNotification(msg, type)
     },
-    showLoading: (msg: string) => {
-      win.treeView?.setLoading?.(true, msg)
-    },
-    hideLoading: () => {
-      win.treeView?.setLoading?.(false)
-    },
-    updateLoading: (percent: number, msg: string) => {
-      win.treeView?.setLoading?.(true, msg, percent)
-    },
   }
 
   if (typeof window !== 'undefined') {
     win.app = globalApp
-    win.showLoading = globalApp.showLoading
-    win.hideLoading = globalApp.hideLoading
-    win.updateLoading = globalApp.updateLoading
   }
 
   try {
@@ -187,7 +150,7 @@ onUnmounted(() => {
       <AppHeader />
       <main class="main-content">
         <RouterView v-slot="{ Component }">
-          <KeepAlive :max="4" :exclude="['FigureStudioView', 'HelpView']">
+          <KeepAlive :max="6" :exclude="['HelpView']">
             <component :is="Component" />
           </KeepAlive>
         </RouterView>

@@ -3,6 +3,7 @@
 纯 Python 高精度多核内置注释引擎 (BuiltinEngine)
 提供 100% 宿主跨平台兼容、零外部环境依赖的基准 ORF/RNA 模型构建
 """
+import asyncio
 import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Callable
@@ -51,5 +52,12 @@ class BuiltinEngine(BaseAnnotationEngine):
         for feat in features:
             if not feat.source_engine:
                 feat.source_engine = "Builtin"
+
+        if req.sample_type.upper() in ("PHAGE", "BACTERIA"):
+            rna_features = await asyncio.to_thread(
+                annotator.scan_noncoding_rna_wsl, input_fasta, work_dir, prefix
+            )
+            if rna_features:
+                features.extend(rna_features)
 
         return features, files

@@ -3,6 +3,12 @@ import logging
 import os
 import shutil
 from pathlib import Path
+from ...core.bio_db_markers import (
+    DEFAULT_DATABASE_REGISTRY,
+    dir_has_content,
+    dir_has_files,
+    resolve_db_dir,
+)
 from ...core.resource_guard import get_safe_cpu_budget
 from typing import ClassVar, Dict, Any, Iterable, Optional
 
@@ -61,25 +67,12 @@ class ToolConfig:
     @classmethod
     def _dir_has_content(cls, path: Path) -> bool:
         """目录存在且至少含一个条目（空目录视为未部署）"""
-        try:
-            if not path.exists() or not path.is_dir():
-                return False
-            next(iter(path.iterdir()))
-            return True
-        except StopIteration:
-            return False
-        except OSError:
-            return False
+        return dir_has_content(path)
 
     @classmethod
     def _dir_has_files(cls, path: Path, required_files: Iterable[str]) -> bool:
         """目录存在且包含全部必需条目"""
-        try:
-            if not path.is_dir():
-                return False
-            return all((path / name).exists() for name in required_files)
-        except OSError:
-            return False
+        return dir_has_files(path, required_files)
 
     @classmethod
     def get_db_dir(
@@ -91,22 +84,14 @@ class ToolConfig:
         解析数据库物理目录（唯一权威入口）。
 
         优先 database/<rel_folder>；若该目录缺失、为空或缺少必需文件，则回退到历史遗留的
-        database/database/<rel_folder>。required_files 用于识别"目录存在但内容残缺"的
-        半成品（例如 Pharokka 目录只拷贝了 PHROG 索引，却缺少 CARD/VFDB 校验文件），
-        避免"库存在却校验失败"的假就绪。
+        database/database/<rel_folder>。
         """
-        rel = Path(str(rel_folder).replace("\\", "/"))
-        candidates = (cls.DATABASE_ROOT / rel, cls.LEGACY_DATABASE_ROOT / rel)
-        for candidate in candidates:
-            if not cls._dir_has_content(candidate):
-                continue
-            if not required_files or cls._dir_has_files(candidate, required_files):
-                return candidate
-        # 两处都不完整时保持旧行为：优先主目录，其次历史目录；由调用方决定是否降级
-        for candidate in candidates:
-            if cls._dir_has_content(candidate):
-                return candidate
-        return candidates[0]
+        return resolve_db_dir(
+            rel_folder,
+            required_files=required_files,
+            db_root=cls.DATABASE_ROOT,
+            legacy_root=cls.LEGACY_DATABASE_ROOT,
+        )
 
     @classmethod
     def resolve_bio_tool(cls, tool_name: str) -> Optional[Path]:
@@ -192,6 +177,8 @@ class ToolConfig:
                 continue
             for db_id, config in remotes.items():
                 merged.setdefault(db_id, config)
+        for db_id, default_cfg in DEFAULT_DATABASE_REGISTRY.items():
+            merged.setdefault(db_id, dict(default_cfg))
         return merged
 
     @classmethod

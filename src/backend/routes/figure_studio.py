@@ -71,12 +71,14 @@ async def get_studio_file(render_id: str, filename: str, inline: bool = False):
 
 def _execute_viridic(req: ViridicRenderRequest) -> Dict[str, Any]:
     resolved_req = req.model_copy(deep=True)
-    if req.use_demo or (not req.labels and not req.phylo_job_id):
+    is_demo = False
+    if req.use_demo:
         demo = data_bridge.get_demo_viridic_payload()
         resolved_req.labels = demo["labels"]
         resolved_req.wgani_matrix = demo["wgani_matrix"]
         resolved_req.af_matrix = demo["af_matrix"]
         resolved_req.genome_lengths = demo["genome_lengths"]
+        is_demo = True
     elif req.phylo_job_id and not req.labels:
         job = PhyloArchiveStore().get_job(req.phylo_job_id)
         if not job or not job.ani_result or len(job.ani_result.wgani_matrix) < 2:
@@ -93,10 +95,19 @@ def _execute_viridic(req: ViridicRenderRequest) -> Dict[str, Any]:
         ]
         if job.newick and not resolved_req.newick:
             resolved_req.newick = job.newick
+    elif not req.labels:
+        raise ValueError("请提供 VIRIDIC 矩阵数据或关联系统发育任务，或开启示例模式 (use_demo=True)")
 
     render_id, out_dir = data_bridge.create_render_dir("viridic")
     paths = ViridicHeatmapRenderer.render(out_dir=out_dir, req=resolved_req)
-    return data_bridge.build_figure_files_and_save_meta(render_id, "viridic", resolved_req.title, out_dir, paths)
+    return data_bridge.build_figure_files_and_save_meta(
+        render_id,
+        "viridic",
+        resolved_req.title,
+        out_dir,
+        paths,
+        metadata={"is_demo": is_demo},
+    )
 
 
 @router.post("/render/viridic", response_model=StudioRenderResponse)
@@ -112,17 +123,28 @@ async def render_viridic(req: ViridicRenderRequest):
 
 
 def _execute_genome_map(req: GenomeMapRenderRequest) -> Dict[str, Any]:
-    if req.use_demo or (not req.annotation_task_id and not req.gbk_path and not req.gbk_content):
+    is_demo = False
+    if req.use_demo:
         genome = data_bridge._build_demo_genomes()[0]
+        is_demo = True
     elif req.annotation_task_id:
         genome = data_bridge.load_annotation_genome(req.annotation_task_id)
-    else:
+    elif (req.gbk_path and req.gbk_path.strip()) or (req.gbk_content and req.gbk_content.strip()):
         genome = data_bridge.parse_gbk_source(gbk_path=req.gbk_path, gbk_content=req.gbk_content)
+    else:
+        raise ValueError("请提供注释任务 ID、GenBank 文件路径或文本内容，或开启示例模式 (use_demo=True)")
 
     render_id, out_dir = data_bridge.create_render_dir("genome_map")
     paths = GenomeMapRenderer.render(genome=genome, out_dir=out_dir, req=req)
     title = req.title or f"{genome.name} ({req.mode})"
-    return data_bridge.build_figure_files_and_save_meta(render_id, "genome_map", title, out_dir, paths)
+    return data_bridge.build_figure_files_and_save_meta(
+        render_id,
+        "genome_map",
+        title,
+        out_dir,
+        paths,
+        metadata={"is_demo": is_demo},
+    )
 
 
 @router.post("/render/genome-map", response_model=StudioRenderResponse)
@@ -139,17 +161,28 @@ async def render_genome_map(req: GenomeMapRenderRequest):
 
 def _execute_synteny(req: SyntenyRenderRequest) -> Dict[str, Any]:
     genomes: List[ParsedGenomeInput] = []
-    if req.use_demo or (not req.annotation_task_ids and not req.gbk_paths):
+    is_demo = False
+    if req.use_demo:
         genomes = data_bridge._build_demo_genomes()
-    else:
+        is_demo = True
+    elif req.annotation_task_ids or req.gbk_paths:
         for tid in req.annotation_task_ids:
             genomes.append(data_bridge.load_annotation_genome(tid))
         for gp in req.gbk_paths:
             genomes.append(data_bridge.parse_gbk_source(gbk_path=gp))
+    else:
+        raise ValueError("请至少提供 1 个注释任务 ID 或 GenBank 路径，或开启示例模式 (use_demo=True)")
 
     render_id, out_dir = data_bridge.create_render_dir("synteny")
     paths = SyntenyRibbonRenderer.render(genomes=genomes, out_dir=out_dir, req=req)
-    return data_bridge.build_figure_files_and_save_meta(render_id, "synteny", req.title, out_dir, paths)
+    return data_bridge.build_figure_files_and_save_meta(
+        render_id,
+        "synteny",
+        req.title,
+        out_dir,
+        paths,
+        metadata={"is_demo": is_demo},
+    )
 
 
 @router.post("/render/synteny", response_model=StudioRenderResponse)
@@ -165,11 +198,13 @@ async def render_synteny(req: SyntenyRenderRequest):
 
 
 def _execute_diversity(req: DiversityRenderRequest) -> Dict[str, Any]:
-    if req.use_demo or (not req.ref_annotation_task_id and not req.fasta_content):
+    is_demo = False
+    if req.use_demo:
         demos = data_bridge._build_demo_genomes()
         ref_genome = demos[0]
         seqs: List[Tuple[str, str]] = [(g.name, g.sequence) for g in demos]
-    else:
+        is_demo = True
+    elif req.ref_annotation_task_id or req.compare_annotation_task_ids or (req.fasta_content and req.fasta_content.strip()):
         ref_genome = (
             data_bridge.load_annotation_genome(req.ref_annotation_task_id)
             if req.ref_annotation_task_id
@@ -186,10 +221,19 @@ def _execute_diversity(req: DiversityRenderRequest) -> Dict[str, Any]:
                 seqs.append((cg.name, cg.sequence))
         if req.fasta_content and req.fasta_content.strip():
             seqs.extend(data_bridge.parse_fasta_text(req.fasta_content))
+    else:
+        raise ValueError("请提供参考注释任务 ID 或待比对序列，或开启示例模式 (use_demo=True)")
 
     render_id, out_dir = data_bridge.create_render_dir("diversity")
     paths = DiversityWindowRenderer.render(ref_genome=ref_genome, sequences=seqs, out_dir=out_dir, req=req)
-    return data_bridge.build_figure_files_and_save_meta(render_id, "diversity", req.title, out_dir, paths)
+    return data_bridge.build_figure_files_and_save_meta(
+        render_id,
+        "diversity",
+        req.title,
+        out_dir,
+        paths,
+        metadata={"is_demo": is_demo},
+    )
 
 
 @router.post("/render/diversity", response_model=StudioRenderResponse)
@@ -207,8 +251,38 @@ async def render_diversity(req: DiversityRenderRequest):
 def _execute_network(req: NetworkRenderRequest) -> Dict[str, Any]:
     nodes: List[Dict[str, Any]] = []
     edges: List[Dict[str, Any]] = []
+    is_demo = False
 
-    if req.edges_csv and req.edges_csv.strip():
+    if req.use_demo:
+        is_demo = True
+        demo_specs = [
+            ("Query_Phage", "Demerecviridae", True),
+            ("T5_ref", "Demerecviridae", False),
+            ("EPS7_ref", "Demerecviridae", False),
+            ("DT57C", "Demerecviridae", False),
+            ("T4_ref", "Straboviridae", False),
+            ("RB49", "Straboviridae", False),
+            ("JS98", "Straboviridae", False),
+            ("T7_ref", "Autographiviridae", False),
+            ("SP6_ref", "Autographiviridae", False),
+            ("K1F_ref", "Autographiviridae", False),
+            ("Singleton_A", "Microviridae", False),
+            ("Singleton_B", "Microviridae", False),
+        ]
+        nodes = [{"id": n, "label": n, "group": g, "is_query": q} for n, g, q in demo_specs]
+        edges = [
+            {"source": "Query_Phage", "target": "T5_ref", "weight": 0.94},
+            {"source": "Query_Phage", "target": "EPS7_ref", "weight": 0.86},
+            {"source": "T5_ref", "target": "EPS7_ref", "weight": 0.88},
+            {"source": "T5_ref", "target": "DT57C", "weight": 0.72},
+            {"source": "T4_ref", "target": "RB49", "weight": 0.85},
+            {"source": "T4_ref", "target": "JS98", "weight": 0.81},
+            {"source": "RB49", "target": "JS98", "weight": 0.77},
+            {"source": "T7_ref", "target": "SP6_ref", "weight": 0.79},
+            {"source": "T7_ref", "target": "K1F_ref", "weight": 0.74},
+            {"source": "Singleton_A", "target": "Singleton_B", "weight": 0.65},
+        ]
+    elif req.edges_csv and req.edges_csv.strip():
         seen_n: set[str] = set()
         for line in req.edges_csv.strip().splitlines():
             parts = [p.strip() for p in line.replace("\t", ",").split(",")]
@@ -240,38 +314,18 @@ def _execute_network(req: NetworkRenderRequest) -> Dict[str, Any]:
                 if sim >= req.min_weight:
                     edges.append({"source": ani.matrix_labels[i], "target": ani.matrix_labels[j], "weight": sim})
     else:
-        # 内置代表性多家族蛋白共享示范网络
-        demo_specs = [
-            ("Query_Phage", "Demerecviridae", True),
-            ("T5_ref", "Demerecviridae", False),
-            ("EPS7_ref", "Demerecviridae", False),
-            ("DT57C", "Demerecviridae", False),
-            ("T4_ref", "Straboviridae", False),
-            ("RB49", "Straboviridae", False),
-            ("JS98", "Straboviridae", False),
-            ("T7_ref", "Autographiviridae", False),
-            ("SP6_ref", "Autographiviridae", False),
-            ("K1F_ref", "Autographiviridae", False),
-            ("Singleton_A", "Microviridae", False),
-            ("Singleton_B", "Microviridae", False),
-        ]
-        nodes = [{"id": n, "label": n, "group": g, "is_query": q} for n, g, q in demo_specs]
-        edges = [
-            {"source": "Query_Phage", "target": "T5_ref", "weight": 0.94},
-            {"source": "Query_Phage", "target": "EPS7_ref", "weight": 0.86},
-            {"source": "T5_ref", "target": "EPS7_ref", "weight": 0.88},
-            {"source": "T5_ref", "target": "DT57C", "weight": 0.72},
-            {"source": "T4_ref", "target": "RB49", "weight": 0.85},
-            {"source": "T4_ref", "target": "JS98", "weight": 0.81},
-            {"source": "RB49", "target": "JS98", "weight": 0.77},
-            {"source": "T7_ref", "target": "SP6_ref", "weight": 0.79},
-            {"source": "T7_ref", "target": "K1F_ref", "weight": 0.74},
-            {"source": "Singleton_A", "target": "Singleton_B", "weight": 0.65},
-        ]
+        raise ValueError("请提供边表 CSV 或关联系统发育任务，或开启示例模式 (use_demo=True)")
 
     render_id, out_dir = data_bridge.create_render_dir("network")
     paths = GeneNetworkRenderer.render(nodes=nodes, edges=edges, out_dir=out_dir, req=req)
-    return data_bridge.build_figure_files_and_save_meta(render_id, "network", req.title, out_dir, paths)
+    return data_bridge.build_figure_files_and_save_meta(
+        render_id,
+        "network",
+        req.title,
+        out_dir,
+        paths,
+        metadata={"is_demo": is_demo},
+    )
 
 
 @router.post("/render/network", response_model=StudioRenderResponse)
@@ -288,7 +342,9 @@ async def render_network(req: NetworkRenderRequest):
 
 def _execute_host_matrix(req: HostMatrixRenderRequest) -> Dict[str, Any]:
     resolved_req = req.model_copy(deep=True)
-    if req.use_demo or (not req.matrix_csv and not req.row_labels):
+    is_demo = False
+    if req.use_demo:
+        is_demo = True
         resolved_req.row_labels = [
             "E. coli K12",
             "S. enterica LT2",
@@ -324,16 +380,25 @@ def _execute_host_matrix(req: HostMatrixRenderRequest) -> Dict[str, Any]:
                 [10, 18, 12, 9, 12, 79, 92],
             ]
     elif req.matrix_csv and req.matrix_csv.strip():
-        r_lbls, c_lbls, vals, r_grps, c_grps = data_bridge.parse_numeric_matrix_csv(req.matrix_csv)
+        r_lbls, c_lbls, vals, _r_grps, c_grps = data_bridge.parse_numeric_matrix_csv(req.matrix_csv)
         resolved_req.row_labels = r_lbls
         resolved_req.col_labels = c_lbls
         resolved_req.values = vals
         if not resolved_req.col_groups and c_grps:
             resolved_req.col_groups = c_grps
+    elif not req.row_labels:
+        raise ValueError("请提供宿主谱矩阵数据或 CSV 文本，或开启示例模式 (use_demo=True)")
 
     render_id, out_dir = data_bridge.create_render_dir("host_matrix")
     paths = HostMatrixRenderer.render(out_dir=out_dir, req=resolved_req)
-    return data_bridge.build_figure_files_and_save_meta(render_id, "host_matrix", resolved_req.title, out_dir, paths)
+    return data_bridge.build_figure_files_and_save_meta(
+        render_id,
+        "host_matrix",
+        resolved_req.title,
+        out_dir,
+        paths,
+        metadata={"is_demo": is_demo},
+    )
 
 
 @router.post("/render/host-matrix", response_model=StudioRenderResponse)

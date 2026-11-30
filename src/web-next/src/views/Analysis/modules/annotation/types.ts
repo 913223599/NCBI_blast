@@ -34,6 +34,10 @@ export interface AnnotationRunParams {
   enable_homology?: boolean;
   enable_phold?: boolean;
   enable_safety_audit?: boolean;
+  enable_checkv?: boolean;
+  enable_defense_scan?: boolean;
+  auto_select_genetic_code?: boolean;
+  enable_dnaapler?: boolean;
 }
 
 export interface FeatureItem {
@@ -59,6 +63,8 @@ export interface FeatureItem {
   function?: string | null;
   score?: string | null;
   inference?: string | null;
+  transl_table?: string | null;
+  extra_qualifiers?: Record<string, string[]>;
   source_engine?: string | null;
   evidence_sources?: string[];
   notes?: string | null;
@@ -82,6 +88,15 @@ export interface AnnotationSummary {
   engine_contributions?: Record<string, number>;
   category_distribution?: Record<string, number>;
   actual_primary_engine?: string;
+  genetic_code_used?: number;
+  genetic_code_auto_selected?: boolean;
+  lifestyle?: string | null;
+  lifestyle_confidence?: number | null;
+  is_safe_for_therapy?: boolean | null;
+  safety_status?: string | null;
+  checkv_quality?: string | null;
+  checkv_completeness?: number | null;
+  checkv_contamination?: number | null;
   degraded?: boolean;
   degradation_reasons?: string[];
   pipeline_diagnostics?: Array<{ stage: string; status: string; detail: string }>;
@@ -93,8 +108,22 @@ export interface SafetyHitItem {
   identity: number;
   evalue: string;
   bitscore: number;
+  align_len?: number;
+  query_coverage?: number;
+  subject_coverage?: number;
+  confidence_tier?: string;
   description?: string;
   source?: string;
+}
+
+export interface DefenseHitItem {
+  cds_id: string;
+  hmm_name: string;
+  library?: string;
+  evalue?: string;
+  bitscore?: number;
+  category?: string;
+  description?: string;
 }
 
 export interface SafetyAuditResult {
@@ -104,6 +133,11 @@ export interface SafetyAuditResult {
   amr_genes: SafetyHitItem[];
   virulent_factors: SafetyHitItem[];
   anti_crispr_genes: SafetyHitItem[];
+  anti_defense_systems?: DefenseHitItem[];
+  host_defense_hits?: DefenseHitItem[];
+  borderline_hits?: SafetyHitItem[];
+  lifestyle_assessment?: Record<string, unknown> | null;
+  defense_scan_status?: string | null;
 }
 
 export interface QueuedTaskItem {
@@ -148,7 +182,7 @@ export interface AnnotationTaskItem {
   feature_count?: number;
   gbk_content?: string;
   safety_audit?: SafetyAuditResult;
-  checkv_quality?: string;
+  checkv_quality?: string | null;
 }
 
 export interface ProgressEventPayload {

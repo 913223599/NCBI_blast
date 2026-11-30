@@ -8,13 +8,20 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 
 from Bio import SeqIO
 
+from ...core.bio_services import checkv_service as _checkv_service_mod
+from ...core.bio_services import orf_predictor as _orf_predictor_mod
+from ...core.bio_services.checkv_service import run_checkv_quality
+from ...core.bio_services.orf_predictor import select_optimal_genetic_code
 from ...core.broadcaster import broadcaster
 from ...utils.resource_guard import get_safe_cpu_budget
+from .. import lifestyle_classifier as _lifestyle_classifier_mod
+from ..lifestyle_classifier import classify_phage_lifestyle
 from .builtin_annotator import BuiltinAnnotator
 from .db import annotation_db
 from .engines import (
@@ -29,6 +36,9 @@ from .fuser import AnnotationFuser
 from .types import AnnotationRunRequest, FeatureItem
 
 logger = logging.getLogger("analysis.annotation.pipeline")
+_ORIG_SELECT_GC = select_optimal_genetic_code
+_ORIG_RUN_CHECKV = run_checkv_quality
+_ORIG_CLASSIFY_LIFESTYLE = classify_phage_lifestyle
 
 _HOMOLOGY_DB_LABELS: Tuple[Tuple[str, str], ...] = (
     ("phagescope", "PhageScope"),
@@ -403,8 +413,9 @@ class AnnotationPipeline:
         features: List[FeatureItem],
         files: Dict[str, str],
         allocated_threads: int,
+        dna_length_bp: int = 0,
     ) -> Optional[Dict[str, Any]]:
-        """阶段 6：深度生物安全性与防御系统审计 (90% ~ 95%)。"""
+        """阶段 6：深度生物安全性、抗防御系统审计与噬菌体生活史评估 (90% ~ 93%)。"""
         if not req.enable_safety_audit:
             self._record_stage("阶段6 生物安全审计", "skipped", "参数 enable_safety_audit=false，用户关闭了安全审计")
             return None
@@ -413,7 +424,7 @@ class AnnotationPipeline:
             self._record_stage("阶段6 生物安全审计", "skipped", "缺少蛋白 FASTA 输入")
             return None
 
-        self._broadcast_progress(91, "正在执行生物安全性审计 (CARD耐药基因/VFDB毒力因子/Anti-CRISPR逃逸扫描)...")
+        self._broadcast_progress(91, "正在执行生物安全性审计 (CARD耐药基因/VFDB毒力因子/Anti-CRISPR/抗防御扫描)...")
         try:
             from .deep_audit import DeepSafetyAuditor
 
@@ -422,27 +433,111 @@ class AnnotationPipeline:
                 query_faa=Path(faa_path),
                 work_dir=self.work_dir,
                 threads=allocated_threads,
+                enable_defense_scan=req.enable_defense_scan,
             )
+
+            fused_acr_cnt = AnnotationFuser.integrate_safety_audit(features, safety_audit_res)
+            if fused_acr_cnt > 0:
+                logger.info("Successfully integrated %d Anti-CRISPR/Safety annotations into features", fused_acr_cnt)
+
+            if req.sample_type.upper() in ("PHAGE", "VIRUS"):
+                classify_fn = (
+                    _lifestyle_classifier_mod.classify_phage_lifestyle
+                    if classify_phage_lifestyle is _ORIG_CLASSIFY_LIFESTYLE
+                    else classify_phage_lifestyle
+                )
+                assessment = classify_fn(
+                    [feat.model_dump() for feat in features],
+                    dna_length_bp=dna_length_bp,
+                    amr_genes=safety_audit_res.get("amr_genes"),
+                    vf_genes=safety_audit_res.get("virulent_factors"),
+                )
+                safety_audit_res["lifestyle_assessment"] = asdict(assessment)
+
             audit_file = self.work_dir / "safety_audit.json"
             with open(audit_file, "w", encoding="utf-8") as f:
                 json.dump(safety_audit_res, f, ensure_ascii=False, indent=2)
             files["safety_audit_json"] = str(audit_file.resolve())
 
-            fused_acr_cnt = AnnotationFuser.integrate_safety_audit(features, safety_audit_res)
-            if fused_acr_cnt > 0:
-                logger.info("Successfully integrated %d Anti-CRISPR/Safety annotations into features", fused_acr_cnt)
+            lifestyle_note = ""
+            if isinstance(safety_audit_res.get("lifestyle_assessment"), dict):
+                la = safety_audit_res["lifestyle_assessment"]
+                lifestyle_note = f"，生活史: {la.get('lifestyle')} (治疗安全={la.get('is_safe_for_therapy')})"
             self._record_stage(
                 "阶段6 生物安全审计",
                 "ok",
                 f"CARD 耐药 {len(safety_audit_res.get('amr_genes', []))} 个，"
                 f"VFDB 毒力 {len(safety_audit_res.get('virulent_factors', []))} 个，"
-                f"Anti-CRISPR: {safety_audit_res.get('anti_crispr_status')}",
+                f"抗防御 {len(safety_audit_res.get('anti_defense_systems', []))} 个，"
+                f"Anti-CRISPR: {safety_audit_res.get('anti_crispr_status')}{lifestyle_note}",
                 databases=getattr(auditor, "diagnostics", {}),
             )
             return safety_audit_res
         except Exception as exc:
             logger.warning("生物安全审计阶段异常: %s", exc)
             self._record_stage("阶段6 生物安全审计", "failed", f"执行异常: {exc}")
+            return None
+
+    def _run_stage65_checkv(
+        self,
+        *,
+        req: AnnotationRunRequest,
+        input_fasta: Path,
+        files: Dict[str, str],
+        allocated_threads: int,
+    ) -> Optional[Dict[str, Any]]:
+        """阶段 6.5：噬菌体/病毒基因组 CheckV 完整度与宿主污染评估 (94% ~ 95%)。"""
+        if req.sample_type.upper() not in ("PHAGE", "VIRUS"):
+            return None
+        if not req.enable_checkv:
+            self._record_stage("阶段6.5 CheckV 质量评估", "skipped", "参数 enable_checkv=false，已跳过 CheckV 评估")
+            return None
+
+        self._broadcast_progress(94, "正在执行 CheckV 噬菌体基因组完整度与宿主污染评估...")
+        checkv_fn = (
+            _checkv_service_mod.run_checkv_quality
+            if run_checkv_quality is _ORIG_RUN_CHECKV
+            else run_checkv_quality
+        )
+        try:
+            raw_res = checkv_fn(
+                input_fasta,
+                self.work_dir / "checkv_res",
+                threads=allocated_threads,
+            )
+            checkv_dict: Dict[str, Any] = (
+                raw_res.to_dict() if hasattr(raw_res, "to_dict") else dict(raw_res)
+            )
+            checkv_file = self.work_dir / "checkv_result.json"
+            with open(checkv_file, "w", encoding="utf-8") as f:
+                json.dump(checkv_dict, f, ensure_ascii=False, indent=2)
+            files["checkv_json"] = str(checkv_file.resolve())
+
+            status_val = str(checkv_dict.get("status") or "unavailable")
+            primary = checkv_dict.get("primary")
+            if checkv_dict.get("available") and isinstance(primary, dict):
+                self._record_stage(
+                    "阶段6.5 CheckV 质量评估",
+                    "ok",
+                    f"质量={primary.get('checkv_quality')}，完整度={primary.get('completeness')}%，"
+                    f"污染度={primary.get('contamination')}%",
+                )
+            elif status_val == "unavailable":
+                self._record_stage(
+                    "阶段6.5 CheckV 质量评估",
+                    "skipped",
+                    str(checkv_dict.get("reason") or "CheckV 环境或数据库不可用"),
+                )
+            else:
+                self._record_stage(
+                    "阶段6.5 CheckV 质量评估",
+                    "failed",
+                    str(checkv_dict.get("reason") or "CheckV 未返回有效结果"),
+                )
+            return checkv_dict
+        except Exception as exc:
+            logger.warning("CheckV 质量评估阶段异常: %s", exc)
+            self._record_stage("阶段6.5 CheckV 质量评估", "failed", f"执行异常: {exc}")
             return None
 
     def _finalize_and_persist(
@@ -454,12 +549,18 @@ class AnnotationPipeline:
         features: List[FeatureItem],
         annotator_helper: BuiltinAnnotator,
         safety_audit_res: Optional[Dict[str, Any]],
+        existing_files: Optional[Dict[str, str]] = None,
+        checkv_res_dict: Optional[Dict[str, Any]] = None,
+        genetic_code_used: int = 11,
+        genetic_code_auto_selected: bool = False,
     ) -> Dict[str, Any]:
         """阶段 7：生成最终标准成果、落盘 JSON、更新数据库并广播完成事件 (96% ~ 100%)。"""
         self._broadcast_progress(96, "正在汇总多引擎级联结果并生成标准 GenBank/GFF3 成果...")
-        _, features, files = annotator_helper.export_features_to_files(
+        _, features, exported_files = annotator_helper.export_features_to_files(
             records=records, all_features=features, output_dir=self.work_dir
         )
+        files: Dict[str, str] = dict(existing_files or {})
+        files.update(exported_files)
 
         comprehensive_summary = AnnotationFuser.generate_summary(
             records_len_dict=records_len_dict, full_seq=full_seq, features=features
@@ -467,6 +568,24 @@ class AnnotationPipeline:
         summary_dict = comprehensive_summary.model_dump()
         is_degraded = bool(self.degradation_reasons)
         summary_dict["actual_primary_engine"] = self._actual_primary_engine
+        summary_dict["genetic_code_used"] = genetic_code_used
+        summary_dict["genetic_code_auto_selected"] = genetic_code_auto_selected
+
+        if isinstance(safety_audit_res, dict) and isinstance(
+            safety_audit_res.get("lifestyle_assessment"), dict
+        ):
+            la = safety_audit_res["lifestyle_assessment"]
+            summary_dict["lifestyle"] = la.get("lifestyle")
+            summary_dict["lifestyle_confidence"] = la.get("confidence")
+            summary_dict["is_safe_for_therapy"] = la.get("is_safe_for_therapy")
+            summary_dict["safety_status"] = la.get("safety_status")
+
+        if isinstance(checkv_res_dict, dict) and isinstance(checkv_res_dict.get("primary"), dict):
+            primary_cv = checkv_res_dict["primary"]
+            summary_dict["checkv_quality"] = primary_cv.get("checkv_quality")
+            summary_dict["checkv_completeness"] = primary_cv.get("completeness")
+            summary_dict["checkv_contamination"] = primary_cv.get("contamination")
+
         summary_dict["degraded"] = is_degraded
         summary_dict["degradation_reasons"] = list(self.degradation_reasons)
         summary_dict["pipeline_diagnostics"] = self.diagnostics
@@ -491,6 +610,7 @@ class AnnotationPipeline:
             summary=summary_dict,
             files=files,
             safety_audit=safety_audit_res,
+            checkv=checkv_res_dict,
         )
         final_res = {
             "task_id": self.task_id,
@@ -499,6 +619,7 @@ class AnnotationPipeline:
             "features_sample": [feat.model_dump() for feat in features[:100]],
             "files": files,
             "safety_audit": safety_audit_res,
+            "checkv": checkv_res_dict,
         }
         broadcaster.broadcast_sync("annotation_completed", final_res)
         return final_res
@@ -527,15 +648,42 @@ class AnnotationPipeline:
             records_len_dict = {r.id: len(r.seq) for r in records}
             full_seq = "".join(str(r.seq) for r in records)
 
+            effective_code = req.genetic_code
+            genetic_code_auto_selected = False
+            if req.auto_select_genetic_code and req.sample_type.upper() in ("PHAGE", "VIRUS"):
+                select_gc_fn = (
+                    _orf_predictor_mod.select_optimal_genetic_code
+                    if select_optimal_genetic_code is _ORIG_SELECT_GC
+                    else select_optimal_genetic_code
+                )
+                try:
+                    selected_code, auto_switched, gc_stats = select_gc_fn(
+                        full_seq, default_code=req.genetic_code
+                    )
+                    effective_code = int(selected_code)
+                    genetic_code_auto_selected = bool(auto_switched)
+                    self._record_stage(
+                        "阶段0 遗传密码自动评估",
+                        "ok",
+                        f"选用遗传密码表 {effective_code}"
+                        + ("（自动切换）" if genetic_code_auto_selected else "（保持默认）"),
+                        genetic_code=effective_code,
+                        auto_switched=genetic_code_auto_selected,
+                        stats=gc_stats,
+                    )
+                except Exception as exc:
+                    logger.warning("遗传密码自动选择失败，回退默认密码表 %s: %s", req.genetic_code, exc)
+            effective_req = req.model_copy(update={"genetic_code": effective_code})
+
             annotator_helper = BuiltinAnnotator(
-                genetic_code=req.genetic_code,
-                min_orf_len_bp=req.min_contig_len,
+                genetic_code=effective_req.genetic_code,
+                min_orf_len_bp=effective_req.min_contig_len,
                 prefix=prefix,
             )
 
             # 阶段 1: 基础特征预测
             features, files, actual_primary_engine = await self._run_stage1_primary(
-                req=req,
+                req=effective_req,
                 input_fasta=input_fasta,
                 allocated_threads=allocated_threads,
                 prefix=prefix,
@@ -562,7 +710,7 @@ class AnnotationPipeline:
 
             # 阶段 2: 权威数据库多核同源打捞
             features, files = self._run_stage2_homology(
-                req=req,
+                req=effective_req,
                 records=records,
                 features=features,
                 files=files,
@@ -575,7 +723,7 @@ class AnnotationPipeline:
 
             # 阶段 3: Pharokka 领域级联互补
             features, files = await self._run_stage3_pharokka_cascade(
-                req=req,
+                req=effective_req,
                 input_fasta=input_fasta,
                 records=records,
                 features=features,
@@ -591,7 +739,7 @@ class AnnotationPipeline:
 
             # 阶段 4: Phold 3D 构象感知增强
             features, files = await self._run_stage4_phold_3d(
-                req=req,
+                req=effective_req,
                 primary_engine_choice=primary_engine_choice,
                 records=records,
                 features=features,
@@ -607,9 +755,21 @@ class AnnotationPipeline:
                 if feat.feature_type == "CDS" or not feat.category:
                     feat.category = AnnotationFuser.infer_category(feat.product, feat.notes)
 
-            # 阶段 6: 生物安全性审计
+            # 阶段 6: 生物安全性审计与生活史评估
             safety_audit_res = self._run_stage6_safety_audit(
-                req=req, features=features, files=files, allocated_threads=allocated_threads
+                req=effective_req,
+                features=features,
+                files=files,
+                allocated_threads=allocated_threads,
+                dna_length_bp=len(full_seq),
+            )
+
+            # 阶段 6.5: CheckV 完整性与宿主污染评估
+            checkv_res_dict = self._run_stage65_checkv(
+                req=effective_req,
+                input_fasta=input_fasta,
+                files=files,
+                allocated_threads=allocated_threads,
             )
 
             # 阶段 7: 落盘与持久化
@@ -620,6 +780,10 @@ class AnnotationPipeline:
                 features=features,
                 annotator_helper=annotator_helper,
                 safety_audit_res=safety_audit_res,
+                existing_files=files,
+                checkv_res_dict=checkv_res_dict,
+                genetic_code_used=effective_code,
+                genetic_code_auto_selected=genetic_code_auto_selected,
             )
 
         except Exception as exc:

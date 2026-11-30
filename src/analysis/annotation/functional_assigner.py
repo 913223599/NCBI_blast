@@ -345,7 +345,6 @@ class FunctionalAssigner:
         self._cascade_cdd_annotation(
             query_faa, work_dir, functional_results, threads, evalue_threshold, on_progress
         )
-        self._annotate_safety_flags(query_faa, work_dir, functional_results, threads, evalue_threshold)
 
         logger.info(f"Successfully assigned {len(functional_results)} real biological functions to CDS features across multi-tier databases")
         return functional_results
@@ -401,50 +400,6 @@ class FunctionalAssigner:
                 logger.warning(f"WSL blastp query on {db_name} failed: {e}")
 
         return False
-
-    def _annotate_safety_flags(self, query_faa: Path, work_dir: Path, functional_results: Dict[str, Dict[str, Any]], threads: int, evalue_threshold: float):
-        """专项扫描 VFDB 与 CARD，并为 CDS 注入安全性标签"""
-        # VFDB 毒力因子扫描
-        vfdb_dir = ToolConfig.get_db_dir("vfdb")
-        vfdb_ready = vfdb_dir.exists() and any(vfdb_dir.glob("vfdb.p*"))
-        self.diagnostics["vfdb"] = {"path": str(vfdb_dir), "ready": vfdb_ready}
-        if vfdb_ready:
-            try:
-                vf_out = work_dir / "vfdb_hits.tsv"
-                self._run_blastp_query(query_faa, vfdb_dir, "vfdb", vf_out, threads, evalue_threshold)
-                if vf_out.exists() and vf_out.stat().st_size > 0:
-                    with open(vf_out, "r", encoding="utf-8", errors="ignore") as f:
-                        for line in f:
-                            parts = line.strip().split("\t")
-                            if len(parts) >= 7 and float(parts[2]) >= 40.0:
-                                qid = parts[0]
-                                if qid in functional_results:
-                                    functional_results[qid]["is_virulence"] = True
-                                    functional_results[qid]["virulence_desc"] = parts[6]
-            except Exception as e:
-                logger.warning(f"VFDB scan notice: {e}")
-        else:
-            logger.warning(f"VFDB 数据库未就绪 (期望目录: {vfdb_dir})，跳过毒力因子扫描")
-
-        # CARD 耐药基因扫描
-        card_dir = ToolConfig.get_db_dir("card")
-        card_ready = card_dir.exists() and any(card_dir.glob("card_protein.p*"))
-        self.diagnostics["card"] = {"path": str(card_dir), "ready": card_ready}
-        if card_ready:
-            try:
-                card_out = work_dir / "card_hits.tsv"
-                self._run_blastp_query(query_faa, card_dir, "card_protein", card_out, threads, evalue_threshold)
-                if card_out.exists() and card_out.stat().st_size > 0:
-                    with open(card_out, "r", encoding="utf-8", errors="ignore") as f:
-                        for line in f:
-                            parts = line.strip().split("\t")
-                            if len(parts) >= 7 and float(parts[2]) >= 40.0:
-                                qid = parts[0]
-                                if qid in functional_results:
-                                    functional_results[qid]["is_resistance"] = True
-                                    functional_results[qid]["resistance_desc"] = parts[6]
-            except Exception as e:
-                logger.warning(f"CARD scan notice: {e}")
 
     def _parse_cdd_domain_product(self, stitle: str) -> tuple:
         """

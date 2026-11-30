@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
 import { studioApi } from '../api/studioApi'
@@ -20,6 +20,12 @@ const dpi = ref<number>(300)
 const title = ref<string>('Genome-Wide Nucleotide Diversity (Pi) & Polymorphism Map')
 const loading = ref<boolean>(false)
 const renderResult = ref<StudioRenderResponse | null>(null)
+
+const hasValidInput = computed(
+  () =>
+    (Boolean(refTaskId.value) && (compareIds.value.length > 0 || Boolean(fastaContent.value.trim()))) ||
+    Boolean(fastaContent.value.trim())
+)
 
 async function loadSources(): Promise<void> {
   try {
@@ -42,17 +48,14 @@ function toggleCompare(taskId: string): void {
 
 async function handleRender(forceDemo = false): Promise<void> {
   if (loading.value) return
+  if (!forceDemo && !hasValidInput.value) return
   loading.value = true
   try {
-    const isDemo =
-      forceDemo ||
-      (!refTaskId.value && !fastaContent.value.trim()) ||
-      (!forceDemo && refTaskId.value && compareIds.value.length === 0 && !fastaContent.value.trim())
     renderResult.value = await studioApi.renderDiversity({
-      ref_annotation_task_id: isDemo ? null : refTaskId.value || null,
-      compare_annotation_task_ids: isDemo ? [] : compareIds.value,
-      fasta_content: isDemo ? null : fastaContent.value.trim() || null,
-      use_demo: Boolean(isDemo),
+      ref_annotation_task_id: forceDemo ? null : refTaskId.value || null,
+      compare_annotation_task_ids: forceDemo ? [] : compareIds.value,
+      fasta_content: forceDemo ? null : fastaContent.value.trim() || null,
+      use_demo: forceDemo,
       window_size: windowSize.value,
       step_size: stepSize.value,
       show_gene_table: showGeneTable.value,
@@ -88,11 +91,14 @@ onMounted(() => {
       <div class="field">
         <label>{{ t('studio.diversity.ref_label') }}</label>
         <select v-model="refTaskId" class="neo-select">
-          <option value="">{{ t('studio.diversity.ref_demo') }}</option>
+          <option value="">-- 请选择参考基因组（或下方输入 FASTA） --</option>
           <option v-for="task in annoTasks" :key="task.task_id" :value="task.task_id">
             {{ task.task_name }} ({{ task.feature_count }} CDS)
           </option>
         </select>
+        <div v-if="!annoTasks.length && !fastaContent.trim()" class="empty-mini">
+          暂无注释参考任务，请在下方粘贴多序列比对 FASTA 或点击右上角“{{ t('studio.common.load_demo') }}”。
+        </div>
       </div>
 
       <div v-if="annoTasks.length > 1" class="field">
@@ -161,7 +167,7 @@ onMounted(() => {
         <span>{{ t('studio.diversity.chk_gene_table') }}</span>
       </label>
 
-      <button type="button" class="btn-primary" :disabled="loading" @click="handleRender(false)">
+      <button type="button" class="btn-primary" :disabled="loading || !hasValidInput" @click="handleRender(false)">
         {{ loading ? t('studio.diversity.btn_rendering') : t('studio.diversity.btn_submit') }}
       </button>
     </aside>
@@ -185,6 +191,7 @@ onMounted(() => {
 .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field label { font-size: 11px; font-weight: 600; color: #475569; }
+.empty-mini { font-size: 11px; color: #64748b; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 6px; padding: 8px; line-height: 1.45; }
 .check-list { max-height: 140px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px; display: flex; flex-direction: column; gap: 4px; background: #f8fafc; }
 .check-item { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #0f172a; cursor: pointer; }
 .check-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

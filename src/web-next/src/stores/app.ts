@@ -23,6 +23,7 @@ export interface NotificationItem {
   id: number
   message: string
   type: string
+  duration?: number
 }
 
 export const useAppStore = defineStore('app', () => {
@@ -67,12 +68,28 @@ export const useAppStore = defineStore('app', () => {
   }
 
   let notifIdCounter = 0
-  function showNotification(message: string, type = 'info'): void {
+  const notifTimers = new Map<number, ReturnType<typeof setTimeout>>()
+
+  function dismissNotification(id: number): void {
+    const timer = notifTimers.get(id)
+    if (timer) {
+      clearTimeout(timer)
+      notifTimers.delete(id)
+    }
+    notifications.value = notifications.value.filter((n) => n.id !== id)
+  }
+
+  function showNotification(message: string, type = 'info', duration?: number): void {
     const id = ++notifIdCounter
-    notifications.value.push({ id, message, type })
-    setTimeout(() => {
-      notifications.value = notifications.value.filter((n) => n.id !== id)
-    }, 4000)
+    const resolvedDuration = duration ?? (type === 'error' ? 0 : 4000)
+    notifications.value.push({ id, message, type, duration: resolvedDuration })
+    if (resolvedDuration > 0) {
+      const timer = setTimeout(() => {
+        notifTimers.delete(id)
+        dismissNotification(id)
+      }, resolvedDuration)
+      notifTimers.set(id, timer)
+    }
   }
 
   function setLocale(lang: AppLocale): void {
@@ -157,6 +174,7 @@ export const useAppStore = defineStore('app', () => {
     toggleSidebar,
     initSidebarState,
     showNotification,
+    dismissNotification,
     setLocale,
     setPageTitle,
     fetchTranslations,

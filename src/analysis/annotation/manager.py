@@ -199,7 +199,9 @@ class AnnotationManager:
                     annotation_db.mark_completed(
                         task_id=t["task_id"],
                         summary=t.get("summary") or {},
-                        files=t.get("files") or {}
+                        files=t.get("files") or {},
+                        safety_audit=t.get("safety_audit"),
+                        checkv=t.get("checkv"),
                     )
                 except Exception as _exc:
                     logger.warning("注释历史任务状态同步至 DB 失败: %s", _exc)
@@ -253,6 +255,26 @@ class AnnotationManager:
                 except Exception as _exc:
                     logger.warning("读取生物安全审计结果 safety_audit.json 失败: %s", _exc)
 
+        # 读取并透传 CheckV 完整性与污染评估结果，防止回写 DB 时冲刷丢失
+        checkv_data = task.get("checkv")
+        if not checkv_data:
+            checkv_json_file = task_work_dir / "checkv_result.json"
+            if checkv_json_file.exists():
+                try:
+                    with open(checkv_json_file, "r", encoding="utf-8") as f:
+                        checkv_data = json.load(f)
+                        task["checkv"] = checkv_data
+                except Exception as _exc:
+                    logger.warning("读取 CheckV 结果 checkv_result.json 失败: %s", _exc)
+
+        primary_checkv = checkv_data.get("primary") if isinstance(checkv_data, dict) else None
+        checkv_quality = None
+        if isinstance(task.get("summary"), dict):
+            checkv_quality = task["summary"].get("checkv_quality")
+        if not checkv_quality and isinstance(primary_checkv, dict):
+            checkv_quality = primary_checkv.get("checkv_quality")
+        task["checkv_quality"] = checkv_quality
+
         if features and "summary" in task and isinstance(task["summary"], dict):
             ann_cnt = sum(1 for f in features if f.get("feature_type") == "CDS" and not AnnotationFuser.is_unannotated(f.get("product")))
             hypo_cnt = sum(1 for f in features if f.get("feature_type") == "CDS" and AnnotationFuser.is_unannotated(f.get("product")))
@@ -269,6 +291,10 @@ class AnnotationManager:
                     engine_contrib[eng] = engine_contrib.get(eng, 0) + 1
             task["summary"]["category_distribution"] = cat_dist
             task["summary"]["engine_contributions"] = engine_contrib
+            if isinstance(primary_checkv, dict):
+                task["summary"].setdefault("checkv_quality", primary_checkv.get("checkv_quality"))
+                task["summary"].setdefault("checkv_completeness", primary_checkv.get("completeness"))
+                task["summary"].setdefault("checkv_contamination", primary_checkv.get("contamination"))
 
             # 同步持久化回写数据库
             try:
@@ -276,7 +302,8 @@ class AnnotationManager:
                     task_id=task_id,
                     summary=task["summary"],
                     files=task.get("files") or {},
-                    safety_audit=safety_audit
+                    safety_audit=safety_audit,
+                    checkv=checkv_data,
                 )
             except Exception as _exc:
                 logger.warning("回填注释结果摘要至 DB 失败: %s", _exc)

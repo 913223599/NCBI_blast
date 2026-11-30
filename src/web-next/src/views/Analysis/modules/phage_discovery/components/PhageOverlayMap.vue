@@ -16,6 +16,7 @@ const emit = defineEmits<{
   (e: 'open-overlay-viewer', contigId: string): void
   (e: 'open-region-viewer', regionIndex: number): void
   (e: 'open-annotation', regionIndex?: number): void
+  (e: 'open-structure', regionIndex: number): void
 }>()
 
 const {
@@ -75,6 +76,8 @@ const {
   showRegionTip,
   hideHoverTip,
   selectFeatureItem,
+  clearInspectedFeature,
+  onCanvasBlankClick,
   exportSvgSnapshot,
   minimapIndicator,
   onMinimapClick,
@@ -107,7 +110,7 @@ void svgCanvasRef
           </span>
         </div>
         <span class="sub-desc">
-          支持滚轮缩放与拖拽漫游，点击前噬菌体区段或底图基因可精细对齐定位，并支持导出完整叠图至 GenomeViewer
+          支持 Ctrl+滚轮缩放与拖拽漫游，点击前噬菌体区段或底图基因可精细对齐定位，并支持导出完整叠图至 GenomeViewer
         </span>
       </div>
 
@@ -205,6 +208,7 @@ void svgCanvasRef
             重置 {{ viewMode === 'linear' ? `${linearZoomFactor.toFixed(1)}x` : `${circScale.toFixed(1)}x` }}
           </button>
           <button type="button" class="tool-btn wide" @click="exportSvgSnapshot">导出 SVG</button>
+          <span class="zoom-hint">Ctrl+滚轮缩放</span>
           <button
             type="button"
             class="viewer-launch-btn"
@@ -246,9 +250,10 @@ void svgCanvasRef
         ref="svgCanvasRef"
         :viewBox="`0 0 ${LIN_W} ${LIN_H}`"
         class="overlay-svg linear-svg"
-        @wheel.prevent="onCanvasWheel"
+        @wheel="onCanvasWheel"
         @mousedown="onCanvasMouseDown"
         @mousemove="onCanvasMouseMove"
+        @click="onCanvasBlankClick"
       >
         <!-- 轨道标题标签 (左侧固定列) -->
         <text x="6" y="34" class="track-label">坐标轴</text>
@@ -401,9 +406,10 @@ void svgCanvasRef
         ref="svgCanvasRef"
         :viewBox="`0 0 ${CIRC_W} ${CIRC_H}`"
         class="overlay-svg circular-svg"
-        @wheel.prevent="onCanvasWheel"
+        @wheel="onCanvasWheel"
         @mousedown="onCanvasMouseDown"
         @mousemove="onCanvasMouseMove"
+        @click="onCanvasBlankClick"
       >
         <g :transform="`translate(${CIRC_CX + circPanX}, ${CIRC_CY + circPanY}) scale(${circScale})`">
           <!-- 参考底圆 -->
@@ -518,7 +524,7 @@ void svgCanvasRef
       </div>
     </div>
 
-    <!-- 底部交互检查栏 (选中特征 + 一键区域聚焦条) -->
+    <!-- 底部交互检查栏 (选中特征 + 一键区域聚焦条独立共存) -->
     <div v-if="overlayData" class="inspector-footer">
       <div v-if="inspectedFeature" class="feature-inspector">
         <span class="fi-badge">{{ inspectedFeature.type }}</span>
@@ -533,16 +539,27 @@ void svgCanvasRef
         <span v-if="inspectedFeature.overlay_region_id" class="fi-in-phage">
           位于预测区段 {{ inspectedFeature.overlay_region_id }}
         </span>
-        <button
-          type="button"
-          class="fi-focus-btn"
-          @click="focusInterval(inspectedFeature.start_bp, inspectedFeature.end_bp, 4000)"
-        >
-          聚焦该基因 (+/-4kb)
-        </button>
+        <div class="fi-actions">
+          <button
+            type="button"
+            class="fi-focus-btn"
+            @click="focusInterval(inspectedFeature.start_bp, inspectedFeature.end_bp, 4000)"
+          >
+            聚焦该基因 (+/-4kb)
+          </button>
+          <button
+            type="button"
+            class="fi-close-btn"
+            data-testid="close-feature-inspector-btn"
+            title="关闭基因检查器"
+            @click="clearInspectedFeature"
+          >
+            关闭
+          </button>
+        </div>
       </div>
 
-      <div v-else class="region-pills-bar">
+      <div class="region-pills-bar" :class="{ 'with-divider': Boolean(inspectedFeature) }">
         <span class="pills-title">快速聚焦前噬菌体区段:</span>
         <span v-if="allRegions.length === 0" class="no-hits-note">当前 Contig 未检出高置信度前噬菌体整合区域</span>
         <button
@@ -571,6 +588,14 @@ void svgCanvasRef
             @click="emit('open-annotation', activeRegion.index)"
           >
             注释 {{ activeRegion.region_id }}
+          </button>
+          <button
+            type="button"
+            class="pill-action-btn structure"
+            data-testid="active-region-structure-btn"
+            @click="emit('open-structure', activeRegion.index)"
+          >
+            {{ activeRegion.region_id }} 尾型预测
           </button>
         </div>
       </div>

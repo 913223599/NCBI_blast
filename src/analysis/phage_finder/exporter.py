@@ -358,6 +358,75 @@ def _classify_completeness(
     return "fragment", "短片段/残余前噬菌体"
 
 
+def _extract_att_site_info(func_mod: Any) -> Optional[Dict[str, Any]]:
+    """规范化提取功能模块注释中的 attL/attR 位点信息。"""
+    if not isinstance(func_mod, dict):
+        return None
+    raw_att = func_mod.get("att_site")
+    if not isinstance(raw_att, dict) or not raw_att:
+        return None
+
+    dr_seq = str(raw_att.get("att_dr_seq") or "").strip()
+    raw_len = raw_att.get("att_dr_len_bp")
+    if raw_len is None:
+        raw_len = raw_att.get("dr_len_bp")
+    dr_len = int(raw_len) if raw_len is not None else len(dr_seq)
+
+    mismatches_raw = raw_att.get("att_mismatches")
+    near_ig_raw = raw_att.get("att_near_integrase")
+    both_ig_raw = raw_att.get("att_both_intergenic")
+
+    return {
+        "raw": dict(raw_att),
+        "dr_seq": dr_seq,
+        "dr_len": dr_len,
+        "dr_len_str": str(dr_len) if (dr_len > 0 or raw_len is not None) else "",
+        "mismatches_str": str(int(mismatches_raw)) if mismatches_raw is not None else "",
+        "near_integrase_str": str(bool(near_ig_raw)) if near_ig_raw is not None else "",
+        "both_intergenic_str": str(bool(both_ig_raw)) if both_ig_raw is not None else "",
+    }
+
+
+def _append_att_repeat_features(
+    rec: SeqRecord,
+    *,
+    clean_id: str,
+    seq_len: int,
+    rel_start: int,
+    rel_end: int,
+    att_info: Optional[Dict[str, Any]],
+) -> None:
+    """将裁剪到切片范围内的 attL/attR 直接重复序列写入 repeat_region 特征。"""
+    if att_info is None or seq_len <= 0 or rel_end <= rel_start:
+        return
+    dr_len = int(att_info.get("dr_len") or 0)
+    if dr_len <= 0 or (rel_end - rel_start) < dr_len:
+        return
+    dr_seq = str(att_info.get("dr_seq") or "")
+    intervals = [
+        ("attL", max(0, rel_start), min(seq_len, rel_start + dr_len)),
+        ("attR", max(0, rel_end - dr_len), min(seq_len, rel_end)),
+    ]
+    for site_name, b0, e0 in intervals:
+        if e0 <= b0:
+            continue
+        qualifiers: Dict[str, Any] = {
+            "locus_tag": [f"{clean_id}_{site_name}"],
+            "label": [site_name],
+            "rpt_type": ["direct"],
+            "note": [f"{site_name} direct repeat ({dr_len} bp)"],
+        }
+        if dr_seq:
+            qualifiers["rpt_unit_seq"] = [dr_seq]
+        rec.features.append(
+            SeqFeature(
+                FeatureLocation(b0, e0, strand=1),
+                type="repeat_region",
+                qualifiers=qualifiers,
+            )
+        )
+
+
 def _build_region_seq_record(
     *,
     record_id: str,
@@ -368,6 +437,7 @@ def _build_region_seq_record(
     region_label: str,
     note: str,
     orfs: List[Dict[str, Any]],
+    att_info: Optional[Dict[str, Any]] = None,
 ) -> SeqRecord:
     """构建带前噬菌体区段注释与 CDS 特征的标准 SeqRecord (支持 GenBank 写出)。"""
     clean_id = "".join(ch if (ch.isalnum() or ch in {"_", "-"}) else "_" for ch in record_id)[:16]
@@ -402,6 +472,15 @@ def _build_region_seq_record(
                 },
             )
         )
+
+    _append_att_repeat_features(
+        rec,
+        clean_id=clean_id,
+        seq_len=len(slice_seq),
+        rel_start=rel_start,
+        rel_end=rel_end,
+        att_info=att_info,
+    )
 
     for idx, orf in enumerate(orfs, start=1):
         b0 = max(0, int(orf["begin"]) - 1)
@@ -587,6 +666,130 @@ def build_contig_overlay_gbk(
     return _write_gbk_string(rec)
 
 
+def _normalize_checkv_payload(checkv_result: Any) -> Optional[Dict[str, Any]]:
+    """将 CheckVRunResult 或字典转换为统一的序列化结构。"""
+    if checkv_result is None:
+        return None
+    if hasattr(checkv_result, "to_dict") and callable(checkv_result.to_dict):
+        data = checkv_result.to_dict()
+    elif isinstance(checkv_result, dict):
+        data = dict(checkv_result)
+    else:
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data
+
+
+def _match_region_checkv_entry(
+    region_rec: Dict[str, Any],
+    contigs_dict: Dict[str, Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    region_id = str(region_rec.get("region_id") or "").strip()
+    contig_id = str(region_rec.get("contig_id") or "").strip()
+    s1 = region_rec.get("start_1based")
+    e1 = region_rec.get("end_1based")
+    candidates: List[str] = []
+    if region_id and contig_id and s1 is not None and e1 is not None:
+        candidates.append(f"{region_id}|{contig_id}:{s1}-{e1}")
+    if region_id:
+        candidates.append(region_id)
+
+    for key in candidates:
+        entry = contigs_dict.get(key)
+        if isinstance(entry, dict):
+            return dict(entry)
+
+    if region_id:
+        prefix = f"{region_id}|"
+        for key, entry in contigs_dict.items():
+            if str(key).startswith(prefix) and isinstance(entry, dict):
+                return dict(entry)
+    return None
+
+
+def _apply_checkv_to_payload(
+    *,
+    summary: Dict[str, Any],
+    region_records: List[Dict[str, Any]],
+    files_map: Dict[str, Any],
+    checkv_result: Any,
+    project_root: Path = PROJECT_ROOT,
+) -> None:
+    """将 CheckV 评估结果写入 summary['checkv'] 与匹配到的 region_record['checkv']。"""
+    norm = _normalize_checkv_payload(checkv_result)
+    if norm is None:
+        return
+
+    raw_contigs = norm.get("contigs") or {}
+    contigs_dict: Dict[str, Dict[str, Any]] = {}
+    if isinstance(raw_contigs, dict):
+        for k, v in raw_contigs.items():
+            if hasattr(v, "to_dict") and callable(v.to_dict):
+                contigs_dict[str(k)] = v.to_dict()
+            elif isinstance(v, dict):
+                contigs_dict[str(k)] = dict(v)
+
+    matched_count = 0
+    for reg in region_records:
+        matched = _match_region_checkv_entry(reg, contigs_dict)
+        if matched is not None:
+            reg["checkv"] = matched
+            matched_count += 1
+
+    hq_count = sum(
+        1
+        for entry in contigs_dict.values()
+        if str(entry.get("checkv_quality") or "").strip().lower() in {"complete", "high-quality"}
+    )
+    summary_tsv = norm.get("summary_tsv")
+    if summary_tsv:
+        files_map["checkv_tsv"] = _normalize_storage_path(str(summary_tsv), project_root)
+
+    summary["checkv"] = {
+        "status": str(norm.get("status") or "unavailable"),
+        "available": bool(norm.get("available", False)),
+        "reason": str(norm.get("reason") or ""),
+        "summary_tsv": files_map.get("checkv_tsv") or summary_tsv,
+        "evaluated_count": len(contigs_dict),
+        "matched_count": matched_count,
+        "high_quality_count": hq_count,
+        "primary": norm.get("primary"),
+    }
+
+
+def attach_checkv_to_export(
+    exported: Dict[str, Any],
+    checkv_result: Any,
+    *,
+    project_root: Path = PROJECT_ROOT,
+) -> Dict[str, Any]:
+    """后置将 CheckV 评估结果同步写入 export_scan_artifacts 产物及磁盘 result.json。"""
+    payload = exported.get("payload")
+    if not isinstance(payload, dict):
+        return exported
+
+    summary = exported.setdefault("summary", {})
+    files_map = exported.setdefault("files", {})
+    regions = payload.get("regions") or []
+    _apply_checkv_to_payload(
+        summary=summary,
+        region_records=regions,
+        files_map=files_map,
+        checkv_result=checkv_result,
+        project_root=project_root,
+    )
+    payload["summary"] = summary
+    payload["files"] = files_map
+
+    result_rel = str(exported.get("result_path") or "").strip()
+    if result_rel:
+        result_path = _resolve_user_path(result_rel, project_root)
+        if result_path is not None and result_path.parent.exists():
+            result_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return exported
+
+
 def export_scan_artifacts(
     *,
     task_id: str,
@@ -604,6 +807,7 @@ def export_scan_artifacts(
     project_root: Path = PROJECT_ROOT,
     unified_suppressed: Optional[List[Dict[str, Any]]] = None,
     routing_stats: Optional[Dict[str, Any]] = None,
+    checkv_result: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """将完整扫描结果、全基因组底图叠图分片与多格式生信产物安全落盘，并返回轻量级元数据与文件映射。"""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -641,6 +845,11 @@ def export_scan_artifacts(
             "hallmark_hits",
             "transposase_hits",
             "matched_titles",
+            "att_dr_seq",
+            "att_dr_len_bp",
+            "att_mismatches",
+            "att_near_integrase",
+            "att_both_intergenic",
         ])
     ]
     gff_lines: List[str] = ["##gff-version 3"]
@@ -663,6 +872,7 @@ def export_scan_artifacts(
         profile_key = f"{region.contig_id}:{region.start_bp}-{region.end_bp}"
         func_modules_map = getattr(scan_result, "region_functional_modules", None) or {}
         func_mod = func_modules_map.get(profile_key)
+        att_info = _extract_att_site_info(func_mod)
         unified_ann = func_mod if (isinstance(func_mod, dict) and model_info.get("has_unified_judge")) else None
         comp_key, comp_label = _classify_completeness(length_bp, region.peak_score, gate_res, unified_ann=unified_ann)
 
@@ -689,6 +899,7 @@ def export_scan_artifacts(
                 f"PeakScore={region.peak_score:.4f}; MeanScore={region.mean_score:.4f}; GC={gc_pct}%"
             ),
             orfs=flanked_orfs,
+            att_info=att_info,
         )
         flanked_gbk_path = regions_gbk_dir / f"region_{idx}.gbk"
         flanked_gbk_path.write_text(_write_gbk_string(flanked_rec), encoding="utf-8")
@@ -702,6 +913,7 @@ def export_scan_artifacts(
             region_label=region_id,
             note=f"PeakScore={region.peak_score:.4f}; Completeness={comp_label}",
             orfs=core_orfs,
+            att_info=att_info,
         )
         core_gbk_records.append(core_rec)
 
@@ -734,10 +946,15 @@ def export_scan_artifacts(
                 str(hallmark_hits),
                 str(transposase_hits),
                 "; ".join(matched_titles[:5]),
+                att_info["dr_seq"] if att_info else "",
+                att_info["dr_len_str"] if att_info else "",
+                att_info["mismatches_str"] if att_info else "",
+                att_info["near_integrase_str"] if att_info else "",
+                att_info["both_intergenic_str"] if att_info else "",
             ])
         )
 
-        # GFF3: 区域特征 + 内部 CDS
+        # GFF3: 区域特征 + 内部 CDS + attL/attR repeat_region
         gff_attrs = (
             f"ID={region_id};Name={region_id};peak_score={region.peak_score:.4f};"
             f"mean_score={region.mean_score:.4f};gc_percent={gc_pct:.2f};completeness={comp_key}"
@@ -745,6 +962,22 @@ def export_scan_artifacts(
         gff_lines.append(
             f"{region.contig_id}\tPhageDiscovery\tprophage_region\t{s0 + 1}\t{e0}\t{region.peak_score:.4f}\t+\t.\t{gff_attrs}"
         )
+        if att_info is not None and att_info["dr_len"] > 0 and length_bp >= att_info["dr_len"]:
+            dr_len = int(att_info["dr_len"])
+            dr_seq = att_info["dr_seq"]
+            seq_attr = f";rpt_unit_seq={dr_seq}" if dr_seq else ""
+            attl_start_1 = s0 + 1
+            attl_end_1 = min(e0, s0 + dr_len)
+            attr_start_1 = max(s0 + 1, e0 - dr_len + 1)
+            attr_end_1 = e0
+            gff_lines.append(
+                f"{region.contig_id}\tPhageDiscovery\trepeat_region\t{attl_start_1}\t{attl_end_1}\t.\t+\t.\t"
+                f"ID={region_id}_attL;Parent={region_id};Name=attL;rpt_type=direct{seq_attr}"
+            )
+            gff_lines.append(
+                f"{region.contig_id}\tPhageDiscovery\trepeat_region\t{attr_start_1}\t{attr_end_1}\t.\t+\t.\t"
+                f"ID={region_id}_attR;Parent={region_id};Name=attR;rpt_type=direct{seq_attr}"
+            )
         for orf in core_orfs:
             gs = s0 + int(orf["begin"])
             ge = s0 + int(orf["end"])
@@ -784,6 +1017,8 @@ def export_scan_artifacts(
             region_record["functional_modules"] = {
                 k: v for k, v in func_mod.items() if k != "orfs"
             }
+        if att_info is not None:
+            region_record["att_site"] = att_info["raw"]
         region_records.append(region_record)
 
     # 也记录被 ProteinGate 或 Unified 二审淘汰的候选供专业复核参考（不纳入正式交付，但在详情中可查）
@@ -899,6 +1134,15 @@ def export_scan_artifacts(
     }
     if routing_stats:
         summary["routing_stats"] = dict(routing_stats)
+
+    if checkv_result is not None:
+        _apply_checkv_to_payload(
+            summary=summary,
+            region_records=region_records,
+            files_map=files_map,
+            checkv_result=checkv_result,
+            project_root=project_root,
+        )
 
     payload = {
         "task_id": task_id,

@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..lifestyle_classifier import LifestyleCode, classify_phage_lifestyle
 from .completeness_gate import evaluate_contig_completeness
@@ -676,6 +676,7 @@ def classify_morphotype(
     genome_length_bp: Optional[int] = None,
     dna_seq: str = "",
     completeness: Optional[CompletenessAssessment] = None,
+    checkv_entry: Optional[Mapping[str, Any]] = None,
     genetic_code_used: int = 11,
     genetic_code_auto_selected: bool = False,
     sparse_rescued_orfs: int = 0,
@@ -702,6 +703,7 @@ def classify_morphotype(
         tmp_analyses=tmp_analyses,
         ptf_clusters=ptf_clusters,
         sparse_rescued_orfs=sparse_rescued_orfs,
+        checkv_entry=checkv_entry,
         thresholds=comp_thresholds,
     )
 

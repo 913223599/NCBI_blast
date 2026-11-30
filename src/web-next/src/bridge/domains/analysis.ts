@@ -23,35 +23,6 @@ export interface UploadedBatchFileItem {
 }
 
 export const analysisDomain = {
-  async fetchAnalysisHistory() {
-    return await apiGet('/api/analysis/history')
-  },
-
-  async deleteAnalysisHistory(recordId: number) {
-    return await apiDelete(`/api/analysis/history/${recordId}`)
-  },
-
-  async fetchAnalysisDetail(recordId: number) {
-    return await apiGet(`/api/analysis/history/${recordId}`)
-  },
-
-  async run_comparison_pipeline(payload: string): Promise<string> {
-    const result = await apiPost('/api/analysis/comparison/run', JSON.parse(payload))
-    return JSON.stringify(result)
-  },
-
-  async get_comparison_history() {
-    return await apiGet('/api/analysis/comparison/history')
-  },
-
-  async delete_comparison_task(task_id: string) {
-    return await apiDelete(`/api/analysis/comparison/${task_id}`)
-  },
-
-  async get_comparison_task_results(task_id: string) {
-    return await apiGet(`/api/analysis/comparison/${task_id}/results`)
-  },
-
   async inspect_annotation_fasta(payload: { fasta_path?: string; fasta_content?: string }) {
     return await apiPost('/api/analysis/annotation/inspect', payload)
   },

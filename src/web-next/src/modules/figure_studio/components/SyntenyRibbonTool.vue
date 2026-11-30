@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
 import { studioApi } from '../api/studioApi'
@@ -19,6 +19,8 @@ const dpi = ref<number>(300)
 const title = ref<string>('Comparative Phage Genome Synteny')
 const loading = ref<boolean>(false)
 const renderResult = ref<StudioRenderResponse | null>(null)
+
+const hasValidInput = computed(() => selectedTaskIds.value.length >= 2)
 
 async function loadSources(): Promise<void> {
   try {
@@ -43,7 +45,7 @@ function toggleTask(taskId: string): void {
 
 async function handleRender(forceDemo = false): Promise<void> {
   if (loading.value) return
-  if (!forceDemo && selectedTaskIds.value.length > 0 && selectedTaskIds.value.length < 2) {
+  if (!forceDemo && !hasValidInput.value) {
     appStore.showNotification(t('studio.synteny.notify_need_two'), 'warning')
     return
   }
@@ -52,7 +54,7 @@ async function handleRender(forceDemo = false): Promise<void> {
     renderResult.value = await studioApi.renderSynteny({
       mode: mode.value,
       annotation_task_ids: forceDemo ? [] : selectedTaskIds.value,
-      use_demo: forceDemo || selectedTaskIds.value.length < 2,
+      use_demo: forceDemo,
       min_identity: minIdentity.value,
       show_identity_labels: showIdentityLabels.value,
       show_labels: showLabels.value,
@@ -137,7 +139,7 @@ onMounted(() => {
         <span>{{ t('studio.synteny.chk_identity') }}</span>
       </label>
 
-      <button type="button" class="btn-primary" :disabled="loading" @click="handleRender(false)">
+      <button type="button" class="btn-primary" :disabled="loading || !hasValidInput" @click="handleRender(false)">
         {{ loading ? t('studio.synteny.btn_rendering') : t('studio.synteny.btn_submit') }}
       </button>
     </aside>

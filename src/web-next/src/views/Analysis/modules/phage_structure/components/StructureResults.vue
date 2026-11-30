@@ -190,6 +190,13 @@ const filteredProteins = computed(() => {
           >
             3D 复核 +{{ activeContig.phold_3d_rescued_orfs ?? 0 }} ORF
           </span>
+          <span
+            v-if="activeContig.completeness?.checkv_quality"
+            class="time-chip checkv-chip"
+            data-testid="structure-checkv-badge"
+          >
+            CheckV {{ activeContig.completeness.checkv_quality }}<template v-if="activeContig.completeness.checkv_completeness != null"> ({{ activeContig.completeness.checkv_completeness }}%)</template><template v-if="activeContig.completeness.checkv_contamination != null && activeContig.completeness.checkv_contamination > 0"> · 污染 {{ activeContig.completeness.checkv_contamination }}%</template>
+          </span>
           <span class="time-chip">耗时 {{ result.elapsed_sec }} s</span>
         </div>
 

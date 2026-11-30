@@ -26,6 +26,12 @@ from ...core.bio_db_markers import (
     get_wsl_db_cache_root,
     is_wsl_ext4_cache_disabled,
 )
+from ...core.wsl_runtime import (
+    reset_wsl_distro_cache,
+    to_wsl_path as core_to_wsl_path,
+    wsl_get_best_distro,
+    wsl_is_available,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +52,7 @@ class WSLManager:
     @classmethod
     def reset_runtime_cache(cls) -> None:
         """重置进程级 WSL 探测与容量缓存（用于测试或手动恢复后刷新）。"""
+        reset_wsl_distro_cache()
         with cls._cache_lock:
             cls._distro_cache = None
             cls._ready_cache = None
@@ -54,47 +61,12 @@ class WSLManager:
     @classmethod
     def is_available(cls) -> bool:
         """轻量同步检查系统是否支持并安装了 WSL（不主动拉起休眠 VM）。"""
-        try:
-            res = subprocess.run(["wsl", "--list", "--quiet"], capture_output=True, timeout=5)
-            return res.returncode == 0
-        except Exception:
-            return False
+        return wsl_is_available()
 
     @classmethod
     def get_best_distro(cls, force_refresh: bool = False) -> str:
         """动态探测当前可用的 WSL 分发版，优先 Ubuntu，其次 Debian，支持短时缓存。"""
-        now = time.monotonic()
-        if not force_refresh:
-            with cls._cache_lock:
-                if cls._distro_cache and (now - cls._distro_cache[0]) < _DISTRO_CACHE_TTL:
-                    return cls._distro_cache[1]
-
-        selected = "Ubuntu"
-        try:
-            res = subprocess.run(["wsl", "--list", "--quiet"], capture_output=True, timeout=3)
-            if res.returncode == 0 and res.stdout:
-                output = ""
-                for enc in ("utf-16le", "utf-16", "utf-8"):
-                    try:
-                        output = res.stdout.decode(enc)
-                        if "ubuntu" in output.lower() or "debian" in output.lower() or len(output.strip()) > 0:
-                            break
-                    except Exception as exc:
-                        logger.debug("WSL 分发版输出按编码 %s 解码失败，尝试下一编码: %s", enc, exc)
-
-                distros = [line.strip().replace("\x00", "") for line in output.split("\n")]
-                distros = [d for d in distros if d]
-                if distros:
-                    picked = next((d for d in distros if "ubuntu" in d.lower()), None)
-                    if picked is None:
-                        picked = next((d for d in distros if "debian" in d.lower()), None)
-                    selected = picked or distros[0]
-                    with cls._cache_lock:
-                        cls._distro_cache = (time.monotonic(), selected)
-                    return selected
-        except Exception as exc:
-            logger.debug("探测可用 WSL 分发版失败，回退默认 Ubuntu: %s", exc)
-        return selected
+        return wsl_get_best_distro(force_refresh=force_refresh)
 
     @classmethod
     def check_wsl_exec_sync(cls, distro: Optional[str] = None, timeout: float = 8.0) -> Tuple[bool, str]:
@@ -227,10 +199,7 @@ class WSLManager:
         except Exception as exc:
             logger.debug("计算 WSL 软链接相对路径失败，回退常规盘符映射 (%s): %s", windows_path, exc)
 
-        path = Path(windows_path).resolve()
-        drive = path.drive.replace(":", "").lower()
-        relative = str(path.relative_to(path.anchor)).replace("\\", "/")
-        return f"/mnt/{drive}/{relative}"
+        return core_to_wsl_path(windows_path)
 
     @classmethod
     def ensure_project_link(cls) -> None:

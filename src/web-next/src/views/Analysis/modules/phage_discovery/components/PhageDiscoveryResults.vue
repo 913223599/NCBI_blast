@@ -85,6 +85,10 @@ function formatBp(bp?: number): string {
   if (v >= 1_000) return `${(v / 1_000).toFixed(1)} kb`
   return `${v} bp`
 }
+
+function resolveRegionAttSite(r: PhageRegionItem) {
+  return r.att_site || r.functional_modules?.att_site || null
+}
 </script>
 
 <template>
@@ -175,6 +179,7 @@ function formatBp(bp?: number): string {
         @open-overlay-viewer="(cid) => emit('open-overlay-viewer', cid)"
         @open-region-viewer="(idx) => emit('open-viewer', idx)"
         @open-annotation="(idx) => emit('open-annotation', idx)"
+        @open-structure="(idx) => emit('open-structure', idx)"
       />
 
       <!-- 4. 识别区段明细表 -->
@@ -228,6 +233,12 @@ function formatBp(bp?: number): string {
                 <td>
                   <div class="comp-cell">
                     <span class="comp-tag" :class="r.completeness_key">{{ r.completeness_label }}</span>
+                    <span v-if="r.checkv?.checkv_quality" class="gate-mini checkv-mini" data-testid="region-checkv-badge">
+                      CheckV {{ r.checkv.checkv_quality }}<template v-if="r.checkv.completeness != null"> ({{ r.checkv.completeness }}%)</template><template v-if="r.checkv.contamination != null && r.checkv.contamination > 0"> · 污染 {{ r.checkv.contamination }}%</template>
+                    </span>
+                    <span v-if="resolveRegionAttSite(r)?.found || resolveRegionAttSite(r)?.motif" class="gate-mini att-mini" data-testid="region-att-badge">
+                      attL/attR: {{ resolveRegionAttSite(r)?.motif || resolveRegionAttSite(r)?.attL || '已定位' }}
+                    </span>
                     <span v-if="r.functional_modules?.active_modules?.length" class="gate-mini">
                       模块: {{ r.functional_modules.active_modules.slice(0, 4).join(', ') }}
                     </span>
@@ -567,6 +578,16 @@ function formatBp(bp?: number): string {
 .gate-mini {
   font-size: 10px;
   color: #0e7490;
+}
+
+.checkv-mini {
+  color: #0f766e;
+  font-weight: 600;
+}
+
+.att-mini {
+  color: #4338ca;
+  font-weight: 600;
 }
 
 .row-actions {

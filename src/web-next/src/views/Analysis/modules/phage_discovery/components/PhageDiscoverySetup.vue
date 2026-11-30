@@ -292,6 +292,10 @@ void fileInputRef
         <span v-if="gateStatus?.ready" class="status-ok">已检测到 blastp 与蛋白参考库 ({{ gateStatus.blast_db }})</span>
         <span v-else class="status-warn">未检测到完整的本地 blastp / phage_refseq_prot 库，当前默认采用纯神经引擎极速发现模式</span>
       </div>
+      <label class="checkbox-label checkv-sub-option">
+        <input v-model="form.enable_checkv" type="checkbox" />
+        <span>启用 CheckV 检出前噬菌体区段完整度与宿主污染评估</span>
+      </label>
     </div>
 
     <div class="advanced-section">
@@ -403,6 +407,7 @@ void fileInputRef
 .params-grid.three-cols { grid-template-columns: repeat(3, 1fr); }
 .gate-option-box { display: flex; flex-direction: column; gap: 4px; }
 .checkbox-label { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: #1e293b; cursor: pointer; }
+.checkv-sub-option { margin-top: 4px; padding-top: 6px; border-top: 1px dashed #cbd5e1; }
 .gate-status-text { font-size: 11px; padding-left: 22px; }
 .status-ok { color: #15803d; }
 .status-warn { color: #64748b; }

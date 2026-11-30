@@ -270,6 +270,7 @@ export function usePhageDiscovery() {
         workers: form.workers > 0 ? form.workers : null,
         apply_protein_gate: form.apply_protein_gate,
         blast_db: form.blast_db.trim() || null,
+        enable_checkv: Boolean(form.enable_checkv),
         seed_threshold: form.seed_threshold,
         extend_threshold: form.extend_threshold,
         sub_threshold: form.sub_threshold,

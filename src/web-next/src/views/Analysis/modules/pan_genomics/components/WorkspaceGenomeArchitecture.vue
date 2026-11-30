@@ -11,6 +11,7 @@
 import { ref, computed } from 'vue'
 import { inferCategoryFromText } from '../../viewer/utils/render'
 import type { OrthologCluster, PanGenomicsProteinEntry } from '../types'
+import { getCatColor, inferClusterCategory } from '../utils/pangenomeVariants'
 
 interface SyntenyGeneItem {
   locus_tag: string
@@ -22,6 +23,22 @@ interface SyntenyGeneItem {
   role?: string
   color: string
   [key: string]: unknown
+}
+
+interface HotspotGeneCard {
+  name: string
+  locus: string
+  color: string
+  strand: string
+  start?: number
+  end?: number
+}
+
+interface DivergenceSignalBin {
+  pos: string
+  label: string
+  val: number
+  color: string
 }
 
 const props = defineProps<{
@@ -45,63 +62,78 @@ const activeSampleIds = computed<string[]>(() => {
   return Object.keys(props.sampleNames || {})
 })
 
-import { getCatColor, inferClusterCategory } from '../utils/pangenomeVariants'
+function extractValidCoords(item: Record<string, unknown> | null | undefined): { start: number; end: number } | null {
+  if (!item) return null
+  const start = Number(item.start)
+  const end = Number(item.end)
+  if (Number.isFinite(start) && Number.isFinite(end) && start > 0 && end > start) {
+    return { start, end }
+  }
+  return null
+}
 
-// 提取各样本的全基因组基因列表
+// 仅从具备真实物理坐标的特征构建各样本基因轨道，严禁编造坐标
 const sampleGeneTracks = computed(() => {
   const tracks: Record<string, SyntenyGeneItem[]> = {}
 
-  activeSampleIds.value.forEach(sid => {
+  activeSampleIds.value.forEach((sid) => {
     const genes: SyntenyGeneItem[] = []
 
-    // 整合 lysis 蛋白
-    props.lysisProteins?.filter(lp => lp.sample_id === sid).forEach((lp, idx) => {
-      const cat = inferCategoryFromText(lp.product) || 'Lysis'
-      genes.push({
-        locus_tag: lp.locus_tag,
-        product: lp.product,
-        start: 12000 + (idx * 900),
-        end: 12000 + (idx * 900) + (lp.length_aa || 160) * 3,
-        strand: '+',
-        category: cat,
-        role: lp.lysis_role,
-        color: getCatColor(cat)
+    props.lysisProteins
+      ?.filter((lp) => lp.sample_id === sid)
+      .forEach((lp) => {
+        const coords = extractValidCoords(lp as Record<string, unknown>)
+        if (!coords) return
+        const cat = inferCategoryFromText(lp.product) || 'Lysis'
+        genes.push({
+          locus_tag: lp.locus_tag,
+          product: lp.product,
+          start: coords.start,
+          end: coords.end,
+          strand: typeof lp.strand === 'string' ? lp.strand : '+',
+          category: cat,
+          role: lp.lysis_role,
+          color: getCatColor(cat),
+        })
       })
-    })
 
-    // 整合 tail 蛋白
-    props.tailProteins?.filter(tp => tp.sample_id === sid).forEach((tp, idx) => {
-      const cat = inferCategoryFromText(tp.product) || 'Tail & Host Interaction'
-      genes.push({
-        locus_tag: tp.locus_tag,
-        product: tp.product,
-        start: 28000 + (idx * 1200),
-        end: 28000 + (idx * 1200) + (tp.length_aa || 350) * 3,
-        strand: '+',
-        category: cat,
-        role: tp.tail_type,
-        color: getCatColor(cat)
+    props.tailProteins
+      ?.filter((tp) => tp.sample_id === sid)
+      .forEach((tp) => {
+        const coords = extractValidCoords(tp as Record<string, unknown>)
+        if (!coords || genes.some((exist) => exist.locus_tag === tp.locus_tag)) return
+        const cat = inferCategoryFromText(tp.product) || 'Tail & Host Interaction'
+        genes.push({
+          locus_tag: tp.locus_tag,
+          product: tp.product,
+          start: coords.start,
+          end: coords.end,
+          strand: typeof tp.strand === 'string' ? tp.strand : '+',
+          category: cat,
+          role: tp.tail_type,
+          color: getCatColor(cat),
+        })
       })
-    })
 
-    // 整合来自 clusters 的其他基因
     props.clusters?.forEach((c, cIdx) => {
       const rawG = c.presence_map?.[sid]
       const g = rawG && typeof rawG === 'object' ? rawG : null
-      if (g && !genes.some(exist => exist.locus_tag === g.locus_tag)) {
-        const estStart = 2000 + (cIdx * 750)
-        const cat = inferCategoryFromText(g.product, g.notes) || inferClusterCategory(c)
-        genes.push({
-          locus_tag: g.locus_tag || c.group_id || `CDS_${cIdx}`,
-          product: g.product,
-          start: g.start || estStart,
-          end: g.end || (estStart + (g.length_aa || 200) * 3),
-          strand: g.strand || '+',
-          category: cat,
-          role: c.group_id,
-          color: getCatColor(cat)
-        })
-      }
+      if (!g) return
+      const coords = extractValidCoords(g as Record<string, unknown>)
+      if (!coords) return
+      const locus = g.locus_tag || c.group_id || `CDS_${cIdx}`
+      if (genes.some((exist) => exist.locus_tag === locus)) return
+      const cat = inferCategoryFromText(g.product, g.notes) || inferClusterCategory(c)
+      genes.push({
+        locus_tag: locus,
+        product: g.product,
+        start: coords.start,
+        end: coords.end,
+        strand: g.strand || '+',
+        category: cat,
+        role: c.group_id,
+        color: getCatColor(cat),
+      })
     })
 
     genes.sort((a, b) => a.start - b.start)
@@ -111,86 +143,180 @@ const sampleGeneTracks = computed(() => {
   return tracks
 })
 
-// 最大物理坐标长度 (基准 42000 bp)
+const hasRealCoordinates = computed<boolean>(() =>
+  Object.values(sampleGeneTracks.value).some((list) => list.length > 0)
+)
+
+// 最大物理坐标长度（仅依据真实坐标计算）
 const maxGenomeLength = computed(() => {
-  let maxL = 42000
-  Object.values(sampleGeneTracks.value).forEach(list => {
-    list.forEach(g => { if (g.end > maxL) maxL = g.end })
+  if (!hasRealCoordinates.value) return 0
+  let maxL = 0
+  Object.values(sampleGeneTracks.value).forEach((list) => {
+    list.forEach((g) => {
+      if (g.end > maxL) maxL = g.end
+    })
   })
-  return maxL
+  return Math.max(1000, maxL)
 })
 
-// 变异密度分布模拟 (Layer 2 Signal Density)
-const divergenceSignalBins = computed(() => {
-  const bins = [
-    { pos: '0~5k', label: 'Packaging / Head', val: 0.02, color: '#93c5fd' },
-    { pos: '5k~10k', label: 'Capsid Structure', val: 0.01, color: '#93c5fd' },
-    { pos: '10k~15k', label: 'Endolysin Cassette', val: 0.01, color: '#86efac' },
-    { pos: '15k~22k', label: 'Replication Machinery', val: 0.04, color: '#fde68a' },
-    { pos: '22k~27k', label: 'Defense / Acr Island', val: 0.18, color: '#fca5a5' },
-    { pos: '27k~36k', label: 'Tail / Receptor Hotspot', val: 0.35, color: '#f59e0b' },
-    { pos: '36k~42k', label: 'Terminal Repeats', val: 0.03, color: '#cbd5e1' }
-  ]
+function formatCoordSpan(genes: HotspotGeneCard[]): string {
+  const validStarts: number[] = []
+  const validEnds: number[] = []
+  genes.forEach((g) => {
+    if (typeof g.start === 'number' && typeof g.end === 'number' && g.start > 0 && g.end > g.start) {
+      validStarts.push(g.start)
+      validEnds.push(g.end)
+    }
+  })
+  if (!validStarts.length || !validEnds.length) return '未提供物理坐标'
+  return `${Math.min(...validStarts).toLocaleString()} ~ ${Math.max(...validEnds).toLocaleString()} bp`
+}
+
+// 依据真实物理坐标与同源群存在性动态计算区间变异密度
+const divergenceSignalBins = computed<DivergenceSignalBin[]>(() => {
+  const totalLen = maxGenomeLength.value
+  const sids = activeSampleIds.value
+  if (!hasRealCoordinates.value || totalLen <= 0 || sids.length < 2) {
+    return []
+  }
+
+  const binCount = 7
+  const binSize = totalLen / binCount
+  const clusterPresenceRatio = new Map<string, number>()
+  props.clusters?.forEach((c) => {
+    if (!c.group_id || !c.presence_map) return
+    const presentCount = sids.filter((sid) => Boolean(c.presence_map?.[sid])).length
+    clusterPresenceRatio.set(c.group_id, presentCount / sids.length)
+  })
+
+  const bins: DivergenceSignalBin[] = []
+  for (let i = 0; i < binCount; i++) {
+    const winStart = i * binSize
+    const winEnd = (i + 1) * binSize
+    let geneCount = 0
+    let divergenceSum = 0
+
+    sids.forEach((sid) => {
+      const track = sampleGeneTracks.value[sid] || []
+      track.forEach((g) => {
+        const mid = (g.start + g.end) / 2
+        if (mid >= winStart && (i === binCount - 1 ? mid <= winEnd : mid < winEnd)) {
+          geneCount++
+          const conservation = g.role ? (clusterPresenceRatio.get(g.role) ?? 1) : 1
+          divergenceSum += Math.max(0, 1 - conservation)
+        }
+      })
+    })
+
+    const val = geneCount > 0 ? Number((divergenceSum / geneCount).toFixed(3)) : 0
+    const color = val >= 0.3 ? '#f59e0b' : val >= 0.15 ? '#fca5a5' : val > 0 ? '#93c5fd' : '#cbd5e1'
+    bins.push({
+      pos: `${Math.round(winStart / 1000)}k~${Math.round(winEnd / 1000)}k`,
+      label: geneCount > 0 ? `${geneCount} CDS` : '无注释 CDS',
+      val,
+      color,
+    })
+  }
   return bins
 })
 
-// Hotspot 局部放大基因与同源连接 (Layer 3)
+function mapProteinToCard(p: PanGenomicsProteinEntry, idx: number, fallbackPrefix: string, color: string): HotspotGeneCard {
+  const coords = extractValidCoords(p as Record<string, unknown>)
+  return {
+    name: p.product || `${fallbackPrefix}_${idx + 1}`,
+    locus: p.locus_tag,
+    color,
+    strand: typeof p.strand === 'string' ? p.strand : '+',
+    start: coords?.start,
+    end: coords?.end,
+  }
+}
+
+function collectDefenseCards(sid: string): HotspotGeneCard[] {
+  if (!sid) return []
+  const cards: HotspotGeneCard[] = []
+  props.clusters?.forEach((c, idx) => {
+    const rawG = c.presence_map?.[sid]
+    const g = rawG && typeof rawG === 'object' ? rawG : null
+    if (!g) return
+    const text = `${g.product || ''} ${g.notes || ''} ${c.representative_product || ''} ${c.category || ''}`.toLowerCase()
+    const isDefense =
+      text.includes('anti-crispr') ||
+      /\bacr\b/.test(text) ||
+      text.includes('defense') ||
+      text.includes('restriction') ||
+      text.includes('immunity')
+    if (!isDefense) return
+    const coords = extractValidCoords(g as Record<string, unknown>)
+    cards.push({
+      name: g.product || c.group_id || `Defense_ORF_${idx + 1}`,
+      locus: g.locus_tag || c.group_id || `DEF_${idx + 1}`,
+      color: '#dc2626',
+      strand: g.strand || '+',
+      start: coords?.start,
+      end: coords?.end,
+    })
+  })
+  return cards
+}
+
+// Hotspot 局部放大基因与同源连接 (Layer 3，仅展示 props 传入的真实数据)
 const hotspotZoomData = computed(() => {
   const sids = activeSampleIds.value
   const s1 = sids[0] || ''
-  const s2 = sids[1] || sids[0] || ''
+  const s2 = sids[1] || ''
 
   if (activeHotspot.value === 'tail') {
+    const pairGenes1 = (props.tailProteins?.filter((t) => t.sample_id === s1) || []).map((t, idx) =>
+      mapProteinToCard(t, idx, 'Tail_ORF', '#f59e0b')
+    )
+    const pairGenes2 = s2
+      ? (props.tailProteins?.filter((t) => t.sample_id === s2) || []).map((t, idx) =>
+          mapProteinToCard(t, idx, 'Tail_ORF', '#f59e0b')
+        )
+      : []
     return {
       title: '尾部受体识别结构域 (Tail Fiber & Receptor-Binding Hotspot)',
-      coord: '28,000 ~ 36,000 bp',
-      desc: '负责识别细菌表面 LPS / OmpA 受体的主尾丝与侧尾丝基因簇，是噬菌体宿主谱决定的核心开关。',
-      identity: '100% Conserved (同源保守)',
-      pairGenes1: (props.tailProteins?.filter(t => t.sample_id === s1) || []).map((t, idx) => ({
-        name: t.product || `Tail_ORF_${idx + 1}`,
-        locus: t.locus_tag,
-        color: '#f59e0b',
-        strand: '+'
-      })),
-      pairGenes2: (props.tailProteins?.filter(t => t.sample_id === s2) || []).map((t, idx) => ({
-        name: t.product || `Tail_ORF_${idx + 1}`,
-        locus: t.locus_tag,
-        color: '#f59e0b',
-        strand: '+'
-      }))
+      coord: formatCoordSpan([...pairGenes1, ...pairGenes2]),
+      desc: '负责识别细菌表面受体的主尾丝与侧尾丝基因簇。',
+      identity: '基于注释蛋白特征展示（未计算局部对齐相似度）',
+      pairGenes1,
+      pairGenes2,
     }
-  } else if (activeHotspot.value === 'lysis') {
+  }
+
+  if (activeHotspot.value === 'lysis') {
+    const pairGenes1 = (props.lysisProteins?.filter((t) => t.sample_id === s1) || []).map((t, idx) =>
+      mapProteinToCard(t, idx, 'Lysis_ORF', '#059669')
+    )
+    const pairGenes2 = s2
+      ? (props.lysisProteins?.filter((t) => t.sample_id === s2) || []).map((t, idx) =>
+          mapProteinToCard(t, idx, 'Lysis_ORF', '#059669')
+        )
+      : []
+    const lysisScore = s1 && s2 ? props.lysisMatrix?.[s1]?.[s2] : undefined
     return {
       title: '内溶素裂解系统操纵子 (Endolysin Lysis Cassette)',
-      coord: '11,000 ~ 14,500 bp',
-      desc: '包含穿孔素 (Holin)、内溶素 (Endolysin) 与跨膜脂蛋白 (Spanin) 的协同裂解操纵子，决定宿主胞壁破裂效率。',
-      identity: '100% Invariant (无突变)',
-      pairGenes1: [
-        { name: 'Holin (穿孔素)', locus: 'gp_holin', color: '#059669', strand: '+' },
-        { name: 'Endolysin (内溶素)', locus: 'gp_endo', color: '#10b981', strand: '+' },
-        { name: 'Spanin (跨膜蛋白)', locus: 'gp_spanin', color: '#047857', strand: '+' }
-      ],
-      pairGenes2: [
-        { name: 'Holin (穿孔素)', locus: 'gp_holin', color: '#059669', strand: '+' },
-        { name: 'Endolysin (内溶素)', locus: 'gp_endo', color: '#10b981', strand: '+' },
-        { name: 'Spanin (跨膜蛋白)', locus: 'gp_spanin', color: '#047857', strand: '+' }
-      ]
+      coord: formatCoordSpan([...pairGenes1, ...pairGenes2]),
+      desc: '包含穿孔素 (Holin)、内溶素 (Endolysin) 与跨膜脂蛋白 (Spanin) 的裂解相关蛋白。',
+      identity:
+        typeof lysisScore === 'number' && Number.isFinite(lysisScore)
+          ? `裂解蛋白矩阵一致性: ${lysisScore.toFixed(1)}%`
+          : '基于注释蛋白特征展示（未提供裂解相似度矩阵）',
+      pairGenes1,
+      pairGenes2,
     }
-  } else {
-    return {
-      title: '免疫防御与反防御岛 (Anti-CRISPR & Defense Hotspot)',
-      coord: '22,000 ~ 26,000 bp',
-      desc: '编码 Acr 蛋白对抗宿主 CRISPR-Cas 及限制修饰系统的可变防御岛。',
-      identity: 'Variable (存在/缺失多态性)',
-      pairGenes1: [
-        { name: 'Acr_Island_01', locus: 'acr_01', color: '#dc2626', strand: '+' },
-        { name: 'Immunity_Modulator', locus: 'imm_02', color: '#ef4444', strand: '+' }
-      ],
-      pairGenes2: [
-        { name: 'Acr_Island_01', locus: 'acr_01', color: '#dc2626', strand: '+' },
-        { name: 'Hypothetical', locus: 'hyp_03', color: '#94a3b8', strand: '+' }
-      ]
-    }
+  }
+
+  const pairGenes1 = collectDefenseCards(s1)
+  const pairGenes2 = s2 ? collectDefenseCards(s2) : []
+  return {
+    title: '免疫防御与反防御岛 (Anti-CRISPR & Defense Hotspot)',
+    coord: formatCoordSpan([...pairGenes1, ...pairGenes2]),
+    desc: '编码 Acr 蛋白对抗宿主 CRISPR-Cas 及限制修饰系统的防御相关基因簇。',
+    identity: '基于注释防御基因特征展示',
+    pairGenes1,
+    pairGenes2,
   }
 })
 </script>
@@ -239,13 +365,15 @@ const hotspotZoomData = computed(() => {
       <div class="layer-header">
         <span class="layer-badge">Layer 1</span>
         <h4>全基因组宏观共线性全景 (Global Synteny Architecture)</h4>
-        <span class="layer-subtip">0 ~ {{ (maxGenomeLength / 1000).toFixed(0) }} kb 物理坐标排列</span>
+        <span class="layer-subtip">
+          {{ hasRealCoordinates ? `0 ~ ${(maxGenomeLength / 1000).toFixed(1)} kb 物理坐标排列` : '真实基因物理坐标缺失' }}
+        </span>
       </div>
 
-      <div class="synteny-tracks-box">
+      <div v-if="hasRealCoordinates" class="synteny-tracks-box">
         <div v-for="sid in activeSampleIds" :key="'synteny-track-' + sid" class="synteny-sample-track">
           <div class="synteny-name-col">
-            <strong>{{ sampleNames[sid] }}</strong>
+            <strong>{{ sampleNames[sid] || sid }}</strong>
             <small>{{ (sampleGeneTracks[sid] || []).length }} CDS</small>
           </div>
 
@@ -256,22 +384,23 @@ const hotspotZoomData = computed(() => {
 
               <!-- 基因色块多边形 -->
               <polygon v-for="(g, gIdx) in sampleGeneTracks[sid]" :key="gIdx" :points="`
-                  ${10 + (g.start / maxGenomeLength) * 880},14 
-                  ${10 + ((g.end - 150) / maxGenomeLength) * 880},14 
-                  ${10 + (g.end / maxGenomeLength) * 880},24 
-                  ${10 + ((g.end - 150) / maxGenomeLength) * 880},34 
+                  ${10 + (g.start / maxGenomeLength) * 880},14
+                  ${10 + (Math.max(g.start, g.end - 150) / maxGenomeLength) * 880},14
+                  ${10 + (g.end / maxGenomeLength) * 880},24
+                  ${10 + (Math.max(g.start, g.end - 150) / maxGenomeLength) * 880},34
                   ${10 + (g.start / maxGenomeLength) * 880},34
                 `" :fill="g.color" class="gene-poly-block" @mouseenter="hoveredGene = g"
                 @mouseleave="hoveredGene = null">
                 <title>{{ g.locus_tag }}: {{ g.product }} ({{ g.start }}..{{ g.end }} bp)</title>
               </polygon>
-
-              <!-- Hotspot 变异高亮区方框 -->
-              <rect x="590" y="6" width="180" height="36" fill="#f59e0b" fill-opacity="0.12" stroke="#f59e0b"
-                stroke-width="1.5" stroke-dasharray="3 3" />
             </svg>
           </div>
         </div>
+      </div>
+
+      <div v-else class="arch-empty-state" data-testid="arch-no-coords-empty">
+        <strong>未检测到真实基因物理坐标 (start / end)</strong>
+        <p>当前泛基因组结果缺少有效的物理起止坐标，系统已拒绝使用估算位置绘制伪共线性图谱。请确保上游注释步骤产出了带真实坐标的 GenBank/GFF 特征数据。</p>
       </div>
     </div>
 
@@ -280,18 +409,23 @@ const hotspotZoomData = computed(() => {
       <div class="layer-header">
         <span class="layer-badge bg-amber">Layer 2</span>
         <h4>全基因组变异信号与断点密度峰值轨 (Sequence Divergence & Breakpoint Signal Track)</h4>
-        <span class="layer-subtip">波峰代表高分化区域；波谷代表高保守骨架</span>
+        <span class="layer-subtip">波峰代表跨样本同源缺失率较高区间；波谷代表高保守骨架</span>
       </div>
 
-      <div class="density-bars-strip">
+      <div v-if="divergenceSignalBins.length > 0" class="density-bars-strip">
         <div v-for="(bin, bIdx) in divergenceSignalBins" :key="bIdx" class="density-bin-col"
           :class="{ 'bin-hotspot-active': bin.val >= 0.15 }">
           <div class="bin-bar-track">
-            <div class="bin-bar-fill" :style="{ height: (bin.val * 240) + 'px', backgroundColor: bin.color }"></div>
+            <div class="bin-bar-fill" :style="{ height: (bin.val * 70) + 'px', backgroundColor: bin.color }"></div>
           </div>
           <span class="bin-lbl-pos">{{ bin.pos }}</span>
           <span class="bin-lbl-name">{{ bin.label }}</span>
         </div>
+      </div>
+
+      <div v-else class="arch-empty-state" data-testid="arch-no-density-empty">
+        <strong>暂无可用于计算变异密度的真实坐标或对比样本</strong>
+        <p>需要至少 2 个样本且包含真实物理坐标的基因特征，方可统计区间同源保守性与变异密度分布。</p>
       </div>
     </div>
 
@@ -308,35 +442,42 @@ const hotspotZoomData = computed(() => {
       <p class="hotspot-science-desc">{{ hotspotZoomData.desc }}</p>
 
       <!-- 双轨局部高精对齐图谱 (Dual-Track High-Precision Alignment) -->
-      <div class="zoom-dual-track-box">
+      <div v-if="hotspotZoomData.pairGenes1.length > 0 || hotspotZoomData.pairGenes2.length > 0" class="zoom-dual-track-box">
         <!-- 样本 1 基因簇 -->
         <div class="zoom-sample-row">
-          <span class="zoom-sname-tag">{{ sampleNames[activeSampleIds[0] || ''] }}</span>
-          <div class="zoom-genes-strip">
+          <span class="zoom-sname-tag">{{ sampleNames[activeSampleIds[0] || ''] || activeSampleIds[0] || '样本 1' }}</span>
+          <div v-if="hotspotZoomData.pairGenes1.length > 0" class="zoom-genes-strip">
             <div v-for="(g, idx) in hotspotZoomData.pairGenes1" :key="'z1-' + idx" class="zoom-arrow-gene"
               :style="{ backgroundColor: g.color }">
               <strong>{{ g.name }}</strong>
               <small>{{ g.locus }}</small>
             </div>
           </div>
+          <div v-else class="zoom-row-empty">该样本未检出此热点区对应注释基因</div>
         </div>
 
-        <!-- 中间同源对应带 (Trapezoid Ribbon) -->
+        <!-- 中间同源说明 -->
         <div class="zoom-identity-ribbon">
-          <span class="ribbon-badge">Local Ortholog Alignment: <strong>{{ hotspotZoomData.identity }}</strong></span>
+          <span class="ribbon-badge">{{ hotspotZoomData.identity }}</span>
         </div>
 
         <!-- 样本 2 基因簇 -->
-        <div class="zoom-sample-row">
-          <span class="zoom-sname-tag">{{ sampleNames[activeSampleIds[1] || activeSampleIds[0] || ''] }}</span>
-          <div class="zoom-genes-strip">
+        <div v-if="activeSampleIds[1]" class="zoom-sample-row">
+          <span class="zoom-sname-tag">{{ sampleNames[activeSampleIds[1]] || activeSampleIds[1] }}</span>
+          <div v-if="hotspotZoomData.pairGenes2.length > 0" class="zoom-genes-strip">
             <div v-for="(g, idx) in hotspotZoomData.pairGenes2" :key="'z2-' + idx" class="zoom-arrow-gene"
               :style="{ backgroundColor: g.color }">
               <strong>{{ g.name }}</strong>
               <small>{{ g.locus }}</small>
             </div>
           </div>
+          <div v-else class="zoom-row-empty">该样本未检出此热点区对应注释基因</div>
         </div>
+      </div>
+
+      <div v-else class="arch-empty-state" data-testid="arch-no-hotspot-empty">
+        <strong>当前样本对在该热点功能区未检出真实基因特征</strong>
+        <p>未从传入的蛋白注释或同源簇数据中检索到匹配的基因记录，暂不展示局部共线性放大视图。</p>
       </div>
     </div>
 
@@ -691,5 +832,37 @@ const hotspotZoomData = computed(() => {
 .h-coord {
   color: #94a3b8;
   margin-left: auto;
+}
+
+.arch-empty-state {
+  background: #f8fafc;
+  border: 1px dashed #cbd5e1;
+  border-radius: 6px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.arch-empty-state strong {
+  font-size: 12px;
+  color: #334155;
+}
+
+.arch-empty-state p {
+  margin: 0;
+  font-size: 11px;
+  color: #64748b;
+  line-height: 1.5;
+}
+
+.zoom-row-empty {
+  flex: 1;
+  font-size: 11px;
+  color: #64748b;
+  background: #ffffff;
+  border: 1px dashed #cbd5e1;
+  border-radius: 4px;
+  padding: 8px 10px;
 }
 </style>

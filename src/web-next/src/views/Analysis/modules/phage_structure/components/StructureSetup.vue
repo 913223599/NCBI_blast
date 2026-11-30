@@ -283,6 +283,7 @@ void fileInputRef
           <select v-model.number="form.genetic_code" class="wb-select">
             <option :value="11">Table 11（标准）</option>
             <option :value="4">Table 4（支原体）</option>
+            <option :value="15">Table 15（重编码 TAG-&gt;Gln）</option>
           </select>
         </div>
         <div class="adv-field">
@@ -293,6 +294,14 @@ void fileInputRef
           <label>E-value 上限</label>
           <input v-model.number="form.evalue_cutoff" type="number" step="0.0001" class="wb-input" />
         </div>
+        <label class="chk-row">
+          <input v-model="form.auto_select_genetic_code" type="checkbox" />
+          <span>自动评估 11 / 4 / 15 遗传密码表</span>
+        </label>
+        <label class="chk-row">
+          <input v-model="form.enable_checkv" type="checkbox" />
+          <span>启用 CheckV 完整度与宿主污染门控</span>
+        </label>
         <label class="chk-row">
           <input v-model="form.force_hmm_rescan" type="checkbox" />
           <span>强制重跑 PHROG HMM</span>

@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import logging
 import re
+import shutil
 import threading
 import time
 from collections import deque
@@ -53,6 +54,17 @@ def resolve_makeblastdb() -> str:
     if resolved is None:
         resolved = ToolConfig.get_tool_path("makeblastdb")
     return get_short_path_name(str(resolved))
+
+
+def resolve_makeprofiledb() -> str:
+    """优先通过 ToolConfig.resolve_bio_tool 解析 makeprofiledb，回退 shutil.which 与默认命令名。"""
+    resolved = ToolConfig.resolve_bio_tool("makeprofiledb")
+    if resolved is not None:
+        return get_short_path_name(str(resolved))
+    which_path = shutil.which("makeprofiledb")
+    if which_path:
+        return get_short_path_name(which_path)
+    return "makeprofiledb"
 
 
 def check_cancelled(cancel_event: Optional[threading.Event]) -> None:

@@ -13,24 +13,24 @@ import csv
 import json
 import logging
 import os
-from ...utils.resource_guard import get_safe_cpu_budget
 import shlex
 import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+from ...core.bio_services.checkv_service import locate_checkv_db
+from ...core.resource_guard import get_safe_cpu_budget
+from ...core.wsl_runtime import to_wsl_path as core_to_wsl_path
+from ...core.wsl_runtime import wsl_get_best_distro
 from ..benchmark.metrics import PredictedRegion
 
 logger = logging.getLogger("phage_discovery.teachers.checkv_teacher")
 
 
 def to_wsl_path(win_path: Path) -> str:
-    """将 Windows 绝对路径转换为 WSL /mnt 路径。"""
-    p = Path(win_path).resolve()
-    drive = p.drive.rstrip(":").lower()
-    rest = p.as_posix().split(":", 1)[1] if ":" in p.as_posix() else p.as_posix()
-    return f"/mnt/{drive}{rest}"
+    """将 Windows 绝对路径转换为 WSL /mnt 路径（委托至 core.wsl_runtime）。"""
+    return core_to_wsl_path(str(win_path))
 
 
 def run_checkv_end_to_end(
@@ -41,9 +41,13 @@ def run_checkv_end_to_end(
     timeout_sec: int = 7200,
 ) -> Dict[str, Any]:
     """在 WSL 中运行 CheckV end_to_end。"""
-    db = db_dir or os.environ.get("CHECKV_DB", "")
+    db = (db_dir or os.environ.get("CHECKV_DB", "")).strip()
     if not db:
-        raise ValueError("未提供 CheckV 数据库路径（参数 db_dir 或环境变量 CHECKV_DB）")
+        located = locate_checkv_db()
+        if located is not None:
+            db = core_to_wsl_path(str(located))
+    if not db:
+        raise ValueError("未提供 CheckV 数据库路径（参数 db_dir 或环境变量 CHECKV_DB，且本地探测未命中）")
     n_threads = get_safe_cpu_budget(requested=threads or 0, reserve_cores=2)
 
     out_root = Path(out_dir).resolve()
@@ -58,9 +62,10 @@ def run_checkv_end_to_end(
         f"checkv end_to_end {stage}/input.fna {stage}/out -d {shlex.quote(db)} -t {n_threads} --remove_tmp; "
         f"cp -r {stage}/out/. {dst_q}/; rm -rf {stage}"
     )
+    distro = wsl_get_best_distro() or "Ubuntu"
     t0 = time.perf_counter()
     res = subprocess.run(
-        ["wsl", "bash", "-lc", cmd],
+        ["wsl", "-d", distro, "bash", "-lc", cmd],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_sec,
     )
     elapsed = round(time.perf_counter() - t0, 2)

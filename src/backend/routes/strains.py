@@ -164,10 +164,24 @@ async def save_sequence(req: dict):
     success = get_sequence_db_manager().save_sequence(req)
     return {"success": success}
 
+@router.get("/api/strain/sequences/search")
+async def search_sequences(q: str = "", keyword: str = ""):
+    from ...backend.sequence_db import get_sequence_db_manager
+    term = (q or keyword).strip()
+    if not term:
+        return []
+    return get_sequence_db_manager().search_sequences(term) or []
+
 @router.get("/api/strain/sequences/{sample_id}")
 async def load_sequences_by_sample(sample_id: str):
     from ...backend.sequence_db import get_sequence_db_manager
     return get_sequence_db_manager().load_sequences_by_sample(sample_id) or []
+
+@router.delete("/api/strain/sequence/{seq_id}")
+async def delete_sequence(seq_id: str):
+    from ...backend.sequence_db import get_sequence_db_manager
+    success = get_sequence_db_manager().delete_sequence(seq_id)
+    return {"success": success}
 
 @router.post("/api/taxonomy/sync")
 async def sync_taxonomy(req: TaxonomySyncRequest):
@@ -195,12 +209,14 @@ async def import_strains_from_paths(req: dict, x_client_id: Optional[str] = Head
         for p in paths:
             # 使用 FileHandler 的迭代读取功能 (支持 ZIP/GZ/ABI)
             for seq_info in fh.read_fasta_file_iter(p):
+                seq_id = str(seq_info.get("id") or "")
                 batch_records.append({
-                    "sampleId": seq_info['id'],
-                    "species": seq_info.get('description', ''),
-                    "sequence": seq_info['sequence'],
-                    "createdAt": now_str,
-                    "updatedAt": now_str
+                    "id": seq_id,
+                    "name": str(seq_info.get("name") or seq_id),
+                    "sampleCode": seq_id,
+                    "species": seq_info.get("description", ""),
+                    "sequence": seq_info["sequence"],
+                    "addedAt": now_str,
                 })
         
         count = 0

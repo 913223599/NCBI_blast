@@ -757,6 +757,11 @@ class PanGenomicsEngine:
         if amr_vf_risk_cnt > 0:
             safety_parts.append(f"另有 {amr_vf_risk_cnt} 株携带耐药或毒力因子需重点拦截")
 
+        complementary_pairs = (
+            host_range_prediction.get("orthogonal_pairs")
+            or host_range_prediction.get("synergy_pairs")
+            or []
+        )
         insights = [
             {
                 "title": "泛基因组特征与保守中枢",
@@ -768,7 +773,7 @@ class PanGenomicsEngine:
             },
             {
                 "title": "宿主识别特异性与鸡尾酒制剂配方推荐",
-                "content": f"受体识别模块对比显示共发现 {len(host_range_prediction.get('synergy_pairs', []))} 对优势互补配对组合。推荐选用尾丝 C 端存在显著差异的菌株联合制剂，以扩大对临床耐药菌株的覆盖广度。"
+                "content": f"受体识别模块对比显示共发现 {len(complementary_pairs)} 对优势互补配对组合。推荐选用尾丝 C 端存在显著差异的菌株联合制剂，以扩大对临床耐药菌株的覆盖广度。"
             },
             {
                 "title": "宿主免疫攻防武器库 (Anti-CRISPR)",

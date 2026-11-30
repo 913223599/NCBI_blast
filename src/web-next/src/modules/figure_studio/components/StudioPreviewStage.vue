@@ -51,6 +51,7 @@ const activeFile = computed<StudioFigureFile | null>(() => {
 
 const isImage = computed(() => (activeFile.value ? isImagePreviewFormat(activeFile.value.format) : false))
 const isPdf = computed(() => (activeFile.value ? isPdfPreviewFormat(activeFile.value.format) : false))
+const isDemoResult = computed(() => Boolean(props.result?.metadata?.is_demo))
 
 const previewUrl = computed(() => {
   if (!props.result || !activeFile.value) return ''
@@ -285,6 +286,9 @@ onUnmounted(() => {
       @pointercancel="onPointerUp"
       @dblclick="toggleFitOrActual"
     >
+      <div v-if="isDemoResult" class="demo-watermark" data-testid="studio-demo-watermark">
+        演示数据 (DEMO) — 仅供排版体验，切勿用于科研论文
+      </div>
       <div v-if="loading" class="stage-overlay">
         <div class="overlay-card">{{ t('studio.stage.rendering_overlay') }}</div>
       </div>
@@ -365,6 +369,7 @@ onUnmounted(() => {
 .preview-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; background-color: #e2e8f0; background-image: radial-gradient(#cbd5e1 1px, transparent 1px); background-size: 16px 16px; user-select: none; }
 .preview-stage.is-image { cursor: grab; }
 .preview-stage.is-image.dragging { cursor: grabbing; }
+.demo-watermark { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 20; background: rgba(217, 119, 6, 0.94); color: #ffffff; padding: 6px 14px; border-radius: 6px; font-size: 12px; font-weight: 700; box-shadow: 0 4px 12px rgba(15, 23, 42, 0.18); pointer-events: none; white-space: nowrap; }
 .preview-img { position: absolute; top: 0; left: 0; display: block; max-width: none; max-height: none; background: #fff; box-shadow: 0 10px 30px rgba(15, 23, 42, 0.16); border-radius: 2px; will-change: transform; }
 .pdf-frame { width: 100%; height: 100%; border: none; background: #fff; }
 .stage-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: auto; }

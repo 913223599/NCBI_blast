@@ -469,16 +469,48 @@ class AnnotationFuser:
         return updated_count
 
     @classmethod
+    def _apply_anti_defense_audit(cls, feat_map: Dict[str, Any], entries: List[Dict[str, Any]]) -> int:
+        updated_count = 0
+        for item in entries:
+            cds_id = item.get("cds_id")
+            target_feat = feat_map.get(str(cds_id)) if cds_id is not None else None
+            if not target_feat:
+                continue
+            hmm_name = str(item.get("hmm_name") or "Anti-defense").strip()
+            lib_name = str(item.get("library") or "DefenseFinder").strip()
+            e_val = item.get("evalue", "1e-5")
+            bitscore = item.get("bitscore", 0.0)
+            note_str = f"Anti-Defense ({lib_name}): {hmm_name} (E-value: {e_val}, Score: {bitscore})"
+
+            curr_prod = cls._get_feature_val(target_feat, "product", "")
+            if cls.is_unannotated(curr_prod):
+                cls._set_feature_val(target_feat, "product", f"anti-defense protein ({hmm_name})")
+                cls._set_feature_val(target_feat, "category", "Defense & Host Interaction")
+                cls._set_feature_val(target_feat, "source_engine", "DefenseFinder")
+                updated_count += 1
+
+            cls._append_feature_note(target_feat, "Anti-Defense", note_str)
+            curr_ev_list = list(cls._get_feature_val(target_feat, "evidence_sources") or [])
+            ev_tag = f"[DefenseFinder] {hmm_name} (E-value: {e_val}, Score: {bitscore})"
+            if not any("DefenseFinder" in ev and hmm_name in ev for ev in curr_ev_list):
+                curr_ev_list.append(ev_tag)
+                cls._set_feature_val(target_feat, "evidence_sources", curr_ev_list)
+        return updated_count
+
+    @classmethod
     def integrate_safety_audit(cls, features: List[Any], safety_audit: Dict[str, Any]) -> int:
         """
-        将生物安全审计与 Anti-CRISPR 逃逸因子深度反向回写融合至各 FeatureItem (兼容对象与字典)，
-        把假定蛋白直接升级为明确的生物学功能描述 (如 anti-CRISPR protein)，并在注释记录中保留实验证据。
+        将生物安全审计与 Anti-CRISPR/抗防御逃逸因子深度反向回写融合至各 FeatureItem (兼容对象与字典)，
+        把假定蛋白直接升级为明确的生物学功能描述 (如 anti-CRISPR / anti-defense protein)，并在注释记录中保留实验证据。
         """
         if not safety_audit or not features:
             return 0
 
         feat_map = cls._build_feature_lookup_map(features)
         updated_count = cls._apply_anti_crispr_audit(feat_map, safety_audit.get("anti_crispr_genes", []))
+        updated_count += cls._apply_anti_defense_audit(
+            feat_map, safety_audit.get("anti_defense_systems", [])
+        )
         updated_count += cls._apply_labeled_safety_audit(
             feat_map,
             safety_audit.get("amr_genes", []),

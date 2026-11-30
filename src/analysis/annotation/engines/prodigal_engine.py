@@ -3,6 +3,7 @@
 Prodigal 极速 CDS 预测引擎 (ProdigalEngine)
 利用非监督机器学习与核糖体结合位点识别算法进行高精度原核/病毒 CDS 定位
 """
+import asyncio
 import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Callable
@@ -13,6 +14,27 @@ from ..types import FeatureItem, AnnotationRunRequest
 from ..builtin_annotator import BuiltinAnnotator
 
 logger = logging.getLogger("analysis.annotation.engines.prodigal")
+
+
+def _build_prodigal_cmd(
+    wsl_fasta: str,
+    wsl_gff: str,
+    wsl_faa: str,
+    wsl_ffn: str,
+    req: AnnotationRunRequest,
+) -> List[str]:
+    """构建 Prodigal 命令行参数列表（显式传入遗传密码表 -g 与运行模式）。"""
+    mode = "meta" if req.sample_type.upper() in ["VIRUS", "PHAGE"] else "single"
+    return [
+        "prodigal",
+        "-i", wsl_fasta,
+        "-o", wsl_gff,
+        "-f", "gff",
+        "-a", wsl_faa,
+        "-d", wsl_ffn,
+        "-g", str(int(req.genetic_code)),
+        "-p", mode,
+    ]
 
 
 class ProdigalEngine(BaseAnnotationEngine):
@@ -62,16 +84,7 @@ class ProdigalEngine(BaseAnnotationEngine):
         wsl_ffn = WSLManager.to_wsl_path(str(out_ffn))
 
         mode = "meta" if req.sample_type.upper() in ["VIRUS", "PHAGE"] else "single"
-        cmd = [
-            "prodigal",
-            "-i", wsl_fasta,
-            "-o", wsl_gff,
-            "-f", "gff",
-            "-a", wsl_faa,
-            "-d", wsl_ffn,
-            "-g", str(req.genetic_code),
-            "-p", mode
-        ]
+        cmd = _build_prodigal_cmd(wsl_fasta, wsl_gff, wsl_faa, wsl_ffn, req)
 
         if on_progress:
             on_progress(20, f"Prodigal 正在运行基因位点预测 (模式: {mode})...", " ".join(cmd))
@@ -106,14 +119,34 @@ class ProdigalEngine(BaseAnnotationEngine):
                 locus_tag = f"{prefix}_{idx:05d}"
                 idx += 1
 
-                # 匹配蛋白序列
-                trans = ""
-                for k, v in faa_map.items():
-                    if f"_{idx-1}" in k or f"ID={idx-1}" in attr_str:
-                        trans = v
+                # 精确匹配蛋白序列：优先通过 GFF ID= 与 seq_id 精确键查 faa_map，禁止子串模糊匹配
+                gff_id = ""
+                for attr_part in attr_str.split(";"):
+                    if attr_part.startswith("ID="):
+                        gff_id = attr_part[3:].strip()
                         break
-                if not trans and f"{seq_id}_{idx-1}" in faa_map:
-                    trans = faa_map[f"{seq_id}_{idx-1}"]
+
+                orf_local_num = gff_id.rsplit("_", 1)[-1] if "_" in gff_id else ""
+                global_num = str(idx - 1)
+                candidate_keys: List[str] = []
+                if gff_id:
+                    candidate_keys.append(gff_id)
+                if orf_local_num:
+                    candidate_keys.append(f"{seq_id}_{orf_local_num}")
+                candidate_keys.append(f"{seq_id}_{global_num}")
+
+                trans = ""
+                for cand_key in candidate_keys:
+                    if cand_key in faa_map:
+                        trans = faa_map[cand_key]
+                        break
+
+                if not trans:
+                    suffix = f"_{orf_local_num or global_num}"
+                    for k, v in faa_map.items():
+                        if k.endswith(suffix):
+                            trans = v
+                            break
 
                 mw = BuiltinAnnotator.calculate_molecular_weight(trans) if trans else 0.0
 
@@ -134,6 +167,18 @@ class ProdigalEngine(BaseAnnotationEngine):
                     source_engine="Prodigal",
                     evidence_sources=["[Prodigal] Machine Learning CDS Model"]
                 ))
+
+        if req.sample_type.upper() in ("PHAGE", "BACTERIA"):
+            annotator_helper = BuiltinAnnotator(
+                genetic_code=int(req.genetic_code),
+                min_orf_len_bp=req.min_contig_len,
+                prefix=prefix,
+            )
+            rna_features = await asyncio.to_thread(
+                annotator_helper.scan_noncoding_rna_wsl, input_fasta, work_dir, prefix
+            )
+            if rna_features:
+                features.extend(rna_features)
 
         files = {
             "gff": str(out_gff.resolve()),

@@ -19,10 +19,12 @@ from typing import Any, Dict, List, Optional
 
 from starlette.concurrency import run_in_threadpool
 
+from ...core.bio_services.checkv_service import run_checkv_quality
 from ...core.broadcaster import broadcaster
 from ...phage_discovery.inference.protein_gate import evaluate_regions_with_protein_gate
 from .db import phage_discovery_db
 from .exporter import (
+    attach_checkv_to_export,
     build_contig_overlay_gbk,
     export_scan_artifacts,
     filter_selected_contigs,
@@ -199,6 +201,31 @@ class PhageDiscoveryManager:
             asyncio.run_coroutine_threadsafe(broadcaster.broadcast(event, payload), loop)
         except Exception as _exc:
             logger.debug("前噬菌体扫描线程同步事件广播失败: %s", _exc)
+
+    def _run_checkv_for_export(
+        self,
+        out_dir: Path,
+        req: PhageScanRunRequest,
+        exported: Dict[str, Any],
+        workers: int,
+        emit_progress: Any,
+    ) -> None:
+        if not req.enable_checkv or int(exported["summary"].get("region_count") or 0) <= 0:
+            return
+        fasta_rel = str(exported["files"].get("fasta") or "").strip()
+        fasta_abs = _resolve_user_path(fasta_rel, self.project_root) if fasta_rel else None
+        if fasta_abs is None or not fasta_abs.is_file() or fasta_abs.stat().st_size == 0:
+            return
+        emit_progress(
+            90,
+            "正在调用 CheckV 评估前噬菌体区段完整度与宿主污染...",
+            "[STEP 4.5/5] 启动 CheckV 区段质量评估",
+        )
+        try:
+            cv_res = run_checkv_quality(fasta_abs, out_dir / "checkv_res", threads=workers)
+            attach_checkv_to_export(exported, cv_res, project_root=self.project_root)
+        except Exception as cv_exc:
+            logger.warning("前噬菌体区段 CheckV 评估失败（不影响扫描结果）: %s", cv_exc)
 
     async def execute_pipeline_task(
         self,
@@ -386,7 +413,7 @@ class PhageDiscoveryManager:
                         k = f"{reg.contig_id}:{reg.start_bp}-{reg.end_bp}"
                         ann = unified_res.region_annotations.get(k) or {}
                         mods = list(ann.get("active_modules") or [])
-                        func_mods_map[k] = {
+                        entry: Dict[str, Any] = {
                             "active_modules": mods,
                             "has_structural_core": bool({"head_packaging", "connector", "tail"} & set(mods)),
                             "has_lysis_module": "lysis" in mods,
@@ -397,6 +424,10 @@ class PhageDiscoveryManager:
                             "unified_core_active_count": int(ann.get("r2_core_active_count") or 0),
                             "unified_max_p9": float(ann.get("max_p9_defense_prob") or 0.0),
                         }
+                        att_info = ann.get("att_site")
+                        if isinstance(att_info, dict):
+                            entry["att_site"] = dict(att_info)
+                        func_mods_map[k] = entry
 
                     verified_regions = list(unified_res.regions)
                     gate_details = []
@@ -471,6 +502,8 @@ class PhageDiscoveryManager:
                     unified_suppressed=unified_suppressed,
                     routing_stats=unified_routing_stats,
                 )
+
+                self._run_checkv_for_export(out_dir, req, exported, workers, emit_progress)
 
                 elapsed = round(time.perf_counter() - t0, 2)
                 emit_progress(

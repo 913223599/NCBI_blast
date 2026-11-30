@@ -3,7 +3,10 @@
 纯 Python 高性能内置基因组特征预测与功能注释器 (BuiltinAnnotator)
 无需依赖外部 Linux 命令行工具，提供 100% 可用、高精度的 ORF 预测、蛋白翻译、RNA 检测与标准 GBK/GFF 生成。
 """
+import logging
 import math
+import re
+import subprocess
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, Callable, cast
 from Bio.Seq import Seq
@@ -12,6 +15,9 @@ from Bio.SeqFeature import SeqFeature, FeatureLocation, ExactPosition
 from Bio import SeqIO
 
 from .types import FeatureItem, AnnotationSummary
+from ...core.bio_services.orf_predictor import get_stop_codons_for_table, predict_orfs_pyrodigal
+
+logger = logging.getLogger("analysis.annotation.builtin_annotator")
 
 
 # 氨基酸分子量基准表 (Da)
@@ -84,16 +90,25 @@ class BuiltinAnnotator:
 
     def find_orfs_in_sequence(self, contig_id: str, seq_str: str) -> List[Dict[str, Any]]:
         """
-        在单条 Contig 序列中执行 6 框 ORF 扫描 (双向三阅读框)
+        在单条 Contig 序列中执行 ORF 预测：优先 Pyrodigal，缺失或未检出时平滑回退内置 6 框扫描。
         """
         seq_len = len(seq_str)
         if seq_len < self.min_orf_len_bp:
             return []
 
+        pyro_orfs = predict_orfs_pyrodigal(
+            seq_str,
+            contig_id=contig_id,
+            genetic_code=self.genetic_code,
+            min_orf_bp=self.min_orf_len_bp,
+        )
+        if pyro_orfs:
+            return pyro_orfs
+
         seq_upper = seq_str.upper()
         seq_obj = Seq(seq_upper)
         rc_seq = str(seq_obj.reverse_complement())
-        
+
         candidates = []
 
         # 1. 正链 3 框 (+1, +2, +3)
@@ -121,36 +136,37 @@ class BuiltinAnnotator:
         filtered = self._resolve_overlaps(candidates)
         return filtered
 
-    def _scan_single_strand(self, contig_id: str, full_seq: str, strand: str, frame: int, 
+    def _scan_single_strand(self, contig_id: str, full_seq: str, strand: str, frame: int,
                             candidates: List[Dict[str, Any]], original_len: int = 0):
-        """单链 ORF 启发式扫描"""
+        """单链 ORF 启发式扫描（基于当前遗传密码表动态获取终止密码子）"""
         seq_len = len(full_seq)
+        stop_codons = get_stop_codons_for_table(self.genetic_code)
         i = frame
         current_starts = []
 
         while i + 3 <= seq_len:
             codon = full_seq[i:i+3]
-            
+
             if codon in START_CODONS_CODE11:
                 current_starts.append(i)
-            elif codon in STOP_CODONS_STD:
+            elif codon in stop_codons:
                 if current_starts:
                     # 优先选择具有良好 RBS 评分或最合理的起始位点
                     best_start = None
                     best_score = -1.0
-                    
+
                     for st in current_starts:
                         orf_bp = (i + 3) - st
                         if orf_bp < self.min_orf_len_bp:
                             continue
-                        
+
                         # 检查上游 RBS
                         up_start = max(0, st - 18)
                         up_end = max(0, st - 3)
                         rbs_score = self._score_rbs(full_seq[up_start:up_end])
                         length_score = math.log(orf_bp)
                         total_score = length_score + rbs_score * 0.8
-                        
+
                         if total_score > best_score:
                             best_score = total_score
                             best_start = st
@@ -158,7 +174,7 @@ class BuiltinAnnotator:
                     if best_start is not None:
                         orf_nt = full_seq[best_start:i+3]
                         orf_len = len(orf_nt)
-                        
+
                         if strand == "+":
                             genome_start = best_start + 1
                             genome_end = i + 3
@@ -170,7 +186,8 @@ class BuiltinAnnotator:
                         # 翻译蛋白
                         try:
                             aa_seq = str(Seq(orf_nt).translate(table=cast(Any, self.genetic_code), to_stop=True))
-                        except Exception:
+                        except Exception as exc:
+                            logger.debug("ORF 翻译跳过 (contig=%s, table=%s): %s", contig_id, self.genetic_code, exc)
                             aa_seq = ""
 
                         if len(aa_seq) >= (self.min_orf_len_bp // 3):
@@ -187,6 +204,196 @@ class BuiltinAnnotator:
 
                     current_starts.clear()
             i += 3
+
+    @staticmethod
+    def _parse_aragorn_output(output_text: str, prefix: str = "ANNO") -> List[FeatureItem]:
+        """解析 Aragorn -w 批量输出为标准 tRNA / tmRNA FeatureItem 列表。"""
+        items: List[FeatureItem] = []
+        current_contig = "Contig_1"
+        idx = 0
+        line_re = re.compile(
+            r"^\s*\d+\s+(tRNA[^\s]*|tmRNA[^\s]*)\s+(c?)\[(\d+)\s*,\s*(\d+)\](.*)$",
+            re.IGNORECASE,
+        )
+        anticodon_re = re.compile(r"\(([a-zA-Z?]{3})\)")
+
+        for raw_line in (output_text or "").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                header_token = line[1:].strip().split()
+                if header_token:
+                    current_contig = header_token[0]
+                continue
+            match = line_re.match(line)
+            if not match:
+                continue
+
+            raw_type = match.group(1)
+            is_comp = bool(match.group(2))
+            s_val = int(match.group(3))
+            e_val = int(match.group(4))
+            rest = match.group(5).strip()
+            start = min(s_val, e_val)
+            end = max(s_val, e_val)
+            strand = "-" if is_comp else "+"
+            idx += 1
+            locus_tag = f"{prefix}_RNA_{idx:04d}"
+
+            if raw_type.lower().startswith("tmrna"):
+                ftype = "tmRNA"
+                product = "transfer-messenger RNA (tmRNA)"
+            else:
+                ftype = "tRNA"
+                ac_match = anticodon_re.search(rest)
+                product = f"{raw_type}({ac_match.group(1)})" if ac_match else raw_type
+
+            items.append(
+                FeatureItem(
+                    id=locus_tag,
+                    locus_tag=locus_tag,
+                    contig_id=current_contig,
+                    feature_type=ftype,
+                    start=start,
+                    end=end,
+                    strand=strand,
+                    length_bp=end - start + 1,
+                    product=product,
+                    source_engine="Aragorn",
+                    evidence_sources=["[Aragorn] Non-coding RNA prediction"],
+                )
+            )
+        return items
+
+    @staticmethod
+    def _parse_trnascan_output(output_text: str, prefix: str = "ANNO") -> List[FeatureItem]:
+        """解析 tRNAscan-SE 表格输出为标准 tRNA FeatureItem 列表。"""
+        items: List[FeatureItem] = []
+        idx = 0
+        for raw_line in (output_text or "").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith(("#", "Sequence", "Name", "---")):
+                continue
+            cols = [c.strip() for c in line.split("\t")]
+            if len(cols) < 6:
+                cols = line.split()
+            if len(cols) < 6:
+                continue
+            contig_id, trna_num_s, begin_s, end_s, aa_type, anticodon = cols[:6]
+            try:
+                int(trna_num_s)
+                begin_val = int(begin_s)
+                end_val = int(end_s)
+            except ValueError:
+                continue
+
+            strand = "-" if begin_val > end_val else "+"
+            start = min(begin_val, end_val)
+            end = max(begin_val, end_val)
+            idx += 1
+            locus_tag = f"{prefix}_RNA_{idx:04d}"
+            ac_clean = anticodon.strip()
+            aa_clean = aa_type.strip()
+            product = f"tRNA-{aa_clean}({ac_clean})" if (ac_clean and ac_clean != "???") else f"tRNA-{aa_clean}"
+
+            items.append(
+                FeatureItem(
+                    id=locus_tag,
+                    locus_tag=locus_tag,
+                    contig_id=contig_id.strip() or "Contig_1",
+                    feature_type="tRNA",
+                    start=start,
+                    end=end,
+                    strand=strand,
+                    length_bp=end - start + 1,
+                    product=product,
+                    source_engine="tRNAscan-SE",
+                    evidence_sources=["[tRNAscan-SE] tRNA prediction"],
+                )
+            )
+        return items
+
+    @staticmethod
+    def _wsl_which(distro: str, tool_name: str) -> bool:
+        """安全探测 WSL 发行版中是否存在指定可执行工具。"""
+        try:
+            res = subprocess.run(
+                ["wsl", "-d", distro, "-u", "root", "which", tool_name],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                timeout=8,
+            )
+            return res.returncode == 0
+        except Exception as exc:
+            logger.debug("WSL 探测工具 %s 失败: %s", tool_name, exc)
+            return False
+
+    def scan_noncoding_rna_wsl(
+        self,
+        fasta_path: Path,
+        work_dir: Path,
+        prefix: str = "ANNO",
+    ) -> List[FeatureItem]:
+        """
+        探测 WSL 中是否可用 aragorn（优先，支持 tRNA+tmRNA）或 tRNAscan-SE，
+        使用列表参数安全执行并解析非编码 RNA 特征；无 WSL 或工具缺失时快速返回 []。
+        """
+        if not fasta_path.exists() or fasta_path.stat().st_size == 0:
+            return []
+
+        from ...assembly.env.wsl_manager import WSLManager
+
+        if not WSLManager.is_available():
+            return []
+
+        distro = WSLManager.get_best_distro()
+        wsl_fasta = WSLManager.to_wsl_path(str(fasta_path))
+        table_code = int(self.genetic_code) if int(self.genetic_code) > 0 else 11
+
+        if self._wsl_which(distro, "aragorn"):
+            cmd = [
+                "wsl", "-d", distro, "-u", "root",
+                "aragorn", "-w", "-l", "-t", "-m", f"-gc{table_code}", wsl_fasta,
+            ]
+            try:
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="ignore",
+                    timeout=120,
+                )
+                if res.returncode == 0 and res.stdout:
+                    return self._parse_aragorn_output(res.stdout, prefix=prefix)
+                logger.debug("WSL aragorn 执行未返回有效结果 (rc=%s, work_dir=%s)", res.returncode, work_dir)
+            except Exception as exc:
+                logger.debug("WSL aragorn 执行异常 (work_dir=%s): %s", work_dir, exc)
+
+        if self._wsl_which(distro, "tRNAscan-SE"):
+            cmd = [
+                "wsl", "-d", distro, "-u", "root",
+                "tRNAscan-SE", "-B", "-q", wsl_fasta,
+            ]
+            try:
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="ignore",
+                    timeout=120,
+                )
+                if res.returncode == 0 and res.stdout:
+                    return self._parse_trnascan_output(res.stdout, prefix=prefix)
+                logger.debug("WSL tRNAscan-SE 执行未返回有效结果 (rc=%s, work_dir=%s)", res.returncode, work_dir)
+            except Exception as exc:
+                logger.debug("WSL tRNAscan-SE 执行异常 (work_dir=%s): %s", work_dir, exc)
+
+        return []
 
     def _resolve_overlaps(self, candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """解决 ORF 重叠冲撞，保留最优集合"""

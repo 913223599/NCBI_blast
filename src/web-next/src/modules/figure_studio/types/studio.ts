@@ -14,7 +14,7 @@ export interface StudioRenderResponse {
   title: string
   created_at: number
   figures: StudioFigureFile[]
-  metadata: Record<string, unknown>
+  metadata?: Record<string, unknown>
 }
 
 export interface StudioPhyloSourceItem {

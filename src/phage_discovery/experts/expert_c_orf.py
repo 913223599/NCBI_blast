@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import numpy as np
 
+from ...core.bio_services.orf_predictor import METAGENOMIC_BINS_11
 from ..benchmark.model_eval import evaluate_model_scores_on_split, load_split_info, tune_decoder_on_val
 from ..data.feature_dataset import iter_fasta, load_split_arrays
 from ..features.peptide_features import (
@@ -61,7 +62,10 @@ def _get_gf():
     if _GF is None:
         import pyrodigal
 
-        _GF = pyrodigal.GeneFinder(meta=True, mask=True)
+        if METAGENOMIC_BINS_11 is not None:
+            _GF = pyrodigal.GeneFinder(meta=True, mask=True, metagenomic_bins=METAGENOMIC_BINS_11)
+        else:
+            _GF = pyrodigal.GeneFinder(meta=True, mask=True)
     return _GF
 
 

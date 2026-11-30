@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ...assembly.utils.contig_depth import backfill_manifest_contig_depths
 from ...assembly.utils.path_resolver import get_candidate_safe_work_dirs
+from ...core.bio_services.checkv_service import parse_checkv_quality_summary
 
 logger = logging.getLogger("Assembly.MetricsService")
 
@@ -411,6 +412,49 @@ async def _backfill_multi_contig_depths(
                     stats["avg_depth"] = weighted_d
 
 
+def _load_assembly_checkv(task_dir: Path) -> Optional[Dict[str, Any]]:
+    """从 checkv_summary.json 或 quality_summary.tsv 读取主 Contig 的 CheckV 质量摘要。"""
+    summary_json = task_dir / "checkv_summary.json"
+    if summary_json.is_file() and summary_json.stat().st_size > 0:
+        try:
+            data = json.loads(summary_json.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                if isinstance(data.get("primary"), dict) and data["primary"]:
+                    return dict(data["primary"])
+                contigs_map = data.get("contigs")
+                if isinstance(contigs_map, dict) and contigs_map:
+                    first_entry = next((v for v in contigs_map.values() if isinstance(v, dict)), None)
+                    if first_entry is not None:
+                        return dict(first_entry)
+                if data.get("available") is not False and any(
+                    k in data for k in ("checkv_quality", "quality", "completeness")
+                ):
+                    return dict(data)
+        except Exception as exc:
+            logger.warning("读取 checkv_summary.json 失败 (%s): %s", summary_json, exc)
+
+    for tsv_path in (
+        task_dir / "checkv_res" / "quality_summary.tsv",
+        task_dir / "phageannotationstep" / "checkv_res" / "quality_summary.tsv",
+    ):
+        if tsv_path.is_file() and tsv_path.stat().st_size > 0:
+            try:
+                contigs = parse_checkv_quality_summary(tsv_path)
+                if contigs:
+                    primary = max(
+                        contigs.values(),
+                        key=lambda item: (
+                            item.completeness if item.completeness is not None else -1.0,
+                            item.viral_genes,
+                            item.contig_length,
+                        ),
+                    )
+                    return primary.to_dict()
+            except Exception as exc:
+                logger.warning("解析 CheckV quality_summary.tsv 失败 (%s): %s", tsv_path, exc)
+    return None
+
+
 async def build_assembly_result_payload(
     task_id: str,
     task: Dict[str, Any],
@@ -462,12 +506,15 @@ async def build_assembly_result_payload(
             max_contig_length=int(stats.get("max_contig_length", 0)),
         )
 
+    checkv_payload = _load_assembly_checkv(task_dir)
+
     return {
         "task_id": task_id,
         "name": task.get("name"),
         "status": task.get("status"),
         "stats": stats,
         "contigs": contig_list,
+        "checkv": checkv_payload,
         "fasta_exists": fasta_exists,
         "fasta_path": str(asm_fasta.resolve()) if fasta_exists and asm_fasta else None,
         "fasta_size_bytes": fasta_size_bytes,

@@ -11,6 +11,11 @@ import re
 from pathlib import Path
 from typing import Optional, Dict, Any
 
+from src.core.bio_services.checkv_service import (
+    CheckVContigQuality,
+    parse_checkv_quality_summary,
+)
+
 logger = logging.getLogger("api_server")
 
 
@@ -273,30 +278,126 @@ class AssemblyReportParser:
     # CheckV 质量评估
     # ═══════════════════════════════════════════════════
 
-    def _parse_checkv(self) -> Optional[dict]:
-        summary = self.task_dir / "phageannotationstep" / "checkv_res" / "quality_summary.tsv"
-        if not summary.exists():
-            return None
+    @staticmethod
+    def _safe_int(val: Any, default: int = 0) -> int:
+        txt = str(val if val is not None else "").strip()
+        if not txt or txt.upper() == "NA":
+            return default
         try:
-            with open(summary, "r", encoding="utf-8") as f:
-                row = next(csv.DictReader(f, delimiter="\t"))
-                return {
-                    "quality": row.get("checkv_quality", "Unknown"),
-                    "miuvig_quality": row.get("miuvig_quality", ""),
-                    "completeness": row.get("completeness", "N/A"),
-                    "completeness_method": row.get("completeness_method", ""),
-                    "contamination": row.get("contamination", "0"),
-                    "gene_count": int(row.get("gene_count", 0)),
-                    "viral_genes": int(row.get("viral_genes", 0)),
-                    "host_genes": int(row.get("host_genes", 0)),
-                    "provirus": row.get("provirus", "No"),
-                    "kmer_freq": row.get("kmer_freq", ""),
-                    "contig_length": int(row.get("contig_length", 0)),
-                    "warnings": row.get("warnings", ""),
-                }
-        except Exception as e:
-            logger.warning(f"[Report] CheckV parse failed: {e}")
+            return int(float(txt))
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _safe_num(val: Any, default: Any = "N/A") -> Any:
+        if val is None:
+            return default
+        txt = str(val).strip()
+        if not txt or txt.upper() == "NA":
+            return default
+        try:
+            return round(float(txt), 2)
+        except (TypeError, ValueError):
+            return txt
+
+    @classmethod
+    def _format_checkv_record(cls, rec: Any) -> Dict[str, Any]:
+        if isinstance(rec, CheckVContigQuality):
+            quality = rec.checkv_quality or "Unknown"
+            return {
+                "contig_id": rec.contig_id,
+                "quality": quality,
+                "checkv_quality": quality,
+                "miuvig_quality": rec.miuvig_quality or "",
+                "completeness": rec.completeness if rec.completeness is not None else "N/A",
+                "completeness_method": rec.completeness_method or "",
+                "contamination": rec.contamination,
+                "gene_count": rec.gene_count,
+                "viral_genes": rec.viral_genes,
+                "host_genes": rec.host_genes,
+                "provirus": rec.provirus or "No",
+                "kmer_freq": rec.kmer_freq if rec.kmer_freq is not None else "",
+                "contig_length": rec.contig_length,
+                "warnings": rec.warnings or "",
+            }
+        if isinstance(rec, dict):
+            quality = str(rec.get("checkv_quality") or rec.get("quality") or "Unknown").strip() or "Unknown"
+            return {
+                "contig_id": str(rec.get("contig_id") or ""),
+                "quality": quality,
+                "checkv_quality": quality,
+                "miuvig_quality": str(rec.get("miuvig_quality") or ""),
+                "completeness": cls._safe_num(rec.get("completeness"), "N/A"),
+                "completeness_method": str(rec.get("completeness_method") or ""),
+                "contamination": cls._safe_num(rec.get("contamination"), 0.0),
+                "gene_count": cls._safe_int(rec.get("gene_count"), 0),
+                "viral_genes": cls._safe_int(rec.get("viral_genes"), 0),
+                "host_genes": cls._safe_int(rec.get("host_genes"), 0),
+                "provirus": str(rec.get("provirus") or "No"),
+                "kmer_freq": cls._safe_num(rec.get("kmer_freq"), ""),
+                "contig_length": cls._safe_int(rec.get("contig_length"), 0),
+                "warnings": str(rec.get("warnings") or ""),
+            }
+        return {}
+
+    @staticmethod
+    def _pick_primary_checkv_contig(contigs: Dict[str, CheckVContigQuality]) -> Optional[CheckVContigQuality]:
+        if not contigs:
             return None
+        return max(
+            contigs.values(),
+            key=lambda item: (
+                item.completeness if item.completeness is not None else -1.0,
+                item.viral_genes,
+                item.contig_length,
+            ),
+        )
+
+    def _parse_checkv(self) -> Optional[dict]:
+        tsv_candidates = [
+            self.task_dir / "checkv_res" / "quality_summary.tsv",
+            self.task_dir / "phageannotationstep" / "checkv_res" / "quality_summary.tsv",
+        ]
+        for summary_tsv in tsv_candidates:
+            if not summary_tsv.is_file():
+                continue
+            try:
+                contigs = parse_checkv_quality_summary(summary_tsv)
+                primary = self._pick_primary_checkv_contig(contigs)
+                if primary is not None:
+                    return self._format_checkv_record(primary)
+            except Exception as e:
+                logger.warning(f"[Report] CheckV TSV parse failed ({summary_tsv}): {e}")
+
+        summary_json = self.task_dir / "checkv_summary.json"
+        if summary_json.is_file():
+            try:
+                data = json.loads(summary_json.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    if data.get("available") is False and not data.get("primary"):
+                        return None
+                    primary_obj = data.get("primary")
+                    if isinstance(primary_obj, dict) and primary_obj:
+                        return self._format_checkv_record(primary_obj)
+                    contigs_obj = data.get("contigs")
+                    if isinstance(contigs_obj, dict) and contigs_obj:
+                        best = max(
+                            (v for v in contigs_obj.values() if isinstance(v, dict)),
+                            key=lambda v: (
+                                float(v["completeness"]) if isinstance(v.get("completeness"), (int, float)) else -1.0,
+                                self._safe_int(v.get("viral_genes"), 0),
+                                self._safe_int(v.get("contig_length"), 0),
+                            ),
+                            default=None,
+                        )
+                        if best is not None:
+                            return self._format_checkv_record(best)
+                    if any(k in data for k in ("checkv_quality", "quality", "completeness")):
+                        return self._format_checkv_record(data)
+            except Exception as e:
+                logger.warning(f"[Report] CheckV JSON parse failed ({summary_json}): {e}")
+
+        return None
 
     # ═══════════════════════════════════════════════════
     # 注释解析 — 整合 TSV

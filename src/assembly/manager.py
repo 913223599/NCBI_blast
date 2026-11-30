@@ -4,6 +4,8 @@ AssemblyManager - 纯净版基因组组装管理器
 全面收敛于 NGCS (Neural Genome Coordinate System) 组装引擎，提供高保真基因组拼接与指标解析服务。
 """
 
+import asyncio
+import json
 import time
 import logging
 from pathlib import Path
@@ -14,6 +16,7 @@ from .steps.assembler import AssemblerStep
 from .utils.file_handler import AssemblyFileHandler
 from src.core.broadcaster import broadcaster
 from src.core.assembly_db import assembly_db
+from src.core.bio_services.checkv_service import run_checkv_quality
 
 
 class AssemblyManager:
@@ -148,8 +151,31 @@ class AssemblyManager:
 
             if success:
                 asm_fasta = ctx.get("assembly_fasta")
-                stats = ctx.get("assembly_stats") or {}
+                stats = dict(ctx.get("assembly_stats") or {})
                 self.logger.info(f"任务 {task_id} 组装成功完成! 产物: {asm_fasta} | 指标: {stats}")
+
+                if (
+                    sample_type.upper() in ("PHAGE", "VIRUS")
+                    and config.get("enable_checkv", True)
+                    and asm_fasta
+                ):
+                    asm_fasta_path = Path(asm_fasta)
+                    if asm_fasta_path.is_file():
+                        try:
+                            cv_res = await asyncio.to_thread(
+                                run_checkv_quality,
+                                asm_fasta_path,
+                                task_dir / "checkv_res",
+                            )
+                            if cv_res.available and cv_res.primary is not None:
+                                cv_dict = cv_res.to_dict()
+                                (task_dir / "checkv_summary.json").write_text(
+                                    json.dumps(cv_dict, ensure_ascii=False, indent=2),
+                                    encoding="utf-8",
+                                )
+                                stats["checkv"] = cv_dict["primary"]
+                        except Exception as cv_exc:
+                            self.logger.warning(f"任务 {task_id} CheckV 评估失败（不影响组装结果）: {cv_exc}")
 
                 assembly_db.update_task_progress(task_id, "COMPLETED", 100, "completed")
                 assembly_db.update_task_metrics(

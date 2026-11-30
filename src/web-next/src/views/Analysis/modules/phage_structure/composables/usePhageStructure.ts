@@ -224,12 +224,16 @@ export function usePhageStructure() {
         selected_contigs: form.selected_contigs.length > 0 ? form.selected_contigs : undefined,
         threads: form.threads > 0 ? form.threads : undefined,
         genetic_code: form.genetic_code,
+        auto_select_genetic_code: form.auto_select_genetic_code ?? true,
         evalue_cutoff: form.evalue_cutoff,
         score_cutoff: form.score_cutoff,
         force_hmm_rescan: form.force_hmm_rescan,
         enable_phold_enhance: form.enable_phold_enhance,
+        phold_trigger_mode: form.phold_trigger_mode || 'auto',
+        enable_ai_classifier: form.enable_ai_classifier ?? true,
         enable_phagetailfinder: form.enable_phagetailfinder,
         ptf_accurate_mode: form.ptf_accurate_mode,
+        enable_checkv: Boolean(form.enable_checkv),
       }
       const res = await bridge.run_phage_structure_task(payload)
       const created: StructureTaskHistoryItem = {

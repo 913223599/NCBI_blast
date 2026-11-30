@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
 import { studioApi } from '../api/studioApi'
@@ -11,7 +11,6 @@ const appStore = useAppStore()
 const annoTasks = ref<StudioAnnotationSourceItem[]>([])
 const selectedTaskId = ref<string>('')
 const gbkContent = ref<string>('')
-const useDemo = ref<boolean>(false)
 const mode = ref<'circular' | 'linear_multitrack'>('circular')
 const palette = ref<StudioPaletteType>('nature')
 const showLabels = ref<boolean>(true)
@@ -23,18 +22,16 @@ const title = ref<string>('')
 const loading = ref<boolean>(false)
 const renderResult = ref<StudioRenderResponse | null>(null)
 
+const hasValidInput = computed(() => Boolean(selectedTaskId.value || gbkContent.value.trim()))
+
 async function loadSources(): Promise<void> {
   try {
     const res = await studioApi.getSources()
     annoTasks.value = res.annotation_tasks
     if (annoTasks.value.length > 0 && !selectedTaskId.value) {
       selectedTaskId.value = annoTasks.value[0]!.task_id
-      useDemo.value = false
-    } else if (annoTasks.value.length === 0) {
-      useDemo.value = true
     }
   } catch (e) {
-    useDemo.value = true
     appStore.showNotification(t('studio.common.load_anno_failed', { error: String(e) }), 'warning')
   }
 }
@@ -47,7 +44,6 @@ function handleGbkUpload(ev: Event): void {
   reader.onload = () => {
     gbkContent.value = String(reader.result || '')
     selectedTaskId.value = ''
-    useDemo.value = false
     appStore.showNotification(t('studio.genome.notify_gbk_loaded', { name: file.name }), 'info')
   }
   reader.readAsText(file, 'utf-8')
@@ -55,17 +51,14 @@ function handleGbkUpload(ev: Event): void {
 
 async function handleRender(forceDemo = false): Promise<void> {
   if (loading.value) return
-  if (forceDemo) {
-    useDemo.value = true
-    gbkContent.value = ''
-  }
+  if (!forceDemo && !hasValidInput.value) return
   loading.value = true
   try {
     renderResult.value = await studioApi.renderGenomeMap({
       mode: mode.value,
-      annotation_task_id: !useDemo.value && selectedTaskId.value ? selectedTaskId.value : null,
-      gbk_content: !useDemo.value && !selectedTaskId.value && gbkContent.value ? gbkContent.value : null,
-      use_demo: useDemo.value || (!selectedTaskId.value && !gbkContent.value),
+      annotation_task_id: !forceDemo && selectedTaskId.value ? selectedTaskId.value : null,
+      gbk_content: !forceDemo && !selectedTaskId.value && gbkContent.value.trim() ? gbkContent.value.trim() : null,
+      use_demo: forceDemo,
       gc_window: 0,
       show_labels: showLabels.value,
       max_labels: maxLabels.value,
@@ -102,12 +95,15 @@ onMounted(() => {
 
       <div class="field">
         <label>{{ t('studio.genome.source_label') }}</label>
-        <select v-model="selectedTaskId" class="neo-select" @change="useDemo = !selectedTaskId">
-          <option value="">{{ t('studio.genome.source_demo') }}</option>
+        <select v-model="selectedTaskId" class="neo-select">
+          <option value="">-- 请选择基因组注释任务（或上传 GBK 文件） --</option>
           <option v-for="task in annoTasks" :key="task.task_id" :value="task.task_id">
             {{ task.task_name }} ({{ task.feature_count }} CDS)
           </option>
         </select>
+        <div v-if="!annoTasks.length && !gbkContent.trim()" class="empty-mini">
+          暂无注释任务数据，请上传局部 GenBank 文件或点击右上角“{{ t('studio.common.load_demo') }}”。
+        </div>
       </div>
 
       <div class="field">
@@ -155,7 +151,7 @@ onMounted(() => {
         <span>{{ t('studio.genome.chk_gc_skew') }}</span>
       </label>
 
-      <button type="button" class="btn-primary" :disabled="loading" @click="handleRender(false)">
+      <button type="button" class="btn-primary" :disabled="loading || !hasValidInput" @click="handleRender(false)">
         {{ loading ? t('studio.genome.btn_rendering') : t('studio.genome.btn_submit') }}
       </button>
     </aside>
@@ -179,6 +175,7 @@ onMounted(() => {
 .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field label { font-size: 11px; font-weight: 600; color: #475569; }
+.empty-mini { font-size: 11px; color: #64748b; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 6px; padding: 8px; line-height: 1.45; }
 .neo-select, .neo-input { width: 100%; border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px 8px; font-size: 12px; background: #fff; box-sizing: border-box; }
 .neo-file { font-size: 11px; color: #475569; }
 .chk { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #334155; cursor: pointer; }

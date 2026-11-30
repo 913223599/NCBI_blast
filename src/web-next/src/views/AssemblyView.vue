@@ -68,6 +68,24 @@ function onStartNew() {
   resultData.value = null;
 }
 
+type AssemblyTaskWithError = AssemblyTaskItem & { error_msg?: string | null };
+
+function isFailedOrAbortedStatus(status?: string): boolean {
+  return Boolean(status && ['failed', 'error', 'cancelled', 'aborted'].includes(status));
+}
+
+function getFailedStatusLabel(status?: string): string {
+  if (status === 'cancelled' || status === 'aborted') {
+    return '已中止';
+  }
+  return '组装失败';
+}
+
+function getTaskErrorMessage(task: AssemblyTaskItem): string {
+  const withErr = task as AssemblyTaskWithError;
+  return withErr.error_msg || error.value || task.last_step || '任务未能正常完成，请检查输入参数与日志后重试';
+}
+
 async function handleDeleteTask(taskId: string) {
   await deleteTask(taskId);
   if (!activeTaskId.value || !currentTask.value) {
@@ -161,7 +179,56 @@ async function handleDeleteTask(taskId: string) {
           />
         </section>
 
-        <!-- 2.4 组装完成结果看板 -->
+        <!-- 2.4 失败/中止专属诊断面板 -->
+        <section
+          v-else-if="currentTask && isFailedOrAbortedStatus(currentTask.status)"
+          :key="`failed-${currentTask.id}`"
+          class="section-pane"
+          data-testid="assembly-failed-panel"
+        >
+          <div class="failed-diagnostic-card">
+            <div class="failed-header">
+              <div class="failed-title-group">
+                <div class="failed-icon" :class="currentTask.status">
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                    <circle cx="12" cy="12" r="10" />
+                    <line x1="15" y1="9" x2="9" y2="15" />
+                    <line x1="9" y1="9" x2="15" y2="15" />
+                  </svg>
+                </div>
+                <div>
+                  <div class="failed-title-line">
+                    <h3 class="failed-task-name">{{ currentTask.name }}</h3>
+                    <span class="failed-status-badge" :class="currentTask.status">
+                      {{ getFailedStatusLabel(currentTask.status) }}
+                    </span>
+                  </div>
+                  <p class="failed-meta">
+                    任务 ID: {{ currentTask.id }} | 平台: {{ currentTask.tech || 'NGS' }} | 类型: {{ currentTask.sample_type || 'BACTERIA' }}
+                  </p>
+                </div>
+              </div>
+              <button type="button" class="retry-setup-btn" @click="onStartNew">
+                新建配置重试
+              </button>
+            </div>
+
+            <div class="failed-error-box">
+              <div class="failed-section-label">诊断错误信息</div>
+              <p class="failed-error-text">{{ getTaskErrorMessage(currentTask) }}</p>
+            </div>
+
+            <div class="failed-log-box">
+              <div class="failed-section-label">尾部执行日志</div>
+              <pre v-if="consoleLogs.length > 0" class="failed-log-pre">{{ consoleLogs.slice(-12).join('\n') }}</pre>
+              <div v-else class="failed-log-empty">
+                {{ currentTask.last_step ? `最后阶段: ${currentTask.last_step}` : '暂无尾部终端日志输出' }}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2.5 组装完成结果看板 -->
         <section v-else-if="currentTask" :key="`result-${currentTask.id}`" class="section-pane">
           <AssemblyResults
             :task="currentTask"
@@ -319,5 +386,145 @@ async function handleDeleteTask(taskId: string) {
 .slide-fade-leave-to {
   transform: translateY(-8px);
   opacity: 0;
+}
+
+.failed-diagnostic-card {
+  background: white;
+  border: 1px solid #fecaca;
+  border-radius: 12px;
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.failed-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.failed-title-group {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.failed-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  background: #fee2e2;
+  color: #dc2626;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.failed-icon.cancelled,
+.failed-icon.aborted {
+  background: #f1f5f9;
+  color: #64748b;
+}
+
+.failed-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.failed-task-name {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.failed-status-badge {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.failed-status-badge.cancelled,
+.failed-status-badge.aborted {
+  background: #e2e8f0;
+  color: #475569;
+}
+
+.failed-meta {
+  margin: 4px 0 0;
+  font-size: 0.75rem;
+  color: #64748b;
+}
+
+.retry-setup-btn {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 7px;
+  border: none;
+  background: #2563eb;
+  color: white;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.retry-setup-btn:hover {
+  background: #1d4ed8;
+}
+
+.failed-error-box {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+.failed-section-label {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: #475569;
+  margin-bottom: 6px;
+}
+
+.failed-error-text {
+  margin: 0;
+  font-size: 0.84rem;
+  color: #991b1b;
+  word-break: break-word;
+}
+
+.failed-log-box {
+  background: #0f172a;
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+.failed-log-box .failed-section-label {
+  color: #94a3b8;
+}
+
+.failed-log-pre {
+  margin: 0;
+  color: #e2e8f0;
+  font-family: 'Consolas', monospace;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  max-height: 200px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.failed-log-empty {
+  font-size: 0.78rem;
+  color: #94a3b8;
 }
 </style>

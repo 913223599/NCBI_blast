@@ -69,7 +69,7 @@ def _reorder_data(
                 wg[np.ix_(order, order)],
                 af[np.ix_(order, order)],
                 [lengths[i] for i in order],
-                None,
+                {"newick_root": root, "order": order},
             )
         except Exception as exc:
             logger.debug("VIRIDIC 矩阵聚类重排失败，保留原始顺序: %s", exc)
@@ -204,6 +204,109 @@ def _draw_viridic_dual(
     return fig
 
 
+def _plot_newick_on_axis(ax_tree: Any, root: Any, labels: List[str], color: str) -> None:
+    """按叶序递归计算 Newick 树节点坐标并在 ax_tree 绘制矩形演化分支。"""
+    n = len(labels)
+    if n < 2:
+        return
+    label_to_y: Dict[str, float] = {nm: float(i) for i, nm in enumerate(labels)}
+
+    def _has_pos_len(nd: Any, is_root: bool = False) -> bool:
+        if not is_root and float(getattr(nd, "length", 0.0) or 0.0) > 0.0:
+            return True
+        return any(_has_pos_len(ch, is_root=False) for ch in getattr(nd, "children", []))
+
+    use_branch_len = _has_pos_len(root, is_root=True)
+    node_depth: Dict[int, float] = {}
+
+    if use_branch_len:
+        def _assign_branch_depth(nd: Any, cur_depth: float) -> None:
+            node_depth[id(nd)] = cur_depth
+            for ch in getattr(nd, "children", []):
+                step = max(0.0, float(getattr(ch, "length", 0.0) or 0.0))
+                _assign_branch_depth(ch, cur_depth + step)
+
+        _assign_branch_depth(root, 0.0)
+    else:
+        node_height: Dict[int, int] = {}
+
+        def _calc_height(nd: Any) -> int:
+            children = getattr(nd, "children", [])
+            if not children:
+                node_height[id(nd)] = 0
+                return 0
+            h = 1 + max(_calc_height(ch) for ch in children)
+            node_height[id(nd)] = h
+            return h
+
+        root_h = max(1, _calc_height(root))
+
+        def _assign_topo_depth(nd: Any) -> None:
+            node_depth[id(nd)] = float(root_h - node_height[id(nd)])
+            for ch in getattr(nd, "children", []):
+                _assign_topo_depth(ch)
+
+        _assign_topo_depth(root)
+
+    leaf_depths: List[float] = []
+
+    def _collect_leaf_depths(nd: Any) -> None:
+        if nd.is_leaf:
+            if nd.name in label_to_y:
+                leaf_depths.append(node_depth.get(id(nd), 0.0))
+            return
+        for ch in getattr(nd, "children", []):
+            _collect_leaf_depths(ch)
+
+    _collect_leaf_depths(root)
+    max_depth = max(leaf_depths, default=1.0)
+    if max_depth <= 0.0:
+        max_depth = 1.0
+
+    def _draw_subtree(nd: Any) -> Optional[float]:
+        nx = node_depth.get(id(nd), 0.0)
+        if nd.is_leaf:
+            if nd.name not in label_to_y:
+                return None
+            ly = label_to_y[nd.name]
+            if nx < max_depth:
+                ax_tree.plot(
+                    [nx, max_depth],
+                    [ly, ly],
+                    color="#94a3b8",
+                    linewidth=0.75,
+                    linestyle=":",
+                )
+            return ly
+
+        child_pts: List[Tuple[float, float]] = []
+        for ch in getattr(nd, "children", []):
+            cy = _draw_subtree(ch)
+            if cy is not None:
+                cx = node_depth.get(id(ch), max_depth)
+                child_pts.append((cx, cy))
+
+        if not child_pts:
+            return None
+
+        ys = [pt[1] for pt in child_pts]
+        y_min = min(ys)
+        y_max = max(ys)
+        y_mid = 0.5 * (y_min + y_max)
+
+        if len(child_pts) >= 2 and y_max > y_min:
+            ax_tree.plot([nx, nx], [y_min, y_max], color=color, linewidth=1.1, solid_capstyle="butt")
+
+        for cx, cy in child_pts:
+            ax_tree.plot([nx, cx], [cy, cy], color=color, linewidth=1.1, solid_capstyle="butt")
+        return y_mid
+
+    _draw_subtree(root)
+    ax_tree.set_xlim(-max_depth * 0.05, max_depth * 1.02)
+    ax_tree.set_ylim(-0.5, n - 0.5)
+    ax_tree.invert_yaxis()
+
+
 def _draw_tree_triangle(
     labels: List[str],
     wg: np.ndarray,
@@ -224,23 +327,26 @@ def _draw_tree_triangle(
     ax_lbl = fig.add_subplot(gs[0, 1])
     ax_tri = fig.add_subplot(gs[0, 2])
 
-    # 左侧 UPGMA 树状图（基于 100 - wgANI）
+    # 左侧 UPGMA 树状图（基于 100 - wgANI）或真实 Newick 进化树
     ax_tree.set_ylim(-0.5, n - 0.5)
     ax_tree.axis("off")
     if cluster_info is not None and n >= 2:
-        dendrogram(
-            cluster_info["Z"],
-            orientation="left",
-            ax=ax_tree,
-            no_labels=True,
-            color_threshold=0.0,
-            above_threshold_color=pal.backbone_color,
-        )
-        # scipy dendrogram y 从 5 开始每叶步长 10，映射到 [-0.5, n-0.5]
-        ax_tree.set_ylim(0, n * 10)
-        ax_tree.invert_yaxis()
-        for coll in ax_tree.collections:
-            coll.set_linewidth(1.1)
+        if "newick_root" in cluster_info:
+            _plot_newick_on_axis(ax_tree, cluster_info["newick_root"], labels, pal.backbone_color)
+        elif "Z" in cluster_info:
+            dendrogram(
+                cluster_info["Z"],
+                orientation="left",
+                ax=ax_tree,
+                no_labels=True,
+                color_threshold=0.0,
+                above_threshold_color=pal.backbone_color,
+            )
+            # scipy dendrogram y 从 5 开始每叶步长 10，映射到 [-0.5, n-0.5]
+            ax_tree.set_ylim(0, n * 10)
+            ax_tree.invert_yaxis()
+            for coll in ax_tree.collections:
+                coll.set_linewidth(1.1)
 
     # 中间叶标签 + 虚线对齐引导
     ax_lbl.set_xlim(0, 1)

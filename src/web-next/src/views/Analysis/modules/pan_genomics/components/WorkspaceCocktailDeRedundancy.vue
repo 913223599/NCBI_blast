@@ -3,6 +3,7 @@
  * WorkspaceCocktailDeRedundancy.vue - 噬菌体鸡尾酒去冗余决策工作台
  * 核心推理引擎、KPI 与导出逻辑已抽离至 cocktail/useCocktailDeRedundancy.ts，样式已抽离至 cocktail/cocktailDeRedundancy.css
  */
+import { computed } from 'vue'
 import {
   useCocktailDeRedundancy,
   type CocktailDeRedundancyProps,
@@ -34,6 +35,18 @@ const {
   handleCompare,
   handleExportPlanCsv,
 } = useCocktailDeRedundancy(props, emit)
+
+const evidenceSummary = computed(() => {
+  const totalCount = decisionEvaluation.value.samples.length
+  const rejectCount = kpis.value.reject
+  const safeCount = Math.max(0, totalCount - rejectCount)
+  const safeRatio = totalCount > 0 ? Math.round((safeCount / totalCount) * 100) : 0
+  return {
+    totalCount,
+    safeCount,
+    safeRatio,
+  }
+})
 </script>
 
 <template>
@@ -58,7 +71,7 @@ const {
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.5">
             <polyline points="20 6 9 17 4 12" />
           </svg>
-          算法决策置信度: <b>高 (94%)</b>
+          参与评估: <b>{{ evidenceSummary.totalCount }} 株</b> | 安全合格率: <b>{{ evidenceSummary.safeRatio }}% ({{ evidenceSummary.safeCount }}/{{ evidenceSummary.totalCount }})</b>
         </span>
         <button type="button" class="btn-export-csv" @click="handleExportPlanCsv">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">

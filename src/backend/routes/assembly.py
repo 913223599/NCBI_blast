@@ -29,6 +29,8 @@ from ..services.assembly_metrics_service import (
     parse_assembly_fasta_metrics,
 )
 from ..utils.assembly_db import assembly_db
+from ..utils.assembly_report import AssemblyReportParser
+from ..utils.assembly_report_export import ReportExporter
 from ..utils.assembly_storage import AssemblyStorage
 from ..utils.persistent_queue import persistent_queue as assembly_queue
 from ..utils.response import BioResponse
@@ -211,12 +213,47 @@ async def download_single_contig(task_id: str, contig_name: str):
     )
 
 
-@router.post("/open-folder/{task_id}")
-async def open_task_folder(task_id: str):
-    """在系统资源管理器中高亮定位组装产物所在目录"""
+def _validate_clean_task_id(task_id: str) -> str:
     clean_id = (task_id or "").strip()
     if not clean_id or any(sep in clean_id for sep in ("/", "\\", "..")):
         raise HTTPException(status_code=400, detail=f"非法的任务 ID: {task_id}")
+    return clean_id
+
+
+@router.post("/report/{task_id:path}/export")
+@router.get("/report/{task_id:path}/export")
+async def export_assembly_report_html(task_id: str):
+    """生成并落盘自包含 HTML 诊断报告文件。"""
+    clean_id = _validate_clean_task_id(task_id)
+    task_dir = AssemblyStorage.get_task_dir(clean_id).resolve()
+    if not task_dir.exists():
+        raise HTTPException(status_code=404, detail="Task directory not found")
+
+    report_data = await asyncio.to_thread(AssemblyReportParser(task_dir).generate_report)
+    out_path = await asyncio.to_thread(ReportExporter(task_dir).export_html, report_data)
+    return BioResponse.ok({
+        "task_id": clean_id,
+        "report_path": str(out_path),
+        "filename": out_path.name,
+    })
+
+
+@router.get("/report/{task_id:path}")
+async def get_assembly_report(task_id: str):
+    """解析并返回基因组拼接结构化诊断报告（包含 CheckV 质量评估）。"""
+    clean_id = _validate_clean_task_id(task_id)
+    task_dir = AssemblyStorage.get_task_dir(clean_id).resolve()
+    if not task_dir.exists():
+        raise HTTPException(status_code=404, detail="Task directory not found")
+
+    report_data = await asyncio.to_thread(AssemblyReportParser(task_dir).generate_report)
+    return BioResponse.ok({"task_id": clean_id, "report": report_data})
+
+
+@router.post("/open-folder/{task_id}")
+async def open_task_folder(task_id: str):
+    """在系统资源管理器中高亮定位组装产物所在目录"""
+    clean_id = _validate_clean_task_id(task_id)
 
     task_dir = AssemblyStorage.get_task_dir(clean_id).resolve()
     run_dir = task_dir / "assembly_run"

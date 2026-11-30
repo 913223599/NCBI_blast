@@ -18,6 +18,32 @@ from ....core.bio_db_markers import PHAROKKA_DB_MARKERS, find_missing_markers
 logger = logging.getLogger("analysis.annotation.engines.pharokka")
 
 
+def _build_pharokka_cmd(
+    scratch_in: str,
+    scratch_out: str,
+    wsl_db: str,
+    wsl_threads: int,
+    prefix: str,
+    req: AnnotationRunRequest,
+) -> List[str]:
+    """构建 Pharokka WSL 命令行参数列表（支持遗传密码表与 dnaapler 重排）。"""
+    cmd = [
+        "pharokka.py",
+        "-i", scratch_in,
+        "-o", scratch_out,
+        "-d", wsl_db,
+        "-t", str(wsl_threads),
+        "-p", prefix,
+        "-f",
+    ]
+    genetic_code = int(getattr(req, "genetic_code", 11) or 11)
+    if genetic_code != 11:
+        cmd.extend(["-c", str(genetic_code)])
+    if getattr(req, "enable_dnaapler", False):
+        cmd.append("--dnaapler")
+    return cmd
+
+
 class PharokkaEngine(BaseAnnotationEngine):
     """Pharokka 噬菌体特征引擎"""
 
@@ -108,15 +134,14 @@ class PharokkaEngine(BaseAnnotationEngine):
             scratch_out,
         )
 
-        cmd = [
-            "pharokka.py",
-            "-i", scratch_in,
-            "-o", scratch_out,
-            "-d", wsl_db,
-            "-t", str(wsl_threads),
-            "-p", prefix,
-            "-f"
-        ]
+        cmd = _build_pharokka_cmd(
+            scratch_in=scratch_in,
+            scratch_out=scratch_out,
+            wsl_db=wsl_db,
+            wsl_threads=wsl_threads,
+            prefix=prefix,
+            req=req,
+        )
 
         if on_progress:
             on_progress(5, "正在初始化并调度 Pharokka 噬菌体专用引擎分析...", " ".join(cmd))

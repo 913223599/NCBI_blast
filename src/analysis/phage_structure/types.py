@@ -46,6 +46,7 @@ class StructureRunRequest(BaseModel):
     )
     enable_phagetailfinder: bool = Field(default=True, description="是否运行 PhageTailFinder 双状态 HMM 尾部基因簇预测")
     ptf_accurate_mode: bool = Field(default=False, description="PhageTailFinder 精确模式 (提高未命中 HMM 的保守惩罚)")
+    enable_checkv: bool = Field(default=False, description="是否启用 CheckV 辅助基因组完整度与宿主污染门控评估")
     metadata: Dict[str, Any] = Field(default_factory=dict, description="附加上下文元数据")
 
 
@@ -77,6 +78,7 @@ class StructureBatchRunRequest(BaseModel):
     enable_ai_classifier: bool = Field(default=True)
     enable_phagetailfinder: bool = Field(default=True)
     ptf_accurate_mode: bool = Field(default=False)
+    enable_checkv: bool = Field(default=False)
     split_phage_regions: bool = Field(
         default=False,
         description="针对前噬菌体联动源，当未指定 region_index 时是否按检出区段拆分为独立排队任务",
@@ -278,6 +280,10 @@ class CompletenessAssessment(BaseModel):
     has_truncated_long_tail_remnant: bool = False
     allow_negative_podo_inference: bool = True
     sparse_annotation_rescued_orfs: int = 0
+    checkv_quality: Optional[str] = None
+    checkv_completeness: Optional[float] = None
+    checkv_contamination: Optional[float] = None
+    checkv_source: str = "heuristic"
     reasons: List[str] = Field(default_factory=list)
 
 

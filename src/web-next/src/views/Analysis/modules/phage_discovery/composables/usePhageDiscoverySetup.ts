@@ -69,6 +69,7 @@ export function usePhageDiscoverySetup(
     workers: 0,
     apply_protein_gate: false,
     blast_db: '',
+    enable_checkv: false,
     seed_threshold: 0.95,
     extend_threshold: 0.30,
     sub_threshold: 0.45,

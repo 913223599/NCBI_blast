@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import type { AnnotationTaskItem } from '../types'
 import { useAnnotationResults } from '../composables/useAnnotationResults'
 
@@ -41,6 +42,45 @@ const {
   handleOpenInViewer,
   formatNumber,
 } = useAnnotationResults(props, emit)
+
+const geneticCodeUsed = computed(() => props.task.summary?.genetic_code_used)
+const geneticCodeAutoSelected = computed(() => Boolean(props.task.summary?.genetic_code_auto_selected))
+const lifestyleValue = computed(() => props.task.summary?.lifestyle || null)
+const isSafeForTherapy = computed(() => props.task.summary?.is_safe_for_therapy)
+const lifestyleBadgeLabel = computed(() => {
+  const parts: string[] = []
+  if (lifestyleValue.value) {
+    parts.push(`生活史: ${lifestyleValue.value}`)
+  }
+  if (isSafeForTherapy.value === true) {
+    parts.push('治疗安全')
+  } else if (isSafeForTherapy.value === false) {
+    parts.push('存在治疗风险')
+  }
+  return parts.join(' | ')
+})
+
+const checkvQuality = computed(() => props.task.summary?.checkv_quality || props.task.checkv_quality || null)
+const checkvCompleteness = computed(() => props.task.summary?.checkv_completeness)
+const checkvContamination = computed(() => props.task.summary?.checkv_contamination)
+
+const antiDefenseList = computed(() => props.task.safety_audit?.anti_defense_systems || [])
+const hostDefenseList = computed(() => props.task.safety_audit?.host_defense_hits || [])
+const borderlineList = computed(() => props.task.safety_audit?.borderline_hits || [])
+
+const showSafetySection = computed(() =>
+  Boolean(
+    hasSafetyAudit.value ||
+      antiDefenseList.value.length > 0 ||
+      hostDefenseList.value.length > 0 ||
+      borderlineList.value.length > 0
+  )
+)
+
+function formatCoverage(val?: number | null): string {
+  if (val === undefined || val === null || Number.isNaN(Number(val))) return '-'
+  return `${Number(val)}%`
+}
 </script>
 
 <template>
@@ -53,6 +93,29 @@ const {
         </svg>
         <span class="task-title-text">{{ task.task_name }}</span>
         <span class="wb-chip info">{{ task.sample_type }}</span>
+        <span
+          v-if="geneticCodeUsed !== undefined && geneticCodeUsed !== null"
+          class="wb-chip"
+          :class="geneticCodeAutoSelected ? 'info' : ''"
+          data-testid="genetic-code-badge"
+        >
+          密码表 Table {{ geneticCodeUsed }}<template v-if="geneticCodeAutoSelected"> (自动切换)</template>
+        </span>
+        <span
+          v-if="lifestyleBadgeLabel"
+          class="wb-chip"
+          :class="isSafeForTherapy === true ? 'therapy-safe' : (isSafeForTherapy === false ? 'warn' : 'info')"
+          data-testid="lifestyle-therapy-badge"
+        >
+          {{ lifestyleBadgeLabel }}
+        </span>
+        <span
+          v-if="checkvQuality"
+          class="wb-chip info"
+          data-testid="checkv-quality-badge"
+        >
+          CheckV: {{ checkvQuality }}<template v-if="checkvCompleteness !== undefined && checkvCompleteness !== null"> ({{ formatCoverage(checkvCompleteness) }} 完整度)</template><template v-if="checkvContamination !== undefined && checkvContamination !== null"> | 污染 {{ formatCoverage(checkvContamination) }}</template>
+        </span>
         <span class="wb-chip warn" v-if="isDegraded">已降级运行</span>
       </div>
 
@@ -66,7 +129,13 @@ const {
           在序列交互可视化中查看
         </button>
 
-        <button type="button" class="structure-btn" @click="emit('open-structure')" title="基于当前注释预测噬菌体尾部形态与卷尺蛋白 (TMP) 分子标尺">
+        <button
+          v-if="task.sample_type !== 'BACTERIA'"
+          type="button"
+          class="structure-btn"
+          @click="emit('open-structure')"
+          title="基于当前注释预测噬菌体尾部形态与卷尺蛋白 (TMP) 分子标尺"
+        >
           尾部形态与结构预测
         </button>
 
@@ -154,7 +223,7 @@ const {
       </div>
     </div>
 
-    <div class="wb-card safety-audit-card" v-if="hasSafetyAudit && task.safety_audit">
+    <div class="wb-card safety-audit-card" v-if="showSafetySection && task.safety_audit">
       <div class="safety-header">
         <div class="safety-title">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" :stroke="task.safety_audit.safety_passed ? '#10b981' : '#f59e0b'" stroke-width="2">
@@ -169,6 +238,11 @@ const {
           <span class="wb-chip" :class="amrList.length ? 'warn' : ''">CARD 耐药基因: {{ amrList.length }}</span>
           <span class="wb-chip" :class="vfList.length ? 'warn' : ''">VFDB 毒力因子: {{ vfList.length }}</span>
           <span class="wb-chip info" v-if="task.safety_audit.anti_crispr_status">Anti-CRISPR: {{ task.safety_audit.anti_crispr_status }}</span>
+          <span class="wb-chip" :class="antiDefenseList.length ? 'info' : ''" v-if="antiDefenseList.length > 0 || task.safety_audit.defense_scan_status">
+            抗防御系统: {{ antiDefenseList.length }}
+          </span>
+          <span class="wb-chip" v-if="hostDefenseList.length > 0">宿主防御系统: {{ hostDefenseList.length }}</span>
+          <span class="wb-chip warn" v-if="borderlineList.length > 0">边界命中: {{ borderlineList.length }}</span>
           <button v-if="totalSafetyHits > 0" type="button" class="wb-btn-outline" @click="showSafetyDetails = !showSafetyDetails">
             {{ showSafetyDetails ? '收起详情' : `查看详情 (${totalSafetyHits})` }}
           </button>
@@ -183,7 +257,9 @@ const {
               <div class="box-item" v-for="(item, idx) in amrList" :key="idx">
                 <span class="tag-cds">{{ item.cds_id }}</span>
                 <span class="tag-desc">{{ item.description }}</span>
-                <span class="tag-meta">相似度: {{ item.identity }}% | E={{ item.evalue }}</span>
+                <span class="tag-meta">
+                  相似度: {{ item.identity }}% | E={{ item.evalue }}<template v-if="item.query_coverage !== undefined"> | Q覆盖 {{ formatCoverage(item.query_coverage) }}</template><template v-if="item.subject_coverage !== undefined"> | S覆盖 {{ formatCoverage(item.subject_coverage) }}</template>
+                </span>
               </div>
             </div>
           </div>
@@ -194,7 +270,9 @@ const {
               <div class="box-item" v-for="(item, idx) in vfList" :key="idx">
                 <span class="tag-cds">{{ item.cds_id }}</span>
                 <span class="tag-desc">{{ item.description }}</span>
-                <span class="tag-meta">相似度: {{ item.identity }}% | E={{ item.evalue }}</span>
+                <span class="tag-meta">
+                  相似度: {{ item.identity }}% | E={{ item.evalue }}<template v-if="item.query_coverage !== undefined"> | Q覆盖 {{ formatCoverage(item.query_coverage) }}</template><template v-if="item.subject_coverage !== undefined"> | S覆盖 {{ formatCoverage(item.subject_coverage) }}</template>
+                </span>
               </div>
             </div>
           </div>
@@ -205,12 +283,69 @@ const {
               <div class="box-item" v-for="(item, idx) in acrList.slice(0, 20)" :key="idx">
                 <span class="tag-cds">{{ item.cds_id }}</span>
                 <span class="tag-desc">{{ item.source || item.description || 'Acr Protein' }}</span>
-                <span class="tag-meta">相似度: {{ item.identity }}%</span>
+                <span class="tag-meta">
+                  相似度: {{ item.identity }}%<template v-if="item.query_coverage !== undefined"> | Q覆盖 {{ formatCoverage(item.query_coverage) }}</template><template v-if="item.subject_coverage !== undefined"> | S覆盖 {{ formatCoverage(item.subject_coverage) }}</template>
+                </span>
               </div>
             </div>
           </div>
         </div>
       </transition>
+
+      <div
+        v-if="antiDefenseList.length > 0 || hostDefenseList.length > 0"
+        class="safety-details-grid"
+        data-testid="anti-defense-section"
+      >
+        <div class="wb-surface-muted" v-if="antiDefenseList.length > 0">
+          <div class="box-title acr">噬菌体抗防御系统 (DefenseFinder / dbAPIS)</div>
+          <div class="box-list">
+            <div class="box-item" v-for="(item, idx) in antiDefenseList" :key="`ad-${idx}`">
+              <span class="tag-cds">{{ item.cds_id }}</span>
+              <span class="tag-desc">{{ item.hmm_name }}<template v-if="item.library"> ({{ item.library }})</template></span>
+              <span class="tag-meta">
+                <template v-if="item.bitscore !== undefined">Score {{ item.bitscore }}</template>
+                <template v-if="item.evalue"> | E={{ item.evalue }}</template>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div class="wb-surface-muted" v-if="hostDefenseList.length > 0">
+          <div class="box-title">原核宿主防御系统 (DefenseFinder)</div>
+          <div class="box-list">
+            <div class="box-item" v-for="(item, idx) in hostDefenseList" :key="`hd-${idx}`">
+              <span class="tag-cds">{{ item.cds_id }}</span>
+              <span class="tag-desc">{{ item.hmm_name }}<template v-if="item.library"> ({{ item.library }})</template></span>
+              <span class="tag-meta">
+                <template v-if="item.bitscore !== undefined">Score {{ item.bitscore }}</template>
+                <template v-if="item.evalue"> | E={{ item.evalue }}</template>
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div
+        v-if="borderlineList.length > 0"
+        class="borderline-hits-panel"
+        data-testid="borderline-hits-section"
+      >
+        <div class="box-title vf">边界命中提示 (需人工复核)</div>
+        <div class="borderline-hint-note">以下命中处于覆盖度或相似度边界阈值区间，建议结合基因上下文与结构域进一步确认：</div>
+        <div class="box-list">
+          <div class="box-item" v-for="(item, idx) in borderlineList" :key="`bl-${idx}`">
+            <span class="tag-cds">{{ item.cds_id }}</span>
+            <span class="tag-desc">{{ item.description || item.target_id }}</span>
+            <span class="tag-meta">
+              相似度: {{ item.identity }}%
+              <template v-if="item.query_coverage !== undefined"> | Q覆盖 {{ formatCoverage(item.query_coverage) }}</template>
+              <template v-if="item.subject_coverage !== undefined"> | S覆盖 {{ formatCoverage(item.subject_coverage) }}</template>
+              | E={{ item.evalue }}
+            </span>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div class="wb-card">
@@ -467,4 +602,7 @@ const {
 .tag-cds { font-weight: 700; color: #0f172a; background: #f1f5f9; padding: 2px 5px; border-radius: 3px; flex-shrink: 0; }
 .tag-desc { flex: 1; color: #334155; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tag-meta { font-size: 10px; color: #64748b; flex-shrink: 0; }
+.wb-chip.therapy-safe { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+.borderline-hits-panel { margin-top: 10px; padding: 10px 12px; background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; }
+.borderline-hint-note { font-size: 11px; color: #92400e; margin-bottom: 8px; }
 </style>

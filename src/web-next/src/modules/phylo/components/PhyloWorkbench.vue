@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
+import { createLogger } from '../../../utils/logger'
 import { usePhyloStore } from '../stores/usePhyloStore'
 import type { WorkbenchMode } from '../types/phylo'
 import DataIntakePanel from './DataIntakePanel.vue'
@@ -16,11 +17,13 @@ import VisualStylePanel from './VisualStylePanel.vue'
 
 type TabType = 'intake' | 'ani' | 'refs' | 'config' | 'qc' | 'visual' | 'history'
 
+const logger = createLogger('PhyloWorkbench')
 const { t } = useI18n()
 const appStore = useAppStore()
 const store = usePhyloStore()
 const activeTab = ref<TabType>('intake')
 const sidebarOpen = ref(true)
+let deactivatedSnapshot: { tab: TabType; sidebarOpen: boolean } | null = null
 
 function selectTab(tab: TabType) {
   if (activeTab.value === tab && sidebarOpen.value) {
@@ -64,6 +67,24 @@ watch(
 onMounted(async () => {
   appStore.setPageTitle(t('phylo.wb.page_title'))
   await store.init()
+})
+
+onActivated(() => {
+  appStore.setPageTitle(t('phylo.wb.page_title'))
+  if (deactivatedSnapshot) {
+    activeTab.value = deactivatedSnapshot.tab
+    sidebarOpen.value = deactivatedSnapshot.sidebarOpen
+    deactivatedSnapshot = null
+  }
+})
+
+onDeactivated(() => {
+  // KeepAlive 切出时仅保存工作台视图快照，不销毁进化树与事件订阅状态
+  deactivatedSnapshot = {
+    tab: activeTab.value,
+    sidebarOpen: sidebarOpen.value,
+  }
+  logger.debug('PhyloWorkbench deactivated, state preserved', deactivatedSnapshot)
 })
 
 onUnmounted(() => {

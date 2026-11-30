@@ -65,11 +65,32 @@ export interface ContigDetailItem {
   sequence?: string;
 }
 
+export interface AssemblyCheckVSummary {
+  contig_id?: string;
+  contig_length?: number;
+  provirus?: string;
+  gene_count?: number;
+  viral_genes?: number;
+  host_genes?: number;
+  checkv_quality?: string;
+  quality?: string;
+  miuvig_quality?: string;
+  completeness?: number | null;
+  completeness_method?: string;
+  contamination?: number;
+  kmer_freq?: number | null;
+  warnings?: string;
+  status?: string;
+  available?: boolean;
+  reason?: string;
+}
+
 export interface AssemblyResultData {
   task_id: string;
   name: string;
   status: string;
   stats: AssemblyStats;
+  checkv?: AssemblyCheckVSummary | null;
   contigs?: ContigDetailItem[];
   fasta_exists: boolean;
   fasta_path?: string | null;

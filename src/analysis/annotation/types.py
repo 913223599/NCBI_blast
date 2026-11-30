@@ -46,6 +46,10 @@ class AnnotationRunRequest(BaseModel):
     enable_homology: bool = Field(default=True, description="是否启用权威同源打捞")
     enable_phold: bool = Field(default=True, description="是否启用 3D 空间结构感知增强")
     enable_safety_audit: bool = Field(default=True, description="是否启用生物安全性审计")
+    enable_checkv: bool = Field(default=True, description="是否对噬菌体/病毒样本启用 CheckV 质量与污染评估")
+    enable_defense_scan: bool = Field(default=True, description="是否启用本地 DefenseFinder/dbAPIS 抗防御与宿主免疫扫描")
+    auto_select_genetic_code: bool = Field(default=False, description="是否自动评估 11/4/15 遗传密码子表")
+    enable_dnaapler: bool = Field(default=False, description="Pharokka 模式下是否启用 dnaapler 重排环状起点")
 
 
 class FeatureItem(BaseModel):
@@ -98,6 +102,15 @@ class AnnotationSummary(BaseModel):
     engine_contributions: Dict[str, int] = Field(default_factory=dict)
     category_distribution: Dict[str, int] = Field(default_factory=dict)
     actual_primary_engine: Optional[str] = None
+    genetic_code_used: int = 11
+    genetic_code_auto_selected: bool = False
+    lifestyle: Optional[str] = None
+    lifestyle_confidence: Optional[float] = None
+    is_safe_for_therapy: Optional[bool] = None
+    safety_status: Optional[str] = None
+    checkv_quality: Optional[str] = None
+    checkv_completeness: Optional[float] = None
+    checkv_contamination: Optional[float] = None
     degraded: bool = False
     degradation_reasons: List[str] = Field(default_factory=list)
     pipeline_diagnostics: List[Dict[str, Any]] = Field(default_factory=list)
@@ -110,6 +123,10 @@ class SafetyHitItem(BaseModel):
     identity: float
     evalue: str
     bitscore: float
+    align_len: Optional[int] = None
+    query_coverage: Optional[float] = None
+    subject_coverage: Optional[float] = None
+    confidence_tier: Optional[str] = None
     description: Optional[str] = None
     source: Optional[str] = None
 
@@ -122,6 +139,11 @@ class SafetyAuditResult(BaseModel):
     amr_genes: List[SafetyHitItem] = Field(default_factory=list)
     virulent_factors: List[SafetyHitItem] = Field(default_factory=list)
     anti_crispr_genes: List[SafetyHitItem] = Field(default_factory=list)
+    anti_defense_systems: List[Dict[str, Any]] = Field(default_factory=list)
+    host_defense_hits: List[Dict[str, Any]] = Field(default_factory=list)
+    borderline_hits: List[SafetyHitItem] = Field(default_factory=list)
+    lifestyle_assessment: Optional[Dict[str, Any]] = None
+    defense_scan_status: Optional[str] = None
 
 
 class AnnotationTaskRecord(BaseModel):

@@ -135,6 +135,28 @@ async function downloadContig(c: ContigDetailItem) {
     : `>${c.name} length=${c.length} gc=${c.gc_percent}%\n`;
   await downloadFileFromText(fastaText, filename);
 }
+
+const checkvInfo = computed(() => {
+  const cv = props.result?.checkv;
+  if (!cv) return null;
+  const quality = cv.quality || cv.checkv_quality;
+  if (!quality && cv.completeness == null) return null;
+  return {
+    quality: quality || 'Not-determined',
+    completeness: cv.completeness,
+    contamination: cv.contamination ?? 0,
+    viral_genes: cv.viral_genes ?? 0,
+    host_genes: cv.host_genes ?? 0,
+    miuvig_quality: cv.miuvig_quality || '--',
+  };
+});
+
+async function exportHtmlReport() {
+  const taskId = props.task?.id || props.result?.task_id;
+  if (!taskId) return;
+  const filename = `${props.task.name || taskId}_assembly_report.html`;
+  await downloadFileFromUrl(`/api/assembly/report/${encodeURIComponent(taskId)}/export?format=html`, filename);
+}
 </script>
 
 <template>
@@ -169,6 +191,14 @@ async function downloadContig(c: ContigDetailItem) {
       </div>
 
       <div class="header-right">
+        <button
+          type="button"
+          class="btn-secondary"
+          data-testid="assembly-export-report-btn"
+          @click="exportHtmlReport"
+        >
+          <span>导出 HTML 报告</span>
+        </button>
         <button type="button" class="btn-secondary" @click="emit('openFolder')" :title="t('assembly.results.open_folder_title')">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
@@ -237,6 +267,15 @@ async function downloadContig(c: ContigDetailItem) {
         </div>
         <span class="c-hint">G+C 碱基占比</span>
       </div>
+    </div>
+
+    <div v-if="checkvInfo" class="checkv-summary-banner" data-testid="assembly-checkv-banner">
+      <span class="checkv-banner-title">CheckV 噬菌体基因组质控:</span>
+      <span class="checkv-pill">{{ checkvInfo.quality }}</span>
+      <span v-if="checkvInfo.completeness != null" class="checkv-meta">完整度 {{ checkvInfo.completeness }}%</span>
+      <span class="checkv-meta">污染度 {{ checkvInfo.contamination }}%</span>
+      <span class="checkv-meta">病毒/宿主基因 {{ checkvInfo.viral_genes }} / {{ checkvInfo.host_genes }}</span>
+      <span class="checkv-meta">MIUViG {{ checkvInfo.miuvig_quality }}</span>
     </div>
 
     <!-- 紧凑型 Contig 片段明细表格 -->
@@ -828,5 +867,35 @@ async function downloadContig(c: ContigDetailItem) {
   background: #f1f5f9;
   color: #2563eb;
   border-color: #93c5fd;
+}
+
+.checkv-summary-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  background: #ecfeff;
+  border: 1px solid #a5f3fc;
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 0.74rem;
+  color: #0e7490;
+}
+
+.checkv-banner-title {
+  font-weight: 700;
+}
+
+.checkv-pill {
+  background: #0891b2;
+  color: #ffffff;
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-weight: 700;
+  font-size: 0.7rem;
+}
+
+.checkv-meta {
+  font-weight: 600;
 }
 </style>

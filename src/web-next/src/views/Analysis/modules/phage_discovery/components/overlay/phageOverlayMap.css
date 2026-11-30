@@ -218,6 +218,13 @@
   background: #f1f5f9;
 }
 
+.zoom-hint {
+  font-size: 11px;
+  color: #64748b;
+  padding: 0 4px;
+  white-space: nowrap;
+}
+
 .viewer-launch-btn {
   border: none;
   background: #2563eb;
@@ -439,6 +446,9 @@
   border: 1px solid #e2e8f0;
   border-radius: 8px;
   padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .feature-inspector {
@@ -480,8 +490,14 @@
   font-size: 11px;
 }
 
-.fi-focus-btn {
+.fi-actions {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.fi-focus-btn {
   border: 1px solid #93c5fd;
   background: white;
   color: #2563eb;
@@ -492,11 +508,32 @@
   cursor: pointer;
 }
 
+.fi-close-btn {
+  border: 1px solid #cbd5e1;
+  background: white;
+  color: #475569;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.fi-close-btn:hover {
+  background: #f1f5f9;
+  color: #0f172a;
+}
+
 .region-pills-bar {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.region-pills-bar.with-divider {
+  padding-top: 8px;
+  border-top: 1px dashed #cbd5e1;
 }
 
 .pills-title {
@@ -550,4 +587,12 @@
 
 .pill-action-btn.anno {
   background: #0f766e;
+}
+
+.pill-action-btn.structure {
+  background: #4f46e5;
+}
+
+.pill-action-btn.structure:hover {
+  background: #4338ca;
 }

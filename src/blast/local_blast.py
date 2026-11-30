@@ -218,46 +218,6 @@ class LocalBlastExecutor:
 
             print("=" * 80)
 
-# LocalBatchProcessor 类保持原逻辑，只需确保调用新的 execute_local_blast 即可
-class LocalBatchProcessor:
-    def __init__(self, database_path="nt"):
-        self.database_path = database_path
-        self.blast_executor = LocalBlastExecutor(database_path=database_path)
-
-    def process_single_sequence(self, sequence_file):
-        try:
-            file_path = Path(sequence_file)
-            file_name = file_path.stem
-
-            # 确保结果目录存在
-            # 获取项目根目录 (src/blast/local_blast.py -> src/blast -> src -> root)
-            project_root = Path(__file__).resolve().parent.parent.parent
-            results_dir = project_root / "results"
-            results_dir.mkdir(exist_ok=True)
-            result_file = results_dir / f"{file_name}_local_blast_result.xml"
-
-            self.blast_executor.execute_local_blast(str(file_path), str(result_file))
-            blast_record = self.blast_executor.parse_result(str(result_file))
-
-            print(f"\n文件 {file_name} 的搜索结果:")
-            self.blast_executor.display_result_summary(blast_record, top_hits=3)
-
-            return {
-                "file": str(sequence_file),
-                "status": "success",
-                "result_file": str(result_file)
-            }
-        except Exception as e:
-            print(f"处理文件 {sequence_file} 时出错: {e}")
-            return {
-                "file": str(sequence_file),
-                "status": "error",
-                "error": str(e)
-            }
-
-    def process_sequences(self, sequence_files):
-        print(f"开始本地批量处理 {len(sequence_files)} 个序列文件...")
-        return [self.process_single_sequence(f) for f in sequence_files]
 
 def main():
     executor = LocalBlastExecutor()

@@ -73,6 +73,7 @@ export function useStructureSetup(props: StructureSetupProps, emit: StructureSet
     selected_contigs: [],
     threads: 0,
     genetic_code: 11,
+    auto_select_genetic_code: true,
     evalue_cutoff: 1e-4,
     score_cutoff: 28.0,
     force_hmm_rescan: false,
@@ -81,6 +82,7 @@ export function useStructureSetup(props: StructureSetupProps, emit: StructureSet
     enable_phagetailfinder: true,
     ptf_accurate_mode: false,
     enable_ai_classifier: true,
+    enable_checkv: false,
   })
 
   function triggerLinkedInspect(): void {
@@ -467,6 +469,7 @@ export function useStructureSetup(props: StructureSetupProps, emit: StructureSet
     return {
       threads: form.threads > 0 ? form.threads : undefined,
       genetic_code: form.genetic_code,
+      auto_select_genetic_code: form.auto_select_genetic_code,
       evalue_cutoff: form.evalue_cutoff,
       score_cutoff: form.score_cutoff,
       force_hmm_rescan: form.force_hmm_rescan,
@@ -475,6 +478,7 @@ export function useStructureSetup(props: StructureSetupProps, emit: StructureSet
       enable_phagetailfinder: form.enable_phagetailfinder,
       ptf_accurate_mode: form.ptf_accurate_mode,
       enable_ai_classifier: form.enable_ai_classifier,
+      enable_checkv: Boolean(form.enable_checkv),
     }
   }
 

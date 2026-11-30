@@ -9,9 +9,12 @@ import subprocess
 from pathlib import Path
 from typing import Dict, Any, Optional
 
+from ...core.bio_services import defense_scanner as _defense_scanner_mod
+from ...core.bio_services.defense_scanner import scan_defense_and_antidefense
 from ...workbench.models.tool_config import ToolConfig
 
 logger = logging.getLogger("analysis.annotation.deep_audit")
+_ORIG_SCAN_DEFENSE = scan_defense_and_antidefense
 
 
 class DeepSafetyAuditor:
@@ -68,7 +71,7 @@ class DeepSafetyAuditor:
                 "-query", str(query_faa.resolve()),
                 "-db", db_name,
                 "-out", str(out_file.resolve()),
-                "-outfmt", "6 qseqid sseqid pident length evalue bitscore stitle",
+                "-outfmt", "6 qseqid sseqid pident length evalue bitscore stitle qlen slen qcovhsp",
                 "-evalue", evalue,
                 "-max_target_seqs", str(max_targets),
                 "-num_threads", str(threads),
@@ -149,8 +152,11 @@ class DeepSafetyAuditor:
         threads: int,
         target_hits: Dict[str, dict],
         min_identity: float = 40.0,
+        borderline_hits: Optional[Dict[str, dict]] = None,
+        min_qcov: float = 60.0,
+        min_scov: float = 50.0,
     ) -> None:
-        """扫描本地独立安全库 (CARD / VFDB) 并更新命中池。"""
+        """扫描本地独立安全库 (CARD / VFDB) 并基于覆盖度门控更新命中池。"""
         if not (db_dir.exists() and any(db_dir.glob(f"{db_prefix}.p*"))):
             return
         if not self._run_local_blastp(
@@ -167,15 +173,42 @@ class DeepSafetyAuditor:
                     ident_val = float(identity)
                     if ident_val < min_identity:
                         continue
-                    target_hits[cds_id] = {
+                    align_val = int(align_len)
+                    score_val = float(bitscore)
+                    hit_item: Dict[str, Any] = {
                         "cds_id": cds_id,
                         "target_id": target_id,
                         "identity": ident_val,
-                        "align_len": int(align_len),
+                        "align_len": align_val,
                         "evalue": evalue,
-                        "bitscore": float(bitscore),
+                        "bitscore": score_val,
                         "description": stitle,
                     }
+                    if len(cols) >= 10:
+                        qlen_val = max(1, int(float(cols[7])))
+                        slen_val = max(1, int(float(cols[8])))
+                        qcov_calc = round(min(100.0, (align_val / qlen_val) * 100.0), 2)
+                        try:
+                            qcov_val = round(float(cols[9]), 2)
+                        except ValueError:
+                            qcov_val = qcov_calc
+                        scov_val = round(min(100.0, (align_val / slen_val) * 100.0), 2)
+                        hit_item["query_coverage"] = qcov_val
+                        hit_item["subject_coverage"] = scov_val
+                        if qcov_val >= min_qcov and scov_val >= min_scov:
+                            hit_item["confidence_tier"] = "high_confidence"
+                            if cds_id not in target_hits or score_val > target_hits[cds_id]["bitscore"]:
+                                target_hits[cds_id] = hit_item
+                        elif borderline_hits is not None:
+                            hit_item["confidence_tier"] = "borderline"
+                            hit_item["source"] = db_prefix
+                            bkey = f"{db_prefix}:{cds_id}"
+                            if bkey not in borderline_hits or score_val > borderline_hits[bkey]["bitscore"]:
+                                borderline_hits[bkey] = hit_item
+                    else:
+                        hit_item["confidence_tier"] = "unverified_coverage"
+                        if cds_id not in target_hits or score_val > target_hits[cds_id]["bitscore"]:
+                            target_hits[cds_id] = hit_item
                 except ValueError as exc:
                     logger.debug("直接安全库 (%s) 跳过异常行 (%s): %s", db_prefix, line.strip()[:60], exc)
 
@@ -185,11 +218,13 @@ class DeepSafetyAuditor:
         amr_hits: Dict[str, dict],
         vf_hits: Dict[str, dict],
         acr_hits: Dict[str, dict],
+        borderline_hits: Optional[Dict[str, dict]] = None,
     ) -> Dict[str, Any]:
-        """汇总三类命中记录并生成合规状态评级与风险警告。"""
+        """汇总安全命中与边界候选记录并生成合规状态评级与风险警告。"""
         audit_result["amr_genes"] = list(amr_hits.values())
         audit_result["virulent_factors"] = list(vf_hits.values())
         audit_result["anti_crispr_genes"] = list(acr_hits.values())
+        audit_result["borderline_hits"] = list(borderline_hits.values()) if borderline_hits else []
 
         verified_acrs = [
             a for a in audit_result["anti_crispr_genes"]
@@ -212,24 +247,67 @@ class DeepSafetyAuditor:
             audit_result["risk_warnings"].append(f"检测到 {len(audit_result['virulent_factors'])} 个潜在细菌毒力因子 (VFDB)")
 
         logger.info(
-            "Safety Audit Complete: AMR=%s, VF=%s, Acr=%s, SafetyPassed=%s",
+            "Safety Audit Complete: AMR=%s, VF=%s, Acr=%s, Borderline=%s, AntiDef=%s, SafetyPassed=%s",
             len(audit_result["amr_genes"]),
             len(audit_result["virulent_factors"]),
             len(audit_result["anti_crispr_genes"]),
+            len(audit_result["borderline_hits"]),
+            len(audit_result.get("anti_defense_systems", [])),
             audit_result["safety_passed"],
         )
         return audit_result
 
-    def run_safety_audit(self, query_faa: Path, work_dir: Path, threads: int = 8) -> Dict[str, Any]:
+    def _run_defense_scan_safe(
+        self,
+        query_faa: Path,
+        work_dir: Path,
+        threads: int,
+        audit_result: Dict[str, Any],
+    ) -> None:
+        """执行 DefenseFinder/dbAPIS HMM 扫描并安全填充结果字段。"""
+        scan_fn = (
+            _defense_scanner_mod.scan_defense_and_antidefense
+            if scan_defense_and_antidefense is _ORIG_SCAN_DEFENSE
+            else scan_defense_and_antidefense
+        )
+        try:
+            def_res = scan_fn(query_faa, work_dir, threads=threads)
+        except Exception as exc:
+            logger.warning("DefenseFinder 抗防御系统扫描异常: %s", exc)
+            audit_result["defense_scan_status"] = "failed"
+            self.diagnostics["defense_scan"] = {"status": "failed", "error": str(exc)}
+            return
+
+        status_val = str(def_res.get("status") or "unavailable")
+        audit_result["anti_defense_systems"] = list(def_res.get("anti_defense_systems") or [])
+        audit_result["host_defense_hits"] = list(def_res.get("host_defense_hits") or [])
+        audit_result["defense_scan_status"] = status_val
+        self.diagnostics["defense_scan"] = {
+            "status": status_val,
+            "reason": def_res.get("reason", ""),
+            "libraries": def_res.get("libraries", {}),
+        }
+
+    def run_safety_audit(
+        self,
+        query_faa: Path,
+        work_dir: Path,
+        threads: int = 8,
+        enable_defense_scan: bool = True,
+    ) -> Dict[str, Any]:
         """
         对预测蛋白质执行深度安全性扫描
-        返回包含 AMR、VF、Acr 的详细检测结果与安全合规评级
+        返回包含 AMR、VF、Acr、抗防御系统及边界命中的详细检测结果与安全合规评级
         """
         audit_result: Dict[str, Any] = {
             "amr_genes": [],
             "virulent_factors": [],
             "anti_crispr_genes": [],
             "anti_crispr_status": "Not Detected",
+            "anti_defense_systems": [],
+            "host_defense_hits": [],
+            "borderline_hits": [],
+            "defense_scan_status": "skipped" if not enable_defense_scan else "unavailable",
             "safety_passed": True,
             "risk_warnings": [],
         }
@@ -248,29 +326,42 @@ class DeepSafetyAuditor:
             len(acr_index),
         )
 
+        amr_hits: Dict[str, dict] = {}
+        vf_hits: Dict[str, dict] = {}
+        acr_hits: Dict[str, dict] = {}
+        borderline_hits: Dict[str, dict] = {}
+
         blastp_bin = ToolConfig.resolve_bio_tool("blastp")
         if blastp_bin is None:
             logger.error("未找到 blastp，可执行生物安全性审计被跳过；请安装 NCBI BLAST+ 或配置 blast_bin_path")
             self.diagnostics["blastp"] = "missing"
-            return audit_result
+        else:
+            blastp_cmd = str(blastp_bin)
+            self._scan_phagescope_safety(
+                blastp_cmd, query_faa, work_dir, threads,
+                amr_index, vf_index, acr_index,
+                amr_hits, vf_hits, acr_hits,
+            )
+            self._scan_direct_blastp_db(
+                blastp_cmd, query_faa, ToolConfig.get_db_dir("card"),
+                "card_protein", work_dir / "safety_card_direct_hits.tsv", threads, amr_hits,
+                borderline_hits=borderline_hits,
+            )
+            self._scan_direct_blastp_db(
+                blastp_cmd, query_faa, ToolConfig.get_db_dir("vfdb"),
+                "vfdb", work_dir / "safety_vfdb_direct_hits.tsv", threads, vf_hits,
+                borderline_hits=borderline_hits,
+            )
 
-        blastp_cmd = str(blastp_bin)
-        amr_hits: Dict[str, dict] = {}
-        vf_hits: Dict[str, dict] = {}
-        acr_hits: Dict[str, dict] = {}
+        if enable_defense_scan:
+            self._run_defense_scan_safe(query_faa, work_dir, threads, audit_result)
+        else:
+            audit_result["defense_scan_status"] = "skipped"
 
-        self._scan_phagescope_safety(
-            blastp_cmd, query_faa, work_dir, threads,
-            amr_index, vf_index, acr_index,
-            amr_hits, vf_hits, acr_hits,
+        return self._finalize_audit_result(
+            audit_result,
+            amr_hits,
+            vf_hits,
+            acr_hits,
+            borderline_hits=borderline_hits,
         )
-        self._scan_direct_blastp_db(
-            blastp_cmd, query_faa, ToolConfig.get_db_dir("card"),
-            "card_protein", work_dir / "safety_card_direct_hits.tsv", threads, amr_hits,
-        )
-        self._scan_direct_blastp_db(
-            blastp_cmd, query_faa, ToolConfig.get_db_dir("vfdb"),
-            "vfdb", work_dir / "safety_vfdb_direct_hits.tsv", threads, vf_hits,
-        )
-
-        return self._finalize_audit_result(audit_result, amr_hits, vf_hits, acr_hits)

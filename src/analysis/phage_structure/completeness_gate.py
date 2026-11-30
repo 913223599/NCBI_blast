@@ -10,7 +10,7 @@
 """
 from __future__ import annotations
 
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
 from .thresholds import CompletenessThresholds, DEFAULT_THRESHOLDS
 from .types import (
@@ -154,6 +154,43 @@ def assess_sparse_gbk_annotation(
     return is_sparse, round(coding_cov, 4), max_gap_bp
 
 
+def _extract_checkv_fields(
+    checkv_entry: Optional[Any],
+) -> Tuple[Optional[str], Optional[float], Optional[float], str]:
+    """从 Mapping 或 CheckVContigQuality 对象中安全提取 CheckV 质量、完整度与污染度。"""
+    if checkv_entry is None:
+        return None, None, None, "heuristic"
+
+    def _get_val(key: str, alt_key: Optional[str] = None) -> Any:
+        if isinstance(checkv_entry, Mapping):
+            val = checkv_entry.get(key)
+            if val is None and alt_key:
+                val = checkv_entry.get(alt_key)
+            return val
+        val = getattr(checkv_entry, key, None)
+        if val is None and alt_key:
+            val = getattr(checkv_entry, alt_key, None)
+        return val
+
+    raw_q = _get_val("checkv_quality", "quality")
+    cv_quality = str(raw_q).strip() if raw_q is not None and str(raw_q).strip() else None
+
+    def _to_opt_float(v: Any) -> Optional[float]:
+        if v is None:
+            return None
+        txt = str(v).strip()
+        if not txt or txt.upper() == "NA":
+            return None
+        try:
+            return round(float(txt), 2)
+        except (TypeError, ValueError):
+            return None
+
+    cv_comp = _to_opt_float(_get_val("completeness"))
+    cv_contam = _to_opt_float(_get_val("contamination"))
+    return cv_quality, cv_comp, cv_contam, "checkv"
+
+
 def evaluate_contig_completeness(
     *,
     dna_seq: str = "",
@@ -164,6 +201,7 @@ def evaluate_contig_completeness(
     tmp_analyses: Sequence[TmpAnalysisItem],
     ptf_clusters: Optional[Sequence[TailFinderCluster]] = None,
     sparse_rescued_orfs: int = 0,
+    checkv_entry: Optional[Mapping[str, Any]] = None,
     thresholds: CompletenessThresholds = DEFAULT_THRESHOLDS.completeness,
 ) -> CompletenessAssessment:
     """
@@ -254,6 +292,59 @@ def evaluate_contig_completeness(
         status = "incomplete"
         score = 0.20
 
+    cv_quality, cv_comp, cv_contam, checkv_source = _extract_checkv_fields(checkv_entry)
+    if checkv_source == "checkv":
+        q_lower = (cv_quality or "").lower()
+        is_low_comp = (cv_comp is not None and cv_comp < 50.0) or (q_lower == "low-quality")
+        is_high_contam = cv_contam is not None and cv_contam >= 10.0
+
+        if is_low_comp or is_high_contam:
+            allow_negative_podo_inference = False
+            if status in ("complete", "high_quality"):
+                if (cv_comp is not None and cv_comp < 30.0) or (
+                    not has_intact_head_packaging and not has_tail_signal
+                ):
+                    status = "incomplete"
+                    score = min(score, 0.25)
+                else:
+                    status = "partial_or_truncated"
+                    score = min(score, 0.45)
+            elif status == "partial_or_truncated" and cv_comp is not None and cv_comp < 25.0:
+                status = "incomplete"
+                score = min(score, 0.25)
+
+            if is_low_comp:
+                comp_txt = f"{cv_comp:.1f}%" if cv_comp is not None else "N/A"
+                reasons.append(
+                    f"CheckV 评估完整度偏低 ({comp_txt}, {cv_quality or 'Unknown'})，已强制禁用负向短尾推断并下调完整度等级"
+                )
+            if is_high_contam and cv_contam is not None:
+                reasons.append(
+                    f"CheckV 检出较高宿主污染 ({cv_contam:.1f}%)，可能包含嵌合宿主侧翼，已禁用负向短尾推断"
+                )
+        elif cv_comp is not None and 50.0 <= cv_comp < 90.0:
+            if cv_comp < 75.0:
+                allow_negative_podo_inference = False
+            if status in ("complete", "high_quality") and not (has_dtr or has_itr):
+                status = "partial_or_truncated"
+                score = min(score, round(max(0.50, cv_comp / 100.0), 2))
+            reasons.append(
+                f"CheckV 评估为中等完整度 ({cv_comp:.1f}%, {cv_quality or 'Medium-quality'})"
+            )
+        elif (cv_comp is not None and cv_comp >= 90.0) or q_lower in {"complete", "high-quality"}:
+            if not has_truncated_long_tail_remnant:
+                if q_lower == "complete" or (cv_comp is not None and cv_comp >= 99.0):
+                    status = "complete"
+                    score = max(score, 0.98)
+                else:
+                    if status in ("incomplete", "partial_or_truncated"):
+                        status = "high_quality"
+                    score = max(score, round(cv_comp / 100.0, 2) if cv_comp is not None else 0.90)
+            comp_txt = f"{cv_comp:.1f}%" if cv_comp is not None else "N/A"
+            reasons.append(
+                f"CheckV 确认高完整度基因组 ({comp_txt}, {cv_quality or 'High-quality'})"
+            )
+
     return CompletenessAssessment(
         status=status,  # type: ignore[arg-type]
         score=score,
@@ -264,5 +355,9 @@ def evaluate_contig_completeness(
         has_truncated_long_tail_remnant=has_truncated_long_tail_remnant,
         allow_negative_podo_inference=allow_negative_podo_inference,
         sparse_annotation_rescued_orfs=sparse_rescued_orfs,
+        checkv_quality=cv_quality,
+        checkv_completeness=cv_comp,
+        checkv_contamination=cv_contam,
+        checkv_source=checkv_source,
         reasons=reasons,
     )

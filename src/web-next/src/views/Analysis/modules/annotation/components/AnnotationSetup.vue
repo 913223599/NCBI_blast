@@ -2,7 +2,7 @@
 /**
  * AnnotationSetup - 功能注释输入与参数配置面板
  */
-import { ref, reactive, watch, onMounted } from 'vue';
+import { nextTick, ref, reactive, watch, onMounted } from 'vue';
 import { getBridge } from '../../../../../bridge';
 import { useAppStore } from '../../../../../stores/app';
 import type { AnnotationRunParams, ContigMetaItem, FastaInspectResult } from '../types';
@@ -51,7 +51,11 @@ const form = reactive<AnnotationRunParams>({
   enable_waterfall: true,
   enable_homology: true,
   enable_phold: true,
-  enable_safety_audit: true
+  enable_safety_audit: true,
+  enable_checkv: true,
+  enable_defense_scan: true,
+  auto_select_genetic_code: false,
+  enable_dnaapler: false
 });
 
 // 文件上传状态
@@ -83,6 +87,7 @@ watch(
     form.fasta_content = fasta;
     if (name && name.trim()) form.task_name = name.trim();
     if (sampleType) form.sample_type = sampleType;
+    void nextTick(() => void inspectCurrentFasta());
   },
   { immediate: true }
 );
@@ -520,6 +525,7 @@ onMounted(() => {
               <option :value="11">Code 11: 细菌、古菌、质粒与多数噬菌体标准</option>
               <option :value="1">Code 1: 标准通用密码子 (Standard)</option>
               <option :value="4">Code 4: 支原体/螺旋体密码子</option>
+              <option :value="15">Code 15: Blepharisma / 重编码噬菌体 (TAG-&gt;Gln)</option>
             </select>
           </div>
 
@@ -547,6 +553,22 @@ onMounted(() => {
             <label class="checkbox-label" title="针对耐药基因、毒力因子及 Anti-CRISPR 防御逃逸系统进行深度安全审计">
               <input type="checkbox" v-model="form.enable_safety_audit" />
               <span>CARD耐药 / VFDB毒力 / Anti-CRISPR 生物安全性与防御系统审计</span>
+            </label>
+            <label class="checkbox-label" title="自动评估遗传密码表 11 / 4 / 15 编码完整性，适配重编码噬菌体">
+              <input type="checkbox" v-model="form.auto_select_genetic_code" />
+              <span>自动评估 11 / 4 / 15 遗传密码表（仅噬菌体/病毒自动择优）</span>
+            </label>
+            <label class="checkbox-label" title="启用 Pharokka --dnaapler 对闭环噬菌体基因组重新定向起始位点">
+              <input type="checkbox" v-model="form.enable_dnaapler" />
+              <span>启用 Pharokka 环状起始重排 (--dnaapler)</span>
+            </label>
+            <label class="checkbox-label" title="调用 CheckV 评估基因组完整度与宿主基因污染率">
+              <input type="checkbox" v-model="form.enable_checkv" />
+              <span>CheckV 基因组完整度与宿主污染评估</span>
+            </label>
+            <label class="checkbox-label" title="扫描 DefenseFinder 与 dbAPIS 抗防御/原核免疫 HMM 库">
+              <input type="checkbox" v-model="form.enable_defense_scan" />
+              <span>DefenseFinder / dbAPIS 抗防御与宿主免疫因子扫描</span>
             </label>
           </div>
         </div>

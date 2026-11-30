@@ -28,6 +28,7 @@ class PhageScanRunRequest(BaseModel):
 
     apply_protein_gate: bool = Field(default=False, description="是否启用第二阶段 BLASTp 病毒标志蛋白门控")
     blast_db: Optional[str] = Field(default=None, description="可选自定义蛋白 BLAST 库前缀")
+    enable_checkv: bool = Field(default=False, description="是否对检出的前噬菌体区段运行 CheckV 完整度与污染评估")
 
     seed_threshold: Optional[float] = Field(default=None, ge=0.05, le=0.999, description="种子激活阈值")
     extend_threshold: Optional[float] = Field(default=None, ge=0.05, le=0.999, description="滞回扩展阈值")

@@ -164,7 +164,7 @@ def list_available_sources() -> Dict[str, Any]:
                     "task_name": t["task_name"],
                     "sample_type": t.get("sample_type", "PHAGE"),
                     "feature_count": t.get("feature_count", summary.get("cds_count", 0)),
-                    "genome_length": summary.get("genome_length", 0),
+                    "genome_length": summary.get("total_length") or summary.get("genome_length") or 0,
                     "created_at": t.get("created_at", ""),
                 }
             )
@@ -256,7 +256,7 @@ def parse_gbk_source(gbk_path: Optional[str] = None, gbk_content: Optional[str] 
         rseq = str(rec.seq).upper()
         seqs.append(rseq)
         for idx, feat in enumerate(rec.features, start=1):
-            if feat.type not in ("CDS", "tRNA"):
+            if feat.type not in ("CDS", "tRNA", "tmRNA", "CRISPR", "repeat_region"):
                 continue
             quals = feat.qualifiers
             prod = str((quals.get("product") or ["hypothetical protein"])[0])

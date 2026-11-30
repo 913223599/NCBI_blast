@@ -107,12 +107,24 @@ const annotationInitialName = ref<string>('')
 const annotationInitialSampleType = ref<'PHAGE' | 'BACTERIA' | 'VIRUS' | 'GENERAL'>('PHAGE')
 const structureInitialPayload = ref<StructureInitialPayload | null>(null)
 
+function resetHandoffPayloads() {
+  viewerInitialGbk.value = ''
+  viewerInitialName.value = ''
+  annotationInitialFasta.value = ''
+  annotationInitialName.value = ''
+  annotationInitialSampleType.value = 'PHAGE'
+  structureInitialPayload.value = null
+}
+
 function selectTool(tool: AnalysisTool) {
   if (tool.status === 'coming_soon') return
-  if (tool.id !== 'phage_structure') {
-    structureInitialPayload.value = null
-  }
+  resetHandoffPayloads()
   activeTool.value = tool.id
+}
+
+function handleBackToHub() {
+  activeTool.value = null
+  resetHandoffPayloads()
 }
 
 function handleOpenViewerFromAnnotation(payload: { gbkText: string; taskName: string }) {
@@ -168,7 +180,7 @@ function handleOpenStructureFromPhage(payload: { taskId: string; taskName: strin
     :back-label="t('analysis.hub.back_label')"
     accent="blue"
     grid-min-width="300px"
-    @back="activeTool = null"
+    @back="handleBackToHub"
   >
     <template #grid>
       <button

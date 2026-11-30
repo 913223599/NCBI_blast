@@ -65,6 +65,43 @@ export interface PhageProfileBin {
   in_region: boolean
 }
 
+export interface PhageRegionCheckV {
+  contig_id?: string
+  contig_length?: number
+  provirus?: string
+  gene_count?: number
+  viral_genes?: number
+  host_genes?: number
+  checkv_quality?: string
+  miuvig_quality?: string
+  completeness?: number | null
+  completeness_method?: string
+  contamination?: number
+  kmer_freq?: number | null
+  warnings?: string
+}
+
+export interface PhageAttSiteInfo {
+  found?: boolean
+  motif?: string
+  attL?: string
+  attR?: string
+  attL_start_1based?: number
+  attR_end_1based?: number
+  mismatches?: number
+}
+
+export interface PhageSummaryCheckV {
+  status?: string
+  available?: boolean
+  reason?: string
+  summary_tsv?: string
+  evaluated_count?: number
+  matched_count?: number
+  high_quality_count?: number
+  primary?: PhageRegionCheckV | null
+}
+
 export interface PhageRegionItem {
   index: number
   region_id: string
@@ -90,6 +127,8 @@ export interface PhageRegionItem {
   matched_titles: string[]
   profile: PhageProfileBin[]
   gbk_file: string
+  checkv?: PhageRegionCheckV | null
+  att_site?: PhageAttSiteInfo | null
   functional_modules?: {
     active_modules?: string[]
     has_structural_core?: boolean
@@ -99,6 +138,7 @@ export interface PhageRegionItem {
     unified_core_sum?: number
     unified_core_active_count?: number
     unified_max_p9?: number
+    att_site?: PhageAttSiteInfo | null
     [key: string]: unknown
   }
 }
@@ -178,6 +218,7 @@ export interface PhageScanSummary {
     unified_judge_mode?: boolean
     [key: string]: unknown
   }
+  checkv?: PhageSummaryCheckV | null
 }
 
 export interface PhageContigSummary {
@@ -260,6 +301,7 @@ export interface PhageScanForm {
   workers: number
   apply_protein_gate: boolean
   blast_db: string
+  enable_checkv?: boolean
   seed_threshold: number
   extend_threshold: number
   sub_threshold: number

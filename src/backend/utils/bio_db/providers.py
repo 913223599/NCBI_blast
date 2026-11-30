@@ -13,11 +13,19 @@ import re
 import sys
 import threading
 import time
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, ClassVar, Dict, List, Optional, Tuple
 
-from ....core.bio_db_markers import PHAROKKA_DB_MARKERS, PHOLD_DB_MARKERS, find_missing_markers
+from ....core.bio_db_markers import (
+    CHECKV_DB_MARKERS,
+    PHAROKKA_DB_MARKERS,
+    PHOLD_DB_MARKERS,
+    PTF_PFAM_MARKERS,
+    find_missing_markers,
+)
+from ....core.bio_services.checkv_service import locate_checkv_db
 from ....core.http_guard import validate_http_url
 from ....utils.archive_guard import TarReadMode, safe_extract_tar
 from ....workbench.models.tool_config import ToolConfig
@@ -33,6 +41,7 @@ from .subprocess_runner import (
     build_wsl_script_argv,
     check_cancelled,
     resolve_makeblastdb,
+    resolve_makeprofiledb,
     run_subprocess_with_progress,
 )
 
@@ -67,6 +76,16 @@ class BioDatabase:
     def invalidate_dir_info_cache(self) -> None:
         """使当前数据库目录的体积与更新时间缓存失效。"""
         BioDatabase._dir_info_cache.pop(str(self.base_dir), None)
+
+    def _has_remote_url(self) -> bool:
+        """判断当前数据库配置是否提供了有效的远程 http(s) 下载地址或镜像。"""
+        primary = self.config.get("url")
+        if isinstance(primary, str) and primary.strip() and not primary.strip().startswith("local_"):
+            return True
+        extra_mirrors = self.config.get("mirrors")
+        if isinstance(extra_mirrors, list):
+            return any(isinstance(item, str) and item.strip() for item in extra_mirrors)
+        return False
 
     def _get_download_urls(self, default_url: Optional[str] = None) -> List[str]:
         """收集主下载地址与可选 mirrors 列表并校验协议白名单。"""
@@ -162,6 +181,41 @@ class BioDatabase:
         await asyncio.to_thread(safe_extract_tar, target_tar, self.base_dir, mode=tar_mode)
         check_cancelled(cancel_event)
         return target_tar
+
+    async def _download_remote_payload(
+        self,
+        urls: List[str],
+        default_filename: str,
+        progress_cb: Optional[ProgressReporter],
+        cancel_event: Optional[threading.Event],
+    ) -> Path:
+        """按 URL 后缀自动选择 tar 解压、gzip 解压或直链文件下载。"""
+        url_path = urllib.parse.urlparse(urls[0]).path.lower()
+        name_from_url = Path(url_path).name or default_filename
+        if url_path.endswith((".tar.gz", ".tgz")):
+            return await self._download_and_extract_tar(urls, name_from_url, progress_cb, cancel_event, tar_mode="r:gz")
+        if url_path.endswith(".tar.bz2"):
+            return await self._download_and_extract_tar(urls, name_from_url, progress_cb, cancel_event, tar_mode="r:bz2")
+        if url_path.endswith(".tar"):
+            return await self._download_and_extract_tar(urls, name_from_url, progress_cb, cancel_event, tar_mode="r:")
+
+        target_file = self.base_dir / name_from_url
+        self._emit_progress(progress_cb, 8, f"正在连接 {self.name} 下载节点...")
+        dl_cb = self._make_download_progress_cb(progress_cb, 10, 78, f"下载 {self.name}")
+        await asyncio.to_thread(
+            stream_download_with_mirrors,
+            urls,
+            target_file,
+            dl_cb,
+            cancel_event,
+            config=DownloadConfig(log_label=self.db_id),
+        )
+        check_cancelled(cancel_event)
+        if name_from_url.lower().endswith(".gz"):
+            out_file = self.base_dir / name_from_url[:-3]
+            await asyncio.to_thread(self._extract_gzip_with_progress, target_file, out_file, progress_cb, cancel_event)
+            return out_file
+        return target_file
 
     def _update_registry_version(self, new_version: str) -> None:
         registry_path = ToolConfig.DATABASE_ROOT / "registry.json"
@@ -635,12 +689,15 @@ class CardDatabase(BioDatabase):
 class CddPfamDatabase(BioDatabase):
     """NCBI CDD / Pfam-A 结构域数据库。"""
 
-    def get_status(self) -> Dict[str, Any]:
-        is_installed = (
-            any(self.base_dir.glob("*.smp"))
-            or any(self.base_dir.glob("*.rps*"))
+    def _has_rps_index(self) -> bool:
+        return (
+            any(self.base_dir.glob("*.rps*"))
+            or any(self.base_dir.glob("*.pal"))
             or (self.base_dir / "Cdd.rps").exists()
         )
+
+    def get_status(self) -> Dict[str, Any]:
+        is_installed = self._has_rps_index()
         status = super().get_status()
         status.update({"installed": is_installed, "path": str(self.base_dir) if is_installed else None})
         return status
@@ -653,7 +710,42 @@ class CddPfamDatabase(BioDatabase):
         self.last_error = None
         try:
             urls = self._get_download_urls()
-            await self._download_and_extract_tar(urls, "cdd.tar.gz", progress_cb, cancel_event)
+            await self._download_and_extract_tar(
+                urls, "cdd.tar.gz", progress_cb, cancel_event, dl_end_pct=75
+            )
+            if not self._has_rps_index():
+                smp_files = sorted(self.base_dir.glob("*.smp"))
+                if smp_files:
+                    pn_path = self.base_dir / "cdd_pfam.pn"
+                    pn_path.write_text(
+                        "\n".join(p.name for p in smp_files) + "\n",
+                        encoding="utf-8",
+                    )
+                    tool_path = resolve_makeprofiledb()
+                    short_base_dir = get_short_path_name(str(self.base_dir))
+                    rc, tail = await run_subprocess_with_progress(
+                        [
+                            tool_path,
+                            "-in",
+                            "cdd_pfam.pn",
+                            "-out",
+                            "cdd_pfam",
+                            "-dbtype",
+                            "rps",
+                            "-index",
+                            "true",
+                            "-max_smp_vol",
+                            "10000",
+                        ],
+                        cwd=short_base_dir,
+                        progress_cb=progress_cb,
+                        cancel_event=cancel_event,
+                        start_pct=84,
+                        end_pct=97,
+                        stage_label="构建 CDD/Pfam RPS-BLAST 索引",
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"makeprofiledb 索引构建失败: {tail.strip() or rc}")
             self._update_registry_version(f"v3.21-{datetime.now().strftime('%Y-%m')}")
             self.invalidate_dir_info_cache()
             return True
@@ -662,6 +754,261 @@ class CddPfamDatabase(BioDatabase):
         except Exception as e:
             self.last_error = str(e)
             logger.error("CDD/Pfam 同步失败: %s", e)
+            return False
+
+
+class InpharedDatabase(BioDatabase):
+    """INPHARED 噬菌体参考基因组与 Mash 索引数据库。"""
+
+    @staticmethod
+    def _find_paired_files(directory: Path) -> Optional[Tuple[str, Path, Path]]:
+        if not directory.is_dir():
+            return None
+        tsv_by_prefix = {
+            p.name[: -len("_data.tsv")]: p
+            for p in directory.glob("*_data.tsv")
+            if p.is_file() and not p.name.startswith("._")
+        }
+        msh_by_prefix = {
+            p.name[: -len("_genomes.fa.msh")]: p
+            for p in directory.glob("*_genomes.fa.msh")
+            if p.is_file() and not p.name.startswith("._")
+        }
+        paired = sorted(
+            set(tsv_by_prefix.keys()) & set(msh_by_prefix.keys()),
+            key=lambda k: (msh_by_prefix[k].stat().st_mtime, k),
+            reverse=True,
+        )
+        if not paired:
+            return None
+        prefix = paired[0]
+        return prefix, tsv_by_prefix[prefix], msh_by_prefix[prefix]
+
+    def _locate_inphared(self) -> Optional[Tuple[Path, str, Path, Path]]:
+        candidates = [self.base_dir, ToolConfig.get_db_dir("pharokka_db")]
+        seen: set[Path] = set()
+        for cand in candidates:
+            resolved = cand.resolve() if cand.exists() else cand
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            matched = self._find_paired_files(cand)
+            if matched is not None:
+                prefix, tsv_path, msh_path = matched
+                return cand, prefix, tsv_path, msh_path
+        return None
+
+    def get_status(self) -> Dict[str, Any]:
+        status = super().get_status()
+        found = self._locate_inphared()
+        if found is None:
+            status.update({"installed": False, "path": None})
+            return status
+
+        matched_dir, version_tag, tsv_path, msh_path = found
+        status.update(
+            {
+                "installed": True,
+                "version": version_tag,
+                "path": str(matched_dir),
+            }
+        )
+        if matched_dir != self.base_dir:
+            try:
+                st_tsv = tsv_path.stat()
+                st_msh = msh_path.stat()
+                latest_mtime = max(st_tsv.st_mtime, st_msh.st_mtime)
+                status["size_mb"] = round((st_tsv.st_size + st_msh.st_size) / (1024 * 1024), 2)
+                status["last_modified"] = datetime.fromtimestamp(latest_mtime).strftime("%Y-%m-%d %H:%M:%S")
+            except OSError as exc:
+                logger.debug("读取 INPHARED 文件元数据失败: %s", exc)
+        return status
+
+    async def update_database(
+        self,
+        progress_cb: Optional[ProgressReporter] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> bool:
+        self.last_error = None
+        try:
+            if not self._has_remote_url():
+                self.last_error = (
+                    "INPHARED 数据库当前为本地同步模式 (local_script_only)："
+                    "请通过 Pharokka 部署脚本同步，或将 *_data.tsv 与 *_genomes.fa.msh "
+                    "手动放入 database/inphared 或 database/pharokka_db 目录；"
+                    "如需在线同步请在 database/registry.json 中配置有效远程直链。"
+                )
+                return False
+            urls = self._get_download_urls()
+            await self._download_remote_payload(urls, "inphared.tar.gz", progress_cb, cancel_event)
+            self.invalidate_dir_info_cache()
+            return True
+        except DownloadCancelledError:
+            raise
+        except Exception as e:
+            self.last_error = str(e)
+            logger.error("INPHARED 同步失败: %s", e)
+            return False
+
+
+class CheckVDatabase(BioDatabase):
+    """CheckV 基因组完整性与宿主污染评估数据库。"""
+
+    def _locate_db_dir(self) -> Optional[Path]:
+        if self.base_dir.name == "checkv_db":
+            located = locate_checkv_db(db_root=self.base_dir.parent)
+            if located is not None:
+                return located
+        if not self.base_dir.is_dir():
+            return None
+        if all((self.base_dir / m).exists() for m in CHECKV_DB_MARKERS):
+            return self.base_dir
+        for sub in sorted(self.base_dir.iterdir()):
+            if sub.is_dir() and all((sub / m).exists() for m in CHECKV_DB_MARKERS):
+                return sub
+        return None
+
+    def get_status(self) -> Dict[str, Any]:
+        located = self._locate_db_dir()
+        is_installed = located is not None
+        status = super().get_status()
+        status.update({"installed": is_installed, "path": str(located) if located is not None else None})
+        return status
+
+    async def update_database(
+        self,
+        progress_cb: Optional[ProgressReporter] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> bool:
+        self.last_error = None
+        try:
+            if not self._has_remote_url():
+                self.last_error = (
+                    "CheckV 数据库未配置远程下载地址 (local_script_only)："
+                    "请下载 checkv-db-v1.5.tar.gz 并解压至 database/checkv_db 目录，"
+                    "或在 database/registry.json 中配置有效远程 tar.gz 地址。"
+                )
+                return False
+            urls = self._get_download_urls()
+            await self._download_and_extract_tar(urls, "checkv_db.tar.gz", progress_cb, cancel_event)
+            self._update_registry_version(str(self.config.get("version") or "v1.5"))
+            self.invalidate_dir_info_cache()
+            return True
+        except DownloadCancelledError:
+            raise
+        except Exception as e:
+            self.last_error = str(e)
+            logger.error("CheckV 同步失败: %s", e)
+            return False
+
+
+class IctvVmrDatabase(BioDatabase):
+    """ICTV VMR (Virus Metadata Resource) 国际病毒分类标准库。"""
+
+    def _find_vmr_file(self) -> Optional[Path]:
+        if not self.base_dir.is_dir():
+            return None
+        candidates = [
+            p
+            for p in sorted(self.base_dir.iterdir())
+            if p.is_file()
+            and not p.name.startswith("._")
+            and p.suffix.lower() in {".xlsx", ".tsv", ".csv"}
+            and ("vmr" in p.name.lower() or p.suffix.lower() in {".xlsx", ".tsv"})
+        ]
+        return candidates[0] if candidates else None
+
+    def get_status(self) -> Dict[str, Any]:
+        vmr_file = self._find_vmr_file()
+        is_installed = vmr_file is not None
+        status = super().get_status()
+        status.update({"installed": is_installed, "path": str(self.base_dir) if is_installed else None})
+        if vmr_file is not None:
+            m = re.search(r"(MSL\d+)", vmr_file.name, re.IGNORECASE)
+            if m:
+                status["version"] = m.group(1).upper()
+        return status
+
+    async def update_database(
+        self,
+        progress_cb: Optional[ProgressReporter] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> bool:
+        self.last_error = None
+        try:
+            if not self._has_remote_url():
+                self.last_error = (
+                    "ICTV VMR 分类标准库当前为本地受控模式 (local_script_only)："
+                    "请从 ICTV 官网获取最新 VMR_MSL*.xlsx 或导出 vmr.tsv 放入 database/ictv_vmr 目录，"
+                    "或在 database/registry.json 中配置有效远程直链。"
+                )
+                return False
+            urls = self._get_download_urls()
+            await self._download_remote_payload(urls, "ictv_vmr.xlsx", progress_cb, cancel_event)
+            self.invalidate_dir_info_cache()
+            return True
+        except DownloadCancelledError:
+            raise
+        except Exception as e:
+            self.last_error = str(e)
+            logger.error("ICTV VMR 同步失败: %s", e)
+            return False
+
+
+class PtfPfamDatabase(BioDatabase):
+    """PhageTailFinder 专用 Pfam HMM 索引数据库。"""
+
+    required_marker_files: ClassVar[Tuple[str, ...]] = PTF_PFAM_MARKERS
+
+    def get_status(self) -> Dict[str, Any]:
+        missing = (
+            find_missing_markers(self.base_dir, self.required_marker_files)
+            if self.base_dir.exists()
+            else list(self.required_marker_files)
+        )
+        is_installed = self.base_dir.exists() and not missing
+        status = super().get_status()
+        status.update({"installed": is_installed, "path": str(self.base_dir) if is_installed else None})
+        return status
+
+    async def update_database(
+        self,
+        progress_cb: Optional[ProgressReporter] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> bool:
+        self.last_error = None
+        try:
+            if self._has_remote_url():
+                urls = self._get_download_urls()
+                await self._download_remote_payload(urls, "ptf_pfams.h3m", progress_cb, cancel_event)
+                self.invalidate_dir_info_cache()
+                return True
+
+            script_path = ToolConfig.PROJECT_ROOT / "scripts" / "build_ptf_pfam_db.py"
+            if not script_path.exists():
+                raise FileNotFoundError(f"缺少 PhageTailFinder Pfam 构建脚本: {script_path}")
+
+            self._emit_progress(progress_cb, 10, "正在从本地 Pfam-A 构建 PhageTailFinder HMM 索引...")
+            rc, tail = await run_subprocess_with_progress(
+                [sys.executable, str(script_path)],
+                cwd=str(ToolConfig.PROJECT_ROOT),
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+                start_pct=15,
+                end_pct=96,
+                stage_label="构建 PhageTailFinder Pfam 库",
+            )
+            if rc != 0:
+                self.last_error = tail.strip() or f"构建脚本退出码异常: {rc}"
+                return False
+            self._update_registry_version(f"v1.0-{datetime.now().strftime('%Y-%m')}")
+            self.invalidate_dir_info_cache()
+            return True
+        except DownloadCancelledError:
+            raise
+        except Exception as e:
+            self.last_error = str(e)
+            logger.error("PTF Pfam 同步失败: %s", e)
             return False
 
 
@@ -675,6 +1022,10 @@ def create_database_provider(db_id: str, config: Dict[str, Any]) -> BioDatabase:
         (("phagescope",), PhageScopeDatabase),
         (("pharokka",), PharokkaDatabase),
         (("phold",), PholdDatabase),
+        (("inphared",), InpharedDatabase),
+        (("checkv",), CheckVDatabase),
+        (("ictv_vmr", "ictv", "vmr"), IctvVmrDatabase),
+        (("ptf_pfam",), PtfPfamDatabase),
         (("swissprot", "vfdb"), FastaProtDatabase),
         (("defense_finder", "anti_crispr"), DefenseFinderDatabase),
         (("card",), CardDatabase),

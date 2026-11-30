@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from ...core.bio_services.orf_predictor import METAGENOMIC_BINS_11
 from ..benchmark.metrics import PredictedRegion
 
 logger = logging.getLogger("phage_discovery.inference.protein_gate")
@@ -99,7 +100,10 @@ def _predict_orfs_for_regions(
     """用 Pyrodigal(meta=True) 提取候选区间 ORF 蛋白序列及基础编码密度。"""
     import pyrodigal
 
-    finder = pyrodigal.GeneFinder(meta=True)
+    if METAGENOMIC_BINS_11 is not None:
+        finder = pyrodigal.GeneFinder(meta=True, metagenomic_bins=METAGENOMIC_BINS_11)
+    else:
+        finder = pyrodigal.GeneFinder(meta=True)
     region_stats: List[Dict[str, Any]] = []
     orf_records: List[Tuple[str, str]] = []
 

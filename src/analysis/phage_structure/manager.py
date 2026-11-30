@@ -19,10 +19,11 @@ import shutil
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from starlette.concurrency import run_in_threadpool
 
+from ...core.bio_services.checkv_service import run_checkv_quality
 from ...core.broadcaster import broadcaster
 from ...workbench.models.tool_config import ToolConfig
 from ..annotation.db import annotation_db
@@ -117,6 +118,7 @@ def evaluate_single_contig_structure(
     phold_trigger_reason: str = "",
     phold_rescued_orfs: int = 0,
     ai_prediction: Optional[AiMorphotypePrediction] = None,
+    checkv_entry: Optional[Mapping[str, Any]] = None,
 ) -> ContigStructureResult:
     """基于蛋白同源与 PTF 簇结果执行单条 Contig 的 TMP 选尺、完整度评估与形态分类。"""
     prots: List[StructureProteinItem] = info["proteins"]
@@ -153,6 +155,7 @@ def evaluate_single_contig_structure(
         tmp_analyses=tmps,
         ptf_clusters=ptf_clusters,
         sparse_rescued_orfs=sparse_rescued,
+        checkv_entry=checkv_entry,
         thresholds=thresholds.completeness,
     )
     used_tt = int(info.get("genetic_code_used") or default_genetic_code)
@@ -583,6 +586,7 @@ class PhageStructureManager:
             "enable_phagetailfinder": batch_req.enable_phagetailfinder,
             "ptf_accurate_mode": batch_req.ptf_accurate_mode,
             "enable_ai_classifier": batch_req.enable_ai_classifier,
+            "enable_checkv": batch_req.enable_checkv,
         }
         base_name = self._derive_batch_task_name(item, idx)
 
@@ -705,6 +709,109 @@ class PhageStructureManager:
             "queue": self.queue.get_queue_snapshot(),
         }
 
+    def _run_checkv_for_contigs(
+        self,
+        cmap: Dict[str, Dict[str, Any]],
+        task_dir: Path,
+        workers: int,
+        emit_progress: Any,
+    ) -> Tuple[Dict[str, Dict[str, Any]], str]:
+        dna_items = [
+            (cid, str(info.get("dna_seq") or "").strip())
+            for cid, info in cmap.items()
+            if str(info.get("dna_seq") or "").strip()
+        ]
+        if not dna_items:
+            return {}, "no_dna"
+
+        emit_progress(70, "正在运行 CheckV 评估基因组完整度与宿主污染...")
+        cv_input_fa = task_dir / "checkv_input.fasta"
+        try:
+            with open(cv_input_fa, "w", encoding="utf-8", newline="\n") as cv_fh:
+                for cid, dseq in dna_items:
+                    cv_fh.write(f">{cid}\n{dseq}\n")
+            cv_res = run_checkv_quality(
+                cv_input_fa,
+                task_dir / "checkv_res",
+                threads=workers,
+            )
+            if cv_res.available and cv_res.contigs:
+                return {k: v.to_dict() for k, v in cv_res.contigs.items()}, cv_res.status
+            if not cv_res.available:
+                logger.warning("CheckV 完整度门控不可用，已降级启发式评估: %s", cv_res.reason)
+            return {}, cv_res.status
+        except Exception as cv_exc:
+            logger.warning("CheckV 完整度门控执行跳过（不影响结构预测）: %s", cv_exc)
+            return {}, "failed"
+        finally:
+            cv_input_fa.unlink(missing_ok=True)
+
+    def _apply_phold_3d_rescue(
+        self,
+        *,
+        task_id: str,
+        req: StructureRunRequest,
+        cmap: Dict[str, Dict[str, Any]],
+        ptf_map: Dict[str, Tuple[int, List[TailFinderCluster]]],
+        eval_by_cid: Dict[str, ContigStructureResult],
+        checkv_entries: Dict[str, Dict[str, Any]],
+        workers: int,
+        emit_progress: Any,
+    ) -> None:
+        triggered_reasons: Dict[str, str] = {}
+        for cid, c_res in eval_by_cid.items():
+            if req.phold_trigger_mode == "always":
+                triggered_reasons[cid] = "always_forced"
+            else:
+                should_run, reason = should_trigger_phold_3d(
+                    c_res.prediction,
+                    c_res.tmp_analyses,
+                    c_res.length_bp,
+                    thresholds=DEFAULT_THRESHOLDS.classifier,
+                    ai_prediction=c_res.ai_prediction,
+                )
+                if should_run:
+                    triggered_reasons[cid] = reason
+
+        if not triggered_reasons:
+            return
+
+        release_gpu_memory()
+        emit_progress(80, f"正在触发 Phold 3D (ProstT5 + Foldseek) 复核 {len(triggered_reasons)} 条低确定性 Contig...")
+        rescued_map: Dict[str, int] = {}
+        enhance_with_phold_3d(
+            cmap,
+            workers=workers,
+            min_aa=DEFAULT_THRESHOLDS.classifier.phold_rescue_min_aa,
+            target_contigs=list(triggered_reasons.keys()),
+            batch_size=1,
+            omit_probs=False,
+            rescued_by_contig=rescued_map,
+            on_progress=lambda msg: emit_progress(83, msg),
+        )
+        release_gpu_memory()
+        if self.queue.is_cancelled(task_id):
+            raise RuntimeError("任务已被用户取消")
+        for cid, reason in triggered_reasons.items():
+            ptf_cnt, ptf_clusters = ptf_map.get(cid, (0, []))
+            cv_entry = checkv_entries.get(cid) or checkv_entries.get(cid.split()[0])
+            eval_by_cid[cid] = evaluate_single_contig_structure(
+                cid,
+                cmap[cid],
+                ptf_cnt,
+                ptf_clusters,
+                default_genetic_code=req.genetic_code,
+                workers=workers,
+                thresholds=DEFAULT_THRESHOLDS,
+                phold_triggered=True,
+                phold_trigger_reason=reason,
+                phold_rescued_orfs=rescued_map.get(cid, 0),
+                checkv_entry=cv_entry,
+            )
+        if req.enable_ai_classifier and self._check_ai_classifier_ready():
+            emit_progress(86, "正在结合 3D 复核补注释刷新双轨 AI 预测概率...")
+            self._attach_ai_predictions(eval_by_cid, cmap, list(triggered_reasons.keys()))
+
     async def execute_pipeline_task(self, task_id: str, req: StructureRunRequest, context: Dict[str, Any]) -> None:
         loop = asyncio.get_running_loop()
 
@@ -784,6 +891,13 @@ class PhageStructureManager:
                 except Exception as ptf_exc:
                     logger.warning("PhageTailFinder 双状态 HMM 扫描跳过: %s", ptf_exc)
 
+            checkv_entries: Dict[str, Dict[str, Any]] = {}
+            checkv_status = "disabled"
+            if req.enable_checkv:
+                checkv_entries, checkv_status = self._run_checkv_for_contigs(
+                    cmap, task_dir, workers, _emit_progress
+                )
+
             if self.queue.is_cancelled(task_id):
                 raise RuntimeError("任务已被用户取消")
 
@@ -794,6 +908,7 @@ class PhageStructureManager:
             for cid, info in cmap.items():
                 contig_seqs[cid] = info.get("dna_seq", "")
                 ptf_cnt, ptf_clusters = ptf_map.get(cid, (0, []))
+                cv_entry = checkv_entries.get(cid) or checkv_entries.get(cid.split()[0])
                 eval_by_cid[cid] = evaluate_single_contig_structure(
                     cid,
                     info,
@@ -802,6 +917,7 @@ class PhageStructureManager:
                     default_genetic_code=req.genetic_code,
                     workers=workers,
                     thresholds=DEFAULT_THRESHOLDS,
+                    checkv_entry=cv_entry,
                 )
 
             if req.enable_ai_classifier and self._check_ai_classifier_ready():
@@ -809,55 +925,16 @@ class PhageStructureManager:
                 self._attach_ai_predictions(eval_by_cid, cmap, list(eval_by_cid.keys()))
 
             if req.enable_phold_enhance and req.phold_trigger_mode != "off":
-                triggered_reasons: Dict[str, str] = {}
-                for cid, c_res in eval_by_cid.items():
-                    if req.phold_trigger_mode == "always":
-                        triggered_reasons[cid] = "always_forced"
-                    else:
-                        should_run, reason = should_trigger_phold_3d(
-                            c_res.prediction,
-                            c_res.tmp_analyses,
-                            c_res.length_bp,
-                            thresholds=DEFAULT_THRESHOLDS.classifier,
-                            ai_prediction=c_res.ai_prediction,
-                        )
-                        if should_run:
-                            triggered_reasons[cid] = reason
-
-                if triggered_reasons:
-                    release_gpu_memory()
-                    _emit_progress(80, f"正在触发 Phold 3D (ProstT5 + Foldseek) 复核 {len(triggered_reasons)} 条低确定性 Contig...")
-                    rescued_map: Dict[str, int] = {}
-                    enhance_with_phold_3d(
-                        cmap,
-                        workers=workers,
-                        min_aa=DEFAULT_THRESHOLDS.classifier.phold_rescue_min_aa,
-                        target_contigs=list(triggered_reasons.keys()),
-                        batch_size=1,
-                        omit_probs=False,
-                        rescued_by_contig=rescued_map,
-                        on_progress=lambda msg: _emit_progress(83, msg),
-                    )
-                    release_gpu_memory()
-                    if self.queue.is_cancelled(task_id):
-                        raise RuntimeError("任务已被用户取消")
-                    for cid, reason in triggered_reasons.items():
-                        ptf_cnt, ptf_clusters = ptf_map.get(cid, (0, []))
-                        eval_by_cid[cid] = evaluate_single_contig_structure(
-                            cid,
-                            cmap[cid],
-                            ptf_cnt,
-                            ptf_clusters,
-                            default_genetic_code=req.genetic_code,
-                            workers=workers,
-                            thresholds=DEFAULT_THRESHOLDS,
-                            phold_triggered=True,
-                            phold_trigger_reason=reason,
-                            phold_rescued_orfs=rescued_map.get(cid, 0),
-                        )
-                    if req.enable_ai_classifier and self._check_ai_classifier_ready():
-                        _emit_progress(86, "正在结合 3D 复核补注释刷新双轨 AI 预测概率...")
-                        self._attach_ai_predictions(eval_by_cid, cmap, list(triggered_reasons.keys()))
+                self._apply_phold_3d_rescue(
+                    task_id=task_id,
+                    req=req,
+                    cmap=cmap,
+                    ptf_map=ptf_map,
+                    eval_by_cid=eval_by_cid,
+                    checkv_entries=checkv_entries,
+                    workers=workers,
+                    emit_progress=_emit_progress,
+                )
 
             contig_results: List[ContigStructureResult] = []
             for idx, cid in enumerate(cmap.keys(), start=1):
@@ -890,6 +967,8 @@ class PhageStructureManager:
                 "tmp_count": sum(len(c.tmp_analyses) for c in contig_results),
                 "ptf_tail_protein_count": sum(c.ptf_tail_protein_count for c in contig_results),
                 "ptf_cluster_count": sum(len(c.ptf_tail_clusters) for c in contig_results),
+                "checkv_enabled": bool(req.enable_checkv),
+                "checkv_status": checkv_status,
                 "elapsed_sec": elapsed,
             }
             res_obj = PhageStructureResult(

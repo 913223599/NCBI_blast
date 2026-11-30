@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
 import { studioApi } from '../api/studioApi'
@@ -7,19 +7,9 @@ import type { StudioPaletteType, StudioRenderResponse } from '../types/studio'
 import StudioPreviewStage from './StudioPreviewStage.vue'
 
 const { t } = useI18n()
-const DEFAULT_CSV = `Host_or_Serotype,T5_E1,PRD1,PRDmint,PRDjuniper,KP24_gp300,KLEO13_dep,S2_dep
-E. coli K12,92,88,76,15,5,12,8
-S. enterica LT2,85,94,82,68,8,10,4
-C. werkmanii,24,80,79,72,4,6,5
-K. pneumoniae K2,6,12,8,10,95,86,18
-K. pneumoniae K25,5,8,11,7,91,14,89
-P. putida KT2440,12,42,74,93,6,5,10
-P. fluorescens,8,35,62,84,4,8,6
-S. marcescens,10,18,12,9,12,79,92`
-
 const appStore = useAppStore()
 const mode = ref<'dual_tree_heatmap' | 'sparse_specificity'>('dual_tree_heatmap')
-const matrixCsv = ref<string>(DEFAULT_CSV)
+const matrixCsv = ref<string>('')
 const clusterRows = ref<boolean>(true)
 const clusterCols = ref<boolean>(true)
 const showValues = ref<boolean>(true)
@@ -28,6 +18,8 @@ const dpi = ref<number>(300)
 const title = ref<string>('Phage-Host Interaction & Receptor Specificity Matrix')
 const loading = ref<boolean>(false)
 const renderResult = ref<StudioRenderResponse | null>(null)
+
+const hasValidInput = computed(() => Boolean(matrixCsv.value.trim()))
 
 function handleCsvUpload(ev: Event): void {
   const file = (ev.target as HTMLInputElement).files?.[0]
@@ -42,11 +34,12 @@ function handleCsvUpload(ev: Event): void {
 
 async function handleRender(forceDemo = false): Promise<void> {
   if (loading.value) return
+  if (!forceDemo && !hasValidInput.value) return
   loading.value = true
   try {
     renderResult.value = await studioApi.renderHostMatrix({
       mode: mode.value,
-      use_demo: forceDemo || !matrixCsv.value.trim(),
+      use_demo: forceDemo,
       matrix_csv: forceDemo ? null : matrixCsv.value.trim() || null,
       cluster_rows: clusterRows.value,
       cluster_cols: clusterCols.value,
@@ -86,7 +79,15 @@ async function handleRender(forceDemo = false): Promise<void> {
 
       <div class="field">
         <label>{{ t('studio.host.csv_label') }}</label>
-        <textarea v-model="matrixCsv" rows="7" class="neo-textarea"></textarea>
+        <textarea
+          v-model="matrixCsv"
+          rows="7"
+          class="neo-textarea"
+          placeholder="Host_or_Serotype,Phage_1,Phage_2&#10;E. coli K12,92,88"
+        ></textarea>
+        <div v-if="!hasValidInput" class="empty-mini">
+          请粘贴宿主谱交互矩阵 CSV 或上传数据文件；如需体验排版效果，可点击右上角“{{ t('studio.common.load_demo') }}”。
+        </div>
       </div>
 
       <div class="field">
@@ -131,7 +132,7 @@ async function handleRender(forceDemo = false): Promise<void> {
         <span>{{ t('studio.host.chk_values') }}</span>
       </label>
 
-      <button type="button" class="btn-primary" :disabled="loading" @click="handleRender(false)">
+      <button type="button" class="btn-primary" :disabled="loading || !hasValidInput" @click="handleRender(false)">
         {{ loading ? t('studio.host.btn_rendering') : t('studio.host.btn_submit') }}
       </button>
     </aside>
@@ -155,6 +156,7 @@ async function handleRender(forceDemo = false): Promise<void> {
 .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field label { font-size: 11px; font-weight: 600; color: #475569; }
+.empty-mini { font-size: 11px; color: #64748b; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 6px; padding: 8px; line-height: 1.45; }
 .neo-select, .neo-input, .neo-textarea { width: 100%; border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px 8px; font-size: 12px; background: #fff; box-sizing: border-box; font-family: inherit; }
 .neo-textarea { font-family: monospace; font-size: 11px; resize: vertical; }
 .neo-file { font-size: 11px; color: #475569; }

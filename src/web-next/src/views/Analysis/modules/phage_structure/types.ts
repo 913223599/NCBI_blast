@@ -77,6 +77,7 @@ export interface StructureRunForm {
   enable_ai_classifier?: boolean
   enable_phagetailfinder: boolean
   ptf_accurate_mode: boolean
+  enable_checkv?: boolean
 }
 
 export interface StructureBatchQueuedEntry {
@@ -112,6 +113,7 @@ export interface StructureBatchRunPayload {
   enable_ai_classifier?: boolean
   enable_phagetailfinder: boolean
   ptf_accurate_mode: boolean
+  enable_checkv?: boolean
   split_phage_regions?: boolean
   split_fasta_records?: boolean
 }
@@ -276,6 +278,10 @@ export interface CompletenessAssessment {
   has_truncated_long_tail_remnant?: boolean
   allow_negative_podo_inference?: boolean
   sparse_annotation_rescued_orfs?: number
+  checkv_quality?: string | null
+  checkv_completeness?: number | null
+  checkv_contamination?: number | null
+  checkv_source?: string
   reasons?: string[]
 }
 
