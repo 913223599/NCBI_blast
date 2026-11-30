@@ -2,12 +2,20 @@
 通义百炼翻译器模块
 提供基于通义千问大模型的英译中翻译功能
 """
+from __future__ import annotations
 
 import os
-from typing import Optional, List
+from typing import TYPE_CHECKING, Any, List, Optional
 
-from openai import OpenAI
-from openai.types.chat import ChatCompletionMessageParam
+if TYPE_CHECKING:
+    from openai.types.chat import ChatCompletionMessageParam
+else:
+    ChatCompletionMessageParam = Any
+
+try:
+    from openai import OpenAI
+except ImportError:
+    OpenAI = None  # type: ignore[assignment,misc]
 
 
 class QwenTranslator:
@@ -51,6 +59,9 @@ class QwenTranslator:
                            "2. 设置DASHSCOPE_API_KEY环境变量\n"
                            "3. 在配置文件中设置dashscope API密钥")
         
+        if OpenAI is None:
+            raise RuntimeError("未安装 openai 依赖，无法初始化通义千问 AI 翻译客户端")
+
         # 初始化OpenAI客户端，使用DashScope的兼容模式
         self.client = OpenAI(
             api_key=self.api_key,

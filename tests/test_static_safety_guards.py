@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import builtins
+import importlib.util
 import logging
 from pathlib import Path
-from typing import Set
+from typing import Any, Set
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -206,3 +208,30 @@ def test_diversity_engine_blastn_uses_existing_tool_config_method(tmp_path: Path
         resolved = engine._get_blastn_path()
         mock_resolve.assert_called_once_with("blastn")
         assert resolved == fake_blastn
+
+
+def test_qwen_translator_importable_without_openai(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CI 极简环境未安装 openai 时，qwen_translator 必须可安全导入并在实例化时清晰报错。"""
+    orig_import = builtins.__import__
+
+    def _guarded_import(
+        name: str,
+        globals_: Any = None,
+        locals_: Any = None,
+        fromlist: tuple[str, ...] = (),
+        level: int = 0,
+    ) -> Any:
+        if name == "openai" or name.startswith("openai."):
+            raise ImportError("Simulated missing openai in minimal CI")
+        return orig_import(name, globals_, locals_, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _guarded_import)
+    mod_path = PROJECT_ROOT / "src" / "utils" / "translation" / "qwen_translator.py"
+    spec = importlib.util.spec_from_file_location("_ci_test_qwen_translator_isolated", mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert getattr(mod, "OpenAI") is None
+    with pytest.raises(RuntimeError, match="openai"):
+        mod.QwenTranslator(api_key="dummy-key-for-ci-test")

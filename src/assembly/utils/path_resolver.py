@@ -13,7 +13,7 @@ import os
 import string
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 
@@ -43,8 +43,9 @@ def _list_system_drives() -> List[str]:
     drives: List[str] = []
     if PROJECT_ROOT.drive:
         drives.append(PROJECT_ROOT.drive.rstrip("\\/"))
-    if hasattr(os, "listdrives"):
-        raw_drives = os.listdrives()
+    listdrives_fn: Optional[Callable[[], Sequence[str]]] = getattr(os, "listdrives", None)
+    if callable(listdrives_fn):
+        raw_drives = [str(item) for item in listdrives_fn()]
     else:
         raw_drives = _list_windows_drives_win32()
     for d in raw_drives:

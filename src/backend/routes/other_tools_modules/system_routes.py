@@ -75,7 +75,7 @@ async def open_local_path(req: OpenPathRequest):
         raise HTTPException(status_code=404, detail=f"路径不存在: {target}")
 
     try:
-        if sys.platform.startswith("win"):
+        if sys.platform == "win32":
             if target.is_file():
                 ot.subprocess.Popen(["explorer.exe", f"/select,{target}"])
             else:

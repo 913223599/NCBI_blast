@@ -3,12 +3,12 @@
 PhyloArchiveStore - 独立 SQLite 元数据仓库与物理工作区管理
 完全独立于旧版 tree_history 与 tree_results 目录。
 """
-import inspect
 import logging
 import os
 import shutil
 import sqlite3
 import stat
+import sys
 import threading
 import time
 import zipfile
@@ -36,14 +36,6 @@ def _force_remove_file(path: Path) -> None:
     path.unlink()
 
 
-def _rmtree_supports_onexc() -> bool:
-    """判断当前运行时的 shutil.rmtree 是否支持 onexc 参数 (Python 3.12+)。"""
-    try:
-        return "onexc" in inspect.signature(shutil.rmtree).parameters
-    except Exception:
-        return False
-
-
 def _rmtree_readonly(path: Path, retries: int = 3, retry_delay: float = 0.15) -> bool:
     """递归删除目录，兼容 Python <3.12 (onerror) 与 >=3.12 (onexc)，并容忍短暂句柄占用。"""
     if not path.exists():
@@ -58,10 +50,10 @@ def _rmtree_readonly(path: Path, retries: int = 3, retry_delay: float = 0.15) ->
 
     for attempt in range(max(1, retries)):
         try:
-            if _rmtree_supports_onexc():
+            if sys.version_info >= (3, 12):
                 shutil.rmtree(path, onexc=_on_error)
             else:
-                shutil.rmtree(path, onerror=_on_error)  # type: ignore[call-arg]
+                shutil.rmtree(path, onerror=_on_error)
             if not path.exists():
                 return True
         except OSError as exc:

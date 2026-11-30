@@ -6,6 +6,7 @@ import queue
 import re
 import shutil
 import sqlite3
+import sys
 import threading
 import time
 from contextlib import closing
@@ -791,7 +792,8 @@ class BlastManager:
         try:
             p = Path(path).resolve()
             if p.exists() and p.is_dir():
-                os.startfile(p)
+                if sys.platform == "win32":
+                    os.startfile(str(p))
                 return True
         except Exception as e:
             self.logger.error(f"Failed to open directory {path}: {e}")
