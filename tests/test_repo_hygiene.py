@@ -329,15 +329,29 @@ def test_frontend_i18n_keys_exist_in_zh_and_en_locales():
 
 def test_version_single_source_brand_citations_and_three_types_alignment():
     import json
+    from src.utils.app_metadata import get_app_version
 
     version_meta = json.loads((PROJECT_ROOT / "version.json").read_text(encoding="utf-8"))
     expected_version = version_meta["version"]
     assert version_meta["name"] == "NCBI Bio-Station"
     assert re.match(r"^\d+\.\d+\.\d+", expected_version)
+    assert get_app_version() == expected_version
 
     for pkg_rel in ("package.json", "electron-shell/package.json", "src/web-next/package.json"):
         pkg = json.loads((PROJECT_ROOT / pkg_rel).read_text(encoding="utf-8"))
         assert pkg.get("version") == expected_version, f"{pkg_rel} 版本未与 version.json 对齐"
+
+    # 严禁在版本读取模块中残留任何硬编码应用版本号字面量（仅允许 0.0.0-dev 占位兜底）
+    hardcoded_semver_re = re.compile(r"""['"][1-9]\d*\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?['"]""")
+    for src_rel in (
+        "src/utils/app_metadata.py",
+        "electron-shell/main.js",
+        "electron-shell/electron-builder.config.js",
+        "src/web-next/src/utils/appMeta.ts",
+    ):
+        src_text = (PROJECT_ROOT / src_rel).read_text(encoding="utf-8")
+        matched = hardcoded_semver_re.findall(src_text)
+        assert not matched, f"{src_rel} 存在硬编码版本号字面量: {matched}"
 
     web_pkg = json.loads((PROJECT_ROOT / "src" / "web-next" / "package.json").read_text(encoding="utf-8"))
     three_ver = str(web_pkg["dependencies"]["three"]).lstrip("^~")

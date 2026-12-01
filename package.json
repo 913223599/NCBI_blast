@@ -1,12 +1,15 @@
 {
   "name": "ncbi-blast-root",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "private": true,
   "scripts": {
     "dev": "npm run dev --prefix src/web-next",
     "build": "npm run build --prefix src/web-next",
     "preview": "npm run preview --prefix src/web-next",
     "test": "npm run test --prefix src/web-next -- --run",
-    "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify_all.ps1"
+    "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify_all.ps1",
+    "version:check": "node scripts/sync_version.mjs --check",
+    "version:sync": "node scripts/sync_version.mjs --write",
+    "version:bump": "node scripts/sync_version.mjs --bump"
   }
 }

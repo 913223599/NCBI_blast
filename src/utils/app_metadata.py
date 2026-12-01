@@ -16,14 +16,14 @@ VERSION_FILE = PROJECT_ROOT / "version.json"
 
 DEFAULT_METADATA: Dict[str, str] = {
     "name": "NCBI Bio-Station",
-    "version": "2.3.0",
+    "version": "0.0.0-dev",
     "description": "Local-First Bioinformatics Research Workstation",
 }
 
 
 @lru_cache(maxsize=1)
 def get_app_metadata() -> Dict[str, str]:
-    """读取并返回应用元数据字典（UTF-8）。"""
+    """读取并返回应用元数据字典（UTF-8，唯一事实源为根目录 version.json）。"""
     meta = dict(DEFAULT_METADATA)
     if VERSION_FILE.is_file():
         try:
@@ -34,7 +34,9 @@ def get_app_metadata() -> Dict[str, str]:
                     if isinstance(val, str) and val.strip():
                         meta[key] = val.strip()
         except Exception as exc:
-            logger.debug("读取 version.json 元信息失败，回退默认值: %s", exc)
+            logger.warning("读取 version.json 元信息失败，回退开发占位版本号: %s", exc)
+    else:
+        logger.warning("未找到根目录 version.json (%s)，回退开发占位版本号", VERSION_FILE)
     return meta
 
 

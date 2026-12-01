@@ -10,8 +10,13 @@ const versionMeta = JSON.parse(
   fs.readFileSync(path.join(repoRoot, 'version.json'), 'utf-8')
 )
 
-const productName = versionMeta.name || 'NCBI Bio-Station'
-const appVersion = versionMeta.version || '2.3.0'
+const productName = typeof versionMeta.name === 'string' && versionMeta.name.trim()
+  ? versionMeta.name.trim()
+  : 'NCBI Bio-Station'
+const appVersion = typeof versionMeta.version === 'string' ? versionMeta.version.trim() : ''
+if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(appVersion)) {
+  throw new Error(`version.json 缺少有效的语义化版本号: ${JSON.stringify(versionMeta.version)}`)
+}
 
 /** @type {import('electron-builder').Configuration} */
 module.exports = {

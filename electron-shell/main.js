@@ -54,18 +54,27 @@ for (const [level, method] of [['INFO', 'log'], ['WARN', 'warn'], ['ERROR', 'err
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 
 function loadAppMetadata() {
-    const fallback = { name: 'NCBI Bio-Station', version: '2.3.0' };
-    try {
-        const versionPath = path.join(PROJECT_ROOT, 'version.json');
-        if (fs.existsSync(versionPath)) {
+    const runtimeVersion =
+        app && typeof app.getVersion === 'function' ? app.getVersion() : '';
+    const fallback = {
+        name: 'NCBI Bio-Station',
+        version: runtimeVersion || '0.0.0-dev',
+    };
+    const candidates = [path.join(PROJECT_ROOT, 'version.json')];
+    if (process.resourcesPath) {
+        candidates.push(path.join(process.resourcesPath, 'version.json'));
+    }
+    for (const versionPath of candidates) {
+        try {
+            if (!fs.existsSync(versionPath)) continue;
             const parsed = JSON.parse(fs.readFileSync(versionPath, 'utf-8'));
             return {
                 name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim() : fallback.name,
                 version: typeof parsed.version === 'string' && parsed.version.trim() ? parsed.version.trim() : fallback.version,
             };
+        } catch (err) {
+            console.warn('[Electron] 读取 version.json 失败，尝试下一个候选或回退:', err && err.message ? err.message : err);
         }
-    } catch (err) {
-        console.warn('[Electron] 读取 version.json 失败，使用默认元信息:', err && err.message ? err.message : err);
     }
     return fallback;
 }
