@@ -179,7 +179,7 @@ function getDisplayName(fullPath: string) {
           {{ detectedPackageInfo?.file_name || getDisplayName(detectedZip) }}
         </div>
         <div class="pkg-meta-desc">
-          包含 <strong>{{ detectedPackageInfo?.fastq_count || '多' }} 个</strong> 独立采样点位的原始 Reads，采用多核并行与分片落盘保护。
+          包含 <strong>{{ detectedPackageInfo?.fastq_count || '多' }} 个</strong> 独立采样点位的原始 Reads，支持多核并行分析。
         </div>
 
         <button type="button" class="btn-open-diversity-board" @click="emit('openDiversityModal', detectedZip || undefined)">

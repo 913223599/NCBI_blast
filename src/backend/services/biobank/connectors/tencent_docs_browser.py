@@ -608,6 +608,8 @@ class TencentDocsBrowserConnector(BaseDocConnector):
     def _export_sheets_with_browser(
         self,
         config: Dict[str, Any],
+        *,
+        force_refresh: bool = False,
     ) -> List[Tuple[SheetMeta, TabularDataset]]:
         status = self.get_login_status(config)
         if not status.get("logged_in"):
@@ -621,9 +623,10 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         profile_name = _sanitize_profile_name(config.get("profile_name"))
         profile_dir = self.get_profile_dir(profile_name)
 
-        cached = self._read_cached_export(profile_dir, normalized_url)
-        if cached is not None:
-            return cached
+        if not force_refresh:
+            cached = self._read_cached_export(profile_dir, normalized_url)
+            if cached is not None:
+                return cached
 
         timeout_sec = max(15, int(str(config.get("export_timeout_sec") or "45").strip() or "45"))
         try:
@@ -785,10 +788,24 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         self,
         config: Dict[str, Any],
         secrets: Dict[str, str],
+        **kwargs: Any,
     ) -> List[SheetMeta]:
         del secrets
-        sheets = self._export_sheets_with_browser(config)
-        return [meta for meta, _ in sheets]
+        from ..strain_sheet_normalizer import ALL_STRAIN_SHEETS_ID, is_summary_sheet_title
+
+        force_refresh = bool(kwargs.get("force_refresh", False))
+        sheets = self._export_sheets_with_browser(config, force_refresh=force_refresh)
+        metas = [meta for meta, _ in sheets]
+        strain_sheets = [meta for meta, ds in sheets if not is_summary_sheet_title(meta.title) and ds.headers]
+        if len(sheets) > 1 and strain_sheets:
+            aggregate = SheetMeta(
+                sheet_id=ALL_STRAIN_SHEETS_ID,
+                title=f"全部菌株分表合并 (自动跳过编码汇总，共 {len(strain_sheets)} 表)",
+                row_count=sum(m.row_count for m in strain_sheets),
+                col_count=max((m.col_count for m in strain_sheets), default=0),
+            )
+            return [aggregate, *metas]
+        return metas
 
     def fetch_sheet(
         self,
@@ -797,10 +814,17 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         sheet_id: Optional[str] = None,
         **kwargs: Any,
     ) -> TabularDataset:
-        del secrets, kwargs
-        sheets = self._export_sheets_with_browser(config)
+        del secrets
+        from ..strain_sheet_normalizer import ALL_STRAIN_SHEETS_ID, merge_strain_workbook_sheets
+
+        force_refresh = bool(kwargs.get("force_refresh", False))
+        sheets = self._export_sheets_with_browser(config, force_refresh=force_refresh)
         if not sheets:
             raise ValueError("未从导出的工作簿中解析到任何有效工作表。")
+        if sheet_id == ALL_STRAIN_SHEETS_ID:
+            target_url = _resolve_target_doc_url(config)
+            normalized_url = str(parse_online_doc_url(target_url)["normalized_url"])
+            return merge_strain_workbook_sheets(sheets, source_url=normalized_url)
         if sheet_id and sheet_id != "default":
             for meta, ds in sheets:
                 if meta.sheet_id == sheet_id or meta.title == sheet_id:

@@ -58,7 +58,7 @@
   "placeholder_model_name": "Display Name",
   "set_ai_desc": "Configure DashScope API for biological term translation.",
   "set_ai_model": "Select AI Model",
-  "set_ai_model_desc": "Select the underlying LLM engine for translation",
+  "set_ai_model_desc": "Select the AI model for translation",
   "set_ai_pan": "AI & Translation",
   "set_ai_title": "AI Translation Config",
   "set_api_key": "API Key",

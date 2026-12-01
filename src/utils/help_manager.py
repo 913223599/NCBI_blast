@@ -59,29 +59,36 @@ class HelpManager:
         """
         raw_structure: List[Dict[str, Any]] = [
             {
-                "category": "入门指南",
+                "category": "入门与环境",
                 "topics": [
                     {"id": "quick_start", "title": "快速入门"},
+                    {"id": "startup_and_troubleshooting", "title": "启动部署与环境排查"},
                 ]
             },
             {
-                "category": "核心分析流程",
+                "category": "序列、组装与深度分析",
                 "topics": [
-                    {"id": "local_blast", "title": "本地 BLAST 与比对"},
-                    {"id": "genome_assembly", "title": "NGCS 基因组拼接"},
-                    {"id": "analysis_workbench", "title": "组装后深度分析"},
-                    {"id": "figure_studio", "title": "科研绘图工坊"},
+                    {"id": "local_blast", "title": "本地 BLAST 与 16S 多样性"},
+                    {"id": "genome_assembly", "title": "NGCS 基因组拼接组装"},
+                    {"id": "analysis_workbench", "title": "组装后分析工作台"},
+                    {"id": "figure_studio", "title": "系统发育与科研绘图工坊"},
+                ]
+            },
+            {
+                "category": "菌毒种库与实验室自动化",
+                "topics": [
                     {"id": "strain_bank", "title": "菌毒种库与冻存管理"},
-                    {"id": "automation_pipelines", "title": "自动化流水线"},
+                    {"id": "strain_preservation_and_coding", "title": "批量保藏、属码规则与盒位排布"},
+                    {"id": "strain_matching_and_sync", "title": "配型谱与在线表格同步"},
+                    {"id": "automation_pipelines", "title": "邮件注释与生工 16S 流水线"},
                 ]
             },
             {
-                "category": "数据与系统设置",
+                "category": "数据、词典与系统设置",
                 "topics": [
-                    {"id": "database_manager", "title": "数据库管理"},
-                    {"id": "history", "title": "任务历史"},
-                    {"id": "settings", "title": "参数设置"},
-                    {"id": "translation_debugger", "title": "翻译调试器"},
+                    {"id": "database_manager", "title": "本地数据库部署与建库"},
+                    {"id": "history", "title": "分析历史与任务中心"},
+                    {"id": "settings", "title": "系统设置与在线更新"},
                 ]
             }
         ]

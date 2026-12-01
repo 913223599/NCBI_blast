@@ -76,16 +76,22 @@ function getReadinessLevel(sampleId: string): 'full' | 'sequence_only' | 'unsequ
 
 function getReadinessTooltip(sampleId: string): string {
   const info = getReadinessInfo(sampleId)
-  if (!info) return '未建档 / 未测序 (unsequenced)'
-  const parts = [`就绪状态: ${info.readinessLevel}`]
+  if (!info) return '未建档 / 未测序'
+  const levelText =
+    info.readinessLevel === 'full'
+      ? 'WGS+注释'
+      : info.readinessLevel === 'sequence_only'
+        ? '仅序列'
+        : '未测序'
+  const parts = [`测序状态: ${levelText}`]
   if (info.seqLen !== null && info.seqLen > 0) {
-    parts.push(`seq_len: ${info.seqLen} bp`)
+    parts.push(`序列长度: ${info.seqLen} bp`)
   }
   if (info.phageMorphotype) {
-    parts.push(`morphotype: ${info.phageMorphotype}`)
+    parts.push(`尾部形态: ${info.phageMorphotype}`)
   }
   if (info.defenseCount !== null) {
-    parts.push(`defense_count: ${info.defenseCount}`)
+    parts.push(`防御系统数: ${info.defenseCount}`)
   }
   return parts.join(' | ')
 }

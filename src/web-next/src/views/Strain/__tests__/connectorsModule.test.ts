@@ -26,6 +26,11 @@ const mockBridge = {
   buildConnectorOAuthUrl: vi.fn(),
   exchangeConnectorOAuthCode: vi.fn(),
   listConnectorSheets: vi.fn(),
+  updateConnectorAutoSync: vi.fn(),
+  checkConnectorNow: vi.fn(),
+  getBiobankSyncSchedulerStatus: vi.fn(),
+  pauseBiobankSyncScheduler: vi.fn(),
+  resumeBiobankSyncScheduler: vi.fn(),
   parseOnlineDocUrl: vi.fn(),
   getBrowserLoginStatus: vi.fn(),
   openBrowserLogin: vi.fn(),
@@ -281,6 +286,42 @@ describe('W2-C 在线文档与数据插件子工作台', () => {
     mockBridge.listBiobankConnectors.mockResolvedValue({ connectors: makeSampleConnectors() })
     mockBridge.listBiobankSyncRuns.mockResolvedValue({ runs: makeSampleRuns() })
     mockBridge.getBrowserLoginStatus.mockResolvedValue({ ok: true, status: { logged_in: false } })
+    mockBridge.getBiobankSyncSchedulerStatus.mockResolvedValue({
+      running: true,
+      paused: false,
+      active_connector_id: null,
+      tick_interval_sec: 30,
+      scheduled_connectors: [],
+    })
+    mockBridge.pauseBiobankSyncScheduler.mockResolvedValue({
+      running: true,
+      paused: true,
+      active_connector_id: null,
+      tick_interval_sec: 30,
+      scheduled_connectors: [],
+    })
+    mockBridge.resumeBiobankSyncScheduler.mockResolvedValue({
+      running: true,
+      paused: false,
+      active_connector_id: null,
+      tick_interval_sec: 30,
+      scheduled_connectors: [],
+    })
+    mockBridge.updateConnectorAutoSync.mockResolvedValue({
+      connector: {
+        ...makeSampleConnectors()[0]!,
+        auto_sync_enabled: true,
+        sync_interval_minutes: 15,
+      },
+    })
+    mockBridge.checkConnectorNow.mockResolvedValue({
+      ok: true,
+      connector_id: 'conn_qq_01',
+      changed: false,
+      status: 'unchanged',
+      total_rows: 12,
+      run: null,
+    })
     mockBridge.listMatchingPanels.mockResolvedValue({
       items: [
         {
@@ -873,5 +914,146 @@ describe('W2-C 在线文档与数据插件子工作台', () => {
         doc_url: 'https://saas.docs.qq.com/sheet/DExampleSheetId0001',
       })
     )
+  })
+
+  it('定期变更检测调度条暂停恢复、立即查新同步与多表默认合并选中', async () => {
+    const strainConnector: BiobankConnectorRecord = {
+      id: 'conn_strain_online',
+      plugin_id: 'tencent_docs_browser',
+      name: '在线菌株入库总表',
+      enabled: true,
+      target_type: 'strain_records',
+      config: { doc_url: 'https://saas.docs.qq.com/sheet/DExampleSheetId0001', file_id: 'DExampleSheetId0001' },
+      masked_secrets: {},
+      mapping_profile: {},
+      last_sync_status: 'completed',
+      last_sync_at: '2026-12-01T10:00:00Z',
+      last_error: null,
+      auto_sync_enabled: false,
+      sync_interval_minutes: 30,
+      last_change_status: 'never',
+      created_at: '2026-12-01T08:00:00Z',
+      updated_at: '2026-12-01T10:00:00Z',
+    }
+    mockBridge.listBiobankConnectors.mockResolvedValue({ connectors: [strainConnector] })
+    mockBridge.listConnectorSheets.mockResolvedValue({
+      sheets: [
+        { sheet_id: '__all_strain_sheets__', title: '全部菌株分表合并 (自动跳过编码汇总，共 19 表)', row_count: 503, col_count: 20 },
+        { sheet_id: 'sheet_0', title: '编码汇总', row_count: 20, col_count: 5 },
+        { sheet_id: 'sheet_1', title: 'HJBV', row_count: 50, col_count: 19 },
+      ],
+    })
+    mockBridge.checkConnectorNow.mockResolvedValueOnce({
+      ok: true,
+      connector_id: 'conn_strain_online',
+      changed: true,
+      status: 'synced',
+      total_rows: 503,
+      run: {
+        id: 'run_strain_1',
+        connector_id: 'conn_strain_online',
+        target_type: 'strain_records',
+        panel_id: null,
+        status: 'completed',
+        total_rows: 503,
+        inserted_count: 503,
+        updated_count: 0,
+        conflict_count: 0,
+        skipped_count: 0,
+        snapshot_rel_path: 'storage/biobank/snapshots/conn_strain_online/run_strain_1.json',
+        diff_summary: null,
+        error_message: null,
+        started_at: '2026-12-01T10:00:00Z',
+        finished_at: '2026-12-01T10:00:02Z',
+      },
+    })
+
+    const wrapper = mount(ConnectorsModule)
+    await flushPromises()
+
+    // 1. 调度器状态条暂停切换
+    expect(wrapper.find('[data-testid="biobank-scheduler-banner"]').text()).toContain('运行中')
+    await wrapper.find('[data-testid="biobank-scheduler-toggle-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockBridge.pauseBiobankSyncScheduler).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="biobank-scheduler-banner"]').text()).toContain('已暂停')
+
+    // 2. 开启定期自动检查与更改间隔
+    await wrapper.find(`[data-testid="connector-autosync-toggle-${strainConnector.id}"]`).setValue(true)
+    await flushPromises()
+    expect(mockBridge.updateConnectorAutoSync).toHaveBeenCalledWith(
+      strainConnector.id,
+      expect.objectContaining({
+        auto_sync_enabled: true,
+        sync_interval_minutes: 30,
+        auto_sync_sheet_id: '__all_strain_sheets__',
+      })
+    )
+
+    // 3. 点击立即检查并同步，触发建库并刷新全库缓存
+    await wrapper.find(`[data-testid="connector-check-now-${strainConnector.id}"]`).trigger('click')
+    await flushPromises()
+    expect(mockBridge.checkConnectorNow).toHaveBeenCalledWith(strainConnector.id, { force_refresh: true })
+    expect(mockInitFromDatabase).toHaveBeenCalledWith(true)
+    expect(mockShowNotification).toHaveBeenCalledWith(expect.stringContaining('新增 503 条'), 'success')
+
+    // 4. 打开向导抽屉，在 strain_records 模式下自动默认选中 __all_strain_sheets__
+    await wrapper.find(`[data-testid="connector-sync-${strainConnector.id}"]`).trigger('click')
+    await flushPromises()
+    const sheetSelect = wrapper.find('[data-testid="sync-sheet-select"]').element as HTMLSelectElement
+    expect(sheetSelect.value).toBe('__all_strain_sheets__')
+  })
+
+  it('SyncPreviewDrawer 在 strain_records 模式下支持 country 与 original_code 列映射及预览', async () => {
+    mockBridge.previewBiobankSync.mockResolvedValue({
+      connector_id: 'conn_clip_01',
+      target_type: 'strain_records',
+      layout_mode: 'long_table',
+      detected_headers: ['菌株编号', '物种', '原编号', '采集地区', '分离来源', '宿主', '入库时间'],
+      total_rows: 1,
+      counts: { insert: 1, update: 0, conflict: 0, skip: 0 },
+      preview_items: [
+        {
+          action: 'insert',
+          external_row_key: 'HJBV0017',
+          summary: 'HJBV0017',
+          data: {
+            sample_code: 'HJBV0017',
+            species: '副溶血弧菌',
+            strain: 'RAW-07',
+            original_code: 'RAW-07',
+            sample_type: 'Bacteria',
+            country: '山东烟台',
+            source: '海水',
+            host: '对虾',
+            collection_date: '2026-12-01',
+            storage_location: 'HJBV-AA-49~51',
+          },
+        },
+      ],
+    })
+
+    const wrapper = mount(SyncPreviewDrawer, {
+      props: {
+        open: true,
+        connector: {
+          ...makeSampleConnectors()[1]!,
+          target_type: 'strain_records',
+        },
+        panels: [],
+      },
+    })
+    await flushPromises()
+
+    await wrapper.find('[data-testid="sync-clipboard-textarea"]').setValue('菌株编号\t物种\nHJBV0017\t副溶血弧菌')
+    await wrapper.find('[data-testid="sync-preview-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('#map-country').exists()).toBe(true)
+    expect(wrapper.find('#map-original_code').exists()).toBe(true)
+    expect(wrapper.text()).toContain('HJBV0017')
+    expect(wrapper.text()).toContain('RAW-07')
+    expect(wrapper.text()).toContain('山东烟台')
+    expect(wrapper.text()).toContain('对虾')
   })
 })

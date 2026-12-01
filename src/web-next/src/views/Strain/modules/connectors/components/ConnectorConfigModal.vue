@@ -97,7 +97,7 @@ const pluginSetupGuide = computed<SetupGuideContent>(() => {
     return {
       title: '腾讯文档扫码直连填写引导（推荐：无需企业管理员审批）',
       steps: [
-        '1. 在上方粘贴文档链接并点击「智能识别并预填」（支持 saas.docs.qq.com 企业版与 docs.qq.com 个人版）。',
+        '1. 在上方粘贴文档链接并点击「识别并预填」（支持 saas.docs.qq.com 企业版与 docs.qq.com 个人版）。',
         '2. 点击底部「保存并打开浏览器扫码登录」，在弹出的浏览器窗口中用微信或企业微信扫码授权。',
         '3. 登录态将自动保存在本地档案中，之后即可返回列表点击「向导同步」读取工作表并入库。',
       ],
@@ -106,11 +106,11 @@ const pluginSetupGuide = computed<SetupGuideContent>(() => {
   }
   if (pid === 'tencent_docs_openapi') {
     return {
-      title: '腾讯文档 OpenAPI V2 参数获取与防错引导',
+      title: '腾讯文档 OpenAPI V2 参数说明',
       steps: [
-        '1. 文档 File ID：请填链接 /sheet/<FileID> 后的纯文档 ID（例如 DExampleSheetId0001），也可直接粘贴完整链接由系统自动剥离。',
-        '2. Client ID / Client Secret：仅由企业管理员在【腾讯文档开放平台】申请并获批的自建应用可见；请注意：腾讯云 OneID (oauth2.account.tencent.com) 是企业统一登录应用平台，不是腾讯文档开放平台。',
-        '3. 高级/开发者参数保持默认（OAuth2 授权/Token/OpenAPI 地址勿替换为 OneID 地址）；Access Token、Refresh Token 与 Open ID 保持留空，授权完成后会自动写入。',
+        '1. 文档 File ID：填写链接中 /sheet/ 后的文档 ID，或直接粘贴完整链接自动提取。',
+        '2. Client ID / Client Secret：在腾讯文档开放平台创建企业自建应用获取，请勿与腾讯云 OneID 混淆。',
+        '3. 高级参数保持默认即可；Token 与 Open ID 留空，授权完成后会自动写入。',
       ],
       tip: '若贵单位仅开通了 OneID 而未获批腾讯文档 OpenAPI 应用，请点击右上方按钮改用「腾讯文档扫码直连」。',
     }
@@ -315,7 +315,7 @@ async function handleParseOnlineUrl(): Promise<void> {
         }
       }
     }
-    appStore.showNotification('已完成在线链接识别并预填核心参数', 'success')
+    appStore.showNotification('已完成在线链接识别并预填参数', 'success')
   } finally {
     urlParseBusy.value = false
   }
@@ -564,18 +564,18 @@ function handleDialogClose(): void {
             {{ isEditing ? '编辑数据源连接器' : '新建数据源连接器' }}
           </h3>
           <p class="modal-subtitle">
-            所有密钥字段仅在后端加密隔离存储，前端仅显示脱敏掩码。
+            密钥仅加密保存在本地，界面不显示明文。
           </p>
         </div>
         <button type="button" class="wb-btn-outline" @click="emit('close')">关闭</button>
       </header>
 
       <div class="wb-dialog-body modal-body">
-        <!-- 智能粘贴在线文档链接栏 -->
+        <!-- 粘贴在线文档链接栏 -->
         <section class="smart-url-box" data-testid="smart-url-parser-box">
           <div class="smart-url-header">
             <label for="smart-url-input" class="smart-url-title">
-              智能粘贴在线文档链接（自动识别腾讯文档个人/企业版与飞书多维表格并预填参数）
+              粘贴在线文档链接（自动识别腾讯文档与飞书多维表格并预填参数）
             </label>
           </div>
           <div class="smart-url-row">
@@ -584,7 +584,7 @@ function handleDialogClose(): void {
               @keydown="handleQuickUrlKeydown" />
             <button type="button" class="wb-btn-primary" :disabled="urlParseBusy || !quickUrlInput.trim()"
               data-testid="smart-url-parse-btn" @click="handleParseOnlineUrl">
-              {{ urlParseBusy ? '识别中...' : '智能识别并预填' }}
+              {{ urlParseBusy ? '识别中...' : '识别并预填' }}
             </button>
           </div>
           <p v-if="urlParseNotes" class="smart-url-notes" data-testid="smart-url-notes">
@@ -617,8 +617,8 @@ function handleDialogClose(): void {
             <label for="connector-target-select" class="field-label">目标数据模型</label>
             <select id="connector-target-select" v-model="formTargetType" class="wb-select"
               data-testid="connector-target-select">
-              <option value="matching_assays">配型谱 (matching_assays)</option>
-              <option value="strain_records">菌毒种台账 (strain_records)</option>
+              <option value="matching_assays">配型谱</option>
+              <option value="strain_records">菌毒种台账</option>
             </select>
           </div>
 
@@ -636,7 +636,7 @@ function handleDialogClose(): void {
             <h4 class="section-heading">{{ pluginSetupGuide.title }}</h4>
             <button v-if="formPluginId === 'tencent_docs_openapi' && !isEditing" type="button" class="wb-btn-outline"
               data-testid="switch-to-browser-plugin-btn" @click="handleQuickSwitchPlugin('tencent_docs_browser')">
-              无管理员权限？一键改用腾讯文档扫码直连
+              无管理员权限？改用腾讯文档扫码直连
             </button>
           </div>
           <ul class="setup-guide-list">
@@ -650,7 +650,7 @@ function handleDialogClose(): void {
         </section>
 
         <section v-if="schemaFields.length > 0" class="schema-section">
-          <h4 class="section-heading">插件核心参数配置</h4>
+          <h4 class="section-heading">连接参数配置</h4>
           <div class="schema-fields">
             <ConfigFieldRow v-for="field in basicSchemaFields" :key="field.key" :field="field"
               :model-value="configValues[field.key]" :secret-value="secretValues[field.key]"

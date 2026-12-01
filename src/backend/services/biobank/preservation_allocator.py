@@ -1,0 +1,556 @@
+# -*- coding: utf-8 -*-
+"""
+实验室新规则菌株编号、属码路由、空缺优先冻存盒算号与标签打印契约引擎。
+
+纯计算与协议模块（无 Playwright 副作用），直接服务于保藏工作台、规则页与远端写回器。
+"""
+from __future__ import annotations
+
+import re
+from abc import ABC, abstractmethod
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from .strain_sheet_normalizer import BUILTIN_GENUS_RULES
+
+STANDARD_PRESERVATION_HEADERS: Tuple[str, ...] = (
+    "编号",
+    "标识",
+    "种名",
+    "保存位置",
+    "入库时间",
+    "菌株来源",
+    "宿主样本",
+    "毒力基因",
+    "最适培养温度",
+    "选择性平板1菌落特征",
+    "选择性平板2菌落特征",
+    "氧化酶实验",
+    "触媒实验",
+    "是否验证",
+    "是否测序",
+    "是否为扩增宿主",
+    "原编号（其他来源需填）",
+    "能否被裂解",
+    "裂解phage编号",
+)
+
+_GENUS_CODE_RE = re.compile(r"^([A-Z]{4}|ZJ)$")
+
+
+def index_to_box_code(box_index: int) -> str:
+    """将 0-based 冻存盒序号转为两位及以上大写字母盒号（0->AA, 25->AZ, 26->BA）。"""
+    if box_index < 0:
+        raise ValueError(f"box_index 不能为负数: {box_index}")
+    high = box_index // 26
+    low = box_index % 26
+    return f"{chr(65 + high)}{chr(65 + low)}"
+
+
+def serial_to_box_location(genus_code: str, serial: int) -> Dict[str, Any]:
+    """根据属码与 1-based 流水号计算标准编号、盒号、3 连管孔位与完整位置文本。"""
+    clean_genus = str(genus_code or "").strip().upper()
+    if not clean_genus:
+        raise ValueError("genus_code 不能为空")
+    if serial < 1:
+        raise ValueError(f"serial 必须 >= 1，当前为 {serial}")
+
+    box_index = (serial - 1) // 33
+    in_box_index = (serial - 1) % 33
+    start_slot = in_box_index * 3 + 1
+    tube_slots = [f"{start_slot + offset:02d}" for offset in range(3)]
+    slot_range = f"{tube_slots[0]}~{tube_slots[2]}"
+    box_code = index_to_box_code(box_index)
+    box_id = f"{clean_genus}-{box_code}"
+    position = f"{box_id}-{slot_range}"
+    sample_code = f"{clean_genus}{serial:04d}"
+    return {
+        "sample_code": sample_code,
+        "genus_code": clean_genus,
+        "serial_number": serial,
+        "box_code": box_code,
+        "box_id": box_id,
+        "slot_range": slot_range,
+        "tube_slots": tube_slots,
+        "position": position,
+    }
+
+
+def _extract_chinese_initials_checked(genus_cn: str) -> Tuple[List[str], Optional[str]]:
+    """剥离中文属名尾部'属'并提取前 2 个汉字的拼音首字母大写，缺 pypinyin 时返回明确依赖标识。"""
+    cleaned = str(genus_cn or "").strip()
+    if cleaned.endswith("属") and len(cleaned) > 1:
+        cleaned = cleaned[:-1].strip()
+    hanzi = [ch for ch in cleaned if "\u4e00" <= ch <= "\u9fff"]
+    if not hanzi:
+        return [], None
+    try:
+        from pypinyin import Style, lazy_pinyin  # type: ignore[import-untyped]
+    except ImportError:
+        return [], "pypinyin"
+
+    res = lazy_pinyin("".join(hanzi[:2]), style=Style.FIRST_LETTER)
+    initials: List[str] = []
+    for item in res:
+        token = str(item or "").strip()
+        if token and token[0].isalpha():
+            initials.append(token[0].upper())
+    return initials[:2], None
+
+
+def _extract_chinese_initials(genus_cn: str) -> List[str]:
+    initials, _missing = _extract_chinese_initials_checked(genus_cn)
+    return initials
+
+
+def _extract_latin_genus_word(species_latin: str) -> str:
+    cleaned = str(species_latin or "").strip()
+    if not cleaned:
+        return ""
+    tokens = re.findall(r"[A-Za-z]+", cleaned)
+    for tok in tokens:
+        if tok.lower() in {"candidatus", "sp", "spp", "cf", "aff", "subsp", "var", "strain"}:
+            continue
+        return tok.capitalize()
+    return tokens[0].capitalize() if tokens else ""
+
+
+def _invoke_genus_resolver(
+    genus_resolver: Optional[Callable[[str, str], Dict[str, Any]]],
+    species_cn: str,
+    species_latin: str,
+) -> Tuple[str, str]:
+    if genus_resolver is None:
+        return "", ""
+    res = genus_resolver(str(species_cn or "").strip(), str(species_latin or "").strip())
+    if not isinstance(res, dict):
+        return "", ""
+    cn = str(res.get("genus_cn") or "").strip()
+    latin = _extract_latin_genus_word(str(res.get("genus_latin") or ""))
+    return cn, latin
+
+
+def suggest_genus_code(
+    genus_cn: str,
+    genus_latin: str,
+    existing_codes: Optional[set[str]] = None,
+    *,
+    genus_resolver: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+    species_cn: str = "",
+    species_latin: str = "",
+) -> Dict[str, Any]:
+    """按公式 `[中文属名前2字拼音首字母] + B + [拉丁属名首字母]` 生成 4 位属码建议。"""
+    raw_genus_cn = str(genus_cn or "").strip()
+    raw_genus_latin = _extract_latin_genus_word(genus_latin)
+    sp_cn = str(species_cn or "").strip()
+    sp_latin = str(species_latin or "").strip()
+
+    res_cn, res_latin = "", ""
+    if genus_resolver is not None and (not raw_genus_cn or not raw_genus_latin or sp_cn or sp_latin):
+        res_cn, res_latin = _invoke_genus_resolver(
+            genus_resolver,
+            sp_cn or raw_genus_cn,
+            sp_latin or raw_genus_latin,
+        )
+
+    effective_cn = raw_genus_cn or res_cn
+    latin_word = raw_genus_latin or res_latin or _extract_latin_genus_word(sp_latin)
+
+    if not effective_cn:
+        return {
+            "suggested_code": "",
+            "genus_cn": "",
+            "genus_latin": latin_word,
+            "conflict": False,
+            "formula_note": "未检索到规范中文属名，请人工补全中文属名后自动推导",
+            "needs_manual_genus": True,
+            "missing_dependency": None,
+        }
+
+    cn_initials, missing_dep = _extract_chinese_initials_checked(effective_cn)
+    if missing_dep:
+        return {
+            "suggested_code": "",
+            "genus_cn": effective_cn,
+            "genus_latin": latin_word,
+            "conflict": False,
+            "formula_note": f"缺少 {missing_dep} 依赖，无法自动提取中文属名拼音首字母",
+            "needs_manual_genus": False,
+            "missing_dependency": missing_dep,
+        }
+
+    if len(cn_initials) < 2:
+        return {
+            "suggested_code": "",
+            "genus_cn": effective_cn,
+            "genus_latin": latin_word,
+            "conflict": False,
+            "formula_note": "未检索到规范中文属名（至少需要2个汉字），请人工补全中文属名后自动推导",
+            "needs_manual_genus": True,
+            "missing_dependency": None,
+        }
+
+    if not latin_word:
+        return {
+            "suggested_code": "",
+            "genus_cn": effective_cn,
+            "genus_latin": "",
+            "conflict": False,
+            "formula_note": "未检索到规范拉丁属名，请补全拉丁属名后自动推导",
+            "needs_manual_genus": True,
+            "missing_dependency": None,
+        }
+
+    latin_initial = latin_word[0].upper()
+    candidate = f"{cn_initials[0]}{cn_initials[1]}B{latin_initial}"
+    existing = {c.upper() for c in (existing_codes or set())}
+    conflict = candidate in existing
+    return {
+        "suggested_code": candidate,
+        "genus_cn": effective_cn,
+        "genus_latin": latin_word,
+        "conflict": conflict,
+        "formula_note": f"{cn_initials[0]}{cn_initials[1]}(中文首字母) + B + {latin_initial}(拉丁首字母)",
+        "needs_manual_genus": False,
+        "missing_dependency": None,
+    }
+
+
+def resolve_species_to_genus(
+    species_cn: str,
+    species_latin: str,
+    rules: Sequence[Dict[str, Any]],
+    *,
+    genus_resolver: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """双路（词典解析属名 -> 拉丁属名优先 -> 中文属名关键词）将菌株种名映射至实验室属码分表。"""
+    cn_text = str(species_cn or "").strip()
+    latin_raw = str(species_latin or "").strip()
+    res_cn, res_latin = _invoke_genus_resolver(genus_resolver, cn_text, latin_raw)
+
+    effective_latin = res_latin or _extract_latin_genus_word(latin_raw)
+    latin_word = effective_latin.lower()
+    existing_codes = {str(r.get("genus_code") or "").upper() for r in rules}
+
+    if latin_word:
+        for rule in rules:
+            rule_latin = str(rule.get("genus_latin") or "").strip().lower()
+            if rule_latin and rule_latin == latin_word:
+                return {
+                    "matched": True,
+                    "genus_code": str(rule["genus_code"]),
+                    "genus_cn": str(rule.get("genus_cn") or ""),
+                    "genus_latin": str(rule.get("genus_latin") or ""),
+                    "sheet_name": str(rule.get("sheet_name") or rule["genus_code"]),
+                    "match_basis": "latin",
+                    "suggested_rule": None,
+                }
+
+    cn_candidates: List[str] = []
+    if res_cn:
+        cn_candidates.append(res_cn)
+    if cn_text and cn_text not in cn_candidates:
+        cn_candidates.append(cn_text)
+
+    if cn_candidates:
+        sorted_rules = sorted(
+            rules,
+            key=lambda item: len(str(item.get("genus_cn") or "").rstrip("属")),
+            reverse=True,
+        )
+        for cand_cn in cn_candidates:
+            cand_stem = cand_cn.rstrip("属")
+            for rule in sorted_rules:
+                code = str(rule.get("genus_code") or "")
+                if code == "ZJ":
+                    continue
+                cn_stem = str(rule.get("genus_cn") or "").strip().rstrip("属")
+                if not cn_stem:
+                    continue
+                if cn_stem == cand_stem or cn_stem in cand_cn:
+                    return {
+                        "matched": True,
+                        "genus_code": code,
+                        "genus_cn": str(rule.get("genus_cn") or ""),
+                        "genus_latin": str(rule.get("genus_latin") or ""),
+                        "sheet_name": str(rule.get("sheet_name") or code),
+                        "match_basis": "chinese",
+                        "suggested_rule": None,
+                    }
+
+    # 仅当词典解析出规范中文属名，或输入本身明确以“属”结尾时才自动推导 4 位属码；
+    # 严禁截完整物种中文名去凑前两个字。
+    resolved_genus_cn = res_cn or (cn_text if cn_text.endswith("属") and len(cn_text) > 1 else "")
+    suggested = suggest_genus_code(
+        resolved_genus_cn,
+        effective_latin,
+        existing_codes=existing_codes,
+    )
+    return {
+        "matched": False,
+        "genus_code": "ZJ",
+        "genus_cn": "杂菌",
+        "genus_latin": effective_latin,
+        "sheet_name": "杂菌",
+        "match_basis": "fallback_zj",
+        "suggested_rule": suggested,
+    }
+
+
+def allocate_slots_gap_first(
+    existing_serials_by_genus: Dict[str, set[int]],
+    items: Sequence[Dict[str, Any]],
+    *,
+    rules: Optional[Sequence[Dict[str, Any]]] = None,
+    row_locator_by_sheet: Optional[Dict[str, Dict[str, int]]] = None,
+    default_date: Optional[str] = None,
+    genus_resolver: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    按「优先填补中间空缺流水号与对应预铺孔位，无空缺再向后顺延」分配批量保藏槽位。
+    """
+    resolved_rules: List[Dict[str, Any]] = list(rules or [])
+    if not resolved_rules:
+        resolved_rules = [
+            {"genus_code": c, "genus_cn": cn, "genus_latin": lat, "sheet_name": sh}
+            for c, cn, lat, sh in BUILTIN_GENUS_RULES
+        ]
+    rule_by_code = {str(r["genus_code"]).upper(): r for r in resolved_rules}
+
+    used_map: Dict[str, set[int]] = {
+        k.upper(): set(v) for k, v in existing_serials_by_genus.items()
+    }
+    initial_max_map: Dict[str, int] = {
+        k: (max(v) if v else 0) for k, v in used_map.items()
+    }
+    loc_map = row_locator_by_sheet or {}
+    today_str = default_date or datetime.now().strftime("%Y-%m-%d")
+
+    allocated: List[Dict[str, Any]] = []
+    for idx, raw_item in enumerate(items):
+        species_cn = str(raw_item.get("species_cn") or raw_item.get("species") or "").strip()
+        species_latin = str(raw_item.get("species_latin") or "").strip()
+        resolution = resolve_species_to_genus(
+            species_cn,
+            species_latin,
+            resolved_rules,
+            genus_resolver=genus_resolver,
+        )
+
+        explicit_genus = str(raw_item.get("genus_code") or "").strip().upper()
+        if explicit_genus and explicit_genus in rule_by_code:
+            chosen_rule = rule_by_code[explicit_genus]
+            genus_code = explicit_genus
+            sheet_name = str(chosen_rule.get("sheet_name") or genus_code)
+            matched = genus_code != "ZJ" or resolution["matched"]
+            match_basis = "manual"
+        elif explicit_genus and _GENUS_CODE_RE.match(explicit_genus):
+            genus_code = explicit_genus
+            sheet_name = str(raw_item.get("sheet_name") or ("杂菌" if explicit_genus == "ZJ" else explicit_genus))
+            matched = explicit_genus != "ZJ"
+            match_basis = "manual"
+        else:
+            genus_code = str(resolution["genus_code"])
+            sheet_name = str(resolution["sheet_name"])
+            matched = bool(resolution["matched"])
+            match_basis = str(resolution["match_basis"])
+
+        used = used_map.setdefault(genus_code, set())
+        initial_max = initial_max_map.get(genus_code, 0)
+        serial = 1
+        while serial in used:
+            serial += 1
+        used.add(serial)
+
+        slot_info = serial_to_box_location(genus_code, serial)
+        is_gap_fill = serial < initial_max
+        sheet_loc = loc_map.get(sheet_name) or {}
+        target_excel_row = sheet_loc.get(slot_info["position"])
+        if target_excel_row is None:
+            target_excel_row = 2 + serial
+
+        sequence_text = str(raw_item.get("sequence") or "").strip()
+        is_sequenced = str(raw_item.get("is_sequenced") or ("是" if sequence_text else "否")).strip()
+        storage_date = str(raw_item.get("storage_date") or today_str).strip()
+        source_flag = str(raw_item.get("source_flag") or "-").strip() or "-"
+        display_species = species_cn or species_latin or str(raw_item.get("name") or slot_info["sample_code"])
+        country_val = str(raw_item.get("country") or "").strip()
+        source_val = str(raw_item.get("source") or "").strip()
+        host_val = str(raw_item.get("host") or "").strip()
+        host_sample_val = str(raw_item.get("host_sample") or "").strip()
+        original_code_val = str(raw_item.get("original_code") or raw_item.get("strain") or "").strip()
+
+        entry = dict(raw_item)
+        entry.update(
+            {
+                "index": idx,
+                "matched": matched,
+                "match_basis": match_basis,
+                "suggested_rule": resolution.get("suggested_rule"),
+                "genus_code": genus_code,
+                "sheet_name": sheet_name,
+                "serial_number": serial,
+                "sample_code": slot_info["sample_code"],
+                "source_flag": source_flag,
+                "box_code": slot_info["box_code"],
+                "box_id": slot_info["box_id"],
+                "slot_range": slot_info["slot_range"],
+                "tube_slots": slot_info["tube_slots"],
+                "position": slot_info["position"],
+                "is_gap_fill": is_gap_fill,
+                "target_excel_row": target_excel_row,
+                "species_cn": species_cn,
+                "species_latin": species_latin,
+                "species": display_species,
+                "storage_date": storage_date,
+                "country": country_val,
+                "source": source_val,
+                "host": host_val,
+                "host_sample": host_sample_val,
+                "original_code": original_code_val,
+                "is_verified": str(raw_item.get("is_verified") or "是"),
+                "is_sequenced": is_sequenced,
+                "sequence": sequence_text,
+            }
+        )
+        allocated.append(entry)
+    return allocated
+
+
+def build_standard_row_values(
+    item: Dict[str, Any],
+    headers: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """将保藏明细转换为标准 19 列（或含可选第 20 列）行列表。"""
+    species_val = str(item.get("species_cn") or item.get("species") or item.get("species_latin") or "").strip()
+    seq_val = str(item.get("sequence") or "").strip()
+    is_seq = str(item.get("is_sequenced") or ("是" if seq_val else "否")).strip()
+    raw_meta = item.get("metadata")
+    meta: Dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+
+    country_val = str(item.get("country") or "").strip()
+    source_val = str(item.get("source") or "").strip()
+    host_val = str(item.get("host") or "").strip()
+    host_sample_val = str(item.get("host_sample") or meta.get("hostSample") or "").strip()
+    raw_origin = str(meta.get("rawOrigin") or "").strip()
+    source_channel = str(meta.get("sourceChannel") or "").strip()
+    original_code_val = str(
+        item.get("original_code") or item.get("strain") or meta.get("originalCode") or ""
+    ).strip()
+
+    if country_val:
+        if raw_origin and country_val in raw_origin:
+            origin_col = raw_origin
+        elif source_channel and source_channel != country_val and source_channel not in country_val:
+            origin_col = f"{country_val} / {source_channel}"
+        else:
+            origin_col = country_val
+    elif raw_origin:
+        origin_col = raw_origin
+    else:
+        origin_col = source_channel or source_val
+
+    host_col = host_val or host_sample_val or (
+        source_val if source_val and source_val != country_val else ""
+    )
+
+    core_map: Dict[str, str] = {
+        "编号": str(item.get("sample_code") or "").strip(),
+        "标识": str(item.get("source_flag") or "-").strip() or "-",
+        "种名": species_val,
+        "保存位置": str(item.get("position") or "").strip(),
+        "入库时间": str(item.get("storage_date") or "").strip(),
+        "菌株来源": origin_col,
+        "宿主样本": host_col,
+        "毒力基因": str(item.get("virulence_genes") or "").strip(),
+        "最适培养温度": str(item.get("growth_temp") or "").strip(),
+        "选择性平板1菌落特征": str(item.get("selective_plate1") or "").strip(),
+        "选择性平板2菌落特征": str(item.get("selective_plate2") or "").strip(),
+        "氧化酶实验": str(item.get("oxidase_test") or "").strip(),
+        "触媒实验": str(item.get("catalase_test") or "").strip(),
+        "是否验证": str(item.get("is_verified") or "是").strip(),
+        "是否测序": is_seq,
+        "是否为扩增宿主": str(item.get("is_amplification_host") or "").strip(),
+        "原编号（其他来源需填）": original_code_val,
+        "能否被裂解": str(item.get("can_be_lysed") or "").strip(),
+        "裂解phage编号": str(item.get("lytic_phage_ids") or "").strip(),
+    }
+    target_headers = list(headers or STANDARD_PRESERVATION_HEADERS)
+    out: List[str] = []
+    for hdr in target_headers:
+        clean_h = str(hdr).strip()
+        if clean_h in core_map:
+            out.append(core_map[clean_h])
+        elif "产品裂解测试" in clean_h:
+            out.append(str(item.get("commercial_product_lysis_test") or "").strip())
+        else:
+            out.append("")
+    return out
+
+
+def build_tsv_by_sheet(items: Sequence[Dict[str, Any]]) -> Dict[str, str]:
+    """按目标分表名称分组生成可直接 Ctrl+V 粘贴到在线表格的标准 19 列 TSV。"""
+    grouped: Dict[str, List[str]] = {}
+    for item in items:
+        sheet = str(item.get("sheet_name") or item.get("genus_code") or "杂菌").strip()
+        row_vals = [v.replace("\t", " ").replace("\n", " ") for v in build_standard_row_values(item)]
+        grouped.setdefault(sheet, []).append("\t".join(row_vals))
+    return {sheet: "\n".join(lines) for sheet, lines in grouped.items()}
+
+
+class LabelPrinterAdapter(ABC):
+    """预留菌株冻存管标签打印适配器抽象协议（后续由独立打印项目实现接入）。"""
+
+    @abstractmethod
+    def enqueue_print_job(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """接收标准 3 管打印任务载荷并返回回执。"""
+
+
+class NoopLabelPrinterAdapter(LabelPrinterAdapter):
+    """当前阶段默认空实现：仅返回 pending 状态与完整打印载荷供后续对接。"""
+
+    def enqueue_print_job(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        jobs = payload.get("jobs") or []
+        return {
+            "ok": True,
+            "adapter": "noop_reserved",
+            "print_status": "pending",
+            "job_count": len(jobs),
+            "message": "标签打印接口已预留，当前暂不驱动硬件打印；已生成标准打印载荷。",
+        }
+
+
+def build_label_print_payload(
+    batch: Dict[str, Any],
+    items: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """构建标准一株三管标签打印载荷 JSON（供后续外部打印服务直接消费）。"""
+    jobs: List[Dict[str, Any]] = []
+    for item in items:
+        tube_slots = item.get("tube_slots")
+        if not isinstance(tube_slots, list) or len(tube_slots) != 3:
+            slot_info = serial_to_box_location(str(item["genus_code"]), int(item["serial_number"]))
+            tube_slots = slot_info["tube_slots"]
+        jobs.append(
+            {
+                "item_id": item.get("id"),
+                "sample_code": item.get("sample_code"),
+                "source_flag": item.get("source_flag") or "-",
+                "species_cn": item.get("species_cn") or "",
+                "species_latin": item.get("species_latin") or "",
+                "box_id": item.get("box_id"),
+                "position": item.get("position"),
+                "tube_slots": tube_slots,
+                "tube_count": len(tube_slots),
+                "storage_date": item.get("storage_date") or "",
+                "original_code": item.get("original_code") or "",
+            }
+        )
+    return {
+        "schema_version": "biobank.label_print.v1",
+        "batch_id": batch.get("id"),
+        "source_module": batch.get("source_module"),
+        "created_at": batch.get("created_at"),
+        "print_status": batch.get("print_status") or "pending",
+        "jobs": jobs,
+    }

@@ -208,8 +208,8 @@ async function handleInstallRemote(entry: RemoteCatalogPluginEntry): Promise<voi
     <section class="wb-card installed-zone">
       <div class="section-header">
         <div>
-          <h3 class="section-title">已安装能力插件</h3>
-          <p class="section-desc">按需启用或停用连接器内核，缺失的可选解析依赖可一键安全补齐。</p>
+          <h3 class="section-title">已安装插件</h3>
+          <p class="section-desc">按需启用或停用插件，并可补充安装缺失的可选依赖。</p>
         </div>
         <span class="wb-chip">{{ plugins.length }} 个插件</span>
       </div>
@@ -291,7 +291,7 @@ async function handleInstallRemote(entry: RemoteCatalogPluginEntry): Promise<voi
         <div>
           <h3 class="section-title">扩展插件获取区</h3>
           <p class="section-desc">
-            支持导入本地签名插件包（后端防 Zip-Slip 校验）或从可信 HTTPS 远程清单经 SHA-256 摘要校验安装。
+            支持导入本地插件压缩包（.zip），或从可信 HTTPS 清单经 SHA-256 校验安装。
           </p>
         </div>
       </div>

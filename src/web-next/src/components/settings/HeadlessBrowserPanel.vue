@@ -24,7 +24,7 @@ const modeLabel = computed(() => {
   const m = statusData.value?.mode || 'unavailable'
   const map: Record<string, string> = {
     playwright_chromium: 'Playwright 内置 Chromium',
-    system_browser_fallback: '系统浏览器兜底 (Edge / Chrome)',
+    system_browser_fallback: '备用系统浏览器 (Edge / Chrome)',
     custom_executable: '自定义浏览器路径',
     disabled: '已按配置禁用',
     unavailable: '未就绪'
@@ -117,7 +117,7 @@ onMounted(() => {
 
     <div v-if="statusData" class="hb-grid">
       <div class="hb-stat">
-        <span class="hb-k">当前引擎模式</span>
+        <span class="hb-k">当前运行方式</span>
         <strong class="hb-v">{{ modeLabel }}</strong>
       </div>
       <div class="hb-stat">
@@ -143,7 +143,7 @@ onMounted(() => {
       </label>
       <label class="hb-check">
         <input v-model="fallbackInput" type="checkbox" :disabled="repairing || !enabledInput" />
-        <span>内核缺失或离线时允许使用本机 Edge / Chrome 兜底</span>
+        <span>缺少内置浏览器时改用本机 Edge / Chrome</span>
       </label>
     </div>
 
@@ -184,7 +184,7 @@ onMounted(() => {
         :disabled="loading || repairing"
         @click="handleRepair(true)"
       >
-        {{ repairing ? '自修复并验证中...' : '应用配置并启动探针自修复' }}
+        {{ repairing ? '检测修复中...' : '应用配置并检测修复' }}
       </button>
     </div>
   </div>

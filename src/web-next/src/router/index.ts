@@ -100,7 +100,7 @@ export const routes: RouteRecordRaw[] = [
     name: 'genome_phage_discovery',
     component: () => import('../views/AnalysisView.vue'),
     meta: {
-      title: '前噬菌体与噬菌体智能发现',
+      title: '前噬菌体与噬菌体发现',
       titleKey: 'analysis.tool.phage_discovery.title',
       stage: '基因组与注释',
       stageKey: 'nav.stage.genome',
@@ -180,7 +180,7 @@ export const routes: RouteRecordRaw[] = [
     name: 'studio_phylo_tree',
     component: () => import('../views/FigureStudioView.vue'),
     meta: {
-      title: '系统发育树构建与多环出版出图',
+      title: '系统发育树构建与多环出图',
       titleKey: 'studio.tool.phylo_tree.title',
       stage: '科研绘图工坊',
       stageKey: 'nav.stage.studio',
@@ -267,7 +267,7 @@ export const routes: RouteRecordRaw[] = [
     },
   },
 
-  // 5. 样本与资产
+  // 5. 菌毒种管理
   {
     path: '/strain',
     name: 'strain',
@@ -275,7 +275,7 @@ export const routes: RouteRecordRaw[] = [
     meta: {
       title: '菌毒种库',
       titleKey: 'nav.strain',
-      stage: '样本与资产',
+      stage: '菌毒种管理',
       stageKey: 'nav.stage.strain',
       icon: 'strain',
     },
@@ -285,9 +285,9 @@ export const routes: RouteRecordRaw[] = [
     name: 'strain_storage',
     component: () => import('../views/StrainView.vue'),
     meta: {
-      title: '保藏与冰箱拓扑',
+      title: '冰箱与冻存盒位',
       titleKey: 'strain.tool.storage.title',
-      stage: '样本与资产',
+      stage: '菌毒种管理',
       stageKey: 'nav.stage.strain',
       hubTool: 'storage',
       icon: 'strain',
@@ -300,7 +300,7 @@ export const routes: RouteRecordRaw[] = [
     meta: {
       title: '菌毒种台账与入库',
       titleKey: 'strain.tool.catalog.title',
-      stage: '样本与资产',
+      stage: '菌毒种管理',
       stageKey: 'nav.stage.strain',
       hubTool: 'catalog',
       icon: 'strain',
@@ -313,7 +313,7 @@ export const routes: RouteRecordRaw[] = [
     meta: {
       title: '菌株-噬菌体配型谱',
       titleKey: 'strain.tool.matching.title',
-      stage: '样本与资产',
+      stage: '菌毒种管理',
       stageKey: 'nav.stage.strain',
       hubTool: 'matching',
       icon: 'strain',
@@ -326,7 +326,7 @@ export const routes: RouteRecordRaw[] = [
     meta: {
       title: '在线文档与数据插件',
       titleKey: 'strain.tool.connectors.title',
-      stage: '样本与资产',
+      stage: '菌毒种管理',
       stageKey: 'nav.stage.strain',
       hubTool: 'connectors',
       icon: 'strain',
@@ -337,9 +337,9 @@ export const routes: RouteRecordRaw[] = [
     name: 'strain_analytics',
     component: () => import('../views/StrainView.vue'),
     meta: {
-      title: '在库统计与资产看板',
+      title: '在库统计',
       titleKey: 'strain.tool.analytics.title',
-      stage: '样本与资产',
+      stage: '菌毒种管理',
       stageKey: 'nav.stage.strain',
       hubTool: 'analytics',
       icon: 'strain',
@@ -352,7 +352,7 @@ export const routes: RouteRecordRaw[] = [
     meta: {
       title: '编码词典与分类规范',
       titleKey: 'strain.tool.taxonomy.title',
-      stage: '样本与资产',
+      stage: '菌毒种管理',
       stageKey: 'nav.stage.strain',
       hubTool: 'taxonomy',
       icon: 'strain',

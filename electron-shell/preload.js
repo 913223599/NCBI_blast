@@ -52,6 +52,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     /** 获取项目根路径 */
     getProjectRoot: () => ipcRenderer.invoke('app:getProjectRoot'),
 
+    /** 获取启动阶段 Python 依赖预检告警 */
+    getPreflightWarnings: () => ipcRenderer.invoke('app:getPreflightWarnings'),
+
     /** 安全重启应用 */
     relaunchApp: () => ipcRenderer.invoke('app:relaunch'),
 });

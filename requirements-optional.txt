@@ -8,3 +8,11 @@
 #       如需启用: 安装 https://visualstudio.microsoft.com/visual-cpp-build-tools/
 #       后重新运行 RUN_DEV_ELECTRON.bat 即可自动补齐。
 edlib>=1.3.9
+
+# 分级可选重型/ML 与生信计算依赖（不放入主 requirements.txt，避免纯 CPU 或离线 CI 拖慢/失败）
+pyrodigal>=3.5.0
+scikit-learn>=1.5.0
+joblib>=1.4.0
+xgboost>=2.1.0
+onnx>=1.16.0
+torch>=2.4.0  # 请按 CPU/CUDA 硬件选择官方或镜像 wheel

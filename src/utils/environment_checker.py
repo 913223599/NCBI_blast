@@ -122,34 +122,35 @@ class EnvironmentChecker:
             return True  # 不是错误，只是警告
     
     def check_required_modules(self) -> bool:
-        """检查必要的Python模块"""
-        required_modules = [
-            'Bio',       # Biopython
-            'requests',
-            'numpy',
-            'pandas',
-            'openpyxl',
-            'docx',      # python-docx
-            'fastapi',   # 新架构核心依赖
-            'uvicorn',
-            'playwright',
-            'scipy',
-            'networkx',
+        """检查必要的Python模块（基于 dependency_manifest 与 find_spec，避免重型导入阻塞）"""
+        from .dependency_manifest import (
+            CORE_STARTUP_MAP,
+            MODULE_IMPORT_MAP,
+            is_module_available,
+        )
+
+        missing_modules = [
+            pkg_name
+            for pkg_name, import_spec in MODULE_IMPORT_MAP.items()
+            if not is_module_available(import_spec)
         ]
-        
-        missing_modules = []
-        for module in required_modules:
-            try:
-                __import__(module)
-            except ImportError:
-                missing_modules.append(module)
-        
-        if missing_modules:
-            self.errors.append(f"缺少必要的Python模块: {', '.join(missing_modules)}")
+        core_missing = [pkg for pkg in missing_modules if pkg in CORE_STARTUP_MAP]
+        feature_missing = [pkg for pkg in missing_modules if pkg not in CORE_STARTUP_MAP]
+
+        if core_missing:
+            self.errors.append(f"缺少必要的核心Python模块: {', '.join(core_missing)}")
+            if feature_missing:
+                self.warnings.append(f"缺少部分功能扩展Python模块: {', '.join(feature_missing)}")
             return False
-        else:
-            self.checks.append(f"必要的Python模块已安装: {', '.join(required_modules[:5])}... (共 {len(required_modules)} 项)")
-            return True
+
+        if feature_missing:
+            self.warnings.append(f"缺少部分功能扩展Python模块（相关扩展特性将降级）: {', '.join(feature_missing)}")
+
+        preview = ", ".join(list(MODULE_IMPORT_MAP.keys())[:5])
+        self.checks.append(
+            f"必要的Python核心模块已安装: {preview}... (共审计 {len(MODULE_IMPORT_MAP)} 项)"
+        )
+        return True
     
     def check_system_dependencies(self) -> bool:
         """检查系统依赖"""

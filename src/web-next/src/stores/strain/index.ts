@@ -9,6 +9,7 @@ import type {
   HostAssayMatrixData,
   HostAssayRecord,
   PendingBlastDraft,
+  PreservationDraftItem,
   SampleAnalysisLink,
   SampleBatchRecord,
   SampleCategory,
@@ -21,6 +22,7 @@ export type {
   HostAssayMatrixData,
   HostAssayRecord,
   PendingBlastDraft,
+  PreservationDraftItem,
   SampleAnalysisLink,
   SampleBatchRecord,
   SampleCategory,
@@ -125,6 +127,38 @@ export const useStrainStore = defineStore('strain', () => {
     return draft
   }
 
+  function enqueuePreservationDrafts(items: PreservationDraftItem[]) {
+    const existingKeys = new Set(
+      s.preservationQueue.value.map(
+        (it) => `${it.source_module}::${it.original_code || ''}::${it.species_latin || it.species_cn || ''}`
+      )
+    )
+    const next = [...s.preservationQueue.value]
+    for (const item of items) {
+      const key = `${item.source_module}::${item.original_code || ''}::${item.species_latin || item.species_cn || ''}`
+      if (item.original_code && existingKeys.has(key)) continue
+      existingKeys.add(key)
+      next.push({ ...item })
+    }
+    s.preservationQueue.value = next
+  }
+
+  function removePreservationDraft(index: number) {
+    s.preservationQueue.value = s.preservationQueue.value.filter((_, i) => i !== index)
+  }
+
+  function clearPreservationQueue() {
+    s.preservationQueue.value = []
+  }
+
+  function openPreservationWorkbench() {
+    s.preservationWorkbenchOpen.value = true
+  }
+
+  function closePreservationWorkbench() {
+    s.preservationWorkbenchOpen.value = false
+  }
+
   function exportSelected(format: 'csv' | 'fasta' | 'json'): string {
     const selected = s.records.value.filter((r: StrainRecord) => s.selectedRecords.value.has(r.id))
     if (selected.length === 0) return ''
@@ -142,7 +176,18 @@ export const useStrainStore = defineStore('strain', () => {
   }
 
   function generateCSV(data: StrainRecord[]): string {
-    const headers = ['Accession', 'Name', 'Species', 'Strain', 'Type', 'Source', 'Host', 'Country', 'Collection Date', 'Entry Time', 'Location']
+    const headers = [
+      'Sample Code',
+      'NCBI Accession',
+      'Species',
+      'Original Strain',
+      'Sample Type',
+      'Country',
+      'Source',
+      'Host',
+      'Storage Date',
+      'Location',
+    ]
     const rows = data.map(r => {
       let locationStr = '-'
       if (r.freezerId && r.boxId) {
@@ -152,8 +197,16 @@ export const useStrainStore = defineStore('strain', () => {
         locationStr = r.position
       }
       return [
-        r.accession, r.name, r.species, r.strain, r.sampleType, 
-        r.source, r.host, r.country, r.collectionDate, r.addedAt, locationStr
+        r.sampleCode || '',
+        r.accession || '',
+        r.species || '',
+        r.strain || '',
+        r.sampleType || '',
+        r.country || '',
+        r.source || '',
+        r.host || '',
+        r.collectionDate || '',
+        locationStr,
       ].map(v => `"${String(v || '').replace(/"/g, '""')}"`).join(',')
     })
     return [headers.join(','), ...rows].join('\n')
@@ -162,7 +215,7 @@ export const useStrainStore = defineStore('strain', () => {
   function generateFASTA(data: StrainRecord[]): string {
     return data
       .filter(r => r.sequence)
-      .map(r => `>${r.accession} ${r.species} ${r.strain}\n${r.sequence}`)
+      .map(r => `>${r.sampleCode || r.accession || r.name || r.id} ${r.species || ''} ${r.strain || ''}`.trim() + `\n${r.sequence}`)
       .join('\n')
   }
 
@@ -189,6 +242,11 @@ export const useStrainStore = defineStore('strain', () => {
     clearImportInput,
     setPendingBlastDraft,
     consumePendingBlastDraft,
+    enqueuePreservationDrafts,
+    removePreservationDraft,
+    clearPreservationQueue,
+    openPreservationWorkbench,
+    closePreservationWorkbench,
     exportSelected
   }
 })

@@ -75,6 +75,24 @@ export interface PendingBlastDraft {
   [key: string]: unknown
 }
 
+export interface PreservationDraftItem {
+  source_module: 'blast' | 'sangon_16s' | 'manual' | string
+  original_code?: string
+  species_cn?: string
+  species_latin?: string
+  species?: string
+  genus_code?: string
+  source_flag?: string
+  storage_date?: string
+  source?: string
+  host?: string
+  growth_temp?: string
+  accession?: string
+  sequence?: string
+  identity?: number | string
+  evalue?: string
+}
+
 export interface StrainRecord {
   id: string
   name: string

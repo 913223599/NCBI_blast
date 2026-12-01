@@ -12,12 +12,13 @@ NCBI BLAST Pro - 环境自愈与依赖自动补齐模块
 8. 遵循无 Emoji 规范与 UTF-8 编码
 """
 
+import argparse
 import io
+import json
 import os
 import sys
 import shutil
 import subprocess
-import importlib.util
 from pathlib import Path
 from typing import Optional
 import logging
@@ -34,43 +35,13 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-# 核心依赖包名与 import 模块名映射
-MODULE_IMPORT_MAP = {
-    "fastapi": "fastapi",
-    "uvicorn": "uvicorn",
-    "pydantic": "pydantic",
-    "biopython": "Bio",
-    "numpy": "numpy",
-    "pandas": "pandas",
-    "openpyxl": "openpyxl",
-    "python-docx": "docx",
-    "requests": "requests",
-    "beautifulsoup4": "bs4",
-    "lxml": "lxml",
-    "psutil": "psutil",
-    "matplotlib": "matplotlib",
-    "python-dotenv": "dotenv",
-    "PyYAML": "yaml",
-    "websockets": "websockets",
-    "watchfiles": "watchfiles",
-    "anyio": "anyio",
-    "starlette": "starlette",
-    "python-multipart": "multipart",
-    "openai": "openai",
-    "dashscope": "dashscope",
-    # 无头浏览器自动化依赖 (生工 16S 官网自动下载等)
-    "playwright": "playwright",
-    # 组装引擎 NGCS 运行时依赖
-    "scipy": "scipy",
-    "networkx": "networkx",
-}
-
-# 可选依赖：缺失或安装失败时仅告警，不影响程序启动
-# edlib 在 Windows 上没有预编译 wheel，需 MSVC C++ 编译器现场编译；
-# 项目代码未直接调用该包，因此不做强制性要求。
-OPTIONAL_MODULE_IMPORT_MAP = {
-    "edlib": "edlib",
-}
+from src.utils.dependency_manifest import (  # noqa: E402
+    MODULE_IMPORT_MAP,
+    OPTIONAL_MODULE_IMPORT_MAP,
+    extract_req_name,
+    is_module_available,
+    run_preflight_check,
+)
 
 # 国内镜像源配置
 PRIMARY_INDEX_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"
@@ -223,17 +194,13 @@ def configure_pip_mirror():
 
 
 def check_missing_modules(module_map: Optional[dict] = None) -> list:
-    """快速检测缺失的依赖模块"""
+    """快速检测缺失的依赖模块（统一委托给 dependency_manifest.is_module_available）。"""
     module_map = MODULE_IMPORT_MAP if module_map is None else module_map
-    missing = []
-    for pkg_name, import_name in module_map.items():
-        try:
-            spec = importlib.util.find_spec(import_name)
-            if spec is None:
-                missing.append(pkg_name)
-        except Exception:
-            missing.append(pkg_name)
-    return missing
+    return [
+        pkg_name
+        for pkg_name, import_spec in module_map.items()
+        if not is_module_available(import_spec)
+    ]
 
 
 def read_requirement_specs(req_file: Path) -> list:
@@ -251,10 +218,7 @@ def read_requirement_specs(req_file: Path) -> list:
 
 def _req_name(spec: str) -> str:
     """提取依赖条目中的规范化包名，用于与模块缺失清单比对"""
-    name = spec.split(";", 1)[0]
-    for sep in ("==", ">=", "<=", "~=", "!=", ">", "<", "[", " "):
-        name = name.split(sep, 1)[0]
-    return name.strip().replace("_", "-").lower()
+    return extract_req_name(spec)
 
 
 def specs_for(packages: list, specs: list) -> list:
@@ -373,10 +337,28 @@ def install_packages(project_root: Path, specs: list, label: str, binary_only: b
     return failed
 
 
-def main():
+def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="NCBI Bio-Station Python 运行环境自愈与预检脚本"
+    )
+    parser.add_argument(
+        "--preflight-json",
+        action="store_true",
+        help="仅执行毫秒级纯 find_spec 依赖预检并输出单行 UTF-8 JSON（不联网、不改配置）",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None):
+    args = _parse_args(argv)
     project_root = Path(__file__).resolve().parent.parent.parent
     req_file = project_root / "requirements.txt"
     optional_req_file = project_root / "requirements-optional.txt"
+
+    if args.preflight_json:
+        report = run_preflight_check(req_file)
+        print(json.dumps(report, ensure_ascii=False))
+        return 0 if report.get("ok") else 2
 
     print("---------------------------------------------------")
     print("[1/4] 正在执行附属环境与目录自愈检查...")

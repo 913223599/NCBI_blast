@@ -1,0 +1,874 @@
+<script setup lang="ts">
+/**
+ * PreservationWorkbenchModal - 新规则菌毒种批量保藏与算号工作台
+ */
+import { nextTick, ref, watch } from 'vue'
+import { shouldSubmitOnEnter } from '../../../../../utils/ime'
+import { usePreservationWorkbench } from '../composables/usePreservationWorkbench'
+
+const props = defineProps<{
+  open: boolean
+}>()
+
+const emit = defineEmits<{
+  (e: 'close'): void
+}>()
+
+const dialogRef = ref<HTMLDialogElement | null>(null)
+
+const {
+  activeTab,
+  loadingPlan,
+  committing,
+  loadingBatches,
+  retryingBatchId,
+  strainConnectors,
+  selectedConnectorId,
+  syncToRemote,
+  refreshRemoteBeforePlan,
+  remoteWarning,
+  rules,
+  plannedItems,
+  lastCommitResult,
+  batches,
+  batchDefaults,
+  manualForm,
+  newGenusForm,
+  runPlan,
+  applyBatchDefaults,
+  addManualDraft,
+  removePlannedItem,
+  handleGenusCodeChange,
+  openNewGenusCreator,
+  refreshSuggestedGenusCode,
+  saveNewGenusAndReplan,
+  commitPreservation,
+  loadBatches,
+  retryRemoteSync,
+  copySheetTsv,
+  downloadPrintPayloadJson,
+  exportBatchPrintPayload,
+} = usePreservationWorkbench(() => props.open)
+
+function syncDialogVisibility(isOpen: boolean): void {
+  const dialog = dialogRef.value
+  if (!dialog) return
+  if (isOpen) {
+    if (!dialog.open) {
+      if (typeof dialog.showModal === 'function') dialog.showModal()
+      else dialog.setAttribute('open', '')
+    }
+    return
+  }
+  if (dialog.open || dialog.hasAttribute('open')) {
+    if (typeof dialog.close === 'function') dialog.close('cancel')
+    else dialog.removeAttribute('open')
+  }
+}
+
+watch(
+  () => props.open,
+  async (val) => {
+    await nextTick()
+    syncDialogVisibility(val)
+  },
+  { immediate: true }
+)
+
+function handleManualEnter(ev: KeyboardEvent): void {
+  if (!shouldSubmitOnEnter(ev)) return
+  ev.preventDefault()
+  void addManualDraft()
+}
+
+function formatBatchStatus(status: string): string {
+  if (status === 'remote_synced') return '远端已校验同步'
+  if (status === 'remote_failed') return '远端写回失败（待重试/TSV）'
+  if (status === 'local_only') return '仅本地保藏'
+  return '待写回远端'
+}
+
+function batchChipClass(status: string): string {
+  if (status === 'remote_synced') return 'ok'
+  if (status === 'remote_failed') return 'warn'
+  return 'info'
+}
+</script>
+
+<template>
+  <dialog
+    ref="dialogRef"
+    class="preservation-dialog"
+    closedby="any"
+    aria-labelledby="preservation-modal-title"
+    @close="emit('close')"
+  >
+    <div v-if="open" class="modal-shell">
+      <header class="wb-dialog-header">
+        <div>
+          <h3 id="preservation-modal-title" class="modal-title">
+            菌毒种批量保藏（一株三管 · 33 株/盒 · 空位优先）
+          </h3>
+          <p class="modal-sub">
+            汇总待保藏菌株，自动分配编号与冻存盒位，支持导出标签数据并写回共享表。
+          </p>
+        </div>
+        <button type="button" class="wb-btn-outline" @click="emit('close')">关闭</button>
+      </header>
+
+      <div class="tabs-bar">
+        <button
+          type="button"
+          class="wb-tab-btn"
+          :class="{ active: activeTab === 'plan' }"
+          data-testid="preservation-tab-plan"
+          @click="activeTab = 'plan'"
+        >
+          待保藏编号与提交 ({{ plannedItems.length }})
+        </button>
+        <button
+          type="button"
+          class="wb-tab-btn"
+          :class="{ active: activeTab === 'batches' }"
+          data-testid="preservation-tab-batches"
+          @click="activeTab = 'batches'; loadBatches()"
+        >
+          历史保藏批次与打印任务 ({{ batches.length }})
+        </button>
+      </div>
+
+      <div class="wb-dialog-body modal-body">
+        <!-- Tab 1: 算号与提交 -->
+        <section v-if="activeTab === 'plan'" class="tab-content">
+          <div class="top-controls wb-surface-muted">
+            <div class="ctrl-group">
+              <label for="pres-connector-select" class="ctrl-label">目标共享表连接器</label>
+              <select
+                id="pres-connector-select"
+                v-model="selectedConnectorId"
+                class="wb-select"
+                data-testid="preservation-connector-select"
+              >
+                <option value="">不绑定远端（仅本地分配编号入库）</option>
+                <option v-for="c in strainConnectors" :key="c.id" :value="c.id">
+                  {{ c.name }}
+                </option>
+              </select>
+            </div>
+
+            <div class="ctrl-actions">
+              <label class="inline-check">
+                <input v-model="refreshRemoteBeforePlan" type="checkbox" />
+                <span>编号前自动拉取远端</span>
+              </label>
+              <button
+                type="button"
+                class="wb-btn-outline"
+                :disabled="loadingPlan || plannedItems.length === 0"
+                data-testid="preservation-replan-btn"
+                @click="runPlan(undefined, true)"
+              >
+                {{ loadingPlan ? '正在分配编号...' : '刷新远端表并重算编号' }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="remoteWarning" class="warn-banner">
+            远端实时拉取未完成（{{ remoteWarning }}），当前按本地缓存分配编号，请确认编号或提交时重试。
+          </div>
+
+          <!-- 批量默认值设置条 -->
+          <div class="batch-defaults-bar">
+            <span class="bar-title">批量公共字段：</span>
+            <select v-model="batchDefaults.source_flag" class="wb-select compact-sel" aria-label="默认来源标识">
+              <option value="-">- (自采常规)</option>
+              <option value="B">B (购买/标准)</option>
+              <option value="G">G (外部赠送)</option>
+              <option value="P">P (产品分离)</option>
+              <option value="T">T (特殊来源)</option>
+            </select>
+            <input v-model="batchDefaults.storage_date" type="date" class="wb-input compact-in" />
+            <input
+              v-model="batchDefaults.country"
+              class="wb-input compact-in"
+              placeholder="采集地区（如 山东青岛/浙江舟山）"
+              data-testid="batch-default-country"
+            />
+            <input
+              v-model="batchDefaults.source"
+              class="wb-input compact-in"
+              placeholder="分离来源（如 对虾肝胰腺/养殖水）"
+              data-testid="batch-default-source"
+            />
+            <input
+              v-model="batchDefaults.host"
+              class="wb-input compact-in"
+              placeholder="宿主样本（如 凡纳滨对虾）"
+              data-testid="batch-default-host"
+            />
+            <input v-model="batchDefaults.growth_temp" class="wb-input compact-in small-in" placeholder="最适温度" />
+            <button type="button" class="wb-btn-outline" data-testid="apply-batch-defaults-btn" @click="applyBatchDefaults">应用至全表</button>
+          </div>
+
+          <!-- 手工快速追加一行 -->
+          <div class="manual-add-bar wb-surface-muted">
+            <span class="bar-title">手工追加菌株：</span>
+            <input
+              v-model="manualForm.original_code"
+              class="wb-input compact-in small-in"
+              placeholder="原编号"
+              @keydown.enter="handleManualEnter"
+            />
+            <input
+              v-model="manualForm.species_cn"
+              class="wb-input compact-in"
+              placeholder="中文物种名（如 维氏气单胞菌）"
+              data-testid="manual-species-cn"
+              @keydown.enter="handleManualEnter"
+            />
+            <input
+              v-model="manualForm.species_latin"
+              class="wb-input compact-in"
+              placeholder="拉丁名（如 Aeromonas veronii）"
+              data-testid="manual-species-latin"
+              @keydown.enter="handleManualEnter"
+            />
+            <input
+              v-model="manualForm.country"
+              class="wb-input compact-in small-in"
+              placeholder="采集地区"
+              data-testid="manual-country"
+              @keydown.enter="handleManualEnter"
+            />
+            <input
+              v-model="manualForm.source"
+              class="wb-input compact-in small-in"
+              placeholder="分离来源"
+              data-testid="manual-source"
+              @keydown.enter="handleManualEnter"
+            />
+            <input
+              v-model="manualForm.host"
+              class="wb-input compact-in small-in"
+              placeholder="宿主样本"
+              data-testid="manual-host"
+              @keydown.enter="handleManualEnter"
+            />
+            <button
+              type="button"
+              class="wb-btn-outline"
+              data-testid="manual-add-draft-btn"
+              @click="addManualDraft"
+            >
+              + 加入并编号
+            </button>
+          </div>
+
+          <!-- 新属码快速登记面板 -->
+          <div v-if="newGenusForm.visible" class="new-genus-panel" data-testid="new-genus-panel">
+            <div class="new-genus-head">
+              <strong>按公式登记新属码（<code>[中文前2字首字母] + B + [拉丁首字母]</code>）</strong>
+              <span v-if="newGenusForm.species_cn || newGenusForm.species_latin" class="genus-context-note">
+                参考种名：{{ newGenusForm.species_cn || '-' }} / {{ newGenusForm.species_latin || '-' }}
+              </span>
+            </div>
+            <div v-if="newGenusForm.needs_manual_genus" class="genus-manual-guide" data-testid="needs-manual-genus-hint">
+              未能从种名自动解析出标准中文属名，请手动补全「中文属名」（如：弧菌属）后点击按公式生成。
+            </div>
+            <div v-if="newGenusForm.formula_note || newGenusForm.conflict" class="genus-formula-preview">
+              <span v-if="newGenusForm.formula_note">公式预览：{{ newGenusForm.formula_note }}</span>
+              <span v-if="newGenusForm.conflict" class="conflict-warn">（提示：该属码已存在，请调整避免冲突）</span>
+            </div>
+            <div class="new-genus-grid">
+              <input v-model="newGenusForm.genus_code" class="wb-input" placeholder="4位大写属码" data-testid="new-genus-code-input" />
+              <input v-model="newGenusForm.genus_cn" class="wb-input" placeholder="中文属名（如 柠檬酸杆菌属）" data-testid="new-genus-cn-input" />
+              <input v-model="newGenusForm.genus_latin" class="wb-input" placeholder="拉丁属名（如 Citrobacter）" data-testid="new-genus-latin-input" />
+              <input v-model="newGenusForm.sheet_name" class="wb-input" placeholder="对应分表名" />
+              <button
+                type="button"
+                class="wb-btn-outline"
+                :disabled="newGenusForm.suggesting"
+                data-testid="new-genus-suggest-btn"
+                @click="refreshSuggestedGenusCode"
+              >
+                {{ newGenusForm.suggesting ? '生成中...' : '按公式生成属码' }}
+              </button>
+              <button
+                type="button"
+                class="wb-btn-primary"
+                :disabled="newGenusForm.saving"
+                data-testid="new-genus-save-btn"
+                @click="saveNewGenusAndReplan"
+              >
+                保存属码并重新编号
+              </button>
+              <button type="button" class="wb-btn-outline" @click="newGenusForm.visible = false">取消</button>
+            </div>
+          </div>
+
+          <!-- 算号结果明细表 -->
+          <div v-if="plannedItems.length === 0 && !lastCommitResult" class="empty-queue">
+            待保藏队列为空。请在 BLAST 结果页或生工 16S 鉴定结果中勾选菌株送入，或在上方手工追加菌株。
+          </div>
+
+          <div v-if="plannedItems.length > 0" class="plan-table-wrap">
+            <table class="plan-table" data-testid="preservation-plan-table">
+              <thead>
+                <tr>
+                  <th>来源模块</th>
+                  <th>原编号</th>
+                  <th>物种名称</th>
+                  <th>归属分表（属码）</th>
+                  <th>分配编号</th>
+                  <th>标识</th>
+                  <th>分配盒号与孔位</th>
+                  <th>远端行号</th>
+                  <th>采集地区</th>
+                  <th>分离来源</th>
+                  <th>宿主样本</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(item, idx) in plannedItems" :key="`${item.sample_code}-${idx}`">
+                  <td><span class="wb-chip">{{ item.source_module }}</span></td>
+                  <td>
+                    <input
+                      v-model="item.original_code"
+                      class="wb-input mini-in"
+                      placeholder="原编号"
+                      :data-testid="`plan-original-code-${idx}`"
+                    />
+                  </td>
+                  <td>
+                    <div class="sp-cell">
+                      <strong>{{ item.species_cn || item.species_latin || item.species }}</strong>
+                      <span v-if="item.species_latin" class="latin-sub">{{ item.species_latin }}</span>
+                      <span v-if="item.sequence" class="wb-chip ok">含 16S 序列</span>
+                    </div>
+                  </td>
+                  <td>
+                    <div class="genus-cell">
+                      <select
+                        class="wb-select compact-sel"
+                        :value="item.genus_code"
+                        :data-testid="`plan-genus-select-${idx}`"
+                        @change="handleGenusCodeChange(idx, ($event.target as HTMLSelectElement).value)"
+                      >
+                        <option v-for="r in rules" :key="r.genus_code" :value="r.genus_code">
+                          {{ r.genus_code }} · {{ r.genus_cn }}
+                        </option>
+                      </select>
+                      <button
+                        v-if="!item.matched"
+                        type="button"
+                        class="wb-btn-link warn-link"
+                        :data-testid="`open-new-genus-btn-${idx}`"
+                        @click="openNewGenusCreator(idx)"
+                      >
+                        按公式登记新属
+                      </button>
+                    </div>
+                  </td>
+                  <td class="mono-bold">
+                    {{ item.sample_code }}
+                    <span v-if="item.is_gap_fill" class="wb-chip info" data-testid="gap-fill-badge">补空位</span>
+                  </td>
+                  <td>
+                    <select v-model="item.source_flag" class="wb-select mini-sel">
+                      <option value="-">-</option>
+                      <option value="B">B</option>
+                      <option value="G">G</option>
+                      <option value="P">P</option>
+                      <option value="T">T</option>
+                    </select>
+                  </td>
+                  <td class="mono">{{ item.position }}</td>
+                  <td>{{ item.target_excel_row ? `第 ${item.target_excel_row} 行` : '-' }}</td>
+                  <td>
+                    <input
+                      v-model="item.country"
+                      class="wb-input mini-in"
+                      placeholder="采集地区"
+                      :data-testid="`plan-country-${idx}`"
+                    />
+                  </td>
+                  <td>
+                    <input
+                      v-model="item.source"
+                      class="wb-input mini-in"
+                      placeholder="分离来源"
+                      :data-testid="`plan-source-${idx}`"
+                    />
+                  </td>
+                  <td>
+                    <input
+                      v-model="item.host"
+                      class="wb-input mini-in"
+                      placeholder="宿主样本"
+                      :data-testid="`plan-host-${idx}`"
+                    />
+                  </td>
+                  <td>
+                    <button
+                      type="button"
+                      class="wb-btn-outline danger"
+                      @click="removePlannedItem(idx)"
+                    >
+                      移除
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 提交完成与降级兜底结果区 -->
+          <div v-if="lastCommitResult?.batch" class="commit-result-card wb-surface-muted" data-testid="preservation-commit-result">
+            <div class="result-head">
+              <div>
+                <strong>保藏批次 {{ lastCommitResult.batch.id }} 已保存到本地</strong>
+                <span class="wb-chip" :class="batchChipClass(lastCommitResult.batch.status)">
+                  {{ formatBatchStatus(lastCommitResult.batch.status) }}
+                </span>
+              </div>
+              <div class="result-btns">
+                <button
+                  v-if="lastCommitResult.label_print_payload"
+                  type="button"
+                  class="wb-btn-outline"
+                  data-testid="export-print-payload-btn"
+                  @click="downloadPrintPayloadJson(lastCommitResult.label_print_payload)"
+                >
+                  导出标签打印数据 JSON ({{ lastCommitResult.label_print_payload.jobs.length }} 株×3 管)
+                </button>
+                <button
+                  v-if="lastCommitResult.batch.status === 'remote_failed'"
+                  type="button"
+                  class="wb-btn-primary"
+                  :disabled="retryingBatchId === lastCommitResult.batch.id"
+                  data-testid="retry-remote-sync-btn"
+                  @click="retryRemoteSync(lastCommitResult.batch.id)"
+                >
+                  {{ retryingBatchId === lastCommitResult.batch.id ? '重试写回中...' : '重试写回远端' }}
+                </button>
+              </div>
+            </div>
+
+            <p v-if="lastCommitResult.remote_result?.message" class="remote-msg">
+              远端回执：{{ lastCommitResult.remote_result.message }}
+            </p>
+
+            <div v-if="lastCommitResult.tsv_by_sheet && Object.keys(lastCommitResult.tsv_by_sheet).length > 0" class="tsv-fallback-box">
+              <div class="tsv-head">按分表标准 19 列 TSV（写回失败时可直接粘贴到腾讯文档）：</div>
+              <div
+                v-for="(tsvText, sheetName) in lastCommitResult.tsv_by_sheet"
+                :key="sheetName"
+                class="tsv-sheet-block"
+              >
+                <div class="tsv-sheet-title">
+                  <span>分表：<strong>{{ sheetName }}</strong></span>
+                  <button
+                    type="button"
+                    class="wb-btn-outline"
+                    :data-testid="`copy-tsv-${sheetName}`"
+                    @click="copySheetTsv(String(sheetName), tsvText)"
+                  >
+                    复制 TSV
+                  </button>
+                </div>
+                <pre class="tsv-pre">{{ tsvText }}</pre>
+              </div>
+            </div>
+          </div>
+
+          <footer v-if="plannedItems.length > 0" class="commit-footer">
+            <label class="inline-check">
+              <input v-model="syncToRemote" type="checkbox" data-testid="sync-to-remote-checkbox" />
+              <span>保藏后自动写回在线表格并核验</span>
+            </label>
+            <button
+              type="button"
+              class="wb-btn-primary"
+              :disabled="committing || loadingPlan"
+              data-testid="preservation-commit-btn"
+              @click="commitPreservation"
+            >
+              {{ committing ? '正在保藏与同步...' : `确认保藏 (${plannedItems.length} 株)` }}
+            </button>
+          </footer>
+        </section>
+
+        <!-- Tab 2: 历史批次与预留打印载荷 -->
+        <section v-else class="tab-content">
+          <div v-if="loadingBatches" class="empty-queue">正在加载保藏批次历史...</div>
+          <div v-else-if="batches.length === 0" class="empty-queue">暂无历史保藏批次记录</div>
+          <div v-else class="plan-table-wrap">
+            <table class="plan-table">
+              <thead>
+                <tr>
+                  <th>批次 ID</th>
+                  <th>来源模块</th>
+                  <th>状态</th>
+                  <th>总株数 / 已同步 / 失败</th>
+                  <th>创建时间</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="b in batches" :key="b.id">
+                  <td class="mono">{{ b.id }}</td>
+                  <td>{{ b.source_module }}</td>
+                  <td>
+                    <span class="wb-chip" :class="batchChipClass(b.status)">{{ formatBatchStatus(b.status) }}</span>
+                  </td>
+                  <td>{{ b.total_items }} / {{ b.synced_items }} / {{ b.failed_items }}</td>
+                  <td>{{ (b.created_at || '').replace('T', ' ').slice(0, 19) }}</td>
+                  <td class="result-btns">
+                    <button
+                      type="button"
+                      class="wb-btn-outline"
+                      @click="exportBatchPrintPayload(b.id)"
+                    >
+                      导出打印 JSON
+                    </button>
+                    <button
+                      v-if="b.status === 'remote_failed' || b.status === 'pending_remote'"
+                      type="button"
+                      class="wb-btn-primary"
+                      :disabled="retryingBatchId === b.id"
+                      @click="retryRemoteSync(b.id)"
+                    >
+                      重试写回
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </div>
+  </dialog>
+</template>
+
+<style scoped>
+.preservation-dialog {
+  margin: auto;
+  padding: 0;
+  border: 1px solid #cbd5e1;
+  border-radius: 12px;
+  width: min(1160px, 95vw);
+  max-height: 90vh;
+  background: #ffffff;
+  color: #0f172a;
+  box-shadow: 0 24px 48px rgba(15, 23, 42, 0.22);
+}
+
+.preservation-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.5);
+}
+
+.modal-shell {
+  display: flex;
+  flex-direction: column;
+  max-height: 90vh;
+}
+
+.modal-title {
+  margin: 0;
+  font-size: 1.04rem;
+  font-weight: 700;
+}
+
+.modal-sub {
+  margin: 4px 0 0;
+  font-size: 0.78rem;
+  color: #64748b;
+}
+
+.tabs-bar {
+  display: flex;
+  gap: 8px;
+  padding: 8px 20px;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+}
+
+.tab-content {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.top-controls,
+.batch-defaults-bar,
+.manual-add-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+}
+
+.batch-defaults-bar {
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+}
+
+.ctrl-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 240px;
+}
+
+.ctrl-label,
+.bar-title {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #334155;
+  white-space: nowrap;
+}
+
+.ctrl-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  color: #334155;
+  cursor: pointer;
+}
+
+.compact-in {
+  min-width: 140px;
+  flex: 1;
+}
+
+.small-in {
+  max-width: 110px;
+}
+
+.compact-sel {
+  min-width: 150px;
+}
+
+.mini-sel {
+  min-width: 58px;
+}
+
+.mini-in {
+  min-width: 100px;
+}
+
+.warn-banner {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #fef3c7;
+  color: #92400e;
+  font-size: 0.8rem;
+}
+
+.new-genus-panel {
+  border: 1px solid #93c5fd;
+  background: #eff6ff;
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.8rem;
+}
+
+.new-genus-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.genus-context-note,
+.genus-formula-preview {
+  font-size: 0.75rem;
+  color: #475569;
+}
+
+.genus-manual-guide {
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: #fef3c7;
+  color: #92400e;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.conflict-warn {
+  color: #b91c1c;
+  font-weight: 600;
+}
+
+.new-genus-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+  align-items: center;
+}
+
+.plan-table-wrap {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  overflow: auto;
+  max-height: 320px;
+}
+
+.plan-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+}
+
+.plan-table th,
+.plan-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid #f1f5f9;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.plan-table th {
+  position: sticky;
+  top: 0;
+  background: #f8fafc;
+  color: #475569;
+  font-weight: 600;
+  z-index: 2;
+}
+
+.sp-cell,
+.genus-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.latin-sub {
+  font-size: 0.72rem;
+  color: #64748b;
+  font-style: italic;
+}
+
+.mono,
+.mono-bold {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.mono-bold {
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.warn-link {
+  color: #d97706;
+  font-size: 0.72rem;
+  padding: 0;
+  text-align: left;
+}
+
+.empty-queue {
+  text-align: center;
+  padding: 28px;
+  color: #64748b;
+  border: 1px dashed #cbd5e1;
+  border-radius: 8px;
+  font-size: 0.84rem;
+}
+
+.commit-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid #e2e8f0;
+}
+
+.commit-result-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 8px;
+}
+
+.result-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.result-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.remote-msg {
+  margin: 0;
+  font-size: 0.8rem;
+  color: #475569;
+}
+
+.tsv-fallback-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tsv-head {
+  font-size: 0.78rem;
+  color: #334155;
+  font-weight: 600;
+}
+
+.tsv-sheet-block {
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #ffffff;
+  padding: 8px 10px;
+}
+
+.tsv-sheet-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+  font-size: 0.78rem;
+}
+
+.tsv-pre {
+  margin: 0;
+  font-size: 0.73rem;
+  overflow-x: auto;
+  color: #1e293b;
+}
+</style>

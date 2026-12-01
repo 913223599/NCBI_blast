@@ -90,7 +90,7 @@ class ClipboardTabularConnector(BaseDocConnector):
             plugin_id="clipboard_tabular",
             name="剪贴板表格粘贴",
             version="1.0.0",
-            description="免认证零门槛，直接解析从腾讯文档/WPS/Excel 复制的 TSV、CSV 或 Markdown 表格",
+            description="直接解析从腾讯文档/WPS/Excel 复制的 TSV、CSV 或 Markdown 表格",
             category="clipboard",
             auth_type="none",
             capabilities=["test_connection", "list_sheets", "fetch_sheet"],

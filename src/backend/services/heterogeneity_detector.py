@@ -4,10 +4,10 @@
 通过化学计量比分析、整数比逼近残差及 rrnDB 基因组操纵子拷贝数上限匹配，
 自动判定多物种共现是属于同一菌体内部的拷贝变异还是多物种真实共存。
 """
-import re
 from typing import Dict, Any, List, Optional, Tuple
 from collections import defaultdict
 
+from src.core.blast_utils import extract_latin_genus
 from .rrndb_service import get_rrndb_service
 
 
@@ -200,8 +200,8 @@ class OperonHeterogeneityDetector:
     @staticmethod
     def _extract_genus(taxon: str) -> Optional[str]:
         """从物种全名提取属名"""
-        m = re.match(r"^([A-Z][a-z]+)", taxon)
-        return m.group(1) if m else None
+        genus = extract_latin_genus(taxon)
+        return genus or None
 
 
 def known_median_gcn_str(val: float) -> str:

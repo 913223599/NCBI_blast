@@ -14,7 +14,7 @@
     "btn_retry_history": "使用任务历史记录的存档参数",
     "btn_save": "保存更改",
     "btn_search": "搜索",
-    "btn_translate_all": "一键 AI 翻译",
+    "btn_translate_all": "批量 AI 翻译",
     "msg_batch_deletion_failed_desc": "在尝试清空历史时，有 ${count} 个项目的文件夹因被占用而未能删除。相关记录已在列表中保留，请检查并手动清理。",
     "msg_config_saved": "配置及模型已成功保存！",
     "msg_deletion_failed_desc": "由于文件正在被其他程序占用，无法自动删除该任务的结果文件夹。您可以手动清理以下目录：\n${path}",

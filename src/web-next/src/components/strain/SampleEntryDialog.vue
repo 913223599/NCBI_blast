@@ -64,21 +64,56 @@
 
               <div class="form-row">
                 <div class="form-group">
-                  <label>{{ t('strain.label.accession') }}</label>
-                  <input v-model="form.accession" class="text-input" :placeholder="t('strain.placeholder.accession')" />
+                  <label>{{ t('strain.label.original_code') }}</label>
+                  <input
+                    v-model="form.strain"
+                    data-testid="entry-original-code-input"
+                    class="text-input"
+                    :placeholder="t('strain.placeholder.original_code')"
+                  />
                 </div>
                 <div class="form-group">
-                  <label>{{ t('strain.label.species') }}</label>
-                  <div class="read-only-field">{{ form.species || '等待编号生成...' }}</div>
+                  <label>{{ t('strain.label.accession') }}</label>
+                  <input
+                    v-model="form.accession"
+                    data-testid="entry-accession-input"
+                    class="text-input"
+                    :placeholder="t('strain.placeholder.accession')"
+                  />
                 </div>
+              </div>
+
+              <div class="form-group">
+                <label>{{ t('strain.label.species') }}</label>
+                <div class="read-only-field">{{ form.species || '等待编号生成...' }}</div>
               </div>
             </div>
 
             <div class="form-section">
               <h4 class="section-label">来源与采集</h4>
               <div class="form-row">
+                <div class="form-group">
+                  <label>{{ t('strain.label.country') }}</label>
+                  <input
+                    v-model="form.country"
+                    data-testid="entry-country-input"
+                    class="text-input"
+                    :placeholder="t('strain.placeholder.country')"
+                  />
+                </div>
+                <div class="form-group">
+                  <label>{{ t('strain.label.source') }}</label>
+                  <input
+                    v-model="form.source"
+                    data-testid="entry-source-input"
+                    class="text-input"
+                    :placeholder="t('strain.placeholder.source')"
+                  />
+                </div>
+              </div>
+              <div class="form-row">
                 <div v-if="form.sampleType !== 'Phage'" class="form-group">
-                  <label>{{ t('strain.label.host') }}</label>
+                  <label>{{ t('strain.label.host_only') }}</label>
                   <input
                     v-model="form.host"
                     data-testid="common-host-input"
@@ -87,7 +122,7 @@
                   />
                 </div>
                 <div class="form-group">
-                  <label>{{ t('strain.label.date') }}</label>
+                  <label>{{ t('strain.label.storage_date') }}</label>
                   <input v-model="form.collectionDate" class="text-input" type="date" />
                 </div>
               </div>
@@ -100,14 +135,14 @@
               <div class="empty-icon">
                 <AppIcon name="storage-grid" :size="40" />
               </div>
-              <h3>暂无业务元数据</h3>
+              <h3>暂无扩展属性</h3>
               <p>请先在左侧选择 <strong>大类 (A)</strong> 或样本类型</p>
             </div>
 
             <template v-else>
               <div class="form-section">
                 <div class="section-header-flex">
-                  <h4 class="section-label">详细业务元数据</h4>
+                  <h4 class="section-label">扩展属性</h4>
                 </div>
                 <div class="metadata-container">
                   <BaseMetadataForm v-model="form.metadata" />
@@ -226,13 +261,13 @@ const isLogicalEntry = computed(() => {
 })
 
 const positionPath = computed(() => {
-  if (isLogicalEntry.value) return '逻辑样本库（未分配物理冻存盒）'
+  if (isLogicalEntry.value) return '未分配冻存盒'
   const f = strain.freezers.find(f => f.id === props.freezerId); if (!f) return ''
   const s = f.shelves.find(s => s.id === props.shelfId); const b = s?.cabinets.find(c => c.id === props.cabinetId)?.drawers.find(d => d.id === props.drawerId)?.boxes.find(b => b.id === props.boxId)
   return `${f.name} → ${s?.name} → ... → ${b?.name}`
 })
 const positionLabel = computed(() => {
-  return isLogicalEntry.value ? '位置：无物理库位（逻辑快速入库）' : `位置：${props.position}`
+  return isLogicalEntry.value ? '位置：暂未分配盒位' : `位置：${props.position}`
 })
 const canSubmit = computed(() => form.value.name.trim().length > 0 && form.value.sampleType !== '')
 
@@ -332,9 +367,6 @@ function getDynamicForm() {
 
 function handleCodeUpdate(data: SampleCodeUpdatePayload) {
   form.value.sampleCode = data.sampleCode || ''
-  if (data.sampleCode) {
-    form.value.accession = data.sampleCode
-  }
   form.value.codeSource = data.codeSource || ''
   form.value.codeCategory = data.codeCategory || ''
   form.value.codeGenus = data.codeGenus || ''
@@ -361,7 +393,6 @@ async function handleConfirm() {
     try {
       const code = codeGen.commit(pendingRequest.value)
       form.value.sampleCode = code
-      form.value.accession = code
       form.value.codeSource = pendingRequest.value.sourceCode
       form.value.codeCategory = pendingRequest.value.categoryCode
       form.value.codeGenus = pendingRequest.value.genusCode
@@ -425,7 +456,7 @@ async function handleConfirm() {
 
     const savedOk = await strain.addLogicalRecords(logicalRecords)
     if (!savedOk) {
-      appStore.showNotification('逻辑快速入库保存失败，请检查后端连接', 'error')
+      appStore.showNotification('保存失败，请检查本地服务连接', 'error')
       return
     }
 
@@ -442,7 +473,7 @@ async function handleConfirm() {
       })
     }
 
-    appStore.showNotification(`成功逻辑入库 ${logicalRecords.length} 条样本`, 'success')
+    appStore.showNotification(`已录入 ${logicalRecords.length} 条样本`, 'success')
     emit('saved')
     emit('close')
     return
@@ -507,7 +538,7 @@ async function handleConfirm() {
       strain.updatePositionOccupancy(props.freezerId, props.shelfId, props.cabinetId, props.drawerId, props.boxId, p, true)
     }
   })
-  appStore.showNotification(`成功录入 ${records.length} 条样本`, 'success')
+  appStore.showNotification(`已录入 ${records.length} 条样本`, 'success')
   emit('saved'); emit('close')
 }
 

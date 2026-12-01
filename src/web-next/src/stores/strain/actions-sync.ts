@@ -127,6 +127,13 @@ export function useSyncActions(
                 const { sequence: _droppedSeq, ...rest } = r
                 return {
                   ...rest,
+                  accession: r.accession || '',
+                  name: r.name || '',
+                  species: r.species || '',
+                  strain: r.strain || '',
+                  source: r.source || '',
+                  host: r.host || '',
+                  country: r.country || '',
                   sampleType: r.sampleType || r.sample_type || 'Other',
                   sequenceType: r.sequenceType || r.sequence_type || 'DNA',
                   collectionDate: r.collectionDate || r.collection_date || '',
@@ -144,6 +151,7 @@ export function useSyncActions(
                   drawerId: r.drawer_id || r.drawerId || '',
                   boxId: r.box_id || r.boxId || '',
                   position: r.position || '',
+                  metadata: r.metadata || {},
                 } as StrainRecord
               })
               records.value = processed

@@ -72,7 +72,7 @@ async function loadMatchingOverview(): Promise<void> {
     }
 
     if (covRes.status === 'rejected' && bridgeRes.status === 'rejected') {
-      loadError.value = '配型与测序资产概览加载失败，请确认本地后端服务已就绪。'
+      loadError.value = '配型与测序概览加载失败，请确认本地服务已就绪。'
     }
   } catch (err) {
     loadError.value = err instanceof Error ? err.message : String(err)
@@ -95,9 +95,9 @@ onActivated(() => {
     <section class="wb-card matching-overview-card" data-testid="analytics-matching-overview">
       <div class="overview-header">
         <div>
-          <h3 class="overview-title">配型与测序资产概览</h3>
+          <h3 class="overview-title">配型与测序概览</h3>
           <p class="overview-subtitle">
-            实时聚合湿实验配型覆盖率与样本基因组测序就绪状态（来自本地样本库实测数据）。
+            汇总本地样本库的配型覆盖率与测序比例。
           </p>
         </div>
         <button
@@ -112,7 +112,7 @@ onActivated(() => {
       </div>
 
       <div v-if="loading && !coverage && !genomicBridge" class="overview-state">
-        正在加载配型与测序资产统计...
+        正在加载配型与测序统计...
       </div>
 
       <div v-else-if="loadError" class="overview-state error-state">
@@ -125,7 +125,7 @@ onActivated(() => {
         data-testid="analytics-matching-empty"
       >
         <div class="empty-copy">
-          <strong>暂无实测配型与干湿联动记录</strong>
+          <strong>暂无配型记录</strong>
           <p>
             录入点滴法、EOP 或 OD600 裂解曲线后，此处将自动展示已测序噬菌体/宿主数、阳性配型率与宿主覆盖度。
           </p>

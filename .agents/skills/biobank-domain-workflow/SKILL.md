@@ -5,47 +5,27 @@ description: >-
   在修改菌毒种库模块、扩展在线文档连接器、处理菌株入库表同步或配型谱实体关联时启用本技能。
 ---
 
-# 菌毒种库、配型谱与在线文档工作流规范
+# 菌毒种库、配型谱与在线文档工作流
 
-开发与调整菌毒种库及配型谱域代码时，必须严格遵循领域数据契约、脱敏准则与实验室编码排布规则。
+实验室编码公式、冻存盒排布（一株三管/33 株每盒）与表格清洗规则见 [biobank-strain-coding.md](../../rules/biobank-strain-coding.md) 与 [biobank_strain_coding_and_layout_spec.md](../../../docs/specs/biobank_strain_coding_and_layout_spec.md)。本技能定义模块独有契约：
 
-## 1. 实验室菌株编码与冻存排布规则
+## 1. 领域字段语义与属码解析红线
+1. **字段语义对齐**：台账筛选与入库落盘中，`strain` / `original_code`（原始编号）、`sample_type`（前端 `sampleType`，样本类型/基质分类）、`country`（地区/省市行政区划）、`source`（分离来源/非生物基质如平板/水样）、`host`（宿主）须严格分离；无真实序列时不写 `sequence_type='DNA'`。
+2. **属码与词典服务**：未知属归入 `ZJ`（杂菌），新属码通过 `pypinyin` 与 `TranslationDataManager.resolve_genus_names()` 推算，缺失属名返回 `needs_manual_genus=True`，禁止截取字母或手写字头字典。
 
-完整属码对照表与表头定义见 [docs/specs/biobank_strain_coding_and_layout_spec.md](../../../docs/specs/biobank_strain_coding_and_layout_spec.md)，同步自动挂载规则位于 [biobank-strain-coding.md](../../rules/biobank-strain-coding.md)：
+## 2. 在线文档连接器契约 (`src/backend/services/biobank/connectors/`)
+1. **基类与表单折叠**：继承 `BaseDocConnector`，`fetch_sheet(self, config, secrets, sheet_id=None, **kwargs: Any)` 必须保留 `**kwargs: Any` 以承接透传参数；高阶/OAuth 字段声明 `advanced=True` 由 `ConnectorConfigModal.vue` 自动折叠。
+2. **凭据脱敏**：凭据托管于 `BiobankSecretStore`，仅返还 `masked_secrets`；示例与测试固定使用虚构 ID `DExampleSheetId0001`。
+3. **腾讯文档扫码直连 (`tencent_docs_browser.py`)**：调用 `inspect_headless_browser(probe_launch=False)` 探测内核（支持系统浏览器回退），仅拉起可见窗口由用户扫码，捕获 `TargetClosedError` 返回 `ok=False, closed_by_user=True`（禁抛 HTTP 500）；120 秒导出字节短缓存，`.xlsx` 采用内存字节流并在 `openpyxl` 遇到非标准 `styles.xml` 时回退内置 XML 解析引擎。
 
-1. **当前只读红线**：除非用户明确要求，否则保持既有菌株库表结构与本地数据库数据不变，不自动修改库存数据。
-2. **4 位属码公式**：`[中文属名前两字拼音首字母(2位)] + B + [拉丁属名首字母(1位)]`（如 `HJBV` 弧菌属、`QDBA` 气单胞菌属、`RQBL` 乳球菌属）；`杂菌` 固定简码 `ZJ`。
-3. **编号与来源标识**：`<属码><4位流水号>`；第 2 列 `标识` 为 `-`（自采默认）、`B`（购买/标准）、`G`（赠送）、`P`（产品分离）、`T`（特殊/原始保菌管）。
-4. **盒号与一株三管制**：保存位置格式 `<前缀>-<2位盒号>-<起孔~止孔>`（如 `HJBV-AA-01~03`），两位字母为**冻存盒编号（盒号）**；每株占 3 孔、每盒 33 株（01~99）；**实际冰箱物理位置为人工摆放，系统暂不规划物理冰箱坐标**。
-5. **表格同步清洗约定**：`编码汇总` 仅为规则总表，不作为明细导入；解析分表时跳过第 2 行 `示例：` 行与尾部仅含 `保存位置` 的空白预留行，并将 Excel 序列天数转为 `YYYY-MM-DD`。
+## 3. 前后端对称与联动
+- 模型枚举：`matching_assays`（配型谱）与 `strain_records`（菌毒种台账）；物理冰箱 `freezer_id` 保持 `NULL`，不自动规划。
+- `POST /api/biobank/sync/commit` 后必须调用 `invalidate_cache()` 并广播 WebSocket；跨模块分析结果通过 `recordSampleAnalysisLink()` 幂等回写。
+- `+ 快速入库` 按钮仅在 Hub 首页、`storage`、`catalog` 视图展示；同步调度器 `BiobankSyncScheduler` 启动时自动重置僵尸 `checking`/`running` 状态。
 
-## 2. 在线文档连接器与插件架构契约
-
-1. **基类与 Schema 约定 (`src/backend/services/biobank/connectors/`)**：
-   - 全部连接器须继承 `BaseDocConnector`，且 `fetch_sheet(self, config, secrets, sheet_id=None, **kwargs: Any)` 必须保留 `**kwargs: Any` 以承接同步流水线透传参数。
-   - 非必填/开发者/OAuth 端点字段声明 `advanced=True`，前端 `ConnectorConfigModal.vue` 会自动折叠收起。
-2. **认证、密钥隔离与防泄露**：
-   - 所有敏感凭据统一托管于 `BiobankSecretStore`，接口与前端状态仅允许返还脱敏掩码（`masked_secrets`）。
-   - **禁止将真实企业文档 URL 或真实文档 File ID 写入代码示例、占位符、单元测试或留档文档**，统一使用脱敏虚构 ID（如 `DExampleSheetId0001`）。
-3. **腾讯文档扫码直连 (`tencent_docs_browser.py`)**：
-   - 仅启动可见浏览器由用户本人微信/企业微信扫码（不绕过认证或验证码）；捕获 `TargetClosedError` 等窗口关闭异常并返回可读中文提示，严禁抛出 HTTP 500。
-   - 启动前先调用 `inspect_headless_browser(probe_launch=False)` 探测可用内核，支持系统浏览器回退，120 秒本地导出短缓存；`.xlsx` 解析采用内存字节流并在 `openpyxl` 遇到非标准 `styles.xml` 异常时自动回退内置标准库 XML 解析引擎。
-
-## 3. 配型谱与前后端对称契约
-
-- 目标模型枚举严格对称：`matching_assays`（配型谱）与 `strain_records`（菌毒种台账）。
-- 同步写库提交（`POST /api/biobank/sync/commit`）后必须调用 `invalidate_cache()` 并触发 WebSocket 数据刷新广播；跨模块送往 `PanGenomicsModule` / `PhyloWorkbench` 的分析结果经 `recordSampleAnalysisLink()` 幂等回写。
-- 子工作台页面仅在 Hub 首页、`storage`、`catalog` 视图展示右上角 `+ 快速入库` 按钮。
-
-## 4. 专属测试验证命令
-
+## 4. 专属测试命令
 ```powershell
-# 后端连接器、配型谱、归档与卫生测试
 $env:PYTHONPATH="."; $env:PYTHONUTF8="1"
-.\.venv\Scripts\python.exe -m pytest tests/test_biobank_connectors_and_plugins.py tests/test_biobank_matching_and_archive.py tests/test_repo_hygiene.py -q
-
-# 前端菌毒种库 / 配型谱 / 连接器单测
-Push-Location "src\web-next"
-npx vitest run src/views/Strain/__tests__/
-Pop-Location
+.\.venv\Scripts\python.exe -m pytest tests/test_biobank_connectors_and_plugins.py tests/test_biobank_matching_and_archive.py tests/test_biobank_online_sync_and_scheduler.py tests/test_biobank_preservation_workflow.py tests/test_repo_hygiene.py -q
+Push-Location "src\web-next"; npx vitest run src/views/Strain/__tests__/; Pop-Location
 ```

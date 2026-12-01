@@ -118,12 +118,19 @@ async function loadTopics(): Promise<void> {
   }
 
   topics.value = [
-    { id: 'quick_start', title: '快速入门', category: '入门指南' },
-    { id: 'local_blast', title: '本地 BLAST', category: '核心功能' },
-    { id: 'database_manager', title: '数据库管理', category: '核心功能' },
-    { id: 'history', title: '任务历史', category: '核心功能' },
-    { id: 'settings', title: '参数设置', category: '高级设置' },
-    { id: 'translation_debugger', title: '翻译调试器', category: '高级设置' },
+    { id: 'quick_start', title: '快速入门', category: '入门与环境' },
+    { id: 'startup_and_troubleshooting', title: '启动部署与环境排查', category: '入门与环境' },
+    { id: 'local_blast', title: '本地 BLAST 与 16S 多样性', category: '序列、组装与深度分析' },
+    { id: 'genome_assembly', title: 'NGCS 基因组拼接组装', category: '序列、组装与深度分析' },
+    { id: 'analysis_workbench', title: '组装后分析工作台', category: '序列、组装与深度分析' },
+    { id: 'figure_studio', title: '系统发育与科研绘图工坊', category: '序列、组装与深度分析' },
+    { id: 'strain_bank', title: '菌毒种库与冻存管理', category: '菌毒种库与实验室自动化' },
+    { id: 'strain_preservation_and_coding', title: '批量保藏、属码规则与盒位排布', category: '菌毒种库与实验室自动化' },
+    { id: 'strain_matching_and_sync', title: '配型谱与在线表格同步', category: '菌毒种库与实验室自动化' },
+    { id: 'automation_pipelines', title: '邮件注释与生工 16S 流水线', category: '菌毒种库与实验室自动化' },
+    { id: 'database_manager', title: '本地数据库部署与建库', category: '数据、词典与系统设置' },
+    { id: 'history', title: '分析历史与任务中心', category: '数据、词典与系统设置' },
+    { id: 'settings', title: '系统设置与在线更新', category: '数据、词典与系统设置' },
   ]
 }
 

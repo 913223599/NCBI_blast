@@ -30,6 +30,20 @@ _PHAGE_HOST_ASSAYS_EXTRA_COLUMNS: Tuple[Tuple[str, str], ...] = (
     ("is_verified", "INTEGER DEFAULT 1"),
 )
 
+_BIOBANK_CONNECTORS_EXTRA_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("auto_sync_enabled", "INTEGER DEFAULT 0"),
+    ("sync_interval_minutes", "INTEGER DEFAULT 30"),
+    ("auto_sync_sheet_id", "TEXT"),
+    ("last_checked_at", "TEXT"),
+    ("last_fingerprint", "TEXT"),
+    ("last_change_status", "TEXT DEFAULT 'never'"),
+    ("last_changed_at", "TEXT"),
+)
+
+_PRESERVATION_BATCH_ITEMS_EXTRA_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("country", "TEXT"),
+)
+
 
 def ensure_biobank_schema(cursor: sqlite3.Cursor) -> None:
     """幂等初始化或升级配型谱、附件与在线连接器相关表结构及索引。"""
@@ -100,11 +114,24 @@ def ensure_biobank_schema(cursor: sqlite3.Cursor) -> None:
             last_sync_status TEXT,
             last_sync_at TEXT,
             last_error TEXT,
+            auto_sync_enabled INTEGER DEFAULT 0,
+            sync_interval_minutes INTEGER DEFAULT 30,
+            auto_sync_sheet_id TEXT,
+            last_checked_at TEXT,
+            last_fingerprint TEXT,
+            last_change_status TEXT DEFAULT 'never',
+            last_changed_at TEXT,
             created_at TEXT,
             updated_at TEXT
         )
         """
     )
+    cursor.execute("PRAGMA table_info(biobank_connectors)")
+    existing_connector_cols = {row[1] for row in cursor.fetchall()}
+    for col_name, col_def in _BIOBANK_CONNECTORS_EXTRA_COLUMNS:
+        if col_name not in existing_connector_cols:
+            logger.info("Biobank Schema Migration: 为 biobank_connectors 追加列 %s", col_name)
+            cursor.execute(f"ALTER TABLE biobank_connectors ADD COLUMN {col_name} {col_def}")
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_bc_plugin ON biobank_connectors(plugin_id)"
     )
@@ -132,6 +159,98 @@ def ensure_biobank_schema(cursor: sqlite3.Cursor) -> None:
     )
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_bsr_connector ON biobank_sync_runs(connector_id)"
+    )
+
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS biobank_genus_rules (
+            genus_code TEXT PRIMARY KEY,
+            genus_cn TEXT NOT NULL,
+            genus_latin TEXT,
+            sheet_name TEXT NOT NULL,
+            is_builtin INTEGER DEFAULT 1,
+            notes TEXT,
+            created_at TEXT,
+            updated_at TEXT
+        )
+        """
+    )
+
+    from .strain_sheet_normalizer import BUILTIN_GENUS_RULES
+
+    cursor.executemany(
+        """
+        INSERT OR IGNORE INTO biobank_genus_rules (
+            genus_code, genus_cn, genus_latin, sheet_name, is_builtin, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+        """,
+        [(code, cn, latin, sheet) for code, cn, latin, sheet in BUILTIN_GENUS_RULES],
+    )
+
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS preservation_batches (
+            id TEXT PRIMARY KEY,
+            connector_id TEXT,
+            source_module TEXT NOT NULL,
+            status TEXT NOT NULL,
+            total_items INTEGER DEFAULT 0,
+            synced_items INTEGER DEFAULT 0,
+            failed_items INTEGER DEFAULT 0,
+            print_status TEXT DEFAULT 'pending',
+            remote_error TEXT,
+            tsv_by_sheet_json TEXT,
+            created_at TEXT,
+            updated_at TEXT
+        )
+        """
+    )
+
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS preservation_batch_items (
+            id TEXT PRIMARY KEY,
+            batch_id TEXT NOT NULL,
+            record_id TEXT,
+            sample_code TEXT NOT NULL,
+            source_flag TEXT DEFAULT '-',
+            genus_code TEXT NOT NULL,
+            sheet_name TEXT NOT NULL,
+            serial_number INTEGER NOT NULL,
+            species_cn TEXT,
+            species_latin TEXT,
+            box_id TEXT NOT NULL,
+            position TEXT NOT NULL,
+            target_excel_row INTEGER,
+            is_gap_fill INTEGER DEFAULT 0,
+            storage_date TEXT,
+            original_code TEXT,
+            country TEXT,
+            source TEXT,
+            host TEXT,
+            sequence TEXT,
+            metadata_json TEXT,
+            local_status TEXT DEFAULT 'pending',
+            remote_status TEXT DEFAULT 'pending',
+            print_status TEXT DEFAULT 'pending',
+            error_message TEXT,
+            created_at TEXT,
+            updated_at TEXT
+        )
+        """
+    )
+    cursor.execute("PRAGMA table_info(preservation_batch_items)")
+    existing_pbi_cols = {row[1] for row in cursor.fetchall()}
+    for col_name, col_def in _PRESERVATION_BATCH_ITEMS_EXTRA_COLUMNS:
+        if col_name not in existing_pbi_cols:
+            logger.info("Biobank Schema Migration: 为 preservation_batch_items 追加列 %s", col_name)
+            cursor.execute(f"ALTER TABLE preservation_batch_items ADD COLUMN {col_name} {col_def}")
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_pbi_batch ON preservation_batch_items(batch_id)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_pbi_code ON preservation_batch_items(sample_code)"
     )
 
 

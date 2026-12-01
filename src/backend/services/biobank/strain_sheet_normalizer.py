@@ -1,0 +1,811 @@
+# -*- coding: utf-8 -*-
+"""
+在线菌株入库表多表合并、实验室规范清洗、字段映射与确定性内容指纹计算模块。
+
+遵循 `docs/specs/biobank_strain_coding_and_layout_spec.md` 契约：
+- 自动跳过 `编码汇总` 等汇总说明页、`示例：` 填写示范行及仅有 `保存位置` 的空白预留孔行；
+- 将 Excel 序列号日期与多种分隔符日期归一化为 `YYYY-MM-DD`；
+- 拆解菌株编号 (`<属码><4位流水号>`) 与来源标识 (`标识`)，解析保存位置为 `box_id` 与 `position`；
+- 绝不自动规划物理冰箱架/层/抽屉坐标；
+- 为定时变更检测提供确定性 SHA-256 内容指纹。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import datetime, timedelta
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from .connectors.base import SheetMeta, TabularDataset
+
+NORMALIZER_SCHEMA_VERSION = "v2"
+
+ALL_STRAIN_SHEETS_ID = "__all_strain_sheets__"
+SOURCE_SHEET_COLUMN = "__source_sheet"
+
+SUMMARY_SHEET_TITLES = frozenset({"编码汇总", "规则说明", "说明", "汇总", "readme", "summary"})
+
+SOURCE_FLAG_LABELS: Dict[str, str] = {
+    "-": "自采常规来源",
+    "B": "购买/标准菌株",
+    "G": "外部赠送",
+    "P": "产品分离",
+    "T": "特殊/原始保菌管",
+}
+
+BUILTIN_GENUS_RULES: Tuple[Tuple[str, str, str, str], ...] = (
+    ("BDBA", "不动杆菌属", "Acinetobacter", "BDBA"),
+    ("CGBE", "肠杆菌属", "Enterobacter", "CGBE"),
+    ("DCBE", "大肠杆菌", "Escherichia", "DCBE"),
+    ("HJBV", "弧菌属", "Vibrio", "HJBV"),
+    ("JDBP", "假单胞菌属", "Pseudomonas", "JDBP"),
+    ("KLBK", "克雷伯菌属", "Klebsiella", "KLBK"),
+    ("LQBS", "链球菌属", "Streptococcus", "LQBS"),
+    ("NMBC", "柠檬酸杆菌属", "Citrobacter", "NMBC"),
+    ("PTBS", "葡萄球菌属", "Staphylococcus", "PTBS"),
+    ("QDBA", "气单胞菌属", "Aeromonas", "QDBA"),
+    ("SMBS", "沙门氏菌", "Salmonella", "SMBS"),
+    ("SSBH", "嗜血杆菌属", "Haemophilus", "SSBH"),
+    ("YBBB", "芽孢杆菌属", "Bacillus", "YBBB"),
+    ("ZHBS", "志贺氏菌属", "Shigella", "ZHBS"),
+    ("LDBP", "邻单胞菌属", "Plesiomonas", "LDBP"),
+    ("YLBE", "伊丽莎白菌属", "Elizabethkingia", "YLBE"),
+    ("RQBL", "乳球菌属", "Lactococcus", "RQBL"),
+    ("XWBS", "希瓦氏菌属", "Shewanella", "XWBS"),
+    ("CQBE", "肠球菌属", "Enterococcus", "CQBE"),
+    ("ADBE", "爱德华氏菌", "Edwardsiella", "ADBE"),
+    ("ZJ", "杂菌", "", "杂菌"),
+)
+
+KNOWN_GENUS_NAMES: Dict[str, str] = {code: cn for code, cn, _latin, _sheet in BUILTIN_GENUS_RULES}
+
+_STRAIN_CORE_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "sample_code": ("sample_code", "samplecode", "code", "样本编号", "菌株编号", "编号"),
+    "name": ("name", "sample_name", "strain_name", "名称", "样本名称", "菌株名", "噬菌体名称"),
+    "species": ("species", "物种", "种名"),
+    "strain": ("strain", "菌株", "株号"),
+    "sample_type": ("sample_type", "sampletype", "type", "样本类型", "类型"),
+    "host": ("host", "宿主样本", "宿主"),
+    "source": ("source", "菌株来源", "来源"),
+    "accession": ("accession", "登录号", "ncbi_accession"),
+    "collection_date": ("collection_date", "collectiondate", "入库时间", "采集日期", "日期"),
+    "country": ("country", "国家", "地区"),
+    "sequence": ("sequence", "序列"),
+    "storage_location": ("storage_location", "location", "保存位置", "位置"),
+    "source_flag": ("source_flag", "flag", "标识"),
+    "original_code": ("original_code", "原编号（其他来源需填）", "原编号(其他来源需填)", "原编号"),
+    "source_sheet": (SOURCE_SHEET_COLUMN, "source_sheet", "所属分表", "分表"),
+}
+
+_EXTENDED_META_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "virulenceGenes": ("virulencegenes", "毒力基因"),
+    "growthTemp": ("growthtemp", "最适培养温度", "培养温度"),
+    "selectivePlate1": ("selectiveplate1", "选择性平板1菌落特征"),
+    "selectivePlate2": ("selectiveplate2", "选择性平板2菌落特征"),
+    "oxidaseTest": ("oxidasetest", "氧化酶实验", "氧化酶"),
+    "catalaseTest": ("catalasetest", "触媒实验", "触酶实验"),
+    "isVerified": ("isverified", "是否验证"),
+    "isSequenced": ("issequenced", "是否测序"),
+    "isAmplificationHost": ("isamplificationhost", "是否为扩增宿主"),
+    "canBeLysed": ("canbelysed", "能否被裂解"),
+    "lyticPhageIds": ("lyticphageids", "裂解phage编号", "裂解噬菌体编号"),
+    "commercialProductLysisTest": ("commercialproductlysistest", "市面产品裂解测试"),
+}
+
+_REMOTE_MANAGED_META_KEYS = frozenset(
+    {
+        "storageDate",
+        "sourceFlag",
+        "sourceFlagLabel",
+        "genusCode",
+        "genusName",
+        "sourceSheet",
+        "rawLocation",
+        "boxCode",
+        "slotRange",
+        "originalCode",
+        "rawOrigin",
+        "hostSample",
+        "sourceChannel",
+        "virulenceGenes",
+        "growthTemp",
+        "selectivePlate1",
+        "selectivePlate2",
+        "oxidaseTest",
+        "catalaseTest",
+        "isVerified",
+        "isSequenced",
+        "isAmplificationHost",
+        "canBeLysed",
+        "lyticPhageIds",
+        "commercialProductLysisTest",
+    }
+)
+
+_SAMPLE_TYPE_MAP: Dict[str, str] = {
+    "bacteria": "Bacteria",
+    "bacterium": "Bacteria",
+    "细菌": "Bacteria",
+    "phage": "Phage",
+    "bacteriophage": "Phage",
+    "噬菌体": "Phage",
+    "virus": "Virus",
+    "病毒": "Virus",
+    "fungi": "Fungi",
+    "fungus": "Fungi",
+    "真菌": "Fungi",
+    "archaea": "Archaea",
+    "古菌": "Archaea",
+    "plasmid": "Plasmid",
+    "质粒": "Plasmid",
+    "other": "Other",
+    "其他": "Other",
+}
+
+_CODE_PATTERN = re.compile(r"^([A-Z]{4}|ZJ)(\d{3,6})$")
+_LOC_PATTERN = re.compile(r"^([A-Z0-9]+)-([A-Z]{2})-(\d+(?:~\d+)?)$")
+_DATE_SEP_PATTERN = re.compile(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$")
+_EXAMPLE_PREFIXES = ("示例：", "示例:", "example:", "example：")
+_PLACEHOLDER_MEANINGLESS = frozenset({"", "-", "无", "/", "\\", "na", "n/a", "none", "null"})
+
+_REGION_SUFFIX_PATTERN = re.compile(r"(?:省|市(?!面|场|售)|区(?!别|分)|县|自治|镇|乡|村)")
+_PROVINCE_KEYWORDS: Tuple[str, ...] = (
+    "北京",
+    "天津",
+    "上海",
+    "重庆",
+    "河北",
+    "山西",
+    "辽宁",
+    "吉林",
+    "黑龙江",
+    "江苏",
+    "浙江",
+    "安徽",
+    "福建",
+    "江西",
+    "山东",
+    "河南",
+    "湖北",
+    "湖南",
+    "广东",
+    "海南",
+    "四川",
+    "贵州",
+    "云南",
+    "陕西",
+    "甘肃",
+    "青海",
+    "台湾",
+    "内蒙古",
+    "广西",
+    "西藏",
+    "宁夏",
+    "新疆",
+    "香港",
+    "澳门",
+)
+_EXACT_NON_REGION_CHANNELS = frozenset(
+    {
+        "原始菌株",
+        "疾控分离",
+        "标准菌株",
+        "野外分离",
+        "购买",
+        "标准购买",
+        "赠送",
+        "合作单位赠送",
+        "自采",
+        "实验",
+        "实验室",
+    }
+)
+_NON_REGION_CHANNEL_SUBSTRINGS: Tuple[str, ...] = (
+    "疾控分离",
+    "野外分离",
+    "原始菌株",
+    "标准菌株",
+    "购买",
+)
+_NON_HOST_MATRIX_KEYWORDS: Tuple[str, ...] = (
+    "平板",
+    "保菌管",
+    "水样",
+    "水体",
+    "塘水",
+    "土样",
+    "土壤",
+    "淤泥",
+    "泥样",
+    "沉积物",
+    "饲料",
+    "空气",
+    "环境",
+    "培养基",
+)
+
+
+def _clean_meaningful_text(raw_val: str) -> str:
+    text = str(raw_val or "").strip()
+    if text.lower() in _PLACEHOLDER_MEANINGLESS:
+        return ""
+    return text
+
+
+def _looks_like_region(text: str) -> bool:
+    """判定来源文本是否表示地理行政区划/采样地名（排除纯粹来源渠道词）。"""
+    cleaned = str(text or "").strip()
+    if not cleaned or cleaned in _EXACT_NON_REGION_CHANNELS:
+        return False
+    has_region_marker = bool(
+        _REGION_SUFFIX_PATTERN.search(cleaned)
+        or any(prov in cleaned for prov in _PROVINCE_KEYWORDS)
+    )
+    if any(ch in cleaned for ch in _NON_REGION_CHANNEL_SUBSTRINGS) and not has_region_marker:
+        return False
+    return has_region_marker
+
+
+def _looks_like_non_host_matrix(text: str) -> bool:
+    """判定宿主样本列是否实为非生物分离基质（如平板、保菌管、水样、土样等）。"""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return False
+    return any(kw in cleaned for kw in _NON_HOST_MATRIX_KEYWORDS)
+
+
+def is_summary_sheet_title(title: str) -> bool:
+    """判断工作表名是否属于编码汇总或说明页。"""
+    return title.strip().lower() in SUMMARY_SHEET_TITLES
+
+
+def normalize_excel_date(raw_val: Any) -> Optional[str]:
+    """将 Excel 序列天数或 YYYY/M/D 等字符串统一为 YYYY-MM-DD。"""
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, datetime):
+        return raw_val.strftime("%Y-%m-%d")
+
+    text = str(raw_val).strip()
+    if not text:
+        return None
+
+    m = _DATE_SEP_PATTERN.match(text)
+    if m:
+        year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1900 <= year <= 2100 and 1 <= month <= 12 and 1 <= day <= 31:
+            return f"{year:04d}-{month:02d}-{day:02d}"
+
+    try:
+        num = float(text)
+        if 20000 <= num <= 80000 and str(int(round(num))) == text.split(".")[0].lstrip("+"):
+            dt = datetime(1899, 12, 30) + timedelta(days=int(round(num)))
+            return dt.strftime("%Y-%m-%d")
+    except (TypeError, ValueError):
+        pass
+
+    return text
+
+
+def normalize_sample_type(raw_val: Any, *, default: str = "Bacteria") -> str:
+    """将样本类型规整为前端 SampleCategory 兼容格式。"""
+    text = "" if raw_val is None else str(raw_val).strip()
+    if not text:
+        return default
+    return _SAMPLE_TYPE_MAP.get(text.lower(), text)
+
+
+def _cell(row: List[Any], idx: Optional[int]) -> str:
+    if idx is None or idx < 0 or idx >= len(row):
+        return ""
+    val = row[idx]
+    return "" if val is None else str(val).strip()
+
+
+def _cell_raw(row: List[Any], idx: Optional[int]) -> Any:
+    if idx is None or idx < 0 or idx >= len(row):
+        return None
+    return row[idx]
+
+
+def _resolve_col_indices(
+    headers: List[str],
+    mapping: Optional[Dict[str, Any]],
+    aliases: Dict[str, Tuple[str, ...]],
+) -> Dict[str, int]:
+    header_lower = {h.strip().lower(): idx for idx, h in enumerate(headers) if h.strip()}
+    resolved: Dict[str, int] = {}
+    user_map = mapping or {}
+
+    for target_key, alias_list in aliases.items():
+        if target_key in user_map and user_map[target_key] not in (None, ""):
+            mapped = user_map[target_key]
+            if isinstance(mapped, int) and 0 <= mapped < len(headers):
+                resolved[target_key] = mapped
+                continue
+            mapped_str = str(mapped).strip().lower()
+            if mapped_str in header_lower:
+                resolved[target_key] = header_lower[mapped_str]
+                continue
+        for alias in alias_list:
+            alias_low = alias.lower()
+            if alias_low in header_lower:
+                resolved[target_key] = header_lower[alias_low]
+                break
+        if target_key == "commercialProductLysisTest" and target_key not in resolved:
+            for idx, h in enumerate(headers):
+                h_norm = h.strip().lower()
+                if h_norm.startswith("市面产品裂解测试") or "产品裂解测试" in h_norm:
+                    resolved[target_key] = idx
+                    break
+    return resolved
+
+
+def _is_example_row(sample_code: str, name: str, species: str) -> bool:
+    for val in (sample_code, name, species):
+        low = val.strip().lower()
+        if any(low.startswith(prefix) for prefix in _EXAMPLE_PREFIXES):
+            return True
+    return False
+
+
+def _parse_code_fields(sample_code: str, sample_type: str, source_flag: str) -> Dict[str, Any]:
+    upper = sample_code.strip().upper()
+    code_genus: Optional[str] = None
+    code_serial: Optional[int] = None
+    match = _CODE_PATTERN.match(upper)
+    if match:
+        code_genus = match.group(1)
+        code_serial = int(match.group(2))
+    elif upper.startswith("ZJ") and upper[2:].isdigit():
+        code_genus = "ZJ"
+        code_serial = int(upper[2:])
+
+    code_category: Optional[str] = None
+    if sample_type == "Bacteria":
+        code_category = "B"
+    elif sample_type == "Phage":
+        code_category = "P"
+
+    return {
+        "code_source": source_flag or None,
+        "code_category": code_category,
+        "code_genus": code_genus,
+        "code_serial": code_serial,
+    }
+
+
+def _parse_location_fields(raw_location: str) -> Tuple[Optional[str], Optional[str], Dict[str, Any]]:
+    loc = raw_location.strip()
+    if not loc:
+        return None, None, {}
+    meta: Dict[str, Any] = {"rawLocation": loc}
+    match = _LOC_PATTERN.match(loc.upper())
+    if not match:
+        return None, loc, meta
+    prefix, box_code, slot_range = match.group(1), match.group(2), match.group(3)
+    meta["boxCode"] = box_code
+    meta["slotRange"] = slot_range
+    meta["_locationPrefix"] = prefix
+    return f"{prefix}-{box_code}", loc, meta
+
+
+def merge_strain_workbook_sheets(
+    sheets: List[Tuple[SheetMeta, TabularDataset]],
+    *,
+    source_url: Optional[str] = None,
+) -> TabularDataset:
+    """将工作簿内除编码汇总外的全部菌株分表合并为单一对齐数据集。"""
+    merged_headers: List[str] = []
+    seen_headers: set[str] = set()
+    included_sheets: List[Tuple[SheetMeta, TabularDataset]] = []
+
+    for meta, ds in sheets:
+        if is_summary_sheet_title(meta.title):
+            continue
+        if not ds.headers:
+            continue
+        included_sheets.append((meta, ds))
+        for raw_header in ds.headers:
+            h = str(raw_header).strip()
+            if h and h not in seen_headers:
+                seen_headers.add(h)
+                merged_headers.append(h)
+
+    if SOURCE_SHEET_COLUMN not in seen_headers:
+        merged_headers.append(SOURCE_SHEET_COLUMN)
+
+    header_pos = {h: idx for idx, h in enumerate(merged_headers)}
+    width = len(merged_headers)
+    merged_rows: List[List[Any]] = []
+
+    for meta, ds in included_sheets:
+        local_positions = [header_pos.get(str(h).strip()) for h in ds.headers]
+        sheet_col_idx = header_pos[SOURCE_SHEET_COLUMN]
+        for row in ds.rows:
+            out_row: List[Any] = [""] * width
+            for src_idx, val in enumerate(row):
+                if src_idx >= len(local_positions):
+                    break
+                dst_idx = local_positions[src_idx]
+                if dst_idx is not None:
+                    out_row[dst_idx] = "" if val is None else val
+            out_row[sheet_col_idx] = meta.title
+            merged_rows.append(out_row)
+
+    return TabularDataset(
+        headers=merged_headers,
+        rows=merged_rows,
+        source_label=f"全部菌株分表合并 ({len(included_sheets)} 表)",
+        source_url=source_url,
+    )
+
+
+def _extract_origin_and_host_semantics(
+    raw_origin: str,
+    raw_host_sample: str,
+    raw_country_col: str,
+) -> Tuple[Optional[str], Optional[str], Optional[str], Dict[str, str]]:
+    """
+    将远端 `菌株来源` 与 `宿主样本` 精准拆解为 `country` / `source` / `host`，
+    同时保留原始值 (`rawOrigin`, `hostSample`, `sourceChannel`) 供审计与双向写回。
+    """
+    meta_extra: Dict[str, str] = {}
+    if raw_origin:
+        meta_extra["rawOrigin"] = raw_origin
+    if raw_host_sample:
+        meta_extra["hostSample"] = raw_host_sample
+
+    country_val = raw_country_col
+    source_channel = ""
+    if raw_origin:
+        if _looks_like_region(raw_origin):
+            if not country_val:
+                country_val = raw_origin
+        else:
+            source_channel = raw_origin
+            meta_extra["sourceChannel"] = source_channel
+
+    host_val = ""
+    source_parts: List[str] = []
+    if source_channel:
+        source_parts.append(source_channel)
+
+    if raw_host_sample:
+        if _looks_like_non_host_matrix(raw_host_sample):
+            host_val = ""
+            if raw_host_sample not in source_parts:
+                source_parts.append(raw_host_sample)
+        else:
+            host_val = raw_host_sample
+            if not source_parts:
+                source_parts.append(raw_host_sample)
+
+    source_out = " / ".join(source_parts) if source_parts else None
+    return country_val or None, source_out, host_val or None, meta_extra
+
+
+def normalize_strain_rows_detailed(
+    dataset: TabularDataset,
+    mapping: Optional[Dict[str, Any]] = None,
+    *,
+    genus_name_map: Optional[Dict[str, str]] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """按实验室菌株入库表规范归一化多列字段并输出清洗与校验摘要。"""
+    core_idx = _resolve_col_indices(dataset.headers, mapping, _STRAIN_CORE_ALIASES)
+    ext_idx = _resolve_col_indices(dataset.headers, mapping, _EXTENDED_META_ALIASES)
+
+    merged_genus_names: Dict[str, str] = dict(KNOWN_GENUS_NAMES)
+    if genus_name_map:
+        for g_code, g_cn in genus_name_map.items():
+            clean_code = str(g_code or "").strip().upper()
+            clean_cn = str(g_cn or "").strip()
+            if clean_code and clean_cn:
+                merged_genus_names[clean_code] = clean_cn
+
+    normalized: List[Dict[str, Any]] = []
+    skipped_example_rows = 0
+    skipped_placeholder_rows = 0
+    skipped_blank_rows = 0
+    warnings: List[str] = []
+    sheet_counts: Dict[str, int] = {}
+
+    for raw_row in dataset.rows:
+        sample_code = _cell(raw_row, core_idx.get("sample_code"))
+        name_raw = _cell(raw_row, core_idx.get("name"))
+        species = _cell(raw_row, core_idx.get("species"))
+
+        if _is_example_row(sample_code, name_raw, species):
+            skipped_example_rows += 1
+            continue
+
+        if not sample_code and not name_raw and not species:
+            skipped_placeholder_rows += 1
+            continue
+
+        source_flag = _cell(raw_row, core_idx.get("source_flag"))
+        original_code = _clean_meaningful_text(_cell(raw_row, core_idx.get("original_code")))
+        explicit_strain = _clean_meaningful_text(_cell(raw_row, core_idx.get("strain")))
+        raw_origin = _clean_meaningful_text(_cell(raw_row, core_idx.get("source")))
+        raw_host_sample = _clean_meaningful_text(_cell(raw_row, core_idx.get("host")))
+        raw_country_col = _clean_meaningful_text(_cell(raw_row, core_idx.get("country")))
+        accession_val = _clean_meaningful_text(_cell(raw_row, core_idx.get("accession")))
+        seq_val = _clean_meaningful_text(_cell(raw_row, core_idx.get("sequence")))
+        collection_date = normalize_excel_date(_cell_raw(raw_row, core_idx.get("collection_date")))
+
+        ext_values: Dict[str, str] = {}
+        has_meaningful_ext = False
+        for meta_key, idx in ext_idx.items():
+            val = _cell(raw_row, idx)
+            if val:
+                ext_values[meta_key] = val
+                if val.lower() not in _PLACEHOLDER_MEANINGLESS:
+                    has_meaningful_ext = True
+
+        # 过滤仅有编号 + 保存位置而核心业务字段全空的预留编号空行
+        if not name_raw and not species:
+            has_core_business = any(
+                (
+                    collection_date,
+                    raw_origin,
+                    raw_host_sample,
+                    original_code,
+                    explicit_strain,
+                    raw_country_col,
+                    accession_val,
+                    seq_val,
+                    _clean_meaningful_text(source_flag),
+                    has_meaningful_ext,
+                )
+            )
+            if not has_core_business:
+                skipped_blank_rows += 1
+                continue
+
+        name = name_raw or sample_code or species
+        if not name and not sample_code:
+            skipped_placeholder_rows += 1
+            continue
+
+        strain_val = explicit_strain or original_code
+        sample_type = normalize_sample_type(_cell(raw_row, core_idx.get("sample_type")), default="Bacteria")
+        storage_location = _cell(raw_row, core_idx.get("storage_location"))
+        box_id, position, loc_meta = _parse_location_fields(storage_location)
+        loc_prefix = str(loc_meta.pop("_locationPrefix", "") or "")
+
+        source_sheet = _cell(raw_row, core_idx.get("source_sheet"))
+        if source_sheet:
+            sheet_counts[source_sheet] = sheet_counts.get(source_sheet, 0) + 1
+            sheet_upper = source_sheet.strip().upper()
+            if (
+                len(sheet_upper) == 4
+                and sheet_upper.isalpha()
+                and loc_prefix
+                and loc_prefix != sheet_upper
+                and loc_prefix != "ZJ"
+                and len(warnings) < 50
+            ):
+                warnings.append(
+                    f"分表 {source_sheet} 中菌株 {sample_code or name} 的保存位置前缀 ({loc_prefix}) 与所属属码不一致 ({storage_location})"
+                )
+
+        country_out, source_out, host_out, origin_meta = _extract_origin_and_host_semantics(
+            raw_origin,
+            raw_host_sample,
+            raw_country_col,
+        )
+
+        code_fields = _parse_code_fields(sample_code, sample_type, source_flag)
+        metadata: Dict[str, Any] = {}
+        if collection_date:
+            metadata["storageDate"] = collection_date
+        if source_flag:
+            metadata["sourceFlag"] = source_flag
+            flag_label = SOURCE_FLAG_LABELS.get(source_flag.upper() if source_flag != "-" else "-")
+            if flag_label:
+                metadata["sourceFlagLabel"] = flag_label
+        if code_fields["code_genus"]:
+            code_genus_upper = str(code_fields["code_genus"]).upper()
+            metadata["genusCode"] = code_genus_upper
+            genus_name = merged_genus_names.get(code_genus_upper)
+            if genus_name:
+                metadata["genusName"] = genus_name
+        if source_sheet:
+            metadata["sourceSheet"] = source_sheet
+        if original_code:
+            metadata["originalCode"] = original_code
+        metadata.update(origin_meta)
+        metadata.update(loc_meta)
+        metadata.update(ext_values)
+
+        normalized.append(
+            {
+                "name": name,
+                "sample_code": sample_code or None,
+                "species": species or None,
+                "strain": strain_val or None,
+                "sample_type": sample_type,
+                "sequence_type": "DNA" if seq_val else None,
+                "host": host_out,
+                "source": source_out,
+                "accession": accession_val or None,
+                "collection_date": collection_date,
+                "country": country_out,
+                "sequence": seq_val or None,
+                "box_id": box_id,
+                "position": position,
+                "code_source": code_fields["code_source"],
+                "code_category": code_fields["code_category"],
+                "code_genus": code_fields["code_genus"],
+                "code_serial": code_fields["code_serial"],
+                "metadata": metadata,
+            }
+        )
+
+    stats = {
+        "skipped_example_rows": skipped_example_rows,
+        "skipped_placeholder_rows": skipped_placeholder_rows,
+        "skipped_blank_rows": skipped_blank_rows,
+        "warnings": warnings,
+        "warning_count": len(warnings),
+        "sheet_counts": sheet_counts,
+    }
+    return normalized, stats
+
+
+def merge_strain_metadata(
+    existing_raw: Any,
+    remote_meta: Optional[Dict[str, Any]],
+    *,
+    connector_id: Optional[str] = None,
+    sheet_id: Optional[str] = None,
+    synced_at: Optional[str] = None,
+    missing_from_remote: bool = False,
+) -> Dict[str, Any]:
+    """合并本地与远端元数据：保留本地自定义键，清理已清空的远端管理键并更新溯源标记。"""
+    merged: Dict[str, Any] = {}
+    if isinstance(existing_raw, str) and existing_raw.strip():
+        try:
+            loaded = json.loads(existing_raw)
+            if isinstance(loaded, dict):
+                merged.update(loaded)
+        except json.JSONDecodeError:
+            pass
+    elif isinstance(existing_raw, dict):
+        merged.update(existing_raw)
+
+    if remote_meta is not None:
+        for key in _REMOTE_MANAGED_META_KEYS:
+            if key in merged and key not in remote_meta:
+                del merged[key]
+        for key, val in remote_meta.items():
+            if val not in (None, ""):
+                merged[key] = val
+
+    if connector_id or synced_at:
+        merged["remoteSync"] = {
+            "connectorId": connector_id or "",
+            "sheetId": sheet_id or "",
+            "syncedAt": synced_at or "",
+            "missingFromRemote": missing_from_remote,
+        }
+    return merged
+
+
+def _comparable_meta_subset(meta: Any) -> Dict[str, Any]:
+    if isinstance(meta, str) and meta.strip():
+        try:
+            loaded = json.loads(meta)
+            meta = loaded if isinstance(loaded, dict) else {}
+        except json.JSONDecodeError:
+            meta = {}
+    elif not isinstance(meta, dict):
+        meta = {}
+    return {
+        k: v
+        for k, v in meta.items()
+        if k in _REMOTE_MANAGED_META_KEYS and v not in (None, "")
+    }
+
+
+def is_strain_record_changed(existing_row: Any, incoming: Dict[str, Any]) -> bool:
+    """精确比对本地 records 行与远端归一化行是否存在实际业务字段差异。"""
+    scalar_fields = (
+        "name",
+        "accession",
+        "species",
+        "strain",
+        "sample_type",
+        "sequence_type",
+        "source",
+        "host",
+        "collection_date",
+        "country",
+        "box_id",
+        "position",
+        "sample_code",
+        "code_source",
+        "code_category",
+        "code_genus",
+    )
+    row_keys = set(existing_row.keys())
+    has_local_seq = bool("sequence" in row_keys and str(existing_row["sequence"] or "").strip())
+
+    for field in scalar_fields:
+        old_val = existing_row[field] if field in row_keys else None
+        new_val = incoming.get(field)
+        old_norm = "" if old_val is None else str(old_val).strip()
+        new_norm = "" if new_val is None else str(new_val).strip()
+        if new_norm != old_norm:
+            # 远端无序列时保留本地已有 accession 及已绑定序列的 sequence_type
+            if field == "accession" and new_norm == "" and old_norm != "":
+                continue
+            if field == "sequence_type" and new_norm == "" and has_local_seq:
+                continue
+            return True
+
+    old_serial = existing_row["code_serial"] if "code_serial" in existing_row.keys() else None
+    new_serial = incoming.get("code_serial")
+    if old_serial != new_serial:
+        return True
+
+    old_meta = _comparable_meta_subset(
+        existing_row["metadata"] if "metadata" in existing_row.keys() else None
+    )
+    new_meta = _comparable_meta_subset(incoming.get("metadata"))
+    if old_meta != new_meta:
+        return True
+
+    # 若之前被软标记为失联而远端重新出现，也视为需要同步状态回正
+    raw_meta = existing_row["metadata"] if "metadata" in existing_row.keys() else None
+    if isinstance(raw_meta, str) and raw_meta.strip():
+        try:
+            loaded_meta = json.loads(raw_meta)
+            if isinstance(loaded_meta, dict):
+                remote_sync = loaded_meta.get("remoteSync")
+                if isinstance(remote_sync, dict) and remote_sync.get("missingFromRemote") is True:
+                    return True
+        except json.JSONDecodeError:
+            pass
+    return False
+
+
+def compute_normalized_fingerprint(
+    rows: Iterable[Dict[str, Any]],
+    *,
+    target_type: str = "strain_records",
+) -> str:
+    """对归一化数据集生成顺序无关的确定性 SHA-256 指纹。"""
+    canonical_rows: List[Dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item.pop("synced_at", None)
+        meta = item.get("metadata")
+        if isinstance(meta, dict):
+            cleaned_meta = dict(meta)
+            cleaned_meta.pop("remoteSync", None)
+            item["metadata"] = cleaned_meta
+        canonical_rows.append(item)
+
+    def _sort_key(entry: Dict[str, Any]) -> Tuple[str, str, str]:
+        if target_type == "matching_assays":
+            return (
+                str(entry.get("external_row_key") or ""),
+                str(entry.get("phage_name") or ""),
+                str(entry.get("host_name") or ""),
+            )
+        return (
+            str(entry.get("sample_code") or ""),
+            str(entry.get("name") or ""),
+            str(entry.get("species") or ""),
+        )
+
+    canonical_rows.sort(key=_sort_key)
+    payload = {
+        "schema_version": NORMALIZER_SCHEMA_VERSION,
+        "target_type": target_type,
+        "rows": canonical_rows,
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()

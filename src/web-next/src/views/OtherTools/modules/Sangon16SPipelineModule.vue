@@ -31,9 +31,11 @@ const {
   claimableCandidates, orderFilterTabs, filteredOrders, pagedOrders, runnableOrdersCount,
   checkedDownloadableNames, targetDownloadCount, awaitingDownloadCount,
   browserEnvShortLabel, showBrowserWarningBar, browserFirstIssueText,
-  runtimeLogsList, activeAdvancedTags, filteredResultRows, pagedResultRows, completedOrdersCount,
+  runtimeLogsList, activeAdvancedTags, filteredResultRows, pagedResultRows,
+  checkedResultQueries, sendingToPreservation, allResultRowsChecked,
+  completedOrdersCount,
   totalIdentifiedSamples, allChecked, isOrderMarkedNew,
-  statusLabel, toggleCheckAll,
+  statusLabel, toggleCheckAll, toggleCheckAllResults, sendCheckedResultsToPreservation,
   loadOverview, selectOrderAndLoadResults, handleSaveRoot, handleSaveDownloadsDir,
   handleImportDownloads, handleClaimSingleOrder, handleClaimSingleCandidate, handleIgnoreOrders,
   handleToggleMailIgnore, handleSaveIgnoreKeywords, openSendResultModal, resetSangonSendDraft,
@@ -114,7 +116,7 @@ const {
           <div class="pending-dl-title">
             <strong>{{ t('other.sangon.unclaimed_title', { count: claimableCandidates.length }) }}</strong>
             <span class="pending-dl-desc">
-              “认领”是指将从生工网页手动下载的 .zip 复制归档到对应订单「原始压缩包/」目录以便自动解压比对（保留下载原文件）；已处理或无需比对可点单包右侧「忽略」。
+              将下载的 .zip 复制到对应订单目录以便自动比对（保留原文件）；无需处理可点「忽略」。
             </span>
           </div>
           <div class="pending-dl-actions">
@@ -335,7 +337,7 @@ const {
           :disabled="repairingBrowser || runtime.running"
           @click="handleRepairBrowser()"
         >
-          {{ repairingBrowser ? '自修复中...' : '一键自修复浏览器' }}
+          {{ repairingBrowser ? '修复中...' : '自动修复浏览器' }}
         </button>
         <button type="button" class="btn-mini" @click="openSangonAuthEditor()">环境设置</button>
       </div>
@@ -648,6 +650,15 @@ const {
         </h4>
         <div class="preview-tools">
           <input v-model="searchKeyword" type="text" placeholder="搜索序列号、物种名、访问号..." class="search-input" />
+          <button
+            type="button"
+            class="btn-primary"
+            data-testid="sangon-batch-preserve-btn"
+            :disabled="checkedResultQueries.length === 0 || sendingToPreservation"
+            @click="sendCheckedResultsToPreservation"
+          >
+            {{ sendingToPreservation ? '正在提取序列...' : `勾选送去保藏 (${checkedResultQueries.length})` }}
+          </button>
           <button type="button" v-if="selectedOrder.has_result_csv" class="btn-outline" @click="openSendResultModal(selectedOrder)">
             发送结果邮件
           </button>
@@ -661,11 +672,27 @@ const {
         <table class="data-table csv-table">
           <thead>
             <tr>
+              <th style="width: 34px">
+                <input
+                  type="checkbox"
+                  aria-label="全选当前鉴定结果"
+                  :checked="allResultRowsChecked"
+                  @change="toggleCheckAllResults"
+                />
+              </th>
               <th v-for="h in resultHeaders" :key="h">{{ h }}</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="(row, rIdx) in pagedResultRows" :key="rIdx">
+              <td>
+                <input
+                  v-model="checkedResultQueries"
+                  type="checkbox"
+                  :value="(row['查询序列'] || Object.values(row)[0] || '').trim()"
+                  :data-testid="`sangon-result-check-${rIdx}`"
+                />
+              </td>
               <td v-for="h in resultHeaders" :key="h" :class="{ 'highlight-species': h === '鉴定物种(中文翻译)' }">
                 {{ row[h] }}
               </td>

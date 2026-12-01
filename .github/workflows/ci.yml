@@ -20,7 +20,7 @@ jobs:
       - name: Install Python test & lint tooling
         run: |
           python -m pip install --upgrade pip
-          pip install ruff pyright pytest fastapi httpx pydantic psutil biopython python-multipart python-docx matplotlib requests scipy networkx
+          pip install ruff pyright pytest fastapi httpx pydantic psutil biopython python-multipart python-docx matplotlib requests scipy networkx pypinyin Pillow
 
       - name: Ruff static check (src/ + tests/ + tracked scripts/**/*.py)
         run: |

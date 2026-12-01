@@ -83,7 +83,7 @@ export function useRecordsActions(state: StrainState, autoSave: () => void) {
     filteredRecords.value = markRaw(records.value.filter((record: StrainRecord) => {
       // 核心业务：数据完整性检查 (关键字段缺失项)
       if (integrityOnly) {
-        const isMissing = !record.accession || !record.species || !record.collectionDate
+        const isMissing = !(record.sampleCode || record.accession) || !record.species || !record.collectionDate
         if (!isMissing) return false
       }
 
@@ -100,11 +100,15 @@ export function useRecordsActions(state: StrainState, autoSave: () => void) {
       if (keyword) {
         const kw = keyword.toLowerCase()
         const matchKeyword =
-          record.name.toLowerCase().includes(kw) ||
-          record.species.toLowerCase().includes(kw) ||
-          record.strain.toLowerCase().includes(kw) ||
-          record.accession.toLowerCase().includes(kw) ||
-          record.source.toLowerCase().includes(kw)
+          (record.sampleCode || '').toLowerCase().includes(kw) ||
+          (record.name || '').toLowerCase().includes(kw) ||
+          (record.species || '').toLowerCase().includes(kw) ||
+          (record.strain || '').toLowerCase().includes(kw) ||
+          (record.accession || '').toLowerCase().includes(kw) ||
+          (record.source || '').toLowerCase().includes(kw) ||
+          (record.country || '').toLowerCase().includes(kw) ||
+          (record.host || '').toLowerCase().includes(kw) ||
+          (record.position || '').toLowerCase().includes(kw)
         if (!matchKeyword) return false
       }
       if (species) {
@@ -166,8 +170,8 @@ export function useRecordsActions(state: StrainState, autoSave: () => void) {
       if (searchFilters.value.sampleType && record.sampleType !== searchFilters.value.sampleType) return false
       if (sequenceType && record.sequenceType !== sequenceType) return false
       if (country && record.country !== country) return false
-      if (dateFrom && record.collectionDate < dateFrom) return false
-      if (dateTo && record.collectionDate > dateTo) return false
+      if (dateFrom && (record.collectionDate || '') < dateFrom) return false
+      if (dateTo && (record.collectionDate || '') > dateTo) return false
       return true
     }))
 

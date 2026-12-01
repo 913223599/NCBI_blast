@@ -544,7 +544,7 @@ const {
     <!-- SMTP 测试发信 -->
     <MailComposeModal
       :visible="showTestSendModal"
-      title="SMTP 发信链路自检"
+      title="SMTP 测试发信"
       :context-title="`测试账号：${configForm.smtp_account || configForm.account || '未配置'} -> 安全测试发信`"
       :attach-summary="`压缩包内含：${testSendAttachedFiles.join('、')}`"
       :draft="testSendDraft"

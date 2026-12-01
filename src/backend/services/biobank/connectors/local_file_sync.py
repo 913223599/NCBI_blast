@@ -98,37 +98,6 @@ def _read_json_file(file_path: Path, encoding: str) -> Tuple[List[str], List[Lis
     raise ValueError("JSON 文件结构必须为对象数组或 {headers, rows} 格式")
 
 
-def _read_xlsx_file(
-    file_path: Path,
-    sheet_name: Optional[str] = None,
-) -> Tuple[List[str], List[List[Any]], str]:
-    openpyxl = _load_openpyxl()
-    wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
-    try:
-        if sheet_name and sheet_name in wb.sheetnames:
-            ws = wb[sheet_name]
-        elif wb.active is not None:
-            ws = wb.active
-        elif wb.sheetnames:
-            ws = wb[wb.sheetnames[0]]
-        else:
-            return [], [], ""
-
-        rows_raw: List[List[Any]] = []
-        for row_tuple in ws.iter_rows(values_only=True):
-            row_vals = [("" if val is None else val) for val in row_tuple]
-            if any(str(val).strip() for val in row_vals):
-                rows_raw.append(row_vals)
-        if not rows_raw:
-            return [], [], str(ws.title)
-        headers = [str(h).strip() for h in rows_raw[0]]
-        width = len(headers)
-        data_rows = [r[:width] + [""] * max(0, width - len(r)) for r in rows_raw[1:]]
-        return headers, data_rows, str(ws.title)
-    finally:
-        wb.close()
-
-
 class LocalFileSyncConnector(BaseDocConnector):
     """本地表格文件与文件夹同步连接器。"""
 
@@ -208,8 +177,13 @@ class LocalFileSyncConnector(BaseDocConnector):
             details={"path": str(target), "size_bytes": target.stat().st_size},
         )
 
-    def list_sheets(self, config: Dict[str, Any], secrets: Dict[str, str]) -> List[SheetMeta]:
-        del secrets
+    def list_sheets(
+        self,
+        config: Dict[str, Any],
+        secrets: Dict[str, str],
+        **kwargs: Any,
+    ) -> List[SheetMeta]:
+        del secrets, kwargs
         target = _resolve_target_path(config)
         if not target.exists():
             raise FileNotFoundError(f"本地路径不存在: {target}")
@@ -230,20 +204,31 @@ class LocalFileSyncConnector(BaseDocConnector):
 
         ext = target.suffix.lower()
         if ext == ".xlsx":
-            openpyxl = _load_openpyxl()
-            wb = openpyxl.load_workbook(target, read_only=True, data_only=True)
-            try:
-                return [
-                    SheetMeta(
-                        sheet_id=str(name),
-                        title=str(name),
-                        row_count=int(wb[name].max_row or 0),
-                        col_count=int(wb[name].max_column or 0),
-                    )
-                    for name in wb.sheetnames
-                ]
-            finally:
-                wb.close()
+            from ..strain_sheet_normalizer import ALL_STRAIN_SHEETS_ID, is_summary_sheet_title
+            from .tencent_docs_browser import parse_xlsx_workbook_sheets
+
+            sheets = parse_xlsx_workbook_sheets(target, source_url=None)
+            raw_metas = [
+                SheetMeta(
+                    sheet_id=meta.title,
+                    title=meta.title,
+                    row_count=meta.row_count,
+                    col_count=meta.col_count,
+                )
+                for meta, _ in sheets
+            ]
+            strain_sheets = [
+                meta for meta, ds in sheets if not is_summary_sheet_title(meta.title) and ds.headers
+            ]
+            if len(sheets) > 1 and strain_sheets:
+                aggregate = SheetMeta(
+                    sheet_id=ALL_STRAIN_SHEETS_ID,
+                    title=f"全部菌株分表合并 (自动跳过编码汇总，共 {len(strain_sheets)} 表)",
+                    row_count=sum(m.row_count for m in strain_sheets),
+                    col_count=max((m.col_count for m in strain_sheets), default=0),
+                )
+                return [aggregate, *raw_metas]
+            return raw_metas
 
         headers, rows, _ = self._load_non_xlsx_file(target, encoding)
         return [
@@ -305,13 +290,24 @@ class LocalFileSyncConnector(BaseDocConnector):
     ) -> TabularDataset:
         ext = file_path.suffix.lower()
         if ext == ".xlsx":
-            headers, rows, resolved_title = _read_xlsx_file(file_path, sheet_name=sheet_name)
-            return TabularDataset(
-                headers=headers,
-                rows=rows,
-                source_label=f"{file_path.name}:{resolved_title}" if resolved_title else file_path.name,
-                source_url=None,
-            )
+            from ..strain_sheet_normalizer import ALL_STRAIN_SHEETS_ID, merge_strain_workbook_sheets
+            from .tencent_docs_browser import parse_xlsx_workbook_sheets
+
+            sheets = parse_xlsx_workbook_sheets(file_path, source_url=None)
+            if not sheets:
+                return TabularDataset(headers=[], rows=[], source_label=file_path.name, source_url=None)
+            if sheet_name == ALL_STRAIN_SHEETS_ID:
+                merged = merge_strain_workbook_sheets(sheets, source_url=None)
+                merged.source_label = f"{file_path.name}:{merged.source_label}"
+                return merged
+            if sheet_name:
+                for meta, ds in sheets:
+                    if meta.title == sheet_name or meta.sheet_id == sheet_name:
+                        ds.source_label = f"{file_path.name}:{meta.title}"
+                        return ds
+            first_meta, first_ds = sheets[0]
+            first_ds.source_label = f"{file_path.name}:{first_meta.title}"
+            return first_ds
 
         headers, rows, raw_payload = self._load_non_xlsx_file(file_path, encoding)
         return TabularDataset(

@@ -661,11 +661,11 @@ const sendToArtifact = computed<ArtifactInput>(() => {
                 </strong>
               </div>
               <div class="ai-stat-row">
-                <span>尾部语义最高概率：</span>
+                <span>尾部蛋白最高置信度：</span>
                 <span class="mono">{{ (activeContig.ai_prediction.deep_tail_prob_max * 100).toFixed(1) }}%</span>
               </div>
               <div class="ai-stat-row">
-                <span>头部语义最高概率：</span>
+                <span>头部蛋白最高置信度：</span>
                 <span class="mono">{{ (activeContig.ai_prediction.deep_head_prob_max * 100).toFixed(1) }}%</span>
               </div>
               <div v-if="activeContig.ai_prediction.entropy_norm !== undefined" class="ai-stat-row">

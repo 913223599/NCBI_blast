@@ -5,11 +5,13 @@
 确保现有 API 契约与测试 monkeypatch 完全兼容。
 """
 import asyncio
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Body, HTTPException
+from pydantic import BaseModel, Field
 
 from ...services.other_tools.dir_migrator import migrate_directory
 from ...services.other_tools.history_cleaner import cleanup_sangon_history
@@ -467,3 +469,67 @@ async def cleanup_sangon_orders(req: SangonCleanupRequest):
         cleanup_sangon_history, get_sangon_root(), ot.BLAST_RESULTS_ROOT, order_names, req.targets
     )
     return {"status": "success", **res}
+
+
+class SangonExtractSequencesRequest(BaseModel):
+    order_dir_name: str
+    query_titles: List[str] = Field(default_factory=list)
+    sangon_root: Optional[str] = None
+
+
+def _extract_order_fasta_sequences(
+    order_dir: Path,
+    query_titles: List[str],
+) -> Dict[str, str]:
+    raw_dir = (order_dir / "原始数据").resolve()
+    raw_dir.relative_to(order_dir.resolve())
+    result: Dict[str, str] = {qt: "" for qt in query_titles}
+    if not raw_dir.is_dir() or not query_titles:
+        return result
+
+    fasta_files = [
+        p
+        for p in sorted(raw_dir.rglob("*.1.fasta"))
+        if p.is_file() and "haplotype" not in p.name.lower()
+    ]
+    if not fasta_files:
+        return result
+
+    for qt in query_titles:
+        clean_q = str(qt or "").strip()
+        if not clean_q:
+            continue
+        pattern = re.compile(rf"(?:^|_){re.escape(clean_q)}(?=[_.(]|$)")
+        matched_file: Optional[Path] = None
+        for fp in fasta_files:
+            if pattern.search(fp.stem) or fp.stem == clean_q:
+                matched_file = fp
+                break
+        if matched_file is None:
+            continue
+        try:
+            lines = matched_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            seq = "".join(ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith(">")).upper()
+            result[qt] = seq
+        except OSError:
+            continue
+    return result
+
+
+@sangon_router.post("/sangon_16s/extract-sequences")
+async def extract_sangon_order_sequences(req: SangonExtractSequencesRequest):
+    """按订单目录与样本查询号提取 *.1.fasta 序列，供送去新规则批量保藏使用。"""
+    clean_name = (req.order_dir_name or "").strip()
+    if not clean_name or any(sep in clean_name for sep in ("/", "\\", "..")):
+        raise HTTPException(status_code=400, detail=f"非法的订单目录名: {req.order_dir_name}")
+    ot = _ot()
+    root_path = ot._sangon_root_or_default(req.sangon_root).resolve()
+    order_dir = (root_path / clean_name).resolve()
+    try:
+        order_dir.relative_to(root_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="订单目录越界") from exc
+    if not order_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"未找到订单目录: {clean_name}")
+    sequences = await asyncio.to_thread(_extract_order_fasta_sequences, order_dir, req.query_titles)
+    return {"status": "success", "order_dir_name": clean_name, "sequences": sequences}

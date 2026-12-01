@@ -47,9 +47,18 @@ import PhageForm from '../forms/PhageForm.vue'
 import SampleEntryDialog from '../SampleEntryDialog.vue'
 import StrainImportPanel from '../StrainImportPanel.vue'
 import SampleDetailDialog from '../SampleDetailDialog.vue'
+import StrainListContainer from '../list/StrainListContainer.vue'
+import StatisticsPanel from '../StatisticsPanel.vue'
+import StrainSidebar from '../StrainSidebar.vue'
 import HostMatrixTool from '../../../modules/figure_studio/components/HostMatrixTool.vue'
 import StrainView from '../../../views/StrainView.vue'
-import { detectSampleTypeFromHeaders, normalizeImportRowToDraftFields, parseCSVContent } from '../useBatchImport'
+import {
+  detectSampleTypeFromHeaders,
+  normalizeImportRowToDraftFields,
+  parseCSVContent,
+  resolveStandardSourceMapping,
+} from '../useBatchImport'
+import { TopologyScanner } from '../../../modules/BioSpatial-Coordinator/core/TopologyScanner'
 import { ImportTemplateManager } from '../../../modules/BioSpatial-Coordinator/core/ImportTemplateManager'
 import { useStrainStore } from '../../../stores/strain'
 import { useWorkflowBusStore } from '../../../stores/workflowBus'
@@ -474,5 +483,192 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
     await flushPromises()
     expect(wrapper.find('[data-testid="stub-quick-entry-dialog"]').exists()).toBe(true)
     wrapper.unmount()
+  })
+
+  it('菌毒种台账列表、CSV 导出、统计与侧边栏应按 sampleCode 与 sampleType 对齐展示', async () => {
+    const strain = useStrainStore()
+    strain.records = [
+      {
+        id: 'rec-b1',
+        name: 'Vibrio parahaemolyticus',
+        accession: '',
+        sampleCode: 'HJBV0016',
+        species: '副溶血弧菌',
+        strain: 'VP-2026-01',
+        sampleType: 'Bacteria',
+        sequenceType: 'DNA',
+        source: '对虾肝胰腺',
+        host: '凡纳滨对虾',
+        country: '山东青岛',
+        collectionDate: '2026-12-01',
+        metadata: {},
+        position: 'HJBV-AA-46~48',
+        addedAt: '2026-12-01T00:00:00Z',
+      },
+      {
+        id: 'rec-b1-dup',
+        name: 'Vibrio parahaemolyticus',
+        accession: '',
+        sampleCode: 'HJBV0016',
+        species: '副溶血弧菌',
+        strain: 'VP-2026-01',
+        sampleType: 'Bacteria',
+        sequenceType: 'DNA',
+        source: '对虾肝胰腺',
+        host: '凡纳滨对虾',
+        country: '山东青岛',
+        collectionDate: '2026-12-01',
+        metadata: {},
+        position: 'HJBV-AA-46~48',
+        addedAt: '2026-12-01T00:00:00Z',
+      },
+    ]
+    strain.applyFilters()
+
+    const listWrapper = mount(StrainListContainer)
+    await flushPromises()
+
+    const headerTexts = listWrapper.findAll('thead th').map((th) => th.text().trim())
+    expect(headerTexts).toContain('菌株编号')
+    expect(headerTexts).toContain('菌株(原编号)')
+    expect(headerTexts).toContain('入库时间')
+    expect(headerTexts).not.toContain('NCBI 登录号')
+    expect(headerTexts).not.toContain('名称')
+
+    const bodyText = listWrapper.find('tbody').text()
+    expect(bodyText).toContain('HJBV0016')
+    expect(bodyText).toContain('VP-2026-01')
+    expect(bodyText).toContain('细菌')
+    expect(bodyText).not.toContain('DNA')
+
+    strain.toggleSelect('rec-b1')
+    const csv = strain.exportSelected('csv')
+    expect(csv.split('\n')[0]).toBe(
+      'Sample Code,NCBI Accession,Species,Original Strain,Sample Type,Country,Source,Host,Storage Date,Location'
+    )
+    expect(csv).toContain('HJBV0016')
+    expect(csv).toContain('VP-2026-01')
+
+    const statsWrapper = mount(StatisticsPanel)
+    await flushPromises()
+    expect(statsWrapper.text()).toContain('采集地区分布')
+    expect(statsWrapper.text()).toContain('细菌')
+    expect(statsWrapper.text()).not.toContain('DNA')
+
+    const sidebarWrapper = mount(StrainSidebar)
+    await flushPromises()
+    expect(sidebarWrapper.text()).toContain('细菌')
+  })
+
+  it('SampleDetailDialog 与 SampleEntryDialog 应补齐原编号/采集地区/来源且严格隔离 sampleCode 与 accession', async () => {
+    const strain = useStrainStore()
+    const detailRecord = {
+      id: 'bac-1',
+      name: 'Vibrio sp.',
+      accession: '',
+      sampleCode: 'HJBV0016',
+      species: '副溶血弧菌',
+      strain: 'ORIG-99',
+      sampleType: 'Bacteria' as const,
+      sequenceType: 'DNA' as const,
+      source: '养殖水',
+      host: '对虾',
+      country: '浙江舟山',
+      collectionDate: '2026-12-01',
+      metadata: { storageDate: '2026-12-01', growthTemp: '37℃' },
+      addedAt: '2026-12-01T00:00:00Z',
+    }
+    strain.records = [detailRecord]
+
+    const detailWrapper = mount(SampleDetailDialog, {
+      props: {
+        record: detailRecord,
+      },
+    })
+    await flushPromises()
+
+    expect(detailWrapper.find('[data-testid="detail-sample-code"]').text()).toBe('HJBV0016')
+    expect(detailWrapper.find('[data-testid="detail-original-strain"]').text()).toBe('ORIG-99')
+    expect(detailWrapper.text()).toContain('采集地区')
+    expect(detailWrapper.text()).toContain('浙江舟山')
+    expect(detailWrapper.text()).toContain('37℃')
+    expect(detailWrapper.text()).not.toContain('37℃ °C')
+
+    await detailWrapper.find('button.wb-btn-outline').trigger('click')
+    await flushPromises()
+    await detailWrapper.find('[data-testid="detail-edit-strain-input"]').setValue('ORIG-100')
+    await detailWrapper.find('button.btn-save').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.db_save_records_batch).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({
+          strain: 'ORIG-100',
+          metadata: expect.objectContaining({ originalCode: 'ORIG-100', storageDate: '2026-12-01' }),
+        }),
+      ])
+    )
+
+    const SampleCodeInputStub = defineComponent({
+      name: 'SampleCodeInput',
+      emits: ['update'],
+      setup(_props, { emit }) {
+        return () =>
+          h(
+            'button',
+            {
+              type: 'button',
+              'data-testid': 'stub-emit-code-isolated',
+              onClick: () =>
+                emit('update', {
+                  sampleCode: 'LB1ESCCOL00001',
+                  codeSource: 'LB',
+                  codeCategory: '1',
+                  codeGenus: 'ESC',
+                  codeSpecies: 'COL',
+                  codePassage: 0,
+                  codeSerial: 1,
+                  generationRequest: null,
+                }),
+            },
+            'Emit'
+          )
+      },
+    })
+
+    strain.records = []
+    const entryWrapper = mount(SampleEntryDialog, {
+      props: { logicalMode: true },
+      global: { stubs: { SampleCodeInput: SampleCodeInputStub } },
+    })
+    await entryWrapper.find('[data-testid="stub-emit-code-isolated"]').trigger('click')
+    await flushPromises()
+    await entryWrapper.find('input.text-input').setValue('E. coli isolate')
+    await entryWrapper.find('[data-testid="entry-original-code-input"]').setValue('LAB-RAW-01')
+    await entryWrapper.find('[data-testid="entry-country-input"]').setValue('广东湛江')
+    await entryWrapper.find('[data-testid="entry-source-input"]').setValue('海泥')
+    await entryWrapper.find('button.btn-confirm').trigger('click')
+    await flushPromises()
+
+    const saved = strain.records[0]!
+    expect(saved.sampleCode).toBe('LB1ESCCOL00001')
+    expect(saved.accession).toBe('')
+    expect(saved.strain).toBe('LAB-RAW-01')
+    expect(saved.country).toBe('广东湛江')
+    expect(saved.source).toBe('海泥')
+  })
+
+  it('TopologyScanner.getGenus 与 resolveStandardSourceMapping 应避免粗糙字符串切分', () => {
+    expect(TopologyScanner.getGenus('Candidatus Liberibacter asiaticus')).toBe('Liberibacter')
+    expect(TopologyScanner.getGenus('[Clostridium] difficile')).toBe('Clostridium')
+    expect(TopologyScanner.getGenus('[Genus] sp. strain 1')).toBe('Unknown')
+    expect(TopologyScanner.getGenus('副溶血弧菌')).toBe('Unknown')
+    expect(TopologyScanner.getGenus('副溶血弧菌 (Vibrio parahaemolyticus)')).toBe('Vibrio')
+
+    expect(resolveStandardSourceMapping('原始菌株').sourceFlag).toBe('T')
+    expect(resolveStandardSourceMapping('标准菌株').sourceFlag).toBe('B')
+    expect(resolveStandardSourceMapping('疾控外部分离').sourceFlag).toBe('G')
+    expect(resolveStandardSourceMapping('购买').sourceFlag).toBe('P')
+    expect(resolveStandardSourceMapping('养殖水自采').sourceFlag).toBe('-')
   })
 })

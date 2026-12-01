@@ -27,7 +27,21 @@
       <section class="main-filters">
         <div class="input-item">
           <label>关键字</label>
-          <input type="search" v-model="filters.keyword" placeholder="搜索名称、备注..." @input="handleInput" />
+          <input type="search" v-model="filters.keyword" placeholder="搜索编号、名称、原编号、地区..." @input="handleInput" />
+        </div>
+
+        <div class="input-item">
+          <label>样本类型</label>
+          <select v-model="filters.sampleType" data-testid="adv-sample-type-select" @change="handleInput">
+            <option value="">全部类型</option>
+            <option value="Bacteria">细菌 (Bacteria)</option>
+            <option value="Phage">噬菌体 (Phage)</option>
+            <option value="Virus">病毒 (Virus)</option>
+            <option value="Fungi">真菌 (Fungi)</option>
+            <option value="Plasmid">质粒 (Plasmid)</option>
+            <option value="Sample">样本 (Sample)</option>
+            <option value="Other">其他 (Other)</option>
+          </select>
         </div>
 
         <div class="input-item">
@@ -48,7 +62,7 @@
         </div>
 
         <div class="input-item">
-          <label>采集时间范围</label>
+          <label>入库/采集时间范围</label>
           <div class="date-inputs">
             <input type="date" v-model="filters.dateFrom" @change="handleInput" />
             <input type="date" v-model="filters.dateTo" @change="handleInput" />
@@ -117,7 +131,21 @@ function resetFilters() {
 
 function getColumnLabel(key: string | number): string {
   const k = String(key)
-  const labels: Record<string, string> = { accession: '登录号', species: '物种', strain: '菌株', sequenceType: '类型', source: '来源', host: '宿主', country: '地区', collectionDate: '采集时间', addedAt: '录入时间', location: '位置' }
+  const labels: Record<string, string> = {
+    sampleCode: '菌株编号',
+    species: '物种',
+    strain: '菌株(原编号)',
+    sampleType: '类型',
+    country: '地区',
+    source: '来源',
+    host: '宿主',
+    collectionDate: '入库时间',
+    location: '保存位置',
+    accession: 'NCBI 登录号',
+    name: '名称',
+    sequenceType: '序列类型',
+    addedAt: '录入时间',
+  }
   return labels[k] || k
 }
 

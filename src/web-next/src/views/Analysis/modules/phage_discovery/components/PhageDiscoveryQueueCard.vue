@@ -71,7 +71,7 @@ const runningAheadTask = computed(() => {
       </div>
 
       <p class="queue-tip">
-        扫描引擎采用单任务严格串行调度以保障物理显存安全与识别稳定性。前序扫描任务完成后，系统将自动启动本任务。
+        前序任务完成后将自动开始本任务（按顺序逐个运行）。
       </p>
 
       <div class="task-details-grid">

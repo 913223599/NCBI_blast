@@ -32,10 +32,12 @@ export const SAMPLE_TYPE_OPTIONS = [
   { value: 'Bacteria', label: '细菌 (Bacteria)' },
   { value: 'Phage', label: '噬菌体 (Phage)' },
   { value: 'Virus', label: '病毒 (Virus)' },
+  { value: 'Fungi', label: '真菌 (Fungi)' },
   { value: 'Plasmid', label: '质粒 (Plasmid)' },
   { value: 'Protein', label: '蛋白 (Protein)' },
   { value: 'CellLine', label: '细胞系 (Cell Line)' },
   { value: 'CompetentCell', label: '感受态 (Competent)' },
+  { value: 'Sample', label: '样本 (Sample)' },
   { value: 'Other', label: '其他 (Other)' },
 ] as const
 
@@ -209,14 +211,15 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
   })
 
   const expectedMetadataKeys = computed(() => {
-    const baseKeys = ['storageDate', 'storageMedium', 'biosafetyLevel', 'passageNumber', 'containerType', 'description']
+    const baseKeys = ['storageMedium', 'biosafetyLevel', 'passageNumber', 'containerType', 'description']
     const specificKeys = TYPE_SPECIFIC_KEYS[props.record.sampleType] || []
     const actualKeys = props.record.metadata ? Object.keys(props.record.metadata) : []
     const merged = [...new Set([...baseKeys, ...specificKeys, ...actualKeys])]
+    const hiddenKeys = new Set(['titerUnit', 'remoteSync', 'storageDate', 'originalCode'])
     if (props.record.sampleType === 'Phage') {
-      return merged.filter((k) => k !== 'titerUnit' && (k !== 'potency' || !props.record.metadata?.titer))
+      return merged.filter((k) => !hiddenKeys.has(k) && (k !== 'potency' || !props.record.metadata?.titer))
     }
-    return merged.filter((k) => k !== 'titerUnit')
+    return merged.filter((k) => !hiddenKeys.has(k))
   })
 
   const hasMetadata = computed(() => expectedMetadataKeys.value.length > 0)
@@ -225,6 +228,7 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     const fId = props.record.freezerId || ''
     const bId = props.record.boxId || ''
     if (!fId && !bId) return '逻辑样本库（未分配物理冻存盒）'
+    if (!fId && bId) return `冻存盒 ${bId}（人工摆放，未规划物理冰箱位置）`
     const compositeKey = `${fId}|${bId}`
     if (strain.locationMap[compositeKey]) return strain.locationMap[compositeKey]
     if (strain.locationMap[bId]) return strain.locationMap[bId]
@@ -251,6 +255,9 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     if (!unitDef) return String(val)
     const unit = typeof unitDef === 'string' ? unitDef : unitDef[props.record.sampleType] || ''
     const strVal = String(val).trim()
+    if (key === 'growthTemp' && /(?:℃|°\s*C)/i.test(strVal)) {
+      return strVal
+    }
     if (unit && !strVal.toLowerCase().includes(unit.toLowerCase())) {
       return `${strVal} ${unit}`
     }
@@ -277,11 +284,16 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
       nextMeta.titerUnit = nextMeta.titerUnit || 'TCID50/mL'
     }
 
+    const resolvedCollectionDate = props.record.collectionDate || String(nextMeta.storageDate || '')
+    if (resolvedCollectionDate && !nextMeta.storageDate) {
+      nextMeta.storageDate = resolvedCollectionDate
+    }
+
     Object.assign(editForm, {
       name: props.record.name,
       accession: props.record.accession || '',
       species: props.record.species || '',
-      strain: props.record.strain || '',
+      strain: props.record.strain || String(nextMeta.originalCode || ''),
       sampleType: props.record.sampleType,
       sequenceType: props.record.sequenceType,
       sequence: detailRecord.value?.sequence || props.record.sequence || '',
@@ -290,7 +302,7 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
         ? String(nextMeta.hostStrain || props.record.host || '')
         : (props.record.host || ''),
       country: props.record.country || '',
-      collectionDate: props.record.collectionDate || '',
+      collectionDate: resolvedCollectionDate,
       metadata: nextMeta,
     })
     isEditing.value = true
@@ -302,6 +314,23 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
       return
     }
     const nextMetadata: Record<string, unknown> = { ...editForm.metadata }
+    nextMetadata.originalCode = editForm.strain.trim()
+
+    const prevCollectionDate = props.record.collectionDate || ''
+    const prevStorageDate = String(props.record.metadata?.storageDate || '')
+    const curCollectionDate = (editForm.collectionDate || '').trim()
+    const curStorageDate = String(nextMetadata.storageDate || '').trim()
+    let syncedDate = curCollectionDate || curStorageDate
+    if (curCollectionDate !== prevCollectionDate && curCollectionDate) {
+      syncedDate = curCollectionDate
+    } else if (curStorageDate !== prevStorageDate && curStorageDate) {
+      syncedDate = curStorageDate
+    }
+    editForm.collectionDate = syncedDate
+    if (syncedDate) {
+      nextMetadata.storageDate = syncedDate
+    }
+
     let nextHost = editForm.host
     if (editForm.sampleType === 'Phage') {
       const resolvedHost = String(nextMetadata.hostStrain || editForm.host || '').trim()
@@ -317,6 +346,7 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
 
     const updatedCount = strain.updateRecord(props.record.id, {
       ...editForm,
+      collectionDate: syncedDate,
       host: nextHost,
       metadata: nextMetadata,
     })

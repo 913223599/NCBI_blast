@@ -6,9 +6,12 @@ I/O 优化版 - 使用内存缓存提高性能
 
 import csv
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Tuple, Optional
+
+logger = logging.getLogger(__name__)
 
 
 class TermExtractor:
@@ -35,6 +38,7 @@ class TermExtractor:
         
         # [优化点] 初始化时加载预定义术语到内存缓存
         self._predefined_terms_cache = {}
+        self._taxonomy_cat_cache: dict[str, Optional[str]] = {}
         self._load_predefined_terms_to_cache()
 
     def _load_classification_rules(self):
@@ -553,6 +557,31 @@ class TermExtractor:
             return 'species'
         return None
 
+    def _lookup_taxonomy_category(self, original: str) -> Optional[str]:
+        """优先通过本地 NCBI Taxonomy 查询真实分类等级（支持 genus / species / family）"""
+        key = (original or "").strip()
+        if not key:
+            return None
+        if key in self._taxonomy_cat_cache:
+            return self._taxonomy_cat_cache[key]
+
+        mapped: Optional[str] = None
+        try:
+            from ..taxonomy_provider import get_taxonomy_provider
+
+            provider = get_taxonomy_provider()
+            if provider.is_ready:
+                lineage = provider.get_lineage_details(key)
+                if lineage:
+                    rank = (lineage[-1].get("rank") or "").lower()
+                    if rank in ("genus", "species", "family"):
+                        mapped = rank
+        except Exception as exc:
+            logger.debug("TermExtractor 查询 TaxonomyProvider 分类等级失败 (%s): %s", key, exc)
+
+        self._taxonomy_cat_cache[key] = mapped
+        return mapped
+
     def _determine_category(self, original: str) -> str:
         """
         确定术语的分类
@@ -574,6 +603,10 @@ class TermExtractor:
         for rule_key, cat in rule_category_map:
             if any(pat in original_lower for pat in self.classification_rules[rule_key]):
                 return cat
+
+        taxonomy_cat = self._lookup_taxonomy_category(original)
+        if taxonomy_cat is not None:
+            return taxonomy_cat
 
         binomial_cat = self._is_valid_binomial_species(words)
         if binomial_cat is not None:

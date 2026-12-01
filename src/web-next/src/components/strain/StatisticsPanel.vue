@@ -73,49 +73,29 @@
     <!-- 样本类型分布 -->
     <div class="stats-section">
       <h3 class="section-title">样本类型分布</h3>
-      <div class="type-distribution">
-        <div class="type-item">
+      <div v-if="sampleTypeDistribution.length === 0" class="empty-hint">
+        <p>暂无样本数据</p>
+      </div>
+      <div v-else class="type-distribution">
+        <div v-for="item in sampleTypeDistribution" :key="item.type" class="type-item">
           <div class="type-header">
-            <span class="type-label">DNA</span>
-            <span class="type-count">{{ typeCount.DNA }}</span>
+            <span class="type-label">{{ item.label }}</span>
+            <span class="type-count">{{ item.count }}</span>
           </div>
           <div class="progress-bar">
             <div
-              class="progress-fill dna"
-              :style="{ transform: `scaleX(${(getTypePercentage('DNA')) / 100})`, transformOrigin: 'left' }"
-            ></div>
-          </div>
-        </div>
-        <div class="type-item">
-          <div class="type-header">
-            <span class="type-label">RNA</span>
-            <span class="type-count">{{ typeCount.RNA }}</span>
-          </div>
-          <div class="progress-bar">
-            <div
-              class="progress-fill rna"
-              :style="{ transform: `scaleX(${(getTypePercentage('RNA')) / 100})`, transformOrigin: 'left' }"
-            ></div>
-          </div>
-        </div>
-        <div class="type-item">
-          <div class="type-header">
-            <span class="type-label">Protein</span>
-            <span class="type-count">{{ typeCount.Protein }}</span>
-          </div>
-          <div class="progress-bar">
-            <div
-              class="progress-fill protein"
-              :style="{ transform: `scaleX(${(getTypePercentage('Protein')) / 100})`, transformOrigin: 'left' }"
+              class="progress-fill"
+              :class="item.colorClass"
+              :style="{ transform: `scaleX(${item.percent / 100})`, transformOrigin: 'left' }"
             ></div>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- 来源国家分布 -->
+    <!-- 采集地区分布 -->
     <div v-if="strain.uniqueCountries.length > 0" class="stats-section">
-      <h3 class="section-title">来源国家分布</h3>
+      <h3 class="section-title">采集地区分布</h3>
       <div class="country-list">
         <div
           v-for="country in strain.uniqueCountries.slice(0, 10)"
@@ -165,17 +145,55 @@ const usageRate = computed(() => {
   return Math.round((strain.records.length / totalStorageCapacity.value) * 100)
 })
 
-// 样本类型统计
-const typeCount = computed(() => ({
-  DNA: strain.records.filter(r => r.sequenceType === 'DNA').length,
-  RNA: strain.records.filter(r => r.sequenceType === 'RNA').length,
-  Protein: strain.records.filter(r => r.sequenceType === 'Protein').length
-}))
-
-function getTypePercentage(type: keyof typeof typeCount.value): number {
-  if (strain.records.length === 0) return 0
-  return Math.round((typeCount.value[type] / strain.records.length) * 100)
+const SAMPLE_TYPE_LABELS: Record<string, string> = {
+  Bacteria: '细菌',
+  Phage: '噬菌体',
+  Virus: '病毒',
+  Fungi: '真菌',
+  Archaea: '古菌',
+  Plasmid: '质粒',
+  GenomicDNA: '基因组DNA',
+  RNA: 'RNA',
+  Oligo: '寡核苷酸',
+  Library: '文库',
+  Protein: '蛋白',
+  Enzyme: '酶',
+  Antibody: '抗体',
+  Peptide: '多肽',
+  Antigen: '抗原',
+  CompetentCell: '感受态',
+  CellLine: '细胞系',
+  Sample: '样本',
+  Other: '其他',
 }
+
+function getSampleTypeColorClass(sampleType: string): string {
+  const lower = sampleType.toLowerCase()
+  if (lower === 'bacteria' || lower === 'phage' || lower === 'virus' || lower === 'fungi' || lower === 'plasmid') {
+    return lower
+  }
+  return 'other'
+}
+
+// 样本类型统计（按 sampleType 分布）
+const sampleTypeDistribution = computed(() => {
+  const total = strain.records.length
+  if (total === 0) return []
+  const counts: Record<string, number> = {}
+  for (const r of strain.records) {
+    const key = r.sampleType || 'Other'
+    counts[key] = (counts[key] || 0) + 1
+  }
+  return Object.entries(counts)
+    .map(([type, count]) => ({
+      type,
+      label: SAMPLE_TYPE_LABELS[type] || type,
+      count,
+      percent: Math.round((count / total) * 100),
+      colorClass: getSampleTypeColorClass(type),
+    }))
+    .sort((a, b) => b.count - a.count)
+})
 
 function getTotalSlots(freezer: Freezer): number {
   let total = 0
@@ -217,7 +235,7 @@ function handleExportStats() {
     totalRecords: strain.records.length,
     totalCapacity: totalStorageCapacity.value,
     usageRate: usageRate.value,
-    typeDistribution: typeCount.value,
+    typeDistribution: Object.fromEntries(sampleTypeDistribution.value.map((d) => [d.label, d.count])),
     countries: strain.uniqueCountries.map(c => ({
       name: c,
       count: getCountryCount(c)
@@ -406,16 +424,28 @@ function downloadFile(content: string, filename: string, type: string) {
   background: #ef4444;
 }
 
-.progress-fill.dna {
+.progress-fill.bacteria {
+  background: #10b981;
+}
+
+.progress-fill.phage {
+  background: #8b5cf6;
+}
+
+.progress-fill.virus {
+  background: #ef4444;
+}
+
+.progress-fill.fungi {
+  background: #f59e0b;
+}
+
+.progress-fill.plasmid {
   background: #2563eb;
 }
 
-.progress-fill.rna {
-  background: #ec4899;
-}
-
-.progress-fill.protein {
-  background: #f59e0b;
+.progress-fill.other {
+  background: #64748b;
 }
 
 .usage-details {

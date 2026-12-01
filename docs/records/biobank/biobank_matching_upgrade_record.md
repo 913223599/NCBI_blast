@@ -1,132 +1,89 @@
-# 菌毒种库重构、配型谱与在线文档插件实施过程留档
+# 菌毒种库重构、配型谱与在线文档插件实施留档
 
-> 对应计划：[biobank_matching_upgrade_plan.md](biobank_matching_upgrade_plan.md)
-> 启动时间：2026-12-01
-> 当前状态：已完成并通过全仓 CI 门禁验证（2026-12-01）
+> 对应计划：[biobank_matching_upgrade_plan.md](../../plans/biobank_matching_upgrade_plan.md)
+> 周期：2026-12-01（v2.2.1 -> v2.4.0） | 状态：已完成并通过全仓 CI 门禁
 
----
+## 1. 计划准备与 Wave 1 后端底座
+- 建立实施计划 [biobank_matching_upgrade_plan.md](../../plans/biobank_matching_upgrade_plan.md) 与留档记录 `docs/records/biobank/biobank_matching_upgrade_record.md`。
+- **配型谱、归档与干湿桥接**：
+  - 新增 `src/backend/services/biobank/{schema.py,__init__.py,matching_store.py,matching_analytics.py,genomic_bridge.py,storage_archive.py}`、`src/backend/routes/biobank_matching.py` 与 `tests/test_biobank_matching_and_archive.py`。
+  - `src/backend/strain_db.py` 接入 `ensure_biobank_schema` 与级联清理。
+- **连接器、密钥隔离与插件底座**：
+  - 新增 `src/backend/services/biobank/{secret_store.py,sync_pipeline.py}`、`connectors/{__init__,base,local_file_sync,clipboard_tabular,tencent_docs,feishu_bitable,plugin_manager}.py`、`src/backend/routes/biobank_connectors.py` 与 `tests/test_biobank_connectors_and_plugins.py`。
+  - `.gitignore` 与 `electron-shell/main.js` 隔离 `.biobank_secrets.json`；`src/backend/api_server.py` 挂载 `biobank_matching.router` 与 `biobank_connectors.router`。
 
-## Step 0：计划留档与契约准备
+## 2. Wave 2 & Wave 3 前端工作台与干湿闭环
+- **契约、词典与路由**：
+  - 新增 `src/web-next/src/bridge/domains/{biobankMatching.ts,biobankConnectors.ts}` 聚合至 `electron-bridge.ts`。
+  - 新增 `WorkbenchHubCard.vue`；1:1 扩充 `src/resources/locales/{zh_CN,en_US}/{strain,shell}.json`。
+  - `router/index.ts` 新增 `/strain/{storage,catalog,matching,connectors,analytics,taxonomy}`；`CommandPaletteDialog.vue` 增 6 入口。
+- **6 卡片工作台与子模块**：
+  - `StrainView.vue` 重构为 `WorkbenchHubLayout`（保留 `[data-testid="quick-entry-btn"]`、唯一挂载 `SampleDetailDialog`、接入 `workflowBus.consume('strain')` 与 `pendingBlastDraft`）；解耦 `FreezerDetailPanel.vue` 与 `useFreezerDetail.ts`。
+  - 新增 `StorageModule.vue`、`CatalogModule.vue`、`AnalyticsModule.vue`、`TaxonomyModule.vue` 与单测 `strainHubRouting.test.ts`。
+  - 清理 10 个零引用孤儿文件（`DragDropOverlay.vue`、`Freezer3DView.vue`、`FreezerSidebar.vue`、`PositionActionsMenu.vue`、`SearchFilterPanel.vue`、`SearchResultsList.vue`、`StrainDetailPanel.vue`、`StrainFilterPanel.vue`、`StrainHistoryPanel.vue`、`mockStrainData.ts`）。
+  - 配型谱模块（`views/Strain/modules/matching/`）：`MatchingModule.vue`、`useMatchingWorkspace.ts`、`MatchingMatrixGrid.vue`、`AssayCellDrawer.vue`、`CoverageAndBridgePanel.vue`、`EntityResolveModal.vue` 及 `matchingModule.test.ts`。
+  - 连接器模块（`views/Strain/modules/connectors/`）：`ConnectorsModule.vue`、`useConnectorsWorkspace.ts`、`ConnectorConfigModal.vue`、`SyncPreviewDrawer.vue`、`PluginCatalogPanel.vue` 及 `connectorsModule.test.ts`。
+- **契约对齐与回写闭环**：
+  - `matching_analytics.py` 与 `genomic_bridge.py` 对齐 `total_assays`、`positive_assays`、`total_covered`；修复 4 处 `useConfirmDialog()` 解构命名。
+  - `PanGenomicsModule.vue` 与 `PhyloWorkbench.vue` 接入 `recordSampleAnalysisLink()` 幂等回写；`biobank_connectors.py` 同步提交后调用 `invalidate_cache()` 并广播 WS。
 
-- 已建立正式实施计划 [biobank_matching_upgrade_plan.md](biobank_matching_upgrade_plan.md) 与过程留档日志 [biobank_matching_upgrade_record.md](biobank_matching_upgrade_record.md)。
-- 下一步：启动 Wave 1（W1-A 与 W1-B 双路文件互斥子智能体）并行构建后端配型谱、干湿基因组桥接、本地资料归档、在线文档连接器及插件体系（遵循先写离线测试后实现）。
+## 3. v2.3.0 版本升级与挂载复核
+- `version.json` 升至 `2.3.0`，`node scripts/sync_version.mjs --write` 同步 3 处包清单与 4 处运行时兜底（`app_metadata.py`、`electron-shell/main.js`、`electron-builder.config.js`、`appMeta.ts`），复核 `api_server.py` 路由挂载。
 
----
+## 4. v2.3.1 在线引导、腾讯文档扫码与静态清零
+- **权限诊断与扫码直连**：
+  - `safe_urlopen` 探测企业版链接 `https://saas.docs.qq.com/sheet/<企业文档ID>` 跳转至登录页（`userType: guest`），确认匿名 HTTP 不可读。
+  - 新增 `connectors/url_parser.py`（`POST /api/biobank/connectors/parse-url`）解析腾讯文档个人/企业及飞书 URL。
+  - 新增 `tencent_docs_browser.py`（`plugin_id="tencent_docs_browser"`）复用 `get_launch_options(headless_override=False)` 启动可见浏览器扫码，会话存 `storage/biobank/browser_profiles/tencent_docs/`（未登录抛 `PermissionError`，延迟导入 `playwright`/`openpyxl`）。
+- **参数分级、路由与布局**：
+  - `base.py` 新增 `ConfigFieldSchema.advanced`、`tencent_docs.py` 标记 7 个高阶字段；`biobank_connectors.py` 新增 `GET /api/biobank/oauth/callback`、`parse-url`、`browser-status`、`browser-login`。
+  - `StrainView.vue` 仅在 Hub 首页、`storage`、`catalog` 显示 `+ 快速入库`；`ConnectorsModule.vue` 与 `MatchingModule.vue` 整合单行工具栏与 3 场景引导卡；`ConnectorConfigModal.vue` 与 `ConfigFieldRow.vue` 增链接解析与高阶参数折叠。
+- **全仓静态清零**：
+  - `tencent_docs_browser.py` 补 `fetch_sheet(..., **kwargs: Any)` 并于 `test_biobank_connectors_and_plugins.py` 补 `raw_text=None` 回归；`pyrightconfig.json` 设 `extraPaths: [".", "./vendor/ete4"]` 消 79 条误报。
+  - 清理 10 个核心业务模块 21+ 处与 3 个测试文件 81 处 Pyright 报错及 `tools/generate_help_docs.py` 2 处 Ruff 问题，Pyright 全仓报错由 `103` 降至 `0`（警告 `95 -> 17`）。
+- **脱敏加固与菜单导出优化**：
+  - 6 处真实企业地址/ID 脱敏为 `DExampleSheetId0001` 与 `<企业文档ID>`，重建 `dist/` 后全仓扫描命中 `0`。
+  - `tencent_docs_browser.py` 接入 `inspect_headless_browser` 探测与系统浏览器回退，捕获 `TargetClosedError` 返 `ok=False, closed_by_user=True` 消 HTTP 500；`tencent_docs.py` 增 `_extract_clean_file_id()`；插件卡片统一 `.wb-card` 与 `padding: 16px 20px 24px`，区分 OneID 与开放平台。
+  - 新增 `_ensure_submenu_visible()` 定位导出菜单；改用 `io.BytesIO` 释放 Windows 文件锁并在 `openpyxl` 遇到非标准 `styles.xml`（`Fill() takes no arguments`）时回退 `_parse_xlsx_bytes_xml`；增 120s 导出短缓存（`export_cache.xlsx`）。实测 `list_connector_sheets` 首次 `8.97s` 拉出 20 表（503 株），缓存命中 `0.069s`。
 
-## Wave 1：后端配型谱、归档、干湿基因组桥接与在线文档插件底座
+## 5. v2.5.0 在线主库清洗同步与批量保藏工作台
+- **Schema 与多表清洗同步**：
+  - `schema.py` 为 `biobank_connectors` 幂等追加 7 个自动同步字段。
+  - `strain_sheet_normalizer.py` 实现 `__all_strain_sheets__` 多表合并（跳 `编码汇总`、`示例：` 行与预留空行），Excel 日期转 `YYYY-MM-DD`，拆解属码/`box_id`/`position`（保持 `freezer_id = NULL`），19-20 列存 `records.metadata` 并算 SHA-256 指纹。
+  - `sync_pipeline.py`、`local_file_sync.py`、`tencent_docs_browser.py` 支持 `force_refresh`、`skip_unchanged_rows`、保护本地序列/人工坐标并软标记 `remoteSync.missingFromRemote = true`。
+- **调度器与台账展现**：
+  - `sync_scheduler.py`（`BiobankSyncScheduler`）绑定 `api_server.py` `lifespan`，支持启动重置 `checking`/`running` 僵尸状态、串行防锁与 WS 广播；`biobank_connectors.py` 增调度与自动同步路由；台账上限扩至 2000，回退显示 `sampleCode`、过滤 `remoteSync`。
+  - 实测首次 `check_connector_now(..., force_refresh=True)` 导入 `503` 条（属码告警 0，`freezer_id IS NULL` 503/503），二次查新返 `unchanged` 零重复。
+- **批量保藏工作台与远端写回**：
+  - `schema.py` 与 `strain_sheet_normalizer.py` 新增 `biobank_genus_rules`（21 条 `BUILTIN_GENUS_RULES`）、`preservation_batches`、`preservation_batch_items`。
+  - `preservation_allocator.py` 实现空缺优先顺延算号（每株 3 孔、每盒 10x10 最多 33 株 1-99 孔），未知属归 `ZJ` 并提供 `suggest_genus_code`、`build_label_print_payload` 与按分表 TSV 导出。
+  - `remote_sheet_writer.py`（`TencentDocsBrowserWriter`）实现 DOM 写回及二次核验，失败保留本地台账并回退 TSV 与 `retry_remote_sync`；`preservation_service.py`、`biobank_preservation.py`、`sangon_16s_routes.py` 编排查新、落盘、16S 关联与提取。
+  - 前端新增 `biobankPreservation.ts`、`preservationQueue`、`BlastResultsTable.vue` / `Sangon16SPipelineModule.vue` 派发、`PreservationWorkbenchModal.vue` 与 `GenusRulesPanel.vue`。
+  - 基于 `database/strain.db`（503 条）只读算号：`SMBS0017` 命中第 19 行空缺 `SMBS-AA-49~51`（`gap=True`），`SMBS0021` 顺延 `SMBS-AA-61~63`；`QDBA0157` 落 `QDBA-AE-73~75`；未知属归 `ZJ0004`（`ZJ-AA-10~12`）并推荐 `MGBM`。
 
-### 1. 并行实施文件清单
-- **W1-A（配型谱、本地归档与干湿基因组桥接）**：
-  - `src/backend/services/biobank/schema.py`、`src/backend/services/biobank/__init__.py`、`src/backend/strain_db.py`（仅接入 `ensure_biobank_schema` 与级联清理）
-  - `src/backend/services/biobank/matching_store.py`、`matching_analytics.py`、`genomic_bridge.py`、`storage_archive.py`
-  - `src/backend/routes/biobank_matching.py`
-  - `tests/test_biobank_matching_and_archive.py`
-- **W1-B（在线文档连接器、密钥隔离、插件体系与同步流水线）**：
-  - `src/backend/services/biobank/secret_store.py`、`sync_pipeline.py`
-  - `src/backend/services/biobank/connectors/{__init__,base,local_file_sync,clipboard_tabular,tencent_docs,feishu_bitable,plugin_manager}.py`
-  - `src/backend/routes/biobank_connectors.py`
-  - `.gitignore` & `electron-shell/main.js`（`.biobank_secrets.json` 隔离与拦截）
-  - `tests/test_biobank_connectors_and_plugins.py`
-- **路由挂载**：`src/backend/api_server.py` 注册 `biobank_matching.router` 与 `biobank_connectors.router`
+## 6. v2.5.0 词典与 `pypinyin` 属码、启动预检、语义对齐与文档重构
+- **词典双向解析与 `pypinyin` 属码**：
+  - `translation_data_manager.py` 增 `idx_chinese_nocase`、`reverse_lookup()` 与 `resolve_genus_names()` 结合 `TaxonomyProvider` 解析属名；`preservation_allocator.py` 与 `preservation_service.py` 移除 125 行 `_COMMON_CN_INITIALS` 与字头拼凑，改用 `pypinyin` + 词典服务（缺属名返 `needs_manual_genus=True`，缺依赖返 `missing_dependency='pypinyin'`）。
+  - `blast_utils.py`、`parser.py`、`heterogeneity_detector.py`、`host_taxonomy.py`、`term_extractor.py`、`classification_rules.json`、`taxonomy_sync_service.py`、`useBatchImport.ts`、`TopologyScanner.ts` 抽离 `extract_latin_genus()` 与谱系解析替代静态表与前缀截断。
+- **依赖清单与启动器预检**：
+  - `requirements.txt`、`requirements-optional.txt`、`.github/workflows/ci.yml` 补 `pypinyin>=0.51.0`、`Pillow>=10.0.0`、`httpx>=0.27.0`、`python-multipart>=0.0.12` 及 6 项可选包（`pyrodigal`、`scikit-learn`、`joblib`、`xgboost`、`onnx`、`torch`）。
+  - `dependency_manifest.py`、`verify_and_install_deps.py`、`electron-shell/{main,preload,electron-builder.config}.js`、`api_server.py` 接入 `--preflight-json`（`70ms` 完成），实现双态 Python 定位、核心缺失弹窗及 Sidecar 早退中断；`test_repo_hygiene.py` 固化 AST 导入-清单-预检守卫。
+- **台账栏目语义对齐与只读实测**：
+  - `strain_sheet_normalizer.py`（`NORMALIZER_SCHEMA_VERSION = "v2"`）、`sync_pipeline.py`、`schema.py` 过滤 34 条空壳行，拆入 `country`（省市）、`source`（非生物基质）并清空虚假 `host`，无序列不写 `sequence_type='DNA'`；`preservation_batch_items` 补 `country` 列。
+  - 前端台账（`StrainListTable.vue` 等）及 `{zh_CN,en_US}/strain.json` 对齐首列 `sampleCode`、分离 `NCBI 登录号`/`名称`、`类型` 绑 `sampleType`、`菌株(原编号)` 显式编辑并修复生工 16S 导入。
+  - 只读实测：`奇异变形杆菌 / Proteus mirabilis -> BXBP`，`尼泊尔玫瑰单胞菌 -> MGBR`；缓存表重清洗得 **469** 条有效菌株（跳 19 示例、1111 预铺、34 空壳），`with_country=403`、`with_source=465`、`with_host=286`、`non_host_leaked=0`、`with_seq_type=0`。
 
-### 2. 阶段实测验证结果
-- `ruff check src tests`：`All checks passed!`
-- `pyright -p pyrightconfig.ci.json` & `pyright -p pyrightconfig.ci.json src/backend/services/biobank`：`0 errors, 0 warnings, 0 informations`
-- `pytest tests/test_biobank_matching_and_archive.py tests/test_biobank_connectors_and_plugins.py tests/test_phase3_strain_assets.py tests/test_core_layer_and_task_db.py tests/test_repo_hygiene.py tests/test_static_safety_guards.py tests/test_resource_guard_and_hygiene_p2.py tests/test_security_and_lan_guard.py -q`：`72 passed in 24.88s`
-- `node --check electron-shell/main.js`：退出码 `0`
+## 7. 阶段门禁与实测验收汇总表
 
----
-
-## Wave 2 & Wave 3：前端 6 卡片工作台重构、配型谱、在线文档插件与干湿双向闭环
-
-### 1. 共享契约、路由与词典对齐
-- 新增强类型桥接域：[biobankMatching.ts](file:///f:/NCBI%20blast/src/web-next/src/bridge/domains/biobankMatching.ts) 与 [biobankConnectors.ts](file:///f:/NCBI%20blast/src/web-next/src/bridge/domains/biobankConnectors.ts)，并聚合挂载至 [electron-bridge.ts](file:///f:/NCBI%20blast/src/web-next/src/bridge/electron-bridge.ts)。
-- 新增通用工作台卡片组件：[WorkbenchHubCard.vue](file:///f:/NCBI%20blast/src/web-next/src/components/layout/WorkbenchHubCard.vue)。
-- 对称扩充双语词典：[zh_CN/strain.json](file:///f:/NCBI%20blast/src/resources/locales/zh_CN/strain.json)、[en_US/strain.json](file:///f:/NCBI%20blast/src/resources/locales/en_US/strain.json)、[zh_CN/shell.json](file:///f:/NCBI%20blast/src/resources/locales/zh_CN/shell.json)、[en_US/shell.json](file:///f:/NCBI%20blast/src/resources/locales/en_US/shell.json)（中英键 1:1 完全对称）。
-- 扩充正式路由与全局命令跳转：[router/index.ts](file:///f:/NCBI%20blast/src/web-next/src/router/index.ts) 新增 `/strain/{storage,catalog,matching,connectors,analytics,taxonomy}`；[CommandPaletteDialog.vue](file:///f:/NCBI%20blast/src/web-next/src/components/common/CommandPaletteDialog.vue) 新增 6 个直达入口。
-
-### 2. 三路并发前端模块交付
-- **W2-A（Hub 壳层 + 4 子模块 + 孤儿清理）**：
-  - 重构 [StrainView.vue](file:///f:/NCBI%20blast/src/web-next/src/views/StrainView.vue) 为 `WorkbenchHubLayout` 6 卡片工作台，保留 `[data-testid="quick-entry-btn"]` 懒挂载快速入库、唯一挂载 `SampleDetailDialog`、接入 `workflowBus.consume('strain')` 与 `pendingBlastDraft`。
-  - 解耦 [FreezerDetailPanel.vue](file:///f:/NCBI%20blast/src/web-next/src/components/strain/FreezerDetailPanel.vue) & [useFreezerDetail.ts](file:///f:/NCBI%20blast/src/web-next/src/components/strain/freezer/useFreezerDetail.ts) 重复弹窗。
-  - 新建 [StorageModule.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/storage/StorageModule.vue)、[CatalogModule.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/catalog/CatalogModule.vue)（正式挂载 `StrainImportPanel`）、[AnalyticsModule.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/analytics/AnalyticsModule.vue)（接入实测配型与测序资产概览）、[TaxonomyModule.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/taxonomy/TaxonomyModule.vue) 及单测 [strainHubRouting.test.ts](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/__tests__/strainHubRouting.test.ts)。
-  - 物理清理 10 个确认零引用孤儿遗留文件：`DragDropOverlay.vue`、`Freezer3DView.vue`、`FreezerSidebar.vue`、`PositionActionsMenu.vue`、`SearchFilterPanel.vue`、`SearchResultsList.vue`、`StrainDetailPanel.vue`、`StrainFilterPanel.vue`、`StrainHistoryPanel.vue`、`src/web-next/src/utils/mockStrainData.ts`。
-- **W2-B（菌株-噬菌体配型谱子工作台）**：
-  - 新建 `src/web-next/src/views/Strain/modules/matching/` 下的 [MatchingModule.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/matching/MatchingModule.vue)、[useMatchingWorkspace.ts](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/matching/composables/useMatchingWorkspace.ts)、[MatchingMatrixGrid.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/matching/components/MatchingMatrixGrid.vue)、[AssayCellDrawer.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/matching/components/AssayCellDrawer.vue)、[CoverageAndBridgePanel.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/matching/components/CoverageAndBridgePanel.vue)、[EntityResolveModal.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/matching/components/EntityResolveModal.vue) 及单测 [matchingModule.test.ts](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/__tests__/matchingModule.test.ts)。
-- **W2-C（在线文档与数据插件子工作台）**：
-  - 新建 `src/web-next/src/views/Strain/modules/connectors/` 下的 [ConnectorsModule.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/connectors/ConnectorsModule.vue)、[useConnectorsWorkspace.ts](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/connectors/composables/useConnectorsWorkspace.ts)、[ConnectorConfigModal.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/connectors/components/ConnectorConfigModal.vue)、[SyncPreviewDrawer.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/connectors/components/SyncPreviewDrawer.vue)、[PluginCatalogPanel.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/connectors/components/PluginCatalogPanel.vue) 及单测 [connectorsModule.test.ts](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/__tests__/connectorsModule.test.ts)。
-
-### 3. 前后端契约对齐与干湿分析回写闭环（Wave 3）
-- 对齐 [matching_analytics.py](file:///f:/NCBI%20blast/src/backend/services/biobank/matching_analytics.py)（`total_assays`、`positive_assays`、`total_covered`）与 [genomic_bridge.py](file:///f:/NCBI%20blast/src/backend/services/biobank/genomic_bridge.py)（`total_assays`），并在前端 `CoverageAndBridgePanel.vue` / `AnalyticsModule.vue` / `biobankMatching.ts` 兼容对接。
-- 修复 4 处 `useConfirmDialog()` 解构命名以满足 `phase3UiAndA11y.test.ts` 原生弹窗禁用静态门禁。
-- 在 [PanGenomicsModule.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Analysis/modules/pan_genomics/PanGenomicsModule.vue) 与 [PhyloWorkbench.vue](file:///f:/NCBI%20blast/src/modules/phylo/components/PhyloWorkbench.vue) 补齐 `recordSampleAnalysisLink()` 幂等回写，打通从配型谱/样本库流转后的分析成果自动追溯。
-- 在 [biobank_connectors.py](file:///f:/NCBI%20blast/src/backend/routes/biobank_connectors.py) 同步提交端点补齐 `invalidate_cache()` 与 WS 广播。
-
-### 4. Electron 与前端全量门禁实测结果（最终编辑后实测）
-- Electron 语法校验（`main.js` / `preload.js` / `dev-runner.js` / `electron-builder.config.js`）与 `node scripts/sync_version.mjs --check`：`[OK] 2.2.1`（退出码 `0`）
-- `npm run lint:electron` & `npm run lint`：零错误零警告（退出码 `0`）
-- `npm run test -- --run`：**`Test Files 41 passed (41)`，`Tests 194 passed (194)`**
-- `npm run build`（`vue-tsc -b && vite build`）：**`built in 21.97s`**（退出码 `0`）
-
-### 5. 后端全量离线回归与静态检查最终实测结果（最终编辑后实测）
-- `ruff check src tests`：`All checks passed!`（退出码 `0`）
-- `pyright -p pyrightconfig.ci.json`：`0 errors, 0 warnings, 0 informations`（退出码 `0`）
-- `python -m pytest -m offline -q`：**`397 passed in 247.62s (0:04:07)`**（退出码 `0`，零失败、零跳过）
-
-### 6. 版本升级与路由挂载复核（v2.3.0）
-- 递增 [version.json](file:///f:/NCBI%20blast/version.json) 至 `2.3.0`，执行 `node scripts/sync_version.mjs --write` 同步 3 处包清单，并对齐 4 处运行时兜底常量（`app_metadata.py`、`electron-shell/main.js`、`electron-builder.config.js`、`appMeta.ts`）。
-- 复核并确认 [api_server.py](file:///f:/NCBI%20blast/src/backend/api_server.py) 正确挂载 `biobank_matching.router` 与 `biobank_connectors.router`。
-- 提交前复跑：`ruff check src tests`（All checks passed!）、`pyright -p pyrightconfig.ci.json`（0 errors）、56 项核心后端测试全通过、`npm run lint:electron && npm run lint && npm run test -- --run && npm run build`（built in 18.39s，退出码 `0`）。
-
-### 7. 在线文档连接引导、腾讯文档扫码直连与布局紧凑重构（v2.3.1 增量优化）
-- **目标表格权限实测诊断**：
-  - 使用 `safe_urlopen` 实测探测用户提供的企业版链接 `https://saas.docs.qq.com/sheet/<企业文档ID>`（【腾讯文档企业版】菌株入库表），请求自动跳转至 `https://docs.qq.com/scenario/login.html`，页面判定为 `userType: guest`。结论：该文档受企业版腾讯文档登录权限保护，匿名 HTTP 请求无法读取表格数据，需依托企业管理员审批的 OpenAPI OAuth2 凭据或用户本人在浏览器完成微信/企业微信扫码后提取。
-- **后端能力扩充**：
-  - 新增 [url_parser.py](file:///f:/NCBI%20blast/src/backend/services/biobank/connectors/url_parser.py) 与接口 `POST /api/biobank/connectors/parse-url`：一键识别腾讯文档个人版 (`docs.qq.com`)、企业版 (`saas.docs.qq.com`) 与飞书多维表格 URL，提取 `file_id` / `doc_type` / `sheet_id` / `table_id` 并推荐连接器预填配置。
-  - 新增 [tencent_docs_browser.py](file:///f:/NCBI%20blast/src/backend/services/biobank/connectors/tencent_docs_browser.py) (`TencentDocsBrowserConnector`, `plugin_id="tencent_docs_browser"`) 并注册至 [plugin_manager.py](file:///f:/NCBI%20blast/src/backend/services/biobank/connectors/plugin_manager.py)：复用 `get_launch_options(headless_override=False)` 启动可见浏览器供用户微信/企业微信扫码认证，会话档案持久化于 `storage/biobank/browser_profiles/tencent_docs/`（未登录抛出明确 `PermissionError`，不绕过认证/验证码，延迟导入 `playwright` 与 `openpyxl` 兼容离线 CI）。
-  - 更新 [base.py](file:///f:/NCBI%20blast/src/backend/services/biobank/connectors/base.py) 新增 `ConfigFieldSchema.advanced` 字段，并在 [tencent_docs.py](file:///f:/NCBI%20blast/src/backend/services/biobank/connectors/tencent_docs.py) 中将 7 个 OAuth2/开发者高阶字段标记为 `advanced=True` 及补充填写提示。
-  - 在 [biobank_connectors.py](file:///f:/NCBI%20blast/src/backend/routes/biobank_connectors.py) 补齐 `GET /api/biobank/oauth/callback`（HTML XSS 转义、零 Emoji、授权码展示页）、`POST /api/biobank/connectors/parse-url`、`GET /api/biobank/connectors/{connector_id}/browser-status` 与 `POST /api/biobank/connectors/{connector_id}/browser-login`。
-- **前端界面布局与引导流程重构**：
-  - [StrainView.vue](file:///f:/NCBI%20blast/src/web-next/src/views/StrainView.vue)：仅在工作台首页、`storage`（保藏拓扑）与 `catalog`（台账）子页面展示 `#header-extra` 的 `+ 快速入库` 按钮，在 `matching`/`connectors`/`analytics`/`taxonomy` 等子页面自动隐藏，消除跨界面按钮干扰。
-  - [ConnectorsModule.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/connectors/ConnectorsModule.vue)：消除与工作台顶栏三重重复的标题头卡片，整合 3 个标签页与右侧按钮为单行工具栏；将空白页升级为 3 张场景卡片（腾讯文档扫码直连 [推荐]、零配置剪贴板/本地 Excel、企业 OpenAPI/飞书多维表格），并为扫码连接器卡片提供扫码状态徽章与一键触发按钮。
-  - [MatchingModule.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/matching/MatchingModule.vue)：将配型谱空态重整为 3 卡片入门引导（手工录入测定、同步在线表格/本地 Excel、自动解析关联菌株库）。
-  - [ConnectorConfigModal.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/connectors/components/ConnectorConfigModal.vue) 与新抽出组件 [ConfigFieldRow.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/connectors/components/ConfigFieldRow.vue)：顶部增加智能链接解析栏（粘贴链接一键预填并推荐插件）、动态按插件展示参数获取步进指南（OpenAPI 附带一键切到扫码直连按钮）、默认折叠 `advanced` 开发者参数于 `<details>` 中，并支持在弹窗内直接点击「保存并打开浏览器扫码登录」。
-- **本轮验证实测结果（最终编辑后实测）**：
-  - `node scripts/sync_version.mjs --check`：`2.3.1` 全仓库一致（退出码 `0`）
-  - `ruff check src tests`：`All checks passed!`（退出码 `0`）
-  - `.\.venv\Scripts\pyright.exe -p pyrightconfig.ci.json`：`0 errors, 0 warnings, 0 informations`（退出码 `0`）
-  - 核心后端 5 套件 `pytest`（含 [test_biobank_connectors_and_plugins.py](file:///f:/NCBI%20blast/tests/test_biobank_connectors_and_plugins.py)、[test_biobank_matching_and_archive.py](file:///f:/NCBI%20blast/tests/test_biobank_matching_and_archive.py)、[test_core_layer_and_task_db.py](file:///f:/NCBI%20blast/tests/test_core_layer_and_task_db.py)、[test_static_safety_guards.py](file:///f:/NCBI%20blast/tests/test_static_safety_guards.py)、[test_repo_hygiene.py](file:///f:/NCBI%20blast/tests/test_repo_hygiene.py)）：**`50 passed in 25.77s`**
-  - 前端 `npm run lint:electron && npm run lint && npm run test -- --run && npm run build`：**`Test Files 41 passed (41)`，`Tests 195 passed (195)`，`built in 32.77s`**（退出码 `0`）。
-
-### 8. 全仓库静态检查错误清零与 IDE 配置优化（v2.3.1）
-- **新增连接器方法签名与配置修补**：
-  - [tencent_docs_browser.py](file:///f:/NCBI%20blast/src/backend/services/biobank/connectors/tencent_docs_browser.py#L447-L454)：补齐 `fetch_sheet(..., **kwargs: Any)` 参数，对齐 `BaseDocConnector` 抽象契约，防止同步流水线透传参数时触发 `TypeError`，并在 [test_biobank_connectors_and_plugins.py](file:///f:/NCBI%20blast/tests/test_biobank_connectors_and_plugins.py#L710-L716) 补充 `raw_text=None` 回归校验。
-  - [pyrightconfig.json](file:///f:/NCBI%20blast/pyrightconfig.json#L22-L29)：将 `executionEnvironments[0].extraPaths` 设为 `[".", "./vendor/ete4"]`，彻底消除 `src/` 内跨模块相对包导入的 79 条误报导入警告。
-- **既有代码、测试与辅助脚本全量清零**：
-  - 清理 10 个核心业务模块中遗留的 21+ 处 Pyright 类型报错：[pipeline.py](file:///f:/NCBI%20blast/src/analysis/annotation/pipeline.py)、[exporter.py](file:///f:/NCBI%20blast/src/analysis/phage_finder/exporter.py)、[manager.py](file:///f:/NCBI%20blast/src/assembly/manager.py)、[preprocess.py](file:///f:/NCBI%20blast/src/assembly/phage/preprocess.py)、[strain_db.py](file:///f:/NCBI%20blast/src/backend/strain_db.py)、[assembly_db.py](file:///f:/NCBI%20blast/src/core/assembly_db.py)、[orf_predictor.py](file:///f:/NCBI%20blast/src/core/bio_services/orf_predictor.py)、[ref_curator.py](file:///f:/NCBI%20blast/src/phylo/engines/reference/ref_curator.py)、[types.py](file:///f:/NCBI%20blast/src/analysis/pan_genomics/types.py)、[db.py](file:///f:/NCBI%20blast/src/analysis/annotation/db.py)。
-  - 清理 3 个既有测试文件中的 81 处类型检查报错（[test_phase1_database_providers.py](file:///f:/NCBI%20blast/tests/test_phase1_database_providers.py)、[test_phase2_pangenomics_and_phylo_queue.py](file:///f:/NCBI%20blast/tests/test_phase2_pangenomics_and_phylo_queue.py)、[test_queue_cancel_recovery_suspend.py](file:///f:/NCBI%20blast/tests/test_queue_cancel_recovery_suspend.py)）以及 [generate_help_docs.py](file:///f:/NCBI%20blast/tools/generate_help_docs.py) 的 2 处 Ruff 问题。
-- **最终静态与离线回归实测结果**：
-  - `pyright -p pyrightconfig.ci.json`：**`0 errors, 0 warnings, 0 informations`**
-  - `pyright -p pyrightconfig.json`：由 **`103 errors, 95 warnings`** 降至 **`0 errors, 17 warnings, 0 informations`**（仅余懒加载 `__all__` 与可选外部包提示）
-  - `ruff check src tests tools/generate_help_docs.py`：**`All checks passed!`**
-  - 受影响模块 8 个测试套件 `pytest`：**`75 passed in 28.93s`**
-  - 前端 `vue-tsc -b --force --noEmit`、`eslint src --max-warnings=0`、`lint:electron`、Node 语法与版本一致性校验：全部退出码 `0`。
-
-### 9. 扫码崩溃加固、全仓真实地址脱敏与插件市场边距优化（v2.3.1）
-- **全仓脱敏清除**：替换 6 处代码、测试及记录文档中的真实企业表格示例地址/ID 为 `DExampleSheetId0001` 与 `<企业文档ID>`；重新构建前端产线 `dist/` 后全仓扫描命中数为 `0`。
-- **扫码登录 500 崩溃修复与 File ID 容错**：
-  - [tencent_docs_browser.py](file:///f:/NCBI%20blast/src/backend/services/biobank/connectors/tencent_docs_browser.py)：扩充企业微信/OneID 登录中转与会话 Cookie 识别；启动前先用 `inspect_headless_browser` 探测已有内核或系统浏览器以避免重复阻塞下载，失败自动回退系统浏览器；过滤无头专用参数并设置视口大小；抽取活跃页追踪、`_is_target_closed_error` 与 `_safe_close_context`，将用户提前关闭窗口时的 `TargetClosedError` 转为可读中文提示返回（`ok=False, closed_by_user=True`），彻底消除 HTTP 500。
-  - [tencent_docs.py](file:///f:/NCBI%20blast/src/backend/services/biobank/connectors/tencent_docs.py)：新增 `_extract_clean_file_id()` 自动从误贴 URL 中提取纯 File ID，并在 [test_biobank_connectors_and_plugins.py](file:///f:/NCBI%20blast/tests/test_biobank_connectors_and_plugins.py) 补充对应离线回归测试。
-- **插件市场边距与防错指引**：
-  - [PluginCatalogPanel.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/connectors/components/PluginCatalogPanel.vue)、[ConnectorsModule.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/connectors/ConnectorsModule.vue)、[MatchingModule.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/matching/MatchingModule.vue)：将已安装插件区统一包裹进 `.wb-card` 卡片并为工作台外框补充 `padding: 16px 20px 24px` 呼吸间距。
-  - [ConnectorConfigModal.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/connectors/components/ConnectorConfigModal.vue)：新建切换插件时自动保留并剥离 `file_id`；明确指引区分腾讯云 OneID 与腾讯文档开放平台，避免错填 SSO 端点。
-- **验证实测**：`ruff check src tests`（All checks passed!）、`pyrightconfig.ci.json`（0 errors）、`pyrightconfig.json`（0 errors, 17 warnings）、核心 5 套件 `pytest`（`51 passed in 17.49s`）、前端 `lint:electron && lint && test --run && build`（`Test Files 41 passed (41)`, `Tests 195 passed (195)`, `built in 17.95s`）。
-
-### 10. 腾讯文档企业版菜单导出修复、非标准 `.xlsx` XML 回退引擎与短缓存（v2.3.1）
-- **原因与修复（[tencent_docs_browser.py](file:///f:/NCBI%20blast/src/backend/services/biobank/connectors/tencent_docs_browser.py)）**：
-  - 修复原选择器将 CSS 与 `text=` 混写且等待时机不足导致的导出菜单点击失败：新增 `_ensure_submenu_visible()` 先稳定等待并用独立定位器（`.menu-button-file` -> `.mainmenu-submenu-exportAs` -> `.mainmenu-item-export-local`）验证二级菜单真实可见后再触发下载。
-  - 修复 `openpyxl` 解析腾讯文档导出工作簿非标准 `styles.xml`（`Fill() takes no arguments`）触发 `TypeError` 引发 500：改为内存字节流读取释放 Windows 文件锁，当遇到样式或结构解析异常时自动回退至纯标准库 XML 工作簿解析引擎（`_parse_xlsx_bytes_xml`）；在 [test_biobank_connectors_and_plugins.py](file:///f:/NCBI%20blast/tests/test_biobank_connectors_and_plugins.py) 新增对应离线回归测试。
-  - 增加 120 秒导出字节短缓存（`export_cache.xlsx` / `export_cache_meta.json`），避免向导选表与差异预览期间重复启停浏览器。
-- **端到端及门禁实测**：
-  - 本地已扫码连接器端到端实测 `BiobankSyncPipeline().list_connector_sheets(...)`：首次 8.97 秒拉出全部 **20 张工作表**（1 张 `编码汇总` + 19 张属级菌株分表，合计 **503 株有效已入库菌株**），命中 120 秒短缓存后二次调用耗时 **0.069 秒**。
-  - `ruff check src tests`：`All checks passed!`；`pyrightconfig.ci.json`：`0 errors`；`pyrightconfig.json`：`0 errors, 17 warnings`；核心 5 套件 `pytest`：**`52 passed in 16.37s`**。
+| 阶段 | Ruff (`src tests`) | Pyright (`ci` / 全仓) | 后端 Pytest | 前端 Lint / Vitest / Build | 备注 |
+| --- | --- | --- | --- | --- | --- |
+| Wave 1 | All passed | 0 err / - | 72 passed (24.88s) | - | `node --check main.js` 退出 0 |
+| Wave 2-3 | All passed | 0 err / - | offline: 397 passed (247.62s) | Lint 0 / 41 files, 194 tests / 21.97s | `sync_version --check` 2.2.1 退出 0 |
+| v2.3.0 升级 | All passed | 0 err / - | 核心 56 passed | Lint 0 / Vitest 全过 / 18.39s | `api_server.py` 路由复核通过 |
+| v2.3.1 扫码引导 | All passed | 0 err / - | 核心 5 套件 50 passed (25.77s) | Lint 0 / 41 files, 195 tests / 32.77s | `sync_version --check` 2.3.1 退出 0 |
+| v2.3.1 静态清零 | All passed | 0 err / 0 err, 17 warn | 受影响 8 套件 75 passed (28.93s) | `vue-tsc` + ESLint + `lint:electron` 退出 0 | 全仓 Pyright 103 -> 0 errors |
+| v2.3.1 脱敏加固 | All passed | 0 err / 0 err, 17 warn | 核心 5 套件 51 passed (17.49s) | Lint 0 / 41 files, 195 tests / 17.95s | 企业 ID 全仓扫描命中 0 |
+| v2.3.1 导出缓存 | All passed | 0 err / 0 err, 17 warn | 核心 5 套件 52 passed (16.37s) | - | 首次 8.97s (20 表 503 株) -> 缓存 0.069s |
+| v2.4.0 在线主库 | All passed | 0 err / 0 err, 17 warn | offline 406 项复验全过 (含 queue 7 passed) | Lint 0 / 41 files, 196 tests / 19.76s | 首次 503 条，二次 `unchanged` |
+| v2.4.0 保藏台 | All passed | 0 err / 0 err, 17 warn | offline: 409 passed (236.58s) | Lint 0 / 42 files, 199 tests / 19.08s | `SMBS0017` 命中空缺，未写回远端 |
+| v2.4.0 词典预检 | All passed | 0 err / 0 err, 17 warn | offline: 414 passed (252.60s) + 自愈 10 passed (4.49s) | Lint 0 / 42 files, 205 tests / 18.27s | `--preflight-json` 70ms；469 有效菌株 |

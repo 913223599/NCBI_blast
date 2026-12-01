@@ -11,7 +11,7 @@
   "ui.sidebar.search_templates": "Search my templates...",
   "ui.tab.nodes": "Tool Nodes",
   "ui.tab.templates": "Templates",
-  "ui.template.fast_bio_chain_desc": "Standard pipeline from FASTA input to dissimilarity computation, tree building, and report printing.",
+  "ui.template.fast_bio_chain_desc": "Standard pipeline from FASTA input to dissimilarity computation, distance-based tree building, and report export.",
   "ui.template.fast_bio_chain_name": "Standard Bio-Evolutionary Pipeline",
   "ui.template.new_workflow": "New Workflow",
   "ui.template.no_templates": "No saved templates. Configure a flow and click 'Store Template'.",

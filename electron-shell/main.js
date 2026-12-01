@@ -8,7 +8,7 @@
  */
 
 const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
 const path = require('path');
 const http = require('http');
 const fs = require('fs');
@@ -51,7 +51,15 @@ for (const [level, method] of [['INFO', 'log'], ['WARN', 'warn'], ['ERROR', 'err
     };
 }
 
-const PROJECT_ROOT = path.resolve(__dirname, '..');
+function resolveProjectRoot() {
+    const devRoot = path.resolve(__dirname, '..');
+    if (app && app.isPackaged && process.resourcesPath) {
+        return process.resourcesPath;
+    }
+    return devRoot;
+}
+
+const PROJECT_ROOT = resolveProjectRoot();
 
 function loadAppMetadata() {
     const runtimeVersion =
@@ -101,17 +109,122 @@ app.commandLine.appendSwitch('log-level', '3');
 // 注意: 不要启用 'remote-debugging-pipe'。该开关要求由外部控制端提供 fd3/fd4 管道，
 // 独立运行时会干扰调试端点初始化 (见 electron/electron#27287)，仅自动化测试时才需要。
 
-// ─── 配置常量 ─────────────────────────────────────
-const PYTHON_EXE = path.join(PROJECT_ROOT, '.venv', 'Scripts', 'python.exe');
+// ─── 配置常量与跨平台路径解析 ──────────────────────
 const API_SERVER_SCRIPT = path.join(PROJECT_ROOT, 'src', 'backend', 'api_server.py');
 const API_PORT = 8765;
 const VITE_PORT = 5173;
 const IS_DEV = process.argv.includes('--dev');
+const PYTHON_STDERR_TAIL_LIMIT = 30;
+
+function isWindowsStoreAlias(exePath) {
+    if (process.platform !== 'win32' || typeof exePath !== 'string') return false;
+    return exePath.toLowerCase().includes(`${path.sep}microsoft${path.sep}windowsapps${path.sep}`);
+}
+
+function findSystemPythonInPath() {
+    const rawPath = process.env.PATH || '';
+    const dirs = rawPath.split(path.delimiter).map((d) => d.trim()).filter(Boolean);
+    const exeNames = process.platform === 'win32'
+        ? ['python.exe', 'python3.exe']
+        : ['python3', 'python'];
+    for (const dir of dirs) {
+        if (process.platform === 'win32' && dir.toLowerCase().includes('microsoft\\windowsapps')) {
+            continue;
+        }
+        for (const exeName of exeNames) {
+            const candidate = path.join(dir, exeName);
+            if (fs.existsSync(candidate) && !isWindowsStoreAlias(candidate)) {
+                return candidate;
+            }
+        }
+    }
+    return null;
+}
+
+function resolvePythonExecutable() {
+    const devRoot = path.resolve(__dirname, '..');
+    const candidates = [];
+    const envPython = (process.env.BIOSTATION_PYTHON_EXE || '').trim();
+    if (envPython) {
+        candidates.push(envPython);
+    }
+
+    const roots = Array.from(new Set([PROJECT_ROOT, devRoot].filter(Boolean)));
+    for (const rootDir of roots) {
+        if (process.platform === 'win32') {
+            candidates.push(path.join(rootDir, '.venv', 'Scripts', 'python.exe'));
+            candidates.push(path.join(rootDir, 'tools', 'runtime', 'python', 'python.exe'));
+        } else {
+            candidates.push(path.join(rootDir, '.venv', 'bin', 'python'));
+            candidates.push(path.join(rootDir, '.venv', 'bin', 'python3'));
+            candidates.push(path.join(rootDir, 'tools', 'runtime', 'python', 'bin', 'python3'));
+            candidates.push(path.join(rootDir, 'tools', 'runtime', 'python', 'bin', 'python'));
+        }
+    }
+
+    if (process.resourcesPath) {
+        if (process.platform === 'win32') {
+            candidates.push(path.join(process.resourcesPath, 'python', 'python.exe'));
+            candidates.push(path.join(process.resourcesPath, '.venv', 'Scripts', 'python.exe'));
+        } else {
+            candidates.push(path.join(process.resourcesPath, 'python', 'bin', 'python3'));
+            candidates.push(path.join(process.resourcesPath, 'python', 'bin', 'python'));
+            candidates.push(path.join(process.resourcesPath, '.venv', 'bin', 'python'));
+        }
+    }
+
+    for (const candidate of candidates) {
+        if (candidate && fs.existsSync(candidate) && !isWindowsStoreAlias(candidate)) {
+            return candidate;
+        }
+    }
+    return findSystemPythonInPath();
+}
+
+function resolvePreflightScript() {
+    const devRoot = path.resolve(__dirname, '..');
+    const roots = Array.from(new Set([PROJECT_ROOT, devRoot, process.resourcesPath].filter(Boolean)));
+    for (const rootDir of roots) {
+        const primary = path.join(rootDir, 'src', 'utils', 'verify_and_install_deps.py');
+        if (fs.existsSync(primary)) return primary;
+        const legacy = path.join(rootDir, 'scripts', 'verify_and_install_deps.py');
+        if (fs.existsSync(legacy)) return legacy;
+    }
+    return null;
+}
+
+function resolveSidecarTarget() {
+    const sidecarBin = (process.env.BIOSTATION_SIDECAR_BIN || '').trim();
+    if (sidecarBin && !sidecarBin.toLowerCase().endsWith('.py') && fs.existsSync(sidecarBin)) {
+        return {
+            mode: 'binary',
+            executable: sidecarBin,
+            scriptPath: null,
+            preflightScript: null,
+        };
+    }
+    return {
+        mode: 'python',
+        executable: resolvePythonExecutable(),
+        scriptPath: API_SERVER_SCRIPT,
+        preflightScript: resolvePreflightScript(),
+    };
+}
+
+function resolveFrontendHtmlPath() {
+    if (process.resourcesPath) {
+        const packedDist = path.join(process.resourcesPath, 'web-next-dist', 'index.html');
+        if (fs.existsSync(packedDist)) return packedDist;
+    }
+    return path.join(PROJECT_ROOT, 'src', 'web-next', 'dist', 'index.html');
+}
 
 // ─── 状态变量 ─────────────────────────────────────
 let pythonProcess = null;
 let mainWindow = null;
 let isQuitting = false;
+let preflightWarnings = [];
+let pythonStderrTail = [];
 
 // IPC 安全校验与路径授权白名单
 const ALLOWED_DEV_ORIGINS = new Set([
@@ -140,9 +253,15 @@ function validateSender(frame) {
     if (ALLOWED_DEV_ORIGINS.has(origin)) return true;
     const url = frame.url || '';
     if (!IS_DEV && url.startsWith('file://')) {
-        const expectedPrefix = `file:///${path.join(PROJECT_ROOT, 'src', 'web-next', 'dist').replace(/\\/g, '/').toLowerCase()}`;
         const normalizedUrl = decodeURIComponent(url).replace(/\\/g, '/').toLowerCase();
-        if (normalizedUrl.startsWith(expectedPrefix)) return true;
+        const distRoots = [path.join(PROJECT_ROOT, 'src', 'web-next', 'dist')];
+        if (process.resourcesPath) {
+            distRoots.push(path.join(process.resourcesPath, 'web-next-dist'));
+        }
+        for (const rootDir of distRoots) {
+            const expectedPrefix = `file:///${rootDir.replace(/\\/g, '/').toLowerCase()}`;
+            if (normalizedUrl.startsWith(expectedPrefix)) return true;
+        }
     }
     console.warn(`[Electron:Security] 拦截未授权 IPC 来源: origin=${origin}, url=${url}`);
     return false;
@@ -223,23 +342,129 @@ function killPortProcess(port) {
     }
 }
 
-function startPythonSidecar() {
-    killPortProcess(API_PORT);
-    console.log('[Electron] 启动 Python Sidecar...');
-    console.log(`[Electron] Python: ${PYTHON_EXE}`);
-    console.log(`[Electron] Script: ${API_SERVER_SCRIPT}`);
+function pushPythonStderrTail(line) {
+    if (!line) return;
+    pythonStderrTail.push(line);
+    if (pythonStderrTail.length > PYTHON_STDERR_TAIL_LIMIT) {
+        pythonStderrTail.shift();
+    }
+}
 
-    const proc = spawn(PYTHON_EXE, ['-m', 'src.backend.api_server'], {
+function runPythonPreflight(pythonExe, preflightScript) {
+    return new Promise((resolve) => {
+        if (!pythonExe || !fs.existsSync(pythonExe)) {
+            resolve({
+                ok: false,
+                missingCore: [],
+                missingFeature: [],
+                pythonExecutable: pythonExe || '',
+                installCommand: 'python -m pip install -r requirements.txt',
+                repairCommand: 'python src/utils/verify_and_install_deps.py',
+                rawError: pythonExe
+                    ? `未找到指定的 Python 解释器: ${pythonExe}`
+                    : '未找到可用的 Python 解释器（请检查 .venv、tools/runtime/python 或系统 PATH）。',
+            });
+            return;
+        }
+        if (!preflightScript || !fs.existsSync(preflightScript)) {
+            resolve({
+                ok: true,
+                skipped: true,
+                missingCore: [],
+                missingFeature: [],
+                pythonExecutable: pythonExe,
+                installCommand: `"${pythonExe}" -m pip install -r requirements.txt`,
+                repairCommand: `"${pythonExe}" src/utils/verify_and_install_deps.py`,
+                rawError: '未找到预检脚本，已跳过预检。',
+            });
+            return;
+        }
+
+        execFile(
+            pythonExe,
+            ['-X', 'utf8', preflightScript, '--preflight-json'],
+            {
+                cwd: PROJECT_ROOT,
+                timeout: 5000,
+                windowsHide: true,
+                env: {
+                    ...process.env,
+                    PYTHONPATH: PROJECT_ROOT,
+                    PYTHONUTF8: '1',
+                    PYTHONIOENCODING: 'utf-8',
+                },
+            },
+            (err, stdout, stderr) => {
+                const lines = String(stdout || '')
+                    .split(/\r?\n/)
+                    .map((line) => line.trim())
+                    .filter(Boolean);
+                const lastLine = lines.length > 0 ? lines[lines.length - 1] : '';
+                if (lastLine) {
+                    try {
+                        const parsed = JSON.parse(lastLine);
+                        resolve({
+                            ok: Boolean(parsed.ok),
+                            missingCore: Array.isArray(parsed.missing_core) ? parsed.missing_core : [],
+                            missingFeature: Array.isArray(parsed.missing_feature) ? parsed.missing_feature : [],
+                            pythonExecutable: String(parsed.python_executable || pythonExe),
+                            installCommand: String(
+                                parsed.install_command || `"${pythonExe}" -m pip install -r requirements.txt`
+                            ),
+                            repairCommand: String(
+                                parsed.repair_command || `"${pythonExe}" src/utils/verify_and_install_deps.py`
+                            ),
+                            rawError: '',
+                        });
+                        return;
+                    } catch (parseErr) {
+                        console.warn(
+                            '[Electron:WARN] 解析 Python 预检 JSON 失败:',
+                            parseErr && parseErr.message ? parseErr.message : parseErr
+                        );
+                    }
+                }
+                const errDetail = (stderr && String(stderr).trim()) || (err && err.message) || '未知预检异常';
+                resolve({
+                    ok: false,
+                    missingCore: [],
+                    missingFeature: [],
+                    pythonExecutable: pythonExe,
+                    installCommand: `"${pythonExe}" -m pip install -r requirements.txt`,
+                    repairCommand: `"${pythonExe}" src/utils/verify_and_install_deps.py`,
+                    rawError: errDetail,
+                });
+            }
+        );
+    });
+}
+
+function startPythonSidecar(sidecarTarget) {
+    killPortProcess(API_PORT);
+    pythonStderrTail = [];
+    const target = sidecarTarget || resolveSidecarTarget();
+    const isBinaryMode = target.mode === 'binary';
+    const args = isBinaryMode ? [] : ['-m', 'src.backend.api_server'];
+
+    console.log('[Electron] 启动 Python Sidecar...');
+    console.log(`[Electron] 模式: ${target.mode}`);
+    console.log(`[Electron] 可执行文件: ${target.executable}`);
+    if (target.scriptPath) {
+        console.log(`[Electron] Script: ${target.scriptPath}`);
+    }
+
+    const proc = spawn(target.executable, args, {
         cwd: PROJECT_ROOT,
+        windowsHide: true,
         env: {
             ...process.env,
             PYTHONPATH: PROJECT_ROOT,
             PYTHONUTF8: '1',
             PYTHONIOENCODING: 'utf-8',
             PYTHONLEGACYWINDOWSSTDIO: 'utf-8',
-            PATH: process.env.PATH
+            PATH: process.env.PATH,
         },
-        stdio: ['pipe', 'pipe', 'pipe']
+        stdio: ['pipe', 'pipe', 'pipe'],
     });
 
     proc.stdout.on('data', (data) => {
@@ -252,6 +477,7 @@ function startPythonSidecar() {
         for (const rawLine of lines) {
             const line = rawLine.trim();
             if (!line) continue;
+            pushPythonStderrTail(line);
             if (/^INFO:\s/.test(line)) {
                 console.log(`[Python] ${line}`);
             } else {
@@ -262,31 +488,73 @@ function startPythonSidecar() {
 
     proc.on('exit', (code) => {
         console.log(`[Electron] Python Sidecar 退出，退出码: ${code}`);
-        pythonProcess = null;
+        if (pythonProcess === proc) {
+            pythonProcess = null;
+        }
     });
 
     proc.on('error', (err) => {
-        console.error(`[Electron] Python Sidecar 启动失败:`, err);
+        console.error('[Electron] Python Sidecar 启动失败:', err);
     });
 
     return proc;
 }
 
-function waitForPythonReady(maxRetries = 60, intervalMs = 500) {
+function waitForPythonReady(proc, maxRetries = 60, intervalMs = 500) {
     return new Promise((resolve) => {
         let attempt = 0;
         let isResolved = false;
+        let retryTimer = null;
+
+        const finish = (result) => {
+            if (isResolved) return;
+            isResolved = true;
+            if (retryTimer) {
+                clearTimeout(retryTimer);
+                retryTimer = null;
+            }
+            if (proc) {
+                proc.removeListener('exit', onEarlyExit);
+                proc.removeListener('error', onStartError);
+            }
+            resolve(result);
+        };
+
+        const onEarlyExit = (code, signal) => {
+            console.error(`[Electron] Python Sidecar 在就绪前退出 (code=${code}, signal=${signal})`);
+            finish({
+                ready: false,
+                earlyExit: true,
+                exitCode: code,
+                reason: `进程提前退出 (code=${code})`,
+                stderrTail: [...pythonStderrTail],
+            });
+        };
+
+        const onStartError = (err) => {
+            const msg = err && err.message ? err.message : String(err);
+            console.error(`[Electron] Python Sidecar 启动错误: ${msg}`);
+            finish({
+                ready: false,
+                earlyExit: true,
+                exitCode: null,
+                reason: msg,
+                stderrTail: [...pythonStderrTail],
+            });
+        };
+
+        if (proc) {
+            proc.once('exit', onEarlyExit);
+            proc.once('error', onStartError);
+        }
 
         const check = () => {
             if (isResolved) return;
             attempt++;
             const request = http.get(`http://127.0.0.1:${API_PORT}/api/health`, (res) => {
                 if (res.statusCode === 200) {
-                    if (!isResolved) {
-                        isResolved = true;
-                        console.log(`[Electron] Python API 已就绪 (${attempt} 次尝试)`);
-                        resolve(true);
-                    }
+                    console.log(`[Electron] Python API 已就绪 (${attempt} 次尝试)`);
+                    finish({ ready: true, earlyExit: false, stderrTail: [] });
                 } else {
                     res.resume();
                     retry(`HTTP ${res.statusCode}`);
@@ -303,14 +571,19 @@ function waitForPythonReady(maxRetries = 60, intervalMs = 500) {
         const retry = (reason) => {
             if (isResolved) return;
             if (attempt >= maxRetries) {
-                isResolved = true;
                 console.error(`[Electron] Python API 启动超时 (${maxRetries} 次尝试)。原因: ${reason}`);
-                resolve(false);
+                finish({
+                    ready: false,
+                    earlyExit: false,
+                    exitCode: null,
+                    reason,
+                    stderrTail: [...pythonStderrTail],
+                });
             } else {
                 if (attempt % 10 === 0) {
                     console.log(`[Electron] 正在等待 Python API... (${attempt}/${maxRetries}) - 上次原因: ${reason}`);
                 }
-                setTimeout(check, intervalMs);
+                retryTimer = setTimeout(check, intervalMs);
             }
         };
 
@@ -410,7 +683,7 @@ function createWindow() {
 
         const frontendUrl = IS_DEV
             ? `http://localhost:${VITE_PORT}`
-            : `file://${path.join(PROJECT_ROOT, 'src', 'web-next', 'dist', 'index.html')}`;
+            : `file://${resolveFrontendHtmlPath()}`;
 
         // 开发模式下先自检 Vite 是否可达，避免窗口白屏却没有任何日志线索
         if (IS_DEV) {
@@ -579,6 +852,7 @@ ipcMain.handle('fs:writeBinaryFile', async (event, filePath, base64Data) => {
 
 ipcMain.handle('app:getApiPort', (event) => (validateSender(event.senderFrame) ? API_PORT : null));
 ipcMain.handle('app:getProjectRoot', (event) => (validateSender(event.senderFrame) ? PROJECT_ROOT : null));
+ipcMain.handle('app:getPreflightWarnings', (event) => (validateSender(event.senderFrame) ? preflightWarnings : []));
 
 ipcMain.handle('app:relaunch', async (event) => {
     if (!validateSender(event.senderFrame)) return false;
@@ -600,16 +874,88 @@ app.whenReady().then(async () => {
     try {
         console.log(`[Electron] 运行模式: ${IS_DEV ? '开发 (dev)' : '生产'}`);
 
-        pythonProcess = startPythonSidecar();
-
-        const pythonReady = await waitForPythonReady();
-        if (!pythonReady) {
-            console.error('[Electron] 无法启动 Python API 服务器，退出。');
-            try {
-                dialog.showErrorBox(
-                    '后端服务启动失败',
-                    `Python API 服务器未能在 30 秒内就绪。\n\n请检查 electron-shell\\dev.log 与终端输出中的 [Python:ERR] 行。`
+        const sidecarTarget = resolveSidecarTarget();
+        if (sidecarTarget.mode === 'python') {
+            const preflight = await runPythonPreflight(sidecarTarget.executable, sidecarTarget.preflightScript);
+            if (!preflight.ok) {
+                const detailLines = [
+                    `Python 解释器: ${preflight.pythonExecutable || '未找到可用解释器'}`,
+                ];
+                if (preflight.missingCore.length > 0) {
+                    detailLines.push(`缺失核心启动模块: ${preflight.missingCore.join(', ')}`);
+                }
+                if (preflight.rawError) {
+                    detailLines.push(`诊断详情: ${preflight.rawError}`);
+                }
+                detailLines.push(
+                    '',
+                    '请运行以下修复命令后重试：',
+                    `1. 一键安装依赖: ${preflight.installCommand}`,
+                    `2. 环境自愈脚本: ${preflight.repairCommand}`
                 );
+                const message = detailLines.join('\n');
+                console.error(`[Electron] Python 启动前预检失败:\n${message}`);
+                try {
+                    dialog.showErrorBox('Python 运行环境自检失败', message);
+                } catch (err) {
+                    console.error('[Electron] 弹出预检错误框异常:', err && err.message ? err.message : err);
+                }
+                isQuitting = true;
+                app.exit(1);
+                return;
+            }
+            if (preflight.missingFeature.length > 0) {
+                preflightWarnings = [
+                    {
+                        code: 'missing_feature_modules',
+                        modules: preflight.missingFeature,
+                        pythonExecutable: preflight.pythonExecutable,
+                        installCommand: preflight.installCommand,
+                        repairCommand: preflight.repairCommand,
+                        message: `检测到 ${preflight.missingFeature.length} 个扩展 Python 模块未安装，部分扩展功能将降级。`,
+                    },
+                ];
+                console.warn(
+                    '[Electron:WARN] Python 扩展模块未就绪（不阻断启动）:',
+                    preflight.missingFeature.join(', ')
+                );
+            } else {
+                preflightWarnings = [];
+            }
+        } else {
+            console.log(`[Electron] 检测到独立打包 Sidecar 二进制 (${sidecarTarget.executable})，跳过 Python 模块预检。`);
+            preflightWarnings = [];
+        }
+
+        pythonProcess = startPythonSidecar(sidecarTarget);
+
+        const readyState = await waitForPythonReady(pythonProcess);
+        if (!readyState.ready) {
+            console.error('[Electron] 无法启动 Python API 服务器，退出。');
+            const tailLines = Array.isArray(readyState.stderrTail) ? readyState.stderrTail : [];
+            const tailText = tailLines.join('\n');
+            const missingMatch = tailText.match(/ModuleNotFoundError:\s*No module named ['"]([^'"]+)['"]/);
+            const fallbackHint = sidecarTarget.executable
+                ? `"${sidecarTarget.executable}" -m pip install -r requirements.txt`
+                : 'python -m pip install -r requirements.txt';
+            const dialogLines = [];
+            if (missingMatch) {
+                dialogLines.push(`后端启动时缺少 Python 模块: ${missingMatch[1]}`);
+                dialogLines.push(`请执行修复命令: ${fallbackHint}`);
+            } else {
+                dialogLines.push(
+                    readyState.earlyExit
+                        ? `Python API 服务器提前退出 (${readyState.reason})。`
+                        : `Python API 服务器未能在 30 秒内就绪 (${readyState.reason})。`
+                );
+            }
+            if (tailLines.length > 0) {
+                dialogLines.push('', '最近错误日志摘要:', ...tailLines.slice(-8));
+            } else {
+                dialogLines.push('', '请检查 electron-shell\\dev.log 与终端输出中的 [Python:ERR] 行。');
+            }
+            try {
+                dialog.showErrorBox('后端服务启动失败', dialogLines.join('\n'));
             } catch (err) {
                 console.error('[Electron] 弹出启动失败错误框异常:', err && err.message ? err.message : err);
             }

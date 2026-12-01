@@ -36,9 +36,16 @@ const {
   browserLoginStatusByConnectorId,
   selectedSnapshotRun,
   matchingPanels,
+  schedulerStatus,
+  checkingConnectorId,
+  savingAutoSyncConnectorId,
+  togglingScheduler,
   loadPlugins,
   refreshAll,
   launchBrowserLogin,
+  toggleSchedulerPause,
+  saveConnectorAutoSync,
+  checkConnectorNow,
   openCreateConnector,
   openEditConnector,
   closeConfigModal,
@@ -126,6 +133,39 @@ function formatTime(iso: string | null): string {
 
 function formatSecretHints(masked: Record<string, string>): Array<[string, string]> {
   return Object.entries(masked ?? {})
+}
+
+function formatChangeStatus(status?: string | null): string {
+  if (status === 'unchanged') return '最新无变更'
+  if (status === 'synced') return '已同步更新'
+  if (status === 'checking') return '检测中'
+  if (status === 'error') return '检测异常'
+  return '未检测'
+}
+
+function changeStatusChipClass(status?: string | null): string {
+  if (status === 'unchanged' || status === 'synced') return 'ok'
+  if (status === 'checking') return 'info'
+  if (status === 'error') return 'warn'
+  return ''
+}
+
+function handleAutoSyncToggle(
+  conn: (typeof connectors.value)[number],
+  event: Event
+): void {
+  const checked = (event.target as HTMLInputElement).checked
+  const interval = Number(conn.sync_interval_minutes || 30)
+  void saveConnectorAutoSync(conn, checked, interval)
+}
+
+function handleAutoSyncIntervalChange(
+  conn: (typeof connectors.value)[number],
+  event: Event
+): void {
+  const interval = Number((event.target as HTMLSelectElement).value || 30)
+  const enabled = Boolean(conn.auto_sync_enabled)
+  void saveConnectorAutoSync(conn, enabled, interval)
 }
 
 function syncSnapshotDialog(isOpen: boolean): void {
@@ -235,7 +275,7 @@ onMounted(() => {
       >
         <div class="onboarding-header">
           <h3>暂未配置在线文档或数据连接器</h3>
-          <p>请根据您手头的表格权限选择以下接入方式；不确定如何填写参数时，点击任意卡片均可粘贴链接自动识别。</p>
+          <p>按表格权限选择接入方式；不确定参数时，粘贴链接即可自动识别。</p>
         </div>
         <div class="onboarding-cards">
           <article class="guide-card recommended">
@@ -257,8 +297,8 @@ onMounted(() => {
 
           <article class="guide-card">
             <div class="guide-badge-row">
-              <span class="wb-chip info">零配置</span>
-              <span class="guide-tag">最快立即可用</span>
+              <span class="wb-chip info">免配置</span>
+              <span class="guide-tag">直接粘贴</span>
             </div>
             <h4>2. 剪贴板粘贴 / 本地 Excel</h4>
             <p>在网页打开表格后 Ctrl+A / Ctrl+C 复制，或导出本地 .xlsx/.csv 后直接预览与入库归档。</p>
@@ -308,99 +348,175 @@ onMounted(() => {
         </div>
       </div>
 
-      <div v-else class="connector-grid">
-        <article
-          v-for="conn in connectors"
-          :key="conn.id"
-          class="wb-card connector-card"
+      <div v-else class="sources-list-shell">
+        <div
+          v-if="schedulerStatus"
+          class="wb-card scheduler-banner"
+          data-testid="biobank-scheduler-banner"
         >
-          <div class="card-header">
-            <div class="card-title-block">
-              <h3 class="connector-name">{{ conn.name }}</h3>
-              <div class="chip-row">
-                <span class="wb-chip info">{{ pluginNameMap.get(conn.plugin_id) || conn.plugin_id }}</span>
-                <span class="wb-chip">{{ formatTargetModel(conn.target_type) }}</span>
-                <span v-if="!conn.enabled" class="wb-chip warn">已停用</span>
-              </div>
-            </div>
-            <span class="wb-chip" :class="syncStatusChipClass(conn.last_sync_status)">
-              {{ formatSyncStatus(conn.last_sync_status) }}
+          <div class="scheduler-info">
+            <span class="wb-chip" :class="schedulerStatus.paused ? 'warn' : 'ok'">
+              {{ schedulerStatus.paused ? '定期自动查询已暂停' : '后台定期远端检查运行中' }}
+            </span>
+            <span class="scheduler-meta-text">
+              已启用定时同步：{{ schedulerStatus.scheduled_connectors.length }} 个
+              <template v-if="schedulerStatus.active_connector_id">
+                · 正在检测: {{ connectorNameMap.get(schedulerStatus.active_connector_id) || schedulerStatus.active_connector_id }}
+              </template>
             </span>
           </div>
+          <button
+            type="button"
+            class="wb-btn-outline"
+            :disabled="togglingScheduler"
+            data-testid="biobank-scheduler-toggle-btn"
+            @click="toggleSchedulerPause"
+          >
+            {{ schedulerStatus.paused ? '恢复定期查询' : '暂停定期查询' }}
+          </button>
+        </div>
 
-          <div class="meta-rows">
-            <div class="meta-item">
-              <span class="meta-label">上次同步：</span>
-              <span class="meta-val">{{ formatTime(conn.last_sync_at) }}</span>
-            </div>
-            <div v-if="formatSecretHints(conn.masked_secrets).length > 0" class="meta-item">
-              <span class="meta-label">脱敏凭据：</span>
-              <span class="secret-hints">
-                <code v-for="[key, mask] in formatSecretHints(conn.masked_secrets)" :key="key" class="secret-chip">
-                  {{ key }}: {{ mask }}
-                </code>
+        <div class="connector-grid">
+          <article
+            v-for="conn in connectors"
+            :key="conn.id"
+            class="wb-card connector-card"
+          >
+            <div class="card-header">
+              <div class="card-title-block">
+                <h3 class="connector-name">{{ conn.name }}</h3>
+                <div class="chip-row">
+                  <span class="wb-chip info">{{ pluginNameMap.get(conn.plugin_id) || conn.plugin_id }}</span>
+                  <span class="wb-chip">{{ formatTargetModel(conn.target_type) }}</span>
+                  <span v-if="!conn.enabled" class="wb-chip warn">已停用</span>
+                </div>
+              </div>
+              <span class="wb-chip" :class="syncStatusChipClass(conn.last_sync_status)">
+                {{ formatSyncStatus(conn.last_sync_status) }}
               </span>
             </div>
-            <div v-if="conn.plugin_id === 'tencent_docs_browser'" class="meta-item">
-              <span class="meta-label">扫码会话：</span>
-              <span
-                class="wb-chip"
-                :class="browserLoginStatusByConnectorId[conn.id]?.logged_in ? 'ok' : 'warn'"
+
+            <div class="meta-rows">
+              <div class="meta-item">
+                <span class="meta-label">上次同步：</span>
+                <span class="meta-val">{{ formatTime(conn.last_sync_at) }}</span>
+              </div>
+              <div class="meta-item">
+                <span class="meta-label">远端查新：</span>
+                <span class="meta-val">{{ conn.last_checked_at ? formatTime(conn.last_checked_at) : '尚未查新' }}</span>
+                <span
+                  class="wb-chip"
+                  :class="changeStatusChipClass(conn.last_change_status)"
+                  :data-testid="`connector-change-status-${conn.id}`"
+                >
+                  {{ formatChangeStatus(conn.last_change_status) }}
+                </span>
+              </div>
+              <div v-if="conn.plugin_id !== 'clipboard_tabular'" class="meta-item auto-sync-row">
+                <label class="auto-sync-toggle">
+                  <input
+                    type="checkbox"
+                    :checked="Boolean(conn.auto_sync_enabled)"
+                    :disabled="savingAutoSyncConnectorId === conn.id"
+                    :data-testid="`connector-autosync-toggle-${conn.id}`"
+                    @change="handleAutoSyncToggle(conn, $event)"
+                  />
+                  <span>定期自动查询变更并同步</span>
+                </label>
+                <select
+                  class="wb-select interval-select"
+                  :value="conn.sync_interval_minutes || 30"
+                  :disabled="savingAutoSyncConnectorId === conn.id"
+                  :data-testid="`connector-autosync-interval-${conn.id}`"
+                  @change="handleAutoSyncIntervalChange(conn, $event)"
+                >
+                  <option :value="5">每 5 分钟</option>
+                  <option :value="15">每 15 分钟</option>
+                  <option :value="30">每 30 分钟</option>
+                  <option :value="60">每 60 分钟</option>
+                  <option :value="180">每 3 小时</option>
+                  <option :value="360">每 6 小时</option>
+                </select>
+              </div>
+              <div v-if="formatSecretHints(conn.masked_secrets).length > 0" class="meta-item">
+                <span class="meta-label">已存密钥：</span>
+                <span class="secret-hints">
+                  <code v-for="[key, mask] in formatSecretHints(conn.masked_secrets)" :key="key" class="secret-chip">
+                    {{ key }}: {{ mask }}
+                  </code>
+                </span>
+              </div>
+              <div v-if="conn.plugin_id === 'tencent_docs_browser'" class="meta-item">
+                <span class="meta-label">扫码会话：</span>
+                <span
+                  class="wb-chip"
+                  :class="browserLoginStatusByConnectorId[conn.id]?.logged_in ? 'ok' : 'warn'"
+                >
+                  {{ browserLoginStatusByConnectorId[conn.id]?.logged_in ? '已扫码就绪' : '待扫码登录' }}
+                </span>
+              </div>
+              <div v-if="conn.last_error" class="meta-item error-hint">
+                最近异常：{{ conn.last_error }}
+              </div>
+            </div>
+
+            <div class="card-actions">
+              <button
+                v-if="conn.plugin_id === 'tencent_docs_browser'"
+                type="button"
+                class="wb-btn-outline"
+                :disabled="browserLoginConnectorId === conn.id"
+                :data-testid="`connector-browser-login-${conn.id}`"
+                @click="launchBrowserLogin(conn)"
               >
-                {{ browserLoginStatusByConnectorId[conn.id]?.logged_in ? '已扫码就绪' : '待扫码登录' }}
-              </span>
+                {{ browserLoginConnectorId === conn.id ? '等待扫码...' : '打开浏览器扫码登录' }}
+              </button>
+              <button
+                v-if="conn.plugin_id !== 'clipboard_tabular'"
+                type="button"
+                class="wb-btn-outline"
+                :disabled="checkingConnectorId === conn.id"
+                :data-testid="`connector-check-now-${conn.id}`"
+                @click="checkConnectorNow(conn)"
+              >
+                {{ checkingConnectorId === conn.id ? '查询同步中...' : '立即检查并同步' }}
+              </button>
+              <button
+                type="button"
+                class="wb-btn-outline"
+                :disabled="testingConnectorId === conn.id"
+                :data-testid="`connector-test-${conn.id}`"
+                @click="testConnector(conn.id)"
+              >
+                {{ testingConnectorId === conn.id ? '测试中...' : '测试连通' }}
+              </button>
+              <button
+                type="button"
+                class="wb-btn-primary"
+                :data-testid="`connector-sync-${conn.id}`"
+                @click="openSyncWizard(conn)"
+              >
+                向导同步
+              </button>
+              <button
+                type="button"
+                class="wb-btn-outline"
+                :data-testid="`connector-edit-${conn.id}`"
+                @click="openEditConnector(conn)"
+              >
+                编辑
+              </button>
+              <button
+                type="button"
+                class="wb-btn-outline danger"
+                :data-testid="`connector-delete-${conn.id}`"
+                @click="deleteConnector(conn)"
+              >
+                删除
+              </button>
             </div>
-            <div v-if="conn.last_error" class="meta-item error-hint">
-              最近异常：{{ conn.last_error }}
-            </div>
-          </div>
-
-          <div class="card-actions">
-            <button
-              v-if="conn.plugin_id === 'tencent_docs_browser'"
-              type="button"
-              class="wb-btn-outline"
-              :disabled="browserLoginConnectorId === conn.id"
-              :data-testid="`connector-browser-login-${conn.id}`"
-              @click="launchBrowserLogin(conn)"
-            >
-              {{ browserLoginConnectorId === conn.id ? '等待扫码...' : '打开浏览器扫码登录' }}
-            </button>
-            <button
-              type="button"
-              class="wb-btn-outline"
-              :disabled="testingConnectorId === conn.id"
-              :data-testid="`connector-test-${conn.id}`"
-              @click="testConnector(conn.id)"
-            >
-              {{ testingConnectorId === conn.id ? '测试中...' : '测试连通' }}
-            </button>
-            <button
-              type="button"
-              class="wb-btn-primary"
-              :data-testid="`connector-sync-${conn.id}`"
-              @click="openSyncWizard(conn)"
-            >
-              向导同步
-            </button>
-            <button
-              type="button"
-              class="wb-btn-outline"
-              :data-testid="`connector-edit-${conn.id}`"
-              @click="openEditConnector(conn)"
-            >
-              编辑
-            </button>
-            <button
-              type="button"
-              class="wb-btn-outline danger"
-              :data-testid="`connector-delete-${conn.id}`"
-              @click="deleteConnector(conn)"
-            >
-              删除
-            </button>
-          </div>
-        </article>
+          </article>
+        </div>
       </div>
     </section>
 
@@ -417,7 +533,7 @@ onMounted(() => {
     <!-- Tab 3: 同步历史与本地快照 -->
     <section v-else class="tab-panel">
       <div v-if="syncRuns.length === 0" class="wb-card empty-state">
-        <h3>暂无同步审计记录</h3>
+        <h3>暂无同步记录</h3>
         <p>完成任意连接器的向导同步后，系统会自动将原始数据归档至本地快照目录，便于离线追溯。</p>
       </div>
 
@@ -493,7 +609,7 @@ onMounted(() => {
         </header>
         <div class="wb-dialog-body">
           <div v-if="snapshotTable.headers.length === 0" class="empty-snapshot">
-            快照中没有可渲染的行列数据。
+            快照中没有可显示的表格数据。
           </div>
           <div v-else class="table-wrap">
             <table class="runs-table">
@@ -672,6 +788,57 @@ onMounted(() => {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
   gap: 14px;
+}
+
+.sources-list-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.scheduler-banner {
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+}
+
+.scheduler-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.scheduler-meta-text {
+  font-size: 0.8rem;
+  color: #475569;
+}
+
+.auto-sync-row {
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #f8fafc;
+}
+
+.auto-sync-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: #334155;
+  cursor: pointer;
+}
+
+.interval-select {
+  width: auto;
+  min-width: 104px;
+  padding: 3px 8px;
+  font-size: 0.76rem;
 }
 
 .connector-card {

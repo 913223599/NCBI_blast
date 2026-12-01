@@ -42,7 +42,7 @@ const browserModeText = computed(() => {
   const m = props.browserEnv?.mode || 'unavailable'
   const map: Record<string, string> = {
     playwright_chromium: 'Playwright 内置 Chromium',
-    system_browser_fallback: '系统浏览器兜底 (Edge/Chrome)',
+    system_browser_fallback: '备用系统浏览器 (Edge/Chrome)',
     custom_executable: '自定义浏览器路径',
     disabled: '已按配置禁用',
     unavailable: '未就绪'
@@ -148,7 +148,7 @@ function handleRepairBrowser(): void {
           <input v-model="autoConfirmFee" type="checkbox" />
           <div class="check-desc">
             <strong>自动确认 KBSeq 费用明细弹窗并下载</strong>
-            <span>首次下载部分三代/KBSeq 测序订单会弹出费用确认框（用于确认已知订单账单，不会新下单扣款）；取消勾选则在遇到费用弹窗时暂停等待手动下载。</span>
+            <span>下载 KBSeq 订单时若弹出费用确认框则自动确认；取消勾选则暂停等待手动处理。</span>
           </div>
         </label>
 
@@ -156,7 +156,7 @@ function handleRepairBrowser(): void {
           密码独立存储文件：{{ authMeta.password_file }}
         </div>
         <div class="safe-hint">
-          安全机制：正常密码登录无验证码阻断；若后续意外触发人机安全验证弹窗，自动下载将立即安全中止并提示改用「打开生工下载页」手动下载。
+          若登录时触发验证码，自动下载将暂停，请改用「打开下载页」手动下载。
         </div>
 
         <div class="browser-env-box">
@@ -201,7 +201,7 @@ function handleRepairBrowser(): void {
             </label>
             <label class="mini-check">
               <input v-model="browserFallback" type="checkbox" :disabled="repairingBrowser || !browserEnabled" />
-              <span>缺失内置内核时允许本机 Edge / Chrome 兜底</span>
+              <span>缺少内置浏览器时改用本机 Edge / Chrome</span>
             </label>
           </div>
 
@@ -222,7 +222,7 @@ function handleRepairBrowser(): void {
               :disabled="busy || repairingBrowser"
               @click="handleRepairBrowser"
             >
-              {{ repairingBrowser ? '检查与自修复中...' : '应用浏览器配置并检查自修复' }}
+              {{ repairingBrowser ? '检查修复中...' : '保存设置并检查浏览器' }}
             </button>
           </div>
         </div>

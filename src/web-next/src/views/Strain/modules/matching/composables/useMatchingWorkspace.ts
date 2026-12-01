@@ -862,7 +862,7 @@ export function useMatchingWorkspace() {
 
   async function autoCreateResolvedEntities(entities: AutoCreateEntityInput[]): Promise<void> {
     if (entities.length === 0) {
-      notify('请先勾选需要建档的实体', 'warning')
+      notify('请先勾选需要补录档案的实体', 'warning')
       return
     }
     const bridge = getBridge()
@@ -870,18 +870,18 @@ export function useMatchingWorkspace() {
     try {
       const res = await bridge.autoCreateMissingEntities(entities)
       if (res?.success === false) {
-        notify(res.error || '逻辑建档失败', 'error')
+        notify(res.error || '补录档案失败', 'error')
         return
       }
       notify(
-        `已完成 ${res.created_count} 个实体逻辑建档，并关联 ${res.linked_assay_count} 条测定记录`,
+        `已补录 ${res.created_count} 个实体档案，并关联 ${res.linked_assay_count} 条测定记录`,
         'success'
       )
       resolveModalOpen.value = false
       await refreshWorkspaceData()
     } catch (err) {
-      logger.error('一键建档异常', err)
-      notify('一键逻辑建档时发生异常', 'error')
+      logger.error('补录档案异常', err)
+      notify('补录档案并关联时发生异常', 'error')
     } finally {
       resolving.value = false
     }

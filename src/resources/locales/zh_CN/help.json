@@ -124,7 +124,7 @@
     "help.node.tsv_cat": "合并具有相同或相似（同义词）列名的多个 TSV 文件。",
     "help.node.tsv_cluster": "针对 TSV 的指定列内容执行基于相似度的聚类分析。",
     "help.node.tsv_comp": "对比两个 TSV 文件的行差异，支持基于主键 (Key) 的精确匹配。",
-    "help.node.tsv_group": "对 TSV 执执行分组聚合操作，支持计数 (Count)、求和 (Sum) 等统计。",
+    "help.node.tsv_group": "对 TSV 执行分组聚合操作，支持计数 (Count)、求和 (Sum) 等统计。",
     "help.node.tsv_join": "执行 SQL 风格的 TSV 表格连接 (Join) 操作，支持左连接、去重等模式。",
     "help.node.tsv_null": "检查并填充 TSV 表格中的空值或缺失记录，确保数据完整性。",
     "help.node.tsv_rename": "基于映射关系批量重命名 TSV 文件中的指定列名。",

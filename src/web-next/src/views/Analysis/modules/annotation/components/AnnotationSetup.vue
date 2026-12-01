@@ -497,7 +497,7 @@ onMounted(() => {
         </div>
 
         <div class="waterfall-options-box">
-          <div class="opt-box-title">多引擎级联配置 (Streaming Waterfall Pipeline)</div>
+          <div class="opt-box-title">多工具联合注释</div>
           <div class="opt-checkbox-grid">
             <label class="checkbox-label" title="按顺序流经各引擎，自动补全未知蛋白 (hypothetical protein)">
               <input type="checkbox" v-model="form.enable_waterfall" />

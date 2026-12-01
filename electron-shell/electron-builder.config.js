@@ -60,6 +60,14 @@ module.exports = {
       from: '../mail_config.default.json',
       to: 'mail_config.default.json',
     },
+    {
+      from: '../requirements.txt',
+      to: 'requirements.txt',
+    },
+    {
+      from: '../requirements-optional.txt',
+      to: 'requirements-optional.txt',
+    },
   ],
   asar: true,
   win: {

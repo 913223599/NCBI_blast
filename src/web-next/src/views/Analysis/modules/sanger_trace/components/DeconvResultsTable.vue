@@ -231,7 +231,7 @@ async function copySeq(text: string) {
           :disabled="checkedSamplesList.length === 0"
           @click="emit('sendToBlast', checkedSamplesList)"
         >
-          一键送入 BLAST 分析
+          送入 BLAST 分析
         </button>
         <button type="button" 
           class="btn-action-secondary" 

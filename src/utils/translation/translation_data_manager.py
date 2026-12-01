@@ -1,11 +1,14 @@
 import csv
 import logging
 import os
+import re
 import sqlite3
 import threading
 import sys
 from pathlib import Path
-from typing import Dict, Optional, List
+from typing import Any, Dict, List, Optional, Tuple
+
+from src.core.blast_utils import extract_latin_genus
 
 
 class TranslationDataManager:
@@ -205,9 +208,12 @@ class TranslationDataManager:
                 conn = sqlite3.connect(self.db_path)
                 cursor = conn.cursor()
                 # 开启 WAL 模式与正常同步级别，提升并发读写性能与抗锁能力
-                cursor.execute('PRAGMA journal_mode=WAL;')
-                cursor.execute('PRAGMA synchronous=NORMAL;')
-                
+                try:
+                    cursor.execute('PRAGMA journal_mode=WAL;')
+                    cursor.execute('PRAGMA synchronous=NORMAL;')
+                except sqlite3.OperationalError as pragma_err:
+                    logging.warning(f"跳过 WAL 模式设置（可能为只读连接）: {pragma_err}")
+
                 # english 为规范化后的原文，作为主键
                 cursor.execute('''
                     CREATE TABLE IF NOT EXISTS translations (
@@ -218,9 +224,16 @@ class TranslationDataManager:
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 ''')
-                # 创建索引优化分类查询与大小写检索
-                cursor.execute('CREATE INDEX IF NOT EXISTS idx_category ON translations(category)')
-                cursor.execute('CREATE INDEX IF NOT EXISTS idx_english_nocase ON translations(english COLLATE NOCASE)')
+                # 创建索引优化分类查询与中英文大小写检索
+                for idx_sql in (
+                    'CREATE INDEX IF NOT EXISTS idx_category ON translations(category)',
+                    'CREATE INDEX IF NOT EXISTS idx_english_nocase ON translations(english COLLATE NOCASE)',
+                    'CREATE INDEX IF NOT EXISTS idx_chinese_nocase ON translations(chinese COLLATE NOCASE)',
+                ):
+                    try:
+                        cursor.execute(idx_sql)
+                    except sqlite3.OperationalError as idx_err:
+                        logging.warning(f"跳过索引创建 ({idx_sql}): {idx_err}")
                 conn.commit()
                 conn.close()
             except Exception as e:
@@ -285,13 +298,19 @@ class TranslationDataManager:
                     cursor.execute('SELECT chinese, category FROM translations WHERE english = ?', (english_text,))
                     row = cursor.fetchone()
                 
-                # C. 兜底匹配：大小写不敏感检索 (LOWER)
+                # C. 兜底匹配：大小写不敏感检索 (COLLATE NOCASE 命中 idx_english_nocase)
                 if not row:
                     if category:
-                        cursor.execute('SELECT chinese, category FROM translations WHERE LOWER(english) = LOWER(?) AND category = ?', (english_text, category))
+                        cursor.execute(
+                            'SELECT chinese, category FROM translations WHERE english = ? COLLATE NOCASE AND category = ?',
+                            (english_text, category),
+                        )
                         row = cursor.fetchone()
                     if not row:
-                        cursor.execute('SELECT chinese, category FROM translations WHERE LOWER(english) = LOWER(?)', (english_text,))
+                        cursor.execute(
+                            'SELECT chinese, category FROM translations WHERE english = ? COLLATE NOCASE',
+                            (english_text,),
+                        )
                         row = cursor.fetchone()
                 
                 if row:
@@ -404,6 +423,283 @@ class TranslationDataManager:
         except Exception as e:
             logging.error(f"搜索翻译失败: {e}")
         return results
+
+    _NOISE_PATTERNS_RE = re.compile(
+        r"\b(phage|bacteriophage|virus|unclassified|complex|subsp\.?|strain|environmental|bacterium|uncultured|endosymbiont)\b"
+    )
+    _LATIN_GENUS_WORD_RE = re.compile(r"^[A-Za-z]{2,}$")
+    _LATIN_EPITHET_WORD_RE = re.compile(r"^[a-z]{2,}$")
+    _NON_EPITHET_WORDS = frozenset({
+        "sp", "spp", "virus", "phage", "bacterium", "group", "complex", "strain",
+    })
+
+    @staticmethod
+    def _escape_like(text: str) -> str:
+        """转义 SQLite LIKE 通配符"""
+        return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    @staticmethod
+    def _build_chinese_variants(chinese_text: str) -> List[str]:
+        """构建中文检索变体（原文及去掉末尾“属”/“种”的变体）"""
+        raw = (chinese_text or "").strip()
+        if not raw:
+            return []
+        variants = [raw]
+        if len(raw) > 1 and raw[-1] in ("属", "种"):
+            stripped = raw[:-1].strip()
+            if stripped and stripped not in variants:
+                variants.append(stripped)
+        return variants
+
+    @classmethod
+    def _score_reverse_candidate(
+        cls,
+        entry: Dict[str, str],
+        orig_query: str,
+    ) -> Tuple[int, int, int, str]:
+        """统一打分函数：精确相等 > 单词拉丁属名 > 标准双名种名 > 其余词条，并大幅降权干扰长尾词条"""
+        chinese = (entry.get("chinese") or "").strip()
+        english = (entry.get("english") or "").strip()
+        match_type = entry.get("match_type", "contains")
+
+        if match_type == "exact":
+            score = 1200 if chinese.lower() == orig_query.lower() else 1050
+        elif match_type == "prefix":
+            score = 600 if chinese.lower().startswith(orig_query.lower()) else 520
+        else:
+            score = 200
+
+        eng_lower = english.lower()
+        noise_hits = len(cls._NOISE_PATTERNS_RE.findall(eng_lower))
+        if noise_hits:
+            score -= 450 * noise_hits
+
+        words = english.split()
+        if len(words) == 1 and cls._LATIN_GENUS_WORD_RE.fullmatch(words[0]) and noise_hits == 0:
+            score += 350
+        elif (
+            len(words) == 2
+            and cls._LATIN_GENUS_WORD_RE.fullmatch(words[0])
+            and cls._LATIN_EPITHET_WORD_RE.fullmatch(words[1])
+            and words[1].lower() not in cls._NON_EPITHET_WORDS
+            and noise_hits == 0
+        ):
+            score += 250
+        else:
+            score -= 40 * max(0, len(words) - 2)
+
+        return (-score, len(chinese), len(english), english)
+
+    def reverse_lookup(self, chinese_text: str, limit: int = 10) -> List[Dict[str, str]]:
+        """
+        中文反向检索英文学名：
+        支持精准匹配 -> 前缀匹配 -> 包含匹配，并按属名/双名种名优先及去噪规则排序。
+        """
+        orig_query = (chinese_text or "").strip()
+        if not orig_query or limit <= 0 or not getattr(self, "_conn", None):
+            return []
+
+        variants = self._build_chinese_variants(orig_query)
+        candidates: Dict[str, Dict[str, str]] = {}
+
+        def _collect(sql: str, params: Tuple[Any, ...], match_type: str) -> None:
+            cursor.execute(sql, params)
+            for row in cursor.fetchall():
+                eng = row["english"]
+                if eng in candidates:
+                    continue
+                candidates[eng] = {
+                    "english": eng,
+                    "chinese": row["chinese"] or "",
+                    "category": row["category"] or "",
+                    "source": row["source"] or "",
+                    "match_type": match_type,
+                }
+
+        try:
+            with self._lock:
+                cursor = self._conn.cursor()
+                exact_cap = max(limit * 5, 50)
+                prefix_cap = max(limit * 10, 100)
+                contains_cap = max(limit * 12, 120)
+
+                for var in variants:
+                    _collect(
+                        "SELECT english, chinese, category, source FROM translations "
+                        "WHERE chinese = ? COLLATE NOCASE LIMIT ?",
+                        (var, exact_cap),
+                        "exact",
+                    )
+
+                for var in variants:
+                    escaped = self._escape_like(var)
+                    _collect(
+                        "SELECT english, chinese, category, source FROM translations "
+                        "WHERE chinese LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                        "ORDER BY LENGTH(chinese) ASC LIMIT ?",
+                        (f"{escaped}%", prefix_cap),
+                        "prefix",
+                    )
+
+                if len(candidates) < max(limit * 3, 30):
+                    for var in variants:
+                        escaped = self._escape_like(var)
+                        _collect(
+                            "SELECT english, chinese, category, source FROM translations "
+                            "WHERE chinese LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                            "ORDER BY LENGTH(chinese) ASC LIMIT ?",
+                            (f"%{escaped}%", contains_cap),
+                            "contains",
+                        )
+        except Exception as exc:
+            logging.error(f"反向检索翻译失败 ({orig_query}): {exc}")
+            return []
+
+        ranked = sorted(
+            candidates.values(),
+            key=lambda item: self._score_reverse_candidate(item, orig_query),
+        )
+        return ranked[:limit]
+
+    @staticmethod
+    def _verify_genus_with_taxonomy(genus_latin: str, species_latin: str) -> Tuple[str, bool]:
+        """延迟导入 TaxonomyProvider 核实/规范化拉丁属名（离线缺库时优雅降级）"""
+        try:
+            from ..taxonomy_provider import get_taxonomy_provider
+
+            provider = get_taxonomy_provider()
+            if not provider.is_ready:
+                return genus_latin, False
+
+            # 优先核实已提取的属名自身，避免旧种异名在 NCBI 中被直接跳转到新属而覆盖原属名
+            for query in (genus_latin, species_latin):
+                if not query:
+                    continue
+                lineage = provider.get_lineage_details(query)
+                for node in lineage:
+                    if node.get("rank") == "genus":
+                        verified = extract_latin_genus(node.get("name", ""))
+                        if verified:
+                            return verified, True
+        except Exception as exc:
+            logging.debug(f"TaxonomyProvider 核实属名失败 ({genus_latin}/{species_latin}): {exc}")
+        return genus_latin, False
+
+    def _resolve_genus_cn_fallback(
+        self, genus_latin: str, species_latin: str, species_cn: str
+    ) -> Tuple[str, str]:
+        """根据规范拉丁属名检索中文属名，并尝试补齐缺失的中文种名"""
+        genus_cn = self.get_translation(genus_latin) or ""
+        updated_sp_cn = species_cn
+        if not updated_sp_cn and species_latin:
+            updated_sp_cn = self.get_translation(species_latin) or ""
+
+        if not genus_cn:
+            sp_placeholder = self.get_translation(f"{genus_latin} sp.")
+            if sp_placeholder and sp_placeholder.strip().endswith("属") and "未分类" not in sp_placeholder:
+                genus_cn = sp_placeholder.strip()
+
+        if not genus_cn:
+            try:
+                from .maintenance.taxonomy_kb import TaxonomyKnowledgeBase
+
+                kb_entry = TaxonomyKnowledgeBase.GENUS_STANDARD_MAP.get(genus_latin)
+                if kb_entry:
+                    genus_cn = kb_entry[0]
+            except Exception as exc:
+                logging.debug(f"读取 taxonomy_kb 属名兜底失败 ({genus_latin}): {exc}")
+
+        if not genus_cn and updated_sp_cn:
+            if updated_sp_cn.endswith("属") and len(updated_sp_cn) >= 2 and not updated_sp_cn.startswith("未分类"):
+                genus_cn = updated_sp_cn
+
+        return genus_cn, updated_sp_cn
+
+    def _resolve_from_chinese_suffix(self, species_cn: str) -> Tuple[str, str]:
+        """当完整中文种名未命中词典时，按常见中文属词尾长度抽词匹配词典单词属名或知识库"""
+        if not species_cn:
+            return "", ""
+
+        probe_candidates: List[str] = []
+        if species_cn.endswith("属") and len(species_cn) >= 2:
+            probe_candidates.append(species_cn)
+        for suf_len in (5, 4, 3, 2):
+            if len(species_cn) >= suf_len:
+                suf = species_cn[-suf_len:]
+                cand_cn = suf if suf.endswith("属") else f"{suf}属"
+                if cand_cn not in probe_candidates:
+                    probe_candidates.append(cand_cn)
+
+        for cand_cn in probe_candidates:
+            for hit in self.reverse_lookup(cand_cn, limit=10):
+                if hit.get("match_type") != "exact":
+                    continue
+                eng_words = (hit.get("english") or "").strip().split()
+                if len(eng_words) == 1:
+                    cand_genus = extract_latin_genus(eng_words[0])
+                    if cand_genus:
+                        return cand_genus, hit.get("chinese") or cand_cn
+
+        try:
+            from .maintenance.taxonomy_kb import TaxonomyKnowledgeBase
+
+            for suf_len in (5, 4, 3, 2):
+                if len(species_cn) < suf_len:
+                    continue
+                suf = species_cn[-suf_len:]
+                for kb_genus, (kb_genus_cn, kb_tail, _errs) in TaxonomyKnowledgeBase.GENUS_STANDARD_MAP.items():
+                    if suf == kb_tail or f"{suf}属" == kb_genus_cn:
+                        dict_cn = self.get_translation(kb_genus) or kb_genus_cn
+                        return kb_genus, dict_cn
+        except Exception as exc:
+            logging.debug(f"后缀匹配 taxonomy_kb 失败 ({species_cn}): {exc}")
+
+        return "", ""
+
+    def resolve_genus_names(self, species_cn: str = "", species_latin: str = "") -> Dict[str, Any]:
+        """
+        统一解析物种对应的规范拉丁属名与中文属名。
+        严禁按 category='genus' 强过滤（真实词库中大量纯属名标为 'species'）。
+        """
+        sp_cn = (species_cn or "").strip()
+        sp_latin = (species_latin or "").strip()
+        genus_latin = extract_latin_genus(sp_latin) if sp_latin else ""
+        genus_cn = ""
+        taxonomy_verified = False
+
+        if not genus_latin and sp_cn:
+            for hit in self.reverse_lookup(sp_cn, limit=15):
+                cand_eng = (hit.get("english") or "").strip()
+                cand_genus = extract_latin_genus(cand_eng)
+                if cand_genus:
+                    sp_latin = cand_eng
+                    genus_latin = cand_genus
+                    break
+            if not genus_latin:
+                genus_latin, genus_cn = self._resolve_from_chinese_suffix(sp_cn)
+
+        if genus_latin or sp_latin:
+            genus_latin, taxonomy_verified = self._verify_genus_with_taxonomy(genus_latin, sp_latin)
+
+        if genus_latin:
+            resolved_genus_cn, sp_cn = self._resolve_genus_cn_fallback(genus_latin, sp_latin, sp_cn)
+            if resolved_genus_cn:
+                genus_cn = resolved_genus_cn
+
+        if not genus_latin:
+            source = "unresolved"
+        elif genus_cn:
+            source = "taxonomy+dictionary" if taxonomy_verified else "dictionary"
+        else:
+            source = "latin_only"
+
+        return {
+            "genus_latin": genus_latin,
+            "genus_cn": genus_cn,
+            "species_latin": sp_latin,
+            "species_cn": sp_cn,
+            "source": source,
+        }
 
     def intelligent_repair_categories(self) -> dict:
         """

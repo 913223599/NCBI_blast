@@ -3,7 +3,11 @@
 宿主分类群（Host Genus -> Phylum）规范映射模块
 用于宏观噬菌体环形树（类 ViPTree 双色带模式）的外圈 Host group 分组统计与稳定配色。
 """
+import logging
+from functools import lru_cache
 from typing import Dict, Optional
+
+logger = logging.getLogger(__name__)
 
 HOST_GROUP_COLORS: Dict[str, str] = {
     "Pseudomonadota": "#4C956C",
@@ -288,6 +292,40 @@ _GENUS_TO_PHYLUM: Dict[str, str] = {
 }
 
 
+@lru_cache(maxsize=2048)
+def _cached_lineage_phylum(query: str) -> str:
+    """带缓存的本地 NCBI Taxonomy 谱系门级查询（由调用方确保 provider.is_ready）"""
+    from src.utils.taxonomy_provider import get_taxonomy_provider
+
+    lineage = get_taxonomy_provider().get_lineage_details(query)
+    if not lineage:
+        return ""
+
+    phylum_name = ""
+    for node in lineage:
+        rank = (node.get("rank") or "").lower()
+        name = (node.get("name") or "").strip()
+        if name.lower() == "archaea" and rank in ("domain", "superkingdom", "no rank"):
+            return "Archaea"
+        if rank == "phylum" and name:
+            phylum_name = name
+    return phylum_name
+
+
+def _lookup_phylum_via_taxonomy(query: str) -> str:
+    """延迟导入 TaxonomyProvider 查询真实门级归属；未就绪或未命中返回空串以触发静态表回退"""
+    try:
+        from src.utils.taxonomy_provider import get_taxonomy_provider
+
+        provider = get_taxonomy_provider()
+        if not provider.is_ready:
+            return ""
+        return _cached_lineage_phylum(query)
+    except Exception as exc:
+        logger.debug("宿主门级 Taxonomy 查询回退静态表 (%s): %s", query, exc)
+        return ""
+
+
 def map_host_to_phylum(host: Optional[str]) -> str:
     """将宿主描述/属名规范化映射为细菌门（Phylum）或 Archaea / Others；未知宿主返回空串。"""
     raw = (host or "").strip()
@@ -296,9 +334,16 @@ def map_host_to_phylum(host: Optional[str]) -> str:
     tokens = [tok.strip("[](),;") for tok in raw.split() if tok.strip("[](),;")]
     if not tokens:
         return ""
-    target = tokens[1].lower() if tokens[0].lower() == "candidatus" and len(tokens) > 1 else tokens[0].lower()
+    is_candidatus = tokens[0].lower() == "candidatus" and len(tokens) > 1
+    target = tokens[1].lower() if is_candidatus else tokens[0].lower()
     if target in _UNKNOWN_TOKENS:
         return ""
+
+    tax_query = f"Candidatus {tokens[1]}" if is_candidatus else tokens[0]
+    phylum = _lookup_phylum_via_taxonomy(tax_query)
+    if phylum:
+        return phylum
+
     return _GENUS_TO_PHYLUM.get(target, "Others")
 
 

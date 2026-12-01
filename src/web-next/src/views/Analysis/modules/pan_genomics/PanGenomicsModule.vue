@@ -400,7 +400,7 @@ onActivated(() => {
         <div class="panel-title-area">
           <div class="main-title">比较基因组学分析工作区 (Comparative Genomics Workspace)</div>
           <div class="main-subtitle">
-            比较基因组学多维度分析流程：群体系统发育分群 → 基因组去冗余优选 → 空间共线性构型 → 生物学特性与综合评估。
+            流程：群体聚类分群 -> 去冗余筛选 -> 基因组共线性 -> 生物学特性评估。
           </div>
         </div>
         <div class="panel-collapse-actions">

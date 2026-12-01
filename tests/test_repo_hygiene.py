@@ -486,3 +486,135 @@ def test_frontend_forbids_node20_incompatible_groupby():
                     violations.append(f"{p.relative_to(PROJECT_ROOT)}:{idx}: {line.strip()[:80]}")
 
     assert not violations, "发现 Node 20 不兼容的 groupBy 调用:\n" + "\n".join(violations[:20])
+
+
+@pytest.mark.offline
+def test_python_third_party_imports_declared_in_requirements():
+    """AST 扫描 src/ 与受跟踪 scripts/ 的第三方导入，强制要求已声明在依赖清单中。"""
+    import ast
+    import subprocess
+    import sys
+
+    from src.utils.dependency_manifest import (
+        IMPORT_TO_DIST_MAP,
+        extract_req_name,
+        normalize_dist_name,
+    )
+
+    declared_dists: set[str] = set()
+    for req_name in ("requirements.txt", "requirements-optional.txt"):
+        req_file = PROJECT_ROOT / req_name
+        assert req_file.is_file(), f"缺少依赖清单文件: {req_file}"
+        for raw_line in req_file.read_text(encoding="utf-8").splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line or line.startswith("-"):
+                continue
+            dist = extract_req_name(line)
+            if dist:
+                declared_dists.add(dist)
+
+    py_files: list[Path] = [
+        p
+        for p in sorted((PROJECT_ROOT / "src").rglob("*.py"))
+        if not any(part in {"__pycache__", "node_modules", "dist"} for part in p.parts)
+    ]
+    scripts_dir = PROJECT_ROOT / "scripts"
+    if scripts_dir.exists():
+        try:
+            out = subprocess.check_output(
+                ["git", "-c", "core.quotepath=false", "ls-files", "scripts/*.py", "scripts/**/*.py"],
+                cwd=PROJECT_ROOT,
+                text=True,
+                encoding="utf-8",
+            )
+            py_files.extend(
+                PROJECT_ROOT / rel.strip() for rel in out.splitlines() if rel.strip()
+            )
+        except Exception:
+            py_files.extend(sorted(scripts_dir.rglob("*.py")))
+
+    stdlib_names = set(getattr(sys, "stdlib_module_names", set()))
+    ignored_roots = stdlib_names | {"__future__", "src", "scripts", "ete4"}
+
+    missing_imports: dict[str, list[str]] = {}
+    for py_file in dict.fromkeys(py_files):
+        if not py_file.is_file():
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        rel_path = str(py_file.relative_to(PROJECT_ROOT))
+        for node in ast.walk(tree):
+            top_name = ""
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top_name = alias.name.split(".")[0]
+                    if top_name and top_name not in ignored_roots:
+                        dist = IMPORT_TO_DIST_MAP.get(top_name) or normalize_dist_name(top_name)
+                        if dist not in declared_dists:
+                            missing_imports.setdefault(f"{top_name} ({dist})", []).append(
+                                f"{rel_path}:{node.lineno}"
+                            )
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                top_name = node.module.split(".")[0]
+                if top_name and top_name not in ignored_roots:
+                    dist = IMPORT_TO_DIST_MAP.get(top_name) or normalize_dist_name(top_name)
+                    if dist not in declared_dists:
+                        missing_imports.setdefault(f"{top_name} ({dist})", []).append(
+                            f"{rel_path}:{node.lineno}"
+                        )
+
+    assert not missing_imports, (
+        "发现未在 requirements.txt / requirements-optional.txt 中声明的第三方 Python 导入:\n"
+        + "\n".join(f"  {k}: {', '.join(v[:5])}" for k, v in sorted(missing_imports.items()))
+    )
+
+
+@pytest.mark.offline
+def test_requirements_and_startup_preflight_manifest_aligned():
+    """校验 requirements.txt 与 dependency_manifest 单一事实源及启动预检结构对齐。"""
+    from src.utils.dependency_manifest import (
+        CORE_STARTUP_MAP,
+        FEATURE_MODULE_MAP,
+        MODULE_IMPORT_MAP,
+        OPTIONAL_MODULE_IMPORT_MAP,
+        normalize_dist_name,
+        parse_requirements_specs,
+        run_preflight_check,
+    )
+
+    req_specs = parse_requirements_specs(PROJECT_ROOT / "requirements.txt")
+    req_names = set(req_specs.keys())
+    manifest_names = {normalize_dist_name(k) for k in MODULE_IMPORT_MAP}
+
+    uncovered = sorted(req_names - manifest_names - {"uv"})
+    assert not uncovered, f"requirements.txt 存在未登记在 MODULE_IMPORT_MAP 的包: {uncovered}"
+
+    for core_pkg in (
+        "fastapi",
+        "uvicorn",
+        "pydantic",
+        "starlette",
+        "python-multipart",
+        "websockets",
+        "anyio",
+        "biopython",
+        "numpy",
+        "matplotlib",
+        "requests",
+    ):
+        assert core_pkg in CORE_STARTUP_MAP, f"CORE_STARTUP_MAP 遗漏核心启动依赖: {core_pkg}"
+
+    assert not (set(CORE_STARTUP_MAP) & set(FEATURE_MODULE_MAP))
+    optional_names = {normalize_dist_name(k) for k in OPTIONAL_MODULE_IMPORT_MAP}
+    assert not (manifest_names & optional_names), "可选重型包不得混入核心启动拦截清单"
+
+    preflight = run_preflight_check(PROJECT_ROOT / "requirements.txt")
+    expected_keys = {
+        "ok",
+        "python_executable",
+        "python_version",
+        "missing_core",
+        "missing_feature",
+        "install_command",
+        "repair_command",
+    }
+    assert expected_keys <= set(preflight.keys())

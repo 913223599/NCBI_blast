@@ -18,9 +18,21 @@ import signal
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+try:
+    from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+    from fastapi.middleware.cors import CORSMiddleware
+    from fastapi.responses import JSONResponse
+except ModuleNotFoundError as exc:
+    _missing_mod = getattr(exc, "name", None) or str(exc)
+    sys.stderr.write(
+        f"[错误] 后端服务启动失败，缺少核心 Python 依赖模块: {_missing_mod}\n"
+        f"当前 Python 解释器: {sys.executable}\n"
+        f"请执行以下一键修复命令:\n"
+        f"  \"{sys.executable}\" -m pip install -r requirements.txt\n"
+        f"或运行环境自愈脚本:\n"
+        f"  \"{sys.executable}\" src/utils/verify_and_install_deps.py\n"
+    )
+    sys.exit(2)
 
 _platform_patched = False
 _asyncio_filters_installed = False
@@ -213,6 +225,16 @@ async def _start_core_engines_and_queues(app: FastAPI, bg_tasks: set[asyncio.Tas
         except Exception as exc:
             logger.error(f"{task_label} 队列引擎启动失败: {exc}")
 
+    try:
+        from .routes.biobank_connectors import notify_biobank_sync_updated
+        from .services.biobank.sync_scheduler import get_biobank_sync_scheduler
+
+        biobank_scheduler = get_biobank_sync_scheduler()
+        biobank_scheduler.register_on_synced(notify_biobank_sync_updated)
+        biobank_scheduler.start()
+    except Exception as exc:
+        logger.error(f"Biobank 定期同步调度器启动失败: {exc}")
+
 
 def _init_lan_and_wsl(app: FastAPI) -> None:
     try:
@@ -285,6 +307,12 @@ def _init_headless_browser_on_startup(bg_tasks: set[asyncio.Task]) -> None:
 
 
 async def _shutdown_runtime_services(bg_tasks: set[asyncio.Task]) -> None:
+    try:
+        from .services.biobank.sync_scheduler import get_biobank_sync_scheduler
+        await get_biobank_sync_scheduler().stop()
+    except Exception as exc:
+        logger.debug("停止 Biobank 定期同步调度器失败: %s", exc)
+
     try:
         from .utils.persistent_queue import persistent_queue
         await persistent_queue.stop_workers()
@@ -533,13 +561,14 @@ async def api_health():
     return {"status": "ok", "service": "ncbi-bio-station"}
 
 # 动态载入分散在各路由模块的接口
-from .routes import blast, strains, dictionary, phylo, figure_studio, settings, core, common, taxonomy, biobank_matching, biobank_connectors  # noqa: E402
+from .routes import blast, strains, dictionary, phylo, figure_studio, settings, core, common, taxonomy, biobank_matching, biobank_connectors, biobank_preservation  # noqa: E402
 
 app.include_router(common.router)
 app.include_router(blast.router)
 app.include_router(strains.router)
 app.include_router(biobank_matching.router)
 app.include_router(biobank_connectors.router)
+app.include_router(biobank_preservation.router)
 app.include_router(dictionary.router)
 app.include_router(phylo.router)
 app.include_router(figure_studio.router)

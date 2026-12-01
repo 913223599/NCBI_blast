@@ -114,9 +114,9 @@
             <span v-if="group.count > 1" class="aliquot-badge">{{ t('strain.sidebar.aliquot_badge', { count: group.count }) }}</span>
           </div>
           <div class="sample-meta">
-            <span class="meta-badge accession">{{ group.main.accession || 'N/A' }}</span>
-            <span class="type-badge" :class="group.main.sequenceType ? group.main.sequenceType.toLowerCase() : ''">
-              {{ group.main.sequenceType || '-' }}
+            <span class="meta-badge accession">{{ group.main.sampleCode || group.main.accession || 'N/A' }}</span>
+            <span class="type-badge" :class="getSampleTypeClass(group.main.sampleType)">
+              {{ getSampleTypeLabel(group.main.sampleType) }}
             </span>
           </div>
           <div 
@@ -216,6 +216,42 @@ async function deleteFreezer(id: string) {
     strain.removeFreezer(id)
     appStore.showNotification(t('strain.sidebar.deleted_toast'), 'success')
   }
+}
+
+const SAMPLE_TYPE_LABELS: Record<string, string> = {
+  Bacteria: '细菌',
+  Phage: '噬菌体',
+  Virus: '病毒',
+  Fungi: '真菌',
+  Archaea: '古菌',
+  Plasmid: '质粒',
+  GenomicDNA: '基因组DNA',
+  RNA: 'RNA',
+  Oligo: '寡核苷酸',
+  Library: '文库',
+  Protein: '蛋白',
+  Enzyme: '酶',
+  Antibody: '抗体',
+  Peptide: '多肽',
+  Antigen: '抗原',
+  CompetentCell: '感受态',
+  CellLine: '细胞系',
+  Sample: '样本',
+  Other: '其他',
+}
+
+function getSampleTypeLabel(sampleType?: string): string {
+  if (!sampleType) return '-'
+  return SAMPLE_TYPE_LABELS[sampleType] || sampleType
+}
+
+function getSampleTypeClass(sampleType?: string): string {
+  if (!sampleType) return 'other'
+  const lower = sampleType.toLowerCase()
+  if (lower === 'bacteria' || lower === 'phage' || lower === 'virus' || lower === 'fungi' || lower === 'plasmid' || lower === 'sample') {
+    return lower
+  }
+  return 'other'
 }
 
 function handleSampleClick(record: StrainRecord) {
@@ -625,19 +661,35 @@ function getLocationPath(record: StrainRecord): string {
   font-weight: 700;
 }
 
-.type-badge.dna {
-  background: #dbeafe;
-  color: #1e40af;
+.type-badge.bacteria {
+  background: #dcfce7;
+  color: #166534;
 }
 
-.type-badge.rna {
-  background: #fce7f3;
-  color: #be185d;
+.type-badge.phage {
+  background: #ede9fe;
+  color: #5b21b6;
 }
 
-.type-badge.protein {
+.type-badge.virus {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.type-badge.fungi {
   background: #fef3c7;
   color: #92400e;
+}
+
+.type-badge.plasmid {
+  background: #e0f2fe;
+  color: #075985;
+}
+
+.type-badge.sample,
+.type-badge.other {
+  background: #f1f5f9;
+  color: #475569;
 }
 
 .sample-location {

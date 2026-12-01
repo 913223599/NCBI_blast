@@ -8,6 +8,8 @@ from typing import Iterator, Dict, Any
 
 from Bio.Blast import NCBIXML
 
+from src.core.blast_utils import extract_latin_genus
+
 
 class BlastXmlParser:
     """
@@ -219,9 +221,9 @@ class BlastXmlParser:
 
         # 8. 补全属名 (基于最终确定的物种名)
         if metadata['species']:
-            genus_m = re.search(r'^([A-Z][a-z]+)', metadata['species'])
-            if genus_m:
-                metadata['genus'] = genus_m.group(1)
+            genus = extract_latin_genus(metadata['species'])
+            if genus:
+                metadata['genus'] = genus
 
         return metadata
 

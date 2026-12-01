@@ -11,7 +11,7 @@
     "ui.sidebar.search_templates": "搜索我的流程模板...",
     "ui.tab.nodes": "工具节点",
     "ui.tab.templates": "流程模板",
-    "ui.template.fast_bio_chain_desc": "从 FASTA 输入到差异矩阵导出、距离法建树并打印报表的专业全流程。",
+    "ui.template.fast_bio_chain_desc": "从 FASTA 输入到差异矩阵计算、距离法建树并导出报表的标准流程。",
     "ui.template.fast_bio_chain_name": "标准进化分析链 (Standard Bio-Evolution Chain)",
     "ui.template.new_workflow": "新工作流",
     "ui.template.no_templates": "暂无保存的模板，请配置后点击“保存到库”",

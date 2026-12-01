@@ -20,6 +20,7 @@ from ..services.biobank.connectors.plugin_manager import ConnectorPluginManager
 from ..services.biobank.connectors.tencent_docs_browser import TencentDocsBrowserConnector
 from ..services.biobank.connectors.url_parser import parse_online_doc_url
 from ..services.biobank.sync_pipeline import BiobankSyncPipeline
+from ..services.biobank.sync_scheduler import BiobankSyncScheduler, get_biobank_sync_scheduler
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/biobank", tags=["Biobank Connectors & Plugins"])
@@ -40,6 +41,26 @@ def _get_sync_pipeline() -> BiobankSyncPipeline:
     if _sync_pipeline_singleton is None:
         _sync_pipeline_singleton = BiobankSyncPipeline(plugin_manager=_get_plugin_manager())
     return _sync_pipeline_singleton
+
+
+async def notify_biobank_sync_updated(payload: Dict[str, Any]) -> None:
+    """同步写入成功后刷新菌株列表缓存并广播各相关工作台刷新。"""
+    from .strains import invalidate_cache
+
+    invalidate_cache()
+    exclude_id = payload.get("exclude_client_id")
+    target_type = str(payload.get("target_type") or "")
+    if target_type == "strain_records" or not target_type:
+        await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=exclude_id)
+    if target_type != "strain_records":
+        await broadcaster.broadcast("data_updated", {"module": "biobank_matching"}, exclude_id=exclude_id)
+    await broadcaster.broadcast("data_updated", {"module": "biobank_connectors"}, exclude_id=exclude_id)
+
+
+def _get_scheduler() -> BiobankSyncScheduler:
+    scheduler = get_biobank_sync_scheduler()
+    scheduler.register_on_synced(notify_biobank_sync_updated)
+    return scheduler
 
 
 def _raise_mapped_http(exc: Exception) -> None:
@@ -116,6 +137,7 @@ class SyncPreviewRequest(BaseModel):
     panel_id: Optional[str] = None
     raw_text: Optional[str] = None
     limit: int = 200
+    force_refresh: bool = False
 
 
 class SyncCommitRequest(BaseModel):
@@ -127,6 +149,19 @@ class SyncCommitRequest(BaseModel):
     conflict_strategy: str = "overwrite_remote"
     panel_id: Optional[str] = None
     raw_text: Optional[str] = None
+    force_refresh: bool = False
+
+
+class ConnectorAutoSyncRequest(BaseModel):
+    auto_sync_enabled: bool
+    sync_interval_minutes: int = Field(30, ge=5, le=1440)
+    auto_sync_sheet_id: Optional[str] = None
+
+
+class ConnectorCheckNowRequest(BaseModel):
+    sheet_id: Optional[str] = None
+    force_refresh: bool = True
+    force_sync: bool = False
 
 
 # ─── 插件市场与生命周期端点 ───────────────────────────────────
@@ -304,11 +339,63 @@ async def exchange_connector_oauth(connector_id: str, req: OAuthExchangeRequest)
 
 
 @router.post("/connectors/{connector_id}/sheets")
-async def list_connector_sheets(connector_id: str) -> Dict[str, Any]:
+async def list_connector_sheets(
+    connector_id: str,
+    force_refresh: bool = Query(False),
+) -> Dict[str, Any]:
     pipeline = _get_sync_pipeline()
     try:
-        sheets = await run_in_threadpool(pipeline.list_connector_sheets, connector_id)
+        sheets = await run_in_threadpool(
+            pipeline.list_connector_sheets,
+            connector_id,
+            force_refresh=force_refresh,
+        )
         return {"sheets": sheets}
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/connectors/{connector_id}/auto-sync")
+async def configure_connector_auto_sync(
+    connector_id: str,
+    req: ConnectorAutoSyncRequest,
+) -> Dict[str, Any]:
+    pipeline = _get_sync_pipeline()
+    try:
+        connector = await run_in_threadpool(
+            pipeline.update_auto_sync_config,
+            connector_id,
+            auto_sync_enabled=req.auto_sync_enabled,
+            sync_interval_minutes=req.sync_interval_minutes,
+            auto_sync_sheet_id=req.auto_sync_sheet_id,
+        )
+        await broadcaster.broadcast("data_updated", {"module": "biobank_connectors"})
+        return {"connector": connector}
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/connectors/{connector_id}/check-now")
+async def check_connector_now(
+    connector_id: str,
+    req: Optional[ConnectorCheckNowRequest] = None,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    scheduler = _get_scheduler()
+    try:
+        payload = req or ConnectorCheckNowRequest(sheet_id=None, force_refresh=True, force_sync=False)
+        res = await scheduler.check_connector_now(
+            connector_id,
+            force_refresh=payload.force_refresh,
+            force_sync=payload.force_sync,
+            sheet_id=payload.sheet_id,
+            exclude_client_id=x_client_id,
+        )
+        if not res.get("changed"):
+            await broadcaster.broadcast("data_updated", {"module": "biobank_connectors"}, exclude_id=x_client_id)
+        return res
     except Exception as exc:
         _raise_mapped_http(exc)
     return {}
@@ -424,6 +511,7 @@ async def preview_sync(req: SyncPreviewRequest) -> Dict[str, Any]:
             panel_id=req.panel_id,
             raw_text=req.raw_text,
             limit=req.limit,
+            force_refresh=req.force_refresh,
         )
     except Exception as exc:
         _raise_mapped_http(exc)
@@ -447,18 +535,37 @@ async def commit_sync(
             conflict_strategy=req.conflict_strategy,
             panel_id=req.panel_id,
             raw_text=req.raw_text,
+            force_refresh=req.force_refresh,
         )
-        from .strains import invalidate_cache
-
-        invalidate_cache()
-        await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
-        await broadcaster.broadcast(
-            "data_updated", {"module": "biobank_matching"}, exclude_id=x_client_id
+        await notify_biobank_sync_updated(
+            {"target_type": run.get("target_type"), "exclude_client_id": x_client_id}
         )
         return {"run": run}
     except Exception as exc:
         _raise_mapped_http(exc)
     return {}
+
+
+@router.get("/sync/scheduler/status")
+async def get_sync_scheduler_status() -> Dict[str, Any]:
+    scheduler = _get_scheduler()
+    return await run_in_threadpool(scheduler.get_status)
+
+
+@router.post("/sync/scheduler/pause")
+async def pause_sync_scheduler() -> Dict[str, Any]:
+    scheduler = _get_scheduler()
+    status = await run_in_threadpool(scheduler.pause)
+    await broadcaster.broadcast("data_updated", {"module": "biobank_connectors"})
+    return status
+
+
+@router.post("/sync/scheduler/resume")
+async def resume_sync_scheduler() -> Dict[str, Any]:
+    scheduler = _get_scheduler()
+    status = await run_in_threadpool(scheduler.resume)
+    await broadcaster.broadcast("data_updated", {"module": "biobank_connectors"})
+    return status
 
 
 @router.get("/sync/runs")

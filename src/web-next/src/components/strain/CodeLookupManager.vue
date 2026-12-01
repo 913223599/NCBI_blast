@@ -73,7 +73,7 @@
                     v-if="genus.latinName && !hasChinese(genus.name)"
                     class="node-action-btn translate"
                     @click.stop="handleTranslateEntry(genus.fullPath)"
-                    title="AI 智能翻译"
+                    title="AI 翻译"
                   >译</button>
                   <button type="button" class="node-action-btn edit" @click.stop="startEdit(genus)" title="手动修正名称">编辑</button>
                   <button type="button" 
@@ -343,7 +343,7 @@
 
         <div class="modal-footer">
           <button type="button" class="btn-glass" @click="isEditModalOpen = false">取消</button>
-          <button type="button" class="btn-premium" @click="saveManualEdit">确认修改并在全局应用</button>
+          <button type="button" class="btn-premium" @click="saveManualEdit">保存修改</button>
         </div>
       </div>
     </div>
@@ -630,7 +630,7 @@ async function handleTaxonomyAudit() {
       if (res.success) {
         appStore.showNotification(`分类学校核完成，已标记 ${res.count} 条记录为已验证`, 'success')
       } else {
-        appStore.showNotification('核核失败，请确保本地分类学数据库已就绪', 'error')
+        appStore.showNotification('校核失败，请确保本地分类学数据库已就绪', 'error')
       }
     } catch {
       appStore.showNotification('校核过程发生错误', 'error')

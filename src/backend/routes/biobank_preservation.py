@@ -1,0 +1,189 @@
+# -*- coding: utf-8 -*-
+"""
+Biobank 新规则菌毒种批量保藏、属码算号规则、批次审计与远端同步 API 路由（薄路由层）。
+
+严禁导入 `api_server`，严格遵守单向分层依赖。
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field
+
+from ...core.broadcaster import broadcaster
+from ..services.biobank.preservation_service import PreservationService
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/biobank/preservation", tags=["Biobank Preservation"])
+
+_preservation_service_singleton: Optional[PreservationService] = None
+
+
+def _get_preservation_service() -> PreservationService:
+    global _preservation_service_singleton
+    if _preservation_service_singleton is None:
+        _preservation_service_singleton = PreservationService()
+    return _preservation_service_singleton
+
+
+def _raise_mapped_http(exc: Exception) -> None:
+    if isinstance(exc, KeyError):
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if isinstance(exc, PermissionError):
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if isinstance(exc, (ValueError, FileNotFoundError)):
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    logger.exception("Biobank 保藏路由异常: %s", exc)
+    raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+class GenusRuleUpsertRequest(BaseModel):
+    genus_code: str
+    genus_cn: str
+    genus_latin: str = ""
+    sheet_name: Optional[str] = None
+    notes: str = ""
+
+
+class GenusCodeSuggestRequest(BaseModel):
+    genus_cn: str = ""
+    genus_latin: str = ""
+    species_cn: str = ""
+    species_latin: str = ""
+
+
+class SyncGenusRulesRequest(BaseModel):
+    connector_id: Optional[str] = None
+
+
+class PreservationPlanRequest(BaseModel):
+    connector_id: Optional[str] = None
+    refresh_remote: bool = True
+    items: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class PreservationCommitRequest(BaseModel):
+    connector_id: Optional[str] = None
+    source_module: str = "manual"
+    sync_to_remote: bool = True
+    items: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+@router.get("/genus-rules")
+async def list_genus_rules() -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    rules = await run_in_threadpool(svc.list_genus_rules_with_stats)
+    return {"rules": rules}
+
+
+@router.post("/genus-rules")
+async def upsert_genus_rule(req: GenusRuleUpsertRequest) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        rule = await run_in_threadpool(svc.upsert_genus_rule, req.model_dump())
+        return {"rule": rule}
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/genus-rules/suggest")
+async def suggest_new_genus_code(req: GenusCodeSuggestRequest) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    return await run_in_threadpool(
+        svc.suggest_genus_rule,
+        req.genus_cn,
+        req.genus_latin,
+        species_cn=req.species_cn,
+        species_latin=req.species_latin,
+    )
+
+
+@router.post("/genus-rules/sync")
+async def sync_genus_rules(req: Optional[SyncGenusRulesRequest] = None) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        cid = req.connector_id if req is not None else None
+        return await run_in_threadpool(svc.sync_genus_rules_from_connector, cid)
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/plan")
+async def plan_preservation(req: PreservationPlanRequest) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        return await run_in_threadpool(
+            svc.plan_preservation,
+            req.items,
+            connector_id=req.connector_id,
+            refresh_remote=req.refresh_remote,
+        )
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/commit")
+async def commit_preservation(
+    req: PreservationCommitRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        result = await run_in_threadpool(svc.commit_preservation, req.model_dump())
+        from .strains import invalidate_cache
+
+        invalidate_cache()
+        await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
+        await broadcaster.broadcast("data_updated", {"module": "biobank_connectors"}, exclude_id=x_client_id)
+        return result
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.get("/batches")
+async def list_preservation_batches(limit: int = Query(30, ge=1, le=200)) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    batches = await run_in_threadpool(svc.list_batches, limit)
+    return {"batches": batches}
+
+
+@router.get("/batches/{batch_id}")
+async def get_preservation_batch(batch_id: str) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        return await run_in_threadpool(svc.get_batch, batch_id)
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/batches/{batch_id}/retry-remote")
+async def retry_preservation_batch_remote(
+    batch_id: str,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        res = await run_in_threadpool(svc.retry_remote_sync, batch_id)
+        await broadcaster.broadcast("data_updated", {"module": "biobank_connectors"}, exclude_id=x_client_id)
+        return res
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.get("/batches/{batch_id}/print-payload")
+async def get_preservation_print_payload(batch_id: str) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        return await run_in_threadpool(svc.get_batch_print_payload, batch_id)
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}

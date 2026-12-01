@@ -62,24 +62,49 @@ import StrainListAdvancedSearch from './StrainListAdvancedSearch.vue'
 import StrainListToolbar from './StrainListToolbar.vue'
 import StrainListTable from './StrainListTable.vue'
 
-const RENDER_LIMIT = 500
+const RENDER_LIMIT = 2000
 const strainStore = useStrainStore()
 const appStore = useAppStore()
 const confirmDialog = useConfirmDialog()
 
 const showAdvancedSearch = ref(false)
 
+const SAMPLE_TYPE_LABELS: Record<string, string> = {
+  Bacteria: '细菌',
+  Phage: '噬菌体',
+  Virus: '病毒',
+  Fungi: '真菌',
+  Archaea: '古菌',
+  Plasmid: '质粒',
+  GenomicDNA: '基因组DNA',
+  RNA: 'RNA',
+  Oligo: '寡核苷酸',
+  Library: '文库',
+  Protein: '蛋白',
+  Enzyme: '酶',
+  Antibody: '抗体',
+  Peptide: '多肽',
+  Antigen: '抗原',
+  CompetentCell: '感受态',
+  CellLine: '细胞系',
+  Sample: '样本',
+  Other: '其他',
+}
+
 const columnVisibility = reactive({
-  accession: true,
+  sampleCode: true,
   species: true,
   strain: true,
-  sequenceType: true,
-  source: false, // 默认隐藏一些不常用的
-  host: false,
+  sampleType: true,
   country: true,
+  source: true,
+  host: true,
   collectionDate: true,
+  location: true,
+  accession: false,
+  name: false,
+  sequenceType: false,
   addedAt: false,
-  location: true
 })
 
 const activeFilterCount = computed(() => {
@@ -87,6 +112,7 @@ const activeFilterCount = computed(() => {
   let count = 0
   if (f.keyword) count++
   if (f.species) count++
+  if (f.sampleType) count++
   if (f.sequenceType) count++
   if (f.country) count++
   if (f.dateFrom || f.dateTo) count++
@@ -97,11 +123,11 @@ const displayedRecords = computed(() => {
   return strainStore.filteredRecords.slice(0, RENDER_LIMIT)
 })
 
-// 按 accession 分组，将相同登录号的样本折叠显示
+// 按菌株编号优先、登录号兜底分组，将同编号的备份菌株折叠显示
 const groupedRecords = computed(() => {
   const groupMap = new Map<string, StrainRecord[]>()
   for (const record of displayedRecords.value) {
-    const key = record.accession || `no-accession-${record.id}`
+    const key = record.sampleCode || record.accession || `no-code-${record.id}`
     const bucket = groupMap.get(key)
     if (bucket) {
       bucket.push(record)
@@ -130,14 +156,15 @@ const filterStats = computed(() => {
   
   const typeMap: Record<string, number> = {}
   records.forEach(r => {
-    const type = r.sequenceType || 'Unknown'
+    const type = r.sampleType || 'Other'
     typeMap[type] = (typeMap[type] || 0) + 1
   })
   
   return {
     total,
-    types: Object.entries(typeMap).map(([name, count]) => ({
-      name,
+    types: Object.entries(typeMap).map(([rawType, count]) => ({
+      name: SAMPLE_TYPE_LABELS[rawType] || rawType,
+      type: rawType,
       count,
       percent: Math.round((count / total) * 100)
     })).sort((a, b) => b.count - a.count)

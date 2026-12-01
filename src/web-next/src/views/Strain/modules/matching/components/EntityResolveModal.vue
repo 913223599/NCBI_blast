@@ -143,9 +143,9 @@ function submitSelected(): void {
     <div v-if="open" class="resolve-dialog-shell">
       <div class="wb-dialog-header">
         <div>
-          <h3 class="dialog-title">实体自动匹配与逻辑建档</h3>
+          <h3 class="dialog-title">实体自动匹配与补录档案</h3>
           <p class="dialog-subtitle">
-            系统已按样本编码、Accession 与名称自动回填关联，请确认待建档实体。
+            已按样本编码、Accession 与名称自动匹配，请确认需要补录档案的实体。
           </p>
         </div>
         <button
@@ -166,12 +166,12 @@ function submitSelected(): void {
         </div>
 
         <div v-if="allRows.length === 0" class="wb-surface-muted empty-resolve">
-          所有噬菌体与宿主菌均已关联至菌毒种档案库，无待建档实体。
+          所有噬菌体与宿主菌均已关联至菌毒种档案库，无待补录实体。
         </div>
 
         <template v-else>
           <div v-if="unresolvedPhages.length > 0" class="entity-section">
-            <h4 class="section-title">待建档噬菌体 ({{ unresolvedPhages.length }})</h4>
+            <h4 class="section-title">待补录噬菌体 ({{ unresolvedPhages.length }})</h4>
             <ul class="entity-list">
               <li v-for="row in unresolvedPhages" :key="row.key" class="entity-item">
                 <label class="entity-check-label">
@@ -189,7 +189,7 @@ function submitSelected(): void {
           </div>
 
           <div v-if="unresolvedHosts.length > 0" class="entity-section">
-            <h4 class="section-title">待建档宿主菌 ({{ unresolvedHosts.length }})</h4>
+            <h4 class="section-title">待补录宿主菌 ({{ unresolvedHosts.length }})</h4>
             <ul class="entity-list">
               <li v-for="row in unresolvedHosts" :key="row.key" class="entity-item">
                 <label class="entity-check-label">
@@ -218,7 +218,7 @@ function submitSelected(): void {
           :disabled="resolving || selectedKeys.length === 0"
           @click="submitSelected"
         >
-          {{ resolving ? '建档中...' : `一键逻辑建档并绑定 (${selectedKeys.length})` }}
+          {{ resolving ? '补录中...' : `补录并关联 (${selectedKeys.length})` }}
         </button>
       </div>
     </div>

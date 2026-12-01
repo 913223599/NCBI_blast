@@ -306,7 +306,7 @@ export function useSangonOrderActions(ctx: SangonOrderActionsContext) {
     }
     if (needsWebLogin && ctx.browserEnv.value && !ctx.browserEnv.value.enabled) {
       openSangonAuthEditor(
-        '检测到当前无头浏览器已被禁用 (enabled=false)，请先在下方勾选启用无头浏览器并点击「应用浏览器配置并检查自修复」。'
+        '当前未启用自动下载浏览器，请先在下方勾选启用并保存检查。'
       )
       return
     }
@@ -424,7 +424,7 @@ export function useSangonOrderActions(ctx: SangonOrderActionsContext) {
         const modeName = data.mode || 'playwright_chromium'
         ctx.setInfo(acts.length ? `无头浏览器已自修复并就绪 (${modeName})：${acts.join('；')}` : `无头浏览器检查通过 (${modeName})`)
       } else if (!data.enabled) {
-        ctx.setInfo('已保存无头浏览器配置：当前状态为已禁用 (enabled=false)')
+        ctx.setInfo('已保存设置：自动下载浏览器已禁用')
       } else {
         const detail = (data.warnings || []).join('；') || data.issues?.[0]?.message || '仍未就绪，请检查网络或配置'
         ctx.setError(`无头浏览器自修复未完全就绪：${detail}`)

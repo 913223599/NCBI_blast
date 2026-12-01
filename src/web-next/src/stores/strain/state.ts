@@ -5,6 +5,7 @@ import type {
   SearchFilters,
   ImportTask,
   PendingBlastDraft,
+  PreservationDraftItem,
 } from './types'
 import type { CodeLookupEntry, SourceEntry, SerialCounter } from '../../types/codeSystem'
 
@@ -38,7 +39,7 @@ export function useStrainState() {
     minLength: null,
     maxLength: null,
     integrityOnly: false,
-    sortKey: 'accession',
+    sortKey: 'sampleCode',
     sortOrder: null
   })
 
@@ -53,6 +54,8 @@ export function useStrainState() {
   const selectedRecords = ref<Set<string>>(new Set())
   const activeRecord = ref<StrainRecord | null>(null)
   const pendingBlastDraft = ref<PendingBlastDraft | null>(null)
+  const preservationQueue = ref<PreservationDraftItem[]>([])
+  const preservationWorkbenchOpen = ref<boolean>(false)
   const locationMap = ref<Record<string, string>>({}) // ID -> Name 快速索引
   const serverTotalCount = ref<number>(0) // 后端返回的真实数据总量
 
@@ -79,6 +82,8 @@ export function useStrainState() {
     selectedRecords,
     activeRecord,
     pendingBlastDraft,
+    preservationQueue,
+    preservationWorkbenchOpen,
     locationMap,
     serverTotalCount,
     getIsUpdating: () => isPerformingLocalUpdate,

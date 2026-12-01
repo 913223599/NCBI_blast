@@ -1,21 +1,13 @@
-# 全栈质量门禁明细与高频避坑指南
+# 全栈质量门禁明细与避坑清单
 
-本文档补充说明 `project-standards` 技能所依赖的自动化门禁规则与本项目实测踩坑经验。
+## 1. `tests/test_repo_hygiene.py` 自动化守卫
+1. **零 Emoji**：扫描 `src/resources/locales`、`src/web-next/src`、`electron-shell`、`docs`、`README.md` 及主要脚本，含 `\u2713` 等装饰符。
+2. **隐私路径与必备文档**：禁出现个人用户名/绝对盘符路径；`LICENSE`、[docs/INDEX.md](../../../../docs/INDEX.md) 与 [docs/archive/label_display_mode_fix_report.md](../../../../docs/archive/label_display_mode_fix_report.md) 必须存在。
+3. **版本与词典对称**：`version.json` 须与 3 份 `package.json` 同步，4 处运行时文件禁硬编码旧版本；`zh_CN` / `en_US` 键全量对称。
+4. **防回流与语法**：禁已清理模块或 `tools/docs/`、`.exe`/`.dll`/`.so` 入库；校验 Vue `<button type>` 及 `Object.groupBy` / `Map.groupBy` 禁令。
+5. **AST 依赖对齐**：扫描 `src/**/*.py` 与受跟踪 `scripts/**/*.py` 第三方导入，须声明于 `requirements.txt` 或 `requirements-optional.txt`；`requirements.txt` 除 `uv` 外全部包须登记于 `src/utils/dependency_manifest.py`。
 
-## 1. `tests/test_repo_hygiene.py` 核心守护条目
-
-1. **零 Emoji 检查**：覆盖 `src/resources/locales`、`src/web-next/src`、`electron-shell`、`docs`（含子目录）及根目录 `README.md` 与主要脚本；注意连带排查 Markdown 与工具输出粘贴内容中的对号等 Unicode 装饰符号（如 `\u2713`）。
-2. **个人路径硬编码检查**：禁止出现个人用户名/绝对盘符路径字面量。
-3. **必备文档结构校验**：`LICENSE`、[docs/INDEX.md](../../../../docs/INDEX.md) 与 [docs/archive/label_display_mode_fix_report.md](../../../../docs/archive/label_display_mode_fix_report.md) 路径必须存在。
-4. **版本号与词典对称性**：`version.json` 必须与 3 份 `package.json` 同步；4 处运行时文件禁止硬编码旧版本号；`zh_CN` 与 `en_US` 翻译键全量对称。
-5. **僵尸目录与大二进制防回流**：禁止已清理模块回流或通过 Git 跟踪 `.exe`/`.dll`/`.so` 与 `tools/docs/` 等目录。
-6. **Vue / Node 20 语法守卫**：检查所有 Vue `<button>` 的 `type` 属性及 `Object.groupBy` / `Map.groupBy` 禁令。
-
-## 2. Pyright 双配置说明与 Windows 避坑
-
-- **配置分工**：
-  - [pyrightconfig.ci.json](../../../../pyrightconfig.ci.json)：CI 门禁焦点（`src/backend/routes`、`src/backend/services`）。
-  - [pyrightconfig.json](../../../../pyrightconfig.json)：全仓库 Standard 类型检查。其中 `executionEnvironments` 的 `extraPaths` 必须相对项目根使用 `"."`（切勿写 `".."`，否则会导致 `src.*` 全量导入解析警告）。
-- **Windows 子进程与文件锁避坑**：
-  - 读取外部导入或生成的 `.xlsx` 文件时，优先将 `Path.read_bytes()` 读入内存构造 `io.BytesIO` 传给 `openpyxl`，避免 Windows 报错 `WinError 32` 锁住临时文件。
-  - 在 `ruff check` 测试时，如 `tools/` 下包含未跟踪的本地 Conda 环境目录，应明确目标路径（如 `ruff check src tests`），避免误扫第三方虚拟环境引发 `.ruff.toml` 读取异常。
+## 2. Pyright 双配置与 Windows 避坑
+- **配置分工**：[pyrightconfig.ci.json](../../../../pyrightconfig.ci.json) 聚焦 `src/backend/{routes,services}`；[pyrightconfig.json](../../../../pyrightconfig.json) 覆盖全仓，`executionEnvironments[0].extraPaths` 须含 `"."`（如 `[".", "./vendor/ete4"]`），不可设为 `".."` 否则触发 `src.*` 导入误报。
+- **`.xlsx` 文件锁**：读取外部导出表格优先用 `Path.read_bytes()` 构造 `io.BytesIO` 传入 `openpyxl`，避免 Windows `WinError 32`。
+- **Ruff 扫描作用域**：`tools/` 含未跟踪 Conda 环境时须指定 `ruff check src tests`，防读取第三方环境配置文件出错。

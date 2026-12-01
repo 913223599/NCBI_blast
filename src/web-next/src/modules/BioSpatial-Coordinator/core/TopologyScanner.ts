@@ -13,17 +13,50 @@ export interface BoxCapacityInfo {
   emptyPositions: Array<{ row: number, col: number, label: string }>
 }
 
+const NON_GENUS_MODIFIERS = new Set([
+  'genus',
+  'candidatus',
+  'sp',
+  'spp',
+  'strain',
+  'str',
+  'subsp',
+  'var',
+  'cf',
+  'aff',
+  'uncultured',
+  'unidentified',
+  'unknown',
+  'environmental',
+  'bacterium',
+  'phage',
+  'virus',
+  'isolate',
+])
+
 /**
  * 拓扑扫描器
  */
 export class TopologyScanner {
   /**
-   * 从全名中提取属名
+   * 从全名中提取拉丁属名；过滤非属名修饰词并避免纯中文物种名被误当成拉丁属名
    */
   static getGenus(species: string): string {
     if (!species) return 'Unknown'
-    const parts = species.split(' ')
-    return parts[0] ? parts[0].trim() : 'Unknown'
+    const tokens = species
+      .trim()
+      .split(/[\s()（）,，;/]+/)
+      .map((part) => part.trim())
+      .filter(Boolean)
+
+    for (const raw of tokens) {
+      if (/^\[genus\]$/i.test(raw)) continue
+      const stripped = raw.replace(/^\[+|\]+$/g, '').replace(/\.+$/, '')
+      if (!stripped || !/^[A-Za-z][A-Za-z0-9-]*$/.test(stripped)) continue
+      if (NON_GENUS_MODIFIERS.has(stripped.toLowerCase())) continue
+      return stripped
+    }
+    return 'Unknown'
   }
 
   static scan(freezers: Freezer[], records: StrainRecord[] | undefined): Map<string, BoxCapacityInfo> {

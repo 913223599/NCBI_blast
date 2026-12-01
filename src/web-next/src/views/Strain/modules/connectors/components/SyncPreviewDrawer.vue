@@ -10,6 +10,7 @@ import { getBridge } from '../../../../../bridge'
 import type {
   BiobankConnectorRecord,
   SheetMetaItem,
+  SyncCleanedStats,
   SyncDiffItem,
   SyncPreviewResponse,
 } from '../../../../../bridge/domains/biobankConnectors'
@@ -31,12 +32,16 @@ interface NormalizedPreviewRow {
 interface BackendPreviewExtension {
   headers?: string[]
   normalized_preview?: Array<Record<string, unknown>>
+  cleaned_stats?: SyncCleanedStats
+  fingerprint?: string
   counts?: {
     insert?: number
     new?: number
     update?: number
     conflict?: number
     skip?: number
+    unchanged?: number
+    field_changed?: number
   }
 }
 
@@ -56,13 +61,18 @@ const LONG_ASSAY_MAPPING_FIELDS: MappingFieldDef[] = [
 ]
 
 const STRAIN_MAPPING_FIELDS: MappingFieldDef[] = [
-  { key: 'sample_code', label: '样本编号 (sample_code)' },
+  { key: 'sample_code', label: '菌株编号 (sample_code)' },
   { key: 'name', label: '样本名称 (name)' },
   { key: 'species', label: '物种名称 (species)' },
-  { key: 'strain', label: '菌株号 (strain)' },
+  { key: 'strain', label: '菌株(原编号) (strain)' },
+  { key: 'original_code', label: '原编号 (original_code)' },
   { key: 'sample_type', label: '样本类型 (sample_type)' },
-  { key: 'host', label: '宿主/来源 (host)' },
-  { key: 'accession', label: '登录号 (accession)' },
+  { key: 'country', label: '采集地区 (country)' },
+  { key: 'source', label: '分离来源 (source)' },
+  { key: 'host', label: '宿主样本 (host)' },
+  { key: 'collection_date', label: '入库时间 (collection_date)' },
+  { key: 'storage_location', label: '保存位置 (storage_location)' },
+  { key: 'accession', label: 'NCBI 登录号 (accession)' },
 ]
 
 const props = defineProps<{
@@ -95,6 +105,7 @@ const commitLoading = ref(false)
 const detectedHeaders = ref<string[]>([])
 const previewRows = ref<NormalizedPreviewRow[]>([])
 const diffCounts = reactive({ insert: 0, update: 0, conflict: 0, skip: 0 })
+const cleanedStats = ref<SyncCleanedStats | null>(null)
 const totalRows = ref(0)
 const hasPreviewed = ref(false)
 
@@ -114,6 +125,7 @@ function resetPreviewState(): void {
   hasPreviewed.value = false
   detectedHeaders.value = []
   previewRows.value = []
+  cleanedStats.value = null
   totalRows.value = 0
   diffCounts.insert = 0
   diffCounts.update = 0
@@ -165,7 +177,11 @@ async function loadSheets(): Promise<void> {
     }
     sheets.value = Array.isArray(res.sheets) ? res.sheets : []
     if (sheets.value.length > 0 && !sheetId.value) {
-      sheetId.value = sheets.value[0]!.sheet_id
+      const mergedSheet =
+        targetType.value === 'strain_records'
+          ? sheets.value.find((item) => item.sheet_id === '__all_strain_sheets__')
+          : undefined
+      sheetId.value = mergedSheet?.sheet_id ?? sheets.value[0]!.sheet_id
     }
   } finally {
     sheetsLoading.value = false
@@ -267,6 +283,7 @@ function applyPreviewResponse(res: SyncPreviewResponse & BackendPreviewExtension
       ? res.headers
       : []
   previewRows.value = normalizePreviewItems(res)
+  cleanedStats.value = res.cleaned_stats ?? null
   totalRows.value = Number(res.total_rows ?? previewRows.value.length)
   diffCounts.insert = Number(res.counts?.insert ?? res.counts?.new ?? 0)
   diffCounts.update = Number(res.counts?.update ?? 0)
@@ -378,7 +395,7 @@ function handleDialogClose(): void {
             向导同步：{{ connector.name }}
           </h3>
           <p class="wizard-subtitle">
-            支持差异预检、宽/窄表结构归一化与离线快照归档
+            支持差异预检、长表/宽表转换与本地备份
           </p>
         </div>
         <button type="button" class="wb-btn-outline" @click="emit('close')">关闭</button>
@@ -424,8 +441,8 @@ function handleDialogClose(): void {
                 class="wb-select"
                 data-testid="sync-target-select"
               >
-                <option value="matching_assays">配型谱 (matching_assays)</option>
-                <option value="strain_records">菌毒种台账 (strain_records)</option>
+                <option value="matching_assays">配型谱</option>
+                <option value="strain_records">菌毒种台账</option>
               </select>
             </div>
 
@@ -512,7 +529,7 @@ function handleDialogClose(): void {
 
         <!-- Step 2 -->
         <section v-if="hasPreviewed" class="wizard-section" data-testid="sync-preview-section">
-          <h4 class="section-heading">Step 2：字段识别与差异预览（共 {{ totalRows }} 条归一化记录）</h4>
+          <h4 class="section-heading">Step 2：字段识别与差异预览（共 {{ totalRows }} 条整理后记录）</h4>
 
           <div v-if="detectedHeaders.length > 0" class="headers-strip">
             <span class="strip-label">识别到的原始表头：</span>
@@ -541,7 +558,7 @@ function handleDialogClose(): void {
                 </select>
               </div>
               <div class="field-group">
-                <label for="map-metric-mode" class="field-label">矩阵数值语义</label>
+                <label for="map-metric-mode" class="field-label">矩阵数值类型</label>
                 <select id="map-metric-mode" v-model="wideMetricMode" class="wb-select">
                   <option value="auto">自动识别 (CL/+++/EOP)</option>
                   <option value="spot">点滴等级 (CL / +++ / ++ / + / -)</option>
@@ -588,6 +605,19 @@ function handleDialogClose(): void {
             </div>
           </div>
 
+          <div v-if="cleanedStats" class="cleaned-summary-bar wb-surface-muted" data-testid="sync-cleaned-summary">
+            <div class="cleaned-metrics">
+              <span>已跳过示例行：<strong>{{ cleanedStats.skipped_example_rows ?? 0 }}</strong></span>
+              <span>已跳过空白预留孔行：<strong>{{ cleanedStats.skipped_placeholder_rows ?? 0 }}</strong></span>
+              <span v-if="cleanedStats.warning_count" class="warn-text">
+                属码位置告警：<strong>{{ cleanedStats.warning_count }}</strong> 条
+              </span>
+            </div>
+            <ul v-if="cleanedStats.warnings && cleanedStats.warnings.length > 0" class="cleaned-warnings-list">
+              <li v-for="(warn, wIdx) in cleanedStats.warnings.slice(0, 5)" :key="wIdx">{{ warn }}</li>
+            </ul>
+          </div>
+
           <div v-if="previewRows.length === 0" class="empty-preview">
             未解析出可入库的数据行，请检查工作表内容、粘贴文本或列映射。
           </div>
@@ -606,12 +636,15 @@ function handleDialogClose(): void {
                 </tr>
                 <tr v-else>
                   <th>状态</th>
-                  <th>样本编号</th>
-                  <th>样本名称</th>
+                  <th>菌株编号</th>
                   <th>物种</th>
-                  <th>菌株号</th>
+                  <th>原编号</th>
                   <th>类型</th>
-                  <th>宿主/来源</th>
+                  <th>地区</th>
+                  <th>来源</th>
+                  <th>宿主</th>
+                  <th>入库时间</th>
+                  <th>保存位置</th>
                 </tr>
               </thead>
               <tbody>
@@ -631,11 +664,14 @@ function handleDialogClose(): void {
                   </template>
                   <template v-else>
                     <td>{{ formatCell(item.data.sample_code) }}</td>
-                    <td>{{ formatCell(item.data.name) }}</td>
-                    <td>{{ formatCell(item.data.species) }}</td>
-                    <td>{{ formatCell(item.data.strain) }}</td>
+                    <td>{{ formatCell(item.data.species || item.data.name) }}</td>
+                    <td>{{ formatCell(item.data.strain || item.data.original_code) }}</td>
                     <td>{{ formatCell(item.data.sample_type) }}</td>
-                    <td>{{ formatCell(item.data.host || item.data.source) }}</td>
+                    <td>{{ formatCell(item.data.country) }}</td>
+                    <td>{{ formatCell(item.data.source) }}</td>
+                    <td>{{ formatCell(item.data.host) }}</td>
+                    <td>{{ formatCell(item.data.collection_date) }}</td>
+                    <td>{{ formatCell(item.data.storage_location || item.data.position) }}</td>
                   </template>
                 </tr>
               </tbody>
@@ -655,9 +691,9 @@ function handleDialogClose(): void {
                 class="wb-select"
                 data-testid="sync-strategy-select"
               >
-                <option value="overwrite_remote">覆盖更新已有记录 (overwrite_remote)</option>
-                <option value="keep_local">保留本地记录并跳过冲突 (keep_local)</option>
-                <option value="append_only">仅追加新记录 (append_only)</option>
+                <option value="overwrite_remote">覆盖更新已有记录</option>
+                <option value="keep_local">保留本地记录并跳过冲突</option>
+                <option value="append_only">仅追加新记录</option>
               </select>
             </div>
             <button
@@ -667,7 +703,7 @@ function handleDialogClose(): void {
               data-testid="sync-commit-btn"
               @click="commitSync"
             >
-              {{ commitLoading ? '正在写入本地库...' : '确认写入本地库并保存快照' }}
+              {{ commitLoading ? '正在写入本地库...' : '确认写入并保存本地备份' }}
             </button>
           </div>
         </section>
@@ -850,6 +886,28 @@ function handleDialogClose(): void {
 
 .warn-text {
   color: #b91c1c;
+}
+
+.cleaned-summary-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  font-size: 0.78rem;
+  color: #475569;
+}
+
+.cleaned-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+
+.cleaned-warnings-list {
+  margin: 0;
+  padding-left: 18px;
+  color: #b91c1c;
+  font-size: 0.75rem;
 }
 
 .empty-preview {

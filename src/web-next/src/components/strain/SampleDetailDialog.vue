@@ -114,7 +114,7 @@
           </div>
           <div class="position-details">
             <div class="position-path">{{ positionPath }}</div>
-            <div class="position-label">位置：{{ record.position || '未分配物理库位' }}</div>
+            <div class="position-label">位置：{{ record.position || '暂未分配盒位' }}</div>
           </div>
         </div>
 
@@ -123,11 +123,19 @@
             <h4 class="section-label">基本信息</h4>
             <div class="info-grid">
               <div class="info-item">
+                <span class="label">菌株编号</span>
+                <span class="value mono" data-testid="detail-sample-code">{{ record.sampleCode || '-' }}</span>
+              </div>
+              <div class="info-item">
+                <span class="label">原始编号</span>
+                <span class="value mono" data-testid="detail-original-strain">{{ record.strain || String(record.metadata?.originalCode || '-') }}</span>
+              </div>
+              <div class="info-item">
                 <span class="label">样本名称</span>
                 <span class="value">{{ record.name }}</span>
               </div>
               <div class="info-item">
-                <span class="label">Accession 号</span>
+                <span class="label">NCBI 登录号</span>
                 <span class="value mono">{{ record.accession || '-' }}</span>
               </div>
               <div class="info-item">
@@ -153,7 +161,7 @@
           </div>
 
           <div v-if="hasMetadata" class="info-section metadata-section">
-            <h4 class="section-label">详细业务元数据</h4>
+            <h4 class="section-label">扩展属性</h4>
             <div class="info-grid">
               <div
                 v-for="key in expectedMetadataKeys"
@@ -176,22 +184,22 @@
           </div>
 
           <div class="info-section">
-            <h4 class="section-label">来源信息</h4>
+            <h4 class="section-label">采集与来源信息</h4>
             <div class="info-grid">
+              <div class="info-item">
+                <span class="label">采集地区</span>
+                <span class="value">{{ record.country || '-' }}</span>
+              </div>
               <div class="info-item">
                 <span class="label">宿主</span>
                 <span class="value">{{ record.host || String(record.metadata?.hostStrain || '-') }}</span>
               </div>
               <div class="info-item">
-                <span class="label">来源国家</span>
-                <span class="value">{{ record.country || '-' }}</span>
-              </div>
-              <div class="info-item">
-                <span class="label">采集日期</span>
-                <span class="value">{{ formatDate(record.collectionDate) }}</span>
+                <span class="label">入库时间</span>
+                <span class="value">{{ formatDate(record.collectionDate || String(record.metadata?.storageDate || '')) }}</span>
               </div>
               <div class="info-item full-width">
-                <span class="label">来源描述</span>
+                <span class="label">分离来源</span>
                 <span class="value">{{ record.source || '-' }}</span>
               </div>
             </div>
@@ -501,7 +509,7 @@
           <div class="asset-list">
             <div v-if="linksLoading" class="gene-empty">正在加载关联生信分析记录...</div>
             <div v-else-if="analysisLinks.length === 0" class="gene-empty">
-              暂无关联生信分析任务，可通过顶部「发起分析」一键流转。
+              暂无关联生信分析任务，可通过顶部「发起分析」创建。
             </div>
             <div v-for="link in analysisLinks" :key="link.id" class="asset-item" data-testid="link-row">
               <div class="asset-item-main">
@@ -539,14 +547,20 @@
         <div v-else class="edit-mode">
           <div class="form-section">
             <h4 class="section-label">基本信息</h4>
-            <div class="form-group">
-              <label>样本名称 <span class="required">*</span></label>
-              <input v-model="editForm.name" class="wb-input full-w" placeholder="例如：E. coli K-12" />
+            <div class="form-row">
+              <div class="form-group">
+                <label>样本名称 <span class="required">*</span></label>
+                <input v-model="editForm.name" class="wb-input full-w" placeholder="例如：E. coli K-12" />
+              </div>
+              <div class="form-group">
+                <label>原始编号</label>
+                <input v-model="editForm.strain" data-testid="detail-edit-strain-input" class="wb-input full-w" placeholder="例如：ATCC 25922 / 原保菌管号" />
+              </div>
             </div>
 
             <div class="form-row">
               <div class="form-group">
-                <label>Accession 号</label>
+                <label>NCBI 登录号</label>
                 <input v-model="editForm.accession" class="wb-input full-w" placeholder="例如：NC_000913" />
               </div>
               <div class="form-group">
@@ -595,7 +609,7 @@
 
           <div class="form-section">
             <div class="section-header-flex">
-              <h4 class="section-label">详细业务元数据</h4>
+              <h4 class="section-label">扩展属性</h4>
               <span class="type-tag">{{ getSampleTypeLabel(editForm.sampleType) }} 特有字段</span>
             </div>
             <div class="wb-surface-muted metadata-container">
@@ -613,25 +627,25 @@
           </div>
 
           <div class="form-section">
-            <h4 class="section-label">来源信息</h4>
+            <h4 class="section-label">采集与来源信息</h4>
             <div class="form-row">
               <div v-if="editForm.sampleType !== 'Phage'" class="form-group">
                 <label>宿主</label>
-                <input v-model="editForm.host" data-testid="detail-common-host-input" class="wb-input full-w" placeholder="例如：Human" />
+                <input v-model="editForm.host" data-testid="detail-common-host-input" class="wb-input full-w" placeholder="例如：凡纳滨对虾 / Human" />
               </div>
               <div class="form-group">
-                <label>来源国家</label>
-                <input v-model="editForm.country" class="wb-input full-w" placeholder="例如：China" />
+                <label>采集地区</label>
+                <input v-model="editForm.country" class="wb-input full-w" placeholder="例如：山东青岛" />
               </div>
             </div>
             <div class="form-row">
               <div class="form-group">
-                <label>采集日期</label>
+                <label>入库时间</label>
                 <input v-model="editForm.collectionDate" class="wb-input full-w" type="date" />
               </div>
               <div class="form-group">
-                <label>来源描述</label>
-                <input v-model="editForm.source" class="wb-input full-w" placeholder="例如：临床分离株" />
+                <label>分离来源</label>
+                <input v-model="editForm.source" class="wb-input full-w" placeholder="例如：对虾肝胰腺 / 临床分离株" />
               </div>
             </div>
             <div class="form-group">

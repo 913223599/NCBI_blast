@@ -23,7 +23,7 @@ const emit = defineEmits<{
       <div class="chart-status-banner" v-if="isGroupView">
         <span class="banner-tag">合并模式已生效</span>
         <span class="banner-desc">
-          已将随机采样点位合并汇总为 {{ activeSampleCount }} 个样本/组，各组内序列 Reads 已重新按 rrnDB GCN 拷贝数精准归一化
+          已将随机采样点位合并汇总为 {{ activeSampleCount }} 个样本/组，各组内序列 Reads 已按 rrnDB GCN 拷贝数重新校正
         </span>
       </div>
 

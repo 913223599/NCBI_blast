@@ -73,7 +73,7 @@ onMounted(() => {
   <div class="panel">
     <header class="panel-header">
       <h2>AI 翻译配置</h2>
-      <p class="desc">配置 DashScope (通义千问) 接口以实现物种及基因功能的智能翻译与校验。</p>
+      <p class="desc">配置通义千问 (DashScope) API，用于物种与基因名称自动翻译。</p>
     </header>
 
     <div class="p-card">

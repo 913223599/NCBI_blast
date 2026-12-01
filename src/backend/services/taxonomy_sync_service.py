@@ -55,19 +55,36 @@ class TaxonomySyncService:
             self.tax_provider.start_build_process()
             return {"success": False, "reason": "后台正在首次编译离线分类数据库，请稍后重试。"}
 
-        logger.info(f"[TaxonomySync] Auto-resolving input: {full_name}")
+        raw_input = (full_name or "").strip()
+        logger.info(f"[TaxonomySync] Auto-resolving input: {raw_input}")
 
-        paren_match = re.search(r'\(([^)]+)\)', full_name)
+        paren_match = re.search(r'[(\uff08]([^)\uff09]+)[)\uff09]', raw_input)
         if paren_match:
             candidate = paren_match.group(1).strip()
             if re.search(r'[A-Za-z]', candidate):
-                full_name = candidate
+                raw_input = candidate
 
-        full_name = re.sub(r'[^\x00-\x7f]', ' ', full_name).strip()
+        latin_candidate = re.sub(r'[^\x00-\x7f]', ' ', raw_input).strip()
+        match = re.search(r'([A-Za-z]{2,})\s+([A-Za-z\.\-_0-9]+)', latin_candidate)
 
-        match = re.search(r'([A-Za-z]+)\s+([A-Za-z\.\-_0-9]+)', full_name)
+        if not match and re.search(r'[\u4e00-\u9fff]', raw_input):
+            cn_query = re.sub(r'[(\uff08][^)\uff09]*[)\uff09]', '', raw_input).strip()
+            resolved = self.trans_manager.resolve_genus_names(species_cn=cn_query)
+            resolved_latin = (resolved.get("species_latin") or "").strip()
+            if not resolved_latin:
+                rev_hits = self.trans_manager.reverse_lookup(cn_query, limit=5)
+                if rev_hits:
+                    resolved_latin = (rev_hits[0].get("english") or "").strip()
+            if resolved_latin:
+                match = re.search(r'([A-Za-z]{2,})\s+([A-Za-z\.\-_0-9]+)', resolved_latin)
+                if not match and resolved.get("genus_latin"):
+                    match = re.search(
+                        r'([A-Za-z]{2,})\s+([A-Za-z\.\-_0-9]+)',
+                        f"{resolved['genus_latin']} sp",
+                    )
+
         if not match:
-            return {"success": False, "reason": f"未能解析出标准的双名法物种名称: {full_name}"}
+            return {"success": False, "reason": f"未能解析出标准的双名法物种名称: {raw_input}"}
 
         genus_part = match.group(1).capitalize()
         species_suffix = match.group(2).replace('(', '').replace(')', '').replace(',', '').rstrip('.')

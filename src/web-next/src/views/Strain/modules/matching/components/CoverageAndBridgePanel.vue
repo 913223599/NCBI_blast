@@ -100,7 +100,7 @@ function recalculateCoverage(): void {
     <div v-if="!hasAssayData" class="wb-card empty-bridge-card">
       <h4 class="section-heading">暂无可用于统计的配型测定数据</h4>
       <p class="empty-desc">
-        请在二维矩阵录入点滴/EOP/OD600 数据，或前往在线文档与数据插件导入实测表格后，再进行覆盖度与干湿基因组联动分析。
+        请在二维矩阵录入点滴/EOP/OD600 数据，或前往在线文档与数据插件导入测定表后，再进行覆盖度与测序数据关联分析。
       </p>
       <div>
         <button type="button" class="wb-btn-outline" @click="emit('go-connectors')">
@@ -115,7 +115,7 @@ function recalculateCoverage(): void {
         <div class="section-header-row">
           <div>
             <h4 class="section-heading">宿主覆盖度与鸡尾酒推荐方案</h4>
-            <p class="section-sub">基于真实阳性判定阈值计算宿主覆盖率并运行确定性贪心集合覆盖。</p>
+            <p class="section-sub">按阳性阈值计算宿主覆盖率，推荐最少噬菌体组合。</p>
           </div>
           <div class="threshold-bar">
             <label class="threshold-field">
@@ -134,7 +134,7 @@ function recalculateCoverage(): void {
 
         <div class="wb-kpi-grid">
           <div class="wb-kpi-card">
-            <div class="kpi-label">真实宿主总数</div>
+            <div class="kpi-label">宿主总数</div>
             <div class="kpi-value">{{ coverageReport?.total_hosts ?? 0 }}</div>
           </div>
           <div class="wb-kpi-card primary">
@@ -176,7 +176,7 @@ function recalculateCoverage(): void {
 
         <!-- 贪心集合覆盖步骤表 -->
         <div class="sub-block">
-          <h5 class="sub-title">贪心集合覆盖推荐噬菌体组合</h5>
+          <h5 class="sub-title">推荐噬菌体组合</h5>
           <div v-if="recommendedSteps.length === 0" class="wb-surface-muted empty-inline">
             暂无可覆盖目标宿主的候选噬菌体组合。
           </div>
@@ -209,12 +209,12 @@ function recalculateCoverage(): void {
       <section class="wb-card">
         <div class="section-header-row">
           <div>
-            <h4 class="section-heading">干湿基因组测序就绪矩阵与跨模块流转</h4>
+            <h4 class="section-heading">测序状态与下游分析</h4>
             <p class="section-sub">
               已测序噬菌体 {{ genomicBridge?.summary?.sequenced_phages ?? 0 }}/{{ genomicBridge?.summary?.total_phages ?? 0 }}
               |
               已测序宿主 {{ genomicBridge?.summary?.sequenced_hosts ?? 0 }}/{{ genomicBridge?.summary?.total_hosts ?? 0 }} |
-              双端测序就绪配对 {{ genomicBridge?.summary?.both_sequenced_pairs ?? 0 }} 对
+              双端已测序配对 {{ genomicBridge?.summary?.both_sequenced_pairs ?? 0 }} 对
             </p>
           </div>
           <div class="export-actions">
@@ -240,7 +240,7 @@ function recalculateCoverage(): void {
           <!-- 噬菌体测序清单 -->
           <div class="bridge-col">
             <div class="bridge-col-header">
-              <h5 class="sub-title">噬菌体基因组就绪清单 ({{ phages.length }})</h5>
+              <h5 class="sub-title">噬菌体测序清单 ({{ phages.length }})</h5>
               <div data-testid="bridge-phage-send-menu">
                 <SendToMenu :artifact="selectedPhageArtifact || fallbackArtifact" :targets="SAMPLE_WORKFLOW_TARGETS"
                   :disabled="!selectedPhageArtifact" compact label="发送选中噬菌体" />
@@ -287,7 +287,7 @@ function recalculateCoverage(): void {
           <!-- 宿主测序清单 -->
           <div class="bridge-col">
             <div class="bridge-col-header">
-              <h5 class="sub-title">宿主菌基因组就绪清单 ({{ hosts.length }})</h5>
+              <h5 class="sub-title">宿主菌测序清单 ({{ hosts.length }})</h5>
               <div data-testid="bridge-host-send-menu">
                 <SendToMenu :artifact="selectedHostArtifact || fallbackArtifact" :targets="SAMPLE_WORKFLOW_TARGETS"
                   :disabled="!selectedHostArtifact" compact label="发送选中宿主" />

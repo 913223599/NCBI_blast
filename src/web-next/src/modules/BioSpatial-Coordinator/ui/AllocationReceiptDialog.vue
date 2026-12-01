@@ -94,8 +94,8 @@ const stats = computed(() => {
         <div class="header-main">
           <span class="header-line"></span>
           <div class="title-group">
-            <h3>样本智能入库建议</h3>
-            <span class="subtitle">已依据[种属分区]算法完成存储规划</span>
+            <h3>冻存盒位分配预览</h3>
+            <span class="subtitle">已按种属分区自动分配盒位</span>
           </div>
         </div>
         <button type="button" class="close-x" @click="close"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>

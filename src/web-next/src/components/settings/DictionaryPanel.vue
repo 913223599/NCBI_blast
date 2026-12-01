@@ -280,7 +280,7 @@ async function handleTaxonomyAudit() {
           }
         }
         isAuditing.value = false
-        appStore.showNotification(`NCBI 审计完成，更新了 ${count} 条记录`, 'success')
+        appStore.showNotification(`NCBI 校核完成，更新了 ${count} 条记录`, 'success')
         loadDictionary()
       }
       processResults()

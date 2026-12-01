@@ -216,7 +216,7 @@ function assignFileSlots(items: Array<{ name: string; path: string; size: number
       : (detectedTech === 'ILLUMINA'
         ? '二代短读长 (Illumina/MGI)'
         : (detectedTech === 'NANOPORE' ? '三代长读长 (Nanopore ONT)' : '三代 PacBio HiFi'));
-    autoDetectedSummary.value = `已智能识别为: ${techLabel} · 样本名: ${cleanName} · 类型: ${detectedSampleType}`;
+    autoDetectedSummary.value = `已自动识别：${techLabel} · 样本名: ${cleanName} · 类型: ${detectedSampleType}`;
     return;
   }
 
@@ -292,7 +292,7 @@ function assignFileSlots(items: Array<{ name: string; path: string; size: number
       : (detectedTech === 'ILLUMINA'
         ? '二代短读长双端 (Illumina / MGI NGS)'
         : (detectedTech === 'NANOPORE' ? '三代长读长 (Nanopore ONT)' : '三代 PacBio HiFi'));
-    autoDetectedSummary.value = `已智能识别为: ${techLabel} · 样本名: ${cleanName} · 类型: ${detectedSampleType}`;
+    autoDetectedSummary.value = `已自动识别：${techLabel} · 样本名: ${cleanName} · 类型: ${detectedSampleType}`;
   }
 }
 
@@ -599,7 +599,7 @@ async function onStartAssembly() {
           <label class="form-label">气泡冗余去重相似度阈值 (可选)</label>
           <input v-model.number="minContainmentIdentity" type="number" min="0.5" max="1.0" step="0.01"
             class="form-input" placeholder="默认留空: 自动适配 (ONT 0.85, 二代 0.92~0.98)" />
-          <span class="field-hint">留空时由引擎根据测序平台自适应物理噪声 (--min-containment-identity)</span>
+          <span class="field-hint">留空时使用默认过滤阈值 (--min-containment-identity)</span>
         </div>
 
         <!-- 长读长最小长度过滤 -->

@@ -192,7 +192,7 @@ class TencentDocsConnector(BaseDocConnector):
                     field_type="text",
                     required=True,
                     placeholder="从文档链接 /sheet/<FileID> 自动提取，例如 DExampleSheetId0001",
-                    help_text="在上方智能链接解析框粘贴腾讯文档链接即可自动提取，也可直接从 URL 路径复制。",
+                    help_text="在上方链接识别框粘贴腾讯文档链接即可自动提取，也可直接从 URL 路径复制。",
                 ),
                 ConfigFieldSchema(
                     key="doc_type",

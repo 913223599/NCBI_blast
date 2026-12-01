@@ -80,6 +80,15 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
         <button
           type="button"
           class="wb-btn-primary toolbar-compact-btn"
+          data-testid="catalog-open-preservation-btn"
+          @click="strain.openPreservationWorkbench()"
+        >
+          + 批量保藏{{ strain.preservationQueue.length > 0 ? ` (${strain.preservationQueue.length})` : '' }}
+        </button>
+
+        <button
+          type="button"
+          class="wb-btn-outline toolbar-compact-btn"
           data-testid="catalog-quick-entry-btn"
           @click="showQuickEntry = true"
         >

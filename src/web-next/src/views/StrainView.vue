@@ -13,6 +13,7 @@ import WorkbenchHubCard from '../components/layout/WorkbenchHubCard.vue'
 import WorkbenchHubLayout from '../components/layout/WorkbenchHubLayout.vue'
 import SampleDetailDialog from '../components/strain/SampleDetailDialog.vue'
 import SampleEntryDialog from '../components/strain/SampleEntryDialog.vue'
+import PreservationWorkbenchModal from './Strain/modules/catalog/components/PreservationWorkbenchModal.vue'
 import { useI18n } from '../locales'
 import { useAppStore } from '../stores/app'
 import { useStrainStore } from '../stores/strain'
@@ -209,7 +210,7 @@ function consumeWorkflowAndDrafts(): void {
         strain.importText = artifact.sequenceText
         appStore.showNotification(`已接收「${artifact.label}」，请在快捷导入区核对入库`, 'info')
       } else if (artifact.label) {
-        appStore.showNotification(`已接收工作流负载：${artifact.label}`, 'info')
+        appStore.showNotification(`已接收数据：${artifact.label}`, 'info')
       }
     }
   }
@@ -299,6 +300,15 @@ onActivated(() => {
           v-if="showHeaderQuickEntry"
           type="button"
           class="toolbar-btn action-btn"
+          data-testid="open-preservation-workbench-btn"
+          @click="strain.openPreservationWorkbench()"
+        >
+          批量保藏工作台{{ strain.preservationQueue.length > 0 ? ` (${strain.preservationQueue.length})` : '' }}
+        </button>
+        <button
+          v-if="showHeaderQuickEntry"
+          type="button"
+          class="toolbar-btn"
           data-testid="quick-entry-btn"
           @click="showQuickEntry = true"
         >
@@ -450,6 +460,12 @@ onActivated(() => {
       :logical-mode="true"
       @close="showQuickEntry = false"
       @saved="handleQuickEntrySaved"
+    />
+
+    <!-- 新规则批量保藏工作台（内置算号、盒子排布、预留打印载荷与远端写回） -->
+    <PreservationWorkbenchModal
+      :open="strain.preservationWorkbenchOpen"
+      @close="strain.closePreservationWorkbench()"
     />
 
     <!-- 全局唯一样本详情对话框 -->

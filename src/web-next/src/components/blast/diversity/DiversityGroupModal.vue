@@ -111,7 +111,7 @@ const emit = defineEmits<{
 
           <div class="group-rules-list">
             <div v-if="sampleGroups.length === 0" class="empty-rules-hint">
-              当前暂无合并分组规则。您可以选择上方的连续分组模式一键生成，或点击“+ 新增自定义合并组”手动创建。
+              当前暂无分组规则，可在上方按连续点位自动生成，或手动新增分组。
             </div>
             <div v-for="grp in sampleGroups" :key="grp.id" class="group-rule-card">
               <div class="rule-inputs-row">

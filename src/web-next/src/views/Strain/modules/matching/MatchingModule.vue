@@ -189,7 +189,7 @@ onMounted(() => {
             :artifact="selectedPhageArtifact"
             :targets="MATRIX_PHAGE_TARGETS"
             compact
-            label="流转选中噬菌体"
+            label="发送选中噬菌体"
           />
 
           <button
@@ -218,7 +218,7 @@ onMounted(() => {
             :disabled="!hasAssayData"
             @click="sendMatrixToFigureStudio"
           >
-            一键绘制宿主谱热图 (Figure Studio)
+            绘制宿主谱热图 (Figure Studio)
           </button>
         </div>
       </div>
@@ -332,7 +332,7 @@ onMounted(() => {
           <div class="starter-step-card">
             <span class="step-index">方式 3</span>
             <h4>自动解析并关联菌株库</h4>
-            <p>导入前/后一键自动匹配台账中已有菌株与噬菌体实体，打通基因组联动。</p>
+            <p>导入前后可自动匹配台账中已有的菌株与噬菌体，关联测序数据。</p>
             <button
               type="button"
               class="wb-btn-outline"

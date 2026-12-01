@@ -85,8 +85,60 @@ export interface BiobankConnectorRecord {
   last_sync_status: string | null
   last_sync_at: string | null
   last_error: string | null
+  auto_sync_enabled?: boolean
+  sync_interval_minutes?: number
+  auto_sync_sheet_id?: string | null
+  last_checked_at?: string | null
+  last_fingerprint?: string | null
+  last_change_status?: string | null
+  last_changed_at?: string | null
   created_at: string | null
   updated_at: string | null
+}
+
+export interface BiobankScheduledConnectorSummary {
+  id: string
+  name: string
+  target_type: string
+  auto_sync_enabled: boolean
+  sync_interval_minutes: number
+  auto_sync_sheet_id?: string | null
+  last_checked_at?: string | null
+  last_change_status?: string | null
+  last_changed_at?: string | null
+}
+
+export interface BiobankSyncSchedulerStatus {
+  running: boolean
+  paused: boolean
+  active_connector_id: string | null
+  tick_interval_sec: number
+  scheduled_connectors: BiobankScheduledConnectorSummary[]
+  success?: boolean
+  error?: string
+}
+
+export interface SyncCleanedStats {
+  skipped_example_rows?: number
+  skipped_placeholder_rows?: number
+  warnings?: string[]
+  warning_count?: number
+  sheet_counts?: Record<string, number>
+}
+
+export interface ConnectorCheckNowResult {
+  ok?: boolean
+  connector_id: string
+  sheet_id?: string | null
+  changed: boolean
+  status: 'unchanged' | 'synced' | 'error' | string
+  fingerprint?: string
+  total_rows?: number
+  cleaned_stats?: SyncCleanedStats
+  checked_at?: string | null
+  run?: BiobankSyncRun | null
+  success?: boolean
+  error?: string
 }
 
 export interface SheetMetaItem {
@@ -286,9 +338,51 @@ export const biobankConnectorsDomain = {
   },
 
   async listConnectorSheets(
-    connectorId: string
+    connectorId: string,
+    forceRefresh = false
   ): Promise<{ sheets?: SheetMetaItem[]; success?: boolean; error?: string }> {
-    return await apiPost(`/api/biobank/connectors/${encodeURIComponent(connectorId)}/sheets`)
+    const query = forceRefresh ? '?force_refresh=true' : ''
+    return await apiPost(`/api/biobank/connectors/${encodeURIComponent(connectorId)}/sheets${query}`)
+  },
+
+  async updateConnectorAutoSync(
+    connectorId: string,
+    payload: {
+      auto_sync_enabled: boolean
+      sync_interval_minutes: number
+      auto_sync_sheet_id?: string | null
+    }
+  ): Promise<{ connector?: BiobankConnectorRecord; success?: boolean; error?: string }> {
+    return await apiPost(
+      `/api/biobank/connectors/${encodeURIComponent(connectorId)}/auto-sync`,
+      payload
+    )
+  },
+
+  async checkConnectorNow(
+    connectorId: string,
+    payload?: {
+      sheet_id?: string | null
+      force_refresh?: boolean
+      force_sync?: boolean
+    }
+  ): Promise<ConnectorCheckNowResult> {
+    return await apiPost<ConnectorCheckNowResult>(
+      `/api/biobank/connectors/${encodeURIComponent(connectorId)}/check-now`,
+      payload ?? { force_refresh: true }
+    )
+  },
+
+  async getBiobankSyncSchedulerStatus(): Promise<BiobankSyncSchedulerStatus> {
+    return await apiGet<BiobankSyncSchedulerStatus>('/api/biobank/sync/scheduler/status')
+  },
+
+  async pauseBiobankSyncScheduler(): Promise<BiobankSyncSchedulerStatus> {
+    return await apiPost<BiobankSyncSchedulerStatus>('/api/biobank/sync/scheduler/pause')
+  },
+
+  async resumeBiobankSyncScheduler(): Promise<BiobankSyncSchedulerStatus> {
+    return await apiPost<BiobankSyncSchedulerStatus>('/api/biobank/sync/scheduler/resume')
   },
 
   async parseOnlineDocUrl(url: string): Promise<{
@@ -326,6 +420,7 @@ export const biobankConnectorsDomain = {
     panel_id?: string | null
     raw_text?: string | null
     limit?: number
+    force_refresh?: boolean
   }): Promise<SyncPreviewResponse> {
     return await apiPost<SyncPreviewResponse>('/api/biobank/sync/preview', payload)
   },
@@ -339,6 +434,7 @@ export const biobankConnectorsDomain = {
     conflict_strategy?: 'keep_local' | 'overwrite_remote' | 'append_only'
     panel_id?: string | null
     raw_text?: string | null
+    force_refresh?: boolean
   }): Promise<{ run?: BiobankSyncRun; success?: boolean; error?: string }> {
     return await apiPost('/api/biobank/sync/commit', payload)
   },

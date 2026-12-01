@@ -75,6 +75,85 @@ def parse_blast_csv(csv_path: str, limit: Optional[int] = None) -> list:
         logger.error(f"CSV Parse Error in blast_utils: {exc}")
     return data
 
+_NON_GENUS_MODIFIERS = frozenset({
+    "candidatus",
+    "candidate",
+    "sp",
+    "spp",
+    "cf",
+    "aff",
+    "subsp",
+    "ssp",
+    "var",
+    "strain",
+    "str",
+    "isolate",
+    "clone",
+    "uncultured",
+    "unclassified",
+    "unidentified",
+    "unknown",
+    "bacterium",
+    "bacteria",
+    "archaeon",
+    "endosymbiont",
+    "symbiont",
+    "environmental",
+    "marine",
+    "organism",
+    "metagenome",
+    "sample",
+    "synthetic",
+    "artificial",
+    "vector",
+    "plasmid",
+    "construct",
+    "phage",
+    "bacteriophage",
+    "virus",
+    "rrna",
+    "rna",
+    "dna",
+    "mrna",
+    "trna",
+    "gene",
+    "protein",
+    "cds",
+    "complete",
+    "partial",
+    "sequence",
+    "genome",
+})
+
+_LATIN_WORD_RE = re.compile(r"^[A-Za-z]{2,}$")
+
+
+def extract_latin_genus(name: str) -> str:
+    """
+    从物种学名或描述文本中提取规范拉丁属名（纯函数，无外部状态）。
+    自动剥离 [Genus] 方括号并跳过 Candidatus/sp./uncultured 等非属名修饰词，
+    返回首字母大写的属名；无有效英文属名单词时返回空串。
+    """
+    if not name or not isinstance(name, str):
+        return ""
+
+    cleaned = name.strip()
+    if not cleaned:
+        return ""
+
+    for raw_token in re.split(r"[\s/;,]+", cleaned):
+        tok = raw_token.strip("[]()\"':.")
+        if not tok:
+            continue
+        tok_lower = tok.lower()
+        if tok_lower in _NON_GENUS_MODIFIERS:
+            continue
+        if _LATIN_WORD_RE.fullmatch(tok):
+            return tok[0].upper() + tok[1:].lower()
+
+    return ""
+
+
 # 分类学异名动态内存缓存 (避免频繁查库)
 _canonical_species_cache: dict[str, str] = {}
 

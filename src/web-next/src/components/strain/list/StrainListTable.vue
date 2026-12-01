@@ -4,32 +4,41 @@
       <thead>
         <tr>
           <th class="col-checkbox"></th>
-          <th v-if="visibility.accession" class="col-accession sortable" @click="emit('sort', 'accession')">
-            登录号 <span class="sort-icon">{{ getSortIcon('accession') }}</span>
-          </th>
-          <th class="col-name sortable" @click="emit('sort', 'name')">
-            名称 <span class="sort-icon">{{ getSortIcon('name') }}</span>
+          <th v-if="visibility.sampleCode !== false" class="col-sample-code sortable" @click="emit('sort', 'sampleCode')">
+            菌株编号 <span class="sort-icon">{{ getSortIcon('sampleCode') }}</span>
           </th>
           <th v-if="visibility.species" class="col-species sortable" @click="emit('sort', 'species')">
             物种 <span class="sort-icon">{{ getSortIcon('species') }}</span>
           </th>
-          <th v-if="visibility.strain" class="col-strain sortable" @click="emit('sort', 'strain')">
-            菌株 <span class="sort-icon">{{ getSortIcon('strain') }}</span>
+          <th
+            v-if="visibility.strain"
+            class="col-strain sortable"
+            title="该菌株的原始编号，如分离实验临时编号、原保菌管号或标准株号"
+            @click="emit('sort', 'strain')"
+          >
+            菌株(原编号) <span class="sort-icon">{{ getSortIcon('strain') }}</span>
           </th>
-          <th v-if="visibility.sequenceType" class="col-type sortable" @click="emit('sort', 'sequenceType')">
-            类型 <span class="sort-icon">{{ getSortIcon('sequenceType') }}</span>
+          <th v-if="visibility.sampleType" class="col-sample-type sortable" @click="emit('sort', 'sampleType')">
+            类型 <span class="sort-icon">{{ getSortIcon('sampleType') }}</span>
           </th>
+          <th v-if="visibility.country" class="col-country">地区</th>
           <th v-if="visibility.source" class="col-source">来源</th>
           <th v-if="visibility.host" class="col-host">宿主</th>
-          <th v-if="visibility.country" class="col-country">地区</th>
           <th v-if="visibility.collectionDate" class="col-date sortable" @click="emit('sort', 'collectionDate')">
-            采集时间 <span class="sort-icon">{{ getSortIcon('collectionDate') }}</span>
+            入库时间 <span class="sort-icon">{{ getSortIcon('collectionDate') }}</span>
+          </th>
+          <th v-if="visibility.location" class="col-location">保存位置</th>
+          <th v-if="visibility.accession" class="col-accession sortable" @click="emit('sort', 'accession')">
+            NCBI 登录号 <span class="sort-icon">{{ getSortIcon('accession') }}</span>
+          </th>
+          <th v-if="visibility.name" class="col-name sortable" @click="emit('sort', 'name')">
+            名称 <span class="sort-icon">{{ getSortIcon('name') }}</span>
+          </th>
+          <th v-if="visibility.sequenceType" class="col-type sortable" @click="emit('sort', 'sequenceType')">
+            序列类型 <span class="sort-icon">{{ getSortIcon('sequenceType') }}</span>
           </th>
           <th v-if="visibility.addedAt" class="col-date sortable" @click="emit('sort', 'addedAt')">
             录入时间 <span class="sort-icon">{{ getSortIcon('addedAt') }}</span>
-          </th>
-          <th v-if="visibility.location" class="col-location">
-            位置
           </th>
           <th class="col-actions">操作</th>
         </tr>
@@ -55,38 +64,46 @@
               />
             </td>
             
-            <td v-if="visibility.accession" class="col-accession">
-              <span 
-                class="accession-tag" 
-                :class="{ expandable: getDuplicates(group).length > 0, expanded: isExpanded(group.representative.accession) }"
-                @click.stop="getDuplicates(group).length > 0 ? toggleExpand(group.representative.accession) : emit('viewDetail', group.representative)"
-                :title="getDuplicates(group).length > 0 ? (isExpanded(group.representative.accession) ? '点击收起备份' : '点击展开备份') : ''"
+            <td v-if="visibility.sampleCode !== false" class="col-sample-code">
+              <span
+                class="accession-tag"
+                :class="{ expandable: getDuplicates(group).length > 0, expanded: isExpanded(getGroupKey(group.representative)) }"
+                @click.stop="getDuplicates(group).length > 0 ? toggleExpand(getGroupKey(group.representative)) : emit('viewDetail', group.representative)"
+                :title="getDuplicates(group).length > 0 ? (isExpanded(getGroupKey(group.representative)) ? '点击收起备份' : '点击展开备份') : ''"
               >
-                {{ group.representative.accession }}
+                {{ group.representative.sampleCode || group.representative.name || '-' }}
                 <span v-if="getDuplicates(group).length > 0" class="duplicate-count">
                   ({{ getDuplicates(group).length + 1 }})
                 </span>
               </span>
             </td>
-            <td class="col-name" :title="group.representative.name">{{ group.representative.name }}</td>
             <td v-if="visibility.species" class="col-species">
-              <span class="species-badge">{{ group.representative.species }}</span>
+              <span v-if="group.representative.species" class="species-badge">{{ group.representative.species }}</span>
+              <span v-else>-</span>
             </td>
-            <td v-if="visibility.strain" class="col-strain">{{ group.representative.strain || '-' }}</td>
+            <td v-if="visibility.strain" class="col-strain" :title="group.representative.strain">{{ group.representative.strain || '-' }}</td>
+            <td v-if="visibility.sampleType" class="col-sample-type">
+              <span v-if="group.representative.sampleType" class="sample-type-badge" :class="getSampleTypeClass(group.representative.sampleType)">
+                {{ getSampleTypeLabel(group.representative.sampleType) }}
+              </span>
+              <span v-else>-</span>
+            </td>
+            <td v-if="visibility.country" class="col-country">{{ group.representative.country || '-' }}</td>
+            <td v-if="visibility.source" class="col-source" :title="group.representative.source">{{ group.representative.source || '-' }}</td>
+            <td v-if="visibility.host" class="col-host">{{ group.representative.host || '-' }}</td>
+            <td v-if="visibility.collectionDate" class="col-date">{{ group.representative.collectionDate || '-' }}</td>
+            <td v-if="visibility.location" class="col-location" :title="getLocationString(group.representative)">
+              {{ getLocationString(group.representative) }}
+            </td>
+            <td v-if="visibility.accession" class="col-accession">{{ group.representative.accession || '-' }}</td>
+            <td v-if="visibility.name" class="col-name" :title="group.representative.name">{{ group.representative.name || '-' }}</td>
             <td v-if="visibility.sequenceType" class="col-type">
               <span v-if="group.representative.sequenceType" class="type-badge" :class="group.representative.sequenceType.toLowerCase()">
                 {{ group.representative.sequenceType }}
               </span>
               <span v-else>-</span>
             </td>
-            <td v-if="visibility.source" class="col-source" :title="group.representative.source">{{ group.representative.source || '-' }}</td>
-            <td v-if="visibility.host" class="col-host">{{ group.representative.host || '-' }}</td>
-            <td v-if="visibility.country" class="col-country">{{ group.representative.country || '-' }}</td>
-            <td v-if="visibility.collectionDate" class="col-date">{{ group.representative.collectionDate || '-' }}</td>
             <td v-if="visibility.addedAt" class="col-date">{{ group.representative.addedAt ? new Date(group.representative.addedAt).toLocaleDateString() : '-' }}</td>
-            <td v-if="visibility.location" class="col-location" :title="getLocationString(group.representative)">
-              {{ getLocationString(group.representative) }}
-            </td>
             <td class="col-actions">
               <div class="action-btns">
                 <button type="button" class="action-btn-mini edit" @click.stop="emit('viewDetail', group.representative)" title="编辑详情">
@@ -105,7 +122,7 @@
           </tr>
           
           <!-- 备份行（仅在展开时显示） -->
-          <template v-if="isExpanded(group.representative.accession) && getDuplicates(group).length > 0">
+          <template v-if="isExpanded(getGroupKey(group.representative)) && getDuplicates(group).length > 0">
             <tr
               v-for="duplicate in getDuplicates(group)"
               :key="duplicate.id"
@@ -124,30 +141,38 @@
                   @click.stop="handleCheckboxClick($event, duplicate, [group.representative, ...getDuplicates(group)])"
                 />
               </td>
-              <td v-if="visibility.accession" class="col-accession">
+              <td v-if="visibility.sampleCode !== false" class="col-sample-code">
                 <span class="accession-tag" @click.stop="emit('viewDetail', duplicate)">
-                  {{ duplicate.accession }}
+                  {{ duplicate.sampleCode || duplicate.name || '-' }}
                 </span>
               </td>
-              <td class="col-name" :title="duplicate.name">{{ duplicate.name }}</td>
               <td v-if="visibility.species" class="col-species">
-                <span class="species-badge">{{ duplicate.species }}</span>
+                <span v-if="duplicate.species" class="species-badge">{{ duplicate.species }}</span>
+                <span v-else>-</span>
               </td>
-              <td v-if="visibility.strain" class="col-strain">{{ duplicate.strain || '-' }}</td>
+              <td v-if="visibility.strain" class="col-strain" :title="duplicate.strain">{{ duplicate.strain || '-' }}</td>
+              <td v-if="visibility.sampleType" class="col-sample-type">
+                <span v-if="duplicate.sampleType" class="sample-type-badge" :class="getSampleTypeClass(duplicate.sampleType)">
+                  {{ getSampleTypeLabel(duplicate.sampleType) }}
+                </span>
+                <span v-else>-</span>
+              </td>
+              <td v-if="visibility.country" class="col-country">{{ duplicate.country || '-' }}</td>
+              <td v-if="visibility.source" class="col-source" :title="duplicate.source">{{ duplicate.source || '-' }}</td>
+              <td v-if="visibility.host" class="col-host">{{ duplicate.host || '-' }}</td>
+              <td v-if="visibility.collectionDate" class="col-date">{{ duplicate.collectionDate || '-' }}</td>
+              <td v-if="visibility.location" class="col-location" :title="getLocationString(duplicate)">
+                {{ getLocationString(duplicate) }}
+              </td>
+              <td v-if="visibility.accession" class="col-accession">{{ duplicate.accession || '-' }}</td>
+              <td v-if="visibility.name" class="col-name" :title="duplicate.name">{{ duplicate.name || '-' }}</td>
               <td v-if="visibility.sequenceType" class="col-type">
                 <span v-if="duplicate.sequenceType" class="type-badge" :class="duplicate.sequenceType.toLowerCase()">
                   {{ duplicate.sequenceType }}
                 </span>
                 <span v-else>-</span>
               </td>
-              <td v-if="visibility.source" class="col-source" :title="duplicate.source">{{ duplicate.source || '-' }}</td>
-              <td v-if="visibility.host" class="col-host">{{ duplicate.host || '-' }}</td>
-              <td v-if="visibility.country" class="col-country">{{ duplicate.country || '-' }}</td>
-              <td v-if="visibility.collectionDate" class="col-date">{{ duplicate.collectionDate || '-' }}</td>
               <td v-if="visibility.addedAt" class="col-date">{{ duplicate.addedAt ? new Date(duplicate.addedAt).toLocaleDateString() : '-' }}</td>
-              <td v-if="visibility.location" class="col-location" :title="getLocationString(duplicate)">
-                {{ getLocationString(duplicate) }}
-              </td>
               <td class="col-actions">
                 <div class="action-btns">
                   <button type="button" class="action-btn-mini edit" @click.stop="emit('viewDetail', duplicate)" title="编辑详情">
@@ -219,18 +244,58 @@ const flatRecords = computed(() => {
   return result
 })
 
+const SAMPLE_TYPE_LABELS: Record<string, string> = {
+  Bacteria: '细菌',
+  Phage: '噬菌体',
+  Virus: '病毒',
+  Fungi: '真菌',
+  Archaea: '古菌',
+  Plasmid: '质粒',
+  GenomicDNA: '基因组DNA',
+  RNA: 'RNA',
+  Oligo: '寡核苷酸',
+  Library: '文库',
+  Protein: '蛋白',
+  Enzyme: '酶',
+  Antibody: '抗体',
+  Peptide: '多肽',
+  Antigen: '抗原',
+  CompetentCell: '感受态',
+  CellLine: '细胞系',
+  Sample: '样本',
+  Other: '其他',
+}
+
+function getSampleTypeLabel(sampleType?: string): string {
+  if (!sampleType) return '-'
+  return SAMPLE_TYPE_LABELS[sampleType] || sampleType
+}
+
+function getSampleTypeClass(sampleType?: string): string {
+  if (!sampleType) return 'other'
+  const lower = sampleType.toLowerCase()
+  if (lower === 'bacteria' || lower === 'phage' || lower === 'virus' || lower === 'fungi' || lower === 'plasmid' || lower === 'sample') {
+    return lower
+  }
+  return 'other'
+}
+
+function getGroupKey(record: StrainRecord): string {
+  return record.sampleCode || record.accession || `no-code-${record.id}`
+}
+
 // 切换展开/收起状态
-function toggleExpand(accession: string) {
-  if (expandedAccessions.value.has(accession)) {
-    expandedAccessions.value.delete(accession)
+function toggleExpand(groupKey: string) {
+  if (expandedAccessions.value.has(groupKey)) {
+    expandedAccessions.value.delete(groupKey)
   } else {
-    expandedAccessions.value.add(accession)
+    expandedAccessions.value.add(groupKey)
   }
 }
 
 // 检查是否展开
-function isExpanded(accession: string): boolean {
-  return expandedAccessions.value.has(accession)
+function isExpanded(groupKey: string): boolean {
+  return expandedAccessions.value.has(groupKey)
 }
 
 // 处理复选框点击（包括所有备份）
@@ -342,16 +407,18 @@ function getLocationString(record: StrainRecord) {
 
 /* 列宽定义 */
 .col-checkbox { width: 45px; text-align: center; }
-.col-accession { width: 140px; }
-.col-name { width: 180px; }
+.col-sample-code { width: 135px; }
+.col-accession { width: 130px; }
+.col-name { width: 160px; }
 .col-species { width: 150px; }
-.col-strain { width: 100px; }
-.col-type { width: 80px; }
-.col-source { width: 150px; }
-.col-host { width: 100px; }
+.col-strain { width: 120px; }
+.col-sample-type { width: 85px; }
+.col-type { width: 85px; }
+.col-source { width: 140px; }
+.col-host { width: 110px; }
 .col-country { width: 100px; }
-.col-date { width: 100px; }
-.col-location { width: 180px; }
+.col-date { width: 105px; }
+.col-location { width: 160px; }
 .col-actions { width: 90px; text-align: center; }
 
 .species-badge {
@@ -363,6 +430,22 @@ function getLocationString(record: StrainRecord) {
   font-weight: 600;
   color: #64748b;
 }
+
+.sample-type-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.sample-type-badge.bacteria { background: #dcfce7; color: #166534; }
+.sample-type-badge.phage { background: #ede9fe; color: #5b21b6; }
+.sample-type-badge.virus { background: #fee2e2; color: #991b1b; }
+.sample-type-badge.fungi { background: #fef3c7; color: #92400e; }
+.sample-type-badge.plasmid { background: #e0f2fe; color: #075985; }
+.sample-type-badge.sample { background: #f1f5f9; color: #334155; }
+.sample-type-badge.other { background: #f1f5f9; color: #475569; }
 
 .type-badge {
   display: inline-block;

@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useBlastStore, type BlastHit } from '../../stores/blast'
 import { useAppStore } from '../../stores/app'
-import { useStrainStore } from '../../stores/strain'
+import { useStrainStore, type PreservationDraftItem } from '../../stores/strain'
 import { useRouter } from 'vue-router'
 import { getBridge } from '../../bridge'
 import { useI18n } from '../../locales'
@@ -24,6 +24,35 @@ const appStore = useAppStore()
 const strainStore = useStrainStore()
 const router = useRouter()
 const { t } = useI18n()
+
+const selectedRowKeys = ref<Set<number>>(new Set())
+
+watch(
+  () => [blast.activeTaskId, blast.results.length] as const,
+  () => {
+    selectedRowKeys.value = new Set()
+  }
+)
+
+const isAllSelected = computed(
+  () => blast.results.length > 0 && selectedRowKeys.value.size === blast.results.length
+)
+
+function toggleSelectAllHits(event: Event): void {
+  const checked = (event.target as HTMLInputElement).checked
+  if (checked) {
+    selectedRowKeys.value = new Set(blast.results.map((_, i) => i))
+  } else {
+    selectedRowKeys.value = new Set()
+  }
+}
+
+function toggleSelectHit(idx: number): void {
+  const next = new Set(selectedRowKeys.value)
+  if (next.has(idx)) next.delete(idx)
+  else next.add(idx)
+  selectedRowKeys.value = next
+}
 
 /**
  * 翻译切换逻辑
@@ -75,46 +104,58 @@ function handleRowTranslate(h: BlastHit) {
   }
 }
 
+function extractTopItem(raw: unknown = ''): string {
+  const str = String(raw || '')
+  const firstPart = str.split(',')[0] || ''
+  const secondPart = firstPart.split('(')[0] || ''
+  const thirdPart = secondPart.split(';')[0] || ''
+  return thirdPart.trim()
+}
+
+function hitToPreservationDraft(hit: BlastHit): PreservationDraftItem {
+  const topTranslated = extractTopItem(hit.translatedName || '')
+  const topOriginal = extractTopItem(hit.speciesName || '')
+  const hasTranslation = Boolean(topTranslated && topTranslated !== topOriginal)
+  const speciesCn = hasTranslation ? topTranslated : ''
+  const speciesLatin = topOriginal || ''
+  const displaySpecies = hasTranslation ? `${topTranslated} (${topOriginal})` : (topOriginal || hit.queryTitle)
+
+  return {
+    source_module: 'blast',
+    original_code: hit.queryTitle,
+    species_cn: speciesCn,
+    species_latin: speciesLatin,
+    species: displaySpecies,
+    accession: hit.accession && hit.accession !== '-' ? hit.accession : '',
+    sequence: hit.rawSequence || '',
+    identity: hit.identity,
+    evalue: String(hit.evalue ?? ''),
+  }
+}
+
+function sendHitsToPreservation(hits: BlastHit[]): void {
+  if (hits.length === 0) return
+  const drafts = hits.map(hitToPreservationDraft)
+  strainStore.enqueuePreservationDrafts(drafts)
+  strainStore.openPreservationWorkbench()
+  void router.push('/strain/catalog')
+  appStore.showNotification(`已将 ${drafts.length} 株菌株加入批量保藏队列`, 'success')
+}
+
 /**
- * 样本一键入库
+ * 样本一键入库（并入统一保藏队列）
  */
 function saveToStore(hit: BlastHit) {
-  // 核心工具：提取首选共识项，去除百分比和后续候选项
-  const getTopItem = (s: unknown = '') => {
-    const str = String(s || '')
-    const firstPart = str.split(',')[0] || ''
-    const secondPart = firstPart.split('(')[0] || ''
-    const thirdPart = secondPart.split(';')[0] || ''
-    return thirdPart.trim()
+  sendHitsToPreservation([hit])
+}
+
+function preserveSelectedHits(): void {
+  const picked = blast.results.filter((_, idx) => selectedRowKeys.value.has(idx))
+  if (picked.length === 0) {
+    appStore.showNotification('请先勾选需要保藏的菌株', 'warning')
+    return
   }
-
-  const topTranslated = getTopItem(hit.translatedName || '')
-  const topOriginal = getTopItem(hit.speciesName || '')
-
-  const hasTranslation = topTranslated && topTranslated !== topOriginal
-  const splicedName = hasTranslation
-    ? `${topTranslated} (${topOriginal})`
-    : (topOriginal || hit.queryTitle)
-
-  const draftRecord = {
-    name: splicedName,
-    species: splicedName,
-    accession: hit.accession,
-    strain: hit.genusStrain,
-    sequence: hit.rawSequence || '',
-    metadata: {
-      blast_identity: hit.identity,
-      blast_evalue: hit.evalue,
-      blast_task_id: blast.activeTaskId,
-      blast_hit_title: hit.hitTitle,
-      original_query_id: hit.queryTitle,
-      full_identification: hit.translatedName
-    }
-  }
-
-  strainStore.setPendingBlastDraft(draftRecord)
-  router.push('/strain')
-  appStore.showNotification(t('blast.notify.draft_saved'), 'success')
+  sendHitsToPreservation(picked)
 }
 
 function openNcbi(accession: string): void {
@@ -136,6 +177,15 @@ function openNcbi(accession: string): void {
     <div class="results-header">
       <div class="title">{{ blast.resultTitle }}</div>
       <div class="actions">
+        <button
+          type="button"
+          class="btn-batch-preserve"
+          data-testid="blast-batch-preserve-btn"
+          :disabled="selectedRowKeys.size === 0"
+          @click="preserveSelectedHits"
+        >
+          批量保藏 ({{ selectedRowKeys.size }})
+        </button>
         <button type="button" class="btn-ai" @click="toggleTranslateAll" :disabled="isTranslating">
           {{ hasActiveTranslation ? t('label_source_en') : t('blast.btn.trans') }}
         </button>
@@ -146,6 +196,14 @@ function openNcbi(accession: string): void {
       <table v-if="blast.results.length > 0">
         <thead>
           <tr>
+            <th class="col-check">
+              <input
+                type="checkbox"
+                aria-label="全选菌株"
+                :checked="isAllSelected"
+                @change="toggleSelectAllHits"
+              />
+            </th>
             <th>{{ t('blast.res.query') }}</th>
             <th>{{ t('blast.res.detail') }}</th>
             <th>{{ t('blast.res.id') }}</th>
@@ -157,6 +215,14 @@ function openNcbi(accession: string): void {
         <tbody>
           <tr v-for="(h, idx) in blast.results" :key="h.queryTitle + idx" class="blast-row-neo"
             :class="{ 'translating-pulse': h.isTranslating }">
+            <td class="col-check">
+              <input
+                type="checkbox"
+                :checked="selectedRowKeys.has(idx)"
+                :data-testid="`blast-row-check-${idx}`"
+                @change="toggleSelectHit(idx)"
+              />
+            </td>
             <td class="mono">{{ h.queryTitle }}</td>
             <td class="detail-cell-neo" role="button" tabindex="0" @click="handleRowTranslate(h)"
               @keydown.enter.prevent="handleRowTranslate(h)" @keydown.space.prevent="handleRowTranslate(h)">
@@ -378,7 +444,8 @@ td {
 }
 
 .btn-ai,
-.btn-export {
+.btn-export,
+.btn-batch-preserve {
   padding: 8px 16px;
   border-radius: 8px;
   font-size: 0.8rem;
@@ -386,6 +453,22 @@ td {
   cursor: pointer;
   border: 1px solid #e2e8f0;
   transition: all 0.2s;
+}
+
+.btn-batch-preserve {
+  background: #10b981;
+  color: white;
+  border: none;
+}
+
+.btn-batch-preserve:disabled {
+  background: #cbd5e1;
+  cursor: not-allowed;
+}
+
+.col-check {
+  width: 36px;
+  text-align: center;
 }
 
 .btn-ai {

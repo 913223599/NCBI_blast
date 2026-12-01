@@ -11,6 +11,7 @@ Biobank 连接器配置管理、ETL 归一化映射、差异预览与原子提�
 """
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import sqlite3
@@ -25,6 +26,13 @@ from .connectors.base import TabularDataset
 from .connectors.plugin_manager import ConnectorPluginManager
 from .schema import ensure_biobank_schema
 from .secret_store import BiobankSecretStore
+from .strain_sheet_normalizer import (
+    ALL_STRAIN_SHEETS_ID,
+    compute_normalized_fingerprint,
+    is_strain_record_changed,
+    merge_strain_metadata,
+    normalize_strain_rows_detailed,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -44,20 +52,6 @@ _FALLBACK_SECRET_KEYS = frozenset(
         "password",
     }
 )
-
-_STRAIN_FIELD_ALIASES: Dict[str, Tuple[str, ...]] = {
-    "sample_code": ("sample_code", "samplecode", "code", "样本编号", "菌株编号", "编号"),
-    "name": ("name", "sample_name", "strain_name", "名称", "样本名称", "菌株名", "噬菌体名称"),
-    "species": ("species", "物种", "种名"),
-    "strain": ("strain", "菌株", "株号"),
-    "sample_type": ("sample_type", "sampletype", "type", "样本类型", "类型"),
-    "host": ("host", "宿主"),
-    "source": ("source", "来源"),
-    "accession": ("accession", "登录号", "ncbi_accession"),
-    "collection_date": ("collection_date", "collectiondate", "采集日期", "日期"),
-    "country": ("country", "国家", "地区"),
-    "sequence": ("sequence", "序列"),
-}
 
 _ASSAY_LONG_ALIASES: Dict[str, Tuple[str, ...]] = {
     "phage_name": ("phage_name", "phage", "噬菌体", "噬菌体名称"),
@@ -163,33 +157,15 @@ def _parse_assay_cell(raw_val: Any, metric_mode: str = "auto") -> Optional[Dict[
     return {"spot_grade": None, "lysis_score": int_score, "eop": None}
 
 
-def _normalize_strain_rows(
-    dataset: TabularDataset,
-    mapping: Optional[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    col_idx = _build_col_index(dataset.headers, mapping, _STRAIN_FIELD_ALIASES)
-    normalized: List[Dict[str, Any]] = []
-    for raw_row in dataset.rows:
-        sample_code = _cell(raw_row, col_idx.get("sample_code"))
-        name = _cell(raw_row, col_idx.get("name")) or sample_code
-        if not name and not sample_code:
-            continue
-        normalized.append(
-            {
-                "name": name,
-                "sample_code": sample_code or None,
-                "species": _cell(raw_row, col_idx.get("species")) or None,
-                "strain": _cell(raw_row, col_idx.get("strain")) or None,
-                "sample_type": _cell(raw_row, col_idx.get("sample_type")) or "BACTERIA",
-                "host": _cell(raw_row, col_idx.get("host")) or None,
-                "source": _cell(raw_row, col_idx.get("source")) or None,
-                "accession": _cell(raw_row, col_idx.get("accession")) or None,
-                "collection_date": _cell(raw_row, col_idx.get("collection_date")) or None,
-                "country": _cell(raw_row, col_idx.get("country")) or None,
-                "sequence": _cell(raw_row, col_idx.get("sequence")) or None,
-            }
-        )
-    return normalized
+def _supports_kwarg(fn: Any, kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+            return True
+    return False
 
 
 def _normalize_assay_long_rows(
@@ -370,6 +346,7 @@ class BiobankSyncPipeline:
         mapping_raw = row["mapping_profile_json"]
         config = json.loads(config_raw) if config_raw else {}
         mapping_profile = json.loads(mapping_raw) if mapping_raw else {}
+        keys = set(row.keys())
         return {
             "id": cid,
             "plugin_id": row["plugin_id"],
@@ -382,6 +359,13 @@ class BiobankSyncPipeline:
             "last_sync_status": row["last_sync_status"],
             "last_sync_at": row["last_sync_at"],
             "last_error": row["last_error"],
+            "auto_sync_enabled": bool(row["auto_sync_enabled"]) if "auto_sync_enabled" in keys else False,
+            "sync_interval_minutes": int(row["sync_interval_minutes"] or 30) if "sync_interval_minutes" in keys else 30,
+            "auto_sync_sheet_id": row["auto_sync_sheet_id"] if "auto_sync_sheet_id" in keys else None,
+            "last_checked_at": row["last_checked_at"] if "last_checked_at" in keys else None,
+            "last_fingerprint": row["last_fingerprint"] if "last_fingerprint" in keys else None,
+            "last_change_status": (row["last_change_status"] or "never") if "last_change_status" in keys else "never",
+            "last_changed_at": row["last_changed_at"] if "last_changed_at" in keys else None,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -547,12 +531,105 @@ class BiobankSyncPipeline:
             "masked_secrets": self.secret_store.get_masked_secrets(connector_id),
         }
 
-    def list_connector_sheets(self, connector_id: str) -> List[Dict[str, Any]]:
+    def list_connector_sheets(self, connector_id: str, *, force_refresh: bool = False) -> List[Dict[str, Any]]:
         record, instance, secrets = self._get_runtime_context(connector_id)
-        sheets = instance.list_sheets(record["config"], secrets)
+        if force_refresh and _supports_kwarg(instance.list_sheets, "force_refresh"):
+            sheets = instance.list_sheets(record["config"], secrets, force_refresh=True)
+        else:
+            sheets = instance.list_sheets(record["config"], secrets)
         return [s.model_dump() for s in sheets]
 
-    def _fetch_and_normalize(
+    def update_auto_sync_config(
+        self,
+        connector_id: str,
+        *,
+        auto_sync_enabled: bool,
+        sync_interval_minutes: int = 30,
+        auto_sync_sheet_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """更新连接器定期查询与自动同步策略配置。"""
+        self.get_connector(connector_id)
+        interval = max(5, min(1440, int(sync_interval_minutes)))
+        now = datetime.now().isoformat()
+        conn = self._connect()
+        try:
+            conn.execute(
+                """
+                UPDATE biobank_connectors
+                SET auto_sync_enabled = ?, sync_interval_minutes = ?,
+                    auto_sync_sheet_id = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (1 if auto_sync_enabled else 0, interval, auto_sync_sheet_id, now, connector_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return self.get_connector(connector_id)
+
+    def update_connector_check_state(
+        self,
+        connector_id: str,
+        *,
+        last_change_status: str,
+        last_checked_at: Optional[str] = None,
+        last_fingerprint: Optional[str] = None,
+        last_changed_at: Optional[str] = None,
+        last_error: Optional[str] = None,
+        clear_error: bool = False,
+    ) -> None:
+        """原子更新连接器远端变更检测状态与内容指纹。"""
+        now = datetime.now().isoformat()
+        conn = self._connect()
+        try:
+            sets = ["last_change_status = ?", "updated_at = ?"]
+            params: List[Any] = [last_change_status, now]
+            if last_checked_at is not None:
+                sets.append("last_checked_at = ?")
+                params.append(last_checked_at)
+            if last_fingerprint is not None:
+                sets.append("last_fingerprint = ?")
+                params.append(last_fingerprint)
+            if last_changed_at is not None:
+                sets.append("last_changed_at = ?")
+                params.append(last_changed_at)
+            if clear_error:
+                sets.append("last_error = NULL")
+            elif last_error is not None:
+                sets.append("last_error = ?")
+                params.append(last_error)
+            params.append(connector_id)
+            conn.execute(
+                f"UPDATE biobank_connectors SET {', '.join(sets)} WHERE id = ?",
+                tuple(params),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def get_target_record_count(self, target_type: str) -> int:
+        """统计目标本地数据表当前总行数，用于判定是否需触发首次建库。"""
+        table = "records" if target_type == "strain_records" else "phage_host_assays"
+        conn = self._connect()
+        try:
+            row = conn.execute(f"SELECT COUNT(*) AS cnt FROM {table}").fetchone()
+            return int(row["cnt"]) if row else 0
+        finally:
+            conn.close()
+
+    def _load_genus_name_map(self) -> Dict[str, str]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT genus_code, genus_cn FROM biobank_genus_rules").fetchall()
+            return {
+                str(r["genus_code"]).strip().upper(): str(r["genus_cn"]).strip()
+                for r in rows
+                if r["genus_code"] and r["genus_cn"]
+            }
+        finally:
+            conn.close()
+
+    def _fetch_and_normalize_detailed(
         self,
         connector_id: str,
         *,
@@ -562,7 +639,8 @@ class BiobankSyncPipeline:
         mapping: Optional[Dict[str, Any]],
         panel_id: Optional[str],
         raw_text: Optional[str],
-    ) -> Tuple[Dict[str, Any], TabularDataset, str, List[Dict[str, Any]]]:
+        force_refresh: bool = False,
+    ) -> Tuple[Dict[str, Any], TabularDataset, str, List[Dict[str, Any]], Dict[str, Any]]:
         record, instance, secrets = self._get_runtime_context(connector_id)
         resolved_target = target_type or record["target_type"] or "matching_assays"
         merged_mapping = dict(record.get("mapping_profile") or {})
@@ -572,46 +650,90 @@ class BiobankSyncPipeline:
         kwargs: Dict[str, Any] = {}
         if raw_text is not None:
             kwargs["raw_text"] = raw_text
+        if force_refresh and _supports_kwarg(instance.fetch_sheet, "force_refresh"):
+            kwargs["force_refresh"] = True
         dataset = instance.fetch_sheet(record["config"], secrets, sheet_id=sheet_id, **kwargs)
 
+        clean_stats: Dict[str, Any] = {
+            "skipped_example_rows": 0,
+            "skipped_placeholder_rows": 0,
+            "skipped_blank_rows": 0,
+            "warnings": [],
+            "warning_count": 0,
+            "sheet_counts": {},
+        }
         if resolved_target == "strain_records":
-            normalized = _normalize_strain_rows(dataset, merged_mapping)
+            genus_name_map = self._load_genus_name_map()
+            normalized, clean_stats = normalize_strain_rows_detailed(
+                dataset,
+                merged_mapping,
+                genus_name_map=genus_name_map,
+            )
         elif layout_mode == "wide_matrix":
             normalized = _normalize_assay_wide_matrix(dataset, merged_mapping, connector_id, panel_id)
         else:
             normalized = _normalize_assay_long_rows(dataset, merged_mapping, connector_id, panel_id)
 
-        return record, dataset, resolved_target, normalized
+        return record, dataset, resolved_target, normalized, clean_stats
 
-    def _classify_strain_diff(
+    def _classify_strain_diff_detailed(
         self,
         conn: sqlite3.Connection,
         rows: List[Dict[str, Any]],
-    ) -> Tuple[List[Tuple[str, Optional[str], Dict[str, Any]]], Dict[str, int]]:
-        existing_by_code: Dict[str, str] = {}
-        existing_by_name_sp: Dict[Tuple[str, str], str] = {}
-        for rec in conn.execute("SELECT id, name, species, sample_code FROM records").fetchall():
+    ) -> Tuple[
+        List[Tuple[str, Optional[str], Dict[str, Any]]],
+        Dict[str, int],
+        set[str],
+        Dict[str, Any],
+    ]:
+        existing_by_code: Dict[str, sqlite3.Row] = {}
+        existing_by_name_sp: Dict[Tuple[str, str], sqlite3.Row] = {}
+        existing_meta_by_id: Dict[str, Any] = {}
+        for rec in conn.execute(
+            """
+            SELECT id, name, accession, species, strain, sample_type, sequence_type, sequence,
+                   source, host, collection_date, country, box_id, position, sample_code,
+                   code_source, code_category, code_genus, code_serial, metadata
+            FROM records
+            """
+        ).fetchall():
+            rid = str(rec["id"])
+            existing_meta_by_id[rid] = rec["metadata"]
             if rec["sample_code"]:
-                existing_by_code[str(rec["sample_code"]).strip()] = str(rec["id"])
+                existing_by_code[str(rec["sample_code"]).strip()] = rec
             key = (str(rec["name"] or "").strip(), str(rec["species"] or "").strip())
             if key[0]:
-                existing_by_name_sp[key] = str(rec["id"])
+                existing_by_name_sp[key] = rec
 
         items: List[Tuple[str, Optional[str], Dict[str, Any]]] = []
-        counts = {"new": 0, "update": 0, "conflict": 0, "skip": 0}
+        changed_ids: set[str] = set()
+        counts: Dict[str, int] = {
+            "new": 0,
+            "update": 0,
+            "conflict": 0,
+            "skip": 0,
+            "unchanged": 0,
+            "field_changed": 0,
+        }
         for row in rows:
             code = str(row.get("sample_code") or "").strip()
             name_sp = (str(row.get("name") or "").strip(), str(row.get("species") or "").strip())
-            matched_id = existing_by_code.get(code) if code else None
-            if not matched_id and name_sp[0]:
-                matched_id = existing_by_name_sp.get(name_sp)
-            if matched_id:
+            matched_row = existing_by_code.get(code) if code else None
+            if matched_row is None and name_sp[0]:
+                matched_row = existing_by_name_sp.get(name_sp)
+            if matched_row is not None:
+                matched_id = str(matched_row["id"])
                 counts["conflict"] += 1
+                if is_strain_record_changed(matched_row, row):
+                    changed_ids.add(matched_id)
+                    counts["field_changed"] += 1
+                else:
+                    counts["unchanged"] += 1
                 items.append(("conflict", matched_id, row))
             else:
                 counts["new"] += 1
                 items.append(("new", None, row))
-        return items, counts
+        return items, counts, changed_ids, existing_meta_by_id
 
     def _classify_assay_diff(
         self,
@@ -660,10 +782,11 @@ class BiobankSyncPipeline:
         panel_id: Optional[str] = None,
         raw_text: Optional[str] = None,
         limit: int = 200,
+        force_refresh: bool = False,
     ) -> Dict[str, Any]:
         """拉取远端/本地数据并生成字段归一化与本地冲突比对预览（不修改数据库）。"""
         del conflict_strategy
-        _rec, dataset, resolved_target, normalized = self._fetch_and_normalize(
+        _rec, dataset, resolved_target, normalized, clean_stats = self._fetch_and_normalize_detailed(
             connector_id,
             sheet_id=sheet_id,
             target_type=target_type,
@@ -671,16 +794,18 @@ class BiobankSyncPipeline:
             mapping=mapping,
             panel_id=panel_id,
             raw_text=raw_text,
+            force_refresh=force_refresh,
         )
         conn = self._connect()
         try:
             if resolved_target == "strain_records":
-                diff_items, counts = self._classify_strain_diff(conn, normalized)
+                diff_items, counts, _changed, _meta = self._classify_strain_diff_detailed(conn, normalized)
             else:
                 diff_items, counts = self._classify_assay_diff(conn, normalized, panel_id)
         finally:
             conn.close()
 
+        fingerprint = compute_normalized_fingerprint(normalized, target_type=resolved_target)
         preview_items = [
             {"status": status, "matched_id": mid, **row}
             for status, mid, row in diff_items[: max(1, limit)]
@@ -691,6 +816,8 @@ class BiobankSyncPipeline:
             "layout_mode": layout_mode,
             "total_rows": len(normalized),
             "counts": counts,
+            "cleaned_stats": clean_stats,
+            "fingerprint": fingerprint,
             "headers": dataset.headers,
             "sample_rows": dataset.rows[:20],
             "normalized_preview": preview_items,
@@ -708,21 +835,59 @@ class BiobankSyncPipeline:
         diff_items: List[Tuple[str, Optional[str], Dict[str, Any]]],
         strategy: str,
         now: str,
-    ) -> Tuple[int, int, int, int]:
-        inserted = updated = conflict = skipped = 0
+        *,
+        connector_id: str,
+        sheet_id: Optional[str] = None,
+        changed_ids: Optional[set[str]] = None,
+        existing_meta_by_id: Optional[Dict[str, Any]] = None,
+        skip_unchanged_rows: bool = False,
+        mark_missing_for_connector: bool = False,
+    ) -> Tuple[int, int, int, int, int]:
+        inserted = updated = conflict = skipped = missing_marked = 0
+        seen_record_ids: set[str] = set()
+        meta_map = existing_meta_by_id or {}
+
         for status, matched_id, row in diff_items:
             if status == "conflict":
+                if matched_id:
+                    seen_record_ids.add(matched_id)
                 if strategy == "keep_local":
                     conflict += 1
                     skipped += 1
                     continue
                 if strategy == "overwrite_remote" and matched_id:
+                    if skip_unchanged_rows and changed_ids is not None and matched_id not in changed_ids:
+                        skipped += 1
+                        continue
+                    merged_meta = merge_strain_metadata(
+                        meta_map.get(matched_id),
+                        row.get("metadata") if isinstance(row.get("metadata"), dict) else {},
+                        connector_id=connector_id,
+                        sheet_id=sheet_id,
+                        synced_at=now,
+                        missing_from_remote=False,
+                    )
+                    incoming_seq_type = row.get("sequence_type")
                     conn.execute(
                         """
                         UPDATE records
                         SET name = ?, species = ?, strain = ?, sample_type = ?,
-                            host = ?, source = ?, accession = ?, collection_date = ?,
-                            country = ?, sequence = ?, sample_code = COALESCE(?, sample_code)
+                            sequence_type = CASE
+                                WHEN ? IS NOT NULL THEN ?
+                                WHEN COALESCE(TRIM(sequence), '') != '' THEN sequence_type
+                                ELSE NULL
+                            END,
+                            host = ?, source = ?, accession = COALESCE(?, accession),
+                            collection_date = ?, country = ?,
+                            sequence = COALESCE(?, sequence),
+                            box_id = COALESCE(?, box_id),
+                            position = COALESCE(?, position),
+                            sample_code = COALESCE(?, sample_code),
+                            code_source = COALESCE(?, code_source),
+                            code_category = COALESCE(?, code_category),
+                            code_genus = COALESCE(?, code_genus),
+                            code_serial = COALESCE(?, code_serial),
+                            metadata = ?
                         WHERE id = ?
                         """,
                         (
@@ -730,13 +895,22 @@ class BiobankSyncPipeline:
                             row["species"],
                             row["strain"],
                             row["sample_type"],
+                            incoming_seq_type,
+                            incoming_seq_type,
                             row["host"],
                             row["source"],
                             row["accession"],
                             row["collection_date"],
                             row["country"],
                             row["sequence"],
+                            row.get("box_id"),
+                            row.get("position"),
                             row["sample_code"],
+                            row.get("code_source"),
+                            row.get("code_category"),
+                            row.get("code_genus"),
+                            row.get("code_serial"),
+                            json.dumps(merged_meta, ensure_ascii=False),
                             matched_id,
                         ),
                     )
@@ -744,14 +918,24 @@ class BiobankSyncPipeline:
                     continue
 
             new_id = f"rec_{uuid.uuid4().hex[:12]}"
+            seen_record_ids.add(new_id)
+            merged_meta = merge_strain_metadata(
+                None,
+                row.get("metadata") if isinstance(row.get("metadata"), dict) else {},
+                connector_id=connector_id,
+                sheet_id=sheet_id,
+                synced_at=now,
+                missing_from_remote=False,
+            )
             conn.execute(
                 """
                 INSERT INTO records (
-                    id, name, accession, species, strain, sample_type,
-                    source, host, collection_date, sample_code, sequence, country,
-                    metadata, added_at
+                    id, name, accession, species, strain, sample_type, sequence_type,
+                    source, host, collection_date, box_id, position,
+                    sample_code, code_source, code_category, code_genus, code_serial,
+                    sequence, country, metadata, added_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_id,
@@ -760,18 +944,54 @@ class BiobankSyncPipeline:
                     row["species"],
                     row["strain"],
                     row["sample_type"],
+                    row.get("sequence_type"),
                     row["source"],
                     row["host"],
                     row["collection_date"],
+                    row.get("box_id"),
+                    row.get("position"),
                     row["sample_code"],
+                    row.get("code_source"),
+                    row.get("code_category"),
+                    row.get("code_genus"),
+                    row.get("code_serial"),
                     row["sequence"],
                     row["country"],
-                    "{}",
+                    json.dumps(merged_meta, ensure_ascii=False),
                     now,
                 ),
             )
             inserted += 1
-        return inserted, updated, conflict, skipped
+
+        if mark_missing_for_connector:
+            for rec in conn.execute("SELECT id, metadata FROM records").fetchall():
+                rid = str(rec["id"])
+                if rid in seen_record_ids:
+                    continue
+                raw_meta = rec["metadata"]
+                if not raw_meta:
+                    continue
+                try:
+                    loaded = json.loads(raw_meta)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(loaded, dict):
+                    continue
+                remote_sync = loaded.get("remoteSync")
+                if (
+                    isinstance(remote_sync, dict)
+                    and remote_sync.get("connectorId") == connector_id
+                    and not remote_sync.get("missingFromRemote")
+                ):
+                    remote_sync["missingFromRemote"] = True
+                    remote_sync["missingDetectedAt"] = now
+                    conn.execute(
+                        "UPDATE records SET metadata = ? WHERE id = ?",
+                        (json.dumps(loaded, ensure_ascii=False), rid),
+                    )
+                    missing_marked += 1
+
+        return inserted, updated, conflict, skipped, missing_marked
 
     def _lookup_sample_ids(self, conn: sqlite3.Connection) -> Dict[str, str]:
         lookup: Dict[str, str] = {}
@@ -922,6 +1142,9 @@ class BiobankSyncPipeline:
         conflict_strategy: str = "overwrite_remote",
         panel_id: Optional[str] = None,
         raw_text: Optional[str] = None,
+        force_refresh: bool = False,
+        skip_unchanged_rows: bool = False,
+        preloaded: Optional[Tuple[TabularDataset, str, List[Dict[str, Any]], Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """执行数据同步：落盘快照、按策略写入 SQLite 并记录审计表 `biobank_sync_runs`。"""
         if conflict_strategy not in {"keep_local", "overwrite_remote", "append_only"}:
@@ -932,20 +1155,37 @@ class BiobankSyncPipeline:
         resolved_target = target_type or "matching_assays"
         conn = self._connect()
         try:
-            _rec, dataset, resolved_target, normalized = self._fetch_and_normalize(
-                connector_id,
-                sheet_id=sheet_id,
-                target_type=target_type,
-                layout_mode=layout_mode,
-                mapping=mapping,
-                panel_id=panel_id,
-                raw_text=raw_text,
-            )
+            if preloaded is not None:
+                self.get_connector(connector_id)
+                dataset, resolved_target, normalized, clean_stats = preloaded
+            else:
+                _rec, dataset, resolved_target, normalized, clean_stats = self._fetch_and_normalize_detailed(
+                    connector_id,
+                    sheet_id=sheet_id,
+                    target_type=target_type,
+                    layout_mode=layout_mode,
+                    mapping=mapping,
+                    panel_id=panel_id,
+                    raw_text=raw_text,
+                    force_refresh=force_refresh,
+                )
             now = datetime.now().isoformat()
+            missing_marked = 0
             if resolved_target == "strain_records":
-                diff_items, diff_counts = self._classify_strain_diff(conn, normalized)
-                inserted, updated, conflict, skipped = self._apply_strain_records(
-                    conn, diff_items, conflict_strategy, now
+                diff_items, diff_counts, changed_ids, existing_meta = self._classify_strain_diff_detailed(
+                    conn, normalized
+                )
+                inserted, updated, conflict, skipped, missing_marked = self._apply_strain_records(
+                    conn,
+                    diff_items,
+                    conflict_strategy,
+                    now,
+                    connector_id=connector_id,
+                    sheet_id=sheet_id,
+                    changed_ids=changed_ids,
+                    existing_meta_by_id=existing_meta,
+                    skip_unchanged_rows=skip_unchanged_rows,
+                    mark_missing_for_connector=(sheet_id == ALL_STRAIN_SHEETS_ID),
                 )
             else:
                 diff_items, diff_counts = self._classify_assay_diff(conn, normalized, panel_id)
@@ -959,13 +1199,17 @@ class BiobankSyncPipeline:
                     )
 
             finished_at = datetime.now(timezone.utc).isoformat()
+            fingerprint = compute_normalized_fingerprint(normalized, target_type=resolved_target)
             summary = {
                 "strategy": conflict_strategy,
                 "diff_counts": diff_counts,
+                "cleaned_stats": clean_stats,
+                "fingerprint": fingerprint,
                 "inserted_count": inserted,
                 "updated_count": updated,
                 "conflict_count": conflict,
                 "skipped_count": skipped,
+                "missing_marked_count": missing_marked,
             }
             snap_rel_path = self._write_snapshot(connector_id, run_id, dataset, normalized, summary)
 
@@ -999,10 +1243,12 @@ class BiobankSyncPipeline:
             conn.execute(
                 """
                 UPDATE biobank_connectors
-                SET last_sync_status = 'completed', last_sync_at = ?, last_error = NULL, updated_at = ?
+                SET last_sync_status = 'completed', last_sync_at = ?, last_error = NULL,
+                    last_checked_at = ?, last_fingerprint = ?, last_change_status = 'synced',
+                    last_changed_at = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (finished_at, now, connector_id),
+                (finished_at, finished_at, fingerprint, finished_at, now, connector_id),
             )
             conn.commit()
             return self.get_sync_run(run_id)
@@ -1024,10 +1270,11 @@ class BiobankSyncPipeline:
             conn.execute(
                 """
                 UPDATE biobank_connectors
-                SET last_sync_status = 'failed', last_sync_at = ?, last_error = ?, updated_at = ?
+                SET last_sync_status = 'failed', last_sync_at = ?, last_error = ?,
+                    last_checked_at = ?, last_change_status = 'error', updated_at = ?
                 WHERE id = ?
                 """,
-                (finished_at, str(exc), now, connector_id),
+                (finished_at, str(exc), finished_at, now, connector_id),
             )
             conn.commit()
             logger.error("Biobank sync 失败 (connector=%s, run=%s): %s", connector_id, run_id, exc)

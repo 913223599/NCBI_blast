@@ -189,6 +189,27 @@ export function normalizeImportRowToDraftFields(recordData: RawImportRow): {
   }
 }
 
+const STANDARD_SOURCE_FLAG_RULES: Array<{ pattern: RegExp; flag: string; code2: string }> = [
+  { pattern: /原始菌株|原保菌管|特殊来源|^T$/i, flag: 'T', code2: 'TT' },
+  { pattern: /标准菌株|标准株|^B$/i, flag: 'B', code2: 'BB' },
+  { pattern: /疾控|外部分离|外部赠送|赠送|^G$/i, flag: 'G', code2: 'GG' },
+  { pattern: /购买|采购|产品分离|^P$/i, flag: 'P', code2: 'PP' },
+  { pattern: /自采|常规|^-$/i, flag: '-', code2: 'XX' },
+]
+
+export function resolveStandardSourceMapping(rawSource: string): { sourceFlag: string; codeSource: string } {
+  const trimmed = String(rawSource || '').trim()
+  if (!trimmed) {
+    return { sourceFlag: '-', codeSource: 'XX' }
+  }
+  for (const rule of STANDARD_SOURCE_FLAG_RULES) {
+    if (rule.pattern.test(trimmed)) {
+      return { sourceFlag: rule.flag, codeSource: rule.code2 }
+    }
+  }
+  return { sourceFlag: '-', codeSource: 'XX' }
+}
+
 const MAX_QUANTITY_PER_ROW = 50
 const MAX_TOTAL_EXPANSION = 5000
 
@@ -438,15 +459,19 @@ export function useBatchImport(emit: {
         continue
       }
 
-      let sourceCode = 'XX'
+      const { sourceFlag, codeSource: mappedSourceCode } = resolveStandardSourceMapping(normalizedData.source || '')
+      let sourceCode = mappedSourceCode
       if (normalizedData.source) {
-        const sourceEntry = strain.sourceEntries.find((e) => e.name === normalizedData.source)
-        if (sourceEntry) {
+        const trimmedSource = normalizedData.source.trim()
+        const sourceEntry = strain.sourceEntries.find(
+          (e) => e.name === trimmedSource || e.code === trimmedSource.toUpperCase()
+        )
+        if (sourceEntry && /^[A-Z0-9]{2}$/.test(sourceEntry.code)) {
           sourceCode = sourceEntry.code
-        } else {
-          const rawCode = normalizedData.source.substring(0, 2).toUpperCase()
-          if (/^[A-Z0-9]{2}$/.test(rawCode)) sourceCode = rawCode
         }
+      }
+      if (!metadata.sourceFlag) {
+        metadata.sourceFlag = sourceFlag
       }
 
       let finalAccession = normalizedData.accession || normalizedData.id || ''
@@ -590,7 +615,7 @@ export function useBatchImport(emit: {
         strain.refreshFreezerOccupancy(true)
         strain.recalibrateCounters()
 
-        appStore.showNotification(`成功导入 ${records.length} 条样本并校准拓扑`, 'success')
+        appStore.showNotification(`已导入 ${records.length} 条样本并更新盒位`, 'success')
         emit('imported', records.length)
         emit('close')
       } else {

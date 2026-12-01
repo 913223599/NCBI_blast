@@ -5,7 +5,7 @@
     "dash.strain.desc": "Strain library management, sequence retrieval and metadata analysis",
     "dash.strain.title": "Strain Library",
     "dash.sys": "System Info",
-    "dash.sys.arch": "Engine Arch.",
+    "dash.sys.arch": "Runtime Arch.",
     "dash.sys.render": "Render Mode",
     "dash.sys.tool": "Build Tool",
     "dash.sys.v": "Platform Ver.",

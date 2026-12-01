@@ -2,12 +2,13 @@
  * 在线文档与数据插件子工作台状态管理与桥接协调 (useConnectorsWorkspace)
  * 集中管理插件列表、连接器实例、同步历史与离线快照、远程清单及弹窗抽屉生命周期。
  */
-import { ref } from 'vue'
-import { getBridge } from '../../../../../bridge'
+import { getCurrentInstance, onUnmounted, ref } from 'vue'
+import { getBridge, onEvent } from '../../../../../bridge'
 import type {
   BiobankConnectorRecord,
   BiobankPluginItem,
   BiobankSyncRun,
+  BiobankSyncSchedulerStatus,
   BrowserLoginStatusResult,
   RemoteCatalogPluginEntry,
 } from '../../../../../bridge/domains/biobankConnectors'
@@ -59,6 +60,10 @@ export function useConnectorsWorkspace() {
   const browserLoginStatusByConnectorId = ref<Record<string, BrowserLoginStatusResult>>({})
   const selectedSnapshotRun = ref<BiobankSyncRun | null>(null)
   const matchingPanels = ref<MatchingPanel[]>([])
+  const schedulerStatus = ref<BiobankSyncSchedulerStatus | null>(null)
+  const checkingConnectorId = ref<string>('')
+  const savingAutoSyncConnectorId = ref<string>('')
+  const togglingScheduler = ref<boolean>(false)
 
   async function loadPlugins(): Promise<void> {
     const res = await getBridge().listBiobankPlugins()
@@ -142,12 +147,126 @@ export function useConnectorsWorkspace() {
     }
   }
 
+  async function loadSchedulerStatus(): Promise<void> {
+    try {
+      const res = await getBridge().getBiobankSyncSchedulerStatus()
+      const err = hasBridgeError(res)
+      if (err) {
+        log.warn('加载定期同步调度状态失败:', err)
+        return
+      }
+      schedulerStatus.value = res
+    } catch (err) {
+      log.warn('查询定期同步调度状态异常:', err)
+    }
+  }
+
   async function refreshAll(): Promise<void> {
     loading.value = true
     try {
-      await Promise.all([loadPlugins(), loadConnectors(), loadSyncRuns(), loadMatchingPanels()])
+      await Promise.all([
+        loadPlugins(),
+        loadConnectors(),
+        loadSyncRuns(),
+        loadMatchingPanels(),
+        loadSchedulerStatus(),
+      ])
     } finally {
       loading.value = false
+    }
+  }
+
+  async function toggleSchedulerPause(): Promise<void> {
+    const currentlyPaused = Boolean(schedulerStatus.value?.paused)
+    togglingScheduler.value = true
+    try {
+      const res = currentlyPaused
+        ? await getBridge().resumeBiobankSyncScheduler()
+        : await getBridge().pauseBiobankSyncScheduler()
+      const err = hasBridgeError(res)
+      if (err) {
+        appStore.showNotification(`切换定期同步状态失败: ${err}`, 'error')
+        return
+      }
+      schedulerStatus.value = res
+      appStore.showNotification(
+        res.paused ? '已暂停后台定期远端检查' : '已恢复后台定期远端检查',
+        'info'
+      )
+    } finally {
+      togglingScheduler.value = false
+    }
+  }
+
+  async function saveConnectorAutoSync(
+    connector: BiobankConnectorRecord,
+    autoSyncEnabled: boolean,
+    syncIntervalMinutes: number,
+    sheetId?: string | null
+  ): Promise<void> {
+    savingAutoSyncConnectorId.value = connector.id
+    try {
+      const fallbackSheet =
+        connector.target_type === 'strain_records' &&
+        (connector.plugin_id === 'tencent_docs_browser' || connector.plugin_id === 'local_file_sync')
+          ? '__all_strain_sheets__'
+          : null
+      const resolvedSheet = sheetId ?? connector.auto_sync_sheet_id ?? fallbackSheet
+      const res = await getBridge().updateConnectorAutoSync(connector.id, {
+        auto_sync_enabled: autoSyncEnabled,
+        sync_interval_minutes: syncIntervalMinutes,
+        auto_sync_sheet_id: resolvedSheet,
+      })
+      const err = hasBridgeError(res)
+      if (err) {
+        appStore.showNotification(`更新定期同步配置失败: ${err}`, 'error')
+        return
+      }
+      await Promise.all([loadConnectors(), loadSchedulerStatus()])
+      appStore.showNotification(
+        autoSyncEnabled
+          ? `已启用每 ${syncIntervalMinutes} 分钟自动检查远端变更`
+          : '已关闭该连接器的定期自动检查',
+        'success'
+      )
+    } finally {
+      savingAutoSyncConnectorId.value = ''
+    }
+  }
+
+  async function checkConnectorNow(connector: BiobankConnectorRecord): Promise<void> {
+    checkingConnectorId.value = connector.id
+    try {
+      const res = await getBridge().checkConnectorNow(connector.id, { force_refresh: true })
+      const err = hasBridgeError(res)
+      if (err) {
+        appStore.showNotification(`查询远端变更失败: ${err}`, 'error')
+        await loadConnectors()
+        return
+      }
+      await Promise.all([loadConnectors(), loadSyncRuns(), loadSchedulerStatus()])
+      if (res.changed) {
+        const ins = res.run?.inserted_count ?? 0
+        const upd = res.run?.updated_count ?? 0
+        appStore.showNotification(
+          `检测到远端变更并已同步：新增 ${ins} 条，更新 ${upd} 条。`,
+          'success'
+        )
+        if (connector.target_type === 'strain_records') {
+          try {
+            await strainStore.initFromDatabase(true)
+          } catch (syncErr) {
+            log.warn('刷新全库样本缓存失败:', syncErr)
+          }
+        }
+      } else {
+        appStore.showNotification(
+          `远端表格无变更（共核验 ${res.total_rows ?? 0} 条有效记录），本地库已是最新。`,
+          'info'
+        )
+      }
+    } finally {
+      checkingConnectorId.value = ''
     }
   }
 
@@ -234,7 +353,7 @@ export function useConnectorsWorkspace() {
   async function deleteConnector(connector: BiobankConnectorRecord): Promise<void> {
     const confirmed = await confirmDialog.confirm({
       title: '删除数据连接器',
-      message: `确定要删除连接器「${connector.name}」吗？该连接器关联的隔离密钥将同步销毁，已归档快照保留。`,
+      message: `确定要删除连接器「${connector.name}」吗？关联密钥将一并清除，已保存的本地备份会保留。`,
       confirmText: '确认删除',
       danger: true,
     })
@@ -286,6 +405,22 @@ export function useConnectorsWorkspace() {
     selectedSnapshotRun.value = null
   }
 
+  let cleanupConnectorEvent: (() => void) | null = onEvent((type: string, rawData: unknown) => {
+    const payload = (rawData || {}) as { module?: string }
+    if (type === 'data_updated' && payload.module === 'biobank_connectors') {
+      void Promise.all([loadConnectors(), loadSyncRuns(), loadSchedulerStatus()])
+    }
+  })
+
+  if (getCurrentInstance()) {
+    onUnmounted(() => {
+      if (cleanupConnectorEvent) {
+        cleanupConnectorEvent()
+        cleanupConnectorEvent = null
+      }
+    })
+  }
+
   return {
     plugins,
     connectors,
@@ -304,12 +439,20 @@ export function useConnectorsWorkspace() {
     browserLoginStatusByConnectorId,
     selectedSnapshotRun,
     matchingPanels,
+    schedulerStatus,
+    checkingConnectorId,
+    savingAutoSyncConnectorId,
+    togglingScheduler,
     loadPlugins,
     loadConnectors,
     loadSyncRuns,
+    loadSchedulerStatus,
     refreshAll,
     refreshBrowserStatus,
     launchBrowserLogin,
+    toggleSchedulerPause,
+    saveConnectorAutoSync,
+    checkConnectorNow,
     openCreateConnector,
     openEditConnector,
     closeConfigModal,

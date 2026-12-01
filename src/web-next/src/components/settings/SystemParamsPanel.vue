@@ -40,12 +40,12 @@ onMounted(() => loadLanShareInfo())
   <div class="panel">
     <header class="panel-header">
       <h2>系统参数 & 环境配置</h2>
-      <p class="desc">控制应用的运行环境、存储路径以及局域网内的设备协同设置。</p>
+      <p class="desc">管理运行环境与局域网共享设置。</p>
     </header>
 
     <div class="p-card">
       <h3>局域网服务共享</h3>
-      <p class="desc-sm">开启后，同一网络下的其他终端可通过浏览器直接访问并参与当前的分析工作流。</p>
+      <p class="desc-sm">开启后，同一局域网内的其他设备可通过浏览器访问。</p>
       
       <div class="lan-control-row">
         <label class="p-toggle">

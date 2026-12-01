@@ -3,6 +3,10 @@
  * 辅助函数已拆离至 ./sangonHelpers.ts，邮件操作至 ./useSangonMailActions.ts，订单与认证操作至 ./useSangonOrderActions.ts。
  */
 import { computed, onMounted, onUnmounted, ref, watch, type Ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { getBridge } from '../../../../bridge'
+import { useAppStore } from '../../../../stores/app'
+import { useStrainStore, type PreservationDraftItem } from '../../../../stores/strain'
 import type { MailDraftPayload } from '../../components/MailComposeModal.vue'
 import type { CleanupOption } from '../../components/CleanupDialog.vue'
 import type {
@@ -62,6 +66,14 @@ interface MailOverviewConfigResponse {
 }
 
 export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | null>) {
+  const strainStore = useStrainStore()
+  const appStore = useAppStore()
+  let router: ReturnType<typeof useRouter> | undefined
+  try {
+    router = useRouter()
+  } catch {
+    router = undefined
+  }
   const sangonRoot = ref('')
   const downloadsDir = ref('')
   const rootExists = ref(false)
@@ -84,6 +96,8 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
   const selectedOrder = ref<SangonOrderItem | null>(null)
   const resultHeaders = ref<string[]>([])
   const resultRows = ref<Array<Record<string, string>>>([])
+  const checkedResultQueries = ref<string[]>([])
+  const sendingToPreservation = ref(false)
   const searchKeyword = ref('')
   const resultPage = ref(1)
   const resultPageSize = ref(20)
@@ -306,6 +320,13 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
     const visible = new Set(filteredOrders.value.map((o) => o.dir_name))
     checkedOrderNames.value = checkedOrderNames.value.filter((n) => visible.has(n))
   })
+
+  watch(
+    () => selectedOrder.value?.dir_name,
+    () => {
+      checkedResultQueries.value = []
+    }
+  )
 
   watch([orderFilter, () => filteredOrders.value.length], () => {
     const maxPage = Math.max(1, Math.ceil(filteredOrders.value.length / orderPageSize.value))
@@ -532,6 +553,84 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
     clearFollowUpTimer()
   })
 
+  function _extractPrimaryName(rawVal: string): string {
+    const first = String(rawVal || '').split(',')[0] || ''
+    return (first.split('(')[0] || '').trim()
+  }
+
+  function _rowQueryKey(row: Record<string, string>): string {
+    return String(row['查询序列'] || Object.values(row)[0] || '').trim()
+  }
+
+  const allResultRowsChecked = computed(() => {
+    if (filteredResultRows.value.length === 0) return false
+    const selected = new Set(checkedResultQueries.value)
+    return filteredResultRows.value.every((r) => selected.has(_rowQueryKey(r)))
+  })
+
+  function toggleCheckAllResults(ev: Event): void {
+    const checked = (ev.target as HTMLInputElement).checked
+    if (checked) {
+      checkedResultQueries.value = filteredResultRows.value.map((r) => _rowQueryKey(r)).filter(Boolean)
+    } else {
+      checkedResultQueries.value = []
+    }
+  }
+
+  async function sendCheckedResultsToPreservation(): Promise<void> {
+    if (!selectedOrder.value) return
+    const selectedSet = new Set(checkedResultQueries.value)
+    const pickedRows = resultRows.value.filter((r) => selectedSet.has(_rowQueryKey(r)))
+    if (pickedRows.length === 0) {
+      appStore.showNotification('请先勾选需要送去保藏的菌株', 'warning')
+      return
+    }
+
+    sendingToPreservation.value = true
+    let seqMap: Record<string, string> = {}
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.extractSangonSequences === 'function') {
+        const res = await bridge.extractSangonSequences({
+          order_dir_name: selectedOrder.value.dir_name,
+          query_titles: pickedRows.map((r) => _rowQueryKey(r)),
+        })
+        seqMap = res?.sequences ?? {}
+      }
+    } catch {
+      seqMap = {}
+    } finally {
+      sendingToPreservation.value = false
+    }
+
+    const orderPrefix = selectedOrder.value.order_no || selectedOrder.value.dir_name
+    const drafts: PreservationDraftItem[] = pickedRows.map((row) => {
+      const queryKey = _rowQueryKey(row)
+      const speciesCn = _extractPrimaryName(row['鉴定物种(中文翻译)'] || '')
+      const speciesLatin = _extractPrimaryName(row['原始鉴定物种(拉丁文)'] || '')
+      const acc = String(row['访问号'] || row['NCBI登录号'] || row['登录号'] || row['Accession'] || '').trim()
+      return {
+        source_module: 'sangon_16s',
+        original_code: queryKey,
+        species_cn: speciesCn,
+        species_latin: speciesLatin,
+        species: speciesCn || speciesLatin || queryKey,
+        accession: acc && acc !== '-' ? acc : '',
+        sequence: seqMap[queryKey] || '',
+        source: '',
+        notes: orderPrefix ? `生工16S测序订单: ${orderPrefix}` : '',
+        is_verified: '是',
+      } as PreservationDraftItem
+    })
+
+    strainStore.enqueuePreservationDrafts(drafts)
+    strainStore.openPreservationWorkbench()
+    if (router && typeof router.push === 'function') {
+      void router.push('/strain/catalog')
+    }
+    appStore.showNotification(`已将 ${drafts.length} 株生工 16S 鉴定菌株送入保藏工作台`, 'success')
+  }
+
   return {
     openLocalPath,
     sangonRoot,
@@ -609,6 +708,9 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
     activeAdvancedTags,
     filteredResultRows,
     pagedResultRows,
+    checkedResultQueries,
+    sendingToPreservation,
+    allResultRowsChecked,
     completedOrdersCount,
     totalIdentifiedSamples,
     allChecked,
@@ -620,6 +722,8 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
     isOrderDownloadable: isOrderDownloadableImpl,
     statusLabel,
     toggleCheckAll,
+    toggleCheckAllResults,
+    sendCheckedResultsToPreservation,
     loadOverview,
     selectOrderAndLoadResults,
     ...orderActions,
