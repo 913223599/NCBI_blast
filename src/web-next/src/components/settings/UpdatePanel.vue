@@ -11,6 +11,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { apiGet, apiPost } from '../../bridge/electron-bridge'
 import { useAppStore } from '../../stores/app'
+import { APP_VERSION } from '../../utils/appMeta'
 import { createLogger } from '../../utils/logger'
 const logger = createLogger('UpdatePanel')
 
@@ -241,7 +242,7 @@ onMounted(() => {
       <div class="meta-grid">
         <div class="meta-item">
           <span class="meta-label">软件发布版本</span>
-          <span class="meta-val highlight">{{ currentInfo?.app_version || '2.1.0' }}</span>
+          <span class="meta-val highlight">{{ currentInfo?.app_version || APP_VERSION }}</span>
         </div>
         <div class="meta-item">
           <span class="meta-label">Git 分支</span>

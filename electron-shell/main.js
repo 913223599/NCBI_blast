@@ -54,7 +54,7 @@ for (const [level, method] of [['INFO', 'log'], ['WARN', 'warn'], ['ERROR', 'err
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 
 function loadAppMetadata() {
-    const fallback = { name: 'NCBI Bio-Station', version: '2.1.0' };
+    const fallback = { name: 'NCBI Bio-Station', version: '2.2.0' };
     try {
         const versionPath = path.join(PROJECT_ROOT, 'version.json');
         if (fs.existsSync(versionPath)) {
