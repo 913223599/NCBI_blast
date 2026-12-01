@@ -36,6 +36,8 @@ interface AnnotationSubmitResp {
   success?: boolean
   task_id: string
   task_name?: string
+  status?: string
+  is_busy?: boolean
   position?: number
   detail?: string
   error?: string
@@ -52,7 +54,9 @@ export function useAnnotation() {
     getTaskId: (t) => t.task_id,
     getTaskStatus: (t) => t.status,
     getTaskProgress: (t) => t.progress || 0,
-    isQueueBusyFn: (q, tasks) => Boolean(q?.is_busy) || tasks.some((t) => t.status === 'running'),
+    isQueueBusyFn: (q, tasks) =>
+      Boolean(q?.is_busy || q?.is_paused || (q?.waiting_count ?? 0) > 0) ||
+      tasks.some((t) => t.status === 'running' || t.status === 'queued' || t.status === 'pending'),
     extractQueueState: (q) => {
       const runningIds = q.current_task?.task_id ? [q.current_task.task_id] : []
       const waitingMap = new Map<string, number>()
@@ -156,6 +160,41 @@ export function useAnnotation() {
           }
         }
         void ctx.fetchHistory()
+      } else if (eventType === 'annotation_cancelled') {
+        const cancelPayload = rawData as { task_id?: string; message?: string }
+        const cid = cancelPayload.task_id
+        if (cid) {
+          if (ctx.currentTask.value?.task_id === cid) {
+            ctx.currentTask.value.status = 'cancelled'
+            ctx.currentTask.value.current_step = cancelPayload.message || '已取消'
+            ctx.isRunning.value = false
+          }
+          const match = ctx.historyTasks.value.find((t) => t.task_id === cid)
+          if (match) {
+            match.status = 'cancelled'
+            match.current_step = cancelPayload.message || '已取消'
+          }
+        }
+        void ctx.fetchHistory()
+      } else if (eventType === 'annotation_error') {
+        const errPayload = rawData as { task_id?: string; error?: string; message?: string }
+        const eid = errPayload.task_id
+        const msg = errPayload.error || errPayload.message || '执行失败'
+        if (eid) {
+          if (ctx.currentTask.value?.task_id === eid) {
+            ctx.currentTask.value.status = 'failed'
+            ctx.currentTask.value.error_msg = msg
+            ctx.currentTask.value.current_step = msg
+            ctx.isRunning.value = false
+          }
+          const match = ctx.historyTasks.value.find((t) => t.task_id === eid)
+          if (match) {
+            match.status = 'failed'
+            match.error_msg = msg
+            match.current_step = msg
+          }
+        }
+        void ctx.fetchHistory()
       }
     },
   })
@@ -188,6 +227,7 @@ export function useAnnotation() {
 
       const newTaskId = res.task_id
       const position = res.position || 1
+      const initialStatus = res.status === 'running' ? 'running' : 'queued'
       const pad = (n: number) => n.toString().padStart(2, '0')
       const now = new Date()
       const nowStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`
@@ -197,10 +237,10 @@ export function useAnnotation() {
         task_name: res.task_name || params.task_name,
         sample_type: params.sample_type,
         engine: params.engine,
-        status: 'queued',
+        status: initialStatus,
         progress: 0,
         position,
-        current_step: `已进入排队队列 #${position}`,
+        current_step: initialStatus === 'running' ? '正在启动注释流水线...' : `已进入排队队列 #${position}`,
         created_at: nowStr,
         updated_at: nowStr,
       }
@@ -208,6 +248,7 @@ export function useAnnotation() {
       historyTasks.value = [newTaskItem, ...historyTasks.value.filter((t) => t.task_id !== newTaskId)]
       activeTaskId.value = newTaskId
       currentTask.value = newTaskItem
+      isRunning.value = initialStatus === 'running'
       wb.appendLog(
         `[${new Date().toLocaleTimeString()}] 任务已提交至队列，Task ID: ${newTaskId} (排队位次: #${position})`
       )
@@ -283,23 +324,90 @@ export function useAnnotation() {
   async function cancelTask(taskId?: string) {
     const tid = taskId || activeTaskId.value
     if (!tid) return
+    error.value = null
     try {
       const bridge = getBridge()
-      await bridge.cancel_annotation_task(tid)
-      wb.appendLog(`[${new Date().toLocaleTimeString()}] 已向任务 ${tid} 发送取消请求`)
-      if (currentTask.value && currentTask.value.task_id === tid) {
-        currentTask.value.status = 'cancelled'
-        currentTask.value.current_step = '已取消'
-        isRunning.value = false
+      const res = (await bridge.cancel_annotation_task(tid)) as {
+        success?: boolean
+        status?: string
+        error?: string
+        detail?: string
+      } | null
+      if (res?.success === false || res?.status === 'not_found') {
+        error.value = `取消任务失败: ${res?.error || res?.detail || '未找到该任务或无法取消'}`
+        return
       }
-      const match = historyTasks.value.find((t) => t.task_id === tid)
-      if (match) {
-        match.status = 'cancelled'
-        match.current_step = '已取消'
+      wb.appendLog(`[${new Date().toLocaleTimeString()}] 已向任务 ${tid} 发送取消请求`)
+      if (res?.status === 'cancelling') {
+        if (currentTask.value && currentTask.value.task_id === tid) {
+          currentTask.value.current_step = '正在安全终止任务...'
+        }
+      } else {
+        if (currentTask.value && currentTask.value.task_id === tid) {
+          currentTask.value.status = 'cancelled'
+          currentTask.value.current_step = '已取消'
+          isRunning.value = false
+        }
+        const match = historyTasks.value.find((t) => t.task_id === tid)
+        if (match) {
+          match.status = 'cancelled'
+          match.current_step = '已取消'
+        }
       }
       await fetchHistory()
     } catch (e: unknown) {
+      error.value = `取消任务异常: ${toErrorMessage(e)}`
       logger.error('取消任务异常:', e)
+    }
+  }
+
+  async function pauseQueue() {
+    error.value = null
+    try {
+      const bridge = getBridge()
+      const res = (await bridge.pause_annotation_queue?.()) as {
+        success?: boolean
+        error?: string
+        detail?: string
+        data?: AnnotationQueueStatus
+        queue?: AnnotationQueueStatus
+      } | null
+      if (res?.success === false) {
+        error.value = `挂起队列失败: ${res.error || res.detail || '未知错误'}`
+        return
+      }
+      const snap = res?.data ?? res?.queue
+      if (snap) {
+        wb.syncQueueSnapshot(snap)
+      }
+      await fetchHistory()
+    } catch (e: unknown) {
+      error.value = `挂起队列失败: ${toErrorMessage(e)}`
+    }
+  }
+
+  async function resumeQueue() {
+    error.value = null
+    try {
+      const bridge = getBridge()
+      const res = (await bridge.resume_annotation_queue?.()) as {
+        success?: boolean
+        error?: string
+        detail?: string
+        data?: AnnotationQueueStatus
+        queue?: AnnotationQueueStatus
+      } | null
+      if (res?.success === false) {
+        error.value = `恢复队列失败: ${res.error || res.detail || '未知错误'}`
+        return
+      }
+      const snap = res?.data ?? res?.queue
+      if (snap) {
+        wb.syncQueueSnapshot(snap)
+      }
+      await fetchHistory()
+    } catch (e: unknown) {
+      error.value = `恢复队列失败: ${toErrorMessage(e)}`
     }
   }
 
@@ -363,6 +471,8 @@ export function useAnnotation() {
     submitTask,
     loadTaskResult,
     cancelTask,
+    pauseQueue,
+    resumeQueue,
     deleteTask,
     downloadFile,
   }

@@ -671,12 +671,15 @@ class PhageStructureManager:
         task_name = (req.task_name or "").strip() or f"PhageStructure_{tid}"
         self.db.create_task(task_id=tid, task_name=task_name, source_mode=req.source_mode, status="queued")
         q_info = await self.queue.enqueue(tid, req, {"task_name": task_name}, broadcast=broadcast)
+        is_busy_now = bool(q_info.get("is_busy", False)) or self.queue.is_paused
         return {
             "task_id": tid,
             "task_name": task_name,
             "source_mode": req.source_mode,
             "status": "queued",
             **q_info,
+            "is_busy": is_busy_now,
+            "is_paused": self.queue.is_paused,
         }
 
     async def submit_task(self, req: StructureRunRequest) -> Dict[str, Any]:

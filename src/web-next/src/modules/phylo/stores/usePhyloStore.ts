@@ -12,6 +12,7 @@ import type {
   NodeMetadata,
   PhyloJobConfig,
   PhyloJobRecord,
+  PhyloQueueJobItem,
   PublicationFigureItem,
   ReferenceCandidate,
   SequenceProfile,
@@ -94,8 +95,9 @@ export const usePhyloStore = defineStore('phylo', () => {
     selected_references: [],
   })
 
-  // 活跃任务与实时日志
+  // 活跃任务、排队队列与实时日志
   const activeJob = ref<PhyloJobRecord | null>(null)
+  const queuedJobs = ref<PhyloQueueJobItem[]>([])
   const liveLogs = ref<string[]>([])
   const isCancelling = ref(false)
   const isSubmitting = ref(false)
@@ -555,17 +557,71 @@ export const usePhyloStore = defineStore('phylo', () => {
     }
   }
 
+  async function refreshQueueStatus(): Promise<void> {
+    try {
+      const snap = await phyloApi.getQueueStatus()
+      queuedJobs.value = Array.isArray(snap.queued_jobs) ? snap.queued_jobs : []
+    } catch {
+      // 忽略首次连接抖动
+    }
+  }
+
   async function restoreActiveJob(): Promise<void> {
     try {
       const activeList = await phyloApi.listActiveJobs()
-      if (activeList.length > 0) {
-        const running = activeList[0]!
+      const running = activeList.find((j) => j.status === 'running') || activeList[0]
+      if (running) {
         activeJob.value = running
         liveLogs.value = await phyloApi.getJobLogs(running.job_id, 200)
       }
+      await refreshQueueStatus()
     } catch {
       // ignore
     }
+  }
+
+  function applySubmittedJob(job: PhyloJobRecord, startedMsg: string): void {
+    const isQueuedBehindRunning =
+      job.status === 'pending' &&
+      Boolean(job.queue_position && job.queue_position > 0) &&
+      activeJob.value !== null &&
+      activeJob.value.job_id !== job.job_id
+
+    if (isQueuedBehindRunning) {
+      queuedJobs.value = [
+        ...queuedJobs.value.filter((q) => q.job_id !== job.job_id),
+        {
+          job_id: job.job_id,
+          title: job.title,
+          status: job.status,
+          queue_position: job.queue_position || queuedJobs.value.length + 1,
+          created_at: job.created_at,
+        },
+      ]
+      void refreshHistory()
+      appStore.showNotification(
+        `任务已加入排队队列 (#${job.queue_position}): ${job.title}`,
+        'info'
+      )
+      return
+    }
+
+    if (!terminatedJobIds.has(job.job_id)) {
+      liveLogs.value = []
+      activeJob.value = job
+      isCancelling.value = false
+    } else {
+      void phyloApi
+        .getJob(job.job_id)
+        .then((latest) => {
+          if (latest && (latest.status === 'running' || latest.status === 'pending')) {
+            activeJob.value = latest
+          }
+        })
+        .catch(() => undefined)
+    }
+    void refreshHistory()
+    appStore.showNotification(startedMsg, 'info')
   }
 
   async function startAnalysis(): Promise<void> {
@@ -578,22 +634,12 @@ export const usePhyloStore = defineStore('phylo', () => {
       return
     }
     isSubmitting.value = true
-    liveLogs.value = []
     try {
       const payload: PhyloJobConfig = { ...config, phage_scope: null, selected_references: [] }
       const job = await phyloApi.submitJob(payload)
-      if (!terminatedJobIds.has(job.job_id)) {
-        activeJob.value = job
-        isCancelling.value = false
-      } else {
-        const latest = await phyloApi.getJob(job.job_id).catch(() => null)
-        if (latest && (latest.status === 'running' || latest.status === 'pending')) {
-          activeJob.value = latest
-        }
-      }
-      appStore.showNotification(
-        `分析任务已启动 (${job.resolved_track === 'genome' ? '全基因组模式' : '基因比对模式'})`,
-        'info'
+      applySubmittedJob(
+        job,
+        `分析任务已启动 (${job.resolved_track === 'genome' ? '全基因组模式' : '基因比对模式'})`
       )
     } catch (e: unknown) {
       appStore.showNotification(`启动失败: ${errMsg(e)}`, 'error')
@@ -608,7 +654,6 @@ export const usePhyloStore = defineStore('phylo', () => {
       return
     }
     isSubmitting.value = true
-    liveLogs.value = []
     try {
       const outgroups = referenceCandidates.value
         .filter((r) => r.selected && r.role === 'outgroup')
@@ -624,16 +669,7 @@ export const usePhyloStore = defineStore('phylo', () => {
         precomputed_ani_result: aniResult.value || null,
       }
       const job = await phyloApi.submitJob(payload)
-      if (!terminatedJobIds.has(job.job_id)) {
-        activeJob.value = job
-        isCancelling.value = false
-      } else {
-        const latest = await phyloApi.getJob(job.job_id).catch(() => null)
-        if (latest && (latest.status === 'running' || latest.status === 'pending')) {
-          activeJob.value = latest
-        }
-      }
-      appStore.showNotification('已启动噬菌体分类完整流程', 'info')
+      applySubmittedJob(job, '已启动噬菌体分类完整流程')
     } catch (e: unknown) {
       appStore.showNotification(`启动失败: ${errMsg(e)}`, 'error')
     } finally {
@@ -643,13 +679,28 @@ export const usePhyloStore = defineStore('phylo', () => {
 
   async function cancelActiveJob(): Promise<void> {
     if (!activeJob.value) return
-    isCancelling.value = true
+    await cancelJobById(activeJob.value.job_id)
+  }
+
+  async function cancelJobById(jobId: string): Promise<void> {
+    if (!jobId) return
+    const isCurrentActive = activeJob.value?.job_id === jobId
+    if (isCurrentActive) {
+      isCancelling.value = true
+    }
     try {
-      await phyloApi.cancelJob(activeJob.value.job_id)
-      appStore.showNotification('已发送终止指令，正在清理进程...', 'warning')
+      await phyloApi.cancelJob(jobId)
+      queuedJobs.value = queuedJobs.value.filter((q) => q.job_id !== jobId)
+      await Promise.all([refreshQueueStatus(), refreshHistory()])
+      appStore.showNotification(
+        isCurrentActive ? '已发送终止指令，正在清理进程...' : '已取消排队任务',
+        'warning'
+      )
     } catch (e: unknown) {
       appStore.showNotification(`取消失败: ${errMsg(e)}`, 'error')
-      isCancelling.value = false
+      if (isCurrentActive) {
+        isCancelling.value = false
+      }
     }
   }
 
@@ -688,6 +739,12 @@ export const usePhyloStore = defineStore('phylo', () => {
 
   function handlePhyloEvent(eventType: string, data: Record<string, unknown>): void {
     if (!data) return
+    if (eventType === 'phylo_queue_update') {
+      queuedJobs.value = Array.isArray(data.queued_jobs)
+        ? (data.queued_jobs as PhyloQueueJobItem[])
+        : []
+      return
+    }
     const jid = typeof data.job_id === 'string' ? data.job_id : ''
     if (eventType === 'phylo_log') {
       if (activeJob.value && activeJob.value.job_id === jid && data.line) {
@@ -713,6 +770,9 @@ export const usePhyloStore = defineStore('phylo', () => {
       return
     }
     if (eventType === 'phylo_stage') {
+      if (jid && queuedJobs.value.some((q) => q.job_id === jid)) {
+        queuedJobs.value = queuedJobs.value.filter((q) => q.job_id !== jid)
+      }
       if (activeJob.value && activeJob.value.job_id === jid) {
         const hasEta = 'eta_seconds' in data
         activeJob.value = {
@@ -743,7 +803,12 @@ export const usePhyloStore = defineStore('phylo', () => {
       return
     }
     if (eventType === 'phylo_finished') {
-      if (jid) terminatedJobIds.add(jid)
+      if (jid) {
+        terminatedJobIds.add(jid)
+        queuedJobs.value = queuedJobs.value.filter((q) => q.job_id !== jid)
+      }
+      void refreshHistory()
+      void refreshQueueStatus()
       if (!activeJob.value || activeJob.value.job_id !== jid) return
       const rec = data.record as PhyloJobRecord
       activeJob.value = null
@@ -751,7 +816,6 @@ export const usePhyloStore = defineStore('phylo', () => {
       if (rec?.newick) {
         loadNewickIntoViewer(rec.newick, rec)
       }
-      refreshHistory()
       appStore.showNotification(
         `进化树构建完成 (${rec?.metrics?.leaf_count || 0} 叶节点, 耗时 ${rec?.elapsed_sec || 0}s)`,
         'success'
@@ -759,20 +823,28 @@ export const usePhyloStore = defineStore('phylo', () => {
       return
     }
     if (eventType === 'phylo_cancelled') {
-      if (jid) terminatedJobIds.add(jid)
+      if (jid) {
+        terminatedJobIds.add(jid)
+        queuedJobs.value = queuedJobs.value.filter((q) => q.job_id !== jid)
+      }
+      void refreshHistory()
+      void refreshQueueStatus()
       if (!activeJob.value || activeJob.value.job_id !== jid) return
       activeJob.value = null
       isCancelling.value = false
-      refreshHistory()
       appStore.showNotification('进化树分析任务已终止，相关进程已清理', 'warning')
       return
     }
     if (eventType === 'phylo_error') {
-      if (jid) terminatedJobIds.add(jid)
+      if (jid) {
+        terminatedJobIds.add(jid)
+        queuedJobs.value = queuedJobs.value.filter((q) => q.job_id !== jid)
+      }
+      void refreshHistory()
+      void refreshQueueStatus()
       if (!activeJob.value || activeJob.value.job_id !== jid) return
       activeJob.value = null
       isCancelling.value = false
-      refreshHistory()
       appStore.showNotification(`分析失败: ${String(data.error || '未知错误')}`, 'error')
     }
   }
@@ -822,6 +894,7 @@ export const usePhyloStore = defineStore('phylo', () => {
     config,
     effectiveTrack,
     activeJob,
+    queuedJobs,
     liveLogs,
     isRunning,
     isCancelling,
@@ -859,7 +932,9 @@ export const usePhyloStore = defineStore('phylo', () => {
     startAnalysis,
     startPhageTaxonomyPipeline,
     cancelActiveJob,
+    cancelJobById,
     refreshHistory,
+    refreshQueueStatus,
     deleteHistoryJob,
     applyRecommendedDefaults,
     applyConfigFromJob,

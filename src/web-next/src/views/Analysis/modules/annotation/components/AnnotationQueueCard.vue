@@ -10,7 +10,11 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'cancel', taskId: string): void;
   (e: 'start-new'): void;
+  (e: 'pause-queue'): void;
+  (e: 'resume-queue'): void;
 }>();
+
+const isQueuePaused = computed(() => Boolean(props.queueStatus?.is_paused));
 
 const realPosition = computed(() => {
   if (props.queueStatus?.waiting_tasks) {
@@ -37,10 +41,11 @@ const realPosition = computed(() => {
       </div>
 
       <div class="queue-status-title">
-        <h3>任务正在排队等待中</h3>
+        <h3>{{ isQueuePaused ? '注释任务已挂起等待' : '任务正在排队等待中' }}</h3>
         <div class="queue-position-badge">
           排队位次 <span>#{{ realPosition }}</span>
         </div>
+        <span v-if="isQueuePaused" class="queue-paused-pill">队列已挂起</span>
       </div>
 
       <p class="queue-tip">
@@ -77,6 +82,11 @@ const realPosition = computed(() => {
             <line x1="6" y1="6" x2="18" y2="18" />
           </svg>
           取消排队
+        </button>
+
+        <button class="suspend-queue-btn" type="button"
+          @click="isQueuePaused ? emit('resume-queue') : emit('pause-queue')">
+          {{ isQueuePaused ? '恢复队列派发' : '挂起排队队列' }}
         </button>
 
         <button class="new-more-btn" type="button" @click="emit('start-new')">
@@ -150,6 +160,7 @@ const realPosition = computed(() => {
     transform: scale(0.8);
     opacity: 1;
   }
+
   100% {
     transform: scale(1.6);
     opacity: 0;
@@ -276,5 +287,34 @@ const realPosition = computed(() => {
 
 .new-more-btn:hover {
   background: #1d4ed8;
+}
+
+.queue-paused-pill {
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: #fff7ed;
+  border: 1px solid #fdba74;
+  color: #c2410c;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.suspend-queue-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 18px;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  color: #b45309;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.suspend-queue-btn:hover {
+  background: #fef3c7;
 }
 </style>

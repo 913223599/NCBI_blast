@@ -58,6 +58,14 @@ function statusLabel(status: string): string {
         <div class="h-footer">
           <span class="h-time">{{ new Date(job.created_at * 1000).toLocaleString() }}</span>
           <div class="h-actions" @click.stop>
+            <button
+              v-if="job.status === 'pending' || job.status === 'running'"
+              type="button"
+              class="btn-mini danger"
+              @click="store.cancelJobById(job.job_id)"
+            >
+              {{ job.status === 'pending' ? '取消排队' : '终止' }}
+            </button>
             <button type="button" class="btn-mini" @click="store.applyConfigFromJob(job)">复用参数</button>
             <button type="button" class="btn-mini danger" @click="store.deleteHistoryJob(job.job_id)">删除</button>
           </div>

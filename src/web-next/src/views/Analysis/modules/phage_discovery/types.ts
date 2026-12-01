@@ -276,6 +276,8 @@ export interface PhageQueueTaskItem {
 export interface PhageQueueSnapshot {
   max_workers: number
   is_busy?: boolean
+  paused?: boolean
+  is_paused?: boolean
   running: string[]
   queued: string[]
   running_count: number

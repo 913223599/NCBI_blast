@@ -122,13 +122,15 @@ class PanGenomicsManager:
             req,
             {"task_name": task_name},
         )
+        is_busy_now = bool(enqueue_info.get("is_busy", False)) or self.queue.is_paused
         return {
             "success": True,
             "task_id": resolved_task_id,
             "task_name": task_name,
             "status": "queued",
             "queue_position": int(enqueue_info.get("queue_position", 1)),
-            "is_busy": bool(enqueue_info.get("is_busy", False)),
+            "is_busy": is_busy_now,
+            "is_paused": self.queue.is_paused,
             "running_count": int(enqueue_info.get("running_count", 0)),
             "queued_count": int(enqueue_info.get("queued_count", 1)),
             "message": "泛基因组分析任务已加入调度队列",

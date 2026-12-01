@@ -178,12 +178,14 @@ class PhageDiscoveryManager:
             "device_fallback": requested_dev == "cuda" and not env["cuda_available"],
         }
         enqueue_info = await self.queue.enqueue(task_id, req, context)
+        is_busy_now = bool(enqueue_info.get("is_busy", False)) or self.queue.is_paused
 
         return {
             "task_id": task_id,
             "status": "queued",
             "queue_position": enqueue_info.get("queue_position", 1),
-            "is_busy": bool(enqueue_info.get("is_busy", False)),
+            "is_busy": is_busy_now,
+            "is_paused": self.queue.is_paused,
             "running_count": int(enqueue_info.get("running_count", 0)),
             "queued_count": int(enqueue_info.get("queued_count", 1)),
             "model": model_info,

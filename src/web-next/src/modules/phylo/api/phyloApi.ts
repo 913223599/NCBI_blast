@@ -12,6 +12,7 @@ import type {
   LabelFormatType,
   PhyloJobConfig,
   PhyloJobRecord,
+  PhyloQueueSnapshot,
   PublicationFigureRequest,
   PublicationRenderResponse,
   ReferenceCandidate,
@@ -214,6 +215,22 @@ export const phyloApi = {
       throw new Error(`获取 iTOL 树文本失败 (HTTP ${resp.status})`)
     }
     return resp.text()
+  },
+
+  async getQueueStatus(): Promise<PhyloQueueSnapshot> {
+    const data = await apiGet<PhyloQueueSnapshot>('/api/phylo/queue/status')
+    if (data && Array.isArray(data.queued_jobs)) {
+      return data
+    }
+    return {
+      max_concurrent_jobs: 1,
+      max_queue_size: 20,
+      is_busy: false,
+      running_count: 0,
+      queued_count: 0,
+      running_jobs: [],
+      queued_jobs: [],
+    }
   },
 
   subscribeEvents(

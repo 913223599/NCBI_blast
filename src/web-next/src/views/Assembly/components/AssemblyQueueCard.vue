@@ -2,9 +2,10 @@
 /**
  * AssemblyQueueCard - 基因组拼接任务排队等待卡片
  */
+import { computed } from 'vue';
 import type { AssemblyTaskItem, AssemblyQueueStatus } from '../types';
 
-defineProps<{
+const props = defineProps<{
   task: AssemblyTaskItem;
   queueStatus: AssemblyQueueStatus | null;
 }>();
@@ -12,7 +13,13 @@ defineProps<{
 const emit = defineEmits<{
   (e: 'cancel'): void;
   (e: 'start-new'): void;
+  (e: 'pause-queue'): void;
+  (e: 'resume-queue'): void;
 }>();
+
+const isQueuePaused = computed(() =>
+  Boolean(props.queueStatus?.is_paused || props.queueStatus?.paused)
+);
 </script>
 
 <template>
@@ -30,7 +37,8 @@ const emit = defineEmits<{
       </div>
 
       <!-- 排队文案 -->
-      <h3 class="queue-title">拼接任务正在排队中</h3>
+      <div v-if="isQueuePaused" class="queue-paused-pill">队列已挂起（暂停派发新任务）</div>
+      <h3 class="queue-title">{{ isQueuePaused ? '拼接任务已挂起等待' : '拼接任务正在排队中' }}</h3>
       <p class="queue-subtitle">
         当前任务: <span class="highlight-name">{{ task.name }}</span>
       </p>
@@ -53,6 +61,9 @@ const emit = defineEmits<{
       <!-- 操作按钮 -->
       <div class="queue-actions">
         <button type="button" class="btn-cancel" @click="emit('cancel')">取消排队</button>
+        <button type="button" class="btn-suspend" @click="isQueuePaused ? emit('resume-queue') : emit('pause-queue')">
+          {{ isQueuePaused ? '恢复队列派发' : '挂起排队队列' }}
+        </button>
         <button type="button" class="btn-new" @click="emit('start-new')">创建其他任务</button>
       </div>
     </div>
@@ -92,6 +103,7 @@ const emit = defineEmits<{
   justify-content: center;
   margin-bottom: 6px;
 }
+
 .queue-icon-circle {
   width: 64px;
   height: 64px;
@@ -102,6 +114,7 @@ const emit = defineEmits<{
   justify-content: center;
   z-index: 2;
 }
+
 .pulse-ring {
   position: absolute;
   width: 100%;
@@ -110,9 +123,17 @@ const emit = defineEmits<{
   background: rgba(245, 158, 11, 0.2);
   animation: pulse-wave 2s infinite ease-out;
 }
+
 @keyframes pulse-wave {
-  0% { transform: scale(0.8); opacity: 0.8; }
-  100% { transform: scale(1.4); opacity: 0; }
+  0% {
+    transform: scale(0.8);
+    opacity: 0.8;
+  }
+
+  100% {
+    transform: scale(1.4);
+    opacity: 0;
+  }
 }
 
 .queue-title {
@@ -121,11 +142,13 @@ const emit = defineEmits<{
   color: #92400e;
   margin: 0;
 }
+
 .queue-subtitle {
   font-size: 0.85rem;
   color: #64748b;
   margin: 0;
 }
+
 .highlight-name {
   font-weight: 600;
   color: #1e293b;
@@ -137,7 +160,9 @@ const emit = defineEmits<{
   margin: 10px 0;
   width: 100%;
 }
-.queue-position-box, .running-info-box {
+
+.queue-position-box,
+.running-info-box {
   flex: 1;
   background: #fffbeb;
   border: 1px solid #fef3c7;
@@ -147,16 +172,20 @@ const emit = defineEmits<{
   flex-direction: column;
   gap: 4px;
 }
-.pos-label, .run-label {
+
+.pos-label,
+.run-label {
   font-size: 0.7rem;
   color: #b45309;
   font-weight: 600;
 }
+
 .pos-number {
   font-size: 1.5rem;
   font-weight: 800;
   color: #d97706;
 }
+
 .run-name {
   font-size: 0.85rem;
   font-weight: 600;
@@ -179,7 +208,9 @@ const emit = defineEmits<{
   margin-top: 12px;
   width: 100%;
 }
-.btn-cancel, .btn-new {
+
+.btn-cancel,
+.btn-new {
   flex: 1;
   height: 40px;
   border-radius: 8px;
@@ -188,22 +219,46 @@ const emit = defineEmits<{
   cursor: pointer;
   transition: all 0.2s;
 }
+
 .btn-cancel {
   background: #f1f5f9;
   border: 1px solid #e2e8f0;
   color: #475569;
 }
+
 .btn-cancel:hover {
   background: #fee2e2;
   color: #ef4444;
   border-color: #fca5a5;
 }
+
 .btn-new {
   background: #2563eb;
   border: none;
   color: white;
 }
+
 .btn-new:hover {
   background: #1d4ed8;
+}
+
+.queue-paused-pill {
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: #fff7ed;
+  border: 1px solid #fdba74;
+  color: #c2410c;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.btn-suspend {
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  color: #b45309;
+}
+
+.btn-suspend:hover {
+  background: #fef3c7;
 }
 </style>

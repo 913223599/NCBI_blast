@@ -102,6 +102,34 @@ def _install_windows_asyncio_log_filters() -> None:
     _asyncio_filters_installed = True
 
 
+def _reset_all_interrupted_task_dbs() -> None:
+    """进程退出前统一重置所有队列持久化数据库中的未完结任务，防止残留僵尸态。"""
+    try:
+        from ..core.assembly_db import assembly_db
+        assembly_db.reset_interrupted_tasks()
+    except Exception as exc:
+        logger.debug("关闭时重置 AssemblyDB 失败: %s", exc)
+
+    db_specs = (
+        ("src.analysis.annotation.db", "annotation_db"),
+        ("src.analysis.phage_finder.db", "phage_discovery_db"),
+        ("src.analysis.phage_structure.db", "phage_structure_db"),
+        ("src.analysis.pan_genomics.db", "pan_genomics_db"),
+    )
+    for mod_path, attr_name in db_specs:
+        try:
+            mod = __import__(mod_path, fromlist=[attr_name])
+            getattr(mod, attr_name).reset_interrupted_tasks()
+        except Exception as exc:
+            logger.debug("关闭时重置 %s 失败: %s", attr_name, exc)
+
+    try:
+        from ..phylo.storage.archive_store import get_phylo_store
+        get_phylo_store().recover_interrupted_jobs()
+    except Exception as exc:
+        logger.debug("关闭时重置 PhyloArchiveStore 失败: %s", exc)
+
+
 def install_process_runtime_hooks() -> None:
     """
     显式安装服务端运行时钩子（信号处理、Windows asyncio 过滤器与进程启动标记）。
@@ -114,7 +142,8 @@ def install_process_runtime_hooks() -> None:
         return
     if sys.platform.startswith("win"):
         def handle_exit(sig, _frame):
-            logger.info(f"接收到信号 {sig}，正在强制清理 WSL 环境...")
+            logger.info(f"接收到信号 {sig}，正在重置未完结任务并清理环境...")
+            _reset_all_interrupted_task_dbs()
             try:
                 from src.assembly.env.wsl_manager import WSLManager
                 WSLManager.shutdown_distro()
@@ -140,7 +169,8 @@ def _spawn_managed_bg_task(bg_tasks: set[asyncio.Task], coro, label: str) -> asy
     return task
 
 
-def _start_core_engines_and_queues(app: FastAPI, bg_tasks: set[asyncio.Task]) -> None:
+async def _start_core_engines_and_queues(app: FastAPI, bg_tasks: set[asyncio.Task]) -> None:
+    del app, bg_tasks
     try:
         from ..utils.translation.translation_data_manager import get_translation_data_manager
         get_translation_data_manager().preload()
@@ -150,14 +180,23 @@ def _start_core_engines_and_queues(app: FastAPI, bg_tasks: set[asyncio.Task]) ->
     try:
         from ..blast.manager import get_blast_manager
         mgr = get_blast_manager()
-        mgr.result_listeners.append(_on_blast_result)
+        if _on_blast_result not in mgr.result_listeners:
+            mgr.result_listeners.append(_on_blast_result)
         logger.info("[INIT] BLAST 引擎与事件总线已全速激活")
     except Exception as eb:
         logger.error(f"BLAST 引擎启动失败: {eb}")
 
+    try:
+        from ..phylo.storage.archive_store import get_phylo_store
+        recovered_phylo = get_phylo_store().recover_interrupted_jobs()
+        if recovered_phylo > 0:
+            logger.info(f"[INIT] Phylo 启动自愈重置 {recovered_phylo} 个中断任务")
+    except Exception as exc:
+        logger.error(f"Phylo 启动自愈失败: {exc}")
+
     from .routes.assembly import execute_assembly_pipeline
     from .utils.persistent_queue import persistent_queue
-    _spawn_managed_bg_task(bg_tasks, persistent_queue.start_workers(execute_assembly_pipeline), "assembly_queue")
+    await persistent_queue.start_workers(execute_assembly_pipeline)
     logger.info("Assembly 持久化串行队列引擎已启动 (max_workers=1)")
 
     queue_registrations = (
@@ -169,7 +208,7 @@ def _start_core_engines_and_queues(app: FastAPI, bg_tasks: set[asyncio.Task]) ->
     for mod_path, getter_name, task_label, ready_msg in queue_registrations:
         try:
             mod = __import__(mod_path, fromlist=[getter_name])
-            _spawn_managed_bg_task(bg_tasks, getattr(mod, getter_name)().initialize_queue_worker(), task_label)
+            await getattr(mod, getter_name)().initialize_queue_worker()
             logger.info(f"[INIT] {ready_msg}")
         except Exception as exc:
             logger.error(f"{task_label} 队列引擎启动失败: {exc}")
@@ -246,6 +285,27 @@ def _init_headless_browser_on_startup(bg_tasks: set[asyncio.Task]) -> None:
 
 
 async def _shutdown_runtime_services(bg_tasks: set[asyncio.Task]) -> None:
+    try:
+        from .utils.persistent_queue import persistent_queue
+        await persistent_queue.stop_workers()
+    except Exception as exc:
+        logger.debug("停止 Assembly 队列协程失败: %s", exc)
+
+    queue_singletons = (
+        ("src.analysis.annotation.queue", "annotation_queue"),
+        ("src.analysis.phage_finder.queue", "phage_discovery_queue"),
+        ("src.analysis.phage_structure.queue", "phage_structure_queue"),
+        ("src.analysis.pan_genomics.queue", "pan_genomics_queue"),
+    )
+    for mod_path, attr_name in queue_singletons:
+        try:
+            mod = __import__(mod_path, fromlist=[attr_name])
+            await getattr(mod, attr_name).stop_workers()
+        except Exception as exc:
+            logger.debug("停止 %s 队列协程失败: %s", attr_name, exc)
+
+    _reset_all_interrupted_task_dbs()
+
     for task in list(bg_tasks):
         if not task.done():
             task.cancel()
@@ -287,7 +347,7 @@ async def lifespan(app: FastAPI):
     bg_tasks: set[asyncio.Task] = set()
     app.state.bg_tasks = bg_tasks
 
-    _start_core_engines_and_queues(app, bg_tasks)
+    await _start_core_engines_and_queues(app, bg_tasks)
     _init_lan_and_wsl(app)
     _init_headless_browser_on_startup(bg_tasks)
 

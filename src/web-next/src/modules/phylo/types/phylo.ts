@@ -290,6 +290,7 @@ export interface PhyloJobRecord {
   started_at: number | null
   finished_at: number | null
   elapsed_sec: number
+  queue_position?: number | null
   eta_seconds?: number | null
   eta_updated_at?: number | null
   substage_label?: string
@@ -394,4 +395,28 @@ export interface ItolPullResponse {
   size_bytes: number
   download_url: string
   itol_tree_url: string
+}
+
+export interface PhyloQueueJobItem {
+  job_id: string
+  title: string
+  status: string
+  queue_position: number
+  created_at: number
+}
+
+export interface PhyloQueueSnapshot {
+  max_concurrent_jobs: number
+  max_queue_size: number
+  is_busy: boolean
+  running_count: number
+  queued_count: number
+  running_jobs: Array<{
+    job_id: string
+    title: string
+    status: string
+    progress?: number
+    current_stage?: string
+  }>
+  queued_jobs: PhyloQueueJobItem[]
 }

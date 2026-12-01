@@ -9,6 +9,7 @@ import logging
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
+from ...core.broadcaster import broadcaster
 from .types import AnnotationRunRequest
 from .db import annotation_db
 from .pipeline import AnnotationPipeline
@@ -107,9 +108,15 @@ class AnnotationManager:
 
     async def submit_task(self, req: AnnotationRunRequest) -> Dict[str, Any]:
         """提交注释任务至持久化调度队列"""
+        await annotation_queue.ensure_workers_started(self.execute_pipeline_task)
         task_id = f"ANNO_{os.urandom(4).hex().upper()}"
         task_name = req.task_name or f"Annotation_{task_id}"
-        
+        was_busy = (
+            annotation_queue.current_task_id is not None
+            or annotation_queue.get_queue_size() > 0
+            or annotation_queue.is_paused
+        )
+
         # 1. 注册到数据库，标记为 queued 状态
         annotation_db.create_task(
             task_id=task_id,
@@ -128,14 +135,20 @@ class AnnotationManager:
             "req": req
         }
         enqueue_res = await annotation_queue.add_task(payload)
+        is_running_now = annotation_queue.current_task_id == task_id
+        is_busy_now = (not is_running_now) and bool(
+            was_busy or annotation_queue.is_paused or enqueue_res.get("position", 1) > 1
+        )
 
         return {
             "success": True,
             "task_id": task_id,
             "task_name": task_name,
             "position": enqueue_res.get("position", 1),
-            "status": "queued",
-            "message": "注释任务已成功加入等待队列"
+            "status": "queued" if is_busy_now else "running",
+            "is_busy": is_busy_now,
+            "is_paused": annotation_queue.is_paused,
+            "message": "注释任务已成功加入等待队列",
         }
 
     async def execute_pipeline_task(self, payload: Dict[str, Any]):
@@ -165,15 +178,43 @@ class AnnotationManager:
                 del self._active_pipelines[task_id]
 
     def cancel_task(self, task_id: str) -> bool:
-        """取消排队中或正在运行的任务"""
-        # 1. 尝试从等待队列中移出
+        """取消排队中、正在运行或数据库残留未完结的注释任务"""
+        # 1. 尝试从等待队列中移出（含 DB 孤儿排队任务兜底）
         if annotation_queue.remove_task_from_queue(task_id):
             return True
 
-        # 2. 若正在执行，发送取消指令
+        # 2. 若正在执行或处于出队竞态窗口，发送取消指令并标记终态
         if task_id in self._active_pipelines:
             self._active_pipelines[task_id].cancel()
+            annotation_queue.mark_cancelled(task_id)
             annotation_db.mark_cancelled(task_id)
+            broadcaster.broadcast_sync(
+                "annotation_cancelled",
+                {"task_id": task_id, "status": "cancelled", "message": "注释任务已取消"},
+            )
+            annotation_queue._schedule_broadcast()
+            return True
+
+        if task_id == annotation_queue.current_task_id:
+            annotation_queue.mark_cancelled(task_id)
+            annotation_db.mark_cancelled(task_id)
+            broadcaster.broadcast_sync(
+                "annotation_cancelled",
+                {"task_id": task_id, "status": "cancelled", "message": "注释任务已取消"},
+            )
+            annotation_queue._schedule_broadcast()
+            return True
+
+        # 3. DB 兜底：存在非终态历史僵尸任务（queued/pending/running）
+        db_task = annotation_db.get_task(task_id)
+        if db_task and db_task.get("status") in ("queued", "pending", "running"):
+            annotation_queue.mark_cancelled(task_id)
+            annotation_db.mark_cancelled(task_id)
+            broadcaster.broadcast_sync(
+                "annotation_cancelled",
+                {"task_id": task_id, "status": "cancelled", "message": "注释任务已取消"},
+            )
+            annotation_queue._schedule_broadcast()
             return True
 
         return False
@@ -182,15 +223,24 @@ class AnnotationManager:
         """获取当前排队与运行状态快照"""
         return await annotation_queue.get_queue_status()
 
+    def pause_queue(self) -> Dict[str, Any]:
+        """挂起注释队列等待中任务派发。"""
+        annotation_queue.pause()
+        return annotation_queue.get_queue_snapshot()
+
+    def resume_queue(self) -> Dict[str, Any]:
+        """恢复注释队列任务派发。"""
+        annotation_queue.resume()
+        return annotation_queue.get_queue_snapshot()
+
     def reorder_queue(self, task_ids: List[str]):
         """调整等待队列排队顺序"""
         annotation_queue.reorder_queue(task_ids)
 
     def list_history(self, limit: int = 200) -> List[Dict[str, Any]]:
-        """获取注释历史列表并自动纠正完成态任务"""
+        """获取注释历史列表并自动纠正完成态任务与权威排队位次"""
         tasks = annotation_db.list_tasks(limit=limit)
-        incomplete = annotation_db.get_incomplete_tasks()
-        waiting_ids = [t["task_id"] for t in incomplete if t["status"] == "queued"]
+        waiting_ids = annotation_queue.get_waiting_ids()
         
         for t in tasks:
             if t.get("status") == "running" and t.get("progress", 0) >= 100:
@@ -205,8 +255,7 @@ class AnnotationManager:
                     )
                 except Exception as _exc:
                     logger.warning("注释历史任务状态同步至 DB 失败: %s", _exc)
-            elif t.get("status") == "queued":
-                # 计算排队位置
+            elif t.get("status") in ("queued", "pending"):
                 if t["task_id"] in waiting_ids:
                     t["position"] = waiting_ids.index(t["task_id"]) + 1
                 else:
@@ -433,6 +482,8 @@ class AnnotationManager:
 
     def delete_task(self, task_id: str) -> bool:
         """删除任务（含结果目录与数据库记录）"""
+        annotation_queue.remove_task_from_queue(task_id)
+        annotation_queue.mark_cancelled(task_id)
         # 1. 取消正在运行的任务
         if task_id in self._active_pipelines:
             self._active_pipelines[task_id].cancel()

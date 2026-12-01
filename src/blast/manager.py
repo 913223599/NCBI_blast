@@ -323,16 +323,9 @@ class BlastManager:
             # -------------------------------------------------------------
             # 持久化恢复逻辑 (Persistence Recovery Logic)
             # -------------------------------------------------------------
-            
-            # 1. 恢复排队 (Resume Pending)
-            if t.status == TaskStatus.PENDING:
-                self.logger.info(f"Resuming pending task on startup: {t.task_id}")
-                self.scheduler.submit(t)
-
-            # 2. 处理异常中断 (Handle Interrupted)
-            elif t.status == TaskStatus.RUNNING:
-                self.logger.warning(f"Found interrupted task: {t.task_id}. Marking as CANCELLED for resumption.")
-                # 将中断任务标记为 CANCELLED，以便用户通过“继续分析”恢复
+            raw_status = str(t_data.get("status") or "").strip().lower()
+            if t.status in (TaskStatus.RUNNING, TaskStatus.PENDING, TaskStatus.PAUSED) or raw_status in ("queued", "pending", "running", "paused"):
+                self.logger.warning(f"Found interrupted task: {t.task_id} (status={raw_status}). Marking as CANCELLED.")
                 t.status = TaskStatus.CANCELLED
                 t.error = "任务异常中断 (应用重启)"
                 t.end_time = datetime.now()
@@ -501,6 +494,9 @@ class BlastManager:
 
     def _run_task(self, task: BlastTask):
         """Internal execution loop using the new Pipe Engine."""
+        if task.status in (TaskStatus.CANCELLED, TaskStatus.PAUSED):
+            self.logger.info(f"Skipping task {task.task_id} with status {task.status}")
+            return
         try:
             task.transition_to(TaskStatus.RUNNING)
             self.store.save_task(task)
@@ -560,6 +556,10 @@ class BlastManager:
             engine.result_callback = on_result
             engine.run(sequences)
 
+            if task.status in (TaskStatus.CANCELLED, TaskStatus.PAUSED):
+                self.store.save_task(task)
+                return
+
             task.transition_to(TaskStatus.COMPLETED)
             self.store.save_task(task)
 
@@ -574,24 +574,42 @@ class BlastManager:
             self.store.save_task(task)
 
     def stop_task(self, task_id: str):
-        """Request cancellation of a running task."""
+        """Request cancellation of a running, queued, or DB-orphaned task."""
         with self._lock:
             if task_id in self.tasks:
                 task = self.tasks[task_id]
                 if task.engine:
                     task.engine.cancel()
-                
-                # 使用 transition
                 task.transition_to(TaskStatus.CANCELLED)
                 self.store.save_task(task)
+                return
+
+            for row in self.store.load_all_tasks():
+                if row.get("task_id") == task_id and str(row.get("status") or "").lower() in (
+                    "running",
+                    "pending",
+                    "paused",
+                    "queued",
+                ):
+                    task = BlastTask(task_id, json.loads(row.get("params") or "{}"))
+                    task.progress = int(row.get("progress") or 0)
+                    task.status = TaskStatus.CANCELLED
+                    task.error = "已取消"
+                    task.end_time = datetime.now()
+                    self.tasks[task_id] = task
+                    self.store.save_task(task)
+                    break
 
     def pause_task(self, task_id: str):
-        """Request pause of a running task."""
+        """Request pause of a running or pending task."""
         with self._lock:
             if task_id in self.tasks:
                 task = self.tasks[task_id]
                 if task.status == TaskStatus.RUNNING and task.engine:
                     task.engine.pause()
+                    task.transition_to(TaskStatus.PAUSED)
+                    self.store.save_task(task)
+                elif task.status == TaskStatus.PENDING:
                     task.transition_to(TaskStatus.PAUSED)
                     self.store.save_task(task)
 

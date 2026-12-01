@@ -44,6 +44,7 @@ const currentDiversityTaskId = ref<string>('')
 
 function statusLabel(s: string): string {
   const m: Record<string, string> = {
+    pending: t('blast.status.queued'),
     queued: t('blast.status.queued'),
     running: t('blast.status.running'),
     done: t('blast.status.done'),
@@ -222,12 +223,12 @@ defineExpose({
         <div class="meta">
           <span class="status" :class="t.status">{{ statusLabel(t.status) }}</span>
         </div>
-        <div class="progress-bar-container" v-if="['running', 'paused', 'queued', 'error', 'failed', 'cancelled'].includes(t.status)">
+        <div class="progress-bar-container" v-if="['running', 'paused', 'queued', 'pending', 'error', 'failed', 'cancelled'].includes(t.status)">
           <div class="progress-bar-fill" :style="{ width: t.progress + '%' }"></div>
           <span class="progress-text">{{ t.progress }}%</span>
         </div>
         <div class="card-actions">
-          <button type="button" v-if="t.status === 'running'" title="暂停" @click.stop="emit('pauseTask', t.taskId, $event)">
+          <button type="button" v-if="['running', 'pending', 'queued'].includes(t.status)" :title="t.status === 'running' ? '暂停' : '挂起排队'" @click.stop="emit('pauseTask', t.taskId, $event)">
             <svg class="action-icon-svg" viewBox="0 0 20 20" fill="currentColor">
               <path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zM7 8a1 1 0 012 0v4a1 1 0 11-2 0V8zm5-1a1 1 0 00-1 1v4a1 1 0 102 0V8a1 1 0 00-1-1z" clip-rule="evenodd"/>
             </svg>
@@ -237,7 +238,7 @@ defineExpose({
               <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM9.555 7.168A1 1 0 008 8v4a1 1 0 001.555.832l3-2a1 1 0 000-1.664l-3-2z" clip-rule="evenodd"/>
             </svg>
           </button>
-          <button type="button" v-if="['running', 'paused', 'queued'].includes(t.status)" title="取消" @click.stop="emit('stopTask', t.taskId, $event)">
+          <button type="button" v-if="['running', 'paused', 'queued', 'pending'].includes(t.status)" title="取消" @click.stop="emit('stopTask', t.taskId, $event)">
             <svg class="action-icon-svg" viewBox="0 0 20 20" fill="currentColor">
               <path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8 7a1 1 0 00-1 1v4a1 1 0 001 1h4a1 1 0 001-1V8a1 1 0 00-1-1H8z" clip-rule="evenodd"/>
             </svg>

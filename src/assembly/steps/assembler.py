@@ -376,6 +376,11 @@ class AssemblerStep(BaseAssemblyStep):
 
         self._sync_assembly_outputs(safe_work_dir, out_dir, assembly_fasta)
 
+        if getattr(self.context, "is_aborted", False):
+            self.logger.warning("NGCS 组装已被用户中止，跳过失败诊断")
+            self.status = "aborted"
+            return False
+
         if returncode == 0 and assembly_fasta.exists() and assembly_fasta.stat().st_size > 0:
             self.logger.info(f"NGCS 组装成功生成 FASTA 产物: {assembly_fasta}")
             self.context.update("assembly_fasta", assembly_fasta)

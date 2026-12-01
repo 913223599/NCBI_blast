@@ -370,6 +370,8 @@ export interface StructureTaskHistoryItem {
 export interface StructureQueueSnapshot {
   max_workers?: number
   is_busy?: boolean
+  paused?: boolean
+  is_paused?: boolean
   running: string[]
   queued: string[]
   running_count: number

@@ -79,8 +79,12 @@ class AssemblyManager:
 
         self.logger.info(f"启动 NGCS 基因组组装任务: {task_id} | 样本类型: {sample_type}")
 
-        # 1. 确保数据库初始任务记录存在
-        if not assembly_db.get_task(task_id):
+        # 1. 确保数据库初始任务记录存在；若在派发前已被取消则直接中止
+        existing = assembly_db.get_task(task_id)
+        if existing and existing.get("status") in ("aborted", "cancelled"):
+            self.logger.info(f"任务 {task_id} 在启动前已取消，跳过执行")
+            return {"status": "aborted", "task_id": task_id}
+        if not existing:
             sample_name = config.get("name") or task_id
             tech_val = config.get("tech") or "NGS"
             assembly_db.create_task(task_id, sample_name, task_id, sample_type, tech_val, config)
@@ -111,9 +115,11 @@ class AssemblyManager:
         # 单调递增保护锁：记录当前任务已报告的最大进度，防止回退
         current_max_progress = 0.0
 
-        # 进度与状态广播回调 (线程安全派发，单调递增保护)
+        # 进度与状态广播回调 (线程安全派发，单调递增保护；中止态直接忽略)
         def on_step_progress(progress_val: float, desc_text: Optional[str] = None):
             nonlocal current_max_progress
+            if getattr(ctx, "is_aborted", False):
+                return
             desc = desc_text or "计算中..."
             safe_progress = max(current_max_progress, float(progress_val))
             current_max_progress = safe_progress

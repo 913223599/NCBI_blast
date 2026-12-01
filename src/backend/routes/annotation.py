@@ -58,6 +58,22 @@ async def reorder_annotation_queue(req: Dict[str, Any]):
     return {"success": True, "message": "队列排队顺序已更新"}
 
 
+@router.post("/queue/pause")
+async def pause_annotation_queue():
+    """挂起功能注释等待队列新任务派发"""
+    manager = get_annotation_manager()
+    status = manager.pause_queue()
+    return {"success": True, "data": status}
+
+
+@router.post("/queue/resume")
+async def resume_annotation_queue():
+    """恢复功能注释等待队列新任务派发"""
+    manager = get_annotation_manager()
+    status = manager.resume_queue()
+    return {"success": True, "data": status}
+
+
 @router.get("/history")
 async def get_annotation_history(limit: int = 200):
     """获取所有注释历史任务列表"""

@@ -150,14 +150,27 @@ class AssemblyDB(BaseTaskDB):
         status: str = "running",
         error: Optional[str] = None,
     ) -> None:
-        """更新任务实时进度与步骤"""
+        """更新任务实时进度与步骤（若状态为 running 且任务已处于终态，拒绝倒退覆盖）。"""
         now = float(self._now_value())
         recorded_step = f"{step}: {error}" if error and step != error else step
         with closing(self._connect()) as conn:
-            conn.execute(
-                "UPDATE assembly_tasks SET last_step = ?, progress = ?, status = ?, updated_at = ? WHERE id = ?",
-                (recorded_step, progress, status, now, task_id),
-            )
+            if status == "running":
+                conn.execute(
+                    """
+                    UPDATE assembly_tasks
+                    SET last_step = CASE WHEN status IN ('completed', 'failed', 'aborted', 'cancelled') THEN last_step ELSE ? END,
+                        progress = CASE WHEN status IN ('completed', 'failed', 'aborted', 'cancelled') THEN progress ELSE ? END,
+                        status = CASE WHEN status IN ('completed', 'failed', 'aborted', 'cancelled') THEN status ELSE ? END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (recorded_step, progress, status, now, task_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE assembly_tasks SET last_step = ?, progress = ?, status = ?, updated_at = ? WHERE id = ?",
+                    (recorded_step, progress, status, now, task_id),
+                )
             conn.commit()
 
     def update_task_metrics(

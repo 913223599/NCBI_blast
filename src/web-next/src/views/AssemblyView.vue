@@ -32,6 +32,8 @@ const {
   submitTask,
   loadTaskResult,
   cancelTask,
+  pauseQueue,
+  resumeQueue,
   deleteTask,
   downloadFasta,
   openFolder
@@ -241,6 +243,8 @@ async function handleDeleteTask(taskId: string) {
         :task="currentTask"
         :queue-status="queueStatus"
         @cancel="cancelTask(currentTask.id)"
+        @pause-queue="pauseQueue"
+        @resume-queue="resumeQueue"
         @start-new="onStartNew"
       />
     </template>

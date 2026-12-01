@@ -46,6 +46,8 @@ const {
   selectTask,
   startNewTask,
   cancelTask,
+  pauseQueue,
+  resumeQueue,
   deleteTask,
   downloadFile,
   openResultsFolder,
@@ -321,6 +323,8 @@ function handleOpenStructure(regionIndex?: number): void {
         :task="currentTask"
         :queue-status="queueStatus"
         @cancel="cancelTask(currentTask.task_id)"
+        @pause-queue="pauseQueue"
+        @resume-queue="resumeQueue"
         @start-new="startNewTask"
       />
     </template>

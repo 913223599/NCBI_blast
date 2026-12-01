@@ -148,9 +148,9 @@ class PanGenomicsDB(BaseTaskDB):
             return [dict(r) for r in rows]
 
     def reset_interrupted_tasks(self, exclude_task_ids: Optional[List[str]] = None) -> int:
-        """服务重启安全自愈：将此前处于 running 或 queued 的遗留任务标记为 cancelled。"""
+        """服务重启安全自愈：将此前处于 running/queued/pending 的遗留任务标记为 cancelled。"""
         return self._reset_interrupted_with_statuses(
-            statuses=("running", "queued"),
+            statuses=("running", "queued", "pending"),
             step_label="服务重启导致中断，已重置",
             exclude_task_ids=exclude_task_ids,
         )

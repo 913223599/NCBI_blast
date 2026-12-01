@@ -472,6 +472,26 @@ export const useTaskCenterStore = defineStore('taskCenter', () => {
         })
         return
       }
+      case 'annotation_cancelled': {
+        const id = readString(obj, ['task_id', 'id'])
+        if (!id) return
+        upsertTask('annotation', id, {
+          status: 'cancelled',
+          stageText: readString(obj, ['message', 'error'], '已取消'),
+          canCancel: false,
+        })
+        return
+      }
+      case 'annotation_error': {
+        const id = readString(obj, ['task_id', 'id'])
+        if (!id) return
+        upsertTask('annotation', id, {
+          status: 'failed',
+          stageText: readString(obj, ['error', 'message'], '注释执行失败'),
+          canCancel: false,
+        })
+        return
+      }
 
       case 'phage_discovery_queue_update':
         reconcileEngineSnapshot('phage_discovery', parseQueueSnapshot('phage_discovery', payload))
@@ -748,9 +768,9 @@ export const useTaskCenterStore = defineStore('taskCenter', () => {
     }
 
     try {
-      const res = await apiPost<{ success?: boolean; error?: string }>(endpoint)
-      if (res && res.success === false) {
-        lastError.value = res.error ?? '取消任务失败'
+      const res = await apiPost<{ success?: boolean; status?: string; error?: string; detail?: string }>(endpoint)
+      if (res && (res.success === false || res.status === 'not_found')) {
+        lastError.value = res.error ?? res.detail ?? '取消任务失败'
         logger.warn(`取消任务失败 (${item.uid}):`, lastError.value)
         return false
       }

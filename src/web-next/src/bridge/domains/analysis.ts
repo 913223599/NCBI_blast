@@ -43,6 +43,14 @@ export const analysisDomain = {
     return await apiGet('/api/analysis/annotation/queue/status')
   },
 
+  async pause_annotation_queue() {
+    return await apiPost('/api/analysis/annotation/queue/pause')
+  },
+
+  async resume_annotation_queue() {
+    return await apiPost('/api/analysis/annotation/queue/resume')
+  },
+
   async reorder_annotation_queue(taskIds: string[]) {
     return await apiPost('/api/analysis/annotation/queue/reorder', { task_ids: taskIds })
   },
@@ -90,6 +98,14 @@ export const analysisDomain = {
 
   async get_phage_discovery_queue_status() {
     return await apiGet('/api/analysis/phage_discovery/queue/status')
+  },
+
+  async pause_phage_discovery_queue() {
+    return await apiPost('/api/analysis/phage_discovery/queue/pause')
+  },
+
+  async resume_phage_discovery_queue() {
+    return await apiPost('/api/analysis/phage_discovery/queue/resume')
   },
 
   async get_phage_discovery_history(limit: number = 100) {
@@ -191,6 +207,14 @@ export const analysisDomain = {
     return await apiGet('/api/analysis/phage_structure/queue/status')
   },
 
+  async pause_phage_structure_queue() {
+    return await apiPost('/api/analysis/phage_structure/queue/pause')
+  },
+
+  async resume_phage_structure_queue() {
+    return await apiPost('/api/analysis/phage_structure/queue/resume')
+  },
+
   async get_phage_structure_history(limit: number = 100) {
     return await apiGet(`/api/analysis/phage_structure/history?limit=${limit}`)
   },
@@ -232,6 +256,14 @@ export const analysisDomain = {
 
   async get_pan_genomics_result(taskId: string) {
     return await apiGet(`/api/analysis/pan_genomics/${taskId}/result`)
+  },
+
+  async pause_pan_genomics_queue() {
+    return await apiPost('/api/analysis/pan_genomics/queue/pause')
+  },
+
+  async resume_pan_genomics_queue() {
+    return await apiPost('/api/analysis/pan_genomics/queue/resume')
   },
 
   async analyze_sanger_traces(filePaths: string[], trimThreshold: number = 20) {

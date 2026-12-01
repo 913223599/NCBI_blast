@@ -11,15 +11,22 @@ const emit = defineEmits<{
   (e: 'cancel'): void
   (e: 'start-new'): void
   (e: 'view-task', taskId: string): void
+  (e: 'pause-queue'): void
+  (e: 'resume-queue'): void
 }>()
 
+const isQueuePaused = computed(() =>
+  Boolean(props.queueStatus.is_paused || props.queueStatus.paused)
+)
 const runningMeta = computed(() => props.queueStatus.running_tasks?.[0] || null)
 const waitingList = computed(() => props.queueStatus.waiting_tasks || [])
 </script>
 
 <template>
   <div class="queue-card">
-    <div class="queue-badge">自动队列排队等待中</div>
+    <div class="queue-badge" :class="{ paused: isQueuePaused }">
+      {{ isQueuePaused ? '队列已挂起（暂停派发）' : '自动队列排队等待中' }}
+    </div>
     <h3>{{ task.task_name }}</h3>
     <p class="queue-desc">
       当前后台结构预测队列正在依次自动处理（运行中: {{ queueStatus.running_count }}，等待中: {{ queueStatus.queued_count }}）。
@@ -38,7 +45,8 @@ const waitingList = computed(() => props.queueStatus.waiting_tasks || [])
 
     <div v-if="waitingList.length > 1" class="waiting-list-box">
       <div class="wl-head">待运行排队序列 ({{ waitingList.length }})</div>
-      <div v-for="(w, idx) in waitingList.slice(0, 6)" :key="w.task_id" class="wl-row" :class="{ self: w.task_id === task.task_id }">
+      <div v-for="(w, idx) in waitingList.slice(0, 6)" :key="w.task_id" class="wl-row"
+        :class="{ self: w.task_id === task.task_id }">
         <span class="wl-pos">#{{ w.position || idx + 1 }}</span>
         <span class="wl-name">{{ w.task_name }}</span>
         <span v-if="w.task_id === task.task_id" class="wl-self">当前查看</span>
@@ -48,6 +56,9 @@ const waitingList = computed(() => props.queueStatus.waiting_tasks || [])
 
     <div class="queue-actions">
       <button type="button" class="btn-cancel" @click="emit('cancel')">取消排队</button>
+      <button type="button" class="btn-suspend" @click="isQueuePaused ? emit('resume-queue') : emit('pause-queue')">
+        {{ isQueuePaused ? '恢复队列派发' : '挂起排队队列' }}
+      </button>
       <button type="button" class="btn-new" @click="emit('start-new')">继续批量导入</button>
     </div>
   </div>
@@ -224,5 +235,26 @@ h3 {
   background: #eff6ff;
   color: #2563eb;
   border: 1px solid #bfdbfe;
+}
+
+.queue-badge.paused {
+  background: #fff7ed;
+  color: #c2410c;
+  border: 1px solid #fdba74;
+}
+
+.btn-suspend {
+  padding: 8px 18px;
+  border-radius: 8px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+  background: #fffbeb;
+  color: #b45309;
+  border: 1px solid #fcd34d;
+}
+
+.btn-suspend:hover {
+  background: #fef3c7;
 }
 </style>

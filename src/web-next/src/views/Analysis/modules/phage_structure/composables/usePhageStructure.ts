@@ -62,7 +62,7 @@ export function usePhageStructure() {
         waitingMap.set(w.task_id, typeof w.position === 'number' ? w.position : idx + 1)
       })
     } else {
-      ;(snap.queued || []).forEach((tid, idx) => waitingMap.set(tid, idx + 1))
+      ; (snap.queued || []).forEach((tid, idx) => waitingMap.set(tid, idx + 1))
     }
     return { runningIds, waitingMap }
   }
@@ -98,10 +98,10 @@ export function usePhageStructure() {
     isQueueBusyFn: (q, tasks) => {
       const snap = q || DEFAULT_STRUCTURE_QUEUE
       return (
-        Boolean(snap.is_busy) ||
+        Boolean(snap.is_busy || snap.paused || snap.is_paused) ||
         snap.running_count > 0 ||
         snap.queued_count > 0 ||
-        tasks.some((t) => t.status === 'running' || t.status === 'queued')
+        tasks.some((t) => ['running', 'queued', 'pending'].includes(t.status))
       )
     },
     fetchHistoryAndQueue: async () => {
@@ -373,11 +373,93 @@ export function usePhageStructure() {
   }
 
   async function cancelTask(taskId: string): Promise<void> {
+    errorMsg.value = ''
     try {
-      await bridge.cancel_phage_structure_task(taskId)
+      const res = (await bridge.cancel_phage_structure_task(taskId)) as {
+        success?: boolean
+        status?: string
+        error?: string
+        detail?: string
+      } | null
+      if (res?.success === false || res?.status === 'not_found') {
+        errorMsg.value = `取消任务失败: ${res?.error || res?.detail || '未找到目标任务或无法取消'}`
+        return
+      }
+      if (res?.status === 'cancelling') {
+        if (wb.currentTask.value?.task_id === taskId) {
+          wb.currentTask.value.current_step = '正在取消结构预测任务...'
+        }
+      } else {
+        if (wb.currentTask.value?.task_id === taskId) {
+          wb.currentTask.value.status = 'cancelled'
+          wb.currentTask.value.current_step = '任务已取消'
+          wb.isRunning.value = false
+        }
+        const matched = wb.historyTasks.value.find((t) => t.task_id === taskId)
+        if (matched) {
+          matched.status = 'cancelled'
+          matched.current_step = '任务已取消'
+        }
+      }
       await wb.fetchHistory()
     } catch (err) {
       errorMsg.value = `取消任务失败: ${String(err)}`
+    }
+  }
+
+  async function pauseQueue(): Promise<void> {
+    errorMsg.value = ''
+    try {
+      const res = (await bridge.pause_phage_structure_queue?.()) as {
+        success?: boolean
+        error?: string
+        detail?: string
+        data?: StructureQueueSnapshot
+        queue?: StructureQueueSnapshot
+        running_count?: number
+      } | null
+      if (res?.success === false) {
+        errorMsg.value = `挂起队列失败: ${res.error || res.detail || '未知错误'}`
+        return
+      }
+      const snap =
+        res?.queue ??
+        res?.data ??
+        (res && typeof res.running_count === 'number' ? (res as unknown as StructureQueueSnapshot) : null)
+      if (snap) {
+        wb.syncQueueSnapshot(snap)
+      }
+      await wb.fetchHistory()
+    } catch (err) {
+      errorMsg.value = `挂起队列失败: ${String(err)}`
+    }
+  }
+
+  async function resumeQueue(): Promise<void> {
+    errorMsg.value = ''
+    try {
+      const res = (await bridge.resume_phage_structure_queue?.()) as {
+        success?: boolean
+        error?: string
+        detail?: string
+        data?: StructureQueueSnapshot
+        queue?: StructureQueueSnapshot
+        running_count?: number
+      } | null
+      if (res?.success === false) {
+        errorMsg.value = `恢复队列失败: ${res.error || res.detail || '未知错误'}`
+        return
+      }
+      const snap =
+        res?.queue ??
+        res?.data ??
+        (res && typeof res.running_count === 'number' ? (res as unknown as StructureQueueSnapshot) : null)
+      if (snap) {
+        wb.syncQueueSnapshot(snap)
+      }
+      await wb.fetchHistory()
+    } catch (err) {
+      errorMsg.value = `恢复队列失败: ${String(err)}`
     }
   }
 
@@ -441,6 +523,8 @@ export function usePhageStructure() {
     selectTask,
     startNewTask,
     cancelTask,
+    pauseQueue,
+    resumeQueue,
     deleteTask,
     downloadFile,
     openResultsFolder,

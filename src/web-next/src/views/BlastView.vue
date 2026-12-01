@@ -261,9 +261,9 @@ function refreshTaskList(autoSelectTargetId?: string) {
             }
           }
 
-          // 启动其它所有 running 任务的后台状态同步
+          // 启动其它所有 running / pending / queued 任务的后台状态同步
           blast.tasks.forEach(t => {
-            if (t.status === 'running' && t.taskId !== targetId) {
+            if (['running', 'pending', 'queued'].includes(t.status) && t.taskId !== targetId) {
               taskManager.startPolling(t.taskId, (doneId) => {
                 if (blast.activeTaskId === doneId) {
                   fetchTaskResults(doneId)

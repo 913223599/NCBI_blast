@@ -74,7 +74,9 @@ export function useAssembly() {
     getTaskId: (t) => t.id,
     getTaskStatus: (t) => t.status,
     getTaskProgress: (t) => t.progress || 0,
-    isQueueBusyFn: (q, tasks) => Boolean(q?.is_busy) || tasks.some((t) => t.status === 'running'),
+    isQueueBusyFn: (q, tasks) =>
+      Boolean(q?.is_busy || q?.paused || q?.is_paused || (q?.waiting_count ?? 0) > 0) ||
+      tasks.some((t) => t.status === 'running' || t.status === 'queued' || t.status === 'pending'),
     extractQueueState: extractAssemblyQueueState,
     applyTaskQueueState: (task, state, position) => {
       if (state === 'running') {
@@ -376,16 +378,92 @@ export function useAssembly() {
 
   async function cancelTask(taskId: string) {
     if (!taskId) return
+    error.value = null
     try {
       wb.appendLog(`[${new Date().toLocaleTimeString()}] 正在发送终止指令: ${taskId}...`)
-      await apiPost(`/api/assembly/stop/${taskId}`)
-      if (currentTask.value && currentTask.value.id === taskId) {
-        currentTask.value.status = 'aborted'
-        isRunning.value = false
+      const res = (await apiPost(`/api/assembly/stop/${encodeURIComponent(taskId)}`)) as {
+        success?: boolean
+        status?: string
+        error?: string
+        detail?: string
+      } | null
+      if (res?.success === false || res?.status === 'not_found') {
+        error.value = `终止任务失败: ${res.error || res.detail || '未找到目标任务或无法终止'}`
+        return
+      }
+      if (res?.status !== 'cancelling') {
+        if (currentTask.value && currentTask.value.id === taskId) {
+          currentTask.value.status = 'aborted'
+          isRunning.value = false
+        }
+        const match = historyTasks.value.find((t) => t.id === taskId)
+        if (match) {
+          match.status = 'aborted'
+        }
       }
       await fetchHistory()
     } catch (e: unknown) {
       error.value = `终止任务失败: ${toErrorMessage(e)}`
+    }
+  }
+
+  async function pauseQueue() {
+    error.value = null
+    try {
+      const res = (await apiPost('/api/assembly/queue/pause')) as {
+        success?: boolean
+        error?: string
+        detail?: string
+        data?: AssemblyQueueStatus
+        queue?: AssemblyQueueStatus
+        waiting_count?: number
+      } | null
+      if (res?.success === false) {
+        error.value = `挂起队列失败: ${res.error || res.detail || '未知错误'}`
+        return
+      }
+      const snap =
+        res?.data ??
+        res?.queue ??
+        (res && typeof res.waiting_count === 'number'
+          ? (res as unknown as AssemblyQueueStatus)
+          : null)
+      if (snap) {
+        wb.syncQueueSnapshot(snap)
+      }
+      await fetchHistory()
+    } catch (e: unknown) {
+      error.value = `挂起队列失败: ${toErrorMessage(e)}`
+    }
+  }
+
+  async function resumeQueue() {
+    error.value = null
+    try {
+      const res = (await apiPost('/api/assembly/queue/resume')) as {
+        success?: boolean
+        error?: string
+        detail?: string
+        data?: AssemblyQueueStatus
+        queue?: AssemblyQueueStatus
+        waiting_count?: number
+      } | null
+      if (res?.success === false) {
+        error.value = `恢复队列失败: ${res.error || res.detail || '未知错误'}`
+        return
+      }
+      const snap =
+        res?.data ??
+        res?.queue ??
+        (res && typeof res.waiting_count === 'number'
+          ? (res as unknown as AssemblyQueueStatus)
+          : null)
+      if (snap) {
+        wb.syncQueueSnapshot(snap)
+      }
+      await fetchHistory()
+    } catch (e: unknown) {
+      error.value = `恢复队列失败: ${toErrorMessage(e)}`
     }
   }
 
@@ -435,6 +513,8 @@ export function useAssembly() {
     submitTask,
     loadTaskResult,
     cancelTask,
+    pauseQueue,
+    resumeQueue,
     deleteTask,
     downloadFasta,
     openFolder,

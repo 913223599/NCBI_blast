@@ -89,6 +89,7 @@ async def execute_assembly_pipeline(payload: Dict[str, Any]):
 @router.post("/run")
 async def run_assembly_job(payload: Dict[str, Any]):
     """提交基因组组装任务至持久化队列"""
+    await assembly_queue.ensure_workers_started(execute_assembly_pipeline)
     task_id = payload.get("task_id")
     if not task_id:
         task_id = f"Assembly_{int(time.time() * 1000)}"
@@ -103,13 +104,21 @@ async def run_assembly_job(payload: Dict[str, Any]):
     config = payload.get("config", {})
     assembly_db.create_task(task_id, name, sample_id, sample_type, tech, config)
 
-    was_busy = assembly_queue.current_task_id is not None or assembly_queue.get_queue_size() > 0
+    was_busy = (
+        assembly_queue.current_task_id is not None
+        or assembly_queue.get_queue_size() > 0
+        or assembly_queue.is_paused
+    )
+    if was_busy:
+        assembly_db.update_task_progress(task_id, "排队等待中", 0.0, "queued")
+
     await assembly_queue.add_task(payload)
 
     is_running_now = assembly_queue.current_task_id == task_id
     waiting_pos = assembly_queue.get_queue_position(task_id)
     is_busy_now = (not is_running_now) and bool(
         was_busy
+        or assembly_queue.is_paused
         or (assembly_queue.current_task_id is not None and assembly_queue.current_task_id != task_id)
         or waiting_pos > 1
     )
@@ -118,6 +127,7 @@ async def run_assembly_job(payload: Dict[str, Any]):
         "task_id": task_id,
         "status": "queued" if is_busy_now else "running",
         "is_busy": is_busy_now,
+        "is_paused": assembly_queue.is_paused,
         "queue_position": max(1, waiting_pos) if is_busy_now else 0,
     })
 
@@ -284,6 +294,7 @@ async def open_task_folder(task_id: str):
 @router.post("/stop/{task_id}")
 async def stop_assembly_task(task_id: str):
     """取消/终止组装任务"""
+    assembly_queue.mark_cancelled(task_id)
     assembly_queue.remove_task_from_queue(task_id)
     stopped_id = manager.stop_task(task_id)
     await broadcaster.broadcast("assembly_progress", {
@@ -292,18 +303,34 @@ async def stop_assembly_task(task_id: str):
         "progress": 0,
         "status": "aborted",
     })
+    await assembly_queue._safe_broadcast_status()
     return BioResponse.ok({"message": f"Task {task_id} stopped", "stopped_id": stopped_id})
 
 
 @router.delete("/tasks/{task_id}")
 async def delete_assembly_task(task_id: str):
     """删除拼接任务记录与物理文件"""
+    assembly_queue.mark_cancelled(task_id)
     assembly_queue.remove_task_from_queue(task_id)
     assembly_db.delete_task(task_id)
     task_dir = AssemblyStorage.get_task_dir(task_id)
     if task_dir.exists():
         shutil.rmtree(task_dir, ignore_errors=True)
     return BioResponse.ok(f"Task {task_id} and its files have been removed.")
+
+
+@router.post("/queue/pause")
+async def pause_assembly_queue():
+    """挂起拼接队列等待中任务派发"""
+    assembly_queue.pause()
+    return BioResponse.ok(assembly_queue.get_queue_snapshot())
+
+
+@router.post("/queue/resume")
+async def resume_assembly_queue():
+    """恢复拼接队列任务派发"""
+    assembly_queue.resume()
+    return BioResponse.ok(assembly_queue.get_queue_snapshot())
 
 
 @router.get("/queue")

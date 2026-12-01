@@ -92,6 +92,20 @@ async def get_structure_queue_status():
     return get_phage_structure_manager().queue.get_queue_snapshot()
 
 
+@router.post("/queue/pause")
+async def pause_structure_queue():
+    mgr = get_phage_structure_manager()
+    mgr.queue.pause()
+    return {"success": True, **mgr.queue.get_queue_snapshot()}
+
+
+@router.post("/queue/resume")
+async def resume_structure_queue():
+    mgr = get_phage_structure_manager()
+    mgr.queue.resume()
+    return {"success": True, **mgr.queue.get_queue_snapshot()}
+
+
 @router.get("/history")
 async def list_structure_history(limit: int = Query(default=100, ge=1, le=500)):
     return {"tasks": get_phage_structure_manager().list_history(limit=limit)}

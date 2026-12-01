@@ -365,9 +365,36 @@ onUnmounted(() => {
               <div v-if="store.activeJob" class="exec-meta">
                 <div>当前阶段：{{ store.activeJob.current_stage || '初始化' }} ({{ Math.round(store.activeJob.progress || 0) }}%)</div>
                 <div v-if="store.activeJob.message" class="exec-msg">{{ store.activeJob.message }}</div>
+                <div class="exec-actions-row">
+                  <button
+                    type="button"
+                    class="mini-cancel-btn"
+                    :disabled="store.isCancelling"
+                    @click="store.cancelActiveJob()"
+                  >
+                    {{ store.isCancelling ? '正在终止...' : '终止当前任务' }}
+                  </button>
+                </div>
               </div>
               <div v-else class="exec-meta">
                 <span>暂无运行中的构树任务，可在第 2 步启动或从历史载入。</span>
+              </div>
+            </div>
+
+            <div v-if="store.queuedJobs.length > 0" class="queued-jobs-card">
+              <div class="exec-head">
+                <strong>排队挂起任务 ({{ store.queuedJobs.length }})</strong>
+              </div>
+              <div v-for="q in store.queuedJobs" :key="q.job_id" class="queued-job-row">
+                <span class="q-pos">#{{ q.queue_position }}</span>
+                <span class="q-title" :title="q.title">{{ q.title }}</span>
+                <button
+                  type="button"
+                  class="mini-cancel-btn"
+                  @click="store.cancelJobById(q.job_id)"
+                >
+                  取消排队
+                </button>
               </div>
             </div>
 
@@ -953,5 +980,56 @@ onUnmounted(() => {
   width: 36px;
   height: 2px;
   background: #0f172a;
+}
+
+.exec-actions-row {
+  margin-top: 8px;
+}
+
+.queued-jobs-card {
+  border: 1px solid #fde68a;
+  background: #fffbeb;
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.queued-job-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.q-pos {
+  font-weight: 700;
+  color: #b45309;
+}
+
+.q-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #0f172a;
+}
+
+.mini-cancel-btn {
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: #dc2626;
+  border-radius: 5px;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mini-cancel-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 </style>

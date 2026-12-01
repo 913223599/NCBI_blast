@@ -50,6 +50,8 @@ const {
   submitTask,
   loadTaskResult,
   cancelTask,
+  pauseQueue,
+  resumeQueue,
   deleteTask,
   downloadFile
 } = useAnnotation();
@@ -263,6 +265,7 @@ function onStartNew() {
   busHandoff.value = null;
   activeTaskId.value = '';
   currentTask.value = null;
+  isRunning.value = false;
 }
 </script>
 
@@ -316,6 +319,8 @@ function onStartNew() {
         :task="currentTask"
         :queue-status="queueStatus"
         @cancel="cancelTask(currentTask.task_id)"
+        @pause-queue="pauseQueue"
+        @resume-queue="resumeQueue"
         @start-new="onStartNew"
       />
     </template>

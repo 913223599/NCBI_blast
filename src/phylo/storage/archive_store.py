@@ -263,24 +263,25 @@ class PhyloArchiveStore:
         return deleted
 
     def recover_interrupted_jobs(self) -> int:
-        """服务启动时自愈残留的 pending/running 僵尸任务。"""
+        """服务启动时自愈残留的 pending/queued/running 僵尸任务。"""
         import time
 
         recovered = 0
         with self._db_lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT record_json FROM phylo_jobs WHERE status IN ('pending', 'running')"
+                "SELECT record_json FROM phylo_jobs WHERE status IN ('pending', 'queued', 'running')"
             ).fetchall()
             now = time.time()
             for row in rows:
                 try:
                     rec = PhyloJobRecord.model_validate_json(row["record_json"])
                     rec.status = "failed"
+                    rec.queue_position = None
                     rec.finished_at = now
                     rec.error = "服务重启导致任务中断"
                     rec.message = "服务重启导致任务中断"
                     for st in rec.stages:
-                        if st.status in ("running", "pending"):
+                        if st.status in ("running", "pending", "queued"):
                             st.status = "failed"
                             st.message = "中断"
                     conn.execute(

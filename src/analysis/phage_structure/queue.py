@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Optional
 
+from ...core.broadcaster import broadcaster
 from ...core.serial_queue import BaseAsyncTaskQueue
 from ...core.task_db import release_gpu_memory
 from .db import PhageStructureDB, phage_structure_db
@@ -30,7 +31,7 @@ class PhageStructureQueue(BaseAsyncTaskQueue):
     cancel_running_step = "正在请求中止当前分析..."
     cancel_running_message = "已发送中止请求，将在当前步骤安全退出"
     not_found_message = "任务不在队列中或已结束"
-    _reset_state_on_start = True
+    _reset_state_on_start = False
     _broadcast_on_task_failed = True
 
     def __init__(self, max_workers: int = 1, db: Optional[PhageStructureDB] = None):
@@ -41,6 +42,15 @@ class PhageStructureQueue(BaseAsyncTaskQueue):
         return {
             "source_mode": meta.get("source_mode") or "file",
         }
+
+    async def _on_task_started(self, task_id: str) -> None:
+        if self.db is not None:
+            self.db.update_progress(task_id, 2, "正在调度结构与形态预测引擎...", status="running")
+        await broadcaster.broadcast(
+            "phage_structure_progress",
+            {"task_id": task_id, "progress": 2, "current_step": "正在调度结构与形态预测引擎...", "status": "running"},
+        )
+        await self._broadcast_snapshot()
 
 
 phage_structure_queue = PhageStructureQueue(max_workers=1, db=phage_structure_db)

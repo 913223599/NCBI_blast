@@ -133,9 +133,9 @@ class PhageDiscoveryDB(BaseTaskDB):
     def mark_cancelled(self, task_id: str) -> None:
         self._mark_cancelled_with_step(task_id, "任务已取消")
 
-    def reset_interrupted_tasks(self, exclude_task_ids: Optional[List[str]] = None) -> None:
-        self._reset_interrupted_with_statuses(
-            statuses=("running", "queued"),
+    def reset_interrupted_tasks(self, exclude_task_ids: Optional[List[str]] = None) -> int:
+        return self._reset_interrupted_with_statuses(
+            statuses=("running", "queued", "pending"),
             step_label="服务重启中断，任务已自动安全重置",
             exclude_task_ids=exclude_task_ids,
         )

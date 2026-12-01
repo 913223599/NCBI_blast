@@ -10,7 +10,13 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'cancel'): void
   (e: 'start-new'): void
+  (e: 'pause-queue'): void
+  (e: 'resume-queue'): void
 }>()
+
+const isQueuePaused = computed(() =>
+  Boolean(props.queueStatus.is_paused || props.queueStatus.paused)
+)
 
 const realPosition = computed(() => {
   const waitingList = props.queueStatus.waiting_tasks || []
@@ -52,11 +58,12 @@ const runningAheadTask = computed(() => {
       </div>
 
       <div class="queue-title-block">
-        <h3>前噬菌体扫描任务正在排队等待中</h3>
+        <h3>{{ isQueuePaused ? '前噬菌体扫描任务已挂起等待' : '前噬菌体扫描任务正在排队等待中' }}</h3>
         <div class="queue-badge-row">
           <div class="queue-position-badge">
             当前队列位次 <span>#{{ realPosition }}</span>
           </div>
+          <div v-if="isQueuePaused" class="queue-paused-badge">队列已挂起</div>
           <div v-if="runningAheadTask" class="running-ahead-badge">
             正在执行 <span>{{ runningAheadTask.task_name || runningAheadTask.task_id }}</span>
           </div>
@@ -97,6 +104,11 @@ const runningAheadTask = computed(() => {
             <line x1="6" y1="6" x2="18" y2="18" />
           </svg>
           <span>取消排队</span>
+        </button>
+
+        <button type="button" class="suspend-queue-btn"
+          @click="isQueuePaused ? emit('resume-queue') : emit('pause-queue')">
+          <span>{{ isQueuePaused ? '恢复队列派发' : '挂起排队队列' }}</span>
         </button>
 
         <button type="button" class="new-more-btn" @click="emit('start-new')">
@@ -156,6 +168,7 @@ const runningAheadTask = computed(() => {
     transform: scale(0.85);
     opacity: 0.65;
   }
+
   100% {
     transform: scale(1.22);
     opacity: 0;
@@ -308,5 +321,35 @@ const runningAheadTask = computed(() => {
 
 .new-more-btn:hover {
   background: #dbeafe;
+}
+
+.queue-paused-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #fff7ed;
+  border: 1px solid #fdba74;
+  color: #c2410c;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.suspend-queue-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  border-radius: 8px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  color: #b45309;
+}
+
+.suspend-queue-btn:hover {
+  background: #fef3c7;
 }
 </style>

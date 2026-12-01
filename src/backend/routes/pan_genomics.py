@@ -54,6 +54,22 @@ async def get_pan_genomics_queue_status():
     return {"success": True, "data": manager.get_queue_status()}
 
 
+@router.post("/queue/pause")
+async def pause_pan_genomics_queue():
+    """挂起泛基因组等待队列新任务派发"""
+    manager = get_pan_genomics_manager()
+    manager.queue.pause()
+    return {"success": True, "data": manager.get_queue_status()}
+
+
+@router.post("/queue/resume")
+async def resume_pan_genomics_queue():
+    """恢复泛基因组等待队列任务派发"""
+    manager = get_pan_genomics_manager()
+    manager.queue.resume()
+    return {"success": True, "data": manager.get_queue_status()}
+
+
 @router.post("/submit")
 async def submit_pan_genomics(req: PanGenomicsRunRequest):
     """异步提交泛基因组比较分析任务至调度队列"""

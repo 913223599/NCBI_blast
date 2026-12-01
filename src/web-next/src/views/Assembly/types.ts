@@ -105,4 +105,6 @@ export interface AssemblyQueueStatus {
   waiting_count: number;
   waiting_tasks: AssemblyTaskItem[];
   is_busy: boolean;
+  paused?: boolean;
+  is_paused?: boolean;
 }

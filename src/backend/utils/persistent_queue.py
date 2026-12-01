@@ -28,7 +28,7 @@ class PersistentAssemblyQueue(BasePausableSerialQueue):
     _instance: Optional["PersistentAssemblyQueue"] = None
     broadcast_label = "assembly_queue_broadcast"
     engine_label = "Assembly"
-    _broadcast_on_pause_resume = False
+    _broadcast_on_pause_resume = True
     _pause_log_message = "[Queue] 队列已暂停，新任务将等待恢复后再派发。"
     _resume_log_message = "[Queue] 队列已恢复，继续派发任务。"
 
@@ -89,8 +89,18 @@ class PersistentAssemblyQueue(BasePausableSerialQueue):
         logger.info("[Queue] 任务生命周期结束: %s", task_id)
 
     def remove_task_from_queue(self, task_id: str) -> bool:
-        """从等待队列中移除指定任务（原地切片修改，保持 self._queue 引用不变）"""
-        if self._remove_task_inplace(task_id):
+        """从等待队列（含 DB 孤儿排队态）中移除指定任务并通知前端。"""
+        removed = self._remove_task_inplace(task_id)
+        if not removed and isinstance(task_id, str) and task_id:
+            db_task = assembly_db.get_task(task_id)
+            if (
+                db_task
+                and db_task.get("status") in ("pending", "queued")
+                and task_id != self._current_task_id
+            ):
+                removed = True
+        if removed:
+            self.mark_cancelled(task_id)
             # 同步更新数据库状态为 aborted 以防前端闪烁
             assembly_db.update_task_progress(task_id, "ABORTED", 0, "aborted")
             self._schedule_broadcast()
@@ -150,7 +160,7 @@ class PersistentAssemblyQueue(BasePausableSerialQueue):
                 "queue": queue_list,
                 "running_task": running_item,
                 "paused": self._paused,
-                "is_busy": self._current_task_id is not None,
+                "is_busy": self._current_task_id is not None or len(waiting_items) > 0 or self._paused,
             },
         )
 

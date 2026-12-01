@@ -80,6 +80,20 @@ async def get_phage_discovery_queue_status():
     return mgr.queue.get_queue_snapshot()
 
 
+@router.post("/queue/pause")
+async def pause_phage_discovery_queue():
+    mgr = get_phage_discovery_manager()
+    mgr.queue.pause()
+    return {"success": True, **mgr.queue.get_queue_snapshot()}
+
+
+@router.post("/queue/resume")
+async def resume_phage_discovery_queue():
+    mgr = get_phage_discovery_manager()
+    mgr.queue.resume()
+    return {"success": True, **mgr.queue.get_queue_snapshot()}
+
+
 @router.get("/history")
 async def list_phage_discovery_history(limit: int = Query(default=100, ge=1, le=500)):
     mgr = get_phage_discovery_manager()

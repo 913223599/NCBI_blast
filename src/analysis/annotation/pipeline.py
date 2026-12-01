@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import asdict
@@ -67,7 +68,9 @@ class AnnotationPipeline:
         self._is_cancelled = True
 
     def _broadcast_progress(self, progress: int, step_desc: str, log_line: Optional[str] = None) -> None:
-        """实时广播任务进度与控制台日志 (单调递增保护，严禁进度倒退)"""
+        """实时广播任务进度与控制台日志 (单调递增保护，已取消任务不再覆写状态)"""
+        if self._is_cancelled:
+            return
         p = max(self._current_max_progress, min(100, progress))
         self._current_max_progress = p
         data = {
@@ -628,8 +631,14 @@ class AnnotationPipeline:
         if not self._is_cancelled:
             return None
         annotation_db.mark_cancelled(self.task_id)
-        if broadcast_msg:
-            self._broadcast_progress(0, broadcast_msg)
+        broadcaster.broadcast_sync(
+            "annotation_cancelled",
+            {
+                "task_id": self.task_id,
+                "status": "cancelled",
+                "message": broadcast_msg or "任务已被用户取消",
+            },
+        )
         return {"status": "cancelled"}
 
     async def execute(self, req: AnnotationRunRequest) -> Dict[str, Any]:
@@ -648,6 +657,9 @@ class AnnotationPipeline:
             records_len_dict = {r.id: len(r.seq) for r in records}
             full_seq = "".join(str(r.seq) for r in records)
 
+            if cancelled := self._check_cancelled("任务已被用户取消"):
+                return cancelled
+
             effective_code = req.genetic_code
             genetic_code_auto_selected = False
             if req.auto_select_genetic_code and req.sample_type.upper() in ("PHAGE", "VIRUS"):
@@ -657,8 +669,8 @@ class AnnotationPipeline:
                     else select_optimal_genetic_code
                 )
                 try:
-                    selected_code, auto_switched, gc_stats = select_gc_fn(
-                        full_seq, default_code=req.genetic_code
+                    selected_code, auto_switched, gc_stats = await asyncio.to_thread(
+                        select_gc_fn, full_seq, default_code=req.genetic_code
                     )
                     effective_code = int(selected_code)
                     genetic_code_auto_selected = bool(auto_switched)
@@ -674,6 +686,9 @@ class AnnotationPipeline:
                 except Exception as exc:
                     logger.warning("遗传密码自动选择失败，回退默认密码表 %s: %s", req.genetic_code, exc)
             effective_req = req.model_copy(update={"genetic_code": effective_code})
+
+            if cancelled := self._check_cancelled("任务已被用户取消"):
+                return cancelled
 
             annotator_helper = BuiltinAnnotator(
                 genetic_code=effective_req.genetic_code,
@@ -708,8 +723,9 @@ class AnnotationPipeline:
                 f"【阶段 1 完成】已构建 {len(features)} 个基础特征 (CDS: {total_cds} 个，待打捞功能: {unanno_cds} 个)",
             )
 
-            # 阶段 2: 权威数据库多核同源打捞
-            features, files = self._run_stage2_homology(
+            # 阶段 2: 权威数据库多核同源打捞（卸载至工作线程防止阻塞事件循环）
+            features, files = await asyncio.to_thread(
+                self._run_stage2_homology,
                 req=effective_req,
                 records=records,
                 features=features,
@@ -718,7 +734,7 @@ class AnnotationPipeline:
                 allocated_threads=allocated_threads,
                 unanno_cds=unanno_cds,
             )
-            if cancelled := self._check_cancelled():
+            if cancelled := self._check_cancelled("任务已被用户取消"):
                 return cancelled
 
             # 阶段 3: Pharokka 领域级联互补
@@ -734,7 +750,7 @@ class AnnotationPipeline:
                 actual_primary_engine=actual_primary_engine,
                 unanno_cds=self._count_unannotated_cds(features),
             )
-            if cancelled := self._check_cancelled():
+            if cancelled := self._check_cancelled("任务已被用户取消"):
                 return cancelled
 
             # 阶段 4: Phold 3D 构象感知增强
@@ -748,6 +764,8 @@ class AnnotationPipeline:
                 allocated_threads=allocated_threads,
                 unanno_cds=self._count_unannotated_cds(features),
             )
+            if cancelled := self._check_cancelled("任务已被用户取消"):
+                return cancelled
 
             # 阶段 5: 全量重算功能分类大类
             self._broadcast_progress(89, "【阶段 5/5】正在重新梳理并归纳基因功能大类分类...")
@@ -755,25 +773,35 @@ class AnnotationPipeline:
                 if feat.feature_type == "CDS" or not feat.category:
                     feat.category = AnnotationFuser.infer_category(feat.product, feat.notes)
 
-            # 阶段 6: 生物安全性审计与生活史评估
-            safety_audit_res = self._run_stage6_safety_audit(
+            if cancelled := self._check_cancelled("任务已被用户取消"):
+                return cancelled
+
+            # 阶段 6: 生物安全性审计与生活史评估（卸载至工作线程）
+            safety_audit_res = await asyncio.to_thread(
+                self._run_stage6_safety_audit,
                 req=effective_req,
                 features=features,
                 files=files,
                 allocated_threads=allocated_threads,
                 dna_length_bp=len(full_seq),
             )
+            if cancelled := self._check_cancelled("任务已被用户取消"):
+                return cancelled
 
-            # 阶段 6.5: CheckV 完整性与宿主污染评估
-            checkv_res_dict = self._run_stage65_checkv(
+            # 阶段 6.5: CheckV 完整性与宿主污染评估（卸载至工作线程）
+            checkv_res_dict = await asyncio.to_thread(
+                self._run_stage65_checkv,
                 req=effective_req,
                 input_fasta=input_fasta,
                 files=files,
                 allocated_threads=allocated_threads,
             )
+            if cancelled := self._check_cancelled("任务已被用户取消"):
+                return cancelled
 
             # 阶段 7: 落盘与持久化
-            return self._finalize_and_persist(
+            return await asyncio.to_thread(
+                self._finalize_and_persist,
                 records=records,
                 records_len_dict=records_len_dict,
                 full_seq=full_seq,
@@ -791,6 +819,10 @@ class AnnotationPipeline:
             err_msg = str(exc)
             annotation_db.mark_failed(self.task_id, err_msg)
             self._broadcast_progress(0, f"注释失败: {err_msg}", err_msg)
+            broadcaster.broadcast_sync(
+                "annotation_error",
+                {"task_id": self.task_id, "error": err_msg, "status": "failed"},
+            )
             raise
 
     def _prepare_input_fasta(self, req: AnnotationRunRequest) -> Path:

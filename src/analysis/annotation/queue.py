@@ -113,9 +113,19 @@ class AnnotationQueue(BasePausableSerialQueue):
         logger.info("[QUEUE] Task %s lifecycle finished.", task_id)
 
     def remove_task_from_queue(self, task_id: str) -> bool:
-        """从等待队列中移除指定任务"""
-        if self._remove_task_inplace(task_id):
+        """从等待队列或数据库残留排队状态中移除指定任务并通知前端。"""
+        removed = self._remove_task_inplace(task_id)
+        if not removed:
+            db_task = annotation_db.get_task(task_id)
+            if db_task and db_task.get("status") in ("queued", "pending") and task_id != self._current_task_id:
+                removed = True
+        if removed:
+            self.mark_cancelled(task_id)
             annotation_db.mark_cancelled(task_id)
+            broadcaster.broadcast_sync(
+                "annotation_cancelled",
+                {"task_id": task_id, "status": "cancelled", "message": "排队中的注释任务已取消"},
+            )
             self._schedule_broadcast()
             logger.info("[QUEUE] Task %s removed from waiting queue.", task_id)
             return True
@@ -165,7 +175,7 @@ class AnnotationQueue(BasePausableSerialQueue):
             id_key="task_id",
             current_task_id=self._current_task_id,
             extra={
-                "is_busy": self._current_task_id is not None,
+                "is_busy": self._current_task_id is not None or len(waiting_tasks) > 0 or self._paused,
                 "is_paused": self._paused,
                 "current_task": current_info,
             },

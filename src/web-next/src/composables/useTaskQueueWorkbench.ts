@@ -144,9 +144,11 @@ export function useTaskQueueWorkbench<TTask, TQueue, TResult, TLog = string>(
     currentTask.value ? options.getTaskStatus(currentTask.value) === 'running' : false
   )
 
-  const isQueued = computed(() =>
-    currentTask.value ? options.getTaskStatus(currentTask.value) === 'queued' : false
-  )
+  const isQueued = computed(() => {
+    if (!currentTask.value) return false
+    const st = options.getTaskStatus(currentTask.value)
+    return st === 'queued' || st === 'pending'
+  })
 
   const isEngineBusy = computed(() => {
     if (options.isQueueBusyFn) {
@@ -188,6 +190,7 @@ export function useTaskQueueWorkbench<TTask, TQueue, TResult, TLog = string>(
 
     const extracted = queue && options.extractQueueState ? options.extractQueueState(queue) : null
     const isQueueRunningFocus = extracted ? extracted.runningIds.includes(focusId) : false
+    const waitingPos = extracted ? extracted.waitingMap.get(focusId) : undefined
     const matchedStatus = options.getTaskStatus(matched)
 
     if (matchedStatus === 'running' || isQueueRunningFocus) {
@@ -197,6 +200,9 @@ export function useTaskQueueWorkbench<TTask, TQueue, TResult, TLog = string>(
       } else {
         Object.assign(currentTask.value as object, matched as object)
       }
+    } else if (waitingPos !== undefined) {
+      isRunning.value = false
+      options.applyTaskQueueState?.(currentTask.value, 'queued', waitingPos)
     } else if (isTerminal(matchedStatus)) {
       isRunning.value = false
       if (options.applyTaskHeal) {
@@ -216,12 +222,28 @@ export function useTaskQueueWorkbench<TTask, TQueue, TResult, TLog = string>(
     const { runningIds, waitingMap } = options.extractQueueState(snap)
     const runningSet = new Set(runningIds)
 
-    // 不变量4: 队列快照出现本地历史未知的 task_id 时触发历史刷新
+    // 不变量4: 队列快照出现本地未知任务，或活跃任务已不在队列快照中时触发历史刷新
     const snapshotIds = [...runningSet, ...waitingMap.keys()]
     const hasMissing = snapshotIds.some(
       (id) => !historyTasks.value.some((t) => options.getTaskId(t) === id)
     )
-    if (hasMissing && !pendingMissingFetch && !isHistoryLoading.value) {
+    const isActiveInQueue = (id: string) => runningSet.has(id) || waitingMap.has(id)
+    const hasStaleLocalActive =
+      historyTasks.value.some((t) => {
+        const st = options.getTaskStatus(t)
+        return (st === 'running' || st === 'queued' || st === 'pending') && !isActiveInQueue(options.getTaskId(t))
+      }) ||
+      Boolean(
+        currentTask.value &&
+          (() => {
+            const curSt = options.getTaskStatus(currentTask.value)
+            return (
+              (curSt === 'running' || curSt === 'queued' || curSt === 'pending') &&
+              !isActiveInQueue(options.getTaskId(currentTask.value))
+            )
+          })()
+      )
+    if ((hasMissing || hasStaleLocalActive) && !pendingMissingFetch && !isHistoryLoading.value) {
       pendingMissingFetch = true
       void fetchHistory().finally(() => {
         pendingMissingFetch = false

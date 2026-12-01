@@ -54,6 +54,8 @@ const {
   selectTask,
   startNewTask,
   cancelTask,
+  pauseQueue,
+  resumeQueue,
   deleteTask,
   downloadFile,
   openResultsFolder,
@@ -281,6 +283,8 @@ async function handleOpenViewer(): Promise<void> {
         :task="currentTask"
         :queue-status="queueStatus"
         @cancel="cancelTask(currentTask.task_id)"
+        @pause-queue="pauseQueue"
+        @resume-queue="resumeQueue"
         @start-new="startNewTask"
         @view-task="handleSelectTaskById"
       />

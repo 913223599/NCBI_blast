@@ -106,7 +106,7 @@ class PhageStructureDB(BaseTaskDB):
 
     def reset_interrupted_tasks(self, exclude_task_ids: Optional[List[str]] = None) -> int:
         return self._reset_interrupted_with_statuses(
-            statuses=("running", "queued"),
+            statuses=("running", "queued", "pending"),
             step_label="服务重启中断，已自动重置",
             exclude_task_ids=exclude_task_ids,
         )

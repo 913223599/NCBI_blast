@@ -174,7 +174,45 @@ class BaseAsyncTaskQueue(UnifiedTaskQueueBase):
         self._executor: Optional[Callable[[str, Any, Dict[str, Any]], Awaitable[None]]] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._started = False
+        self._paused = False
+        self._resume_event: Optional[asyncio.Event] = None
         self._logger = logging.getLogger(type(self).__module__)
+
+    def _ensure_resume_event(self, loop_switched: bool = False) -> asyncio.Event:
+        paused = bool(getattr(self, "_paused", False))
+        resume_event: Optional[asyncio.Event] = getattr(self, "_resume_event", None)
+        if resume_event is None or loop_switched:
+            resume_event = asyncio.Event()
+            if not paused:
+                resume_event.set()
+            self._resume_event = resume_event
+        return resume_event
+
+    @property
+    def is_paused(self) -> bool:
+        return bool(getattr(self, "_paused", False))
+
+    def pause(self) -> None:
+        """暂停队列派发新任务（当前运行中任务继续执行，排队任务保持挂起）。"""
+        paused = bool(getattr(self, "_paused", False))
+        self._paused = True
+        loop = self._get_running_loop_or_none()
+        if loop is not None:
+            self._ensure_resume_event().clear()
+        if not paused:
+            self._logger.info("%s 队列已挂起，等待队列中的任务将暂缓派发。", self.engine_label)
+            self._schedule_coro(self._broadcast_snapshot, label=self.bg_task_label)
+
+    def resume(self) -> None:
+        """恢复队列任务派发。"""
+        was_paused = bool(getattr(self, "_paused", False))
+        self._paused = False
+        loop = self._get_running_loop_or_none()
+        if loop is not None:
+            self._ensure_resume_event().set()
+        if was_paused:
+            self._logger.info("%s 队列已恢复，继续按序派发等待任务。", self.engine_label)
+            self._schedule_coro(self._broadcast_snapshot, label=self.bg_task_label)
 
     def set_executor(
         self,
@@ -184,6 +222,7 @@ class BaseAsyncTaskQueue(UnifiedTaskQueueBase):
 
     async def start(self) -> None:
         _loop, loop_switched = self._detect_loop_switch()
+        self._ensure_resume_event(loop_switched=loop_switched)
         if (
             self._started
             and not loop_switched
@@ -224,6 +263,17 @@ class BaseAsyncTaskQueue(UnifiedTaskQueueBase):
             self._workers.append(asyncio.create_task(self._worker_loop(idx)))
         self._logger.info("%s 队列引擎已启动 (workers=%s)", self.engine_label, self.max_workers)
 
+    async def stop_workers(self) -> None:
+        """优雅停止工作协程（用于服务关闭或测试清理）。"""
+        workers = list(getattr(self, "_workers", []))
+        self._workers = []
+        self._started = False
+        for worker in workers:
+            if not worker.done():
+                worker.cancel()
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
+
     async def broadcast_snapshot(self) -> None:
         """向前端广播当前最新队列快照。"""
         await self._broadcast_snapshot()
@@ -251,7 +301,7 @@ class BaseAsyncTaskQueue(UnifiedTaskQueueBase):
         return removed
 
     async def cancel_task(self, task_id: str) -> Dict[str, Any]:
-        """取消排队中或正在运行的任务。"""
+        """取消排队中、正在运行或数据库残留未完结的任务。"""
         if task_id in self.queued_ids:
             self.queued_ids.remove(task_id)
             self.cancelled_ids.add(task_id)
@@ -271,6 +321,19 @@ class BaseAsyncTaskQueue(UnifiedTaskQueueBase):
                 self.db.update_progress(task_id, -1, self.cancel_running_step, status="running")
             await self._broadcast_snapshot()
             return {"status": "cancelling", "message": self.cancel_running_message}
+
+        if self.db is not None and hasattr(self.db, "get_task"):
+            db_task = self.db.get_task(task_id)
+            if db_task and db_task.get("status") in ("queued", "pending", "running"):
+                self.cancelled_ids.add(task_id)
+                self.db.mark_cancelled(task_id)
+                if self.error_event_name:
+                    await broadcaster.broadcast(
+                        self.error_event_name,
+                        {"task_id": task_id, "error": self.cancel_queued_message, "status": "cancelled"},
+                    )
+                await self._broadcast_snapshot()
+                return {"status": "cancelled", "message": self.cancel_queued_message}
 
         return {"status": "not_found", "message": self.not_found_message}
 
@@ -303,10 +366,11 @@ class BaseAsyncTaskQueue(UnifiedTaskQueueBase):
         queued = list(self.queued_ids)
         running_tasks = [self._build_task_meta(tid) for tid in running]
         waiting_tasks = [self._build_task_meta(tid, idx + 1) for idx, tid in enumerate(queued)]
+        paused = self.is_paused
         return self._build_standard_snapshot(
             running_tasks=running_tasks,
             waiting_tasks=waiting_tasks,
-            paused=False,
+            paused=paused,
             max_workers=self.max_workers,
             id_key="task_id",
             current_task_id=running[0] if running else None,
@@ -315,7 +379,7 @@ class BaseAsyncTaskQueue(UnifiedTaskQueueBase):
                 "queued": queued,
                 "running_count": len(running),
                 "queued_count": len(queued),
-                "is_busy": len(running) > 0 or len(queued) > 0,
+                "is_busy": len(running) > 0 or len(queued) > 0 or paused,
             },
         )
 
@@ -327,7 +391,7 @@ class BaseAsyncTaskQueue(UnifiedTaskQueueBase):
         broadcast: bool = True,
     ) -> Dict[str, Any]:
         await self.start()
-        was_busy = len(self.running_ids) > 0 or len(self.queued_ids) > 0
+        was_busy = len(self.running_ids) > 0 or len(self.queued_ids) > 0 or self.is_paused
         self.queued_ids.append(task_id)
         queue_pos = len(self.queued_ids)
         running_cnt = len(self.running_ids)
@@ -346,6 +410,7 @@ class BaseAsyncTaskQueue(UnifiedTaskQueueBase):
             "task_id": task_id,
             "queue_position": queue_pos,
             "is_busy": was_busy,
+            "is_paused": self.is_paused,
             "running_count": running_cnt,
             "queued_count": queued_cnt,
         }
@@ -369,11 +434,11 @@ class BaseAsyncTaskQueue(UnifiedTaskQueueBase):
     async def _worker_loop(self, worker_idx: int) -> None:
         self._logger.debug("%s 工作协程-%s 已就绪", self.engine_label, worker_idx)
         while True:
+            await self._ensure_resume_event().wait()
             task_id, req, context = await self.queue.get()
-            if task_id in self.queued_ids:
-                self.queued_ids.remove(task_id)
-
             if task_id in self.cancelled_ids:
+                if task_id in self.queued_ids:
+                    self.queued_ids.remove(task_id)
                 self.cancelled_ids.discard(task_id)
                 try:
                     await self._on_cancelled_before_start(task_id)
@@ -383,6 +448,16 @@ class BaseAsyncTaskQueue(UnifiedTaskQueueBase):
                     self.queue.task_done()
                 await self._broadcast_snapshot()
                 continue
+
+            if self.is_paused:
+                # 竞态保护：若取出期间恰好被挂起，回塞等待恢复后再派发
+                await self.queue.put((task_id, req, context))
+                self.queue.task_done()
+                await asyncio.sleep(0.01)
+                continue
+
+            if task_id in self.queued_ids:
+                self.queued_ids.remove(task_id)
 
             self.running_ids.append(task_id)
             cancelled = False
@@ -423,6 +498,7 @@ class BasePausableSerialQueue(UnifiedTaskQueueBase):
 
     _queue: Optional[List[Dict[str, Any]]]
     _queued_ids: Set[str]
+    _cancelled_ids: Set[str]
     _worker_task: Optional[asyncio.Task[Any]]
     _processor: Optional[Callable[[Dict[str, Any]], Awaitable[None]]]
     _is_running: bool
@@ -436,6 +512,7 @@ class BasePausableSerialQueue(UnifiedTaskQueueBase):
     def _init_base_state(self) -> None:
         self._queue = []
         self._queued_ids = set()
+        self._cancelled_ids = set()
         self._worker_task = None
         self._processor = None
         self._is_running = False
@@ -451,6 +528,8 @@ class BasePausableSerialQueue(UnifiedTaskQueueBase):
             self._queue = []
         if getattr(self, "_queued_ids", None) is None:
             self._queued_ids = set()
+        if getattr(self, "_cancelled_ids", None) is None:
+            self._cancelled_ids = set()
         self._ensure_bg_tasks()
 
         running_loop = self._get_running_loop_or_none()
@@ -498,6 +577,13 @@ class BasePausableSerialQueue(UnifiedTaskQueueBase):
         """在有运行中事件循环时安全调度队列快照广播，避免非异步上下文报错。"""
         self._schedule_coro(self._safe_broadcast_status, label=self.broadcast_label)
 
+    def mark_cancelled(self, task_id: str) -> None:
+        """标记任务已被取消（供提交/派发竞态保护使用）。"""
+        if not task_id or not isinstance(task_id, str):
+            return
+        self._ensure_queue()
+        self._cancelled_ids.add(task_id)
+
     def _remove_task_inplace(self, task_id: str) -> bool:
         """原地切片移除等待队列中指定 task_id，保持 self._queue 列表引用不变。"""
         if not task_id or not isinstance(task_id, str):
@@ -505,10 +591,8 @@ class BasePausableSerialQueue(UnifiedTaskQueueBase):
         queue, _, _ = self._get_queue_parts()
         initial_len = len(queue)
         queue[:] = [p for p in queue if p.get("task_id") != task_id]
-        if len(queue) < initial_len:
-            self._queued_ids.discard(task_id)
-            return True
-        return False
+        self._queued_ids.discard(task_id)
+        return len(queue) < initial_len
 
     def reorder_queue(self, task_ids: List[str]) -> None:
         """根据传入 task_id 列表原地重排等待队列，并保留未提及任务垫底。"""
@@ -604,6 +688,31 @@ class BasePausableSerialQueue(UnifiedTaskQueueBase):
         self._worker_task = asyncio.create_task(self._worker_loop())
         await self._safe_broadcast_status()
 
+    async def ensure_workers_started(
+        self,
+        default_processor: Callable[[Dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        """仅在工作协程未启动、已退出或事件循环切换时幂等启动，绝不覆写已注入处理器。"""
+        self._ensure_queue()
+        worker_alive = (
+            self._is_running
+            and self._worker_task is not None
+            and not self._worker_task.done()
+        )
+        if worker_alive:
+            return
+        target_processor = self._processor or default_processor
+        await self.start_workers(target_processor)
+
+    async def stop_workers(self) -> None:
+        """优雅停止串行队列工作协程。"""
+        worker_task = getattr(self, "_worker_task", None)
+        self._worker_task = None
+        self._is_running = False
+        if worker_task is not None and not worker_task.done():
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
+
     async def _enqueue_payload(self, payload: Dict[str, Any]) -> Tuple[bool, int, bool]:
         """将任务载荷入队并触发唤醒信号，返回 (accepted, position, is_duplicate)。"""
         queue, new_task_event, _ = self._get_queue_parts()
@@ -659,6 +768,14 @@ class BasePausableSerialQueue(UnifiedTaskQueueBase):
             if not isinstance(task_id, str) or not task_id:
                 continue
             self._queued_ids.discard(task_id)
+            if task_id in self._cancelled_ids:
+                self._cancelled_ids.discard(task_id)
+                try:
+                    await self._on_dispatch_cancelled(task_id)
+                except Exception as cancel_exc:
+                    self._logger.warning("%s 前置取消回调异常 (%s): %s", self.engine_label, task_id, cancel_exc)
+                await self._safe_broadcast_status()
+                continue
             self._current_task_id = task_id
 
             cancelled = False
@@ -683,6 +800,7 @@ class BasePausableSerialQueue(UnifiedTaskQueueBase):
                     self._logger.warning("%s 错误回调异常 (%s): %s", self.engine_label, task_id, err_exc)
             finally:
                 self._current_task_id = None
+                self._cancelled_ids.discard(task_id)
                 self.release_gpu_memory()
                 try:
                     await self._after_dispatch(task_id)
