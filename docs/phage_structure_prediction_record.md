@@ -456,3 +456,26 @@
 * **前端单元测试**：`npx vitest run` **`9 files, 54 passed in 2.12s`**（`phageStructureUtils.test.ts` 全部通过）。
 * **类型与生产构建**：`npm run build`（`vue-tsc -b && vite build`）**`built in 25.56s`**，0 类型错误，0 构建报错，`src/web-next/dist/` 已刷新。
 * **合规扫描**：全部 8 个改动前端文件及本留档文档通过 `UTF-8` 无 BOM 与零 Emoji 校验；旧文案常量 `未显式检出` 全局搜索清零。
+
+---
+
+## 15. 步骤 65：TEM 真值数据独立获取与维护轨道建设（2026-12-01）
+
+按照阶段边界调整方案，将 `T2.3 / T2.4 / T3.1` 数据获取与真值验证工作从平台 Phase 4 中剥离为独立持续维护轨道，围绕 [tem_truth.tsv](file:///f:/NCBI%20blast/tests/fixtures/phage_structure/tem_truth.tsv) 建设标准化校验、外部检索核对与基因组本地缓存体系。
+
+### 15.1 数据维护工具与合规门禁
+* **维护脚本 [maintain_tem_truth_dataset.py](file:///f:/NCBI%20blast/scripts/maintain_tem_truth_dataset.py)**（已登记至 [.gitignore](file:///f:/NCBI%20blast/.gitignore) `/scripts/*` 白名单）：
+  * `validate_tem_truth_tsv`：校验 12 列标准表头、数值正定性、`verified` 记录的 `extended` 状态与 `10.*` DOI 格式、全表 `accession` 去重、基线 `suite_b=30` / `suite_d=22` 不变性以及与冻结盲测集 [suite_e_manifest.json](file:///f:/NCBI%20blast/tests/fixtures/phage_structure/suite_e_manifest.json)（224 条）的零交集隔离边界；
+  * `fetch_tem_truth_genomes`：基于 `src/core/http_guard.py` 从 NCBI Entrez `nuccore` 拉取全量 `verified` 基因组 FASTA 至本地缓存目录 `data/validation/tem_truth_genomes/`（已由 `data/*` 规则忽略），支持断点跳过与原子生成 `manifest.json`（含 SHA256 与碱基长度校验）；
+  * `search_europepmc_tem_candidates` / `fetch_europepmc_fulltext_xml` / `search_ncbi_nuccore`：支持基于开放获取文献与 NCBI E-utilities 检索新增真值记录。
+* **新增离线单测 [tests/test_tem_truth_maintenance.py](file:///f:/NCBI%20blast/tests/test_tem_truth_maintenance.py)**：覆盖重复 Accession / 非法 DOI / Suite E 越界拦截以及断点续传 FASTA 拉取校验。
+
+### 15.2 `tem_truth.tsv` 实测扩充统计与基因组本地化缓存
+在严格保持既有 52 条基线行（`suite_b=30`, `suite_d=22`, 其中原有 `verified=41` / `unverified=11`）完全不变的前提下，经 PubMed 文献摘要、NCBI `elink`/`esummary` 与 `nuccore` 分离株名称逐条人工核对，新增 `suite_t24` 类别 **`29`** 条单株实测记录（全部为 `extended` 伸展态且排除 `partial`、`UNVERIFIED`、古菌病毒与短尾噬菌体）：
+* **扩充后真值表汇总**（`maintain_tem_truth_dataset.py --validate --audit --fetch` 实测输出）：
+  * `valid`: `true`（`errors: []`）
+  * 总记录数 `total_rows`: **`81`**（`suite_b: 30`、`suite_d: 22`、`suite_t24: 29`）
+  * `verified_count`: **`70`**（`Myoviridae-like`: **`34`**，`Siphoviridae-like`: **`36`**）
+  * `unverified_count`: **`11`**（保留历史待考项供后续核实）
+* **本地基因组缓存同步结果**：`downloaded=70, skipped=0, failed=[], total_ready=70`，全量 `verified` 序列及 SHA256 清单已落盘至 `data/validation/tem_truth_genomes/manifest.json`。
+* **回归断言更新与验证**：将 [test_phage_structure.py](file:///f:/NCBI%20blast/tests/test_phage_structure.py) 中 `test_tem_truth_table_and_suite_e_disjoint` 的硬编码行数为 `52` 调整为 `len(rows) >= 52`、`len(set(accs)) == len(rows)` 与 `len(verified) >= 60`。全仓离线回归套件（`pytest -m offline -q`）实测 **`381 passed in 226.78s`**，全量通过。

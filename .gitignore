@@ -249,6 +249,7 @@ src/test_shm.py
 !/scripts/sync_version.mjs
 !/scripts/lint_electron.mjs
 !/scripts/generate_app_icons.py
+!/scripts/maintain_tem_truth_dataset.py
 !/scripts/maintenance/
 !/scripts/maintenance/*.py
 .lingma/rules/

@@ -716,16 +716,16 @@ def test_tem_truth_table_and_suite_e_disjoint() -> None:
     with truth_tsv.open("r", encoding="utf-8", newline="") as fh:
         rows = list(csv.DictReader(fh, delimiter="\t"))
 
-    assert len(rows) == 52
+    assert len(rows) >= 52
     suite_b = [r for r in rows if r["suite"] == "suite_b"]
     suite_d = [r for r in rows if r["suite"] == "suite_d"]
     assert len(suite_b) == 30
     assert len(suite_d) == 22
 
     accs = [r["accession"] for r in rows]
-    assert len(set(accs)) == 52
+    assert len(set(accs)) == len(rows)
     verified = [r for r in rows if r["verification_status"] == "verified"]
-    assert len(verified) >= 40
+    assert len(verified) >= 60
     for r in verified:
         assert float(r["tem_nm"]) > 0
         assert r["state"] == "extended"
