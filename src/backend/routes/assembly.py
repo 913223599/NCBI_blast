@@ -198,6 +198,24 @@ async def download_assembly_fasta(task_id: str):
     )
 
 
+@router.get("/download/{task_id}/standardized")
+async def download_standardized_phage_fasta(task_id: str):
+    """下载 W4.1 起点标准化与 DTR 裁剪后的噬菌体组装 FASTA"""
+    clean_id = _validate_clean_task_id(task_id)
+    task_dir = AssemblyStorage.get_task_dir(clean_id).resolve()
+    std_fasta = task_dir / "assembly_phage_standardized.fasta"
+    if not std_fasta.is_file() or std_fasta.stat().st_size == 0:
+        raise HTTPException(status_code=404, detail="Standardized phage assembly FASTA not found")
+
+    task = assembly_db.get_task(clean_id) or {}
+    safe_name = (task.get("name") or clean_id).replace(" ", "_")
+    return FileResponse(
+        path=str(std_fasta),
+        filename=f"{safe_name}_phage_standardized.fasta",
+        media_type="application/octet-stream",
+    )
+
+
 @router.get("/download/{task_id}/contig/{contig_name}")
 async def download_single_contig(task_id: str, contig_name: str):
     """单独下载指定 Contig 的 FASTA 文件 (流式切片提取)"""

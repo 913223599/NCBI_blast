@@ -13,6 +13,8 @@ from typing import Dict, Any, Optional
 
 from .core.base import PipelineContext
 from .steps.assembler import AssemblerStep
+from .steps.phage_postprocess_step import PhagePostprocessStep
+from .steps.phage_preprocess_step import PhagePreprocessStep
 from .utils.file_handler import AssemblyFileHandler
 from src.core.broadcaster import broadcaster
 from src.core.assembly_db import assembly_db
@@ -147,6 +149,13 @@ class AssemblyManager:
         assembler.on_log = on_step_log
 
         try:
+            params = config.get("params") if isinstance(config.get("params"), dict) else {}
+            if params.get("enable_host_filter") or params.get("enable_depth_downsample"):
+                pre_step = PhagePreprocessStep(ctx)
+                pre_step.on_progress = on_step_progress
+                pre_step.on_log = on_step_log
+                await pre_step.execute()
+
             assembly_db.update_task_progress(task_id, "NGCS组装", 5, "running")
             success = await assembler.execute()
 
@@ -160,12 +169,23 @@ class AssemblyManager:
                 stats = dict(ctx.get("assembly_stats") or {})
                 self.logger.info(f"任务 {task_id} 组装成功完成! 产物: {asm_fasta} | 指标: {stats}")
 
+                is_phage_or_virus = sample_type.upper() in ("PHAGE", "VIRUS")
+                if is_phage_or_virus and params.get("enable_phage_postprocess", True) and asm_fasta:
+                    try:
+                        post_step = PhagePostprocessStep(ctx)
+                        post_step.on_progress = on_step_progress
+                        post_step.on_log = on_step_log
+                        await post_step.execute()
+                    except Exception as pp_exc:
+                        self.logger.warning(f"任务 {task_id} 噬菌体后置精修失败（保留原始组装产物）: {pp_exc}")
+
+                checkv_input_fasta = ctx.get("standardized_fasta") or asm_fasta
                 if (
-                    sample_type.upper() in ("PHAGE", "VIRUS")
+                    is_phage_or_virus
                     and config.get("enable_checkv", True)
-                    and asm_fasta
+                    and checkv_input_fasta
                 ):
-                    asm_fasta_path = Path(asm_fasta)
+                    asm_fasta_path = Path(checkv_input_fasta)
                     if asm_fasta_path.is_file():
                         try:
                             cv_res = await asyncio.to_thread(

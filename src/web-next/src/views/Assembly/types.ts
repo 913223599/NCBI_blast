@@ -52,6 +52,13 @@ export interface AssemblyRunParams {
   min_containment_identity?: number | null;
   max_reads?: number | null;
   enable_qc?: boolean;
+  enable_host_filter?: boolean;
+  host_fasta?: string;
+  host_fasta_name?: string;
+  enable_depth_downsample?: boolean;
+  target_depth?: number;
+  estimated_genome_bp?: number;
+  enable_phage_postprocess?: boolean;
 }
 
 export interface ContigDetailItem {
@@ -85,12 +92,91 @@ export interface AssemblyCheckVSummary {
   reason?: string;
 }
 
+export interface PhageAssemblyPreprocessReport {
+  host_filter?: {
+    enabled: boolean;
+    method?: string;
+    host_fasta?: string;
+    input_reads?: number;
+    host_removed_reads?: number;
+    retained_reads?: number;
+    host_ratio_pct?: number;
+    skipped_reason?: string;
+  };
+  downsample?: {
+    enabled: boolean;
+    triggered?: boolean;
+    target_depth?: number;
+    estimated_genome_bp?: number;
+    estimated_depth_before?: number;
+    estimated_depth_after?: number;
+    keep_ratio?: number;
+    input_reads?: number;
+    output_reads?: number;
+  };
+}
+
+export interface PhageAssemblyPostprocessReport {
+  enabled: boolean;
+  skipped?: boolean;
+  primary_contig?: string;
+  primary_length_bp?: number;
+  dtr_itr?: {
+    has_dtr: boolean;
+    dtr_len: number;
+    has_itr: boolean;
+    itr_len: number;
+  };
+  circularity?: {
+    verified_circular: boolean;
+    spanning_reads: number;
+    spanning_pairs: number;
+    dtr_trimmed_bp: number;
+    core_length_bp: number;
+    method: string;
+    evidence_summary: string;
+  };
+  packaging?: {
+    strategy: 'cos' | 'pac' | 'DTR' | 'headful' | 'unknown' | string;
+    confidence: string;
+    tau_fwd?: number;
+    tau_rev?: number;
+    peak_distance?: number | null;
+    dtr_len?: number;
+    itr_len?: number;
+    mapped_reads?: number;
+    rationale?: string;
+  };
+  reorientation?: {
+    rotated_contigs: number;
+    method: string;
+    details?: Array<{
+      contig: string;
+      rotated?: boolean;
+      method?: string;
+      strand?: string;
+      offset_bp?: number;
+      dtr_trimmed_bp?: number;
+      reason?: string;
+    }>;
+  };
+  standardized_fasta?: string | null;
+}
+
+export interface PhageAssemblyRefinementReport {
+  preprocess?: PhageAssemblyPreprocessReport | null;
+  postprocess?: PhageAssemblyPostprocessReport | null;
+}
+
 export interface AssemblyResultData {
   task_id: string;
   name: string;
   status: string;
   stats: AssemblyStats;
   checkv?: AssemblyCheckVSummary | null;
+  phage_refinement?: PhageAssemblyRefinementReport | null;
+  standardized_fasta_exists?: boolean;
+  standardized_fasta_path?: string | null;
   contigs?: ContigDetailItem[];
   fasta_exists: boolean;
   fasta_path?: string | null;

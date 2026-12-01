@@ -301,3 +301,41 @@ Phase 3 按照 Wave 3A（样本资产库后端升级与全局流转/任务中心
      - `lint:electron` & `eslint src`：零错误退出码 `0`；
      - `vitest --run`：`Test Files 35 passed (35)`，`Tests 163 passed (163)`；
      - `vue-tsc -b && vite build`：1171 modules transformed，`built in 18.59s`（退出码 `0`）。
+
+---
+
+## 五、Phase 4（收敛范围：仅实施 W4.1 噬菌体特异组装前/后处理）实施与验收记录（2026-12-01）
+
+### 1. 阶段范围修订结论
+根据用户确认与 [phage_platform_upgrade_plan.md](file:///f:/NCBI%20blast/docs/phage_platform_upgrade_plan.md) 调整结果，Phase 4 正式收敛为仅交付 **W4.1（噬菌体特异组装前/后处理）**；原规划中的 `W4.2 / W4.3 / W4.4` 暂缓推进，而遗留自噬菌体结构域的 `T2.3 / T2.4 / T3.1` 统一剥离至 [phage_structure_optimization_plan.md](file:///f:/NCBI%20blast/docs/phage_structure_optimization_plan.md) 下的独立数据获取与维护轨道执行。
+
+### 2. W4.1 核心交付清单
+
+#### 2.1 后端核心引擎与流水线编排
+- **新增 [src/assembly/phage/\_\_init\_\_.py](file:///f:/NCBI%20blast/src/assembly/phage/__init__.py)、[preprocess.py](file:///f:/NCBI%20blast/src/assembly/phage/preprocess.py)、[postprocess.py](file:///f:/NCBI%20blast/src/assembly/phage/postprocess.py)**：
+  - **去宿主过滤（`dehost_reads`）**：优先调用 `minimap2`，不可用时自动降级至内置规范 21-mer 索引过滤；严格维持 PE R1/R2 同步配对输出并遵循 `get_safe_cpu_budget()` 核心留空预算。
+  - **超高深度自动下采样（`downsample_reads_if_needed`）**：估算测序深度高于 `300x` 时执行流式 Reservoir 同步配对下采样至目标覆盖度（默认 `150x`），严格控制内存占满风险。
+  - **终端重复检测与环化裁剪（`detect_dtr_itr` / `verify_circularity_by_reads`）**：识别 DTR / ITR 末端冗余序列，并通过跨首尾接缝读段支持数校验真实成环后裁去重复端。
+  - **PhageTerm 风格末端包装策略推断（`infer_packaging_strategy`）**：统计正反链起止覆盖峰值比（`tau_fwd` / `tau_rev`，附带低深度峰值保护避免稀疏读段误判），结合 DTR 证据推断 `cos` / `pac` / `DTR` / `headful` / `unknown`。
+  - **TerL 起点标准化旋转导出（`locate_terl_start` / `reorient_genome_to_terl` / `run_phage_assembly_postprocess`）**：优先调用 `dnaapler`，不可用时通过 `pyrodigal` + `hmmsearch`（`results/phylo/cache/terl_phrogs.hmm`）或 Walker A/B 保守基序定位 `TerL` 起点及链向，对环化骨架按正链 `TerL` 起始位点统一旋转并输出 `assembly_phage_standardized.fasta` 与 `phage_assembly_report.json`。
+- **新增步骤节点 [phage_preprocess_step.py](file:///f:/NCBI%20blast/src/assembly/steps/phage_preprocess_step.py) 与 [phage_postprocess_step.py](file:///f:/NCBI%20blast/src/assembly/steps/phage_postprocess_step.py)**，并接入 [src/assembly/manager.py](file:///f:/NCBI%20blast/src/assembly/manager.py)（在 `PHAGE` / `VIRUS` 类型任务下按配置自动触发前置清洗并在组装后生成标准化 FASTA 后交由 `run_checkv_quality` 质检）。
+- **结果聚合与下载路由**：
+  - [src/backend/services/assembly_metrics_service.py](file:///f:/NCBI%20blast/src/backend/services/assembly_metrics_service.py)：在 `build_assembly_result_payload` 中补充解析 `phage_refinement` 报告、`standardized_fasta_exists` 与 `standardized_fasta_path`；
+  - [src/backend/routes/assembly.py](file:///f:/NCBI%20blast/src/backend/routes/assembly.py)：新增 `GET /api/assembly/download/{task_id}/standardized` 标准化 FASTA 导出端点。
+- **新增离线单测与全链路集成测试**：[tests/test_phage_assembly_refinement.py](file:///f:/NCBI%20blast/tests/test_phage_assembly_refinement.py)（6 项测试覆盖去宿主、下采样、DTR 环化裁剪、PhageTerm `cos`/`pac`/`headful` 推断、正负链 TerL 旋转及 Manager + 路由端到端集成）。
+
+#### 2.2 前端配置与结果界面集成
+- 更新 [types.ts](file:///f:/NCBI%20blast/src/web-next/src/views/Assembly/types.ts) 与 [useAssembly.ts](file:///f:/NCBI%20blast/src/web-next/src/views/Assembly/composables/useAssembly.ts)，补全 `enable_host_filter`、`host_fasta`、`enable_depth_downsample`、`target_depth`、`estimated_genome_bp`、`enable_phage_postprocess` 及结果报告类型。
+- 更新 [AssemblySetup.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Assembly/components/AssemblySetup.vue) 增加噬菌体预处理/后处理折叠配置区；更新 [AssemblyResults.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Assembly/components/AssemblyResults.vue) 展示包装机制/环化/TerL 旋转摘要横幅并提供标准化 FASTA 下载入口与优先流转物传递。
+- 新增前端单元测试：[phageAssemblyRefinement.test.ts](file:///f:/NCBI%20blast/src/web-next/src/views/Assembly/__tests__/phageAssemblyRefinement.test.ts)（2 项组件测试）。
+
+### 3. 本阶段最终实测 CI 门禁汇总
+
+1. **后端 Ruff 静态检查**：`ruff check src tests scripts/maintain_tem_truth_dataset.py` -> `All checks passed!`（退出码 `0`）
+2. **后端 Pyright 类型检查**：`.\.venv\Scripts\pyright.exe -p pyrightconfig.ci.json` -> `0 errors, 0 warnings, 0 informations`（退出码 `0`）
+3. **后端全量离线回归**：`pytest -m offline -q` -> **`381 passed in 226.78s (0:03:46)`**（退出码 `0`，零失败、零跳过）
+4. **Electron 语法与版本一致性**：`node --check electron-shell/*.js` 与 `node scripts/sync_version.mjs --check` -> **`[OK] 2.1.0`**（退出码 `0`）
+5. **前端 ESLint + 全量 Vitest + 生产编译**：
+   - `npm run lint:electron && npm run lint` -> 0 errors（退出码 `0`）；
+   - `npm run test -- --run` -> **`Test Files 38 passed (38)`、`Tests 177 passed (177)`**（Duration `8.73s`）；
+   - `npm run build`（`vue-tsc -b && vite build`）-> **`1176 modules transformed, built in 19.04s`**（退出码 `0`）。

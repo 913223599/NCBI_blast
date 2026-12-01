@@ -507,6 +507,9 @@ async def build_assembly_result_payload(
         )
 
     checkv_payload = _load_assembly_checkv(task_dir)
+    phage_refinement = _load_phage_assembly_report(task_dir)
+    std_fasta_path = task_dir / "assembly_phage_standardized.fasta"
+    std_fasta_exists = std_fasta_path.is_file() and std_fasta_path.stat().st_size > 0
 
     return {
         "task_id": task_id,
@@ -515,12 +518,43 @@ async def build_assembly_result_payload(
         "stats": stats,
         "contigs": contig_list,
         "checkv": checkv_payload,
+        "phage_refinement": phage_refinement,
+        "standardized_fasta_exists": std_fasta_exists,
+        "standardized_fasta_path": str(std_fasta_path.resolve()) if std_fasta_exists else None,
         "fasta_exists": fasta_exists,
         "fasta_path": str(asm_fasta.resolve()) if fasta_exists and asm_fasta else None,
         "fasta_size_bytes": fasta_size_bytes,
         "created_at": task.get("created_at"),
         "updated_at": task.get("updated_at"),
         "duration_seconds": task.get("duration_seconds", 0),
+    }
+
+
+def _load_phage_assembly_report(task_dir: Path) -> Optional[Dict[str, Any]]:
+    """读取 W4.1 噬菌体组装前置/后置精修报告 JSON。"""
+    pre_path = task_dir / "phage_preprocess_report.json"
+    post_path = task_dir / "phage_assembly_report.json"
+    pre_data: Optional[Dict[str, Any]] = None
+    post_data: Optional[Dict[str, Any]] = None
+    if pre_path.is_file() and pre_path.stat().st_size > 0:
+        try:
+            raw = json.loads(pre_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                pre_data = raw
+        except Exception as exc:
+            logger.warning("读取 phage_preprocess_report.json 失败 (%s): %s", pre_path, exc)
+    if post_path.is_file() and post_path.stat().st_size > 0:
+        try:
+            raw = json.loads(post_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                post_data = raw
+        except Exception as exc:
+            logger.warning("读取 phage_assembly_report.json 失败 (%s): %s", post_path, exc)
+    if pre_data is None and post_data is None:
+        return None
+    return {
+        "preprocess": pre_data,
+        "postprocess": post_data,
     }
 
 

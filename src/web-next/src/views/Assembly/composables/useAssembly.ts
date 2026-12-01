@@ -256,6 +256,12 @@ export function useAssembly() {
           min_containment_identity: params.min_containment_identity ?? null,
           max_reads: params.max_reads || null,
           enable_qc: params.enable_qc ?? true,
+          enable_host_filter: params.enable_host_filter ?? false,
+          host_fasta: params.host_fasta || null,
+          enable_depth_downsample: params.enable_depth_downsample ?? false,
+          target_depth: params.target_depth ?? 300,
+          estimated_genome_bp: params.estimated_genome_bp ?? 50000,
+          enable_phage_postprocess: params.enable_phage_postprocess ?? (params.sample_type === 'PHAGE' || params.sample_type === 'VIRUS'),
         },
       },
     }

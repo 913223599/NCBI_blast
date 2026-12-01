@@ -37,7 +37,7 @@ flowchart LR
 | **Phase 1** | P0+ | 接通 CheckV / DefenseFinder / 生活史 / 密码表 / INPHARED 管理 | 1.5 周 | 注释、前噬菌体与结构模块均输出 CheckV + 抗防御 + 生活史 |
 | **Phase 2** | P1 | 消除 6 大代码与组件真重叠、统一队列/DB/输入底座与 SVG 内核 | 2 周 | 消减 3000+ 行重复代码、清退 11 个转发薄壳 |
 | **Phase 3** | P1+ | 嵌套路由重塑导航、全局流转总线与任务中心、样本库升级、五大工作台联动 | 2.5 周 | 全链路双向一键流转、样本库支持宿主谱/EOP 与分析结果回写 |
-| **Phase 4** | P2 | 噬菌体组装前后处理、宿主/RBP/解聚酶预测、真实蛋白网络、鸡尾酒优化与 3D 进阶 | 3~4 周 | 覆盖现代噬菌体基因组学与治疗研究全生命周期能力 |
+| **Phase 4** | P2 | **W4.1 噬菌体特异组装前/后处理**（去宿主、下采样、包装策略、环化校验、TerL 旋转）；W4.2–W4.4 暂缓；T2.3/T2.4/T3.1 剥离至独立真值数据维护轨道 | 1 周 | 噬菌体组装前后处理全链路可用且离线回归全绿 |
 
 ---
 
@@ -126,12 +126,19 @@ flowchart LR
 
 ---
 
-## 6. Phase 4：现代噬菌体研究纵深能力跃迁（P2）
+## 6. Phase 4：噬菌体特异组装前后处理（P2，当前仅推进 W4.1）
 
-- **W4.1 噬菌体特异组装前/后处理**：去宿主过滤、>300x 超高深度自动下采样、PhageTerm 风格终端包装策略推断（`cos`/`pac`/`DTR`/`headful`）、读段跨接环化校验、`dnaapler`/TerL 起点标准化旋转导出。
-- **W4.2 宿主预测与治疗功能蛋白域拆解**：CRISPR spacer / tRNA / TNF 融合宿主预测 + 可选 `iPHoP` 桥接；RBP N/C 端拆分与解聚酶识别（`rbp_depolymerase_analyzer.py`）；内溶素 EAD/CBD 与 SAR 域分析（`lysin_analyzer.py`）。
-- **W4.3 真实蛋白共享网络与多基因树**：基于 `OrthologGroup` / DIAMOND + 超几何检验（vConTACT2 风格）重构蛋白共享网络；多标记串联 ML 树（TerL/Portal/MCP/PolB）；完整参考集 VIRIDIC 聚类团；修复 `diversity_renderer` 非等长对齐与缺失窗 `NaN`；接入 BACPHLIP / PhaTYP 交叉验证。
-- **W4.4 鸡尾酒优化器与 3D/尾长进阶**：多目标鸡尾酒组合优化器（安全门控 + ANI 去冗余 + 宿主覆盖/受体正交最大化）；完成 `phage_structure` 遗留 T2.3/T2.4/T3.1（`>=60` 株核实 TEM 真值回归与统一回归脚本）；蛋白序列同源 PDB 自动映射与可选 3D 折叠预测通道。
+> 范围调整说明（2026-12-01）：
+> 1. 当前仅实施 **W4.1 噬菌体特异组装前/后处理**；
+> 2. **W4.2（宿主预测与治疗功能蛋白域）、W4.3（真实蛋白共享网络与多基因树）、W4.4（鸡尾酒优化器与 3D 同源映射）** 暂缓/搁置；
+> 3. 原列入 W4.4 的 `phage_structure` 遗留 **T2.3 / T2.4 / T3.1** 已从 Phase 4 剥离，归入 [phage_structure_optimization_plan.md](phage_structure_optimization_plan.md) 的独立真值数据获取与维护专项轨道。
+
+- **W4.1 噬菌体特异组装前/后处理**：
+  - **前置处理**：可选宿主 FASTA 过滤（`minimap2` 优先，离线内置 k-mer 过滤兜底，PE 严格成对剔除）+ `>300x` 超高深度同步流式下采样；
+  - **后置精修**：DTR/ITR 末端重复识别、PhageTerm 风格末端覆盖与 5' 起始峰度推断包装策略（`cos`/`pac`/`DTR`/`headful`/`unknown`）、读段跨接环化校验（直接跨越读段与双端跨接对统计 + DTR 裁剪）、`dnaapler`/TerL 起点标准化旋转导出（`assembly_phage_standardized.fasta` 与 `phage_assembly_report.json`），并在 [AssemblySetup.vue](../src/web-next/src/views/Assembly/components/AssemblySetup.vue) 与 [AssemblyResults.vue](../src/web-next/src/views/Assembly/components/AssemblyResults.vue) 完成配置、诊断展示与标准化 FASTA 下游流转。
+- **W4.2 宿主预测与治疗功能蛋白域拆解（暂缓）**：CRISPR spacer / tRNA / TNF 融合宿主预测、RBP N/C 端拆分与解聚酶识别、内溶素 EAD/CBD 与 SAR 域分析。
+- **W4.3 真实蛋白共享网络与多基因树（暂缓）**：vConTACT2 风格蛋白共享网络、多标记串联 ML 树、完整参考集 VIRIDIC 聚类团、`diversity_renderer` 对齐修复。
+- **W4.4 多目标鸡尾酒优化器与 3D 同源映射（暂缓）**：干湿结合多目标鸡尾酒组合优化器与 RCSB/AlphaFold 同源结构映射。
 
 ---
 

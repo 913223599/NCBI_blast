@@ -155,6 +155,15 @@ const checkvInfo = computed(() => {
   };
 });
 
+const phageRefinement = computed(() => props.result?.phage_refinement || null);
+
+async function downloadStandardizedFasta() {
+  const taskId = props.task?.id || props.result?.task_id;
+  if (!taskId) return;
+  const filename = `${props.task.name || taskId}_phage_standardized.fasta`;
+  await downloadFileFromUrl(`/api/assembly/download/${encodeURIComponent(taskId)}/standardized`, filename);
+}
+
 async function exportHtmlReport() {
   const taskId = props.task?.id || props.result?.task_id;
   if (!taskId) return;
@@ -172,7 +181,10 @@ const assemblySendTargets: WorkflowTargetModule[] = [
 ];
 
 const assemblyFastaArtifact = computed<ArtifactInput>(() => {
-  const fastaPath = props.result?.fasta_path || undefined;
+  const fastaPath =
+    (props.result?.standardized_fasta_exists && props.result?.standardized_fasta_path) ||
+    props.result?.fasta_path ||
+    undefined;
   const fallbackSeq = !fastaPath
     ? contigList.value
         .filter((c) => Boolean(c.sequence))
@@ -329,6 +341,51 @@ const canSendAssemblyFasta = computed(() =>
       <span class="checkv-meta">污染度 {{ checkvInfo.contamination }}%</span>
       <span class="checkv-meta">病毒/宿主基因 {{ checkvInfo.viral_genes }} / {{ checkvInfo.host_genes }}</span>
       <span class="checkv-meta">MIUViG {{ checkvInfo.miuvig_quality }}</span>
+    </div>
+
+    <div
+      v-if="phageRefinement"
+      class="phage-refinement-banner"
+      data-testid="assembly-phage-refinement-banner"
+    >
+      <div class="pr-header">
+        <strong>噬菌体前后处理精修</strong>
+        <button
+          v-if="result?.standardized_fasta_exists"
+          type="button"
+          class="btn-copy"
+          data-testid="download-standardized-fasta-btn"
+          @click="downloadStandardizedFasta"
+        >
+          下载起点标准化 FASTA
+        </button>
+      </div>
+      <div class="pr-chips">
+        <span v-if="phageRefinement.preprocess?.host_filter?.enabled" class="pr-chip">
+          去宿主 ({{ phageRefinement.preprocess.host_filter.method }}): 剔除
+          {{ phageRefinement.preprocess.host_filter.host_removed_reads }} /
+          {{ phageRefinement.preprocess.host_filter.input_reads }} 条
+          ({{ phageRefinement.preprocess.host_filter.host_ratio_pct }}%)
+        </span>
+        <span v-if="phageRefinement.preprocess?.downsample?.triggered" class="pr-chip">
+          高深度下采样: {{ phageRefinement.preprocess.downsample.estimated_depth_before }}x ->
+          {{ phageRefinement.preprocess.downsample.estimated_depth_after }}x
+        </span>
+        <span v-if="phageRefinement.postprocess?.packaging" class="pr-chip">
+          包装机制: {{ phageRefinement.postprocess.packaging.strategy }}
+          ({{ phageRefinement.postprocess.packaging.confidence }})
+        </span>
+        <span v-if="phageRefinement.postprocess?.circularity" class="pr-chip">
+          环化校验:
+          {{ phageRefinement.postprocess.circularity.verified_circular ? '已证实' : '未证实' }}
+          (跨接 {{ phageRefinement.postprocess.circularity.spanning_reads }} 条 /
+          DTR 裁剪 {{ phageRefinement.postprocess.circularity.dtr_trimmed_bp }} bp)
+        </span>
+        <span v-if="phageRefinement.postprocess?.reorientation" class="pr-chip">
+          起点旋转: {{ phageRefinement.postprocess.reorientation.rotated_contigs }} 条 Contig
+          ({{ phageRefinement.postprocess.reorientation.method }})
+        </span>
+      </div>
     </div>
 
     <!-- 紧凑型 Contig 片段明细表格 -->
@@ -949,6 +1006,39 @@ const canSendAssemblyFasta = computed(() =>
 }
 
 .checkv-meta {
+  font-weight: 600;
+}
+
+.phage-refinement-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 0.74rem;
+  color: #166534;
+}
+
+.pr-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pr-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pr-chip {
+  background: #ffffff;
+  border: 1px solid #bbf7d0;
+  border-radius: 999px;
+  padding: 2px 8px;
   font-weight: 600;
 }
 </style>

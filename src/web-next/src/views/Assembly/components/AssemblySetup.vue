@@ -40,6 +40,12 @@ const minReadLength = ref<number>(1000);
 const minContainmentIdentity = ref<number | null>(null);
 const maxReads = ref<number | null>(null);
 const enableQC = ref<boolean>(true);
+const enableHostFilter = ref<boolean>(false);
+const hostFastaFile = ref<FileSlotItem | null>(null);
+const enableDepthDownsample = ref<boolean>(false);
+const targetDepth = ref<number>(300);
+const estimatedGenomeBp = ref<number>(50000);
+const enablePhagePostprocess = ref<boolean>(true);
 
 // 提交防抖加锁状态
 const isSubmitting = ref<boolean>(false);
@@ -327,9 +333,48 @@ function resetForm() {
   r1File.value = null;
   r2File.value = null;
   longReadsFile.value = null;
+  hostFastaFile.value = null;
+  enableHostFilter.value = false;
+  enableDepthDownsample.value = false;
+  targetDepth.value = 300;
+  estimatedGenomeBp.value = 50000;
+  enablePhagePostprocess.value = true;
   autoDetectedSummary.value = null;
   taskName.value = `Assembly_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}`;
   isSubmitting.value = false;
+}
+
+async function pickHostFasta() {
+  if (window.electronAPI) {
+    try {
+      const bridge = getBridge();
+      const paths = await bridge.request_file_load(['fasta', 'fa', 'fna'], false);
+      if (paths && paths.length > 0 && paths[0]) {
+        const p = paths[0];
+        const name = p.split(/[/\\]/).pop() || p;
+        hostFastaFile.value = { name, path: p, size: 0 };
+        enableHostFilter.value = true;
+        return;
+      }
+    } catch (e) {
+      logger.warn('选择宿主 FASTA 失败:', e);
+    }
+  }
+  document.getElementById('assembly-host-fasta-input')?.click();
+}
+
+async function handleHostFastaSelect(e: Event) {
+  const target = e.target as HTMLInputElement;
+  if (!target?.files?.[0]) return;
+  const resolved = await resolveFileItem(target.files[0]);
+  hostFastaFile.value = resolved;
+  enableHostFilter.value = true;
+  target.value = '';
+}
+
+function clearHostFasta() {
+  hostFastaFile.value = null;
+  enableHostFilter.value = false;
 }
 
 defineExpose({
@@ -358,7 +403,14 @@ async function onStartAssembly() {
     min_read_length: minReadLength.value,
     min_containment_identity: minContainmentIdentity.value ?? undefined,
     max_reads: maxReads.value || undefined,
-    enable_qc: enableQC.value
+    enable_qc: enableQC.value,
+    enable_host_filter: enableHostFilter.value && Boolean(hostFastaFile.value?.path),
+    host_fasta: hostFastaFile.value?.path || undefined,
+    host_fasta_name: hostFastaFile.value?.name || undefined,
+    enable_depth_downsample: enableDepthDownsample.value,
+    target_depth: targetDepth.value,
+    estimated_genome_bp: estimatedGenomeBp.value,
+    enable_phage_postprocess: (sampleType.value === 'PHAGE' || sampleType.value === 'VIRUS') ? enablePhagePostprocess.value : false
   };
 
   try {
@@ -573,6 +625,56 @@ async function onStartAssembly() {
             <span>{{ t('assembly.setup.enable_qc') }}</span>
           </label>
           <span class="field-hint">如已在上游完成严格质控可取消勾选以提升速度</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 噬菌体专项前后处理面板 -->
+    <div v-if="sampleType === 'PHAGE' || sampleType === 'VIRUS' || showAdvanced" class="phage-refinement-panel"
+      data-testid="phage-refinement-setup">
+      <div class="phage-panel-head">
+        <strong>噬菌体专项前后处理 (W4.1)</strong>
+        <span class="phage-panel-sub">可选宿主过滤、超高深度下采样与组装后包装/环化/起点旋转精修</span>
+      </div>
+      <div class="phage-panel-grid">
+        <div class="form-group">
+          <label class="checkbox-label">
+            <input v-model="enableHostFilter" type="checkbox" class="form-checkbox" />
+            <span>去宿主污染过滤 (需指定宿主参考 FASTA)</span>
+          </label>
+          <div class="host-picker-row">
+            <input id="assembly-host-fasta-input" type="file" accept=".fasta,.fa,.fna" class="hidden-file-input"
+              @change="handleHostFastaSelect" />
+            <button type="button" class="host-pick-btn" @click="pickHostFasta">
+              {{ hostFastaFile ? `已选: ${hostFastaFile.name}` : '选择宿主 FASTA' }}
+            </button>
+            <button v-if="hostFastaFile" type="button" class="host-clear-btn" @click="clearHostFasta">
+              清除
+            </button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label class="checkbox-label">
+            <input v-model="enableDepthDownsample" type="checkbox" class="form-checkbox" />
+            <span>超高深度自动同步下采样</span>
+          </label>
+          <div class="downsample-inputs">
+            <input v-model.number="targetDepth" type="number" min="50" step="50" class="form-input" title="目标深度 (x)"
+              :disabled="!enableDepthDownsample" />
+            <span class="ds-unit">x / 估长</span>
+            <input v-model.number="estimatedGenomeBp" type="number" min="5000" step="5000" class="form-input"
+              title="估算噬菌体基因组长度 (bp)" :disabled="!enableDepthDownsample" />
+            <span class="ds-unit">bp</span>
+          </div>
+        </div>
+
+        <div v-if="sampleType === 'PHAGE' || sampleType === 'VIRUS'" class="form-group checkbox-group">
+          <label class="checkbox-label">
+            <input v-model="enablePhagePostprocess" type="checkbox" class="form-checkbox" />
+            <span>组装后精修 (包装推断 / 跨接环化校验 / TerL 起点旋转)</span>
+          </label>
+          <span class="field-hint">产出独立标准化序列 assembly_phage_standardized.fasta，不改写原始输出</span>
         </div>
       </div>
     </div>
@@ -993,5 +1095,69 @@ async function onStartAssembly() {
 
 .spin-icon {
   animation: spin 1s linear infinite;
+}
+
+.phage-refinement-panel {
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  background: #f8fafc;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.phage-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 0.85rem;
+  color: #0f172a;
+}
+
+.phage-panel-sub {
+  font-size: 0.74rem;
+  color: #64748b;
+}
+
+.phage-panel-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+}
+
+.host-picker-row,
+.downsample-inputs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.host-pick-btn {
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #1e293b;
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 0.76rem;
+  cursor: pointer;
+}
+
+.host-clear-btn {
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: #dc2626;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 0.74rem;
+  cursor: pointer;
+}
+
+.ds-unit {
+  font-size: 0.74rem;
+  color: #64748b;
+  white-space: nowrap;
 }
 </style>
