@@ -83,6 +83,14 @@ const commands = computed<PaletteCommand[]>(() => {
     { id: 'sub-studio-gene-network', label: t('studio.tool.gene_network.title'), group: t('palette.group_studio_tools'), keywords: 'gene network vcontact2 waffle 基因共享网络 华夫格', route: '/studio/gene-network' },
     { id: 'sub-studio-host-matrix', label: t('studio.tool.host_matrix.title'), group: t('palette.group_studio_tools'), keywords: 'host matrix eop depocatalog 宿主谱 矩阵', route: '/studio/host-matrix' },
 
+    // Strain 6 个二级子模块
+    { id: 'sub-strain-storage', label: t('strain.tool.storage.title'), group: t('palette.group_strain_tools'), keywords: 'freezer storage box topology 冰箱 保藏 冻存盒 拓扑', route: '/strain/storage' },
+    { id: 'sub-strain-catalog', label: t('strain.tool.catalog.title'), group: t('palette.group_strain_tools'), keywords: 'strain catalog table import ncbi fasta 台账 列表 入库', route: '/strain/catalog' },
+    { id: 'sub-strain-matching', label: t('strain.tool.matching.title'), group: t('palette.group_strain_tools'), keywords: 'matching host range eop spot od600 cocktail 配型谱 宿主谱 噬菌体', route: '/strain/matching' },
+    { id: 'sub-strain-connectors', label: t('strain.tool.connectors.title'), group: t('palette.group_strain_tools'), keywords: 'tencent docs feishu connector plugin sync 腾讯文档 飞书 在线文档 插件', route: '/strain/connectors' },
+    { id: 'sub-strain-analytics', label: t('strain.tool.analytics.title'), group: t('palette.group_strain_tools'), keywords: 'strain analytics stats coverage 统计 看板 覆盖率', route: '/strain/analytics' },
+    { id: 'sub-strain-taxonomy', label: t('strain.tool.taxonomy.title'), group: t('palette.group_strain_tools'), keywords: 'code lookup taxonomy dictionary 编码 字典 分类', route: '/strain/taxonomy' },
+
     // OtherTools 2 个二级子工具
     { id: 'sub-auto-mail', label: t('other.tool.mail_pipeline.title'), group: t('palette.group_automation_tools'), keywords: 'mail imap smtp word report 邮件 自动 注释 报告', route: '/automation/mail' },
     { id: 'sub-auto-sangon', label: t('other.tool.sangon_16s.title'), group: t('palette.group_automation_tools'), keywords: 'sangon 16s csv blast 生工 测序', route: '/automation/sangon-16s' },

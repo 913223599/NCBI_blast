@@ -14,6 +14,7 @@ import BatchSampleSelector, { type BatchSampleItem } from '../../../../component
 import SendToMenu from '../../../../components/common/SendToMenu.vue'
 import { useAppStore } from '../../../../stores/app'
 import { useWorkflowBusStore, type ArtifactInput } from '../../../../stores/workflowBus'
+import { recordSampleAnalysisLink } from '../../../../utils/analysisLinkRecorder'
 
 import WorkspacePopulationLandscape from './components/WorkspacePopulationLandscape.vue'
 import WorkspaceCocktailDeRedundancy from './components/WorkspaceCocktailDeRedundancy.vue'
@@ -38,6 +39,7 @@ const isRunning = ref(false)
 const errorMessage = ref<string | null>(null)
 const isSamplePanelCollapsed = ref(false)
 const pendingBusSampleIds = ref<string[]>([])
+const trackedStrainSampleIds = ref<string[]>([])
 
 const identityThreshold = ref<number>(0.5)
 const activeWorkspace = ref<string>('population')
@@ -213,6 +215,24 @@ async function handleRunPanGenomics() {
       if (id0 && id1) {
         selectedPair.value = [id0, id1]
       }
+      if (res.data.task_id && trackedStrainSampleIds.value.length > 0) {
+        for (const sid of trackedStrainSampleIds.value) {
+          void recordSampleAnalysisLink({
+            sampleId: sid,
+            module: 'pan_genomics',
+            taskId: res.data.task_id,
+            taskName: `Pan-Genomics (${ids.length || trackedStrainSampleIds.value.length})`,
+            status: 'completed',
+            metadata: {
+              summary: {
+                core_count: res.data.core_count,
+                accessory_count: res.data.accessory_count,
+                singleton_count: res.data.singleton_count,
+              },
+            },
+          })
+        }
+      }
     } else {
       errorMessage.value = res?.message || '计算引擎未返回有效分析数据'
     }
@@ -296,8 +316,15 @@ function consumeWorkflowPayload(): void {
   isSamplePanelCollapsed.value = false
   if (artifact.sampleIds && artifact.sampleIds.length > 0) {
     pendingBusSampleIds.value = [...artifact.sampleIds]
+    trackedStrainSampleIds.value = artifact.sampleIds.filter(
+      (sid) => Boolean(sid) && !sid.startsWith('ext:') && !sid.startsWith('WF_') && !sid.startsWith('EXT_')
+    )
     applyPendingBusSelection()
     appStore.showNotification(`已接收上游工作流样本集 (${artifact.sampleIds.length} 株)`, 'info')
+  }
+  if (artifact.sampleId && !artifact.sampleId.startsWith('ext:')) {
+    const merged = new Set([...trackedStrainSampleIds.value, artifact.sampleId])
+    trackedStrainSampleIds.value = Array.from(merged)
   }
 
   const incomingPath = artifact.gbkPath || artifact.filePath || artifact.fastaPath

@@ -5,4 +5,4 @@
 import pkg from '../../package.json'
 
 export const APP_NAME = 'NCBI Bio-Station'
-export const APP_VERSION: string = typeof pkg.version === 'string' && pkg.version ? pkg.version : '2.2.1'
+export const APP_VERSION: string = typeof pkg.version === 'string' && pkg.version ? pkg.version : '2.3.0'

@@ -1,0 +1,781 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { STATIC_LOCALES } from '../../../locales'
+import { useWorkflowBusStore } from '../../../stores/workflowBus'
+import { useConfirmDialog } from '../../../composables/useConfirmDialog'
+
+const {
+  mockPush,
+  mockListMatchingPanels,
+  mockCreateMatchingPanel,
+  mockDeleteMatchingPanel,
+  mockGetMatchingMatrix,
+  mockBatchUpsertMatchingAssays,
+  mockSaveAssayOdCurve,
+  mockResolveMatchingEntities,
+  mockAutoCreateMissingEntities,
+  mockGetMatchingCoverage,
+  mockGetMatchingGenomicBridge,
+  mockExportWetDryDataset,
+  mockListBiobankAttachments,
+  mockUploadBiobankAttachment,
+  mockGetBiobankAttachmentUrl,
+  mockDeleteBiobankAttachment,
+} = vi.hoisted(() => ({
+  mockPush: vi.fn().mockResolvedValue(undefined),
+  mockListMatchingPanels: vi.fn(),
+  mockCreateMatchingPanel: vi.fn(),
+  mockDeleteMatchingPanel: vi.fn(),
+  mockGetMatchingMatrix: vi.fn(),
+  mockBatchUpsertMatchingAssays: vi.fn(),
+  mockSaveAssayOdCurve: vi.fn(),
+  mockResolveMatchingEntities: vi.fn(),
+  mockAutoCreateMissingEntities: vi.fn(),
+  mockGetMatchingCoverage: vi.fn(),
+  mockGetMatchingGenomicBridge: vi.fn(),
+  mockExportWetDryDataset: vi.fn(),
+  mockListBiobankAttachments: vi.fn(),
+  mockUploadBiobankAttachment: vi.fn(),
+  mockGetBiobankAttachmentUrl: vi.fn((id: string) => `http://127.0.0.1:8765/api/biobank/attachments/${id}/file`),
+  mockDeleteBiobankAttachment: vi.fn(),
+}))
+
+vi.mock('vue-router', () => ({
+  useRouter: () => ({
+    push: mockPush,
+  }),
+}))
+
+vi.mock('../../../bridge', () => ({
+  getBridge: () => ({
+    listMatchingPanels: mockListMatchingPanels,
+    createMatchingPanel: mockCreateMatchingPanel,
+    updateMatchingPanel: vi.fn().mockResolvedValue({ success: true }),
+    deleteMatchingPanel: mockDeleteMatchingPanel,
+    getMatchingMatrix: mockGetMatchingMatrix,
+    batchUpsertMatchingAssays: mockBatchUpsertMatchingAssays,
+    saveAssayOdCurve: mockSaveAssayOdCurve,
+    resolveMatchingEntities: mockResolveMatchingEntities,
+    autoCreateMissingEntities: mockAutoCreateMissingEntities,
+    getMatchingCoverage: mockGetMatchingCoverage,
+    getMatchingGenomicBridge: mockGetMatchingGenomicBridge,
+    exportWetDryDataset: mockExportWetDryDataset,
+    listBiobankAttachments: mockListBiobankAttachments,
+    uploadBiobankAttachment: mockUploadBiobankAttachment,
+    getBiobankAttachmentUrl: mockGetBiobankAttachmentUrl,
+    deleteBiobankAttachment: mockDeleteBiobankAttachment,
+    get_ui_translations: vi.fn((cb: (res: string) => void) => cb('null')),
+    sync_event: { connect: vi.fn() },
+  }),
+}))
+
+import MatchingModule from '../modules/matching/MatchingModule.vue'
+
+function setupEmptyMocks(): void {
+  mockListMatchingPanels.mockResolvedValue({ items: [], total: 0 })
+  mockGetMatchingMatrix.mockResolvedValue({
+    panel_id: null,
+    metric: 'lysis_score',
+    aggregation: 'mean',
+    row_labels: [],
+    row_ids: [],
+    col_labels: [],
+    col_ids: [],
+    col_groups: [],
+    values: [],
+    cell_meta: [],
+    matrix_csv: '',
+    row_newick: null,
+    col_newick: null,
+    assay_count: 0,
+  })
+  mockGetMatchingCoverage.mockResolvedValue({
+    panel_id: null,
+    total_phages: 0,
+    total_hosts: 0,
+    total_assays: 0,
+    positive_assays: 0,
+    phage_stats: [],
+    host_stats: [],
+    refractory_hosts: [],
+    recommended_set: [],
+    total_covered: 0,
+    coverage_pct: 0,
+  })
+  mockGetMatchingGenomicBridge.mockResolvedValue({
+    panel_id: null,
+    phages: [],
+    hosts: [],
+    summary: {
+      total_phages: 0,
+      sequenced_phages: 0,
+      total_hosts: 0,
+      sequenced_hosts: 0,
+      both_sequenced_pairs: 0,
+      total_assays: 0,
+    },
+  })
+  mockExportWetDryDataset.mockResolvedValue({
+    panel_id: null,
+    format: 'json',
+    count: 0,
+    rows: [],
+  })
+  mockListBiobankAttachments.mockResolvedValue({ items: [], total: 0 })
+}
+
+function setupPopulatedMocks(): void {
+  mockListMatchingPanels.mockResolvedValue({
+    items: [
+      {
+        id: 'panel_kp_01',
+        name: '肺炎克雷伯菌宿主谱面板',
+        description: '临床耐药菌株交叉配型',
+        assay_method: 'spot',
+        default_metric: 'lysis_score',
+        default_conditions: { moi: 0.1 },
+        connector_id: null,
+        last_synced_at: null,
+        is_local_archived: true,
+        created_at: '2026-12-01T00:00:00Z',
+        updated_at: '2026-12-01T00:00:00Z',
+        assay_count: 4,
+      },
+    ],
+    total: 1,
+  })
+
+  mockGetMatchingMatrix.mockResolvedValue({
+    panel_id: 'panel_kp_01',
+    metric: 'lysis_score',
+    aggregation: 'mean',
+    row_ids: ['smp_phage_1', 'smp_phage_2'],
+    row_labels: ['Phage_Alpha', 'Phage_Beta'],
+    col_ids: ['smp_host_1', 'smp_host_2', 'ext:KP-Refractory'],
+    col_labels: ['KP-101', 'KP-102', 'KP-Refractory'],
+    col_groups: ['Klebsiella pneumoniae', 'Klebsiella pneumoniae', 'Klebsiella pneumoniae'],
+    values: [
+      [4, 2, 0],
+      [1, 3, 0],
+    ],
+    cell_meta: [
+      [
+        {
+          assay_ids: ['assay_11'],
+          count: 1,
+          spot_grade: 'CL',
+          eop: 1.0,
+          lysis_score: 4,
+          plaque_diameter_mm: 2.5,
+          halo_diameter_mm: 6.2,
+          growth_inhibition_pct: 78.5,
+          auc_ratio: 0.215,
+          has_od_curve: true,
+          source_type: 'manual',
+        },
+        {
+          assay_ids: ['assay_12'],
+          count: 1,
+          spot_grade: '+',
+          eop: 0.05,
+          lysis_score: 2,
+          plaque_diameter_mm: 1.2,
+          halo_diameter_mm: null,
+          growth_inhibition_pct: null,
+          auc_ratio: null,
+          has_od_curve: false,
+          source_type: 'manual',
+        },
+        {
+          assay_ids: ['assay_13'],
+          count: 1,
+          spot_grade: '-',
+          eop: 0,
+          lysis_score: 0,
+          plaque_diameter_mm: null,
+          halo_diameter_mm: null,
+          growth_inhibition_pct: null,
+          auc_ratio: null,
+          has_od_curve: false,
+          source_type: 'manual',
+        },
+      ],
+      [
+        {
+          assay_ids: ['assay_21'],
+          count: 1,
+          spot_grade: '±',
+          eop: 0.001,
+          lysis_score: 1,
+          plaque_diameter_mm: null,
+          halo_diameter_mm: null,
+          growth_inhibition_pct: null,
+          auc_ratio: null,
+          has_od_curve: false,
+          source_type: 'manual',
+        },
+        {
+          assay_ids: ['assay_22'],
+          count: 1,
+          spot_grade: '++',
+          eop: 0.4,
+          lysis_score: 3,
+          plaque_diameter_mm: 1.8,
+          halo_diameter_mm: 4.1,
+          growth_inhibition_pct: 62.0,
+          auc_ratio: 0.38,
+          has_od_curve: true,
+          source_type: 'manual',
+        },
+        {
+          assay_ids: ['assay_23'],
+          count: 1,
+          spot_grade: '-',
+          eop: 0,
+          lysis_score: 0,
+          plaque_diameter_mm: null,
+          halo_diameter_mm: null,
+          growth_inhibition_pct: null,
+          auc_ratio: null,
+          has_od_curve: false,
+          source_type: 'manual',
+        },
+      ],
+    ],
+    matrix_csv: 'Phage,KP-101,KP-102,KP-Refractory\nPhage_Alpha,4,2,0\nPhage_Beta,1,3,0',
+    row_newick: '(Phage_Alpha:0.5,Phage_Beta:0.5);',
+    col_newick: null,
+    assay_count: 6,
+  })
+
+  mockGetMatchingCoverage.mockResolvedValue({
+    panel_id: 'panel_kp_01',
+    total_phages: 2,
+    total_hosts: 3,
+    total_assays: 6,
+    positive_assays: 3,
+    phage_stats: [
+      {
+        phage_id: 'smp_phage_1',
+        phage_name: 'Phage_Alpha',
+        covered_hosts_count: 2,
+        tested_hosts_count: 3,
+        coverage_rate: 66.7,
+        mean_lysis_score: 2.0,
+        mean_eop: 0.35,
+        covered_hosts: ['KP-101', 'KP-102'],
+      },
+    ],
+    host_stats: [],
+    refractory_hosts: [
+      {
+        host_key: 'KP-Refractory',
+        host_name: 'KP-Refractory',
+        host_species: 'Klebsiella pneumoniae',
+        covering_phages_count: 0,
+        tested_phages_count: 2,
+        is_refractory: true,
+      },
+    ],
+    recommended_set: [
+      {
+        step: 1,
+        phage_id: 'smp_phage_1',
+        phage_name: 'Phage_Alpha',
+        newly_covered_hosts: ['KP-101', 'KP-102'],
+        cumulative_covered: 2,
+        cumulative_coverage_pct: 66.7,
+      },
+    ],
+    total_covered: 2,
+    coverage_pct: 66.7,
+  })
+
+  mockGetMatchingGenomicBridge.mockResolvedValue({
+    panel_id: 'panel_kp_01',
+    phages: [
+      {
+        sample_id: 'smp_phage_1',
+        name: 'Phage_Alpha',
+        sample_type: 'phage',
+        species: 'Klebsiella phage',
+        sequence_count: 1,
+        has_wgs: true,
+        seq_len: 46210,
+        gc_content: 51.2,
+        readiness_level: 'full',
+        analysis_links: {},
+        phage_morphotype: 'Podovirus',
+        phage_lifestyle: 'virulent',
+        checkv_completeness: 99.5,
+      },
+      {
+        sample_id: 'smp_phage_2',
+        name: 'Phage_Beta',
+        sample_type: 'phage',
+        species: 'Klebsiella phage',
+        sequence_count: 1,
+        has_wgs: true,
+        seq_len: 52100,
+        gc_content: 49.8,
+        readiness_level: 'sequence_only',
+        analysis_links: {},
+      },
+    ],
+    hosts: [
+      {
+        sample_id: 'smp_host_1',
+        name: 'KP-101',
+        sample_type: 'bacteria',
+        species: 'Klebsiella pneumoniae',
+        sequence_count: 1,
+        has_wgs: true,
+        seq_len: 5400000,
+        gc_content: 57.1,
+        readiness_level: 'full',
+        analysis_links: {},
+        defense_count: 5,
+      },
+      {
+        sample_id: 'ext:KP-Refractory',
+        name: 'KP-Refractory',
+        sample_type: 'bacteria',
+        species: 'Klebsiella pneumoniae',
+        sequence_count: 0,
+        has_wgs: false,
+        seq_len: 0,
+        gc_content: null,
+        readiness_level: 'unsequenced',
+        analysis_links: {},
+      },
+    ],
+    summary: {
+      total_phages: 2,
+      sequenced_phages: 2,
+      total_hosts: 2,
+      sequenced_hosts: 1,
+      both_sequenced_pairs: 2,
+      total_assays: 6,
+    },
+  })
+
+  mockExportWetDryDataset.mockResolvedValue({
+    panel_id: 'panel_kp_01',
+    format: 'json',
+    count: 2,
+    rows: [
+      {
+        phage_sample_id: 'smp_phage_1',
+        phage_name: 'Phage_Alpha',
+        host_strain_id: 'smp_host_1',
+        host_name: 'KP-101',
+        host_species: 'Klebsiella pneumoniae',
+        lysis_score: 4,
+        spot_grade: 'CL',
+        eop: 1.0,
+        growth_inhibition_pct: 78.5,
+        auc_ratio: 0.215,
+        moi: 0.1,
+      },
+    ],
+  })
+
+  mockListBiobankAttachments.mockResolvedValue({
+    items: [
+      {
+        id: 'att_01',
+        entity_type: 'assay',
+        entity_id: 'assay_11',
+        file_name: 'spot_plate_kp101.png',
+        file_ext: '.png',
+        mime_type: 'image/png',
+        size_bytes: 20480,
+        sha256: 'abc',
+        relative_path: 'assay/att_01.png',
+        notes: '双层琼脂平板',
+        created_at: '2026-12-01T00:00:00Z',
+      },
+    ],
+    total: 1,
+  })
+}
+
+describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    mockPush.mockResolvedValue(undefined)
+    mockDeleteBiobankAttachment.mockResolvedValue({ success: true, id: 'att_01' })
+  })
+
+  it('无任何实测数据时展示诚实空态且不伪造矩阵数据，支持跳转数据连接器', async () => {
+    setupEmptyMocks()
+    const wrapper = mount(MatchingModule)
+    await flushPromises()
+
+    expect(wrapper.text()).toContain(STATIC_LOCALES.zh_CN['strain.matching.empty_title'])
+    expect(wrapper.text()).toContain(STATIC_LOCALES.zh_CN['strain.matching.empty_desc'])
+    expect(wrapper.find('[data-testid="matching-matrix-table"]').exists()).toBe(false)
+
+    await wrapper.find('[data-testid="goto-connectors-btn"]').trigger('click')
+    expect(mockPush).toHaveBeenCalledWith('/strain/connectors')
+  })
+
+  it('渲染二维配型矩阵、基因组就绪指示点、微角标，并支持指标切换与行列转置', async () => {
+    setupPopulatedMocks()
+    const wrapper = mount(MatchingModule)
+    await flushPromises()
+
+    const table = wrapper.find('[data-testid="matching-matrix-table"]')
+    expect(table.exists()).toBe(true)
+    expect(table.text()).toContain('Phage_Alpha')
+    expect(table.text()).toContain('KP-101')
+
+    // 验证基因组就绪指示点 (full / sequence_only)
+    const alphaDot = wrapper.find('[data-testid="readiness-dot-smp_phage_1"]')
+    expect(alphaDot.classes()).toContain('full')
+    expect(alphaDot.attributes('title')).toContain('46210')
+    expect(alphaDot.attributes('title')).toContain('Podovirus')
+
+    const betaDot = wrapper.find('[data-testid="readiness-dot-smp_phage_2"]')
+    expect(betaDot.classes()).toContain('sequence_only')
+
+    // 验证 OD 与 H 微角标
+    const firstCell = wrapper.find('[data-testid="matrix-cell-0-0"]')
+    expect(firstCell.text()).toContain('4')
+    expect(firstCell.text()).toContain('OD')
+    expect(firstCell.text()).toContain('H')
+
+    // 切换指标为 eop 并开启行聚类
+    await wrapper.find('[data-testid="metric-select"]').setValue('eop')
+    await flushPromises()
+    expect(mockGetMatchingMatrix).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        panel_id: 'panel_kp_01',
+        metric: 'eop',
+      })
+    )
+
+    await wrapper.find('[data-testid="cluster-rows-checkbox"]').setValue(true)
+    await flushPromises()
+    expect(mockGetMatchingMatrix).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cluster_rows: true,
+      })
+    )
+
+    // 行列转置切换
+    await wrapper.find('[data-testid="transpose-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="matching-matrix-table"]').attributes('data-transposed')).toBe('true')
+  })
+
+  it('支持点击单元格打开抽屉，联动点滴等级保存测定，保存 OD600 曲线并删除附件确认', async () => {
+    setupPopulatedMocks()
+    mockBatchUpsertMatchingAssays.mockResolvedValue({
+      success: true,
+      saved_count: 1,
+      items: [
+        {
+          id: 'assay_11',
+          panel_id: 'panel_kp_01',
+          phage_sample_id: 'smp_phage_1',
+          phage_name: 'Phage_Alpha',
+          host_strain_id: 'smp_host_1',
+          host_name: 'KP-101',
+          host_species: 'Klebsiella pneumoniae',
+          assay_type: 'spot',
+          lysis_score: 3,
+          spot_grade: '++',
+          eop: 1.0,
+          plaque_diameter_mm: 2.5,
+          halo_diameter_mm: 6.2,
+          moi: 0.1,
+          replicate_index: 1,
+          growth_inhibition_pct: 78.5,
+          auc_ratio: 0.215,
+          od_curve: null,
+          condition: {},
+          assay_date: '2026-12-01',
+          operator: 'Tester',
+          notes: '',
+          source_type: 'manual',
+          source_connector_id: null,
+          external_row_key: null,
+          synced_at: null,
+          is_verified: true,
+          created_at: null,
+          updated_at: null,
+        },
+      ],
+    })
+    mockSaveAssayOdCurve.mockResolvedValue({
+      success: true,
+      item: {
+        id: 'assay_11',
+        auc_ratio: 0.28,
+        growth_inhibition_pct: 72.0,
+        od_curve: [
+          { time_h: 0, treated_od: 0.1, control_od: 0.1 },
+          { time_h: 4, treated_od: 0.2, control_od: 0.8 },
+        ],
+      },
+    })
+
+    const wrapper = mount(MatchingModule)
+    await flushPromises()
+
+    await wrapper.find('[data-testid="matrix-cell-0-0"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="assay-cell-drawer"]').exists()).toBe(true)
+    expect(mockListBiobankAttachments).toHaveBeenCalledWith({
+      entity_type: 'assay',
+      entity_id: 'assay_11',
+    })
+
+    // 点滴等级切换为 ++ 自动联动 lysis_score = 3
+    await wrapper.find('[data-testid="spot-grade-select"]').setValue('++')
+    const scoreInput = wrapper.find('[data-testid="lysis-score-input"]').element as HTMLInputElement
+    expect(scoreInput.value).toBe('3')
+
+    await wrapper.find('[data-testid="save-assay-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockBatchUpsertMatchingAssays).toHaveBeenCalledWith(
+      expect.objectContaining({
+        default_panel_id: 'panel_kp_01',
+        items: [
+          expect.objectContaining({
+            id: 'assay_11',
+            spot_grade: '++',
+            lysis_score: 3,
+          }),
+        ],
+      })
+    )
+
+    // 粘贴 OD600 CSV 并解析绘制 SVG
+    await wrapper.find('[data-testid="od-csv-textarea"]').setValue('0,0.10,0.10\n2,0.12,0.45\n4,0.14,0.85')
+    await wrapper.find('[data-testid="parse-od-csv-btn"]').trigger('click')
+    await flushPromises()
+
+    const svg = wrapper.find('[data-testid="od-curve-svg"]')
+    expect(svg.exists()).toBe(true)
+    expect(svg.findAll('polyline').length).toBeGreaterThanOrEqual(2)
+
+    await wrapper.find('[data-testid="save-od-curve-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockSaveAssayOdCurve).toHaveBeenCalledWith(
+      expect.objectContaining({
+        assay_id: 'assay_11',
+        points: expect.arrayContaining([
+          expect.objectContaining({ time_h: 0, treated_od: 0.1, control_od: 0.1 }),
+          expect.objectContaining({ time_h: 4, treated_od: 0.14, control_od: 0.85 }),
+        ]),
+      })
+    )
+    expect(wrapper.find('[data-testid="od-metrics-summary"]').text()).toContain('72')
+
+    // 附件删除确认
+    const confirmDialog = useConfirmDialog()
+    const deleteBtn = wrapper.find('[data-testid="delete-att-att_01"]')
+    await deleteBtn.trigger('click')
+    expect(confirmDialog.activeRequest.value).not.toBeNull()
+    confirmDialog.settle(true)
+    await flushPromises()
+    expect(mockDeleteBiobankAttachment).toHaveBeenCalledWith('att_01')
+  })
+
+  it('支持自动解析实体弹窗并一键逻辑建档绑定', async () => {
+    setupPopulatedMocks()
+    mockResolveMatchingEntities.mockResolvedValue({
+      success: true,
+      auto_linked_count: 1,
+      unresolved_phages: [
+        {
+          role: 'phage',
+          raw_name: 'Phage_Gamma',
+          assay_ids: ['assay_99'],
+          suggested_species: 'Klebsiella phage',
+        },
+      ],
+      unresolved_hosts: [
+        {
+          role: 'host',
+          raw_name: 'KP-Refractory',
+          assay_ids: ['assay_13'],
+          suggested_species: 'Klebsiella pneumoniae',
+        },
+      ],
+    })
+    mockAutoCreateMissingEntities.mockResolvedValue({
+      success: true,
+      created_count: 2,
+      linked_assay_count: 2,
+      created_records: [
+        { id: 'smp_new_1', name: 'Phage_Gamma', role: 'phage' },
+        { id: 'smp_new_2', name: 'KP-Refractory', role: 'host' },
+      ],
+    })
+
+    const wrapper = mount(MatchingModule)
+    await flushPromises()
+
+    await wrapper.find('[data-testid="resolve-entities-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockResolveMatchingEntities).toHaveBeenCalledWith('panel_kp_01')
+    const modal = wrapper.find('[data-testid="entity-resolve-modal"]')
+    expect(modal.exists()).toBe(true)
+    expect(modal.text()).toContain('Phage_Gamma')
+    expect(modal.text()).toContain('KP-Refractory')
+
+    await wrapper.find('[data-testid="auto-create-entities-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockAutoCreateMissingEntities).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({ role: 'phage', raw_name: 'Phage_Gamma' }),
+        expect.objectContaining({ role: 'host', raw_name: 'KP-Refractory' }),
+      ])
+    )
+  })
+
+  it('展示覆盖度统计、难治宿主与鸡尾酒推荐，支持导出干湿宽表与流转至 Figure Studio / Pan-Genomics', async () => {
+    setupPopulatedMocks()
+    mockExportWetDryDataset.mockImplementation(async (params?: { fmt?: string }) => {
+      if (params?.fmt === 'tsv') {
+        return { success: true, format: 'tsv', text: 'phage_name\thost_name\nPhage_Alpha\tKP-101\n' }
+      }
+      return {
+        panel_id: 'panel_kp_01',
+        format: 'json',
+        count: 1,
+        rows: [{ phage_name: 'Phage_Alpha', host_name: 'KP-101', lysis_score: 4 }],
+      }
+    })
+
+    const createObjectUrlSpy = vi.fn(() => 'blob:mock-url')
+    const revokeObjectUrlSpy = vi.fn()
+    vi.stubGlobal('URL', {
+      ...URL,
+      createObjectURL: createObjectUrlSpy,
+      revokeObjectURL: revokeObjectUrlSpy,
+    })
+
+    const wrapper = mount(MatchingModule)
+    await flushPromises()
+
+    // 1. 顶栏一键跳转 Figure Studio (studio_host_matrix)
+    const workflowBus = useWorkflowBusStore()
+    await wrapper.find('[data-testid="send-to-studio-btn"]').trigger('click')
+    await flushPromises()
+
+    const studioPending = workflowBus.peek('studio_host_matrix')
+    expect(studioPending).not.toBeNull()
+    expect(studioPending?.kind).toBe('host_matrix')
+    expect(studioPending?.sourceModule).toBe('biobank_matching')
+    expect(studioPending?.matrixCsv).toContain('Phage,KP-101,KP-102,KP-Refractory')
+    expect(studioPending?.metadata?.colGroups).toEqual([
+      'Klebsiella pneumoniae',
+      'Klebsiella pneumoniae',
+      'Klebsiella pneumoniae',
+    ])
+
+    // 2. 切换至覆盖度与干湿联动 Tab
+    await wrapper.find('[data-testid="tab-btn-bridge"]').trigger('click')
+    await flushPromises()
+
+    const bridgePanel = wrapper.find('[data-testid="coverage-bridge-panel"]')
+    expect(bridgePanel.exists()).toBe(true)
+    expect(bridgePanel.text()).toContain('66.7%')
+    expect(bridgePanel.text()).toContain('KP-Refractory')
+    expect(bridgePanel.text()).toContain('Phage_Alpha')
+
+    // 3. 下载 TSV 宽表
+    await wrapper.find('[data-testid="export-tsv-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockExportWetDryDataset).toHaveBeenCalledWith({
+      panel_id: 'panel_kp_01',
+      fmt: 'tsv',
+    })
+    expect(createObjectUrlSpy).toHaveBeenCalledTimes(1)
+
+    // 4. 勾选已测序噬菌体并通过 SendToMenu 流转到 pan_genomics
+    await wrapper.find('[data-testid="bridge-phage-check-smp_phage_1"]').setValue(true)
+    await flushPromises()
+
+    const sendTrigger = wrapper.find('[data-testid="bridge-phage-send-menu"] .send-to-trigger')
+    await sendTrigger.trigger('click')
+    await flushPromises()
+
+    const menuItems = wrapper.findAll('[data-testid="bridge-phage-send-menu"] [role="menuitem"]')
+    const panItem = menuItems.find((item) => item.text().includes('泛基因组分析'))
+    expect(panItem).toBeDefined()
+    await panItem!.trigger('click')
+    await flushPromises()
+
+    const panArtifact = workflowBus.peek('pan_genomics')
+    expect(panArtifact).not.toBeNull()
+    expect(panArtifact?.kind).toBe('sample_ids')
+    expect(panArtifact?.sampleIds).toEqual(['smp_phage_1'])
+
+    vi.unstubAllGlobals()
+  })
+
+  it('支持内联新建面板（含 IME 组字态回车守卫）与实验明细表筛选编辑', async () => {
+    setupPopulatedMocks()
+    mockCreateMatchingPanel.mockResolvedValue({
+      success: true,
+      item: {
+        id: 'panel_new_02',
+        name: '鲍曼不动杆菌交叉谱',
+        description: '',
+        assay_method: 'spot',
+        default_metric: 'lysis_score',
+        default_conditions: {},
+        connector_id: null,
+        last_synced_at: null,
+        is_local_archived: true,
+        created_at: '2026-12-01T00:00:00Z',
+        updated_at: '2026-12-01T00:00:00Z',
+        assay_count: 0,
+      },
+    })
+
+    const wrapper = mount(MatchingModule)
+    await flushPromises()
+
+    await wrapper.find('[data-testid="toggle-create-panel-btn"]').trigger('click')
+    const nameInput = wrapper.find('[data-testid="new-panel-name-input"]')
+    await nameInput.setValue('鲍曼不动杆菌交叉谱')
+
+    // IME 组字态按 Enter 应被拦截，不触发创建
+    await nameInput.trigger('keydown', { key: 'Enter', isComposing: true })
+    expect(mockCreateMatchingPanel).not.toHaveBeenCalled()
+
+    // 非组字态按 Enter 触发创建
+    await nameInput.trigger('keydown', { key: 'Enter', isComposing: false })
+    await flushPromises()
+    expect(mockCreateMatchingPanel).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: '鲍曼不动杆菌交叉谱',
+      })
+    )
+
+    // 切换至 Tab 2 实验明细与曲线
+    await wrapper.find('[data-testid="tab-btn-assays"]').trigger('click')
+    await flushPromises()
+
+    const detailTable = wrapper.find('[data-testid="assays-detail-table"]')
+    expect(detailTable.exists()).toBe(true)
+    expect(detailTable.text()).toContain('Phage_Alpha')
+    expect(detailTable.text()).toContain('KP-101')
+
+    await detailTable.find('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="assay-cell-drawer"]').exists()).toBe(true)
+  })
+})

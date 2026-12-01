@@ -221,6 +221,9 @@ class StrainDBManager:
             ''')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_sb_sample ON sample_batches(sample_id)')
 
+            from .services.biobank.schema import ensure_biobank_schema
+            ensure_biobank_schema(cursor)
+
             conn.commit()
             conn.close()
             self.logger.info(f"Strain database initialized at {self.db_path}")
@@ -270,6 +273,8 @@ class StrainDBManager:
             "DELETE FROM sample_batches WHERE sample_id = ?",
             single_params,
         )
+        from .services.biobank.schema import cascade_delete_biobank_attachments
+        cascade_delete_biobank_attachments(cursor, record_ids)
 
     def delete_freezer(self, freezer_id: str) -> bool:
         """删除冰箱及其关联记录和子表数据。"""
@@ -1232,6 +1237,8 @@ class StrainDBManager:
             cursor.execute("DELETE FROM phage_host_assays")
             cursor.execute("DELETE FROM sample_analysis_links")
             cursor.execute("DELETE FROM sample_batches")
+            from .services.biobank.schema import clear_biobank_tables
+            clear_biobank_tables(cursor)
             cursor.execute("DELETE FROM records")
             cursor.execute("DELETE FROM freezers")
             conn.commit()

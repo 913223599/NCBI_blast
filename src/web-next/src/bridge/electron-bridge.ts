@@ -8,6 +8,8 @@ import { bridgeSignals, connectWebSocket, onEvent } from './wsClient'
 import { filesAndBlastDomain } from './domains/filesAndBlast'
 import { settingsAndStrainDomain } from './domains/settingsAndStrain'
 import { analysisDomain } from './domains/analysis'
+import { biobankMatchingDomain } from './domains/biobankMatching'
+import { biobankConnectorsDomain } from './domains/biobankConnectors'
 import { createLogger } from '../utils/logger'
 
 const bridgeLog = createLogger('ElectronBridge')
@@ -19,6 +21,8 @@ const electronBridge = {
   ...filesAndBlastDomain,
   ...settingsAndStrainDomain,
   ...analysisDomain,
+  ...biobankMatchingDomain,
+  ...biobankConnectorsDomain,
 }
 
 let bridgeInstance: typeof electronBridge | null = null

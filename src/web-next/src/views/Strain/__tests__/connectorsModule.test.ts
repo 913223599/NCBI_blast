@@ -1,0 +1,754 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type {
+  BiobankConnectorRecord,
+  BiobankPluginItem,
+  BiobankSyncRun,
+  RemoteCatalogPluginEntry,
+} from '../../../bridge/domains/biobankConnectors'
+
+const mockBridge = {
+  listBiobankPlugins: vi.fn(),
+  toggleBiobankPlugin: vi.fn(),
+  installBiobankPluginZip: vi.fn(),
+  fetchRemotePluginCatalog: vi.fn(),
+  installRemoteBiobankPlugin: vi.fn(),
+  uninstallBiobankPlugin: vi.fn(),
+  installBiobankPluginDeps: vi.fn(),
+  listBiobankConnectors: vi.fn(),
+  createBiobankConnector: vi.fn(),
+  updateBiobankConnector: vi.fn(),
+  deleteBiobankConnector: vi.fn(),
+  testBiobankConnector: vi.fn(),
+  buildConnectorOAuthUrl: vi.fn(),
+  exchangeConnectorOAuthCode: vi.fn(),
+  listConnectorSheets: vi.fn(),
+  previewBiobankSync: vi.fn(),
+  commitBiobankSync: vi.fn(),
+  listBiobankSyncRuns: vi.fn(),
+  getBiobankSyncSnapshot: vi.fn(),
+  listMatchingPanels: vi.fn(),
+  db_load_freezers: vi.fn().mockResolvedValue([]),
+  db_load_all_records: vi.fn().mockResolvedValue([]),
+  sync_event: { connect: vi.fn() },
+}
+
+const mockInitFromDatabase = vi.fn().mockResolvedValue(undefined)
+const mockShowNotification = vi.fn()
+const mockConfirm = vi.fn().mockResolvedValue(true)
+
+vi.mock('../../../bridge', () => ({
+  getBridge: () => mockBridge,
+  onEvent: () => () => {},
+  getClientId: () => 'test-client-w2c',
+}))
+
+vi.mock('../../../stores/app', () => ({
+  useAppStore: () => ({
+    locale: 'zh_CN',
+    translations: {},
+    translationsLocale: null,
+    showNotification: mockShowNotification,
+  }),
+}))
+
+vi.mock('../../../stores/strain', () => ({
+  useStrainStore: () => ({
+    initFromDatabase: mockInitFromDatabase,
+  }),
+}))
+
+vi.mock('../../../composables/useConfirmDialog', () => ({
+  useConfirmDialog: () => ({
+    confirm: mockConfirm,
+  }),
+}))
+
+import ConnectorsModule from '../modules/connectors/ConnectorsModule.vue'
+import ConnectorConfigModal from '../modules/connectors/components/ConnectorConfigModal.vue'
+import PluginCatalogPanel from '../modules/connectors/components/PluginCatalogPanel.vue'
+import SyncPreviewDrawer from '../modules/connectors/components/SyncPreviewDrawer.vue'
+
+function makeBuiltinPlugins(): BiobankPluginItem[] {
+  return [
+    {
+      plugin_id: 'tencent_docs_openapi',
+      enabled: true,
+      installed: true,
+      missing_dependencies: [],
+      source_kind: 'builtin',
+      manifest: {
+        plugin_id: 'tencent_docs_openapi',
+        name: '腾讯文档 OpenAPI V2',
+        version: '1.0.0',
+        description: '基于 OAuth2 读取在线表格与智能表格',
+        auth_type: 'oauth2',
+        capabilities: ['test_connection', 'list_sheets', 'fetch_sheet', 'oauth2'],
+        optional_dependencies: [],
+        source_kind: 'builtin',
+        config_schema: [
+          { key: 'client_id', label: 'Client ID', field_type: 'text', required: true },
+          { key: 'client_secret', label: 'Client Secret', field_type: 'password', required: true },
+          { key: 'file_id', label: '文档 File ID', field_type: 'text', required: true },
+          {
+            key: 'doc_type',
+            label: '文档类型',
+            field_type: 'select',
+            default: 'sheet',
+            options: [
+              { label: '在线表格', value: 'sheet' },
+              { label: '智能表格', value: 'smartsheet' },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      plugin_id: 'clipboard_tabular',
+      enabled: true,
+      installed: true,
+      missing_dependencies: [],
+      source_kind: 'builtin',
+      manifest: {
+        plugin_id: 'clipboard_tabular',
+        name: '剪贴板表格粘贴',
+        version: '1.0.0',
+        description: '解析从腾讯文档/WPS/Excel 复制的表格',
+        auth_type: 'none',
+        capabilities: ['test_connection', 'list_sheets', 'fetch_sheet'],
+        optional_dependencies: [],
+        source_kind: 'builtin',
+        config_schema: [
+          { key: 'source_doc_url', label: '源文档链接', field_type: 'url', required: false },
+          { key: 'cached_text', label: '默认缓存文本', field_type: 'textarea', required: false },
+        ],
+      },
+    },
+    {
+      plugin_id: 'local_file_sync',
+      enabled: true,
+      installed: true,
+      missing_dependencies: ['openpyxl'],
+      source_kind: 'builtin',
+      manifest: {
+        plugin_id: 'local_file_sync',
+        name: '本地文件/目录同步',
+        version: '1.0.0',
+        description: '读取本地 xlsx/csv/tsv/json 文件或目录',
+        auth_type: 'local',
+        capabilities: ['test_connection', 'list_sheets', 'fetch_sheet'],
+        optional_dependencies: ['openpyxl'],
+        source_kind: 'builtin',
+        config_schema: [
+          { key: 'path', label: '本地路径', field_type: 'path', required: true },
+          { key: 'watch_enabled', label: '启用增量检测', field_type: 'boolean', default: false },
+        ],
+      },
+    },
+    {
+      plugin_id: 'feishu_bitable',
+      enabled: false,
+      installed: true,
+      missing_dependencies: [],
+      source_kind: 'builtin',
+      manifest: {
+        plugin_id: 'feishu_bitable',
+        name: '飞书多维表格',
+        version: '1.0.0',
+        description: '飞书开放平台多维表格连接器',
+        auth_type: 'app_secret',
+        capabilities: ['test_connection', 'list_sheets', 'fetch_sheet'],
+        optional_dependencies: [],
+        source_kind: 'builtin',
+        config_schema: [
+          { key: 'app_id', label: 'App ID', field_type: 'text', required: true },
+          { key: 'app_secret', label: 'App Secret', field_type: 'password', required: true },
+        ],
+      },
+    },
+    {
+      plugin_id: 'ext_lab_lims',
+      enabled: true,
+      installed: true,
+      missing_dependencies: [],
+      source_kind: 'local_zip',
+      manifest: {
+        plugin_id: 'ext_lab_lims',
+        name: '实验室 LIMS 扩展',
+        version: '0.4.2',
+        description: '第三方扩展连接器',
+        auth_type: 'app_secret',
+        capabilities: ['fetch_sheet'],
+        optional_dependencies: [],
+        source_kind: 'local_zip',
+        config_schema: [],
+      },
+    },
+  ]
+}
+
+function makeSampleConnectors(): BiobankConnectorRecord[] {
+  return [
+    {
+      id: 'conn_qq_01',
+      plugin_id: 'tencent_docs_openapi',
+      name: '实验室噬菌体配型总表',
+      enabled: true,
+      target_type: 'matching_assays',
+      config: { client_id: 'app_12345', file_id: 'doc_abc', doc_type: 'sheet' },
+      masked_secrets: { client_secret: 'ab****yz' },
+      mapping_profile: {},
+      last_sync_status: 'completed',
+      last_sync_at: '2026-12-01T09:00:00Z',
+      last_error: null,
+      created_at: '2026-11-30T08:00:00Z',
+      updated_at: '2026-12-01T09:00:00Z',
+    },
+    {
+      id: 'conn_clip_01',
+      plugin_id: 'clipboard_tabular',
+      name: '剪贴板快速粘贴同步',
+      enabled: true,
+      target_type: 'matching_assays',
+      config: {},
+      masked_secrets: {},
+      mapping_profile: {},
+      last_sync_status: null,
+      last_sync_at: null,
+      last_error: null,
+      created_at: '2026-12-01T08:00:00Z',
+      updated_at: '2026-12-01T08:00:00Z',
+    },
+  ]
+}
+
+function makeSampleRuns(): BiobankSyncRun[] {
+  return [
+    {
+      id: 'run_001',
+      connector_id: 'conn_qq_01',
+      target_type: 'matching_assays',
+      panel_id: 'panel_01',
+      status: 'completed',
+      total_rows: 12,
+      inserted_count: 10,
+      updated_count: 2,
+      conflict_count: 0,
+      skipped_count: 0,
+      snapshot_rel_path: 'storage/biobank/snapshots/conn_qq_01/run_001.json',
+      diff_summary: { strategy: 'overwrite_remote' },
+      error_message: null,
+      started_at: '2026-12-01T09:00:00Z',
+      finished_at: '2026-12-01T09:00:03Z',
+    },
+  ]
+}
+
+describe('W2-C 在线文档与数据插件子工作台', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    mockBridge.listBiobankPlugins.mockResolvedValue({ plugins: makeBuiltinPlugins() })
+    mockBridge.listBiobankConnectors.mockResolvedValue({ connectors: makeSampleConnectors() })
+    mockBridge.listBiobankSyncRuns.mockResolvedValue({ runs: makeSampleRuns() })
+    mockBridge.listMatchingPanels.mockResolvedValue({
+      items: [
+        {
+          id: 'panel_01',
+          name: '铜绿假单胞菌配型面板',
+          description: '',
+          assay_method: 'spot',
+          default_metric: 'lysis_score',
+          default_conditions: {},
+          connector_id: null,
+          last_synced_at: null,
+          is_local_archived: false,
+          created_at: null,
+          updated_at: null,
+        },
+      ],
+    })
+  })
+
+  afterEach(() => {
+    delete (window as unknown as { electronAPI?: unknown }).electronAPI
+  })
+
+  it('工程规范守卫：无 any、无 console.*、无 Emoji、非提交按钮显式 type=button、原生 dialog 不含冗余角色属性', () => {
+    const files = [
+      resolve(__dirname, '../modules/connectors/ConnectorsModule.vue'),
+      resolve(__dirname, '../modules/connectors/composables/useConnectorsWorkspace.ts'),
+      resolve(__dirname, '../modules/connectors/components/ConnectorConfigModal.vue'),
+      resolve(__dirname, '../modules/connectors/components/SyncPreviewDrawer.vue'),
+      resolve(__dirname, '../modules/connectors/components/PluginCatalogPanel.vue'),
+    ]
+    const emojiPattern = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u
+    for (const filePath of files) {
+      const src = readFileSync(filePath, 'utf-8')
+      expect(src).not.toMatch(/\bconsole\.(log|info|warn|error|debug)\b/)
+      expect(src).not.toMatch(/:\s*any\b|as\s+any\b|<any>/)
+      expect(emojiPattern.test(src)).toBe(false)
+      if (filePath.endsWith('.vue')) {
+        const buttonTags = src.match(/<button\b[^>]*>/g) ?? []
+        for (const tag of buttonTags) {
+          if (!/type\s*=\s*["']submit["']/.test(tag)) {
+            expect(tag).toMatch(/type\s*=\s*["']button["']/)
+          }
+        }
+        const dialogTags = src.match(/<dialog\b[^>]*>/g) ?? []
+        for (const tag of dialogTags) {
+          expect(tag).not.toMatch(/role\s*=\s*["']dialog["']/)
+          expect(tag).not.toMatch(/aria-modal/)
+        }
+      }
+    }
+  })
+
+  it('主工作台初始化加载插件/连接器/同步记录并渲染连接器卡片与引导空态', async () => {
+    const wrapper = mount(ConnectorsModule)
+    await flushPromises()
+
+    expect(mockBridge.listBiobankPlugins).toHaveBeenCalledTimes(1)
+    expect(mockBridge.listBiobankConnectors).toHaveBeenCalledTimes(1)
+    expect(mockBridge.listBiobankSyncRuns).toHaveBeenCalledTimes(1)
+
+    expect(wrapper.text()).toContain('实验室噬菌体配型总表')
+    expect(wrapper.text()).toContain('腾讯文档 OpenAPI V2')
+    expect(wrapper.text()).toContain('配型谱')
+    expect(wrapper.text()).toContain('ab****yz')
+
+    mockBridge.testBiobankConnector.mockResolvedValue({ ok: true, message: '连通正常' })
+    const testBtn = wrapper.find('[data-testid="connector-test-conn_qq_01"]')
+    await testBtn.trigger('click')
+    await flushPromises()
+    expect(mockBridge.testBiobankConnector).toHaveBeenCalledWith('conn_qq_01')
+
+    // 空态测试
+    mockBridge.listBiobankConnectors.mockResolvedValueOnce({ connectors: [] })
+    const refreshBtn = wrapper.find('[data-testid="connectors-refresh-btn"]')
+    await refreshBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="connectors-empty-state"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('腾讯文档')
+    expect(wrapper.text()).toContain('飞书多维表格')
+  })
+
+  it('ConnectorConfigModal 动态表单渲染、密钥脱敏、Electron 路径选择与腾讯文档 OAuth2 引导交换', async () => {
+    const openExternal = vi.fn().mockResolvedValue(undefined)
+    const openFileDialog = vi.fn().mockResolvedValue(['/data/lab/assays.xlsx'])
+    ;(window as unknown as { electronAPI?: unknown }).electronAPI = {
+      openExternal,
+      openFileDialog,
+    }
+
+    mockBridge.buildConnectorOAuthUrl.mockResolvedValue({
+      authorize_url: 'https://docs.qq.com/oauth/v2/authorize?client_id=app_12345',
+    })
+    mockBridge.exchangeConnectorOAuthCode.mockResolvedValue({
+      ok: true,
+      message: '授权成功',
+    })
+    mockBridge.updateBiobankConnector.mockResolvedValue({
+      connector: makeSampleConnectors()[0],
+    })
+    mockBridge.testBiobankConnector.mockResolvedValue({ ok: true, message: 'OK' })
+
+    const wrapper = mount(ConnectorConfigModal, {
+      props: {
+        open: true,
+        plugins: makeBuiltinPlugins(),
+        connector: makeSampleConnectors()[0]!,
+      },
+    })
+    await flushPromises()
+
+    // 密钥输入框必须脱敏：值为空，placeholder 含掩码
+    const secretInput = wrapper.find('[data-testid="config-field-client_secret"]')
+    expect((secretInput.element as HTMLInputElement).value).toBe('')
+    expect(secretInput.attributes('placeholder')).toContain('ab****yz')
+
+    // OAuth2 引导区：打开授权页 + IME 守卫 + Code 交换
+    const authBtn = wrapper.find('[data-testid="oauth-open-btn"]')
+    await authBtn.trigger('click')
+    await flushPromises()
+    expect(mockBridge.buildConnectorOAuthUrl).toHaveBeenCalledWith('conn_qq_01')
+    expect(openExternal).toHaveBeenCalledWith('https://docs.qq.com/oauth/v2/authorize?client_id=app_12345')
+
+    const codeInput = wrapper.find('[data-testid="oauth-code-input"]')
+    await codeInput.setValue('auth_code_999')
+    // IME 组字态按 Enter 不得触发交换
+    await codeInput.trigger('keydown', { key: 'Enter', isComposing: true, keyCode: 229 })
+    expect(mockBridge.exchangeConnectorOAuthCode).not.toHaveBeenCalled()
+
+    await codeInput.trigger('keydown', { key: 'Enter', isComposing: false })
+    await flushPromises()
+    expect(mockBridge.exchangeConnectorOAuthCode).toHaveBeenCalledWith('conn_qq_01', 'auth_code_999')
+
+    // 保存并测试连通：未填密钥时不应传入空字符串覆盖原密钥
+    const saveTestBtn = wrapper.find('[data-testid="connector-save-test-btn"]')
+    await saveTestBtn.trigger('click')
+    await flushPromises()
+    expect(mockBridge.updateBiobankConnector).toHaveBeenCalledTimes(1)
+    const updatePayload = mockBridge.updateBiobankConnector.mock.calls[0]![1] as Record<string, unknown>
+    expect(updatePayload.secrets).toBeUndefined()
+    expect(mockBridge.testBiobankConnector).toHaveBeenCalledWith('conn_qq_01')
+
+    // 切换到 local_file_sync 创建模式验证 path 浏览按钮
+    const localWrapper = mount(ConnectorConfigModal, {
+      props: {
+        open: true,
+        plugins: makeBuiltinPlugins(),
+        connector: null,
+        presetPluginId: 'local_file_sync',
+      },
+    })
+    await flushPromises()
+    const browseBtn = localWrapper.find('[data-testid="browse-path-path"]')
+    await browseBtn.trigger('click')
+    await flushPromises()
+    expect(openFileDialog).toHaveBeenCalledTimes(1)
+    const pathInput = localWrapper.find('[data-testid="config-field-path"]')
+    expect((pathInput.element as HTMLInputElement).value).toBe('/data/lab/assays.xlsx')
+  })
+
+  it('SyncPreviewDrawer 剪贴板宽表同步差异预览与提交并刷新 strainStore', async () => {
+    mockBridge.previewBiobankSync.mockResolvedValue({
+      connector_id: 'conn_clip_01',
+      target_type: 'matching_assays',
+      layout_mode: 'wide_matrix',
+      total_rows: 2,
+      counts: { new: 1, update: 0, conflict: 1, skip: 0 },
+      headers: ['Phage', 'PAO1', 'PA14'],
+      normalized_preview: [
+        {
+          status: 'new',
+          matched_id: null,
+          phage_name: 'Phage_A',
+          host_name: 'PAO1',
+          spot_grade: 'CL',
+          lysis_score: 4,
+          eop: null,
+        },
+        {
+          status: 'conflict',
+          matched_id: 'assay_1',
+          phage_name: 'Phage_A',
+          host_name: 'PA14',
+          spot_grade: '++',
+          lysis_score: 2,
+          eop: 0.25,
+        },
+      ],
+    })
+    mockBridge.commitBiobankSync.mockResolvedValue({
+      run: {
+        ...makeSampleRuns()[0]!,
+        id: 'run_new_clip',
+        inserted_count: 1,
+        updated_count: 1,
+      },
+    })
+
+    const wrapper = mount(SyncPreviewDrawer, {
+      props: {
+        open: true,
+        connector: makeSampleConnectors()[1]!,
+        panels: [
+          {
+            id: 'panel_01',
+            name: '铜绿假单胞菌配型面板',
+            description: '',
+            assay_method: 'spot',
+            default_metric: 'lysis_score',
+            default_conditions: {},
+            connector_id: null,
+            last_synced_at: null,
+            is_local_archived: false,
+            created_at: null,
+            updated_at: null,
+          },
+        ],
+      },
+    })
+    await flushPromises()
+
+    await wrapper.find('[data-testid="sync-layout-select"]').setValue('wide_matrix')
+    await wrapper.find('[data-testid="sync-panel-select"]').setValue('panel_01')
+    await wrapper.find('[data-testid="sync-clipboard-textarea"]').setValue('Phage\tPAO1\tPA14\nPhage_A\tCL\t++')
+
+    await wrapper.find('[data-testid="sync-preview-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.previewBiobankSync).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connector_id: 'conn_clip_01',
+        target_type: 'matching_assays',
+        layout_mode: 'wide_matrix',
+        panel_id: 'panel_01',
+        raw_text: 'Phage\tPAO1\tPA14\nPhage_A\tCL\t++',
+      })
+    )
+    expect(wrapper.text()).toContain('Phage_A')
+    expect(wrapper.text()).toContain('PAO1')
+    expect(wrapper.text()).toContain('PA14')
+
+    await wrapper.find('[data-testid="sync-strategy-select"]').setValue('overwrite_remote')
+    await wrapper.find('[data-testid="sync-commit-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.commitBiobankSync).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connector_id: 'conn_clip_01',
+        conflict_strategy: 'overwrite_remote',
+      })
+    )
+    expect(wrapper.emitted('committed')).toBeTruthy()
+  })
+
+  it('ConnectorsModule 提交同步后刷新 strainStore 与 syncRuns，并支持查看本地快照', async () => {
+    mockBridge.getBiobankSyncSnapshot.mockResolvedValue({
+      snapshot: {
+        run_id: 'run_001',
+        connector_id: 'conn_qq_01',
+        dataset: {
+          headers: ['phage_name', 'host_name', 'spot_grade'],
+          rows: [['Phage_X', 'Host_1', '+++']],
+          source_label: 'tencent_docs',
+          fetched_at: '2026-12-01T09:00:00Z',
+        },
+        normalized_rows: [{ phage_name: 'Phage_X', host_name: 'Host_1', spot_grade: '+++' }],
+      },
+    })
+
+    const wrapper = mount(ConnectorsModule)
+    await flushPromises()
+
+    // 切换到快照历史 Tab
+    await wrapper.find('[data-testid="connectors-tab-snapshots"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('storage/biobank/snapshots/conn_qq_01/run_001.json')
+    await wrapper.find('[data-testid="view-snapshot-run_001"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.getBiobankSyncSnapshot).toHaveBeenCalledWith('run_001')
+    expect(wrapper.text()).toContain('Phage_X')
+    expect(wrapper.text()).toContain('Host_1')
+
+    // 触发 SyncPreviewDrawer 的 committed 回调时刷新 strainStore
+    await wrapper.find('[data-testid="connectors-tab-sources"]').trigger('click')
+    await wrapper.find('[data-testid="connector-sync-conn_qq_01"]').trigger('click')
+    await flushPromises()
+
+    const drawer = wrapper.findComponent(SyncPreviewDrawer)
+    drawer.vm.$emit('committed')
+    await flushPromises()
+    expect(mockInitFromDatabase).toHaveBeenCalledWith(true)
+  })
+
+  it('PluginCatalogPanel 插件启停、依赖安装、外部插件卸载、本地 ZIP 上传与自定义远程清单拉取安装', async () => {
+    const remoteCatalog: RemoteCatalogPluginEntry[] = [
+      {
+        plugin_id: 'remote_shimo_sync',
+        name: '石墨文档同步插件',
+        version: '1.2.0',
+        description: '通过远程清单 SHA-256 校验安装',
+        download_url: 'https://plugins.example.org/shimo-1.2.0.zip',
+        sha256: 'a1b2c3d4e5f678901234567890abcdef1234567890abcdef1234567890abcdef',
+        dependencies: ['httpx'],
+      },
+    ]
+
+    mockBridge.toggleBiobankPlugin.mockResolvedValue({ plugin: makeBuiltinPlugins()[3] })
+    mockBridge.installBiobankPluginDeps.mockResolvedValue({ ok: true, installed: ['openpyxl'] })
+    mockBridge.uninstallBiobankPlugin.mockResolvedValue({ ok: true, plugin_id: 'ext_lab_lims' })
+    mockBridge.installBiobankPluginZip.mockResolvedValue({
+      plugin: {
+        ...makeBuiltinPlugins()[4]!,
+        plugin_id: 'zip_custom_plugin',
+      },
+    })
+    mockBridge.fetchRemotePluginCatalog.mockResolvedValue({
+      catalog: { plugins: remoteCatalog },
+    })
+    mockBridge.installRemoteBiobankPlugin.mockResolvedValue({
+      plugin: {
+        ...makeBuiltinPlugins()[4]!,
+        plugin_id: 'remote_shimo_sync',
+        source_kind: 'remote_url',
+      },
+    })
+
+    const wrapper = mount(PluginCatalogPanel, {
+      props: {
+        plugins: makeBuiltinPlugins(),
+        remoteCatalogUrl: '',
+        remoteCatalogItems: [],
+      },
+    })
+
+    // 切换启用状态
+    await wrapper.find('[data-testid="plugin-toggle-feishu_bitable"]').trigger('click')
+    await flushPromises()
+    expect(mockBridge.toggleBiobankPlugin).toHaveBeenCalledWith('feishu_bitable', true)
+
+    // 安装缺失依赖
+    await wrapper.find('[data-testid="plugin-deps-local_file_sync"]').trigger('click')
+    await flushPromises()
+    expect(mockBridge.installBiobankPluginDeps).toHaveBeenCalledWith('local_file_sync')
+
+    // 卸载外部插件
+    await wrapper.find('[data-testid="plugin-uninstall-ext_lab_lims"]').trigger('click')
+    await flushPromises()
+    expect(mockConfirm).toHaveBeenCalled()
+    expect(mockBridge.uninstallBiobankPlugin).toHaveBeenCalledWith('ext_lab_lims')
+
+    // 本地 ZIP 上传
+    const zipFile = new File([new Uint8Array([80, 75, 3, 4])], 'demo-plugin.zip', {
+      type: 'application/zip',
+    })
+    const fileInput = wrapper.find('[data-testid="plugin-zip-input"]')
+    Object.defineProperty(fileInput.element, 'files', {
+      value: [zipFile],
+      configurable: true,
+    })
+    await fileInput.trigger('change')
+    await flushPromises()
+    expect(mockBridge.installBiobankPluginZip).toHaveBeenCalledWith(zipFile)
+
+    // 远程清单 URL 拉取（含 IME 守卫）及 SHA-256 安装
+    const urlInput = wrapper.find('[data-testid="remote-catalog-url-input"]')
+    await urlInput.setValue('https://plugins.example.org/catalog.json')
+    await urlInput.trigger('keydown', { key: 'Enter', isComposing: true, keyCode: 229 })
+    expect(mockBridge.fetchRemotePluginCatalog).not.toHaveBeenCalled()
+
+    await urlInput.trigger('keydown', { key: 'Enter', isComposing: false })
+    await flushPromises()
+    expect(mockBridge.fetchRemotePluginCatalog).toHaveBeenCalledWith('https://plugins.example.org/catalog.json')
+
+    // 更新 props 展示拉取后的远程清单并点击 SHA-256 校验安装
+    await wrapper.setProps({
+      remoteCatalogUrl: 'https://plugins.example.org/catalog.json',
+      remoteCatalogItems: remoteCatalog,
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('a1b2c3d4e5f6')
+    await wrapper.find('[data-testid="install-remote-remote_shimo_sync"]').trigger('click')
+    await flushPromises()
+    expect(mockBridge.installRemoteBiobankPlugin).toHaveBeenCalledWith(
+      'https://plugins.example.org/catalog.json',
+      'remote_shimo_sync'
+    )
+  })
+
+  it('支持删除连接器、无剪贴板连接器时一键快速粘贴创建并支持长表列映射调整', async () => {
+    mockBridge.deleteBiobankConnector.mockResolvedValue({ ok: true, connector_id: 'conn_qq_01' })
+    const wrapper = mount(ConnectorsModule)
+    await flushPromises()
+
+    await wrapper.find('[data-testid="connector-delete-conn_qq_01"]').trigger('click')
+    await flushPromises()
+    expect(mockConfirm).toHaveBeenCalled()
+    expect(mockBridge.deleteBiobankConnector).toHaveBeenCalledWith('conn_qq_01')
+
+    // 模拟当前无剪贴板连接器，点击顶栏「从剪贴板快速粘贴同步」自动创建并打开向导
+    mockBridge.listBiobankConnectors.mockResolvedValue({
+      connectors: [
+        {
+          id: 'conn_clip_auto',
+          plugin_id: 'clipboard_tabular',
+          name: '剪贴板表格快速同步',
+          enabled: true,
+          target_type: 'matching_assays',
+          config: { delimiter: 'auto' },
+          masked_secrets: {},
+          mapping_profile: {},
+          last_sync_status: null,
+          last_sync_at: null,
+          last_error: null,
+          created_at: null,
+          updated_at: null,
+        },
+      ],
+    })
+    mockBridge.createBiobankConnector.mockResolvedValue({
+      connector: {
+        id: 'conn_clip_auto',
+        plugin_id: 'clipboard_tabular',
+        name: '剪贴板表格快速同步',
+        enabled: true,
+        target_type: 'matching_assays',
+        config: { delimiter: 'auto' },
+        masked_secrets: {},
+        mapping_profile: {},
+        last_sync_status: null,
+        last_sync_at: null,
+        last_error: null,
+        created_at: null,
+        updated_at: null,
+      },
+    })
+    await wrapper.find('[data-testid="connectors-refresh-btn"]').trigger('click')
+    await flushPromises()
+
+    // 模拟空列表后点击快速粘贴
+    mockBridge.listBiobankConnectors.mockResolvedValueOnce({ connectors: [] })
+    await wrapper.find('[data-testid="connectors-refresh-btn"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="connectors-quick-clipboard-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.createBiobankConnector).toHaveBeenCalledWith(
+      expect.objectContaining({ plugin_id: 'clipboard_tabular' })
+    )
+
+    // 长表列映射与 TS 接口形态 preview_items 兼容验证
+    mockBridge.previewBiobankSync.mockResolvedValueOnce({
+      connector_id: 'conn_clip_auto',
+      target_type: 'matching_assays',
+      layout_mode: 'long_table',
+      detected_headers: ['PhageCol', 'HostCol', 'GradeCol', 'EopCol', 'PlaqueCol'],
+      total_rows: 1,
+      counts: { insert: 1, update: 0, conflict: 0, skip: 0 },
+      preview_items: [
+        {
+          action: 'insert',
+          external_row_key: 'clip::P1::H1',
+          summary: 'P1 x H1',
+          data: {
+            phage_name: 'P1',
+            host_name: 'H1',
+            spot_grade: '+++',
+            eop: 0.8,
+            plaque_diameter_mm: 2.5,
+            lysis_score: 3,
+          },
+        },
+      ],
+    })
+
+    const drawer = wrapper.findComponent(SyncPreviewDrawer)
+    await drawer.find('[data-testid="sync-clipboard-textarea"]').setValue('PhageCol\tHostCol\nP1\tH1')
+    await drawer.find('[data-testid="sync-preview-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(drawer.text()).toContain('PhageCol')
+    expect(drawer.text()).toContain('PlaqueCol')
+    await drawer.find('#map-phage_name').setValue('PhageCol')
+    await drawer.find('#map-plaque_diameter_mm').setValue('PlaqueCol')
+    await drawer.find('[data-testid="sync-preview-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.previewBiobankSync).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        mapping: expect.objectContaining({
+          phage_name: 'PhageCol',
+          plaque_diameter_mm: 'PlaqueCol',
+        }),
+      })
+    )
+  })
+})

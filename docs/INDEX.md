@@ -9,6 +9,8 @@
 - [node_studio_records/implementation_plan.md](node_studio_records/implementation_plan.md) — 节点工作流实现方案与演进记录
 - [phage_platform_upgrade_plan.md](phage_platform_upgrade_plan.md) — 噬菌体研究能力补齐、架构消重与交互重做完整 5 阶段实施计划
 - [phage_platform_upgrade_record.md](phage_platform_upgrade_record.md) — 噬菌体平台升级实施与验证过程留档
+- [biobank_matching_upgrade_plan.md](biobank_matching_upgrade_plan.md) — 菌毒种库 6 卡片重构、配型谱与在线文档插件体系实施计划
+- [biobank_matching_upgrade_record.md](biobank_matching_upgrade_record.md) — 菌毒种库重构、配型谱与在线文档插件实施过程留档
 
 ## 2. 噬菌体结构预测、注释与数据集流水线
 - [phage_structure_optimization_plan.md](phage_structure_optimization_plan.md) — 噬菌体结构与尾型预测优化方案

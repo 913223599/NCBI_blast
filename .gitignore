@@ -12,6 +12,7 @@
 .sangon_auth
 sangon_16s_config.json
 .sangon_mail_index.json
+.biobank_secrets.json
 *.auth
 *.token
 *.secret

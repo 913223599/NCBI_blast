@@ -1,0 +1,591 @@
+<script setup lang="ts">
+/**
+ * MatchingModule - 菌株-噬菌体配型谱子工作台主入口
+ * 集成配型面板管理、二维配型矩阵、实验明细与 OD600 曲线编辑、覆盖度试算、
+ * 干湿基因组联动与 Figure Studio / Pan-Genomics 跨模块流转。
+ */
+import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import type { MatchingMetric } from '../../../../bridge/domains/biobankMatching'
+import SendToMenu from '../../../../components/common/SendToMenu.vue'
+import { useI18n } from '../../../../locales'
+import type { WorkflowTargetModule } from '../../../../stores/workflowBus'
+import { shouldSubmitOnEnter } from '../../../../utils/ime'
+import AssayCellDrawer from './components/AssayCellDrawer.vue'
+import CoverageAndBridgePanel from './components/CoverageAndBridgePanel.vue'
+import EntityResolveModal from './components/EntityResolveModal.vue'
+import MatchingMatrixGrid from './components/MatchingMatrixGrid.vue'
+import { useMatchingWorkspace } from './composables/useMatchingWorkspace'
+
+const { t } = useI18n()
+const router = useRouter() as ReturnType<typeof useRouter> | undefined
+
+const {
+  panels,
+  activePanelId,
+  activePanel,
+  matrixData,
+  metric,
+  aggregation,
+  clusterRows,
+  clusterCols,
+  transposed,
+  hostSpeciesFilter,
+  availableSpecies,
+  coverageReport,
+  genomicBridge,
+  normalizedPhages,
+  normalizedHosts,
+  readinessById,
+  assayListRows,
+  loading,
+  saving,
+  resolving,
+  selectedPhageIds,
+  selectedHostIds,
+  selectedPhageArtifact,
+  selectedHostArtifact,
+  editingCell,
+  activeTab,
+  resolveModalOpen,
+  resolveResult,
+  hasAssayData,
+  initWorkspace,
+  refreshCoverageOnly,
+  selectPanel,
+  createPanel,
+  deleteActivePanel,
+  setMetric,
+  setAggregation,
+  setHostSpeciesFilter,
+  setClusterRows,
+  setClusterCols,
+  setTransposed,
+  togglePhageSelection,
+  toggleSelectAllPhages,
+  toggleHostSelection,
+  openNewAssayDrawer,
+  openEditCellDrawer,
+  openAssayRowDrawer,
+  closeEditingDrawer,
+  saveAssayCell,
+  saveOdCurveForEditingCell,
+  runResolveEntities,
+  autoCreateResolvedEntities,
+  downloadWetDryDataset,
+  sendMatrixToFigureStudio,
+} = useMatchingWorkspace()
+
+const showCreatePanelBox = ref(false)
+const newPanelName = ref('')
+const newPanelDesc = ref('')
+const newPanelMethod = ref('spot')
+const newPanelMetric = ref<MatchingMetric>('lysis_score')
+
+const assaySearchQuery = ref('')
+const assayOutcomeFilter = ref<'all' | 'positive' | 'negative'>('all')
+
+const MATRIX_PHAGE_TARGETS: WorkflowTargetModule[] = ['pan_genomics', 'phylo']
+
+const filteredAssayRows = computed(() => {
+  const query = assaySearchQuery.value.trim().toLowerCase()
+  return assayListRows.value.filter((row) => {
+    if (assayOutcomeFilter.value === 'positive' && (row.lysisScore ?? 0) < 2 && (row.eop ?? 0) < 0.01) {
+      return false
+    }
+    if (assayOutcomeFilter.value === 'negative' && ((row.lysisScore ?? 0) >= 2 || (row.eop ?? 0) >= 0.01)) {
+      return false
+    }
+    if (!query) return true
+    return (
+      row.phageName.toLowerCase().includes(query) ||
+      row.hostName.toLowerCase().includes(query) ||
+      row.hostSpecies.toLowerCase().includes(query)
+    )
+  })
+})
+
+function onPanelSelectChange(event: Event): void {
+  const target = event.target as HTMLSelectElement
+  const nextId = target.value.trim() || null
+  void selectPanel(nextId)
+}
+
+async function handleCreatePanelSubmit(): Promise<void> {
+  const created = await createPanel({
+    name: newPanelName.value,
+    description: newPanelDesc.value.trim() || undefined,
+    assay_method: newPanelMethod.value,
+    default_metric: newPanelMetric.value,
+  })
+  if (created) {
+    showCreatePanelBox.value = false
+    newPanelName.value = ''
+    newPanelDesc.value = ''
+  }
+}
+
+function onNewPanelKeydown(event: KeyboardEvent): void {
+  if (!shouldSubmitOnEnter(event)) return
+  event.preventDefault()
+  void handleCreatePanelSubmit()
+}
+
+function goToConnectors(): void {
+  if (router && typeof router.push === 'function') {
+    void router.push('/strain/connectors')
+  }
+}
+
+onMounted(() => {
+  void initWorkspace()
+})
+</script>
+
+<template>
+  <div class="matching-workspace">
+    <!-- 顶栏 -->
+    <header class="wb-card matching-topbar">
+      <div class="topbar-row">
+        <div class="panel-selector-group">
+          <label class="panel-select-label">
+            <span>配型谱面板</span>
+            <select
+              class="wb-select"
+              data-testid="panel-selector"
+              :value="activePanelId ?? ''"
+              @change="onPanelSelectChange"
+            >
+              <option value="">全部配型记录</option>
+              <option v-for="p in panels" :key="p.id" :value="p.id">
+                {{ p.name }} ({{ p.assay_count ?? 0 }})
+              </option>
+            </select>
+          </label>
+
+          <button
+            type="button"
+            class="wb-btn-outline"
+            data-testid="toggle-create-panel-btn"
+            @click="showCreatePanelBox = !showCreatePanelBox"
+          >
+            + 新建面板
+          </button>
+
+          <button
+            v-if="activePanel"
+            type="button"
+            class="wb-btn-outline danger"
+            data-testid="delete-panel-btn"
+            @click="deleteActivePanel"
+          >
+            删除面板
+          </button>
+        </div>
+
+        <div class="topbar-actions">
+          <SendToMenu
+            v-if="selectedPhageArtifact"
+            :artifact="selectedPhageArtifact"
+            :targets="MATRIX_PHAGE_TARGETS"
+            compact
+            label="流转选中噬菌体"
+          />
+
+          <button
+            type="button"
+            class="wb-btn-outline"
+            data-testid="resolve-entities-btn"
+            :disabled="resolving"
+            @click="runResolveEntities"
+          >
+            {{ resolving ? '解析中...' : '自动解析实体' }}
+          </button>
+
+          <button
+            type="button"
+            class="wb-btn-outline"
+            data-testid="new-assay-btn"
+            @click="openNewAssayDrawer"
+          >
+            + 新增测定
+          </button>
+
+          <button
+            type="button"
+            class="wb-btn-primary"
+            data-testid="send-to-studio-btn"
+            :disabled="!hasAssayData"
+            @click="sendMatrixToFigureStudio"
+          >
+            一键绘制宿主谱热图 (Figure Studio)
+          </button>
+        </div>
+      </div>
+
+      <!-- 内联新建面板弹框 -->
+      <div v-if="showCreatePanelBox" class="wb-surface-muted create-panel-inline">
+        <input
+          v-model="newPanelName"
+          type="text"
+          class="wb-input"
+          data-testid="new-panel-name-input"
+          placeholder="输入面板名称（例如：耐药鲍曼不动杆菌宿主谱）"
+          @keydown="onNewPanelKeydown"
+        />
+        <input
+          v-model="newPanelDesc"
+          type="text"
+          class="wb-input"
+          placeholder="面板说明（可选）"
+          @keydown="onNewPanelKeydown"
+        />
+        <select v-model="newPanelMethod" class="wb-select">
+          <option value="spot">点滴法</option>
+          <option value="eop">EOP 法</option>
+          <option value="liquid_od">液体 OD600</option>
+        </select>
+        <select v-model="newPanelMetric" class="wb-select">
+          <option value="lysis_score">默认指标：裂解分</option>
+          <option value="eop">默认指标：EOP</option>
+          <option value="growth_inhibition_pct">默认指标：抑制率 %</option>
+        </select>
+        <button
+          type="button"
+          class="wb-btn-primary"
+          data-testid="confirm-create-panel-btn"
+          :disabled="saving || !newPanelName.trim()"
+          @click="handleCreatePanelSubmit"
+        >
+          创建
+        </button>
+        <button type="button" class="wb-btn-outline" @click="showCreatePanelBox = false">
+          取消
+        </button>
+      </div>
+    </header>
+
+    <!-- 3 个功能 Tab -->
+    <div class="wb-tabs-bar" role="tablist">
+      <button
+        type="button"
+        role="tab"
+        class="wb-tab-btn"
+        :class="{ active: activeTab === 'matrix' }"
+        data-testid="tab-btn-matrix"
+        :aria-selected="activeTab === 'matrix'"
+        @click="activeTab = 'matrix'"
+      >
+        {{ t('strain.matching.tab_matrix') }}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="wb-tab-btn"
+        :class="{ active: activeTab === 'assays' }"
+        data-testid="tab-btn-assays"
+        :aria-selected="activeTab === 'assays'"
+        @click="activeTab = 'assays'"
+      >
+        {{ t('strain.matching.tab_assays') }} ({{ assayListRows.length }})
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="wb-tab-btn"
+        :class="{ active: activeTab === 'bridge' }"
+        data-testid="tab-btn-bridge"
+        :aria-selected="activeTab === 'bridge'"
+        @click="activeTab = 'bridge'"
+      >
+        {{ t('strain.matching.tab_bridge') }}
+      </button>
+    </div>
+
+    <!-- Tab 1：二维配型矩阵 -->
+    <section v-if="activeTab === 'matrix'">
+      <div v-if="!hasAssayData && !loading" class="wb-card empty-state-card">
+        <h3 class="empty-title">{{ t('strain.matching.empty_title') }}</h3>
+        <p class="empty-desc">{{ t('strain.matching.empty_desc') }}</p>
+        <div class="empty-actions">
+          <button type="button" class="wb-btn-primary" @click="openNewAssayDrawer">
+            + 新增测定记录
+          </button>
+          <button
+            type="button"
+            class="wb-btn-outline"
+            data-testid="goto-connectors-btn"
+            @click="goToConnectors"
+          >
+            前往在线文档与数据插件
+          </button>
+        </div>
+      </div>
+
+      <MatchingMatrixGrid
+        v-else
+        :matrix-data="matrixData"
+        :metric="metric"
+        :aggregation="aggregation"
+        :cluster-rows="clusterRows"
+        :cluster-cols="clusterCols"
+        :transposed="transposed"
+        :host-species-filter="hostSpeciesFilter"
+        :available-species="availableSpecies"
+        :selected-phage-ids="selectedPhageIds"
+        :readiness-by-id="readinessById"
+        :loading="loading"
+        @update:metric="setMetric"
+        @update:aggregation="setAggregation"
+        @update:host-species-filter="setHostSpeciesFilter"
+        @update:cluster-rows="setClusterRows"
+        @update:cluster-cols="setClusterCols"
+        @update:transposed="setTransposed"
+        @toggle-phage="togglePhageSelection"
+        @toggle-all-phages="toggleSelectAllPhages"
+        @edit-cell="openEditCellDrawer"
+      />
+    </section>
+
+    <!-- Tab 2：实验明细与曲线 -->
+    <section v-else-if="activeTab === 'assays'" class="wb-card">
+      <div class="assays-toolbar">
+        <input
+          v-model="assaySearchQuery"
+          type="text"
+          class="wb-input search-input"
+          placeholder="按噬菌体、宿主菌或物种筛选..."
+        />
+        <select v-model="assayOutcomeFilter" class="wb-select">
+          <option value="all">全部测定结果</option>
+          <option value="positive">仅阳性裂解 (评分>=2 或 EOP>=0.01)</option>
+          <option value="negative">仅阴性/弱裂解</option>
+        </select>
+      </div>
+
+      <div v-if="filteredAssayRows.length === 0" class="wb-surface-muted empty-inline-box">
+        <p>{{ t('strain.matching.empty_title') }}</p>
+        <button type="button" class="wb-btn-outline" @click="openNewAssayDrawer">
+          + 录入首条测定记录
+        </button>
+      </div>
+
+      <div v-else class="assays-table-wrap">
+        <table class="assays-table" data-testid="assays-detail-table">
+          <thead>
+            <tr>
+              <th>噬菌体</th>
+              <th>宿主菌</th>
+              <th>宿主物种</th>
+              <th>点滴等级</th>
+              <th>裂解分</th>
+              <th>EOP</th>
+              <th>噬斑 / 晕环 (mm)</th>
+              <th>OD600 抑制率 / AUC</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in filteredAssayRows" :key="row.rowKey">
+              <td><strong>{{ row.phageName }}</strong></td>
+              <td>{{ row.hostName }}</td>
+              <td class="species-cell">{{ row.hostSpecies || '-' }}</td>
+              <td>{{ row.spotGrade || '-' }}</td>
+              <td>{{ row.lysisScore !== null ? row.lysisScore : '-' }}</td>
+              <td>{{ row.eop !== null ? row.eop : '-' }}</td>
+              <td>
+                {{ row.plaqueDiameterMm ?? '-' }} / {{ row.haloDiameterMm ?? '-' }}
+              </td>
+              <td>
+                <span v-if="row.hasOdCurve" class="wb-chip info">
+                  {{
+                    row.growthInhibitionPct !== null
+                      ? `${row.growthInhibitionPct.toFixed(1)}%`
+                      : '有曲线'
+                  }}
+                  <template v-if="row.aucRatio !== null">
+                    (AUC {{ row.aucRatio.toFixed(2) }})
+                  </template>
+                </span>
+                <span v-else>-</span>
+              </td>
+              <td>
+                <button
+                  type="button"
+                  class="wb-btn-outline"
+                  @click="openAssayRowDrawer(row)"
+                >
+                  编辑 / OD曲线
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Tab 3：覆盖度与干湿联动 -->
+    <section v-else>
+      <CoverageAndBridgePanel
+        :coverage-report="coverageReport"
+        :genomic-bridge="genomicBridge"
+        :phages="normalizedPhages"
+        :hosts="normalizedHosts"
+        :selected-phage-ids="selectedPhageIds"
+        :selected-host-ids="selectedHostIds"
+        :selected-phage-artifact="selectedPhageArtifact"
+        :selected-host-artifact="selectedHostArtifact"
+        :has-assay-data="hasAssayData"
+        :loading="loading"
+        @refresh-coverage="(p) => refreshCoverageOnly(p.minLysisScore, p.minEop)"
+        @download-wet-dry="downloadWetDryDataset"
+        @toggle-phage="togglePhageSelection"
+        @toggle-host="toggleHostSelection"
+        @send-to-studio="sendMatrixToFigureStudio"
+        @go-connectors="goToConnectors"
+      />
+    </section>
+
+    <!-- 测定单元格侧滑抽屉 -->
+    <AssayCellDrawer
+      :model-value="editingCell"
+      :saving="saving"
+      @close="closeEditingDrawer"
+      @save="saveAssayCell"
+      @save-od-curve="(payload) => saveOdCurveForEditingCell(payload.draft, payload.points)"
+    />
+
+    <!-- 自动实体解析与一键逻辑建档弹窗 -->
+    <EntityResolveModal
+      :open="resolveModalOpen"
+      :resolve-result="resolveResult"
+      :resolving="resolving"
+      @close="resolveModalOpen = false"
+      @auto-create="autoCreateResolvedEntities"
+    />
+  </div>
+</template>
+
+<style scoped>
+.matching-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.matching-topbar {
+  gap: 10px;
+}
+
+.topbar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.panel-selector-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.panel-select-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: #334155;
+}
+
+.topbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.create-panel-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.empty-state-card {
+  text-align: center;
+  padding: 36px 24px;
+  align-items: center;
+}
+
+.empty-title {
+  margin: 0;
+  font-size: 1.05rem;
+  color: #0f172a;
+}
+
+.empty-desc {
+  margin: 0;
+  max-width: 560px;
+  font-size: 0.85rem;
+  color: #64748b;
+}
+
+.empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.assays-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.search-input {
+  flex: 1;
+  min-width: 220px;
+}
+
+.empty-inline-box {
+  text-align: center;
+  color: #64748b;
+  font-size: 0.84rem;
+}
+
+.assays-table-wrap {
+  overflow-x: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
+
+.assays-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+
+.assays-table th,
+.assays-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid #f1f5f9;
+  text-align: left;
+  vertical-align: middle;
+}
+
+.assays-table th {
+  background: #f8fafc;
+  color: #475569;
+  font-weight: 600;
+}
+
+.species-cell {
+  font-style: italic;
+  color: #475569;
+}
+</style>

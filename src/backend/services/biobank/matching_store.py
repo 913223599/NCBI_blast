@@ -1,0 +1,882 @@
+# -*- coding: utf-8 -*-
+"""
+菌毒种库配型谱与宿主测定持久化引擎 (`MatchingStore`)：
+- 配型谱面板 (matching_panels) CRUD 与级联/解绑删除
+- 宿主谱测定 (phage_host_assays) 批量幂等写入、点滴法分值推导、复孔与条件 JSON 解析
+- 液体裂解 OD600 曲线指标计算回写
+- 未建档噬菌体/宿主菌实体按 sample_code -> accession -> name 自动解析与一键逻辑入库
+"""
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import uuid
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from .matching_analytics import compute_od_curve_metrics, normalize_spot_grade_and_score
+from .schema import ensure_biobank_schema
+
+logger = logging.getLogger(__name__)
+
+
+def _pick(data: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
+    """按优先级从映射中提取首个非 None 值。"""
+    for key in keys:
+        if key in data and data[key] is not None:
+            return data[key]
+    return default
+
+
+def _to_float_or_none(value: Any) -> Optional[float]:
+    if value is None or value == "":
+        return None
+    return float(value)
+
+
+def _to_int_or_default(value: Any, default: int = 0) -> int:
+    if value is None or value == "":
+        return default
+    return int(float(value))
+
+
+def _serialize_json_field(raw: Any) -> Optional[str]:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        return raw
+    return json.dumps(raw, ensure_ascii=False)
+
+
+def _deserialize_json_field(raw: Optional[str], *, context: str) -> Any:
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except Exception as exc:
+        logger.debug("解析 %s JSON 失败: %s", context, exc)
+        return None
+
+
+class MatchingStore:
+    """基于 strain.db 的配型谱与测定记录持久化仓储。"""
+
+    def __init__(self, db_path: str | Path = "database/strain.db") -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
+    def _init_db(self) -> None:
+        """幂等初始化核心依赖表及 biobank 扩展 Schema。"""
+        with closing(self._connect()) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS freezers (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    model TEXT,
+                    location TEXT,
+                    structure TEXT,
+                    created_at TEXT,
+                    updated_at TEXT
+                )
+                """
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS records (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    accession TEXT,
+                    species TEXT,
+                    strain TEXT,
+                    sample_type TEXT,
+                    sequence_type TEXT,
+                    source TEXT,
+                    host TEXT,
+                    collection_date TEXT,
+                    freezer_id TEXT,
+                    shelf_id TEXT,
+                    cabinet_id TEXT,
+                    drawer_id TEXT,
+                    box_id TEXT,
+                    position TEXT,
+                    metadata TEXT,
+                    added_at TEXT,
+                    sample_code TEXT,
+                    code_source TEXT,
+                    code_category TEXT,
+                    code_genus TEXT,
+                    code_species TEXT,
+                    code_passage INTEGER,
+                    code_serial INTEGER,
+                    sequence TEXT,
+                    country TEXT
+                )
+                """
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS phage_host_assays (
+                    id TEXT PRIMARY KEY,
+                    phage_sample_id TEXT NOT NULL,
+                    host_strain_id TEXT,
+                    host_name TEXT NOT NULL,
+                    host_species TEXT,
+                    assay_type TEXT NOT NULL DEFAULT 'spot',
+                    lysis_score INTEGER DEFAULT 0,
+                    eop REAL,
+                    spot_grade TEXT,
+                    plaque_diameter_mm REAL,
+                    halo_diameter_mm REAL,
+                    moi REAL,
+                    assay_date TEXT,
+                    operator TEXT,
+                    notes TEXT,
+                    created_at TEXT,
+                    updated_at TEXT
+                )
+                """
+            )
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_pha_phage ON phage_host_assays(phage_sample_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_pha_host ON phage_host_assays(host_name)")
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sample_analysis_links (
+                    id TEXT PRIMARY KEY,
+                    sample_id TEXT NOT NULL,
+                    module TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    task_name TEXT,
+                    status TEXT DEFAULT 'completed',
+                    summary_json TEXT,
+                    result_path TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    UNIQUE(sample_id, module, task_id)
+                )
+                """
+            )
+            ensure_biobank_schema(cursor)
+            conn.commit()
+
+    # ─── 配型谱面板 (matching_panels) ──────────────────────────
+
+    @staticmethod
+    def _row_to_panel(row: sqlite3.Row, assay_count: Optional[int] = None) -> Dict[str, Any]:
+        raw_cond = row["default_conditions_json"]
+        result: Dict[str, Any] = {
+            "id": row["id"],
+            "name": row["name"],
+            "description": row["description"],
+            "assay_method": row["assay_method"],
+            "default_metric": row["default_metric"],
+            "default_conditions_json": raw_cond,
+            "default_conditions": _deserialize_json_field(raw_cond, context="panel.default_conditions"),
+            "connector_id": row["connector_id"],
+            "last_synced_at": row["last_synced_at"],
+            "is_local_archived": bool(row["is_local_archived"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+        if assay_count is not None:
+            result["assay_count"] = int(assay_count)
+        return result
+
+    def list_panels(self) -> List[Dict[str, Any]]:
+        """列出全部配型谱面板及各自测定条目计数。"""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT p.*, COALESCE(c.cnt, 0) AS assay_count
+                FROM matching_panels p
+                LEFT JOIN (
+                    SELECT panel_id, COUNT(*) AS cnt
+                    FROM phage_host_assays
+                    WHERE panel_id IS NOT NULL
+                    GROUP BY panel_id
+                ) c ON p.id = c.panel_id
+                ORDER BY p.updated_at DESC, p.created_at DESC
+                """
+            ).fetchall()
+            return [self._row_to_panel(r, assay_count=r["assay_count"]) for r in rows]
+
+    def get_panel(self, panel_id: str) -> Optional[Dict[str, Any]]:
+        """按 ID 查询单个配型谱面板。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT p.*, (
+                    SELECT COUNT(*) FROM phage_host_assays a WHERE a.panel_id = p.id
+                ) AS assay_count
+                FROM matching_panels p
+                WHERE p.id = ?
+                """,
+                (panel_id,),
+            ).fetchone()
+            return self._row_to_panel(row, assay_count=row["assay_count"]) if row else None
+
+    def upsert_panel(self, data: Mapping[str, Any]) -> Dict[str, Any]:
+        """创建或更新配型谱面板，兼容 snake_case 与 camelCase。"""
+        name = str(_pick(data, "name", default="") or "").strip()
+        if not name:
+            raise ValueError("配型谱名称不能为空")
+
+        now = datetime.now().isoformat()
+        panel_id = str(_pick(data, "id", default="") or "").strip() or f"panel_{uuid.uuid4().hex[:12]}"
+        assay_method = str(_pick(data, "assay_method", "assayMethod", default="spot") or "spot").strip()
+        default_metric = str(_pick(data, "default_metric", "defaultMetric", default="lysis_score") or "lysis_score").strip()
+        raw_cond = _pick(data, "default_conditions", "defaultConditions", "default_conditions_json", "defaultConditionsJson")
+        cond_str = _serialize_json_field(raw_cond)
+        is_archived = 1 if bool(_pick(data, "is_local_archived", "isLocalArchived", default=True)) else 0
+
+        with closing(self._connect()) as conn:
+            existing = conn.execute("SELECT created_at FROM matching_panels WHERE id = ?", (panel_id,)).fetchone()
+            created_at = existing["created_at"] if existing else _pick(data, "created_at", "createdAt", default=now)
+
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO matching_panels (
+                    id, name, description, assay_method, default_metric,
+                    default_conditions_json, connector_id, last_synced_at,
+                    is_local_archived, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    panel_id,
+                    name,
+                    _pick(data, "description"),
+                    assay_method,
+                    default_metric,
+                    cond_str,
+                    _pick(data, "connector_id", "connectorId"),
+                    _pick(data, "last_synced_at", "lastSyncedAt"),
+                    is_archived,
+                    created_at,
+                    now,
+                ),
+            )
+            conn.commit()
+
+        saved = self.get_panel(panel_id)
+        if saved is None:
+            raise RuntimeError(f"保存配型谱面板失败: {panel_id}")
+        return saved
+
+    def delete_panel(self, panel_id: str, *, cascade_assays: bool = False) -> bool:
+        """删除配型谱面板；默认保留测定并将 panel_id 置空，cascade_assays=True 时级联删除。"""
+        now = datetime.now().isoformat()
+        with closing(self._connect()) as conn:
+            if cascade_assays:
+                conn.execute("DELETE FROM phage_host_assays WHERE panel_id = ?", (panel_id,))
+            else:
+                conn.execute(
+                    "UPDATE phage_host_assays SET panel_id = NULL, updated_at = ? WHERE panel_id = ?",
+                    (now, panel_id),
+                )
+            cursor = conn.execute("DELETE FROM matching_panels WHERE id = ?", (panel_id,))
+            conn.commit()
+            return cursor.rowcount > 0
+
+    # ─── 宿主谱测定 (phage_host_assays) ────────────────────────
+
+    @staticmethod
+    def _row_to_assay(row: sqlite3.Row) -> Dict[str, Any]:
+        cond_raw = row["condition_json"]
+        od_raw = row["od_curve_json"]
+        return {
+            "id": row["id"],
+            "panel_id": row["panel_id"],
+            "phage_sample_id": row["phage_sample_id"],
+            "phage_name": row["phage_name"],
+            "host_strain_id": row["host_strain_id"],
+            "host_name": row["host_name"],
+            "host_species": row["host_species"],
+            "assay_type": row["assay_type"],
+            "lysis_score": row["lysis_score"],
+            "eop": row["eop"],
+            "spot_grade": row["spot_grade"],
+            "plaque_diameter_mm": row["plaque_diameter_mm"],
+            "halo_diameter_mm": row["halo_diameter_mm"],
+            "moi": row["moi"],
+            "assay_date": row["assay_date"],
+            "operator": row["operator"],
+            "notes": row["notes"],
+            "condition_json": cond_raw,
+            "condition": _deserialize_json_field(cond_raw, context="assay.condition"),
+            "replicate_index": row["replicate_index"] if row["replicate_index"] is not None else 1,
+            "growth_inhibition_pct": row["growth_inhibition_pct"],
+            "auc_ratio": row["auc_ratio"],
+            "od_curve_json": od_raw,
+            "od_curve": _deserialize_json_field(od_raw, context="assay.od_curve"),
+            "source_type": row["source_type"] or "manual",
+            "source_connector_id": row["source_connector_id"],
+            "external_row_key": row["external_row_key"],
+            "synced_at": row["synced_at"],
+            "is_verified": bool(row["is_verified"]) if row["is_verified"] is not None else True,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def get_assay(self, assay_id: str) -> Optional[Dict[str, Any]]:
+        """按 ID 查询单条测定记录。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM phage_host_assays WHERE id = ?", (assay_id,)).fetchone()
+            return self._row_to_assay(row) if row else None
+
+    def list_assays(
+        self,
+        panel_id: Optional[str] = None,
+        phage_sample_id: Optional[str] = None,
+        host_strain_id: Optional[str] = None,
+        host_name: Optional[str] = None,
+        source_type: Optional[str] = None,
+        limit: int = 5000,
+    ) -> List[Dict[str, Any]]:
+        """按多维度条件过滤查询宿主谱测定列表。"""
+        clauses: List[str] = []
+        params: List[Any] = []
+        filters = (
+            ("panel_id = ?", panel_id),
+            ("phage_sample_id = ?", phage_sample_id),
+            ("host_strain_id = ?", host_strain_id),
+            ("host_name = ?", host_name),
+            ("source_type = ?", source_type),
+        )
+        for sql_frag, val in filters:
+            if val is not None and str(val).strip() != "":
+                clauses.append(sql_frag)
+                params.append(str(val).strip())
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM phage_host_assays {where_sql} ORDER BY updated_at DESC, created_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            return [self._row_to_assay(r) for r in rows]
+
+    @staticmethod
+    def _find_existing_assay(
+        cursor: sqlite3.Cursor,
+        explicit_id: str,
+        connector_id: Optional[str],
+        external_row_key: Optional[str],
+        panel_id: Optional[str],
+    ) -> Optional[sqlite3.Row]:
+        if explicit_id:
+            row = cursor.execute("SELECT id, created_at FROM phage_host_assays WHERE id = ?", (explicit_id,)).fetchone()
+            if row:
+                return row
+        if connector_id and external_row_key:
+            if panel_id:
+                row = cursor.execute(
+                    """
+                    SELECT id, created_at FROM phage_host_assays
+                    WHERE source_connector_id = ? AND external_row_key = ? AND panel_id = ?
+                    """,
+                    (connector_id, external_row_key, panel_id),
+                ).fetchone()
+            else:
+                row = cursor.execute(
+                    """
+                    SELECT id, created_at FROM phage_host_assays
+                    WHERE source_connector_id = ? AND external_row_key = ?
+                    """,
+                    (connector_id, external_row_key),
+                ).fetchone()
+            if row:
+                return row
+        return None
+
+    def upsert_assays_batch(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        default_panel_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """批量新增或幂等更新宿主谱测定记录。"""
+        now = datetime.now().isoformat()
+        inserted_count = 0
+        updated_count = 0
+        saved_ids: List[str] = []
+        skipped: List[Dict[str, Any]] = []
+
+        with closing(self._connect()) as conn:
+            cursor = conn.cursor()
+            for idx, item in enumerate(items):
+                prepared = self._prepare_assay_params(item, default_panel_id=default_panel_id, now=now, cursor=cursor)
+                if prepared is None:
+                    skipped.append({"index": idx, "reason": "缺少有效的噬菌体或宿主名称"})
+                    continue
+                is_update, assay_id, params = prepared
+                cursor.execute(
+                    """
+                    INSERT OR REPLACE INTO phage_host_assays (
+                        id, phage_sample_id, host_strain_id, host_name, host_species,
+                        assay_type, lysis_score, eop, spot_grade, plaque_diameter_mm,
+                        halo_diameter_mm, moi, assay_date, operator, notes,
+                        created_at, updated_at,
+                        panel_id, phage_name, condition_json, replicate_index,
+                        growth_inhibition_pct, auc_ratio, od_curve_json,
+                        source_type, source_connector_id, external_row_key,
+                        synced_at, is_verified
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    params,
+                )
+                saved_ids.append(assay_id)
+                if is_update:
+                    updated_count += 1
+                else:
+                    inserted_count += 1
+            conn.commit()
+
+            saved_items: List[Dict[str, Any]] = []
+            for aid in saved_ids:
+                row = conn.execute("SELECT * FROM phage_host_assays WHERE id = ?", (aid,)).fetchone()
+                if row:
+                    saved_items.append(self._row_to_assay(row))
+
+        return {
+            "count": len(saved_items),
+            "inserted_count": inserted_count,
+            "updated_count": updated_count,
+            "skipped_count": len(skipped),
+            "skipped": skipped,
+            "items": saved_items,
+        }
+
+    def _prepare_assay_params(
+        self,
+        item: Mapping[str, Any],
+        *,
+        default_panel_id: Optional[str],
+        now: str,
+        cursor: sqlite3.Cursor,
+    ) -> Optional[Tuple[bool, str, Tuple[Any, ...]]]:
+        raw_phage_id = str(_pick(item, "phage_sample_id", "phageSampleId", default="") or "").strip()
+        raw_phage_name = str(_pick(item, "phage_name", "phageName", default="") or "").strip()
+        host_name = str(_pick(item, "host_name", "hostName", default="") or "").strip()
+
+        if not raw_phage_id and raw_phage_name:
+            raw_phage_id = f"ext:{raw_phage_name}"
+        if not raw_phage_name and raw_phage_id.startswith("ext:"):
+            raw_phage_name = raw_phage_id[4:]
+
+        if not raw_phage_id or not host_name:
+            return None
+
+        panel_id_val = _pick(item, "panel_id", "panelId", default=default_panel_id)
+        panel_id = str(panel_id_val).strip() if panel_id_val is not None and str(panel_id_val).strip() else None
+        connector_id = _pick(item, "source_connector_id", "sourceConnectorId")
+        external_key = _pick(item, "external_row_key", "externalRowKey")
+        explicit_id = str(_pick(item, "id", default="") or "").strip()
+
+        existing = self._find_existing_assay(cursor, explicit_id, connector_id, external_key, panel_id)
+        if existing is not None:
+            assay_id = str(existing["id"])
+            created_at = existing["created_at"]
+            is_update = True
+        else:
+            assay_id = explicit_id or f"assay_{uuid.uuid4().hex[:12]}"
+            created_at = _pick(item, "created_at", "createdAt", default=now)
+            is_update = False
+
+        raw_grade = _pick(item, "spot_grade", "spotGrade")
+        raw_score = _pick(item, "lysis_score", "lysisScore")
+        spot_grade, lysis_score = normalize_spot_grade_and_score(raw_grade, raw_score)
+
+        raw_cond = _pick(item, "condition", "condition_json", "conditionJson")
+        raw_od = _pick(item, "od_curve", "odCurve", "od_curve_json", "odCurveJson")
+        is_verified = 1 if bool(_pick(item, "is_verified", "isVerified", default=True)) else 0
+
+        params = (
+            assay_id,
+            raw_phage_id,
+            _pick(item, "host_strain_id", "hostStrainId"),
+            host_name,
+            _pick(item, "host_species", "hostSpecies"),
+            str(_pick(item, "assay_type", "assayType", default="spot") or "spot"),
+            lysis_score,
+            _to_float_or_none(_pick(item, "eop")),
+            spot_grade,
+            _to_float_or_none(_pick(item, "plaque_diameter_mm", "plaqueDiameterMm")),
+            _to_float_or_none(_pick(item, "halo_diameter_mm", "haloDiameterMm")),
+            _to_float_or_none(_pick(item, "moi")),
+            _pick(item, "assay_date", "assayDate"),
+            _pick(item, "operator"),
+            _pick(item, "notes"),
+            created_at,
+            now,
+            panel_id,
+            raw_phage_name or None,
+            _serialize_json_field(raw_cond),
+            _to_int_or_default(_pick(item, "replicate_index", "replicateIndex"), 1),
+            _to_float_or_none(_pick(item, "growth_inhibition_pct", "growthInhibitionPct")),
+            _to_float_or_none(_pick(item, "auc_ratio", "aucRatio")),
+            _serialize_json_field(raw_od),
+            str(_pick(item, "source_type", "sourceType", default="manual") or "manual"),
+            connector_id,
+            external_key,
+            _pick(item, "synced_at", "syncedAt"),
+            is_verified,
+        )
+        return is_update, assay_id, params
+
+    def save_od_curve(
+        self,
+        assay_id: str,
+        points: Sequence[Mapping[str, Any]],
+        control_points: Optional[Sequence[Mapping[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """计算 OD600 生长曲线 AUC 与抑制率并回写测定记录。"""
+        existing = self.get_assay(assay_id)
+        if existing is None:
+            raise LookupError(f"测定记录不存在: {assay_id}")
+
+        metrics = compute_od_curve_metrics(points, control_points)
+        payload = {
+            "treated": list(points),
+            "control": list(control_points) if control_points is not None else None,
+            "metrics": metrics,
+        }
+        now = datetime.now().isoformat()
+
+        with closing(self._connect()) as conn:
+            conn.execute(
+                """
+                UPDATE phage_host_assays
+                SET od_curve_json = ?, auc_ratio = ?, growth_inhibition_pct = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(payload, ensure_ascii=False),
+                    metrics["auc_ratio"],
+                    metrics["growth_inhibition_pct"],
+                    now,
+                    assay_id,
+                ),
+            )
+            conn.commit()
+
+        updated = self.get_assay(assay_id)
+        if updated is None:
+            raise RuntimeError(f"回写 OD 曲线后未找到测定记录: {assay_id}")
+        updated["od_metrics"] = metrics
+        return updated
+
+    # ─── 实体自动绑定与一键逻辑入库 ────────────────────────────
+
+    def get_record_names_by_ids(self, record_ids: Sequence[str]) -> Dict[str, str]:
+        """批量查询 records 表中的展示名称。"""
+        cleaned = sorted({str(rid).strip() for rid in record_ids if rid and str(rid).strip()})
+        if not cleaned:
+            return {}
+        out: Dict[str, str] = {}
+        with closing(self._connect()) as conn:
+            for idx in range(0, len(cleaned), 500):
+                chunk = cleaned[idx : idx + 500]
+                placeholders = ", ".join(["?"] * len(chunk))
+                rows = conn.execute(
+                    f"SELECT id, name, sample_code FROM records WHERE id IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall()
+                for row in rows:
+                    out[str(row["id"])] = str(row["name"] or row["sample_code"] or row["id"])
+        return out
+
+    @staticmethod
+    def _build_record_indices(records: Sequence[sqlite3.Row]) -> Dict[str, Dict[str, List[sqlite3.Row]]]:
+        by_code: Dict[str, List[sqlite3.Row]] = {}
+        by_acc: Dict[str, List[sqlite3.Row]] = {}
+        by_name: Dict[str, List[sqlite3.Row]] = {}
+        for rec in records:
+            for field, bucket in (("sample_code", by_code), ("accession", by_acc), ("name", by_name)):
+                val = str(rec[field] or "").strip().lower()
+                if val:
+                    bucket.setdefault(val, []).append(rec)
+        return {"sample_code": by_code, "accession": by_acc, "name": by_name}
+
+    @staticmethod
+    def _match_unique_record(
+        keys: Sequence[str],
+        indices: Mapping[str, Mapping[str, List[sqlite3.Row]]],
+        *,
+        preferred_sample_type: str,
+    ) -> Tuple[Optional[sqlite3.Row], str]:
+        """按 sample_code -> accession -> name 优先级寻找唯一匹配记录。"""
+        clean_keys = [k.strip().lower() for k in keys if k and k.strip()]
+        if not clean_keys:
+            return None, "missing_key"
+
+        for tier in ("sample_code", "accession", "name"):
+            tier_map = indices[tier]
+            for key in clean_keys:
+                hits = tier_map.get(key)
+                if not hits:
+                    continue
+                if len(hits) == 1:
+                    return hits[0], "matched"
+                typed_hits = [r for r in hits if str(r["sample_type"] or "").strip().lower() == preferred_sample_type]
+                if len(typed_hits) == 1:
+                    return typed_hits[0], "matched"
+                return None, "ambiguous"
+        return None, "not_found"
+
+    def resolve_entities(self, panel_id: Optional[str] = None) -> Dict[str, Any]:
+        """扫描未绑定实体并按 sample_code -> accession -> name 优先级自动回填关联。"""
+        with closing(self._connect()) as conn:
+            rec_rows = conn.execute(
+                "SELECT id, name, sample_code, accession, sample_type, species FROM records"
+            ).fetchall()
+            valid_record_ids = {str(r["id"]) for r in rec_rows}
+            indices = self._build_record_indices(rec_rows)
+
+            if panel_id:
+                assay_rows = conn.execute(
+                    "SELECT * FROM phage_host_assays WHERE panel_id = ?", (panel_id,)
+                ).fetchall()
+            else:
+                assay_rows = conn.execute("SELECT * FROM phage_host_assays").fetchall()
+
+            auto_linked_count = 0
+            unresolved_phages_map: Dict[str, Dict[str, Any]] = {}
+            unresolved_hosts_map: Dict[str, Dict[str, Any]] = {}
+            now = datetime.now().isoformat()
+
+            for row in assay_rows:
+                assay_id = str(row["id"])
+                pid = str(row["phage_sample_id"] or "").strip()
+                p_name = str(row["phage_name"] or "").strip()
+                if not pid or pid.startswith("ext:") or pid not in valid_record_ids:
+                    p_candidates = [p_name, pid[4:] if pid.startswith("ext:") else pid]
+                    matched, reason = self._match_unique_record(
+                        p_candidates, indices, preferred_sample_type="phage"
+                    )
+                    if matched is not None:
+                        conn.execute(
+                            """
+                            UPDATE phage_host_assays
+                            SET phage_sample_id = ?, phage_name = COALESCE(NULLIF(phage_name, ''), ?), updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (str(matched["id"]), str(matched["name"]), now, assay_id),
+                        )
+                        auto_linked_count += 1
+                    else:
+                        u_key = p_name or pid
+                        entry = unresolved_phages_map.setdefault(
+                            u_key,
+                            {
+                                "phage_key": u_key,
+                                "phage_sample_id": pid,
+                                "phage_name": p_name or (pid[4:] if pid.startswith("ext:") else pid),
+                                "reason": reason,
+                                "suggested_sample_type": "phage",
+                                "assay_ids": [],
+                                "assay_count": 0,
+                            },
+                        )
+                        entry["assay_ids"].append(assay_id)
+                        entry["assay_count"] += 1
+
+                hid = str(row["host_strain_id"] or "").strip()
+                h_name = str(row["host_name"] or "").strip()
+                if not hid or hid.startswith("ext:") or hid not in valid_record_ids:
+                    matched_h, reason_h = self._match_unique_record(
+                        [h_name, hid[4:] if hid.startswith("ext:") else hid],
+                        indices,
+                        preferred_sample_type="bacteria",
+                    )
+                    if matched_h is not None:
+                        conn.execute(
+                            """
+                            UPDATE phage_host_assays
+                            SET host_strain_id = ?,
+                                host_species = COALESCE(NULLIF(host_species, ''), ?),
+                                updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (str(matched_h["id"]), matched_h["species"], now, assay_id),
+                        )
+                        auto_linked_count += 1
+                    else:
+                        entry_h = unresolved_hosts_map.setdefault(
+                            h_name,
+                            {
+                                "host_name": h_name,
+                                "host_species": row["host_species"],
+                                "reason": reason_h,
+                                "suggested_sample_type": "bacteria",
+                                "assay_ids": [],
+                                "assay_count": 0,
+                            },
+                        )
+                        entry_h["assay_ids"].append(assay_id)
+                        entry_h["assay_count"] += 1
+
+            conn.commit()
+
+        return {
+            "auto_linked_count": auto_linked_count,
+            "unresolved_phages": list(unresolved_phages_map.values()),
+            "unresolved_hosts": list(unresolved_hosts_map.values()),
+        }
+
+    def auto_create_missing_records(self, entities: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+        """将确认的未建档噬菌体/宿主一键逻辑入库至 records 并回填测定关联。"""
+        now = datetime.now().isoformat()
+        created_records: List[Dict[str, Any]] = []
+        updated_assays_count = 0
+
+        with closing(self._connect()) as conn:
+            valid_ids = {str(r["id"]) for r in conn.execute("SELECT id FROM records").fetchall()}
+            for entity in entities:
+                raw_role = str(
+                    _pick(entity, "role", "entity_role", "entityRole", "sample_type", "sampleType", default="phage")
+                    or "phage"
+                ).strip().lower()
+                sample_type = "phage" if raw_role == "phage" else "bacteria"
+                name = str(_pick(entity, "name", "phage_name", "phageName", "host_name", "hostName", default="") or "").strip()
+                if not name:
+                    continue
+
+                rec_id = f"smp_{uuid.uuid4().hex[:12]}"
+                species = _pick(entity, "species", "host_species", "hostSpecies")
+                accession = _pick(entity, "accession")
+                sample_code = _pick(entity, "sample_code", "sampleCode")
+                strain = _pick(entity, "strain")
+                source = _pick(entity, "source", default="biobank_matching")
+                meta_str = json.dumps({"logical_only": True, "source": "auto_create"}, ensure_ascii=False)
+
+                conn.execute(
+                    """
+                    INSERT INTO records (
+                        id, name, accession, species, strain, sample_type,
+                        sequence_type, source, host, collection_date,
+                        freezer_id, shelf_id, cabinet_id, drawer_id, box_id, position,
+                        metadata, added_at, sample_code
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?)
+                    """,
+                    (
+                        rec_id,
+                        name,
+                        accession,
+                        species,
+                        strain,
+                        sample_type,
+                        _pick(entity, "sequence_type", "sequenceType"),
+                        source,
+                        _pick(entity, "host"),
+                        _pick(entity, "collection_date", "collectionDate"),
+                        meta_str,
+                        now,
+                        sample_code,
+                    ),
+                )
+                valid_ids.add(rec_id)
+                created_records.append(
+                    {
+                        "id": rec_id,
+                        "name": name,
+                        "species": species,
+                        "sample_type": sample_type,
+                        "accession": accession,
+                        "sample_code": sample_code,
+                        "freezer_id": None,
+                        "box_id": None,
+                    }
+                )
+
+                panel_scope = _pick(entity, "panel_id", "panelId")
+                updated_assays_count += self._backfill_assays_for_created_record(
+                    conn,
+                    rec_id=rec_id,
+                    name=name,
+                    sample_type=sample_type,
+                    species=species,
+                    explicit_ext_id=_pick(entity, "phage_sample_id", "phageSampleId"),
+                    panel_scope=panel_scope,
+                    valid_ids=valid_ids,
+                    now=now,
+                )
+
+            conn.commit()
+
+        return {
+            "created_count": len(created_records),
+            "updated_assays_count": updated_assays_count,
+            "records": created_records,
+        }
+
+    @staticmethod
+    def _backfill_assays_for_created_record(
+        conn: sqlite3.Connection,
+        *,
+        rec_id: str,
+        name: str,
+        sample_type: str,
+        species: Optional[str],
+        explicit_ext_id: Optional[str],
+        panel_scope: Optional[str],
+        valid_ids: set[str],
+        now: str,
+    ) -> int:
+        updated = 0
+        rows = conn.execute("SELECT id, panel_id, phage_sample_id, phage_name, host_strain_id, host_name FROM phage_host_assays").fetchall()
+        norm_name = name.strip().lower()
+        for row in rows:
+            if panel_scope and row["panel_id"] != panel_scope:
+                continue
+            if sample_type == "phage":
+                pid = str(row["phage_sample_id"] or "").strip()
+                p_name = str(row["phage_name"] or "").strip().lower()
+                is_unlinked = (not pid) or pid.startswith("ext:") or (pid not in valid_ids)
+                matches_target = (
+                    p_name == norm_name
+                    or pid == f"ext:{name}"
+                    or (explicit_ext_id and pid == str(explicit_ext_id))
+                    or pid.lower() == norm_name
+                )
+                if is_unlinked and matches_target:
+                    conn.execute(
+                        """
+                        UPDATE phage_host_assays
+                        SET phage_sample_id = ?, phage_name = COALESCE(NULLIF(phage_name, ''), ?), updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (rec_id, name, now, row["id"]),
+                    )
+                    updated += 1
+            else:
+                hid = str(row["host_strain_id"] or "").strip()
+                h_name = str(row["host_name"] or "").strip().lower()
+                is_unlinked_h = (not hid) or hid.startswith("ext:") or (hid not in valid_ids)
+                if is_unlinked_h and h_name == norm_name:
+                    conn.execute(
+                        """
+                        UPDATE phage_host_assays
+                        SET host_strain_id = ?, host_species = COALESCE(NULLIF(host_species, ''), ?), updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (rec_id, species, now, row["id"]),
+                    )
+                    updated += 1
+        return updated

@@ -1,0 +1,323 @@
+# -*- coding: utf-8 -*-
+"""
+本地文件同步连接器 (LocalFileSyncConnector, plugin_id="local_file_sync")。
+
+支持读取本地单个 `.xlsx` / `.csv` / `.tsv` / `.json` 文件或目录自动发现上述表格文件。
+`openpyxl` 在函数内部按需延迟导入，确保无可选依赖的 CI 环境可安全导入。
+"""
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .base import (
+    BaseDocConnector,
+    ConfigFieldSchema,
+    ConnectionTestResult,
+    ConnectorManifest,
+    SheetMeta,
+    TabularDataset,
+)
+
+_SUPPORTED_EXTS = (".xlsx", ".csv", ".tsv", ".json")
+_ALLOWED_ENCODINGS = ("utf-8-sig", "utf-8")
+
+
+def _resolve_encoding(config: Dict[str, Any]) -> str:
+    raw = str(config.get("encoding") or "utf-8-sig").strip().lower()
+    if raw in _ALLOWED_ENCODINGS:
+        return raw
+    return "utf-8-sig"
+
+
+def _resolve_target_path(config: Dict[str, Any]) -> Path:
+    raw_path = str(config.get("path") or "").strip()
+    if not raw_path:
+        raise ValueError("本地文件连接器缺少配置字段: path")
+    return Path(raw_path).expanduser().resolve()
+
+
+def _discover_files(base_dir: Path) -> List[Path]:
+    files = [
+        p
+        for p in sorted(base_dir.iterdir(), key=lambda item: item.name.lower())
+        if p.is_file() and p.suffix.lower() in _SUPPORTED_EXTS
+    ]
+    return files
+
+
+def _load_openpyxl() -> Any:
+    try:
+        import openpyxl  # type: ignore[import-untyped]
+    except ImportError as exc:
+        raise RuntimeError("需要安装 openpyxl 才能解析 .xlsx 文件") from exc
+    return openpyxl
+
+
+def _read_delimited_file(file_path: Path, encoding: str, delimiter: str) -> Tuple[List[str], List[List[Any]]]:
+    with open(file_path, "r", encoding=encoding, newline="") as fh:
+        reader = csv.reader(fh, delimiter=delimiter)
+        rows_raw = [list(row) for row in reader if any(str(cell).strip() for cell in row)]
+    if not rows_raw:
+        return [], []
+    headers = [str(cell).strip() for cell in rows_raw[0]]
+    width = len(headers)
+    normalized_rows: List[List[Any]] = []
+    for row in rows_raw[1:]:
+        padded = row[:width] + [""] * max(0, width - len(row))
+        normalized_rows.append(padded)
+    return headers, normalized_rows
+
+
+def _read_json_file(file_path: Path, encoding: str) -> Tuple[List[str], List[List[Any]], Any]:
+    with open(file_path, "r", encoding=encoding) as fh:
+        payload = json.load(fh)
+
+    if isinstance(payload, dict) and isinstance(payload.get("headers"), list) and isinstance(payload.get("rows"), list):
+        headers = [str(h) for h in payload["headers"]]
+        rows = [list(r) if isinstance(r, list) else [r] for r in payload["rows"]]
+        return headers, rows, payload
+
+    if isinstance(payload, list):
+        dict_items = [item for item in payload if isinstance(item, dict)]
+        if not dict_items:
+            return [], [], payload
+        headers: List[str] = []
+        seen: set[str] = set()
+        for item in dict_items:
+            for key in item.keys():
+                key_str = str(key)
+                if key_str not in seen:
+                    seen.add(key_str)
+                    headers.append(key_str)
+        rows = [[item.get(h, "") for h in headers] for item in dict_items]
+        return headers, rows, payload
+
+    raise ValueError("JSON 文件结构必须为对象数组或 {headers, rows} 格式")
+
+
+def _read_xlsx_file(
+    file_path: Path,
+    sheet_name: Optional[str] = None,
+) -> Tuple[List[str], List[List[Any]], str]:
+    openpyxl = _load_openpyxl()
+    wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+    try:
+        if sheet_name and sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+        elif wb.active is not None:
+            ws = wb.active
+        elif wb.sheetnames:
+            ws = wb[wb.sheetnames[0]]
+        else:
+            return [], [], ""
+
+        rows_raw: List[List[Any]] = []
+        for row_tuple in ws.iter_rows(values_only=True):
+            row_vals = [("" if val is None else val) for val in row_tuple]
+            if any(str(val).strip() for val in row_vals):
+                rows_raw.append(row_vals)
+        if not rows_raw:
+            return [], [], str(ws.title)
+        headers = [str(h).strip() for h in rows_raw[0]]
+        width = len(headers)
+        data_rows = [r[:width] + [""] * max(0, width - len(r)) for r in rows_raw[1:]]
+        return headers, data_rows, str(ws.title)
+    finally:
+        wb.close()
+
+
+class LocalFileSyncConnector(BaseDocConnector):
+    """本地表格文件与文件夹同步连接器。"""
+
+    @property
+    def manifest(self) -> ConnectorManifest:
+        return ConnectorManifest(
+            plugin_id="local_file_sync",
+            name="本地文件同步",
+            version="1.0.0",
+            description="读取本地 .xlsx / .csv / .tsv / .json 文件或自动发现目录中的试验表格",
+            category="local",
+            auth_type="local",
+            capabilities=["test_connection", "list_sheets", "fetch_sheet"],
+            optional_dependencies=["openpyxl"],
+            source_kind="builtin",
+            config_schema=[
+                ConfigFieldSchema(
+                    key="path",
+                    label="文件或目录路径",
+                    field_type="path",
+                    required=True,
+                    placeholder="data/host_range.xlsx",
+                    help_text="支持单个表格文件，或包含多个表格文件的本地目录",
+                ),
+                ConfigFieldSchema(
+                    key="sheet_name",
+                    label="默认工作表或文件名",
+                    field_type="text",
+                    required=False,
+                    placeholder="Sheet1 或 assays.csv",
+                ),
+                ConfigFieldSchema(
+                    key="encoding",
+                    label="文本编码",
+                    field_type="select",
+                    required=False,
+                    default="utf-8-sig",
+                    options=[
+                        {"label": "UTF-8 (含 BOM 兼容)", "value": "utf-8-sig"},
+                        {"label": "UTF-8 (标准)", "value": "utf-8"},
+                    ],
+                ),
+            ],
+        )
+
+    def test_connection(self, config: Dict[str, Any], secrets: Dict[str, str]) -> ConnectionTestResult:
+        del secrets
+        try:
+            target = _resolve_target_path(config)
+        except ValueError as exc:
+            return ConnectionTestResult(ok=False, message=str(exc))
+
+        if not target.exists():
+            return ConnectionTestResult(ok=False, message=f"路径不存在: {target}")
+
+        if target.is_dir():
+            files = _discover_files(target)
+            if not files:
+                return ConnectionTestResult(ok=False, message=f"目录中未发现支持的表格文件: {target}")
+            return ConnectionTestResult(
+                ok=True,
+                message=f"目录就绪，共发现 {len(files)} 个表格文件",
+                details={"file_count": len(files), "files": [f.name for f in files[:20]]},
+            )
+
+        ext = target.suffix.lower()
+        if ext not in _SUPPORTED_EXTS:
+            return ConnectionTestResult(ok=False, message=f"不支持的文件类型: {ext}")
+        if ext == ".xlsx":
+            try:
+                _load_openpyxl()
+            except RuntimeError as exc:
+                return ConnectionTestResult(ok=False, message=str(exc))
+        return ConnectionTestResult(
+            ok=True,
+            message=f"本地文件就绪: {target.name}",
+            details={"path": str(target), "size_bytes": target.stat().st_size},
+        )
+
+    def list_sheets(self, config: Dict[str, Any], secrets: Dict[str, str]) -> List[SheetMeta]:
+        del secrets
+        target = _resolve_target_path(config)
+        if not target.exists():
+            raise FileNotFoundError(f"本地路径不存在: {target}")
+
+        encoding = _resolve_encoding(config)
+        if target.is_dir():
+            metas: List[SheetMeta] = []
+            for file_path in _discover_files(target):
+                metas.append(
+                    SheetMeta(
+                        sheet_id=file_path.name,
+                        title=file_path.name,
+                        row_count=0,
+                        col_count=0,
+                    )
+                )
+            return metas
+
+        ext = target.suffix.lower()
+        if ext == ".xlsx":
+            openpyxl = _load_openpyxl()
+            wb = openpyxl.load_workbook(target, read_only=True, data_only=True)
+            try:
+                return [
+                    SheetMeta(
+                        sheet_id=str(name),
+                        title=str(name),
+                        row_count=int(wb[name].max_row or 0),
+                        col_count=int(wb[name].max_column or 0),
+                    )
+                    for name in wb.sheetnames
+                ]
+            finally:
+                wb.close()
+
+        headers, rows, _ = self._load_non_xlsx_file(target, encoding)
+        return [
+            SheetMeta(
+                sheet_id=target.name,
+                title=target.stem,
+                row_count=len(rows),
+                col_count=len(headers),
+            )
+        ]
+
+    def _load_non_xlsx_file(self, file_path: Path, encoding: str) -> Tuple[List[str], List[List[Any]], Any]:
+        ext = file_path.suffix.lower()
+        if ext == ".csv":
+            headers, rows = _read_delimited_file(file_path, encoding, ",")
+            return headers, rows, None
+        if ext == ".tsv":
+            headers, rows = _read_delimited_file(file_path, encoding, "\t")
+            return headers, rows, None
+        if ext == ".json":
+            return _read_json_file(file_path, encoding)
+        raise ValueError(f"不支持的文件格式: {ext}")
+
+    def fetch_sheet(
+        self,
+        config: Dict[str, Any],
+        secrets: Dict[str, str],
+        sheet_id: Optional[str] = None,
+        **kwargs: Any,
+    ) -> TabularDataset:
+        del secrets, kwargs
+        target = _resolve_target_path(config)
+        if not target.exists():
+            raise FileNotFoundError(f"本地路径不存在: {target}")
+
+        encoding = _resolve_encoding(config)
+        requested_sheet = (sheet_id or str(config.get("sheet_name") or "").strip()) or None
+
+        if target.is_dir():
+            files = _discover_files(target)
+            if not files:
+                return TabularDataset(headers=[], rows=[], source_label=str(target))
+            chosen = files[0]
+            if requested_sheet:
+                candidate = (target / requested_sheet).resolve()
+                candidate.relative_to(target)
+                if not candidate.is_file():
+                    raise FileNotFoundError(f"目录中不存在指定文件: {requested_sheet}")
+                chosen = candidate
+            return self._read_single_file(chosen, encoding, sheet_name=None)
+
+        return self._read_single_file(target, encoding, sheet_name=requested_sheet)
+
+    def _read_single_file(
+        self,
+        file_path: Path,
+        encoding: str,
+        sheet_name: Optional[str],
+    ) -> TabularDataset:
+        ext = file_path.suffix.lower()
+        if ext == ".xlsx":
+            headers, rows, resolved_title = _read_xlsx_file(file_path, sheet_name=sheet_name)
+            return TabularDataset(
+                headers=headers,
+                rows=rows,
+                source_label=f"{file_path.name}:{resolved_title}" if resolved_title else file_path.name,
+                source_url=None,
+            )
+
+        headers, rows, raw_payload = self._load_non_xlsx_file(file_path, encoding)
+        return TabularDataset(
+            headers=headers,
+            rows=rows,
+            source_label=file_path.name,
+            source_url=None,
+            raw_payload=raw_payload,
+        )

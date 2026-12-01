@@ -1,0 +1,645 @@
+# -*- coding: utf-8 -*-
+"""
+Biobank 在线文档连接器插件体系、密钥隔离、ETL 同步引擎与路由离线测试。
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import sqlite3
+import zipfile
+from pathlib import Path
+from typing import Any, Dict
+from unittest.mock import MagicMock, patch
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+pytestmark = pytest.mark.offline
+
+
+class _FakeHTTPResponse:
+    """模拟 urllib HTTP 响应上下文管理器。"""
+
+    def __init__(self, payload: Any, status: int = 200, headers: Dict[str, str] | None = None) -> None:
+        if isinstance(payload, (bytes, bytearray)):
+            self._data = bytes(payload)
+        elif isinstance(payload, str):
+            self._data = payload.encode("utf-8")
+        else:
+            self._data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.status = status
+        self.headers = headers or {}
+        self._offset = 0
+
+    def read(self, size: int = -1) -> bytes:
+        if size < 0:
+            chunk = self._data[self._offset :]
+            self._offset = len(self._data)
+            return chunk
+        chunk = self._data[self._offset : self._offset + size]
+        self._offset += len(chunk)
+        return chunk
+
+    def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        return False
+
+
+def _build_plugin_zip_bytes(
+    plugin_id: str = "demo_custom_doc",
+    *,
+    include_bad_member: bool = False,
+) -> bytes:
+    """在内存中构造外部插件 ZIP 包字节流。"""
+    buf = io.BytesIO()
+    manifest = {
+        "plugin_id": plugin_id,
+        "name": "Demo Custom Connector",
+        "version": "1.0.0",
+        "description": "Offline test custom connector",
+        "category": "document",
+        "auth_type": "none",
+        "entrypoint": "connector.py:DemoCustomConnector",
+        "optional_dependencies": ["openpyxl"],
+        "config_schema": [
+            {
+                "key": "prefix",
+                "label": "Prefix",
+                "field_type": "text",
+                "required": False,
+                "default": "DEMO",
+            }
+        ],
+    }
+    connector_code = (
+        "from typing import Any, Dict, List, Optional\n"
+        "from src.backend.services.biobank.connectors.base import (\n"
+        "    BaseDocConnector, ConnectionTestResult, ConnectorManifest, SheetMeta, TabularDataset\n"
+        ")\n\n"
+        "class DemoCustomConnector(BaseDocConnector):\n"
+        "    @property\n"
+        "    def manifest(self) -> ConnectorManifest:\n"
+        "        return ConnectorManifest(\n"
+        f"            plugin_id={plugin_id!r},\n"
+        "            name='Demo Custom Connector',\n"
+        "            version='1.0.0',\n"
+        "            source_kind='local_zip',\n"
+        "        )\n"
+        "    def test_connection(self, config: Dict[str, Any], secrets: Dict[str, str]) -> ConnectionTestResult:\n"
+        "        return ConnectionTestResult(ok=True, message='custom ok')\n"
+        "    def list_sheets(self, config: Dict[str, Any], secrets: Dict[str, str]) -> List[SheetMeta]:\n"
+        "        return [SheetMeta(sheet_id='s1', title='Sheet 1', row_count=1, col_count=2)]\n"
+        "    def fetch_sheet(self, config: Dict[str, Any], secrets: Dict[str, str], sheet_id: Optional[str] = None, **kwargs: Any) -> TabularDataset:\n"
+        "        prefix = config.get('prefix', 'DEMO')\n"
+        "        return TabularDataset(headers=['Phage', 'HostA'], rows=[[f'{prefix}_P1', 'CL']], source_label='custom')\n"
+    )
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
+        zf.writestr("connector.py", connector_code)
+        if include_bad_member:
+            zf.writestr("../escape.txt", "bad")
+    return buf.getvalue()
+
+
+def test_biobank_secret_store_lifecycle_and_masking(tmp_path: Path) -> None:
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+
+    secret_file = tmp_path / "storage" / ".biobank_secrets.json"
+    store = BiobankSecretStore(store_path=secret_file)
+
+    store.set_secrets("conn_1", {"app_secret": "sec_1234567890xy", "short": "abcd"})
+    assert secret_file.is_file()
+
+    plain = store.get_secrets("conn_1")
+    assert plain["app_secret"] == "sec_1234567890xy"
+    assert plain["short"] == "abcd"
+
+    masked = store.get_masked_secrets("conn_1")
+    assert masked["app_secret"].startswith("se")
+    assert masked["app_secret"].endswith("xy")
+    assert "1234567890" not in masked["app_secret"]
+    assert masked["short"] == "****"
+
+    # 合并更新与空值清除
+    store.set_secrets("conn_1", {"access_token": "tok_abcdef99", "short": ""}, merge=True)
+    updated = store.get_secrets("conn_1")
+    assert updated["app_secret"] == "sec_1234567890xy"
+    assert updated["access_token"] == "tok_abcdef99"
+    assert "short" not in updated
+
+    assert store.delete_secrets("conn_1") is True
+    assert store.get_secrets("conn_1") == {}
+    assert store.delete_secrets("conn_1") is False
+
+
+def test_local_file_sync_connector_csv_tsv_json_dir_and_xlsx(tmp_path: Path) -> None:
+    from src.backend.services.biobank.connectors.local_file_sync import LocalFileSyncConnector
+
+    conn = LocalFileSyncConnector()
+    assert conn.manifest.plugin_id == "local_file_sync"
+
+    csv_file = tmp_path / "strains.csv"
+    csv_file.write_text("sample_code,name,species\nEC-01,Strain A,E. coli\n", encoding="utf-8-sig")
+
+    tsv_file = tmp_path / "assays.tsv"
+    tsv_file.write_text("Phage\tHost1\tHost2\np1\tCL\t-\n", encoding="utf-8")
+
+    json_file = tmp_path / "records.json"
+    json_file.write_text(
+        json.dumps([{"name": "PhageX", "species": "Phage", "sample_code": "PH-01"}], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    # 目录模式发现多文件
+    res = conn.test_connection({"path": str(tmp_path)}, {})
+    assert res.ok is True
+    sheets = conn.list_sheets({"path": str(tmp_path)}, {})
+    sheet_ids = {s.sheet_id for s in sheets}
+    assert {"strains.csv", "assays.tsv", "records.json"} <= sheet_ids
+
+    ds_csv = conn.fetch_sheet({"path": str(tmp_path)}, {}, sheet_id="strains.csv")
+    assert ds_csv.headers == ["sample_code", "name", "species"]
+    assert ds_csv.rows == [["EC-01", "Strain A", "E. coli"]]
+
+    ds_tsv = conn.fetch_sheet({"path": str(tsv_file)}, {})
+    assert ds_tsv.headers == ["Phage", "Host1", "Host2"]
+    assert ds_tsv.rows == [["p1", "CL", "-"]]
+
+    ds_json = conn.fetch_sheet({"path": str(json_file)}, {})
+    assert ds_json.headers == ["name", "species", "sample_code"]
+    assert ds_json.rows == [["PhageX", "Phage", "PH-01"]]
+
+    # XLSX 测试（兼容 CI 无 openpyxl 环境）
+    xlsx_file = tmp_path / "demo.xlsx"
+    try:
+        import openpyxl  # type: ignore[import-untyped]
+    except ImportError:
+        xlsx_file.write_bytes(b"placeholder")
+        with pytest.raises(RuntimeError, match="openpyxl"):
+            conn.fetch_sheet({"path": str(xlsx_file)}, {})
+    else:
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        assert ws is not None
+        ws.title = "HostRange"
+        ws.append(["Phage", "HostA"])
+        ws.append(["P1", "+++"])
+        wb.save(xlsx_file)
+        wb.close()
+
+        xlsx_sheets = conn.list_sheets({"path": str(xlsx_file)}, {})
+        assert any(s.sheet_id == "HostRange" for s in xlsx_sheets)
+        ds_xlsx = conn.fetch_sheet({"path": str(xlsx_file)}, {}, sheet_id="HostRange")
+        assert ds_xlsx.headers == ["Phage", "HostA"]
+        assert ds_xlsx.rows == [["P1", "+++"]]
+
+
+def test_clipboard_tabular_connector_formats_and_empty_state() -> None:
+    from src.backend.services.biobank.connectors.clipboard_tabular import ClipboardTabularConnector
+
+    conn = ClipboardTabularConnector()
+    assert conn.manifest.plugin_id == "clipboard_tabular"
+
+    empty_ds = conn.fetch_sheet({}, {})
+    assert empty_ds.headers == []
+    assert empty_ds.rows == []
+
+    tsv_text = "Phage\tEC1\tEC2\nP1\tCL\t+\nP2\t-\t+++\n"
+    ds_tsv = conn.fetch_sheet({"delimiter": "auto"}, {}, raw_text=tsv_text)
+    assert ds_tsv.headers == ["Phage", "EC1", "EC2"]
+    assert len(ds_tsv.rows) == 2
+
+    md_text = "| Phage | EC1 | EC2 |\n| :--- | :---: | ---: |\n| P1 | CL | - |\n"
+    ds_md = conn.fetch_sheet({"delimiter": "auto", "source_doc_url": "https://docs.qq.com/sheet/abc"}, {}, raw_text=md_text)
+    assert ds_md.headers == ["Phage", "EC1", "EC2"]
+    assert ds_md.rows == [["P1", "CL", "-"]]
+    assert ds_md.source_url == "https://docs.qq.com/sheet/abc"
+
+
+def test_tencent_docs_connector_oauth_sheets_and_error_guards() -> None:
+    from src.backend.services.biobank.connectors.tencent_docs import TencentDocsConnector
+
+    conn = TencentDocsConnector()
+    assert conn.manifest.plugin_id == "tencent_docs_openapi"
+
+    auth_url = conn.build_auth_url(
+        {"client_id": "cid_123", "redirect_uri": "http://127.0.0.1:8765/callback"},
+        state="st_1",
+    )
+    assert "client_id=cid_123" in auth_url
+    assert "state=st_1" in auth_url
+
+    # 拒绝 file:// 协议
+    with pytest.raises(ValueError, match="不允许的 URL 协议"):
+        conn.build_auth_url({"client_id": "cid", "oauth_authorize_url": "file:///etc/passwd"})
+
+    cfg = {
+        "client_id": "cid_123",
+        "redirect_uri": "http://127.0.0.1:8765/callback",
+        "file_id": "file_xyz",
+        "doc_type": "sheet",
+        "api_base_url": "https://docs.qq.com/openapi",
+        "oauth_token_url": "https://docs.qq.com/oauth/v2/token",
+    }
+
+    with patch("src.backend.services.biobank.connectors.tencent_docs.safe_urlopen") as mock_open:
+        mock_open.side_effect = [
+            _FakeHTTPResponse({"access_token": "tok_new", "refresh_token": "ref_new", "open_id": "oid_1"}),
+            _FakeHTTPResponse({"data": {"sheets": [{"sheet_id": "s1", "title": "Main", "row_count": 3, "col_count": 2}]}}),
+            _FakeHTTPResponse({"data": {"values": [["Phage", "Host1"], ["P1", "CL"]]}}),
+        ]
+        tokens = conn.exchange_oauth_code(cfg, {"client_secret": "sec_1"}, "code_abc")
+        assert tokens["access_token"] == "tok_new"
+
+        sheets = conn.list_sheets(cfg, tokens)
+        assert len(sheets) == 1
+        assert sheets[0].sheet_id == "s1"
+
+        ds = conn.fetch_sheet(cfg, tokens, sheet_id="s1")
+        assert ds.headers == ["Phage", "Host1"]
+        assert ds.rows == [["P1", "CL"]]
+
+    # 401 结构化错误提示
+    import urllib.error
+
+    err_401 = urllib.error.HTTPError("https://docs.qq.com/openapi", 401, "Unauthorized", {}, None)  # type: ignore[arg-type]
+    with patch("src.backend.services.biobank.connectors.tencent_docs.safe_urlopen", side_effect=err_401):
+        with pytest.raises(PermissionError, match="401"):
+            conn.list_sheets(cfg, {"access_token": "expired"})
+
+
+def test_feishu_bitable_connector_pagination_and_flatten() -> None:
+    from src.backend.services.biobank.connectors.feishu_bitable import FeishuBitableConnector
+
+    conn = FeishuBitableConnector()
+    assert conn.manifest.plugin_id == "feishu_bitable"
+
+    cfg = {
+        "app_id": "cli_abc",
+        "app_token": "bascnXYZ",
+        "doc_mode": "bitable",
+        "api_base_url": "https://open.feishu.cn/open-apis",
+    }
+    secrets = {"app_secret": "sec_feishu"}
+
+    with patch("src.backend.services.biobank.connectors.feishu_bitable.safe_urlopen") as mock_open:
+        mock_open.side_effect = [
+            # test_connection -> list_sheets -> token + tables
+            _FakeHTTPResponse({"code": 0, "tenant_access_token": "t_tok_1"}),
+            _FakeHTTPResponse({"code": 0, "data": {"items": [{"table_id": "tbl1", "name": "HostRange"}]}}),
+            # fetch_sheet -> token + page1 + page2
+            _FakeHTTPResponse({"code": 0, "tenant_access_token": "t_tok_2"}),
+            _FakeHTTPResponse(
+                {
+                    "code": 0,
+                    "data": {
+                        "has_more": True,
+                        "page_token": "p2",
+                        "items": [
+                            {
+                                "record_id": "rec1",
+                                "fields": {
+                                    "Phage": [{"text": "PhageA"}],
+                                    "Host": "E. coli 1",
+                                    "Tags": ["lytic", "T4-like"],
+                                },
+                            }
+                        ],
+                    },
+                }
+            ),
+            _FakeHTTPResponse(
+                {
+                    "code": 0,
+                    "data": {
+                        "has_more": False,
+                        "items": [
+                            {
+                                "record_id": "rec2",
+                                "fields": {
+                                    "Phage": "PhageB",
+                                    "Host": {"name": "E. coli 2"},
+                                    "Tags": [],
+                                },
+                            }
+                        ],
+                    },
+                }
+            ),
+        ]
+
+        test_res = conn.test_connection(cfg, secrets)
+        assert test_res.ok is True
+
+        ds = conn.fetch_sheet(cfg, secrets, sheet_id="tbl1")
+        assert ds.headers == ["Phage", "Host", "Tags"]
+        assert ds.rows == [
+            ["PhageA", "E. coli 1", "lytic, T4-like"],
+            ["PhageB", "E. coli 2", ""],
+        ]
+
+
+def test_plugin_manager_zip_remote_sha256_toggle_uninstall_and_deps(tmp_path: Path) -> None:
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+
+    db_path = tmp_path / "strain.db"
+    plugins_dir = tmp_path / "plugins"
+    mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=plugins_dir)
+
+    plugins = mgr.list_plugins()
+    builtin_ids = {p["plugin_id"] for p in plugins}
+    assert {"local_file_sync", "clipboard_tabular", "tencent_docs_openapi", "feishu_bitable"} <= builtin_ids
+
+    # 启停持久化
+    mgr.toggle_plugin("clipboard_tabular", False)
+    with pytest.raises(PermissionError):
+        mgr.get_connector_instance("clipboard_tabular")
+    mgr.toggle_plugin("clipboard_tabular", True)
+    assert mgr.get_connector_instance("clipboard_tabular").manifest.plugin_id == "clipboard_tabular"
+
+    # 拦截 Zip-Slip
+    bad_zip = _build_plugin_zip_bytes("bad_zip_plugin", include_bad_member=True)
+    with pytest.raises(ValueError, match="路径穿越"):
+        mgr.install_local_zip(bad_zip)
+
+    # 正常本地安装，默认 disabled
+    good_zip = _build_plugin_zip_bytes("demo_custom_doc")
+    installed = mgr.install_local_zip(good_zip)
+    assert installed["plugin_id"] == "demo_custom_doc"
+    assert installed["enabled"] is False
+    assert (plugins_dir / "demo_custom_doc" / "manifest.json").is_file()
+
+    mgr.toggle_plugin("demo_custom_doc", True)
+    custom_inst = mgr.get_connector_instance("demo_custom_doc")
+    assert custom_inst.fetch_sheet({"prefix": "LAB"}, {}).rows == [["LAB_P1", "CL"]]
+
+    # 内置不可卸载，外部可卸载
+    with pytest.raises(ValueError, match="内置"):
+        mgr.uninstall_plugin("local_file_sync")
+    assert mgr.uninstall_plugin("demo_custom_doc") is True
+    assert not (plugins_dir / "demo_custom_doc").exists()
+
+    # 远程插件 SHA-256 校验（只允许 https://）
+    with pytest.raises(ValueError, match="不允许的 URL 协议"):
+        mgr.fetch_remote_catalog("http://insecure.example.com/catalog.json")
+
+    remote_zip = _build_plugin_zip_bytes("remote_demo_doc")
+    valid_sha = hashlib.sha256(remote_zip).hexdigest()
+    bad_sha = "0" * 64
+
+    catalog_bad = {
+        "plugins": [
+            {
+                "plugin_id": "remote_demo_doc",
+                "name": "Remote Demo",
+                "version": "1.0.0",
+                "download_url": "https://plugins.example.org/remote_demo_doc.zip",
+                "sha256": bad_sha,
+            }
+        ]
+    }
+    with patch("src.backend.services.biobank.connectors.plugin_manager.safe_urlopen") as mock_open:
+        mock_open.side_effect = [
+            _FakeHTTPResponse(catalog_bad),
+            _FakeHTTPResponse(remote_zip),
+        ]
+        with pytest.raises(ValueError, match="SHA-256"):
+            mgr.install_remote_plugin("https://plugins.example.org/catalog.json", "remote_demo_doc")
+    assert not (plugins_dir / "remote_demo_doc").exists()
+
+    catalog_ok = {
+        "plugins": [
+            {
+                "plugin_id": "remote_demo_doc",
+                "name": "Remote Demo",
+                "version": "1.0.0",
+                "download_url": "https://plugins.example.org/remote_demo_doc.zip",
+                "sha256": valid_sha,
+            }
+        ]
+    }
+    with patch("src.backend.services.biobank.connectors.plugin_manager.safe_urlopen") as mock_open:
+        mock_open.side_effect = [
+            _FakeHTTPResponse(catalog_ok),
+            _FakeHTTPResponse(remote_zip),
+        ]
+        res_remote = mgr.install_remote_plugin("https://plugins.example.org/catalog.json", "remote_demo_doc")
+    assert res_remote["source_kind"] == "remote_url"
+    assert (plugins_dir / "remote_demo_doc" / "manifest.json").is_file()
+
+    # 依赖安装白名单与安全参数校验
+    with patch("src.backend.services.biobank.connectors.plugin_manager.shutil.which", return_value="uv"), patch(
+        "src.backend.services.biobank.connectors.plugin_manager.subprocess.run"
+    ) as mock_run:
+        mock_run.return_value = MagicMock(returncode=0, stdout="installed", stderr="")
+        dep_res = mgr.install_plugin_dependencies("remote_demo_doc")
+        assert dep_res["ok"] is True
+        args, kwargs = mock_run.call_args
+        assert args[0][:3] == ["uv", "pip", "install"]
+        assert "openpyxl" in args[0]
+        assert kwargs.get("shell") is not True
+        assert kwargs.get("timeout") == 120
+        assert kwargs.get("encoding") == "utf-8"
+
+
+def test_sync_pipeline_strains_and_wide_matrix_and_conflict_strategies(tmp_path: Path) -> None:
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+
+    db_path = tmp_path / "strain.db"
+    secret_store = BiobankSecretStore(tmp_path / ".biobank_secrets.json")
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=secret_store,
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+
+    # 1. 创建含敏感密钥的连接器，确认密钥剥离至 secret_store
+    created = pipeline.create_connector(
+        {
+            "plugin_id": "feishu_bitable",
+            "name": "Lab Feishu",
+            "target_type": "matching_assays",
+            "config": {
+                "app_id": "cli_123",
+                "app_secret": "very_secret_feishu_key",
+                "app_token": "bascn111",
+            },
+        }
+    )
+    cid = created["id"]
+    assert "app_secret" not in created["config"]
+    assert "very_secret_feishu_key" not in json.dumps(created)
+    assert created["masked_secrets"]["app_secret"].endswith("ey")
+    assert secret_store.get_secrets(cid)["app_secret"] == "very_secret_feishu_key"
+
+    # 2. 菌株记录同步 + 3种冲突策略
+    csv_strains = tmp_path / "strains.csv"
+    csv_strains.write_text(
+        "sample_code,name,species,strain,sample_type\n"
+        "EC-001,EcStrain1,Escherichia coli,K12,BACTERIA\n"
+        "PH-001,PhageAlpha,Phage,T4-like,PHAGE\n",
+        encoding="utf-8",
+    )
+    strain_conn = pipeline.create_connector(
+        {
+            "plugin_id": "local_file_sync",
+            "name": "Local Strains",
+            "target_type": "strain_records",
+            "config": {"path": str(csv_strains)},
+        }
+    )
+    prev_strain = pipeline.preview_sync(strain_conn["id"])
+    assert prev_strain["counts"]["new"] == 2
+    commit1 = pipeline.commit_sync(strain_conn["id"])
+    assert commit1["inserted_count"] == 2
+    assert (tmp_path / "snapshots").exists()
+
+    # 更新源 CSV 并测试 keep_local vs overwrite_remote
+    csv_strains.write_text(
+        "sample_code,name,species,strain,sample_type\n"
+        "EC-001,EcStrain1,Escherichia coli,MG1655,BACTERIA\n"
+        "EC-002,EcStrain2,Escherichia coli,BL21,BACTERIA\n",
+        encoding="utf-8",
+    )
+    commit_keep = pipeline.commit_sync(strain_conn["id"], conflict_strategy="keep_local")
+    assert commit_keep["inserted_count"] == 1
+    assert commit_keep["conflict_count"] == 1
+
+    conn_sql = sqlite3.connect(db_path)
+    conn_sql.row_factory = sqlite3.Row
+    row_ec1 = conn_sql.execute("SELECT strain FROM records WHERE sample_code='EC-001'").fetchone()
+    assert row_ec1["strain"] == "K12"
+
+    commit_over = pipeline.commit_sync(strain_conn["id"], conflict_strategy="overwrite_remote")
+    assert commit_over["updated_count"] == 2
+    row_ec1_after = conn_sql.execute("SELECT strain FROM records WHERE sample_code='EC-001'").fetchone()
+    assert row_ec1_after["strain"] == "MG1655"
+    conn_sql.close()
+
+    # 3. 宽表矩阵 (wide_matrix) 自动展平到 phage_host_assays
+    clip_conn = pipeline.create_connector(
+        {
+            "plugin_id": "clipboard_tabular",
+            "name": "Spot Matrix",
+            "target_type": "matching_assays",
+            "config": {"delimiter": "auto"},
+        }
+    )
+    matrix_tsv = "Phage\tEcStrain1\tEcStrain2\nPhageAlpha\tCL\t+++\nPhageBeta\t-\t±\n"
+    prev_matrix = pipeline.preview_sync(
+        clip_conn["id"],
+        layout_mode="wide_matrix",
+        panel_id="panel_demo",
+        raw_text=matrix_tsv,
+    )
+    assert prev_matrix["total_rows"] == 4
+    assert prev_matrix["counts"]["new"] == 4
+
+    commit_matrix = pipeline.commit_sync(
+        clip_conn["id"],
+        layout_mode="wide_matrix",
+        panel_id="panel_demo",
+        raw_text=matrix_tsv,
+    )
+    assert commit_matrix["inserted_count"] == 4
+
+    # append_only 再次提交同一矩阵应追加 4 条
+    commit_append = pipeline.commit_sync(
+        clip_conn["id"],
+        layout_mode="wide_matrix",
+        panel_id="panel_demo",
+        conflict_strategy="append_only",
+        raw_text=matrix_tsv,
+    )
+    assert commit_append["inserted_count"] == 4
+
+    runs = pipeline.list_sync_runs(clip_conn["id"])
+    assert len(runs) == 2
+    snap = pipeline.get_sync_run_snapshot(runs[0]["id"])
+    assert snap is not None
+    assert len(snap["normalized_rows"]) == 4
+
+
+def test_biobank_connectors_fastapi_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.backend.routes import biobank_connectors as bc_route
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+
+    db_path = tmp_path / "strain.db"
+    secret_store = BiobankSecretStore(tmp_path / ".biobank_secrets.json")
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=secret_store,
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+
+    monkeypatch.setattr(bc_route, "_get_plugin_manager", lambda: plugin_mgr)
+    monkeypatch.setattr(bc_route, "_get_sync_pipeline", lambda: pipeline)
+
+    app = FastAPI()
+    app.include_router(bc_route.router)
+    client = TestClient(app)
+
+    resp_plugins = client.get("/api/biobank/plugins")
+    assert resp_plugins.status_code == 200
+    assert any(p["plugin_id"] == "clipboard_tabular" for p in resp_plugins.json()["plugins"])
+
+    resp_toggle = client.post("/api/biobank/plugins/clipboard_tabular/toggle", json={"enabled": True})
+    assert resp_toggle.status_code == 200
+
+    resp_create = client.post(
+        "/api/biobank/connectors",
+        json={
+            "plugin_id": "clipboard_tabular",
+            "name": "Route Clipboard",
+            "target_type": "matching_assays",
+            "config": {"delimiter": "auto", "cached_text": "Phage\tHostX\nP9\t++\n"},
+        },
+    )
+    assert resp_create.status_code == 200
+    connector_id = resp_create.json()["connector"]["id"]
+
+    resp_test = client.post(f"/api/biobank/connectors/{connector_id}/test")
+    assert resp_test.status_code == 200
+    assert resp_test.json()["ok"] is True
+
+    resp_sheets = client.post(f"/api/biobank/connectors/{connector_id}/sheets")
+    assert resp_sheets.status_code == 200
+    assert len(resp_sheets.json()["sheets"]) == 1
+
+    resp_prev = client.post(
+        "/api/biobank/sync/preview",
+        json={"connector_id": connector_id, "layout_mode": "wide_matrix", "panel_id": "p_api"},
+    )
+    assert resp_prev.status_code == 200
+    assert resp_prev.json()["total_rows"] == 1
+
+    resp_commit = client.post(
+        "/api/biobank/sync/commit",
+        json={"connector_id": connector_id, "layout_mode": "wide_matrix", "panel_id": "p_api"},
+    )
+    assert resp_commit.status_code == 200
+    run_id = resp_commit.json()["run"]["id"]
+
+    resp_runs = client.get("/api/biobank/sync/runs", params={"connector_id": connector_id})
+    assert resp_runs.status_code == 200
+    assert len(resp_runs.json()["runs"]) == 1
+
+    resp_snap = client.get(f"/api/biobank/sync/runs/{run_id}/snapshot")
+    assert resp_snap.status_code == 200
+    assert len(resp_snap.json()["snapshot"]["normalized_rows"]) == 1
+
+    resp_del = client.delete(f"/api/biobank/connectors/{connector_id}")
+    assert resp_del.status_code == 200

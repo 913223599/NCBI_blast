@@ -367,15 +367,6 @@
       @saved="handleSampleSaved"
     />
 
-    <!-- 样本详情对话框 -->
-    <SampleDetailDialog
-      v-if="showDetailDialog && selectedSample"
-      :key="selectedSample.id"
-      :record="selectedSample"
-      @close="closeDetail"
-      @deleted="handleSampleDeleted"
-    />
-
     <!-- 编辑冰箱对话框 -->
     <EditFreezerDialog
       v-if="showEditDialog && strain.activeFreezer"
@@ -390,13 +381,12 @@
 <script setup lang="ts">
 import AppIcon from '../common/AppIcon.vue'
 import SampleEntryDialog from './SampleEntryDialog.vue'
-import SampleDetailDialog from './SampleDetailDialog.vue'
 import EditFreezerDialog from './EditFreezerDialog.vue'
 import { useFreezerDetail } from './freezer/useFreezerDetail'
 
 const {
   t, strain, currentLevel, selectedShelf, selectedCabinet, selectedDrawer, activeBoxId,
-  showEntryDialog, showDetailDialog, showEditDialog, selectedSample, hoveredSample, entryPosition,
+  showEntryDialog, showEditDialog, hoveredSample, entryPosition,
   selectedIndices, totalPositions, activeBox,
   getTotalCabinets, getTotalDrawers, getCabinetStats, getDrawerCount,
   getShelfUsage, getCabinetUsage, getDrawerUsage, getBoxUsage, getBoxUsedCount,
@@ -404,7 +394,7 @@ const {
   getFilteredMetadata, translateMetadataKey, navigateToLevel,
   handlePositionLeftClick, handlePositionMouseDown, handlePositionMouseEnter,
   handleGlobalMouseUp, clearSelection, handleSampleSaved,
-  editFreezer, handleFreezerUpdated, handleSampleDeleted, closeDetail, addShelf,
+  editFreezer, handleFreezerUpdated, addShelf,
 } = useFreezerDetail()
 </script>
 

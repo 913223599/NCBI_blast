@@ -1,0 +1,444 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createMemoryHistory, createRouter } from 'vue-router'
+
+const {
+  mockApiGet,
+  mockApiPost,
+  mockApiDelete,
+  mockOnEvent,
+  mockGetMatchingCoverage,
+  mockGetMatchingGenomicBridge,
+} = vi.hoisted(() => ({
+  mockApiGet: vi.fn(),
+  mockApiPost: vi.fn(),
+  mockApiDelete: vi.fn(),
+  mockOnEvent: vi.fn(() => () => {}),
+  mockGetMatchingCoverage: vi.fn(),
+  mockGetMatchingGenomicBridge: vi.fn(),
+}))
+
+vi.mock('../../../bridge/httpClient', () => ({
+  API_BASE: 'http://127.0.0.1:8765',
+  apiGet: (...args: unknown[]) => mockApiGet(...args),
+  apiPost: (...args: unknown[]) => mockApiPost(...args),
+  apiDelete: (...args: unknown[]) => mockApiDelete(...args),
+  getClientId: () => 'test-client',
+}))
+
+vi.mock('../../../bridge/electron-bridge', () => ({
+  API_BASE: 'http://127.0.0.1:8765',
+  apiGet: (...args: unknown[]) => mockApiGet(...args),
+  apiPost: (...args: unknown[]) => mockApiPost(...args),
+  apiDelete: (...args: unknown[]) => mockApiDelete(...args),
+  onEvent: (...args: unknown[]) => mockOnEvent(...args),
+  getClientId: () => 'test-client',
+  getBridge: () => ({
+    getMatchingCoverage: mockGetMatchingCoverage,
+    getMatchingGenomicBridge: mockGetMatchingGenomicBridge,
+    get_ui_translations: vi.fn((cb: (res: string) => void) => cb('null')),
+    sync_event: { connect: vi.fn() },
+  }),
+}))
+
+vi.mock('../../../bridge', () => ({
+  setupBridge: vi.fn().mockResolvedValue({
+    on_page_ready: vi.fn(),
+    get_ui_translations: vi.fn((cb: (res: string) => void) => cb('null')),
+  }),
+  getBridge: () => ({
+    getMatchingCoverage: mockGetMatchingCoverage,
+    getMatchingGenomicBridge: mockGetMatchingGenomicBridge,
+    get_ui_translations: vi.fn((cb: (res: string) => void) => cb('null')),
+    sync_event: { connect: vi.fn() },
+  }),
+  getClientId: () => 'test-client',
+  onEvent: (...args: unknown[]) => mockOnEvent(...args),
+}))
+
+import { routes } from '../../../router'
+import { useStrainStore } from '../../../stores/strain'
+import type { Freezer, StrainRecord } from '../../../stores/strain'
+import { useWorkflowBusStore } from '../../../stores/workflowBus'
+import StrainView from '../../StrainView.vue'
+import StorageModule from '../modules/storage/StorageModule.vue'
+import CatalogModule from '../modules/catalog/CatalogModule.vue'
+import AnalyticsModule from '../modules/analytics/AnalyticsModule.vue'
+import TaxonomyModule from '../modules/taxonomy/TaxonomyModule.vue'
+import FreezerDetailPanel from '../../../components/strain/FreezerDetailPanel.vue'
+
+function makeSample(id: string, overrides: Partial<StrainRecord> = {}): StrainRecord {
+  return {
+    id,
+    name: `Sample_${id}`,
+    accession: `ACC_${id}`,
+    species: 'Escherichia coli',
+    strain: 'K-12',
+    sampleType: 'Bacteria',
+    sequenceType: 'DNA',
+    sequence: 'ATGCATGC',
+    source: 'Lab',
+    host: 'Human',
+    country: 'CN',
+    collectionDate: '2026-01-01',
+    metadata: {},
+    addedAt: '2026-01-01T00:00:00Z',
+    ...overrides,
+  }
+}
+
+function makeFreezerWithSample(sample: StrainRecord): Freezer {
+  return {
+    id: 'frz-1',
+    name: 'A区-01号冰箱',
+    model: 'Thermo U57',
+    location: 'Lab-A',
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+    shelves: [
+      {
+        id: 'sh-1',
+        name: '第1层',
+        cabinets: [
+          {
+            id: 'cab-1',
+            name: '第1柜',
+            drawers: [
+              {
+                id: 'drw-1',
+                name: '第1抽屉',
+                boxes: [
+                  {
+                    id: 'box-1',
+                    name: '盒1',
+                    rows: 2,
+                    cols: 2,
+                    positions: [
+                      { row: 0, col: 0, label: 'A1', occupied: true, sampleId: sample.id },
+                      { row: 0, col: 1, label: 'A2', occupied: false },
+                      { row: 1, col: 0, label: 'B1', occupied: false },
+                      { row: 1, col: 1, label: 'B2', occupied: false },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  }
+}
+
+describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    mockApiGet.mockResolvedValue([])
+    mockApiPost.mockResolvedValue({ success: true })
+    mockApiDelete.mockResolvedValue({ success: true })
+    mockGetMatchingCoverage.mockResolvedValue({
+      panel_id: null,
+      total_phages: 0,
+      total_hosts: 0,
+      total_assays: 0,
+      positive_assays: 0,
+      phage_stats: [],
+      host_stats: [],
+      refractory_hosts: [],
+      recommended_set: [],
+      total_covered: 0,
+      coverage_pct: 0,
+    })
+    mockGetMatchingGenomicBridge.mockResolvedValue({
+      panel_id: null,
+      phages: [],
+      hosts: [],
+      summary: {
+        total_phages: 0,
+        sequenced_phages: 0,
+        total_hosts: 0,
+        sequenced_hosts: 0,
+        both_sequenced_pairs: 0,
+        total_assays: 0,
+      },
+    })
+  })
+
+  it('1. 渲染 6 张 WorkbenchHubCard 并双向同步 /strain/* 子路由与 ?tool= 查询参数', async () => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes,
+    })
+    await router.push('/strain')
+    await router.isReady()
+
+    const wrapper = mount(StrainView, {
+      global: {
+        plugins: [router],
+        stubs: {
+          StorageModule: { template: '<div data-testid="stub-storage-module" />' },
+          CatalogModule: { template: '<div data-testid="stub-catalog-module" />' },
+          MatchingModule: { template: '<div data-testid="stub-matching-module" />' },
+          ConnectorsModule: { template: '<div data-testid="stub-connectors-module" />' },
+          AnalyticsModule: { template: '<div data-testid="stub-analytics-module" />' },
+          TaxonomyModule: { template: '<div data-testid="stub-taxonomy-module" />' },
+          SampleEntryDialog: true,
+          SampleDetailDialog: true,
+        },
+      },
+    })
+    await flushPromises()
+
+    const cardIds = ['storage', 'catalog', 'matching', 'connectors', 'analytics', 'taxonomy']
+    for (const id of cardIds) {
+      const card = wrapper.find(`[data-testid="strain-hub-card-${id}"]`)
+      expect(card.exists()).toBe(true)
+      expect(card.attributes('type')).toBe('button')
+    }
+
+    // 点击卡片跳转到 /strain/catalog
+    await wrapper.find('[data-testid="strain-hub-card-catalog"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/strain/catalog')
+    expect(wrapper.find('[data-testid="stub-catalog-module"]').exists()).toBe(true)
+
+    // 返回中心视图
+    await wrapper.find('button.back-btn').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/strain')
+    expect(wrapper.find('[data-testid="strain-hub-card-storage"]').exists()).toBe(true)
+
+    // 直接路由直达 /strain/matching
+    await router.push('/strain/matching')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="stub-matching-module"]').exists()).toBe(true)
+
+    // ?tool=analytics 查询参数兼容
+    await router.push('/strain?tool=analytics')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="stub-analytics-module"]').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('2. 消费 workflowBus 与 pendingBlastDraft 并唯一挂载 SampleDetailDialog', async () => {
+    const strain = useStrainStore()
+    const bus = useWorkflowBusStore()
+    const sample = makeSample('S_BUS_1')
+    strain.records = [sample]
+
+    bus.dispatchTo(
+      'strain',
+      {
+        kind: 'host_matrix',
+        label: 'Host Matrix',
+        sourceModule: 'studio_host_matrix',
+      },
+      { navigate: false }
+    )
+
+    const wrapper = mount(StrainView, {
+      global: {
+        stubs: {
+          StorageModule: true,
+          CatalogModule: true,
+          MatchingModule: { template: '<div data-testid="stub-matching-module" />' },
+          ConnectorsModule: { template: '<div data-testid="stub-connectors-module" />' },
+          AnalyticsModule: true,
+          TaxonomyModule: true,
+          SampleEntryDialog: { template: '<div data-testid="stub-entry-dialog" />' },
+          SampleDetailDialog: {
+            props: ['record'],
+            emits: ['close', 'deleted'],
+            template: '<div data-testid="stub-detail-dialog"><button type="button" data-testid="close-detail" @click="$emit(\'close\')" /></div>',
+          },
+        },
+      },
+    })
+    await flushPromises()
+
+    // host_matrix 负载应自动切到 matching 并消费掉总线消息
+    expect(bus.peek('strain')).toBeNull()
+    expect(wrapper.find('[data-testid="stub-matching-module"]').exists()).toBe(true)
+
+    // sampleId 匹配负载应切到 catalog 并打开详情弹窗
+    bus.dispatchTo(
+      'strain',
+      {
+        kind: 'fasta',
+        label: 'Sample_S_BUS_1',
+        sourceModule: 'assembly',
+        sampleId: 'S_BUS_1',
+      },
+      { navigate: false }
+    )
+    await flushPromises()
+    expect(bus.peek('strain')).toBeNull()
+    expect(strain.activeRecord?.id).toBe('S_BUS_1')
+    expect(wrapper.find('[data-testid="stub-detail-dialog"]').exists()).toBe(true)
+
+    // 关闭详情弹窗应同步清空 activeRecord
+    await wrapper.find('[data-testid="close-detail"]').trigger('click')
+    await flushPromises()
+    expect(strain.activeRecord).toBeNull()
+    expect(wrapper.find('[data-testid="stub-detail-dialog"]').exists()).toBe(false)
+
+    // pendingBlastDraft 应自动打开快速入库弹窗
+    strain.setPendingBlastDraft({ species: 'Escherichia coli', accession: 'NC_000913' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="stub-entry-dialog"]').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('3. FreezerDetailPanel 移除内部重复 SampleDetailDialog，点击样本仅触发 strain.setActiveRecord', async () => {
+    const strain = useStrainStore()
+    const sample = makeSample('S_FRZ_1', {
+      freezerId: 'frz-1',
+      shelfId: 'sh-1',
+      cabinetId: 'cab-1',
+      drawerId: 'drw-1',
+      boxId: 'box-1',
+      position: 'A1',
+    })
+    const freezer = makeFreezerWithSample(sample)
+    strain.freezers = [freezer]
+    strain.records = [sample]
+    strain.setActiveFreezer('frz-1')
+
+    const wrapper = mount(FreezerDetailPanel, {
+      global: {
+        stubs: {
+          SampleEntryDialog: true,
+          EditFreezerDialog: true,
+          SampleDetailDialog: { template: '<div data-testid="duplicate-detail-dialog" />' },
+        },
+      },
+    })
+    await flushPromises()
+
+    // 钻取到 box 层级: shelf -> cabinet -> drawer -> box
+    await wrapper.find('.shelf-card').trigger('click')
+    await wrapper.find('.cabinet-card').trigger('click')
+    await wrapper.find('.drawer-card').trigger('click')
+    await flushPromises()
+
+    const occupiedCell = wrapper.find('.position-cell.occupied')
+    expect(occupiedCell.exists()).toBe(true)
+    await occupiedCell.trigger('click')
+    await flushPromises()
+
+    expect(strain.activeRecord?.id).toBe('S_FRZ_1')
+    expect(wrapper.find('[data-testid="duplicate-detail-dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('4. StorageModule、CatalogModule、TaxonomyModule 与 AnalyticsModule 独立工作正常且 Analytics 诚实空态可跳配型谱', async () => {
+    // 4.1 StorageModule 快捷键与顶部操作
+    const storageW = mount(StorageModule, {
+      global: {
+        stubs: {
+          StrainSidebar: true,
+          FreezerDetailPanel: true,
+          AddFreezerDialog: { template: '<div data-testid="stub-add-freezer" />' },
+          KeyboardShortcutsHelp: {
+            props: ['visible'],
+            template: '<div v-if="visible" data-testid="stub-shortcuts-help" />',
+          },
+        },
+      },
+    })
+    expect(storageW.find('[data-testid="stub-add-freezer"]').exists()).toBe(false)
+    await storageW.find('[data-testid="storage-add-freezer-btn"]').trigger('click')
+    expect(storageW.find('[data-testid="stub-add-freezer"]').exists()).toBe(true)
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(storageW.find('[data-testid="stub-add-freezer"]').exists()).toBe(false)
+    storageW.unmount()
+
+    // 4.2 CatalogModule 快捷导入切换与导出禁用态
+    const catalogW = mount(CatalogModule, {
+      global: {
+        stubs: {
+          StrainListContainer: true,
+          BatchImportDialog: { template: '<div data-testid="stub-batch-import" />' },
+          SampleEntryDialog: { template: '<div data-testid="stub-catalog-entry" />' },
+          StrainImportPanel: { template: '<div data-testid="stub-import-panel" />' },
+        },
+      },
+    })
+    expect(catalogW.find('[data-testid="stub-import-panel"]').exists()).toBe(false)
+    await catalogW.find('[data-testid="catalog-toggle-import-btn"]').trigger('click')
+    expect(catalogW.find('[data-testid="stub-import-panel"]').exists()).toBe(true)
+    catalogW.unmount()
+
+    // 4.3 TaxonomyModule 无冗余悬浮关闭按钮
+    const taxonomyW = mount(TaxonomyModule, {
+      global: {
+        stubs: {
+          CodeLookupManager: { template: '<div data-testid="stub-code-lookup" />' },
+        },
+      },
+    })
+    expect(taxonomyW.find('[data-testid="stub-code-lookup"]').exists()).toBe(true)
+    expect(taxonomyW.find('.code-manager-close').exists()).toBe(false)
+    taxonomyW.unmount()
+
+    // 4.4 AnalyticsModule 空态诚实展示并引导前往配型谱
+    const analyticsEmptyW = mount(AnalyticsModule, {
+      global: {
+        stubs: { StatisticsPanel: true },
+      },
+    })
+    await flushPromises()
+    expect(mockGetMatchingCoverage).toHaveBeenCalled()
+    expect(mockGetMatchingGenomicBridge).toHaveBeenCalled()
+    expect(analyticsEmptyW.find('[data-testid="analytics-matching-empty"]').exists()).toBe(true)
+    await analyticsEmptyW.find('[data-testid="go-matching-btn"]').trigger('click')
+    expect(analyticsEmptyW.emitted('open-matching')).toBeTruthy()
+    analyticsEmptyW.unmount()
+
+    // 4.5 AnalyticsModule 真实数据展示 4 项核心指标
+    mockGetMatchingCoverage.mockResolvedValue({
+      panel_id: null,
+      total_phages: 6,
+      total_hosts: 10,
+      total_assays: 20,
+      positive_assays: 15,
+      phage_stats: [],
+      host_stats: [],
+      refractory_hosts: [],
+      recommended_set: [],
+      total_covered: 8,
+      coverage_pct: 80,
+    })
+    mockGetMatchingGenomicBridge.mockResolvedValue({
+      panel_id: null,
+      phages: [],
+      hosts: [],
+      summary: {
+        total_phages: 6,
+        sequenced_phages: 4,
+        total_hosts: 10,
+        sequenced_hosts: 7,
+        both_sequenced_pairs: 12,
+        total_assays: 20,
+      },
+    })
+    const analyticsFullW = mount(AnalyticsModule, {
+      global: {
+        stubs: { StatisticsPanel: true },
+      },
+    })
+    await flushPromises()
+    expect(analyticsFullW.find('[data-testid="analytics-matching-empty"]').exists()).toBe(false)
+    const overviewText = analyticsFullW.find('[data-testid="analytics-matching-overview"]').text()
+    expect(overviewText).toContain('4')
+    expect(overviewText).toContain('7')
+    expect(overviewText).toContain('75%')
+    expect(overviewText).toContain('8')
+    analyticsFullW.unmount()
+  })
+})

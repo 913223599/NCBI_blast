@@ -69,6 +69,7 @@
   "palette.group_tasks": "Active Tasks",
   "palette.group_analysis_tools": "Analysis Tools",
   "palette.group_studio_tools": "Figure Studio Tools",
+  "palette.group_strain_tools": "Strain Bank Modules",
   "palette.group_automation_tools": "Automation Tools",
   "palette.group_actions": "Quick Actions",
   "palette.cmd_dashboard": "Dashboard Overview",

@@ -1,0 +1,460 @@
+/**
+ * 桥接域模块：菌毒种库配型谱、干湿基因组桥接与本地实验资料附件归档
+ */
+import { API_BASE, apiDelete, apiGet, apiPost, getClientId } from '../httpClient'
+
+export type MatchingMetric =
+  | 'lysis_score'
+  | 'eop'
+  | 'growth_inhibition_pct'
+  | 'auc_ratio'
+  | 'plaque_diameter_mm'
+  | 'halo_diameter_mm'
+
+export type MatchingAggregation = 'mean' | 'max' | 'median' | 'latest'
+
+export interface MatchingPanel {
+  id: string
+  name: string
+  description: string
+  assay_method: string
+  default_metric: MatchingMetric | string
+  default_conditions: Record<string, unknown>
+  connector_id: string | null
+  last_synced_at: string | null
+  is_local_archived: boolean
+  created_at: string | null
+  updated_at: string | null
+  assay_count?: number
+}
+
+export interface MatchingPanelPayload {
+  id?: string
+  name: string
+  description?: string
+  assay_method?: string
+  default_metric?: string
+  default_conditions?: Record<string, unknown>
+  connector_id?: string | null
+  is_local_archived?: boolean
+}
+
+export interface OdCurvePoint {
+  t?: number
+  od?: number
+  time_h?: number
+  treated_od?: number
+  control_od?: number
+}
+
+export interface MatchingAssayItem {
+  id: string
+  panel_id: string | null
+  phage_sample_id: string
+  phage_name: string | null
+  host_strain_id: string | null
+  host_name: string
+  host_species: string | null
+  assay_type: string
+  lysis_score: number
+  eop: number | null
+  spot_grade: string | null
+  plaque_diameter_mm: number | null
+  halo_diameter_mm: number | null
+  moi: number | null
+  replicate_index: number
+  growth_inhibition_pct: number | null
+  auc_ratio: number | null
+  od_curve: OdCurvePoint[] | null
+  condition: Record<string, unknown>
+  assay_date: string | null
+  operator: string | null
+  notes: string | null
+  source_type: string
+  source_connector_id: string | null
+  external_row_key: string | null
+  synced_at: string | null
+  is_verified: boolean
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface MatchingMatrixCellMeta {
+  assay_ids: string[]
+  count: number
+  spot_grade: string | null
+  eop: number | null
+  lysis_score: number | null
+  plaque_diameter_mm: number | null
+  halo_diameter_mm: number | null
+  growth_inhibition_pct: number | null
+  auc_ratio: number | null
+  has_od_curve: boolean
+  source_type: string
+}
+
+export interface MatchingMatrixResponse {
+  success?: boolean
+  error?: string
+  panel_id: string | null
+  metric: MatchingMetric | string
+  aggregation: MatchingAggregation | string
+  row_labels: string[]
+  row_ids: string[]
+  col_labels: string[]
+  col_ids: string[]
+  col_groups: string[]
+  values: Array<Array<number | null>>
+  cell_meta: MatchingMatrixCellMeta[][]
+  matrix_csv: string
+  row_newick: string | null
+  col_newick: string | null
+  assay_count: number
+}
+
+export interface BatchAssayInput {
+  id?: string
+  panel_id?: string | null
+  phage_sample_id?: string
+  phage_name?: string | null
+  host_strain_id?: string | null
+  host_name: string
+  host_species?: string | null
+  assay_type?: string
+  lysis_score?: number | null
+  spot_grade?: string | null
+  eop?: number | null
+  plaque_diameter_mm?: number | null
+  halo_diameter_mm?: number | null
+  moi?: number | null
+  replicate_index?: number
+  assay_date?: string | null
+  operator?: string | null
+  notes?: string | null
+  condition?: Record<string, unknown>
+  source_type?: string
+}
+
+export interface UnresolvedEntity {
+  role: 'phage' | 'host'
+  raw_name: string
+  assay_ids: string[]
+  suggested_species?: string | null
+}
+
+export interface ResolveEntitiesResponse {
+  success?: boolean
+  error?: string
+  auto_linked_count: number
+  unresolved_phages: UnresolvedEntity[]
+  unresolved_hosts: UnresolvedEntity[]
+}
+
+export interface AutoCreateEntityInput {
+  role: 'phage' | 'host'
+  raw_name: string
+  species?: string
+  sample_type?: string
+  host?: string
+  source?: string
+}
+
+export interface AutoCreateEntitiesResponse {
+  success?: boolean
+  error?: string
+  created_count: number
+  linked_assay_count: number
+  created_records: Array<{ id: string; name: string; role: string }>
+}
+
+export interface PhageCoverageStat {
+  phage_id: string
+  phage_name: string
+  covered_hosts_count: number
+  tested_hosts_count: number
+  coverage_rate: number
+  mean_lysis_score: number | null
+  mean_eop: number | null
+  covered_hosts: string[]
+}
+
+export interface HostCoverageStat {
+  host_key: string
+  host_name: string
+  host_species: string
+  covering_phages_count: number
+  tested_phages_count: number
+  is_refractory: boolean
+}
+
+export interface SetCoverStep {
+  step: number
+  phage_id: string
+  phage_name: string
+  newly_covered_hosts: string[]
+  cumulative_covered: number
+  cumulative_coverage_pct: number
+}
+
+export interface CoverageReportResponse {
+  success?: boolean
+  error?: string
+  panel_id: string | null
+  total_phages: number
+  total_hosts: number
+  total_assays?: number
+  positive_assays?: number
+  covered_hosts_count?: number
+  phage_stats: PhageCoverageStat[]
+  host_stats: HostCoverageStat[]
+  refractory_hosts: HostCoverageStat[]
+  recommended_set:
+    | SetCoverStep[]
+    | {
+        steps: SetCoverStep[]
+        phage_ids?: string[]
+        total_covered?: number
+        total_hosts?: number
+        coverage_pct?: number
+      }
+  total_covered?: number
+  coverage_pct: number
+}
+
+export interface SampleGenomicReadiness {
+  sample_id: string
+  name: string
+  sample_type: string
+  species: string
+  sequence_count: number
+  has_wgs: boolean
+  seq_len: number
+  gc_content: number | null
+  readiness_level: 'full' | 'sequence_only' | 'unsequenced'
+  analysis_links: Record<
+    string,
+    {
+      task_id: string
+      task_name: string | null
+      status: string
+      result_path: string | null
+      summary: Record<string, unknown>
+    }
+  >
+  phage_morphotype?: string | null
+  phage_lifestyle?: string | null
+  checkv_completeness?: number | null
+  defense_count?: number
+  prophage_count?: number
+}
+
+export interface PanelGenomicBridgeResponse {
+  success?: boolean
+  error?: string
+  panel_id: string | null
+  phages: SampleGenomicReadiness[]
+  hosts: SampleGenomicReadiness[]
+  summary: {
+    total_phages: number
+    sequenced_phages: number
+    total_hosts: number
+    sequenced_hosts: number
+    both_sequenced_pairs: number
+    total_assays: number
+  }
+}
+
+export interface BiobankAttachmentItem {
+  id: string
+  entity_type: string
+  entity_id: string
+  file_name: string
+  file_ext: string | null
+  mime_type: string | null
+  size_bytes: number
+  sha256: string | null
+  relative_path: string
+  notes: string | null
+  created_at: string | null
+}
+
+function buildQuery(params: Record<string, string | number | boolean | undefined | null>): string {
+  const sp = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && String(v).trim() !== '') {
+      sp.set(k, String(v))
+    }
+  }
+  const str = sp.toString()
+  return str ? `?${str}` : ''
+}
+
+export const biobankMatchingDomain = {
+  async listMatchingPanels(): Promise<{ items?: MatchingPanel[]; total?: number; success?: boolean; error?: string }> {
+    return await apiGet('/api/biobank/panels')
+  },
+
+  async createMatchingPanel(
+    payload: MatchingPanelPayload
+  ): Promise<{ success?: boolean; item?: MatchingPanel; error?: string }> {
+    return await apiPost('/api/biobank/panels', payload)
+  },
+
+  async updateMatchingPanel(
+    panelId: string,
+    payload: Partial<MatchingPanelPayload>
+  ): Promise<{ success?: boolean; item?: MatchingPanel; error?: string }> {
+    try {
+      const res = await fetch(`${API_BASE}/api/biobank/panels/${encodeURIComponent(panelId)}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-ID': getClientId(),
+        },
+        body: JSON.stringify(payload),
+      })
+      if (!res.ok) {
+        return { success: false, error: `HTTP ${res.status}: ${await res.text().catch(() => '')}` }
+      }
+      return (await res.json()) as { success?: boolean; item?: MatchingPanel }
+    } catch (err) {
+      return { success: false, error: String(err) }
+    }
+  },
+
+  async deleteMatchingPanel(
+    panelId: string,
+    cascadeAssays = false
+  ): Promise<{ success?: boolean; id?: string; error?: string }> {
+    return await apiDelete(
+      `/api/biobank/panels/${encodeURIComponent(panelId)}${buildQuery({ cascade_assays: cascadeAssays })}`
+    )
+  },
+
+  async getMatchingMatrix(params?: {
+    panel_id?: string | null
+    metric?: MatchingMetric
+    aggregation?: MatchingAggregation
+    phage_ids?: string[]
+    host_species?: string | null
+    cluster_rows?: boolean
+    cluster_cols?: boolean
+  }): Promise<MatchingMatrixResponse> {
+    const sp = new URLSearchParams()
+    if (params?.panel_id) sp.set('panel_id', params.panel_id)
+    if (params?.metric) sp.set('metric', params.metric)
+    if (params?.aggregation) sp.set('aggregation', params.aggregation)
+    if (params?.host_species) sp.set('host_species', params.host_species)
+    if (params?.cluster_rows) sp.set('cluster_rows', 'true')
+    if (params?.cluster_cols) sp.set('cluster_cols', 'true')
+    for (const pid of params?.phage_ids || []) {
+      if (pid.trim()) sp.append('phage_ids', pid.trim())
+    }
+    const q = sp.toString()
+    return await apiGet<MatchingMatrixResponse>(`/api/biobank/matching/matrix${q ? `?${q}` : ''}`)
+  },
+
+  async batchUpsertMatchingAssays(payload: {
+    default_panel_id?: string | null
+    items: BatchAssayInput[]
+  }): Promise<{ success?: boolean; saved_count?: number; items?: MatchingAssayItem[]; error?: string }> {
+    return await apiPost('/api/biobank/matching/assays/batch', payload)
+  },
+
+  async saveAssayOdCurve(payload: {
+    assay_id: string
+    points: OdCurvePoint[]
+    control_points?: OdCurvePoint[] | null
+  }): Promise<{ success?: boolean; item?: MatchingAssayItem; error?: string }> {
+    return await apiPost('/api/biobank/matching/assays/od-curve', payload)
+  },
+
+  async resolveMatchingEntities(panelId?: string | null): Promise<ResolveEntitiesResponse> {
+    return await apiPost<ResolveEntitiesResponse>('/api/biobank/matching/entities/resolve', {
+      panel_id: panelId || null,
+    })
+  },
+
+  async autoCreateMissingEntities(entities: AutoCreateEntityInput[]): Promise<AutoCreateEntitiesResponse> {
+    return await apiPost<AutoCreateEntitiesResponse>('/api/biobank/matching/entities/auto-create', {
+      entities,
+    })
+  },
+
+  async getMatchingCoverage(params?: {
+    panel_id?: string | null
+    min_lysis_score?: number
+    min_eop?: number
+  }): Promise<CoverageReportResponse> {
+    const q = buildQuery({
+      panel_id: params?.panel_id,
+      min_lysis_score: params?.min_lysis_score,
+      min_eop: params?.min_eop,
+    })
+    return await apiGet<CoverageReportResponse>(`/api/biobank/matching/coverage${q}`)
+  },
+
+  async getMatchingGenomicBridge(panelId?: string | null): Promise<PanelGenomicBridgeResponse> {
+    const q = buildQuery({ panel_id: panelId })
+    return await apiGet<PanelGenomicBridgeResponse>(`/api/biobank/matching/genomic-bridge${q}`)
+  },
+
+  async exportWetDryDataset(params?: {
+    panel_id?: string | null
+    fmt?: 'json' | 'tsv' | 'csv'
+  }): Promise<{
+    success?: boolean
+    format?: string
+    rows?: Array<Record<string, unknown>>
+    text?: string
+    error?: string
+  }> {
+    const q = buildQuery({ panel_id: params?.panel_id, fmt: params?.fmt || 'json' })
+    return await apiGet(`/api/biobank/matching/export/wet-dry${q}`)
+  },
+
+  async listBiobankAttachments(params?: {
+    entity_type?: 'sample' | 'panel' | 'assay'
+    entity_id?: string
+  }): Promise<{ items?: BiobankAttachmentItem[]; total?: number; success?: boolean; error?: string }> {
+    const q = buildQuery({ entity_type: params?.entity_type, entity_id: params?.entity_id })
+    return await apiGet(`/api/biobank/attachments${q}`)
+  },
+
+  async uploadBiobankAttachment(payload: {
+    entity_type: 'sample' | 'panel' | 'assay'
+    entity_id: string
+    file: File
+    notes?: string
+  }): Promise<{ success?: boolean; item?: BiobankAttachmentItem; error?: string }> {
+    try {
+      const formData = new FormData()
+      formData.append('entity_type', payload.entity_type)
+      formData.append('entity_id', payload.entity_id)
+      if (payload.notes) formData.append('notes', payload.notes)
+      formData.append('file', payload.file)
+
+      const res = await fetch(`${API_BASE}/api/biobank/attachments/upload`, {
+        method: 'POST',
+        headers: { 'X-Client-ID': getClientId() },
+        body: formData,
+      })
+      if (!res.ok) {
+        return { success: false, error: `HTTP ${res.status}: ${await res.text().catch(() => '')}` }
+      }
+      return (await res.json()) as { success?: boolean; item?: BiobankAttachmentItem }
+    } catch (err) {
+      return { success: false, error: String(err) }
+    }
+  },
+
+  getBiobankAttachmentUrl(attachmentId: string): string {
+    return `${API_BASE}/api/biobank/attachments/${encodeURIComponent(attachmentId)}/file`
+  },
+
+  async deleteBiobankAttachment(
+    attachmentId: string
+  ): Promise<{ success?: boolean; id?: string; error?: string }> {
+    return await apiDelete(`/api/biobank/attachments/${encodeURIComponent(attachmentId)}`)
+  },
+}

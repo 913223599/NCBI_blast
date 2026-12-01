@@ -54,7 +54,7 @@ for (const [level, method] of [['INFO', 'log'], ['WARN', 'warn'], ['ERROR', 'err
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 
 function loadAppMetadata() {
-    const fallback = { name: 'NCBI Bio-Station', version: '2.2.1' };
+    const fallback = { name: 'NCBI Bio-Station', version: '2.3.0' };
     try {
         const versionPath = path.join(PROJECT_ROOT, 'version.json');
         if (fs.existsSync(versionPath)) {
@@ -121,6 +121,7 @@ const SENSITIVE_BASENAMES = new Set([
     'config.json',
     'mail_config.json',
     'sangon_16s_config.json',
+    '.biobank_secrets.json',
 ]);
 const ALLOWED_WRITE_SUBDIRS = ['results', 'reports', 'data', 'temp'];
 

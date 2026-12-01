@@ -1,104 +1,446 @@
+<script setup lang="ts">
+/**
+ * StrainView - 菌毒种与配型资产工作台入口
+ * 采用 6 卡片枢纽架构整合：保藏拓扑、台账入库、菌株-噬菌体配型谱、
+ * 在线文档插件、在库统计看板与 14 位编码分类规范，并统一挂载全局详情与快速入库弹窗。
+ */
+import { computed, defineAsyncComponent, defineComponent, h, onActivated, onMounted, ref, watch } from 'vue'
+import type { Component } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import AsyncModuleError from '../components/common/AsyncModuleError.vue'
+import AsyncModuleLoading from '../components/common/AsyncModuleLoading.vue'
+import WorkbenchHubCard from '../components/layout/WorkbenchHubCard.vue'
+import WorkbenchHubLayout from '../components/layout/WorkbenchHubLayout.vue'
+import SampleDetailDialog from '../components/strain/SampleDetailDialog.vue'
+import SampleEntryDialog from '../components/strain/SampleEntryDialog.vue'
+import { useI18n } from '../locales'
+import { useAppStore } from '../stores/app'
+import { useStrainStore } from '../stores/strain'
+import { useWorkflowBusStore } from '../stores/workflowBus'
+import { createLogger } from '../utils/logger'
+
+const log = createLogger('StrainView')
+
+const asyncOpts = {
+  loadingComponent: AsyncModuleLoading,
+  errorComponent: AsyncModuleError,
+  delay: 150,
+}
+
+type ModuleLoader = () => Promise<{ default?: Component } & Record<string, unknown>>
+const strainModuleLoaders = import.meta.glob('./Strain/modules/*/*.vue') as Record<string, ModuleLoader>
+
+function defineStrainModule(modulePath: string, moduleName: string) {
+  return defineAsyncComponent({
+    ...asyncOpts,
+    loader: async () => {
+      const loader = strainModuleLoaders[modulePath]
+      if (loader) {
+        const mod = await loader()
+        if (mod && mod.default) {
+          return mod.default
+        }
+        return mod as unknown as Component
+      }
+      return defineComponent({
+        name: moduleName,
+        render() {
+          return h('div', { class: 'workspace-placeholder' }, `${moduleName} 模块未就绪`)
+        },
+      })
+    },
+  })
+}
+
+const StorageModule = defineStrainModule('./Strain/modules/storage/StorageModule.vue', 'StorageModule')
+const CatalogModule = defineStrainModule('./Strain/modules/catalog/CatalogModule.vue', 'CatalogModule')
+const MatchingModule = defineStrainModule('./Strain/modules/matching/MatchingModule.vue', 'MatchingModule')
+const ConnectorsModule = defineStrainModule('./Strain/modules/connectors/ConnectorsModule.vue', 'ConnectorsModule')
+const AnalyticsModule = defineStrainModule('./Strain/modules/analytics/AnalyticsModule.vue', 'AnalyticsModule')
+const TaxonomyModule = defineStrainModule('./Strain/modules/taxonomy/TaxonomyModule.vue', 'TaxonomyModule')
+
+type StrainToolId = 'storage' | 'catalog' | 'matching' | 'connectors' | 'analytics' | 'taxonomy'
+
+interface StrainToolItem {
+  id: StrainToolId
+  title: string
+  description: string
+  status: 'ready' | 'beta' | 'coming_soon'
+}
+
+const STRAIN_TOOL_ROUTES: Record<StrainToolId, string> = {
+  storage: '/strain/storage',
+  catalog: '/strain/catalog',
+  matching: '/strain/matching',
+  connectors: '/strain/connectors',
+  analytics: '/strain/analytics',
+  taxonomy: '/strain/taxonomy',
+}
+
+const { t } = useI18n()
+const strain = useStrainStore()
+const appStore = useAppStore()
+const workflowBus = useWorkflowBusStore()
+
+const route = useRoute() as ReturnType<typeof useRoute> | undefined
+const router = useRouter() as ReturnType<typeof useRouter> | undefined
+
+const tools = computed<StrainToolItem[]>(() => [
+  {
+    id: 'storage',
+    title: t('strain.tool.storage.title'),
+    description: t('strain.tool.storage.desc'),
+    status: 'ready',
+  },
+  {
+    id: 'catalog',
+    title: t('strain.tool.catalog.title'),
+    description: t('strain.tool.catalog.desc'),
+    status: 'ready',
+  },
+  {
+    id: 'matching',
+    title: t('strain.tool.matching.title'),
+    description: t('strain.tool.matching.desc'),
+    status: 'ready',
+  },
+  {
+    id: 'connectors',
+    title: t('strain.tool.connectors.title'),
+    description: t('strain.tool.connectors.desc'),
+    status: 'ready',
+  },
+  {
+    id: 'analytics',
+    title: t('strain.tool.analytics.title'),
+    description: t('strain.tool.analytics.desc'),
+    status: 'ready',
+  },
+  {
+    id: 'taxonomy',
+    title: t('strain.tool.taxonomy.title'),
+    description: t('strain.tool.taxonomy.desc'),
+    status: 'ready',
+  },
+])
+
+const activeTool = ref<StrainToolId | null>(null)
+const showQuickEntry = ref(false)
+const showSampleDetail = ref(false)
+
+const selectedSample = computed(() => strain.activeRecord)
+const currentToolTitle = computed(
+  () => tools.value.find((item) => item.id === activeTool.value)?.title ?? ''
+)
+
+function isValidToolId(raw: unknown): raw is StrainToolId {
+  return typeof raw === 'string' && Object.prototype.hasOwnProperty.call(STRAIN_TOOL_ROUTES, raw)
+}
+
+function resolveToolFromRoute(): StrainToolId | null {
+  const metaTool = route?.meta?.hubTool
+  if (isValidToolId(metaTool)) return metaTool
+  const rawQuery = route?.query?.tool
+  const queryTool = Array.isArray(rawQuery) ? rawQuery[0] : rawQuery
+  if (isValidToolId(queryTool)) return queryTool
+  return null
+}
+
+function navigateToolRoute(toolId: StrainToolId | null): void {
+  if (!router || typeof router.push !== 'function') return
+  const targetPath = toolId ? STRAIN_TOOL_ROUTES[toolId] : '/strain'
+  if (route?.path === targetPath && !(toolId === null && route?.query?.tool)) return
+  void Promise.resolve(router.push(targetPath)).catch(() => {
+    // 路由导航中止或无路由实例时保持本地状态可用
+  })
+}
+
+function switchToTool(toolId: StrainToolId): void {
+  activeTool.value = toolId
+  navigateToolRoute(toolId)
+}
+
+function selectTool(tool: StrainToolItem): void {
+  if (tool.status === 'coming_soon') return
+  switchToTool(tool.id)
+}
+
+function handleBackToHub(): void {
+  activeTool.value = null
+  navigateToolRoute(null)
+}
+
+function closeSampleDetail(): void {
+  showSampleDetail.value = false
+  strain.setActiveRecord(null)
+}
+
+function handleSampleDeleted(): void {
+  closeSampleDetail()
+  strain.refreshFreezerOccupancy(false)
+}
+
+function handleQuickEntrySaved(): void {
+  showQuickEntry.value = false
+  if (activeTool.value === 'storage') {
+    strain.refreshFreezerOccupancy(false)
+  }
+}
+
+function consumeWorkflowAndDrafts(): void {
+  const artifact = workflowBus.consume('strain')
+  if (artifact) {
+    if (artifact.kind === 'host_matrix') {
+      switchToTool('matching')
+    } else {
+      switchToTool('catalog')
+      if (artifact.sampleId) {
+        const matched = strain.records.find((r) => r.id === artifact.sampleId)
+        if (matched) {
+          strain.setActiveRecord(matched)
+        } else {
+          appStore.showNotification(`已跳转台账，未匹配到样本 ${artifact.sampleId}`, 'info')
+        }
+      } else if (artifact.sequenceText) {
+        strain.switchInputMode('text')
+        strain.importText = artifact.sequenceText
+        appStore.showNotification(`已接收「${artifact.label}」，请在快捷导入区核对入库`, 'info')
+      } else if (artifact.label) {
+        appStore.showNotification(`已接收工作流负载：${artifact.label}`, 'info')
+      }
+    }
+  }
+
+  if (strain.pendingBlastDraft) {
+    showQuickEntry.value = true
+  }
+}
+
+watch(
+  [() => route?.path, () => route?.meta?.hubTool, () => route?.query?.tool],
+  () => {
+    if (!route) return
+    activeTool.value = resolveToolFromRoute()
+  },
+  { immediate: true }
+)
+
+watch(
+  () => strain.activeRecord,
+  (newVal) => {
+    showSampleDetail.value = Boolean(newVal)
+  },
+  { immediate: true }
+)
+
+watch(
+  () => strain.records.length,
+  () => {
+    if (activeTool.value === 'storage') {
+      log.debug('[StrainView] 记录数变化，刷新物理拓扑占用状态')
+      strain.refreshFreezerOccupancy(false)
+    }
+  }
+)
+
+watch(activeTool, (newTool) => {
+  if (newTool === 'storage') {
+    strain.refreshFreezerOccupancy(false)
+  }
+})
+
+watch(
+  () => workflowBus.pendingByTarget.strain,
+  (pending) => {
+    if (pending) {
+      consumeWorkflowAndDrafts()
+    }
+  }
+)
+
+watch(
+  () => strain.pendingBlastDraft,
+  (draft) => {
+    if (draft) {
+      showQuickEntry.value = true
+    }
+  },
+  { immediate: true }
+)
+
+onMounted(() => {
+  consumeWorkflowAndDrafts()
+})
+
+onActivated(() => {
+  consumeWorkflowAndDrafts()
+})
+</script>
+
 <template>
-  <div class="strain-workspace-container">
-    <!-- 左侧冰箱列表（集成搜索） -->
-    <StrainSidebar 
-      @addFreezer="showAddDialog = true" 
-      @sampleClick="handleSampleClick"
-    />
+  <div class="strain-hub-shell">
+    <WorkbenchHubLayout
+      :title="t('strain.hub.title')"
+      :subtitle="t('strain.hub.subtitle')"
+      :active="Boolean(activeTool)"
+      :active-title="currentToolTitle"
+      :stat-label="t('strain.hub.stat_label')"
+      :stat-value="tools.length"
+      :back-label="t('strain.hub.back_label')"
+      accent="blue"
+      grid-min-width="310px"
+      @back="handleBackToHub"
+    >
+      <template #header-extra>
+        <button
+          type="button"
+          class="toolbar-btn action-btn"
+          data-testid="quick-entry-btn"
+          @click="showQuickEntry = true"
+        >
+          {{ t('strain.hub.quick_entry') }}
+        </button>
+      </template>
 
-    <!-- 右侧详情区 -->
-    <section class="strain-content" :aria-label="t('strain.workspace_aria')">
-      <!-- 顶部工具栏 -->
-      <div class="top-toolbar">
-        <div class="toolbar-left">
-          <button
-            type="button"
-            class="toolbar-btn"
-            :class="{ active: currentView === 'freezer' }"
-            @click="currentView = 'freezer'"
-          >
-            {{ t('strain.toolbar.freezer_view') }}
-          </button>
-          <button
-            type="button"
-            class="toolbar-btn"
-            :class="{ active: currentView === 'stats' }"
-            @click="currentView = 'stats'"
-          >
-            {{ t('strain.toolbar.stats_view') }}
-          </button>
-          <button
-            type="button"
-            class="toolbar-btn"
-            :class="{ active: currentView === 'list' }"
-            @click="currentView = 'list'"
-          >
-            {{ t('strain.toolbar.list_view') }}
-          </button>
+      <template #grid>
+        <WorkbenchHubCard
+          v-for="tool in tools"
+          :key="tool.id"
+          :title="tool.title"
+          :description="tool.description"
+          :status="tool.status"
+          accent="blue"
+          :data-testid="`strain-hub-card-${tool.id}`"
+          @select="selectTool(tool)"
+        >
+          <template #icon>
+            <!-- 纯矢量 SVG 图标：严禁 Emoji -->
+            <svg
+              v-if="tool.id === 'storage'"
+              width="22"
+              height="22"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="#2563eb"
+              stroke-width="2.1"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="4" y="2" width="16" height="20" rx="2" />
+              <line x1="4" y1="10" x2="20" y2="10" />
+              <line x1="8" y1="6" x2="8" y2="6.01" />
+              <line x1="8" y1="14" x2="8" y2="17" />
+              <rect x="11" y="13" width="6" height="5" rx="1" />
+            </svg>
 
-          <div class="toolbar-divider"></div>
+            <svg
+              v-else-if="tool.id === 'catalog'"
+              width="22"
+              height="22"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="#059669"
+              stroke-width="2.1"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <ellipse cx="12" cy="5" rx="8" ry="3" />
+              <path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5" />
+              <path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3" />
+            </svg>
 
-          <button
-            type="button"
-            class="toolbar-btn action-btn"
-            data-testid="quick-entry-btn"
-            @click="showQuickEntry = true"
-          >
-            + 快速入库
-          </button>
+            <svg
+              v-else-if="tool.id === 'matching'"
+              width="22"
+              height="22"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="#4f46e5"
+              stroke-width="2.1"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <line x1="3" y1="9" x2="21" y2="9" />
+              <line x1="3" y1="15" x2="21" y2="15" />
+              <line x1="9" y1="3" x2="9" y2="21" />
+              <line x1="15" y1="3" x2="15" y2="21" />
+              <circle cx="12" cy="12" r="1.4" fill="#4f46e5" />
+              <circle cx="18" cy="18" r="1.4" fill="#4f46e5" />
+            </svg>
 
-          <button
-            type="button"
-            class="toolbar-btn action-btn"
-            @click="showBatchImport = true"
-          >
-            {{ t('strain.toolbar.batch_import') }}
-          </button>
+            <svg
+              v-else-if="tool.id === 'connectors'"
+              width="22"
+              height="22"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="#0284c7"
+              stroke-width="2.1"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+              <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+            </svg>
 
-          <button
-            type="button"
-            class="toolbar-btn action-btn"
-            @click="showCodeManager = true"
-          >
-            {{ t('strain.toolbar.code_manager') }}
-          </button>
-        </div>
-        <div class="toolbar-right">
-          <span class="shortcuts-hint">{{ t('strain.toolbar.shortcuts_hint') }}</span>
-        </div>
-      </div>
+            <svg
+              v-else-if="tool.id === 'analytics'"
+              width="22"
+              height="22"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="#7c3aed"
+              stroke-width="2.1"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <line x1="18" y1="20" x2="18" y2="10" />
+              <line x1="12" y1="20" x2="12" y2="4" />
+              <line x1="6" y1="20" x2="6" y2="14" />
+              <line x1="3" y1="20" x2="21" y2="20" />
+            </svg>
 
-      <!-- 内容区域 -->
-      <div class="content-area">
-        <!-- 冰箱详情 -->
-        <FreezerDetailPanel
-          v-if="currentView === 'freezer'"
-          @showSampleDetail="handleShowSampleDetail"
+            <svg
+              v-else
+              width="22"
+              height="22"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="#d97706"
+              stroke-width="2.1"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M6 3v12" />
+              <circle cx="18" cy="6" r="3" />
+              <circle cx="6" cy="18" r="3" />
+              <path d="M18 9a9 9 0 0 1-9 9" />
+            </svg>
+          </template>
+        </WorkbenchHubCard>
+      </template>
+
+      <template #workspace>
+        <StorageModule v-if="activeTool === 'storage'" />
+        <CatalogModule v-else-if="activeTool === 'catalog'" />
+        <MatchingModule v-else-if="activeTool === 'matching'" />
+        <ConnectorsModule v-else-if="activeTool === 'connectors'" />
+        <AnalyticsModule
+          v-else-if="activeTool === 'analytics'"
+          @open-matching="switchToTool('matching')"
         />
+        <TaxonomyModule v-else-if="activeTool === 'taxonomy'" />
+      </template>
+    </WorkbenchHubLayout>
 
-        <!-- 统计面板 -->
-        <StatisticsPanel v-if="currentView === 'stats'" />
-
-        <!-- 列表视图（表格） -->
-        <StrainListContainer v-if="currentView === 'list'" />
-      </div>
-    </section>
-
-    <!-- 添加冰箱对话框 -->
-    <AddFreezerDialog 
-      v-if="showAddDialog" 
-      @close="showAddDialog = false"
-      @added="handleFreezerAdded"
-    />
-
-    <!-- 批量导入对话框 -->
-    <BatchImportDialog
-      v-if="showBatchImport"
-      @close="showBatchImport = false"
-      @imported="handleBatchImported()"
-    />
-
-    <!-- 逻辑快速入库对话框（无物理库位，按需懒挂载） -->
+    <!-- 逻辑快速入库对话框（默认不挂载，按需懒挂载） -->
     <SampleEntryDialog
       v-if="showQuickEntry"
       :logical-mode="true"
@@ -106,268 +448,38 @@
       @saved="handleQuickEntrySaved"
     />
 
-    <!-- 样本详情对话框 -->
+    <!-- 全局唯一样本详情对话框 -->
     <SampleDetailDialog
       v-if="showSampleDetail && selectedSample"
+      :key="selectedSample.id"
       :record="selectedSample"
-      @close="showSampleDetail = false"
+      @close="closeSampleDetail"
       @deleted="handleSampleDeleted"
     />
-
-    <!-- 快捷键帮助对话框 -->
-    <KeyboardShortcutsHelp
-      :visible="showShortcutsHelp"
-      @close="showShortcutsHelp = false"
-    />
-
-    <!-- 编码对照表管理 -->
-    <div v-if="showCodeManager" class="code-manager-overlay" @click.self="showCodeManager = false">
-      <div class="code-manager-dialog">
-        <CodeLookupManager />
-        <button type="button" class="code-manager-close" :aria-label="t('strain.code_manager.close_aria')" @click="showCodeManager = false">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
-            <line x1="18" y1="6" x2="6" y2="18" />
-            <line x1="6" y1="6" x2="18" y2="18" />
-          </svg>
-        </button>
-      </div>
-    </div>
   </div>
 </template>
 
-<script setup lang="ts">
-import { createLogger } from '../utils/logger'
-const _log = createLogger('StrainView')
-import { ref, onMounted, onUnmounted, onActivated, onDeactivated, computed, watch } from 'vue'
-import { useI18n } from '../locales'
-import StrainSidebar from '../components/strain/StrainSidebar.vue'
-import FreezerDetailPanel from '../components/strain/FreezerDetailPanel.vue'
-import StatisticsPanel from '../components/strain/StatisticsPanel.vue'
-import StrainListContainer from '../components/strain/list/StrainListContainer.vue'
-import AddFreezerDialog from '../components/strain/AddFreezerDialog.vue'
-import BatchImportDialog from '../components/strain/BatchImportDialog.vue'
-import SampleDetailDialog from '../components/strain/SampleDetailDialog.vue'
-import SampleEntryDialog from '../components/strain/SampleEntryDialog.vue'
-import KeyboardShortcutsHelp from '../components/strain/KeyboardShortcutsHelp.vue'
-import CodeLookupManager from '../components/strain/CodeLookupManager.vue'
-import { useStrainStore } from '../stores/strain'
-import type { StrainRecord } from '../stores/strain'
-
-const strain = useStrainStore()
-const { t } = useI18n()
-const showAddDialog = ref(false)
-const showBatchImport = ref(false)
-const showQuickEntry = ref(false)
-const showShortcutsHelp = ref(false)
-const showCodeManager = ref(false)
-const currentView = ref<'freezer' | 'stats' | 'list'>('freezer')
-
-// 样本详情
-const showSampleDetail = ref(false)
-const selectedSample = computed(() => strain.activeRecord)
-
-// 自动监听详情打开
-watch(() => strain.activeRecord, (newVal) => {
-  if (newVal) showSampleDetail.value = true
-})
-
-// 关键修复：当记录数量变化（如批量删除）时，如果身处平铺视图，强制刷新物理映射
-watch(() => strain.records.length, () => {
-  if (currentView.value === 'freezer') {
-    _log.debug('[StrainView] 记录数发生变化，同步物理拓扑...')
-    strain.refreshFreezerOccupancy(false)
-  }
-})
-
-// 关键修复：当用户从列表切水平铺视图时，触发强制重绘检查
-watch(currentView, (newView) => {
-  if (newView === 'freezer') {
-    _log.debug('[StrainView] 切换至平铺视图，执行自愈刷新...')
-    strain.refreshFreezerOccupancy(false)
-  }
-})
-
-function handleFreezerAdded(freezerId: string) {
-  strain.setActiveFreezer(freezerId)
-}
-
-function handleSampleClick(record: StrainRecord) {
-  strain.setActiveRecord(record)
-}
-
-function handleShowSampleDetail(record: StrainRecord) {
-  strain.setActiveRecord(record)
-}
-
-function handleSampleDeleted() {
-  showSampleDetail.value = false
-  strain.setActiveRecord(null)
-  // 核心修复：删除请求完成后，立刻刷新物理映射状态
-  strain.refreshFreezerOccupancy(false)
-}
-
-function handleBatchImported() {
-  // 刷新统计
-  if (currentView.value === 'freezer') {
-    strain.refreshFreezerOccupancy(false)
-  }
-}
-
-function handleQuickEntrySaved() {
-  showQuickEntry.value = false
-  if (currentView.value === 'freezer') {
-    strain.refreshFreezerOccupancy(false)
-  }
-}
-
-// 快捷键支持
-function handleKeyboard(e: KeyboardEvent) {
-  // 忽略输入框中的按键
-  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
-    return
-  }
-
-  // Ctrl+N: 添加冰箱
-  if (e.ctrlKey && e.key === 'n') {
-    e.preventDefault()
-    showAddDialog.value = true
-  }
-  // Ctrl+I: 批量导入
-  if (e.ctrlKey && e.key === 'i') {
-    e.preventDefault()
-    showBatchImport.value = true
-  }
-  // Ctrl+H: 显示快捷键帮助
-  if (e.ctrlKey && e.key === 'h') {
-    e.preventDefault()
-    showShortcutsHelp.value = true
-  }
-  // Ctrl+S: 保存（浏览器默认行为）
-  if (e.ctrlKey && e.key === 's') {
-    e.preventDefault()
-    // 数据已自动保存到 localStorage
-  }
-  // Esc: 关闭对话框
-  if (e.key === 'Escape') {
-    showAddDialog.value = false
-    showBatchImport.value = false
-    showQuickEntry.value = false
-    showSampleDetail.value = false
-    showShortcutsHelp.value = false
-  }
-  // 数字键切换视图
-  if (e.key === '1') {
-    currentView.value = 'freezer'
-  }
-  if (e.key === '2') {
-    currentView.value = 'stats'
-  }
-}
-
-let isKeyboardBound = false
-
-function bindKeyboardShortcuts() {
-  if (isKeyboardBound) return
-  document.addEventListener('keydown', handleKeyboard)
-  isKeyboardBound = true
-}
-
-function unbindKeyboardShortcuts() {
-  if (!isKeyboardBound) return
-  document.removeEventListener('keydown', handleKeyboard)
-  isKeyboardBound = false
-}
-
-onMounted(() => {
-  bindKeyboardShortcuts()
-})
-
-onActivated(() => {
-  bindKeyboardShortcuts()
-})
-
-onDeactivated(() => {
-  unbindKeyboardShortcuts()
-})
-
-onUnmounted(() => {
-  unbindKeyboardShortcuts()
-})
-</script>
-
 <style scoped>
-.strain-workspace-container {
-  display: flex;
+.strain-hub-shell {
   height: 100%;
-  background: #f8fafc;
-  overflow: hidden;
-}
-
-.strain-content {
-  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  min-width: 0;
-  overflow: hidden;
-}
-
-/* 顶部工具栏 */
-.top-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: white;
-  padding: 12px 20px;
-  border-bottom: 1px solid #e2e8f0;
-  flex-shrink: 0;
-  z-index: 10;
-}
-
-/* 内容区域 */
-.content-area {
-  flex: 1;
-  overflow: auto;
-  background: #f8fafc;
-  padding: 20px;
-}
-
-.toolbar-left {
-  display: flex;
-  gap: 12px;
 }
 
 .toolbar-btn {
-  padding: 8px 16px;
-  background: white;
+  padding: 6px 14px;
+  background: #ffffff;
   border: 1px solid #e2e8f0;
   border-radius: 6px;
-  font-size: 0.85rem;
+  font-size: 0.82rem;
   font-weight: 600;
   color: #64748b;
   cursor: pointer;
-  transition: transform 0.2s, opacity 0.2s; backface-visibility: hidden; -webkit-backface-visibility: hidden;
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-
-.toolbar-btn:hover {
-  background: #f1f5f9;
-  color: #1e293b;
-}
-
-.toolbar-btn.active {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: white;
-  
-}
-
-.toolbar-divider {
-  width: 1px;
-  height: 24px;
-  background: #e2e8f0;
-  margin: 0 4px;
+  transition: background-color 0.16s, border-color 0.16s, color 0.16s;
 }
 
 .action-btn {
@@ -379,73 +491,5 @@ onUnmounted(() => {
 .action-btn:hover {
   background: #dbeafe;
   border-color: #2563eb;
-}
-
-.toolbar-right {
-  flex: 1;
-  display: flex;
-  justify-content: flex-end;
-}
-
-/* 快捷键提示 */
-.shortcuts-hint {
-  background: rgba(15, 23, 42, 0.8);
-  color: white;
-  padding: 6px 12px;
-  border-radius: 6px;
-  font-size: 0.7rem;
-  /* backdrop-filter removed to fix WebEngine flickering */
-  white-space: nowrap;
-}
-
-.hint-text {
-  font-weight: 500;
-  letter-spacing: 0.02em;
-}
-
-/* 编码管理弹窗 */
-.code-manager-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(15, 23, 42, 0.5);
-  z-index: 1000;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.code-manager-dialog {
-  background: white;
-  border-radius: 14px;
-  width: 750px;
-  max-width: 90vw;
-  max-height: 80vh;
-  overflow: hidden;
-  
-  position: relative;
-}
-
-.code-manager-close {
-  position: absolute;
-  top: 14px;
-  right: 14px;
-  background: #f1f5f9;
-  border: none;
-  font-size: 1.1rem;
-  color: #64748b;
-  cursor: pointer;
-  width: 32px;
-  height: 32px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 8px;
-  z-index: 10;
-  transition: transform 0.2s, opacity 0.2s; backface-visibility: hidden; -webkit-backface-visibility: hidden;
-}
-
-.code-manager-close:hover {
-  background: #f1f5f9;
-  color: #1e293b;
 }
 </style>

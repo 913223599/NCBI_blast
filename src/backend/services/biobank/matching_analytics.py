@@ -1,0 +1,687 @@
+# -*- coding: utf-8 -*-
+"""
+噬菌体-宿主配型谱分析引擎：
+- 点滴法裂解等级与分值映射
+- 液体裂解 OD600 生长曲线梯形法 AUC 与生长抑制率计算
+- 复孔聚合与基于 UPGMA 的二维配型矩阵构建
+- 宿主覆盖度统计、难治宿主识别与确定性贪心集合覆盖鸡尾酒推荐
+"""
+from __future__ import annotations
+
+import csv
+import io
+import math
+import statistics
+from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Set, Tuple
+
+import numpy as np
+
+from ....core.bio_runtime.upgma import upgma_cluster_from_distance
+
+SPOT_GRADE_TO_SCORE: Dict[str, int] = {
+    "CL": 4,
+    "+++": 4,
+    "++": 3,
+    "+": 2,
+    "±": 1,
+    "+/-": 1,
+    "-": 0,
+}
+
+ALLOWED_MATRIX_METRICS: Tuple[str, ...] = (
+    "lysis_score",
+    "eop",
+    "growth_inhibition_pct",
+    "auc_ratio",
+    "plaque_diameter_mm",
+    "halo_diameter_mm",
+)
+
+ALLOWED_AGGREGATIONS: Tuple[str, ...] = ("mean", "max", "median", "latest")
+
+
+class AssayStoreProtocol(Protocol):
+    """配型测定存储抽象协议，解耦分析模块与存储实现。"""
+
+    def list_assays(
+        self,
+        panel_id: Optional[str] = None,
+        phage_sample_id: Optional[str] = None,
+        host_strain_id: Optional[str] = None,
+        host_name: Optional[str] = None,
+        source_type: Optional[str] = None,
+        limit: int = 5000,
+    ) -> List[Dict[str, Any]]: ...
+
+    def get_record_names_by_ids(self, record_ids: Sequence[str]) -> Dict[str, str]: ...
+
+
+def normalize_spot_grade_and_score(
+    spot_grade: Optional[str],
+    lysis_score: Any = None,
+) -> Tuple[Optional[str], int]:
+    """规范化点滴法等级并推导裂解分；显式传入有效 lysis_score 时优先保留。"""
+    cleaned_grade = str(spot_grade).strip() if spot_grade is not None and str(spot_grade).strip() else None
+    if cleaned_grade is not None and cleaned_grade.upper() == "CL":
+        cleaned_grade = "CL"
+
+    if lysis_score is not None and lysis_score != "":
+        return cleaned_grade, int(float(lysis_score))
+
+    if cleaned_grade is not None:
+        lookup_key = cleaned_grade.upper() if cleaned_grade.upper() == "CL" else cleaned_grade
+        if lookup_key in SPOT_GRADE_TO_SCORE:
+            return cleaned_grade, SPOT_GRADE_TO_SCORE[lookup_key]
+
+    return cleaned_grade, 0
+
+
+def _extract_xy_series(
+    raw_points: Any,
+    *,
+    time_keys: Tuple[str, ...],
+    value_keys: Tuple[str, ...],
+    allow_missing_value: bool = False,
+) -> List[Tuple[float, float]]:
+    """从点列表中提取并按时间排序的有限 (t, od) 序列。"""
+    if not isinstance(raw_points, Sequence) or isinstance(raw_points, (str, bytes)):
+        return []
+
+    parsed: List[Tuple[float, float]] = []
+    for idx, item in enumerate(raw_points):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"OD 曲线第 {idx + 1} 个数据点格式无效")
+        t_val = _pick_first_present(item, time_keys)
+        y_val = _pick_first_present(item, value_keys)
+        if y_val is None or y_val == "":
+            if allow_missing_value:
+                continue
+            raise ValueError(f"OD 曲线第 {idx + 1} 个数据点缺少吸光度数值")
+        if t_val is None or t_val == "":
+            raise ValueError(f"OD 曲线第 {idx + 1} 个数据点缺少时间值")
+        t_num = float(t_val)
+        y_num = float(y_val)
+        if not (math.isfinite(t_num) and math.isfinite(y_num)):
+            raise ValueError(f"OD 曲线第 {idx + 1} 个数据点包含 NaN 或 Inf")
+        parsed.append((t_num, y_num))
+
+    parsed.sort(key=lambda pair: pair[0])
+    return parsed
+
+
+def _pick_first_present(item: Mapping[str, Any], keys: Sequence[str]) -> Any:
+    for key in keys:
+        if key in item and item[key] is not None:
+            return item[key]
+    return None
+
+
+def _trapezoidal_auc(points: Sequence[Tuple[float, float]]) -> float:
+    """使用标准梯形法则计算时间-OD 曲线下面积。"""
+    if len(points) < 2:
+        raise ValueError("OD 曲线有效时间点不足 2 个，无法计算 AUC")
+    if points[-1][0] <= points[0][0]:
+        raise ValueError("OD 曲线时间跨度必须大于 0")
+    total = 0.0
+    for (t1, y1), (t2, y2) in zip(points, points[1:]):
+        total += 0.5 * (y1 + y2) * (t2 - t1)
+    return float(total)
+
+
+def compute_od_curve_metrics(
+    treated_points: Sequence[Mapping[str, Any]],
+    control_points: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    计算液体裂解动力学曲线指标（支持分离式与合并式两种点格式）。
+
+    - 格式 A: treated_points=[{"t": 0.0, "od": 0.1}, ...], control_points=[{"t": 0.0, "od": 0.5}, ...]
+    - 格式 B: treated_points=[{"time_h": 0.0, "treated_od": 0.1, "control_od": 0.5}, ...]
+    """
+    treated_series = _extract_xy_series(
+        treated_points,
+        time_keys=("t", "time_h", "time"),
+        value_keys=("od", "treated_od", "value"),
+        allow_missing_value=False,
+    )
+    if len(treated_series) < 2:
+        raise ValueError("处理组 OD 曲线有效时间点不足 2 个，无法计算 AUC")
+
+    auc_treated = _trapezoidal_auc(treated_series)
+
+    if control_points is not None:
+        control_series = _extract_xy_series(
+            control_points,
+            time_keys=("t", "time_h", "time"),
+            value_keys=("od", "control_od", "value"),
+            allow_missing_value=True,
+        )
+    else:
+        control_series = _extract_xy_series(
+            treated_points,
+            time_keys=("time_h", "t", "time"),
+            value_keys=("control_od",),
+            allow_missing_value=True,
+        )
+
+    auc_control: Optional[float] = None
+    auc_ratio: Optional[float] = None
+    growth_inhibition_pct: Optional[float] = None
+
+    if len(control_series) >= 2 and control_series[-1][0] > control_series[0][0]:
+        auc_control_val = _trapezoidal_auc(control_series)
+        auc_control = round(auc_control_val, 6)
+        if auc_control_val > 0.0:
+            ratio_val = auc_treated / auc_control_val
+            auc_ratio = round(ratio_val, 6)
+            growth_inhibition_pct = round((1.0 - ratio_val) * 100.0, 4)
+
+    return {
+        "auc_treated": round(auc_treated, 6),
+        "auc_control": auc_control,
+        "auc_ratio": auc_ratio,
+        "growth_inhibition_pct": growth_inhibition_pct,
+        "treated_point_count": len(treated_series),
+        "control_point_count": len(control_series),
+    }
+
+
+def _aggregate_numeric_values(values: Sequence[float], aggregation: str, *, as_int: bool) -> Any:
+    if not values:
+        return None
+    if aggregation == "mean":
+        agg = sum(values) / len(values)
+    elif aggregation == "max":
+        agg = max(values)
+    elif aggregation == "median":
+        agg = float(statistics.median(values))
+    elif aggregation == "latest":
+        agg = float(values[-1])
+    else:
+        raise ValueError(f"不支持的复孔聚合方式: {aggregation}")
+
+    if as_int and float(agg).is_integer():
+        return int(agg)
+    return round(float(agg), 4)
+
+
+def _resolve_phage_labels(
+    assays: Sequence[Mapping[str, Any]],
+    store: AssayStoreProtocol,
+) -> Tuple[List[str], Dict[str, str]]:
+    """解析矩阵行 ID 与防重名行标签。"""
+    unique_pids = sorted({str(a["phage_sample_id"]) for a in assays})
+    record_names = store.get_record_names_by_ids(unique_pids)
+
+    raw_names: Dict[str, str] = {}
+    for assay in assays:
+        pid = str(assay["phage_sample_id"])
+        if pid in raw_names:
+            continue
+        rec_name = record_names.get(pid)
+        assay_pname = str(assay.get("phage_name") or "").strip()
+        fallback = pid[4:] if pid.startswith("ext:") else pid
+        raw_names[pid] = rec_name or assay_pname or fallback
+
+    counts: Dict[str, int] = {}
+    for pid in unique_pids:
+        base = raw_names.get(pid, pid)
+        counts[base] = counts.get(base, 0) + 1
+
+    pid_to_label: Dict[str, str] = {}
+    for pid in unique_pids:
+        base = raw_names.get(pid, pid)
+        pid_to_label[pid] = f"{base} ({pid[:6]})" if counts[base] > 1 else base
+
+    ordered_pids = sorted(unique_pids, key=lambda p: (pid_to_label[p], p))
+    return ordered_pids, pid_to_label
+
+
+def _resolve_host_columns(
+    assays: Sequence[Mapping[str, Any]],
+) -> Tuple[List[str], List[str], List[str], Dict[str, int]]:
+    """收集并按物种与宿主名排序矩阵列信息。"""
+    host_species_map: Dict[str, str] = {}
+    host_id_map: Dict[str, str] = {}
+
+    for assay in assays:
+        h_name = str(assay["host_name"]).strip()
+        h_species = str(assay.get("host_species") or "").strip()
+        h_strain_id = str(assay.get("host_strain_id") or "").strip()
+        if h_name not in host_species_map or (h_species and not host_species_map[h_name]):
+            host_species_map[h_name] = h_species
+        if h_name not in host_id_map or (h_strain_id and host_id_map[h_name].startswith("ext:")):
+            host_id_map[h_name] = h_strain_id or f"ext:{h_name}"
+
+    col_labels = sorted(host_species_map.keys(), key=lambda h: (host_species_map[h], h))
+    col_groups = [host_species_map[h] for h in col_labels]
+    col_ids = [host_id_map[h] for h in col_labels]
+    col_index = {h: idx for idx, h in enumerate(col_labels)}
+    return col_ids, col_labels, col_groups, col_index
+
+
+def _build_cell_meta(cell_assays: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    if not cell_assays:
+        return {
+            "count": 0,
+            "assay_ids": [],
+            "spot_grade": None,
+            "lysis_score": None,
+            "eop": None,
+            "growth_inhibition_pct": None,
+            "auc_ratio": None,
+            "moi": None,
+            "is_verified": False,
+        }
+    latest = cell_assays[-1]
+    return {
+        "count": len(cell_assays),
+        "assay_ids": [str(a["id"]) for a in cell_assays],
+        "spot_grade": latest.get("spot_grade"),
+        "lysis_score": latest.get("lysis_score"),
+        "eop": latest.get("eop"),
+        "growth_inhibition_pct": latest.get("growth_inhibition_pct"),
+        "auc_ratio": latest.get("auc_ratio"),
+        "moi": latest.get("moi"),
+        "is_verified": all(bool(a.get("is_verified", 1)) for a in cell_assays),
+    }
+
+
+def _apply_upgma_reordering(
+    row_ids: List[str],
+    row_labels: List[str],
+    col_ids: List[str],
+    col_labels: List[str],
+    col_groups: List[str],
+    values: List[List[Any]],
+    cell_meta: List[List[Dict[str, Any]]],
+    *,
+    cluster_rows: bool,
+    cluster_cols: bool,
+) -> Tuple[Optional[str], Optional[str]]:
+    """基于欧氏距离与 UPGMA 算法对矩阵行列执行聚类重排，并返回 Newick 树字符串。"""
+    row_newick: Optional[str] = None
+    col_newick: Optional[str] = None
+
+    num_matrix = np.array(
+        [[float(v) if v is not None else 0.0 for v in row] for row in values],
+        dtype=np.float64,
+    )
+
+    if cluster_rows and len(row_ids) >= 2:
+        r_count = len(row_ids)
+        dist_r = np.zeros((r_count, r_count), dtype=np.float64)
+        for i in range(r_count):
+            for j in range(i + 1, r_count):
+                d = float(np.linalg.norm(num_matrix[i] - num_matrix[j]))
+                dist_r[i, j] = d
+                dist_r[j, i] = d
+        res_r = upgma_cluster_from_distance(dist_r, row_labels)
+        order_r = [int(idx) for idx in res_r["ordered_indices"]]
+        row_ids[:] = [row_ids[idx] for idx in order_r]
+        row_labels[:] = [row_labels[idx] for idx in order_r]
+        values[:] = [values[idx] for idx in order_r]
+        cell_meta[:] = [cell_meta[idx] for idx in order_r]
+        num_matrix = num_matrix[order_r, :]
+        row_newick = str(res_r["newick"])
+
+    if cluster_cols and len(col_ids) >= 2:
+        c_count = len(col_ids)
+        dist_c = np.zeros((c_count, c_count), dtype=np.float64)
+        for i in range(c_count):
+            for j in range(i + 1, c_count):
+                d = float(np.linalg.norm(num_matrix[:, i] - num_matrix[:, j]))
+                dist_c[i, j] = d
+                dist_c[j, i] = d
+        res_c = upgma_cluster_from_distance(dist_c, col_labels)
+        order_c = [int(idx) for idx in res_c["ordered_indices"]]
+        col_ids[:] = [col_ids[idx] for idx in order_c]
+        col_labels[:] = [col_labels[idx] for idx in order_c]
+        col_groups[:] = [col_groups[idx] for idx in order_c]
+        for r_idx in range(len(values)):
+            values[r_idx] = [values[r_idx][idx] for idx in order_c]
+            cell_meta[r_idx] = [cell_meta[r_idx][idx] for idx in order_c]
+        col_newick = str(res_c["newick"])
+
+    return row_newick, col_newick
+
+
+def _render_matrix_csv(row_labels: Sequence[str], col_labels: Sequence[str], values: Sequence[Sequence[Any]]) -> str:
+    if not row_labels or not col_labels:
+        return ""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(["Phage", *col_labels])
+    for r_lbl, r_vals in zip(row_labels, values):
+        writer.writerow([r_lbl, *[("" if v is None else v) for v in r_vals]])
+    return buf.getvalue().strip()
+
+
+def build_matching_matrix(
+    store: AssayStoreProtocol,
+    *,
+    panel_id: Optional[str] = None,
+    metric: str = "lysis_score",
+    aggregation: str = "mean",
+    phage_ids: Optional[Sequence[str]] = None,
+    host_species: Optional[str] = None,
+    cluster_rows: bool = False,
+    cluster_cols: bool = False,
+) -> Dict[str, Any]:
+    """构建噬菌体(行) x 宿主菌(列)配型热图矩阵与聚类排序结果。"""
+    if metric not in ALLOWED_MATRIX_METRICS:
+        raise ValueError(f"不支持的矩阵指标: {metric}")
+    if aggregation not in ALLOWED_AGGREGATIONS:
+        raise ValueError(f"不支持的复孔聚合策略: {aggregation}")
+
+    raw_assays = store.list_assays(panel_id=panel_id, limit=50000)
+    pid_filter = {p.strip() for p in (phage_ids or []) if p and p.strip()}
+    species_filter = host_species.strip().lower() if host_species and host_species.strip() else None
+
+    filtered: List[Dict[str, Any]] = []
+    for assay in raw_assays:
+        if pid_filter and str(assay.get("phage_sample_id") or "") not in pid_filter:
+            continue
+        if species_filter is not None and str(assay.get("host_species") or "").strip().lower() != species_filter:
+            continue
+        filtered.append(assay)
+
+    if not filtered:
+        return {
+            "panel_id": panel_id,
+            "metric": metric,
+            "aggregation": aggregation,
+            "row_labels": [],
+            "row_ids": [],
+            "col_labels": [],
+            "col_ids": [],
+            "col_groups": [],
+            "values": [],
+            "cell_meta": [],
+            "matrix_csv": "",
+            "row_newick": None,
+            "col_newick": None,
+            "assay_count": 0,
+        }
+
+    # 按时间正序保证 latest 聚合取最后一条
+    filtered.sort(key=lambda a: (str(a.get("updated_at") or ""), str(a.get("created_at") or ""), str(a.get("id") or "")))
+
+    row_ids, pid_to_label = _resolve_phage_labels(filtered, store)
+    row_labels = [pid_to_label[pid] for pid in row_ids]
+    row_index = {pid: idx for idx, pid in enumerate(row_ids)}
+
+    col_ids, col_labels, col_groups, col_index = _resolve_host_columns(filtered)
+
+    buckets: List[List[List[Dict[str, Any]]]] = [[[] for _ in col_labels] for _ in row_ids]
+    for assay in filtered:
+        r_idx = row_index[str(assay["phage_sample_id"])]
+        c_idx = col_index[str(assay["host_name"]).strip()]
+        buckets[r_idx][c_idx].append(assay)
+
+    values: List[List[Any]] = []
+    cell_meta: List[List[Dict[str, Any]]] = []
+    for r_idx in range(len(row_ids)):
+        row_vals: List[Any] = []
+        row_meta: List[Dict[str, Any]] = []
+        for c_idx in range(len(col_labels)):
+            cell_assays = buckets[r_idx][c_idx]
+            nums = [float(a[metric]) for a in cell_assays if a.get(metric) is not None]
+            row_vals.append(_aggregate_numeric_values(nums, aggregation, as_int=(metric == "lysis_score")))
+            row_meta.append(_build_cell_meta(cell_assays))
+        values.append(row_vals)
+        cell_meta.append(row_meta)
+
+    row_newick, col_newick = _apply_upgma_reordering(
+        row_ids,
+        row_labels,
+        col_ids,
+        col_labels,
+        col_groups,
+        values,
+        cell_meta,
+        cluster_rows=cluster_rows,
+        cluster_cols=cluster_cols,
+    )
+
+    return {
+        "panel_id": panel_id,
+        "metric": metric,
+        "aggregation": aggregation,
+        "row_labels": row_labels,
+        "row_ids": row_ids,
+        "col_labels": col_labels,
+        "col_ids": col_ids,
+        "col_groups": col_groups,
+        "values": values,
+        "cell_meta": cell_meta,
+        "matrix_csv": _render_matrix_csv(row_labels, col_labels, values),
+        "row_newick": row_newick,
+        "col_newick": col_newick,
+        "assay_count": len(filtered),
+    }
+
+
+def _is_cell_positive(
+    cell_assays: Sequence[Mapping[str, Any]],
+    *,
+    min_lysis_score: int,
+    min_eop: float,
+) -> bool:
+    for assay in cell_assays:
+        score = assay.get("lysis_score")
+        eop = assay.get("eop")
+        if score is not None and int(score) >= min_lysis_score:
+            return True
+        if eop is not None and float(eop) >= min_eop:
+            return True
+    return False
+
+
+def _run_greedy_set_cover(
+    phage_covered: Dict[str, Set[str]],
+    phage_meta_map: Dict[str, Dict[str, Any]],
+    host_name_map: Dict[str, str],
+    total_hosts: int,
+) -> Dict[str, Any]:
+    """执行确定性贪心集合覆盖，求解覆盖最大阳性宿主集合的最简噬菌体组合。"""
+    coverable: Set[str] = set()
+    for covered_set in phage_covered.values():
+        coverable.update(covered_set)
+
+    uncovered = set(coverable)
+    covered_so_far: Set[str] = set()
+    used_phages: Set[str] = set()
+    steps: List[Dict[str, Any]] = []
+
+    step_num = 1
+    while uncovered:
+        candidates: List[Tuple[int, int, float, str, Set[str]]] = []
+        for pid, cov_set in phage_covered.items():
+            if pid in used_phages:
+                continue
+            gain = cov_set & uncovered
+            if not gain:
+                continue
+            stat = phage_meta_map[pid]
+            mean_score = float(stat["mean_lysis_score"]) if stat["mean_lysis_score"] is not None else -1.0
+            candidates.append((len(gain), len(cov_set), mean_score, pid, gain))
+
+        if not candidates:
+            break
+
+        # 确定性排序：优先增益最多 -> 总覆盖最多 -> 平均裂解分最高 -> phage_sample_id 字典序
+        candidates.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
+        _, _, _, best_pid, best_gain = candidates[0]
+
+        used_phages.add(best_pid)
+        uncovered -= best_gain
+        covered_so_far |= best_gain
+
+        steps.append(
+            {
+                "step": step_num,
+                "phage_sample_id": best_pid,
+                "phage_name": phage_meta_map[best_pid]["phage_name"],
+                "newly_covered_hosts": sorted(host_name_map[h] for h in best_gain),
+                "newly_covered_count": len(best_gain),
+                "cumulative_covered": len(covered_so_far),
+                "total_hosts": total_hosts,
+                "cumulative_coverage_pct": round((len(covered_so_far) / total_hosts) * 100.0, 2) if total_hosts else 0.0,
+            }
+        )
+        step_num += 1
+
+    return {
+        "steps": steps,
+        "phage_ids": [s["phage_sample_id"] for s in steps],
+        "total_covered": len(covered_so_far),
+        "total_hosts": total_hosts,
+        "coverage_pct": round((len(covered_so_far) / total_hosts) * 100.0, 2) if total_hosts else 0.0,
+    }
+
+
+def compute_coverage_and_set_cover(
+    store: AssayStoreProtocol,
+    *,
+    panel_id: Optional[str] = None,
+    min_lysis_score: int = 2,
+    min_eop: float = 0.01,
+) -> Dict[str, Any]:
+    """基于真实配型测定计算噬菌体覆盖度、难治宿主清单与贪心集合覆盖鸡尾酒推荐。"""
+    assays = store.list_assays(panel_id=panel_id, limit=50000)
+    if not assays:
+        return {
+            "panel_id": panel_id,
+            "min_lysis_score": min_lysis_score,
+            "min_eop": min_eop,
+            "total_phages": 0,
+            "total_hosts": 0,
+            "total_assays": 0,
+            "positive_assays": 0,
+            "covered_hosts_count": 0,
+            "total_covered": 0,
+            "coverage_pct": 0.0,
+            "phage_stats": [],
+            "host_stats": [],
+            "refractory_hosts": [],
+            "recommended_set": {
+                "steps": [],
+                "phage_ids": [],
+                "total_covered": 0,
+                "total_hosts": 0,
+                "coverage_pct": 0.0,
+            },
+        }
+
+    row_ids, pid_to_label = _resolve_phage_labels(assays, store)
+    all_hosts = sorted({str(a["host_name"]).strip() for a in assays})
+    total_hosts = len(all_hosts)
+
+    pair_buckets: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    host_meta: Dict[str, Dict[str, Optional[str]]] = {}
+    for assay in assays:
+        pid = str(assay["phage_sample_id"])
+        h_name = str(assay["host_name"]).strip()
+        pair_buckets.setdefault((pid, h_name), []).append(assay)
+        if h_name not in host_meta:
+            host_meta[h_name] = {
+                "host_strain_id": assay.get("host_strain_id"),
+                "host_species": assay.get("host_species"),
+            }
+        elif assay.get("host_strain_id") and not host_meta[h_name].get("host_strain_id"):
+            host_meta[h_name]["host_strain_id"] = assay.get("host_strain_id")
+
+    phage_covered: Dict[str, Set[str]] = {pid: set() for pid in row_ids}
+    host_covering: Dict[str, Set[str]] = {h: set() for h in all_hosts}
+    phage_scores: Dict[str, List[float]] = {pid: [] for pid in row_ids}
+    phage_eops: Dict[str, List[float]] = {pid: [] for pid in row_ids}
+    phage_tested: Dict[str, Set[str]] = {pid: set() for pid in row_ids}
+    host_tested: Dict[str, Set[str]] = {h: set() for h in all_hosts}
+
+    for (pid, h_name), cell_assays in pair_buckets.items():
+        phage_tested[pid].add(h_name)
+        host_tested[h_name].add(pid)
+        scores = [float(a["lysis_score"]) for a in cell_assays if a.get("lysis_score") is not None]
+        eops = [float(a["eop"]) for a in cell_assays if a.get("eop") is not None]
+        if scores:
+            phage_scores[pid].append(max(scores))
+        if eops:
+            phage_eops[pid].append(max(eops))
+        if _is_cell_positive(cell_assays, min_lysis_score=min_lysis_score, min_eop=min_eop):
+            phage_covered[pid].add(h_name)
+            host_covering[h_name].add(pid)
+
+    phage_stats: List[Dict[str, Any]] = []
+    phage_meta_map: Dict[str, Dict[str, Any]] = {}
+    for pid in row_ids:
+        cov_cnt = len(phage_covered[pid])
+        scores_list = phage_scores[pid]
+        eops_list = phage_eops[pid]
+        mean_score = round(sum(scores_list) / len(scores_list), 4) if scores_list else None
+        mean_eop = round(sum(eops_list) / len(eops_list), 4) if eops_list else None
+        stat = {
+            "phage_sample_id": pid,
+            "phage_name": pid_to_label[pid],
+            "covered_hosts_count": cov_cnt,
+            "tested_hosts_count": len(phage_tested[pid]),
+            "total_hosts": total_hosts,
+            "coverage_rate": round(cov_cnt / total_hosts, 4) if total_hosts else 0.0,
+            "coverage_pct": round((cov_cnt / total_hosts) * 100.0, 2) if total_hosts else 0.0,
+            "mean_lysis_score": mean_score,
+            "mean_eop": mean_eop,
+        }
+        phage_stats.append(stat)
+        phage_meta_map[pid] = stat
+
+    phage_stats.sort(
+        key=lambda item: (
+            -int(item["covered_hosts_count"]),
+            -(float(item["mean_lysis_score"]) if item["mean_lysis_score"] is not None else -1.0),
+            str(item["phage_name"]),
+            str(item["phage_sample_id"]),
+        )
+    )
+
+    host_stats: List[Dict[str, Any]] = []
+    refractory_hosts: List[Dict[str, Any]] = []
+    for h_name in all_hosts:
+        cov_p_cnt = len(host_covering[h_name])
+        is_ref = cov_p_cnt == 0
+        h_stat = {
+            "host_name": h_name,
+            "host_strain_id": host_meta[h_name].get("host_strain_id"),
+            "host_species": host_meta[h_name].get("host_species"),
+            "covering_phages_count": cov_p_cnt,
+            "tested_phages_count": len(host_tested[h_name]),
+            "is_refractory": is_ref,
+        }
+        host_stats.append(h_stat)
+        if is_ref:
+            refractory_hosts.append(h_stat)
+
+    host_name_map = {h: h for h in all_hosts}
+    recommended_set = _run_greedy_set_cover(phage_covered, phage_meta_map, host_name_map, total_hosts)
+    covered_hosts_count = sum(1 for h in all_hosts if host_covering[h])
+    positive_assays = sum(
+        1
+        for assay in assays
+        if _is_cell_positive([assay], min_lysis_score=min_lysis_score, min_eop=min_eop)
+    )
+
+    return {
+        "panel_id": panel_id,
+        "min_lysis_score": min_lysis_score,
+        "min_eop": min_eop,
+        "total_phages": len(row_ids),
+        "total_hosts": total_hosts,
+        "total_assays": len(assays),
+        "positive_assays": positive_assays,
+        "covered_hosts_count": covered_hosts_count,
+        "total_covered": covered_hosts_count,
+        "coverage_pct": round((covered_hosts_count / total_hosts) * 100.0, 2) if total_hosts else 0.0,
+        "phage_stats": phage_stats,
+        "host_stats": host_stats,
+        "refractory_hosts": refractory_hosts,
+        "recommended_set": recommended_set,
+    }

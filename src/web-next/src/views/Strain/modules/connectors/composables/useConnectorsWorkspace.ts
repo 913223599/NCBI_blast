@@ -1,0 +1,278 @@
+/**
+ * 在线文档与数据插件子工作台状态管理与桥接协调 (useConnectorsWorkspace)
+ * 集中管理插件列表、连接器实例、同步历史与离线快照、远程清单及弹窗抽屉生命周期。
+ */
+import { ref } from 'vue'
+import { getBridge } from '../../../../../bridge'
+import type {
+  BiobankConnectorRecord,
+  BiobankPluginItem,
+  BiobankSyncRun,
+  RemoteCatalogPluginEntry,
+} from '../../../../../bridge/domains/biobankConnectors'
+import type { MatchingPanel } from '../../../../../bridge/domains/biobankMatching'
+import { useConfirmDialog } from '../../../../../composables/useConfirmDialog'
+import { useAppStore } from '../../../../../stores/app'
+import { useStrainStore } from '../../../../../stores/strain'
+import { createLogger } from '../../../../../utils/logger'
+
+const log = createLogger('BiobankConnectors')
+
+export type ConnectorsWorkspaceTab = 'sources' | 'plugins' | 'snapshots'
+
+export interface BridgeResultLike {
+  success?: boolean
+  error?: string
+}
+
+export function hasBridgeError(res: BridgeResultLike | null | undefined): string | null {
+  if (!res) return '服务未返回有效响应'
+  if (res.success === false || res.error) {
+    return res.error || '操作失败'
+  }
+  return null
+}
+
+export function useConnectorsWorkspace() {
+  const appStore = useAppStore()
+  const strainStore = useStrainStore()
+  const confirmDialog = useConfirmDialog()
+
+  // 核心工作台状态
+  const plugins = ref<BiobankPluginItem[]>([])
+  const connectors = ref<BiobankConnectorRecord[]>([])
+  const syncRuns = ref<BiobankSyncRun[]>([])
+  const remoteCatalogUrl = ref<string>('')
+  const remoteCatalogItems = ref<RemoteCatalogPluginEntry[]>([])
+  const activeTab = ref<ConnectorsWorkspaceTab>('sources')
+  const editingConnector = ref<BiobankConnectorRecord | null>(null)
+  const syncTargetConnector = ref<BiobankConnectorRecord | null>(null)
+  const selectedSnapshot = ref<Record<string, unknown> | null>(null)
+  const loading = ref<boolean>(false)
+
+  // 辅助 UI 状态
+  const configModalOpen = ref<boolean>(false)
+  const presetPluginId = ref<string>('')
+  const testingConnectorId = ref<string>('')
+  const selectedSnapshotRun = ref<BiobankSyncRun | null>(null)
+  const matchingPanels = ref<MatchingPanel[]>([])
+
+  async function loadPlugins(): Promise<void> {
+    const res = await getBridge().listBiobankPlugins()
+    const err = hasBridgeError(res)
+    if (err) {
+      log.warn('加载插件列表失败:', err)
+      return
+    }
+    plugins.value = Array.isArray(res.plugins) ? res.plugins : []
+  }
+
+  async function loadConnectors(): Promise<void> {
+    const res = await getBridge().listBiobankConnectors()
+    const err = hasBridgeError(res)
+    if (err) {
+      log.warn('加载连接器列表失败:', err)
+      return
+    }
+    connectors.value = Array.isArray(res.connectors) ? res.connectors : []
+  }
+
+  async function loadSyncRuns(): Promise<void> {
+    const res = await getBridge().listBiobankSyncRuns(undefined, 50)
+    const err = hasBridgeError(res)
+    if (err) {
+      log.warn('加载同步审计记录失败:', err)
+      return
+    }
+    syncRuns.value = Array.isArray(res.runs) ? res.runs : []
+  }
+
+  async function loadMatchingPanels(): Promise<void> {
+    try {
+      const res = await getBridge().listMatchingPanels()
+      if (Array.isArray(res?.items)) {
+        matchingPanels.value = res.items
+      }
+    } catch (err) {
+      log.warn('加载配型面板列表失败:', err)
+    }
+  }
+
+  async function refreshAll(): Promise<void> {
+    loading.value = true
+    try {
+      await Promise.all([loadPlugins(), loadConnectors(), loadSyncRuns(), loadMatchingPanels()])
+    } finally {
+      loading.value = false
+    }
+  }
+
+  function openCreateConnector(pluginId = ''): void {
+    editingConnector.value = null
+    presetPluginId.value = pluginId
+    configModalOpen.value = true
+  }
+
+  function openEditConnector(connector: BiobankConnectorRecord): void {
+    editingConnector.value = connector
+    presetPluginId.value = connector.plugin_id
+    configModalOpen.value = true
+  }
+
+  function closeConfigModal(): void {
+    configModalOpen.value = false
+    editingConnector.value = null
+    presetPluginId.value = ''
+  }
+
+  async function openSyncWizard(connector: BiobankConnectorRecord): Promise<void> {
+    await loadMatchingPanels()
+    syncTargetConnector.value = connector
+  }
+
+  function closeSyncWizard(): void {
+    syncTargetConnector.value = null
+  }
+
+  async function openQuickClipboardSync(): Promise<void> {
+    const existing = connectors.value.find((item) => item.plugin_id === 'clipboard_tabular' && item.enabled)
+    if (existing) {
+      await openSyncWizard(existing)
+      return
+    }
+    const clipboardPlugin = plugins.value.find((p) => p.plugin_id === 'clipboard_tabular')
+    if (clipboardPlugin && !clipboardPlugin.enabled) {
+      appStore.showNotification('剪贴板表格粘贴插件当前已停用，请先在插件市场启用', 'warning')
+      activeTab.value = 'plugins'
+      return
+    }
+    loading.value = true
+    try {
+      const res = await getBridge().createBiobankConnector({
+        plugin_id: 'clipboard_tabular',
+        name: '剪贴板表格快速同步',
+        enabled: true,
+        target_type: 'matching_assays',
+        config: { delimiter: 'auto' },
+      })
+      const err = hasBridgeError(res)
+      if (err || !res.connector) {
+        appStore.showNotification(`创建剪贴板连接器失败: ${err || '未知错误'}`, 'error')
+        openCreateConnector('clipboard_tabular')
+        return
+      }
+      await loadConnectors()
+      await openSyncWizard(res.connector)
+    } finally {
+      loading.value = false
+    }
+  }
+
+  async function testConnector(connectorId: string): Promise<void> {
+    testingConnectorId.value = connectorId
+    try {
+      const res = await getBridge().testBiobankConnector(connectorId)
+      const err = hasBridgeError(res)
+      if (err) {
+        appStore.showNotification(`连通测试失败: ${err}`, 'error')
+        return
+      }
+      if (res.ok) {
+        appStore.showNotification(res.message || '连接器连通测试通过', 'success')
+      } else {
+        appStore.showNotification(res.message || '连接器连通测试未通过', 'warning')
+      }
+    } finally {
+      testingConnectorId.value = ''
+    }
+  }
+
+  async function deleteConnector(connector: BiobankConnectorRecord): Promise<void> {
+    const confirmed = await confirmDialog.confirm({
+      title: '删除数据连接器',
+      message: `确定要删除连接器「${connector.name}」吗？该连接器关联的隔离密钥将同步销毁，已归档快照保留。`,
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!confirmed) return
+
+    const res = await getBridge().deleteBiobankConnector(connector.id)
+    const err = hasBridgeError(res)
+    if (err) {
+      appStore.showNotification(`删除失败: ${err}`, 'error')
+      return
+    }
+    appStore.showNotification(`已删除连接器「${connector.name}」`, 'success')
+    await loadConnectors()
+  }
+
+  async function handleConnectorSaved(saved: BiobankConnectorRecord): Promise<void> {
+    editingConnector.value = saved
+    await loadConnectors()
+  }
+
+  async function handleSyncCommitted(): Promise<void> {
+    syncTargetConnector.value = null
+    await Promise.all([loadConnectors(), loadSyncRuns()])
+    try {
+      await strainStore.initFromDatabase(true)
+    } catch (err) {
+      log.warn('刷新全库样本缓存失败:', err)
+    }
+  }
+
+  async function openSnapshot(run: BiobankSyncRun): Promise<void> {
+    loading.value = true
+    try {
+      const res = await getBridge().getBiobankSyncSnapshot(run.id)
+      const err = hasBridgeError(res)
+      if (err || !res.snapshot) {
+        appStore.showNotification(`读取本地快照失败: ${err || '快照文件不存在'}`, 'error')
+        return
+      }
+      selectedSnapshotRun.value = run
+      selectedSnapshot.value = res.snapshot
+    } finally {
+      loading.value = false
+    }
+  }
+
+  function closeSnapshot(): void {
+    selectedSnapshot.value = null
+    selectedSnapshotRun.value = null
+  }
+
+  return {
+    plugins,
+    connectors,
+    syncRuns,
+    remoteCatalogUrl,
+    remoteCatalogItems,
+    activeTab,
+    editingConnector,
+    syncTargetConnector,
+    selectedSnapshot,
+    loading,
+    configModalOpen,
+    presetPluginId,
+    testingConnectorId,
+    selectedSnapshotRun,
+    matchingPanels,
+    loadPlugins,
+    loadConnectors,
+    loadSyncRuns,
+    refreshAll,
+    openCreateConnector,
+    openEditConnector,
+    closeConfigModal,
+    openSyncWizard,
+    closeSyncWizard,
+    openQuickClipboardSync,
+    testConnector,
+    deleteConnector,
+    handleConnectorSaved,
+    handleSyncCommitted,
+    openSnapshot,
+    closeSnapshot,
+  }
+}

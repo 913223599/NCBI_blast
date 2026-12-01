@@ -40,9 +40,7 @@ export function useFreezerDetail() {
 
   // 对话框与悬停状态
   const showEntryDialog = ref(false)
-  const showDetailDialog = ref(false)
   const showEditDialog = ref(false)
-  const selectedSample = ref<StrainRecord | null>(null)
   const hoveredSample = ref<StrainRecord | null>(null)
   const entryPosition = ref<EntryPositionPayload | null>(null)
 
@@ -259,8 +257,7 @@ export function useFreezerDetail() {
     if (position?.sampleId) {
       const sample = strain.records.find((r) => r.id === position.sampleId)
       if (sample) {
-        selectedSample.value = sample
-        showDetailDialog.value = true
+        strain.setActiveRecord(sample)
         return
       }
     }
@@ -434,16 +431,6 @@ export function useFreezerDetail() {
     // Dialog 内已发送全局通知
   }
 
-  function closeDetail() {
-    showDetailDialog.value = false
-    selectedSample.value = null
-  }
-
-  function handleSampleDeleted() {
-    closeDetail()
-    updateBoxOccupancy()
-  }
-
   function handleOutsideClick(e: MouseEvent) {
     if (selectedIndices.value.size === 0 || isSelecting.value) return
     const target = e.target as HTMLElement
@@ -496,9 +483,7 @@ export function useFreezerDetail() {
     selectedDrawer,
     activeBoxId,
     showEntryDialog,
-    showDetailDialog,
     showEditDialog,
-    selectedSample,
     hoveredSample,
     entryPosition,
     isSelecting,
@@ -532,8 +517,6 @@ export function useFreezerDetail() {
     handleSampleSaved,
     editFreezer,
     handleFreezerUpdated,
-    handleSampleDeleted,
-    closeDetail,
     addShelf,
   }
 }

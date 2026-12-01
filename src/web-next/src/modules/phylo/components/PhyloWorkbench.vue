@@ -4,6 +4,7 @@ import SendToMenu from '../../../components/common/SendToMenu.vue'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
 import { useWorkflowBusStore, type ArtifactInput } from '../../../stores/workflowBus'
+import { recordSampleAnalysisLink } from '../../../utils/analysisLinkRecorder'
 import { createLogger } from '../../../utils/logger'
 import { usePhyloStore } from '../stores/usePhyloStore'
 import type { WorkbenchMode } from '../types/phylo'
@@ -36,6 +37,7 @@ const showExecuteHistory = ref<boolean>(false)
 const sidebarOpen = ref<boolean>(true)
 const visitedSteps = ref<Set<StepId>>(new Set(['input']))
 const upstreamBusBanner = ref<string>('')
+const trackedStrainSampleIds = ref<string[]>([])
 
 let deactivatedSnapshot: {
   step: StepId
@@ -96,6 +98,17 @@ async function consumeWorkflowPayload(): Promise<void> {
   const artifact = workflowBus.consume('phylo')
   if (!artifact) return
   try {
+    const collectedIds = new Set<string>(trackedStrainSampleIds.value)
+    if (artifact.sampleId && !artifact.sampleId.startsWith('ext:')) {
+      collectedIds.add(artifact.sampleId)
+    }
+    for (const sid of artifact.sampleIds || []) {
+      if (sid && !sid.startsWith('ext:') && !sid.startsWith('WF_') && !sid.startsWith('EXT_')) {
+        collectedIds.add(sid)
+      }
+    }
+    trackedStrainSampleIds.value = Array.from(collectedIds)
+
     if (artifact.newickText?.trim()) {
       store.loadNewickIntoViewer(artifact.newickText.trim(), null)
       goToStep('review')
@@ -163,15 +176,34 @@ watch(
 )
 
 watch(
-  () => store.currentJob?.job_id,
-  (jid) => {
-    if (jid && (store.hasTree || store.currentJob?.qc_report)) {
+  () => [store.currentJob?.job_id, store.currentJob?.status] as const,
+  ([jid, status]) => {
+    const job = store.currentJob
+    if (jid && (store.hasTree || job?.qc_report)) {
       visitedSteps.value.add('review')
       activeStep.value = 'review'
-      if (store.currentJob?.qc_report && store.workbenchMode === 'phage_taxonomy') {
+      if (job?.qc_report && store.workbenchMode === 'phage_taxonomy') {
         reviewSubTab.value = 'qc'
       }
       sidebarOpen.value = true
+    }
+    if (jid && status === 'completed' && job && trackedStrainSampleIds.value.length > 0) {
+      for (const sid of trackedStrainSampleIds.value) {
+        void recordSampleAnalysisLink({
+          sampleId: sid,
+          module: 'phylo',
+          taskId: jid,
+          taskName: job.title || jid,
+          status: 'completed',
+          resultPath: job.job_dir || '',
+          metadata: {
+            summary: {
+              resolved_track: job.resolved_track,
+              leaf_count: job.metrics?.leaf_count ?? null,
+            },
+          },
+        })
+      }
     }
   }
 )

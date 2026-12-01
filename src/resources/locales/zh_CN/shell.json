@@ -69,6 +69,7 @@
   "palette.group_tasks": "后台任务",
   "palette.group_analysis_tools": "分析子工具",
   "palette.group_studio_tools": "绘图子工具",
+  "palette.group_strain_tools": "菌毒种库模块",
   "palette.group_automation_tools": "自动化子工具",
   "palette.group_actions": "快捷动作",
   "palette.cmd_dashboard": "仪表盘首页",
