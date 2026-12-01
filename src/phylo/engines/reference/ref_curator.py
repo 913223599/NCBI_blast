@@ -475,7 +475,7 @@ class PhageReferenceCurator:
         parsed_cv = parse_checkv_quality_summary(quality_tsv)
         for cid, cv_rec in parsed_cv.items():
             if cv_rec.completeness is not None:
-                orig_acc = ascii_to_target.get(cid, cid)
+                orig_acc = str(ascii_to_target.get(cid) or cid)
                 comp_map[orig_acc] = cv_rec.completeness
 
         filtered = dict(genome_paths)

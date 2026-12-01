@@ -936,7 +936,9 @@ class StrainDBManager:
             }
 
         # 解析噬菌体展示名
-        unique_pids = sorted({row["phage_sample_id"] for row in rows})
+        unique_pids: List[str] = sorted(
+            {str(row["phage_sample_id"]) for row in rows if row["phage_sample_id"] is not None}
+        )
         pid_to_raw_name: Dict[str, str] = {}
         chunk_size = 500
         for idx in range(0, len(unique_pids), chunk_size):
@@ -947,16 +949,18 @@ class StrainDBManager:
                 tuple(chunk),
             )
             for rec in cursor.fetchall():
-                pid_to_raw_name[rec["id"]] = rec["name"] or rec["sample_code"] or rec["id"]
+                pid_to_raw_name[str(rec["id"])] = str(
+                    rec["name"] or rec["sample_code"] or rec["id"]
+                )
 
         name_counts: Dict[str, int] = {}
         for pid in unique_pids:
-            base = pid_to_raw_name.get(pid, pid)
+            base: str = pid_to_raw_name.get(pid) or pid
             name_counts[base] = name_counts.get(base, 0) + 1
 
         pid_to_label: Dict[str, str] = {}
         for pid in unique_pids:
-            base = pid_to_raw_name.get(pid, pid)
+            base = pid_to_raw_name.get(pid) or pid
             pid_to_label[pid] = f"{base} ({pid[:6]})" if name_counts[base] > 1 else base
 
         # 收集并排序列（按物种分组、宿主名称）

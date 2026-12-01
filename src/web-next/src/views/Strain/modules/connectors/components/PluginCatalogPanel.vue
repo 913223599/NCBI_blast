@@ -205,7 +205,7 @@ async function handleInstallRemote(entry: RemoteCatalogPluginEntry): Promise<voi
 <template>
   <div class="plugin-catalog-panel">
     <!-- 已安装插件列表 -->
-    <section class="panel-section">
+    <section class="wb-card installed-zone">
       <div class="section-header">
         <div>
           <h3 class="section-title">已安装能力插件</h3>
@@ -383,13 +383,13 @@ async function handleInstallRemote(entry: RemoteCatalogPluginEntry): Promise<voi
 .plugin-catalog-panel {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 16px;
 }
 
-.panel-section {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+.installed-zone,
+.extension-zone {
+  padding: 18px 20px;
+  gap: 14px;
 }
 
 .section-header {
@@ -401,14 +401,14 @@ async function handleInstallRemote(entry: RemoteCatalogPluginEntry): Promise<voi
 
 .section-title {
   margin: 0;
-  font-size: 0.94rem;
+  font-size: 0.96rem;
   font-weight: 700;
   color: #0f172a;
 }
 
 .section-desc {
-  margin: 3px 0 0;
-  font-size: 0.78rem;
+  margin: 4px 0 0;
+  font-size: 0.79rem;
   color: #64748b;
 }
 
@@ -424,7 +424,12 @@ async function handleInstallRemote(entry: RemoteCatalogPluginEntry): Promise<voi
 .plugin-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 14px;
+  gap: 16px;
+}
+
+.plugin-card {
+  padding: 16px;
+  background: #f8fafc;
 }
 
 .plugin-card.disabled {

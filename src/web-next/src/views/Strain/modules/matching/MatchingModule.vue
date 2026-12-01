@@ -307,18 +307,41 @@ onMounted(() => {
       <div v-if="!hasAssayData && !loading" class="wb-card empty-state-card">
         <h3 class="empty-title">{{ t('strain.matching.empty_title') }}</h3>
         <p class="empty-desc">{{ t('strain.matching.empty_desc') }}</p>
-        <div class="empty-actions">
-          <button type="button" class="wb-btn-primary" @click="openNewAssayDrawer">
-            + 新增测定记录
-          </button>
-          <button
-            type="button"
-            class="wb-btn-outline"
-            data-testid="goto-connectors-btn"
-            @click="goToConnectors"
-          >
-            前往在线文档与数据插件
-          </button>
+        <div class="starter-steps-grid">
+          <div class="starter-step-card">
+            <span class="step-index">方式 1</span>
+            <h4>手工录入湿实验测定</h4>
+            <p>逐条填写噬菌体、宿主菌株、点滴裂解分、EOP 与 OD600 生长曲线。</p>
+            <button type="button" class="wb-btn-primary" @click="openNewAssayDrawer">
+              + 新增测定记录
+            </button>
+          </div>
+          <div class="starter-step-card">
+            <span class="step-index">方式 2</span>
+            <h4>同步在线文档或本地表格</h4>
+            <p>支持腾讯文档企业/个人版扫码直连、剪贴板粘贴或本地 Excel 矩阵导入。</p>
+            <button
+              type="button"
+              class="wb-btn-outline"
+              data-testid="goto-connectors-btn"
+              @click="goToConnectors"
+            >
+              前往在线文档与数据插件
+            </button>
+          </div>
+          <div class="starter-step-card">
+            <span class="step-index">方式 3</span>
+            <h4>自动解析并关联菌株库</h4>
+            <p>导入前/后一键自动匹配台账中已有菌株与噬菌体实体，打通基因组联动。</p>
+            <button
+              type="button"
+              class="wb-btn-outline"
+              :disabled="resolving"
+              @click="runResolveEntities"
+            >
+              {{ resolving ? '解析中...' : '自动解析实体' }}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -471,6 +494,8 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  padding: 16px 20px 24px;
+  box-sizing: border-box;
 }
 
 .matching-topbar {
@@ -517,28 +542,66 @@ onMounted(() => {
 
 .empty-state-card {
   text-align: center;
-  padding: 36px 24px;
+  padding: 22px 20px;
   align-items: center;
+  gap: 10px;
 }
 
 .empty-title {
   margin: 0;
-  font-size: 1.05rem;
+  font-size: 1rem;
   color: #0f172a;
 }
 
 .empty-desc {
   margin: 0;
-  max-width: 560px;
-  font-size: 0.85rem;
+  max-width: 620px;
+  font-size: 0.83rem;
   color: #64748b;
 }
 
-.empty-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
+.starter-steps-grid {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
   margin-top: 6px;
+  text-align: left;
+}
+
+.starter-step-card {
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #f8fafc;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.step-index {
+  display: inline-block;
+  width: fit-content;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #2563eb;
+  background: #dbeafe;
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.starter-step-card h4 {
+  margin: 0;
+  font-size: 0.88rem;
+  color: #0f172a;
+}
+
+.starter-step-card p {
+  margin: 0;
+  font-size: 0.79rem;
+  color: #475569;
+  line-height: 1.45;
+  flex: 1;
 }
 
 .assays-toolbar {

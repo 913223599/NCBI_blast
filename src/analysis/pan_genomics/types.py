@@ -19,8 +19,8 @@ class SampleInputItem(BaseModel):
 class PanGenomicsRunRequest(BaseModel):
     """泛基因组分析请求参数"""
     samples: List[SampleInputItem]
-    identity_threshold: float = Field(0.5, description="正交聚类相似度阈值 (0.3 ~ 0.95)")
-    coverage_threshold: float = Field(0.5, description="正交聚类覆盖度阈值 (0.3 ~ 0.9)")
+    identity_threshold: float = Field(default=0.5, description="正交聚类相似度阈值 (0.3 ~ 0.95)")
+    coverage_threshold: float = Field(default=0.5, description="正交聚类覆盖度阈值 (0.3 ~ 0.9)")
     threads: Optional[int] = Field(default=None, ge=1, le=64, description="并行计算线程数")
     task_name: Optional[str] = Field(default=None, description="可选分析任务名称")
     async_mode: bool = Field(default=False, description="是否异步入队后立即返回 task_id")

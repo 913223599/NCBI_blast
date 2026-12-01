@@ -7,12 +7,17 @@ from datetime import datetime
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from fastapi.testclient import TestClient
 import pytest
 
 pytestmark = pytest.mark.offline
+
+
+def _require_dict(row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    assert row is not None
+    return row
 
 
 def test_all_task_dbs_reset_interrupted_running_queued_pending(tmp_path: Path) -> None:
@@ -31,49 +36,46 @@ def test_all_task_dbs_reset_interrupted_running_queued_pending(tmp_path: Path) -
         asm_db.update_task_progress(tid, f"step_{st}", 10.0, status=st)
 
     assert asm_db.reset_interrupted_tasks() == 3
-    assert asm_db.get_task("ASM_R")["status"] == "aborted"
-    assert asm_db.get_task("ASM_Q")["status"] == "aborted"
-    assert asm_db.get_task("ASM_P")["status"] == "aborted"
-    assert asm_db.get_task("ASM_C")["status"] == "completed"
+    assert _require_dict(asm_db.get_task("ASM_R"))["status"] == "aborted"
+    assert _require_dict(asm_db.get_task("ASM_Q"))["status"] == "aborted"
+    assert _require_dict(asm_db.get_task("ASM_P"))["status"] == "aborted"
+    assert _require_dict(asm_db.get_task("ASM_C"))["status"] == "completed"
 
-    for db_cls, filename in (
-        (AnnotationDB, "anno.db"),
-        (PhageDiscoveryDB, "phage.db"),
-        (PhageStructureDB, "ps.db"),
-        (PanGenomicsDB, "pan.db"),
-    ):
-        db = db_cls(tmp_path / filename)
-        if db_cls is AnnotationDB:
-            db.create_task("T_R", "R", "PHAGE", "auto", status="running")
-            db.create_task("T_Q", "Q", "PHAGE", "auto", status="queued")
-            db.create_task("T_P", "P", "PHAGE", "auto", status="pending")
-            db.create_task("T_C", "C", "PHAGE", "auto", status="completed")
-            db.mark_completed("T_C", {}, {})
-        elif db_cls is PhageDiscoveryDB:
-            db.create_task("T_R", "R", "m1", "v1", "cpu", False, status="running")
-            db.create_task("T_Q", "Q", "m1", "v1", "cpu", False, status="queued")
-            db.create_task("T_P", "P", "m1", "v1", "cpu", False, status="pending")
-            db.create_task("T_C", "C", "m1", "v1", "cpu", False, status="completed")
-            db.mark_completed("T_C", {}, {}, "")
-        elif db_cls is PhageStructureDB:
-            db.create_task("T_R", "R", "file", status="running")
-            db.create_task("T_Q", "Q", "file", status="queued")
-            db.create_task("T_P", "P", "file", status="pending")
-            db.create_task("T_C", "C", "file", status="completed")
-            db.mark_completed("T_C", {}, {}, "")
-        else:
-            db.create_task("T_R", "R", 2, status="running")
-            db.create_task("T_Q", "Q", 2, status="queued")
-            db.create_task("T_P", "P", 2, status="pending")
-            db.create_task("T_C", "C", 2, status="completed")
-            db.mark_completed("T_C", {}, {}, "")
+    anno_db = AnnotationDB(tmp_path / "anno.db")
+    anno_db.create_task("T_R", "R", "PHAGE", "auto", status="running")
+    anno_db.create_task("T_Q", "Q", "PHAGE", "auto", status="queued")
+    anno_db.create_task("T_P", "P", "PHAGE", "auto", status="pending")
+    anno_db.create_task("T_C", "C", "PHAGE", "auto", status="completed")
+    anno_db.mark_completed("T_C", {}, {})
 
-        reset_cnt = db.reset_interrupted_tasks()
+    pd_db = PhageDiscoveryDB(tmp_path / "phage.db")
+    pd_db.create_task("T_R", "R", "m1", "v1", "cpu", False, status="running")
+    pd_db.create_task("T_Q", "Q", "m1", "v1", "cpu", False, status="queued")
+    pd_db.create_task("T_P", "P", "m1", "v1", "cpu", False, status="pending")
+    pd_db.create_task("T_C", "C", "m1", "v1", "cpu", False, status="completed")
+    pd_db.mark_completed("T_C", {}, {}, "")
+
+    ps_db = PhageStructureDB(tmp_path / "ps.db")
+    ps_db.create_task("T_R", "R", "file", status="running")
+    ps_db.create_task("T_Q", "Q", "file", status="queued")
+    ps_db.create_task("T_P", "P", "file", status="pending")
+    ps_db.create_task("T_C", "C", "file", status="completed")
+    ps_db.mark_completed("T_C", {}, {}, "")
+
+    pan_db = PanGenomicsDB(tmp_path / "pan.db")
+    pan_db.create_task("T_R", "R", 2, status="running")
+    pan_db.create_task("T_Q", "Q", 2, status="queued")
+    pan_db.create_task("T_P", "P", 2, status="pending")
+    pan_db.create_task("T_C", "C", 2, status="completed")
+    pan_db.mark_completed("T_C", {}, {}, "")
+
+    for task_db in (anno_db, pd_db, ps_db, pan_db):
+        reset_cnt = task_db.reset_interrupted_tasks()
         assert reset_cnt == 3
-        assert db.get_task("T_R")["status"] == "cancelled"
-        assert db.get_task("T_Q")["status"] == "cancelled"
-        assert db.get_task("T_P")["status"] == "cancelled"
-        assert db.get_task("T_C")["status"] == "completed"
+        assert _require_dict(task_db.get_task("T_R"))["status"] == "cancelled"
+        assert _require_dict(task_db.get_task("T_Q"))["status"] == "cancelled"
+        assert _require_dict(task_db.get_task("T_P"))["status"] == "cancelled"
+        assert _require_dict(task_db.get_task("T_C"))["status"] == "completed"
 
     phylo_store = PhyloArchiveStore(base_dir=tmp_path / "phylo")
     for idx, st in enumerate(("running", "pending", "completed"), start=1):
@@ -159,7 +161,7 @@ def test_base_async_queue_suspend_resume_and_db_orphan_cancel(tmp_path: Path) ->
             db.create_task("ORPHAN_Q", "Orphan", 2, status="queued")
             res_orphan = await q.cancel_task("ORPHAN_Q")
             assert res_orphan["status"] == "cancelled"
-            assert db.get_task("ORPHAN_Q")["status"] == "cancelled"
+            assert _require_dict(db.get_task("ORPHAN_Q"))["status"] == "cancelled"
 
             res_ghost = await q.cancel_task("NON_EXISTENT_ID")
             assert res_ghost["status"] == "not_found"
@@ -201,7 +203,7 @@ def test_base_pausable_serial_queue_suspend_and_remove(
 
             removed = q.remove_task_from_queue("A_1")
             assert removed is True
-            assert annotation_db.get_task("A_1")["status"] == "cancelled"
+            assert _require_dict(annotation_db.get_task("A_1"))["status"] == "cancelled"
             assert q.remove_task_from_queue("MISSING_ID") is False
 
             snap_paused = q.get_queue_snapshot()
@@ -323,12 +325,14 @@ def test_api_server_reset_all_interrupted_task_dbs(
 
     api_server._reset_all_interrupted_task_dbs()
 
-    assert assembly_db.get_task("API_ASM")["status"] == "aborted"
-    assert annotation_db.get_task("API_ANNO")["status"] == "cancelled"
-    assert phage_discovery_db.get_task("API_PD")["status"] == "cancelled"
-    assert phage_structure_db.get_task("API_PS")["status"] == "cancelled"
-    assert pan_genomics_db.get_task("API_PAN")["status"] == "cancelled"
-    assert phylo_store.get_job("API_PHY").status == "failed"
+    assert _require_dict(assembly_db.get_task("API_ASM"))["status"] == "aborted"
+    assert _require_dict(annotation_db.get_task("API_ANNO"))["status"] == "cancelled"
+    assert _require_dict(phage_discovery_db.get_task("API_PD"))["status"] == "cancelled"
+    assert _require_dict(phage_structure_db.get_task("API_PS"))["status"] == "cancelled"
+    assert _require_dict(pan_genomics_db.get_task("API_PAN"))["status"] == "cancelled"
+    phy_job = phylo_store.get_job("API_PHY")
+    assert phy_job is not None
+    assert phy_job.status == "failed"
 
 
 def test_queue_pause_resume_and_not_found_cancel_routes(monkeypatch: pytest.MonkeyPatch) -> None:

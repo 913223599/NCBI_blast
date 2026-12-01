@@ -198,11 +198,15 @@ describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
       expect(card.attributes('type')).toBe('button')
     }
 
-    // 点击卡片跳转到 /strain/catalog
+    // 首页保留快速入库按钮
+    expect(wrapper.find('[data-testid="quick-entry-btn"]').exists()).toBe(true)
+
+    // 点击卡片跳转到 /strain/catalog（菌毒种台账保留快速入库按钮）
     await wrapper.find('[data-testid="strain-hub-card-catalog"]').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/strain/catalog')
     expect(wrapper.find('[data-testid="stub-catalog-module"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="quick-entry-btn"]').exists()).toBe(true)
 
     // 返回中心视图
     await wrapper.find('button.back-btn').trigger('click')
@@ -210,15 +214,17 @@ describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
     expect(router.currentRoute.value.path).toBe('/strain')
     expect(wrapper.find('[data-testid="strain-hub-card-storage"]').exists()).toBe(true)
 
-    // 直接路由直达 /strain/matching
+    // 直接路由直达 /strain/matching：不渲染无关的快速入库按钮
     await router.push('/strain/matching')
     await flushPromises()
     expect(wrapper.find('[data-testid="stub-matching-module"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="quick-entry-btn"]').exists()).toBe(false)
 
-    // ?tool=analytics 查询参数兼容
+    // ?tool=analytics 查询参数兼容：同样隐藏快速入库按钮
     await router.push('/strain?tool=analytics')
     await flushPromises()
     expect(wrapper.find('[data-testid="stub-analytics-module"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="quick-entry-btn"]').exists()).toBe(false)
 
     wrapper.unmount()
   })

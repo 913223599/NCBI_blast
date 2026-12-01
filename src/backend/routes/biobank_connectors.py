@@ -6,15 +6,19 @@ Biobank 在线文档连接器与插件管理 API 路由（薄路由层）。
 """
 from __future__ import annotations
 
+import html
 import logging
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from ...core.broadcaster import broadcaster
 from ..services.biobank.connectors.plugin_manager import ConnectorPluginManager
+from ..services.biobank.connectors.tencent_docs_browser import TencentDocsBrowserConnector
+from ..services.biobank.connectors.url_parser import parse_online_doc_url
 from ..services.biobank.sync_pipeline import BiobankSyncPipeline
 
 logger = logging.getLogger(__name__)
@@ -91,6 +95,15 @@ class OAuthUrlRequest(BaseModel):
 
 class OAuthExchangeRequest(BaseModel):
     code: str
+
+
+class ParseUrlRequest(BaseModel):
+    url: str
+
+
+class BrowserLoginRequest(BaseModel):
+    doc_url: Optional[str] = None
+    timeout_sec: int = Field(180, ge=15, le=600)
 
 
 class SyncPreviewRequest(BaseModel):
@@ -296,6 +309,98 @@ async def list_connector_sheets(connector_id: str) -> Dict[str, Any]:
     try:
         sheets = await run_in_threadpool(pipeline.list_connector_sheets, connector_id)
         return {"sheets": sheets}
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+def _render_oauth_callback_html(
+    code: Optional[str],
+    state: Optional[str],
+    error: Optional[str],
+    error_description: Optional[str],
+) -> str:
+    safe_code = html.escape(code or "")
+    safe_state = html.escape(state or "")
+    safe_err = html.escape(error or "")
+    safe_desc = html.escape(error_description or "")
+    if safe_err:
+        body = (
+            "<h2>授权未完成</h2>"
+            f"<p>错误代码：<code>{safe_err}</code></p>"
+            f"<p>说明：{safe_desc or '用户取消或权限不足'}</p>"
+            "<p>若您没有企业开放平台审批权限，可返回桌面端切换「腾讯文档扫码直连」或「剪贴板粘贴同步」。</p>"
+        )
+    elif safe_code:
+        body = (
+            "<h2>OAuth2 授权回调已接收</h2>"
+            "<p>请复制下方授权码，返回桌面应用粘贴到授权码输入框完成 Token 交换：</p>"
+            f"<pre id='oauth-code' style='padding:12px;background:#f1f5f9;border-radius:6px;user-select:all;'>{safe_code}</pre>"
+            f"<p>State 校验标识：<code>{safe_state or '-'}</code></p>"
+        )
+    else:
+        body = (
+            "<h2>OAuth2 回调地址就绪</h2>"
+            "<p>当前未携带 code 参数，可在开放平台应用回调白名单中填写本地址。</p>"
+        )
+    return (
+        "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
+        "<title>Biobank OAuth2 授权回调</title></head>"
+        "<body style='font-family:system-ui,sans-serif;max-width:640px;margin:48px auto;padding:24px;line-height:1.6;color:#1e293b;'>"
+        f"{body}"
+        "</body></html>"
+    )
+
+
+@router.get("/oauth/callback", response_class=HTMLResponse)
+async def oauth_callback(
+    code: Optional[str] = Query(None),
+    state: Optional[str] = Query(None),
+    error: Optional[str] = Query(None),
+    error_description: Optional[str] = Query(None),
+) -> HTMLResponse:
+    content = _render_oauth_callback_html(code, state, error, error_description)
+    return HTMLResponse(content=content)
+
+
+@router.post("/connectors/parse-url")
+async def parse_connector_url(req: ParseUrlRequest) -> Dict[str, Any]:
+    try:
+        parsed = parse_online_doc_url(req.url)
+        return {"ok": True, "parsed": parsed}
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.get("/connectors/{connector_id}/browser-status")
+async def get_connector_browser_status(connector_id: str) -> Dict[str, Any]:
+    pipeline = _get_sync_pipeline()
+    try:
+        conn = await run_in_threadpool(pipeline.get_connector, connector_id)
+        browser_conn = TencentDocsBrowserConnector()
+        status = await run_in_threadpool(browser_conn.get_login_status, dict(conn.get("config") or {}))
+        return {"ok": True, "status": status}
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/connectors/{connector_id}/browser-login")
+async def trigger_connector_browser_login(
+    connector_id: str,
+    req: Optional[BrowserLoginRequest] = None,
+) -> Dict[str, Any]:
+    pipeline = _get_sync_pipeline()
+    try:
+        conn = await run_in_threadpool(pipeline.get_connector, connector_id)
+        cfg = dict(conn.get("config") or {})
+        if req is not None and req.doc_url:
+            cfg["doc_url"] = req.doc_url
+        timeout_sec = req.timeout_sec if req is not None else 180
+        browser_conn = TencentDocsBrowserConnector()
+        result = await run_in_threadpool(browser_conn.launch_interactive_login, cfg, timeout_sec)
+        return result
     except Exception as exc:
         _raise_mapped_http(exc)
     return {}

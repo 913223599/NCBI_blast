@@ -8,6 +8,7 @@ import type {
   BiobankConnectorRecord,
   BiobankPluginItem,
   BiobankSyncRun,
+  BrowserLoginStatusResult,
   RemoteCatalogPluginEntry,
 } from '../../../../../bridge/domains/biobankConnectors'
 import type { MatchingPanel } from '../../../../../bridge/domains/biobankMatching'
@@ -54,6 +55,8 @@ export function useConnectorsWorkspace() {
   const configModalOpen = ref<boolean>(false)
   const presetPluginId = ref<string>('')
   const testingConnectorId = ref<string>('')
+  const browserLoginConnectorId = ref<string>('')
+  const browserLoginStatusByConnectorId = ref<Record<string, BrowserLoginStatusResult>>({})
   const selectedSnapshotRun = ref<BiobankSyncRun | null>(null)
   const matchingPanels = ref<MatchingPanel[]>([])
 
@@ -75,6 +78,47 @@ export function useConnectorsWorkspace() {
       return
     }
     connectors.value = Array.isArray(res.connectors) ? res.connectors : []
+    const browserConns = connectors.value.filter((c) => c.plugin_id === 'tencent_docs_browser')
+    await Promise.all(browserConns.map((c) => refreshBrowserStatus(c.id)))
+  }
+
+  async function refreshBrowserStatus(connectorId: string): Promise<void> {
+    try {
+      const res = await getBridge().getBrowserLoginStatus(connectorId)
+      if (res?.status) {
+        browserLoginStatusByConnectorId.value = {
+          ...browserLoginStatusByConnectorId.value,
+          [connectorId]: res.status,
+        }
+      }
+    } catch (err) {
+      log.warn('查询扫码会话状态失败:', err)
+    }
+  }
+
+  async function launchBrowserLogin(connector: BiobankConnectorRecord): Promise<void> {
+    browserLoginConnectorId.value = connector.id
+    try {
+      appStore.showNotification('正在启动内置浏览器，请使用微信或企业微信扫码登录腾讯文档...', 'info')
+      const docUrl = typeof connector.config?.doc_url === 'string' ? connector.config.doc_url : undefined
+      const res = await getBridge().openBrowserLogin(connector.id, { doc_url: docUrl, timeout_sec: 180 })
+      const err = hasBridgeError(res)
+      if (err) {
+        appStore.showNotification(`浏览器扫码登录失败: ${err}`, 'error')
+        return
+      }
+      browserLoginStatusByConnectorId.value = {
+        ...browserLoginStatusByConnectorId.value,
+        [connector.id]: res,
+      }
+      if (res.logged_in) {
+        appStore.showNotification(res.message || '扫码登录成功，可以点击「向导同步」读取表格', 'success')
+      } else {
+        appStore.showNotification(res.message || '未检测到已完成扫码登录，请重试', 'warning')
+      }
+    } finally {
+      browserLoginConnectorId.value = ''
+    }
   }
 
   async function loadSyncRuns(): Promise<void> {
@@ -256,12 +300,16 @@ export function useConnectorsWorkspace() {
     configModalOpen,
     presetPluginId,
     testingConnectorId,
+    browserLoginConnectorId,
+    browserLoginStatusByConnectorId,
     selectedSnapshotRun,
     matchingPanels,
     loadPlugins,
     loadConnectors,
     loadSyncRuns,
     refreshAll,
+    refreshBrowserStatus,
+    launchBrowserLogin,
     openCreateConnector,
     openEditConnector,
     closeConfigModal,

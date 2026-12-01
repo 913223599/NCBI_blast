@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 from contextlib import closing
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ...core.task_db import BaseTaskDB
@@ -17,7 +18,7 @@ class AnnotationDB(BaseTaskDB):
     json_columns = ("summary_json", "files_json", "safety_audit_json", "checkv_json")
     pop_json_columns = False
 
-    def __init__(self, db_path: str = "database/annotation.db"):
+    def __init__(self, db_path: Path | str = "database/annotation.db"):
         super().__init__(db_path)
 
     def _init_db(self) -> None:

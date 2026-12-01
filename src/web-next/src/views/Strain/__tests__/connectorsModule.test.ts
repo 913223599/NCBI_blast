@@ -26,6 +26,9 @@ const mockBridge = {
   buildConnectorOAuthUrl: vi.fn(),
   exchangeConnectorOAuthCode: vi.fn(),
   listConnectorSheets: vi.fn(),
+  parseOnlineDocUrl: vi.fn(),
+  getBrowserLoginStatus: vi.fn(),
+  openBrowserLogin: vi.fn(),
   previewBiobankSync: vi.fn(),
   commitBiobankSync: vi.fn(),
   listBiobankSyncRuns: vi.fn(),
@@ -75,6 +78,28 @@ import SyncPreviewDrawer from '../modules/connectors/components/SyncPreviewDrawe
 function makeBuiltinPlugins(): BiobankPluginItem[] {
   return [
     {
+      plugin_id: 'tencent_docs_browser',
+      enabled: true,
+      installed: true,
+      missing_dependencies: [],
+      source_kind: 'builtin',
+      manifest: {
+        plugin_id: 'tencent_docs_browser',
+        name: '腾讯文档扫码直连 (个人/企业版)',
+        version: '1.0.0',
+        description: '打开内置浏览器由用户微信/企业微信扫码登录读取在线表格',
+        auth_type: 'none',
+        capabilities: ['test_connection', 'list_sheets', 'fetch_sheet', 'browser_login'],
+        optional_dependencies: ['openpyxl'],
+        source_kind: 'builtin',
+        config_schema: [
+          { key: 'doc_url', label: '腾讯文档链接', field_type: 'url', required: true },
+          { key: 'file_id', label: '文档 File ID', field_type: 'text', required: false },
+          { key: 'profile_name', label: '浏览器会话档案名', field_type: 'text', required: false, advanced: true, default: 'default' },
+        ],
+      },
+    },
+    {
       plugin_id: 'tencent_docs_openapi',
       enabled: true,
       installed: true,
@@ -93,6 +118,7 @@ function makeBuiltinPlugins(): BiobankPluginItem[] {
           { key: 'client_id', label: 'Client ID', field_type: 'text', required: true },
           { key: 'client_secret', label: 'Client Secret', field_type: 'password', required: true },
           { key: 'file_id', label: '文档 File ID', field_type: 'text', required: true },
+          { key: 'redirect_uri', label: 'OAuth2 回调地址', field_type: 'url', required: false, advanced: true, default: 'http://127.0.0.1:8765/api/biobank/oauth/callback' },
           {
             key: 'doc_type',
             label: '文档类型',
@@ -254,6 +280,7 @@ describe('W2-C 在线文档与数据插件子工作台', () => {
     mockBridge.listBiobankPlugins.mockResolvedValue({ plugins: makeBuiltinPlugins() })
     mockBridge.listBiobankConnectors.mockResolvedValue({ connectors: makeSampleConnectors() })
     mockBridge.listBiobankSyncRuns.mockResolvedValue({ runs: makeSampleRuns() })
+    mockBridge.getBrowserLoginStatus.mockResolvedValue({ ok: true, status: { logged_in: false } })
     mockBridge.listMatchingPanels.mockResolvedValue({
       items: [
         {
@@ -282,6 +309,7 @@ describe('W2-C 在线文档与数据插件子工作台', () => {
       resolve(__dirname, '../modules/connectors/ConnectorsModule.vue'),
       resolve(__dirname, '../modules/connectors/composables/useConnectorsWorkspace.ts'),
       resolve(__dirname, '../modules/connectors/components/ConnectorConfigModal.vue'),
+      resolve(__dirname, '../modules/connectors/components/ConfigFieldRow.vue'),
       resolve(__dirname, '../modules/connectors/components/SyncPreviewDrawer.vue'),
       resolve(__dirname, '../modules/connectors/components/PluginCatalogPanel.vue'),
     ]
@@ -748,6 +776,101 @@ describe('W2-C 在线文档与数据插件子工作台', () => {
           phage_name: 'PhageCol',
           plaque_diameter_mm: 'PlaqueCol',
         }),
+      })
+    )
+  })
+
+  it('智能粘贴企业版腾讯文档链接预填、高级参数折叠与触发扫码登录', async () => {
+    mockBridge.parseOnlineDocUrl.mockResolvedValue({
+      ok: true,
+      parsed: {
+        provider: 'tencent_docs',
+        recommended_plugin_id: 'tencent_docs_browser',
+        is_enterprise: true,
+        doc_type: 'sheet',
+        file_id: 'DExampleSheetId0001',
+        sheet_id: '',
+        table_id: '',
+        normalized_url: 'https://saas.docs.qq.com/sheet/DExampleSheetId0001',
+        suggested_config: {
+          doc_url: 'https://saas.docs.qq.com/sheet/DExampleSheetId0001',
+          file_id: 'DExampleSheetId0001',
+          doc_type: 'sheet',
+        },
+        notes: '已识别腾讯文档企业版（sheet），已提取文档 ID：DExampleSheetId0001。',
+      },
+    })
+    mockBridge.createBiobankConnector.mockResolvedValue({
+      connector: {
+        id: 'conn_browser_01',
+        plugin_id: 'tencent_docs_browser',
+        name: '腾讯文档企业版-DExample',
+        enabled: true,
+        target_type: 'matching_assays',
+        config: {
+          doc_url: 'https://saas.docs.qq.com/sheet/DExampleSheetId0001',
+          file_id: 'DExampleSheetId0001',
+        },
+        masked_secrets: {},
+        mapping_profile: {},
+        last_sync_status: null,
+        last_sync_at: null,
+        last_error: null,
+        created_at: null,
+        updated_at: null,
+      },
+    })
+    mockBridge.openBrowserLogin.mockResolvedValue({
+      ok: true,
+      logged_in: true,
+      message: '已完成扫码登录并保存本地会话',
+    })
+
+    // 1. 先打开 OpenAPI 模式验证高级参数折叠与一键切换按钮
+    const wrapper = mount(ConnectorConfigModal, {
+      props: {
+        open: true,
+        plugins: makeBuiltinPlugins(),
+        connector: null,
+        presetPluginId: 'tencent_docs_openapi',
+      },
+    })
+    await flushPromises()
+
+    const advancedDetails = wrapper.find('[data-testid="advanced-fields-details"]')
+    expect(advancedDetails.exists()).toBe(true)
+    expect(advancedDetails.find('[data-testid="config-field-redirect_uri"]').exists()).toBe(true)
+
+    const switchBtn = wrapper.find('[data-testid="switch-to-browser-plugin-btn"]')
+    expect(switchBtn.exists()).toBe(true)
+    await switchBtn.trigger('click')
+    await flushPromises()
+    expect((wrapper.find('[data-testid="connector-plugin-select"]').element as HTMLSelectElement).value).toBe(
+      'tencent_docs_browser'
+    )
+
+    // 2. 在顶部粘贴腾讯文档企业版 URL 并点击智能识别预填
+    const smartInput = wrapper.find('[data-testid="smart-url-input"]')
+    await smartInput.setValue('https://saas.docs.qq.com/sheet/DExampleSheetId0001')
+    await wrapper.find('[data-testid="smart-url-parse-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.parseOnlineDocUrl).toHaveBeenCalledWith(
+      'https://saas.docs.qq.com/sheet/DExampleSheetId0001'
+    )
+    expect((wrapper.find('[data-testid="config-field-file_id"]').element as HTMLInputElement).value).toBe(
+      'DExampleSheetId0001'
+    )
+    expect(wrapper.find('[data-testid="smart-url-notes"]').text()).toContain('企业版')
+
+    // 3. 点击保存并打开浏览器扫码登录
+    await wrapper.find('[data-testid="modal-browser-login-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockBridge.createBiobankConnector).toHaveBeenCalledTimes(1)
+    expect(mockBridge.openBrowserLogin).toHaveBeenCalledWith(
+      'conn_browser_01',
+      expect.objectContaining({
+        doc_url: 'https://saas.docs.qq.com/sheet/DExampleSheetId0001',
       })
     )
   })

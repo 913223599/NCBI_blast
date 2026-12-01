@@ -307,7 +307,7 @@ Phase 3 按照 Wave 3A（样本资产库后端升级与全局流转/任务中心
 ## 五、Phase 4（收敛范围：仅实施 W4.1 噬菌体特异组装前/后处理）实施与验收记录（2026-12-01）
 
 ### 1. 阶段范围修订结论
-根据用户确认与 [phage_platform_upgrade_plan.md](file:///f:/NCBI%20blast/docs/phage_platform_upgrade_plan.md) 调整结果，Phase 4 正式收敛为仅交付 **W4.1（噬菌体特异组装前/后处理）**；原规划中的 `W4.2 / W4.3 / W4.4` 暂缓推进，而遗留自噬菌体结构域的 `T2.3 / T2.4 / T3.1` 统一剥离至 [phage_structure_optimization_plan.md](file:///f:/NCBI%20blast/docs/phage_structure_optimization_plan.md) 下的独立数据获取与维护轨道执行。
+根据用户确认与 [phage_platform_upgrade_plan.md](../../plans/phage_platform_upgrade_plan.md) 调整结果，Phase 4 正式收敛为仅交付 **W4.1（噬菌体特异组装前/后处理）**；原规划中的 `W4.2 / W4.3 / W4.4` 暂缓推进，而遗留自噬菌体结构域的 `T2.3 / T2.4 / T3.1` 统一剥离至 [phage_structure_optimization_plan.md](../../plans/phage_structure_optimization_plan.md) 下的独立数据获取与维护轨道执行。
 
 ### 2. W4.1 核心交付清单
 

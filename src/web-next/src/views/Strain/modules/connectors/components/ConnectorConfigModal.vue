@@ -16,8 +16,15 @@ import { useAppStore } from '../../../../../stores/app'
 import { shouldSubmitOnEnter } from '../../../../../utils/ime'
 import { createLogger } from '../../../../../utils/logger'
 import { hasBridgeError } from '../composables/useConnectorsWorkspace'
+import ConfigFieldRow from './ConfigFieldRow.vue'
 
 const log = createLogger('BiobankConnectors')
+
+interface SetupGuideContent {
+  title: string
+  steps: string[]
+  tip?: string
+}
 
 const props = defineProps<{
   open: boolean
@@ -35,6 +42,10 @@ const appStore = useAppStore()
 const dialogRef = ref<HTMLDialogElement | null>(null)
 const saving = ref(false)
 const oauthBusy = ref(false)
+const urlParseBusy = ref(false)
+const browserLoginBusy = ref(false)
+const quickUrlInput = ref('')
+const urlParseNotes = ref('')
 const testResultMessage = ref('')
 const testResultOk = ref<boolean | null>(null)
 const oauthCode = ref('')
@@ -64,8 +75,71 @@ const schemaFields = computed<ConfigFieldSchema[]>(() => {
   return selectedPlugin.value?.manifest.config_schema ?? []
 })
 
+const basicSchemaFields = computed<ConfigFieldSchema[]>(() => {
+  return schemaFields.value.filter((item) => !item.advanced)
+})
+
+const advancedSchemaFields = computed<ConfigFieldSchema[]>(() => {
+  return schemaFields.value.filter((item) => Boolean(item.advanced))
+})
+
 const isOAuth2Plugin = computed(() => {
   return selectedPlugin.value?.manifest.auth_type === 'oauth2'
+})
+
+const isBrowserLoginPlugin = computed(() => {
+  return formPluginId.value === 'tencent_docs_browser'
+})
+
+const pluginSetupGuide = computed<SetupGuideContent>(() => {
+  const pid = formPluginId.value
+  if (pid === 'tencent_docs_browser') {
+    return {
+      title: '腾讯文档扫码直连填写引导（推荐：无需企业管理员审批）',
+      steps: [
+        '1. 在上方粘贴文档链接并点击「智能识别并预填」（支持 saas.docs.qq.com 企业版与 docs.qq.com 个人版）。',
+        '2. 点击底部「保存并打开浏览器扫码登录」，在弹出的浏览器窗口中用微信或企业微信扫码授权。',
+        '3. 登录态将自动保存在本地档案中，之后即可返回列表点击「向导同步」读取工作表并入库。',
+      ],
+      tip: '提示：若该企业表格被设置禁止导出，在浏览器中全选复制表格后使用「从剪贴板快速粘贴同步」也可立即入库。',
+    }
+  }
+  if (pid === 'tencent_docs_openapi') {
+    return {
+      title: '腾讯文档 OpenAPI V2 参数获取与防错引导',
+      steps: [
+        '1. 文档 File ID：请填链接 /sheet/<FileID> 后的纯文档 ID（例如 DExampleSheetId0001），也可直接粘贴完整链接由系统自动剥离。',
+        '2. Client ID / Client Secret：仅由企业管理员在【腾讯文档开放平台】申请并获批的自建应用可见；请注意：腾讯云 OneID (oauth2.account.tencent.com) 是企业统一登录应用平台，不是腾讯文档开放平台。',
+        '3. 高级/开发者参数保持默认（OAuth2 授权/Token/OpenAPI 地址勿替换为 OneID 地址）；Access Token、Refresh Token 与 Open ID 保持留空，授权完成后会自动写入。',
+      ],
+      tip: '若贵单位仅开通了 OneID 而未获批腾讯文档 OpenAPI 应用，请点击右上方按钮改用「腾讯文档扫码直连」。',
+    }
+  }
+  if (pid === 'feishu_bitable') {
+    return {
+      title: '飞书多维表格参数获取方式',
+      steps: [
+        '1. App Token 与 Table ID：直接粘贴飞书多维表格 URL 到上方解析栏即可自动提取。',
+        '2. App ID 与 App Secret：在飞书开放平台「企业自建应用 -> 凭证与基础信息」复制，并开通 bitable:app 只读权限。',
+      ],
+    }
+  }
+  if (pid === 'local_file_sync') {
+    return {
+      title: '本地文件/目录同步填写引导',
+      steps: [
+        '1. 点击「浏览文件/目录」选择本地 .xlsx / .xls / .csv / .tsv 文件或包含表格的文件夹。',
+        '2. 保存后点击「向导同步」，系统会自动解析工作表并校验 14 位菌株编码与配型指标。',
+      ],
+    }
+  }
+  return {
+    title: '当前连接器使用提示',
+    steps: [
+      '1. 从浏览器打开任意在线表格，全选需要同步的区域并 Ctrl+C 复制。',
+      '2. 若直接同步，推荐使用顶部「从剪贴板快速粘贴同步」，无需填写任何连接凭据。',
+    ],
+  }
 })
 
 function clearReactiveRecord(target: Record<string, unknown>): void {
@@ -107,6 +181,8 @@ function initFormFromProps(): void {
   testResultMessage.value = ''
   testResultOk.value = null
   oauthCode.value = ''
+  quickUrlInput.value = ''
+  urlParseNotes.value = ''
 
   if (props.connector) {
     formName.value = props.connector.name
@@ -114,6 +190,10 @@ function initFormFromProps(): void {
     formTargetType.value = props.connector.target_type === 'strain_records' ? 'strain_records' : 'matching_assays'
     formEnabled.value = props.connector.enabled
     populateSchemaDefaults(props.connector.plugin_id, props.connector.config ?? {})
+    const existingDocUrl = props.connector.config?.doc_url
+    if (typeof existingDocUrl === 'string' && existingDocUrl.trim()) {
+      quickUrlInput.value = existingDocUrl
+    }
     return
   }
 
@@ -160,13 +240,91 @@ watch(
   { immediate: true }
 )
 
-function handlePluginSwitch(): void {
-  if (isEditing.value) return
-  const pluginObj = props.plugins.find((p) => p.plugin_id === formPluginId.value)
-  if (!formName.value.trim() && pluginObj) {
+function extractFileIdHint(rawFileId: string, rawDocUrl: string): string {
+  const candidate = rawFileId.trim() || rawDocUrl.trim()
+  if (!candidate) return ''
+  const matched = /\/(?:sheet|smartsheet|doc|slide)\/([A-Za-z0-9_-]{6,128})/i.exec(candidate)
+  if (matched?.[1]) return matched[1]
+  return rawFileId.trim()
+}
+
+function preserveFieldsOnSwitch(targetPluginId: string): void {
+  const prevDocUrl = String(configValues.doc_url ?? quickUrlInput.value ?? '').trim()
+  const cleanFileId = extractFileIdHint(String(configValues.file_id ?? ''), prevDocUrl)
+  const prevDocType = String(configValues.doc_type ?? 'sheet')
+  const pluginObj = props.plugins.find((p) => p.plugin_id === targetPluginId)
+  if (pluginObj && (!formName.value.trim() || formName.value.endsWith('实例'))) {
     formName.value = `${pluginObj.manifest.name} 实例`
   }
-  populateSchemaDefaults(formPluginId.value, {})
+  populateSchemaDefaults(targetPluginId, {
+    ...(prevDocUrl ? { doc_url: prevDocUrl } : {}),
+    ...(cleanFileId ? { file_id: cleanFileId } : {}),
+    doc_type: prevDocType,
+  })
+}
+
+function handlePluginSwitch(): void {
+  if (isEditing.value) return
+  preserveFieldsOnSwitch(formPluginId.value)
+}
+
+function handleQuickSwitchPlugin(targetPluginId: string): void {
+  if (isEditing.value) return
+  if (!availablePlugins.value.some((p) => p.plugin_id === targetPluginId)) {
+    appStore.showNotification(`目标插件 ${targetPluginId} 未启用，请先在插件市场开启。`, 'warning')
+    return
+  }
+  formPluginId.value = targetPluginId
+  preserveFieldsOnSwitch(targetPluginId)
+}
+
+async function handleParseOnlineUrl(): Promise<void> {
+  const raw = quickUrlInput.value.trim()
+  if (!raw) {
+    appStore.showNotification('请先粘贴腾讯文档或飞书在线表格链接', 'warning')
+    return
+  }
+  urlParseBusy.value = true
+  try {
+    const res = await getBridge().parseOnlineDocUrl(raw)
+    const err = hasBridgeError(res)
+    if (err || !res.parsed) {
+      appStore.showNotification(`链接识别失败: ${err || '无效 URL'}`, 'error')
+      return
+    }
+    const parsed = res.parsed
+    urlParseNotes.value = parsed.notes || ''
+
+    if (
+      !isEditing.value &&
+      parsed.recommended_plugin_id &&
+      availablePlugins.value.some((p) => p.plugin_id === parsed.recommended_plugin_id)
+    ) {
+      formPluginId.value = parsed.recommended_plugin_id
+      populateSchemaDefaults(parsed.recommended_plugin_id, parsed.suggested_config ?? {})
+      const pluginObj = props.plugins.find((p) => p.plugin_id === parsed.recommended_plugin_id)
+      const labelPrefix = parsed.is_enterprise ? '企业版' : '个人版'
+      const suffix = parsed.file_id ? parsed.file_id.slice(0, 8) : ''
+      if (pluginObj && (!formName.value.trim() || formName.value.endsWith('实例'))) {
+        formName.value = suffix ? `腾讯文档${labelPrefix}-${suffix}` : `${pluginObj.manifest.name} 实例`
+      }
+    } else {
+      for (const [key, val] of Object.entries(parsed.suggested_config ?? {})) {
+        if (val !== undefined && val !== null) {
+          configValues[key] = String(val)
+        }
+      }
+    }
+    appStore.showNotification('已完成在线链接识别并预填核心参数', 'success')
+  } finally {
+    urlParseBusy.value = false
+  }
+}
+
+function handleQuickUrlKeydown(event: KeyboardEvent): void {
+  if (!shouldSubmitOnEnter(event)) return
+  event.preventDefault()
+  void handleParseOnlineUrl()
 }
 
 function getSecretPlaceholder(field: ConfigFieldSchema): string {
@@ -247,11 +405,11 @@ function buildSavePayload(): ConnectorSavePayload {
   return payload
 }
 
-async function persistConnector(andTest: boolean): Promise<void> {
+async function saveConnectorInternal(closeWhenDone: boolean): Promise<BiobankConnectorRecord | null> {
   const validationError = validateRequiredFields()
   if (validationError) {
     appStore.showNotification(validationError, 'warning')
-    return
+    return null
   }
 
   saving.value = true
@@ -267,22 +425,31 @@ async function persistConnector(andTest: boolean): Promise<void> {
     const err = hasBridgeError(res)
     if (err || !res.connector) {
       appStore.showNotification(`保存连接器失败: ${err || '未知错误'}`, 'error')
-      return
+      return null
     }
 
     localSavedConnector.value = res.connector
     clearReactiveRecord(secretValues)
     emit('saved', res.connector)
-
-    if (!andTest) {
+    if (closeWhenDone) {
       appStore.showNotification(`已保存连接器「${res.connector.name}」`, 'success')
-      if (!isOAuth2Plugin.value || Boolean(currentId)) {
+      if ((!isOAuth2Plugin.value && !isBrowserLoginPlugin.value) || Boolean(currentId)) {
         emit('close')
       }
-      return
     }
+    return res.connector
+  } finally {
+    saving.value = false
+  }
+}
 
-    const testRes = await getBridge().testBiobankConnector(res.connector.id)
+async function persistConnector(andTest: boolean): Promise<void> {
+  const saved = await saveConnectorInternal(!andTest)
+  if (!saved || !andTest) return
+
+  saving.value = true
+  try {
+    const testRes = await getBridge().testBiobankConnector(saved.id)
     const testErr = hasBridgeError(testRes)
     if (testErr) {
       testResultOk.value = false
@@ -295,6 +462,33 @@ async function persistConnector(andTest: boolean): Promise<void> {
     appStore.showNotification(testResultMessage.value, testRes.ok ? 'success' : 'warning')
   } finally {
     saving.value = false
+  }
+}
+
+async function handleBrowserLoginClick(): Promise<void> {
+  const saved = await saveConnectorInternal(false)
+  if (!saved) return
+  browserLoginBusy.value = true
+  testResultMessage.value = '正在打开内置浏览器窗口，请用微信或企业微信扫码登录腾讯文档...'
+  testResultOk.value = null
+  try {
+    const docUrl = typeof configValues.doc_url === 'string' ? configValues.doc_url : quickUrlInput.value.trim()
+    const res = await getBridge().openBrowserLogin(saved.id, {
+      doc_url: docUrl || undefined,
+      timeout_sec: 180,
+    })
+    const err = hasBridgeError(res)
+    if (err) {
+      testResultOk.value = false
+      testResultMessage.value = `扫码登录失败: ${err}`
+      appStore.showNotification(testResultMessage.value, 'error')
+      return
+    }
+    testResultOk.value = Boolean(res.logged_in)
+    testResultMessage.value = res.message || (res.logged_in ? '扫码登录成功，可立即读取工作表' : '未完成扫码登录')
+    appStore.showNotification(testResultMessage.value, res.logged_in ? 'success' : 'warning')
+  } finally {
+    browserLoginBusy.value = false
   }
 }
 
@@ -361,13 +555,8 @@ function handleDialogClose(): void {
 </script>
 
 <template>
-  <dialog
-    ref="dialogRef"
-    class="connector-config-dialog"
-    closedby="any"
-    aria-labelledby="connector-modal-title"
-    @close="handleDialogClose"
-  >
+  <dialog ref="dialogRef" class="connector-config-dialog" closedby="any" aria-labelledby="connector-modal-title"
+    @close="handleDialogClose">
     <div v-if="open" class="modal-shell">
       <header class="wb-dialog-header">
         <div>
@@ -382,33 +571,42 @@ function handleDialogClose(): void {
       </header>
 
       <div class="wb-dialog-body modal-body">
+        <!-- 智能粘贴在线文档链接栏 -->
+        <section class="smart-url-box" data-testid="smart-url-parser-box">
+          <div class="smart-url-header">
+            <label for="smart-url-input" class="smart-url-title">
+              智能粘贴在线文档链接（自动识别腾讯文档个人/企业版与飞书多维表格并预填参数）
+            </label>
+          </div>
+          <div class="smart-url-row">
+            <input id="smart-url-input" v-model="quickUrlInput" type="url" class="wb-input smart-url-input"
+              placeholder="例如：https://docs.qq.com/sheet/DExampleSheetId0001 或企业版/飞书链接" data-testid="smart-url-input"
+              @keydown="handleQuickUrlKeydown" />
+            <button type="button" class="wb-btn-primary" :disabled="urlParseBusy || !quickUrlInput.trim()"
+              data-testid="smart-url-parse-btn" @click="handleParseOnlineUrl">
+              {{ urlParseBusy ? '识别中...' : '智能识别并预填' }}
+            </button>
+          </div>
+          <p v-if="urlParseNotes" class="smart-url-notes" data-testid="smart-url-notes">
+            {{ urlParseNotes }}
+          </p>
+        </section>
+
         <div class="form-grid">
           <div class="field-group">
             <label for="connector-name-input" class="field-label">
               连接器名称 <span class="required-mark">*</span>
             </label>
-            <input
-              id="connector-name-input"
-              v-model="formName"
-              type="text"
-              class="wb-input"
-              placeholder="例如：实验室噬菌体配型总表"
-              data-testid="connector-name-input"
-            />
+            <input id="connector-name-input" v-model="formName" type="text" class="wb-input" placeholder="例如：实验室噬菌体配型总表"
+              data-testid="connector-name-input" />
           </div>
 
           <div class="field-group">
             <label for="connector-plugin-select" class="field-label">
               连接器插件类型 <span class="required-mark">*</span>
             </label>
-            <select
-              id="connector-plugin-select"
-              v-model="formPluginId"
-              class="wb-select"
-              :disabled="isEditing"
-              data-testid="connector-plugin-select"
-              @change="handlePluginSwitch"
-            >
+            <select id="connector-plugin-select" v-model="formPluginId" class="wb-select" :disabled="isEditing"
+              data-testid="connector-plugin-select" @change="handlePluginSwitch">
               <option v-for="plugin in availablePlugins" :key="plugin.plugin_id" :value="plugin.plugin_id">
                 {{ plugin.manifest.name }}{{ plugin.enabled ? '' : ' (已停用)' }}
               </option>
@@ -417,12 +615,8 @@ function handleDialogClose(): void {
 
           <div class="field-group">
             <label for="connector-target-select" class="field-label">目标数据模型</label>
-            <select
-              id="connector-target-select"
-              v-model="formTargetType"
-              class="wb-select"
-              data-testid="connector-target-select"
-            >
+            <select id="connector-target-select" v-model="formTargetType" class="wb-select"
+              data-testid="connector-target-select">
               <option value="matching_assays">配型谱 (matching_assays)</option>
               <option value="strain_records">菌毒种台账 (strain_records)</option>
             </select>
@@ -436,100 +630,63 @@ function handleDialogClose(): void {
           </div>
         </div>
 
+        <!-- 参数获取与填写引导卡 -->
+        <section class="setup-guide-box" data-testid="connector-setup-guide">
+          <div class="setup-guide-header">
+            <h4 class="section-heading">{{ pluginSetupGuide.title }}</h4>
+            <button v-if="formPluginId === 'tencent_docs_openapi' && !isEditing" type="button" class="wb-btn-outline"
+              data-testid="switch-to-browser-plugin-btn" @click="handleQuickSwitchPlugin('tencent_docs_browser')">
+              无管理员权限？一键改用腾讯文档扫码直连
+            </button>
+          </div>
+          <ul class="setup-guide-list">
+            <li v-for="(step, idx) in pluginSetupGuide.steps" :key="idx">
+              {{ step }}
+            </li>
+          </ul>
+          <p v-if="pluginSetupGuide.tip" class="setup-guide-tip">
+            {{ pluginSetupGuide.tip }}
+          </p>
+        </section>
+
         <section v-if="schemaFields.length > 0" class="schema-section">
-          <h4 class="section-heading">插件参数配置</h4>
+          <h4 class="section-heading">插件核心参数配置</h4>
           <div class="schema-fields">
-            <div v-for="field in schemaFields" :key="field.key" class="field-group">
-              <label :for="`cfg-${field.key}`" class="field-label">
-                {{ field.label }}
-                <span v-if="field.required" class="required-mark">*</span>
-              </label>
+            <ConfigFieldRow v-for="field in basicSchemaFields" :key="field.key" :field="field"
+              :model-value="configValues[field.key]" :secret-value="secretValues[field.key]"
+              :placeholder-text="field.field_type === 'password' ? getSecretPlaceholder(field) : field.placeholder || ''"
+              :has-electron-file-dialog="hasElectronFileDialog" @update:model-value="configValues[field.key] = $event"
+              @update:secret-value="secretValues[field.key] = $event" @browse="handleBrowsePath" />
+          </div>
 
-              <template v-if="field.field_type === 'password'">
-                <input
-                  :id="`cfg-${field.key}`"
-                  v-model="secretValues[field.key]"
-                  type="password"
-                  class="wb-input"
-                  autocomplete="new-password"
-                  :placeholder="getSecretPlaceholder(field)"
-                  :data-testid="`config-field-${field.key}`"
-                />
-              </template>
+          <details v-if="advancedSchemaFields.length > 0" class="advanced-fields-details"
+            data-testid="advanced-fields-details">
+            <summary class="advanced-fields-summary">
+              展开高级/开发者参数（OAuth 端点、回调地址与 Token 等，共 {{ advancedSchemaFields.length }} 项）
+            </summary>
+            <div class="schema-fields advanced-fields-body">
+              <ConfigFieldRow v-for="field in advancedSchemaFields" :key="field.key" :field="field"
+                :model-value="configValues[field.key]" :secret-value="secretValues[field.key]"
+                :placeholder-text="field.field_type === 'password' ? getSecretPlaceholder(field) : field.placeholder || ''"
+                :has-electron-file-dialog="hasElectronFileDialog" @update:model-value="configValues[field.key] = $event"
+                @update:secret-value="secretValues[field.key] = $event" @browse="handleBrowsePath" />
+            </div>
+          </details>
+        </section>
 
-              <template v-else-if="field.field_type === 'select'">
-                <select
-                  :id="`cfg-${field.key}`"
-                  v-model="configValues[field.key]"
-                  class="wb-select"
-                  :data-testid="`config-field-${field.key}`"
-                >
-                  <option v-for="opt in field.options ?? []" :key="opt.value" :value="opt.value">
-                    {{ opt.label }}
-                  </option>
-                </select>
-              </template>
-
-              <template v-else-if="field.field_type === 'boolean'">
-                <label class="checkbox-label">
-                  <input
-                    :id="`cfg-${field.key}`"
-                    v-model="configValues[field.key]"
-                    type="checkbox"
-                    :data-testid="`config-field-${field.key}`"
-                  />
-                  <span>{{ field.help_text || field.label }}</span>
-                </label>
-              </template>
-
-              <template v-else-if="field.field_type === 'textarea'">
-                <textarea
-                  :id="`cfg-${field.key}`"
-                  v-model="configValues[field.key] as string"
-                  rows="4"
-                  class="wb-textarea"
-                  :placeholder="field.placeholder || ''"
-                  :data-testid="`config-field-${field.key}`"
-                ></textarea>
-              </template>
-
-              <template v-else-if="field.field_type === 'path'">
-                <div class="path-input-row">
-                  <input
-                    :id="`cfg-${field.key}`"
-                    v-model="configValues[field.key]"
-                    type="text"
-                    class="wb-input path-text-input"
-                    :placeholder="field.placeholder || '请输入本地文件路径或目录'"
-                    :data-testid="`config-field-${field.key}`"
-                  />
-                  <button
-                    v-if="hasElectronFileDialog"
-                    type="button"
-                    class="wb-btn-outline"
-                    :data-testid="`browse-path-${field.key}`"
-                    @click="handleBrowsePath(field.key)"
-                  >
-                    浏览文件/目录
-                  </button>
-                </div>
-              </template>
-
-              <template v-else>
-                <input
-                  :id="`cfg-${field.key}`"
-                  v-model="configValues[field.key]"
-                  :type="field.field_type === 'url' ? 'url' : 'text'"
-                  class="wb-input"
-                  :placeholder="field.placeholder || ''"
-                  :data-testid="`config-field-${field.key}`"
-                />
-              </template>
-
-              <p v-if="field.help_text && field.field_type !== 'boolean'" class="field-help">
-                {{ field.help_text }}
+        <!-- 腾讯文档扫码直连引导区 -->
+        <section v-if="isBrowserLoginPlugin" class="browser-login-box" data-testid="browser-login-guide">
+          <div class="browser-login-row">
+            <div>
+              <h4 class="section-heading">浏览器微信/企业微信扫码登录</h4>
+              <p class="oauth-hint">
+                点击右侧按钮将保存配置并弹出内置浏览器窗口；扫码进入文档后窗口会自动记录本地登录档案。
               </p>
             </div>
+            <button type="button" class="wb-btn-primary" :disabled="saving || browserLoginBusy"
+              data-testid="modal-browser-login-btn" @click="handleBrowserLoginClick">
+              {{ browserLoginBusy ? '等待扫码登录...' : '保存并打开浏览器扫码登录' }}
+            </button>
           </div>
         </section>
 
@@ -540,46 +697,26 @@ function handleDialogClose(): void {
           </p>
           <div v-else class="oauth-steps">
             <div class="oauth-step-row">
-              <button
-                type="button"
-                class="wb-btn-outline"
-                :disabled="oauthBusy"
-                data-testid="oauth-open-btn"
-                @click="handleOpenOAuthPage"
-              >
+              <button type="button" class="wb-btn-outline" :disabled="oauthBusy" data-testid="oauth-open-btn"
+                @click="handleOpenOAuthPage">
                 1. 打开腾讯文档授权页
               </button>
               <span class="oauth-hint">授权完成后从回调地址复制 code 参数</span>
             </div>
             <div class="oauth-step-row">
               <label for="oauth-code-input" class="sr-only">授权 Code</label>
-              <input
-                id="oauth-code-input"
-                v-model="oauthCode"
-                type="text"
-                class="wb-input oauth-code-input"
-                placeholder="2. 粘贴授权 Code 并按 Enter 或点击右侧按钮换取 Token"
-                data-testid="oauth-code-input"
-                @keydown="handleOAuthCodeKeydown"
-              />
-              <button
-                type="button"
-                class="wb-btn-primary"
-                :disabled="oauthBusy || !oauthCode.trim()"
-                data-testid="oauth-exchange-btn"
-                @click="handleExchangeOAuthCode"
-              >
+              <input id="oauth-code-input" v-model="oauthCode" type="text" class="wb-input oauth-code-input"
+                placeholder="2. 粘贴授权 Code 并按 Enter 或点击右侧按钮换取 Token" data-testid="oauth-code-input"
+                @keydown="handleOAuthCodeKeydown" />
+              <button type="button" class="wb-btn-primary" :disabled="oauthBusy || !oauthCode.trim()"
+                data-testid="oauth-exchange-btn" @click="handleExchangeOAuthCode">
                 2. 粘贴授权 Code 并换取 Token
               </button>
             </div>
           </div>
         </section>
 
-        <div
-          v-if="testResultMessage"
-          class="test-result-banner"
-          :class="testResultOk ? 'ok' : 'warn'"
-        >
+        <div v-if="testResultMessage" class="test-result-banner" :class="testResultOk ? 'ok' : 'warn'">
           {{ testResultMessage }}
         </div>
       </div>
@@ -588,22 +725,12 @@ function handleDialogClose(): void {
         <button type="button" class="wb-btn-outline" :disabled="saving" @click="emit('close')">
           取消
         </button>
-        <button
-          type="button"
-          class="wb-btn-outline"
-          :disabled="saving"
-          data-testid="connector-save-btn"
-          @click="persistConnector(false)"
-        >
+        <button type="button" class="wb-btn-outline" :disabled="saving" data-testid="connector-save-btn"
+          @click="persistConnector(false)">
           保存配置
         </button>
-        <button
-          type="button"
-          class="wb-btn-primary"
-          :disabled="saving"
-          data-testid="connector-save-test-btn"
-          @click="persistConnector(true)"
-        >
+        <button type="button" class="wb-btn-primary" :disabled="saving" data-testid="connector-save-test-btn"
+          @click="persistConnector(true)">
           保存并测试连通
         </button>
       </footer>
@@ -650,7 +777,116 @@ function handleDialogClose(): void {
 .modal-body {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
+}
+
+.smart-url-box {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.smart-url-title {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: #1e40af;
+}
+
+.smart-url-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.smart-url-input {
+  flex: 1;
+  min-width: 240px;
+}
+
+.smart-url-notes {
+  margin: 0;
+  font-size: 0.76rem;
+  color: #1e3a8a;
+  line-height: 1.45;
+}
+
+.setup-guide-box {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.setup-guide-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.setup-guide-header .section-heading {
+  margin: 0;
+}
+
+.setup-guide-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 0.78rem;
+  color: #475569;
+  line-height: 1.55;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.setup-guide-tip {
+  margin: 0;
+  font-size: 0.76rem;
+  color: #0369a1;
+}
+
+.advanced-fields-details {
+  margin-top: 12px;
+  border: 1px dashed #cbd5e1;
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: #f8fafc;
+}
+
+.advanced-fields-summary {
+  cursor: pointer;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #475569;
+  user-select: none;
+}
+
+.advanced-fields-body {
+  margin-top: 12px;
+}
+
+.browser-login-box {
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+
+.browser-login-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
 }
 
 .form-grid {
@@ -661,12 +897,12 @@ function handleDialogClose(): void {
 
 .schema-section {
   border-top: 1px solid #e2e8f0;
-  padding-top: 14px;
+  padding-top: 12px;
 }
 
 .section-heading {
-  margin: 0 0 10px;
-  font-size: 0.86rem;
+  margin: 0 0 8px;
+  font-size: 0.85rem;
   font-weight: 700;
   color: #1e293b;
 }
@@ -693,12 +929,6 @@ function handleDialogClose(): void {
   color: #dc2626;
 }
 
-.field-help {
-  margin: 0;
-  font-size: 0.74rem;
-  color: #64748b;
-}
-
 .checkbox-group {
   justify-content: flex-end;
 }
@@ -710,16 +940,6 @@ function handleDialogClose(): void {
   font-size: 0.82rem;
   color: #334155;
   cursor: pointer;
-}
-
-.path-input-row {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-
-.path-text-input {
-  flex: 1;
 }
 
 .oauth-guide-box {

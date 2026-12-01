@@ -16,6 +16,7 @@ from .feishu_bitable import FeishuBitableConnector
 from .local_file_sync import LocalFileSyncConnector
 from .plugin_manager import ConnectorPluginManager
 from .tencent_docs import TencentDocsConnector
+from .tencent_docs_browser import TencentDocsBrowserConnector
 
 __all__ = [
     "BaseDocConnector",
@@ -28,5 +29,6 @@ __all__ = [
     "LocalFileSyncConnector",
     "SheetMeta",
     "TabularDataset",
+    "TencentDocsBrowserConnector",
     "TencentDocsConnector",
 ]

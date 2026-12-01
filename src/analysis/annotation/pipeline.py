@@ -509,7 +509,7 @@ class AnnotationPipeline:
                 threads=allocated_threads,
             )
             checkv_dict: Dict[str, Any] = (
-                raw_res.to_dict() if hasattr(raw_res, "to_dict") else dict(raw_res)
+                dict(raw_res) if isinstance(raw_res, dict) else raw_res.to_dict()
             )
             checkv_file = self.work_dir / "checkv_result.json"
             with open(checkv_file, "w", encoding="utf-8") as f:

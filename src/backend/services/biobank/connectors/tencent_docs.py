@@ -108,6 +108,20 @@ def _extract_data_dict(payload: Dict[str, Any]) -> Dict[str, Any]:
     return raw if isinstance(raw, dict) else payload
 
 
+def _extract_clean_file_id(raw_value: Any) -> str:
+    text = str(raw_value or "").strip()
+    if not text:
+        return ""
+    if text.lower().startswith(("http://", "https://")):
+        from .url_parser import parse_online_doc_url
+
+        parsed = parse_online_doc_url(text)
+        extracted = str(parsed.get("file_id") or "").strip()
+        if extracted:
+            return extracted
+    return text
+
+
 def _extract_smartsheet_dataset(
     payload: Dict[str, Any],
     *,
@@ -173,29 +187,12 @@ class TencentDocsConnector(BaseDocConnector):
             source_kind="builtin",
             config_schema=[
                 ConfigFieldSchema(
-                    key="client_id",
-                    label="Client ID (AppID)",
-                    field_type="text",
-                    required=True,
-                ),
-                ConfigFieldSchema(
-                    key="client_secret",
-                    label="Client Secret",
-                    field_type="password",
-                    required=True,
-                ),
-                ConfigFieldSchema(
-                    key="redirect_uri",
-                    label="OAuth2 回调地址",
-                    field_type="url",
-                    required=False,
-                    default=_DEFAULT_REDIRECT_URI,
-                ),
-                ConfigFieldSchema(
                     key="file_id",
                     label="文档 File ID",
                     field_type="text",
                     required=True,
+                    placeholder="从文档链接 /sheet/<FileID> 自动提取，例如 DExampleSheetId0001",
+                    help_text="在上方智能链接解析框粘贴腾讯文档链接即可自动提取，也可直接从 URL 路径复制。",
                 ),
                 ConfigFieldSchema(
                     key="doc_type",
@@ -209,10 +206,35 @@ class TencentDocsConnector(BaseDocConnector):
                     ],
                 ),
                 ConfigFieldSchema(
+                    key="client_id",
+                    label="Client ID (AppID)",
+                    field_type="text",
+                    required=True,
+                    placeholder="仅企业自建应用可用；个人建议改用【腾讯文档扫码直连】",
+                    help_text="需企业管理员在腾讯文档开放平台创建自建应用后获取。无管理员权限请改用扫码直连或剪贴板同步。",
+                ),
+                ConfigFieldSchema(
+                    key="client_secret",
+                    label="Client Secret",
+                    field_type="password",
+                    required=True,
+                    placeholder="请输入开放平台应用密钥",
+                ),
+                ConfigFieldSchema(
+                    key="redirect_uri",
+                    label="OAuth2 回调地址",
+                    field_type="url",
+                    required=False,
+                    advanced=True,
+                    default=_DEFAULT_REDIRECT_URI,
+                    help_text="需在开放平台应用后台白名单中登记完全一致的回调 URL。",
+                ),
+                ConfigFieldSchema(
                     key="oauth_authorize_url",
                     label="OAuth2 授权地址",
                     field_type="url",
                     required=False,
+                    advanced=True,
                     default=_DEFAULT_AUTH_URL,
                 ),
                 ConfigFieldSchema(
@@ -220,6 +242,7 @@ class TencentDocsConnector(BaseDocConnector):
                     label="OAuth2 Token 交换地址",
                     field_type="url",
                     required=False,
+                    advanced=True,
                     default=_DEFAULT_TOKEN_URL,
                 ),
                 ConfigFieldSchema(
@@ -227,25 +250,30 @@ class TencentDocsConnector(BaseDocConnector):
                     label="OpenAPI 基础地址",
                     field_type="url",
                     required=False,
+                    advanced=True,
                     default=_DEFAULT_API_BASE,
                 ),
                 ConfigFieldSchema(
                     key="access_token",
-                    label="Access Token",
+                    label="Access Token (可选)",
                     field_type="password",
                     required=False,
+                    advanced=True,
+                    help_text="由 OAuth2 授权流程自动生成或手动填入的访问令牌。",
                 ),
                 ConfigFieldSchema(
                     key="refresh_token",
-                    label="Refresh Token",
+                    label="Refresh Token (可选)",
                     field_type="password",
                     required=False,
+                    advanced=True,
                 ),
                 ConfigFieldSchema(
                     key="open_id",
-                    label="Open ID",
+                    label="Open ID (可选)",
                     field_type="password",
                     required=False,
+                    advanced=True,
                 ),
             ],
         )
@@ -336,7 +364,7 @@ class TencentDocsConnector(BaseDocConnector):
             return ConnectionTestResult(ok=False, message=str(exc))
 
     def list_sheets(self, config: Dict[str, Any], secrets: Dict[str, str]) -> List[SheetMeta]:
-        file_id = str(config.get("file_id") or "").strip()
+        file_id = _extract_clean_file_id(config.get("file_id"))
         if not file_id:
             raise ValueError("缺少腾讯文档 file_id 配置")
         api_base = validate_http_url(str(config.get("api_base_url") or _DEFAULT_API_BASE)).rstrip("/")
@@ -373,7 +401,7 @@ class TencentDocsConnector(BaseDocConnector):
         **kwargs: Any,
     ) -> TabularDataset:
         del kwargs
-        file_id = str(config.get("file_id") or "").strip()
+        file_id = _extract_clean_file_id(config.get("file_id"))
         if not file_id:
             raise ValueError("缺少腾讯文档 file_id 配置")
         api_base = validate_http_url(str(config.get("api_base_url") or _DEFAULT_API_BASE)).rstrip("/")

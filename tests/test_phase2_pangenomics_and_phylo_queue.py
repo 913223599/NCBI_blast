@@ -12,13 +12,18 @@ import asyncio
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 pytestmark = pytest.mark.offline
+
+
+def _require_task(row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    assert row is not None
+    return row
 
 
 def _make_sample_features(sample_id: str, sample_name: str, extra_gene: str) -> Dict[str, Any]:
@@ -154,8 +159,8 @@ def test_pangenomics_db_lifecycle_and_recovery(tmp_path: Path) -> None:
 
     reset_cnt = db.reset_interrupted_tasks(exclude_task_ids=["pan_t2"])
     assert reset_cnt == 1
-    assert db.get_task("pan_t1")["status"] == "cancelled"
-    assert db.get_task("pan_t2")["status"] == "running"
+    assert _require_task(db.get_task("pan_t1"))["status"] == "cancelled"
+    assert _require_task(db.get_task("pan_t2"))["status"] == "running"
 
     db.mark_completed(
         task_id="pan_t2",
@@ -171,8 +176,8 @@ def test_pangenomics_db_lifecycle_and_recovery(tmp_path: Path) -> None:
 
     db.create_task("pan_t3", "Fail_Test", 2, status="queued")
     db.mark_failed("pan_t3", "boom")
-    assert db.get_task("pan_t3")["status"] == "failed"
-    assert db.get_task("pan_t3")["error_msg"] == "boom"
+    assert _require_task(db.get_task("pan_t3"))["status"] == "failed"
+    assert _require_task(db.get_task("pan_t3"))["error_msg"] == "boom"
 
     tasks = db.list_tasks(limit=10)
     assert len(tasks) == 3
@@ -467,7 +472,7 @@ def test_pangenomics_manager_lru_disk_reload_and_routes(
             a2 = await local_mgr.submit_task(req_obj)
             cancel_res = await local_mgr.cancel_task(a2["task_id"])
             assert cancel_res["status"] == "cancelled"
-            assert db.get_task(a2["task_id"])["status"] == "cancelled"
+            assert _require_task(db.get_task(a2["task_id"]))["status"] == "cancelled"
             gate.set()
             for _ in range(40):
                 st = db.get_task(a1["task_id"])

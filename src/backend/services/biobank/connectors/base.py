@@ -22,6 +22,7 @@ class ConfigFieldSchema(BaseModel):
     label: str
     field_type: FieldType = "text"
     required: bool = False
+    advanced: bool = False
     placeholder: Optional[str] = None
     help_text: Optional[str] = None
     options: List[Dict[str, str]] = Field(default_factory=list)

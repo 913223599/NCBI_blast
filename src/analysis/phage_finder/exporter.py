@@ -737,8 +737,11 @@ def _apply_checkv_to_payload(
     contigs_dict: Dict[str, Dict[str, Any]] = {}
     if isinstance(raw_contigs, dict):
         for k, v in raw_contigs.items():
-            if hasattr(v, "to_dict") and callable(v.to_dict):
-                contigs_dict[str(k)] = v.to_dict()
+            to_dict_fn = getattr(v, "to_dict", None)
+            if callable(to_dict_fn):
+                converted = to_dict_fn()
+                if isinstance(converted, dict):
+                    contigs_dict[str(k)] = converted
             elif isinstance(v, dict):
                 contigs_dict[str(k)] = dict(v)
 

@@ -1,0 +1,808 @@
+# -*- coding: utf-8 -*-
+"""
+腾讯文档浏览器扫码直连连接器 (tencent_docs_browser.py)。
+
+设计目的：
+- 解决企业版/个人版腾讯文档无企业管理员审批开放平台 AppID/Secret 的痛点；
+- 启动可见 Chromium 窗口，由用户本人微信/企业微信扫码登录后持久化本地浏览器配置目录；
+- 绝不绕过或破解验证码/登录门禁；未完成扫码登录时明确提示引导用户扫码。
+"""
+from __future__ import annotations
+
+import io
+import json
+import logging
+import re
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from src.core.http_guard import validate_http_url
+from src.utils.headless_browser_manager import (
+    get_launch_options,
+    inspect_headless_browser,
+    repair_headless_browser,
+)
+
+from .base import (
+    BaseDocConnector,
+    ConfigFieldSchema,
+    ConnectionTestResult,
+    ConnectorManifest,
+    SheetMeta,
+    TabularDataset,
+)
+from .url_parser import parse_online_doc_url
+
+logger = logging.getLogger(__name__)
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[5]
+DEFAULT_PROFILES_ROOT = _PROJECT_ROOT / "storage" / "biobank" / "browser_profiles" / "tencent_docs"
+_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+_LOGIN_URL_MARKERS = (
+    "/scenario/login",
+    "login.html",
+    "ptlogin2.qq.com",
+    "xui.ptlogin2.qq.com",
+    "open.weixin.qq.com",
+    "open.work.weixin.qq.com",
+    "work.weixin.qq.com",
+    "login.work.weixin.qq.com",
+    "account.tencent.com",
+    "passport.docs.qq.com",
+    "qq.com/oauth",
+)
+_SESSION_COOKIE_NAMES = frozenset(
+    {
+        "uid",
+        "uid_key",
+        "DOC_SID",
+        "TOK",
+        "low_login_enable",
+        "t_uid",
+        "td_session",
+        "p_skey",
+        "skey",
+        "client_key",
+        "docs_sid",
+    }
+)
+_HEADLESS_ONLY_ARGS = frozenset({"--headless", "--headless=new", "--disable-gpu", "--disable-dev-shm-usage"})
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _sanitize_profile_name(raw_name: Any) -> str:
+    text = str(raw_name or "default").strip()
+    if not text or not _PROFILE_NAME_RE.match(text):
+        return "default"
+    return text
+
+
+def _is_login_gate_url(url: str) -> bool:
+    lower = str(url or "").lower()
+    return any(marker in lower for marker in _LOGIN_URL_MARKERS)
+
+
+def _is_target_closed_error(exc: BaseException) -> bool:
+    cls_name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return (
+        "targetclosed" in cls_name
+        or "has been closed" in msg
+        or "target closed" in msg
+        or "browser has been closed" in msg
+        or "context has been closed" in msg
+    )
+
+
+def _safe_close_context(context: Any) -> None:
+    if context is None:
+        return
+    try:
+        context.close()
+    except Exception as exc:
+        if _is_target_closed_error(exc):
+            logger.debug("浏览器上下文已处于关闭状态: %s", exc)
+        else:
+            logger.warning("关闭浏览器上下文出现非致命异常: %s", exc)
+
+
+def _get_active_page(context: Any, current_page: Any) -> Any:
+    pages = list(getattr(context, "pages", []) or [])
+    for pg in reversed(pages):
+        try:
+            if not pg.is_closed():
+                return pg
+        except Exception as exc:
+            logger.debug("检查浏览器标签页存活状态时异常: %s", exc)
+    try:
+        if current_page is not None and not current_page.is_closed():
+            return current_page
+    except Exception as exc:
+        logger.debug("检查当前页面存活状态时异常: %s", exc)
+    return None
+
+
+def _filter_persistent_launch_kwargs(raw_opts: Dict[str, Any], headless: bool) -> Dict[str, Any]:
+    kwargs: Dict[str, Any] = {
+        "headless": headless,
+        "accept_downloads": True,
+    }
+    if not headless:
+        kwargs["viewport"] = {"width": 1280, "height": 840}
+    if raw_opts.get("executable_path"):
+        kwargs["executable_path"] = raw_opts["executable_path"]
+    if raw_opts.get("args"):
+        raw_args = [str(arg) for arg in raw_opts["args"]]
+        if not headless:
+            raw_args = [arg for arg in raw_args if arg not in _HEADLESS_ONLY_ARGS]
+        if raw_args:
+            kwargs["args"] = raw_args
+    timeout_val = raw_opts.get("timeout") or raw_opts.get("timeout_ms")
+    if timeout_val:
+        kwargs["timeout"] = int(timeout_val)
+    return kwargs
+
+
+def _open_persistent_context(
+    playwright_obj: Any,
+    profile_dir: Path,
+    report: Dict[str, Any],
+    raw_opts: Dict[str, Any],
+    *,
+    headless: bool,
+) -> Any:
+    launch_kwargs = _filter_persistent_launch_kwargs(raw_opts, headless=headless)
+    try:
+        return playwright_obj.chromium.launch_persistent_context(
+            user_data_dir=str(profile_dir),
+            **launch_kwargs,
+        )
+    except Exception as primary_exc:
+        fallback_browser = report.get("system_fallback_browser")
+        fallback_path = str(fallback_browser.get("path") or "") if isinstance(fallback_browser, dict) else ""
+        if fallback_path and fallback_path != launch_kwargs.get("executable_path"):
+            logger.warning("主 Chromium 启动失败，尝试回退系统浏览器 (%s): %s", fallback_path, primary_exc)
+            retry_kwargs = dict(launch_kwargs)
+            retry_kwargs["executable_path"] = fallback_path
+            return playwright_obj.chromium.launch_persistent_context(
+                user_data_dir=str(profile_dir),
+                **retry_kwargs,
+            )
+        raise
+
+
+def _normalize_cell_value(cell: Any) -> Any:
+    if cell is None:
+        return ""
+    if isinstance(cell, (int, float, bool)):
+        return cell
+    return str(cell).strip()
+
+
+def _build_sheet_meta_and_dataset(
+    sheet_name: str,
+    idx: int,
+    raw_rows: List[List[Any]],
+    source_url: Optional[str],
+) -> Tuple[SheetMeta, TabularDataset]:
+    """统一构建单个工作表元信息与标准 TabularDataset，供 openpyxl 与 XML 解析路径共用。"""
+    resolved_id = sheet_name or f"sheet_{idx + 1}"
+    resolved_title = sheet_name or f"Sheet{idx + 1}"
+    if not raw_rows:
+        meta = SheetMeta(sheet_id=resolved_id, title=resolved_title, row_count=0, col_count=0)
+        dataset = TabularDataset(
+            headers=[],
+            rows=[],
+            source_label=f"腾讯文档扫码导出/{meta.title}",
+            source_url=source_url,
+        )
+        return meta, dataset
+
+    max_cols = max(len(r) for r in raw_rows)
+    headers = [
+        str(raw_rows[0][c]).strip() if c < len(raw_rows[0]) and str(raw_rows[0][c]).strip() else f"Col_{c + 1}"
+        for c in range(max_cols)
+    ]
+    data_rows: List[List[Any]] = []
+    for r in raw_rows[1:]:
+        padded = list(r) + [""] * max(0, max_cols - len(r))
+        data_rows.append(padded[:max_cols])
+
+    meta = SheetMeta(
+        sheet_id=resolved_id,
+        title=resolved_title,
+        row_count=len(data_rows),
+        col_count=max_cols,
+    )
+    dataset = TabularDataset(
+        headers=headers,
+        rows=data_rows,
+        source_label=f"腾讯文档扫码导出/{meta.title}",
+        source_url=source_url,
+    )
+    return meta, dataset
+
+
+def _excel_col_to_index(col_ref: str) -> int:
+    col = "".join(ch for ch in col_ref if ch.isalpha()).upper()
+    if not col:
+        return 0
+    idx = 0
+    for ch in col:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return max(0, idx - 1)
+
+
+def _parse_xml_shared_strings(zf: zipfile.ZipFile, ns_main: str) -> List[str]:
+    if "xl/sharedStrings.xml" not in zf.namelist():
+        return []
+    root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+    shared: List[str] = []
+    for si in root.findall(f"{{{ns_main}}}si"):
+        shared.append("".join(t.text or "" for t in si.iter(f"{{{ns_main}}}t")))
+    return shared
+
+
+def _extract_xml_cell_text(c_el: ET.Element, shared: List[str], ns_main: str) -> str:
+    ctype = c_el.attrib.get("t", "")
+    if ctype == "s":
+        v_el = c_el.find(f"{{{ns_main}}}v")
+        if v_el is None or v_el.text is None:
+            return ""
+        sidx = int(v_el.text)
+        return shared[sidx].strip() if 0 <= sidx < len(shared) else ""
+    if ctype == "inlineStr":
+        return "".join(t.text or "" for t in c_el.iter(f"{{{ns_main}}}t")).strip()
+    if ctype == "b":
+        v_el = c_el.find(f"{{{ns_main}}}v")
+        return "TRUE" if (v_el is not None and v_el.text == "1") else "FALSE"
+    v_el = c_el.find(f"{{{ns_main}}}v")
+    return v_el.text.strip() if (v_el is not None and v_el.text is not None) else ""
+
+
+def _parse_xml_sheet_rows(xml_bytes: bytes, shared: List[str], ns_main: str) -> List[List[Any]]:
+    sroot = ET.fromstring(xml_bytes)
+    rows: List[List[Any]] = []
+    for row_el in sroot.findall(f".//{{{ns_main}}}sheetData/{{{ns_main}}}row"):
+        row_map: Dict[int, str] = {}
+        max_col = -1
+        for c_el in row_el.findall(f"{{{ns_main}}}c"):
+            ref = c_el.attrib.get("r", "")
+            ci = _excel_col_to_index(ref) if ref else (max_col + 1)
+            val = _extract_xml_cell_text(c_el, shared, ns_main)
+            if val != "":
+                row_map[ci] = val
+                if ci > max_col:
+                    max_col = ci
+        if row_map:
+            rows.append([row_map.get(i, "") for i in range(max_col + 1)])
+    return rows
+
+
+def _parse_xlsx_bytes_xml(
+    raw_bytes: bytes,
+    source_url: Optional[str] = None,
+) -> List[Tuple[SheetMeta, TabularDataset]]:
+    """纯标准库 XML 解析 .xlsx，兼容腾讯文档非标准 styles.xml 或无 openpyxl 环境。"""
+    ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    ns_rel_doc = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    ns_rel_pkg = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+        shared = _parse_xml_shared_strings(zf, ns_main)
+        rels: Dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in zf.namelist():
+            rroot = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            for rel in rroot.findall(f"{{{ns_rel_pkg}}}Relationship"):
+                rel_id = rel.attrib.get("Id")
+                target = rel.attrib.get("Target")
+                if rel_id and target:
+                    rels[rel_id] = target
+
+        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+        results: List[Tuple[SheetMeta, TabularDataset]] = []
+        for idx, sh in enumerate(wb_root.findall(f".//{{{ns_main}}}sheet")):
+            sheet_name = str(sh.attrib.get("name") or f"Sheet{idx + 1}")
+            rid = sh.attrib.get(f"{{{ns_rel_doc}}}id", "")
+            target = rels.get(rid, "").lstrip("/")
+            if target and not target.startswith("xl/"):
+                target = f"xl/{target}"
+            if not target or target not in zf.namelist():
+                continue
+            raw_rows = _parse_xml_sheet_rows(zf.read(target), shared, ns_main)
+            results.append(_build_sheet_meta_and_dataset(sheet_name, idx, raw_rows, source_url))
+        return results
+
+
+def parse_xlsx_workbook_sheets(
+    xlsx_path: Path,
+    source_url: Optional[str] = None,
+) -> List[Tuple[SheetMeta, TabularDataset]]:
+    """优先使用 openpyxl（基于内存字节流，避免占用文件锁），遇到非标准样式表异常或缺失时自动回退至 XML 直解析。"""
+    raw_bytes = xlsx_path.read_bytes()
+    try:
+        import openpyxl  # type: ignore[import-untyped]
+    except ImportError:
+        logger.info("未安装 openpyxl，启用内置 XML 工作簿解析引擎。")
+        return _parse_xlsx_bytes_xml(raw_bytes, source_url=source_url)
+
+    wb: Any = None
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+        results: List[Tuple[SheetMeta, TabularDataset]] = []
+        for idx, sheet_name in enumerate(wb.sheetnames):
+            ws = wb[sheet_name]
+            raw_rows: List[List[Any]] = []
+            for row in ws.iter_rows(values_only=True):
+                cleaned = [_normalize_cell_value(c) for c in row]
+                if any(str(v).strip() != "" for v in cleaned):
+                    raw_rows.append(cleaned)
+            results.append(_build_sheet_meta_and_dataset(sheet_name, idx, raw_rows, source_url))
+        return results
+    except (TypeError, ValueError, KeyError) as exc:
+        logger.warning("openpyxl 解析样式或结构异常，已自动回退至内置 XML 工作簿解析: %s", exc)
+        return _parse_xlsx_bytes_xml(raw_bytes, source_url=source_url)
+    finally:
+        close_fn = getattr(wb, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+def _resolve_target_doc_url(config: Dict[str, Any]) -> str:
+    raw_url = str(config.get("doc_url") or "").strip()
+    if raw_url:
+        return validate_http_url(raw_url, allowed_schemes=("http", "https"))
+    file_id = str(config.get("file_id") or "").strip()
+    if file_id:
+        doc_type = "smartsheet" if str(config.get("doc_type") or "").strip() == "smartsheet" else "sheet"
+        return f"https://docs.qq.com/{doc_type}/{file_id}"
+    return "https://docs.qq.com"
+
+
+class TencentDocsBrowserConnector(BaseDocConnector):
+    """基于本地可见浏览器扫码登录态的腾讯文档直连读取器。"""
+
+    def __init__(self, profiles_root: Optional[Path] = None) -> None:
+        self._profiles_root = Path(profiles_root) if profiles_root is not None else DEFAULT_PROFILES_ROOT
+
+    @property
+    def manifest(self) -> ConnectorManifest:
+        return ConnectorManifest(
+            plugin_id="tencent_docs_browser",
+            name="腾讯文档扫码直连 (个人/企业版)",
+            version="1.0.0",
+            description="打开内置浏览器由用户微信/企业微信扫码登录，直接读取个人与企业版腾讯文档（无需管理员审批 OpenAPI）",
+            category="online_docs",
+            auth_type="none",
+            capabilities=["test_connection", "list_sheets", "fetch_sheet", "browser_login"],
+            optional_dependencies=["openpyxl"],
+            source_kind="builtin",
+            config_schema=[
+                ConfigFieldSchema(
+                    key="doc_url",
+                    label="腾讯文档链接",
+                    field_type="url",
+                    required=True,
+                    placeholder="例如 https://docs.qq.com/sheet/DExampleSheetId0001 或企业版表格链接",
+                    help_text="直接粘贴企业版 (saas.docs.qq.com) 或个人版 (docs.qq.com) 表格链接即可。",
+                ),
+                ConfigFieldSchema(
+                    key="file_id",
+                    label="文档 File ID (自动识别)",
+                    field_type="text",
+                    required=False,
+                    placeholder="粘贴链接后自动提取，一般无需手填",
+                ),
+                ConfigFieldSchema(
+                    key="doc_type",
+                    label="文档类型",
+                    field_type="select",
+                    required=False,
+                    default="sheet",
+                    options=[
+                        {"label": "在线表格 (Sheet)", "value": "sheet"},
+                        {"label": "智能表格 (Smartsheet)", "value": "smartsheet"},
+                    ],
+                ),
+                ConfigFieldSchema(
+                    key="profile_name",
+                    label="浏览器会话档案名",
+                    field_type="text",
+                    required=False,
+                    advanced=True,
+                    default="default",
+                    help_text="多账号切换时可指定不同会话名，仅允许字母、数字、下划线或短横线。",
+                ),
+                ConfigFieldSchema(
+                    key="export_timeout_sec",
+                    label="导出等待超时(秒)",
+                    field_type="text",
+                    required=False,
+                    advanced=True,
+                    default="45",
+                ),
+            ],
+        )
+
+    def get_profile_dir(self, profile_name: Any = "default") -> Path:
+        safe_name = _sanitize_profile_name(profile_name)
+        profile_dir = (self._profiles_root / safe_name).resolve()
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        return profile_dir
+
+    def _state_file(self, profile_name: Any = "default") -> Path:
+        return self.get_profile_dir(profile_name) / "session_state.json"
+
+    def get_login_status(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        profile_name = _sanitize_profile_name(config.get("profile_name"))
+        profile_dir = self.get_profile_dir(profile_name)
+        state_path = self._state_file(profile_name)
+        state: Dict[str, Any] = {
+            "logged_in": False,
+            "profile_name": profile_name,
+            "profile_dir": str(profile_dir),
+            "last_login_at": None,
+            "last_url": "",
+            "message": "尚未完成扫码登录，请点击【打开浏览器扫码登录】。",
+        }
+        if state_path.is_file():
+            try:
+                loaded = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    state.update(loaded)
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.warning("读取腾讯文档会话状态失败 (%s): %s", state_path, exc)
+        return state
+
+    def _save_login_status(self, profile_name: str, payload: Dict[str, Any]) -> None:
+        state_path = self._state_file(profile_name)
+        state_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _ensure_browser_ready(self) -> Dict[str, Any]:
+        report = inspect_headless_browser(probe_launch=False)
+        if not report.get("chromium_complete") and not report.get("system_fallback_browser"):
+            repair_headless_browser()
+            report = inspect_headless_browser(probe_launch=False)
+        return report
+
+    def _poll_login_completion(
+        self,
+        context: Any,
+        initial_page: Any,
+        target_url: str,
+        deadline: float,
+    ) -> Tuple[bool, str, bool]:
+        """轮询浏览器页面与 Cookie 直至确认进入非登录门禁页或窗口关闭。"""
+        page = initial_page
+        last_url = target_url
+        page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+
+        while time.monotonic() < deadline:
+            active_page = _get_active_page(context, page)
+            if active_page is None:
+                return False, last_url, True
+            page = active_page
+            last_url = str(getattr(page, "url", "") or last_url)
+
+            cookies = context.cookies(["https://docs.qq.com", "https://saas.docs.qq.com"])
+            cookie_names = {str(c.get("name") or "") for c in cookies}
+            has_session_cookie = bool(cookie_names & _SESSION_COOKIE_NAMES)
+            if not _is_login_gate_url(last_url) and (
+                has_session_cookie or "/sheet/" in last_url or "/smartsheet/" in last_url
+            ):
+                time.sleep(1.5)
+                confirm_page = _get_active_page(context, page)
+                if confirm_page is None:
+                    return False, last_url, True
+                last_url = str(getattr(confirm_page, "url", "") or last_url)
+                if not _is_login_gate_url(last_url):
+                    return True, last_url, False
+            time.sleep(1.0)
+
+        return False, last_url, False
+
+    def launch_interactive_login(
+        self,
+        config: Dict[str, Any],
+        wait_timeout_sec: int = 180,
+    ) -> Dict[str, Any]:
+        """启动可见浏览器等待用户微信/企业微信扫码登录，不绕过任何认证机制。"""
+        target_url = _resolve_target_doc_url(config)
+        profile_name = _sanitize_profile_name(config.get("profile_name"))
+        profile_dir = self.get_profile_dir(profile_name)
+
+        try:
+            from playwright.sync_api import sync_playwright  # type: ignore[import-untyped]
+        except ImportError as exc:
+            raise RuntimeError("未检测到 Playwright 运行时环境，无法启动交互式扫码窗口。") from exc
+
+        report = self._ensure_browser_ready()
+        raw_opts = get_launch_options(headless_override=False)
+        deadline = time.monotonic() + max(15, int(wait_timeout_sec or 180))
+
+        logged_in = False
+        closed_by_user = False
+        last_url = target_url
+        context: Any = None
+
+        with sync_playwright() as p:
+            context = _open_persistent_context(p, profile_dir, report, raw_opts, headless=False)
+            try:
+                page = context.pages[0] if context.pages else context.new_page()
+                logged_in, last_url, closed_by_user = self._poll_login_completion(
+                    context, page, target_url, deadline
+                )
+            except Exception as exc:
+                if _is_target_closed_error(exc):
+                    closed_by_user = True
+                    logger.info("用户提前关闭了腾讯文档扫码浏览器窗口 (%s): %s", profile_name, exc)
+                else:
+                    raise
+            finally:
+                _safe_close_context(context)
+
+        if logged_in:
+            message = "已完成扫码登录并保存本地会话，现在可以读取工作表并预览同步。"
+        elif closed_by_user:
+            message = (
+                "扫码浏览器窗口已关闭，尚未检测到登录完成。请重新点击按钮，在弹出窗口中完成微信/企业微信扫码"
+                "并进入目标文档页后稍候几秒（系统会自动识别并保存会话，无需手动提前关闭窗口）。"
+            )
+        else:
+            message = "等待扫码超时或页面仍停留在登录认证页，请重新打开窗口完成扫码。"
+
+        status_payload = {
+            "logged_in": logged_in,
+            "closed_by_user": closed_by_user,
+            "profile_name": profile_name,
+            "profile_dir": str(profile_dir),
+            "last_login_at": _utc_now_iso() if logged_in else None,
+            "last_url": last_url,
+            "message": message,
+        }
+        self._save_login_status(profile_name, status_payload)
+        return {"ok": logged_in, **status_payload}
+
+    def _read_cached_export(
+        self,
+        profile_dir: Path,
+        doc_url: str,
+        ttl_sec: int = 120,
+    ) -> Optional[List[Tuple[SheetMeta, TabularDataset]]]:
+        meta_path = profile_dir / "export_cache_meta.json"
+        cache_path = profile_dir / "export_cache.xlsx"
+        if not meta_path.is_file() or not cache_path.is_file():
+            return None
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict) or meta.get("doc_url") != doc_url:
+                return None
+            fetched_ts = float(meta.get("fetched_ts") or 0.0)
+            if time.time() - fetched_ts > ttl_sec:
+                return None
+            return parse_xlsx_workbook_sheets(cache_path, source_url=doc_url)
+        except Exception as exc:
+            logger.debug("读取腾讯文档短缓存失败，将重新导出: %s", exc)
+            return None
+
+    def _write_cached_export(self, profile_dir: Path, doc_url: str, export_path: Path) -> None:
+        cache_path = profile_dir / "export_cache.xlsx"
+        meta_path = profile_dir / "export_cache_meta.json"
+        try:
+            cache_path.write_bytes(export_path.read_bytes())
+            meta_path.write_text(
+                json.dumps({"doc_url": doc_url, "fetched_ts": time.time()}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            logger.warning("写入腾讯文档短缓存失败: %s", exc)
+
+    def _export_sheets_with_browser(
+        self,
+        config: Dict[str, Any],
+    ) -> List[Tuple[SheetMeta, TabularDataset]]:
+        status = self.get_login_status(config)
+        if not status.get("logged_in"):
+            raise PermissionError(
+                "尚未完成腾讯文档浏览器扫码登录，请先点击【打开浏览器扫码登录】完成微信/企业微信认证。"
+            )
+
+        target_url = _resolve_target_doc_url(config)
+        parsed_info = parse_online_doc_url(target_url)
+        normalized_url = str(parsed_info["normalized_url"])
+        profile_name = _sanitize_profile_name(config.get("profile_name"))
+        profile_dir = self.get_profile_dir(profile_name)
+
+        cached = self._read_cached_export(profile_dir, normalized_url)
+        if cached is not None:
+            return cached
+
+        timeout_sec = max(15, int(str(config.get("export_timeout_sec") or "45").strip() or "45"))
+        try:
+            from playwright.sync_api import sync_playwright  # type: ignore[import-untyped]
+        except ImportError as exc:
+            raise RuntimeError("未检测到 Playwright 运行时环境，无法读取腾讯文档页面。") from exc
+
+        report = self._ensure_browser_ready()
+        raw_opts = get_launch_options(headless_override=True)
+
+        with sync_playwright() as p:
+            context = _open_persistent_context(p, profile_dir, report, raw_opts, headless=True)
+            try:
+                page = context.pages[0] if context.pages else context.new_page()
+                page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_sec * 1000)
+                try:
+                    page.wait_for_selector(".menu-button-file", timeout=15000)
+                except Exception:
+                    time.sleep(2.5)
+
+                if _is_login_gate_url(page.url):
+                    self._save_login_status(
+                        profile_name,
+                        {
+                            "logged_in": False,
+                            "profile_name": profile_name,
+                            "profile_dir": str(profile_dir),
+                            "last_login_at": None,
+                            "last_url": page.url,
+                            "message": "腾讯文档登录态已失效，请重新点击【打开浏览器扫码登录】。",
+                        },
+                    )
+                    raise PermissionError("腾讯文档会话已过期或需要权限验证，请重新扫码登录。")
+
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    export_path = self._try_trigger_xlsx_export(page, Path(tmp_dir), timeout_sec)
+                    if export_path is not None and export_path.is_file():
+                        self._write_cached_export(profile_dir, normalized_url, export_path)
+                        return parse_xlsx_workbook_sheets(export_path, source_url=normalized_url)
+
+                raise RuntimeError(
+                    "已通过登录校验，但当前文档页面未暴露标准 Excel 导出菜单（或该企业文档禁止导出）。"
+                    "请在已打开的浏览器中全选复制表格数据后，使用【从剪贴板快速粘贴同步】。"
+                )
+            finally:
+                _safe_close_context(context)
+
+    def _ensure_submenu_visible(
+        self,
+        page: Any,
+        trigger_loc: Any,
+        target_selectors: Tuple[str, ...],
+        *,
+        use_hover: bool = False,
+        attempts: int = 4,
+    ) -> Any:
+        """点击或悬停菜单触发器并确认目标子菜单项实际渲染可见，兼容异步绑定延迟。"""
+        for _ in range(attempts):
+            try:
+                if use_hover:
+                    trigger_loc.hover(timeout=4000)
+                else:
+                    trigger_loc.click(timeout=4000)
+            except Exception as exc:
+                logger.debug("触发菜单交互重试图层: %s", exc)
+            time.sleep(0.8)
+            for sel in target_selectors:
+                loc = page.locator(sel).first
+                if loc.count() > 0 and loc.is_visible():
+                    return loc
+        return None
+
+    def _try_trigger_xlsx_export(
+        self,
+        page: Any,
+        download_dir: Path,
+        timeout_sec: int,
+    ) -> Optional[Path]:
+        """尝试通过页面菜单触发官方导出 .xlsx；若页面禁止导出则安全返回 None。"""
+        menu_selectors = (
+            ".menu-button-file",
+            "[aria-label='file']",
+            "[aria-label*='菜单']",
+            "[data-testid*='menu']",
+            "button:has-text('文件')",
+            ".toolbar-menu-button",
+        )
+        submenu_selectors = (
+            ".mainmenu-submenu-exportAs",
+            "text=导出为",
+            "text=下载",
+        )
+        local_xlsx_selectors = (
+            ".mainmenu-item-export-local",
+            "text=本地Excel表格",
+            "text=Excel表格(.xlsx)",
+            "text=Microsoft Excel",
+        )
+        try:
+            # 确认表格 React 事件初始化稳定后再打开菜单
+            time.sleep(1.5)
+            export_sub_loc = None
+            for sel in menu_selectors:
+                loc = page.locator(sel).first
+                if loc.count() > 0 and loc.is_visible():
+                    export_sub_loc = self._ensure_submenu_visible(
+                        page, loc, submenu_selectors, use_hover=False, attempts=4
+                    )
+                    if export_sub_loc is not None:
+                        break
+            if export_sub_loc is None:
+                return None
+
+            local_xlsx_loc = self._ensure_submenu_visible(
+                page, export_sub_loc, local_xlsx_selectors, use_hover=True, attempts=3
+            )
+            if local_xlsx_loc is None:
+                return None
+
+            with page.expect_download(timeout=timeout_sec * 1000) as dl_info:
+                local_xlsx_loc.click(timeout=5000)
+            dl = dl_info.value
+            out_file = download_dir / (dl.suggested_filename or "tencent_export.xlsx")
+            dl.save_as(str(out_file))
+            return out_file
+        except Exception as exc:
+            logger.info("页面触发 Excel 导出未完成，转由明确指引兜底: %s", exc)
+        return None
+
+    def test_connection(
+        self,
+        config: Dict[str, Any],
+        secrets: Dict[str, str],
+    ) -> ConnectionTestResult:
+        del secrets
+        try:
+            target_url = _resolve_target_doc_url(config)
+        except ValueError as exc:
+            return ConnectionTestResult(ok=False, message=f"链接格式错误: {exc}")
+
+        status = self.get_login_status(config)
+        if not status.get("logged_in"):
+            return ConnectionTestResult(
+                ok=False,
+                message=str(status.get("message") or "尚未完成扫码登录"),
+                details={
+                    "needs_browser_login": True,
+                    "doc_url": target_url,
+                    "profile_dir": status.get("profile_dir"),
+                },
+            )
+        return ConnectionTestResult(
+            ok=True,
+            message=f"本地扫码会话有效（档案: {status.get('profile_name')}），目标链接已就绪。",
+            details={"needs_browser_login": False, "doc_url": target_url, **status},
+        )
+
+    def list_sheets(
+        self,
+        config: Dict[str, Any],
+        secrets: Dict[str, str],
+    ) -> List[SheetMeta]:
+        del secrets
+        sheets = self._export_sheets_with_browser(config)
+        return [meta for meta, _ in sheets]
+
+    def fetch_sheet(
+        self,
+        config: Dict[str, Any],
+        secrets: Dict[str, str],
+        sheet_id: Optional[str] = None,
+        **kwargs: Any,
+    ) -> TabularDataset:
+        del secrets, kwargs
+        sheets = self._export_sheets_with_browser(config)
+        if not sheets:
+            raise ValueError("未从导出的工作簿中解析到任何有效工作表。")
+        if sheet_id and sheet_id != "default":
+            for meta, ds in sheets:
+                if meta.sheet_id == sheet_id or meta.title == sheet_id:
+                    return ds
+        return sheets[0][1]

@@ -25,7 +25,7 @@
 2. **调参集与盲测集严格分离**：调参只允许使用 Suite A / B / C / D；新建的 Suite E 只在里程碑节点运行，运行结果不得用于改规则。若必须据此修改，则 Suite E 降级为调参集，并另建 Suite F。
 3. **不引入样本级硬编码**：禁止按 Accession、PHROG 编号做特判；阈值集中配置并附依据。
 4. **项目规则遵循**：模块化单一职责、相对路径、UTF-8 无 BOM、代码零 Emoji、中文文档、先测试后执行；批量处理使用 JSONL 分片断点；多核并行保留至少 2 个 CPU 核心；GPU 任务控制 batch size，并在切换引擎前执行显存回收。
-5. **过程留档**：每个任务完成后，在 `docs/phage_structure_prediction_record.md` 追加步骤记录，只写实际运行得到的数字。
+5. **过程留档**：每个任务完成后，在 `docs/records/phage_and_bio/phage_structure_prediction_record.md` 追加步骤记录，只写实际运行得到的数字。
 
 ## 3. 阶段与任务
 

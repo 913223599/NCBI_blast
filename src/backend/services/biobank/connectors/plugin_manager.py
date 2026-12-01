@@ -32,6 +32,7 @@ from .clipboard_tabular import ClipboardTabularConnector
 from .feishu_bitable import FeishuBitableConnector
 from .local_file_sync import LocalFileSyncConnector
 from .tencent_docs import TencentDocsConnector
+from .tencent_docs_browser import TencentDocsBrowserConnector
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,7 @@ DEFAULT_DEPENDENCY_WHITELIST: frozenset[str] = frozenset({"openpyxl", "pandas", 
 _BUILTIN_CONNECTOR_CLASSES: Dict[str, Type[BaseDocConnector]] = {
     "local_file_sync": LocalFileSyncConnector,
     "clipboard_tabular": ClipboardTabularConnector,
+    "tencent_docs_browser": TencentDocsBrowserConnector,
     "tencent_docs_openapi": TencentDocsConnector,
     "feishu_bitable": FeishuBitableConnector,
 }

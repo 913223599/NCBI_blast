@@ -341,7 +341,7 @@ def dehost_reads(
     }
 
 
-def _count_fastq_bases(files: SequenceLike[Path]) -> Tuple[int, int]:
+def _count_fastq_bases(files: List[Path]) -> Tuple[int, int]:
     reads = 0
     bases = 0
     for fpath in files:
@@ -353,9 +353,6 @@ def _count_fastq_bases(files: SequenceLike[Path]) -> Tuple[int, int]:
                 reads += 1
             bases += len(rec[1])
     return reads, bases
-
-
-SequenceLike = List[Path]
 
 
 def downsample_reads_if_needed(

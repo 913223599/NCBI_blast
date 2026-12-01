@@ -8,10 +8,36 @@ export interface ConfigFieldSchema {
   label: string
   field_type: 'text' | 'password' | 'url' | 'path' | 'select' | 'boolean' | 'textarea'
   required?: boolean
+  advanced?: boolean
   placeholder?: string
   help_text?: string
   options?: Array<{ label: string; value: string }>
   default?: unknown
+}
+
+export interface ParsedOnlineDocUrlResult {
+  provider: 'tencent_docs' | 'feishu' | 'unknown' | string
+  recommended_plugin_id: string
+  is_enterprise: boolean
+  doc_type: string
+  file_id: string
+  sheet_id: string
+  table_id: string
+  normalized_url: string
+  suggested_config: Record<string, unknown>
+  notes: string
+}
+
+export interface BrowserLoginStatusResult {
+  ok?: boolean
+  logged_in: boolean
+  profile_name?: string
+  profile_dir?: string
+  last_login_at?: string | null
+  last_url?: string
+  message?: string
+  error?: string
+  success?: boolean
 }
 
 export interface ConnectorManifest {
@@ -263,6 +289,31 @@ export const biobankConnectorsDomain = {
     connectorId: string
   ): Promise<{ sheets?: SheetMetaItem[]; success?: boolean; error?: string }> {
     return await apiPost(`/api/biobank/connectors/${encodeURIComponent(connectorId)}/sheets`)
+  },
+
+  async parseOnlineDocUrl(url: string): Promise<{
+    ok?: boolean
+    parsed?: ParsedOnlineDocUrlResult
+    success?: boolean
+    error?: string
+  }> {
+    return await apiPost('/api/biobank/connectors/parse-url', { url })
+  },
+
+  async getBrowserLoginStatus(connectorId: string): Promise<{
+    ok?: boolean
+    status?: BrowserLoginStatusResult
+    success?: boolean
+    error?: string
+  }> {
+    return await apiGet(`/api/biobank/connectors/${encodeURIComponent(connectorId)}/browser-status`)
+  },
+
+  async openBrowserLogin(
+    connectorId: string,
+    payload?: { doc_url?: string; timeout_sec?: number }
+  ): Promise<BrowserLoginStatusResult> {
+    return await apiPost(`/api/biobank/connectors/${encodeURIComponent(connectorId)}/browser-login`, payload ?? {})
   },
 
   async previewBiobankSync(payload: {

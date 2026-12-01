@@ -202,7 +202,7 @@
 
 ## 9. 阶段 0：评估体系加固与 M1 多维基线确立（步骤 59）
 
-依据 [phage_structure_optimization_plan.md](file:///f:/NCBI%20blast/docs/phage_structure_optimization_plan.md) 先测量、后修改与“调参集 / 盲测集严格分离”原则，本阶段未改动 `src/` 下任何核心预测或分类算法源码，全面完成 `T0.1 / T0.2 / T0.3` 评估底座建设与 M1 全量基线实测。
+依据 [phage_structure_optimization_plan.md](../../plans/phage_structure_optimization_plan.md) 先测量、后修改与“调参集 / 盲测集严格分离”原则，本阶段未改动 `src/` 下任何核心预测或分类算法源码，全面完成 `T0.1 / T0.2 / T0.3` 评估底座建设与 M1 全量基线实测。
 
 ### 9.1 T0.1 冻结盲测集 Suite E 与 m1_baseline 首次盲测结果
 * **冻结清单与零重叠保障**：通过 [validation_datasets.py](file:///f:/NCBI%20blast/scripts/validation_datasets.py) 排除先期已测全部 `344` 株样本（`Suite A + B + C + D + 单元测试保留集`），汇总 `24` 株 `2025/08/10` 之后 NCBI 新公开基因组（`SUITE_E_POST_2025_EXTERNAL`）与 `200` 株本地库存跨科配对基因组（每形态 50 株），共计 **`224` 株（覆盖 `38` 个 ICTV 科，含缺失 `/translation` 非标 `.gbk` `54` 株、`hypothetical >= 70%` `32` 株）**，以 SHA256 哈希写入版本化清单 [suite_e_manifest.json](file:///f:/NCBI%20blast/tests/fixtures/phage_structure/suite_e_manifest.json)。

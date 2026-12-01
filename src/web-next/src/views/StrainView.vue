@@ -132,6 +132,9 @@ const selectedSample = computed(() => strain.activeRecord)
 const currentToolTitle = computed(
   () => tools.value.find((item) => item.id === activeTool.value)?.title ?? ''
 )
+const showHeaderQuickEntry = computed(
+  () => !activeTool.value || activeTool.value === 'storage' || activeTool.value === 'catalog'
+)
 
 function isValidToolId(raw: unknown): raw is StrainToolId {
   return typeof raw === 'string' && Object.prototype.hasOwnProperty.call(STRAIN_TOOL_ROUTES, raw)
@@ -293,6 +296,7 @@ onActivated(() => {
     >
       <template #header-extra>
         <button
+          v-if="showHeaderQuickEntry"
           type="button"
           class="toolbar-btn action-btn"
           data-testid="quick-entry-btn"

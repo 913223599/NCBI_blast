@@ -1,31 +1,82 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下的架构设计、算法研发、排错留档与优化记录文档。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 35 份子文档）。
 
-## 1. 架构与总览
-- [project_structure.md](project_structure.md) — 历史工程目录结构快照
-- [readme_update_record.md](readme_update_record.md) — README 更新留档
-- [engineering_optimization_record.md](engineering_optimization_record.md) — 工程化优化记录
-- [node_studio_records/implementation_plan.md](node_studio_records/implementation_plan.md) — 节点工作流实现方案与演进记录
-- [phage_platform_upgrade_plan.md](phage_platform_upgrade_plan.md) — 噬菌体研究能力补齐、架构消重与交互重做完整 5 阶段实施计划
-- [phage_platform_upgrade_record.md](phage_platform_upgrade_record.md) — 噬菌体平台升级实施与验证过程留档
-- [biobank_matching_upgrade_plan.md](biobank_matching_upgrade_plan.md) — 菌毒种库 6 卡片重构、配型谱与在线文档插件体系实施计划
-- [biobank_matching_upgrade_record.md](biobank_matching_upgrade_record.md) — 菌毒种库重构、配型谱与在线文档插件实施过程留档
+## 目录结构
 
-## 2. 噬菌体结构预测、注释与数据集流水线
-- [phage_structure_optimization_plan.md](phage_structure_optimization_plan.md) — 噬菌体结构与尾型预测优化方案
-- [phage_structure_prediction_record.md](phage_structure_prediction_record.md) — 噬菌体结构预测研发详细记录
-- [phage_structure_cross_device_bugfix_record.md](phage_structure_cross_device_bugfix_record.md) — 跨设备路径与兼容修复记录
-- [phage_dataset_pipeline_record.md](phage_dataset_pipeline_record.md) — 噬菌体数据集构建与清洗全流程记录
-- [phold_gpu_local_and_remote_fix_record.md](phold_gpu_local_and_remote_fix_record.md) — Phold 本地/远端 GPU 加速诊断记录
-- [phold_gpu_and_radmin_duplex_bypass_record.md](phold_gpu_and_radmin_duplex_bypass_record.md) — Phold GPU 与 Radmin 组网旁路记录
-- [remote_annotation_and_inphared_fix_record.md](remote_annotation_and_inphared_fix_record.md) — 远端注释与 INPHARED 修复记录
-- [annotation_hypothetical_category_fix.md](annotation_hypothetical_category_fix.md) — 假定蛋白分类补齐修复
-- [category_terms_deep_audit_report.md](category_terms_deep_audit_report.md) — 分类术语深度审计报告
-- [注释流程连接问题诊断与修复报告.md](注释流程连接问题诊断与修复报告.md) — 注释流程连接排错报告
+```text
+docs/
+├── INDEX.md                      # 全局文档总索引
+├── RELEASE_CHECKLIST.md          # 版本发布前自检清单
+├── specs/                        # 长期规范、工程结构基线与深度审计
+├── plans/                        # 阶段性系统重构与功能升级计划
+├── records/                      # 功能研发、算法流水线与工程治理留档
+│   ├── biobank/                  # 菌毒种库、配型谱与在线文档插件留档
+│   ├── phage_and_bio/            # 噬菌体平台、结构预测与生信流水线留档
+│   └── engineering/              # 代码质量治理、工程化与说明文档留档
+├── troubleshooting/              # 专题故障诊断、Bug 修复与远端环境排错
+└── archive/                      # 历史阶段记录归档
+```
 
-## 3. 多样性、蛋白检索与实验室自动化工作台
-- [diversity_qc_optimization_record.md](diversity_qc_optimization_record.md) — 16S 多样性质控优化记录
-- [protein_fasta_search_log.md](protein_fasta_search_log.md) — 蛋白 FASTA 同源检索记录
-- [other_tools_workbench_integration_log.md](other_tools_workbench_integration_log.md) — 自动化邮件与生工 16S 流水线集成日志
-- [radmin_clash_bypass_and_ptf_sync_record.md](radmin_clash_bypass_and_ptf_sync_record.md) — 网络代理旁路与同步记录
+---
+
+## 0. 发布与全局入口
+
+- [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) — 跨端打包与版本发布前检查清单
+
+## 1. 长期规范与架构基线 (`specs/`)
+
+- [specs/biobank_strain_coding_and_layout_spec.md](specs/biobank_strain_coding_and_layout_spec.md) — 实验室菌株库 4 位属码公式、来源标识、冻存盒号与人工排布规范
+- [specs/project_structure.md](specs/project_structure.md) — 工程全目录结构与模块职责基线快照
+- [specs/category_terms_deep_audit_report.md](specs/category_terms_deep_audit_report.md) — 全数据库功能分类术语深度审计报告
+
+## 2. 升级与重构实施计划 (`plans/`)
+
+- [plans/biobank_matching_upgrade_plan.md](plans/biobank_matching_upgrade_plan.md) — 菌毒种库 6 卡片重构、配型谱与在线文档插件体系实施计划
+- [plans/phage_platform_upgrade_plan.md](plans/phage_platform_upgrade_plan.md) — 噬菌体研究能力补齐、架构消重与交互重做 5 阶段实施计划
+- [plans/phage_structure_optimization_plan.md](plans/phage_structure_optimization_plan.md) — 噬菌体结构与尾型预测优化阶段计划
+
+## 3. 功能研发与治理留档 (`records/`)
+
+### 3.1 菌毒种库与配型谱 (`records/biobank/`)
+
+- [records/biobank/biobank_matching_upgrade_record.md](records/biobank/biobank_matching_upgrade_record.md) — 菌毒种库 6 卡片重构、配型谱、在线文档插件及腾讯文档扫码直连留档
+
+### 3.2 噬菌体平台与生信流水线 (`records/phage_and_bio/`)
+
+- [records/phage_and_bio/phage_platform_upgrade_record.md](records/phage_and_bio/phage_platform_upgrade_record.md) — 噬菌体平台升级实施与验收过程留档
+- [records/phage_and_bio/phage_structure_prediction_record.md](records/phage_and_bio/phage_structure_prediction_record.md) — 噬菌体结构与尾长定量预测研发详细留档
+- [records/phage_and_bio/phage_dataset_pipeline_record.md](records/phage_and_bio/phage_dataset_pipeline_record.md) — 噬菌体基准数据集构建与清洗全流程留档
+- [records/phage_and_bio/diversity_qc_optimization_record.md](records/phage_and_bio/diversity_qc_optimization_record.md) — 16S 多样性质控与处理流程优化记录
+- [records/phage_and_bio/protein_fasta_search_log.md](records/phage_and_bio/protein_fasta_search_log.md) — 蛋白 FASTA 同源检索功能研发日志
+- [records/phage_and_bio/other_tools_workbench_integration_log.md](records/phage_and_bio/other_tools_workbench_integration_log.md) — 自动化邮件与生工 16S 流水线集成日志
+
+### 3.3 工程治理与通用文档 (`records/engineering/`)
+
+- [records/engineering/engineering_optimization_record.md](records/engineering/engineering_optimization_record.md) — 全仓库工程化优化改造记录
+- [records/engineering/code_quality_governance_p2_record.md](records/engineering/code_quality_governance_p2_record.md) — 代码质量 P2 级治理与结构收口留档
+- [records/engineering/readme_update_record.md](records/engineering/readme_update_record.md) — README 文档重构与目录更新留档
+
+## 4. 专题排错与修复记录 (`troubleshooting/`)
+
+- [troubleshooting/annotation_connection_fix_report.md](troubleshooting/annotation_connection_fix_report.md) — 注释流程数据库路径与引擎调度断联诊断修复报告
+- [troubleshooting/annotation_hypothetical_category_fix.md](troubleshooting/annotation_hypothetical_category_fix.md) — 注释假定蛋白分类补齐修复记录
+- [troubleshooting/ci_ruff_and_electron_dev_runner_fix_record.md](troubleshooting/ci_ruff_and_electron_dev_runner_fix_record.md) — CI Ruff 规则与 Electron dev-runner 启动修复记录
+- [troubleshooting/git_updater_conflict_recovery_fix_record.md](troubleshooting/git_updater_conflict_recovery_fix_record.md) — Git 自动更新冲突恢复机制修复记录
+- [troubleshooting/ngcs_path_py311_and_config_fix_record.md](troubleshooting/ngcs_path_py311_and_config_fix_record.md) — NGCS Python 3.11 路径解析与配置兼容修复记录
+- [troubleshooting/phage_structure_cross_device_bugfix_record.md](troubleshooting/phage_structure_cross_device_bugfix_record.md) — 噬菌体结构跨设备路径与显卡降级修复记录
+- [troubleshooting/phold_gpu_and_radmin_duplex_bypass_record.md](troubleshooting/phold_gpu_and_radmin_duplex_bypass_record.md) — Phold GPU 加速与 Radmin 双工旁路排错记录
+- [troubleshooting/phold_gpu_local_and_remote_fix_record.md](troubleshooting/phold_gpu_local_and_remote_fix_record.md) — Phold 本地与远端 GPU 环境诊断修复记录
+- [troubleshooting/phylo_delete_500_and_cors_fix_record.md](troubleshooting/phylo_delete_500_and_cors_fix_record.md) — 系统发育树删除 500 异常与 CORS 跨域修复记录
+- [troubleshooting/radmin_clash_bypass_and_ptf_sync_record.md](troubleshooting/radmin_clash_bypass_and_ptf_sync_record.md) — 代理规则旁路与 PhageTailFinder 同步记录
+- [troubleshooting/remote_annotation_and_inphared_fix_record.md](troubleshooting/remote_annotation_and_inphared_fix_record.md) — 远端注释调度与 INPHARED 库兼容修复记录
+- [troubleshooting/remote_executor_and_workspace_inspector_record.md](troubleshooting/remote_executor_and_workspace_inspector_record.md) — 远端执行器与工作区检查器排错记录
+- [troubleshooting/remote_log_diagnostics_and_fixes_record.md](troubleshooting/remote_log_diagnostics_and_fixes_record.md) — 远端运行日志诊断与批量修复记录
+- [troubleshooting/system_monitor_metrics_fix_record.md](troubleshooting/system_monitor_metrics_fix_record.md) — 系统硬件监控指标采集修复记录
+
+## 5. 历史专项归档 (`archive/`)
+
+- [archive/label_display_mode_fix_report.md](archive/label_display_mode_fix_report.md) — 图谱标签显示模式修复归档报告
+- [archive/node_studio_records/implementation_plan.md](archive/node_studio_records/implementation_plan.md) — Bio-Node Studio 节点工作坊实施计划（归档）
+- [archive/node_studio_records/task.md](archive/node_studio_records/task.md) — Bio-Node Studio 任务清单（归档）
+- [archive/node_studio_records/walkthrough.md](archive/node_studio_records/walkthrough.md) — Bio-Node Studio 阶段走查记录（归档）

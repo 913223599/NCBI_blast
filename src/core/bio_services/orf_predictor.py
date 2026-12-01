@@ -20,6 +20,11 @@ logger = logging.getLogger("core.bio_services.orf_predictor")
 
 SUPPORTED_GENETIC_CODES = (11, 4, 15)
 
+
+def _coerce_float(val: Any) -> float:
+    resolved: Any = val() if callable(val) else val
+    return float(resolved or 0.0)
+
 _STOP_CODONS_BY_TABLE: Dict[int, frozenset[str]] = {
     11: frozenset({"TAA", "TAG", "TGA"}),
     1: frozenset({"TAA", "TAG", "TGA"}),
@@ -212,13 +217,9 @@ def predict_orfs_pyrodigal(
         strand = "+" if int(g.strand) >= 0 else "-"
         raw_nt = seq[max(0, start_bp - 1) : min(n, end_bp)]
         orf_nt = raw_nt if strand == "+" else str(Seq(raw_nt).reverse_complement())
-        raw_rbs = getattr(g, "rbs_score", 0.0)
-        if callable(raw_rbs):
-            raw_rbs = raw_rbs()
-        raw_conf = getattr(g, "confidence", 0.0)
-        if callable(raw_conf):
-            raw_conf = raw_conf()
-        score_val = float(raw_conf or raw_rbs or 0.0)
+        rbs_val = _coerce_float(getattr(g, "rbs_score", 0.0))
+        conf_val = _coerce_float(getattr(g, "confidence", 0.0))
+        score_val = conf_val if conf_val != 0.0 else rbs_val
         results.append(
             {
                 "contig": contig_id,
@@ -230,8 +231,8 @@ def predict_orfs_pyrodigal(
                 "translation": aa_seq,
                 "length_aa": len(aa_seq),
                 "protein_length_aa": len(aa_seq),
-                "rbs_score": float(raw_rbs or 0.0),
-                "confidence": float(raw_conf or 0.0),
+                "rbs_score": rbs_val,
+                "confidence": conf_val,
                 "score": score_val,
             }
         )

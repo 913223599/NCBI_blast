@@ -23,7 +23,8 @@
         {
             "root": "src",
             "extraPaths": [
-                "../vendor/ete4"
+                ".",
+                "./vendor/ete4"
             ]
         }
     ],

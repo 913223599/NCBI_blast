@@ -643,3 +643,288 @@ def test_biobank_connectors_fastapi_routes(tmp_path: Path, monkeypatch: pytest.M
 
     resp_del = client.delete(f"/api/biobank/connectors/{connector_id}")
     assert resp_del.status_code == 200
+
+
+def test_parse_online_doc_url_variants() -> None:
+    from src.backend.services.biobank.connectors.url_parser import parse_online_doc_url
+
+    # 1. 腾讯文档企业版在线表格
+    ent = parse_online_doc_url("https://saas.docs.qq.com/sheet/DExampleSheetId0001?tab=BB08J2")
+    assert ent["provider"] == "tencent_docs"
+    assert ent["is_enterprise"] is True
+    assert ent["doc_type"] == "sheet"
+    assert ent["file_id"] == "DExampleSheetId0001"
+    assert ent["sheet_id"] == "BB08J2"
+    assert ent["recommended_plugin_id"] == "tencent_docs_browser"
+    assert ent["suggested_config"]["file_id"] == "DExampleSheetId0001"
+
+    # 2. 腾讯文档个人版智能表格
+    smart = parse_online_doc_url("https://docs.qq.com/smartsheet/D12345678")
+    assert smart["provider"] == "tencent_docs"
+    assert smart["is_enterprise"] is False
+    assert smart["doc_type"] == "smartsheet"
+    assert smart["file_id"] == "D12345678"
+
+    # 3. 飞书多维表格
+    feishu = parse_online_doc_url("https://myorg.feishu.cn/base/appToken9988?table=tblXY12&view=vew01")
+    assert feishu["provider"] == "feishu"
+    assert feishu["doc_type"] == "bitable"
+    assert feishu["file_id"] == "appToken9988"
+    assert feishu["table_id"] == "tblXY12"
+    assert feishu["recommended_plugin_id"] == "feishu_bitable"
+    assert feishu["suggested_config"]["app_token"] == "appToken9988"
+    assert feishu["suggested_config"]["table_id"] == "tblXY12"
+
+    # 4. 非法协议拒绝
+    with pytest.raises(ValueError):
+        parse_online_doc_url("file:///etc/passwd")
+
+
+def test_tencent_docs_schema_advanced_flags_and_browser_connector(tmp_path: Path) -> None:
+    from src.backend.services.biobank.connectors.base import ConfigFieldSchema
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.connectors.tencent_docs import TencentDocsConnector
+    from src.backend.services.biobank.connectors.tencent_docs_browser import (
+        TencentDocsBrowserConnector,
+        parse_xlsx_workbook_sheets,
+    )
+
+    default_field = ConfigFieldSchema(key="sample", label="示例")
+    assert default_field.advanced is False
+
+    openapi = TencentDocsConnector()
+    adv_keys = {f.key for f in openapi.manifest.config_schema if f.advanced}
+    assert {"redirect_uri", "oauth_authorize_url", "oauth_token_url", "api_base_url", "access_token", "refresh_token", "open_id"}.issubset(adv_keys)
+
+    mgr = ConnectorPluginManager(db_path=tmp_path / "strain.db", plugins_dir=tmp_path / "plugins")
+    plugin_ids = {p["plugin_id"] for p in mgr.list_plugins()}
+    assert "tencent_docs_browser" in plugin_ids
+
+    browser_conn = TencentDocsBrowserConnector(profiles_root=tmp_path / "browser_profiles")
+    test_res = browser_conn.test_connection(
+        {"doc_url": "https://saas.docs.qq.com/sheet/DExampleSheetId0001", "profile_name": "lab_test"},
+        {},
+    )
+    assert test_res.ok is False
+    assert test_res.details.get("needs_browser_login") is True
+    with pytest.raises(PermissionError):
+        browser_conn.fetch_sheet(
+            {"doc_url": "https://saas.docs.qq.com/sheet/DExampleSheetId0001", "profile_name": "lab_test"},
+            {},
+            sheet_id="default",
+            raw_text=None,
+        )
+
+    # 模拟 openpyxl 解析（不依赖 CI 环境安装 openpyxl）
+    fake_ws = MagicMock()
+    fake_ws.title = "菌株入库表"
+    fake_ws.iter_rows.return_value = [
+        ("菌株编号", "菌株名称", "保存位置"),
+        ("ST001", "大肠杆菌", "A1-1"),
+        ("ST002", "铜绿假单胞菌", "A1-2"),
+    ]
+    fake_wb = MagicMock()
+    fake_wb.sheetnames = ["菌株入库表"]
+    fake_wb.__getitem__.return_value = fake_ws
+    fake_openpyxl = MagicMock()
+    fake_openpyxl.load_workbook.return_value = fake_wb
+
+    xlsx_path = tmp_path / "mock.xlsx"
+    xlsx_path.write_bytes(b"PK\x03\x04mock")
+    with patch.dict("sys.modules", {"openpyxl": fake_openpyxl}):
+        sheets = parse_xlsx_workbook_sheets(xlsx_path, source_url="https://saas.docs.qq.com/sheet/DExampleSheetId0001")
+    assert len(sheets) == 1
+    meta, dataset = sheets[0]
+    assert meta.title == "菌株入库表"
+    assert meta.row_count == 2
+    assert dataset.headers == ["菌株编号", "菌株名称", "保存位置"]
+    assert dataset.rows[0] == ["ST001", "大肠杆菌", "A1-1"]
+
+
+def test_biobank_oauth_callback_and_parse_url_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.backend.routes import biobank_connectors as bc_route
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+
+    db_path = tmp_path / "strain.db"
+    secret_store = BiobankSecretStore(tmp_path / ".biobank_secrets.json")
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=secret_store,
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+
+    monkeypatch.setattr(bc_route, "_get_plugin_manager", lambda: plugin_mgr)
+    monkeypatch.setattr(bc_route, "_get_sync_pipeline", lambda: pipeline)
+
+    app = FastAPI()
+    app.include_router(bc_route.router)
+    client = TestClient(app)
+
+    # 1. OAuth2 回调页面 + XSS 转义校验
+    resp_cb = client.get("/api/biobank/oauth/callback", params={"code": "AUTH_CODE_123", "state": "<script>alert(1)</script>"})
+    assert resp_cb.status_code == 200
+    assert "AUTH_CODE_123" in resp_cb.text
+    assert "<script>alert(1)</script>" not in resp_cb.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in resp_cb.text
+
+    # 2. 智能 URL 解析接口
+    resp_parse = client.post(
+        "/api/biobank/connectors/parse-url",
+        json={"url": "https://saas.docs.qq.com/sheet/DExampleSheetId0001"},
+    )
+    assert resp_parse.status_code == 200
+    parsed = resp_parse.json()["parsed"]
+    assert parsed["file_id"] == "DExampleSheetId0001"
+    assert parsed["recommended_plugin_id"] == "tencent_docs_browser"
+
+    resp_bad_url = client.post("/api/biobank/connectors/parse-url", json={"url": "ftp://invalid.local/file"})
+    assert resp_bad_url.status_code == 400
+
+    # 3. 浏览器连接器实例创建、状态查询与登录接口（mock 触发）
+    resp_conn = client.post(
+        "/api/biobank/connectors",
+        json={
+            "plugin_id": "tencent_docs_browser",
+            "name": "企业版菌株入库表",
+            "target_type": "strain_records",
+            "config": {"doc_url": "https://saas.docs.qq.com/sheet/DExampleSheetId0001", "profile_name": "default"},
+        },
+    )
+    assert resp_conn.status_code == 200
+    cid = resp_conn.json()["connector"]["id"]
+
+    resp_status = client.get(f"/api/biobank/connectors/{cid}/browser-status")
+    assert resp_status.status_code == 200
+    assert "logged_in" in resp_status.json()["status"]
+
+    with patch(
+        "src.backend.services.biobank.connectors.tencent_docs_browser.TencentDocsBrowserConnector.launch_interactive_login",
+        return_value={"ok": True, "logged_in": True, "message": "扫码登录成功"},
+    ):
+        resp_login = client.post(f"/api/biobank/connectors/{cid}/browser-login", json={"timeout_sec": 60})
+        assert resp_login.status_code == 200
+        assert resp_login.json()["ok"] is True
+        assert resp_login.json()["logged_in"] is True
+
+
+def test_tencent_docs_browser_closed_window_graceful_and_file_id_cleanup(tmp_path: Path) -> None:
+    from src.backend.services.biobank.connectors.tencent_docs import _extract_clean_file_id
+    from src.backend.services.biobank.connectors.tencent_docs_browser import TencentDocsBrowserConnector
+
+    assert _extract_clean_file_id("https://saas.docs.qq.com/sheet/DExampleSheetId0001?tab=BB") == "DExampleSheetId0001"
+    assert _extract_clean_file_id("  DExampleSheetId0001 ") == "DExampleSheetId0001"
+
+    class _FakePage:
+        url = "https://docs.qq.com/scenario/login.html"
+
+        def is_closed(self) -> bool:
+            return False
+
+        def goto(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    class _FakeContext:
+        pages = [_FakePage()]
+
+        def cookies(self, *_args: Any, **_kwargs: Any) -> list[dict[str, str]]:
+            raise RuntimeError("Target page, context or browser has been closed")
+
+        def new_page(self) -> _FakePage:
+            return _FakePage()
+
+        def close(self) -> None:
+            return None
+
+    fake_ctx = _FakeContext()
+    fake_pw = MagicMock()
+    fake_pw.__enter__.return_value.chromium.launch_persistent_context.return_value = fake_ctx
+
+    conn = TencentDocsBrowserConnector(profiles_root=tmp_path / "browser_profiles")
+    with (
+        patch(
+            "src.backend.services.biobank.connectors.tencent_docs_browser.inspect_headless_browser",
+            return_value={"chromium_complete": True, "system_fallback_browser": None},
+        ),
+        patch(
+            "src.backend.services.biobank.connectors.tencent_docs_browser.get_launch_options",
+            return_value={"headless": False, "timeout_ms": 90000, "args": ["--disable-gpu"]},
+        ),
+        patch.dict("sys.modules", {"playwright.sync_api": MagicMock(sync_playwright=lambda: fake_pw)}),
+    ):
+        res = conn.launch_interactive_login({"doc_url": "https://saas.docs.qq.com/sheet/DExampleSheetId0001"}, wait_timeout_sec=30)
+
+    assert res["ok"] is False
+    assert res["logged_in"] is False
+    assert res["closed_by_user"] is True
+    assert "关闭" in str(res["message"])
+
+
+def test_parse_xlsx_fallback_xml_on_openpyxl_style_error(tmp_path: Path) -> None:
+    from src.backend.services.biobank.connectors.tencent_docs_browser import parse_xlsx_workbook_sheets
+
+    xlsx_path = tmp_path / "style_broken.xlsx"
+    with zipfile.ZipFile(xlsx_path, "w") as zf:
+        zf.writestr(
+            "xl/workbook.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="HJBV" sheetId="1" r:id="rId1"/></sheets>'
+                "</workbook>"
+            ),
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+                "</Relationships>"
+            ),
+        )
+        zf.writestr(
+            "xl/sharedStrings.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="4" uniqueCount="4">'
+                "<si><t>编号</t></si>"
+                "<si><t>种名</t></si>"
+                "<si><t>HJBV0001</t></si>"
+                "<si><t>欧文斯弧菌</t></si>"
+                "</sst>"
+            ),
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                "<sheetData>"
+                '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>'
+                '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>'
+                '<row r="3"><c r="A3" t="inlineStr"><is><t>HJBV0002</t></is></c><c r="B3" t="inlineStr"><is><t>需钠弧菌</t></is></c></row>'
+                "</sheetData>"
+                "</worksheet>"
+            ),
+        )
+
+    broken_openpyxl = MagicMock()
+    broken_openpyxl.load_workbook.side_effect = TypeError("expected <class 'openpyxl.styles.fills.Fill'>")
+
+    with patch.dict("sys.modules", {"openpyxl": broken_openpyxl}):
+        sheets = parse_xlsx_workbook_sheets(xlsx_path, source_url="https://saas.docs.qq.com/sheet/DExampleSheetId0001")
+
+    assert len(sheets) == 1
+    meta, dataset = sheets[0]
+    assert meta.title == "HJBV"
+    assert meta.row_count == 2
+    assert dataset.headers == ["编号", "种名"]
+    assert dataset.rows == [["HJBV0001", "欧文斯弧菌"], ["HJBV0002", "需钠弧菌"]]
+    # 验证 Windows 下绝不遗留文件占用句柄
+    xlsx_path.unlink()
+    assert not xlsx_path.exists()

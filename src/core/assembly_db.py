@@ -33,7 +33,9 @@ class AssemblyDB(BaseTaskDB):
     pop_json_columns = False
     step_column = "last_step"
     cancelled_status = "aborted"
-    _now_value = staticmethod(time.time)
+
+    def _now_value(self) -> float:
+        return time.time()
 
     @property
     def db_path(self) -> Path:

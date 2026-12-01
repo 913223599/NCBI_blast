@@ -32,10 +32,13 @@ const {
   configModalOpen,
   presetPluginId,
   testingConnectorId,
+  browserLoginConnectorId,
+  browserLoginStatusByConnectorId,
   selectedSnapshotRun,
   matchingPanels,
   loadPlugins,
   refreshAll,
+  launchBrowserLogin,
   openCreateConnector,
   openEditConnector,
   closeConfigModal,
@@ -162,12 +165,38 @@ onMounted(() => {
 
 <template>
   <div class="connectors-workspace">
-    <!-- 顶部操作栏 -->
-    <header class="wb-card top-bar">
-      <div class="top-bar-title">
-        <h2>在线文档与数据插件</h2>
-        <p>连接腾讯文档、飞书多维表格、本地表格文件或剪贴板数据，支持差异预检与离线快照留档。</p>
-      </div>
+    <!-- 紧凑单行导航与操作栏（避免与工作台顶栏标题三重重复） -->
+    <div class="wb-card connectors-toolbar">
+      <nav class="wb-tabs-bar toolbar-tabs" aria-label="连接器子工作台导航">
+        <button
+          type="button"
+          class="wb-tab-btn"
+          :class="{ active: activeTab === 'sources' }"
+          data-testid="connectors-tab-sources"
+          @click="activeTab = 'sources'"
+        >
+          {{ t('strain.connectors.tab_sources') }}
+        </button>
+        <button
+          type="button"
+          class="wb-tab-btn"
+          :class="{ active: activeTab === 'plugins' }"
+          data-testid="connectors-tab-plugins"
+          @click="activeTab = 'plugins'"
+        >
+          {{ t('strain.connectors.tab_plugins') }}
+        </button>
+        <button
+          type="button"
+          class="wb-tab-btn"
+          :class="{ active: activeTab === 'snapshots' }"
+          data-testid="connectors-tab-snapshots"
+          @click="activeTab = 'snapshots'"
+        >
+          {{ t('strain.connectors.tab_snapshots') }}
+        </button>
+      </nav>
+
       <div class="top-bar-actions">
         <button
           type="button"
@@ -195,77 +224,87 @@ onMounted(() => {
           {{ loading ? '刷新中...' : '刷新状态' }}
         </button>
       </div>
-    </header>
-
-    <!-- 3 个子标签页 -->
-    <nav class="wb-tabs-bar" aria-label="连接器子工作台导航">
-      <button
-        type="button"
-        class="wb-tab-btn"
-        :class="{ active: activeTab === 'sources' }"
-        data-testid="connectors-tab-sources"
-        @click="activeTab = 'sources'"
-      >
-        {{ t('strain.connectors.tab_sources') }}
-      </button>
-      <button
-        type="button"
-        class="wb-tab-btn"
-        :class="{ active: activeTab === 'plugins' }"
-        data-testid="connectors-tab-plugins"
-        @click="activeTab = 'plugins'"
-      >
-        {{ t('strain.connectors.tab_plugins') }}
-      </button>
-      <button
-        type="button"
-        class="wb-tab-btn"
-        :class="{ active: activeTab === 'snapshots' }"
-        data-testid="connectors-tab-snapshots"
-        @click="activeTab = 'snapshots'"
-      >
-        {{ t('strain.connectors.tab_snapshots') }}
-      </button>
-    </nav>
+    </div>
 
     <!-- Tab 1: 数据连接器与同步 -->
     <section v-if="activeTab === 'sources'" class="tab-panel">
       <div
         v-if="connectors.length === 0"
-        class="wb-card empty-state"
+        class="wb-card onboarding-panel"
         data-testid="connectors-empty-state"
       >
-        <h3>暂未配置在线文档或数据连接器</h3>
-        <p>选择下方任意常用数据源立即创建连接，或使用零配置剪贴板直接粘贴配型矩阵。</p>
-        <div class="quick-create-row">
-          <button
-            type="button"
-            class="wb-btn-outline"
-            @click="openCreateConnector('tencent_docs_openapi')"
-          >
-            快速创建：腾讯文档
-          </button>
-          <button
-            type="button"
-            class="wb-btn-outline"
-            @click="openCreateConnector('feishu_bitable')"
-          >
-            快速创建：飞书多维表格
-          </button>
-          <button
-            type="button"
-            class="wb-btn-outline"
-            @click="openCreateConnector('local_file_sync')"
-          >
-            快速创建：本地同步
-          </button>
-          <button
-            type="button"
-            class="wb-btn-primary"
-            @click="openQuickClipboardSync"
-          >
-            快速开始：剪贴板粘贴
-          </button>
+        <div class="onboarding-header">
+          <h3>暂未配置在线文档或数据连接器</h3>
+          <p>请根据您手头的表格权限选择以下接入方式；不确定如何填写参数时，点击任意卡片均可粘贴链接自动识别。</p>
+        </div>
+        <div class="onboarding-cards">
+          <article class="guide-card recommended">
+            <div class="guide-badge-row">
+              <span class="wb-chip ok">推荐</span>
+              <span class="guide-tag">免管理员审批</span>
+            </div>
+            <h4>1. 腾讯文档扫码直连 (个人 / 企业版)</h4>
+            <p>直接粘贴 saas.docs.qq.com 或 docs.qq.com 链接，打开内置浏览器微信/企业微信扫码即读。</p>
+            <button
+              type="button"
+              class="wb-btn-primary"
+              data-testid="quick-create-tencent-browser"
+              @click="openCreateConnector('tencent_docs_browser')"
+            >
+              配置扫码直连
+            </button>
+          </article>
+
+          <article class="guide-card">
+            <div class="guide-badge-row">
+              <span class="wb-chip info">零配置</span>
+              <span class="guide-tag">最快立即可用</span>
+            </div>
+            <h4>2. 剪贴板粘贴 / 本地 Excel</h4>
+            <p>在网页打开表格后 Ctrl+A / Ctrl+C 复制，或导出本地 .xlsx/.csv 后直接预览与入库归档。</p>
+            <div class="guide-btn-row">
+              <button
+                type="button"
+                class="wb-btn-outline"
+                data-testid="quick-start-clipboard"
+                @click="openQuickClipboardSync"
+              >
+                剪贴板立即粘贴
+              </button>
+              <button
+                type="button"
+                class="wb-btn-outline"
+                @click="openCreateConnector('local_file_sync')"
+              >
+                本地表格同步
+              </button>
+            </div>
+          </article>
+
+          <article class="guide-card">
+            <div class="guide-badge-row">
+              <span class="wb-chip">企业开发</span>
+              <span class="guide-tag">AppID / Token</span>
+            </div>
+            <h4>3. 企业 OpenAPI / 飞书多维表格</h4>
+            <p>已有企业自建应用 Client ID / Secret 或飞书 App Token 时，可配置 OAuth2 自动拉取同步。</p>
+            <div class="guide-btn-row">
+              <button
+                type="button"
+                class="wb-btn-outline"
+                @click="openCreateConnector('tencent_docs_openapi')"
+              >
+                腾讯 OpenAPI
+              </button>
+              <button
+                type="button"
+                class="wb-btn-outline"
+                @click="openCreateConnector('feishu_bitable')"
+              >
+                飞书多维表格
+              </button>
+            </div>
+          </article>
         </div>
       </div>
 
@@ -302,12 +341,31 @@ onMounted(() => {
                 </code>
               </span>
             </div>
+            <div v-if="conn.plugin_id === 'tencent_docs_browser'" class="meta-item">
+              <span class="meta-label">扫码会话：</span>
+              <span
+                class="wb-chip"
+                :class="browserLoginStatusByConnectorId[conn.id]?.logged_in ? 'ok' : 'warn'"
+              >
+                {{ browserLoginStatusByConnectorId[conn.id]?.logged_in ? '已扫码就绪' : '待扫码登录' }}
+              </span>
+            </div>
             <div v-if="conn.last_error" class="meta-item error-hint">
               最近异常：{{ conn.last_error }}
             </div>
           </div>
 
           <div class="card-actions">
+            <button
+              v-if="conn.plugin_id === 'tencent_docs_browser'"
+              type="button"
+              class="wb-btn-outline"
+              :disabled="browserLoginConnectorId === conn.id"
+              :data-testid="`connector-browser-login-${conn.id}`"
+              @click="launchBrowserLogin(conn)"
+            >
+              {{ browserLoginConnectorId === conn.id ? '等待扫码...' : '打开浏览器扫码登录' }}
+            </button>
             <button
               type="button"
               class="wb-btn-outline"
@@ -480,31 +538,26 @@ onMounted(() => {
 .connectors-workspace {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
   height: 100%;
   min-height: 0;
+  padding: 16px 20px 24px;
+  box-sizing: border-box;
   overflow-y: auto;
 }
 
-.top-bar {
+.connectors-toolbar {
   flex-direction: row;
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
+  padding: 10px 14px;
 }
 
-.top-bar-title h2 {
-  margin: 0;
-  font-size: 1.08rem;
-  font-weight: 700;
-  color: #0f172a;
-}
-
-.top-bar-title p {
-  margin: 3px 0 0;
-  font-size: 0.8rem;
-  color: #64748b;
+.toolbar-tabs {
+  border-bottom: none;
+  padding-bottom: 0;
 }
 
 .top-bar-actions {
@@ -516,13 +569,82 @@ onMounted(() => {
 .tab-panel {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
+}
+
+.onboarding-panel {
+  padding: 20px;
+  gap: 16px;
+}
+
+.onboarding-header h3 {
+  margin: 0;
+  font-size: 1rem;
+  color: #0f172a;
+}
+
+.onboarding-header p {
+  margin: 4px 0 0;
+  font-size: 0.83rem;
+  color: #64748b;
+}
+
+.onboarding-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+}
+
+.guide-card {
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #f8fafc;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.guide-card.recommended {
+  border-color: #93c5fd;
+  background: #eff6ff;
+}
+
+.guide-badge-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.guide-tag {
+  font-size: 0.74rem;
+  color: #64748b;
+}
+
+.guide-card h4 {
+  margin: 0;
+  font-size: 0.9rem;
+  color: #0f172a;
+}
+
+.guide-card p {
+  margin: 0;
+  font-size: 0.8rem;
+  color: #475569;
+  line-height: 1.5;
+  flex: 1;
+}
+
+.guide-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .empty-state {
   align-items: center;
   text-align: center;
-  padding: 36px 24px;
+  padding: 28px 20px;
 }
 
 .empty-state h3 {

@@ -213,6 +213,7 @@ def test_ptf_pfam_database_status_and_update(
         patch.object(provider, "_update_registry_version"),
     ):
         assert asyncio.run(provider.update_database()) is True
+        assert mock_run.await_args is not None
         cmd = mock_run.await_args.args[0]
         assert cmd[0] == sys.executable
         assert Path(cmd[1]) == fake_script
@@ -307,6 +308,7 @@ def test_cdd_pfam_database_builds_rps_index_with_makeprofiledb(
     pn_lines = [line.strip() for line in pn_file.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert pn_lines == ["cd00001.smp", "pfam00001.smp"]
     mock_resolve.assert_called_once()
+    assert mock_run.await_args is not None
     cmd_args = mock_run.await_args.args[0]
     assert cmd_args[0] == "mock_makeprofiledb"
     assert "-in" in cmd_args and "cdd_pfam.pn" in cmd_args

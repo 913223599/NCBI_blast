@@ -149,7 +149,8 @@ class AssemblyManager:
         assembler.on_log = on_step_log
 
         try:
-            params = config.get("params") if isinstance(config.get("params"), dict) else {}
+            raw_params = config.get("params")
+            params: Dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
             if params.get("enable_host_filter") or params.get("enable_depth_downsample"):
                 pre_step = PhagePreprocessStep(ctx)
                 pre_step.on_progress = on_step_progress

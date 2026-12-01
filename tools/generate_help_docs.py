@@ -13,7 +13,6 @@ def get_help(tool_path):
     flags_to_try = ["--help", "-help"]
     
     final_output = ""
-    success = False
 
     for flag in flags_to_try:
         try:
@@ -66,11 +65,11 @@ def main():
         future_to_tool = {executor.submit(get_help, tool): tool for tool in exe_files}
         
         for future in concurrent.futures.as_completed(future_to_tool):
-            tool_name, output, success = future.result()
+            tool_name, output, _success = future.result()
             
             # Filter out lines that are clearly error messages if we have mixed output
             lines = output.splitlines()
-            cleaned_lines = [l for l in lines if not l.startswith("*** ERROR ***") and "Too few positional parameters" not in l and "is not a valid option" not in l]
+            cleaned_lines = [line for line in lines if not line.startswith("*** ERROR ***") and "Too few positional parameters" not in line and "is not a valid option" not in line]
             cleaned_output = "\n".join(cleaned_lines)
             
             doc_file = DOCS_ROOT / f"{tool_name}.txt"
