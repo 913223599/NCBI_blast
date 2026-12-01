@@ -22,7 +22,7 @@ from src.analysis.phage_finder import exporter as pf_exporter
 from src.figure_studio import data_bridge
 from src.figure_studio.models import ViridicRenderRequest
 from src.figure_studio.renderers import viridic_renderer
-from src.phage_discovery.inference.scanner import PredictedRegion, ScanResult
+from src.phage_discovery.inference.types import PredictedRegion, ScanResult
 
 pytestmark = pytest.mark.offline
 

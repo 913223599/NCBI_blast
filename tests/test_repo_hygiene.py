@@ -456,3 +456,19 @@ def test_frontend_vue_buttons_specify_type():
             i += 1
 
     assert not violations, "发现缺失 type 属性的 Vue <button>:\n" + "\n".join(violations[:20])
+
+
+def test_frontend_forbids_node20_incompatible_groupby():
+    """防止在 Node 20 CI 环境中引入原生 ES2024 Object.groupBy / Map.groupBy 调用。"""
+    web_src = PROJECT_ROOT / "src" / "web-next" / "src"
+    pattern = re.compile(r"\b(?:Object|Map)\.groupBy\s*\(")
+    violations = []
+
+    for ext in ("*.ts", "*.vue"):
+        for p in sorted(web_src.rglob(ext)):
+            text = p.read_text(encoding="utf-8", errors="replace")
+            for idx, line in enumerate(text.splitlines(), start=1):
+                if pattern.search(line):
+                    violations.append(f"{p.relative_to(PROJECT_ROOT)}:{idx}: {line.strip()[:80]}")
+
+    assert not violations, "发现 Node 20 不兼容的 groupBy 调用:\n" + "\n".join(violations[:20])

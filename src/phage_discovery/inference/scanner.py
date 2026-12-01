@@ -12,7 +12,6 @@ import concurrent.futures
 import logging
 from ...core.resource_guard import get_safe_cpu_budget
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -44,26 +43,11 @@ from ..student.subbin_refiner import (
     predict_subbin_probs_with_refiner,
     project_orf_to_25bins,
 )
-from .protein_gate import ProteinGateConfig, RegionGateResult, evaluate_regions_with_protein_gate
+from .protein_gate import ProteinGateConfig, evaluate_regions_with_protein_gate
+from .types import ScanResult
 
 logger = logging.getLogger("phage_discovery.inference.scanner")
 _UNSET_ARG: Any = object()
-
-
-@dataclass
-class ScanResult:
-    """全基因组扫描结果与分阶段耗时统计。"""
-
-    contigs_bp: Dict[str, int]
-    total_bp: int
-    total_windows: int
-    raw_regions: List[PredictedRegion]
-    verified_regions: List[PredictedRegion]
-    gate_details: List[RegionGateResult] = field(default_factory=list)
-    timings_sec: Dict[str, float] = field(default_factory=dict)
-    region_profiles: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
-    contig_score_tracks: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
-    region_functional_modules: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
 def _collect_region_profiles(

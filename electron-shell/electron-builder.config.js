@@ -11,7 +11,7 @@ const versionMeta = JSON.parse(
 )
 
 const productName = versionMeta.name || 'NCBI Bio-Station'
-const appVersion = versionMeta.version || '2.2.0'
+const appVersion = versionMeta.version || '2.2.1'
 
 /** @type {import('electron-builder').Configuration} */
 module.exports = {

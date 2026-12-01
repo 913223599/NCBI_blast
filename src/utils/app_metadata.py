@@ -16,7 +16,7 @@ VERSION_FILE = PROJECT_ROOT / "version.json"
 
 DEFAULT_METADATA: Dict[str, str] = {
     "name": "NCBI Bio-Station",
-    "version": "2.2.0",
+    "version": "2.2.1",
     "description": "Local-First Bioinformatics Research Workstation",
 }
 

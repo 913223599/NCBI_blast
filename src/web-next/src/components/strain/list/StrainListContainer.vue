@@ -99,15 +99,21 @@ const displayedRecords = computed(() => {
 
 // 按 accession 分组，将相同登录号的样本折叠显示
 const groupedRecords = computed(() => {
-  const groupMap = Object.groupBy(
-    displayedRecords.value,
-    (record) => record.accession || `no-accession-${record.id}`
-  )
+  const groupMap = new Map<string, StrainRecord[]>()
+  for (const record of displayedRecords.value) {
+    const key = record.accession || `no-accession-${record.id}`
+    const bucket = groupMap.get(key)
+    if (bucket) {
+      bucket.push(record)
+    } else {
+      groupMap.set(key, [record])
+    }
+  }
 
   // 转换为数组格式，每个组只保留第一条记录作为代表
   const result: Array<{ representative: StrainRecord; duplicates: StrainRecord[] }> = []
-  for (const records of Object.values(groupMap)) {
-    if (records && records.length > 0) {
+  for (const records of groupMap.values()) {
+    if (records.length > 0) {
       result.push({
         representative: records[0]!,
         duplicates: records.slice(1)

@@ -112,8 +112,7 @@ def test_assembly_db_terminal_status_lock_blocks_late_running_overwrite(tmp_path
     assert row["status"] == "aborted"
 
 
-@pytest.mark.anyio
-async def test_base_async_queue_suspend_resume_and_db_orphan_cancel(tmp_path: Path) -> None:
+def test_base_async_queue_suspend_resume_and_db_orphan_cancel(tmp_path: Path) -> None:
     """验证 BaseAsyncTaskQueue 的挂起/恢复控制与 DB 孤立排队任务取消回退。"""
     from src.analysis.pan_genomics.db import PanGenomicsDB
     from src.core.serial_queue import BaseAsyncTaskQueue
@@ -133,41 +132,44 @@ async def test_base_async_queue_suspend_resume_and_db_orphan_cancel(tmp_path: Pa
         executed.append(task_id)
 
     q.set_executor(runner)
-    await q.start()
-    try:
-        q.pause()
-        db.create_task("Q_SUSP", "Susp", 2, status="queued")
-        enq_res = await q.enqueue("Q_SUSP", {}, {"task_name": "Susp"})
-        assert enq_res["is_paused"] is True
-        assert enq_res["is_busy"] is True
-        snap = q.get_queue_snapshot()
-        assert snap["is_paused"] is True
-        assert snap["is_busy"] is True
-        assert snap["queued"] == ["Q_SUSP"]
 
-        await asyncio.sleep(0.05)
-        assert executed == []
+    async def _run() -> None:
+        await q.start()
+        try:
+            q.pause()
+            db.create_task("Q_SUSP", "Susp", 2, status="queued")
+            enq_res = await q.enqueue("Q_SUSP", {}, {"task_name": "Susp"})
+            assert enq_res["is_paused"] is True
+            assert enq_res["is_busy"] is True
+            snap = q.get_queue_snapshot()
+            assert snap["is_paused"] is True
+            assert snap["is_busy"] is True
+            assert snap["queued"] == ["Q_SUSP"]
 
-        q.resume()
-        for _ in range(40):
-            if executed == ["Q_SUSP"]:
-                break
-            await asyncio.sleep(0.02)
-        assert executed == ["Q_SUSP"]
+            await asyncio.sleep(0.05)
+            assert executed == []
 
-        db.create_task("ORPHAN_Q", "Orphan", 2, status="queued")
-        res_orphan = await q.cancel_task("ORPHAN_Q")
-        assert res_orphan["status"] == "cancelled"
-        assert db.get_task("ORPHAN_Q")["status"] == "cancelled"
+            q.resume()
+            for _ in range(40):
+                if executed == ["Q_SUSP"]:
+                    break
+                await asyncio.sleep(0.02)
+            assert executed == ["Q_SUSP"]
 
-        res_ghost = await q.cancel_task("NON_EXISTENT_ID")
-        assert res_ghost["status"] == "not_found"
-    finally:
-        await q.stop_workers()
+            db.create_task("ORPHAN_Q", "Orphan", 2, status="queued")
+            res_orphan = await q.cancel_task("ORPHAN_Q")
+            assert res_orphan["status"] == "cancelled"
+            assert db.get_task("ORPHAN_Q")["status"] == "cancelled"
+
+            res_ghost = await q.cancel_task("NON_EXISTENT_ID")
+            assert res_ghost["status"] == "not_found"
+        finally:
+            await q.stop_workers()
+
+    asyncio.run(_run())
 
 
-@pytest.mark.anyio
-async def test_base_pausable_serial_queue_suspend_and_remove(
+def test_base_pausable_serial_queue_suspend_and_remove(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """验证 AnnotationQueue(BasePausableSerialQueue) 暂停挂起阻塞派发、移除取消与幽灵返回。"""
@@ -186,33 +188,36 @@ async def test_base_pausable_serial_queue_suspend_and_remove(
     async def runner(payload: Dict[str, Any]) -> None:
         executed.append(str(payload.get("task_id")))
 
-    q.pause()
-    await q.start_workers(runner)
-    try:
-        annotation_db.create_task("A_1", "T1", "PHAGE", "auto", status="queued")
-        annotation_db.create_task("A_2", "T2", "PHAGE", "auto", status="queued")
-        await q.add_task({"task_id": "A_1", "task_name": "T1"})
-        await q.add_task({"task_id": "A_2", "task_name": "T2"})
-        await asyncio.sleep(0.05)
-        assert executed == []
+    async def _run() -> None:
+        q.pause()
+        await q.start_workers(runner)
+        try:
+            annotation_db.create_task("A_1", "T1", "PHAGE", "auto", status="queued")
+            annotation_db.create_task("A_2", "T2", "PHAGE", "auto", status="queued")
+            await q.add_task({"task_id": "A_1", "task_name": "T1"})
+            await q.add_task({"task_id": "A_2", "task_name": "T2"})
+            await asyncio.sleep(0.05)
+            assert executed == []
 
-        removed = q.remove_task_from_queue("A_1")
-        assert removed is True
-        assert annotation_db.get_task("A_1")["status"] == "cancelled"
-        assert q.remove_task_from_queue("MISSING_ID") is False
+            removed = q.remove_task_from_queue("A_1")
+            assert removed is True
+            assert annotation_db.get_task("A_1")["status"] == "cancelled"
+            assert q.remove_task_from_queue("MISSING_ID") is False
 
-        snap_paused = q.get_queue_snapshot()
-        assert snap_paused["is_paused"] is True
-        assert snap_paused["is_busy"] is True
+            snap_paused = q.get_queue_snapshot()
+            assert snap_paused["is_paused"] is True
+            assert snap_paused["is_busy"] is True
 
-        q.resume()
-        for _ in range(40):
-            if "A_2" in executed:
-                break
-            await asyncio.sleep(0.02)
-        assert executed == ["A_2"]
-    finally:
-        await q.stop_workers()
+            q.resume()
+            for _ in range(40):
+                if "A_2" in executed:
+                    break
+                await asyncio.sleep(0.02)
+            assert executed == ["A_2"]
+        finally:
+            await q.stop_workers()
+
+    asyncio.run(_run())
 
 
 def test_blast_manager_restart_reset_and_pending_suspend(tmp_path: Path) -> None:

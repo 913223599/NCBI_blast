@@ -28,7 +28,7 @@ from ..annotation.fuser import AnnotationFuser
 from .model_registry import PROJECT_ROOT, _normalize_storage_path, _resolve_user_path
 
 if TYPE_CHECKING:
-    from ...phage_discovery.inference.scanner import PredictedRegion, ScanResult
+    from ...phage_discovery.inference.types import PredictedRegion, ScanResult
 
 _GBK_EXTENSIONS = {".gbk", ".gb", ".genbank", ".gbff", ".gbk.gz", ".gb.gz", ".gbff.gz"}
 

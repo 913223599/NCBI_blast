@@ -2,6 +2,7 @@
 """W4.1 噬菌体特异组装前/后处理全链路离线回归测试。"""
 from __future__ import annotations
 
+import asyncio
 import gzip
 from pathlib import Path
 import random
@@ -324,8 +325,7 @@ def test_reorient_genome_to_terl_plus_and_minus_strand(
     assert std_minus_seq.startswith(terl_marker)
 
 
-@pytest.mark.anyio
-async def test_assembly_manager_and_routes_phage_refinement_integration(
+def test_assembly_manager_and_routes_phage_refinement_integration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AssemblyManager 应贯通噬菌体前置去宿主/下采样与后置精修，且 /result 与 /standardized 路由正常返回。"""
@@ -398,25 +398,27 @@ async def test_assembly_manager_and_routes_phage_refinement_integration(
 
     mgr = mgr_mod.AssemblyManager(tmp_path)
     mgr.results_base = tmp_path / "results" / "assembly"
-    res = await mgr.run_pipeline(
-        task_id="PHAGE_W41_01",
-        sample_type="PHAGE",
-        r1_input=str(r1_p),
-        r2_input=str(r2_p),
-        config={
-            "name": "W41_Demo",
-            "tech": "ILLUMINA",
-            "params": {
-                "enable_host_filter": True,
-                "host_fasta": str(host_fa),
-                "enable_depth_downsample": True,
-                "target_depth": 300.0,
-                "estimated_genome_bp": 4000,
-                "enable_phage_postprocess": True,
-                "prefer_minimap2": False,
-                "prefer_dnaapler": False,
+    res = asyncio.run(
+        mgr.run_pipeline(
+            task_id="PHAGE_W41_01",
+            sample_type="PHAGE",
+            r1_input=str(r1_p),
+            r2_input=str(r2_p),
+            config={
+                "name": "W41_Demo",
+                "tech": "ILLUMINA",
+                "params": {
+                    "enable_host_filter": True,
+                    "host_fasta": str(host_fa),
+                    "enable_depth_downsample": True,
+                    "target_depth": 300.0,
+                    "estimated_genome_bp": 4000,
+                    "enable_phage_postprocess": True,
+                    "prefer_minimap2": False,
+                    "prefer_dnaapler": False,
+                },
             },
-        },
+        )
     )
     assert res["status"] == "success"
     task_dir = mgr.results_base / "PHAGE_W41_01"

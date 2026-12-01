@@ -199,10 +199,15 @@ export function buildModuleMatrixCards(matrix: StructuralModuleMatrix): ModuleMa
 }
 
 export function summarizeRoleCounts(proteins: StructureProteinItem[]): Record<string, StructureProteinItem[]> {
-  const grouped = Object.groupBy(proteins, (p) => p.structural_role)
-  return Object.fromEntries(
-    Object.entries(grouped).filter((entry): entry is [string, StructureProteinItem[]] => Array.isArray(entry[1]))
-  )
+  const grouped: Record<string, StructureProteinItem[]> = {}
+  for (const protein of proteins) {
+    const role = protein.structural_role
+    if (!grouped[role]) {
+      grouped[role] = []
+    }
+    grouped[role].push(protein)
+  }
+  return grouped
 }
 
 const SEQ_EXT_RE = /(?:\.(?:fasta|fa|fna|faa|gbk|gb|gbff|genbank|gz))+$/i

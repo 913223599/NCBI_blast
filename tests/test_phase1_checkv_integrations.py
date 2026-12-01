@@ -311,12 +311,15 @@ def test_phage_finder_enable_checkv_and_export_artifacts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from src.analysis.phage_finder import exporter as pf_exporter
     from src.analysis.phage_finder.db import PhageDiscoveryDB
     from src.analysis.phage_finder.exporter import export_scan_artifacts
     from src.analysis.phage_finder.manager import PhageDiscoveryManager
     from src.analysis.phage_finder.queue import PhageDiscoveryQueue
     from src.analysis.phage_finder.types import PhageScanRunRequest
-    from src.phage_discovery.inference.scanner import PredictedRegion, ScanResult
+    from src.phage_discovery.inference.types import PredictedRegion, ScanResult
+
+    monkeypatch.setattr(pf_exporter, "_extract_orfs_in_slice", lambda _seq: [])
 
     req_default = PhageScanRunRequest(fasta_content=">c1\nATGC\n")
     assert req_default.enable_checkv is False

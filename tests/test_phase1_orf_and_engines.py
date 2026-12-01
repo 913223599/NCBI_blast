@@ -256,7 +256,7 @@ def test_prodigal_engine_cmd_and_builtin_prodigal_merge_noncoding_rna(tmp_path: 
 
 
 def test_protein_gate_and_expert_c_use_metagenomic_bins_11() -> None:
-    import pyrodigal
+    pyrodigal = pytest.importorskip("pyrodigal", reason="pyrodigal 未安装")
 
     from src.core.bio_services.orf_predictor import METAGENOMIC_BINS_11
     from src.phage_discovery.benchmark.metrics import PredictedRegion
