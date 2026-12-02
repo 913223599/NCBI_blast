@@ -20,6 +20,7 @@ export interface Freezer3DState {
   drawerId: string | null
   boxId: string | null
   highlightPosition: string | null
+  highlightPositions?: string[]
 }
 
 /** 3D 状态机离散动作联合类型 */
@@ -51,6 +52,7 @@ export type Freezer3DAction =
       cabinetId?: string | null
       drawerId?: string | null
       position?: string | null
+      positions?: string[]
     }
 
 /** 悬停拾取目标类型 */

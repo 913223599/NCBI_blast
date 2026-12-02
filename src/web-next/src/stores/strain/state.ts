@@ -1,6 +1,7 @@
 import { ref, shallowRef } from 'vue'
 import type {
   Freezer,
+  Freezer3DLocateRequest,
   StrainRecord,
   SearchFilters,
   ImportTask,
@@ -45,6 +46,7 @@ export function useStrainState() {
   const pendingBlastDraft = ref<PendingBlastDraft | null>(null)
   const preservationQueue = ref<PreservationDraftItem[]>([])
   const preservationWorkbenchOpen = ref<boolean>(false)
+  const pendingLocateRequest = ref<Freezer3DLocateRequest | null>(null)
   const locationMap = ref<Record<string, string>>({}) // ID -> Name 快速索引
   const serverTotalCount = ref<number>(0) // 后端返回的真实数据总量
 
@@ -69,6 +71,7 @@ export function useStrainState() {
     pendingBlastDraft,
     preservationQueue,
     preservationWorkbenchOpen,
+    pendingLocateRequest,
     locationMap,
     serverTotalCount,
     getIsUpdating: () => isPerformingLocalUpdate,

@@ -2,11 +2,15 @@
  * usePreservationWorkbench - 新规则菌株批量保藏工作台核心状态与交互协调
  */
 import { computed, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { getBridge } from '../../../../../bridge'
 import type { BiobankConnectorRecord } from '../../../../../bridge/domains/biobankConnectors'
 import type {
+  FreezerBindingOption,
   GenusRuleItem,
   LabelPrintPayload,
+  ManualPhysicalBindingSpec,
+  PhysicalBoxBinding,
   PreservationBatchRecord,
   PreservationCommitResponse,
   PreservationDraftInput,
@@ -14,6 +18,7 @@ import type {
 } from '../../../../../bridge/domains/biobankPreservation'
 import { useAppStore } from '../../../../../stores/app'
 import { useStrainStore, type PreservationDraftItem } from '../../../../../stores/strain'
+import { recordSampleAnalysisLink } from '../../../../../utils/analysisLinkRecorder'
 import { createLogger } from '../../../../../utils/logger'
 
 const log = createLogger('PreservationWorkbench')
@@ -24,6 +29,12 @@ type PreservationQueueDraft = PreservationDraftItem & { country?: string; notes?
 export function usePreservationWorkbench(openGetter: () => boolean) {
   const strainStore = useStrainStore()
   const appStore = useAppStore()
+  let router: ReturnType<typeof useRouter> | undefined
+  try {
+    router = useRouter()
+  } catch {
+    router = undefined
+  }
 
   const activeTab = ref<WorkbenchTab>('plan')
   const loadingPlan = ref(false)
@@ -40,8 +51,15 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
 
   const rules = ref<GenusRuleItem[]>([])
   const plannedItems = ref<PreservationPlanItem[]>([])
+  const freezerOptions = ref<FreezerBindingOption[]>([])
+  const boxBindings = ref<PhysicalBoxBinding[]>([])
+  const manualPhysicalBindings = ref<Record<string, ManualPhysicalBindingSpec>>({})
   const lastCommitResult = ref<PreservationCommitResponse | null>(null)
   const batches = ref<PreservationBatchRecord[]>([])
+
+  const hasPhysicalConflict = computed(() =>
+    boxBindings.value.some((binding) => Boolean(binding.physical_conflict))
+  )
 
   // 批量公共填充参数
   const batchDefaults = reactive({
@@ -139,6 +157,8 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     const inputs = explicitInputs ?? _toDraftInputsFromPlanned()
     if (inputs.length === 0) {
       plannedItems.value = []
+      boxBindings.value = []
+      manualPhysicalBindings.value = {}
       return
     }
     loadingPlan.value = true
@@ -148,6 +168,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
         connector_id: selectedConnectorId.value || null,
         refresh_remote: forceRemoteRefresh ?? refreshRemoteBeforePlan.value,
         items: inputs,
+        physical_bindings: manualPhysicalBindings.value,
       })
       if (res?.error) {
         appStore.showNotification(`编号预检失败: ${res.error}`, 'error')
@@ -160,11 +181,39 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       remoteWarning.value = res.remote_warning ?? null
       rules.value = Array.isArray(res.rules) ? res.rules : rules.value
       plannedItems.value = Array.isArray(res.items) ? res.items : []
+      if (Array.isArray(res.freezer_options)) {
+        freezerOptions.value = res.freezer_options
+      }
+      const nextBindings = Array.isArray(res.box_bindings) ? res.box_bindings : []
+      boxBindings.value = nextBindings
+      if (nextBindings.length > 0) {
+        const activeCodes = new Set(nextBindings.map((b) => b.logical_box_code))
+        const pruned: Record<string, ManualPhysicalBindingSpec> = {}
+        for (const [code, spec] of Object.entries(manualPhysicalBindings.value)) {
+          if (activeCodes.has(code)) {
+            pruned[code] = spec
+          }
+        }
+        manualPhysicalBindings.value = pruned
+      }
     } catch (err) {
       appStore.showNotification(`编号预检异常: ${String(err)}`, 'error')
     } finally {
       loadingPlan.value = false
     }
+  }
+
+  async function updateBoxBinding(
+    logicalBoxCode: string,
+    spec: ManualPhysicalBindingSpec
+  ): Promise<void> {
+    const cleanCode = String(logicalBoxCode || '').trim()
+    if (!cleanCode) return
+    manualPhysicalBindings.value = {
+      ...manualPhysicalBindings.value,
+      [cleanCode]: { ...spec },
+    }
+    await runPlan(undefined, false)
   }
 
   async function syncQueueAndInitPlan(): Promise<void> {
@@ -346,6 +395,10 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       appStore.showNotification('暂无可保藏的菌株条目', 'warning')
       return
     }
+    if (hasPhysicalConflict.value) {
+      appStore.showNotification('存在物理冰箱孔位冲突，请调整物理映射或改用仅逻辑入库', 'warning')
+      return
+    }
     committing.value = true
     try {
       const primarySource = plannedItems.value[0]?.source_module || 'manual'
@@ -354,6 +407,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
         source_module: primarySource,
         sync_to_remote: syncToRemote.value,
         items: plannedItems.value,
+        physical_bindings: manualPhysicalBindings.value,
       })
       if (res?.error || !res?.batch) {
         appStore.showNotification(`保藏提交失败: ${res?.error || '未知错误'}`, 'error')
@@ -362,7 +416,36 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       lastCommitResult.value = res
       strainStore.clearPreservationQueue()
       plannedItems.value = []
+      boxBindings.value = []
+      manualPhysicalBindings.value = {}
       await Promise.all([loadBatches(), strainStore.initFromDatabase(true)])
+
+      const blastLinkTasks = (res.items ?? [])
+        .filter(
+          (item) =>
+            item.source_module === 'blast' &&
+            typeof item.record_id === 'string' &&
+            item.record_id.trim().length > 0
+        )
+        .map((item) =>
+          recordSampleAnalysisLink({
+            sampleId: item.record_id,
+            module: 'blast',
+            taskId: `preservation_blast_${res.batch!.id}_${item.sample_code || item.index}`,
+            taskName: item.sample_code ? `BLAST 保藏入库 (${item.sample_code})` : 'BLAST 保藏入库',
+            status: 'completed',
+            metadata: {
+              batch_id: res.batch!.id,
+              sample_code: item.sample_code,
+              original_code: item.original_code,
+              accession: item.accession,
+              species: item.species_cn || item.species_latin || item.species,
+            },
+          })
+        )
+      if (blastLinkTasks.length > 0) {
+        void Promise.allSettled(blastLinkTasks)
+      }
 
       if (res.batch.status === 'remote_synced') {
         appStore.showNotification(
@@ -379,6 +462,20 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       }
     } finally {
       committing.value = false
+    }
+  }
+
+  function launchCommitTour(): void {
+    const stops = lastCommitResult.value?.physical_tour_stops
+    if (!stops || stops.length === 0) return
+    strainStore.requestLocateIn3D({
+      mode: 'batch_tour',
+      stops,
+      title: '刚入库菌株 3D 巡览',
+    })
+    strainStore.closePreservationWorkbench()
+    if (router && typeof router.push === 'function') {
+      void router.push('/strain/storage')
     }
   }
 
@@ -453,6 +550,8 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       if (isOpen) {
         activeTab.value = 'plan'
         lastCommitResult.value = null
+        boxBindings.value = []
+        manualPhysicalBindings.value = {}
         await syncQueueAndInitPlan()
         await loadBatches()
       }
@@ -475,12 +574,17 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     remoteWarning,
     rules,
     plannedItems,
+    freezerOptions,
+    boxBindings,
+    manualPhysicalBindings,
+    hasPhysicalConflict,
     lastCommitResult,
     batches,
     batchDefaults,
     manualForm,
     newGenusForm,
     runPlan,
+    updateBoxBinding,
     applyBatchDefaults,
     addManualDraft,
     removePlannedItem,
@@ -489,6 +593,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     refreshSuggestedGenusCode,
     saveNewGenusAndReplan,
     commitPreservation,
+    launchCommitTour,
     loadBatches,
     retryRemoteSync,
     copySheetTsv,

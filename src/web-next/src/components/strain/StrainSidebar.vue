@@ -152,6 +152,7 @@ import { useStrainStore } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
 import { useConfirmDialog } from '../../composables/useConfirmDialog'
 import type { StrainRecord } from '../../stores/strain'
+import { extractLogicalBoxName } from '../../stores/strain/freezerNaming'
 import { getTotalCabinets, getTotalDrawers, getTotalBoxes } from '../../stores/strain/freezerStats'
 import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
 
@@ -269,20 +270,28 @@ function handleSampleClick(record: StrainRecord) {
 
 
 function getLocationPath(record: StrainRecord): string {
-  if (!record.freezerId || !record.position) return '-'
-  
-  // 使用预构建的 ID -> Name 映射字典快速查找
+  const fId = String(record.freezerId || '').trim().toLowerCase()
+  const rawBoxId = String(record.boxId || '').trim()
+  const bId = rawBoxId.toLowerCase()
+  const pos = String(record.position || '').trim()
   const map = strain.locationMap
-  const parts = [
-    map[record.freezerId],
-    record.shelfId ? map[record.shelfId] : null,
-    record.cabinetId ? map[record.cabinetId] : null,
-    record.drawerId ? map[record.drawerId] : null,
-    record.boxId ? map[record.boxId] : null,
-    record.position
-  ].filter(Boolean)
-  
-  return parts.length > 0 ? parts.join(' → ') : '-'
+
+  if (fId) {
+    const compositeKey = bId ? `${fId}|${bId}` : ''
+    const logicalName = extractLogicalBoxName(pos, rawBoxId, record.metadata).toLowerCase()
+    const nameKey = logicalName ? `${fId}|name:${logicalName}` : ''
+    const fullPath =
+      (compositeKey && map[compositeKey]) ||
+      (bId && map[bId]) ||
+      (nameKey && map[nameKey]) ||
+      (logicalName && map[logicalName]) ||
+      ''
+    if (fullPath) {
+      return pos ? `${fullPath} → ${pos}` : fullPath
+    }
+  }
+
+  return pos || '-'
 }
 </script>
 

@@ -6,6 +6,13 @@ import { useRecordsActions } from './actions-records'
 import { useFreezerActions } from './actions-freezer'
 import { useImportActions } from './actions-import'
 import type {
+  Freezer,
+  FreezerBox,
+  FreezerCabinet,
+  FreezerDrawer,
+  FreezerShelf,
+  Freezer3DLocateRequest,
+  Freezer3DLocateTarget,
   HostAssayMatrixData,
   HostAssayRecord,
   PendingBlastDraft,
@@ -19,6 +26,13 @@ import type {
 } from './types'
 
 export type {
+  Freezer,
+  FreezerBox,
+  FreezerCabinet,
+  FreezerDrawer,
+  FreezerShelf,
+  Freezer3DLocateRequest,
+  Freezer3DLocateTarget,
   HostAssayMatrixData,
   HostAssayRecord,
   PendingBlastDraft,
@@ -153,6 +167,16 @@ export const useStrainStore = defineStore('strain', () => {
     s.preservationWorkbenchOpen.value = false
   }
 
+  function requestLocateIn3D(req: Freezer3DLocateRequest): void {
+    s.pendingLocateRequest.value = req
+  }
+
+  function consumePendingLocateRequest(): Freezer3DLocateRequest | null {
+    const req = s.pendingLocateRequest.value
+    s.pendingLocateRequest.value = null
+    return req
+  }
+
   function exportSelected(format: 'csv' | 'fasta' | 'json'): string {
     const selected = s.records.value.filter((r: StrainRecord) => s.selectedRecords.value.has(r.id))
     if (selected.length === 0) return ''
@@ -185,7 +209,13 @@ export const useStrainStore = defineStore('strain', () => {
     const rows = data.map(r => {
       let locationStr = '-'
       if (r.freezerId && r.boxId) {
-        const path = s.locationMap.value[`${r.freezerId}|${r.boxId}`] || s.locationMap.value[r.boxId] || '未知位置'
+        const fId = String(r.freezerId).trim().toLowerCase()
+        const bId = String(r.boxId).trim().toLowerCase()
+        const path =
+          s.locationMap.value[`${fId}|${bId}`] ||
+          s.locationMap.value[bId] ||
+          s.locationMap.value[`${fId}|name:${bId}`] ||
+          '未知位置'
         locationStr = r.position ? `${path} - ${r.position}` : path
       } else if (r.position) {
         locationStr = r.position
@@ -241,6 +271,8 @@ export const useStrainStore = defineStore('strain', () => {
     clearPreservationQueue,
     openPreservationWorkbench,
     closePreservationWorkbench,
+    requestLocateIn3D,
+    consumePendingLocateRequest,
     exportSelected
   }
 })

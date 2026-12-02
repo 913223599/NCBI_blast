@@ -21,6 +21,8 @@ const mockBridge = {
   retryPreservationRemoteSync: vi.fn(),
   getPreservationPrintPayload: vi.fn(),
   extractSangonSequences: vi.fn(),
+  previewClaimLegacyToFreezer: vi.fn(),
+  commitClaimLegacyToFreezer: vi.fn(),
   db_load_all: vi.fn((cb: (res: unknown) => void) => cb(null)),
   sync_event: { connect: vi.fn() },
 }
@@ -41,8 +43,11 @@ vi.mock('../../../stores/app', () => ({
 }))
 
 import BlastResultsTable from '../../../components/blast/BlastResultsTable.vue'
+import LegacyClaimModal from '../../../components/strain/LegacyClaimModal.vue'
 import { useBlastStore } from '../../../stores/blast'
 import { useStrainStore } from '../../../stores/strain'
+import * as analysisLinkRecorder from '../../../utils/analysisLinkRecorder'
+import Sangon16SPipelineModule from '../../OtherTools/modules/Sangon16SPipelineModule.vue'
 import { useSangonPipeline } from '../../OtherTools/modules/sangon_16s/useSangonPipeline'
 import PreservationWorkbenchModal from '../modules/catalog/components/PreservationWorkbenchModal.vue'
 import TaxonomyModule from '../modules/taxonomy/TaxonomyModule.vue'
@@ -652,5 +657,509 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     } finally {
       fetchSpy.mockRestore()
     }
+  })
+
+  it('8. 工作台支持物理冰箱映射改选、冲突禁提交、BLAST分析关联回写与 3D 入库巡览联动', async () => {
+    const linkSpy = vi.spyOn(analysisLinkRecorder, 'recordSampleAnalysisLink').mockResolvedValue(true)
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: { template: '<div />' } },
+        { path: '/strain/catalog', component: { template: '<div />' } },
+        { path: '/strain/storage', component: { template: '<div />' } },
+      ],
+    })
+    const pushSpy = vi.spyOn(router, 'push')
+
+    const strain = useStrainStore()
+    strain.initFromDatabase = mockInitFromDatabase
+    strain.openPreservationWorkbench()
+    strain.enqueuePreservationDrafts([
+      {
+        source_module: 'blast',
+        original_code: 'S-100',
+        species_cn: '副溶血弧菌',
+        species_latin: 'Vibrio parahaemolyticus',
+        sequence: 'ATGCATGC',
+      },
+    ])
+
+    const planBaseItem = {
+      index: 0,
+      source_module: 'blast',
+      original_code: 'S-100',
+      species_cn: '副溶血弧菌',
+      species_latin: 'Vibrio parahaemolyticus',
+      matched: true,
+      match_basis: 'latin',
+      genus_code: 'HJBV',
+      sheet_name: 'HJBV',
+      serial_number: 1,
+      sample_code: 'HJBV0001',
+      source_flag: '-',
+      box_code: 'AA',
+      box_id: 'HJBV-AA',
+      slot_range: '01~03',
+      tube_slots: ['01', '02', '03'],
+      position: 'HJBV-AA-01~03',
+      is_gap_fill: false,
+      target_excel_row: 3,
+      storage_date: '2026-12-02',
+      is_verified: '是',
+      is_sequenced: '是',
+      sequence: 'ATGCATGC',
+    }
+
+    mockBridge.planBiobankPreservation
+      .mockResolvedValueOnce({
+        connector_id: 'conn_online_1',
+        connector_name: '在线菌株入库表',
+        remote_refreshed: false,
+        rules: [],
+        freezer_options: [
+          {
+            id: 'f_1',
+            name: 'A1超低温冰箱',
+            shelves: [
+              {
+                id: 's_1',
+                name: '第1层',
+                cabinets: [
+                  {
+                    id: 'c_1',
+                    name: 'HJBV',
+                    drawers: [
+                      {
+                        id: 'd_1',
+                        name: '抽屉-01',
+                        boxes: [{ id: 'bx_1', name: 'HJBV-AA' }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        box_bindings: [
+          {
+            logical_box_code: 'HJBV-AA',
+            genus_code: 'HJBV',
+            item_count: 1,
+            tube_count: 3,
+            match_mode: 'auto_rack',
+            freezer_id: 'f_1',
+            freezer_name: 'A1超低温冰箱',
+            shelf_id: 's_1',
+            shelf_name: '第1层',
+            cabinet_id: 'c_1',
+            cabinet_name: 'HJBV',
+            drawer_id: 'd_1',
+            drawer_name: '抽屉-01',
+            physical_box_id: 'bx_1',
+            physical_box_name: 'HJBV-AA',
+            target_box_name: 'HJBV-AA',
+            will_rename_box: false,
+            will_rename_cabinet: false,
+            physical_conflict: true,
+            conflict_slots: ['01', '02'],
+            path_display: 'A1超低温冰箱 / 第1层 / 抽屉-01 / HJBV-AA',
+          },
+        ],
+        items: [planBaseItem],
+      })
+      .mockResolvedValueOnce({
+        connector_id: 'conn_online_1',
+        connector_name: '在线菌株入库表',
+        remote_refreshed: false,
+        rules: [],
+        freezer_options: [],
+        box_bindings: [
+          {
+            logical_box_code: 'HJBV-AA',
+            genus_code: 'HJBV',
+            item_count: 1,
+            tube_count: 3,
+            match_mode: 'logical_only',
+            freezer_id: null,
+            freezer_name: null,
+            shelf_id: null,
+            shelf_name: null,
+            cabinet_id: null,
+            cabinet_name: null,
+            drawer_id: null,
+            drawer_name: null,
+            physical_box_id: null,
+            physical_box_name: null,
+            target_box_name: 'HJBV-AA',
+            will_rename_box: false,
+            will_rename_cabinet: false,
+            physical_conflict: false,
+            conflict_slots: [],
+            path_display: '仅逻辑记录（不占用物理位）',
+          },
+        ],
+        items: [planBaseItem],
+      })
+
+    mockBridge.commitBiobankPreservation.mockResolvedValue({
+      batch: {
+        id: 'pres_tour_1',
+        connector_id: 'conn_online_1',
+        source_module: 'blast',
+        status: 'local_only',
+        total_items: 1,
+        synced_items: 0,
+        failed_items: 0,
+        print_status: 'pending',
+        tsv_by_sheet: {},
+        created_at: '2026-12-02T10:00:00Z',
+        updated_at: '2026-12-02T10:00:00Z',
+      },
+      items: [
+        {
+          ...planBaseItem,
+          id: 'item_1',
+          batch_id: 'pres_tour_1',
+          record_id: 'rec_blast_1',
+          local_status: 'saved',
+          remote_status: 'skipped',
+          print_status: 'pending',
+        },
+      ],
+      physical_tour_stops: [
+        {
+          freezer_id: 'f_1',
+          freezer_name: 'A1超低温冰箱',
+          shelf_id: 's_1',
+          cabinet_id: 'c_1',
+          cabinet_name: 'HJBV',
+          drawer_id: 'd_1',
+          drawer_name: '抽屉-01',
+          box_id: 'bx_1',
+          box_name: 'HJBV-AA',
+          slots: ['01', '02', '03'],
+          items: [
+            {
+              record_id: 'rec_blast_1',
+              sample_code: 'HJBV0001',
+              species: 'Vibrio parahaemolyticus',
+              position: 'HJBV-AA-01~03',
+              tube_slots: ['01', '02', '03'],
+            },
+          ],
+        },
+      ],
+    })
+
+    const wrapper = mount(PreservationWorkbenchModal, {
+      props: { open: true },
+      global: { plugins: [router] },
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="physical-box-bindings-panel"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="box-binding-conflict-HJBV-AA"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="physical-conflict-footer-warn"]').exists()).toBe(true)
+    expect((wrapper.find('[data-testid="preservation-commit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    await wrapper.find('[data-testid="box-binding-mode-HJBV-AA"]').setValue('logical_only')
+    await flushPromises()
+
+    expect(mockBridge.planBiobankPreservation).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        physical_bindings: { 'HJBV-AA': { mode: 'logical_only' } },
+      })
+    )
+    expect((wrapper.find('[data-testid="preservation-commit-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    await wrapper.find('[data-testid="preservation-commit-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.commitBiobankPreservation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        physical_bindings: { 'HJBV-AA': { mode: 'logical_only' } },
+      })
+    )
+    expect(linkSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sampleId: 'rec_blast_1',
+        module: 'blast',
+      })
+    )
+
+    const tourBtn = wrapper.find('[data-testid="launch-3d-tour-btn"]')
+    expect(tourBtn.exists()).toBe(true)
+    expect(tourBtn.text()).toContain('在 3D 冰箱中查看入库动画')
+    await tourBtn.trigger('click')
+    await flushPromises()
+
+    expect(strain.pendingLocateRequest).toEqual({
+      mode: 'batch_tour',
+      stops: expect.arrayContaining([expect.objectContaining({ box_id: 'bx_1' })]),
+      title: '刚入库菌株 3D 巡览',
+    })
+    expect(strain.preservationWorkbenchOpen).toBe(false)
+    expect(pushSpy).toHaveBeenCalledWith('/strain/storage')
+
+    linkSpy.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('9. 生工 16S 结果列表支持已保藏回标展示、全选防重与一键 3D 定位', async () => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: { template: '<div />' } },
+        { path: '/strain/storage', component: { template: '<div />' } },
+      ],
+    })
+    const pushSpy = vi.spyOn(router, 'push')
+
+    const strain = useStrainStore()
+    strain.records = [
+      {
+        id: 'rec_hjbv_1',
+        name: '副溶血弧菌',
+        accession: 'NR_041838.1',
+        species: 'Vibrio parahaemolyticus',
+        strain: 'Q-01',
+        sampleType: 'Bacteria',
+        sequenceType: 'DNA',
+        source: '海水',
+        host: '',
+        country: '浙江舟山',
+        collectionDate: '2026-12-01',
+        metadata: { originalCode: 'Q-01', boxCode: 'HJBV-AA' },
+        freezerId: 'f_1',
+        shelfId: 's_1',
+        cabinetId: 'c_1',
+        drawerId: 'd_1',
+        boxId: 'bx_1',
+        position: 'HJBV-AA-01~03',
+        sampleCode: 'HJBV0001',
+        addedAt: '2026-12-01T00:00:00Z',
+      },
+    ]
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = String(input)
+      if (url.includes('/order/order_dir_1/results')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              headers: ['查询序列', '鉴定物种(中文翻译)', '原始鉴定物种(拉丁文)'],
+              rows: [
+                {
+                  查询序列: 'Q-01',
+                  '鉴定物种(中文翻译)': '副溶血弧菌',
+                  '原始鉴定物种(拉丁文)': 'Vibrio parahaemolyticus',
+                },
+                {
+                  查询序列: 'Q-02',
+                  '鉴定物种(中文翻译)': '大肠埃希菌',
+                  '原始鉴定物种(拉丁文)': 'Escherichia coli',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        )
+      }
+      if (url.includes('/sangon_16s/overview')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sangon_root: 'D:/sangon',
+              downloads_dir: 'D:/downloads',
+              root_exists: true,
+              db_16s_ready: true,
+              orders: [
+                {
+                  dir_name: 'order_dir_1',
+                  order_no: 'SG001',
+                  status: 'completed',
+                  has_result_csv: true,
+                  zip_count: 1,
+                  consensus_fasta_count: 2,
+                  ab1_count: 2,
+                  blast_report_count: 2,
+                  total_samples: 2,
+                  with_hits: 2,
+                  no_hits: 0,
+                  order_path: 'D:/sangon/order_dir_1',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        )
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      )
+    })
+
+    try {
+      const wrapper = mount(Sangon16SPipelineModule, {
+        global: { plugins: [router] },
+      })
+      await flushPromises()
+
+      const badge = wrapper.find('[data-testid="sangon-preserved-badge-0"]')
+      expect(badge.exists()).toBe(true)
+      expect(badge.text()).toContain('已保藏 · HJBV0001')
+
+      // 全选当前鉴定结果时应默认跳过已保藏的 Q-01，仅勾选 Q-02
+      const checkAll = wrapper.find('input[aria-label="全选当前鉴定结果"]')
+      await checkAll.setValue(true)
+      await flushPromises()
+      const check0 = wrapper.find('[data-testid="sangon-result-check-0"]').element as HTMLInputElement
+      const check1 = wrapper.find('[data-testid="sangon-result-check-1"]').element as HTMLInputElement
+      expect(check0.checked).toBe(false)
+      expect(check1.checked).toBe(true)
+
+      const locateBtn = wrapper.find('[data-testid="sangon-locate-3d-0"]')
+      expect(locateBtn.exists()).toBe(true)
+      await locateBtn.trigger('click')
+      await flushPromises()
+
+      expect(strain.pendingLocateRequest).toEqual({
+        mode: 'single',
+        target: expect.objectContaining({
+          freezerId: 'f_1',
+          boxId: 'bx_1',
+          positions: ['01', '02', '03'],
+        }),
+      })
+      expect(pushSpy).toHaveBeenCalledWith('/strain/storage')
+      wrapper.unmount()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  it('10. LegacyClaimModal 遵循原生 dialog 规范并完成预览、提交与 3D 巡览派发', async () => {
+    const strain = useStrainStore()
+    strain.initFromDatabase = mockInitFromDatabase
+    strain.freezers = [
+      {
+        id: 'f_1',
+        name: 'A1超低温冰箱',
+        model: 'Thermo',
+        location: 'A101',
+        createdAt: '2026-12-01',
+        updatedAt: '2026-12-01',
+        shelves: [
+          {
+            id: 's_1',
+            name: '第1层',
+            cabinets: [
+              {
+                id: 'c_1',
+                name: 'HJBV-L1-R1',
+                drawers: [
+                  {
+                    id: 'd_1',
+                    name: '抽屉-01',
+                    boxes: [{ id: 'bx_1', name: 'AA', rows: 10, cols: 10, positions: [] }],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ]
+
+    mockBridge.previewClaimLegacyToFreezer.mockResolvedValue({
+      freezer_id: 'f_1',
+      shelf_id: 's_1',
+      cabinet_id: 'c_1',
+      old_cabinet_name: 'HJBV-L1-R1',
+      target_cabinet_name: 'HJBV',
+      matched_records_count: 5,
+      box_mappings: [
+        {
+          drawer_id: 'd_1',
+          drawer_name: '抽屉-01',
+          physical_box_id: 'bx_1',
+          old_box_name: 'AA',
+          target_box_name: 'HJBV-AA',
+          logical_box_code: 'HJBV-AA',
+          sample_count: 5,
+          occupied_slots: 15,
+          will_rename: true,
+          conflict: false,
+        },
+      ],
+    })
+    mockBridge.commitClaimLegacyToFreezer.mockResolvedValue({
+      ok: true,
+      freezer_id: 'f_1',
+      shelf_id: 's_1',
+      cabinet_id: 'c_1',
+      renamed_boxes: 1,
+      updated_records: 5,
+      box_mappings: [
+        {
+          drawer_id: 'd_1',
+          drawer_name: '抽屉-01',
+          physical_box_id: 'bx_1',
+          old_box_name: 'AA',
+          target_box_name: 'HJBV-AA',
+          logical_box_code: 'HJBV-AA',
+          sample_count: 5,
+          occupied_slots: 15,
+          will_rename: true,
+        },
+      ],
+    })
+
+    const wrapper = mount(LegacyClaimModal, {
+      props: { open: true },
+    })
+    await flushPromises()
+
+    const dialogEl = wrapper.find('dialog').element as HTMLDialogElement
+    expect(dialogEl.getAttribute('closedby')).toBe('any')
+    expect(dialogEl.hasAttribute('role')).toBe(false)
+    expect(dialogEl.hasAttribute('aria-modal')).toBe(false)
+    for (const btn of wrapper.findAll('button')) {
+      expect(btn.attributes('type')).toBe('button')
+    }
+
+    expect((wrapper.find('[data-testid="claim-genus-input"]').element as HTMLInputElement).value).toBe('HJBV')
+    expect((wrapper.find('[data-testid="claim-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    await wrapper.find('[data-testid="claim-preview-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="claim-preview-panel"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('预计认领株数：5 株')
+    expect((wrapper.find('[data-testid="claim-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    await wrapper.find('[data-testid="claim-confirm-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.commitClaimLegacyToFreezer).toHaveBeenCalledWith({
+      freezer_id: 'f_1',
+      shelf_id: 's_1',
+      cabinet_id: 'c_1',
+      genus_code: 'HJBV',
+      rename_cabinet: true,
+    })
+    expect(mockInitFromDatabase).toHaveBeenCalledWith(true)
+
+    const claimTourBtn = wrapper.find('[data-testid="claim-launch-3d-tour-btn"]')
+    expect(claimTourBtn.exists()).toBe(true)
+    await claimTourBtn.trigger('click')
+    expect(strain.pendingLocateRequest).toEqual(
+      expect.objectContaining({
+        mode: 'batch_tour',
+        stops: expect.arrayContaining([expect.objectContaining({ box_id: 'bx_1' })]),
+      })
+    )
+    wrapper.unmount()
   })
 })

@@ -6,7 +6,8 @@ import { computed, onMounted, onUnmounted, ref, watch, type Ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { getBridge } from '../../../../bridge'
 import { useAppStore } from '../../../../stores/app'
-import { useStrainStore, type PreservationDraftItem } from '../../../../stores/strain'
+import { useStrainStore, type PreservationDraftItem, type StrainRecord } from '../../../../stores/strain'
+import { parseTubeSlotLabels } from '../../../../stores/strain/freezerNaming'
 import { createLogger } from '../../../../utils/logger'
 import type { MailDraftPayload } from '../../components/MailComposeModal.vue'
 import type { CleanupOption } from '../../components/CleanupDialog.vue'
@@ -564,18 +565,94 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
     return String(row['查询序列'] || Object.values(row)[0] || '').trim()
   }
 
+  function _normalizeOriginalCodeKey(val: unknown): string {
+    const cleaned = String(val ?? '').trim()
+    if (!cleaned || cleaned === '-') return ''
+    return cleaned.toUpperCase()
+  }
+
+  const preservedCodeIndex = computed<Map<string, StrainRecord>>(() => {
+    const index = new Map<string, StrainRecord>()
+    for (const record of strainStore.records) {
+      const candidates = [
+        record.strain,
+        record.metadata?.originalCode,
+        record.metadata?.original_code,
+      ]
+      const hasPhysical = Boolean(record.freezerId && record.boxId)
+      for (const raw of candidates) {
+        const key = _normalizeOriginalCodeKey(raw)
+        if (!key) continue
+        const existing = index.get(key)
+        if (!existing || (hasPhysical && !(existing.freezerId && existing.boxId))) {
+          index.set(key, record)
+        }
+      }
+    }
+    return index
+  })
+
+  const preservedRowMap = computed<Record<string, StrainRecord>>(() => {
+    const map: Record<string, StrainRecord> = {}
+    const index = preservedCodeIndex.value
+    if (index.size === 0) return map
+    for (const row of resultRows.value) {
+      const queryKey = _rowQueryKey(row)
+      const normKey = _normalizeOriginalCodeKey(queryKey)
+      if (!normKey) continue
+      const matched = index.get(normKey)
+      if (matched) {
+        map[queryKey] = matched
+      }
+    }
+    return map
+  })
+
+  const unpreservedFilteredRows = computed(() =>
+    filteredResultRows.value.filter((row) => !preservedRowMap.value[_rowQueryKey(row)])
+  )
+
   const allResultRowsChecked = computed(() => {
-    if (filteredResultRows.value.length === 0) return false
+    const pool =
+      unpreservedFilteredRows.value.length > 0
+        ? unpreservedFilteredRows.value
+        : filteredResultRows.value
+    if (pool.length === 0) return false
     const selected = new Set(checkedResultQueries.value)
-    return filteredResultRows.value.every((r) => selected.has(_rowQueryKey(r)))
+    return pool.every((r) => selected.has(_rowQueryKey(r)))
   })
 
   function toggleCheckAllResults(ev: Event): void {
     const checked = (ev.target as HTMLInputElement).checked
     if (checked) {
-      checkedResultQueries.value = filteredResultRows.value.map((r) => _rowQueryKey(r)).filter(Boolean)
+      const targetRows = unpreservedFilteredRows.value
+      checkedResultQueries.value = targetRows.map((r) => _rowQueryKey(r)).filter(Boolean)
+      if (filteredResultRows.value.length > 0 && targetRows.length === 0) {
+        appStore.showNotification('当前鉴定结果均已保藏，如需复查可手动单选勾选', 'info')
+      }
     } else {
       checkedResultQueries.value = []
+    }
+  }
+
+  function locatePreservedRecordIn3D(record: StrainRecord): void {
+    if (!record.freezerId || !record.boxId) return
+    strainStore.requestLocateIn3D({
+      mode: 'single',
+      target: {
+        freezerId: record.freezerId,
+        shelfId: record.shelfId,
+        cabinetId: record.cabinetId,
+        drawerId: record.drawerId,
+        boxId: record.boxId,
+        position: record.position,
+        positions: parseTubeSlotLabels(record.position, record.metadata),
+        sampleCode: record.sampleCode,
+        species: record.species,
+      },
+    })
+    if (router && typeof router.push === 'function') {
+      void router.push('/strain/storage')
     }
   }
 
@@ -733,6 +810,7 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
     activeAdvancedTags,
     filteredResultRows,
     pagedResultRows,
+    preservedRowMap,
     checkedResultQueries,
     sendingToPreservation,
     allResultRowsChecked,
@@ -748,6 +826,7 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
     statusLabel,
     toggleCheckAll,
     toggleCheckAllResults,
+    locatePreservedRecordIn3D,
     sendCheckedResultsToPreservation,
     loadOverview,
     selectOrderAndLoadResults,

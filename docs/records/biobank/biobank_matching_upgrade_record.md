@@ -116,3 +116,46 @@
 | v2.5.0 词典预检 | All passed | 0 err / 0 err, 17 warn | offline: 414 passed (252.60s) + 自愈 10 passed (4.49s) | Lint 0 / 42 files, 205 tests / 18.27s | `--preflight-json` 70ms；469 有效菌株 |
 | v2.5.1 清理加固 | All passed | 0 err / 0 err, 17 warn | offline: 415 passed (253.18s) | Lint 0 / 41 files, 206 tests / 19.03s | 清理 34 空壳、删 18 旧文件、修 405 与弹窗 |
 | v2.6.0 3D与编码 | All passed | 0 err / 0 err, 17 warn | 卫生+安全+分层 34 passed (14.04s) | Lint 0 / 43 files, 224 tests / 18.56s | 3D精细建模、五段物理交互、新架盒编码与改名 |
+| v2.6.1 3D精修与联动 | All passed | 0 err / 0 err, 17 warn | 核心+守卫 75 passed (36.50s) | Lint 0 / 43 files, 235 tests / 11.62s / Build 34.68s | 底部零重叠与防呆切角、三级按需释放、实心拾取、BLAST/16S物理冰箱联动 |
+
+## 10. 冰箱 3D 精密建模、底部零重叠重构与高对比铭牌贴图升级
+- **机柜底部零重叠分段与贴图保真**：
+  - `cabinetMeshBuilder.ts` 导出 `CABINET_LAYOUT_METRICS` 显式约束脚轮、底座、侧壁与顶冠纵向边界（`casterBottomY > 0` 且上下分段严格首尾相接，消除脚轮/支脚穿地与共面闪烁）。
+  - `geometryBuilders.ts` 统一 `SharedFreezerAssets.tubeBodyGeo` 为 `THREE.BufferGeometry`，并与 `cabinetMeshBuilder.ts` / `boxDetailBuilder.ts` 将全部文字及标识贴片（LCD 屏、内门角标、架铭牌、抽屉前标、盒前侧标、盒顶俯视简标及行列坐标标尺）材质显式配置 `toneMapped: false`，隔绝 ACESFilmic 色调映射对文字对比度的冲刷。
+- **场景渲染、物理开角与交互收口优化（`Freezer3DSceneController.ts`）**：
+  - `WebGLRenderer` 像素比上限恢复至 `Math.min(window.devicePixelRatio || 1, 2)`，保留动画收敛停帧与按需唤醒功耗策略；主方向光补充 `shadow.normalBias = 0.015`、`shadow.bias = -0.0005` 消除斜向阴影条纹，并协同微调半球光、冷色补光与 `toneMappingExposure = 1.08` 提升金属与塑料质感。
+  - 导出内外门安全极限角常量 `OUTER_DOOR_OPEN_ANGLE = -2.04`（约 -117 度）与 `INNER_DOOR_OPEN_ANGLE = -1.58`（约 -90.5 度），确保开合全过程内外门及侧壁凸台零碰撞。
+  - 优化 `drawer_pulled` 阶段相机俯仰角、方位角与视点偏移，使抽出单层托盘及 5 个冻存盒盖顶标正中清晰呈现；非 `gallery` 精操作状态下，指针悬停外围背景冰箱或未选中机壳/门体网格时主动置空整机 `hoverInfo`，避免黑框浮窗遮挡视线。
+- **单元测试补充（`__tests__/freezer3d.test.ts`）**：
+  - 保留原有 15 项测试并新增 Test 16（验证 `CABINET_LAYOUT_METRICS` 分段衔接关系及内外门角安全余量）与 Test 17（在 headless 环境下构造全套标签材质并校验 `toneMapped === false`）。
+
+## 11. 3D 冻存盒防呆切角修复、空盒位默认置空与三级按需加载释放升级
+- **冻存盒前左 45 度防呆切角与空槽位标识（`geometryMergeUtils.ts`、`geometryBuilders.ts`、`boxDetailBuilder.ts`）**：
+  - `geometryMergeUtils.ts` 导出 `CRYO_BOX_CHAMFER_SPAN = 0.075` 与 `createUnitEmptyBayMarkerGeometry`，修正 `unitCryoBoxBaseGeo` 与 `unitCryoBoxLidGeo` 前左防呆切角包络，消除底托板与底框凸边在前左直角小角区的穿出刺角。
+  - 依据 `isBoxPhysicallyPresent(box, forceActive?)` 区分有样本物理盒与未占用空盒位：未抽出冻存架静态代理 `InstancedMesh` 仅渲染 `occupiedCount > 0` 的实体盒；抽出抽屉后空盒位默认隐藏 `physicalGroup` 并呈现 `emptyBayGroup` 定位标识，仅在点击打开空盒入库时临时显现实体盒并在合盖归位后对称释放复原。
+- **三级按需加载与对称释放闭环（`Freezer3DSceneController.ts`）**：
+  - 启用 `renderer.shadowMap.autoUpdate = false` 与 `shadowNeedsUpdate` 脏标记按需刷新阴影，`MAX_CACHED_BOX_DETAILS` 收敛至 `1`，悬停检查节流调整为 `40ms`，并新增 `isObjectVisibleInHierarchy` 过滤隐藏节点防止 Raycaster 穿透误触。
+  - 初始化采用 `lazyInterior: true`，在 `stepAnimations` 与 `syncActiveBoxDetails` / `computeCameraPreset`（保障 `locate_sample` / `setState` 一步直达）协同调度三级按需构建与对称释放：`ensureFreezerInteriorBuilt` <-> `releaseFreezerInterior`、`ensureRackDetailedDrawersBuilt` <-> `releaseRackDetailedDrawers`、`ensureDrawerBoxLabelsBuilt` <-> `releaseDrawerBoxLabels` 及 `releaseBoxOverviewLabels`。
+  - 原地改名（`prevSig === nextSig`）分支按 `interiorBuilt` 与 `drawersBuilt` 增量同步引用与贴图；`dispose()` 与全量重建前对称释放各冰箱内腔资源。
+- **舞台交互与单元测试补充（`Freezer3DStage.vue`、`__tests__/freezer3d.test.ts`）**：
+  - `Freezer3DStage.vue` 悬浮 Tooltip 为空盒位展示“空盒位（默认空置）· 点击放置并开盒入库”，右侧快捷导航空盒位按钮增加 `.is-empty-box` 虚线弱化区分。
+  - `__tests__/freezer3d.test.ts` 保留 Test 1~17 并新增 Test 18（防呆切角几何边界）、Test 19（空盒位默认置空及静态代理与抽屉显隐）与 Test 20（三级按需加载与对称释放资源计数归零）。
+- **实心点击区块代理与防误判空白处加固**：
+  - `geometryBuilders.ts` 新增共享透明零绘制拾取材质 `invisibleHitMat` 与贴合槽位大小的 `RackRig.hitProxyMesh` / `DrawerRig.hitProxyMesh`，将空盒位 `hitPad` 覆盖略扩至 `1.04x`；未展开架通过整架实心区块识别，防止斜视角穿透至后排架或背壁。
+  - `boxDetailBuilder.ts` 为 `tubeBodyMesh`、`tubeLiquidMesh` 绑定 `tube_grid` 元数据，为 `gridLinesMesh`、`colRuler`、`rowRuler`、`highlightRing` 绑定 `box` 元数据，并在 `Freezer3DSceneController.resolveSlotMeta` 支持管身/液柱/底窝反查孔位。
+  - `Freezer3DSceneController.ts` 在 `drawer_pulled`/`box_open` 阶段将当前抽屉 `trayMesh` 与 `labelMesh` 纳入拾取防止盒隙穿透，结合 `animationEngine.ts` 点中当前已激活抽屉返回 `none`，并通过 Test 21 验证全空架斜视角拾取及开盒元数据完整性。
+
+## 12. BLAST / 16S 入库与 2D/3D 冰箱全链路联动改造
+- **批量保藏工作台物理冰箱映射与入库巡览（`usePreservationWorkbench.ts`、`PreservationWorkbenchModal.vue`）**：
+  - 扩展 `freezerOptions`、`boxBindings`、`manualPhysicalBindings` 与 `updateBoxBinding(logicalBoxCode, spec)`，在 `planBiobankPreservation` 与 `commitBiobankPreservation` 请求中携带 `physical_bindings`。
+  - 在算号明细表上方新增「物理冰箱位置映射」交互卡片区，支持按逻辑冻存盒切换 `auto` / `rack` / `box` / `logical_only` 模式、级联选择冰箱/层/架/抽屉/盒与勾选「将架重命名为属码」；存在 `physical_conflict === true` 时禁用「确认保藏」并给出冲突提示。
+  - 提交成功后对 `source_module === 'blast'` 且含 `record_id` 的条目幂等调用 `recordSampleAnalysisLink()` 回写关联；若返回 `physical_tour_stops`，展示物理入库摘要与主按钮「在 3D 冰箱中查看入库动画」，写入 `strainStore.requestLocateIn3D({ mode: 'batch_tour', ... })` 并跳转 `/strain/storage`。
+- **属码架存量认领弹窗与 3D 巡览消费（`LegacyClaimModal.vue`、`StorageModule.vue`）**：
+  - 新建原生 `<dialog closedby="any" aria-labelledby="...">` 弹窗 `LegacyClaimModal.vue`（含 `!('closedBy' in HTMLDialogElement.prototype)` 外部指针回退与 `KeepAlive` 安全挂载），支持选择冰箱 -> 层 -> 冻存架（自动提取架名属码前缀）与属码候选统计、勾选「将该冻存架重命名为属码」，先调 `previewClaimLegacyToFreezer` 展示认领株数与盒映射表，确认后调 `commitClaimLegacyToFreezer` 刷新台账与拓扑占用，并派发「在 3D 冰箱中巡览」请求。
+  - `StorageModule.vue` 工具栏新增「认领存量菌株」入口，并在 `onMounted`、`onActivated` 与 `watch(() => strain.pendingLocateRequest)` 统一消费 `single` 与 `batch_tour` 定位/巡览请求，3D 舞台未挂载时于本地暂存待挂载后自动回放。
+- **生工 16S 结果列表回标防重与台账/详情 3D 定位闭环**：
+  - `useSangonPipeline.ts` 与 `Sangon16SPipelineModule.vue` 基于 `strainStore.records` 计算 `preservedRowMap`（按原编号标准化匹配），新增「保藏状态」列展示绿色徽章 `已保藏 · <sampleCode>` 及「3D 定位」按钮；「全选当前鉴定结果」默认跳过已保藏记录防重，保留单行主动勾选复查能力。
+  - `StrainListTable.vue`、`StrainListContainer.vue` 与 `SampleDetailDialog.vue` 为已绑定物理库位的记录增加「3D 定位」按钮，通过 `parseTubeSlotLabels` 展开一株三管孔位标签并经 `requestLocateIn3D` 跳转 `/strain/storage` 定位。
+- **单测扩充与局部检查**：
+  - `preservationWorkbench.test.ts` 新增 Test 8~10（物理映射改选与冲突拦截、BLAST 回写与 3D 巡览派发、生工 16S 已保藏回标与全选防重、`LegacyClaimModal` 原生弹窗与认领流程）；`freezer3d.test.ts` 新增 Test 22~23（`parseTubeSlotLabels` 区间展开与 `refreshFreezerOccupancy` 按逻辑盒名标记 3 孔、`resolveHighlightSlotLabels` 3 孔同步高亮、`Freezer3DStage.startBatchTour` 多盒/多株切换芯片与按钮 `type="button"` 校验）。
+  - 局部校验：11 个改动前端文件 ESLint 0 errors，`vue-tsc --noEmit` 0 errors；`vitest run src/views/Strain/__tests__/ src/components/strain/freezer3d/__tests__/freezer3d.test.ts` 共 5 套件 53 tests 全部通过。

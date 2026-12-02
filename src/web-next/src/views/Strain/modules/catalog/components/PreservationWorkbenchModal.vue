@@ -3,6 +3,15 @@
  * PreservationWorkbenchModal - 新规则菌毒种批量保藏与算号工作台
  */
 import { nextTick, onActivated, onMounted, ref, watch } from 'vue'
+import type {
+  FreezerBindingBoxOption,
+  FreezerBindingCabinetOption,
+  FreezerBindingDrawerOption,
+  FreezerBindingShelfOption,
+  ManualPhysicalBindingSpec,
+  PhysicalBindingMode,
+  PhysicalBoxBinding,
+} from '../../../../../bridge/domains/biobankPreservation'
 import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import { shouldSubmitOnEnter } from '../../../../../utils/ime'
 import { usePreservationWorkbench } from '../composables/usePreservationWorkbench'
@@ -30,12 +39,17 @@ const {
   remoteWarning,
   rules,
   plannedItems,
+  freezerOptions,
+  boxBindings,
+  manualPhysicalBindings,
+  hasPhysicalConflict,
   lastCommitResult,
   batches,
   batchDefaults,
   manualForm,
   newGenusForm,
   runPlan,
+  updateBoxBinding,
   applyBatchDefaults,
   addManualDraft,
   removePlannedItem,
@@ -44,6 +58,7 @@ const {
   refreshSuggestedGenusCode,
   saveNewGenusAndReplan,
   commitPreservation,
+  launchCommitTour,
   loadBatches,
   retryRemoteSync,
   copySheetTsv,
@@ -101,6 +116,176 @@ function batchChipClass(status: string): string {
   if (status === 'remote_synced') return 'ok'
   if (status === 'remote_failed') return 'warn'
   return 'info'
+}
+
+function resolveBindingSpec(binding: PhysicalBoxBinding): ManualPhysicalBindingSpec {
+  const existing = manualPhysicalBindings.value[binding.logical_box_code]
+  if (existing) {
+    return existing
+  }
+  const rawMode = String(binding.match_mode || 'auto').toLowerCase()
+  let mode: PhysicalBindingMode = 'auto'
+  if (rawMode === 'rack' || rawMode === 'box' || rawMode === 'logical_only') {
+    mode = rawMode
+  }
+  return {
+    mode,
+    freezer_id: binding.freezer_id,
+    shelf_id: binding.shelf_id,
+    cabinet_id: binding.cabinet_id,
+    drawer_id: binding.drawer_id,
+    physical_box_id: binding.physical_box_id,
+    rename_cabinet_to_genus: binding.will_rename_cabinet,
+  }
+}
+
+function formatBindingModeLabel(matchMode: string): string {
+  const normalized = String(matchMode || '').toLowerCase()
+  if (normalized === 'logical_only') return '仅逻辑入库'
+  if (normalized === 'rack' || normalized === 'auto_rack') return '绑定冻存架'
+  if (normalized === 'box' || normalized === 'auto_box') return '指定冻存盒'
+  if (normalized === 'unmatched') return '未匹配物理位'
+  return '自动匹配'
+}
+
+function getFreezerShelves(freezerId?: string | null): FreezerBindingShelfOption[] {
+  if (!freezerId) return []
+  return freezerOptions.value.find((f) => f.id === freezerId)?.shelves ?? []
+}
+
+function getShelfCabinets(
+  freezerId?: string | null,
+  shelfId?: string | null
+): FreezerBindingCabinetOption[] {
+  if (!shelfId) return []
+  return getFreezerShelves(freezerId).find((s) => s.id === shelfId)?.cabinets ?? []
+}
+
+function getCabinetDrawers(
+  freezerId?: string | null,
+  shelfId?: string | null,
+  cabinetId?: string | null
+): FreezerBindingDrawerOption[] {
+  if (!cabinetId) return []
+  return getShelfCabinets(freezerId, shelfId).find((c) => c.id === cabinetId)?.drawers ?? []
+}
+
+function getDrawerBoxes(
+  freezerId?: string | null,
+  shelfId?: string | null,
+  cabinetId?: string | null,
+  drawerId?: string | null
+): FreezerBindingBoxOption[] {
+  if (!drawerId) return []
+  return getCabinetDrawers(freezerId, shelfId, cabinetId).find((d) => d.id === drawerId)?.boxes ?? []
+}
+
+function handleBindingModeChange(binding: PhysicalBoxBinding, modeRaw: string): void {
+  const mode = (['auto', 'rack', 'box', 'logical_only'].includes(modeRaw)
+    ? modeRaw
+    : 'auto') as PhysicalBindingMode
+  const current = resolveBindingSpec(binding)
+  if (mode === 'auto' || mode === 'logical_only') {
+    void updateBoxBinding(binding.logical_box_code, { mode })
+    return
+  }
+  const firstFreezer = freezerOptions.value[0]
+  const freezerId = current.freezer_id || binding.freezer_id || firstFreezer?.id || null
+  const shelves = getFreezerShelves(freezerId)
+  const shelfId = current.shelf_id || binding.shelf_id || shelves[0]?.id || null
+  const cabinets = getShelfCabinets(freezerId, shelfId)
+  const cabinetId = current.cabinet_id || binding.cabinet_id || cabinets[0]?.id || null
+  const drawers = getCabinetDrawers(freezerId, shelfId, cabinetId)
+  const drawerId = current.drawer_id || binding.drawer_id || drawers[0]?.id || null
+  const boxes = getDrawerBoxes(freezerId, shelfId, cabinetId, drawerId)
+  const boxId = current.physical_box_id || binding.physical_box_id || boxes[0]?.id || null
+  void updateBoxBinding(binding.logical_box_code, {
+    mode,
+    freezer_id: freezerId,
+    shelf_id: shelfId,
+    cabinet_id: cabinetId,
+    drawer_id: mode === 'box' ? drawerId : null,
+    physical_box_id: mode === 'box' ? boxId : null,
+    rename_cabinet_to_genus: mode === 'rack' ? Boolean(current.rename_cabinet_to_genus) : false,
+  })
+}
+
+function handleBindingFreezerChange(binding: PhysicalBoxBinding, freezerId: string): void {
+  const current = resolveBindingSpec(binding)
+  const shelves = getFreezerShelves(freezerId)
+  const shelfId = shelves[0]?.id || null
+  const cabinets = getShelfCabinets(freezerId, shelfId)
+  const cabinetId = cabinets[0]?.id || null
+  const drawers = getCabinetDrawers(freezerId, shelfId, cabinetId)
+  const drawerId = drawers[0]?.id || null
+  const boxes = getDrawerBoxes(freezerId, shelfId, cabinetId, drawerId)
+  const boxId = boxes[0]?.id || null
+  void updateBoxBinding(binding.logical_box_code, {
+    ...current,
+    freezer_id: freezerId || null,
+    shelf_id: shelfId,
+    cabinet_id: cabinetId,
+    drawer_id: current.mode === 'box' ? drawerId : null,
+    physical_box_id: current.mode === 'box' ? boxId : null,
+  })
+}
+
+function handleBindingShelfChange(binding: PhysicalBoxBinding, shelfId: string): void {
+  const current = resolveBindingSpec(binding)
+  const cabinets = getShelfCabinets(current.freezer_id, shelfId)
+  const cabinetId = cabinets[0]?.id || null
+  const drawers = getCabinetDrawers(current.freezer_id, shelfId, cabinetId)
+  const drawerId = drawers[0]?.id || null
+  const boxes = getDrawerBoxes(current.freezer_id, shelfId, cabinetId, drawerId)
+  const boxId = boxes[0]?.id || null
+  void updateBoxBinding(binding.logical_box_code, {
+    ...current,
+    shelf_id: shelfId || null,
+    cabinet_id: cabinetId,
+    drawer_id: current.mode === 'box' ? drawerId : null,
+    physical_box_id: current.mode === 'box' ? boxId : null,
+  })
+}
+
+function handleBindingCabinetChange(binding: PhysicalBoxBinding, cabinetId: string): void {
+  const current = resolveBindingSpec(binding)
+  const drawers = getCabinetDrawers(current.freezer_id, current.shelf_id, cabinetId)
+  const drawerId = drawers[0]?.id || null
+  const boxes = getDrawerBoxes(current.freezer_id, current.shelf_id, cabinetId, drawerId)
+  const boxId = boxes[0]?.id || null
+  void updateBoxBinding(binding.logical_box_code, {
+    ...current,
+    cabinet_id: cabinetId || null,
+    drawer_id: current.mode === 'box' ? drawerId : null,
+    physical_box_id: current.mode === 'box' ? boxId : null,
+  })
+}
+
+function handleBindingDrawerChange(binding: PhysicalBoxBinding, drawerId: string): void {
+  const current = resolveBindingSpec(binding)
+  const boxes = getDrawerBoxes(current.freezer_id, current.shelf_id, current.cabinet_id, drawerId)
+  const boxId = boxes[0]?.id || null
+  void updateBoxBinding(binding.logical_box_code, {
+    ...current,
+    drawer_id: drawerId || null,
+    physical_box_id: boxId,
+  })
+}
+
+function handleBindingBoxChange(binding: PhysicalBoxBinding, boxId: string): void {
+  const current = resolveBindingSpec(binding)
+  void updateBoxBinding(binding.logical_box_code, {
+    ...current,
+    physical_box_id: boxId || null,
+  })
+}
+
+function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: boolean): void {
+  const current = resolveBindingSpec(binding)
+  void updateBoxBinding(binding.logical_box_code, {
+    ...current,
+    rename_cabinet_to_genus: checked,
+  })
 }
 </script>
 
@@ -315,6 +500,167 @@ function batchChipClass(status: string): string {
             </div>
           </div>
 
+          <!-- 物理冰箱位置映射卡片区 -->
+          <div
+            v-if="plannedItems.length > 0 && boxBindings.length > 0"
+            class="physical-bindings-panel"
+            data-testid="physical-box-bindings-panel"
+          >
+            <div class="bindings-panel-head">
+              <strong>物理冰箱位置映射（按逻辑冻存盒关联物理位）</strong>
+              <span class="bindings-panel-hint">
+                已配置冰箱 {{ freezerOptions.length }} 台；支持自动匹配、指定冻存架、指定冻存盒或仅逻辑入库
+              </span>
+            </div>
+            <div class="bindings-grid">
+              <div
+                v-for="binding in boxBindings"
+                :key="binding.logical_box_code"
+                class="binding-card"
+                :class="{ 'is-conflict': binding.physical_conflict }"
+                :data-testid="`box-binding-card-${binding.logical_box_code}`"
+              >
+                <div class="binding-card-top">
+                  <div class="binding-title-group">
+                    <span class="mono-bold">{{ binding.logical_box_code }}</span>
+                    <span class="wb-chip info">{{ binding.item_count }} 株 / {{ binding.tube_count }} 管</span>
+                    <span
+                      class="wb-chip"
+                      :class="binding.physical_conflict ? 'warn' : (binding.match_mode === 'logical_only' || binding.match_mode === 'unmatched' ? 'info' : 'ok')"
+                    >
+                      {{ formatBindingModeLabel(binding.match_mode) }}
+                    </span>
+                  </div>
+                  <select
+                    class="wb-select compact-sel"
+                    :value="resolveBindingSpec(binding).mode"
+                    :data-testid="`box-binding-mode-${binding.logical_box_code}`"
+                    aria-label="物理绑定模式"
+                    @change="handleBindingModeChange(binding, ($event.target as HTMLSelectElement).value)"
+                  >
+                    <option value="auto">自动匹配</option>
+                    <option value="rack">指定冻存架</option>
+                    <option value="box">指定冻存盒</option>
+                    <option value="logical_only">仅逻辑入库</option>
+                  </select>
+                </div>
+
+                <div class="binding-path-line">
+                  <span>位置路径：{{ binding.path_display || '仅逻辑记录（不占用物理冰箱位置）' }}</span>
+                  <span v-if="binding.will_rename_box" class="rename-tag">
+                    将盒号重命名为 {{ binding.target_box_name }}
+                  </span>
+                </div>
+
+                <div
+                  v-if="resolveBindingSpec(binding).mode === 'rack' || resolveBindingSpec(binding).mode === 'box'"
+                  class="binding-cascade-row"
+                >
+                  <select
+                    class="wb-select compact-sel"
+                    :value="resolveBindingSpec(binding).freezer_id || ''"
+                    :data-testid="`box-binding-freezer-${binding.logical_box_code}`"
+                    aria-label="选择冰箱"
+                    @change="handleBindingFreezerChange(binding, ($event.target as HTMLSelectElement).value)"
+                  >
+                    <option value="">选择冰箱</option>
+                    <option v-for="f in freezerOptions" :key="f.id" :value="f.id">
+                      {{ f.name }}
+                    </option>
+                  </select>
+
+                  <select
+                    class="wb-select compact-sel"
+                    :value="resolveBindingSpec(binding).shelf_id || ''"
+                    :data-testid="`box-binding-shelf-${binding.logical_box_code}`"
+                    aria-label="选择层"
+                    @change="handleBindingShelfChange(binding, ($event.target as HTMLSelectElement).value)"
+                  >
+                    <option value="">选择层</option>
+                    <option
+                      v-for="s in getFreezerShelves(resolveBindingSpec(binding).freezer_id)"
+                      :key="s.id"
+                      :value="s.id"
+                    >
+                      {{ s.name }}
+                    </option>
+                  </select>
+
+                  <select
+                    class="wb-select compact-sel"
+                    :value="resolveBindingSpec(binding).cabinet_id || ''"
+                    :data-testid="`box-binding-cabinet-${binding.logical_box_code}`"
+                    aria-label="选择冻存架"
+                    @change="handleBindingCabinetChange(binding, ($event.target as HTMLSelectElement).value)"
+                  >
+                    <option value="">选择冻存架</option>
+                    <option
+                      v-for="c in getShelfCabinets(resolveBindingSpec(binding).freezer_id, resolveBindingSpec(binding).shelf_id)"
+                      :key="c.id"
+                      :value="c.id"
+                    >
+                      {{ c.name }}
+                    </option>
+                  </select>
+
+                  <template v-if="resolveBindingSpec(binding).mode === 'box'">
+                    <select
+                      class="wb-select compact-sel"
+                      :value="resolveBindingSpec(binding).drawer_id || ''"
+                      :data-testid="`box-binding-drawer-${binding.logical_box_code}`"
+                      aria-label="选择抽屉"
+                      @change="handleBindingDrawerChange(binding, ($event.target as HTMLSelectElement).value)"
+                    >
+                      <option value="">选择抽屉</option>
+                      <option
+                        v-for="d in getCabinetDrawers(resolveBindingSpec(binding).freezer_id, resolveBindingSpec(binding).shelf_id, resolveBindingSpec(binding).cabinet_id)"
+                        :key="d.id"
+                        :value="d.id"
+                      >
+                        {{ d.name }}
+                      </option>
+                    </select>
+
+                    <select
+                      class="wb-select compact-sel"
+                      :value="resolveBindingSpec(binding).physical_box_id || ''"
+                      :data-testid="`box-binding-box-${binding.logical_box_code}`"
+                      aria-label="选择冻存盒"
+                      @change="handleBindingBoxChange(binding, ($event.target as HTMLSelectElement).value)"
+                    >
+                      <option value="">选择冻存盒</option>
+                      <option
+                        v-for="bx in getDrawerBoxes(resolveBindingSpec(binding).freezer_id, resolveBindingSpec(binding).shelf_id, resolveBindingSpec(binding).cabinet_id, resolveBindingSpec(binding).drawer_id)"
+                        :key="bx.id"
+                        :value="bx.id"
+                      >
+                        {{ bx.name }}
+                      </option>
+                    </select>
+                  </template>
+
+                  <label v-if="resolveBindingSpec(binding).mode === 'rack'" class="inline-check">
+                    <input
+                      type="checkbox"
+                      :checked="Boolean(resolveBindingSpec(binding).rename_cabinet_to_genus)"
+                      :data-testid="`box-binding-rename-cab-${binding.logical_box_code}`"
+                      @change="handleBindingRenameCabinetChange(binding, ($event.target as HTMLInputElement).checked)"
+                    />
+                    <span>将架重命名为属码 ({{ binding.genus_code }})</span>
+                  </label>
+                </div>
+
+                <div
+                  v-if="binding.physical_conflict"
+                  class="binding-conflict-alert"
+                  :data-testid="`box-binding-conflict-${binding.logical_box_code}`"
+                >
+                  孔位冲突：目标盒内孔位 {{ binding.conflict_slots.join(', ') || '部分孔位' }} 已被占用，请更换物理盒位或切换为「仅逻辑入库」。
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- 算号结果明细表 -->
           <div v-if="plannedItems.length === 0 && !lastCommitResult" class="empty-queue">
             待保藏队列为空。请在 BLAST 结果页或生工 16S 鉴定结果中勾选菌株送入，或在上方手工追加菌株。
@@ -468,6 +814,35 @@ function batchChipClass(status: string): string {
               远端回执：{{ lastCommitResult.remote_result.message }}
             </p>
 
+            <div
+              v-if="lastCommitResult.physical_tour_stops && lastCommitResult.physical_tour_stops.length > 0"
+              class="physical-tour-summary"
+              data-testid="physical-tour-summary"
+            >
+              <div class="tour-summary-head">
+                <div>
+                  <strong>物理入库摘要：已定位至 {{ lastCommitResult.physical_tour_stops.length }} 个物理冻存盒</strong>
+                  <div class="tour-stops-list">
+                    <span
+                      v-for="stop in lastCommitResult.physical_tour_stops"
+                      :key="`${stop.freezer_id}-${stop.box_id}`"
+                      class="tour-stop-chip"
+                    >
+                      {{ stop.freezer_name }} / {{ stop.cabinet_name }} / {{ stop.box_name }}（{{ stop.items.length }} 株）
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="wb-btn-primary"
+                  data-testid="launch-3d-tour-btn"
+                  @click="launchCommitTour"
+                >
+                  在 3D 冰箱中查看入库动画
+                </button>
+              </div>
+            </div>
+
             <div v-if="lastCommitResult.tsv_by_sheet && Object.keys(lastCommitResult.tsv_by_sheet).length > 0" class="tsv-fallback-box">
               <div class="tsv-head">按分表标准 19 列 TSV（写回失败时可直接粘贴到腾讯文档）：</div>
               <div
@@ -496,15 +871,24 @@ function batchChipClass(status: string): string {
               <input v-model="syncToRemote" type="checkbox" data-testid="sync-to-remote-checkbox" />
               <span>保藏后自动写回在线表格并核验</span>
             </label>
-            <button
-              type="button"
-              class="wb-btn-primary"
-              :disabled="committing || loadingPlan"
-              data-testid="preservation-commit-btn"
-              @click="commitPreservation"
-            >
-              {{ committing ? '正在保藏与同步...' : `确认保藏 (${plannedItems.length} 株)` }}
-            </button>
+            <div class="footer-submit-group">
+              <span
+                v-if="hasPhysicalConflict"
+                class="conflict-footer-warn"
+                data-testid="physical-conflict-footer-warn"
+              >
+                存在物理冰箱孔位冲突，请先调整映射后再确认保藏
+              </span>
+              <button
+                type="button"
+                class="wb-btn-primary"
+                :disabled="committing || loadingPlan || hasPhysicalConflict"
+                data-testid="preservation-commit-btn"
+                @click="commitPreservation"
+              >
+                {{ committing ? '正在保藏与同步...' : `确认保藏 (${plannedItems.length} 株)` }}
+              </button>
+            </div>
           </footer>
         </section>
 
@@ -879,5 +1263,141 @@ function batchChipClass(status: string): string {
   font-size: 0.73rem;
   overflow-x: auto;
   color: #1e293b;
+}
+
+.physical-bindings-panel {
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bindings-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8rem;
+}
+
+.bindings-panel-hint {
+  font-size: 0.74rem;
+  color: #64748b;
+}
+
+.bindings-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.binding-card {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #ffffff;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.binding-card.is-conflict {
+  border-color: #fca5a5;
+  background: #fef2f2;
+}
+
+.binding-card-top {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.binding-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.binding-path-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.76rem;
+  color: #475569;
+}
+
+.rename-tag {
+  font-size: 0.72rem;
+  color: #1d4ed8;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.binding-cascade-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.binding-conflict-alert {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #b91c1c;
+}
+
+.footer-submit-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.conflict-footer-warn {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #b91c1c;
+}
+
+.physical-tour-summary {
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.tour-summary-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.8rem;
+}
+
+.tour-stops-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.tour-stop-chip {
+  font-size: 0.74rem;
+  color: #1e40af;
+  background: #ffffff;
+  border: 1px solid #93c5fd;
+  padding: 2px 8px;
+  border-radius: 999px;
 }
 </style>

@@ -1,16 +1,23 @@
 /**
  * 3D 超低温冰箱数字孪生程序化 Canvas 高清纹理工厂
- * - 纯 Canvas 2D 绘制，不依赖外部图片资源；
- * - 无 2D 上下文环境（如 jsdom 离线单测）下安全返回 null。
+ * - 纯 Canvas 2D 高分绘制（2x 分辨率 + 纵横比匹配 + 高对比度），不依赖外部图片资源；
+ * - 无 document 环境（如 vitest Node 环境）安全返回含完整采样参数的安全纹理对象；
+ * - 有 document 但无 2D 上下文环境（如无 canvas 扩展的 jsdom）下安全返回 null。
  */
 import * as THREE from 'three'
 
-function createCanvas2D(
-  width: number,
-  height: number,
-): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
+const FONT_UI = '"Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif'
+const FONT_MONO = '"Consolas", "Segoe UI", "Microsoft YaHei", monospace'
+
+interface CanvasSurface {
+  canvas: HTMLCanvasElement
+  ctx: CanvasRenderingContext2D | null
+}
+
+function createCanvas2D(width: number, height: number): CanvasSurface | null {
   if (typeof document === 'undefined') {
-    return null
+    const fallbackCanvas = { width, height } as unknown as HTMLCanvasElement
+    return { canvas: fallbackCanvas, ctx: null }
   }
   const canvas = document.createElement('canvas')
   canvas.width = width
@@ -22,19 +29,60 @@ function createCanvas2D(
   return { canvas, ctx }
 }
 
-function finalizeTexture(
-  canvas: HTMLCanvasElement,
-  repeat = false,
+function createDeterministicRng(initialSeed: number): () => number {
+  let seed = initialSeed >>> 0
+  return (): number => {
+    seed = (seed * 1664525 + 1013904223) >>> 0
+    return seed / 0x100000000
+  }
+}
+
+function applyTextureSampling(
+  texture: THREE.CanvasTexture,
+  repeat: boolean,
+  colorSpace: THREE.ColorSpace = THREE.SRGBColorSpace,
 ): THREE.CanvasTexture {
-  const texture = new THREE.CanvasTexture(canvas)
-  texture.colorSpace = THREE.SRGBColorSpace
-  texture.anisotropy = 4
+  texture.anisotropy = 16
+  texture.generateMipmaps = true
+  texture.minFilter = THREE.LinearMipmapLinearFilter
+  texture.magFilter = THREE.LinearFilter
+  texture.colorSpace = colorSpace
   if (repeat) {
     texture.wrapS = THREE.RepeatWrapping
     texture.wrapT = THREE.RepeatWrapping
   }
   texture.needsUpdate = true
   return texture
+}
+
+function finalizeTexture(
+  canvas: HTMLCanvasElement,
+  repeat = false,
+  colorSpace: THREE.ColorSpace = THREE.SRGBColorSpace,
+): THREE.CanvasTexture {
+  if (typeof document === 'undefined') {
+    try {
+      const texture = new THREE.CanvasTexture(canvas)
+      return applyTextureSampling(texture, repeat, colorSpace)
+    } catch {
+      const placeholder = {
+        image: canvas,
+        anisotropy: 16,
+        generateMipmaps: true,
+        minFilter: THREE.LinearMipmapLinearFilter,
+        magFilter: THREE.LinearFilter,
+        colorSpace,
+        wrapS: repeat ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping,
+        wrapT: repeat ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping,
+        repeat: new THREE.Vector2(1, 1),
+        needsUpdate: true,
+        dispose: (): void => undefined,
+      }
+      return placeholder as unknown as THREE.CanvasTexture
+    }
+  }
+  const texture = new THREE.CanvasTexture(canvas)
+  return applyTextureSampling(texture, repeat, colorSpace)
 }
 
 function drawRoundedRect(
@@ -75,7 +123,73 @@ function truncateText(
   return `${clean.slice(0, end)}...`
 }
 
-/** 绘制外门顶部嵌入式科技蓝 LCD 控制面板纹理 */
+function fitTextWithFont(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  baseSize: number,
+  minSize: number,
+  fontFamily = FONT_UI,
+  fontWeight = 'bold',
+): string {
+  const clean = text.trim() || '-'
+  let size = baseSize
+  while (size > minSize) {
+    ctx.font = `${fontWeight} ${size}px ${fontFamily}`
+    if (ctx.measureText(clean).width <= maxWidth) {
+      return clean
+    }
+    size -= 2
+  }
+  ctx.font = `${fontWeight} ${minSize}px ${fontFamily}`
+  return truncateText(ctx, clean, maxWidth)
+}
+
+function computeOccupancy(
+  occupiedCount: number,
+  totalCount: number,
+): { safeOcc: number; safeTotal: number; pct: number; isHighLoad: boolean } {
+  const safeTotal = Math.max(0, totalCount)
+  const safeOcc = Math.max(0, safeTotal > 0 ? Math.min(occupiedCount, safeTotal) : occupiedCount)
+  const pct = safeTotal > 0 ? Math.min(100, Math.round((safeOcc / safeTotal) * 100)) : 0
+  return {
+    safeOcc,
+    safeTotal,
+    pct,
+    isHighLoad: pct >= 85,
+  }
+}
+
+function drawProgressBar(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  radius: number,
+  pct: number,
+  trackColor: string,
+  fillStart: string,
+  fillEnd: string,
+): void {
+  ctx.fillStyle = trackColor
+  drawRoundedRect(ctx, x, y, width, height, radius)
+  ctx.fill()
+
+  if (pct <= 0) {
+    return
+  }
+  const minFill = Math.max(height, 12)
+  const fillW = Math.min(width, Math.max(minFill, Math.round((width * Math.min(100, pct)) / 100)))
+  const barGrad = ctx.createLinearGradient(x, 0, x + fillW, 0)
+  barGrad.addColorStop(0, fillStart)
+  barGrad.addColorStop(1, fillEnd)
+  ctx.fillStyle = barGrad
+  drawRoundedRect(ctx, x, y, fillW, height, radius)
+  ctx.fill()
+}
+
+/** 绘制外门顶部嵌入式超低温 OLED 控制面板纹理（1024x512，2:1） */
 export function createFreezerLcdTexture(
   name: string,
   model: string,
@@ -83,400 +197,855 @@ export function createFreezerLcdTexture(
   occupiedCount: number,
   totalCount: number,
 ): THREE.CanvasTexture | null {
-  const res = createCanvas2D(512, 256)
-  if (!res) return null
-  const { canvas, ctx } = res
+  const width = 1024
+  const height = 512
+  const surface = createCanvas2D(width, height)
+  if (!surface) return null
+  const { canvas, ctx } = surface
 
-  // 深蓝科技背板渐变
-  const bgGrad = ctx.createLinearGradient(0, 0, 512, 256)
-  bgGrad.addColorStop(0, '#091526')
-  bgGrad.addColorStop(1, '#0f2744')
-  ctx.fillStyle = bgGrad
-  ctx.fillRect(0, 0, 512, 256)
+  if (ctx) {
+    const { safeOcc, safeTotal, pct, isHighLoad } = computeOccupancy(occupiedCount, totalCount)
 
-  // 外框霓虹边线
-  ctx.strokeStyle = '#38bdf8'
-  ctx.lineWidth = 4
-  drawRoundedRect(ctx, 8, 8, 496, 240, 14)
-  ctx.stroke()
+    // 深邃 OLED 拟真面板背板
+    const bgGrad = ctx.createLinearGradient(0, 0, width, height)
+    bgGrad.addColorStop(0, '#040914')
+    bgGrad.addColorStop(0.55, '#091528')
+    bgGrad.addColorStop(1, '#0d1f3a')
+    ctx.fillStyle = bgGrad
+    ctx.fillRect(0, 0, width, height)
 
-  // 顶栏状态标签
-  ctx.fillStyle = 'rgba(16, 185, 129, 0.22)'
-  drawRoundedRect(ctx, 24, 22, 124, 28, 14)
-  ctx.fill()
-  ctx.strokeStyle = '#10b981'
-  ctx.lineWidth = 1.5
-  ctx.stroke()
+    // 外层金属框与内层高亮青蓝边框
+    ctx.strokeStyle = '#1e293b'
+    ctx.lineWidth = 8
+    drawRoundedRect(ctx, 4, 4, width - 8, height - 8, 28)
+    ctx.stroke()
 
-  ctx.fillStyle = '#34d399'
-  ctx.font = 'bold 14px "Segoe UI", system-ui, sans-serif'
-  ctx.textAlign = 'center'
-  ctx.textBaseline = 'middle'
-  ctx.fillText('ONLINE -80C', 86, 36)
+    ctx.strokeStyle = '#38bdf8'
+    ctx.lineWidth = 4
+    drawRoundedRect(ctx, 16, 16, width - 32, height - 32, 22)
+    ctx.stroke()
 
-  // 设备名称
-  ctx.textAlign = 'left'
-  ctx.fillStyle = '#f8fafc'
-  ctx.font = 'bold 24px "Segoe UI", "Microsoft YaHei", sans-serif'
-  ctx.fillText(truncateText(ctx, name, 320), 164, 36)
-
-  // 型号与位置副标题
-  ctx.fillStyle = '#94a3b8'
-  ctx.font = '15px "Segoe UI", "Microsoft YaHei", sans-serif'
-  ctx.fillText(truncateText(ctx, `${model}  |  ${location}`, 460), 24, 72)
-
-  // 温度主读数区 + 微型温度稳定趋势曲线
-  ctx.fillStyle = 'rgba(14, 165, 233, 0.12)'
-  drawRoundedRect(ctx, 24, 94, 228, 102, 12)
-  ctx.fill()
-  ctx.strokeStyle = 'rgba(56, 189, 248, 0.4)'
-  ctx.lineWidth = 1.5
-  ctx.stroke()
-
-  ctx.fillStyle = '#7dd3fc'
-  ctx.font = '13px "Segoe UI", system-ui, sans-serif'
-  ctx.fillText('CHAMBER TEMP', 40, 114)
-
-  ctx.fillStyle = '#38bdf8'
-  ctx.font = 'bold 42px "Consolas", "Segoe UI", monospace'
-  ctx.fillText('-80.0 °C', 38, 152)
-
-  // 微型温度曲线
-  const sparkPoints: Array<[number, number]> = [
-    [40, 180],
-    [66, 178],
-    [94, 181],
-    [122, 179],
-    [150, 178],
-    [178, 180],
-    [206, 179],
-    [234, 179],
-  ]
-  ctx.strokeStyle = '#34d399'
-  ctx.lineWidth = 2
-  ctx.beginPath()
-  for (let i = 0; i < sparkPoints.length; i++) {
-    const pt = sparkPoints[i]!
-    if (i === 0) ctx.moveTo(pt[0], pt[1])
-    else ctx.lineTo(pt[0], pt[1])
-  }
-  ctx.stroke()
-
-  // 右侧实时库存进度面板
-  const safeTotal = Math.max(0, totalCount)
-  const safeOcc = Math.max(0, Math.min(occupiedCount, safeTotal || occupiedCount))
-  const pct = safeTotal > 0 ? Math.round((safeOcc / safeTotal) * 100) : 0
-
-  ctx.fillStyle = 'rgba(30, 41, 59, 0.72)'
-  drawRoundedRect(ctx, 268, 94, 220, 102, 12)
-  ctx.fill()
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)'
-  ctx.stroke()
-
-  ctx.fillStyle = '#cbd5e1'
-  ctx.font = '13px "Segoe UI", "Microsoft YaHei", sans-serif'
-  ctx.fillText('SPECIMEN CAPACITY', 284, 114)
-
-  ctx.fillStyle = '#f8fafc'
-  ctx.font = 'bold 26px "Consolas", "Segoe UI", monospace'
-  ctx.fillText(`${safeOcc} / ${safeTotal}`, 284, 148)
-
-  ctx.textAlign = 'right'
-  ctx.fillStyle = pct >= 85 ? '#fbbf24' : '#38bdf8'
-  ctx.font = 'bold 20px "Consolas", sans-serif'
-  ctx.fillText(`${pct}%`, 472, 148)
-
-  // 进度条轨道与填充
-  ctx.textAlign = 'left'
-  ctx.fillStyle = '#1e293b'
-  drawRoundedRect(ctx, 284, 170, 188, 12, 6)
-  ctx.fill()
-
-  const fillW = Math.max(8, Math.round((188 * Math.min(100, pct)) / 100))
-  if (pct > 0) {
-    const barGrad = ctx.createLinearGradient(284, 0, 284 + fillW, 0)
-    barGrad.addColorStop(0, '#0ea5e9')
-    barGrad.addColorStop(1, pct >= 85 ? '#f59e0b' : '#22d3ee')
-    ctx.fillStyle = barGrad
-    drawRoundedRect(ctx, 284, 170, fillW, 12, 6)
+    // 左上区：状态标签 + 超大号设备名 + 型号
+    ctx.fillStyle = 'rgba(16, 185, 129, 0.2)'
+    drawRoundedRect(ctx, 42, 40, 172, 42, 21)
     ctx.fill()
-  }
+    ctx.strokeStyle = '#10b981'
+    ctx.lineWidth = 2.5
+    ctx.stroke()
 
-  // 底栏提示条
-  ctx.fillStyle = '#64748b'
-  ctx.font = '12px "Consolas", "Segoe UI", sans-serif'
-  ctx.fillText('ULT BIO-BANK DIGITAL TWIN  |  DUAL-COOLING LOCK', 24, 224)
+    ctx.fillStyle = '#34d399'
+    ctx.beginPath()
+    ctx.arc(68, 61, 7, 0, Math.PI * 2)
+    ctx.fill()
+
+    ctx.font = `bold 21px ${FONT_MONO}`
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'middle'
+    ctx.fillText('ONLINE', 86, 62)
+
+    ctx.fillStyle = '#ffffff'
+    const fittedName = fitTextWithFont(ctx, name, 370, 44, 28, FONT_UI)
+    ctx.fillText(fittedName, 232, 62)
+
+    ctx.fillStyle = '#cbd5e1'
+    const modelLabel = fitTextWithFont(ctx, `MODEL: ${model || '-'}`, 550, 24, 18, FONT_UI, '600')
+    ctx.fillText(modelLabel, 42, 114)
+
+    // 右上区：高对比 -80.0 °C 运行状态卡
+    ctx.fillStyle = 'rgba(14, 165, 233, 0.14)'
+    drawRoundedRect(ctx, 612, 36, 370, 174, 18)
+    ctx.fill()
+    ctx.strokeStyle = '#38bdf8'
+    ctx.lineWidth = 3
+    ctx.stroke()
+
+    ctx.fillStyle = '#7dd3fc'
+    ctx.font = `bold 20px ${FONT_MONO}`
+    ctx.fillText('CHAMBER TEMP', 640, 66)
+
+    ctx.fillStyle = '#34d399'
+    ctx.textAlign = 'right'
+    ctx.font = `bold 18px ${FONT_MONO}`
+    ctx.fillText('STABLE', 956, 66)
+
+    ctx.textAlign = 'left'
+    ctx.fillStyle = '#e0f2fe'
+    ctx.font = `bold 72px ${FONT_MONO}`
+    ctx.fillText('-80.0 °C', 636, 128)
+
+    // 稳态温度微折线
+    const sparkPoints: Array<[number, number]> = [
+      [642, 182],
+      [688, 178],
+      [734, 184],
+      [780, 180],
+      [826, 178],
+      [872, 182],
+      [918, 180],
+      [956, 180],
+    ]
+    ctx.strokeStyle = '#34d399'
+    ctx.lineWidth = 3.5
+    ctx.beginPath()
+    for (let i = 0; i < sparkPoints.length; i++) {
+      const pt = sparkPoints[i]!
+      if (i === 0) ctx.moveTo(pt[0], pt[1])
+      else ctx.lineTo(pt[0], pt[1])
+    }
+    ctx.stroke()
+
+    // 位置信息横条
+    ctx.fillStyle = 'rgba(30, 41, 59, 0.78)'
+    drawRoundedRect(ctx, 42, 146, 544, 64, 14)
+    ctx.fill()
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.4)'
+    ctx.lineWidth = 2
+    ctx.stroke()
+
+    ctx.fillStyle = '#94a3b8'
+    ctx.font = `bold 20px ${FONT_MONO}`
+    ctx.fillText('LOC', 62, 179)
+
+    ctx.fillStyle = '#f1f5f9'
+    const fittedLoc = fitTextWithFont(ctx, location || '-', 442, 26, 18, FONT_UI, '600')
+    ctx.fillText(fittedLoc, 120, 179)
+
+    // 底部实时样本库存占有率大面板
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.9)'
+    drawRoundedRect(ctx, 42, 234, 940, 206, 18)
+    ctx.fill()
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)'
+    ctx.lineWidth = 2.5
+    ctx.stroke()
+
+    ctx.fillStyle = '#cbd5e1'
+    ctx.font = `bold 22px ${FONT_MONO}`
+    ctx.fillText('SPECIMEN CAPACITY', 70, 272)
+
+    ctx.fillStyle = '#ffffff'
+    ctx.font = `bold 56px ${FONT_MONO}`
+    ctx.fillText(`${safeOcc} / ${safeTotal}`, 70, 336)
+
+    ctx.textAlign = 'right'
+    ctx.fillStyle = isHighLoad ? '#fbbf24' : '#38bdf8'
+    ctx.font = `bold 52px ${FONT_MONO}`
+    ctx.fillText(`${pct}%`, 952, 336)
+
+    // 饱满大号占有率进度条
+    ctx.textAlign = 'left'
+    drawProgressBar(
+      ctx,
+      70,
+      388,
+      882,
+      26,
+      13,
+      pct,
+      '#1e293b',
+      '#0ea5e9',
+      isHighLoad ? '#f59e0b' : '#22d3ee',
+    )
+
+    // 底栏工业标识
+    ctx.fillStyle = '#94a3b8'
+    ctx.font = `600 18px ${FONT_MONO}`
+    ctx.fillText('ULT BIO-BANK DIGITAL TWIN  |  DUAL-COOLING LOCK', 42, 468)
+  }
 
   return finalizeTexture(canvas)
 }
 
-/** 绘制不锈钢冻存架前面板拉丝金属标牌纹理 */
+/** 绘制不锈钢冻存架前面板高对比铭牌纹理（512x128，严格 4:1） */
 export function createRackLabelTexture(
   name: string,
   occupiedCount: number,
   totalCount: number,
 ): THREE.CanvasTexture | null {
-  const res = createCanvas2D(256, 128)
-  if (!res) return null
-  const { canvas, ctx } = res
+  const width = 512
+  const height = 128
+  const surface = createCanvas2D(width, height)
+  if (!surface) return null
+  const { canvas, ctx } = surface
 
-  const metalGrad = ctx.createLinearGradient(0, 0, 0, 128)
-  metalGrad.addColorStop(0, '#e2e8f0')
-  metalGrad.addColorStop(0.5, '#cbd5e1')
-  metalGrad.addColorStop(1, '#94a3b8')
-  ctx.fillStyle = metalGrad
-  ctx.fillRect(0, 0, 256, 128)
+  if (ctx) {
+    const { safeOcc, safeTotal, pct, isHighLoad } = computeOccupancy(occupiedCount, totalCount)
 
-  // 水平拉丝纹理线
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)'
-  ctx.lineWidth = 1
-  for (let y = 4; y < 128; y += 6) {
-    ctx.beginPath()
-    ctx.moveTo(0, y)
-    ctx.lineTo(256, y)
+    // 深石板蓝底色（极微弱纵向质感梯度）
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, height)
+    bgGrad.addColorStop(0, '#0f172a')
+    bgGrad.addColorStop(1, '#162238')
+    ctx.fillStyle = bgGrad
+    ctx.fillRect(0, 0, width, height)
+
+    // 左侧状态色条
+    const statusColor = isHighLoad ? '#f59e0b' : safeOcc > 0 ? '#22d3ee' : '#64748b'
+    ctx.fillStyle = statusColor
+    ctx.fillRect(0, 0, 14, height)
+
+    // 细高亮边框
+    ctx.strokeStyle = isHighLoad ? '#fbbf24' : '#38bdf8'
+    ctx.lineWidth = 3
+    ctx.strokeRect(2, 2, width - 4, height - 4)
+
+    // 右侧高对比统计角标区
+    ctx.fillStyle = '#1e293b'
+    drawRoundedRect(ctx, 354, 16, 142, 96, 12)
+    ctx.fill()
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)'
+    ctx.lineWidth = 2
     ctx.stroke()
+
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillStyle = '#ffffff'
+    const fittedCount = fitTextWithFont(ctx, `${safeOcc}/${safeTotal}`, 124, 30, 18, FONT_MONO)
+    ctx.fillText(fittedCount, 425, 48)
+
+    ctx.fillStyle = isHighLoad ? '#fbbf24' : '#38bdf8'
+    ctx.font = `bold 22px ${FONT_MONO}`
+    ctx.fillText(`${pct}%`, 425, 88)
+
+    // 左侧纯白超大号加粗单行主标题（自适应缩放）
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'middle'
+    ctx.fillStyle = '#ffffff'
+    const fittedName = fitTextWithFont(ctx, name, 314, 48, 28, FONT_UI)
+    ctx.fillText(fittedName, 28, 65)
   }
-
-  ctx.strokeStyle = '#475569'
-  ctx.lineWidth = 4
-  ctx.strokeRect(4, 4, 248, 120)
-
-  ctx.fillStyle = '#0f172a'
-  ctx.font = 'bold 28px "Segoe UI", "Microsoft YaHei", sans-serif'
-  ctx.textAlign = 'center'
-  ctx.textBaseline = 'middle'
-  ctx.fillText(truncateText(ctx, name, 220), 128, 46)
-
-  const pct = totalCount > 0 ? Math.round((occupiedCount / totalCount) * 100) : 0
-  ctx.fillStyle = '#0369a1'
-  ctx.font = 'bold 20px "Consolas", "Segoe UI", monospace'
-  ctx.fillText(`${occupiedCount}/${totalCount} (${pct}%)`, 128, 90)
 
   return finalizeTexture(canvas)
 }
 
-/** 绘制冻存盒侧面科研标签纹理 */
+/** 绘制冻存盒侧面科研高对比标签纹理（512x192，2.67:1） */
 export function createBoxLabelTexture(
   name: string,
   rows: number,
   cols: number,
   occupiedCount: number,
 ): THREE.CanvasTexture | null {
-  const res = createCanvas2D(256, 96)
-  if (!res) return null
-  const { canvas, ctx } = res
+  const width = 512
+  const height = 192
+  const surface = createCanvas2D(width, height)
+  if (!surface) return null
+  const { canvas, ctx } = surface
 
-  ctx.fillStyle = '#f8fafc'
-  ctx.fillRect(0, 0, 256, 96)
+  if (ctx) {
+    const safeRows = Math.max(1, rows)
+    const safeCols = Math.max(1, cols)
+    const total = safeRows * safeCols
+    const { safeOcc, isHighLoad } = computeOccupancy(occupiedCount, total)
 
-  // 左侧冷链蓝色色带
-  ctx.fillStyle = '#0284c7'
-  ctx.fillRect(0, 0, 18, 96)
+    // 浅瓷白主体底色
+    ctx.fillStyle = '#f8fafc'
+    ctx.fillRect(0, 0, width, height)
 
-  ctx.strokeStyle = '#cbd5e1'
-  ctx.lineWidth = 3
-  ctx.strokeRect(2, 2, 252, 92)
+    // 顶部深石板蓝高对比标题栏
+    ctx.fillStyle = '#0f172a'
+    ctx.fillRect(0, 0, width, 96)
 
-  ctx.fillStyle = '#0f172a'
-  ctx.font = 'bold 21px "Consolas", "Segoe UI", sans-serif'
-  ctx.textAlign = 'left'
-  ctx.textBaseline = 'middle'
-  ctx.fillText(truncateText(ctx, name, 215), 28, 32)
+    // 左侧冷链状态色带
+    ctx.fillStyle = isHighLoad ? '#f59e0b' : '#0ea5e9'
+    ctx.fillRect(0, 0, 18, height)
 
-  ctx.fillStyle = '#475569'
-  ctx.font = '16px "Consolas", "Segoe UI", sans-serif'
-  const total = rows * cols
-  ctx.fillText(`${rows}x${cols}  |  ${occupiedCount}/${total} TUBES`, 28, 66)
+    // 标题栏底部分隔亮线
+    ctx.fillStyle = '#38bdf8'
+    ctx.fillRect(18, 92, width - 18, 4)
+
+    // 清晰外边框
+    ctx.strokeStyle = '#334155'
+    ctx.lineWidth = 4
+    ctx.strokeRect(2, 2, width - 4, height - 4)
+
+    // 标题栏超大号纯白加粗名称
+    ctx.fillStyle = '#ffffff'
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'middle'
+    const fittedName = fitTextWithFont(ctx, name, 456, 40, 26, FONT_UI)
+    ctx.fillText(fittedName, 34, 48)
+
+    // 下半区：深色规格徽章 + 大号清晰读数
+    ctx.fillStyle = '#0f172a'
+    drawRoundedRect(ctx, 34, 114, 118, 56, 10)
+    ctx.fill()
+
+    ctx.fillStyle = '#ffffff'
+    ctx.textAlign = 'center'
+    const fittedSpec = fitTextWithFont(ctx, `${safeRows}x${safeCols}`, 104, 26, 18, FONT_MONO)
+    ctx.fillText(fittedSpec, 93, 143)
+
+    ctx.textAlign = 'left'
+    ctx.fillStyle = '#0f172a'
+    const fittedCount = fitTextWithFont(ctx, `${safeOcc}/${total}`, 216, 32, 22, FONT_MONO)
+    ctx.fillText(fittedCount, 172, 143)
+
+    ctx.textAlign = 'right'
+    ctx.fillStyle = '#475569'
+    ctx.font = `bold 24px ${FONT_MONO}`
+    ctx.fillText('TUBES', 488, 143)
+  }
 
   return finalizeTexture(canvas)
 }
 
-/** 绘制浅冷灰蓝实验室防静电网格地面纹理 */
+/** 绘制高对比医疗洁净室环氧磨石地坪纹理（1024x1024，无缝平铺） */
 export function createLabFloorTexture(): THREE.CanvasTexture | null {
-  const res = createCanvas2D(512, 512)
-  if (!res) return null
-  const { canvas, ctx } = res
+  const size = 1024
+  const surface = createCanvas2D(size, size)
+  if (!surface) return null
+  const { canvas, ctx } = surface
 
-  ctx.fillStyle = '#edf2f7'
-  ctx.fillRect(0, 0, 512, 512)
+  if (ctx) {
+    // 基础洁净室环氧底色
+    ctx.fillStyle = '#e8eff6'
+    ctx.fillRect(0, 0, size, size)
 
-  // 细网格线
-  ctx.strokeStyle = '#e2e8f0'
-  ctx.lineWidth = 1
-  for (let i = 0; i <= 512; i += 64) {
-    ctx.beginPath()
-    ctx.moveTo(i, 0)
-    ctx.lineTo(i, 512)
-    ctx.stroke()
+    // 对称周期性柔和反射光带（四边边界处亮度严格相等，保证无缝平铺无突变）
+    const tileSpan = 256
+    for (let tx = 0; tx < size; tx += tileSpan) {
+      for (let ty = 0; ty < size; ty += tileSpan) {
+        const cx = tx + tileSpan / 2
+        const cy = ty + tileSpan / 2
+        const radGrad = ctx.createRadialGradient(cx, cy, 12, cx, cy, tileSpan * 0.72)
+        radGrad.addColorStop(0, 'rgba(255, 255, 255, 0.42)')
+        radGrad.addColorStop(0.65, 'rgba(241, 245, 249, 0.16)')
+        radGrad.addColorStop(1, 'rgba(203, 213, 225, 0.12)')
+        ctx.fillStyle = radGrad
+        ctx.fillRect(tx, ty, tileSpan, tileSpan)
+      }
+    }
 
-    ctx.beginPath()
-    ctx.moveTo(0, i)
-    ctx.lineTo(512, i)
-    ctx.stroke()
+    // 确定性伪随机磨石微颗粒质感（周期环绕，无接缝断点）
+    const nextRand = createDeterministicRng(0x5f3759df)
+    const speckleColors = [
+      'rgba(148, 163, 184, 0.28)',
+      'rgba(100, 116, 139, 0.22)',
+      'rgba(255, 255, 255, 0.55)',
+      'rgba(186, 230, 253, 0.26)',
+    ]
+    for (let i = 0; i < 1600; i++) {
+      const px = Math.floor(nextRand() * (size - 8)) + 4
+      const py = Math.floor(nextRand() * (size - 8)) + 4
+      const radius = 1 + nextRand() * 2.2
+      ctx.fillStyle = speckleColors[i % speckleColors.length]!
+      ctx.beginPath()
+      ctx.arc(px, py, radius, 0, Math.PI * 2)
+      ctx.fill()
+    }
+
+    // 精细淡灰青次级辅助网格线
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.34)'
+    ctx.lineWidth = 2
+    for (let i = tileSpan / 2; i < size; i += tileSpan) {
+      ctx.beginPath()
+      ctx.moveTo(i, 0)
+      ctx.lineTo(i, size)
+      ctx.stroke()
+
+      ctx.beginPath()
+      ctx.moveTo(0, i)
+      ctx.lineTo(size, i)
+      ctx.stroke()
+    }
+
+    // 清晰淡灰青伸缩缝线条 + 高光凹槽边界
+    for (let i = 0; i <= size; i += tileSpan) {
+      ctx.strokeStyle = '#94a3b8'
+      ctx.lineWidth = 4
+      ctx.beginPath()
+      ctx.moveTo(i, 0)
+      ctx.lineTo(i, size)
+      ctx.stroke()
+
+      ctx.beginPath()
+      ctx.moveTo(0, i)
+      ctx.lineTo(size, i)
+      ctx.stroke()
+
+      // 侧边微弱高光营造伸缩缝立体感
+      if (i < size) {
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)'
+        ctx.lineWidth = 1.5
+        ctx.beginPath()
+        ctx.moveTo(i + 3, 0)
+        ctx.lineTo(i + 3, size)
+        ctx.stroke()
+
+        ctx.beginPath()
+        ctx.moveTo(0, i + 3)
+        ctx.lineTo(size, i + 3)
+        ctx.stroke()
+      }
+    }
   }
-
-  // 主分格线
-  ctx.strokeStyle = '#cbd5e1'
-  ctx.lineWidth = 2
-  ctx.strokeRect(0, 0, 512, 512)
 
   const tex = finalizeTexture(canvas, true)
   tex.repeat.set(16, 16)
   return tex
 }
 
-/** 绘制绝热内门左上角隔层编号牌纹理（如 L1 / L2） */
+/** 绘制绝热内门左上角工业金属面板丝印编号牌纹理（256x128，2:1 适配比例） */
 export function createInnerDoorBadgeTexture(label: string): THREE.CanvasTexture | null {
-  const res = createCanvas2D(128, 64)
-  if (!res) return null
-  const { canvas, ctx } = res
+  const width = 256
+  const height = 128
+  const surface = createCanvas2D(width, height)
+  if (!surface) return null
+  const { canvas, ctx } = surface
 
-  ctx.fillStyle = '#0f172a'
-  drawRoundedRect(ctx, 2, 2, 124, 60, 10)
-  ctx.fill()
-  ctx.strokeStyle = '#38bdf8'
-  ctx.lineWidth = 3
-  ctx.stroke()
+  if (ctx) {
+    // 工业拉丝金属底板
+    const metalGrad = ctx.createLinearGradient(0, 0, 0, height)
+    metalGrad.addColorStop(0, '#f1f5f9')
+    metalGrad.addColorStop(0.5, '#cbd5e1')
+    metalGrad.addColorStop(1, '#94a3b8')
+    ctx.fillStyle = metalGrad
+    drawRoundedRect(ctx, 4, 4, width - 8, height - 8, 16)
+    ctx.fill()
 
-  ctx.fillStyle = '#f8fafc'
-  ctx.font = 'bold 30px "Consolas", "Segoe UI", sans-serif'
-  ctx.textAlign = 'center'
-  ctx.textBaseline = 'middle'
-  ctx.fillText(truncateText(ctx, label, 104), 64, 33)
+    // 拉丝纹路
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)'
+    ctx.lineWidth = 1.5
+    for (let y = 10; y < height - 10; y += 6) {
+      ctx.beginPath()
+      ctx.moveTo(10, y)
+      ctx.lineTo(width - 10, y)
+      ctx.stroke()
+    }
+
+    // 深色工业丝印粗描边
+    ctx.strokeStyle = '#0f172a'
+    ctx.lineWidth = 5
+    drawRoundedRect(ctx, 4, 4, width - 8, height - 8, 16)
+    ctx.stroke()
+
+    // 顶部丝印提示条
+    ctx.fillStyle = '#0f172a'
+    ctx.fillRect(14, 12, width - 28, 24)
+    ctx.fillStyle = '#38bdf8'
+    ctx.font = `bold 14px ${FONT_MONO}`
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText('ULT COMPARTMENT', width / 2, 24)
+
+    // 四角工业铆钉点
+    const rivets: Array<[number, number]> = [
+      [18, 110],
+      [width - 18, 110],
+    ]
+    ctx.fillStyle = '#475569'
+    for (const [rx, ry] of rivets) {
+      ctx.beginPath()
+      ctx.arc(rx, ry, 4.5, 0, Math.PI * 2)
+      ctx.fill()
+    }
+
+    // 超大号清晰层号丝印主字
+    ctx.fillStyle = '#0f172a'
+    const fittedLabel = fitTextWithFont(ctx, label, 200, 56, 32, FONT_MONO)
+    ctx.fillText(fittedLabel, width / 2, 74)
+
+    // 底部微提示
+    ctx.fillStyle = '#334155'
+    ctx.font = `bold 12px ${FONT_MONO}`
+    ctx.fillText('INSULATED DOOR', width / 2, 111)
+  }
 
   return finalizeTexture(canvas)
 }
 
-/** 绘制单层抽屉前挡板拉丝标签与占用率指示条 */
+/** 绘制单层抽屉前挡板高对比标签与占用率指示条纹理（512x144，3.56:1） */
 export function createDrawerLabelTexture(
   name: string,
   boxCount: number,
   occupiedCount: number,
   totalCount: number,
 ): THREE.CanvasTexture | null {
-  const res = createCanvas2D(256, 72)
-  if (!res) return null
-  const { canvas, ctx } = res
+  const width = 512
+  const height = 144
+  const surface = createCanvas2D(width, height)
+  if (!surface) return null
+  const { canvas, ctx } = surface
 
-  ctx.fillStyle = '#f8fafc'
-  ctx.fillRect(0, 0, 256, 72)
+  if (ctx) {
+    const { safeOcc, safeTotal, pct, isHighLoad } = computeOccupancy(occupiedCount, totalCount)
 
-  ctx.fillStyle = '#0ea5e9'
-  ctx.fillRect(0, 0, 12, 72)
+    // 浅瓷白底色
+    ctx.fillStyle = '#f8fafc'
+    ctx.fillRect(0, 0, width, height)
 
-  ctx.strokeStyle = '#94a3b8'
-  ctx.lineWidth = 2
-  ctx.strokeRect(1, 1, 254, 70)
+    // 顶部深石板蓝高对比标题栏
+    ctx.fillStyle = '#0f172a'
+    ctx.fillRect(0, 0, width, 76)
 
-  ctx.fillStyle = '#0f172a'
-  ctx.font = 'bold 21px "Segoe UI", "Microsoft YaHei", sans-serif'
-  ctx.textAlign = 'left'
-  ctx.textBaseline = 'middle'
-  ctx.fillText(truncateText(ctx, name, 148), 20, 24)
+    // 左侧状态色条
+    ctx.fillStyle = isHighLoad ? '#f59e0b' : '#0ea5e9'
+    ctx.fillRect(0, 0, 16, height)
 
-  ctx.textAlign = 'right'
-  ctx.fillStyle = '#0369a1'
-  ctx.font = 'bold 16px "Consolas", sans-serif'
-  ctx.fillText(`${boxCount}盒`, 242, 24)
+    // 标题栏底部分隔线
+    ctx.fillStyle = '#38bdf8'
+    ctx.fillRect(16, 73, width - 16, 3)
 
-  const pct = totalCount > 0 ? Math.min(100, Math.round((occupiedCount / totalCount) * 100)) : 0
-  ctx.textAlign = 'left'
-  ctx.fillStyle = '#475569'
-  ctx.font = '14px "Consolas", sans-serif'
-  ctx.fillText(`${occupiedCount}/${totalCount} (${pct}%)`, 20, 52)
+    // 清晰外框
+    ctx.strokeStyle = '#334155'
+    ctx.lineWidth = 4
+    ctx.strokeRect(2, 2, width - 4, height - 4)
 
-  // 右下角迷你进度条
-  ctx.fillStyle = '#e2e8f0'
-  drawRoundedRect(ctx, 142, 46, 100, 10, 5)
-  ctx.fill()
-  if (pct > 0) {
-    ctx.fillStyle = pct >= 85 ? '#f59e0b' : '#0284c7'
-    drawRoundedRect(ctx, 142, 46, Math.max(8, Math.round(pct)), 10, 5)
+    // 右上盒数高对比徽章
+    ctx.fillStyle = '#1e293b'
+    drawRoundedRect(ctx, 386, 14, 110, 48, 10)
     ctx.fill()
+    ctx.strokeStyle = '#38bdf8'
+    ctx.lineWidth = 2
+    ctx.stroke()
+
+    ctx.fillStyle = '#38bdf8'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.font = `bold 24px ${FONT_UI}`
+    ctx.fillText(`${Math.max(0, boxCount)}盒`, 441, 38)
+
+    // 标题栏纯白超大号加粗抽屉名称
+    ctx.textAlign = 'left'
+    ctx.fillStyle = '#ffffff'
+    const fittedName = fitTextWithFont(ctx, name, 342, 38, 24, FONT_UI)
+    ctx.fillText(fittedName, 30, 39)
+
+    // 下半区：清晰深色样本统计读数 + 右下进度条
+    ctx.fillStyle = '#0f172a'
+    const fittedStats = fitTextWithFont(ctx, `${safeOcc}/${safeTotal} (${pct}%)`, 234, 28, 18, FONT_MONO)
+    ctx.fillText(fittedStats, 30, 110)
+
+    drawProgressBar(
+      ctx,
+      276,
+      98,
+      216,
+      24,
+      12,
+      pct,
+      '#cbd5e1',
+      '#0284c7',
+      isHighLoad ? '#f59e0b' : '#0ea5e9',
+    )
   }
 
   return finalizeTexture(canvas)
 }
 
-/** 绘制单层抽屉展开时盒盖俯视简标纹理 */
+/** 绘制单层抽屉展开时盒盖俯视高对比标签纹理（512x320，1.6:1） */
 export function createBoxTopOverviewTexture(
   name: string,
   rows: number,
   cols: number,
   occupiedCount: number,
 ): THREE.CanvasTexture | null {
-  const res = createCanvas2D(256, 160)
-  if (!res) return null
-  const { canvas, ctx } = res
+  const width = 512
+  const height = 320
+  const surface = createCanvas2D(width, height)
+  if (!surface) return null
+  const { canvas, ctx } = surface
 
-  ctx.fillStyle = 'rgba(248, 250, 252, 0.94)'
-  drawRoundedRect(ctx, 6, 6, 244, 148, 12)
-  ctx.fill()
+  if (ctx) {
+    const safeRows = Math.max(1, rows)
+    const safeCols = Math.max(1, cols)
+    const total = safeRows * safeCols
+    const { safeOcc, pct, isHighLoad } = computeOccupancy(occupiedCount, total)
 
-  ctx.strokeStyle = '#0284c7'
-  ctx.lineWidth = 4
-  ctx.stroke()
-
-  ctx.fillStyle = '#0284c7'
-  ctx.fillRect(14, 18, 228, 8)
-
-  ctx.fillStyle = '#0f172a'
-  ctx.font = 'bold 28px "Consolas", "Segoe UI", sans-serif'
-  ctx.textAlign = 'center'
-  ctx.textBaseline = 'middle'
-  ctx.fillText(truncateText(ctx, name, 212), 128, 66)
-
-  const total = Math.max(1, rows * cols)
-  const pct = Math.min(100, Math.round((occupiedCount / total) * 100))
-  ctx.fillStyle = '#334155'
-  ctx.font = 'bold 20px "Consolas", sans-serif'
-  ctx.fillText(`${occupiedCount} / ${total} (${rows}x${cols})`, 128, 106)
-
-  ctx.fillStyle = '#cbd5e1'
-  drawRoundedRect(ctx, 32, 130, 192, 10, 5)
-  ctx.fill()
-  if (pct > 0) {
-    ctx.fillStyle = pct >= 85 ? '#f59e0b' : '#10b981'
-    drawRoundedRect(ctx, 32, 130, Math.max(10, Math.round((192 * pct) / 100)), 10, 5)
+    // 外框底色：浅瓷白
+    ctx.fillStyle = '#f8fafc'
+    drawRoundedRect(ctx, 6, 6, width - 12, height - 12, 20)
     ctx.fill()
+
+    // 顶部深石板蓝粗顶带
+    ctx.save()
+    drawRoundedRect(ctx, 6, 6, width - 12, height - 12, 20)
+    ctx.clip()
+    ctx.fillStyle = '#0f172a'
+    ctx.fillRect(6, 6, width - 12, 116)
+    ctx.fillStyle = isHighLoad ? '#f59e0b' : '#38bdf8'
+    ctx.fillRect(6, 116, width - 12, 6)
+    ctx.restore()
+
+    // 高对比边框
+    ctx.strokeStyle = '#0284c7'
+    ctx.lineWidth = 6
+    drawRoundedRect(ctx, 6, 6, width - 12, height - 12, 20)
+    ctx.stroke()
+
+    // 顶带超大号纯白加粗居中盒号
+    ctx.fillStyle = '#ffffff'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    const fittedName = fitTextWithFont(ctx, name, 452, 48, 28, FONT_UI)
+    ctx.fillText(fittedName, width / 2, 64)
+
+    // 主体区左侧深色规格标签
+    ctx.fillStyle = '#e2e8f0'
+    drawRoundedRect(ctx, 32, 148, 136, 68, 12)
+    ctx.fill()
+    ctx.strokeStyle = '#334155'
+    ctx.lineWidth = 3
+    ctx.stroke()
+
+    ctx.fillStyle = '#0f172a'
+    const fittedSpec = fitTextWithFont(ctx, `${safeRows} x ${safeCols}`, 118, 28, 18, FONT_MONO)
+    ctx.fillText(fittedSpec, 100, 183)
+
+    // 主体区右侧大号占用统计
+    ctx.textAlign = 'left'
+    ctx.fillStyle = '#0f172a'
+    const fittedOcc = fitTextWithFont(ctx, `${safeOcc} / ${total}`, 186, 42, 24, FONT_MONO)
+    ctx.fillText(fittedOcc, 188, 183)
+
+    ctx.textAlign = 'right'
+    ctx.fillStyle = isHighLoad ? '#d97706' : '#0369a1'
+    ctx.font = `bold 36px ${FONT_MONO}`
+    ctx.fillText(`${pct}%`, 476, 183)
+
+    // 饱满底部微进度条
+    ctx.textAlign = 'left'
+    drawProgressBar(
+      ctx,
+      32,
+      244,
+      448,
+      32,
+      16,
+      pct,
+      '#cbd5e1',
+      '#059669',
+      isHighLoad ? '#f59e0b' : '#10b981',
+    )
   }
 
   return finalizeTexture(canvas)
 }
 
-/** 绘制特写冻存盒边缘行列坐标刻尺纹理（A..I 或 1..9） */
+/** 绘制特写冻存盒边缘行列坐标刻尺纹理（2x 高清：1024x128 或 128x1024） */
 export function createBoxCoordRulerTexture(
   labels: string[],
   horizontal: boolean,
 ): THREE.CanvasTexture | null {
   const count = Math.max(1, labels.length)
-  const width = horizontal ? 512 : 64
-  const height = horizontal ? 64 : 512
-  const res = createCanvas2D(width, height)
-  if (!res) return null
-  const { canvas, ctx } = res
+  const width = horizontal ? 1024 : 128
+  const height = horizontal ? 128 : 1024
+  const surface = createCanvas2D(width, height)
+  if (!surface) return null
+  const { canvas, ctx } = surface
 
-  ctx.fillStyle = '#e2e8f0'
-  ctx.fillRect(0, 0, width, height)
-  ctx.strokeStyle = '#94a3b8'
-  ctx.lineWidth = 2
-  ctx.strokeRect(1, 1, width - 2, height - 2)
+  if (ctx) {
+    // 哑光冷灰丝印基底（嵌入式标尺底色，避免浮纸感）
+    ctx.fillStyle = '#e2e8f0'
+    ctx.fillRect(0, 0, width, height)
 
-  ctx.fillStyle = '#0f172a'
-  ctx.font = 'bold 24px "Consolas", "Segoe UI", sans-serif'
-  ctx.textAlign = 'center'
-  ctx.textBaseline = 'middle'
+    const totalSpan = horizontal ? width : height
+    const cellSpan = totalSpan / count
+    const fontSize = Math.max(18, Math.min(48, Math.floor(cellSpan * 0.56)))
 
-  for (let i = 0; i < count; i++) {
-    const label = labels[i] ?? ''
-    if (horizontal) {
-      const x = ((i + 0.5) / count) * width
-      ctx.fillText(label, x, height / 2)
-    } else {
-      const y = ((i + 0.5) / count) * height
-      ctx.fillText(label, width / 2, y)
+    // 微弱灰阶分栏衬底
+    for (let i = 0; i < count; i++) {
+      const start = (i / count) * totalSpan
+      const span = ((i + 1) / count) * totalSpan - start
+      ctx.fillStyle = i % 2 === 0 ? 'rgba(248, 250, 252, 0.52)' : 'rgba(203, 213, 225, 0.42)'
+      if (horizontal) {
+        ctx.fillRect(start, 4, span, height - 8)
+      } else {
+        ctx.fillRect(4, start, width - 8, span)
+      }
+    }
+
+    // 加深外缘丝印边框与内缘极细压痕线
+    ctx.strokeStyle = '#1e293b'
+    ctx.lineWidth = 6
+    ctx.strokeRect(3, 3, width - 6, height - 6)
+
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.32)'
+    ctx.lineWidth = 1.5
+    ctx.strokeRect(7, 7, width - 14, height - 14)
+
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+
+    for (let i = 0; i < count; i++) {
+      // 刻度分割线
+      if (i > 0) {
+        const pos = (i / count) * totalSpan
+        ctx.strokeStyle = '#64748b'
+        ctx.lineWidth = 2
+        ctx.beginPath()
+        if (horizontal) {
+          ctx.moveTo(pos, 6)
+          ctx.lineTo(pos, height - 6)
+        } else {
+          ctx.moveTo(6, pos)
+          ctx.lineTo(width - 6, pos)
+        }
+        ctx.stroke()
+
+        // 短粗主刻度线（增强标尺对齐辨识度）
+        ctx.strokeStyle = '#0f172a'
+        ctx.lineWidth = 3.5
+        ctx.beginPath()
+        if (horizontal) {
+          ctx.moveTo(pos, height - 20)
+          ctx.lineTo(pos, height - 4)
+        } else {
+          ctx.moveTo(width - 20, pos)
+          ctx.lineTo(width - 4, pos)
+        }
+        ctx.stroke()
+      }
+
+      const label = labels[i] ?? ''
+      ctx.fillStyle = '#0f172a'
+      ctx.font = `bold ${fontSize}px ${FONT_MONO}`
+      if (horizontal) {
+        const x = ((i + 0.5) / count) * width
+        ctx.fillText(label, x, height / 2 - 2)
+      } else {
+        const y = ((i + 0.5) / count) * height
+        ctx.fillText(label, width / 2 - 2, y)
+      }
     }
   }
 
   return finalizeTexture(canvas)
+}
+
+/** 绘制不锈钢水平拉丝粗糙度线性数据贴图（256x256，无缝平铺） */
+export function createBrushedMetalRoughnessMap(): THREE.CanvasTexture | null {
+  const size = 256
+  const surface = createCanvas2D(size, size)
+  if (!surface) return null
+  const { canvas, ctx } = surface
+
+  if (ctx) {
+    // 基准中灰 #808080
+    ctx.fillStyle = '#808080'
+    ctx.fillRect(0, 0, size, size)
+
+    const nextRand = createDeterministicRng(0x3a7f19c5)
+
+    // 周期性水平拉丝明暗条纹（上下边界周期对齐，左右通贯无接缝）
+    for (let y = 0; y < size; y++) {
+      const wave =
+        Math.sin((y / size) * Math.PI * 2 * 16) * 0.45 +
+        Math.sin((y / size) * Math.PI * 2 * 43 + 1.1) * 0.35 +
+        (nextRand() - 0.5) * 0.7
+      const alpha = Math.min(0.18, Math.abs(wave) * 0.1)
+      ctx.fillStyle = wave >= 0 ? `rgba(255, 255, 255, ${alpha})` : `rgba(0, 0, 0, ${alpha})`
+      ctx.fillRect(0, y, size, 1)
+    }
+
+    // 水平拉丝微细长划痕（跨边界环绕补画确保左右无缝）
+    for (let i = 0; i < 420; i++) {
+      const x = Math.floor(nextRand() * size)
+      const y = Math.floor(nextRand() * size)
+      const segLen = 20 + Math.floor(nextRand() * 52)
+      const isLight = nextRand() > 0.5
+      const alpha = 0.05 + nextRand() * 0.09
+      ctx.fillStyle = isLight ? `rgba(220, 220, 220, ${alpha})` : `rgba(40, 40, 40, ${alpha})`
+      ctx.fillRect(x, y, segLen, 1)
+      if (x + segLen > size) {
+        ctx.fillRect(x - size, y, segLen, 1)
+      }
+    }
+
+    // 确定性伪随机微噪点（低对比灰度微粒）
+    for (let i = 0; i < 2200; i++) {
+      const px = Math.floor(nextRand() * size)
+      const py = Math.floor(nextRand() * size)
+      const isLight = nextRand() > 0.5
+      ctx.fillStyle = isLight ? 'rgba(176, 176, 176, 0.2)' : 'rgba(84, 84, 84, 0.2)'
+      ctx.fillRect(px, py, 1, 1)
+    }
+  }
+
+  const tex = finalizeTexture(canvas, true, THREE.NoColorSpace)
+  tex.repeat.set(2, 2)
+  return tex
+}
+
+/** 绘制细颗粒粉末烤漆凹凸线性数据贴图（256x256，无缝平铺） */
+export function createPowderCoatBumpMap(): THREE.CanvasTexture | null {
+  const size = 256
+  const surface = createCanvas2D(size, size)
+  if (!surface) return null
+  const { canvas, ctx } = surface
+
+  if (ctx) {
+    // 基准中灰 #808080
+    ctx.fillStyle = '#808080'
+    ctx.fillRect(0, 0, size, size)
+
+    const nextRand = createDeterministicRng(0x6d2b79f5)
+
+    // 确定性柔和微颗粒圆点（低对比不斑驳，边缘 3x3 环绕补画确保无接缝）
+    for (let i = 0; i < 1800; i++) {
+      const px = nextRand() * size
+      const py = nextRand() * size
+      const radius = 0.9 + nextRand() * 1.2
+      const isRaised = i % 2 === 0
+      const alpha = 0.16 + nextRand() * 0.14
+      ctx.fillStyle = isRaised
+        ? `rgba(152, 152, 152, ${alpha})`
+        : `rgba(104, 104, 104, ${alpha})`
+
+      for (let ox = -1; ox <= 1; ox++) {
+        const cx = px + ox * size
+        if (cx < -radius || cx > size + radius) continue
+        for (let oy = -1; oy <= 1; oy++) {
+          const cy = py + oy * size
+          if (cy < -radius || cy > size + radius) continue
+          ctx.beginPath()
+          ctx.arc(cx, cy, radius, 0, Math.PI * 2)
+          ctx.fill()
+        }
+      }
+    }
+  }
+
+  const tex = finalizeTexture(canvas, true, THREE.NoColorSpace)
+  tex.repeat.set(6, 6)
+  return tex
+}
+
+/** 绘制抽屉空盒位透明引导槽位标签纹理（256x160，严格 1.6:1） */
+export function createEmptyBaySlotTexture(boxName: string): THREE.CanvasTexture | null {
+  const width = 256
+  const height = 160
+  const surface = createCanvas2D(width, height)
+  if (!surface) return null
+  const { canvas, ctx } = surface
+
+  if (ctx) {
+    ctx.clearRect(0, 0, width, height)
+
+    // 半透明浅灰蓝低饱和底色
+    ctx.fillStyle = 'rgba(226, 232, 240, 0.38)'
+    drawRoundedRect(ctx, 4, 4, width - 8, height - 8, 12)
+    ctx.fill()
+
+    // 外围淡石板蓝虚线定位内框
+    ctx.save()
+    ctx.strokeStyle = 'rgba(100, 116, 139, 0.72)'
+    ctx.lineWidth = 2.5
+    ctx.setLineDash([10, 6])
+    drawRoundedRect(ctx, 12, 12, width - 24, height - 24, 8)
+    ctx.stroke()
+    ctx.restore()
+
+    // 中央低调清晰的盒号（自适应字体缩放防止长名溢出）
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillStyle = '#334155'
+    const fittedName = fitTextWithFont(ctx, boxName, width - 48, 30, 16, FONT_UI, 'bold')
+    ctx.fillText(fittedName, width / 2, height * 0.42)
+
+    // 下方引导提示小字
+    ctx.fillStyle = '#64748b'
+    ctx.font = `600 15px ${FONT_UI}`
+    ctx.fillText('空位 · 点击入库', width / 2, height * 0.72)
+  }
+
+  return finalizeTexture(canvas, false)
 }

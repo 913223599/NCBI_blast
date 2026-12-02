@@ -106,6 +106,16 @@
             <td v-if="visibility.addedAt" class="col-date">{{ group.representative.addedAt ? new Date(group.representative.addedAt).toLocaleDateString() : '-' }}</td>
             <td class="col-actions">
               <div class="action-btns">
+                <button
+                  v-if="group.representative.freezerId && group.representative.boxId"
+                  type="button"
+                  class="action-btn-mini locate"
+                  :data-testid="`locate-sample-btn-${group.representative.id}`"
+                  title="在 3D 冰箱中定位"
+                  @click.stop="emit('locateSample', group.representative)"
+                >
+                  3D 定位
+                </button>
                 <button type="button" class="action-btn-mini edit" @click.stop="emit('viewDetail', group.representative)" title="编辑详情">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M12 20h9M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
@@ -175,6 +185,16 @@
               <td v-if="visibility.addedAt" class="col-date">{{ duplicate.addedAt ? new Date(duplicate.addedAt).toLocaleDateString() : '-' }}</td>
               <td class="col-actions">
                 <div class="action-btns">
+                  <button
+                    v-if="duplicate.freezerId && duplicate.boxId"
+                    type="button"
+                    class="action-btn-mini locate"
+                    :data-testid="`locate-sample-btn-${duplicate.id}`"
+                    title="在 3D 冰箱中定位"
+                    @click.stop="emit('locateSample', duplicate)"
+                  >
+                    3D 定位
+                  </button>
                   <button type="button" class="action-btn-mini edit" @click.stop="emit('viewDetail', duplicate)" title="编辑详情">
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                       <path d="M12 20h9M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
@@ -227,7 +247,7 @@ const props = defineProps<{
   sortOrder?: 'asc' | 'desc' | null
 }>()
 
-const emit = defineEmits(['rowClick', 'toggleSelect', 'viewDetail', 'deleteRow', 'sort', 'shiftSelect'])
+const emit = defineEmits(['rowClick', 'toggleSelect', 'viewDetail', 'deleteRow', 'sort', 'shiftSelect', 'locateSample'])
 
 // 辅助函数：安全获取 duplicates 数组（防止运行时 undefined 错误）
 function getDuplicates(group: { representative: StrainRecord; duplicates: StrainRecord[] }): StrainRecord[] {
@@ -419,7 +439,7 @@ function getLocationString(record: StrainRecord) {
 .col-country { width: 100px; }
 .col-date { width: 105px; }
 .col-location { width: 160px; }
-.col-actions { width: 90px; text-align: center; }
+.col-actions { width: 132px; text-align: center; }
 
 .species-badge {
   display: inline-block;
@@ -484,6 +504,21 @@ function getLocationString(record: StrainRecord) {
 
 .action-btn-mini.delete:hover {
   background: #fef2f2;
+}
+
+.action-btn-mini.locate {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #1d4ed8;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  padding: 2px 6px;
+  white-space: nowrap;
+}
+
+.action-btn-mini.locate:hover {
+  background: #dbeafe;
+  border-color: #2563eb;
 }
 
 .empty-placeholder {

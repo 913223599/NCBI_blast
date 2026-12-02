@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import * as THREE from 'three'
 
 const mockBridge = vi.hoisted(() => ({
   db_load_all: vi.fn((cb?: (res: Record<string, unknown>) => void) => {
@@ -30,11 +31,19 @@ import {
   damp,
   dampAngle,
   isSettled,
+  resolveHighlightSlotLabels,
   resolveSceneClickIntent,
 } from '../animationEngine'
 import * as geometryBuilders from '../geometryBuilders'
+import { CRYO_BOX_CHAMFER_SPAN } from '../geometryMergeUtils'
+import { CABINET_LAYOUT_METRICS } from '../cabinetMeshBuilder'
+import {
+  INNER_DOOR_OPEN_ANGLE,
+  OUTER_DOOR_OPEN_ANGLE,
+} from '../Freezer3DSceneController'
 import Freezer3DStage from '../Freezer3DStage.vue'
 import { useStrainStore } from '../../../../stores/strain'
+import { extractLogicalBoxName, parseTubeSlotLabels } from '../../../../stores/strain/freezerNaming'
 
 describe('3D 超低温冰箱数字孪生与交互测试套件', () => {
   beforeEach(() => {
@@ -918,6 +927,702 @@ describe('3D 超低温冰箱数字孪生与交互测试套件', () => {
       wrapper.unmount()
     } finally {
       isWebGLSpy.mockRestore()
+    }
+  })
+
+  it('16. 机柜底座分段高度零重叠零共面规范与内外门极限开角安全范围校验', () => {
+    expect(CABINET_LAYOUT_METRICS.casterBottomY).toBeGreaterThan(0)
+    expect(CABINET_LAYOUT_METRICS.casterTopY).toBe(CABINET_LAYOUT_METRICS.baseBottomY)
+    expect(CABINET_LAYOUT_METRICS.baseTopY).toBe(CABINET_LAYOUT_METRICS.sideWallBottomY)
+    expect(CABINET_LAYOUT_METRICS.sideWallTopY).toBe(CABINET_LAYOUT_METRICS.crownBottomY)
+
+    expect(CABINET_LAYOUT_METRICS.casterTopY).toBeGreaterThan(CABINET_LAYOUT_METRICS.casterBottomY)
+    expect(CABINET_LAYOUT_METRICS.baseTopY).toBeGreaterThan(CABINET_LAYOUT_METRICS.baseBottomY)
+    expect(CABINET_LAYOUT_METRICS.sideWallTopY).toBeGreaterThan(CABINET_LAYOUT_METRICS.sideWallBottomY)
+    expect(CABINET_LAYOUT_METRICS.crownTopY).toBeGreaterThan(CABINET_LAYOUT_METRICS.crownBottomY)
+
+    expect(OUTER_DOOR_OPEN_ANGLE).toBe(-2.04)
+    expect(INNER_DOOR_OPEN_ANGLE).toBe(-1.58)
+    expect(Math.abs(OUTER_DOOR_OPEN_ANGLE) - Math.abs(INNER_DOOR_OPEN_ANGLE)).toBeGreaterThanOrEqual(0.35)
+  })
+
+  it('17. headless 环境下构造全部标签与标识网格材质均显式配置 toneMapped === false', () => {
+    const createHeadless2dContextStub = (): CanvasRenderingContext2D => {
+      const target: Record<string, unknown> = {
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        createLinearGradient: () => ({ addColorStop: () => {} }),
+        createRadialGradient: () => ({ addColorStop: () => {} }),
+        measureText: (text: string) => ({ width: text.length * 10 }),
+      }
+      return new Proxy(target, {
+        get(obj, prop: string) {
+          if (prop in obj) {
+            return obj[prop]
+          }
+          return () => {}
+        },
+        set(obj, prop: string, value: unknown) {
+          obj[prop] = value
+          return true
+        },
+      }) as unknown as CanvasRenderingContext2D
+    }
+
+    const origGetContext = HTMLCanvasElement.prototype.getContext
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(function (
+        this: HTMLCanvasElement,
+        contextId: string,
+        options?: unknown,
+      ) {
+        if (contextId === '2d') {
+          return createHeadless2dContextStub()
+        }
+        return origGetContext.call(this, contextId, options)
+      } as unknown as typeof HTMLCanvasElement.prototype.getContext)
+
+    const { freezers, records } = createDemoFreezers()
+    const recordMap = new Map(records.map((r) => [r.id, r]))
+    const bag = geometryBuilders.createDisposableBag()
+
+    const collectTexturedMeshes = (root: THREE.Object3D): THREE.Mesh[] => {
+      const meshes: THREE.Mesh[] = []
+      root.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          const mat = obj.material
+          if (mat instanceof THREE.MeshBasicMaterial && mat.map) {
+            meshes.push(obj)
+          }
+        }
+      })
+      return meshes
+    }
+
+    try {
+      const assets = geometryBuilders.createSharedFreezerAssets(bag)
+      expect(assets.tubeBodyGeo).toBeInstanceOf(THREE.BufferGeometry)
+
+      const rig = geometryBuilders.buildFreezerUnit(freezers[0]!, recordMap, bag, assets)
+
+      // 1) 外门 LCD 屏
+      const doorLabelMeshes = collectTexturedMeshes(rig.doorPivot)
+      expect(doorLabelMeshes.length).toBeGreaterThanOrEqual(1)
+      for (const mesh of doorLabelMeshes) {
+        expect((mesh.material as THREE.MeshBasicMaterial).toneMapped).toBe(false)
+      }
+
+      // 2) 内门角标
+      const innerBadges = rig.shelves.flatMap((shelf) => collectTexturedMeshes(shelf.innerDoorPivot))
+      expect(innerBadges.length).toBeGreaterThanOrEqual(1)
+      for (const badge of innerBadges) {
+        expect((badge.material as THREE.MeshBasicMaterial).toneMapped).toBe(false)
+      }
+
+      // 3) 架铭牌与抽屉标
+      const firstRack = rig.shelves[0]!.racks[0]!
+      expect(firstRack.rackLabelMesh).not.toBeNull()
+      expect((firstRack.rackLabelMesh!.material as THREE.MeshBasicMaterial).toneMapped).toBe(false)
+
+      geometryBuilders.ensureRackDrawerLabelsBuilt(firstRack, bag)
+      for (const drawerRig of firstRack.drawers) {
+        expect(drawerRig.labelMesh).not.toBeNull()
+        expect((drawerRig.labelMesh!.material as THREE.MeshBasicMaterial).toneMapped).toBe(false)
+      }
+
+      // 4) 盒前标、盒顶简标与行列坐标标尺
+      const firstBox = firstRack.drawers[0]!.boxes[0]!
+      geometryBuilders.ensureBoxOverviewLabelBuilt(firstBox, bag)
+      expect(firstBox.labelMesh).not.toBeNull()
+      expect(firstBox.overviewLabelMesh).not.toBeNull()
+      expect((firstBox.labelMesh!.material as THREE.MeshBasicMaterial).toneMapped).toBe(false)
+      expect((firstBox.overviewLabelMesh!.material as THREE.MeshBasicMaterial).toneMapped).toBe(false)
+
+      geometryBuilders.ensureBoxDetailsBuilt(firstBox, recordMap, bag, assets, null)
+      const rulerMeshes = collectTexturedMeshes(firstBox.details!.group)
+      expect(rulerMeshes.length).toBeGreaterThanOrEqual(2)
+      for (const ruler of rulerMeshes) {
+        expect((ruler.material as THREE.MeshBasicMaterial).toneMapped).toBe(false)
+      }
+    } finally {
+      geometryBuilders.disposeBag(bag)
+      getContextSpy.mockRestore()
+    }
+  })
+
+  it('18. 冻存盒底盘与盒盖几何顶点数及前左 45° 防呆切角边界无刺出刺角', () => {
+    expect(CRYO_BOX_CHAMFER_SPAN).toBe(0.075)
+    const bag = geometryBuilders.createDisposableBag()
+
+    try {
+      const assets = geometryBuilders.createSharedFreezerAssets(bag)
+      const basePos = assets.unitCryoBoxBaseGeo.attributes.position!
+      const lidPos = assets.unitCryoBoxLidGeo.attributes.position!
+
+      expect(basePos.count).toBeGreaterThan(24)
+      expect(lidPos.count).toBeGreaterThan(24)
+
+      let baseCornerSpikes = 0
+      let baseChamferOutliers = 0
+      for (let i = 0; i < basePos.count; i++) {
+        const x = basePos.getX(i)
+        const y = basePos.getY(i)
+        const z = basePos.getZ(i)
+        expect(Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)).toBe(true)
+
+        // 前左直角小角区严禁有任何底部或盒壁顶点刺出
+        if (x < -0.5 + 0.04 && z > 0.5 - 0.04) {
+          baseCornerSpikes += 1
+        }
+        // 前左 45 度切角线附近保持平滑，不能向外反向突出到直角极值
+        if (x < -0.35 && z > 0.35 && z - x > 1 - CRYO_BOX_CHAMFER_SPAN + 0.035) {
+          baseChamferOutliers += 1
+        }
+      }
+      expect(baseCornerSpikes).toBe(0)
+      expect(baseChamferOutliers).toBe(0)
+
+      let lidCornerSpikes = 0
+      for (let i = 0; i < lidPos.count; i++) {
+        const x = lidPos.getX(i)
+        const y = lidPos.getY(i)
+        const z = lidPos.getZ(i)
+        expect(Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)).toBe(true)
+        // 盒盖铰链在 z=0，前缘在 z=1，对应前左直角小角区同样应让出防呆切角
+        if (x < -0.5 + 0.04 && z > 1.0 - 0.04) {
+          lidCornerSpikes += 1
+        }
+      }
+      expect(lidCornerSpikes).toBe(0)
+    } finally {
+      geometryBuilders.disposeBag(bag)
+    }
+  })
+
+  it('19. 未使用冻存盒位默认置空：静态代理仅渲染有样本盒，展开抽屉区分物理盒与空槽框', () => {
+    const { freezers, records } = createDemoFreezers()
+    const partialFreezer = structuredClone(freezers[0]!)
+    const recordMap = new Map(records.map((r) => [r.id, r]))
+
+    const targetShelf = partialFreezer.shelves[0]!
+    expect(targetShelf.cabinets.length).toBeGreaterThanOrEqual(2)
+
+    for (let sIdx = 0; sIdx < partialFreezer.shelves.length; sIdx++) {
+      const shelf = partialFreezer.shelves[sIdx]!
+      for (let cIdx = 0; cIdx < shelf.cabinets.length; cIdx++) {
+        const cab = shelf.cabinets[cIdx]!
+        for (let dIdx = 0; dIdx < cab.drawers.length; dIdx++) {
+          const drawer = cab.drawers[dIdx]!
+          for (let bIdx = 0; bIdx < drawer.boxes.length; bIdx++) {
+            const box = drawer.boxes[bIdx]!
+            const keepFirstBox = sIdx === 0 && cIdx === 0 && dIdx === 0 && bIdx === 0
+            if (keepFirstBox) {
+              // 保证首个盒至少有 1 个已占用孔位
+              if (!box.positions.some((p) => p.occupied)) {
+                box.positions[0]!.occupied = true
+                box.positions[0]!.sampleId = records[0]?.id
+              }
+            } else {
+              for (const pos of box.positions) {
+                pos.occupied = false
+                pos.sampleId = undefined
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const occupiedBox = targetShelf.cabinets[0]!.drawers[0]!.boxes[0]!
+    const emptyBox = targetShelf.cabinets[0]!.drawers[0]!.boxes[1]!
+    expect(geometryBuilders.isBoxPhysicallyPresent(occupiedBox)).toBe(true)
+    expect(geometryBuilders.isBoxPhysicallyPresent(emptyBox)).toBe(false)
+    expect(geometryBuilders.isBoxPhysicallyPresent(emptyBox, true)).toBe(true)
+
+    const bag = geometryBuilders.createDisposableBag()
+    try {
+      const assets = geometryBuilders.createSharedFreezerAssets(bag)
+      const rig = geometryBuilders.buildFreezerUnit(partialFreezer, recordMap, bag, assets, {
+        lazyInterior: false,
+      })
+
+      const partialRack = rig.shelves[0]!.racks[0]!
+      const emptyRack = rig.shelves[0]!.racks[1]!
+
+      const partialInstanced = partialRack.staticBoxesGroup.children.filter(
+        (obj): obj is THREE.InstancedMesh => obj instanceof THREE.InstancedMesh,
+      )
+      const partialStaticBodies = partialInstanced.find(
+        (m) => m.geometry === assets.unitCryoBoxBaseGeo,
+      )
+      const partialStaticLids = partialInstanced.find(
+        (m) => m.geometry === assets.unitCryoBoxLidGeo,
+      )
+      expect(partialStaticBodies).toBeDefined()
+      expect(partialStaticLids).toBeDefined()
+      expect(partialStaticBodies!.count).toBe(1)
+      expect(partialStaticLids!.count).toBe(1)
+
+      const emptyRackInstanced = emptyRack.staticBoxesGroup.children.filter(
+        (obj): obj is THREE.InstancedMesh => obj instanceof THREE.InstancedMesh,
+      )
+      expect(emptyRackInstanced.some((m) => m.geometry === assets.unitCryoBoxBaseGeo)).toBe(false)
+      expect(emptyRackInstanced.some((m) => m.geometry === assets.unitCryoBoxLidGeo)).toBe(false)
+
+      if (!partialRack.drawersBuilt) {
+        geometryBuilders.ensureRackDetailedDrawersBuilt(partialRack, assets)
+      }
+      const firstDrawerBoxes = partialRack.drawers[0]!.boxes
+      expect(firstDrawerBoxes[0]!.hasStoredSamples).toBe(true)
+      expect(firstDrawerBoxes[0]!.physicalGroup.visible).toBe(true)
+      expect(firstDrawerBoxes[0]!.emptyBayGroup.visible).toBe(false)
+
+      expect(firstDrawerBoxes[1]!.hasStoredSamples).toBe(false)
+      expect(firstDrawerBoxes[1]!.physicalGroup.visible).toBe(false)
+      expect(firstDrawerBoxes[1]!.emptyBayGroup.visible).toBe(true)
+
+      geometryBuilders.releaseFreezerInterior(rig)
+    } finally {
+      geometryBuilders.disposeBag(bag)
+    }
+  })
+
+  it('20. 三级按需加载与对称释放闭环：逐级构建与释放后 GPU 资源计数完全归零', () => {
+    const createHeadless2dContextStub = (): CanvasRenderingContext2D => {
+      const target: Record<string, unknown> = {
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        createLinearGradient: () => ({ addColorStop: () => {} }),
+        createRadialGradient: () => ({ addColorStop: () => {} }),
+        measureText: (text: string) => ({ width: text.length * 10 }),
+      }
+      return new Proxy(target, {
+        get(obj, prop: string) {
+          if (prop in obj) {
+            return obj[prop]
+          }
+          return () => {}
+        },
+        set(obj, prop: string, value: unknown) {
+          obj[prop] = value
+          return true
+        },
+      }) as unknown as CanvasRenderingContext2D
+    }
+
+    const origGetContext = HTMLCanvasElement.prototype.getContext
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(function (
+        this: HTMLCanvasElement,
+        contextId: string,
+        options?: unknown,
+      ) {
+        if (contextId === '2d') {
+          return createHeadless2dContextStub()
+        }
+        return origGetContext.call(this, contextId, options)
+      } as unknown as typeof HTMLCanvasElement.prototype.getContext)
+
+    const { freezers, records } = createDemoFreezers()
+    const recordMap = new Map(records.map((r) => [r.id, r]))
+    const bag = geometryBuilders.createDisposableBag()
+
+    try {
+      const assets = geometryBuilders.createSharedFreezerAssets(bag)
+      const rig = geometryBuilders.buildFreezerUnit(freezers[0]!, recordMap, bag, assets, {
+        lazyInterior: true,
+      })
+
+      // 初始懒加载状态：未构筑内腔与抽屉，interiorBag 资源全为 0
+      expect(rig.interiorBuilt).toBe(false)
+      expect(rig.shelves.length).toBe(0)
+      expect(rig.interiorBag.geometries.size).toBe(0)
+      expect(rig.interiorBag.materials.size).toBe(0)
+      expect(rig.interiorBag.textures.size).toBe(0)
+
+      // 1) 一级构建：冰箱内腔
+      geometryBuilders.ensureFreezerInteriorBuilt(rig, assets, false)
+      expect(rig.interiorBuilt).toBe(true)
+      expect(rig.shelves.length).toBe(freezers[0]!.shelves.length)
+      expect(rig.interiorBag.geometries.size).toBeGreaterThan(0)
+      expect(rig.interiorBag.materials.size).toBeGreaterThan(0)
+      expect(rig.interiorBag.textures.size).toBeGreaterThan(0)
+
+      const firstRack = rig.shelves[0]!.racks[0]!
+      expect(firstRack.drawersBuilt).toBe(false)
+      expect(firstRack.drawers.length).toBe(0)
+      expect(firstRack.detailBag.geometries.size).toBe(0)
+      expect(firstRack.detailBag.materials.size).toBe(0)
+      expect(firstRack.detailBag.textures.size).toBe(0)
+
+      // 2) 二级构建：冻存架精细抽屉组
+      geometryBuilders.ensureRackDetailedDrawersBuilt(firstRack, assets)
+      expect(firstRack.drawersBuilt).toBe(true)
+      expect(firstRack.drawers.length).toBe(firstRack.cabinet.drawers.length)
+
+      // 3) 三级构建：单层抽屉盒标
+      const firstDrawer = firstRack.drawers[0]!
+      geometryBuilders.ensureDrawerBoxLabelsBuilt(firstDrawer, firstRack.detailBag, null)
+      const hasAnyLabel = firstDrawer.boxes.some(
+        (b) =>
+          b.labelMesh !== null ||
+          b.overviewLabelMesh !== null ||
+          b.emptyBayLabelMesh !== null ||
+          b.overviewLabelDisposables.length > 0,
+      )
+      expect(hasAnyLabel).toBe(true)
+
+      // 4) 三级对称释放：抽屉动态盒标清空
+      geometryBuilders.releaseDrawerBoxLabels(firstDrawer)
+      for (const boxRig of firstDrawer.boxes) {
+        expect(boxRig.labelMesh).toBeNull()
+        expect(boxRig.overviewLabelMesh).toBeNull()
+        expect(boxRig.emptyBayLabelMesh).toBeNull()
+        expect(boxRig.overviewLabelDisposables.length).toBe(0)
+      }
+
+      // 5) 二级对称释放：冻存架精细抽屉与 detailBag 资源完全归零
+      geometryBuilders.releaseRackDetailedDrawers(firstRack)
+      expect(firstRack.drawersBuilt).toBe(false)
+      expect(firstRack.drawers.length).toBe(0)
+      expect(firstRack.labelsBuilt).toBe(false)
+      expect(firstRack.detailBag.geometries.size).toBe(0)
+      expect(firstRack.detailBag.materials.size).toBe(0)
+      expect(firstRack.detailBag.textures.size).toBe(0)
+
+      // 6) 一级对称释放：冰箱内腔与 interiorBag 资源完全归零
+      geometryBuilders.releaseFreezerInterior(rig)
+      expect(rig.interiorBuilt).toBe(false)
+      expect(rig.shelves.length).toBe(0)
+      expect(rig.rackMap.size).toBe(0)
+      expect(rig.drawerMap.size).toBe(0)
+      expect(rig.boxMap.size).toBe(0)
+      expect(rig.interiorBag.geometries.size).toBe(0)
+      expect(rig.interiorBag.materials.size).toBe(0)
+      expect(rig.interiorBag.textures.size).toBe(0)
+    } finally {
+      geometryBuilders.disposeBag(bag)
+      getContextSpy.mockRestore()
+    }
+  })
+
+  it('21. 冻存架未展开识别整架实心区块不穿透邻架，抽屉自身与开盒管身/隔栅不误判为空白处', () => {
+    const { freezers, records } = createDemoFreezers()
+    // 构造第 1 层全空冻存架，确认无静态实体盒时依然能通过区块精准命中而不穿透到右侧邻架或背板
+    const emptyTestFreezer = structuredClone(freezers[0]!)
+    for (const shelf of emptyTestFreezer.shelves) {
+      for (const cab of shelf.cabinets) {
+        for (const drawer of cab.drawers) {
+          for (const box of drawer.boxes) {
+            for (const pos of box.positions) {
+              pos.occupied = false
+              delete pos.sampleId
+            }
+          }
+        }
+      }
+    }
+
+    const bag = geometryBuilders.createDisposableBag()
+    const recordMap = new Map(records.map((r) => [r.id, r]))
+
+    try {
+      const assets = geometryBuilders.createSharedFreezerAssets(bag)
+      const rig = geometryBuilders.buildFreezerUnit(emptyTestFreezer, recordMap, bag, assets, {
+        lazyInterior: false,
+      })
+      rig.doorPivot.rotation.y = OUTER_DOOR_OPEN_ANGLE
+      rig.interiorGroup.visible = true
+      rig.rootGroup.updateMatrixWorld(true)
+
+      const shelf0 = rig.shelves[0]!
+      const rack0 = shelf0.racks[0]!
+      const rack1 = shelf0.racks[1]!
+      expect(rack0.hitProxyMesh).toBeDefined()
+
+      // 从向右偏移 20° 的斜前视角直接瞄准 rack0 正中间（无盒镂空区），验证第一时间击中 rack0 区块而不穿透到 rack1 或后壁
+      const rack0CenterWorld = new THREE.Vector3()
+      rack0.hitProxyMesh.getWorldPosition(rack0CenterWorld)
+      const camera = new THREE.PerspectiveCamera(42, 1.6, 0.08, 60)
+      camera.position.set(rack0CenterWorld.x + 0.55, rack0CenterWorld.y + 0.12, rack0CenterWorld.z + 2.2)
+      camera.lookAt(rack0CenterWorld)
+      camera.updateMatrixWorld(true)
+
+      const raycaster = new THREE.Raycaster()
+      raycaster.setFromCamera(new THREE.Vector2(0, 0), camera)
+      const pickList = [
+        ...rig.shellPickObjects,
+        ...shelf0.racks.map((r) => r.hitProxyMesh),
+      ]
+      const hits = raycaster.intersectObjects(pickList, false)
+      expect(hits.length).toBeGreaterThan(0)
+      expect(hits[0]!.object).toBe(rack0.hitProxyMesh)
+      expect(hits[0]!.object).not.toBe(rack1.hitProxyMesh)
+      expect(hits[0]!.object.userData).toMatchObject({
+        kind: 'rack',
+        cabinetId: rack0.cabinet.id,
+      })
+
+      // 抽屉区块代理存在且可命中
+      const drawer0 = rack0.drawers[0]!
+      expect(drawer0.hitProxyMesh).toBeDefined()
+      expect(drawer0.hitProxyMesh.userData).toMatchObject({
+        kind: 'drawer',
+        drawerId: drawer0.drawer.id,
+      })
+
+      // drawer_pulled 态点到当前已抽出抽屉自身托盘/边框时返回 none，不会误回退或重触发
+      const drawerPulledState = computeFreezer3DTransition(
+        computeFreezer3DTransition(
+          computeFreezer3DTransition(
+            createInitialFreezer3DState(emptyTestFreezer.id),
+            { type: 'open_door', freezerId: emptyTestFreezer.id },
+            [emptyTestFreezer],
+          ),
+          { type: 'pull_rack', shelfId: shelf0.shelf.id, cabinetId: rack0.cabinet.id },
+          [emptyTestFreezer],
+        ),
+        { type: 'pull_drawer', drawerId: drawer0.drawer.id },
+        [emptyTestFreezer],
+      )
+      expect(
+        resolveSceneClickIntent(
+          drawerPulledState,
+          {
+            userData: {
+              kind: 'drawer',
+              freezerId: emptyTestFreezer.id,
+              shelfId: shelf0.shelf.id,
+              cabinetId: rack0.cabinet.id,
+              drawerId: drawer0.drawer.id,
+            },
+            slotMeta: null,
+          },
+          [emptyTestFreezer],
+        ),
+      ).toEqual({ type: 'none' })
+
+      // 验证开盒后管身、液柱、空孔底窝、隔栅与高亮环均绑定有效交互元数据，不会返空误判点击空白处
+      const normalRig = geometryBuilders.buildFreezerUnit(freezers[0]!, recordMap, bag, assets, {
+        lazyInterior: false,
+      })
+      const sampleBox = normalRig.shelves[0]!.racks[0]!.drawers[0]!.boxes[0]!
+      geometryBuilders.ensureBoxDetailsBuilt(sampleBox, recordMap, bag, assets, null)
+      const details = sampleBox.details!
+      expect(details.tubeBodyMesh?.userData).toMatchObject({ kind: 'tube_grid', boxId: sampleBox.box.id })
+      expect(details.tubeLiquidMesh?.userData).toMatchObject({ kind: 'tube_grid', boxId: sampleBox.box.id })
+      expect(details.emptySlotBottomMesh?.userData).toMatchObject({ kind: 'tube_grid', boxId: sampleBox.box.id })
+      expect(details.gridLinesMesh?.userData).toMatchObject({ kind: 'box', boxId: sampleBox.box.id })
+      expect(details.highlightRing.userData).toMatchObject({ kind: 'box', boxId: sampleBox.box.id })
+
+      geometryBuilders.releaseFreezerInterior(rig)
+      geometryBuilders.releaseFreezerInterior(normalRig)
+    } finally {
+      geometryBuilders.disposeBag(bag)
+    }
+  })
+
+  it('22. parseTubeSlotLabels 展开区间、refreshFreezerOccupancy 按逻辑盒名标记 3 孔与 resolveHighlightSlotLabels 同步高亮', () => {
+    expect(parseTubeSlotLabels('HJBV-AA-01~03')).toEqual(['01', '02', '03'])
+    expect(parseTubeSlotLabels('04, 05, 06')).toEqual(['04', '05', '06'])
+    expect(extractLogicalBoxName('HJBV-AA-01~03')).toBe('HJBV-AA')
+
+    expect(resolveHighlightSlotLabels('HJBV-AA-01~03', ['03', '04'])).toEqual(['01', '02', '03', '04'])
+    expect(resolveHighlightSlotLabels(null, ['10~12'])).toEqual(['10', '11', '12'])
+
+    const { freezers } = createDemoFreezers()
+    const targetFreezer = structuredClone(freezers[0]!)
+    for (const shelf of targetFreezer.shelves) {
+      for (const cab of shelf.cabinets) {
+        for (const drawer of cab.drawers) {
+          for (const box of drawer.boxes) {
+            for (const pos of box.positions) {
+              pos.occupied = false
+              delete pos.sampleId
+            }
+          }
+        }
+      }
+    }
+    const targetBox = targetFreezer.shelves[0]!.cabinets[0]!.drawers[0]!.boxes[0]!
+    targetBox.name = 'HJBV-AA'
+
+    const strain = useStrainStore()
+    strain.freezers = [targetFreezer]
+    strain.records = [
+      {
+        id: 'rec_3tube_1',
+        name: '副溶血弧菌',
+        accession: '',
+        species: 'Vibrio parahaemolyticus',
+        strain: 'V-01',
+        sampleType: 'Bacteria',
+        sequenceType: 'DNA',
+        source: '海水',
+        host: '',
+        country: '浙江舟山',
+        collectionDate: '2026-12-02',
+        metadata: { boxCode: 'HJBV-AA' },
+        freezerId: targetFreezer.id,
+        boxId: 'HJBV-AA',
+        position: 'HJBV-AA-01~03',
+        sampleCode: 'HJBV0001',
+        addedAt: '2026-12-02T00:00:00Z',
+      },
+    ]
+
+    strain.refreshFreezerOccupancy(false)
+
+    const updatedBox = strain.freezers[0]!.shelves[0]!.cabinets[0]!.drawers[0]!.boxes[0]!
+    expect(updatedBox.positions[0]?.occupied).toBe(true)
+    expect(updatedBox.positions[0]?.sampleId).toBe('rec_3tube_1')
+    expect(updatedBox.positions[1]?.occupied).toBe(true)
+    expect(updatedBox.positions[1]?.sampleId).toBe('rec_3tube_1')
+    expect(updatedBox.positions[2]?.occupied).toBe(true)
+    expect(updatedBox.positions[2]?.sampleId).toBe('rec_3tube_1')
+    expect(updatedBox.positions[3]?.occupied).toBe(false)
+  })
+
+  it('23. Freezer3DStage startBatchTour 渲染多盒/多株切换芯片且所有按钮均设置 type="button"', async () => {
+    const triggerBatchDropInSpy = vi.fn()
+    vi.resetModules()
+    vi.doMock('../Freezer3DSceneController', () => {
+      class MockFreezer3DSceneController {
+        static isWebGLSupported(): boolean {
+          return true
+        }
+        setReducedMotion(): void {}
+        setPaused(): void {}
+        setRightPanelCollapsed(): void {}
+        setFreezers(): void {}
+        setState(): void {}
+        triggerBatchDropIn(): void {
+          triggerBatchDropInSpy()
+        }
+        resetCamera(): void {}
+        resize(): void {}
+        dispose(): void {}
+      }
+      return {
+        Freezer3DSceneController: MockFreezer3DSceneController,
+        OUTER_DOOR_OPEN_ANGLE: -2.04,
+        INNER_DOOR_OPEN_ANGLE: -1.58,
+      }
+    })
+
+    try {
+      const [{ default: MockedFreezer3DStage }, { useStrainStore: useMockedStrainStore }] = await Promise.all([
+        import('../Freezer3DStage.vue'),
+        import('../../../../stores/strain'),
+      ])
+      const { freezers } = createDemoFreezers()
+      const strain = useMockedStrainStore()
+      const f1 = freezers[0]!
+      const s1 = f1.shelves[0]!
+      const c1 = s1.cabinets[0]!
+      const d1 = c1.drawers[0]!
+      const bx1 = d1.boxes[0]!
+      const bx2 = d1.boxes[1]!
+      strain.freezers = freezers
+      strain.records = []
+      strain.setActiveFreezer(f1.id)
+
+      const wrapper = mount(MockedFreezer3DStage)
+      await flushPromises()
+
+      const vm = wrapper.vm as unknown as {
+        startBatchTour: (stops: unknown[], title?: string) => void
+      }
+      vm.startBatchTour(
+        [
+          {
+            freezer_id: f1.id,
+            freezer_name: f1.name,
+            shelf_id: s1.id,
+            cabinet_id: c1.id,
+            cabinet_name: c1.name,
+            drawer_id: d1.id,
+            drawer_name: d1.name,
+            box_id: bx1.id,
+            box_name: bx1.name,
+            slots: ['01', '02', '03', '04', '05', '06'],
+            items: [
+              {
+                record_id: 'r1',
+                sample_code: 'HJBV0001',
+                species: 'Vibrio parahaemolyticus',
+                position: 'HJBV-AA-01~03',
+                tube_slots: ['01', '02', '03'],
+              },
+              {
+                record_id: 'r2',
+                sample_code: 'HJBV0002',
+                species: 'Vibrio alginolyticus',
+                position: 'HJBV-AA-04~06',
+                tube_slots: ['04', '05', '06'],
+              },
+            ],
+          },
+          {
+            freezer_id: f1.id,
+            freezer_name: f1.name,
+            shelf_id: s1.id,
+            cabinet_id: c1.id,
+            cabinet_name: c1.name,
+            drawer_id: d1.id,
+            drawer_name: d1.name,
+            box_id: bx2.id,
+            box_name: bx2.name,
+            slots: ['01', '02', '03'],
+            items: [
+              {
+                record_id: 'r3',
+                sample_code: 'HJBV0003',
+                species: 'Vibrio vulnificus',
+                position: 'HJBV-AB-01~03',
+                tube_slots: ['01', '02', '03'],
+              },
+            ],
+          },
+        ],
+        '刚入库菌株 3D 巡览'
+      )
+      await flushPromises()
+
+      expect(wrapper.find('[data-testid="freezer3d-tour-hud"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="freezer3d-tour-summary"]').text()).toContain('第 1 / 2 盒')
+      expect(wrapper.text()).toContain('刚入库菌株 3D 巡览')
+      expect(wrapper.text()).toContain('HJBV0001')
+      expect(wrapper.text()).toContain('HJBV0002')
+      expect(triggerBatchDropInSpy).toHaveBeenCalled()
+
+      for (const btn of wrapper.findAll('button')) {
+        expect(btn.attributes('type')).toBe('button')
+      }
+
+      await wrapper.find('[data-testid="freezer3d-tour-next-btn"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="freezer3d-tour-summary"]').text()).toContain('第 2 / 2 盒')
+      expect(wrapper.text()).toContain('HJBV0003')
+
+      await wrapper.find('[data-testid="freezer3d-tour-stop-btn"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="freezer3d-tour-hud"]').exists()).toBe(false)
+
+      wrapper.unmount()
+    } finally {
+      vi.doUnmock('../Freezer3DSceneController')
+      vi.resetModules()
     }
   })
 })

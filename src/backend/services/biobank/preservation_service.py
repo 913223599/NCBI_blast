@@ -27,6 +27,15 @@ from .connectors.tencent_docs_browser import (
     _sanitize_profile_name,
     parse_xlsx_workbook_sheets,
 )
+from .freezer_binding import (
+    apply_physical_bindings_in_tx,
+    commit_claim_legacy_records,
+    extract_logical_box_code,
+    load_freezers_rows,
+    parse_tube_slot_labels,
+    preview_claim_legacy_records,
+    resolve_physical_bindings_for_plan,
+)
 from .preservation_allocator import (
     LabelPrinterAdapter,
     NoopLabelPrinterAdapter,
@@ -96,6 +105,65 @@ def _extract_sequence_from_item(item: Dict[str, Any]) -> Tuple[str, bool]:
         if line.strip() and not line.strip().startswith(">")
     ]
     return "".join(lines), True
+
+
+def _derive_manual_bindings_from_items(
+    raw_items: Sequence[Dict[str, Any]],
+    explicit_bindings: Optional[Dict[str, Dict[str, Any]]],
+) -> Optional[Dict[str, Dict[str, Any]]]:
+    """若未显式传入 physical_bindings，则从预检透传的 item.physical_binding 恢复手动选择。"""
+    if explicit_bindings is not None:
+        return explicit_bindings
+    derived: Dict[str, Dict[str, Any]] = {}
+    for item in raw_items:
+        pb = item.get("physical_binding")
+        if not isinstance(pb, dict):
+            continue
+        logical_box = extract_logical_box_code(
+            item.get("position"), item.get("box_id"), item.get("metadata")
+        )
+        if not logical_box or logical_box in derived:
+            continue
+        mode = str(pb.get("match_mode") or "").strip().lower()
+        if mode == "logical_only":
+            derived[logical_box] = {"mode": "logical_only"}
+        elif mode == "manual_box":
+            derived[logical_box] = {
+                "mode": "box",
+                "freezer_id": pb.get("freezer_id"),
+                "shelf_id": pb.get("shelf_id"),
+                "cabinet_id": pb.get("cabinet_id"),
+                "drawer_id": pb.get("drawer_id"),
+                "physical_box_id": pb.get("physical_box_id"),
+                "rename_cabinet_to_genus": bool(pb.get("will_rename_cabinet")),
+            }
+        elif mode == "manual_rack":
+            derived[logical_box] = {
+                "mode": "rack",
+                "freezer_id": pb.get("freezer_id"),
+                "shelf_id": pb.get("shelf_id"),
+                "cabinet_id": pb.get("cabinet_id"),
+                "rename_cabinet_to_genus": bool(pb.get("will_rename_cabinet")),
+            }
+    return derived or None
+
+
+def _prepare_items_for_binding(raw_items: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """补齐待提交条目的逻辑 box_id 与 position，便于精确物理匹配。"""
+    prepared: List[Dict[str, Any]] = []
+    for item in raw_items:
+        genus_code = str(item.get("genus_code") or "").strip().upper()
+        serial_num = int(item["serial_number"])
+        slot_fallback = serial_to_box_location(genus_code, serial_num)
+        prepared.append(
+            {
+                **item,
+                "genus_code": genus_code,
+                "box_id": str(item.get("box_id") or slot_fallback["box_id"]),
+                "position": str(item.get("position") or slot_fallback["position"]),
+            }
+        )
+    return prepared
 
 
 class PreservationService:
@@ -417,8 +485,9 @@ class PreservationService:
         *,
         connector_id: Optional[str] = None,
         refresh_remote: bool = True,
+        physical_bindings: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """预检算号：可选先拉取最新远端表，再按空缺优先+顺延计算编号与冻存盒位置。"""
+        """预检算号：可选先拉取最新远端表，再按空缺优先+顺延计算编号与冻存盒位置，并匹配物理冰箱。"""
         connector = self._resolve_strain_connector(connector_id)
         remote_refreshed = False
         remote_warning: Optional[str] = None
@@ -429,6 +498,7 @@ class PreservationService:
         conn = self._connect()
         try:
             used_map = self._existing_serials_by_genus(conn)
+            freezers = load_freezers_rows(conn)
         finally:
             conn.close()
 
@@ -440,6 +510,14 @@ class PreservationService:
             row_locator_by_sheet=row_locator,
             genus_resolver=self._get_genus_resolver(),
         )
+        binding_plan = resolve_physical_bindings_for_plan(
+            freezers,
+            planned_items,
+            manual_bindings=physical_bindings,
+        )
+        for item, item_binding in zip(planned_items, binding_plan["item_bindings"]):
+            item["physical_binding"] = item_binding
+
         return {
             "connector_id": connector["id"] if connector else None,
             "connector_name": connector["name"] if connector else None,
@@ -447,6 +525,8 @@ class PreservationService:
             "remote_warning": remote_warning,
             "rules": rules,
             "items": planned_items,
+            "freezer_options": binding_plan["freezer_options"],
+            "box_bindings": binding_plan["box_bindings"],
         }
 
     def _build_remote_writer(self, connector: Optional[Dict[str, Any]]) -> Optional[RemoteSheetWriter]:
@@ -480,7 +560,7 @@ class PreservationService:
         return writer.write_strain_items(connector.get("config") or {}, secrets, items, verify_after_write=True)
 
     def commit_preservation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """原子保存本地记录、16S 序列、保藏批次单与预留打印载荷，并可选同步写回远端。"""
+        """原子保存本地记录、16S 序列、物理冰箱绑定、保藏批次单与预留打印载荷，并可选同步写回远端。"""
         raw_items: List[Dict[str, Any]] = list(payload.get("items") or [])
         if not raw_items:
             raise ValueError("待保藏菌株列表不能为空")
@@ -489,6 +569,11 @@ class PreservationService:
         connector = self._resolve_strain_connector(connector_id)
         source_module = str(payload.get("source_module") or "manual").strip()
         sync_to_remote = bool(payload.get("sync_to_remote", True))
+        explicit_bindings = payload.get("physical_bindings")
+        manual_bindings = _derive_manual_bindings_from_items(
+            raw_items,
+            explicit_bindings if isinstance(explicit_bindings, dict) else None,
+        )
 
         batch_id = f"pres_{uuid.uuid4().hex[:12]}"
         now_utc = _utc_now_iso()
@@ -496,14 +581,16 @@ class PreservationService:
 
         conn = self._connect()
         committed_items: List[Dict[str, Any]] = []
-        tsv_by_sheet = build_tsv_by_sheet(raw_items)
+        prepared_items = _prepare_items_for_binding(raw_items)
+        tsv_by_sheet = build_tsv_by_sheet(prepared_items)
+        tour_stops: List[Dict[str, Any]] = []
         try:
             existing_codes = {
                 str(r["sample_code"]).strip().upper()
                 for r in conn.execute("SELECT sample_code FROM records WHERE sample_code IS NOT NULL").fetchall()
             }
             seen_batch_codes: set[str] = set()
-            for item in raw_items:
+            for item in prepared_items:
                 code = str(item.get("sample_code") or "").strip().upper()
                 if not code:
                     raise ValueError("存在未分配编号的条目，请先执行算号预检")
@@ -513,7 +600,22 @@ class PreservationService:
                     raise ValueError(f"同批次内存在重复编号 {code}")
                 seen_batch_codes.add(code)
 
-            for item in raw_items:
+            freezers = load_freezers_rows(conn)
+            binding_plan = resolve_physical_bindings_for_plan(
+                freezers,
+                prepared_items,
+                manual_bindings=manual_bindings,
+            )
+            conflict_boxes = [b for b in binding_plan["box_bindings"] if b.get("physical_conflict")]
+            if conflict_boxes:
+                first_bad = conflict_boxes[0]
+                raise ValueError(
+                    f"物理冰箱绑定冲突 ({first_bad.get('logical_box_code') or ''}): "
+                    f"{first_bad.get('conflict_reason') or '孔位已被占用'}"
+                )
+
+            entries_with_bindings: List[Dict[str, Any]] = []
+            for item, item_binding in zip(prepared_items, binding_plan["item_bindings"]):
                 item_id = f"pitem_{uuid.uuid4().hex[:12]}"
                 record_id = f"rec_{uuid.uuid4().hex[:12]}"
                 code = str(item["sample_code"]).strip().upper()
@@ -524,8 +626,8 @@ class PreservationService:
                 species_latin = str(item.get("species_latin") or "").strip()
                 species_val = species_cn or species_latin or str(item.get("species") or code)
                 source_flag = str(item.get("source_flag") or "-").strip() or "-"
-                box_id = str(item.get("box_id") or serial_to_box_location(genus_code, serial_num)["box_id"])
-                position = str(item.get("position") or serial_to_box_location(genus_code, serial_num)["position"])
+                logical_box_id = str(item["box_id"])
+                position = str(item["position"])
                 storage_date = str(item.get("storage_date") or datetime.now().strftime("%Y-%m-%d"))
                 original_code = str(item.get("original_code") or "").strip()
                 strain_val = original_code or str(item.get("strain") or "").strip()
@@ -536,12 +638,24 @@ class PreservationService:
                 explicit_seq_type = str(item.get("sequence_type") or "").strip()
                 record_seq_type = explicit_seq_type or ("DNA" if has_seq_binding else None)
 
+                logical_box_code = extract_logical_box_code(position, logical_box_id, item.get("metadata"))
+                tube_slots = parse_tube_slot_labels(position, item.get("metadata"))
+                is_physically_bound = bool(
+                    item_binding.get("freezer_id") and item_binding.get("physical_box_id")
+                )
+                db_freezer_id = item_binding["freezer_id"] if is_physically_bound else None
+                db_shelf_id = item_binding["shelf_id"] if is_physically_bound else None
+                db_cabinet_id = item_binding["cabinet_id"] if is_physically_bound else None
+                db_drawer_id = item_binding["drawer_id"] if is_physically_bound else None
+                db_box_id = item_binding["physical_box_id"] if is_physically_bound else logical_box_id
+
                 meta_dict = _normalize_row_metadata_for_db(
                     {
                         **item,
                         "sample_code": code,
                         "genus_code": genus_code,
                         "sheet_name": sheet_name,
+                        "box_code": logical_box_code or logical_box_id,
                         "position": position,
                         "storage_date": storage_date,
                         "source_flag": source_flag,
@@ -549,6 +663,10 @@ class PreservationService:
                         "sequence": sequence_text,
                     }
                 )
+                if is_physically_bound:
+                    meta_dict["physicalBoxId"] = db_box_id
+                    meta_dict["tubeSlots"] = tube_slots
+
                 merged_meta = merge_strain_metadata(
                     None,
                     meta_dict,
@@ -562,11 +680,12 @@ class PreservationService:
                     """
                     INSERT INTO records (
                         id, name, accession, species, strain, sample_type, sequence_type,
-                        source, host, collection_date, freezer_id, box_id, position,
+                        source, host, collection_date,
+                        freezer_id, shelf_id, cabinet_id, drawer_id, box_id, position,
                         sample_code, code_source, code_category, code_genus, code_serial,
                         sequence, country, metadata, added_at
                     )
-                    VALUES (?, ?, ?, ?, ?, 'Bacteria', ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'B', ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, 'Bacteria', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'B', ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record_id,
@@ -578,7 +697,11 @@ class PreservationService:
                         source_val or None,
                         host_val or None,
                         storage_date,
-                        box_id,
+                        db_freezer_id,
+                        db_shelf_id,
+                        db_cabinet_id,
+                        db_drawer_id,
+                        db_box_id,
                         position,
                         code,
                         source_flag,
@@ -604,8 +727,9 @@ class PreservationService:
                     "serial_number": serial_num,
                     "species_cn": species_cn,
                     "species_latin": species_latin,
-                    "box_id": box_id,
+                    "box_id": logical_box_id,
                     "position": position,
+                    "physical_binding": item_binding,
                     "target_excel_row": int(target_excel_row) if target_excel_row else None,
                     "is_gap_fill": bool(item.get("is_gap_fill")),
                     "storage_date": storage_date,
@@ -639,7 +763,7 @@ class PreservationService:
                         serial_num,
                         species_cn,
                         species_latin,
-                        box_id,
+                        logical_box_id,
                         position,
                         committed_entry["target_excel_row"],
                         1 if committed_entry["is_gap_fill"] else 0,
@@ -656,6 +780,16 @@ class PreservationService:
                     ),
                 )
                 committed_items.append(committed_entry)
+                entries_with_bindings.append(
+                    {
+                        "record_id": record_id,
+                        "sample_code": code,
+                        "species": species_val,
+                        "position": position,
+                        "tube_slots": tube_slots,
+                        "binding": item_binding,
+                    }
+                )
 
             initial_status = "pending_remote" if sync_to_remote else "local_only"
             conn.execute(
@@ -678,7 +812,11 @@ class PreservationService:
                     now_utc,
                 ),
             )
+            tour_stops = apply_physical_bindings_in_tx(conn, freezers, entries_with_bindings)
             conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -714,6 +852,7 @@ class PreservationService:
             "label_print_payload": print_payload,
             "tsv_by_sheet": tsv_by_sheet,
             "remote_result": remote_result.model_dump() if remote_result else None,
+            "physical_tour_stops": tour_stops,
         }
 
     def _apply_remote_write_outcome(
@@ -918,3 +1057,49 @@ class PreservationService:
     def get_batch_print_payload(self, batch_id: str) -> Dict[str, Any]:
         data = self.get_batch(batch_id)
         return build_label_print_payload(data["batch"], data["items"])
+
+    def preview_claim_legacy_to_freezer(
+        self,
+        freezer_id: str,
+        shelf_id: str,
+        cabinet_id: str,
+        *,
+        genus_code: Optional[str] = None,
+        rename_cabinet: bool = True,
+    ) -> Dict[str, Any]:
+        """只读预览属码架存量无物理坐标菌株的认领方案。"""
+        conn = self._connect()
+        try:
+            return preview_claim_legacy_records(
+                conn,
+                freezer_id,
+                shelf_id,
+                cabinet_id,
+                genus_code=genus_code,
+                rename_cabinet=rename_cabinet,
+            )
+        finally:
+            conn.close()
+
+    def commit_claim_legacy_to_freezer(
+        self,
+        freezer_id: str,
+        shelf_id: str,
+        cabinet_id: str,
+        *,
+        genus_code: Optional[str] = None,
+        rename_cabinet: bool = True,
+    ) -> Dict[str, Any]:
+        """原子将无物理坐标存量菌株认领并绑定至目标冰箱属码架。"""
+        conn = self._connect()
+        try:
+            return commit_claim_legacy_records(
+                conn,
+                freezer_id,
+                shelf_id,
+                cabinet_id,
+                genus_code=genus_code,
+                rename_cabinet=rename_cabinet,
+            )
+        finally:
+            conn.close()

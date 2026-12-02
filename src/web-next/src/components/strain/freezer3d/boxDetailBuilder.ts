@@ -5,7 +5,9 @@
  *   行列坐标标尺、十字隔栅与空孔凹环。
  */
 import * as THREE from 'three'
+import { normalizeSlotLabel } from '../../../stores/strain/freezerNaming'
 import type { FreezerBox, StrainRecord } from '../../../stores/strain/types'
+import { resolveHighlightSlotLabels } from './animationEngine'
 import {
   createBoxCoordRulerTexture,
   createBoxLabelTexture,
@@ -35,6 +37,26 @@ export function makeSlotLabel(rowIdx: number, colNum: number): string {
   return `${rowChar}${colNum}`
 }
 
+/** 释放冻存盒概览正标、顶面简标与空位贴纸的全部 GPU 资源 */
+export function releaseBoxOverviewLabels(boxRig: BoxRig): void {
+  if (boxRig.labelMesh) {
+    boxRig.labelMesh.parent?.remove(boxRig.labelMesh)
+    boxRig.labelMesh = null
+  }
+  if (boxRig.overviewLabelMesh) {
+    boxRig.overviewLabelMesh.parent?.remove(boxRig.overviewLabelMesh)
+    boxRig.overviewLabelMesh = null
+  }
+  if (boxRig.emptyBayLabelMesh) {
+    boxRig.emptyBayLabelMesh.parent?.remove(boxRig.emptyBayLabelMesh)
+    boxRig.emptyBayLabelMesh = null
+  }
+  for (const res of boxRig.overviewLabelDisposables) {
+    res.dispose()
+  }
+  boxRig.overviewLabelDisposables.length = 0
+}
+
 /** 抽屉拉出选盒时按需为该层内冻存盒生成正面侧标与盒盖俯视简标 */
 export function ensureBoxOverviewLabelBuilt(boxRig: BoxRig, bag: DisposableBag): void {
   const boxUd: FreezerMeshUserData = {
@@ -55,15 +77,31 @@ export function ensureBoxOverviewLabelBuilt(boxRig: BoxRig, bag: DisposableBag):
     )
     if (labelTex) {
       bag.textures.add(labelTex)
-      const mat = new THREE.MeshBasicMaterial({ map: labelTex })
+      const mat = new THREE.MeshBasicMaterial({
+        map: labelTex,
+        toneMapped: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      })
       bag.materials.add(mat)
-      const geo = new THREE.PlaneGeometry(boxRig.boxWidth * 0.88, boxRig.boxHeight * 0.56)
+      const baseH = boxRig.boxHeight * 0.74
+      const texImg = labelTex.image as { width?: number; height?: number } | undefined
+      const texAspect =
+        texImg?.width && texImg?.height && texImg.height > 0 ? texImg.width / texImg.height : 256 / 96
+      const maxLabelW = boxRig.boxWidth * 0.76
+      const maxLabelH = baseH * 0.66
+      const labelW = Math.min(maxLabelW, maxLabelH * texAspect)
+      const labelH = labelW / texAspect
+      const geo = new THREE.PlaneGeometry(labelW, labelH)
       bag.geometries.add(geo)
       const labelMesh = new THREE.Mesh(geo, mat)
-      labelMesh.position.set(0, boxRig.boxHeight * 0.36, boxRig.boxDepth / 2 + 0.0012)
+      // 避开前左角 45 度防呆倒角与底/顶围边，贴合盒前壁平整区
+      labelMesh.position.set(boxRig.boxWidth * 0.05, baseH * 0.5, boxRig.boxDepth / 2 + 0.0022)
       setUserData(labelMesh, boxUd)
-      boxRig.boxGroup.add(labelMesh)
+      boxRig.physicalGroup.add(labelMesh)
       boxRig.labelMesh = labelMesh
+      boxRig.overviewLabelDisposables.push(labelTex, geo, mat)
     }
   }
 
@@ -79,18 +117,30 @@ export function ensureBoxOverviewLabelBuilt(boxRig: BoxRig, bag: DisposableBag):
       const topMat = new THREE.MeshBasicMaterial({
         map: topTex,
         transparent: true,
-        opacity: 0.94,
+        opacity: 0.96,
+        toneMapped: false,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
       })
       bag.materials.add(topMat)
-      const topGeo = new THREE.PlaneGeometry(boxRig.boxWidth * 0.86, boxRig.boxDepth * 0.62)
+      // 严格匹配 1.6:1（512x320）比例并居中落于四周防堆叠围框内部平整区
+      const maxTopW = boxRig.boxWidth * 0.84
+      const maxTopD = boxRig.boxDepth * 0.84
+      const topW = Math.min(maxTopW, maxTopD * 1.6)
+      const topD = topW / 1.6
+      const topGeo = new THREE.PlaneGeometry(topW, topD)
       bag.geometries.add(topGeo)
       const topMesh = new THREE.Mesh(topGeo, topMat)
       topMesh.rotation.x = -Math.PI / 2
-      // 合并盒盖的局部坐标原点在后轴 (0, baseH, -boxDepth/2)，盒盖顶面向 +Z 延伸
-      topMesh.position.set(0, boxRig.boxHeight * 0.25 + 0.002, boxRig.boxDepth * 0.5)
+      // 合并盒盖局部原点在后轴 (0, baseH, -boxDepth/2)，主盖顶面在 lidH * 0.90，沿 Y+ 抬高 >= 0.0015 避免 Z-fighting
+      const lidTopLocalY = boxRig.boxHeight * 0.26 * 0.9
+      topMesh.position.set(0, lidTopLocalY + 0.0022, boxRig.boxDepth * 0.5)
       setUserData(topMesh, boxUd)
       boxRig.lidPivot.add(topMesh)
       boxRig.overviewLabelMesh = topMesh
+      boxRig.overviewLabelDisposables.push(topTex, topGeo, topMat)
     }
   }
 }
@@ -102,11 +152,12 @@ export function ensureBoxDetailsBuilt(
   bag: DisposableBag,
   assets: SharedFreezerAssets,
   highlightPosition: string | null,
+  highlightPositions?: string[],
 ): number {
   ensureBoxOverviewLabelBuilt(boxRig, bag)
 
   if (boxRig.details) {
-    updateBoxHighlightRing(boxRig, highlightPosition)
+    updateBoxHighlightRing(boxRig, highlightPosition, highlightPositions)
     return boxRig.details.renderedSlots
   }
 
@@ -160,35 +211,41 @@ export function ensureBoxDetailsBuilt(
   let tubeCapMesh: THREE.InstancedMesh | null = null
   let tubeBodyMesh: THREE.InstancedMesh | null = null
   let tubeLiquidMesh: THREE.InstancedMesh | null = null
+  const tubeBaseMatrices: THREE.Matrix4[] = []
   if (occupiedSlots.length > 0) {
     tubeBodyMesh = new THREE.InstancedMesh(assets.tubeBodyGeo, assets.tubeBodyMat, occupiedSlots.length)
     tubeLiquidMesh = new THREE.InstancedMesh(assets.tubeLiquidGeo, assets.tubeLiquidMat, occupiedSlots.length)
     tubeCapMesh = new THREE.InstancedMesh(assets.tubeCapGeo, assets.tubeCapInstanceMat, occupiedSlots.length)
 
     const tubeRadius = cellPitch * 0.84
-    const tubeH = baseH * 0.68
-    const liquidH = baseH * 0.4
-    const capH = baseH * 0.25
+    const tubeFloorY = baseH * 0.14
+    const tubeH = baseH * 0.78
+    const liquidScaleY = (baseH * 0.4) / 0.42
+    const capH = baseH * 0.28
+    const capBaseY = baseH * 0.92 - capH * 0.42
 
     for (let i = 0; i < occupiedSlots.length; i++) {
       const slot = occupiedSlots[i]
       if (!slot) continue
 
-      dummy.position.set(slot.localX, baseH * 0.42, slot.localZ)
+      dummy.position.set(slot.localX, tubeFloorY, slot.localZ)
       dummy.rotation.set(0, 0, 0)
       dummy.scale.set(tubeRadius, tubeH, tubeRadius)
       dummy.updateMatrix()
       tubeBodyMesh.setMatrixAt(i, dummy.matrix)
+      tubeBaseMatrices.push(dummy.matrix.clone())
 
-      dummy.position.set(slot.localX, baseH * 0.3, slot.localZ)
-      dummy.scale.set(tubeRadius, liquidH, tubeRadius)
+      dummy.position.set(slot.localX, baseH * 0.48, slot.localZ)
+      dummy.scale.set(tubeRadius, liquidScaleY, tubeRadius)
       dummy.updateMatrix()
       tubeLiquidMesh.setMatrixAt(i, dummy.matrix)
+      tubeBaseMatrices.push(dummy.matrix.clone())
 
-      dummy.position.set(slot.localX, baseH * 0.84, slot.localZ)
+      dummy.position.set(slot.localX, capBaseY, slot.localZ)
       dummy.scale.set(tubeRadius, capH, tubeRadius)
       dummy.updateMatrix()
       tubeCapMesh.setMatrixAt(i, dummy.matrix)
+      tubeBaseMatrices.push(dummy.matrix.clone())
 
       const rec = slot.sampleId ? recordMap.get(slot.sampleId) : undefined
       color.set(resolveSampleColorHex(rec?.sampleType))
@@ -201,23 +258,32 @@ export function ensureBoxDetailsBuilt(
     if (tubeCapMesh.instanceColor) {
       tubeCapMesh.instanceColor.needsUpdate = true
     }
-    setUserData(tubeCapMesh, {
+    const occupiedTubeUd: FreezerMeshUserData = {
       kind: 'tube_grid',
       freezerId: boxRig.freezerId,
       shelfId: boxRig.shelfId,
       cabinetId: boxRig.cabinetId,
       drawerId: boxRig.drawerId,
       boxId: boxRig.box.id,
-    })
+    }
+    setUserData(tubeBodyMesh, occupiedTubeUd)
+    setUserData(tubeLiquidMesh, occupiedTubeUd)
+    setUserData(tubeCapMesh, occupiedTubeUd)
     detailGroup.add(tubeBodyMesh)
     detailGroup.add(tubeLiquidMesh)
     detailGroup.add(tubeCapMesh)
   }
 
-  // 2. 空孔定位凹环
+  // 2. 空孔定位凹环与内凹定位圆底盘
   let emptySlotMesh: THREE.InstancedMesh | null = null
+  let emptySlotBottomMesh: THREE.InstancedMesh | null = null
   if (emptySlots.length > 0) {
     emptySlotMesh = new THREE.InstancedMesh(assets.emptySlotGeo, assets.emptySlotMat, emptySlots.length)
+    emptySlotBottomMesh = new THREE.InstancedMesh(
+      assets.emptySlotBottomGeo,
+      assets.emptySlotBottomMat,
+      emptySlots.length,
+    )
     const ringScale = cellPitch * 0.8
     for (let i = 0; i < emptySlots.length; i++) {
       const slot = emptySlots[i]
@@ -227,20 +293,36 @@ export function ensureBoxDetailsBuilt(
       dummy.scale.set(ringScale, 1, ringScale)
       dummy.updateMatrix()
       emptySlotMesh.setMatrixAt(i, dummy.matrix)
+
+      dummy.position.set(slot.localX, baseH * 0.138, slot.localZ)
+      dummy.updateMatrix()
+      emptySlotBottomMesh.setMatrixAt(i, dummy.matrix)
     }
     emptySlotMesh.instanceMatrix.needsUpdate = true
-    setUserData(emptySlotMesh, {
+    emptySlotBottomMesh.instanceMatrix.needsUpdate = true
+    const emptySlotUd: FreezerMeshUserData = {
       kind: 'tube_grid',
       freezerId: boxRig.freezerId,
       shelfId: boxRig.shelfId,
       cabinetId: boxRig.cabinetId,
       drawerId: boxRig.drawerId,
       boxId: boxRig.box.id,
-    })
+    }
+    setUserData(emptySlotMesh, emptySlotUd)
+    setUserData(emptySlotBottomMesh, emptySlotUd)
+    detailGroup.add(emptySlotBottomMesh)
     detailGroup.add(emptySlotMesh)
   }
 
-  // 3. 盒内十字隔栅
+  // 3. 盒内十字隔栅（循环外预分配临时矢量，零 GC；绑定 box 元数据防止穿透落空）
+  const boxFallbackUd: FreezerMeshUserData = {
+    kind: 'box',
+    freezerId: boxRig.freezerId,
+    shelfId: boxRig.shelfId,
+    cabinetId: boxRig.cabinetId,
+    drawerId: boxRig.drawerId,
+    boxId: boxRig.box.id,
+  }
   const lineCount = Math.max(0, rows - 1) + Math.max(0, cols - 1)
   let gridLinesMesh: THREE.InstancedMesh | null = null
   if (lineCount > 0) {
@@ -248,25 +330,25 @@ export function ensureBoxDetailsBuilt(
     let ptr = 0
     const dividerT = Math.max(0.0005, cellPitch * 0.065)
     const dividerH = baseH * 0.48
+    const tmpPos = new THREE.Vector3()
+    const tmpQuat = new THREE.Quaternion()
+    const tmpScale = new THREE.Vector3()
     for (let r = 1; r < rows; r++) {
       const zPos = -((rows - 1) / 2) * cellPitch + (r - 0.5) * cellPitch
-      matrix.compose(
-        new THREE.Vector3(0, baseH * 0.56, zPos),
-        new THREE.Quaternion(),
-        new THREE.Vector3(cols * cellPitch, dividerH, dividerT),
-      )
+      tmpPos.set(0, baseH * 0.56, zPos)
+      tmpScale.set(cols * cellPitch, dividerH, dividerT)
+      matrix.compose(tmpPos, tmpQuat, tmpScale)
       gridLinesMesh.setMatrixAt(ptr++, matrix)
     }
     for (let c = 1; c < cols; c++) {
       const xPos = -((cols - 1) / 2) * cellPitch + (c - 0.5) * cellPitch
-      matrix.compose(
-        new THREE.Vector3(xPos, baseH * 0.56, 0),
-        new THREE.Quaternion(),
-        new THREE.Vector3(dividerT, dividerH, rows * cellPitch),
-      )
+      tmpPos.set(xPos, baseH * 0.56, 0)
+      tmpScale.set(dividerT, dividerH, rows * cellPitch)
+      matrix.compose(tmpPos, tmpQuat, tmpScale)
       gridLinesMesh.setMatrixAt(ptr++, matrix)
     }
     gridLinesMesh.instanceMatrix.needsUpdate = true
+    setUserData(gridLinesMesh, boxFallbackUd)
     detailGroup.add(gridLinesMesh)
   }
 
@@ -285,21 +367,39 @@ export function ensureBoxDetailsBuilt(
   const colRulerTex = createBoxCoordRulerTexture(colLabels, true)
   if (colRulerTex) {
     const colGeo = new THREE.PlaneGeometry(cols * cellPitch, boxRig.boxDepth * 0.065)
-    const colMat = new THREE.MeshBasicMaterial({ map: colRulerTex })
+    const colMat = new THREE.MeshBasicMaterial({
+      map: colRulerTex,
+      toneMapped: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    })
     const colRuler = new THREE.Mesh(colGeo, colMat)
     colRuler.rotation.x = -Math.PI / 2
-    colRuler.position.set(0, baseH + 0.0008, -(rows * cellPitch) / 2 - boxRig.boxDepth * 0.036)
+    colRuler.position.set(0, baseH + 0.0016, -(rows * cellPitch) / 2 - boxRig.boxDepth * 0.036)
+    setUserData(colRuler, boxFallbackUd)
     detailGroup.add(colRuler)
     rulerDisposables.push(colRulerTex, colGeo, colMat)
   }
 
   const rowRulerTex = createBoxCoordRulerTexture(rowLabels, false)
   if (rowRulerTex) {
-    const rowGeo = new THREE.PlaneGeometry(boxRig.boxWidth * 0.065, rows * cellPitch)
-    const rowMat = new THREE.MeshBasicMaterial({ map: rowRulerTex })
+    const rowGeo = new THREE.PlaneGeometry(boxRig.boxWidth * 0.065, rows * cellPitch * 0.92)
+    const rowMat = new THREE.MeshBasicMaterial({
+      map: rowRulerTex,
+      toneMapped: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    })
     const rowRuler = new THREE.Mesh(rowGeo, rowMat)
     rowRuler.rotation.x = -Math.PI / 2
-    rowRuler.position.set(-(cols * cellPitch) / 2 - boxRig.boxWidth * 0.036, baseH + 0.0008, 0)
+    rowRuler.position.set(
+      -(cols * cellPitch) / 2 - boxRig.boxWidth * 0.036,
+      baseH + 0.0016,
+      -boxRig.boxDepth * 0.015,
+    )
+    setUserData(rowRuler, boxFallbackUd)
     detailGroup.add(rowRuler)
     rulerDisposables.push(rowRulerTex, rowGeo, rowMat)
   }
@@ -308,26 +408,34 @@ export function ensureBoxDetailsBuilt(
   const highlightRing = new THREE.Mesh(assets.highlightRingGeo, assets.highlightRingMat)
   highlightRing.visible = false
   highlightRing.scale.set(cellPitch * 0.96, 1, cellPitch * 0.96)
+  setUserData(highlightRing, boxFallbackUd)
   detailGroup.add(highlightRing)
 
-  boxRig.boxGroup.add(detailGroup)
+  boxRig.physicalGroup.add(detailGroup)
   boxRig.details = {
     group: detailGroup,
     tubeCapMesh,
     tubeBodyMesh,
     tubeLiquidMesh,
     emptySlotMesh,
+    emptySlotBottomMesh,
     gridLinesMesh,
     rulerDisposables,
     highlightRing,
+    highlightRingsMesh: null,
+    highlightedSlotIndices: [],
+    highlightedTubeIndices: [],
+    highlightPulseActive: false,
+    dropAnimProgress: 1,
+    tubeBaseMatrices,
     slotLookup,
     emptySlotLookup: emptySlots,
     occupiedSlotLookup: occupiedSlots,
     cellPitch,
     renderedSlots: totalSlots,
-  } as BoxDetailLayer
+  }
 
-  updateBoxHighlightRing(boxRig, highlightPosition)
+  updateBoxHighlightRing(boxRig, highlightPosition, highlightPositions, false)
   return totalSlots
 }
 
@@ -340,35 +448,164 @@ export function releaseBoxDetails(boxRig: BoxRig): void {
     tubeBodyMesh,
     tubeLiquidMesh,
     emptySlotMesh,
+    emptySlotBottomMesh,
     gridLinesMesh,
+    highlightRingsMesh,
     rulerDisposables,
+    tubeBaseMatrices,
   } = boxRig.details
   tubeCapMesh?.dispose()
   tubeBodyMesh?.dispose()
   tubeLiquidMesh?.dispose()
   emptySlotMesh?.dispose()
+  emptySlotBottomMesh?.dispose()
   gridLinesMesh?.dispose()
+  highlightRingsMesh?.dispose()
+  tubeBaseMatrices.length = 0
   for (const res of rulerDisposables) {
     res.dispose()
   }
-  boxRig.boxGroup.remove(group)
+  group.parent?.remove(group)
   boxRig.details = null
 }
 
-/** 根据目标位置标签更新高亮脉冲环位置与显隐 */
-export function updateBoxHighlightRing(boxRig: BoxRig, highlightPosition: string | null): void {
-  if (!boxRig.details) return
-  const ring = boxRig.details.highlightRing
-  if (!highlightPosition) {
-    ring.visible = false
+function restoreHighlightedTubesToBase(details: BoxDetailLayer): void {
+  const { tubeBodyMesh, tubeLiquidMesh, tubeCapMesh, tubeBaseMatrices, highlightedTubeIndices } =
+    details
+  if (!tubeBodyMesh || !tubeLiquidMesh || !tubeCapMesh || highlightedTubeIndices.length === 0) {
     return
   }
-  const normalized = highlightPosition.trim().toUpperCase()
-  const matched = boxRig.details.slotLookup.find((s) => s.label.toUpperCase() === normalized)
-  if (!matched) {
-    ring.visible = false
+  let updated = false
+  for (const tubeIdx of highlightedTubeIndices) {
+    const baseIdx = tubeIdx * 3
+    const bodyMat = tubeBaseMatrices[baseIdx]
+    const liquidMat = tubeBaseMatrices[baseIdx + 1]
+    const capMat = tubeBaseMatrices[baseIdx + 2]
+    if (!bodyMat || !liquidMat || !capMat) continue
+    tubeBodyMesh.setMatrixAt(tubeIdx, bodyMat)
+    tubeLiquidMesh.setMatrixAt(tubeIdx, liquidMat)
+    tubeCapMesh.setMatrixAt(tubeIdx, capMat)
+    updated = true
+  }
+  if (updated) {
+    tubeBodyMesh.instanceMatrix.needsUpdate = true
+    tubeLiquidMesh.instanceMatrix.needsUpdate = true
+    tubeCapMesh.instanceMatrix.needsUpdate = true
+  }
+}
+
+/** 根据目标位置标签数组更新多孔脉冲高亮环实例与关联管索引 */
+export function updateBoxHighlightRing(
+  boxRig: BoxRig,
+  highlightPosition: string | null,
+  highlightPositions?: string[],
+  triggerDropAnim = false,
+): void {
+  const details = boxRig.details
+  if (!details) return
+
+  // 切换高亮目标前先复原此前尚未归位的冻存管矩阵，防止悬空残留
+  if (details.dropAnimProgress < 1 && details.highlightedTubeIndices.length > 0) {
+    restoreHighlightedTubesToBase(details)
+  }
+
+  // 保留 highlightRing 仅用于元数据兼容，避免与 InstancedMesh 重叠闪烁
+  details.highlightRing.visible = false
+
+  const targetLabels = resolveHighlightSlotLabels(highlightPosition, highlightPositions)
+  if (targetLabels.length === 0) {
+    if (details.highlightRingsMesh) {
+      details.highlightRingsMesh.count = 0
+      details.highlightRingsMesh.visible = false
+    }
+    details.highlightedSlotIndices = []
+    details.highlightedTubeIndices = []
+    details.highlightPulseActive = false
+    details.dropAnimProgress = 1
     return
   }
-  ring.position.set(matched.localX, boxRig.boxHeight * 0.74 + 0.004, matched.localZ)
-  ring.visible = true
+
+  const targetSet = new Set(targetLabels.map((label) => label.trim().toUpperCase()))
+  const occupiedIndexMap = new Map<SlotInstanceMeta, number>()
+  for (let i = 0; i < details.occupiedSlotLookup.length; i++) {
+    const occSlot = details.occupiedSlotLookup[i]
+    if (occSlot) {
+      occupiedIndexMap.set(occSlot, i)
+    }
+  }
+
+  const matchedSlotIndices: number[] = []
+  const matchedSlots: SlotInstanceMeta[] = []
+  const matchedTubeIndices: number[] = []
+
+  for (let i = 0; i < details.slotLookup.length; i++) {
+    const slot = details.slotLookup[i]
+    if (!slot) continue
+    const upperLabel = slot.label.trim().toUpperCase()
+    const normalizedLabel = normalizeSlotLabel(slot.label)
+    if (!targetSet.has(upperLabel) && !targetSet.has(normalizedLabel)) continue
+
+    matchedSlotIndices.push(i)
+    matchedSlots.push(slot)
+    if (slot.occupied) {
+      const occIdx = occupiedIndexMap.get(slot)
+      if (occIdx !== undefined) {
+        matchedTubeIndices.push(occIdx)
+      }
+    }
+  }
+
+  if (matchedSlots.length === 0) {
+    if (details.highlightRingsMesh) {
+      details.highlightRingsMesh.count = 0
+      details.highlightRingsMesh.visible = false
+    }
+    details.highlightedSlotIndices = []
+    details.highlightedTubeIndices = []
+    details.highlightPulseActive = false
+    details.dropAnimProgress = 1
+    return
+  }
+
+  if (!details.highlightRingsMesh && details.slotLookup.length > 0) {
+    const ringsMesh = new THREE.InstancedMesh(
+      details.highlightRing.geometry,
+      details.highlightRing.material,
+      details.slotLookup.length,
+    )
+    setUserData(ringsMesh, {
+      kind: 'box',
+      freezerId: boxRig.freezerId,
+      shelfId: boxRig.shelfId,
+      cabinetId: boxRig.cabinetId,
+      drawerId: boxRig.drawerId,
+      boxId: boxRig.box.id,
+    })
+    details.group.add(ringsMesh)
+    details.highlightRingsMesh = ringsMesh
+  }
+
+  if (details.highlightRingsMesh) {
+    const dummy = new THREE.Object3D()
+    const ringY = boxRig.boxHeight * 0.74 + 0.004
+    const baseScale = details.cellPitch * 0.96
+    for (let i = 0; i < matchedSlots.length; i++) {
+      const slot = matchedSlots[i]!
+      dummy.position.set(slot.localX, ringY, slot.localZ)
+      dummy.rotation.set(0, 0, 0)
+      dummy.scale.set(baseScale, 1, baseScale)
+      dummy.updateMatrix()
+      details.highlightRingsMesh.setMatrixAt(i, dummy.matrix)
+    }
+    details.highlightRingsMesh.count = matchedSlots.length
+    details.highlightRingsMesh.visible = true
+    details.highlightRingsMesh.instanceMatrix.needsUpdate = true
+  }
+
+  details.highlightedSlotIndices = matchedSlotIndices
+  details.highlightedTubeIndices = matchedTubeIndices
+  details.highlightPulseActive = true
+  if (triggerDropAnim) {
+    details.dropAnimProgress = 0
+  }
 }

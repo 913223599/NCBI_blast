@@ -27,16 +27,25 @@ import {
   disposeBag,
   ensureBoxDetailsBuilt,
   ensureBoxOverviewLabelBuilt,
+  ensureDrawerBoxLabelsBuilt,
+  ensureFreezerInteriorBuilt,
+  ensureRackDetailedDrawersBuilt,
   ensureRackDrawerLabelsBuilt,
   refreshBoxLabelTextures,
   refreshFreezerLcdTexture,
   refreshRackLabelTexture,
   releaseBoxDetails,
+  releaseBoxOverviewLabels,
+  releaseDrawerBoxLabels,
+  releaseFreezerInterior,
+  releaseRackDetailedDrawers,
   updateBoxHighlightRing,
+  type BoxDetailLayer,
   type BoxRig,
   type DisposableBag,
   type FreezerMeshUserData,
   type FreezerRig,
+  type RackRig,
   type SharedFreezerAssets,
   type SlotInstanceMeta,
 } from './geometryBuilders'
@@ -49,11 +58,11 @@ import type {
 
 const log = createLogger('Freezer3D')
 
-const OUTER_DOOR_OPEN_ANGLE = -1.95 // 约 -112 度
-const INNER_DOOR_OPEN_ANGLE = -1.72 // 约 -98.5 度
+export const OUTER_DOOR_OPEN_ANGLE = -2.04 // 约 -117 度，确保与内门及侧壁凸台零碰撞
+export const INNER_DOOR_OPEN_ANGLE = -1.58 // 约 -90.5 度
 const BOX_LID_OPEN_ANGLE = -1.88 // 约 -108 度
 const CLICK_MOVE_THRESHOLD_PX = 5
-const MAX_CACHED_BOX_DETAILS = 2
+const MAX_CACHED_BOX_DETAILS = 1
 const HIGHLIGHT_PULSE_HZ = 1.0 // 严格 <= 1.2 Hz，遵循 WCAG 防快闪规范
 
 interface CameraPreset {
@@ -84,6 +93,7 @@ export class Freezer3DSceneController {
   private reducedMotion = false
   private paused = false
   private disposed = false
+  private shadowNeedsUpdate = true
   private rafId: number | null = null
   private lastTimestamp = 0
   private elapsedSeconds = 0
@@ -113,6 +123,8 @@ export class Freezer3DSceneController {
   private lastHoverKey = ''
   private hoveredDrawerId: string | null = null
   private hoveredBoxId: string | null = null
+  private tmpPulseDummy = new THREE.Object3D()
+  private tmpDropMatrix = new THREE.Matrix4()
 
   private boundOnPointerDown: (ev: PointerEvent) => void
   private boundOnPointerMove: (ev: PointerEvent) => void
@@ -141,14 +153,15 @@ export class Freezer3DSceneController {
       antialias: true,
       powerPreference: 'high-performance',
     })
-    // 兼顾高清晰度与 GPU 填充率性能上限
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5))
+    // 恢复最高 2x DPR 渲染清晰度，同时依赖停帧与按需重绘控制功耗
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
     this.renderer.setSize(width, height)
     this.renderer.shadowMap.enabled = true
+    this.renderer.shadowMap.autoUpdate = false
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
     this.renderer.outputColorSpace = THREE.SRGBColorSpace
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
-    this.renderer.toneMappingExposure = 1.06
+    this.renderer.toneMappingExposure = 1.08
     this.renderer.domElement.style.display = 'block'
     this.renderer.domElement.style.width = '100%'
     this.renderer.domElement.style.height = '100%'
@@ -229,11 +242,11 @@ export class Freezer3DSceneController {
   }
 
   private setupLightingAndFloor(): void {
-    const hemiLight = new THREE.HemisphereLight('#ffffff', '#cbd5e1', 1.1)
+    const hemiLight = new THREE.HemisphereLight('#ffffff', '#cbd5e1', 1.16)
     hemiLight.position.set(0, 8, 0)
     this.scene.add(hemiLight)
 
-    const keyLight = new THREE.DirectionalLight('#ffffff', 1.35)
+    const keyLight = new THREE.DirectionalLight('#ffffff', 1.42)
     keyLight.position.set(3.8, 6.2, 5.4)
     keyLight.castShadow = true
     keyLight.shadow.mapSize.set(1024, 1024)
@@ -244,10 +257,11 @@ export class Freezer3DSceneController {
     keyLight.shadow.camera.right = 3.0
     keyLight.shadow.camera.top = 2.6
     keyLight.shadow.camera.bottom = -0.4
-    keyLight.shadow.bias = -0.0004
+    keyLight.shadow.bias = -0.0005
+    keyLight.shadow.normalBias = 0.015
     this.scene.add(keyLight)
 
-    const fillLight = new THREE.DirectionalLight('#e0f2fe', 0.62)
+    const fillLight = new THREE.DirectionalLight('#e0f2fe', 0.68)
     fillLight.position.set(-4.5, 3.2, -3.5)
     this.scene.add(fillLight)
 
@@ -336,6 +350,10 @@ export class Freezer3DSceneController {
           refreshFreezerLcdTexture(rig, this.freezerBag)
         }
 
+        if (!rig.interiorBuilt) {
+          continue
+        }
+
         for (let sIdx = 0; sIdx < nextF.shelves.length; sIdx++) {
           const nextShelf = nextF.shelves[sIdx]!
           const shelfRig = rig.shelves[sIdx]
@@ -348,7 +366,10 @@ export class Freezer3DSceneController {
             const cabChanged = rackRig.cabinet.name !== nextCab.name
             rackRig.cabinet = nextCab
             if (cabChanged) {
-              refreshRackLabelTexture(rackRig, this.freezerBag)
+              refreshRackLabelTexture(rackRig, rig.interiorBag)
+            }
+            if (!rackRig.drawersBuilt) {
+              continue
             }
             for (let dIdx = 0; dIdx < nextCab.drawers.length; dIdx++) {
               const nextDrawer = nextCab.drawers[dIdx]!
@@ -361,20 +382,22 @@ export class Freezer3DSceneController {
                 if (!boxRig) continue
                 const boxChanged = boxRig.box.name !== nextBox.name
                 boxRig.box = nextBox
-                if (boxChanged) {
-                  refreshBoxLabelTextures(boxRig, this.freezerBag)
+                if (boxChanged && (boxRig.labelMesh !== null || boxRig.overviewLabelMesh !== null)) {
+                  refreshBoxLabelTextures(boxRig, rackRig.detailBag)
                 }
               }
             }
           }
         }
       }
+      this.shadowNeedsUpdate = true
       this.syncActiveBoxDetails()
       this.wakeUp()
       return
     }
 
     for (const rig of this.freezerRigs) {
+      this.releaseFreezerWithCacheCleanup(rig)
       this.scene.remove(rig.rootGroup)
     }
     this.freezerRigs = []
@@ -383,7 +406,9 @@ export class Freezer3DSceneController {
     this.sharedAssets = createSharedFreezerAssets(this.freezerBag)
 
     for (const freezer of freezers) {
-      const rig = buildFreezerUnit(freezer, this.recordMap, this.freezerBag, this.sharedAssets)
+      const rig = buildFreezerUnit(freezer, this.recordMap, this.freezerBag, this.sharedAssets, {
+        lazyInterior: true,
+      })
       this.freezerRigs.push(rig)
       this.scene.add(rig.rootGroup)
     }
@@ -394,6 +419,7 @@ export class Freezer3DSceneController {
       this.state = createInitialFreezer3DState(null)
     }
 
+    this.shadowNeedsUpdate = true
     this.syncActiveBoxDetails()
     this.wakeUp()
   }
@@ -439,6 +465,21 @@ export class Freezer3DSceneController {
     this.userAzimuthOffset = 0
     this.userElevationOffset = 0
     this.userZoomScale = 1
+    this.wakeUp()
+  }
+
+  /** 触发当前展开盒高亮管位从盒口上方平滑沉降入孔归位 */
+  triggerBatchDropIn(): void {
+    if (this.disposed) return
+    const boxRig = this.getActiveBoxRig()
+    const details = boxRig?.details
+    if (!details) return
+    if (this.reducedMotion || details.highlightedTubeIndices.length === 0) {
+      details.dropAnimProgress = 1
+      this.restoreDropInTubeMatrices(details)
+    } else {
+      details.dropAnimProgress = 0
+    }
     this.wakeUp()
   }
 
@@ -488,6 +529,7 @@ export class Freezer3DSceneController {
     dom.removeEventListener('dblclick', this.boundOnDblClick)
 
     for (const rig of this.freezerRigs) {
+      this.releaseFreezerWithCacheCleanup(rig)
       this.scene.remove(rig.rootGroup)
     }
     this.freezerRigs = []
@@ -506,47 +548,122 @@ export class Freezer3DSceneController {
     }
   }
 
+  private evictBoxDetailsFromCache(boxRig: BoxRig): void {
+    if (boxRig.details) {
+      releaseBoxDetails(boxRig)
+    }
+    const idx = this.cachedDetailBoxes.indexOf(boxRig)
+    if (idx >= 0) {
+      this.cachedDetailBoxes.splice(idx, 1)
+    }
+  }
+
+  private releaseRackWithCacheCleanup(rackRig: RackRig): void {
+    for (const drawer of rackRig.drawers) {
+      for (const boxRig of drawer.boxes) {
+        this.evictBoxDetailsFromCache(boxRig)
+        releaseBoxOverviewLabels(boxRig)
+      }
+    }
+    releaseRackDetailedDrawers(rackRig)
+  }
+
+  private releaseFreezerWithCacheCleanup(rig: FreezerRig): void {
+    for (let i = this.cachedDetailBoxes.length - 1; i >= 0; i--) {
+      const boxRig = this.cachedDetailBoxes[i]
+      if (boxRig && boxRig.freezerId === rig.freezer.id) {
+        if (boxRig.details) {
+          releaseBoxDetails(boxRig)
+        }
+        this.cachedDetailBoxes.splice(i, 1)
+      }
+    }
+    releaseFreezerInterior(rig)
+  }
+
+  private ensureTargetHierarchyBuilt(activeRig: FreezerRig | undefined): RackRig | undefined {
+    if (!activeRig || this.state.stage === 'gallery') {
+      return undefined
+    }
+    if (!activeRig.interiorBuilt) {
+      ensureFreezerInteriorBuilt(activeRig, this.sharedAssets, false)
+      this.shadowNeedsUpdate = true
+    }
+    if (this.state.shelfId && this.state.cabinetId) {
+      const rackRig = activeRig.rackMap.get(`${this.state.shelfId}::${this.state.cabinetId}`)
+      if (rackRig && !rackRig.drawersBuilt) {
+        ensureRackDetailedDrawersBuilt(rackRig, this.sharedAssets)
+      }
+      return rackRig
+    }
+    return undefined
+  }
+
   private syncActiveBoxDetails(): void {
     if (!this.state.freezerId) return
     const activeRig = this.freezerRigs.find((r) => r.freezer.id === this.state.freezerId)
     if (!activeRig) return
 
-    // 仅在真正进入架级展开时为该架抽屉按需绘制标签
+    const activeRack = this.ensureTargetHierarchyBuilt(activeRig)
+
+    // 仅在真正进入架级展开时为该架抽屉按需绘制标签，并即时刷新区块代理显隐
+    for (const shelf of activeRig.shelves) {
+      for (const rack of shelf.racks) {
+        const isCurrentRack =
+          (this.state.stage === 'rack_pulled' ||
+            this.state.stage === 'drawer_pulled' ||
+            this.state.stage === 'box_open') &&
+          this.state.shelfId === shelf.shelf.id &&
+          this.state.cabinetId === rack.cabinet.id
+        rack.hitProxyMesh.visible = !isCurrentRack && rack.pullProgress <= 0.005
+        if (rack.drawersBuilt) {
+          for (const drawer of rack.drawers) {
+            const isActiveDrawer =
+              isCurrentRack &&
+              (this.state.stage === 'drawer_pulled' || this.state.stage === 'box_open') &&
+              this.state.drawerId === drawer.drawer.id
+            drawer.hitProxyMesh.visible = !isActiveDrawer && drawer.pullOffset <= 0.08
+          }
+        }
+      }
+    }
+
     if (
       (this.state.stage === 'rack_pulled' ||
         this.state.stage === 'drawer_pulled' ||
         this.state.stage === 'box_open') &&
-      this.state.shelfId &&
-      this.state.cabinetId
+      activeRack
     ) {
-      const rackRig = activeRig.rackMap.get(`${this.state.shelfId}::${this.state.cabinetId}`)
-      if (rackRig) {
-        ensureRackDrawerLabelsBuilt(rackRig, this.freezerBag)
-      }
+      ensureRackDrawerLabelsBuilt(activeRack, activeRack.detailBag)
     }
 
-    // 单层抽屉拉出展示时，按需为该抽屉内的全部冻存盒生成正面侧标与盖顶俯视简标
+    // 单层抽屉拉出展示时，按需为该抽屉内的冻存盒/空盒位生成标牌
     if (
       (this.state.stage === 'drawer_pulled' || this.state.stage === 'box_open') &&
       this.state.drawerId
     ) {
       const drawerRig = activeRig.drawerMap.get(this.state.drawerId)
-      if (drawerRig) {
-        for (const boxRig of drawerRig.boxes) {
-          ensureBoxOverviewLabelBuilt(boxRig, this.freezerBag)
-        }
+      if (drawerRig && activeRack) {
+        ensureDrawerBoxLabelsBuilt(drawerRig, activeRack.detailBag, this.state.boxId)
       }
     }
 
     if (this.state.boxId) {
       const boxRig = activeRig.boxMap.get(this.state.boxId)
       if (boxRig) {
+        const labelBag = activeRack ? activeRack.detailBag : activeRig.interiorBag
+        if (!boxRig.hasStoredSamples) {
+          boxRig.physicalGroup.visible = true
+          boxRig.emptyBayGroup.visible = false
+          ensureBoxOverviewLabelBuilt(boxRig, labelBag)
+        }
         ensureBoxDetailsBuilt(
           boxRig,
           this.recordMap,
-          this.freezerBag,
+          labelBag,
           this.sharedAssets,
           this.state.highlightPosition,
+          this.state.highlightPositions,
         )
         const existingIdx = this.cachedDetailBoxes.indexOf(boxRig)
         if (existingIdx >= 0) {
@@ -564,8 +681,46 @@ export class Freezer3DSceneController {
     }
 
     for (const boxRig of this.cachedDetailBoxes) {
-      updateBoxHighlightRing(boxRig, null)
+      updateBoxHighlightRing(boxRig, null, [])
     }
+  }
+
+  private getActiveBoxRig(): BoxRig | undefined {
+    if (!this.state.freezerId || !this.state.boxId) return undefined
+    const activeRig = this.freezerRigs.find((r) => r.freezer.id === this.state.freezerId)
+    return activeRig?.boxMap.get(this.state.boxId)
+  }
+
+  private applyDropInTubeOffset(details: BoxDetailLayer, dy: number): void {
+    const { tubeBodyMesh, tubeLiquidMesh, tubeCapMesh, tubeBaseMatrices, highlightedTubeIndices } =
+      details
+    if (!tubeBodyMesh || !tubeLiquidMesh || !tubeCapMesh) return
+    for (const tubeIdx of highlightedTubeIndices) {
+      const baseIdx = tubeIdx * 3
+      const bodyBase = tubeBaseMatrices[baseIdx]
+      const liquidBase = tubeBaseMatrices[baseIdx + 1]
+      const capBase = tubeBaseMatrices[baseIdx + 2]
+      if (!bodyBase || !liquidBase || !capBase) continue
+
+      this.tmpDropMatrix.copy(bodyBase)
+      this.tmpDropMatrix.elements[13] = (this.tmpDropMatrix.elements[13] ?? 0) + dy
+      tubeBodyMesh.setMatrixAt(tubeIdx, this.tmpDropMatrix)
+
+      this.tmpDropMatrix.copy(liquidBase)
+      this.tmpDropMatrix.elements[13] = (this.tmpDropMatrix.elements[13] ?? 0) + dy
+      tubeLiquidMesh.setMatrixAt(tubeIdx, this.tmpDropMatrix)
+
+      this.tmpDropMatrix.copy(capBase)
+      this.tmpDropMatrix.elements[13] = (this.tmpDropMatrix.elements[13] ?? 0) + dy
+      tubeCapMesh.setMatrixAt(tubeIdx, this.tmpDropMatrix)
+    }
+    tubeBodyMesh.instanceMatrix.needsUpdate = true
+    tubeLiquidMesh.instanceMatrix.needsUpdate = true
+    tubeCapMesh.instanceMatrix.needsUpdate = true
+  }
+
+  private restoreDropInTubeMatrices(details: BoxDetailLayer): void {
+    this.applyDropInTubeOffset(details, 0)
   }
 
   private wakeUp(): void {
@@ -590,20 +745,34 @@ export class Freezer3DSceneController {
     this.elapsedSeconds += dt
 
     const settled = this.stepAnimations(dt)
+    if (this.shadowNeedsUpdate) {
+      this.renderer.shadowMap.needsUpdate = true
+      this.shadowNeedsUpdate = false
+    }
     this.renderer.render(this.scene, this.camera)
 
+    const activeDetails = this.getActiveBoxRig()?.details ?? null
     const needsPulseLoop =
       this.state.stage === 'box_open' &&
-      Boolean(this.state.highlightPosition) &&
+      Boolean(activeDetails?.highlightPulseActive) &&
+      !this.reducedMotion
+    const needsDropLoop =
+      this.state.stage === 'box_open' &&
+      Boolean(
+        activeDetails &&
+          activeDetails.dropAnimProgress < 1 &&
+          activeDetails.highlightedTubeIndices.length > 0,
+      ) &&
       !this.reducedMotion
 
-    if (!settled || needsPulseLoop) {
+    if (!settled || needsPulseLoop || needsDropLoop) {
       this.rafId = requestAnimationFrame(this.handleAnimationFrame)
     }
   }
 
   private computeCameraPreset(): CameraPreset {
     const activeRig = this.freezerRigs.find((r) => r.freezer.id === this.state.freezerId)
+    this.ensureTargetHierarchyBuilt(activeRig)
     const railOffsetX = this.rightPanelCollapsed ? 0 : 0.08
 
     if (
@@ -644,13 +813,13 @@ export class Freezer3DSceneController {
       const rackRig = activeRig.rackMap.get(`${this.state.shelfId}::${this.state.cabinetId}`)
       const drawerRig = this.state.drawerId ? activeRig.drawerMap.get(this.state.drawerId) : undefined
       if (rackRig && drawerRig) {
-        const focusY = rackRig.restPos.y + drawerRig.restY + 0.04
-        const focusZ = rackRig.restPos.z + rackRig.maxPullDistance + drawerRig.maxPullDistance * 0.68
+        const focusY = rackRig.restPos.y + drawerRig.restY + 0.032
+        const focusZ = rackRig.restPos.z + rackRig.maxPullDistance + drawerRig.maxPullDistance * 0.88
         return {
-          target: [rackRig.restPos.x * 0.85 + railOffsetX, focusY, focusZ],
-          distance: 1.15,
-          azimuth: 0.56,
-          elevation: 0.46,
+          target: [rackRig.restPos.x + railOffsetX * 0.65, focusY, focusZ],
+          distance: 1.02,
+          azimuth: 0.36,
+          elevation: 0.62,
         }
       }
     }
@@ -777,6 +946,7 @@ export class Freezer3DSceneController {
         !isSettled(rig.rootGroup.rotation.y, targetRotY)
       ) {
         allSettled = false
+        this.shadowNeedsUpdate = true
       }
 
       const isActiveFreezer = rig.freezer.id === this.state.freezerId
@@ -786,14 +956,18 @@ export class Freezer3DSceneController {
       let maxDrawerPull = 0
       let maxBoxFly = 0
       let maxLidOpen = 0
-      for (const shelf of rig.shelves) {
-        for (const rack of shelf.racks) {
-          maxRackPull = Math.max(maxRackPull, rack.pullProgress)
-          for (const drawer of rack.drawers) {
-            maxDrawerPull = Math.max(maxDrawerPull, drawer.pullOffset)
-            for (const boxRig of drawer.boxes) {
-              maxBoxFly = Math.max(maxBoxFly, boxRig.flyProgress)
-              maxLidOpen = Math.max(maxLidOpen, Math.abs(boxRig.lidAngle))
+      if (rig.interiorBuilt) {
+        for (const shelf of rig.shelves) {
+          for (const rack of shelf.racks) {
+            maxRackPull = Math.max(maxRackPull, rack.pullProgress)
+            if (rack.drawersBuilt) {
+              for (const drawer of rack.drawers) {
+                maxDrawerPull = Math.max(maxDrawerPull, drawer.pullOffset)
+                for (const boxRig of drawer.boxes) {
+                  maxBoxFly = Math.max(maxBoxFly, boxRig.flyProgress)
+                  maxLidOpen = Math.max(maxLidOpen, Math.abs(boxRig.lidAngle))
+                }
+              }
             }
           }
         }
@@ -817,6 +991,22 @@ export class Freezer3DSceneController {
       rig.doorPivot.rotation.y = rig.doorAngle
       if (!isSettled(rig.doorAngle, targetDoorAngle)) {
         allSettled = false
+        this.shadowNeedsUpdate = true
+      }
+
+      // 一级按需构建与对称释放：开门或门未全闭时确保内腔构建，完全关门且内部动画收敛后立即释放内腔
+      if ((wantDoorOpen || rig.doorAngle < -0.01) && !rig.interiorBuilt) {
+        ensureFreezerInteriorBuilt(rig, this.sharedAssets, false)
+        this.shadowNeedsUpdate = true
+      }
+      const hasPendingInteriorMotion =
+        maxRackPull > 0.002 ||
+        maxDrawerPull > 0.002 ||
+        maxBoxFly > 0.0005 ||
+        maxLidOpen > 0.002
+      if (!wantDoorOpen && rig.doorAngle >= -0.005 && rig.interiorBuilt && !hasPendingInteriorMotion) {
+        this.releaseFreezerWithCacheCleanup(rig)
+        this.shadowNeedsUpdate = true
       }
 
       // 外门完全闭合时彻底剔除腔内网格，省去数百节点遍历与着色开销
@@ -825,13 +1015,18 @@ export class Freezer3DSceneController {
 
       const openRatio = Math.min(1, Math.max(0, -rig.doorAngle / 1.5))
       const targetLeverAngle = wantDoorOpen && rig.doorAngle > -0.45 ? 0.34 : 0
-      rig.handleLeverPivot.rotation.z = dampAngle(
+      const nextLeverAngle = dampAngle(
         rig.handleLeverPivot.rotation.z,
         targetLeverAngle,
         15,
         dt,
         rm,
       )
+      rig.handleLeverPivot.rotation.z = nextLeverAngle
+      if (!isSettled(nextLeverAngle, targetLeverAngle)) {
+        allSettled = false
+        this.shadowNeedsUpdate = true
+      }
 
       if (isActiveFreezer) {
         activeLightIntensity = openRatio * 0.85
@@ -842,7 +1037,7 @@ export class Freezer3DSceneController {
         )
       }
 
-      if (!interiorVisible) {
+      if (!interiorVisible || !rig.interiorBuilt) {
         continue
       }
 
@@ -856,10 +1051,12 @@ export class Freezer3DSceneController {
         let shelfMaxBoxFly = 0
         for (const rack of shelf.racks) {
           shelfMaxRackPull = Math.max(shelfMaxRackPull, rack.pullProgress)
-          for (const drawer of rack.drawers) {
-            shelfMaxDrawerPull = Math.max(shelfMaxDrawerPull, drawer.pullOffset)
-            for (const boxRig of drawer.boxes) {
-              shelfMaxBoxFly = Math.max(shelfMaxBoxFly, boxRig.flyProgress)
+          if (rack.drawersBuilt) {
+            for (const drawer of rack.drawers) {
+              shelfMaxDrawerPull = Math.max(shelfMaxDrawerPull, drawer.pullOffset)
+              for (const boxRig of drawer.boxes) {
+                shelfMaxBoxFly = Math.max(shelfMaxBoxFly, boxRig.flyProgress)
+              }
             }
           }
         }
@@ -894,11 +1091,13 @@ export class Freezer3DSceneController {
           let rackMaxDrawerPull = 0
           let rackMaxBoxFly = 0
           let rackMaxLidOpen = 0
-          for (const drawer of rack.drawers) {
-            rackMaxDrawerPull = Math.max(rackMaxDrawerPull, drawer.pullOffset)
-            for (const boxRig of drawer.boxes) {
-              rackMaxBoxFly = Math.max(rackMaxBoxFly, boxRig.flyProgress)
-              rackMaxLidOpen = Math.max(rackMaxLidOpen, Math.abs(boxRig.lidAngle))
+          if (rack.drawersBuilt) {
+            for (const drawer of rack.drawers) {
+              rackMaxDrawerPull = Math.max(rackMaxDrawerPull, drawer.pullOffset)
+              for (const boxRig of drawer.boxes) {
+                rackMaxBoxFly = Math.max(rackMaxBoxFly, boxRig.flyProgress)
+                rackMaxLidOpen = Math.max(rackMaxLidOpen, Math.abs(boxRig.lidAngle))
+              }
             }
           }
 
@@ -922,10 +1121,21 @@ export class Freezer3DSceneController {
             allSettled = false
           }
 
-          // 双模式 LOD 切换：未抽出架用 2 个静态 InstancedMesh，抽出后切精细抽屉组
+          // 二级按需构建与对称释放：目标架或架抽出时建精细抽屉与抽屉标，推回收敛后立即对称释放
+          if (isTargetRack || rack.pullProgress > 0.005) {
+            if (!rack.drawersBuilt) {
+              ensureRackDetailedDrawersBuilt(rack, this.sharedAssets)
+            }
+            ensureRackDrawerLabelsBuilt(rack, rack.detailBag)
+          } else if (!isTargetRack && rack.pullProgress <= 0.002 && rack.drawersBuilt) {
+            this.releaseRackWithCacheCleanup(rack)
+          }
+
+          // 双模式 LOD 切换：未抽出架用静态 InstancedMesh，抽出后切精细抽屉组；同时互锁实心区块代理显隐
           const isRackPulledVisible = rack.pullProgress > 0.005
           rack.detailedDrawersGroup.visible = isRackPulledVisible
           rack.staticBoxesGroup.visible = !isRackPulledVisible
+          rack.hitProxyMesh.visible = !isTargetRack && !isRackPulledVisible
 
           const targetLedMat = isTargetRack
             ? this.sharedAssets.ledActiveMat
@@ -934,7 +1144,7 @@ export class Freezer3DSceneController {
             rack.ledMesh.material = targetLedMat
           }
 
-          if (!isRackPulledVisible) {
+          if (!isRackPulledVisible || !rack.drawersBuilt) {
             continue
           }
 
@@ -970,6 +1180,7 @@ export class Freezer3DSceneController {
             drawer.pullOffset = damp(drawer.pullOffset, targetDrawerPull, 11, dt, rm)
             const curDrawerZ = drawer.restZ + drawer.pullOffset
             drawer.drawerGroup.position.z = curDrawerZ
+            drawer.hitProxyMesh.visible = !isTargetDrawer && drawer.pullOffset <= 0.08
             if (!isSettled(drawer.pullOffset, targetDrawerPull)) {
               allSettled = false
             }
@@ -979,6 +1190,23 @@ export class Freezer3DSceneController {
               : this.sharedAssets.drawerLedIdleMat
             if (drawer.ledMesh.material !== targetDrawerLedMat) {
               drawer.ledMesh.material = targetDrawerLedMat
+            }
+
+            // 三级按需构建与对称释放：抽屉抽出时构建盒标，收回后立即对称释放动态盒标
+            if (isTargetDrawer || drawer.pullOffset > 0.005) {
+              ensureDrawerBoxLabelsBuilt(drawer, rack.detailBag, this.state.boxId)
+            } else if (
+              !isTargetDrawer &&
+              drawer.pullOffset <= 0.002 &&
+              drawer.boxes.some(
+                (b) =>
+                  b.labelMesh !== null ||
+                  b.overviewLabelMesh !== null ||
+                  b.emptyBayLabelMesh !== null ||
+                  b.overviewLabelDisposables.length > 0,
+              )
+            ) {
+              releaseDrawerBoxLabels(drawer)
             }
 
             for (const boxRig of drawer.boxes) {
@@ -1007,6 +1235,30 @@ export class Freezer3DSceneController {
               boxRig.lidAngle = dampAngle(boxRig.lidAngle, targetLid, 13, dt, rm)
               boxRig.lidPivot.rotation.x = boxRig.lidAngle
 
+              // 未使用空盒位默认置空：仅在展开入库或动画期间临时显现物理实体盒，合盖归位后对称释放并复原空槽位
+              if (!boxRig.hasStoredSamples) {
+                const isEmptyBoxActive =
+                  isTargetBox ||
+                  boxRig.flyProgress > 0.0005 ||
+                  Math.abs(boxRig.lidAngle) > 0.002
+                if (isEmptyBoxActive) {
+                  boxRig.physicalGroup.visible = true
+                  boxRig.emptyBayGroup.visible = false
+                  ensureBoxOverviewLabelBuilt(boxRig, rack.detailBag)
+                } else {
+                  this.evictBoxDetailsFromCache(boxRig)
+                  if (
+                    boxRig.labelMesh !== null ||
+                    boxRig.overviewLabelMesh !== null ||
+                    boxRig.overviewLabelDisposables.length > 0
+                  ) {
+                    releaseBoxOverviewLabels(boxRig)
+                  }
+                  boxRig.physicalGroup.visible = false
+                  boxRig.emptyBayGroup.visible = true
+                }
+              }
+
               // 开盒时略微淡化顶盖俯视简标以免干扰内部冻存管查看
               if (boxRig.overviewLabelMesh) {
                 const labelMat = boxRig.overviewLabelMesh.material as THREE.MeshBasicMaterial
@@ -1016,15 +1268,19 @@ export class Freezer3DSceneController {
                 }
               }
 
-              // 单层抽屉拉出选盒时，悬停微抬升 + 边框高亮
+              // 单层抽屉拉出选盒时区分悬停：空盒位点亮空槽边框不飘浮，实体盒微抬升 + 底托高亮
               const isHoverBox =
                 this.state.stage === 'drawer_pulled' &&
                 isTargetDrawer &&
                 this.hoveredBoxId === boxRig.box.id
-              const targetLift = isHoverBox ? 0.018 : 0
+              const isPhysicalVisible = boxRig.hasStoredSamples || boxRig.physicalGroup.visible
+              const targetLift = isHoverBox && isPhysicalVisible ? 0.018 : 0
               boxRig.hoverLift = damp(boxRig.hoverLift, targetLift, 15, dt, rm)
               if (boxRig.selectionFrameMesh) {
-                boxRig.selectionFrameMesh.visible = isHoverBox
+                boxRig.selectionFrameMesh.visible = isHoverBox && isPhysicalVisible
+              }
+              if (boxRig.emptyBayHoverMesh) {
+                boxRig.emptyBayHoverMesh.visible = isHoverBox && !boxRig.hasStoredSamples
               }
 
               if (
@@ -1073,17 +1329,77 @@ export class Freezer3DSceneController {
                 boxRig.boxGroup.rotation.set(0, 0, 0)
               }
 
-              if (boxRig.details && boxRig.details.highlightRing.visible) {
-                const baseRingScale = boxRig.details.cellPitch * 0.96
+              const details = boxRig.details
+              if (
+                details?.highlightRingsMesh &&
+                details.highlightRingsMesh.visible &&
+                details.highlightPulseActive
+              ) {
+                const ringY = boxRig.boxHeight * 0.74 + 0.004
+                const baseRingScale = details.cellPitch * 0.96
+                const matchedIndices = details.highlightedSlotIndices
+                const ringCount = Math.min(matchedIndices.length, details.highlightRingsMesh.count)
+
                 if (rm) {
-                  boxRig.details.highlightRing.scale.set(baseRingScale, 1, baseRingScale)
+                  for (let i = 0; i < ringCount; i++) {
+                    const slot = details.slotLookup[matchedIndices[i]!]
+                    if (!slot) continue
+                    this.tmpPulseDummy.position.set(slot.localX, ringY, slot.localZ)
+                    this.tmpPulseDummy.rotation.set(0, 0, 0)
+                    this.tmpPulseDummy.scale.set(baseRingScale, 1, baseRingScale)
+                    this.tmpPulseDummy.updateMatrix()
+                    details.highlightRingsMesh.setMatrixAt(i, this.tmpPulseDummy.matrix)
+                  }
+                  details.highlightRingsMesh.instanceMatrix.needsUpdate = true
                   this.sharedAssets.highlightRingMat.opacity = 0.95
                 } else {
-                  const wave =
-                    0.5 + 0.5 * Math.sin(this.elapsedSeconds * Math.PI * 2 * HIGHLIGHT_PULSE_HZ)
-                  const s = baseRingScale * (0.94 + 0.14 * wave)
-                  boxRig.details.highlightRing.scale.set(s, 1, s)
-                  this.sharedAssets.highlightRingMat.opacity = 0.55 + 0.42 * wave
+                  const basePhase = this.elapsedSeconds * Math.PI * 2 * HIGHLIGHT_PULSE_HZ
+                  for (let i = 0; i < ringCount; i++) {
+                    const slot = details.slotLookup[matchedIndices[i]!]
+                    if (!slot) continue
+                    const wave = 0.5 + 0.5 * Math.sin(basePhase - i * 0.42)
+                    const s = baseRingScale * (0.94 + 0.14 * wave)
+                    this.tmpPulseDummy.position.set(slot.localX, ringY, slot.localZ)
+                    this.tmpPulseDummy.rotation.set(0, 0, 0)
+                    this.tmpPulseDummy.scale.set(s, 1, s)
+                    this.tmpPulseDummy.updateMatrix()
+                    details.highlightRingsMesh.setMatrixAt(i, this.tmpPulseDummy.matrix)
+                  }
+                  details.highlightRingsMesh.instanceMatrix.needsUpdate = true
+                  const globalWave = 0.5 + 0.5 * Math.sin(basePhase)
+                  this.sharedAssets.highlightRingMat.opacity = 0.55 + 0.42 * globalWave
+                }
+              }
+
+              if (
+                details &&
+                details.dropAnimProgress < 1 &&
+                details.highlightedTubeIndices.length > 0
+              ) {
+                if (rm) {
+                  details.dropAnimProgress = 1
+                  this.restoreDropInTubeMatrices(details)
+                } else {
+                  allSettled = false
+                  const readyToDrop =
+                    isTargetBox &&
+                    boxRig.flyProgress >= 0.55 &&
+                    Math.abs(boxRig.lidAngle) >= 0.35
+                  if (readyToDrop) {
+                    const clampedDt = Math.max(0, Math.min(dt, 0.1))
+                    details.dropAnimProgress = Math.min(
+                      1,
+                      details.dropAnimProgress + clampedDt / 0.5,
+                    )
+                  }
+                  if (details.dropAnimProgress >= 1) {
+                    this.restoreDropInTubeMatrices(details)
+                  } else {
+                    const t = details.dropAnimProgress
+                    const eased = 1 - Math.pow(1 - t, 3)
+                    const dy = readyToDrop ? (1 - eased) * 0.04 : 0.04
+                    this.applyDropInTubeOffset(details, dy)
+                  }
                 }
               }
             }
@@ -1137,7 +1453,7 @@ export class Freezer3DSceneController {
     }
 
     const now = performance.now()
-    if (now - this.lastHoverCheckMs < 32) return
+    if (now - this.lastHoverCheckMs < 40) return
     this.lastHoverCheckMs = now
     this.updateHover(ev)
   }
@@ -1188,7 +1504,16 @@ export class Freezer3DSceneController {
     return typeof raw === 'object' && raw !== null && typeof (raw as { kind?: unknown }).kind === 'string'
   }
 
-  /** 按当前交互阶段精准裁剪 Raycaster 拾取对象集（从物理源头杜绝未开架误点盒） */
+  private isObjectVisibleInHierarchy(obj: THREE.Object3D): boolean {
+    let cur: THREE.Object3D | null = obj
+    while (cur) {
+      if (!cur.visible) return false
+      cur = cur.parent
+    }
+    return true
+  }
+
+  /** 按当前交互阶段精准裁剪 Raycaster 拾取对象集（未开架识别实心区块，消除镂空穿透与误点空白） */
   private getPickRootsForCurrentStage(): THREE.Object3D[] {
     const targets: THREE.Object3D[] = []
 
@@ -1207,40 +1532,46 @@ export class Freezer3DSceneController {
       return targets
     }
 
-    // 所有开门后阶段均支持拾取本机各冻存架以触发抽出或并发换架
-    targets.push(...activeRig.rackPickObjects)
-
-    if (this.state.stage === 'door_open') {
-      return targets
-    }
+    this.ensureTargetHierarchyBuilt(activeRig)
 
     const activeRack =
       this.state.shelfId && this.state.cabinetId
         ? activeRig.rackMap.get(`${this.state.shelfId}::${this.state.cabinetId}`)
         : undefined
-    if (!activeRack) {
+
+    // 所有未抽出冻存架均优先使用完整实心区块 hitProxyMesh 拦截射线，绝不穿透到后方邻架或冷室后壁
+    for (const shelf of activeRig.shelves) {
+      for (const rack of shelf.racks) {
+        if (rack !== activeRack || this.state.stage === 'door_open') {
+          targets.push(rack.hitProxyMesh)
+        }
+      }
+    }
+
+    if (this.state.stage === 'door_open' || !activeRack) {
       return targets
     }
 
     if (this.state.stage === 'rack_pulled') {
-      // 仅允许拾取当前已抽出冻存架内的各层抽屉
+      // 仅允许拾取当前已抽出冻存架内的各层抽屉（含整层实心区块代理）
       for (const drawer of activeRack.drawers) {
         targets.push(drawer.drawerGroup)
       }
       return targets
     }
 
-    // drawer_pulled / box_open：允许拾取当前拉出抽屉的盒体 + 同架其他层抽屉切换
+    // drawer_pulled / box_open：当前拉出抽屉拾取盒体及自身托盘防穿透；同架其余抽屉保持可一键切换
     for (const drawer of activeRack.drawers) {
       if (drawer.drawer.id === this.state.drawerId) {
         for (const boxRig of drawer.boxes) {
           targets.push(boxRig.boxGroup)
         }
-      } else {
         targets.push(drawer.trayMesh)
         if (drawer.labelMesh) {
           targets.push(drawer.labelMesh)
         }
+      } else {
+        targets.push(drawer.drawerGroup)
       }
     }
 
@@ -1259,7 +1590,9 @@ export class Freezer3DSceneController {
     this.raycaster.setFromCamera(this.pointerNdc, this.camera)
 
     const pickRoots = this.getPickRootsForCurrentStage()
-    const intersects = this.raycaster.intersectObjects(pickRoots, true)
+    const intersects = this.raycaster
+      .intersectObjects(pickRoots, true)
+      .filter((hit) => this.isObjectVisibleInHierarchy(hit.object))
     if (intersects.length === 0) return null
 
     if (this.state.stage === 'box_open') {
@@ -1302,10 +1635,14 @@ export class Freezer3DSceneController {
     const details = boxRig?.details
     if (!details) return null
 
-    if (hitObject === details.tubeCapMesh) {
+    if (
+      hitObject === details.tubeCapMesh ||
+      hitObject === details.tubeBodyMesh ||
+      hitObject === details.tubeLiquidMesh
+    ) {
       return details.occupiedSlotLookup[instanceId] ?? null
     }
-    if (hitObject === details.emptySlotMesh) {
+    if (hitObject === details.emptySlotMesh || hitObject === details.emptySlotBottomMesh) {
       return details.emptySlotLookup[instanceId] ?? null
     }
     return null
@@ -1331,6 +1668,17 @@ export class Freezer3DSceneController {
     const { userData, slotMeta } = hit
     const intent = resolveSceneClickIntent(this.state, hit, this.freezers)
     this.renderer.domElement.style.cursor = intent.type === 'none' ? 'grab' : 'pointer'
+
+    // 非 gallery 态悬停收口：命中外围背景冰箱或机壳/门体时置空整机浮窗，避免遮挡精操作视线
+    if (
+      this.state.stage !== 'gallery' &&
+      (userData.freezerId !== this.state.freezerId ||
+        userData.kind === 'freezer' ||
+        userData.kind === 'door')
+    ) {
+      this.clearHover()
+      return
+    }
 
     const rig = this.freezerRigs.find((r) => r.freezer.id === userData.freezerId)
     if (!rig) return

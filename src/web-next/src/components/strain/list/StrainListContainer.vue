@@ -29,6 +29,7 @@
           @shiftSelect="handleShiftSelect"
           @viewDetail="handleViewDetail"
           @deleteRow="handleDeleteRow"
+          @locateSample="handleLocateSample"
           @sort="key => strainStore.toggleSort(key)"
         />
         
@@ -55,7 +56,9 @@
 
 <script setup lang="ts">
 import { ref, computed, reactive } from 'vue'
+import { useRouter } from 'vue-router'
 import { useStrainStore, type StrainRecord } from '../../../stores/strain'
+import { parseTubeSlotLabels } from '../../../stores/strain/freezerNaming'
 import { useAppStore } from '../../../stores/app'
 import { useConfirmDialog } from '../../../composables/useConfirmDialog'
 import StrainListAdvancedSearch from './StrainListAdvancedSearch.vue'
@@ -66,6 +69,12 @@ const RENDER_LIMIT = 2000
 const strainStore = useStrainStore()
 const appStore = useAppStore()
 const confirmDialog = useConfirmDialog()
+let router: ReturnType<typeof useRouter> | undefined
+try {
+  router = useRouter()
+} catch {
+  router = undefined
+}
 
 const showAdvancedSearch = ref(false)
 
@@ -194,6 +203,27 @@ function handleRowClick(record: StrainRecord) {
 
 function handleViewDetail(record: StrainRecord) {
   strainStore.setActiveRecord(record)
+}
+
+function handleLocateSample(record: StrainRecord): void {
+  if (!record.freezerId || !record.boxId) return
+  strainStore.requestLocateIn3D({
+    mode: 'single',
+    target: {
+      freezerId: record.freezerId,
+      shelfId: record.shelfId,
+      cabinetId: record.cabinetId,
+      drawerId: record.drawerId,
+      boxId: record.boxId,
+      position: record.position,
+      positions: parseTubeSlotLabels(record.position, record.metadata),
+      sampleCode: record.sampleCode,
+      species: record.species,
+    },
+  })
+  if (router && typeof router.push === 'function') {
+    void router.push('/strain/storage')
+  }
 }
 
 async function handleDeleteRow(id: string) {

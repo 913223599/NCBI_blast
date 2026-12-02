@@ -60,6 +60,146 @@ export interface PreservationDraftInput {
   sequence?: string
 }
 
+export type PhysicalBindingMode = 'auto' | 'rack' | 'box' | 'logical_only'
+
+export interface ManualPhysicalBindingSpec {
+  mode: PhysicalBindingMode
+  freezer_id?: string | null
+  shelf_id?: string | null
+  cabinet_id?: string | null
+  drawer_id?: string | null
+  physical_box_id?: string | null
+  rename_cabinet_to_genus?: boolean
+}
+
+export interface PhysicalBoxBinding {
+  logical_box_code: string
+  genus_code: string
+  item_count: number
+  tube_count: number
+  match_mode: string
+  freezer_id: string | null
+  freezer_name: string | null
+  shelf_id: string | null
+  shelf_name: string | null
+  cabinet_id: string | null
+  cabinet_name: string | null
+  drawer_id: string | null
+  drawer_name: string | null
+  physical_box_id: string | null
+  physical_box_name: string | null
+  target_box_name: string
+  will_rename_box: boolean
+  will_rename_cabinet: boolean
+  physical_conflict: boolean
+  conflict_slots: string[]
+  path_display: string
+}
+
+export interface FreezerBindingBoxOption {
+  id: string
+  name: string
+  rows?: number
+  cols?: number
+  total_slots?: number
+  occupied_slots?: number
+  free_slots?: number
+}
+
+export interface FreezerBindingDrawerOption {
+  id: string
+  name: string
+  boxes: FreezerBindingBoxOption[]
+}
+
+export interface FreezerBindingCabinetOption {
+  id: string
+  name: string
+  drawers: FreezerBindingDrawerOption[]
+}
+
+export interface FreezerBindingShelfOption {
+  id: string
+  name: string
+  cabinets: FreezerBindingCabinetOption[]
+}
+
+export interface FreezerBindingOption {
+  id: string
+  name: string
+  model?: string
+  location?: string
+  shelves: FreezerBindingShelfOption[]
+}
+
+export interface PreservationTourStopItem {
+  record_id: string
+  sample_code: string
+  species: string
+  position: string
+  tube_slots: string[]
+}
+
+export interface PreservationTourStop {
+  freezer_id: string
+  freezer_name: string
+  shelf_id: string
+  cabinet_id: string
+  cabinet_name: string
+  drawer_id: string
+  drawer_name: string
+  box_id: string
+  box_name: string
+  slots: string[]
+  items: PreservationTourStopItem[]
+}
+
+export interface ClaimLegacyPreviewBoxMapping {
+  drawer_id: string
+  drawer_name: string
+  physical_box_id: string
+  old_box_name: string
+  target_box_name: string
+  logical_box_code?: string
+  sample_count?: number
+  occupied_slots?: number
+  will_rename: boolean
+  conflict?: boolean
+  conflict_slots?: string[]
+}
+
+export interface ClaimLegacyPreviewResponse {
+  freezer_id: string
+  freezer_name?: string
+  shelf_id: string
+  shelf_name?: string
+  cabinet_id: string
+  old_cabinet_name?: string
+  target_cabinet_name?: string
+  genus_code?: string
+  will_rename_cabinet?: boolean
+  box_mappings: ClaimLegacyPreviewBoxMapping[]
+  matched_records_count?: number
+  updated_records_count?: number
+  warnings?: string[]
+  success?: boolean
+  error?: string
+}
+
+export interface ClaimLegacyCommitResponse {
+  ok?: boolean
+  freezer_id?: string
+  shelf_id?: string
+  cabinet_id?: string
+  renamed_cabinet?: boolean
+  renamed_boxes?: number
+  updated_records?: number
+  box_mappings?: ClaimLegacyPreviewBoxMapping[]
+  message?: string
+  success?: boolean
+  error?: string
+}
+
 export interface PreservationPlanItem extends PreservationDraftInput {
   index: number
   matched: boolean
@@ -80,6 +220,7 @@ export interface PreservationPlanItem extends PreservationDraftInput {
   storage_date: string
   is_verified: string
   is_sequenced: string
+  physical_binding?: PhysicalBoxBinding | null
 }
 
 export interface PreservationPlanResponse {
@@ -89,6 +230,8 @@ export interface PreservationPlanResponse {
   remote_warning?: string | null
   rules: GenusRuleItem[]
   items: PreservationPlanItem[]
+  freezer_options?: FreezerBindingOption[]
+  box_bindings?: PhysicalBoxBinding[]
   success?: boolean
   error?: string
 }
@@ -148,6 +291,7 @@ export interface PreservationCommitResponse {
   items?: PreservationBatchItemRecord[]
   label_print_payload?: LabelPrintPayload
   tsv_by_sheet?: Record<string, string>
+  physical_tour_stops?: PreservationTourStop[]
   remote_result?: {
     ok: boolean
     verified: boolean
@@ -208,6 +352,7 @@ export const biobankPreservationDomain = {
     connector_id?: string | null
     refresh_remote?: boolean
     items: PreservationDraftInput[]
+    physical_bindings?: Record<string, ManualPhysicalBindingSpec>
   }): Promise<PreservationPlanResponse> {
     return await apiPost<PreservationPlanResponse>('/api/biobank/preservation/plan', payload)
   },
@@ -217,8 +362,35 @@ export const biobankPreservationDomain = {
     source_module: string
     sync_to_remote: boolean
     items: PreservationPlanItem[]
+    physical_bindings?: Record<string, ManualPhysicalBindingSpec>
   }): Promise<PreservationCommitResponse> {
     return await apiPost<PreservationCommitResponse>('/api/biobank/preservation/commit', payload)
+  },
+
+  async previewClaimLegacyToFreezer(payload: {
+    freezer_id: string
+    shelf_id: string
+    cabinet_id: string
+    genus_code?: string
+    rename_cabinet?: boolean
+  }): Promise<ClaimLegacyPreviewResponse> {
+    return await apiPost<ClaimLegacyPreviewResponse>(
+      '/api/biobank/preservation/claim-legacy/preview',
+      payload,
+    )
+  },
+
+  async commitClaimLegacyToFreezer(payload: {
+    freezer_id: string
+    shelf_id: string
+    cabinet_id: string
+    genus_code?: string
+    rename_cabinet?: boolean
+  }): Promise<ClaimLegacyCommitResponse> {
+    return await apiPost<ClaimLegacyCommitResponse>(
+      '/api/biobank/preservation/claim-legacy/commit',
+      payload,
+    )
   },
 
   async listPreservationBatches(limit = 30): Promise<{

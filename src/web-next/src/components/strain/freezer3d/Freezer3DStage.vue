@@ -162,6 +162,87 @@
         </div>
       </div>
 
+      <!-- 批量入库 3D 巡览 HUD 浮条 -->
+      <section
+        v-if="batchTourStops.length > 0 && currentTourStop"
+        class="freezer3d-tour-hud"
+        data-testid="freezer3d-tour-hud"
+        aria-label="批量入库 3D 巡览控制台"
+      >
+        <div class="freezer3d-tour-header">
+          <div class="freezer3d-tour-title-row">
+            <span class="freezer3d-tour-badge">{{ batchTourTitle || '批量入库巡览' }}</span>
+            <span class="freezer3d-tour-summary" data-testid="freezer3d-tour-summary">
+              第 {{ currentTourStopIndex + 1 }} / {{ batchTourStops.length }} 盒 ·
+              {{ currentTourStop.freezer_name }} /
+              {{ currentTourStop.cabinet_name || currentTourStop.drawer_name }} /
+              {{ currentTourStop.box_name }} ·
+              {{ currentTourStop.items.length }} 株 {{ currentTourStop.slots.length }} 管
+            </span>
+          </div>
+          <div class="freezer3d-tour-actions">
+            <template v-if="batchTourStops.length > 1">
+              <button
+                type="button"
+                class="freezer3d-tour-btn"
+                data-testid="freezer3d-tour-prev-btn"
+                @click="prevTourStop"
+              >
+                上一盒
+              </button>
+              <button
+                type="button"
+                class="freezer3d-tour-btn"
+                data-testid="freezer3d-tour-next-btn"
+                @click="nextTourStop"
+              >
+                下一盒
+              </button>
+              <button
+                type="button"
+                class="freezer3d-tour-btn"
+                :class="{ 'is-active': tourAutoPlaying }"
+                data-testid="freezer3d-tour-autoplay-btn"
+                @click="toggleTourAutoPlay"
+              >
+                {{ tourAutoPlaying ? '暂停' : '自动巡览' }}
+              </button>
+            </template>
+            <button
+              type="button"
+              class="freezer3d-tour-btn is-danger"
+              data-testid="freezer3d-tour-stop-btn"
+              @click="stopBatchTour"
+            >
+              结束巡览
+            </button>
+          </div>
+        </div>
+
+        <div v-if="currentTourStop.items.length > 0" class="freezer3d-tour-chips">
+          <button
+            type="button"
+            class="freezer3d-tour-chip"
+            :class="{ 'is-active': tourFocusedRecordId === null }"
+            data-testid="freezer3d-tour-all-btn"
+            @click="focusTourItem(null)"
+          >
+            全部新管 ({{ currentTourStop.slots.length }})
+          </button>
+          <button
+            v-for="item in currentTourStop.items"
+            :key="item.record_id"
+            type="button"
+            class="freezer3d-tour-chip"
+            :class="{ 'is-active': tourFocusedRecordId === item.record_id }"
+            :title="`${item.sample_code} · ${item.species || '-'} · ${item.position}`"
+            @click="focusTourItem(item)"
+          >
+            {{ item.sample_code }}
+          </button>
+        </div>
+      </section>
+
       <!-- 左右切换冰箱悬浮按钮 -->
       <div class="freezer3d-nav-cluster is-left">
         <button
@@ -309,7 +390,10 @@
                 :key="box.id"
                 type="button"
                 class="freezer3d-rail-btn"
-                :class="{ 'is-active': sceneState.boxId === box.id }"
+                :class="{
+                  'is-active': sceneState.boxId === box.id,
+                  'is-empty-box': isBoxEmpty(box),
+                }"
                 @click="openBox(activeShelf!.id, activeCabinet.id, drawer.id, box.id)"
               >
                 {{ box.name }}
@@ -524,7 +608,13 @@
         <template v-else-if="hoverInfo.kind === 'box'">
           <div class="freezer3d-tooltip-title">{{ hoverInfo.boxName || '冻存盒' }}</div>
           <div class="freezer3d-tooltip-meta">{{ hoverInfo.freezerName }}</div>
-          <div v-if="hoverInfo.totalCount" class="freezer3d-tooltip-badge">
+          <div
+            v-if="(hoverInfo.occupiedCount ?? 0) === 0"
+            class="freezer3d-tooltip-badge"
+          >
+            空盒位（默认空置）· 点击放置并开盒入库
+          </div>
+          <div v-else-if="hoverInfo.totalCount" class="freezer3d-tooltip-badge">
             已用 {{ hoverInfo.occupiedCount ?? 0 }} / {{ hoverInfo.totalCount }}
           </div>
         </template>
@@ -586,6 +676,10 @@ import {
   ref,
   watch,
 } from 'vue'
+import type {
+  PreservationTourStop,
+  PreservationTourStopItem,
+} from '../../../bridge/domains/biobankPreservation'
 import { useAppStore } from '../../../stores/app'
 import { useStrainStore } from '../../../stores/strain'
 import { shouldSubmitOnEnter } from '../../../utils/ime'
@@ -619,6 +713,9 @@ export interface LocateSampleTarget {
   drawerId?: string
   boxId: string
   position?: string
+  positions?: string[]
+  sampleCode?: string
+  species?: string
 }
 
 const props = defineProps<{
@@ -652,9 +749,17 @@ const rackRenameInput = ref('')
 const rackSyncBoxPrefix = ref(false)
 const boxRenameInput = ref('')
 
+const batchTourStops = ref<PreservationTourStop[]>([])
+const batchTourTitle = ref('')
+const currentTourStopIndex = ref(0)
+const tourFocusedRecordId = ref<string | null>(null)
+const tourAutoPlaying = ref(false)
+
 let controller: Freezer3DSceneController | null = null
 let motionMediaQuery: MediaQueryList | null = null
 let isKeyboardBound = false
+let tourTimerId: ReturnType<typeof setInterval> | null = null
+let pendingTourDropIn = false
 
 const activeFreezers = computed<Freezer[]>(() => {
   if (demoMode.value && demoBundle.value) {
@@ -705,6 +810,11 @@ const activeDrawer = computed<FreezerDrawer | null>(() => {
 const activeBox = computed<FreezerBox | null>(() => {
   if (!activeDrawer.value || !sceneState.value.boxId) return null
   return activeDrawer.value.boxes.find((b) => b.id === sceneState.value.boxId) ?? null
+})
+
+const currentTourStop = computed<PreservationTourStop | null>(() => {
+  if (batchTourStops.value.length === 0) return null
+  return batchTourStops.value[currentTourStopIndex.value] ?? null
 })
 
 const tooltipStyle = computed(() => {
@@ -802,6 +912,10 @@ function togglePause(): void {
   controller?.setPaused(userPaused.value)
 }
 
+function isBoxEmpty(box: FreezerBox): boolean {
+  return !box.positions.some((p) => p.occupied)
+}
+
 function toggleQuickRail(): void {
   quickRailCollapsed.value = !quickRailCollapsed.value
   controller?.setRightPanelCollapsed(quickRailCollapsed.value)
@@ -885,7 +999,10 @@ function handleBreadcrumbDrawer(): void {
 }
 
 function handleBreadcrumbBox(): void {
-  if (sceneState.value.stage === 'box_open' && sceneState.value.highlightPosition) {
+  if (
+    sceneState.value.stage === 'box_open' &&
+    (sceneState.value.highlightPosition || (sceneState.value.highlightPositions?.length ?? 0) > 0)
+  ) {
     dispatchAction({
       type: 'open_box',
       shelfId: sceneState.value.shelfId ?? '',
@@ -931,7 +1048,129 @@ function locateSample(target: LocateSampleTarget): void {
     drawerId: target.drawerId ?? null,
     boxId: target.boxId,
     position: target.position ?? null,
+    positions: target.positions,
   })
+}
+
+function clearTourTimer(): void {
+  if (tourTimerId !== null) {
+    clearInterval(tourTimerId)
+    tourTimerId = null
+  }
+}
+
+function focusTourStop(stopIndex: number, triggerDrop = true): void {
+  const total = batchTourStops.value.length
+  if (total === 0) return
+  const safeIdx = ((stopIndex % total) + total) % total
+  currentTourStopIndex.value = safeIdx
+  tourFocusedRecordId.value = null
+
+  const stop = batchTourStops.value[safeIdx]
+  if (!stop) return
+
+  locateSample({
+    freezerId: stop.freezer_id,
+    shelfId: stop.shelf_id || undefined,
+    cabinetId: stop.cabinet_id || undefined,
+    drawerId: stop.drawer_id || undefined,
+    boxId: stop.box_id,
+    position: stop.slots[0],
+    positions: [...stop.slots],
+  })
+
+  if (triggerDrop) {
+    if (controller) {
+      controller.triggerBatchDropIn()
+    } else {
+      pendingTourDropIn = true
+    }
+  }
+}
+
+function focusTourItem(item: PreservationTourStopItem | null): void {
+  const stop = currentTourStop.value
+  if (!stop) return
+  if (!item) {
+    tourFocusedRecordId.value = null
+    locateSample({
+      freezerId: stop.freezer_id,
+      shelfId: stop.shelf_id || undefined,
+      cabinetId: stop.cabinet_id || undefined,
+      drawerId: stop.drawer_id || undefined,
+      boxId: stop.box_id,
+      position: stop.slots[0],
+      positions: [...stop.slots],
+    })
+    return
+  }
+
+  tourFocusedRecordId.value = item.record_id
+  const slots =
+    item.tube_slots.length > 0
+      ? [...item.tube_slots]
+      : item.position
+        ? [item.position]
+        : []
+  locateSample({
+    freezerId: stop.freezer_id,
+    shelfId: stop.shelf_id || undefined,
+    cabinetId: stop.cabinet_id || undefined,
+    drawerId: stop.drawer_id || undefined,
+    boxId: stop.box_id,
+    position: slots[0] ?? item.position,
+    positions: slots,
+    sampleCode: item.sample_code,
+    species: item.species,
+  })
+}
+
+function prevTourStop(): void {
+  focusTourStop(currentTourStopIndex.value - 1, true)
+}
+
+function nextTourStop(): void {
+  focusTourStop(currentTourStopIndex.value + 1, true)
+}
+
+function toggleTourAutoPlay(): void {
+  if (batchTourStops.value.length <= 1) return
+  if (tourAutoPlaying.value) {
+    clearTourTimer()
+    tourAutoPlaying.value = false
+    return
+  }
+  tourAutoPlaying.value = true
+  clearTourTimer()
+  tourTimerId = setInterval(() => {
+    focusTourStop(currentTourStopIndex.value + 1, true)
+  }, 4200)
+}
+
+function stopBatchTour(): void {
+  clearTourTimer()
+  tourAutoPlaying.value = false
+  tourFocusedRecordId.value = null
+  batchTourStops.value = []
+  batchTourTitle.value = ''
+  currentTourStopIndex.value = 0
+  pendingTourDropIn = false
+}
+
+function startBatchTour(stops: PreservationTourStop[], title?: string): void {
+  clearTourTimer()
+  tourAutoPlaying.value = false
+  tourFocusedRecordId.value = null
+  pendingTourDropIn = false
+  if (!Array.isArray(stops) || stops.length === 0) {
+    batchTourStops.value = []
+    batchTourTitle.value = ''
+    currentTourStopIndex.value = 0
+    return
+  }
+  batchTourStops.value = stops
+  batchTourTitle.value = String(title || '').trim() || '批量入库巡览'
+  focusTourStop(0, true)
 }
 
 function stepBackStage(): boolean {
@@ -1003,6 +1242,10 @@ function ensureControllerReady(): void {
     controller.setRightPanelCollapsed(quickRailCollapsed.value)
   }
   syncSceneData()
+  if (pendingTourDropIn && controller) {
+    pendingTourDropIn = false
+    controller.triggerBatchDropIn()
+  }
 }
 
 function syncSceneData(): void {
@@ -1181,17 +1424,160 @@ onActivated(() => {
 
 onDeactivated(() => {
   unbindKeyboard()
+  clearTourTimer()
+  tourAutoPlaying.value = false
   hoverInfo.value = null
   controller?.setPaused(true)
 })
 
 onBeforeUnmount(() => {
   unbindKeyboard()
+  clearTourTimer()
+  tourAutoPlaying.value = false
   cleanupReducedMotionObserver()
   disposeController()
 })
 
-defineExpose({ locateSample })
+defineExpose({ locateSample, startBatchTour })
 </script>
 
 <style scoped src="./freezer3d.css"></style>
+
+<style scoped>
+.freezer3d-tour-hud {
+  position: absolute;
+  top: 64px;
+  left: 14px;
+  max-width: min(600px, calc(100% - 280px));
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(8px);
+  border: 1px solid #cbd5e1;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.1);
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.freezer3d-tour-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.freezer3d-tour-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.freezer3d-tour-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #dbeafe;
+  color: #1d4ed8;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.freezer3d-tour-summary {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #1e293b;
+}
+
+.freezer3d-tour-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.freezer3d-tour-btn {
+  min-block-size: 24px;
+  padding: 2px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #f8fafc;
+  color: #334155;
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.freezer3d-tour-btn:hover {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.freezer3d-tour-btn.is-active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
+.freezer3d-tour-btn.is-danger:hover {
+  background: #fef2f2;
+  border-color: #fca5a5;
+  color: #b91c1c;
+}
+
+.freezer3d-tour-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.freezer3d-tour-chip {
+  min-block-size: 22px;
+  padding: 2px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  background: #ffffff;
+  color: #334155;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.freezer3d-tour-chip:hover {
+  border-color: #38bdf8;
+  color: #0369a1;
+}
+
+.freezer3d-tour-chip.is-active {
+  background: #0ea5e9;
+  border-color: #0284c7;
+  color: #ffffff;
+}
+
+.freezer3d-rail-btn.is-empty-box {
+  border-style: dashed;
+  border-color: #cbd5e1;
+  background: rgba(248, 250, 252, 0.72);
+  color: #64748b;
+}
+
+.freezer3d-rail-btn.is-empty-box:hover {
+  border-color: #93c5fd;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.freezer3d-rail-btn.is-empty-box.is-active {
+  border-style: solid;
+  border-color: #2563eb;
+  background: #2563eb;
+  color: #ffffff;
+}
+</style>

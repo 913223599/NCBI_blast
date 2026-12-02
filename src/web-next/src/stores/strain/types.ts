@@ -1,6 +1,23 @@
 /**
  * Strain Store 类型定义
  */
+import type { PreservationTourStop } from '../../bridge/domains/biobankPreservation'
+
+export interface Freezer3DLocateTarget {
+  freezerId: string
+  shelfId?: string
+  cabinetId?: string
+  drawerId?: string
+  boxId: string
+  position?: string
+  positions?: string[]
+  sampleCode?: string
+  species?: string
+}
+
+export type Freezer3DLocateRequest =
+  | { mode: 'single'; target: Freezer3DLocateTarget }
+  | { mode: 'batch_tour'; stops: PreservationTourStop[]; title?: string }
 
 /** 样本分类枚举 */
 export type SampleCategory = 

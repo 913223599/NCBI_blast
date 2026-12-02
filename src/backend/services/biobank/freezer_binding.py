@@ -1,0 +1,1173 @@
+# -*- coding: utf-8 -*-
+"""
+Biobank 物理冰箱坐标解析、属码架顺延匹配、事务落盘与存量认领服务。
+
+职责：
+- 统一多孔位标签归一化与逻辑盒号解析（与前端 freezerNaming.ts 对齐）；
+- 构造前端物理冰箱级联选项树；
+- 在预检阶段按 exact_box / rack_auto_slot / manual_rack / manual_box / logical_only 解析物理绑定并检测孔位冲突；
+- 在提交事务内同步回写 freezers.structure JSON 并聚类生成 physical_tour_stops；
+- 提供属码架存量无坐标记录的只读预览与原子认领。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
+
+_RANGE_SUFFIX_RE = re.compile(r"(\d{1,3})\s*[~-]\s*(\d{1,3})$")
+_COMMA_LIST_SUFFIX_RE = re.compile(
+    r"(?:^|[\s-])([A-Za-z]{0,2}\d{1,3}(?:\s*,\s*[A-Za-z]{0,2}\d{1,3})+)$"
+)
+_SINGLE_SLOT_SUFFIX_RE = re.compile(r"(?:^|[\s-])([A-Za-z]{0,2}\d{1,3})$")
+_LOGICAL_BOX_SPLIT_RE = re.compile(
+    r"^(.+?)-(\d{1,3}\s*[~-]\s*\d{1,3}|[A-Z]{0,2}\d{1,3}(?:\s*,\s*[A-Z]{0,2}\d{1,3})*)$"
+)
+_CABINET_GENUS_RE = re.compile(r"^([A-Za-z]{4}|ZJ)(?:[^A-Za-z]|$)")
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def normalize_slot_label(label: str) -> str:
+    """归一化单孔位标签：纯数字且小于 100 补两位前导零，非纯数字去空白转大写。"""
+    raw = str(label or "").strip()
+    if not raw:
+        return ""
+    compact = re.sub(r"\s+", "", raw)
+    if compact.isdigit():
+        num = int(compact)
+        return f"{num:02d}" if num < 100 else str(num)
+    return compact.upper()
+
+
+def parse_tube_slot_labels(
+    position: Optional[str],
+    metadata: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    """解析冻存管孔位标签列表，优先读取 metadata.tubeSlots / tube_slots，否则解析 position。"""
+    if isinstance(metadata, dict):
+        raw_slots = metadata.get("tubeSlots") or metadata.get("tube_slots")
+        if isinstance(raw_slots, list):
+            normalized = [
+                norm
+                for item in raw_slots
+                if (norm := normalize_slot_label(str(item or "")))
+            ]
+            if normalized:
+                return normalized
+
+    pos_text = str(position or "").strip()
+    if not pos_text:
+        return []
+
+    m_range = _RANGE_SUFFIX_RE.search(pos_text)
+    if m_range:
+        start = int(m_range.group(1))
+        end = int(m_range.group(2))
+        if 0 <= (end - start) <= 12:
+            return [normalize_slot_label(str(num)) for num in range(start, end + 1)]
+
+    m_list = _COMMA_LIST_SUFFIX_RE.search(pos_text)
+    if m_list:
+        tokens = [
+            norm
+            for part in m_list.group(1).split(",")
+            if (norm := normalize_slot_label(part))
+        ]
+        if tokens:
+            return tokens
+
+    m_single = _SINGLE_SLOT_SUFFIX_RE.search(pos_text)
+    if m_single:
+        slot = normalize_slot_label(m_single.group(1))
+        return [slot] if slot else []
+
+    fallback = normalize_slot_label(pos_text)
+    return [fallback] if fallback else []
+
+
+def extract_logical_box_code(
+    position: Optional[str],
+    box_id: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> str:
+    """提取逻辑冻存盒号（如 HJBV-AA），优先取 metadata.boxCode，否则剥离孔位后缀或回退 box_id。"""
+    if isinstance(metadata, dict):
+        meta_box = str(metadata.get("boxCode") or "").strip().upper()
+        if meta_box:
+            return meta_box
+
+    pos_text = str(position or "").strip().upper()
+    if pos_text:
+        matched = _LOGICAL_BOX_SPLIT_RE.match(pos_text)
+        if matched:
+            prefix = matched.group(1).strip().upper()
+            if prefix:
+                return prefix
+
+    return str(box_id or "").strip().upper()
+
+
+def _parse_shelves_json(raw_structure: Any, freezer_id: str) -> List[Dict[str, Any]]:
+    if isinstance(raw_structure, list):
+        return raw_structure
+    if isinstance(raw_structure, dict):
+        shelves = raw_structure.get("shelves")
+        return shelves if isinstance(shelves, list) else []
+    if not raw_structure:
+        return []
+    try:
+        parsed = json.loads(str(raw_structure))
+    except (json.JSONDecodeError, TypeError) as exc:
+        logger.warning("解析冰箱 %s 的 structure JSON 失败，已降级为空结构: %s", freezer_id, exc)
+        return []
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict) and isinstance(parsed.get("shelves"), list):
+        return parsed["shelves"]
+    return []
+
+
+def load_freezers_rows(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    """从 freezers 表加载全量冰箱及解析后的 shelves 结构。"""
+    rows = conn.execute(
+        "SELECT id, name, model, location, structure, updated_at FROM freezers ORDER BY rowid ASC"
+    ).fetchall()
+    freezers: List[Dict[str, Any]] = []
+    for row in rows:
+        fid = str(row["id"])
+        freezers.append(
+            {
+                "id": fid,
+                "name": str(row["name"] or ""),
+                "model": str(row["model"] or ""),
+                "location": str(row["location"] or ""),
+                "shelves": _parse_shelves_json(row["structure"], fid),
+                "updated_at": row["updated_at"],
+            }
+        )
+    return freezers
+
+
+def build_freezer_binding_options(freezers: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """构造前端物理冰箱级联选择器所需的树形结构。"""
+    options: List[Dict[str, Any]] = []
+    for freezer in freezers:
+        shelves_out: List[Dict[str, Any]] = []
+        for shelf in freezer.get("shelves") or []:
+            cabs_out: List[Dict[str, Any]] = []
+            for cabinet in shelf.get("cabinets") or []:
+                drawers_out: List[Dict[str, Any]] = []
+                for drawer in cabinet.get("drawers") or []:
+                    boxes_out: List[Dict[str, Any]] = []
+                    for box in drawer.get("boxes") or []:
+                        positions = box.get("positions") or []
+                        rows = int(box.get("rows") or 10)
+                        cols = int(box.get("cols") or 10)
+                        occupied_count = sum(1 for pos in positions if pos.get("occupied"))
+                        total_count = len(positions) if positions else (rows * cols)
+                        boxes_out.append(
+                            {
+                                "id": str(box.get("id") or ""),
+                                "name": str(box.get("name") or ""),
+                                "rows": rows,
+                                "cols": cols,
+                                "occupied_count": occupied_count,
+                                "total_count": total_count,
+                            }
+                        )
+                    drawers_out.append(
+                        {
+                            "id": str(drawer.get("id") or ""),
+                            "name": str(drawer.get("name") or ""),
+                            "boxes": boxes_out,
+                        }
+                    )
+                cabs_out.append(
+                    {
+                        "id": str(cabinet.get("id") or ""),
+                        "name": str(cabinet.get("name") or ""),
+                        "drawers": drawers_out,
+                    }
+                )
+            shelves_out.append(
+                {
+                    "id": str(shelf.get("id") or ""),
+                    "name": str(shelf.get("name") or ""),
+                    "cabinets": cabs_out,
+                }
+            )
+        options.append(
+            {
+                "id": str(freezer.get("id") or ""),
+                "name": str(freezer.get("name") or ""),
+                "model": str(freezer.get("model") or ""),
+                "location": str(freezer.get("location") or ""),
+                "shelves": shelves_out,
+            }
+        )
+    return options
+
+
+def _iter_cabinet_entries(freezers: Sequence[Dict[str, Any]]) -> Iterable[Dict[str, Any]]:
+    for freezer in freezers:
+        for shelf in freezer.get("shelves") or []:
+            for cabinet in shelf.get("cabinets") or []:
+                yield {
+                    "freezer": freezer,
+                    "shelf": shelf,
+                    "cabinet": cabinet,
+                    "freezer_id": str(freezer.get("id") or ""),
+                    "shelf_id": str(shelf.get("id") or ""),
+                    "cabinet_id": str(cabinet.get("id") or ""),
+                }
+
+
+def _iter_box_entries_in_cabinet(cab_entry: Dict[str, Any]) -> Iterable[Dict[str, Any]]:
+    cabinet = cab_entry["cabinet"]
+    for drawer in cabinet.get("drawers") or []:
+        for box in drawer.get("boxes") or []:
+            yield {
+                **cab_entry,
+                "drawer": drawer,
+                "box": box,
+                "drawer_id": str(drawer.get("id") or ""),
+                "box_id": str(box.get("id") or ""),
+                "box_key": (cab_entry["freezer_id"], str(box.get("id") or "")),
+            }
+
+
+def _iter_all_box_entries(freezers: Sequence[Dict[str, Any]]) -> Iterable[Dict[str, Any]]:
+    for cab_entry in _iter_cabinet_entries(freezers):
+        yield from _iter_box_entries_in_cabinet(cab_entry)
+
+
+def _is_box_empty(
+    box: Dict[str, Any],
+    box_key: Tuple[str, str],
+    batch_claimed_boxes: set[Tuple[str, str]],
+) -> bool:
+    if box_key in batch_claimed_boxes:
+        return False
+    positions = box.get("positions") or []
+    return not any(bool(pos.get("occupied")) for pos in positions)
+
+
+def _format_path_display(
+    freezer_name: str,
+    shelf_name: str,
+    cabinet_name: str,
+    drawer_name: str,
+    box_name: str,
+) -> str:
+    return " / ".join(
+        part for part in (freezer_name, shelf_name, cabinet_name, drawer_name, box_name) if part
+    )
+
+
+def _check_box_slot_conflicts(
+    box: Dict[str, Any],
+    box_key: Tuple[str, str],
+    group_items: Sequence[Dict[str, Any]],
+    batch_claimed_slots: Dict[Tuple[str, str], set[str]],
+) -> Tuple[List[str], List[List[str]], Optional[str]]:
+    """校验物理盒孔位是否存在、已被 DB 占用或同批次重复分配。"""
+    pos_map: Dict[str, Dict[str, Any]] = {}
+    for pos in box.get("positions") or []:
+        norm = normalize_slot_label(str(pos.get("label") or ""))
+        if norm:
+            pos_map[norm] = pos
+
+    claimed_set = batch_claimed_slots.setdefault(box_key, set())
+    group_conflicts: List[str] = []
+    per_item_conflicts: List[List[str]] = []
+    missing_slot_item = False
+
+    for item in group_items:
+        slots = item["tube_slots"]
+        item_bad: List[str] = []
+        if not slots:
+            missing_slot_item = True
+        for slot in slots:
+            pos_entry = pos_map.get(slot)
+            if pos_entry is None or bool(pos_entry.get("occupied")) or slot in claimed_set:
+                item_bad.append(slot)
+                if slot not in group_conflicts:
+                    group_conflicts.append(slot)
+        per_item_conflicts.append(item_bad)
+
+    if group_conflicts:
+        reason = f"目标物理盒孔位冲突或缺失: {', '.join(group_conflicts)}"
+        return group_conflicts, per_item_conflicts, reason
+    if missing_slot_item:
+        return [], per_item_conflicts, "待分配条目缺少有效孔位编号"
+
+    for item in group_items:
+        claimed_set.update(item["tube_slots"])
+    return [], per_item_conflicts, None
+
+
+def _is_box_name_taken(
+    target_name: str,
+    exclude_key: Tuple[str, str],
+    all_box_names: Dict[Tuple[str, str], str],
+    planned_box_names: Dict[Tuple[str, str], str],
+) -> bool:
+    upper_target = target_name.upper()
+    for b_key, b_name in all_box_names.items():
+        if b_key == exclude_key:
+            continue
+        effective = planned_box_names.get(b_key, b_name).upper()
+        if effective == upper_target:
+            return True
+    return False
+
+
+def _find_box_entry(
+    all_boxes: Sequence[Dict[str, Any]],
+    freezer_id: str,
+    physical_box_id: str,
+    shelf_id: Optional[str] = None,
+    cabinet_id: Optional[str] = None,
+    drawer_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    for entry in all_boxes:
+        if entry["freezer_id"] != freezer_id or entry["box_id"] != physical_box_id:
+            continue
+        if shelf_id and entry["shelf_id"] != shelf_id:
+            continue
+        if cabinet_id and entry["cabinet_id"] != cabinet_id:
+            continue
+        if drawer_id and entry["drawer_id"] != drawer_id:
+            continue
+        return entry
+    return None
+
+
+def _find_cabinet_entry(
+    all_cabinets: Sequence[Dict[str, Any]],
+    freezer_id: str,
+    shelf_id: str,
+    cabinet_id: str,
+) -> Optional[Dict[str, Any]]:
+    for entry in all_cabinets:
+        if (
+            entry["freezer_id"] == freezer_id
+            and entry["shelf_id"] == shelf_id
+            and entry["cabinet_id"] == cabinet_id
+        ):
+            return entry
+    return None
+
+
+def _find_matching_box_in_cabinet(
+    cab_entry: Dict[str, Any],
+    logical_box_code: str,
+    batch_claimed_boxes: set[Tuple[str, str]],
+    planned_box_names: Dict[Tuple[str, str], str],
+) -> Optional[Dict[str, Any]]:
+    """先在目标架找逻辑同名物理盒，否则按抽屉与盒序找首个全空物理盒。"""
+    upper_code = logical_box_code.upper()
+    cab_boxes = list(_iter_box_entries_in_cabinet(cab_entry))
+    for entry in cab_boxes:
+        eff_name = planned_box_names.get(entry["box_key"], str(entry["box"].get("name") or "")).strip().upper()
+        if eff_name == upper_code:
+            return entry
+    for entry in cab_boxes:
+        if _is_box_empty(entry["box"], entry["box_key"], batch_claimed_boxes):
+            return entry
+    return None
+
+
+def _find_auto_genus_box(
+    all_cabinets: Sequence[Dict[str, Any]],
+    genus_code: str,
+    batch_claimed_boxes: set[Tuple[str, str]],
+    planned_cabinet_names: Dict[Tuple[str, str], str],
+    planned_box_names: Dict[Tuple[str, str], str],
+) -> Optional[Dict[str, Any]]:
+    if not genus_code:
+        return None
+    upper_genus = genus_code.upper()
+    exact_cabs: List[Dict[str, Any]] = []
+    prefix_cabs: List[Dict[str, Any]] = []
+    for cab_entry in all_cabinets:
+        cab_key = (cab_entry["freezer_id"], cab_entry["cabinet_id"])
+        cab_name = planned_cabinet_names.get(cab_key, str(cab_entry["cabinet"].get("name") or "")).strip().upper()
+        if cab_name == upper_genus:
+            exact_cabs.append(cab_entry)
+            continue
+        has_prefix_box = any(
+            planned_box_names.get(b["box_key"], str(b["box"].get("name") or "")).strip().upper().startswith(f"{upper_genus}-")
+            for b in _iter_box_entries_in_cabinet(cab_entry)
+        )
+        if has_prefix_box:
+            prefix_cabs.append(cab_entry)
+
+    for cab_entry in (*exact_cabs, *prefix_cabs):
+        for box_entry in _iter_box_entries_in_cabinet(cab_entry):
+            if _is_box_empty(box_entry["box"], box_entry["box_key"], batch_claimed_boxes):
+                return box_entry
+    return None
+
+
+def _read_manual_param(manual: Dict[str, Any], snake_key: str, camel_key: str) -> Any:
+    if snake_key in manual and manual[snake_key] is not None:
+        return manual[snake_key]
+    return manual.get(camel_key)
+
+
+def _build_unassigned_binding(
+    logical_box_code: str,
+    genus_code: str,
+    match_mode: str,
+    group_items: Sequence[Dict[str, Any]],
+    *,
+    freezer_id: Optional[str] = None,
+    physical_conflict: bool = False,
+    conflict_reason: Optional[str] = None,
+) -> Tuple[Dict[str, Any], List[List[str]]]:
+    all_slots = [slot for it in group_items for slot in it["tube_slots"]]
+    path_text = (
+        conflict_reason
+        if conflict_reason
+        else ("仅逻辑入库（已跳过物理冰箱）" if match_mode == "logical_only" else "未匹配物理冰箱（仅逻辑入库）")
+    )
+    binding = {
+        "logical_box_code": logical_box_code,
+        "genus_code": genus_code,
+        "match_mode": match_mode,
+        "freezer_id": freezer_id,
+        "freezer_name": None,
+        "shelf_id": None,
+        "shelf_name": None,
+        "cabinet_id": None,
+        "cabinet_name": None,
+        "drawer_id": None,
+        "drawer_name": None,
+        "physical_box_id": None,
+        "physical_box_name": None,
+        "target_box_name": None,
+        "will_rename_box": False,
+        "will_rename_cabinet": False,
+        "target_cabinet_name": None,
+        "item_count": len(group_items),
+        "tube_count": len(all_slots),
+        "slots": all_slots,
+        "physical_conflict": physical_conflict,
+        "conflict_slots": [],
+        "conflict_reason": conflict_reason,
+        "path_display": path_text,
+    }
+    return binding, [[] for _ in group_items]
+
+
+def _finalize_matched_binding(
+    logical_box_code: str,
+    genus_code: str,
+    match_mode: str,
+    box_entry: Dict[str, Any],
+    group_items: Sequence[Dict[str, Any]],
+    all_box_names: Dict[Tuple[str, str], str],
+    planned_box_names: Dict[Tuple[str, str], str],
+    planned_cabinet_names: Dict[Tuple[str, str], str],
+    batch_claimed_boxes: set[Tuple[str, str]],
+    batch_claimed_slots: Dict[Tuple[str, str], set[str]],
+    *,
+    rename_cabinet_to_genus: bool = False,
+) -> Tuple[Dict[str, Any], List[List[str]]]:
+    freezer = box_entry["freezer"]
+    shelf = box_entry["shelf"]
+    cabinet = box_entry["cabinet"]
+    drawer = box_entry["drawer"]
+    box = box_entry["box"]
+    box_key = box_entry["box_key"]
+    cab_key = (box_entry["freezer_id"], box_entry["cabinet_id"])
+
+    raw_cab_name = planned_cabinet_names.get(cab_key, str(cabinet.get("name") or "")).strip()
+    will_rename_cabinet = bool(
+        rename_cabinet_to_genus and genus_code and raw_cab_name.upper() != genus_code.upper()
+    )
+    target_cabinet_name = genus_code.upper() if will_rename_cabinet else raw_cab_name
+    if will_rename_cabinet:
+        planned_cabinet_names[cab_key] = target_cabinet_name
+
+    current_box_name = planned_box_names.get(box_key, str(box.get("name") or "")).strip()
+    is_empty = _is_box_empty(box, box_key, batch_claimed_boxes)
+    name_taken = _is_box_name_taken(logical_box_code, box_key, all_box_names, planned_box_names)
+    will_rename_box = bool(
+        logical_box_code
+        and is_empty
+        and current_box_name.upper() != logical_box_code.upper()
+        and not name_taken
+    )
+    target_box_name = logical_box_code if will_rename_box else current_box_name
+    if will_rename_box:
+        planned_box_names[box_key] = target_box_name
+
+    batch_claimed_boxes.add(box_key)
+    conflict_slots, per_item_conflicts, conflict_reason = _check_box_slot_conflicts(
+        box,
+        box_key,
+        group_items,
+        batch_claimed_slots,
+    )
+    all_slots = [slot for it in group_items for slot in it["tube_slots"]]
+    path_display = _format_path_display(
+        str(freezer.get("name") or ""),
+        str(shelf.get("name") or ""),
+        target_cabinet_name,
+        str(drawer.get("name") or ""),
+        target_box_name,
+    )
+    binding = {
+        "logical_box_code": logical_box_code,
+        "genus_code": genus_code,
+        "match_mode": match_mode,
+        "freezer_id": box_entry["freezer_id"],
+        "freezer_name": str(freezer.get("name") or ""),
+        "shelf_id": box_entry["shelf_id"],
+        "shelf_name": str(shelf.get("name") or ""),
+        "cabinet_id": box_entry["cabinet_id"],
+        "cabinet_name": str(cabinet.get("name") or ""),
+        "drawer_id": box_entry["drawer_id"],
+        "drawer_name": str(drawer.get("name") or ""),
+        "physical_box_id": box_entry["box_id"],
+        "physical_box_name": str(box.get("name") or ""),
+        "target_box_name": target_box_name,
+        "will_rename_box": will_rename_box,
+        "will_rename_cabinet": will_rename_cabinet,
+        "target_cabinet_name": target_cabinet_name,
+        "item_count": len(group_items),
+        "tube_count": len(all_slots),
+        "slots": all_slots,
+        "physical_conflict": bool(conflict_reason),
+        "conflict_slots": conflict_slots,
+        "conflict_reason": conflict_reason,
+        "path_display": path_display,
+    }
+    return binding, per_item_conflicts
+
+
+def _resolve_single_group(
+    logical_box_code: str,
+    genus_code: str,
+    group_items: Sequence[Dict[str, Any]],
+    manual: Dict[str, Any],
+    all_cabinets: Sequence[Dict[str, Any]],
+    all_boxes: Sequence[Dict[str, Any]],
+    all_box_names: Dict[Tuple[str, str], str],
+    planned_box_names: Dict[Tuple[str, str], str],
+    planned_cabinet_names: Dict[Tuple[str, str], str],
+    batch_claimed_boxes: set[Tuple[str, str]],
+    batch_claimed_slots: Dict[Tuple[str, str], set[str]],
+) -> Tuple[Dict[str, Any], List[List[str]]]:
+    mode = str(manual.get("mode") or "auto").strip().lower()
+    if mode == "logical_only":
+        return _build_unassigned_binding(logical_box_code, genus_code, "logical_only", group_items)
+
+    if mode == "box":
+        fid = str(_read_manual_param(manual, "freezer_id", "freezerId") or "").strip()
+        bid = str(_read_manual_param(manual, "physical_box_id", "physicalBoxId") or "").strip()
+        sid = str(_read_manual_param(manual, "shelf_id", "shelfId") or "").strip() or None
+        cid = str(_read_manual_param(manual, "cabinet_id", "cabinetId") or "").strip() or None
+        did = str(_read_manual_param(manual, "drawer_id", "drawerId") or "").strip() or None
+        box_entry = _find_box_entry(all_boxes, fid, bid, shelf_id=sid, cabinet_id=cid, drawer_id=did)
+        if box_entry is None:
+            return _build_unassigned_binding(
+                logical_box_code,
+                genus_code,
+                "manual_box",
+                group_items,
+                freezer_id=fid or None,
+                physical_conflict=True,
+                conflict_reason="未找到指定的物理冻存盒",
+            )
+        rename_cab = bool(_read_manual_param(manual, "rename_cabinet_to_genus", "renameCabinetToGenus"))
+        return _finalize_matched_binding(
+            logical_box_code,
+            genus_code,
+            "manual_box",
+            box_entry,
+            group_items,
+            all_box_names,
+            planned_box_names,
+            planned_cabinet_names,
+            batch_claimed_boxes,
+            batch_claimed_slots,
+            rename_cabinet_to_genus=rename_cab,
+        )
+
+    if mode == "rack":
+        fid = str(_read_manual_param(manual, "freezer_id", "freezerId") or "").strip()
+        sid = str(_read_manual_param(manual, "shelf_id", "shelfId") or "").strip()
+        cid = str(_read_manual_param(manual, "cabinet_id", "cabinetId") or "").strip()
+        cab_entry = _find_cabinet_entry(all_cabinets, fid, sid, cid)
+        if cab_entry is None:
+            return _build_unassigned_binding(
+                logical_box_code,
+                genus_code,
+                "manual_rack",
+                group_items,
+                freezer_id=fid or None,
+                physical_conflict=True,
+                conflict_reason="未找到指定的物理冻存架",
+            )
+        box_entry = _find_matching_box_in_cabinet(
+            cab_entry, logical_box_code, batch_claimed_boxes, planned_box_names
+        )
+        if box_entry is None:
+            return _build_unassigned_binding(
+                logical_box_code,
+                genus_code,
+                "manual_rack",
+                group_items,
+                freezer_id=fid or None,
+                physical_conflict=True,
+                conflict_reason="指定冻存架中无空闲物理冻存盒",
+            )
+        rename_cab = bool(_read_manual_param(manual, "rename_cabinet_to_genus", "renameCabinetToGenus"))
+        return _finalize_matched_binding(
+            logical_box_code,
+            genus_code,
+            "manual_rack",
+            box_entry,
+            group_items,
+            all_box_names,
+            planned_box_names,
+            planned_cabinet_names,
+            batch_claimed_boxes,
+            batch_claimed_slots,
+            rename_cabinet_to_genus=rename_cab,
+        )
+
+    # 默认 auto 模式：1) 精确同名盒 -> 2) 属码架顺延空盒 -> 3) 未命中
+    upper_box = logical_box_code.upper()
+    if upper_box:
+        for box_entry in all_boxes:
+            eff_name = planned_box_names.get(
+                box_entry["box_key"], str(box_entry["box"].get("name") or "")
+            ).strip().upper()
+            if eff_name == upper_box:
+                return _finalize_matched_binding(
+                    logical_box_code,
+                    genus_code,
+                    "exact_box",
+                    box_entry,
+                    group_items,
+                    all_box_names,
+                    planned_box_names,
+                    planned_cabinet_names,
+                    batch_claimed_boxes,
+                    batch_claimed_slots,
+                )
+
+    auto_box = _find_auto_genus_box(
+        all_cabinets,
+        genus_code,
+        batch_claimed_boxes,
+        planned_cabinet_names,
+        planned_box_names,
+    )
+    if auto_box is not None:
+        return _finalize_matched_binding(
+            logical_box_code,
+            genus_code,
+            "rack_auto_slot",
+            auto_box,
+            group_items,
+            all_box_names,
+            planned_box_names,
+            planned_cabinet_names,
+            batch_claimed_boxes,
+            batch_claimed_slots,
+        )
+
+    return _build_unassigned_binding(logical_box_code, genus_code, "unassigned", group_items)
+
+
+def resolve_physical_bindings_for_plan(
+    freezers: Sequence[Dict[str, Any]],
+    planned_items: Sequence[Dict[str, Any]],
+    manual_bindings: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """按逻辑盒分组解析物理冰箱绑定方案并检验孔位冲突。"""
+    freezer_options = build_freezer_binding_options(freezers)
+    all_cabinets = list(_iter_cabinet_entries(freezers))
+    all_boxes = list(_iter_all_box_entries(freezers))
+    all_box_names = {entry["box_key"]: str(entry["box"].get("name") or "").strip() for entry in all_boxes}
+    manual_map = {
+        str(k).strip().upper(): v
+        for k, v in (manual_bindings or {}).items()
+        if isinstance(v, dict)
+    }
+
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    group_genus: Dict[str, str] = {}
+    prepared_items: List[Dict[str, Any]] = []
+    for idx, raw_item in enumerate(planned_items):
+        meta = raw_item.get("metadata") if isinstance(raw_item.get("metadata"), dict) else None
+        logical_box = extract_logical_box_code(raw_item.get("position"), raw_item.get("box_id"), meta)
+        if not logical_box:
+            logical_box = str(raw_item.get("box_id") or "").strip().upper()
+        tube_slots = parse_tube_slot_labels(raw_item.get("position"), meta)
+        genus_code = str(raw_item.get("genus_code") or "").strip().upper()
+        if not genus_code and "-" in logical_box:
+            genus_code = logical_box.split("-", 1)[0].strip().upper()
+        prepared = {
+            "idx": idx,
+            "logical_box_code": logical_box,
+            "genus_code": genus_code,
+            "tube_slots": tube_slots,
+        }
+        prepared_items.append(prepared)
+        groups.setdefault(logical_box, []).append(prepared)
+        if logical_box not in group_genus or (not group_genus[logical_box] and genus_code):
+            group_genus[logical_box] = genus_code
+
+    planned_box_names: Dict[Tuple[str, str], str] = {}
+    planned_cabinet_names: Dict[Tuple[str, str], str] = {}
+    batch_claimed_boxes: set[Tuple[str, str]] = set()
+    batch_claimed_slots: Dict[Tuple[str, str], set[str]] = {}
+
+    box_bindings: List[Dict[str, Any]] = []
+    binding_by_box: Dict[str, Dict[str, Any]] = {}
+    item_bindings: List[Optional[Dict[str, Any]]] = [None] * len(prepared_items)
+
+    for logical_box, grp_items in groups.items():
+        manual = manual_map.get(logical_box.upper(), {})
+        binding, per_item_conflicts = _resolve_single_group(
+            logical_box,
+            group_genus.get(logical_box, ""),
+            grp_items,
+            manual,
+            all_cabinets,
+            all_boxes,
+            all_box_names,
+            planned_box_names,
+            planned_cabinet_names,
+            batch_claimed_boxes,
+            batch_claimed_slots,
+        )
+        box_bindings.append(binding)
+        binding_by_box[logical_box] = binding
+        for prep, item_conflicts in zip(grp_items, per_item_conflicts):
+            item_bindings[prep["idx"]] = {
+                "logical_box_code": binding["logical_box_code"],
+                "match_mode": binding["match_mode"],
+                "freezer_id": binding["freezer_id"],
+                "freezer_name": binding["freezer_name"],
+                "shelf_id": binding["shelf_id"],
+                "shelf_name": binding["shelf_name"],
+                "cabinet_id": binding["cabinet_id"],
+                "cabinet_name": binding["cabinet_name"],
+                "drawer_id": binding["drawer_id"],
+                "drawer_name": binding["drawer_name"],
+                "physical_box_id": binding["physical_box_id"],
+                "physical_box_name": binding["physical_box_name"],
+                "target_box_name": binding["target_box_name"],
+                "will_rename_box": binding["will_rename_box"],
+                "will_rename_cabinet": binding["will_rename_cabinet"],
+                "target_cabinet_name": binding["target_cabinet_name"],
+                "tube_slots": prep["tube_slots"],
+                "physical_conflict": binding["physical_conflict"],
+                "conflict_slots": item_conflicts,
+                "conflict_reason": binding["conflict_reason"],
+                "path_display": binding["path_display"],
+            }
+
+    return {
+        "freezer_options": freezer_options,
+        "box_bindings": box_bindings,
+        "binding_by_box": binding_by_box,
+        "item_bindings": [b for b in item_bindings if b is not None],
+    }
+
+
+def apply_physical_bindings_in_tx(
+    conn: sqlite3.Connection,
+    freezers: List[Dict[str, Any]],
+    entries_with_bindings: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """在当前数据库事务内校验冲突、回写 freezers.structure 并生成 physical_tour_stops。"""
+    for entry in entries_with_bindings:
+        raw_binding = entry.get("binding")
+        binding: Dict[str, Any] = raw_binding if isinstance(raw_binding, dict) else entry
+        if binding.get("physical_conflict"):
+            reason = binding.get("conflict_reason") or "物理冰箱孔位冲突"
+            raise ValueError(f"{binding.get('logical_box_code') or ''}: {reason}".strip(": "))
+
+    box_index: Dict[Tuple[str, str], Dict[str, Any]] = {
+        box_entry["box_key"]: box_entry for box_entry in _iter_all_box_entries(freezers)
+    }
+    freezer_by_id = {str(f.get("id") or ""): f for f in freezers}
+    dirty_freezer_ids: set[str] = set()
+    stops_by_box: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+    for entry in entries_with_bindings:
+        raw_entry_binding = entry.get("binding")
+        binding: Dict[str, Any] = raw_entry_binding if isinstance(raw_entry_binding, dict) else entry
+        freezer_id = str(binding.get("freezer_id") or "").strip()
+        physical_box_id = str(binding.get("physical_box_id") or "").strip()
+        if not freezer_id or not physical_box_id:
+            continue
+
+        box_key = (freezer_id, physical_box_id)
+        box_entry = box_index.get(box_key)
+        if box_entry is None:
+            raise ValueError(f"物理冻存盒不存在: {freezer_id}/{physical_box_id}")
+
+        cabinet = box_entry["cabinet"]
+        box = box_entry["box"]
+        if binding.get("will_rename_cabinet") and binding.get("target_cabinet_name"):
+            new_cab_name = str(binding["target_cabinet_name"]).strip()
+            if new_cab_name and cabinet.get("name") != new_cab_name:
+                cabinet["name"] = new_cab_name
+                dirty_freezer_ids.add(freezer_id)
+
+        if binding.get("will_rename_box") and binding.get("target_box_name"):
+            new_box_name = str(binding["target_box_name"]).strip()
+            if new_box_name and box.get("name") != new_box_name:
+                box["name"] = new_box_name
+                dirty_freezer_ids.add(freezer_id)
+
+        record_id = str(entry.get("record_id") or "").strip()
+        raw_slots = entry.get("tube_slots") or binding.get("tube_slots") or []
+        tube_slots = [norm for s in raw_slots if (norm := normalize_slot_label(str(s or "")))]
+        if not tube_slots:
+            tube_slots = parse_tube_slot_labels(entry.get("position"))
+
+        pos_map: Dict[str, Dict[str, Any]] = {}
+        for pos in box.get("positions") or []:
+            norm_label = normalize_slot_label(str(pos.get("label") or ""))
+            if norm_label:
+                pos_map[norm_label] = pos
+
+        for slot in tube_slots:
+            pos = pos_map.get(slot)
+            if pos is None:
+                raise ValueError(f"物理盒 {box.get('name') or physical_box_id} 中不存在孔位 {slot}")
+            if pos.get("occupied") and pos.get("sampleId") != record_id:
+                raise ValueError(f"物理盒 {box.get('name') or physical_box_id} 孔位 {slot} 已被占用")
+            pos["occupied"] = True
+            pos["sampleId"] = record_id
+            dirty_freezer_ids.add(freezer_id)
+
+        stop = stops_by_box.get(box_key)
+        if stop is None:
+            stop = {
+                "freezer_id": freezer_id,
+                "freezer_name": str(box_entry["freezer"].get("name") or ""),
+                "shelf_id": box_entry["shelf_id"],
+                "shelf_name": str(box_entry["shelf"].get("name") or ""),
+                "cabinet_id": box_entry["cabinet_id"],
+                "cabinet_name": str(cabinet.get("name") or ""),
+                "drawer_id": box_entry["drawer_id"],
+                "drawer_name": str(box_entry["drawer"].get("name") or ""),
+                "box_id": physical_box_id,
+                "box_name": str(box.get("name") or ""),
+                "slots": [],
+                "items": [],
+            }
+            stops_by_box[box_key] = stop
+
+        for slot in tube_slots:
+            if slot not in stop["slots"]:
+                stop["slots"].append(slot)
+        stop["items"].append(
+            {
+                "record_id": record_id,
+                "sample_code": str(entry.get("sample_code") or ""),
+                "species": str(entry.get("species") or ""),
+                "position": str(entry.get("position") or ""),
+                "tube_slots": tube_slots,
+            }
+        )
+
+    now_iso = _utc_now_iso()
+    for fid in dirty_freezer_ids:
+        freezer = freezer_by_id.get(fid)
+        if freezer is None:
+            continue
+        freezer["updated_at"] = now_iso
+        conn.execute(
+            "UPDATE freezers SET structure = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(freezer.get("shelves") or [], ensure_ascii=False), now_iso, fid),
+        )
+
+    return list(stops_by_box.values())
+
+
+def _resolve_target_genus_for_claim(cabinet_name: str, genus_code: Optional[str]) -> str:
+    explicit = str(genus_code or "").strip().upper()
+    if explicit:
+        return explicit
+    matched = _CABINET_GENUS_RE.match(str(cabinet_name or "").strip())
+    if matched:
+        return matched.group(1).upper()
+    raise ValueError("无法从冻存架名称推断属码，请显式指定 genus_code")
+
+
+def _parse_record_meta_dict(raw_meta: Any) -> Dict[str, Any]:
+    if isinstance(raw_meta, dict):
+        return dict(raw_meta)
+    if isinstance(raw_meta, str) and raw_meta.strip():
+        try:
+            loaded = json.loads(raw_meta)
+            if isinstance(loaded, dict):
+                return loaded
+        except json.JSONDecodeError as exc:
+            logger.warning("解析记录 metadata JSON 失败，已回退为空字典: %s", exc)
+    return {}
+
+
+def preview_claim_legacy_records(
+    conn: sqlite3.Connection,
+    freezer_id: str,
+    shelf_id: str,
+    cabinet_id: str,
+    genus_code: Optional[str] = None,
+    rename_cabinet: bool = True,
+) -> Dict[str, Any]:
+    """只读预览属码架存量无物理坐标记录的认领方案。"""
+    freezers = load_freezers_rows(conn)
+    all_cabinets = list(_iter_cabinet_entries(freezers))
+    cab_entry = _find_cabinet_entry(all_cabinets, freezer_id, shelf_id, cabinet_id)
+    if cab_entry is None:
+        raise KeyError(f"未找到目标冻存架: {freezer_id}/{shelf_id}/{cabinet_id}")
+
+    freezer = cab_entry["freezer"]
+    shelf = cab_entry["shelf"]
+    cabinet = cab_entry["cabinet"]
+    target_genus = _resolve_target_genus_for_claim(str(cabinet.get("name") or ""), genus_code)
+
+    rows = conn.execute(
+        """
+        SELECT id, name, species, sample_code, code_genus, box_id, position, metadata
+        FROM records
+        WHERE (freezer_id IS NULL OR TRIM(freezer_id) = '')
+          AND (
+            UPPER(COALESCE(code_genus, '')) = ?
+            OR UPPER(COALESCE(box_id, '')) LIKE ?
+            OR UPPER(COALESCE(position, '')) LIKE ?
+          )
+        ORDER BY COALESCE(code_serial, 999999) ASC, sample_code ASC, rowid ASC
+        """,
+        (target_genus, f"{target_genus}-%", f"{target_genus}-%"),
+    ).fetchall()
+
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for rec in rows:
+        meta = _parse_record_meta_dict(rec["metadata"])
+        logical_box = extract_logical_box_code(rec["position"], rec["box_id"], meta)
+        if not logical_box:
+            logical_box = target_genus
+        tube_slots = parse_tube_slot_labels(rec["position"], meta)
+        groups.setdefault(logical_box, []).append(
+            {
+                "record_id": str(rec["id"]),
+                "sample_code": str(rec["sample_code"] or rec["name"] or ""),
+                "species": str(rec["species"] or ""),
+                "position": str(rec["position"] or ""),
+                "logical_box_code": logical_box,
+                "tube_slots": tube_slots,
+                "metadata": meta,
+            }
+        )
+
+    all_boxes = list(_iter_all_box_entries(freezers))
+    all_box_names = {b["box_key"]: str(b["box"].get("name") or "").strip() for b in all_boxes}
+    planned_box_names: Dict[Tuple[str, str], str] = {}
+    planned_cabinet_names: Dict[Tuple[str, str], str] = {}
+    batch_claimed_boxes: set[Tuple[str, str]] = set()
+    batch_claimed_slots: Dict[Tuple[str, str], set[str]] = {}
+
+    box_mappings: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    will_rename_cabinet = bool(
+        rename_cabinet and str(cabinet.get("name") or "").strip().upper() != target_genus
+    )
+    target_cabinet_name = target_genus if will_rename_cabinet else str(cabinet.get("name") or "")
+
+    for logical_box in sorted(groups.keys()):
+        grp_records = groups[logical_box]
+        matched_box = _find_matching_box_in_cabinet(
+            cab_entry, logical_box, batch_claimed_boxes, planned_box_names
+        )
+        if matched_box is None:
+            reason = f"目标冻存架可用空物理盒不足，无法承接 {logical_box}"
+            warnings.append(reason)
+            box_mappings.append(
+                {
+                    "logical_box_code": logical_box,
+                    "record_count": len(grp_records),
+                    "tube_count": sum(len(r["tube_slots"]) for r in grp_records),
+                    "physical_box_id": None,
+                    "physical_box_name": None,
+                    "target_box_name": None,
+                    "will_rename_box": False,
+                    "drawer_id": None,
+                    "drawer_name": None,
+                    "physical_conflict": True,
+                    "conflict_slots": [],
+                    "conflict_reason": reason,
+                    "path_display": reason,
+                    "records": grp_records,
+                }
+            )
+            continue
+
+        binding, _per_item = _finalize_matched_binding(
+            logical_box,
+            target_genus,
+            "claim_legacy",
+            matched_box,
+            grp_records,
+            all_box_names,
+            planned_box_names,
+            planned_cabinet_names,
+            batch_claimed_boxes,
+            batch_claimed_slots,
+            rename_cabinet_to_genus=rename_cabinet,
+        )
+        if binding["physical_conflict"] and binding["conflict_reason"]:
+            warnings.append(f"{logical_box}: {binding['conflict_reason']}")
+
+        box_mappings.append(
+            {
+                "logical_box_code": logical_box,
+                "record_count": len(grp_records),
+                "tube_count": binding["tube_count"],
+                "physical_box_id": binding["physical_box_id"],
+                "physical_box_name": binding["physical_box_name"],
+                "target_box_name": binding["target_box_name"],
+                "will_rename_box": binding["will_rename_box"],
+                "drawer_id": binding["drawer_id"],
+                "drawer_name": binding["drawer_name"],
+                "physical_conflict": binding["physical_conflict"],
+                "conflict_slots": binding["conflict_slots"],
+                "conflict_reason": binding["conflict_reason"],
+                "path_display": binding["path_display"],
+                "records": grp_records,
+            }
+        )
+
+    if not rows:
+        warnings.append(f"未找到属码为 {target_genus} 且尚未绑定物理冰箱的存量记录")
+
+    can_commit = bool(rows) and not any(m["physical_conflict"] for m in box_mappings)
+    return {
+        "freezer_id": str(freezer.get("id") or ""),
+        "freezer_name": str(freezer.get("name") or ""),
+        "shelf_id": str(shelf.get("id") or ""),
+        "shelf_name": str(shelf.get("name") or ""),
+        "cabinet_id": str(cabinet.get("id") or ""),
+        "cabinet_name": str(cabinet.get("name") or ""),
+        "genus_code": target_genus,
+        "rename_cabinet": bool(rename_cabinet),
+        "will_rename_cabinet": will_rename_cabinet,
+        "target_cabinet_name": target_cabinet_name,
+        "matched_record_count": len(rows),
+        "matched_box_count": len(box_mappings),
+        "can_commit": can_commit,
+        "warnings": warnings,
+        "box_mappings": box_mappings,
+    }
+
+
+def commit_claim_legacy_records(
+    conn: sqlite3.Connection,
+    freezer_id: str,
+    shelf_id: str,
+    cabinet_id: str,
+    genus_code: Optional[str] = None,
+    rename_cabinet: bool = True,
+) -> Dict[str, Any]:
+    """在单事务内将无坐标存量菌株认领写入目标属码架并更新冰箱 structure JSON。"""
+    preview = preview_claim_legacy_records(
+        conn,
+        freezer_id,
+        shelf_id,
+        cabinet_id,
+        genus_code=genus_code,
+        rename_cabinet=rename_cabinet,
+    )
+    if preview["matched_record_count"] == 0 or not preview["can_commit"]:
+        msg = "; ".join(preview.get("warnings") or []) or "没有可认领的存量记录或存在物理孔位冲突"
+        raise ValueError(msg)
+
+    freezers = load_freezers_rows(conn)
+    entries_with_bindings: List[Dict[str, Any]] = []
+    claimed_count = 0
+
+    try:
+        for mapping in preview["box_mappings"]:
+            physical_box_id = mapping["physical_box_id"]
+            drawer_id = mapping["drawer_id"]
+            logical_box = mapping["logical_box_code"]
+            binding_info = {
+                "logical_box_code": logical_box,
+                "freezer_id": preview["freezer_id"],
+                "shelf_id": preview["shelf_id"],
+                "cabinet_id": preview["cabinet_id"],
+                "drawer_id": drawer_id,
+                "physical_box_id": physical_box_id,
+                "will_rename_box": mapping["will_rename_box"],
+                "target_box_name": mapping["target_box_name"],
+                "will_rename_cabinet": preview["will_rename_cabinet"],
+                "target_cabinet_name": preview["target_cabinet_name"],
+                "physical_conflict": False,
+            }
+            for rec in mapping["records"]:
+                meta = dict(rec["metadata"])
+                meta["boxCode"] = logical_box
+                meta["physicalBoxId"] = physical_box_id
+                meta["tubeSlots"] = rec["tube_slots"]
+                conn.execute(
+                    """
+                    UPDATE records
+                    SET freezer_id = ?, shelf_id = ?, cabinet_id = ?, drawer_id = ?,
+                        box_id = ?, metadata = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        preview["freezer_id"],
+                        preview["shelf_id"],
+                        preview["cabinet_id"],
+                        drawer_id,
+                        physical_box_id,
+                        json.dumps(meta, ensure_ascii=False),
+                        rec["record_id"],
+                    ),
+                )
+                claimed_count += 1
+                entries_with_bindings.append(
+                    {
+                        "record_id": rec["record_id"],
+                        "sample_code": rec["sample_code"],
+                        "species": rec["species"],
+                        "position": rec["position"],
+                        "tube_slots": rec["tube_slots"],
+                        "binding": binding_info,
+                    }
+                )
+
+        tour_stops = apply_physical_bindings_in_tx(conn, freezers, entries_with_bindings)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+    return {
+        "ok": True,
+        "claimed_count": claimed_count,
+        "updated_box_count": len(tour_stops),
+        "physical_tour_stops": tour_stops,
+    }

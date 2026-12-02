@@ -7,15 +7,65 @@ import { useI18n } from '../../../locales'
 import { shouldSubmitOnEnter } from '../../../utils/ime'
 import {
   useStrainStore,
+  type Freezer,
   type FreezerBox,
   type FreezerCabinet,
   type FreezerDrawer,
   type FreezerShelf,
   type StrainRecord,
 } from '../../../stores/strain'
+import {
+  extractLogicalBoxName,
+  normalizeSlotLabel,
+  parseTubeSlotLabels,
+} from '../../../stores/strain/freezerNaming'
 import { useAppStore } from '../../../stores/app'
 
 export type FreezerBoxPosition = FreezerBox['positions'][number]
+type StrainRecordCompat = StrainRecord & { freezer_id?: string; box_id?: string }
+
+function findBoxInFreezer(freezer: Freezer, boxId: string): FreezerBox | null {
+  const targetId = String(boxId || '').trim().toLowerCase()
+  if (!targetId) return null
+  for (const s of freezer.shelves) {
+    for (const c of s.cabinets) {
+      for (const d of c.drawers) {
+        for (const b of d.boxes) {
+          if (b.id.toLowerCase() === targetId) return b
+        }
+      }
+    }
+  }
+  return null
+}
+
+function recordMatchesBox(
+  record: StrainRecordCompat,
+  freezerId: string,
+  shelfId: string,
+  cabinetId: string,
+  drawerId: string,
+  boxId: string,
+  boxName?: string,
+): boolean {
+  const recFreezerId = String(record.freezerId || record.freezer_id || '').trim().toLowerCase()
+  if (!recFreezerId || recFreezerId !== freezerId.trim().toLowerCase()) return false
+
+  const rawRecBoxId = String(record.boxId || record.box_id || '').trim()
+  const targetBoxId = String(boxId || '').trim().toLowerCase()
+  if (rawRecBoxId && targetBoxId && rawRecBoxId.toLowerCase() === targetBoxId) {
+    return true
+  }
+
+  const logicalName = extractLogicalBoxName(record.position, rawRecBoxId, record.metadata).toLowerCase()
+  const targetBoxName = String(boxName || '').trim().toLowerCase()
+  if (!logicalName || !targetBoxName || logicalName !== targetBoxName) return false
+
+  if (record.shelfId && record.shelfId !== shelfId) return false
+  if (record.cabinetId && record.cabinetId !== cabinetId) return false
+  if (record.drawerId && record.drawerId !== drawerId) return false
+  return true
+}
 
 export interface EntryPositionPayload {
   freezerId: string
@@ -172,15 +222,14 @@ export function useFreezerDetail() {
 
   function isPositionOccupied(shelfId: string, cabinetId: string, drawerId: string, boxId: string, posLabel: string): boolean {
     if (!strain.activeFreezer) return false
-    return strain.records.some(
-      (r: StrainRecord) =>
-        r.freezerId === strain.activeFreezer!.id &&
-        r.shelfId === shelfId &&
-        r.cabinetId === cabinetId &&
-        r.drawerId === drawerId &&
-        r.boxId === boxId &&
-        r.position === posLabel
-    )
+    const targetSlot = normalizeSlotLabel(posLabel)
+    if (!targetSlot) return false
+    const box = findBoxInFreezer(strain.activeFreezer, boxId)
+    if (box) {
+      const posObj = box.positions.find((p) => normalizeSlotLabel(p.label) === targetSlot)
+      if (posObj?.occupied) return true
+    }
+    return getSampleByPosition(strain.activeFreezer.id, shelfId, cabinetId, drawerId, boxId, posLabel) !== null
   }
 
   function getBoxUsedCount(box: FreezerBox | null | undefined): number {
@@ -438,22 +487,30 @@ export function useFreezerDetail() {
     boxId: string,
     position: string
   ): StrainRecord | null {
+    const targetSlot = normalizeSlotLabel(position)
+    if (!targetSlot) return null
+    const freezer = strain.freezers.find((f) => f.id === freezerId) || strain.activeFreezer
+    const boxName = freezer ? findBoxInFreezer(freezer, boxId)?.name : undefined
     return (
-      strain.records.find(
-        (r: StrainRecord) =>
-          r.freezerId === freezerId &&
-          r.shelfId === shelfId &&
-          r.cabinetId === cabinetId &&
-          r.drawerId === drawerId &&
-          r.boxId === boxId &&
-          r.position === position
-      ) || null
+      (strain.records as StrainRecordCompat[]).find((r) => {
+        if (!recordMatchesBox(r, freezerId, shelfId, cabinetId, drawerId, boxId, boxName)) {
+          return false
+        }
+        const slots = parseTubeSlotLabels(r.position, r.metadata)
+        return slots.some((slot) => normalizeSlotLabel(slot) === targetSlot)
+      }) || null
     )
   }
 
   function updateBoxOccupancy() {
     if (!strain.activeFreezer) return
     const rawFreezer = toRaw(strain.activeFreezer)
+
+    const boxById = new Map<string, FreezerBox>()
+    const boxesByName = new Map<
+      string,
+      Array<{ box: FreezerBox; shelfId: string; cabinetId: string; drawerId: string }>
+    >()
 
     for (const shelf of rawFreezer.shelves) {
       for (const cabinet of shelf.cabinets) {
@@ -463,32 +520,62 @@ export function useFreezerDetail() {
               pos.occupied = false
               pos.sampleId = undefined
             }
+            const bIdLower = String(box.id || '').trim().toLowerCase()
+            if (bIdLower) boxById.set(bIdLower, box)
+            const bNameLower = String(box.name || '').trim().toLowerCase()
+            if (bNameLower) {
+              const list = boxesByName.get(bNameLower) || []
+              list.push({ box, shelfId: shelf.id, cabinetId: cabinet.id, drawerId: drawer.id })
+              boxesByName.set(bNameLower, list)
+            }
           }
         }
       }
     }
 
-    const boxMap = new Map<string, (typeof rawFreezer.shelves)[0]['cabinets'][0]['drawers'][0]['boxes'][0]>()
-    for (const shelf of rawFreezer.shelves) {
-      for (const cabinet of shelf.cabinets) {
-        for (const drawer of cabinet.drawers) {
-          for (const box of drawer.boxes) {
-            boxMap.set(box.id, box)
-          }
-        }
-      }
-    }
+    const rawRecords = toRaw(strain.records) as StrainRecordCompat[]
+    const freezerIdLower = String(rawFreezer.id || '').trim().toLowerCase()
 
-    const rawRecords = toRaw(strain.records)
-    const freezerId = rawFreezer.id
     for (const record of rawRecords) {
-      if (record.freezerId !== freezerId || !record.boxId || !record.position) continue
-      const box = boxMap.get(record.boxId)
-      if (!box) continue
-      const pos = box.positions.find((p) => p.label === record.position)
-      if (pos) {
-        pos.occupied = true
-        pos.sampleId = record.id
+      const recFreezerId = String(record.freezerId || record.freezer_id || '').trim().toLowerCase()
+      if (!recFreezerId || recFreezerId !== freezerIdLower) continue
+
+      const slotLabels = parseTubeSlotLabels(record.position, record.metadata)
+      if (slotLabels.length === 0) continue
+
+      const rawBoxId = String(record.boxId || record.box_id || '').trim()
+      const bIdLower = rawBoxId.toLowerCase()
+      let targetBox = bIdLower ? boxById.get(bIdLower) : undefined
+
+      if (!targetBox) {
+        const logicalName = extractLogicalBoxName(record.position, rawBoxId, record.metadata).toLowerCase()
+        const candidates = logicalName ? boxesByName.get(logicalName) : undefined
+        if (candidates && candidates.length > 0) {
+          const exact = candidates.find(
+            (c) =>
+              (!record.shelfId || c.shelfId === record.shelfId) &&
+              (!record.cabinetId || c.cabinetId === record.cabinetId) &&
+              (!record.drawerId || c.drawerId === record.drawerId),
+          )
+          targetBox = (exact || candidates[0])?.box
+        }
+      }
+
+      if (!targetBox) continue
+
+      const posLookup = new Map<string, FreezerBoxPosition>()
+      for (const pos of targetBox.positions) {
+        const norm = normalizeSlotLabel(pos.label)
+        if (norm) posLookup.set(norm, pos)
+      }
+
+      for (const slot of slotLabels) {
+        const normSlot = normalizeSlotLabel(slot)
+        const pos = posLookup.get(normSlot)
+        if (pos) {
+          pos.occupied = true
+          pos.sampleId = record.id
+        }
       }
     }
 

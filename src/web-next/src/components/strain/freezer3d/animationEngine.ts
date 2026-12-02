@@ -15,6 +15,8 @@ import {
   formatBoxCode,
   formatRackCode,
   generateBoxPositions,
+  normalizeSlotLabel,
+  parseTubeSlotLabels,
 } from '../../../stores/strain/freezerNaming'
 import type { Freezer3DAction, Freezer3DClickIntent, Freezer3DState } from './types'
 import type { FreezerMeshUserData } from './geometryBuilders'
@@ -32,7 +34,38 @@ export function createInitialFreezer3DState(freezerId: string | null = null): Fr
     drawerId: null,
     boxId: null,
     highlightPosition: null,
+    highlightPositions: [],
   }
+}
+
+/** 合并并展开单孔/区间高亮孔位标签，去重并保留顺序 */
+export function resolveHighlightSlotLabels(
+  highlightPosition: string | null,
+  highlightPositions?: string[],
+): string[] {
+  const inputs: string[] = []
+  if (highlightPosition) {
+    inputs.push(highlightPosition)
+  }
+  if (Array.isArray(highlightPositions)) {
+    for (const item of highlightPositions) {
+      if (item) {
+        inputs.push(item)
+      }
+    }
+  }
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const item of inputs) {
+    const expanded = parseTubeSlotLabels(item)
+    for (const rawLabel of expanded) {
+      const normalized = normalizeSlotLabel(rawLabel)
+      if (!normalized || seen.has(normalized)) continue
+      seen.add(normalized)
+      result.push(normalized)
+    }
+  }
+  return result
 }
 
 /** 帧率无关指数阻尼插值 */
@@ -94,6 +127,7 @@ function resetHierarchyForFreezer(freezerId: string | null): Freezer3DState {
     drawerId: null,
     boxId: null,
     highlightPosition: null,
+    highlightPositions: [],
   }
 }
 
@@ -114,26 +148,65 @@ function resolveBoxPath(
   preferredShelfId?: string | null,
   preferredCabinetId?: string | null,
   preferredDrawerId?: string | null,
-): { shelfId: string; cabinetId: string; drawerId: string } | null {
-  // 优先按传入的局部提示范围匹配，避免跨抽屉重名盒 ID 歧义
-  for (const shelf of freezer.shelves) {
-    if (preferredShelfId && shelf.id !== preferredShelfId) continue
-    for (const cabinet of shelf.cabinets) {
-      if (preferredCabinetId && cabinet.id !== preferredCabinetId) continue
-      for (const drawer of cabinet.drawers) {
-        if (preferredDrawerId && drawer.id !== preferredDrawerId) continue
-        if (drawer.boxes.some((b) => b.id === boxId)) {
-          return { shelfId: shelf.id, cabinetId: cabinet.id, drawerId: drawer.id }
+): { shelfId: string; cabinetId: string; drawerId: string; boxId: string } | null {
+  const targetId = String(boxId || '').trim()
+  if (!targetId) return null
+  const targetUpper = targetId.toUpperCase()
+  const hasPreferred = Boolean(preferredShelfId || preferredCabinetId || preferredDrawerId)
+
+  // 1. 优先按传入的局部提示范围精确匹配 box.id，避免跨抽屉重名歧义
+  if (hasPreferred) {
+    for (const shelf of freezer.shelves) {
+      if (preferredShelfId && shelf.id !== preferredShelfId) continue
+      for (const cabinet of shelf.cabinets) {
+        if (preferredCabinetId && cabinet.id !== preferredCabinetId) continue
+        for (const drawer of cabinet.drawers) {
+          if (preferredDrawerId && drawer.id !== preferredDrawerId) continue
+          const matched = drawer.boxes.find((b) => b.id === targetId)
+          if (matched) {
+            return { shelfId: shelf.id, cabinetId: cabinet.id, drawerId: drawer.id, boxId: matched.id }
+          }
         }
       }
     }
   }
-  // 局部未命中时全机反查
+
+  // 2. 局部未命中时全机精确匹配 box.id
   for (const shelf of freezer.shelves) {
     for (const cabinet of shelf.cabinets) {
       for (const drawer of cabinet.drawers) {
-        if (drawer.boxes.some((b) => b.id === boxId)) {
-          return { shelfId: shelf.id, cabinetId: cabinet.id, drawerId: drawer.id }
+        const matched = drawer.boxes.find((b) => b.id === targetId)
+        if (matched) {
+          return { shelfId: shelf.id, cabinetId: cabinet.id, drawerId: drawer.id, boxId: matched.id }
+        }
+      }
+    }
+  }
+
+  // 3. 局部提示范围按规范盒号名称兜底反查
+  if (hasPreferred) {
+    for (const shelf of freezer.shelves) {
+      if (preferredShelfId && shelf.id !== preferredShelfId) continue
+      for (const cabinet of shelf.cabinets) {
+        if (preferredCabinetId && cabinet.id !== preferredCabinetId) continue
+        for (const drawer of cabinet.drawers) {
+          if (preferredDrawerId && drawer.id !== preferredDrawerId) continue
+          const matched = drawer.boxes.find((b) => b.name.trim().toUpperCase() === targetUpper)
+          if (matched) {
+            return { shelfId: shelf.id, cabinetId: cabinet.id, drawerId: drawer.id, boxId: matched.id }
+          }
+        }
+      }
+    }
+  }
+
+  // 4. 全机按规范盒号名称兜底反查
+  for (const shelf of freezer.shelves) {
+    for (const cabinet of shelf.cabinets) {
+      for (const drawer of cabinet.drawers) {
+        const matched = drawer.boxes.find((b) => b.name.trim().toUpperCase() === targetUpper)
+        if (matched) {
+          return { shelfId: shelf.id, cabinetId: cabinet.id, drawerId: drawer.id, boxId: matched.id }
         }
       }
     }
@@ -188,6 +261,7 @@ export function computeFreezer3DTransition(
         drawerId: null,
         boxId: null,
         highlightPosition: null,
+        highlightPositions: [],
       }
     }
 
@@ -212,6 +286,7 @@ export function computeFreezer3DTransition(
         drawerId: defaultDrawerId,
         boxId: null,
         highlightPosition: null,
+        highlightPositions: [],
       }
     }
 
@@ -224,6 +299,7 @@ export function computeFreezer3DTransition(
         drawerId: null,
         boxId: null,
         highlightPosition: null,
+        highlightPositions: [],
       }
     }
 
@@ -240,6 +316,7 @@ export function computeFreezer3DTransition(
         drawerId: action.drawerId,
         boxId: null,
         highlightPosition: null,
+        highlightPositions: [],
       }
     }
 
@@ -250,6 +327,7 @@ export function computeFreezer3DTransition(
           stage: 'rack_pulled',
           boxId: null,
           highlightPosition: null,
+          highlightPositions: [],
         }
       }
       return prev
@@ -264,6 +342,7 @@ export function computeFreezer3DTransition(
         drawerId: action.drawerId,
         boxId: action.boxId,
         highlightPosition: action.highlightPosition ?? null,
+        highlightPositions: [],
       }
     }
 
@@ -273,6 +352,7 @@ export function computeFreezer3DTransition(
         stage: prev.drawerId ? 'drawer_pulled' : 'rack_pulled',
         boxId: null,
         highlightPosition: null,
+        highlightPositions: [],
       }
     }
 
@@ -283,6 +363,7 @@ export function computeFreezer3DTransition(
           stage: prev.drawerId ? 'drawer_pulled' : 'rack_pulled',
           boxId: null,
           highlightPosition: null,
+          highlightPositions: [],
         }
       }
       if (prev.stage === 'drawer_pulled') {
@@ -291,6 +372,7 @@ export function computeFreezer3DTransition(
           stage: 'rack_pulled',
           boxId: null,
           highlightPosition: null,
+          highlightPositions: [],
         }
       }
       if (prev.stage === 'rack_pulled') {
@@ -302,6 +384,7 @@ export function computeFreezer3DTransition(
           drawerId: null,
           boxId: null,
           highlightPosition: null,
+          highlightPositions: [],
         }
       }
       if (prev.stage === 'door_open') {
@@ -331,6 +414,7 @@ export function computeFreezer3DTransition(
           drawerId: null,
           boxId: null,
           highlightPosition: null,
+          highlightPositions: [],
         }
       }
       return {
@@ -339,8 +423,9 @@ export function computeFreezer3DTransition(
         shelfId: resolved.shelfId,
         cabinetId: resolved.cabinetId,
         drawerId: resolved.drawerId,
-        boxId: action.boxId,
+        boxId: resolved.boxId,
         highlightPosition: action.position ?? null,
+        highlightPositions: action.positions ? [...action.positions] : [],
       }
     }
   }
@@ -423,6 +508,13 @@ export function resolveSceneClickIntent(
     const isSameRack =
       state.shelfId === userData.shelfId && state.cabinetId === userData.cabinetId
     if (!isSameRack) {
+      return { type: 'none' }
+    }
+    // 已处于该抽屉抽出态或开盒态时，点击当前抽屉托盘边框/盒隙不发生穿透回退或重复重拉
+    if (
+      (state.stage === 'drawer_pulled' || state.stage === 'box_open') &&
+      userData.drawerId === state.drawerId
+    ) {
       return { type: 'none' }
     }
     return {

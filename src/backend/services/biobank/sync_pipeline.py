@@ -1026,14 +1026,29 @@ class BiobankSyncPipeline:
                     if skip_unchanged_rows and changed_ids is not None and matched_id not in changed_ids:
                         skipped += 1
                         continue
+                    raw_old_meta = meta_map.get(matched_id)
                     merged_meta = merge_strain_metadata(
-                        meta_map.get(matched_id),
+                        raw_old_meta,
                         row.get("metadata") if isinstance(row.get("metadata"), dict) else {},
                         connector_id=connector_id,
                         sheet_id=sheet_id,
                         synced_at=now,
                         missing_from_remote=False,
                     )
+                    old_meta_dict: Dict[str, Any] = {}
+                    if isinstance(raw_old_meta, dict):
+                        old_meta_dict = raw_old_meta
+                    elif isinstance(raw_old_meta, str) and raw_old_meta.strip():
+                        try:
+                            parsed_old_meta = json.loads(raw_old_meta)
+                            if isinstance(parsed_old_meta, dict):
+                                old_meta_dict = parsed_old_meta
+                        except json.JSONDecodeError as exc:
+                            logger.debug("解析存量记录 %s metadata 失败: %s", matched_id, exc)
+                    for protected_key in ("physicalBoxId", "tubeSlots"):
+                        if protected_key in old_meta_dict and old_meta_dict[protected_key] not in (None, "", []):
+                            merged_meta[protected_key] = old_meta_dict[protected_key]
+
                     incoming_seq_type = row.get("sequence_type")
                     conn.execute(
                         """
@@ -1047,7 +1062,10 @@ class BiobankSyncPipeline:
                             host = ?, source = ?, accession = COALESCE(?, accession),
                             collection_date = ?, country = ?,
                             sequence = COALESCE(?, sequence),
-                            box_id = COALESCE(?, box_id),
+                            box_id = CASE
+                                WHEN TRIM(COALESCE(freezer_id, '')) != '' THEN box_id
+                                ELSE COALESCE(?, box_id)
+                            END,
                             position = COALESCE(?, position),
                             sample_code = COALESCE(?, sample_code),
                             code_source = COALESCE(?, code_source),

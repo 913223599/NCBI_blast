@@ -1,7 +1,7 @@
 import type { Ref } from 'vue'
 import { getBridge } from '../../bridge'
 import { safeDeepClone } from '../../utils/clone'
-import { applyGenusPrefixToRackBoxes } from './freezerNaming'
+import { applyGenusPrefixToRackBoxes, extractLogicalBoxName, normalizeSlotLabel, parseTubeSlotLabels } from './freezerNaming'
 import type { Freezer, StrainRecord } from './types'
 import { createLogger } from '../../utils/logger'
 
@@ -63,8 +63,7 @@ export function useFreezerActions(state: FreezerActionState) {
     }
   }
 
-  function rebuildLocationMap(targetFreezers: Freezer[]) {
-    const locMap: Record<string, string> = {}
+  function populateLocationEntries(locMap: Record<string, string>, targetFreezers: Freezer[]) {
     targetFreezers.forEach((f) => {
       const fId = String(f.id || '').trim().toLowerCase()
       const fName = f.name || '未知冰箱'
@@ -75,16 +74,31 @@ export function useFreezerActions(state: FreezerActionState) {
             const dName = d.name || '未知抽屉'
             d.boxes?.forEach((b) => {
               const bId = String(b.id || '').trim().toLowerCase()
-              const bName = b.name || '未知盒子'
-              const compositeKey = `${fId}|${bId}`
-              const fullPath = `${fName} / ${sName} / ${dName} / ${bName}`
-              locMap[bId] = fullPath
-              locMap[compositeKey] = fullPath
+              const bNameRaw = b.name || '未知盒子'
+              const bNameLower = String(b.name || '').trim().toLowerCase()
+              const fullPath = `${fName} / ${sName} / ${dName} / ${bNameRaw}`
+              if (bId) {
+                locMap[bId] = fullPath
+                if (fId) {
+                  locMap[`${fId}|${bId}`] = fullPath
+                }
+              }
+              if (bNameLower) {
+                locMap[bNameLower] = fullPath
+                if (fId) {
+                  locMap[`${fId}|name:${bNameLower}`] = fullPath
+                }
+              }
             })
           })
         })
       })
     })
+  }
+
+  function rebuildLocationMap(targetFreezers: Freezer[]) {
+    const locMap: Record<string, string> = {}
+    populateLocationEntries(locMap, targetFreezers)
     state.locationMap.value = locMap
   }
 
@@ -173,7 +187,8 @@ export function useFreezerActions(state: FreezerActionState) {
           if (drawer.id !== drawerId) continue
           for (const box of drawer.boxes) {
             if (box.id !== boxId) continue
-            const pos = box.positions.find((p) => p.label === positionLabel)
+            const targetNorm = normalizeSlotLabel(positionLabel)
+            const pos = box.positions.find((p) => normalizeSlotLabel(p.label) === targetNorm)
             if (pos) {
               pos.occupied = occupied
               pos.sampleId = sampleId
@@ -200,23 +215,21 @@ export function useFreezerActions(state: FreezerActionState) {
     _log.debug(`[TopologySync] 开始扫描拓扑... 冰箱总数: ${target.length}`)
     const locMap: Record<string, string> = {}
 
+    populateLocationEntries(locMap, target)
     target.forEach((f) => {
       const fId = String(f.id || '').trim().toLowerCase()
-      const fName = f.name || '未知冰箱'
-
       f.shelves?.forEach((s) => {
-        const sName = s.name || '未知层'
         s.cabinets?.forEach((c) => {
           c.drawers?.forEach((d) => {
-            const dName = d.name || '未知抽屉'
             d.boxes?.forEach((b) => {
               const bId = String(b.id || '').trim().toLowerCase()
-              const bName = b.name || '未知盒子'
-              const compositeKey = `${fId}|${bId}`
-              boxMap.set(compositeKey, b)
-              const fullPath = `${fName} / ${sName} / ${dName} / ${bName}`
-              locMap[bId] = fullPath
-              locMap[compositeKey] = fullPath
+              const bNameLower = String(b.name || '').trim().toLowerCase()
+              if (fId && bId) {
+                boxMap.set(`${fId}|${bId}`, b)
+              }
+              if (fId && bNameLower) {
+                boxMap.set(`${fId}|name:${bNameLower}`, b)
+              }
               b.positions?.forEach((p) => {
                 p.occupied = false
                 p.sampleId = undefined
@@ -231,34 +244,55 @@ export function useFreezerActions(state: FreezerActionState) {
     _log.debug(`[TopologySync] 盒子索引构建完成，已更新 ${Object.keys(locMap).length} 个位置名称`)
 
     let sampleMatchCount = 0
+    let slotMatchCount = 0
     let boxMatchCount = 0
     let errorCount = 0
 
     allRecords.forEach((record, idx) => {
       const fId = String(record.freezerId || record.freezer_id || '').trim().toLowerCase()
-      const bId = String(record.boxId || record.box_id || '').trim().toLowerCase()
-      const posLabel = String(record.position || '').trim().toUpperCase()
-      if (!fId || !bId || !posLabel) return
+      const rawBoxId = String(record.boxId || record.box_id || '').trim()
+      const bId = rawBoxId.toLowerCase()
+      const slotLabels = parseTubeSlotLabels(record.position, record.metadata)
+      if (!fId || slotLabels.length === 0) return
 
-      const compositeKey = `${fId}|${bId}`
-      const box = boxMap.get(compositeKey)
+      const compositeKey = bId ? `${fId}|${bId}` : ''
+      const logicalName = extractLogicalBoxName(record.position, rawBoxId, record.metadata).toLowerCase()
+      const nameKey = logicalName ? `${fId}|name:${logicalName}` : ''
+      const box =
+        (compositeKey ? boxMap.get(compositeKey) : undefined) ||
+        (nameKey ? boxMap.get(nameKey) : undefined)
+
       if (idx < 3) {
-        _log.debug(`[TopologySync] 正在尝试匹配记录: ${record.name} -> Key: ${compositeKey}`)
+        _log.debug(`[TopologySync] 正在尝试匹配记录: ${record.name} -> Key: ${compositeKey || nameKey}`)
       }
 
       if (box) {
         boxMatchCount++
-        const pos = box.positions?.find((p) => String(p.label || '').trim().toUpperCase() === posLabel)
-        if (pos) {
-          pos.occupied = true
-          pos.sampleId = record.id
-          sampleMatchCount++
-        } else if (errorCount < 10) {
-          _log.warn(`[TopologySync] 格位缺失: 盒 ${bId} 中找不到位置 [${posLabel}]`)
-          errorCount++
+        const posLookup = new Map<string, FreezerBoxItem['positions'][number]>()
+        box.positions?.forEach((p) => {
+          const norm = normalizeSlotLabel(String(p.label || ''))
+          if (norm) posLookup.set(norm, p)
+        })
+
+        let matchedRecordSlots = 0
+        for (const slotLabel of slotLabels) {
+          const normSlot = normalizeSlotLabel(slotLabel)
+          const pos = posLookup.get(normSlot)
+          if (pos) {
+            pos.occupied = true
+            pos.sampleId = record.id
+            matchedRecordSlots++
+            slotMatchCount++
+          } else if (errorCount < 10) {
+            _log.warn(`[TopologySync] 格位缺失: 盒 ${bId || logicalName} 中找不到位置 [${normSlot}]`)
+            errorCount++
+          }
         }
-      } else if (errorCount < 10) {
-        _log.warn(`[TopologySync] 盒子匹配失败: Key [${compositeKey}] 不存在于索引中`)
+        if (matchedRecordSlots > 0) {
+          sampleMatchCount++
+        }
+      } else if (errorCount < 10 && (compositeKey || nameKey)) {
+        _log.warn(`[TopologySync] 盒子匹配失败: Key [${compositeKey || nameKey}] 不存在于索引中`)
         if (errorCount === 0) {
           _log.debug('[TopologySync] 索引样例 Key:', Array.from(boxMap.keys()).slice(0, 3))
         }
@@ -266,7 +300,9 @@ export function useFreezerActions(state: FreezerActionState) {
       }
     })
 
-    _log.debug(`[TopologySync] 同步流水线结束: 成功标记 ${sampleMatchCount} 个样本, 找到 ${boxMatchCount} 个有效冰箱盒`)
+    _log.debug(
+      `[TopologySync] 同步流水线结束: 成功标记 ${sampleMatchCount} 个样本 (${slotMatchCount} 个管位), 找到 ${boxMatchCount} 个有效冰箱盒`,
+    )
     const deepCloned = safeDeepClone(target)
     freezers.value = deepCloned
 

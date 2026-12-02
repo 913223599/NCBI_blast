@@ -3,16 +3,19 @@
  * StorageModule - 保藏与冰箱拓扑工作区
  * 整合左侧冰箱/样本侧边栏、右侧四级物理拓扑面板与快捷键支持。
  */
-import { nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref } from 'vue'
+import { nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import AddFreezerDialog from '../../../../components/strain/AddFreezerDialog.vue'
 import FreezerDetailPanel from '../../../../components/strain/FreezerDetailPanel.vue'
 import Freezer3DStage, {
   type LocateSampleTarget,
 } from '../../../../components/strain/freezer3d/Freezer3DStage.vue'
 import KeyboardShortcutsHelp from '../../../../components/strain/KeyboardShortcutsHelp.vue'
+import LegacyClaimModal from '../../../../components/strain/LegacyClaimModal.vue'
 import StrainSidebar from '../../../../components/strain/StrainSidebar.vue'
+import type { PreservationTourStop } from '../../../../bridge/domains/biobankPreservation'
 import { useI18n } from '../../../../locales'
 import { useStrainStore, type StrainRecord } from '../../../../stores/strain'
+import { parseTubeSlotLabels } from '../../../../stores/strain/freezerNaming'
 
 const { t } = useI18n()
 const strain = useStrainStore()
@@ -20,9 +23,11 @@ const strain = useStrainStore()
 const viewMode = ref<'3d' | '2d'>('3d')
 const showAddDialog = ref(false)
 const showShortcutsHelp = ref(false)
+const showClaimLegacyModal = ref(false)
 const freezerDetailRef = ref<InstanceType<typeof FreezerDetailPanel> | null>(null)
 const freezer3dStageRef = ref<InstanceType<typeof Freezer3DStage> | null>(null)
 const pending3DTarget = ref<LocateSampleTarget | null>(null)
+const pendingTourRequest = ref<{ stops: PreservationTourStop[]; title?: string } | null>(null)
 
 function handleFreezerAdded(freezerId: string): void {
   strain.setActiveFreezer(freezerId)
@@ -30,6 +35,16 @@ function handleFreezerAdded(freezerId: string): void {
 
 function handleSampleClick(record: StrainRecord): void {
   strain.setActiveRecord(record)
+}
+
+async function activate3DLocateTarget(target: LocateSampleTarget): Promise<void> {
+  viewMode.value = '3d'
+  await nextTick()
+  if (freezer3dStageRef.value) {
+    freezer3dStageRef.value.locateSample(target)
+  } else {
+    pending3DTarget.value = target
+  }
 }
 
 async function handleLocateSample(record: StrainRecord): Promise<void> {
@@ -45,16 +60,54 @@ async function handleLocateSample(record: StrainRecord): Promise<void> {
     drawerId: record.drawerId,
     boxId: record.boxId,
     position: record.position,
+    positions: parseTubeSlotLabels(record.position, record.metadata),
+    sampleCode: record.sampleCode,
+    species: record.species,
   }
 
-  viewMode.value = '3d'
-  await nextTick()
-  if (freezer3dStageRef.value) {
-    freezer3dStageRef.value.locateSample(target)
-  } else {
-    pending3DTarget.value = target
+  await activate3DLocateTarget(target)
+}
+
+async function processPendingLocateRequest(): Promise<void> {
+  const req = strain.consumePendingLocateRequest()
+  if (!req) return
+  if (req.mode === 'single') {
+    await activate3DLocateTarget(req.target)
+    return
+  }
+  if (req.mode === 'batch_tour') {
+    if (!req.stops || req.stops.length === 0) return
+    viewMode.value = '3d'
+    await nextTick()
+    if (freezer3dStageRef.value && typeof freezer3dStageRef.value.startBatchTour === 'function') {
+      freezer3dStageRef.value.startBatchTour(req.stops, req.title)
+    } else {
+      pendingTourRequest.value = { stops: req.stops, title: req.title }
+    }
   }
 }
+
+function flushPendingTourIfReady(): void {
+  const stage = freezer3dStageRef.value
+  const pending = pendingTourRequest.value
+  if (stage && pending && typeof stage.startBatchTour === 'function') {
+    pendingTourRequest.value = null
+    stage.startBatchTour(pending.stops, pending.title)
+  }
+}
+
+watch(
+  () => strain.pendingLocateRequest,
+  (req) => {
+    if (req) {
+      void processPendingLocateRequest()
+    }
+  }
+)
+
+watch(freezer3dStageRef, () => {
+  flushPendingTourIfReady()
+})
 
 async function handleSwitchTo2D(location?: {
   shelfId?: string
@@ -125,11 +178,15 @@ function unbindKeyboardShortcuts(): void {
 onMounted(() => {
   bindKeyboardShortcuts()
   strain.refreshFreezerOccupancy(false)
+  void processPendingLocateRequest()
+  flushPendingTourIfReady()
 })
 
 onActivated(() => {
   bindKeyboardShortcuts()
   strain.refreshFreezerOccupancy(false)
+  void processPendingLocateRequest()
+  flushPendingTourIfReady()
 })
 
 onDeactivated(() => {
@@ -159,6 +216,14 @@ onUnmounted(() => {
             @click="showAddDialog = true"
           >
             + {{ t('strain.sidebar.add_freezer') }}
+          </button>
+          <button
+            type="button"
+            class="wb-btn-outline toolbar-compact-btn"
+            data-testid="storage-claim-legacy-btn"
+            @click="showClaimLegacyModal = true"
+          >
+            认领存量菌株
           </button>
           <span class="freezer-summary-chip">
             在库冰箱 {{ strain.freezers.length }} 台 · 当前：{{ strain.activeFreezer?.name || '未选择' }}
@@ -219,6 +284,11 @@ onUnmounted(() => {
       v-if="showAddDialog"
       @close="showAddDialog = false"
       @added="handleFreezerAdded"
+    />
+
+    <LegacyClaimModal
+      :open="showClaimLegacyModal"
+      @close="showClaimLegacyModal = false"
     />
 
     <KeyboardShortcutsHelp :visible="showShortcutsHelp" @close="showShortcutsHelp = false" />

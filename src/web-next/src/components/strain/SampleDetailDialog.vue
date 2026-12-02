@@ -116,6 +116,15 @@
             <div class="position-path">{{ positionPath }}</div>
             <div class="position-label">位置：{{ record.position || '暂未分配盒位' }}</div>
           </div>
+          <button
+            v-if="record.freezerId && record.boxId"
+            type="button"
+            class="wb-btn-outline position-locate-btn"
+            data-testid="detail-locate-3d-btn"
+            @click="handleLocateIn3D"
+          >
+            3D 定位
+          </button>
         </div>
 
         <div v-if="!isEditing && activeTab === 'overview'" class="view-mode">
@@ -665,7 +674,9 @@
 </template>
 
 <script setup lang="ts">
-import type { StrainRecord } from '../../stores/strain'
+import { useRouter } from 'vue-router'
+import { useStrainStore, type StrainRecord } from '../../stores/strain'
+import { parseTubeSlotLabels } from '../../stores/strain/freezerNaming'
 import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
 import BaseMetadataForm from './forms/BaseMetadataForm.vue'
 import MicrobeForm from './forms/MicrobeForm.vue'
@@ -688,6 +699,36 @@ const emit = defineEmits<{
   (e: 'close'): void
   (e: 'deleted'): void
 }>()
+
+const strainStore = useStrainStore()
+let router: ReturnType<typeof useRouter> | undefined
+try {
+  router = useRouter()
+} catch {
+  router = undefined
+}
+
+function handleLocateIn3D(): void {
+  if (!props.record.freezerId || !props.record.boxId) return
+  strainStore.requestLocateIn3D({
+    mode: 'single',
+    target: {
+      freezerId: props.record.freezerId,
+      shelfId: props.record.shelfId,
+      cabinetId: props.record.cabinetId,
+      drawerId: props.record.drawerId,
+      boxId: props.record.boxId,
+      position: props.record.position,
+      positions: parseTubeSlotLabels(props.record.position, props.record.metadata),
+      sampleCode: props.record.sampleCode,
+      species: props.record.species,
+    },
+  })
+  emit('close')
+  if (router && typeof router.push === 'function') {
+    void router.push('/strain/storage')
+  }
+}
 
 const {
   activeTab,
@@ -818,6 +859,7 @@ const {
 .position-details { flex: 1; }
 .position-path { font-size: 0.85rem; color: #1e40af; font-weight: 600; margin-bottom: 2px; }
 .position-label { font-size: 0.75rem; color: #3b82f6; }
+.position-locate-btn { flex-shrink: 0; font-size: 0.78rem; padding: 5px 10px; }
 .info-section, .form-section { margin-bottom: 22px; }
 .section-label { font-size: 0.85rem; font-weight: 700; color: #64748b; text-transform: uppercase; letter-spacing: 0.05em; margin: 0 0 14px; }
 .section-header-flex { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }

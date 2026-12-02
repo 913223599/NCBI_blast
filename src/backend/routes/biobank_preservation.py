@@ -63,6 +63,7 @@ class PreservationPlanRequest(BaseModel):
     connector_id: Optional[str] = None
     refresh_remote: bool = True
     items: List[Dict[str, Any]] = Field(default_factory=list)
+    physical_bindings: Optional[Dict[str, Dict[str, Any]]] = None
 
 
 class PreservationCommitRequest(BaseModel):
@@ -70,6 +71,15 @@ class PreservationCommitRequest(BaseModel):
     source_module: str = "manual"
     sync_to_remote: bool = True
     items: List[Dict[str, Any]] = Field(default_factory=list)
+    physical_bindings: Optional[Dict[str, Dict[str, Any]]] = None
+
+
+class ClaimLegacyRequest(BaseModel):
+    freezer_id: str
+    shelf_id: str
+    cabinet_id: str
+    genus_code: Optional[str] = None
+    rename_cabinet: bool = True
 
 
 @router.get("/genus-rules")
@@ -122,6 +132,7 @@ async def plan_preservation(req: PreservationPlanRequest) -> Dict[str, Any]:
             req.items,
             connector_id=req.connector_id,
             refresh_remote=req.refresh_remote,
+            physical_bindings=req.physical_bindings,
         )
     except Exception as exc:
         _raise_mapped_http(exc)
@@ -184,6 +195,48 @@ async def get_preservation_print_payload(batch_id: str) -> Dict[str, Any]:
     svc = _get_preservation_service()
     try:
         return await run_in_threadpool(svc.get_batch_print_payload, batch_id)
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/claim-legacy/preview")
+async def preview_claim_legacy(req: ClaimLegacyRequest) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        return await run_in_threadpool(
+            svc.preview_claim_legacy_to_freezer,
+            req.freezer_id,
+            req.shelf_id,
+            req.cabinet_id,
+            genus_code=req.genus_code,
+            rename_cabinet=req.rename_cabinet,
+        )
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/claim-legacy/commit")
+async def commit_claim_legacy(
+    req: ClaimLegacyRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        res = await run_in_threadpool(
+            svc.commit_claim_legacy_to_freezer,
+            req.freezer_id,
+            req.shelf_id,
+            req.cabinet_id,
+            genus_code=req.genus_code,
+            rename_cabinet=req.rename_cabinet,
+        )
+        from .strains import invalidate_cache
+
+        invalidate_cache()
+        await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
+        return res
     except Exception as exc:
         _raise_mapped_http(exc)
     return {}

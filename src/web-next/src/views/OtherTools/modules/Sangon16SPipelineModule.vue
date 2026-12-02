@@ -5,6 +5,7 @@
  */
 import { ref } from 'vue'
 import { useI18n } from '../../../locales'
+import type { StrainRecord } from '../../../stores/strain'
 import PathField from '../components/PathField.vue'
 import CleanupDialog from '../components/CleanupDialog.vue'
 import PaginationBar from '../components/PaginationBar.vue'
@@ -31,11 +32,11 @@ const {
   claimableCandidates, orderFilterTabs, filteredOrders, pagedOrders, runnableOrdersCount,
   checkedDownloadableNames, targetDownloadCount, awaitingDownloadCount,
   browserEnvShortLabel, showBrowserWarningBar, browserFirstIssueText,
-  runtimeLogsList, activeAdvancedTags, filteredResultRows, pagedResultRows,
+  runtimeLogsList, activeAdvancedTags, filteredResultRows, pagedResultRows, preservedRowMap,
   checkedResultQueries, sendingToPreservation, allResultRowsChecked,
   completedOrdersCount,
   totalIdentifiedSamples, allChecked, isOrderMarkedNew,
-  statusLabel, toggleCheckAll, toggleCheckAllResults, sendCheckedResultsToPreservation,
+  statusLabel, toggleCheckAll, toggleCheckAllResults, locatePreservedRecordIn3D, sendCheckedResultsToPreservation,
   loadOverview, selectOrderAndLoadResults, handleSaveRoot, handleSaveDownloadsDir,
   handleImportDownloads, handleClaimSingleOrder, handleClaimSingleCandidate, handleIgnoreOrders,
   handleToggleMailIgnore, handleSaveIgnoreKeywords, openSendResultModal, resetSangonSendDraft,
@@ -44,6 +45,15 @@ const {
   closeSangonAuthEditor, handleSaveSangonAuth, handleClearSangonPassword,
   handleToggleAutoConfirmFee, handleRepairBrowser, handleAutoDownloadOrders,
 } = useSangonPipeline(mailRecordsRef)
+
+function getRowQueryKey(row: Record<string, string>): string {
+  return String(row['查询序列'] || Object.values(row)[0] || '').trim()
+}
+
+function getPreservedForRow(row: Record<string, string>): StrainRecord | null {
+  const key = getRowQueryKey(row)
+  return key ? preservedRowMap.value[key] ?? null : null
+}
 </script>
 
 <template>
@@ -680,6 +690,7 @@ const {
                   @change="toggleCheckAllResults"
                 />
               </th>
+              <th>保藏状态</th>
               <th v-for="h in resultHeaders" :key="h">{{ h }}</th>
             </tr>
           </thead>
@@ -689,9 +700,29 @@ const {
                 <input
                   v-model="checkedResultQueries"
                   type="checkbox"
-                  :value="(row['查询序列'] || Object.values(row)[0] || '').trim()"
+                  :value="getRowQueryKey(row)"
                   :data-testid="`sangon-result-check-${rIdx}`"
                 />
+              </td>
+              <td class="preserved-status-cell">
+                <template v-if="getPreservedForRow(row)">
+                  <span
+                    class="preserved-badge"
+                    :data-testid="`sangon-preserved-badge-${rIdx}`"
+                  >
+                    已保藏 · {{ getPreservedForRow(row)?.sampleCode || getPreservedForRow(row)?.name }}
+                  </span>
+                  <button
+                    v-if="getPreservedForRow(row)?.freezerId && getPreservedForRow(row)?.boxId"
+                    type="button"
+                    class="btn-mini btn-mini-3d"
+                    :data-testid="`sangon-locate-3d-${rIdx}`"
+                    @click="locatePreservedRecordIn3D(getPreservedForRow(row)!)"
+                  >
+                    3D 定位
+                  </button>
+                </template>
+                <span v-else class="unpreserved-text">-</span>
               </td>
               <td v-for="h in resultHeaders" :key="h" :class="{ 'highlight-species': h === '鉴定物种(中文翻译)' }">
                 {{ row[h] }}
@@ -787,3 +818,33 @@ const {
 </template>
 
 <style scoped src="./sangon_16s/sangon16s.css"></style>
+
+<style scoped>
+.preserved-status-cell {
+  white-space: nowrap;
+}
+
+.preserved-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #dcfce7;
+  color: #166534;
+  border: 1px solid #86efac;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.btn-mini-3d {
+  margin-left: 6px;
+  padding: 2px 7px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  border-color: #93c5fd;
+  font-weight: 600;
+}
+
+.unpreserved-text {
+  color: #94a3b8;
+}
+</style>

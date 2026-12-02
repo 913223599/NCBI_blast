@@ -154,3 +154,94 @@ export function migrateLegacyFreezerNaming(freezer: Freezer): {
     },
   }
 }
+
+/** 标准化孔位标签：纯数字且小于 100 时补两位零，否则转大写 */
+export function normalizeSlotLabel(label: string): string {
+  const trimmed = String(label || '').trim()
+  if (!trimmed) return ''
+  if (/^\d+$/.test(trimmed)) {
+    const num = Number.parseInt(trimmed, 10)
+    if (num < 100) {
+      return String(num).padStart(2, '0')
+    }
+    return String(num)
+  }
+  return trimmed.toUpperCase()
+}
+
+function extractSingleSlotToken(token: string): string {
+  const trimmed = token.trim()
+  if (!trimmed) return ''
+  const lastDash = trimmed.lastIndexOf('-')
+  const segment = lastDash >= 0 ? trimmed.slice(lastDash + 1).trim() : trimmed
+  return normalizeSlotLabel(segment || trimmed)
+}
+
+/** 解析样本占用的孔位标签数组（兼容一株三管范围、逗号列表及单孔标签） */
+export function parseTubeSlotLabels(
+  position?: string | null,
+  metadata?: Record<string, unknown> | null,
+): string[] {
+  const rawMetaSlots = metadata?.tubeSlots ?? metadata?.tube_slots
+  if (Array.isArray(rawMetaSlots)) {
+    const normalized = rawMetaSlots
+      .map((item) =>
+        normalizeSlotLabel(typeof item === 'string' || typeof item === 'number' ? String(item) : ''),
+      )
+      .filter(Boolean)
+    if (normalized.length > 0) {
+      return normalized
+    }
+  }
+
+  const rawPos = String(position || '').trim()
+  if (!rawPos) return []
+
+  const rangeMatch = rawPos.match(/(\d{1,3})\s*[~-]\s*(\d{1,3})$/)
+  if (rangeMatch) {
+    const start = Number.parseInt(rangeMatch[1]!, 10)
+    const end = Number.parseInt(rangeMatch[2]!, 10)
+    if (end >= start && end - start <= 12) {
+      const expanded: string[] = []
+      for (let i = start; i <= end; i += 1) {
+        expanded.push(normalizeSlotLabel(String(i)))
+      }
+      return expanded
+    }
+  }
+
+  if (rawPos.includes(',') || rawPos.includes('，')) {
+    return rawPos
+      .split(/[,，]+/)
+      .map((part) => extractSingleSlotToken(part))
+      .filter(Boolean)
+  }
+
+  const single = extractSingleSlotToken(rawPos)
+  return single ? [single] : []
+}
+
+/** 提取逻辑盒号（优先取 metadata.boxCode，其次从 position 剥离末端孔位段，最后回退 boxId） */
+export function extractLogicalBoxName(
+  position?: string | null,
+  boxId?: string | null,
+  metadata?: Record<string, unknown> | null,
+): string {
+  const metaBoxCode = metadata?.boxCode ?? metadata?.box_code
+  if (typeof metaBoxCode === 'string' && metaBoxCode.trim()) {
+    return metaBoxCode.trim().toUpperCase()
+  }
+
+  const rawPos = String(position || '').trim()
+  if (rawPos && !/^\d{1,3}\s*[~-]\s*\d{1,3}$/.test(rawPos)) {
+    const boxPrefixMatch = rawPos.match(
+      /^(.+?)-(\d{1,3}\s*[~-]\s*\d{1,3}|[A-Za-z0-9]{1,4}(?:\s*[,，]\s*[A-Za-z0-9]{1,4})*)$/,
+    )
+    if (boxPrefixMatch?.[1]) {
+      return boxPrefixMatch[1].trim().toUpperCase()
+    }
+  }
+
+  const cleanBoxId = String(boxId || '').trim()
+  return cleanBoxId ? cleanBoxId.toUpperCase() : ''
+}
