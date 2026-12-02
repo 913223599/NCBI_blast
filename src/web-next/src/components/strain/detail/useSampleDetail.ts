@@ -12,6 +12,7 @@ import { useAppStore } from '../../../stores/app'
 import { useSequenceStore } from '../../../stores/sequence'
 import { useWorkflowBusStore, type WorkflowTargetModule } from '../../../stores/workflowBus'
 import { useConfirmDialog } from '../../../composables/useConfirmDialog'
+import type { StrainDeleteResult } from '../../../bridge/domains/settingsAndStrain'
 import { createLogger } from '../../../utils/logger'
 
 const logger = createLogger('SampleDetail')
@@ -359,19 +360,56 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     isEditing.value = false
   }
 
+  function formatRemoteFailureDetail(res: StrainDeleteResult): string {
+    if (res.failedRemote && res.failedRemote.length > 0) {
+      return res.failedRemote
+        .map((item) => {
+          const code = item.sample_code || ''
+          const sheet = item.sheet_name ? `(${item.sheet_name})` : ''
+          const reason = item.reason || '远端清理失败'
+          return `${code}${sheet}: ${reason}`.trim()
+        })
+        .join('；')
+    }
+    return res.message || '部分远端共享表格未能同步清理'
+  }
+
   async function handleDelete(): Promise<void> {
     const ok = await confirmDialog.confirm({
       title: '删除样本',
-      message: `确定要删除样本"${props.record.name}"吗？`,
+      message: `确定要删除样本「${props.record.name}」吗？删除本地台账时，将同步清空在线共享表格对应菌株行内容（保留预铺保存位置孔位），确认继续？`,
       confirmText: '确认删除',
       danger: true,
     })
-    if (ok) {
-      strain.removeRecord(props.record.id)
-      appStore.showNotification('样本已删除', 'success')
-      emit('deleted')
-      emit('close')
+    if (!ok) return
+
+    const res = await strain.removeRecord(props.record.id)
+    if (!res.success) {
+      appStore.showNotification(res.message || '删除或同步清理远端失败', 'error')
+      return
     }
+
+    if (res.partial === true) {
+      const detail = formatRemoteFailureDetail(res)
+      appStore.showNotification(`本地样本已删除，但部分远端同步清理失败：${detail}`, 'warning')
+      const stillExists =
+        Array.isArray(res.deletedIds) &&
+        res.deletedIds.length > 0 &&
+        !res.deletedIds.includes(props.record.id)
+      if (!stillExists) {
+        emit('deleted')
+        emit('close')
+      }
+      return
+    }
+
+    const remoteCount = res.remoteClearedCodes?.length ?? 0
+    appStore.showNotification(
+      remoteCount > 0 ? `样本已删除（同步清理远端 ${remoteCount} 株记录）` : '样本已删除',
+      'success',
+    )
+    emit('deleted')
+    emit('close')
   }
 
   function formatDate(dateStr: string): string {

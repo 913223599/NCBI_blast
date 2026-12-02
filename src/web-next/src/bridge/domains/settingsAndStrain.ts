@@ -72,6 +72,165 @@ export interface StrainDeleteResponse {
   error?: string
 }
 
+export interface StrainDeleteResult {
+  success: boolean
+  partial?: boolean
+  deletedCount?: number
+  deletedIds?: string[]
+  remoteClearedCodes?: string[]
+  failedRemote?: Array<{ sample_code?: string; sheet_name?: string; reason?: string }>
+  message?: string
+}
+
+interface RawStrainDeletePayload {
+  status?: string
+  success?: boolean
+  partial?: boolean
+  deleted_count?: number
+  deletedCount?: number
+  deleted_ids?: unknown[]
+  deletedIds?: unknown[]
+  remote_cleared_codes?: unknown[]
+  remoteClearedCodes?: unknown[]
+  failed_remote?: Array<{ sample_code?: string; sheet_name?: string; reason?: string }>
+  failedRemote?: Array<{ sample_code?: string; sheet_name?: string; reason?: string }>
+  message?: string
+  detail?: string
+  error?: string
+}
+
+function extractDeleteErrorMessage(rawError: unknown): string {
+  if (typeof rawError !== 'string') return ''
+  const trimmed = rawError.trim()
+  if (!trimmed) return ''
+  const jsonStart = trimmed.indexOf('{')
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(trimmed.slice(jsonStart)) as Record<string, unknown>
+      const detail = String(parsed.detail || parsed.message || parsed.error || '').trim()
+      if (detail) return detail
+    } catch {
+      // 非 JSON 错误文本，保持原始错误字符串
+    }
+  }
+  return trimmed
+}
+
+function normalizeStrainDeleteResult(raw: unknown, fallbackError?: string): StrainDeleteResult {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      success: false,
+      message: fallbackError || '删除或同步清理远端失败',
+    }
+  }
+  const payload = raw as RawStrainDeletePayload
+  const isPartial = payload.partial === true || payload.status === 'partial'
+  const success =
+    typeof payload.success === 'boolean'
+      ? payload.success
+      : payload.status === 'ok' || payload.status === 'partial'
+
+  const deletedCount =
+    typeof payload.deleted_count === 'number'
+      ? payload.deleted_count
+      : typeof payload.deletedCount === 'number'
+        ? payload.deletedCount
+        : undefined
+
+  const rawDeletedIds = Array.isArray(payload.deleted_ids)
+    ? payload.deleted_ids
+    : Array.isArray(payload.deletedIds)
+      ? payload.deletedIds
+      : undefined
+  const deletedIds = rawDeletedIds ? rawDeletedIds.map((item) => String(item)) : undefined
+
+  const rawClearedCodes = Array.isArray(payload.remote_cleared_codes)
+    ? payload.remote_cleared_codes
+    : Array.isArray(payload.remoteClearedCodes)
+      ? payload.remoteClearedCodes
+      : undefined
+  const remoteClearedCodes = rawClearedCodes ? rawClearedCodes.map((item) => String(item)) : undefined
+
+  const failedRemote = Array.isArray(payload.failed_remote)
+    ? payload.failed_remote
+    : Array.isArray(payload.failedRemote)
+      ? payload.failedRemote
+      : undefined
+
+  const rawMsg =
+    (typeof payload.message === 'string' && payload.message.trim()) ||
+    (typeof payload.detail === 'string' && payload.detail.trim()) ||
+    extractDeleteErrorMessage(payload.error) ||
+    (fallbackError ? fallbackError.trim() : '')
+
+  const result: StrainDeleteResult = {
+    success,
+  }
+  if (isPartial) result.partial = true
+  else if (typeof payload.partial === 'boolean') result.partial = payload.partial
+  if (deletedCount !== undefined) result.deletedCount = deletedCount
+  if (deletedIds !== undefined) result.deletedIds = deletedIds
+  if (remoteClearedCodes !== undefined) result.remoteClearedCodes = remoteClearedCodes
+  if (failedRemote !== undefined) result.failedRemote = failedRemote
+  if (rawMsg) {
+    result.message = rawMsg
+  } else if (!success) {
+    result.message = '删除或同步清理远端失败'
+  }
+  return result
+}
+
+async function deleteWithTimeout(endpoint: string, timeoutMs: number): Promise<RawStrainDeletePayload> {
+  const controller = timeoutMs > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null
+  const timer =
+    controller !== null
+      ? setTimeout(() => {
+          controller.abort()
+        }, timeoutMs)
+      : null
+
+  try {
+    const response = await fetch(`${API_BASE}${endpoint}`, {
+      method: 'DELETE',
+      headers: { 'X-Client-ID': getClientId() },
+      signal: controller ? controller.signal : undefined,
+    })
+    const contentType = response.headers.get('content-type') || ''
+    if (contentType.includes('application/json')) {
+      const parsed = (await response.json()) as RawStrainDeletePayload
+      if (!response.ok) {
+        return {
+          ...parsed,
+          success: false,
+          message: parsed.message || parsed.detail || parsed.error || `HTTP ${response.status}`,
+        }
+      }
+      return parsed
+    }
+    const text = (await response.text().catch(() => '')).trim()
+    if (!response.ok) {
+      return {
+        success: false,
+        message: text ? `HTTP ${response.status}: ${text}` : `HTTP ${response.status}`,
+      }
+    }
+    return { success: true, message: text || undefined }
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      const timeoutSec = Math.round(timeoutMs / 1000)
+      return {
+        success: false,
+        message: `请求超时（超过 ${timeoutSec} 秒），远端文档可能正在处理同步清理，请稍后刷新核对。`,
+      }
+    }
+    throw err
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer)
+    }
+  }
+}
+
 export interface ListHostAssaysParams {
   phage_sample_id?: string
   host_name?: string
@@ -256,14 +415,54 @@ export const settingsAndStrainDomain = {
     callback?.(result.success)
   },
 
-  async db_delete_record(recordId: string, callback?: (res: boolean) => void) {
-    const result = await apiDelete<{ success: boolean }>(`/api/strain/record/${recordId}`)
-    callback?.(result.success)
+  async db_delete_record(
+    id: string,
+    callback?: (ok: boolean, result?: StrainDeleteResult) => void,
+  ): Promise<StrainDeleteResult> {
+    try {
+      const raw = await deleteWithTimeout(`/api/strain/record/${encodeURIComponent(id)}`, 90_000)
+      const res = normalizeStrainDeleteResult(raw)
+      if (!res.success) {
+        log.warn('删除样本记录未成功:', res.message || res)
+      }
+      callback?.(res.success, res)
+      return res
+    } catch (err) {
+      log.error('删除样本记录异常:', err)
+      const res: StrainDeleteResult = {
+        success: false,
+        message: err instanceof Error ? err.message : String(err),
+      }
+      callback?.(false, res)
+      return res
+    }
   },
 
-  async db_delete_records_batch(recordIds: string[], callback?: (res: boolean) => void) {
-    const result = await apiPost<{ success: boolean }>('/api/strain/records/delete_batch', { ids: recordIds })
-    callback?.(result.success)
+  async db_delete_records_batch(
+    ids: string[],
+    callback?: (ok: boolean, result?: StrainDeleteResult) => void,
+  ): Promise<StrainDeleteResult> {
+    try {
+      const raw = await apiPost<RawStrainDeletePayload>(
+        '/api/strain/records/delete_batch',
+        { ids },
+        { timeoutMs: 90_000 },
+      )
+      const res = normalizeStrainDeleteResult(raw)
+      if (!res.success) {
+        log.warn('批量删除样本记录未成功:', res.message || res)
+      }
+      callback?.(res.success, res)
+      return res
+    } catch (err) {
+      log.error('批量删除样本记录异常:', err)
+      const res: StrainDeleteResult = {
+        success: false,
+        message: err instanceof Error ? err.message : String(err),
+      }
+      callback?.(false, res)
+      return res
+    }
   },
 
   async db_load_all<T = Record<string, unknown>>(callback?: (res: T) => void) {

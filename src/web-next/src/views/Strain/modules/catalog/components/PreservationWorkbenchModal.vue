@@ -32,13 +32,25 @@ const {
   committing,
   loadingBatches,
   retryingBatchId,
+  creatingRemoteSheetKey,
+  reloggingIn,
   strainConnectors,
   selectedConnectorId,
   syncToRemote,
+  writeMode,
   refreshRemoteBeforePlan,
   remoteWarning,
   rules,
   plannedItems,
+  missingRemoteSheets,
+  formatValidation,
+  remoteCommitError,
+  hasMissingGenusMatch,
+  hasMissingRemoteSheet,
+  hasFormatErrors,
+  requiredFieldErrors,
+  hasMissingRequiredFields,
+  isFieldMissing,
   freezerOptions,
   boxBindings,
   manualPhysicalBindings,
@@ -57,6 +69,10 @@ const {
   openNewGenusCreator,
   refreshSuggestedGenusCode,
   saveNewGenusAndReplan,
+  createMissingRemoteSheet,
+  createMissingRemoteSheetByName,
+  replanAfterConflict,
+  reloginTencentDocs,
   commitPreservation,
   launchCommitTour,
   loadBatches,
@@ -371,6 +387,53 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             远端实时拉取未完成（{{ remoteWarning }}），当前按本地缓存分配编号，请确认编号或提交时重试。
           </div>
 
+          <div
+            v-if="hasMissingGenusMatch || hasMissingRemoteSheet"
+            class="missing-sheet-banner"
+            data-testid="missing-remote-sheets-banner"
+          >
+            <div v-if="hasMissingGenusMatch" class="missing-sheet-line">
+              <strong>存在未匹配既有属码的菌株：</strong>
+              <span>建议先点击下方对应行的「按公式登记新属」新建属码并同步到远程建表，再提交保藏。</span>
+            </div>
+            <div
+              v-for="ms in missingRemoteSheets"
+              :key="ms.sheet_name"
+              class="missing-sheet-line"
+            >
+              <span>
+                远程在线表格缺失分表「<strong>{{ ms.sheet_name }}</strong>」（{{ ms.genus_cn }} · {{ ms.item_count }} 株），请先新建属表并同步到远程。
+              </span>
+              <button
+                type="button"
+                class="wb-btn-primary"
+                :disabled="creatingRemoteSheetKey === ms.sheet_name"
+                :data-testid="`create-remote-sheet-btn-${ms.sheet_name}`"
+                @click="createMissingRemoteSheet(ms)"
+              >
+                {{ creatingRemoteSheetKey === ms.sheet_name ? '正在远程建表...' : '立即在远程新建属表' }}
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-if="hasFormatErrors"
+            class="format-error-banner"
+            data-testid="format-validation-error-banner"
+          >
+            <strong>格式规范校验未通过：</strong>
+            <span>{{ formatValidation.errors.slice(0, 3).join('；') }}</span>
+          </div>
+
+          <div
+            v-if="hasMissingRequiredFields"
+            class="required-error-banner"
+            data-testid="required-fields-error-banner"
+          >
+            <strong>必填项未完善（原编号、采集地区、分离来源、宿主样本均为必填）：</strong>
+            <span>{{ requiredFieldErrors.slice(0, 3).join('；') }}</span>
+          </div>
+
           <!-- 批量默认值设置条 -->
           <div class="batch-defaults-bar">
             <span class="bar-title">批量公共字段：</span>
@@ -385,19 +448,19 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             <input
               v-model="batchDefaults.country"
               class="wb-input compact-in"
-              placeholder="采集地区（如 山东青岛/浙江舟山）"
+              placeholder="采集地区（必填，如 山东青岛/浙江舟山）"
               data-testid="batch-default-country"
             />
             <input
               v-model="batchDefaults.source"
               class="wb-input compact-in"
-              placeholder="分离来源（如 对虾肝胰腺/养殖水）"
+              placeholder="分离来源（必填，如 对虾肝胰腺/养殖水）"
               data-testid="batch-default-source"
             />
             <input
               v-model="batchDefaults.host"
               class="wb-input compact-in"
-              placeholder="宿主样本（如 凡纳滨对虾）"
+              placeholder="宿主样本（必填，如 凡纳滨对虾）"
               data-testid="batch-default-host"
             />
             <input v-model="batchDefaults.growth_temp" class="wb-input compact-in small-in" placeholder="最适温度" />
@@ -410,7 +473,8 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             <input
               v-model="manualForm.original_code"
               class="wb-input compact-in small-in"
-              placeholder="原编号"
+              placeholder="原编号（必填）"
+              data-testid="manual-original-code"
               @keydown.enter="handleManualEnter"
             />
             <input
@@ -430,21 +494,21 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             <input
               v-model="manualForm.country"
               class="wb-input compact-in small-in"
-              placeholder="采集地区"
+              placeholder="采集地区（必填）"
               data-testid="manual-country"
               @keydown.enter="handleManualEnter"
             />
             <input
               v-model="manualForm.source"
               class="wb-input compact-in small-in"
-              placeholder="分离来源"
+              placeholder="分离来源（必填）"
               data-testid="manual-source"
               @keydown.enter="handleManualEnter"
             />
             <input
               v-model="manualForm.host"
               class="wb-input compact-in small-in"
-              placeholder="宿主样本"
+              placeholder="宿主样本（必填）"
               data-testid="manual-host"
               @keydown.enter="handleManualEnter"
             />
@@ -494,10 +558,18 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                 data-testid="new-genus-save-btn"
                 @click="saveNewGenusAndReplan"
               >
-                保存属码并重新编号
+                {{ newGenusForm.saving ? '保存并同步中...' : '保存属码并同步到远程' }}
               </button>
               <button type="button" class="wb-btn-outline" @click="newGenusForm.visible = false">取消</button>
             </div>
+            <label v-if="syncToRemote && selectedConnectorId" class="inline-check">
+              <input
+                v-model="newGenusForm.sync_to_remote"
+                type="checkbox"
+                data-testid="new-genus-sync-remote-checkbox"
+              />
+              <span>同时在远程共享表格按标准 20 列模板新建该属分表</span>
+            </label>
           </div>
 
           <!-- 物理冰箱位置映射卡片区 -->
@@ -671,16 +743,16 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
               <thead>
                 <tr>
                   <th>来源模块</th>
-                  <th>原编号</th>
+                  <th>原编号 <span class="req-star" aria-hidden="true">*</span></th>
                   <th>物种名称</th>
                   <th>归属分表（属码）</th>
                   <th>分配编号</th>
                   <th>标识</th>
                   <th>分配盒号与孔位</th>
                   <th>远端行号</th>
-                  <th>采集地区</th>
-                  <th>分离来源</th>
-                  <th>宿主样本</th>
+                  <th>采集地区 <span class="req-star" aria-hidden="true">*</span></th>
+                  <th>分离来源 <span class="req-star" aria-hidden="true">*</span></th>
+                  <th>宿主样本 <span class="req-star" aria-hidden="true">*</span></th>
                   <th>操作</th>
                 </tr>
               </thead>
@@ -690,8 +762,10 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                   <td>
                     <input
                       v-model="item.original_code"
+                      required
                       class="wb-input mini-in"
-                      placeholder="原编号"
+                      :class="{ 'input-required-missing': isFieldMissing(item.original_code) }"
+                      placeholder="原编号（必填）"
                       :data-testid="`plan-original-code-${idx}`"
                     />
                   </td>
@@ -730,7 +804,12 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                     <span v-if="item.is_gap_fill" class="wb-chip info" data-testid="gap-fill-badge">补空位</span>
                   </td>
                   <td>
-                    <select v-model="item.source_flag" class="wb-select mini-sel">
+                    <select
+                      v-model="item.source_flag"
+                      class="wb-select mini-sel"
+                      aria-label="来源标识"
+                      :data-testid="`plan-source-flag-${idx}`"
+                    >
                       <option value="-">-</option>
                       <option value="B">B</option>
                       <option value="G">G</option>
@@ -743,24 +822,30 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                   <td>
                     <input
                       v-model="item.country"
+                      required
                       class="wb-input mini-in"
-                      placeholder="采集地区"
+                      :class="{ 'input-required-missing': isFieldMissing(item.country) }"
+                      placeholder="采集地区（必填）"
                       :data-testid="`plan-country-${idx}`"
                     />
                   </td>
                   <td>
                     <input
                       v-model="item.source"
+                      required
                       class="wb-input mini-in"
-                      placeholder="分离来源"
+                      :class="{ 'input-required-missing': isFieldMissing(item.source) }"
+                      placeholder="分离来源（必填）"
                       :data-testid="`plan-source-${idx}`"
                     />
                   </td>
                   <td>
                     <input
                       v-model="item.host"
+                      required
                       class="wb-input mini-in"
-                      placeholder="宿主样本"
+                      :class="{ 'input-required-missing': isFieldMissing(item.host) }"
+                      placeholder="宿主样本（必填）"
                       :data-testid="`plan-host-${idx}`"
                     />
                   </td>
@@ -776,6 +861,75 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                 </tr>
               </tbody>
             </table>
+          </div>
+
+          <div
+            v-if="remoteCommitError"
+            class="remote-error-card"
+            data-testid="remote-commit-error-card"
+          >
+            <div class="remote-error-head">
+              <div>
+                <strong>
+                  {{
+                    remoteCommitError.partial_committed
+                      ? '部分条目已入库本地，剩余未提交条目已保留在队列等待重试'
+                      : '远程提交已拦截（未写入本地库，当前表单已保留）'
+                  }}
+                </strong>
+                <p class="remote-error-msg">{{ remoteCommitError.message }}</p>
+              </div>
+              <div class="result-btns">
+                <template
+                  v-if="
+                    remoteCommitError.error_code === 'missing_sheets' &&
+                    remoteCommitError.missing_sheets.length > 0
+                  "
+                >
+                  <button
+                    v-for="msName in remoteCommitError.missing_sheets"
+                    :key="msName"
+                    type="button"
+                    class="wb-btn-primary"
+                    :disabled="creatingRemoteSheetKey === msName"
+                    :data-testid="`error-create-remote-sheet-btn-${msName}`"
+                    @click="createMissingRemoteSheetByName(msName)"
+                  >
+                    {{ creatingRemoteSheetKey === msName ? '正在建表...' : `立即新建远程属表 ${msName}` }}
+                  </button>
+                </template>
+                <button
+                  v-if="remoteCommitError.error_code === 'timeout'"
+                  type="button"
+                  class="wb-btn-primary"
+                  :disabled="loadingPlan"
+                  data-testid="replan-after-timeout-btn"
+                  @click="replanAfterConflict"
+                >
+                  {{ loadingPlan ? '核对中...' : '刷新远端核对状态' }}
+                </button>
+                <button
+                  v-if="remoteCommitError.error_code === 'code_conflict'"
+                  type="button"
+                  class="wb-btn-primary"
+                  :disabled="loadingPlan"
+                  data-testid="replan-after-conflict-btn"
+                  @click="replanAfterConflict"
+                >
+                  {{ loadingPlan ? '刷新中...' : '刷新远端并重算编号' }}
+                </button>
+                <button
+                  v-if="remoteCommitError.error_code === 'login_required'"
+                  type="button"
+                  class="wb-btn-primary"
+                  :disabled="reloggingIn"
+                  data-testid="relogin-tencent-docs-btn"
+                  @click="reloginTencentDocs"
+                >
+                  {{ reloggingIn ? '等待扫码中...' : '重新扫码登录腾讯文档' }}
+                </button>
+              </div>
+            </div>
           </div>
 
           <!-- 提交完成与降级兜底结果区 -->
@@ -867,10 +1021,27 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
           </div>
 
           <footer v-if="plannedItems.length > 0" class="commit-footer">
-            <label class="inline-check">
-              <input v-model="syncToRemote" type="checkbox" data-testid="sync-to-remote-checkbox" />
-              <span>保藏后自动写回在线表格并核验</span>
-            </label>
+            <div class="footer-mode-group">
+              <template v-if="Boolean(selectedConnectorId)">
+                <label class="inline-check">
+                  <input v-model="syncToRemote" type="checkbox" data-testid="sync-to-remote-checkbox" />
+                  <span>保藏后自动写回在线表格并核验</span>
+                </label>
+                <select
+                  v-if="syncToRemote"
+                  v-model="writeMode"
+                  class="wb-select compact-sel"
+                  aria-label="保藏写入策略"
+                  data-testid="write-mode-select"
+                >
+                  <option value="remote_first">远程优先（先写远端核验，失败不落本地）</option>
+                  <option value="local_fallback">本地先行（远程失败保留待重试与 TSV）</option>
+                </select>
+              </template>
+              <span v-else class="local-only-hint" data-testid="local-only-mode-hint">
+                当前仅本地分配编号入库
+              </span>
+            </div>
             <div class="footer-submit-group">
               <span
                 v-if="hasPhysicalConflict"
@@ -879,14 +1050,27 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
               >
                 存在物理冰箱孔位冲突，请先调整映射后再确认保藏
               </span>
+              <span
+                v-else-if="hasMissingRequiredFields"
+                class="conflict-footer-warn"
+                data-testid="required-fields-footer-warn"
+              >
+                请先完善表格中标红的必填项（原编号、采集地区、分离来源、宿主样本）
+              </span>
+              <span
+                v-else-if="Boolean(selectedConnectorId) && syncToRemote && writeMode === 'remote_first' && hasMissingRemoteSheet"
+                class="conflict-footer-warn"
+              >
+                请先在上方点击新建缺失的远程属表后再提交
+              </span>
               <button
                 type="button"
                 class="wb-btn-primary"
-                :disabled="committing || loadingPlan || hasPhysicalConflict"
+                :disabled="committing || loadingPlan || hasPhysicalConflict || hasMissingRequiredFields || (Boolean(selectedConnectorId) && syncToRemote && writeMode === 'remote_first' && (hasMissingRemoteSheet || hasFormatErrors))"
                 data-testid="preservation-commit-btn"
                 @click="commitPreservation"
               >
-                {{ committing ? '正在保藏与同步...' : `确认保藏 (${plannedItems.length} 株)` }}
+                {{ committing ? (Boolean(selectedConnectorId) && syncToRemote ? '正在校验并写入远程表格...' : '正在本地入库...') : `确认保藏 (${plannedItems.length} 株)` }}
               </button>
             </div>
           </footer>
@@ -1399,5 +1583,73 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
   border: 1px solid #93c5fd;
   padding: 2px 8px;
   border-radius: 999px;
+}
+
+.missing-sheet-banner {
+  border: 1px solid #fcd34d;
+  background: #fffbeb;
+  color: #92400e;
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.8rem;
+}
+
+.missing-sheet-line {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.format-error-banner,
+.required-error-banner,
+.remote-error-card {
+  border: 1px solid #fca5a5;
+  background: #fef2f2;
+  color: #991b1b;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 0.8rem;
+}
+
+.req-star {
+  color: #dc2626;
+  margin-left: 2px;
+  font-weight: 700;
+}
+
+.input-required-missing {
+  border-color: #ef4444;
+  background: #fff5f5;
+}
+
+.remote-error-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.remote-error-msg {
+  margin: 4px 0 0;
+  color: #b91c1c;
+}
+
+.footer-mode-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.local-only-hint {
+  font-size: 0.78rem;
+  color: #475569;
+  font-weight: 500;
 }
 </style>

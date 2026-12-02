@@ -193,7 +193,7 @@ function hitToPreservationDraft(hit: BlastHit): PreservationDraftItem {
 
   return {
     source_module: 'blast',
-    original_code: hit.queryTitle,
+    original_code: '',
     species_cn: speciesCn,
     species_latin: speciesLatin,
     species: displaySpecies,

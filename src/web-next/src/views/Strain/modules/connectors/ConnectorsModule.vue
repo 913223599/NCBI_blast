@@ -41,6 +41,7 @@ const {
   checkingConnectorId,
   savingAutoSyncConnectorId,
   togglingScheduler,
+  cleaningRuns,
   loadPlugins,
   refreshAll,
   launchBrowserLogin,
@@ -59,6 +60,8 @@ const {
   handleSyncCommitted,
   openSnapshot,
   closeSnapshot,
+  deleteSyncRun,
+  cleanupSyncRuns,
 } = useConnectorsWorkspace()
 
 const snapshotDialogRef = ref<HTMLDialogElement | null>(null)
@@ -539,6 +542,29 @@ onActivated(() => {
       </div>
 
       <div v-else class="wb-card runs-card">
+        <div class="runs-toolbar">
+          <span class="runs-summary" data-testid="sync-runs-count">共 {{ syncRuns.length }} 条同步记录</span>
+          <div class="runs-toolbar-actions">
+            <button
+              type="button"
+              class="wb-btn-outline"
+              :disabled="cleaningRuns"
+              data-testid="cleanup-keep-5-btn"
+              @click="cleanupSyncRuns(5)"
+            >
+              保留最近 5 条
+            </button>
+            <button
+              type="button"
+              class="wb-btn-outline danger"
+              :disabled="cleaningRuns"
+              data-testid="cleanup-all-runs-btn"
+              @click="cleanupSyncRuns(0)"
+            >
+              清空全部快照
+            </button>
+          </div>
+        </div>
         <div class="table-wrap">
           <table class="runs-table">
             <thead>
@@ -571,15 +597,26 @@ onActivated(() => {
                   <code class="path-code">{{ run.snapshot_rel_path || '-' }}</code>
                 </td>
                 <td>
-                  <button
-                    type="button"
-                    class="wb-btn-outline"
-                    :disabled="!run.snapshot_rel_path"
-                    :data-testid="`view-snapshot-${run.id}`"
-                    @click="openSnapshot(run)"
-                  >
-                    查看快照
-                  </button>
+                  <div class="run-row-actions">
+                    <button
+                      type="button"
+                      class="wb-btn-outline"
+                      :disabled="!run.snapshot_rel_path"
+                      :data-testid="`view-snapshot-${run.id}`"
+                      @click="openSnapshot(run)"
+                    >
+                      查看快照
+                    </button>
+                    <button
+                      type="button"
+                      class="wb-btn-outline danger"
+                      :disabled="cleaningRuns"
+                      :data-testid="`delete-sync-run-${run.id}`"
+                      @click="deleteSyncRun(run)"
+                    >
+                      清理
+                    </button>
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -923,6 +960,35 @@ onActivated(() => {
 .runs-card {
   padding: 0;
   overflow: hidden;
+}
+
+.runs-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid #f1f5f9;
+  background: #f8fafc;
+}
+
+.runs-summary {
+  font-size: 0.8rem;
+  color: #475569;
+  font-weight: 600;
+}
+
+.runs-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.run-row-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .table-wrap {

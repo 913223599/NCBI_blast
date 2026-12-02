@@ -158,6 +158,11 @@ class ConnectorAutoSyncRequest(BaseModel):
     auto_sync_sheet_id: Optional[str] = None
 
 
+class SyncRunsCleanupRequest(BaseModel):
+    keep_latest: int = 0
+    connector_id: Optional[str] = None
+
+
 class ConnectorCheckNowRequest(BaseModel):
     sheet_id: Optional[str] = None
     force_refresh: bool = True
@@ -586,6 +591,52 @@ async def get_sync_run_snapshot(run_id: str) -> Dict[str, Any]:
         if snapshot is None:
             raise KeyError(f"同步快照不存在: {run_id}")
         return {"snapshot": snapshot}
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/sync/runs/cleanup")
+async def cleanup_sync_runs(
+    req: SyncRunsCleanupRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    pipeline = _get_sync_pipeline()
+    try:
+        result = await run_in_threadpool(
+            pipeline.prune_sync_runs,
+            req.keep_latest,
+            req.connector_id,
+        )
+        await broadcaster.broadcast(
+            "data_updated",
+            {"module": "biobank_connectors"},
+            exclude_id=x_client_id,
+        )
+        return result
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.delete("/sync/runs/{run_id}")
+async def delete_sync_run(
+    run_id: str,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    pipeline = _get_sync_pipeline()
+    try:
+        result = await run_in_threadpool(pipeline.delete_sync_run, run_id)
+        await broadcaster.broadcast(
+            "data_updated",
+            {"module": "biobank_connectors"},
+            exclude_id=x_client_id,
+        )
+        return result
+    except ValueError as exc:
+        if "同步记录不存在" in str(exc):
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        _raise_mapped_http(exc)
     except Exception as exc:
         _raise_mapped_http(exc)
     return {}

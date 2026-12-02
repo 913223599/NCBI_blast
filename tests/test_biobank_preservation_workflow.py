@@ -377,7 +377,9 @@ def test_preservation_gap_first_allocation_local_commit_and_sequence_link(tmp_pa
                 "species_cn": "肠道沙门氏菌",
                 "species_latin": "Salmonella enterica",
                 "source_flag": "-",
+                "country": "山东省青岛市",
                 "source": "生工16S订单分离",
+                "host": "养殖水体",
                 "sequence": "ATCGATCGATCGATCG",
             },
             {
@@ -386,7 +388,9 @@ def test_preservation_gap_first_allocation_local_commit_and_sequence_link(tmp_pa
                 "species_cn": "肠道沙门氏菌",
                 "species_latin": "Salmonella enterica",
                 "source_flag": "B",
+                "country": "北京市海淀区",
                 "source": "标准购买",
+                "host": "参考菌株",
             },
         ],
         connector_id=conn["id"],
@@ -536,6 +540,9 @@ def test_preservation_remote_writer_state_machine_retry_and_routes(tmp_path: Pat
                     "original_code": "M-01",
                     "species_cn": "摩根菌",
                     "species_latin": "Morganella morganii",
+                    "country": "福建省厦门市",
+                    "source": "海水养殖",
+                    "host": "凡纳滨对虾",
                 }
             ],
         },
@@ -718,7 +725,7 @@ def test_preservation_country_persistence_retry_suggest_route_and_sync_rules(
                 "species_latin": "Proteus mirabilis",
                 "country": "辽宁省东营市",
                 "source": "平板",
-                "host": "",
+                "host": "平板菌落",
                 "original_code": "LY-20",
                 "sequence_fasta": ">LY-20\nATCGATCG\nGGCCAA",
             },
@@ -752,7 +759,7 @@ def test_preservation_country_persistence_retry_suggest_route_and_sync_rules(
 
     assert r2["country"] == "辽宁省东营市"
     assert r2["source"] == "平板"
-    assert r2["host"] is None
+    assert r2["host"] == "平板菌落"
     assert r2["strain"] == "LY-20"
     assert r2["sequence"] == "ATCGATCGGGCCAA"
     assert r2["sequence_type"] == "DNA"
@@ -977,6 +984,10 @@ def test_freezer_binding_slot_parsing_and_plan_matching_conflicts(tmp_path: Path
     # 先人工改造成落在 01~03 占用位上再提交，校验拦截
     bad_item = dict(conflict_plan["items"][0])
     bad_item["position"] = "HJBV-AA-01~03"
+    bad_item["original_code"] = "CONFLICT-01"
+    bad_item["country"] = "山东省青岛市"
+    bad_item["source"] = "水样"
+    bad_item["host"] = "海参"
     with pytest.raises(ValueError, match="冲突"):
         svc.commit_preservation(
             {
@@ -1024,8 +1035,22 @@ def test_preservation_commit_joint_freezer_persistence_and_tour_stops(tmp_path: 
 
     plan = svc.plan_preservation(
         [
-            {"species_cn": "副溶血弧菌", "species_latin": "Vibrio parahaemolyticus"},
-            {"species_cn": "肠道沙门氏菌", "species_latin": "Salmonella enterica"},
+            {
+                "original_code": "JOINT-01",
+                "species_cn": "副溶血弧菌",
+                "species_latin": "Vibrio parahaemolyticus",
+                "country": "山东省青岛市",
+                "source": "海水",
+                "host": "对虾",
+            },
+            {
+                "original_code": "JOINT-02",
+                "species_cn": "肠道沙门氏菌",
+                "species_latin": "Salmonella enterica",
+                "country": "浙江省舟山市",
+                "source": "养殖池",
+                "host": "鱼苗",
+            },
         ],
         refresh_remote=False,
         physical_bindings={"SMBS-AA": {"mode": "logical_only"}},
@@ -1499,3 +1524,82 @@ def test_freezer_box_move_swap_chain_and_routes(tmp_path: Path, monkeypatch: pyt
     assert sql.execute("SELECT box_id FROM records WHERE id='r_move_1'").fetchone()["box_id"] == "pbox_leg_1"
     assert sql.execute("SELECT box_id FROM records WHERE id='r_swap_1'").fetchone()["box_id"] == "pbox_f2_2"
     sql.close()
+
+
+def test_commit_preservation_rejects_missing_required_fields(tmp_path: Path) -> None:
+    """校验保藏提交无论写入策略如何均强制要求原编号、采集地区、分离来源、宿主样本必填。"""
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path).cleanup()
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins"),
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    svc = PreservationService(
+        db_path=db_path,
+        pipeline=pipeline,
+        sequence_db=SequenceDBManager(tmp_path / "seq.db"),
+    )
+
+    # plan 阶段允许暂空必填项，正常算号分配
+    plan = svc.plan_preservation(
+        [
+            {
+                "source_module": "blast",
+                "original_code": "",
+                "species_cn": "哈维氏弧菌",
+                "species_latin": "Vibrio harveyi",
+            }
+        ],
+        refresh_remote=False,
+    )
+    planned_item = dict(plan["items"][0])
+    assert planned_item["sample_code"] == "HJBV0001"
+
+    base_complete = {
+        **planned_item,
+        "original_code": "RAW-01",
+        "country": "山东省青岛市",
+        "source": "养殖水体",
+        "host": "凡纳滨对虾",
+    }
+
+    for missing_key, cn_label in (
+        ("original_code", "原编号"),
+        ("country", "采集地区"),
+        ("source", "分离来源"),
+        ("host", "宿主样本"),
+    ):
+        bad = {**base_complete, missing_key: "   "}
+        for mode in ("local_fallback", "remote_first"):
+            with pytest.raises(ValueError, match=cn_label):
+                svc.commit_preservation(
+                    {
+                        "source_module": "blast",
+                        "write_mode": mode,
+                        "sync_to_remote": False,
+                        "items": [bad],
+                    }
+                )
+
+    with sqlite3.connect(str(db_path)) as sql_conn:
+        assert sql_conn.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 0
+
+    ok_res = svc.commit_preservation(
+        {
+            "source_module": "blast",
+            "write_mode": "local_fallback",
+            "sync_to_remote": False,
+            "items": [base_complete],
+        }
+    )
+    assert ok_res["batch"]["total_items"] == 1
+

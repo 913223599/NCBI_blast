@@ -11,8 +11,10 @@ const mockRouterPush = vi.fn()
 
 const mockBridge = {
   listBiobankConnectors: vi.fn(),
+  openBrowserLogin: vi.fn(),
   listGenusRules: vi.fn(),
   upsertGenusRule: vi.fn(),
+  createRemoteGenusSheet: vi.fn(),
   suggestGenusCode: vi.fn(),
   syncGenusRulesFromRemote: vi.fn(),
   planBiobankPreservation: vi.fn(),
@@ -166,6 +168,8 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
 
     expect(strain.preservationQueue).toHaveLength(2)
     expect(strain.preservationQueue[0]?.species_cn).toBe('肠道沙门氏菌')
+    expect(strain.preservationQueue[0]?.original_code).toBe('')
+    expect(strain.preservationQueue[1]?.original_code).toBe('')
     expect(strain.preservationWorkbenchOpen).toBe(true)
     expect(pushSpy).toHaveBeenCalledWith('/strain/catalog')
     mockRouterPush.mockClear()
@@ -282,6 +286,9 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
             is_gap_fill: true,
             target_excel_row: 19,
             storage_date: '2026-12-01',
+            country: '山东省青岛市',
+            source: '养殖水体',
+            host: '凡纳滨对虾',
             is_verified: '是',
             is_sequenced: '是',
           },
@@ -306,6 +313,9 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
             is_gap_fill: false,
             target_excel_row: 3,
             storage_date: '2026-12-01',
+            country: '福建省漳州市',
+            source: '对虾肝胰腺',
+            host: '凡纳滨对虾',
             is_verified: '是',
             is_sequenced: '否',
           },
@@ -545,7 +555,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     expect(wrapper.find('[data-testid="needs-manual-genus-hint"]').exists()).toBe(false)
   })
 
-  it('5. 生工 16S 送保藏正确读取「访问号」、保留纯样品管号且不向 source 写入订单占位文本', async () => {
+  it('5. 生工 16S 送保藏正确读取「访问号」、去除原编号预填且不向 source 写入订单占位文本', async () => {
     const strain = useStrainStore()
     mockBridge.extractSangonSequences.mockResolvedValue({
       sequences: { 'Q-01': 'ATGCATGC' },
@@ -570,7 +580,8 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
 
     expect(strain.preservationQueue).toHaveLength(1)
     const draft = strain.preservationQueue[0] as unknown as Record<string, unknown>
-    expect(draft.original_code).toBe('Q-01')
+    expect(draft.original_code).toBe('')
+    expect(draft.sequence).toBe('ATGCATGC')
     expect(draft.accession).toBe('NR_041838.1')
     expect(draft.source).toBe('')
     expect(String(draft.notes || '')).toContain('SG20261201')
@@ -705,6 +716,9 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
       is_gap_fill: false,
       target_excel_row: 3,
       storage_date: '2026-12-02',
+      country: '山东省青岛市',
+      source: '海水养殖',
+      host: '凡纳滨对虾',
       is_verified: '是',
       is_sequenced: '是',
       sequence: 'ATGCATGC',
@@ -1202,6 +1216,874 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     await wrapper.find('[data-testid="claim-preview-btn"]').trigger('click')
     await flushPromises()
     expect((wrapper.find('[data-testid="claim-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('7. 默认 remote_first、缺失属表一键建表同步远程与撞号/登录失效原地恢复', async () => {
+    const strain = useStrainStore()
+    strain.initFromDatabase = mockInitFromDatabase
+    strain.enqueuePreservationDrafts([
+      {
+        source_module: 'blast',
+        original_code: 'N-01',
+        species_cn: '新测试菌',
+        species_latin: 'Newgenus sp.',
+        genus_code: 'NEWG',
+      },
+    ])
+
+    // 首次算号提示远端缺少 NEWG 分表
+    mockBridge.planBiobankPreservation
+      .mockResolvedValueOnce({
+        connector_id: 'conn_online_1',
+        connector_name: '在线菌株入库表',
+        remote_refreshed: false,
+        rules: [
+          {
+            genus_code: 'NEWG',
+            genus_cn: '新属菌',
+            genus_latin: 'Newgenus',
+            sheet_name: 'NEWG',
+            is_builtin: false,
+            notes: '',
+            in_stock_count: 0,
+            box_count: 0,
+            max_serial: 0,
+            gap_serials: [],
+            gap_count: 0,
+            next_serial: 1,
+            next_sample_code: 'NEWG0001',
+            next_position: 'NEWG-AA-01~03',
+          },
+        ],
+        missing_remote_sheets: [
+          {
+            genus_code: 'NEWG',
+            sheet_name: 'NEWG',
+            genus_cn: '新属菌',
+            genus_latin: 'Newgenus',
+            item_count: 1,
+          },
+        ],
+        format_validation: { ok: true, errors: [], warnings: [] },
+        items: [
+          {
+            index: 0,
+            source_module: 'blast',
+            original_code: 'N-01',
+            species_cn: '新测试菌',
+            species_latin: 'Newgenus sp.',
+            matched: false,
+            match_basis: 'manual',
+            genus_code: 'NEWG',
+            sheet_name: 'NEWG',
+            serial_number: 1,
+            sample_code: 'NEWG0001',
+            source_flag: '-',
+            box_code: 'AA',
+            box_id: 'NEWG-AA',
+            slot_range: '01~03',
+            tube_slots: ['01', '02', '03'],
+            position: 'NEWG-AA-01~03',
+            is_gap_fill: false,
+            target_excel_row: null,
+            storage_date: '2026-12-02',
+            country: '山东省青岛市',
+            source: '水样',
+            host: '对虾',
+            is_verified: '是',
+            is_sequenced: '否',
+            missing_remote_sheet: true,
+          },
+        ],
+      })
+      .mockResolvedValue({
+        connector_id: 'conn_online_1',
+        connector_name: '在线菌株入库表',
+        remote_refreshed: true,
+        rules: [],
+        missing_remote_sheets: [],
+        format_validation: { ok: true, errors: [], warnings: [] },
+        items: [
+          {
+            index: 0,
+            source_module: 'blast',
+            original_code: 'N-01',
+            species_cn: '新测试菌',
+            species_latin: 'Newgenus sp.',
+            matched: true,
+            match_basis: 'manual',
+            genus_code: 'NEWG',
+            sheet_name: 'NEWG',
+            serial_number: 1,
+            sample_code: 'NEWG0001',
+            source_flag: '-',
+            box_code: 'AA',
+            box_id: 'NEWG-AA',
+            slot_range: '01~03',
+            tube_slots: ['01', '02', '03'],
+            position: 'NEWG-AA-01~03',
+            is_gap_fill: false,
+            target_excel_row: 3,
+            storage_date: '2026-12-02',
+            country: '山东省青岛市',
+            source: '水样',
+            host: '对虾',
+            is_verified: '是',
+            is_sequenced: '否',
+            missing_remote_sheet: false,
+          },
+        ],
+      })
+
+    mockBridge.createRemoteGenusSheet.mockResolvedValue({
+      ok: true,
+      created: true,
+      sheet_name: 'NEWG',
+      genus_code: 'NEWG',
+      header_count: 20,
+      message: '已在远端创建标准 20 列属分表「NEWG」。',
+    })
+
+    const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
+    await flushPromises()
+
+    // 1. 缺表横幅显示且在 remote_first 下阻止提交
+    expect(wrapper.find('[data-testid="missing-remote-sheets-banner"]').exists()).toBe(true)
+    expect((wrapper.find('[data-testid="write-mode-select"]').element as HTMLSelectElement).value).toBe('remote_first')
+    expect((wrapper.find('[data-testid="preservation-commit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // 2. 点击「立即在远程新建属表」后解锁提交
+    await wrapper.find('[data-testid="create-remote-sheet-btn-NEWG"]').trigger('click')
+    await flushPromises()
+    expect(mockBridge.createRemoteGenusSheet).toHaveBeenCalledWith(
+      expect.objectContaining({ genus_code: 'NEWG', sheet_name: 'NEWG', connector_id: 'conn_online_1' })
+    )
+    expect(wrapper.find('[data-testid="missing-remote-sheets-banner"]').exists()).toBe(false)
+    expect((wrapper.find('[data-testid="preservation-commit-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    // 3. 模拟远端撞号拦截 -> 本地不清空、显示刷新重算按钮
+    mockBridge.commitBiobankPreservation.mockResolvedValueOnce({
+      ok: false,
+      write_mode: 'remote_first',
+      batch: null,
+      items: [],
+      remote_result: {
+        ok: false,
+        verified: false,
+        synced_codes: [],
+        failed_codes: ['NEWG0001'],
+        message: '远端分表「NEWG」中已存在编号 NEWG0001',
+        details: { error_code: 'code_conflict', conflict_codes: ['NEWG0001'] },
+      },
+    })
+    await wrapper.find('[data-testid="preservation-commit-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.commitBiobankPreservation).toHaveBeenCalledWith(
+      expect.objectContaining({ write_mode: 'remote_first', sync_to_remote: true })
+    )
+    expect(wrapper.find('[data-testid="remote-commit-error-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="replan-after-conflict-btn"]').exists()).toBe(true)
+    expect(strain.preservationQueue).toHaveLength(1)
+
+    // 4. 模拟扫码会话过期 -> 显示原地重新扫码按钮
+    mockBridge.commitBiobankPreservation.mockResolvedValueOnce({
+      ok: false,
+      write_mode: 'remote_first',
+      batch: null,
+      items: [],
+      remote_result: {
+        ok: false,
+        verified: false,
+        synced_codes: [],
+        failed_codes: ['NEWG0001'],
+        message: '尚未完成腾讯文档扫码登录或会话已失效',
+        details: { error_code: 'login_required' },
+      },
+    })
+    mockBridge.openBrowserLogin.mockResolvedValueOnce({
+      logged_in: true,
+      message: '已扫码',
+    })
+    await wrapper.find('[data-testid="preservation-commit-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="relogin-tencent-docs-btn"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="relogin-tencent-docs-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockBridge.openBrowserLogin).toHaveBeenCalledWith('conn_online_1')
+    expect(wrapper.find('[data-testid="remote-commit-error-card"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('11. remoteCommitError 支持 missing_sheets 一键建表与 timeout 原地刷新核对恢复', async () => {
+    const strain = useStrainStore()
+    strain.initFromDatabase = mockInitFromDatabase
+    strain.enqueuePreservationDrafts([
+      {
+        source_module: 'blast',
+        original_code: 'M-01',
+        species_cn: '新测试菌',
+        species_latin: 'Newgenus sp.',
+        genus_code: 'NEWG',
+      },
+    ])
+
+    mockBridge.planBiobankPreservation.mockResolvedValue({
+      connector_id: 'conn_online_1',
+      connector_name: '在线菌株入库表',
+      remote_refreshed: false,
+      rules: [
+        {
+          genus_code: 'NEWG',
+          genus_cn: '新属菌',
+          genus_latin: 'Newgenus',
+          sheet_name: 'NEWG',
+          is_builtin: false,
+          notes: '',
+          in_stock_count: 0,
+          box_count: 0,
+          max_serial: 0,
+          gap_serials: [],
+          gap_count: 0,
+          next_serial: 1,
+          next_sample_code: 'NEWG0001',
+          next_position: 'NEWG-AA-01~03',
+        },
+      ],
+      missing_remote_sheets: [],
+      format_validation: { ok: true, errors: [], warnings: [] },
+      items: [
+        {
+          index: 0,
+          source_module: 'blast',
+          original_code: 'M-01',
+          species_cn: '新测试菌',
+          species_latin: 'Newgenus sp.',
+          matched: true,
+          match_basis: 'manual',
+          genus_code: 'NEWG',
+          sheet_name: 'NEWG',
+          serial_number: 1,
+          sample_code: 'NEWG0001',
+          source_flag: '-',
+          box_code: 'AA',
+          box_id: 'NEWG-AA',
+          slot_range: '01~03',
+          tube_slots: ['01', '02', '03'],
+          position: 'NEWG-AA-01~03',
+          is_gap_fill: false,
+          target_excel_row: 3,
+          storage_date: '2026-12-02',
+          country: '山东省青岛市',
+          source: '养殖水体',
+          host: '凡纳滨对虾',
+          is_verified: '是',
+          is_sequenced: '否',
+        },
+      ],
+    })
+
+    // 1. 远端提交返回 missing_sheets
+    mockBridge.commitBiobankPreservation.mockResolvedValueOnce({
+      ok: false,
+      write_mode: 'remote_first',
+      batch: null,
+      items: [],
+      remote_result: {
+        ok: false,
+        verified: false,
+        synced_codes: [],
+        failed_codes: ['NEWG0001'],
+        message: '远端文档缺少属分表: NEWG',
+        details: {
+          error_code: 'missing_sheets',
+          missing_sheets: ['NEWG'],
+        },
+      },
+    })
+    mockBridge.createRemoteGenusSheet.mockResolvedValueOnce({
+      ok: true,
+      created: true,
+      sheet_name: 'NEWG',
+      genus_code: 'NEWG',
+      message: '已在远端创建标准 20 列属分表「NEWG」',
+    })
+
+    const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
+    await flushPromises()
+
+    await wrapper.find('[data-testid="preservation-commit-btn"]').trigger('click')
+    await flushPromises()
+
+    const createMissingBtn = wrapper.find('[data-testid="error-create-remote-sheet-btn-NEWG"]')
+    expect(createMissingBtn.exists()).toBe(true)
+    expect(createMissingBtn.text()).toContain('立即新建远程属表 NEWG')
+    await createMissingBtn.trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.createRemoteGenusSheet).toHaveBeenCalledWith(
+      expect.objectContaining({
+        genus_code: 'NEWG',
+        sheet_name: 'NEWG',
+        connector_id: 'conn_online_1',
+      })
+    )
+    expect(wrapper.find('[data-testid="remote-commit-error-card"]').exists()).toBe(false)
+
+    // 2. 远端提交返回包含 AbortError / 超时 的失败响应 -> error_code = 'timeout'
+    mockBridge.commitBiobankPreservation.mockResolvedValueOnce({
+      ok: false,
+      write_mode: 'remote_first',
+      batch: null,
+      items: [],
+      remote_result: {
+        ok: false,
+        verified: false,
+        synced_codes: [],
+        failed_codes: ['NEWG0001'],
+        message: 'AbortError: 请求超时未收到回执',
+        details: {},
+      },
+    })
+
+    await wrapper.find('[data-testid="preservation-commit-btn"]').trigger('click')
+    await flushPromises()
+
+    const timeoutReplanBtn = wrapper.find('[data-testid="replan-after-timeout-btn"]')
+    expect(timeoutReplanBtn.exists()).toBe(true)
+    expect(timeoutReplanBtn.text()).toContain('刷新远端核对状态')
+    await timeoutReplanBtn.trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.planBiobankPreservation).toHaveBeenLastCalledWith(
+      expect.objectContaining({ refresh_remote: true })
+    )
+    expect(wrapper.find('[data-testid="remote-commit-error-card"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('12. partial_committed 局部提交将已入库条目从 plannedItems 与队列精准剔除，保留未提交条目等待重试', async () => {
+    const strain = useStrainStore()
+    strain.initFromDatabase = mockInitFromDatabase
+    strain.enqueuePreservationDrafts([
+      {
+        source_module: 'blast',
+        original_code: 'S-1',
+        species_cn: '肠道沙门氏菌',
+        species_latin: 'Salmonella enterica',
+      },
+      {
+        source_module: 'blast',
+        original_code: 'N-2',
+        species_cn: '新测试菌',
+        species_latin: 'Newgenus sp.',
+        genus_code: 'NEWG',
+      },
+    ])
+
+    mockBridge.planBiobankPreservation.mockResolvedValueOnce({
+      connector_id: 'conn_online_1',
+      connector_name: '在线菌株入库表',
+      remote_refreshed: false,
+      rules: [],
+      missing_remote_sheets: [],
+      format_validation: { ok: true, errors: [], warnings: [] },
+      items: [
+        {
+          index: 0,
+          source_module: 'blast',
+          original_code: 'S-1',
+          species_cn: '肠道沙门氏菌',
+          species_latin: 'Salmonella enterica',
+          matched: true,
+          match_basis: 'latin',
+          genus_code: 'SMBS',
+          sheet_name: 'SMBS',
+          serial_number: 17,
+          sample_code: 'SMBS0017',
+          source_flag: '-',
+          box_code: 'AA',
+          box_id: 'SMBS-AA',
+          slot_range: '49~51',
+          tube_slots: ['49', '50', '51'],
+          position: 'SMBS-AA-49~51',
+          is_gap_fill: true,
+          target_excel_row: 19,
+          storage_date: '2026-12-02',
+          country: '山东省青岛市',
+          source: '水样',
+          host: '对虾',
+          is_verified: '是',
+          is_sequenced: '否',
+        },
+        {
+          index: 1,
+          source_module: 'blast',
+          original_code: 'N-2',
+          species_cn: '新测试菌',
+          species_latin: 'Newgenus sp.',
+          matched: true,
+          match_basis: 'manual',
+          genus_code: 'NEWG',
+          sheet_name: 'NEWG',
+          serial_number: 1,
+          sample_code: 'NEWG0001',
+          source_flag: '-',
+          box_code: 'AA',
+          box_id: 'NEWG-AA',
+          slot_range: '01~03',
+          tube_slots: ['01', '02', '03'],
+          position: 'NEWG-AA-01~03',
+          is_gap_fill: false,
+          target_excel_row: 3,
+          storage_date: '2026-12-02',
+          country: '浙江省舟山市',
+          source: '底泥',
+          host: '海参',
+          is_verified: '是',
+          is_sequenced: '否',
+        },
+      ],
+    })
+
+    mockBridge.commitBiobankPreservation.mockResolvedValueOnce({
+      ok: false,
+      partial_committed: true,
+      committed_codes: ['SMBS0017'],
+      failed_codes: ['NEWG0001'],
+      write_mode: 'remote_first',
+      batch: null,
+      items: [],
+      remote_result: {
+        ok: false,
+        verified: false,
+        synced_codes: ['SMBS0017'],
+        failed_codes: ['NEWG0001'],
+        message: '分表 NEWG 写入失败',
+        details: {
+          error_code: 'missing_sheets',
+          missing_sheets: ['NEWG'],
+        },
+      },
+    })
+
+    const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('SMBS0017')
+    expect(wrapper.text()).toContain('NEWG0001')
+
+    await wrapper.find('[data-testid="preservation-commit-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(strain.preservationQueue).toHaveLength(1)
+    expect(strain.preservationQueue[0]?.original_code).toBe('N-2')
+    expect(wrapper.find('[data-testid="preservation-plan-table"]').text()).not.toContain('SMBS0017')
+    expect(wrapper.find('[data-testid="preservation-plan-table"]').text()).toContain('NEWG0001')
+    expect(wrapper.find('[data-testid="remote-commit-error-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="remote-commit-error-card"]').text()).toContain('已部分落盘 1 株')
+    expect(mockBridge.listPreservationBatches).toHaveBeenCalled()
+    expect(mockInitFromDatabase).toHaveBeenCalledWith(true)
+
+    wrapper.unmount()
+  })
+
+  it('13. 行内编辑实时格式校验解锁提交按钮并兼容服务端复杂校验报错', async () => {
+    const strain = useStrainStore()
+    strain.enqueuePreservationDrafts([
+      {
+        source_module: 'manual',
+        original_code: 'E-01',
+        species_cn: '肠道沙门氏菌',
+        species_latin: 'Salmonella enterica',
+      },
+    ])
+
+    mockBridge.planBiobankPreservation
+      .mockResolvedValueOnce({
+        connector_id: 'conn_online_1',
+        connector_name: '在线菌株入库表',
+        remote_refreshed: false,
+        rules: [],
+        missing_remote_sheets: [],
+        format_validation: {
+          ok: false,
+          errors: ["来源标识 'X' 非法，仅允许 -/B/G/P/T"],
+          warnings: [],
+        },
+        items: [
+          {
+            index: 0,
+            source_module: 'manual',
+            original_code: 'E-01',
+            species_cn: '肠道沙门氏菌',
+            species_latin: 'Salmonella enterica',
+            matched: true,
+            match_basis: 'latin',
+            genus_code: 'SMBS',
+            sheet_name: 'SMBS',
+            serial_number: 18,
+            sample_code: 'SMBS0018',
+            source_flag: 'X',
+            box_code: 'AA',
+            box_id: 'SMBS-AA',
+            slot_range: '52~54',
+            tube_slots: ['52', '53', '54'],
+            position: 'SMBS-AA-52~54',
+            is_gap_fill: false,
+            target_excel_row: 20,
+            storage_date: '2026-12-02',
+            country: '山东省青岛市',
+            source: '水样',
+            host: '对虾',
+            is_verified: '是',
+            is_sequenced: '否',
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        connector_id: 'conn_online_1',
+        connector_name: '在线菌株入库表',
+        remote_refreshed: false,
+        rules: [],
+        missing_remote_sheets: [],
+        format_validation: {
+          ok: false,
+          errors: ['SMBS0018: 是否验证 取值异常（服务端复杂校验）'],
+          warnings: [],
+        },
+        items: [
+          {
+            index: 0,
+            source_module: 'manual',
+            original_code: 'E-01',
+            species_cn: '肠道沙门氏菌',
+            species_latin: 'Salmonella enterica',
+            matched: true,
+            match_basis: 'latin',
+            genus_code: 'SMBS',
+            sheet_name: 'SMBS',
+            serial_number: 18,
+            sample_code: 'SMBS0018',
+            source_flag: '-',
+            box_code: 'AA',
+            box_id: 'SMBS-AA',
+            slot_range: '52~54',
+            tube_slots: ['52', '53', '54'],
+            position: 'SMBS-AA-52~54',
+            is_gap_fill: false,
+            target_excel_row: 20,
+            storage_date: '2026-12-02',
+            country: '山东省青岛市',
+            source: '水样',
+            host: '对虾',
+            is_verified: '是',
+            is_sequenced: '否',
+          },
+        ],
+      })
+
+    const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="format-validation-error-banner"]').exists()).toBe(true)
+    expect((wrapper.find('[data-testid="preservation-commit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // 行内编辑将 source_flag 从非法 'X' 改回合法 '-'，应实时解锁提交按钮
+    await wrapper.find('[data-testid="plan-source-flag-0"]').setValue('-')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="format-validation-error-banner"]').exists()).toBe(false)
+    expect((wrapper.find('[data-testid="preservation-commit-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    // 刷新预检若带回其它服务端复杂报错，仍应保留拦截
+    await wrapper.find('[data-testid="preservation-replan-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="format-validation-error-banner"]').text()).toContain('服务端复杂校验')
+    expect((wrapper.find('[data-testid="preservation-commit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('14. 连接器切换「不绑定远端」自动联动关闭远端同步与隐藏写入策略，选回连接器自动恢复', async () => {
+    const strain = useStrainStore()
+    strain.initFromDatabase = mockInitFromDatabase
+    strain.enqueuePreservationDrafts([
+      {
+        source_module: 'manual',
+        original_code: 'L-01',
+        species_cn: '肠道沙门氏菌',
+        species_latin: 'Salmonella enterica',
+      },
+    ])
+
+    mockBridge.planBiobankPreservation.mockResolvedValue({
+      connector_id: 'conn_online_1',
+      connector_name: '在线菌株入库表',
+      remote_refreshed: false,
+      rules: [],
+      missing_remote_sheets: [],
+      format_validation: { ok: true, errors: [], warnings: [] },
+      items: [
+        {
+          index: 0,
+          source_module: 'manual',
+          original_code: 'L-01',
+          species_cn: '肠道沙门氏菌',
+          species_latin: 'Salmonella enterica',
+          matched: true,
+          match_basis: 'latin',
+          genus_code: 'SMBS',
+          sheet_name: 'SMBS',
+          serial_number: 19,
+          sample_code: 'SMBS0019',
+          source_flag: '-',
+          box_code: 'AA',
+          box_id: 'SMBS-AA',
+          slot_range: '55~57',
+          tube_slots: ['55', '56', '57'],
+          position: 'SMBS-AA-55~57',
+          is_gap_fill: false,
+          target_excel_row: 21,
+          storage_date: '2026-12-02',
+          country: '山东省青岛市',
+          source: '水样',
+          host: '对虾',
+          is_verified: '是',
+          is_sequenced: '否',
+        },
+      ],
+    })
+
+    const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="sync-to-remote-checkbox"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="write-mode-select"]').exists()).toBe(true)
+    expect((wrapper.find('[data-testid="sync-to-remote-checkbox"]').element as HTMLInputElement).checked).toBe(true)
+
+    // 切换为「不绑定远端」
+    await wrapper.find('[data-testid="preservation-connector-select"]').setValue('')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="sync-to-remote-checkbox"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="write-mode-select"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="local-only-mode-hint"]').text()).toContain('当前仅本地分配编号入库')
+
+    // 选回远端连接器后自动恢复勾选并展示写入策略
+    await wrapper.find('[data-testid="preservation-connector-select"]').setValue('conn_online_1')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="sync-to-remote-checkbox"]').exists()).toBe(true)
+    expect((wrapper.find('[data-testid="sync-to-remote-checkbox"]').element as HTMLInputElement).checked).toBe(true)
+    expect(wrapper.find('[data-testid="write-mode-select"]').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('15. GenusRulesPanel 支持登记属码同时创建远程 20 列分表并展示结果提示', async () => {
+    mockBridge.upsertGenusRule
+      .mockResolvedValueOnce({
+        rule: {
+          genus_code: 'MGBM',
+          genus_cn: '摩根菌属',
+          genus_latin: 'Morganella',
+          sheet_name: 'MGBM',
+          is_builtin: false,
+          notes: '',
+          in_stock_count: 0,
+          box_count: 0,
+          max_serial: 0,
+          gap_serials: [],
+          gap_count: 0,
+          next_serial: 1,
+          next_sample_code: 'MGBM0001',
+          next_position: 'MGBM-AA-01~03',
+        },
+        remote_sheet_result: {
+          ok: true,
+          created: true,
+          sheet_name: 'MGBM',
+          genus_code: 'MGBM',
+          message: '已在远端创建分表',
+        },
+      })
+      .mockResolvedValueOnce({
+        rule: {
+          genus_code: 'KLSB',
+          genus_cn: '克雷伯菌属',
+          genus_latin: 'Klebsiella',
+          sheet_name: 'KLSB',
+          is_builtin: false,
+          notes: '',
+          in_stock_count: 0,
+          box_count: 0,
+          max_serial: 0,
+          gap_serials: [],
+          gap_count: 0,
+          next_serial: 1,
+          next_sample_code: 'KLSB0001',
+          next_position: 'KLSB-AA-01~03',
+        },
+      })
+
+    const wrapper = mount(TaxonomyModule)
+    await flushPromises()
+
+    const syncCheck = wrapper.find('[data-testid="rule-sync-remote-checkbox"]').element as HTMLInputElement
+    expect(syncCheck.checked).toBe(true)
+
+    await wrapper.find('input[placeholder*="中文属名"]').setValue('摩根菌属')
+    await wrapper.find('input[placeholder*="拉丁属名"]').setValue('Morganella')
+    await wrapper.find('[data-testid="rule-code-input"]').setValue('MGBM')
+    await wrapper.find('[data-testid="save-genus-rule-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.upsertGenusRule).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        genus_code: 'MGBM',
+        genus_cn: '摩根菌属',
+        create_remote_sheet: true,
+      })
+    )
+    expect(mockShowNotification).toHaveBeenCalledWith(
+      expect.stringContaining('远程新建 20 列属分表'),
+      'success'
+    )
+
+    // 取消勾选后仅本地保存属码
+    await wrapper.find('[data-testid="rule-sync-remote-checkbox"]').setValue(false)
+    await wrapper.find('input[placeholder*="中文属名"]').setValue('克雷伯菌属')
+    await wrapper.find('[data-testid="rule-code-input"]').setValue('KLSB')
+    await wrapper.find('[data-testid="save-genus-rule-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.upsertGenusRule).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        genus_code: 'KLSB',
+        create_remote_sheet: false,
+      })
+    )
+
+    wrapper.unmount()
+  })
+
+  it('16. 原编号、采集地区、分离来源、宿主样本必填拦截与实时标红解锁（本地与远端模式均生效）', async () => {
+    const strain = useStrainStore()
+    strain.initFromDatabase = mockInitFromDatabase
+    strain.enqueuePreservationDrafts([
+      {
+        source_module: 'blast',
+        original_code: '',
+        species_cn: '维氏气单胞菌',
+        species_latin: 'Aeromonas veronii',
+      },
+    ])
+
+    mockBridge.planBiobankPreservation.mockResolvedValue({
+      connector_id: 'conn_online_1',
+      connector_name: '在线菌株入库表',
+      remote_refreshed: false,
+      rules: [],
+      missing_remote_sheets: [],
+      format_validation: { ok: true, errors: [], warnings: [] },
+      items: [
+        {
+          index: 0,
+          source_module: 'blast',
+          original_code: '',
+          species_cn: '维氏气单胞菌',
+          species_latin: 'Aeromonas veronii',
+          matched: true,
+          match_basis: 'latin',
+          genus_code: 'QDBA',
+          sheet_name: 'QDBA',
+          serial_number: 153,
+          sample_code: 'QDBA0153',
+          source_flag: '-',
+          box_code: 'AE',
+          box_id: 'QDBA-AE',
+          slot_range: '61~63',
+          tube_slots: ['61', '62', '63'],
+          position: 'QDBA-AE-61~63',
+          is_gap_fill: false,
+          target_excel_row: 155,
+          storage_date: '2026-12-02',
+          country: '',
+          source: '',
+          host: '',
+          is_verified: '是',
+          is_sequenced: '是',
+        },
+      ],
+    })
+    mockBridge.commitBiobankPreservation.mockResolvedValue({
+      ok: true,
+      batch: {
+        id: 'pres_req_ok',
+        connector_id: 'conn_online_1',
+        source_module: 'blast',
+        status: 'remote_synced',
+        total_items: 1,
+        synced_items: 1,
+        failed_items: 0,
+        print_status: 'pending',
+        created_at: '2026-12-02T16:40:00Z',
+        updated_at: '2026-12-02T16:40:01Z',
+      },
+      items: [],
+    })
+
+    const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
+    await flushPromises()
+
+    // 1. 4 项均为空时：输入框标红、横幅与底部警示出现，远端与纯本地模式下按钮均禁用
+    expect(wrapper.find('[data-testid="plan-original-code-0"]').classes()).toContain('input-required-missing')
+    expect(wrapper.find('[data-testid="plan-country-0"]').classes()).toContain('input-required-missing')
+    expect(wrapper.find('[data-testid="plan-source-0"]').classes()).toContain('input-required-missing')
+    expect(wrapper.find('[data-testid="plan-host-0"]').classes()).toContain('input-required-missing')
+    expect(wrapper.find('[data-testid="required-fields-error-banner"]').text()).toContain('原编号、采集地区、分离来源、宿主样本')
+    expect(wrapper.find('[data-testid="required-fields-footer-warn"]').exists()).toBe(true)
+    expect((wrapper.find('[data-testid="preservation-commit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // 切换为仅本地入库，仍必须禁用提交
+    await wrapper.find('[data-testid="preservation-connector-select"]').setValue('')
+    await flushPromises()
+    expect((wrapper.find('[data-testid="preservation-commit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    await wrapper.find('[data-testid="preservation-connector-select"]').setValue('conn_online_1')
+    await flushPromises()
+
+    // 2. 通过批量公共字段填入采集地区、分离来源、宿主样本，仍缺原编号 -> 依旧阻断
+    await wrapper.find('[data-testid="batch-default-country"]').setValue('山东青岛')
+    await wrapper.find('[data-testid="batch-default-source"]').setValue('对虾肝胰腺')
+    await wrapper.find('[data-testid="batch-default-host"]').setValue('凡纳滨对虾')
+    await wrapper.find('[data-testid="apply-batch-defaults-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="plan-country-0"]').classes()).not.toContain('input-required-missing')
+    expect(wrapper.find('[data-testid="plan-source-0"]').classes()).not.toContain('input-required-missing')
+    expect(wrapper.find('[data-testid="plan-host-0"]').classes()).not.toContain('input-required-missing')
+    expect(wrapper.find('[data-testid="plan-original-code-0"]').classes()).toContain('input-required-missing')
+    expect((wrapper.find('[data-testid="preservation-commit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // 3. 补齐原编号后：红框与横幅消失，提交按钮解锁并可成功提交
+    await wrapper.find('[data-testid="plan-original-code-0"]').setValue('ISO-01')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="plan-original-code-0"]').classes()).not.toContain('input-required-missing')
+    expect(wrapper.find('[data-testid="required-fields-error-banner"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="required-fields-footer-warn"]').exists()).toBe(false)
+    expect((wrapper.find('[data-testid="preservation-commit-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    await wrapper.find('[data-testid="preservation-commit-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockBridge.commitBiobankPreservation).toHaveBeenCalledTimes(1)
 
     wrapper.unmount()
   })

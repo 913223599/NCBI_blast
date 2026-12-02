@@ -19,11 +19,13 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from pydantic import BaseModel, Field
 
 from .connectors.tencent_docs_browser import (
+    ProfileBusyError,
     TencentDocsBrowserConnector,
     _is_login_gate_url,
     _resolve_target_doc_url,
     _safe_close_context,
     _sanitize_profile_name,
+    get_tencent_docs_profile_lock,
 )
 
 logger = logging.getLogger(__name__)
@@ -124,6 +126,7 @@ class TencentDocsSheetDBSession:
         self._playwright_cm: Any = None
         self._context: Any = None
         self._page: Any = page
+        self._profile_lock: Any = None
 
     def __enter__(self) -> "TencentDocsSheetDBSession":
         if self._page is not None:
@@ -147,9 +150,14 @@ class TencentDocsSheetDBSession:
         report = self.connector._ensure_browser_ready()
         raw_opts = get_launch_options(headless_override=self.headless)
 
-        self._playwright_cm = sync_playwright()
-        pw = self._playwright_cm.__enter__()
+        profile_lock = get_tencent_docs_profile_lock(profile_dir)
+        if not profile_lock.acquire(blocking=True, timeout=120.0):
+            raise ProfileBusyError("腾讯文档浏览器会话正忙，无法打开结构化编辑会话。")
+        self._profile_lock = profile_lock
+
         try:
+            self._playwright_cm = sync_playwright()
+            pw = self._playwright_cm.__enter__()
             self._context = _open_persistent_context(
                 pw, profile_dir, report, raw_opts, headless=self.headless
             )
@@ -174,17 +182,24 @@ class TencentDocsSheetDBSession:
         return False
 
     def close(self) -> None:
-        if self._injected_page is None and self._context is not None:
-            _safe_close_context(self._context)
-        self._context = None
-        if self._injected_page is None:
-            self._page = None
-        if self._playwright_cm is not None:
-            try:
-                self._playwright_cm.__exit__(None, None, None)
-            except Exception as exc:
-                logger.debug("退出 Playwright 上下文清理忽略: %s", exc)
-            self._playwright_cm = None
+        try:
+            if self._injected_page is None and self._context is not None:
+                _safe_close_context(self._context)
+            self._context = None
+            if self._injected_page is None:
+                self._page = None
+            if self._playwright_cm is not None:
+                try:
+                    self._playwright_cm.__exit__(None, None, None)
+                except Exception as exc:
+                    logger.debug("退出 Playwright 上下文清理忽略: %s", exc)
+                self._playwright_cm = None
+        finally:
+            if self._profile_lock is not None:
+                try:
+                    self._profile_lock.release()
+                finally:
+                    self._profile_lock = None
 
     def _require_page(self) -> Any:
         if self._page is None:
@@ -341,6 +356,7 @@ class TencentDocsSheetDBSession:
     def copy_sheet(self, source_name: str, new_name: str) -> SheetMutationResult:
         self._assert_sheet_writable(new_name)
         meta = self._get_sheet_meta(source_name)
+        self.ensure_sheet_loaded(source_name, activate=True)
         existing_ids = [s["sheet_id"] for s in self.list_sheets_live()]
         new_sheet_id = _generate_unique_sheet_id(existing_ids)
         js = """async ({sheetId, newSheetId, newSheetName}) => {
@@ -388,9 +404,7 @@ class TencentDocsSheetDBSession:
 
     # ─── 实时直读 (Read) & 懒加载页签激活 ────────────────────────────────
 
-    def ensure_sheet_loaded(self, sheet_name: str, *, activate: bool = False, timeout_sec: float = 10.0) -> bool:
-        """确保指定工作表已触发前端懒加载初始化；`activate=True` 时同时切换为当前视图激活页签。"""
-        page = self._require_page()
+    def _query_sheet_init_state(self, page: Any, sheet_name: str) -> Dict[str, Any]:
         state = page.evaluate(
             """({sheetName}) => {
                 const wb = window.SpreadsheetApp?.workbook;
@@ -406,28 +420,11 @@ class TencentDocsSheetDBSession:
             }""",
             {"sheetName": sheet_name},
         )
-        if not state or not state.get("found"):
-            raise KeyError(f"远端未找到工作表「{sheet_name}」")
-        if state.get("initialized") and (not activate or state.get("is_active")):
-            return True
+        return dict(state) if isinstance(state, dict) else {"found": False}
 
-        clicked = page.evaluate(
-            """({sheetName}) => {
-                const items = Array.from(document.querySelectorAll('.tab-bar-item-title'));
-                const target = items.find(el => (el.innerText || el.textContent || '').trim() === sheetName);
-                if (!target) return false;
-                target.scrollIntoView({block: 'nearest', inline: 'center'});
-                target.click();
-                return true;
-            }""",
-            {"sheetName": sheet_name},
-        )
-        if not clicked:
-            return bool(state.get("initialized"))
-
-        deadline = time.monotonic() + timeout_sec
-        while time.monotonic() < deadline:
-            ready = page.evaluate(
+    def _is_sheet_ready(self, page: Any, sheet_name: str, want_active: bool) -> bool:
+        return bool(
+            page.evaluate(
                 """({sheetName, wantActive}) => {
                     const wb = window.SpreadsheetApp?.workbook;
                     const wm = wb?.worksheetManager;
@@ -437,16 +434,187 @@ class TencentDocsSheetDBSession:
                     const activeOk = !wantActive || wb?.activeSheetId === sh.getSheetId();
                     return inited && activeOk;
                 }""",
-                {"sheetName": sheet_name, "wantActive": activate},
+                {"sheetName": sheet_name, "wantActive": want_active},
             )
-            if ready:
+        )
+
+    def _wait_sheet_ready(
+        self,
+        page: Any,
+        sheet_name: str,
+        *,
+        activate: bool,
+        deadline: float,
+    ) -> bool:
+        while time.monotonic() < deadline:
+            if self._is_sheet_ready(page, sheet_name, activate):
                 time.sleep(0.25)
                 return True
             time.sleep(0.2)
         return False
 
+    def _try_click_tab_bar(self, page: Any, sheet_name: str) -> bool:
+        try:
+            return bool(
+                page.evaluate(
+                    """({sheetName}) => {
+                        const items = Array.from(document.querySelectorAll('.tab-bar-item-title'));
+                        const target = items.find(el => (el.innerText || el.textContent || '').trim() === sheetName);
+                        if (!target) return false;
+                        target.scrollIntoView({block: 'nearest', inline: 'center'});
+                        target.click();
+                        return true;
+                    }""",
+                    {"sheetName": sheet_name},
+                )
+            )
+        except Exception as exc:
+            logger.debug("点击底栏工作表标签失败 (%s): %s", sheet_name, exc)
+            return False
+
+    def _try_activate_sheet_via_js(self, page: Any, sheet_id: str) -> bool:
+        if not sheet_id:
+            return False
+        try:
+            return bool(
+                page.evaluate(
+                    """async ({sheetId}) => {
+                        const app = window.SpreadsheetApp;
+                        const sheetApi = app?.behaviorApi?.sheetApi;
+                        const wb = app?.workbook;
+                        const wm = wb?.worksheetManager;
+                        if (sheetApi && typeof sheetApi.setActiveSheet === 'function') {
+                            try {
+                                await sheetApi.setActiveSheet({sheetId});
+                                return true;
+                            } catch (_errObj) {
+                                try {
+                                    await sheetApi.setActiveSheet(sheetId);
+                                    return true;
+                                } catch (_errId) {
+                                    // 回退到 workbook / worksheetManager 接口
+                                }
+                            }
+                        }
+                        if (wb && typeof wb.setActiveSheetId === 'function') {
+                            try {
+                                await wb.setActiveSheetId(sheetId);
+                                return true;
+                            } catch (_errWb) {
+                                // 继续尝试 worksheetManager
+                            }
+                        }
+                        if (wm && typeof wm.setActiveSheet === 'function') {
+                            try {
+                                await wm.setActiveSheet(sheetId);
+                                return true;
+                            } catch (_errWm) {
+                                return false;
+                            }
+                        }
+                        return false;
+                    }""",
+                    {"sheetId": sheet_id},
+                )
+            )
+        except Exception as exc:
+            logger.debug("页内 JS 切换工作表失败 (sheet_id=%s): %s", sheet_id, exc)
+            return False
+
+    def _try_activate_sheet_via_menu(self, page: Any, sheet_name: str) -> bool:
+        try:
+            opened = bool(
+                page.evaluate(
+                    """() => {
+                        const btnSelector = '.sheet-list-btn, .all-sheets-btn, [class*="sheet-menu"], [data-testid*="sheet-list"]';
+                        const candidates = Array.from(document.querySelectorAll(btnSelector));
+                        const btn = candidates.find(el => {
+                            const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                            return rect && rect.width > 0 && rect.height > 0;
+                        }) || candidates[0];
+                        if (!btn) return false;
+                        btn.click();
+                        return true;
+                    }"""
+                )
+            )
+        except Exception as exc:
+            logger.debug("展开工作表目录按钮失败 (%s): %s", sheet_name, exc)
+            return False
+        if not opened:
+            return False
+
+        menu_deadline = time.monotonic() + 1.5
+        while time.monotonic() < menu_deadline:
+            try:
+                clicked = bool(
+                    page.evaluate(
+                        """({sheetName}) => {
+                            const menuSelector = [
+                                '[role="menuitem"]',
+                                '[role="option"]',
+                                '[class*="sheet-list"] li',
+                                '[class*="sheet-menu"] li',
+                                '[class*="sheet-list"] [class*="item"]',
+                                '[class*="sheet-menu"] [class*="item"]',
+                                '[class*="menu-item"]',
+                                '[class*="sheet-item"]',
+                                '[class*="dropdown"] li',
+                                '.dui-menu-item',
+                            ].join(', ');
+                            const items = Array.from(document.querySelectorAll(menuSelector));
+                            const matched = items.filter(el => {
+                                if (el.classList && el.classList.contains('tab-bar-item-title')) return false;
+                                const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                                if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+                                return (el.innerText || el.textContent || '').trim() === sheetName;
+                            });
+                            if (!matched.length) return false;
+                            const target = matched[matched.length - 1];
+                            target.scrollIntoView({block: 'nearest', inline: 'nearest'});
+                            target.click();
+                            return true;
+                        }""",
+                        {"sheetName": sheet_name},
+                    )
+                )
+            except Exception as exc:
+                logger.debug("点击工作表目录菜单项失败 (%s): %s", sheet_name, exc)
+                return False
+            if clicked:
+                return True
+            time.sleep(0.15)
+        return False
+
+    def ensure_sheet_loaded(self, sheet_name: str, *, activate: bool = False, timeout_sec: float = 10.0) -> bool:
+        """确保指定工作表已触发前端懒加载初始化；`activate=True` 时同时切换为当前视图激活页签。"""
+        page = self._require_page()
+        state = self._query_sheet_init_state(page, sheet_name)
+        if not state.get("found"):
+            raise KeyError(f"远端未找到工作表「{sheet_name}」")
+        if state.get("initialized") and (not activate or state.get("is_active")):
+            return True
+
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        if self._try_click_tab_bar(page, sheet_name):
+            return self._wait_sheet_ready(page, sheet_name, activate=activate, deadline=deadline)
+
+        # 回退 (a): 页内 JS 直接调用 sheetApi / workbook / worksheetManager 切换目标 sheet_id
+        sheet_id = str(state.get("sheet_id") or "")
+        if self._try_activate_sheet_via_js(page, sheet_id):
+            js_deadline = min(deadline, time.monotonic() + min(2.0, float(timeout_sec) * 0.3))
+            if self._wait_sheet_ready(page, sheet_name, activate=activate, deadline=js_deadline):
+                return True
+
+        # 回退 (b): 点击底栏/左下角工作表目录按钮并精确点击目标工作表菜单项
+        if self._try_activate_sheet_via_menu(page, sheet_name):
+            return self._wait_sheet_ready(page, sheet_name, activate=activate, deadline=deadline)
+
+        return False
+
     def read_cell_live(self, sheet_name: str, row: int, col: int) -> Dict[str, Any]:
-        self.ensure_sheet_loaded(sheet_name, activate=False)
+        if not self.ensure_sheet_loaded(sheet_name, activate=False):
+            raise RuntimeError(f"工作表「{sheet_name}」未能完成前端懒加载初始化，已中止读写以防误判空表。")
         page = self._require_page()
         js = """({sheetName, row, col}) => {
             const wm = window.SpreadsheetApp?.workbook?.worksheetManager;
@@ -496,22 +664,25 @@ class TencentDocsSheetDBSession:
         self,
         sheet_name: str,
         *,
-        max_rows: int = 500,
+        max_rows: Optional[int] = None,
         max_cols: int = 40,
     ) -> Dict[str, Any]:
-        self.ensure_sheet_loaded(sheet_name, activate=False)
+        if not self.ensure_sheet_loaded(sheet_name, activate=False):
+            raise RuntimeError(f"工作表「{sheet_name}」未能完成前端懒加载初始化，已中止读写以防误判空表。")
         page = self._require_page()
         js = """({sheetName, maxRows, maxCols}) => {
             const wm = window.SpreadsheetApp?.workbook?.worksheetManager;
             const sh = wm?.getSheetBySheetName?.(sheetName);
             if (!sh) return {found: false};
-            const totalR = Math.min(Number(sh.getRowCount() || 0), maxRows);
+            const actualRows = Number(sh.getRowCount() || 0);
+            const scanLimit = (maxRows === null || maxRows === undefined) ? 5000 : Math.max(0, Number(maxRows));
+            const scanRows = Math.min(actualRows, scanLimit);
             const totalC = Math.min(Number(sh.getColCount() || 0), maxCols);
             const rawGrid = [];
             const fmtGrid = [];
             let maxNonEmptyRow = -1;
             let maxNonEmptyCol = -1;
-            for (let r = 0; r < totalR; r++) {
+            for (let r = 0; r < scanRows; r++) {
                 const rawRow = [];
                 const fmtRow = [];
                 let rowHasVal = false;
@@ -541,27 +712,41 @@ class TencentDocsSheetDBSession:
             return {
                 found: true,
                 sheet_id: String(sh.getSheetId()),
-                row_count: Number(sh.getRowCount() || 0),
+                row_count: actualRows,
                 col_count: Number(sh.getColCount() || 0),
+                scan_rows: scanRows,
+                truncated: actualRows > scanRows,
                 raw_grid: trimmedRaw,
                 formatted_grid: trimmedFmt,
             };
         }"""
         res = page.evaluate(
-            js, {"sheetName": sheet_name, "maxRows": int(max_rows), "maxCols": int(max_cols)}
+            js,
+            {
+                "sheetName": sheet_name,
+                "maxRows": int(max_rows) if max_rows is not None else None,
+                "maxCols": int(max_cols),
+            },
         )
         if not res or not res.get("found"):
             raise KeyError(f"远端未找到工作表「{sheet_name}」")
+        actual_rows = int(res.get("row_count") or 0)
+        if "truncated" in res:
+            truncated = bool(res.get("truncated"))
+        else:
+            scan_limit = 5000 if max_rows is None else max(0, int(max_rows))
+            truncated = bool(actual_rows > min(actual_rows, scan_limit))
         raw_grid = list(res.get("raw_grid") or [])
         fmt_grid = list(res.get("formatted_grid") or [])
         headers = [str(c) for c in fmt_grid[0]] if fmt_grid else []
         return {
             "sheet_id": str(res.get("sheet_id") or ""),
             "sheet_name": sheet_name,
-            "sheet_row_count": int(res.get("row_count") or 0),
+            "sheet_row_count": actual_rows,
             "sheet_col_count": int(res.get("col_count") or 0),
             "non_empty_rows": len(raw_grid),
             "non_empty_cols": len(headers),
+            "truncated": truncated,
             "headers": headers,
             "raw_grid": raw_grid,
             "formatted_grid": fmt_grid,
@@ -574,6 +759,23 @@ class TencentDocsSheetDBSession:
         if not updates:
             return SheetMutationResult(ok=True, operation="batch_set_cells", sheet_name=sheet_name, verified=True)
         meta = self._get_sheet_meta(sheet_name)
+        row_count = int(meta.get("row_count") or 0)
+        max_target_row = max(int(u.row) for u in updates)
+        if row_count > 0 and max_target_row >= row_count:
+            expand_res = self.insert_rows(
+                sheet_name,
+                row_count - 1,
+                max_target_row - row_count + 50,
+                direction="after",
+            )
+            if not expand_res.ok:
+                return SheetMutationResult(
+                    ok=False,
+                    operation="batch_set_cells",
+                    sheet_name=sheet_name,
+                    error=f"自动扩行失败: {expand_res.error}",
+                    details={"expand_result": expand_res.model_dump()},
+                )
         payload_items = [
             {"rowIndex": u.row, "colIndex": u.col, "userEnterValue": u.value}
             for u in updates
@@ -808,10 +1010,12 @@ class TencentDocsSheetDBSession:
         count: int = 1,
         *,
         position: str = "before",
+        direction: Optional[str] = None,
     ) -> SheetMutationResult:
         self._assert_sheet_writable(sheet_name)
         meta = self._get_sheet_meta(sheet_name)
-        direction = _DIRECTION_AFTER if position == "after" else _DIRECTION_BEFORE
+        effective_pos = direction if direction is not None else position
+        direction_code = _DIRECTION_AFTER if effective_pos == "after" else _DIRECTION_BEFORE
         js = """async ({sheetId, direction, index, count}) => {
             const api = window.SpreadsheetApp?.behaviorApi?.dimensionApi;
             await api.insertRows({sheetId, direction, dimensionDataList: [{index, count}]});
@@ -821,7 +1025,7 @@ class TencentDocsSheetDBSession:
             "insert_rows",
             sheet_name,
             js,
-            {"sheetId": meta["sheet_id"], "direction": direction, "index": int(row_index), "count": int(count)},
+            {"sheetId": meta["sheet_id"], "direction": direction_code, "index": int(row_index), "count": int(count)},
         )
 
     def delete_rows(self, sheet_name: str, row_index: int, count: int = 1) -> SheetMutationResult:

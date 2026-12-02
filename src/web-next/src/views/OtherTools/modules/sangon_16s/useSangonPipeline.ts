@@ -796,7 +796,7 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
       const acc = String(row['访问号'] || row['NCBI登录号'] || row['登录号'] || row['Accession'] || '').trim()
       return {
         source_module: 'sangon_16s',
-        original_code: queryKey,
+        original_code: '',
         species_cn: speciesCn,
         species_latin: speciesLatin,
         species: speciesCn || speciesLatin || queryKey,

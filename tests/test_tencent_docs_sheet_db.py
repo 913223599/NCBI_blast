@@ -466,3 +466,1633 @@ def test_merge_strain_sheets_ignores_non_strain_and_test_tabs() -> None:
     assert stats["sheet_counts"] == {"HJBV": 1}
 
 
+def test_preservation_row_format_validator_and_metadata_fallback() -> None:
+    from src.backend.services.biobank.preservation_allocator import (
+        STANDARD_PRESERVATION_HEADERS,
+        build_standard_row_values,
+        validate_preservation_items_format,
+        validate_preservation_row_format,
+    )
+
+    headers_20 = list(STANDARD_PRESERVATION_HEADERS) + ["市面产品裂解测试（XXX产品+可裂解/不裂解）"]
+    assert is_strain_inventory_sheet("BioStation_HJBV_Sandbox", headers_20) is False
+
+    valid_item = {
+        "sample_code": "HJBV0127",
+        "genus_code": "HJBV",
+        "source_flag": "B",
+        "species_cn": "副溶血弧菌",
+        "position": "HJBV-AD-82~84",
+        "storage_date": "2026-12-02",
+        "country": "中国",
+        "host": "南美白对虾",
+        "original_code": "SAN-16S-127",
+        "sequence": "ATCGATCGATCG",
+        "metadata": {
+            "sourceChannel": "广东养殖塘",
+            "virulenceGenes": "tdh-",
+            "growthTemp": "28℃",
+            "selectivePlate1": "TCBS绿色菌落",
+            "selectivePlate2": "科玛嘉弧菌紫红菌落",
+            "oxidaseTest": "+",
+            "catalaseTest": "+",
+            "isVerified": "是",
+            "isSequenced": "是",
+            "isAmplificationHost": "否",
+            "canBeLysed": "是",
+            "lyticPhageIds": "VpaP-01",
+            "commercialProductLysisTest": "市面产品A+可裂解",
+        },
+    }
+    res = validate_preservation_row_format(valid_item, headers=headers_20)
+    assert res["ok"] is True
+    assert res["errors"] == []
+    row_vals = build_standard_row_values(valid_item, headers=headers_20)
+    assert len(row_vals) == 20
+    assert row_vals[0] == "HJBV0127"
+    assert row_vals[1] == "B"
+    assert row_vals[5] == "中国 / 广东养殖塘"
+    assert row_vals[7] == "tdh-"
+    assert row_vals[8] == "28℃"
+    assert row_vals[14] == "是"
+    assert row_vals[16] == "SAN-16S-127"
+    assert row_vals[18] == "VpaP-01"
+    assert row_vals[19] == "市面产品A+可裂解"
+
+    batch_res = validate_preservation_items_format([valid_item], headers=headers_20)
+    assert batch_res["ok"] is True
+
+    bad_item = {
+        "sample_code": "BADCODE",
+        "genus_code": "HJBV",
+        "source_flag": "X",
+        "species_cn": "示例：测试菌",
+        "position": "HJBV-AD-83~85",
+        "storage_date": "2026/12/02",
+        "metadata": {"isVerified": "未知"},
+    }
+    bad_res = validate_preservation_row_format(bad_item, headers=headers_20)
+    assert bad_res["ok"] is False
+    assert len(bad_res["errors"]) >= 5
+
+
+def test_remote_first_commit_aborts_local_on_remote_failure_and_commits_on_success(
+    tmp_path: Path,
+) -> None:
+    import json
+    import sqlite3
+
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.services.biobank.remote_sheet_writer import RemoteSheetWriter, RemoteWriteResult
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    class _StubRemoteFirstWriter(RemoteSheetWriter):
+        def __init__(self) -> None:
+            self.fail_remote = True
+            self.calls = 0
+
+        def write_strain_items(
+            self,
+            config: Dict[str, Any],
+            secrets: Dict[str, str],
+            items: List[Dict[str, Any]],
+            *,
+            verify_after_write: bool = True,
+        ) -> RemoteWriteResult:
+            del config, secrets, verify_after_write
+            self.calls += 1
+            codes = [str(it["sample_code"]).upper() for it in items]
+            if self.fail_remote:
+                return RemoteWriteResult(
+                    ok=False,
+                    verified=False,
+                    synced_codes=[],
+                    failed_codes=codes,
+                    message="远端工作表撞号：已安全中止",
+                )
+            return RemoteWriteResult(
+                ok=True,
+                verified=True,
+                synced_codes=codes,
+                failed_codes=[],
+                message="远端写入并逐列回读确认",
+                details={
+                    "written_rows": [
+                        {
+                            "sheet_name": "BioStation_HJBV_Sandbox",
+                            "excel_row": 129,
+                            "sample_code": codes[0],
+                            "source_flag": "-",
+                            "species": str(items[0].get("species_cn") or ""),
+                            "position": str(items[0].get("position") or ""),
+                        }
+                    ]
+                },
+            )
+
+    db_path = tmp_path / "strain.db"
+    strain_mgr = StrainDBManager(db_path)
+    strain_mgr._init_db()
+    strain_mgr.cleanup()
+    seq_mgr = SequenceDBManager(tmp_path / "sequences.db")
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    conn = pipeline.create_connector(
+        {
+            "plugin_id": "local_file_sync",
+            "name": "测试连接器",
+            "target_type": "strain_records",
+            "config": {"path": str(tmp_path / "missing.xlsx")},
+        }
+    )
+
+    stub_writer = _StubRemoteFirstWriter()
+    svc = PreservationService(
+        db_path=db_path,
+        pipeline=pipeline,
+        sequence_db=seq_mgr,
+        remote_writer=stub_writer,
+        default_write_mode="remote_first",
+    )
+
+    commit_items = [
+        {
+            "source_module": "blast",
+            "sample_code": "HJBV0001",
+            "genus_code": "HJBV",
+            "serial_number": 1,
+            "sheet_name": "HJBV",
+            "source_flag": "-",
+            "original_code": "ORIG-HJBV-1",
+            "species_cn": "副溶血弧菌",
+            "species_latin": "Vibrio parahaemolyticus",
+            "country": "福建省漳州市",
+            "source": "养殖海水",
+            "host": "对虾",
+            "box_id": "HJBV-AA",
+            "position": "HJBV-AA-01~03",
+            "tube_slots": ["01", "02", "03"],
+            "storage_date": "2026-12-02",
+            "sequence": "ATCGATCGATCGATCG",
+            "metadata": {"isVerified": "是", "isSequenced": "是", "isAmplificationHost": "否"},
+        }
+    ]
+
+    # 1. 远端失败时本地零写入、不建批次、不写序列
+    aborted = svc.commit_preservation(
+        {
+            "connector_id": conn["id"],
+            "source_module": "blast",
+            "write_mode": "remote_first",
+            "sync_to_remote": True,
+            "items": commit_items,
+        }
+    )
+    assert aborted["ok"] is False
+    assert aborted["write_mode"] == "remote_first"
+    assert aborted["batch"] is None
+    assert aborted["items"] == []
+    with sqlite3.connect(str(db_path)) as sql_conn:
+        assert sql_conn.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 0
+        assert sql_conn.execute("SELECT COUNT(*) FROM preservation_batches").fetchone()[0] == 0
+    assert seq_mgr.load_sequences_by_sample("HJBV0001") == []
+
+    # 2. 远端成功后本地同步落盘并回填 remoteExcelRow 与 16S 序列
+    stub_writer.fail_remote = False
+    succeeded = svc.commit_preservation(
+        {
+            "connector_id": conn["id"],
+            "source_module": "blast",
+            "write_mode": "remote_first",
+            "sync_to_remote": True,
+            "items": commit_items,
+        }
+    )
+    assert succeeded["ok"] is True
+    assert succeeded["batch"]["status"] == "remote_synced"
+    with sqlite3.connect(str(db_path)) as sql_conn:
+        row = sql_conn.execute(
+            "SELECT id, sample_code, metadata FROM records WHERE sample_code = 'HJBV0001'"
+        ).fetchone()
+        assert row is not None
+        rec_id, rec_code, meta_json = row
+        assert rec_code == "HJBV0001"
+        meta_obj = json.loads(meta_json)
+        assert meta_obj["remoteExcelRow"] == 129
+        assert sql_conn.execute("SELECT COUNT(*) FROM preservation_batches").fetchone()[0] == 1
+    linked = seq_mgr.load_sequences_by_sample(rec_id)
+    assert len(linked) == 1
+    assert linked[0]["sequence"] == "ATCGATCGATCGATCG"
+
+
+def test_structured_writer_targets_placeholder_row_and_prevents_overwrite(tmp_path: Path) -> None:
+    from src.backend.services.biobank.preservation_allocator import STANDARD_PRESERVATION_HEADERS
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+
+    class _StatusLocator:
+        @property
+        def first(self) -> "_StatusLocator":
+            return self
+
+        def count(self) -> int:
+            return 1
+
+        def inner_text(self) -> str:
+            return "已保存"
+
+    class _FakeSandboxWriterPage(_FakeSheetPage):
+        def __init__(self, headers: List[str]) -> None:
+            super().__init__()
+            cells: Dict[tuple[int, int], Any] = {
+                (0, col_i): h for col_i, h in enumerate(headers)
+            }
+            cells.update(
+                {
+                    (1, 0): "示例：HJBV0000",
+                    (1, 1): "-",
+                    (1, 2): "Vibrio example",
+                    (1, 3): "HJBV-AA-00~00",
+                    (2, 0): "HJBV0001",
+                    (2, 1): "-",
+                    (2, 2): "溶藻弧菌",
+                    (2, 3): "HJBV-AA-01~03",
+                    # 预铺空行（Excel 第 4 行，0-based row 3）
+                    (3, 3): "HJBV-AA-04~06",
+                }
+            )
+            self.sheets = {
+                "s_sandbox": {
+                    "sheet_id": "s_sandbox",
+                    "title": "BioStation_HJBV_Sandbox",
+                    "index": 0,
+                    "row_count": 200,
+                    "col_count": len(headers),
+                    "cells": cells,
+                }
+            }
+
+        def locator(self, selector: str) -> _StatusLocator:
+            del selector
+            return _StatusLocator()
+
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            arg = arg or {}
+            if "getCellDataAtPosition" in js and "maxNonEmptyRow" not in js:
+                target = next(
+                    (s for s in self.sheets.values() if s["title"] == arg.get("sheetName")),
+                    None,
+                )
+                if target is None:
+                    return {"found": False}
+                val = target["cells"].get((int(arg["row"]), int(arg["col"])))
+                if val is None or val == "":
+                    return {"found": True, "data": None}
+                return {"found": True, "data": {"value": val, "formattedValue": str(val)}}
+            return super().evaluate(js, arg)
+
+    headers_20 = list(STANDARD_PRESERVATION_HEADERS) + ["市面产品裂解测试（XXX产品+可裂解/不裂解）"]
+    fake_page = _FakeSandboxWriterPage(headers_20)
+
+    class _FakeBrowserConnector:
+        def _export_sheets_with_browser(
+            self,
+            config: Dict[str, Any],
+            *,
+            force_refresh: bool = False,
+        ) -> List[tuple[SheetMeta, TabularDataset]]:
+            del config, force_refresh
+            sh = fake_page.sheets["s_sandbox"]
+            cells = sh["cells"]
+            max_r = max(r for r, _ in cells)
+            rows = [
+                [str(cells.get((r, c), "")) for c in range(len(headers_20))]
+                for r in range(1, max_r + 1)
+            ]
+            return [
+                (
+                    SheetMeta(
+                        sheet_id="s_sandbox",
+                        title="BioStation_HJBV_Sandbox",
+                        row_count=max_r + 1,
+                        col_count=len(headers_20),
+                    ),
+                    TabularDataset(headers=headers_20, rows=rows, source_label="sandbox_export"),
+                )
+            ]
+
+    writer = TencentDocsBrowserWriter(
+        browser_connector=_FakeBrowserConnector(),  # type: ignore[arg-type]
+        allowed_sheet_names={"BioStation_HJBV_Sandbox"},
+        sheet_name_overrides={"HJBV": "BioStation_HJBV_Sandbox"},
+        session_factory=lambda cfg, **kw: TencentDocsSheetDBSession(
+            cfg,
+            allowed_sheet_names=kw.get("allowed_sheet_names"),
+            page=fake_page,
+        ),
+    )
+
+    item_ok = {
+        "sample_code": "HJBV0002",
+        "genus_code": "HJBV",
+        "sheet_name": "HJBV",
+        "source_flag": "-",
+        "species_cn": "副溶血弧菌",
+        "position": "HJBV-AA-04~06",
+        "storage_date": "2026-12-02",
+        "country": "中国",
+        "host": "海水",
+        "metadata": {"isVerified": "是", "isSequenced": "否", "isAmplificationHost": "否"},
+    }
+    res_ok = writer.write_strain_items(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        [item_ok],
+        verify_after_write=True,
+    )
+    assert res_ok.ok is True
+    assert res_ok.verified is True
+    assert res_ok.synced_codes == ["HJBV0002"]
+    written_meta = res_ok.details["written_rows"][0]
+    assert written_meta["sheet_name"] == "BioStation_HJBV_Sandbox"
+    assert written_meta["excel_row"] == 4  # 命中预铺空行（0-based row 3 -> Excel Row 4）
+    assert fake_page.sheets["s_sandbox"]["cells"][(1, 0)] == "示例：HJBV0000"
+    assert fake_page.sheets["s_sandbox"]["cells"][(3, 0)] == "HJBV0002"
+    assert fake_page.sheets["s_sandbox"]["cells"][(3, 2)] == "副溶血弧菌"
+
+    # 再次尝试写同一编号，必须被查新防覆写拦截
+    res_dup = writer.write_strain_items(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        [item_ok],
+        verify_after_write=False,
+    )
+    assert res_dup.ok is False
+    assert "已存在编号 HJBV0002" in res_dup.message
+    del tmp_path
+
+
+class _TestStatusLocator:
+    @property
+    def first(self) -> "_TestStatusLocator":
+        return self
+
+    def count(self) -> int:
+        return 1
+
+    def inner_text(self) -> str:
+        return "已保存"
+
+
+class _FakeExtendedWriterPage(_FakeSheetPage):
+    """支持 getCellDataAtPosition 与 setFreeze 的扩展内存工作簿页面桩。"""
+
+    def __init__(self, initial_sheets: Dict[str, Dict[str, Any]]) -> None:
+        super().__init__()
+        self.sheets = initial_sheets
+
+    def locator(self, selector: str) -> _TestStatusLocator:
+        del selector
+        return _TestStatusLocator()
+
+    def evaluate(self, js: str, arg: Any = None) -> Any:
+        arg = arg or {}
+        if "getCellDataAtPosition" in js and "maxNonEmptyRow" not in js:
+            target = next(
+                (s for s in self.sheets.values() if s["title"] == arg.get("sheetName")),
+                None,
+            )
+            if target is None:
+                return {"found": False}
+            val = target["cells"].get((int(arg["row"]), int(arg["col"])))
+            if val is None or val == "":
+                return {"found": True, "data": None}
+            return {"found": True, "data": {"value": val, "formattedValue": str(val)}}
+        if "setFreeze" in js:
+            return {"ok": True, "frozen_rows": int(arg.get("rowCount") or 0)}
+        return super().evaluate(js, arg)
+
+
+def test_profile_lock_serializes_concurrent_access_and_scheduler_skips_when_busy(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import threading
+
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.connectors.tencent_docs_browser import (
+        TencentDocsBrowserConnector,
+        is_tencent_docs_profile_busy,
+        tencent_docs_profile_lock,
+    )
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.services.biobank.sync_scheduler import BiobankSyncScheduler
+
+    profile_dir = tmp_path / "profiles" / "default"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    assert is_tencent_docs_profile_busy(profile_dir) is False
+
+    # 同线程 RLock 支持重入（写入后直接跨会话回读）
+    with tencent_docs_profile_lock(profile_dir):
+        with tencent_docs_profile_lock(profile_dir):
+            assert is_tencent_docs_profile_busy(profile_dir) is False
+
+    # 跨线程持有锁时，调度器遇锁让路跳过
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _hold_profile() -> None:
+        with tencent_docs_profile_lock(profile_dir):
+            entered.set()
+            release.wait(timeout=5.0)
+
+    db_path = tmp_path / "strain.db"
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    conn = pipeline.create_connector(
+        {
+            "plugin_id": "tencent_docs_browser",
+            "name": "锁测试连接器",
+            "target_type": "strain_records",
+            "config": {
+                "doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001",
+                "profile_name": "default",
+            },
+        }
+    )
+    worker = threading.Thread(target=_hold_profile, daemon=True)
+    worker.start()
+    assert entered.wait(timeout=3.0)
+    try:
+        # 让调度器使用同路径下 profile_dir 校验 busy 状态
+        orig_get_profile = TencentDocsBrowserConnector.get_profile_dir
+        TencentDocsBrowserConnector.get_profile_dir = lambda self, profile_name="default": profile_dir  # type: ignore[method-assign]
+        try:
+            assert is_tencent_docs_profile_busy(profile_dir) is True
+            scheduler = BiobankSyncScheduler(pipeline=pipeline)
+            res = asyncio.run(scheduler.check_connector_now(conn["id"], skip_if_busy=True))
+            assert res["status"] == "skipped_busy"
+            assert res["synced"] is False
+        finally:
+            TencentDocsBrowserConnector.get_profile_dir = orig_get_profile  # type: ignore[method-assign]
+    finally:
+        release.set()
+        worker.join(timeout=3.0)
+
+
+def test_structured_writer_idempotent_verify_on_save_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.backend.services.biobank.preservation_allocator import STANDARD_PRESERVATION_HEADERS
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+
+    headers_20 = list(STANDARD_PRESERVATION_HEADERS) + ["市面产品裂解测试（XXX产品+可裂解/不裂解）"]
+    cells: Dict[tuple[int, int], Any] = {(0, idx): h for idx, h in enumerate(headers_20)}
+    cells.update(
+        {
+            (1, 0): "示例：HJBV0000",
+            (1, 1): "-",
+            (1, 2): "Vibrio example",
+            (1, 3): "HJBV-AA-00~00",
+        }
+    )
+    fake_page = _FakeExtendedWriterPage(
+        {
+            "s_sbx": {
+                "sheet_id": "s_sbx",
+                "title": "BioStation_HJBV_Sandbox",
+                "index": 0,
+                "row_count": 100,
+                "col_count": len(headers_20),
+                "cells": cells,
+            }
+        }
+    )
+    monkeypatch.setattr(
+        TencentDocsSheetDBSession,
+        "wait_until_saved",
+        lambda self, timeout_sec=12.0: {"saved": False, "status_text": "saving"},
+    )
+
+    class _ExportConn:
+        def _export_sheets_with_browser(
+            self,
+            config: Dict[str, Any],
+            *,
+            force_refresh: bool = False,
+        ) -> List[tuple[SheetMeta, TabularDataset]]:
+            del config, force_refresh
+            sh_cells = fake_page.sheets["s_sbx"]["cells"]
+            max_r = max(r for r, _ in sh_cells)
+            rows = [
+                [str(sh_cells.get((r, c), "")) for c in range(len(headers_20))]
+                for r in range(1, max_r + 1)
+            ]
+            return [
+                (
+                    SheetMeta(sheet_id="s_sbx", title="BioStation_HJBV_Sandbox", row_count=max_r + 1, col_count=20),
+                    TabularDataset(headers=headers_20, rows=rows, source_label="sbx"),
+                )
+            ]
+
+    writer = TencentDocsBrowserWriter(
+        browser_connector=_ExportConn(),  # type: ignore[arg-type]
+        allowed_sheet_names={"BioStation_HJBV_Sandbox"},
+        sheet_name_overrides={"HJBV": "BioStation_HJBV_Sandbox"},
+        session_factory=lambda cfg, **kw: TencentDocsSheetDBSession(
+            cfg,
+            allowed_sheet_names=kw.get("allowed_sheet_names"),
+            page=fake_page,
+        ),
+    )
+    res = writer.write_strain_items(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        [
+            {
+                "sample_code": "HJBV0001",
+                "genus_code": "HJBV",
+                "sheet_name": "HJBV",
+                "source_flag": "-",
+                "species_cn": "溶藻弧菌",
+                "position": "HJBV-AA-01~03",
+                "storage_date": "2026-12-02",
+                "metadata": {"isVerified": "是", "isSequenced": "否", "isAmplificationHost": "否"},
+            }
+        ],
+        verify_after_write=True,
+    )
+    assert res.ok is True
+    assert res.verified is True
+    assert res.details["idempotent_recovered"] is True
+    assert res.synced_codes == ["HJBV0001"]
+
+
+def test_ensure_genus_sheet_creates_standard_20_col_template_and_is_idempotent() -> None:
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+
+    fake_page = _FakeExtendedWriterPage(
+        {
+            "s_sum": {
+                "sheet_id": "s_sum",
+                "title": "编码汇总",
+                "index": 0,
+                "row_count": 50,
+                "col_count": 12,
+                "cells": {(0, 0): "名称", (0, 1): "细菌"},
+            }
+        }
+    )
+    writer = TencentDocsBrowserWriter(
+        allowed_sheet_names={"BioStation_NEWG_Sandbox"},
+        sheet_name_overrides={"NEWG": "BioStation_NEWG_Sandbox"},
+        session_factory=lambda cfg, **kw: TencentDocsSheetDBSession(
+            cfg,
+            allowed_sheet_names=kw.get("allowed_sheet_names"),
+            page=fake_page,
+        ),
+    )
+    res1 = writer.ensure_genus_sheet(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        genus_code="NEWG",
+        genus_cn="新属测试菌",
+        genus_latin="Newgenus",
+    )
+    assert res1["ok"] is True
+    assert res1["created"] is True
+    assert res1["header_count"] == 20
+    created_sh = next(s for s in fake_page.sheets.values() if s["title"] == "BioStation_NEWG_Sandbox")
+    assert created_sh["cells"][(0, 0)] == "编号"
+    assert created_sh["cells"][(0, 19)] == "市面产品裂解测试（XXX产品+可裂解/不裂解）"
+    assert created_sh["cells"][(1, 0)] == "示例：NEWG0000"
+    assert created_sh["cells"][(1, 3)] == "NEWG-AA-00~00"
+
+    res2 = writer.ensure_genus_sheet(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        genus_code="NEWG",
+        genus_cn="新属测试菌",
+    )
+    assert res2["ok"] is True
+    assert res2["already_exists"] is True
+    assert res2["created"] is False
+
+
+def test_update_strain_fields_remote_rechecks_row_by_key_and_updates_delta_only() -> None:
+    from src.backend.services.biobank.preservation_allocator import STANDARD_PRESERVATION_HEADERS
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+
+    headers_20 = list(STANDARD_PRESERVATION_HEADERS) + ["市面产品裂解测试（XXX产品+可裂解/不裂解）"]
+    cells: Dict[tuple[int, int], Any] = {(0, idx): h for idx, h in enumerate(headers_20)}
+    cells.update(
+        {
+            (1, 0): "示例：HJBV0000",
+            (2, 0): "HJBV0001",
+            (2, 2): "溶藻弧菌",
+            (2, 7): "old1",
+            (3, 0): "HJBV0002",
+            (3, 2): "副溶血弧菌",
+            (3, 7): "tdh-",
+            (3, 8): "28℃",
+        }
+    )
+    fake_page = _FakeExtendedWriterPage(
+        {
+            "s_sbx": {
+                "sheet_id": "s_sbx",
+                "title": "BioStation_HJBV_Sandbox",
+                "index": 0,
+                "row_count": 100,
+                "col_count": 20,
+                "cells": cells,
+            }
+        }
+    )
+
+    class _ExportConn:
+        def _export_sheets_with_browser(
+            self,
+            config: Dict[str, Any],
+            *,
+            force_refresh: bool = False,
+        ) -> List[tuple[SheetMeta, TabularDataset]]:
+            del config, force_refresh
+            sh_cells = fake_page.sheets["s_sbx"]["cells"]
+            max_r = max(r for r, _ in sh_cells)
+            rows = [
+                [str(sh_cells.get((r, c), "")) for c in range(20)]
+                for r in range(1, max_r + 1)
+            ]
+            return [
+                (
+                    SheetMeta(sheet_id="s_sbx", title="BioStation_HJBV_Sandbox", row_count=max_r + 1, col_count=20),
+                    TabularDataset(headers=headers_20, rows=rows, source_label="sbx"),
+                )
+            ]
+
+    writer = TencentDocsBrowserWriter(
+        browser_connector=_ExportConn(),  # type: ignore[arg-type]
+        allowed_sheet_names={"BioStation_HJBV_Sandbox"},
+        sheet_name_overrides={"HJBV": "BioStation_HJBV_Sandbox"},
+        session_factory=lambda cfg, **kw: TencentDocsSheetDBSession(
+            cfg,
+            allowed_sheet_names=kw.get("allowed_sheet_names"),
+            page=fake_page,
+        ),
+    )
+
+    # 故意传入漂移错误的行号 3，验证按主键 HJBV0002 定位到 Excel 第 4 行，且忽略篡改编号列的请求
+    upd_res = writer.update_strain_fields_remote(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        sheet_name="HJBV",
+        sample_code="HJBV0002",
+        expected_excel_row=3,
+        updates={
+            "编号": "FORBIDDEN_RENAME",
+            "virulenceGenes": "tdh+, trh-",
+            "最适培养温度": "28℃",
+        },
+    )
+    assert upd_res.ok is True
+    assert upd_res.verified is True
+    assert upd_res.details["excel_row"] == 4
+    assert upd_res.details["updated_fields"] == {"毒力基因": "tdh+, trh-"}
+    assert fake_page.sheets["s_sbx"]["cells"][(3, 0)] == "HJBV0002"
+    assert fake_page.sheets["s_sbx"]["cells"][(3, 7)] == "tdh+, trh-"
+
+
+def test_plan_detects_missing_remote_sheets_and_format_errors_and_creates_remote_sheet(
+    tmp_path: Path,
+) -> None:
+    import openpyxl  # type: ignore[import-untyped]
+
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.preservation_allocator import STANDARD_PRESERVATION_HEADERS
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.services.biobank.remote_sheet_writer import RemoteSheetWriter, RemoteWriteResult
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    class _CreateSheetSpyWriter(RemoteSheetWriter):
+        def __init__(self) -> None:
+            self.created_calls: List[Dict[str, Any]] = []
+
+        def write_strain_items(
+            self,
+            config: Dict[str, Any],
+            secrets: Dict[str, str],
+            items: List[Dict[str, Any]],
+            *,
+            verify_after_write: bool = True,
+        ) -> RemoteWriteResult:
+            del config, secrets, items, verify_after_write
+            return RemoteWriteResult(ok=True, verified=True)
+
+        def ensure_genus_sheet(
+            self,
+            config: Dict[str, Any],
+            secrets: Dict[str, str],
+            *,
+            genus_code: str,
+            genus_cn: str,
+            genus_latin: str = "",
+            sheet_name: str | None = None,
+            include_20th_col: bool = True,
+        ) -> Dict[str, Any]:
+            del config, secrets, include_20th_col
+            self.created_calls.append(
+                {
+                    "genus_code": genus_code,
+                    "genus_cn": genus_cn,
+                    "genus_latin": genus_latin,
+                    "sheet_name": sheet_name,
+                }
+            )
+            return {
+                "ok": True,
+                "created": True,
+                "sheet_name": sheet_name or genus_code,
+                "genus_code": genus_code,
+                "message": "已建表",
+            }
+
+    xlsx_path = tmp_path / "remote.xlsx"
+    wb = openpyxl.Workbook()
+    ws_sum = wb.active
+    assert ws_sum is not None
+    ws_sum.title = "编码汇总"
+    ws_sum.append(["属码", "中文属名"])
+    ws_sum.append(["HJBV", "弧菌属"])
+    ws_hjbv = wb.create_sheet(title="HJBV")
+    ws_hjbv.append(list(STANDARD_PRESERVATION_HEADERS))
+    ws_hjbv.append(["HJBV0001", "-", "溶藻弧菌", "HJBV-AA-01~03"])
+    wb.save(xlsx_path)
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path)._init_db()
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    conn = pipeline.create_connector(
+        {
+            "plugin_id": "local_file_sync",
+            "name": "本地模拟远端",
+            "target_type": "strain_records",
+            "config": {"path": str(xlsx_path)},
+        }
+    )
+    spy_writer = _CreateSheetSpyWriter()
+    svc = PreservationService(
+        db_path=db_path,
+        pipeline=pipeline,
+        sequence_db=SequenceDBManager(tmp_path / "sequences.db"),
+        remote_writer=spy_writer,
+    )
+    rule_out = svc.upsert_genus_rule(
+        {
+            "genus_code": "MGBM",
+            "genus_cn": "摩根菌属",
+            "genus_latin": "Morganella",
+            "sheet_name": "MGBM",
+            "create_remote_sheet": True,
+            "connector_id": conn["id"],
+        }
+    )
+    assert rule_out["remote_sheet_result"]["ok"] is True
+    assert len(spy_writer.created_calls) == 1
+    assert spy_writer.created_calls[0]["sheet_name"] == "MGBM"
+
+    # 本地 remote.xlsx 中尚未包含 MGBM 页签 -> plan 必须标出 missing_remote_sheets 并检出非法日期格式错误
+    plan = svc.plan_preservation(
+        [{"species_cn": "摩根菌", "species_latin": "Morganella morganii", "storage_date": "bad-date"}],
+        connector_id=conn["id"],
+        refresh_remote=False,
+    )
+    assert len(plan["missing_remote_sheets"]) == 1
+    assert plan["missing_remote_sheets"][0]["sheet_name"] == "MGBM"
+    assert plan["items"][0]["missing_remote_sheet"] is True
+    assert plan["format_validation"]["ok"] is False
+    assert len(plan["format_validation"]["errors"]) >= 1
+
+
+def test_placeholder_hit_does_not_skip_tail_duplicate_code_check() -> None:
+    from src.backend.services.biobank.preservation_allocator import STANDARD_PRESERVATION_HEADERS
+    from src.backend.services.biobank.remote_sheet_writer import plan_live_sheet_write_targets
+
+    headers_20 = list(STANDARD_PRESERVATION_HEADERS) + ["市面产品裂解测试（XXX产品+可裂解/不裂解）"]
+    grid: List[List[Any]] = [
+        headers_20,
+        ["示例：HJBV0000", "-", "Vibrio example", "HJBV-AA-00~00"],
+        ["HJBV0001", "-", "溶藻弧菌", "HJBV-AA-01~03"],
+        # 第 3 行为预铺空行（匹配目标孔位），不应触发提前 break
+        ["", "", "", "HJBV-AA-04~06"],
+        ["", "", "", "HJBV-AA-07~09"],
+        # 表尾部手工误填了同一个编号 HJBV0002
+        ["HJBV0002", "-", "副溶血弧菌", "HJBV-AB-01~03"],
+    ]
+    _plan, errors = plan_live_sheet_write_targets(
+        {"BioStation_HJBV_Sandbox": {"headers": headers_20, "formatted_grid": grid}},
+        [
+            {
+                "sample_code": "HJBV0002",
+                "genus_code": "HJBV",
+                "sheet_name": "HJBV",
+                "source_flag": "-",
+                "species_cn": "副溶血弧菌",
+                "position": "HJBV-AA-04~06",
+                "storage_date": "2026-12-02",
+            }
+        ],
+        sheet_name_overrides={"HJBV": "BioStation_HJBV_Sandbox"},
+    )
+    assert any("已存在编号 HJBV0002" in e for e in errors)
+
+
+def test_read_sheet_live_aborts_on_unloaded_sheet_and_batch_set_cells_auto_expands_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_page = _FakeExtendedWriterPage(
+        {
+            "s_small": {
+                "sheet_id": "s_small",
+                "title": "BioStation_HJBV_Sandbox",
+                "index": 0,
+                "row_count": 5,
+                "col_count": 20,
+                "cells": {(0, 0): "编号"},
+            }
+        }
+    )
+    with TencentDocsSheetDBSession(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        allowed_sheet_names={"BioStation_HJBV_Sandbox"},
+        page=fake_page,
+    ) as db:
+        # 写入超过当前 row_count=5 的第 8 行，必须自动触发 insert_rows 扩行后写入成功
+        orig_insert_rows = db.insert_rows
+        insert_calls: List[tuple[Any, ...]] = []
+
+        def _spy_insert(sheet_name: str, row_index: int, count: int = 1, **kwargs: Any) -> Any:
+            insert_calls.append((sheet_name, row_index, count, kwargs.get("direction")))
+            return orig_insert_rows(sheet_name, row_index, count, **kwargs)
+
+        monkeypatch.setattr(db, "insert_rows", _spy_insert)
+        res = db.batch_set_cells(
+            "BioStation_HJBV_Sandbox",
+            [CellUpdate(row=8, col=0, value="HJBV0009")],
+        )
+        assert res.ok is True
+        assert fake_page.sheets["s_small"]["cells"][(8, 0)] == "HJBV0009"
+        assert len(insert_calls) == 1
+        assert insert_calls[0] == ("BioStation_HJBV_Sandbox", 4, 53, "after")
+
+        # 当 ensure_sheet_loaded 返回 False 时，read_sheet_live 必须抛出 RuntimeError 严防误判空表
+        monkeypatch.setattr(db, "ensure_sheet_loaded", lambda *args, **kwargs: False)
+        with pytest.raises(RuntimeError, match="未能完成前端懒加载初始化"):
+            db.read_sheet_live("BioStation_HJBV_Sandbox")
+
+
+def test_ensure_genus_sheet_summary_registration_and_whitelist_skip() -> None:
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+
+    def _build_page() -> _FakeExtendedWriterPage:
+        return _FakeExtendedWriterPage(
+            {
+                "s_sum": {
+                    "sheet_id": "s_sum",
+                    "title": "编码汇总",
+                    "index": 0,
+                    "row_count": 50,
+                    "col_count": 12,
+                    "cells": {
+                        (0, 0): "名称",
+                        (0, 1): "细菌",
+                        (0, 8): "A",
+                        (1, 0): "弧菌属",
+                        (1, 1): "HJBV",
+                        (1, 8): "弧菌HJBV-AA",  # 右侧冰箱草图绝对不能被破坏
+                    },
+                }
+            }
+        )
+
+    # 1. 允许写入编码汇总（默认全开放） -> 精准登记第 0/1 列末行下一行
+    page1 = _build_page()
+    writer_full = TencentDocsBrowserWriter(
+        session_factory=lambda cfg, **kw: TencentDocsSheetDBSession(
+            cfg,
+            allowed_sheet_names=kw.get("allowed_sheet_names"),
+            page=page1,
+        ),
+    )
+    res_full = writer_full.ensure_genus_sheet(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        genus_code="NEWG",
+        genus_cn="新属测试菌",
+        genus_latin="Newgenus",
+    )
+    assert res_full["ok"] is True
+    assert res_full["summary_registered"] == "inserted"
+    sum_cells = page1.sheets["s_sum"]["cells"]
+    assert sum_cells[(2, 0)] == "新属测试菌"
+    assert sum_cells[(2, 1)] == "NEWG"
+    assert sum_cells[(1, 8)] == "弧菌HJBV-AA"
+
+    # 2. 白名单未包含 编码汇总 -> 安全跳过并标注 skipped_by_whitelist
+    page2 = _build_page()
+    writer_scoped = TencentDocsBrowserWriter(
+        allowed_sheet_names={"BioStation_NEWG_Sandbox"},
+        sheet_name_overrides={"NEWG": "BioStation_NEWG_Sandbox"},
+        session_factory=lambda cfg, **kw: TencentDocsSheetDBSession(
+            cfg,
+            allowed_sheet_names=kw.get("allowed_sheet_names"),
+            page=page2,
+        ),
+    )
+    res_scoped = writer_scoped.ensure_genus_sheet(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        genus_code="NEWG",
+        genus_cn="新属测试菌",
+    )
+    assert res_scoped["ok"] is True
+    assert res_scoped["summary_registered"] == "skipped_by_whitelist"
+    assert (2, 0) not in page2.sheets["s_sum"]["cells"]
+
+
+def test_update_strain_fields_remote_rejects_invalid_field_format() -> None:
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+
+    writer = TencentDocsBrowserWriter(allowed_sheet_names={"BioStation_HJBV_Sandbox"})
+    res_bad = writer.update_strain_fields_remote(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        sheet_name="HJBV",
+        sample_code="HJBV0002",
+        updates={
+            "position": "HJBV-AA-02~04",
+            "storage_date": "not-a-date",
+            "isVerified": "无效枚举",
+        },
+    )
+    assert res_bad.ok is False
+    assert res_bad.details.get("error_code") == "format_invalid"
+    assert len(res_bad.details.get("format_errors") or []) >= 3
+
+
+def test_remote_first_partial_sync_persists_subset_and_retry_backfills_excel_row(
+    tmp_path: Path,
+) -> None:
+    import json
+    import sqlite3
+
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.services.biobank.remote_sheet_writer import RemoteSheetWriter, RemoteWriteResult
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    class _PartialThenFullWriter(RemoteSheetWriter):
+        def __init__(self) -> None:
+            self.mode = "partial"
+
+        def write_strain_items(
+            self,
+            config: Dict[str, Any],
+            secrets: Dict[str, str],
+            items: List[Dict[str, Any]],
+            *,
+            verify_after_write: bool = True,
+        ) -> RemoteWriteResult:
+            del config, secrets, verify_after_write
+            if self.mode == "partial":
+                return RemoteWriteResult(
+                    ok=False,
+                    verified=False,
+                    synced_codes=["HJBV0001"],
+                    failed_codes=["QDBA0001"],
+                    message="QDBA 分表写入超时，HJBV0001 已核验落地",
+                    details={
+                        "error_code": "partial_verify_failed",
+                        "partial_synced": True,
+                        "written_rows": [
+                            {"sheet_name": "HJBV", "excel_row": 88, "sample_code": "HJBV0001"}
+                        ],
+                    },
+                )
+            return RemoteWriteResult(
+                ok=True,
+                verified=True,
+                synced_codes=[str(it["sample_code"]).upper() for it in items],
+                message="重试写回成功",
+                details={
+                    "written_rows": [
+                        {
+                            "sheet_name": str(it.get("sheet_name") or ""),
+                            "excel_row": 99,
+                            "sample_code": str(it["sample_code"]).upper(),
+                        }
+                        for it in items
+                    ]
+                },
+            )
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path)._init_db()
+    seq_mgr = SequenceDBManager(tmp_path / "sequences.db")
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    conn = pipeline.create_connector(
+        {
+            "plugin_id": "local_file_sync",
+            "name": "局部落盘连接器",
+            "target_type": "strain_records",
+            "config": {"path": str(tmp_path / "missing.xlsx")},
+        }
+    )
+    writer = _PartialThenFullWriter()
+    svc = PreservationService(
+        db_path=db_path,
+        pipeline=pipeline,
+        sequence_db=seq_mgr,
+        remote_writer=writer,
+    )
+
+    # 1. remote_first 部分成功：只将 HJBV0001 落盘，QDBA0001 不落盘
+    partial_res = svc.commit_preservation(
+        {
+            "connector_id": conn["id"],
+            "source_module": "blast",
+            "write_mode": "remote_first",
+            "sync_to_remote": True,
+            "items": [
+                {
+                    "sample_code": "HJBV0001",
+                    "genus_code": "HJBV",
+                    "serial_number": 1,
+                    "sheet_name": "HJBV",
+                    "source_flag": "-",
+                    "original_code": "ORIG-P1",
+                    "species_cn": "溶藻弧菌",
+                    "country": "山东省青岛市",
+                    "source": "对虾肝胰腺",
+                    "host": "对虾",
+                    "box_id": "HJBV-AA",
+                    "position": "HJBV-AA-01~03",
+                    "tube_slots": ["01", "02", "03"],
+                    "storage_date": "2026-12-02",
+                    "metadata": {"isVerified": "是", "isSequenced": "否", "isAmplificationHost": "否"},
+                },
+                {
+                    "sample_code": "QDBA0001",
+                    "genus_code": "QDBA",
+                    "serial_number": 1,
+                    "sheet_name": "QDBA",
+                    "source_flag": "-",
+                    "original_code": "ORIG-P2",
+                    "species_cn": "维氏气单胞菌",
+                    "country": "浙江省舟山市",
+                    "source": "水样",
+                    "host": "养殖池水",
+                    "box_id": "QDBA-AA",
+                    "position": "QDBA-AA-01~03",
+                    "tube_slots": ["01", "02", "03"],
+                    "storage_date": "2026-12-02",
+                    "metadata": {"isVerified": "是", "isSequenced": "否", "isAmplificationHost": "否"},
+                },
+            ],
+        }
+    )
+    assert partial_res["ok"] is False
+    assert partial_res["partial_committed"] is True
+    assert partial_res["committed_codes"] == ["HJBV0001"]
+    assert partial_res["failed_codes"] == ["QDBA0001"]
+    assert partial_res["batch"]["status"] == "partial_synced"
+    with sqlite3.connect(str(db_path)) as sqlc:
+        assert sqlc.execute("SELECT COUNT(*) FROM records WHERE sample_code = 'HJBV0001'").fetchone()[0] == 1
+        assert sqlc.execute("SELECT COUNT(*) FROM records WHERE sample_code = 'QDBA0001'").fetchone()[0] == 0
+
+    # 2. local_fallback 失败后 retry_remote_sync 回填 remoteExcelRow
+    writer.mode = "retry_ok"
+    # 先构造一条待重试批次
+    fail_writer = RemoteSheetWriter
+    del fail_writer
+    fb_res = svc.commit_preservation(
+        {
+            "connector_id": conn["id"],
+            "source_module": "manual",
+            "write_mode": "local_fallback",
+            "sync_to_remote": False,
+            "items": [
+                {
+                    "sample_code": "QDBA0002",
+                    "genus_code": "QDBA",
+                    "serial_number": 2,
+                    "sheet_name": "QDBA",
+                    "source_flag": "-",
+                    "original_code": "ORIG-Q2",
+                    "species_cn": "嗜水气单胞菌",
+                    "country": "广东省湛江市",
+                    "source": "鳃组织",
+                    "host": "罗非鱼",
+                    "box_id": "QDBA-AA",
+                    "position": "QDBA-AA-04~06",
+                    "tube_slots": ["04", "05", "06"],
+                    "storage_date": "2026-12-02",
+                    "metadata": {"isVerified": "是", "isSequenced": "否", "isAmplificationHost": "否"},
+                }
+            ],
+        }
+    )
+    batch_id = fb_res["batch"]["id"]
+    retry_res = svc.retry_remote_sync(batch_id)
+    assert retry_res["batch"]["status"] == "remote_synced"
+    with sqlite3.connect(str(db_path)) as sqlc:
+        row_q2 = sqlc.execute("SELECT metadata FROM records WHERE sample_code = 'QDBA0002'").fetchone()
+        assert row_q2 is not None
+        assert json.loads(row_q2[0])["remoteExcelRow"] == 99
+
+
+def test_prefilled_code_placeholder_row_is_filled_instead_of_conflict() -> None:
+    from src.backend.services.biobank.preservation_allocator import STANDARD_PRESERVATION_HEADERS
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+
+    headers_19 = list(STANDARD_PRESERVATION_HEADERS)
+    cells: Dict[tuple[int, int], Any] = {(0, idx): h for idx, h in enumerate(headers_19)}
+    cells.update(
+        {
+            (1, 0): "示例：YBBB0000",
+            (1, 1): "-",
+            (1, 2): "枯草芽孢杆菌",
+            (1, 3): "YBBB-AA-01~03",
+            (1, 4): "2026年8月14日",
+        }
+    )
+    # 模拟真实 YBBB0001..YBBB0012 已入库实菌行（0-based row 2..13 -> Excel Row 3..14）
+    for i in range(1, 13):
+        r = i + 1
+        start_s = (i - 1) * 3 + 1
+        cells[(r, 0)] = f"YBBB{i:04d}"
+        cells[(r, 1)] = "-"
+        cells[(r, 2)] = "蜡样芽孢杆菌"
+        cells[(r, 3)] = f"YBBB-AA-{start_s:02d}~{start_s + 2:02d}"
+        cells[(r, 4)] = "2026-11-10"
+    # Excel 第 15 行（0-based row 14）与第 16 行（0-based row 15）：预铺了编号+保存位置，但无种名及后续业务数据
+    cells[(14, 0)] = "YBBB0013"
+    cells[(14, 3)] = "YBBB-AA-37~39"
+    cells[(15, 0)] = "YBBB0014"
+    cells[(15, 3)] = "YBBB-AA-40~42"
+
+    fake_page = _FakeExtendedWriterPage(
+        {
+            "s_ybbb": {
+                "sheet_id": "s_ybbb",
+                "title": "BioStation_YBBB_Sandbox",
+                "index": 0,
+                "row_count": 100,
+                "col_count": len(headers_19),
+                "cells": cells,
+            }
+        }
+    )
+
+    class _YbbbExportConn:
+        def _export_sheets_with_browser(
+            self,
+            config: Dict[str, Any],
+            *,
+            force_refresh: bool = False,
+        ) -> List[tuple[SheetMeta, TabularDataset]]:
+            del config, force_refresh
+            sh_cells = fake_page.sheets["s_ybbb"]["cells"]
+            max_r = max(r for r, _ in sh_cells)
+            rows = [
+                [str(sh_cells.get((r, c), "")) for c in range(len(headers_19))]
+                for r in range(1, max_r + 1)
+            ]
+            return [
+                (
+                    SheetMeta(sheet_id="s_ybbb", title="BioStation_YBBB_Sandbox", row_count=max_r + 1, col_count=19),
+                    TabularDataset(headers=headers_19, rows=rows, source_label="ybbb_sbx"),
+                )
+            ]
+
+    writer = TencentDocsBrowserWriter(
+        browser_connector=_YbbbExportConn(),  # type: ignore[arg-type]
+        allowed_sheet_names={"BioStation_YBBB_Sandbox"},
+        sheet_name_overrides={"YBBB": "BioStation_YBBB_Sandbox"},
+        session_factory=lambda cfg, **kw: TencentDocsSheetDBSession(
+            cfg,
+            allowed_sheet_names=kw.get("allowed_sheet_names"),
+            page=fake_page,
+        ),
+    )
+
+    item_13 = {
+        "sample_code": "YBBB0013",
+        "genus_code": "YBBB",
+        "sheet_name": "YBBB",
+        "source_flag": "-",
+        "species_cn": "蜡样芽孢杆菌",
+        "position": "YBBB-AA-37~39",
+        "storage_date": "2026-12-02",
+        "original_code": "-7",
+        "metadata": {"isVerified": "是", "isSequenced": "是", "isAmplificationHost": "否"},
+    }
+    res = writer.write_strain_items(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        [item_13],
+        verify_after_write=True,
+    )
+    assert res.ok is True
+    assert res.verified is True
+    assert res.synced_codes == ["YBBB0013"]
+    assert res.details["written_rows"][0]["excel_row"] == 15
+    assert fake_page.sheets["s_ybbb"]["cells"][(14, 2)] == "蜡样芽孢杆菌"
+    assert fake_page.sheets["s_ybbb"]["cells"][(14, 4)] == "2026-12-02"
+    assert fake_page.sheets["s_ybbb"]["cells"][(15, 0)] == "YBBB0014"
+    assert (15, 2) not in fake_page.sheets["s_ybbb"]["cells"]
+
+    # 已写入种名与日期的 YBBB0013 再次尝试写入必须被真实撞号拦截
+    res_dup = writer.write_strain_items(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        [item_13],
+        verify_after_write=False,
+    )
+    assert res_dup.ok is False
+    assert "已存在编号 YBBB0013" in res_dup.message
+
+    # 将非 YBBB0014 编号写入已预铺 YBBB0014 的行，必须被防错位拦截
+    res_mismatch = writer.write_strain_items(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        [
+            {
+                **item_13,
+                "sample_code": "YBBB0099",
+                "position": "YBBB-AA-40~42",
+            }
+        ],
+        verify_after_write=False,
+    )
+    assert res_mismatch.ok is False
+    assert "已预铺其他编号 YBBB0014" in res_mismatch.message
+
+
+def test_sync_run_snapshot_delete_prune_and_path_traversal_guard(tmp_path: Path) -> None:
+    """验证同步快照单条清理、保留最近 N 条清理及快照目录路径穿越拦截。"""
+    import json
+
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+
+    db_path = tmp_path / "strain.db"
+    snapshots_dir = tmp_path / "snapshots"
+    snapshots_dir.mkdir(parents=True, exist_ok=True)
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=ConnectorPluginManager(db_path=db_path),
+        snapshots_dir=snapshots_dir,
+    )
+
+    conn = pipeline._connect()
+    try:
+        conn.execute(
+            """
+            INSERT INTO biobank_connectors (
+                id, plugin_id, name, enabled, config_json, target_type
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            ("conn_test", "tencent_docs_browser", "测试连接器", 1, "{}", "strain_records"),
+        )
+        run_files: List[Path] = []
+        for idx in range(1, 5):
+            run_id = f"run_00{idx}"
+            rel_file = Path("conn_test") / f"{run_id}.json"
+            abs_file = snapshots_dir / rel_file
+            abs_file.parent.mkdir(parents=True, exist_ok=True)
+            abs_file.write_text(json.dumps({"run": run_id}), encoding="utf-8")
+            run_files.append(abs_file)
+            conn.execute(
+                """
+                INSERT INTO biobank_sync_runs (
+                    id, connector_id, target_type, status, started_at, snapshot_rel_path
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, "conn_test", "strain_records", "success", f"2026-12-0{idx}T08:00:00Z", str(rel_file)),
+            )
+
+        outside_file = tmp_path / "outside_secret.txt"
+        outside_file.write_text("do_not_touch", encoding="utf-8")
+        conn.execute(
+            """
+            INSERT INTO biobank_sync_runs (
+                id, connector_id, target_type, status, started_at, snapshot_rel_path
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            ("run_evil", "conn_test", "strain_records", "success", "2026-11-30T08:00:00Z", "../outside_secret.txt"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(ValueError, match="非法快照路径"):
+        pipeline.delete_sync_run("run_evil")
+    assert outside_file.exists() is True
+
+    # 移除恶意路径测试行后测试单条删除与 keep_latest 保留清理
+    conn = pipeline._connect()
+    try:
+        conn.execute("DELETE FROM biobank_sync_runs WHERE id = ?", ("run_evil",))
+        conn.commit()
+    finally:
+        conn.close()
+
+    res_single = pipeline.delete_sync_run("run_001")
+    assert res_single["deleted_runs"] == 1
+    assert res_single["deleted_files"] == 1
+    assert run_files[0].exists() is False
+
+    res_prune = pipeline.prune_sync_runs(keep_latest=2, connector_id="conn_test")
+    assert res_prune["kept_runs"] == 2
+    assert res_prune["deleted_runs"] == 1
+    assert res_prune["deleted_files"] == 1
+    assert run_files[1].exists() is False
+    assert run_files[2].exists() is True
+    assert run_files[3].exists() is True
+
+
+def test_clear_strain_rows_remote_preserves_location_and_skips_example_row() -> None:
+    """验证远端清理严禁删行、保留保存位置列、跳过表头与示例行并完成跨会话回读核验。"""
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+
+    headers = [
+        "编号",
+        "标识",
+        "种名",
+        "保存位置",
+        "入库时间",
+        "菌株来源",
+        "宿主样本",
+    ]
+    cells: Dict[tuple[int, int], Any] = {(0, c_idx): h for c_idx, h in enumerate(headers)}
+    cells[(1, 0)] = "示例: HJBV0000"
+    cells[(1, 2)] = "示例弧菌"
+    cells[(1, 3)] = "HJBV-AA-01~03"
+    # 实菌行（Excel 第 3 行 -> 0-based row 2）
+    cells[(2, 0)] = "HJBV0127"
+    cells[(2, 1)] = "-"
+    cells[(2, 2)] = "哈维氏弧菌"
+    cells[(2, 3)] = "HJBV-AD-82~84"
+    cells[(2, 4)] = "2026-12-01"
+    cells[(2, 5)] = "福建"
+    cells[(2, 6)] = "海参"
+    # 待清理行（Excel 第 4 行 -> 0-based row 3）
+    cells[(3, 0)] = "HJBV0128"
+    cells[(3, 1)] = "-"
+    cells[(3, 2)] = "哈维氏弧菌"
+    cells[(3, 3)] = "HJBV-AD-85~87"
+    cells[(3, 4)] = "2026-12-02"
+    cells[(3, 5)] = "青岛"
+    cells[(3, 6)] = "海水"
+
+    fake_page = _FakeExtendedWriterPage(
+        {
+            "s_sbx": {
+                "sheet_id": "s_sbx",
+                "title": "BioStation_HJBV_Sandbox",
+                "index": 0,
+                "row_count": 50,
+                "col_count": len(headers),
+                "cells": cells,
+            }
+        }
+    )
+
+    class _ClearVerifyConn:
+        def _export_sheets_with_browser(
+            self,
+            config: Dict[str, Any],
+            *,
+            force_refresh: bool = False,
+        ) -> List[tuple[SheetMeta, TabularDataset]]:
+            del config, force_refresh
+            sh_cells = fake_page.sheets["s_sbx"]["cells"]
+            max_r = max(r for r, _ in sh_cells)
+            rows = [
+                [str(sh_cells.get((r, c), "")) for c in range(len(headers))]
+                for r in range(1, max_r + 1)
+            ]
+            return [
+                (
+                    SheetMeta(sheet_id="s_sbx", title="BioStation_HJBV_Sandbox", row_count=max_r + 1, col_count=len(headers)),
+                    TabularDataset(headers=headers, rows=rows, source_label="sbx"),
+                )
+            ]
+
+    writer = TencentDocsBrowserWriter(
+        browser_connector=_ClearVerifyConn(),  # type: ignore[arg-type]
+        allowed_sheet_names={"BioStation_HJBV_Sandbox"},
+        sheet_name_overrides={"HJBV": "BioStation_HJBV_Sandbox"},
+        session_factory=lambda cfg, **kw: TencentDocsSheetDBSession(
+            cfg,
+            allowed_sheet_names=kw.get("allowed_sheet_names"),
+            page=fake_page,
+        ),
+    )
+
+    res = writer.clear_strain_rows_remote(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        [
+            {"sample_code": "HJBV0128", "sheet_name": "HJBV", "remote_row_index": 4},
+            {"sample_code": "HJBV0000", "sheet_name": "HJBV"},  # 示例行严禁清理
+            {"sample_code": "HJBV9999", "sheet_name": "HJBV"},  # 远端不存在
+        ],
+    )
+    assert res["verified"] is True
+    assert res["cleared_codes"] == ["HJBV0128"]
+    assert "HJBV0000" in res["skipped_not_found"]
+    assert "HJBV9999" in res["skipped_not_found"]
+    assert res["failed"] == []
+    # 第 3 行业务列已清空，但第 3 行保存位置孔位保留，第 2 行与示例行完好无损
+    assert (3, 0) not in cells
+    assert (3, 2) not in cells
+    assert (3, 4) not in cells
+    assert cells[(3, 3)] == "HJBV-AD-85~87"
+    assert cells[(2, 0)] == "HJBV0127"
+    assert cells[(1, 0)] == "示例: HJBV0000"
+
+
+def test_delete_strain_records_with_remote_aborts_local_on_failure_and_deletes_on_success(
+    tmp_path: Path,
+) -> None:
+    """验证远端清理失败时本地记录及 16S 序列零删除防同步复活；远端成功后级联删除并清理序列。"""
+    import json
+
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.services.biobank.remote_sheet_writer import RemoteSheetWriter
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    seq_path = tmp_path / "sequences.db"
+    snapshots_dir = tmp_path / "snapshots"
+    snapshots_dir.mkdir(parents=True, exist_ok=True)
+
+    strain_mgr = StrainDBManager(db_path)
+    seq_mgr = SequenceDBManager(seq_path)
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=ConnectorPluginManager(db_path=db_path),
+        snapshots_dir=snapshots_dir,
+    )
+    conn = pipeline._connect()
+    try:
+        conn.execute(
+            """
+            INSERT INTO biobank_connectors (
+                id, plugin_id, name, enabled, config_json, target_type
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            ("conn_td", "tencent_docs_browser", "腾讯文档连接器", 1, "{}", "strain_records"),
+        )
+        conn.execute(
+            """
+            INSERT INTO records (
+                id, name, sample_type, sample_code, code_genus, species, strain, source, added_at, metadata
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "rec_hjbv_128",
+                "HJBV0128",
+                "细菌",
+                "HJBV0128",
+                "HJBV",
+                "哈维氏弧菌",
+                "HJBV0128",
+                "青岛",
+                "2026-12-02",
+                json.dumps({"remoteSync": {"connectorId": "conn_td", "sheetName": "HJBV"}, "remoteExcelRow": 130}),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    seq_mgr.save_sequence(
+        {
+            "id": "seq_hjbv_128",
+            "sample_id": "rec_hjbv_128",
+            "sample_code": "HJBV0128",
+            "seq_type": "16S",
+            "title": "HJBV0128_16S",
+            "sequence": "ATCGATCGATCG",
+        }
+    )
+
+    class _ToggleWriter(RemoteSheetWriter):
+        def __init__(self) -> None:
+            self.should_fail = True
+
+        def write_strain_items(
+            self,
+            config: Dict[str, Any],
+            secrets: Dict[str, Any],
+            items: Any,
+            *,
+            verify_after_write: bool = True,
+            scoped_sheets: Any = None,
+        ) -> Any:
+            del config, secrets, items, verify_after_write, scoped_sheets
+            raise NotImplementedError
+
+        def clear_strain_rows_remote(
+            self,
+            config: Dict[str, Any],
+            items: Any,
+            *,
+            scoped_sheets: Any = None,
+        ) -> Dict[str, Any]:
+            del config, scoped_sheets
+            if self.should_fail:
+                return {
+                    "cleared_codes": [],
+                    "skipped_not_found": [],
+                    "failed": [{"sample_code": "HJBV0128", "sheet_name": "HJBV", "reason": "远端网络断开"}],
+                    "verified": False,
+                }
+            return {
+                "cleared_codes": [str(it["sample_code"]) for it in items],
+                "skipped_not_found": [],
+                "failed": [],
+                "verified": True,
+            }
+
+    fake_writer = _ToggleWriter()
+    service = PreservationService(
+        db_path=db_path,
+        pipeline=pipeline,
+        sequence_db=seq_mgr,
+        remote_writer=fake_writer,
+    )
+
+    # 1. 远端清理失败：本地记录与 16S 序列必须原封保留
+    res_fail = service.delete_strain_records_with_remote(["rec_hjbv_128"], sync_remote=True)
+    assert res_fail["success"] is False
+    assert res_fail["deleted_count"] == 0
+    assert strain_mgr.get_record_by_id("rec_hjbv_128") is not None
+    assert len(seq_mgr.load_sequences_by_sample("rec_hjbv_128")) == 1
+
+    # 2. 远端清理成功：本地台账与关联 16S 序列应级联清理完毕
+    fake_writer.should_fail = False
+    res_ok = service.delete_strain_records_with_remote(["rec_hjbv_128"], sync_remote=True)
+    assert res_ok["success"] is True
+    assert res_ok["deleted_count"] == 1
+    assert res_ok["remote_cleared_codes"] == ["HJBV0128"]
+    assert strain_mgr.get_record_by_id("rec_hjbv_128") is None
+    assert seq_mgr.load_sequences_by_sample("rec_hjbv_128") == []
+
+
+
+
+
+
+

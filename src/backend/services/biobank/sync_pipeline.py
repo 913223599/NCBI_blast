@@ -1550,3 +1550,109 @@ class BiobankSyncPipeline:
                 return None
             cand = fallback
         return json.loads(cand.read_text(encoding="utf-8"))
+
+    def _resolve_snapshot_path(self, snapshot_rel_path: Optional[str]) -> Optional[Path]:
+        if not snapshot_rel_path or not str(snapshot_rel_path).strip():
+            return None
+        raw_path = Path(str(snapshot_rel_path).strip())
+        snapshots_root = self.snapshots_dir.resolve()
+        project_root = _PROJECT_ROOT.resolve()
+        default_parts = Path("storage", "biobank", "snapshots").parts
+
+        if raw_path.is_absolute():
+            resolved = raw_path.resolve()
+        elif raw_path.parts[: len(default_parts)] == default_parts:
+            resolved = (project_root / raw_path).resolve()
+        else:
+            proj_cand = (project_root / raw_path).resolve()
+            resolved = proj_cand if proj_cand.is_relative_to(snapshots_root) else (snapshots_root / raw_path).resolve()
+
+        if not resolved.is_relative_to(snapshots_root):
+            logger.warning(
+                "拦截到越界快照路径操作: raw=%s resolved=%s root=%s",
+                snapshot_rel_path,
+                resolved,
+                snapshots_root,
+            )
+            raise ValueError(f"非法快照路径，禁止访问快照目录之外的文件: {snapshot_rel_path}")
+        return resolved
+
+    def _safe_remove_snapshot_file(self, snapshot_rel_path: Optional[str]) -> bool:
+        target = self._resolve_snapshot_path(snapshot_rel_path)
+        if target is None:
+            return False
+        if target.is_file():
+            target.unlink()
+            return True
+        return False
+
+    def delete_sync_run(self, run_id: str) -> Dict[str, Any]:
+        """删除单条同步记录及其关联本地快照文件。"""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT id, snapshot_rel_path FROM biobank_sync_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"同步记录不存在: {run_id}")
+            removed = self._safe_remove_snapshot_file(row["snapshot_rel_path"])
+            conn.execute("DELETE FROM biobank_sync_runs WHERE id = ?", (run_id,))
+            conn.commit()
+            return {
+                "run_id": run_id,
+                "deleted_runs": 1,
+                "deleted_files": 1 if removed else 0,
+            }
+        finally:
+            conn.close()
+
+    def prune_sync_runs(
+        self,
+        keep_latest: int = 0,
+        connector_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """按时间倒序保留最近 N 条同步记录，其余清理本地快照并删库。"""
+        if keep_latest < 0:
+            raise ValueError("keep_latest 不能小于 0")
+        conn = self._connect()
+        try:
+            if connector_id:
+                rows = conn.execute(
+                    "SELECT id, snapshot_rel_path FROM biobank_sync_runs "
+                    "WHERE connector_id = ? ORDER BY started_at DESC, rowid DESC",
+                    (connector_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, snapshot_rel_path FROM biobank_sync_runs "
+                    "ORDER BY started_at DESC, rowid DESC"
+                ).fetchall()
+
+            kept_rows = rows[:keep_latest]
+            prune_rows = rows[keep_latest:]
+            for row in prune_rows:
+                self._resolve_snapshot_path(row["snapshot_rel_path"])
+
+            deleted_files = 0
+            for row in prune_rows:
+                if self._safe_remove_snapshot_file(row["snapshot_rel_path"]):
+                    deleted_files += 1
+
+            prune_ids = [str(row["id"]) for row in prune_rows]
+            for start in range(0, len(prune_ids), 500):
+                batch = prune_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                conn.execute(
+                    f"DELETE FROM biobank_sync_runs WHERE id IN ({placeholders})",
+                    batch,
+                )
+            conn.commit()
+            return {
+                "deleted_runs": len(prune_rows),
+                "deleted_files": deleted_files,
+                "kept_runs": len(kept_rows),
+                "keep_latest": keep_latest,
+            }
+        finally:
+            conn.close()

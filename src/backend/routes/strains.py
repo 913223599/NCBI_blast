@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from ...core import http_guard
@@ -116,24 +117,77 @@ async def save_record(req: RecordRequest, x_client_id: Optional[str] = Header(No
         await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
     return {"success": success}
 
-@router.delete("/api/strain/record/{record_id}")
-async def delete_record(record_id: str, x_client_id: Optional[str] = Header(None, alias="X-Client-ID")):
+def _build_strain_preservation_service() -> Any:
+    from ...backend.sequence_db import get_sequence_db_manager
     from ...backend.strain_db import get_strain_db_manager
-    invalidate_cache()
-    success = get_strain_db_manager().delete_record(record_id)
-    if success and x_client_id:
+    from ..services.biobank.preservation_service import PreservationService
+
+    strain_mgr = get_strain_db_manager()
+    seq_mgr = get_sequence_db_manager()
+    return PreservationService(db_path=strain_mgr.db_path, sequence_db=seq_mgr)
+
+
+def _coerce_sync_remote_flag(raw_value: Any, *, default: bool = True) -> bool:
+    if raw_value is None:
+        return default
+    if isinstance(raw_value, bool):
+        return raw_value
+    if isinstance(raw_value, str):
+        return raw_value.strip().lower() not in {"false", "0", "no", "off", ""}
+    return bool(raw_value)
+
+
+async def _finalize_delete_response(
+    res: Dict[str, Any],
+    x_client_id: Optional[str],
+) -> Any:
+    if not res.get("success"):
+        detail = str(res.get("message") or "菌株记录删除失败")
+        return JSONResponse(
+            status_code=502,
+            content={"status": "error", "detail": detail, **res},
+        )
+    if int(res.get("deleted_count") or 0) > 0:
+        invalidate_cache()
         await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
-    return {"success": success}
+        if res.get("remote_cleared_codes"):
+            await broadcaster.broadcast(
+                "data_updated",
+                {"module": "biobank_connectors"},
+                exclude_id=x_client_id,
+            )
+    return {"status": "partial" if res.get("partial") else "ok", **res}
+
+
+@router.delete("/api/strain/record/{record_id}")
+async def delete_record(
+    record_id: str,
+    sync_remote: bool = Query(True),
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+):
+    svc = _build_strain_preservation_service()
+    res = await run_in_threadpool(
+        svc.delete_strain_records_with_remote,
+        [record_id],
+        sync_remote=sync_remote,
+    )
+    return await _finalize_delete_response(res, x_client_id)
+
 
 @router.post("/api/strain/records/delete_batch")
 async def delete_records_batch(req: dict, x_client_id: Optional[str] = Header(None, alias="X-Client-ID")):
-    from ...backend.strain_db import get_strain_db_manager
-    invalidate_cache()
-    ids = req.get("ids", [])
-    success = get_strain_db_manager().delete_records_batch(ids)
-    if success and x_client_id:
-        await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
-    return {"success": success}
+    raw_ids = req.get("ids", [])
+    if not isinstance(raw_ids, list):
+        raise HTTPException(status_code=400, detail="ids 必须为数组")
+    record_ids = [str(rid).strip() for rid in raw_ids if str(rid or "").strip()]
+    sync_remote = _coerce_sync_remote_flag(req.get("sync_remote"), default=True)
+    svc = _build_strain_preservation_service()
+    res = await run_in_threadpool(
+        svc.delete_strain_records_with_remote,
+        record_ids,
+        sync_remote=sync_remote,
+    )
+    return await _finalize_delete_response(res, x_client_id)
 
 @router.post("/api/strain/records/batch")
 async def save_records_batch(req: dict, x_client_id: Optional[str] = Header(None, alias="X-Client-ID")):

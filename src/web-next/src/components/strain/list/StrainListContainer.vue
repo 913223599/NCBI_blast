@@ -69,6 +69,7 @@ import { useStrainStore, type StrainRecord } from '../../../stores/strain'
 import { parseTubeSlotLabels } from '../../../stores/strain/freezerNaming'
 import { useAppStore } from '../../../stores/app'
 import { useConfirmDialog } from '../../../composables/useConfirmDialog'
+import type { StrainDeleteResult } from '../../../bridge/domains/settingsAndStrain'
 import StrainListAdvancedSearch from './StrainListAdvancedSearch.vue'
 import StrainListToolbar from './StrainListToolbar.vue'
 import StrainListTable from './StrainListTable.vue'
@@ -273,32 +274,68 @@ function handleLocateSample(record: StrainRecord): void {
   }
 }
 
+function formatRemoteFailureDetail(res: StrainDeleteResult): string {
+  if (res.failedRemote && res.failedRemote.length > 0) {
+    return res.failedRemote
+      .map((item) => {
+        const code = item.sample_code || ''
+        const sheet = item.sheet_name ? `(${item.sheet_name})` : ''
+        const reason = item.reason || '远端清理失败'
+        return `${code}${sheet}: ${reason}`.trim()
+      })
+      .join('；')
+  }
+  return res.message || '部分远端共享表格未能同步清理'
+}
+
+function notifyDeleteResult(res: StrainDeleteResult, fallbackCount: number) {
+  if (!res.success) {
+    appStore.showNotification(res.message || '删除或同步清理远端失败', 'error')
+    return
+  }
+  const deletedCount = res.deletedCount ?? res.deletedIds?.length ?? fallbackCount
+  if (res.partial === true) {
+    const detail = formatRemoteFailureDetail(res)
+    appStore.showNotification(
+      `部分删除成功（已删除 ${deletedCount} 条），但远端同步清理存在失败：${detail}`,
+      'warning',
+    )
+    return
+  }
+  const remoteCount = res.remoteClearedCodes?.length ?? 0
+  appStore.showNotification(
+    remoteCount > 0
+      ? `已删除 ${deletedCount} 条记录（同步清理远端 ${remoteCount} 株）`
+      : `已删除 ${deletedCount} 条记录`,
+    'success',
+  )
+}
+
 async function handleDeleteRow(id: string) {
   const ok = await confirmDialog.confirm({
     title: '删除记录',
-    message: '确定要删除这条记录吗？',
+    message: '删除本地台账时，将同步清空在线共享表格对应菌株行内容（保留预铺保存位置孔位），确认继续？',
     confirmText: '确认删除',
     danger: true,
   })
-  if (ok) {
-    strainStore.removeRecord(id)
-    appStore.showNotification('已删除记录', 'success')
-  }
+  if (!ok) return
+  const res = await strainStore.removeRecord(id)
+  notifyDeleteResult(res, 1)
 }
 
 async function handleDeleteSelected() {
   const count = strainStore.selectedCount
+  if (count === 0) return
   const ok = await confirmDialog.confirm({
     title: '批量删除记录',
-    message: `确定要批量删除选中的 ${count} 条记录吗？`,
+    message: `已选中 ${count} 条记录。删除本地台账时，将同步清空在线共享表格对应菌株行内容（保留预铺保存位置孔位），确认继续？`,
     confirmText: '批量删除',
     danger: true,
   })
-  if (ok) {
-    const ids = Array.from(strainStore.selectedRecords)
-    strainStore.removeRecordsBatch(ids)
-    appStore.showNotification(`已批量删除 ${count} 条记录`, 'success')
-  }
+  if (!ok) return
+  const ids = Array.from(strainStore.selectedRecords)
+  const res = await strainStore.removeRecordsBatch(ids)
+  notifyDeleteResult(res, ids.length)
 }
 
 function handleExportSelected() {

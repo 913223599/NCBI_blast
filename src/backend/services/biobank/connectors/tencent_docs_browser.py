@@ -14,12 +14,14 @@ import json
 import logging
 import re
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from src.core.http_guard import validate_http_url
 from src.utils.headless_browser_manager import (
@@ -100,6 +102,60 @@ def _is_target_closed_error(exc: BaseException) -> bool:
         or "browser has been closed" in msg
         or "context has been closed" in msg
     )
+
+
+class ProfileBusyError(RuntimeError):
+    """同一持久化浏览器配置目录正被其他线程占用时抛出的显式异常。"""
+
+
+_PROFILE_LOCKS_GUARD = threading.Lock()
+_PROFILE_LOCKS: Dict[str, threading.RLock] = {}
+
+
+def _profile_lock_key(profile_dir: Path | str) -> str:
+    try:
+        return str(Path(profile_dir).resolve()).lower()
+    except OSError:
+        return str(profile_dir).strip().lower()
+
+
+def get_tencent_docs_profile_lock(profile_dir: Path | str) -> threading.RLock:
+    """获取指定浏览器 Profile 目录的进程级可重入互斥锁。"""
+    key = _profile_lock_key(profile_dir)
+    with _PROFILE_LOCKS_GUARD:
+        lock = _PROFILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PROFILE_LOCKS[key] = lock
+        return lock
+
+
+def is_tencent_docs_profile_busy(profile_dir: Path | str) -> bool:
+    """非阻塞探测该 Profile 目录当前是否正被其他线程占用。"""
+    lock = get_tencent_docs_profile_lock(profile_dir)
+    acquired = lock.acquire(blocking=False)
+    if not acquired:
+        return True
+    lock.release()
+    return False
+
+
+@contextmanager
+def tencent_docs_profile_lock(
+    profile_dir: Path | str,
+    *,
+    blocking: bool = True,
+    timeout: float = 120.0,
+) -> Iterator[None]:
+    """统一包裹 Playwright 持久化目录启动入口，避免并发独占锁崩溃。"""
+    lock = get_tencent_docs_profile_lock(profile_dir)
+    acquired = lock.acquire(blocking=True, timeout=timeout) if blocking else lock.acquire(blocking=False)
+    if not acquired:
+        raise ProfileBusyError("腾讯文档浏览器会话正忙（可能正在执行保藏写入或扫码），请稍后重试。")
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def _safe_close_context(context: Any) -> None:
@@ -577,21 +633,22 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         last_url = target_url
         context: Any = None
 
-        with sync_playwright() as p:
-            context = _open_persistent_context(p, profile_dir, report, raw_opts, headless=False)
-            try:
-                page = context.pages[0] if context.pages else context.new_page()
-                logged_in, last_url, closed_by_user = self._poll_login_completion(
-                    context, page, target_url, deadline
-                )
-            except Exception as exc:
-                if _is_target_closed_error(exc):
-                    closed_by_user = True
-                    logger.info("用户提前关闭了腾讯文档扫码浏览器窗口 (%s): %s", profile_name, exc)
-                else:
-                    raise
-            finally:
-                _safe_close_context(context)
+        with tencent_docs_profile_lock(profile_dir, blocking=True, timeout=120.0):
+            with sync_playwright() as p:
+                context = _open_persistent_context(p, profile_dir, report, raw_opts, headless=False)
+                try:
+                    page = context.pages[0] if context.pages else context.new_page()
+                    logged_in, last_url, closed_by_user = self._poll_login_completion(
+                        context, page, target_url, deadline
+                    )
+                except Exception as exc:
+                    if _is_target_closed_error(exc):
+                        closed_by_user = True
+                        logger.info("用户提前关闭了腾讯文档扫码浏览器窗口 (%s): %s", profile_name, exc)
+                    else:
+                        raise
+                finally:
+                    _safe_close_context(context)
 
         if logged_in:
             message = "已完成扫码登录并保存本地会话，现在可以读取工作表并预览同步。"
@@ -681,42 +738,43 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         report = self._ensure_browser_ready()
         raw_opts = get_launch_options(headless_override=True)
 
-        with sync_playwright() as p:
-            context = _open_persistent_context(p, profile_dir, report, raw_opts, headless=True)
-            try:
-                page = context.pages[0] if context.pages else context.new_page()
-                page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_sec * 1000)
+        with tencent_docs_profile_lock(profile_dir, blocking=True, timeout=120.0):
+            with sync_playwright() as p:
+                context = _open_persistent_context(p, profile_dir, report, raw_opts, headless=True)
                 try:
-                    page.wait_for_selector(".menu-button-file", timeout=15000)
-                except Exception:
-                    time.sleep(2.5)
+                    page = context.pages[0] if context.pages else context.new_page()
+                    page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_sec * 1000)
+                    try:
+                        page.wait_for_selector(".menu-button-file", timeout=15000)
+                    except Exception:
+                        time.sleep(2.5)
 
-                if _is_login_gate_url(page.url):
-                    self._save_login_status(
-                        profile_name,
-                        {
-                            "logged_in": False,
-                            "profile_name": profile_name,
-                            "profile_dir": str(profile_dir),
-                            "last_login_at": None,
-                            "last_url": page.url,
-                            "message": "腾讯文档登录态已失效，请重新点击【打开浏览器扫码登录】。",
-                        },
+                    if _is_login_gate_url(page.url):
+                        self._save_login_status(
+                            profile_name,
+                            {
+                                "logged_in": False,
+                                "profile_name": profile_name,
+                                "profile_dir": str(profile_dir),
+                                "last_login_at": None,
+                                "last_url": page.url,
+                                "message": "腾讯文档登录态已失效，请重新点击【打开浏览器扫码登录】。",
+                            },
+                        )
+                        raise PermissionError("腾讯文档会话已过期或需要权限验证，请重新扫码登录。")
+
+                    with tempfile.TemporaryDirectory() as tmp_dir:
+                        export_path = self._try_trigger_xlsx_export(page, Path(tmp_dir), timeout_sec)
+                        if export_path is not None and export_path.is_file():
+                            self._write_cached_export(profile_dir, normalized_url, export_path)
+                            return parse_xlsx_workbook_sheets(export_path, source_url=normalized_url)
+
+                    raise RuntimeError(
+                        "已通过登录校验，但当前文档页面未暴露标准 Excel 导出菜单（或该企业文档禁止导出）。"
+                        "请在已打开的浏览器中全选复制表格数据后，使用【从剪贴板快速粘贴同步】。"
                     )
-                    raise PermissionError("腾讯文档会话已过期或需要权限验证，请重新扫码登录。")
-
-                with tempfile.TemporaryDirectory() as tmp_dir:
-                    export_path = self._try_trigger_xlsx_export(page, Path(tmp_dir), timeout_sec)
-                    if export_path is not None and export_path.is_file():
-                        self._write_cached_export(profile_dir, normalized_url, export_path)
-                        return parse_xlsx_workbook_sheets(export_path, source_url=normalized_url)
-
-                raise RuntimeError(
-                    "已通过登录校验，但当前文档页面未暴露标准 Excel 导出菜单（或该企业文档禁止导出）。"
-                    "请在已打开的浏览器中全选复制表格数据后，使用【从剪贴板快速粘贴同步】。"
-                )
-            finally:
-                _safe_close_context(context)
+                finally:
+                    _safe_close_context(context)
 
     def _ensure_submenu_visible(
         self,

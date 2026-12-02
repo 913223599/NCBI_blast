@@ -6,6 +6,7 @@ import type {
   SaveAnalysisLinkPayload,
   SaveHostAssayPayload,
   SaveSampleBatchPayload,
+  StrainDeleteResult,
 } from '../../bridge/domains/settingsAndStrain'
 import type {
   HostAssayMatrixData,
@@ -22,6 +23,85 @@ import { createLogger } from '../../utils/logger'
 
 const logger = createLogger('StrainRecords')
 
+function normalizeBridgeDeleteResult(
+  raw: unknown,
+  fallbackMessage: string,
+): StrainDeleteResult {
+  if (raw && typeof raw === 'object' && 'success' in raw) {
+    const obj = raw as StrainDeleteResult & { error?: unknown; detail?: unknown }
+    if (!obj.success && !obj.message) {
+      const fallback =
+        (typeof obj.detail === 'string' && obj.detail.trim()) ||
+        (typeof obj.error === 'string' && obj.error.trim()) ||
+        fallbackMessage
+      return { ...obj, message: fallback }
+    }
+    return obj
+  }
+  if (typeof raw === 'boolean') {
+    return raw ? { success: true } : { success: false, message: fallbackMessage }
+  }
+  return { success: false, message: fallbackMessage }
+}
+
+async function invokeDeleteBridge(
+  invoker: (cb: (ok: boolean, result?: StrainDeleteResult) => void) => unknown,
+  fallbackMessage: string,
+): Promise<StrainDeleteResult> {
+  let callbackOk: boolean | undefined
+  let callbackResult: StrainDeleteResult | undefined
+
+  const callback = (ok: boolean, result?: StrainDeleteResult) => {
+    callbackOk = ok
+    if (result && typeof result === 'object') {
+      callbackResult = result
+    }
+  }
+
+  try {
+    const maybePromise = invoker(callback)
+    if (
+      maybePromise !== null &&
+      maybePromise !== undefined &&
+      typeof (maybePromise as PromiseLike<unknown>).then === 'function'
+    ) {
+      const awaited = await (maybePromise as PromiseLike<unknown>)
+      if (awaited && typeof awaited === 'object' && 'success' in awaited) {
+        return normalizeBridgeDeleteResult(awaited, fallbackMessage)
+      }
+      if (callbackResult) {
+        return normalizeBridgeDeleteResult(callbackResult, fallbackMessage)
+      }
+      if (typeof awaited === 'boolean') {
+        return normalizeBridgeDeleteResult(awaited, fallbackMessage)
+      }
+      if (typeof callbackOk === 'boolean') {
+        return normalizeBridgeDeleteResult(callbackOk, fallbackMessage)
+      }
+      return { success: false, message: fallbackMessage }
+    }
+
+    if (!callbackResult && typeof callbackOk !== 'boolean') {
+      // 兼容返回 undefined 但在微任务中触发 callback 的测试桩
+      await Promise.resolve()
+    }
+    if (callbackResult) {
+      return normalizeBridgeDeleteResult(callbackResult, fallbackMessage)
+    }
+    if (typeof callbackOk === 'boolean') {
+      return normalizeBridgeDeleteResult(callbackOk, fallbackMessage)
+    }
+    return { success: false, message: fallbackMessage }
+  } catch (err) {
+    logger.error('调用样本删除桥接异常:', err)
+    const errMsg = err instanceof Error ? err.message : String(err)
+    return {
+      success: false,
+      message: errMsg || fallbackMessage,
+    }
+  }
+}
+
 export function useRecordsActions(state: StrainState) {
   const {
     records,
@@ -29,6 +109,7 @@ export function useRecordsActions(state: StrainState) {
     searchFilters,
     selectedRecords,
     activeRecord,
+    serverTotalCount,
     setIsUpdating
   } = state
 
@@ -339,34 +420,65 @@ export function useRecordsActions(state: StrainState) {
     }
   }
 
-  function removeRecord(id: string) {
-    records.value = records.value.filter((r: StrainRecord) => r.id !== id)
+  function applyDeleteSuccessToLocalState(targetIds: string[], res: StrainDeleteResult) {
+    const idsToRemove = res.deletedIds && res.deletedIds.length > 0 ? res.deletedIds : targetIds
+    const removeSet = new Set(idsToRemove)
+    const beforeCount = records.value.length
+    const nextRecords = records.value.filter((r: StrainRecord) => !removeSet.has(r.id))
+    const removedLocalCount = beforeCount - nextRecords.length
+
+    records.value = nextRecords
     invalidateLookupMaps()
-    selectedRecords.value.delete(id)
-    if (activeRecord.value?.id === id) activeRecord.value = null
-    try {
-      getBridge().db_delete_record(id)
-    } catch (e) {
-      logger.error('删除菌株记录失败:', e)
+
+    const decrementCount =
+      typeof res.deletedCount === 'number' && res.deletedCount >= 0
+        ? res.deletedCount
+        : removedLocalCount
+    if (serverTotalCount.value > 0 && decrementCount > 0) {
+      serverTotalCount.value = Math.max(0, serverTotalCount.value - decrementCount)
+    }
+
+    const nextSelected = new Set(selectedRecords.value)
+    for (const delId of removeSet) {
+      nextSelected.delete(delId)
+    }
+    selectedRecords.value = nextSelected
+
+    if (activeRecord.value && removeSet.has(activeRecord.value.id)) {
+      activeRecord.value = null
     }
     applyFilters()
   }
 
-  function removeRecordsBatch(ids: string[]) {
-    if (!ids.length) return
-    records.value = records.value.filter((r: StrainRecord) => !ids.includes(r.id))
-    invalidateLookupMaps()
-    ids.forEach(id => {
-      selectedRecords.value.delete(id)
-      if (activeRecord.value?.id === id) activeRecord.value = null
-    })
-    try {
-      getBridge().db_delete_records_batch(ids)
-    } catch (e) {
-      logger.error('批量删除菌株记录失败:', e)
+  async function removeRecord(id: string): Promise<StrainDeleteResult> {
+    const bridge = getBridge()
+    const res = await invokeDeleteBridge(
+      (cb) => bridge.db_delete_record(id, cb),
+      '删除或同步清理远端失败',
+    )
+    if (!res.success) {
+      logger.warn('删除菌株记录失败，保留本地记录:', res.message)
+      return res
     }
+    applyDeleteSuccessToLocalState([id], res)
+    return res
+  }
 
-    applyFilters()
+  async function removeRecordsBatch(ids: string[]): Promise<StrainDeleteResult> {
+    if (!ids.length) {
+      return { success: true, deletedCount: 0, deletedIds: [] }
+    }
+    const bridge = getBridge()
+    const res = await invokeDeleteBridge(
+      (cb) => bridge.db_delete_records_batch(ids, cb),
+      '批量删除或同步清理远端失败',
+    )
+    if (!res.success) {
+      logger.warn('批量删除菌株记录失败，保留本地记录:', res.message)
+      return res
+    }
+    applyDeleteSuccessToLocalState(ids, res)
+    return res
   }
 
   function toggleSelect(id: string) {

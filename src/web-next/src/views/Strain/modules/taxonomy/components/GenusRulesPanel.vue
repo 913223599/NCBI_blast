@@ -19,6 +19,7 @@ const form = reactive({
   genus_latin: '',
   sheet_name: '',
   notes: '',
+  sync_to_remote: true,
 })
 
 async function loadRules(): Promise<void> {
@@ -60,26 +61,46 @@ async function handleSaveRule(): Promise<void> {
     appStore.showNotification('请填写属码与中文属名', 'warning')
     return
   }
+  const code = form.genus_code.trim().toUpperCase()
   saving.value = true
   try {
     const res = await bridge.upsertGenusRule({
-      genus_code: form.genus_code.trim().toUpperCase(),
+      genus_code: code,
       genus_cn: form.genus_cn.trim(),
       genus_latin: form.genus_latin.trim(),
-      sheet_name: form.sheet_name.trim() || form.genus_code.trim().toUpperCase(),
+      sheet_name: form.sheet_name.trim() || code,
       notes: form.notes.trim(),
+      create_remote_sheet: form.sync_to_remote,
     })
     if (res?.error) {
       appStore.showNotification(`保存属码失败: ${res.error}`, 'error')
       return
     }
+    const remoteSheetRes = res?.remote_sheet_result ?? res?.rule?.remote_sheet_result ?? null
     form.genus_code = ''
     form.genus_cn = ''
     form.genus_latin = ''
     form.sheet_name = ''
     form.notes = ''
     await loadRules()
-    appStore.showNotification('已保存实验室属码规则', 'success')
+    if (remoteSheetRes && !remoteSheetRes.ok) {
+      appStore.showNotification(
+        `已保存属码 ${code}，但远程建表未完成: ${remoteSheetRes.message}`,
+        'warning'
+      )
+    } else if (remoteSheetRes?.created) {
+      appStore.showNotification(
+        `已保存属码 ${code} 并在远程新建 20 列属分表并登记编码汇总`,
+        'success'
+      )
+    } else if (remoteSheetRes?.already_exists) {
+      appStore.showNotification(
+        `已保存属码 ${code}（远程属分表已存在，已确认登记）`,
+        'success'
+      )
+    } else {
+      appStore.showNotification('已保存实验室属码规则', 'success')
+    }
   } finally {
     saving.value = false
   }
@@ -157,6 +178,14 @@ onMounted(() => {
       <button type="button" class="wb-btn-primary" :disabled="saving" data-testid="save-genus-rule-btn" @click="handleSaveRule">
         保存/登记属码
       </button>
+      <label class="inline-check rule-sync-check">
+        <input
+          v-model="form.sync_to_remote"
+          type="checkbox"
+          data-testid="rule-sync-remote-checkbox"
+        />
+        <span>同时在远程新建 20 列属分表并登记编码汇总</span>
+      </label>
     </div>
 
     <div class="rules-table-wrap">
@@ -257,6 +286,19 @@ onMounted(() => {
 
 .add-rule-row .code-in {
   max-width: 120px;
+}
+
+.inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: #334155;
+  cursor: pointer;
+}
+
+.rule-sync-check {
+  flex-basis: 100%;
 }
 
 .rules-table-wrap {

@@ -46,7 +46,24 @@ export async function apiGet<T = any>(endpoint: string): Promise<T> {
   }
 }
 
-export async function apiPost<T = any>(endpoint: string, body?: unknown): Promise<T> {
+export interface ApiPostOptions {
+  timeoutMs?: number
+}
+
+export async function apiPost<T = any>(
+  endpoint: string,
+  body?: unknown,
+  options?: ApiPostOptions
+): Promise<T> {
+  const timeoutMs = options?.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : 0
+  const controller = timeoutMs > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null
+  const timer =
+    controller !== null
+      ? setTimeout(() => {
+          controller.abort()
+        }, timeoutMs)
+      : null
+
   try {
     const response = await fetch(`${API_BASE}${endpoint}`, {
       method: 'POST',
@@ -55,6 +72,7 @@ export async function apiPost<T = any>(endpoint: string, body?: unknown): Promis
         'X-Client-ID': MY_CLIENT_ID,
       },
       body: body ? JSON.stringify(body) : undefined,
+      signal: controller ? controller.signal : undefined,
     })
 
     const contentType = response.headers.get('content-type')
@@ -69,8 +87,19 @@ export async function apiPost<T = any>(endpoint: string, body?: unknown): Promis
 
     return { success: true, text: await response.text() } as T
   } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      const timeoutSec = Math.round(timeoutMs / 1000)
+      return {
+        success: false,
+        error: `请求超时（超过 ${timeoutSec} 秒），远端文档可能正在处理大批量写入，请稍后刷新核对。`,
+      } as T
+    }
     bridgeLog.error(`POST ${endpoint} 失败:`, err)
     return { success: false, error: String(err) } as T
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer)
+    }
   }
 }
 

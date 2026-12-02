@@ -46,6 +46,23 @@ class GenusRuleUpsertRequest(BaseModel):
     genus_latin: str = ""
     sheet_name: Optional[str] = None
     notes: str = ""
+    create_remote_sheet: bool = False
+    connector_id: Optional[str] = None
+
+
+class CreateRemoteGenusSheetRequest(BaseModel):
+    genus_code: str
+    genus_cn: str = ""
+    genus_latin: str = ""
+    sheet_name: Optional[str] = None
+    connector_id: Optional[str] = None
+
+
+class RemoteUpdateFieldsRequest(BaseModel):
+    sample_code: str
+    updates: Dict[str, str] = Field(default_factory=dict)
+    sheet_name: Optional[str] = None
+    connector_id: Optional[str] = None
 
 
 class GenusCodeSuggestRequest(BaseModel):
@@ -70,6 +87,7 @@ class PreservationCommitRequest(BaseModel):
     connector_id: Optional[str] = None
     source_module: str = "manual"
     sync_to_remote: bool = True
+    write_mode: Optional[str] = None
     items: List[Dict[str, Any]] = Field(default_factory=list)
     physical_bindings: Optional[Dict[str, Dict[str, Any]]] = None
 
@@ -108,11 +126,33 @@ async def list_genus_rules() -> Dict[str, Any]:
 
 
 @router.post("/genus-rules")
-async def upsert_genus_rule(req: GenusRuleUpsertRequest) -> Dict[str, Any]:
+async def upsert_genus_rule(
+    req: GenusRuleUpsertRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
     svc = _get_preservation_service()
     try:
         rule = await run_in_threadpool(svc.upsert_genus_rule, req.model_dump())
-        return {"rule": rule}
+        remote_res = rule.get("remote_sheet_result")
+        if isinstance(remote_res, dict) and remote_res.get("ok"):
+            await broadcaster.broadcast("data_updated", {"module": "biobank_connectors"}, exclude_id=x_client_id)
+        return {"rule": rule, "remote_sheet_result": remote_res}
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/genus-rules/create-remote-sheet")
+async def create_remote_genus_sheet(
+    req: CreateRemoteGenusSheetRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        res = await run_in_threadpool(svc.create_remote_genus_sheet, req.model_dump())
+        if res.get("ok"):
+            await broadcaster.broadcast("data_updated", {"module": "biobank_connectors"}, exclude_id=x_client_id)
+        return res
     except Exception as exc:
         _raise_mapped_http(exc)
     return {}
@@ -165,11 +205,12 @@ async def commit_preservation(
     svc = _get_preservation_service()
     try:
         result = await run_in_threadpool(svc.commit_preservation, req.model_dump())
-        from .strains import invalidate_cache
+        if result.get("ok", True) or result.get("partial_committed"):
+            from .strains import invalidate_cache
 
-        invalidate_cache()
-        await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
-        await broadcaster.broadcast("data_updated", {"module": "biobank_connectors"}, exclude_id=x_client_id)
+            invalidate_cache()
+            await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
+            await broadcaster.broadcast("data_updated", {"module": "biobank_connectors"}, exclude_id=x_client_id)
         return result
     except Exception as exc:
         _raise_mapped_http(exc)
@@ -284,6 +325,25 @@ async def commit_move_freezer_boxes(
 
         invalidate_cache()
         await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
+        return res
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/remote-update-fields")
+async def update_remote_strain_fields(
+    req: RemoteUpdateFieldsRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        res = await run_in_threadpool(svc.update_remote_strain_fields, req.model_dump())
+        if res.get("ok"):
+            from .strains import invalidate_cache
+
+            invalidate_cache()
+            await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
         return res
     except Exception as exc:
         _raise_mapped_http(exc)

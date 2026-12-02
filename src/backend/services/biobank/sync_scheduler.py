@@ -18,6 +18,11 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from fastapi.concurrency import run_in_threadpool
 
+from .connectors.tencent_docs_browser import (
+    TencentDocsBrowserConnector,
+    _sanitize_profile_name,
+    is_tencent_docs_profile_busy,
+)
 from .schema import ensure_biobank_schema
 from .strain_sheet_normalizer import ALL_STRAIN_SHEETS_ID, compute_normalized_fingerprint
 from .sync_pipeline import BiobankSyncPipeline
@@ -221,6 +226,7 @@ class BiobankSyncScheduler:
         force_sync: bool = False,
         sheet_id: Optional[str] = None,
         exclude_client_id: Optional[str] = None,
+        skip_if_busy: bool = False,
     ) -> Dict[str, Any]:
         """立即向远端查询一次变更；若指纹变动或本地尚无数据则原子增量提交并触发刷新事件。"""
         lock = self._get_async_lock()
@@ -228,6 +234,24 @@ class BiobankSyncScheduler:
             self._active_connector_id = connector_id
             try:
                 connector = await run_in_threadpool(self.pipeline.get_connector, connector_id)
+                if skip_if_busy and connector.get("plugin_id") == "tencent_docs_browser":
+                    cfg = dict(connector.get("config") or {})
+                    profile_dir = TencentDocsBrowserConnector().get_profile_dir(
+                        _sanitize_profile_name(cfg.get("profile_name"))
+                    )
+                    if is_tencent_docs_profile_busy(profile_dir):
+                        logger.info(
+                            "检测到前台正在写入或扫码（connector=%s），本轮定时同步让路跳过。",
+                            connector_id,
+                        )
+                        return {
+                            "ok": True,
+                            "connector_id": connector_id,
+                            "status": "skipped_busy",
+                            "synced": False,
+                            "changed": False,
+                            "message": "前台正在执行保藏写入或扫码，已跳过本轮定时同步",
+                        }
                 effective_sheet_id = self._resolve_effective_sheet_id(connector, sheet_id)
                 await run_in_threadpool(
                     self.pipeline.update_connector_check_state,
@@ -349,7 +373,7 @@ class BiobankSyncScheduler:
                 continue
             cid = str(conn["id"])
             try:
-                res = await self.check_connector_now(cid, force_refresh=True)
+                res = await self.check_connector_now(cid, force_refresh=True, skip_if_busy=True)
                 results.append(res)
             except Exception as exc:
                 results.append({"ok": False, "connector_id": cid, "status": "error", "error": str(exc)})

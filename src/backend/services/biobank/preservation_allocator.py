@@ -417,6 +417,244 @@ def allocate_slots_gap_first(
     return allocated
 
 
+def _meta_val(item: Dict[str, Any], meta: Dict[str, Any], snake_key: str, camel_key: str) -> str:
+    top = str(item.get(snake_key) or "").strip()
+    if top:
+        return top
+    return str(meta.get(camel_key) or "").strip()
+
+
+_VALID_SOURCE_FLAGS = frozenset({"-", "B", "G", "P", "T"})
+_SAMPLE_CODE_FMT_RE = re.compile(r"^([A-Z]{4}|ZJ)\d{4}$")
+_POSITION_FMT_RE = re.compile(r"^([A-Z]{4}|ZJ)-[A-Z]{2,3}-(\d{2})~(\d{2})$")
+_DATE_FMT_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$")
+_STRICT_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_VALID_BOOL_CN_TEXTS = frozenset({"", "是", "否", "-"})
+
+_FIELD_UPDATE_CANONICAL: Dict[str, str] = {
+    "标识": "标识",
+    "source_flag": "标识",
+    "sourceFlag": "标识",
+    "种名": "种名",
+    "species": "种名",
+    "species_cn": "种名",
+    "speciesCn": "种名",
+    "保存位置": "保存位置",
+    "position": "保存位置",
+    "入库时间": "入库时间",
+    "storage_date": "入库时间",
+    "storageDate": "入库时间",
+    "collection_date": "入库时间",
+    "collectionDate": "入库时间",
+    "是否验证": "是否验证",
+    "is_verified": "是否验证",
+    "isVerified": "是否验证",
+    "是否测序": "是否测序",
+    "is_sequenced": "是否测序",
+    "isSequenced": "是否测序",
+    "是否为扩增宿主": "是否为扩增宿主",
+    "is_amplification_host": "是否为扩增宿主",
+    "isAmplificationHost": "是否为扩增宿主",
+}
+
+
+def _validate_position_text(
+    position: str,
+    *,
+    genus_code: str = "",
+    label_prefix: str = "",
+) -> List[str]:
+    """校验保存位置格式、属码一致性与一株三管制连续 3 孔约束。"""
+    pos_upper = str(position or "").strip().upper()
+    clean_genus = str(genus_code or "").strip().upper()
+    prefix = f"{label_prefix}: " if label_prefix else ""
+    pos_match = _POSITION_FMT_RE.match(pos_upper)
+    if not pos_match:
+        return [f"{prefix}保存位置格式非法 {pos_upper!r}（须如 HJBV-AA-01~03）"]
+
+    errors: List[str] = []
+    pos_genus, start_s, end_s = (
+        pos_match.group(1),
+        int(pos_match.group(2)),
+        int(pos_match.group(3)),
+    )
+    if clean_genus and pos_genus != clean_genus:
+        errors.append(f"{prefix}保存位置属码 {pos_genus} 与属码 {clean_genus} 不一致")
+    if start_s < 1 or start_s > 97 or end_s - start_s != 2 or (start_s - 1) % 3 != 0:
+        errors.append(
+            f"{prefix}孔位 {pos_upper} 违反一株三管制（须为每盒 01~03 到 97~99 的连续 3 孔）"
+        )
+    return errors
+
+
+def _validate_strict_iso_date(date_text: str) -> Optional[str]:
+    """严格校验入库时间非空且满足 YYYY-MM-DD 合法日历日期。"""
+    val = str(date_text or "").strip()
+    if not val:
+        return "入库时间不能为空"
+    m = _STRICT_ISO_DATE_RE.match(val)
+    if not m:
+        return f"入库时间格式非法 {val!r}（须为 YYYY-MM-DD）"
+    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (1900 <= year <= 2100):
+        return f"入库时间年份越界 {val!r}（须在 1900~2100 之间）"
+    try:
+        datetime(year, month, day)
+    except ValueError:
+        return f"入库时间日期无效 {val!r}（须为有效 YYYY-MM-DD）"
+    return None
+
+
+def validate_preservation_field_updates(
+    updates: Dict[str, str],
+    *,
+    genus_code: str = "",
+) -> Dict[str, Any]:
+    """对单字段远端更新载荷中的受约束关键列执行实验室编码与格式规范校验。"""
+    errors: List[str] = []
+    clean_genus = str(genus_code or "").strip().upper()
+    for raw_k, raw_v in (updates or {}).items():
+        clean_k = str(raw_k or "").strip()
+        canonical = _FIELD_UPDATE_CANONICAL.get(clean_k)
+        if not canonical:
+            continue
+        val = "" if raw_v is None else str(raw_v).strip()
+        if canonical == "标识":
+            if val not in _VALID_SOURCE_FLAGS:
+                errors.append(f"来源标识 {val!r} 非法，仅允许 -/B/G/P/T")
+        elif canonical == "种名":
+            if not val or val.startswith("示例"):
+                errors.append("种名不能为空且不能以'示例'开头")
+        elif canonical == "保存位置":
+            errors.extend(_validate_position_text(val, genus_code=clean_genus))
+        elif canonical == "入库时间":
+            date_err = _validate_strict_iso_date(val)
+            if date_err:
+                errors.append(date_err)
+        elif canonical in {"是否验证", "是否测序", "是否为扩增宿主"}:
+            if val not in _VALID_BOOL_CN_TEXTS:
+                errors.append(f"{canonical} 取值 {val!r} 非法，仅允许 是/否/-")
+    return {"ok": len(errors) == 0, "errors": errors}
+
+
+def validate_preservation_row_format(
+    item: Dict[str, Any],
+    headers: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """依据实验室菌株编码与冻存排布规范校验单条待写入数据的格式合法性。"""
+    errors: List[str] = []
+    warnings: List[str] = []
+    raw_meta = item.get("metadata")
+    meta: Dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+
+    genus_code = str(item.get("genus_code") or "").strip().upper()
+    sample_code = str(item.get("sample_code") or "").strip().upper()
+    source_flag = str(item.get("source_flag") or "-").strip() or "-"
+    species_val = str(
+        item.get("species_cn") or item.get("species") or item.get("species_latin") or ""
+    ).strip()
+    position = str(item.get("position") or "").strip().upper()
+    storage_date = str(item.get("storage_date") or "").strip()
+    original_code = str(
+        item.get("original_code") or item.get("strain") or meta.get("originalCode") or ""
+    ).strip()
+
+    code_match = _SAMPLE_CODE_FMT_RE.match(sample_code)
+    if not code_match:
+        errors.append(f"菌株编号格式非法: {sample_code!r}（须为 <4位属码或ZJ><4位数字>，如 HJBV0127）")
+    elif genus_code and code_match.group(1) != genus_code:
+        errors.append(f"菌株编号前缀 {code_match.group(1)} 与所属属码 {genus_code} 不一致")
+
+    if source_flag not in _VALID_SOURCE_FLAGS:
+        errors.append(f"来源标识 {source_flag!r} 非法，仅允许 -/B/G/P/T")
+    elif source_flag != "-" and not original_code:
+        warnings.append(f"{sample_code}: 来源标识为 {source_flag}，建议补充「原编号（其他来源需填）」")
+
+    if not species_val or species_val.startswith("示例"):
+        errors.append(f"{sample_code or '(空)'}: 必须提供有效种名（且不能以'示例'开头）")
+
+    errors.extend(
+        _validate_position_text(
+            position,
+            genus_code=genus_code,
+            label_prefix=sample_code or "(空)",
+        )
+    )
+
+    if not storage_date:
+        errors.append(f"{sample_code or '(空)'}: 入库时间不能为空")
+    else:
+        dm = _DATE_FMT_RE.match(storage_date)
+        if not dm or not (1900 <= int(dm.group(1)) <= 2100 and 1 <= int(dm.group(2)) <= 12 and 1 <= int(dm.group(3)) <= 31):
+            errors.append(f"{sample_code or '(空)'}: 入库时间格式非法 {storage_date!r}（须为 YYYY-MM-DD）")
+
+    for label, snake_k, camel_k in (
+        ("是否验证", "is_verified", "isVerified"),
+        ("是否测序", "is_sequenced", "isSequenced"),
+        ("是否为扩增宿主", "is_amplification_host", "isAmplificationHost"),
+    ):
+        flag_val = _meta_val(item, meta, snake_k, camel_k)
+        if flag_val not in _VALID_BOOL_CN_TEXTS:
+            errors.append(f"{sample_code}: {label} 取值 {flag_val!r} 非法，仅允许 是/否/-")
+
+    row_values = build_standard_row_values(item, headers)
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "row_values": row_values,
+    }
+
+
+def validate_preservation_items_format(
+    items: Sequence[Dict[str, Any]],
+    headers: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """批量校验待写入远程表格的菌株保藏条目是否符合实验室编码与表头规范。"""
+    all_errors: List[str] = []
+    all_warnings: List[str] = []
+    for item in items:
+        res = validate_preservation_row_format(item, headers=headers)
+        all_errors.extend(res["errors"])
+        all_warnings.extend(res["warnings"])
+    return {"ok": len(all_errors) == 0, "errors": all_errors, "warnings": all_warnings}
+
+
+_REQUIRED_PRESERVATION_FIELDS: Tuple[Tuple[str, str], ...] = (
+    ("original_code", "原编号"),
+    ("country", "采集地区"),
+    ("source", "分离来源"),
+    ("host", "宿主样本"),
+)
+
+
+def validate_preservation_required_fields(
+    items: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """校验批量保藏提交的 4 项必填业务字段（原编号、采集地区、分离来源、宿主样本）。"""
+    errors: List[str] = []
+    for idx, item in enumerate(items, start=1):
+        raw_meta = item.get("metadata")
+        meta: Dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+        label = str(item.get("sample_code") or "").strip().upper() or f"第 {idx} 行"
+        missing_labels: List[str] = []
+        for key, cn_label in _REQUIRED_PRESERVATION_FIELDS:
+            if key == "original_code":
+                raw_val = (
+                    item.get("original_code")
+                    or item.get("strain")
+                    or meta.get("originalCode")
+                    or ""
+                )
+            else:
+                raw_val = item.get(key) or ""
+            if not str(raw_val).strip():
+                missing_labels.append(cn_label)
+        if missing_labels:
+            errors.append(f"{label}: 请填写必填项（{'、'.join(missing_labels)}）")
+    return {"ok": len(errors) == 0, "errors": errors}
+
+
 def build_standard_row_values(
     item: Dict[str, Any],
     headers: Optional[Sequence[str]] = None,
@@ -424,9 +662,9 @@ def build_standard_row_values(
     """将保藏明细转换为标准 19 列（或含可选第 20 列）行列表。"""
     species_val = str(item.get("species_cn") or item.get("species") or item.get("species_latin") or "").strip()
     seq_val = str(item.get("sequence") or "").strip()
-    is_seq = str(item.get("is_sequenced") or ("是" if seq_val else "否")).strip()
     raw_meta = item.get("metadata")
     meta: Dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    is_seq = _meta_val(item, meta, "is_sequenced", "isSequenced") or ("是" if seq_val else "否")
 
     country_val = str(item.get("country") or "").strip()
     source_val = str(item.get("source") or "").strip()
@@ -462,18 +700,18 @@ def build_standard_row_values(
         "入库时间": str(item.get("storage_date") or "").strip(),
         "菌株来源": origin_col,
         "宿主样本": host_col,
-        "毒力基因": str(item.get("virulence_genes") or "").strip(),
-        "最适培养温度": str(item.get("growth_temp") or "").strip(),
-        "选择性平板1菌落特征": str(item.get("selective_plate1") or "").strip(),
-        "选择性平板2菌落特征": str(item.get("selective_plate2") or "").strip(),
-        "氧化酶实验": str(item.get("oxidase_test") or "").strip(),
-        "触媒实验": str(item.get("catalase_test") or "").strip(),
-        "是否验证": str(item.get("is_verified") or "是").strip(),
+        "毒力基因": _meta_val(item, meta, "virulence_genes", "virulenceGenes"),
+        "最适培养温度": _meta_val(item, meta, "growth_temp", "growthTemp"),
+        "选择性平板1菌落特征": _meta_val(item, meta, "selective_plate1", "selectivePlate1"),
+        "选择性平板2菌落特征": _meta_val(item, meta, "selective_plate2", "selectivePlate2"),
+        "氧化酶实验": _meta_val(item, meta, "oxidase_test", "oxidaseTest"),
+        "触媒实验": _meta_val(item, meta, "catalase_test", "catalaseTest"),
+        "是否验证": _meta_val(item, meta, "is_verified", "isVerified") or "是",
         "是否测序": is_seq,
-        "是否为扩增宿主": str(item.get("is_amplification_host") or "").strip(),
+        "是否为扩增宿主": _meta_val(item, meta, "is_amplification_host", "isAmplificationHost"),
         "原编号（其他来源需填）": original_code_val,
-        "能否被裂解": str(item.get("can_be_lysed") or "").strip(),
-        "裂解phage编号": str(item.get("lytic_phage_ids") or "").strip(),
+        "能否被裂解": _meta_val(item, meta, "can_be_lysed", "canBeLysed"),
+        "裂解phage编号": _meta_val(item, meta, "lytic_phage_ids", "lyticPhageIds"),
     }
     target_headers = list(headers or STANDARD_PRESERVATION_HEADERS)
     out: List[str] = []
@@ -482,7 +720,7 @@ def build_standard_row_values(
         if clean_h in core_map:
             out.append(core_map[clean_h])
         elif "产品裂解测试" in clean_h:
-            out.append(str(item.get("commercial_product_lysis_test") or "").strip())
+            out.append(_meta_val(item, meta, "commercial_product_lysis_test", "commercialProductLysisTest"))
         else:
             out.append("")
     return out

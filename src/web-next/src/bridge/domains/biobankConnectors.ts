@@ -191,6 +191,16 @@ export interface BiobankSyncRun {
   finished_at: string | null
 }
 
+export interface SyncRunCleanupResult {
+  run_id?: string
+  deleted_runs: number
+  deleted_files: number
+  kept_runs?: number
+  keep_latest?: number
+  success?: boolean
+  error?: string
+}
+
 export interface ConnectorSavePayload {
   id?: string
   plugin_id: string
@@ -455,5 +465,16 @@ export const biobankConnectorsDomain = {
     error?: string
   }> {
     return await apiGet(`/api/biobank/sync/runs/${encodeURIComponent(runId)}/snapshot`)
+  },
+
+  async deleteBiobankSyncRun(runId: string): Promise<SyncRunCleanupResult> {
+    return await apiDelete<SyncRunCleanupResult>(`/api/biobank/sync/runs/${encodeURIComponent(runId)}`)
+  },
+
+  async cleanupBiobankSyncRuns(payload: {
+    keep_latest: number
+    connector_id?: string | null
+  }): Promise<SyncRunCleanupResult> {
+    return await apiPost<SyncRunCleanupResult>('/api/biobank/sync/runs/cleanup', payload)
   },
 }

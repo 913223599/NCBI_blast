@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+
+const mockConfirm = vi.hoisted(() => vi.fn().mockResolvedValue(true))
 
 const mockBridge = vi.hoisted(() => ({
   db_load_all: vi.fn((cb?: (res: Record<string, unknown>) => void) => {
@@ -23,7 +26,7 @@ vi.mock('../../../bridge', () => ({
 
 vi.mock('../../../composables/useConfirmDialog', () => ({
   useConfirmDialog: () => ({
-    confirm: vi.fn().mockResolvedValue(true),
+    confirm: mockConfirm,
   }),
 }))
 
@@ -37,6 +40,8 @@ import StrainListTable from '../list/StrainListTable.vue'
 import StrainListContainer from '../list/StrainListContainer.vue'
 import MoveBoxesModal from '../MoveBoxesModal.vue'
 import BlastResultsTable from '../../blast/BlastResultsTable.vue'
+import { useSampleDetail } from '../detail/useSampleDetail'
+import { useAppStore } from '../../../stores/app'
 import { useBlastStore } from '../../../stores/blast'
 import { useStrainStore, type Freezer, type StrainRecord } from '../../../stores/strain'
 
@@ -230,6 +235,8 @@ describe('台账勾选冲突修复、全站快捷多选与冻存盒挪盒联动�
     setActivePinia(createPinia())
     vi.clearAllMocks()
     mockPush.mockClear()
+    mockConfirm.mockReset()
+    mockConfirm.mockResolvedValue(true)
   })
 
   it('1. StrainListTable 勾选复选框/单元格空白区及 Shift/Ctrl 连选绝不触发 rowClick 打开详情', async () => {
@@ -481,5 +488,168 @@ describe('台账勾选冲突修复、全站快捷多选与冻存盒挪盒联动�
     await wrapper.find('[data-testid="move-launch-3d-tour-btn"]').trigger('click')
     expect(strain.pendingLocateRequest?.mode).toBe('batch_tour')
     expect(onClose).toHaveBeenCalled()
+  })
+
+  it('5. removeRecord / removeRecordsBatch 兼容旧式 callback mock 并正确同步选区与总数', async () => {
+    const strain = useStrainStore()
+    strain.records = buildTestRecords()
+    strain.filteredRecords = [...strain.records]
+    strain.serverTotalCount = 4
+    strain.selectedRecords = new Set(['rec-1', 'rec-2'])
+    strain.activeRecord = strain.records[0] ?? null
+
+    // 默认 mockBridge.db_delete_record 只同步调用 cb(true) 并返回 undefined
+    const singleRes = await strain.removeRecord('rec-1')
+    expect(singleRes.success).toBe(true)
+    expect(strain.records.map((r) => r.id)).toEqual(['rec-2', 'rec-3', 'rec-4'])
+    expect(strain.selectedRecords.has('rec-1')).toBe(false)
+    expect(strain.activeRecord).toBeNull()
+    expect(strain.serverTotalCount).toBe(3)
+
+    // 旧式 callback 返回 false 时不移除本地记录
+    mockBridge.db_delete_records_batch.mockImplementationOnce(
+      (_ids: string[], cb?: (ok: boolean) => void) => cb?.(false),
+    )
+    const failBatchRes = await strain.removeRecordsBatch(['rec-2', 'rec-3'])
+    expect(failBatchRes.success).toBe(false)
+    expect(strain.records.map((r) => r.id)).toEqual(['rec-2', 'rec-3', 'rec-4'])
+    expect(strain.selectedRecords.has('rec-2')).toBe(true)
+    expect(strain.serverTotalCount).toBe(3)
+  })
+
+  it('6. 远端同步清理失败时防误删：本地列表、选区与详情弹窗均保持不关闭并提示错误', async () => {
+    const strain = useStrainStore()
+    const appStore = useAppStore()
+    strain.records = buildTestRecords()
+    strain.filteredRecords = [...strain.records]
+    strain.selectedRecords = new Set(['rec-1', 'rec-2'])
+    strain.activeRecord = strain.records[0] ?? null
+
+    // 列表容器行删除失败
+    mockBridge.db_delete_record.mockResolvedValueOnce({
+      success: false,
+      message: '远端在线表格权限不足，拒绝清理',
+    })
+    const listWrapper = mount(StrainListContainer)
+    await flushPromises()
+
+    const deleteBtns = listWrapper.findAll('button.action-btn-mini.delete')
+    await deleteBtns[0]!.trigger('click')
+    await flushPromises()
+
+    expect(mockConfirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining(
+          '删除本地台账时，将同步清空在线共享表格对应菌株行内容（保留预铺保存位置孔位），确认继续？',
+        ),
+      }),
+    )
+    expect(strain.records.length).toBe(4)
+    expect(strain.selectedRecords.has('rec-1')).toBe(true)
+    expect(appStore.notifications.some((n) => n.type === 'error' && n.message.includes('远端在线表格权限不足'))).toBe(
+      true,
+    )
+
+    // 详情页删除失败：不触发 deleted/close，保留记录
+    mockBridge.db_delete_record.mockResolvedValueOnce({
+      success: false,
+      message: '远端行已锁定',
+    })
+    const DetailHarness = defineComponent({
+      props: {
+        record: {
+          type: Object as () => StrainRecord,
+          required: true,
+        },
+      },
+      emits: ['close', 'deleted'],
+      setup(props, { emit }) {
+        return useSampleDetail(props, emit)
+      },
+      template: '<button type="button" data-testid="detail-del-trigger" @click="handleDelete">del</button>',
+    })
+    const detailWrapper = mount(DetailHarness, {
+      props: { record: strain.records[0]! },
+    })
+    await flushPromises()
+    await detailWrapper.find('[data-testid="detail-del-trigger"]').trigger('click')
+    await flushPromises()
+
+    expect(detailWrapper.emitted('deleted')).toBeUndefined()
+    expect(detailWrapper.emitted('close')).toBeUndefined()
+    expect(strain.records.length).toBe(4)
+    expect(appStore.notifications.some((n) => n.type === 'error' && n.message.includes('远端行已锁定'))).toBe(true)
+  })
+
+  it('7. 远端成功时从列表移除记录、同步扣减选中集并提示远端同步清理株数', async () => {
+    const strain = useStrainStore()
+    const appStore = useAppStore()
+    strain.records = buildTestRecords()
+    strain.filteredRecords = [...strain.records]
+    strain.serverTotalCount = 4
+    strain.selectedRecords = new Set(['rec-1', 'rec-2'])
+
+    mockBridge.db_delete_records_batch.mockResolvedValueOnce({
+      success: true,
+      deletedCount: 2,
+      deletedIds: ['rec-1', 'rec-2'],
+      remoteClearedCodes: ['HJBV0001', 'HJBV0002'],
+    })
+
+    const wrapper = mount(StrainListContainer)
+    await flushPromises()
+    await wrapper.find('button.btn-action.danger').trigger('click')
+    await flushPromises()
+
+    expect(mockConfirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining(
+          '删除本地台账时，将同步清空在线共享表格对应菌株行内容（保留预铺保存位置孔位），确认继续？',
+        ),
+      }),
+    )
+    expect(strain.records.map((r) => r.id)).toEqual(['rec-3', 'rec-4'])
+    expect(strain.selectedRecords.size).toBe(0)
+    expect(strain.serverTotalCount).toBe(2)
+    expect(
+      appStore.notifications.some((n) => n.type === 'success' && n.message.includes('同步清理远端 2 株')),
+    ).toBe(true)
+  })
+
+  it('8. 批量删除部分成功时仅移除已删子集并提示远端失败信息', async () => {
+    const strain = useStrainStore()
+    const appStore = useAppStore()
+    strain.records = buildTestRecords()
+    strain.filteredRecords = [...strain.records]
+    strain.serverTotalCount = 4
+    strain.selectedRecords = new Set(['rec-1', 'rec-2'])
+
+    mockBridge.db_delete_records_batch.mockResolvedValueOnce({
+      success: true,
+      partial: true,
+      deletedCount: 1,
+      deletedIds: ['rec-1'],
+      remoteClearedCodes: ['HJBV0001'],
+      failedRemote: [{ sample_code: 'HJBV0002', sheet_name: '海洋细菌台账', reason: '行被锁定' }],
+      message: '部分远端记录清理失败',
+    })
+
+    const wrapper = mount(StrainListContainer)
+    await flushPromises()
+    await wrapper.find('button.btn-action.danger').trigger('click')
+    await flushPromises()
+
+    expect(strain.records.map((r) => r.id)).toEqual(['rec-2', 'rec-3', 'rec-4'])
+    expect(strain.selectedRecords.has('rec-1')).toBe(false)
+    expect(strain.selectedRecords.has('rec-2')).toBe(true)
+    expect(strain.serverTotalCount).toBe(3)
+    expect(
+      appStore.notifications.some(
+        (n) =>
+          n.type === 'warning' &&
+          n.message.includes('部分删除成功') &&
+          n.message.includes('HJBV0002(海洋细菌台账): 行被锁定'),
+      ),
+    ).toBe(true)
   })
 })

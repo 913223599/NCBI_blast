@@ -10,10 +10,12 @@ import type {
   GenusRuleItem,
   LabelPrintPayload,
   ManualPhysicalBindingSpec,
+  MissingRemoteSheetInfo,
   PhysicalBoxBinding,
   PreservationBatchRecord,
   PreservationCommitResponse,
   PreservationDraftInput,
+  PreservationFormatValidation,
   PreservationPlanItem,
 } from '../../../../../bridge/domains/biobankPreservation'
 import { useAppStore } from '../../../../../stores/app'
@@ -25,6 +27,41 @@ const log = createLogger('PreservationWorkbench')
 
 export type WorkbenchTab = 'plan' | 'batches'
 type PreservationQueueDraft = PreservationDraftItem & { country?: string; notes?: string }
+
+export interface RemoteCommitErrorState {
+  message: string
+  error_code: string
+  missing_sheets: string[]
+  conflict_codes: string[]
+  tsv_by_sheet?: Record<string, string>
+  partial_committed?: boolean
+}
+
+type CommitResponseExt = PreservationCommitResponse & {
+  partial_committed?: boolean
+  committed_codes?: string[]
+  failed_codes?: string[]
+  sequence_warnings?: string[]
+}
+
+const VALID_SOURCE_FLAGS = new Set(['-', 'B', 'G', 'P', 'T'])
+const SAMPLE_CODE_FMT_RE = /^([A-Z]{4}|ZJ)\d{4}$/
+const POSITION_FMT_RE = /^([A-Z]{4}|ZJ)-[A-Z]{2,3}-(\d{2})~(\d{2})$/
+const DATE_FMT_RE = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/
+
+function _isLiveValidatedServerError(msg: string): boolean {
+  return (
+    msg.includes('菌株编号格式非法') ||
+    msg.includes('菌株编号前缀') ||
+    (msg.includes('来源标识') && msg.includes('非法')) ||
+    msg.includes('有效种名') ||
+    msg.includes('保存位置格式非法') ||
+    msg.includes('保存位置属码') ||
+    msg.includes('一株三管制') ||
+    msg.includes('入库时间不能为空') ||
+    msg.includes('入库时间格式非法')
+  )
+}
 
 export function usePreservationWorkbench(openGetter: () => boolean) {
   const strainStore = useStrainStore()
@@ -41,25 +78,151 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
   const committing = ref(false)
   const loadingBatches = ref(false)
   const retryingBatchId = ref('')
+  const creatingRemoteSheetKey = ref('')
+  const reloggingIn = ref(false)
 
   const connectors = ref<BiobankConnectorRecord[]>([])
   const selectedConnectorId = ref<string>('')
   const syncToRemote = ref(true)
+  const writeMode = ref<'remote_first' | 'local_fallback'>('remote_first')
   const refreshRemoteBeforePlan = ref(false)
   const remoteRefreshed = ref(false)
   const remoteWarning = ref<string | null>(null)
 
   const rules = ref<GenusRuleItem[]>([])
   const plannedItems = ref<PreservationPlanItem[]>([])
+  const missingRemoteSheets = ref<MissingRemoteSheetInfo[]>([])
+  const serverFormatValidation = ref<PreservationFormatValidation>({
+    ok: true,
+    errors: [],
+    warnings: [],
+  })
+  const remoteCommitError = ref<RemoteCommitErrorState | null>(null)
   const freezerOptions = ref<FreezerBindingOption[]>([])
   const boxBindings = ref<PhysicalBoxBinding[]>([])
   const manualPhysicalBindings = ref<Record<string, ManualPhysicalBindingSpec>>({})
   const lastCommitResult = ref<PreservationCommitResponse | null>(null)
   const batches = ref<PreservationBatchRecord[]>([])
 
+  const formatValidation = computed<PreservationFormatValidation>(() => {
+    const errors: string[] = []
+    const warnings: string[] = []
+
+    for (const item of plannedItems.value) {
+      const genusCode = String(item.genus_code || '').trim().toUpperCase()
+      const sampleCode = String(item.sample_code || '').trim().toUpperCase()
+      const sourceFlag = String(item.source_flag || '-').trim() || '-'
+      const speciesVal = String(item.species_cn || item.species || item.species_latin || '').trim()
+      const position = String(item.position || '').trim().toUpperCase()
+      const storageDate = String(item.storage_date || '').trim()
+
+      const codeMatch = SAMPLE_CODE_FMT_RE.exec(sampleCode)
+      if (!codeMatch) {
+        errors.push(`菌株编号格式非法: '${sampleCode}'（须为 <4位属码或ZJ><4位数字>）`)
+      } else if (genusCode && codeMatch[1] !== genusCode) {
+        errors.push(`菌株编号前缀 ${codeMatch[1]} 与所属属码 ${genusCode} 不一致`)
+      }
+
+      if (!VALID_SOURCE_FLAGS.has(sourceFlag)) {
+        errors.push(`来源标识 '${sourceFlag}' 非法，仅允许 -/B/G/P/T`)
+      }
+
+      if (!speciesVal || speciesVal.startsWith('示例')) {
+        errors.push(`${sampleCode || '(空)'}: 必须提供有效种名（且不能以'示例'开头）`)
+      }
+
+      const posMatch = POSITION_FMT_RE.exec(position)
+      if (!posMatch) {
+        errors.push(`${sampleCode || '(空)'}: 保存位置格式非法 '${position}'（须如 HJBV-AA-01~03）`)
+      } else {
+        const posGenus = posMatch[1]
+        const startSlot = Number(posMatch[2])
+        const endSlot = Number(posMatch[3])
+        if (genusCode && posGenus !== genusCode) {
+          errors.push(`${sampleCode}: 保存位置属码 ${posGenus} 与属码 ${genusCode} 不一致`)
+        }
+        if (startSlot < 1 || startSlot > 97 || endSlot - startSlot !== 2 || (startSlot - 1) % 3 !== 0) {
+          errors.push(`${sampleCode}: 孔位 ${position} 违反一株三管制（须为每盒 01~03 到 97~99 的连续 3 孔）`)
+        }
+      }
+
+      if (!storageDate) {
+        errors.push(`${sampleCode || '(空)'}: 入库时间不能为空`)
+      } else {
+        const dm = DATE_FMT_RE.exec(storageDate)
+        if (!dm) {
+          errors.push(`${sampleCode || '(空)'}: 入库时间格式非法 '${storageDate}'（须为 YYYY-MM-DD）`)
+        } else {
+          const year = Number(dm[1])
+          const month = Number(dm[2])
+          const day = Number(dm[3])
+          if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+            errors.push(`${sampleCode || '(空)'}: 入库时间格式非法 '${storageDate}'（须为 YYYY-MM-DD）`)
+          }
+        }
+      }
+    }
+
+    const extraServerErrors = (serverFormatValidation.value.errors || []).filter(
+      (msg) => !_isLiveValidatedServerError(String(msg || ''))
+    )
+    const extraServerWarnings = (serverFormatValidation.value.warnings || []).filter(
+      (msg) => !warnings.includes(msg)
+    )
+
+    for (const msg of extraServerErrors) {
+      if (!errors.includes(msg)) {
+        errors.push(msg)
+      }
+    }
+    for (const msg of extraServerWarnings) {
+      if (!warnings.includes(msg)) {
+        warnings.push(msg)
+      }
+    }
+
+    const serverEmptyFail =
+      serverFormatValidation.value.ok === false &&
+      (serverFormatValidation.value.errors || []).length === 0
+
+    return {
+      ok: errors.length === 0 && !serverEmptyFail,
+      errors,
+      warnings,
+    }
+  })
+
+  watch(selectedConnectorId, (val) => {
+    syncToRemote.value = Boolean(val)
+  })
+
   const hasPhysicalConflict = computed(() =>
     boxBindings.value.some((binding) => Boolean(binding.physical_conflict))
   )
+  const hasMissingGenusMatch = computed(() => plannedItems.value.some((it) => !it.matched))
+  const hasMissingRemoteSheet = computed(() => missingRemoteSheets.value.length > 0)
+  const hasFormatErrors = computed(() => formatValidation.value.ok === false)
+
+  function isFieldMissing(val: unknown): boolean {
+    return String(val ?? '').trim().length === 0
+  }
+
+  const requiredFieldErrors = computed<string[]>(() => {
+    const errors: string[] = []
+    plannedItems.value.forEach((item, idx) => {
+      const missing: string[] = []
+      if (isFieldMissing(item.original_code)) missing.push('原编号')
+      if (isFieldMissing(item.country)) missing.push('采集地区')
+      if (isFieldMissing(item.source)) missing.push('分离来源')
+      if (isFieldMissing(item.host)) missing.push('宿主样本')
+      if (missing.length > 0) {
+        const label = String(item.sample_code || '').trim().toUpperCase() || `第 ${idx + 1} 行`
+        errors.push(`${label}: 请填写必填项（${missing.join('、')}）`)
+      }
+    })
+    return errors
+  })
+  const hasMissingRequiredFields = computed(() => requiredFieldErrors.value.length > 0)
 
   // 批量公共填充参数
   const batchDefaults = reactive({
@@ -97,6 +260,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     needs_manual_genus: false,
     suggesting: false,
     saving: false,
+    sync_to_remote: true,
   })
 
   const strainConnectors = computed(() =>
@@ -157,12 +321,15 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     const inputs = explicitInputs ?? _toDraftInputsFromPlanned()
     if (inputs.length === 0) {
       plannedItems.value = []
+      missingRemoteSheets.value = []
+      serverFormatValidation.value = { ok: true, errors: [], warnings: [] }
       boxBindings.value = []
       manualPhysicalBindings.value = {}
       return
     }
     loadingPlan.value = true
     remoteWarning.value = null
+    remoteCommitError.value = null
     try {
       const res = await getBridge().planBiobankPreservation({
         connector_id: selectedConnectorId.value || null,
@@ -181,6 +348,10 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       remoteWarning.value = res.remote_warning ?? null
       rules.value = Array.isArray(res.rules) ? res.rules : rules.value
       plannedItems.value = Array.isArray(res.items) ? res.items : []
+      missingRemoteSheets.value = Array.isArray(res.missing_remote_sheets)
+        ? res.missing_remote_sheets
+        : []
+      serverFormatValidation.value = res.format_validation ?? { ok: true, errors: [], warnings: [] }
       if (Array.isArray(res.freezer_options)) {
         freezerOptions.value = res.freezer_options
       }
@@ -368,25 +539,133 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     }
     newGenusForm.saving = true
     try {
+      const shouldSyncSheet = Boolean(syncToRemote.value && newGenusForm.sync_to_remote && selectedConnectorId.value)
       const res = await getBridge().upsertGenusRule({
         genus_code: code,
         genus_cn: newGenusForm.genus_cn.trim(),
         genus_latin: newGenusForm.genus_latin.trim(),
         sheet_name: newGenusForm.sheet_name.trim() || code,
+        create_remote_sheet: shouldSyncSheet,
+        connector_id: selectedConnectorId.value || null,
       })
       if (res?.error) {
         appStore.showNotification(`登记新属失败: ${res.error}`, 'error')
         return
       }
+      const remoteSheetRes = res?.remote_sheet_result ?? res?.rule?.remote_sheet_result ?? null
       newGenusForm.visible = false
       const inputs = _toDraftInputsFromPlanned()
       if (newGenusForm.targetIndex >= 0 && inputs[newGenusForm.targetIndex]) {
         inputs[newGenusForm.targetIndex]!.genus_code = code
       }
       await runPlan(inputs, false)
-      appStore.showNotification(`已登记新属码 ${code} 并重新分配编号`, 'success')
+      if (remoteSheetRes && !remoteSheetRes.ok) {
+        appStore.showNotification(
+          `已登记属码 ${code}，但远程建表未完成: ${remoteSheetRes.message}`,
+          'warning'
+        )
+      } else if (remoteSheetRes?.created) {
+        appStore.showNotification(`已登记新属码 ${code} 并在远程创建标准 20 列分表`, 'success')
+      } else {
+        appStore.showNotification(`已登记新属码 ${code} 并重新分配编号`, 'success')
+      }
     } finally {
       newGenusForm.saving = false
+    }
+  }
+
+  async function createMissingRemoteSheet(info: MissingRemoteSheetInfo): Promise<void> {
+    if (!selectedConnectorId.value) {
+      appStore.showNotification('请先在顶部选择目标共享表连接器', 'warning')
+      return
+    }
+    const bridge = getBridge()
+    if (typeof bridge.createRemoteGenusSheet !== 'function') {
+      appStore.showNotification('当前运行环境不支持远程新建属表桥接', 'warning')
+      return
+    }
+    creatingRemoteSheetKey.value = info.sheet_name
+    try {
+      const res = await bridge.createRemoteGenusSheet({
+        genus_code: info.genus_code,
+        genus_cn: info.genus_cn,
+        genus_latin: info.genus_latin,
+        sheet_name: info.sheet_name,
+        connector_id: selectedConnectorId.value,
+      })
+      if (!res?.ok || res?.error) {
+        const msg = res?.message || res?.error || '创建远程属分表失败'
+        const isTimeout = msg.includes('超时') || msg.includes('AbortError')
+        remoteCommitError.value = {
+          message: msg,
+          error_code: isTimeout
+            ? 'timeout'
+            : String(res?.error_code || (msg.includes('扫码') ? 'login_required' : 'write_failed')),
+          missing_sheets: [info.sheet_name],
+          conflict_codes: [],
+        }
+        appStore.showNotification(`新建远程属表失败: ${msg}`, 'error')
+        return
+      }
+      remoteCommitError.value = null
+      await runPlan(undefined, false)
+      appStore.showNotification(res.message || `已在远端创建属分表「${info.sheet_name}」`, 'success')
+    } finally {
+      creatingRemoteSheetKey.value = ''
+    }
+  }
+
+  async function createMissingRemoteSheetByName(sheetName: string): Promise<void> {
+    const cleanName = String(sheetName || '').trim()
+    if (!cleanName) return
+    const matchedMissing = missingRemoteSheets.value.find(
+      (s) => s.sheet_name === cleanName || s.genus_code === cleanName
+    )
+    const matchedRule = rules.value.find(
+      (r) => r.sheet_name === cleanName || r.genus_code === cleanName
+    )
+    const matchedPlan = plannedItems.value.find(
+      (it) => it.sheet_name === cleanName || it.genus_code === cleanName
+    )
+    const info: MissingRemoteSheetInfo = matchedMissing ?? {
+      genus_code: matchedRule?.genus_code || matchedPlan?.genus_code || cleanName,
+      sheet_name: matchedRule?.sheet_name || matchedPlan?.sheet_name || cleanName,
+      genus_cn: matchedRule?.genus_cn || '',
+      genus_latin: matchedRule?.genus_latin || '',
+      item_count:
+        plannedItems.value.filter((it) => it.sheet_name === cleanName || it.genus_code === cleanName)
+          .length || 1,
+    }
+    await createMissingRemoteSheet(info)
+  }
+
+  async function replanAfterConflict(): Promise<void> {
+    remoteCommitError.value = null
+    await runPlan(undefined, true)
+    appStore.showNotification('已从远端刷新最新库存并重新分配编号', 'info')
+  }
+
+  async function reloginTencentDocs(): Promise<void> {
+    if (!selectedConnectorId.value) {
+      appStore.showNotification('未选择目标在线表格连接器', 'warning')
+      return
+    }
+    const bridge = getBridge()
+    if (typeof bridge.openBrowserLogin !== 'function') {
+      appStore.showNotification('请前往「数据连接器」弹窗打开扫码窗口完成登录', 'info')
+      return
+    }
+    reloggingIn.value = true
+    try {
+      const status = await bridge.openBrowserLogin(selectedConnectorId.value)
+      if (status?.logged_in) {
+        remoteCommitError.value = null
+        appStore.showNotification('腾讯文档扫码会话已更新，可重新点击确认保藏', 'success')
+      } else {
+        appStore.showNotification(status?.message || '尚未检测到登录完成，请重新尝试扫码', 'warning')
+      }
+    } finally {
+      reloggingIn.value = false
     }
   }
 
@@ -399,18 +678,130 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       appStore.showNotification('存在物理冰箱孔位冲突，请调整物理映射或改用仅逻辑入库', 'warning')
       return
     }
+    if (hasMissingRequiredFields.value) {
+      appStore.showNotification(
+        `保藏必填项未完善: ${requiredFieldErrors.value[0] || '原编号、采集地区、分离来源、宿主样本均为必填'}`,
+        'warning'
+      )
+      return
+    }
+    const effectiveSyncToRemote = Boolean(selectedConnectorId.value) && syncToRemote.value
+    const effectiveMode = effectiveSyncToRemote ? writeMode.value : 'local_fallback'
+    if (effectiveMode === 'remote_first' && hasMissingRemoteSheet.value) {
+      const missingNames = missingRemoteSheets.value.map((s) => s.sheet_name).join('、')
+      appStore.showNotification(`远程表格缺失属分表（${missingNames}），请先新建属表并同步到远程`, 'warning')
+      return
+    }
+    if (effectiveMode === 'remote_first' && hasFormatErrors.value) {
+      appStore.showNotification(
+        `格式校验未通过: ${formatValidation.value.errors[0] || '请检查红色错误条目'}`,
+        'warning'
+      )
+      return
+    }
+    remoteCommitError.value = null
     committing.value = true
     try {
       const primarySource = plannedItems.value[0]?.source_module || 'manual'
-      const res = await getBridge().commitBiobankPreservation({
+      const res = (await getBridge().commitBiobankPreservation({
         connector_id: selectedConnectorId.value || null,
         source_module: primarySource,
-        sync_to_remote: syncToRemote.value,
+        sync_to_remote: effectiveSyncToRemote,
+        write_mode: effectiveMode,
         items: plannedItems.value,
         physical_bindings: manualPhysicalBindings.value,
-      })
-      if (res?.error || !res?.batch) {
-        appStore.showNotification(`保藏提交失败: ${res?.error || '未知错误'}`, 'error')
+      })) as CommitResponseExt
+      if (res?.ok === false || res?.error || !res?.batch) {
+        const msg = res?.remote_result?.message || res?.error || '远端提交未通过，已保持本地零写入'
+        const details = res?.remote_result?.details
+        const isTimeout = msg.includes('超时') || msg.includes('AbortError')
+        const detectedCode = isTimeout
+          ? 'timeout'
+          : String(details?.error_code || (msg.includes('扫码') ? 'login_required' : ''))
+
+        if (
+          res?.partial_committed &&
+          Array.isArray(res?.committed_codes) &&
+          res.committed_codes.length > 0
+        ) {
+          const committedSet = new Set(
+            res.committed_codes.map((c) => String(c || '').trim().toUpperCase()).filter(Boolean)
+          )
+          const prevPlanned = [...plannedItems.value]
+          const committedItemsList: PreservationPlanItem[] = []
+          const remainingItems: PreservationPlanItem[] = []
+          const committedIndices: number[] = []
+
+          prevPlanned.forEach((item, idx) => {
+            const code = String(item.sample_code || '').trim().toUpperCase()
+            if (code && committedSet.has(code)) {
+              committedItemsList.push(item)
+              committedIndices.push(idx)
+            } else {
+              remainingItems.push(item)
+            }
+          })
+
+          plannedItems.value = remainingItems
+
+          const queue = strainStore.preservationQueue
+          if (queue.length === prevPlanned.length) {
+            for (let i = committedIndices.length - 1; i >= 0; i--) {
+              strainStore.removePreservationDraft(committedIndices[i]!)
+            }
+          } else if (queue.length > 0 && committedItemsList.length > 0) {
+            const usedQueueIdx = new Set<number>()
+            const indicesToRemove: number[] = []
+            for (const cItem of committedItemsList) {
+              const cOrig = String(cItem.original_code || '').trim()
+              const cLatin = String(cItem.species_latin || '').trim()
+              const cCn = String(cItem.species_cn || '').trim()
+              const matchIdx = queue.findIndex((q, qIdx) => {
+                if (usedQueueIdx.has(qIdx)) return false
+                if (cOrig && String(q.original_code || '').trim() === cOrig) return true
+                if (cLatin && String(q.species_latin || '').trim() === cLatin) return true
+                if (cCn && String(q.species_cn || '').trim() === cCn) return true
+                return false
+              })
+              if (matchIdx >= 0) {
+                usedQueueIdx.add(matchIdx)
+                indicesToRemove.push(matchIdx)
+              }
+            }
+            indicesToRemove.sort((a, b) => b - a)
+            for (const qIdx of indicesToRemove) {
+              strainStore.removePreservationDraft(qIdx)
+            }
+          }
+
+          const failedSuffix =
+            Array.isArray(res.failed_codes) && res.failed_codes.length > 0
+              ? `（未提交: ${res.failed_codes.join(', ')}）`
+              : ''
+          remoteCommitError.value = {
+            message: `已部分落盘 ${res.committed_codes.length} 株（${res.committed_codes.join(', ')}），剩余 ${remainingItems.length} 株保留等待重试${failedSuffix}：${msg}`,
+            error_code: detectedCode,
+            missing_sheets: Array.isArray(details?.missing_sheets) ? details.missing_sheets : [],
+            conflict_codes: Array.isArray(details?.conflict_codes) ? details.conflict_codes : [],
+            tsv_by_sheet: res?.tsv_by_sheet,
+            partial_committed: true,
+          }
+          await Promise.all([loadBatches(), strainStore.initFromDatabase(true)])
+          appStore.showNotification(
+            `部分菌株已落盘（${res.committed_codes.length} 株），剩余 ${remainingItems.length} 株保留等待重试：${msg}`,
+            'warning'
+          )
+          return
+        }
+
+        remoteCommitError.value = {
+          message: msg,
+          error_code: detectedCode,
+          missing_sheets: Array.isArray(details?.missing_sheets) ? details.missing_sheets : [],
+          conflict_codes: Array.isArray(details?.conflict_codes) ? details.conflict_codes : [],
+          tsv_by_sheet: res?.tsv_by_sheet,
+        }
+        appStore.showNotification(`保藏提交未通过: ${msg}`, 'error')
         return
       }
       lastCommitResult.value = res
@@ -418,6 +809,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       plannedItems.value = []
       boxBindings.value = []
       manualPhysicalBindings.value = {}
+      serverFormatValidation.value = { ok: true, errors: [], warnings: [] }
       await Promise.all([loadBatches(), strainStore.initFromDatabase(true)])
 
       const blastLinkTasks = (res.items ?? [])
@@ -460,6 +852,16 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       } else {
         appStore.showNotification(`本地保藏成功：已入库 ${res.batch.total_items} 株菌株。`, 'success')
       }
+    } catch (err) {
+      const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err)
+      const isTimeout = msg.includes('超时') || msg.includes('AbortError')
+      remoteCommitError.value = {
+        message: isTimeout ? `请求超时（${msg}），请点击「刷新远端核对状态」确认远端写入情况` : msg,
+        error_code: isTimeout ? 'timeout' : 'write_failed',
+        missing_sheets: [],
+        conflict_codes: [],
+      }
+      appStore.showNotification(`保藏提交异常: ${msg}`, 'error')
     } finally {
       committing.value = false
     }
@@ -550,6 +952,9 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       if (isOpen) {
         activeTab.value = 'plan'
         lastCommitResult.value = null
+        remoteCommitError.value = null
+        missingRemoteSheets.value = []
+        serverFormatValidation.value = { ok: true, errors: [], warnings: [] }
         boxBindings.value = []
         manualPhysicalBindings.value = {}
         await syncQueueAndInitPlan()
@@ -566,14 +971,26 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     committing,
     loadingBatches,
     retryingBatchId,
+    creatingRemoteSheetKey,
+    reloggingIn,
     strainConnectors,
     selectedConnectorId,
     syncToRemote,
+    writeMode,
     refreshRemoteBeforePlan,
     remoteRefreshed,
     remoteWarning,
     rules,
     plannedItems,
+    missingRemoteSheets,
+    formatValidation,
+    remoteCommitError,
+    hasMissingGenusMatch,
+    hasMissingRemoteSheet,
+    hasFormatErrors,
+    requiredFieldErrors,
+    hasMissingRequiredFields,
+    isFieldMissing,
     freezerOptions,
     boxBindings,
     manualPhysicalBindings,
@@ -592,6 +1009,10 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     openNewGenusCreator,
     refreshSuggestedGenusCode,
     saveNewGenusAndReplan,
+    createMissingRemoteSheet,
+    createMissingRemoteSheetByName,
+    replanAfterConflict,
+    reloginTencentDocs,
     commitPreservation,
     launchCommitTour,
     loadBatches,

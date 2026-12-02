@@ -64,6 +64,7 @@ export function useConnectorsWorkspace() {
   const checkingConnectorId = ref<string>('')
   const savingAutoSyncConnectorId = ref<string>('')
   const togglingScheduler = ref<boolean>(false)
+  const cleaningRuns = ref<boolean>(false)
 
   async function loadPlugins(): Promise<void> {
     const res = await getBridge().listBiobankPlugins()
@@ -405,6 +406,76 @@ export function useConnectorsWorkspace() {
     selectedSnapshotRun.value = null
   }
 
+  async function deleteSyncRun(run: BiobankSyncRun): Promise<void> {
+    const confirmed = await confirmDialog.confirm({
+      title: '清理同步记录与快照',
+      message: `确定要删除同步记录「${run.id}」及其本地备份快照吗？此操作不可撤销。`,
+      confirmText: '确认清理',
+      danger: true,
+    })
+    if (!confirmed) return
+
+    cleaningRuns.value = true
+    try {
+      const res = await getBridge().deleteBiobankSyncRun(run.id)
+      const err = hasBridgeError(res)
+      if (err) {
+        appStore.showNotification(`清理同步快照失败: ${err}`, 'error')
+        return
+      }
+      if (selectedSnapshotRun.value?.id === run.id || selectedSnapshot.value?.run_id === run.id) {
+        closeSnapshot()
+      }
+      await loadSyncRuns()
+      appStore.showNotification(
+        `已清理同步记录（删除 ${res.deleted_runs ?? 1} 条记录，${res.deleted_files ?? 0} 个快照文件）`,
+        'success'
+      )
+    } finally {
+      cleaningRuns.value = false
+    }
+  }
+
+  async function cleanupSyncRuns(keepLatest: number): Promise<void> {
+    const isClearAll = keepLatest === 0
+    const confirmed = await confirmDialog.confirm({
+      title: isClearAll ? '清空全部快照' : `保留最近 ${keepLatest} 条快照`,
+      message: isClearAll
+        ? '确定要清空全部同步记录与本地快照文件吗？此操作不可撤销。'
+        : `确定要清理历史同步记录与快照，仅保留最近 ${keepLatest} 条吗？此操作不可撤销。`,
+      confirmText: isClearAll ? '确认清空' : '确认清理',
+      danger: true,
+    })
+    if (!confirmed) return
+
+    cleaningRuns.value = true
+    try {
+      const res = await getBridge().cleanupBiobankSyncRuns({ keep_latest: keepLatest })
+      const err = hasBridgeError(res)
+      if (err) {
+        appStore.showNotification(`批量清理快照失败: ${err}`, 'error')
+        return
+      }
+      await loadSyncRuns()
+      const openRunId =
+        selectedSnapshotRun.value?.id ??
+        (typeof selectedSnapshot.value?.run_id === 'string' ? selectedSnapshot.value.run_id : null)
+      if (openRunId && !syncRuns.value.some((item) => item.id === openRunId)) {
+        closeSnapshot()
+      }
+      const deletedRuns = res.deleted_runs ?? 0
+      const deletedFiles = res.deleted_files ?? 0
+      appStore.showNotification(
+        deletedRuns > 0
+          ? `已清理 ${deletedRuns} 条同步记录与 ${deletedFiles} 个本地快照文件`
+          : '当前没有需要清理的同步记录',
+        deletedRuns > 0 ? 'success' : 'info'
+      )
+    } finally {
+      cleaningRuns.value = false
+    }
+  }
+
   let cleanupConnectorEvent: (() => void) | null = onEvent((type: string, rawData: unknown) => {
     const payload = (rawData || {}) as { module?: string }
     if (type === 'data_updated' && payload.module === 'biobank_connectors') {
@@ -443,6 +514,7 @@ export function useConnectorsWorkspace() {
     checkingConnectorId,
     savingAutoSyncConnectorId,
     togglingScheduler,
+    cleaningRuns,
     loadPlugins,
     loadConnectors,
     loadSyncRuns,
@@ -465,5 +537,7 @@ export function useConnectorsWorkspace() {
     handleSyncCommitted,
     openSnapshot,
     closeSnapshot,
+    deleteSyncRun,
+    cleanupSyncRuns,
   }
 }

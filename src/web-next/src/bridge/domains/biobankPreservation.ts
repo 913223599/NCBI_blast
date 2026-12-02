@@ -199,6 +199,32 @@ export interface ClaimLegacyCommitResponse {
   error?: string
 }
 
+export interface MissingRemoteSheetInfo {
+  genus_code: string
+  sheet_name: string
+  genus_cn: string
+  genus_latin: string
+  item_count: number
+}
+
+export interface PreservationFormatValidation {
+  ok: boolean
+  errors: string[]
+  warnings: string[]
+}
+
+export interface RemoteSheetCreateResult {
+  ok: boolean
+  already_exists?: boolean
+  created?: boolean
+  sheet_name?: string
+  genus_code?: string
+  header_count?: number
+  summary_registered?: string
+  error_code?: string
+  message: string
+}
+
 export interface PreservationPlanItem extends PreservationDraftInput {
   index: number
   matched: boolean
@@ -220,6 +246,9 @@ export interface PreservationPlanItem extends PreservationDraftInput {
   is_verified: string
   is_sequenced: string
   physical_binding?: PhysicalBoxBinding | null
+  missing_remote_sheet?: boolean
+  format_errors?: string[]
+  format_warnings?: string[]
 }
 
 export interface PreservationPlanResponse {
@@ -231,6 +260,9 @@ export interface PreservationPlanResponse {
   items: PreservationPlanItem[]
   freezer_options?: FreezerBindingOption[]
   box_bindings?: PhysicalBoxBinding[]
+  remote_sheet_names?: string[]
+  missing_remote_sheets?: MissingRemoteSheetInfo[]
+  format_validation?: PreservationFormatValidation
   success?: boolean
   error?: string
 }
@@ -285,19 +317,37 @@ export interface PreservationBatchItemRecord extends PreservationPlanItem {
   error_message?: string | null
 }
 
+export interface PreservationRemoteResult {
+  ok: boolean
+  verified: boolean
+  synced_codes: string[]
+  failed_codes: string[]
+  message: string
+  details?: {
+    error_code?: string | null
+    missing_sheets?: string[]
+    conflict_codes?: string[]
+    format_errors?: string[]
+    format_warnings?: string[]
+    idempotent_recovered?: boolean
+    partial_synced?: boolean
+    written_rows?: Array<Record<string, unknown>>
+  }
+}
+
 export interface PreservationCommitResponse {
-  batch?: PreservationBatchRecord
+  ok?: boolean
+  write_mode?: 'remote_first' | 'local_fallback' | string
+  partial_committed?: boolean
+  committed_codes?: string[]
+  failed_codes?: string[]
+  sequence_warnings?: string[]
+  batch?: PreservationBatchRecord | null
   items?: PreservationBatchItemRecord[]
-  label_print_payload?: LabelPrintPayload
+  label_print_payload?: LabelPrintPayload | null
   tsv_by_sheet?: Record<string, string>
   physical_tour_stops?: PreservationTourStop[]
-  remote_result?: {
-    ok: boolean
-    verified: boolean
-    synced_codes: string[]
-    failed_codes: string[]
-    message: string
-  } | null
+  remote_result?: PreservationRemoteResult | null
   success?: boolean
   error?: string
 }
@@ -313,8 +363,45 @@ export const biobankPreservationDomain = {
     genus_latin?: string
     sheet_name?: string
     notes?: string
-  }): Promise<{ rule?: GenusRuleItem; success?: boolean; error?: string }> {
-    return await apiPost('/api/biobank/preservation/genus-rules', payload)
+    create_remote_sheet?: boolean
+    connector_id?: string | null
+  }): Promise<{
+    rule?: GenusRuleItem & { remote_sheet_result?: RemoteSheetCreateResult }
+    remote_sheet_result?: RemoteSheetCreateResult | null
+    success?: boolean
+    error?: string
+  }> {
+    return await apiPost('/api/biobank/preservation/genus-rules', payload, { timeoutMs: 90_000 })
+  },
+
+  async createRemoteGenusSheet(payload: {
+    genus_code: string
+    genus_cn?: string
+    genus_latin?: string
+    sheet_name?: string
+    connector_id?: string | null
+  }): Promise<RemoteSheetCreateResult & { success?: boolean; error?: string }> {
+    return await apiPost('/api/biobank/preservation/genus-rules/create-remote-sheet', payload, {
+      timeoutMs: 90_000,
+    })
+  },
+
+  async updateRemoteStrainFields(payload: {
+    sample_code: string
+    updates: Record<string, string>
+    sheet_name?: string
+    connector_id?: string | null
+  }): Promise<{
+    ok?: boolean
+    sample_code?: string
+    remote_result?: PreservationRemoteResult
+    message?: string
+    success?: boolean
+    error?: string
+  }> {
+    return await apiPost('/api/biobank/preservation/remote-update-fields', payload, {
+      timeoutMs: 90_000,
+    })
   },
 
   async suggestGenusCode(payload: {
@@ -360,10 +447,13 @@ export const biobankPreservationDomain = {
     connector_id?: string | null
     source_module: string
     sync_to_remote: boolean
+    write_mode?: 'remote_first' | 'local_fallback'
     items: PreservationPlanItem[]
     physical_bindings?: Record<string, ManualPhysicalBindingSpec>
   }): Promise<PreservationCommitResponse> {
-    return await apiPost<PreservationCommitResponse>('/api/biobank/preservation/commit', payload)
+    return await apiPost<PreservationCommitResponse>('/api/biobank/preservation/commit', payload, {
+      timeoutMs: 90_000,
+    })
   },
 
   async previewClaimLegacyToFreezer(payload: {

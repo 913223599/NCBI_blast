@@ -255,7 +255,7 @@ def _looks_like_non_host_matrix(text: str) -> bool:
     return any(kw in cleaned for kw in _NON_HOST_MATRIX_KEYWORDS)
 
 
-_TEST_OR_AUX_SHEET_PREFIXES = ("biostation_db_test", "test_", "测试")
+_TEST_OR_AUX_SHEET_PREFIXES = ("biostation_", "test_", "测试")
 _STRAIN_ID_HEADER_KEYS = frozenset({"编号", "菌株编号", "样本编号", "sample_code", "samplecode"})
 _STRAIN_BIZ_HEADER_KEYS = frozenset(
     {

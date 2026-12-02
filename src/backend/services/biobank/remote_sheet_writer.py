@@ -1,33 +1,95 @@
 # -*- coding: utf-8 -*-
 """
-远程共享表格写回抽象接口与腾讯文档企业版浏览器安全直写器。
+远程共享表格写回抽象接口与腾讯文档结构化直写器。
 
-核心安全设计：
-1. 写前先强制导出最新工作簿，按 `保存位置` 精确对齐底部/中间预铺空行行号；
-2. 双重防覆写校核（导出现场判定 + 浏览器激活单元格编辑框内容判空）；
-3. 写入后等待自动保存提示，再关闭会话执行二次导出回读校验，确认远端已落盘。
+核心安全与主从设计：
+1. 写前严格执行实验室编码与 20 列格式规范校验；
+2. 放弃易受视口/剪贴板干扰的 UI 模拟输入，改用 `TencentDocsSheetDBSession` 实时直读网格并精准对齐
+   预铺空行（或末尾顺延行）；
+3. 支持 `allowed_sheet_names` 写保护白名单及 `sheet_name_overrides`（供沙盒副本表安全验证）；
+4. 写入前后双重判空防覆写，写入后等待云端自动保存并可选执行跨会话导出回读与字段逐项校验。
 """
 from __future__ import annotations
 
 import logging
-import time
+import re
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from pydantic import BaseModel, Field
 
 from .connectors.base import SheetMeta, TabularDataset
-from .connectors.tencent_docs_browser import (
-    TencentDocsBrowserConnector,
-    _is_login_gate_url,
-    _open_persistent_context,
-    _resolve_target_doc_url,
-    _safe_close_context,
-    _sanitize_profile_name,
+from .connectors.tencent_docs_browser import TencentDocsBrowserConnector
+from .preservation_allocator import (
+    STANDARD_PRESERVATION_HEADERS,
+    build_standard_row_values,
+    validate_preservation_field_updates,
+    validate_preservation_items_format,
 )
-from .preservation_allocator import build_standard_row_values
+from .tencent_docs_sheet_db import CellUpdate, TencentDocsSheetDBSession
 
 logger = logging.getLogger(__name__)
+
+_GENUS_CODE_RE = re.compile(r"^([A-Z]{4}|ZJ)$")
+_OPTIONAL_20TH_HEADER = "市面产品裂解测试（XXX产品+可裂解/不裂解）"
+_UPDATE_FIELD_TO_HEADER: Dict[str, str] = {
+    "标识": "标识",
+    "source_flag": "标识",
+    "种名": "种名",
+    "species": "种名",
+    "species_cn": "种名",
+    "保存位置": "保存位置",
+    "position": "保存位置",
+    "入库时间": "入库时间",
+    "storage_date": "入库时间",
+    "collection_date": "入库时间",
+    "菌株来源": "菌株来源",
+    "source": "菌株来源",
+    "country": "菌株来源",
+    "宿主样本": "宿主样本",
+    "host": "宿主样本",
+    "host_sample": "宿主样本",
+    "hostSample": "宿主样本",
+    "毒力基因": "毒力基因",
+    "virulence_genes": "毒力基因",
+    "virulenceGenes": "毒力基因",
+    "最适培养温度": "最适培养温度",
+    "growth_temp": "最适培养温度",
+    "growthTemp": "最适培养温度",
+    "选择性平板1菌落特征": "选择性平板1菌落特征",
+    "selective_plate1": "选择性平板1菌落特征",
+    "selectivePlate1": "选择性平板1菌落特征",
+    "选择性平板2菌落特征": "选择性平板2菌落特征",
+    "selective_plate2": "选择性平板2菌落特征",
+    "selectivePlate2": "选择性平板2菌落特征",
+    "氧化酶实验": "氧化酶实验",
+    "oxidase_test": "氧化酶实验",
+    "oxidaseTest": "氧化酶实验",
+    "触媒实验": "触媒实验",
+    "catalase_test": "触媒实验",
+    "catalaseTest": "触媒实验",
+    "是否验证": "是否验证",
+    "is_verified": "是否验证",
+    "isVerified": "是否验证",
+    "是否测序": "是否测序",
+    "is_sequenced": "是否测序",
+    "isSequenced": "是否测序",
+    "是否为扩增宿主": "是否为扩增宿主",
+    "is_amplification_host": "是否为扩增宿主",
+    "isAmplificationHost": "是否为扩增宿主",
+    "原编号（其他来源需填）": "原编号（其他来源需填）",
+    "original_code": "原编号（其他来源需填）",
+    "originalCode": "原编号（其他来源需填）",
+    "能否被裂解": "能否被裂解",
+    "can_be_lysed": "能否被裂解",
+    "canBeLysed": "能否被裂解",
+    "裂解phage编号": "裂解phage编号",
+    "lytic_phage_ids": "裂解phage编号",
+    "lyticPhageIds": "裂解phage编号",
+    _OPTIONAL_20TH_HEADER: _OPTIONAL_20TH_HEADER,
+    "commercial_product_lysis_test": _OPTIONAL_20TH_HEADER,
+    "commercialProductLysisTest": _OPTIONAL_20TH_HEADER,
+}
 
 
 class RemoteWriteResult(BaseModel):
@@ -55,6 +117,85 @@ class RemoteSheetWriter(ABC):
     ) -> RemoteWriteResult:
         """将待保藏菌株记录写回远端共享文档并可选执行回读校验。"""
 
+    def ensure_genus_sheet(
+        self,
+        config: Dict[str, Any],
+        secrets: Dict[str, str],
+        *,
+        genus_code: str,
+        genus_cn: str,
+        genus_latin: str = "",
+        sheet_name: Optional[str] = None,
+        include_20th_col: bool = True,
+        register_in_summary: bool = True,
+    ) -> Dict[str, Any]:
+        """在远端共享文档确认或按 20 列标准模板新建属码分表。"""
+        del (
+            config,
+            secrets,
+            genus_code,
+            genus_cn,
+            genus_latin,
+            sheet_name,
+            include_20th_col,
+            register_in_summary,
+        )
+        return {
+            "ok": False,
+            "error_code": "not_supported",
+            "message": "当前连接器暂不支持远程自动新建属分表。",
+        }
+
+    def update_strain_fields_remote(
+        self,
+        config: Dict[str, Any],
+        secrets: Dict[str, str],
+        *,
+        sheet_name: str,
+        sample_code: str,
+        updates: Dict[str, str],
+        expected_excel_row: Optional[int] = None,
+    ) -> RemoteWriteResult:
+        """按菌株编号及期望行号精准更新远端非主键业务字段。"""
+        del config, secrets, sheet_name, updates, expected_excel_row
+        return RemoteWriteResult(
+            ok=False,
+            failed_codes=[sample_code],
+            message="当前连接器暂不支持远程单字段回写。",
+            details={"error_code": "not_supported"},
+        )
+
+    def clear_strain_rows_remote(
+        self,
+        config: Dict[str, Any],
+        items: Sequence[Dict[str, Any]],
+        *,
+        scoped_sheets: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """按菌株编号精准清空远端工作表业务列（保留保存位置列，严禁物理删行）。"""
+        del config, scoped_sheets
+        if not items:
+            return {
+                "cleared_codes": [],
+                "skipped_not_found": [],
+                "failed": [],
+                "verified": True,
+            }
+        failed = [
+            {
+                "sample_code": str(it.get("sample_code") or "").strip().upper(),
+                "sheet_name": str(it.get("sheet_name") or it.get("code_genus") or "").strip(),
+                "reason": "当前连接器暂不支持远程行清理。",
+            }
+            for it in items
+        ]
+        return {
+            "cleared_codes": [],
+            "skipped_not_found": [],
+            "failed": failed,
+            "verified": False,
+        }
+
 
 def _find_header_index(headers: List[str], candidates: Tuple[str, ...]) -> Optional[int]:
     lowered = {str(h).strip().lower(): i for i, h in enumerate(headers)}
@@ -65,154 +206,594 @@ def _find_header_index(headers: List[str], candidates: Tuple[str, ...]) -> Optio
     return None
 
 
-def _resolve_sheet_write_targets(
-    sheets: List[Tuple[SheetMeta, TabularDataset]],
+def _resolve_target_sheet_name(item: Dict[str, Any], overrides: Optional[Dict[str, str]]) -> str:
+    base_name = str(item.get("sheet_name") or item.get("genus_code") or "杂菌").strip()
+    if overrides and base_name in overrides:
+        return overrides[base_name]
+    return base_name
+
+
+def _is_live_row_occupied(
+    raw_row: List[Any],
+    *,
+    code_idx: Optional[int],
+    flag_idx: Optional[int],
+    name_idx: Optional[int],
+    loc_idx: Optional[int],
+) -> bool:
+    """判断远端行是否已被实菌或示例行占用（仅预铺编号/位置而无任何业务列时视为空壳占位行）。"""
+    if code_idx is not None and code_idx < len(raw_row):
+        if str(raw_row[code_idx]).strip().startswith("示例"):
+            return True
+    if name_idx is not None and name_idx < len(raw_row):
+        if str(raw_row[name_idx]).strip():
+            return True
+    if flag_idx is not None and flag_idx < len(raw_row):
+        flag_val = str(raw_row[flag_idx]).strip()
+        if flag_val and flag_val != "-":
+            return True
+    ignored = {i for i in (code_idx, flag_idx, loc_idx) if i is not None}
+    for col_i, cell_val in enumerate(raw_row):
+        if col_i in ignored:
+            continue
+        if str(cell_val).strip():
+            return True
+    return False
+
+
+def _scan_live_sheet_for_item(
+    fmt_grid: List[List[Any]],
+    headers: List[str],
+    item: Dict[str, Any],
+    target_sheet: str,
+    reserved_rows: set[int],
+) -> Tuple[Optional[int], Optional[str]]:
+    code_idx = _find_header_index(headers, ("编号", "菌株编号", "sample_code"))
+    flag_idx = _find_header_index(headers, ("标识", "flag"))
+    name_idx = _find_header_index(headers, ("种名", "物种", "species", "name"))
+    loc_idx = _find_header_index(headers, ("保存位置", "位置", "location"))
+
+    target_pos = str(item.get("position") or "").strip().upper()
+    sample_code = str(item.get("sample_code") or "").strip().upper()
+    matched_empty_row: Optional[int] = None
+    last_filled_row = 1 if len(fmt_grid) > 1 else 0  # 默认跳过表头(0)与示例行(1)
+
+    for row_idx in range(1, len(fmt_grid)):
+        raw_row = fmt_grid[row_idx]
+        code_val = str(raw_row[code_idx]).strip().upper() if code_idx is not None and code_idx < len(raw_row) else ""
+        name_val = str(raw_row[name_idx]).strip() if name_idx is not None and name_idx < len(raw_row) else ""
+        loc_val = str(raw_row[loc_idx]).strip().upper() if loc_idx is not None and loc_idx < len(raw_row) else ""
+        occupied = _is_live_row_occupied(
+            raw_row,
+            code_idx=code_idx,
+            flag_idx=flag_idx,
+            name_idx=name_idx,
+            loc_idx=loc_idx,
+        )
+
+        if sample_code and code_val == sample_code:
+            if occupied:
+                return None, f"远端分表「{target_sheet}」中已存在编号 {sample_code}，请先刷新查新避免重复。"
+            if loc_val and target_pos and loc_val != target_pos:
+                return (
+                    None,
+                    f"分表「{target_sheet}」第 {row_idx + 1} 行已预铺编号 {sample_code}，"
+                    f"但其位置 {loc_val} 与待写位置 {target_pos} 不一致，已安全中止防错位。",
+                )
+            if row_idx not in reserved_rows:
+                matched_empty_row = row_idx
+            continue
+
+        if occupied:
+            last_filled_row = row_idx
+            if loc_val and loc_val == target_pos:
+                return (
+                    None,
+                    f"分表「{target_sheet}」第 {row_idx + 1} 行 ({target_pos}) 已被「{code_val or name_val}」占用，已安全中止防覆写。",
+                )
+            continue
+
+        if loc_val and loc_val == target_pos and row_idx not in reserved_rows:
+            if code_val:
+                return (
+                    None,
+                    f"分表「{target_sheet}」第 {row_idx + 1} 行 ({target_pos}) 已预铺其他编号 {code_val}，已安全中止防错位。",
+                )
+            if matched_empty_row is None:
+                matched_empty_row = row_idx
+
+    if matched_empty_row is None:
+        candidate = max(last_filled_row + 1, 2)
+        while candidate in reserved_rows:
+            candidate += 1
+        matched_empty_row = candidate
+    return matched_empty_row, None
+
+
+def plan_live_sheet_write_targets(
+    live_sheets: Dict[str, Dict[str, Any]],
     items: List[Dict[str, Any]],
+    *,
+    sheet_name_overrides: Optional[Dict[str, str]] = None,
 ) -> Tuple[Dict[str, List[Tuple[Dict[str, Any], int, List[str]]]], List[str]]:
     """
-    结合最新导出的多表数据，确定每条菌株应写入的真实 Excel 行号并拦截已被占用的位置。
-    返回 `(plan_by_sheet, missing_or_conflict_errors)`。
+    根据实时读取的远端网格确定每条菌株的 0-based 目标写入行号，并严防撞号与覆写。
+    返回 `(plan_by_target_sheet, errors)`。
     """
-    sheet_map: Dict[str, TabularDataset] = {meta.title.strip(): ds for meta, ds in sheets}
     plan_by_sheet: Dict[str, List[Tuple[Dict[str, Any], int, List[str]]]] = {}
     errors: List[str] = []
     used_rows_by_sheet: Dict[str, set[int]] = {}
 
     for item in items:
-        sheet_name = str(item.get("sheet_name") or item.get("genus_code") or "杂菌").strip()
-        ds = sheet_map.get(sheet_name)
-        if ds is None:
+        target_sheet = _resolve_target_sheet_name(item, sheet_name_overrides)
+        live = live_sheets.get(target_sheet)
+        if live is None:
             errors.append(
-                f"远端文档未找到工作表「{sheet_name}」，请先在在线表格新建该分表后重试或使用复制 TSV 粘贴。"
+                f"远端文档未找到工作表「{target_sheet}」，请先在在线表格新建该分表后重试或使用复制 TSV 粘贴。"
             )
             continue
 
-        code_idx = _find_header_index(ds.headers, ("编号", "菌株编号", "sample_code"))
-        name_idx = _find_header_index(ds.headers, ("种名", "物种", "species", "name"))
-        loc_idx = _find_header_index(ds.headers, ("保存位置", "位置", "location"))
-
-        target_pos = str(item.get("position") or "").strip().upper()
-        sample_code = str(item.get("sample_code") or "").strip().upper()
-        matched_empty_row: Optional[int] = None
-        last_filled_excel_row = 2  # Excel 至少有表头(1)和示例行(2)
-        already_exists = False
-        reserved_rows = used_rows_by_sheet.setdefault(sheet_name, set())
-
-        for row_offset, raw_row in enumerate(ds.rows):
-            excel_row = row_offset + 2
-            code_val = str(raw_row[code_idx]).strip().upper() if code_idx is not None and code_idx < len(raw_row) else ""
-            name_val = str(raw_row[name_idx]).strip() if name_idx is not None and name_idx < len(raw_row) else ""
-            loc_val = str(raw_row[loc_idx]).strip().upper() if loc_idx is not None and loc_idx < len(raw_row) else ""
-
-            if code_val == sample_code and sample_code:
-                already_exists = True
-                break
-            if code_val or name_val:
-                last_filled_excel_row = excel_row
-
-            if loc_val and loc_val == target_pos and excel_row not in reserved_rows:
-                if code_val or name_val:
-                    errors.append(
-                        f"分表「{sheet_name}」第 {excel_row} 行 ({target_pos}) 已被「{code_val or name_val}」占用，已安全中止防覆写。"
-                    )
-                    matched_empty_row = -1
-                    break
-                matched_empty_row = excel_row
-                break
-
-        if already_exists:
-            errors.append(f"远端分表「{sheet_name}」中已存在编号 {sample_code}，请先刷新查新避免重复。")
-            continue
-        if matched_empty_row == -1:
+        headers = list(live.get("headers") or [])
+        fmt_grid = list(live.get("formatted_grid") or [])
+        reserved_rows = used_rows_by_sheet.setdefault(target_sheet, set())
+        target_row_idx, err_msg = _scan_live_sheet_for_item(
+            fmt_grid, headers, item, target_sheet, reserved_rows
+        )
+        if err_msg or target_row_idx is None:
+            if err_msg:
+                errors.append(err_msg)
             continue
 
-        if matched_empty_row is None:
-            candidate_row = max(last_filled_excel_row + 1, int(item.get("target_excel_row") or (last_filled_excel_row + 1)))
-            while candidate_row in reserved_rows:
-                candidate_row += 1
-            matched_empty_row = candidate_row
-
-        reserved_rows.add(matched_empty_row)
-        row_values = build_standard_row_values(item, ds.headers if ds.headers else None)
-        plan_by_sheet.setdefault(sheet_name, []).append((item, matched_empty_row, row_values))
+        reserved_rows.add(target_row_idx)
+        row_values = build_standard_row_values(item, headers if headers else None)
+        plan_by_sheet.setdefault(target_sheet, []).append((item, target_row_idx, row_values))
 
     return plan_by_sheet, errors
 
 
-class TencentDocsBrowserWriter(RemoteSheetWriter):
-    """基于已认证可见/无头 Playwright 持久化会话的腾讯文档企业版直写器。"""
+def _resolve_sheet_write_targets(
+    sheets: List[Tuple[SheetMeta, TabularDataset]],
+    items: List[Dict[str, Any]],
+) -> Tuple[Dict[str, List[Tuple[Dict[str, Any], int, List[str]]]], List[str]]:
+    """兼容静态工作簿数据集的行号规划辅助（保留供既有单测直接调用）。"""
+    live_equiv: Dict[str, Dict[str, Any]] = {}
+    for meta, ds in sheets:
+        title = meta.title.strip()
+        fmt_grid = [list(ds.headers)] + [list(r) for r in ds.rows] if ds.headers else []
+        live_equiv[title] = {"headers": list(ds.headers), "formatted_grid": fmt_grid}
+    raw_plan, errors = plan_live_sheet_write_targets(live_equiv, items)
+    excel_plan: Dict[str, List[Tuple[Dict[str, Any], int, List[str]]]] = {}
+    for sheet_name, entries in raw_plan.items():
+        excel_plan[sheet_name] = [
+            (item, row_idx + 1, row_vals) for item, row_idx, row_vals in entries
+        ]
+    return excel_plan, errors
 
-    def __init__(self, browser_connector: Optional[TencentDocsBrowserConnector] = None) -> None:
-        self.connector = browser_connector or TencentDocsBrowserConnector()
 
-    def _switch_sheet_tab(self, page: Any, sheet_name: str) -> bool:
-        tabs = page.locator(".tab-bar-item-title")
-        count = tabs.count()
-        for idx in range(count):
-            loc = tabs.nth(idx)
-            text = str(loc.inner_text() or "").strip()
-            if text == sheet_name:
-                loc.scroll_into_view_if_needed(timeout=5000)
-                loc.click(timeout=5000)
-                time.sleep(0.8)
-                return True
-        return False
+def _build_template_sheet_headers(include_20th_col: bool = True) -> List[str]:
+    headers = list(STANDARD_PRESERVATION_HEADERS)
+    if include_20th_col:
+        headers.append(_OPTIONAL_20TH_HEADER)
+    return headers
 
-    def _navigate_cell(self, page: Any, cell_ref: str) -> None:
-        name_box = page.locator("input.bar-label").first
-        name_box.click(timeout=5000)
-        name_box.fill(cell_ref)
-        name_box.press("Enter")
-        time.sleep(0.3)
 
-    def _read_active_cell_text(self, page: Any) -> str:
-        editor = page.locator("#alloy-simple-text-editor").first
-        if editor.count() == 0:
-            return ""
-        return str(editor.inner_text() or "").strip()
+def _extract_conflict_codes_from_errors(plan_errors: List[str]) -> List[str]:
+    conflicts: List[str] = []
+    for err in plan_errors:
+        m = re.search(r"已存在编号\s+([A-Z0-9_-]+)", err)
+        if m:
+            code = m.group(1).upper()
+            if code not in conflicts:
+                conflicts.append(code)
+    return conflicts
 
-    def _write_row_into_sheet(self, page: Any, excel_row: int, values: List[str]) -> None:
-        self._navigate_cell(page, f"A{excel_row}")
-        existing_text = self._read_active_cell_text(page)
-        if existing_text:
-            raise RuntimeError(f"第 {excel_row} 行首格已存在内容 ({existing_text[:30]})，已中止防覆写。")
 
-        tsv_line = "\t".join(v.replace("\t", " ").replace("\r", " ").replace("\n", " ") for v in values)
-        pasted = False
-        try:
-            page.evaluate(
-                "async (txt) => { await navigator.clipboard.writeText(txt); }",
-                tsv_line,
+def _resolve_update_column_indexes(
+    headers: List[str],
+    updates: Dict[str, str],
+) -> Tuple[List[Tuple[int, str, str]], List[str]]:
+    """把入参键映射为远端真实列下标与中文标准列名，禁止修改主键编号列。"""
+    resolved: List[Tuple[int, str, str]] = []
+    unknown: List[str] = []
+    for raw_k, raw_v in updates.items():
+        clean_k = str(raw_k or "").strip()
+        if not clean_k or clean_k in {"编号", "菌株编号", "sample_code", "sampleCode"}:
+            continue
+        mapped_header = _UPDATE_FIELD_TO_HEADER.get(clean_k, clean_k)
+        col_idx = _find_header_index(headers, (mapped_header, clean_k))
+        if col_idx is None:
+            unknown.append(clean_k)
+            continue
+        resolved.append((col_idx, mapped_header, "" if raw_v is None else str(raw_v).strip()))
+    return resolved, unknown
+
+
+def _resolve_clear_target_sheet(
+    item: Dict[str, Any],
+    overrides: Optional[Dict[str, str]],
+) -> str:
+    """解析待清理行对应的目标远端工作表名，并应用沙盒覆写映射。"""
+    explicit = str(item.get("sheet_name") or "").strip()
+    if explicit:
+        base_name = explicit
+    else:
+        genus = str(item.get("code_genus") or item.get("genus_code") or "").strip().upper()
+        if not genus:
+            sample_code = str(item.get("sample_code") or "").strip().upper()
+            match = _GENUS_CODE_RE.match(sample_code[:4]) or (
+                _GENUS_CODE_RE.match("ZJ") if sample_code.startswith("ZJ") else None
             )
-            page.keyboard.press("Control+v")
-            time.sleep(0.6)
-            after_a = self._read_active_cell_text(page)
-            if after_a and values and after_a == values[0]:
-                pasted = True
+            if match:
+                genus = match.group(1)
+        base_name = "杂菌" if genus == "ZJ" else genus
+    if overrides and base_name in overrides:
+        return overrides[base_name]
+    return base_name
+
+
+def _is_example_grid_row(raw_row: Sequence[Any], code_col: int) -> bool:
+    """判断远端行是否为示例行（严禁清理）。"""
+    if code_col < 0 or code_col >= len(raw_row):
+        return False
+    cell_text = str(raw_row[code_col]).strip()
+    return cell_text.startswith("示例") or "示例:" in cell_text or "示例：" in cell_text
+
+
+def _locate_row_index_for_clear(
+    fmt_grid: List[List[Any]],
+    code_col: int,
+    clean_code: str,
+    remote_row_index: Any,
+) -> Optional[int]:
+    """按主键重定位目标行 0-based 索引（仅操作 row_idx >= 2 且非示例行）。"""
+    if len(fmt_grid) <= 2:
+        return None
+    if remote_row_index is not None and remote_row_index != "":
+        try:
+            parsed_row = int(remote_row_index)
+        except (TypeError, ValueError):
+            parsed_row = -1
+        for cand_idx in (parsed_row - 1, parsed_row):
+            if 2 <= cand_idx < len(fmt_grid):
+                row = fmt_grid[cand_idx]
+                if (
+                    not _is_example_grid_row(row, code_col)
+                    and code_col < len(row)
+                    and str(row[code_col]).strip().upper() == clean_code
+                ):
+                    return cand_idx
+
+    for r_idx in range(2, len(fmt_grid)):
+        row = fmt_grid[r_idx]
+        if _is_example_grid_row(row, code_col):
+            continue
+        if code_col < len(row) and str(row[code_col]).strip().upper() == clean_code:
+            return r_idx
+    return None
+
+
+def _clear_single_row_cells(
+    db: Any,
+    target_sheet: str,
+    row_idx: int,
+    *,
+    headers_len: int,
+    row_len: int,
+    loc_col_idx: Optional[int],
+) -> Optional[str]:
+    """分段调用 clear_range 清空除保存位置列外的全部业务列，严禁物理删行。"""
+    max_col = max(headers_len - 1, row_len - 1, len(STANDARD_PRESERVATION_HEADERS) - 1)
+    if max_col < 0:
+        return None
+    segments: List[Tuple[int, int]] = []
+    if loc_col_idx is not None and loc_col_idx >= 0:
+        if loc_col_idx > 0:
+            segments.append((0, min(loc_col_idx - 1, max_col)))
+        if loc_col_idx < max_col:
+            segments.append((loc_col_idx + 1, max_col))
+    else:
+        segments.append((0, max_col))
+
+    for start_col, end_col in segments:
+        if start_col > end_col:
+            continue
+        res = db.clear_range(target_sheet, row_idx, row_idx, start_col, end_col)
+        if not res.ok:
+            return res.error or f"清空「{target_sheet}」第 {row_idx + 1} 行列 {start_col}~{end_col} 失败"
+    return None
+
+
+class _PartialDispatchError(RuntimeError):
+    """跨表批量写入在部分分表已提交后于后续分表失败时携带已提交与全量计划记录。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        committed_rows: List[Dict[str, Any]],
+        planned_rows: List[Dict[str, Any]],
+    ) -> None:
+        super().__init__(message)
+        self.committed_rows = committed_rows
+        self.planned_rows = planned_rows
+
+
+class TencentDocsBrowserWriter(RemoteSheetWriter):
+    """基于持久化浏览器会话与 SpreadsheetApp.behaviorApi 的腾讯文档结构化安全直写器。"""
+
+    def __init__(
+        self,
+        browser_connector: Optional[TencentDocsBrowserConnector] = None,
+        *,
+        allowed_sheet_names: Optional[Set[str]] = None,
+        sheet_name_overrides: Optional[Dict[str, str]] = None,
+        session_factory: Optional[Callable[..., Any]] = None,
+    ) -> None:
+        self.connector = browser_connector or TencentDocsBrowserConnector()
+        self.allowed_sheet_names = set(allowed_sheet_names) if allowed_sheet_names is not None else None
+        self.sheet_name_overrides = dict(sheet_name_overrides or {})
+        self.session_factory = session_factory
+
+    def _effective_allowed_sheets(self, scoped_sheets: Optional[Set[str]] = None) -> Optional[Set[str]]:
+        if self.allowed_sheet_names is not None:
+            return self.allowed_sheet_names
+        if scoped_sheets:
+            return set(scoped_sheets)
+        return None
+
+    def _open_session(self, config: Dict[str, Any], *, scoped_sheets: Optional[Set[str]] = None) -> Any:
+        allowed = self._effective_allowed_sheets(scoped_sheets)
+        if self.session_factory is not None:
+            return self.session_factory(
+                config,
+                allowed_sheet_names=allowed,
+                browser_connector=self.connector,
+            )
+        return TencentDocsSheetDBSession(
+            config,
+            allowed_sheet_names=allowed,
+            browser_connector=self.connector,
+            headless=True,
+        )
+
+    def _check_login_if_live(self, config: Dict[str, Any]) -> Optional[str]:
+        if self.session_factory is not None:
+            return None
+        status = self.connector.get_login_status(config)
+        if not status.get("logged_in"):
+            return "尚未完成腾讯文档扫码登录或会话已失效，请重新扫码后再试。"
+        return None
+
+    def _verify_exported_rows(
+        self,
+        post_sheets: List[Tuple[SheetMeta, TabularDataset]],
+        written_rows: List[Dict[str, Any]],
+    ) -> Tuple[List[str], List[str], List[str]]:
+        sheet_map = {meta.title.strip(): ds for meta, ds in post_sheets}
+        synced: List[str] = []
+        failed: List[str] = []
+        mismatches: List[str] = []
+
+        for w in written_rows:
+            code = str(w["sample_code"]).strip().upper()
+            target_sheet = str(w["sheet_name"]).strip()
+            ds = sheet_map.get(target_sheet)
+            if ds is None:
+                failed.append(code)
+                mismatches.append(f"导出未找到工作表 {target_sheet}")
+                continue
+
+            c_idx = _find_header_index(ds.headers, ("编号", "菌株编号", "sample_code"))
+            f_idx = _find_header_index(ds.headers, ("标识", "flag"))
+            s_idx = _find_header_index(ds.headers, ("种名", "物种", "species"))
+            p_idx = _find_header_index(ds.headers, ("保存位置", "位置", "location"))
+            matched_row = None
+            if c_idx is not None:
+                for row in ds.rows:
+                    if c_idx < len(row) and str(row[c_idx]).strip().upper() == code:
+                        matched_row = row
+                        break
+
+            if matched_row is None:
+                failed.append(code)
+                mismatches.append(f"{code} 未在远端工作表「{target_sheet}」中找到")
+                continue
+
+            exp_pos = str(w["position"]).strip().upper()
+            exp_species = str(w["species"]).strip()
+            exp_flag = str(w["source_flag"]).strip()
+            got_pos = str(matched_row[p_idx]).strip().upper() if p_idx is not None and p_idx < len(matched_row) else ""
+            got_species = str(matched_row[s_idx]).strip() if s_idx is not None and s_idx < len(matched_row) else ""
+            got_flag = str(matched_row[f_idx]).strip() if f_idx is not None and f_idx < len(matched_row) else ""
+
+            if got_pos != exp_pos or (exp_species and got_species != exp_species) or (exp_flag and got_flag != exp_flag):
+                failed.append(code)
+                mismatches.append(
+                    f"{code} 字段核对不一致: pos={got_pos}/{exp_pos}, species={got_species}/{exp_species}, flag={got_flag}/{exp_flag}"
+                )
+            else:
+                synced.append(code)
+
+        return synced, failed, mismatches
+
+    def _export_and_verify(
+        self,
+        config: Dict[str, Any],
+        written_rows: List[Dict[str, Any]],
+        format_warnings: List[str],
+        *,
+        idempotent_recovered: bool = False,
+    ) -> RemoteWriteResult:
+        attempted_codes = [w["sample_code"] for w in written_rows]
+        try:
+            post_sheets = self.connector._export_sheets_with_browser(config, force_refresh=True)
         except Exception as exc:
-            logger.debug("剪贴板直贴写入未生效，将改用单元格逐格输入: %s", exc)
+            return RemoteWriteResult(
+                ok=False,
+                verified=False,
+                failed_codes=attempted_codes,
+                message=f"已写入远端但跨会话导出回读校验失败: {exc}",
+                details={
+                    "error_code": "verify_failed",
+                    "partial_synced": False,
+                    "written_rows": written_rows,
+                },
+            )
 
-        if not pasted:
-            self._navigate_cell(page, f"A{excel_row}")
-            for col_i, val in enumerate(values):
-                if col_i > 0:
-                    page.keyboard.press("Tab")
-                    time.sleep(0.08)
-                if val:
-                    page.keyboard.type(val, delay=5)
-                    time.sleep(0.05)
-            page.keyboard.press("Enter")
-            time.sleep(0.4)
+        synced, failed, mismatches = self._verify_exported_rows(post_sheets, written_rows)
+        ok = len(failed) == 0
+        partial_synced = bool(synced and failed)
+        if ok:
+            suffix = "（经跨会话幂等复核确认已落盘）" if idempotent_recovered else ""
+            msg = f"已写入并通过跨会话导出逐字段校验 {len(synced)} 条记录{suffix}。"
+        elif partial_synced:
+            msg = (
+                f"部分分表/记录已写入成功 ({', '.join(synced)})，部分失败 ({', '.join(failed)}): "
+                f"{'; '.join(mismatches[:2])}"
+            )
+        else:
+            msg = f"部分记录跨会话校验失败 ({', '.join(failed)}): {'; '.join(mismatches[:2])}"
+        error_code = None if ok else ("partial_verify_failed" if synced else "verify_failed")
+        return RemoteWriteResult(
+            ok=ok,
+            verified=ok,
+            synced_codes=synced,
+            failed_codes=failed,
+            message=msg,
+            details={
+                "error_code": error_code,
+                "partial_synced": partial_synced,
+                "idempotent_recovered": idempotent_recovered and ok,
+                "written_rows": written_rows,
+                "mismatches": mismatches,
+                "format_warnings": format_warnings,
+            },
+        )
 
-    def _wait_for_saved_tip(self, page: Any, timeout_sec: float = 10.0) -> None:
-        deadline = time.monotonic() + timeout_sec
-        tip_loc = page.locator("#status-tips-content").first
-        while time.monotonic() < deadline:
-            if tip_loc.count() > 0:
-                txt = str(tip_loc.inner_text() or "").strip().lower()
-                if any(kw in txt for kw in ("已保存", "saved", "just now", "刚刚", "few seconds")):
-                    return
-            time.sleep(0.5)
+    def _stage_plan_updates(
+        self,
+        db: Any,
+        live_sheets: Dict[str, Dict[str, Any]],
+        plan_by_sheet: Dict[str, List[Tuple[Dict[str, Any], int, List[str]]]],
+    ) -> Tuple[List[Tuple[str, List[CellUpdate], List[Dict[str, Any]]]], List[Dict[str, Any]]]:
+        staged_batches: List[Tuple[str, List[CellUpdate], List[Dict[str, Any]]]] = []
+        planned_rows: List[Dict[str, Any]] = []
+        for sheet_name, entries in plan_by_sheet.items():
+            headers = list(live_sheets[sheet_name].get("headers") or [])
+            found_code_col = _find_header_index(headers, ("编号", "菌株编号", "sample_code"))
+            found_name_col = _find_header_index(headers, ("种名", "物种", "species", "name"))
+            date_col = _find_header_index(headers, ("入库时间", "日期", "collection_date", "storage_date"))
+            code_col = found_code_col if found_code_col is not None else 0
+            name_col = found_name_col if found_name_col is not None else 2
+            cell_updates: List[CellUpdate] = []
+            sheet_written: List[Dict[str, Any]] = []
+            for item, row_idx, row_values in entries:
+                expected_code = str(item.get("sample_code") or "").strip().upper()
+                c_live = db.read_cell_live(sheet_name, row_idx, code_col)
+                n_live = db.read_cell_live(sheet_name, row_idx, name_col)
+                c_txt = str(c_live.get("display") or "").strip().upper()
+                n_txt = str(n_live.get("display") or "").strip()
+                d_txt = ""
+                if date_col is not None:
+                    d_live = db.read_cell_live(sheet_name, row_idx, date_col)
+                    d_txt = str(d_live.get("display") or "").strip()
+                if n_txt or d_txt or (c_txt and c_txt != expected_code):
+                    raise RuntimeError(
+                        f"分表「{sheet_name}」第 {row_idx + 1} 行在写入前已被并发占用，已安全中止防覆写。"
+                    )
+                for col_idx, val in enumerate(row_values):
+                    if val != "":
+                        cell_updates.append(CellUpdate(row=row_idx, col=col_idx, value=val))
+                sheet_written.append(
+                    {
+                        "sheet_name": sheet_name,
+                        "excel_row": row_idx + 1,
+                        "sample_code": str(item.get("sample_code") or "").strip().upper(),
+                        "source_flag": str(item.get("source_flag") or "-").strip() or "-",
+                        "species": str(row_values[name_col] if name_col < len(row_values) else ""),
+                        "position": str(item.get("position") or "").strip().upper(),
+                    }
+                )
+            staged_batches.append((sheet_name, cell_updates, sheet_written))
+            planned_rows.extend(sheet_written)
+        return staged_batches, planned_rows
+
+    def _dispatch_plan_updates(
+        self,
+        db: Any,
+        live_sheets: Dict[str, Dict[str, Any]],
+        plan_by_sheet: Dict[str, List[Tuple[Dict[str, Any], int, List[str]]]],
+    ) -> Tuple[List[Dict[str, Any]], bool]:
+        staged_batches, planned_rows = self._stage_plan_updates(db, live_sheets, plan_by_sheet)
+        written_rows: List[Dict[str, Any]] = []
+        dispatched = False
+        for sheet_name, cell_updates, sheet_written in staged_batches:
+            try:
+                res = db.batch_set_cells(sheet_name, cell_updates)
+                if not res.ok:
+                    raise RuntimeError(res.error or f"工作表「{sheet_name}」结构化写回失败")
+            except Exception as exc:
+                if written_rows:
+                    raise _PartialDispatchError(
+                        str(exc),
+                        committed_rows=list(written_rows),
+                        planned_rows=planned_rows,
+                    ) from exc
+                raise
+            dispatched = True
+            written_rows.extend(sheet_written)
+        return written_rows, dispatched
+
+    def _handle_write_exception(
+        self,
+        config: Dict[str, Any],
+        items: List[Dict[str, Any]],
+        exc: Exception,
+        *,
+        written_rows: List[Dict[str, Any]],
+        dispatched: bool,
+        verify_after_write: bool,
+        format_warnings: List[str],
+    ) -> RemoteWriteResult:
+        partial_committed = getattr(exc, "committed_rows", None)
+        partial_planned = getattr(exc, "planned_rows", None)
+        rows_to_verify = list(partial_planned or partial_committed or written_rows)
+        has_dispatched = dispatched or bool(partial_committed)
+        if has_dispatched and rows_to_verify and verify_after_write:
+            recovered = self._export_and_verify(
+                config,
+                rows_to_verify,
+                format_warnings,
+                idempotent_recovered=True,
+            )
+            if recovered.ok or recovered.details.get("partial_synced"):
+                return recovered
+        if partial_committed:
+            synced_codes = [str(r.get("sample_code") or "").upper() for r in partial_committed]
+            synced_set = set(synced_codes)
+            failed_codes = [
+                str(it.get("sample_code") or "").upper()
+                for it in items
+                if str(it.get("sample_code") or "").upper() not in synced_set
+            ]
+            return RemoteWriteResult(
+                ok=False,
+                verified=False,
+                synced_codes=synced_codes,
+                failed_codes=failed_codes,
+                message=f"部分分表写入后远端结构化写入中断: {exc}",
+                details={
+                    "error_code": "partial_verify_failed" if verify_after_write else "write_failed",
+                    "partial_synced": True,
+                    "written_rows": partial_committed,
+                },
+            )
+        return RemoteWriteResult(
+            ok=False,
+            failed_codes=[str(it.get("sample_code") or "") for it in items],
+            message=f"远端结构化写入未完成: {exc}",
+            details={"error_code": "write_failed"},
+        )
 
     def write_strain_items(
         self,
@@ -226,131 +807,782 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
         if not items:
             return RemoteWriteResult(ok=True, verified=True, message="没有需要写回远端的记录。")
 
-        status = self.connector.get_login_status(config)
-        if not status.get("logged_in"):
+        fmt_check = validate_preservation_items_format(items)
+        if not fmt_check["ok"]:
             return RemoteWriteResult(
                 ok=False,
                 failed_codes=[str(it.get("sample_code") or "") for it in items],
-                message="尚未完成腾讯文档扫码登录或会话已失效，请重新扫码后再试（可使用一键复制 TSV 兜底）。",
+                message="; ".join(fmt_check["errors"][:3]),
+                details={
+                    "error_code": "format_invalid",
+                    "format_errors": fmt_check["errors"],
+                    "format_warnings": fmt_check["warnings"],
+                },
             )
 
+        login_err = self._check_login_if_live(config)
+        if login_err:
+            return RemoteWriteResult(
+                ok=False,
+                failed_codes=[str(it.get("sample_code") or "") for it in items],
+                message=login_err,
+                details={"error_code": "login_required"},
+            )
+
+        target_sheets = sorted({_resolve_target_sheet_name(it, self.sheet_name_overrides) for it in items})
+        written_rows: List[Dict[str, Any]] = []
+        dispatched = False
+        save_uncertain = False
+
         try:
-            pre_sheets = self.connector._export_sheets_with_browser(config, force_refresh=True)
+            with self._open_session(config) as db:
+                available_titles = {s["title"] for s in db.list_sheets_live()}
+                missing_sheets = [t for t in target_sheets if t not in available_titles]
+                if missing_sheets:
+                    return RemoteWriteResult(
+                        ok=False,
+                        failed_codes=[str(it.get("sample_code") or "") for it in items],
+                        message=f"远端文档缺少属分表: {', '.join(missing_sheets)}，请先新建对应属表并同步到远程。",
+                        details={
+                            "error_code": "missing_sheets",
+                            "missing_sheets": missing_sheets,
+                            "format_warnings": fmt_check["warnings"],
+                        },
+                    )
+
+                live_sheets = {tname: db.read_sheet_live(tname) for tname in target_sheets}
+                truncated_sheets = [
+                    tname for tname, live in live_sheets.items() if live.get("truncated")
+                ]
+                if truncated_sheets:
+                    return RemoteWriteResult(
+                        ok=False,
+                        failed_codes=[str(it.get("sample_code") or "") for it in items],
+                        message=(
+                            f"工作表「{', '.join(truncated_sheets)}」行数超过单次扫描上限，"
+                            "已安全中止写入以防遗漏重复编号或占位行。"
+                        ),
+                        details={
+                            "error_code": "write_failed",
+                            "truncated_sheets": truncated_sheets,
+                            "format_warnings": fmt_check["warnings"],
+                        },
+                    )
+
+                plan_by_sheet, plan_errors = plan_live_sheet_write_targets(
+                    live_sheets,
+                    items,
+                    sheet_name_overrides=self.sheet_name_overrides,
+                )
+                if plan_errors:
+                    conflicts = _extract_conflict_codes_from_errors(plan_errors)
+                    return RemoteWriteResult(
+                        ok=False,
+                        failed_codes=[str(it.get("sample_code") or "") for it in items],
+                        message="; ".join(plan_errors[:3]),
+                        details={
+                            "error_code": "code_conflict" if conflicts else "write_failed",
+                            "conflict_codes": conflicts,
+                            "errors": plan_errors,
+                            "format_warnings": fmt_check["warnings"],
+                        },
+                    )
+
+                written_rows, dispatched = self._dispatch_plan_updates(db, live_sheets, plan_by_sheet)
+                save_state = db.wait_until_saved(timeout_sec=12.0)
+                if not save_state.get("saved"):
+                    save_uncertain = True
+                    logger.warning("远端保存提示等待超时，将通过跨会话导出执行幂等复核: %s", save_state)
         except Exception as exc:
-            logger.error("写前拉取远端工作簿失败: %s", exc)
-            return RemoteWriteResult(
-                ok=False,
-                failed_codes=[str(it.get("sample_code") or "") for it in items],
-                message=f"写前拉取远端工作簿失败: {exc}",
+            logger.error("腾讯文档结构化写回中断: %s", exc)
+            return self._handle_write_exception(
+                config,
+                items,
+                exc,
+                written_rows=written_rows,
+                dispatched=dispatched,
+                verify_after_write=verify_after_write,
+                format_warnings=fmt_check["warnings"],
             )
 
-        plan_by_sheet, plan_errors = _resolve_sheet_write_targets(pre_sheets, items)
-        if plan_errors:
-            return RemoteWriteResult(
-                ok=False,
-                failed_codes=[str(it.get("sample_code") or "") for it in items],
-                message="; ".join(plan_errors[:3]),
-                details={"errors": plan_errors},
-            )
-
-        try:
-            from playwright.sync_api import sync_playwright  # type: ignore[import-untyped]
-        except ImportError as exc:
-            return RemoteWriteResult(
-                ok=False,
-                failed_codes=[str(it.get("sample_code") or "") for it in items],
-                message=f"缺少 Playwright 运行时: {exc}",
-            )
-
-        from src.utils.headless_browser_manager import get_launch_options
-
-        target_url = _resolve_target_doc_url(config)
-        profile_name = _sanitize_profile_name(config.get("profile_name"))
-        profile_dir = self.connector.get_profile_dir(profile_name)
-        report = self.connector._ensure_browser_ready()
-        raw_opts = get_launch_options(headless_override=True)
-
-        attempted_codes: List[str] = []
-        try:
-            with sync_playwright() as p:
-                context = _open_persistent_context(p, profile_dir, report, raw_opts, headless=True)
-                try:
-                    try:
-                        context.grant_permissions(["clipboard-read", "clipboard-write"], origin=target_url)
-                    except Exception as perm_exc:
-                        logger.debug("授予剪贴板权限忽略异常: %s", perm_exc)
-
-                    page = context.pages[0] if context.pages else context.new_page()
-                    page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
-                    page.wait_for_selector(".menu-button-file", timeout=15000)
-                    time.sleep(1.8)
-
-                    if _is_login_gate_url(page.url):
-                        return RemoteWriteResult(
-                            ok=False,
-                            failed_codes=[str(it.get("sample_code") or "") for it in items],
-                            message="腾讯文档登录会话已失效，请重新打开浏览器扫码登录。",
-                        )
-
-                    for sheet_name, entries in plan_by_sheet.items():
-                        if not self._switch_sheet_tab(page, sheet_name):
-                            raise RuntimeError(f"未能切换到远端工作表页签「{sheet_name}」")
-                        for item, excel_row, row_values in entries:
-                            self._write_row_into_sheet(page, excel_row, row_values)
-                            attempted_codes.append(str(item.get("sample_code") or ""))
-
-                    self._wait_for_saved_tip(page, timeout_sec=10.0)
-                    time.sleep(1.5)
-                finally:
-                    _safe_close_context(context)
-        except Exception as exc:
-            logger.error("腾讯文档浏览器写入过程中断: %s", exc)
-            all_codes = [str(it.get("sample_code") or "") for it in items]
-            return RemoteWriteResult(
-                ok=False,
-                failed_codes=all_codes,
-                message=f"浏览器写回未完成: {exc}",
-            )
-
+        attempted_codes = [w["sample_code"] for w in written_rows]
         if not verify_after_write:
             return RemoteWriteResult(
                 ok=True,
                 verified=False,
                 synced_codes=attempted_codes,
-                message=f"已向远端写入 {len(attempted_codes)} 条菌株记录。",
+                message=f"已通过结构化通道写入 {len(attempted_codes)} 条菌株记录。",
+                details={"written_rows": written_rows, "format_warnings": fmt_check["warnings"]},
+            )
+
+        return self._export_and_verify(
+            config, written_rows, fmt_check["warnings"], idempotent_recovered=save_uncertain
+        )
+
+    def _register_genus_in_summary(
+        self,
+        db: Any,
+        *,
+        code: str,
+        genus_cn: str,
+        existing_titles: Set[str],
+    ) -> str:
+        """在远端 `编码汇总` 工作表前两列查重并安全追加属名与属码，绝不触碰第 2 列及以后。"""
+        if "编码汇总" not in existing_titles:
+            return "summary_missing"
+        sum_live = db.read_sheet_live("编码汇总", max_cols=2)
+        if sum_live.get("truncated"):
+            logger.warning("远端「编码汇总」行数超过单次扫描上限，跳过自动登记属码 %s。", code)
+            return "summary_truncated"
+        fmt_grid = list(sum_live.get("formatted_grid") or [])
+        last_non_empty_row = -1
+        if fmt_grid:
+            r0 = fmt_grid[0]
+            r0_c0 = str(r0[0]).strip() if len(r0) > 0 else ""
+            r0_c1 = str(r0[1]).strip() if len(r0) > 1 else ""
+            if r0_c0 or r0_c1:
+                last_non_empty_row = 0
+
+        for row_idx in range(1, len(fmt_grid)):
+            row = fmt_grid[row_idx]
+            c0 = str(row[0]).strip() if len(row) > 0 else ""
+            c1 = str(row[1]).strip() if len(row) > 1 else ""
+            if c1.upper() == code:
+                return "already_exists"
+            if c0 or c1:
+                last_non_empty_row = row_idx
+
+        target_r = last_non_empty_row + 1
+        c0_live = db.read_cell_live("编码汇总", target_r, 0)
+        c1_live = db.read_cell_live("编码汇总", target_r, 1)
+        if str(c0_live.get("display") or "").strip() or str(c1_live.get("display") or "").strip():
+            logger.warning("编码汇总第 %d 行前两列已被占用，跳过写入防覆写。", target_r + 1)
+            return "conflict_aborted"
+
+        sum_res = db.batch_set_cells(
+            "编码汇总",
+            [
+                CellUpdate(row=target_r, col=0, value=str(genus_cn or "").strip()),
+                CellUpdate(row=target_r, col=1, value=code),
+            ],
+        )
+        if not sum_res.ok:
+            logger.warning("写入编码汇总第 %d 行失败: %s", target_r + 1, sum_res.error)
+            return "write_failed"
+        db.wait_until_saved(timeout_sec=12.0)
+        return "inserted"
+
+    def ensure_genus_sheet(
+        self,
+        config: Dict[str, Any],
+        secrets: Dict[str, str],
+        *,
+        genus_code: str,
+        genus_cn: str,
+        genus_latin: str = "",
+        sheet_name: Optional[str] = None,
+        include_20th_col: bool = True,
+        register_in_summary: bool = True,
+    ) -> Dict[str, Any]:
+        del secrets
+        code = str(genus_code or "").strip().upper()
+        if not _GENUS_CODE_RE.match(code):
+            return {"ok": False, "error_code": "format_invalid", "message": "属码必须为 4 位大写字母或 ZJ。"}
+        default_title = "杂菌" if code == "ZJ" else code
+        target_sheet = self.sheet_name_overrides.get(default_title) or (
+            str(sheet_name or default_title).strip() or default_title
+        )
+        if target_sheet == "编码汇总":
+            return {"ok": False, "error_code": "forbidden_sheet", "message": "禁止覆盖或创建汇总表。"}
+
+        login_err = self._check_login_if_live(config)
+        if login_err:
+            return {"ok": False, "error_code": "login_required", "message": login_err}
+
+        allow_summary_write = (
+            self.allowed_sheet_names is None or "编码汇总" in self.allowed_sheet_names
+        )
+        use_summary_scope = register_in_summary and allow_summary_write
+        scoped_sheets = {target_sheet, "编码汇总"} if use_summary_scope else {target_sheet}
+
+        headers = _build_template_sheet_headers(include_20th_col=include_20th_col)
+        example_species = f"{(genus_latin or genus_cn).strip() or code} example"
+        example_row = [f"示例：{code}0000", "-", example_species, f"{code}-AA-00~00", "2026-01-01"]
+        summary_registered = "skipped"
+
+        try:
+            with self._open_session(config, scoped_sheets=scoped_sheets) as db:
+                existing_titles = {s["title"] for s in db.list_sheets_live()}
+                if target_sheet in existing_titles:
+                    return {
+                        "ok": True,
+                        "already_exists": True,
+                        "created": False,
+                        "sheet_name": target_sheet,
+                        "genus_code": code,
+                        "summary_registered": (
+                            "skipped_by_whitelist"
+                            if (register_in_summary and not allow_summary_write)
+                            else "skipped"
+                        ),
+                        "message": f"远端分表「{target_sheet}」已存在。",
+                    }
+                create_res = db.create_sheet(target_sheet, row_count=200, col_count=max(24, len(headers)))
+                if not create_res.ok:
+                    return {
+                        "ok": False,
+                        "error_code": "write_failed",
+                        "message": create_res.error or f"创建远端分表「{target_sheet}」失败。",
+                    }
+                updates = [CellUpdate(row=0, col=c_idx, value=val) for c_idx, val in enumerate(headers)]
+                updates.extend(CellUpdate(row=1, col=c_idx, value=val) for c_idx, val in enumerate(example_row))
+                fill_res = db.batch_set_cells(target_sheet, updates)
+                if not fill_res.ok:
+                    return {
+                        "ok": False,
+                        "error_code": "write_failed",
+                        "message": fill_res.error or f"写入分表「{target_sheet}」标准表头失败。",
+                    }
+                db.set_freeze(target_sheet, row_count=1)
+                db.wait_until_saved(timeout_sec=12.0)
+
+                if not register_in_summary:
+                    summary_registered = "skipped"
+                elif not allow_summary_write:
+                    summary_registered = "skipped_by_whitelist"
+                else:
+                    summary_registered = self._register_genus_in_summary(
+                        db,
+                        code=code,
+                        genus_cn=genus_cn,
+                        existing_titles=existing_titles,
+                    )
+        except Exception as exc:
+            logger.error("新建远端属分表失败 (%s): %s", target_sheet, exc)
+            return {"ok": False, "error_code": "write_failed", "message": f"新建远端属分表失败: {exc}"}
+
+        if self.session_factory is None:
+            try:
+                self.connector._export_sheets_with_browser(config, force_refresh=True)
+            except Exception as exc:
+                logger.warning("新建属分表后刷新缓存失败（不影响已创建的远端工作表）: %s", exc)
+
+        return {
+            "ok": True,
+            "already_exists": False,
+            "created": True,
+            "sheet_name": target_sheet,
+            "genus_code": code,
+            "header_count": len(headers),
+            "summary_registered": summary_registered,
+            "message": f"已在远端创建标准 {len(headers)} 列属分表「{target_sheet}」。",
+        }
+
+    @staticmethod
+    def _locate_row_and_build_deltas(
+        fmt_grid: List[List[Any]],
+        code_col: int,
+        clean_code: str,
+        col_specs: List[Tuple[int, str, str]],
+        expected_excel_row: Optional[int],
+    ) -> Tuple[Optional[int], List[CellUpdate], Dict[str, str]]:
+        row_idx: Optional[int] = None
+        if expected_excel_row is not None and expected_excel_row >= 2:
+            cand_idx = expected_excel_row - 1
+            if cand_idx < len(fmt_grid) and code_col < len(fmt_grid[cand_idx]):
+                if str(fmt_grid[cand_idx][code_col]).strip().upper() == clean_code:
+                    row_idx = cand_idx
+        if row_idx is None:
+            for idx in range(1, len(fmt_grid)):
+                row = fmt_grid[idx]
+                if code_col < len(row) and str(row[code_col]).strip().upper() == clean_code:
+                    row_idx = idx
+                    break
+        if row_idx is None:
+            return None, [], {}
+
+        delta_updates: List[CellUpdate] = []
+        updated_headers: Dict[str, str] = {}
+        cur_row = fmt_grid[row_idx]
+        for col_idx, hdr_name, new_val in col_specs:
+            cur_val = str(cur_row[col_idx]).strip() if col_idx < len(cur_row) else ""
+            if cur_val != new_val:
+                delta_updates.append(CellUpdate(row=row_idx, col=col_idx, value=new_val))
+                updated_headers[hdr_name] = new_val
+        return row_idx, delta_updates, updated_headers
+
+    def update_strain_fields_remote(
+        self,
+        config: Dict[str, Any],
+        secrets: Dict[str, str],
+        *,
+        sheet_name: str,
+        sample_code: str,
+        updates: Dict[str, str],
+        expected_excel_row: Optional[int] = None,
+    ) -> RemoteWriteResult:
+        del secrets
+        clean_code = str(sample_code or "").strip().upper()
+        base_sheet = str(sheet_name or "").strip()
+        target_sheet = self.sheet_name_overrides.get(base_sheet, base_sheet)
+        if not clean_code or not target_sheet:
+            return RemoteWriteResult(
+                ok=False,
+                failed_codes=[clean_code],
+                message="目标分表与菌株编号不能为空。",
+                details={"error_code": "format_invalid"},
+            )
+
+        code_prefix_match = re.match(r"^([A-Z]{4}|ZJ)", clean_code)
+        derived_genus = code_prefix_match.group(1) if code_prefix_match else ""
+        fmt_res = validate_preservation_field_updates(updates, genus_code=derived_genus)
+        if not fmt_res["ok"]:
+            errors = list(fmt_res["errors"])
+            return RemoteWriteResult(
+                ok=False,
+                failed_codes=[clean_code],
+                message="; ".join(errors[:3]),
+                details={"error_code": "format_invalid", "format_errors": errors},
+            )
+
+        login_err = self._check_login_if_live(config)
+        if login_err:
+            return RemoteWriteResult(
+                ok=False,
+                failed_codes=[clean_code],
+                message=login_err,
+                details={"error_code": "login_required"},
+            )
+
+        updated_headers: Dict[str, str] = {}
+        resolved_excel_row = 0
+        try:
+            with self._open_session(config, scoped_sheets={target_sheet}) as db:
+                available = {s["title"] for s in db.list_sheets_live()}
+                if target_sheet not in available:
+                    return RemoteWriteResult(
+                        ok=False,
+                        failed_codes=[clean_code],
+                        message=f"远端未找到工作表「{target_sheet}」。",
+                        details={"error_code": "missing_sheets", "missing_sheets": [target_sheet]},
+                    )
+                live = db.read_sheet_live(target_sheet)
+                if live.get("truncated"):
+                    return RemoteWriteResult(
+                        ok=False,
+                        failed_codes=[clean_code],
+                        message=(
+                            f"工作表「{target_sheet}」行数超过单次扫描上限，"
+                            "已安全中止定位与写入以防遗漏。"
+                        ),
+                        details={"error_code": "write_failed", "truncated_sheets": [target_sheet]},
+                    )
+                headers = list(live.get("headers") or [])
+                fmt_grid = list(live.get("formatted_grid") or [])
+                code_col = _find_header_index(headers, ("编号", "菌株编号", "sample_code"))
+                if code_col is None:
+                    raise RuntimeError(f"工作表「{target_sheet}」缺少编号列。")
+
+                col_specs, unknown_cols = _resolve_update_column_indexes(headers, updates)
+                if unknown_cols:
+                    return RemoteWriteResult(
+                        ok=False,
+                        failed_codes=[clean_code],
+                        message=f"远端工作表未包含目标列: {', '.join(unknown_cols)}",
+                        details={"error_code": "format_invalid", "unknown_columns": unknown_cols},
+                    )
+                if not col_specs:
+                    return RemoteWriteResult(
+                        ok=True,
+                        verified=True,
+                        synced_codes=[clean_code],
+                        message="没有需要变更的非主键字段。",
+                    )
+
+                row_idx, delta_updates, updated_headers = self._locate_row_and_build_deltas(
+                    fmt_grid, code_col, clean_code, col_specs, expected_excel_row
+                )
+                if row_idx is None:
+                    return RemoteWriteResult(
+                        ok=False,
+                        failed_codes=[clean_code],
+                        message=f"远端工作表「{target_sheet}」未找到编号 {clean_code}。",
+                        details={"error_code": "row_not_found"},
+                    )
+
+                resolved_excel_row = row_idx + 1
+                if not delta_updates:
+                    return RemoteWriteResult(
+                        ok=True,
+                        verified=True,
+                        synced_codes=[clean_code],
+                        message="远端数值与修改内容已一致，无需重复写入。",
+                        details={"excel_row": resolved_excel_row, "updated_fields": {}},
+                    )
+                write_res = db.batch_set_cells(target_sheet, delta_updates)
+                if not write_res.ok:
+                    raise RuntimeError(write_res.error or "更新远端单元格失败")
+                db.wait_until_saved(timeout_sec=12.0)
+        except Exception as exc:
+            logger.error("远端单字段更新失败 (%s/%s): %s", target_sheet, clean_code, exc)
+            return RemoteWriteResult(
+                ok=False,
+                failed_codes=[clean_code],
+                message=f"远端字段更新失败: {exc}",
+                details={"error_code": "write_failed"},
             )
 
         try:
             post_sheets = self.connector._export_sheets_with_browser(config, force_refresh=True)
+            ds = next((d for m, d in post_sheets if m.title.strip() == target_sheet), None)
+            if ds is not None:
+                c_idx = _find_header_index(ds.headers, ("编号", "菌株编号", "sample_code"))
+                matched = next(
+                    (r for r in ds.rows if c_idx is not None and c_idx < len(r) and str(r[c_idx]).strip().upper() == clean_code),
+                    None,
+                )
+                if matched is None:
+                    raise RuntimeError(f"跨会话导出未找到 {clean_code}")
+                for hdr_name, exp_val in updated_headers.items():
+                    h_idx = _find_header_index(ds.headers, (hdr_name,))
+                    got_val = str(matched[h_idx]).strip() if h_idx is not None and h_idx < len(matched) else ""
+                    if got_val != exp_val:
+                        raise RuntimeError(f"列「{hdr_name}」回读值 {got_val!r} 与预期 {exp_val!r} 不一致")
         except Exception as exc:
             return RemoteWriteResult(
                 ok=False,
                 verified=False,
-                failed_codes=attempted_codes,
-                message=f"已发送写入指令但二次导出校验失败: {exc}",
+                failed_codes=[clean_code],
+                message=f"远端已写入但回读核对未通过: {exc}",
+                details={"error_code": "verify_failed", "excel_row": resolved_excel_row},
             )
 
-        remote_codes: set[str] = set()
-        for _meta, ds in post_sheets:
+        return RemoteWriteResult(
+            ok=True,
+            verified=True,
+            synced_codes=[clean_code],
+            message=f"已更新远端 {clean_code} 的 {len(updated_headers)} 项字段并通过跨会话校验。",
+            details={"excel_row": resolved_excel_row, "updated_fields": updated_headers, "sheet_name": target_sheet},
+        )
+
+    def _prepare_clear_items_by_sheet(
+        self,
+        items: Sequence[Dict[str, Any]],
+        scoped_sheets: Optional[Sequence[str]],
+    ) -> Tuple[Dict[str, List[Dict[str, Any]]], List[Dict[str, str]]]:
+        scoped_set = (
+            {str(s).strip() for s in scoped_sheets if str(s).strip()}
+            if scoped_sheets is not None
+            else None
+        )
+        allowed = self._effective_allowed_sheets(scoped_set)
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        failed: List[Dict[str, str]] = []
+
+        for raw_item in items:
+            code = str(raw_item.get("sample_code") or "").strip().upper()
+            target_sheet = _resolve_clear_target_sheet(raw_item, self.sheet_name_overrides)
+            if not code:
+                failed.append(
+                    {
+                        "sample_code": code,
+                        "sheet_name": target_sheet,
+                        "reason": "缺少菌株编号 sample_code，无法定位远端行。",
+                    }
+                )
+                continue
+            if not target_sheet:
+                failed.append(
+                    {
+                        "sample_code": code,
+                        "sheet_name": target_sheet,
+                        "reason": "缺少目标工作表名或属码，无法定位远端工作表。",
+                    }
+                )
+                continue
+            if (allowed is not None and target_sheet not in allowed) or (
+                scoped_set is not None and target_sheet not in scoped_set
+            ):
+                failed.append(
+                    {
+                        "sample_code": code,
+                        "sheet_name": target_sheet,
+                        "reason": f"目标工作表「{target_sheet}」不在允许白名单内，已拒绝远端清理。",
+                    }
+                )
+                continue
+            grouped.setdefault(target_sheet, []).append(
+                {
+                    "sample_code": code,
+                    "sheet_name": target_sheet,
+                    "remote_row_index": (
+                        raw_item.get("remote_row_index")
+                        if raw_item.get("remote_row_index") is not None
+                        else raw_item.get("remoteExcelRow")
+                    ),
+                }
+            )
+        return grouped, failed
+
+    def _clear_sheet_group(
+        self,
+        db: Any,
+        target_sheet: str,
+        sheet_items: List[Dict[str, Any]],
+        available_titles: Set[str],
+    ) -> Tuple[List[Dict[str, Any]], List[str], List[Dict[str, str]]]:
+        pending_verify: List[Dict[str, Any]] = []
+        skipped_not_found: List[str] = []
+        failed: List[Dict[str, str]] = []
+
+        if target_sheet not in available_titles:
+            for item in sheet_items:
+                failed.append(
+                    {
+                        "sample_code": item["sample_code"],
+                        "sheet_name": target_sheet,
+                        "reason": f"远端未找到工作表「{target_sheet}」。",
+                    }
+                )
+            return pending_verify, skipped_not_found, failed
+
+        live = db.read_sheet_live(target_sheet)
+        if live.get("truncated"):
+            for item in sheet_items:
+                failed.append(
+                    {
+                        "sample_code": item["sample_code"],
+                        "sheet_name": target_sheet,
+                        "reason": f"工作表「{target_sheet}」行数超过单次扫描上限，已安全中止清理。",
+                    }
+                )
+            return pending_verify, skipped_not_found, failed
+
+        headers = list(live.get("headers") or [])
+        fmt_grid = list(live.get("formatted_grid") or [])
+        code_col_idx = _find_header_index(headers, ("编号", "菌株编号", "sample_code"))
+        loc_col_idx = _find_header_index(headers, ("保存位置", "位置", "location"))
+        if code_col_idx is None:
+            for item in sheet_items:
+                failed.append(
+                    {
+                        "sample_code": item["sample_code"],
+                        "sheet_name": target_sheet,
+                        "reason": f"工作表「{target_sheet}」缺少编号列。",
+                    }
+                )
+            return pending_verify, skipped_not_found, failed
+
+        for item in sheet_items:
+            code = item["sample_code"]
+            row_idx = _locate_row_index_for_clear(
+                fmt_grid,
+                code_col_idx,
+                code,
+                item.get("remote_row_index"),
+            )
+            if row_idx is None:
+                skipped_not_found.append(code)
+                continue
+            target_row = fmt_grid[row_idx]
+            loc_val = (
+                str(target_row[loc_col_idx]).strip().upper()
+                if loc_col_idx is not None and loc_col_idx < len(target_row)
+                else ""
+            )
+            clear_err = _clear_single_row_cells(
+                db,
+                target_sheet,
+                row_idx,
+                headers_len=len(headers),
+                row_len=len(target_row),
+                loc_col_idx=loc_col_idx,
+            )
+            if clear_err:
+                failed.append(
+                    {
+                        "sample_code": code,
+                        "sheet_name": target_sheet,
+                        "reason": clear_err,
+                    }
+                )
+                continue
+            pending_verify.append(
+                {
+                    "sample_code": code,
+                    "sheet_name": target_sheet,
+                    "row_idx": row_idx,
+                    "loc_val": loc_val,
+                }
+            )
+        return pending_verify, skipped_not_found, failed
+
+    def _verify_cleared_rows_export(
+        self,
+        config: Dict[str, Any],
+        pending_verify: List[Dict[str, Any]],
+    ) -> Tuple[List[str], List[Dict[str, str]]]:
+        if not pending_verify:
+            return [], []
+        try:
+            post_sheets = self.connector._export_sheets_with_browser(config, force_refresh=True)
+        except Exception as exc:
+            err_msg = f"已执行清空但跨会话导出回读验证失败: {exc}"
+            return [], [
+                {
+                    "sample_code": item["sample_code"],
+                    "sheet_name": item["sheet_name"],
+                    "reason": err_msg,
+                }
+                for item in pending_verify
+            ]
+
+        sheet_map = {meta.title.strip(): ds for meta, ds in post_sheets}
+        cleared_codes: List[str] = []
+        failed: List[Dict[str, str]] = []
+        for item in pending_verify:
+            code = item["sample_code"]
+            target_sheet = item["sheet_name"]
+            loc_val = str(item.get("loc_val") or "").strip().upper()
+            ds = sheet_map.get(target_sheet)
+            if ds is None:
+                failed.append(
+                    {
+                        "sample_code": code,
+                        "sheet_name": target_sheet,
+                        "reason": f"跨会话导出未找到工作表「{target_sheet}」。",
+                    }
+                )
+                continue
             c_idx = _find_header_index(ds.headers, ("编号", "菌株编号", "sample_code"))
             if c_idx is None:
+                failed.append(
+                    {
+                        "sample_code": code,
+                        "sheet_name": target_sheet,
+                        "reason": f"跨会话导出工作表「{target_sheet}」缺少编号列。",
+                    }
+                )
                 continue
-            for r in ds.rows:
-                if c_idx < len(r) and r[c_idx]:
-                    remote_codes.add(str(r[c_idx]).strip().upper())
+            still_present = any(
+                c_idx < len(r) and str(r[c_idx]).strip().upper() == code
+                for r in ds.rows
+            )
+            loc_row_dirty = False
+            if loc_val:
+                p_idx = _find_header_index(ds.headers, ("保存位置", "位置", "location"))
+                if p_idx is not None:
+                    matching_loc_rows = [
+                        r for r in ds.rows
+                        if p_idx < len(r) and str(r[p_idx]).strip().upper() == loc_val
+                    ]
+                    if len(matching_loc_rows) == 1:
+                        cell_val = (
+                            str(matching_loc_rows[0][c_idx]).strip()
+                            if c_idx < len(matching_loc_rows[0])
+                            else ""
+                        )
+                        if cell_val:
+                            loc_row_dirty = True
+            if still_present or loc_row_dirty:
+                failed.append(
+                    {
+                        "sample_code": code,
+                        "sheet_name": target_sheet,
+                        "reason": f"跨会话导出核对发现「{target_sheet}」中编号 {code} 所在行未完成清空。",
+                    }
+                )
+            else:
+                cleared_codes.append(code)
+        return cleared_codes, failed
 
-        synced = [c for c in attempted_codes if c.upper() in remote_codes]
-        failed = [c for c in attempted_codes if c.upper() not in remote_codes]
-        ok = len(failed) == 0
-        msg = (
-            f"已写入并通过二次导出回读确认 {len(synced)} 条记录。"
-            if ok
-            else f"部分记录未在远端二次校验中检出 ({', '.join(failed)})，请点重试或复制 TSV 补充。"
-        )
-        return RemoteWriteResult(
-            ok=ok,
-            verified=ok,
-            synced_codes=synced,
-            failed_codes=failed,
-            message=msg,
-        )
+    def clear_strain_rows_remote(
+        self,
+        config: Dict[str, Any],
+        items: Sequence[Dict[str, Any]],
+        *,
+        scoped_sheets: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """按主键重定位并分段清空远端行业务列（保留保存位置列与预铺模板行，严禁 delete_rows）。"""
+        if not items:
+            return {
+                "cleared_codes": [],
+                "skipped_not_found": [],
+                "failed": [],
+                "verified": True,
+            }
+
+        login_err = self._check_login_if_live(config)
+        if login_err:
+            return {
+                "cleared_codes": [],
+                "skipped_not_found": [],
+                "failed": [
+                    {
+                        "sample_code": str(it.get("sample_code") or "").strip().upper(),
+                        "sheet_name": _resolve_clear_target_sheet(it, self.sheet_name_overrides),
+                        "reason": login_err,
+                    }
+                    for it in items
+                ],
+                "verified": False,
+            }
+
+        grouped, failed = self._prepare_clear_items_by_sheet(items, scoped_sheets)
+        if not grouped:
+            return {
+                "cleared_codes": [],
+                "skipped_not_found": [],
+                "failed": failed,
+                "verified": len(failed) == 0,
+            }
+
+        pending_verify: List[Dict[str, Any]] = []
+        skipped_not_found: List[str] = []
+        try:
+            with self._open_session(config, scoped_sheets=set(grouped.keys())) as db:
+                available_titles = {s["title"] for s in db.list_sheets_live()}
+                for target_sheet, sheet_items in grouped.items():
+                    pv, snf, grp_failed = self._clear_sheet_group(
+                        db, target_sheet, sheet_items, available_titles
+                    )
+                    pending_verify.extend(pv)
+                    skipped_not_found.extend(snf)
+                    failed.extend(grp_failed)
+                if pending_verify:
+                    save_state = db.wait_until_saved(timeout_sec=12.0)
+                    if not save_state.get("saved"):
+                        logger.warning("远端行清理后等待保存超时，将通过跨会话导出复核: %s", save_state)
+        except Exception as exc:
+            logger.error("远端行清理会话异常: %s", exc)
+            processed_codes = (
+                {p["sample_code"] for p in pending_verify}
+                | set(skipped_not_found)
+                | {f["sample_code"] for f in failed}
+            )
+            for target_sheet, sheet_items in grouped.items():
+                for item in sheet_items:
+                    if item["sample_code"] not in processed_codes:
+                        failed.append(
+                            {
+                                "sample_code": item["sample_code"],
+                                "sheet_name": target_sheet,
+                                "reason": f"远端行清理异常: {exc}",
+                            }
+                        )
+            if not pending_verify:
+                return {
+                    "cleared_codes": [],
+                    "skipped_not_found": skipped_not_found,
+                    "failed": failed,
+                    "verified": False,
+                }
+
+        cleared_codes, verify_failed = self._verify_cleared_rows_export(config, pending_verify)
+        failed.extend(verify_failed)
+        return {
+            "cleared_codes": cleared_codes,
+            "skipped_not_found": skipped_not_found,
+            "failed": failed,
+            "verified": len(failed) == 0,
+        }

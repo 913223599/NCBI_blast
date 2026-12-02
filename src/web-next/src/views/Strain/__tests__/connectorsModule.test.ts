@@ -38,6 +38,8 @@ const mockBridge = {
   commitBiobankSync: vi.fn(),
   listBiobankSyncRuns: vi.fn(),
   getBiobankSyncSnapshot: vi.fn(),
+  deleteBiobankSyncRun: vi.fn(),
+  cleanupBiobankSyncRuns: vi.fn(),
   listMatchingPanels: vi.fn(),
   db_load_freezers: vi.fn().mockResolvedValue([]),
   db_load_all_records: vi.fn().mockResolvedValue([]),
@@ -1055,5 +1057,89 @@ describe('W2-C 在线文档与数据插件子工作台', () => {
     expect(wrapper.text()).toContain('RAW-07')
     expect(wrapper.text()).toContain('山东烟台')
     expect(wrapper.text()).toContain('对虾')
+  })
+
+  it('同步历史与快照支持单条清理、保留最近 5 条与清空全部快照并自动关闭失效快照弹窗', async () => {
+    const sampleSixRuns: BiobankSyncRun[] = [
+      { ...makeSampleRuns()[0]!, id: 'run_006', started_at: '2026-12-06T09:00:00Z' },
+      { ...makeSampleRuns()[0]!, id: 'run_005', started_at: '2026-12-05T09:00:00Z' },
+      { ...makeSampleRuns()[0]!, id: 'run_004', started_at: '2026-12-04T09:00:00Z' },
+      { ...makeSampleRuns()[0]!, id: 'run_003', started_at: '2026-12-03T09:00:00Z' },
+      { ...makeSampleRuns()[0]!, id: 'run_002', started_at: '2026-12-02T09:00:00Z' },
+      { ...makeSampleRuns()[0]!, id: 'run_001', started_at: '2026-12-01T09:00:00Z' },
+    ]
+    mockBridge.listBiobankSyncRuns.mockResolvedValue({ runs: sampleSixRuns })
+    mockBridge.getBiobankSyncSnapshot.mockImplementation(async (runId: string) => ({
+      snapshot: {
+        run_id: runId,
+        connector_id: 'conn_qq_01',
+        dataset: {
+          headers: ['phage_name', 'host_name'],
+          rows: [[`Phage_${runId}`, 'Host_1']],
+          source_label: 'tencent_docs',
+          fetched_at: '2026-12-06T09:00:00Z',
+        },
+        normalized_rows: [],
+      },
+    }))
+    mockBridge.deleteBiobankSyncRun.mockResolvedValue({
+      run_id: 'run_006',
+      deleted_runs: 1,
+      deleted_files: 1,
+    })
+    mockBridge.cleanupBiobankSyncRuns.mockImplementation(async (payload: { keep_latest: number }) => {
+      if (payload.keep_latest === 5) {
+        return { deleted_runs: 1, deleted_files: 1, kept_runs: 5, keep_latest: 5 }
+      }
+      return { deleted_runs: 5, deleted_files: 5, kept_runs: 0, keep_latest: 0 }
+    })
+
+    const wrapper = mount(ConnectorsModule)
+    await flushPromises()
+
+    await wrapper.find('[data-testid="connectors-tab-snapshots"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="sync-runs-count"]').text()).toContain('共 6 条同步记录')
+
+    // 1. 打开 run_006 的快照弹窗后执行单条清理，应关闭弹窗并刷新列表
+    await wrapper.find('[data-testid="view-snapshot-run_006"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('#snapshot-modal-title').text()).toContain('run_006')
+
+    mockBridge.listBiobankSyncRuns.mockResolvedValueOnce({ runs: sampleSixRuns.slice(1) })
+    await wrapper.find('[data-testid="delete-sync-run-run_006"]').trigger('click')
+    await flushPromises()
+
+    expect(mockConfirm).toHaveBeenCalled()
+    expect(mockBridge.deleteBiobankSyncRun).toHaveBeenCalledWith('run_006')
+    expect(wrapper.find('#snapshot-modal-title').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="sync-runs-count"]').text()).toContain('共 5 条同步记录')
+    expect(mockShowNotification).toHaveBeenCalledWith(expect.stringContaining('已清理同步记录'), 'success')
+
+    // 2. 打开最旧的 run_001 快照，触发「保留最近 5 条」并验证淘汰 run_001 后弹窗关闭
+    await wrapper.find('[data-testid="view-snapshot-run_001"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('#snapshot-modal-title').text()).toContain('run_001')
+
+    mockBridge.listBiobankSyncRuns.mockResolvedValueOnce({ runs: sampleSixRuns.slice(0, 5) })
+    await wrapper.find('[data-testid="cleanup-keep-5-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.cleanupBiobankSyncRuns).toHaveBeenCalledWith({ keep_latest: 5 })
+    expect(wrapper.find('#snapshot-modal-title').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="sync-runs-count"]').text()).toContain('共 5 条同步记录')
+
+    // 3. 打开 run_005 快照，触发「清空全部快照」后关闭弹窗并展示空态
+    await wrapper.find('[data-testid="view-snapshot-run_005"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('#snapshot-modal-title').text()).toContain('run_005')
+
+    mockBridge.listBiobankSyncRuns.mockResolvedValueOnce({ runs: [] })
+    await wrapper.find('[data-testid="cleanup-all-runs-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.cleanupBiobankSyncRuns).toHaveBeenCalledWith({ keep_latest: 0 })
+    expect(wrapper.find('#snapshot-modal-title').exists()).toBe(false)
+    expect(wrapper.text()).toContain('暂无同步记录')
   })
 })

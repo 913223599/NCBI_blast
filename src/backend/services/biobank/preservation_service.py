@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,7 +26,7 @@ from src.backend.strain_db import StrainDBManager
 from .connectors.tencent_docs_browser import (
     TencentDocsBrowserConnector,
     _sanitize_profile_name,
-    parse_xlsx_workbook_sheets,
+    parse_xlsx_workbook_sheets_indexed,
 )
 from .freezer_binding import (
     apply_physical_bindings_in_tx,
@@ -48,19 +49,118 @@ from .preservation_allocator import (
     build_tsv_by_sheet,
     serial_to_box_location,
     suggest_genus_code,
+    validate_preservation_items_format,
+    validate_preservation_required_fields,
+    validate_preservation_row_format,
 )
 from .remote_sheet_writer import RemoteSheetWriter, RemoteWriteResult, TencentDocsBrowserWriter
 from .schema import ensure_biobank_schema
-from .strain_sheet_normalizer import ALL_STRAIN_SHEETS_ID, merge_strain_metadata
+from .strain_sheet_normalizer import (
+    ALL_STRAIN_SHEETS_ID,
+    compute_normalized_fingerprint,
+    merge_strain_metadata,
+)
 from .sync_pipeline import DEFAULT_DB_PATH, BiobankSyncPipeline
 
 logger = logging.getLogger(__name__)
 
 _GENUS_CODE_PATTERN = re.compile(r"^([A-Z]{4}|ZJ)$")
+_LOCAL_COMMIT_LOCK = threading.RLock()
+
+
+def _extract_written_row_map(
+    remote_result: Optional[RemoteWriteResult],
+    allowed_codes: Optional[set[str]] = None,
+) -> Dict[str, int]:
+    """从远端写入结果 details.written_rows 提取 sample_code -> excel_row 映射。"""
+    if remote_result is None or not isinstance(remote_result.details, dict):
+        return {}
+    row_map: Dict[str, int] = {}
+    for w in remote_result.details.get("written_rows") or []:
+        if not isinstance(w, dict):
+            continue
+        code = str(w.get("sample_code") or "").strip().upper()
+        raw_row = w.get("excel_row")
+        if not code or raw_row is None:
+            continue
+        if allowed_codes is not None and code not in allowed_codes:
+            continue
+        try:
+            row_num = int(raw_row)
+        except (TypeError, ValueError):
+            continue
+        if row_num > 0:
+            row_map[code] = row_num
+    return row_map
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_record_meta_dict(raw_meta: Any) -> Dict[str, Any]:
+    if isinstance(raw_meta, dict):
+        return raw_meta
+    if isinstance(raw_meta, str) and raw_meta.strip():
+        try:
+            loaded = json.loads(raw_meta)
+            if isinstance(loaded, dict):
+                return loaded
+        except json.JSONDecodeError as exc:
+            logger.debug("解析菌株记录 metadata JSON 失败: %s", exc)
+    return {}
+
+
+def _extract_delete_remote_meta(
+    meta: Dict[str, Any],
+    sample_code: str,
+    code_genus: str,
+    genus_sheet_map: Dict[str, str],
+) -> Tuple[Optional[str], str, Optional[int]]:
+    """从本地记录 metadata 与属码解析远端连接器 ID、目标分表名及已知行号。"""
+    remote_sync = meta.get("remoteSync")
+    sync_dict = remote_sync if isinstance(remote_sync, dict) else {}
+
+    connector_id_raw = (
+        sync_dict.get("connectorId")
+        or sync_dict.get("connector_id")
+        or meta.get("sourceConnectorId")
+        or meta.get("source_connector_id")
+        or meta.get("connectorId")
+    )
+    connector_id = str(connector_id_raw).strip() if connector_id_raw else None
+
+    genus = str(code_genus or "").strip().upper()
+    if not genus and sample_code:
+        if sample_code.startswith("ZJ"):
+            genus = "ZJ"
+        else:
+            m = _GENUS_CODE_PATTERN.match(sample_code[:4])
+            if m:
+                genus = m.group(1)
+
+    sync_sheet = str(sync_dict.get("sheetId") or "").strip()
+    if sync_sheet == ALL_STRAIN_SHEETS_ID:
+        sync_sheet = ""
+    explicit_sheet = str(meta.get("remoteSheet") or sync_sheet or "").strip()
+    fallback_sheet = genus_sheet_map.get(genus) or ("杂菌" if genus == "ZJ" else genus)
+    sheet_name = explicit_sheet or fallback_sheet
+
+    raw_row = (
+        meta.get("remoteExcelRow")
+        if meta.get("remoteExcelRow") is not None
+        else meta.get("remoteRowIndex", meta.get("remote_row_index"))
+    )
+    remote_row_index: Optional[int] = None
+    if raw_row not in (None, ""):
+        try:
+            parsed = int(raw_row)
+            if parsed > 0:
+                remote_row_index = parsed
+        except (TypeError, ValueError):
+            remote_row_index = None
+
+    return connector_id, sheet_name, remote_row_index
 
 
 def _normalize_row_metadata_for_db(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -182,6 +282,7 @@ class PreservationService:
         remote_writer: Optional[RemoteSheetWriter] = None,
         printer_adapter: Optional[LabelPrinterAdapter] = None,
         genus_resolver: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+        default_write_mode: str = "local_fallback",
     ) -> None:
         self.pipeline = pipeline or BiobankSyncPipeline(db_path=db_path or DEFAULT_DB_PATH)
         self.db_path = Path(db_path) if db_path is not None else self.pipeline.db_path
@@ -189,6 +290,9 @@ class PreservationService:
         self.remote_writer = remote_writer
         self.printer_adapter = printer_adapter or NoopLabelPrinterAdapter()
         self._genus_resolver = genus_resolver
+        self.default_write_mode = (
+            "remote_first" if str(default_write_mode).strip() == "remote_first" else "local_fallback"
+        )
         self._db_ready = False
 
     def _get_genus_resolver(self) -> Optional[Callable[[str, str], Dict[str, Any]]]:
@@ -351,7 +455,74 @@ class PreservationService:
             conn.commit()
         finally:
             conn.close()
-        return next(r for r in self.list_genus_rules_with_stats() if r["genus_code"] == code)
+        rule = next(r for r in self.list_genus_rules_with_stats() if r["genus_code"] == code)
+        if bool(payload.get("create_remote_sheet")):
+            try:
+                remote_res = self.create_remote_genus_sheet(
+                    {
+                        "connector_id": payload.get("connector_id"),
+                        "genus_code": code,
+                        "genus_cn": genus_cn,
+                        "genus_latin": genus_latin,
+                        "sheet_name": sheet_name,
+                    }
+                )
+            except Exception as exc:
+                remote_res = {"ok": False, "error_code": "write_failed", "message": str(exc)}
+            rule["remote_sheet_result"] = remote_res
+        return rule
+
+    def create_remote_genus_sheet(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """按标准 20 列模板在远端在线表格中确认或新建属码分表。"""
+        code = str(payload.get("genus_code") or "").strip().upper()
+        if not _GENUS_CODE_PATTERN.match(code):
+            raise ValueError("属码必须为 4 位大写字母（或杂菌简码 ZJ）")
+
+        genus_cn = str(payload.get("genus_cn") or "").strip()
+        genus_latin = str(payload.get("genus_latin") or "").strip()
+        sheet_name = str(payload.get("sheet_name") or "").strip()
+
+        if not genus_cn or not sheet_name:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT genus_cn, genus_latin, sheet_name FROM biobank_genus_rules WHERE genus_code = ?",
+                    (code,),
+                ).fetchone()
+            finally:
+                conn.close()
+            if row is not None:
+                genus_cn = genus_cn or str(row["genus_cn"] or code)
+                genus_latin = genus_latin or str(row["genus_latin"] or "")
+                sheet_name = sheet_name or str(row["sheet_name"] or ("杂菌" if code == "ZJ" else code))
+
+        sheet_name = sheet_name or ("杂菌" if code == "ZJ" else code)
+        genus_cn = genus_cn or code
+        connector = self._resolve_strain_connector(payload.get("connector_id"))
+        if connector is None:
+            return {
+                "ok": False,
+                "error_code": "no_connector",
+                "sheet_name": sheet_name,
+                "message": "未找到已启用的菌毒种库在线连接器，仅已保存本地属码规则。",
+            }
+        writer = self._build_remote_writer(connector)
+        if writer is None:
+            return {
+                "ok": False,
+                "error_code": "not_supported",
+                "sheet_name": sheet_name,
+                "message": f"连接器类型 {connector.get('plugin_id')} 暂不支持自动新建远端属表。",
+            }
+        secrets = self.pipeline.secret_store.get_secrets(connector["id"])
+        return writer.ensure_genus_sheet(
+            connector.get("config") or {},
+            secrets,
+            genus_code=code,
+            genus_cn=genus_cn,
+            genus_latin=genus_latin,
+            sheet_name=sheet_name,
+        )
 
     def sync_genus_rules_from_connector(self, connector_id: Optional[str] = None) -> Dict[str, Any]:
         """从远端在线表格 `编码汇总` 工作表同步增量属码。"""
@@ -410,13 +581,15 @@ class PreservationService:
             conn.close()
         return {"ok": True, "added_count": added, "rules": self.list_genus_rules_with_stats()}
 
-    def _load_row_locator(self, connector: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, int]]:
+    def _load_connector_cached_sheets(
+        self,
+        connector: Optional[Dict[str, Any]],
+    ) -> List[Tuple[Any, Any, List[int]]]:
         if connector is None:
-            return {}
+            return []
         plugin_id = str(connector.get("plugin_id") or "")
         cfg = dict(connector.get("config") or {})
         xlsx_path: Optional[Path] = None
-
         if plugin_id == "tencent_docs_browser":
             bc = TencentDocsBrowserConnector()
             profile_dir = bc.get_profile_dir(_sanitize_profile_name(cfg.get("profile_name")))
@@ -429,18 +602,20 @@ class PreservationService:
                 cand = Path(raw_p).expanduser().resolve()
                 if cand.is_file() and cand.suffix.lower() == ".xlsx":
                     xlsx_path = cand
-
         if xlsx_path is None:
-            return {}
-
+            return []
         try:
-            sheets = parse_xlsx_workbook_sheets(xlsx_path)
+            return parse_xlsx_workbook_sheets_indexed(xlsx_path)
         except Exception as exc:
-            logger.debug("解析预铺孔位行号映射失败（已忽略）: %s", exc)
-            return {}
+            logger.debug("解析连接器缓存工作簿失败（已忽略）: %s", exc)
+            return []
 
+    def _build_row_locator_from_sheets(
+        self,
+        sheets: List[Tuple[Any, Any, List[int]]],
+    ) -> Dict[str, Dict[str, int]]:
         locator: Dict[str, Dict[str, int]] = {}
-        for meta, ds in sheets:
+        for meta, ds, row_nums in sheets:
             lowered = {str(h).strip().lower(): i for i, h in enumerate(ds.headers)}
             loc_idx = lowered.get("保存位置") or lowered.get("位置")
             if loc_idx is None:
@@ -452,9 +627,17 @@ class PreservationService:
                 if loc_idx < len(r) and r[loc_idx]:
                     pos = str(r[loc_idx]).strip().upper()
                     if pos and pos not in sheet_map:
-                        sheet_map[pos] = offset + 2
+                        excel_row = row_nums[offset] if offset < len(row_nums) else (offset + 2)
+                        sheet_map[pos] = excel_row
             locator[meta.title.strip()] = sheet_map
         return locator
+
+    def _load_known_remote_sheet_names(self, connector: Optional[Dict[str, Any]]) -> List[str]:
+        sheets = self._load_connector_cached_sheets(connector)
+        return [str(meta.title).strip() for meta, _ds, _rows in sheets if str(meta.title).strip()]
+
+    def _load_row_locator(self, connector: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, int]]:
+        return self._build_row_locator_from_sheets(self._load_connector_cached_sheets(connector))
 
     def _refresh_from_remote_before_plan(self, connector_id: str) -> Tuple[bool, Optional[str]]:
         try:
@@ -506,7 +689,8 @@ class PreservationService:
         finally:
             conn.close()
 
-        row_locator = self._load_row_locator(connector)
+        cached_sheets = self._load_connector_cached_sheets(connector)
+        row_locator = self._build_row_locator_from_sheets(cached_sheets)
         planned_items = allocate_slots_gap_first(
             used_map,
             items,
@@ -519,8 +703,41 @@ class PreservationService:
             planned_items,
             manual_bindings=physical_bindings,
         )
+        known_sheet_names = [
+            str(meta.title).strip() for meta, _ds, _rows in cached_sheets if str(meta.title).strip()
+        ]
+        known_sheet_set = set(known_sheet_names)
+        rule_by_code = {str(r["genus_code"]).upper(): r for r in rules}
+
+        all_fmt_errors: List[str] = []
+        all_fmt_warnings: List[str] = []
+        missing_sheet_map: Dict[str, Dict[str, Any]] = {}
+
         for item, item_binding in zip(planned_items, binding_plan["item_bindings"]):
             item["physical_binding"] = item_binding
+            row_fmt = validate_preservation_row_format(item)
+            item["format_errors"] = list(row_fmt["errors"])
+            item["format_warnings"] = list(row_fmt["warnings"])
+            all_fmt_errors.extend(row_fmt["errors"])
+            all_fmt_warnings.extend(row_fmt["warnings"])
+
+            target_sheet = str(item.get("sheet_name") or item.get("genus_code") or "杂菌").strip()
+            is_missing = bool(known_sheet_set) and target_sheet not in known_sheet_set
+            item["missing_remote_sheet"] = is_missing
+            if is_missing:
+                g_code = str(item.get("genus_code") or "").strip().upper()
+                rule_info = rule_by_code.get(g_code, {})
+                entry = missing_sheet_map.get(target_sheet)
+                if entry is None:
+                    missing_sheet_map[target_sheet] = {
+                        "genus_code": g_code,
+                        "sheet_name": target_sheet,
+                        "genus_cn": str(rule_info.get("genus_cn") or g_code),
+                        "genus_latin": str(rule_info.get("genus_latin") or ""),
+                        "item_count": 1,
+                    }
+                else:
+                    entry["item_count"] = int(entry["item_count"]) + 1
 
         return {
             "connector_id": connector["id"] if connector else None,
@@ -531,6 +748,13 @@ class PreservationService:
             "items": planned_items,
             "freezer_options": binding_plan["freezer_options"],
             "box_bindings": binding_plan["box_bindings"],
+            "remote_sheet_names": known_sheet_names,
+            "missing_remote_sheets": list(missing_sheet_map.values()),
+            "format_validation": {
+                "ok": len(all_fmt_errors) == 0,
+                "errors": all_fmt_errors,
+                "warnings": all_fmt_warnings,
+            },
         }
 
     def _build_remote_writer(self, connector: Optional[Dict[str, Any]]) -> Optional[RemoteSheetWriter]:
@@ -563,8 +787,485 @@ class PreservationService:
         secrets = self.pipeline.secret_store.get_secrets(connector["id"])
         return writer.write_strain_items(connector.get("config") or {}, secrets, items, verify_after_write=True)
 
+    def _validate_commit_preconditions(
+        self,
+        conn: sqlite3.Connection,
+        prepared_items: List[Dict[str, Any]],
+        manual_bindings: Optional[Dict[str, Dict[str, Any]]],
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        existing_codes = {
+            str(r["sample_code"]).strip().upper()
+            for r in conn.execute("SELECT sample_code FROM records WHERE sample_code IS NOT NULL").fetchall()
+        }
+        seen_batch_codes: set[str] = set()
+        for item in prepared_items:
+            code = str(item.get("sample_code") or "").strip().upper()
+            if not code:
+                raise ValueError("存在未分配编号的条目，请先执行算号预检")
+            if code in existing_codes:
+                raise ValueError(f"菌株编号 {code} 已在本地库中存在，请重新刷新算号避免撞号")
+            if code in seen_batch_codes:
+                raise ValueError(f"同批次内存在重复编号 {code}")
+            seen_batch_codes.add(code)
+
+        freezers = load_freezers_rows(conn)
+        binding_plan = resolve_physical_bindings_for_plan(
+            freezers,
+            prepared_items,
+            manual_bindings=manual_bindings,
+        )
+        conflict_boxes = [b for b in binding_plan["box_bindings"] if b.get("physical_conflict")]
+        if conflict_boxes:
+            first_bad = conflict_boxes[0]
+            raise ValueError(
+                f"物理冰箱绑定冲突 ({first_bad.get('logical_box_code') or ''}): "
+                f"{first_bad.get('conflict_reason') or '孔位已被占用'}"
+            )
+        return freezers, binding_plan
+
+    def _persist_local_preservation_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        batch_id: str,
+        connector: Optional[Dict[str, Any]],
+        source_module: str,
+        sync_to_remote: bool,
+        prepared_items: List[Dict[str, Any]],
+        freezers: List[Dict[str, Any]],
+        binding_plan: Dict[str, Any],
+        tsv_by_sheet: Dict[str, str],
+        remote_excel_rows: Optional[Dict[str, int]] = None,
+        remote_synced: bool = False,
+        batch_status_override: Optional[str] = None,
+        failed_items_count: int = 0,
+        remote_error_message: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        now_utc = _utc_now_iso()
+        now_local = datetime.now().isoformat()
+        committed_items: List[Dict[str, Any]] = []
+        entries_with_bindings: List[Dict[str, Any]] = []
+        remote_row_map = remote_excel_rows or {}
+
+        for item, item_binding in zip(prepared_items, binding_plan["item_bindings"]):
+            item_id = f"pitem_{uuid.uuid4().hex[:12]}"
+            record_id = f"rec_{uuid.uuid4().hex[:12]}"
+            code = str(item["sample_code"]).strip().upper()
+            genus_code = str(item["genus_code"]).strip().upper()
+            serial_num = int(item["serial_number"])
+            sheet_name = str(item.get("sheet_name") or ("杂菌" if genus_code == "ZJ" else genus_code)).strip()
+            species_cn = str(item.get("species_cn") or "").strip()
+            species_latin = str(item.get("species_latin") or "").strip()
+            species_val = species_cn or species_latin or str(item.get("species") or code)
+            source_flag = str(item.get("source_flag") or "-").strip() or "-"
+            logical_box_id = str(item["box_id"])
+            position = str(item["position"])
+            storage_date = str(item.get("storage_date") or datetime.now().strftime("%Y-%m-%d"))
+            original_code = str(item.get("original_code") or "").strip()
+            strain_val = original_code or str(item.get("strain") or "").strip()
+            country_val = str(item.get("country") or "").strip()
+            source_val = str(item.get("source") or "").strip()
+            host_val = str(item.get("host") or "").strip()
+            sequence_text, has_seq_binding = _extract_sequence_from_item(item)
+            explicit_seq_type = str(item.get("sequence_type") or "").strip()
+            record_seq_type = explicit_seq_type or ("DNA" if has_seq_binding else None)
+
+            logical_box_code = extract_logical_box_code(position, logical_box_id, item.get("metadata"))
+            tube_slots = parse_tube_slot_labels(position, item.get("metadata"))
+            is_physically_bound = bool(
+                item_binding.get("freezer_id") and item_binding.get("physical_box_id")
+            )
+            db_freezer_id = item_binding["freezer_id"] if is_physically_bound else None
+            db_shelf_id = item_binding["shelf_id"] if is_physically_bound else None
+            db_cabinet_id = item_binding["cabinet_id"] if is_physically_bound else None
+            db_drawer_id = item_binding["drawer_id"] if is_physically_bound else None
+            db_box_id = item_binding["physical_box_id"] if is_physically_bound else logical_box_id
+
+            meta_dict = _normalize_row_metadata_for_db(
+                {
+                    **item,
+                    "sample_code": code,
+                    "genus_code": genus_code,
+                    "sheet_name": sheet_name,
+                    "box_code": logical_box_code or logical_box_id,
+                    "position": position,
+                    "storage_date": storage_date,
+                    "source_flag": source_flag,
+                    "original_code": original_code,
+                    "sequence": sequence_text,
+                }
+            )
+            if is_physically_bound:
+                meta_dict["physicalBoxId"] = db_box_id
+                meta_dict["tubeSlots"] = tube_slots
+            if code in remote_row_map:
+                meta_dict["remoteExcelRow"] = remote_row_map[code]
+
+            merged_meta = merge_strain_metadata(
+                None,
+                meta_dict,
+                connector_id=connector["id"] if connector else None,
+                sheet_id=sheet_name,
+                synced_at=now_local,
+                missing_from_remote=False,
+            )
+            conn.execute(
+                """
+                INSERT INTO records (
+                    id, name, accession, species, strain, sample_type, sequence_type,
+                    source, host, collection_date,
+                    freezer_id, shelf_id, cabinet_id, drawer_id, box_id, position,
+                    sample_code, code_source, code_category, code_genus, code_serial,
+                    sequence, country, metadata, added_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'Bacteria', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'B', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record_id,
+                    code,
+                    item.get("accession") or None,
+                    species_val,
+                    strain_val or None,
+                    record_seq_type,
+                    source_val or None,
+                    host_val or None,
+                    storage_date,
+                    db_freezer_id,
+                    db_shelf_id,
+                    db_cabinet_id,
+                    db_drawer_id,
+                    db_box_id,
+                    position,
+                    code,
+                    source_flag,
+                    genus_code,
+                    serial_num,
+                    sequence_text or None,
+                    country_val or None,
+                    json.dumps(merged_meta, ensure_ascii=False),
+                    now_local,
+                ),
+            )
+
+            resolved_excel_row = remote_row_map.get(code) or item.get("target_excel_row")
+            item_remote_status = "synced" if remote_synced else ("pending" if sync_to_remote else "skipped")
+            committed_entry = {
+                **item,
+                "id": item_id,
+                "batch_id": batch_id,
+                "record_id": record_id,
+                "sample_code": code,
+                "source_flag": source_flag,
+                "genus_code": genus_code,
+                "sheet_name": sheet_name,
+                "serial_number": serial_num,
+                "species_cn": species_cn,
+                "species_latin": species_latin,
+                "box_id": logical_box_id,
+                "position": position,
+                "physical_binding": item_binding,
+                "target_excel_row": int(resolved_excel_row) if resolved_excel_row else None,
+                "is_gap_fill": bool(item.get("is_gap_fill")),
+                "storage_date": storage_date,
+                "original_code": original_code,
+                "country": country_val,
+                "source": source_val,
+                "host": host_val,
+                "sequence": sequence_text,
+                "local_status": "committed",
+                "remote_status": item_remote_status,
+                "print_status": "pending",
+            }
+            conn.execute(
+                """
+                INSERT INTO preservation_batch_items (
+                    id, batch_id, record_id, sample_code, source_flag, genus_code, sheet_name,
+                    serial_number, species_cn, species_latin, box_id, position, target_excel_row,
+                    is_gap_fill, storage_date, original_code, country, source, host, sequence, metadata_json,
+                    local_status, remote_status, print_status, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'committed', ?, 'pending', ?, ?)
+                """,
+                (
+                    item_id,
+                    batch_id,
+                    record_id,
+                    code,
+                    source_flag,
+                    genus_code,
+                    sheet_name,
+                    serial_num,
+                    species_cn,
+                    species_latin,
+                    logical_box_id,
+                    position,
+                    committed_entry["target_excel_row"],
+                    1 if committed_entry["is_gap_fill"] else 0,
+                    storage_date,
+                    original_code,
+                    country_val,
+                    source_val,
+                    host_val,
+                    sequence_text,
+                    json.dumps(meta_dict, ensure_ascii=False),
+                    committed_entry["remote_status"],
+                    now_utc,
+                    now_utc,
+                ),
+            )
+            committed_items.append(committed_entry)
+            entries_with_bindings.append(
+                {
+                    "record_id": record_id,
+                    "sample_code": code,
+                    "species": species_val,
+                    "position": position,
+                    "tube_slots": tube_slots,
+                    "binding": item_binding,
+                }
+            )
+
+        batch_status = batch_status_override or (
+            "remote_synced"
+            if remote_synced
+            else ("pending_remote" if sync_to_remote else "local_only")
+        )
+        synced_count = len(committed_items) if remote_synced else 0
+        conn.execute(
+            """
+            INSERT INTO preservation_batches (
+                id, connector_id, source_module, status, total_items,
+                synced_items, failed_items, print_status, remote_error, tsv_by_sheet_json,
+                created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+            """,
+            (
+                batch_id,
+                connector["id"] if connector else None,
+                source_module,
+                batch_status,
+                len(committed_items),
+                synced_count,
+                int(failed_items_count),
+                remote_error_message,
+                json.dumps(tsv_by_sheet, ensure_ascii=False),
+                now_utc,
+                now_utc,
+            ),
+        )
+        tour_stops = apply_physical_bindings_in_tx(conn, freezers, entries_with_bindings)
+        return committed_items, tour_stops
+
+    def _persist_preservation_in_conn(
+        self,
+        *,
+        batch_id: str,
+        connector: Optional[Dict[str, Any]],
+        source_module: str,
+        sync_to_remote: bool,
+        prepared_items: List[Dict[str, Any]],
+        freezers: List[Dict[str, Any]],
+        binding_plan: Dict[str, Any],
+        tsv_by_sheet: Dict[str, str],
+        remote_excel_rows: Optional[Dict[str, int]] = None,
+        remote_synced: bool = False,
+        batch_status_override: Optional[str] = None,
+        failed_items_count: int = 0,
+        remote_error_message: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """在单次数据库事务中落盘保藏批次、菌株记录与物理冰箱绑定。"""
+        conn = self._connect()
+        try:
+            committed_items, tour_stops = self._persist_local_preservation_tx(
+                conn,
+                batch_id=batch_id,
+                connector=connector,
+                source_module=source_module,
+                sync_to_remote=sync_to_remote,
+                prepared_items=prepared_items,
+                freezers=freezers,
+                binding_plan=binding_plan,
+                tsv_by_sheet=tsv_by_sheet,
+                remote_excel_rows=remote_excel_rows,
+                remote_synced=remote_synced,
+                batch_status_override=batch_status_override,
+                failed_items_count=failed_items_count,
+                remote_error_message=remote_error_message,
+            )
+            conn.commit()
+            return committed_items, tour_stops
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _link_sequences_after_commit(
+        self,
+        committed_items: List[Dict[str, Any]],
+        source_module: str,
+    ) -> List[str]:
+        """将已落盘条目的 16S 序列关联写入序列库，单条失败仅记告警不回滚主库。"""
+        warnings: List[str] = []
+        for entry in committed_items:
+            seq_txt = str(entry.get("sequence") or "").strip()
+            if not seq_txt:
+                continue
+            sample_code = str(entry.get("sample_code") or "").strip()
+            try:
+                self.sequence_db.save_sequence(
+                    {
+                        "sample_id": entry["record_id"],
+                        "sample_code": sample_code,
+                        "seq_type": "16S",
+                        "title": f"{sample_code} ({entry.get('species_cn') or entry.get('species_latin') or '16S'})",
+                        "sequence": seq_txt,
+                        "metadata": {
+                            "source_module": source_module,
+                            "original_code": entry.get("original_code") or "",
+                        },
+                    }
+                )
+            except Exception as exc:
+                logger.warning("关联 16S 序列失败 (%s): %s", sample_code, exc)
+                warnings.append(f"{sample_code}: 16S 序列关联保存失败 ({exc})")
+        return warnings
+
+    def _refresh_connector_fingerprint_after_write(
+        self,
+        connector: Optional[Dict[str, Any]],
+    ) -> None:
+        """远端写回后利用刚刷新的本地导出缓存同步更新连接器指纹，防止调度器下一拍多余覆盖。"""
+        if not connector or str(connector.get("plugin_id") or "") != "tencent_docs_browser":
+            return
+        try:
+            _rec, _dataset, resolved_target, normalized, _stats = (
+                self.pipeline._fetch_and_normalize_detailed(  # noqa: SLF001
+                    connector["id"],
+                    sheet_id=ALL_STRAIN_SHEETS_ID,
+                    target_type="strain_records",
+                    layout_mode="long_table",
+                    mapping=None,
+                    panel_id=None,
+                    raw_text=None,
+                    force_refresh=False,
+                )
+            )
+            fp = compute_normalized_fingerprint(
+                normalized,
+                target_type=resolved_target or "strain_records",
+            )
+            self.pipeline.update_connector_check_state(
+                connector["id"],
+                last_fingerprint=fp,
+                last_checked_at=_utc_now_iso(),
+                last_change_status="synced",
+                clear_error=True,
+            )
+        except Exception as exc:
+            logger.debug("写回后刷新连接器指纹失败（已忽略，不影响保藏结果）: %s", exc)
+
+    def _handle_remote_first_failure(
+        self,
+        *,
+        batch_id: str,
+        connector: Optional[Dict[str, Any]],
+        source_module: str,
+        prepared_items: List[Dict[str, Any]],
+        freezers: List[Dict[str, Any]],
+        manual_bindings: Optional[Dict[str, Dict[str, Any]]],
+        tsv_by_sheet: Dict[str, str],
+        remote_result: RemoteWriteResult,
+    ) -> Dict[str, Any]:
+        """处理 remote_first 远端未全量成功时的分支：全败不落盘，部分分表成功则局部落盘。"""
+        synced_set = {
+            str(c).strip().upper()
+            for c in remote_result.synced_codes
+            if str(c).strip()
+        }
+        synced_items_subset = [
+            it
+            for it in prepared_items
+            if str(it.get("sample_code") or "").strip().upper() in synced_set
+        ]
+        if not synced_set or not synced_items_subset:
+            return {
+                "ok": False,
+                "write_mode": "remote_first",
+                "partial_committed": False,
+                "committed_codes": [],
+                "failed_codes": [
+                    str(it.get("sample_code") or "").strip().upper()
+                    for it in prepared_items
+                ],
+                "batch": None,
+                "items": [],
+                "label_print_payload": None,
+                "tsv_by_sheet": tsv_by_sheet,
+                "remote_result": remote_result.model_dump(),
+                "physical_tour_stops": [],
+                "sequence_warnings": [],
+            }
+
+        failed_items_subset = [
+            it
+            for it in prepared_items
+            if str(it.get("sample_code") or "").strip().upper() not in synced_set
+        ]
+        failed_codes = [
+            str(it.get("sample_code") or "").strip().upper()
+            for it in failed_items_subset
+        ]
+        subset_binding_plan = resolve_physical_bindings_for_plan(
+            freezers,
+            synced_items_subset,
+            manual_bindings=manual_bindings,
+        )
+        subset_remote_rows = _extract_written_row_map(remote_result, allowed_codes=synced_set)
+        subset_tsv = build_tsv_by_sheet(synced_items_subset)
+        failed_tsv = build_tsv_by_sheet(failed_items_subset) if failed_items_subset else subset_tsv
+
+        committed_items, tour_stops = self._persist_preservation_in_conn(
+            batch_id=batch_id,
+            connector=connector,
+            source_module=source_module,
+            sync_to_remote=True,
+            prepared_items=synced_items_subset,
+            freezers=freezers,
+            binding_plan=subset_binding_plan,
+            tsv_by_sheet=subset_tsv,
+            remote_excel_rows=subset_remote_rows,
+            remote_synced=True,
+            batch_status_override="partial_synced",
+            failed_items_count=len(failed_codes),
+            remote_error_message=remote_result.message,
+        )
+        seq_warnings = self._link_sequences_after_commit(committed_items, source_module)
+        self._refresh_connector_fingerprint_after_write(connector)
+        batch_data = self.get_batch(batch_id)
+        print_payload = build_label_print_payload(batch_data["batch"], batch_data["items"])
+        self.printer_adapter.enqueue_print_job(print_payload)
+        return {
+            "ok": False,
+            "write_mode": "remote_first",
+            "partial_committed": True,
+            "committed_codes": sorted(synced_set),
+            "failed_codes": failed_codes,
+            **batch_data,
+            "label_print_payload": print_payload,
+            "tsv_by_sheet": failed_tsv,
+            "remote_result": remote_result.model_dump(),
+            "physical_tour_stops": tour_stops,
+            "sequence_warnings": seq_warnings,
+        }
+
     def commit_preservation(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """原子保存本地记录、16S 序列、物理冰箱绑定、保藏批次单与预留打印载荷，并可选同步写回远端。"""
+        """支持 `remote_first`（先写远端并校验再落本地）与 `local_fallback` 两种写入策略的原子保藏提交。"""
+        with _LOCAL_COMMIT_LOCK:
+            return self._commit_preservation_locked(payload)
+
+    def _commit_preservation_locked(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         raw_items: List[Dict[str, Any]] = list(payload.get("items") or [])
         if not raw_items:
             raise ValueError("待保藏菌株列表不能为空")
@@ -573,6 +1274,8 @@ class PreservationService:
         connector = self._resolve_strain_connector(connector_id)
         source_module = str(payload.get("source_module") or "manual").strip()
         sync_to_remote = bool(payload.get("sync_to_remote", True))
+        raw_mode = str(payload.get("write_mode") or self.default_write_mode).strip()
+        write_mode = "remote_first" if raw_mode == "remote_first" else "local_fallback"
         explicit_bindings = payload.get("physical_bindings")
         manual_bindings = _derive_manual_bindings_from_items(
             raw_items,
@@ -580,284 +1283,110 @@ class PreservationService:
         )
 
         batch_id = f"pres_{uuid.uuid4().hex[:12]}"
-        now_utc = _utc_now_iso()
-        now_local = datetime.now().isoformat()
+        prepared_items = _prepare_items_for_binding(raw_items)
+        req_check = validate_preservation_required_fields(prepared_items)
+        if not req_check["ok"]:
+            raise ValueError(f"保藏必填项未完善: {'; '.join(req_check['errors'][:3])}")
+        tsv_by_sheet = build_tsv_by_sheet(prepared_items)
 
         conn = self._connect()
-        committed_items: List[Dict[str, Any]] = []
-        prepared_items = _prepare_items_for_binding(raw_items)
-        tsv_by_sheet = build_tsv_by_sheet(prepared_items)
-        tour_stops: List[Dict[str, Any]] = []
         try:
-            existing_codes = {
-                str(r["sample_code"]).strip().upper()
-                for r in conn.execute("SELECT sample_code FROM records WHERE sample_code IS NOT NULL").fetchall()
-            }
-            seen_batch_codes: set[str] = set()
-            for item in prepared_items:
-                code = str(item.get("sample_code") or "").strip().upper()
-                if not code:
-                    raise ValueError("存在未分配编号的条目，请先执行算号预检")
-                if code in existing_codes:
-                    raise ValueError(f"菌株编号 {code} 已在本地库中存在，请重新刷新算号避免撞号")
-                if code in seen_batch_codes:
-                    raise ValueError(f"同批次内存在重复编号 {code}")
-                seen_batch_codes.add(code)
-
-            freezers = load_freezers_rows(conn)
-            binding_plan = resolve_physical_bindings_for_plan(
-                freezers,
-                prepared_items,
-                manual_bindings=manual_bindings,
-            )
-            conflict_boxes = [b for b in binding_plan["box_bindings"] if b.get("physical_conflict")]
-            if conflict_boxes:
-                first_bad = conflict_boxes[0]
-                raise ValueError(
-                    f"物理冰箱绑定冲突 ({first_bad.get('logical_box_code') or ''}): "
-                    f"{first_bad.get('conflict_reason') or '孔位已被占用'}"
-                )
-
-            entries_with_bindings: List[Dict[str, Any]] = []
-            for item, item_binding in zip(prepared_items, binding_plan["item_bindings"]):
-                item_id = f"pitem_{uuid.uuid4().hex[:12]}"
-                record_id = f"rec_{uuid.uuid4().hex[:12]}"
-                code = str(item["sample_code"]).strip().upper()
-                genus_code = str(item["genus_code"]).strip().upper()
-                serial_num = int(item["serial_number"])
-                sheet_name = str(item.get("sheet_name") or ("杂菌" if genus_code == "ZJ" else genus_code)).strip()
-                species_cn = str(item.get("species_cn") or "").strip()
-                species_latin = str(item.get("species_latin") or "").strip()
-                species_val = species_cn or species_latin or str(item.get("species") or code)
-                source_flag = str(item.get("source_flag") or "-").strip() or "-"
-                logical_box_id = str(item["box_id"])
-                position = str(item["position"])
-                storage_date = str(item.get("storage_date") or datetime.now().strftime("%Y-%m-%d"))
-                original_code = str(item.get("original_code") or "").strip()
-                strain_val = original_code or str(item.get("strain") or "").strip()
-                country_val = str(item.get("country") or "").strip()
-                source_val = str(item.get("source") or "").strip()
-                host_val = str(item.get("host") or "").strip()
-                sequence_text, has_seq_binding = _extract_sequence_from_item(item)
-                explicit_seq_type = str(item.get("sequence_type") or "").strip()
-                record_seq_type = explicit_seq_type or ("DNA" if has_seq_binding else None)
-
-                logical_box_code = extract_logical_box_code(position, logical_box_id, item.get("metadata"))
-                tube_slots = parse_tube_slot_labels(position, item.get("metadata"))
-                is_physically_bound = bool(
-                    item_binding.get("freezer_id") and item_binding.get("physical_box_id")
-                )
-                db_freezer_id = item_binding["freezer_id"] if is_physically_bound else None
-                db_shelf_id = item_binding["shelf_id"] if is_physically_bound else None
-                db_cabinet_id = item_binding["cabinet_id"] if is_physically_bound else None
-                db_drawer_id = item_binding["drawer_id"] if is_physically_bound else None
-                db_box_id = item_binding["physical_box_id"] if is_physically_bound else logical_box_id
-
-                meta_dict = _normalize_row_metadata_for_db(
-                    {
-                        **item,
-                        "sample_code": code,
-                        "genus_code": genus_code,
-                        "sheet_name": sheet_name,
-                        "box_code": logical_box_code or logical_box_id,
-                        "position": position,
-                        "storage_date": storage_date,
-                        "source_flag": source_flag,
-                        "original_code": original_code,
-                        "sequence": sequence_text,
-                    }
-                )
-                if is_physically_bound:
-                    meta_dict["physicalBoxId"] = db_box_id
-                    meta_dict["tubeSlots"] = tube_slots
-
-                merged_meta = merge_strain_metadata(
-                    None,
-                    meta_dict,
-                    connector_id=connector["id"] if connector else None,
-                    sheet_id=sheet_name,
-                    synced_at=now_local,
-                    missing_from_remote=False,
-                )
-
-                conn.execute(
-                    """
-                    INSERT INTO records (
-                        id, name, accession, species, strain, sample_type, sequence_type,
-                        source, host, collection_date,
-                        freezer_id, shelf_id, cabinet_id, drawer_id, box_id, position,
-                        sample_code, code_source, code_category, code_genus, code_serial,
-                        sequence, country, metadata, added_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, 'Bacteria', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'B', ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        record_id,
-                        code,
-                        item.get("accession") or None,
-                        species_val,
-                        strain_val or None,
-                        record_seq_type,
-                        source_val or None,
-                        host_val or None,
-                        storage_date,
-                        db_freezer_id,
-                        db_shelf_id,
-                        db_cabinet_id,
-                        db_drawer_id,
-                        db_box_id,
-                        position,
-                        code,
-                        source_flag,
-                        genus_code,
-                        serial_num,
-                        sequence_text or None,
-                        country_val or None,
-                        json.dumps(merged_meta, ensure_ascii=False),
-                        now_local,
-                    ),
-                )
-
-                target_excel_row = item.get("target_excel_row")
-                committed_entry = {
-                    **item,
-                    "id": item_id,
-                    "batch_id": batch_id,
-                    "record_id": record_id,
-                    "sample_code": code,
-                    "source_flag": source_flag,
-                    "genus_code": genus_code,
-                    "sheet_name": sheet_name,
-                    "serial_number": serial_num,
-                    "species_cn": species_cn,
-                    "species_latin": species_latin,
-                    "box_id": logical_box_id,
-                    "position": position,
-                    "physical_binding": item_binding,
-                    "target_excel_row": int(target_excel_row) if target_excel_row else None,
-                    "is_gap_fill": bool(item.get("is_gap_fill")),
-                    "storage_date": storage_date,
-                    "original_code": original_code,
-                    "country": country_val,
-                    "source": source_val,
-                    "host": host_val,
-                    "sequence": sequence_text,
-                    "local_status": "committed",
-                    "remote_status": "pending" if sync_to_remote else "skipped",
-                    "print_status": "pending",
-                }
-                conn.execute(
-                    """
-                    INSERT INTO preservation_batch_items (
-                        id, batch_id, record_id, sample_code, source_flag, genus_code, sheet_name,
-                        serial_number, species_cn, species_latin, box_id, position, target_excel_row,
-                        is_gap_fill, storage_date, original_code, country, source, host, sequence, metadata_json,
-                        local_status, remote_status, print_status, created_at, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'committed', ?, 'pending', ?, ?)
-                    """,
-                    (
-                        item_id,
-                        batch_id,
-                        record_id,
-                        code,
-                        source_flag,
-                        genus_code,
-                        sheet_name,
-                        serial_num,
-                        species_cn,
-                        species_latin,
-                        logical_box_id,
-                        position,
-                        committed_entry["target_excel_row"],
-                        1 if committed_entry["is_gap_fill"] else 0,
-                        storage_date,
-                        original_code,
-                        country_val,
-                        source_val,
-                        host_val,
-                        sequence_text,
-                        json.dumps(meta_dict, ensure_ascii=False),
-                        committed_entry["remote_status"],
-                        now_utc,
-                        now_utc,
-                    ),
-                )
-                committed_items.append(committed_entry)
-                entries_with_bindings.append(
-                    {
-                        "record_id": record_id,
-                        "sample_code": code,
-                        "species": species_val,
-                        "position": position,
-                        "tube_slots": tube_slots,
-                        "binding": item_binding,
-                    }
-                )
-
-            initial_status = "pending_remote" if sync_to_remote else "local_only"
-            conn.execute(
-                """
-                INSERT INTO preservation_batches (
-                    id, connector_id, source_module, status, total_items,
-                    synced_items, failed_items, print_status, tsv_by_sheet_json,
-                    created_at, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, 0, 0, 'pending', ?, ?, ?)
-                """,
-                (
-                    batch_id,
-                    connector["id"] if connector else None,
-                    source_module,
-                    initial_status,
-                    len(committed_items),
-                    json.dumps(tsv_by_sheet, ensure_ascii=False),
-                    now_utc,
-                    now_utc,
-                ),
-            )
-            tour_stops = apply_physical_bindings_in_tx(conn, freezers, entries_with_bindings)
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+            freezers, binding_plan = self._validate_commit_preconditions(conn, prepared_items, manual_bindings)
         finally:
             conn.close()
 
-        # 独立事务同步关联 16S 测序文件至 sequences.db
-        for entry in committed_items:
-            seq_txt = str(entry.get("sequence") or "").strip()
-            if not seq_txt:
-                continue
-            self.sequence_db.save_sequence(
-                {
-                    "sample_id": entry["record_id"],
-                    "sample_code": entry["sample_code"],
-                    "seq_type": "16S",
-                    "title": f"{entry['sample_code']} ({entry.get('species_cn') or entry.get('species_latin') or '16S'})",
-                    "sequence": seq_txt,
-                    "metadata": {
-                        "source_module": source_module,
-                        "original_code": entry.get("original_code") or "",
-                    },
-                }
-            )
-
         remote_result: Optional[RemoteWriteResult] = None
-        if sync_to_remote:
+        remote_excel_rows: Dict[str, int] = {}
+
+        if write_mode == "remote_first" and sync_to_remote:
+            fmt_check = validate_preservation_items_format(prepared_items)
+            if not fmt_check["ok"]:
+                raise ValueError(f"保藏格式校验未通过: {'; '.join(fmt_check['errors'][:3])}")
+            remote_result = self._execute_remote_write(connector, prepared_items)
+            if not remote_result.ok:
+                return self._handle_remote_first_failure(
+                    batch_id=batch_id,
+                    connector=connector,
+                    source_module=source_module,
+                    prepared_items=prepared_items,
+                    freezers=freezers,
+                    manual_bindings=manual_bindings,
+                    tsv_by_sheet=tsv_by_sheet,
+                    remote_result=remote_result,
+                )
+            remote_excel_rows = _extract_written_row_map(remote_result)
+
+        committed_items, tour_stops = self._persist_preservation_in_conn(
+            batch_id=batch_id,
+            connector=connector,
+            source_module=source_module,
+            sync_to_remote=sync_to_remote,
+            prepared_items=prepared_items,
+            freezers=freezers,
+            binding_plan=binding_plan,
+            tsv_by_sheet=tsv_by_sheet,
+            remote_excel_rows=remote_excel_rows,
+            remote_synced=bool(remote_result and remote_result.ok),
+        )
+
+        seq_warnings = self._link_sequences_after_commit(committed_items, source_module)
+
+        if write_mode == "remote_first" and sync_to_remote and remote_result and remote_result.ok:
+            self._refresh_connector_fingerprint_after_write(connector)
+        elif write_mode != "remote_first" and sync_to_remote:
             remote_result = self._execute_remote_write(connector, committed_items)
             self._apply_remote_write_outcome(batch_id, committed_items, remote_result)
+            if remote_result.ok or remote_result.synced_codes:
+                self._refresh_connector_fingerprint_after_write(connector)
 
         batch_data = self.get_batch(batch_id)
         print_payload = build_label_print_payload(batch_data["batch"], batch_data["items"])
         self.printer_adapter.enqueue_print_job(print_payload)
         return {
+            "ok": True,
+            "write_mode": write_mode,
             **batch_data,
             "label_print_payload": print_payload,
             "tsv_by_sheet": tsv_by_sheet,
             "remote_result": remote_result.model_dump() if remote_result else None,
             "physical_tour_stops": tour_stops,
+            "sequence_warnings": seq_warnings,
         }
+
+    def _update_record_remote_excel_row(
+        self,
+        conn: sqlite3.Connection,
+        item: Dict[str, Any],
+        code: str,
+        excel_row: int,
+    ) -> None:
+        """将远端写入确认后的 Excel 行号回填到 records.metadata.remoteExcelRow。"""
+        rec_row = None
+        rec_id = item.get("record_id")
+        if rec_id:
+            rec_row = conn.execute(
+                "SELECT id, metadata FROM records WHERE id = ?",
+                (rec_id,),
+            ).fetchone()
+        if rec_row is None:
+            rec_row = conn.execute(
+                "SELECT id, metadata FROM records WHERE UPPER(sample_code) = ?",
+                (code,),
+            ).fetchone()
+        if rec_row is None:
+            return
+        try:
+            meta_obj = json.loads(rec_row["metadata"] or "{}") if rec_row["metadata"] else {}
+        except Exception as exc:
+            logger.warning("解析 records.metadata 失败 (%s): %s", code, exc)
+            meta_obj = {}
+        if not isinstance(meta_obj, dict):
+            meta_obj = {}
+        meta_obj["remoteExcelRow"] = int(excel_row)
+        conn.execute(
+            "UPDATE records SET metadata = ? WHERE id = ?",
+            (json.dumps(meta_obj, ensure_ascii=False), rec_row["id"]),
+        )
 
     def _apply_remote_write_outcome(
         self,
@@ -865,30 +1394,37 @@ class PreservationService:
         items: List[Dict[str, Any]],
         result: RemoteWriteResult,
     ) -> None:
-        synced_set = {c.upper() for c in result.synced_codes}
+        synced_set = {str(c).strip().upper() for c in result.synced_codes if str(c).strip()}
+        excel_row_map = _extract_written_row_map(result)
         now_utc = _utc_now_iso()
         conn = self._connect()
         try:
             synced_cnt = 0
             failed_cnt = 0
             for item in items:
-                code = str(item["sample_code"]).upper()
+                code = str(item["sample_code"]).strip().upper()
                 if result.ok or code in synced_set:
                     item_status = "synced"
                     synced_cnt += 1
                     err_msg = None
+                    excel_row = excel_row_map.get(code)
                 else:
                     item_status = "failed"
                     failed_cnt += 1
                     err_msg = result.message
+                    excel_row = None
                 conn.execute(
                     """
                     UPDATE preservation_batch_items
-                    SET remote_status = ?, error_message = ?, updated_at = ?
+                    SET remote_status = ?, error_message = ?,
+                        target_excel_row = COALESCE(?, target_excel_row),
+                        updated_at = ?
                     WHERE id = ?
                     """,
-                    (item_status, err_msg, now_utc, item["id"]),
+                    (item_status, err_msg, excel_row, now_utc, item["id"]),
                 )
+                if item_status == "synced" and excel_row is not None:
+                    self._update_record_remote_excel_row(conn, item, code, excel_row)
             batch_status = "remote_synced" if failed_cnt == 0 else "remote_failed"
             conn.execute(
                 """
@@ -957,6 +1493,9 @@ class PreservationService:
             conn.commit()
         finally:
             conn.close()
+
+        if result.ok or result.synced_codes:
+            self._refresh_connector_fingerprint_after_write(connector)
 
         final_data = self.get_batch(batch_id)
         return {
@@ -1133,3 +1672,426 @@ class PreservationService:
             return commit_move_boxes(conn, moves, mode=mode)
         finally:
             conn.close()
+
+    def update_remote_strain_fields(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """先向远端在线表格按主键写回非主键字段，验证成功后同步更新本地缓存记录（保留物理坐标）。"""
+        sample_code = str(payload.get("sample_code") or "").strip().upper()
+        raw_updates = payload.get("updates")
+        if not sample_code:
+            raise ValueError("菌株编号 sample_code 不能为空")
+        if not isinstance(raw_updates, dict) or not raw_updates:
+            raise ValueError("待更新字段 updates 不能为空")
+
+        updates: Dict[str, str] = {
+            str(k).strip(): ("" if v is None else str(v).strip())
+            for k, v in raw_updates.items()
+            if str(k).strip()
+        }
+        conn = self._connect()
+        try:
+            rec = conn.execute(
+                "SELECT id, code_genus, metadata FROM records WHERE UPPER(sample_code) = ?",
+                (sample_code,),
+            ).fetchone()
+            if rec is None:
+                raise KeyError(f"本地未找到菌株记录 {sample_code}")
+            meta = json.loads(rec["metadata"] or "{}") if rec["metadata"] else {}
+            genus_code = str(rec["code_genus"] or "").strip().upper()
+            default_sheet = "杂菌" if genus_code == "ZJ" else genus_code
+            sheet_name = str(
+                payload.get("sheet_name") or meta.get("remoteSheet") or default_sheet
+            ).strip()
+            raw_row = meta.get("remoteExcelRow")
+            expected_row = int(raw_row) if isinstance(raw_row, (int, float)) or (
+                isinstance(raw_row, str) and raw_row.isdigit()
+            ) else None
+        finally:
+            conn.close()
+
+        connector = self._resolve_strain_connector(payload.get("connector_id"))
+        if connector is None:
+            raise KeyError("未找到可用的菌毒种库在线连接器")
+        writer = self._build_remote_writer(connector)
+        if writer is None:
+            raise ValueError(f"连接器 {connector.get('plugin_id')} 不支持远程单字段回写")
+        secrets = self.pipeline.secret_store.get_secrets(connector["id"])
+        remote_res = writer.update_strain_fields_remote(
+            connector.get("config") or {},
+            secrets,
+            sheet_name=sheet_name,
+            sample_code=sample_code,
+            updates=updates,
+            expected_excel_row=expected_row,
+        )
+        if not remote_res.ok:
+            return {
+                "ok": False,
+                "sample_code": sample_code,
+                "remote_result": remote_res.model_dump(),
+                "message": remote_res.message,
+            }
+
+        self._apply_remote_field_updates_locally(sample_code, remote_res.details)
+        return {
+            "ok": True,
+            "sample_code": sample_code,
+            "remote_result": remote_res.model_dump(),
+            "message": remote_res.message,
+        }
+
+    def _apply_remote_field_updates_locally(
+        self,
+        sample_code: str,
+        details: Dict[str, Any],
+    ) -> None:
+        updated_fields = details.get("updated_fields")
+        if not isinstance(updated_fields, dict):
+            updated_fields = {}
+        excel_row = details.get("excel_row")
+        header_to_meta = {
+            "毒力基因": "virulenceGenes",
+            "最适培养温度": "growthTemp",
+            "选择性平板1菌落特征": "selectivePlate1",
+            "选择性平板2菌落特征": "selectivePlate2",
+            "氧化酶实验": "oxidaseTest",
+            "触媒实验": "catalaseTest",
+            "是否验证": "isVerified",
+            "是否测序": "isSequenced",
+            "是否为扩增宿主": "isAmplificationHost",
+            "原编号（其他来源需填）": "originalCode",
+            "能否被裂解": "canBeLysed",
+            "裂解phage编号": "lyticPhageIds",
+            "市面产品裂解测试（XXX产品+可裂解/不裂解）": "commercialProductLysisTest",
+            "标识": "sourceFlag",
+            "入库时间": "storageDate",
+        }
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT id, species, source, host, collection_date, position, strain, metadata FROM records "
+                "WHERE UPPER(sample_code) = ?",
+                (sample_code,),
+            ).fetchone()
+            if row is None:
+                return
+            meta = json.loads(row["metadata"] or "{}") if row["metadata"] else {}
+            if excel_row:
+                meta["remoteExcelRow"] = int(excel_row)
+            col_updates: Dict[str, str] = {}
+            for hdr, val in updated_fields.items():
+                meta_key = header_to_meta.get(hdr)
+                if meta_key:
+                    meta[meta_key] = val
+                if hdr == "种名":
+                    col_updates["species"] = val
+                elif hdr == "菌株来源":
+                    col_updates["source"] = val
+                elif hdr == "宿主样本":
+                    col_updates["host"] = val
+                elif hdr == "入库时间":
+                    col_updates["collection_date"] = val
+                elif hdr == "保存位置":
+                    col_updates["position"] = val
+                elif hdr == "原编号（其他来源需填）":
+                    col_updates["strain"] = val
+            conn.execute(
+                """
+                UPDATE records
+                SET species = ?, source = ?, host = ?, collection_date = ?, position = ?, strain = ?, metadata = ?
+                WHERE id = ?
+                """,
+                (
+                    col_updates.get("species", row["species"]),
+                    col_updates.get("source", row["source"]),
+                    col_updates.get("host", row["host"]),
+                    col_updates.get("collection_date", row["collection_date"]),
+                    col_updates.get("position", row["position"]),
+                    col_updates.get("strain", row["strain"]),
+                    json.dumps(meta, ensure_ascii=False),
+                    row["id"],
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _load_delete_context(
+        self,
+        record_ids: Sequence[str],
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+        cleaned_ids: List[str] = []
+        seen: set[str] = set()
+        for rid in record_ids:
+            val = str(rid or "").strip()
+            if val and val not in seen:
+                seen.add(val)
+                cleaned_ids.append(val)
+        if not cleaned_ids:
+            return [], {}
+
+        conn = self._connect()
+        try:
+            records: List[Dict[str, Any]] = []
+            chunk_size = 400
+            for idx in range(0, len(cleaned_ids), chunk_size):
+                chunk = cleaned_ids[idx : idx + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT id, sample_code, code_genus, metadata FROM records WHERE id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    records.append(
+                        {
+                            "id": str(row["id"]),
+                            "sample_code": str(row["sample_code"] or "").strip().upper(),
+                            "code_genus": str(row["code_genus"] or "").strip().upper(),
+                            "metadata": _parse_record_meta_dict(row["metadata"]),
+                        }
+                    )
+            rule_rows = conn.execute(
+                "SELECT genus_code, sheet_name FROM biobank_genus_rules"
+            ).fetchall()
+            genus_sheet_map = {
+                str(r["genus_code"] or "").strip().upper(): str(r["sheet_name"] or "").strip()
+                for r in rule_rows
+                if str(r["genus_code"] or "").strip() and str(r["sheet_name"] or "").strip()
+            }
+            return records, genus_sheet_map
+        finally:
+            conn.close()
+
+    def _partition_delete_targets(
+        self,
+        records: List[Dict[str, Any]],
+        genus_sheet_map: Dict[str, str],
+        *,
+        sync_remote: bool,
+    ) -> Tuple[List[str], Dict[str, Tuple[Dict[str, Any], List[Dict[str, Any]]]]]:
+        if not sync_remote:
+            return [r["id"] for r in records], {}
+
+        connectors = self.pipeline.list_connectors()
+        connectors_by_id = {str(c["id"]): c for c in connectors}
+        default_td_connector = next(
+            (
+                c
+                for c in connectors
+                if c.get("enabled")
+                and c.get("target_type") == "strain_records"
+                and c.get("plugin_id") == "tencent_docs_browser"
+            ),
+            None,
+        )
+
+        pure_local_ids: List[str] = []
+        remote_groups: Dict[str, Tuple[Dict[str, Any], List[Dict[str, Any]]]] = {}
+
+        for rec in records:
+            sample_code = rec["sample_code"]
+            if not sample_code:
+                pure_local_ids.append(rec["id"])
+                continue
+
+            connector_id, sheet_name, remote_row_index = _extract_delete_remote_meta(
+                rec["metadata"],
+                sample_code,
+                rec["code_genus"],
+                genus_sheet_map,
+            )
+            target_connector: Optional[Dict[str, Any]] = None
+            if connector_id and connector_id in connectors_by_id:
+                cand = connectors_by_id[connector_id]
+                if cand.get("plugin_id") == "tencent_docs_browser" and cand.get("enabled"):
+                    target_connector = cand
+            elif default_td_connector is not None and sheet_name:
+                target_connector = default_td_connector
+
+            if target_connector is None:
+                pure_local_ids.append(rec["id"])
+                continue
+
+            cid = str(target_connector["id"])
+            if cid not in remote_groups:
+                remote_groups[cid] = (target_connector, [])
+            remote_groups[cid][1].append(
+                {
+                    "record_id": rec["id"],
+                    "sample_code": sample_code,
+                    "code_genus": rec["code_genus"],
+                    "sheet_name": sheet_name,
+                    "remote_row_index": remote_row_index,
+                }
+            )
+        return pure_local_ids, remote_groups
+
+    def _execute_remote_clear_groups(
+        self,
+        remote_groups: Dict[str, Tuple[Dict[str, Any], List[Dict[str, Any]]]],
+        scoped_sheets: Optional[Sequence[str]],
+    ) -> Tuple[List[str], List[str], List[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        remote_deletable_ids: List[str] = []
+        cleared_codes: List[str] = []
+        skipped_codes: List[str] = []
+        failed_remote: List[Dict[str, Any]] = []
+        refreshed_connectors: List[Dict[str, Any]] = []
+
+        for connector, items in remote_groups.values():
+            writer = self._build_remote_writer(connector) or TencentDocsBrowserWriter()
+            try:
+                clear_res = writer.clear_strain_rows_remote(
+                    connector.get("config") or {},
+                    items,
+                    scoped_sheets=scoped_sheets,
+                )
+            except Exception as exc:
+                logger.error("远端清理连接器 %s 异常: %s", connector.get("id"), exc)
+                for item in items:
+                    failed_remote.append(
+                        {
+                            "sample_code": item["sample_code"],
+                            "sheet_name": item["sheet_name"],
+                            "reason": f"远端清理执行异常: {exc}",
+                        }
+                    )
+                continue
+
+            grp_cleared = [str(c).strip().upper() for c in clear_res.get("cleared_codes") or [] if str(c).strip()]
+            grp_skipped = [str(c).strip().upper() for c in clear_res.get("skipped_not_found") or [] if str(c).strip()]
+            grp_failed = [f for f in (clear_res.get("failed") or []) if isinstance(f, dict)]
+            cleared_codes.extend(grp_cleared)
+            skipped_codes.extend(grp_skipped)
+            failed_remote.extend(grp_failed)
+
+            ok_codes = set(grp_cleared) | set(grp_skipped)
+            failed_codes = {
+                str(f.get("sample_code") or "").strip().upper()
+                for f in grp_failed
+                if str(f.get("sample_code") or "").strip()
+            }
+            for item in items:
+                code = item["sample_code"]
+                if code in ok_codes and code not in failed_codes:
+                    remote_deletable_ids.append(item["record_id"])
+            if grp_cleared:
+                refreshed_connectors.append(connector)
+
+        return (
+            remote_deletable_ids,
+            cleared_codes,
+            skipped_codes,
+            failed_remote,
+            refreshed_connectors,
+        )
+
+    def _delete_local_records_and_sequences(self, deletable_ids: List[str]) -> bool:
+        db_mgr = StrainDBManager(self.db_path)
+        try:
+            deleted_ok = db_mgr.delete_records_batch(deletable_ids)
+        finally:
+            db_mgr.cleanup()
+        if not deleted_ok:
+            return False
+
+        for sample_id in deletable_ids:
+            try:
+                self.sequence_db.delete_sequences_by_sample(sample_id)
+            except Exception as exc:
+                logger.warning("清理样本 %s 关联 16S 序列失败: %s", sample_id, exc)
+        return True
+
+    def delete_strain_records_with_remote(
+        self,
+        record_ids: Sequence[str],
+        *,
+        sync_remote: bool = True,
+        scoped_sheets: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """先按主键清空远端表格行（保留位置列），确认后再级联删除本地台账与 16S 序列。"""
+        with _LOCAL_COMMIT_LOCK:
+            records, genus_sheet_map = self._load_delete_context(record_ids)
+            if not records:
+                return {
+                    "success": True,
+                    "partial": False,
+                    "deleted_count": 0,
+                    "deleted_ids": [],
+                    "remote_cleared_codes": [],
+                    "remote_skipped_codes": [],
+                    "failed_remote": [],
+                    "message": "未找到匹配的本地菌株记录，无需删除。",
+                }
+
+            pure_local_ids, remote_groups = self._partition_delete_targets(
+                records,
+                genus_sheet_map,
+                sync_remote=sync_remote,
+            )
+
+            remote_deletable_ids: List[str] = []
+            cleared_codes: List[str] = []
+            skipped_codes: List[str] = []
+            failed_remote: List[Dict[str, Any]] = []
+            refreshed_connectors: List[Dict[str, Any]] = []
+            if remote_groups:
+                (
+                    remote_deletable_ids,
+                    cleared_codes,
+                    skipped_codes,
+                    failed_remote,
+                    refreshed_connectors,
+                ) = self._execute_remote_clear_groups(remote_groups, scoped_sheets)
+
+            deletable_ids = list(dict.fromkeys([*pure_local_ids, *remote_deletable_ids]))
+            if remote_groups and not deletable_ids:
+                reason_summary = "; ".join(
+                    f"{f.get('sample_code') or '?'}: {f.get('reason') or '清理失败'}"
+                    for f in failed_remote[:3]
+                )
+                return {
+                    "success": False,
+                    "partial": False,
+                    "deleted_count": 0,
+                    "deleted_ids": [],
+                    "remote_cleared_codes": [],
+                    "remote_skipped_codes": skipped_codes,
+                    "failed_remote": failed_remote,
+                    "message": (
+                        f"远端在线表格清理失败，已保留本地记录以防同步复活: {reason_summary}"
+                        if reason_summary
+                        else "远端在线表格清理失败，已保留本地记录以防同步复活"
+                    ),
+                }
+
+            if deletable_ids:
+                local_ok = self._delete_local_records_and_sequences(deletable_ids)
+                if not local_ok:
+                    return {
+                        "success": False,
+                        "partial": False,
+                        "deleted_count": 0,
+                        "deleted_ids": [],
+                        "remote_cleared_codes": cleared_codes,
+                        "remote_skipped_codes": skipped_codes,
+                        "failed_remote": failed_remote,
+                        "message": "本地数据库删除失败，请检查数据库状态。",
+                    }
+                for conn_obj in refreshed_connectors:
+                    self._refresh_connector_fingerprint_after_write(conn_obj)
+
+            partial = bool(failed_remote)
+            msg = (
+                f"已删除 {len(deletable_ids)} 条本地记录，但有 {len(failed_remote)} 条远端清理失败并已保留本地记录以防同步复活。"
+                if partial
+                else f"已删除 {len(deletable_ids)} 条菌株记录。"
+            )
+            return {
+                "success": True,
+                "partial": partial,
+                "deleted_count": len(deletable_ids),
+                "deleted_ids": deletable_ids,
+                "remote_cleared_codes": cleared_codes,
+                "remote_skipped_codes": skipped_codes,
+                "failed_remote": failed_remote,
+                "message": msg,
+            }
