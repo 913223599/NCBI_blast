@@ -38,8 +38,11 @@ export interface StorageOverviewResponse {
   disk_free_bytes: number
   workspace_used_bytes: number
   reference_db_bytes: number
+  runtime_bytes?: number
   total_used_bytes: number
+  total_file_count?: number
   cleanable_cache_bytes: number
+  cleanable_workspace_bytes?: number
   cleanable_total_bytes: number
   protected_bytes: number
   groups: StorageGroupSummary[]

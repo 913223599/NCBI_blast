@@ -52,14 +52,18 @@ function makeMockOverview(): StorageOverviewResponse {
     disk_free_bytes: 40 * 1024 * 1024 * 1024,
     workspace_used_bytes: 6 * 1024 * 1024 * 1024,
     reference_db_bytes: 94 * 1024 * 1024 * 1024,
-    total_used_bytes: 100 * 1024 * 1024 * 1024,
+    runtime_bytes: 5 * 1024 * 1024 * 1024,
+    total_used_bytes: 105 * 1024 * 1024 * 1024,
+    total_file_count: 150000,
     cleanable_cache_bytes: 150 * 1024 * 1024,
-    cleanable_total_bytes: 5 * 1024 * 1024 * 1024,
-    protected_bytes: 95 * 1024 * 1024 * 1024,
+    cleanable_workspace_bytes: 5 * 1024 * 1024 * 1024 + 150 * 1024 * 1024,
+    cleanable_total_bytes: 99 * 1024 * 1024 * 1024 + 150 * 1024 * 1024,
+    protected_bytes: 6 * 1024 * 1024 * 1024,
     groups: [
-      { id: 'cache', name: '缓存与临时文件', color: '#f59e0b', sort_order: 1, size_bytes: 150 * 1024 * 1024, file_count: 12, item_count: 3 },
+      { id: 'reference_dbs', name: '参考生物库与模型', color: '#0ea5e9', sort_order: 1, size_bytes: 94 * 1024 * 1024 * 1024, file_count: 69000, item_count: 25 },
+      { id: 'cache', name: '缓存与临时文件', color: '#f59e0b', sort_order: 6, size_bytes: 150 * 1024 * 1024, file_count: 12, item_count: 3 },
       { id: 'assembly', name: '基因组拼接结果', color: '#3b82f6', sort_order: 2, size_bytes: 5 * 1024 * 1024 * 1024, file_count: 800, item_count: 2 },
-      { id: 'protected', name: '核心数据与参考库', color: '#94a3b8', sort_order: 6, size_bytes: 95 * 1024 * 1024 * 1024, file_count: 5000, item_count: 4 },
+      { id: 'protected', name: '核心数据与程序环境', color: '#64748b', sort_order: 7, size_bytes: 6 * 1024 * 1024 * 1024, file_count: 80188, item_count: 10 },
     ],
     categories: [
       {
@@ -92,17 +96,31 @@ function makeMockOverview(): StorageOverviewResponse {
       },
       {
         id: 'bio_reference_dbs',
-        group_id: 'protected',
+        group_id: 'reference_dbs',
         name: '参考生物库与模型权重',
-        description: '大型生信索引库，请在本地数据库维护。',
+        description: '大型生信索引库，可按需卸载或前往本地数据库重装。',
         rel_roots: ['database', 'models'],
         size_bytes: 94 * 1024 * 1024 * 1024,
-        item_count: 10,
-        file_count: 5000,
+        item_count: 25,
+        file_count: 69000,
+        last_modified: 1796100000,
+        cleanable: true,
+        cleanable_safe: false,
+        is_reference_db: true,
+      },
+      {
+        id: 'app_runtime',
+        group_id: 'protected',
+        name: '程序本体、工具链与运行环境',
+        description: '内置工具链与运行时文件，受系统保护。',
+        rel_roots: ['.'],
+        size_bytes: 5 * 1024 * 1024 * 1024,
+        item_count: 8,
+        file_count: 80000,
         last_modified: 1796100000,
         cleanable: false,
         cleanable_safe: false,
-        is_reference_db: true,
+        is_reference_db: false,
       },
     ],
   }
@@ -181,23 +199,25 @@ describe('StoragePanel 存储空间管理维护面板', () => {
     mockOpenDir.mockResolvedValue({ success: true, opened_path: 'results/assembly' })
   })
 
-  it('加载概览后渲染分段条、快捷缓存卡片、分类列表与受保护区域，且视图可切换', async () => {
+  it('加载概览后默认展示工作站全景总占用、可清理参考生物库、受保护程序环境，且视图可切换', async () => {
     const StoragePanel = (await import('../StoragePanel.vue')).default
     const wrapper = mount(StoragePanel)
     await flushPromises()
 
     expect(mockGetOverview).toHaveBeenCalledTimes(1)
-    expect(wrapper.text()).toContain('6.00 GB')
+    expect(wrapper.text()).toContain('105.00 GB')
     expect(wrapper.find('.storage-stacked-bar').exists()).toBe(true)
     expect(wrapper.text()).toContain('150.00 MB')
     expect(wrapper.text()).toContain('基因组拼接组装结果')
     expect(wrapper.text()).toContain('参考生物库与模型权重')
+    expect(wrapper.text()).toContain('程序本体、工具链与运行环境')
+    expect(wrapper.find('[data-testid="manage-cat-bio_reference_dbs"]').exists()).toBe(true)
 
-    // 切换包含参考库全景视图
-    const viewToggleAll = wrapper.find('[data-testid="view-mode-all"]')
-    expect(viewToggleAll.exists()).toBe(true)
-    await viewToggleAll.trigger('click')
-    expect(wrapper.text()).toContain('100.00 GB')
+    // 切换仅看结果与缓存视图
+    const viewToggleWs = wrapper.find('[data-testid="view-mode-workspace"]')
+    expect(viewToggleWs.exists()).toBe(true)
+    await viewToggleWs.trigger('click')
+    expect(wrapper.text()).toContain('5.15 GB')
 
     // 全部 <button> 必须显式带有 type="button"
     for (const btn of wrapper.findAll('button')) {

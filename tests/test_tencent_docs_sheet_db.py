@@ -2092,8 +2092,8 @@ def test_delete_strain_records_with_remote_aborts_local_on_failure_and_deletes_o
     assert seq_mgr.load_sequences_by_sample("rec_hjbv_128") == []
 
 
-def test_browser_login_session_expires_after_30_minutes_and_clears_auth_state(tmp_path: Path) -> None:
-    """验证腾讯文档直连账号登录态超过 30 分钟自动失效、清理认证缓存并拦截导出请求。"""
+def test_browser_login_session_expires_after_8_hours_and_clears_auth_state(tmp_path: Path) -> None:
+    """验证腾讯文档直连账号登录态默认 8 小时有效，超时自动失效、清理认证缓存并拦截导出请求。"""
     import json
     import time
 
@@ -2102,7 +2102,7 @@ def test_browser_login_session_expires_after_30_minutes_and_clears_auth_state(tm
         TencentDocsBrowserConnector,
     )
 
-    assert DEFAULT_LOGIN_SESSION_TTL_SEC == 1800
+    assert DEFAULT_LOGIN_SESSION_TTL_SEC == 8 * 3600
     connector = TencentDocsBrowserConnector(profiles_root=tmp_path / "profiles")
     cfg = {
         "doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001",
@@ -2118,7 +2118,7 @@ def test_browser_login_session_expires_after_30_minutes_and_clears_auth_state(tm
     export_cache = profile_dir / "export_cache.xlsx"
     export_cache.write_bytes(b"mock_xlsx")
 
-    # 1. 刚登录 29 分钟（< 1800 秒）应仍有效并返回剩余秒数
+    # 1. 已登录 7 小时 59 分钟（< 28800 秒）应仍有效并返回剩余秒数
     now = time.time()
     connector._save_login_status(
         "ttl_case",
@@ -2126,7 +2126,7 @@ def test_browser_login_session_expires_after_30_minutes_and_clears_auth_state(tm
             "logged_in": True,
             "profile_name": "ttl_case",
             "profile_dir": str(profile_dir),
-            "login_ts": now - 1740,
+            "login_ts": now - (8 * 3600 - 60),
             "last_url": "https://docs.qq.com/sheet/DExampleSheetId0001",
             "message": "ok",
         },
@@ -2137,14 +2137,14 @@ def test_browser_login_session_expires_after_30_minutes_and_clears_auth_state(tm
     assert 50 <= int(active_status["remaining_sec"]) <= 65
     assert cookie_file.is_file() is True
 
-    # 2. 超过 30 分钟（1805 秒前登录）应立即判定失效并清理 Cookies/Local Storage/导出缓存
+    # 2. 超过 8 小时（28805 秒前登录）应立即判定失效并清理 Cookies/Local Storage/导出缓存
     connector._save_login_status(
         "ttl_case",
         {
             "logged_in": True,
             "profile_name": "ttl_case",
             "profile_dir": str(profile_dir),
-            "login_ts": now - 1805,
+            "login_ts": now - (8 * 3600 + 5),
             "last_url": "https://docs.qq.com/sheet/DExampleSheetId0001",
             "message": "ok",
         },
@@ -2153,7 +2153,7 @@ def test_browser_login_session_expires_after_30_minutes_and_clears_auth_state(tm
     assert expired_status["logged_in"] is False
     assert expired_status["expired"] is True
     assert expired_status["remaining_sec"] == 0
-    assert "30 分钟" in expired_status["message"]
+    assert "8 小时" in expired_status["message"]
     assert cookie_file.exists() is False
     assert local_storage_dir.exists() is False
     assert export_cache.exists() is False
@@ -2162,8 +2162,70 @@ def test_browser_login_session_expires_after_30_minutes_and_clears_auth_state(tm
     assert persisted["logged_in"] is False
     assert persisted["expired"] is True
 
-    with pytest.raises(PermissionError, match="30 分钟"):
+    with pytest.raises(PermissionError, match="8 小时"):
         connector._export_sheets_with_browser(cfg)
+
+
+def test_lifecycle_cleanup_clears_all_tencent_docs_browser_sessions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证软件启动与关闭时统一清理所有腾讯文档直连登录记录与认证缓存。"""
+    import json
+    import time
+
+    from src.backend import api_server
+    from src.backend.services.biobank.connectors import tencent_docs_browser as td_mod
+    from src.backend.services.biobank.connectors.tencent_docs_browser import (
+        TencentDocsBrowserConnector,
+        clear_all_tencent_docs_browser_sessions,
+    )
+
+    profiles_root = tmp_path / "profiles"
+    connector = TencentDocsBrowserConnector(profiles_root=profiles_root)
+    now = time.time()
+
+    for prof in ("default", "phage_sheet"):
+        pdir = connector.get_profile_dir(prof)
+        cfile = pdir / "Default" / "Network" / "Cookies"
+        cfile.parent.mkdir(parents=True, exist_ok=True)
+        cfile.write_text("secret_cookie", encoding="utf-8")
+        ls_dir = pdir / "Default" / "Local Storage"
+        ls_dir.mkdir(parents=True, exist_ok=True)
+        (ls_dir / "token.ldb").write_text("secret_ls", encoding="utf-8")
+        (pdir / "export_cache.xlsx").write_bytes(b"cached_xlsx")
+        connector._save_login_status(
+            prof,
+            {
+                "logged_in": True,
+                "profile_name": prof,
+                "profile_dir": str(pdir),
+                "login_ts": now,
+                "last_url": "https://docs.qq.com/sheet/DExampleSheetId0001",
+                "message": "ok",
+            },
+        )
+
+    cleaned = clear_all_tencent_docs_browser_sessions(profiles_root, reason="shutdown")
+    assert cleaned == 2
+
+    for prof in ("default", "phage_sheet"):
+        pdir = connector.get_profile_dir(prof)
+        assert (pdir / "Default" / "Network" / "Cookies").exists() is False
+        assert (pdir / "Default" / "Local Storage").exists() is False
+        assert (pdir / "export_cache.xlsx").exists() is False
+        state = json.loads((pdir / "session_state.json").read_text(encoding="utf-8"))
+        assert state["logged_in"] is False
+        assert state["expired"] is False
+        assert state["cleared_reason"] == "shutdown"
+
+    # 校验 api_server 启动/退出钩子能够安全调用清理函数且不抛出异常
+    monkeypatch.setattr(td_mod, "DEFAULT_PROFILES_ROOT", profiles_root)
+    connector._save_login_status("default", {"logged_in": True, "login_ts": now})
+    api_server._clear_biobank_browser_sessions_safely("startup")
+    reloaded = json.loads((connector.get_profile_dir("default") / "session_state.json").read_text(encoding="utf-8"))
+    assert reloaded["logged_in"] is False
+    assert reloaded["cleared_reason"] == "startup"
 
 
 def test_ensure_genus_sheet_creates_phage_18_col_template() -> None:

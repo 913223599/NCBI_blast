@@ -1,6 +1,6 @@
 /**
  * Electron Preload Bridge 全局强类型声明
- * 与 electron-shell/preload.js 暴露的 11 个 contextBridge 方法保持 1:1 精确对齐。
+ * 与 electron-shell/preload.js 暴露的 contextBridge 方法保持 1:1 精确对齐。
  */
 
 export interface ElectronDialogFilter {
@@ -44,6 +44,14 @@ export interface ElectronAPI {
   getProjectRoot: () => Promise<string>
   /** 安全重启 Electron 桌面宿主进程 */
   relaunchApp: () => Promise<boolean | void>
+  /** 获取启动阶段 Python 依赖预检告警（可选） */
+  getPreflightWarnings?: () => Promise<unknown[]>
+  /** 监听主进程发起的窗口关闭二次确认请求，返回解绑函数 */
+  onCloseRequested?: (callback: () => void) => () => void
+  /** 通知主进程前端已接管退出二次确认弹窗 */
+  ackCloseRequest?: () => void
+  /** 向主进程回传退出确认结果 */
+  confirmAppClose?: (shouldClose: boolean) => Promise<boolean>
 }
 
 declare global {

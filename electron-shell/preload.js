@@ -57,4 +57,21 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
     /** 安全重启应用 */
     relaunchApp: () => ipcRenderer.invoke('app:relaunch'),
+
+    /** 监听主进程发起的关闭软件二次确认请求 */
+    onCloseRequested: (callback) => {
+        const listener = () => {
+            if (typeof callback === 'function') {
+                callback();
+            }
+        };
+        ipcRenderer.on('app:request-close-confirm', listener);
+        return () => ipcRenderer.removeListener('app:request-close-confirm', listener);
+    },
+
+    /** 通知主进程前端已接管退出二次确认弹窗 */
+    ackCloseRequest: () => ipcRenderer.send('app:close-confirm-ack'),
+
+    /** 回传用户退出二次确认选择（true 确认关闭，false 继续使用） */
+    confirmAppClose: (shouldClose) => ipcRenderer.invoke('app:confirmClose', Boolean(shouldClose)),
 });

@@ -9,9 +9,10 @@
 ### 2.1 后端服务与薄路由
 
 - **服务层**：[storage_maintenance.py](../../../src/backend/services/storage_maintenance.py)
-  - 分 6 大视觉分组（缓存与临时文件、基因组拼接结果、系统发育与泛基因组、注释/比对/噬菌体、绘图/基准/归档、核心受保护数据）与 25 个细粒度分类，并支持将 `results/` 下新增零散目录自动归入 `results_misc`。
+  - 分 7 大视觉分组（参考生物库与模型、基因组拼接结果、系统发育与泛基因组、注释/比对/噬菌体、绘图/基准/归档、缓存与临时文件、核心数据与程序环境）与 26 个分类，做到工作站根目录全部文件 100% 互斥覆盖、0 字节遗漏或重复统计。
+  - 将大型参考生物库与模型权重（`database/` 子目录、`.msh` 分片、`models/`）开放为可按需明细查看与卸载重装（保留 `strain.db`、`registry.json` 等核心业务库及元数据的绝对保护），同时自动联动 `bio_db_manager` 更新活跃锁防止下载过程中被误删。
   - 扫描采用 `os.scandir` 非递归显式栈与 `ThreadPoolExecutor` 留核并发，避免递归栈溢出及内存囤积，并跳过符号链接防止环形引用。
-  - 删除执行 6 重安全防线：禁止空路径/绝对路径/`..` 跳转；校验解析后路径处于工作区根目录之内且非 symlink；阻断受保护顶层目录（`storage/`、`database/`、`models/`、`src/` 等）与 `.db`/`.sqlite`/`.db-wal`/`.db-shm` 后缀；校验严格落入可清理分类子项白名单（禁止直接删除根目录）；自动检测拼接/注释/泛基因组/噬菌体/系统发育树等活跃任务锁并跳过保护。
+  - 删除执行 6 重安全防线：禁止空路径/绝对路径/`..` 跳转；校验解析后路径处于工作区根目录之内且非 symlink；阻断受保护顶层目录（`storage/`、`tools/`、`.venv/`、`.git/`、`src/` 等）与 `.db`/`.sqlite`/`.db-wal`/`.db-shm` 后缀及生物库元数据；校验严格落入可清理分类子项白名单（禁止直接删除根目录）；自动检测拼接/注释/泛基因组/噬菌体/系统发育树/BLAST 与生物库下载等活跃任务锁并跳过保护。
 - **路由层**：[storage.py](../../../src/backend/routes/storage.py)（已在 [api_server.py](../../../src/backend/api_server.py) 挂载）
   - `GET /api/settings/storage/overview`
   - `GET /api/settings/storage/category/{category_id}/items`

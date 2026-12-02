@@ -187,7 +187,7 @@ class StorageDatabaseSyncer:
                 cur = conn.execute(f"DELETE FROM {table_name} WHERE {id_col} = ?", (task_id,))
                 # 多表（如 BLAST results+tasks）仅按主任务表计数，无主表时回退累计
                 if idx == len(table_specs) - 1 or primary_deleted == 0:
-                    primary_deleted = max(primary_deleted, int(cur.rowcount or 0))
+                    primary_deleted = max(primary_deleted, cur.rowcount)
             conn.commit()
         return primary_deleted
 
@@ -226,7 +226,7 @@ class StorageDatabaseSyncer:
                 to_delete,
             )
             conn.commit()
-            return int(cur.rowcount or 0)
+            return max(0, cur.rowcount)
 
     def _evict_blast_and_analysis_caches(self, module: str, task_id: str) -> None:
         if module == "blast":
@@ -315,6 +315,8 @@ class StorageDatabaseSyncer:
                     logger.warning("同步清理菌毒种库关联失败 (%s): %s", rel_clean, exc)
                     warnings.append(f"strain_links:{rel_clean}: {exc}")
             else:
+                if rel_clean.startswith("database/") or rel_clean.startswith("models/"):
+                    synced_modules.add("database")
                 try:
                     links_cleaned += self._cleanup_strain_links(rel_clean, (), "")
                 except Exception as exc:

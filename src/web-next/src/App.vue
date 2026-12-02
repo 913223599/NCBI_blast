@@ -17,6 +17,7 @@ import { useBlastStore } from './stores/blast'
 import { useStrainStore } from './stores/strain'
 import { useWorkflowBusStore } from './stores/workflowBus'
 import { useTaskCenterStore } from './stores/taskCenter'
+import { registerAppCloseConfirmHandler } from './composables/useAppCloseConfirm'
 import { createLogger } from './utils/logger'
 
 const logger = createLogger('App')
@@ -144,14 +145,21 @@ function preventDefaultDrag(e: DragEvent) {
   e.preventDefault()
 }
 
+let cleanupCloseConfirm: (() => void) | null = null
+
 onMounted(() => {
   window.addEventListener('dragover', preventDefaultDrag, false)
   window.addEventListener('drop', preventDefaultDrag, false)
+  cleanupCloseConfirm = registerAppCloseConfirmHandler({
+    getActiveTaskCount: () => taskCenterStore.activeCount,
+  })
 })
 
 onUnmounted(() => {
   window.removeEventListener('dragover', preventDefaultDrag, false)
   window.removeEventListener('drop', preventDefaultDrag, false)
+  cleanupCloseConfirm?.()
+  cleanupCloseConfirm = null
   taskCenterStore.dispose()
 })
 </script>

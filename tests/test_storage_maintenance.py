@@ -54,28 +54,47 @@ def _build_mock_workspace(root: Path) -> Path:
     _write_bytes(root / "results" / "custom_extra" / "demo.txt", 256, old_ts)
     _write_bytes(root / "archive" / "old_bundle" / "legacy.tar", 4096, old_ts)
 
-    # 受保护数据库与生物库（绝不可列入可清理项或被删除）
+    # 受保护数据库、菌毒种库与程序运行环境
     _write_bytes(root / "results" / "annotations_v2.db", 4096, recent_ts)
     _write_bytes(root / "results" / "phylo" / "phylo.db", 2048, recent_ts)
     _write_bytes(root / "results" / "blast" / "blast_meta.db", 2048, recent_ts)
     _write_bytes(root / "storage" / "biobank" / "sample.jpg", 1024, recent_ts)
     _write_bytes(root / "database" / "strain.db", 4096, recent_ts)
+    _write_bytes(root / "database" / "registry.json", 512, recent_ts)
+    _write_bytes(root / "translations.db", 2048, recent_ts)
+    _write_bytes(root / "tools" / "blastn.exe", 4096, old_ts)
+    _write_bytes(root / "src" / "app.py", 1024, recent_ts)
+
+    # 可按需管理清理的大型参考生物库、Mash 分片与模型权重
     _write_bytes(root / "database" / "vfdb" / "vfdb.fas", 16384, old_ts)
+    _write_bytes(root / "database" / "chunk_01.msh", 12288, old_ts)
     _write_bytes(root / "models" / "phage_structure" / "weights.pt", 8192, old_ts)
     return root
+
+
+def _measure_tree_exact(root: Path) -> tuple[int, int]:
+    total_bytes = 0
+    total_files = 0
+    for p in root.rglob("*"):
+        if p.is_file() and not p.is_symlink():
+            total_bytes += p.stat().st_size
+            total_files += 1
+    return total_bytes, total_files
 
 
 def test_scan_overview_classifies_and_protects_core_files(tmp_path: Path):
     from src.backend.services.storage_maintenance import StorageMaintenanceService
 
     root = _build_mock_workspace(tmp_path)
+    actual_total_bytes, actual_total_files = _measure_tree_exact(root)
     svc = StorageMaintenanceService(project_root=root, active_paths_provider=lambda: {})
 
     overview = svc.get_overview()
     assert overview["disk_total_bytes"] > 0
     assert overview["disk_free_bytes"] >= 0
     assert overview["workspace_used_bytes"] > 0
-    assert overview["total_used_bytes"] >= overview["workspace_used_bytes"]
+    assert overview["total_used_bytes"] == actual_total_bytes
+    assert overview["total_file_count"] == actual_total_files
 
     categories = {c["id"]: c for c in overview["categories"]}
     assert categories["results_cache"]["size_bytes"] == 1024
@@ -93,14 +112,18 @@ def test_scan_overview_classifies_and_protects_core_files(tmp_path: Path):
     assert overview["cleanable_cache_bytes"] == expected_cache_bytes
     assert expected_cache_bytes == 1024 + 512 + 2048 + (1536 + 512 + 256) + 128 + (640 + 384) + 768
 
-    # 受保护分类应精确聚合核心 DB、菌毒种库与参考库
+    # 受保护分类与程序运行环境不可删除
     assert categories["biobank_storage"]["cleanable"] is False
     assert categories["biobank_storage"]["size_bytes"] == 1024
     assert categories["app_databases"]["cleanable"] is False
-    assert categories["app_databases"]["size_bytes"] == 4096 + 2048 + 2048 + 4096
-    assert categories["bio_reference_dbs"]["cleanable"] is False
+    assert categories["app_databases"]["size_bytes"] == 4096 + 2048 + 2048 + 4096 + 512 + 2048
+    assert categories["app_runtime"]["cleanable"] is False
+    assert categories["app_runtime"]["size_bytes"] == 4096 + 1024
+
+    # 参考生物库、Mash 分片与模型权重支持按需管理清理
+    assert categories["bio_reference_dbs"]["cleanable"] is True
     assert categories["bio_reference_dbs"]["is_reference_db"] is True
-    assert categories["bio_reference_dbs"]["size_bytes"] == 16384 + 8192
+    assert categories["bio_reference_dbs"]["size_bytes"] == 16384 + 12288 + 8192
 
 
 def test_list_category_items_filter_and_sort(tmp_path: Path):
@@ -174,14 +197,18 @@ def test_delete_security_guards_block_traversal_roots_and_protected(tmp_path: Pa
         str(root / "results" / "assembly" / "asm_job_1"),
         "results",
         "results/assembly",
+        "database",
+        "models",
         "results/blast/blast_meta.db",
         "results/annotations_v2.db",
         "results/phylo/phylo.db",
         "database/strain.db",
-        "database/vfdb",
+        "database/registry.json",
+        "translations.db",
+        "tools/blastn.exe",
+        "src/app.py",
         "storage/biobank",
         "storage/biobank/sample.jpg",
-        "models/phage_structure",
     ]
     res = svc.delete_items(malicious_paths)
     assert res["deleted_count"] == 0
@@ -194,7 +221,38 @@ def test_delete_security_guards_block_traversal_roots_and_protected(tmp_path: Pa
     assert (root / "results" / "annotations_v2.db").exists()
     assert (root / "results" / "phylo" / "phylo.db").exists()
     assert (root / "database" / "strain.db").exists()
+    assert (root / "database" / "registry.json").exists()
+    assert (root / "translations.db").exists()
+    assert (root / "tools" / "blastn.exe").exists()
+    assert (root / "src" / "app.py").exists()
     assert (root / "storage" / "biobank" / "sample.jpg").exists()
+
+
+def test_reference_db_items_are_listable_and_cleanable(tmp_path: Path):
+    from src.backend.services.storage_maintenance import StorageMaintenanceService
+
+    root = _build_mock_workspace(tmp_path)
+    svc = StorageMaintenanceService(project_root=root, active_paths_provider=lambda: {})
+
+    ref_res = svc.list_category_items("bio_reference_dbs", sort_by="size", order="desc")
+    names = [item["name"] for item in ref_res["items"]]
+    assert names == ["vfdb", "chunk_01.msh", "phage_structure"]
+    assert "strain.db" not in names
+    assert "registry.json" not in names
+    assert all(item["locked"] is False for item in ref_res["items"])
+
+    del_res = svc.delete_items(
+        ["database/chunk_01.msh", "database/vfdb", "models/phage_structure"]
+    )
+    assert del_res["success"] is True
+    assert del_res["deleted_count"] == 3
+    assert del_res["freed_bytes"] == 16384 + 12288 + 8192
+    assert "database" in del_res["db_sync"]["synced_modules"]
+    assert not (root / "database" / "chunk_01.msh").exists()
+    assert not (root / "database" / "vfdb").exists()
+    assert not (root / "models" / "phage_structure").exists()
+    assert (root / "database" / "strain.db").exists()
+    assert (root / "database" / "registry.json").exists()
 
 
 def test_delete_items_and_clean_cache_release_space(tmp_path: Path):

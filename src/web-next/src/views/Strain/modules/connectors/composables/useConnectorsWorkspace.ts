@@ -27,19 +27,33 @@ export interface BridgeResultLike {
   error?: string
 }
 
+export function formatSessionTtlLabel(ttlSec?: number): string {
+  const safeTtl = typeof ttlSec === 'number' && Number.isFinite(ttlSec) && ttlSec > 0 ? ttlSec : 28800
+  if (safeTtl >= 3600 && safeTtl % 3600 === 0) {
+    return `${safeTtl / 3600}小时`
+  }
+  return `${Math.max(1, Math.floor(safeTtl / 60))}分钟`
+}
+
 export function formatBrowserLoginBadge(status?: BrowserLoginStatusResult): string {
   if (!status) return '待扫码登录'
+  const ttlLabel = formatSessionTtlLabel(status.ttl_sec)
   if (status.logged_in) {
     if (typeof status.remaining_sec === 'number' && Number.isFinite(status.remaining_sec)) {
       if (status.remaining_sec <= 0) {
-        return '登录已过期（30分钟失效）'
+        return `登录已过期（${ttlLabel}失效）`
+      }
+      if (status.remaining_sec >= 3600) {
+        const hours = Math.floor(status.remaining_sec / 3600)
+        const mins = Math.floor((status.remaining_sec % 3600) / 60)
+        return mins > 0 ? `已扫码就绪（剩余 ${hours} 小时 ${mins} 分钟）` : `已扫码就绪（剩余 ${hours} 小时）`
       }
       const mins = Math.floor(status.remaining_sec / 60)
       return mins < 1 ? '已扫码就绪（剩余 <1 分钟）' : `已扫码就绪（剩余 ${mins} 分钟）`
     }
     return '已扫码就绪'
   }
-  return status.expired ? '登录已过期（30分钟失效）' : '待扫码登录'
+  return status.expired ? `登录已过期（${ttlLabel}失效）` : '待扫码登录'
 }
 
 export function isBrowserLoginEffective(status?: BrowserLoginStatusResult): boolean {
@@ -238,7 +252,7 @@ export function useConnectorsWorkspace() {
     try {
       const fallbackSheet =
         connector.target_type === 'strain_records' &&
-        (connector.plugin_id === 'tencent_docs_browser' || connector.plugin_id === 'local_file_sync')
+          (connector.plugin_id === 'tencent_docs_browser' || connector.plugin_id === 'local_file_sync')
           ? '__all_strain_sheets__'
           : null
       const resolvedSheet = sheetId ?? connector.auto_sync_sheet_id ?? fallbackSheet

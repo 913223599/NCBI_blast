@@ -223,8 +223,135 @@ function resolveFrontendHtmlPath() {
 let pythonProcess = null;
 let mainWindow = null;
 let isQuitting = false;
+let forceQuit = false;
+let closeConfirmPending = false;
+let closeConfirmFallbackTimer = null;
+let nativeCloseDialogActive = false;
 let preflightWarnings = [];
 let pythonStderrTail = [];
+
+function clearCloseConfirmTimer() {
+    if (closeConfirmFallbackTimer) {
+        clearTimeout(closeConfirmFallbackTimer);
+        closeConfirmFallbackTimer = null;
+    }
+}
+
+function clearTencentDocsAuthOnExit() {
+    const devRoot = path.resolve(__dirname, '..');
+    const roots = Array.from(new Set([PROJECT_ROOT, devRoot].filter(Boolean)));
+    const fileRelTargets = [
+        ['export_cache.xlsx'],
+        ['export_cache_meta.json'],
+        ['Default', 'Cookies'],
+        ['Default', 'Cookies-journal'],
+        ['Default', 'Network', 'Cookies'],
+        ['Default', 'Network', 'Cookies-journal'],
+    ];
+    const dirRelTargets = [
+        ['Default', 'Session Storage'],
+        ['Default', 'Local Storage'],
+        ['Default', 'IndexedDB'],
+        ['Default', 'WebStorage'],
+    ];
+
+    for (const rootDir of roots) {
+        const profilesRoot = path.join(rootDir, 'storage', 'biobank', 'browser_profiles', 'tencent_docs');
+        if (!fs.existsSync(profilesRoot)) continue;
+        let entries = [];
+        try {
+            entries = fs.readdirSync(profilesRoot, { withFileTypes: true });
+        } catch (err) {
+            console.warn('[Electron] 扫描腾讯文档登录配置目录失败:', err && err.message ? err.message : err);
+            continue;
+        }
+
+        for (const entry of entries) {
+            if (!entry.isDirectory() || !/^[A-Za-z0-9_-]{1,40}$/.test(entry.name)) continue;
+            const profileDir = path.join(profilesRoot, entry.name);
+            for (const relParts of fileRelTargets) {
+                const target = path.join(profileDir, ...relParts);
+                try {
+                    if (fs.existsSync(target)) fs.unlinkSync(target);
+                } catch (err) {
+                    console.warn(`[Electron] 清理登录缓存文件失败 (${target}):`, err && err.message ? err.message : err);
+                }
+            }
+            for (const relParts of dirRelTargets) {
+                const target = path.join(profileDir, ...relParts);
+                try {
+                    if (fs.existsSync(target)) fs.rmSync(target, { recursive: true, force: true });
+                } catch (err) {
+                    console.warn(`[Electron] 清理登录缓存目录失败 (${target}):`, err && err.message ? err.message : err);
+                }
+            }
+            const stateFile = path.join(profileDir, 'session_state.json');
+            const resetState = {
+                logged_in: false,
+                expired: false,
+                profile_name: entry.name,
+                profile_dir: profileDir,
+                last_login_at: null,
+                login_ts: null,
+                expires_at: null,
+                remaining_sec: 0,
+                ttl_sec: 28800,
+                last_url: '',
+                cleared_reason: 'electron_exit',
+                cleared_at: new Date().toISOString(),
+                message: '软件退出已自动清理登录记录，请重新点击【打开浏览器扫码登录】。',
+            };
+            try {
+                fs.writeFileSync(stateFile, JSON.stringify(resetState, null, 2), 'utf-8');
+            } catch (err) {
+                console.warn(`[Electron] 重置会话状态失败 (${stateFile}):`, err && err.message ? err.message : err);
+            }
+        }
+    }
+}
+
+function finalizeAppClose() {
+    clearCloseConfirmTimer();
+    closeConfirmPending = false;
+    forceQuit = true;
+    isQuitting = true;
+    clearTencentDocsAuthOnExit();
+    stopPythonSidecar();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.close();
+    }
+    app.quit();
+}
+
+async function showNativeCloseConfirmDialog(targetWindow) {
+    if (forceQuit || nativeCloseDialogActive) return;
+    nativeCloseDialogActive = true;
+    try {
+        const dialogOptions = {
+            type: 'question',
+            title: '确认退出',
+            message: '确定要关闭 NCBI Bio-Station 吗？',
+            detail: '关闭软件将中止后台计算服务并自动清理在线文档登录记录。',
+            buttons: ['取消', '确认退出'],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+        };
+        const result = targetWindow && !targetWindow.isDestroyed()
+            ? await dialog.showMessageBox(targetWindow, dialogOptions)
+            : await dialog.showMessageBox(dialogOptions);
+        if (result && result.response === 1) {
+            finalizeAppClose();
+        } else {
+            closeConfirmPending = false;
+        }
+    } catch (err) {
+        console.error('[Electron] 弹出原生退出确认框异常:', err && err.message ? err.message : err);
+        closeConfirmPending = false;
+    } finally {
+        nativeCloseDialogActive = false;
+    }
+}
 
 // IPC 安全校验与路径授权白名单
 const ALLOWED_DEV_ORIGINS = new Set([
@@ -749,7 +876,50 @@ function createWindow() {
             mainWindow.webContents.openDevTools({ mode: 'detach' });
         }
 
+        mainWindow.on('close', (event) => {
+            if (forceQuit) {
+                return;
+            }
+            event.preventDefault();
+            if (closeConfirmPending) {
+                if (mainWindow && !mainWindow.isDestroyed()) {
+                    if (mainWindow.isMinimized()) {
+                        mainWindow.restore();
+                    }
+                    mainWindow.focus();
+                }
+                return;
+            }
+            closeConfirmPending = true;
+            clearCloseConfirmTimer();
+
+            const canUseRenderer = Boolean(
+                mainWindow &&
+                !mainWindow.isDestroyed() &&
+                mainWindow.webContents &&
+                !mainWindow.webContents.isDestroyed() &&
+                !mainWindow.webContents.isLoading()
+            );
+            if (canUseRenderer) {
+                try {
+                    mainWindow.webContents.send('app:request-close-confirm');
+                    closeConfirmFallbackTimer = setTimeout(() => {
+                        closeConfirmFallbackTimer = null;
+                        if (closeConfirmPending && !forceQuit) {
+                            void showNativeCloseConfirmDialog(mainWindow);
+                        }
+                    }, 600);
+                    return;
+                } catch (err) {
+                    console.warn('[Electron] 转发前端退出确认失败，回退原生确认框:', err && err.message ? err.message : err);
+                }
+            }
+            void showNativeCloseConfirmDialog(mainWindow);
+        });
+
         mainWindow.on('closed', () => {
+            clearCloseConfirmTimer();
+            closeConfirmPending = false;
             console.log('[Electron] 主窗口已关闭');
             mainWindow = null;
         });
@@ -857,7 +1027,9 @@ ipcMain.handle('app:getPreflightWarnings', (event) => (validateSender(event.send
 ipcMain.handle('app:relaunch', async (event) => {
     if (!validateSender(event.senderFrame)) return false;
     console.log('[Electron] 收到应用重启请求，正在切断 Sidecar 并重启...');
+    forceQuit = true;
     isQuitting = true;
+    clearTencentDocsAuthOnExit();
     try {
         stopPythonSidecar();
     } catch (err) {
@@ -866,6 +1038,22 @@ ipcMain.handle('app:relaunch', async (event) => {
     app.relaunch();
     app.exit(0);
     return true;
+});
+
+ipcMain.on('app:close-confirm-ack', (event) => {
+    if (!validateSender(event.senderFrame)) return;
+    clearCloseConfirmTimer();
+});
+
+ipcMain.handle('app:confirmClose', (event, shouldClose) => {
+    if (!validateSender(event.senderFrame)) return false;
+    clearCloseConfirmTimer();
+    if (Boolean(shouldClose)) {
+        finalizeAppClose();
+        return true;
+    }
+    closeConfirmPending = false;
+    return false;
 });
 
 // ─── 应用生命周期 ─────────────────────────────────
@@ -901,6 +1089,7 @@ app.whenReady().then(async () => {
                     console.error('[Electron] 弹出预检错误框异常:', err && err.message ? err.message : err);
                 }
                 isQuitting = true;
+                forceQuit = true;
                 app.exit(1);
                 return;
             }
@@ -960,6 +1149,7 @@ app.whenReady().then(async () => {
                 console.error('[Electron] 弹出启动失败错误框异常:', err && err.message ? err.message : err);
             }
             isQuitting = true;
+            forceQuit = true;
             stopPythonSidecar();
             app.exit(1);
             return;
@@ -969,6 +1159,7 @@ app.whenReady().then(async () => {
     } catch (err) {
         console.error('[Electron] 启动过程发生未捕获异常:', err);
         isQuitting = true;
+        forceQuit = true;
         app.exit(1);
     }
 });
@@ -976,17 +1167,25 @@ app.whenReady().then(async () => {
 app.on('window-all-closed', () => {
     console.log('[Electron] window-all-closed 事件触发，窗口已全部关闭');
     if (process.platform !== 'darwin') {
+        forceQuit = true;
         isQuitting = true;
+        clearTencentDocsAuthOnExit();
         stopPythonSidecar();
         app.quit();
     }
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
+    if (!forceQuit && mainWindow && !mainWindow.isDestroyed()) {
+        event.preventDefault();
+        mainWindow.close();
+        return;
+    }
     if (!isQuitting) {
         isQuitting = true;
     }
     console.log('[Electron] before-quit 事件触发');
+    clearTencentDocsAuthOnExit();
     stopPythonSidecar();
 });
 

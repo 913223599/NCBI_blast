@@ -75,7 +75,13 @@ _SESSION_COOKIE_NAMES = frozenset(
     }
 )
 _HEADLESS_ONLY_ARGS = frozenset({"--headless", "--headless=new", "--disable-gpu", "--disable-dev-shm-usage"})
-DEFAULT_LOGIN_SESSION_TTL_SEC = 1800
+DEFAULT_LOGIN_SESSION_TTL_SEC = 8 * 3600
+
+
+def _format_ttl_label(ttl_sec: int) -> str:
+    if ttl_sec >= 3600 and ttl_sec % 3600 == 0:
+        return f"{ttl_sec // 3600} 小时"
+    return f"{max(1, ttl_sec // 60)} 分钟"
 
 
 def _utc_now_iso() -> str:
@@ -222,6 +228,49 @@ def tencent_docs_profile_lock(
         yield
     finally:
         lock.release()
+
+
+def clear_all_tencent_docs_browser_sessions(
+    profiles_root: Optional[Path] = None,
+    *,
+    reason: str = "app_lifecycle",
+) -> int:
+    """软件启动或关闭时清理全部腾讯文档直连登录缓存、Cookie 与会话状态。"""
+    root_dir = Path(profiles_root) if profiles_root is not None else DEFAULT_PROFILES_ROOT
+    if not root_dir.is_dir():
+        return 0
+
+    cleared_count = 0
+    for child in sorted(root_dir.iterdir()):
+        if not child.is_dir() or not _PROFILE_NAME_RE.match(child.name):
+            continue
+        state_file = child / "session_state.json"
+        reset_payload: Dict[str, Any] = {
+            "logged_in": False,
+            "expired": False,
+            "profile_name": child.name,
+            "profile_dir": str(child),
+            "last_login_at": None,
+            "login_ts": None,
+            "expires_at": None,
+            "remaining_sec": 0,
+            "ttl_sec": DEFAULT_LOGIN_SESSION_TTL_SEC,
+            "last_url": "",
+            "cleared_reason": reason,
+            "cleared_at": _utc_now_iso(),
+            "message": "软件启动或关闭已自动清理登录记录，请重新点击【打开浏览器扫码登录】。",
+        }
+        try:
+            with tencent_docs_profile_lock(child, blocking=True, timeout=3.0):
+                _clear_profile_auth_state(child)
+                state_file.write_text(
+                    json.dumps(reset_payload, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            cleared_count += 1
+        except Exception as exc:
+            logger.warning("清理腾讯文档直连会话目录失败 (%s): %s", child, exc)
+    return cleared_count
 
 
 def _safe_close_context(context: Any) -> None:
@@ -638,6 +687,7 @@ class TencentDocsBrowserConnector(BaseDocConnector):
             now_ts = time.time()
             elapsed = (now_ts - login_ts) if login_ts is not None else float(ttl_sec + 1)
             if login_ts is None or elapsed >= ttl_sec:
+                ttl_label = _format_ttl_label(ttl_sec)
                 expired_payload: Dict[str, Any] = {
                     "logged_in": False,
                     "expired": True,
@@ -649,7 +699,7 @@ class TencentDocsBrowserConnector(BaseDocConnector):
                     "remaining_sec": 0,
                     "ttl_sec": ttl_sec,
                     "last_url": str(state.get("last_url") or ""),
-                    "message": "直连账号登录信息已超过 30 分钟自动失效，请重新点击【打开浏览器扫码登录】。",
+                    "message": f"直连账号登录信息已超过 {ttl_label}自动失效，请重新点击【打开浏览器扫码登录】。",
                 }
                 with tencent_docs_profile_lock(profile_dir, blocking=True, timeout=15.0):
                     _clear_profile_auth_state(profile_dir)
@@ -763,7 +813,7 @@ class TencentDocsBrowserConnector(BaseDocConnector):
 
         now_ts = time.time()
         if logged_in:
-            message = f"已完成扫码登录并保存本地会话（有效期 {max(1, ttl_sec // 60)} 分钟），现在可以读取工作表并预览同步。"
+            message = f"已完成扫码登录并保存本地会话（有效期 {_format_ttl_label(ttl_sec)}），现在可以读取工作表并预览同步。"
         elif closed_by_user:
             message = (
                 "扫码浏览器窗口已关闭，尚未检测到登录完成。请重新点击按钮，在弹出窗口中完成微信/企业微信扫码"

@@ -139,21 +139,14 @@ function openFirstCacheCategory(): void {
             </div>
             <div class="storage-hero-size">{{ formatBytes(displayedTotalBytes) }}</div>
             <div class="storage-hero-sub">
+              <span v-if="overview.total_file_count !== undefined">{{ t('storage.total_files', { files: overview.total_file_count }) }}</span>
+              <span>{{ t('storage.cleanable_summary', { total: formatBytes(overview.cleanable_total_bytes), cache: formatBytes(overview.cleanable_cache_bytes) }) }}</span>
               <span>{{ t('storage.disk_summary', { total: formatBytes(overview.disk_total_bytes), free: formatBytes(overview.disk_free_bytes) }) }}</span>
               <span>{{ t('storage.scan_elapsed', { ms: overview.scan_duration_ms }) }}</span>
             </div>
           </div>
 
-          <div class="storage-view-switch" role="group" :aria-label="t('storage.view_workspace')">
-            <button
-              type="button"
-              data-testid="view-mode-workspace"
-              class="storage-view-pill"
-              :class="{ active: viewMode === 'workspace' }"
-              @click="viewMode = 'workspace'"
-            >
-              {{ t('storage.view_workspace') }}
-            </button>
+          <div class="storage-view-switch" role="group" :aria-label="t('storage.view_all')">
             <button
               type="button"
               data-testid="view-mode-all"
@@ -162,6 +155,15 @@ function openFirstCacheCategory(): void {
               @click="viewMode = 'all'"
             >
               {{ t('storage.view_all') }}
+            </button>
+            <button
+              type="button"
+              data-testid="view-mode-workspace"
+              class="storage-view-pill"
+              :class="{ active: viewMode === 'workspace' }"
+              @click="viewMode = 'workspace'"
+            >
+              {{ t('storage.view_workspace') }}
             </button>
           </div>
         </div>
@@ -252,6 +254,9 @@ function openFirstCacheCategory(): void {
                 <span v-if="cat.cleanable_safe" class="storage-cat-badge safe">
                   {{ groupMetaMap[cat.group_id]?.name }}
                 </span>
+                <span v-else-if="cat.is_reference_db" class="storage-cat-badge protected">
+                  {{ t('storage.reference_db_badge') }}
+                </span>
                 <span v-else class="storage-cat-badge">
                   {{ groupMetaMap[cat.group_id]?.name }}
                 </span>
@@ -266,6 +271,15 @@ function openFirstCacheCategory(): void {
                   {{ cat.item_count > 0 ? t('storage.item_count', { items: cat.item_count, files: cat.file_count }) : t('storage.empty_category') }}
                 </div>
               </div>
+              <button
+                v-if="cat.is_reference_db"
+                type="button"
+                data-testid="goto-local-db-btn"
+                class="p-btn p-btn-outline storage-btn-sm"
+                @click="emit('navigate-panel', 'local-db')"
+              >
+                {{ t('storage.goto_local_db') }}
+              </button>
               <button
                 type="button"
                 :data-testid="`manage-cat-${cat.id}`"

@@ -42,8 +42,6 @@ PROTECTED_TOP_DIRS = frozenset(
         "src",
         "electron-shell",
         "storage",
-        "database",
-        "models",
         "scripts",
         ".git",
         "node_modules",
@@ -59,6 +57,23 @@ PROTECTED_TOP_DIRS = frozenset(
         "quast",
     }
 )
+
+_MANAGED_TOP_DIRS = frozenset(
+    {
+        "results",
+        "scratch",
+        "reports",
+        "archive",
+        "data",
+        "storage",
+        "database",
+        "models",
+    }
+)
+
+_KNOWN_PHYLO_SUBNAMES = frozenset({"cache", "ref_cache", "workspace", "jobs"})
+
+_REFERENCE_DB_FILE_EXTS = (".msh", ".tar", ".gz")
 
 
 @dataclass(frozen=True)
@@ -80,16 +95,18 @@ class StorageCategorySpec:
     cleanable_safe: bool = False
     is_reference_db: bool = False
     dynamic_results_misc: bool = False
+    dynamic_app_runtime: bool = False
     skip_protected_files: bool = False
 
 
 STORAGE_GROUPS: Tuple[StorageGroupSpec, ...] = (
-    StorageGroupSpec("cache", "缓存与临时文件", "#f59e0b", 1),
+    StorageGroupSpec("reference_dbs", "参考生物库与模型", "#0ea5e9", 1),
     StorageGroupSpec("assembly", "基因组拼接结果", "#3b82f6", 2),
     StorageGroupSpec("phylo_pan", "系统发育与泛基因组", "#8b5cf6", 3),
     StorageGroupSpec("bio_analysis", "注释、比对与噬菌体", "#10b981", 4),
     StorageGroupSpec("figures_archive", "绘图、基准与归档", "#ec4899", 5),
-    StorageGroupSpec("protected", "核心数据与参考库", "#94a3b8", 6),
+    StorageGroupSpec("cache", "缓存与临时文件", "#f59e0b", 6),
+    StorageGroupSpec("protected", "核心数据与程序环境", "#64748b", 7),
 )
 
 STORAGE_CATEGORIES: Tuple[StorageCategorySpec, ...] = (
@@ -299,7 +316,18 @@ STORAGE_CATEGORIES: Tuple[StorageCategorySpec, ...] = (
         cleanable=True,
         cleanable_safe=False,
     ),
-    # 6. 核心受保护数据（不可在此删除）
+    # 6. 大型参考生物库与模型权重（可按需卸载重装）
+    StorageCategorySpec(
+        id="bio_reference_dbs",
+        group_id="reference_dbs",
+        name="参考生物库与模型权重",
+        description="包含 CDD/Pfam、Phold、CheckV、16S、Mash 分片与 AI 权重等大型离线资源；删除后可在「本地数据库」面板按需重装。",
+        rel_roots=("database", "models"),
+        cleanable=True,
+        cleanable_safe=False,
+        is_reference_db=True,
+    ),
+    # 7. 核心受保护数据与运行环境（禁止删除）
     StorageCategorySpec(
         id="biobank_storage",
         group_id="protected",
@@ -312,21 +340,21 @@ STORAGE_CATEGORIES: Tuple[StorageCategorySpec, ...] = (
     StorageCategorySpec(
         id="app_databases",
         group_id="protected",
-        name="核心业务数据库",
-        description="菌毒种库、任务队列及索引 SQLite 数据库文件，禁止删除。",
+        name="核心业务数据库与索引元数据",
+        description="菌毒种库、任务队列、词典翻译库及数据库清单配置，禁止删除。",
         rel_roots=("database", "results"),
         cleanable=False,
         cleanable_safe=False,
     ),
     StorageCategorySpec(
-        id="bio_reference_dbs",
+        id="app_runtime",
         group_id="protected",
-        name="参考生物库与模型权重",
-        description="BLAST / VFDB / CARD / Pharokka 等大型生信索引库及 AI 权重，请在「本地数据库」面板维护。",
-        rel_roots=("database", "models"),
+        name="程序本体、工具链与运行环境",
+        description="应用源码、内置生信二进制工具、Python 虚拟环境、Electron 壳与版本仓等运行基础组件。",
+        rel_roots=(".",),
         cleanable=False,
         cleanable_safe=False,
-        is_reference_db=True,
+        dynamic_app_runtime=True,
     ),
 )
 
@@ -375,7 +403,7 @@ def _scan_path_stats(target: Path, skip_protected: bool = False) -> Tuple[int, i
             if skip_protected and is_protected_filename(target.name):
                 return 0, 0, 0.0
             st = target.stat()
-            return int(st.st_size), 1, float(st.st_mtime)
+            return st.st_size, 1, float(st.st_mtime)
     except OSError as exc:
         logger.debug("读取文件状态失败 (%s): %s", target, exc)
         return 0, 0, 0.0
@@ -399,7 +427,7 @@ def _scan_path_stats(target: Path, skip_protected: bool = False) -> Tuple[int, i
                             if skip_protected and is_protected_filename(entry.name):
                                 continue
                             st = entry.stat(follow_symlinks=False)
-                            total_bytes += int(st.st_size)
+                            total_bytes += st.st_size
                             file_count += 1
                             if st.st_mtime > latest_mtime:
                                 latest_mtime = float(st.st_mtime)
@@ -530,7 +558,7 @@ def _collect_phylo_locks(locked: Dict[Path, str], resolved_root: Path) -> None:
 
         for job in get_phylo_executor().get_active_jobs():
             if getattr(job, "status", "") in ("running", "queued", "pending"):
-                jid = str(getattr(job, "job_id", "") or "").strip()
+                jid = (getattr(job, "job_id", "") or "").strip()
                 if jid:
                     _register_lock_path(locked, resolved_root, resolved_root / "results" / "phylo" / "jobs" / jid, "系统发育树任务正在运行中")
     except Exception as exc:
@@ -570,6 +598,30 @@ def _collect_local_db_locks(locked: Dict[Path, str], resolved_root: Path) -> Non
             logger.debug("检测 %s 活跃任务失败（已降级跳过）: %s", db_rel, exc)
 
 
+def _collect_bio_db_update_locks(locked: Dict[Path, str], resolved_root: Path) -> None:
+    """若本地数据库面板正在下载或重建某个生物库，锁定对应目录禁止同时清理。"""
+    if resolved_root != DEFAULT_PROJECT_ROOT.resolve():
+        return
+    try:
+        import sys as _sys
+
+        mod = _sys.modules.get("src.backend.utils.bio_db_manager")
+        mgr = getattr(mod, "bio_db_manager", None) if mod is not None else None
+        if mgr is None:
+            return
+        for db_id, db_obj in getattr(mgr, "dbs", {}).items():
+            if hasattr(mgr, "is_updating") and mgr.is_updating(db_id):
+                folder = getattr(db_obj, "local_folder", None) or db_id
+                _register_lock_path(
+                    locked,
+                    resolved_root,
+                    resolved_root / "database" / str(folder),
+                    f"生物数据库 {db_id} 正在更新中",
+                )
+    except Exception as exc:
+        logger.debug("检测生物数据库更新锁失败（已降级跳过）: %s", exc)
+
+
 def _collect_default_active_paths(project_root: Path) -> Dict[Path, str]:
     """收集当前运行中或排队中的后台任务关联路径，避免清理正在写入的工作目录。"""
     locked: Dict[Path, str] = {}
@@ -578,6 +630,7 @@ def _collect_default_active_paths(project_root: Path) -> Dict[Path, str]:
         _collect_assembly_locks(locked, resolved_root)
         _collect_analysis_locks(locked, resolved_root)
         _collect_phylo_locks(locked, resolved_root)
+        _collect_bio_db_update_locks(locked, resolved_root)
     else:
         _collect_local_db_locks(locked, resolved_root)
     collect_blast_active_locks(locked, resolved_root)
@@ -625,6 +678,16 @@ class StorageMaintenanceService:
         if spec.id == "bio_reference_dbs":
             entries.extend(self._collect_reference_db_entries())
             return entries
+        if spec.dynamic_app_runtime:
+            for child in sorted(self.project_root.iterdir(), key=lambda p: p.name.lower()):
+                if child.is_symlink():
+                    continue
+                if child.name in _MANAGED_TOP_DIRS:
+                    continue
+                if child.is_file() and is_protected_filename(child.name):
+                    continue
+                entries.append(child)
+            return entries
         if spec.dynamic_results_misc:
             results_dir = self.project_root / "results"
             if results_dir.is_dir():
@@ -632,6 +695,14 @@ class StorageMaintenanceService:
                     if child.is_symlink():
                         continue
                     if child.name in _KNOWN_RESULTS_TOP_NAMES or is_protected_filename(child.name):
+                        continue
+                    entries.append(child)
+            phylo_dir = results_dir / "phylo"
+            if phylo_dir.is_dir():
+                for child in sorted(phylo_dir.iterdir(), key=lambda p: p.name.lower()):
+                    if child.is_symlink():
+                        continue
+                    if child.name in _KNOWN_PHYLO_SUBNAMES or is_protected_filename(child.name):
                         continue
                     entries.append(child)
             return entries
@@ -649,13 +720,23 @@ class StorageMaintenanceService:
         return entries
 
     def _collect_app_database_files(self) -> List[Path]:
-        """收集核心业务 SQLite 数据库文件（只读展示用）。"""
+        """收集核心业务 SQLite 数据库与数据库元数据文件（只读展示用）。"""
         files: List[Path] = []
+        for child in sorted(self.project_root.iterdir(), key=lambda p: p.name.lower()):
+            if child.is_file() and not child.is_symlink() and is_protected_filename(child.name):
+                files.append(child)
+
         db_root = self.project_root / "database"
         if db_root.is_dir():
             for child in sorted(db_root.iterdir(), key=lambda p: p.name.lower()):
-                if child.is_file() and not child.is_symlink() and is_protected_filename(child.name):
+                if child.is_symlink():
+                    continue
+                if child.name == "__pycache__":
                     files.append(child)
+                    continue
+                if child.is_file() and child.suffix.lower() not in _REFERENCE_DB_FILE_EXTS:
+                    files.append(child)
+
         for sub in (
             self.project_root / "results",
             self.project_root / "results" / "phylo",
@@ -675,7 +756,7 @@ class StorageMaintenanceService:
             for child in sorted(db_root.iterdir(), key=lambda p: p.name.lower()):
                 if child.is_symlink() or child.name == "__pycache__":
                     continue
-                if child.is_dir() or child.suffix.lower() in (".msh", ".tar", ".gz"):
+                if child.is_dir() or child.suffix.lower() in _REFERENCE_DB_FILE_EXTS:
                     entries.append(child)
         models_dir = self.project_root / "models"
         if models_dir.is_dir():
@@ -725,31 +806,40 @@ class StorageMaintenanceService:
             for g in STORAGE_GROUPS
         }
         cleanable_cache_bytes = 0
+        cleanable_workspace_bytes = 0
         cleanable_total_bytes = 0
         protected_bytes = 0
         reference_db_bytes = 0
+        runtime_bytes = 0
         workspace_used_bytes = 0
+        total_used_bytes = 0
+        total_file_count = 0
 
         for cat in category_summaries:
             gid = cat["group_id"]
             size_b = int(cat["size_bytes"])
+            files_c = int(cat["file_count"])
             group_totals[gid]["size_bytes"] += size_b
-            group_totals[gid]["file_count"] += int(cat["file_count"])
+            group_totals[gid]["file_count"] += files_c
             group_totals[gid]["item_count"] += int(cat["item_count"])
+            total_used_bytes += size_b
+            total_file_count += files_c
 
             if cat["cleanable"]:
                 cleanable_total_bytes += size_b
-                if cat["cleanable_safe"]:
-                    cleanable_cache_bytes += size_b
-                workspace_used_bytes += size_b
-            else:
-                protected_bytes += size_b
                 if cat["is_reference_db"]:
                     reference_db_bytes += size_b
                 else:
+                    cleanable_workspace_bytes += size_b
                     workspace_used_bytes += size_b
-
-        total_used_bytes = workspace_used_bytes + reference_db_bytes
+                    if cat["cleanable_safe"]:
+                        cleanable_cache_bytes += size_b
+            else:
+                protected_bytes += size_b
+                if cat["id"] == "app_runtime":
+                    runtime_bytes += size_b
+                else:
+                    workspace_used_bytes += size_b
 
         groups_payload = [
             {
@@ -766,9 +856,9 @@ class StorageMaintenanceService:
 
         try:
             disk = shutil.disk_usage(self.project_root)
-            disk_total = int(disk.total)
-            disk_used = int(disk.used)
-            disk_free = int(disk.free)
+            disk_total = disk.total
+            disk_used = disk.used
+            disk_free = disk.free
         except OSError as exc:
             logger.warning("读取磁盘容量信息失败: %s", exc)
             disk_total, disk_used, disk_free = 0, 0, 0
@@ -784,8 +874,11 @@ class StorageMaintenanceService:
             "disk_free_bytes": disk_free,
             "workspace_used_bytes": workspace_used_bytes,
             "reference_db_bytes": reference_db_bytes,
+            "runtime_bytes": runtime_bytes,
             "total_used_bytes": total_used_bytes,
+            "total_file_count": total_file_count,
             "cleanable_cache_bytes": cleanable_cache_bytes,
+            "cleanable_workspace_bytes": cleanable_workspace_bytes,
             "cleanable_total_bytes": cleanable_total_bytes,
             "protected_bytes": protected_bytes,
             "groups": groups_payload,
@@ -875,16 +968,41 @@ class StorageMaintenanceService:
             "items": items,
         }
 
+    def _is_within_reference_db_targets(self, resolved: Path) -> bool:
+        """校验路径是否属于可按需清理的参考生物库目录、分片文件或模型目录。"""
+        db_root = (self.project_root / "database").resolve()
+        if resolved.parent == db_root:
+            if resolved.is_dir() and resolved.name != "__pycache__":
+                return True
+            if resolved.is_file() and resolved.suffix.lower() in _REFERENCE_DB_FILE_EXTS:
+                return True
+            return False
+        models_dir = (self.project_root / "models").resolve()
+        if resolved != models_dir and resolved.is_relative_to(models_dir):
+            return True
+        return False
+
     def _is_within_cleanable_roots(self, resolved: Path) -> bool:
         """校验路径是否严格落在允许清理分类的子项范围内（非根目录自身）。"""
         for spec in STORAGE_CATEGORIES:
             if not spec.cleanable:
+                continue
+            if spec.is_reference_db:
+                if self._is_within_reference_db_targets(resolved):
+                    return True
                 continue
             if spec.dynamic_results_misc:
                 results_dir = (self.project_root / "results").resolve()
                 if (
                     resolved.parent == results_dir
                     and resolved.name not in _KNOWN_RESULTS_TOP_NAMES
+                    and not is_protected_filename(resolved.name)
+                ):
+                    return True
+                phylo_dir = results_dir / "phylo"
+                if (
+                    resolved.parent == phylo_dir
+                    and resolved.name not in _KNOWN_PHYLO_SUBNAMES
                     and not is_protected_filename(resolved.name)
                 ):
                     return True

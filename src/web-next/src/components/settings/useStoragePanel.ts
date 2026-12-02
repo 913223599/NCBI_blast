@@ -59,7 +59,7 @@ export function useStoragePanel() {
   const overview = ref<StorageOverviewResponse | null>(null)
   const loadingOverview = ref(false)
   const isCleaning = ref(false)
-  const viewMode = ref<StorageViewMode>('workspace')
+  const viewMode = ref<StorageViewMode>('all')
   const highlightedGroupId = ref<string | null>(null)
   const statusAnnouncement = ref('')
 
@@ -95,7 +95,7 @@ export function useStoragePanel() {
     if (!overview.value) return 0
     return viewMode.value === 'all'
       ? overview.value.total_used_bytes
-      : overview.value.workspace_used_bytes
+      : overview.value.cleanable_workspace_bytes ?? overview.value.workspace_used_bytes
   })
 
   const segments = computed<StorageSegmentItem[]>(() => {
@@ -106,7 +106,7 @@ export function useStoragePanel() {
       groupTotals[g.id] = 0
     }
     for (const cat of cats) {
-      if (viewMode.value === 'workspace' && cat.is_reference_db) continue
+      if (viewMode.value === 'workspace' && (!cat.cleanable || cat.is_reference_db)) continue
       groupTotals[cat.group_id] = (groupTotals[cat.group_id] ?? 0) + cat.size_bytes
     }
 
