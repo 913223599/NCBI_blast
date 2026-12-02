@@ -83,6 +83,108 @@
       </div>
     </div>
 
+    <div class="form-group">
+      <label>噬菌体原始编号</label>
+      <input
+        data-testid="phage-original-code-input"
+        :value="readFormText(modelValue, 'phageOriginalCode')"
+        @input="updateField('phageOriginalCode', ($event.target as HTMLInputElement).value)"
+        class="text-input"
+        placeholder="如：HP001"
+      />
+    </div>
+
+    <div class="form-group">
+      <label>初始宿主菌编号</label>
+      <input
+        data-testid="phage-initial-host-input"
+        :value="readFormText(modelValue, 'initialHostCode')"
+        @input="updateField('initialHostCode', ($event.target as HTMLInputElement).value)"
+        class="text-input"
+        placeholder="如：HJBV0001"
+      />
+    </div>
+
+    <div class="form-group">
+      <label>最适宿主菌编号</label>
+      <input
+        data-testid="phage-optimal-host-input"
+        :value="readFormText(modelValue, 'optimalHostCode')"
+        @input="updateField('optimalHostCode', ($event.target as HTMLInputElement).value)"
+        class="text-input"
+        placeholder="如：HJBV0005"
+      />
+    </div>
+
+    <div class="form-group">
+      <label>最适扩增温度</label>
+      <div class="input-with-unit">
+        <input
+          data-testid="phage-growth-temp-input"
+          :value="readFormText(modelValue, 'growthTemp')"
+          @input="updateField('growthTemp', ($event.target as HTMLInputElement).value)"
+          class="text-input"
+          placeholder="如：36"
+        />
+        <span class="unit">°C</span>
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label>最高扩增效价</label>
+      <div class="input-with-unit">
+        <input
+          data-testid="phage-max-titer-input"
+          :value="readFormText(modelValue, 'maxTiter')"
+          @input="updateField('maxTiter', ($event.target as HTMLInputElement).value)"
+          class="text-input"
+          placeholder="如：8.5e11"
+        />
+        <span class="unit">PFU/mL</span>
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label>最适培养基条件</label>
+      <input
+        data-testid="phage-optimal-medium-input"
+        :value="readFormText(modelValue, 'optimalMedium')"
+        @input="updateField('optimalMedium', ($event.target as HTMLInputElement).value)"
+        class="text-input"
+        placeholder="如：2XLBS+0.1mol CaCl"
+      />
+    </div>
+
+    <div class="form-group">
+      <label>是否有解聚环</label>
+      <select
+        data-testid="phage-depolymerase-select"
+        :value="readFormText(modelValue, 'hasDepolymeraseHalo')"
+        @change="updateField('hasDepolymeraseHalo', ($event.target as HTMLSelectElement).value)"
+        class="text-input select-native"
+      >
+        <option value="">未填写</option>
+        <option value="是">是</option>
+        <option value="否">否</option>
+        <option value="-">-</option>
+      </select>
+    </div>
+
+    <div class="form-group">
+      <label>是否为基础方</label>
+      <select
+        data-testid="phage-base-formula-select"
+        :value="readFormText(modelValue, 'isBaseFormula')"
+        @change="updateField('isBaseFormula', ($event.target as HTMLSelectElement).value)"
+        class="text-input select-native"
+      >
+        <option value="">未填写</option>
+        <option value="是">是</option>
+        <option value="否">否</option>
+        <option value="-">-</option>
+      </select>
+    </div>
+
     <div class="form-group full-width">
       <label>宿主范围备注</label>
       <input
@@ -137,7 +239,10 @@ const LEGACY_MORPHOLOGY_MAP: Record<string, string> = {
 const LEGACY_LIFESTYLE_MAP: Record<string, string> = {
   virulent: 'Lytic',
   lytic: 'Lytic',
+  烈性: 'Lytic',
   temperate: 'Temperate',
+  温和: 'Temperate',
+  溶原: 'Temperate',
   uncertain: 'Uncertain',
   unknown: 'Unknown',
 }

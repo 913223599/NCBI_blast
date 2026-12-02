@@ -928,3 +928,207 @@ def test_parse_xlsx_fallback_xml_on_openpyxl_style_error(tmp_path: Path) -> None
     # 验证 Windows 下绝不遗留文件占用句柄
     xlsx_path.unlink()
     assert not xlsx_path.exists()
+
+
+def test_phage_workbook_merge_and_normalize_18_cols() -> None:
+    """校验噬菌体多表合并自动剔除 Col_* 空尾列、识别 Phage 类型及 18 列字段映射。"""
+    from src.backend.services.biobank.connectors.base import SheetMeta, TabularDataset
+    from src.backend.services.biobank.strain_sheet_normalizer import (
+        is_empty_shell_strain_record,
+        merge_strain_workbook_sheets,
+        normalize_strain_rows_detailed,
+    )
+
+    hjpv_headers = [
+        "编号",
+        "标识",
+        "保存位置",
+        "入库时间",
+        "种名",
+        "毒株来源",
+        "噬菌体原始编号",
+        "初始宿主菌编号",
+        "最适宿主菌编号",
+        "最适扩增温度",
+        "最高扩增效价",
+        "最适培养基条件",
+        "生活习性",
+        "是否验证",
+        "是否测序",
+        "是否有解聚环",
+        "是否为基础方",
+        "原编号（其他来源需填）",
+        "Col_19",
+        "Col_20",
+        "Col_21",
+    ]
+    qdpa_headers = hjpv_headers[:10]
+
+    sheets = [
+        (
+            SheetMeta(sheet_id="编码汇总", title="编码汇总", row_count=3, col_count=2),
+            TabularDataset(
+                headers=["名称", "噬菌体"],
+                rows=[["弧菌属", "HJPV"], ["气单胞菌属", "QDPA"]],
+                source_label="sum",
+            ),
+        ),
+        (
+            SheetMeta(sheet_id="HJPV", title="HJPV", row_count=4, col_count=len(hjpv_headers)),
+            TabularDataset(
+                headers=hjpv_headers,
+                rows=[
+                    [
+                        "示例：HJPV0000",
+                        "-",
+                        "HJPV-AA-01~03",
+                        "2026-09-10 00:00:00",
+                        "副溶血弧菌噬菌体",
+                        "湖北省武汉市",
+                        "HP0000",
+                        "HJBV0000",
+                        "HJBV0000",
+                        "36",
+                        "850000000000",
+                        "2XLBS+0.1mol CaCl",
+                        "烈性/溶原",
+                        "是/否",
+                        "是/否",
+                        "是/否",
+                        "是/否",
+                        "",
+                        "",
+                        "",
+                        "",
+                    ],
+                    [
+                        "HJPV0001",
+                        "",
+                        "",
+                        "2026-10-23 00:00:00",
+                        "",
+                        "",
+                        "HP001",
+                        "",
+                        "",
+                        "",
+                        "20000000000",
+                        "2XLBS",
+                        "烈性",
+                        "是",
+                        "否",
+                        "是",
+                        "否",
+                        "",
+                        "",
+                        "",
+                        "",
+                    ],
+                    [
+                        "HJPV0002",
+                        "-",
+                        "HJPV-AA-04~06",
+                        "2026-10-24",
+                        "副溶血弧菌噬菌体",
+                        "湖北省武汉市",
+                        "HP002",
+                        "HJBV0001",
+                        "HJBV0005",
+                        "37",
+                        "1.5e11",
+                        "TSB",
+                        "烈性",
+                        "是",
+                        "是",
+                        "否",
+                        "是",
+                        "EXT-2",
+                        "",
+                        "",
+                        "",
+                    ],
+                    # 仅预铺编号和孔位、全业务字段为空的占位空行应跳过
+                    ["HJPV0003", "", "HJPV-AA-07~09"] + [""] * 18,
+                ],
+                source_label="HJPV",
+            ),
+        ),
+        (
+            SheetMeta(sheet_id="QDPA", title="QDPA", row_count=3, col_count=len(qdpa_headers)),
+            TabularDataset(
+                headers=qdpa_headers,
+                rows=[
+                    [
+                        "示例：QDPA0000",
+                        "-",
+                        "QDPA-AA-01~03",
+                        "2026.06.01",
+                        "维氏气单胞菌噬菌体",
+                        "湖北省武汉市",
+                        "QP00",
+                        "QB00",
+                        "QB00",
+                        "28",
+                    ],
+                    [
+                        "QDPA0001",
+                        "P",
+                        "",
+                        "2026.06.29",
+                        "",
+                        "",
+                        "QP04",
+                        "QB27",
+                        "",
+                        "",
+                    ],
+                ],
+                source_label="QDPA",
+            ),
+        ),
+    ]
+
+    merged = merge_strain_workbook_sheets(sheets)
+    assert "Col_19" not in merged.headers
+    assert "Col_20" not in merged.headers
+    assert "Col_21" not in merged.headers
+    assert len(merged.rows) == 6
+
+    normalized, stats = normalize_strain_rows_detailed(merged)
+    assert stats["skipped_example_rows"] == 2
+    assert stats["skipped_blank_rows"] == 1
+    assert len(normalized) == 3
+
+    by_code = {row["sample_code"]: row for row in normalized}
+    r1 = by_code["HJPV0001"]
+    assert r1["sample_type"] == "Phage"
+    assert r1["code_category"] == "P"
+    assert r1["collection_date"] == "2026-10-23"
+    assert r1["strain"] == "HP001"
+    assert r1["metadata"]["phageOriginalCode"] == "HP001"
+    assert r1["metadata"]["maxTiter"] == "20000000000"
+    assert r1["metadata"]["optimalMedium"] == "2XLBS"
+    assert r1["metadata"]["lifestyle"] == "烈性"
+    assert r1["metadata"]["hasDepolymeraseHalo"] == "是"
+    assert r1["metadata"]["isBaseFormula"] == "否"
+    assert r1["metadata"]["genusName"] == "弧菌属"
+    assert is_empty_shell_strain_record(r1) is False
+
+    r2 = by_code["HJPV0002"]
+    assert r2["sample_type"] == "Phage"
+    assert r2["host"] == "HJBV0005"
+    assert r2["country"] == "湖北省武汉市"
+    assert r2["metadata"]["initialHostCode"] == "HJBV0001"
+    assert r2["metadata"]["optimalHostCode"] == "HJBV0005"
+    assert r2["metadata"]["growthTemp"] == "37"
+    assert r2["metadata"]["isBaseFormula"] == "是"
+
+    q1 = by_code["QDPA0001"]
+    assert q1["sample_type"] == "Phage"
+    assert q1["code_category"] == "P"
+    assert q1["collection_date"] == "2026-06-29"
+    assert q1["strain"] == "QP04"
+    assert q1["host"] == "QB27"
+    assert q1["metadata"]["genusName"] == "气单胞菌属"
+    assert is_empty_shell_strain_record(q1) is False
+

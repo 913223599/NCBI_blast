@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import ExcelJS from 'exceljs'
+import zhMetadata from '../../../../../resources/locales/zh_CN/metadata.json'
+import enMetadata from '../../../../../resources/locales/en_US/metadata.json'
 
 const mockBridge = vi.hoisted(() => ({
   db_load_all: vi.fn((cb?: (res: Record<string, unknown>) => void) => {
@@ -602,5 +604,99 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
     expect(resolveStandardSourceMapping('疾控外部分离').sourceFlag).toBe('G')
     expect(resolveStandardSourceMapping('购买').sourceFlag).toBe('P')
     expect(resolveStandardSourceMapping('养殖水自采').sourceFlag).toBe('-')
+  })
+
+  it('PhageForm 与 SampleDetailDialog 应完整渲染并双向绑定噬菌体入库表字段，且 metadata 双语键完全对称', async () => {
+    const zhKeys = Object.keys(zhMetadata).sort()
+    const enKeys = Object.keys(enMetadata).sort()
+    expect(zhKeys).toEqual(enKeys)
+    for (const reqKey of [
+      'metadata.phageOriginalCode',
+      'metadata.initialHostCode',
+      'metadata.optimalHostCode',
+      'metadata.maxTiter',
+      'metadata.optimalMedium',
+      'metadata.hasDepolymeraseHalo',
+      'metadata.isBaseFormula',
+    ]) {
+      expect(zhKeys).toContain(reqKey)
+    }
+
+    const phageRecord = {
+      id: 'phage-hj-1',
+      name: 'HJPV0001',
+      accession: '',
+      species: '副溶血弧菌噬菌体',
+      strain: 'HP001',
+      sampleType: 'Phage' as const,
+      sequenceType: 'DNA' as const,
+      source: '湖北省武汉市',
+      host: 'HJBV0005',
+      country: '湖北省武汉市',
+      collectionDate: '2026-10-23',
+      sampleCode: 'HJPV0001',
+      metadata: {
+        phageOriginalCode: 'HP001',
+        initialHostCode: 'HJBV0001',
+        optimalHostCode: 'HJBV0005',
+        growthTemp: '36',
+        maxTiter: '20000000000',
+        optimalMedium: '2XLBS+0.1mol CaCl',
+        lifestyle: '烈性',
+        hasDepolymeraseHalo: '是',
+        isBaseFormula: '否',
+      },
+      sequence: '',
+      addedAt: '2026-10-23T00:00:00Z',
+    }
+
+    const detailWrapper = mount(SampleDetailDialog, {
+      props: { record: phageRecord },
+    })
+    await flushPromises()
+    const text = detailWrapper.text()
+    expect(text).toContain('噬菌体原始编号')
+    expect(text).toContain('HP001')
+    expect(text).toContain('初始宿主菌编号')
+    expect(text).toContain('HJBV0001')
+    expect(text).toContain('最适宿主菌编号')
+    expect(text).toContain('HJBV0005')
+    expect(text).toContain('最高扩增效价')
+    expect(text).toContain('20000000000 PFU/mL')
+    expect(text).toContain('最适培养基条件')
+    expect(text).toContain('2XLBS+0.1mol CaCl')
+    expect(text).toContain('是否有解聚环')
+    expect(text).toContain('是否为基础方')
+
+    const updates: Array<Record<string, unknown>> = []
+    let formWrapper: ReturnType<typeof mount> | null = null
+    formWrapper = mount(PhageForm, {
+      props: {
+        modelValue: {
+          lifestyle: '烈性',
+          phageOriginalCode: 'HP001',
+          hasDepolymeraseHalo: '是',
+          isBaseFormula: '否',
+        },
+        'onUpdate:modelValue': (val: Record<string, unknown>) => {
+          updates.push(val)
+          if (formWrapper) {
+            void formWrapper.setProps({ modelValue: val })
+          }
+        },
+      },
+    })
+    await flushPromises()
+    expect(updates[updates.length - 1]?.lifestyle).toBe('Lytic')
+
+    await formWrapper.find('[data-testid="phage-max-titer-input"]').setValue('8.5e11')
+    await formWrapper.find('[data-testid="phage-optimal-medium-input"]').setValue('TSB')
+    await formWrapper.find('[data-testid="phage-depolymerase-select"]').setValue('否')
+    await formWrapper.find('[data-testid="phage-base-formula-select"]').setValue('是')
+    const last = updates[updates.length - 1]
+    expect(last?.maxTiter).toBe('8.5e11')
+    expect(last?.optimalMedium).toBe('TSB')
+    expect(last?.hasDepolymeraseHalo).toBe('否')
+    expect(last?.isBaseFormula).toBe('是')
   })
 })

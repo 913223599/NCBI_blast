@@ -97,7 +97,7 @@ class ClaimLegacyRequest(BaseModel):
     shelf_id: str
     cabinet_id: str
     genus_code: Optional[str] = None
-    rename_cabinet: bool = True
+    rename_cabinet: bool = False
 
 
 class BoxSlotRef(BaseModel):

@@ -1142,4 +1142,67 @@ describe('W2-C 在线文档与数据插件子工作台', () => {
     expect(wrapper.find('#snapshot-modal-title').exists()).toBe(false)
     expect(wrapper.text()).toContain('暂无同步记录')
   })
+
+  it('12. 腾讯文档直连卡片展示 30 分钟会话剩余分钟数及过期重新扫码提示', async () => {
+    const connectorList: BiobankConnectorRecord[] = [
+      {
+        id: 'conn_td_valid',
+        plugin_id: 'tencent_docs_browser',
+        name: '在期直连表',
+        enabled: true,
+        target_type: 'strain_records',
+        config: { doc_url: 'https://docs.qq.com/sheet/DExampleSheetId0001' },
+        masked_secrets: {},
+        mapping_profile: {},
+        auto_sync_enabled: false,
+        sync_interval_minutes: 30,
+      },
+      {
+        id: 'conn_td_expired',
+        plugin_id: 'tencent_docs_browser',
+        name: '过期直连表',
+        enabled: true,
+        target_type: 'strain_records',
+        config: { doc_url: 'https://docs.qq.com/sheet/DExampleSheetId0002' },
+        masked_secrets: {},
+        mapping_profile: {},
+        auto_sync_enabled: false,
+        sync_interval_minutes: 30,
+      },
+    ]
+    mockBridge.listBiobankConnectors.mockResolvedValue({ connectors: connectorList })
+    mockBridge.getBrowserLoginStatus.mockImplementation(async (id: string) => {
+      if (id === 'conn_td_valid') {
+        return {
+          ok: true,
+          status: {
+            logged_in: true,
+            expired: false,
+            remaining_sec: 1520,
+            ttl_sec: 1800,
+          },
+        }
+      }
+      return {
+        ok: true,
+        status: {
+          logged_in: false,
+          expired: true,
+          remaining_sec: 0,
+          ttl_sec: 1800,
+        },
+      }
+    })
+
+    const wrapper = mount(ConnectorsModule)
+    await flushPromises()
+
+    const validChip = wrapper.find('[data-testid="connector-browser-login-chip-conn_td_valid"]')
+    expect(validChip.text()).toContain('已扫码就绪（剩余 25 分钟）')
+    expect(validChip.classes()).toContain('ok')
+
+    const expiredChip = wrapper.find('[data-testid="connector-browser-login-chip-conn_td_expired"]')
+    expect(expiredChip.text()).toContain('登录已过期（30分钟失效）')
+    expect(expiredChip.classes()).toContain('warn')
+  })
 })

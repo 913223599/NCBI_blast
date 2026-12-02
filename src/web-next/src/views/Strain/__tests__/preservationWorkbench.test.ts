@@ -1161,15 +1161,27 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     }
 
     expect((wrapper.find('[data-testid="claim-genus-input"]').element as HTMLInputElement).value).toBe('HJBV')
+    expect((wrapper.find('[data-testid="claim-rename-cabinet-checkbox"]').element as HTMLInputElement).checked).toBe(false)
     expect((wrapper.find('[data-testid="claim-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(true)
 
     await wrapper.find('[data-testid="claim-preview-btn"]').trigger('click')
     await flushPromises()
 
+    expect(mockBridge.previewClaimLegacyToFreezer).toHaveBeenCalledWith({
+      freezer_id: 'f_1',
+      shelf_id: 's_1',
+      cabinet_id: 'c_1',
+      genus_code: 'HJBV',
+      rename_cabinet: false,
+    })
     expect(wrapper.find('[data-testid="claim-preview-panel"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('预计认领株数：5 株')
     expect(wrapper.text()).toContain('5 株 / 15 孔')
     expect((wrapper.find('[data-testid="claim-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    // 手动勾选重命名为属码后应向后端提交 rename_cabinet: true
+    await wrapper.find('[data-testid="claim-rename-cabinet-checkbox"]').setValue(true)
+    await flushPromises()
 
     await wrapper.find('[data-testid="claim-confirm-btn"]').trigger('click')
     await flushPromises()

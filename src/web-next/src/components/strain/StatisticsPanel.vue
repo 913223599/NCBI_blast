@@ -64,7 +64,9 @@
             ></div>
           </div>
           <div class="usage-details">
-            <span>{{ getUsedSlots(freezer) }} / {{ getTotalSlots(freezer) }} 已占用</span>
+            <span>
+              {{ getFreezerSampleCount(freezer) }} 株 · {{ getFreezerUsedBoxes(freezer) }}/{{ getFreezerTotalBoxes(freezer) }} 盒 · {{ getUsedSlots(freezer) }} / {{ getTotalSlots(freezer) }} 孔位
+            </span>
           </div>
         </div>
       </div>
@@ -125,6 +127,7 @@ import { computed } from 'vue'
 import { useStrainStore } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
 import type { Freezer } from '../../stores/strain'
+import { getFreezerOccupancySummary } from '../../stores/strain/freezerStats'
 import AppIcon from '../common/AppIcon.vue'
 
 const strain = useStrainStore()
@@ -134,15 +137,23 @@ const appStore = useAppStore()
 const totalStorageCapacity = computed(() => {
   let total = 0
   for (const freezer of strain.freezers) {
-    total += getTotalSlots(freezer)
+    total += getFreezerOccupancySummary(freezer).totalSlots
   }
   return total
+})
+
+const totalUsedSlots = computed(() => {
+  let used = 0
+  for (const freezer of strain.freezers) {
+    used += getFreezerOccupancySummary(freezer).occupiedSlots
+  }
+  return used
 })
 
 // 总体使用率
 const usageRate = computed(() => {
   if (totalStorageCapacity.value === 0) return 0
-  return Math.round((strain.records.length / totalStorageCapacity.value) * 100)
+  return Math.round((totalUsedSlots.value / totalStorageCapacity.value) * 100)
 })
 
 const SAMPLE_TYPE_LABELS: Record<string, string> = {
@@ -196,27 +207,29 @@ const sampleTypeDistribution = computed(() => {
 })
 
 function getTotalSlots(freezer: Freezer): number {
-  let total = 0
-  for (const shelf of freezer.shelves) {
-    for (const cabinet of shelf.cabinets) {
-      for (const drawer of cabinet.drawers) {
-        for (const box of drawer.boxes) {
-          total += box.rows * box.cols
-        }
-      }
-    }
-  }
-  return total
+  return getFreezerOccupancySummary(freezer).totalSlots
 }
 
 function getUsedSlots(freezer: Freezer): number {
-  return strain.records.filter(r => r.freezerId === freezer.id).length
+  return getFreezerOccupancySummary(freezer).occupiedSlots
+}
+
+function getFreezerSampleCount(freezer: Freezer): number {
+  return getFreezerOccupancySummary(freezer).sampleCount
+}
+
+function getFreezerUsedBoxes(freezer: Freezer): number {
+  return getFreezerOccupancySummary(freezer).usedBoxes
+}
+
+function getFreezerTotalBoxes(freezer: Freezer): number {
+  return getFreezerOccupancySummary(freezer).totalBoxes
 }
 
 function getFreezerUsageRate(freezer: Freezer): number {
-  const total = getTotalSlots(freezer)
-  if (total === 0) return 0
-  return Math.round((getUsedSlots(freezer) / total) * 100)
+  const summary = getFreezerOccupancySummary(freezer)
+  if (summary.totalSlots === 0) return 0
+  return Math.round((summary.occupiedSlots / summary.totalSlots) * 100)
 }
 
 function getUsageLevel(rate: number): string {

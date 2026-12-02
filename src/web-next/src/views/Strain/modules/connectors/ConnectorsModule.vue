@@ -35,6 +35,8 @@ const {
   testingConnectorId,
   browserLoginConnectorId,
   browserLoginStatusByConnectorId,
+  formatBrowserLoginBadge,
+  isBrowserLoginEffective,
   selectedSnapshotRun,
   matchingPanels,
   schedulerStatus,
@@ -454,9 +456,10 @@ onActivated(() => {
                 <span class="meta-label">扫码会话：</span>
                 <span
                   class="wb-chip"
-                  :class="browserLoginStatusByConnectorId[conn.id]?.logged_in ? 'ok' : 'warn'"
+                  :class="isBrowserLoginEffective(browserLoginStatusByConnectorId[conn.id]) ? 'ok' : 'warn'"
+                  :data-testid="`connector-browser-login-chip-${conn.id}`"
                 >
-                  {{ browserLoginStatusByConnectorId[conn.id]?.logged_in ? '已扫码就绪' : '待扫码登录' }}
+                  {{ formatBrowserLoginBadge(browserLoginStatusByConnectorId[conn.id]) }}
                 </span>
               </div>
               <div v-if="conn.last_error" class="meta-item error-hint">

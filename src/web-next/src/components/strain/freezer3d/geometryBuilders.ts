@@ -49,6 +49,7 @@ import {
   createRackLabelTexture,
 } from './textureFactory'
 import type { Freezer3DSceneStats } from './types'
+import { getFreezerOccupancySummary } from '../../../stores/strain/freezerStats'
 
 export {
   FREEZER_DIMS,
@@ -168,6 +169,7 @@ export interface SharedFreezerAssets {
   ledStripMat: THREE.MeshStandardMaterial
   ledIdleMat: THREE.MeshStandardMaterial
   ledActiveMat: THREE.MeshStandardMaterial
+  rackEmptyLedMat: THREE.MeshStandardMaterial
   drawerLedIdleMat: THREE.MeshStandardMaterial
   drawerLedActiveMat: THREE.MeshStandardMaterial
   innerDoorMat: THREE.MeshStandardMaterial
@@ -296,6 +298,15 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
         roughness: 0.2,
       }),
     ),
+    rackEmptyLedMat: trackMaterial(
+      bag,
+      new THREE.MeshStandardMaterial({
+        color: '#334155',
+        emissive: '#1e293b',
+        emissiveIntensity: 0.15,
+        roughness: 0.4,
+      }),
+    ),
     drawerLedIdleMat: trackMaterial(
       bag,
       new THREE.MeshStandardMaterial({
@@ -336,34 +347,50 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     boxBaseMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({ color: '#f1f5f9', roughness: 0.4, metalness: 0.06 }),
+      new THREE.MeshStandardMaterial({
+        color: '#ffffff',
+        emissive: '#e2e8f0',
+        emissiveIntensity: 0.14,
+        roughness: 0.3,
+        metalness: 0.02,
+      }),
     ),
     boxWallMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.38, metalness: 0.08 }),
+      new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.34, metalness: 0.06 }),
     ),
     staticBoxBodyMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({ color: '#f1f5f9', roughness: 0.42, metalness: 0.06 }),
+      new THREE.MeshStandardMaterial({
+        color: '#ffffff',
+        emissive: '#e2e8f0',
+        emissiveIntensity: 0.14,
+        roughness: 0.3,
+        metalness: 0.02,
+      }),
     ),
     staticBoxLidMat: trackMaterial(
       bag,
       new THREE.MeshStandardMaterial({
-        color: '#bae6fd',
+        color: '#0284c7',
+        emissive: '#0369a1',
+        emissiveIntensity: 0.25,
         roughness: 0.18,
-        metalness: 0.06,
+        metalness: 0.05,
         transparent: true,
-        opacity: 0.52,
+        opacity: 0.88,
       }),
     ),
     boxLidMat: trackMaterial(
       bag,
       new THREE.MeshStandardMaterial({
-        color: '#bae6fd',
-        roughness: 0.12,
-        metalness: 0.06,
+        color: '#0ea5e9',
+        emissive: '#0284c7',
+        emissiveIntensity: 0.16,
+        roughness: 0.14,
+        metalness: 0.05,
         transparent: true,
-        opacity: 0.42,
+        opacity: 0.62,
         depthWrite: false,
       }),
     ),
@@ -622,6 +649,9 @@ export interface FreezerRig {
   boxMap: Map<string, BoxRig>
   occupiedCount: number
   totalCount: number
+  sampleCount: number
+  usedBoxCount: number
+  totalBoxCount: number
 }
 
 /** 判断冻存盒是否物理实体存在于冻存架上（有样本或强制激活展示） */
@@ -660,22 +690,21 @@ export function computeFreezerHierarchyStats(freezers: Freezer[]): Freezer3DScen
   }
 }
 
-function countFreezerOccupancy(freezer: Freezer): { occupied: number; total: number } {
-  let occupied = 0
-  let total = 0
-  for (const shelf of freezer.shelves) {
-    for (const cabinet of shelf.cabinets) {
-      for (const drawer of cabinet.drawers) {
-        for (const box of drawer.boxes) {
-          total += box.rows * box.cols
-          for (const pos of box.positions) {
-            if (pos.occupied) occupied += 1
-          }
-        }
-      }
-    }
+function countFreezerOccupancy(freezer: Freezer): {
+  occupied: number
+  total: number
+  sampleCount: number
+  usedBoxes: number
+  totalBoxes: number
+} {
+  const summary = getFreezerOccupancySummary(freezer)
+  return {
+    occupied: summary.occupiedSlots,
+    total: summary.totalSlots,
+    sampleCount: summary.sampleCount,
+    usedBoxes: summary.usedBoxes,
+    totalBoxes: summary.totalBoxes,
   }
-  return { occupied, total }
 }
 
 function countCabinetOccupancy(cabinet: FreezerCabinet): { occupied: number; total: number } {
@@ -772,6 +801,11 @@ export function refreshFreezerLcdTexture(rig: FreezerRig, bag: DisposableBag): v
     rig.freezer.location || 'Bio-Bank',
     rig.occupiedCount,
     rig.totalCount,
+    {
+      sampleCount: rig.sampleCount,
+      usedBoxes: rig.usedBoxCount,
+      totalBoxes: rig.totalBoxCount,
+    },
   )
   if (!newTex) return
   trackTexture(bag, newTex)
@@ -1271,8 +1305,11 @@ function buildRackRig(
     rackLabelMesh = labelPlane
   }
 
-  // 架底状态 LED 指示条
-  const ledMesh = new THREE.Mesh(assets.unitBoxGeo, assets.ledIdleMat)
+  // 架底状态 LED 指示条（有货冻存架点亮翠绿灯，空架保持低饱和暗灰蓝）
+  const ledMesh = new THREE.Mesh(
+    assets.unitBoxGeo,
+    occupied > 0 ? assets.ledActiveMat : assets.rackEmptyLedMat,
+  )
   ledMesh.position.set(0, 0.006, rackDepth / 2 + 0.006)
   ledMesh.scale.set(rackWidth * 0.74, 0.004, 0.006)
   setUserData(ledMesh, rackUd)
@@ -1636,7 +1673,7 @@ export function buildFreezerUnit(
   interiorGroup.visible = false
   rootGroup.add(interiorGroup)
 
-  const { occupied, total } = countFreezerOccupancy(freezer)
+  const { occupied, total, sampleCount, usedBoxes, totalBoxes } = countFreezerOccupancy(freezer)
 
   const { shellPickObjects: bodyPickObjects } = buildOuterCabinetBody(freezer.id, rootGroup, assets, bag)
   const { doorPivot, handleLeverPivot, doorPickObjects } = buildOuterDoor(
@@ -1645,6 +1682,7 @@ export function buildFreezerUnit(
     total,
     bag,
     assets,
+    { sampleCount, usedBoxes, totalBoxes },
   )
   rootGroup.add(doorPivot)
   const lcdScreenMesh =
@@ -1672,6 +1710,9 @@ export function buildFreezerUnit(
     boxMap: new Map<string, BoxRig>(),
     occupiedCount: occupied,
     totalCount: total,
+    sampleCount,
+    usedBoxCount: usedBoxes,
+    totalBoxCount: totalBoxes,
   }
 
   if (options?.lazyInterior !== true) {

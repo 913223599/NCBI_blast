@@ -53,7 +53,23 @@ const TYPE_SPECIFIC_KEYS: Record<string, string[]> = {
   Fungi: ['concentration', 'cultureCondition', 'growthTemp', 'resistance', 'genotype'],
   Archaea: ['concentration', 'cultureCondition', 'growthTemp', 'resistance', 'genotype'],
   Virus: ['titer', 'potency', 'serotype', 'envelope', 'inactivationMethod'],
-  Phage: ['titer', 'hostStrain', 'morphology', 'latentPeriod', 'burstSize', 'lifestyle', 'hostRange'],
+  Phage: [
+    'phageOriginalCode',
+    'initialHostCode',
+    'optimalHostCode',
+    'growthTemp',
+    'maxTiter',
+    'optimalMedium',
+    'lifestyle',
+    'hasDepolymeraseHalo',
+    'isBaseFormula',
+    'titer',
+    'hostStrain',
+    'morphology',
+    'latentPeriod',
+    'burstSize',
+    'hostRange',
+  ],
   Plasmid: ['concentration', 'hostStrain', 'backbone', 'insertName', 'plasmidSize', 'promoter', 'isExpression', 'marker'],
   GenomicDNA: ['concentration', 'hostStrain', 'backbone', 'insertName', 'plasmidSize', 'promoter', 'isExpression', 'marker'],
   RNA: ['concentration', 'hostStrain', 'backbone', 'insertName', 'plasmidSize', 'promoter', 'isExpression', 'marker'],
@@ -95,6 +111,7 @@ const METADATA_UNITS: Record<string, string | Record<string, string>> = {
   plasmidSize: 'bp',
   potency: { Virus: 'PFU/mL', Phage: 'PFU/mL' },
   titer: { Virus: 'TCID50/mL', Phage: 'PFU/mL' },
+  maxTiter: 'PFU/mL',
   latentPeriod: 'min',
   burstSize: 'PFU/cell',
   passageNumber: '代',
@@ -218,7 +235,12 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     const merged = [...new Set([...baseKeys, ...specificKeys, ...actualKeys])]
     const hiddenKeys = new Set(['titerUnit', 'remoteSync', 'storageDate', 'originalCode'])
     if (props.record.sampleType === 'Phage') {
-      return merged.filter((k) => !hiddenKeys.has(k) && (k !== 'potency' || !props.record.metadata?.titer))
+      return merged.filter(
+        (k) =>
+          !hiddenKeys.has(k) &&
+          (k !== 'potency' || !props.record.metadata?.titer) &&
+          (k !== 'titer' || Boolean(props.record.metadata?.titer) || !props.record.metadata?.maxTiter),
+      )
     }
     return merged.filter((k) => !hiddenKeys.has(k))
   })
@@ -239,7 +261,7 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
 
   function formatMetadataValue(key: string, val: unknown): string {
     if (key === 'titer' && (val === undefined || val === null || val === '')) {
-      const legacyPotency = props.record.metadata?.potency
+      const legacyPotency = props.record.metadata?.maxTiter ?? props.record.metadata?.potency
       if (legacyPotency !== undefined && legacyPotency !== null && legacyPotency !== '') {
         return formatMetadataValue(key, legacyPotency)
       }

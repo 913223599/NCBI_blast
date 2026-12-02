@@ -1603,3 +1603,160 @@ def test_commit_preservation_rejects_missing_required_fields(tmp_path: Path) -> 
     )
     assert ok_res["batch"]["total_items"] == 1
 
+
+def test_claim_legacy_defaults_rename_cabinet_to_false(tmp_path: Path) -> None:
+    """验证认领存量菌株接口与服务默认不自动重命名冻存架为属码。"""
+    from src.backend.routes import biobank_preservation as route_mod
+    from src.backend.services.biobank.freezer_binding import (
+        commit_claim_legacy_records,
+        preview_claim_legacy_records,
+    )
+    from src.backend.strain_db import StrainDBManager
+
+    req = route_mod.ClaimLegacyRequest(
+        freezer_id="frz_1",
+        shelf_id="shf_1",
+        cabinet_id="cab_legacy",
+        genus_code="QDBA",
+    )
+    assert req.rename_cabinet is False
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path).cleanup()
+    _seed_test_freezer(db_path)
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
+        INSERT INTO records (id, name, species, sample_type, box_id, position, sample_code, code_genus, code_serial)
+        VALUES ('leg_keep_name', 'QDBA0001', 'Aeromonas veronii', 'Bacteria', 'QDBA-AA', 'QDBA-AA-01~03', 'QDBA0001', 'QDBA', 1)
+        """
+    )
+    conn.commit()
+
+    preview = preview_claim_legacy_records(conn, "frz_1", "shf_1", "cab_legacy", genus_code="QDBA")
+    assert preview["rename_cabinet"] is False
+    assert preview["will_rename_cabinet"] is False
+    assert preview["target_cabinet_name"] == "F1-L1-R2"
+
+    commit_claim_legacy_records(conn, "frz_1", "shf_1", "cab_legacy", genus_code="QDBA")
+    row = conn.execute("SELECT structure FROM freezers WHERE id='frz_1'").fetchone()
+    shelves = json.loads(row["structure"])
+    cab = shelves[0]["cabinets"][1]
+    assert cab["name"] == "F1-L1-R2"
+    conn.close()
+
+
+def test_phage_genus_rule_isolation_summary_sync_and_commit(tmp_path: Path) -> None:
+    """验证细菌/噬菌体属码隔离、噬菌体编码汇总同步以及保藏入库为 Phage/P。"""
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.preservation_allocator import (
+        resolve_species_to_genus,
+        suggest_genus_code,
+    )
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path).cleanup()
+    xlsx_path = _build_minimal_xlsx(
+        tmp_path / "phage_inventory.xlsx",
+        [
+            ("编码汇总", [["名称", "噬菌体"], ["弧菌属", "HJPV"], ["测试噬菌体属", "CSPT"]]),
+            ("HJPV", [["编号", "标识", "保存位置", "入库时间", "种名"], ["示例：HJPV0000", "-", "HJPV-AA-01~03", "2026-09-10", "副溶血弧菌噬菌体"]]),
+        ],
+    )
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins"),
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    connector = pipeline.create_connector(
+        {
+            "plugin_id": "local_file_sync",
+            "name": "本地噬菌体台账",
+            "target_type": "strain_records",
+            "config": {"path": str(xlsx_path)},
+        }
+    )
+    svc = PreservationService(
+        db_path=db_path,
+        pipeline=pipeline,
+        sequence_db=SequenceDBManager(tmp_path / "seq.db"),
+    )
+
+    rules = svc.list_genus_rules_with_stats()
+    codes = {r["genus_code"] for r in rules}
+    assert {"HJBV", "HJPV", "QDBA", "QDPA"}.issubset(codes)
+
+    # 细菌与噬菌体属码必须按类型严格隔离
+    bac_match = resolve_species_to_genus("副溶血弧菌", "Vibrio parahaemolyticus", rules, sample_type="Bacteria")
+    phage_match = resolve_species_to_genus("副溶血弧菌", "Vibrio parahaemolyticus", rules, sample_type="Phage")
+    assert bac_match["genus_code"] == "HJBV"
+    assert phage_match["genus_code"] == "HJPV"
+
+    phage_name_match = resolve_species_to_genus("副溶血弧菌噬菌体", "", rules)
+    assert phage_name_match["genus_code"] == "HJPV"
+
+    sug_p = suggest_genus_code("测试属", "Testgenus", category="P")
+    if not sug_p.get("missing_dependency"):
+        assert sug_p["suggested_code"] == "CSPT"
+
+    # 兼容 ['名称', '噬菌体'] 编码汇总同步
+    sync_res = svc.sync_genus_rules_from_connector(connector["id"])
+    assert any(r["genus_code"] == "CSPT" for r in sync_res["rules"])
+
+    plan = svc.plan_preservation(
+        [
+            {
+                "source_module": "manual",
+                "sample_type": "Phage",
+                "species_cn": "副溶血弧菌噬菌体",
+                "species_latin": "Vibrio parahaemolyticus",
+                "original_code": "HP009",
+                "country": "湖北省武汉市",
+                "source": "养殖水体",
+                "host": "HJBV0001",
+                "max_titer": "2e10",
+                "optimal_medium": "2XLBS",
+                "has_depolymerase_halo": "是",
+                "is_base_formula": "否",
+            }
+        ],
+        connector_id=connector["id"],
+        refresh_remote=False,
+    )
+    planned = dict(plan["items"][0])
+    assert planned["genus_code"] == "HJPV"
+    assert planned["sample_code"] == "HJPV0001"
+    assert planned["sample_type"] == "Phage"
+
+    commit_res = svc.commit_preservation(
+        {
+            "source_module": "manual",
+            "connector_id": connector["id"],
+            "sync_to_remote": False,
+            "items": [planned],
+        }
+    )
+    assert commit_res["batch"]["total_items"] == 1
+
+    with sqlite3.connect(str(db_path)) as sql:
+        sql.row_factory = sqlite3.Row
+        rec = sql.execute("SELECT * FROM records WHERE sample_code='HJPV0001'").fetchone()
+        assert rec is not None
+        assert rec["sample_type"] == "Phage"
+        assert rec["code_category"] == "P"
+        meta = json.loads(rec["metadata"])
+        assert meta["maxTiter"] == "2e10"
+        assert meta["optimalMedium"] == "2XLBS"
+        assert meta["hasDepolymeraseHalo"] == "是"
+        assert meta["isBaseFormula"] == "否"
+
+
+

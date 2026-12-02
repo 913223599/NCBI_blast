@@ -47,6 +47,7 @@ from .preservation_allocator import (
     allocate_slots_gap_first,
     build_label_print_payload,
     build_tsv_by_sheet,
+    is_phage_genus_code,
     serial_to_box_location,
     suggest_genus_code,
     validate_preservation_items_format,
@@ -164,21 +165,33 @@ def _extract_delete_remote_meta(
 
 
 def _normalize_row_metadata_for_db(item: Dict[str, Any]) -> Dict[str, Any]:
-    meta: Dict[str, Any] = {
-        "storageDate": item.get("storage_date") or "",
-        "sourceFlag": item.get("source_flag") or "-",
-        "genusCode": item.get("genus_code") or "",
-        "sourceSheet": item.get("sheet_name") or "",
-        "rawLocation": item.get("position") or "",
-        "boxCode": item.get("box_code") or "",
-        "slotRange": item.get("slot_range") or "",
-        "isVerified": str(item.get("is_verified") or "是"),
-        "isSequenced": str(item.get("is_sequenced") or ("是" if item.get("sequence") else "否")),
-    }
+    raw_extra = item.get("metadata")
+    meta: Dict[str, Any] = dict(raw_extra) if isinstance(raw_extra, dict) else {}
+    meta.update(
+        {
+            "storageDate": item.get("storage_date") or meta.get("storageDate") or "",
+            "sourceFlag": item.get("source_flag") or meta.get("sourceFlag") or "-",
+            "genusCode": item.get("genus_code") or meta.get("genusCode") or "",
+            "sourceSheet": item.get("sheet_name") or meta.get("sourceSheet") or "",
+            "rawLocation": item.get("position") or meta.get("rawLocation") or "",
+            "boxCode": item.get("box_code") or meta.get("boxCode") or "",
+            "slotRange": item.get("slot_range") or meta.get("slotRange") or "",
+            "isVerified": str(item.get("is_verified") or meta.get("isVerified") or "是"),
+            "isSequenced": str(item.get("is_sequenced") or meta.get("isSequenced") or ("是" if item.get("sequence") else "否")),
+        }
+    )
     optional_pairs = (
         ("originalCode", "original_code"),
+        ("phageOriginalCode", "phage_original_code"),
+        ("initialHostCode", "initial_host_code"),
+        ("optimalHostCode", "optimal_host_code"),
         ("virulenceGenes", "virulence_genes"),
         ("growthTemp", "growth_temp"),
+        ("maxTiter", "max_titer"),
+        ("optimalMedium", "optimal_medium"),
+        ("lifestyle", "lifestyle"),
+        ("hasDepolymeraseHalo", "has_depolymerase_halo"),
+        ("isBaseFormula", "is_base_formula"),
         ("selectivePlate1", "selective_plate1"),
         ("selectivePlate2", "selective_plate2"),
         ("oxidaseTest", "oxidase_test"),
@@ -524,8 +537,28 @@ class PreservationService:
             sheet_name=sheet_name,
         )
 
+    @staticmethod
+    def _extract_summary_code_pairs(row: Sequence[Any]) -> List[Tuple[str, str]]:
+        """从编码汇总单行提取 (属码, 中文属名)，兼容 `[名称, 细菌, 噬菌体]`、`[名称, 噬菌体]` 与 `[属码, 中文属名]`。"""
+        if not row or len(row) < 2:
+            return []
+        first = str(row[0]).strip() if row[0] is not None else ""
+        if not first:
+            return []
+        if _GENUS_CODE_PATTERN.match(first.upper()):
+            cn = str(row[1]).strip() if row[1] is not None else ""
+            if cn and not _GENUS_CODE_PATTERN.match(cn.upper()):
+                return [(first.upper(), cn)]
+            return []
+        pairs: List[Tuple[str, str]] = []
+        for cell in row[1:]:
+            code = str(cell).strip().upper() if cell is not None else ""
+            if _GENUS_CODE_PATTERN.match(code):
+                pairs.append((code, first))
+        return pairs
+
     def sync_genus_rules_from_connector(self, connector_id: Optional[str] = None) -> Dict[str, Any]:
-        """从远端在线表格 `编码汇总` 工作表同步增量属码。"""
+        """从远端在线表格 `编码汇总` 工作表同步增量细菌与噬菌体属码。"""
         connector = self._resolve_strain_connector(connector_id)
         if connector is None:
             raise KeyError("未找到可用的菌毒种库在线连接器")
@@ -545,37 +578,34 @@ class PreservationService:
         conn = self._connect()
         try:
             for row in dataset.rows:
-                cn_name = str(row[0]).strip() if len(row) > 0 and row[0] is not None else ""
-                code = str(row[1]).strip().upper() if len(row) > 1 and row[1] is not None else ""
-                if not cn_name or not _GENUS_CODE_PATTERN.match(code):
-                    continue
-                genus_latin = ""
-                if resolver is not None and code != "ZJ":
-                    try:
-                        resolved = resolver(cn_name, "")
-                        if isinstance(resolved, dict):
-                            genus_latin = str(resolved.get("genus_latin") or "").strip()
-                    except Exception as exc:
-                        logger.debug("同步属码自动补全拉丁属名失败 (%s): %s", cn_name, exc)
-                cur = conn.execute(
-                    """
-                    INSERT OR IGNORE INTO biobank_genus_rules (
-                        genus_code, genus_cn, genus_latin, sheet_name, is_builtin, created_at, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, 0, ?, ?)
-                    """,
-                    (code, cn_name, genus_latin, "杂菌" if code == "ZJ" else code, now, now),
-                )
-                added += int(cur.rowcount or 0)
-                if cur.rowcount == 0 and genus_latin:
-                    conn.execute(
+                for code, cn_name in self._extract_summary_code_pairs(row):
+                    genus_latin = ""
+                    if resolver is not None and code != "ZJ":
+                        try:
+                            resolved = resolver(cn_name, "")
+                            if isinstance(resolved, dict):
+                                genus_latin = str(resolved.get("genus_latin") or "").strip()
+                        except Exception as exc:
+                            logger.debug("同步属码自动补全拉丁属名失败 (%s): %s", cn_name, exc)
+                    cur = conn.execute(
                         """
-                        UPDATE biobank_genus_rules
-                        SET genus_latin = ?, updated_at = ?
-                        WHERE genus_code = ? AND COALESCE(TRIM(genus_latin), '') = ''
+                        INSERT OR IGNORE INTO biobank_genus_rules (
+                            genus_code, genus_cn, genus_latin, sheet_name, is_builtin, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, 0, ?, ?)
                         """,
-                        (genus_latin, now, code),
+                        (code, cn_name, genus_latin, "杂菌" if code == "ZJ" else code, now, now),
                     )
+                    added += int(cur.rowcount or 0)
+                    if cur.rowcount == 0 and genus_latin:
+                        conn.execute(
+                            """
+                            UPDATE biobank_genus_rules
+                            SET genus_latin = ?, updated_at = ?
+                            WHERE genus_code = ? AND COALESCE(TRIM(genus_latin), '') = ''
+                            """,
+                            (genus_latin, now, code),
+                        )
             conn.commit()
         finally:
             conn.close()
@@ -901,6 +931,14 @@ class PreservationService:
             if code in remote_row_map:
                 meta_dict["remoteExcelRow"] = remote_row_map[code]
 
+            raw_sample_type = str(item.get("sample_type") or "").strip()
+            is_phage = (
+                raw_sample_type.lower() in {"phage", "bacteriophage", "噬菌体"}
+                or is_phage_genus_code(genus_code)
+            )
+            record_sample_type = "Phage" if is_phage else (raw_sample_type or "Bacteria")
+            record_code_category = "P" if is_phage else "B"
+
             merged_meta = merge_strain_metadata(
                 None,
                 meta_dict,
@@ -918,7 +956,7 @@ class PreservationService:
                     sample_code, code_source, code_category, code_genus, code_serial,
                     sequence, country, metadata, added_at
                 )
-                VALUES (?, ?, ?, ?, ?, 'Bacteria', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'B', ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record_id,
@@ -926,6 +964,7 @@ class PreservationService:
                     item.get("accession") or None,
                     species_val,
                     strain_val or None,
+                    record_sample_type,
                     record_seq_type,
                     source_val or None,
                     host_val or None,
@@ -938,6 +977,7 @@ class PreservationService:
                     position,
                     code,
                     source_flag,
+                    record_code_category,
                     genus_code,
                     serial_num,
                     sequence_text or None,

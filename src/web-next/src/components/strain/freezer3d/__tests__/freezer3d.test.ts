@@ -397,9 +397,12 @@ describe('3D 超低温冰箱数字孪生与交互测试套件', () => {
     fallbackWrapper.unmount()
 
     // 2) 模拟存在可用 WebGL 上下文（或 mock isWebGLSupported）：验证左右切换按钮同步调用 strain.setActiveFreezer
+    const buildersWithWebgl = geometryBuilders as unknown as { isWebGLSupported?: () => boolean }
     const isWebGLSpy =
-      typeof (geometryBuilders as { isWebGLSupported?: () => boolean }).isWebGLSupported === 'function'
-        ? vi.spyOn(geometryBuilders as { isWebGLSupported: () => boolean }, 'isWebGLSupported').mockReturnValue(true)
+      typeof buildersWithWebgl.isWebGLSupported === 'function'
+        ? vi
+            .spyOn(buildersWithWebgl as { isWebGLSupported: () => boolean }, 'isWebGLSupported')
+            .mockReturnValue(true)
         : null
 
     const origGetContext = HTMLCanvasElement.prototype.getContext
@@ -1994,6 +1997,149 @@ describe('3D 超低温冰箱数字孪生与交互测试套件', () => {
 
       geometryBuilders.releaseBoxDetails(boxRig)
       expect(boxRig.details).toBeNull()
+    } finally {
+      geometryBuilders.disposeBag(bag)
+      getContextSpy.mockRestore()
+    }
+  })
+
+  it('27. 冰箱占用汇总区分株/盒/孔位，且消除内外绿条并渲染高清不透明盒标签', async () => {
+    const { getFreezerOccupancySummary } = await import('../../../../stores/strain/freezerStats')
+    const geometryBuilders = await import('../geometryBuilders')
+    const { createBoxLabelTexture, createBoxTopOverviewTexture } = await import('../textureFactory')
+
+    const createHeadless2dContextStub = (): CanvasRenderingContext2D => {
+      const target: Record<string, unknown> = {
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        createLinearGradient: () => ({ addColorStop: () => {} }),
+        createRadialGradient: () => ({ addColorStop: () => {} }),
+        measureText: (text: string) => ({ width: text.length * 10 }),
+      }
+      return new Proxy(target, {
+        get(obj, prop: string) {
+          if (prop in obj) {
+            return obj[prop]
+          }
+          return () => {}
+        },
+        set(obj, prop: string, value: unknown) {
+          obj[prop] = value
+          return true
+        },
+      }) as unknown as CanvasRenderingContext2D
+    }
+
+    const origGetContext = HTMLCanvasElement.prototype.getContext
+    const bag = geometryBuilders.createDisposableBag()
+    const assets = geometryBuilders.createSharedFreezerAssets(bag)
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(function (
+        this: HTMLCanvasElement,
+        contextId: string,
+        options?: unknown,
+      ) {
+        if (contextId === '2d') {
+          return createHeadless2dContextStub()
+        }
+        return origGetContext.call(this, contextId, options)
+      } as unknown as typeof HTMLCanvasElement.prototype.getContext)
+
+    try {
+      const { freezers } = createDemoFreezers()
+      const freezer = structuredClone(freezers[0]!)
+      let expectedBoxes = 0
+      let expectedSlots = 0
+      for (const shelf of freezer.shelves) {
+        for (const cab of shelf.cabinets) {
+          for (const drawer of cab.drawers) {
+            for (const box of drawer.boxes) {
+              expectedBoxes += 1
+              expectedSlots += box.rows * box.cols
+              for (const pos of box.positions) {
+                pos.occupied = false
+                pos.sampleId = undefined
+              }
+            }
+          }
+        }
+      }
+      // 第一台架第一个盒放入 1 株（占 3 个孔、同 sampleId='sample_A'）
+      const box1 = freezer.shelves[0]!.cabinets[0]!.drawers[0]!.boxes[0]!
+      box1.positions[0]!.occupied = true
+      box1.positions[0]!.sampleId = 'sample_A'
+      box1.positions[1]!.occupied = true
+      box1.positions[1]!.sampleId = 'sample_A'
+      box1.positions[2]!.occupied = true
+      box1.positions[2]!.sampleId = 'sample_A'
+
+      const summary = getFreezerOccupancySummary(freezer)
+      expect(summary.sampleCount).toBe(1)
+      expect(summary.usedBoxes).toBe(1)
+      expect(summary.totalBoxes).toBe(expectedBoxes)
+      expect(summary.occupiedSlots).toBe(3)
+      expect(summary.totalSlots).toBe(expectedSlots)
+
+      const rig = geometryBuilders.buildFreezerUnit(freezer, new Map(), bag, assets, { lazyInterior: false })
+      expect(rig.sampleCount).toBe(1)
+      expect(rig.usedBoxCount).toBe(1)
+      expect(rig.totalBoxCount).toBe(expectedBoxes)
+      expect(rig.occupiedCount).toBe(3)
+      expect(rig.totalCount).toBe(expectedSlots)
+
+      // 1) 外门/外机壳不再使用 highlightRingMat 顶冠青绿条
+      const highlightMeshesInShell: THREE.Mesh[] = []
+      rig.rootGroup.traverse((obj) => {
+        if (obj instanceof THREE.Mesh && obj !== rig.interiorGroup && obj.material === assets.highlightRingMat) {
+          highlightMeshesInShell.push(obj)
+        }
+      })
+      expect(highlightMeshesInShell).toHaveLength(0)
+
+      // 2) 未抽出静置冻存盒仅以纯净白盒身 + 钴蓝盖展现，不含绿色前置贴片条
+      const activeRack = rig.shelves[0]!.racks[0]!
+      const emptyRack = rig.shelves[0]!.racks[1]!
+      expect(activeRack.ledMesh.material).toBe(assets.ledActiveMat)
+      expect(emptyRack.ledMesh.material).toBe(assets.rackEmptyLedMat)
+
+      const instMeshes = activeRack.staticBoxesGroup.children.filter(
+        (o): o is THREE.InstancedMesh => o instanceof THREE.InstancedMesh,
+      )
+      const staticBodies = instMeshes.find((m) => m.material === assets.staticBoxBodyMat)
+      const staticLids = instMeshes.find((m) => m.material === assets.staticBoxLidMat)
+      expect(staticBodies).toBeDefined()
+      expect(staticBodies!.count).toBe(1)
+      expect(staticLids).toBeDefined()
+      expect(staticLids!.count).toBe(1)
+      expect('staticBoxFrontStripeMat' in assets).toBe(false)
+
+      // 3) 展开盒子后无前置遮挡色条，且侧标/顶标均为高清不透明实体贴纸
+      const boxRig = activeRack.drawers[0]!.boxes[0]!
+      expect(boxRig.physicalGroup.children).toHaveLength(3)
+      geometryBuilders.ensureBoxOverviewLabelBuilt(boxRig, bag)
+      expect(boxRig.labelMesh).not.toBeNull()
+      expect(boxRig.overviewLabelMesh).not.toBeNull()
+      expect((boxRig.labelMesh!.material as THREE.MeshBasicMaterial).transparent).toBe(false)
+      expect((boxRig.overviewLabelMesh!.material as THREE.MeshBasicMaterial).transparent).toBe(false)
+      expect((boxRig.overviewLabelMesh!.material as THREE.MeshBasicMaterial).depthWrite).toBe(true)
+
+      const labelTex = createBoxLabelTexture('KLBK-AA', 10, 10, 36)
+      const topTex = createBoxTopOverviewTexture('YLBE-AA', 10, 10, 36)
+      expect(labelTex).not.toBeNull()
+      expect(topTex).not.toBeNull()
+      const labelImg = labelTex!.image as { width: number; height: number }
+      const topImg = topTex!.image as { width: number; height: number }
+      expect(labelImg.width).toBe(1024)
+      expect(labelImg.height).toBe(384)
+      expect(topImg.width).toBe(1024)
+      expect(topImg.height).toBe(640)
+      labelTex!.dispose()
+      topTex!.dispose()
     } finally {
       geometryBuilders.disposeBag(bag)
       getContextSpy.mockRestore()

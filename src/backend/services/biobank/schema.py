@@ -176,7 +176,7 @@ def ensure_biobank_schema(cursor: sqlite3.Cursor) -> None:
         """
     )
 
-    from .strain_sheet_normalizer import BUILTIN_GENUS_RULES
+    from .strain_sheet_normalizer import BUILTIN_GENUS_RULES, BUILTIN_PHAGE_GENUS_RULES
 
     cursor.executemany(
         """
@@ -185,7 +185,10 @@ def ensure_biobank_schema(cursor: sqlite3.Cursor) -> None:
         )
         VALUES (?, ?, ?, ?, 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
         """,
-        [(code, cn, latin, sheet) for code, cn, latin, sheet in BUILTIN_GENUS_RULES],
+        [
+            (code, cn, latin, sheet)
+            for code, cn, latin, sheet in (*BUILTIN_GENUS_RULES, *BUILTIN_PHAGE_GENUS_RULES)
+        ],
     )
 
     cursor.execute(

@@ -37,7 +37,7 @@ def _utc_now_iso() -> str:
 
 def normalize_slot_label(label: str) -> str:
     """归一化单孔位标签：纯数字且小于 100 补两位前导零，非纯数字去空白转大写。"""
-    raw = str(label or "").strip()
+    raw = (label or "").strip()
     if not raw:
         return ""
     compact = re.sub(r"\s+", "", raw)
@@ -63,7 +63,7 @@ def parse_tube_slot_labels(
             if normalized:
                 return normalized
 
-    pos_text = str(position or "").strip()
+    pos_text = (position or "").strip()
     if not pos_text:
         return []
 
@@ -107,7 +107,7 @@ def extract_logical_box_code(
         if meta_box and "-" in meta_box:
             return meta_box
 
-    pos_text = str(position or "").strip().upper()
+    pos_text = (position or "").strip().upper()
     if pos_text:
         matched = _LOGICAL_BOX_SPLIT_RE.match(pos_text)
         if matched:
@@ -115,7 +115,7 @@ def extract_logical_box_code(
             if prefix:
                 return prefix
 
-    raw_box = str(box_id or "").strip().upper()
+    raw_box = (box_id or "").strip().upper()
     if raw_box and "-" in raw_box:
         return raw_box
 
@@ -719,7 +719,7 @@ def resolve_physical_bindings_for_plan(
     all_boxes = list(_iter_all_box_entries(freezers))
     all_box_names = {entry["box_key"]: str(entry["box"].get("name") or "").strip() for entry in all_boxes}
     manual_map = {
-        str(k).strip().upper(): v
+        k.strip().upper(): v
         for k, v in (manual_bindings or {}).items()
         if isinstance(v, dict)
     }
@@ -877,7 +877,7 @@ def apply_physical_bindings_in_tx(
 
         stop = stops_by_box.get(box_key)
         if stop is None:
-            stop = {
+            new_stop: Dict[str, Any] = {
                 "freezer_id": freezer_id,
                 "freezer_name": str(box_entry["freezer"].get("name") or ""),
                 "shelf_id": box_entry["shelf_id"],
@@ -891,12 +891,15 @@ def apply_physical_bindings_in_tx(
                 "slots": [],
                 "items": [],
             }
-            stops_by_box[box_key] = stop
+            stops_by_box[box_key] = new_stop
+            stop = new_stop
 
+        stop_slots: List[str] = stop["slots"]
+        stop_items: List[Dict[str, Any]] = stop["items"]
         for slot in tube_slots:
-            if slot not in stop["slots"]:
-                stop["slots"].append(slot)
-        stop["items"].append(
+            if slot not in stop_slots:
+                stop_slots.append(slot)
+        stop_items.append(
             {
                 "record_id": record_id,
                 "sample_code": str(entry.get("sample_code") or ""),
@@ -921,10 +924,10 @@ def apply_physical_bindings_in_tx(
 
 
 def _resolve_target_genus_for_claim(cabinet_name: str, genus_code: Optional[str]) -> str:
-    explicit = str(genus_code or "").strip().upper()
+    explicit = (genus_code or "").strip().upper()
     if explicit:
         return explicit
-    matched = _CABINET_GENUS_RE.match(str(cabinet_name or "").strip())
+    matched = _CABINET_GENUS_RE.match((cabinet_name or "").strip())
     if matched:
         return matched.group(1).upper()
     raise ValueError("无法从冻存架名称推断属码，请显式指定 genus_code")
@@ -949,7 +952,7 @@ def preview_claim_legacy_records(
     shelf_id: str,
     cabinet_id: str,
     genus_code: Optional[str] = None,
-    rename_cabinet: bool = True,
+    rename_cabinet: bool = False,
 ) -> Dict[str, Any]:
     """只读预览属码架存量无物理坐标记录的认领方案。"""
     freezers = load_freezers_rows(conn)
@@ -1008,7 +1011,7 @@ def preview_claim_legacy_records(
 
     box_mappings: List[Dict[str, Any]] = []
     warnings: List[str] = []
-    will_rename_cabinet = bool(
+    will_rename_cabinet = (
         rename_cabinet and str(cabinet.get("name") or "").strip().upper() != target_genus
     )
     target_cabinet_name = target_genus if will_rename_cabinet else str(cabinet.get("name") or "")
@@ -1088,7 +1091,7 @@ def preview_claim_legacy_records(
         "cabinet_id": str(cabinet.get("id") or ""),
         "cabinet_name": str(cabinet.get("name") or ""),
         "genus_code": target_genus,
-        "rename_cabinet": bool(rename_cabinet),
+        "rename_cabinet": rename_cabinet,
         "will_rename_cabinet": will_rename_cabinet,
         "target_cabinet_name": target_cabinet_name,
         "matched_record_count": len(rows),
@@ -1105,7 +1108,7 @@ def commit_claim_legacy_records(
     shelf_id: str,
     cabinet_id: str,
     genus_code: Optional[str] = None,
-    rename_cabinet: bool = True,
+    rename_cabinet: bool = False,
 ) -> Dict[str, Any]:
     """在单事务内将无坐标存量菌株认领写入目标属码架并更新冰箱 structure JSON。"""
     preview = preview_claim_legacy_records(

@@ -5,7 +5,7 @@
  */
 import * as THREE from 'three'
 import type { Freezer } from '../../../stores/strain/types'
-import { createFreezerLcdTexture } from './textureFactory'
+import { createFreezerLcdTexture, type FreezerLcdCapacityStats } from './textureFactory'
 import type {
   DisposableBag,
   FreezerMeshUserData,
@@ -363,8 +363,8 @@ export function buildOuterCabinetBody(
   wheelMesh.castShadow = true
   rootGroup.add(wheelMesh)
 
-  // 4. 顶冠装饰状态条 + 底座微细状态灯条 + 前倾面板指示灯 + 腔内双侧 LED 灯带
-  const topStripe = new THREE.Mesh(assets.unitBoxGeo, assets.highlightRingMat)
+  // 4. 顶冠装饰金属条 + 底座微细状态灯条 + 前倾面板指示灯 + 腔内双侧 LED 灯带
+  const topStripe = new THREE.Mesh(assets.unitBoxGeo, assets.chromeMat)
   topStripe.position.set(0, crownBottomY + 0.009, frontZ + 0.003)
   topStripe.scale.set(bodyWidth - 0.06, 0.008, 0.006)
   setUserData(topStripe, ud)
@@ -396,6 +396,7 @@ export function buildOuterDoor(
   totalCount: number,
   bag: DisposableBag,
   assets: SharedFreezerAssets,
+  capacityStats?: FreezerLcdCapacityStats,
 ): {
   doorPivot: THREE.Group
   handleLeverPivot: THREE.Group
@@ -540,6 +541,7 @@ export function buildOuterDoor(
     freezer.location || 'Bio-Bank',
     occupiedCount,
     totalCount,
+    capacityStats,
   )
   let lcdMat: THREE.MeshBasicMaterial
   if (lcdTex) {

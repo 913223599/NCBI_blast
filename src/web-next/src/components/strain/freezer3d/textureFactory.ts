@@ -189,6 +189,12 @@ function drawProgressBar(
   ctx.fill()
 }
 
+export interface FreezerLcdCapacityStats {
+  sampleCount?: number
+  usedBoxes?: number
+  totalBoxes?: number
+}
+
 /** 绘制外门顶部嵌入式超低温 OLED 控制面板纹理（1024x512，2:1） */
 export function createFreezerLcdTexture(
   name: string,
@@ -196,6 +202,7 @@ export function createFreezerLcdTexture(
   location: string,
   occupiedCount: number,
   totalCount: number,
+  stats?: FreezerLcdCapacityStats,
 ): THREE.CanvasTexture | null {
   const width = 1024
   const height = 512
@@ -320,26 +327,52 @@ export function createFreezerLcdTexture(
 
     ctx.fillStyle = '#cbd5e1'
     ctx.font = `bold 22px ${FONT_MONO}`
-    ctx.fillText('SPECIMEN CAPACITY', 70, 272)
+    ctx.fillText('INVENTORY OVERVIEW', 70, 266)
 
-    ctx.fillStyle = '#ffffff'
-    ctx.font = `bold 56px ${FONT_MONO}`
-    ctx.fillText(`${safeOcc} / ${safeTotal}`, 70, 336)
+    const hasDetailedStats =
+      stats !== undefined &&
+      (stats.sampleCount !== undefined || stats.usedBoxes !== undefined || stats.totalBoxes !== undefined)
+    const pctExact =
+      safeTotal > 0
+        ? safeOcc === 0
+          ? '0%'
+          : (safeOcc / safeTotal) * 100 < 10
+            ? `${((safeOcc / safeTotal) * 100).toFixed(1)}%`
+            : `${pct}%`
+        : '0%'
+
+    if (hasDetailedStats) {
+      const sCount = Math.max(0, Math.round(stats?.sampleCount ?? 0))
+      const uBoxes = Math.max(0, Math.round(stats?.usedBoxes ?? 0))
+      const tBoxes = Math.max(0, Math.round(stats?.totalBoxes ?? 0))
+      const headline = `${sCount} 株 · ${uBoxes}/${tBoxes} 盒`
+      ctx.fillStyle = '#ffffff'
+      const fittedHeadline = fitTextWithFont(ctx, headline, 680, 48, 28, FONT_UI, 'bold')
+      ctx.fillText(fittedHeadline, 70, 322)
+
+      ctx.fillStyle = '#94a3b8'
+      ctx.font = `600 24px ${FONT_MONO}`
+      ctx.fillText(`孔位 ${safeOcc} / ${safeTotal} 孔`, 70, 368)
+    } else {
+      ctx.fillStyle = '#ffffff'
+      ctx.font = `bold 56px ${FONT_MONO}`
+      ctx.fillText(`${safeOcc} / ${safeTotal}`, 70, 336)
+    }
 
     ctx.textAlign = 'right'
     ctx.fillStyle = isHighLoad ? '#fbbf24' : '#38bdf8'
-    ctx.font = `bold 52px ${FONT_MONO}`
-    ctx.fillText(`${pct}%`, 952, 336)
+    ctx.font = `bold 50px ${FONT_MONO}`
+    ctx.fillText(pctExact, 952, 330)
 
     // 饱满大号占有率进度条
     ctx.textAlign = 'left'
     drawProgressBar(
       ctx,
       70,
-      388,
+      398,
       882,
-      26,
-      13,
+      24,
+      12,
       pct,
       '#1e293b',
       '#0ea5e9',
@@ -377,13 +410,13 @@ export function createRackLabelTexture(
     ctx.fillStyle = bgGrad
     ctx.fillRect(0, 0, width, height)
 
-    // 左侧状态色条
-    const statusColor = isHighLoad ? '#f59e0b' : safeOcc > 0 ? '#22d3ee' : '#64748b'
+    // 左侧状态色条（有样本用醒目翠绿，高负载琥珀，空置灰蓝）
+    const statusColor = isHighLoad ? '#f59e0b' : safeOcc > 0 ? '#10b981' : '#475569'
     ctx.fillStyle = statusColor
     ctx.fillRect(0, 0, 14, height)
 
     // 细高亮边框
-    ctx.strokeStyle = isHighLoad ? '#fbbf24' : '#38bdf8'
+    ctx.strokeStyle = isHighLoad ? '#fbbf24' : safeOcc > 0 ? '#10b981' : '#475569'
     ctx.lineWidth = 3
     ctx.strokeRect(2, 2, width - 4, height - 4)
 
@@ -416,15 +449,15 @@ export function createRackLabelTexture(
   return finalizeTexture(canvas)
 }
 
-/** 绘制冻存盒侧面科研高对比标签纹理（512x192，2.67:1） */
+/** 绘制冻存盒侧面科研高对比标签纹理（1024x384，2.67:1 超采样清晰渲染） */
 export function createBoxLabelTexture(
   name: string,
   rows: number,
   cols: number,
   occupiedCount: number,
 ): THREE.CanvasTexture | null {
-  const width = 512
-  const height = 192
+  const width = 1024
+  const height = 384
   const surface = createCanvas2D(width, height)
   if (!surface) return null
   const { canvas, ctx } = surface
@@ -435,53 +468,43 @@ export function createBoxLabelTexture(
     const total = safeRows * safeCols
     const { safeOcc, isHighLoad } = computeOccupancy(occupiedCount, total)
 
-    // 浅瓷白主体底色
-    ctx.fillStyle = '#f8fafc'
+    // 纯白纸底（高对比底面保证斜视远观文字锐利可读）
+    ctx.fillStyle = '#ffffff'
     ctx.fillRect(0, 0, width, height)
 
-    // 顶部深石板蓝高对比标题栏
+    // 最左侧窄状态色带（宽度仅 28px，绝不遮挡文字）
+    ctx.fillStyle = isHighLoad ? '#f59e0b' : '#0284c7'
+    ctx.fillRect(0, 0, 28, height)
+
+    // 加粗深石板蓝外边框
+    ctx.strokeStyle = '#1e293b'
+    ctx.lineWidth = 8
+    ctx.strokeRect(4, 4, width - 8, height - 8)
+
+    // 左侧大号粗体深黑盒号（自适应缩放防止长名截断）
     ctx.fillStyle = '#0f172a'
-    ctx.fillRect(0, 0, width, 96)
-
-    // 左侧冷链状态色带
-    ctx.fillStyle = isHighLoad ? '#f59e0b' : '#0ea5e9'
-    ctx.fillRect(0, 0, 18, height)
-
-    // 标题栏底部分隔亮线
-    ctx.fillStyle = '#38bdf8'
-    ctx.fillRect(18, 92, width - 18, 4)
-
-    // 清晰外边框
-    ctx.strokeStyle = '#334155'
-    ctx.lineWidth = 4
-    ctx.strokeRect(2, 2, width - 4, height - 4)
-
-    // 标题栏超大号纯白加粗名称
-    ctx.fillStyle = '#ffffff'
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
-    const fittedName = fitTextWithFont(ctx, name, 456, 40, 26, FONT_UI)
-    ctx.fillText(fittedName, 34, 48)
+    const fittedName = fitTextWithFont(ctx, name, 570, 128, 60, FONT_UI, 'bold')
+    ctx.fillText(fittedName, 54, height / 2)
 
-    // 下半区：深色规格徽章 + 大号清晰读数
-    ctx.fillStyle = '#0f172a'
-    drawRoundedRect(ctx, 34, 114, 118, 56, 10)
+    // 右侧高对比孔位占用胶囊（深海蓝 / 琥珀底色 + 大号纯白数字）
+    const pillX = 656
+    const pillY = 58
+    const pillW = 328
+    const pillH = 268
+    ctx.fillStyle = isHighLoad ? '#b45309' : '#0f2942'
+    drawRoundedRect(ctx, pillX, pillY, pillW, pillH, 28)
     ctx.fill()
+    ctx.strokeStyle = isHighLoad ? '#fbbf24' : '#0284c7'
+    ctx.lineWidth = 5
+    ctx.stroke()
 
     ctx.fillStyle = '#ffffff'
     ctx.textAlign = 'center'
-    const fittedSpec = fitTextWithFont(ctx, `${safeRows}x${safeCols}`, 104, 26, 18, FONT_MONO)
-    ctx.fillText(fittedSpec, 93, 143)
-
-    ctx.textAlign = 'left'
-    ctx.fillStyle = '#0f172a'
-    const fittedCount = fitTextWithFont(ctx, `${safeOcc}/${total}`, 216, 32, 22, FONT_MONO)
-    ctx.fillText(fittedCount, 172, 143)
-
-    ctx.textAlign = 'right'
-    ctx.fillStyle = '#475569'
-    ctx.font = `bold 24px ${FONT_MONO}`
-    ctx.fillText('TUBES', 488, 143)
+    ctx.textBaseline = 'middle'
+    const fittedCount = fitTextWithFont(ctx, `${safeOcc}/${total}`, pillW - 36, 96, 48, FONT_MONO, 'bold')
+    ctx.fillText(fittedCount, pillX + pillW / 2, pillY + pillH / 2)
   }
 
   return finalizeTexture(canvas)
@@ -731,15 +754,15 @@ export function createDrawerLabelTexture(
   return finalizeTexture(canvas)
 }
 
-/** 绘制单层抽屉展开时盒盖俯视高对比标签纹理（512x320，1.6:1） */
+/** 绘制单层抽屉展开时盒盖俯视高对比不透明贴纸纹理（1024x640，1.6:1 超采样） */
 export function createBoxTopOverviewTexture(
   name: string,
   rows: number,
   cols: number,
   occupiedCount: number,
 ): THREE.CanvasTexture | null {
-  const width = 512
-  const height = 320
+  const width = 1024
+  const height = 640
   const surface = createCanvas2D(width, height)
   if (!surface) return null
   const { canvas, ctx } = surface
@@ -750,70 +773,53 @@ export function createBoxTopOverviewTexture(
     const total = safeRows * safeCols
     const { safeOcc, pct, isHighLoad } = computeOccupancy(occupiedCount, total)
 
-    // 外框底色：浅瓷白
-    ctx.fillStyle = '#f8fafc'
-    drawRoundedRect(ctx, 6, 6, width - 12, height - 12, 20)
-    ctx.fill()
+    // 纯白亮底实体贴纸背景
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, width, height)
 
-    // 顶部深石板蓝粗顶带
-    ctx.save()
-    drawRoundedRect(ctx, 6, 6, width - 12, height - 12, 20)
-    ctx.clip()
-    ctx.fillStyle = '#0f172a'
-    ctx.fillRect(6, 6, width - 12, 116)
+    // 顶部厚实深海蓝标题栏（约占 42% 高度）
+    const headerH = 268
+    ctx.fillStyle = '#0f2942'
+    ctx.fillRect(0, 0, width, headerH)
     ctx.fillStyle = isHighLoad ? '#f59e0b' : '#38bdf8'
-    ctx.fillRect(6, 116, width - 12, 6)
-    ctx.restore()
+    ctx.fillRect(0, headerH, width, 12)
 
-    // 高对比边框
-    ctx.strokeStyle = '#0284c7'
-    ctx.lineWidth = 6
-    drawRoundedRect(ctx, 6, 6, width - 12, height - 12, 20)
-    ctx.stroke()
+    // 加粗深海蓝外边框
+    ctx.strokeStyle = '#0f2942'
+    ctx.lineWidth = 12
+    ctx.strokeRect(6, 6, width - 12, height - 12)
 
-    // 顶带超大号纯白加粗居中盒号
+    // 顶栏正中超大号纯白粗体盒号
     ctx.fillStyle = '#ffffff'
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
-    const fittedName = fitTextWithFont(ctx, name, 452, 48, 28, FONT_UI)
-    ctx.fillText(fittedName, width / 2, 64)
+    const fittedName = fitTextWithFont(ctx, name, 916, 124, 60, FONT_UI, 'bold')
+    ctx.fillText(fittedName, width / 2, headerH / 2)
 
-    // 主体区左侧深色规格标签
-    ctx.fillStyle = '#e2e8f0'
-    drawRoundedRect(ctx, 32, 148, 136, 68, 12)
-    ctx.fill()
-    ctx.strokeStyle = '#334155'
-    ctx.lineWidth = 3
-    ctx.stroke()
-
-    ctx.fillStyle = '#0f172a'
-    const fittedSpec = fitTextWithFont(ctx, `${safeRows} x ${safeCols}`, 118, 28, 18, FONT_MONO)
-    ctx.fillText(fittedSpec, 100, 183)
-
-    // 主体区右侧大号占用统计
+    // 下半纯白区：左侧超大号高对比孔位统计 + 右侧大号占用率
     ctx.textAlign = 'left'
     ctx.fillStyle = '#0f172a'
-    const fittedOcc = fitTextWithFont(ctx, `${safeOcc} / ${total}`, 186, 42, 24, FONT_MONO)
-    ctx.fillText(fittedOcc, 188, 183)
+    const fittedOcc = fitTextWithFont(ctx, `${safeOcc} / ${total} 孔`, 620, 100, 52, FONT_UI, 'bold')
+    ctx.fillText(fittedOcc, 64, 396)
 
     ctx.textAlign = 'right'
     ctx.fillStyle = isHighLoad ? '#d97706' : '#0369a1'
-    ctx.font = `bold 36px ${FONT_MONO}`
-    ctx.fillText(`${pct}%`, 476, 183)
+    ctx.font = `bold 84px ${FONT_MONO}`
+    ctx.fillText(`${pct}%`, width - 64, 396)
 
-    // 饱满底部微进度条
+    // 底部粗壮清晰占用进度条
     ctx.textAlign = 'left'
     drawProgressBar(
       ctx,
-      32,
-      244,
-      448,
-      32,
-      16,
+      64,
+      504,
+      width - 128,
+      56,
+      28,
       pct,
       '#cbd5e1',
-      '#059669',
-      isHighLoad ? '#f59e0b' : '#10b981',
+      '#0284c7',
+      isHighLoad ? '#f59e0b' : '#0ea5e9',
     )
   }
 

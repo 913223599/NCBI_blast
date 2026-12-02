@@ -692,7 +692,7 @@
         <template v-else>
           <div class="freezer3d-tooltip-title">{{ hoverInfo.freezerName }}</div>
           <div v-if="hoverInfo.totalCount" class="freezer3d-tooltip-badge">
-            已用 {{ hoverInfo.occupiedCount ?? 0 }} / {{ hoverInfo.totalCount }} 孔位
+            {{ hoverInfo.sampleCount ?? 0 }} 株 · {{ hoverInfo.usedBoxCount ?? 0 }}/{{ hoverInfo.totalBoxCount ?? 0 }} 盒 · {{ hoverInfo.occupiedCount ?? 0 }}/{{ hoverInfo.totalCount }} 孔位
           </div>
         </template>
       </div>

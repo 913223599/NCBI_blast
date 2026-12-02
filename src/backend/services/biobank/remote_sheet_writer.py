@@ -21,8 +21,10 @@ from pydantic import BaseModel, Field
 from .connectors.base import SheetMeta, TabularDataset
 from .connectors.tencent_docs_browser import TencentDocsBrowserConnector
 from .preservation_allocator import (
+    STANDARD_PHAGE_PRESERVATION_HEADERS,
     STANDARD_PRESERVATION_HEADERS,
     build_standard_row_values,
+    is_phage_genus_code,
     validate_preservation_field_updates,
     validate_preservation_items_format,
 )
@@ -89,6 +91,40 @@ _UPDATE_FIELD_TO_HEADER: Dict[str, str] = {
     _OPTIONAL_20TH_HEADER: _OPTIONAL_20TH_HEADER,
     "commercial_product_lysis_test": _OPTIONAL_20TH_HEADER,
     "commercialProductLysisTest": _OPTIONAL_20TH_HEADER,
+    "毒株来源": "毒株来源",
+    "噬菌体原始编号": "噬菌体原始编号",
+    "phage_original_code": "噬菌体原始编号",
+    "phageOriginalCode": "噬菌体原始编号",
+    "初始宿主菌编号": "初始宿主菌编号",
+    "initial_host_code": "初始宿主菌编号",
+    "initialHostCode": "初始宿主菌编号",
+    "最适宿主菌编号": "最适宿主菌编号",
+    "optimal_host_code": "最适宿主菌编号",
+    "optimalHostCode": "最适宿主菌编号",
+    "最适扩增温度": "最适扩增温度",
+    "最高扩增效价": "最高扩增效价",
+    "max_titer": "最高扩增效价",
+    "maxTiter": "最高扩增效价",
+    "titer": "最高扩增效价",
+    "最适培养基条件": "最适培养基条件",
+    "optimal_medium": "最适培养基条件",
+    "optimalMedium": "最适培养基条件",
+    "生活习性": "生活习性",
+    "lifestyle": "生活习性",
+    "是否有解聚环": "是否有解聚环",
+    "has_depolymerase_halo": "是否有解聚环",
+    "hasDepolymeraseHalo": "是否有解聚环",
+    "是否为基础方": "是否为基础方",
+    "is_base_formula": "是否为基础方",
+    "isBaseFormula": "是否为基础方",
+}
+
+_UPDATE_FIELD_FALLBACK_CANDIDATES: Dict[str, Tuple[str, ...]] = {
+    "source": ("菌株来源", "毒株来源"),
+    "country": ("菌株来源", "毒株来源"),
+    "host": ("宿主样本", "最适宿主菌编号", "初始宿主菌编号"),
+    "growth_temp": ("最适培养温度", "最适扩增温度"),
+    "growthTemp": ("最适培养温度", "最适扩增温度"),
 }
 
 
@@ -370,7 +406,13 @@ def _resolve_sheet_write_targets(
     return excel_plan, errors
 
 
-def _build_template_sheet_headers(include_20th_col: bool = True) -> List[str]:
+def _build_template_sheet_headers(
+    include_20th_col: bool = True,
+    *,
+    is_phage: bool = False,
+) -> List[str]:
+    if is_phage:
+        return list(STANDARD_PHAGE_PRESERVATION_HEADERS)
     headers = list(STANDARD_PRESERVATION_HEADERS)
     if include_20th_col:
         headers.append(_OPTIONAL_20TH_HEADER)
@@ -392,19 +434,25 @@ def _resolve_update_column_indexes(
     headers: List[str],
     updates: Dict[str, str],
 ) -> Tuple[List[Tuple[int, str, str]], List[str]]:
-    """把入参键映射为远端真实列下标与中文标准列名，禁止修改主键编号列。"""
+    """把入参键映射为远端真实列下标与实际列名，禁止修改主键编号列。"""
     resolved: List[Tuple[int, str, str]] = []
     unknown: List[str] = []
     for raw_k, raw_v in updates.items():
         clean_k = str(raw_k or "").strip()
         if not clean_k or clean_k in {"编号", "菌株编号", "sample_code", "sampleCode"}:
             continue
-        mapped_header = _UPDATE_FIELD_TO_HEADER.get(clean_k, clean_k)
-        col_idx = _find_header_index(headers, (mapped_header, clean_k))
+        fallback_tuple = _UPDATE_FIELD_FALLBACK_CANDIDATES.get(clean_k)
+        if fallback_tuple:
+            candidates = (*fallback_tuple, clean_k)
+        else:
+            mapped_header = _UPDATE_FIELD_TO_HEADER.get(clean_k, clean_k)
+            candidates = (mapped_header, clean_k)
+        col_idx = _find_header_index(headers, candidates)
         if col_idx is None:
             unknown.append(clean_k)
             continue
-        resolved.append((col_idx, mapped_header, "" if raw_v is None else str(raw_v).strip()))
+        actual_header = str(headers[col_idx]).strip() or candidates[0]
+        resolved.append((col_idx, actual_header, "" if raw_v is None else str(raw_v).strip()))
     return resolved, unknown
 
 
@@ -1005,9 +1053,16 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
         use_summary_scope = register_in_summary and allow_summary_write
         scoped_sheets = {target_sheet, "编码汇总"} if use_summary_scope else {target_sheet}
 
-        headers = _build_template_sheet_headers(include_20th_col=include_20th_col)
+        is_phage_sheet = is_phage_genus_code(code)
+        headers = _build_template_sheet_headers(
+            include_20th_col=include_20th_col,
+            is_phage=is_phage_sheet,
+        )
         example_species = f"{(genus_latin or genus_cn).strip() or code} example"
-        example_row = [f"示例：{code}0000", "-", example_species, f"{code}-AA-00~00", "2026-01-01"]
+        if is_phage_sheet:
+            example_row = [f"示例：{code}0000", "-", f"{code}-AA-00~00", "2026-01-01", example_species]
+        else:
+            example_row = [f"示例：{code}0000", "-", example_species, f"{code}-AA-00~00", "2026-01-01"]
         summary_registered = "skipped"
 
         try:

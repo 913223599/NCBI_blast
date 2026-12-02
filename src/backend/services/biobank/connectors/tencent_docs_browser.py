@@ -13,6 +13,7 @@ import io
 import json
 import logging
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -21,7 +22,7 @@ import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from src.core.http_guard import validate_http_url
 from src.utils.headless_browser_manager import (
@@ -74,10 +75,75 @@ _SESSION_COOKIE_NAMES = frozenset(
     }
 )
 _HEADLESS_ONLY_ARGS = frozenset({"--headless", "--headless=new", "--disable-gpu", "--disable-dev-shm-usage"})
+DEFAULT_LOGIN_SESSION_TTL_SEC = 1800
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _format_utc_iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+
+def _resolve_login_ttl_sec(config: Dict[str, Any]) -> int:
+    raw = config.get("login_ttl_sec")
+    if raw is None or str(raw).strip() == "":
+        return DEFAULT_LOGIN_SESSION_TTL_SEC
+    try:
+        parsed = int(str(raw).strip())
+    except ValueError:
+        return DEFAULT_LOGIN_SESSION_TTL_SEC
+    if parsed <= 0:
+        return DEFAULT_LOGIN_SESSION_TTL_SEC
+    return min(parsed, DEFAULT_LOGIN_SESSION_TTL_SEC)
+
+
+def _parse_login_timestamp(state: Dict[str, Any]) -> Optional[float]:
+    raw_ts = state.get("login_ts")
+    if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+        return float(raw_ts)
+    raw_iso = str(state.get("last_login_at") or "").strip()
+    if raw_iso:
+        try:
+            dt = datetime.fromisoformat(raw_iso.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _clear_profile_auth_state(profile_dir: Path) -> None:
+    """清理过期会话的本地导出缓存与 Chromium 持久化 Cookie/Storage 认证信息。"""
+    file_targets = [
+        profile_dir / "export_cache.xlsx",
+        profile_dir / "export_cache_meta.json",
+        profile_dir / "Default" / "Cookies",
+        profile_dir / "Default" / "Cookies-journal",
+        profile_dir / "Default" / "Network" / "Cookies",
+        profile_dir / "Default" / "Network" / "Cookies-journal",
+    ]
+    for target in file_targets:
+        if target.is_file():
+            try:
+                target.unlink()
+            except OSError as exc:
+                logger.warning("清理过期认证文件失败 (%s): %s", target, exc)
+
+    dir_targets = [
+        profile_dir / "Default" / "Session Storage",
+        profile_dir / "Default" / "Local Storage",
+        profile_dir / "Default" / "IndexedDB",
+        profile_dir / "Default" / "WebStorage",
+    ]
+    for dtarget in dir_targets:
+        if dtarget.is_dir():
+            try:
+                shutil.rmtree(dtarget)
+            except OSError as exc:
+                logger.warning("清理过期会话缓存目录失败 (%s): %s", dtarget, exc)
 
 
 def _sanitize_profile_name(raw_name: Any) -> str:
@@ -88,7 +154,7 @@ def _sanitize_profile_name(raw_name: Any) -> str:
 
 
 def _is_login_gate_url(url: str) -> bool:
-    lower = str(url or "").lower()
+    lower = (url or "").lower()
     return any(marker in lower for marker in _LOGIN_URL_MARKERS)
 
 
@@ -146,7 +212,7 @@ def tencent_docs_profile_lock(
     *,
     blocking: bool = True,
     timeout: float = 120.0,
-) -> Iterator[None]:
+) -> Generator[None, None, None]:
     """统一包裹 Playwright 持久化目录启动入口，避免并发独占锁崩溃。"""
     lock = get_tencent_docs_profile_lock(profile_dir)
     acquired = lock.acquire(blocking=True, timeout=timeout) if blocking else lock.acquire(blocking=False)
@@ -339,7 +405,7 @@ def _parse_xml_sheet_rows_indexed(
     fallback_row_num = 0
     for row_el in sroot.findall(f".//{{{ns_main}}}sheetData/{{{ns_main}}}row"):
         fallback_row_num += 1
-        r_attr = str(row_el.attrib.get("r") or "").strip()
+        r_attr = (row_el.attrib.get("r") or "").strip()
         try:
             excel_row_num = int(r_attr) if r_attr else fallback_row_num
         except ValueError:
@@ -388,7 +454,7 @@ def _parse_xlsx_bytes_xml_indexed(
         wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
         results: List[Tuple[SheetMeta, TabularDataset, List[int]]] = []
         for idx, sh in enumerate(wb_root.findall(f".//{{{ns_main}}}sheet")):
-            sheet_name = str(sh.attrib.get("name") or f"Sheet{idx + 1}")
+            sheet_name = sh.attrib.get("name") or f"Sheet{idx + 1}"
             rid = sh.attrib.get(f"{{{ns_rel_doc}}}id", "")
             target = rels.get(rid, "").lstrip("/")
             if target and not target.startswith("xl/"):
@@ -545,11 +611,17 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         profile_name = _sanitize_profile_name(config.get("profile_name"))
         profile_dir = self.get_profile_dir(profile_name)
         state_path = self._state_file(profile_name)
+        ttl_sec = _resolve_login_ttl_sec(config)
         state: Dict[str, Any] = {
             "logged_in": False,
+            "expired": False,
             "profile_name": profile_name,
             "profile_dir": str(profile_dir),
             "last_login_at": None,
+            "login_ts": None,
+            "expires_at": None,
+            "remaining_sec": 0,
+            "ttl_sec": ttl_sec,
             "last_url": "",
             "message": "尚未完成扫码登录，请点击【打开浏览器扫码登录】。",
         }
@@ -560,6 +632,41 @@ class TencentDocsBrowserConnector(BaseDocConnector):
                     state.update(loaded)
             except (OSError, json.JSONDecodeError) as exc:
                 logger.warning("读取腾讯文档会话状态失败 (%s): %s", state_path, exc)
+
+        if state.get("logged_in"):
+            login_ts = _parse_login_timestamp(state)
+            now_ts = time.time()
+            elapsed = (now_ts - login_ts) if login_ts is not None else float(ttl_sec + 1)
+            if login_ts is None or elapsed >= ttl_sec:
+                expired_payload: Dict[str, Any] = {
+                    "logged_in": False,
+                    "expired": True,
+                    "profile_name": profile_name,
+                    "profile_dir": str(profile_dir),
+                    "last_login_at": None,
+                    "login_ts": None,
+                    "expires_at": None,
+                    "remaining_sec": 0,
+                    "ttl_sec": ttl_sec,
+                    "last_url": str(state.get("last_url") or ""),
+                    "message": "直连账号登录信息已超过 30 分钟自动失效，请重新点击【打开浏览器扫码登录】。",
+                }
+                with tencent_docs_profile_lock(profile_dir, blocking=True, timeout=15.0):
+                    _clear_profile_auth_state(profile_dir)
+                    self._save_login_status(profile_name, expired_payload)
+                return expired_payload
+
+            remaining = max(0, int(ttl_sec - elapsed))
+            state["expired"] = False
+            state["ttl_sec"] = ttl_sec
+            state["remaining_sec"] = remaining
+            state["expires_at"] = _format_utc_iso(login_ts + ttl_sec)
+            return state
+
+        state["expired"] = bool(state.get("expired"))
+        state["ttl_sec"] = ttl_sec
+        state["remaining_sec"] = 0
+        state["expires_at"] = None
         return state
 
     def _save_login_status(self, profile_name: str, payload: Dict[str, Any]) -> None:
@@ -618,6 +725,8 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         target_url = _resolve_target_doc_url(config)
         profile_name = _sanitize_profile_name(config.get("profile_name"))
         profile_dir = self.get_profile_dir(profile_name)
+        ttl_sec = _resolve_login_ttl_sec(config)
+        current_status = self.get_login_status(config)
 
         try:
             from playwright.sync_api import sync_playwright  # type: ignore[import-untyped]
@@ -626,7 +735,7 @@ class TencentDocsBrowserConnector(BaseDocConnector):
 
         report = self._ensure_browser_ready()
         raw_opts = get_launch_options(headless_override=False)
-        deadline = time.monotonic() + max(15, int(wait_timeout_sec or 180))
+        deadline = time.monotonic() + max(15, wait_timeout_sec or 180)
 
         logged_in = False
         closed_by_user = False
@@ -634,6 +743,8 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         context: Any = None
 
         with tencent_docs_profile_lock(profile_dir, blocking=True, timeout=120.0):
+            if not current_status.get("logged_in"):
+                _clear_profile_auth_state(profile_dir)
             with sync_playwright() as p:
                 context = _open_persistent_context(p, profile_dir, report, raw_opts, headless=False)
                 try:
@@ -650,8 +761,9 @@ class TencentDocsBrowserConnector(BaseDocConnector):
                 finally:
                     _safe_close_context(context)
 
+        now_ts = time.time()
         if logged_in:
-            message = "已完成扫码登录并保存本地会话，现在可以读取工作表并预览同步。"
+            message = f"已完成扫码登录并保存本地会话（有效期 {max(1, ttl_sec // 60)} 分钟），现在可以读取工作表并预览同步。"
         elif closed_by_user:
             message = (
                 "扫码浏览器窗口已关闭，尚未检测到登录完成。请重新点击按钮，在弹出窗口中完成微信/企业微信扫码"
@@ -662,10 +774,15 @@ class TencentDocsBrowserConnector(BaseDocConnector):
 
         status_payload = {
             "logged_in": logged_in,
+            "expired": False,
             "closed_by_user": closed_by_user,
             "profile_name": profile_name,
             "profile_dir": str(profile_dir),
-            "last_login_at": _utc_now_iso() if logged_in else None,
+            "last_login_at": _format_utc_iso(now_ts) if logged_in else None,
+            "login_ts": now_ts if logged_in else None,
+            "expires_at": _format_utc_iso(now_ts + ttl_sec) if logged_in else None,
+            "remaining_sec": ttl_sec if logged_in else 0,
+            "ttl_sec": ttl_sec,
             "last_url": last_url,
             "message": message,
         }
@@ -715,7 +832,10 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         status = self.get_login_status(config)
         if not status.get("logged_in"):
             raise PermissionError(
-                "尚未完成腾讯文档浏览器扫码登录，请先点击【打开浏览器扫码登录】完成微信/企业微信认证。"
+                str(
+                    status.get("message")
+                    or "尚未完成腾讯文档浏览器扫码登录，请先点击【打开浏览器扫码登录】完成微信/企业微信认证。"
+                )
             )
 
         target_url = _resolve_target_doc_url(config)

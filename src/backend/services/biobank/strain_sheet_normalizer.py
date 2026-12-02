@@ -19,7 +19,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from .connectors.base import SheetMeta, TabularDataset
 
-NORMALIZER_SCHEMA_VERSION = "v2"
+NORMALIZER_SCHEMA_VERSION = "v3"
 
 ALL_STRAIN_SHEETS_ID = "__all_strain_sheets__"
 SOURCE_SHEET_COLUMN = "__source_sheet"
@@ -58,7 +58,26 @@ BUILTIN_GENUS_RULES: Tuple[Tuple[str, str, str, str], ...] = (
     ("ZJ", "杂菌", "", "杂菌"),
 )
 
-KNOWN_GENUS_NAMES: Dict[str, str] = {code: cn for code, cn, _latin, _sheet in BUILTIN_GENUS_RULES}
+BUILTIN_PHAGE_GENUS_RULES: Tuple[Tuple[str, str, str, str], ...] = (
+    ("BDPA", "不动杆菌属", "Acinetobacter", "BDPA"),
+    ("CGPE", "肠杆菌属", "Enterobacter", "CGPE"),
+    ("DCPE", "大肠杆菌", "Escherichia", "DCPE"),
+    ("HJPV", "弧菌属", "Vibrio", "HJPV"),
+    ("JDPP", "假单胞菌属", "Pseudomonas", "JDPP"),
+    ("KLPK", "克雷伯菌属", "Klebsiella", "KLPK"),
+    ("LQPS", "链球菌属", "Streptococcus", "LQPS"),
+    ("NMPC", "柠檬酸杆菌属", "Citrobacter", "NMPC"),
+    ("PTPS", "葡萄球菌属", "Staphylococcus", "PTPS"),
+    ("QDPA", "气单胞菌属", "Aeromonas", "QDPA"),
+    ("SMPS", "沙门氏菌", "Salmonella", "SMPS"),
+    ("SSPH", "嗜血杆菌属", "Haemophilus", "SSPH"),
+    ("YBPB", "芽孢杆菌属", "Bacillus", "YBPB"),
+    ("ZHPS", "志贺氏菌属", "Shigella", "ZHPS"),
+)
+
+KNOWN_GENUS_NAMES: Dict[str, str] = {
+    code: cn for code, cn, _latin, _sheet in (*BUILTIN_GENUS_RULES, *BUILTIN_PHAGE_GENUS_RULES)
+}
 
 _STRAIN_CORE_ALIASES: Dict[str, Tuple[str, ...]] = {
     "sample_code": ("菌株编号", "编号", "样本编号", "sample_code", "samplecode", "code"),
@@ -66,8 +85,8 @@ _STRAIN_CORE_ALIASES: Dict[str, Tuple[str, ...]] = {
     "species": ("种名", "物种", "species"),
     "strain": ("菌株", "株号", "strain"),
     "sample_type": ("样本类型", "类型", "sample_type", "sampletype", "type"),
-    "host": ("host", "宿主样本", "宿主"),
-    "source": ("source", "菌株来源", "来源"),
+    "host": ("host", "宿主样本", "宿主", "最适宿主菌编号", "初始宿主菌编号"),
+    "source": ("source", "菌株来源", "毒株来源", "来源"),
     "accession": ("accession", "登录号", "ncbi_accession"),
     "collection_date": ("collection_date", "collectiondate", "入库时间", "采集日期", "日期"),
     "country": ("country", "国家", "地区"),
@@ -79,8 +98,14 @@ _STRAIN_CORE_ALIASES: Dict[str, Tuple[str, ...]] = {
 }
 
 _EXTENDED_META_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "phageOriginalCode": ("phageoriginalcode", "噬菌体原始编号", "毒株原始编号"),
+    "initialHostCode": ("initialhostcode", "初始宿主菌编号", "初始宿主编号"),
+    "optimalHostCode": ("optimalhostcode", "最适宿主菌编号", "最适宿主编号"),
     "virulenceGenes": ("virulencegenes", "毒力基因"),
-    "growthTemp": ("growthtemp", "最适培养温度", "培养温度"),
+    "growthTemp": ("growthtemp", "最适培养温度", "最适扩增温度", "培养温度"),
+    "maxTiter": ("maxtiter", "最高扩增效价", "最高效价"),
+    "optimalMedium": ("optimalmedium", "最适培养基条件", "最适培养基"),
+    "lifestyle": ("lifestyle", "生活习性"),
     "selectivePlate1": ("selectiveplate1", "选择性平板1菌落特征"),
     "selectivePlate2": ("selectiveplate2", "选择性平板2菌落特征"),
     "oxidaseTest": ("oxidasetest", "氧化酶实验", "氧化酶"),
@@ -88,6 +113,8 @@ _EXTENDED_META_ALIASES: Dict[str, Tuple[str, ...]] = {
     "isVerified": ("isverified", "是否验证"),
     "isSequenced": ("issequenced", "是否测序"),
     "isAmplificationHost": ("isamplificationhost", "是否为扩增宿主"),
+    "hasDepolymeraseHalo": ("hasdepolymerasehalo", "是否有解聚环", "解聚环"),
+    "isBaseFormula": ("isbaseformula", "是否为基础方", "基础方"),
     "canBeLysed": ("canbelysed", "能否被裂解"),
     "lyticPhageIds": ("lyticphageids", "裂解phage编号", "裂解噬菌体编号"),
     "commercialProductLysisTest": ("commercialproductlysistest", "市面产品裂解测试"),
@@ -108,8 +135,15 @@ _REMOTE_MANAGED_META_KEYS = frozenset(
         "rawOrigin",
         "hostSample",
         "sourceChannel",
+        "phageOriginalCode",
+        "initialHostCode",
+        "optimalHostCode",
+        "hostStrain",
         "virulenceGenes",
         "growthTemp",
+        "maxTiter",
+        "optimalMedium",
+        "lifestyle",
         "selectivePlate1",
         "selectivePlate2",
         "oxidaseTest",
@@ -117,6 +151,8 @@ _REMOTE_MANAGED_META_KEYS = frozenset(
         "isVerified",
         "isSequenced",
         "isAmplificationHost",
+        "hasDepolymeraseHalo",
+        "isBaseFormula",
         "canBeLysed",
         "lyticPhageIds",
         "commercialProductLysisTest",
@@ -265,11 +301,32 @@ _STRAIN_BIZ_HEADER_KEYS = frozenset(
         "物种",
         "宿主样本",
         "菌株来源",
+        "毒株来源",
+        "噬菌体原始编号",
+        "初始宿主菌编号",
+        "最适宿主菌编号",
+        "最高扩增效价",
+        "生活习性",
         "入库时间",
         "标识",
         "storage_location",
     }
 )
+_PHAGE_SIGNATURE_HEADERS = frozenset(
+    {
+        "毒株来源",
+        "噬菌体原始编号",
+        "初始宿主菌编号",
+        "最适宿主菌编号",
+        "最高扩增效价",
+        "最适培养基条件",
+        "生活习性",
+        "是否有解聚环",
+        "是否为基础方",
+    }
+)
+_AUTO_FILL_COL_RE = re.compile(r"^col_\d+$", re.IGNORECASE)
+_PHAGE_GENUS_CODE_PREFIX_RE = re.compile(r"^[A-Z]{2}P[A-Z]")
 
 
 def is_summary_sheet_title(title: str) -> bool:
@@ -424,12 +481,43 @@ def _parse_location_fields(raw_location: str) -> Tuple[Optional[str], Optional[s
     return f"{prefix}-{box_code}", loc, meta
 
 
+def _has_nonempty_autofill_col(ds: TabularDataset, col_idx: int) -> bool:
+    for row in ds.rows:
+        if col_idx < len(row) and row[col_idx] is not None and str(row[col_idx]).strip() != "":
+            return True
+    return False
+
+
+def _infer_row_sample_type(
+    raw_explicit_type: str,
+    *,
+    headers_are_phage: bool,
+    sample_code: str,
+    source_sheet: str,
+    species: str,
+) -> str:
+    if raw_explicit_type:
+        return normalize_sample_type(raw_explicit_type, default="Bacteria")
+    code_upper = sample_code.strip().upper()
+    sheet_upper = source_sheet.strip().upper()
+    sp_lower = species.lower()
+    if (
+        headers_are_phage
+        or (len(code_upper) >= 4 and bool(_PHAGE_GENUS_CODE_PREFIX_RE.match(code_upper)))
+        or (len(sheet_upper) == 4 and bool(_PHAGE_GENUS_CODE_PREFIX_RE.match(sheet_upper)))
+        or "噬菌体" in species
+        or "phage" in sp_lower
+    ):
+        return "Phage"
+    return "Bacteria"
+
+
 def merge_strain_workbook_sheets(
     sheets: List[Tuple[SheetMeta, TabularDataset]],
     *,
     source_url: Optional[str] = None,
 ) -> TabularDataset:
-    """将工作簿内除编码汇总外的全部菌株分表合并为单一对齐数据集。"""
+    """将工作簿内除编码汇总外的全部菌株分表合并为单一对齐数据集（自动剔除纯空 Col_XX 尾列）。"""
     merged_headers: List[str] = []
     seen_headers: set[str] = set()
     included_sheets: List[Tuple[SheetMeta, TabularDataset]] = []
@@ -438,11 +526,14 @@ def merge_strain_workbook_sheets(
         if not is_strain_inventory_sheet(meta.title, ds.headers):
             continue
         included_sheets.append((meta, ds))
-        for raw_header in ds.headers:
+        for col_idx, raw_header in enumerate(ds.headers):
             h = str(raw_header).strip()
-            if h and h not in seen_headers:
-                seen_headers.add(h)
-                merged_headers.append(h)
+            if not h or h in seen_headers:
+                continue
+            if _AUTO_FILL_COL_RE.match(h) and not _has_nonempty_autofill_col(ds, col_idx):
+                continue
+            seen_headers.add(h)
+            merged_headers.append(h)
 
     if SOURCE_SHEET_COLUMN not in seen_headers:
         merged_headers.append(SOURCE_SHEET_COLUMN)
@@ -523,9 +614,11 @@ def normalize_strain_rows_detailed(
     *,
     genus_name_map: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """按实验室菌株入库表规范归一化多列字段并输出清洗与校验摘要。"""
+    """按实验室菌株与噬菌体入库表规范归一化多列字段并输出清洗与校验摘要。"""
     core_idx = _resolve_col_indices(dataset.headers, mapping, _STRAIN_CORE_ALIASES)
     ext_idx = _resolve_col_indices(dataset.headers, mapping, _EXTENDED_META_ALIASES)
+    headers_set = {str(h).strip() for h in dataset.headers if str(h).strip()}
+    headers_are_phage = bool(headers_set & _PHAGE_SIGNATURE_HEADERS)
 
     merged_genus_names: Dict[str, str] = dict(KNOWN_GENUS_NAMES)
     if genus_name_map:
@@ -561,7 +654,6 @@ def normalize_strain_rows_detailed(
         original_code = _clean_meaningful_text(_cell(raw_row, core_idx.get("original_code")))
         explicit_strain = _clean_meaningful_text(_cell(raw_row, core_idx.get("strain")))
         raw_origin = _clean_meaningful_text(_cell(raw_row, core_idx.get("source")))
-        raw_host_sample = _clean_meaningful_text(_cell(raw_row, core_idx.get("host")))
         raw_country_col = _clean_meaningful_text(_cell(raw_row, core_idx.get("country")))
         accession_val = _clean_meaningful_text(_cell(raw_row, core_idx.get("accession")))
         seq_val = _clean_meaningful_text(_cell(raw_row, core_idx.get("sequence")))
@@ -576,6 +668,15 @@ def normalize_strain_rows_detailed(
                 if val.lower() not in _PLACEHOLDER_MEANINGLESS:
                     has_meaningful_ext = True
 
+        phage_original_code = _clean_meaningful_text(ext_values.get("phageOriginalCode"))
+        optimal_host_code = _clean_meaningful_text(ext_values.get("optimalHostCode"))
+        initial_host_code = _clean_meaningful_text(ext_values.get("initialHostCode"))
+        raw_host_sample = (
+            optimal_host_code
+            or initial_host_code
+            or _clean_meaningful_text(_cell(raw_row, core_idx.get("host")))
+        )
+
         # 过滤仅有编号 + 保存位置而核心业务字段全空的预留编号空行
         if not name_raw and not species:
             has_core_business = any(
@@ -585,6 +686,7 @@ def normalize_strain_rows_detailed(
                     raw_host_sample,
                     original_code,
                     explicit_strain,
+                    phage_original_code,
                     raw_country_col,
                     accession_val,
                     seq_val,
@@ -601,13 +703,19 @@ def normalize_strain_rows_detailed(
             skipped_placeholder_rows += 1
             continue
 
-        strain_val = explicit_strain or original_code
-        sample_type = normalize_sample_type(_cell(raw_row, core_idx.get("sample_type")), default="Bacteria")
+        source_sheet = _cell(raw_row, core_idx.get("source_sheet"))
+        strain_val = explicit_strain or phage_original_code or original_code
+        sample_type = _infer_row_sample_type(
+            _cell(raw_row, core_idx.get("sample_type")),
+            headers_are_phage=headers_are_phage,
+            sample_code=sample_code,
+            source_sheet=source_sheet,
+            species=species,
+        )
         storage_location = _cell(raw_row, core_idx.get("storage_location"))
         box_id, position, loc_meta = _parse_location_fields(storage_location)
         loc_prefix = str(loc_meta.pop("_locationPrefix", "") or "")
 
-        source_sheet = _cell(raw_row, core_idx.get("source_sheet"))
         if source_sheet:
             sheet_counts[source_sheet] = sheet_counts.get(source_sheet, 0) + 1
             sheet_upper = source_sheet.strip().upper()
@@ -651,6 +759,8 @@ def normalize_strain_rows_detailed(
         metadata.update(origin_meta)
         metadata.update(loc_meta)
         metadata.update(ext_values)
+        if sample_type == "Phage" and host_out and not metadata.get("hostStrain"):
+            metadata["hostStrain"] = host_out
 
         normalized.append(
             {

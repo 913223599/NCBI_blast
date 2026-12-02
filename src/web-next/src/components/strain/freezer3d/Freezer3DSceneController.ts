@@ -1893,6 +1893,9 @@ export class Freezer3DSceneController {
       freezerName: rig.freezer.name,
       occupiedCount: rig.occupiedCount,
       totalCount: rig.totalCount,
+      sampleCount: rig.sampleCount,
+      usedBoxCount: rig.usedBoxCount,
+      totalBoxCount: rig.totalBoxCount,
     })
   }
 

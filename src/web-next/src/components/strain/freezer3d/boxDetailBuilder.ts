@@ -81,25 +81,29 @@ export function ensureBoxOverviewLabelBuilt(boxRig: BoxRig, bag: DisposableBag):
       bag.textures.add(labelTex)
       const mat = new THREE.MeshBasicMaterial({
         map: labelTex,
+        transparent: false,
+        opacity: 1,
+        depthWrite: true,
         toneMapped: false,
         polygonOffset: true,
-        polygonOffsetFactor: -1,
-        polygonOffsetUnits: -1,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
       })
       bag.materials.add(mat)
       const baseH = boxRig.boxHeight * 0.74
       const texImg = labelTex.image as { width?: number; height?: number } | undefined
       const texAspect =
-        texImg?.width && texImg?.height && texImg.height > 0 ? texImg.width / texImg.height : 256 / 96
-      const maxLabelW = boxRig.boxWidth * 0.76
-      const maxLabelH = baseH * 0.66
+        texImg?.width && texImg?.height && texImg.height > 0 ? texImg.width / texImg.height : 1024 / 384
+      const maxLabelW = boxRig.boxWidth * 0.8
+      const maxLabelH = baseH * 0.74
       const labelW = Math.min(maxLabelW, maxLabelH * texAspect)
       const labelH = labelW / texAspect
       const geo = new THREE.PlaneGeometry(labelW, labelH)
       bag.geometries.add(geo)
       const labelMesh = new THREE.Mesh(geo, mat)
-      // 避开前左角 45 度防呆倒角与底/顶围边，贴合盒前壁平整区
-      labelMesh.position.set(boxRig.boxWidth * 0.05, baseH * 0.5, boxRig.boxDepth / 2 + 0.0022)
+      labelMesh.renderOrder = 3
+      // 避开前左角 45 度防呆倒角与底/顶围边，贴合盒前壁平整区且无前置遮挡
+      labelMesh.position.set(boxRig.boxWidth * 0.05, baseH * 0.5, boxRig.boxDepth / 2 + 0.0028)
       setUserData(labelMesh, boxUd)
       boxRig.physicalGroup.add(labelMesh)
       boxRig.labelMesh = labelMesh
@@ -118,16 +122,16 @@ export function ensureBoxOverviewLabelBuilt(boxRig: BoxRig, bag: DisposableBag):
       bag.textures.add(topTex)
       const topMat = new THREE.MeshBasicMaterial({
         map: topTex,
-        transparent: true,
-        opacity: 0.96,
+        transparent: false,
+        opacity: 1,
+        depthWrite: true,
         toneMapped: false,
-        depthWrite: false,
         polygonOffset: true,
         polygonOffsetFactor: -2,
         polygonOffsetUnits: -2,
       })
       bag.materials.add(topMat)
-      // 严格匹配 1.6:1（512x320）比例并居中落于四周防堆叠围框内部平整区
+      // 严格匹配 1.6:1（1024x640）比例并居中落于四周防堆叠围框内部平整区
       const maxTopW = boxRig.boxWidth * 0.84
       const maxTopD = boxRig.boxDepth * 0.84
       const topW = Math.min(maxTopW, maxTopD * 1.6)
@@ -136,9 +140,10 @@ export function ensureBoxOverviewLabelBuilt(boxRig: BoxRig, bag: DisposableBag):
       bag.geometries.add(topGeo)
       const topMesh = new THREE.Mesh(topGeo, topMat)
       topMesh.rotation.x = -Math.PI / 2
+      topMesh.renderOrder = 3
       // 合并盒盖局部原点在后轴 (0, baseH, -boxDepth/2)，主盖顶面在 lidH * 0.90，沿 Y+ 抬高 >= 0.0015 避免 Z-fighting
       const lidTopLocalY = boxRig.boxHeight * 0.26 * 0.9
-      topMesh.position.set(0, lidTopLocalY + 0.0022, boxRig.boxDepth * 0.5)
+      topMesh.position.set(0, lidTopLocalY + 0.0025, boxRig.boxDepth * 0.5)
       setUserData(topMesh, boxUd)
       boxRig.lidPivot.add(topMesh)
       boxRig.overviewLabelMesh = topMesh

@@ -76,6 +76,9 @@ export interface Freezer3DHoverInfo {
   sample?: StrainRecord | null
   occupiedCount?: number
   totalCount?: number
+  sampleCount?: number
+  usedBoxCount?: number
+  totalBoxCount?: number
 }
 
 /** 点击空孔位时抛出的结构化载荷 */

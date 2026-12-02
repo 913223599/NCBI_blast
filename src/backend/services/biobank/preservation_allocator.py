@@ -11,7 +11,7 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .strain_sheet_normalizer import BUILTIN_GENUS_RULES
+from .strain_sheet_normalizer import BUILTIN_GENUS_RULES, BUILTIN_PHAGE_GENUS_RULES
 
 STANDARD_PRESERVATION_HEADERS: Tuple[str, ...] = (
     "编号",
@@ -35,7 +35,44 @@ STANDARD_PRESERVATION_HEADERS: Tuple[str, ...] = (
     "裂解phage编号",
 )
 
+STANDARD_PHAGE_PRESERVATION_HEADERS: Tuple[str, ...] = (
+    "编号",
+    "标识",
+    "保存位置",
+    "入库时间",
+    "种名",
+    "毒株来源",
+    "噬菌体原始编号",
+    "初始宿主菌编号",
+    "最适宿主菌编号",
+    "最适扩增温度",
+    "最高扩增效价",
+    "最适培养基条件",
+    "生活习性",
+    "是否验证",
+    "是否测序",
+    "是否有解聚环",
+    "是否为基础方",
+    "原编号（其他来源需填）",
+)
+
 _GENUS_CODE_RE = re.compile(r"^([A-Z]{4}|ZJ)$")
+_PHAGE_GENUS_CODE_RE = re.compile(r"^[A-Z]{2}P[A-Z]$")
+
+
+def infer_genus_category(genus_code: str) -> str:
+    """根据 4 位实验室属码第 3 位字母推断分类（ZJ / P / B）。"""
+    clean = str(genus_code or "").strip().upper()
+    if clean == "ZJ":
+        return "ZJ"
+    if _PHAGE_GENUS_CODE_RE.match(clean):
+        return "P"
+    return "B"
+
+
+def is_phage_genus_code(genus_code: str) -> bool:
+    """判断属码是否属于噬菌体分表（第 3 位为 P）。"""
+    return infer_genus_category(genus_code) == "P"
 
 
 def index_to_box_code(box_index: int) -> str:
@@ -138,8 +175,10 @@ def suggest_genus_code(
     genus_resolver: Optional[Callable[[str, str], Dict[str, Any]]] = None,
     species_cn: str = "",
     species_latin: str = "",
+    category: str = "B",
 ) -> Dict[str, Any]:
-    """按公式 `[中文属名前2字拼音首字母] + B + [拉丁属名首字母]` 生成 4 位属码建议。"""
+    """按公式 `[中文属名前2字拼音首字母] + (B|P) + [拉丁属名首字母]` 生成 4 位属码建议。"""
+    cat_char = "P" if str(category or "").strip().upper() in {"P", "PHAGE", "噬菌体"} else "B"
     raw_genus_cn = str(genus_cn or "").strip()
     raw_genus_latin = _extract_latin_genus_word(genus_latin)
     sp_cn = str(species_cn or "").strip()
@@ -202,7 +241,7 @@ def suggest_genus_code(
         }
 
     latin_initial = latin_word[0].upper()
-    candidate = f"{cn_initials[0]}{cn_initials[1]}B{latin_initial}"
+    candidate = f"{cn_initials[0]}{cn_initials[1]}{cat_char}{latin_initial}"
     existing = {c.upper() for c in (existing_codes or set())}
     conflict = candidate in existing
     return {
@@ -210,7 +249,7 @@ def suggest_genus_code(
         "genus_cn": effective_cn,
         "genus_latin": latin_word,
         "conflict": conflict,
-        "formula_note": f"{cn_initials[0]}{cn_initials[1]}(中文首字母) + B + {latin_initial}(拉丁首字母)",
+        "formula_note": f"{cn_initials[0]}{cn_initials[1]}(中文首字母) + {cat_char} + {latin_initial}(拉丁首字母)",
         "needs_manual_genus": False,
         "missing_dependency": None,
     }
@@ -222,10 +261,26 @@ def resolve_species_to_genus(
     rules: Sequence[Dict[str, Any]],
     *,
     genus_resolver: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+    sample_type: str = "Bacteria",
 ) -> Dict[str, Any]:
-    """双路（词典解析属名 -> 拉丁属名优先 -> 中文属名关键词）将菌株种名映射至实验室属码分表。"""
+    """双路（词典解析属名 -> 拉丁属名优先 -> 中文属名关键词）将细菌/噬菌体种名映射至对应属码分表。"""
     cn_text = str(species_cn or "").strip()
     latin_raw = str(species_latin or "").strip()
+    is_phage = (
+        str(sample_type or "").strip().lower() in {"phage", "bacteriophage", "p", "噬菌体"}
+        or "噬菌体" in cn_text
+        or "phage" in latin_raw.lower()
+    )
+    scoped_rules = [
+        rule
+        for rule in rules
+        if (
+            is_phage_genus_code(str(rule.get("genus_code") or ""))
+            if is_phage
+            else not is_phage_genus_code(str(rule.get("genus_code") or ""))
+        )
+    ]
+
     res_cn, res_latin = _invoke_genus_resolver(genus_resolver, cn_text, latin_raw)
 
     effective_latin = res_latin or _extract_latin_genus_word(latin_raw)
@@ -233,7 +288,7 @@ def resolve_species_to_genus(
     existing_codes = {str(r.get("genus_code") or "").upper() for r in rules}
 
     if latin_word:
-        for rule in rules:
+        for rule in scoped_rules:
             rule_latin = str(rule.get("genus_latin") or "").strip().lower()
             if rule_latin and rule_latin == latin_word:
                 return {
@@ -254,7 +309,7 @@ def resolve_species_to_genus(
 
     if cn_candidates:
         sorted_rules = sorted(
-            rules,
+            scoped_rules,
             key=lambda item: len(str(item.get("genus_cn") or "").rstrip("属")),
             reverse=True,
         )
@@ -285,6 +340,7 @@ def resolve_species_to_genus(
         resolved_genus_cn,
         effective_latin,
         existing_codes=existing_codes,
+        category="P" if is_phage else "B",
     )
     return {
         "matched": False,
@@ -313,7 +369,7 @@ def allocate_slots_gap_first(
     if not resolved_rules:
         resolved_rules = [
             {"genus_code": c, "genus_cn": cn, "genus_latin": lat, "sheet_name": sh}
-            for c, cn, lat, sh in BUILTIN_GENUS_RULES
+            for c, cn, lat, sh in (*BUILTIN_GENUS_RULES, *BUILTIN_PHAGE_GENUS_RULES)
         ]
     rule_by_code = {str(r["genus_code"]).upper(): r for r in resolved_rules}
 
@@ -330,14 +386,26 @@ def allocate_slots_gap_first(
     for idx, raw_item in enumerate(items):
         species_cn = str(raw_item.get("species_cn") or raw_item.get("species") or "").strip()
         species_latin = str(raw_item.get("species_latin") or "").strip()
+        explicit_genus = str(raw_item.get("genus_code") or "").strip().upper()
+        raw_sample_type = str(raw_item.get("sample_type") or "").strip()
+        is_phage_item = (
+            raw_sample_type.lower() in {"phage", "bacteriophage", "噬菌体"}
+            or (explicit_genus and is_phage_genus_code(explicit_genus))
+            or "噬菌体" in species_cn
+            or "phage" in species_latin.lower()
+        )
+        effective_sample_type = raw_sample_type or ("Phage" if is_phage_item else "Bacteria")
+        if effective_sample_type.lower() in {"phage", "bacteriophage", "噬菌体"}:
+            effective_sample_type = "Phage"
+
         resolution = resolve_species_to_genus(
             species_cn,
             species_latin,
             resolved_rules,
             genus_resolver=genus_resolver,
+            sample_type=effective_sample_type,
         )
 
-        explicit_genus = str(raw_item.get("genus_code") or "").strip().upper()
         if explicit_genus and explicit_genus in rule_by_code:
             chosen_rule = rule_by_code[explicit_genus]
             genus_code = explicit_genus
@@ -354,6 +422,9 @@ def allocate_slots_gap_first(
             sheet_name = str(resolution["sheet_name"])
             matched = bool(resolution["matched"])
             match_basis = str(resolution["match_basis"])
+
+        if is_phage_genus_code(genus_code):
+            effective_sample_type = "Phage"
 
         used = used_map.setdefault(genus_code, set())
         initial_max = initial_max_map.get(genus_code, 0)
@@ -387,6 +458,7 @@ def allocate_slots_gap_first(
                 "matched": matched,
                 "match_basis": match_basis,
                 "suggested_rule": resolution.get("suggested_rule"),
+                "sample_type": effective_sample_type,
                 "genus_code": genus_code,
                 "sheet_name": sheet_name,
                 "serial_number": serial,
@@ -455,6 +527,12 @@ _FIELD_UPDATE_CANONICAL: Dict[str, str] = {
     "是否为扩增宿主": "是否为扩增宿主",
     "is_amplification_host": "是否为扩增宿主",
     "isAmplificationHost": "是否为扩增宿主",
+    "是否有解聚环": "是否有解聚环",
+    "has_depolymerase_halo": "是否有解聚环",
+    "hasDepolymeraseHalo": "是否有解聚环",
+    "是否为基础方": "是否为基础方",
+    "is_base_formula": "是否为基础方",
+    "isBaseFormula": "是否为基础方",
 }
 
 
@@ -531,7 +609,7 @@ def validate_preservation_field_updates(
             date_err = _validate_strict_iso_date(val)
             if date_err:
                 errors.append(date_err)
-        elif canonical in {"是否验证", "是否测序", "是否为扩增宿主"}:
+        elif canonical in {"是否验证", "是否测序", "是否为扩增宿主", "是否有解聚环", "是否为基础方"}:
             if val not in _VALID_BOOL_CN_TEXTS:
                 errors.append(f"{canonical} 取值 {val!r} 非法，仅允许 是/否/-")
     return {"ok": len(errors) == 0, "errors": errors}
@@ -592,6 +670,8 @@ def validate_preservation_row_format(
         ("是否验证", "is_verified", "isVerified"),
         ("是否测序", "is_sequenced", "isSequenced"),
         ("是否为扩增宿主", "is_amplification_host", "isAmplificationHost"),
+        ("是否有解聚环", "has_depolymerase_halo", "hasDepolymeraseHalo"),
+        ("是否为基础方", "is_base_formula", "isBaseFormula"),
     ):
         flag_val = _meta_val(item, meta, snake_k, camel_k)
         if flag_val not in _VALID_BOOL_CN_TEXTS:
@@ -692,6 +772,18 @@ def build_standard_row_values(
         source_val if source_val and source_val != country_val else ""
     )
 
+    phage_original_val = _meta_val(item, meta, "phage_original_code", "phageOriginalCode") or original_code_val
+    initial_host_val = _meta_val(item, meta, "initial_host_code", "initialHostCode") or host_col
+    optimal_host_val = _meta_val(item, meta, "optimal_host_code", "optimalHostCode") or host_col
+    growth_temp_val = _meta_val(item, meta, "growth_temp", "growthTemp")
+    max_titer_val = _meta_val(item, meta, "max_titer", "maxTiter") or _meta_val(item, meta, "titer", "titer")
+    optimal_medium_val = _meta_val(item, meta, "optimal_medium", "optimalMedium")
+    lifestyle_val = _meta_val(item, meta, "lifestyle", "lifestyle")
+    is_phage_item = (
+        str(item.get("sample_type") or "").strip().lower() in {"phage", "bacteriophage", "噬菌体"}
+        or is_phage_genus_code(str(item.get("genus_code") or item.get("sample_code") or "")[:4])
+    )
+
     core_map: Dict[str, str] = {
         "编号": str(item.get("sample_code") or "").strip(),
         "标识": str(item.get("source_flag") or "-").strip() or "-",
@@ -699,9 +791,17 @@ def build_standard_row_values(
         "保存位置": str(item.get("position") or "").strip(),
         "入库时间": str(item.get("storage_date") or "").strip(),
         "菌株来源": origin_col,
+        "毒株来源": origin_col,
         "宿主样本": host_col,
+        "噬菌体原始编号": phage_original_val,
+        "初始宿主菌编号": initial_host_val,
+        "最适宿主菌编号": optimal_host_val,
         "毒力基因": _meta_val(item, meta, "virulence_genes", "virulenceGenes"),
-        "最适培养温度": _meta_val(item, meta, "growth_temp", "growthTemp"),
+        "最适培养温度": growth_temp_val,
+        "最适扩增温度": growth_temp_val,
+        "最高扩增效价": max_titer_val,
+        "最适培养基条件": optimal_medium_val,
+        "生活习性": lifestyle_val,
         "选择性平板1菌落特征": _meta_val(item, meta, "selective_plate1", "selectivePlate1"),
         "选择性平板2菌落特征": _meta_val(item, meta, "selective_plate2", "selectivePlate2"),
         "氧化酶实验": _meta_val(item, meta, "oxidase_test", "oxidaseTest"),
@@ -709,11 +809,14 @@ def build_standard_row_values(
         "是否验证": _meta_val(item, meta, "is_verified", "isVerified") or "是",
         "是否测序": is_seq,
         "是否为扩增宿主": _meta_val(item, meta, "is_amplification_host", "isAmplificationHost"),
+        "是否有解聚环": _meta_val(item, meta, "has_depolymerase_halo", "hasDepolymeraseHalo"),
+        "是否为基础方": _meta_val(item, meta, "is_base_formula", "isBaseFormula"),
         "原编号（其他来源需填）": original_code_val,
         "能否被裂解": _meta_val(item, meta, "can_be_lysed", "canBeLysed"),
         "裂解phage编号": _meta_val(item, meta, "lytic_phage_ids", "lyticPhageIds"),
     }
-    target_headers = list(headers or STANDARD_PRESERVATION_HEADERS)
+    default_headers = STANDARD_PHAGE_PRESERVATION_HEADERS if is_phage_item else STANDARD_PRESERVATION_HEADERS
+    target_headers = list(headers or default_headers)
     out: List[str] = []
     for hdr in target_headers:
         clean_h = str(hdr).strip()

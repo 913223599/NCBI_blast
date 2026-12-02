@@ -1216,8 +1216,9 @@ def test_plan_detects_missing_remote_sheets_and_format_errors_and_creates_remote
             genus_latin: str = "",
             sheet_name: str | None = None,
             include_20th_col: bool = True,
+            register_in_summary: bool = True,
         ) -> Dict[str, Any]:
-            del config, secrets, include_20th_col
+            del config, secrets, include_20th_col, register_in_summary
             self.created_calls.append(
                 {
                     "genus_code": genus_code,
@@ -2089,6 +2090,282 @@ def test_delete_strain_records_with_remote_aborts_local_on_failure_and_deletes_o
     assert res_ok["remote_cleared_codes"] == ["HJBV0128"]
     assert strain_mgr.get_record_by_id("rec_hjbv_128") is None
     assert seq_mgr.load_sequences_by_sample("rec_hjbv_128") == []
+
+
+def test_browser_login_session_expires_after_30_minutes_and_clears_auth_state(tmp_path: Path) -> None:
+    """验证腾讯文档直连账号登录态超过 30 分钟自动失效、清理认证缓存并拦截导出请求。"""
+    import json
+    import time
+
+    from src.backend.services.biobank.connectors.tencent_docs_browser import (
+        DEFAULT_LOGIN_SESSION_TTL_SEC,
+        TencentDocsBrowserConnector,
+    )
+
+    assert DEFAULT_LOGIN_SESSION_TTL_SEC == 1800
+    connector = TencentDocsBrowserConnector(profiles_root=tmp_path / "profiles")
+    cfg = {
+        "doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001",
+        "profile_name": "ttl_case",
+    }
+    profile_dir = connector.get_profile_dir("ttl_case")
+    cookie_file = profile_dir / "Default" / "Network" / "Cookies"
+    cookie_file.parent.mkdir(parents=True, exist_ok=True)
+    cookie_file.write_text("mock_cookie_data", encoding="utf-8")
+    local_storage_dir = profile_dir / "Default" / "Local Storage"
+    local_storage_dir.mkdir(parents=True, exist_ok=True)
+    (local_storage_dir / "0001.ldb").write_text("mock_ls", encoding="utf-8")
+    export_cache = profile_dir / "export_cache.xlsx"
+    export_cache.write_bytes(b"mock_xlsx")
+
+    # 1. 刚登录 29 分钟（< 1800 秒）应仍有效并返回剩余秒数
+    now = time.time()
+    connector._save_login_status(
+        "ttl_case",
+        {
+            "logged_in": True,
+            "profile_name": "ttl_case",
+            "profile_dir": str(profile_dir),
+            "login_ts": now - 1740,
+            "last_url": "https://docs.qq.com/sheet/DExampleSheetId0001",
+            "message": "ok",
+        },
+    )
+    active_status = connector.get_login_status(cfg)
+    assert active_status["logged_in"] is True
+    assert active_status["expired"] is False
+    assert 50 <= int(active_status["remaining_sec"]) <= 65
+    assert cookie_file.is_file() is True
+
+    # 2. 超过 30 分钟（1805 秒前登录）应立即判定失效并清理 Cookies/Local Storage/导出缓存
+    connector._save_login_status(
+        "ttl_case",
+        {
+            "logged_in": True,
+            "profile_name": "ttl_case",
+            "profile_dir": str(profile_dir),
+            "login_ts": now - 1805,
+            "last_url": "https://docs.qq.com/sheet/DExampleSheetId0001",
+            "message": "ok",
+        },
+    )
+    expired_status = connector.get_login_status(cfg)
+    assert expired_status["logged_in"] is False
+    assert expired_status["expired"] is True
+    assert expired_status["remaining_sec"] == 0
+    assert "30 分钟" in expired_status["message"]
+    assert cookie_file.exists() is False
+    assert local_storage_dir.exists() is False
+    assert export_cache.exists() is False
+
+    persisted = json.loads((profile_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert persisted["logged_in"] is False
+    assert persisted["expired"] is True
+
+    with pytest.raises(PermissionError, match="30 分钟"):
+        connector._export_sheets_with_browser(cfg)
+
+
+def test_ensure_genus_sheet_creates_phage_18_col_template() -> None:
+    """校验为噬菌体属码新建远端分表时采用 18 列标准噬菌体表头且示例行位置在第 3 列。"""
+    from src.backend.services.biobank.preservation_allocator import STANDARD_PHAGE_PRESERVATION_HEADERS
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+
+    fake_page = _FakeExtendedWriterPage(
+        {
+            "s_sum": {
+                "sheet_id": "s_sum",
+                "title": "编码汇总",
+                "index": 0,
+                "row_count": 50,
+                "col_count": 6,
+                "cells": {(0, 0): "名称", (0, 1): "噬菌体"},
+            }
+        }
+    )
+    writer = TencentDocsBrowserWriter(
+        allowed_sheet_names={"BioStation_XSPN_Sandbox"},
+        sheet_name_overrides={"XSPN": "BioStation_XSPN_Sandbox"},
+        session_factory=lambda cfg, **kw: TencentDocsSheetDBSession(
+            cfg,
+            allowed_sheet_names=kw.get("allowed_sheet_names"),
+            page=fake_page,
+        ),
+    )
+    res = writer.ensure_genus_sheet(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        genus_code="XSPN",
+        genus_cn="新属噬菌体",
+        genus_latin="Newgenus",
+    )
+    assert res["ok"] is True
+    assert res["created"] is True
+    assert res["header_count"] == len(STANDARD_PHAGE_PRESERVATION_HEADERS) == 18
+    created_sh = next(s for s in fake_page.sheets.values() if s["title"] == "BioStation_XSPN_Sandbox")
+    for c_idx, expected_hdr in enumerate(STANDARD_PHAGE_PRESERVATION_HEADERS):
+        assert created_sh["cells"][(0, c_idx)] == expected_hdr
+    assert created_sh["cells"][(1, 0)] == "示例：XSPN0000"
+    assert created_sh["cells"][(1, 2)] == "XSPN-AA-00~00"
+
+
+def test_update_strain_fields_remote_supports_phage_sheet_columns() -> None:
+    """校验单字段更新支持噬菌体 18 列专属列名及 alias 映射。"""
+    from src.backend.services.biobank.preservation_allocator import STANDARD_PHAGE_PRESERVATION_HEADERS
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+
+    headers_18 = list(STANDARD_PHAGE_PRESERVATION_HEADERS)
+    cells: Dict[tuple[int, int], Any] = {(0, idx): h for idx, h in enumerate(headers_18)}
+    cells.update(
+        {
+            (1, 0): "示例：HJPV0000",
+            (2, 0): "HJPV0001",
+            (2, 2): "HJPV-AA-01~03",
+            (2, 3): "2026-10-23",
+            (2, 4): "副溶血弧菌噬菌体",
+            (2, 6): "HP001",
+        }
+    )
+    fake_page = _FakeExtendedWriterPage(
+        {
+            "s_sbx": {
+                "sheet_id": "s_sbx",
+                "title": "BioStation_HJPV_Sandbox",
+                "index": 0,
+                "row_count": 50,
+                "col_count": 18,
+                "cells": cells,
+            }
+        }
+    )
+
+    class _ExportConn:
+        def _export_sheets_with_browser(
+            self,
+            config: Dict[str, Any],
+            *,
+            force_refresh: bool = False,
+        ) -> List[tuple[SheetMeta, TabularDataset]]:
+            del config, force_refresh
+            sh_cells = fake_page.sheets["s_sbx"]["cells"]
+            max_r = max(r for r, _ in sh_cells)
+            rows = [[str(sh_cells.get((r, c), "")) for c in range(18)] for r in range(1, max_r + 1)]
+            return [
+                (
+                    SheetMeta(sheet_id="s_sbx", title="BioStation_HJPV_Sandbox", row_count=max_r + 1, col_count=18),
+                    TabularDataset(headers=headers_18, rows=rows, source_label="sbx"),
+                )
+            ]
+
+    writer = TencentDocsBrowserWriter(
+        browser_connector=_ExportConn(),  # type: ignore[arg-type]
+        allowed_sheet_names={"BioStation_HJPV_Sandbox"},
+        sheet_name_overrides={"HJPV": "BioStation_HJPV_Sandbox"},
+        session_factory=lambda cfg, **kw: TencentDocsSheetDBSession(
+            cfg,
+            allowed_sheet_names=kw.get("allowed_sheet_names"),
+            page=fake_page,
+        ),
+    )
+    res = writer.update_strain_fields_remote(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        sheet_name="HJPV",
+        sample_code="HJPV0001",
+        updates={
+            "source": "湖北省武汉市",
+            "growthTemp": "37",
+            "maxTiter": "2.0e11",
+            "hasDepolymeraseHalo": "是",
+            "isBaseFormula": "否",
+        },
+        expected_excel_row=3,
+    )
+    assert res.ok is True
+    assert res.verified is True
+    assert fake_page.sheets["s_sbx"]["cells"][(2, 5)] == "湖北省武汉市"
+    assert fake_page.sheets["s_sbx"]["cells"][(2, 9)] == "37"
+    assert fake_page.sheets["s_sbx"]["cells"][(2, 10)] == "2.0e11"
+    assert fake_page.sheets["s_sbx"]["cells"][(2, 15)] == "是"
+    assert fake_page.sheets["s_sbx"]["cells"][(2, 16)] == "否"
+
+
+def test_clear_strain_rows_remote_preserves_location_col_on_phage_18_cols() -> None:
+    """校验噬菌体 18 列表清理业务列时跳过第 3 列保存位置并完整清零两侧业务列。"""
+    from src.backend.services.biobank.preservation_allocator import STANDARD_PHAGE_PRESERVATION_HEADERS
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+
+    headers_18 = list(STANDARD_PHAGE_PRESERVATION_HEADERS)
+    cells: Dict[tuple[int, int], Any] = {(0, idx): h for idx, h in enumerate(headers_18)}
+    cells.update(
+        {
+            (1, 0): "示例：HJPV0000",
+            (1, 2): "HJPV-AA-00~00",
+            (2, 0): "HJPV0001",
+            (2, 1): "-",
+            (2, 2): "HJPV-AA-01~03",
+            (2, 3): "2026-10-23",
+            (2, 4): "副溶血弧菌噬菌体",
+            (2, 6): "HP001",
+            (2, 10): "20000000000",
+            (2, 15): "是",
+        }
+    )
+    fake_page = _FakeExtendedWriterPage(
+        {
+            "s_sbx": {
+                "sheet_id": "s_sbx",
+                "title": "BioStation_HJPV_Sandbox",
+                "index": 0,
+                "row_count": 50,
+                "col_count": 18,
+                "cells": cells,
+            }
+        }
+    )
+
+    class _ExportConn:
+        def _export_sheets_with_browser(
+            self,
+            config: Dict[str, Any],
+            *,
+            force_refresh: bool = False,
+        ) -> List[tuple[SheetMeta, TabularDataset]]:
+            del config, force_refresh
+            sh_cells = fake_page.sheets["s_sbx"]["cells"]
+            max_r = max(r for r, _ in sh_cells)
+            rows = [[str(sh_cells.get((r, c), "")) for c in range(18)] for r in range(1, max_r + 1)]
+            return [
+                (
+                    SheetMeta(sheet_id="s_sbx", title="BioStation_HJPV_Sandbox", row_count=max_r + 1, col_count=18),
+                    TabularDataset(headers=headers_18, rows=rows, source_label="sbx"),
+                )
+            ]
+
+    writer = TencentDocsBrowserWriter(
+        browser_connector=_ExportConn(),  # type: ignore[arg-type]
+        allowed_sheet_names={"BioStation_HJPV_Sandbox"},
+        sheet_name_overrides={"HJPV": "BioStation_HJPV_Sandbox"},
+        session_factory=lambda cfg, **kw: TencentDocsSheetDBSession(
+            cfg,
+            allowed_sheet_names=kw.get("allowed_sheet_names"),
+            page=fake_page,
+        ),
+    )
+    res = writer.clear_strain_rows_remote(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        [{"sample_code": "HJPV0001", "sheet_name": "HJPV", "remote_row_index": 3}],
+    )
+    assert res["verified"] is True
+    assert res["cleared_codes"] == ["HJPV0001"]
+    row2 = fake_page.sheets["s_sbx"]["cells"]
+    assert row2.get((2, 2)) == "HJPV-AA-01~03"
+    assert row2.get((2, 0), "") == ""
+    assert row2.get((2, 6), "") == ""
+    assert row2.get((2, 10), "") == ""
+    assert row2.get((2, 15), "") == ""
+
+
 
 
 

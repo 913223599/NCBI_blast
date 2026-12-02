@@ -32,7 +32,7 @@ const selectedFreezerId = ref('')
 const selectedShelfId = ref('')
 const selectedCabinetId = ref('')
 const genusCode = ref('')
-const renameCabinet = ref(true)
+const renameCabinet = ref(false)
 
 const genusRules = ref<GenusRuleItem[]>([])
 const loadingPreview = ref(false)

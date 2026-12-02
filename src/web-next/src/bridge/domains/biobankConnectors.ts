@@ -31,9 +31,13 @@ export interface ParsedOnlineDocUrlResult {
 export interface BrowserLoginStatusResult {
   ok?: boolean
   logged_in: boolean
+  expired?: boolean
   profile_name?: string
   profile_dir?: string
   last_login_at?: string | null
+  expires_at?: string | null
+  remaining_sec?: number
+  ttl_sec?: number
   last_url?: string
   message?: string
   error?: string

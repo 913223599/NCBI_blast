@@ -2,7 +2,7 @@
  * 在线文档与数据插件子工作台状态管理与桥接协调 (useConnectorsWorkspace)
  * 集中管理插件列表、连接器实例、同步历史与离线快照、远程清单及弹窗抽屉生命周期。
  */
-import { getCurrentInstance, onUnmounted, ref } from 'vue'
+import { getCurrentInstance, onMounted, onUnmounted, ref } from 'vue'
 import { getBridge, onEvent } from '../../../../../bridge'
 import type {
   BiobankConnectorRecord,
@@ -25,6 +25,29 @@ export type ConnectorsWorkspaceTab = 'sources' | 'plugins' | 'snapshots'
 export interface BridgeResultLike {
   success?: boolean
   error?: string
+}
+
+export function formatBrowserLoginBadge(status?: BrowserLoginStatusResult): string {
+  if (!status) return '待扫码登录'
+  if (status.logged_in) {
+    if (typeof status.remaining_sec === 'number' && Number.isFinite(status.remaining_sec)) {
+      if (status.remaining_sec <= 0) {
+        return '登录已过期（30分钟失效）'
+      }
+      const mins = Math.floor(status.remaining_sec / 60)
+      return mins < 1 ? '已扫码就绪（剩余 <1 分钟）' : `已扫码就绪（剩余 ${mins} 分钟）`
+    }
+    return '已扫码就绪'
+  }
+  return status.expired ? '登录已过期（30分钟失效）' : '待扫码登录'
+}
+
+export function isBrowserLoginEffective(status?: BrowserLoginStatusResult): boolean {
+  if (!status?.logged_in) return false
+  if (typeof status.remaining_sec === 'number' && status.remaining_sec <= 0) {
+    return false
+  }
+  return true
 }
 
 export function hasBridgeError(res: BridgeResultLike | null | undefined): string | null {
@@ -102,6 +125,11 @@ export function useConnectorsWorkspace() {
     }
   }
 
+  async function refreshAllBrowserStatuses(): Promise<void> {
+    const browserConns = connectors.value.filter((c) => c.plugin_id === 'tencent_docs_browser')
+    await Promise.all(browserConns.map((c) => refreshBrowserStatus(c.id)))
+  }
+
   async function launchBrowserLogin(connector: BiobankConnectorRecord): Promise<void> {
     browserLoginConnectorId.value = connector.id
     try {
@@ -118,6 +146,7 @@ export function useConnectorsWorkspace() {
         [connector.id]: res,
       }
       if (res.logged_in) {
+        await refreshAllBrowserStatuses()
         appStore.showNotification(res.message || '扫码登录成功，可以点击「向导同步」读取表格', 'success')
       } else {
         appStore.showNotification(res.message || '未检测到已完成扫码登录，请重试', 'warning')
@@ -483,8 +512,27 @@ export function useConnectorsWorkspace() {
     }
   })
 
+  let expiryTimer: ReturnType<typeof setInterval> | null = null
+
   if (getCurrentInstance()) {
+    onMounted(() => {
+      expiryTimer = setInterval(() => {
+        const browserConns = connectors.value.filter((c) => c.plugin_id === 'tencent_docs_browser')
+        for (const conn of browserConns) {
+          const st = browserLoginStatusByConnectorId.value[conn.id]
+          if (!st?.logged_in) continue
+          const expMs = st.expires_at ? Date.parse(st.expires_at) : NaN
+          if ((Number.isFinite(expMs) && Date.now() >= expMs) || st.remaining_sec !== undefined) {
+            void refreshBrowserStatus(conn.id)
+          }
+        }
+      }, 30_000)
+    })
     onUnmounted(() => {
+      if (expiryTimer !== null) {
+        clearInterval(expiryTimer)
+        expiryTimer = null
+      }
       if (cleanupConnectorEvent) {
         cleanupConnectorEvent()
         cleanupConnectorEvent = null
@@ -508,6 +556,8 @@ export function useConnectorsWorkspace() {
     testingConnectorId,
     browserLoginConnectorId,
     browserLoginStatusByConnectorId,
+    formatBrowserLoginBadge,
+    isBrowserLoginEffective,
     selectedSnapshotRun,
     matchingPanels,
     schedulerStatus,
