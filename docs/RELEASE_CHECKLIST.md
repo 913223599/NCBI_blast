@@ -21,7 +21,9 @@
 
 ## 2. 发版前 6 项全栈质量门禁
 
-在根目录运行一键门禁（要求 6/6 全部退出码 0）：
+> **注**：日常开发提交与推送 Git 遵循**按影响面定向验证原则**（见 [AGENTS.md](../AGENTS.md) 与 [project-standards](../.agents/skills/project-standards/SKILL.md)），仅对涉及改动及关联模组进行验证，不对未涉及模组做全量回归；以下完整 6 项全栈 `npm run verify` 仅用于正式发版打包前或改动全局公共底座时执行。
+
+在根目录运行一键门禁（发版时要求 6/6 全部退出码 0）：
 
 ```powershell
 npm run verify

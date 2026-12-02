@@ -17,10 +17,21 @@ node scripts/sync_version.mjs --check
 ```
 
 ## 2. 提交前门禁与环境核查
-核查 [docs/RELEASE_CHECKLIST.md](../../../docs/RELEASE_CHECKLIST.md)、确认新文档已入 `docs/INDEX.md` 并执行：
+核查 [docs/RELEASE_CHECKLIST.md](../../../docs/RELEASE_CHECKLIST.md)、确认新文档已入 `docs/INDEX.md`，并按改动范围分级校验：
 
+### 日常提交与推送（按影响面定向自检）
 ```powershell
+git diff --name-only
 git ls-files config.json mail_config.json .idea        # 应无输出
+node scripts/sync_version.mjs --check                  # 校验版本一致性
+# 仅运行本次变更及受影响模组的静态检查与定向测试（规则见 project-standards 第 3 节）
+# 仅在新增或调整 Python 第三方依赖时执行：
+.\.venv\Scripts\python.exe src\utils\verify_and_install_deps.py --preflight-json
+```
+
+### 正式发版与打包前（全栈门禁）
+仅在改动公共底座（`src/core/`、全局配置/依赖）或准备执行桌面端安装包打包前跑全量门禁：
+```powershell
 .\.venv\Scripts\python.exe src\utils\verify_and_install_deps.py --preflight-json  # 须 ok=true, missing_core=[]
 npm run verify                                         # 离线无外网等效：powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify_all.ps1 -SkipLegacyScan
 ```

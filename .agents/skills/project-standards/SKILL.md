@@ -20,16 +20,49 @@ description: >-
 - **TS/JS 与兼容性**：生产代码禁 `any`、裸 `console.*`（改用 `createLogger()`）及原生 `Object.groupBy` / `Map.groupBy`（兼容 Node 20）。
 - **多语言与版本匹配**：`zh_CN` / `en_US` JSON 键名 1:1 对称；`three` 与 `@types/three` 主次版本一致；`electron-shell/main.js` 禁现旧名 `NCBI BLAST Pro`。
 
-## 3. 校验命令
-```powershell
-# 日常快速门禁
-ruff check src tests
-.\.venv\Scripts\pyright.exe -p pyrightconfig.ci.json
-.\.venv\Scripts\pyright.exe -p pyrightconfig.json
-$env:PYTHONPATH="."; $env:PYTHONUTF8="1"
-.\.venv\Scripts\python.exe -m pytest tests/test_repo_hygiene.py tests/test_static_safety_guards.py tests/test_core_layer_and_task_db.py -q
-Push-Location "src\web-next"; npm run lint:electron; npm run lint; npm run test -- --run; npm run build; Pop-Location
+## 3. 分层定向验证规范（提交前必读）
 
-# 全栈一键门禁
-npm run verify
+原则：**日常提交与推送 Git 仅针对本次改动涉及及可能影响的模组执行验证，不对未涉及模组做全量回归，避免重复耗时。**
+
+### 必选轻量基线（每次提交通用）
+```powershell
+git ls-files config.json mail_config.json .idea   # 须无输出
+node scripts/sync_version.mjs --check             # 若改版本号先用 --set / --bump 同步
 ```
+
+### 按改动影响面定向校验对照表
+先通过 `git diff --name-only` 确认本次变更范围，按命中的类别组合执行对应项（未命中类别跳过）：
+
+1. **仅前端模组 (`src/web-next/`)** — 跳过 Python `ruff`/`pyright`/`pytest`：
+   ```powershell
+   Push-Location "src\web-next"
+   npx vitest run <本次改动关联的 *.test.ts>
+   npm run lint
+   npm run build
+   Pop-Location
+   ```
+2. **仅 Electron 桌面壳 (`electron-shell/`)** — 跳过无关 Python 测试：
+   ```powershell
+   node --check electron-shell/<修改的脚本>.js
+   npm --prefix src/web-next run lint:electron
+   # 若改动了 preload.js 或 IPC 桥接契约，追加运行受影响的前端测试与 vue-tsc -b
+   ```
+3. **仅后端业务模组 (`src/backend/`、`src/analysis/`、`src/assembly/`、`src/phylo/`)** — 跳过前端 ESLint/Vitest/构建及无关测试套件：
+   ```powershell
+   ruff check <改动目录或文件>
+   # 仅改动 src/backend/{routes,services} 用 pyrightconfig.ci.json；涉及 src/core、analysis、assembly、phylo 等用 pyrightconfig.json
+   .\.venv\Scripts\pyright.exe -p pyrightconfig.ci.json
+   $env:PYTHONPATH="."; $env:PYTHONUTF8="1"
+   .\.venv\Scripts\python.exe -m pytest <对应模块的 tests/test_*.py> -q
+   # 如改动 HTTP 请求、压缩解压、core/routes 导入边界或依赖清单，追加对应守卫单测：
+   # tests/test_repo_hygiene.py tests/test_static_safety_guards.py tests/test_core_layer_and_task_db.py
+   ```
+4. **仅文档、规范或多语言词条 (`docs/`、`.agents/`、`src/resources/locales/`)** — 跳过前后端构建与无关测试：
+   ```powershell
+   .\.venv\Scripts\python.exe -m pytest tests/test_repo_hygiene.py -q
+   ```
+5. **公共底座重构或正式打包发版前**（改动 `src/core/`、`src/backend/api_server.py`、全局构建脚本/依赖清单，或准备发布桌面端安装包）：
+   ```powershell
+   .\.venv\Scripts\python.exe src\utils\verify_and_install_deps.py --preflight-json
+   npm run verify   # 无外网环境改用 scripts/verify_all.ps1 -SkipLegacyScan
+   ```
