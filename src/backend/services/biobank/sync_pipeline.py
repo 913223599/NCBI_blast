@@ -29,6 +29,7 @@ from .secret_store import BiobankSecretStore
 from .strain_sheet_normalizer import (
     ALL_STRAIN_SHEETS_ID,
     compute_normalized_fingerprint,
+    is_empty_shell_strain_record,
     is_strain_record_changed,
     merge_strain_metadata,
     normalize_strain_rows_detailed,
@@ -829,6 +830,172 @@ class BiobankSyncPipeline:
             },
         }
 
+    @staticmethod
+    def _collect_empty_shell_candidates(
+        conn: sqlite3.Connection,
+        connector_id: str,
+        seen: set[str],
+    ) -> List[Tuple[str, str, str]]:
+        """筛选归属指定连接器、未在本轮同步出现且无任何业务内容的空壳记录。"""
+        candidates: List[Tuple[str, str, str]] = []
+        rows = conn.execute(
+            """
+            SELECT id, name, accession, species, strain, source, host, collection_date,
+                   country, sequence, freezer_id, shelf_id, cabinet_id, drawer_id,
+                   sample_code, code_source, code_species, code_passage, metadata
+            FROM records
+            """
+        ).fetchall()
+        for rec in rows:
+            rid = str(rec["id"])
+            if rid in seen or not rec["metadata"]:
+                continue
+            try:
+                loaded_meta = json.loads(rec["metadata"])
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(loaded_meta, dict):
+                continue
+            remote_sync = loaded_meta.get("remoteSync")
+            if not isinstance(remote_sync, dict) or remote_sync.get("connectorId") != connector_id:
+                continue
+            if not is_empty_shell_strain_record(dict(rec)):
+                continue
+            sample_code = "" if rec["sample_code"] is None else str(rec["sample_code"]).strip()
+            name = "" if rec["name"] is None else str(rec["name"]).strip()
+            candidates.append((rid, sample_code, name))
+        return candidates
+
+    @staticmethod
+    def _query_referenced_values(
+        conn: sqlite3.Connection,
+        existing_tables: set[str],
+        table_name: str,
+        columns: Tuple[str, ...],
+        values: List[str],
+        *,
+        extra_where: str = "",
+    ) -> set[str]:
+        """分片查询关联表中已引用的 ID 或名称标识，避免超出 SQLite 参数上限。"""
+        if table_name not in existing_tables or not values:
+            return set()
+        found: set[str] = set()
+        select_clause = ", ".join(columns)
+        for idx in range(0, len(values), 200):
+            chunk = values[idx : idx + 200]
+            placeholders = ", ".join(["?"] * len(chunk))
+            predicates = " OR ".join(f"{col} IN ({placeholders})" for col in columns)
+            where_sql = f"({predicates})" if extra_where else predicates
+            if extra_where:
+                where_sql = f"{extra_where} AND {where_sql}"
+            params = tuple(chunk) * len(columns)
+            for row in conn.execute(
+                f"SELECT {select_clause} FROM {table_name} WHERE {where_sql}",
+                params,
+            ).fetchall():
+                for col_idx in range(len(columns)):
+                    val = row[col_idx]
+                    if val:
+                        found.add(str(val).strip())
+        return found
+
+    def _collect_external_sequence_refs(
+        self,
+        cand_ids: List[str],
+        cand_codes: List[str],
+    ) -> Tuple[set[str], set[str]]:
+        """只读检查同目录 sequences.db 是否存在与候选空壳关联的序列记录。"""
+        seq_db_path = self.db_path.parent / "sequences.db"
+        if not seq_db_path.is_file():
+            return set(), set()
+        seq_conn = sqlite3.connect(f"{seq_db_path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            tables = {
+                str(r[0])
+                for r in seq_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            ref_ids = self._query_referenced_values(seq_conn, tables, "sequences", ("sample_id",), cand_ids)
+            ref_codes = self._query_referenced_values(seq_conn, tables, "sequences", ("sample_code",), cand_codes)
+            return ref_ids, ref_codes
+        finally:
+            seq_conn.close()
+
+    def _prune_empty_remote_shell_records_with_conn(
+        self,
+        conn: sqlite3.Connection,
+        connector_id: str,
+        seen_record_ids: Optional[set[str]] = None,
+    ) -> int:
+        """安全清理归属指定连接器且零引用的远端空壳预留行。"""
+        candidates = self._collect_empty_shell_candidates(conn, connector_id, seen_record_ids or set())
+        if not candidates:
+            return 0
+
+        existing_tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        cand_ids = [item[0] for item in candidates]
+        cand_codes = sorted({item[1] for item in candidates if item[1]})
+        cand_tokens = sorted({tok for item in candidates for tok in (item[1], item[2]) if tok})
+
+        referenced_ids: set[str] = set()
+        referenced_tokens: set[str] = set()
+        referenced_ids |= self._query_referenced_values(
+            conn, existing_tables, "phage_host_assays", ("phage_sample_id", "host_strain_id"), cand_ids
+        )
+        referenced_tokens |= self._query_referenced_values(
+            conn, existing_tables, "phage_host_assays", ("phage_name", "host_name"), cand_tokens
+        )
+        for tbl, col in (("sample_analysis_links", "sample_id"), ("sample_batches", "sample_id")):
+            referenced_ids |= self._query_referenced_values(conn, existing_tables, tbl, (col,), cand_ids)
+        referenced_ids |= self._query_referenced_values(
+            conn, existing_tables, "biobank_attachments", ("entity_id",), cand_ids, extra_where="entity_type = 'sample'"
+        )
+        referenced_ids |= self._query_referenced_values(
+            conn, existing_tables, "preservation_batch_items", ("record_id",), cand_ids
+        )
+        referenced_tokens |= self._query_referenced_values(
+            conn, existing_tables, "preservation_batch_items", ("sample_code",), cand_codes
+        )
+
+        ext_ids, ext_tokens = self._collect_external_sequence_refs(cand_ids, cand_codes)
+        referenced_ids |= ext_ids
+        referenced_tokens |= ext_tokens
+
+        deletable_ids = [
+            rid
+            for rid, sample_code, name in candidates
+            if rid not in referenced_ids
+            and not (sample_code and sample_code in referenced_tokens)
+            and not (name and name in referenced_tokens)
+        ]
+        if not deletable_ids:
+            return 0
+
+        conn.executemany("DELETE FROM records WHERE id = ?", [(rid,) for rid in deletable_ids])
+        logger.info("已安全清理连接器 %s 的远端空壳预留行: %d 条", connector_id, len(deletable_ids))
+        return len(deletable_ids)
+
+    def prune_empty_remote_shell_records(
+        self,
+        connector_id: str,
+        seen_record_ids: Optional[set[str]] = None,
+    ) -> int:
+        """安全删除归属指定连接器、无任何外部引用且满足空壳判定的存量预留记录。"""
+        conn = self._connect()
+        try:
+            deleted = self._prune_empty_remote_shell_records_with_conn(
+                conn,
+                connector_id,
+                seen_record_ids=seen_record_ids,
+            )
+            if deleted > 0:
+                conn.commit()
+            return deleted
+        finally:
+            conn.close()
+
     def _apply_strain_records(
         self,
         conn: sqlite3.Connection,
@@ -842,8 +1009,8 @@ class BiobankSyncPipeline:
         existing_meta_by_id: Optional[Dict[str, Any]] = None,
         skip_unchanged_rows: bool = False,
         mark_missing_for_connector: bool = False,
-    ) -> Tuple[int, int, int, int, int]:
-        inserted = updated = conflict = skipped = missing_marked = 0
+    ) -> Tuple[int, int, int, int, int, int]:
+        inserted = updated = conflict = skipped = missing_marked = pruned_empty = 0
         seen_record_ids: set[str] = set()
         meta_map = existing_meta_by_id or {}
 
@@ -917,6 +1084,10 @@ class BiobankSyncPipeline:
                     updated += 1
                     continue
 
+            if is_empty_shell_strain_record(row):
+                skipped += 1
+                continue
+
             new_id = f"rec_{uuid.uuid4().hex[:12]}"
             seen_record_ids.add(new_id)
             merged_meta = merge_strain_metadata(
@@ -964,9 +1135,23 @@ class BiobankSyncPipeline:
             inserted += 1
 
         if mark_missing_for_connector:
-            for rec in conn.execute("SELECT id, metadata FROM records").fetchall():
+            pruned_empty = self._prune_empty_remote_shell_records_with_conn(
+                conn,
+                connector_id,
+                seen_record_ids=seen_record_ids,
+            )
+            for rec in conn.execute(
+                """
+                SELECT id, name, accession, species, strain, source, host, collection_date,
+                       country, sequence, freezer_id, shelf_id, cabinet_id, drawer_id,
+                       sample_code, code_source, code_species, code_passage, metadata
+                FROM records
+                """
+            ).fetchall():
                 rid = str(rec["id"])
                 if rid in seen_record_ids:
+                    continue
+                if is_empty_shell_strain_record(dict(rec)):
                     continue
                 raw_meta = rec["metadata"]
                 if not raw_meta:
@@ -991,7 +1176,7 @@ class BiobankSyncPipeline:
                     )
                     missing_marked += 1
 
-        return inserted, updated, conflict, skipped, missing_marked
+        return inserted, updated, conflict, skipped, missing_marked, pruned_empty
 
     def _lookup_sample_ids(self, conn: sqlite3.Connection) -> Dict[str, str]:
         lookup: Dict[str, str] = {}
@@ -1171,11 +1356,12 @@ class BiobankSyncPipeline:
                 )
             now = datetime.now().isoformat()
             missing_marked = 0
+            pruned_empty = 0
             if resolved_target == "strain_records":
                 diff_items, diff_counts, changed_ids, existing_meta = self._classify_strain_diff_detailed(
                     conn, normalized
                 )
-                inserted, updated, conflict, skipped, missing_marked = self._apply_strain_records(
+                inserted, updated, conflict, skipped, missing_marked, pruned_empty = self._apply_strain_records(
                     conn,
                     diff_items,
                     conflict_strategy,
@@ -1210,6 +1396,7 @@ class BiobankSyncPipeline:
                 "conflict_count": conflict,
                 "skipped_count": skipped,
                 "missing_marked_count": missing_marked,
+                "pruned_empty_count": pruned_empty,
             }
             snap_rel_path = self._write_snapshot(connector_id, run_id, dataset, normalized, summary)
 

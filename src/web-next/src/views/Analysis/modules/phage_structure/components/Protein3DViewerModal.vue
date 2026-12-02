@@ -5,8 +5,9 @@
  * - 动态按需 import('3dmol')（独立 vendor-3dmol chunk，未打开时不加载）
  * - 支持：当前任务本地 .pdb/.cif、AlphaFold DB (UniProt ID)、RCSB PDB (4位ID)、本地文件上传、离线示例结构
  */
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from '../../../../../locales'
+import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import { shouldSubmitOnEnter } from '../../../../../utils/ime'
 import {
   DEMO_HELIX_PDB,
@@ -401,8 +402,9 @@ function onDialogPointerUp(e: PointerEvent): void {
 function requestCloseDialog(): void {
   const dialog = dialogRef.value
   if (dialog && typeof dialog.close === 'function' && dialog.open) {
-    dialog.close('close')
+    safeCloseDialog(dialog, 'close')
   } else {
+    safeCloseDialog(dialog, 'close')
     handleDialogClose()
   }
 }
@@ -433,23 +435,33 @@ watch(
     if (isOpen) {
       errorMsg.value = ''
       highlightRangeInput.value = props.context?.defaultResidueRange || ''
-      if (!dialog.open) {
-        if (typeof dialog.showModal === 'function') {
-          dialog.showModal()
-        } else {
-          dialog.setAttribute('open', '')
-        }
-      }
+      safeShowModal(dialog)
       await loadTaskStructureList()
       if (selectedTaskFile.value) {
         await handleLoadTaskFile()
       }
-    } else if (dialog.open) {
+    } else if (dialog.open || dialog.hasAttribute('open')) {
       requestCloseDialog()
     }
   },
   { immediate: true }
 )
+
+onMounted(() => {
+  void nextTick(() => {
+    if (props.open && !dialogRef.value?.open) {
+      safeShowModal(dialogRef.value)
+    }
+  })
+})
+
+onActivated(() => {
+  void nextTick(() => {
+    if (props.open && !dialogRef.value?.open) {
+      safeShowModal(dialogRef.value)
+    }
+  })
+})
 
 onBeforeUnmount(() => {
   disposeViewer()

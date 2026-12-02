@@ -4,7 +4,7 @@
  * 基于原生 <dialog>（不附加冗余 role/aria-modal），按插件 manifest.config_schema 动态渲染表单，
  * 对密钥字段执行前端脱敏掩码隔离，并内置腾讯文档 OAuth2 授权跳转与 Code 换取流程。
  */
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onMounted, reactive, ref, watch } from 'vue'
 import { getBridge } from '../../../../../bridge'
 import type {
   BiobankConnectorRecord,
@@ -13,6 +13,7 @@ import type {
   ConnectorSavePayload,
 } from '../../../../../bridge/domains/biobankConnectors'
 import { useAppStore } from '../../../../../stores/app'
+import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import { shouldSubmitOnEnter } from '../../../../../utils/ime'
 import { createLogger } from '../../../../../utils/logger'
 import { hasBridgeError } from '../composables/useConnectorsWorkspace'
@@ -129,7 +130,7 @@ const pluginSetupGuide = computed<SetupGuideContent>(() => {
       title: '本地文件/目录同步填写引导',
       steps: [
         '1. 点击「浏览文件/目录」选择本地 .xlsx / .xls / .csv / .tsv 文件或包含表格的文件夹。',
-        '2. 保存后点击「向导同步」，系统会自动解析工作表并校验 14 位菌株编码与配型指标。',
+        '2. 保存后点击「向导同步」，系统会自动解析工作表并校验菌株编码与配型指标。',
       ],
     }
   }
@@ -207,24 +208,10 @@ function initFormFromProps(): void {
 }
 
 function syncDialogVisibility(open: boolean): void {
-  const dialog = dialogRef.value
-  if (!dialog) return
   if (open) {
-    if (!dialog.open) {
-      if (typeof dialog.showModal === 'function') {
-        dialog.showModal()
-      } else {
-        dialog.setAttribute('open', '')
-      }
-    }
-    return
-  }
-  if (dialog.open || dialog.hasAttribute('open')) {
-    if (typeof dialog.close === 'function') {
-      dialog.close('cancel')
-    } else {
-      dialog.removeAttribute('open')
-    }
+    safeShowModal(dialogRef.value)
+  } else {
+    safeCloseDialog(dialogRef.value, 'cancel')
   }
 }
 
@@ -239,6 +226,22 @@ watch(
   },
   { immediate: true }
 )
+
+onMounted(() => {
+  void nextTick(() => {
+    if (props.open && !dialogRef.value?.open) {
+      safeShowModal(dialogRef.value)
+    }
+  })
+})
+
+onActivated(() => {
+  void nextTick(() => {
+    if (props.open && !dialogRef.value?.open) {
+      safeShowModal(dialogRef.value)
+    }
+  })
+})
 
 function extractFileIdHint(rawFileId: string, rawDocUrl: string): string {
   const candidate = rawFileId.trim() || rawDocUrl.trim()

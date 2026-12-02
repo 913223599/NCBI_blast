@@ -8,6 +8,7 @@
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { getActivePinia } from 'pinia'
+import { safeCloseDialog, safeShowModal } from '../../utils/dialogHelper'
 import { shouldSubmitOnEnter } from '../../utils/ime'
 import { useI18n } from '../../locales'
 import { useTaskCenterStore } from '../../stores/taskCenter'
@@ -89,7 +90,7 @@ const commands = computed<PaletteCommand[]>(() => {
     { id: 'sub-strain-matching', label: t('strain.tool.matching.title'), group: t('palette.group_strain_tools'), keywords: 'matching host range eop spot od600 cocktail 配型谱 宿主谱 噬菌体', route: '/strain/matching' },
     { id: 'sub-strain-connectors', label: t('strain.tool.connectors.title'), group: t('palette.group_strain_tools'), keywords: 'tencent docs feishu connector plugin sync 腾讯文档 飞书 在线文档 插件', route: '/strain/connectors' },
     { id: 'sub-strain-analytics', label: t('strain.tool.analytics.title'), group: t('palette.group_strain_tools'), keywords: 'strain analytics stats coverage 统计 看板 覆盖率', route: '/strain/analytics' },
-    { id: 'sub-strain-taxonomy', label: t('strain.tool.taxonomy.title'), group: t('palette.group_strain_tools'), keywords: 'code lookup taxonomy dictionary 编码 字典 分类', route: '/strain/taxonomy' },
+    { id: 'sub-strain-taxonomy', label: t('strain.tool.taxonomy.title'), group: t('palette.group_strain_tools'), keywords: 'genus rules coding taxonomy preservation 属码 编码 保藏 规则 分类', route: '/strain/taxonomy' },
 
     // OtherTools 2 个二级子工具
     { id: 'sub-auto-mail', label: t('other.tool.mail_pipeline.title'), group: t('palette.group_automation_tools'), keywords: 'mail imap smtp word report 邮件 自动 注释 报告', route: '/automation/mail' },
@@ -132,9 +133,10 @@ watch(filteredCommands, () => {
 
 function closeDialog(): void {
   const dialog = dialogRef.value
-  if (dialog && typeof dialog.close === 'function') {
-    dialog.close('close')
+  if (dialog && typeof dialog.close === 'function' && dialog.open) {
+    safeCloseDialog(dialog, 'close')
   } else {
+    safeCloseDialog(dialog, 'close')
     handleDialogClose()
   }
 }
@@ -197,7 +199,7 @@ function handlePointerUp(event: PointerEvent): void {
   const dialog = dialogRef.value
   if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return
   if (pressedOutside && isPointerOutside(event, dialog)) {
-    dialog.close('close')
+    closeDialog()
   }
   pressedOutside = false
 }
@@ -208,11 +210,12 @@ watch(
     await nextTick()
     const dialog = dialogRef.value
     if (!dialog) return
-    if (val && !dialog.open && typeof dialog.showModal === 'function') {
-      dialog.showModal()
-      searchInputRef.value?.focus()
-    } else if (!val && dialog.open && typeof dialog.close === 'function') {
-      dialog.close('close')
+    if (val) {
+      if (safeShowModal(dialog)) {
+        searchInputRef.value?.focus()
+      }
+    } else {
+      safeCloseDialog(dialog, 'close')
     }
   }
 )
@@ -222,8 +225,7 @@ onMounted(() => {
   if (!dialog) return
   dialog.addEventListener('pointerdown', handlePointerDown)
   dialog.addEventListener('pointerup', handlePointerUp)
-  if (props.open && !dialog.open && typeof dialog.showModal === 'function') {
-    dialog.showModal()
+  if (props.open && safeShowModal(dialog)) {
     searchInputRef.value?.focus()
   }
 })

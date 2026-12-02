@@ -5,8 +5,9 @@
  * - 原生 <dialog> + showModal() + closedby="any" + pointerdown/pointerup 回退
  * - 关闭时立即重置 dialog.returnValue = ''
  */
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { apiGet } from '../../bridge/electron-bridge'
+import { safeCloseDialog, safeShowModal } from '../../utils/dialogHelper'
 import { notifyUser } from '../../utils/notify'
 import { useI18n } from '../../locales'
 import { createLogger } from '../../utils/logger'
@@ -118,9 +119,10 @@ function copyAllBibtex(): void {
 
 function closeDialog(): void {
   const dialog = dialogRef.value
-  if (dialog && typeof dialog.close === 'function') {
-    dialog.close('close')
+  if (dialog && typeof dialog.close === 'function' && dialog.open) {
+    safeCloseDialog(dialog, 'close')
   } else {
+    safeCloseDialog(dialog, 'close')
     handleDialogClose()
   }
 }
@@ -153,7 +155,7 @@ function handlePointerUp(event: PointerEvent): void {
   const dialog = dialogRef.value
   if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return
   if (pressedOutside && isPointerOutside(event, dialog)) {
-    dialog.close('close')
+    closeDialog()
   }
   pressedOutside = false
 }
@@ -168,12 +170,13 @@ watch(
     await nextTick()
     const dialog = dialogRef.value
     if (!dialog) return
-    if (val && !dialog.open && typeof dialog.showModal === 'function') {
-      dialog.showModal()
-    } else if (!val && dialog.open) {
-      dialog.close('close')
+    if (val) {
+      safeShowModal(dialog)
+    } else {
+      safeCloseDialog(dialog, 'close')
     }
-  }
+  },
+  { immediate: true }
 )
 
 onMounted(() => {
@@ -183,10 +186,16 @@ onMounted(() => {
   dialog.addEventListener('pointerup', handlePointerUp)
   if (props.open) {
     void loadCitations()
-    if (!dialog.open && typeof dialog.showModal === 'function') {
-      dialog.showModal()
-    }
+    safeShowModal(dialog)
   }
+})
+
+onActivated(() => {
+  void nextTick(() => {
+    if (props.open && !dialogRef.value?.open) {
+      safeShowModal(dialogRef.value)
+    }
+  })
 })
 
 onUnmounted(() => {

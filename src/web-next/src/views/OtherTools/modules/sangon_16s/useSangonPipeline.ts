@@ -7,6 +7,7 @@ import { useRouter } from 'vue-router'
 import { getBridge } from '../../../../bridge'
 import { useAppStore } from '../../../../stores/app'
 import { useStrainStore, type PreservationDraftItem } from '../../../../stores/strain'
+import { createLogger } from '../../../../utils/logger'
 import type { MailDraftPayload } from '../../components/MailComposeModal.vue'
 import type { CleanupOption } from '../../components/CleanupDialog.vue'
 import type {
@@ -36,6 +37,7 @@ export { isProcessingStatus, normalizeOrderKeyFrontend, statusLabel }
 
 const API = '/api/other_tools/sangon_16s'
 const MAIL_API = '/api/other_tools/mail_pipeline'
+const logger = createLogger('SangonPipeline')
 
 interface OrderResultsResponse {
   headers?: string[]
@@ -588,6 +590,7 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
 
     sendingToPreservation.value = true
     let seqMap: Record<string, string> = {}
+    let seqExtractWarning = ''
     try {
       const bridge = getBridge()
       if (typeof bridge.extractSangonSequences === 'function') {
@@ -595,12 +598,34 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
           order_dir_name: selectedOrder.value.dir_name,
           query_titles: pickedRows.map((r) => _rowQueryKey(r)),
         })
-        seqMap = res?.sequences ?? {}
+        if (!res || res.success === false || res.error) {
+          const reason = res?.error || '后端返回提取失败状态'
+          logger.warn('生工 16S 序列提取失败', {
+            orderDir: selectedOrder.value.dir_name,
+            reason,
+          })
+          seqExtractWarning = reason
+        } else {
+          seqMap = res.sequences ?? {}
+        }
       }
-    } catch {
+    } catch (err) {
+      const reason = extractErrorMessage(err) || '网络或接口调用异常'
+      logger.warn('生工 16S 序列提取异常', {
+        orderDir: selectedOrder.value.dir_name,
+        error: reason,
+      })
+      seqExtractWarning = reason
       seqMap = {}
     } finally {
       sendingToPreservation.value = false
+    }
+
+    if (seqExtractWarning) {
+      appStore.showNotification(
+        `生工 16S 序列提取失败（${seqExtractWarning}），已先带入菌株信息，请在工作台核对序列`,
+        'warning'
+      )
     }
 
     const orderPrefix = selectedOrder.value.order_no || selectedOrder.value.dir_name

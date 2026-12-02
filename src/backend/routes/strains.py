@@ -33,9 +33,6 @@ class FreezerRequest(BaseModel):
 class RecordRequest(BaseModel):
     data: dict
 
-class TaxonomySyncRequest(BaseModel):
-    species_name: str
-
 # ─── 核心逻辑：缓存失效 ────────────────────────────────
 
 def invalidate_cache():
@@ -148,16 +145,6 @@ async def save_records_batch(req: dict, x_client_id: Optional[str] = Header(None
         await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
     return {"success": success}
 
-@router.post("/api/strain/sys_config/codeLookup")
-async def save_code_lookup(req: dict, x_client_id: Optional[str] = Header(None, alias="X-Client-ID")):
-    from ...backend.strain_db import get_strain_db_manager
-    invalidate_cache()
-    success = get_strain_db_manager().save_sys_config('codeLookup', req)
-    if success and x_client_id:
-        # 词典变更只广播 dictionary 信号，避免触发全量 strains 重载循环
-        await broadcaster.broadcast("data_updated", {"module": "dictionary"}, exclude_id=x_client_id)
-    return {"success": success}
-
 @router.post("/api/strain/clear")
 async def strain_clear_all(x_client_id: Optional[str] = Header(None, alias="X-Client-ID")):
     from ...backend.strain_db import get_strain_db_manager
@@ -193,11 +180,6 @@ async def delete_sequence(seq_id: str):
     from ...backend.sequence_db import get_sequence_db_manager
     success = get_sequence_db_manager().delete_sequence(seq_id)
     return {"success": success}
-
-@router.post("/api/taxonomy/sync")
-async def sync_taxonomy(req: TaxonomySyncRequest):
-    from ..services.taxonomy_sync_service import get_taxonomy_sync_service
-    return get_taxonomy_sync_service().sync_taxonomy_from_name(req.species_name)
 
 @router.post("/api/strains/import_paths")
 async def import_strains_from_paths(req: dict, x_client_id: Optional[str] = Header(None, alias="X-Client-ID")):

@@ -147,7 +147,7 @@ class StrainDBManager:
                 )
             ''')
 
-            # 5. 系统配置表 - 存储编码字典等全局设置
+            # 5. 系统配置表 - 存储通用全局设置
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS sys_config (
                     key TEXT PRIMARY KEY,
@@ -293,7 +293,7 @@ class StrainDBManager:
             return False
 
     def save_record(self, record_data):
-        """保存或更新样本记录 (适应 14 位编号系统)"""
+        """保存或更新样本记录"""
         return self.save_records_batch([record_data])
 
     def save_records_batch(self, records_list):
@@ -504,12 +504,8 @@ class StrainDBManager:
                 """
             )
             records = [self._row_to_record_dict(row, include_sequence=False) for row in cursor.fetchall()]
-            # 加载系统配置
-            cursor.execute('SELECT * FROM sys_config WHERE key = "codeLookup"')
-            row = cursor.fetchone()
-            code_lookup = json.loads(row['value']) if row and row['value'] else None
 
-            return {'freezers': freezers, 'records': records, 'codeLookup': code_lookup}
+            return {'freezers': freezers, 'records': records}
         except Exception as e:
             self.logger.error(f"Error loading data: {e}")
             return {'freezers': [], 'records': []}

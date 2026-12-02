@@ -5,7 +5,7 @@
  * Step 2: 拉取并预览差异、自动识别表头与列映射微调、增改冲突统计
  * Step 3: 冲突策略选择并事务写入本地库 + 落盘离线快照
  */
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onMounted, reactive, ref, watch } from 'vue'
 import { getBridge } from '../../../../../bridge'
 import type {
   BiobankConnectorRecord,
@@ -16,6 +16,7 @@ import type {
 } from '../../../../../bridge/domains/biobankConnectors'
 import type { MatchingPanel } from '../../../../../bridge/domains/biobankMatching'
 import { useAppStore } from '../../../../../stores/app'
+import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import { hasBridgeError } from '../composables/useConnectorsWorkspace'
 
 type TargetType = 'matching_assays' | 'strain_records'
@@ -143,24 +144,10 @@ function clearColumnMapping(): void {
 }
 
 function syncDialogVisibility(open: boolean): void {
-  const dialog = dialogRef.value
-  if (!dialog) return
   if (open) {
-    if (!dialog.open) {
-      if (typeof dialog.showModal === 'function') {
-        dialog.showModal()
-      } else {
-        dialog.setAttribute('open', '')
-      }
-    }
-    return
-  }
-  if (dialog.open || dialog.hasAttribute('open')) {
-    if (typeof dialog.close === 'function') {
-      dialog.close('cancel')
-    } else {
-      dialog.removeAttribute('open')
-    }
+    safeShowModal(dialogRef.value)
+  } else {
+    safeCloseDialog(dialogRef.value, 'cancel')
   }
 }
 
@@ -222,6 +209,22 @@ watch(
   },
   { immediate: true }
 )
+
+onMounted(() => {
+  void nextTick(() => {
+    if (props.open && !dialogRef.value?.open) {
+      safeShowModal(dialogRef.value)
+    }
+  })
+})
+
+onActivated(() => {
+  void nextTick(() => {
+    if (props.open && !dialogRef.value?.open) {
+      safeShowModal(dialogRef.value)
+    }
+  })
+})
 
 function buildMappingPayload(): Record<string, unknown> | undefined {
   if (targetType.value === 'matching_assays' && layoutMode.value === 'wide_matrix') {

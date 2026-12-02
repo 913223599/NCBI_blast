@@ -105,7 +105,6 @@ describe('Phase 1 UI 显性 Bug 守护测试', () => {
           BatchImportDialog: true,
           SampleDetailDialog: true,
           KeyboardShortcutsHelp: true,
-          CodeLookupManager: true,
         },
       },
     })
@@ -122,6 +121,22 @@ describe('Phase 1 UI 显性 Bug 守护测试', () => {
     wrapper.vm.showStrain = true
     await flushPromises()
     expect(wrapper.find('.stub-add-dialog').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('TaxonomyModule 应直接渲染 GenusRulesPanel', async () => {
+    setActivePinia(createPinia())
+    const TaxonomyModule = (await import('../Strain/modules/taxonomy/TaxonomyModule.vue')).default
+    const wrapper = mount(TaxonomyModule, {
+      global: {
+        stubs: {
+          GenusRulesPanel: { template: '<div class="stub-genus-rules" />' },
+        },
+      },
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="genus-rules-panel"]').exists()).toBe(true)
+    expect(wrapper.find('.stub-genus-rules').exists()).toBe(true)
     wrapper.unmount()
   })
 })

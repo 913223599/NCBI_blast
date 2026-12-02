@@ -2,7 +2,8 @@
 /**
  * PreservationWorkbenchModal - 新规则菌毒种批量保藏与算号工作台
  */
-import { nextTick, ref, watch } from 'vue'
+import { nextTick, onActivated, onMounted, ref, watch } from 'vue'
+import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import { shouldSubmitOnEnter } from '../../../../../utils/ime'
 import { usePreservationWorkbench } from '../composables/usePreservationWorkbench'
 
@@ -51,18 +52,10 @@ const {
 } = usePreservationWorkbench(() => props.open)
 
 function syncDialogVisibility(isOpen: boolean): void {
-  const dialog = dialogRef.value
-  if (!dialog) return
   if (isOpen) {
-    if (!dialog.open) {
-      if (typeof dialog.showModal === 'function') dialog.showModal()
-      else dialog.setAttribute('open', '')
-    }
-    return
-  }
-  if (dialog.open || dialog.hasAttribute('open')) {
-    if (typeof dialog.close === 'function') dialog.close('cancel')
-    else dialog.removeAttribute('open')
+    safeShowModal(dialogRef.value)
+  } else {
+    safeCloseDialog(dialogRef.value, 'cancel')
   }
 }
 
@@ -74,6 +67,22 @@ watch(
   },
   { immediate: true }
 )
+
+onMounted(() => {
+  void nextTick(() => {
+    if (props.open && !dialogRef.value?.open) {
+      safeShowModal(dialogRef.value)
+    }
+  })
+})
+
+onActivated(() => {
+  void nextTick(() => {
+    if (props.open && !dialogRef.value?.open) {
+      safeShowModal(dialogRef.value)
+    }
+  })
+})
 
 function handleManualEnter(ev: KeyboardEvent): void {
   if (!shouldSubmitOnEnter(ev)) return

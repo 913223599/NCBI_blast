@@ -350,7 +350,7 @@ export const routes: RouteRecordRaw[] = [
     name: 'strain_taxonomy',
     component: () => import('../views/StrainView.vue'),
     meta: {
-      title: '编码词典与分类规范',
+      title: '属码与保藏规则',
       titleKey: 'strain.tool.taxonomy.title',
       stage: '菌毒种管理',
       stageKey: 'nav.stage.strain',

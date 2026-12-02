@@ -6,7 +6,7 @@
  * - 区块 B：液体生长曲线 OD600（CSV 批量解析 / 逐行编辑 / 内联 SVG 曲线绘图 / AUC 与抑制率回写）
  * - 区块 C：本地实验原始资料归档（上传 / 缩略图预览 / 下载 / 确认删除）
  */
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onMounted, ref, watch } from 'vue'
 import { getBridge } from '../../../../../bridge'
 import type {
   BiobankAttachmentItem,
@@ -14,6 +14,7 @@ import type {
 } from '../../../../../bridge/domains/biobankMatching'
 import { useConfirmDialog } from '../../../../../composables/useConfirmDialog'
 import { useAppStore } from '../../../../../stores/app'
+import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import { createLogger } from '../../../../../utils/logger'
 import { mapSpotGradeToScore, type EditingCellDraft } from '../composables/useMatchingWorkspace'
 
@@ -132,26 +133,30 @@ watch(
     }
 
     await nextTick()
-    const dialog = dialogRef.value
-    if (!dialog) return
     if (val) {
-      if (!dialog.open) {
-        if (typeof dialog.showModal === 'function') {
-          dialog.showModal()
-        } else {
-          dialog.setAttribute('open', '')
-        }
-      }
-    } else if (dialog.open || dialog.hasAttribute('open')) {
-      if (typeof dialog.close === 'function') {
-        dialog.close()
-      } else {
-        dialog.removeAttribute('open')
-      }
+      safeShowModal(dialogRef.value)
+    } else {
+      safeCloseDialog(dialogRef.value)
     }
   },
   { immediate: true }
 )
+
+onMounted(() => {
+  void nextTick(() => {
+    if (props.modelValue && !dialogRef.value?.open) {
+      safeShowModal(dialogRef.value)
+    }
+  })
+})
+
+onActivated(() => {
+  void nextTick(() => {
+    if (props.modelValue && !dialogRef.value?.open) {
+      safeShowModal(dialogRef.value)
+    }
+  })
+})
 
 function handleDialogClose(): void {
   if (props.modelValue) {

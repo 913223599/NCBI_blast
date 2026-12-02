@@ -801,3 +801,208 @@ def test_normalizer_v2_semantics_blank_rows_genus_map_and_sequence_type(tmp_path
     assert rec1_after["sequence_type"] == "DNA"
     sql.close()
 
+
+def test_empty_shell_placeholder_guard_and_safe_prune_with_scheduler(tmp_path: Path) -> None:
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.connectors.base import TabularDataset
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.strain_sheet_normalizer import (
+        ALL_STRAIN_SHEETS_ID,
+        NORMALIZER_SCHEMA_VERSION,
+        is_empty_shell_strain_record,
+        normalize_strain_rows_detailed,
+    )
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.services.biobank.sync_scheduler import BiobankSyncScheduler
+    from src.backend.strain_db import StrainDBManager
+
+    assert NORMALIZER_SCHEMA_VERSION == "v2"
+
+    # 1. 带占位符(-/无/N/A)与 name==sample_code 的预留空行应在清洗期被直接拦截
+    ds = TabularDataset(
+        headers=["编号", "名称", "标识", "种名", "保存位置", "最适培养温度"],
+        rows=[
+            ["QDBA0153", "QDBA0153", "-", "-", "QDBA-AE-61~63", "-"],
+            ["QDBA0154", "无", "-", "N/A", "QDBA-AE-64~66", "无"],
+            ["QDBA0001", "QDBA0001", "-", "Aeromonas hydrophila", "QDBA-AA-01~03", "28℃"],
+        ],
+    )
+    normalized, clean_stats = normalize_strain_rows_detailed(ds)
+    assert len(normalized) == 1
+    assert normalized[0]["sample_code"] == "QDBA0001"
+    assert clean_stats["skipped_blank_rows"] == 2
+
+    # 2. 纯函数 is_empty_shell_strain_record 边界校验
+    shell_base = {
+        "name": "QDBA0153",
+        "sample_code": "QDBA0153",
+        "species": None,
+        "sequence_type": "DNA",
+        "code_source": "-",
+        "metadata": json.dumps(
+            {
+                "genusCode": "QDBA",
+                "genusName": "气单胞菌属",
+                "sourceSheet": "QDBA",
+                "rawLocation": "QDBA-AE-61~63",
+                "boxCode": "AE",
+                "slotRange": "61~63",
+                "sourceFlag": "-",
+                "sourceFlagLabel": "自采常规来源",
+                "remoteSync": {
+                    "connectorId": "conn_test",
+                    "missingFromRemote": True,
+                },
+            },
+            ensure_ascii=False,
+        ),
+    }
+    assert is_empty_shell_strain_record(shell_base) is True
+    assert is_empty_shell_strain_record({**shell_base, "species": "Vibrio sp."}) is False
+    assert is_empty_shell_strain_record({**shell_base, "name": "CustomName"}) is False
+    assert is_empty_shell_strain_record({**shell_base, "code_source": "B"}) is False
+    assert is_empty_shell_strain_record({**shell_base, "freezer_id": "f1"}) is False
+    assert is_empty_shell_strain_record(
+        {**shell_base, "metadata": {"genusCode": "QDBA", "customNote": "keep"}}
+    ) is False
+
+    # 3. 存量空壳自动清理 + 外键/跨库序列/自定义键保护 + 真实失联软标记保留
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path).cleanup()
+    seq_db = SequenceDBManager(tmp_path / "sequences.db")
+
+    xlsx_path = _build_minimal_xlsx(tmp_path / "workbook.xlsx", _sample_workbook_sheets(include_zj=True))
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins"),
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    connector = pipeline.create_connector(
+        {
+            "plugin_id": "local_file_sync",
+            "name": "空壳清理测试连接器",
+            "target_type": "strain_records",
+            "config": {"path": str(xlsx_path)},
+        }
+    )
+    cid = connector["id"]
+    pipeline.commit_sync(cid, sheet_id=ALL_STRAIN_SHEETS_ID)
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    shell_meta_missing = json.dumps(
+        {
+            "genusCode": "QDBA",
+            "genusName": "气单胞菌属",
+            "sourceSheet": "QDBA",
+            "rawLocation": "QDBA-AE-61~63",
+            "boxCode": "AE",
+            "slotRange": "61~63",
+            "remoteSync": {"connectorId": cid, "missingFromRemote": True},
+        },
+        ensure_ascii=False,
+    )
+    shell_meta_other = json.dumps(
+        {
+            "genusCode": "QDBA",
+            "remoteSync": {"connectorId": "other_conn", "missingFromRemote": False},
+        },
+        ensure_ascii=False,
+    )
+    shell_meta_custom = json.dumps(
+        {
+            "genusCode": "QDBA",
+            "customLabNote": "manual-keep",
+            "remoteSync": {"connectorId": cid, "missingFromRemote": True},
+        },
+        ensure_ascii=False,
+    )
+
+    insert_rows = [
+        ("rec_shell_del_1", "QDBA0153", "QDBA0153", "DNA", shell_meta_missing),
+        ("rec_shell_del_2", "QDBA0154", "QDBA0154", "DNA", shell_meta_missing),
+        ("rec_shell_seq_prot", "QDBA0155", "QDBA0155", "DNA", shell_meta_missing),
+        ("rec_shell_assay_prot", "QDBA0156", "QDBA0156", "DNA", shell_meta_missing),
+        ("rec_shell_batch_prot", "QDBA0157", "QDBA0157", "DNA", shell_meta_missing),
+        ("rec_shell_custom_prot", "QDBA0158", "QDBA0158", "DNA", shell_meta_custom),
+        ("rec_shell_other_conn", "QDBA0159", "QDBA0159", "DNA", shell_meta_other),
+    ]
+    conn.executemany(
+        """
+        INSERT INTO records (id, name, sample_code, sample_type, sequence_type, metadata, added_at)
+        VALUES (?, ?, ?, 'Bacteria', ?, ?, '2026-12-01T00:00:00Z')
+        """,
+        insert_rows,
+    )
+    conn.execute(
+        """
+        INSERT INTO phage_host_assays (id, phage_sample_id, host_strain_id, host_name)
+        VALUES ('assay_prot_1', 'rec_phage', 'rec_shell_assay_prot', 'QDBA0156')
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO sample_batches (id, sample_id, batch_code)
+        VALUES ('batch_prot_1', 'rec_shell_batch_prot', 'B01')
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    assert seq_db.save_sequence(
+        {
+            "id": "seq_prot_1",
+            "sampleId": "rec_shell_seq_prot",
+            "sampleCode": "QDBA0155",
+            "seqType": "16S",
+            "title": "QDBA0155",
+            "sequence": "ATCGATCG",
+        }
+    )
+
+    # 3a. 指纹不变的调度轮询应触发空壳清理并发送通知事件
+    sync_events: List[Dict[str, Any]] = []
+
+    async def _on_synced(payload: Dict[str, Any]) -> None:
+        sync_events.append(payload)
+
+    scheduler = BiobankSyncScheduler(pipeline=pipeline, on_synced=_on_synced)
+    chk_res = asyncio.run(scheduler.check_connector_now(cid, force_refresh=True))
+    assert chk_res["status"] == "unchanged"
+    assert chk_res["pruned_empty_count"] == 2
+    assert len(sync_events) == 1
+    assert sync_events[0]["pruned_empty_count"] == 2
+
+    conn = sqlite3.connect(db_path)
+    remaining_ids = {r[0] for r in conn.execute("SELECT id FROM records").fetchall()}
+    assert "rec_shell_del_1" not in remaining_ids
+    assert "rec_shell_del_2" not in remaining_ids
+    assert {"rec_shell_seq_prot", "rec_shell_assay_prot", "rec_shell_batch_prot", "rec_shell_custom_prot", "rec_shell_other_conn"} <= remaining_ids
+
+    # 3b. 再次插入新空壳并移除 ZJ0001 执行全量同步：空壳被清理、ZJ0001 保留并软标记
+    conn.execute(
+        """
+        INSERT INTO records (id, name, sample_code, sample_type, sequence_type, metadata, added_at)
+        VALUES ('rec_shell_del_3', 'QDBA0160', 'QDBA0160', 'Bacteria', 'DNA', ?, '2026-12-01T00:00:00Z')
+        """,
+        (shell_meta_missing,),
+    )
+    conn.commit()
+    conn.close()
+
+    _build_minimal_xlsx(tmp_path / "workbook.xlsx", _sample_workbook_sheets(include_zj=False))
+    run_full = pipeline.commit_sync(cid, sheet_id=ALL_STRAIN_SHEETS_ID)
+    assert run_full["diff_summary"]["pruned_empty_count"] == 1
+    assert run_full["diff_summary"]["missing_marked_count"] == 1
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    assert conn.execute("SELECT 1 FROM records WHERE id='rec_shell_del_3'").fetchone() is None
+    zj_row = conn.execute("SELECT metadata FROM records WHERE sample_code='ZJ0001'").fetchone()
+    assert zj_row is not None
+    assert json.loads(zj_row["metadata"])["remoteSync"]["missingFromRemote"] is True
+    conn.close()
+
+

@@ -188,7 +188,6 @@
 |   |   |-- hash_checker.py
 |   |   |-- help_manager.py
 |   |   |-- taxonomy_provider.py
-|   |   |-- taxonomy_sync_service.py
 |   |   |-- ui_translation_manager.py
 |   |   |-- universal_parser.py
 |   |   \-- __init__.py
@@ -237,7 +236,6 @@
 |   |   |   |   |   |   \-- StrainListToolbar.vue
 |   |   |   |   |   |-- AddFreezerDialog.vue
 |   |   |   |   |   |-- BatchImportDialog.vue
-|   |   |   |   |   |-- CodeLookupManager.vue
 |   |   |   |   |   |-- DragDropOverlay.vue
 |   |   |   |   |   |-- EditFreezerDialog.vue
 |   |   |   |   |   |-- Freezer3DView.vue
@@ -245,7 +243,6 @@
 |   |   |   |   |   |-- FreezerSidebar.vue
 |   |   |   |   |   |-- KeyboardShortcutsHelp.vue
 |   |   |   |   |   |-- PositionActionsMenu.vue
-|   |   |   |   |   |-- SampleCodeInput.vue
 |   |   |   |   |   |-- SampleDetailDialog.vue
 |   |   |   |   |   |-- SampleEntryDialog.vue
 |   |   |   |   |   |-- SamplePositionBanner.vue
@@ -269,10 +266,6 @@
 |   |   |   |   |-- useBlastDetailViewer.ts
 |   |   |   |   |-- useBlastResultHandler.ts
 |   |   |   |   |-- useBlastTaskManager.ts
-|   |   |   |   |-- useCodeGenerator.ts
-|   |   |   |   |-- useCodeLookup.ts
-|   |   |   |   |-- useSerialCounter.ts
-|   |   |   |   |-- useTaxonomySync.ts
 |   |   |   |   \-- useTree.ts
 |   |   |   |-- core
 |   |   |   |   \-- tree
@@ -395,8 +388,6 @@
 |   |   |   |           |-- tips.txt
 |   |   |   |           |-- tree.txt
 |   |   |   |           \-- yarn.lock
-|   |   |   |-- data
-|   |   |   |   \-- builtinCodes.ts
 |   |   |   |-- locales
 |   |   |   |   \-- index.ts
 |   |   |   |-- router
@@ -414,8 +405,6 @@
 |   |   |   |   |-- blast.ts
 |   |   |   |   |-- sequence.ts
 |   |   |   |   \-- strain.ts
-|   |   |   |-- types
-|   |   |   |   \-- codeSystem.ts
 |   |   |   |-- utils
 |   |   |   |   |-- mockStrainData.ts
 |   |   |   |   \-- storage.ts
@@ -1551,7 +1540,6 @@
 |-- .gitignore
 |-- build.bat
 |-- build_release.py
-|-- codelookup_debug.json
 |-- config.json
 |-- copy_component.py
 |-- dev.bat

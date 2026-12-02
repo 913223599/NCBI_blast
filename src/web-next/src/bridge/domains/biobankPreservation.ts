@@ -261,6 +261,6 @@ export const biobankPreservationDomain = {
     success?: boolean
     error?: string
   }> {
-    return await apiPost('/api/other-tools/sangon_16s/extract-sequences', payload)
+    return await apiPost('/api/other_tools/sangon_16s/extract-sequences', payload)
   },
 }

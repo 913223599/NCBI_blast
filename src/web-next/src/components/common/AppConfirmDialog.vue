@@ -9,6 +9,7 @@
  */
 import { ref, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { useConfirmDialog } from '../../composables/useConfirmDialog'
+import { safeCloseDialog, safeShowModal } from '../../utils/dialogHelper'
 import { shouldSubmitOnEnter } from '../../utils/ime'
 import { useI18n } from '../../locales'
 
@@ -38,7 +39,7 @@ function handlePointerUp(event: PointerEvent): void {
   const dialog = dialogRef.value
   if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return
   if (pressedOutside && isPointerOutside(event, dialog)) {
-    dialog.close('cancel')
+    safeCloseDialog(dialog, 'cancel')
   }
   pressedOutside = false
 }
@@ -50,7 +51,7 @@ function onPromptKeydown(event: KeyboardEvent): void {
     return
   }
   event.preventDefault()
-  dialogRef.value?.close('confirm')
+  safeCloseDialog(dialogRef.value, 'confirm')
 }
 
 function handleDialogClose(): void {
@@ -74,11 +75,9 @@ watch(activeRequest, async (req) => {
   const dialog = dialogRef.value
   if (!dialog) return
   if (req) {
-    if (!dialog.open && typeof dialog.showModal === 'function') {
-      dialog.showModal()
-    }
-  } else if (dialog.open) {
-    dialog.close('cancel')
+    safeShowModal(dialog)
+  } else {
+    safeCloseDialog(dialog, 'cancel')
   }
 })
 

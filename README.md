@@ -1,6 +1,6 @@
 # NCBI Bio-Station | 生物序列与基因组分析工作站
 
-当前版本：**v2.5.0**（版本单一事实源见 [version.json](version.json)）
+当前版本：**v2.5.1**（版本单一事实源见 [version.json](version.json)）
 
 NCBI Bio-Station 是一套面向微生物学与基因组学实验室的跨平台本地生物计算工作站。系统采用 **Electron 35 桌面容器 + Vue 3.5 / TypeScript / Vite 7 前端 + FastAPI / Uvicorn 异步后端 + 本地 / WSL2 生信与推理栈** 分层架构，覆盖序列比对、基因组拼接、结构与功能注释、前噬菌体边界发现、噬菌体结构与尾型预测、泛基因组分析、科研绘图导出、菌毒种保藏与配型管理及实验室自动化流水线。
 

@@ -388,17 +388,29 @@ def test_dead_zombie_modules_and_backend_maintenance_scripts_cleaned():
         "quick_fix_component.py",
     ):
         assert not (PROJECT_ROOT / "tools" / obsolete_tool).exists()
-    for legacy_script in (
+    for kept_script in (
         "cleanup_translations.py",
         "diag_db.py",
+    ):
+        assert not (PROJECT_ROOT / "src" / "backend" / kept_script).exists()
+        assert (PROJECT_ROOT / "scripts" / "maintenance" / kept_script).is_file()
+    for removed_script in (
         "fully_restore_config.py",
         "populate.py",
         "populate_pathogens.py",
         "restore_sources.py",
         "upgrade_dictionaries.py",
     ):
-        assert not (PROJECT_ROOT / "src" / "backend" / legacy_script).exists()
-        assert (PROJECT_ROOT / "scripts" / "maintenance" / legacy_script).is_file()
+        assert not (PROJECT_ROOT / "src" / "backend" / removed_script).exists()
+        assert not (PROJECT_ROOT / "scripts" / "maintenance" / removed_script).exists()
+    for removed_legacy_file in (
+        "src/backend/services/taxonomy_sync_service.py",
+        "src/web-next/src/components/strain/CodeLookupManager.vue",
+        "src/web-next/src/components/strain/SampleCodeInput.vue",
+        "src/web-next/src/data/builtinCodes.ts",
+        "src/web-next/src/composables/useCodeLookup.ts",
+    ):
+        assert not (PROJECT_ROOT / removed_legacy_file).exists()
 
 
 def test_no_large_binaries_or_third_party_quast_tracked_in_git():

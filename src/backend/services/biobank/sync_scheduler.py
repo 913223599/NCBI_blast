@@ -263,6 +263,10 @@ class BiobankSyncScheduler:
                         and connector.get("last_fingerprint") == new_fingerprint
                         and local_count > 0
                     ):
+                        pruned = await run_in_threadpool(
+                            self.pipeline.prune_empty_remote_shell_records,
+                            connector_id,
+                        )
                         await run_in_threadpool(
                             self.pipeline.update_connector_check_state,
                             connector_id,
@@ -270,7 +274,7 @@ class BiobankSyncScheduler:
                             last_checked_at=checked_at,
                             clear_error=True,
                         )
-                        return {
+                        unchanged_result: Dict[str, Any] = {
                             "ok": True,
                             "connector_id": connector_id,
                             "sheet_id": effective_sheet_id,
@@ -281,7 +285,13 @@ class BiobankSyncScheduler:
                             "cleaned_stats": clean_stats,
                             "checked_at": checked_at,
                             "run": None,
+                            "pruned_empty_count": pruned,
+                            "target_type": resolved_target,
+                            "exclude_client_id": exclude_client_id,
                         }
+                        if pruned > 0:
+                            await self._emit_synced(unchanged_result)
+                        return unchanged_result
 
                     run = await run_in_threadpool(
                         lambda: self.pipeline.commit_sync(

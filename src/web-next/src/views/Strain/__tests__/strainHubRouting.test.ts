@@ -380,15 +380,16 @@ describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
     expect(catalogW.find('[data-testid="stub-import-panel"]').exists()).toBe(true)
     catalogW.unmount()
 
-    // 4.3 TaxonomyModule 无冗余悬浮关闭按钮
+    // 4.3 TaxonomyModule 直接渲染 GenusRulesPanel 且无冗余悬浮关闭按钮
     const taxonomyW = mount(TaxonomyModule, {
       global: {
         stubs: {
-          CodeLookupManager: { template: '<div data-testid="stub-code-lookup" />' },
+          GenusRulesPanel: { template: '<div class="stub-genus-rules" />' },
         },
       },
     })
-    expect(taxonomyW.find('[data-testid="stub-code-lookup"]').exists()).toBe(true)
+    expect(taxonomyW.find('[data-testid="genus-rules-panel"]').exists()).toBe(true)
+    expect(taxonomyW.find('.stub-genus-rules').exists()).toBe(true)
     expect(taxonomyW.find('.code-manager-close').exists()).toBe(false)
     taxonomyW.unmount()
 

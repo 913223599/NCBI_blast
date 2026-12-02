@@ -15,7 +15,7 @@ import hashlib
 import json
 import re
 from datetime import datetime, timedelta
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from .connectors.base import SheetMeta, TabularDataset
 
@@ -226,8 +226,8 @@ _NON_HOST_MATRIX_KEYWORDS: Tuple[str, ...] = (
 )
 
 
-def _clean_meaningful_text(raw_val: str) -> str:
-    text = str(raw_val or "").strip()
+def _clean_meaningful_text(raw_val: Any) -> str:
+    text = "" if raw_val is None else str(raw_val).strip()
     if text.lower() in _PLACEHOLDER_MEANINGLESS:
         return ""
     return text
@@ -513,8 +513,10 @@ def normalize_strain_rows_detailed(
 
     for raw_row in dataset.rows:
         sample_code = _cell(raw_row, core_idx.get("sample_code"))
-        name_raw = _cell(raw_row, core_idx.get("name"))
-        species = _cell(raw_row, core_idx.get("species"))
+        name_raw = _clean_meaningful_text(_cell(raw_row, core_idx.get("name")))
+        if sample_code and name_raw == sample_code:
+            name_raw = ""
+        species = _clean_meaningful_text(_cell(raw_row, core_idx.get("species")))
 
         if _is_example_row(sample_code, name_raw, species):
             skipped_example_rows += 1
@@ -769,6 +771,104 @@ def is_strain_record_changed(existing_row: Any, incoming: Dict[str, Any]) -> boo
         except json.JSONDecodeError:
             pass
     return False
+
+
+_EMPTY_SHELL_IGNORED_META_KEYS = frozenset(
+    {
+        "genusCode",
+        "genusName",
+        "sourceSheet",
+        "rawLocation",
+        "boxCode",
+        "slotRange",
+        "remoteSync",
+    }
+)
+
+
+def _row_val(row: Any, key: str) -> Any:
+    if hasattr(row, "get"):
+        return row.get(key)
+    try:
+        return row[key]
+    except (KeyError, IndexError):
+        return None
+
+
+def is_empty_shell_strain_record(row_dict: Mapping[str, Any]) -> bool:
+    """判断一条菌株记录是否仅为无核心业务内容与人工定位的空壳预留行。"""
+    if _clean_meaningful_text(_row_val(row_dict, "species")) != "":
+        return False
+
+    sample_code_raw = _row_val(row_dict, "sample_code")
+    sample_code_clean = "" if sample_code_raw is None else str(sample_code_raw).strip()
+    name_raw = _row_val(row_dict, "name")
+    name_clean = "" if name_raw is None else str(name_raw).strip()
+    if _clean_meaningful_text(name_clean) != "" and name_clean != sample_code_clean:
+        return False
+
+    for field in (
+        "accession",
+        "strain",
+        "source",
+        "host",
+        "collection_date",
+        "country",
+        "sequence",
+        "code_species",
+        "code_passage",
+    ):
+        val = _row_val(row_dict, field)
+        if val is not None and str(val).strip() != "":
+            return False
+
+    if _clean_meaningful_text(_row_val(row_dict, "code_source")) != "":
+        return False
+
+    for loc_field in ("freezer_id", "shelf_id", "cabinet_id", "drawer_id"):
+        val = _row_val(row_dict, loc_field)
+        if val is not None and str(val).strip() != "":
+            return False
+
+    raw_meta = _row_val(row_dict, "metadata")
+    meta_dict: Dict[str, Any] = {}
+    if isinstance(raw_meta, str):
+        stripped_meta = raw_meta.strip()
+        if stripped_meta:
+            try:
+                loaded = json.loads(stripped_meta)
+            except json.JSONDecodeError:
+                return False
+            if not isinstance(loaded, dict):
+                return False
+            meta_dict = loaded
+    elif isinstance(raw_meta, dict):
+        meta_dict = dict(raw_meta)
+    elif raw_meta is not None:
+        return False
+
+    for key, val in meta_dict.items():
+        if key in _EMPTY_SHELL_IGNORED_META_KEYS:
+            continue
+        if key == "sourceFlag":
+            flag_str = "" if val is None else str(val).strip()
+            if flag_str in {"", "-"}:
+                continue
+            return False
+        if key == "sourceFlagLabel":
+            label_str = "" if val is None else str(val).strip()
+            if label_str in {"", "自采常规来源"}:
+                continue
+            return False
+        if val is None:
+            continue
+        if isinstance(val, str) and not val.strip():
+            continue
+        if isinstance(val, (dict, list, tuple, set)) and len(val) == 0:
+            continue
+        return False
+
+    return True
 
 
 def compute_normalized_fingerprint(

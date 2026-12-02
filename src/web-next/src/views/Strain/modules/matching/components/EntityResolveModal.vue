@@ -3,12 +3,13 @@
  * EntityResolveModal - 自动实体匹配与逻辑建档确认弹窗
  * 基于原生 <dialog> 呈现，无冗余 ARIA 属性；支持勾选未建档噬菌体/宿主一键逻辑入库。
  */
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onMounted, ref, watch } from 'vue'
 import type {
   AutoCreateEntityInput,
   ResolveEntitiesResponse,
   UnresolvedEntity,
 } from '../../../../../bridge/domains/biobankMatching'
+import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 
 interface Props {
   open: boolean
@@ -84,26 +85,30 @@ watch(
       selectedKeys.value = allRows.value.map((r) => r.key)
     }
     await nextTick()
-    const dialog = dialogRef.value
-    if (!dialog) return
     if (isOpen) {
-      if (!dialog.open) {
-        if (typeof dialog.showModal === 'function') {
-          dialog.showModal()
-        } else {
-          dialog.setAttribute('open', '')
-        }
-      }
-    } else if (dialog.open || dialog.hasAttribute('open')) {
-      if (typeof dialog.close === 'function') {
-        dialog.close()
-      } else {
-        dialog.removeAttribute('open')
-      }
+      safeShowModal(dialogRef.value)
+    } else {
+      safeCloseDialog(dialogRef.value)
     }
   },
   { immediate: true }
 )
+
+onMounted(() => {
+  void nextTick(() => {
+    if (props.open && !dialogRef.value?.open) {
+      safeShowModal(dialogRef.value)
+    }
+  })
+})
+
+onActivated(() => {
+  void nextTick(() => {
+    if (props.open && !dialogRef.value?.open) {
+      safeShowModal(dialogRef.value)
+    }
+  })
+})
 
 function handleDialogClose(): void {
   if (props.open) {

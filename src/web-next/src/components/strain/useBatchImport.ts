@@ -1,6 +1,6 @@
 /**
  * 批量样本导入逻辑组合式函数
- * 负责 Excel/CSV/JSON 文件解析、智能编号申领、生物安全分区预分配及入库事务。
+ * 负责 Excel/CSV/JSON 文件解析、标准编号映射、生物安全分区预分配及入库事务。
  */
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import ExcelJS from 'exceljs'
@@ -10,9 +10,6 @@ import { useAppStore } from '../../stores/app'
 import type { SampleCategory, StrainRecord } from '../../stores/strain/types'
 import { AllocationCoordinator } from '../../modules/BioSpatial-Coordinator'
 import type { AllocationResult } from '../../modules/BioSpatial-Coordinator/strategies/SpeciesZoningStrategy'
-import { useCodeGenerator } from '../../composables/useCodeGenerator'
-import { TopologyScanner } from '../../modules/BioSpatial-Coordinator/core/TopologyScanner'
-import type { CategoryCode, CodeLookupEntry } from '../../types/codeSystem'
 import { ImportTemplateManager } from '../../modules/BioSpatial-Coordinator/core/ImportTemplateManager'
 
 const _log = createLogger('BatchImport')
@@ -20,24 +17,46 @@ const _log = createLogger('BatchImport')
 export type RawImportRow = Record<string, string>
 export type ImportDraftRecord = Omit<StrainRecord, 'id' | 'addedAt'>
 
-const SAMPLE_TYPE_TO_CATEGORY: Record<string, CategoryCode> = {
-  '细菌': '1',
-  Bacteria: '1',
-  '病毒': '2',
-  Virus: '2',
-  '噬菌体': '3',
-  Phage: '3',
-  '真菌': '4',
-  Fungi: '4',
-  '质粒/载体': '5',
-  Plasmid: '5',
-  Vector: '5',
-  '细胞': '6',
-  CellLine: '6',
-  '核酸': '7',
-  '蛋白/抗体': '8',
-  '样本/其他': '9',
-  Other: '9',
+const SAMPLE_TYPE_TO_CODE_CATEGORY: Record<string, string> = {
+  '细菌': 'B',
+  Bacteria: 'B',
+  '病毒': 'V',
+  Virus: 'V',
+  '噬菌体': 'P',
+  Phage: 'P',
+  '真菌': 'F',
+  Fungi: 'F',
+  Archaea: 'A',
+  '质粒/载体': 'L',
+  Plasmid: 'L',
+  Vector: 'L',
+  '细胞': 'C',
+  CellLine: 'C',
+  CompetentCell: 'C',
+  '核酸': 'D',
+  GenomicDNA: 'D',
+  RNA: 'R',
+  '蛋白/抗体': 'T',
+  Protein: 'T',
+}
+
+const STANDARD_SOURCE_OPTIONS = [
+  '自采 (-)',
+  '原始菌株 (T)',
+  '标准菌株 (B)',
+  '疾控外部分离 (G)',
+  '购买 (P)',
+]
+
+function parseSampleCodeSegments(sampleCode: string): { codeGenus: string; codeSerial: number } {
+  const match = /^([A-Z]{4}|ZJ)(\d{3,6})$/i.exec(sampleCode.trim())
+  if (!match) {
+    return { codeGenus: '', codeSerial: 0 }
+  }
+  return {
+    codeGenus: (match[1] || '').toUpperCase(),
+    codeSerial: parseInt(match[2] || '0', 10) || 0,
+  }
 }
 
 const SPECIAL_METADATA_FIELDS: Record<string, string> = {
@@ -189,25 +208,25 @@ export function normalizeImportRowToDraftFields(recordData: RawImportRow): {
   }
 }
 
-const STANDARD_SOURCE_FLAG_RULES: Array<{ pattern: RegExp; flag: string; code2: string }> = [
-  { pattern: /原始菌株|原保菌管|特殊来源|^T$/i, flag: 'T', code2: 'TT' },
-  { pattern: /标准菌株|标准株|^B$/i, flag: 'B', code2: 'BB' },
-  { pattern: /疾控|外部分离|外部赠送|赠送|^G$/i, flag: 'G', code2: 'GG' },
-  { pattern: /购买|采购|产品分离|^P$/i, flag: 'P', code2: 'PP' },
-  { pattern: /自采|常规|^-$/i, flag: '-', code2: 'XX' },
+const STANDARD_SOURCE_FLAG_RULES: Array<{ pattern: RegExp; flag: string }> = [
+  { pattern: /原始菌株|原保菌管|特殊来源|^T$/i, flag: 'T' },
+  { pattern: /标准菌株|标准株|^B$/i, flag: 'B' },
+  { pattern: /疾控|外部分离|外部赠送|赠送|^G$/i, flag: 'G' },
+  { pattern: /购买|采购|产品分离|^P$/i, flag: 'P' },
+  { pattern: /自采|常规|^-$/i, flag: '-' },
 ]
 
-export function resolveStandardSourceMapping(rawSource: string): { sourceFlag: string; codeSource: string } {
+export function resolveStandardSourceMapping(rawSource: string): { sourceFlag: string } {
   const trimmed = String(rawSource || '').trim()
   if (!trimmed) {
-    return { sourceFlag: '-', codeSource: 'XX' }
+    return { sourceFlag: '-' }
   }
   for (const rule of STANDARD_SOURCE_FLAG_RULES) {
     if (rule.pattern.test(trimmed)) {
-      return { sourceFlag: rule.flag, codeSource: rule.code2 }
+      return { sourceFlag: rule.flag }
     }
   }
-  return { sourceFlag: '-', codeSource: 'XX' }
+  return { sourceFlag: '-' }
 }
 
 const MAX_QUANTITY_PER_ROW = 50
@@ -283,7 +302,6 @@ export function useBatchImport(emit: {
   const fileInputRef = ref<HTMLInputElement | null>(null)
   const strain = useStrainStore()
   const appStore = useAppStore()
-  const codeGen = useCodeGenerator()
 
   const openDropdown = ref<string | null>(null)
   const targetFreezerId = ref<string>('')
@@ -433,66 +451,24 @@ export function useBatchImport(emit: {
 
       const rawType = normalizedData.sampletype || 'Other'
       const species = normalizedData.species || 'Unknown'
-      const genusName = TopologyScanner.getGenus(species)
-      const speciesName = species.replace(genusName, '').trim() || 'sp.'
-      const categoryCode: CategoryCode = SAMPLE_TYPE_TO_CATEGORY[rawType] || '9'
-
-      let genusEntry: CodeLookupEntry | null | undefined = strain.codeLookupEntries.find(
-        (e) => e.level === 2 && e.parentPath === categoryCode && e.name === genusName
-      )
-      if (!genusEntry) {
-        genusEntry = codeGen.lookup.addLookupEntry(2, categoryCode, genusName, genusName)
-      }
-      if (!genusEntry) {
-        _log.warn(`无法创建属级编码目录: ${genusName}`)
-        continue
-      }
-
-      let speciesEntry: CodeLookupEntry | null | undefined = strain.codeLookupEntries.find(
-        (e) => e.level === 3 && e.parentPath === genusEntry.fullPath && e.name === speciesName
-      )
-      if (!speciesEntry) {
-        speciesEntry = codeGen.lookup.addLookupEntry(3, genusEntry.fullPath, speciesName, speciesName)
-      }
-      if (!speciesEntry) {
-        _log.warn(`无法创建种级编码目录: ${speciesName}`)
-        continue
-      }
-
-      const { sourceFlag, codeSource: mappedSourceCode } = resolveStandardSourceMapping(normalizedData.source || '')
-      let sourceCode = mappedSourceCode
-      if (normalizedData.source) {
-        const trimmedSource = normalizedData.source.trim()
-        const sourceEntry = strain.sourceEntries.find(
-          (e) => e.name === trimmedSource || e.code === trimmedSource.toUpperCase()
-        )
-        if (sourceEntry && /^[A-Z0-9]{2}$/.test(sourceEntry.code)) {
-          sourceCode = sourceEntry.code
-        }
-      }
+      const { sourceFlag } = resolveStandardSourceMapping(normalizedData.source || '')
       if (!metadata.sourceFlag) {
         metadata.sourceFlag = sourceFlag
       }
 
-      let finalAccession = normalizedData.accession || normalizedData.id || ''
-      let sampleCode = ''
-
-      if (!finalAccession || finalAccession.length !== 14) {
-        sampleCode = codeGen.commit({
-          sourceCode,
-          categoryCode,
-          genusCode: genusEntry.code,
-          speciesCode: speciesEntry.code,
-          passage: codePassage,
-        })
-        finalAccession = sampleCode
-      }
+      const sampleCode = (normalizedData.samplecode || normalizedData.id || '').trim()
+      const accession = (normalizedData.accession || '').trim()
+      const { codeGenus, codeSerial } = parseSampleCodeSegments(sampleCode)
+      const codeCategory =
+        SAMPLE_TYPE_TO_CODE_CATEGORY[rawType] ||
+        SAMPLE_TYPE_TO_CODE_CATEGORY[sampleType] ||
+        ''
 
       for (let i = 0; i < quantity; i++) {
         processedBatch.push({
           name: normalizedData.name || 'Unknown',
-          accession: finalAccession,
-          sampleCode: sampleCode || finalAccession,
+          accession,
+          sampleCode,
           species,
           strain: normalizedData.strain || '',
           sampleType,
@@ -504,12 +480,12 @@ export function useBatchImport(emit: {
           collectionDate: normalizedData.collectiondate || '',
           metadata: { ...metadata },
           freezerId: targetFreezerId.value,
-          codeSource: sourceCode,
-          codeCategory: categoryCode,
-          codeGenus: genusEntry.code,
-          codeSpecies: speciesEntry.code,
+          codeSource: sourceFlag,
+          codeCategory,
+          codeGenus,
+          codeSpecies: '',
           codePassage,
-          codeSerial: parseInt(finalAccession.slice(-4), 10) || 0,
+          codeSerial,
         })
       }
     }
@@ -582,14 +558,7 @@ export function useBatchImport(emit: {
   }
 
   async function downloadTemplate(type: string = 'General') {
-    try {
-      await strain.initFromDatabase()
-    } catch (err) {
-      _log.warn('同步来源词典失败', err)
-    }
-
-    const sources = strain.sourceEntries.map((e) => e.name)
-    const { blob, fileName } = await ImportTemplateManager.generateXLSX(type, sources)
+    const { blob, fileName } = await ImportTemplateManager.generateXLSX(type, STANDARD_SOURCE_OPTIONS)
 
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
@@ -613,7 +582,6 @@ export function useBatchImport(emit: {
       if (success) {
         _log.debug('[Import] 样本保存成功，同步刷新拓扑映射...')
         strain.refreshFreezerOccupancy(true)
-        strain.recalibrateCounters()
 
         appStore.showNotification(`已导入 ${records.length} 条样本并更新盒位`, 'success')
         emit('imported', records.length)

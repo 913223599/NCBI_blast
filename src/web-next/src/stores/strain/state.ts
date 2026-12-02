@@ -7,7 +7,6 @@ import type {
   PendingBlastDraft,
   PreservationDraftItem,
 } from './types'
-import type { CodeLookupEntry, SourceEntry, SerialCounter } from '../../types/codeSystem'
 
 export function useStrainState() {
   /* ======== 冰箱管理 ======== */
@@ -16,16 +15,6 @@ export function useStrainState() {
 
   /* ======== 数据状态 ======== */
   const records = shallowRef<StrainRecord[]>([])
-  
-  // === 编码系统状态 ===
-  const codeLookupEntries = ref<CodeLookupEntry[]>([]) 
-  const sourceEntries = ref<SourceEntry[]>([])      
-  const serialCounters = ref<SerialCounter[]>([])     
-  const codeConfig = ref({
-    assignMode: 'sequential',
-    serialDigits: 4,
-    version: '1.0.0'
-  })
   const isInitialized = ref(false)
   const filteredRecords = shallowRef<StrainRecord[]>([])
   const searchFilters = ref<SearchFilters>({
@@ -67,10 +56,6 @@ export function useStrainState() {
     freezers,
     activeFreezerId,
     records,
-    codeLookupEntries,
-    sourceEntries,
-    serialCounters,
-    codeConfig,
     isInitialized,
     filteredRecords,
     searchFilters,

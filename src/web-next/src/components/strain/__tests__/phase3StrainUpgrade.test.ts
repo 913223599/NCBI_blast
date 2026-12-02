@@ -1,19 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { defineComponent, h } from 'vue'
 import ExcelJS from 'exceljs'
 
 const mockBridge = vi.hoisted(() => ({
   db_load_all: vi.fn((cb?: (res: Record<string, unknown>) => void) => {
-    cb?.({ freezers: [], records: [], total_count: 0, codeLookup: { entries: [], sources: [], counters: [] } })
+    cb?.({ freezers: [], records: [], total_count: 0 })
     return Promise.resolve()
   }),
   db_save_record: vi.fn((_r: unknown, cb?: (ok: boolean) => void) => cb?.(true)),
   db_save_records_batch: vi.fn((_r: unknown[], cb?: (ok: boolean) => void) => cb?.(true)),
   db_delete_record: vi.fn((_id: string, cb?: (ok: boolean) => void) => cb?.(true)),
-  db_save_code_lookup: vi.fn((_d: unknown, cb?: (ok: boolean) => void) => cb?.(true)),
-  db_load_code_lookup: vi.fn((cb?: (res: null) => void) => cb?.(null)),
   db_save_sequence: vi.fn((_s: string, cb?: (ok: boolean) => void) => cb?.(true)),
   db_load_sequences_by_sample: vi.fn((_id: string, cb?: (res: string) => void) => cb?.('[]')),
   getStrainRecord: vi.fn(),
@@ -190,54 +187,18 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
     expect(updates[updates.length - 1]?.morphology).toBe('Siphovirus')
   })
 
-  it('SampleEntryDialog 应支持无物理库位逻辑快速入库、隐藏 Phage 重复宿主并保存 6 个编码字段', async () => {
+  it('SampleEntryDialog 应支持无物理库位逻辑快速入库、隐藏 Phage 重复宿主并直填样本编号与物种名', async () => {
     const strain = useStrainStore()
-    strain.codeLookupEntries = [
-      { level: 1, code: '3', fullPath: '3', parentPath: '', name: '噬菌体', enabled: true },
-      { level: 2, code: 'ESC', fullPath: '3ESC', parentPath: '3', name: '埃希氏菌属', enabled: true },
-      { level: 3, code: 'COL', fullPath: '3ESCCOL', parentPath: '3ESC', name: '大肠杆菌', enabled: true },
-    ]
-
-    const SampleCodeInputStub = defineComponent({
-      name: 'SampleCodeInput',
-      emits: ['update'],
-      setup(_props, { emit }) {
-        return () =>
-          h(
-            'button',
-            {
-              type: 'button',
-              'data-testid': 'stub-emit-code',
-              onClick: () =>
-                emit('update', {
-                  sampleCode: 'LB3ESCCOL20001',
-                  codeSource: 'LB',
-                  codeCategory: '3',
-                  codeGenus: 'ESC',
-                  codeSpecies: 'COL',
-                  codePassage: 2,
-                  codeSerial: 1,
-                  generationRequest: null,
-                }),
-            },
-            'Emit Code'
-          )
-      },
-    })
 
     const wrapper = mount(SampleEntryDialog, {
       props: {
         logicalMode: true,
       },
-      global: {
-        stubs: {
-          SampleCodeInput: SampleCodeInputStub,
-        },
-      },
     })
 
-    // 触发 SampleCodeInput 输出 6 个编码细分字段及 Phage 类型
-    await wrapper.find('[data-testid="stub-emit-code"]').trigger('click')
+    await wrapper.find('[data-testid="entry-sample-type-select"]').setValue('Phage')
+    await wrapper.find('[data-testid="entry-sample-code-input"]').setValue('PHAGE-2026-01')
+    await wrapper.find('[data-testid="entry-species-input"]').setValue('Escherichia phage T4')
     await flushPromises()
 
     // Phage 类型应隐藏通用区重复 host 输入，仅保留 PhageForm 中的唯一宿主输入
@@ -246,7 +207,7 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
     expect(phageHostInput.exists()).toBe(true)
     await phageHostInput.setValue('E. coli C600')
     await wrapper.find('[data-testid="phage-titer-input"]').setValue('2e11')
-    await wrapper.find('input.text-input').setValue('Phage-Quick-01')
+    await wrapper.find('[data-testid="entry-name-input"]').setValue('Phage-Quick-01')
 
     await wrapper.find('button.btn-confirm').trigger('click')
     await flushPromises()
@@ -255,17 +216,13 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
     const saved = strain.records[0]!
     expect(saved.name).toBe('Phage-Quick-01')
     expect(saved.sampleType).toBe('Phage')
+    expect(saved.sampleCode).toBe('PHAGE-2026-01')
+    expect(saved.species).toBe('Escherichia phage T4')
     expect(saved.freezerId).toBe('')
     expect(saved.position).toBe('')
     expect(saved.host).toBe('E. coli C600')
     expect(saved.metadata.hostStrain).toBe('E. coli C600')
     expect(saved.metadata.titerUnit).toBe('PFU/mL')
-    expect(saved.codeSource).toBe('LB')
-    expect(saved.codeCategory).toBe('3')
-    expect(saved.codeGenus).toBe('ESC')
-    expect(saved.codeSpecies).toBe('COL')
-    expect(saved.codePassage).toBe(2)
-    expect(saved.codeSerial).toBe(1)
   })
 
   it('useBatchImport 类型嗅探优先识别 Phage 且补全列映射，ImportTemplateManager 消除 Phage 重复宿主列', async () => {
@@ -469,7 +426,6 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
           SampleDetailDialog: true,
           SampleEntryDialog: { template: '<div data-testid="stub-quick-entry-dialog" />' },
           KeyboardShortcutsHelp: true,
-          CodeLookupManager: true,
         },
       },
     })
@@ -609,41 +565,15 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
       ])
     )
 
-    const SampleCodeInputStub = defineComponent({
-      name: 'SampleCodeInput',
-      emits: ['update'],
-      setup(_props, { emit }) {
-        return () =>
-          h(
-            'button',
-            {
-              type: 'button',
-              'data-testid': 'stub-emit-code-isolated',
-              onClick: () =>
-                emit('update', {
-                  sampleCode: 'LB1ESCCOL00001',
-                  codeSource: 'LB',
-                  codeCategory: '1',
-                  codeGenus: 'ESC',
-                  codeSpecies: 'COL',
-                  codePassage: 0,
-                  codeSerial: 1,
-                  generationRequest: null,
-                }),
-            },
-            'Emit'
-          )
-      },
-    })
-
     strain.records = []
     const entryWrapper = mount(SampleEntryDialog, {
       props: { logicalMode: true },
-      global: { stubs: { SampleCodeInput: SampleCodeInputStub } },
     })
-    await entryWrapper.find('[data-testid="stub-emit-code-isolated"]').trigger('click')
+    await entryWrapper.find('[data-testid="entry-sample-type-select"]').setValue('Bacteria')
+    await entryWrapper.find('[data-testid="entry-sample-code-input"]').setValue('HJBV0017')
+    await entryWrapper.find('[data-testid="entry-species-input"]').setValue('Escherichia coli')
     await flushPromises()
-    await entryWrapper.find('input.text-input').setValue('E. coli isolate')
+    await entryWrapper.find('[data-testid="entry-name-input"]').setValue('E. coli isolate')
     await entryWrapper.find('[data-testid="entry-original-code-input"]').setValue('LAB-RAW-01')
     await entryWrapper.find('[data-testid="entry-country-input"]').setValue('广东湛江')
     await entryWrapper.find('[data-testid="entry-source-input"]').setValue('海泥')
@@ -651,8 +581,10 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
     await flushPromises()
 
     const saved = strain.records[0]!
-    expect(saved.sampleCode).toBe('LB1ESCCOL00001')
+    expect(saved.sampleCode).toBe('HJBV0017')
     expect(saved.accession).toBe('')
+    expect(saved.sampleType).toBe('Bacteria')
+    expect(saved.species).toBe('Escherichia coli')
     expect(saved.strain).toBe('LAB-RAW-01')
     expect(saved.country).toBe('广东湛江')
     expect(saved.source).toBe('海泥')

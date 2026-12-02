@@ -36,11 +36,6 @@ export const useStrainStore = defineStore('strain', () => {
   const s = useStrainState()
 
   // 2. 桥接循环依赖
-  // 定义一个代理函数，允许在 syncModule 初始化之前将其传给 recordsModule
-  let realAutoSave: (() => void) | null = null
-  const autoSaveProxy = () => {
-    if (realAutoSave) realAutoSave()
-  }
   let realRefreshDatabase: (() => Promise<void>) | null = null
   const refreshDatabaseProxy = async () => {
     if (realRefreshDatabase) {
@@ -49,13 +44,12 @@ export const useStrainStore = defineStore('strain', () => {
   }
 
   // 3. 初始化各模块 Actions
-  const recordsModule = useRecordsActions(s, autoSaveProxy)
+  const recordsModule = useRecordsActions(s)
   const freezerModule = useFreezerActions(s)
   const importModule = useImportActions(s, refreshDatabaseProxy)
   const syncModule = useSyncActions(s, recordsModule, freezerModule)
 
   // 绑定真正的实现
-  realAutoSave = syncModule.autoSave
   realRefreshDatabase = () => syncModule.initFromDatabase(true)
 
   // 启动同步监听

@@ -46,10 +46,15 @@
 
         <div class="input-item">
           <label>物种分类</label>
-          <SpeciesTreeSelector 
-            v-model="filters.species" 
-            @change="handleInput"
+          <input
+            v-model="filters.species"
+            list="strain-species-datalist"
+            placeholder="按物种名称或属码筛选..."
+            @input="handleInput"
           />
+          <datalist id="strain-species-datalist">
+            <option v-for="sp in strainStore.uniqueSpecies" :key="sp" :value="sp" />
+          </datalist>
         </div>
 
         <div class="input-item">

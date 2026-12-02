@@ -73,7 +73,19 @@
   - 前端台账（`StrainListTable.vue` 等）及 `{zh_CN,en_US}/strain.json` 对齐首列 `sampleCode`、分离 `NCBI 登录号`/`名称`、`类型` 绑 `sampleType`、`菌株(原编号)` 显式编辑并修复生工 16S 导入。
   - 只读实测：`奇异变形杆菌 / Proteus mirabilis -> BXBP`，`尼泊尔玫瑰单胞菌 -> MGBR`；缓存表重清洗得 **469** 条有效菌株（跳 19 示例、1111 预铺、34 空壳），`with_country=403`、`with_source=465`、`with_host=286`、`non_host_leaked=0`、`with_seq_type=0`。
 
-## 7. 阶段门禁与实测验收汇总表
+## 7. v2.5.1 空壳预留行清理、移除旧 14 位词典、405 修复与原生弹窗加固
+- **空壳记录防入库与安全自动清理**：
+  - `strain_sheet_normalizer.py`：对 `name` / `species` 增加占位符清洗并新增 `is_empty_shell_strain_record()`（忽略残留 `sequence_type='DNA'` 假阳性，要求无物种、无有效业务/冰箱位且 `metadata` 无额外实验或自定义键）。
+  - `sync_pipeline.py` 与 `sync_scheduler.py`：插入前跳过空壳，失联扫描时跨本地 5 表及只读 `sequences.db` 零引用校验后自动 `DELETE` 空壳（含已标 `missingFromRemote=True` 存量空壳，不影响非空真实记录软标记）；指纹不变轮询时亦可执行清理并刷新缓存。
+  - 已对本机 `database/strain.db` 安全执行清理：`34` 条 0 引用空壳预留行及 `1` 条废弃 `sys_config['codeLookup']` 已移除，`records` 精准剩余 `469` 条有效菌株（空物种 `0` 条）。
+- **彻底移除旧 14 位词典体系（共删 18 文件，保留词典中心、NCBI `taxa.sqlite` 与 `sample_code`/`code_*` 复用列）**：
+  - 后端删除 `src/backend/services/taxonomy_sync_service.py` 与 `scripts/maintenance/` 下 5 个旧脚本，移除 `routes/strains.py` 中 `codeLookup`/`taxonomy/sync` 路由及 `strain_db.py` `load_all_data` 的 `codeLookup` 返回；`test_repo_hygiene.py` 增设旧文件防回流断言。
+  - 前端删除 `CodeLookupManager.vue`、`SampleCodeInput.vue`、`sampleCodeHelpers.ts`、`useCodeLookup.ts`、`useCodeGenerator.ts`、`useSerialCounter.ts`、`useTaxonomySync.ts`、`builtinCodes.ts`、`codeSystem.ts`、`sampleCodeHelpers.test.ts` 等 12 个文件；`TaxonomyModule.vue` 直接渲染 `GenusRulesPanel`；`SampleEntryDialog.vue` 与 `useBatchImport.ts` 改为新版直录/新编码规范且隔离 `sampleCode` 与 `accession`；`StrainListAdvancedSearch.vue` 移除幽灵 `SpeciesTreeSelector`。
+- **修复生工 16S 405 接口与 `<KeepAlive>` 下 `<dialog>` `showModal` 崩溃**：
+  - 405 根因系 `src/web-next/src/bridge/domains/biobankPreservation.ts` 误用连字符 `/api/other-tools/...`（后端 `routes/other_tools.py` 前缀为下划线 `/api/other_tools/...`），导致请求落入 `lan_share.py` SPA `GET` 通配路由；现已修正并显式提示序列提取失败，`tests/test_biobank_preservation_workflow.py` 改走 `other_tools.router` 防回归。
+  - 新建 `src/web-next/src/utils/dialogHelper.ts`（`isConnected` 守卫 + jsdom 兼容回退），覆盖全仓全部 10 个原生 `<dialog>` 组件并为 `<KeepAlive>` 下 8 个弹窗接入 `onActivated` 自动弹出；确认控制台 `Insecure Content-Security-Policy` 仅开发态 Vite HMR 所需，打包态已收紧且不弹出警告。
+
+## 8. 阶段门禁与实测验收汇总表
 
 | 阶段 | Ruff (`src tests`) | Pyright (`ci` / 全仓) | 后端 Pytest | 前端 Lint / Vitest / Build | 备注 |
 | --- | --- | --- | --- | --- | --- |
@@ -86,4 +98,5 @@
 | v2.3.1 导出缓存 | All passed | 0 err / 0 err, 17 warn | 核心 5 套件 52 passed (16.37s) | - | 首次 8.97s (20 表 503 株) -> 缓存 0.069s |
 | v2.4.0 在线主库 | All passed | 0 err / 0 err, 17 warn | offline 406 项复验全过 (含 queue 7 passed) | Lint 0 / 41 files, 196 tests / 19.76s | 首次 503 条，二次 `unchanged` |
 | v2.4.0 保藏台 | All passed | 0 err / 0 err, 17 warn | offline: 409 passed (236.58s) | Lint 0 / 42 files, 199 tests / 19.08s | `SMBS0017` 命中空缺，未写回远端 |
-| v2.4.0 词典预检 | All passed | 0 err / 0 err, 17 warn | offline: 414 passed (252.60s) + 自愈 10 passed (4.49s) | Lint 0 / 42 files, 205 tests / 18.27s | `--preflight-json` 70ms；469 有效菌株 |
+| v2.5.0 词典预检 | All passed | 0 err / 0 err, 17 warn | offline: 414 passed (252.60s) + 自愈 10 passed (4.49s) | Lint 0 / 42 files, 205 tests / 18.27s | `--preflight-json` 70ms；469 有效菌株 |
+| v2.5.1 清理加固 | All passed | 0 err / 0 err, 17 warn | offline: 415 passed (253.18s) | Lint 0 / 41 files, 206 tests / 19.03s | 清理 34 空壳、删 18 旧文件、修 405 与弹窗 |

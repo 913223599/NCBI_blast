@@ -38,7 +38,7 @@ class TaxonomyProvider:
       - 提供物种谱系查询接口
       - 暴露数据库状态（是否就绪、文件大小、修改日期、是否正在更新）
 
-    不负责：编码表填充（由 TaxonomySyncService 处理）、翻译词库写入
+    不负责：翻译词库写入
     """
     _instance = None
     _lock = threading.Lock()

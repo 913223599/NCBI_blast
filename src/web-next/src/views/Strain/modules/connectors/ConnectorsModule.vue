@@ -3,8 +3,9 @@
  * ConnectorsModule - 在线文档与数据插件子工作台主入口
  * 集成数据源连接器配置、向导式差异同步、能力插件市场与本地离线快照回看。
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onMounted, ref, watch } from 'vue'
 import { useI18n } from '../../../../locales'
+import { safeCloseDialog, safeShowModal } from '../../../../utils/dialogHelper'
 import ConnectorConfigModal from './components/ConnectorConfigModal.vue'
 import PluginCatalogPanel from './components/PluginCatalogPanel.vue'
 import SyncPreviewDrawer from './components/SyncPreviewDrawer.vue'
@@ -169,24 +170,10 @@ function handleAutoSyncIntervalChange(
 }
 
 function syncSnapshotDialog(isOpen: boolean): void {
-  const dialog = snapshotDialogRef.value
-  if (!dialog) return
   if (isOpen) {
-    if (!dialog.open) {
-      if (typeof dialog.showModal === 'function') {
-        dialog.showModal()
-      } else {
-        dialog.setAttribute('open', '')
-      }
-    }
-    return
-  }
-  if (dialog.open || dialog.hasAttribute('open')) {
-    if (typeof dialog.close === 'function') {
-      dialog.close('cancel')
-    } else {
-      dialog.removeAttribute('open')
-    }
+    safeShowModal(snapshotDialogRef.value)
+  } else {
+    safeCloseDialog(snapshotDialogRef.value, 'cancel')
   }
 }
 
@@ -195,11 +182,25 @@ watch(
   async (open) => {
     await nextTick()
     syncSnapshotDialog(open)
-  }
+  },
+  { immediate: true }
 )
 
 onMounted(() => {
   void refreshAll()
+  void nextTick(() => {
+    if (selectedSnapshot.value && !snapshotDialogRef.value?.open) {
+      safeShowModal(snapshotDialogRef.value)
+    }
+  })
+})
+
+onActivated(() => {
+  void nextTick(() => {
+    if (selectedSnapshot.value && !snapshotDialogRef.value?.open) {
+      safeShowModal(snapshotDialogRef.value)
+    }
+  })
 })
 </script>
 

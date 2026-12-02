@@ -441,6 +441,7 @@ def test_preservation_gap_first_allocation_local_commit_and_sequence_link(tmp_pa
 
 def test_preservation_remote_writer_state_machine_retry_and_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from src.backend.routes import biobank_preservation as route_mod
+    from src.backend.routes import other_tools
     from src.backend.routes.other_tools_modules import sangon_16s_routes
     from src.backend.sequence_db import SequenceDBManager
     from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
@@ -512,7 +513,7 @@ def test_preservation_remote_writer_state_machine_retry_and_routes(tmp_path: Pat
     monkeypatch.setattr(route_mod, "_get_preservation_service", lambda: svc)
     app = FastAPI()
     app.include_router(route_mod.router)
-    app.include_router(sangon_16s_routes.sangon_router, prefix="/api/other-tools")
+    app.include_router(other_tools.router, prefix="/api")
     client = TestClient(app)
 
     # 1. 新建自定义属码
@@ -583,9 +584,10 @@ def test_preservation_remote_writer_state_machine_retry_and_routes(tmp_path: Pat
         def _sangon_root_or_default(_val: Any = None) -> Path:
             return order_root
 
+    assert hasattr(other_tools, "extract_sangon_order_sequences")
     monkeypatch.setattr(sangon_16s_routes, "_ot", lambda: _FakeOt())
     r_seq = client.post(
-        "/api/other-tools/sangon_16s/extract-sequences",
+        "/api/other_tools/sangon_16s/extract-sequences",
         json={"order_dir_name": "20261201_9999", "query_titles": ["-1", "-2"]},
     )
     assert r_seq.status_code == 200

@@ -276,16 +276,6 @@ export const settingsAndStrainDomain = {
     callback?.(result.success)
   },
 
-  async db_save_code_lookup(data: unknown, callback?: (res: boolean) => void) {
-    const result = await apiPost<{ success: boolean }>('/api/strain/sys_config/codeLookup', data)
-    callback?.(result.success)
-  },
-
-  async db_load_code_lookup<T = Record<string, unknown> | null>(callback?: (res: T) => void) {
-    const result = await apiGet<{ codeLookup?: T }>('/api/strain/load')
-    callback?.((result?.codeLookup ?? null) as T)
-  },
-
   async taxonomy_audit_batch<T = Record<string, unknown>>(texts: string[], callback?: (res: T) => void) {
     const result = await apiPost<T>('/api/taxonomy/audit', { texts })
     callback?.(result)
@@ -326,11 +316,6 @@ export const settingsAndStrainDomain = {
       window.handleBridgeEvent('help_content', result)
     }
     return result
-  },
-
-  async sync_taxonomy<T = Record<string, unknown>>(speciesName: string, callback?: (res: T) => void) {
-    const result = await apiPost<T>('/api/taxonomy/sync', { species_name: speciesName })
-    callback?.(result)
   },
 
   async taxonomy_status<T = Record<string, unknown>>(callback?: (res: T) => void) {

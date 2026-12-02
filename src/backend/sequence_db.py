@@ -54,7 +54,7 @@ class SequenceDBManager:
                     CREATE TABLE IF NOT EXISTS sequences (
                         id TEXT PRIMARY KEY,
                         sample_id TEXT,       -- 关联的样本库 ID
-                        sample_code TEXT,     -- 冗余存储 14 位编号，方便跨库检索
+                        sample_code TEXT,     -- 冗余存储菌株编号，方便跨库检索
                         seq_type TEXT,        -- 16S, WGS, ITS, etc.
                         title TEXT,           -- 序列名称/标题
                         sequence TEXT,        -- FASTA 内容

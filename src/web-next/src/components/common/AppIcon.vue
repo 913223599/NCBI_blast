@@ -19,9 +19,7 @@ export const APP_ICON_NAMES = [
   'upload',
   'download',
   'history',
-  'code-table',
   'verified',
-  'recalibrate',
   'broom',
   'info',
   'chart-gauge',
@@ -225,24 +223,10 @@ withDefaults(
       <polyline points="12 7 12 12 15.5 14" />
     </template>
 
-    <!-- 编码对照表 -->
-    <template v-else-if="name === 'code-table'">
-      <rect x="3" y="4" width="18" height="16" rx="2" />
-      <line x1="3" y1="10" x2="21" y2="10" />
-      <line x1="9" y1="10" x2="9" y2="20" />
-    </template>
-
     <!-- 官方认证对勾 -->
     <template v-else-if="name === 'verified'">
       <path d="M12 2l2.4 2.4 3.4-.3 1 3.3 2.9 1.8-.9 3.3.9 3.3-2.9 1.8-1 3.3-3.4-.3L12 22l-2.4-2.4-3.4.3-1-3.3-2.9-1.8.9-3.3-.9-3.3 2.9-1.8 1-3.3 3.4.3L12 2z" />
       <polyline points="9 12 11.2 14.2 15.5 9.8" />
-    </template>
-
-    <!-- 重校准同步 -->
-    <template v-else-if="name === 'recalibrate'">
-      <polyline points="23 4 23 10 17 10" />
-      <polyline points="1 20 1 14 7 14" />
-      <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
     </template>
 
     <!-- 清理维护 -->

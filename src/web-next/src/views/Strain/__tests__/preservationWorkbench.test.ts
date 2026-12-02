@@ -1,7 +1,9 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { defineComponent, KeepAlive, nextTick, ref } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { biobankPreservationDomain } from '../../../bridge/domains/biobankPreservation'
 
 const mockShowNotification = vi.fn()
 const mockInitFromDatabase = vi.fn().mockResolvedValue(undefined)
@@ -426,18 +428,12 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     expect(wrapper.text()).toContain('远端已校验同步')
   })
 
-  it('3. TaxonomyModule 默认展示新属码规则看板并保留旧词典组件', async () => {
-    const wrapper = mount(TaxonomyModule, {
-      global: {
-        stubs: {
-          CodeLookupManager: { template: '<div data-testid="stub-code-lookup" />' },
-        },
-      },
-    })
+  it('3. TaxonomyModule 直接展示属码规则看板且不含旧词典页签', async () => {
+    const wrapper = mount(TaxonomyModule)
     await flushPromises()
 
     expect(wrapper.find('[data-testid="genus-rules-panel"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="stub-code-lookup"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="taxonomy-tab-legacy-dict"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('SMBS0017')
   })
 
@@ -574,5 +570,87 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     expect(draft.source).toBe('')
     expect(String(draft.notes || '')).toContain('SG20261201')
     expect(strain.preservationWorkbenchOpen).toBe(true)
+  })
+
+  it('6. PreservationWorkbenchModal 在 KeepAlive 离屏态不调用 showModal，重新激活连接后正常弹窗', async () => {
+    const DummyView = defineComponent({ template: '<div data-testid="dummy-view" />' })
+    const showModal = ref(false)
+    const keepAliveActive = ref(true)
+
+    const Host = defineComponent({
+      components: { PreservationWorkbenchModal, DummyView, KeepAlive },
+      setup() {
+        return { showModal, keepAliveActive }
+      },
+      template: `
+        <KeepAlive>
+          <PreservationWorkbenchModal v-if="keepAliveActive" :open="showModal" @close="showModal = false" />
+          <DummyView v-else />
+        </KeepAlive>
+      `,
+    })
+
+    const wrapper = mount(Host)
+    await flushPromises()
+
+    const dialog = wrapper.find('dialog').element as HTMLDialogElement
+    let connected = false
+    Object.defineProperty(dialog, 'isConnected', {
+      configurable: true,
+      get: () => connected,
+    })
+    const showModalSpy = vi.fn(() => {
+      if (!connected) {
+        throw new DOMException(
+          'Failed to execute showModal on HTMLDialogElement: The element is not in a Document.',
+          'InvalidStateError'
+        )
+      }
+      dialog.setAttribute('open', '')
+    })
+    dialog.showModal = showModalSpy
+
+    // 初始离屏态将 open 设为 true，应防护不调用 showModal 且不抛 InvalidStateError
+    showModal.value = true
+    await nextTick()
+    await flushPromises()
+    expect(showModalSpy).not.toHaveBeenCalled()
+
+    // KeepAlive 切走再切回，且 isConnected 变为 true 后，重新激活应触发 showModal
+    keepAliveActive.value = false
+    await nextTick()
+    await flushPromises()
+
+    connected = true
+    keepAliveActive.value = true
+    await nextTick()
+    await flushPromises()
+
+    expect(showModalSpy).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('7. biobankPreservationDomain.extractSangonSequences 应请求 /api/other_tools/sangon_16s/extract-sequences', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: 'ok', sequences: { 'Q-01': 'ATGC' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    )
+
+    try {
+      const res = await biobankPreservationDomain.extractSangonSequences({
+        order_dir_name: 'order_dir_1',
+        query_titles: ['Q-01'],
+      })
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1)
+      const [requestUrl] = fetchSpy.mock.calls[0]!
+      expect(String(requestUrl)).toContain('/api/other_tools/sangon_16s/extract-sequences')
+      expect(String(requestUrl)).not.toContain('/api/other-tools/')
+      expect(res.sequences?.['Q-01']).toBe('ATGC')
+    } finally {
+      fetchSpy.mockRestore()
+    }
   })
 })

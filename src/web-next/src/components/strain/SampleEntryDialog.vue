@@ -26,10 +26,18 @@
           <div class="layout-left">
             <SamplePositionBanner :path="positionPath" :label="positionLabel" />
 
-            <!-- 样本编号 -->
+            <!-- 菌株编号 -->
             <div class="form-section">
               <h4 class="section-label">{{ t('strain.label.code') }}</h4>
-              <SampleCodeInput :initial-selections="initialCategorySelections" @update="handleCodeUpdate" />
+              <div class="form-group">
+                <label>菌株编号</label>
+                <input
+                  v-model="form.sampleCode"
+                  data-testid="entry-sample-code-input"
+                  class="text-input"
+                  placeholder="如 HJBV0001 或自定义编号"
+                />
+              </div>
             </div>
 
             <!-- 样本核心标识 -->
@@ -37,13 +45,31 @@
               <h4 class="section-label">样本核心信息</h4>
               <div class="form-group required">
                 <label>{{ t('strain.label.name') }} <span class="required-mark">*</span></label>
-                <input v-model="form.name" class="text-input" :placeholder="t('strain.placeholder.name')" />
+                <input
+                  v-model="form.name"
+                  data-testid="entry-name-input"
+                  class="text-input"
+                  :placeholder="t('strain.placeholder.name')"
+                />
               </div>
 
               <div class="form-row">
-                <div class="form-group">
-                  <label>{{ t('strain.label.type') }}</label>
-                  <div class="read-only-field">{{ getSampleTypeLabel() }}</div>
+                <div class="form-group required">
+                  <label>{{ t('strain.label.type') }} <span class="required-mark">*</span></label>
+                  <select
+                    v-model="form.sampleType"
+                    data-testid="entry-sample-type-select"
+                    class="text-input"
+                  >
+                    <option value="">请选择样本类型...</option>
+                    <option
+                      v-for="opt in SAMPLE_TYPE_OPTIONS"
+                      :key="opt.value"
+                      :value="opt.value"
+                    >
+                      {{ opt.label }}
+                    </option>
+                  </select>
                 </div>
                 <div class="form-group">
                   <label>{{ t('strain.label.seq_type') }}</label>
@@ -85,7 +111,12 @@
 
               <div class="form-group">
                 <label>{{ t('strain.label.species') }}</label>
-                <div class="read-only-field">{{ form.species || '等待编号生成...' }}</div>
+                <input
+                  v-model="form.species"
+                  data-testid="entry-species-input"
+                  class="text-input"
+                  placeholder="如 溶藻弧菌 / Aeromonas veronii"
+                />
               </div>
             </div>
 
@@ -136,7 +167,7 @@
                 <AppIcon name="storage-grid" :size="40" />
               </div>
               <h3>暂无扩展属性</h3>
-              <p>请先在左侧选择 <strong>大类 (A)</strong> 或样本类型</p>
+              <p>请先在左侧选择样本类型</p>
             </div>
 
             <template v-else>
@@ -189,10 +220,7 @@ import { useI18n } from '../../locales'
 import { useStrainStore, type SampleCategory } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
 import { useSequenceStore } from '../../stores/sequence'
-import { useCodeGenerator } from '../../composables/useCodeGenerator'
-import { useTaxonomySync } from '../../composables/useTaxonomySync'
-import type { CodeGenerationRequest } from '../../types/codeSystem'
-import type { SampleCodeUpdatePayload } from './sampleCodeHelpers'
+import { SAMPLE_TYPE_OPTIONS } from './detail/useSampleDetail'
 
 // 子组件
 import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
@@ -205,9 +233,6 @@ import VirusForm from './forms/VirusForm.vue'
 import ProteinForm from './forms/ProteinForm.vue'
 import CellForm from './forms/CellForm.vue'
 import PhageForm from './forms/PhageForm.vue'
-import SampleCodeInput from './SampleCodeInput.vue'
-import { createLogger } from '../../utils/logger'
-const logger = createLogger('SampleEntryDialog')
 
 interface Props {
   freezerId?: string
@@ -226,26 +251,16 @@ const { t } = useI18n()
 const strain = useStrainStore()
 const appStore = useAppStore()
 const sequenceStore = useSequenceStore()
-const codeGen = useCodeGenerator()
-const { attemptTaxonomicMatch, syncTaxonomyToBackend } = useTaxonomySync()
-
-interface InitialCategorySelections {
-  category?: string
-  genus?: string
-  species?: string
-}
 
 const form = ref({
   name: '', accession: '', species: '', strain: '', sampleType: '' as SampleCategory | '',
   sequenceType: 'DNA' as 'DNA' | 'RNA' | 'Protein', sequence: '', source: '', host: '', country: '', collectionDate: '',
-  sampleCode: '', codeSource: '', codeCategory: '', codeGenus: '', codeSpecies: '', codePassage: 0, codeSerial: 0,
+  sampleCode: '', codeSource: '-', codeCategory: '', codeGenus: '', codeSpecies: '', codePassage: 0, codeSerial: 0,
   metadata: { storageDate: new Date().toISOString().split('T')[0], biosafetyLevel: 'BSL-1' } as Record<string, unknown>
 })
 
 const aliquotCount = ref(1); const syncToGeneDB = ref(false); const geneInfo = ref({ seqType: '16S', title: '' })
-const initialCategorySelections = ref<InitialCategorySelections | undefined>(undefined)
 const openDropdown = ref<string | null>(null)
-const pendingRequest = ref<CodeGenerationRequest | null>(null)
 
 // 常量定义
 const SEQUENCE_TYPE_OPTIONS = [
@@ -253,7 +268,35 @@ const SEQUENCE_TYPE_OPTIONS = [
   { value: 'RNA', label: 'RNA (核酸)' },
   { value: 'Protein', label: 'Protein (蛋白)' },
 ] as const
-const CATEGORY_CODE_TO_SAMPLE_TYPE: Record<string, SampleCategory> = { '1': 'Bacteria', '2': 'Virus', '3': 'Phage', '4': 'Fungi', '5': 'Plasmid', '6': 'CellLine', '7': 'GenomicDNA', '8': 'Protein', '9': 'Other' }
+
+const SAMPLE_TYPE_TO_CODE_CATEGORY: Record<string, string> = {
+  Bacteria: 'B',
+  Phage: 'P',
+  Virus: 'V',
+  Fungi: 'F',
+  Archaea: 'A',
+  Plasmid: 'L',
+  GenomicDNA: 'D',
+  RNA: 'R',
+  Protein: 'T',
+  CellLine: 'C',
+  CompetentCell: 'C',
+}
+
+function resolveCodeCategory(sampleType: string): string {
+  return SAMPLE_TYPE_TO_CODE_CATEGORY[sampleType] || ''
+}
+
+function parseSampleCodeSegments(sampleCode: string): { codeGenus: string; codeSerial: number } {
+  const match = /^([A-Z]{4}|ZJ)(\d{3,6})$/i.exec(sampleCode.trim())
+  if (!match) {
+    return { codeGenus: '', codeSerial: 0 }
+  }
+  return {
+    codeGenus: (match[1] || '').toUpperCase(),
+    codeSerial: parseInt(match[2] || '0', 10) || 0,
+  }
+}
 
 // 逻辑计算
 const isLogicalEntry = computed(() => {
@@ -274,6 +317,7 @@ const canSubmit = computed(() => form.value.name.trim().length > 0 && form.value
 watch(
   () => form.value.sampleType,
   (newType) => {
+    form.value.codeCategory = resolveCodeCategory(newType)
     if (newType === 'Phage') {
       const nextMeta: Record<string, unknown> = {
         ...form.value.metadata,
@@ -304,53 +348,41 @@ watch(
   }
 )
 
-onMounted(async () => {
+onMounted(() => {
   if (strain.pendingBlastDraft) {
     const draft = strain.consumePendingBlastDraft()
     if (!draft) return
 
-    // 异步同步物种到后端
-    if (draft.species) {
-      const syncRes = await syncTaxonomyToBackend(draft.species)
-      if (syncRes) {
-        initialCategorySelections.value = {
-          category: syncRes.codeCategory,
-          genus: syncRes.codeGenus,
-          species: syncRes.codeSpecies
-        }
-        form.value.name = syncRes.speciesName
-        form.value.species = syncRes.speciesName
-
-        // 关键修复：同步成功后，必须立即触发一次数据联动，否则 sampleType 为空导致无法提交
-        handleCodeUpdate({
-          sampleCode: '', // 初始占空，等待 SampleCodeInput 接管
-          codeSource: '',
-          codeCategory: syncRes.codeCategory || '',
-          codeGenus: syncRes.codeGenus || '',
-          codeSpecies: syncRes.codeSpecies || '',
-          codePassage: 0,
-          codeSerial: 0,
-          generationRequest: null,
-        })
-      }
+    const speciesText = String(draft.species || '').trim()
+    const lowerSpecies = speciesText.toLowerCase()
+    let detectedType: SampleCategory = 'Bacteria'
+    if (lowerSpecies.includes('phage')) {
+      detectedType = 'Phage'
+    } else if (lowerSpecies.includes('virus')) {
+      detectedType = 'Virus'
     }
 
-    const match = attemptTaxonomicMatch(draft.species || ''); const consensus = match?.consensus || draft.species || ''
+    const draftName = typeof draft.name === 'string' ? draft.name.trim() : ''
+    const resolvedName = draftName || speciesText || String(draft.accession || '').trim()
 
-    // 深度合并草稿信息，确保 BLAST 的 identity, evalue 等 metadata 不丢失
     Object.assign(form.value, {
-      name: form.value.name || consensus,
-      species: form.value.species || consensus,
-      sequence: draft.sequence || '',
-      accession: draft.accession || form.value.accession,
-      strain: draft.strain || '',
+      species: speciesText,
+      name: resolvedName,
+      accession: String(draft.accession || ''),
+      strain: String(draft.strain || ''),
+      sequence: String(draft.sequence || ''),
+      sampleType: detectedType,
+      codeCategory: resolveCodeCategory(detectedType),
       metadata: {
         ...form.value.metadata,
-        ...(draft.metadata || {})
+        ...(draft.metadata || {}),
       }
     })
 
-    if (form.value.sequence) { syncToGeneDB.value = true; geneInfo.value.title = `${consensus}_16S` }
+    if (form.value.sequence) {
+      syncToGeneDB.value = true
+      geneInfo.value.title = speciesText ? `${speciesText}_16S` : resolvedName
+    }
   }
 })
 
@@ -365,56 +397,16 @@ function getDynamicForm() {
   return null
 }
 
-function handleCodeUpdate(data: SampleCodeUpdatePayload) {
-  form.value.sampleCode = data.sampleCode || ''
-  form.value.codeSource = data.codeSource || ''
-  form.value.codeCategory = data.codeCategory || ''
-  form.value.codeGenus = data.codeGenus || ''
-  form.value.codeSpecies = data.codeSpecies || ''
-  form.value.codePassage = data.codePassage ?? 0
-  form.value.codeSerial = data.codeSerial ?? 0
-
-  pendingRequest.value = data.generationRequest || null
-  const inferred = CATEGORY_CODE_TO_SAMPLE_TYPE[data.codeCategory]; if (inferred) form.value.sampleType = inferred
-  const res = codeGen.resolve(data.sampleCode)
-  if (res && res.genusName !== '未知属') {
-    // 核心改进：如果已经识别到“种”，则直接使用种名（种名通常已包含属名信息），避免冗余堆叠
-    const name = res.speciesName !== '未知种' ? res.speciesName : res.genusName
-    form.value.species = name
-    if (!form.value.name || form.value.name.includes('.')) {
-      form.value.name = name
-    }
-  }
-}
-
 async function handleConfirm() {
   if (!canSubmit.value) return
-  if (pendingRequest.value) {
-    try {
-      const code = codeGen.commit(pendingRequest.value)
-      form.value.sampleCode = code
-      form.value.codeSource = pendingRequest.value.sourceCode
-      form.value.codeCategory = pendingRequest.value.categoryCode
-      form.value.codeGenus = pendingRequest.value.genusCode
-      form.value.codeSpecies = pendingRequest.value.speciesCode
-      form.value.codePassage = pendingRequest.value.passage
-      const parsedSerial = parseInt(code.slice(-4), 10)
-      if (!Number.isNaN(parsedSerial)) {
-        form.value.codeSerial = parsedSerial
-      }
-    } catch (err: unknown) {
-      logger.error('[SampleEntryDialog] 编码提交失败:', err)
-      const msg = err instanceof Error ? err.message : String(err)
-      appStore.showNotification(`入库失败: ${msg}`, 'error')
-      return
-    }
-  }
 
-  // 最终校验：确保 14 位编号已生成
-  if (!form.value.sampleCode && !form.value.accession) {
-    appStore.showNotification('无法入库：样本编号尚未生成，请检查分类选择是否完整', 'warning')
-    return
-  }
+  const trimmedSampleCode = form.value.sampleCode.trim()
+  const { codeGenus, codeSerial } = parseSampleCodeSegments(trimmedSampleCode)
+  form.value.sampleCode = trimmedSampleCode
+  form.value.codeGenus = codeGenus
+  form.value.codeSerial = codeSerial
+  form.value.codeSource = form.value.codeSource || '-'
+  form.value.codeCategory = resolveCodeCategory(form.value.sampleType)
 
   // 同步 Phage 唯一宿主字段与标准效价单位
   const normalizedMetadata: Record<string, unknown> = { ...form.value.metadata }
@@ -545,7 +537,6 @@ async function handleConfirm() {
 // 基础 UI 下拉控制逻辑保留在容器
 function toggleDropdown(n: string) { openDropdown.value = openDropdown.value === n ? null : n }
 function handleDropdownSelect(f: 'sequenceType', v: 'DNA' | 'RNA' | 'Protein') { form.value[f] = v; openDropdown.value = null }
-function getSampleTypeLabel() { return form.value.sampleType || '等待识别...' }
 function getSequenceTypeLabel() { return SEQUENCE_TYPE_OPTIONS.find(o => o.value === form.value.sequenceType)?.label || 'DNA' }
 </script>
 

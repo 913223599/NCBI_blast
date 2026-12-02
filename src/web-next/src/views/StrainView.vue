@@ -2,7 +2,7 @@
 /**
  * StrainView - 菌毒种与配型资产工作台入口
  * 采用 6 卡片枢纽架构整合：保藏拓扑、台账入库、菌株-噬菌体配型谱、
- * 在线文档插件、在库统计看板与 14 位编码分类规范，并统一挂载全局详情与快速入库弹窗。
+ * 在线文档插件、在库统计看板与实验室属码与保藏规则，并统一挂载全局详情与快速入库弹窗。
  */
 import { computed, defineAsyncComponent, defineComponent, h, onActivated, onMounted, ref, watch } from 'vue'
 import type { Component } from 'vue'

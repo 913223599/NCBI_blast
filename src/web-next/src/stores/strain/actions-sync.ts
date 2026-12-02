@@ -2,13 +2,6 @@ import type { Ref } from 'vue'
 import { getBridge, onEvent } from '../../bridge'
 import { createLogger } from '../../utils/logger'
 import type { Freezer, StrainRecord } from './types'
-import type { CodeLookupEntry, SerialCounter, SourceEntry } from '../../types/codeSystem'
-
-interface CodeConfig {
-  assignMode: string
-  serialDigits: number
-  version: string
-}
 
 const _log = createLogger('StrainSync')
 
@@ -37,21 +30,11 @@ interface StrainLoadAllPayload {
   freezers?: Freezer[]
   records?: RawStrainRecordPayload[]
   total_count?: number
-  codeLookup?: {
-    entries?: CodeLookupEntry[]
-    sources?: SourceEntry[]
-    counters?: SerialCounter[]
-    config?: Partial<CodeConfig>
-  }
 }
 
 interface SyncActionState {
   freezers: Ref<Freezer[]>
   records: Ref<StrainRecord[]>
-  codeLookupEntries: Ref<CodeLookupEntry[]>
-  sourceEntries: Ref<SourceEntry[]>
-  serialCounters: Ref<SerialCounter[]>
-  codeConfig: Ref<CodeConfig>
   isInitialized: Ref<boolean>
   serverTotalCount: Ref<number>
   getIsUpdating: () => boolean
@@ -59,8 +42,6 @@ interface SyncActionState {
 
 interface SyncEventPayload {
   module?: string
-  original?: string
-  translated?: string
 }
 
 export function useSyncActions(
@@ -71,10 +52,6 @@ export function useSyncActions(
   const {
     freezers,
     records,
-    codeLookupEntries,
-    sourceEntries,
-    serialCounters,
-    codeConfig,
     isInitialized,
   } = state
 
@@ -161,40 +138,6 @@ export function useSyncActions(
               state.serverTotalCount.value = data.total_count
             }
 
-            _log.debug('[Sync] 检查 codeLookup 数据:', Boolean(data.codeLookup))
-            if (data.codeLookup) {
-              const entries = data.codeLookup.entries || []
-              _log.debug(`[Sync] 加载 codeLookup: ${entries.length} 个条目`)
-
-              if (entries.length > 0) {
-                _log.debug('[Sync] Sample entries:')
-                entries.slice(0, 5).forEach((entry, idx) => {
-                  _log.debug(
-                    `  [${idx}] level=${entry.level}, fullPath="${entry.fullPath}", parentPath="${entry.parentPath}", name=${entry.name}`
-                  )
-                })
-                const levelCounts: Record<number, number> = {}
-                entries.forEach((e) => {
-                  const level = e.level || 0
-                  levelCounts[level] = (levelCounts[level] || 0) + 1
-                })
-                _log.debug('[Sync] Entries by level:', levelCounts)
-              }
-
-              codeLookupEntries.value = entries
-              sourceEntries.value = data.codeLookup.sources || []
-              serialCounters.value = data.codeLookup.counters || []
-              codeConfig.value = {
-                ...codeConfig.value,
-                ...(data.codeLookup.config || {}),
-              }
-            } else {
-              _log.warn('[Sync] 后端未返回 codeLookup 数据，使用空数组')
-              codeLookupEntries.value = []
-              sourceEntries.value = []
-              serialCounters.value = []
-            }
-
             recordsActions.applyFilters()
             _log.debug(`[Sync] 数据加载完成: ${records.value.length} 条样本, ${freezers.value.length} 个冰箱`)
 
@@ -237,73 +180,12 @@ export function useSyncActions(
           _log.debug('[Sync] 本地正在写入，跳过本次后端信号拦截')
         }
       }
-
-      if (type === 'data_updated' && data.module === 'dictionary') {
-        const bridge = getBridge()
-        bridge.db_load_code_lookup<{ counters?: SerialCounter[]; entries?: CodeLookupEntry[] } | null>((res) => {
-          if (res?.counters) serialCounters.value = res.counters
-          if (res?.entries) codeLookupEntries.value = res.entries
-        })
-      }
-
-      if (type === 'translation_done' && data.original) {
-        const entries = [...codeLookupEntries.value]
-        let changed = false
-
-        for (let i = 0; i < entries.length; i += 1) {
-          const entry = entries[i]
-          if (entry && (entry.latinName === data.original || entry.name === data.original)) {
-            if (data.translated && data.translated !== data.original) {
-              entries[i] = {
-                ...entry,
-                name: `${data.translated}(${data.original})`,
-                verified: true,
-              } as CodeLookupEntry
-              changed = true
-            }
-          }
-        }
-
-        if (changed) {
-          codeLookupEntries.value = entries
-          autoSave()
-        }
-      }
     })
-  }
-
-  let autoSaveTimer: ReturnType<typeof setTimeout> | null = null
-
-  async function autoSave() {
-    if (!isInitialized.value) return
-    if (autoSaveTimer) clearTimeout(autoSaveTimer)
-
-    autoSaveTimer = setTimeout(async () => {
-      try {
-        const bridge = getBridge()
-        const data = {
-          entries: [...codeLookupEntries.value],
-          sources: [...sourceEntries.value],
-          counters: [...serialCounters.value],
-          config: codeConfig.value,
-        }
-        bridge.db_save_code_lookup(data, (success: boolean) => {
-          if (success) {
-            _log.debug('[Sync] CodeLookup data persisted (debounced)')
-          }
-        })
-      } catch (e) {
-        _log.error('[Sync] AutoSave failed', e)
-      } finally {
-        autoSaveTimer = null
-      }
-    }, 800)
   }
 
   return {
     initFromDatabase,
     setupSync,
-    autoSave,
     cleanup: () => {
       if (cleanupHandler) {
         cleanupHandler()
