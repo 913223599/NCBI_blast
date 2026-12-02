@@ -11,6 +11,7 @@ import { analysisDomain } from './domains/analysis'
 import { biobankMatchingDomain } from './domains/biobankMatching'
 import { biobankConnectorsDomain } from './domains/biobankConnectors'
 import { biobankPreservationDomain } from './domains/biobankPreservation'
+import { storageDomain } from './domains/storage'
 import { createLogger } from '../utils/logger'
 
 const bridgeLog = createLogger('ElectronBridge')
@@ -25,6 +26,7 @@ const electronBridge = {
   ...biobankMatchingDomain,
   ...biobankConnectorsDomain,
   ...biobankPreservationDomain,
+  ...storageDomain,
 }
 
 let bridgeInstance: typeof electronBridge | null = null

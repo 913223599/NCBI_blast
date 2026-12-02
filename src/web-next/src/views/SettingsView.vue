@@ -10,6 +10,7 @@ import { useI18n } from '../locales'
 // 导入业务面板组件
 import AITranslationPanel from '../components/settings/AITranslationPanel.vue'
 import DatabasePanel from '../components/settings/DatabasePanel.vue'
+import StoragePanel from '../components/settings/StoragePanel.vue'
 import SystemParamsPanel from '../components/settings/SystemParamsPanel.vue'
 import UserInterfacePanel from '../components/settings/UserInterfacePanel.vue'
 import DictionaryPanel from '../components/settings/DictionaryPanel.vue'
@@ -21,6 +22,7 @@ const { t } = useI18n()
 const panels = computed(() => [
   { id: 'ai-translation', label: t('settings.panel.ai_translation') },
   { id: 'local-db', label: t('settings.panel.local_db') },
+  { id: 'storage', label: t('settings.panel.storage') },
   { id: 'system-params', label: t('settings.panel.system_params') },
   { id: 'user-interface', label: t('settings.panel.user_interface') },
   { id: 'dictionary', label: t('settings.panel.dictionary') },
@@ -53,10 +55,17 @@ const activePanel = ref('ai-translation')
             <line x1="16" y1="16" x2="16" y2="16"></line>
           </svg>
           <!-- 2. 本地数据库 -->
-          <svg v-else-if="panel.id === 'local-db'" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+          <svg v-else-if="panel.id === 'local-db'" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
             <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path>
             <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
+          </svg>
+          <!-- 3. 存储空间 -->
+          <svg v-else-if="panel.id === 'storage'" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+            <line x1="3" y1="14" x2="21" y2="14"></line>
+            <circle cx="8" cy="17" r="1"></circle>
+            <line x1="13" y1="17" x2="17" y2="17"></line>
           </svg>
           <!-- 3. 系统参数 -->
           <svg v-else-if="panel.id === 'system-params'" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
@@ -92,6 +101,7 @@ const activePanel = ref('ai-translation')
     <div class="settings-content scroll-y">
       <AITranslationPanel v-if="activePanel === 'ai-translation'" />
       <DatabasePanel v-if="activePanel === 'local-db'" />
+      <StoragePanel v-if="activePanel === 'storage'" @navigate-panel="activePanel = $event" />
       <SystemParamsPanel v-if="activePanel === 'system-params'" />
       <UserInterfacePanel v-if="activePanel === 'user-interface'" />
       <DictionaryPanel v-if="activePanel === 'dictionary'" />

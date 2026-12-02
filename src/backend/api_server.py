@@ -561,7 +561,7 @@ async def api_health():
     return {"status": "ok", "service": "ncbi-bio-station"}
 
 # 动态载入分散在各路由模块的接口
-from .routes import blast, strains, dictionary, phylo, figure_studio, settings, core, common, taxonomy, biobank_matching, biobank_connectors, biobank_preservation  # noqa: E402
+from .routes import blast, strains, dictionary, phylo, figure_studio, settings, storage, core, common, taxonomy, biobank_matching, biobank_connectors, biobank_preservation  # noqa: E402
 
 app.include_router(common.router)
 app.include_router(blast.router)
@@ -573,6 +573,7 @@ app.include_router(dictionary.router)
 app.include_router(phylo.router)
 app.include_router(figure_studio.router)
 app.include_router(settings.router)
+app.include_router(storage.router)
 app.include_router(taxonomy.router)
 app.include_router(core.router)
 

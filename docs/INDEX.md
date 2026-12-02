@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 36 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 37 份子文档）。
 
 ## 目录结构
 
@@ -57,6 +57,7 @@ docs/
 - [records/engineering/engineering_optimization_record.md](records/engineering/engineering_optimization_record.md) — 全仓库工程化优化改造记录
 - [records/engineering/code_quality_governance_p2_record.md](records/engineering/code_quality_governance_p2_record.md) — 代码质量 P2 级治理与结构收口留档
 - [records/engineering/readme_update_record.md](records/engineering/readme_update_record.md) — README 文档重构与目录更新留档
+- [records/engineering/storage_maintenance_panel.md](records/engineering/storage_maintenance_panel.md) — 设置页存储空间管理维护功能研发记录
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 
