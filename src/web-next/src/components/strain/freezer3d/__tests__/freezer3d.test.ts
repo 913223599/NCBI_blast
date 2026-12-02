@@ -2145,4 +2145,128 @@ describe('3D 超低温冰箱数字孪生与交互测试套件', () => {
       getContextSpy.mockRestore()
     }
   })
+
+  it('28. WebGL 1 下非 2 的幂 (NPOT) 贴图自动禁用 Mipmap 与 Repeat，2 的幂贴图保持 Mipmap 并遵循 maxAnisotropy', async () => {
+    const {
+      configureTextureRuntimeCapabilities,
+      createBoxLabelTexture,
+      createBoxTopOverviewTexture,
+      createDrawerLabelTexture,
+      createLabFloorTexture,
+      isPowerOfTwo,
+      resetTextureRuntimeCapabilities,
+    } = await import('../textureFactory')
+
+    expect(isPowerOfTwo(1024)).toBe(true)
+    expect(isPowerOfTwo(512)).toBe(true)
+    expect(isPowerOfTwo(144)).toBe(false)
+    expect(isPowerOfTwo(384)).toBe(false)
+    expect(isPowerOfTwo(640)).toBe(false)
+
+    const stubCtx = new Proxy(
+      {
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        createLinearGradient: () => ({ addColorStop: () => {} }),
+        createRadialGradient: () => ({ addColorStop: () => {} }),
+        measureText: (text: string) => ({ width: text.length * 10 }),
+      } as Record<string, unknown>,
+      {
+        get(obj, prop: string) {
+          if (prop in obj) return obj[prop]
+          return () => {}
+        },
+        set(obj, prop: string, val) {
+          obj[prop] = val
+          return true
+        },
+      },
+    ) as unknown as CanvasRenderingContext2D
+
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((() => stubCtx) as unknown as typeof HTMLCanvasElement.prototype.getContext)
+
+    const textures: THREE.CanvasTexture[] = []
+    try {
+      configureTextureRuntimeCapabilities({ isWebGL2: false, maxAnisotropy: 4 })
+
+      const drawerTex = createDrawerLabelTexture('D1', 5, 10, 500)
+      const boxSideTex = createBoxLabelTexture('KLBK-AA', 10, 10, 36)
+      const boxTopTex = createBoxTopOverviewTexture('YLBE-AA', 10, 10, 36)
+      const floorTex = createLabFloorTexture()
+
+      expect(drawerTex).not.toBeNull()
+      expect(boxSideTex).not.toBeNull()
+      expect(boxTopTex).not.toBeNull()
+      expect(floorTex).not.toBeNull()
+
+      textures.push(drawerTex!, boxSideTex!, boxTopTex!, floorTex!)
+
+      for (const npotTex of [drawerTex!, boxSideTex!, boxTopTex!]) {
+        expect(npotTex.generateMipmaps).toBe(false)
+        expect(npotTex.minFilter).toBe(THREE.LinearFilter)
+        expect(npotTex.wrapS).toBe(THREE.ClampToEdgeWrapping)
+        expect(npotTex.wrapT).toBe(THREE.ClampToEdgeWrapping)
+        expect(npotTex.anisotropy).toBe(4)
+      }
+
+      // 1024x1024 为 2 的幂纹理，在 WebGL 1 下仍可安全保留 Mipmap 与 RepeatWrapping
+      expect(floorTex!.generateMipmaps).toBe(true)
+      expect(floorTex!.minFilter).toBe(THREE.LinearMipmapLinearFilter)
+      expect(floorTex!.wrapS).toBe(THREE.RepeatWrapping)
+      expect(floorTex!.wrapT).toBe(THREE.RepeatWrapping)
+      expect(floorTex!.anisotropy).toBe(4)
+    } finally {
+      for (const tex of textures) {
+        tex.dispose()
+      }
+      resetTextureRuntimeCapabilities()
+      getContextSpy.mockRestore()
+    }
+  })
+
+  it('29. Freezer3DStage 在 WebGL 探测通过但控制器构造抛错时安全降级至 2D 提示态而不崩溃', async () => {
+    vi.resetModules()
+    vi.doMock('../Freezer3DSceneController', () => {
+      class BrokenWebGLController {
+        static isWebGLSupported(): boolean {
+          return true
+        }
+        constructor() {
+          throw new Error('WebGL context lost during D3D9Ex init')
+        }
+        dispose(): void {}
+      }
+      return {
+        Freezer3DSceneController: BrokenWebGLController,
+        OUTER_DOOR_OPEN_ANGLE: -2.04,
+        INNER_DOOR_OPEN_ANGLE: -1.58,
+      }
+    })
+
+    try {
+      const [{ default: MockedFreezer3DStage }, { useStrainStore: useMockedStrainStore }] =
+        await Promise.all([
+          import('../Freezer3DStage.vue'),
+          import('../../../../stores/strain'),
+        ])
+      const { freezers } = createDemoFreezers()
+      const strain = useMockedStrainStore()
+      strain.freezers = [freezers[0]!]
+
+      const wrapper = mount(MockedFreezer3DStage)
+      await flushPromises()
+
+      expect(wrapper.find('[data-testid="freezer3d-webgl-fallback"]').exists()).toBe(true)
+      wrapper.unmount()
+    } finally {
+      vi.doUnmock('../Freezer3DSceneController')
+      vi.resetModules()
+    }
+  })
 })

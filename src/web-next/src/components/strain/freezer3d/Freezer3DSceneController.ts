@@ -50,7 +50,7 @@ import {
   type SharedFreezerAssets,
   type SlotInstanceMeta,
 } from './geometryBuilders'
-import { createLabFloorTexture } from './textureFactory'
+import { configureTextureRuntimeCapabilities, createLabFloorTexture } from './textureFactory'
 import type {
   Freezer3DCallbacks,
   Freezer3DRelocateOverlay,
@@ -143,9 +143,15 @@ export class Freezer3DSceneController {
     this.callbacks = callbacks
     this.staticBag = createDisposableBag()
     this.freezerBag = createDisposableBag()
-    this.sharedAssets = createSharedFreezerAssets(this.freezerBag)
 
-    // 1. 浅亮医学实验室氛围场景
+    // 1. 先探测最佳可用 WebGL 上下文，避免老旧 GPU / 远程桌面在 Three.js 内反复创建失败
+    const canvas = document.createElement('canvas')
+    const acquired = Freezer3DSceneController.acquireBestWebGLContext(canvas)
+    if (!acquired) {
+      throw new Error('当前显卡或远程桌面环境暂不支持 WebGL 3D 渲染')
+    }
+
+    // 2. 浅亮医学实验室氛围场景
     this.scene = new THREE.Scene()
     this.scene.background = new THREE.Color('#f1f5f9')
     this.scene.fog = new THREE.Fog('#f1f5f9', 9, 24)
@@ -155,15 +161,35 @@ export class Freezer3DSceneController {
     this.camera = new THREE.PerspectiveCamera(42, width / height, 0.08, 60)
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      powerPreference: 'high-performance',
+      canvas,
+      context: acquired.context,
+      antialias: acquired.isWebGL2,
+      powerPreference: acquired.isWebGL2 ? 'high-performance' : 'default',
     })
-    // 恢复最高 2x DPR 渲染清晰度，同时依赖停帧与按需重绘控制功耗
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+    const rendererIsWebGL2 = Boolean(this.renderer.capabilities?.isWebGL2 ?? acquired.isWebGL2)
+    const maxAnisotropy =
+      typeof this.renderer.capabilities?.getMaxAnisotropy === 'function'
+        ? this.renderer.capabilities.getMaxAnisotropy()
+        : 1
+    // 必须先按真实 GPU 能力配置纹理采样策略，再构建共享材质资产（避免 WebGL 1 下 NPOT 贴图触发反复降质重采样）
+    configureTextureRuntimeCapabilities({
+      isWebGL2: rendererIsWebGL2,
+      maxAnisotropy,
+    })
+    this.sharedAssets = createSharedFreezerAssets(this.freezerBag)
+
+    if (rendererIsWebGL2) {
+      // 恢复最高 2x DPR 渲染清晰度，同时依赖停帧与按需重绘控制功耗
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
+      this.renderer.shadowMap.enabled = true
+      this.renderer.shadowMap.autoUpdate = false
+      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    } else {
+      log.warn('检测到当前设备仅支持 WebGL 1（如老旧核显或远程桌面 Direct3D9Ex），已自动启用兼容渲染模式与 NPOT 贴图保护')
+      this.renderer.setPixelRatio(1)
+      this.renderer.shadowMap.enabled = false
+    }
     this.renderer.setSize(width, height)
-    this.renderer.shadowMap.enabled = true
-    this.renderer.shadowMap.autoUpdate = false
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
     this.renderer.outputColorSpace = THREE.SRGBColorSpace
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
     this.renderer.toneMappingExposure = 1.08
@@ -176,10 +202,12 @@ export class Freezer3DSceneController {
     this.sharedCavityLight = new THREE.PointLight('#e0f2fe', 0, 2.4, 1.5)
     this.scene.add(this.sharedCavityLight)
 
-    this.setupEnvironmentReflection()
-    this.setupLightingAndFloor()
+    if (rendererIsWebGL2) {
+      this.setupEnvironmentReflection()
+    }
+    this.setupLightingAndFloor(rendererIsWebGL2)
 
-    // 2. 绑定事件与尺寸观察器
+    // 2. 绑定事件回调（在构造函数体内赋值以满足 TS strictPropertyInitialization）与尺寸观察器
     this.boundOnPointerDown = this.handlePointerDown.bind(this)
     this.boundOnPointerMove = this.handlePointerMove.bind(this)
     this.boundOnPointerUp = this.handlePointerUp.bind(this)
@@ -187,6 +215,10 @@ export class Freezer3DSceneController {
     this.boundOnWheel = this.handleWheel.bind(this)
     this.boundOnDblClick = this.handleDoubleClick.bind(this)
 
+    this.setupAfterRendererInit()
+  }
+
+  private setupAfterRendererInit(): void {
     const dom = this.renderer.domElement
     dom.addEventListener('pointerdown', this.boundOnPointerDown)
     dom.addEventListener('pointermove', this.boundOnPointerMove)
@@ -204,6 +236,26 @@ export class Freezer3DSceneController {
 
     this.applyCameraTransform()
     this.wakeUp()
+  }
+
+  /** 预探测当前浏览器/驱动最佳 WebGL 上下文（优先 WebGL 2，无则一次性直接降级 WebGL 1） */
+  private static acquireBestWebGLContext(
+    canvas: HTMLCanvasElement,
+  ): { context: WebGL2RenderingContext | WebGLRenderingContext; isWebGL2: boolean } | null {
+    const gl2 = canvas.getContext('webgl2', {
+      antialias: true,
+      powerPreference: 'high-performance',
+    })
+    if (gl2) {
+      return { context: gl2, isWebGL2: true }
+    }
+    const gl1 =
+      canvas.getContext('webgl', { antialias: false, powerPreference: 'default' }) ||
+      canvas.getContext('experimental-webgl', { antialias: false })
+    if (gl1) {
+      return { context: gl1 as WebGLRenderingContext, isWebGL2: false }
+    }
+    return null
   }
 
   /** 安全检测当前运行时是否支持 WebGL2/WebGL（jsdom 环境安全返回 false） */
@@ -246,14 +298,14 @@ export class Freezer3DSceneController {
     }
   }
 
-  private setupLightingAndFloor(): void {
-    const hemiLight = new THREE.HemisphereLight('#ffffff', '#cbd5e1', 1.16)
+  private setupLightingAndFloor(enableShadows = true): void {
+    const hemiLight = new THREE.HemisphereLight('#ffffff', '#cbd5e1', enableShadows ? 1.16 : 1.32)
     hemiLight.position.set(0, 8, 0)
     this.scene.add(hemiLight)
 
     const keyLight = new THREE.DirectionalLight('#ffffff', 1.42)
     keyLight.position.set(3.8, 6.2, 5.4)
-    keyLight.castShadow = true
+    keyLight.castShadow = enableShadows
     keyLight.shadow.mapSize.set(1024, 1024)
     keyLight.shadow.radius = 2.0
     keyLight.shadow.camera.near = 1.0

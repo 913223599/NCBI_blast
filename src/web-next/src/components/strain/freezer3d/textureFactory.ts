@@ -9,6 +9,38 @@ import * as THREE from 'three'
 const FONT_UI = '"Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif'
 const FONT_MONO = '"Consolas", "Segoe UI", "Microsoft YaHei", monospace'
 
+let runtimeIsWebGL2 = true
+let runtimeMaxAnisotropy = 16
+
+/** 判断纹理边长是否为 2 的幂（WebGL 1 仅对 POT 贴图原生支持 Mipmap 与 RepeatWrapping） */
+export function isPowerOfTwo(value: number): boolean {
+  const n = Math.trunc(value)
+  return n > 0 && (n & (n - 1)) === 0
+}
+
+/** 根据当前渲染器真实 WebGL 能力配置纹理采样策略 */
+export function configureTextureRuntimeCapabilities(options: {
+  isWebGL2: boolean
+  maxAnisotropy?: number
+}): void {
+  runtimeIsWebGL2 = Boolean(options.isWebGL2)
+  const cap = Number(options.maxAnisotropy)
+  runtimeMaxAnisotropy = Number.isFinite(cap) && cap >= 1 ? Math.min(16, Math.trunc(cap)) : 1
+}
+
+/** 恢复纹理采样能力到默认状态（仅供单元测试隔离调用） */
+export function resetTextureRuntimeCapabilities(): void {
+  runtimeIsWebGL2 = true
+  runtimeMaxAnisotropy = 16
+}
+
+function shouldDisableMipmapsForSize(width: number, height: number): boolean {
+  if (runtimeIsWebGL2) {
+    return false
+  }
+  return width > 0 && height > 0 && (!isPowerOfTwo(width) || !isPowerOfTwo(height))
+}
+
 interface CanvasSurface {
   canvas: HTMLCanvasElement
   ctx: CanvasRenderingContext2D | null
@@ -42,15 +74,27 @@ function applyTextureSampling(
   repeat: boolean,
   colorSpace: THREE.ColorSpace = THREE.SRGBColorSpace,
 ): THREE.CanvasTexture {
-  texture.anisotropy = 16
-  texture.generateMipmaps = true
-  texture.minFilter = THREE.LinearMipmapLinearFilter
+  const img = texture.image as { width?: number; height?: number } | undefined
+  const width = Number(img?.width ?? 0)
+  const height = Number(img?.height ?? 0)
+  const npotWebgl1 = shouldDisableMipmapsForSize(width, height)
+
+  texture.anisotropy = Math.min(16, runtimeMaxAnisotropy)
+  if (npotWebgl1) {
+    texture.generateMipmaps = false
+    texture.minFilter = THREE.LinearFilter
+    texture.wrapS = THREE.ClampToEdgeWrapping
+    texture.wrapT = THREE.ClampToEdgeWrapping
+  } else {
+    texture.generateMipmaps = true
+    texture.minFilter = THREE.LinearMipmapLinearFilter
+    if (repeat) {
+      texture.wrapS = THREE.RepeatWrapping
+      texture.wrapT = THREE.RepeatWrapping
+    }
+  }
   texture.magFilter = THREE.LinearFilter
   texture.colorSpace = colorSpace
-  if (repeat) {
-    texture.wrapS = THREE.RepeatWrapping
-    texture.wrapT = THREE.RepeatWrapping
-  }
   texture.needsUpdate = true
   return texture
 }
@@ -60,6 +104,8 @@ function finalizeTexture(
   repeat = false,
   colorSpace: THREE.ColorSpace = THREE.SRGBColorSpace,
 ): THREE.CanvasTexture {
+  const npotWebgl1 = shouldDisableMipmapsForSize(canvas.width, canvas.height)
+  const safeAnisotropy = Math.min(16, runtimeMaxAnisotropy)
   if (typeof document === 'undefined') {
     try {
       const texture = new THREE.CanvasTexture(canvas)
@@ -67,13 +113,13 @@ function finalizeTexture(
     } catch {
       const placeholder = {
         image: canvas,
-        anisotropy: 16,
-        generateMipmaps: true,
-        minFilter: THREE.LinearMipmapLinearFilter,
+        anisotropy: safeAnisotropy,
+        generateMipmaps: !npotWebgl1,
+        minFilter: npotWebgl1 ? THREE.LinearFilter : THREE.LinearMipmapLinearFilter,
         magFilter: THREE.LinearFilter,
         colorSpace,
-        wrapS: repeat ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping,
-        wrapT: repeat ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping,
+        wrapS: repeat && !npotWebgl1 ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping,
+        wrapT: repeat && !npotWebgl1 ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping,
         repeat: new THREE.Vector2(1, 1),
         needsUpdate: true,
         dispose: (): void => undefined,

@@ -109,6 +109,17 @@ app.commandLine.appendSwitch('log-level', '3');
 // 注意: 不要启用 'remote-debugging-pipe'。该开关要求由外部控制端提供 fd3/fd4 管道，
 // 独立运行时会干扰调试端点初始化 (见 electron/electron#27287)，仅自动化测试时才需要。
 
+// ─── 远程桌面 / 老旧核显兼容性渲染开关（按需通过环境变量开启，不影响默认硬件加速） ─
+if (process.env.BIOSTATION_SOFTWARE_WEBGL === '1') {
+    app.commandLine.appendSwitch('use-gl', 'angle');
+    app.commandLine.appendSwitch('use-angle', 'swiftshader');
+    app.commandLine.appendSwitch('enable-unsafe-swiftshader');
+    console.log('[Electron] 已通过 BIOSTATION_SOFTWARE_WEBGL=1 启用 SwiftShader 软件 WebGL 渲染');
+} else if (process.env.BIOSTATION_DISABLE_GPU === '1') {
+    app.disableHardwareAcceleration();
+    console.log('[Electron] 已通过 BIOSTATION_DISABLE_GPU=1 禁用 GPU 硬件加速');
+}
+
 // ─── 配置常量与跨平台路径解析 ──────────────────────
 const API_SERVER_SCRIPT = path.join(PROJECT_ROOT, 'src', 'backend', 'api_server.py');
 const API_PORT = 8765;

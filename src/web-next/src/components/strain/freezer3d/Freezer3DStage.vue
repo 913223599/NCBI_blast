@@ -737,6 +737,7 @@ import type {
 import { useAppStore } from '../../../stores/app'
 import { useStrainStore } from '../../../stores/strain'
 import { shouldSubmitOnEnter } from '../../../utils/ime'
+import { createLogger } from '../../../utils/logger'
 import type {
   Freezer,
   FreezerBox,
@@ -791,6 +792,7 @@ const emit = defineEmits<{
 
 const strain = useStrainStore()
 const appStore = useAppStore()
+const log = createLogger('Freezer3DStage')
 
 const webglSupported = ref(Freezer3DSceneController.isWebGLSupported())
 const demoMode = ref(false)
@@ -1291,66 +1293,75 @@ function stepBackStage(): boolean {
 function ensureControllerReady(): void {
   if (!webglSupported.value || !hasStageContent.value || !canvasHostRef.value) return
   if (!controller) {
-    controller = new Freezer3DSceneController(canvasHostRef.value, {
-      onSelectFreezer: (freezerId) => {
-        dispatchAction({ type: 'select_freezer', freezerId })
-      },
-      onOpenDoor: (freezerId) => {
-        openDoor(freezerId)
-      },
-      onCloseDoor: () => {
-        closeDoor()
-      },
-      onPullRack: (shelfId, cabinetId, drawerId) => {
-        pullRack(shelfId, cabinetId, drawerId)
-      },
-      onPushRack: () => {
-        pushRack()
-      },
-      onPullDrawer: (drawerId, shelfId, cabinetId) => {
-        pullDrawer(drawerId, shelfId, cabinetId)
-      },
-      onPushDrawer: () => {
-        pushDrawer()
-      },
-      onSelectDrawer: (drawerId) => {
-        pullDrawer(drawerId)
-      },
-      onOpenBox: (shelfId, cabinetId, drawerId, boxId) => {
-        openBox(shelfId, cabinetId, drawerId, boxId)
-      },
-      onRelocateClickBox: (payload) => {
-        handleRelocateBoxClick(payload)
-      },
-      onCloseBox: () => {
-        closeBox()
-      },
-      onStepBack: () => {
-        stepBackStage()
-      },
-      onClickTube: (sample) => {
-        if (demoMode.value) {
-          appStore.showNotification('演示预览模式仅限浏览交互，请添加真实冰箱后操作', 'info')
-          return
-        }
-        strain.setActiveRecord(sample)
-      },
-      onClickEmptySlot: (payload) => {
-        if (demoMode.value) {
-          appStore.showNotification('演示预览模式仅限浏览交互，无法录入样本', 'info')
-          return
-        }
-        entryPosition.value = payload
-        showEntryDialog.value = true
-      },
-      onHoverChange: (info) => {
-        hoverInfo.value = info
-      },
-    })
-    controller.setReducedMotion(prefersReducedMotion.value)
-    controller.setPaused(userPaused.value)
-    controller.setRightPanelCollapsed(quickRailCollapsed.value)
-    controller.setRelocateOverlay(relocateOverlay.value)
+    try {
+      controller = new Freezer3DSceneController(canvasHostRef.value, {
+        onSelectFreezer: (freezerId) => {
+          dispatchAction({ type: 'select_freezer', freezerId })
+        },
+        onOpenDoor: (freezerId) => {
+          openDoor(freezerId)
+        },
+        onCloseDoor: () => {
+          closeDoor()
+        },
+        onPullRack: (shelfId, cabinetId, drawerId) => {
+          pullRack(shelfId, cabinetId, drawerId)
+        },
+        onPushRack: () => {
+          pushRack()
+        },
+        onPullDrawer: (drawerId, shelfId, cabinetId) => {
+          pullDrawer(drawerId, shelfId, cabinetId)
+        },
+        onPushDrawer: () => {
+          pushDrawer()
+        },
+        onSelectDrawer: (drawerId) => {
+          pullDrawer(drawerId)
+        },
+        onOpenBox: (shelfId, cabinetId, drawerId, boxId) => {
+          openBox(shelfId, cabinetId, drawerId, boxId)
+        },
+        onRelocateClickBox: (payload) => {
+          handleRelocateBoxClick(payload)
+        },
+        onCloseBox: () => {
+          closeBox()
+        },
+        onStepBack: () => {
+          stepBackStage()
+        },
+        onClickTube: (sample) => {
+          if (demoMode.value) {
+            appStore.showNotification('演示预览模式仅限浏览交互，请添加真实冰箱后操作', 'info')
+            return
+          }
+          strain.setActiveRecord(sample)
+        },
+        onClickEmptySlot: (payload) => {
+          if (demoMode.value) {
+            appStore.showNotification('演示预览模式仅限浏览交互，无法录入样本', 'info')
+            return
+          }
+          entryPosition.value = payload
+          showEntryDialog.value = true
+        },
+        onHoverChange: (info) => {
+          hoverInfo.value = info
+        },
+      })
+      controller.setReducedMotion(prefersReducedMotion.value)
+      controller.setPaused(userPaused.value)
+      controller.setRightPanelCollapsed(quickRailCollapsed.value)
+      controller.setRelocateOverlay(relocateOverlay.value)
+    } catch (err) {
+      log.warn('3D 冰箱视图初始化失败，已自动降级至 2D 视图:', err)
+      controller = null
+      canvasHostRef.value.replaceChildren()
+      webglSupported.value = false
+      appStore.showNotification('当前设备或远程桌面环境暂不支持 3D 渲染，已切换为 2D 降级提示', 'warning')
+      return
+    }
   }
   syncSceneData()
   if (pendingTourDropIn && controller) {
