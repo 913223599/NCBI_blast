@@ -112,7 +112,7 @@ function onFileChange(ev: Event): void {
       <!-- 1. 入库队列 -->
       <div v-if="activeTab === 'queue'" class="tab-pane">
         <div v-if="queueRecords.length === 0" class="empty-tip">
-          当前暂无从「批量保藏」或「菌毒种台账」推送的待打印标签；您可前往台账勾选菌株点「打印标签」，或切换其他数据来源。
+          当前暂无从「批量保藏」或「菌株/噬菌体台账」推送的待打印标签；您可前往台账勾选样本点「打印标签」，或切换其他数据来源。
         </div>
         <div v-else class="queue-preview">
           <div class="queue-summary">
@@ -228,7 +228,7 @@ function onFileChange(ev: Event): void {
             />
           </div>
           <div class="field-item">
-            <label>伴随菌名</label>
+            <label>伴随名称</label>
             <input
               :value="seqConfig.extraName"
               class="wb-input"

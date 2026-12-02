@@ -542,7 +542,7 @@ def test_normalizer_v2_semantics_blank_rows_genus_map_and_sequence_type(tmp_path
     from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
     from src.backend.strain_db import StrainDBManager
 
-    assert NORMALIZER_SCHEMA_VERSION == "v2"
+    assert NORMALIZER_SCHEMA_VERSION == "v3"
 
     ds = TabularDataset(
         headers=list(_STANDARD_19_HEADERS),
@@ -817,7 +817,7 @@ def test_empty_shell_placeholder_guard_and_safe_prune_with_scheduler(tmp_path: P
     from src.backend.services.biobank.sync_scheduler import BiobankSyncScheduler
     from src.backend.strain_db import StrainDBManager
 
-    assert NORMALIZER_SCHEMA_VERSION == "v2"
+    assert NORMALIZER_SCHEMA_VERSION == "v3"
 
     # 1. 带占位符(-/无/N/A)与 name==sample_code 的预留空行应在清洗期被直接拦截
     ds = TabularDataset(

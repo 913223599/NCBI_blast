@@ -240,10 +240,13 @@ async def import_strains_from_paths(req: dict, x_client_id: Optional[str] = Head
     """支持通过物理路径批量导入菌种 (复用 Common 上传后的暂存路径)"""
     from ...utils.file_handler import FileHandler
     from ...backend.strain_db import get_strain_db_manager
+    from ...backend.services.biobank.strain_sheet_normalizer import normalize_sample_type
     
     paths = req.get("paths", [])
     if not paths:
         return {"success": False, "error": "未提供有效路径"}
+    raw_sample_type = req.get("sampleType") or req.get("sample_type") or ""
+    normalized_type = normalize_sample_type(str(raw_sample_type), default="Bacteria") if raw_sample_type else None
     
     fh = FileHandler()
     db = get_strain_db_manager()
@@ -257,11 +260,16 @@ async def import_strains_from_paths(req: dict, x_client_id: Optional[str] = Head
             # 使用 FileHandler 的迭代读取功能 (支持 ZIP/GZ/ABI)
             for seq_info in fh.read_fasta_file_iter(p):
                 seq_id = str(seq_info.get("id") or "")
+                desc = str(seq_info.get("description", "") or "")
+                inferred_type = normalized_type or (
+                    "Phage" if ("phage" in desc.lower() or "噬菌体" in desc) else "Bacteria"
+                )
                 batch_records.append({
                     "id": seq_id,
                     "name": str(seq_info.get("name") or seq_id),
                     "sampleCode": seq_id,
-                    "species": seq_info.get("description", ""),
+                    "sampleType": inferred_type,
+                    "species": desc,
                     "sequence": seq_info["sequence"],
                     "addedAt": now_str,
                 })
@@ -720,7 +728,9 @@ async def import_strain_from_text(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    sample_type = (req.sampleType or req.sample_type or "phage").strip()
+    from ...backend.services.biobank.strain_sheet_normalizer import normalize_sample_type
+
+    sample_type = normalize_sample_type(req.sampleType or req.sample_type or "Phage", default="Phage")
     seq_type = (req.seqType or req.seq_type or req.sequenceType or req.sequence_type or "WGS").strip()
     position = req.posCode or req.pos_code or req.position
     try:
@@ -784,7 +794,9 @@ async def import_strain_from_ncbi(
         logger.warning("请求 NCBI 网络异常 (%s): %s", clean_acc, exc)
         raise HTTPException(status_code=502, detail=f"请求 NCBI 网络失败: {exc}") from exc
 
-    sample_type = (req.sampleType or req.sample_type or "phage").strip()
+    from ...backend.services.biobank.strain_sheet_normalizer import normalize_sample_type
+
+    sample_type = normalize_sample_type(req.sampleType or req.sample_type or "Phage", default="Phage")
     seq_type = (req.seqType or req.seq_type or "WGS").strip()
     position = req.posCode or req.pos_code or req.position
     try:

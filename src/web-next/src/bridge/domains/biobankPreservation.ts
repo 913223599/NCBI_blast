@@ -9,6 +9,8 @@ export interface GenusRuleItem {
   genus_latin: string
   sheet_name: string
   is_builtin: boolean
+  category?: 'B' | 'P' | string
+  is_phage?: boolean
   notes: string
   in_stock_count: number
   box_count: number
@@ -33,7 +35,16 @@ export interface SuggestedGenusRule {
 
 export interface PreservationDraftInput {
   source_module: 'blast' | 'sangon_16s' | 'manual' | string
+  sample_type?: 'Bacteria' | 'Phage'
   original_code?: string
+  phage_original_code?: string
+  initial_host_code?: string
+  optimal_host_code?: string
+  max_titer?: string
+  optimal_medium?: string
+  lifestyle?: string
+  has_depolymerase_halo?: string
+  is_base_formula?: string
   species_cn?: string
   species_latin?: string
   species?: string
@@ -270,6 +281,7 @@ export interface PreservationPlanResponse {
 export interface LabelPrintJob {
   item_id?: string
   sample_code: string
+  sample_type?: string
   source_flag: string
   species_cn: string
   species_latin: string
@@ -279,6 +291,16 @@ export interface LabelPrintJob {
   tube_count: number
   storage_date: string
   original_code: string
+  host?: string
+  phage_original_code?: string
+  initial_host_code?: string
+  optimal_host_code?: string
+  max_titer?: string
+  lifestyle?: string
+  storage_medium?: string
+  optimal_medium?: string
+  has_depolymerase_halo?: string
+  is_base_formula?: string
 }
 
 export interface LabelPrintPayload {
@@ -409,6 +431,7 @@ export const biobankPreservationDomain = {
     genus_latin?: string
     species_cn?: string
     species_latin?: string
+    category?: 'B' | 'P'
   }): Promise<SuggestedGenusRule & { success?: boolean; error?: string }> {
     return await apiPost('/api/biobank/preservation/genus-rules/suggest', payload)
   },
@@ -418,6 +441,7 @@ export const biobankPreservationDomain = {
     genus_latin?: string
     species_cn?: string
     species_latin?: string
+    category?: 'B' | 'P'
   }): Promise<SuggestedGenusRule & { success?: boolean; error?: string }> {
     return await apiPost('/api/biobank/preservation/genus-rules/suggest', payload)
   },

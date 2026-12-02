@@ -20,6 +20,7 @@ import type {
 } from '../../../../../bridge/domains/biobankPreservation'
 import { useAppStore } from '../../../../../stores/app'
 import { useStrainStore, type PreservationDraftItem } from '../../../../../stores/strain'
+import { isPhageType, pickDefaultLabelTemplateId } from '../../../../../stores/strain/sampleTypeUtils'
 import { preservationPayloadToLabelRecords } from '../../labelPrint/engine/recordMapper'
 import { recordSampleAnalysisLink } from '../../../../../utils/analysisLinkRecorder'
 import { createLogger } from '../../../../../utils/logger'
@@ -84,6 +85,8 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
 
   const connectors = ref<BiobankConnectorRecord[]>([])
   const selectedConnectorId = ref<string>('')
+  const preservationEntityType = ref<'Bacteria' | 'Phage'>('Bacteria')
+  const isPhageMode = computed(() => preservationEntityType.value === 'Phage')
   const syncToRemote = ref(true)
   const writeMode = ref<'remote_first' | 'local_fallback'>('remote_first')
   const refreshRemoteBeforePlan = ref(false)
@@ -91,6 +94,15 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
   const remoteWarning = ref<string | null>(null)
 
   const rules = ref<GenusRuleItem[]>([])
+  const scopedRules = computed<GenusRuleItem[]>(() => {
+    const targetIsPhage = isPhageMode.value
+    return rules.value.filter((rule) => {
+      const code = String(rule.genus_code || '').trim().toUpperCase()
+      const ruleIsPhage =
+        typeof rule.is_phage === 'boolean' ? rule.is_phage : /^[A-Z]{2}P[A-Z]$/.test(code)
+      return targetIsPhage ? ruleIsPhage : !ruleIsPhage
+    })
+  })
   const plannedItems = ref<PreservationPlanItem[]>([])
   const missingRemoteSheets = ref<MissingRemoteSheetInfo[]>([])
   const serverFormatValidation = ref<PreservationFormatValidation>({
@@ -116,12 +128,18 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       const speciesVal = String(item.species_cn || item.species || item.species_latin || '').trim()
       const position = String(item.position || '').trim().toUpperCase()
       const storageDate = String(item.storage_date || '').trim()
+      const itemIsPhage =
+        isPhageType(item.sample_type) || /^[A-Z]{2}P[A-Z]$/.test(genusCode) || isPhageMode.value
 
-      const codeMatch = SAMPLE_CODE_FMT_RE.exec(sampleCode)
-      if (!codeMatch) {
-        errors.push(`菌株编号格式非法: '${sampleCode}'（须为 <4位属码或ZJ><4位数字>）`)
-      } else if (genusCode && codeMatch[1] !== genusCode) {
-        errors.push(`菌株编号前缀 ${codeMatch[1]} 与所属属码 ${genusCode} 不一致`)
+      if (itemIsPhage && !genusCode && !item.matched) {
+        errors.push(`${speciesVal || '未归属噬菌体'}: 请先按公式登记 4 位噬菌体属码（P 码）或选择所属分表`)
+      } else {
+        const codeMatch = SAMPLE_CODE_FMT_RE.exec(sampleCode)
+        if (!codeMatch) {
+          errors.push(`菌株编号格式非法: '${sampleCode}'（须为 <4位属码或ZJ><4位数字>）`)
+        } else if (genusCode && codeMatch[1] !== genusCode) {
+          errors.push(`菌株编号前缀 ${codeMatch[1]} 与所属属码 ${genusCode} 不一致`)
+        }
       }
 
       if (!VALID_SOURCE_FLAGS.has(sourceFlag)) {
@@ -132,18 +150,20 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
         errors.push(`${sampleCode || '(空)'}: 必须提供有效种名（且不能以'示例'开头）`)
       }
 
-      const posMatch = POSITION_FMT_RE.exec(position)
-      if (!posMatch) {
-        errors.push(`${sampleCode || '(空)'}: 保存位置格式非法 '${position}'（须如 HJBV-AA-01~03）`)
-      } else {
-        const posGenus = posMatch[1]
-        const startSlot = Number(posMatch[2])
-        const endSlot = Number(posMatch[3])
-        if (genusCode && posGenus !== genusCode) {
-          errors.push(`${sampleCode}: 保存位置属码 ${posGenus} 与属码 ${genusCode} 不一致`)
-        }
-        if (startSlot < 1 || startSlot > 97 || endSlot - startSlot !== 2 || (startSlot - 1) % 3 !== 0) {
-          errors.push(`${sampleCode}: 孔位 ${position} 违反一株三管制（须为每盒 01~03 到 97~99 的连续 3 孔）`)
+      if (genusCode || item.matched) {
+        const posMatch = POSITION_FMT_RE.exec(position)
+        if (!posMatch) {
+          errors.push(`${sampleCode || '(空)'}: 保存位置格式非法 '${position}'（须如 HJBV-AA-01~03）`)
+        } else {
+          const posGenus = posMatch[1]
+          const startSlot = Number(posMatch[2])
+          const endSlot = Number(posMatch[3])
+          if (genusCode && posGenus !== genusCode) {
+            errors.push(`${sampleCode}: 保存位置属码 ${posGenus} 与属码 ${genusCode} 不一致`)
+          }
+          if (startSlot < 1 || startSlot > 97 || endSlot - startSlot !== 2 || (startSlot - 1) % 3 !== 0) {
+            errors.push(`${sampleCode}: 孔位 ${position} 违反一株三管制（须为每盒 01~03 到 97~99 的连续 3 孔）`)
+          }
         }
       }
 
@@ -212,10 +232,30 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     const errors: string[] = []
     plannedItems.value.forEach((item, idx) => {
       const missing: string[] = []
-      if (isFieldMissing(item.original_code)) missing.push('原编号')
-      if (isFieldMissing(item.country)) missing.push('采集地区')
-      if (isFieldMissing(item.source)) missing.push('分离来源')
-      if (isFieldMissing(item.host)) missing.push('宿主样本')
+      const itemIsPhage =
+        isPhageType(item.sample_type) ||
+        /^[A-Z]{2}P[A-Z]$/.test(String(item.genus_code || '').trim().toUpperCase()) ||
+        isPhageMode.value
+      if (itemIsPhage) {
+        if (isFieldMissing(item.phage_original_code) && isFieldMissing(item.original_code)) {
+          missing.push('噬菌体原编号')
+        }
+        if (isFieldMissing(item.country) && isFieldMissing(item.source)) {
+          missing.push('毒株来源')
+        }
+        if (
+          isFieldMissing(item.optimal_host_code) &&
+          isFieldMissing(item.initial_host_code) &&
+          isFieldMissing(item.host)
+        ) {
+          missing.push('宿主菌编号')
+        }
+      } else {
+        if (isFieldMissing(item.original_code)) missing.push('原编号')
+        if (isFieldMissing(item.country)) missing.push('采集地区')
+        if (isFieldMissing(item.source)) missing.push('分离来源')
+        if (isFieldMissing(item.host)) missing.push('宿主样本')
+      }
       if (missing.length > 0) {
         const label = String(item.sample_code || '').trim().toUpperCase() || `第 ${idx + 1} 行`
         errors.push(`${label}: 请填写必填项（${missing.join('、')}）`)
@@ -233,6 +273,10 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     source: '',
     host: '',
     growth_temp: '',
+    optimal_medium: '',
+    lifestyle: '烈性',
+    has_depolymerase_halo: '否',
+    is_base_formula: '否',
   })
 
   // 手工新增条目的输入状态
@@ -244,6 +288,14 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     country: '',
     source: '',
     host: '',
+    initial_host_code: '',
+    optimal_host_code: '',
+    max_titer: '',
+    growth_temp: '',
+    optimal_medium: '',
+    lifestyle: '烈性',
+    has_depolymerase_halo: '否',
+    is_base_formula: '否',
   })
 
   // 新属码登记表单状态
@@ -268,10 +320,51 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     connectors.value.filter((c) => c.enabled && c.target_type === 'strain_records')
   )
 
+  function connectorLooksLikePhage(conn: BiobankConnectorRecord): boolean {
+    const name = String(conn.name || '').toLowerCase()
+    return name.includes('噬菌体') || name.includes('phage')
+  }
+
+  function pickPreferredConnectorId(sampleType: 'Bacteria' | 'Phage'): string {
+    const enabled = strainConnectors.value
+    if (enabled.length === 0) return ''
+    const match =
+      sampleType === 'Phage'
+        ? enabled.find(connectorLooksLikePhage)
+        : enabled.find((c) => !connectorLooksLikePhage(c))
+    return (match ?? enabled[0])?.id || ''
+  }
+
+  async function switchEntityType(nextType: 'Bacteria' | 'Phage'): Promise<void> {
+    if (preservationEntityType.value === nextType) return
+    preservationEntityType.value = nextType
+    const preferredConn = pickPreferredConnectorId(nextType)
+    if (preferredConn) {
+      selectedConnectorId.value = preferredConn
+    }
+    if (plannedItems.value.length > 0) {
+      const nextInputs = _toDraftInputsFromPlanned().map((it) => ({
+        ...it,
+        sample_type: nextType,
+        genus_code: '',
+      }))
+      await runPlan(nextInputs, false)
+    }
+  }
+
   function _toDraftInputsFromPlanned(): PreservationDraftInput[] {
     return plannedItems.value.map((item) => ({
       source_module: item.source_module,
+      sample_type: item.sample_type || preservationEntityType.value,
       original_code: item.original_code,
+      phage_original_code: item.phage_original_code,
+      initial_host_code: item.initial_host_code,
+      optimal_host_code: item.optimal_host_code,
+      max_titer: item.max_titer,
+      optimal_medium: item.optimal_medium,
+      lifestyle: item.lifestyle,
+      has_depolymerase_halo: item.has_depolymerase_halo,
+      is_base_formula: item.is_base_formula,
       species_cn: item.species_cn,
       species_latin: item.species_latin,
       species: item.species,
@@ -306,8 +399,11 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
         getBridge().listGenusRules(),
       ])
       connectors.value = Array.isArray(connRes?.connectors) ? connRes.connectors : []
-      if (!selectedConnectorId.value && strainConnectors.value.length > 0) {
-        selectedConnectorId.value = strainConnectors.value[0]!.id
+      if (strainConnectors.value.length > 0) {
+        const preferred = pickPreferredConnectorId(preservationEntityType.value)
+        if (!selectedConnectorId.value || preferred) {
+          selectedConnectorId.value = preferred || strainConnectors.value[0]!.id
+        }
       }
       rules.value = Array.isArray(ruleRes?.rules) ? ruleRes.rules : []
     } catch (err) {
@@ -347,7 +443,9 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       }
       remoteRefreshed.value = Boolean(res.remote_refreshed)
       remoteWarning.value = res.remote_warning ?? null
-      rules.value = Array.isArray(res.rules) ? res.rules : rules.value
+      if (Array.isArray(res.rules) && res.rules.length > 0) {
+        rules.value = res.rules
+      }
       plannedItems.value = Array.isArray(res.items) ? res.items : []
       missingRemoteSheets.value = Array.isArray(res.missing_remote_sheets)
         ? res.missing_remote_sheets
@@ -393,9 +491,19 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     if (strainStore.preservationQueue.length > 0) {
       const inputs: PreservationDraftInput[] = strainStore.preservationQueue.map((q) => {
         const qExtra = q as PreservationQueueDraft
+        const rowType = q.sample_type || preservationEntityType.value
         return {
           source_module: q.source_module,
-          original_code: q.original_code,
+          sample_type: rowType,
+          original_code: q.original_code || q.phage_original_code || '',
+          phage_original_code: q.phage_original_code || q.original_code || '',
+          initial_host_code: q.initial_host_code || '',
+          optimal_host_code: q.optimal_host_code || q.host || '',
+          max_titer: q.max_titer || '',
+          optimal_medium: q.optimal_medium || '',
+          lifestyle: q.lifestyle || '',
+          has_depolymerase_halo: q.has_depolymerase_halo || '',
+          is_base_formula: q.is_base_formula || '',
           species_cn: q.species_cn,
           species_latin: q.species_latin,
           species: q.species,
@@ -404,7 +512,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
           storage_date: q.storage_date || batchDefaults.storage_date,
           country: qExtra.country || batchDefaults.country,
           source: q.source || batchDefaults.source,
-          host: q.host || batchDefaults.host,
+          host: q.optimal_host_code || q.host || batchDefaults.host,
           notes: qExtra.notes || '',
           growth_temp: q.growth_temp || batchDefaults.growth_temp,
           accession: q.accession,
@@ -423,7 +531,22 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       country: batchDefaults.country.trim() ? batchDefaults.country.trim() : item.country,
       source: batchDefaults.source.trim() ? batchDefaults.source.trim() : item.source,
       host: batchDefaults.host.trim() ? batchDefaults.host.trim() : item.host,
+      optimal_host_code:
+        isPhageMode.value && batchDefaults.host.trim()
+          ? batchDefaults.host.trim()
+          : item.optimal_host_code,
       growth_temp: batchDefaults.growth_temp.trim() ? batchDefaults.growth_temp.trim() : item.growth_temp,
+      optimal_medium:
+        isPhageMode.value && batchDefaults.optimal_medium.trim()
+          ? batchDefaults.optimal_medium.trim()
+          : item.optimal_medium,
+      lifestyle: isPhageMode.value ? batchDefaults.lifestyle || item.lifestyle : item.lifestyle,
+      has_depolymerase_halo: isPhageMode.value
+        ? batchDefaults.has_depolymerase_halo || item.has_depolymerase_halo
+        : item.has_depolymerase_halo,
+      is_base_formula: isPhageMode.value
+        ? batchDefaults.is_base_formula || item.is_base_formula
+        : item.is_base_formula,
     }))
     appStore.showNotification('已将公共保藏参数应用到全部待保藏行', 'info')
   }
@@ -436,9 +559,23 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       appStore.showNotification('请至少填写中文物种名或拉丁物种名', 'warning')
       return
     }
+    const entityType = preservationEntityType.value
+    const resolvedHost =
+      entityType === 'Phage'
+        ? manualForm.optimal_host_code.trim() || manualForm.host.trim() || manualForm.initial_host_code.trim() || batchDefaults.host
+        : manualForm.host.trim() || batchDefaults.host
     const draft: PreservationDraftInput = {
       source_module: 'manual',
+      sample_type: entityType,
       original_code: orig,
+      phage_original_code: entityType === 'Phage' ? orig : undefined,
+      initial_host_code: entityType === 'Phage' ? manualForm.initial_host_code.trim() : undefined,
+      optimal_host_code: entityType === 'Phage' ? resolvedHost : undefined,
+      max_titer: entityType === 'Phage' ? manualForm.max_titer.trim() : undefined,
+      optimal_medium: entityType === 'Phage' ? (manualForm.optimal_medium.trim() || batchDefaults.optimal_medium) : undefined,
+      lifestyle: entityType === 'Phage' ? (manualForm.lifestyle || batchDefaults.lifestyle) : undefined,
+      has_depolymerase_halo: entityType === 'Phage' ? (manualForm.has_depolymerase_halo || batchDefaults.has_depolymerase_halo) : undefined,
+      is_base_formula: entityType === 'Phage' ? (manualForm.is_base_formula || batchDefaults.is_base_formula) : undefined,
       species_cn: cn,
       species_latin: latin,
       species: cn || latin,
@@ -446,13 +583,14 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       storage_date: batchDefaults.storage_date,
       country: manualForm.country.trim() || batchDefaults.country,
       source: manualForm.source.trim() || batchDefaults.source,
-      host: manualForm.host.trim() || batchDefaults.host,
-      growth_temp: batchDefaults.growth_temp,
+      host: resolvedHost,
+      growth_temp: manualForm.growth_temp.trim() || batchDefaults.growth_temp,
     }
     strainStore.enqueuePreservationDrafts([draft])
     manualForm.original_code = ''
     manualForm.species_cn = ''
     manualForm.species_latin = ''
+    manualForm.max_titer = ''
     const nextInputs = [..._toDraftInputsFromPlanned(), draft]
     await runPlan(nextInputs, false)
   }
@@ -476,11 +614,15 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     if (typeof bridge.suggestGenusCode !== 'function') return
     newGenusForm.suggesting = true
     try {
+      const targetItem = plannedItems.value[newGenusForm.targetIndex]
+      const category =
+        isPhageType(targetItem?.sample_type) || isPhageMode.value ? 'P' : 'B'
       const res = await bridge.suggestGenusCode({
         genus_cn: newGenusForm.genus_cn.trim(),
         genus_latin: newGenusForm.genus_latin.trim(),
         species_cn: newGenusForm.species_cn.trim(),
         species_latin: newGenusForm.species_latin.trim(),
+        ...(category === 'P' ? { category: 'P' as const } : {}),
       })
       if (res?.genus_cn && (!newGenusForm.genus_cn.trim() || res.dict_matched)) {
         newGenusForm.genus_cn = res.genus_cn
@@ -954,7 +1096,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       preservationBatchId: payload.batch_id,
       preservationPayload: payload,
       records,
-      suggestedTemplateId: 'cryovial_2ml_dm',
+      suggestedTemplateId: pickDefaultLabelTemplateId(records),
       expandTubes: true,
     })
   }
@@ -988,6 +1130,11 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
         serverFormatValidation.value = { ok: true, errors: [], warnings: [] }
         boxBindings.value = []
         manualPhysicalBindings.value = {}
+        const queueHasPhage = strainStore.preservationQueue.some((it) => it.sample_type === 'Phage')
+        preservationEntityType.value = queueHasPhage
+          ? 'Phage'
+          : strainStore.preservationDefaultSampleType || 'Bacteria'
+        selectedConnectorId.value = ''
         await syncQueueAndInitPlan()
         await loadBatches()
       }
@@ -1006,12 +1153,16 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     reloggingIn,
     strainConnectors,
     selectedConnectorId,
+    preservationEntityType,
+    isPhageMode,
+    switchEntityType,
     syncToRemote,
     writeMode,
     refreshRemoteBeforePlan,
     remoteRefreshed,
     remoteWarning,
     rules,
+    scopedRules,
     plannedItems,
     missingRemoteSheets,
     formatValidation,

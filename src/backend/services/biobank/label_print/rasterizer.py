@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 from .dll_loader import get_datamatrix_encoder
+from src.core.resource_guard import get_safe_cpu_budget
 
 if TYPE_CHECKING:
     from PIL import Image, ImageDraw
@@ -505,7 +506,7 @@ def batch_rasterize_parallel(
     """使用多进程并行池将批量标签光栅化为 ZPL ^GFA（保留 CPU 核心并在异常时回退串行）。"""
     if not label_tasks:
         return []
-    cpu_limit = max(1, (os.cpu_count() or 4) - 1)
+    cpu_limit = get_safe_cpu_budget()
     workers = min(cpu_limit, max_workers if max_workers is not None else cpu_limit)
     if len(label_tasks) <= 2 or workers <= 1:
         return [_parallel_rasterize_task(task) for task in label_tasks]

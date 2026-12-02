@@ -1,24 +1,103 @@
 <script setup lang="ts">
 /**
- * CatalogModule - 菌毒种台账与入库工作区
- * 整合高级检索台账列表、逻辑快速入库、批量分区导入、文本/NCBI 快捷导入与多格式导出。
+ * CatalogModule - 菌株与噬菌体分离式台账及入库工作区
+ * 支持按「菌株台账 / 噬菌体台账 / 全部样本」分栏检索管理，并直连五大入库与标签打印链路。
  */
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import BatchImportDialog from '../../../../components/strain/BatchImportDialog.vue'
 import SampleEntryDialog from '../../../../components/strain/SampleEntryDialog.vue'
 import StrainImportPanel from '../../../../components/strain/StrainImportPanel.vue'
 import StrainListContainer from '../../../../components/strain/list/StrainListContainer.vue'
+import type { LedgerMode } from '../../../../components/strain/list/ledgerColumns'
 import { useI18n } from '../../../../locales'
 import { useAppStore } from '../../../../stores/app'
 import { useStrainStore } from '../../../../stores/strain'
+import { isBacteriaType, isPhageType } from '../../../../stores/strain/sampleTypeUtils'
+
+const props = withDefaults(
+  defineProps<{
+    initialMode?: LedgerMode
+  }>(),
+  {
+    initialMode: 'bacteria',
+  },
+)
 
 const { t } = useI18n()
 const strain = useStrainStore()
 const appStore = useAppStore()
+let route: ReturnType<typeof useRoute> | undefined
+let router: ReturnType<typeof useRouter> | undefined
+try {
+  route = useRoute()
+  router = useRouter()
+} catch {
+  route = undefined
+  router = undefined
+}
 
 const showQuickEntry = ref(false)
 const showBatchImport = ref(false)
 const showImportDrawer = ref(Boolean(strain.importText.trim()))
+const ledgerMode = ref<LedgerMode>(props.initialMode)
+
+watch(
+  () => props.initialMode,
+  (nextMode) => {
+    ledgerMode.value = nextMode
+  },
+)
+
+watch(
+  () => [route?.path, route?.query?.tab],
+  ([path, tab]) => {
+    const tabStr = Array.isArray(tab) ? tab[0] : tab
+    if (tabStr === 'all') {
+      ledgerMode.value = 'all'
+      return
+    }
+    if (typeof path === 'string' && path.includes('phage-catalog')) {
+      ledgerMode.value = 'phage'
+    } else if (typeof path === 'string' && path.includes('/catalog')) {
+      ledgerMode.value = 'bacteria'
+    }
+  },
+  { immediate: true },
+)
+
+const isPhageView = computed(() => ledgerMode.value === 'phage')
+const activeDefaultSampleType = computed<'Bacteria' | 'Phage'>(() =>
+  isPhageView.value ? 'Phage' : 'Bacteria',
+)
+
+const ledgerCounts = computed(() => {
+  let bacteria = 0
+  let phage = 0
+  for (const r of strain.records) {
+    if (isPhageType(r.sampleType)) phage += 1
+    else if (isBacteriaType(r.sampleType)) bacteria += 1
+  }
+  return {
+    bacteria,
+    phage,
+    all: strain.records.length,
+  }
+})
+
+function switchLedgerMode(mode: LedgerMode): void {
+  ledgerMode.value = mode
+  if (!router || typeof router.push !== 'function') return
+  const target =
+    mode === 'phage'
+      ? '/strain/phage-catalog'
+      : mode === 'all'
+        ? { path: '/strain/catalog', query: { tab: 'all' } }
+        : '/strain/catalog'
+  void Promise.resolve(router.push(target)).catch(() => {
+    // 测试或无路由环境下保持本地状态切换
+  })
+}
 
 watch(
   () => strain.importText,
@@ -63,7 +142,8 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.setAttribute('href', url)
-  link.setAttribute('download', `Strain_Export_${Date.now()}.${format}`)
+  const prefix = isPhageView.value ? 'Phage_Export' : 'Strain_Export'
+  link.setAttribute('download', `${prefix}_${Date.now()}.${format}`)
   link.style.visibility = 'hidden'
   document.body.appendChild(link)
   link.click()
@@ -77,13 +157,43 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
   <div class="catalog-module">
     <div class="catalog-toolbar">
       <div class="toolbar-actions-left">
+        <div class="ledger-mode-tabs" data-testid="catalog-ledger-tabs" role="tablist" aria-label="台账分类切换">
+          <button
+            type="button"
+            class="ledger-tab-btn"
+            :class="{ active: ledgerMode === 'bacteria' }"
+            data-testid="ledger-tab-bacteria"
+            @click="switchLedgerMode('bacteria')"
+          >
+            {{ t('strain.catalog.tab_bacteria') }} ({{ ledgerCounts.bacteria }})
+          </button>
+          <button
+            type="button"
+            class="ledger-tab-btn phage-tab"
+            :class="{ active: ledgerMode === 'phage' }"
+            data-testid="ledger-tab-phage"
+            @click="switchLedgerMode('phage')"
+          >
+            {{ t('strain.catalog.tab_phage') }} ({{ ledgerCounts.phage }})
+          </button>
+          <button
+            type="button"
+            class="ledger-tab-btn"
+            :class="{ active: ledgerMode === 'all' }"
+            data-testid="ledger-tab-all"
+            @click="switchLedgerMode('all')"
+          >
+            {{ t('strain.catalog.tab_all') }} ({{ ledgerCounts.all }})
+          </button>
+        </div>
+
         <button
           type="button"
           class="wb-btn-primary toolbar-compact-btn"
           data-testid="catalog-open-preservation-btn"
-          @click="strain.openPreservationWorkbench()"
+          @click="strain.openPreservationWorkbench({ sampleType: activeDefaultSampleType })"
         >
-          + 批量保藏{{ strain.preservationQueue.length > 0 ? ` (${strain.preservationQueue.length})` : '' }}
+          {{ isPhageView ? '+ 噬菌体批量保藏' : '+ 批量保藏' }}{{ strain.preservationQueue.length > 0 ? ` (${strain.preservationQueue.length})` : '' }}
         </button>
 
         <button
@@ -92,7 +202,7 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
           data-testid="catalog-quick-entry-btn"
           @click="showQuickEntry = true"
         >
-          {{ t('strain.hub.quick_entry') }}
+          {{ isPhageView ? '+ 噬菌体快速入库' : t('strain.hub.quick_entry') }}
         </button>
 
         <button
@@ -101,7 +211,7 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
           data-testid="catalog-batch-import-btn"
           @click="showBatchImport = true"
         >
-          {{ t('strain.toolbar.batch_import') }}
+          {{ isPhageView ? '噬菌体批量导入' : t('strain.toolbar.batch_import') }}
         </button>
 
         <button
@@ -159,7 +269,7 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
 
     <div class="catalog-workspace">
       <div class="catalog-list-pane">
-        <StrainListContainer />
+        <StrainListContainer :ledger-mode="ledgerMode" />
       </div>
 
       <aside v-if="showImportDrawer" class="catalog-import-drawer wb-card">
@@ -175,7 +285,7 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
           </button>
         </div>
         <div class="drawer-body">
-          <StrainImportPanel />
+          <StrainImportPanel :default-sample-type="activeDefaultSampleType" />
         </div>
       </aside>
     </div>
@@ -183,12 +293,14 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
     <SampleEntryDialog
       v-if="showQuickEntry"
       :logical-mode="true"
+      :default-sample-type="activeDefaultSampleType"
       @close="showQuickEntry = false"
       @saved="handleQuickEntrySaved"
     />
 
     <BatchImportDialog
       v-if="showBatchImport"
+      :default-sample-type="activeDefaultSampleType"
       @close="showBatchImport = false"
       @imported="handleBatchImported"
     />
@@ -240,6 +352,44 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
   background: #eff6ff;
   border-color: #2563eb;
   color: #2563eb;
+}
+
+.ledger-mode-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  margin-right: 6px;
+}
+
+.ledger-tab-btn {
+  padding: 5px 12px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #475569;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.ledger-tab-btn:hover {
+  color: #1e293b;
+}
+
+.ledger-tab-btn.active {
+  background: #ffffff;
+  color: #2563eb;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.ledger-tab-btn.phage-tab.active {
+  color: #6d28d9;
 }
 
 .catalog-workspace {

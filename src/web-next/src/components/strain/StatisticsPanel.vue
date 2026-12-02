@@ -128,6 +128,7 @@ import { useStrainStore } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
 import type { Freezer } from '../../stores/strain'
 import { getFreezerOccupancySummary } from '../../stores/strain/freezerStats'
+import { getSampleTypeLabel, normalizeSampleType } from '../../stores/strain/sampleTypeUtils'
 import AppIcon from '../common/AppIcon.vue'
 
 const strain = useStrainStore()
@@ -156,30 +157,8 @@ const usageRate = computed(() => {
   return Math.round((totalUsedSlots.value / totalStorageCapacity.value) * 100)
 })
 
-const SAMPLE_TYPE_LABELS: Record<string, string> = {
-  Bacteria: '细菌',
-  Phage: '噬菌体',
-  Virus: '病毒',
-  Fungi: '真菌',
-  Archaea: '古菌',
-  Plasmid: '质粒',
-  GenomicDNA: '基因组DNA',
-  RNA: 'RNA',
-  Oligo: '寡核苷酸',
-  Library: '文库',
-  Protein: '蛋白',
-  Enzyme: '酶',
-  Antibody: '抗体',
-  Peptide: '多肽',
-  Antigen: '抗原',
-  CompetentCell: '感受态',
-  CellLine: '细胞系',
-  Sample: '样本',
-  Other: '其他',
-}
-
 function getSampleTypeColorClass(sampleType: string): string {
-  const lower = sampleType.toLowerCase()
+  const lower = normalizeSampleType(sampleType).toLowerCase()
   if (lower === 'bacteria' || lower === 'phage' || lower === 'virus' || lower === 'fungi' || lower === 'plasmid') {
     return lower
   }
@@ -192,13 +171,13 @@ const sampleTypeDistribution = computed(() => {
   if (total === 0) return []
   const counts: Record<string, number> = {}
   for (const r of strain.records) {
-    const key = r.sampleType || 'Other'
+    const key = normalizeSampleType(r.sampleType)
     counts[key] = (counts[key] || 0) + 1
   }
   return Object.entries(counts)
     .map(([type, count]) => ({
       type,
-      label: SAMPLE_TYPE_LABELS[type] || type,
+      label: getSampleTypeLabel(type),
       count,
       percent: Math.round((count / total) * 100),
       colorClass: getSampleTypeColorClass(type),

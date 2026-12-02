@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+import csv
+import io
 import json
 import re
 import time
@@ -12,6 +14,57 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 from .config import CHECKPOINT_DIR
+
+
+def _read_tabular_matrix(path: Path) -> tuple[List[str], List[List[str]]]:
+    """读取 .csv / .xlsx / .xls 为 (表头列名, 数据行矩阵)，避免常规格式触发 pandas/pyarrow 加载。"""
+    suffix = path.suffix.lower()
+    raw_rows: List[List[str]] = []
+
+    if suffix == ".csv":
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            text = path.read_text(encoding="utf-8")
+        reader = csv.reader(io.StringIO(text))
+        for row in reader:
+            if not row:
+                continue
+            raw_rows.append(["" if cell is None else str(cell) for cell in row])
+    elif suffix == ".xlsx":
+        from openpyxl import load_workbook
+
+        wb = load_workbook(path, read_only=True, data_only=True)
+        try:
+            ws = wb.active
+            if ws is not None:
+                for row in ws.iter_rows(values_only=True):
+                    raw_rows.append(["" if cell is None else str(cell) for cell in row])
+        finally:
+            wb.close()
+    elif suffix == ".xls":
+        import pandas as pd
+
+        df = pd.read_excel(path, dtype=str).fillna("")
+        columns = [str(col) for col in df.columns]
+        data_rows = [[str(cell) for cell in row] for row in df.to_numpy().tolist()]
+        return columns, data_rows
+    else:
+        raise ValueError("仅支持 .xlsx, .xls 或 .csv 格式文件")
+
+    if not raw_rows:
+        return [], []
+
+    columns = raw_rows[0]
+    col_count = len(columns)
+    data_rows: List[List[str]] = []
+    for row in raw_rows[1:]:
+        normalized = list(row[:col_count])
+        if len(normalized) < col_count:
+            normalized.extend([""] * (col_count - len(normalized)))
+        data_rows.append(normalized)
+
+    return columns, data_rows
 
 
 class BatchProcessor:
@@ -45,24 +98,14 @@ class BatchProcessor:
     @staticmethod
     def parse_file_to_records(file_path: Path | str) -> List[Dict[str, Any]]:
         """解析 Excel (.xlsx/.xls) 或 CSV 文件为结构化记录列表（强制 UTF-8，支持前向填充与递增补齐）。"""
-        import pandas as pd
-
         path = Path(file_path)
         if not path.is_file():
             raise FileNotFoundError(f"文件不存在: {path}")
 
-        suffix = path.suffix.lower()
-        if suffix in (".xlsx", ".xls"):
-            df = pd.read_excel(path, dtype=str)
-        elif suffix == ".csv":
-            try:
-                df = pd.read_csv(path, encoding="utf-8", dtype=str)
-            except UnicodeDecodeError:
-                df = pd.read_csv(path, encoding="utf-8-sig", dtype=str)
-        else:
-            raise ValueError("仅支持 .xlsx, .xls 或 .csv 格式文件")
+        columns, data_rows = _read_tabular_matrix(path)
+        if not columns or not data_rows:
+            return []
 
-        df = df.fillna("")
         inherit_keywords = (
             "name",
             "latin_name",
@@ -81,39 +124,41 @@ class BatchProcessor:
             "qty",
             "qc",
         )
-        for col in df.columns:
-            col_str = str(col).strip()
+        for col_idx, col in enumerate(columns):
+            col_str = col.strip()
             col_lower = col_str.lower()
             if any(k in col_lower for k in inherit_keywords) or any(
                 zh in col_str for zh in ("名称", "日期", "批次", "代数", "位置")
             ):
-                series = df[col].replace("", None)
-                if not series.empty and series.iloc[0] is not None:
-                    df[col] = series.ffill().fillna("")
+                if data_rows[0][col_idx] == "":
+                    continue
+                last_non_empty = data_rows[0][col_idx]
+                for row in data_rows[1:]:
+                    if row[col_idx] == "":
+                        row[col_idx] = last_non_empty
+                    else:
+                        last_non_empty = row[col_idx]
 
-        vial_cols = [
-            c
-            for c in df.columns
-            if any(k in str(c).lower() for k in ("vial", "code", "sn")) or "编号" in str(c)
-        ]
-        for v_col in vial_cols:
-            if df[v_col].empty or df[v_col].iloc[0] == "":
+        for col_idx, col in enumerate(columns):
+            col_str = col.strip()
+            if not (any(k in col_str.lower() for k in ("vial", "code", "sn")) or "编号" in col_str):
                 continue
-            vals = list(df[v_col])
-            if len(vals) > 1 and all(v == "" for v in vals[1:]):
-                match = re.search(r"(\d+)$", str(vals[0]))
+            first_val = data_rows[0][col_idx]
+            if first_val == "" or len(data_rows) <= 1:
+                continue
+            if all(row[col_idx] == "" for row in data_rows[1:]):
+                match = re.search(r"(\d+)$", first_val)
                 if match:
                     num_str = match.group(1)
-                    prefix_str = str(vals[0])[: match.start()]
+                    prefix_str = first_val[: match.start()]
                     start_n = int(num_str)
                     digits_len = len(num_str)
-                    for r_idx in range(1, len(vals)):
-                        vals[r_idx] = f"{prefix_str}{start_n + r_idx:0{digits_len}d}"
-                    df[v_col] = vals
+                    for r_idx in range(1, len(data_rows)):
+                        data_rows[r_idx][col_idx] = f"{prefix_str}{start_n + r_idx:0{digits_len}d}"
 
         return [
-            {str(k): v for k, v in rec.items()}
-            for rec in df.to_dict(orient="records")
+            {columns[i]: row[i] for i in range(len(columns))}
+            for row in data_rows
         ]
 
 

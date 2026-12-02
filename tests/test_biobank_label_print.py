@@ -225,13 +225,28 @@ def test_template_manager_crud_macros_and_path_traversal(tmp_path: Path):
     assert TemplateManager.delete_custom_template("cryovial_2ml_dm", custom_dir=custom_dir) is False
     assert TemplateManager.delete_custom_template("custom_bio_01", custom_dir=custom_dir) is True
 
-    import pandas as pd
+    from openpyxl import load_workbook
 
     xls_bytes = TemplateManager.generate_sample_excel_bytes("cryovial_2ml_dm", custom_dir=custom_dir)
-    df = pd.read_excel(io.BytesIO(xls_bytes))
-    assert "vial_id" in df.columns
-    assert "location" in df.columns
-    assert len(df) == 5
+    wb = load_workbook(io.BytesIO(xls_bytes), read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        assert ws is not None
+        assert ws.title == "标签数据导入"
+        sheet_rows = list(ws.iter_rows(values_only=True))
+    finally:
+        wb.close()
+    assert len(sheet_rows) == 6
+    headers = [str(cell) for cell in sheet_rows[0]]
+    assert "vial_id" in headers
+    assert "location" in headers
+
+    xlsx_sample_path = tmp_path / "sample_import.xlsx"
+    xlsx_sample_path.write_bytes(xls_bytes)
+    parsed_xlsx = BatchProcessor.parse_file_to_records(xlsx_sample_path)
+    assert len(parsed_xlsx) == 5
+    assert parsed_xlsx[0]["vial_id"] == "HJBV0001"
+    assert parsed_xlsx[4]["vial_id"] == "HJBV0005"
 
 
 def test_batch_processor_csv_and_checkpoint(tmp_path: Path):
@@ -414,3 +429,85 @@ def test_label_print_routes_end_to_end_with_preservation_batch(tmp_path: Path, m
     updated_batch = pres_svc.get_batch(batch_id)
     assert updated_batch["batch"]["print_status"] == "printed"
     assert all(it["print_status"] == "printed" for it in updated_batch["items"])
+
+
+def test_phage_label_print_template_adapter_and_placeholder_cleanup():
+    """验证噬菌体专用模板、纯英文物种不重复、宿主/效价提取以及空占位符自动消隐。"""
+    assert "phage_cryovial_2ml_dm" in BUILTIN_TEMPLATES
+
+    # 1. 纯英文物种名不应重复返回 (raw, raw)
+    cn_en, lat_en = split_species_cn_latin("Vibrio phage vB_VpaP_1")
+    assert cn_en == "Vibrio phage vB_VpaP_1"
+    assert lat_en == ""
+
+    # 2. 保藏载荷映射应携带噬菌体宿主、效价、原编号与副标题
+    payload = {
+        "schema_version": "biobank.label_print.v1",
+        "batch_id": "pres_phage_01",
+        "source_module": "manual",
+        "print_status": "pending",
+        "jobs": [
+            {
+                "sample_code": "HJPV0001",
+                "sample_type": "Phage",
+                "source_flag": "-",
+                "species_cn": "副溶血弧菌噬菌体",
+                "species_latin": "",
+                "box_id": "HJPV-AA",
+                "position": "HJPV-AA-01~03",
+                "tube_slots": ["01", "02", "03"],
+                "tube_count": 3,
+                "storage_date": "2026-12-02",
+                "original_code": "HP-01",
+                "phage_original_code": "HP-01",
+                "host": "HJBV0008",
+                "initial_host_code": "HJBV0001",
+                "optimal_host_code": "HJBV0008",
+                "max_titer": "2e10",
+                "lifestyle": "烈性",
+                "storage_medium": "SM缓冲液",
+            }
+        ],
+    }
+    expanded_payload = preservation_payload_to_label_records(payload, expand_tubes=True)
+    assert len(expanded_payload) == 3
+    assert expanded_payload[0]["sample_type"] == "Phage"
+    assert expanded_payload[0]["host"] == "HJBV0008"
+    assert expanded_payload[0]["titer"] == "2e10"
+    assert expanded_payload[0]["phage_original_code"] == "HP-01"
+    assert "HJBV0008" in expanded_payload[0]["subtitle"]
+    assert expanded_payload[0]["latin_name"] != ""
+
+    # 3. 台账 records 行映射应兜底 phageOriginalCode 并读取 host/titer
+    strain_rows = [
+        {
+            "id": "rec_phage_1",
+            "sample_type": "Phage",
+            "sample_code": "HJPV0002",
+            "species": "Vibrio phage vB_VpaP_2",
+            "strain": "",
+            "host": "HJBV0005",
+            "position": "HJPV-AA-04~06",
+            "collection_date": "2026-12-02",
+            "metadata": '{"phageOriginalCode":"HP-02","optimalHostCode":"HJBV0005","maxTiter":"1e9","storageMedium":"4℃ SM"}',
+        }
+    ]
+    mapped_rows = strain_records_to_label_records(strain_rows, expand_tubes=True)
+    assert len(mapped_rows) == 3
+    assert mapped_rows[0]["name"] == "Vibrio phage vB_VpaP_2"
+    assert mapped_rows[0]["original_code"] == "HP-02"
+    assert mapped_rows[0]["host"] == "HJBV0005"
+    assert mapped_rows[0]["titer"] == "1e9"
+    assert mapped_rows[0]["storage_medium"] == "4℃ SM"
+
+    # 4. 空值或缺失已知占位符不得保留字面量花括号
+    assert interpolate_label_text("H:{host} T:{titer}", {"host": "", "titer": None}) == "H: T:"
+    assert interpolate_label_text("H:{host} T:{titer}", {}) == "H: T:"
+
+    # 5. 使用 phage_cryovial_2ml_dm 光栅化与 ZPL 编译成功
+    rendered = render_template_elements("phage_cryovial_2ml_dm", mapped_rows[0])
+    img = render_single_label_image(240, 120, rendered)
+    assert img.size == (240, 120)
+    zpl = ZplBuilder(LabelSpec()).build_dual_column_raster(rendered, rendered)
+    assert zpl.count("^GFA,") == 2
+

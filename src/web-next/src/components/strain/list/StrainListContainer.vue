@@ -3,8 +3,8 @@
     <!-- 工具栏 -->
     <StrainListToolbar
       :selected-count="strainStore.selectedCount"
-      :total-count="strainStore.totalRecords"
-      :filtered-count="strainStore.filteredCount"
+      :total-count="ledgerTotalCount"
+      :filtered-count="scopedFilteredRecords.length"
       :is-all-selected="isAllSelected"
       :show-advanced-search="showAdvancedSearch"
       :active-filter-count="activeFilterCount"
@@ -28,6 +28,7 @@
           :selected-ids="strainStore.selectedRecords"
           :active-id="strainStore.activeRecord?.id"
           :visibility="columnVisibility"
+          :ledger-mode="props.ledgerMode"
           :sort-key="strainStore.searchFilters.sortKey"
           :sort-order="strainStore.searchFilters.sortOrder"
           :is-all-selected="isAllSelected"
@@ -37,14 +38,15 @@
           @toggleSelectAll="handleToggleSelectAll"
           @shiftSelect="handleShiftSelect"
           @viewDetail="handleViewDetail"
+          @printRow="handlePrintRow"
           @deleteRow="handleDeleteRow"
           @locateSample="handleLocateSample"
           @sort="key => strainStore.toggleSort(key)"
         />
         
         <!-- 性能截断提示 -->
-        <div v-if="strainStore.filteredCount > RENDER_LIMIT" class="render-limit-notice">
-          仅显示前 {{ RENDER_LIMIT }} 条结果 (共 {{ strainStore.filteredCount }} 条)
+        <div v-if="scopedFilteredRecords.length > RENDER_LIMIT" class="render-limit-notice">
+          仅显示前 {{ RENDER_LIMIT }} 条结果 (共 {{ scopedFilteredRecords.length }} 条)
         </div>
       </div>
 
@@ -54,6 +56,7 @@
           <StrainListAdvancedSearch 
             :stats="filterStats"
             :initial-columns="columnVisibility"
+            :ledger-mode="props.ledgerMode"
             @close="showAdvancedSearch = false" 
             @updateColumns="val => Object.assign(columnVisibility, val)"
           />
@@ -64,10 +67,17 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, reactive } from 'vue'
+import { ref, computed, reactive, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useStrainStore, type StrainRecord } from '../../../stores/strain'
 import { parseTubeSlotLabels } from '../../../stores/strain/freezerNaming'
+import {
+  getSampleTypeLabel,
+  isBacteriaType,
+  isPhageType,
+  normalizeSampleType,
+  pickDefaultLabelTemplateId,
+} from '../../../stores/strain/sampleTypeUtils'
 import { useAppStore } from '../../../stores/app'
 import { useConfirmDialog } from '../../../composables/useConfirmDialog'
 import { strainRecordsToLabelRecords } from '../../../views/Strain/modules/labelPrint/engine/recordMapper'
@@ -75,6 +85,16 @@ import type { StrainDeleteResult } from '../../../bridge/domains/settingsAndStra
 import StrainListAdvancedSearch from './StrainListAdvancedSearch.vue'
 import StrainListToolbar from './StrainListToolbar.vue'
 import StrainListTable from './StrainListTable.vue'
+import { createColumnVisibilityForMode, type LedgerMode } from './ledgerColumns'
+
+const props = withDefaults(
+  defineProps<{
+    ledgerMode?: LedgerMode
+  }>(),
+  {
+    ledgerMode: 'all',
+  },
+)
 
 const RENDER_LIMIT = 2000
 const strainStore = useStrainStore()
@@ -89,42 +109,36 @@ try {
 
 const showAdvancedSearch = ref(false)
 
-const SAMPLE_TYPE_LABELS: Record<string, string> = {
-  Bacteria: '细菌',
-  Phage: '噬菌体',
-  Virus: '病毒',
-  Fungi: '真菌',
-  Archaea: '古菌',
-  Plasmid: '质粒',
-  GenomicDNA: '基因组DNA',
-  RNA: 'RNA',
-  Oligo: '寡核苷酸',
-  Library: '文库',
-  Protein: '蛋白',
-  Enzyme: '酶',
-  Antibody: '抗体',
-  Peptide: '多肽',
-  Antigen: '抗原',
-  CompetentCell: '感受态',
-  CellLine: '细胞系',
-  Sample: '样本',
-  Other: '其他',
+const columnVisibility = reactive<Record<string, boolean>>({
+  ...createColumnVisibilityForMode(props.ledgerMode),
+})
+
+watch(
+  () => props.ledgerMode,
+  (nextMode, prevMode) => {
+    if (nextMode === prevMode) return
+    Object.assign(columnVisibility, createColumnVisibilityForMode(nextMode))
+    strainStore.clearSelection()
+    if (nextMode !== 'all' && strainStore.searchFilters.sampleType) {
+      strainStore.setSearchFilter('sampleType', '')
+    }
+  },
+)
+
+function matchesLedgerMode(record: StrainRecord): boolean {
+  if (props.ledgerMode === 'bacteria') return isBacteriaType(record.sampleType)
+  if (props.ledgerMode === 'phage') return isPhageType(record.sampleType)
+  return true
 }
 
-const columnVisibility = reactive({
-  sampleCode: true,
-  species: true,
-  strain: true,
-  sampleType: true,
-  country: true,
-  source: true,
-  host: true,
-  collectionDate: true,
-  location: true,
-  accession: false,
-  name: false,
-  sequenceType: false,
-  addedAt: false,
+const ledgerTotalCount = computed(() => {
+  if (props.ledgerMode === 'all') return strainStore.totalRecords
+  return strainStore.records.filter(matchesLedgerMode).length
+})
+
+const scopedFilteredRecords = computed(() => {
+  if (props.ledgerMode === 'all') return strainStore.filteredRecords
+  return strainStore.filteredRecords.filter(matchesLedgerMode)
 })
 
 const activeFilterCount = computed(() => {
@@ -132,15 +146,18 @@ const activeFilterCount = computed(() => {
   let count = 0
   if (f.keyword) count++
   if (f.species) count++
-  if (f.sampleType) count++
+  if (props.ledgerMode === 'all' && f.sampleType) count++
   if (f.sequenceType) count++
   if (f.country) count++
   if (f.dateFrom || f.dateTo) count++
+  if (f.integrityOnly) count++
+  if (f.minLength !== null && f.minLength !== undefined && String(f.minLength) !== '') count++
+  if (f.maxLength !== null && f.maxLength !== undefined && String(f.maxLength) !== '') count++
   return count
 })
 
 const displayedRecords = computed(() => {
-  return strainStore.filteredRecords.slice(0, RENDER_LIMIT)
+  return scopedFilteredRecords.value.slice(0, RENDER_LIMIT)
 })
 
 // 按菌株编号优先、登录号兜底分组，将同编号的备份菌株折叠显示
@@ -170,20 +187,20 @@ const groupedRecords = computed(() => {
 })
 
 const filterStats = computed(() => {
-  const records = strainStore.filteredRecords
+  const records = scopedFilteredRecords.value
   const total = records.length
   if (total === 0) return null
   
   const typeMap: Record<string, number> = {}
   records.forEach(r => {
-    const type = r.sampleType || 'Other'
+    const type = normalizeSampleType(r.sampleType)
     typeMap[type] = (typeMap[type] || 0) + 1
   })
   
   return {
     total,
     types: Object.entries(typeMap).map(([rawType, count]) => ({
-      name: SAMPLE_TYPE_LABELS[rawType] || rawType,
+      name: getSampleTypeLabel(rawType),
       type: rawType,
       count,
       percent: Math.round((count / total) * 100)
@@ -192,27 +209,31 @@ const filterStats = computed(() => {
 })
 
 const isAllSelected = computed(() => {
-  if (strainStore.filteredCount === 0) return false
-  return strainStore.filteredRecords.every((r) => strainStore.selectedRecords.has(r.id))
+  if (scopedFilteredRecords.value.length === 0) return false
+  return scopedFilteredRecords.value.every((r) => strainStore.selectedRecords.has(r.id))
 })
 
 const isIndeterminate = computed(() => {
-  if (strainStore.filteredCount === 0 || isAllSelected.value) return false
-  return strainStore.filteredRecords.some((r) => strainStore.selectedRecords.has(r.id))
+  if (scopedFilteredRecords.value.length === 0 || isAllSelected.value) return false
+  return scopedFilteredRecords.value.some((r) => strainStore.selectedRecords.has(r.id))
 })
 
 function handleToggleSelectAll(checked: boolean) {
-  if (checked) strainStore.selectAll()
-  else strainStore.clearSelection()
+  if (checked) {
+    const ids = scopedFilteredRecords.value.map((r) => r.id)
+    strainStore.selectByIds(ids, 'replace')
+  } else {
+    strainStore.clearSelection()
+  }
 }
 
 function handleInvertSelect() {
-  const ids = strainStore.filteredRecords.map((r) => r.id)
+  const ids = scopedFilteredRecords.value.map((r) => r.id)
   strainStore.invertSelection(ids)
 }
 
 function handleSelectUnbound() {
-  const ids = strainStore.filteredRecords
+  const ids = scopedFilteredRecords.value
     .filter((r) => !(r.freezerId && r.boxId))
     .map((r) => r.id)
   const count = strainStore.selectByIds(ids, 'replace')
@@ -220,7 +241,7 @@ function handleSelectUnbound() {
 }
 
 function handleSelectBound() {
-  const ids = strainStore.filteredRecords
+  const ids = scopedFilteredRecords.value
     .filter((r) => Boolean(r.freezerId && r.boxId))
     .map((r) => r.id)
   const count = strainStore.selectByIds(ids, 'replace')
@@ -228,7 +249,7 @@ function handleSelectBound() {
 }
 
 function handleSelectSameBox() {
-  const added = strainStore.selectSameBoxRecords(strainStore.filteredRecords)
+  const added = strainStore.selectSameBoxRecords(scopedFilteredRecords.value)
   appStore.showNotification(
     added > 0 ? `已追加勾选同冻存盒样本 ${added} 条` : '当前选中盒内已全部勾选或无物理盒号归属',
     'info',
@@ -363,11 +384,26 @@ function handlePrintSelected() {
   const selected = strainStore.records.filter((r) => strainStore.selectedRecords.has(r.id))
   if (selected.length === 0) return
   const labelRecords = strainRecordsToLabelRecords(selected, true)
+  const suggestedTemplateId =
+    props.ledgerMode === 'phage'
+      ? 'phage_cryovial_2ml_dm'
+      : pickDefaultLabelTemplateId(labelRecords)
   strainStore.openLabelPrintModal({
-    title: `台账选中样本 (${selected.length} 株)`,
+    title: `台账选中样本 (${selected.length} 条)`,
     rawStrainRecords: selected,
     records: labelRecords,
-    suggestedTemplateId: 'cryovial_2ml_dm',
+    suggestedTemplateId,
+    expandTubes: true,
+  })
+}
+
+function handlePrintRow(record: StrainRecord) {
+  const labelRecords = strainRecordsToLabelRecords([record], true)
+  strainStore.openLabelPrintModal({
+    title: `${record.sampleCode || record.name || '样本'} 标签打印`,
+    rawStrainRecords: [record],
+    records: labelRecords,
+    suggestedTemplateId: pickDefaultLabelTemplateId(labelRecords),
     expandTubes: true,
   })
 }

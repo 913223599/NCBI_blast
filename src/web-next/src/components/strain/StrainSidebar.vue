@@ -154,6 +154,7 @@ import { useConfirmDialog } from '../../composables/useConfirmDialog'
 import type { StrainRecord } from '../../stores/strain'
 import { extractLogicalBoxName } from '../../stores/strain/freezerNaming'
 import { getTotalCabinets, getTotalDrawers, getTotalBoxes } from '../../stores/strain/freezerStats'
+import { getSampleTypeLabel as resolveNormalizedTypeLabel, normalizeSampleType } from '../../stores/strain/sampleTypeUtils'
 import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
 
 const { t } = useI18n()
@@ -228,36 +229,14 @@ async function deleteFreezer(id: string) {
   }
 }
 
-const SAMPLE_TYPE_LABELS: Record<string, string> = {
-  Bacteria: '细菌',
-  Phage: '噬菌体',
-  Virus: '病毒',
-  Fungi: '真菌',
-  Archaea: '古菌',
-  Plasmid: '质粒',
-  GenomicDNA: '基因组DNA',
-  RNA: 'RNA',
-  Oligo: '寡核苷酸',
-  Library: '文库',
-  Protein: '蛋白',
-  Enzyme: '酶',
-  Antibody: '抗体',
-  Peptide: '多肽',
-  Antigen: '抗原',
-  CompetentCell: '感受态',
-  CellLine: '细胞系',
-  Sample: '样本',
-  Other: '其他',
-}
-
 function getSampleTypeLabel(sampleType?: string): string {
   if (!sampleType) return '-'
-  return SAMPLE_TYPE_LABELS[sampleType] || sampleType
+  return resolveNormalizedTypeLabel(sampleType)
 }
 
 function getSampleTypeClass(sampleType?: string): string {
   if (!sampleType) return 'other'
-  const lower = sampleType.toLowerCase()
+  const lower = normalizeSampleType(sampleType).toLowerCase()
   if (lower === 'bacteria' || lower === 'phage' || lower === 'virus' || lower === 'fungi' || lower === 'plasmid' || lower === 'sample') {
     return lower
   }

@@ -22,6 +22,7 @@ from contextlib import closing
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .storage_db_sync import StorageDatabaseSyncer, collect_blast_active_locks
+from src.core.resource_guard import get_safe_cpu_budget
 
 logger = logging.getLogger("api_server.storage")
 
@@ -795,8 +796,7 @@ class StorageMaintenanceService:
     def get_overview(self) -> Dict[str, Any]:
         """扫描工作站各目录空间占用，返回总览、分类与分组汇总。"""
         t0 = time.monotonic()
-        cpu_cnt = os.cpu_count() or 4
-        max_workers = min(max(2, cpu_cnt - 2), 6)
+        max_workers = max(2, get_safe_cpu_budget(reserve_cores=2, max_cap=6))
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             category_summaries = list(pool.map(self._scan_category_summary, STORAGE_CATEGORIES))

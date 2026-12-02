@@ -4,11 +4,12 @@
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
+
+from src.core.resource_guard import get_safe_cpu_budget
 
 PROJECT_ROOT = Path(__file__).resolve().parents[5]
 LABEL_PRINT_DATA_DIR = PROJECT_ROOT / "data" / "label_print"
@@ -103,7 +104,7 @@ class LabelPrintConfig(BaseModel):
     label_spec: LabelSpec = Field(default_factory=LabelSpec)
     batch_chunk_size: int = Field(default=50, description="批量数据分片落盘保护大小")
     max_workers: int = Field(
-        default_factory=lambda: max(1, (os.cpu_count() or 4) - 1),
+        default_factory=get_safe_cpu_budget,
         description="多核光栅化最大工作进程数",
     )
 

@@ -686,6 +686,7 @@
 import { useRouter } from 'vue-router'
 import { useStrainStore, type StrainRecord } from '../../stores/strain'
 import { parseTubeSlotLabels } from '../../stores/strain/freezerNaming'
+import { pickDefaultLabelTemplateId } from '../../stores/strain/sampleTypeUtils'
 import { strainRecordsToLabelRecords } from '../../views/Strain/modules/labelPrint/engine/recordMapper'
 import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
 import BaseMetadataForm from './forms/BaseMetadataForm.vue'
@@ -724,7 +725,7 @@ function handlePrintLabel(): void {
     title: `样本 ${props.record.sampleCode || props.record.name}`,
     rawStrainRecords: [props.record],
     records: labelRecords,
-    suggestedTemplateId: 'cryovial_2ml_dm',
+    suggestedTemplateId: pickDefaultLabelTemplateId(labelRecords),
     expandTubes: true,
   })
 }

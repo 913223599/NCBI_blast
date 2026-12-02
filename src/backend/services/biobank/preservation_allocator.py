@@ -342,6 +342,17 @@ def resolve_species_to_genus(
         existing_codes=existing_codes,
         category="P" if is_phage else "B",
     )
+    if is_phage:
+        return {
+            "matched": False,
+            "genus_code": "",
+            "genus_cn": resolved_genus_cn or "",
+            "genus_latin": effective_latin,
+            "sheet_name": "",
+            "match_basis": "unmatched_phage",
+            "category": "P",
+            "suggested_rule": suggested,
+        }
     return {
         "matched": False,
         "genus_code": "ZJ",
@@ -349,6 +360,7 @@ def resolve_species_to_genus(
         "genus_latin": effective_latin,
         "sheet_name": "杂菌",
         "match_basis": "fallback_zj",
+        "category": "B",
         "suggested_rule": suggested,
     }
 
@@ -426,19 +438,34 @@ def allocate_slots_gap_first(
         if is_phage_genus_code(genus_code):
             effective_sample_type = "Phage"
 
-        used = used_map.setdefault(genus_code, set())
-        initial_max = initial_max_map.get(genus_code, 0)
-        serial = 1
-        while serial in used:
-            serial += 1
-        used.add(serial)
+        if genus_code:
+            used = used_map.setdefault(genus_code, set())
+            initial_max = initial_max_map.get(genus_code, 0)
+            serial = 1
+            while serial in used:
+                serial += 1
+            used.add(serial)
 
-        slot_info = serial_to_box_location(genus_code, serial)
-        is_gap_fill = serial < initial_max
-        sheet_loc = loc_map.get(sheet_name) or {}
-        target_excel_row = sheet_loc.get(slot_info["position"])
-        if target_excel_row is None:
-            target_excel_row = 2 + serial
+            slot_info = serial_to_box_location(genus_code, serial)
+            is_gap_fill = serial < initial_max
+            sheet_loc = loc_map.get(sheet_name) or {}
+            target_excel_row = sheet_loc.get(slot_info["position"])
+            if target_excel_row is None:
+                target_excel_row = 2 + serial
+        else:
+            serial = 0
+            slot_info = {
+                "sample_code": "",
+                "genus_code": "",
+                "serial_number": 0,
+                "box_code": "",
+                "box_id": "",
+                "slot_range": "",
+                "tube_slots": [],
+                "position": "",
+            }
+            is_gap_fill = False
+            target_excel_row = 0
 
         sequence_text = str(raw_item.get("sequence") or "").strip()
         is_sequenced = str(raw_item.get("is_sequenced") or ("是" if sequence_text else "否")).strip()
@@ -711,25 +738,63 @@ _REQUIRED_PRESERVATION_FIELDS: Tuple[Tuple[str, str], ...] = (
 def validate_preservation_required_fields(
     items: Sequence[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """校验批量保藏提交的 4 项必填业务字段（原编号、采集地区、分离来源、宿主样本）。"""
+    """校验批量保藏提交的必填业务字段（细菌 4 项 / 噬菌体 3 项）。"""
     errors: List[str] = []
     for idx, item in enumerate(items, start=1):
         raw_meta = item.get("metadata")
         meta: Dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
         label = str(item.get("sample_code") or "").strip().upper() or f"第 {idx} 行"
+        genus_code = str(item.get("genus_code") or "").strip().upper()
+        raw_sample_type = str(item.get("sample_type") or "").strip().lower()
+        is_phage = raw_sample_type in {"phage", "bacteriophage", "噬菌体"} or is_phage_genus_code(genus_code)
+
         missing_labels: List[str] = []
-        for key, cn_label in _REQUIRED_PRESERVATION_FIELDS:
-            if key == "original_code":
-                raw_val = (
-                    item.get("original_code")
-                    or item.get("strain")
-                    or meta.get("originalCode")
-                    or ""
-                )
-            else:
-                raw_val = item.get(key) or ""
-            if not str(raw_val).strip():
-                missing_labels.append(cn_label)
+        if is_phage:
+            orig_val = (
+                item.get("original_code")
+                or item.get("phage_original_code")
+                or item.get("strain")
+                or meta.get("phageOriginalCode")
+                or meta.get("originalCode")
+                or ""
+            )
+            if not str(orig_val).strip():
+                missing_labels.append("噬菌体原编号")
+
+            origin_val = (
+                item.get("country")
+                or item.get("source")
+                or meta.get("rawOrigin")
+                or ""
+            )
+            if not str(origin_val).strip():
+                missing_labels.append("毒株来源")
+
+            host_val = (
+                item.get("optimal_host_code")
+                or item.get("initial_host_code")
+                or item.get("host")
+                or meta.get("optimalHostCode")
+                or meta.get("initialHostCode")
+                or meta.get("hostStrain")
+                or ""
+            )
+            if not str(host_val).strip():
+                missing_labels.append("宿主菌编号")
+        else:
+            for key, cn_label in _REQUIRED_PRESERVATION_FIELDS:
+                if key == "original_code":
+                    raw_val = (
+                        item.get("original_code")
+                        or item.get("strain")
+                        or meta.get("originalCode")
+                        or ""
+                    )
+                else:
+                    raw_val = item.get(key) or ""
+                if not str(raw_val).strip():
+                    missing_labels.append(cn_label)
+
         if missing_labels:
             errors.append(f"{label}: 请填写必填项（{'、'.join(missing_labels)}）")
     return {"ok": len(errors) == 0, "errors": errors}
@@ -868,14 +933,34 @@ def build_label_print_payload(
     """构建标准一株三管标签打印载荷 JSON（供后续外部打印服务直接消费）。"""
     jobs: List[Dict[str, Any]] = []
     for item in items:
+        raw_meta = item.get("metadata")
+        meta: Dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+        genus_code = str(item.get("genus_code") or "").strip().upper()
+        raw_type = str(item.get("sample_type") or "").strip()
+        is_phage = raw_type.lower() in {"phage", "bacteriophage", "噬菌体"} or is_phage_genus_code(genus_code)
+        sample_type = "Phage" if is_phage else (raw_type or "Bacteria")
+
         tube_slots = item.get("tube_slots")
         if not isinstance(tube_slots, list) or len(tube_slots) != 3:
-            slot_info = serial_to_box_location(str(item["genus_code"]), int(item["serial_number"]))
+            slot_info = serial_to_box_location(genus_code, int(item["serial_number"]))
             tube_slots = slot_info["tube_slots"]
+
+        phage_orig = _meta_val(item, meta, "phage_original_code", "phageOriginalCode")
+        initial_host = _meta_val(item, meta, "initial_host_code", "initialHostCode")
+        optimal_host = _meta_val(item, meta, "optimal_host_code", "optimalHostCode")
+        max_titer = _meta_val(item, meta, "max_titer", "maxTiter") or _meta_val(item, meta, "titer", "titer")
+        lifestyle = _meta_val(item, meta, "lifestyle", "lifestyle")
+        storage_medium = _meta_val(item, meta, "storage_medium", "storageMedium")
+        optimal_medium = _meta_val(item, meta, "optimal_medium", "optimalMedium")
+        halo = _meta_val(item, meta, "has_depolymerase_halo", "hasDepolymeraseHalo")
+        base_formula = _meta_val(item, meta, "is_base_formula", "isBaseFormula")
+        host_val = str(item.get("host") or optimal_host or initial_host or "").strip()
+
         jobs.append(
             {
                 "item_id": item.get("id"),
                 "sample_code": item.get("sample_code"),
+                "sample_type": sample_type,
                 "source_flag": item.get("source_flag") or "-",
                 "species_cn": item.get("species_cn") or "",
                 "species_latin": item.get("species_latin") or "",
@@ -884,7 +969,17 @@ def build_label_print_payload(
                 "tube_slots": tube_slots,
                 "tube_count": len(tube_slots),
                 "storage_date": item.get("storage_date") or "",
-                "original_code": item.get("original_code") or "",
+                "original_code": item.get("original_code") or phage_orig or "",
+                "host": host_val,
+                "phage_original_code": phage_orig,
+                "initial_host_code": initial_host,
+                "optimal_host_code": optimal_host,
+                "max_titer": max_titer,
+                "lifestyle": lifestyle,
+                "storage_medium": storage_medium,
+                "optimal_medium": optimal_medium,
+                "has_depolymerase_halo": halo,
+                "is_base_formula": base_formula,
             }
         )
     return {

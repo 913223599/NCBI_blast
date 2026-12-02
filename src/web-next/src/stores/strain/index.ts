@@ -161,7 +161,14 @@ export const useStrainStore = defineStore('strain', () => {
     s.preservationQueue.value = []
   }
 
-  function openPreservationWorkbench() {
+  function openPreservationWorkbench(options?: { sampleType?: 'Bacteria' | 'Phage' }) {
+    if (options?.sampleType) {
+      s.preservationDefaultSampleType.value = options.sampleType
+    } else if (s.preservationQueue.value.some((it) => it.sample_type === 'Phage')) {
+      s.preservationDefaultSampleType.value = 'Phage'
+    } else {
+      s.preservationDefaultSampleType.value = 'Bacteria'
+    }
     s.preservationWorkbenchOpen.value = true
   }
 

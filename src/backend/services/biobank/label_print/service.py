@@ -469,7 +469,7 @@ class LabelPrintService:
             placeholders = ",".join("?" for _ in cleaned_ids)
             rows = conn.execute(
                 f"""
-                SELECT id, name, accession, species, strain, sample_type,
+                SELECT id, name, accession, species, strain, sample_type, host,
                        box_id, position, sample_code, code_source, code_genus,
                        code_passage, collection_date, metadata
                 FROM records

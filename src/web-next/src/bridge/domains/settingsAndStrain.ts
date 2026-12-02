@@ -559,8 +559,11 @@ export const settingsAndStrainDomain = {
     return JSON.stringify(result)
   },
 
-  async import_sequences_to_strains(paths: string[]) {
-    return await apiPost<Record<string, unknown>>('/api/strains/import_paths', { paths })
+  async import_sequences_to_strains(paths: string[], sampleType?: string) {
+    return await apiPost<Record<string, unknown>>('/api/strains/import_paths', {
+      paths,
+      ...(sampleType ? { sampleType } : {}),
+    })
   },
 
   async get_taxonomy_lineage(query: string) {

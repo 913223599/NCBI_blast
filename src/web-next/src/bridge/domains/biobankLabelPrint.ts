@@ -117,6 +117,16 @@ export interface LabelPrintRecord {
   user?: string
   sample_code?: string
   box_code?: string
+  sample_type?: string
+  code_genus?: string
+  host?: string
+  initial_host?: string
+  optimal_host?: string
+  titer?: string
+  storage_medium?: string
+  lifestyle?: string
+  phage_original_code?: string
+  subtitle?: string
   [key: string]: string | number | undefined
 }
 

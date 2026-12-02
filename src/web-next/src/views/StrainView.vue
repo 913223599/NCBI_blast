@@ -62,7 +62,15 @@ const AnalyticsModule = defineStrainModule('./Strain/modules/analytics/Analytics
 const TaxonomyModule = defineStrainModule('./Strain/modules/taxonomy/TaxonomyModule.vue', 'TaxonomyModule')
 const LabelPrintModule = defineStrainModule('./Strain/modules/labelPrint/LabelPrintModule.vue', 'LabelPrintModule')
 
-type StrainToolId = 'storage' | 'catalog' | 'matching' | 'connectors' | 'analytics' | 'taxonomy' | 'label_print'
+type StrainToolId =
+  | 'storage'
+  | 'catalog'
+  | 'phage_catalog'
+  | 'matching'
+  | 'connectors'
+  | 'analytics'
+  | 'taxonomy'
+  | 'label_print'
 
 interface StrainToolItem {
   id: StrainToolId
@@ -74,6 +82,7 @@ interface StrainToolItem {
 const STRAIN_TOOL_ROUTES: Record<StrainToolId, string> = {
   storage: '/strain/storage',
   catalog: '/strain/catalog',
+  phage_catalog: '/strain/phage-catalog',
   matching: '/strain/matching',
   connectors: '/strain/connectors',
   analytics: '/strain/analytics',
@@ -100,6 +109,12 @@ const tools = computed<StrainToolItem[]>(() => [
     id: 'catalog',
     title: t('strain.tool.catalog.title'),
     description: t('strain.tool.catalog.desc'),
+    status: 'ready',
+  },
+  {
+    id: 'phage_catalog',
+    title: t('strain.tool.phage_catalog.title'),
+    description: t('strain.tool.phage_catalog.desc'),
     status: 'ready',
   },
   {
@@ -143,7 +158,14 @@ const currentToolTitle = computed(
   () => tools.value.find((item) => item.id === activeTool.value)?.title ?? ''
 )
 const showHeaderQuickEntry = computed(
-  () => !activeTool.value || activeTool.value === 'storage' || activeTool.value === 'catalog'
+  () =>
+    !activeTool.value ||
+    activeTool.value === 'storage' ||
+    activeTool.value === 'catalog' ||
+    activeTool.value === 'phage_catalog',
+)
+const defaultEntrySampleType = computed<'Bacteria' | 'Phage'>(() =>
+  activeTool.value === 'phage_catalog' ? 'Phage' : 'Bacteria',
 )
 
 function isValidToolId(raw: unknown): raw is StrainToolId {
@@ -310,7 +332,7 @@ onActivated(() => {
           type="button"
           class="toolbar-btn action-btn"
           data-testid="open-preservation-workbench-btn"
-          @click="strain.openPreservationWorkbench()"
+          @click="strain.openPreservationWorkbench({ sampleType: defaultEntrySampleType })"
         >
           批量保藏工作台{{ strain.preservationQueue.length > 0 ? ` (${strain.preservationQueue.length})` : '' }}
         </button>
@@ -372,6 +394,23 @@ onActivated(() => {
               <ellipse cx="12" cy="5" rx="8" ry="3" />
               <path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5" />
               <path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3" />
+            </svg>
+
+            <svg
+              v-else-if="tool.id === 'phage_catalog'"
+              width="22"
+              height="22"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="#7c3aed"
+              stroke-width="2.1"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <polygon points="12 2 17 5 17 10 12 13 7 10 7 5 12 2" />
+              <line x1="12" y1="13" x2="12" y2="18" />
+              <path d="M12 18l-5 4M12 18l5 4M12 18v4" />
             </svg>
 
             <svg
@@ -469,7 +508,10 @@ onActivated(() => {
 
       <template #workspace>
         <StorageModule v-if="activeTool === 'storage'" />
-        <CatalogModule v-else-if="activeTool === 'catalog'" />
+        <CatalogModule
+          v-else-if="activeTool === 'catalog' || activeTool === 'phage_catalog'"
+          :initial-mode="activeTool === 'phage_catalog' ? 'phage' : 'bacteria'"
+        />
         <MatchingModule v-else-if="activeTool === 'matching'" />
         <ConnectorsModule v-else-if="activeTool === 'connectors'" />
         <AnalyticsModule
@@ -485,6 +527,7 @@ onActivated(() => {
     <SampleEntryDialog
       v-if="showQuickEntry"
       :logical-mode="true"
+      :default-sample-type="defaultEntrySampleType"
       @close="showQuickEntry = false"
       @saved="handleQuickEntrySaved"
     />

@@ -2233,4 +2233,239 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     expect(strain.labelPrintQuickModalOpen).toBe(true)
     wrapper.unmount()
   })
+
+  it('19. 支持切换噬菌体入库模式(P)、优先选噬菌体连接器、属码推导传 category=P 并推荐噬菌体打印模板', async () => {
+    const strain = useStrainStore()
+    strain.openPreservationWorkbench({ sampleType: 'Phage' })
+
+    mockBridge.listBiobankConnectors.mockResolvedValue({
+      connectors: [
+        { id: 'conn-bac', name: '腾讯文档-菌株入库表', plugin_id: 'tencent_docs_browser', enabled: true, target_type: 'strain_records' },
+        { id: 'conn-phage', name: '腾讯文档-噬菌体入库表', plugin_id: 'tencent_docs_browser', enabled: true, target_type: 'strain_records' },
+      ],
+    })
+    mockBridge.listGenusRules.mockResolvedValue({
+      rules: [
+        {
+          genus_code: 'HJBV',
+          genus_cn: '弧菌属',
+          genus_latin: 'Vibrio',
+          sheet_name: 'HJBV',
+          is_builtin: true,
+          category: 'B',
+          is_phage: false,
+          notes: '',
+          in_stock_count: 1,
+          box_count: 1,
+          max_serial: 1,
+          gap_serials: [],
+          gap_count: 0,
+          next_serial: 2,
+          next_sample_code: 'HJBV0002',
+          next_position: 'HJBV-AA-04~06',
+        },
+        {
+          genus_code: 'HJPV',
+          genus_cn: '弧菌属',
+          genus_latin: 'Vibrio',
+          sheet_name: 'HJPV',
+          is_builtin: true,
+          category: 'P',
+          is_phage: true,
+          notes: '',
+          in_stock_count: 0,
+          box_count: 0,
+          max_serial: 0,
+          gap_serials: [],
+          gap_count: 0,
+          next_serial: 1,
+          next_sample_code: 'HJPV0001',
+          next_position: 'HJPV-AA-01~03',
+        },
+      ],
+    })
+    mockBridge.planBiobankPreservation.mockResolvedValue({
+      connector_id: 'conn-phage',
+      connector_name: '腾讯文档-噬菌体入库表',
+      remote_refreshed: false,
+      rules: [],
+      freezer_options: [],
+      box_bindings: [],
+      missing_remote_sheets: [],
+      format_validation: { ok: true, errors: [], warnings: [] },
+      items: [
+        {
+          index: 0,
+          matched: false,
+          match_basis: 'unmatched_phage',
+          sample_type: 'Phage',
+          source_module: 'manual',
+          phage_original_code: 'HP-88',
+          original_code: 'HP-88',
+          optimal_host_code: 'HJBV0005',
+          host: 'HJBV0005',
+          source: '海水养殖水样',
+          species_cn: '新属噬菌体',
+          species_latin: 'Novumvirus sp.',
+          genus_code: '',
+          sheet_name: '',
+          serial_number: 0,
+          sample_code: '',
+          source_flag: '-',
+          box_code: '',
+          box_id: '',
+          slot_range: '',
+          tube_slots: [],
+          position: '',
+          is_gap_fill: false,
+          target_excel_row: null,
+          storage_date: '2026-12-02',
+          is_verified: '是',
+          is_sequenced: '否',
+          suggested_rule: {
+            suggested_code: 'XSPP',
+            genus_cn: '新属',
+            genus_latin: 'Novumvirus',
+            conflict: false,
+            formula_note: 'XP + P + N',
+            needs_manual_genus: false,
+          },
+        },
+      ],
+    })
+    mockBridge.suggestGenusCode.mockResolvedValue({
+      suggested_code: 'XSPN',
+      genus_cn: '新属',
+      genus_latin: 'Novumvirus',
+      conflict: false,
+      formula_note: 'XS + P + N',
+    })
+    mockBridge.commitBiobankPreservation.mockResolvedValue({
+      ok: true,
+      batch: {
+        id: 'pres_phage_01',
+        connector_id: 'conn-phage',
+        source_module: 'manual',
+        status: 'local_only',
+        total_items: 1,
+        synced_items: 0,
+        failed_items: 0,
+        print_status: 'pending',
+        tsv_by_sheet: {},
+        created_at: '2026-12-02T12:00:00Z',
+        updated_at: '2026-12-02T12:00:00Z',
+      },
+      items: [],
+      label_print_payload: {
+        schema_version: 'biobank.label_print.v1',
+        batch_id: 'pres_phage_01',
+        source_module: 'manual',
+        created_at: '2026-12-02T12:00:00Z',
+        print_status: 'pending',
+        jobs: [
+          {
+            sample_code: 'HJPV0001',
+            sample_type: 'Phage',
+            source_flag: '-',
+            species_cn: '副溶血弧菌噬菌体',
+            species_latin: '',
+            box_id: 'HJPV-AA',
+            position: 'HJPV-AA-01~03',
+            tube_slots: ['01', '02', '03'],
+            tube_count: 3,
+            storage_date: '2026-12-02',
+            original_code: 'HP-88',
+            phage_original_code: 'HP-88',
+            optimal_host_code: 'HJBV0005',
+            host: 'HJBV0005',
+            max_titer: '2e10',
+          },
+        ],
+      },
+    })
+
+    const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
+    await flushPromises()
+
+    // 打开即处于噬菌体入库(P)模式且自动选中噬菌体连接器
+    expect(wrapper.find('[data-testid="preservation-entity-phage-btn"]').classes()).toContain('active')
+    const connSelect = wrapper.find('[data-testid="preservation-connector-select"]').element as HTMLSelectElement
+    expect(connSelect.value).toBe('conn-phage')
+
+    // 手工追加噬菌体（必填：原编号 + 毒株来源 + 最适宿主菌）
+    await wrapper.find('[data-testid="manual-original-code"]').setValue('HP-88')
+    await wrapper.find('[data-testid="manual-species-cn"]').setValue('新属噬菌体')
+    await wrapper.find('[data-testid="manual-source"]').setValue('海水养殖水样')
+    await wrapper.find('[data-testid="manual-optimal-host"]').setValue('HJBV0005')
+    await wrapper.find('[data-testid="manual-max-titer"]').setValue('2e10')
+    await wrapper.find('[data-testid="manual-add-draft-btn"]').trigger('click')
+    await flushPromises()
+
+    // 属码下拉应仅展示噬菌体 P 规则（包含 HJPV，不包含细菌 HJBV）
+    const genusOpts = wrapper.findAll('[data-testid="plan-genus-select-0"] option').map((o) => o.text())
+    expect(genusOpts.some((txt) => txt.includes('HJPV'))).toBe(true)
+    expect(genusOpts.some((txt) => txt.includes('HJBV'))).toBe(false)
+
+    // 点击“按公式登记新属” -> 公式显示 + P +，建议接口携带 category='P'
+    await wrapper.find('[data-testid="open-new-genus-btn-0"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="new-genus-panel"]').text()).toContain('+ P +')
+    await wrapper.find('[data-testid="new-genus-suggest-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockBridge.suggestGenusCode).toHaveBeenCalledWith(expect.objectContaining({ category: 'P' }))
+
+    // 换上已匹配好的噬菌体条目并提交 -> 直打自动推荐 phage_cryovial_2ml_dm
+    mockBridge.planBiobankPreservation.mockResolvedValueOnce({
+      connector_id: 'conn-phage',
+      connector_name: '腾讯文档-噬菌体入库表',
+      remote_refreshed: false,
+      rules: [],
+      freezer_options: [],
+      box_bindings: [],
+      missing_remote_sheets: [],
+      format_validation: { ok: true, errors: [], warnings: [] },
+      items: [
+        {
+          index: 0,
+          matched: true,
+          match_basis: 'chinese',
+          sample_type: 'Phage',
+          source_module: 'manual',
+          phage_original_code: 'HP-88',
+          original_code: 'HP-88',
+          optimal_host_code: 'HJBV0005',
+          host: 'HJBV0005',
+          source: '海水养殖水样',
+          species_cn: '副溶血弧菌噬菌体',
+          species_latin: '',
+          genus_code: 'HJPV',
+          sheet_name: 'HJPV',
+          serial_number: 1,
+          sample_code: 'HJPV0001',
+          source_flag: '-',
+          box_code: 'AA',
+          box_id: 'HJPV-AA',
+          slot_range: '01~03',
+          tube_slots: ['01', '02', '03'],
+          position: 'HJPV-AA-01~03',
+          is_gap_fill: false,
+          target_excel_row: null,
+          storage_date: '2026-12-02',
+          is_verified: '是',
+          is_sequenced: '否',
+        },
+      ],
+    })
+    await wrapper.find('[data-testid="plan-genus-select-0"]').setValue('HJPV')
+    await flushPromises()
+    await wrapper.find('[data-testid="preservation-commit-btn"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.find('[data-testid="direct-print-batch-btn"]').trigger('click')
+    expect(strain.labelPrintQuickModalOpen).toBe(true)
+    expect(strain.labelPrintContext?.suggestedTemplateId).toBe('phage_cryovial_2ml_dm')
+    expect(strain.labelPrintContext?.records[0]?.host).toBe('HJBV0005')
+
+    wrapper.unmount()
+  })
 })

@@ -70,6 +70,7 @@ class GenusCodeSuggestRequest(BaseModel):
     genus_latin: str = ""
     species_cn: str = ""
     species_latin: str = ""
+    category: str = "B"
 
 
 class SyncGenusRulesRequest(BaseModel):
@@ -167,6 +168,7 @@ async def suggest_new_genus_code(req: GenusCodeSuggestRequest) -> Dict[str, Any]
         req.genus_latin,
         species_cn=req.species_cn,
         species_latin=req.species_latin,
+        category=req.category,
     )
 
 

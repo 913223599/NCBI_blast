@@ -30,12 +30,12 @@
             <div class="form-section">
               <h4 class="section-label">{{ t('strain.label.code') }}</h4>
               <div class="form-group">
-                <label>菌株编号</label>
+                <label>{{ form.sampleType === 'Phage' ? '噬菌体编号' : '菌株编号' }}</label>
                 <input
                   v-model="form.sampleCode"
                   data-testid="entry-sample-code-input"
                   class="text-input"
-                  placeholder="如 HJBV0001 或自定义编号"
+                  :placeholder="form.sampleType === 'Phage' ? '如 HJPV0001 或自定义编号' : '如 HJBV0001 或自定义编号'"
                 />
               </div>
             </div>
@@ -222,6 +222,7 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import { useI18n } from '../../locales'
 import { useStrainStore, type SampleCategory } from '../../stores/strain'
+import { normalizeSampleType, pickDefaultLabelTemplateId } from '../../stores/strain/sampleTypeUtils'
 import { useAppStore } from '../../stores/app'
 import { useSequenceStore } from '../../stores/sequence'
 import { strainRecordsToLabelRecords } from '../../views/Strain/modules/labelPrint/engine/recordMapper'
@@ -248,6 +249,7 @@ interface Props {
   position?: string
   selectedPositions?: string[]
   logicalMode?: boolean
+  defaultSampleType?: SampleCategory
 }
 const props = defineProps<Props>()
 const emit = defineEmits(['close', 'saved'])
@@ -257,11 +259,13 @@ const strain = useStrainStore()
 const appStore = useAppStore()
 const sequenceStore = useSequenceStore()
 
+const todayStr = new Date().toISOString().split('T')[0] || ''
+const initialSampleType = props.defaultSampleType ? normalizeSampleType(props.defaultSampleType) : ('' as SampleCategory | '')
 const form = ref({
-  name: '', accession: '', species: '', strain: '', sampleType: '' as SampleCategory | '',
-  sequenceType: 'DNA' as 'DNA' | 'RNA' | 'Protein', sequence: '', source: '', host: '', country: '', collectionDate: '',
-  sampleCode: '', codeSource: '-', codeCategory: '', codeGenus: '', codeSpecies: '', codePassage: 0, codeSerial: 0,
-  metadata: { storageDate: new Date().toISOString().split('T')[0], biosafetyLevel: 'BSL-1' } as Record<string, unknown>
+  name: '', accession: '', species: '', strain: '', sampleType: initialSampleType,
+  sequenceType: 'DNA' as 'DNA' | 'RNA' | 'Protein', sequence: '', source: '', host: '', country: '', collectionDate: todayStr,
+  sampleCode: '', codeSource: '-', codeCategory: initialSampleType ? resolveCodeCategory(initialSampleType) : '', codeGenus: '', codeSpecies: '', codePassage: 0, codeSerial: 0,
+  metadata: { storageDate: todayStr, biosafetyLevel: 'BSL-1' } as Record<string, unknown>
 })
 
 const aliquotCount = ref(1); const syncToGeneDB = ref(false); const geneInfo = ref({ seqType: '16S', title: '' })
@@ -414,10 +418,17 @@ async function handleConfirm() {
   form.value.codeSource = form.value.codeSource || '-'
   form.value.codeCategory = resolveCodeCategory(form.value.sampleType)
 
-  // 同步 Phage 唯一宿主字段与标准效价单位
+  // 同步 collectionDate 与 metadata.storageDate，及 Phage 唯一宿主字段与标准效价单位
   const normalizedMetadata: Record<string, unknown> = { ...form.value.metadata }
+  const colDate = (form.value.collectionDate || '').trim()
+  const metaDate = String(normalizedMetadata.storageDate || '').trim()
+  const syncedDate = colDate || metaDate
+  if (syncedDate) {
+    form.value.collectionDate = syncedDate
+    normalizedMetadata.storageDate = syncedDate
+  }
   if (form.value.sampleType === 'Phage') {
-    const resolvedHost = String(normalizedMetadata.hostStrain || form.value.host || '').trim()
+    const resolvedHost = String(normalizedMetadata.hostStrain || normalizedMetadata.optimalHostCode || form.value.host || '').trim()
     form.value.host = resolvedHost
     normalizedMetadata.hostStrain = resolvedHost
     normalizedMetadata.titerUnit = normalizedMetadata.titerUnit || 'PFU/mL'
@@ -479,7 +490,7 @@ async function handleConfirm() {
         title: `快速入库 (${logicalRecords.length} 条)`,
         rawStrainRecords: logicalRecords,
         records: labelRecords,
-        suggestedTemplateId: 'cryovial_2ml_dm',
+        suggestedTemplateId: pickDefaultLabelTemplateId(labelRecords),
         expandTubes: true,
       })
     }
@@ -555,7 +566,7 @@ async function handleConfirm() {
       title: `孔位入库 (${records.length} 孔)`,
       rawStrainRecords: records,
       records: labelRecords,
-      suggestedTemplateId: 'cryovial_2ml_dm',
+      suggestedTemplateId: pickDefaultLabelTemplateId(labelRecords),
       expandTubes: true,
     })
   }

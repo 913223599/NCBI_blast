@@ -7,7 +7,9 @@ import ExcelJS from 'exceljs'
 import { createLogger } from '../../utils/logger'
 import { useStrainStore } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
+import { normalizeSampleType, pickDefaultLabelTemplateId } from '../../stores/strain/sampleTypeUtils'
 import type { SampleCategory, StrainRecord } from '../../stores/strain/types'
+import { strainRecordsToLabelRecords } from '../../views/Strain/modules/labelPrint/engine/recordMapper'
 import { AllocationCoordinator } from '../../modules/BioSpatial-Coordinator'
 import type { AllocationResult } from '../../modules/BioSpatial-Coordinator/strategies/SpeciesZoningStrategy'
 import { ImportTemplateManager } from '../../modules/BioSpatial-Coordinator/core/ImportTemplateManager'
@@ -82,6 +84,13 @@ const SPECIAL_METADATA_FIELDS: Record<string, string> = {
   burstsize: 'burstSize',
   hostrange: 'hostRange',
   containertype: 'containerType',
+  phageoriginalcode: 'phageOriginalCode',
+  initialhostcode: 'initialHostCode',
+  optimalhostcode: 'optimalHostCode',
+  maxtiter: 'maxTiter',
+  optimalmedium: 'optimalMedium',
+  hasdepolymerasehalo: 'hasDepolymeraseHalo',
+  isbaseformula: 'isBaseFormula',
 }
 
 const LEGACY_LIFESTYLE_MAP: Record<string, string> = {
@@ -116,7 +125,10 @@ export function detectSampleTypeFromHeaders(rawHeaders: string[]): string | null
     headers.has('hoststrain') ||
     headers.has('lifestyle') ||
     headers.has('burstsize') ||
-    headers.has('latentperiod')
+    headers.has('latentperiod') ||
+    headers.has('phageoriginalcode') ||
+    headers.has('optimalhostcode') ||
+    headers.has('maxtiter')
   ) {
     return 'Phage'
   }
@@ -154,7 +166,7 @@ export function normalizeImportRowToDraftFields(recordData: RawImportRow): {
   }
 
   const rawType = normalizedData.sampletype || 'Other'
-  const sampleType = rawType as SampleCategory
+  const sampleType = normalizeSampleType(rawType)
   const codePassage = Math.max(
     0,
     parseInt(normalizedData.codepassage || normalizedData.passagenumber || '0', 10) || 0
@@ -185,14 +197,15 @@ export function normalizeImportRowToDraftFields(recordData: RawImportRow): {
 
   let host = normalizedData.host || ''
   if (sampleType === 'Phage') {
-    const resolvedHost = (host || metadata.hostStrain || '').trim()
+    const resolvedHost = (metadata.optimalHostCode || metadata.hostStrain || host || metadata.initialHostCode || '').trim()
     host = resolvedHost
     if (resolvedHost) {
       metadata.hostStrain = resolvedHost
     }
-    if (!metadata.titer && metadata.potency) {
-      metadata.titer = metadata.potency
+    if (!metadata.titer && (metadata.maxTiter || metadata.potency)) {
+      metadata.titer = metadata.maxTiter || metadata.potency || ''
     }
+    metadata.titerUnit = metadata.titerUnit || 'PFU/mL'
   }
 
   const seqTypeRaw = normalizedData.sequencetype || normalizedData.seqtype || 'DNA'
@@ -305,7 +318,8 @@ export function useBatchImport(emit: {
 
   const openDropdown = ref<string | null>(null)
   const targetFreezerId = ref<string>('')
-  const importMode = ref<'auto' | 'manual'>('auto')
+  const importMode = ref<'auto' | 'manual' | 'logical'>(strain.freezers.length > 0 ? 'auto' : 'logical')
+  const printAfterImport = ref(false)
   const selectedFiles = ref<File[]>([])
   const parsedRecords = ref<RawImportRow[]>([])
   const importing = ref(false)
@@ -341,7 +355,9 @@ export function useBatchImport(emit: {
   })
 
   const canImport = computed(() => {
-    if (!targetFreezerId.value || parsedRecords.value.length === 0) return false
+    if (parsedRecords.value.length === 0) return false
+    if (importMode.value === 'logical') return true
+    if (!targetFreezerId.value) return false
     if (importMode.value === 'manual') {
       return Boolean(
         selectedShelfId.value &&
@@ -470,16 +486,16 @@ export function useBatchImport(emit: {
           accession,
           sampleCode,
           species,
-          strain: normalizedData.strain || '',
+          strain: normalizedData.strain || metadata.phageOriginalCode || '',
           sampleType,
           sequenceType,
           sequence: normalizedData.sequence || '',
           source: normalizedData.source || '',
           host,
           country: normalizedData.country || '',
-          collectionDate: normalizedData.collectiondate || '',
+          collectionDate: normalizedData.collectiondate || metadata.storageDate || '',
           metadata: { ...metadata },
-          freezerId: targetFreezerId.value,
+          freezerId: importMode.value === 'logical' ? '' : targetFreezerId.value,
           codeSource: sourceFlag,
           codeCategory,
           codeGenus,
@@ -499,6 +515,37 @@ export function useBatchImport(emit: {
 
     try {
       const processedBatch = buildProcessedBatch()
+
+      if (importMode.value === 'logical') {
+        const logicalRecords = processedBatch.map((recordData) => ({
+          ...recordData,
+          freezerId: '',
+          shelfId: '',
+          cabinetId: '',
+          drawerId: '',
+          boxId: '',
+          position: '',
+        }))
+        const savedOk = await strain.addLogicalRecords(logicalRecords)
+        if (savedOk) {
+          appStore.showNotification(`已逻辑入库 ${logicalRecords.length} 条样本`, 'success')
+          if (printAfterImport.value) {
+            const labelRecords = strainRecordsToLabelRecords(logicalRecords as StrainRecord[], true)
+            strain.openLabelPrintModal({
+              title: `批量导入 (${logicalRecords.length} 条)`,
+              rawStrainRecords: logicalRecords as StrainRecord[],
+              records: labelRecords,
+              suggestedTemplateId: pickDefaultLabelTemplateId(labelRecords),
+              expandTubes: true,
+            })
+          }
+          emit('imported', logicalRecords.length)
+          emit('close')
+        } else {
+          appStore.showNotification('逻辑入库保存失败，请检查后端连接', 'error')
+        }
+        return
+      }
 
       if (importMode.value === 'auto') {
         const currentFreezers = strain.freezers.filter((f) => f.id === targetFreezerId.value)
@@ -584,6 +631,16 @@ export function useBatchImport(emit: {
         strain.refreshFreezerOccupancy(true)
 
         appStore.showNotification(`已导入 ${records.length} 条样本并更新盒位`, 'success')
+        if (printAfterImport.value) {
+          const labelRecords = strainRecordsToLabelRecords(records as StrainRecord[], true)
+          strain.openLabelPrintModal({
+            title: `批量导入 (${records.length} 条)`,
+            rawStrainRecords: records as StrainRecord[],
+            records: labelRecords,
+            suggestedTemplateId: pickDefaultLabelTemplateId(labelRecords),
+            expandTubes: true,
+          })
+        }
         emit('imported', records.length)
         emit('close')
       } else {
@@ -615,6 +672,7 @@ export function useBatchImport(emit: {
     openDropdown,
     targetFreezerId,
     importMode,
+    printAfterImport,
     selectedFiles,
     parsedRecords,
     importing,

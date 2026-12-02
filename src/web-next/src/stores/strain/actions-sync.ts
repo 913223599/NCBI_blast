@@ -2,6 +2,7 @@ import type { Ref } from 'vue'
 import { getBridge, onEvent } from '../../bridge'
 import { createLogger } from '../../utils/logger'
 import { migrateLegacyFreezerNaming } from './freezerNaming'
+import { normalizeSampleType } from './sampleTypeUtils'
 import type { Freezer, StrainRecord } from './types'
 
 const _log = createLogger('StrainSync')
@@ -124,7 +125,7 @@ export function useSyncActions(
                   source: r.source || '',
                   host: r.host || '',
                   country: r.country || '',
-                  sampleType: r.sampleType || r.sample_type || 'Other',
+                  sampleType: normalizeSampleType(r.sampleType || r.sample_type || 'Other'),
                   sequenceType: r.sequenceType || r.sequence_type || 'DNA',
                   collectionDate: r.collectionDate || r.collection_date || '',
                   sampleCode: r.sampleCode || r.sample_code || '',

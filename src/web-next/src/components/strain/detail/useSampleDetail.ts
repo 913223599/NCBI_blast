@@ -1,6 +1,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from '../../../locales'
 import { useStrainStore } from '../../../stores/strain'
+import { isPhageType, normalizeSampleType } from '../../../stores/strain/sampleTypeUtils'
 import type {
   HostAssayRecord,
   SampleAnalysisLink,
@@ -230,11 +231,12 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
 
   const expectedMetadataKeys = computed(() => {
     const baseKeys = ['storageMedium', 'biosafetyLevel', 'passageNumber', 'containerType', 'description']
-    const specificKeys = TYPE_SPECIFIC_KEYS[props.record.sampleType] || []
+    const normalizedType = normalizeSampleType(props.record.sampleType)
+    const specificKeys = TYPE_SPECIFIC_KEYS[normalizedType] || []
     const actualKeys = props.record.metadata ? Object.keys(props.record.metadata) : []
     const merged = [...new Set([...baseKeys, ...specificKeys, ...actualKeys])]
     const hiddenKeys = new Set(['titerUnit', 'remoteSync', 'storageDate', 'originalCode'])
-    if (props.record.sampleType === 'Phage') {
+    if (isPhageType(normalizedType)) {
       return merged.filter(
         (k) =>
           !hiddenKeys.has(k) &&
@@ -276,7 +278,7 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     }
     const unitDef = METADATA_UNITS[key]
     if (!unitDef) return String(val)
-    const unit = typeof unitDef === 'string' ? unitDef : unitDef[props.record.sampleType] || ''
+    const unit = typeof unitDef === 'string' ? unitDef : unitDef[normalizeSampleType(props.record.sampleType)] || ''
     const strVal = String(val).trim()
     if (key === 'growthTemp' && /(?:℃|°\s*C)/i.test(strVal)) {
       return strVal
@@ -289,8 +291,9 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
 
   function toggleEditMode(): void {
     const nextMeta: Record<string, unknown> = { ...(props.record.metadata || {}) }
-    if (props.record.sampleType === 'Phage') {
-      const resolvedHost = String(nextMeta.hostStrain || props.record.host || '').trim()
+    const normalizedType = normalizeSampleType(props.record.sampleType)
+    if (normalizedType === 'Phage') {
+      const resolvedHost = String(nextMeta.hostStrain || nextMeta.optimalHostCode || props.record.host || '').trim()
       if (resolvedHost) nextMeta.hostStrain = resolvedHost
       if (!nextMeta.titer && nextMeta.potency) {
         nextMeta.titer = nextMeta.potency
@@ -303,7 +306,7 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
         if (mappedMorph) nextMeta.morphology = mappedMorph
       }
       nextMeta.titerUnit = 'PFU/mL'
-    } else if (props.record.sampleType === 'Virus') {
+    } else if (normalizedType === 'Virus') {
       nextMeta.titerUnit = nextMeta.titerUnit || 'TCID50/mL'
     }
 
@@ -317,12 +320,12 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
       accession: props.record.accession || '',
       species: props.record.species || '',
       strain: props.record.strain || String(nextMeta.originalCode || ''),
-      sampleType: props.record.sampleType,
+      sampleType: normalizedType,
       sequenceType: props.record.sequenceType,
       sequence: detailRecord.value?.sequence || props.record.sequence || '',
       source: props.record.source || '',
-      host: props.record.sampleType === 'Phage'
-        ? String(nextMeta.hostStrain || props.record.host || '')
+      host: normalizedType === 'Phage'
+        ? String(nextMeta.hostStrain || nextMeta.optimalHostCode || props.record.host || '')
         : (props.record.host || ''),
       country: props.record.country || '',
       collectionDate: resolvedCollectionDate,
@@ -355,7 +358,9 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     }
 
     let nextHost = editForm.host
-    if (editForm.sampleType === 'Phage') {
+    const saveType = normalizeSampleType(editForm.sampleType)
+    editForm.sampleType = saveType
+    if (saveType === 'Phage') {
       const resolvedHost = String(nextMetadata.hostStrain || editForm.host || '').trim()
       nextHost = resolvedHost
       nextMetadata.hostStrain = resolvedHost
@@ -363,7 +368,7 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
       if (nextMetadata.lifestyle === 'Virulent') {
         nextMetadata.lifestyle = 'Lytic'
       }
-    } else if (editForm.sampleType === 'Virus') {
+    } else if (saveType === 'Virus') {
       nextMetadata.titerUnit = nextMetadata.titerUnit || 'TCID50/mL'
     }
 

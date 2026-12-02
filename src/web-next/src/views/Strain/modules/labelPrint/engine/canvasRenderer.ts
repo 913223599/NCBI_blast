@@ -32,6 +32,32 @@ export interface LabelRenderOptions {
   spec?: Partial<ComputedMediaSpec>
 }
 
+const KNOWN_OPTIONAL_PLACEHOLDERS = [
+  'name',
+  'latin_name',
+  'subtitle',
+  'vial_id',
+  'code',
+  'sn',
+  'location',
+  'passage',
+  'original_code',
+  'phage_original_code',
+  'host',
+  'initial_host',
+  'optimal_host',
+  'titer',
+  'storage_medium',
+  'lifestyle',
+  'sample_type',
+  'title',
+  'user',
+  'model',
+  'sample_code',
+  'box_code',
+  'source_flag',
+] as const
+
 export function interpolateLabelText(
   rawText: string | undefined,
   data?: Partial<LabelPrintRecord> | null
@@ -41,7 +67,7 @@ export function interpolateLabelText(
   const itemData: Record<string, string | number | undefined> = data ? { ...data } : {}
 
   for (const [k, rawVal] of Object.entries(itemData)) {
-    const val = rawVal !== undefined ? String(rawVal) : ''
+    const val = rawVal !== undefined && rawVal !== null ? String(rawVal) : ''
     str = str.replace(new RegExp(`\\{${k}\\}`, 'g'), val)
   }
 
@@ -77,6 +103,12 @@ export function interpolateLabelText(
     if (format === 'YYYY-MM-DD HH:mm') return `${yyyy}-${mm}-${dd} ${hh}:${ii}`
     return `${yyyy}-${mm}-${dd}`
   })
+
+  for (const optKey of KNOWN_OPTIONAL_PLACEHOLDERS) {
+    if (str.includes(`{${optKey}}`)) {
+      str = str.replace(new RegExp(`\\{${optKey}\\}`, 'g'), '')
+    }
+  }
 
   return str
 }

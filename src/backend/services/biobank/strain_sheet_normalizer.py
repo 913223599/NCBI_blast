@@ -73,6 +73,12 @@ BUILTIN_PHAGE_GENUS_RULES: Tuple[Tuple[str, str, str, str], ...] = (
     ("SSPH", "嗜血杆菌属", "Haemophilus", "SSPH"),
     ("YBPB", "芽孢杆菌属", "Bacillus", "YBPB"),
     ("ZHPS", "志贺氏菌属", "Shigella", "ZHPS"),
+    ("LDPP", "邻单胞菌属", "Plesiomonas", "LDPP"),
+    ("YLPE", "伊丽莎白菌属", "Elizabethkingia", "YLPE"),
+    ("RQPL", "乳球菌属", "Lactococcus", "RQPL"),
+    ("XWPS", "希瓦氏菌属", "Shewanella", "XWPS"),
+    ("CQPE", "肠球菌属", "Enterococcus", "CQPE"),
+    ("ADPE", "爱德华氏菌", "Edwardsiella", "ADPE"),
 )
 
 KNOWN_GENUS_NAMES: Dict[str, str] = {
@@ -432,6 +438,69 @@ def _resolve_col_indices(
     return resolved
 
 
+def _resolve_col_indices_multi(
+    headers: List[str],
+    mapping: Optional[Dict[str, Any]],
+    aliases: Dict[str, Tuple[str, ...]],
+) -> Dict[str, List[int]]:
+    """支持合并工作簿同名语义多列（如菌株来源 + 毒株来源）保留全部列下标，逐行取首个非空值。"""
+    header_lower_lists: Dict[str, List[int]] = {}
+    for idx, h in enumerate(headers):
+        key = h.strip().lower()
+        if key:
+            header_lower_lists.setdefault(key, []).append(idx)
+
+    resolved: Dict[str, List[int]] = {}
+    user_map = mapping or {}
+
+    for target_key, alias_list in aliases.items():
+        idxs: List[int] = []
+        if target_key in user_map and user_map[target_key] not in (None, ""):
+            mapped = user_map[target_key]
+            if isinstance(mapped, int) and 0 <= mapped < len(headers):
+                resolved[target_key] = [mapped]
+                continue
+            mapped_str = str(mapped).strip().lower()
+            if mapped_str in header_lower_lists:
+                resolved[target_key] = list(header_lower_lists[mapped_str])
+                continue
+        for alias in alias_list:
+            alias_low = alias.lower()
+            for col_i in header_lower_lists.get(alias_low, []):
+                if col_i not in idxs:
+                    idxs.append(col_i)
+        if target_key == "commercialProductLysisTest" and not idxs:
+            for idx, h in enumerate(headers):
+                h_norm = h.strip().lower()
+                if h_norm.startswith("市面产品裂解测试") or "产品裂解测试" in h_norm:
+                    idxs.append(idx)
+        if idxs:
+            resolved[target_key] = idxs
+    return resolved
+
+
+def _first_nonempty_cell(row: List[Any], indices: Optional[List[int]]) -> str:
+    if not indices:
+        return ""
+    for idx in indices:
+        val = _cell(row, idx)
+        if val:
+            return val
+    return ""
+
+
+def _first_nonempty_raw(row: List[Any], indices: Optional[List[int]]) -> Any:
+    if not indices:
+        return None
+    for idx in indices:
+        raw_val = _cell_raw(row, idx)
+        if raw_val not in (None, ""):
+            if isinstance(raw_val, str) and not raw_val.strip():
+                continue
+            return raw_val
+    return None
+
+
 def _is_example_row(sample_code: str, name: str, species: str) -> bool:
     for val in (sample_code, name, species):
         low = val.strip().lower()
@@ -488,6 +557,9 @@ def _has_nonempty_autofill_col(ds: TabularDataset, col_idx: int) -> bool:
     return False
 
 
+_BACTERIA_GENUS_CODE_PREFIX_RE = re.compile(r"^[A-Z]{2}B[A-Z]")
+
+
 def _infer_row_sample_type(
     raw_explicit_type: str,
     *,
@@ -495,6 +567,8 @@ def _infer_row_sample_type(
     sample_code: str,
     source_sheet: str,
     species: str,
+    row_has_phage_ext: bool = False,
+    is_merged_multi_sheet: bool = False,
 ) -> str:
     if raw_explicit_type:
         return normalize_sample_type(raw_explicit_type, default="Bacteria")
@@ -502,12 +576,21 @@ def _infer_row_sample_type(
     sheet_upper = source_sheet.strip().upper()
     sp_lower = species.lower()
     if (
-        headers_are_phage
-        or (len(code_upper) >= 4 and bool(_PHAGE_GENUS_CODE_PREFIX_RE.match(code_upper)))
+        (len(code_upper) >= 4 and bool(_PHAGE_GENUS_CODE_PREFIX_RE.match(code_upper)))
         or (len(sheet_upper) == 4 and bool(_PHAGE_GENUS_CODE_PREFIX_RE.match(sheet_upper)))
         or "噬菌体" in species
         or "phage" in sp_lower
+        or row_has_phage_ext
     ):
+        return "Phage"
+    if (
+        (len(code_upper) >= 4 and bool(_BACTERIA_GENUS_CODE_PREFIX_RE.match(code_upper)))
+        or code_upper.startswith("ZJ")
+        or (len(sheet_upper) == 4 and bool(_BACTERIA_GENUS_CODE_PREFIX_RE.match(sheet_upper)))
+        or source_sheet.strip() == "杂菌"
+    ):
+        return "Bacteria"
+    if not is_merged_multi_sheet and headers_are_phage:
         return "Phage"
     return "Bacteria"
 
@@ -615,10 +698,16 @@ def normalize_strain_rows_detailed(
     genus_name_map: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """按实验室菌株与噬菌体入库表规范归一化多列字段并输出清洗与校验摘要。"""
-    core_idx = _resolve_col_indices(dataset.headers, mapping, _STRAIN_CORE_ALIASES)
-    ext_idx = _resolve_col_indices(dataset.headers, mapping, _EXTENDED_META_ALIASES)
+    core_idx_multi = _resolve_col_indices_multi(dataset.headers, mapping, _STRAIN_CORE_ALIASES)
+    ext_idx_multi = _resolve_col_indices_multi(dataset.headers, mapping, _EXTENDED_META_ALIASES)
     headers_set = {str(h).strip() for h in dataset.headers if str(h).strip()}
     headers_are_phage = bool(headers_set & _PHAGE_SIGNATURE_HEADERS)
+    is_merged_multi_sheet = bool(core_idx_multi.get("source_sheet"))
+    phage_only_cols = [
+        idx
+        for idx, h in enumerate(dataset.headers)
+        if str(h).strip() in _PHAGE_SIGNATURE_HEADERS
+    ]
 
     merged_genus_names: Dict[str, str] = dict(KNOWN_GENUS_NAMES)
     if genus_name_map:
@@ -636,11 +725,11 @@ def normalize_strain_rows_detailed(
     sheet_counts: Dict[str, int] = {}
 
     for raw_row in dataset.rows:
-        sample_code = _cell(raw_row, core_idx.get("sample_code"))
-        name_raw = _clean_meaningful_text(_cell(raw_row, core_idx.get("name")))
+        sample_code = _first_nonempty_cell(raw_row, core_idx_multi.get("sample_code"))
+        name_raw = _clean_meaningful_text(_first_nonempty_cell(raw_row, core_idx_multi.get("name")))
         if sample_code and name_raw == sample_code:
             name_raw = ""
-        species = _clean_meaningful_text(_cell(raw_row, core_idx.get("species")))
+        species = _clean_meaningful_text(_first_nonempty_cell(raw_row, core_idx_multi.get("species")))
 
         if _is_example_row(sample_code, name_raw, species):
             skipped_example_rows += 1
@@ -650,19 +739,19 @@ def normalize_strain_rows_detailed(
             skipped_placeholder_rows += 1
             continue
 
-        source_flag = _cell(raw_row, core_idx.get("source_flag"))
-        original_code = _clean_meaningful_text(_cell(raw_row, core_idx.get("original_code")))
-        explicit_strain = _clean_meaningful_text(_cell(raw_row, core_idx.get("strain")))
-        raw_origin = _clean_meaningful_text(_cell(raw_row, core_idx.get("source")))
-        raw_country_col = _clean_meaningful_text(_cell(raw_row, core_idx.get("country")))
-        accession_val = _clean_meaningful_text(_cell(raw_row, core_idx.get("accession")))
-        seq_val = _clean_meaningful_text(_cell(raw_row, core_idx.get("sequence")))
-        collection_date = normalize_excel_date(_cell_raw(raw_row, core_idx.get("collection_date")))
+        source_flag = _first_nonempty_cell(raw_row, core_idx_multi.get("source_flag"))
+        original_code = _clean_meaningful_text(_first_nonempty_cell(raw_row, core_idx_multi.get("original_code")))
+        explicit_strain = _clean_meaningful_text(_first_nonempty_cell(raw_row, core_idx_multi.get("strain")))
+        raw_origin = _clean_meaningful_text(_first_nonempty_cell(raw_row, core_idx_multi.get("source")))
+        raw_country_col = _clean_meaningful_text(_first_nonempty_cell(raw_row, core_idx_multi.get("country")))
+        accession_val = _clean_meaningful_text(_first_nonempty_cell(raw_row, core_idx_multi.get("accession")))
+        seq_val = _clean_meaningful_text(_first_nonempty_cell(raw_row, core_idx_multi.get("sequence")))
+        collection_date = normalize_excel_date(_first_nonempty_raw(raw_row, core_idx_multi.get("collection_date")))
 
         ext_values: Dict[str, str] = {}
         has_meaningful_ext = False
-        for meta_key, idx in ext_idx.items():
-            val = _cell(raw_row, idx)
+        for meta_key, idx_list in ext_idx_multi.items():
+            val = _first_nonempty_cell(raw_row, idx_list)
             if val:
                 ext_values[meta_key] = val
                 if val.lower() not in _PLACEHOLDER_MEANINGLESS:
@@ -674,8 +763,9 @@ def normalize_strain_rows_detailed(
         raw_host_sample = (
             optimal_host_code
             or initial_host_code
-            or _clean_meaningful_text(_cell(raw_row, core_idx.get("host")))
+            or _clean_meaningful_text(_first_nonempty_cell(raw_row, core_idx_multi.get("host")))
         )
+        row_has_phage_ext = any(bool(_cell(raw_row, c_idx)) for c_idx in phage_only_cols)
 
         # 过滤仅有编号 + 保存位置而核心业务字段全空的预留编号空行
         if not name_raw and not species:
@@ -703,16 +793,18 @@ def normalize_strain_rows_detailed(
             skipped_placeholder_rows += 1
             continue
 
-        source_sheet = _cell(raw_row, core_idx.get("source_sheet"))
+        source_sheet = _first_nonempty_cell(raw_row, core_idx_multi.get("source_sheet"))
         strain_val = explicit_strain or phage_original_code or original_code
         sample_type = _infer_row_sample_type(
-            _cell(raw_row, core_idx.get("sample_type")),
+            _first_nonempty_cell(raw_row, core_idx_multi.get("sample_type")),
             headers_are_phage=headers_are_phage,
             sample_code=sample_code,
             source_sheet=source_sheet,
             species=species,
+            row_has_phage_ext=row_has_phage_ext,
+            is_merged_multi_sheet=is_merged_multi_sheet,
         )
-        storage_location = _cell(raw_row, core_idx.get("storage_location"))
+        storage_location = _first_nonempty_cell(raw_row, core_idx_multi.get("storage_location"))
         box_id, position, loc_meta = _parse_location_fields(storage_location)
         loc_prefix = str(loc_meta.pop("_locationPrefix", "") or "")
 

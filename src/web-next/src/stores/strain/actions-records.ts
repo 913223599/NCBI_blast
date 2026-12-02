@@ -18,6 +18,7 @@ import type {
 } from './types'
 import type { StrainState } from './state'
 import { extractLogicalBoxName } from './freezerNaming'
+import { normalizeSampleType } from './sampleTypeUtils'
 import { markRaw } from 'vue'
 import { createLogger } from '../../utils/logger'
 
@@ -171,6 +172,7 @@ export function useRecordsActions(state: StrainState) {
 
       if (keyword) {
         const kw = keyword.toLowerCase()
+        const meta = (record.metadata || {}) as Record<string, unknown>
         const matchKeyword =
           (record.sampleCode || '').toLowerCase().includes(kw) ||
           (record.name || '').toLowerCase().includes(kw) ||
@@ -180,7 +182,13 @@ export function useRecordsActions(state: StrainState) {
           (record.source || '').toLowerCase().includes(kw) ||
           (record.country || '').toLowerCase().includes(kw) ||
           (record.host || '').toLowerCase().includes(kw) ||
-          (record.position || '').toLowerCase().includes(kw)
+          (record.position || '').toLowerCase().includes(kw) ||
+          String(meta.phageOriginalCode || '').toLowerCase().includes(kw) ||
+          String(meta.initialHostCode || '').toLowerCase().includes(kw) ||
+          String(meta.optimalHostCode || '').toLowerCase().includes(kw) ||
+          String(meta.optimalMedium || '').toLowerCase().includes(kw) ||
+          String(meta.lifestyle || '').toLowerCase().includes(kw) ||
+          String(meta.maxTiter || '').toLowerCase().includes(kw)
         if (!matchKeyword) return false
       }
       if (species) {
@@ -191,7 +199,12 @@ export function useRecordsActions(state: StrainState) {
           (record.codeGenus || '').toLowerCase().includes(sp)
         if (!matches) return false
       }
-      if (searchFilters.value.sampleType && record.sampleType !== searchFilters.value.sampleType) return false
+      if (
+        searchFilters.value.sampleType &&
+        normalizeSampleType(record.sampleType) !== normalizeSampleType(searchFilters.value.sampleType)
+      ) {
+        return false
+      }
       if (sequenceType && record.sequenceType !== sequenceType) return false
       if (country && record.country !== country) return false
       if (dateFrom && (record.collectionDate || '') < dateFrom) return false

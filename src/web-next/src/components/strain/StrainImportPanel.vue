@@ -126,18 +126,41 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
-import { useStrainStore } from '../../stores/strain'
+import { ref, computed, watch } from 'vue'
+import { useStrainStore, type SampleCategory } from '../../stores/strain'
+import { normalizeSampleType } from '../../stores/strain/sampleTypeUtils'
 import { useAppStore } from '../../stores/app'
 import { getBridge } from '../../bridge'
 import { createLogger } from '../../utils/logger'
 import UniversalUpload from '../common/UniversalUpload.vue'
 
+const props = defineProps<{
+  defaultSampleType?: SampleCategory
+}>()
+
 const logger = createLogger('StrainImportPanel')
 const strain = useStrainStore()
 const appStore = useAppStore()
 
-const defaultSampleType = ref<'Phage' | 'Bacteria' | 'Virus' | 'Plasmid' | 'Other'>('Phage')
+type ImportableSampleType = 'Phage' | 'Bacteria' | 'Virus' | 'Plasmid' | 'Other'
+function toImportableSampleType(raw?: SampleCategory): ImportableSampleType {
+  const norm = normalizeSampleType(raw)
+  if (norm === 'Bacteria' || norm === 'Phage' || norm === 'Virus' || norm === 'Plasmid') {
+    return norm
+  }
+  return 'Phage'
+}
+
+const defaultSampleType = ref<ImportableSampleType>(toImportableSampleType(props.defaultSampleType))
+
+watch(
+  () => props.defaultSampleType,
+  (nextType) => {
+    if (nextType) {
+      defaultSampleType.value = toImportableSampleType(nextType)
+    }
+  },
+)
 const defaultSeqType = ref<'DNA' | 'RNA' | 'Protein'>('DNA')
 const ncbiDb = ref<'nuccore' | 'protein'>('nuccore')
 const ncbiAccession = ref('')
@@ -164,7 +187,7 @@ async function onFilesUploaded(filePaths: string[]) {
   try {
     const bridge = getBridge()
     if (typeof bridge.import_sequences_to_strains === 'function') {
-      const res = await bridge.import_sequences_to_strains(filePaths)
+      const res = await bridge.import_sequences_to_strains(filePaths, defaultSampleType.value)
       if (res && res.success) {
         appStore.showNotification(`导入成功: 新增 ${res.count} 条记录`, 'success')
         await strain.initFromDatabase(true)

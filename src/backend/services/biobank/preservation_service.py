@@ -164,6 +164,22 @@ def _extract_delete_remote_meta(
     return connector_id, sheet_name, remote_row_index
 
 
+def _infer_items_dominant_sample_type(items: Sequence[Dict[str, Any]]) -> Optional[str]:
+    for item in items:
+        raw_type = str(item.get("sample_type") or "").strip().lower()
+        genus_code = str(item.get("genus_code") or "").strip().upper()
+        if raw_type in {"phage", "bacteriophage", "噬菌体"} or is_phage_genus_code(genus_code):
+            return "Phage"
+        if raw_type in {"bacteria", "bacteri", "细菌"} or (genus_code and not is_phage_genus_code(genus_code)):
+            return "Bacteria"
+    return None
+
+
+def _connector_looks_like_phage(connector: Dict[str, Any]) -> bool:
+    name = str(connector.get("name") or "").lower()
+    return ("噬菌体" in name) or ("phage" in name)
+
+
 def _normalize_row_metadata_for_db(item: Dict[str, Any]) -> Dict[str, Any]:
     raw_extra = item.get("metadata")
     meta: Dict[str, Any] = dict(raw_extra) if isinstance(raw_extra, dict) else {}
@@ -334,10 +350,12 @@ class PreservationService:
         *,
         species_cn: str = "",
         species_latin: str = "",
+        category: str = "B",
     ) -> Dict[str, Any]:
-        """结合本地生物医学词典与 pypinyin 推导 4 位细菌属码建议。"""
+        """结合本地生物医学词典与 pypinyin 推导 4 位细菌或噬菌体属码建议。"""
         rules = self.list_genus_rules_with_stats()
         existing = {str(r["genus_code"]).upper() for r in rules}
+        clean_cat = "P" if str(category or "").strip().upper() == "P" else "B"
         return suggest_genus_code(
             genus_cn,
             genus_latin,
@@ -345,6 +363,7 @@ class PreservationService:
             genus_resolver=self._get_genus_resolver(),
             species_cn=species_cn,
             species_latin=species_latin,
+            category=clean_cat,
         )
 
     def _connect(self) -> sqlite3.Connection:
@@ -357,16 +376,34 @@ class PreservationService:
         conn.commit()
         return conn
 
-    def _resolve_strain_connector(self, connector_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    def _resolve_strain_connector(
+        self,
+        connector_id: Optional[str],
+        *,
+        sample_type: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         if connector_id:
             try:
                 return self.pipeline.get_connector(connector_id)
             except KeyError:
                 return None
-        for item in self.pipeline.list_connectors():
-            if item.get("enabled") and item.get("target_type") == "strain_records":
-                return item
-        return None
+        enabled_strain_conns = [
+            item
+            for item in self.pipeline.list_connectors()
+            if item.get("enabled") and item.get("target_type") == "strain_records"
+        ]
+        if not enabled_strain_conns:
+            return None
+        clean_type = str(sample_type or "").strip().lower()
+        if clean_type in {"phage", "bacteriophage", "噬菌体"}:
+            phage_conn = next((c for c in enabled_strain_conns if _connector_looks_like_phage(c)), None)
+            if phage_conn is not None:
+                return phage_conn
+        elif clean_type in {"bacteria", "bacterium", "细菌"}:
+            bac_conn = next((c for c in enabled_strain_conns if not _connector_looks_like_phage(c)), None)
+            if bac_conn is not None:
+                return bac_conn
+        return enabled_strain_conns[0]
 
     def _existing_serials_by_genus(self, conn: sqlite3.Connection) -> Dict[str, set[int]]:
         used: Dict[str, set[int]] = {}
@@ -414,6 +451,7 @@ class PreservationService:
             gaps = [num for num in range(1, max_serial + 1) if num not in serials]
             next_serial = gaps[0] if gaps else (max_serial + 1)
             next_slot = serial_to_box_location(code, next_serial)
+            is_phage_rule = is_phage_genus_code(code)
             results.append(
                 {
                     "genus_code": code,
@@ -421,6 +459,8 @@ class PreservationService:
                     "genus_latin": row["genus_latin"] or "",
                     "sheet_name": row["sheet_name"],
                     "is_builtin": bool(row["is_builtin"]),
+                    "category": "P" if is_phage_rule else "B",
+                    "is_phage": is_phage_rule,
                     "notes": row["notes"] or "",
                     "in_stock_count": len(serials),
                     "box_count": len(box_sets.get(code, set())),
@@ -705,7 +745,8 @@ class PreservationService:
         physical_bindings: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """预检算号：可选先拉取最新远端表，再按空缺优先+顺延计算编号与冻存盒位置，并匹配物理冰箱。"""
-        connector = self._resolve_strain_connector(connector_id)
+        dominant_type = _infer_items_dominant_sample_type(items)
+        connector = self._resolve_strain_connector(connector_id, sample_type=dominant_type)
         remote_refreshed = False
         remote_warning: Optional[str] = None
         if connector is not None and refresh_remote:
@@ -892,10 +933,25 @@ class PreservationService:
             position = str(item["position"])
             storage_date = str(item.get("storage_date") or datetime.now().strftime("%Y-%m-%d"))
             original_code = str(item.get("original_code") or "").strip()
-            strain_val = original_code or str(item.get("strain") or "").strip()
+            phage_original_code = str(
+                item.get("phage_original_code")
+                or (item.get("metadata") or {}).get("phageOriginalCode")
+                or ""
+            ).strip()
+            strain_val = original_code or phage_original_code or str(item.get("strain") or "").strip()
             country_val = str(item.get("country") or "").strip()
             source_val = str(item.get("source") or "").strip()
-            host_val = str(item.get("host") or "").strip()
+            optimal_host_code = str(
+                item.get("optimal_host_code")
+                or (item.get("metadata") or {}).get("optimalHostCode")
+                or ""
+            ).strip()
+            initial_host_code = str(
+                item.get("initial_host_code")
+                or (item.get("metadata") or {}).get("initialHostCode")
+                or ""
+            ).strip()
+            host_val = str(item.get("host") or optimal_host_code or initial_host_code or "").strip()
             sequence_text, has_seq_binding = _extract_sequence_from_item(item)
             explicit_seq_type = str(item.get("sequence_type") or "").strip()
             record_seq_type = explicit_seq_type or ("DNA" if has_seq_binding else None)
@@ -1007,7 +1063,8 @@ class PreservationService:
                 "target_excel_row": int(resolved_excel_row) if resolved_excel_row else None,
                 "is_gap_fill": bool(item.get("is_gap_fill")),
                 "storage_date": storage_date,
-                "original_code": original_code,
+                "sample_type": record_sample_type,
+                "original_code": original_code or phage_original_code,
                 "country": country_val,
                 "source": source_val,
                 "host": host_val,
@@ -1153,13 +1210,19 @@ class PreservationService:
             if not seq_txt:
                 continue
             sample_code = str(entry.get("sample_code") or "").strip()
+            entry_type = str(entry.get("sample_type") or "").strip().lower()
+            genus_code = str(entry.get("genus_code") or "").strip().upper()
+            is_phage = entry_type in {"phage", "bacteriophage", "噬菌体"} or is_phage_genus_code(genus_code)
+            seq_type_val = "WGS" if is_phage else str(entry.get("sequence_type") or "16S").strip() or "16S"
+            if seq_type_val.upper() == "DNA" and not is_phage:
+                seq_type_val = "16S"
             try:
                 self.sequence_db.save_sequence(
                     {
                         "sample_id": entry["record_id"],
                         "sample_code": sample_code,
-                        "seq_type": "16S",
-                        "title": f"{sample_code} ({entry.get('species_cn') or entry.get('species_latin') or '16S'})",
+                        "seq_type": seq_type_val,
+                        "title": f"{sample_code} ({entry.get('species_cn') or entry.get('species_latin') or seq_type_val})",
                         "sequence": seq_txt,
                         "metadata": {
                             "source_module": source_module,
@@ -1168,8 +1231,8 @@ class PreservationService:
                     }
                 )
             except Exception as exc:
-                logger.warning("关联 16S 序列失败 (%s): %s", sample_code, exc)
-                warnings.append(f"{sample_code}: 16S 序列关联保存失败 ({exc})")
+                logger.warning("关联 %s 序列失败 (%s): %s", seq_type_val, sample_code, exc)
+                warnings.append(f"{sample_code}: {seq_type_val} 序列关联保存失败 ({exc})")
         return warnings
 
     def _refresh_connector_fingerprint_after_write(
@@ -1311,7 +1374,8 @@ class PreservationService:
             raise ValueError("待保藏菌株列表不能为空")
 
         connector_id = payload.get("connector_id")
-        connector = self._resolve_strain_connector(connector_id)
+        dominant_type = _infer_items_dominant_sample_type(raw_items)
+        connector = self._resolve_strain_connector(connector_id, sample_type=dominant_type)
         source_module = str(payload.get("source_module") or "manual").strip()
         sync_to_remote = bool(payload.get("sync_to_remote", True))
         raw_mode = str(payload.get("write_mode") or self.default_write_mode).strip()
@@ -1603,12 +1667,15 @@ class PreservationService:
                 meta_obj = json.loads(it["metadata_json"] or "{}")
                 slot_info = serial_to_box_location(str(it["genus_code"]), int(it["serial_number"]))
                 it_keys = set(it.keys())
+                item_genus = str(it["genus_code"] or "").strip().upper()
+                item_sample_type = "Phage" if is_phage_genus_code(item_genus) else "Bacteria"
                 items_list.append(
                     {
                         "id": it["id"],
                         "batch_id": it["batch_id"],
                         "record_id": it["record_id"],
                         "sample_code": it["sample_code"],
+                        "sample_type": item_sample_type,
                         "source_flag": it["source_flag"],
                         "genus_code": it["genus_code"],
                         "sheet_name": it["sheet_name"],
@@ -1816,6 +1883,7 @@ class PreservationService:
         header_to_meta = {
             "毒力基因": "virulenceGenes",
             "最适培养温度": "growthTemp",
+            "最适扩增温度": "growthTemp",
             "选择性平板1菌落特征": "selectivePlate1",
             "选择性平板2菌落特征": "selectivePlate2",
             "氧化酶实验": "oxidaseTest",
@@ -1827,6 +1895,14 @@ class PreservationService:
             "能否被裂解": "canBeLysed",
             "裂解phage编号": "lyticPhageIds",
             "市面产品裂解测试（XXX产品+可裂解/不裂解）": "commercialProductLysisTest",
+            "噬菌体原始编号": "phageOriginalCode",
+            "初始宿主菌编号": "initialHostCode",
+            "最适宿主菌编号": "optimalHostCode",
+            "最高扩增效价": "maxTiter",
+            "最适培养基条件": "optimalMedium",
+            "生活习性": "lifestyle",
+            "是否有解聚环": "hasDepolymeraseHalo",
+            "是否为基础方": "isBaseFormula",
             "标识": "sourceFlag",
             "入库时间": "storageDate",
         }
@@ -1849,15 +1925,19 @@ class PreservationService:
                     meta[meta_key] = val
                 if hdr == "种名":
                     col_updates["species"] = val
-                elif hdr == "菌株来源":
+                elif hdr in {"菌株来源", "毒株来源"}:
                     col_updates["source"] = val
-                elif hdr == "宿主样本":
+                    if hdr == "毒株来源":
+                        meta["rawOrigin"] = val
+                elif hdr in {"宿主样本", "最适宿主菌编号"} or (
+                    hdr == "初始宿主菌编号" and not col_updates.get("host")
+                ):
                     col_updates["host"] = val
                 elif hdr == "入库时间":
                     col_updates["collection_date"] = val
                 elif hdr == "保存位置":
                     col_updates["position"] = val
-                elif hdr == "原编号（其他来源需填）":
+                elif hdr in {"原编号（其他来源需填）", "噬菌体原始编号"}:
                     col_updates["strain"] = val
             conn.execute(
                 """
@@ -1938,16 +2018,16 @@ class PreservationService:
 
         connectors = self.pipeline.list_connectors()
         connectors_by_id = {str(c["id"]): c for c in connectors}
-        default_td_connector = next(
-            (
-                c
-                for c in connectors
-                if c.get("enabled")
-                and c.get("target_type") == "strain_records"
-                and c.get("plugin_id") == "tencent_docs_browser"
-            ),
-            None,
-        )
+        td_connectors = [
+            c
+            for c in connectors
+            if c.get("enabled")
+            and c.get("target_type") == "strain_records"
+            and c.get("plugin_id") == "tencent_docs_browser"
+        ]
+        default_bac_connector = next((c for c in td_connectors if not _connector_looks_like_phage(c)), None)
+        default_phage_connector = next((c for c in td_connectors if _connector_looks_like_phage(c)), None)
+        fallback_td_connector = td_connectors[0] if td_connectors else None
 
         pure_local_ids: List[str] = []
         remote_groups: Dict[str, Tuple[Dict[str, Any], List[Dict[str, Any]]]] = {}
@@ -1969,8 +2049,12 @@ class PreservationService:
                 cand = connectors_by_id[connector_id]
                 if cand.get("plugin_id") == "tencent_docs_browser" and cand.get("enabled"):
                     target_connector = cand
-            elif default_td_connector is not None and sheet_name:
-                target_connector = default_td_connector
+            elif sheet_name:
+                is_phage_rec = is_phage_genus_code(rec["code_genus"]) or is_phage_genus_code(sample_code[:4])
+                if is_phage_rec:
+                    target_connector = default_phage_connector or fallback_td_connector
+                else:
+                    target_connector = default_bac_connector or fallback_td_connector
 
             if target_connector is None:
                 pure_local_ids.append(rec["id"])

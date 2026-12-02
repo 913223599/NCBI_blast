@@ -1132,3 +1132,123 @@ def test_phage_workbook_merge_and_normalize_18_cols() -> None:
     assert q1["metadata"]["genusName"] == "气单胞菌属"
     assert is_empty_shell_strain_record(q1) is False
 
+
+def test_merge_mixed_bacteria_and_phage_sheets_preserves_sample_types_and_columns() -> None:
+    """混合工作簿同时含细菌表与噬菌体表时，细菌不得被误判为 Phage 且毒株来源/最适扩增温度不得丢失。"""
+    from src.backend.services.biobank.connectors.base import SheetMeta, TabularDataset
+    from src.backend.services.biobank.strain_sheet_normalizer import (
+        merge_strain_workbook_sheets,
+        normalize_strain_rows_detailed,
+    )
+
+    bac_headers = [
+        "编号",
+        "标识",
+        "种名",
+        "保存位置",
+        "入库时间",
+        "菌株来源",
+        "宿主样本",
+        "最适培养温度",
+        "原编号（其他来源需填）",
+    ]
+    phage_headers = [
+        "编号",
+        "标识",
+        "保存位置",
+        "入库时间",
+        "种名",
+        "毒株来源",
+        "噬菌体原始编号",
+        "初始宿主菌编号",
+        "最适宿主菌编号",
+        "最适扩增温度",
+        "最高扩增效价",
+        "是否有解聚环",
+    ]
+    sheets = [
+        (
+            SheetMeta(sheet_id="HJBV", title="HJBV", row_count=1, col_count=len(bac_headers)),
+            TabularDataset(
+                headers=bac_headers,
+                rows=[
+                    [
+                        "HJBV0001",
+                        "-",
+                        "溶藻弧菌 Vibrio alginolyticus",
+                        "HJBV-AA-01~03",
+                        "2026-09-04",
+                        "福建省漳州市",
+                        "对虾",
+                        "28",
+                        "VB-01",
+                    ]
+                ],
+                source_label="HJBV",
+            ),
+        ),
+        (
+            SheetMeta(sheet_id="HJPV", title="HJPV", row_count=2, col_count=len(phage_headers)),
+            TabularDataset(
+                headers=phage_headers,
+                rows=[
+                    [
+                        "HJPV0001",
+                        "-",
+                        "HJPV-AA-01~03",
+                        "2026-10-23",
+                        "副溶血弧菌噬菌体",
+                        "近海养殖排污口水样",
+                        "HP001",
+                        "HJBV0001",
+                        "HJBV0005",
+                        "37",
+                        "2e10",
+                        "是",
+                    ],
+                    [
+                        "HJPV0002",
+                        "-",
+                        "HJPV-AA-04~06",
+                        "2026-10-24",
+                        "副溶血弧菌噬菌体",
+                        "广东省湛江市养殖水",
+                        "HP002",
+                        "HJBV0001",
+                        "HJBV0006",
+                        "30",
+                        "1e10",
+                        "否",
+                    ],
+                ],
+                source_label="HJPV",
+            ),
+        ),
+    ]
+
+    merged = merge_strain_workbook_sheets(sheets)
+    normalized, _ = normalize_strain_rows_detailed(merged)
+    assert len(normalized) == 3
+
+    by_code = {row["sample_code"]: row for row in normalized}
+    b1 = by_code["HJBV0001"]
+    assert b1["sample_type"] == "Bacteria"
+    assert b1["code_category"] == "B"
+    assert b1["country"] == "福建省漳州市"
+    assert b1["metadata"]["growthTemp"] == "28"
+
+    p1 = by_code["HJPV0001"]
+    assert p1["sample_type"] == "Phage"
+    assert p1["code_category"] == "P"
+    assert p1["source"] == "近海养殖排污口水样"
+    assert p1["host"] == "HJBV0005"
+    assert p1["metadata"]["rawOrigin"] == "近海养殖排污口水样"
+    assert p1["metadata"]["growthTemp"] == "37"
+    assert p1["metadata"]["phageOriginalCode"] == "HP001"
+
+    p2 = by_code["HJPV0002"]
+    assert p2["sample_type"] == "Phage"
+    assert p2["country"] == "广东省湛江市养殖水"
+    assert p2["metadata"]["growthTemp"] == "30"
+
+

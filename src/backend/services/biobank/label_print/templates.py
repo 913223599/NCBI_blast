@@ -52,6 +52,34 @@ BUILTIN_TEMPLATES: Dict[str, Dict[str, Any]] = {
             {"type": "text", "x": 210, "y": 10, "size": 16, "font_family": "arial", "bold": True, "align": "left", "rotation": 0, "content": "{passage}"},
         ],
     },
+    "phage_cryovial_2ml_dm": {
+        "id": "phage_cryovial_2ml_dm",
+        "name": "2mL 噬菌体冷冻管模板 (30x15mm · DM 码)",
+        "description": "噬菌体专用 30x15mm 冻存管模板：展示噬菌体名称、冻存编号、宿主菌编号、效价/原编号、位置、日期与 DataMatrix 二维码",
+        "is_custom": False,
+        "media_spec_id": "dual_30x15_g2",
+        "fields": [
+            {"key": "name", "label": "噬菌体名称", "default": "副溶血弧菌噬菌体"},
+            {"key": "vial_id", "label": "噬菌体编号", "default": "HJPV0001"},
+            {"key": "host", "label": "宿主菌编号", "default": "HJBV0008"},
+            {"key": "titer", "label": "效价 (PFU/mL)", "default": "2e10"},
+            {"key": "location", "label": "盒位/位置", "default": "HJPV-AA-01"},
+            {"key": "date", "label": "冻存日期", "default": "2026-12-02"},
+            {"key": "passage", "label": "管序/代数", "default": "1/3"},
+            {"key": "phage_original_code", "label": "噬菌体原编号", "default": "HP001"},
+        ],
+        "elements": [
+            {"type": "rect", "x": 12, "y": 4, "w": 226, "h": 110, "thickness": 2, "corner_radius": 8, "filled": False, "locked": True},
+            {"type": "text", "x": 20, "y": 8, "size": 15, "font_family": "msyh", "bold": True, "align": "left", "rotation": 0, "content": "{name}"},
+            {"type": "text", "x": 210, "y": 9, "size": 15, "font_family": "arial", "bold": True, "align": "left", "rotation": 0, "content": "{passage}"},
+            {"type": "line", "x": 12, "y": 29, "x2": 238, "y2": 29, "width": 1, "locked": False},
+            {"type": "text", "x": 20, "y": 33, "size": 15, "font_family": "arial", "bold": True, "align": "left", "rotation": 0, "content": "{vial_id}  {phage_original_code}"},
+            {"type": "text", "x": 20, "y": 53, "size": 13, "font_family": "msyh", "bold": True, "align": "left", "rotation": 0, "content": "H:{host}"},
+            {"type": "text", "x": 20, "y": 73, "size": 13, "font_family": "arial", "bold": False, "align": "left", "rotation": 0, "content": "T:{titer}"},
+            {"type": "text", "x": 20, "y": 93, "size": 12, "font_family": "simhei", "bold": True, "align": "left", "rotation": 0, "content": "{location} {date}"},
+            {"type": "datamatrix", "x": 175, "y": 53, "size": 57, "w": 57, "h": 57, "rotation": 0, "content": "{vial_id}"},
+        ],
+    },
     "cryovial_tube": {
         "id": "cryovial_tube",
         "name": "生物实验室标准单管冻存标签 (30x15mm · 条码)",
@@ -173,8 +201,35 @@ def _resolve_date_macro(match: re.Match[str], now: datetime.datetime) -> str:
     return target.strftime("%Y-%m-%d")
 
 
+_KNOWN_OPTIONAL_PLACEHOLDERS = (
+    "name",
+    "latin_name",
+    "subtitle",
+    "vial_id",
+    "code",
+    "sn",
+    "location",
+    "passage",
+    "original_code",
+    "phage_original_code",
+    "host",
+    "initial_host",
+    "optimal_host",
+    "titer",
+    "storage_medium",
+    "lifestyle",
+    "sample_type",
+    "title",
+    "user",
+    "model",
+    "sample_code",
+    "box_code",
+    "source_flag",
+)
+
+
 def interpolate_label_text(raw_text: Any, data: Optional[Dict[str, Any]]) -> str:
-    """将模板占位符 ({key}) 与动态日期/宏占位符替换为最终文本。"""
+    """将模板占位符 ({key}) 与动态日期/宏占位符替换为最终文本；空或缺失已知字段消隐。"""
     if raw_text is None:
         return ""
     text = str(raw_text)
@@ -183,8 +238,7 @@ def interpolate_label_text(raw_text: Any, data: Optional[Dict[str, Any]]) -> str
     item = data or {}
 
     for key, val in item.items():
-        if val is not None:
-            text = text.replace(f"{{{key}}}", str(val))
+        text = text.replace(f"{{{key}}}", "" if val is None else str(val))
 
     if "{inspector}" in text:
         text = text.replace("{inspector}", str(item.get("inspector") or "QC-01"))
@@ -194,6 +248,11 @@ def interpolate_label_text(raw_text: Any, data: Optional[Dict[str, Any]]) -> str
     if "{date" in text:
         now = datetime.datetime.now()
         text = _DATE_MACRO_RE.sub(lambda m: _resolve_date_macro(m, now), text)
+
+    for opt_key in _KNOWN_OPTIONAL_PLACEHOLDERS:
+        placeholder = f"{{{opt_key}}}"
+        if placeholder in text:
+            text = text.replace(placeholder, "")
     return text
 
 
@@ -306,10 +365,11 @@ class TemplateManager:
         custom_dir: Optional[Path] = None,
     ) -> bytes:
         """根据模板字段动态生成标准 Excel 导入示例样表字节流。"""
-        import pandas as pd
+        from openpyxl import Workbook
 
         tpl = cls.get_template(template_id, custom_dir=custom_dir) or BUILTIN_TEMPLATES["cryovial_2ml_dm"]
         fields = tpl.get("fields", [])
+        headers = [str(field.get("key") or "") for field in fields if str(field.get("key") or "")]
         today = datetime.date.today().isoformat()
         sample_rows: List[Dict[str, str]] = []
 
@@ -317,6 +377,8 @@ class TemplateManager:
             row: Dict[str, str] = {}
             for field in fields:
                 key = str(field.get("key") or "")
+                if not key:
+                    continue
                 default_val = str(field.get("default") or "")
                 if key == "vial_id":
                     row[key] = f"HJBV{idx:04d}"
@@ -334,10 +396,17 @@ class TemplateManager:
                     row[key] = default_val
             sample_rows.append(row)
 
-        df = pd.DataFrame(sample_rows)
+        wb = Workbook()
+        ws = wb.active
+        if ws is None:
+            raise RuntimeError("创建 Excel 工作表失败")
+        ws.title = "标签数据导入"
+        ws.append(headers)
+        for row in sample_rows:
+            ws.append([row.get(key, "") for key in headers])
+
         buf = io.BytesIO()
-        with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-            df.to_excel(writer, index=False, sheet_name="标签数据导入")
+        wb.save(buf)
         return buf.getvalue()
 
 

@@ -1759,4 +1759,183 @@ def test_phage_genus_rule_isolation_summary_sync_and_commit(tmp_path: Path) -> N
         assert meta["isBaseFormula"] == "否"
 
 
+def test_phage_preservation_full_pipeline_routing_wgs_and_remote_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证噬菌体批量保藏全链路：P属码建议、未知属不落ZJ、必填放行、双文档路由、WGS关联及远端更新同步。"""
+    from src.backend.routes import biobank_preservation as route_mod
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.preservation_allocator import (
+        resolve_species_to_genus,
+        validate_preservation_required_fields,
+    )
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path).cleanup()
+    seq_mgr = SequenceDBManager(tmp_path / "sequences.db")
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+
+    bac_xlsx = _build_minimal_xlsx(tmp_path / "bacteria.xlsx", _sample_workbook_sheets())
+    phage_xlsx = _build_minimal_xlsx(
+        tmp_path / "phage.xlsx",
+        [("HJPV", [["编号", "标识", "保存位置", "入库时间", "种名"], ["示例：HJPV0000", "-", "HJPV-AA-01~03", "2026-10-01", "副溶血弧菌噬菌体"]])],
+    )
+    bac_conn = pipeline.create_connector(
+        {
+            "plugin_id": "local_file_sync",
+            "name": "腾讯文档-菌株入库表",
+            "target_type": "strain_records",
+            "config": {"path": str(bac_xlsx)},
+        }
+    )
+    phage_conn = pipeline.create_connector(
+        {
+            "plugin_id": "local_file_sync",
+            "name": "腾讯文档-噬菌体入库表",
+            "target_type": "strain_records",
+            "config": {"path": str(phage_xlsx)},
+        }
+    )
+
+    svc = PreservationService(
+        db_path=db_path,
+        pipeline=pipeline,
+        sequence_db=seq_mgr,
+    )
+
+    # 1. list_genus_rules_with_stats 必须带 category / is_phage，suggest 路由支持 category="P"
+    rules = svc.list_genus_rules_with_stats()
+    hjpv_rule = next(r for r in rules if r["genus_code"] == "HJPV")
+    assert hjpv_rule["category"] == "P"
+    assert hjpv_rule["is_phage"] is True
+
+    monkeypatch.setattr(route_mod, "_get_preservation_service", lambda: svc)
+    app = FastAPI()
+    app.include_router(route_mod.router)
+    client = TestClient(app)
+
+    sug_resp = client.post(
+        "/api/biobank/preservation/genus-rules/suggest",
+        json={"genus_cn": "摩根菌属", "genus_latin": "Morganella", "category": "P"},
+    )
+    assert sug_resp.status_code == 200
+    assert sug_resp.json()["suggested_code"] == "MGPM"
+
+    # 2. 噬菌体未知属不得静默落入细菌杂菌 ZJ
+    unknown_phage = resolve_species_to_genus("全新未知噬菌体", "Novumvirus novum", rules, sample_type="Phage")
+    assert unknown_phage["matched"] is False
+    assert unknown_phage["genus_code"] == ""
+    assert unknown_phage["sheet_name"] == ""
+
+    # 3. 必填校验：噬菌体仅填 phage_original_code + source + optimal_host_code 即可放行
+    req_check = validate_preservation_required_fields(
+        [
+            {
+                "sample_type": "Phage",
+                "genus_code": "HJPV",
+                "sample_code": "HJPV0001",
+                "source": "广东湛江养殖海水",
+                "metadata": {
+                    "phageOriginalCode": "HP-99",
+                    "optimalHostCode": "HJBV0008",
+                },
+            }
+        ]
+    )
+    assert req_check["ok"] is True
+
+    # 4. 未显式传 connector_id 时，_resolve_strain_connector 应按 sample_type 分流到对应连接器
+    assert svc._resolve_strain_connector(None, sample_type="Phage")["id"] == phage_conn["id"]
+    assert svc._resolve_strain_connector(None, sample_type="Bacteria")["id"] == bac_conn["id"]
+
+    # 5. 提交噬菌体保藏附带序列 -> 应记为 WGS 而非 16S，且 get_batch 输出含 sample_type
+    plan = svc.plan_preservation(
+        [
+            {
+                "source_module": "manual",
+                "sample_type": "Phage",
+                "species_cn": "副溶血弧菌噬菌体",
+                "species_latin": "Vibrio parahaemolyticus phage",
+                "source": "养殖海水",
+                "sequence": "ATGCTAGCTAGCTAGCTAGCTA",
+                "phage_original_code": "HP-77",
+                "initial_host_code": "HJBV0001",
+                "optimal_host_code": "HJBV0008",
+                "max_titer": "3e10",
+                "lifestyle": "烈性",
+            }
+        ],
+        connector_id=phage_conn["id"],
+        refresh_remote=False,
+    )
+    committed = svc.commit_preservation(
+        {
+            "connector_id": phage_conn["id"],
+            "source_module": "manual",
+            "sync_to_remote": False,
+            "items": plan["items"],
+        }
+    )
+    batch_id = committed["batch"]["id"]
+    rec_id = committed["items"][0]["record_id"]
+
+    batch_detail = svc.get_batch(batch_id)
+    assert batch_detail["items"][0]["sample_type"] == "Phage"
+
+    linked_seqs = seq_mgr.load_sequences_by_sample(rec_id)
+    assert len(linked_seqs) == 1
+    assert linked_seqs[0]["seqType"] == "WGS"
+
+    with sqlite3.connect(str(db_path)) as sql:
+        sql.row_factory = sqlite3.Row
+        rec = sql.execute("SELECT * FROM records WHERE id=?", (rec_id,)).fetchone()
+        assert rec["strain"] == "HP-77"
+        assert rec["host"] == "HJBV0008"
+
+    # 6. 单字段远端更新回写本地：噬菌体专属列须同步至 metadata 与标量列
+    svc._apply_remote_field_updates_locally(
+        committed["items"][0]["sample_code"],
+        {
+            "updated_fields": {
+                "毒株来源": "广西北海近海",
+                "噬菌体原始编号": "HP-77-REV",
+                "初始宿主菌编号": "HJBV0002",
+                "最适宿主菌编号": "HJBV0012",
+                "最适扩增温度": "30",
+                "最高扩增效价": "5e11",
+                "最适培养基条件": "2XLBS",
+                "生活习性": "裂解",
+                "是否有解聚环": "是",
+                "是否为基础方": "是",
+            }
+        },
+    )
+    with sqlite3.connect(str(db_path)) as sql:
+        sql.row_factory = sqlite3.Row
+        rec2 = sql.execute("SELECT * FROM records WHERE id=?", (rec_id,)).fetchone()
+        assert rec2["strain"] == "HP-77-REV"
+        assert rec2["host"] == "HJBV0012"
+        assert rec2["source"] == "广西北海近海"
+        meta2 = json.loads(rec2["metadata"])
+        assert meta2["phageOriginalCode"] == "HP-77-REV"
+        assert meta2["initialHostCode"] == "HJBV0002"
+        assert meta2["optimalHostCode"] == "HJBV0012"
+        assert meta2["growthTemp"] == "30"
+        assert meta2["maxTiter"] == "5e11"
+        assert meta2["optimalMedium"] == "2XLBS"
+        assert meta2["lifestyle"] == "裂解"
+        assert meta2["hasDepolymeraseHalo"] == "是"
+        assert meta2["isBaseFormula"] == "是"
+
+
+
 

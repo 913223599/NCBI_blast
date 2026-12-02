@@ -15,6 +15,7 @@ import type {
 } from '../../bridge/domains/biobankLabelPrint'
 import { useAppStore } from '../../stores/app'
 import { useStrainStore } from '../../stores/strain'
+import { pickDefaultLabelTemplateId } from '../../stores/strain/sampleTypeUtils'
 import { safeCloseDialog, safeShowModal } from '../../utils/dialogHelper'
 import {
   BUILTIN_MEDIA_SPECS,
@@ -145,6 +146,8 @@ async function initModalData(): Promise<void> {
   const ctx = strainStore.labelPrintContext
   if (ctx?.suggestedTemplateId) {
     selectedTemplateId.value = ctx.suggestedTemplateId
+  } else if (effectiveRecords.value.length > 0) {
+    selectedTemplateId.value = pickDefaultLabelTemplateId(effectiveRecords.value)
   }
   if (typeof ctx?.expandTubes === 'boolean') {
     expandTubes.value = ctx.expandTubes
@@ -454,8 +457,8 @@ async function handleConfirmPrint(): Promise<void> {
             <thead>
               <tr>
                 <th>#</th>
-                <th>菌株/样本名称</th>
-                <th>学名</th>
+                <th>样本名称</th>
+                <th>学名 / 宿主与效价</th>
                 <th>编号</th>
                 <th>孔位</th>
                 <th>管序/代数</th>
@@ -466,7 +469,7 @@ async function handleConfirmPrint(): Promise<void> {
               <tr v-for="(rec, idx) in effectiveRecords.slice(0, 100)" :key="`${rec.vial_id}-${idx}`">
                 <td>{{ idx + 1 }}</td>
                 <td>{{ rec.name }}</td>
-                <td>{{ rec.latin_name || '-' }}</td>
+                <td>{{ rec.subtitle || rec.latin_name || '-' }}</td>
                 <td class="mono">{{ rec.vial_id }}</td>
                 <td class="mono">{{ rec.location || '-' }}</td>
                 <td>{{ rec.passage || '-' }}</td>

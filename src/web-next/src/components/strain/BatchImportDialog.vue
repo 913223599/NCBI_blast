@@ -14,7 +14,7 @@
 
       <div class="wb-dialog-body import-body">
         <!-- 目标位置选择 -->
-        <div class="form-section">
+        <div v-if="importMode !== 'logical'" class="form-section">
           <h4 class="section-label">选择目标冰箱</h4>
           <div class="select-box-neo" @click.stop="toggleDropdown('freezer')">
             {{ getFreezerLabel() }} <span class="arrow">▼</span>
@@ -58,6 +58,19 @@
               <div class="mode-info">
                 <div class="mode-name">指定位置</div>
                 <div class="mode-desc">手动选择具体位置</div>
+              </div>
+            </button>
+            <button
+              type="button"
+              class="mode-btn"
+              data-testid="batch-import-mode-logical"
+              :class="{ active: importMode === 'logical' }"
+              @click="importMode = 'logical'"
+            >
+              <span class="mode-icon"><AppIcon name="storage-grid" :size="22" /></span>
+              <div class="mode-info">
+                <div class="mode-name">逻辑台账入库</div>
+                <div class="mode-desc">暂不绑定物理冰箱坐标</div>
               </div>
             </button>
           </div>
@@ -116,9 +129,20 @@
             <div class="template-selector">
               <span class="template-label">下载模板:</span>
               <div class="template-btns">
-                <button type="button" class="t-btn" @click="downloadTemplate('Bacteria')">微生物/细菌</button>
+                <button
+                  type="button"
+                  class="t-btn"
+                  :class="{ recommended: defaultSampleType === 'Bacteria' }"
+                  @click="downloadTemplate('Bacteria')"
+                >微生物/细菌</button>
                 <button type="button" class="t-btn" @click="downloadTemplate('Fungi')">真菌</button>
-                <button type="button" class="t-btn" @click="downloadTemplate('Phage')">噬菌体</button>
+                <button
+                  type="button"
+                  class="t-btn"
+                  data-testid="batch-import-tpl-phage"
+                  :class="{ recommended: defaultSampleType === 'Phage' }"
+                  @click="downloadTemplate('Phage')"
+                >噬菌体</button>
                 <button type="button" class="t-btn" @click="downloadTemplate('Virus')">病毒</button>
                 <button type="button" class="t-btn" @click="downloadTemplate('Plasmid')">质粒/载体</button>
                 <button type="button" class="t-btn" @click="downloadTemplate('CellLine')">细胞系</button>
@@ -195,10 +219,15 @@
 
       <!-- 底部按钮 -->
       <div class="wb-dialog-footer">
+        <label class="print-after-check">
+          <input v-model="printAfterImport" type="checkbox" data-testid="batch-import-print-after" />
+          <span>导入后立即打印标签</span>
+        </label>
         <button type="button" class="wb-btn-outline btn-cancel" @click="emit('close')">取消</button>
         <button
           type="button"
           class="wb-btn-primary btn-confirm"
+          data-testid="batch-import-confirm-btn"
           :disabled="!canImport || importing"
           @click="handleImport"
         >
@@ -221,6 +250,15 @@ import AllocationReceiptDialog from '../../modules/BioSpatial-Coordinator/ui/All
 import AppIcon from '../common/AppIcon.vue'
 import { useBatchImport } from './useBatchImport'
 
+withDefaults(
+  defineProps<{
+    defaultSampleType?: 'Bacteria' | 'Phage'
+  }>(),
+  {
+    defaultSampleType: 'Bacteria',
+  },
+)
+
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'imported', count: number): void
@@ -232,6 +270,7 @@ const {
   openDropdown,
   targetFreezerId,
   importMode,
+  printAfterImport,
   selectedFiles,
   parsedRecords,
   importing,
@@ -307,6 +346,24 @@ const {
   text-transform: uppercase;
   letter-spacing: 0.05em;
   margin: 0 0 8px;
+}
+
+.t-btn.recommended {
+  border-color: #2563eb;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-weight: 700;
+}
+
+.print-after-check {
+  margin-right: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+  color: #475569;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 .section-header-flex .section-label {

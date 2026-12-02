@@ -10,6 +10,7 @@ import type {
 import type { LabelPrintPayload } from '../../../../../bridge/domains/biobankPreservation'
 import type { StrainRecord } from '../../../../../stores/strain'
 import { extractLogicalBoxName, parseTubeSlotLabels } from '../../../../../stores/strain/freezerNaming'
+import { isPhageType, normalizeSampleType } from '../../../../../stores/strain/sampleTypeUtils'
 import type { ComputedMediaSpec } from './mediaSpecs'
 import { interpolateLabelText } from './canvasRenderer'
 
@@ -42,13 +43,33 @@ export function splitSpeciesCnLatin(
       return { cn: (mTail[1] || '').trim(), latin: (mTail[2] || '').trim() }
     }
     if (CJK_RE.test(raw)) return { cn: raw, latin: '' }
-    return { cn: raw, latin: raw }
+    return { cn: raw, latin: '' }
   }
 
   return {
     cn: cn || raw,
-    latin: latin || (!CJK_RE.test(raw) ? raw : ''),
+    latin: latin || (!CJK_RE.test(raw) && raw !== (cn || raw) ? raw : ''),
   }
+}
+
+function buildPhageSubtitle(params: {
+  host: string
+  titer: string
+  phageOriginalCode: string
+  speciesLatin: string
+}): string {
+  if (params.host && params.titer) return `H:${params.host} T:${params.titer}`
+  if (params.host) return `宿主:${params.host}`
+  if (params.titer) return `效价:${params.titer}`
+  if (params.phageOriginalCode) return params.phageOriginalCode
+  return params.speciesLatin
+}
+
+function resolveRecordSampleType(rawType: string | undefined, sampleCode: string): string {
+  const clean = String(rawType || '').trim()
+  if (clean) return normalizeSampleType(clean)
+  if (/^[A-Z]{2}P[A-Z]/i.test(sampleCode.trim())) return 'Phage'
+  return 'Bacteria'
 }
 
 function formatSingleTubeLocation(boxCode: string, position: string, slot: string): string {
@@ -68,10 +89,41 @@ export function preservationPayloadToLabelRecords(
   const records: LabelPrintRecord[] = []
   for (const job of payload.jobs || []) {
     const sampleCode = String(job.sample_code || '').trim()
-    const { cn, latin } = splitSpeciesCnLatin('', job.species_cn, job.species_latin)
-    const displayName = cn || latin || sampleCode
+    const sampleType = resolveRecordSampleType(job.sample_type, sampleCode)
+    const isPhage = isPhageType(sampleType)
+    const { cn, latin: rawLatin } = splitSpeciesCnLatin('', job.species_cn, job.species_latin)
+    const displayName = cn || rawLatin || sampleCode
+    const cleanLatin = rawLatin && rawLatin !== displayName ? rawLatin : ''
     const position = String(job.position || '').trim()
     const boxCode = extractLogicalBoxName(position, job.box_id || '')
+    const phageOriginalCode = String(job.phage_original_code || (isPhage ? job.original_code : '') || '').trim()
+    const originalCode = String(job.original_code || phageOriginalCode || '').trim()
+    const initialHost = String(job.initial_host_code || '').trim()
+    const optimalHost = String(job.optimal_host_code || '').trim()
+    const hostVal = String(job.host || optimalHost || initialHost || '').trim()
+    const titerVal = String(job.max_titer || '').trim()
+    const storageMedium = String(job.storage_medium || '').trim()
+    const lifestyle = String(job.lifestyle || '').trim()
+    const subtitle = isPhage
+      ? buildPhageSubtitle({
+          host: hostVal,
+          titer: titerVal,
+          phageOriginalCode: phageOriginalCode || originalCode,
+          speciesLatin: cleanLatin,
+        })
+      : (cleanLatin || originalCode)
+    const latin = cleanLatin || (isPhage ? subtitle : '')
+    const extraFields = {
+      sample_type: sampleType,
+      host: hostVal,
+      initial_host: initialHost,
+      optimal_host: optimalHost,
+      titer: titerVal,
+      storage_medium: storageMedium,
+      lifestyle,
+      phage_original_code: phageOriginalCode,
+      subtitle,
+    }
     const tubeSlots =
       Array.isArray(job.tube_slots) && job.tube_slots.length > 0
         ? job.tube_slots.map((s) => String(s || '').trim()).filter(Boolean)
@@ -93,12 +145,13 @@ export function preservationPayloadToLabelRecords(
           tube_index: idx + 1,
           tube_total: total,
           tube_slot: slot,
-          original_code: job.original_code || '',
+          original_code: originalCode,
           source_flag: job.source_flag || '-',
           title: displayName,
           user: loc,
           sample_code: sampleCode,
           box_code: boxCode,
+          ...extraFields,
         })
       })
     } else {
@@ -112,12 +165,13 @@ export function preservationPayloadToLabelRecords(
         date: job.storage_date || '',
         location: loc,
         passage: `${Math.max(1, tubeSlots.length)}管`,
-        original_code: job.original_code || '',
+        original_code: originalCode,
         source_flag: job.source_flag || '-',
         title: displayName,
         user: loc,
         sample_code: sampleCode,
         box_code: boxCode,
+        ...extraFields,
       })
     }
   }
@@ -132,16 +186,48 @@ export function strainRecordsToLabelRecords(
   for (const row of rows) {
     const meta = (row.metadata || {}) as Record<string, unknown>
     const sampleCode = String(row.sampleCode || row.name || row.accession || '').trim()
-    const { cn, latin } = splitSpeciesCnLatin(row.species || '')
+    const sampleType = resolveRecordSampleType(row.sampleType, sampleCode)
+    const isPhage = isPhageType(sampleType)
+    const { cn, latin: rawLatin } = splitSpeciesCnLatin(row.species || '')
     const rawName = String(row.name || '').trim()
-    const displayName = cn || (rawName && rawName !== sampleCode ? rawName : '') || latin || sampleCode
+    const displayName = cn || (rawName && rawName !== sampleCode ? rawName : '') || rawLatin || sampleCode
+    const cleanLatin = rawLatin && rawLatin !== displayName ? rawLatin : ''
     const position = String(row.position || meta.rawLocation || '').trim()
     const boxCode = extractLogicalBoxName(position, row.boxId || '', meta)
     const storageDate = String(row.collectionDate || meta.storageDate || '').trim()
-    const originalCode = String(row.strain || meta.originalCode || '').trim()
+    const phageOriginalCode = String(meta.phageOriginalCode || '').trim()
+    const originalCode = String(row.strain || meta.originalCode || phageOriginalCode || '').trim()
+    const effectivePhageOriginal = phageOriginalCode || (isPhage ? originalCode : '')
+    const initialHost = String(meta.initialHostCode || '').trim()
+    const optimalHost = String(meta.optimalHostCode || '').trim()
+    const hostVal = String(optimalHost || row.host || meta.hostStrain || initialHost || '').trim()
+    const titerVal = String(meta.maxTiter || meta.titer || meta.potency || '').trim()
+    const storageMedium = String(meta.storageMedium || '').trim()
+    const lifestyle = String(meta.lifestyle || '').trim()
+    const subtitle = isPhage
+      ? buildPhageSubtitle({
+          host: hostVal,
+          titer: titerVal,
+          phageOriginalCode: effectivePhageOriginal,
+          speciesLatin: cleanLatin,
+        })
+      : (cleanLatin || originalCode)
+    const latin = cleanLatin || (isPhage ? subtitle : '')
     const sourceFlag = String(row.codeSource || meta.sourceFlag || '-').trim() || '-'
     const rawPassage = String(meta.passageNumber || meta.passage || '').trim()
     const tubeSlots = parseTubeSlotLabels(position, meta)
+    const extraFields = {
+      sample_type: sampleType,
+      code_genus: row.codeGenus || '',
+      host: hostVal,
+      initial_host: initialHost,
+      optimal_host: optimalHost,
+      titer: titerVal,
+      storage_medium: storageMedium,
+      lifestyle,
+      phage_original_code: effectivePhageOriginal,
+      subtitle,
+    }
 
     if (expandTubes && tubeSlots.length > 1) {
       const total = tubeSlots.length
@@ -165,6 +251,7 @@ export function strainRecordsToLabelRecords(
           user: loc,
           sample_code: sampleCode,
           box_code: boxCode,
+          ...extraFields,
         })
       })
     } else {
@@ -187,6 +274,7 @@ export function strainRecordsToLabelRecords(
         user: singleLoc,
         sample_code: sampleCode,
         box_code: boxCode,
+        ...extraFields,
       })
     }
   }

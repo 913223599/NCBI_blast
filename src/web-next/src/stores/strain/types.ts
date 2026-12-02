@@ -36,7 +36,7 @@ export type SampleCategory =
   | 'Plasmid' | 'GenomicDNA' | 'RNA' | 'Oligo' | 'Library'
   | 'Protein' | 'Enzyme' | 'Antibody' | 'Peptide' | 'Antigen'
   | 'CompetentCell' | 'CellLine' | 'Tissue' | 'Fluid' | 'Environmental'
-  | 'Exosome' | 'Vesicle' | 'Organelle' | 'Other'
+  | 'Exosome' | 'Vesicle' | 'Organelle' | 'Sample' | 'Other'
 
 /** 通用基础元数据 */
 export interface BaseMetadata {
@@ -105,16 +105,26 @@ export interface PendingBlastDraft {
 
 export interface PreservationDraftItem {
   source_module: 'blast' | 'sangon_16s' | 'manual' | string
+  sample_type?: 'Bacteria' | 'Phage'
   original_code?: string
+  phage_original_code?: string
   species_cn?: string
   species_latin?: string
   species?: string
   genus_code?: string
   source_flag?: string
   storage_date?: string
+  country?: string
   source?: string
   host?: string
+  initial_host_code?: string
+  optimal_host_code?: string
   growth_temp?: string
+  max_titer?: string
+  optimal_medium?: string
+  lifestyle?: string
+  has_depolymerase_halo?: string
+  is_base_formula?: string
   accession?: string
   sequence?: string
   identity?: number | string

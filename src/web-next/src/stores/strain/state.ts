@@ -47,6 +47,7 @@ export function useStrainState() {
   const pendingBlastDraft = ref<PendingBlastDraft | null>(null)
   const preservationQueue = ref<PreservationDraftItem[]>([])
   const preservationWorkbenchOpen = ref<boolean>(false)
+  const preservationDefaultSampleType = ref<'Bacteria' | 'Phage'>('Bacteria')
   const labelPrintContext = ref<LabelPrintSourceContext | null>(null)
   const labelPrintQuickModalOpen = ref<boolean>(false)
   const pendingLocateRequest = ref<Freezer3DLocateRequest | null>(null)
@@ -74,6 +75,7 @@ export function useStrainState() {
     pendingBlastDraft,
     preservationQueue,
     preservationWorkbenchOpen,
+    preservationDefaultSampleType,
     labelPrintContext,
     labelPrintQuickModalOpen,
     pendingLocateRequest,

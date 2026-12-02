@@ -752,7 +752,7 @@ class MatchingStore:
                     _pick(entity, "role", "entity_role", "entityRole", "sample_type", "sampleType", default="phage")
                     or "phage"
                 ).strip().lower()
-                sample_type = "phage" if raw_role == "phage" else "bacteria"
+                sample_type = "Phage" if raw_role == "phage" else "Bacteria"
                 name = str(_pick(entity, "name", "phage_name", "phageName", "host_name", "hostName", default="") or "").strip()
                 if not name:
                     continue
@@ -845,7 +845,7 @@ class MatchingStore:
         for row in rows:
             if panel_scope and row["panel_id"] != panel_scope:
                 continue
-            if sample_type == "phage":
+            if str(sample_type or "").strip().lower() == "phage":
                 pid = str(row["phage_sample_id"] or "").strip()
                 p_name = str(row["phage_name"] or "").strip().lower()
                 is_unlinked = (not pid) or pid.startswith("ext:") or (pid not in valid_ids)

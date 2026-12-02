@@ -14,25 +14,29 @@
             />
           </th>
           <th v-if="visibility.sampleCode !== false" class="col-sample-code sortable" @click="emit('sort', 'sampleCode')">
-            菌株编号 <span class="sort-icon">{{ getSortIcon('sampleCode') }}</span>
+            {{ isPhageMode ? '噬菌体编号' : '菌株编号' }} <span class="sort-icon">{{ getSortIcon('sampleCode') }}</span>
           </th>
           <th v-if="visibility.species" class="col-species sortable" @click="emit('sort', 'species')">
-            物种 <span class="sort-icon">{{ getSortIcon('species') }}</span>
+            {{ isPhageMode ? '物种 / 宿主物种' : '物种' }} <span class="sort-icon">{{ getSortIcon('species') }}</span>
           </th>
           <th
             v-if="visibility.strain"
             class="col-strain sortable"
-            title="该菌株的原始编号，如分离实验临时编号、原保菌管号或标准株号"
+            :title="isPhageMode ? '噬菌体原始编号' : '该菌株的原始编号，如分离实验临时编号、原保菌管号或标准株号'"
             @click="emit('sort', 'strain')"
           >
-            菌株(原编号) <span class="sort-icon">{{ getSortIcon('strain') }}</span>
+            {{ isPhageMode ? '噬菌体原编号' : '菌株(原编号)' }} <span class="sort-icon">{{ getSortIcon('strain') }}</span>
           </th>
           <th v-if="visibility.sampleType" class="col-sample-type sortable" @click="emit('sort', 'sampleType')">
             类型 <span class="sort-icon">{{ getSortIcon('sampleType') }}</span>
           </th>
           <th v-if="visibility.country" class="col-country">地区</th>
-          <th v-if="visibility.source" class="col-source">来源</th>
-          <th v-if="visibility.host" class="col-host">宿主</th>
+          <th v-if="visibility.source" class="col-source">{{ isPhageMode ? '毒株来源' : '来源' }}</th>
+          <th v-if="visibility.host" class="col-host">{{ isPhageMode ? '最适宿主菌' : '宿主' }}</th>
+          <th v-if="visibility.initialHostCode" class="col-host">初始宿主菌</th>
+          <th v-if="visibility.maxTiter" class="col-titer">最高效价</th>
+          <th v-if="visibility.lifestyle" class="col-lifestyle">生活史</th>
+          <th v-if="visibility.phageFeatures" class="col-features">解聚环 / 基础方</th>
           <th v-if="visibility.collectionDate" class="col-date sortable" @click="emit('sort', 'collectionDate')">
             入库时间 <span class="sort-icon">{{ getSortIcon('collectionDate') }}</span>
           </th>
@@ -91,7 +95,7 @@
               <span v-if="group.representative.species" class="species-badge">{{ group.representative.species }}</span>
               <span v-else>-</span>
             </td>
-            <td v-if="visibility.strain" class="col-strain" :title="group.representative.strain">{{ group.representative.strain || '-' }}</td>
+            <td v-if="visibility.strain" class="col-strain" :title="getDisplayOriginalCode(group.representative)">{{ getDisplayOriginalCode(group.representative) || '-' }}</td>
             <td v-if="visibility.sampleType" class="col-sample-type">
               <span v-if="group.representative.sampleType" class="sample-type-badge" :class="getSampleTypeClass(group.representative.sampleType)">
                 {{ getSampleTypeLabel(group.representative.sampleType) }}
@@ -100,7 +104,22 @@
             </td>
             <td v-if="visibility.country" class="col-country">{{ group.representative.country || '-' }}</td>
             <td v-if="visibility.source" class="col-source" :title="group.representative.source">{{ group.representative.source || '-' }}</td>
-            <td v-if="visibility.host" class="col-host">{{ group.representative.host || '-' }}</td>
+            <td v-if="visibility.host" class="col-host">{{ getDisplayHost(group.representative) || '-' }}</td>
+            <td v-if="visibility.initialHostCode" class="col-host">{{ getPhageInitialHost(group.representative) || '-' }}</td>
+            <td v-if="visibility.maxTiter" class="col-titer">{{ getPhageMaxTiter(group.representative) || '-' }}</td>
+            <td v-if="visibility.lifestyle" class="col-lifestyle">{{ getPhageLifestyle(group.representative) || '-' }}</td>
+            <td v-if="visibility.phageFeatures" class="col-features">
+              <template v-if="getPhageFeatureTags(group.representative).length > 0">
+                <span
+                  v-for="tag in getPhageFeatureTags(group.representative)"
+                  :key="tag"
+                  class="phage-feature-pill"
+                >
+                  {{ tag }}
+                </span>
+              </template>
+              <span v-else>-</span>
+            </td>
             <td v-if="visibility.collectionDate" class="col-date">{{ group.representative.collectionDate || '-' }}</td>
             <td v-if="visibility.location" class="col-location" :title="getLocationString(group.representative)">
               {{ getLocationString(group.representative) }}
@@ -125,6 +144,19 @@
                   @click.stop="emit('locateSample', group.representative)"
                 >
                   3D 定位
+                </button>
+                <button
+                  type="button"
+                  class="action-btn-mini print"
+                  :data-testid="`print-sample-btn-${group.representative.id}`"
+                  title="打印标签"
+                  @click.stop="emit('printRow', group.representative)"
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <polyline points="6 9 6 2 18 2 18 9" />
+                    <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
+                    <rect x="6" y="14" width="12" height="8" />
+                  </svg>
                 </button>
                 <button type="button" class="action-btn-mini edit" @click.stop="emit('viewDetail', group.representative)" title="编辑详情">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -171,7 +203,7 @@
                 <span v-if="duplicate.species" class="species-badge">{{ duplicate.species }}</span>
                 <span v-else>-</span>
               </td>
-              <td v-if="visibility.strain" class="col-strain" :title="duplicate.strain">{{ duplicate.strain || '-' }}</td>
+              <td v-if="visibility.strain" class="col-strain" :title="getDisplayOriginalCode(duplicate)">{{ getDisplayOriginalCode(duplicate) || '-' }}</td>
               <td v-if="visibility.sampleType" class="col-sample-type">
                 <span v-if="duplicate.sampleType" class="sample-type-badge" :class="getSampleTypeClass(duplicate.sampleType)">
                   {{ getSampleTypeLabel(duplicate.sampleType) }}
@@ -180,7 +212,22 @@
               </td>
               <td v-if="visibility.country" class="col-country">{{ duplicate.country || '-' }}</td>
               <td v-if="visibility.source" class="col-source" :title="duplicate.source">{{ duplicate.source || '-' }}</td>
-              <td v-if="visibility.host" class="col-host">{{ duplicate.host || '-' }}</td>
+              <td v-if="visibility.host" class="col-host">{{ getDisplayHost(duplicate) || '-' }}</td>
+              <td v-if="visibility.initialHostCode" class="col-host">{{ getPhageInitialHost(duplicate) || '-' }}</td>
+              <td v-if="visibility.maxTiter" class="col-titer">{{ getPhageMaxTiter(duplicate) || '-' }}</td>
+              <td v-if="visibility.lifestyle" class="col-lifestyle">{{ getPhageLifestyle(duplicate) || '-' }}</td>
+              <td v-if="visibility.phageFeatures" class="col-features">
+                <template v-if="getPhageFeatureTags(duplicate).length > 0">
+                  <span
+                    v-for="tag in getPhageFeatureTags(duplicate)"
+                    :key="tag"
+                    class="phage-feature-pill"
+                  >
+                    {{ tag }}
+                  </span>
+                </template>
+                <span v-else>-</span>
+              </td>
               <td v-if="visibility.collectionDate" class="col-date">{{ duplicate.collectionDate || '-' }}</td>
               <td v-if="visibility.location" class="col-location" :title="getLocationString(duplicate)">
                 {{ getLocationString(duplicate) }}
@@ -205,6 +252,19 @@
                     @click.stop="emit('locateSample', duplicate)"
                   >
                     3D 定位
+                  </button>
+                  <button
+                    type="button"
+                    class="action-btn-mini print"
+                    :data-testid="`print-sample-btn-${duplicate.id}`"
+                    title="打印标签"
+                    @click.stop="emit('printRow', duplicate)"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <polyline points="6 9 6 2 18 2 18 9" />
+                      <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
+                      <rect x="6" y="14" width="12" height="8" />
+                    </svg>
                   </button>
                   <button type="button" class="action-btn-mini edit" @click.stop="emit('viewDetail', duplicate)" title="编辑详情">
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -243,6 +303,16 @@ const _log = createLogger('StrainListTable')
 import { ref, computed } from 'vue'
 import { useStrainStore } from '../../../stores/strain'
 import type { StrainRecord } from '../../../stores/strain'
+import { getSampleTypeLabel as resolveSampleTypeLabel, isPhageType, normalizeSampleType } from '../../../stores/strain/sampleTypeUtils'
+import {
+  getPhageFeatureTags,
+  getPhageInitialHost,
+  getPhageLifestyle,
+  getPhageMaxTiter,
+  getPhageOptimalHost,
+  getPhageOriginalCode,
+  type LedgerMode,
+} from './ledgerColumns'
 
 const strainStore = useStrainStore()
 
@@ -255,6 +325,7 @@ const props = defineProps<{
   records: Array<{ representative: StrainRecord; duplicates: StrainRecord[] }>
   selectedIds: Set<string>
   visibility: Record<string, boolean>
+  ledgerMode?: LedgerMode
   activeId?: string
   sortKey?: string
   sortOrder?: 'asc' | 'desc' | null
@@ -262,11 +333,14 @@ const props = defineProps<{
   isIndeterminate?: boolean
 }>()
 
+const isPhageMode = computed(() => props.ledgerMode === 'phage')
+
 const emit = defineEmits([
   'rowClick',
   'toggleSelect',
   'toggleSelectAll',
   'viewDetail',
+  'printRow',
   'deleteRow',
   'sort',
   'shiftSelect',
@@ -290,36 +364,28 @@ const visibleFlatIds = computed<string[]>(() => {
   return result
 })
 
-const SAMPLE_TYPE_LABELS: Record<string, string> = {
-  Bacteria: '细菌',
-  Phage: '噬菌体',
-  Virus: '病毒',
-  Fungi: '真菌',
-  Archaea: '古菌',
-  Plasmid: '质粒',
-  GenomicDNA: '基因组DNA',
-  RNA: 'RNA',
-  Oligo: '寡核苷酸',
-  Library: '文库',
-  Protein: '蛋白',
-  Enzyme: '酶',
-  Antibody: '抗体',
-  Peptide: '多肽',
-  Antigen: '抗原',
-  CompetentCell: '感受态',
-  CellLine: '细胞系',
-  Sample: '样本',
-  Other: '其他',
+function getDisplayOriginalCode(record: StrainRecord): string {
+  if (isPhageMode.value || isPhageType(record.sampleType)) {
+    return getPhageOriginalCode(record)
+  }
+  return record.strain || ''
+}
+
+function getDisplayHost(record: StrainRecord): string {
+  if (isPhageMode.value || isPhageType(record.sampleType)) {
+    return getPhageOptimalHost(record)
+  }
+  return record.host || ''
 }
 
 function getSampleTypeLabel(sampleType?: string): string {
   if (!sampleType) return '-'
-  return SAMPLE_TYPE_LABELS[sampleType] || sampleType
+  return resolveSampleTypeLabel(sampleType)
 }
 
 function getSampleTypeClass(sampleType?: string): string {
   if (!sampleType) return 'other'
-  const lower = sampleType.toLowerCase()
+  const lower = normalizeSampleType(sampleType).toLowerCase()
   if (lower === 'bacteria' || lower === 'phage' || lower === 'virus' || lower === 'fungi' || lower === 'plasmid' || lower === 'sample') {
     return lower
   }
@@ -569,6 +635,24 @@ function getLocationString(record: StrainRecord) {
 .action-btn-mini.locate:hover {
   background: #dbeafe;
   border-color: #2563eb;
+}
+
+.action-btn-mini.print:hover {
+  background: #ecfdf5;
+  color: #059669;
+}
+
+.phage-feature-pill {
+  display: inline-block;
+  margin-right: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  background: #f3e8ff;
+  color: #6d28d9;
+  border: 1px solid #e9d5ff;
+  white-space: nowrap;
 }
 
 .empty-placeholder {

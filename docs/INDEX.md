@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 38 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 39 份子文档）。
 
 ## 目录结构
 
@@ -43,6 +43,7 @@ docs/
 - [records/biobank/biobank_matching_upgrade_record.md](records/biobank/biobank_matching_upgrade_record.md) — 菌毒种库 6 卡片重构、配型谱、在线文档插件及腾讯文档扫码直连留档
 - [records/biobank/remote_sheet_db_capability_record.md](records/biobank/remote_sheet_db_capability_record.md) — 远程共享表格读写全链路复核与“在线数据库”能力实测记录
 - [records/biobank/label_print_integration.md](records/biobank/label_print_integration.md) — 斑马 GT820 标签打印系统整合与菌毒种库入库全链路打通记录
+- [records/biobank/strain_phage_split_ledger_and_intake.md](records/biobank/strain_phage_split_ledger_and_intake.md) — 菌株/噬菌体分离式台账及入库、标签打印全链路适配记录
 
 ### 3.2 噬菌体平台与生信流水线 (`records/phage_and_bio/`)
 

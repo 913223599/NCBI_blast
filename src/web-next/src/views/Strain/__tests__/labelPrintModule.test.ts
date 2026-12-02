@@ -83,6 +83,24 @@ describe('斑马标签打印系统与入库打通前端单元测试', () => {
             { type: 'datamatrix', x: 175, y: 53, size: 57, content: '{vial_id}' },
           ],
         },
+        {
+          id: 'phage_cryovial_2ml_dm',
+          name: '2mL 噬菌体冷冻管模板 (30x15mm · DM 码)',
+          is_custom: false,
+          media_spec_id: 'dual_30x15_g2',
+          fields: [
+            { key: 'name', label: '噬菌体名称', default: '副溶血弧菌噬菌体' },
+            { key: 'vial_id', label: '噬菌体编号', default: 'HJPV0001' },
+            { key: 'host', label: '宿主菌编号', default: 'HJBV0008' },
+            { key: 'titer', label: '效价', default: '2e10' },
+          ],
+          elements: [
+            { type: 'rect', x: 12, y: 4, w: 226, h: 110, thickness: 2, corner_radius: 8 },
+            { type: 'text', x: 20, y: 8, size: 15, content: '{name}' },
+            { type: 'text', x: 20, y: 53, size: 13, content: 'H:{host}' },
+            { type: 'datamatrix', x: 175, y: 53, size: 57, content: '{vial_id}' },
+          ],
+        },
       ],
     })
 
@@ -275,6 +293,63 @@ describe('斑马标签打印系统与入库打通前端单元测试', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="lp-confirm-send-print-btn"]').exists()).toBe(true)
 
+    wrapper.unmount()
+  })
+
+  it('5. 噬菌体记录映射避免纯英文重复、消隐空占位符并自动选中噬菌体模板', async () => {
+    const mappedPhage = strainRecordsToLabelRecords(
+      [
+        {
+          id: 'phg-rec-1',
+          name: 'HJPV0003',
+          accession: '',
+          species: 'Vibrio phage vB_VpaP_3',
+          strain: '',
+          sampleType: 'Phage',
+          sequenceType: 'DNA',
+          source: '海水',
+          host: 'HJBV0009',
+          country: '',
+          collectionDate: '2026-12-02',
+          sampleCode: 'HJPV0003',
+          boxId: 'HJPV-AA',
+          position: 'HJPV-AA-07~09',
+          metadata: {
+            phageOriginalCode: 'HP-03',
+            optimalHostCode: 'HJBV0009',
+            maxTiter: '3e10',
+          },
+          addedAt: '2026-12-02T12:00:00Z',
+        },
+      ],
+      true,
+    )
+    expect(mappedPhage).toHaveLength(3)
+    expect(mappedPhage[0]?.name).toBe('Vibrio phage vB_VpaP_3')
+    expect(mappedPhage[0]?.original_code).toBe('HP-03')
+    expect(mappedPhage[0]?.host).toBe('HJBV0009')
+    expect(mappedPhage[0]?.titer).toBe('3e10')
+    expect(mappedPhage[0]?.latin_name).not.toBe('Vibrio phage vB_VpaP_3')
+    expect(interpolateLabelText('H:{host} T:{titer}', {})).toBe('H: T:')
+
+    const strainStore = useStrainStore()
+    strainStore.openLabelPrintModal({
+      title: '噬菌体测试打印',
+      records: mappedPhage,
+      expandTubes: true,
+    })
+
+    const wrapper = mount(LabelPrintQuickModal)
+    await flushPromises()
+
+    await wrapper.find('[data-testid="qp-confirm-print-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockPrintLabelBatchRecords).toHaveBeenCalledWith(
+      expect.objectContaining({
+        template_id: 'phage_cryovial_2ml_dm',
+      }),
+    )
     wrapper.unmount()
   })
 })

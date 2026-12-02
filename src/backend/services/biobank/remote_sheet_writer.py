@@ -732,7 +732,8 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
             found_name_col = _find_header_index(headers, ("种名", "物种", "species", "name"))
             date_col = _find_header_index(headers, ("入库时间", "日期", "collection_date", "storage_date"))
             code_col = found_code_col if found_code_col is not None else 0
-            name_col = found_name_col if found_name_col is not None else 2
+            is_phage_headers = bool({"噬菌体原始编号", "毒株来源", "最适宿主菌编号"} & {str(h).strip() for h in headers})
+            name_col = found_name_col if found_name_col is not None else (4 if is_phage_headers else 2)
             cell_updates: List[CellUpdate] = []
             sheet_written: List[Dict[str, Any]] = []
             for item, row_idx, row_values in entries:
@@ -978,40 +979,45 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
         """在远端 `编码汇总` 工作表前两列查重并安全追加属名与属码，绝不触碰第 2 列及以后。"""
         if "编码汇总" not in existing_titles:
             return "summary_missing"
-        sum_live = db.read_sheet_live("编码汇总", max_cols=2)
+        sum_live = db.read_sheet_live("编码汇总", max_cols=3)
         if sum_live.get("truncated"):
             logger.warning("远端「编码汇总」行数超过单次扫描上限，跳过自动登记属码 %s。", code)
             return "summary_truncated"
         fmt_grid = list(sum_live.get("formatted_grid") or [])
         last_non_empty_row = -1
+        target_col = 1
         if fmt_grid:
             r0 = fmt_grid[0]
             r0_c0 = str(r0[0]).strip() if len(r0) > 0 else ""
             r0_c1 = str(r0[1]).strip() if len(r0) > 1 else ""
-            if r0_c0 or r0_c1:
+            r0_c2 = str(r0[2]).strip() if len(r0) > 2 else ""
+            if r0_c0 or r0_c1 or r0_c2:
                 last_non_empty_row = 0
+            if is_phage_genus_code(code) and ("噬菌体" in r0_c2 or "phage" in r0_c2.lower()):
+                target_col = 2
 
         for row_idx in range(1, len(fmt_grid)):
             row = fmt_grid[row_idx]
             c0 = str(row[0]).strip() if len(row) > 0 else ""
             c1 = str(row[1]).strip() if len(row) > 1 else ""
-            if c1.upper() == code:
+            c2 = str(row[2]).strip() if len(row) > 2 else ""
+            if c1.upper() == code or c2.upper() == code:
                 return "already_exists"
-            if c0 or c1:
+            if c0 or c1 or c2:
                 last_non_empty_row = row_idx
 
         target_r = last_non_empty_row + 1
         c0_live = db.read_cell_live("编码汇总", target_r, 0)
-        c1_live = db.read_cell_live("编码汇总", target_r, 1)
-        if str(c0_live.get("display") or "").strip() or str(c1_live.get("display") or "").strip():
-            logger.warning("编码汇总第 %d 行前两列已被占用，跳过写入防覆写。", target_r + 1)
+        ct_live = db.read_cell_live("编码汇总", target_r, target_col)
+        if str(c0_live.get("display") or "").strip() or str(ct_live.get("display") or "").strip():
+            logger.warning("编码汇总第 %d 行目标列已被占用，跳过写入防覆写。", target_r + 1)
             return "conflict_aborted"
 
         sum_res = db.batch_set_cells(
             "编码汇总",
             [
                 CellUpdate(row=target_r, col=0, value=str(genus_cn or "").strip()),
-                CellUpdate(row=target_r, col=1, value=code),
+                CellUpdate(row=target_r, col=target_col, value=code),
             ],
         )
         if not sum_res.ok:
