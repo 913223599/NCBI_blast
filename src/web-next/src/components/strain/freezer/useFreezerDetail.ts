@@ -4,6 +4,7 @@
  */
 import { computed, onMounted, onUnmounted, ref, toRaw, watch } from 'vue'
 import { useI18n } from '../../../locales'
+import { shouldSubmitOnEnter } from '../../../utils/ime'
 import {
   useStrainStore,
   type FreezerBox,
@@ -24,6 +25,13 @@ export interface EntryPositionPayload {
   boxId: string
   position: string
   selectedPositions?: string[]
+}
+
+export interface FocusLocationTarget {
+  shelfId?: string
+  cabinetId?: string
+  drawerId?: string
+  boxId?: string
 }
 
 export function useFreezerDetail() {
@@ -48,6 +56,12 @@ export function useFreezerDetail() {
   const isSelecting = ref(false)
   const selectionStartIdx = ref<number | null>(null)
   const selectedIndices = ref<Set<number>>(new Set())
+
+  // 架名与盒号内联改名状态
+  const editingCabinetId = ref<string | null>(null)
+  const editingCabinetName = ref('')
+  const editingBoxId = ref<string | null>(null)
+  const editingBoxName = ref('')
 
   const totalPositions = computed(() => {
     if (!strain.activeFreezer) return 0
@@ -251,6 +265,68 @@ export function useFreezerDetail() {
     }
   }
 
+  function focusLocation(loc?: FocusLocationTarget | null) {
+    updateBoxOccupancy()
+    const freezer = strain.activeFreezer
+    if (!freezer || !loc) {
+      navigateToLevel('shelf')
+      return
+    }
+
+    let shelf = loc.shelfId ? freezer.shelves.find((s) => s.id === loc.shelfId) || null : null
+    let cabinet = shelf && loc.cabinetId ? shelf.cabinets.find((c) => c.id === loc.cabinetId) || null : null
+    let drawer = cabinet && loc.drawerId ? cabinet.drawers.find((d) => d.id === loc.drawerId) || null : null
+
+    if (!shelf && loc.boxId) {
+      for (const s of freezer.shelves) {
+        for (const c of s.cabinets) {
+          for (const d of c.drawers) {
+            if (d.boxes.some((b) => b.id === loc.boxId)) {
+              shelf = s
+              cabinet = c
+              drawer = d
+              break
+            }
+          }
+          if (drawer) break
+        }
+        if (drawer) break
+      }
+    }
+
+    if (!shelf) {
+      navigateToLevel('shelf')
+      return
+    }
+
+    selectedShelf.value = shelf
+    if (!cabinet) {
+      selectedCabinet.value = null
+      selectedDrawer.value = null
+      activeBoxId.value = ''
+      currentLevel.value = 'cabinet'
+      return
+    }
+
+    selectedCabinet.value = cabinet
+    if (!drawer) {
+      selectedDrawer.value = null
+      activeBoxId.value = ''
+      currentLevel.value = 'drawer'
+      return
+    }
+
+    selectedDrawer.value = drawer
+    hoveredSample.value = null
+    selectedIndices.value.clear()
+    currentLevel.value = 'box'
+    if (loc.boxId && drawer.boxes.some((b) => b.id === loc.boxId)) {
+      activeBoxId.value = loc.boxId
+    } else {
+      activeBoxId.value = drawer.boxes[0]?.id || ''
+    }
+  }
+
   function handlePositionLeftClick(position: FreezerBoxPosition, box: FreezerBox) {
     if (selectedIndices.value.size > 1) return
 
@@ -445,6 +521,57 @@ export function useFreezerDetail() {
     appStore.showNotification('添加层功能开发中', 'info')
   }
 
+  function startCabinetRename(cabinet: FreezerCabinet) {
+    editingCabinetId.value = cabinet.id
+    editingCabinetName.value = cabinet.name
+  }
+
+  function cancelCabinetRename() {
+    editingCabinetId.value = null
+    editingCabinetName.value = ''
+  }
+
+  function saveCabinetRename(cabinet: FreezerCabinet, ev?: Event) {
+    if (ev instanceof KeyboardEvent && !shouldSubmitOnEnter(ev)) return
+    if (!strain.activeFreezer || !selectedShelf.value) return
+    const clean = editingCabinetName.value.trim()
+    if (!clean) return
+    if (strain.renameCabinet(strain.activeFreezer.id, selectedShelf.value.id, cabinet.id, clean)) {
+      appStore.showNotification(`已更新冻存架名为“${clean}”`, 'success')
+      cancelCabinetRename()
+    }
+  }
+
+  function startBoxRename(box: FreezerBox) {
+    editingBoxId.value = box.id
+    editingBoxName.value = box.name
+  }
+
+  function cancelBoxRename() {
+    editingBoxId.value = null
+    editingBoxName.value = ''
+  }
+
+  function saveBoxRename(box: FreezerBox, ev?: Event) {
+    if (ev instanceof KeyboardEvent && !shouldSubmitOnEnter(ev)) return
+    if (!strain.activeFreezer || !selectedShelf.value || !selectedCabinet.value || !selectedDrawer.value) return
+    const clean = editingBoxName.value.trim()
+    if (!clean) return
+    if (
+      strain.renameBox(
+        strain.activeFreezer.id,
+        selectedShelf.value.id,
+        selectedCabinet.value.id,
+        selectedDrawer.value.id,
+        box.id,
+        clean,
+      )
+    ) {
+      appStore.showNotification(`已更新冻存盒号为“${clean}”`, 'success')
+      cancelBoxRename()
+    }
+  }
+
   watch(
     () => strain.activeFreezerId,
     () => {
@@ -518,5 +645,16 @@ export function useFreezerDetail() {
     editFreezer,
     handleFreezerUpdated,
     addShelf,
+    focusLocation,
+    editingCabinetId,
+    editingCabinetName,
+    startCabinetRename,
+    saveCabinetRename,
+    cancelCabinetRename,
+    editingBoxId,
+    editingBoxName,
+    startBoxRename,
+    saveBoxRename,
+    cancelBoxRename,
   }
 }

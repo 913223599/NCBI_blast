@@ -1,6 +1,7 @@
 import type { Ref } from 'vue'
 import { getBridge } from '../../bridge'
 import { safeDeepClone } from '../../utils/clone'
+import { applyGenusPrefixToRackBoxes } from './freezerNaming'
 import type { Freezer, StrainRecord } from './types'
 import { createLogger } from '../../utils/logger'
 
@@ -60,6 +61,95 @@ export function useFreezerActions(state: FreezerActionState) {
     } catch (e) {
       _log.debug('删除冰箱异常:', e)
     }
+  }
+
+  function rebuildLocationMap(targetFreezers: Freezer[]) {
+    const locMap: Record<string, string> = {}
+    targetFreezers.forEach((f) => {
+      const fId = String(f.id || '').trim().toLowerCase()
+      const fName = f.name || '未知冰箱'
+      f.shelves?.forEach((s) => {
+        const sName = s.name || '未知层'
+        s.cabinets?.forEach((c) => {
+          c.drawers?.forEach((d) => {
+            const dName = d.name || '未知抽屉'
+            d.boxes?.forEach((b) => {
+              const bId = String(b.id || '').trim().toLowerCase()
+              const bName = b.name || '未知盒子'
+              const compositeKey = `${fId}|${bId}`
+              const fullPath = `${fName} / ${sName} / ${dName} / ${bName}`
+              locMap[bId] = fullPath
+              locMap[compositeKey] = fullPath
+            })
+          })
+        })
+      })
+    })
+    state.locationMap.value = locMap
+  }
+
+  function renameCabinet(
+    freezerId: string,
+    shelfId: string,
+    cabinetId: string,
+    newName: string,
+    syncBoxPrefix = false,
+  ): boolean {
+    const cleanName = newName.trim()
+    if (!cleanName) return false
+    const freezer = freezers.value.find((f) => f.id === freezerId)
+    if (!freezer) return false
+    const shelf = freezer.shelves.find((s) => s.id === shelfId)
+    if (!shelf) return false
+    const cabinet = shelf.cabinets.find((c) => c.id === cabinetId)
+    if (!cabinet) return false
+
+    cabinet.name = cleanName
+    if (syncBoxPrefix) {
+      applyGenusPrefixToRackBoxes(cabinet, cleanName)
+    }
+    freezer.updatedAt = new Date().toISOString()
+    freezers.value = [...freezers.value]
+    rebuildLocationMap(freezers.value)
+    try {
+      getBridge().db_save_freezer(freezer)
+    } catch (e) {
+      _log.debug('重命名冻存架持久化异常:', e)
+    }
+    return true
+  }
+
+  function renameBox(
+    freezerId: string,
+    shelfId: string,
+    cabinetId: string,
+    drawerId: string,
+    boxId: string,
+    newName: string,
+  ): boolean {
+    const cleanName = newName.trim()
+    if (!cleanName) return false
+    const freezer = freezers.value.find((f) => f.id === freezerId)
+    if (!freezer) return false
+    const shelf = freezer.shelves.find((s) => s.id === shelfId)
+    if (!shelf) return false
+    const cabinet = shelf.cabinets.find((c) => c.id === cabinetId)
+    if (!cabinet) return false
+    const drawer = cabinet.drawers.find((d) => d.id === drawerId)
+    if (!drawer) return false
+    const box = drawer.boxes.find((b) => b.id === boxId)
+    if (!box) return false
+
+    box.name = cleanName
+    freezer.updatedAt = new Date().toISOString()
+    freezers.value = [...freezers.value]
+    rebuildLocationMap(freezers.value)
+    try {
+      getBridge().db_save_freezer(freezer)
+    } catch (e) {
+      _log.debug('重命名冻存盒持久化异常:', e)
+    }
+    return true
   }
 
   function updatePositionOccupancy(
@@ -199,6 +289,8 @@ export function useFreezerActions(state: FreezerActionState) {
     addFreezer,
     updateFreezer,
     removeFreezer,
+    renameCabinet,
+    renameBox,
     updatePositionOccupancy,
     refreshFreezerOccupancy,
   }

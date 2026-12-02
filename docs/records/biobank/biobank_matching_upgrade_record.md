@@ -85,7 +85,22 @@
   - 405 根因系 `src/web-next/src/bridge/domains/biobankPreservation.ts` 误用连字符 `/api/other-tools/...`（后端 `routes/other_tools.py` 前缀为下划线 `/api/other_tools/...`），导致请求落入 `lan_share.py` SPA `GET` 通配路由；现已修正并显式提示序列提取失败，`tests/test_biobank_preservation_workflow.py` 改走 `other_tools.router` 防回归。
   - 新建 `src/web-next/src/utils/dialogHelper.ts`（`isConnected` 守卫 + jsdom 兼容回退），覆盖全仓全部 10 个原生 `<dialog>` 组件并为 `<KeepAlive>` 下 8 个弹窗接入 `onActivated` 自动弹出；确认控制台 `Insecure Content-Security-Policy` 仅开发态 Vite HMR 所需，打包态已收紧且不弹出警告。
 
-## 8. 阶段门禁与实测验收汇总表
+## 8. 冰箱 3D 交互动画系统（Three.js 纯代码建模）
+- **3D 建模与弹簧级联动画引擎（`src/web-next/src/components/strain/freezer3d/`）**：
+  - `types.ts` & `animationEngine.ts`：建立 `gallery -> door_open -> rack_pulled -> box_open` 四段式物理状态机（`computeFreezer3DTransition`）、指数阻尼 `damp`/`dampAngle`、`prefers-reduced-motion` 无障碍支持及 2 台只读演示冰箱生成器（`createDemoFreezers`）。
+  - `textureFactory.ts` & `geometryBuilders.ts`：纯 Canvas 程序化纹理（LCD 屏/架标牌/盒标签/地面）与按真实 `Freezer -> shelves -> cabinets -> drawers -> boxes -> positions` 数据 1:1 动态建模；共享几何材质，按需以 `InstancedMesh` 渲染冻存管并按 `sampleType` 着色，含 <= 1.0 Hz 高亮脉冲与 `DisposableBag` 显存释放。
+  - `Freezer3DSceneController.ts`：实现展厅左右滑动切柜、内外门联锁开合、不锈钢冻存架抽拉、冻存盒飞出掀盖、自动视角聚焦与拖拽微调、Raycaster 精准拾取及按需停帧。
+- **舞台与工作台双向联动**：
+  - `Freezer3DStage.vue` & `freezer3d.css`：默认于 `StorageModule.vue` 启用 3D 视图（保留 2D 网格切换及 `1/2` 快捷键），无真实冰箱时展空态并提供带「演示预览 · 非真实库存」水印的可选体验；无 WebGL 环境降级切换 2D；`<KeepAlive>` 失活自动停帧，悬停与点击连通 `SampleDetailDialog` / `SampleEntryDialog`。
+  - `StrainSidebar.vue`、`FreezerDetailPanel.vue`、`useFreezerDetail.ts`：支持从搜索结果点击「定位」动画直达目标冻存管，以及从 3D 框跳转 2D 盒网格。
+  - `freezer3d.test.ts`、`resources/help/strain_bank.md`、`KeyboardShortcutsHelp.vue` 同步补充单测与操作说明。
+- **3D 建模精细化、单层抽屉选盒与空白处回退升级**：
+  - **五段式交互状态机与单层抽屉展示**：`types.ts` 与 `animationEngine.ts` 新增 `drawer_pulled` 阶段及 `pull_drawer` / `push_drawer` / `step_back` 动作，并导出 `resolveSceneClickIntent` 统一判定画布点选与空白处/外围回退上一步（区分拖拽与点击，支持 `box_open -> drawer_pulled -> rack_pulled -> door_open -> gallery` 逐级平滑收回）。
+  - **防误触门禁、零干涉展盒与并发换架切盒**：`Freezer3DSceneController.ts` 按当前阶段动态裁剪 Raycaster 拾取集（未抽出架前绝不识别内部抽屉与冻存盒），通过 `computeBoxShowcaseLayout` 与 `computeBoxArcLift` 确保展示盒在抽屉最前端留足净空并沿抛物弧线越过相邻盒；切换冻存架/抽屉/盒时旧件快速归位与新件拉出并行执行，同时绝热内门按层级联延迟开启。
+  - **BufferGeometry 合并与渲染性能优化**：新增 `geometryMergeUtils.ts` 合并机身、门体内衬绝热凸台、架体、U 型抽屉托盘、带加强筋盒盖及凹腔盒体，配合关门时 `interiorGroup.visible = false` 剔除、架未抽出时 `InstancedMesh` 静态代理、抽出后按需生成抽屉标签、共享指示灯材质及单盏共享腔灯、取消每帧 `updateMatrixWorld(true)` 并收紧阴影视锥，将场景 DrawCall 从千级压低至百级以内。
+  - **新编码迁移、改名持久化与铭牌防遮挡升级**：新建 `freezerNaming.ts` 与 `actions-freezer.ts` `renameCabinet`/`renameBox`，统一切换至 `<冰箱>-L<层>-R<架>` 冻存架、两位字母盒号（`AA..ZZ`/`<属码>-AA`）及 `10x10`（`01~100`）标准孔位并迁移 `database/strain.db` 既有 `A1~A4`；`geometryBuilders.ts` 划定架顶独立铭牌帽头区间（`headerBottomY`）彻底消除对顶层托盘的遮挡，并增加真空泄压阀、螺旋调平脚、双道门封、内门转轴拨锁及旋盖管帽冠等细节；`Freezer3DSceneController.ts` 实现切柜自动平滑聚焦与原地贴图无闪烁更新；`Freezer3DStage.vue` 与 `FreezerDetailPanel.vue` 增设可收起右侧快捷栏与架/盒内联改名。
+
+## 9. 阶段门禁与实测验收汇总表
 
 | 阶段 | Ruff (`src tests`) | Pyright (`ci` / 全仓) | 后端 Pytest | 前端 Lint / Vitest / Build | 备注 |
 | --- | --- | --- | --- | --- | --- |
@@ -100,3 +115,4 @@
 | v2.4.0 保藏台 | All passed | 0 err / 0 err, 17 warn | offline: 409 passed (236.58s) | Lint 0 / 42 files, 199 tests / 19.08s | `SMBS0017` 命中空缺，未写回远端 |
 | v2.5.0 词典预检 | All passed | 0 err / 0 err, 17 warn | offline: 414 passed (252.60s) + 自愈 10 passed (4.49s) | Lint 0 / 42 files, 205 tests / 18.27s | `--preflight-json` 70ms；469 有效菌株 |
 | v2.5.1 清理加固 | All passed | 0 err / 0 err, 17 warn | offline: 415 passed (253.18s) | Lint 0 / 41 files, 206 tests / 19.03s | 清理 34 空壳、删 18 旧文件、修 405 与弹窗 |
+| v2.6.0 3D与编码 | All passed | 0 err / 0 err, 17 warn | 卫生+安全+分层 34 passed (14.04s) | Lint 0 / 43 files, 224 tests / 18.56s | 3D精细建模、五段物理交互、新架盒编码与改名 |

@@ -13,32 +13,28 @@
             <span class="desc">添加新冰箱</span>
           </div>
           <div class="shortcut-item">
-            <span class="keys"><kbd>Ctrl</kbd> + <kbd>I</kbd></span>
-            <span class="desc">批量导入样本</span>
-          </div>
-          <div class="shortcut-item">
-            <span class="keys"><kbd>Ctrl</kbd> + <kbd>S</kbd></span>
-            <span class="desc">保存数据（自动）</span>
+            <span class="keys"><kbd>Ctrl</kbd> + <kbd>H</kbd></span>
+            <span class="desc">打开快捷键帮助</span>
           </div>
           <div class="shortcut-item">
             <span class="keys"><kbd>Esc</kbd></span>
-            <span class="desc">关闭对话框</span>
+            <span class="desc">关闭弹窗或逐级收起盒/架/门</span>
           </div>
         </div>
 
         <div class="shortcut-group">
-          <h4>导航快捷键</h4>
+          <h4>导航与 3D 视图快捷键</h4>
           <div class="shortcut-item">
             <span class="keys"><kbd>1</kbd></span>
-            <span class="desc">切换到冰箱详情视图</span>
+            <span class="desc">切换 2D 平面视图</span>
           </div>
           <div class="shortcut-item">
             <span class="keys"><kbd>2</kbd></span>
-            <span class="desc">切换到 3D 视图</span>
+            <span class="desc">切换 3D 交互视图</span>
           </div>
           <div class="shortcut-item">
-            <span class="keys"><kbd>3</kbd></span>
-            <span class="desc">切换到统计分析</span>
+            <span class="keys"><kbd>←</kbd> / <kbd>→</kbd></span>
+            <span class="desc">在 3D 视图左右切换冰箱</span>
           </div>
         </div>
 

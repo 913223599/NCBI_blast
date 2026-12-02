@@ -130,6 +130,15 @@
             {{ group.positions[0] }}
           </div>
         </div>
+        <button
+          v-if="group.main.freezerId && group.main.boxId"
+          type="button"
+          class="btn-locate-sample"
+          title="在 3D 冰箱中定位"
+          @click.stop="emit('locateSample', group.main)"
+        >
+          定位
+        </button>
       </div>
     </div>
 
@@ -151,7 +160,7 @@ const strain = useStrainStore()
 const appStore = useAppStore()
 const confirmDialog = useConfirmDialog()
 
-const emit = defineEmits(['addFreezer', 'sampleClick'])
+const emit = defineEmits(['addFreezer', 'sampleClick', 'locateSample'])
 
 const viewMode = ref<'freezers' | 'samples'>('freezers')
 const searchKeyword = ref('')
@@ -698,6 +707,31 @@ function getLocationPath(record: StrainRecord): string {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.btn-locate-sample {
+  flex-shrink: 0;
+  align-self: center;
+  padding: 4px 8px;
+  border: 1px solid #bfdbfe;
+  border-radius: 6px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-locate-sample:hover {
+  background: #dbeafe;
+  border-color: #93c5fd;
+}
+
+.btn-locate-sample:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
 }
 
 </style>

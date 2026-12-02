@@ -1,6 +1,7 @@
 import type { Ref } from 'vue'
 import { getBridge, onEvent } from '../../bridge'
 import { createLogger } from '../../utils/logger'
+import { migrateLegacyFreezerNaming } from './freezerNaming'
 import type { Freezer, StrainRecord } from './types'
 
 const _log = createLogger('StrainSync')
@@ -96,7 +97,19 @@ export function useSyncActions(
 
             if (data.freezers) {
               _log.debug('[Sync] 收到后端冰箱结构更新，准备同步数据...')
-              freezers.value = data.freezers
+              const nextFreezers: Freezer[] = []
+              for (const rawFreezer of data.freezers) {
+                const { freezer: normalized, migrated } = migrateLegacyFreezerNaming(rawFreezer)
+                nextFreezers.push(normalized)
+                if (migrated) {
+                  try {
+                    bridge.db_save_freezer(normalized)
+                  } catch (saveErr) {
+                    _log.debug('自动迁移旧冰箱编码保存异常:', saveErr)
+                  }
+                }
+              }
+              freezers.value = nextFreezers
             }
 
             if (data.records) {

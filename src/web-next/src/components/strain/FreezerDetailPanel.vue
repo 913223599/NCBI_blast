@@ -161,7 +161,39 @@
               </div>
               
               <div class="card-info">
-                <div class="card-title">{{ cabinet.name }}</div>
+                <div v-if="editingCabinetId === cabinet.id" class="inline-rename-row" @click.stop>
+                  <input
+                    v-model="editingCabinetName"
+                    type="text"
+                    class="inline-rename-input"
+                    maxlength="32"
+                    @keydown.enter="saveCabinetRename(cabinet, $event)"
+                  />
+                  <button
+                    type="button"
+                    class="inline-rename-btn"
+                    @click.stop="saveCabinetRename(cabinet)"
+                  >
+                    保存
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-rename-cancel"
+                    @click.stop="cancelCabinetRename"
+                  >
+                    取消
+                  </button>
+                </div>
+                <div v-else class="card-title inline-title-bar">
+                  <span>{{ cabinet.name }}</span>
+                  <button
+                    type="button"
+                    class="inline-edit-trigger"
+                    @click.stop="startCabinetRename(cabinet)"
+                  >
+                    改名
+                  </button>
+                </div>
                 <div class="card-stats">
                   {{ cabinet.drawers.length }} 抽屉 ·
                   <span class="usage-badge" :class="getUsageLevel(getCabinetUsage(selectedShelf.id, cabinet))">
@@ -264,7 +296,39 @@
             <!-- 当前选中的冻存盒详情 -->
             <div v-if="activeBox" class="active-box-container">
               <div class="box-header">
-                <h3 class="box-name">{{ activeBox.name }}</h3>
+                <div v-if="editingBoxId === activeBox.id" class="inline-rename-row">
+                  <input
+                    v-model="editingBoxName"
+                    type="text"
+                    class="inline-rename-input"
+                    maxlength="32"
+                    @keydown.enter="saveBoxRename(activeBox, $event)"
+                  />
+                  <button
+                    type="button"
+                    class="inline-rename-btn"
+                    @click="saveBoxRename(activeBox)"
+                  >
+                    保存
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-rename-cancel"
+                    @click="cancelBoxRename"
+                  >
+                    取消
+                  </button>
+                </div>
+                <div v-else class="inline-title-bar">
+                  <h3 class="box-name">{{ activeBox.name }}</h3>
+                  <button
+                    type="button"
+                    class="inline-edit-trigger"
+                    @click="startBoxRename(activeBox)"
+                  >
+                    修改盒号
+                  </button>
+                </div>
                 <div class="box-header-stats">
                   <span class="box-spec">{{ activeBox.rows }} × {{ activeBox.cols }} ({{ activeBox.rows * activeBox.cols }}位)</span>
                   <span class="usage-badge" :class="getUsageLevel(getBoxUsage(selectedShelf?.id, selectedCabinet?.id, selectedDrawer?.id, activeBox))">
@@ -394,8 +458,12 @@ const {
   getFilteredMetadata, translateMetadataKey, navigateToLevel,
   handlePositionLeftClick, handlePositionMouseDown, handlePositionMouseEnter,
   handleGlobalMouseUp, clearSelection, handleSampleSaved,
-  editFreezer, handleFreezerUpdated, addShelf,
+  editFreezer, handleFreezerUpdated, addShelf, focusLocation,
+  editingCabinetId, editingCabinetName, startCabinetRename, saveCabinetRename, cancelCabinetRename,
+  editingBoxId, editingBoxName, startBoxRename, saveBoxRename, cancelBoxRename,
 } = useFreezerDetail()
+
+defineExpose({ focusLocation })
 </script>
 
 <style scoped src="./freezer/freezerDetail.css"></style>
@@ -421,5 +489,40 @@ const {
   border-radius: 14px;
   background: #eff6ff;
   color: #2563eb;
+}
+
+.inline-title-bar,
+.inline-rename-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.inline-edit-trigger,
+.inline-rename-btn,
+.inline-rename-cancel {
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+}
+
+.inline-rename-btn {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
+.inline-rename-input {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid #93c5fd;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  min-width: 110px;
 }
 </style>

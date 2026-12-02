@@ -3,9 +3,12 @@
  * StorageModule - 保藏与冰箱拓扑工作区
  * 整合左侧冰箱/样本侧边栏、右侧四级物理拓扑面板与快捷键支持。
  */
-import { onActivated, onDeactivated, onMounted, onUnmounted, ref } from 'vue'
+import { nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref } from 'vue'
 import AddFreezerDialog from '../../../../components/strain/AddFreezerDialog.vue'
 import FreezerDetailPanel from '../../../../components/strain/FreezerDetailPanel.vue'
+import Freezer3DStage, {
+  type LocateSampleTarget,
+} from '../../../../components/strain/freezer3d/Freezer3DStage.vue'
 import KeyboardShortcutsHelp from '../../../../components/strain/KeyboardShortcutsHelp.vue'
 import StrainSidebar from '../../../../components/strain/StrainSidebar.vue'
 import { useI18n } from '../../../../locales'
@@ -14,8 +17,12 @@ import { useStrainStore, type StrainRecord } from '../../../../stores/strain'
 const { t } = useI18n()
 const strain = useStrainStore()
 
+const viewMode = ref<'3d' | '2d'>('3d')
 const showAddDialog = ref(false)
 const showShortcutsHelp = ref(false)
+const freezerDetailRef = ref<InstanceType<typeof FreezerDetailPanel> | null>(null)
+const freezer3dStageRef = ref<InstanceType<typeof Freezer3DStage> | null>(null)
+const pending3DTarget = ref<LocateSampleTarget | null>(null)
 
 function handleFreezerAdded(freezerId: string): void {
   strain.setActiveFreezer(freezerId)
@@ -23,6 +30,43 @@ function handleFreezerAdded(freezerId: string): void {
 
 function handleSampleClick(record: StrainRecord): void {
   strain.setActiveRecord(record)
+}
+
+async function handleLocateSample(record: StrainRecord): Promise<void> {
+  if (!record.freezerId || !record.boxId) {
+    strain.setActiveRecord(record)
+    return
+  }
+
+  const target: LocateSampleTarget = {
+    freezerId: record.freezerId,
+    shelfId: record.shelfId,
+    cabinetId: record.cabinetId,
+    drawerId: record.drawerId,
+    boxId: record.boxId,
+    position: record.position,
+  }
+
+  viewMode.value = '3d'
+  await nextTick()
+  if (freezer3dStageRef.value) {
+    freezer3dStageRef.value.locateSample(target)
+  } else {
+    pending3DTarget.value = target
+  }
+}
+
+async function handleSwitchTo2D(location?: {
+  shelfId?: string
+  cabinetId?: string
+  drawerId?: string
+  boxId?: string
+}): Promise<void> {
+  viewMode.value = '2d'
+  await nextTick()
+  if (location) {
+    freezerDetailRef.value?.focusLocation(location)
+  }
 }
 
 function handleKeyboard(e: KeyboardEvent): void {
@@ -45,9 +89,22 @@ function handleKeyboard(e: KeyboardEvent): void {
     showShortcutsHelp.value = true
     return
   }
+  if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (e.key === '1') {
+      viewMode.value = '2d'
+      return
+    }
+    if (e.key === '2') {
+      viewMode.value = '3d'
+      return
+    }
+  }
   if (e.key === 'Escape') {
-    showAddDialog.value = false
-    showShortcutsHelp.value = false
+    if (showAddDialog.value || showShortcutsHelp.value) {
+      showAddDialog.value = false
+      showShortcutsHelp.value = false
+      e.stopImmediatePropagation()
+    }
   }
 }
 
@@ -86,7 +143,11 @@ onUnmounted(() => {
 
 <template>
   <div class="storage-module">
-    <StrainSidebar @addFreezer="showAddDialog = true" @sampleClick="handleSampleClick" />
+    <StrainSidebar
+      @addFreezer="showAddDialog = true"
+      @sampleClick="handleSampleClick"
+      @locateSample="handleLocateSample"
+    />
 
     <section class="storage-main" :aria-label="t('strain.workspace_aria')">
       <div class="storage-toolbar">
@@ -105,7 +166,29 @@ onUnmounted(() => {
         </div>
 
         <div class="toolbar-right">
-          <span class="shortcuts-hint">Ctrl+N 添加冰箱 | Ctrl+H 快捷键 | Esc 关闭弹窗</span>
+          <div class="view-mode-switch" role="group" aria-label="视图模式切换">
+            <button
+              type="button"
+              class="view-switch-btn"
+              :class="{ active: viewMode === '3d' }"
+              data-testid="storage-view-3d-btn"
+              :aria-pressed="viewMode === '3d'"
+              @click="viewMode = '3d'"
+            >
+              3D 视图
+            </button>
+            <button
+              type="button"
+              class="view-switch-btn"
+              :class="{ active: viewMode === '2d' }"
+              data-testid="storage-view-2d-btn"
+              :aria-pressed="viewMode === '2d'"
+              @click="viewMode = '2d'"
+            >
+              2D 视图
+            </button>
+          </div>
+          <span class="shortcuts-hint">Ctrl+N 添加 | 1 2D / 2 3D | Ctrl+H 快捷键 | Esc 回退</span>
           <button
             type="button"
             class="wb-btn-outline"
@@ -117,8 +200,18 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <div class="storage-body">
-        <FreezerDetailPanel />
+      <div class="storage-body" :class="{ 'is-3d': viewMode === '3d' }">
+        <KeepAlive>
+          <Freezer3DStage
+            v-if="viewMode === '3d'"
+            ref="freezer3dStageRef"
+            :initial-target="pending3DTarget"
+            @switch-to-2d="handleSwitchTo2D"
+            @request-add-freezer="showAddDialog = true"
+            @clear-initial-target="pending3DTarget = null"
+          />
+          <FreezerDetailPanel v-else ref="freezerDetailRef" />
+        </KeepAlive>
       </div>
     </section>
 
@@ -190,10 +283,55 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
+.view-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  gap: 2px;
+}
+
+.view-switch-btn {
+  min-block-size: 26px;
+  min-inline-size: 58px;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #475569;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.view-switch-btn:hover {
+  color: #0f172a;
+}
+
+.view-switch-btn.active {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.view-switch-btn:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+
 .storage-body {
   flex: 1;
   min-height: 0;
   overflow: auto;
   padding: 16px 20px;
+}
+
+.storage-body.is-3d {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 12px 16px;
 }
 </style>

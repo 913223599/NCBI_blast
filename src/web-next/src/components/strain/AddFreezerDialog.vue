@@ -50,7 +50,7 @@
                 </div>
                 <div class="stat-item">
                   <span class="stat-value">{{ shelvesCount * cabinetsPerShelf }}</span>
-                  <span class="stat-label">柜</span>
+                  <span class="stat-label">冻存架</span>
                 </div>
                 <div class="stat-item">
                   <span class="stat-value">{{ shelvesCount * cabinetsPerShelf * drawersPerCabinet }}</span>
@@ -82,7 +82,7 @@
                     />
                   </div>
                   <div class="form-group">
-                    <label>每层柜数</label>
+                    <label>每层冻存架数</label>
                     <input
                       v-model.number="cabinetsPerShelf"
                       type="number"
@@ -92,7 +92,7 @@
                     />
                   </div>
                   <div class="form-group">
-                    <label>每柜抽屉数</label>
+                    <label>每架抽屉数</label>
                     <input
                       v-model.number="drawersPerCabinet"
                       type="number"
@@ -177,6 +177,11 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useStrainStore } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
+import {
+  formatBoxCode,
+  formatRackCode,
+  generateBoxPositions,
+} from '../../stores/strain/freezerNaming'
 import AppIcon from '../common/AppIcon.vue'
 
 const strain = useStrainStore()
@@ -190,13 +195,13 @@ const form = ref({
   location: ''
 })
 
-const shelvesCount = ref(3)
+const shelvesCount = ref(4)
 const cabinetsPerShelf = ref(4)
-const drawersPerCabinet = ref(10)
-const boxesPerDrawer = ref(5) // 默认每抽屉5个冻存盒
-const defaultBoxSize = ref<'9x9' | '10x10' | 'custom'>('9x9')
-const customBoxRows = ref(9)
-const customBoxCols = ref(9)
+const drawersPerCabinet = ref(5)
+const boxesPerDrawer = ref(5)
+const defaultBoxSize = ref<'9x9' | '10x10' | 'custom'>('10x10')
+const customBoxRows = ref(10)
+const customBoxCols = ref(10)
 
 // 下拉框状态
 const isOpen = ref(false)
@@ -247,51 +252,36 @@ function getTotalBoxes(): number {
   return shelvesCount.value * cabinetsPerShelf.value * drawersPerCabinet.value * boxesPerDrawer.value
 }
 
-function generateBoxPositions(rows: number, cols: number) {
-  const positions = []
-  const rowLabels = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
-  
-  for (let r = 0; r < rows; r++) {
-    for (let c = 1; c <= cols; c++) {
-      positions.push({
-        row: r,
-        col: c,
-        label: `${rowLabels[r]}${c}`,
-        occupied: false
-      })
-    }
-  }
-  return positions
-}
-
 function handleConfirm() {
   if (!canSubmit.value) return
 
   const { rows, cols } = getBoxDimensions()
-  
+  const freezerName = form.value.name.trim()
+
   type FreezerShelves = Parameters<typeof strain.addFreezer>[0]['shelves']
   type FreezerShelfItem = FreezerShelves[number]
   type FreezerCabinetItem = FreezerShelfItem['cabinets'][number]
   type FreezerDrawerItem = FreezerCabinetItem['drawers'][number]
   type FreezerBoxItem = FreezerDrawerItem['boxes'][number]
 
-  // 创建冰箱结构
+  // 按实验室新规范生成：冻存架 <冰箱>-L<层>-R<架>，冻存盒按架内两位字母 AA..ZZ 顺延，孔位 01..100
   const shelves: FreezerShelves = []
   for (let s = 1; s <= shelvesCount.value; s++) {
     const cabinets: FreezerCabinetItem[] = []
     for (let c = 1; c <= cabinetsPerShelf.value; c++) {
       const drawers: FreezerDrawerItem[] = []
+      let rackBoxIndex = 0
       for (let d = 1; d <= drawersPerCabinet.value; d++) {
         const boxes: FreezerBoxItem[] = []
-        // 每个抽屉可以放置多个冻存盒
         for (let b = 1; b <= boxesPerDrawer.value; b++) {
           const box: FreezerBoxItem = {
             id: `box_${s}_${c}_${d}_${b}`,
-            name: `Box-${String(s).padStart(2, '0')}-${String(c).padStart(2, '0')}-${String(d).padStart(2, '0')}-${String(b).padStart(2, '0')}`,
+            name: formatBoxCode(rackBoxIndex),
             rows,
             cols,
             positions: generateBoxPositions(rows, cols)
           }
+          rackBoxIndex += 1
           boxes.push(box)
         }
         drawers.push({
@@ -302,7 +292,7 @@ function handleConfirm() {
       }
       cabinets.push({
         id: `cabinet_${s}_${c}`,
-        name: `柜-${String(c).padStart(2, '0')}`,
+        name: formatRackCode(freezerName, s, c),
         drawers
       })
     }
@@ -313,9 +303,8 @@ function handleConfirm() {
     })
   }
 
-  // 创建冰箱
   const freezer = strain.addFreezer({
-    name: form.value.name.trim(),
+    name: freezerName,
     model: form.value.model.trim() || '未指定',
     location: form.value.location.trim() || '未指定',
     shelves
