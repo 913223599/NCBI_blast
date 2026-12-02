@@ -159,3 +159,30 @@
 - **单测扩充与局部检查**：
   - `preservationWorkbench.test.ts` 新增 Test 8~10（物理映射改选与冲突拦截、BLAST 回写与 3D 巡览派发、生工 16S 已保藏回标与全选防重、`LegacyClaimModal` 原生弹窗与认领流程）；`freezer3d.test.ts` 新增 Test 22~23（`parseTubeSlotLabels` 区间展开与 `refreshFreezerOccupancy` 按逻辑盒名标记 3 孔、`resolveHighlightSlotLabels` 3 孔同步高亮、`Freezer3DStage.startBatchTour` 多盒/多株切换芯片与按钮 `type="button"` 校验）。
   - 局部校验：11 个改动前端文件 ESLint 0 errors，`vue-tsc --noEmit` 0 errors；`vitest run src/views/Strain/__tests__/ src/components/strain/freezer3d/__tests__/freezer3d.test.ts` 共 5 套件 53 tests 全部通过。
+
+## 13. 台账勾选冲突修复、全站快捷多选与冻存盒挪盒全链路升级
+- **台账勾选打开详情冲突修复与全站快捷多选**：
+  - `StrainListTable.vue` 建立独立于 `activeId` 的 `selectionAnchorId` 连续选锚点，移除复选框点击回调中触发 `rowClick` 的冲突逻辑，并在主行与备份行 `<td class="col-checkbox">` 拦截冒泡；同时识别 `Shift`/`Ctrl`/`Meta` 行点击走范围/多选路径而不弹出 `SampleDetailDialog`，仅无修饰键普通点击行内容区触发详情打开，并在表头新增三态全选复选框。
+  - `actions-records.ts` 扩展 `invertSelection`、`selectByIds` 与 `selectSameBoxRecords`，协同 `StrainListToolbar.vue` / `StrainListContainer.vue` 提供「反选 / 未入冰箱 / 已入冰箱 / 选同盒 / 清空」快捷多选。
+  - `BlastResultsTable.vue`、`useSangonPipeline.ts` 与 `Sangon16SPipelineModule.vue` 同步补齐 `Shift` 范围连续勾选、`@click.stop` 防冒泡以及「选>=97% / 选未保藏 / 反选 / 清空」快捷按钮（兼容鼠标点击、`change` 赋值与键盘空格事件）。
+- **后端单盒/多盒挪盒与互换事务引擎（`freezer_box_transfer.py`）**：
+  - 新建 `preview_move_boxes` 与 `commit_move_boxes`，支持单盒迁移、跨冰箱批量迁移、链式移位（两阶段快照收集与腾空写入防覆写）以及单盒双向互换（`swap`）。严格仅迁移 `records` 物理外键与 `metadata.physicalBoxId`，保持逻辑 `position` 与 `metadata.boxCode` 不变，并在单事务内同步回写 `freezers.structure` 与生成 `physical_tour_stops`。
+  - 在 `preservation_service.py` 与 `biobank_preservation.py` 新增 `/api/biobank/preservation/boxes/move/preview` 与 `/api/biobank/preservation/boxes/move/commit` 薄路由并保持缓存失效与 WebSocket 广播。
+- **挪盒整理工作台与 2D/3D 多入口联动**：
+  - 扩展 `biobankPreservation.ts` 桥接契约，新建 `useMoveBoxesModal.ts` 与原生 `<dialog closedby="any">` 组件 `MoveBoxesModal.vue`，支持按冰箱/架/关键词/有样本过滤、多盒 `Shift` 连选、目标区域「顺序分配至空槽位」、单盒 `swap` 切换及挪后一键在 3D 冰箱定位新位置。
+  - 在 `StorageModule.vue` 工具栏（「3D 挪盒」/「表单挪盒」）、`Freezer3DStage.vue`（底部「3D 挪盒模式」、开盒态「收入暂存区挪盒」、右侧导航「入暂存区」/「挪走已选」）与 `FreezerDetailPanel.vue`（2D 单盒「挪走此盒」与「批量挪本层」）贯通入口。
+- **3D 界面直接挪盒、独立「暂存区」与存量认领契约修复**：
+  - 扩展 `freezer3d/types.ts`、`Freezer3DSceneController.ts`（`setRelocateOverlay` 驱动 3D 腾空变空槽/预放盒微抬高亮与 `onRelocateClickBox` 点击拦截），新建 `useFreezer3DRelocate.ts` 与独立浮窗 `Freezer3DRelocateDock.vue`，实现在 3D 界面直接点击实体盒收入暂存区、跨抽屉/架/冰箱点击空槽位放入或点原位放回及单事务提交。
+  - 对称修复 `freezer_binding.py`（`extract_logical_box_code`）与 `freezerNaming.ts`（`extractLogicalBoxName`）短盒号丢属码前缀 Bug；清理 `biobankPreservation.ts`、`LegacyClaimModal.vue` 与 `preservationWorkbench.test.ts` 中存量认领旧字段兼容并直连后端真实契约字段与 `can_commit` 空态拦截。
+- **验证与单测补齐**：
+  - 后端补齐 `test_freezer_box_move_swap_chain_and_routes`（含交叉闭环换位）及短盒号前缀单测，前端补齐 `strainSelectionAndMoveBoxes.test.ts`、`preservationWorkbench.test.ts` 真实契约与 `freezer3d.test.ts` Test 24~25。
+
+## 14. 界面入口按钮去重收敛与 3D 空盒/空孔位悬停占位冻存管升级
+- **保藏工作台冗余按钮收敛（`StorageModule.vue`、`Freezer3DStage.vue`、`FreezerDetailPanel.vue`）**：
+  - 移除顶部工具栏重复的 `+ 添加冰箱`（保留左侧 `StrainSidebar`、0 冰箱空态面板及 `Ctrl+N` 快捷键）；将「3D 挪盒」与「表单挪盒」收敛为唯一入口按钮「挪盒整理」（`storage-move-boxes-btn`，3D 视图直接切换 3D 挪盒暂存区并高亮「退出挪盒」，2D 视图直接弹出 `MoveBoxesModal`，暂存区顶部保留唯一「表单挪盒」切换按钮）。
+  - 移除 `Freezer3DStage.vue` 底部与右侧栏重复的 `收入暂存区挪盒`、`3D 挪盒模式` 及 `multiMoveMode` 多选冗余代码，并移除 `FreezerDetailPanel.vue` 2D 盒头并排冗余的 `批量挪本层`；同时修正 `box_open` 态悬停盒框时的 Tooltip 文案，消除误显外层“空盒位（默认空置）”提示。
+- **3D 空孔位隐形拾取柱与悬停占位冻存管（`geometryBuilders.ts`、`boxDetailBuilder.ts`、`Freezer3DSceneController.ts`）**：
+  - `SharedFreezerAssets` 新增 `ghostTubeBodyMat` 与 `ghostTubeCapMat` 共享半透明青蓝色占位管材质；`boxDetailBuilder.ts` 在 `emptySlots` 构建覆盖孔格高度的零绘制 `emptySlotHitMesh` 防止斜视角射线被隔栅抢走，并构建全局盒内唯一复用的 `hoverGhostTubeGroup`（管身、管盖与孔底定位环，禁用 `raycast` 零干扰），导出 `updateBoxHoverGhostTube(boxRig, slotLabel)`。
+  - `Freezer3DSceneController.ts` 在 `resolveSlotMeta` 映射 `emptySlotHitMesh`，在 `updateHover` / `clearHover` / `setState` 实时更新空孔位占位冻存管显隐并在 `stepAnimations` 叠加柔和微浮（遵循 `prefers-reduced-motion`）。
+- **单测补齐**：
+  - 更新 `strainHubRouting.test.ts` 与 `freezer3d.test.ts`（Test 24~25），并新增 Test 26 验证空盒全空孔位 `emptySlotHitMesh` 数量/元数据、悬停 `01` 孔占位冻存管精确定位与显隐切换及 `raycast` 零干扰屏蔽。

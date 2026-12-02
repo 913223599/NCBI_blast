@@ -11,8 +11,12 @@ import Freezer3DStage, {
 } from '../../../../components/strain/freezer3d/Freezer3DStage.vue'
 import KeyboardShortcutsHelp from '../../../../components/strain/KeyboardShortcutsHelp.vue'
 import LegacyClaimModal from '../../../../components/strain/LegacyClaimModal.vue'
+import MoveBoxesModal from '../../../../components/strain/MoveBoxesModal.vue'
 import StrainSidebar from '../../../../components/strain/StrainSidebar.vue'
-import type { PreservationTourStop } from '../../../../bridge/domains/biobankPreservation'
+import type {
+  BoxLocationRef,
+  PreservationTourStop,
+} from '../../../../bridge/domains/biobankPreservation'
 import { useI18n } from '../../../../locales'
 import { useStrainStore, type StrainRecord } from '../../../../stores/strain'
 import { parseTubeSlotLabels } from '../../../../stores/strain/freezerNaming'
@@ -24,6 +28,32 @@ const viewMode = ref<'3d' | '2d'>('3d')
 const showAddDialog = ref(false)
 const showShortcutsHelp = ref(false)
 const showClaimLegacyModal = ref(false)
+const showMoveBoxesModal = ref(false)
+const moveBoxesInitialSelection = ref<BoxLocationRef[]>([])
+const is3DRelocateActive = ref(false)
+
+function openMoveBoxesModal(boxes: BoxLocationRef[] = []): void {
+  moveBoxesInitialSelection.value = boxes
+  showMoveBoxesModal.value = true
+}
+
+function closeMoveBoxesModal(): void {
+  showMoveBoxesModal.value = false
+  moveBoxesInitialSelection.value = []
+}
+
+async function toggleMoveBoxesEntry(): Promise<void> {
+  if (viewMode.value === '2d') {
+    openMoveBoxesModal([])
+    return
+  }
+  await nextTick()
+  if (freezer3dStageRef.value && typeof freezer3dStageRef.value.toggleRelocateMode === 'function') {
+    freezer3dStageRef.value.toggleRelocateMode()
+    return
+  }
+  openMoveBoxesModal([])
+}
 const freezerDetailRef = ref<InstanceType<typeof FreezerDetailPanel> | null>(null)
 const freezer3dStageRef = ref<InstanceType<typeof Freezer3DStage> | null>(null)
 const pending3DTarget = ref<LocateSampleTarget | null>(null)
@@ -105,6 +135,15 @@ watch(
   }
 )
 
+watch(
+  viewMode,
+  (mode) => {
+    if (mode === '2d') {
+      is3DRelocateActive.value = false
+    }
+  },
+)
+
 watch(freezer3dStageRef, () => {
   flushPendingTourIfReady()
 })
@@ -153,9 +192,11 @@ function handleKeyboard(e: KeyboardEvent): void {
     }
   }
   if (e.key === 'Escape') {
-    if (showAddDialog.value || showShortcutsHelp.value) {
+    if (showAddDialog.value || showShortcutsHelp.value || showMoveBoxesModal.value || showClaimLegacyModal.value) {
       showAddDialog.value = false
       showShortcutsHelp.value = false
+      showMoveBoxesModal.value = false
+      showClaimLegacyModal.value = false
       e.stopImmediatePropagation()
     }
   }
@@ -211,19 +252,20 @@ onUnmounted(() => {
         <div class="toolbar-left">
           <button
             type="button"
-            class="wb-btn-primary toolbar-compact-btn"
-            data-testid="storage-add-freezer-btn"
-            @click="showAddDialog = true"
-          >
-            + {{ t('strain.sidebar.add_freezer') }}
-          </button>
-          <button
-            type="button"
             class="wb-btn-outline toolbar-compact-btn"
             data-testid="storage-claim-legacy-btn"
             @click="showClaimLegacyModal = true"
           >
             认领存量菌株
+          </button>
+          <button
+            type="button"
+            class="toolbar-compact-btn"
+            :class="viewMode === '3d' && is3DRelocateActive ? 'wb-btn-primary' : 'wb-btn-outline'"
+            data-testid="storage-move-boxes-btn"
+            @click="toggleMoveBoxesEntry"
+          >
+            {{ viewMode === '3d' && is3DRelocateActive ? '退出挪盒' : '挪盒整理' }}
           </button>
           <span class="freezer-summary-chip">
             在库冰箱 {{ strain.freezers.length }} 台 · 当前：{{ strain.activeFreezer?.name || '未选择' }}
@@ -273,9 +315,15 @@ onUnmounted(() => {
             :initial-target="pending3DTarget"
             @switch-to-2d="handleSwitchTo2D"
             @request-add-freezer="showAddDialog = true"
+            @request-move-boxes="openMoveBoxesModal"
+            @relocate-mode-change="(active) => { is3DRelocateActive = active }"
             @clear-initial-target="pending3DTarget = null"
           />
-          <FreezerDetailPanel v-else ref="freezerDetailRef" />
+          <FreezerDetailPanel
+            v-else
+            ref="freezerDetailRef"
+            @request-move-boxes="openMoveBoxesModal"
+          />
         </KeepAlive>
       </div>
     </section>
@@ -289,6 +337,13 @@ onUnmounted(() => {
     <LegacyClaimModal
       :open="showClaimLegacyModal"
       @close="showClaimLegacyModal = false"
+    />
+
+    <MoveBoxesModal
+      :open="showMoveBoxesModal"
+      :initial-boxes="moveBoxesInitialSelection"
+      :initial-freezer-id="strain.activeFreezerId"
+      @close="closeMoveBoxesModal"
     />
 
     <KeyboardShortcutsHelp :visible="showShortcutsHelp" @close="showShortcutsHelp = false" />

@@ -98,10 +98,13 @@ def extract_logical_box_code(
     box_id: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """提取逻辑冻存盒号（如 HJBV-AA），优先取 metadata.boxCode，否则剥离孔位后缀或回退 box_id。"""
+    """提取完整逻辑冻存盒号（如 HJBV-AA），避免纯两位字母短盒号丢失属码前缀。"""
+    meta_box = ""
+    meta_genus = ""
     if isinstance(metadata, dict):
-        meta_box = str(metadata.get("boxCode") or "").strip().upper()
-        if meta_box:
+        meta_box = str(metadata.get("boxCode") or metadata.get("box_code") or "").strip().upper()
+        meta_genus = str(metadata.get("genusCode") or metadata.get("genus_code") or "").strip().upper()
+        if meta_box and "-" in meta_box:
             return meta_box
 
     pos_text = str(position or "").strip().upper()
@@ -112,7 +115,19 @@ def extract_logical_box_code(
             if prefix:
                 return prefix
 
-    return str(box_id or "").strip().upper()
+    raw_box = str(box_id or "").strip().upper()
+    if raw_box and "-" in raw_box:
+        return raw_box
+
+    if meta_box:
+        if meta_genus and re.match(r"^[A-Z]{2,3}$", meta_box):
+            return f"{meta_genus}-{meta_box}"
+        return meta_box
+
+    if raw_box and meta_genus and re.match(r"^[A-Z]{2,3}$", raw_box):
+        return f"{meta_genus}-{raw_box}"
+
+    return raw_box
 
 
 def _parse_shelves_json(raw_structure: Any, freezer_id: str) -> List[Dict[str, Any]]:
@@ -969,6 +984,8 @@ def preview_claim_legacy_records(
         logical_box = extract_logical_box_code(rec["position"], rec["box_id"], meta)
         if not logical_box:
             logical_box = target_genus
+        elif "-" not in logical_box and re.match(r"^[A-Z]{2,3}$", logical_box):
+            logical_box = f"{target_genus}-{logical_box}"
         tube_slots = parse_tube_slot_labels(rec["position"], meta)
         groups.setdefault(logical_box, []).append(
             {

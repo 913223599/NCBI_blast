@@ -221,15 +221,18 @@ export function parseTubeSlotLabels(
   return single ? [single] : []
 }
 
-/** 提取逻辑盒号（优先取 metadata.boxCode，其次从 position 剥离末端孔位段，最后回退 boxId） */
+/** 提取完整逻辑盒号（含属码前缀如 HJBV-AA；避免纯两位字母短盒号丢失前缀） */
 export function extractLogicalBoxName(
   position?: string | null,
   boxId?: string | null,
   metadata?: Record<string, unknown> | null,
 ): string {
-  const metaBoxCode = metadata?.boxCode ?? metadata?.box_code
-  if (typeof metaBoxCode === 'string' && metaBoxCode.trim()) {
-    return metaBoxCode.trim().toUpperCase()
+  const rawMetaBox = metadata?.boxCode ?? metadata?.box_code
+  const metaBoxCode = typeof rawMetaBox === 'string' ? rawMetaBox.trim().toUpperCase() : ''
+  const rawMetaGenus = metadata?.genusCode ?? metadata?.genus_code
+  const metaGenusCode = typeof rawMetaGenus === 'string' ? rawMetaGenus.trim().toUpperCase() : ''
+  if (metaBoxCode && metaBoxCode.includes('-')) {
+    return metaBoxCode
   }
 
   const rawPos = String(position || '').trim()
@@ -242,6 +245,21 @@ export function extractLogicalBoxName(
     }
   }
 
-  const cleanBoxId = String(boxId || '').trim()
-  return cleanBoxId ? cleanBoxId.toUpperCase() : ''
+  const cleanBoxId = String(boxId || '').trim().toUpperCase()
+  if (cleanBoxId && cleanBoxId.includes('-')) {
+    return cleanBoxId
+  }
+
+  if (metaBoxCode) {
+    if (metaGenusCode && /^[A-Z]{2,3}$/.test(metaBoxCode)) {
+      return `${metaGenusCode}-${metaBoxCode}`
+    }
+    return metaBoxCode
+  }
+
+  if (cleanBoxId && metaGenusCode && /^[A-Z]{2,3}$/.test(cleanBoxId)) {
+    return `${metaGenusCode}-${cleanBoxId}`
+  }
+
+  return cleanBoxId
 }

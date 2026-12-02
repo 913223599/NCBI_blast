@@ -16,17 +16,18 @@ import type {
   StrainRecordDetail,
 } from './types'
 import type { StrainState } from './state'
+import { extractLogicalBoxName } from './freezerNaming'
 import { markRaw } from 'vue'
 import { createLogger } from '../../utils/logger'
 
 const logger = createLogger('StrainRecords')
 
 export function useRecordsActions(state: StrainState) {
-  const { 
-    records, 
-    filteredRecords, 
-    searchFilters, 
-    selectedRecords, 
+  const {
+    records,
+    filteredRecords,
+    searchFilters,
+    selectedRecords,
     activeRecord,
     setIsUpdating
   } = state
@@ -65,9 +66,9 @@ export function useRecordsActions(state: StrainState) {
 
   /** 应用过滤器 */
   function applyFilters() {
-    const { 
+    const {
       keyword, species, sequenceType, country, dateFrom, dateTo,
-      minLength, maxLength, integrityOnly 
+      minLength, maxLength, integrityOnly
     } = searchFilters.value
 
     filteredRecords.value = markRaw(records.value.filter((record: StrainRecord) => {
@@ -121,7 +122,7 @@ export function useRecordsActions(state: StrainState) {
     if (searchFilters.value.sortOrder) {
       const key = searchFilters.value.sortKey as keyof StrainRecord
       const order = searchFilters.value.sortOrder === 'asc' ? 1 : -1
-      
+
       filteredRecords.value.sort((a: StrainRecord, b: StrainRecord) => {
         const valA = String(a[key] || '')
         const valB = String(b[key] || '')
@@ -191,7 +192,7 @@ export function useRecordsActions(state: StrainState) {
     }
     records.value = [...records.value, newRecord]
     invalidateLookupMaps()
-    
+
     setIsUpdating(true)
     try {
       getBridge().db_save_record(newRecord, () => {
@@ -228,7 +229,7 @@ export function useRecordsActions(state: StrainState) {
   /** 批量添加样本记录 (带 Promise 支持，用于链式保存) */
   function addRecords(recordsToAdd: Array<Partial<StrainRecord>>): Promise<boolean> {
     if (!recordsToAdd.length) return Promise.resolve(true)
-    
+
     const now = new Date().toISOString()
     const processedRecords: StrainRecord[] = recordsToAdd.map(data => ({
       id: data.id || Math.random().toString(36).substring(2, 11),
@@ -264,7 +265,7 @@ export function useRecordsActions(state: StrainState) {
     records.value = [...records.value, ...processedRecords]
     invalidateLookupMaps()
     applyFilters()
-    
+
     // 2. 开启护盾并返回保存状态
     setIsUpdating(true)
     return new Promise((resolve) => {
@@ -289,13 +290,13 @@ export function useRecordsActions(state: StrainState) {
     if (!targetRecord) return 0
 
     const sampleCode = targetRecord.sampleCode || targetRecord.accession
-    
+
     // 如果有 sampleCode，则同步更新所有同号备份菌株
     if (sampleCode && sampleCode.trim()) {
       const backupRecords = records.value.filter(
         (r: StrainRecord) => (r.sampleCode || r.accession) === sampleCode
       )
-      
+
       // 批量更新所有同号记录
       records.value = records.value.map((r: StrainRecord) => {
         if ((r.sampleCode || r.accession) === sampleCode) {
@@ -307,14 +308,14 @@ export function useRecordsActions(state: StrainState) {
         activeRecord.value = { ...activeRecord.value, ...updates }
       }
       invalidateLookupMaps()
-      
+
       // 将所有更新的记录保存到数据库
       try {
         getBridge().db_save_records_batch(backupRecords.map((r: StrainRecord) => ({ ...r, ...updates })))
       } catch (e) {
         logger.error('同步更新备份菌株失败:', e)
       }
-      
+
       applyFilters()
       return backupRecords.length
     } else {
@@ -332,7 +333,7 @@ export function useRecordsActions(state: StrainState) {
           logger.error('保存菌株记录到后端失败:', e)
         }
       }
-      
+
       applyFilters()
       return 1
     }
@@ -369,11 +370,13 @@ export function useRecordsActions(state: StrainState) {
   }
 
   function toggleSelect(id: string) {
-    if (selectedRecords.value.has(id)) {
-      selectedRecords.value.delete(id)
+    const next = new Set(selectedRecords.value)
+    if (next.has(id)) {
+      next.delete(id)
     } else {
-      selectedRecords.value.add(id)
+      next.add(id)
     }
+    selectedRecords.value = next
   }
 
   /** Shift 键范围选择 */
@@ -381,28 +384,28 @@ export function useRecordsActions(state: StrainState) {
     // 用 indexOf 一次性完成查找 + 存在性判断，避免 includes 的冗余遍历
     const fromIndex = allIds.indexOf(fromId)
     const toIndex = allIds.indexOf(toId)
-    
+
     if (fromIndex === -1 || toIndex === -1) {
       logger.warn('[shiftSelectRange] ID not found in list, fallback to toggle')
       toggleSelect(toId)
       return
     }
-    
+
     const startIndex = fromIndex < toIndex ? fromIndex : toIndex
     const endIndex = fromIndex < toIndex ? toIndex : fromIndex
-    
+
     // 使用缓存的 Map，仅在数据变化时重建
     ensureLookupMaps()
     const recordById = _cachedRecordById!
     const accessionMap = _cachedAccessionMap!
-    
+
     // 选中范围内的所有记录，并自动包含同 accession 的所有备份
-    const idsToAdd = new Set<string>()
+    const idsToAdd = new Set<string>(selectedRecords.value)
     for (let i = startIndex; i <= endIndex; i++) {
       const id = allIds[i]
       if (!id) continue
       idsToAdd.add(id)
-      
+
       const record = recordById.get(id)
       if (record?.accession) {
         const allBackupIds = accessionMap.get(record.accession)
@@ -413,17 +416,87 @@ export function useRecordsActions(state: StrainState) {
         }
       }
     }
-    
-    // 批量添加选中的 ID
-    idsToAdd.forEach((id: string) => selectedRecords.value.add(id))
+
+    selectedRecords.value = idsToAdd
   }
 
   function selectAll() {
-    filteredRecords.value.forEach((r: StrainRecord) => selectedRecords.value.add(r.id))
+    const next = new Set(selectedRecords.value)
+    filteredRecords.value.forEach((r: StrainRecord) => next.add(r.id))
+    selectedRecords.value = next
+  }
+
+  function selectByIds(ids: string[], mode: 'replace' | 'add' = 'replace'): number {
+    const next = mode === 'add' ? new Set(selectedRecords.value) : new Set<string>()
+    let matchedCount = 0
+    for (const id of ids) {
+      if (!id) continue
+      if (!next.has(id)) {
+        matchedCount += 1
+      }
+      next.add(id)
+    }
+    selectedRecords.value = next
+    return mode === 'replace' ? next.size : matchedCount
+  }
+
+  function invertSelection(ids: string[]) {
+    const next = new Set(selectedRecords.value)
+    for (const id of ids) {
+      if (!id) continue
+      if (next.has(id)) {
+        next.delete(id)
+      } else {
+        next.add(id)
+      }
+    }
+    selectedRecords.value = next
+  }
+
+  function selectSameBoxRecords(scopeRecords?: StrainRecord[]): number {
+    const currentSelected = selectedRecords.value
+    if (currentSelected.size === 0) return 0
+
+    const pool = scopeRecords && scopeRecords.length > 0 ? scopeRecords : filteredRecords.value
+    const selectedPhysicalBoxes = new Set<string>()
+    const selectedLogicalBoxes = new Set<string>()
+
+    for (const rec of records.value) {
+      if (!currentSelected.has(rec.id)) continue
+      const fId = String(rec.freezerId || '').trim().toLowerCase()
+      const bId = String(rec.boxId || '').trim().toLowerCase()
+      if (fId && bId) {
+        selectedPhysicalBoxes.add(`${fId}|${bId}`)
+      }
+      const logical = extractLogicalBoxName(rec.position, rec.boxId, rec.metadata).toLowerCase()
+      if (logical) {
+        selectedLogicalBoxes.add(logical)
+      }
+    }
+
+    if (selectedPhysicalBoxes.size === 0 && selectedLogicalBoxes.size === 0) {
+      return 0
+    }
+
+    const next = new Set(currentSelected)
+    let added = 0
+    for (const rec of pool) {
+      const fId = String(rec.freezerId || '').trim().toLowerCase()
+      const bId = String(rec.boxId || '').trim().toLowerCase()
+      const logical = extractLogicalBoxName(rec.position, rec.boxId, rec.metadata).toLowerCase()
+      const matchedPhysical = Boolean(fId && bId && selectedPhysicalBoxes.has(`${fId}|${bId}`))
+      const matchedLogical = Boolean(logical && selectedLogicalBoxes.has(logical))
+      if ((matchedPhysical || matchedLogical) && !next.has(rec.id)) {
+        next.add(rec.id)
+        added += 1
+      }
+    }
+    selectedRecords.value = next
+    return added
   }
 
   function clearSelection() {
-    selectedRecords.value.clear()
+    selectedRecords.value = new Set()
   }
 
   async function fetchRecordDetail(id: string): Promise<StrainRecordDetail | null> {
@@ -606,6 +679,9 @@ export function useRecordsActions(state: StrainState) {
     toggleSelect,
     shiftSelectRange,
     selectAll,
+    selectByIds,
+    invertSelection,
+    selectSameBoxRecords,
     clearSelection,
     fetchRecordDetail,
     loadHostAssays,

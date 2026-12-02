@@ -356,8 +356,12 @@ describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
         },
       },
     })
+    expect(storageW.find('[data-testid="storage-add-freezer-btn"]').exists()).toBe(false)
+    expect(storageW.find('[data-testid="storage-3d-relocate-btn"]').exists()).toBe(false)
+    expect(storageW.find('[data-testid="storage-move-boxes-btn"]').exists()).toBe(true)
     expect(storageW.find('[data-testid="stub-add-freezer"]').exists()).toBe(false)
-    await storageW.find('[data-testid="storage-add-freezer-btn"]').trigger('click')
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', ctrlKey: true }))
+    await flushPromises()
     expect(storageW.find('[data-testid="stub-add-freezer"]').exists()).toBe(true)
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
     await flushPromises()

@@ -1074,44 +1074,61 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
 
     mockBridge.previewClaimLegacyToFreezer.mockResolvedValue({
       freezer_id: 'f_1',
+      freezer_name: 'A1超低温冰箱',
       shelf_id: 's_1',
+      shelf_name: '第1层',
       cabinet_id: 'c_1',
-      old_cabinet_name: 'HJBV-L1-R1',
+      cabinet_name: 'HJBV-L1-R1',
+      genus_code: 'HJBV',
+      rename_cabinet: true,
+      will_rename_cabinet: true,
       target_cabinet_name: 'HJBV',
-      matched_records_count: 5,
+      matched_record_count: 5,
+      matched_box_count: 1,
+      can_commit: true,
+      warnings: [],
       box_mappings: [
         {
           drawer_id: 'd_1',
           drawer_name: '抽屉-01',
           physical_box_id: 'bx_1',
-          old_box_name: 'AA',
+          physical_box_name: 'AA',
           target_box_name: 'HJBV-AA',
           logical_box_code: 'HJBV-AA',
-          sample_count: 5,
-          occupied_slots: 15,
-          will_rename: true,
-          conflict: false,
+          record_count: 5,
+          tube_count: 15,
+          will_rename_box: true,
+          physical_conflict: false,
+          conflict_slots: [],
+          conflict_reason: null,
         },
       ],
     })
     mockBridge.commitClaimLegacyToFreezer.mockResolvedValue({
       ok: true,
-      freezer_id: 'f_1',
-      shelf_id: 's_1',
-      cabinet_id: 'c_1',
-      renamed_boxes: 1,
-      updated_records: 5,
-      box_mappings: [
+      claimed_count: 5,
+      updated_box_count: 1,
+      physical_tour_stops: [
         {
+          freezer_id: 'f_1',
+          freezer_name: 'A1超低温冰箱',
+          shelf_id: 's_1',
+          cabinet_id: 'c_1',
+          cabinet_name: 'HJBV',
           drawer_id: 'd_1',
           drawer_name: '抽屉-01',
-          physical_box_id: 'bx_1',
-          old_box_name: 'AA',
-          target_box_name: 'HJBV-AA',
-          logical_box_code: 'HJBV-AA',
-          sample_count: 5,
-          occupied_slots: 15,
-          will_rename: true,
+          box_id: 'bx_1',
+          box_name: 'HJBV-AA',
+          slots: ['01', '02', '03'],
+          items: [
+            {
+              record_id: 'r1',
+              sample_code: 'HJBV0001',
+              species: 'Vibrio',
+              position: 'HJBV-AA-01~03',
+              tube_slots: ['01', '02', '03'],
+            },
+          ],
         },
       ],
     })
@@ -1137,6 +1154,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
 
     expect(wrapper.find('[data-testid="claim-preview-panel"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('预计认领株数：5 株')
+    expect(wrapper.text()).toContain('5 株 / 15 孔')
     expect((wrapper.find('[data-testid="claim-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(false)
 
     await wrapper.find('[data-testid="claim-confirm-btn"]').trigger('click')
@@ -1150,6 +1168,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
       rename_cabinet: true,
     })
     expect(mockInitFromDatabase).toHaveBeenCalledWith(true)
+    expect(wrapper.find('[data-testid="claim-commit-success"]').text()).toContain('已绑定 5 条菌株记录')
 
     const claimTourBtn = wrapper.find('[data-testid="claim-launch-3d-tour-btn"]')
     expect(claimTourBtn.exists()).toBe(true)
@@ -1160,6 +1179,30 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
         stops: expect.arrayContaining([expect.objectContaining({ box_id: 'bx_1' })]),
       })
     )
+
+    // 0 株（can_commit: false）时必须保持禁用确认按钮
+    mockBridge.previewClaimLegacyToFreezer.mockResolvedValueOnce({
+      freezer_id: 'f_1',
+      freezer_name: 'A1超低温冰箱',
+      shelf_id: 's_1',
+      shelf_name: '第1层',
+      cabinet_id: 'c_1',
+      cabinet_name: 'HJBV-L1-R1',
+      genus_code: 'QDBA',
+      rename_cabinet: true,
+      will_rename_cabinet: true,
+      target_cabinet_name: 'QDBA',
+      matched_record_count: 0,
+      matched_box_count: 0,
+      can_commit: false,
+      warnings: ['未找到属码为 QDBA 且尚未绑定物理冰箱的存量记录'],
+      box_mappings: [],
+    })
+    await wrapper.find('[data-testid="claim-genus-input"]').setValue('QDBA')
+    await wrapper.find('[data-testid="claim-preview-btn"]').trigger('click')
+    await flushPromises()
+    expect((wrapper.find('[data-testid="claim-confirm-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
     wrapper.unmount()
   })
 })

@@ -155,47 +155,46 @@ export interface PreservationTourStop {
 }
 
 export interface ClaimLegacyPreviewBoxMapping {
-  drawer_id: string
-  drawer_name: string
-  physical_box_id: string
-  old_box_name: string
-  target_box_name: string
-  logical_box_code?: string
-  sample_count?: number
-  occupied_slots?: number
-  will_rename: boolean
-  conflict?: boolean
-  conflict_slots?: string[]
+  logical_box_code: string
+  record_count: number
+  tube_count: number
+  physical_box_id: string | null
+  physical_box_name: string | null
+  target_box_name: string | null
+  will_rename_box: boolean
+  drawer_id: string | null
+  drawer_name: string | null
+  physical_conflict: boolean
+  conflict_slots: string[]
+  conflict_reason?: string | null
+  path_display?: string
 }
 
 export interface ClaimLegacyPreviewResponse {
   freezer_id: string
-  freezer_name?: string
+  freezer_name: string
   shelf_id: string
-  shelf_name?: string
+  shelf_name: string
   cabinet_id: string
-  old_cabinet_name?: string
-  target_cabinet_name?: string
-  genus_code?: string
-  will_rename_cabinet?: boolean
+  cabinet_name: string
+  genus_code: string
+  rename_cabinet: boolean
+  will_rename_cabinet: boolean
+  target_cabinet_name: string
+  matched_record_count: number
+  matched_box_count: number
+  can_commit: boolean
   box_mappings: ClaimLegacyPreviewBoxMapping[]
-  matched_records_count?: number
-  updated_records_count?: number
-  warnings?: string[]
+  warnings: string[]
   success?: boolean
   error?: string
 }
 
 export interface ClaimLegacyCommitResponse {
-  ok?: boolean
-  freezer_id?: string
-  shelf_id?: string
-  cabinet_id?: string
-  renamed_cabinet?: boolean
-  renamed_boxes?: number
-  updated_records?: number
-  box_mappings?: ClaimLegacyPreviewBoxMapping[]
-  message?: string
+  ok: boolean
+  claimed_count: number
+  updated_box_count: number
+  physical_tour_stops: PreservationTourStop[]
   success?: boolean
   error?: string
 }
@@ -435,4 +434,85 @@ export const biobankPreservationDomain = {
   }> {
     return await apiPost('/api/other_tools/sangon_16s/extract-sequences', payload)
   },
+
+  async previewMoveFreezerBoxes(payload: {
+    moves: BoxMovePair[]
+    mode?: BoxMoveMode
+  }): Promise<BoxMovePreviewResponse> {
+    return await apiPost<BoxMovePreviewResponse>(
+      '/api/biobank/preservation/boxes/move/preview',
+      payload,
+    )
+  },
+
+  async commitMoveFreezerBoxes(payload: {
+    moves: BoxMovePair[]
+    mode?: BoxMoveMode
+  }): Promise<BoxMoveCommitResponse> {
+    return await apiPost<BoxMoveCommitResponse>(
+      '/api/biobank/preservation/boxes/move/commit',
+      payload,
+    )
+  },
+}
+
+export type BoxMoveMode = 'move' | 'swap'
+
+export interface BoxLocationRef {
+  freezer_id: string
+  shelf_id: string
+  cabinet_id: string
+  drawer_id: string
+  box_id: string
+}
+
+export interface BoxMovePair {
+  source: BoxLocationRef
+  target: BoxLocationRef
+}
+
+export interface BoxMovePreviewItem {
+  source: BoxLocationRef
+  target: BoxLocationRef
+  source_box_name: string
+  target_box_name: string
+  source_path: string
+  target_path: string
+  record_count: number
+  tube_count: number
+  target_occupied_count: number
+  source_reset_name: string
+  conflict: boolean
+  conflict_reason: string | null
+}
+
+export interface BoxMovePreviewResponse {
+  mode: BoxMoveMode
+  can_commit: boolean
+  can_swap: boolean
+  warnings: string[]
+  total_moved_boxes: number
+  total_affected_records: number
+  total_affected_tubes: number
+  items: BoxMovePreviewItem[]
+  success?: boolean
+  error?: string
+}
+
+export interface BoxMoveCommitResponse {
+  ok: boolean
+  mode: BoxMoveMode
+  moved_box_count: number
+  updated_record_count: number
+  affected_freezer_ids: string[]
+  moved_summary: Array<{
+    box_name: string
+    from_path: string
+    to_path: string
+    record_count: number
+    swapped_with?: string
+  }>
+  physical_tour_stops: PreservationTourStop[]
+  success?: boolean
+  error?: string
 }

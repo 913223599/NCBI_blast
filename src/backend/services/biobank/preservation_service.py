@@ -36,6 +36,10 @@ from .freezer_binding import (
     preview_claim_legacy_records,
     resolve_physical_bindings_for_plan,
 )
+from .freezer_box_transfer import (
+    commit_move_boxes,
+    preview_move_boxes,
+)
 from .preservation_allocator import (
     LabelPrinterAdapter,
     NoopLabelPrinterAdapter,
@@ -1101,5 +1105,31 @@ class PreservationService:
                 genus_code=genus_code,
                 rename_cabinet=rename_cabinet,
             )
+        finally:
+            conn.close()
+
+    def preview_move_boxes(
+        self,
+        moves: Sequence[Dict[str, Any]],
+        *,
+        mode: str = "move",
+    ) -> Dict[str, Any]:
+        """只读预检单盒或多盒冻存盒挪盒及互换位置方案。"""
+        conn = self._connect()
+        try:
+            return preview_move_boxes(conn, moves, mode=mode)
+        finally:
+            conn.close()
+
+    def commit_move_boxes(
+        self,
+        moves: Sequence[Dict[str, Any]],
+        *,
+        mode: str = "move",
+    ) -> Dict[str, Any]:
+        """在单事务内原子执行单盒/多盒挪盒或位置互换。"""
+        conn = self._connect()
+        try:
+            return commit_move_boxes(conn, moves, mode=mode)
         finally:
             conn.close()

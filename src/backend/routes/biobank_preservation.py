@@ -82,6 +82,24 @@ class ClaimLegacyRequest(BaseModel):
     rename_cabinet: bool = True
 
 
+class BoxSlotRef(BaseModel):
+    freezer_id: str
+    shelf_id: str
+    cabinet_id: str
+    drawer_id: str
+    box_id: str
+
+
+class BoxMovePairRequest(BaseModel):
+    source: BoxSlotRef
+    target: BoxSlotRef
+
+
+class MoveBoxesRequest(BaseModel):
+    moves: List[BoxMovePairRequest] = Field(default_factory=list)
+    mode: str = "move"
+
+
 @router.get("/genus-rules")
 async def list_genus_rules() -> Dict[str, Any]:
     svc = _get_preservation_service()
@@ -232,6 +250,36 @@ async def commit_claim_legacy(
             genus_code=req.genus_code,
             rename_cabinet=req.rename_cabinet,
         )
+        from .strains import invalidate_cache
+
+        invalidate_cache()
+        await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
+        return res
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/boxes/move/preview")
+async def preview_move_freezer_boxes(req: MoveBoxesRequest) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        moves_payload = [pair.model_dump() for pair in req.moves]
+        return await run_in_threadpool(svc.preview_move_boxes, moves_payload, mode=req.mode)
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/boxes/move/commit")
+async def commit_move_freezer_boxes(
+    req: MoveBoxesRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        moves_payload = [pair.model_dump() for pair in req.moves]
+        res = await run_in_threadpool(svc.commit_move_boxes, moves_payload, mode=req.mode)
         from .strains import invalidate_cache
 
         invalidate_cache()

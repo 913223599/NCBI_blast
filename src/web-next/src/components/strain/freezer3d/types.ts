@@ -88,6 +88,22 @@ export interface Freezer3DEmptySlotPayload {
   position: string
 }
 
+/** 3D 直接挪盒模式下点击冻存盒载荷 */
+export interface Freezer3DRelocateBoxClickPayload {
+  freezerId: string
+  shelfId: string
+  cabinetId: string
+  drawerId: string
+  boxId: string
+}
+
+/** 3D 直接挪盒模式场景覆盖态：已取出腾空原槽 + 已放置待保存新目标 */
+export interface Freezer3DRelocateOverlay {
+  active: boolean
+  vacatedSourceKeys: Set<string>
+  stagedTargetMap: Map<string, string>
+}
+
 /** 3D 控制器鼠标点击判定后的纯意图联合类型 */
 export type Freezer3DClickIntent =
   | { type: 'none' }
@@ -123,6 +139,7 @@ export interface Freezer3DCallbacks {
   onStepBack?: () => void
   onClickTube?: (sample: StrainRecord) => void
   onClickEmptySlot?: (payload: Freezer3DEmptySlotPayload) => void
+  onRelocateClickBox?: (payload: Freezer3DRelocateBoxClickPayload) => void
   onHoverChange?: (info: Freezer3DHoverInfo | null) => void
   onStageChange?: (state: Freezer3DState) => void
 }

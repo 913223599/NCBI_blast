@@ -26,11 +26,15 @@ const router = useRouter()
 const { t } = useI18n()
 
 const selectedRowKeys = ref<Set<number>>(new Set())
+const selectionAnchorIdx = ref<number | null>(null)
+let suppressNextChangeIdx: number | null = null
 
 watch(
   () => [blast.activeTaskId, blast.results.length] as const,
   () => {
     selectedRowKeys.value = new Set()
+    selectionAnchorIdx.value = null
+    suppressNextChangeIdx = null
   }
 )
 
@@ -45,13 +49,80 @@ function toggleSelectAllHits(event: Event): void {
   } else {
     selectedRowKeys.value = new Set()
   }
+  selectionAnchorIdx.value = null
 }
 
-function toggleSelectHit(idx: number): void {
+function applyRowSelection(idx: number, useShift: boolean): void {
   const next = new Set(selectedRowKeys.value)
-  if (next.has(idx)) next.delete(idx)
-  else next.add(idx)
+  if (useShift && selectionAnchorIdx.value !== null) {
+    const start = Math.min(selectionAnchorIdx.value, idx)
+    const end = Math.max(selectionAnchorIdx.value, idx)
+    for (let i = start; i <= end; i += 1) {
+      next.add(i)
+    }
+  } else if (next.has(idx)) {
+    next.delete(idx)
+  } else {
+    next.add(idx)
+  }
   selectedRowKeys.value = next
+  selectionAnchorIdx.value = idx
+}
+
+function handleCheckInputClick(idx: number, event: MouseEvent): void {
+  suppressNextChangeIdx = idx
+  queueMicrotask(() => {
+    if (suppressNextChangeIdx === idx) {
+      suppressNextChangeIdx = null
+    }
+  })
+  applyRowSelection(idx, event.shiftKey)
+}
+
+function handleCheckInputChange(idx: number, event: Event): void {
+  if (suppressNextChangeIdx === idx) {
+    suppressNextChangeIdx = null
+    return
+  }
+  const checked = (event.target as HTMLInputElement).checked
+  const next = new Set(selectedRowKeys.value)
+  if (checked) {
+    next.add(idx)
+  } else {
+    next.delete(idx)
+  }
+  selectedRowKeys.value = next
+  selectionAnchorIdx.value = idx
+}
+
+function toggleSelectHit(idx: number, event?: MouseEvent): void {
+  applyRowSelection(idx, Boolean(event?.shiftKey))
+}
+
+function selectHighIdentityHits(): void {
+  const next = new Set<number>()
+  blast.results.forEach((hit, idx) => {
+    if (hit.status !== 'pending' && Number(hit.identity) >= 97) {
+      next.add(idx)
+    }
+  })
+  selectedRowKeys.value = next
+  appStore.showNotification(`已选中匹配率 >= 97% 的结果 ${next.size} 条`, 'info')
+}
+
+function invertSelectHits(): void {
+  const next = new Set<number>()
+  blast.results.forEach((_hit, idx) => {
+    if (!selectedRowKeys.value.has(idx)) {
+      next.add(idx)
+    }
+  })
+  selectedRowKeys.value = next
+}
+
+function clearSelectHits(): void {
+  selectedRowKeys.value = new Set()
+  selectionAnchorIdx.value = null
 }
 
 /**
@@ -179,6 +250,33 @@ function openNcbi(accession: string): void {
       <div class="actions">
         <button
           type="button"
+          class="btn-quick-pick"
+          data-testid="blast-quick-high-id-btn"
+          :disabled="blast.results.length === 0"
+          @click="selectHighIdentityHits"
+        >
+          选≥97%
+        </button>
+        <button
+          type="button"
+          class="btn-quick-pick"
+          data-testid="blast-quick-invert-btn"
+          :disabled="blast.results.length === 0"
+          @click="invertSelectHits"
+        >
+          反选
+        </button>
+        <button
+          v-if="selectedRowKeys.size > 0"
+          type="button"
+          class="btn-quick-pick"
+          data-testid="blast-quick-clear-btn"
+          @click="clearSelectHits"
+        >
+          清空
+        </button>
+        <button
+          type="button"
           class="btn-batch-preserve"
           data-testid="blast-batch-preserve-btn"
           :disabled="selectedRowKeys.size === 0"
@@ -215,12 +313,13 @@ function openNcbi(accession: string): void {
         <tbody>
           <tr v-for="(h, idx) in blast.results" :key="h.queryTitle + idx" class="blast-row-neo"
             :class="{ 'translating-pulse': h.isTranslating }">
-            <td class="col-check">
+            <td class="col-check" @click.stop="toggleSelectHit(idx, $event)">
               <input
                 type="checkbox"
                 :checked="selectedRowKeys.has(idx)"
                 :data-testid="`blast-row-check-${idx}`"
-                @change="toggleSelectHit(idx)"
+                @click.stop="handleCheckInputClick(idx, $event)"
+                @change="handleCheckInputChange(idx, $event)"
               />
             </td>
             <td class="mono">{{ h.queryTitle }}</td>
@@ -292,7 +391,31 @@ function openNcbi(accession: string): void {
 
 .results-header .actions {
   display: flex;
-  gap: 10px;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.btn-quick-pick {
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-quick-pick:hover:not(:disabled) {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.btn-quick-pick:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .table-wrapper {

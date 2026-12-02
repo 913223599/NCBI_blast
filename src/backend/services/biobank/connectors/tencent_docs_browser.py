@@ -264,14 +264,30 @@ def _extract_xml_cell_text(c_el: ET.Element, shared: List[str], ns_main: str) ->
     if ctype == "b":
         v_el = c_el.find(f"{{{ns_main}}}v")
         return "TRUE" if (v_el is not None and v_el.text == "1") else "FALSE"
+    if ctype == "str":
+        v_el = c_el.find(f"{{{ns_main}}}v")
+        return v_el.text.strip() if (v_el is not None and v_el.text is not None) else ""
     v_el = c_el.find(f"{{{ns_main}}}v")
     return v_el.text.strip() if (v_el is not None and v_el.text is not None) else ""
 
 
-def _parse_xml_sheet_rows(xml_bytes: bytes, shared: List[str], ns_main: str) -> List[List[Any]]:
+def _parse_xml_sheet_rows_indexed(
+    xml_bytes: bytes,
+    shared: List[str],
+    ns_main: str,
+) -> Tuple[List[List[Any]], List[int]]:
+    """解析单个 XML 工作表非空行并返回 `(rows, 1-based excel row numbers)`。"""
     sroot = ET.fromstring(xml_bytes)
     rows: List[List[Any]] = []
+    excel_rows: List[int] = []
+    fallback_row_num = 0
     for row_el in sroot.findall(f".//{{{ns_main}}}sheetData/{{{ns_main}}}row"):
+        fallback_row_num += 1
+        r_attr = str(row_el.attrib.get("r") or "").strip()
+        try:
+            excel_row_num = int(r_attr) if r_attr else fallback_row_num
+        except ValueError:
+            excel_row_num = fallback_row_num
         row_map: Dict[int, str] = {}
         max_col = -1
         for c_el in row_el.findall(f"{{{ns_main}}}c"):
@@ -284,14 +300,20 @@ def _parse_xml_sheet_rows(xml_bytes: bytes, shared: List[str], ns_main: str) -> 
                     max_col = ci
         if row_map:
             rows.append([row_map.get(i, "") for i in range(max_col + 1)])
+            excel_rows.append(excel_row_num)
+    return rows, excel_rows
+
+
+def _parse_xml_sheet_rows(xml_bytes: bytes, shared: List[str], ns_main: str) -> List[List[Any]]:
+    rows, _ = _parse_xml_sheet_rows_indexed(xml_bytes, shared, ns_main)
     return rows
 
 
-def _parse_xlsx_bytes_xml(
+def _parse_xlsx_bytes_xml_indexed(
     raw_bytes: bytes,
     source_url: Optional[str] = None,
-) -> List[Tuple[SheetMeta, TabularDataset]]:
-    """纯标准库 XML 解析 .xlsx，兼容腾讯文档非标准 styles.xml 或无 openpyxl 环境。"""
+) -> List[Tuple[SheetMeta, TabularDataset, List[int]]]:
+    """纯标准库 XML 解析 .xlsx，返回工作表元信息、数据集与每条 data_row 对应的真实 Excel 行号。"""
     ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     ns_rel_doc = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     ns_rel_pkg = "http://schemas.openxmlformats.org/package/2006/relationships"
@@ -308,7 +330,7 @@ def _parse_xlsx_bytes_xml(
                     rels[rel_id] = target
 
         wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
-        results: List[Tuple[SheetMeta, TabularDataset]] = []
+        results: List[Tuple[SheetMeta, TabularDataset, List[int]]] = []
         for idx, sh in enumerate(wb_root.findall(f".//{{{ns_main}}}sheet")):
             sheet_name = str(sh.attrib.get("name") or f"Sheet{idx + 1}")
             rid = sh.attrib.get(f"{{{ns_rel_doc}}}id", "")
@@ -317,9 +339,57 @@ def _parse_xlsx_bytes_xml(
                 target = f"xl/{target}"
             if not target or target not in zf.namelist():
                 continue
-            raw_rows = _parse_xml_sheet_rows(zf.read(target), shared, ns_main)
-            results.append(_build_sheet_meta_and_dataset(sheet_name, idx, raw_rows, source_url))
+            raw_rows, row_nums = _parse_xml_sheet_rows_indexed(zf.read(target), shared, ns_main)
+            meta, ds = _build_sheet_meta_and_dataset(sheet_name, idx, raw_rows, source_url)
+            data_row_nums = row_nums[1:] if len(row_nums) > 1 else []
+            results.append((meta, ds, data_row_nums))
         return results
+
+
+def _parse_xlsx_bytes_xml(
+    raw_bytes: bytes,
+    source_url: Optional[str] = None,
+) -> List[Tuple[SheetMeta, TabularDataset]]:
+    """纯标准库 XML 解析 .xlsx，兼容腾讯文档非标准 styles.xml 或无 openpyxl 环境。"""
+    return [(meta, ds) for meta, ds, _ in _parse_xlsx_bytes_xml_indexed(raw_bytes, source_url=source_url)]
+
+
+def parse_xlsx_workbook_sheets_indexed(
+    xlsx_path: Path,
+    source_url: Optional[str] = None,
+) -> List[Tuple[SheetMeta, TabularDataset, List[int]]]:
+    """解析工作簿并返回每个分表 `data_rows` 对应的真实 1-based Excel 行号列表。"""
+    raw_bytes = xlsx_path.read_bytes()
+    try:
+        import openpyxl  # type: ignore[import-untyped]
+    except ImportError:
+        logger.info("未安装 openpyxl，启用内置 XML 工作簿解析引擎。")
+        return _parse_xlsx_bytes_xml_indexed(raw_bytes, source_url=source_url)
+
+    wb: Any = None
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+        results: List[Tuple[SheetMeta, TabularDataset, List[int]]] = []
+        for idx, sheet_name in enumerate(wb.sheetnames):
+            ws = wb[sheet_name]
+            raw_rows: List[List[Any]] = []
+            row_nums: List[int] = []
+            for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                cleaned = [_normalize_cell_value(c) for c in row]
+                if any(str(v).strip() != "" for v in cleaned):
+                    raw_rows.append(cleaned)
+                    row_nums.append(r_idx)
+            meta, ds = _build_sheet_meta_and_dataset(sheet_name, idx, raw_rows, source_url)
+            data_row_nums = row_nums[1:] if len(row_nums) > 1 else []
+            results.append((meta, ds, data_row_nums))
+        return results
+    except (TypeError, ValueError, KeyError) as exc:
+        logger.warning("openpyxl 解析样式或结构异常，已自动回退至内置 XML 工作簿解析: %s", exc)
+        return _parse_xlsx_bytes_xml_indexed(raw_bytes, source_url=source_url)
+    finally:
+        close_fn = getattr(wb, "close", None)
+        if callable(close_fn):
+            close_fn()
 
 
 def parse_xlsx_workbook_sheets(
@@ -327,33 +397,7 @@ def parse_xlsx_workbook_sheets(
     source_url: Optional[str] = None,
 ) -> List[Tuple[SheetMeta, TabularDataset]]:
     """优先使用 openpyxl（基于内存字节流，避免占用文件锁），遇到非标准样式表异常或缺失时自动回退至 XML 直解析。"""
-    raw_bytes = xlsx_path.read_bytes()
-    try:
-        import openpyxl  # type: ignore[import-untyped]
-    except ImportError:
-        logger.info("未安装 openpyxl，启用内置 XML 工作簿解析引擎。")
-        return _parse_xlsx_bytes_xml(raw_bytes, source_url=source_url)
-
-    wb: Any = None
-    try:
-        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
-        results: List[Tuple[SheetMeta, TabularDataset]] = []
-        for idx, sheet_name in enumerate(wb.sheetnames):
-            ws = wb[sheet_name]
-            raw_rows: List[List[Any]] = []
-            for row in ws.iter_rows(values_only=True):
-                cleaned = [_normalize_cell_value(c) for c in row]
-                if any(str(v).strip() != "" for v in cleaned):
-                    raw_rows.append(cleaned)
-            results.append(_build_sheet_meta_and_dataset(sheet_name, idx, raw_rows, source_url))
-        return results
-    except (TypeError, ValueError, KeyError) as exc:
-        logger.warning("openpyxl 解析样式或结构异常，已自动回退至内置 XML 工作簿解析: %s", exc)
-        return _parse_xlsx_bytes_xml(raw_bytes, source_url=source_url)
-    finally:
-        close_fn = getattr(wb, "close", None)
-        if callable(close_fn):
-            close_fn()
+    return [(meta, ds) for meta, ds, _ in parse_xlsx_workbook_sheets_indexed(xlsx_path, source_url=source_url)]
 
 
 def _resolve_target_doc_url(config: Dict[str, Any]) -> str:
@@ -791,12 +835,12 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         **kwargs: Any,
     ) -> List[SheetMeta]:
         del secrets
-        from ..strain_sheet_normalizer import ALL_STRAIN_SHEETS_ID, is_summary_sheet_title
+        from ..strain_sheet_normalizer import ALL_STRAIN_SHEETS_ID, is_strain_inventory_sheet
 
         force_refresh = bool(kwargs.get("force_refresh", False))
         sheets = self._export_sheets_with_browser(config, force_refresh=force_refresh)
         metas = [meta for meta, _ in sheets]
-        strain_sheets = [meta for meta, ds in sheets if not is_summary_sheet_title(meta.title) and ds.headers]
+        strain_sheets = [meta for meta, ds in sheets if is_strain_inventory_sheet(meta.title, ds.headers)]
         if len(sheets) > 1 and strain_sheets:
             aggregate = SheetMeta(
                 sheet_id=ALL_STRAIN_SHEETS_ID,

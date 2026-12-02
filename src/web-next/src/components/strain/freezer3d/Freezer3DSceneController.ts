@@ -40,6 +40,7 @@ import {
   releaseFreezerInterior,
   releaseRackDetailedDrawers,
   updateBoxHighlightRing,
+  updateBoxHoverGhostTube,
   type BoxDetailLayer,
   type BoxRig,
   type DisposableBag,
@@ -52,6 +53,7 @@ import {
 import { createLabFloorTexture } from './textureFactory'
 import type {
   Freezer3DCallbacks,
+  Freezer3DRelocateOverlay,
   Freezer3DSceneStats,
   Freezer3DState,
 } from './types'
@@ -89,6 +91,7 @@ export class Freezer3DSceneController {
   private freezerRigs: FreezerRig[] = []
   private cachedDetailBoxes: BoxRig[] = []
   private state: Freezer3DState = createInitialFreezer3DState(null)
+  private relocateOverlay: Freezer3DRelocateOverlay | null = null
 
   private reducedMotion = false
   private paused = false
@@ -123,6 +126,8 @@ export class Freezer3DSceneController {
   private lastHoverKey = ''
   private hoveredDrawerId: string | null = null
   private hoveredBoxId: string | null = null
+  private hoveredEmptySlotBoxId: string | null = null
+  private hoveredEmptySlotLabel: string | null = null
   private tmpPulseDummy = new THREE.Object3D()
   private tmpDropMatrix = new THREE.Matrix4()
 
@@ -437,6 +442,9 @@ export class Freezer3DSceneController {
       this.autoFocusPending = true
     }
     this.state = { ...nextState }
+    if (nextState.stage !== 'box_open' || nextState.boxId !== this.hoveredEmptySlotBoxId) {
+      this.setHoveredEmptySlot(null, null)
+    }
     this.syncActiveBoxDetails()
     this.wakeUp()
   }
@@ -465,6 +473,13 @@ export class Freezer3DSceneController {
     this.userAzimuthOffset = 0
     this.userElevationOffset = 0
     this.userZoomScale = 1
+    this.wakeUp()
+  }
+
+  /** 同步 3D 直接挪盒模式下的暂存腾空与预落位覆盖层 */
+  setRelocateOverlay(overlay: Freezer3DRelocateOverlay | null): void {
+    this.relocateOverlay = overlay
+    this.shadowNeedsUpdate = true
     this.wakeUp()
   }
 
@@ -1235,8 +1250,28 @@ export class Freezer3DSceneController {
               boxRig.lidAngle = dampAngle(boxRig.lidAngle, targetLid, 13, dt, rm)
               boxRig.lidPivot.rotation.x = boxRig.lidAngle
 
-              // 未使用空盒位默认置空：仅在展开入库或动画期间临时显现物理实体盒，合盖归位后对称释放并复原空槽位
-              if (!boxRig.hasStoredSamples) {
+              const boxSlotKey = `${rig.freezer.id}|${shelf.shelf.id}|${rack.cabinet.id}|${drawer.drawer.id}|${boxRig.box.id}`
+              const relocateActive = Boolean(this.relocateOverlay?.active)
+              const isStagedTarget =
+                relocateActive && Boolean(this.relocateOverlay?.stagedTargetMap.has(boxSlotKey))
+              const isVacatedSource =
+                relocateActive &&
+                !isStagedTarget &&
+                Boolean(this.relocateOverlay?.vacatedSourceKeys.has(boxSlotKey))
+
+              if (isStagedTarget) {
+                boxRig.physicalGroup.visible = true
+                boxRig.emptyBayGroup.visible = false
+                ensureBoxOverviewLabelBuilt(boxRig, rack.detailBag)
+              } else if (isVacatedSource) {
+                this.evictBoxDetailsFromCache(boxRig)
+                boxRig.physicalGroup.visible = false
+                boxRig.emptyBayGroup.visible = true
+              } else if (boxRig.hasStoredSamples) {
+                boxRig.physicalGroup.visible = true
+                boxRig.emptyBayGroup.visible = false
+              } else {
+                // 未使用空盒位默认置空：仅在展开入库或动画期间临时显现物理实体盒，合盖归位后对称释放并复原空槽位
                 const isEmptyBoxActive =
                   isTargetBox ||
                   boxRig.flyProgress > 0.0005 ||
@@ -1273,14 +1308,17 @@ export class Freezer3DSceneController {
                 this.state.stage === 'drawer_pulled' &&
                 isTargetDrawer &&
                 this.hoveredBoxId === boxRig.box.id
-              const isPhysicalVisible = boxRig.hasStoredSamples || boxRig.physicalGroup.visible
-              const targetLift = isHoverBox && isPhysicalVisible ? 0.018 : 0
+              const isPhysicalVisible = boxRig.physicalGroup.visible
+              const baseStagedLift = isStagedTarget ? 0.01 : 0
+              const targetLift = isPhysicalVisible
+                ? Math.max(baseStagedLift, isHoverBox ? 0.018 : 0)
+                : 0
               boxRig.hoverLift = damp(boxRig.hoverLift, targetLift, 15, dt, rm)
               if (boxRig.selectionFrameMesh) {
-                boxRig.selectionFrameMesh.visible = isHoverBox && isPhysicalVisible
+                boxRig.selectionFrameMesh.visible = isPhysicalVisible && (isHoverBox || isStagedTarget)
               }
               if (boxRig.emptyBayHoverMesh) {
-                boxRig.emptyBayHoverMesh.visible = isHoverBox && !boxRig.hasStoredSamples
+                boxRig.emptyBayHoverMesh.visible = isHoverBox && !isPhysicalVisible
               }
 
               if (
@@ -1330,6 +1368,15 @@ export class Freezer3DSceneController {
               }
 
               const details = boxRig.details
+              if (details?.hoverGhostTubeGroup?.visible) {
+                if (rm) {
+                  details.hoverGhostTubeGroup.position.y = 0
+                } else {
+                  details.hoverGhostTubeGroup.position.y =
+                    (Math.sin(this.elapsedSeconds * 4.5) * 0.5 + 0.5) * (boxRig.boxHeight * 0.05)
+                  allSettled = false
+                }
+              }
               if (
                 details?.highlightRingsMesh &&
                 details.highlightRingsMesh.visible &&
@@ -1491,6 +1538,7 @@ export class Freezer3DSceneController {
     const hoverTargetChanged = this.hoveredDrawerId !== null || this.hoveredBoxId !== null
     this.hoveredDrawerId = null
     this.hoveredBoxId = null
+    this.setHoveredEmptySlot(null, null)
     if (hoverTargetChanged) {
       this.wakeUp()
     }
@@ -1642,10 +1690,45 @@ export class Freezer3DSceneController {
     ) {
       return details.occupiedSlotLookup[instanceId] ?? null
     }
-    if (hitObject === details.emptySlotMesh || hitObject === details.emptySlotBottomMesh) {
+    if (
+      hitObject === details.emptySlotMesh ||
+      hitObject === details.emptySlotBottomMesh ||
+      hitObject === details.emptySlotHitMesh
+    ) {
       return details.emptySlotLookup[instanceId] ?? null
     }
     return null
+  }
+
+  private setHoveredEmptySlot(boxId: string | null, slotLabel: string | null): void {
+    if (this.hoveredEmptySlotBoxId === boxId && this.hoveredEmptySlotLabel === slotLabel) {
+      return
+    }
+    if (this.hoveredEmptySlotBoxId && this.hoveredEmptySlotBoxId !== boxId) {
+      for (const rig of this.freezerRigs) {
+        const oldBoxRig = rig.boxMap.get(this.hoveredEmptySlotBoxId)
+        if (oldBoxRig) {
+          updateBoxHoverGhostTube(oldBoxRig, null)
+          break
+        }
+      }
+    }
+    this.hoveredEmptySlotBoxId = boxId
+    this.hoveredEmptySlotLabel = slotLabel
+    if (boxId) {
+      for (const rig of this.freezerRigs) {
+        const nextBoxRig = rig.boxMap.get(boxId)
+        if (nextBoxRig) {
+          updateBoxHoverGhostTube(nextBoxRig, slotLabel)
+          break
+        }
+      }
+    } else if (this.hoveredEmptySlotBoxId === null) {
+      for (const cachedBox of this.cachedDetailBoxes) {
+        updateBoxHoverGhostTube(cachedBox, null)
+      }
+    }
+    this.wakeUp()
   }
 
   private setHoverTargets(drawerId: string | null, boxId: string | null): void {
@@ -1689,6 +1772,15 @@ export class Freezer3DSceneController {
 
     if (userData.kind === 'tube_grid' && slotMeta) {
       this.setHoverTargets(userData.drawerId, userData.boxId)
+      if (
+        this.state.stage === 'box_open' &&
+        !slotMeta.occupied &&
+        userData.boxId === this.state.boxId
+      ) {
+        this.setHoveredEmptySlot(userData.boxId, slotMeta.label)
+      } else {
+        this.setHoveredEmptySlot(null, null)
+      }
       this.lastHoverKey = `tube:${userData.boxId}:${slotMeta.label}`
       const boxRig = rig.boxMap.get(userData.boxId)
       const sample = slotMeta.sampleId ? (this.recordMap.get(slotMeta.sampleId) ?? null) : null
@@ -1708,6 +1800,8 @@ export class Freezer3DSceneController {
       })
       return
     }
+
+    this.setHoveredEmptySlot(null, null)
 
     if (userData.kind === 'box') {
       if (this.state.stage === 'rack_pulled') {
@@ -1829,6 +1923,16 @@ export class Freezer3DSceneController {
         }
         return
       case 'open_box':
+        if (this.relocateOverlay?.active && this.callbacks.onRelocateClickBox) {
+          this.callbacks.onRelocateClickBox({
+            freezerId: this.state.freezerId ?? '',
+            shelfId: intent.shelfId,
+            cabinetId: intent.cabinetId,
+            drawerId: intent.drawerId,
+            boxId: intent.boxId,
+          })
+          return
+        }
         this.callbacks.onOpenBox?.(intent.shelfId, intent.cabinetId, intent.drawerId, intent.boxId)
         return
       case 'click_tube': {

@@ -3,7 +3,16 @@
     <table class="strain-table">
       <thead>
         <tr>
-          <th class="col-checkbox"></th>
+          <th class="col-checkbox">
+            <input
+              type="checkbox"
+              data-testid="strain-table-select-all"
+              aria-label="全选当前列表"
+              :checked="Boolean(props.isAllSelected)"
+              :indeterminate="Boolean(props.isIndeterminate)"
+              @change="handleHeaderSelectAll"
+            />
+          </th>
           <th v-if="visibility.sampleCode !== false" class="col-sample-code sortable" @click="emit('sort', 'sampleCode')">
             菌株编号 <span class="sort-icon">{{ getSortIcon('sampleCode') }}</span>
           </th>
@@ -53,14 +62,15 @@
               active: props.activeId === group.representative.id,
               'has-duplicates': getDuplicates(group).length > 0
             }"
-            @click="emit('rowClick', group.representative)"
+            @click="handleRowElementClick($event, group.representative)"
             @dblclick="emit('viewDetail', group.representative)"
           >
-            <td class="col-checkbox">
+            <td class="col-checkbox" @click.stop="handleCheckboxCellClick($event, group.representative)">
               <input
                 type="checkbox"
+                :data-testid="`strain-row-check-${group.representative.id}`"
                 :checked="props.selectedIds.has(group.representative.id)"
-                @click.stop="handleCheckboxClick($event, group.representative, [group.representative, ...getDuplicates(group)])"
+                @click.stop="handleCheckboxClick($event, group.representative)"
               />
             </td>
             
@@ -141,14 +151,15 @@
                 selected: props.selectedIds.has(duplicate.id),
                 active: props.activeId === duplicate.id
               }"
-              @click="emit('rowClick', duplicate)"
+              @click="handleRowElementClick($event, duplicate)"
               @dblclick="emit('viewDetail', duplicate)"
             >
-              <td class="col-checkbox">
+              <td class="col-checkbox" @click.stop="handleCheckboxCellClick($event, duplicate)">
                 <input
                   type="checkbox"
+                  :data-testid="`strain-row-check-${duplicate.id}`"
                   :checked="props.selectedIds.has(duplicate.id)"
-                  @click.stop="handleCheckboxClick($event, duplicate, [group.representative, ...getDuplicates(group)])"
+                  @click.stop="handleCheckboxClick($event, duplicate)"
                 />
               </td>
               <td v-if="visibility.sampleCode !== false" class="col-sample-code">
@@ -237,6 +248,8 @@ const strainStore = useStrainStore()
 
 // 展开状态的记录（存储已展开的 accession）
 const expandedAccessions = ref<Set<string>>(new Set())
+// 独立于详情激活态(activeId)的连续多选锚点，避免勾选打开详情冲突
+const selectionAnchorId = ref<string | null>(null)
 
 const props = defineProps<{
   records: Array<{ representative: StrainRecord; duplicates: StrainRecord[] }>
@@ -245,21 +258,34 @@ const props = defineProps<{
   activeId?: string
   sortKey?: string
   sortOrder?: 'asc' | 'desc' | null
+  isAllSelected?: boolean
+  isIndeterminate?: boolean
 }>()
 
-const emit = defineEmits(['rowClick', 'toggleSelect', 'viewDetail', 'deleteRow', 'sort', 'shiftSelect', 'locateSample'])
+const emit = defineEmits([
+  'rowClick',
+  'toggleSelect',
+  'toggleSelectAll',
+  'viewDetail',
+  'deleteRow',
+  'sort',
+  'shiftSelect',
+  'locateSample',
+])
 
 // 辅助函数：安全获取 duplicates 数组（防止运行时 undefined 错误）
 function getDuplicates(group: { representative: StrainRecord; duplicates: StrainRecord[] }): StrainRecord[] {
   return group.duplicates || []
 }
 
-// 计算所有可见记录的扁平化列表（用于 Shift 选择）
-const flatRecords = computed(() => {
-  const result: StrainRecord[] = []
+// 计算当前列表中所有可被连续框选的记录 ID（仅纳入可见行，保证与视图顺序一致）
+const visibleFlatIds = computed<string[]>(() => {
+  const result: string[] = []
   props.records.forEach(group => {
-    result.push(group.representative)
-    getDuplicates(group).forEach(dup => result.push(dup))
+    result.push(group.representative.id)
+    if (isExpanded(getGroupKey(group.representative))) {
+      getDuplicates(group).forEach(dup => result.push(dup.id))
+    }
   })
   return result
 })
@@ -318,20 +344,44 @@ function isExpanded(groupKey: string): boolean {
   return expandedAccessions.value.has(groupKey)
 }
 
-// 处理复选框点击（包括所有备份）
-function handleCheckboxClick(event: MouseEvent, record: StrainRecord, _allRecords: StrainRecord[]) {
-  _log.debug('[handleCheckboxClick] shiftKey:', event.shiftKey, 'activeId:', props.activeId, 'record.id:', record.id)
-  
-  if (event.shiftKey && props.activeId) {
-    // 触发 Shift 键多选事件，传递扁平化的所有记录列表
-    _log.debug('[handleCheckboxClick] Emitting shiftSelect with', flatRecords.value.length, 'records')
-    emit('shiftSelect', props.activeId, record.id, flatRecords.value.map(r => r.id))
-  } else {
-    // 非 Shift 点击：先设置 activeId，然后切换选中状态
-    // 这样可以确保后续 Shift+点击有正确的起始点
-    emit('rowClick', record)
-    emit('toggleSelect', record.id)
+function handleHeaderSelectAll(event: Event) {
+  const checked = (event.target as HTMLInputElement).checked
+  emit('toggleSelectAll', checked)
+}
+
+function applySelectionClick(shiftKey: boolean, record: StrainRecord) {
+  if (shiftKey && selectionAnchorId.value && selectionAnchorId.value !== record.id) {
+    _log.debug('[applySelectionClick] shiftSelect from', selectionAnchorId.value, 'to', record.id)
+    emit('shiftSelect', selectionAnchorId.value, record.id, visibleFlatIds.value)
+    selectionAnchorId.value = record.id
+    return
   }
+  selectionAnchorId.value = record.id
+  emit('toggleSelect', record.id)
+}
+
+// 处理复选框点击：严禁触发 rowClick 打开详情窗口
+function handleCheckboxClick(event: MouseEvent, record: StrainRecord) {
+  applySelectionClick(event.shiftKey, record)
+}
+
+// 点击复选框所在单元格空白处同样仅执行勾选/连选，避免冒泡到 tr 打开详情
+function handleCheckboxCellClick(event: MouseEvent, record: StrainRecord) {
+  applySelectionClick(event.shiftKey, record)
+}
+
+// 行点击分发：Shift/Ctrl 修饰键走快捷多选且不打开详情，仅普通单击触发 rowClick
+function handleRowElementClick(event: MouseEvent, record: StrainRecord) {
+  if (event.shiftKey) {
+    window.getSelection()?.removeAllRanges()
+    applySelectionClick(true, record)
+    return
+  }
+  if (event.ctrlKey || event.metaKey) {
+    applySelectionClick(false, record)
+    return
+  }
+  emit('rowClick', record)
 }
 
 function getSortIcon(key: string) {

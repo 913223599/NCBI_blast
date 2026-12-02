@@ -1,0 +1,1025 @@
+# -*- coding: utf-8 -*-
+"""
+腾讯文档在线表格类数据库操作驱动 (tencent_docs_sheet_db.py)。
+
+定位与安全红线：
+1. 依托已扫码登录的 Playwright 持久化会话，直接通过页内 `window.SpreadsheetApp` 的
+   `workbook.worksheetManager` 与 `behaviorApi` 执行低延迟、无剪贴板污染的结构化读写与 DDL；
+2. 内置强制写保护白名单 `allowed_sheet_names`：若配置了白名单，所有增/改/删操作在进入页面执行前
+   严格校验目标工作表名，越界立即抛出 `PermissionError`，彻底防止误触正式业务工作表；
+3. `playwright` 仅在进入上下文会话时延迟导入，保证 `pytest -m offline` 与无浏览器环境零报错加载。
+"""
+from __future__ import annotations
+
+import logging
+import secrets
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from pydantic import BaseModel, Field
+
+from .connectors.tencent_docs_browser import (
+    TencentDocsBrowserConnector,
+    _is_login_gate_url,
+    _resolve_target_doc_url,
+    _safe_close_context,
+    _sanitize_profile_name,
+)
+
+logger = logging.getLogger(__name__)
+
+_DIRECTION_BEFORE = 2
+_DIRECTION_AFTER = 1
+_SHEET_TYPE_GRID = 1
+_SHEET_ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+
+class CellUpdate(BaseModel):
+    """单个单元格更新指令（0-based 坐标）。"""
+
+    row: int = Field(..., ge=0)
+    col: int = Field(..., ge=0)
+    value: Any = ""
+
+
+class SheetMutationResult(BaseModel):
+    """远端工作表写操作 / DDL 执行结果契约。"""
+
+    ok: bool
+    operation: str
+    sheet_name: str
+    elapsed_ms: float = 0.0
+    verified: bool = False
+    details: Dict[str, Any] = Field(default_factory=dict)
+    error: Optional[str] = None
+
+
+def _generate_unique_sheet_id(existing_ids: List[str]) -> str:
+    existing = set(existing_ids)
+    for _ in range(32):
+        cand = "".join(secrets.choice(_SHEET_ID_ALPHABET) for _ in range(6))
+        if cand not in existing:
+            return cand
+    return f"t{int(time.time()) % 100000:05d}"
+
+
+def _col_index_to_a1(col_idx: int) -> str:
+    n = int(col_idx) + 1
+    chars: List[str] = []
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        chars.append(chr(ord("A") + rem))
+    return "".join(reversed(chars))
+
+
+def _cell_to_a1(row: int, col: int) -> str:
+    return f"{_col_index_to_a1(col)}{int(row) + 1}"
+
+
+def _extract_cell_raw_and_formatted(cell_data: Any) -> Tuple[Any, str]:
+    if cell_data is None:
+        return None, ""
+    if not isinstance(cell_data, dict):
+        return cell_data, str(cell_data)
+    raw_val = cell_data.get("value")
+    if isinstance(raw_val, dict) and "formulaResult" in raw_val:
+        fres = raw_val.get("formulaResult") or {}
+        if isinstance(fres, dict) and fres.get("value") is not None:
+            raw_val = fres.get("value")
+    fmt_obj = cell_data.get("formattedValue")
+    if isinstance(fmt_obj, dict):
+        fmt_val = str(fmt_obj.get("value") if fmt_obj.get("value") is not None else "")
+    elif fmt_obj is not None:
+        fmt_val = str(fmt_obj)
+    elif raw_val is not None:
+        fmt_val = str(raw_val)
+    else:
+        fmt_val = ""
+    return raw_val, fmt_val
+
+
+class TencentDocsSheetDBSession:
+    """将腾讯文档远程工作簿封装为类数据库操作会话。"""
+
+    def __init__(
+        self,
+        config: Dict[str, Any],
+        *,
+        allowed_sheet_names: Optional[Set[str]] = None,
+        browser_connector: Optional[TencentDocsBrowserConnector] = None,
+        headless: bool = True,
+        timeout_sec: int = 45,
+        page: Any = None,
+    ) -> None:
+        self.config = dict(config or {})
+        self.allowed_sheet_names: Optional[Set[str]] = (
+            {str(name).strip() for name in allowed_sheet_names if str(name).strip()}
+            if allowed_sheet_names is not None
+            else None
+        )
+        self.connector = browser_connector or TencentDocsBrowserConnector()
+        self.headless = headless
+        self.timeout_sec = max(15, int(timeout_sec or 45))
+        self._injected_page = page
+        self._playwright_cm: Any = None
+        self._context: Any = None
+        self._page: Any = page
+
+    def __enter__(self) -> "TencentDocsSheetDBSession":
+        if self._page is not None:
+            return self
+
+        status = self.connector.get_login_status(self.config)
+        if not status.get("logged_in"):
+            raise PermissionError("尚未完成腾讯文档扫码登录或会话已失效，请先完成浏览器扫码登录。")
+
+        try:
+            from playwright.sync_api import sync_playwright  # type: ignore[import-untyped]
+        except ImportError as exc:
+            raise RuntimeError(f"缺少 Playwright 运行时: {exc}") from exc
+
+        from src.utils.headless_browser_manager import get_launch_options
+        from .connectors.tencent_docs_browser import _open_persistent_context
+
+        target_url = _resolve_target_doc_url(self.config)
+        profile_name = _sanitize_profile_name(self.config.get("profile_name"))
+        profile_dir = self.connector.get_profile_dir(profile_name)
+        report = self.connector._ensure_browser_ready()
+        raw_opts = get_launch_options(headless_override=self.headless)
+
+        self._playwright_cm = sync_playwright()
+        pw = self._playwright_cm.__enter__()
+        try:
+            self._context = _open_persistent_context(
+                pw, profile_dir, report, raw_opts, headless=self.headless
+            )
+            page = self._context.pages[0] if self._context.pages else self._context.new_page()
+            page.goto(target_url, wait_until="domcontentloaded", timeout=self.timeout_sec * 1000)
+            page.wait_for_selector(".menu-button-file", timeout=15000)
+            page.wait_for_function(
+                "() => Boolean(window.SpreadsheetApp && window.SpreadsheetApp.workbook && window.SpreadsheetApp.behaviorApi)",
+                timeout=20000,
+            )
+            time.sleep(1.5)
+            if _is_login_gate_url(page.url):
+                raise PermissionError("腾讯文档会话已失效，需要重新扫码登录。")
+            self._page = page
+            return self
+        except Exception:
+            self.close()
+            raise
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.close()
+        return False
+
+    def close(self) -> None:
+        if self._injected_page is None and self._context is not None:
+            _safe_close_context(self._context)
+        self._context = None
+        if self._injected_page is None:
+            self._page = None
+        if self._playwright_cm is not None:
+            try:
+                self._playwright_cm.__exit__(None, None, None)
+            except Exception as exc:
+                logger.debug("退出 Playwright 上下文清理忽略: %s", exc)
+            self._playwright_cm = None
+
+    def _require_page(self) -> Any:
+        if self._page is None:
+            raise RuntimeError("TencentDocsSheetDBSession 尚未打开，请使用 with 上下文进入会话。")
+        return self._page
+
+    def _assert_sheet_writable(self, sheet_name: str) -> None:
+        normalized = str(sheet_name or "").strip()
+        if not normalized:
+            raise ValueError("工作表名称不能为空。")
+        if self.allowed_sheet_names is not None and normalized not in self.allowed_sheet_names:
+            raise PermissionError(
+                f"写保护白名单拦截: 工作表「{normalized}」不在允许写入列表内 ({sorted(self.allowed_sheet_names)})。"
+            )
+
+    def _get_sheet_meta(self, sheet_name: str) -> Dict[str, Any]:
+        for item in self.list_sheets_live():
+            if item["title"] == sheet_name:
+                return item
+        raise KeyError(f"远端未找到工作表「{sheet_name}」")
+
+    def list_sheets_live(self) -> List[Dict[str, Any]]:
+        page = self._require_page()
+        js = """() => {
+            const wm = window.SpreadsheetApp?.workbook?.worksheetManager;
+            if (!wm) return [];
+            const list = wm.getSheetList ? wm.getSheetList() : [];
+            return list.map((sh, idx) => ({
+                sheet_id: sh.getSheetId ? String(sh.getSheetId()) : '',
+                title: sh.getSheetName ? String(sh.getSheetName()) : '',
+                index: sh.getIndex ? Number(sh.getIndex()) : idx,
+                row_count: sh.getRowCount ? Number(sh.getRowCount()) : 0,
+                col_count: sh.getColCount ? Number(sh.getColCount()) : 0,
+                sheet_type: sh.getSheetType ? Number(sh.getSheetType()) : 1,
+                hidden: sh.getSheetState ? sh.getSheetState() !== 0 && String(sh.getSheetState()).toLowerCase() !== 'visible' : false,
+            }));
+        }"""
+        raw = page.evaluate(js)
+        return list(raw or [])
+
+    def _run_mutation(
+        self,
+        operation: str,
+        sheet_name: str,
+        js: str,
+        arg: Dict[str, Any],
+        *,
+        extra_guard_sheets: Optional[List[str]] = None,
+    ) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        for extra_name in extra_guard_sheets or []:
+            self._assert_sheet_writable(extra_name)
+
+        page = self._require_page()
+        t0 = time.perf_counter()
+        try:
+            res = page.evaluate(js, arg)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if isinstance(res, dict) and res.get("ok") is False:
+                return SheetMutationResult(
+                    ok=False,
+                    operation=operation,
+                    sheet_name=sheet_name,
+                    elapsed_ms=round(elapsed_ms, 2),
+                    error=str(res.get("error") or "远端执行返回失败"),
+                    details=dict(res),
+                )
+            details = dict(res) if isinstance(res, dict) else {"raw": res}
+            return SheetMutationResult(
+                ok=True,
+                operation=operation,
+                sheet_name=sheet_name,
+                elapsed_ms=round(elapsed_ms, 2),
+                verified=True,
+                details=details,
+            )
+        except Exception as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return SheetMutationResult(
+                ok=False,
+                operation=operation,
+                sheet_name=sheet_name,
+                elapsed_ms=round(elapsed_ms, 2),
+                error=str(exc),
+            )
+
+    # ─── 工作表级 DDL (Create / Rename / Copy / Delete / Color) ────────
+
+    def create_sheet(
+        self,
+        sheet_name: str,
+        *,
+        row_count: int = 100,
+        col_count: int = 26,
+        sheet_index: Optional[int] = None,
+    ) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        existing = self.list_sheets_live()
+        if any(s["title"] == sheet_name for s in existing):
+            return SheetMutationResult(
+                ok=False,
+                operation="create_sheet",
+                sheet_name=sheet_name,
+                error=f"已存在同名工作表「{sheet_name}」",
+            )
+
+        new_sheet_id = _generate_unique_sheet_id([s["sheet_id"] for s in existing])
+        target_index = len(existing) if sheet_index is None else max(0, int(sheet_index))
+        js = """async ({sheetId, sheetIndex, sheetName, sheetType, rowCount, colCount}) => {
+            const api = window.SpreadsheetApp?.behaviorApi?.sheetApi;
+            const wm = window.SpreadsheetApp?.workbook?.worksheetManager;
+            if (!api || !wm) return {ok: false, error: 'SpreadsheetApp 未就绪'};
+            await api.insertSheet({sheetId, sheetIndex, sheetName, sheetType, rowCount, colCount});
+            const created = wm.getSheetBySheetName(sheetName);
+            return {
+                ok: Boolean(created),
+                sheet_id: created ? String(created.getSheetId()) : sheetId,
+                index: created ? Number(created.getIndex()) : sheetIndex,
+            };
+        }"""
+        return self._run_mutation(
+            "create_sheet",
+            sheet_name,
+            js,
+            {
+                "sheetId": new_sheet_id,
+                "sheetIndex": target_index,
+                "sheetName": sheet_name,
+                "sheetType": _SHEET_TYPE_GRID,
+                "rowCount": int(row_count),
+                "colCount": int(col_count),
+            },
+        )
+
+    def rename_sheet(self, old_name: str, new_name: str) -> SheetMutationResult:
+        self._assert_sheet_writable(old_name)
+        self._assert_sheet_writable(new_name)
+        meta = self._get_sheet_meta(old_name)
+        js = """async ({sheetId, newName}) => {
+            const api = window.SpreadsheetApp?.behaviorApi?.sheetApi;
+            const wm = window.SpreadsheetApp?.workbook?.worksheetManager;
+            await api.renameSheet({sheetId, sheetName: newName});
+            const sh = wm.getSheetBySheetId(sheetId);
+            return {ok: Boolean(sh && sh.getSheetName() === newName), sheet_id: sheetId, sheet_name: sh?.getSheetName?.() || ''};
+        }"""
+        return self._run_mutation(
+            "rename_sheet",
+            new_name,
+            js,
+            {"sheetId": meta["sheet_id"], "newName": new_name},
+            extra_guard_sheets=[old_name],
+        )
+
+    def copy_sheet(self, source_name: str, new_name: str) -> SheetMutationResult:
+        self._assert_sheet_writable(new_name)
+        meta = self._get_sheet_meta(source_name)
+        existing_ids = [s["sheet_id"] for s in self.list_sheets_live()]
+        new_sheet_id = _generate_unique_sheet_id(existing_ids)
+        js = """async ({sheetId, newSheetId, newSheetName}) => {
+            const api = window.SpreadsheetApp?.behaviorApi?.sheetApi;
+            const wm = window.SpreadsheetApp?.workbook?.worksheetManager;
+            await api.copySheet({sheetId, newSheetId, newSheetName});
+            const sh = wm.getSheetBySheetName(newSheetName);
+            return {ok: Boolean(sh), new_sheet_id: sh ? String(sh.getSheetId()) : newSheetId};
+        }"""
+        return self._run_mutation(
+            "copy_sheet",
+            new_name,
+            js,
+            {"sheetId": meta["sheet_id"], "newSheetId": new_sheet_id, "newSheetName": new_name},
+        )
+
+    def delete_sheet(self, sheet_name: str) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        meta = self._get_sheet_meta(sheet_name)
+        js = """async ({sheetId, sheetIndex, sheetName}) => {
+            const api = window.SpreadsheetApp?.behaviorApi?.sheetApi;
+            const wm = window.SpreadsheetApp?.workbook?.worksheetManager;
+            await api.deleteSheet({sheetId, sheetIndex});
+            const stillExists = Boolean(wm.getSheetBySheetId(sheetId) || wm.getSheetBySheetName(sheetName));
+            return {ok: !stillExists, deleted_sheet_id: sheetId};
+        }"""
+        return self._run_mutation(
+            "delete_sheet",
+            sheet_name,
+            js,
+            {"sheetId": meta["sheet_id"], "sheetIndex": meta["index"], "sheetName": sheet_name},
+        )
+
+    def set_tab_color(self, sheet_name: str, rgb_hex: str) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        meta = self._get_sheet_meta(sheet_name)
+        js = """async ({sheetId, rgbHex}) => {
+            const api = window.SpreadsheetApp?.behaviorApi?.sheetApi;
+            const wm = window.SpreadsheetApp?.workbook?.worksheetManager;
+            await api.setSheetTabColor({sheetId, tabColor: rgbHex ? {rgb: rgbHex} : null});
+            const sh = wm.getSheetBySheetId(sheetId);
+            return {ok: true, tab_color: sh?.getTabColor?.() || null};
+        }"""
+        return self._run_mutation("set_tab_color", sheet_name, js, {"sheetId": meta["sheet_id"], "rgbHex": rgb_hex})
+
+    # ─── 实时直读 (Read) & 懒加载页签激活 ────────────────────────────────
+
+    def ensure_sheet_loaded(self, sheet_name: str, *, activate: bool = False, timeout_sec: float = 10.0) -> bool:
+        """确保指定工作表已触发前端懒加载初始化；`activate=True` 时同时切换为当前视图激活页签。"""
+        page = self._require_page()
+        state = page.evaluate(
+            """({sheetName}) => {
+                const wb = window.SpreadsheetApp?.workbook;
+                const wm = wb?.worksheetManager;
+                const sh = wm?.getSheetBySheetName?.(sheetName);
+                if (!sh) return {found: false};
+                return {
+                    found: true,
+                    sheet_id: String(sh.getSheetId()),
+                    is_active: wb?.activeSheetId === sh.getSheetId(),
+                    initialized: sh.getIsInitialized ? Boolean(sh.getIsInitialized()) : true,
+                };
+            }""",
+            {"sheetName": sheet_name},
+        )
+        if not state or not state.get("found"):
+            raise KeyError(f"远端未找到工作表「{sheet_name}」")
+        if state.get("initialized") and (not activate or state.get("is_active")):
+            return True
+
+        clicked = page.evaluate(
+            """({sheetName}) => {
+                const items = Array.from(document.querySelectorAll('.tab-bar-item-title'));
+                const target = items.find(el => (el.innerText || el.textContent || '').trim() === sheetName);
+                if (!target) return false;
+                target.scrollIntoView({block: 'nearest', inline: 'center'});
+                target.click();
+                return true;
+            }""",
+            {"sheetName": sheet_name},
+        )
+        if not clicked:
+            return bool(state.get("initialized"))
+
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            ready = page.evaluate(
+                """({sheetName, wantActive}) => {
+                    const wb = window.SpreadsheetApp?.workbook;
+                    const wm = wb?.worksheetManager;
+                    const sh = wm?.getSheetBySheetName?.(sheetName);
+                    if (!sh) return false;
+                    const inited = sh.getIsInitialized ? Boolean(sh.getIsInitialized()) : true;
+                    const activeOk = !wantActive || wb?.activeSheetId === sh.getSheetId();
+                    return inited && activeOk;
+                }""",
+                {"sheetName": sheet_name, "wantActive": activate},
+            )
+            if ready:
+                time.sleep(0.25)
+                return True
+            time.sleep(0.2)
+        return False
+
+    def read_cell_live(self, sheet_name: str, row: int, col: int) -> Dict[str, Any]:
+        self.ensure_sheet_loaded(sheet_name, activate=False)
+        page = self._require_page()
+        js = """({sheetName, row, col}) => {
+            const wm = window.SpreadsheetApp?.workbook?.worksheetManager;
+            const sh = wm?.getSheetBySheetName?.(sheetName);
+            if (!sh) return {found: false};
+            const data = sh.getCellDataAtPosition(row, col);
+            return {found: true, data: data || null};
+        }"""
+        res = page.evaluate(js, {"sheetName": sheet_name, "row": int(row), "col": int(col)})
+        if not res or not res.get("found"):
+            raise KeyError(f"远端未找到工作表「{sheet_name}」")
+        raw_val, fmt_val = _extract_cell_raw_and_formatted(res.get("data"))
+        display_val = fmt_val[1:] if fmt_val.startswith("'") else fmt_val
+        return {
+            "row": int(row),
+            "col": int(col),
+            "raw": raw_val,
+            "formatted": fmt_val,
+            "display": display_val,
+        }
+
+    def wait_cell_formula_value(
+        self,
+        sheet_name: str,
+        row: int,
+        col: int,
+        *,
+        expected: Optional[str] = None,
+        timeout_sec: float = 8.0,
+    ) -> Dict[str, Any]:
+        """轮询等待官方前端公式引擎 `formulaCalcService` 回填单元格计算结果。"""
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        latest = self.read_cell_live(sheet_name, row, col)
+        while time.monotonic() < deadline:
+            fmt = str(latest.get("display") or latest.get("formatted") or "").strip()
+            is_unsettled_formula = not fmt or "formulaCalcData" in fmt
+            if not is_unsettled_formula:
+                if expected is None or fmt == str(expected).strip():
+                    return {**latest, "settled": True}
+            time.sleep(0.3)
+            latest = self.read_cell_live(sheet_name, row, col)
+        fmt = str(latest.get("display") or latest.get("formatted") or "").strip()
+        settled = bool(fmt) and "formulaCalcData" not in fmt and (expected is None or fmt == str(expected).strip())
+        return {**latest, "settled": settled}
+
+    def read_sheet_live(
+        self,
+        sheet_name: str,
+        *,
+        max_rows: int = 500,
+        max_cols: int = 40,
+    ) -> Dict[str, Any]:
+        self.ensure_sheet_loaded(sheet_name, activate=False)
+        page = self._require_page()
+        js = """({sheetName, maxRows, maxCols}) => {
+            const wm = window.SpreadsheetApp?.workbook?.worksheetManager;
+            const sh = wm?.getSheetBySheetName?.(sheetName);
+            if (!sh) return {found: false};
+            const totalR = Math.min(Number(sh.getRowCount() || 0), maxRows);
+            const totalC = Math.min(Number(sh.getColCount() || 0), maxCols);
+            const rawGrid = [];
+            const fmtGrid = [];
+            let maxNonEmptyRow = -1;
+            let maxNonEmptyCol = -1;
+            for (let r = 0; r < totalR; r++) {
+                const rawRow = [];
+                const fmtRow = [];
+                let rowHasVal = false;
+                for (let c = 0; c < totalC; c++) {
+                    const cell = sh.getCellDataAtPosition(r, c);
+                    let rv = cell && cell.value !== undefined && cell.value !== null ? cell.value : '';
+                    if (rv && typeof rv === 'object' && 'formulaResult' in rv) {
+                        const fr = rv.formulaResult || {};
+                        rv = fr.value !== undefined && fr.value !== null ? fr.value : '';
+                    }
+                    const fv = cell && cell.formattedValue && cell.formattedValue.value !== undefined
+                        ? String(cell.formattedValue.value)
+                        : (rv !== '' ? String(rv) : '');
+                    rawRow.push(rv);
+                    fmtRow.push(fv);
+                    if (rv !== '' || fv !== '') {
+                        rowHasVal = true;
+                        if (c > maxNonEmptyCol) maxNonEmptyCol = c;
+                    }
+                }
+                rawGrid.push(rawRow);
+                fmtGrid.push(fmtRow);
+                if (rowHasVal) maxNonEmptyRow = r;
+            }
+            const trimmedRaw = maxNonEmptyRow < 0 ? [] : rawGrid.slice(0, maxNonEmptyRow + 1).map(r => r.slice(0, maxNonEmptyCol + 1));
+            const trimmedFmt = maxNonEmptyRow < 0 ? [] : fmtGrid.slice(0, maxNonEmptyRow + 1).map(r => r.slice(0, maxNonEmptyCol + 1));
+            return {
+                found: true,
+                sheet_id: String(sh.getSheetId()),
+                row_count: Number(sh.getRowCount() || 0),
+                col_count: Number(sh.getColCount() || 0),
+                raw_grid: trimmedRaw,
+                formatted_grid: trimmedFmt,
+            };
+        }"""
+        res = page.evaluate(
+            js, {"sheetName": sheet_name, "maxRows": int(max_rows), "maxCols": int(max_cols)}
+        )
+        if not res or not res.get("found"):
+            raise KeyError(f"远端未找到工作表「{sheet_name}」")
+        raw_grid = list(res.get("raw_grid") or [])
+        fmt_grid = list(res.get("formatted_grid") or [])
+        headers = [str(c) for c in fmt_grid[0]] if fmt_grid else []
+        return {
+            "sheet_id": str(res.get("sheet_id") or ""),
+            "sheet_name": sheet_name,
+            "sheet_row_count": int(res.get("row_count") or 0),
+            "sheet_col_count": int(res.get("col_count") or 0),
+            "non_empty_rows": len(raw_grid),
+            "non_empty_cols": len(headers),
+            "headers": headers,
+            "raw_grid": raw_grid,
+            "formatted_grid": fmt_grid,
+        }
+
+    # ─── 单元格 & 行记录级 CRUD ────────────────────────────────────────
+
+    def batch_set_cells(self, sheet_name: str, updates: List[CellUpdate]) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        if not updates:
+            return SheetMutationResult(ok=True, operation="batch_set_cells", sheet_name=sheet_name, verified=True)
+        meta = self._get_sheet_meta(sheet_name)
+        payload_items = [
+            {"rowIndex": u.row, "colIndex": u.col, "userEnterValue": u.value}
+            for u in updates
+        ]
+        js = """async ({sheetId, rangeValues}) => {
+            const api = window.SpreadsheetApp?.behaviorApi?.cellApi;
+            await api.setRangeValue({sheetId, rangeValues});
+            return {ok: true, updated_cells: rangeValues.length};
+        }"""
+        return self._run_mutation(
+            "batch_set_cells",
+            sheet_name,
+            js,
+            {"sheetId": meta["sheet_id"], "rangeValues": payload_items},
+        )
+
+    def set_cell(self, sheet_name: str, row: int, col: int, value: Any) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        meta = self._get_sheet_meta(sheet_name)
+        js = """async ({sheetId, rowIndex, colIndex, userEnterValue}) => {
+            const api = window.SpreadsheetApp?.behaviorApi?.cellApi;
+            await api.setSingleValue({sheetId, rowIndex, colIndex, userEnterValue});
+            return {ok: true, row: rowIndex, col: colIndex};
+        }"""
+        res = self._run_mutation(
+            "set_cell",
+            sheet_name,
+            js,
+            {"sheetId": meta["sheet_id"], "rowIndex": int(row), "colIndex": int(col), "userEnterValue": value},
+        )
+        if res.ok:
+            return res
+        # 若 setSingleValue 要求快照参数，平滑回退到 setRangeValue 单格
+        fallback = self.batch_set_cells(sheet_name, [CellUpdate(row=row, col=col, value=value)])
+        fallback.operation = "set_cell"
+        fallback.details["fallback_from_single"] = res.error
+        return fallback
+
+    def set_cell_via_editor(self, sheet_name: str, row: int, col: int, text: str) -> SheetMutationResult:
+        """通过界面名称框定位 + 富文本公式栏输入，触发腾讯文档公式解析与前导零文本转换。"""
+        self._assert_sheet_writable(sheet_name)
+        t0 = time.perf_counter()
+        try:
+            self.ensure_sheet_loaded(sheet_name, activate=True)
+            page = self._require_page()
+            a1_ref = _cell_to_a1(row, col)
+            name_box = page.locator("input.bar-label").first
+            name_box.click(timeout=5000)
+            name_box.fill(a1_ref)
+            name_box.press("Enter")
+            time.sleep(0.25)
+
+            editor = page.locator("#alloy-simple-text-editor").first
+            editor.click(timeout=5000)
+            page.keyboard.press("Control+a")
+            page.keyboard.press("Backspace")
+            if text:
+                page.keyboard.type(text, delay=5)
+            page.keyboard.press("Enter")
+            time.sleep(0.55)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            cell_read = self.read_cell_live(sheet_name, row, col)
+            return SheetMutationResult(
+                ok=True,
+                operation="set_cell_via_editor",
+                sheet_name=sheet_name,
+                elapsed_ms=round(elapsed_ms, 2),
+                verified=True,
+                details={"a1_ref": a1_ref, "readback": cell_read},
+            )
+        except Exception as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return SheetMutationResult(
+                ok=False,
+                operation="set_cell_via_editor",
+                sheet_name=sheet_name,
+                elapsed_ms=round(elapsed_ms, 2),
+                error=str(exc),
+            )
+
+    def clear_range(
+        self,
+        sheet_name: str,
+        start_row: int,
+        end_row: int,
+        start_col: int,
+        end_col: int,
+    ) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        meta = self._get_sheet_meta(sheet_name)
+        js = """async ({sheetId, startRow, endRow, startCol, endCol}) => {
+            const app = window.SpreadsheetApp;
+            const api = app?.behaviorApi?.cellApi;
+            const ranges = app?.view?.getSelectionRanges?.() || [];
+            const GridRangeCtor = ranges[0]?.constructor;
+            if (GridRangeCtor) {
+                const gr = new GridRangeCtor(sheetId, startRow, endRow, startCol, endCol);
+                await api.clearContent({gridRanges: [gr]});
+                return {ok: true, method: 'clearContent'};
+            }
+            const rangeValues = [];
+            for (let r = startRow; r <= endRow; r++) {
+                for (let c = startCol; c <= endCol; c++) {
+                    rangeValues.push({rowIndex: r, colIndex: c, userEnterValue: null});
+                }
+            }
+            await api.setRangeValue({sheetId, rangeValues});
+            return {ok: true, method: 'setRangeValue_null', cleared_cells: rangeValues.length};
+        }"""
+        return self._run_mutation(
+            "clear_range",
+            sheet_name,
+            js,
+            {
+                "sheetId": meta["sheet_id"],
+                "startRow": int(start_row),
+                "endRow": int(end_row),
+                "startCol": int(start_col),
+                "endCol": int(end_col),
+            },
+        )
+
+    def append_rows(self, sheet_name: str, rows: List[List[Any]]) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        if not rows:
+            return SheetMutationResult(ok=True, operation="append_rows", sheet_name=sheet_name, verified=True)
+        live = self.read_sheet_live(sheet_name)
+        start_row = int(live["non_empty_rows"])
+        updates: List[CellUpdate] = []
+        for r_offset, row_vals in enumerate(rows):
+            for c_idx, val in enumerate(row_vals):
+                updates.append(CellUpdate(row=start_row + r_offset, col=c_idx, value=val))
+        res = self.batch_set_cells(sheet_name, updates)
+        res.operation = "append_rows"
+        res.details["start_row"] = start_row
+        res.details["appended_rows"] = len(rows)
+        return res
+
+    def query_rows(
+        self,
+        sheet_name: str,
+        where: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        live = self.read_sheet_live(sheet_name)
+        fmt_grid = live["formatted_grid"]
+        if len(fmt_grid) <= 1:
+            return []
+        headers = [str(h).strip() or f"Col_{i + 1}" for i, h in enumerate(fmt_grid[0])]
+        results: List[Dict[str, Any]] = []
+        for r_idx, row_vals in enumerate(fmt_grid[1:], start=1):
+            if not any(str(v).strip() != "" for v in row_vals):
+                continue
+            record: Dict[str, Any] = {"_row_index": r_idx}
+            for c_idx, col_name in enumerate(headers):
+                record[col_name] = row_vals[c_idx] if c_idx < len(row_vals) else ""
+            if where:
+                matched = all(str(record.get(k, "")).strip() == str(v).strip() for k, v in where.items())
+                if not matched:
+                    continue
+            results.append(record)
+        return results
+
+    def update_row_by_key(
+        self,
+        sheet_name: str,
+        key_col_name: str,
+        key_value: Any,
+        updates: Dict[str, Any],
+    ) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        live = self.read_sheet_live(sheet_name)
+        headers = [str(h).strip() for h in live["headers"]]
+        if key_col_name not in headers:
+            return SheetMutationResult(
+                ok=False,
+                operation="update_row_by_key",
+                sheet_name=sheet_name,
+                error=f"未找到主键列「{key_col_name}」",
+            )
+        matched_rows = self.query_rows(sheet_name, where={key_col_name: key_value})
+        if not matched_rows:
+            return SheetMutationResult(
+                ok=False,
+                operation="update_row_by_key",
+                sheet_name=sheet_name,
+                error=f"未找到 {key_col_name}={key_value} 的匹配行",
+            )
+        target_row_idx = int(matched_rows[0]["_row_index"])
+        cell_updates: List[CellUpdate] = []
+        for col_name, new_val in updates.items():
+            if col_name not in headers:
+                return SheetMutationResult(
+                    ok=False,
+                    operation="update_row_by_key",
+                    sheet_name=sheet_name,
+                    error=f"更新列「{col_name}」不存在",
+                )
+            cell_updates.append(CellUpdate(row=target_row_idx, col=headers.index(col_name), value=new_val))
+        res = self.batch_set_cells(sheet_name, cell_updates)
+        res.operation = "update_row_by_key"
+        res.details["row_index"] = target_row_idx
+        res.details["updated_columns"] = list(updates.keys())
+        return res
+
+    def delete_row_by_key(
+        self,
+        sheet_name: str,
+        key_col_name: str,
+        key_value: Any,
+    ) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        matched_rows = self.query_rows(sheet_name, where={key_col_name: key_value})
+        if not matched_rows:
+            return SheetMutationResult(
+                ok=False,
+                operation="delete_row_by_key",
+                sheet_name=sheet_name,
+                error=f"未找到 {key_col_name}={key_value} 的匹配行",
+            )
+        target_row_idx = int(matched_rows[0]["_row_index"])
+        res = self.delete_rows(sheet_name, target_row_idx, count=1)
+        res.operation = "delete_row_by_key"
+        res.details["deleted_row_index"] = target_row_idx
+        return res
+
+    # ─── 行/列结构 DDL 与布局能力 ──────────────────────────────────────
+
+    def insert_rows(
+        self,
+        sheet_name: str,
+        row_index: int,
+        count: int = 1,
+        *,
+        position: str = "before",
+    ) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        meta = self._get_sheet_meta(sheet_name)
+        direction = _DIRECTION_AFTER if position == "after" else _DIRECTION_BEFORE
+        js = """async ({sheetId, direction, index, count}) => {
+            const api = window.SpreadsheetApp?.behaviorApi?.dimensionApi;
+            await api.insertRows({sheetId, direction, dimensionDataList: [{index, count}]});
+            return {ok: true, index, count, direction};
+        }"""
+        return self._run_mutation(
+            "insert_rows",
+            sheet_name,
+            js,
+            {"sheetId": meta["sheet_id"], "direction": direction, "index": int(row_index), "count": int(count)},
+        )
+
+    def delete_rows(self, sheet_name: str, row_index: int, count: int = 1) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        meta = self._get_sheet_meta(sheet_name)
+        js = """async ({sheetId, index, count}) => {
+            const api = window.SpreadsheetApp?.behaviorApi?.dimensionApi;
+            await api.deleteRows({sheetId, dimensionDataList: [{index, count}]});
+            return {ok: true, index, count};
+        }"""
+        return self._run_mutation(
+            "delete_rows",
+            sheet_name,
+            js,
+            {"sheetId": meta["sheet_id"], "index": int(row_index), "count": int(count)},
+        )
+
+    def insert_cols(
+        self,
+        sheet_name: str,
+        col_index: int,
+        count: int = 1,
+        *,
+        position: str = "before",
+    ) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        meta = self._get_sheet_meta(sheet_name)
+        direction = _DIRECTION_AFTER if position == "after" else _DIRECTION_BEFORE
+        js = """async ({sheetId, direction, index, count}) => {
+            const api = window.SpreadsheetApp?.behaviorApi?.dimensionApi;
+            await api.insertCols({sheetId, direction, dimensionDataList: [{index, count}]});
+            return {ok: true, index, count, direction};
+        }"""
+        return self._run_mutation(
+            "insert_cols",
+            sheet_name,
+            js,
+            {"sheetId": meta["sheet_id"], "direction": direction, "index": int(col_index), "count": int(count)},
+        )
+
+    def delete_cols(self, sheet_name: str, col_index: int, count: int = 1) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        meta = self._get_sheet_meta(sheet_name)
+        js = """async ({sheetId, index, count}) => {
+            const api = window.SpreadsheetApp?.behaviorApi?.dimensionApi;
+            await api.deleteCols({sheetId, dimensionDataList: [{index, count}]});
+            return {ok: true, index, count};
+        }"""
+        return self._run_mutation(
+            "delete_cols",
+            sheet_name,
+            js,
+            {"sheetId": meta["sheet_id"], "index": int(col_index), "count": int(count)},
+        )
+
+    def set_freeze(self, sheet_name: str, row_count: int = 1, col_count: int = 0) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        meta = self._get_sheet_meta(sheet_name)
+        js = """async ({sheetId, rowCount, colCount}) => {
+            const app = window.SpreadsheetApp;
+            const dimApi = app?.behaviorApi?.dimensionApi;
+            const wm = app?.workbook?.worksheetManager;
+            const sh = wm?.getSheetBySheetId?.(sheetId);
+            if (dimApi && typeof dimApi.setFreeze === 'function') {
+                await dimApi.setFreeze({
+                    sheetId,
+                    freezeInfo: {rowCount, colCount},
+                    rowCount,
+                    colCount,
+                });
+            }
+            return {
+                ok: true,
+                frozen_rows: sh?.getFrozenRowCount ? Number(sh.getFrozenRowCount()) : null,
+                frozen_cols: sh?.getFrozenColCount ? Number(sh.getFrozenColCount()) : null,
+            };
+        }"""
+        return self._run_mutation(
+            "set_freeze",
+            sheet_name,
+            js,
+            {"sheetId": meta["sheet_id"], "rowCount": int(row_count), "colCount": int(col_count)},
+        )
+
+    def merge_cells(
+        self,
+        sheet_name: str,
+        start_row: int,
+        end_row: int,
+        start_col: int,
+        end_col: int,
+    ) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        meta = self._get_sheet_meta(sheet_name)
+        js = """async ({sheetId, startRow, endRow, startCol, endCol}) => {
+            const app = window.SpreadsheetApp;
+            const ranges = app?.view?.getSelectionRanges?.() || [];
+            const GridRangeCtor = ranges[0]?.constructor;
+            if (!GridRangeCtor) return {ok: false, error: '未获取到 GridRange 构造函数'};
+            const gr = new GridRangeCtor(sheetId, startRow, endRow, startCol, endCol);
+            await app.behaviorApi.mergeApi.mergeCells({
+                sheetId,
+                mergeRangesInfos: [{gridRange: gr}],
+                keepValue: true,
+            });
+            return {ok: true};
+        }"""
+        return self._run_mutation(
+            "merge_cells",
+            sheet_name,
+            js,
+            {
+                "sheetId": meta["sheet_id"],
+                "startRow": int(start_row),
+                "endRow": int(end_row),
+                "startCol": int(start_col),
+                "endCol": int(end_col),
+            },
+        )
+
+    def unmerge_cells(
+        self,
+        sheet_name: str,
+        start_row: int,
+        end_row: int,
+        start_col: int,
+        end_col: int,
+    ) -> SheetMutationResult:
+        self._assert_sheet_writable(sheet_name)
+        meta = self._get_sheet_meta(sheet_name)
+        js = """async ({sheetId, startRow, endRow, startCol, endCol}) => {
+            const app = window.SpreadsheetApp;
+            const ranges = app?.view?.getSelectionRanges?.() || [];
+            const GridRangeCtor = ranges[0]?.constructor;
+            if (!GridRangeCtor) return {ok: false, error: '未获取到 GridRange 构造函数'};
+            const gr = new GridRangeCtor(sheetId, startRow, endRow, startCol, endCol);
+            await app.behaviorApi.mergeApi.unmergeCells({
+                sheetId,
+                gridRanges: [gr],
+            });
+            return {ok: true};
+        }"""
+        return self._run_mutation(
+            "unmerge_cells",
+            sheet_name,
+            js,
+            {
+                "sheetId": meta["sheet_id"],
+                "startRow": int(start_row),
+                "endRow": int(end_row),
+                "startCol": int(start_col),
+                "endCol": int(end_col),
+            },
+        )
+
+    def undo(self) -> Dict[str, Any]:
+        page = self._require_page()
+        return dict(
+            page.evaluate(
+                """async () => {
+                    const api = window.SpreadsheetApp?.behaviorApi?.undoRedoApi;
+                    const can = api?.canUndo ? Boolean(api.canUndo()) : false;
+                    if (!can) return {ok: false, can_undo: false};
+                    await api.undo();
+                    return {ok: true, can_undo: can};
+                }"""
+            )
+            or {}
+        )
+
+    def redo(self) -> Dict[str, Any]:
+        page = self._require_page()
+        return dict(
+            page.evaluate(
+                """async () => {
+                    const api = window.SpreadsheetApp?.behaviorApi?.undoRedoApi;
+                    const can = api?.canRedo ? Boolean(api.canRedo()) : false;
+                    if (!can) return {ok: false, can_redo: false};
+                    await api.redo();
+                    return {ok: true, can_redo: can};
+                }"""
+            )
+            or {}
+        )
+
+    def wait_until_saved(self, timeout_sec: float = 12.0) -> Dict[str, Any]:
+        page = self._require_page()
+        deadline = time.monotonic() + timeout_sec
+        tip_loc = page.locator("#status-tips-content").first
+        last_tip = ""
+        while time.monotonic() < deadline:
+            if tip_loc.count() > 0:
+                last_tip = str(tip_loc.inner_text() or "").strip()
+                lower = last_tip.lower()
+                if any(
+                    kw in lower
+                    for kw in ("已保存", "saved", "just now", "刚刚", "few seconds", "less than a minute")
+                ):
+                    return {"saved": True, "status_text": last_tip}
+            time.sleep(0.4)
+        return {"saved": False, "status_text": last_tip}

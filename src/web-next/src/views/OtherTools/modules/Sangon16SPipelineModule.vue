@@ -36,7 +36,10 @@ const {
   checkedResultQueries, sendingToPreservation, allResultRowsChecked,
   completedOrdersCount,
   totalIdentifiedSamples, allChecked, isOrderMarkedNew,
-  statusLabel, toggleCheckAll, toggleCheckAllResults, locatePreservedRecordIn3D, sendCheckedResultsToPreservation,
+  statusLabel, toggleCheckAll, toggleCheckAllResults, handleResultCheckClick,
+  handleResultCheckChange, toggleResultRowSelection,
+  selectUnpreservedResults, invertResultSelection, clearResultSelection,
+  locatePreservedRecordIn3D, sendCheckedResultsToPreservation,
   loadOverview, selectOrderAndLoadResults, handleSaveRoot, handleSaveDownloadsDir,
   handleImportDownloads, handleClaimSingleOrder, handleClaimSingleCandidate, handleIgnoreOrders,
   handleToggleMailIgnore, handleSaveIgnoreKeywords, openSendResultModal, resetSangonSendDraft,
@@ -662,6 +665,33 @@ function getPreservedForRow(row: Record<string, string>): StrainRecord | null {
           <input v-model="searchKeyword" type="text" placeholder="搜索序列号、物种名、访问号..." class="search-input" />
           <button
             type="button"
+            class="btn-outline"
+            data-testid="sangon-quick-unpreserved-btn"
+            :disabled="filteredResultRows.length === 0"
+            @click="selectUnpreservedResults"
+          >
+            选未保藏
+          </button>
+          <button
+            type="button"
+            class="btn-outline"
+            data-testid="sangon-quick-invert-btn"
+            :disabled="filteredResultRows.length === 0"
+            @click="invertResultSelection"
+          >
+            反选
+          </button>
+          <button
+            v-if="checkedResultQueries.length > 0"
+            type="button"
+            class="btn-outline"
+            data-testid="sangon-quick-clear-btn"
+            @click="clearResultSelection"
+          >
+            清空
+          </button>
+          <button
+            type="button"
             class="btn-primary"
             data-testid="sangon-batch-preserve-btn"
             :disabled="checkedResultQueries.length === 0 || sendingToPreservation"
@@ -696,12 +726,13 @@ function getPreservedForRow(row: Record<string, string>): StrainRecord | null {
           </thead>
           <tbody>
             <tr v-for="(row, rIdx) in pagedResultRows" :key="rIdx">
-              <td>
+              <td @click.stop="toggleResultRowSelection(getRowQueryKey(row), $event)">
                 <input
-                  v-model="checkedResultQueries"
                   type="checkbox"
-                  :value="getRowQueryKey(row)"
+                  :checked="checkedResultQueries.includes(getRowQueryKey(row))"
                   :data-testid="`sangon-result-check-${rIdx}`"
+                  @click.stop="handleResultCheckClick(getRowQueryKey(row), $event)"
+                  @change="handleResultCheckChange(getRowQueryKey(row), $event)"
                 />
               </td>
               <td class="preserved-status-cell">

@@ -27,6 +27,7 @@ import {
   releaseBoxDetails,
   releaseBoxOverviewLabels,
   updateBoxHighlightRing,
+  updateBoxHoverGhostTube,
 } from './boxDetailBuilder'
 import {
   createTubeBodyGeometry,
@@ -56,6 +57,7 @@ export {
   releaseBoxDetails,
   releaseBoxOverviewLabels,
   updateBoxHighlightRing,
+  updateBoxHoverGhostTube,
 }
 
 /** 样本分类与管帽着色映射 */
@@ -179,6 +181,8 @@ export interface SharedFreezerAssets {
   tubeBodyMat: THREE.MeshStandardMaterial
   tubeLiquidMat: THREE.MeshStandardMaterial
   tubeCapInstanceMat: THREE.MeshStandardMaterial
+  ghostTubeBodyMat: THREE.MeshStandardMaterial
+  ghostTubeCapMat: THREE.MeshStandardMaterial
   emptySlotMat: THREE.MeshStandardMaterial
   emptySlotBottomMat: THREE.MeshStandardMaterial
   emptyBayMat: THREE.MeshStandardMaterial
@@ -391,6 +395,32 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
       bag,
       new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.28, metalness: 0.15 }),
     ),
+    ghostTubeBodyMat: trackMaterial(
+      bag,
+      new THREE.MeshStandardMaterial({
+        color: '#7dd3fc',
+        emissive: '#38bdf8',
+        emissiveIntensity: 0.28,
+        roughness: 0.24,
+        metalness: 0.08,
+        transparent: true,
+        opacity: 0.42,
+        depthWrite: false,
+      }),
+    ),
+    ghostTubeCapMat: trackMaterial(
+      bag,
+      new THREE.MeshStandardMaterial({
+        color: '#0ea5e9',
+        emissive: '#38bdf8',
+        emissiveIntensity: 0.45,
+        roughness: 0.22,
+        metalness: 0.12,
+        transparent: true,
+        opacity: 0.62,
+        depthWrite: false,
+      }),
+    ),
     emptySlotMat: trackMaterial(
       bag,
       new THREE.MeshStandardMaterial({
@@ -470,6 +500,9 @@ export interface BoxDetailLayer {
   tubeLiquidMesh: THREE.InstancedMesh | null
   emptySlotMesh: THREE.InstancedMesh | null
   emptySlotBottomMesh: THREE.InstancedMesh | null
+  emptySlotHitMesh: THREE.InstancedMesh | null
+  hoverGhostTubeGroup: THREE.Group | null
+  hoveredEmptySlotLabel: string | null
   gridLinesMesh: THREE.InstancedMesh | null
   rulerDisposables: Array<{ dispose: () => void }>
   highlightRing: THREE.Mesh

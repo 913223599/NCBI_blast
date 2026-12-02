@@ -162,6 +162,39 @@
         </div>
       </div>
 
+      <!-- 3D 挪盒独立暂存区浮窗 -->
+      <Freezer3DRelocateDock
+        v-if="relocateMode && !demoMode"
+        :staging-boxes="stagingBoxes"
+        :active-staged-key="activeStagedKey"
+        :active-staged-box="activeStagedBox"
+        :planned-moves="plannedMoves"
+        :committing="committingRelocate"
+        :can-operate-current-drawer="
+          Boolean(
+            sceneState.stage === 'drawer_pulled' &&
+            activeFreezer &&
+            activeShelf &&
+            activeCabinet &&
+            activeDrawer,
+          )
+        "
+        :current-drawer-name="activeDrawer?.name"
+        @select-staged="setActiveStagedKey"
+        @return-staged="returnStagedBoxToOrigin"
+        @unplace-move="unplacePlannedMove"
+        @return-all="returnAllToOrigin"
+        @take-current-drawer="
+          takeDrawerBoxesToStaging(activeFreezer, activeShelf, activeCabinet, activeDrawer)
+        "
+        @place-to-current-drawer="
+          placeStagedBoxesIntoDrawer(activeFreezer, activeShelf, activeCabinet, activeDrawer)
+        "
+        @commit="commitRelocateMoves"
+        @open-form-modal="openFormModalFromRelocate"
+        @exit="exitRelocateMode"
+      />
+
       <!-- 批量入库 3D 巡览 HUD 浮条 -->
       <section
         v-if="batchTourStops.length > 0 && currentTourStop"
@@ -371,7 +404,7 @@
           >
             <button
               type="button"
-              class="freezer3d-rail-btn"
+              class="freezer3d-rail-btn freezer3d-drawer-btn"
               :class="{
                 'is-active':
                   sceneState.drawerId === drawer.id &&
@@ -382,7 +415,7 @@
               {{ drawer.name }}（{{ drawer.boxes.length }}盒）
             </button>
             <div
-              v-if="sceneState.stage === 'rack_pulled' || sceneState.drawerId === drawer.id"
+              v-if="relocateMode || sceneState.stage === 'rack_pulled' || sceneState.drawerId === drawer.id"
               class="freezer3d-rail-grid"
             >
               <button
@@ -394,7 +427,18 @@
                   'is-active': sceneState.boxId === box.id,
                   'is-empty-box': isBoxEmpty(box),
                 }"
-                @click="openBox(activeShelf!.id, activeCabinet.id, drawer.id, box.id)"
+                :data-testid="`freezer3d-rail-box-${box.id}`"
+                @click="
+                  relocateMode
+                    ? handleRelocateBoxClick({
+                        freezerId: activeFreezer!.id,
+                        shelfId: activeShelf!.id,
+                        cabinetId: activeCabinet.id,
+                        drawerId: drawer.id,
+                        boxId: box.id,
+                      })
+                    : openBox(activeShelf!.id, activeCabinet.id, drawer.id, box.id)
+                "
               >
                 {{ box.name }}
               </button>
@@ -608,8 +652,17 @@
         <template v-else-if="hoverInfo.kind === 'box'">
           <div class="freezer3d-tooltip-title">{{ hoverInfo.boxName || '冻存盒' }}</div>
           <div class="freezer3d-tooltip-meta">{{ hoverInfo.freezerName }}</div>
+          <div v-if="relocateHoverHint" class="freezer3d-tooltip-badge">
+            {{ relocateHoverHint }}
+          </div>
           <div
-            v-if="(hoverInfo.occupiedCount ?? 0) === 0"
+            v-else-if="sceneState.stage === 'box_open' && hoverInfo.boxId === sceneState.boxId"
+            class="freezer3d-tooltip-badge"
+          >
+            已开盒 · 移至空孔位点击入库
+          </div>
+          <div
+            v-else-if="(hoverInfo.occupiedCount ?? 0) === 0"
             class="freezer3d-tooltip-badge"
           >
             空盒位（默认空置）· 点击放置并开盒入库
@@ -677,6 +730,7 @@ import {
   watch,
 } from 'vue'
 import type {
+  BoxLocationRef,
   PreservationTourStop,
   PreservationTourStopItem,
 } from '../../../bridge/domains/biobankPreservation'
@@ -693,6 +747,8 @@ import type {
 } from '../../../stores/strain/types'
 import AppIcon from '../../common/AppIcon.vue'
 import SampleEntryDialog from '../SampleEntryDialog.vue'
+import Freezer3DRelocateDock from './Freezer3DRelocateDock.vue'
+import { useFreezer3DRelocate } from './useFreezer3DRelocate'
 import {
   computeFreezer3DTransition,
   createDemoFreezers,
@@ -728,6 +784,8 @@ const emit = defineEmits<{
     location?: { shelfId?: string; cabinetId?: string; drawerId?: string; boxId?: string },
   ): void
   (e: 'requestAddFreezer'): void
+  (e: 'requestMoveBoxes', boxes: BoxLocationRef[]): void
+  (e: 'relocateModeChange', active: boolean): void
   (e: 'clearInitialTarget'): void
 }>()
 
@@ -812,6 +870,37 @@ const activeBox = computed<FreezerBox | null>(() => {
   return activeDrawer.value.boxes.find((b) => b.id === sceneState.value.boxId) ?? null
 })
 
+const {
+  relocateMode,
+  stagingBoxes,
+  activeStagedKey,
+  activeStagedBox,
+  plannedMoves,
+  committingRelocate,
+  relocateOverlay,
+  enterRelocateMode,
+  exitRelocateMode,
+  takeBoxToStaging,
+  setActiveStagedKey,
+  returnStagedBoxToOrigin,
+  unplacePlannedMove,
+  returnAllToOrigin,
+  handleRelocateBoxClick,
+  takeDrawerBoxesToStaging,
+  placeStagedBoxesIntoDrawer,
+  commitRelocateMoves,
+  getRelocateHoverHint,
+} = useFreezer3DRelocate({
+  getFreezers: () => activeFreezers.value,
+  getRecords: () => activeRecords.value,
+  isDemoMode: () => demoMode.value,
+  onCommitted: () => {
+    syncSceneData()
+  },
+})
+
+const relocateHoverHint = computed(() => getRelocateHoverHint(hoverInfo.value))
+
 const currentTourStop = computed<PreservationTourStop | null>(() => {
   if (batchTourStops.value.length === 0) return null
   return batchTourStops.value[currentTourStopIndex.value] ?? null
@@ -877,6 +966,24 @@ function openDoor(freezerId?: string): void {
 
 function closeDoor(): void {
   dispatchAction({ type: 'close_door' })
+}
+
+function toggleRelocateMode(): void {
+  if (demoMode.value) return
+  if (relocateMode.value) {
+    exitRelocateMode()
+  } else {
+    enterRelocateMode([])
+  }
+}
+
+function openFormModalFromRelocate(): void {
+  const collected: BoxLocationRef[] = [
+    ...stagingBoxes.value.map((s) => ({ ...s.ref })),
+    ...plannedMoves.value.map((m) => ({ ...m.source.ref })),
+  ]
+  exitRelocateMode()
+  emit('requestMoveBoxes', collected)
 }
 
 function pullRack(shelfId: string, cabinetId: string, drawerId: string | null = null): void {
@@ -1212,6 +1319,9 @@ function ensureControllerReady(): void {
       onOpenBox: (shelfId, cabinetId, drawerId, boxId) => {
         openBox(shelfId, cabinetId, drawerId, boxId)
       },
+      onRelocateClickBox: (payload) => {
+        handleRelocateBoxClick(payload)
+      },
       onCloseBox: () => {
         closeBox()
       },
@@ -1240,6 +1350,7 @@ function ensureControllerReady(): void {
     controller.setReducedMotion(prefersReducedMotion.value)
     controller.setPaused(userPaused.value)
     controller.setRightPanelCollapsed(quickRailCollapsed.value)
+    controller.setRelocateOverlay(relocateOverlay.value)
   }
   syncSceneData()
   if (pendingTourDropIn && controller) {
@@ -1385,6 +1496,22 @@ watch(
 )
 
 watch(
+  relocateMode,
+  (active) => {
+    emit('relocateModeChange', active)
+  },
+  { immediate: true },
+)
+
+watch(
+  relocateOverlay,
+  (overlay) => {
+    controller?.setRelocateOverlay(overlay)
+  },
+  { deep: true },
+)
+
+watch(
   () => activeCabinet.value?.id,
   () => {
     rackRenameInput.value = activeCabinet.value?.name ?? ''
@@ -1438,7 +1565,14 @@ onBeforeUnmount(() => {
   disposeController()
 })
 
-defineExpose({ locateSample, startBatchTour })
+defineExpose({
+  locateSample,
+  startBatchTour,
+  enterRelocateMode,
+  exitRelocateMode,
+  toggleRelocateMode,
+  takeBoxToStaging,
+})
 </script>
 
 <style scoped src="./freezer3d.css"></style>
@@ -1579,5 +1713,10 @@ defineExpose({ locateSample, startBatchTour })
   border-color: #2563eb;
   background: #2563eb;
   color: #ffffff;
+}
+
+.freezer3d-drawer-btn {
+  width: 100%;
+  text-align: left;
 }
 </style>

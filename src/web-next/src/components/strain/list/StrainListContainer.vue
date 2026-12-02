@@ -9,6 +9,11 @@
       :show-advanced-search="showAdvancedSearch"
       :active-filter-count="activeFilterCount"
       @toggleSelectAll="handleToggleSelectAll"
+      @invertSelect="handleInvertSelect"
+      @selectUnbound="handleSelectUnbound"
+      @selectBound="handleSelectBound"
+      @selectSameBox="handleSelectSameBox"
+      @clearSelection="handleClearSelection"
       @deleteSelected="handleDeleteSelected"
       @exportSelected="handleExportSelected"
       @toggleSearch="showAdvancedSearch = !showAdvancedSearch"
@@ -24,8 +29,11 @@
           :visibility="columnVisibility"
           :sort-key="strainStore.searchFilters.sortKey"
           :sort-order="strainStore.searchFilters.sortOrder"
+          :is-all-selected="isAllSelected"
+          :is-indeterminate="isIndeterminate"
           @rowClick="handleRowClick"
           @toggleSelect="handleToggleSelect"
+          @toggleSelectAll="handleToggleSelectAll"
           @shiftSelect="handleShiftSelect"
           @viewDetail="handleViewDetail"
           @deleteRow="handleDeleteRow"
@@ -181,12 +189,51 @@ const filterStats = computed(() => {
 })
 
 const isAllSelected = computed(() => {
-  return strainStore.selectedCount === strainStore.filteredCount && strainStore.filteredCount > 0
+  if (strainStore.filteredCount === 0) return false
+  return strainStore.filteredRecords.every((r) => strainStore.selectedRecords.has(r.id))
+})
+
+const isIndeterminate = computed(() => {
+  if (strainStore.filteredCount === 0 || isAllSelected.value) return false
+  return strainStore.filteredRecords.some((r) => strainStore.selectedRecords.has(r.id))
 })
 
 function handleToggleSelectAll(checked: boolean) {
   if (checked) strainStore.selectAll()
   else strainStore.clearSelection()
+}
+
+function handleInvertSelect() {
+  const ids = strainStore.filteredRecords.map((r) => r.id)
+  strainStore.invertSelection(ids)
+}
+
+function handleSelectUnbound() {
+  const ids = strainStore.filteredRecords
+    .filter((r) => !(r.freezerId && r.boxId))
+    .map((r) => r.id)
+  const count = strainStore.selectByIds(ids, 'replace')
+  appStore.showNotification(`已选中未入冰箱记录 ${count} 条`, 'info')
+}
+
+function handleSelectBound() {
+  const ids = strainStore.filteredRecords
+    .filter((r) => Boolean(r.freezerId && r.boxId))
+    .map((r) => r.id)
+  const count = strainStore.selectByIds(ids, 'replace')
+  appStore.showNotification(`已选中已入冰箱记录 ${count} 条`, 'info')
+}
+
+function handleSelectSameBox() {
+  const added = strainStore.selectSameBoxRecords(strainStore.filteredRecords)
+  appStore.showNotification(
+    added > 0 ? `已追加勾选同冻存盒样本 ${added} 条` : '当前选中盒内已全部勾选或无物理盒号归属',
+    'info',
+  )
+}
+
+function handleClearSelection() {
+  strainStore.clearSelection()
 }
 
 function handleToggleSelect(id: string) {

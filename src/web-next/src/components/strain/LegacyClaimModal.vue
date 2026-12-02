@@ -10,11 +10,9 @@ import type {
   ClaimLegacyPreviewResponse,
   GenusRuleItem,
   PreservationTourStop,
-  PreservationTourStopItem,
 } from '../../bridge/domains/biobankPreservation'
 import { useAppStore } from '../../stores/app'
 import { useStrainStore } from '../../stores/strain'
-import { parseTubeSlotLabels } from '../../stores/strain/freezerNaming'
 import { safeCloseDialog, safeShowModal } from '../../utils/dialogHelper'
 import { shouldSubmitOnEnter } from '../../utils/ime'
 
@@ -55,17 +53,16 @@ const selectedShelf = computed(
 
 const availableCabinets = computed(() => selectedShelf.value?.cabinets ?? [])
 
-const selectedCabinet = computed(
-  () => availableCabinets.value.find((c) => c.id === selectedCabinetId.value) ?? null
-)
-
 const unboundGenusStats = computed<Array<{ code: string; count: number }>>(() => {
   const counts = new Map<string, number>()
   for (const record of strain.records) {
     if (record.freezerId && record.boxId) continue
+    const directGenus = String(record.codeGenus || '').trim().toUpperCase()
     const metaCode =
-      typeof record.metadata?.genusCode === 'string' ? record.metadata.genusCode.trim().toUpperCase() : ''
-    let code = metaCode
+      typeof record.metadata?.genusCode === 'string'
+        ? record.metadata.genusCode.trim().toUpperCase()
+        : ''
+    let code = directGenus || metaCode
     if (!code && record.sampleCode) {
       const m = record.sampleCode.trim().toUpperCase().match(/^([A-Z]{2,4})\d+/)
       if (m?.[1]) code = m[1]
@@ -101,9 +98,12 @@ const genusSuggestions = computed<Array<{ code: string; label: string }>>(() => 
   return list
 })
 
-const hasBlockingConflict = computed(() =>
-  Boolean(previewResult.value?.box_mappings?.some((m) => Boolean(m.conflict)))
-)
+const hasBlockingConflict = computed(() => {
+  const pr = previewResult.value
+  if (!pr) return false
+  if (!pr.can_commit || pr.matched_record_count <= 0) return true
+  return pr.box_mappings.some((m) => m.physical_conflict)
+})
 
 function extractGenusPrefixFromCabinetName(name: string): string {
   const trimmed = String(name || '').trim().toUpperCase()
@@ -126,10 +126,14 @@ function initDefaultSelections(): void {
   const firstCab = firstShelf?.cabinets[0] ?? null
   selectedCabinetId.value = firstCab?.id ?? ''
   const extracted = firstCab ? extractGenusPrefixFromCabinetName(firstCab.name) : ''
-  if (extracted) {
+  const stats = unboundGenusStats.value
+  const hasExtractedInStats = Boolean(extracted && stats.some((item) => item.code === extracted))
+  if (extracted && (hasExtractedInStats || stats.length === 0)) {
     genusCode.value = extracted
-  } else if (!genusCode.value && unboundGenusStats.value[0]?.code) {
-    genusCode.value = unboundGenusStats.value[0].code
+  } else if (stats[0]?.code) {
+    genusCode.value = stats[0].code
+  } else if (extracted) {
+    genusCode.value = extracted
   }
 }
 
@@ -218,60 +222,13 @@ async function runPreview(): Promise<void> {
   }
 }
 
-function buildTourStopsFromCommit(res: ClaimLegacyCommitResponse): PreservationTourStop[] {
-  const fId = res.freezer_id || selectedFreezerId.value
-  const sId = res.shelf_id || selectedShelfId.value
-  const cId = res.cabinet_id || selectedCabinetId.value
-  const freezerName = selectedFreezer.value?.name || fId
-  const cabName =
-    (renameCabinet.value ? genusCode.value.trim().toUpperCase() : '') ||
-    selectedCabinet.value?.name ||
-    cId
-  const mappings = res.box_mappings ?? previewResult.value?.box_mappings ?? []
-  const stops: PreservationTourStop[] = []
-
-  for (const mapping of mappings) {
-    const boxRecords = strain.records.filter(
-      (r) =>
-        r.freezerId === fId &&
-        (r.boxId === mapping.physical_box_id ||
-          String(r.metadata?.boxCode || '').toUpperCase() === mapping.target_box_name.toUpperCase())
-    )
-    const items: PreservationTourStopItem[] = boxRecords.map((r) => ({
-      record_id: r.id,
-      sample_code: r.sampleCode || r.name || r.id,
-      species: r.species || '',
-      position: r.position || '',
-      tube_slots: parseTubeSlotLabels(r.position, r.metadata),
-    }))
-    const slots = Array.from(new Set(items.flatMap((it) => it.tube_slots)))
-    if (items.length === 0 && (mapping.sample_count ?? 0) === 0 && !mapping.will_rename) {
-      continue
-    }
-    stops.push({
-      freezer_id: fId,
-      freezer_name: freezerName,
-      shelf_id: sId,
-      cabinet_id: cId,
-      cabinet_name: cabName,
-      drawer_id: mapping.drawer_id,
-      drawer_name: mapping.drawer_name,
-      box_id: mapping.physical_box_id,
-      box_name: mapping.target_box_name || mapping.old_box_name,
-      slots,
-      items,
-    })
-  }
-  return stops
-}
-
 async function handleCommitClaim(): Promise<void> {
   if (!previewResult.value) {
     await runPreview()
     return
   }
   if (hasBlockingConflict.value) {
-    appStore.showNotification('目标盒存在孔位冲突，无法确认绑定', 'warning')
+    appStore.showNotification('没有可认领菌株或目标盒存在孔位冲突，无法确认绑定', 'warning')
     return
   }
   const cleanCode = genusCode.value.trim().toUpperCase()
@@ -291,9 +248,9 @@ async function handleCommitClaim(): Promise<void> {
     await strain.initFromDatabase(true)
     strain.refreshFreezerOccupancy(false)
     commitResult.value = res
-    builtTourStops.value = buildTourStopsFromCommit(res)
+    builtTourStops.value = res.physical_tour_stops ?? []
     appStore.showNotification(
-      res.message || `存量菌株认领完成：已绑定 ${res.updated_records ?? 0} 条记录`,
+      `存量菌株认领完成：已绑定 ${res.claimed_count} 条记录`,
       'success'
     )
   } catch (err) {
@@ -301,6 +258,11 @@ async function handleCommitClaim(): Promise<void> {
   } finally {
     committing.value = false
   }
+}
+
+function selectUnboundStatGenus(code: string): void {
+  genusCode.value = code
+  void runPreview()
 }
 
 function handleStartTour(): void {
@@ -501,7 +463,7 @@ onActivated(() => {
               type="button"
               class="stat-chip-btn"
               :class="{ active: genusCode.trim().toUpperCase() === stat.code }"
-              @click="genusCode = stat.code"
+              @click="selectUnboundStatGenus(stat.code)"
             >
               {{ stat.code }} ({{ stat.count }})
             </button>
@@ -511,12 +473,14 @@ onActivated(() => {
           <div v-if="previewResult" class="preview-panel" data-testid="claim-preview-panel">
             <div class="preview-summary">
               <div>
-                <strong>预计认领株数：{{ previewResult.matched_records_count ?? previewResult.updated_records_count ?? 0 }} 株</strong>
+                <strong>预计认领株数：{{ previewResult.matched_record_count }} 株</strong>
                 <span v-if="previewResult.target_cabinet_name" class="preview-cab-info">
-                  · 目标冻存架：{{ previewResult.old_cabinet_name }} -> {{ previewResult.target_cabinet_name }}
+                  · 目标冻存架：{{ previewResult.cabinet_name }} -> {{ previewResult.target_cabinet_name }}
                 </span>
               </div>
-              <span v-if="hasBlockingConflict" class="conflict-badge">存在孔位冲突</span>
+              <span v-if="hasBlockingConflict" class="conflict-badge">
+                {{ previewResult.matched_record_count === 0 ? '暂无待认领记录' : '存在孔位冲突' }}
+              </span>
             </div>
 
             <div v-if="previewResult.warnings && previewResult.warnings.length > 0" class="warn-box">
@@ -538,19 +502,19 @@ onActivated(() => {
                 <tbody>
                   <tr
                     v-for="row in previewResult.box_mappings"
-                    :key="row.physical_box_id"
-                    :class="{ 'conflict-row': row.conflict }"
+                    :key="`${row.physical_box_id || row.logical_box_code}`"
+                    :class="{ 'conflict-row': row.physical_conflict }"
                   >
-                    <td>{{ row.drawer_name }}</td>
-                    <td class="mono">{{ row.old_box_name }}</td>
-                    <td class="mono-bold">{{ row.target_box_name }}</td>
+                    <td>{{ row.drawer_name || '-' }}</td>
+                    <td class="mono">{{ row.physical_box_name || '-' }}</td>
+                    <td class="mono-bold">{{ row.target_box_name || '-' }}</td>
                     <td class="mono">{{ row.logical_box_code || '-' }}</td>
-                    <td>{{ row.sample_count ?? 0 }} 株 / {{ row.occupied_slots ?? 0 }} 孔</td>
+                    <td>{{ row.record_count }} 株 / {{ row.tube_count }} 孔</td>
                     <td>
-                      <span v-if="row.conflict" class="status-tag err">
-                        冲突 ({{ (row.conflict_slots || []).join(', ') }})
+                      <span v-if="row.physical_conflict" class="status-tag err">
+                        {{ row.conflict_reason || `冲突 (${(row.conflict_slots || []).join(', ')})` }}
                       </span>
-                      <span v-else-if="row.will_rename" class="status-tag ok">重命名并绑定</span>
+                      <span v-else-if="row.will_rename_box" class="status-tag ok">重命名并绑定</span>
                       <span v-else class="status-tag info">保留绑定</span>
                     </td>
                   </tr>
@@ -566,9 +530,9 @@ onActivated(() => {
           <div v-if="commitResult" class="commit-success-card" data-testid="claim-commit-success">
             <div class="success-head">
               <div>
-                <strong>存量菌株绑定成功：已绑定 {{ commitResult.updated_records ?? 0 }} 条菌株记录</strong>
+                <strong>存量菌株绑定成功：已绑定 {{ commitResult.claimed_count }} 条菌株记录</strong>
                 <p class="success-sub">
-                  已更新 {{ commitResult.renamed_boxes ?? 0 }} 个冻存盒并刷新本地冰箱拓扑占用。
+                  已更新 {{ commitResult.updated_box_count }} 个冻存盒并刷新本地冰箱拓扑占用。
                 </p>
               </div>
               <button

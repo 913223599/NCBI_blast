@@ -1504,6 +1504,7 @@ describe('3D 超低温冰箱数字孪生与交互测试套件', () => {
         setReducedMotion(): void {}
         setPaused(): void {}
         setRightPanelCollapsed(): void {}
+        setRelocateOverlay(): void {}
         setFreezers(): void {}
         setState(): void {}
         triggerBatchDropIn(): void {
@@ -1623,6 +1624,379 @@ describe('3D 超低温冰箱数字孪生与交互测试套件', () => {
     } finally {
       vi.doUnmock('../Freezer3DSceneController')
       vi.resetModules()
+    }
+  })
+
+  it('24. Freezer3DStage 去重后隐藏冗余挪盒按钮，并支持唯一入口切换暂存区多盒收取及转交表单挪盒', async () => {
+    vi.resetModules()
+    const setRelocateOverlaySpy = vi.fn()
+    vi.doMock('../Freezer3DSceneController', () => {
+      class MockFreezer3DSceneController {
+        static isWebGLSupported(): boolean {
+          return true
+        }
+        setReducedMotion(): void {}
+        setPaused(): void {}
+        setRightPanelCollapsed(): void {}
+        setRelocateOverlay(overlay: unknown): void {
+          setRelocateOverlaySpy(overlay)
+        }
+        setFreezers(): void {}
+        setState(): void {}
+        triggerBatchDropIn(): void {}
+        resetCamera(): void {}
+        resize(): void {}
+        dispose(): void {}
+      }
+      return {
+        Freezer3DSceneController: MockFreezer3DSceneController,
+        OUTER_DOOR_OPEN_ANGLE: -2.04,
+        INNER_DOOR_OPEN_ANGLE: -1.58,
+      }
+    })
+
+    try {
+      const [{ default: MockedFreezer3DStage }, { useStrainStore: useMockedStrainStore }] = await Promise.all([
+        import('../Freezer3DStage.vue'),
+        import('../../../../stores/strain'),
+      ])
+
+      setActivePinia(createPinia())
+      const strain = useMockedStrainStore()
+      const { freezers, records } = createDemoFreezers()
+      const f1 = freezers[0]!
+      const s1 = f1.shelves[0]!
+      const c1 = s1.cabinets[0]!
+      const d1 = c1.drawers[0]!
+      const bx1 = d1.boxes[0]!
+      const bx2 = d1.boxes[1]!
+      bx1.positions[0]!.occupied = true
+      bx1.positions[0]!.sampleId = records[0]?.id ?? 'demo_sample_1'
+      bx2.positions[0]!.occupied = true
+      bx2.positions[0]!.sampleId = records[1]?.id ?? 'demo_sample_2'
+      strain.freezers = [f1]
+      strain.records = records
+      strain.setActiveFreezer(f1.id)
+
+      const wrapper = mount(MockedFreezer3DStage)
+      await flushPromises()
+
+      // 打开冰箱门并展开首个冻存架及抽屉
+      await wrapper.find('[data-testid="freezer3d-open-door-btn"]').trigger('click')
+      await flushPromises()
+      const railButtons = wrapper.findAll('.freezer3d-rail-btn')
+      await railButtons[0]!.trigger('click')
+      await flushPromises()
+      await wrapper.find(`[data-testid="freezer3d-rail-box-${bx1.id}"]`).trigger('click')
+      await flushPromises()
+
+      // 确认冗余挪盒按钮与多选条已移除
+      expect(wrapper.find('[data-testid="freezer3d-toggle-relocate-btn"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="freezer3d-move-active-box-btn"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="freezer3d-toggle-multimove-btn"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="freezer3d-multimove-bar"]').exists()).toBe(false)
+
+      // 通过唯一暴露入口 toggleRelocateMode 开启 3D 挪盒暂存区并同步事件
+      const exposed = wrapper.vm as unknown as { toggleRelocateMode: () => void }
+      exposed.toggleRelocateMode()
+      await flushPromises()
+
+      expect(wrapper.emitted('relocateModeChange')?.at(-1)).toEqual([true])
+      expect(wrapper.find('[data-testid="freezer3d-relocate-dock"]').exists()).toBe(true)
+
+      // 挪盒模式下点击右侧导航盒直接批量收入暂存区
+      await wrapper.find(`[data-testid="freezer3d-rail-box-${bx1.id}"]`).trigger('click')
+      await wrapper.find(`[data-testid="freezer3d-rail-box-${bx2.id}"]`).trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="relocate-staging-count"]').text()).toContain('2')
+
+      // 从暂存区切换至表单挪盒，触发 requestMoveBoxes 并同步退出挪盒模式
+      await wrapper.find('[data-testid="relocate-open-form-btn"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.emitted('relocateModeChange')?.at(-1)).toEqual([false])
+      const multiPayload = wrapper.emitted('requestMoveBoxes')?.[0]?.[0] as Array<{ box_id: string }>
+      expect(multiPayload.map((b) => b.box_id).sort()).toEqual([bx1.id, bx2.id].sort())
+
+      for (const btn of wrapper.findAll('button')) {
+        expect(btn.attributes('type')).toBe('button')
+      }
+      wrapper.unmount()
+    } finally {
+      vi.doUnmock('../Freezer3DSceneController')
+      vi.resetModules()
+    }
+  })
+
+  it('25. Freezer3DStage 开启 3D 挪盒模式可在独立暂存区取出/落位、同步 setRelocateOverlay 并提交保存', async () => {
+    vi.resetModules()
+    const setRelocateOverlaySpy = vi.fn()
+    let capturedCallbacks: Record<string, (...args: unknown[]) => void> = {}
+    const commitMoveMock = vi.fn().mockResolvedValue({
+      ok: true,
+      mode: 'move',
+      moved_box_count: 1,
+      updated_record_count: 2,
+      affected_freezer_ids: ['demo_f1'],
+      moved_summary: [],
+      physical_tour_stops: [],
+    })
+
+    vi.doMock('../Freezer3DSceneController', () => {
+      class MockFreezer3DSceneController {
+        static isWebGLSupported(): boolean {
+          return true
+        }
+        constructor(_container: HTMLElement, callbacks: Record<string, (...args: unknown[]) => void>) {
+          capturedCallbacks = callbacks
+        }
+        setReducedMotion(): void {}
+        setPaused(): void {}
+        setRightPanelCollapsed(): void {}
+        setRelocateOverlay(overlay: unknown): void {
+          setRelocateOverlaySpy(overlay)
+        }
+        setFreezers(): void {}
+        setState(): void {}
+        triggerBatchDropIn(): void {}
+        resetCamera(): void {}
+        resize(): void {}
+        dispose(): void {}
+      }
+      return {
+        Freezer3DSceneController: MockFreezer3DSceneController,
+        OUTER_DOOR_OPEN_ANGLE: -2.04,
+        INNER_DOOR_OPEN_ANGLE: -1.58,
+      }
+    })
+
+    vi.doMock('../../../../bridge', async () => {
+      const actual = await vi.importActual<typeof import('../../../../bridge')>('../../../../bridge')
+      return {
+        ...actual,
+        getBridge: () => ({
+          db_load_all: vi.fn((cb?: (res: Record<string, unknown>) => void) => {
+            cb?.({ freezers: [], records: [], total_count: 0 })
+            return Promise.resolve()
+          }),
+          commitMoveFreezerBoxes: commitMoveMock,
+        }),
+      }
+    })
+
+    try {
+      const [{ default: MockedFreezer3DStage }, { useStrainStore: useMockedStrainStore }] = await Promise.all([
+        import('../Freezer3DStage.vue'),
+        import('../../../../stores/strain'),
+      ])
+
+      setActivePinia(createPinia())
+      const strain = useMockedStrainStore()
+      const { freezers, records } = createDemoFreezers()
+      const f1 = freezers[0]!
+      const s1 = f1.shelves[0]!
+      const c1 = s1.cabinets[0]!
+      const d1 = c1.drawers[0]!
+      const occupiedBox = d1.boxes.find((bx) => bx.positions.some((p) => p.occupied))!
+      const emptyBox = d1.boxes.find((bx) => !bx.positions.some((p) => p.occupied))!
+      expect(occupiedBox).toBeDefined()
+      expect(emptyBox).toBeDefined()
+
+      strain.freezers = [f1]
+      strain.records = records
+      strain.setActiveFreezer(f1.id)
+
+      const wrapper = mount(MockedFreezer3DStage)
+      await flushPromises()
+
+      // 通过统一入口切换 3D 挪盒模式开启独立暂存区
+      const exposed = wrapper.vm as unknown as { toggleRelocateMode: () => void }
+      exposed.toggleRelocateMode()
+      await flushPromises()
+      expect(wrapper.find('[data-testid="freezer3d-relocate-dock"]').exists()).toBe(true)
+
+      // 模拟在 3D 场景中点击实体盒 -> 取出到暂存区
+      capturedCallbacks.onRelocateClickBox?.({
+        freezerId: f1.id,
+        shelfId: s1.id,
+        cabinetId: c1.id,
+        drawerId: d1.id,
+        boxId: occupiedBox.id,
+      })
+      await flushPromises()
+
+      expect(wrapper.find('[data-testid="relocate-staging-count"]').text()).toContain('1')
+      const lastOverlayAfterTake = setRelocateOverlaySpy.mock.calls.at(-1)?.[0] as {
+        active: boolean
+        vacatedSourceKeys: Set<string>
+      }
+      expect(lastOverlayAfterTake.active).toBe(true)
+      expect(lastOverlayAfterTake.vacatedSourceKeys.size).toBe(1)
+
+      // 模拟点击目标空槽位 -> 从暂存区落位到待保存列表
+      capturedCallbacks.onRelocateClickBox?.({
+        freezerId: f1.id,
+        shelfId: s1.id,
+        cabinetId: c1.id,
+        drawerId: d1.id,
+        boxId: emptyBox.id,
+      })
+      await flushPromises()
+
+      expect(wrapper.find('[data-testid="relocate-staging-count"]').text()).toContain('0')
+      expect(wrapper.find('[data-testid="relocate-planned-count"]').text()).toContain('1')
+      const lastOverlayAfterDrop = setRelocateOverlaySpy.mock.calls.at(-1)?.[0] as {
+        stagedTargetMap: Map<string, string>
+      }
+      expect(lastOverlayAfterDrop.stagedTargetMap.size).toBe(1)
+
+      for (const btn of wrapper.findAll('button')) {
+        expect(btn.attributes('type')).toBe('button')
+      }
+
+      // 点击「保存挪盒 (1)」提交事务
+      await wrapper.find('[data-testid="relocate-commit-btn"]').trigger('click')
+      await flushPromises()
+      expect(commitMoveMock).toHaveBeenCalledTimes(1)
+      expect(commitMoveMock).toHaveBeenCalledWith({
+        mode: 'move',
+        moves: [
+          {
+            source: {
+              freezer_id: f1.id,
+              shelf_id: s1.id,
+              cabinet_id: c1.id,
+              drawer_id: d1.id,
+              box_id: occupiedBox.id,
+            },
+            target: {
+              freezer_id: f1.id,
+              shelf_id: s1.id,
+              cabinet_id: c1.id,
+              drawer_id: d1.id,
+              box_id: emptyBox.id,
+            },
+          },
+        ],
+      })
+      wrapper.unmount()
+    } finally {
+      vi.doUnmock('../../../../bridge')
+      vi.doUnmock('../Freezer3DSceneController')
+      vi.resetModules()
+    }
+  })
+
+  it('26. 空盒开盒构建空孔拾取柱与悬停占位冻存管并支持显隐切换与防干扰射线屏蔽', () => {
+    const createHeadless2dContextStub = (): CanvasRenderingContext2D => {
+      const target: Record<string, unknown> = {
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        createLinearGradient: () => ({ addColorStop: () => {} }),
+        createRadialGradient: () => ({ addColorStop: () => {} }),
+        measureText: (text: string) => ({ width: text.length * 10 }),
+      }
+      return new Proxy(target, {
+        get(obj, prop: string) {
+          if (prop in obj) {
+            return obj[prop]
+          }
+          return () => {}
+        },
+        set(obj, prop: string, value: unknown) {
+          obj[prop] = value
+          return true
+        },
+      }) as unknown as CanvasRenderingContext2D
+    }
+
+    const origGetContext = HTMLCanvasElement.prototype.getContext
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(function (
+        this: HTMLCanvasElement,
+        contextId: string,
+        options?: unknown,
+      ) {
+        if (contextId === '2d') {
+          return createHeadless2dContextStub()
+        }
+        return origGetContext.call(this, contextId, options)
+      } as unknown as typeof HTMLCanvasElement.prototype.getContext)
+
+    const { freezers, records } = createDemoFreezers()
+    const emptyFreezer = structuredClone(freezers[0]!)
+    for (const shelf of emptyFreezer.shelves) {
+      for (const cab of shelf.cabinets) {
+        for (const drawer of cab.drawers) {
+          for (const box of drawer.boxes) {
+            for (const pos of box.positions) {
+              pos.occupied = false
+              pos.sampleId = undefined
+            }
+          }
+        }
+      }
+    }
+    const recordMap = new Map(records.map((r) => [r.id, r]))
+    const bag = geometryBuilders.createDisposableBag()
+
+    try {
+      const assets = geometryBuilders.createSharedFreezerAssets(bag)
+      const rig = geometryBuilders.buildFreezerUnit(emptyFreezer, recordMap, bag, assets, {
+        lazyInterior: false,
+      })
+      const rack = rig.shelves[0]!.racks[0]!
+      if (!rack.drawersBuilt) {
+        geometryBuilders.ensureRackDetailedDrawersBuilt(rack, assets)
+      }
+      const boxRig = rack.drawers[0]!.boxes[0]!
+      geometryBuilders.ensureBoxDetailsBuilt(boxRig, recordMap, bag, assets, null)
+
+      const details = boxRig.details
+      expect(details).not.toBeNull()
+      expect(details!.emptySlotHitMesh).not.toBeNull()
+      expect(details!.emptySlotHitMesh!.count).toBe(boxRig.box.positions.length)
+      expect((details!.emptySlotHitMesh!.userData as { kind?: string }).kind).toBe('tube_grid')
+
+      const ghostGroup = details!.hoverGhostTubeGroup
+      expect(ghostGroup).not.toBeNull()
+      expect(ghostGroup!.visible).toBe(false)
+      expect(ghostGroup!.children.length).toBe(3)
+      expect(details!.hoveredEmptySlotLabel).toBeNull()
+
+      // 悬停到空孔 '01' 时定位并显示占位冻存管
+      const shown = geometryBuilders.updateBoxHoverGhostTube(boxRig, '01')
+      expect(shown).toBe(true)
+      expect(ghostGroup!.visible).toBe(true)
+      expect(details!.hoveredEmptySlotLabel).toBe('01')
+
+      const slot01 = details!.emptySlotLookup.find((s) => s.label === '01')
+      expect(slot01).toBeDefined()
+      expect(ghostGroup!.position.x).toBeCloseTo(slot01!.localX, 5)
+      expect(ghostGroup!.position.z).toBeCloseTo(slot01!.localZ, 5)
+
+      // 占位冻存管及其子网格均已屏蔽 Raycaster 防止抢占点击
+      const raycaster = new THREE.Raycaster()
+      raycaster.ray.origin.set(slot01!.localX, 1, slot01!.localZ)
+      raycaster.ray.direction.set(0, -1, 0)
+      const ghostHits = raycaster.intersectObject(ghostGroup!, true)
+      expect(ghostHits).toHaveLength(0)
+
+      // 指针移出时立即隐藏并复位
+      const hidden = geometryBuilders.updateBoxHoverGhostTube(boxRig, null)
+      expect(hidden).toBe(true)
+      expect(ghostGroup!.visible).toBe(false)
+      expect(details!.hoveredEmptySlotLabel).toBeNull()
+
+      geometryBuilders.releaseBoxDetails(boxRig)
+      expect(boxRig.details).toBeNull()
+    } finally {
+      geometryBuilders.disposeBag(bag)
+      getContextSpy.mockRestore()
     }
   })
 })

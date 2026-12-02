@@ -328,6 +328,14 @@
                   >
                     修改盒号
                   </button>
+                  <button
+                    type="button"
+                    class="inline-edit-trigger"
+                    data-testid="freezer2d-move-box-btn"
+                    @click="requestMoveSingleBox(activeBox)"
+                  >
+                    挪走此盒
+                  </button>
                 </div>
                 <div class="box-header-stats">
                   <span class="box-spec">{{ activeBox.rows }} × {{ activeBox.cols }} ({{ activeBox.rows * activeBox.cols }}位)</span>
@@ -443,10 +451,16 @@
 
 
 <script setup lang="ts">
+import type { BoxLocationRef } from '../../bridge/domains/biobankPreservation'
+import type { FreezerBox } from '../../stores/strain/types'
 import AppIcon from '../common/AppIcon.vue'
 import SampleEntryDialog from './SampleEntryDialog.vue'
 import EditFreezerDialog from './EditFreezerDialog.vue'
 import { useFreezerDetail } from './freezer/useFreezerDetail'
+
+const emit = defineEmits<{
+  (e: 'requestMoveBoxes', boxes: BoxLocationRef[]): void
+}>()
 
 const {
   t, strain, currentLevel, selectedShelf, selectedCabinet, selectedDrawer, activeBoxId,
@@ -462,6 +476,21 @@ const {
   editingCabinetId, editingCabinetName, startCabinetRename, saveCabinetRename, cancelCabinetRename,
   editingBoxId, editingBoxName, startBoxRename, saveBoxRename, cancelBoxRename,
 } = useFreezerDetail()
+
+function requestMoveSingleBox(box: FreezerBox): void {
+  if (!strain.activeFreezer || !selectedShelf.value || !selectedCabinet.value || !selectedDrawer.value) {
+    return
+  }
+  emit('requestMoveBoxes', [
+    {
+      freezer_id: strain.activeFreezer.id,
+      shelf_id: selectedShelf.value.id,
+      cabinet_id: selectedCabinet.value.id,
+      drawer_id: selectedDrawer.value.id,
+      box_id: box.id,
+    },
+  ])
+}
 
 defineExpose({ focusLocation })
 </script>

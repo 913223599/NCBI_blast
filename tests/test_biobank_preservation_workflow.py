@@ -905,6 +905,7 @@ def test_freezer_binding_slot_parsing_and_plan_matching_conflicts(tmp_path: Path
     assert extract_logical_box_code("HJBV-AA-A1") == "HJBV-AA"
     assert extract_logical_box_code("05", box_id="smbs-ab") == "SMBS-AB"
     assert extract_logical_box_code("HJBV-AA-01~03", metadata={"boxCode": "custom-zz"}) == "CUSTOM-ZZ"
+    assert extract_logical_box_code("HJBV-AA-01~03", "HJBV-AA", {"genusCode": "HJBV", "boxCode": "AA"}) == "HJBV-AA"
 
     db_path = tmp_path / "strain.db"
     StrainDBManager(db_path).cleanup()
@@ -1096,7 +1097,8 @@ def test_claim_legacy_preview_and_commit_routes(tmp_path: Path, monkeypatch: pyt
     conn = sqlite3.connect(db_path)
     conn.execute(
         "INSERT INTO records (id, name, species, sample_type, box_id, position, sample_code, code_genus, code_serial, metadata) "
-        "VALUES ('leg_1', 'QDBA0001', 'Aeromonas veronii', 'Bacteria', 'QDBA-AA', 'QDBA-AA-01~03', 'QDBA0001', 'QDBA', 1, '{}')"
+        "VALUES ('leg_1', 'QDBA0001', 'Aeromonas veronii', 'Bacteria', 'QDBA-AA', 'QDBA-AA-01~03', 'QDBA0001', 'QDBA', 1, "
+        "'{\"genusCode\": \"QDBA\", \"boxCode\": \"AA\"}')"
     )
     conn.execute(
         "INSERT INTO records (id, name, species, sample_type, box_id, position, sample_code, code_genus, code_serial, metadata) "
@@ -1260,4 +1262,240 @@ def test_sync_pipeline_preserves_bound_physical_freezer_and_box_id(tmp_path: Pat
     meta = json.loads(rec["metadata"])
     assert meta["physicalBoxId"] == "pbox_hjbv_aa"
     assert meta["tubeSlots"] == ["01", "02", "03"]
+    sql.close()
+
+
+def test_freezer_box_move_swap_chain_and_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.backend.routes import biobank_preservation as route_mod
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path).cleanup()
+    _seed_test_freezer(db_path, freezer_id="frz_1")
+
+    # 预置第 2 台冰箱 frz_2 含 1 层 1 架 1 抽屉 2 空盒
+    shelves_f2 = [
+        {
+            "id": "shf_2",
+            "name": "第1层",
+            "cabinets": [
+                {
+                    "id": "cab_f2",
+                    "name": "F2-L1-R1",
+                    "drawers": [
+                        {
+                            "id": "drw_f2",
+                            "name": "抽屉-01",
+                            "boxes": [
+                                {
+                                    "id": "pbox_f2_1",
+                                    "name": "AA",
+                                    "rows": 10,
+                                    "cols": 10,
+                                    "positions": _make_grid_positions(),
+                                },
+                                {
+                                    "id": "pbox_f2_2",
+                                    "name": "AB",
+                                    "rows": 10,
+                                    "cols": 10,
+                                    "positions": _make_grid_positions(),
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+    ]
+    sql = sqlite3.connect(db_path)
+    sql.execute(
+        "INSERT INTO freezers (id, name, model, location, structure, created_at, updated_at) "
+        "VALUES ('frz_2', 'F2 备用冰箱', 'MDF-86', 'Lab-B', ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+        (json.dumps(shelves_f2, ensure_ascii=False),),
+    )
+    # 写入绑在 frz_1 / pbox_hjbv_aa 的记录 r_move_1
+    sql.execute(
+        """
+        INSERT INTO records (
+            id, name, species, sample_type, freezer_id, shelf_id, cabinet_id, drawer_id, box_id,
+            position, sample_code, code_genus, code_serial, metadata
+        )
+        VALUES (
+            'r_move_1', 'HJBV0001', 'Vibrio', 'Bacteria',
+            'frz_1', 'shf_1', 'cab_hjbv', 'drw_1', 'pbox_hjbv_aa',
+            'HJBV-AA-01~03', 'HJBV0001', 'HJBV', 1, ?
+        )
+        """,
+        (json.dumps({"boxCode": "HJBV-AA", "physicalBoxId": "pbox_hjbv_aa", "tubeSlots": ["01", "02", "03"]}),),
+    )
+    # 同时写入一条目标测试记录 r_swap_1 在 frz_1 / pbox_leg_1 并占用 01~03
+    sql.execute(
+        """
+        INSERT INTO records (
+            id, name, species, sample_type, freezer_id, shelf_id, cabinet_id, drawer_id, box_id,
+            position, sample_code, code_genus, code_serial, metadata
+        )
+        VALUES (
+            'r_swap_1', 'QDBA0001', 'Aeromonas', 'Bacteria',
+            'frz_1', 'shf_1', 'cab_legacy', 'drw_2', 'pbox_leg_1',
+            'QDBA-AA-01~03', 'QDBA0001', 'QDBA', 1, ?
+        )
+        """,
+        (json.dumps({"boxCode": "QDBA-AA", "physicalBoxId": "pbox_leg_1", "tubeSlots": ["01", "02", "03"]}),),
+    )
+    sql.commit()
+    # 给 frz_1 pbox_leg_1 structure 也标上占用以便检测冲突
+    frz1_shelves = json.loads(sql.execute("SELECT structure FROM freezers WHERE id='frz_1'").fetchone()[0])
+    frz1_shelves[0]["cabinets"][1]["drawers"][0]["boxes"][0]["name"] = "QDBA-AA"
+    frz1_shelves[0]["cabinets"][1]["drawers"][0]["boxes"][0]["positions"] = _make_grid_positions(
+        occupied_map={"01": "r_swap_1", "02": "r_swap_1", "03": "r_swap_1"}
+    )
+    sql.execute("UPDATE freezers SET structure=? WHERE id='frz_1'", (json.dumps(frz1_shelves, ensure_ascii=False),))
+    sql.commit()
+    sql.close()
+
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins"),
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    svc = PreservationService(db_path=db_path, pipeline=pipeline, sequence_db=SequenceDBManager(tmp_path / "seq.db"))
+    monkeypatch.setattr(route_mod, "_get_preservation_service", lambda: svc)
+
+    app = FastAPI()
+    app.include_router(route_mod.router)
+    client = TestClient(app)
+
+    ref_hjbv = {"freezer_id": "frz_1", "shelf_id": "shf_1", "cabinet_id": "cab_hjbv", "drawer_id": "drw_1", "box_id": "pbox_hjbv_aa"}
+    ref_hjbv_empty = {"freezer_id": "frz_1", "shelf_id": "shf_1", "cabinet_id": "cab_hjbv", "drawer_id": "drw_1", "box_id": "pbox_empty_1"}
+    ref_qdba = {"freezer_id": "frz_1", "shelf_id": "shf_1", "cabinet_id": "cab_legacy", "drawer_id": "drw_2", "box_id": "pbox_leg_1"}
+    ref_f2_1 = {"freezer_id": "frz_2", "shelf_id": "shf_2", "cabinet_id": "cab_f2", "drawer_id": "drw_f2", "box_id": "pbox_f2_1"}
+    ref_f2_2 = {"freezer_id": "frz_2", "shelf_id": "shf_2", "cabinet_id": "cab_f2", "drawer_id": "drw_f2", "box_id": "pbox_f2_2"}
+
+    # 1) 同源同目标、目标非空冲突与 can_swap=True 检测
+    r_same = client.post(
+        "/api/biobank/preservation/boxes/move/preview",
+        json={"mode": "move", "moves": [{"source": ref_hjbv, "target": ref_hjbv}]},
+    )
+    assert r_same.status_code == 200
+    assert r_same.json()["can_commit"] is False
+
+    r_conflict = client.post(
+        "/api/biobank/preservation/boxes/move/preview",
+        json={"mode": "move", "moves": [{"source": ref_hjbv, "target": ref_qdba}]},
+    )
+    assert r_conflict.status_code == 200
+    cjson = r_conflict.json()
+    assert cjson["can_commit"] is False
+    assert cjson["can_swap"] is True
+
+    # 2) 单盒 swap 互换测试：HJBV-AA 与 QDBA-AA 互换物理槽位，但逻辑 position 保持不变
+    r_swap = client.post(
+        "/api/biobank/preservation/boxes/move/commit",
+        json={"mode": "swap", "moves": [{"source": ref_hjbv, "target": ref_qdba}]},
+    )
+    assert r_swap.status_code == 200
+    sjson = r_swap.json()
+    assert sjson["ok"] is True
+    assert sjson["mode"] == "swap"
+    assert sjson["updated_record_count"] == 2
+
+    sql = sqlite3.connect(db_path)
+    sql.row_factory = sqlite3.Row
+    rec_h = sql.execute("SELECT * FROM records WHERE id='r_move_1'").fetchone()
+    rec_q = sql.execute("SELECT * FROM records WHERE id='r_swap_1'").fetchone()
+    assert rec_h["cabinet_id"] == "cab_legacy"
+    assert rec_h["box_id"] == "pbox_leg_1"
+    assert rec_h["position"] == "HJBV-AA-01~03"
+    assert json.loads(rec_h["metadata"])["boxCode"] == "HJBV-AA"
+    assert json.loads(rec_h["metadata"])["physicalBoxId"] == "pbox_leg_1"
+
+    assert rec_q["cabinet_id"] == "cab_hjbv"
+    assert rec_q["box_id"] == "pbox_hjbv_aa"
+    assert rec_q["position"] == "QDBA-AA-01~03"
+    sql.close()
+
+    # 3) 链式 + 跨冰箱批量挪盒：
+    #    - 当前位于 ref_qdba 的 HJBV-AA -> ref_hjbv_empty (pbox_empty_1)
+    #    - 当前位于 ref_hjbv 的 QDBA-AA -> ref_f2_1 (跨冰箱到 frz_2)
+    #    同时测试链式同冰箱移动：再把 pbox_empty_1 (原空槽位不放上面，改为把 ref_qdba 移到 pbox_f2_2 且把 ref_hjbv 移到 ref_qdba 形成链式移位)
+    r_chain_prev = client.post(
+        "/api/biobank/preservation/boxes/move/preview",
+        json={
+            "mode": "move",
+            "moves": [
+                {"source": ref_qdba, "target": ref_f2_2},
+                {"source": ref_hjbv, "target": ref_qdba},
+            ],
+        },
+    )
+    assert r_chain_prev.status_code == 200
+    assert r_chain_prev.json()["can_commit"] is True
+
+    r_chain_commit = client.post(
+        "/api/biobank/preservation/boxes/move/commit",
+        json={
+            "mode": "move",
+            "moves": [
+                {"source": ref_qdba, "target": ref_f2_2},
+                {"source": ref_hjbv, "target": ref_qdba},
+            ],
+        },
+    )
+    assert r_chain_commit.status_code == 200
+    cc_json = r_chain_commit.json()
+    assert cc_json["ok"] is True
+    assert cc_json["moved_box_count"] == 2
+    assert len(cc_json["physical_tour_stops"]) == 2
+
+    sql = sqlite3.connect(db_path)
+    sql.row_factory = sqlite3.Row
+    rec_h2 = sql.execute("SELECT * FROM records WHERE id='r_move_1'").fetchone()
+    rec_q2 = sql.execute("SELECT * FROM records WHERE id='r_swap_1'").fetchone()
+    # HJBV-AA 移至 frz_2 / pbox_f2_2
+    assert rec_h2["freezer_id"] == "frz_2"
+    assert rec_h2["box_id"] == "pbox_f2_2"
+    assert rec_h2["position"] == "HJBV-AA-01~03"
+    # QDBA-AA 移至 frz_1 / pbox_leg_1
+    assert rec_q2["freezer_id"] == "frz_1"
+    assert rec_q2["box_id"] == "pbox_leg_1"
+    assert rec_q2["position"] == "QDBA-AA-01~03"
+
+    # 验证原 pbox_hjbv_aa 已被重置为空盒
+    frz1_after = json.loads(sql.execute("SELECT structure FROM freezers WHERE id='frz_1'").fetchone()["structure"])
+    frz2_after = json.loads(sql.execute("SELECT structure FROM freezers WHERE id='frz_2'").fetchone()["structure"])
+    empty_src_box = frz1_after[0]["cabinets"][0]["drawers"][0]["boxes"][0]
+    assert not any(p.get("occupied") for p in empty_src_box["positions"])
+    moved_h_box = frz2_after[0]["cabinets"][0]["drawers"][0]["boxes"][1]
+    assert moved_h_box["name"] == "HJBV-AA"
+    assert any(p.get("occupied") and p.get("sampleId") == "r_move_1" for p in moved_h_box["positions"])
+    assert ref_hjbv_empty["box_id"] == "pbox_empty_1"
+    assert ref_f2_1["box_id"] == "pbox_f2_1"
+    sql.close()
+
+    # 4) 验证 mode="move" 下闭环交叉互换 (pbox_f2_2 <-> pbox_leg_1) 原子成功
+    r_cycle_commit = client.post(
+        "/api/biobank/preservation/boxes/move/commit",
+        json={
+            "mode": "move",
+            "moves": [
+                {"source": ref_f2_2, "target": ref_qdba},
+                {"source": ref_qdba, "target": ref_f2_2},
+            ],
+        },
+    )
+    assert r_cycle_commit.status_code == 200
+    assert r_cycle_commit.json()["ok"] is True
+
+    sql = sqlite3.connect(db_path)
+    sql.row_factory = sqlite3.Row
+    assert sql.execute("SELECT box_id FROM records WHERE id='r_move_1'").fetchone()["box_id"] == "pbox_leg_1"
+    assert sql.execute("SELECT box_id FROM records WHERE id='r_swap_1'").fetchone()["box_id"] == "pbox_f2_2"
     sql.close()

@@ -61,11 +61,11 @@ BUILTIN_GENUS_RULES: Tuple[Tuple[str, str, str, str], ...] = (
 KNOWN_GENUS_NAMES: Dict[str, str] = {code: cn for code, cn, _latin, _sheet in BUILTIN_GENUS_RULES}
 
 _STRAIN_CORE_ALIASES: Dict[str, Tuple[str, ...]] = {
-    "sample_code": ("sample_code", "samplecode", "code", "样本编号", "菌株编号", "编号"),
-    "name": ("name", "sample_name", "strain_name", "名称", "样本名称", "菌株名", "噬菌体名称"),
-    "species": ("species", "物种", "种名"),
-    "strain": ("strain", "菌株", "株号"),
-    "sample_type": ("sample_type", "sampletype", "type", "样本类型", "类型"),
+    "sample_code": ("菌株编号", "编号", "样本编号", "sample_code", "samplecode", "code"),
+    "name": ("名称", "样本名称", "菌株名", "噬菌体名称", "name", "sample_name", "strain_name"),
+    "species": ("种名", "物种", "species"),
+    "strain": ("菌株", "株号", "strain"),
+    "sample_type": ("样本类型", "类型", "sample_type", "sampletype", "type"),
     "host": ("host", "宿主样本", "宿主"),
     "source": ("source", "菌株来源", "来源"),
     "accession": ("accession", "登录号", "ncbi_accession"),
@@ -255,9 +255,42 @@ def _looks_like_non_host_matrix(text: str) -> bool:
     return any(kw in cleaned for kw in _NON_HOST_MATRIX_KEYWORDS)
 
 
+_TEST_OR_AUX_SHEET_PREFIXES = ("biostation_db_test", "test_", "测试")
+_STRAIN_ID_HEADER_KEYS = frozenset({"编号", "菌株编号", "样本编号", "sample_code", "samplecode"})
+_STRAIN_BIZ_HEADER_KEYS = frozenset(
+    {
+        "保存位置",
+        "位置",
+        "种名",
+        "物种",
+        "宿主样本",
+        "菌株来源",
+        "入库时间",
+        "标识",
+        "storage_location",
+    }
+)
+
+
 def is_summary_sheet_title(title: str) -> bool:
     """判断工作表名是否属于编码汇总或说明页。"""
     return title.strip().lower() in SUMMARY_SHEET_TITLES
+
+
+def is_strain_inventory_sheet(title: str, headers: List[str]) -> bool:
+    """识别工作簿内真正属于菌株入库分表的工作表，过滤编码汇总、自定义 DB 测试页及非菌株辅助页。"""
+    clean_title = str(title or "").strip()
+    lower_title = clean_title.lower()
+    if not clean_title or is_summary_sheet_title(clean_title):
+        return False
+    if any(lower_title.startswith(prefix) for prefix in _TEST_OR_AUX_SHEET_PREFIXES):
+        return False
+    if not headers:
+        return False
+    normalized_headers = {str(h).strip().lower() for h in headers if str(h).strip()}
+    if not (normalized_headers & _STRAIN_ID_HEADER_KEYS):
+        return False
+    return bool(normalized_headers & _STRAIN_BIZ_HEADER_KEYS)
 
 
 def normalize_excel_date(raw_val: Any) -> Optional[str]:
@@ -402,9 +435,7 @@ def merge_strain_workbook_sheets(
     included_sheets: List[Tuple[SheetMeta, TabularDataset]] = []
 
     for meta, ds in sheets:
-        if is_summary_sheet_title(meta.title):
-            continue
-        if not ds.headers:
+        if not is_strain_inventory_sheet(meta.title, ds.headers):
             continue
         included_sheets.append((meta, ds))
         for raw_header in ds.headers:

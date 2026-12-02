@@ -100,6 +100,8 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
   const resultHeaders = ref<string[]>([])
   const resultRows = ref<Array<Record<string, string>>>([])
   const checkedResultQueries = ref<string[]>([])
+  const resultAnchorQuery = ref<string | null>(null)
+  let suppressNextChangeKey: string | null = null
   const sendingToPreservation = ref(false)
   const searchKeyword = ref('')
   const resultPage = ref(1)
@@ -633,6 +635,87 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
     } else {
       checkedResultQueries.value = []
     }
+    resultAnchorQuery.value = null
+  }
+
+  function applyResultRowToggle(queryKey: string, useShift: boolean): void {
+    if (!queryKey) return
+    const next = new Set(checkedResultQueries.value)
+    if (useShift && resultAnchorQuery.value) {
+      const allKeys = filteredResultRows.value.map((r) => _rowQueryKey(r)).filter(Boolean)
+      const fromIdx = allKeys.indexOf(resultAnchorQuery.value)
+      const toIdx = allKeys.indexOf(queryKey)
+      if (fromIdx !== -1 && toIdx !== -1) {
+        const start = Math.min(fromIdx, toIdx)
+        const end = Math.max(fromIdx, toIdx)
+        for (let i = start; i <= end; i += 1) {
+          const key = allKeys[i]
+          if (key) next.add(key)
+        }
+        checkedResultQueries.value = Array.from(next)
+        resultAnchorQuery.value = queryKey
+        return
+      }
+    }
+    if (next.has(queryKey)) {
+      next.delete(queryKey)
+    } else {
+      next.add(queryKey)
+    }
+    checkedResultQueries.value = Array.from(next)
+    resultAnchorQuery.value = queryKey
+  }
+
+  function handleResultCheckClick(queryKey: string, ev: MouseEvent): void {
+    suppressNextChangeKey = queryKey
+    queueMicrotask(() => {
+      if (suppressNextChangeKey === queryKey) {
+        suppressNextChangeKey = null
+      }
+    })
+    applyResultRowToggle(queryKey, ev.shiftKey)
+  }
+
+  function handleResultCheckChange(queryKey: string, ev: Event): void {
+    if (suppressNextChangeKey === queryKey) {
+      suppressNextChangeKey = null
+      return
+    }
+    if (!queryKey) return
+    const checked = (ev.target as HTMLInputElement).checked
+    const next = new Set(checkedResultQueries.value)
+    if (checked) {
+      next.add(queryKey)
+    } else {
+      next.delete(queryKey)
+    }
+    checkedResultQueries.value = Array.from(next)
+    resultAnchorQuery.value = queryKey
+  }
+
+  function toggleResultRowSelection(queryKey: string, ev?: MouseEvent): void {
+    applyResultRowToggle(queryKey, Boolean(ev?.shiftKey))
+  }
+
+  function selectUnpreservedResults(): void {
+    const next = unpreservedFilteredRows.value.map((r) => _rowQueryKey(r)).filter(Boolean)
+    checkedResultQueries.value = next
+    resultAnchorQuery.value = null
+    appStore.showNotification(`已选中未保藏鉴定结果 ${next.length} 条`, 'info')
+  }
+
+  function invertResultSelection(): void {
+    const current = new Set(checkedResultQueries.value)
+    const next = filteredResultRows.value
+      .map((r) => _rowQueryKey(r))
+      .filter((k) => Boolean(k) && !current.has(k))
+    checkedResultQueries.value = next
+    resultAnchorQuery.value = null
+  }
+
+  function clearResultSelection(): void {
+    checkedResultQueries.value = []
+    resultAnchorQuery.value = null
   }
 
   function locatePreservedRecordIn3D(record: StrainRecord): void {
@@ -826,6 +909,12 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
     statusLabel,
     toggleCheckAll,
     toggleCheckAllResults,
+    handleResultCheckClick,
+    handleResultCheckChange,
+    toggleResultRowSelection,
+    selectUnpreservedResults,
+    invertResultSelection,
+    clearResultSelection,
     locatePreservedRecordIn3D,
     sendCheckedResultsToPreservation,
     loadOverview,

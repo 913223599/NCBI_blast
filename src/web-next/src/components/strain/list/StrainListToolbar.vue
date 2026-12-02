@@ -7,12 +7,61 @@
           :checked="isAllSelected"
           @change="toggleSelectAll"
         />
-        <span>全选当前页</span>
+        <span>全选当前</span>
       </label>
       <div class="divider"></div>
       <span class="record-stats">
         已选 <strong class="highlight">{{ selectedCount }}</strong> / 共 {{ totalCount }} 条
       </span>
+      <div class="divider"></div>
+      <div class="quick-select-group" role="group" aria-label="快捷多选">
+        <button
+          type="button"
+          class="btn-quick"
+          data-testid="strain-quick-invert-btn"
+          :disabled="filteredCount === 0"
+          @click="emit('invertSelect')"
+        >
+          反选
+        </button>
+        <button
+          type="button"
+          class="btn-quick"
+          data-testid="strain-quick-unbound-btn"
+          :disabled="filteredCount === 0"
+          @click="emit('selectUnbound')"
+        >
+          未入冰箱
+        </button>
+        <button
+          type="button"
+          class="btn-quick"
+          data-testid="strain-quick-bound-btn"
+          :disabled="filteredCount === 0"
+          @click="emit('selectBound')"
+        >
+          已入冰箱
+        </button>
+        <button
+          type="button"
+          class="btn-quick"
+          data-testid="strain-quick-same-box-btn"
+          :disabled="selectedCount === 0"
+          @click="emit('selectSameBox')"
+        >
+          选同盒
+        </button>
+        <button
+          v-if="selectedCount > 0"
+          type="button"
+          class="btn-quick subtle"
+          data-testid="strain-quick-clear-btn"
+          @click="emit('clearSelection')"
+        >
+          清空
+        </button>
+      </div>
+      <span class="selection-tip">支持 Shift 连选 / Ctrl 多选</span>
     </div>
 
     <div class="toolbar-right">
@@ -62,7 +111,17 @@ defineProps<{
   activeFilterCount: number
 }>()
 
-const emit = defineEmits(['toggleSelectAll', 'deleteSelected', 'exportSelected', 'toggleSearch'])
+const emit = defineEmits([
+  'toggleSelectAll',
+  'invertSelect',
+  'selectUnbound',
+  'selectBound',
+  'selectSameBox',
+  'clearSelection',
+  'deleteSelected',
+  'exportSelected',
+  'toggleSearch',
+])
 
 function toggleSelectAll(event: Event) {
   const checked = (event.target as HTMLInputElement).checked
@@ -115,6 +174,46 @@ function toggleSelectAll(event: Event) {
 
 .highlight {
   color: #2563eb;
+}
+
+.quick-select-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.btn-quick {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.btn-quick:hover:not(:disabled) {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.btn-quick.subtle {
+  color: #64748b;
+}
+
+.btn-quick:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.selection-tip {
+  font-size: 0.74rem;
+  color: #94a3b8;
+  white-space: nowrap;
 }
 
 .action-group {

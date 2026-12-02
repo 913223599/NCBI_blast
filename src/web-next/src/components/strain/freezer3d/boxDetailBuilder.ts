@@ -25,6 +25,8 @@ import { resolveSampleColorHex } from './geometryBuilders'
 
 const ROW_LABELS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
 
+const noopRaycast: THREE.Object3D['raycast'] = () => {}
+
 function setUserData(obj: THREE.Object3D, data: FreezerMeshUserData): void {
   obj.userData = data
 }
@@ -207,6 +209,13 @@ export function ensureBoxDetailsBuilt(
   const dummy = new THREE.Object3D()
   const color = new THREE.Color()
 
+  const tubeRadius = cellPitch * 0.84
+  const tubeFloorY = baseH * 0.14
+  const tubeH = baseH * 0.78
+  const liquidScaleY = (baseH * 0.4) / 0.42
+  const capH = baseH * 0.28
+  const capBaseY = baseH * 0.92 - capH * 0.42
+
   // 1. 三段式实体冻存管（透明磨砂管身 + 内部生物液柱 + 彩色螺纹旋盖）
   let tubeCapMesh: THREE.InstancedMesh | null = null
   let tubeBodyMesh: THREE.InstancedMesh | null = null
@@ -216,13 +225,6 @@ export function ensureBoxDetailsBuilt(
     tubeBodyMesh = new THREE.InstancedMesh(assets.tubeBodyGeo, assets.tubeBodyMat, occupiedSlots.length)
     tubeLiquidMesh = new THREE.InstancedMesh(assets.tubeLiquidGeo, assets.tubeLiquidMat, occupiedSlots.length)
     tubeCapMesh = new THREE.InstancedMesh(assets.tubeCapGeo, assets.tubeCapInstanceMat, occupiedSlots.length)
-
-    const tubeRadius = cellPitch * 0.84
-    const tubeFloorY = baseH * 0.14
-    const tubeH = baseH * 0.78
-    const liquidScaleY = (baseH * 0.4) / 0.42
-    const capH = baseH * 0.28
-    const capBaseY = baseH * 0.92 - capH * 0.42
 
     for (let i = 0; i < occupiedSlots.length; i++) {
       const slot = occupiedSlots[i]
@@ -274,9 +276,11 @@ export function ensureBoxDetailsBuilt(
     detailGroup.add(tubeCapMesh)
   }
 
-  // 2. 空孔定位凹环与内凹定位圆底盘
+  // 2. 空孔定位凹环、内凹定位圆底盘、隐形拾取柱及悬停占位冻存管
   let emptySlotMesh: THREE.InstancedMesh | null = null
   let emptySlotBottomMesh: THREE.InstancedMesh | null = null
+  let emptySlotHitMesh: THREE.InstancedMesh | null = null
+  let hoverGhostTubeGroup: THREE.Group | null = null
   if (emptySlots.length > 0) {
     emptySlotMesh = new THREE.InstancedMesh(assets.emptySlotGeo, assets.emptySlotMat, emptySlots.length)
     emptySlotBottomMesh = new THREE.InstancedMesh(
@@ -284,7 +288,14 @@ export function ensureBoxDetailsBuilt(
       assets.emptySlotBottomMat,
       emptySlots.length,
     )
+    emptySlotHitMesh = new THREE.InstancedMesh(
+      assets.unitBoxGeo,
+      assets.invisibleHitMat,
+      emptySlots.length,
+    )
     const ringScale = cellPitch * 0.8
+    const hitSpan = cellPitch * 0.92
+    const hitH = baseH * 0.84
     for (let i = 0; i < emptySlots.length; i++) {
       const slot = emptySlots[i]
       if (!slot) continue
@@ -297,9 +308,16 @@ export function ensureBoxDetailsBuilt(
       dummy.position.set(slot.localX, baseH * 0.138, slot.localZ)
       dummy.updateMatrix()
       emptySlotBottomMesh.setMatrixAt(i, dummy.matrix)
+
+      // 拾取柱覆盖孔格高度并略高于隔栅，防止斜视角指针命中隔栅导致误显整盒空置提示
+      dummy.position.set(slot.localX, baseH * 0.55, slot.localZ)
+      dummy.scale.set(hitSpan, hitH, hitSpan)
+      dummy.updateMatrix()
+      emptySlotHitMesh.setMatrixAt(i, dummy.matrix)
     }
     emptySlotMesh.instanceMatrix.needsUpdate = true
     emptySlotBottomMesh.instanceMatrix.needsUpdate = true
+    emptySlotHitMesh.instanceMatrix.needsUpdate = true
     const emptySlotUd: FreezerMeshUserData = {
       kind: 'tube_grid',
       freezerId: boxRig.freezerId,
@@ -310,8 +328,37 @@ export function ensureBoxDetailsBuilt(
     }
     setUserData(emptySlotMesh, emptySlotUd)
     setUserData(emptySlotBottomMesh, emptySlotUd)
+    setUserData(emptySlotHitMesh, emptySlotUd)
     detailGroup.add(emptySlotBottomMesh)
     detailGroup.add(emptySlotMesh)
+    detailGroup.add(emptySlotHitMesh)
+
+    // 悬停空孔位占位冻存管：全局盒内仅复用 1 组轻量网格并禁用射线拾取
+    hoverGhostTubeGroup = new THREE.Group()
+    hoverGhostTubeGroup.visible = false
+    hoverGhostTubeGroup.renderOrder = 12
+    hoverGhostTubeGroup.raycast = noopRaycast
+
+    const ghostBodyMesh = new THREE.Mesh(assets.tubeBodyGeo, assets.ghostTubeBodyMat)
+    ghostBodyMesh.position.set(0, tubeFloorY, 0)
+    ghostBodyMesh.scale.set(tubeRadius, tubeH, tubeRadius)
+    ghostBodyMesh.renderOrder = 12
+    ghostBodyMesh.raycast = noopRaycast
+
+    const ghostCapMesh = new THREE.Mesh(assets.tubeCapGeo, assets.ghostTubeCapMat)
+    ghostCapMesh.position.set(0, capBaseY, 0)
+    ghostCapMesh.scale.set(tubeRadius, capH, tubeRadius)
+    ghostCapMesh.renderOrder = 12
+    ghostCapMesh.raycast = noopRaycast
+
+    const ghostRingMesh = new THREE.Mesh(assets.highlightRingGeo, assets.ghostTubeCapMat)
+    ghostRingMesh.position.set(0, baseH * 0.146, 0)
+    ghostRingMesh.scale.set(cellPitch * 0.88, 1, cellPitch * 0.88)
+    ghostRingMesh.renderOrder = 12
+    ghostRingMesh.raycast = noopRaycast
+
+    hoverGhostTubeGroup.add(ghostBodyMesh, ghostCapMesh, ghostRingMesh)
+    detailGroup.add(hoverGhostTubeGroup)
   }
 
   // 3. 盒内十字隔栅（循环外预分配临时矢量，零 GC；绑定 box 元数据防止穿透落空）
@@ -419,6 +466,9 @@ export function ensureBoxDetailsBuilt(
     tubeLiquidMesh,
     emptySlotMesh,
     emptySlotBottomMesh,
+    emptySlotHitMesh,
+    hoverGhostTubeGroup,
+    hoveredEmptySlotLabel: null,
     gridLinesMesh,
     rulerDisposables,
     highlightRing,
@@ -449,6 +499,7 @@ export function releaseBoxDetails(boxRig: BoxRig): void {
     tubeLiquidMesh,
     emptySlotMesh,
     emptySlotBottomMesh,
+    emptySlotHitMesh,
     gridLinesMesh,
     highlightRingsMesh,
     rulerDisposables,
@@ -459,6 +510,7 @@ export function releaseBoxDetails(boxRig: BoxRig): void {
   tubeLiquidMesh?.dispose()
   emptySlotMesh?.dispose()
   emptySlotBottomMesh?.dispose()
+  emptySlotHitMesh?.dispose()
   gridLinesMesh?.dispose()
   highlightRingsMesh?.dispose()
   tubeBaseMatrices.length = 0
@@ -608,4 +660,40 @@ export function updateBoxHighlightRing(
   if (triggerDropAnim) {
     details.dropAnimProgress = 0
   }
+}
+
+/** 更新开盒态鼠标悬停空孔位的 3D 占位冻存管位置与显隐 */
+export function updateBoxHoverGhostTube(boxRig: BoxRig, slotLabel: string | null): boolean {
+  const details = boxRig.details
+  const ghostGroup = details?.hoverGhostTubeGroup
+  if (!details || !ghostGroup) return false
+
+  if (!slotLabel) {
+    const changed = ghostGroup.visible || details.hoveredEmptySlotLabel !== null
+    ghostGroup.visible = false
+    ghostGroup.position.y = 0
+    details.hoveredEmptySlotLabel = null
+    return changed
+  }
+
+  const rawUpper = slotLabel.trim().toUpperCase()
+  const normTarget = normalizeSlotLabel(slotLabel)
+  const matched = details.emptySlotLookup.find((slot) => {
+    const labelUpper = slot.label.trim().toUpperCase()
+    return labelUpper === rawUpper || normalizeSlotLabel(slot.label) === normTarget
+  })
+
+  if (!matched) {
+    const changed = ghostGroup.visible || details.hoveredEmptySlotLabel !== null
+    ghostGroup.visible = false
+    ghostGroup.position.y = 0
+    details.hoveredEmptySlotLabel = null
+    return changed
+  }
+
+  const changed = !ghostGroup.visible || details.hoveredEmptySlotLabel !== matched.label
+  ghostGroup.position.set(matched.localX, ghostGroup.position.y, matched.localZ)
+  ghostGroup.visible = true
+  details.hoveredEmptySlotLabel = matched.label
+  return changed
 }
