@@ -13,6 +13,15 @@
         </div>
         <div class="header-actions">
           <button v-if="!isEditing" type="button" class="wb-btn-outline" @click="toggleEditMode">编辑</button>
+          <button
+            v-if="!isEditing"
+            type="button"
+            class="wb-btn-outline"
+            data-testid="detail-print-label-btn"
+            @click="handlePrintLabel"
+          >
+            打印标签
+          </button>
           <button v-if="isEditing" type="button" class="btn-save" @click="handleSave">保存</button>
           <button type="button" class="wb-btn-outline danger" @click="handleDelete">删除</button>
           <button type="button" class="close-btn" aria-label="关闭" @click="emit('close')">
@@ -677,6 +686,7 @@
 import { useRouter } from 'vue-router'
 import { useStrainStore, type StrainRecord } from '../../stores/strain'
 import { parseTubeSlotLabels } from '../../stores/strain/freezerNaming'
+import { strainRecordsToLabelRecords } from '../../views/Strain/modules/labelPrint/engine/recordMapper'
 import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
 import BaseMetadataForm from './forms/BaseMetadataForm.vue'
 import MicrobeForm from './forms/MicrobeForm.vue'
@@ -706,6 +716,17 @@ try {
   router = useRouter()
 } catch {
   router = undefined
+}
+
+function handlePrintLabel(): void {
+  const labelRecords = strainRecordsToLabelRecords([props.record], true)
+  strainStore.openLabelPrintModal({
+    title: `样本 ${props.record.sampleCode || props.record.name}`,
+    rawStrainRecords: [props.record],
+    records: labelRecords,
+    suggestedTemplateId: 'cryovial_2ml_dm',
+    expandTubes: true,
+  })
 }
 
 function handleLocateIn3D(): void {

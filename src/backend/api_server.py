@@ -142,6 +142,20 @@ def _reset_all_interrupted_task_dbs() -> None:
         logger.debug("关闭时重置 PhyloArchiveStore 失败: %s", exc)
 
 
+def _clear_biobank_browser_sessions_safely(stage: str) -> None:
+    """在应用启动或退出阶段安全清理腾讯文档直连浏览器会话与认证缓存。"""
+    try:
+        from .services.biobank.connectors.tencent_docs_browser import (
+            clear_all_tencent_docs_browser_sessions,
+        )
+
+        cleaned = clear_all_tencent_docs_browser_sessions(reason=stage)
+        if cleaned > 0:
+            logger.info("已在 %s 阶段清理 %d 组直连文档登录记录", stage, cleaned)
+    except Exception as exc:
+        logger.warning("在 %s 阶段清理直连文档登录记录失败: %s", stage, exc)
+
+
 def install_process_runtime_hooks() -> None:
     """
     显式安装服务端运行时钩子（信号处理、Windows asyncio 过滤器与进程启动标记）。
@@ -156,6 +170,7 @@ def install_process_runtime_hooks() -> None:
         def handle_exit(sig, _frame):
             logger.info(f"接收到信号 {sig}，正在重置未完结任务并清理环境...")
             _reset_all_interrupted_task_dbs()
+            _clear_biobank_browser_sessions_safely("signal_exit")
             try:
                 from src.assembly.env.wsl_manager import WSLManager
                 WSLManager.shutdown_distro()
@@ -313,6 +328,8 @@ async def _shutdown_runtime_services(bg_tasks: set[asyncio.Task]) -> None:
     except Exception as exc:
         logger.debug("停止 Biobank 定期同步调度器失败: %s", exc)
 
+    _clear_biobank_browser_sessions_safely("shutdown")
+
     try:
         from .utils.persistent_queue import persistent_queue
         await persistent_queue.stop_workers()
@@ -375,6 +392,7 @@ async def lifespan(app: FastAPI):
     bg_tasks: set[asyncio.Task] = set()
     app.state.bg_tasks = bg_tasks
 
+    _clear_biobank_browser_sessions_safely("startup")
     await _start_core_engines_and_queues(app, bg_tasks)
     _init_lan_and_wsl(app)
     _init_headless_browser_on_startup(bg_tasks)
@@ -561,7 +579,7 @@ async def api_health():
     return {"status": "ok", "service": "ncbi-bio-station"}
 
 # 动态载入分散在各路由模块的接口
-from .routes import blast, strains, dictionary, phylo, figure_studio, settings, storage, core, common, taxonomy, biobank_matching, biobank_connectors, biobank_preservation  # noqa: E402
+from .routes import blast, strains, dictionary, phylo, figure_studio, settings, storage, core, common, taxonomy, biobank_matching, biobank_connectors, biobank_preservation, biobank_label_print  # noqa: E402
 
 app.include_router(common.router)
 app.include_router(blast.router)
@@ -569,6 +587,7 @@ app.include_router(strains.router)
 app.include_router(biobank_matching.router)
 app.include_router(biobank_connectors.router)
 app.include_router(biobank_preservation.router)
+app.include_router(biobank_label_print.router)
 app.include_router(dictionary.router)
 app.include_router(phylo.router)
 app.include_router(figure_studio.router)

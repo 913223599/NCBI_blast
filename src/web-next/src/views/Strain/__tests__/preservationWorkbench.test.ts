@@ -2099,4 +2099,138 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
 
     wrapper.unmount()
   })
+
+  it('12. 批量保藏提交后与历史批次均支持直接唤起标签打印弹窗', async () => {
+    const strain = useStrainStore()
+    strain.enqueuePreservationDrafts([
+      {
+        source_module: 'blast',
+        original_code: 'ORG-1',
+        species_cn: '溶藻弧菌',
+        species_latin: 'Vibrio alginolyticus',
+        country: '山东青岛',
+        source: '海水',
+        host: '对虾',
+      },
+    ])
+
+    mockBridge.planBiobankPreservation.mockResolvedValue({
+      connector_id: null,
+      connector_name: null,
+      remote_refreshed: false,
+      rules: [],
+      items: [
+        {
+          index: 0,
+          source_module: 'blast',
+          original_code: 'ORG-1',
+          species_cn: '溶藻弧菌',
+          species_latin: 'Vibrio alginolyticus',
+          matched: true,
+          match_basis: 'latin',
+          genus_code: 'HJBV',
+          sheet_name: 'HJBV',
+          serial_number: 1,
+          sample_code: 'HJBV0001',
+          source_flag: '-',
+          box_code: 'AA',
+          box_id: 'HJBV-AA',
+          slot_range: '01~03',
+          tube_slots: ['01', '02', '03'],
+          position: 'HJBV-AA-01~03',
+          is_gap_fill: false,
+          target_excel_row: null,
+          storage_date: '2026-12-02',
+          country: '山东青岛',
+          source: '海水',
+          host: '对虾',
+          is_verified: '是',
+          is_sequenced: '是',
+        },
+      ],
+    })
+
+    const samplePayload = {
+      schema_version: 'biobank.label_print.v1',
+      batch_id: 'pres_print_01',
+      source_module: 'blast',
+      created_at: '2026-12-02T12:00:00Z',
+      print_status: 'pending',
+      jobs: [
+        {
+          sample_code: 'HJBV0001',
+          source_flag: '-',
+          species_cn: '溶藻弧菌',
+          species_latin: 'Vibrio alginolyticus',
+          box_id: 'HJBV-AA',
+          position: 'HJBV-AA-01~03',
+          tube_slots: ['01', '02', '03'],
+          tube_count: 3,
+          storage_date: '2026-12-02',
+          original_code: 'ORG-1',
+        },
+      ],
+    }
+
+    mockBridge.commitBiobankPreservation.mockResolvedValue({
+      ok: true,
+      batch: {
+        id: 'pres_print_01',
+        connector_id: null,
+        source_module: 'blast',
+        status: 'local_only',
+        total_items: 1,
+        synced_items: 0,
+        failed_items: 0,
+        print_status: 'pending',
+        tsv_by_sheet: {},
+        created_at: '2026-12-02T12:00:00Z',
+        updated_at: '2026-12-02T12:00:00Z',
+      },
+      items: [],
+      label_print_payload: samplePayload,
+    })
+
+    mockBridge.listPreservationBatches.mockResolvedValue({
+      batches: [
+        {
+          id: 'pres_print_01',
+          connector_id: null,
+          source_module: 'blast',
+          status: 'local_only',
+          total_items: 1,
+          synced_items: 0,
+          failed_items: 0,
+          print_status: 'pending',
+          tsv_by_sheet: {},
+          created_at: '2026-12-02T12:00:00Z',
+          updated_at: '2026-12-02T12:00:00Z',
+        },
+      ],
+    })
+    mockBridge.getPreservationPrintPayload.mockResolvedValue(samplePayload)
+
+    const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
+    await flushPromises()
+
+    await wrapper.find('[data-testid="preservation-commit-btn"]').trigger('click')
+    await flushPromises()
+
+    const directPrintBtn = wrapper.find('[data-testid="direct-print-batch-btn"]')
+    expect(directPrintBtn.exists()).toBe(true)
+    await directPrintBtn.trigger('click')
+    expect(strain.labelPrintQuickModalOpen).toBe(true)
+    expect(strain.labelPrintContext?.preservationBatchId).toBe('pres_print_01')
+    expect(strain.labelPrintContext?.records).toHaveLength(3)
+
+    strain.closeLabelPrintModal()
+    await wrapper.find('[data-testid="preservation-tab-batches"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="batch-print-btn-pres_print_01"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.getPreservationPrintPayload).toHaveBeenCalledWith('pres_print_01')
+    expect(strain.labelPrintQuickModalOpen).toBe(true)
+    wrapper.unmount()
+  })
 })

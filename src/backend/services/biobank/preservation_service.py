@@ -1641,6 +1641,31 @@ class PreservationService:
         data = self.get_batch(batch_id)
         return build_label_print_payload(data["batch"], data["items"])
 
+    def mark_batch_printed(self, batch_id: str, status: str = "printed") -> Dict[str, Any]:
+        """在标签实际下发打印成功后回写批次与明细的 print_status。"""
+        clean_status = str(status or "printed").strip() or "printed"
+        now_utc = _utc_now_iso()
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT id FROM preservation_batches WHERE id = ?",
+                (batch_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"保藏批次不存在: {batch_id}")
+            conn.execute(
+                "UPDATE preservation_batches SET print_status = ?, updated_at = ? WHERE id = ?",
+                (clean_status, now_utc, batch_id),
+            )
+            conn.execute(
+                "UPDATE preservation_batch_items SET print_status = ?, updated_at = ? WHERE batch_id = ?",
+                (clean_status, now_utc, batch_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return {"ok": True, "batch_id": batch_id, "print_status": clean_status}
+
     def preview_claim_legacy_to_freezer(
         self,
         freezer_id: str,

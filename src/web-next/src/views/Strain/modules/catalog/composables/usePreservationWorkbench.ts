@@ -20,6 +20,7 @@ import type {
 } from '../../../../../bridge/domains/biobankPreservation'
 import { useAppStore } from '../../../../../stores/app'
 import { useStrainStore, type PreservationDraftItem } from '../../../../../stores/strain'
+import { preservationPayloadToLabelRecords } from '../../labelPrint/engine/recordMapper'
 import { recordSampleAnalysisLink } from '../../../../../utils/analysisLinkRecorder'
 import { createLogger } from '../../../../../utils/logger'
 
@@ -946,6 +947,36 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     downloadPrintPayloadJson(payload)
   }
 
+  function openLabelPrintForPayload(payload: LabelPrintPayload): void {
+    const records = preservationPayloadToLabelRecords(payload, true)
+    strainStore.openLabelPrintModal({
+      title: `保藏批次 ${payload.batch_id}`,
+      preservationBatchId: payload.batch_id,
+      preservationPayload: payload,
+      records,
+      suggestedTemplateId: 'cryovial_2ml_dm',
+      expandTubes: true,
+    })
+  }
+
+  async function printPreservationBatch(batchId: string): Promise<void> {
+    const payload = await getBridge().getPreservationPrintPayload(batchId)
+    if (payload?.error || !Array.isArray(payload?.jobs)) {
+      appStore.showNotification(`获取批次打印载荷失败: ${payload?.error || '无任务数据'}`, 'error')
+      return
+    }
+    openLabelPrintForPayload(payload)
+  }
+
+  watch(
+    () => strainStore.labelPrintQuickModalOpen,
+    (isOpen, prevOpen) => {
+      if (prevOpen && !isOpen && openGetter()) {
+        void loadBatches()
+      }
+    }
+  )
+
   watch(
     openGetter,
     async (isOpen) => {
@@ -1020,5 +1051,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     copySheetTsv,
     downloadPrintPayloadJson,
     exportBatchPrintPayload,
+    openLabelPrintForPayload,
+    printPreservationBatch,
   }
 }

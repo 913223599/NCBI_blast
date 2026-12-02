@@ -42,6 +42,11 @@ pypinyin>=0.51.0
 Pillow>=10.0.0
 httpx>=0.27.0
 
+# 标签打印（条码、QR 码与 DataMatrix 二维码生成）
+qrcode>=7.4.2
+python-barcode>=0.15.0
+pylibdmtx>=0.1.10
+
 # 注意: edlib 在 Windows 上没有预编译 wheel，必须本地 C++ 编译器才能安装，
 # 无编译环境时会导致整份依赖安装回滚。该包为可选依赖，已移入 requirements-optional.txt。
 # 缺失时 NGCS 会退化为近似兜底实现（可跑通但 consensus/polishing 比对结果不可信）。

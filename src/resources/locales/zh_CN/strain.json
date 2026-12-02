@@ -43,6 +43,8 @@
   "strain.tool.analytics.desc": "统计冰箱容量、样本类型与采集地区分布、测序比例及配型覆盖情况。",
   "strain.tool.taxonomy.title": "属码与保藏规则",
   "strain.tool.taxonomy.desc": "管理实验室 4 位属码规则、一株三管冻存盒排布与空位查询，并支持同步远端编码汇总表。",
+  "strain.tool.label_print.title": "标签打印与模板工坊",
+  "strain.tool.label_print.desc": "斑马 GT820 冻存管双列/连体标签打印、DM/QR/条码可视化模板设计与入库批次直打。",
   "strain.matching.tab_matrix": "二维配型矩阵",
   "strain.matching.tab_assays": "实验明细与曲线",
   "strain.matching.tab_bridge": "覆盖度与基因组关联",

@@ -184,14 +184,16 @@ describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
           ConnectorsModule: { template: '<div data-testid="stub-connectors-module" />' },
           AnalyticsModule: { template: '<div data-testid="stub-analytics-module" />' },
           TaxonomyModule: { template: '<div data-testid="stub-taxonomy-module" />' },
+          LabelPrintModule: { template: '<div data-testid="stub-label-print-module" />' },
           SampleEntryDialog: true,
           SampleDetailDialog: true,
+          LabelPrintQuickModal: true,
         },
       },
     })
     await flushPromises()
 
-    const cardIds = ['storage', 'catalog', 'matching', 'connectors', 'analytics', 'taxonomy']
+    const cardIds = ['storage', 'catalog', 'matching', 'connectors', 'analytics', 'taxonomy', 'label_print']
     for (const id of cardIds) {
       const card = wrapper.find(`[data-testid="strain-hub-card-${id}"]`)
       expect(card.exists()).toBe(true)
@@ -254,6 +256,8 @@ describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
           ConnectorsModule: { template: '<div data-testid="stub-connectors-module" />' },
           AnalyticsModule: true,
           TaxonomyModule: true,
+          LabelPrintModule: true,
+          LabelPrintQuickModal: true,
           SampleEntryDialog: { template: '<div data-testid="stub-entry-dialog" />' },
           SampleDetailDialog: {
             props: ['record'],

@@ -1,7 +1,18 @@
 /**
  * Strain Store 类型定义
  */
-import type { PreservationTourStop } from '../../bridge/domains/biobankPreservation'
+import type { LabelPrintPayload, PreservationTourStop } from '../../bridge/domains/biobankPreservation'
+import type { LabelPrintRecord } from '../../bridge/domains/biobankLabelPrint'
+
+export interface LabelPrintSourceContext {
+  title: string
+  preservationBatchId?: string | null
+  preservationPayload?: LabelPrintPayload | null
+  rawStrainRecords?: StrainRecord[]
+  records: LabelPrintRecord[]
+  suggestedTemplateId?: string
+  expandTubes?: boolean
+}
 
 export interface Freezer3DLocateTarget {
   freezerId: string

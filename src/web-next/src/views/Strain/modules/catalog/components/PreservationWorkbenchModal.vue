@@ -80,6 +80,8 @@ const {
   copySheetTsv,
   downloadPrintPayloadJson,
   exportBatchPrintPayload,
+  openLabelPrintForPayload,
+  printPreservationBatch,
 } = usePreservationWorkbench(() => props.open)
 
 function syncDialogVisibility(isOpen: boolean): void {
@@ -945,6 +947,15 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                 <button
                   v-if="lastCommitResult.label_print_payload"
                   type="button"
+                  class="wb-btn-primary"
+                  data-testid="direct-print-batch-btn"
+                  @click="openLabelPrintForPayload(lastCommitResult.label_print_payload)"
+                >
+                  直接打印标签 ({{ lastCommitResult.label_print_payload.jobs.length }} 株×3 管)
+                </button>
+                <button
+                  v-if="lastCommitResult.label_print_payload"
+                  type="button"
                   class="wb-btn-outline"
                   data-testid="export-print-payload-btn"
                   @click="downloadPrintPayloadJson(lastCommitResult.label_print_payload)"
@@ -1088,6 +1099,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                   <th>来源模块</th>
                   <th>状态</th>
                   <th>总株数 / 已同步 / 失败</th>
+                  <th>标签打印</th>
                   <th>创建时间</th>
                   <th>操作</th>
                 </tr>
@@ -1100,8 +1112,21 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                     <span class="wb-chip" :class="batchChipClass(b.status)">{{ formatBatchStatus(b.status) }}</span>
                   </td>
                   <td>{{ b.total_items }} / {{ b.synced_items }} / {{ b.failed_items }}</td>
+                  <td>
+                    <span class="wb-chip" :class="b.print_status === 'printed' ? 'ok' : 'info'">
+                      {{ b.print_status === 'printed' ? '已打印' : '待打印' }}
+                    </span>
+                  </td>
                   <td>{{ (b.created_at || '').replace('T', ' ').slice(0, 19) }}</td>
                   <td class="result-btns">
+                    <button
+                      type="button"
+                      class="wb-btn-primary"
+                      :data-testid="`batch-print-btn-${b.id}`"
+                      @click="printPreservationBatch(b.id)"
+                    >
+                      打印标签
+                    </button>
                     <button
                       type="button"
                       class="wb-btn-outline"

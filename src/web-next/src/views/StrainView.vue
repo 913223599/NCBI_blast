@@ -13,6 +13,7 @@ import WorkbenchHubCard from '../components/layout/WorkbenchHubCard.vue'
 import WorkbenchHubLayout from '../components/layout/WorkbenchHubLayout.vue'
 import SampleDetailDialog from '../components/strain/SampleDetailDialog.vue'
 import SampleEntryDialog from '../components/strain/SampleEntryDialog.vue'
+import LabelPrintQuickModal from '../components/strain/LabelPrintQuickModal.vue'
 import PreservationWorkbenchModal from './Strain/modules/catalog/components/PreservationWorkbenchModal.vue'
 import { useI18n } from '../locales'
 import { useAppStore } from '../stores/app'
@@ -59,8 +60,9 @@ const MatchingModule = defineStrainModule('./Strain/modules/matching/MatchingMod
 const ConnectorsModule = defineStrainModule('./Strain/modules/connectors/ConnectorsModule.vue', 'ConnectorsModule')
 const AnalyticsModule = defineStrainModule('./Strain/modules/analytics/AnalyticsModule.vue', 'AnalyticsModule')
 const TaxonomyModule = defineStrainModule('./Strain/modules/taxonomy/TaxonomyModule.vue', 'TaxonomyModule')
+const LabelPrintModule = defineStrainModule('./Strain/modules/labelPrint/LabelPrintModule.vue', 'LabelPrintModule')
 
-type StrainToolId = 'storage' | 'catalog' | 'matching' | 'connectors' | 'analytics' | 'taxonomy'
+type StrainToolId = 'storage' | 'catalog' | 'matching' | 'connectors' | 'analytics' | 'taxonomy' | 'label_print'
 
 interface StrainToolItem {
   id: StrainToolId
@@ -76,6 +78,7 @@ const STRAIN_TOOL_ROUTES: Record<StrainToolId, string> = {
   connectors: '/strain/connectors',
   analytics: '/strain/analytics',
   taxonomy: '/strain/taxonomy',
+  label_print: '/strain/label-print',
 }
 
 const { t } = useI18n()
@@ -121,6 +124,12 @@ const tools = computed<StrainToolItem[]>(() => [
     id: 'taxonomy',
     title: t('strain.tool.taxonomy.title'),
     description: t('strain.tool.taxonomy.desc'),
+    status: 'ready',
+  },
+  {
+    id: 'label_print',
+    title: t('strain.tool.label_print.title'),
+    description: t('strain.tool.label_print.desc'),
     status: 'ready',
   },
 ])
@@ -421,7 +430,7 @@ onActivated(() => {
             </svg>
 
             <svg
-              v-else
+              v-else-if="tool.id === 'taxonomy'"
               width="22"
               height="22"
               viewBox="0 0 24 24"
@@ -437,6 +446,23 @@ onActivated(() => {
               <circle cx="6" cy="18" r="3" />
               <path d="M18 9a9 9 0 0 1-9 9" />
             </svg>
+
+            <svg
+              v-else
+              width="22"
+              height="22"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="#0f766e"
+              stroke-width="2.1"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <polyline points="6 9 6 2 18 2 18 9" />
+              <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
+              <rect x="6" y="14" width="12" height="8" />
+            </svg>
           </template>
         </WorkbenchHubCard>
       </template>
@@ -451,6 +477,7 @@ onActivated(() => {
           @open-matching="switchToTool('matching')"
         />
         <TaxonomyModule v-else-if="activeTool === 'taxonomy'" />
+        <LabelPrintModule v-else-if="activeTool === 'label_print'" />
       </template>
     </WorkbenchHubLayout>
 
@@ -476,6 +503,9 @@ onActivated(() => {
       @close="closeSampleDetail"
       @deleted="handleSampleDeleted"
     />
+
+    <!-- 全局快捷标签打印确认弹窗 -->
+    <LabelPrintQuickModal />
   </div>
 </template>
 

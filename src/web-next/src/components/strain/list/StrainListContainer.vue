@@ -16,6 +16,7 @@
       @clearSelection="handleClearSelection"
       @deleteSelected="handleDeleteSelected"
       @exportSelected="handleExportSelected"
+      @printSelected="handlePrintSelected"
       @toggleSearch="showAdvancedSearch = !showAdvancedSearch"
     />
 
@@ -69,6 +70,7 @@ import { useStrainStore, type StrainRecord } from '../../../stores/strain'
 import { parseTubeSlotLabels } from '../../../stores/strain/freezerNaming'
 import { useAppStore } from '../../../stores/app'
 import { useConfirmDialog } from '../../../composables/useConfirmDialog'
+import { strainRecordsToLabelRecords } from '../../../views/Strain/modules/labelPrint/engine/recordMapper'
 import type { StrainDeleteResult } from '../../../bridge/domains/settingsAndStrain'
 import StrainListAdvancedSearch from './StrainListAdvancedSearch.vue'
 import StrainListToolbar from './StrainListToolbar.vue'
@@ -355,6 +357,19 @@ function handleExportSelected() {
   document.body.removeChild(link)
   
   appStore.showNotification(`已成功导出 ${count} 条记录`, 'success')
+}
+
+function handlePrintSelected() {
+  const selected = strainStore.records.filter((r) => strainStore.selectedRecords.has(r.id))
+  if (selected.length === 0) return
+  const labelRecords = strainRecordsToLabelRecords(selected, true)
+  strainStore.openLabelPrintModal({
+    title: `台账选中样本 (${selected.length} 株)`,
+    rawStrainRecords: selected,
+    records: labelRecords,
+    suggestedTemplateId: 'cryovial_2ml_dm',
+    expandTubes: true,
+  })
 }
 </script>
 

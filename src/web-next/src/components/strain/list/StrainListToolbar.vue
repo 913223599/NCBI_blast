@@ -76,6 +76,14 @@
         </button>
         <button type="button" 
           class="btn-action primary" 
+          data-testid="strain-print-selected-btn"
+          @click="emit('printSelected')" 
+          :disabled="selectedCount === 0"
+        >
+          <span>打印标签</span>
+        </button>
+        <button type="button" 
+          class="btn-action primary" 
           @click="emit('exportSelected')" 
           :disabled="selectedCount === 0"
         >
@@ -120,6 +128,7 @@ const emit = defineEmits([
   'clearSelection',
   'deleteSelected',
   'exportSelected',
+  'printSelected',
   'toggleSearch',
 ])
 

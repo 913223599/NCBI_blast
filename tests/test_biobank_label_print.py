@@ -1,0 +1,416 @@
+# -*- coding: utf-8 -*-
+"""
+斑马标签打印系统与菌毒种保藏入库打通后端全套离线单元测试。
+"""
+from __future__ import annotations
+
+import datetime
+import io
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from src.backend.routes import biobank_label_print as label_route
+from src.backend.services.biobank.label_print.batch_processor import BatchProcessor, CheckpointManager
+from src.backend.services.biobank.label_print.biobank_adapter import (
+    ZebraLabelPrinterAdapter,
+    preservation_payload_to_label_records,
+    split_species_cn_latin,
+    strain_records_to_label_records,
+)
+from src.backend.services.biobank.label_print.config import LabelSpec
+from src.backend.services.biobank.label_print.dll_loader import get_datamatrix_encoder
+from src.backend.services.biobank.label_print.layout_engine import LayoutEngine
+from src.backend.services.biobank.label_print.printer_service import PrinterService
+from src.backend.services.biobank.label_print.rasterizer import (
+    _generate_datamatrix_image,
+    image_to_zpl_gfa,
+    render_single_label_image,
+)
+from src.backend.services.biobank.label_print.service import LabelPrintService
+from src.backend.services.biobank.label_print.templates import (
+    BUILTIN_TEMPLATES,
+    TemplateManager,
+    interpolate_label_text,
+    render_template_elements,
+)
+from src.backend.services.biobank.label_print.zpl_builder import ZplBuilder
+from src.backend.services.biobank.preservation_service import PreservationService
+from src.backend.strain_db import StrainDBManager
+
+pytestmark = pytest.mark.offline
+
+
+def test_label_spec_calculations_and_aliases():
+    spec_30x15 = LabelSpec(
+        dpi=203,
+        dpmm=8.0,
+        single_width_mm=30.0,
+        single_height_mm=15.0,
+        col_gap_mm=2.0,
+        row_gap_mm=2.0,
+    )
+    assert spec_30x15.single_width_dots == 240
+    assert spec_30x15.single_height_dots == 120
+    assert spec_30x15.col_gap_dots == 16
+    assert spec_30x15.row_gap_dots == 16
+    assert spec_30x15.total_width_dots == 496
+    assert spec_30x15.col2_x_offset_dots == 256
+
+    spec_alias = LabelSpec.model_validate(
+        {
+            "width_mm": 35.0,
+            "height_mm": 13.0,
+            "columns": 2,
+            "col_gap_mm": 3.0,
+            "offsetX": 10,
+            "offsetY": 5,
+        }
+    )
+    assert spec_alias.single_width_dots == 280
+    assert spec_alias.single_height_dots == 104
+    assert spec_alias.col2_x_offset_dots == 304
+    assert spec_alias.offset_x_dots == 10
+    assert spec_alias.offset_y_dots == 5
+
+
+def test_layout_engine_copy_modes_and_pairing():
+    items = [{"id": "A"}, {"id": "B"}, {"id": "C"}]
+
+    item_first = LayoutEngine.expand_items_with_copies(items[:2], copies=3, repeat_mode="item_first")
+    assert [x["id"] for x in item_first] == ["A", "A", "A", "B", "B", "B"]
+
+    set_first = LayoutEngine.expand_items_with_copies(items, copies=2, repeat_mode="set_first")
+    assert [x["id"] for x in set_first] == ["A", "B", "C", "A", "B", "C"]
+
+    seq_pairs = LayoutEngine.pair_items_sequential(items, mode="dual_sequential")
+    assert seq_pairs == [({"id": "A"}, {"id": "B"}), ({"id": "C"}, None)]
+
+    dup_pairs = LayoutEngine.pair_items_sequential(items[:2], mode="dual_duplicate")
+    assert dup_pairs == [({"id": "A"}, {"id": "A"}), ({"id": "B"}, {"id": "B"})]
+
+    left_pairs = LayoutEngine.pair_items_sequential(items[:2], mode="left_only")
+    assert left_pairs == [({"id": "A"}, None), ({"id": "B"}, None)]
+
+    right_pairs = LayoutEngine.pair_items_sequential(items[:2], mode="right_only")
+    assert right_pairs == [(None, {"id": "A"}), (None, {"id": "B"})]
+
+
+def test_rasterizer_gfa_rects_circles_hidden_and_invert_text():
+    from PIL import Image
+
+    blank = Image.new("1", (240, 120), 1)
+    gfa = image_to_zpl_gfa(blank)
+    assert gfa.startswith("^GFA,3600,3600,30,")
+
+    elements = [
+        {"type": "rect", "x": 10, "y": 10, "w": 60, "h": 40, "thickness": 2, "corner_radius": 8, "filled": False},
+        {"type": "rect", "x": 10, "y": 55, "w": 30, "h": 15, "filled": True},
+        {"type": "circle", "cx": 150, "cy": 40, "r": 25, "thickness": 2, "dashed": True, "filled": False},
+        {"type": "text", "x": 150, "y": 75, "size": 12, "content": "OK", "align": "center", "invert": True},
+        {"type": "rect", "x": 180, "y": 10, "w": 20, "h": 20, "filled": True, "hidden": True},
+    ]
+    img = render_single_label_image(240, 120, elements)
+    assert img.mode == "1"
+    assert img.size == (240, 120)
+    # 圆角外顶点 (10, 10) 应被削圆呈白色 (255)，而平直边缘 (35, 10) 为黑色 (0)
+    assert img.getpixel((10, 10)) == 255
+    assert img.getpixel((35, 10)) == 0
+    # 实心矩形区域内部为黑色
+    assert img.getpixel((20, 62)) == 0
+    # 隐藏矩形区域保持白色
+    assert img.getpixel((190, 20)) == 255
+
+
+def test_datamatrix_encode_decode_and_2ml_template():
+    encoder, _err = get_datamatrix_encoder()
+    if encoder is None:
+        pytest.skip("pylibdmtx 运行时不可用，跳过 DataMatrix 解码验证")
+
+    from pylibdmtx.pylibdmtx import decode  # type: ignore[import-untyped]
+
+    for rot in (0, 90, 180, 270):
+        dm_img = _generate_datamatrix_image("HJBV0001", target_size=50, rotation=rot)
+        assert dm_img is not None
+        assert dm_img.size == (50, 50)
+        decoded = decode(dm_img.convert("L"))
+        assert decoded and decoded[0].data.decode("utf-8") == "HJBV0001"
+
+    rendered = render_template_elements(
+        "cryovial_2ml_dm",
+        {
+            "name": "溶藻弧菌",
+            "latin_name": "Vibrio alginolyticus",
+            "passage": "1/3",
+            "location": "HJBV-AA-01",
+            "date": "2026-12-02",
+            "vial_id": "HJBV0001",
+        },
+    )
+    img = render_single_label_image(240, 120, rendered)
+    dm_el = next(el for el in rendered if el["type"] == "datamatrix")
+    dm_crop = img.crop(
+        (
+            int(dm_el["x"]),
+            int(dm_el["y"]),
+            int(dm_el["x"]) + int(dm_el["size"]),
+            int(dm_el["y"]) + int(dm_el["size"]),
+        )
+    ).convert("L")
+    decoded_tpl = decode(dm_crop)
+    assert decoded_tpl and decoded_tpl[0].data.decode("utf-8") == "HJBV0001"
+
+
+def test_zpl_builder_native_and_dual_raster():
+    spec = LabelSpec(
+        single_width_mm=35.0,
+        single_height_mm=13.0,
+        columns=2,
+        col_gap_mm=3.0,
+        offset_x_dots=10,
+        offset_y_dots=5,
+    )
+    builder = ZplBuilder(spec)
+
+    zpl_native = builder.build_dual_column_native(
+        [
+            {"type": "rect", "x": 5, "y": 5, "w": 100, "h": 50, "thickness": 2, "corner_radius": 10},
+            {"type": "datamatrix", "x": 180, "y": 60, "size": 48, "content": "HJBV0001", "rotation": 90},
+            {"type": "circle", "cx": 235, "cy": 52, "r": 38, "thickness": 1},
+        ],
+        [{"type": "text", "x": 10, "y": 10, "content": "Right"}],
+    )
+    assert "^PW584" in zpl_native
+    assert "^GB100,50,2,B,3^FS" in zpl_native
+    assert "^BXR," in zpl_native
+    assert "^FO207,19^GC76,1,B^FS" in zpl_native
+    assert "^FO324,15" in zpl_native
+
+    left_elems = render_template_elements("cryovial_2ml_dm", {"vial_id": "HJBV0001", "name": "弧菌", "latin_name": "Vibrio", "location": "HJBV-AA-01", "date": "2026-12-02", "passage": "1/3"})
+    right_elems = render_template_elements("cryovial_2ml_dm", {"vial_id": "HJBV0001", "name": "弧菌", "latin_name": "Vibrio", "location": "HJBV-AA-02", "date": "2026-12-02", "passage": "2/3"})
+    zpl_raster = builder.build_dual_column_raster(left_elems, right_elems)
+    assert zpl_raster.count("^GFA,") == 2
+    assert "^FO10,5" in zpl_raster
+    assert "^FO314,5" in zpl_raster
+
+
+def test_template_manager_crud_macros_and_path_traversal(tmp_path: Path):
+    custom_dir = tmp_path / "templates"
+    saved = TemplateManager.save_custom_template(
+        {
+            "id": "custom_bio_01",
+            "name": "自定义菌管模板",
+            "fields": [{"key": "name", "label": "名称", "default": "E. coli"}],
+            "elements": [{"type": "text", "x": 10, "y": 10, "size": 14, "content": "{name} {date:+1d}"}],
+        },
+        custom_dir=custom_dir,
+    )
+    assert saved["id"] == "custom_bio_01"
+    assert saved["is_custom"] is True
+
+    fetched = TemplateManager.get_template("custom_bio_01", custom_dir=custom_dir)
+    assert fetched is not None and fetched["name"] == "自定义菌管模板"
+    assert any(t["id"] == "custom_bio_01" for t in TemplateManager.get_all_templates(custom_dir=custom_dir))
+
+    # 日期宏替换检查
+    tomorrow = (datetime.datetime.now() + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    interpolated = interpolate_label_text("{name} {date:+1d} {inspector}", {"name": "Vibrio"})
+    assert f"Vibrio {tomorrow} QC-01" == interpolated
+
+    # 路径穿越防护
+    with pytest.raises(ValueError):
+        TemplateManager.save_custom_template({"id": "../evil", "name": "x"}, custom_dir=custom_dir)
+    assert TemplateManager.delete_custom_template("cryovial_2ml_dm", custom_dir=custom_dir) is False
+    assert TemplateManager.delete_custom_template("custom_bio_01", custom_dir=custom_dir) is True
+
+    import pandas as pd
+
+    xls_bytes = TemplateManager.generate_sample_excel_bytes("cryovial_2ml_dm", custom_dir=custom_dir)
+    df = pd.read_excel(io.BytesIO(xls_bytes))
+    assert "vial_id" in df.columns
+    assert "location" in df.columns
+    assert len(df) == 5
+
+
+def test_batch_processor_csv_and_checkpoint(tmp_path: Path):
+    csv_path = tmp_path / "batch.csv"
+    csv_path.write_text(
+        "name,vial_id,location\n溶藻弧菌,HJBV0001,HJBV-AA-01\n,,\n,,\n",
+        encoding="utf-8-sig",
+    )
+    rows = BatchProcessor.parse_file_to_records(csv_path)
+    assert len(rows) == 3
+    assert rows[1]["name"] == "溶藻弧菌"
+    assert rows[1]["vial_id"] == "HJBV0002"
+    assert rows[2]["vial_id"] == "HJBV0003"
+
+    ckpt = CheckpointManager(task_id="test_ckpt_01", checkpoint_dir=tmp_path / "checkpoints")
+    ckpt.init_task(total_items=4, chunk_size=2, template_id="cryovial_2ml_dm")
+    ckpt.save_chunk(0, [{"left": rows[0], "right": rows[1]}])
+    loaded = ckpt.read_chunk(0)
+    assert loaded is not None and loaded[0]["left"]["vial_id"] == "HJBV0001"
+
+
+def test_biobank_adapter_preservation_and_strain_records():
+    cn, latin = split_species_cn_latin("维氏气单胞菌 (Aeromonas veronii)")
+    assert cn == "维氏气单胞菌"
+    assert latin == "Aeromonas veronii"
+
+    payload = {
+        "schema_version": "biobank.label_print.v1",
+        "batch_id": "pres_test_01",
+        "source_module": "blast",
+        "print_status": "pending",
+        "jobs": [
+            {
+                "sample_code": "HJBV0001",
+                "source_flag": "-",
+                "species_cn": "溶藻弧菌",
+                "species_latin": "Vibrio alginolyticus",
+                "box_id": "HJBV-AA",
+                "position": "HJBV-AA-01~03",
+                "tube_slots": ["01", "02", "03"],
+                "tube_count": 3,
+                "storage_date": "2026-12-02",
+                "original_code": "S-01",
+            }
+        ],
+    }
+    expanded = preservation_payload_to_label_records(payload, expand_tubes=True)
+    assert len(expanded) == 3
+    assert [r["location"] for r in expanded] == ["HJBV-AA-01", "HJBV-AA-02", "HJBV-AA-03"]
+    assert [r["passage"] for r in expanded] == ["1/3", "2/3", "3/3"]
+    assert all(r["vial_id"] == "HJBV0001" for r in expanded)
+
+    single = preservation_payload_to_label_records(payload, expand_tubes=False)
+    assert len(single) == 1
+    assert single[0]["location"] == "HJBV-AA-01~03"
+
+    adapter = ZebraLabelPrinterAdapter()
+    receipt = adapter.enqueue_print_job(payload)
+    assert receipt["ok"] is True
+    assert receipt["adapter"] == "zebra_integrated"
+    assert receipt["label_count"] == 3
+
+    strain_rows = [
+        {
+            "id": "rec_1",
+            "sample_code": "HJBV0009",
+            "species": "哈维氏弧菌 Vibrio harveyi",
+            "strain": "ORG-9",
+            "position": "HJBV-AA-25~27",
+            "collection_date": "2026-12-02",
+            "metadata": '{"boxCode":"HJBV-AA","tubeSlots":["25","26","27"]}',
+        }
+    ]
+    mapped = strain_records_to_label_records(strain_rows, expand_tubes=True)
+    assert len(mapped) == 3
+    assert mapped[0]["name"] == "哈维氏弧菌"
+    assert mapped[0]["latin_name"] == "Vibrio harveyi"
+    assert mapped[2]["location"] == "HJBV-AA-27"
+
+
+def test_label_print_routes_end_to_end_with_preservation_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    db_path = tmp_path / "strain_test.db"
+    StrainDBManager(db_path).cleanup()
+    pres_svc = PreservationService(db_path=db_path, default_write_mode="local_fallback")
+    plan_res = pres_svc.plan_preservation(
+        [
+            {
+                "species_cn": "溶藻弧菌",
+                "species_latin": "Vibrio alginolyticus",
+                "genus_code": "HJBV",
+                "original_code": "V-01",
+                "country": "山东青岛",
+                "source": "养殖海水",
+                "host": "凡纳滨对虾",
+                "storage_date": "2026-12-02",
+            }
+        ],
+        connector_id=None,
+        refresh_remote=False,
+    )
+    commit_res = pres_svc.commit_preservation(
+        {
+            "connector_id": None,
+            "sync_to_remote": False,
+            "source_module": "manual",
+            "items": plan_res["items"],
+        }
+    )
+    batch_id = commit_res["batch"]["id"]
+    record_id = commit_res["items"][0]["record_id"]
+
+    test_svc = LabelPrintService(
+        db_path=db_path,
+        custom_templates_dir=tmp_path / "templates",
+        checkpoint_dir=tmp_path / "checkpoints",
+    )
+    monkeypatch.setattr(label_route, "_get_service", lambda: test_svc)
+    monkeypatch.setattr(
+        PrinterService,
+        "send_raw_zpl",
+        classmethod(
+            lambda cls, printer_name, zpl_data, doc_name="Job": {
+                "success": True,
+                "simulated": True,
+                "message": f"模拟下发成功 ({doc_name})",
+                "bytes_sent": len(zpl_data),
+            }
+        ),
+    )
+
+    api_app = FastAPI()
+    api_app.include_router(label_route.router)
+    client = TestClient(api_app)
+
+    tpl_res = client.get("/api/biobank/label-print/templates")
+    assert tpl_res.status_code == 200
+    assert any(t["id"] == "cryovial_2ml_dm" for t in tpl_res.json()["data"])
+    assert set(BUILTIN_TEMPLATES.keys()) <= {t["id"] for t in tpl_res.json()["data"]}
+
+    preview_res = client.post(
+        "/api/biobank/label-print/preview/render",
+        json={
+            "template_id": "cryovial_2ml_dm",
+            "left_data": {"name": "溶藻弧菌", "vial_id": "HJBV0001", "location": "HJBV-AA-01"},
+        },
+    )
+    assert preview_res.status_code == 200
+    assert preview_res.json()["left_image"].startswith("data:image/png;base64,")
+
+    from_batch = client.get(f"/api/biobank/label-print/from-preservation-batch/{batch_id}?expand_tubes=true")
+    assert from_batch.status_code == 200
+    records = from_batch.json()["records"]
+    assert len(records) == 3
+
+    from_strains = client.post(
+        "/api/biobank/label-print/from-strains",
+        json={"record_ids": [record_id], "expand_tubes": True},
+    )
+    assert from_strains.status_code == 200
+    assert len(from_strains.json()["records"]) == 3
+
+    print_res = client.post(
+        "/api/biobank/label-print/print/batch-records",
+        json={
+            "printer_name": PrinterService.VIRTUAL_PRINTER_NAME,
+            "template_id": "cryovial_2ml_dm",
+            "records": records,
+            "copies": 1,
+            "repeat_mode": "item_first",
+            "mode": "dual_sequential",
+            "preservation_batch_id": batch_id,
+        },
+    )
+    assert print_res.status_code == 200
+    body = print_res.json()
+    assert body["status"] == "success"
+    assert body["total_labels"] == 3
+    assert body["preservation_batch_marked"] is True
+
+    updated_batch = pres_svc.get_batch(batch_id)
+    assert updated_batch["batch"]["print_status"] == "printed"
+    assert all(it["print_status"] == "printed" for it in updated_batch["items"])

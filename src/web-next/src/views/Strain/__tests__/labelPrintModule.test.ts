@@ -1,0 +1,280 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+const {
+  mockListLabelPrinters,
+  mockListLabelTemplates,
+  mockSaveLabelTemplate,
+  mockPrintLabelBatchRecords,
+  mockPrintLabelTestPage,
+} = vi.hoisted(() => ({
+  mockListLabelPrinters: vi.fn(),
+  mockListLabelTemplates: vi.fn(),
+  mockSaveLabelTemplate: vi.fn(),
+  mockPrintLabelBatchRecords: vi.fn(),
+  mockPrintLabelTestPage: vi.fn(),
+}))
+
+vi.mock('../../../bridge', () => ({
+  getBridge: () => ({
+    listLabelPrinters: mockListLabelPrinters,
+    listLabelTemplates: mockListLabelTemplates,
+    saveLabelTemplate: mockSaveLabelTemplate,
+    deleteLabelTemplate: vi.fn(),
+    printLabelBatchRecords: mockPrintLabelBatchRecords,
+    printLabelTestPage: mockPrintLabelTestPage,
+    calibrateLabelPrinter: vi.fn(),
+    getLabelSampleFileUrl: vi.fn(() => 'http://127.0.0.1:8765/sample.xlsx'),
+    parseLabelImportFile: vi.fn(),
+  }),
+  onEvent: () => () => {},
+}))
+
+import LabelPrintQuickModal from '../../../components/strain/LabelPrintQuickModal.vue'
+import { useStrainStore } from '../../../stores/strain'
+import LabelPrintModule from '../modules/labelPrint/LabelPrintModule.vue'
+import { interpolateLabelText } from '../modules/labelPrint/engine/canvasRenderer'
+import { BUILTIN_MEDIA_SPECS, computeLabelSpecDots } from '../modules/labelPrint/engine/mediaSpecs'
+import {
+  expandLabelCopies,
+  pairLabelRecords,
+  preservationPayloadToLabelRecords,
+  strainRecordsToLabelRecords,
+} from '../modules/labelPrint/engine/recordMapper'
+
+describe('斑马标签打印系统与入库打通前端单元测试', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+
+    mockListLabelPrinters.mockResolvedValue({
+      status: 'success',
+      printers: [
+        {
+          name: 'ZDesigner GT820 (ZPL)',
+          description: 'Zebra GT820',
+          is_default: true,
+          is_zebra: true,
+          is_virtual: false,
+        },
+      ],
+    })
+
+    mockListLabelTemplates.mockResolvedValue({
+      status: 'success',
+      data: [
+        {
+          id: 'cryovial_2ml_dm',
+          name: '2mL 冷冻管模板 (30x15mm · DM 码)',
+          is_custom: false,
+          media_spec_id: 'dual_30x15_g2',
+          fields: [
+            { key: 'name', label: '菌株名称', default: '大肠杆菌 DH5α' },
+            { key: 'latin_name', label: '学名', default: 'E. coli DH5α' },
+            { key: 'vial_id', label: '冻存编号', default: 'HJBV0001' },
+            { key: 'location', label: '盒位', default: 'HJBV-AA-01' },
+            { key: 'date', label: '日期', default: '2026-12-02' },
+            { key: 'passage', label: '代数/管序', default: '1/3' },
+          ],
+          elements: [
+            { type: 'rect', x: 12, y: 4, w: 226, h: 110, thickness: 2, corner_radius: 8 },
+            { type: 'text', x: 22, y: 8, size: 16, content: '{name}' },
+            { type: 'datamatrix', x: 175, y: 53, size: 57, content: '{vial_id}' },
+          ],
+        },
+      ],
+    })
+
+    mockSaveLabelTemplate.mockResolvedValue({
+      status: 'success',
+      data: {
+        id: 'tpl_custom_test_01',
+        name: '2mL 定制模板',
+        is_custom: true,
+        fields: [{ key: 'name', label: '菌株名称', default: '大肠杆菌' }],
+        elements: [{ type: 'text', x: 20, y: 16, size: 14, content: '{name}' }],
+      },
+    })
+
+    mockPrintLabelBatchRecords.mockResolvedValue({
+      status: 'success',
+      task_id: 'task_lp_01',
+      total_labels: 3,
+      preservation_batch_marked: true,
+      result: { success: true, message: '打印任务发送成功，任务号: 101', bytes_sent: 1024 },
+    })
+
+    mockPrintLabelTestPage.mockResolvedValue({
+      status: 'success',
+      result: { success: true, message: '测试页发送成功' },
+    })
+  })
+
+  it('1. recordMapper 正确展开一株三管孔位、重复调度与双列配对', () => {
+    const records = preservationPayloadToLabelRecords(
+      {
+        schema_version: 'biobank.label_print.v1',
+        batch_id: 'pres_101',
+        source_module: 'blast',
+        created_at: '2026-12-02T12:00:00Z',
+        print_status: 'pending',
+        jobs: [
+          {
+            sample_code: 'HJBV0001',
+            source_flag: '-',
+            species_cn: '溶藻弧菌',
+            species_latin: 'Vibrio alginolyticus',
+            box_id: 'HJBV-AA',
+            position: 'HJBV-AA-01~03',
+            tube_slots: ['01', '02', '03'],
+            tube_count: 3,
+            storage_date: '2026-12-02',
+            original_code: 'ORG-1',
+          },
+        ],
+      },
+      true
+    )
+    expect(records).toHaveLength(3)
+    expect(records.map((r) => r.location)).toEqual(['HJBV-AA-01', 'HJBV-AA-02', 'HJBV-AA-03'])
+    expect(records.map((r) => r.passage)).toEqual(['1/3', '2/3', '3/3'])
+
+    const expandedSet = expandLabelCopies(records.slice(0, 2), 2, 'set_first')
+    expect(expandedSet.map((r) => r.location)).toEqual([
+      'HJBV-AA-01',
+      'HJBV-AA-02',
+      'HJBV-AA-01',
+      'HJBV-AA-02',
+    ])
+
+    const pairs = pairLabelRecords(records, 'dual_sequential', 2)
+    expect(pairs).toHaveLength(2)
+    expect(pairs[1]?.left?.location).toBe('HJBV-AA-03')
+    expect(pairs[1]?.right).toBeNull()
+
+    const strainMapped = strainRecordsToLabelRecords(
+      [
+        {
+          id: 'rec-1',
+          name: 'HJBV0002',
+          accession: '',
+          species: '副溶血弧菌 (Vibrio parahaemolyticus)',
+          strain: 'S-2',
+          sampleType: 'Bacteria',
+          sequenceType: 'DNA',
+          source: '海水',
+          host: '对虾',
+          country: '青岛',
+          collectionDate: '2026-12-02',
+          sampleCode: 'HJBV0002',
+          boxId: 'HJBV-AA',
+          position: 'HJBV-AA-04~06',
+          metadata: {},
+          addedAt: '2026-12-02T12:00:00Z',
+        },
+      ],
+      true
+    )
+    expect(strainMapped).toHaveLength(3)
+    expect(strainMapped[0]?.name).toBe('副溶血弧菌')
+    expect(strainMapped[0]?.latin_name).toBe('Vibrio parahaemolyticus')
+  })
+
+  it('2. mediaSpecs 与 interpolateLabelText 正确换算点阵与动态宏', () => {
+    const spec = computeLabelSpecDots(BUILTIN_MEDIA_SPECS[0]!, { offsetX: 4, offsetY: -2 })
+    expect(spec.label_width_dots).toBe(240)
+    expect(spec.label_height_dots).toBe(120)
+    expect(spec.col2_x_offset_dots).toBe(256)
+    expect(spec.offset_x_dots).toBe(4)
+
+    const out = interpolateLabelText('{name} | {vial_id} | {inspector}', {
+      name: '溶藻弧菌',
+      vial_id: 'HJBV0001',
+    })
+    expect(out).toBe('溶藻弧菌 | HJBV0001 | QC-01')
+  })
+
+  it('3. LabelPrintQuickModal 支持三管开关切换、分页预览与确认下发打印', async () => {
+    const strainStore = useStrainStore()
+    const payload = {
+      schema_version: 'biobank.label_print.v1',
+      batch_id: 'pres_999',
+      source_module: 'manual',
+      created_at: '2026-12-02T12:00:00Z',
+      print_status: 'pending',
+      jobs: [
+        {
+          sample_code: 'HJBV0010',
+          source_flag: '-',
+          species_cn: '溶藻弧菌',
+          species_latin: 'Vibrio alginolyticus',
+          box_id: 'HJBV-AA',
+          position: 'HJBV-AA-28~30',
+          tube_slots: ['28', '29', '30'],
+          tube_count: 3,
+          storage_date: '2026-12-02',
+          original_code: 'V10',
+        },
+      ],
+    }
+    strainStore.openLabelPrintModal({
+      title: '保藏批次 pres_999',
+      preservationBatchId: 'pres_999',
+      preservationPayload: payload,
+      records: preservationPayloadToLabelRecords(payload, true),
+      suggestedTemplateId: 'cryovial_2ml_dm',
+      expandTubes: true,
+    })
+
+    const wrapper = mount(LabelPrintQuickModal)
+    await flushPromises()
+
+    expect(mockListLabelPrinters).toHaveBeenCalled()
+    expect(mockListLabelTemplates).toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="qp-page-indicator"]').text()).toContain('1 / 2 组')
+
+    await wrapper.find('[data-testid="qp-next-page-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="qp-page-indicator"]').text()).toContain('2 / 2 组')
+
+    // 取消一株三管展开后应变为 1 张（1 组）
+    await wrapper.find('[data-testid="qp-expand-tubes-check"]').setValue(false)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="qp-page-indicator"]').text()).toContain('1 / 1 组')
+
+    // 恢复展开并确认发送打印
+    await wrapper.find('[data-testid="qp-expand-tubes-check"]').setValue(true)
+    await flushPromises()
+    await wrapper.find('[data-testid="qp-confirm-print-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockPrintLabelBatchRecords).toHaveBeenCalledWith(
+      expect.objectContaining({
+        printer_name: 'ZDesigner GT820 (ZPL)',
+        template_id: 'cryovial_2ml_dm',
+        preservation_batch_id: 'pres_999',
+      })
+    )
+    expect(mockPrintLabelBatchRecords.mock.calls[0]?.[0]?.records).toHaveLength(3)
+    wrapper.unmount()
+  })
+
+  it('4. LabelPrintModule 可在设计画布插入元素、保存模板并拉起预览弹窗', async () => {
+    const wrapper = mount(LabelPrintModule)
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="lp-template-name-input"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="designer-add-text"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.find('[data-testid="lp-save-template-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockSaveLabelTemplate).toHaveBeenCalled()
+
+    await wrapper.find('[data-testid="lp-open-print-preview-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="lp-confirm-send-print-btn"]').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+})

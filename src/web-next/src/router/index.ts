@@ -358,6 +358,19 @@ export const routes: RouteRecordRaw[] = [
       icon: 'strain',
     },
   },
+  {
+    path: '/strain/label-print',
+    name: 'strain_label_print',
+    component: () => import('../views/StrainView.vue'),
+    meta: {
+      title: '标签打印与模板工坊',
+      titleKey: 'strain.tool.label_print.title',
+      stage: '菌毒种管理',
+      stageKey: 'nav.stage.strain',
+      hubTool: 'label_print',
+      icon: 'strain',
+    },
+  },
 
   // 6. 自动化流水线及二级子路由
   {

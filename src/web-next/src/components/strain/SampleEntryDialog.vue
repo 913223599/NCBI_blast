@@ -206,6 +206,10 @@
           已选中 <strong>{{ selectedPositions.length }}</strong> 个孔位批量录入
         </div>
         <div class="footer-actions">
+          <label class="inline-print-check">
+            <input v-model="printAfterSave" type="checkbox" data-testid="entry-print-after-save" />
+            <span>入库后立即打印标签</span>
+          </label>
           <button type="button" class="btn-cancel" @click="emit('close')">取消</button>
           <button type="button" class="btn-confirm" @click="handleConfirm" :disabled="!canSubmit">确认录入</button>
         </div>
@@ -220,6 +224,7 @@ import { useI18n } from '../../locales'
 import { useStrainStore, type SampleCategory } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
 import { useSequenceStore } from '../../stores/sequence'
+import { strainRecordsToLabelRecords } from '../../views/Strain/modules/labelPrint/engine/recordMapper'
 import { SAMPLE_TYPE_OPTIONS } from './detail/useSampleDetail'
 
 // 子组件
@@ -260,6 +265,7 @@ const form = ref({
 })
 
 const aliquotCount = ref(1); const syncToGeneDB = ref(false); const geneInfo = ref({ seqType: '16S', title: '' })
+const printAfterSave = ref(false)
 const openDropdown = ref<string | null>(null)
 
 // 常量定义
@@ -444,6 +450,7 @@ async function handleConfirm() {
       drawerId: '',
       boxId: '',
       position: '',
+      addedAt: new Date().toISOString(),
     }))
 
     const savedOk = await strain.addLogicalRecords(logicalRecords)
@@ -466,6 +473,16 @@ async function handleConfirm() {
     }
 
     appStore.showNotification(`已录入 ${logicalRecords.length} 条样本`, 'success')
+    if (printAfterSave.value) {
+      const labelRecords = strainRecordsToLabelRecords(logicalRecords, true)
+      strain.openLabelPrintModal({
+        title: `快速入库 (${logicalRecords.length} 条)`,
+        rawStrainRecords: logicalRecords,
+        records: labelRecords,
+        suggestedTemplateId: 'cryovial_2ml_dm',
+        expandTubes: true,
+      })
+    }
     emit('saved')
     emit('close')
     return
@@ -503,7 +520,8 @@ async function handleConfirm() {
     cabinetId: props.cabinetId || '',
     drawerId: props.drawerId || '',
     boxId: props.boxId || '',
-    position: pos
+    position: pos,
+    addedAt: new Date().toISOString(),
   }))
 
   // 2. 提交到库
@@ -531,6 +549,16 @@ async function handleConfirm() {
     }
   })
   appStore.showNotification(`已录入 ${records.length} 条样本`, 'success')
+  if (printAfterSave.value) {
+    const labelRecords = strainRecordsToLabelRecords(records, true)
+    strain.openLabelPrintModal({
+      title: `孔位入库 (${records.length} 孔)`,
+      rawStrainRecords: records,
+      records: labelRecords,
+      suggestedTemplateId: 'cryovial_2ml_dm',
+      expandTubes: true,
+    })
+  }
   emit('saved'); emit('close')
 }
 
@@ -715,6 +743,21 @@ function getSequenceTypeLabel() { return SEQUENCE_TYPE_OPTIONS.find(o => o.value
   padding: 16px 24px;
   border-top: 1px solid #e2e8f0;
   background: #f8fafc;
+}
+
+.footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.inline-print-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+  color: #334155;
+  cursor: pointer;
 }
 
 .btn-confirm {

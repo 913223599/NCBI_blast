@@ -17,6 +17,7 @@ import type {
   HostAssayRecord,
   PendingBlastDraft,
   PreservationDraftItem,
+  LabelPrintSourceContext,
   SampleAnalysisLink,
   SampleBatchRecord,
   SampleCategory,
@@ -37,6 +38,7 @@ export type {
   HostAssayRecord,
   PendingBlastDraft,
   PreservationDraftItem,
+  LabelPrintSourceContext,
   SampleAnalysisLink,
   SampleBatchRecord,
   SampleCategory,
@@ -167,6 +169,20 @@ export const useStrainStore = defineStore('strain', () => {
     s.preservationWorkbenchOpen.value = false
   }
 
+  function openLabelPrintModal(ctx: LabelPrintSourceContext) {
+    s.labelPrintContext.value = ctx
+    s.labelPrintQuickModalOpen.value = true
+  }
+
+  function closeLabelPrintModal() {
+    s.labelPrintQuickModalOpen.value = false
+  }
+
+  function sendRecordsToLabelWorkbench(ctx: LabelPrintSourceContext) {
+    s.labelPrintContext.value = ctx
+    s.labelPrintQuickModalOpen.value = false
+  }
+
   function requestLocateIn3D(req: Freezer3DLocateRequest): void {
     s.pendingLocateRequest.value = req
   }
@@ -271,6 +287,9 @@ export const useStrainStore = defineStore('strain', () => {
     clearPreservationQueue,
     openPreservationWorkbench,
     closePreservationWorkbench,
+    openLabelPrintModal,
+    closeLabelPrintModal,
+    sendRecordsToLabelWorkbench,
     requestLocateIn3D,
     consumePendingLocateRequest,
     exportSelected
