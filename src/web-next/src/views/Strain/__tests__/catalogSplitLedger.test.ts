@@ -171,7 +171,7 @@ describe('菌株与噬菌体分离式台账及多端导入适配测试', () => {
     expect(wrapper.text()).toContain('最高效价')
     expect(wrapper.text()).toContain('HJPV0001')
     expect(wrapper.text()).toContain('HP-002')
-    expect(wrapper.text()).toContain('2e10')
+    expect(wrapper.text()).toContain('2E+10')
     expect(wrapper.text()).toContain('解聚环')
     expect(wrapper.text()).toContain('基础方')
     expect(wrapper.text()).not.toContain('溶藻弧菌')
@@ -191,7 +191,7 @@ describe('菌株与噬菌体分离式台账及多端导入适配测试', () => {
     expect(strain.labelPrintContext?.suggestedTemplateId).toBe('phage_cryovial_2ml_dm')
     expect(strain.labelPrintContext?.records).toHaveLength(3)
     expect(strain.labelPrintContext?.records[0]?.host).toBe('HJBV0005')
-    expect(strain.labelPrintContext?.records[0]?.titer).toBe('2e10')
+    expect(strain.labelPrintContext?.records[0]?.titer).toBe('2E+10')
 
     // 切到全部样本视图应汇总展示
     await wrapper.find('[data-testid="ledger-tab-all"]').trigger('click')

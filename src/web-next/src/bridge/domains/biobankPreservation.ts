@@ -3,6 +3,9 @@
  */
 import { apiGet, apiPost } from '../httpClient'
 
+/** 历史保藏批次最多保留最近 5 条，后端落盘与查询均按此上限覆盖裁剪 */
+export const PRESERVATION_BATCH_HISTORY_LIMIT = 5
+
 export interface GenusRuleItem {
   genus_code: string
   genus_cn: string
@@ -506,7 +509,7 @@ export const biobankPreservationDomain = {
     )
   },
 
-  async listPreservationBatches(limit = 30): Promise<{
+  async listPreservationBatches(limit = PRESERVATION_BATCH_HISTORY_LIMIT): Promise<{
     batches?: PreservationBatchRecord[]
     success?: boolean
     error?: string

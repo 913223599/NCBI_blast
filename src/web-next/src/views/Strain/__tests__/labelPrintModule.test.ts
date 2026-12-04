@@ -328,7 +328,7 @@ describe('斑马标签打印系统与入库打通前端单元测试', () => {
     expect(mappedPhage[0]?.name).toBe('Vibrio phage vB_VpaP_3')
     expect(mappedPhage[0]?.original_code).toBe('HP-03')
     expect(mappedPhage[0]?.host).toBe('HJBV0009')
-    expect(mappedPhage[0]?.titer).toBe('3e10')
+    expect(mappedPhage[0]?.titer).toBe('3E+10')
     expect(mappedPhage[0]?.latin_name).not.toBe('Vibrio phage vB_VpaP_3')
     expect(interpolateLabelText('H:{host} T:{titer}', {})).toBe('H: T:')
 

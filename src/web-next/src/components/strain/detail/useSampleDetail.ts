@@ -15,6 +15,7 @@ import { useWorkflowBusStore, type WorkflowTargetModule } from '../../../stores/
 import { useConfirmDialog } from '../../../composables/useConfirmDialog'
 import type { StrainDeleteResult } from '../../../bridge/domains/settingsAndStrain'
 import { createLogger } from '../../../utils/logger'
+import { formatTiterScientific } from '../../../utils/titerFormat'
 
 const logger = createLogger('SampleDetail')
 
@@ -117,6 +118,9 @@ const METADATA_UNITS: Record<string, string | Record<string, string>> = {
   burstSize: 'PFU/cell',
   passageNumber: '代',
 }
+
+/** 效价类字段统一以科学计数法展示 */
+const TITER_METADATA_KEYS = new Set(['titer', 'potency', 'maxTiter'])
 
 const LEGACY_MORPHOLOGY_MAP: Record<string, string> = {
   myoviridae: 'Myovirus',
@@ -283,10 +287,11 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     if (key === 'growthTemp' && /(?:℃|°\s*C)/i.test(strVal)) {
       return strVal
     }
-    if (unit && !strVal.toLowerCase().includes(unit.toLowerCase())) {
-      return `${strVal} ${unit}`
+    const displayVal = TITER_METADATA_KEYS.has(key) ? formatTiterScientific(strVal) : strVal
+    if (unit && !displayVal.toLowerCase().includes(unit.toLowerCase())) {
+      return `${displayVal} ${unit}`
     }
-    return strVal
+    return displayVal
   }
 
   function toggleEditMode(): void {

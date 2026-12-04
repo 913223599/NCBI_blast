@@ -2,6 +2,7 @@
   <div class="list-view-container">
     <!-- 工具栏 -->
     <StrainListToolbar
+      :busy="deleting"
       :selected-count="strainStore.selectedCount"
       :total-count="ledgerTotalCount"
       :filtered-count="scopedFilteredRecords.length"
@@ -63,6 +64,12 @@
         </div>
       </Transition>
     </div>
+
+    <OperationOverlay
+      :visible="deleting"
+      title="正在删除记录"
+      :detail="deleteProgressText"
+    />
   </div>
 </template>
 
@@ -82,6 +89,7 @@ import { useAppStore } from '../../../stores/app'
 import { useConfirmDialog } from '../../../composables/useConfirmDialog'
 import { strainRecordsToLabelRecords } from '../../../views/Strain/modules/labelPrint/engine/recordMapper'
 import type { StrainDeleteResult } from '../../../bridge/domains/settingsAndStrain'
+import OperationOverlay from '../../common/OperationOverlay.vue'
 import StrainListAdvancedSearch from './StrainListAdvancedSearch.vue'
 import StrainListToolbar from './StrainListToolbar.vue'
 import StrainListTable from './StrainListTable.vue'
@@ -108,6 +116,9 @@ try {
 }
 
 const showAdvancedSearch = ref(false)
+// 删除/远端同步清理为长耗时操作，需要遮罩动画与过程反馈
+const deleting = ref(false)
+const deleteProgressText = ref('正在删除本地记录并同步清理在线共享表格，等待远端返回…')
 
 const columnVisibility = reactive<Record<string, boolean>>({
   ...createColumnVisibilityForMode(props.ledgerMode),
@@ -335,6 +346,7 @@ function notifyDeleteResult(res: StrainDeleteResult, fallbackCount: number) {
 }
 
 async function handleDeleteRow(id: string) {
+  if (deleting.value) return
   const ok = await confirmDialog.confirm({
     title: '删除记录',
     message: '删除本地台账时，将同步清空在线共享表格对应菌株行内容（保留预铺保存位置孔位），确认继续？',
@@ -342,13 +354,19 @@ async function handleDeleteRow(id: string) {
     danger: true,
   })
   if (!ok) return
-  const res = await strainStore.removeRecord(id)
-  notifyDeleteResult(res, 1)
+  deleting.value = true
+  deleteProgressText.value = '正在删除记录并同步清理在线共享表格，等待远端返回…'
+  try {
+    const res = await strainStore.removeRecord(id)
+    notifyDeleteResult(res, 1)
+  } finally {
+    deleting.value = false
+  }
 }
 
 async function handleDeleteSelected() {
   const count = strainStore.selectedCount
-  if (count === 0) return
+  if (count === 0 || deleting.value) return
   const ok = await confirmDialog.confirm({
     title: '批量删除记录',
     message: `已选中 ${count} 条记录。删除本地台账时，将同步清空在线共享表格对应菌株行内容（保留预铺保存位置孔位），确认继续？`,
@@ -357,8 +375,14 @@ async function handleDeleteSelected() {
   })
   if (!ok) return
   const ids = Array.from(strainStore.selectedRecords)
-  const res = await strainStore.removeRecordsBatch(ids)
-  notifyDeleteResult(res, ids.length)
+  deleting.value = true
+  deleteProgressText.value = `正在删除 ${ids.length} 条记录并同步清理在线共享表格（${ids.length} 株），等待远端返回…`
+  try {
+    const res = await strainStore.removeRecordsBatch(ids)
+    notifyDeleteResult(res, ids.length)
+  } finally {
+    deleting.value = false
+  }
 }
 
 function handleExportSelected() {

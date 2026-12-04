@@ -68,24 +68,26 @@
       <div class="action-group">
         <button type="button" 
           class="btn-action danger" 
+          data-testid="strain-batch-delete-btn"
           @click="emit('deleteSelected')" 
-          :disabled="selectedCount === 0"
+          :disabled="selectedCount === 0 || busy"
         >
-          <span class="icon"><AppIcon name="trash" :size="15" /></span>
-          <span>批量删除</span>
+          <span v-if="busy" class="btn-spinner" aria-hidden="true"></span>
+          <span v-else class="icon"><AppIcon name="trash" :size="15" /></span>
+          <span>{{ busy ? '删除中...' : '批量删除' }}</span>
         </button>
         <button type="button" 
           class="btn-action primary" 
           data-testid="strain-print-selected-btn"
           @click="emit('printSelected')" 
-          :disabled="selectedCount === 0"
+          :disabled="selectedCount === 0 || busy"
         >
           <span>打印标签</span>
         </button>
         <button type="button" 
           class="btn-action primary" 
           @click="emit('exportSelected')" 
-          :disabled="selectedCount === 0"
+          :disabled="selectedCount === 0 || busy"
         >
           <span class="icon"><AppIcon name="download" :size="15" /></span>
           <span>导出选中</span>
@@ -117,6 +119,7 @@ defineProps<{
   isAllSelected: boolean
   showAdvancedSearch: boolean
   activeFilterCount: number
+  busy?: boolean
 }>()
 
 const emit = defineEmits([
@@ -158,6 +161,22 @@ function toggleSelectAll(event: Event) {
   width: 1px;
   height: 20px;
   background: #e2e8f0;
+}
+
+.btn-spinner {
+  width: 13px;
+  height: 13px;
+  border: 2px solid rgba(239, 68, 68, 0.35);
+  border-top-color: #dc2626;
+  border-radius: 50%;
+  animation: toolbar-spin 0.8s linear infinite;
+  flex: 0 0 auto;
+}
+
+@keyframes toolbar-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .select-all-checkbox {

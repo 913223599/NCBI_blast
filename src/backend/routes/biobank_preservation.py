@@ -14,7 +14,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from ...core.broadcaster import broadcaster
-from ..services.biobank.preservation_service import PreservationService
+from ..services.biobank.preservation_service import MAX_PRESERVATION_BATCHES, PreservationService
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/biobank/preservation", tags=["Biobank Preservation"])
@@ -220,7 +220,9 @@ async def commit_preservation(
 
 
 @router.get("/batches")
-async def list_preservation_batches(limit: int = Query(30, ge=1, le=200)) -> Dict[str, Any]:
+async def list_preservation_batches(
+    limit: int = Query(MAX_PRESERVATION_BATCHES, ge=1, le=MAX_PRESERVATION_BATCHES),
+) -> Dict[str, Any]:
     svc = _get_preservation_service()
     batches = await run_in_threadpool(svc.list_batches, limit)
     return {"batches": batches}

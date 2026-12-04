@@ -468,7 +468,8 @@ def allocate_slots_gap_first(
             target_excel_row = 0
 
         sequence_text = str(raw_item.get("sequence") or "").strip()
-        is_sequenced = str(raw_item.get("is_sequenced") or ("是" if sequence_text else "否")).strip()
+        # 是否测序/验证默认留空，避免未录入的条目被误标为“是”
+        is_sequenced = str(raw_item.get("is_sequenced") or ("是" if sequence_text else "")).strip()
         storage_date = str(raw_item.get("storage_date") or today_str).strip()
         source_flag = str(raw_item.get("source_flag") or "-").strip() or "-"
         display_species = species_cn or species_latin or str(raw_item.get("name") or slot_info["sample_code"])
@@ -507,7 +508,7 @@ def allocate_slots_gap_first(
                 "host": host_val,
                 "host_sample": host_sample_val,
                 "original_code": original_code_val,
-                "is_verified": str(raw_item.get("is_verified") or "是"),
+                "is_verified": str(raw_item.get("is_verified") or ""),
                 "is_sequenced": is_sequenced,
                 "sequence": sequence_text,
             }
@@ -809,7 +810,7 @@ def build_standard_row_values(
     seq_val = str(item.get("sequence") or "").strip()
     raw_meta = item.get("metadata")
     meta: Dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
-    is_seq = _meta_val(item, meta, "is_sequenced", "isSequenced") or ("是" if seq_val else "否")
+    is_seq = _meta_val(item, meta, "is_sequenced", "isSequenced") or ("是" if seq_val else "")
 
     country_val = str(item.get("country") or "").strip()
     source_val = str(item.get("source") or "").strip()
@@ -871,7 +872,7 @@ def build_standard_row_values(
         "选择性平板2菌落特征": _meta_val(item, meta, "selective_plate2", "selectivePlate2"),
         "氧化酶实验": _meta_val(item, meta, "oxidase_test", "oxidaseTest"),
         "触媒实验": _meta_val(item, meta, "catalase_test", "catalaseTest"),
-        "是否验证": _meta_val(item, meta, "is_verified", "isVerified") or "是",
+        "是否验证": _meta_val(item, meta, "is_verified", "isVerified"),
         "是否测序": is_seq,
         "是否为扩增宿主": _meta_val(item, meta, "is_amplification_host", "isAmplificationHost"),
         "是否有解聚环": _meta_val(item, meta, "has_depolymerase_halo", "hasDepolymeraseHalo"),

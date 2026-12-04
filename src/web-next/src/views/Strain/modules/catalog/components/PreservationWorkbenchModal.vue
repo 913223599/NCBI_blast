@@ -3,6 +3,7 @@
  * PreservationWorkbenchModal - 新规则菌毒种批量保藏与算号工作台
  */
 import { nextTick, onActivated, onMounted, ref, watch } from 'vue'
+import { PRESERVATION_BATCH_HISTORY_LIMIT } from '../../../../../bridge/domains/biobankPreservation'
 import type {
   FreezerBindingBoxOption,
   FreezerBindingCabinetOption,
@@ -12,6 +13,7 @@ import type {
   PhysicalBindingMode,
   PhysicalBoxBinding,
 } from '../../../../../bridge/domains/biobankPreservation'
+import OperationOverlay from '../../../../../components/common/OperationOverlay.vue'
 import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import { shouldSubmitOnEnter } from '../../../../../utils/ime'
 import { usePreservationWorkbench } from '../composables/usePreservationWorkbench'
@@ -318,6 +320,15 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
     @close="emit('close')"
   >
     <div v-if="open" class="modal-shell">
+      <OperationOverlay
+        :visible="committing || loadingPlan"
+        :title="committing ? '正在提交保藏' : '正在预检算号'"
+        :detail="
+          committing
+            ? '正在写入本地库并等待远端在线表格返回校验结果，请稍候…'
+            : '正在拉取远端最新在线表并计算编号与冻存孔位，请稍候…'
+        "
+      />
       <header class="wb-dialog-header">
         <div>
           <h3 id="preservation-modal-title" class="modal-title">
@@ -1230,6 +1241,9 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
 
         <!-- Tab 2: 历史批次与预留打印载荷 -->
         <section v-else class="tab-content">
+          <div class="batch-history-hint" data-testid="preservation-batch-history-hint">
+            历史保藏批次仅保留最近 {{ PRESERVATION_BATCH_HISTORY_LIMIT }} 条，新批次提交后会自动覆盖删除更早的批次；需要留档的标签数据请及时打印或导出 JSON。
+          </div>
           <div v-if="loadingBatches" class="empty-queue">正在加载保藏批次历史...</div>
           <div v-else-if="batches.length === 0" class="empty-queue">暂无历史保藏批次记录</div>
           <div v-else class="plan-table-wrap">
@@ -1572,6 +1586,16 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
   border: 1px dashed #cbd5e1;
   border-radius: 8px;
   font-size: 0.84rem;
+}
+
+.batch-history-hint {
+  padding: 8px 12px;
+  border: 1px solid #bfdbfe;
+  border-radius: 8px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 0.76rem;
+  line-height: 1.5;
 }
 
 .commit-footer {

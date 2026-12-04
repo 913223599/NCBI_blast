@@ -306,6 +306,11 @@ def test_pypinyin_and_genus_resolver_for_species_and_missing_guards(
     assert row0[5] == "福建省漳州市"
     assert row0[6] == "对虾"
     assert row0[16] == "FZ-001"
+    # 是否验证/是否测序在未录入时默认留空，不能被预填成“是”
+    assert allocated[0]["is_verified"] == ""
+    assert allocated[0]["is_sequenced"] == ""
+    assert row0[13] == ""
+    assert row0[14] == ""
 
     row1 = build_standard_row_values(allocated[1])
     assert row1[5] == "辽宁省东营市"
@@ -797,6 +802,17 @@ def _make_grid_positions(rows: int = 10, cols: int = 10, occupied_map: Dict[str,
     return positions
 
 
+def _mark_legacy_occupied(
+    positions: List[Dict[str, Any]], labels: set[str]
+) -> List[Dict[str, Any]]:
+    """将指定孔位标记为无 sampleId 的历史手工占用（不被记录校准清理）。"""
+    for pos in positions:
+        if pos["label"] in labels:
+            pos["occupied"] = True
+            pos.pop("sampleId", None)
+    return positions
+
+
 def _seed_test_freezer(db_path: Path, freezer_id: str = "frz_1") -> None:
     shelves = [
         {
@@ -816,8 +832,8 @@ def _seed_test_freezer(db_path: Path, freezer_id: str = "frz_1") -> None:
                                     "name": "HJBV-AA",
                                     "rows": 10,
                                     "cols": 10,
-                                    "positions": _make_grid_positions(
-                                        occupied_map={"01": "old_1", "02": "old_1", "03": "old_1"}
+                                    "positions": _mark_legacy_occupied(
+                                        _make_grid_positions(), {"01", "02", "03"}
                                     ),
                                 },
                                 {
@@ -1937,5 +1953,85 @@ def test_phage_preservation_full_pipeline_routing_wgs_and_remote_sync(tmp_path: 
         assert meta2["isBaseFormula"] == "是"
 
 
+def test_preservation_batch_history_keeps_only_latest_five(tmp_path: Path) -> None:
+    """历史保藏批次最多保留最近 5 条，更早批次连同明细被覆盖删除。"""
+    from src.backend.services.biobank.preservation_service import (
+        MAX_PRESERVATION_BATCHES,
+        PreservationService,
+    )
+    from src.backend.strain_db import StrainDBManager
 
+    assert MAX_PRESERVATION_BATCHES == 5
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path).cleanup()
+    svc = PreservationService(db_path=db_path)
 
+    conn = svc._connect()
+    try:
+        for idx in range(8):
+            batch_id = f"pres_test{idx:02d}"
+            created = f"2026-12-{idx + 1:02d}T00:00:00+00:00"
+            conn.execute(
+                """
+                INSERT INTO preservation_batches (
+                    id, connector_id, source_module, status, total_items,
+                    synced_items, failed_items, print_status, remote_error,
+                    tsv_by_sheet_json, created_at, updated_at
+                ) VALUES (?, NULL, 'manual', 'local_only', 1, 0, 0, 'pending', NULL, '{}', ?, ?)
+                """,
+                (batch_id, created, created),
+            )
+            conn.execute(
+                """
+                INSERT INTO preservation_batch_items (
+                    id, batch_id, record_id, sample_code, genus_code, sheet_name,
+                    serial_number, box_id, position, created_at, updated_at
+                ) VALUES (?, ?, NULL, ?, 'TEST', 'TEST', 1, 'TEST-AA', 'TEST-AA-01~03', ?, ?)
+                """,
+                (f"pbi_{idx}", batch_id, f"TEST{idx:04d}", created, created),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 存量 8 条在读取历史时收敛为最近 5 条，更早批次被覆盖删除
+    batches = svc.list_batches()
+    assert len(batches) == MAX_PRESERVATION_BATCHES
+    assert [b["id"] for b in batches] == [
+        "pres_test07",
+        "pres_test06",
+        "pres_test05",
+        "pres_test04",
+        "pres_test03",
+    ]
+
+    with sqlite3.connect(db_path) as sql:
+        assert sql.execute("SELECT COUNT(*) FROM preservation_batches").fetchone()[0] == 5
+        assert sql.execute("SELECT COUNT(*) FROM preservation_batch_items").fetchone()[0] == 5
+        stale = sql.execute(
+            "SELECT COUNT(*) FROM preservation_batch_items WHERE batch_id IN (?, ?, ?)",
+            ("pres_test00", "pres_test01", "pres_test02"),
+        ).fetchone()[0]
+        assert stale == 0
+
+    # 再插入一条新批次后，最旧一条（pres_test03）同样被覆盖
+    conn = svc._connect()
+    try:
+        created = "2026-12-09T00:00:00+00:00"
+        conn.execute(
+            """
+            INSERT INTO preservation_batches (
+                id, connector_id, source_module, status, total_items,
+                synced_items, failed_items, print_status, remote_error,
+                tsv_by_sheet_json, created_at, updated_at
+            ) VALUES ('pres_test08', NULL, 'manual', 'local_only', 1, 0, 0, 'pending', NULL, '{}', ?, ?)
+            """,
+            (created, created),
+        )
+        assert svc._prune_preservation_batches_with_conn(conn) == 1
+        conn.commit()
+    finally:
+        conn.close()
+
+    ids = [b["id"] for b in svc.list_batches()]
+    assert ids == ["pres_test08", "pres_test07", "pres_test06", "pres_test05", "pres_test04"]

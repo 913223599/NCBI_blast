@@ -35,6 +35,7 @@ from .freezer_binding import (
     load_freezers_rows,
     parse_tube_slot_labels,
     preview_claim_legacy_records,
+    reconcile_freezer_occupancy,
     resolve_physical_bindings_for_plan,
 )
 from .freezer_box_transfer import (
@@ -67,6 +68,8 @@ logger = logging.getLogger(__name__)
 
 _GENUS_CODE_PATTERN = re.compile(r"^([A-Z]{4}|ZJ)$")
 _LOCAL_COMMIT_LOCK = threading.RLock()
+# 历史保藏批次最多保留最近 5 条，新批次落盘后最旧批次连同明细被覆盖删除
+MAX_PRESERVATION_BATCHES = 5
 
 
 def _extract_written_row_map(
@@ -192,8 +195,13 @@ def _normalize_row_metadata_for_db(item: Dict[str, Any]) -> Dict[str, Any]:
             "rawLocation": item.get("position") or meta.get("rawLocation") or "",
             "boxCode": item.get("box_code") or meta.get("boxCode") or "",
             "slotRange": item.get("slot_range") or meta.get("slotRange") or "",
-            "isVerified": str(item.get("is_verified") or meta.get("isVerified") or "是"),
-            "isSequenced": str(item.get("is_sequenced") or meta.get("isSequenced") or ("是" if item.get("sequence") else "否")),
+            # 是否验证/测序默认留空，仅保留显式录入值或由实际序列推导
+            "isVerified": str(item.get("is_verified") or meta.get("isVerified") or ""),
+            "isSequenced": str(
+                item.get("is_sequenced")
+                or meta.get("isSequenced")
+                or ("是" if item.get("sequence") else "")
+            ),
         }
     )
     optional_pairs = (
@@ -757,6 +765,9 @@ class PreservationService:
         try:
             used_map = self._existing_serials_by_genus(conn)
             freezers = load_freezers_rows(conn)
+            # 先按 records 事实源清理陈旧孔位占用，避免已删除记录残留标记误报冲突
+            if reconcile_freezer_occupancy(conn, freezers)["cleared"]:
+                conn.commit()
         finally:
             conn.close()
 
@@ -880,6 +891,9 @@ class PreservationService:
             seen_batch_codes.add(code)
 
         freezers = load_freezers_rows(conn)
+        # 提交前再次校准，防止预检与提交之间记录迁移/删除留下陈旧占用
+        if reconcile_freezer_occupancy(conn, freezers)["cleared"]:
+            conn.commit()
         binding_plan = resolve_physical_bindings_for_plan(
             freezers,
             prepared_items,
@@ -1151,8 +1165,36 @@ class PreservationService:
                 now_utc,
             ),
         )
+        # 历史标签仅保留最近 5 条，超出部分按最旧优先覆盖删除
+        self._prune_preservation_batches_with_conn(conn)
         tour_stops = apply_physical_bindings_in_tx(conn, freezers, entries_with_bindings)
         return committed_items, tour_stops
+
+    def _prune_preservation_batches_with_conn(
+        self,
+        conn: sqlite3.Connection,
+        keep: int = MAX_PRESERVATION_BATCHES,
+    ) -> int:
+        """只保留最近 keep 个保藏批次，更早的批次连同其明细一并覆盖删除。"""
+        keep_count = max(1, int(keep))
+        stale_rows = conn.execute(
+            """
+            SELECT id FROM preservation_batches
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT -1 OFFSET ?
+            """,
+            (keep_count,),
+        ).fetchall()
+        stale_ids = [str(row["id"]) for row in stale_rows]
+        if not stale_ids:
+            return 0
+        pairs = [(batch_id,) for batch_id in stale_ids]
+        conn.executemany("DELETE FROM preservation_batch_items WHERE batch_id = ?", pairs)
+        conn.executemany("DELETE FROM preservation_batches WHERE id = ?", pairs)
+        logger.info(
+            "历史保藏批次裁剪：保留最近 %d 条，删除 %d 条陈旧批次", keep_count, len(stale_ids)
+        )
+        return len(stale_ids)
 
     def _persist_preservation_in_conn(
         self,
@@ -1609,12 +1651,15 @@ class PreservationService:
             "remote_result": result.model_dump(),
         }
 
-    def list_batches(self, limit: int = 30) -> List[Dict[str, Any]]:
+    def list_batches(self, limit: int = MAX_PRESERVATION_BATCHES) -> List[Dict[str, Any]]:
         conn = self._connect()
         try:
+            # 历史标签最多保留最近 5 条，读取时顺带收敛清理存量超出部分
+            if self._prune_preservation_batches_with_conn(conn):
+                conn.commit()
             rows = conn.execute(
                 "SELECT * FROM preservation_batches ORDER BY created_at DESC LIMIT ?",
-                (max(1, min(200, int(limit))),),
+                (max(1, min(MAX_PRESERVATION_BATCHES, int(limit))),),
             ).fetchall()
             out: List[Dict[str, Any]] = []
             for r in rows:

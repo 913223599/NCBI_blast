@@ -11,6 +11,7 @@ import type { LabelPrintPayload } from '../../../../../bridge/domains/biobankPre
 import type { StrainRecord } from '../../../../../stores/strain'
 import { extractLogicalBoxName, parseTubeSlotLabels } from '../../../../../stores/strain/freezerNaming'
 import { isPhageType, normalizeSampleType } from '../../../../../stores/strain/sampleTypeUtils'
+import { formatTiterScientific } from '../../../../../utils/titerFormat'
 import type { ComputedMediaSpec } from './mediaSpecs'
 import { interpolateLabelText } from './canvasRenderer'
 
@@ -101,7 +102,7 @@ export function preservationPayloadToLabelRecords(
     const initialHost = String(job.initial_host_code || '').trim()
     const optimalHost = String(job.optimal_host_code || '').trim()
     const hostVal = String(job.host || optimalHost || initialHost || '').trim()
-    const titerVal = String(job.max_titer || '').trim()
+    const titerVal = formatTiterScientific(String(job.max_titer || ''))
     const storageMedium = String(job.storage_medium || '').trim()
     const lifestyle = String(job.lifestyle || '').trim()
     const subtitle = isPhage
@@ -201,7 +202,7 @@ export function strainRecordsToLabelRecords(
     const initialHost = String(meta.initialHostCode || '').trim()
     const optimalHost = String(meta.optimalHostCode || '').trim()
     const hostVal = String(optimalHost || row.host || meta.hostStrain || initialHost || '').trim()
-    const titerVal = String(meta.maxTiter || meta.titer || meta.potency || '').trim()
+    const titerVal = formatTiterScientific(String(meta.maxTiter || meta.titer || meta.potency || ''))
     const storageMedium = String(meta.storageMedium || '').trim()
     const lifestyle = String(meta.lifestyle || '').trim()
     const subtitle = isPhage

@@ -478,6 +478,7 @@ function getLocationString(record: StrainRecord) {
 
 .strain-table {
   width: 100%;
+  min-width: 1200px;
   border-collapse: collapse;
   font-size: 0.82rem;
   table-layout: fixed;
@@ -497,6 +498,8 @@ function getLocationString(record: StrainRecord) {
   color: #475569;
   border-bottom: 2px solid #e2e8f0;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .strain-table th.sortable {
@@ -555,6 +558,9 @@ function getLocationString(record: StrainRecord) {
 .col-country { width: 100px; }
 .col-date { width: 105px; }
 .col-location { width: 160px; }
+.col-titer { width: 110px; }
+.col-lifestyle { width: 90px; }
+.col-features { width: 150px; }
 .col-actions { width: 132px; text-align: center; }
 
 .species-badge {

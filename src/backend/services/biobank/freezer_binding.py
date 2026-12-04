@@ -806,6 +806,99 @@ def resolve_physical_bindings_for_plan(
     }
 
 
+def build_record_slot_occupancy(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
+    """从 records 事实源构建 record_id -> {logical_box_code, tube_slots} 映射。"""
+    rows = conn.execute(
+        "SELECT id, box_id, position, metadata FROM records"
+    ).fetchall()
+    occupancy: Dict[str, Dict[str, Any]] = {}
+    for rec in rows:
+        meta = _parse_record_meta_dict(rec["metadata"])
+        occupancy[str(rec["id"])] = {
+            "box_code": extract_logical_box_code(rec["position"], rec["box_id"], meta).upper(),
+            "tube_slots": set(parse_tube_slot_labels(rec["position"], meta)),
+        }
+    return occupancy
+
+
+def _collect_box_identity_names(box_entry: Dict[str, Any]) -> set[str]:
+    """汇总物理盒可识别的逻辑名（盒名及其“架-盒”拼接形式）。"""
+    box_name = str(box_entry["box"].get("name") or "").strip().upper()
+    cab_name = str(box_entry["cabinet"].get("name") or "").strip().upper()
+    names = {box_name}
+    if box_name and cab_name:
+        names.add(f"{cab_name}-{box_name}")
+    names.discard("")
+    return names
+
+
+def _record_box_matches(record_box: str, box_names: set[str]) -> bool:
+    if not record_box or not box_names:
+        return True
+    if record_box in box_names:
+        return True
+    return any(record_box.endswith(f"-{name}") for name in box_names)
+
+
+def reconcile_freezer_occupancy(
+    conn: sqlite3.Connection,
+    freezers: List[Dict[str, Any]],
+    record_slots: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, int]:
+    """以 records 事实源校准 freezers.structure 中陈旧的孔位占用缓存。
+
+    仅清理可确认失效的占用标记：
+    - `sampleId` 指向的 record 已删除（孤儿占用）；
+    - record 已迁出该物理盒，或已换到该盒内其他孔位。
+    无 `sampleId` 的历史手工占用保持不变，以免误伤人工占位。
+    清理结果直接 UPDATE 回 freezers，调用方负责 commit。
+    返回 `{"cleared": 清理孔位数, "freezers": 受影响冰箱数}`。
+    """
+    occupancy = record_slots if record_slots is not None else build_record_slot_occupancy(conn)
+    freezer_by_id = {str(f.get("id") or ""): f for f in freezers}
+    dirty_freezer_ids: set[str] = set()
+    cleared = 0
+
+    for box_entry in _iter_all_box_entries(freezers):
+        box = box_entry["box"]
+        box_names = _collect_box_identity_names(box_entry)
+        for pos in box.get("positions") or []:
+            if not bool(pos.get("occupied")):
+                continue
+            sample_id = str(pos.get("sampleId") or "").strip()
+            if not sample_id:
+                continue
+            record = occupancy.get(sample_id)
+            slot_label = normalize_slot_label(str(pos.get("label") or ""))
+            stale = record is None
+            if record is not None:
+                record_box = str(record.get("box_code") or "")
+                record_tube_slots = record.get("tube_slots") or set()
+                if not _record_box_matches(record_box, box_names) or (
+                    record_tube_slots and slot_label and slot_label not in record_tube_slots
+                ):
+                    stale = True
+            if not stale:
+                continue
+            pos["occupied"] = False
+            pos.pop("sampleId", None)
+            cleared += 1
+            dirty_freezer_ids.add(box_entry["freezer_id"])
+
+    if cleared:
+        now_iso = _utc_now_iso()
+        for fid in dirty_freezer_ids:
+            freezer = freezer_by_id.get(fid)
+            if freezer is None:
+                continue
+            freezer["updated_at"] = now_iso
+            conn.execute(
+                "UPDATE freezers SET structure = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(freezer.get("shelves") or [], ensure_ascii=False), now_iso, fid),
+            )
+    return {"cleared": cleared, "freezers": len(dirty_freezer_ids)}
+
+
 def apply_physical_bindings_in_tx(
     conn: sqlite3.Connection,
     freezers: List[Dict[str, Any]],

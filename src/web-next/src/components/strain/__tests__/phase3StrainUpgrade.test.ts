@@ -662,7 +662,7 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
     expect(text).toContain('最适宿主菌编号')
     expect(text).toContain('HJBV0005')
     expect(text).toContain('最高扩增效价')
-    expect(text).toContain('20000000000 PFU/mL')
+    expect(text).toContain('2E+10 PFU/mL')
     expect(text).toContain('最适培养基条件')
     expect(text).toContain('2XLBS+0.1mol CaCl')
     expect(text).toContain('是否有解聚环')

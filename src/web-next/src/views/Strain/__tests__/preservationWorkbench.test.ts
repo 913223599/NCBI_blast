@@ -1698,7 +1698,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     expect(wrapper.find('[data-testid="preservation-plan-table"]').text()).toContain('NEWG0001')
     expect(wrapper.find('[data-testid="remote-commit-error-card"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="remote-commit-error-card"]').text()).toContain('已部分落盘 1 株')
-    expect(mockBridge.listPreservationBatches).toHaveBeenCalled()
+    expect(mockBridge.listPreservationBatches).toHaveBeenCalledWith(5)
     expect(mockInitFromDatabase).toHaveBeenCalledWith(true)
 
     wrapper.unmount()
@@ -2226,6 +2226,8 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     strain.closeLabelPrintModal()
     await wrapper.find('[data-testid="preservation-tab-batches"]').trigger('click')
     await flushPromises()
+    // 历史批次仅保留最近 5 条，界面需明确提示覆盖删除规则
+    expect(wrapper.find('[data-testid="preservation-batch-history-hint"]').text()).toContain('仅保留最近 5 条')
     await wrapper.find('[data-testid="batch-print-btn-pres_print_01"]').trigger('click')
     await flushPromises()
 

@@ -2,6 +2,7 @@
  * ledgerColumns - 菌株 / 噬菌体 / 全部样本分离式台账的列可见性与列定义配置
  */
 import type { StrainRecord } from '../../../stores/strain'
+import { formatTiterScientific } from '../../../utils/titerFormat'
 
 export type LedgerMode = 'bacteria' | 'phage' | 'all'
 
@@ -156,7 +157,7 @@ export function getPhageInitialHost(record: StrainRecord): string {
 }
 
 export function getPhageMaxTiter(record: StrainRecord): string {
-  return getMetaText(record, 'maxTiter', 'titer', 'potency')
+  return formatTiterScientific(getMetaText(record, 'maxTiter', 'titer', 'potency'))
 }
 
 export function getPhageLifestyle(record: StrainRecord): string {

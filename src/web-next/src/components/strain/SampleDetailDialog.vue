@@ -502,10 +502,10 @@
                 </div>
                 <div class="asset-item-sub">
                   <span v-if="batch.initial_titer !== null && batch.initial_titer !== undefined">
-                    初始: {{ batch.initial_titer }} {{ batch.titer_unit }}
+                    初始: {{ formatTiterScientific(batch.initial_titer) }} {{ batch.titer_unit }}
                   </span>
                   <span v-if="batch.current_titer !== null && batch.current_titer !== undefined">
-                    当前: {{ batch.current_titer }} {{ batch.titer_unit }}
+                    当前: {{ formatTiterScientific(batch.current_titer) }} {{ batch.titer_unit }}
                   </span>
                   <span v-if="batch.notes">{{ batch.notes }}</span>
                 </div>
@@ -686,6 +686,7 @@
 import { useRouter } from 'vue-router'
 import { useStrainStore, type StrainRecord } from '../../stores/strain'
 import { parseTubeSlotLabels } from '../../stores/strain/freezerNaming'
+import { formatTiterScientific } from '../../utils/titerFormat'
 import { pickDefaultLabelTemplateId } from '../../stores/strain/sampleTypeUtils'
 import { strainRecordsToLabelRecords } from '../../views/Strain/modules/labelPrint/engine/recordMapper'
 import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'

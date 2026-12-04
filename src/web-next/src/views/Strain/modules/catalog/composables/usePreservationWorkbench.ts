@@ -4,6 +4,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { getBridge } from '../../../../../bridge'
+import { PRESERVATION_BATCH_HISTORY_LIMIT } from '../../../../../bridge/domains/biobankPreservation'
 import type { BiobankConnectorRecord } from '../../../../../bridge/domains/biobankConnectors'
 import type {
   FreezerBindingOption,
@@ -1027,7 +1028,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
   async function loadBatches(): Promise<void> {
     loadingBatches.value = true
     try {
-      const res = await getBridge().listPreservationBatches(30)
+      const res = await getBridge().listPreservationBatches(PRESERVATION_BATCH_HISTORY_LIMIT)
       batches.value = Array.isArray(res?.batches) ? res.batches : []
     } finally {
       loadingBatches.value = false
