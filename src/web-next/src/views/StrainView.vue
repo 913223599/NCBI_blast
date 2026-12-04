@@ -13,6 +13,7 @@ import WorkbenchHubCard from '../components/layout/WorkbenchHubCard.vue'
 import WorkbenchHubLayout from '../components/layout/WorkbenchHubLayout.vue'
 import SampleDetailDialog from '../components/strain/SampleDetailDialog.vue'
 import SampleEntryDialog from '../components/strain/SampleEntryDialog.vue'
+import LysisLinkDialog from '../components/strain/LysisLinkDialog.vue'
 import LabelPrintQuickModal from '../components/strain/LabelPrintQuickModal.vue'
 import PreservationWorkbenchModal from './Strain/modules/catalog/components/PreservationWorkbenchModal.vue'
 import { useI18n } from '../locales'
@@ -549,6 +550,9 @@ onActivated(() => {
 
     <!-- 全局快捷标签打印确认弹窗 -->
     <LabelPrintQuickModal />
+
+    <!-- 噬菌体 ⇄ 菌株裂解关联登记弹窗（全局唯一实例） -->
+    <LysisLinkDialog />
   </div>
 </template>
 

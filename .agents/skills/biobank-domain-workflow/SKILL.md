@@ -1,7 +1,7 @@
 ---
 name: biobank-domain-workflow
 description: >-
-  菌毒种库 6 卡片工作台、菌株-噬菌体配型谱、在线文档连接器插件与实验室菌株编码排布研发工作流。
+  菌毒种库 8 卡片工作台（含细菌/噬菌体分离台账与标签打印）、菌株-噬菌体配型谱与双向裂解关联、在线文档连接器插件与实验室菌株编码排布研发工作流。
   在修改菌毒种库模块、扩展在线文档连接器、处理菌株入库表同步或配型谱实体关联时启用本技能。
 ---
 
@@ -19,13 +19,14 @@ description: >-
 3. **腾讯文档扫码直连 (`tencent_docs_browser.py`)**：调用 `inspect_headless_browser(probe_launch=False)` 探测内核（支持系统浏览器回退），仅拉起可见窗口由用户扫码，捕获 `TargetClosedError` 返回 `ok=False, closed_by_user=True`（禁抛 HTTP 500）；120 秒导出字节短缓存，`.xlsx` 采用内存字节流并在 `openpyxl` 遇到非标准 `styles.xml` 时回退内置 XML 解析引擎。
 
 ## 3. 前后端对称与联动
-- 模型枚举：`matching_assays`（配型谱）与 `strain_records`（菌毒种台账）；物理冰箱 `freezer_id` 保持 `NULL`，不自动规划。
+- 模型枚举：`matching_assays`（配型谱）与 `strain_records`（菌毒种台账）；物理冰箱 `freezer_id` 保持 `NULL`，不自动规划；保藏预检与提交前须调用 `reconcile_freezer_occupancy()` 以 `records` 校准陈旧孔位占用，历史保藏批次最多保留最近 5 条（`MAX_PRESERVATION_BATCHES = 5` / `PRESERVATION_BATCH_HISTORY_LIMIT = 5`）。
+- 双向裂解关联经 `/api/biobank/matching/links*` 端点按 `phage + host` 对去重维护，裂解等级 ⇄ 评分统一复用 `src/web-next/src/utils/lysisGrading.ts`（对齐后端 `SPOT_GRADE_TO_SCORE`），写删后须同时广播 `strains` 与 `biobank_matching`。
 - `POST /api/biobank/sync/commit` 后必须调用 `invalidate_cache()` 并广播 WebSocket；跨模块分析结果通过 `recordSampleAnalysisLink()` 幂等回写。
 - `+ 快速入库` 按钮仅在 Hub 首页、`storage`、`catalog` 视图展示；同步调度器 `BiobankSyncScheduler` 启动时自动重置僵尸 `checking`/`running` 状态。
 
 ## 4. 专属测试命令
 ```powershell
 $env:PYTHONPATH="."; $env:PYTHONUTF8="1"
-.\.venv\Scripts\python.exe -m pytest tests/test_biobank_connectors_and_plugins.py tests/test_biobank_matching_and_archive.py tests/test_biobank_online_sync_and_scheduler.py tests/test_biobank_preservation_workflow.py tests/test_repo_hygiene.py -q
-Push-Location "src\web-next"; npx vitest run src/views/Strain/__tests__/; Pop-Location
+.\.venv\Scripts\python.exe -m pytest tests/test_biobank_connectors_and_plugins.py tests/test_biobank_matching_and_archive.py tests/test_biobank_lysis_links.py tests/test_biobank_online_sync_and_scheduler.py tests/test_biobank_preservation_workflow.py tests/test_freezer_occupancy_reconcile.py tests/test_biobank_label_print.py tests/test_repo_hygiene.py -q
+Push-Location "src\web-next"; npx vitest run src/views/Strain/__tests__/ src/components/strain/__tests__/ src/components/strain/list/__tests__/ src/components/common/__tests__/OperationOverlay.test.ts src/utils/__tests__/titerFormat.test.ts; Pop-Location
 ```

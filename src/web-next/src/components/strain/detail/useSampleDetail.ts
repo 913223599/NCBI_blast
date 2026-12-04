@@ -4,6 +4,7 @@ import { useStrainStore } from '../../../stores/strain'
 import { isPhageType, normalizeSampleType } from '../../../stores/strain/sampleTypeUtils'
 import type {
   HostAssayRecord,
+  LysisLinkBundle,
   SampleAnalysisLink,
   SampleBatchRecord,
   StrainRecord,
@@ -162,6 +163,8 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
 
   const hostAssays = ref<HostAssayRecord[]>([])
   const assaysLoading = ref(false)
+  const lysisLinks = ref<LysisLinkBundle>({ record_id: props.record.id, as_phage: [], as_host: [], count: 0 })
+  const lysisLinksLoading = ref(false)
   const newAssay = reactive({
     host_name: '',
     host_species: '',
@@ -565,7 +568,7 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
       newAssay.plaque_diameter_mm = ''
       newAssay.halo_diameter_mm = ''
       newAssay.notes = ''
-      await loadAssays()
+      await Promise.all([loadAssays(), loadLysisLinks(), strain.loadLysisLinkSummary()])
     } else {
       appStore.showNotification('保存宿主裂解谱失败，请检查输入或后端状态', 'error')
     }
@@ -585,6 +588,43 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
       await loadAssays()
     } else {
       appStore.showNotification('删除宿主测定记录失败', 'error')
+    }
+  }
+
+  async function loadLysisLinks(): Promise<void> {
+    lysisLinksLoading.value = true
+    try {
+      const bundle = await strain.loadLysisLinks(props.record.id)
+      if (bundle) lysisLinks.value = bundle
+    } catch (err) {
+      logger.warn('加载裂解关联失败:', err)
+    } finally {
+      lysisLinksLoading.value = false
+    }
+  }
+
+  function openLysisLinkDialog(): void {
+    strain.openLysisLinkDialog({
+      recordId: props.record.id,
+      recordName: props.record.sampleCode || props.record.name,
+      recordType: props.record.sampleType,
+    })
+  }
+
+  async function handleDeleteLysisLink(assayId: string, partnerName: string): Promise<void> {
+    const ok = await confirmDialog.confirm({
+      title: '解除裂解关联',
+      message: `确定解除与「${partnerName}」的裂解关联吗？解除后双方详情与列表将同步更新。`,
+      confirmText: '确认解除',
+      danger: true,
+    })
+    if (!ok) return
+    const deleted = await strain.deleteLysisLink(assayId)
+    if (deleted) {
+      appStore.showNotification('裂解关联已解除', 'success')
+      await Promise.all([loadLysisLinks(), strain.loadLysisLinkSummary()])
+    } else {
+      appStore.showNotification('解除裂解关联失败', 'error')
     }
   }
 
@@ -802,6 +842,7 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
       loadAssociatedGenes(),
       loadRecordDetail(),
       loadAssays(),
+      loadLysisLinks(),
       loadBatches(),
       loadLinks(),
     ])
@@ -814,6 +855,17 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
       detailRecord.value = null
       newBatch.titer_unit = defaultTiterUnitForType(props.record.sampleType)
       void loadAllDetailAssets()
+    }
+  )
+
+  // 全局裂解关联弹窗关闭后回刷详情页，保证登记/编辑/解除结果即时可见
+  watch(
+    () => strain.lysisLinkOpen,
+    (open, previous) => {
+      if (previous && !open) {
+        void loadLysisLinks()
+        void strain.loadLysisLinkSummary()
+      }
     }
   )
 
@@ -837,6 +889,8 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     dispatchingTarget,
     hostAssays,
     assaysLoading,
+    lysisLinks,
+    lysisLinksLoading,
     newAssay,
     sampleBatches,
     batchesLoading,
@@ -867,6 +921,9 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     loadAssays,
     handleSaveAssay,
     handleDeleteAssay,
+    loadLysisLinks,
+    openLysisLinkDialog,
+    handleDeleteLysisLink,
     loadBatches,
     handleSaveBatch,
     handleDeleteBatch,

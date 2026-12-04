@@ -4,7 +4,7 @@
  * 支持按「菌株台账 / 噬菌体台账 / 全部样本」分栏检索管理，并直连五大入库与标签打印链路。
  */
 import { computed, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import BatchImportDialog from '../../../../components/strain/BatchImportDialog.vue'
 import SampleEntryDialog from '../../../../components/strain/SampleEntryDialog.vue'
 import StrainImportPanel from '../../../../components/strain/StrainImportPanel.vue'
@@ -28,13 +28,10 @@ const { t } = useI18n()
 const strain = useStrainStore()
 const appStore = useAppStore()
 let route: ReturnType<typeof useRoute> | undefined
-let router: ReturnType<typeof useRouter> | undefined
 try {
   route = useRoute()
-  router = useRouter()
 } catch {
   route = undefined
-  router = undefined
 }
 
 const showQuickEntry = ref(false)
@@ -86,17 +83,9 @@ const ledgerCounts = computed(() => {
 })
 
 function switchLedgerMode(mode: LedgerMode): void {
+  // 仅切换工作台内部的台账视图：分类页处于工作台内嵌卡片与独立台账页中，
+  // 此处不得发起路由跳转，否则会把「全部/其他样本」等分类点击变成离开当前工作台。
   ledgerMode.value = mode
-  if (!router || typeof router.push !== 'function') return
-  const target =
-    mode === 'phage'
-      ? '/strain/phage-catalog'
-      : mode === 'all'
-        ? { path: '/strain/catalog', query: { tab: 'all' } }
-        : '/strain/catalog'
-  void Promise.resolve(router.push(target)).catch(() => {
-    // 测试或无路由环境下保持本地状态切换
-  })
 }
 
 watch(

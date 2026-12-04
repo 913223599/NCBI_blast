@@ -41,6 +41,7 @@
             入库时间 <span class="sort-icon">{{ getSortIcon('collectionDate') }}</span>
           </th>
           <th v-if="visibility.location" class="col-location">保存位置</th>
+          <th v-if="visibility.lysisLink" class="col-lysis">裂解关联</th>
           <th v-if="visibility.accession" class="col-accession sortable" @click="emit('sort', 'accession')">
             NCBI 登录号 <span class="sort-icon">{{ getSortIcon('accession') }}</span>
           </th>
@@ -123,6 +124,20 @@
             <td v-if="visibility.collectionDate" class="col-date">{{ group.representative.collectionDate || '-' }}</td>
             <td v-if="visibility.location" class="col-location" :title="getLocationString(group.representative)">
               {{ getLocationString(group.representative) }}
+            </td>
+            <td v-if="visibility.lysisLink" class="col-lysis">
+              <button
+                v-if="getLysisCell(group.representative)"
+                type="button"
+                class="lysis-link-pill"
+                :class="getLysisCell(group.representative)!.direction"
+                :data-testid="`lysis-link-btn-${group.representative.id}`"
+                :title="getLysisCell(group.representative)!.title"
+                @click.stop="emit('openLysisLink', group.representative)"
+              >
+                {{ getLysisCell(group.representative)!.text }}
+              </button>
+              <span v-else>-</span>
             </td>
             <td v-if="visibility.accession" class="col-accession">{{ group.representative.accession || '-' }}</td>
             <td v-if="visibility.name" class="col-name" :title="group.representative.name">{{ group.representative.name || '-' }}</td>
@@ -232,6 +247,20 @@
               <td v-if="visibility.location" class="col-location" :title="getLocationString(duplicate)">
                 {{ getLocationString(duplicate) }}
               </td>
+              <td v-if="visibility.lysisLink" class="col-lysis">
+                <button
+                  v-if="getLysisCell(duplicate)"
+                  type="button"
+                  class="lysis-link-pill"
+                  :class="getLysisCell(duplicate)!.direction"
+                  :data-testid="`lysis-link-btn-${duplicate.id}`"
+                  :title="getLysisCell(duplicate)!.title"
+                  @click.stop="emit('openLysisLink', duplicate)"
+                >
+                  {{ getLysisCell(duplicate)!.text }}
+                </button>
+                <span v-else>-</span>
+              </td>
               <td v-if="visibility.accession" class="col-accession">{{ duplicate.accession || '-' }}</td>
               <td v-if="visibility.name" class="col-name" :title="duplicate.name">{{ duplicate.name || '-' }}</td>
               <td v-if="visibility.sequenceType" class="col-type">
@@ -302,7 +331,7 @@ import { createLogger } from '../../../utils/logger'
 const _log = createLogger('StrainListTable')
 import { ref, computed } from 'vue'
 import { useStrainStore } from '../../../stores/strain'
-import type { StrainRecord } from '../../../stores/strain'
+import type { LysisLinkSummary, StrainRecord } from '../../../stores/strain'
 import { getSampleTypeLabel as resolveSampleTypeLabel, isPhageType, normalizeSampleType } from '../../../stores/strain/sampleTypeUtils'
 import {
   getPhageFeatureTags,
@@ -331,6 +360,7 @@ const props = defineProps<{
   sortOrder?: 'asc' | 'desc' | null
   isAllSelected?: boolean
   isIndeterminate?: boolean
+  lysisSummary?: LysisLinkSummary
 }>()
 
 const isPhageMode = computed(() => props.ledgerMode === 'phage')
@@ -345,7 +375,23 @@ const emit = defineEmits([
   'sort',
   'shiftSelect',
   'locateSample',
+  'openLysisLink',
 ])
+
+const EMPTY_LYSIS_SUMMARY: LysisLinkSummary = { as_phage: {}, as_host: {}, total_links: 0 }
+const lysisSummary = computed<LysisLinkSummary>(() => props.lysisSummary || EMPTY_LYSIS_SUMMARY)
+
+function getLysisCell(record: StrainRecord): { direction: 'phage' | 'host'; text: string; title: string } | null {
+  if (isPhageType(record.sampleType)) {
+    const count = lysisSummary.value.as_phage?.[record.id] ?? 0
+    return { direction: 'phage', text: `裂解 ${count}`, title: `该噬菌体裂解 ${count} 株菌株，点击登记/编辑关联` }
+  }
+  if (normalizeSampleType(record.sampleType) === 'Bacteria') {
+    const count = lysisSummary.value.as_host?.[record.id] ?? 0
+    return { direction: 'host', text: `被裂解 ${count}`, title: `该菌株被 ${count} 株噬菌体裂解，点击登记/编辑关联` }
+  }
+  return null
+}
 
 // 辅助函数：安全获取 duplicates 数组（防止运行时 undefined 错误）
 function getDuplicates(group: { representative: StrainRecord; duplicates: StrainRecord[] }): StrainRecord[] {
@@ -558,6 +604,7 @@ function getLocationString(record: StrainRecord) {
 .col-country { width: 100px; }
 .col-date { width: 105px; }
 .col-location { width: 160px; }
+.col-lysis { width: 108px; text-align: center; }
 .col-titer { width: 110px; }
 .col-lifestyle { width: 90px; }
 .col-features { width: 150px; }
@@ -659,6 +706,40 @@ function getLocationString(record: StrainRecord) {
   color: #6d28d9;
   border: 1px solid #e9d5ff;
   white-space: nowrap;
+}
+
+.lysis-link-pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: all 0.15s ease;
+}
+
+.lysis-link-pill.phage {
+  background: #ede9fe;
+  color: #5b21b6;
+  border-color: #ddd6fe;
+}
+
+.lysis-link-pill.phage:hover {
+  background: #ddd6fe;
+  border-color: #c4b5fd;
+}
+
+.lysis-link-pill.host {
+  background: #dcfce7;
+  color: #166534;
+  border-color: #bbf7d0;
+}
+
+.lysis-link-pill.host:hover {
+  background: #bbf7d0;
+  border-color: #86efac;
 }
 
 .empty-placeholder {

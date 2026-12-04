@@ -2403,10 +2403,16 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     await wrapper.find('[data-testid="manual-add-draft-btn"]').trigger('click')
     await flushPromises()
 
-    // 属码下拉应仅展示噬菌体 P 规则（包含 HJPV，不包含细菌 HJBV）
-    const genusOpts = wrapper.findAll('[data-testid="plan-genus-select-0"] option').map((o) => o.text())
-    expect(genusOpts.some((txt) => txt.includes('HJPV'))).toBe(true)
-    expect(genusOpts.some((txt) => txt.includes('HJBV'))).toBe(false)
+    // 噬菌体入库(P)模式：属表候选仅来自噬菌体 P 码分表（不出现细菌 HJBV），且允许手动纠正
+    const phagePlanTable = wrapper.find('[data-testid="preservation-plan-table"]')
+    expect(phagePlanTable.text()).toContain('自动匹配 P 码')
+    const phageGenusSelect = wrapper.find('[data-testid="plan-genus-select-0"]')
+    expect(phageGenusSelect.exists()).toBe(true)
+    const phageGenusOpts = phageGenusSelect.findAll('option').map((o) => o.text())
+    expect(phageGenusOpts.some((txt) => txt.includes('HJPV') && txt.includes('噬菌体分表'))).toBe(true)
+    expect(phageGenusOpts.some((txt) => txt.includes('HJBV'))).toBe(false)
+    // 未匹配时给出待匹配提示，并保留「按公式登记新属」入口
+    expect(wrapper.find('[data-testid="plan-genus-pending-0"]').exists()).toBe(true)
 
     // 点击“按公式登记新属” -> 公式显示 + P +，建议接口携带 category='P'
     await wrapper.find('[data-testid="open-new-genus-btn-0"]').trigger('click')
@@ -2458,8 +2464,12 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
         },
       ],
     })
+    // 自动匹配结果不是只读的：可手动改成其它噬菌体 P 码并重算回显
     await wrapper.find('[data-testid="plan-genus-select-0"]').setValue('HJPV')
     await flushPromises()
+    const matchedGenusSelect = wrapper.find('[data-testid="plan-genus-select-0"]').element as HTMLSelectElement
+    expect(matchedGenusSelect.value).toBe('HJPV')
+    expect(wrapper.find('[data-testid="plan-genus-pending-0"]').exists()).toBe(false)
     await wrapper.find('[data-testid="preservation-commit-btn"]').trigger('click')
     await flushPromises()
 
@@ -2467,6 +2477,313 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     expect(strain.labelPrintQuickModalOpen).toBe(true)
     expect(strain.labelPrintContext?.suggestedTemplateId).toBe('phage_cryovial_2ml_dm')
     expect(strain.labelPrintContext?.records[0]?.host).toBe('HJBV0005')
+
+    wrapper.unmount()
+  })
+
+  it('20. 噬菌体入库(P)模式不渲染细菌属表下拉，切回细菌入库(B)模式恢复属码候选', async () => {
+    const strain = useStrainStore()
+    strain.openPreservationWorkbench({ sampleType: 'Phage' })
+
+    mockBridge.listBiobankConnectors.mockResolvedValue({
+      connectors: [
+        { id: 'conn-bac', name: '腾讯文档-菌株入库表', plugin_id: 'tencent_docs_browser', enabled: true, target_type: 'strain_records' },
+        { id: 'conn-phage', name: '腾讯文档-噬菌体入库表', plugin_id: 'tencent_docs_browser', enabled: true, target_type: 'strain_records' },
+      ],
+    })
+    mockBridge.listGenusRules.mockResolvedValue({
+      rules: [
+        {
+          genus_code: 'SMBS',
+          genus_cn: '沙门氏菌属',
+          genus_latin: 'Salmonella',
+          sheet_name: 'SMBS',
+          is_builtin: true,
+          category: 'B',
+          is_phage: false,
+          notes: '',
+          in_stock_count: 1,
+          box_count: 1,
+          max_serial: 1,
+          gap_serials: [],
+          gap_count: 0,
+          next_serial: 2,
+          next_sample_code: 'SMBS0002',
+          next_position: 'SMBS-AA-04~06',
+        },
+        {
+          genus_code: 'SMPS',
+          genus_cn: '沙门氏菌属',
+          genus_latin: 'Salmonella phage',
+          sheet_name: 'SMPS',
+          is_builtin: true,
+          category: 'P',
+          is_phage: true,
+          notes: '',
+          in_stock_count: 0,
+          box_count: 0,
+          max_serial: 0,
+          gap_serials: [],
+          gap_count: 0,
+          next_serial: 1,
+          next_sample_code: 'SMPS0001',
+          next_position: 'SMPS-AA-01~03',
+        },
+      ],
+    })
+    mockBridge.planBiobankPreservation.mockResolvedValueOnce({
+      connector_id: 'conn-phage',
+      connector_name: '腾讯文档-噬菌体入库表',
+      remote_refreshed: false,
+      rules: [],
+      freezer_options: [],
+      box_bindings: [],
+      missing_remote_sheets: [],
+      format_validation: { ok: true, errors: [], warnings: [] },
+      items: [
+        {
+          index: 0,
+          matched: false,
+          match_basis: 'unmatched_phage',
+          sample_type: 'Phage',
+          source_module: 'manual',
+          phage_original_code: 'HP-21',
+          original_code: 'HP-21',
+          optimal_host_code: 'SMBS0001',
+          host: 'SMBS0001',
+          source: '养殖水样',
+          species_cn: '沙门氏菌噬菌体',
+          species_latin: 'Salmonella phage',
+          genus_code: '',
+          sheet_name: '',
+          serial_number: 0,
+          sample_code: '',
+          source_flag: '-',
+          box_code: '',
+          box_id: '',
+          slot_range: '',
+          tube_slots: [],
+          position: '',
+          is_gap_fill: false,
+          target_excel_row: null,
+          storage_date: '2026-12-04',
+          is_verified: '是',
+          is_sequenced: '否',
+        },
+      ],
+    })
+    mockBridge.planBiobankPreservation.mockResolvedValueOnce({
+      connector_id: 'conn-bac',
+      connector_name: '腾讯文档-菌株入库表',
+      remote_refreshed: false,
+      rules: [],
+      freezer_options: [],
+      box_bindings: [],
+      missing_remote_sheets: [],
+      format_validation: { ok: true, errors: [], warnings: [] },
+      items: [
+        {
+          index: 0,
+          matched: true,
+          match_basis: 'chinese',
+          sample_type: 'Bacteria',
+          source_module: 'manual',
+          original_code: 'HP-21',
+          species_cn: '肠道沙门氏菌',
+          species_latin: 'Salmonella enterica',
+          genus_code: 'SMBS',
+          sheet_name: 'SMBS',
+          serial_number: 2,
+          sample_code: 'SMBS0002',
+          source_flag: '-',
+          box_code: 'AA',
+          box_id: 'SMBS-AA',
+          slot_range: '04~06',
+          tube_slots: ['04', '05', '06'],
+          position: 'SMBS-AA-04~06',
+          is_gap_fill: false,
+          target_excel_row: 4,
+          storage_date: '2026-12-04',
+          country: '山东省青岛市',
+          source: '养殖水体',
+          host: '凡纳滨对虾',
+          is_verified: '是',
+          is_sequenced: '否',
+        },
+      ],
+    })
+
+    const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
+    await flushPromises()
+
+    // 以噬菌体打开入库对话框
+    expect(wrapper.find('[data-testid="preservation-entity-phage-btn"]').classes()).toContain('active')
+    await wrapper.find('[data-testid="manual-original-code"]').setValue('HP-21')
+    await wrapper.find('[data-testid="manual-species-cn"]').setValue('沙门氏菌噬菌体')
+    await wrapper.find('[data-testid="manual-source"]').setValue('养殖水样')
+    await wrapper.find('[data-testid="manual-optimal-host"]').setValue('SMBS0001')
+    await wrapper.find('[data-testid="manual-add-draft-btn"]').trigger('click')
+    await flushPromises()
+
+    // 噬菌体模式的属表候选仅来源于噬菌体 P 码分表，不含任何细菌属表（SMBS）
+    expect(wrapper.find('[data-testid="preservation-plan-table"]').text()).toContain('自动匹配 P 码')
+    const phageGenusSelect = wrapper.find('[data-testid="plan-genus-select-0"]')
+    expect(phageGenusSelect.exists()).toBe(true)
+    const phageOpts = phageGenusSelect.findAll('option').map((o) => o.text())
+    expect(phageOpts.some((txt) => txt.includes('SMPS') && txt.includes('噬菌体分表'))).toBe(true)
+    expect(phageOpts.some((txt) => txt.includes('SMBS'))).toBe(false)
+    // 自动匹配失败时给出待匹配提示，并允许手动选择 P 码分表
+    expect(wrapper.find('[data-testid="plan-genus-pending-0"]').exists()).toBe(true)
+    expect((phageGenusSelect.element as HTMLSelectElement).value).toBe('')
+
+    // 切回细菌入库(B)：属表下拉恢复细菌 B 码候选，不含噬菌体 P 码
+    await wrapper.find('[data-testid="preservation-entity-bacteria-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="preservation-entity-bacteria-btn"]').classes()).toContain('active')
+    expect(wrapper.find('[data-testid="preservation-plan-table"]').text()).toContain('归属分表（属码）')
+    const genusSelect = wrapper.find('[data-testid="plan-genus-select-0"]')
+    expect(genusSelect.exists()).toBe(true)
+    const genusOpts = genusSelect.findAll('option').map((o) => o.text())
+    expect(genusOpts.some((txt) => txt.includes('SMBS'))).toBe(true)
+    expect(genusOpts.some((txt) => txt.includes('SMPS'))).toBe(false)
+    expect(genusOpts.some((txt) => txt.includes('噬菌体分表'))).toBe(false)
+    expect((genusSelect.element as HTMLSelectElement).value).toBe('SMBS')
+    expect(wrapper.find('[data-testid="plan-genus-pending-0"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('21. 噬菌体录入默认不写生活史（留空），可按需选择未知/烈性等', async () => {
+    const strain = useStrainStore()
+    strain.openPreservationWorkbench({ sampleType: 'Phage' })
+
+    mockBridge.listBiobankConnectors.mockResolvedValue({
+      connectors: [
+        { id: 'conn-phage', name: '腾讯文档-噬菌体入库表', plugin_id: 'tencent_docs_browser', enabled: true, target_type: 'strain_records' },
+      ],
+    })
+    mockBridge.listGenusRules.mockResolvedValue({
+      rules: [
+        {
+          genus_code: 'HJPV',
+          genus_cn: '弧菌属',
+          genus_latin: 'Vibrio',
+          sheet_name: 'HJPV',
+          is_builtin: true,
+          category: 'P',
+          is_phage: true,
+          notes: '',
+          in_stock_count: 0,
+          box_count: 0,
+          max_serial: 0,
+          gap_serials: [],
+          gap_count: 0,
+          next_serial: 1,
+          next_sample_code: 'HJPV0001',
+          next_position: 'HJPV-AA-01~03',
+        },
+      ],
+    })
+    mockBridge.planBiobankPreservation.mockResolvedValue({
+      connector_id: 'conn-phage',
+      connector_name: '腾讯文档-噬菌体入库表',
+      remote_refreshed: false,
+      rules: [],
+      freezer_options: [],
+      box_bindings: [],
+      missing_remote_sheets: [],
+      format_validation: { ok: true, errors: [], warnings: [] },
+      items: [
+        {
+          index: 0,
+          matched: true,
+          match_basis: 'chinese',
+          sample_type: 'Phage',
+          source_module: 'manual',
+          phage_original_code: 'HP-31',
+          original_code: 'HP-31',
+          optimal_host_code: 'HJBV0005',
+          host: 'HJBV0005',
+          source: '养殖水样',
+          species_cn: '副溶血弧菌噬菌体',
+          species_latin: 'Vibrio phage',
+          genus_code: 'HJPV',
+          sheet_name: 'HJPV',
+          serial_number: 1,
+          sample_code: 'HJPV0001',
+          source_flag: '-',
+          box_code: 'AA',
+          box_id: 'HJPV-AA',
+          slot_range: '01~03',
+          tube_slots: ['01', '02', '03'],
+          position: 'HJPV-AA-01~03',
+          is_gap_fill: false,
+          target_excel_row: 3,
+          storage_date: '2026-12-04',
+          is_verified: '是',
+          is_sequenced: '否',
+        },
+      ],
+    })
+    mockBridge.commitBiobankPreservation.mockResolvedValue({
+      ok: true,
+      batch: {
+        id: 'pres_lifestyle_01',
+        connector_id: 'conn-phage',
+        source_module: 'manual',
+        status: 'local_only',
+        total_items: 1,
+        synced_items: 0,
+        failed_items: 0,
+        print_status: 'pending',
+        tsv_by_sheet: {},
+        created_at: '2026-12-04T12:00:00Z',
+        updated_at: '2026-12-04T12:00:00Z',
+      },
+      items: [],
+      label_print_payload: {
+        schema_version: 'biobank.label_print.v1',
+        batch_id: 'pres_lifestyle_01',
+        source_module: 'manual',
+        created_at: '2026-12-04T12:00:00Z',
+        print_status: 'pending',
+        jobs: [],
+      },
+    })
+
+    const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
+    await flushPromises()
+
+    await wrapper.find('[data-testid="manual-original-code"]').setValue('HP-31')
+    await wrapper.find('[data-testid="manual-species-cn"]').setValue('副溶血弧菌噬菌体')
+    await wrapper.find('[data-testid="manual-source"]').setValue('养殖水样')
+    await wrapper.find('[data-testid="manual-optimal-host"]').setValue('HJBV0005')
+    await wrapper.find('[data-testid="manual-add-draft-btn"]').trigger('click')
+    await flushPromises()
+
+    // 编号预检提交的 lifestyle 为空值，而不是静默写成「烈性」
+    const planArgs = mockBridge.planBiobankPreservation.mock.calls.at(-1)?.[0] as { items: Array<{ lifestyle?: string }> }
+    expect(planArgs.items[0]?.lifestyle).toBe('')
+
+    // 计划行生活史默认未录入，可手动选择未知等选项
+    const lifestyleSelect = wrapper.find('[data-testid="plan-lifestyle-0"]')
+    expect(lifestyleSelect.exists()).toBe(true)
+    expect((lifestyleSelect.element as HTMLSelectElement).value).toBe('')
+    expect(lifestyleSelect.findAll('option').map((o) => o.text().trim())).toEqual([
+      '未录入',
+      '烈性',
+      '温和',
+      '不确定',
+      '未知',
+    ])
+
+    await lifestyleSelect.setValue('未知')
+    await wrapper.find('[data-testid="preservation-commit-btn"]').trigger('click')
+    await flushPromises()
+    const commitArgs = mockBridge.commitBiobankPreservation.mock.calls.at(-1)?.[0] as {
+      items: Array<{ lifestyle?: string }>
+    }
+    expect(commitArgs.items[0]?.lifestyle).toBe('未知')
 
     wrapper.unmount()
   })

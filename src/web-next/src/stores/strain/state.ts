@@ -8,6 +8,8 @@ import type {
   PendingBlastDraft,
   PreservationDraftItem,
   LabelPrintSourceContext,
+  LysisLinkContext,
+  LysisLinkSummary,
 } from './types'
 
 export function useStrainState() {
@@ -50,6 +52,10 @@ export function useStrainState() {
   const preservationDefaultSampleType = ref<'Bacteria' | 'Phage'>('Bacteria')
   const labelPrintContext = ref<LabelPrintSourceContext | null>(null)
   const labelPrintQuickModalOpen = ref<boolean>(false)
+  // 噬菌体 ⇄ 菌株裂解关联登记弹窗：发起对象与列表计数共享状态
+  const lysisLinkContext = ref<LysisLinkContext | null>(null)
+  const lysisLinkOpen = ref<boolean>(false)
+  const lysisLinkSummary = ref<LysisLinkSummary>({ as_phage: {}, as_host: {}, total_links: 0 })
   const pendingLocateRequest = ref<Freezer3DLocateRequest | null>(null)
   const locationMap = ref<Record<string, string>>({}) // ID -> Name 快速索引
   const serverTotalCount = ref<number>(0) // 后端返回的真实数据总量
@@ -78,6 +84,9 @@ export function useStrainState() {
     preservationDefaultSampleType,
     labelPrintContext,
     labelPrintQuickModalOpen,
+    lysisLinkContext,
+    lysisLinkOpen,
+    lysisLinkSummary,
     pendingLocateRequest,
     locationMap,
     serverTotalCount,

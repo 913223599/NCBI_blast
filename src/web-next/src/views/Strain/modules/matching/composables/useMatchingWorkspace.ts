@@ -91,25 +91,8 @@ export interface NormalizedGenomicSample {
   defenseCount: number | null
 }
 
-export const SPOT_GRADE_SCORE_MAP: Record<string, number> = {
-  CL: 4,
-  '+++': 4,
-  '++': 3,
-  '+': 2,
-  '±': 1,
-  '-': 0,
-}
-
-export function mapSpotGradeToScore(grade: string): number | null {
-  const cleaned = grade.trim()
-  if (!cleaned) return null
-  const upper = cleaned.toUpperCase()
-  if (upper === 'CL') return SPOT_GRADE_SCORE_MAP.CL ?? 4
-  if (Object.prototype.hasOwnProperty.call(SPOT_GRADE_SCORE_MAP, cleaned)) {
-    return SPOT_GRADE_SCORE_MAP[cleaned] ?? null
-  }
-  return null
-}
+// 等级 ⇄ 评分统一口径见 utils/lysisGrading（与裂解关联登记弹窗共用同一份枚举）
+export { SPOT_GRADE_SCORE_MAP, spotGradeToScore as mapSpotGradeToScore } from '../../../../../utils/lysisGrading'
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : {}

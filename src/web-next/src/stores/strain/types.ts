@@ -3,6 +3,25 @@
  */
 import type { LabelPrintPayload, PreservationTourStop } from '../../bridge/domains/biobankPreservation'
 import type { LabelPrintRecord } from '../../bridge/domains/biobankLabelPrint'
+import type {
+  LysisLinkBundle,
+  LysisLinkContext,
+  LysisLinkItem,
+  LysisLinkSummary,
+  LysisLinkTargetInput,
+  SaveLysisLinksPayload,
+  SaveLysisLinksResult,
+} from '../../bridge/domains/biobankMatching'
+
+export type {
+  LysisLinkBundle,
+  LysisLinkContext,
+  LysisLinkItem,
+  LysisLinkSummary,
+  LysisLinkTargetInput,
+  SaveLysisLinksPayload,
+  SaveLysisLinksResult,
+}
 
 export interface LabelPrintSourceContext {
   title: string

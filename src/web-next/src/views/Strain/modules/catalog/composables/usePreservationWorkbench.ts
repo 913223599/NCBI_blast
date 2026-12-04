@@ -275,7 +275,8 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     host: '',
     growth_temp: '',
     optimal_medium: '',
-    lifestyle: '烈性',
+    // 录入时默认不录入生活史（留空），不静默写死为「烈性」；需要时由用户明确选择
+    lifestyle: '',
     has_depolymerase_halo: '否',
     is_base_formula: '否',
   })
@@ -294,7 +295,8 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     max_titer: '',
     growth_temp: '',
     optimal_medium: '',
-    lifestyle: '烈性',
+    // 录入时默认不录入生活史（留空），不静默写死为「烈性」；需要时由用户明确选择
+    lifestyle: '',
     has_depolymerase_halo: '否',
     is_base_formula: '否',
   })

@@ -259,6 +259,25 @@ const strain = useStrainStore()
 const appStore = useAppStore()
 const sequenceStore = useSequenceStore()
 
+// 必须定义在任何顶层调用 resolveCodeCategory 的代码之前，避免 const 暂时性死区
+const SAMPLE_TYPE_TO_CODE_CATEGORY: Record<string, string> = {
+  Bacteria: 'B',
+  Phage: 'P',
+  Virus: 'V',
+  Fungi: 'F',
+  Archaea: 'A',
+  Plasmid: 'L',
+  GenomicDNA: 'D',
+  RNA: 'R',
+  Protein: 'T',
+  CellLine: 'C',
+  CompetentCell: 'C',
+}
+
+function resolveCodeCategory(sampleType: string): string {
+  return SAMPLE_TYPE_TO_CODE_CATEGORY[sampleType] || ''
+}
+
 const todayStr = new Date().toISOString().split('T')[0] || ''
 const initialSampleType = props.defaultSampleType ? normalizeSampleType(props.defaultSampleType) : ('' as SampleCategory | '')
 const form = ref({
@@ -278,24 +297,6 @@ const SEQUENCE_TYPE_OPTIONS = [
   { value: 'RNA', label: 'RNA (核酸)' },
   { value: 'Protein', label: 'Protein (蛋白)' },
 ] as const
-
-const SAMPLE_TYPE_TO_CODE_CATEGORY: Record<string, string> = {
-  Bacteria: 'B',
-  Phage: 'P',
-  Virus: 'V',
-  Fungi: 'F',
-  Archaea: 'A',
-  Plasmid: 'L',
-  GenomicDNA: 'D',
-  RNA: 'R',
-  Protein: 'T',
-  CellLine: 'C',
-  CompetentCell: 'C',
-}
-
-function resolveCodeCategory(sampleType: string): string {
-  return SAMPLE_TYPE_TO_CODE_CATEGORY[sampleType] || ''
-}
 
 function parseSampleCodeSegments(sampleCode: string): { codeGenus: string; codeSerial: number } {
   const match = /^([A-Z]{4}|ZJ)(\d{3,6})$/i.exec(sampleCode.trim())

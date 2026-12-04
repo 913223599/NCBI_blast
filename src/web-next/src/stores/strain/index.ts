@@ -18,6 +18,7 @@ import type {
   PendingBlastDraft,
   PreservationDraftItem,
   LabelPrintSourceContext,
+  LysisLinkContext,
   SampleAnalysisLink,
   SampleBatchRecord,
   SampleCategory,
@@ -39,6 +40,7 @@ export type {
   PendingBlastDraft,
   PreservationDraftItem,
   LabelPrintSourceContext,
+  LysisLinkContext,
   SampleAnalysisLink,
   SampleBatchRecord,
   SampleCategory,
@@ -185,6 +187,15 @@ export const useStrainStore = defineStore('strain', () => {
     s.labelPrintQuickModalOpen.value = false
   }
 
+  function openLysisLinkDialog(ctx: LysisLinkContext) {
+    s.lysisLinkContext.value = { ...ctx }
+    s.lysisLinkOpen.value = true
+  }
+
+  function closeLysisLinkDialog() {
+    s.lysisLinkOpen.value = false
+  }
+
   function sendRecordsToLabelWorkbench(ctx: LabelPrintSourceContext) {
     s.labelPrintContext.value = ctx
     s.labelPrintQuickModalOpen.value = false
@@ -296,6 +307,8 @@ export const useStrainStore = defineStore('strain', () => {
     closePreservationWorkbench,
     openLabelPrintModal,
     closeLabelPrintModal,
+    openLysisLinkDialog,
+    closeLysisLinkDialog,
     sendRecordsToLabelWorkbench,
     requestLocateIn3D,
     consumePendingLocateRequest,

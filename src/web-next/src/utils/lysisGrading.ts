@@ -1,0 +1,75 @@
+/**
+ * 点滴法裂解等级 ⇄ 裂解评分统一口径。
+ *
+ * 等级枚举与取值范围对齐后端 `src/backend/services/biobank/matching_analytics.py`
+ * 的 `SPOT_GRADE_TO_SCORE`（CL/+++ = 4、++ = 3、+ = 2、± = 1、- = 0），
+ * 供配型谱工作台与噬菌体 ⇄ 菌株裂解关联登记弹窗共用，避免出现两套并行等级。
+ */
+
+export type SpotGrade = 'CL' | '+++' | '++' | '+' | '±' | '-'
+
+export interface SpotGradeOption {
+  value: SpotGrade
+  /** 对应的裂解评分（0-4） */
+  score: number
+  label: string
+}
+
+/** 与后端 SPOT_GRADE_TO_SCORE 完全一致的分值映射 */
+export const SPOT_GRADE_SCORE_MAP: Record<string, number> = {
+  CL: 4,
+  '+++': 4,
+  '++': 3,
+  '+': 2,
+  '±': 1,
+  '+/-': 1,
+  '-': 0,
+}
+
+/** 按分值从高到低的等级选项，供下拉选择器直接渲染 */
+export const SPOT_GRADE_OPTIONS: readonly SpotGradeOption[] = [
+  { value: 'CL', score: 4, label: 'CL - 全裂解' },
+  { value: '+++', score: 4, label: '+++ - 强裂解' },
+  { value: '++', score: 3, label: '++ - 中等裂解' },
+  { value: '+', score: 2, label: '+ - 弱裂解' },
+  { value: '±', score: 1, label: '± - 临界裂解' },
+  { value: '-', score: 0, label: '- - 无裂解' },
+]
+
+/** 将外部传入的等级文本规范化为标准枚举；非法或空值返回 null */
+export function normalizeSpotGrade(grade: unknown): SpotGrade | null {
+  const cleaned = String(grade ?? '').trim()
+  if (!cleaned) return null
+  if (cleaned.toUpperCase() === 'CL') return 'CL'
+  if (cleaned === '+/-' || cleaned === '±') return '±'
+  return Object.prototype.hasOwnProperty.call(SPOT_GRADE_SCORE_MAP, cleaned)
+    ? (cleaned as SpotGrade)
+    : null
+}
+
+/** 等级转裂解评分；无法识别时返回 null */
+export function spotGradeToScore(grade: unknown): number | null {
+  const normalized = normalizeSpotGrade(grade)
+  if (!normalized) return null
+  const score = SPOT_GRADE_SCORE_MAP[normalized]
+  return typeof score === 'number' ? score : null
+}
+
+/** 裂解评分回推默认等级（4 分回落 +++，CL 需人工显式选择） */
+export function scoreToSpotGrade(score: unknown): SpotGrade {
+  const num = Number(score)
+  if (!Number.isFinite(num)) return '-'
+  if (num >= 4) return '+++'
+  if (num >= 3) return '++'
+  if (num >= 2) return '+'
+  if (num >= 1) return '±'
+  return '-'
+}
+
+/** 等级展示文本（含评分），用于徽标悬浮与列表回显 */
+export function formatSpotGrade(grade: unknown): string {
+  const normalized = normalizeSpotGrade(grade)
+  if (!normalized) return '-'
+  const score = spotGradeToScore(normalized)
+  return score === null ? normalized : `${normalized}（评分 ${score}）`
+}

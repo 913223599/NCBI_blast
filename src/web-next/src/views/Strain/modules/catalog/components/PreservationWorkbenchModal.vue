@@ -127,6 +127,21 @@ function handleManualEnter(ev: KeyboardEvent): void {
   void addManualDraft()
 }
 
+/** 属码是否已存在于当前模式的规则列表（用于回显后端已匹配但本地规则未同步的属码） */
+function isGenusRuleListed(code?: string | null): boolean {
+  const target = String(code || '').trim().toUpperCase()
+  if (!target) return false
+  return scopedRules.value.some((r) => String(r.genus_code || '').trim().toUpperCase() === target)
+}
+
+// 生活史候选项：空值代表「未录入」，不默认猜测为烈性
+const PLAN_LIFESTYLE_OPTIONS = ['烈性', '温和', '不确定', '未知'] as const
+
+function isKnownLifestyle(val?: string | null): boolean {
+  const target = String(val || '').trim()
+  return PLAN_LIFESTYLE_OPTIONS.some((opt) => opt === target)
+}
+
 function formatBatchStatus(status: string): string {
   if (status === 'remote_synced') return '远端已校验同步'
   if (status === 'remote_failed') return '远端写回失败（待重试/TSV）'
@@ -825,7 +840,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                   <th>来源模块</th>
                   <th>{{ isPhageMode ? '噬菌体原编号' : '原编号' }} <span class="req-star" aria-hidden="true">*</span></th>
                   <th>{{ isPhageMode ? '噬菌体 / 宿主物种名' : '物种名称' }}</th>
-                  <th>归属分表（属码）</th>
+                  <th>{{ isPhageMode ? '归属分表（自动匹配 P 码，可改）' : '归属分表（属码）' }}</th>
                   <th>分配编号</th>
                   <th>标识</th>
                   <th>分配盒号与孔位</th>
@@ -878,17 +893,30 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                   </td>
                   <td>
                     <div class="genus-cell">
+                      <!-- 噬菌体模式仅列噬菌体 P 码分表：既不复用细菌属表候选，又允许纠正自动匹配结果 -->
                       <select
                         class="wb-select compact-sel"
                         :value="item.genus_code"
                         :data-testid="`plan-genus-select-${idx}`"
                         @change="handleGenusCodeChange(idx, ($event.target as HTMLSelectElement).value)"
                       >
-                        <option value="" disabled>请选择属码...</option>
+                        <option value="" disabled>{{ isPhageMode ? '待匹配噬菌体分表（可手动选择）' : '请选择属码...' }}</option>
+                        <option
+                          v-if="item.genus_code && !isGenusRuleListed(item.genus_code)"
+                          :value="item.genus_code"
+                        >
+                          {{ item.genus_code }} · 当前分表（规则待同步）
+                        </option>
                         <option v-for="r in scopedRules" :key="r.genus_code" :value="r.genus_code">
-                          {{ r.genus_code }} · {{ r.genus_cn }}
+                          {{ r.genus_code }} · {{ r.genus_cn }}{{ isPhageMode ? '（噬菌体分表）' : '' }}
                         </option>
                       </select>
+                      <span
+                        v-if="isPhageMode && !item.genus_code"
+                        class="genus-pending"
+                        :data-testid="`plan-genus-pending-${idx}`"
+                      >待匹配噬菌体分表</span>
+                      <span v-if="item.sheet_name && item.sheet_name !== item.genus_code" class="latin-sub">分表：{{ item.sheet_name }}</span>
                       <button
                         v-if="!item.matched"
                         type="button"
@@ -959,12 +987,19 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                       />
                     </td>
                     <td>
-                      <input
+                      <!-- 默认留空=不录入生活史；需要时手动选择，禁止推测式默认成「烈性」 -->
+                      <select
                         v-model="item.lifestyle"
-                        class="wb-input mini-in"
-                        placeholder="烈性/温和"
+                        class="wb-select mini-sel"
+                        aria-label="生活史类型"
                         :data-testid="`plan-lifestyle-${idx}`"
-                      />
+                      >
+                        <option value="">未录入</option>
+                        <option v-for="opt in PLAN_LIFESTYLE_OPTIONS" :key="opt" :value="opt">{{ opt }}</option>
+                        <option v-if="item.lifestyle && !isKnownLifestyle(item.lifestyle)" :value="item.lifestyle">
+                          {{ item.lifestyle }}
+                        </option>
+                      </select>
                     </td>
                   </template>
                   <template v-else>
@@ -1577,6 +1612,11 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
   font-size: 0.72rem;
   padding: 0;
   text-align: left;
+}
+
+.genus-pending {
+  font-size: 0.74rem;
+  color: #b45309;
 }
 
 .empty-queue {

@@ -94,7 +94,7 @@
           data-testid="tab-assays"
           @click="activeTab = 'assays'"
         >
-          宿主裂解谱 / EOP ({{ hostAssays.length }})
+          裂解关联 / EOP ({{ lysisLinks.as_phage.length + lysisLinks.as_host.length }})
         </button>
         <button
           type="button"
@@ -304,7 +304,85 @@
 
         <!-- Tab 2: 宿主裂解谱 / EOP -->
         <div v-else-if="!isEditing && activeTab === 'assays'" class="asset-tab-panel" data-testid="panel-assays">
-          <div class="inline-asset-form">
+          <div v-if="isLysisRelevant" class="lysis-link-panel">
+            <div class="lysis-link-head">
+              <h4 class="section-label">裂解关联（双向）</h4>
+              <button
+                type="button"
+                class="btn-save"
+                data-testid="lysis-link-open-btn"
+                @click="openLysisLinkDialog"
+              >
+                登记 / 编辑裂解关联
+              </button>
+            </div>
+            <div class="lysis-summary">
+              <span class="lysis-stat">
+                本对象裂解 {{ lysisLinks.as_phage.length }} · 被裂解 {{ lysisLinks.as_host.length }}
+              </span>
+              <span class="lysis-tip">支持检索多选、已关联回显去重，并可编辑或解除关联</span>
+            </div>
+            <div v-if="lysisLinksLoading" class="gene-empty">正在加载裂解关联...</div>
+            <div
+              v-else-if="lysisLinks.as_phage.length === 0 && lysisLinks.as_host.length === 0"
+              class="gene-empty"
+              data-testid="lysis-link-empty"
+            >
+              暂无裂解关联，点击右上角登记或解除
+            </div>
+            <template v-else>
+              <div
+                v-for="link in lysisLinks.as_phage"
+                :key="`phage-${link.assay_id}`"
+                class="lysis-link-row"
+                data-testid="lysis-link-row-phage"
+              >
+                <div class="lysis-link-info">
+                  <span class="lysis-direction">裂解</span>
+                  <span class="gene-name">{{ link.partner_name }}</span>
+                  <span v-if="link.partner_sample_code" class="lysis-code">{{ link.partner_sample_code }}</span>
+                  <span v-if="link.partner_species" class="lysis-species">{{ link.partner_species }}</span>
+                  <span class="asset-chip score">Score: {{ link.lysis_score }}</span>
+                  <span v-if="link.eop !== null && link.eop !== undefined" class="asset-chip">EOP: {{ link.eop }}</span>
+                  <span v-if="link.notes" class="lysis-notes">{{ link.notes }}</span>
+                </div>
+                <button
+                  type="button"
+                  class="btn-gene-del"
+                  data-testid="lysis-link-unlink-btn"
+                  @click="handleDeleteLysisLink(link.assay_id, link.partner_name)"
+                >
+                  解除
+                </button>
+              </div>
+              <div
+                v-for="link in lysisLinks.as_host"
+                :key="`host-${link.assay_id}`"
+                class="lysis-link-row"
+                data-testid="lysis-link-row-host"
+              >
+                <div class="lysis-link-info">
+                  <span class="lysis-direction host">被裂解</span>
+                  <span class="gene-name">{{ link.partner_name }}</span>
+                  <span v-if="link.partner_sample_code" class="lysis-code">{{ link.partner_sample_code }}</span>
+                  <span v-if="link.partner_species" class="lysis-species">{{ link.partner_species }}</span>
+                  <span class="asset-chip score">Score: {{ link.lysis_score }}</span>
+                  <span v-if="link.eop !== null && link.eop !== undefined" class="asset-chip">EOP: {{ link.eop }}</span>
+                  <span v-if="link.notes" class="lysis-notes">{{ link.notes }}</span>
+                </div>
+                <button
+                  type="button"
+                  class="btn-gene-del"
+                  data-testid="lysis-link-unlink-btn"
+                  @click="handleDeleteLysisLink(link.assay_id, link.partner_name)"
+                >
+                  解除
+                </button>
+              </div>
+            </template>
+          </div>
+
+          <div v-if="isPhageRecord" class="inline-asset-form">
             <h4 class="section-label">录入宿主裂解谱测定</h4>
             <div class="asset-form-grid">
               <div class="mini-group">
@@ -386,39 +464,7 @@
               </button>
             </div>
           </div>
-
-          <div class="asset-list">
-            <div v-if="assaysLoading" class="gene-empty">正在加载宿主谱测定记录...</div>
-            <div v-else-if="hostAssays.length === 0" class="gene-empty">暂无宿主裂解谱测定记录</div>
-            <div v-for="assay in hostAssays" :key="assay.id" class="asset-item" data-testid="assay-row">
-              <div class="asset-item-main">
-                <div class="asset-item-title">
-                  <span class="gene-name">{{ assay.host_name }}</span>
-                  <span class="asset-chip">{{ assay.assay_type }}</span>
-                  <span class="asset-chip score">Score: {{ assay.lysis_score }}</span>
-                  <span v-if="assay.eop !== null && assay.eop !== undefined" class="asset-chip">EOP: {{ assay.eop }}</span>
-                </div>
-                <div class="asset-item-sub">
-                  <span v-if="assay.host_species">物种: {{ assay.host_species }}</span>
-                  <span v-if="assay.plaque_diameter_mm !== null && assay.plaque_diameter_mm !== undefined">
-                    噬斑: {{ assay.plaque_diameter_mm }} mm
-                  </span>
-                  <span v-if="assay.halo_diameter_mm !== null && assay.halo_diameter_mm !== undefined">
-                    晕环: {{ assay.halo_diameter_mm }} mm
-                  </span>
-                  <span v-if="assay.notes">{{ assay.notes }}</span>
-                </div>
-              </div>
-              <button
-                type="button"
-                class="btn-gene-del"
-                data-testid="assay-delete-btn"
-                @click="handleDeleteAssay(assay.id)"
-              >
-                删除
-              </button>
-            </div>
-          </div>
+          <div v-else-if="!isLysisRelevant" class="gene-empty">当前样本类型不支持噬菌体 ⇄ 菌株裂解关联登记</div>
         </div>
 
         <!-- Tab 3: 传代批次与效价 -->
@@ -683,11 +729,12 @@
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { useStrainStore, type StrainRecord } from '../../stores/strain'
 import { parseTubeSlotLabels } from '../../stores/strain/freezerNaming'
 import { formatTiterScientific } from '../../utils/titerFormat'
-import { pickDefaultLabelTemplateId } from '../../stores/strain/sampleTypeUtils'
+import { isBacteriaType, isPhageType, pickDefaultLabelTemplateId } from '../../stores/strain/sampleTypeUtils'
 import { strainRecordsToLabelRecords } from '../../views/Strain/modules/labelPrint/engine/recordMapper'
 import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
 import BaseMetadataForm from './forms/BaseMetadataForm.vue'
@@ -706,6 +753,11 @@ import {
 const props = defineProps<{
   record: StrainRecord
 }>()
+
+const isPhageRecord = computed(() => isPhageType(props.record.sampleType))
+const isLysisRelevant = computed(
+  () => isPhageType(props.record.sampleType) || isBacteriaType(props.record.sampleType),
+)
 
 const emit = defineEmits<{
   (e: 'close'): void
@@ -760,8 +812,9 @@ const {
   associatedSequences,
   resolvedSequenceText,
   dispatchingTarget,
-  hostAssays,
-  assaysLoading,
+  lysisLinks,
+  lysisLinksLoading,
+  openLysisLinkDialog,
   newAssay,
   sampleBatches,
   batchesLoading,
@@ -790,7 +843,7 @@ const {
   handleDeleteGene,
   copySeq,
   handleSaveAssay,
-  handleDeleteAssay,
+  handleDeleteLysisLink,
   handleSaveBatch,
   handleDeleteBatch,
   handleDeleteLink,
@@ -941,4 +994,17 @@ const {
 .asset-chip { font-size: 0.7rem; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: #f1f5f9; color: #475569; }
 .asset-chip.score { background: #dcfce7; color: #166534; }
 .asset-chip.status { background: #dbeafe; color: #1e40af; }
+
+.lysis-link-panel { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+.lysis-link-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.lysis-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; }
+.lysis-stat { font-size: 0.8rem; font-weight: 700; color: #334155; }
+.lysis-tip { font-size: 0.72rem; color: #94a3b8; }
+.lysis-link-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc; }
+.lysis-link-info { flex: 1; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.lysis-direction { font-size: 0.68rem; font-weight: 800; padding: 2px 7px; border-radius: 999px; background: #ede9fe; color: #5b21b6; }
+.lysis-direction.host { background: #dcfce7; color: #166534; }
+.lysis-code { font-size: 0.72rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #475569; }
+.lysis-species { font-size: 0.74rem; color: #64748b; font-style: italic; }
+.lysis-notes { font-size: 0.72rem; color: #94a3b8; }
 </style>

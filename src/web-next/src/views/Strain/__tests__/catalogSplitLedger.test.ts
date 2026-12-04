@@ -162,10 +162,11 @@ describe('菌株与噬菌体分离式台账及多端导入适配测试', () => {
     expect(wrapper.text()).not.toContain('HJPV0001')
     expect(wrapper.text()).toContain('菌株编号')
 
-    // 切换到噬菌体台账视图并联动路由
+    // 切换到噬菌体台账视图：仅切换工作台内台账模式，不得跳转路由
     await wrapper.find('[data-testid="ledger-tab-phage"]').trigger('click')
     await flushPromises()
-    expect(router.currentRoute.value.path).toBe('/strain/phage-catalog')
+    expect(router.currentRoute.value.path).toBe('/strain/catalog')
+    expect(wrapper.find('[data-testid="ledger-tab-phage"]').classes()).toContain('active')
     expect(wrapper.text()).toContain('噬菌体编号')
     expect(wrapper.text()).toContain('最适宿主菌')
     expect(wrapper.text()).toContain('最高效价')
@@ -193,8 +194,18 @@ describe('菌株与噬菌体分离式台账及多端导入适配测试', () => {
     expect(strain.labelPrintContext?.records[0]?.host).toBe('HJBV0005')
     expect(strain.labelPrintContext?.records[0]?.titer).toBe('2E+10')
 
-    // 切到全部样本视图应汇总展示
+    // 切到「全部」/其他样本视图应汇总展示，同样不得跳转路由、不得丢失检索条件
+    strain.setSearchFilter('keyword', 'HP-002')
+    await flushPromises()
     await wrapper.find('[data-testid="ledger-tab-all"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/strain/catalog')
+    expect(wrapper.find('[data-testid="ledger-tab-all"]').classes()).toContain('active')
+    expect(strain.searchFilters.keyword).toBe('HP-002')
+    expect(wrapper.text()).toContain('HJPV0002')
+    expect(wrapper.text()).not.toContain('HJBV0001')
+
+    strain.resetFilters()
     await flushPromises()
     expect(wrapper.text()).toContain('HJBV0001')
     expect(wrapper.text()).toContain('HJPV0001')

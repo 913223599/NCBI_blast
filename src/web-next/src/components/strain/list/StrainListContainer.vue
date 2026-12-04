@@ -34,6 +34,7 @@
           :sort-order="strainStore.searchFilters.sortOrder"
           :is-all-selected="isAllSelected"
           :is-indeterminate="isIndeterminate"
+          :lysis-summary="strainStore.lysisLinkSummary"
           @rowClick="handleRowClick"
           @toggleSelect="handleToggleSelect"
           @toggleSelectAll="handleToggleSelectAll"
@@ -42,6 +43,7 @@
           @printRow="handlePrintRow"
           @deleteRow="handleDeleteRow"
           @locateSample="handleLocateSample"
+          @openLysisLink="handleOpenLysisLink"
           @sort="key => strainStore.toggleSort(key)"
         />
         
@@ -134,6 +136,15 @@ watch(
       strainStore.setSearchFilter('sampleType', '')
     }
   },
+)
+
+// 列表裂解关联计数：记录集变化（入库/删除/远端同步）后重新汇总
+watch(
+  () => strainStore.records.length,
+  () => {
+    void strainStore.loadLysisLinkSummary()
+  },
+  { immediate: true },
 )
 
 function matchesLedgerMode(record: StrainRecord): boolean {
@@ -285,6 +296,14 @@ function handleRowClick(record: StrainRecord) {
 
 function handleViewDetail(record: StrainRecord) {
   strainStore.setActiveRecord(record)
+}
+
+function handleOpenLysisLink(record: StrainRecord) {
+  strainStore.openLysisLinkDialog({
+    recordId: record.id,
+    recordName: record.sampleCode || record.name,
+    recordType: record.sampleType,
+  })
 }
 
 function handleLocateSample(record: StrainRecord): void {

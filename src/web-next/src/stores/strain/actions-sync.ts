@@ -48,7 +48,7 @@ interface SyncEventPayload {
 
 export function useSyncActions(
   state: SyncActionState,
-  recordsActions: { applyFilters: () => void },
+  recordsActions: { applyFilters: () => void; loadLysisLinkSummary?: () => Promise<unknown> },
   freezerActions?: { refreshFreezerOccupancy?: (shouldSave?: boolean) => void }
 ) {
   const {
@@ -193,6 +193,11 @@ export function useSyncActions(
         } else {
           _log.debug('[Sync] 本地正在写入，跳过本次后端信号拦截')
         }
+      }
+
+      // 裂解关联变更后同步刷新列表汇总计数（详情/弹窗自行回刷明细）
+      if (type === 'data_updated' && data.module === 'biobank_matching') {
+        void recordsActions.loadLysisLinkSummary?.()
       }
     })
   }

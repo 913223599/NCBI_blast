@@ -826,6 +826,410 @@ class MatchingStore:
             "records": created_records,
         }
 
+    # ─── 噬菌体 ⇄ 菌株裂解双向关联 (phage_host_assays) ──────────
+
+    @staticmethod
+    def _normalize_lysis_anchor_type(value: Any) -> str:
+        """将前端/接口传入的发起方类型收敛为 phage / strain。"""
+        raw = str(value or "").strip().lower()
+        if raw in {"phage", "phages", "噬菌体"}:
+            return "phage"
+        if raw in {"strain", "host", "bacteria", "菌株", "宿主菌", "宿主"}:
+            return "strain"
+        return ""
+
+    @staticmethod
+    def _fetch_record_rows(conn: sqlite3.Connection, record_ids: Sequence[str]) -> Dict[str, sqlite3.Row]:
+        """批量读取 records 展示字段，供裂解关联补全对端名称与物种。"""
+        cleaned = sorted({str(rid).strip() for rid in record_ids if rid and str(rid).strip()})
+        out: Dict[str, sqlite3.Row] = {}
+        for idx in range(0, len(cleaned), 500):
+            chunk = cleaned[idx : idx + 500]
+            placeholders = ", ".join(["?"] * len(chunk))
+            rows = conn.execute(
+                f"SELECT id, name, sample_code, species, sample_type, strain, accession "
+                f"FROM records WHERE id IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                out[str(row["id"])] = row
+        return out
+
+    @staticmethod
+    def _lysis_link_item(
+        row: sqlite3.Row,
+        *,
+        direction: str,
+        records: Mapping[str, sqlite3.Row],
+    ) -> Dict[str, Any]:
+        """将一条测定行投影为「裂解 / 被裂解」双向关联条目。"""
+        if direction == "as_phage":
+            partner_id = str(row["host_strain_id"] or "").strip() or None
+            partner_name = str(row["host_name"] or "").strip()
+            partner_species = row["host_species"]
+            partner_type = "bacteria"
+        else:
+            partner_id = str(row["phage_sample_id"] or "").strip() or None
+            partner_name = str(row["phage_name"] or "").strip()
+            partner_species = None
+            partner_type = "phage"
+
+        partner_record = records.get(partner_id) if partner_id else None
+        partner_sample_code = None
+        partner_strain = None
+        if partner_record is not None:
+            partner_name = partner_name or str(partner_record["name"] or "")
+            partner_species = partner_species or partner_record["species"]
+            partner_sample_code = partner_record["sample_code"]
+            partner_strain = partner_record["strain"]
+
+        return {
+            "assay_id": row["id"],
+            "direction": direction,
+            "partner_id": partner_id,
+            "partner_name": partner_name or partner_id or "-",
+            "partner_species": partner_species,
+            "partner_sample_code": partner_sample_code,
+            "partner_strain": partner_strain,
+            "partner_type": partner_type,
+            "phage_sample_id": row["phage_sample_id"],
+            "phage_name": row["phage_name"],
+            "host_strain_id": row["host_strain_id"],
+            "host_name": row["host_name"],
+            "assay_type": row["assay_type"],
+            "lysis_score": row["lysis_score"],
+            "spot_grade": row["spot_grade"],
+            "eop": row["eop"],
+            "assay_date": row["assay_date"],
+            "operator": row["operator"],
+            "notes": row["notes"],
+            "panel_id": row["panel_id"],
+            "source_type": row["source_type"] or "manual",
+            "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _group_lysis_rows(
+        rows: Sequence[sqlite3.Row],
+        *,
+        direction: str,
+        records: Mapping[str, sqlite3.Row],
+    ) -> List[Dict[str, Any]]:
+        """同一对端存在复孔/多面板测定时聚合为一条关联，保留最新一条可编辑。"""
+        grouped: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            item = MatchingStore._lysis_link_item(row, direction=direction, records=records)
+            key = item["partner_id"] or f"name:{str(item['partner_name']).strip().lower()}"
+            current = grouped.get(key)
+            if current is None:
+                item["assay_count"] = 1
+                item["assay_ids"] = [item["assay_id"]]
+                grouped[key] = item
+            else:
+                current["assay_count"] += 1
+                current["assay_ids"].append(item["assay_id"])
+        return list(grouped.values())
+
+    def list_lysis_links(self, record_id: str) -> Dict[str, Any]:
+        """查询某记录的双向裂解关联：它裂解了哪些菌株 / 被哪些噬菌体裂解。"""
+        rid = str(record_id or "").strip()
+        if not rid:
+            raise ValueError("缺少记录 ID (record_id)")
+
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM phage_host_assays
+                WHERE phage_sample_id = ? OR host_strain_id = ?
+                ORDER BY updated_at DESC, created_at DESC
+                """,
+                (rid, rid),
+            ).fetchall()
+            partner_ids: List[str] = []
+            for row in rows:
+                if str(row["phage_sample_id"] or "").strip() == rid:
+                    partner_ids.append(str(row["host_strain_id"] or "").strip())
+                else:
+                    partner_ids.append(str(row["phage_sample_id"] or "").strip())
+            records = self._fetch_record_rows(conn, partner_ids)
+            as_phage = self._group_lysis_rows(
+                [r for r in rows if str(r["phage_sample_id"] or "").strip() == rid],
+                direction="as_phage",
+                records=records,
+            )
+            as_host = self._group_lysis_rows(
+                [r for r in rows if str(r["host_strain_id"] or "").strip() == rid],
+                direction="as_host",
+                records=records,
+            )
+
+        return {
+            "record_id": rid,
+            "as_phage": as_phage,
+            "as_host": as_host,
+            "count": len(as_phage) + len(as_host),
+        }
+
+    def get_lysis_link_summary(self) -> Dict[str, Any]:
+        """按记录统计裂解/被裂解关联数量，供台账列表与详情页同步展示。"""
+        with closing(self._connect()) as conn:
+            as_phage: Dict[str, int] = {}
+            for row in conn.execute(
+                """
+                SELECT phage_sample_id AS rid,
+                       COUNT(DISTINCT COALESCE(NULLIF(TRIM(host_strain_id), ''), LOWER(TRIM(host_name)))) AS cnt
+                FROM phage_host_assays
+                WHERE TRIM(COALESCE(phage_sample_id, '')) <> ''
+                GROUP BY phage_sample_id
+                """
+            ).fetchall():
+                as_phage[str(row["rid"])] = int(row["cnt"] or 0)
+
+            as_host: Dict[str, int] = {}
+            for row in conn.execute(
+                """
+                SELECT host_strain_id AS rid, COUNT(DISTINCT phage_sample_id) AS cnt
+                FROM phage_host_assays
+                WHERE TRIM(COALESCE(host_strain_id, '')) <> ''
+                  AND host_strain_id NOT LIKE 'ext:%'
+                GROUP BY host_strain_id
+                """
+            ).fetchall():
+                as_host[str(row["rid"])] = int(row["cnt"] or 0)
+
+        return {
+            "as_phage": as_phage,
+            "as_host": as_host,
+            "total_links": sum(as_phage.values()),
+        }
+
+    def save_lysis_links(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        """登记或编辑「噬菌体裂解菌株」关联，按 phage+host 对去重后落盘。"""
+        anchor_type = self._normalize_lysis_anchor_type(_pick(payload, "anchor_type", "anchorType"))
+        anchor_id = str(_pick(payload, "anchor_record_id", "anchorRecordId", default="") or "").strip()
+        targets = _pick(payload, "targets", default=[]) or []
+
+        if not anchor_type:
+            raise ValueError("缺少有效的发起方类型 (anchor_type)")
+        if not anchor_id:
+            raise ValueError("缺少发起方记录 ID (anchor_record_id)")
+        if not isinstance(targets, (list, tuple)):
+            raise ValueError("目标列表格式不正确 (targets)")
+
+        now = datetime.now().isoformat()
+        today = now[:10]
+        created_count = 0
+        updated_count = 0
+        skipped: List[Dict[str, Any]] = []
+        saved_ids: List[str] = []
+        seen_targets: set[str] = set()
+
+        with closing(self._connect()) as conn:
+            cursor = conn.cursor()
+            target_ids = [
+                str(_pick(t, "record_id", "recordId", "partner_id", "partnerId", default="") or "").strip()
+                for t in targets
+                if isinstance(t, Mapping)
+            ]
+            records = self._fetch_record_rows(conn, [anchor_id, *target_ids])
+            if anchor_id not in records:
+                raise ValueError(f"发起方记录不存在: {anchor_id}")
+
+            for idx, raw_target in enumerate(targets):
+                if not isinstance(raw_target, Mapping):
+                    skipped.append({"index": idx, "reason": "目标记录格式不正确"})
+                    continue
+                target_id = str(
+                    _pick(raw_target, "record_id", "recordId", "partner_id", "partnerId", default="") or ""
+                ).strip()
+                if not target_id:
+                    skipped.append({"index": idx, "reason": "缺少目标记录 ID"})
+                    continue
+                if target_id == anchor_id:
+                    skipped.append({"index": idx, "record_id": target_id, "reason": "发起方与目标不能相同"})
+                    continue
+                if target_id in seen_targets:
+                    skipped.append({"index": idx, "record_id": target_id, "reason": "同一批次重复目标"})
+                    continue
+                if target_id not in records:
+                    skipped.append({"index": idx, "record_id": target_id, "reason": "目标记录不存在"})
+                    continue
+                seen_targets.add(target_id)
+
+                if anchor_type == "phage":
+                    phage_id, host_id = anchor_id, target_id
+                else:
+                    phage_id, host_id = target_id, anchor_id
+
+                phage_record = records[phage_id]
+                host_record = records[host_id]
+                phage_name = str(phage_record["name"] or phage_record["sample_code"] or phage_id).strip()
+                host_name = str(host_record["name"] or host_record["sample_code"] or host_id).strip()
+                host_species = host_record["species"]
+
+                prior = cursor.execute(
+                    """
+                    SELECT * FROM phage_host_assays
+                    WHERE phage_sample_id = ? AND host_strain_id = ?
+                    ORDER BY updated_at DESC, created_at DESC LIMIT 1
+                    """,
+                    (phage_id, host_id),
+                ).fetchone()
+                if prior is None:
+                    explicit_id = str(_pick(raw_target, "assay_id", "assayId", default="") or "").strip()
+                    if explicit_id:
+                        prior = cursor.execute(
+                            "SELECT * FROM phage_host_assays WHERE id = ?", (explicit_id,)
+                        ).fetchone()
+                if prior is None:
+                    # 接管历史连接器按名称导入、尚未绑定实体的同类测定，避免重复登记
+                    prior = cursor.execute(
+                        """
+                        SELECT * FROM phage_host_assays
+                        WHERE phage_sample_id = ?
+                          AND (host_strain_id IS NULL OR TRIM(host_strain_id) = '' OR host_strain_id LIKE 'ext:%')
+                          AND LOWER(TRIM(host_name)) = LOWER(?)
+                        ORDER BY updated_at DESC, created_at DESC LIMIT 1
+                        """,
+                        (phage_id, host_name),
+                    ).fetchone()
+
+                item: Dict[str, Any] = {
+                    "phage_sample_id": phage_id,
+                    "phage_name": phage_name,
+                    "host_strain_id": host_id,
+                    "host_name": host_name,
+                    "host_species": host_species or (prior["host_species"] if prior else None),
+                    "assay_type": _pick(
+                        raw_target, "assay_type", "assayType",
+                        default=(prior["assay_type"] if prior else "spot"),
+                    ),
+                    "lysis_score": _pick(
+                        raw_target, "lysis_score", "lysisScore",
+                        default=(prior["lysis_score"] if prior else 3),
+                    ),
+                    "spot_grade": _pick(
+                        raw_target, "spot_grade", "spotGrade",
+                        default=(prior["spot_grade"] if prior else None),
+                    ),
+                    "eop": _pick(raw_target, "eop", default=(prior["eop"] if prior else None)),
+                    "notes": _pick(raw_target, "notes", default=(prior["notes"] if prior else None)),
+                    "assay_date": _pick(
+                        raw_target, "assay_date", "assayDate",
+                        default=(prior["assay_date"] if prior else today),
+                    ),
+                    "operator": _pick(raw_target, "operator", default=(prior["operator"] if prior else None)),
+                    "panel_id": _pick(
+                        raw_target, "panel_id", "panelId",
+                        default=(prior["panel_id"] if prior else None),
+                    ),
+                    "plaque_diameter_mm": _pick(
+                        raw_target, "plaque_diameter_mm", "plaqueDiameterMm",
+                        default=(prior["plaque_diameter_mm"] if prior else None),
+                    ),
+                    "halo_diameter_mm": _pick(
+                        raw_target, "halo_diameter_mm", "haloDiameterMm",
+                        default=(prior["halo_diameter_mm"] if prior else None),
+                    ),
+                    "moi": _pick(raw_target, "moi", default=(prior["moi"] if prior else None)),
+                    "condition": _pick(
+                        raw_target, "condition", "condition_json",
+                        default=(prior["condition_json"] if prior else None),
+                    ),
+                    "replicate_index": _pick(
+                        raw_target, "replicate_index", "replicateIndex",
+                        default=(prior["replicate_index"] if prior else 1),
+                    ),
+                    "growth_inhibition_pct": _pick(
+                        raw_target, "growth_inhibition_pct", "growthInhibitionPct",
+                        default=(prior["growth_inhibition_pct"] if prior else None),
+                    ),
+                    "auc_ratio": _pick(
+                        raw_target, "auc_ratio", "aucRatio",
+                        default=(prior["auc_ratio"] if prior else None),
+                    ),
+                    "od_curve": _pick(
+                        raw_target, "od_curve", "od_curve_json",
+                        default=(prior["od_curve_json"] if prior else None),
+                    ),
+                    "source_type": prior["source_type"] if prior else "manual_link",
+                    "source_connector_id": prior["source_connector_id"] if prior else None,
+                    "external_row_key": prior["external_row_key"] if prior else None,
+                    "synced_at": prior["synced_at"] if prior else None,
+                    "is_verified": True,
+                }
+                if prior is not None:
+                    item["id"] = str(prior["id"])
+                    item["created_at"] = prior["created_at"]
+
+                prepared = self._prepare_assay_params(item, default_panel_id=None, now=now, cursor=cursor)
+                if prepared is None:
+                    skipped.append({"index": idx, "record_id": target_id, "reason": "缺少有效的噬菌体或宿主名称"})
+                    continue
+                _, assay_id, params = prepared
+                cursor.execute(
+                    """
+                    INSERT OR REPLACE INTO phage_host_assays (
+                        id, phage_sample_id, host_strain_id, host_name, host_species,
+                        assay_type, lysis_score, eop, spot_grade, plaque_diameter_mm,
+                        halo_diameter_mm, moi, assay_date, operator, notes,
+                        created_at, updated_at,
+                        panel_id, phage_name, condition_json, replicate_index,
+                        growth_inhibition_pct, auc_ratio, od_curve_json,
+                        source_type, source_connector_id, external_row_key,
+                        synced_at, is_verified
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    params,
+                )
+                saved_ids.append(assay_id)
+                if prior is not None:
+                    updated_count += 1
+                else:
+                    created_count += 1
+
+            conn.commit()
+            saved_items: List[Dict[str, Any]] = []
+            for aid in saved_ids:
+                row = cursor.execute("SELECT * FROM phage_host_assays WHERE id = ?", (aid,)).fetchone()
+                if row:
+                    saved_items.append(self._row_to_assay(row))
+
+        return {
+            "anchor_type": anchor_type,
+            "anchor_record_id": anchor_id,
+            "created_count": created_count,
+            "updated_count": updated_count,
+            "skipped_count": len(skipped),
+            "skipped": skipped,
+            "items": saved_items,
+        }
+
+    def delete_lysis_link(self, assay_id: str) -> bool:
+        """解除一条裂解关联；同一 phage+host 对的复孔测定一并清理。"""
+        aid = str(assay_id or "").strip()
+        if not aid:
+            return False
+
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT phage_sample_id, host_strain_id FROM phage_host_assays WHERE id = ?", (aid,)
+            ).fetchone()
+            if row is None:
+                return False
+            phage_id = str(row["phage_sample_id"] or "").strip()
+            host_id = str(row["host_strain_id"] or "").strip()
+            if phage_id and host_id:
+                cursor = conn.execute(
+                    "DELETE FROM phage_host_assays WHERE phage_sample_id = ? AND host_strain_id = ?",
+                    (phage_id, host_id),
+                )
+            else:
+                cursor = conn.execute("DELETE FROM phage_host_assays WHERE id = ?", (aid,))
+            conn.commit()
+            return cursor.rowcount > 0
+
     @staticmethod
     def _backfill_assays_for_created_record(
         conn: sqlite3.Connection,

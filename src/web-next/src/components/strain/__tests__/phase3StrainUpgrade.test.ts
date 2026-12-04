@@ -227,6 +227,25 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
     expect(saved.metadata.titerUnit).toBe('PFU/mL')
   })
 
+  it('SampleEntryDialog 以 defaultSampleType 预置类型时应正常初始化模板与编码类别（防常量暂时性死区）', async () => {
+    const strain = useStrainStore()
+
+    // CatalogModule 以 default-sample-type="Phage" 打开弹窗，setup 顶层即会解析编码类别
+    const wrapper = mount(SampleEntryDialog, {
+      props: { logicalMode: true, defaultSampleType: 'Phage' },
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="entry-sample-type-select"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="entry-name-input"]').setValue('Phage-Preset-01')
+    await wrapper.find('button.btn-confirm').trigger('click')
+    await flushPromises()
+
+    expect(strain.records.length).toBe(1)
+    expect(strain.records[0]!.sampleType).toBe('Phage')
+    expect(strain.records[0]!.codeCategory).toBe('P')
+  })
+
   it('useBatchImport 类型嗅探优先识别 Phage 且补全列映射，ImportTemplateManager 消除 Phage 重复宿主列', async () => {
     // 嗅探优先级：同时有 titer 和 hoststrain/lifestyle/burstsize/latentperiod 时优先识别为 Phage
     expect(detectSampleTypeFromHeaders(['name', 'titer', 'hostStrain', 'lifestyle'])).toBe('Phage')

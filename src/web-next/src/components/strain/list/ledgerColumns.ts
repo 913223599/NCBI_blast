@@ -20,6 +20,7 @@ export interface LedgerColumnVisibility {
   phageFeatures: boolean
   collectionDate: boolean
   location: boolean
+  lysisLink: boolean
   accession: boolean
   name: boolean
   sequenceType: boolean
@@ -47,6 +48,7 @@ export function createColumnVisibilityForMode(mode: LedgerMode): LedgerColumnVis
       phageFeatures: true,
       collectionDate: true,
       location: true,
+      lysisLink: true,
       accession: false,
       name: false,
       sequenceType: false,
@@ -68,6 +70,7 @@ export function createColumnVisibilityForMode(mode: LedgerMode): LedgerColumnVis
       phageFeatures: false,
       collectionDate: true,
       location: true,
+      lysisLink: true,
       accession: false,
       name: false,
       sequenceType: false,
@@ -88,6 +91,7 @@ export function createColumnVisibilityForMode(mode: LedgerMode): LedgerColumnVis
     phageFeatures: false,
     collectionDate: true,
     location: true,
+    lysisLink: true,
     accession: false,
     name: false,
     sequenceType: false,
@@ -110,6 +114,7 @@ export function getColumnOptionsForMode(mode: LedgerMode): LedgerColumnOption[] 
       { key: 'country', label: '地区' },
       { key: 'collectionDate', label: '入库时间' },
       { key: 'location', label: '保存位置' },
+      { key: 'lysisLink', label: '裂解关联' },
       { key: 'accession', label: 'NCBI 登录号' },
       { key: 'name', label: '名称' },
       { key: 'sequenceType', label: '序列类型' },
@@ -126,6 +131,7 @@ export function getColumnOptionsForMode(mode: LedgerMode): LedgerColumnOption[] 
     { key: 'host', label: '宿主' },
     { key: 'collectionDate', label: '入库时间' },
     { key: 'location', label: '保存位置' },
+    { key: 'lysisLink', label: '裂解关联' },
     { key: 'accession', label: 'NCBI 登录号' },
     { key: 'name', label: '名称' },
     { key: 'sequenceType', label: '序列类型' },

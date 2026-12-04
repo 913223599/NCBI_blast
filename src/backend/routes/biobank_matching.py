@@ -211,6 +211,56 @@ async def save_assay_od_curve(
     return {"success": True, "item": updated}
 
 
+# ─── 噬菌体 ⇄ 菌株裂解双向关联 ─────────────────────────
+
+
+@router.get("/matching/links")
+async def list_matching_lysis_links(record_id: str = Query(..., min_length=1)) -> Dict[str, Any]:
+    """查询某噬菌体/菌株记录的双向裂解关联（裂解 / 被裂解）。"""
+    try:
+        result = await run_in_threadpool(lambda: get_matching_store().list_lysis_links(record_id))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"success": True, **result}
+
+
+@router.get("/matching/links/summary")
+async def get_matching_lysis_link_summary() -> Dict[str, Any]:
+    """统计各记录的裂解/被裂解关联数量，供台账列表同步展示。"""
+    result = await run_in_threadpool(lambda: get_matching_store().get_lysis_link_summary())
+    return {"success": True, **result}
+
+
+@router.post("/matching/links/batch")
+async def batch_save_matching_lysis_links(
+    req: Dict[str, Any],
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    """登记或编辑噬菌体与菌株之间的裂解关联（按 phage+host 对去重）。"""
+    payload = _unwrap_payload(req)
+    try:
+        result = await run_in_threadpool(lambda: get_matching_store().save_lysis_links(payload))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
+    await broadcaster.broadcast("data_updated", {"module": "biobank_matching"}, exclude_id=x_client_id)
+    return {"success": True, **result}
+
+
+@router.delete("/matching/links/{assay_id}")
+async def delete_matching_lysis_link(
+    assay_id: str,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    """解除一条裂解关联。"""
+    deleted = await run_in_threadpool(lambda: get_matching_store().delete_lysis_link(assay_id))
+    if deleted:
+        await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
+        await broadcaster.broadcast("data_updated", {"module": "biobank_matching"}, exclude_id=x_client_id)
+    return {"success": deleted, "id": assay_id}
+
+
 # ─── 实体解析、一键入库与覆盖率鸡尾酒推荐 ───────────────────
 
 

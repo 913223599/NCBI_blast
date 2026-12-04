@@ -11,8 +11,12 @@ import type {
 import type {
   HostAssayMatrixData,
   HostAssayRecord,
+  LysisLinkBundle,
+  LysisLinkSummary,
   SampleAnalysisLink,
   SampleBatchRecord,
+  SaveLysisLinksPayload,
+  SaveLysisLinksResult,
   StrainRecord,
   StrainRecordDetail,
 } from './types'
@@ -685,6 +689,76 @@ export function useRecordsActions(state: StrainState) {
     }
   }
 
+  async function loadLysisLinks(recordId: string): Promise<LysisLinkBundle | null> {
+    if (!recordId) return null
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.listLysisLinks !== 'function') return null
+      const res = await bridge.listLysisLinks(recordId)
+      if (res && res.success === false) {
+        logger.warn('查询裂解关联失败:', res.error)
+        return null
+      }
+      return {
+        record_id: res?.record_id || recordId,
+        as_phage: res?.as_phage || [],
+        as_host: res?.as_host || [],
+        count: Number(res?.count || 0),
+      }
+    } catch (err) {
+      logger.error('查询裂解关联异常:', err)
+      return null
+    }
+  }
+
+  async function loadLysisLinkSummary(): Promise<LysisLinkSummary | null> {
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.getLysisLinkSummary !== 'function') return null
+      const res = await bridge.getLysisLinkSummary()
+      if (res && res.success === false) {
+        logger.warn('查询裂解关联汇总失败:', res.error)
+        return null
+      }
+      const summary: LysisLinkSummary = {
+        as_phage: res?.as_phage || {},
+        as_host: res?.as_host || {},
+        total_links: Number(res?.total_links || 0),
+      }
+      state.lysisLinkSummary.value = summary
+      return summary
+    } catch (err) {
+      logger.error('查询裂解关联汇总异常:', err)
+      return null
+    }
+  }
+
+  async function saveLysisLinks(payload: SaveLysisLinksPayload): Promise<SaveLysisLinksResult | null> {
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.saveLysisLinks !== 'function') return null
+      const res = await bridge.saveLysisLinks(payload)
+      if (res?.success) return res
+      logger.warn('保存裂解关联失败:', res?.error)
+      return null
+    } catch (err) {
+      logger.error('保存裂解关联异常:', err)
+      return null
+    }
+  }
+
+  async function deleteLysisLink(assayId: string): Promise<boolean> {
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.deleteLysisLink !== 'function') return false
+      const res = await bridge.deleteLysisLink(assayId)
+      return Boolean(res?.success)
+    } catch (err) {
+      logger.error('解除裂解关联异常:', err)
+      return false
+    }
+  }
+
   async function fetchHostAssayMatrix(params?: GetHostAssayMatrixParams): Promise<HostAssayMatrixData | null> {
     try {
       const bridge = getBridge()
@@ -812,6 +886,10 @@ export function useRecordsActions(state: StrainState) {
     loadHostAssays,
     saveHostAssay,
     deleteHostAssay,
+    loadLysisLinks,
+    loadLysisLinkSummary,
+    saveLysisLinks,
+    deleteLysisLink,
     fetchHostAssayMatrix,
     loadAnalysisLinks,
     saveAnalysisLink,

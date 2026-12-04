@@ -167,6 +167,88 @@ export interface AutoCreateEntitiesResponse {
   created_records: Array<{ id: string; name: string; role: string }>
 }
 
+/** 噬菌体 ⇄ 菌株裂解关联条目（同一测定行的双向投影） */
+export interface LysisLinkItem {
+  assay_id: string
+  direction: 'as_phage' | 'as_host'
+  partner_id: string | null
+  partner_name: string
+  partner_species: string | null
+  partner_sample_code: string | null
+  partner_strain: string | null
+  partner_type: 'phage' | 'bacteria'
+  phage_sample_id: string
+  phage_name: string | null
+  host_strain_id: string | null
+  host_name: string
+  assay_type: string
+  lysis_score: number
+  spot_grade: string | null
+  eop: number | null
+  assay_date: string | null
+  operator: string | null
+  notes: string | null
+  panel_id: string | null
+  source_type: string
+  updated_at: string | null
+  assay_count?: number
+  assay_ids?: string[]
+}
+
+export interface LysisLinkBundle {
+  success?: boolean
+  error?: string
+  record_id: string
+  as_phage: LysisLinkItem[]
+  as_host: LysisLinkItem[]
+  count: number
+}
+
+export interface LysisLinkSummary {
+  success?: boolean
+  error?: string
+  as_phage: Record<string, number>
+  as_host: Record<string, number>
+  total_links: number
+}
+
+export interface LysisLinkTargetInput {
+  record_id: string
+  assay_id?: string | null
+  lysis_score?: number | null
+  spot_grade?: string | null
+  eop?: number | null
+  notes?: string | null
+  assay_date?: string | null
+  operator?: string | null
+  panel_id?: string | null
+}
+
+export interface SaveLysisLinksPayload {
+  anchor_type: 'phage' | 'strain'
+  anchor_record_id: string
+  targets: LysisLinkTargetInput[]
+}
+
+export interface SaveLysisLinksResult {
+  success?: boolean
+  error?: string
+  anchor_type?: string
+  anchor_record_id?: string
+  created_count?: number
+  updated_count?: number
+  skipped_count?: number
+  skipped?: Array<{ index: number; record_id?: string; reason: string }>
+  items?: MatchingAssayItem[]
+}
+
+/** 发起裂解关联登记时自动带入的当前对象 */
+export interface LysisLinkContext {
+  recordId: string
+  recordName?: string
+  recordType?: string
+}
+
 export interface PhageCoverageStat {
   phage_id: string
   phage_name: string
@@ -367,6 +449,24 @@ export const biobankMatchingDomain = {
     control_points?: OdCurvePoint[] | null
   }): Promise<{ success?: boolean; item?: MatchingAssayItem; error?: string }> {
     return await apiPost('/api/biobank/matching/assays/od-curve', payload)
+  },
+
+  async listLysisLinks(recordId: string): Promise<LysisLinkBundle> {
+    return await apiGet<LysisLinkBundle>(
+      `/api/biobank/matching/links${buildQuery({ record_id: recordId })}`
+    )
+  },
+
+  async getLysisLinkSummary(): Promise<LysisLinkSummary> {
+    return await apiGet<LysisLinkSummary>('/api/biobank/matching/links/summary')
+  },
+
+  async saveLysisLinks(payload: SaveLysisLinksPayload): Promise<SaveLysisLinksResult> {
+    return await apiPost<SaveLysisLinksResult>('/api/biobank/matching/links/batch', payload)
+  },
+
+  async deleteLysisLink(assayId: string): Promise<{ success?: boolean; id?: string; error?: string }> {
+    return await apiDelete(`/api/biobank/matching/links/${encodeURIComponent(assayId)}`)
   },
 
   async resolveMatchingEntities(panelId?: string | null): Promise<ResolveEntitiesResponse> {
