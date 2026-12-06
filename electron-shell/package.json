@@ -1,6 +1,6 @@
 {
   "name": "ncbi-blast-electron-shell",
-  "version": "2.7.5",
+  "version": "2.7.6",
   "description": "NCBI Bio-Station — Electron Shell (Python Sidecar Architecture)",
   "main": "main.js",
   "scripts": {

@@ -473,12 +473,12 @@ def test_phage_label_print_template_adapter_and_placeholder_cleanup():
     assert len(expanded_payload) == 3
     assert expanded_payload[0]["sample_type"] == "Phage"
     assert expanded_payload[0]["host"] == "HJBV0008"
-    assert expanded_payload[0]["titer"] == "2e10"
+    assert expanded_payload[0]["titer"] == "2E+10"
     assert expanded_payload[0]["phage_original_code"] == "HP-01"
     assert "HJBV0008" in expanded_payload[0]["subtitle"]
     assert expanded_payload[0]["latin_name"] != ""
 
-    # 3. 台账 records 行映射应兜底 phageOriginalCode 并读取 host/titer
+    # 3. 台账 records 行映射应兜底 phageOriginalCode 并读取 host/titer（科学计数法格式化）
     strain_rows = [
         {
             "id": "rec_phage_1",
@@ -490,15 +490,33 @@ def test_phage_label_print_template_adapter_and_placeholder_cleanup():
             "position": "HJPV-AA-04~06",
             "collection_date": "2026-12-02",
             "metadata": '{"phageOriginalCode":"HP-02","optimalHostCode":"HJBV0005","maxTiter":"1e9","storageMedium":"4℃ SM"}',
-        }
+        },
+        {
+            "id": "rec_phage_2",
+            "sample_type": "Phage",
+            "sample_code": "HJPV0003",
+            "species": "Vibrio phage vB_VpaP_3",
+            "strain": "",
+            "host": "HJBV0006",
+            "position": "HJPV-AA-07~09",
+            "collection_date": "2026-12-02",
+            "metadata": '{"potency":"8800000000"}',
+        },
     ]
     mapped_rows = strain_records_to_label_records(strain_rows, expand_tubes=True)
-    assert len(mapped_rows) == 3
+    assert len(mapped_rows) == 6
     assert mapped_rows[0]["name"] == "Vibrio phage vB_VpaP_2"
     assert mapped_rows[0]["original_code"] == "HP-02"
     assert mapped_rows[0]["host"] == "HJBV0005"
-    assert mapped_rows[0]["titer"] == "1e9"
+    assert mapped_rows[0]["titer"] == "1E+9"
     assert mapped_rows[0]["storage_medium"] == "4℃ SM"
+    assert mapped_rows[3]["titer"] == "8.8E+9"
+
+    from src.backend.services.biobank.label_print.biobank_adapter import format_titer_scientific
+
+    assert format_titer_scientific("8.8x10^9") == "8.8E+9"
+    assert format_titer_scientific("382000000000") == "3.82E+11"
+    assert format_titer_scientific("5000") == "5000"
 
     # 4. 空值或缺失已知占位符不得保留字面量花括号
     assert interpolate_label_text("H:{host} T:{titer}", {"host": "", "titer": None}) == "H: T:"

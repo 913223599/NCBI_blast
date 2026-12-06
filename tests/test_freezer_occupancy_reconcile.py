@@ -249,3 +249,38 @@ def test_reconcile_keeps_legacy_manual_occupancy(tmp_path: Path) -> None:
         assert [pos["label"] for pos in box["positions"] if pos.get("occupied")] == ["01", "02", "03"]
     finally:
         conn.close()
+
+
+def test_reconcile_clears_unassigned_and_cross_freezer_moved_records(tmp_path: Path) -> None:
+    """记录被移出冰箱（位置字段全空）或迁往另一台冰箱同名盒时，也应清理原冰箱陈旧占用。"""
+    from src.backend.services.biobank.freezer_binding import (
+        load_freezers_rows,
+        reconcile_freezer_occupancy,
+    )
+
+    db_path = tmp_path / "strain.db"
+    _seed_frozen_box(db_path)
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        # rec_01 完全移出冰箱；rec_02 迁往另一台冰箱 frz_other（仍使用同名逻辑盒 YBBB-AA）
+        conn.execute(
+            "UPDATE records SET freezer_id = NULL, box_id = '', position = '', metadata = '{}' WHERE id = 'rec_01'"
+        )
+        conn.execute(
+            "UPDATE records SET freezer_id = 'frz_other' WHERE id = 'rec_02'"
+        )
+        conn.commit()
+
+        freezers = load_freezers_rows(conn)
+        res = reconcile_freezer_occupancy(conn, freezers)
+        # 37~42(6) + rec_01(3) + rec_02(3) = 12 个孔位应全部清理
+        assert res["cleared"] == 12
+        box = _load_box(freezers)
+        occupied_sample_ids = {pos.get("sampleId") for pos in box["positions"] if pos.get("occupied")}
+        assert "rec_01" not in occupied_sample_ids
+        assert "rec_02" not in occupied_sample_ids
+        assert "rec_03" in occupied_sample_ids
+    finally:
+        conn.close()

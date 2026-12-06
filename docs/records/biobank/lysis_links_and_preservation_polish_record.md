@@ -57,3 +57,15 @@
 - **前端测试**：
   - [OperationOverlay.test.ts](../../../src/web-next/src/components/common/__tests__/OperationOverlay.test.ts)、[titerFormat.test.ts](../../../src/web-next/src/utils/__tests__/titerFormat.test.ts)、[strainListToolbar.test.ts](../../../src/web-next/src/components/strain/list/__tests__/strainListToolbar.test.ts)、[lysisLinkDialog.test.ts](../../../src/web-next/src/components/strain/__tests__/lysisLinkDialog.test.ts)
   - 关联回归：`phase3StrainUpgrade.test.ts`、`catalogSplitLedger.test.ts`、`labelPrintModule.test.ts`、`preservationWorkbench.test.ts`、`matchingModule.test.ts`、`strainHubRouting.test.ts`、`phase3UiAndA11y.test.ts`、`phase4CitationsAndA11y.test.ts`
+
+---
+
+## 4. 协作者提交复核与遗漏修复记录（2026-12-06）
+
+对 `6ebaa39`（v2.7.4）与 `79db53b`（v2.7.5）逐项审计后，发现并修复以下 6 项遗漏与工程规范问题：
+
+1. **编辑裂解关联字段清空与分值冲突**：[matching_store.py](../../../src/backend/services/biobank/matching_store.py) 新增 `_pick_present()` 使显式传 `None`/空串可正确清空 `eop` 与 `notes`；单独改 `spot_grade` 自动按等级重算 `lysis_score`，单独改 `lysis_score` 若与旧等级冲突则清空旧等级；补充发起方与目标 `sample_type` 方向校验（禁噬菌体连噬菌体或细菌连细菌）。
+2. **斑马标签打印后端效价格式化**：[biobank_adapter.py](../../../src/backend/services/biobank/label_print/biobank_adapter.py) 新增 `format_titer_scientific()`，对 `>= 10000` 数值及 `8.8x10^9` 科学计数法文本统一输出 `8.8E+9`（对齐前端 `titerFormat.ts`），同时补查 `potency` 元数据键。
+3. **跨冰箱搬迁与移出冰箱陈旧占位遗漏**：[freezer_binding.py](../../../src/backend/services/biobank/freezer_binding.py) 在 `build_record_slot_occupancy()` 增查 `freezer_id` 与 `raw_box_id`，使已移出冰箱或迁往其他冰箱同名逻辑盒的记录均能准确清理原冰箱残留占用。
+4. **样本详情双向刷新与等级芯片展示**：[useSampleDetail.ts](../../../src/web-next/src/components/strain/detail/useSampleDetail.ts) 删除宿主测定或解除裂解关联均互刷 `assays`、`lysisLinks` 与列表汇总；[SampleDetailDialog.vue](../../../src/web-next/src/components/strain/SampleDetailDialog.vue) 裂解关联行补充展示 `等级` 芯片（`lysis-link-grade-chip`）。
+5. **超大组件拆分与保存防误关（规则 13）**：将 [LysisLinkDialog.vue](../../../src/web-next/src/components/strain/LysisLinkDialog.vue)（原 1574 行）中的候选框选/画笔/自动滚动抽离至 [useLysisCandidateMarquee.ts](../../../src/web-next/src/components/strain/composables/useLysisCandidateMarquee.ts)，样式迁出至 [LysisLinkDialog.css](../../../src/web-next/src/components/strain/LysisLinkDialog.css)；保存期间锁定遮罩/关闭按钮防误关，非保存期支持 `Escape` 关闭。

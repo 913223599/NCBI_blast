@@ -807,14 +807,16 @@ def resolve_physical_bindings_for_plan(
 
 
 def build_record_slot_occupancy(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
-    """从 records 事实源构建 record_id -> {logical_box_code, tube_slots} 映射。"""
+    """从 records 事实源构建 record_id -> {freezer_id, raw_box_id, box_code, tube_slots} 映射。"""
     rows = conn.execute(
-        "SELECT id, box_id, position, metadata FROM records"
+        "SELECT id, freezer_id, box_id, position, metadata FROM records"
     ).fetchall()
     occupancy: Dict[str, Dict[str, Any]] = {}
     for rec in rows:
         meta = _parse_record_meta_dict(rec["metadata"])
         occupancy[str(rec["id"])] = {
+            "freezer_id": str(rec["freezer_id"] or "").strip(),
+            "raw_box_id": str(rec["box_id"] or "").strip(),
             "box_code": extract_logical_box_code(rec["position"], rec["box_id"], meta).upper(),
             "tube_slots": set(parse_tube_slot_labels(rec["position"], meta)),
         }
@@ -872,10 +874,24 @@ def reconcile_freezer_occupancy(
             slot_label = normalize_slot_label(str(pos.get("label") or ""))
             stale = record is None
             if record is not None:
+                record_freezer_id = str(record.get("freezer_id") or "").strip()
+                record_raw_box_id = str(record.get("raw_box_id") or "").strip()
                 record_box = str(record.get("box_code") or "")
                 record_tube_slots = record.get("tube_slots") or set()
-                if not _record_box_matches(record_box, box_names) or (
-                    record_tube_slots and slot_label and slot_label not in record_tube_slots
+                has_location_fields = "freezer_id" in record or "raw_box_id" in record
+                unassigned_completely = (
+                    has_location_fields
+                    and not record_freezer_id
+                    and not record_raw_box_id
+                    and not record_box
+                    and not record_tube_slots
+                )
+                moved_freezer = bool(record_freezer_id and record_freezer_id != box_entry["freezer_id"])
+                if (
+                    unassigned_completely
+                    or moved_freezer
+                    or not _record_box_matches(record_box, box_names)
+                    or (record_tube_slots and slot_label and slot_label not in record_tube_slots)
                 ):
                     stale = True
             if not stale:

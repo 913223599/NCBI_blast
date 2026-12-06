@@ -585,7 +585,7 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     const deleted = await strain.deleteHostAssay(assayId)
     if (deleted) {
       appStore.showNotification('宿主测定记录已删除', 'success')
-      await loadAssays()
+      await Promise.all([loadAssays(), loadLysisLinks(), strain.loadLysisLinkSummary()])
     } else {
       appStore.showNotification('删除宿主测定记录失败', 'error')
     }
@@ -622,7 +622,7 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     const deleted = await strain.deleteLysisLink(assayId)
     if (deleted) {
       appStore.showNotification('裂解关联已解除', 'success')
-      await Promise.all([loadLysisLinks(), strain.loadLysisLinkSummary()])
+      await Promise.all([loadAssays(), loadLysisLinks(), strain.loadLysisLinkSummary()])
     } else {
       appStore.showNotification('解除裂解关联失败', 'error')
     }

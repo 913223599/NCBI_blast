@@ -98,6 +98,49 @@ def _build_phage_subtitle(
     return species_latin
 
 
+_PLAIN_NUMERIC_TITER_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
+_SCI_TITER_TEXT_RE = re.compile(
+    r"^([+-]?\d+(?:\.\d+)?)\s*(?:[x×*]\s*10\s*(?:\^|\*\*)?|[eE])\s*([+-]?\d+)$"
+)
+_TITER_SCI_THRESHOLD = 10000.0
+
+
+def format_titer_scientific(value: Any) -> str:
+    """将效价数值统一格式化为科学计数法（如 8.8E+9），与前端 titerFormat.ts 保持一致。"""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+
+    sci_match = _SCI_TITER_TEXT_RE.match(raw)
+    if sci_match:
+        mantissa_raw, exp_raw = sci_match.group(1), sci_match.group(2)
+        try:
+            mantissa_num = float(mantissa_raw)
+            exp_int = int(exp_raw)
+        except ValueError:
+            return raw
+        mantissa_text = f"{mantissa_num:g}"
+        exp_text = f"+{exp_int}" if exp_int >= 0 else str(exp_int)
+        return f"{mantissa_text}E{exp_text}"
+
+    if not _PLAIN_NUMERIC_TITER_RE.match(raw):
+        return raw
+
+    try:
+        num = float(raw)
+    except ValueError:
+        return raw
+    if num == 0 or abs(num) < _TITER_SCI_THRESHOLD:
+        return raw
+
+    sci_str = f"{num:.6e}"
+    mantissa_part, exp_part = sci_str.split("e", 1)
+    mantissa_clean = mantissa_part.rstrip("0").rstrip(".")
+    exp_int = int(exp_part)
+    exp_text = f"+{exp_int}" if exp_int >= 0 else str(exp_int)
+    return f"{mantissa_clean}E{exp_text}"
+
+
 def _normalize_record_type(raw_type: str, sample_code: str) -> str:
     clean = str(raw_type or "").strip()
     low = clean.lower()
@@ -148,7 +191,7 @@ def preservation_payload_to_label_records(
         initial_host = str(job.get("initial_host_code") or "").strip()
         optimal_host = str(job.get("optimal_host_code") or "").strip()
         host_val = str(job.get("host") or optimal_host or initial_host or "").strip()
-        titer_val = str(job.get("max_titer") or job.get("titer") or "").strip()
+        titer_val = format_titer_scientific(job.get("max_titer") or job.get("titer") or "")
         storage_medium = str(job.get("storage_medium") or "").strip()
         lifestyle = str(job.get("lifestyle") or "").strip()
 
@@ -295,7 +338,7 @@ def strain_records_to_label_records(
             or initial_host
             or ""
         ).strip()
-        titer_val = str(meta.get("maxTiter") or meta.get("titer") or "").strip()
+        titer_val = format_titer_scientific(meta.get("maxTiter") or meta.get("titer") or meta.get("potency") or "")
         storage_medium = str(meta.get("storageMedium") or "").strip()
         lifestyle = str(meta.get("lifestyle") or "").strip()
 

@@ -265,3 +265,75 @@ def test_lysis_link_routes_list_save_edit_and_unlink(
 
     missing = client.get("/api/biobank/matching/links", params={"record_id": "  "})
     assert missing.status_code in (400, 422)
+
+
+def test_lysis_links_clear_fields_grade_score_sync_and_role_guards(tmp_path: Path) -> None:
+    """编辑关联可清空 EOP/备注、仅改等级重算分值不残留冲突等级，且拦截同角色配对。"""
+    from src.backend.services.biobank.matching_store import MatchingStore
+
+    db_path = tmp_path / "strain.db"
+    _seed_records(db_path)
+    store = MatchingStore(db_path=db_path)
+
+    # 1. 初次登记含 eop / notes / spot_grade=++ (分值 3)
+    store.save_lysis_links(
+        {
+            "anchor_type": "phage",
+            "anchor_record_id": "rec_phage_t4",
+            "targets": [
+                {"record_id": "rec_host_k12", "spot_grade": "++", "eop": 0.85, "notes": "初始备注"},
+            ],
+        }
+    )
+
+    # 2. 仅更新 spot_grade="CL" 且显式传 None 清空 eop/notes -> lysis_score 应同步为 4 且旧值清空
+    store.save_lysis_links(
+        {
+            "anchor_type": "phage",
+            "anchor_record_id": "rec_phage_t4",
+            "targets": [
+                {"record_id": "rec_host_k12", "spot_grade": "CL", "eop": None, "notes": "   "},
+            ],
+        }
+    )
+    links = store.list_lysis_links("rec_phage_t4")["as_phage"]
+    assert len(links) == 1
+    assert links[0]["spot_grade"] == "CL"
+    assert links[0]["lysis_score"] == 4
+    assert links[0]["eop"] is None
+    assert links[0]["notes"] is None
+
+    # 3. 仅更新 lysis_score=1 不传 spot_grade -> 冲突旧等级 CL 应清空为 None
+    store.save_lysis_links(
+        {
+            "anchor_type": "phage",
+            "anchor_record_id": "rec_phage_t4",
+            "targets": [
+                {"record_id": "rec_host_k12", "lysis_score": 1},
+            ],
+        }
+    )
+    updated_links = store.list_lysis_links("rec_phage_t4")["as_phage"]
+    assert updated_links[0]["lysis_score"] == 1
+    assert updated_links[0]["spot_grade"] is None
+
+    # 4. 发起方样本类型与方向冲突时抛 ValueError；同角色目标应被跳过不写入
+    with pytest.raises(ValueError, match="样本类型"):
+        store.save_lysis_links(
+            {
+                "anchor_type": "phage",
+                "anchor_record_id": "rec_host_k12",
+                "targets": [{"record_id": "rec_host_b"}],
+            }
+        )
+
+    mixed = store.save_lysis_links(
+        {
+            "anchor_type": "phage",
+            "anchor_record_id": "rec_phage_t4",
+            "targets": [{"record_id": "rec_phage_p1", "spot_grade": "++"}],
+        }
+    )
+    assert mixed["created_count"] == 0
+    assert mixed["skipped_count"] == 1
+    assert "样本类型" in mixed["skipped"][0]["reason"]

@@ -31,6 +31,14 @@ def _pick(data: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
     return default
 
 
+def _pick_present(data: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
+    """只要键在映射中显式存在即返回其值（允许 None/空串清空字段），均不存在时回退 default。"""
+    for key in keys:
+        if key in data:
+            return data[key]
+    return default
+
+
 def _to_float_or_none(value: Any) -> Optional[float]:
     if value is None or value == "":
         return None
@@ -832,11 +840,16 @@ class MatchingStore:
     def _normalize_lysis_anchor_type(value: Any) -> str:
         """将前端/接口传入的发起方类型收敛为 phage / strain。"""
         raw = str(value or "").strip().lower()
-        if raw in {"phage", "phages", "噬菌体"}:
+        if raw in {"phage", "phages", "bacteriophage", "噬菌体"}:
             return "phage"
-        if raw in {"strain", "host", "bacteria", "菌株", "宿主菌", "宿主"}:
+        if raw in {"strain", "host", "bacteria", "bacterium", "菌株", "细菌", "宿主菌", "宿主"}:
             return "strain"
         return ""
+
+    @classmethod
+    def _resolve_record_lysis_role(cls, sample_type: Any) -> str:
+        """根据 records.sample_type 识别记录在裂解配对中的角色（phage / strain / 空表示未标注）。"""
+        return cls._normalize_lysis_anchor_type(sample_type)
 
     @staticmethod
     def _fetch_record_rows(conn: sqlite3.Connection, record_ids: Sequence[str]) -> Dict[str, sqlite3.Row]:
@@ -1003,6 +1016,152 @@ class MatchingStore:
             "total_links": sum(as_phage.values()),
         }
 
+    @staticmethod
+    def _find_prior_lysis_assay(
+        cursor: sqlite3.Cursor,
+        *,
+        phage_id: str,
+        host_id: str,
+        host_name: str,
+        explicit_id: str,
+    ) -> Optional[sqlite3.Row]:
+        """按 phage+host -> 显式 assay_id -> 未绑定历史名称记录 的优先级查找已有测定。"""
+        prior = cursor.execute(
+            """
+            SELECT * FROM phage_host_assays
+            WHERE phage_sample_id = ? AND host_strain_id = ?
+            ORDER BY updated_at DESC, created_at DESC LIMIT 1
+            """,
+            (phage_id, host_id),
+        ).fetchone()
+        if prior is None and explicit_id:
+            prior = cursor.execute(
+                "SELECT * FROM phage_host_assays WHERE id = ?", (explicit_id,)
+            ).fetchone()
+        if prior is None:
+            # 接管历史连接器按名称导入、尚未绑定实体的同类测定，避免重复登记
+            prior = cursor.execute(
+                """
+                SELECT * FROM phage_host_assays
+                WHERE phage_sample_id = ?
+                  AND (host_strain_id IS NULL OR TRIM(host_strain_id) = '' OR host_strain_id LIKE 'ext:%')
+                  AND LOWER(TRIM(host_name)) = LOWER(?)
+                ORDER BY updated_at DESC, created_at DESC LIMIT 1
+                """,
+                (phage_id, host_name),
+            ).fetchone()
+        return prior
+
+    @staticmethod
+    def _resolve_lysis_grade_and_score(
+        raw_target: Mapping[str, Any],
+        prior: Optional[sqlite3.Row],
+    ) -> Tuple[Any, Any]:
+        """协调裂解等级与分值的更新策略，消除单字段改写造成的脏数据矛盾。"""
+        raw_grade = _pick(raw_target, "spot_grade", "spotGrade")
+        raw_score = _pick(raw_target, "lysis_score", "lysisScore")
+        has_explicit_grade = raw_grade is not None and str(raw_grade).strip() != ""
+        has_explicit_score = raw_score is not None and raw_score != ""
+
+        if has_explicit_grade and not has_explicit_score:
+            return raw_grade, None
+        if raw_score is not None and raw_score != "" and not has_explicit_grade:
+            prior_grade = prior["spot_grade"] if prior else None
+            _, prior_grade_score = normalize_spot_grade_and_score(prior_grade, None)
+            try:
+                target_score_int = int(float(raw_score))
+            except (TypeError, ValueError):
+                target_score_int = None
+            kept_grade = prior_grade if (prior_grade and prior_grade_score == target_score_int) else None
+            return kept_grade, raw_score
+        return (
+            raw_grade if has_explicit_grade else (prior["spot_grade"] if prior else None),
+            raw_score if has_explicit_score else (prior["lysis_score"] if prior else 3),
+        )
+
+    @classmethod
+    def _build_lysis_assay_payload(
+        cls,
+        raw_target: Mapping[str, Any],
+        *,
+        phage_id: str,
+        phage_name: str,
+        host_id: str,
+        host_name: str,
+        host_species: Any,
+        prior: Optional[sqlite3.Row],
+        today: str,
+    ) -> Dict[str, Any]:
+        """组装用于 _prepare_assay_params 的完整裂解关联字典。"""
+        resolved_grade, resolved_score = cls._resolve_lysis_grade_and_score(raw_target, prior)
+        raw_eop = _pick_present(raw_target, "eop", default=(prior["eop"] if prior else None))
+        raw_notes = _pick_present(raw_target, "notes", default=(prior["notes"] if prior else None))
+        if isinstance(raw_notes, str) and not raw_notes.strip():
+            raw_notes = None
+
+        item: Dict[str, Any] = {
+            "phage_sample_id": phage_id,
+            "phage_name": phage_name,
+            "host_strain_id": host_id,
+            "host_name": host_name,
+            "host_species": host_species or (prior["host_species"] if prior else None),
+            "assay_type": _pick(
+                raw_target, "assay_type", "assayType",
+                default=(prior["assay_type"] if prior else "spot"),
+            ),
+            "lysis_score": resolved_score,
+            "spot_grade": resolved_grade,
+            "eop": raw_eop,
+            "notes": raw_notes,
+            "assay_date": _pick(
+                raw_target, "assay_date", "assayDate",
+                default=(prior["assay_date"] if prior else today),
+            ),
+            "operator": _pick(raw_target, "operator", default=(prior["operator"] if prior else None)),
+            "panel_id": _pick(
+                raw_target, "panel_id", "panelId",
+                default=(prior["panel_id"] if prior else None),
+            ),
+            "plaque_diameter_mm": _pick(
+                raw_target, "plaque_diameter_mm", "plaqueDiameterMm",
+                default=(prior["plaque_diameter_mm"] if prior else None),
+            ),
+            "halo_diameter_mm": _pick(
+                raw_target, "halo_diameter_mm", "haloDiameterMm",
+                default=(prior["halo_diameter_mm"] if prior else None),
+            ),
+            "moi": _pick(raw_target, "moi", default=(prior["moi"] if prior else None)),
+            "condition": _pick(
+                raw_target, "condition", "condition_json",
+                default=(prior["condition_json"] if prior else None),
+            ),
+            "replicate_index": _pick(
+                raw_target, "replicate_index", "replicateIndex",
+                default=(prior["replicate_index"] if prior else 1),
+            ),
+            "growth_inhibition_pct": _pick(
+                raw_target, "growth_inhibition_pct", "growthInhibitionPct",
+                default=(prior["growth_inhibition_pct"] if prior else None),
+            ),
+            "auc_ratio": _pick(
+                raw_target, "auc_ratio", "aucRatio",
+                default=(prior["auc_ratio"] if prior else None),
+            ),
+            "od_curve": _pick(
+                raw_target, "od_curve", "od_curve_json",
+                default=(prior["od_curve_json"] if prior else None),
+            ),
+            "source_type": prior["source_type"] if prior else "manual_link",
+            "source_connector_id": prior["source_connector_id"] if prior else None,
+            "external_row_key": prior["external_row_key"] if prior else None,
+            "synced_at": prior["synced_at"] if prior else None,
+            "is_verified": True,
+        }
+        if prior is not None:
+            item["id"] = str(prior["id"])
+            item["created_at"] = prior["created_at"]
+        return item
+
     def save_lysis_links(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
         """登记或编辑「噬菌体裂解菌株」关联，按 phage+host 对去重后落盘。"""
         anchor_type = self._normalize_lysis_anchor_type(_pick(payload, "anchor_type", "anchorType"))
@@ -1034,6 +1193,10 @@ class MatchingStore:
             records = self._fetch_record_rows(conn, [anchor_id, *target_ids])
             if anchor_id not in records:
                 raise ValueError(f"发起方记录不存在: {anchor_id}")
+            anchor_role = self._resolve_record_lysis_role(records[anchor_id]["sample_type"])
+            if anchor_role and anchor_role != anchor_type:
+                raise ValueError(f"发起方样本类型与裂解方向不匹配: {anchor_id}")
+            expected_target_role = "strain" if anchor_type == "phage" else "phage"
 
             for idx, raw_target in enumerate(targets):
                 if not isinstance(raw_target, Mapping):
@@ -1054,113 +1217,35 @@ class MatchingStore:
                 if target_id not in records:
                     skipped.append({"index": idx, "record_id": target_id, "reason": "目标记录不存在"})
                     continue
+                target_role = self._resolve_record_lysis_role(records[target_id]["sample_type"])
+                if target_role and target_role != expected_target_role:
+                    skipped.append({"index": idx, "record_id": target_id, "reason": "目标样本类型与裂解方向不匹配"})
+                    continue
                 seen_targets.add(target_id)
 
-                if anchor_type == "phage":
-                    phage_id, host_id = anchor_id, target_id
-                else:
-                    phage_id, host_id = target_id, anchor_id
-
-                phage_record = records[phage_id]
-                host_record = records[host_id]
+                phage_id, host_id = (anchor_id, target_id) if anchor_type == "phage" else (target_id, anchor_id)
+                phage_record, host_record = records[phage_id], records[host_id]
                 phage_name = str(phage_record["name"] or phage_record["sample_code"] or phage_id).strip()
                 host_name = str(host_record["name"] or host_record["sample_code"] or host_id).strip()
-                host_species = host_record["species"]
+                explicit_id = str(_pick(raw_target, "assay_id", "assayId", default="") or "").strip()
 
-                prior = cursor.execute(
-                    """
-                    SELECT * FROM phage_host_assays
-                    WHERE phage_sample_id = ? AND host_strain_id = ?
-                    ORDER BY updated_at DESC, created_at DESC LIMIT 1
-                    """,
-                    (phage_id, host_id),
-                ).fetchone()
-                if prior is None:
-                    explicit_id = str(_pick(raw_target, "assay_id", "assayId", default="") or "").strip()
-                    if explicit_id:
-                        prior = cursor.execute(
-                            "SELECT * FROM phage_host_assays WHERE id = ?", (explicit_id,)
-                        ).fetchone()
-                if prior is None:
-                    # 接管历史连接器按名称导入、尚未绑定实体的同类测定，避免重复登记
-                    prior = cursor.execute(
-                        """
-                        SELECT * FROM phage_host_assays
-                        WHERE phage_sample_id = ?
-                          AND (host_strain_id IS NULL OR TRIM(host_strain_id) = '' OR host_strain_id LIKE 'ext:%')
-                          AND LOWER(TRIM(host_name)) = LOWER(?)
-                        ORDER BY updated_at DESC, created_at DESC LIMIT 1
-                        """,
-                        (phage_id, host_name),
-                    ).fetchone()
-
-                item: Dict[str, Any] = {
-                    "phage_sample_id": phage_id,
-                    "phage_name": phage_name,
-                    "host_strain_id": host_id,
-                    "host_name": host_name,
-                    "host_species": host_species or (prior["host_species"] if prior else None),
-                    "assay_type": _pick(
-                        raw_target, "assay_type", "assayType",
-                        default=(prior["assay_type"] if prior else "spot"),
-                    ),
-                    "lysis_score": _pick(
-                        raw_target, "lysis_score", "lysisScore",
-                        default=(prior["lysis_score"] if prior else 3),
-                    ),
-                    "spot_grade": _pick(
-                        raw_target, "spot_grade", "spotGrade",
-                        default=(prior["spot_grade"] if prior else None),
-                    ),
-                    "eop": _pick(raw_target, "eop", default=(prior["eop"] if prior else None)),
-                    "notes": _pick(raw_target, "notes", default=(prior["notes"] if prior else None)),
-                    "assay_date": _pick(
-                        raw_target, "assay_date", "assayDate",
-                        default=(prior["assay_date"] if prior else today),
-                    ),
-                    "operator": _pick(raw_target, "operator", default=(prior["operator"] if prior else None)),
-                    "panel_id": _pick(
-                        raw_target, "panel_id", "panelId",
-                        default=(prior["panel_id"] if prior else None),
-                    ),
-                    "plaque_diameter_mm": _pick(
-                        raw_target, "plaque_diameter_mm", "plaqueDiameterMm",
-                        default=(prior["plaque_diameter_mm"] if prior else None),
-                    ),
-                    "halo_diameter_mm": _pick(
-                        raw_target, "halo_diameter_mm", "haloDiameterMm",
-                        default=(prior["halo_diameter_mm"] if prior else None),
-                    ),
-                    "moi": _pick(raw_target, "moi", default=(prior["moi"] if prior else None)),
-                    "condition": _pick(
-                        raw_target, "condition", "condition_json",
-                        default=(prior["condition_json"] if prior else None),
-                    ),
-                    "replicate_index": _pick(
-                        raw_target, "replicate_index", "replicateIndex",
-                        default=(prior["replicate_index"] if prior else 1),
-                    ),
-                    "growth_inhibition_pct": _pick(
-                        raw_target, "growth_inhibition_pct", "growthInhibitionPct",
-                        default=(prior["growth_inhibition_pct"] if prior else None),
-                    ),
-                    "auc_ratio": _pick(
-                        raw_target, "auc_ratio", "aucRatio",
-                        default=(prior["auc_ratio"] if prior else None),
-                    ),
-                    "od_curve": _pick(
-                        raw_target, "od_curve", "od_curve_json",
-                        default=(prior["od_curve_json"] if prior else None),
-                    ),
-                    "source_type": prior["source_type"] if prior else "manual_link",
-                    "source_connector_id": prior["source_connector_id"] if prior else None,
-                    "external_row_key": prior["external_row_key"] if prior else None,
-                    "synced_at": prior["synced_at"] if prior else None,
-                    "is_verified": True,
-                }
-                if prior is not None:
-                    item["id"] = str(prior["id"])
-                    item["created_at"] = prior["created_at"]
+                prior = self._find_prior_lysis_assay(
+                    cursor,
+                    phage_id=phage_id,
+                    host_id=host_id,
+                    host_name=host_name,
+                    explicit_id=explicit_id,
+                )
+                item = self._build_lysis_assay_payload(
+                    raw_target,
+                    phage_id=phage_id,
+                    phage_name=phage_name,
+                    host_id=host_id,
+                    host_name=host_name,
+                    host_species=host_record["species"],
+                    prior=prior,
+                    today=today,
+                )
 
                 prepared = self._prepare_assay_params(item, default_panel_id=None, now=now, cursor=cursor)
                 if prepared is None:

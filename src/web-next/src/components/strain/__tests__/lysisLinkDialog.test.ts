@@ -559,3 +559,64 @@ describe('台账列表裂解关联计数', () => {
     expect((emitted![0]![0] as StrainRecord).id).toBe('phage-1')
   })
 })
+
+describe('LysisLinkDialog 键盘关闭与保存锁保护', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    mockBridge.listLysisLinks.mockResolvedValue({
+      success: true,
+      record_id: 'phage-1',
+      as_phage: [],
+      as_host: [],
+      count: 0,
+    })
+  })
+
+  it('按 Escape 键可关闭弹窗；保存提交中禁止遮罩与 Escape 误关', async () => {
+    let resolveSave: ((val: unknown) => void) | null = null
+    mockBridge.saveLysisLinks.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve
+        }),
+    )
+
+    const strain = useStrainStore()
+    strain.records = [PHAGE, HOST_K12]
+    strain.serverTotalCount = 2
+    strain.openLysisLinkDialog({ recordId: 'phage-1', recordName: 'PHG-01', recordType: 'Phage' })
+    mountDialog()
+    await flushPromises()
+
+    // 非保存中按 Escape 正常关闭
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(strain.lysisLinkOpen).toBe(false)
+
+    // 重新打开进入保存中态
+    strain.openLysisLinkDialog({ recordId: 'phage-1', recordName: 'PHG-01', recordType: 'Phage' })
+    await flushPromises()
+    await bodyClick('[data-testid="lysis-link-candidate-check-host-1"]')
+    const savePromise = bodyClick('[data-testid="lysis-link-save-btn"]')
+    await flushPromises()
+
+    // 保存期间点击遮罩与 Escape 均不应关闭弹窗
+    bodyEl('.lysis-dialog-overlay').click()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(strain.lysisLinkOpen).toBe(true)
+
+    resolveSave?.({
+      success: true,
+      anchor_type: 'phage',
+      anchor_record_id: 'phage-1',
+      created_count: 1,
+      updated_count: 0,
+      skipped_count: 0,
+      skipped: [],
+      items: [],
+    })
+    await savePromise
+  })
+})

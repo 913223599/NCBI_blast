@@ -342,6 +342,9 @@
                   <span class="gene-name">{{ link.partner_name }}</span>
                   <span v-if="link.partner_sample_code" class="lysis-code">{{ link.partner_sample_code }}</span>
                   <span v-if="link.partner_species" class="lysis-species">{{ link.partner_species }}</span>
+                  <span class="asset-chip grade" data-testid="lysis-link-grade-chip">
+                    等级 {{ normalizeSpotGrade(link.spot_grade) || scoreToSpotGrade(link.lysis_score) }}
+                  </span>
                   <span class="asset-chip score">Score: {{ link.lysis_score }}</span>
                   <span v-if="link.eop !== null && link.eop !== undefined" class="asset-chip">EOP: {{ link.eop }}</span>
                   <span v-if="link.notes" class="lysis-notes">{{ link.notes }}</span>
@@ -366,6 +369,9 @@
                   <span class="gene-name">{{ link.partner_name }}</span>
                   <span v-if="link.partner_sample_code" class="lysis-code">{{ link.partner_sample_code }}</span>
                   <span v-if="link.partner_species" class="lysis-species">{{ link.partner_species }}</span>
+                  <span class="asset-chip grade" data-testid="lysis-link-grade-chip">
+                    等级 {{ normalizeSpotGrade(link.spot_grade) || scoreToSpotGrade(link.lysis_score) }}
+                  </span>
                   <span class="asset-chip score">Score: {{ link.lysis_score }}</span>
                   <span v-if="link.eop !== null && link.eop !== undefined" class="asset-chip">EOP: {{ link.eop }}</span>
                   <span v-if="link.notes" class="lysis-notes">{{ link.notes }}</span>
@@ -735,6 +741,7 @@ import { useStrainStore, type StrainRecord } from '../../stores/strain'
 import { parseTubeSlotLabels } from '../../stores/strain/freezerNaming'
 import { formatTiterScientific } from '../../utils/titerFormat'
 import { isBacteriaType, isPhageType, pickDefaultLabelTemplateId } from '../../stores/strain/sampleTypeUtils'
+import { normalizeSpotGrade, scoreToSpotGrade } from '../../utils/lysisGrading'
 import { strainRecordsToLabelRecords } from '../../views/Strain/modules/labelPrint/engine/recordMapper'
 import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
 import BaseMetadataForm from './forms/BaseMetadataForm.vue'
