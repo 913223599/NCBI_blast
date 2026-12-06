@@ -159,6 +159,7 @@ export interface SharedFreezerAssets {
   emptySlotGeo: THREE.RingGeometry
   emptySlotBottomGeo: THREE.CircleGeometry
   highlightRingGeo: THREE.RingGeometry
+  locateHighlightRingGeo: THREE.RingGeometry
   shellWhiteMat: THREE.MeshStandardMaterial
   darkFrameMat: THREE.MeshStandardMaterial
   gasketMat: THREE.MeshStandardMaterial
@@ -210,6 +211,8 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
   emptySlotBottomGeo.rotateX(-Math.PI / 2)
   const highlightRingGeo = trackGeometry(bag, new THREE.RingGeometry(0.42, 0.56, 20))
   highlightRingGeo.rotateX(-Math.PI / 2)
+  const locateHighlightRingGeo = trackGeometry(bag, new THREE.RingGeometry(0.38, 0.60, 28))
+  locateHighlightRingGeo.rotateX(-Math.PI / 2)
 
   const brushedRoughnessMap = createBrushedMetalRoughnessMap()
   if (brushedRoughnessMap) {
@@ -233,6 +236,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     emptySlotGeo,
     emptySlotBottomGeo,
     highlightRingGeo,
+    locateHighlightRingGeo,
     shellWhiteMat: trackMaterial(
       bag,
       new THREE.MeshStandardMaterial({
@@ -497,9 +501,10 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     highlightRingMat: trackMaterial(
       bag,
       new THREE.MeshBasicMaterial({
-        color: '#06b6d4',
+        color: '#ff6b00',
         transparent: true,
-        opacity: 0.92,
+        opacity: 0.96,
+        toneMapped: false,
         side: THREE.DoubleSide,
       }),
     ),

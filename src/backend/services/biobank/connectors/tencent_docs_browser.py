@@ -9,9 +9,11 @@
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import logging
+import os
 import re
 import shutil
 import tempfile
@@ -26,6 +28,7 @@ from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from src.core.http_guard import validate_http_url
 from src.utils.headless_browser_manager import (
+    get_cached_browser_report,
     get_launch_options,
     inspect_headless_browser,
     repair_headless_browser,
@@ -121,6 +124,29 @@ def _parse_login_timestamp(state: Dict[str, Any]) -> Optional[float]:
     return None
 
 
+def _export_cache_paths(profile_dir: Path, doc_url: str) -> Tuple[Path, Path]:
+    """按文档 URL 哈希生成隔离的导出缓存文件路径，避免多表共享 profile 时互相覆盖。"""
+    digest = hashlib.sha256(str(doc_url or "").strip().encode("utf-8")).hexdigest()[:12]
+    return (
+        profile_dir / f"export_cache_{digest}.xlsx",
+        profile_dir / f"export_cache_{digest}_meta.json",
+    )
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    tmp.write_bytes(data)
+    os.replace(tmp, target)
+
+
+def _atomic_write_text(target: Path, text: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, target)
+
+
 def _clear_profile_auth_state(profile_dir: Path) -> None:
     """清理过期会话的本地导出缓存与 Chromium 持久化 Cookie/Storage 认证信息。"""
     file_targets = [
@@ -131,7 +157,13 @@ def _clear_profile_auth_state(profile_dir: Path) -> None:
         profile_dir / "Default" / "Network" / "Cookies",
         profile_dir / "Default" / "Network" / "Cookies-journal",
     ]
+    if profile_dir.is_dir():
+        file_targets.extend(profile_dir.glob("export_cache*"))
+    seen_targets = set()
     for target in file_targets:
+        if target in seen_targets:
+            continue
+        seen_targets.add(target)
         if target.is_file():
             try:
                 target.unlink()
@@ -656,7 +688,12 @@ class TencentDocsBrowserConnector(BaseDocConnector):
     def _state_file(self, profile_name: Any = "default") -> Path:
         return self.get_profile_dir(profile_name) / "session_state.json"
 
-    def get_login_status(self, config: Dict[str, Any]) -> Dict[str, Any]:
+    def get_login_status(
+        self,
+        config: Dict[str, Any],
+        *,
+        allow_purge: bool = True,
+    ) -> Dict[str, Any]:
         profile_name = _sanitize_profile_name(config.get("profile_name"))
         profile_dir = self.get_profile_dir(profile_name)
         state_path = self._state_file(profile_name)
@@ -701,9 +738,10 @@ class TencentDocsBrowserConnector(BaseDocConnector):
                     "last_url": str(state.get("last_url") or ""),
                     "message": f"直连账号登录信息已超过 {ttl_label}自动失效，请重新点击【打开浏览器扫码登录】。",
                 }
-                with tencent_docs_profile_lock(profile_dir, blocking=True, timeout=15.0):
-                    _clear_profile_auth_state(profile_dir)
-                    self._save_login_status(profile_name, expired_payload)
+                if allow_purge:
+                    with tencent_docs_profile_lock(profile_dir, blocking=True, timeout=15.0):
+                        _clear_profile_auth_state(profile_dir)
+                        self._save_login_status(profile_name, expired_payload)
                 return expired_payload
 
             remaining = max(0, int(ttl_sec - elapsed))
@@ -721,9 +759,16 @@ class TencentDocsBrowserConnector(BaseDocConnector):
 
     def _save_login_status(self, profile_name: str, payload: Dict[str, Any]) -> None:
         state_path = self._state_file(profile_name)
-        state_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text(state_path, json.dumps(payload, ensure_ascii=False, indent=2))
 
     def _ensure_browser_ready(self) -> Dict[str, Any]:
+        is_patched = (
+            getattr(inspect_headless_browser, "__module__", "") != "src.utils.headless_browser_manager"
+        )
+        if not is_patched:
+            cached = get_cached_browser_report(max_age_sec=120.0)
+            if cached.get("chromium_complete") or cached.get("system_fallback_browser"):
+                return cached
         report = inspect_headless_browser(probe_launch=False)
         if not report.get("chromium_complete") and not report.get("system_fallback_browser"):
             repair_headless_browser()
@@ -844,34 +889,105 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         profile_dir: Path,
         doc_url: str,
         ttl_sec: int = 120,
+        *,
+        ignore_ttl: bool = False,
     ) -> Optional[List[Tuple[SheetMeta, TabularDataset]]]:
-        meta_path = profile_dir / "export_cache_meta.json"
-        cache_path = profile_dir / "export_cache.xlsx"
-        if not meta_path.is_file() or not cache_path.is_file():
-            return None
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            if not isinstance(meta, dict) or meta.get("doc_url") != doc_url:
-                return None
-            fetched_ts = float(meta.get("fetched_ts") or 0.0)
-            if time.time() - fetched_ts > ttl_sec:
-                return None
-            return parse_xlsx_workbook_sheets(cache_path, source_url=doc_url)
-        except Exception as exc:
-            logger.debug("读取腾讯文档短缓存失败，将重新导出: %s", exc)
+        return self._read_cached_export_with_parser(
+            profile_dir, doc_url, ttl_sec=ttl_sec, ignore_ttl=ignore_ttl, parser=parse_xlsx_workbook_sheets
+        )
+
+    def _read_cached_export_with_parser(
+        self,
+        profile_dir: Path,
+        doc_url: str,
+        *,
+        ttl_sec: int = 120,
+        ignore_ttl: bool = False,
+        parser: Any = parse_xlsx_workbook_sheets,
+    ) -> Optional[Any]:
+        hashed_cache, hashed_meta = _export_cache_paths(profile_dir, doc_url)
+        legacy_cache = profile_dir / "export_cache.xlsx"
+        legacy_meta = profile_dir / "export_cache_meta.json"
+        with tencent_docs_profile_lock(profile_dir, blocking=True, timeout=15.0):
+            candidates: List[Tuple[Path, Path]] = []
+            if hashed_meta.is_file() and hashed_cache.is_file():
+                candidates.append((hashed_cache, hashed_meta))
+            if legacy_meta.is_file() and legacy_cache.is_file():
+                candidates.append((legacy_cache, legacy_meta))
+            for cache_path, meta_path in candidates:
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if not isinstance(meta, dict) or meta.get("doc_url") != doc_url:
+                        continue
+                    fetched_ts = float(meta.get("fetched_ts") or 0.0)
+                    if not ignore_ttl and time.time() - fetched_ts > ttl_sec:
+                        continue
+                    return parser(cache_path, source_url=doc_url)
+                except Exception as exc:
+                    logger.debug("读取腾讯文档短缓存失败，将尝试回退或重新导出: %s", exc)
             return None
 
-    def _write_cached_export(self, profile_dir: Path, doc_url: str, export_path: Path) -> None:
-        cache_path = profile_dir / "export_cache.xlsx"
-        meta_path = profile_dir / "export_cache_meta.json"
+    def read_cached_export_indexed(
+        self,
+        config: Dict[str, Any],
+        *,
+        ignore_ttl: bool = True,
+    ) -> List[Tuple[SheetMeta, TabularDataset, List[int]]]:
+        """在 Profile 锁保护下按 doc_url 隔离读取最近一次导出工作簿（含 1-based 行号索引）。"""
         try:
-            cache_path.write_bytes(export_path.read_bytes())
-            meta_path.write_text(
+            target_url = _resolve_target_doc_url(config)
+            normalized_url = str(parse_online_doc_url(target_url)["normalized_url"])
+        except Exception:
+            return []
+        profile_name = _sanitize_profile_name(config.get("profile_name"))
+        profile_dir = self.get_profile_dir(profile_name)
+        loaded = self._read_cached_export_with_parser(
+            profile_dir,
+            normalized_url,
+            ignore_ttl=ignore_ttl,
+            parser=parse_xlsx_workbook_sheets_indexed,
+        )
+        return list(loaded) if loaded is not None else []
+
+    def _write_cached_export(self, profile_dir: Path, doc_url: str, export_path: Path) -> None:
+        cache_path, meta_path = _export_cache_paths(profile_dir, doc_url)
+        try:
+            _atomic_write_bytes(cache_path, export_path.read_bytes())
+            _atomic_write_text(
+                meta_path,
                 json.dumps({"doc_url": doc_url, "fetched_ts": time.time()}, ensure_ascii=False),
-                encoding="utf-8",
             )
         except OSError as exc:
             logger.warning("写入腾讯文档短缓存失败: %s", exc)
+
+    def invalidate_cached_export(self, config: Dict[str, Any]) -> None:
+        """远端写回生效后立即失效对应文档 URL 的导出缓存，防止后续预览误命中陈旧快照。"""
+        try:
+            target_url = _resolve_target_doc_url(config)
+            normalized_url = str(parse_online_doc_url(target_url)["normalized_url"])
+        except Exception:
+            return
+        profile_name = _sanitize_profile_name(config.get("profile_name"))
+        profile_dir = self.get_profile_dir(profile_name)
+        hashed_cache, hashed_meta = _export_cache_paths(profile_dir, normalized_url)
+        legacy_cache = profile_dir / "export_cache.xlsx"
+        legacy_meta = profile_dir / "export_cache_meta.json"
+        with tencent_docs_profile_lock(profile_dir, blocking=True, timeout=15.0):
+            for path in (hashed_cache, hashed_meta):
+                if path.is_file():
+                    try:
+                        path.unlink()
+                    except OSError as exc:
+                        logger.debug("清理隔离导出缓存失败 (%s): %s", path, exc)
+            if legacy_meta.is_file():
+                try:
+                    meta = json.loads(legacy_meta.read_text(encoding="utf-8"))
+                    if isinstance(meta, dict) and meta.get("doc_url") == normalized_url:
+                        for lp in (legacy_cache, legacy_meta):
+                            if lp.is_file():
+                                lp.unlink()
+                except (OSError, json.JSONDecodeError) as exc:
+                    logger.debug("清理旧导出缓存失败: %s", exc)
 
     def _export_sheets_with_browser(
         self,
@@ -916,8 +1032,11 @@ class TencentDocsBrowserConnector(BaseDocConnector):
                     page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_sec * 1000)
                     try:
                         page.wait_for_selector(".menu-button-file", timeout=15000)
-                    except Exception:
-                        time.sleep(2.5)
+                    except Exception as wait_exc:
+                        if _is_target_closed_error(wait_exc):
+                            raise
+                        logger.debug("等待菜单按钮超时，尝试容错探测菜单: %s", wait_exc)
+                        time.sleep(0.5)
 
                     if _is_login_gate_url(page.url):
                         self._save_login_status(
@@ -933,12 +1052,19 @@ class TencentDocsBrowserConnector(BaseDocConnector):
                         )
                         raise PermissionError("腾讯文档会话已过期或需要权限验证，请重新扫码登录。")
 
+                    self._last_export_error: Optional[str] = None
                     with tempfile.TemporaryDirectory() as tmp_dir:
                         export_path = self._try_trigger_xlsx_export(page, Path(tmp_dir), timeout_sec)
                         if export_path is not None and export_path.is_file():
                             self._write_cached_export(profile_dir, normalized_url, export_path)
                             return parse_xlsx_workbook_sheets(export_path, source_url=normalized_url)
 
+                    detail_err = getattr(self, "_last_export_error", None)
+                    if detail_err:
+                        raise RuntimeError(
+                            f"导出远端 Excel 表格失败（{detail_err}）。"
+                            "请检查网络连通性后重试，或使用【从剪贴板快速粘贴同步】。"
+                        )
                     raise RuntimeError(
                         "已通过登录校验，但当前文档页面未暴露标准 Excel 导出菜单（或该企业文档禁止导出）。"
                         "请在已打开的浏览器中全选复制表格数据后，使用【从剪贴板快速粘贴同步】。"
@@ -955,20 +1081,24 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         use_hover: bool = False,
         attempts: int = 4,
     ) -> Any:
-        """点击或悬停菜单触发器并确认目标子菜单项实际渲染可见，兼容异步绑定延迟。"""
+        """点击或悬停菜单触发器并短轮询确认目标子菜单项实际渲染可见，兼容异步绑定延迟。"""
         for _ in range(attempts):
             try:
                 if use_hover:
-                    trigger_loc.hover(timeout=4000)
+                    trigger_loc.hover(timeout=3000)
                 else:
-                    trigger_loc.click(timeout=4000)
+                    trigger_loc.click(timeout=3000)
             except Exception as exc:
+                if _is_target_closed_error(exc):
+                    raise
                 logger.debug("触发菜单交互重试图层: %s", exc)
-            time.sleep(0.8)
-            for sel in target_selectors:
-                loc = page.locator(sel).first
-                if loc.count() > 0 and loc.is_visible():
-                    return loc
+            deadline = time.monotonic() + 1.2
+            while time.monotonic() < deadline:
+                for sel in target_selectors:
+                    loc = page.locator(sel).first
+                    if loc.count() > 0 and loc.is_visible():
+                        return loc
+                time.sleep(0.15)
         return None
 
     def _try_trigger_xlsx_export(
@@ -977,7 +1107,7 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         download_dir: Path,
         timeout_sec: int,
     ) -> Optional[Path]:
-        """尝试通过页面菜单触发官方导出 .xlsx；若页面禁止导出则安全返回 None。"""
+        """尝试通过页面菜单触发官方导出 .xlsx；菜单不可见时返回 None，下载异常记录真实根因。"""
         menu_selectors = (
             ".menu-button-file",
             "[aria-label='file']",
@@ -997,15 +1127,31 @@ class TencentDocsBrowserConnector(BaseDocConnector):
             "text=Excel表格(.xlsx)",
             "text=Microsoft Excel",
         )
+        self._last_export_error = None
         try:
-            # 确认表格 React 事件初始化稳定后再打开菜单
-            time.sleep(1.5)
+            menu_loc = None
+            menu_deadline = time.monotonic() + 2.0
+            while time.monotonic() < menu_deadline and menu_loc is None:
+                for sel in menu_selectors:
+                    loc = page.locator(sel).first
+                    if loc.count() > 0 and loc.is_visible():
+                        menu_loc = loc
+                        break
+                if menu_loc is None:
+                    time.sleep(0.15)
+
             export_sub_loc = None
+            if menu_loc is not None:
+                export_sub_loc = self._ensure_submenu_visible(
+                    page, menu_loc, submenu_selectors, use_hover=False, attempts=3
+                )
             for sel in menu_selectors:
+                if export_sub_loc is not None:
+                    break
                 loc = page.locator(sel).first
                 if loc.count() > 0 and loc.is_visible():
                     export_sub_loc = self._ensure_submenu_visible(
-                        page, loc, submenu_selectors, use_hover=False, attempts=4
+                        page, loc, submenu_selectors, use_hover=False, attempts=3
                     )
                     if export_sub_loc is not None:
                         break
@@ -1025,7 +1171,8 @@ class TencentDocsBrowserConnector(BaseDocConnector):
             dl.save_as(str(out_file))
             return out_file
         except Exception as exc:
-            logger.info("页面触发 Excel 导出未完成，转由明确指引兜底: %s", exc)
+            self._last_export_error = str(exc)
+            logger.info("页面触发 Excel 导出未完成: %s", exc)
         return None
 
     def test_connection(

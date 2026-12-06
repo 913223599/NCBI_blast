@@ -360,8 +360,24 @@ def test_sync_pipeline_multi_sheet_preserves_local_assets_and_soft_marks_missing
     assert h1_meta["customLabNote"] == "manual-keep"
 
     zj_after = conn.execute("SELECT metadata FROM records WHERE sample_code='ZJ0001'").fetchone()
-    assert zj_after is not None
-    assert json.loads(zj_after["metadata"])["remoteSync"]["missingFromRemote"] is True
+    assert zj_after is None
+    conn.close()
+
+    # 显式使用 mark_only 模式时保留缺失记录并标记 missingFromRemote=True
+    _build_minimal_xlsx(tmp_path / "workbook.xlsx", _sample_workbook_sheets(include_zj=True))
+    pipeline.commit_sync(connector["id"], sheet_id=ALL_STRAIN_SHEETS_ID, skip_unchanged_rows=True)
+    _build_minimal_xlsx(tmp_path / "workbook.xlsx", _sample_workbook_sheets(include_zj=False))
+    pipeline.commit_sync(
+        connector["id"],
+        sheet_id=ALL_STRAIN_SHEETS_ID,
+        skip_unchanged_rows=True,
+        delete_missing_mode="mark_only",
+    )
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    zj_marked = conn.execute("SELECT metadata FROM records WHERE sample_code='ZJ0001'").fetchone()
+    assert zj_marked is not None
+    assert json.loads(zj_marked["metadata"])["remoteSync"]["missingFromRemote"] is True
     conn.close()
 
 
@@ -981,7 +997,24 @@ def test_empty_shell_placeholder_guard_and_safe_prune_with_scheduler(tmp_path: P
     assert "rec_shell_del_2" not in remaining_ids
     assert {"rec_shell_seq_prot", "rec_shell_assay_prot", "rec_shell_batch_prot", "rec_shell_custom_prot", "rec_shell_other_conn"} <= remaining_ids
 
-    # 3b. 再次插入新空壳并移除 ZJ0001 执行全量同步：空壳被清理、ZJ0001 保留并软标记
+    # 3b. 再次插入新空壳、有序列关联业务行（受保护）及移除无外链 ZJ0001：空壳与无外链删除，有外链打标保留
+    prot_meta = json.dumps(
+        {
+            "remoteSync": {
+                "connectorId": cid,
+                "sheetId": "__all_strain_sheets__",
+                "missingFromRemote": False,
+            }
+        },
+        ensure_ascii=False,
+    )
+    conn.execute(
+        """
+        INSERT INTO records (id, name, sample_code, species, strain, sample_type, sequence_type, sequence, metadata, added_at)
+        VALUES ('rec_prot_with_seq', 'QDBA0161', 'QDBA0161', 'Aeromonas', 'QDBA0161', 'Bacteria', '16S', 'ATGGCTAGCT', ?, '2026-12-01T00:00:00Z')
+        """,
+        (prot_meta,),
+    )
     conn.execute(
         """
         INSERT INTO records (id, name, sample_code, sample_type, sequence_type, metadata, added_at)
@@ -995,14 +1028,159 @@ def test_empty_shell_placeholder_guard_and_safe_prune_with_scheduler(tmp_path: P
     _build_minimal_xlsx(tmp_path / "workbook.xlsx", _sample_workbook_sheets(include_zj=False))
     run_full = pipeline.commit_sync(cid, sheet_id=ALL_STRAIN_SHEETS_ID)
     assert run_full["diff_summary"]["pruned_empty_count"] == 1
-    assert run_full["diff_summary"]["missing_marked_count"] == 1
+    assert run_full["deleted_count"] == 1
+    assert run_full["missing_marked_count"] == 1
 
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     assert conn.execute("SELECT 1 FROM records WHERE id='rec_shell_del_3'").fetchone() is None
-    zj_row = conn.execute("SELECT metadata FROM records WHERE sample_code='ZJ0001'").fetchone()
-    assert zj_row is not None
-    assert json.loads(zj_row["metadata"])["remoteSync"]["missingFromRemote"] is True
+    assert conn.execute("SELECT 1 FROM records WHERE sample_code='ZJ0001'").fetchone() is None
+    prot_row = conn.execute("SELECT metadata FROM records WHERE id='rec_prot_with_seq'").fetchone()
+    assert prot_row is not None
+    assert json.loads(prot_row["metadata"])["remoteSync"]["missingFromRemote"] is True
     conn.close()
+
+
+def test_remote_field_clear_notes_single_sheet_delete_guard_and_cache_invalidate(
+    tmp_path: Path,
+) -> None:
+    """回归覆盖：远端清空字段与备注变更落库、单表删隔离、0行防误删熔断、keep_local指纹保护、load防节流穿透。"""
+    import json
+    import sqlite3
+
+    from fastapi.testclient import TestClient
+
+    from src.backend import api_server
+    from src.backend.routes import strains as strains_route
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.strain_sheet_normalizer import ALL_STRAIN_SHEETS_ID
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    xlsx_path = _build_minimal_xlsx(
+        tmp_path / "workbook.xlsx",
+        [
+            (
+                "HJBV",
+                ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
+                [
+                    ["HJBV0001", "-", "溶藻弧菌", "HJBV-AA-01~03", "2026-12-01", "初筛菌株"],
+                    ["HJBV0002", "B", "副溶血弧菌", "HJBV-AA-04~06", "2026-12-01", "备份"],
+                ],
+            ),
+            (
+                "杂菌",
+                ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
+                [["ZJ0001", "-", "未知杂菌", "ZJ-AA-01~03", "2026-12-01", "待鉴"]],
+            ),
+        ],
+    )
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    conn_cfg = pipeline.create_connector(
+        {
+            "plugin_id": "local_file_sync",
+            "name": "回归全功能表",
+            "target_type": "strain_records",
+            "config": {"path": str(xlsx_path)},
+        }
+    )
+    cid = conn_cfg["id"]
+    pipeline.commit_sync(cid, sheet_id=ALL_STRAIN_SHEETS_ID, target_type="strain_records")
+    fp_before = pipeline.get_connector(cid)["last_fingerprint"]
+
+    # 1. 远端清空 HJBV0001 保存位置与标识，并修改备注列；同分表删 HJBV0002；单表同步 HJBV 不得误删 杂菌 ZJ0001
+    _build_minimal_xlsx(
+        tmp_path / "workbook.xlsx",
+        [
+            (
+                "HJBV",
+                ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
+                [["HJBV0001", "", "溶藻弧菌", "", "2026-12-01", "已复核改备注"]],
+            ),
+            (
+                "杂菌",
+                ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
+                [["ZJ0001", "-", "未知杂菌", "ZJ-AA-01~03", "2026-12-01", "待鉴"]],
+            ),
+        ],
+    )
+    run_hjbv = pipeline.commit_sync(cid, sheet_id="HJBV", target_type="strain_records", skip_unchanged_rows=True)
+    assert run_hjbv["updated_count"] == 1
+    assert run_hjbv["deleted_count"] == 1
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    h1 = conn.execute("SELECT position, box_id, code_source, metadata FROM records WHERE sample_code='HJBV0001'").fetchone()
+    assert h1["position"] in (None, "")
+    assert h1["box_id"] in (None, "")
+    assert h1["code_source"] in (None, "")
+    assert json.loads(h1["metadata"])["notes"] == "已复核改备注"
+    assert conn.execute("SELECT 1 FROM records WHERE sample_code='HJBV0002'").fetchone() is None
+    assert conn.execute("SELECT 1 FROM records WHERE sample_code='ZJ0001'").fetchone() is not None
+
+    # 2. keep_local 在存在冲突时不覆盖 last_fingerprint
+    _build_minimal_xlsx(
+        tmp_path / "workbook.xlsx",
+        [
+            (
+                "HJBV",
+                ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
+                [["HJBV0001", "-", "更改物种冲突", "HJBV-AA-01~03", "2026-12-01", "冲突"]],
+            ),
+            (
+                "杂菌",
+                ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
+                [["ZJ0001", "-", "未知杂菌", "ZJ-AA-01~03", "2026-12-01", "待鉴"]],
+            ),
+        ],
+    )
+    fp_prev = pipeline.get_connector(cid)["last_fingerprint"]
+    run_keep = pipeline.commit_sync(
+        cid,
+        sheet_id=ALL_STRAIN_SHEETS_ID,
+        target_type="strain_records",
+        conflict_strategy="keep_local",
+    )
+    assert run_keep["conflict_count"] == 2
+    assert pipeline.get_connector(cid)["last_fingerprint"] == fp_prev
+    assert fp_before != fp_prev
+
+    # 3. 远端 0 行时触发防误清空熔断，本地记录全部保留
+    _build_minimal_xlsx(
+        tmp_path / "workbook.xlsx",
+        [("编码汇总", ["名称", "属码"], [["编码规则", "说明"]])],
+    )
+    run_guard = pipeline.commit_sync(cid, sheet_id=ALL_STRAIN_SHEETS_ID, target_type="strain_records")
+    assert run_guard["deletion_guard_triggered"] is True
+    assert run_guard["deleted_count"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 2
+    conn.close()
+
+    # 4. invalidate_cache() 清空 _last_load_time 后紧接着 /api/strain/load 绝不返回 throttled
+    mgr = StrainDBManager(db_path=str(db_path))
+    monkeypatch_ctx = pytest.MonkeyPatch()
+    monkeypatch_ctx.setattr("src.backend.strain_db.get_strain_db_manager", lambda: mgr)
+    try:
+        strains_route.invalidate_cache()
+        client = TestClient(api_server.app)
+        r1 = client.get("/api/strain/load")
+        assert r1.status_code == 200
+        assert r1.json().get("status") != "throttled"
+        strains_route.invalidate_cache()
+        r2 = client.get("/api/strain/load")
+        assert r2.status_code == 200
+        assert r2.json().get("status") != "throttled"
+        assert len(r2.json()["records"]) == 2
+    finally:
+        monkeypatch_ctx.undo()
+        strains_route.invalidate_cache()
 
 

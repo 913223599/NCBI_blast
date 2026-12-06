@@ -91,6 +91,13 @@
                   ({{ getDuplicates(group).length + 1 }})
                 </span>
               </span>
+              <span
+                v-if="isMissingFromRemote(group.representative)"
+                class="missing-remote-badge"
+                title="远端共享表格中已删除该行，因本地保留关联序列或配型记录而保留"
+              >
+                远端已删
+              </span>
             </td>
             <td v-if="visibility.species" class="col-species">
               <span v-if="group.representative.species" class="species-badge">{{ group.representative.species }}</span>
@@ -212,6 +219,13 @@
               <td v-if="visibility.sampleCode !== false" class="col-sample-code">
                 <span class="accession-tag" @click.stop="emit('viewDetail', duplicate)">
                   {{ duplicate.sampleCode || duplicate.name || '-' }}
+                </span>
+                <span
+                  v-if="isMissingFromRemote(duplicate)"
+                  class="missing-remote-badge"
+                  title="远端共享表格中已删除该行，因本地保留关联序列或配型记录而保留"
+                >
+                  远端已删
                 </span>
               </td>
               <td v-if="visibility.species" class="col-species">
@@ -436,6 +450,15 @@ function getSampleTypeClass(sampleType?: string): string {
     return lower
   }
   return 'other'
+}
+
+function isMissingFromRemote(record: StrainRecord): boolean {
+  const remoteSync = record.metadata?.remoteSync
+  return Boolean(
+    remoteSync &&
+      typeof remoteSync === 'object' &&
+      (remoteSync as Record<string, unknown>).missingFromRemote === true
+  )
 }
 
 function getGroupKey(record: StrainRecord): string {
@@ -827,5 +850,18 @@ function getLocationString(record: StrainRecord) {
   font-size: 0.7em;
   color: #64748b;
   margin-left: 4px;
+}
+
+.missing-remote-badge {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: #c2410c;
+  background: #ffedd5;
+  border: 1px solid #fdba74;
+  vertical-align: middle;
 }
 </style>

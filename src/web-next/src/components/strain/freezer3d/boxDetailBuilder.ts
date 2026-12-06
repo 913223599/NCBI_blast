@@ -25,7 +25,7 @@ import { resolveSampleColorHex } from './geometryBuilders'
 
 const ROW_LABELS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
 
-const noopRaycast: THREE.Object3D['raycast'] = () => {}
+const noopRaycast: THREE.Object3D['raycast'] = () => { }
 
 function setUserData(obj: THREE.Object3D, data: FreezerMeshUserData): void {
   obj.userData = data
@@ -410,9 +410,9 @@ export function ensureBoxDetailsBuilt(
     slotLookup.length > 0 && slotLookup.every((s) => /^\d+$/.test(s.label))
   const rowLabels = isNumericBox
     ? Array.from({ length: rows }, (_, idx) => {
-        const startNum = idx * cols + 1
-        return startNum < 100 ? String(startNum).padStart(2, '0') : String(startNum)
-      })
+      const startNum = idx * cols + 1
+      return startNum < 100 ? String(startNum).padStart(2, '0') : String(startNum)
+    })
     : Array.from({ length: rows }, (_, idx) => makeSlotLabel(idx, 1).replace(/\d+$/, ''))
   const colLabels = Array.from({ length: cols }, (_, idx) => String(idx + 1))
 
@@ -457,7 +457,7 @@ export function ensureBoxDetailsBuilt(
   }
 
   // 5. 目标孔位高亮脉冲环
-  const highlightRing = new THREE.Mesh(assets.highlightRingGeo, assets.highlightRingMat)
+  const highlightRing = new THREE.Mesh(assets.locateHighlightRingGeo, assets.highlightRingMat)
   highlightRing.visible = false
   highlightRing.scale.set(cellPitch * 0.96, 1, cellPitch * 0.96)
   setUserData(highlightRing, boxFallbackUd)

@@ -24,6 +24,7 @@ from src.backend.strain_db import StrainDBManager
 
 from .connectors.base import TabularDataset
 from .connectors.plugin_manager import ConnectorPluginManager
+from .freezer_binding import load_freezers_rows, reconcile_freezer_occupancy
 from .schema import ensure_biobank_schema
 from .secret_store import BiobankSecretStore
 from .strain_sheet_normalizer import (
@@ -701,7 +702,7 @@ class BiobankSyncPipeline:
             rid = str(rec["id"])
             existing_meta_by_id[rid] = rec["metadata"]
             if rec["sample_code"]:
-                existing_by_code[str(rec["sample_code"]).strip()] = rec
+                existing_by_code[str(rec["sample_code"]).strip().upper()] = rec
             key = (str(rec["name"] or "").strip(), str(rec["species"] or "").strip())
             if key[0]:
                 existing_by_name_sp[key] = rec
@@ -717,7 +718,7 @@ class BiobankSyncPipeline:
             "field_changed": 0,
         }
         for row in rows:
-            code = str(row.get("sample_code") or "").strip()
+            code = str(row.get("sample_code") or "").strip().upper()
             name_sp = (str(row.get("name") or "").strip(), str(row.get("species") or "").strip())
             matched_row = existing_by_code.get(code) if code else None
             if matched_row is None and name_sp[0]:
@@ -801,8 +802,19 @@ class BiobankSyncPipeline:
         try:
             if resolved_target == "strain_records":
                 diff_items, counts, _changed, _meta = self._classify_strain_diff_detailed(conn, normalized)
+                missing_plan = self._plan_missing_remote_actions(
+                    conn,
+                    connector_id,
+                    sheet_id=sheet_id,
+                    diff_items=diff_items,
+                    normalized_count=len(normalized),
+                )
+                counts["deleted"] = len(missing_plan["deletable"])
+                counts["missing_protected"] = len(missing_plan["protected"])
+                counts["deletion_guard_triggered"] = 1 if missing_plan["guard_triggered"] else 0
             else:
                 diff_items, counts = self._classify_assay_diff(conn, normalized, panel_id)
+                missing_plan = {"deletable": [], "protected": [], "guard_triggered": False}
         finally:
             conn.close()
 
@@ -811,6 +823,33 @@ class BiobankSyncPipeline:
             {"status": status, "matched_id": mid, **row}
             for status, mid, row in diff_items[: max(1, limit)]
         ]
+        if resolved_target == "strain_records" and len(preview_items) < max(1, limit):
+            for del_rec in missing_plan["deletable"]:
+                if len(preview_items) >= max(1, limit):
+                    break
+                preview_items.append(
+                    {
+                        "status": "delete",
+                        "matched_id": str(del_rec["id"]),
+                        "sample_code": del_rec["sample_code"] or "",
+                        "name": del_rec["name"] or "",
+                        "species": del_rec["species"] or "",
+                        "position": del_rec["position"] or "",
+                    }
+                )
+            for prot_rec in missing_plan["protected"]:
+                if len(preview_items) >= max(1, limit):
+                    break
+                preview_items.append(
+                    {
+                        "status": "missing_protected",
+                        "matched_id": str(prot_rec["id"]),
+                        "sample_code": prot_rec["sample_code"] or "",
+                        "name": prot_rec["name"] or "",
+                        "species": prot_rec["species"] or "",
+                        "position": prot_rec["position"] or "",
+                    }
+                )
         return {
             "connector_id": connector_id,
             "target_type": resolved_target,
@@ -996,6 +1035,233 @@ class BiobankSyncPipeline:
         finally:
             conn.close()
 
+    @staticmethod
+    def _record_belongs_to_sheet(
+        rec_meta: Dict[str, Any],
+        rec: sqlite3.Row,
+        sheet_id: Optional[str],
+    ) -> bool:
+        if not sheet_id or sheet_id == ALL_STRAIN_SHEETS_ID:
+            return True
+        target = str(sheet_id).strip()
+        target_upper = target.upper()
+        raw_rs = rec_meta.get("remoteSync")
+        remote_sync: Dict[str, Any] = raw_rs if isinstance(raw_rs, dict) else {}
+        sync_sheet = str(remote_sync.get("sheetId") or "").strip()
+        source_sheet = str(rec_meta.get("sourceSheet") or "").strip()
+        remote_sheet = str(rec_meta.get("remoteSheet") or "").strip()
+        if target in {sync_sheet, source_sheet, remote_sheet}:
+            return True
+        if sync_sheet and sync_sheet != ALL_STRAIN_SHEETS_ID:
+            return False
+        rec_genus = str(rec["code_genus"] or "").strip().upper()
+        if rec_genus and (rec_genus == target_upper or (target == "杂菌" and rec_genus == "ZJ")):
+            return True
+        return False
+
+    def _collect_strong_asset_refs(
+        self,
+        conn: sqlite3.Connection,
+        candidates: List[sqlite3.Row],
+    ) -> Tuple[set[str], set[str]]:
+        """仅收集不可轻易自动删库的科研强资产引用（序列库、配型谱与分析关联）。"""
+        if not candidates:
+            return set(), set()
+        existing_tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        cand_ids = [str(r["id"]) for r in candidates]
+        cand_codes = sorted({str(r["sample_code"] or "").strip() for r in candidates if r["sample_code"]})
+        cand_tokens = sorted(
+            {
+                tok
+                for r in candidates
+                for tok in (str(r["sample_code"] or "").strip(), str(r["name"] or "").strip())
+                if tok
+            }
+        )
+        ref_ids: set[str] = set()
+        ref_tokens: set[str] = set()
+        ref_ids |= self._query_referenced_values(
+            conn, existing_tables, "phage_host_assays", ("phage_sample_id", "host_strain_id"), cand_ids
+        )
+        ref_tokens |= self._query_referenced_values(
+            conn, existing_tables, "phage_host_assays", ("phage_name", "host_name"), cand_tokens
+        )
+        ref_ids |= self._query_referenced_values(
+            conn, existing_tables, "sample_analysis_links", ("sample_id",), cand_ids
+        )
+        ref_ids |= self._query_referenced_values(
+            conn, existing_tables, "biobank_attachments", ("entity_id",), cand_ids, extra_where="entity_type = 'sample'"
+        )
+        ext_ids, ext_tokens = self._collect_external_sequence_refs(cand_ids, cand_codes)
+        ref_ids |= ext_ids
+        ref_tokens |= ext_tokens
+        for rec in candidates:
+            if str(rec["sequence"] or "").strip():
+                ref_ids.add(str(rec["id"]))
+        return ref_ids, ref_tokens
+
+    def _plan_missing_remote_actions(
+        self,
+        conn: sqlite3.Connection,
+        connector_id: str,
+        *,
+        sheet_id: Optional[str],
+        diff_items: List[Tuple[str, Optional[str], Dict[str, Any]]],
+        normalized_count: int,
+        delete_missing_mode: str = "prune_unreferenced",
+    ) -> Dict[str, Any]:
+        seen_ids = {mid for _st, mid, _r in diff_items if mid}
+        seen_codes = {
+            str(r.get("sample_code") or "").strip().upper()
+            for _st, _mid, r in diff_items
+            if r.get("sample_code")
+        }
+        return self._plan_missing_remote_actions_from_sets(
+            conn,
+            connector_id,
+            sheet_id=sheet_id,
+            seen_ids=seen_ids,
+            seen_codes=seen_codes,
+            normalized_count=normalized_count,
+            delete_missing_mode=delete_missing_mode,
+        )
+
+    def _apply_missing_remote_actions_with_conn(
+        self,
+        conn: sqlite3.Connection,
+        connector_id: str,
+        *,
+        sheet_id: Optional[str],
+        seen_record_ids: set[str],
+        seen_codes_upper: set[str],
+        now: str,
+        normalized_count: int,
+        delete_missing_mode: str,
+    ) -> Tuple[int, int, int, List[str], bool]:
+        pruned_empty = self._prune_empty_remote_shell_records_with_conn(
+            conn,
+            connector_id,
+            seen_record_ids=seen_record_ids,
+        )
+        plan = self._plan_missing_remote_actions_from_sets(
+            conn,
+            connector_id,
+            sheet_id=sheet_id,
+            seen_ids=seen_record_ids,
+            seen_codes=seen_codes_upper,
+            normalized_count=normalized_count,
+            delete_missing_mode=delete_missing_mode,
+        )
+        if plan["guard_triggered"]:
+            return 0, 0, pruned_empty, [], True
+
+        deletable = plan["deletable"]
+        protected = plan["protected"]
+        deleted_count = 0
+        if deletable:
+            conn.executemany("DELETE FROM records WHERE id = ?", [(str(r["id"]),) for r in deletable])
+            deleted_count = len(deletable)
+
+        missing_marked = 0
+        protected_codes: List[str] = []
+        for rec in protected:
+            rid = str(rec["id"])
+            code_label = str(rec["sample_code"] or rec["name"] or rid).strip()
+            protected_codes.append(code_label)
+            try:
+                loaded = json.loads(rec["metadata"] or "{}")
+            except json.JSONDecodeError:
+                continue
+            remote_sync = loaded.get("remoteSync")
+            if isinstance(remote_sync, dict) and not remote_sync.get("missingFromRemote"):
+                remote_sync["missingFromRemote"] = True
+                remote_sync["missingDetectedAt"] = now
+                conn.execute(
+                    "UPDATE records SET metadata = ? WHERE id = ?",
+                    (json.dumps(loaded, ensure_ascii=False), rid),
+                )
+                missing_marked += 1
+        return deleted_count, missing_marked, pruned_empty, protected_codes, False
+
+    def _plan_missing_remote_actions_from_sets(
+        self,
+        conn: sqlite3.Connection,
+        connector_id: str,
+        *,
+        sheet_id: Optional[str],
+        seen_ids: set[str],
+        seen_codes: set[str],
+        normalized_count: int,
+        delete_missing_mode: str = "prune_unreferenced",
+    ) -> Dict[str, Any]:
+        missing_rows: List[sqlite3.Row] = []
+        for rec in conn.execute(
+            """
+            SELECT id, name, accession, species, strain, source, host, collection_date,
+                   country, sequence, freezer_id, shelf_id, cabinet_id, drawer_id, position,
+                   sample_code, code_source, code_species, code_genus, code_passage, metadata
+            FROM records
+            """
+        ).fetchall():
+            rid = str(rec["id"])
+            if rid in seen_ids:
+                continue
+            code_upper = str(rec["sample_code"] or "").strip().upper()
+            if code_upper and code_upper in seen_codes:
+                continue
+            if is_empty_shell_strain_record(dict(rec)):
+                continue
+            raw_meta = rec["metadata"]
+            if not raw_meta:
+                continue
+            try:
+                loaded = json.loads(raw_meta)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(loaded, dict):
+                continue
+            remote_sync = loaded.get("remoteSync")
+            if not isinstance(remote_sync, dict) or remote_sync.get("connectorId") != connector_id:
+                continue
+            if not self._record_belongs_to_sheet(loaded, rec, sheet_id):
+                continue
+            missing_rows.append(rec)
+
+        if not missing_rows:
+            return {"deletable": [], "protected": [], "guard_triggered": False}
+        if normalized_count == 0:
+            logger.warning(
+                "连接器 %s 本轮同步有效数据 0 条却存在 %d 条本地归属记录，触发防误清空保护跳过删除。",
+                connector_id,
+                len(missing_rows),
+            )
+            return {"deletable": [], "protected": [], "guard_triggered": True}
+        if delete_missing_mode == "force_delete":
+            return {"deletable": missing_rows, "protected": [], "guard_triggered": False}
+        if delete_missing_mode == "mark_only":
+            return {"deletable": [], "protected": missing_rows, "guard_triggered": False}
+
+        ref_ids, ref_tokens = self._collect_strong_asset_refs(conn, missing_rows)
+        deletable: List[sqlite3.Row] = []
+        protected: List[sqlite3.Row] = []
+        for rec in missing_rows:
+            rid = str(rec["id"])
+            s_code = str(rec["sample_code"] or "").strip()
+            s_name = str(rec["name"] or "").strip()
+            is_protected = (
+                rid in ref_ids
+                or (bool(s_code) and s_code in ref_tokens)
+                or (bool(s_name) and s_name in ref_tokens)
+            )
+            if is_protected:
+                protected.append(rec)
+            else:
+                deletable.append(rec)
+        return {"deletable": deletable, "protected": protected, "guard_triggered": False}
+
     def _apply_strain_records(
         self,
         conn: sqlite3.Connection,
@@ -1009,12 +1275,16 @@ class BiobankSyncPipeline:
         existing_meta_by_id: Optional[Dict[str, Any]] = None,
         skip_unchanged_rows: bool = False,
         mark_missing_for_connector: bool = False,
-    ) -> Tuple[int, int, int, int, int, int]:
-        inserted = updated = conflict = skipped = missing_marked = pruned_empty = 0
+        delete_missing_mode: str = "prune_unreferenced",
+    ) -> Tuple[int, int, int, int, int, int, int, List[str], bool]:
+        inserted = updated = conflict = skipped = 0
         seen_record_ids: set[str] = set()
+        seen_codes_upper: set[str] = set()
         meta_map = existing_meta_by_id or {}
 
         for status, matched_id, row in diff_items:
+            if row.get("sample_code"):
+                seen_codes_upper.add(str(row["sample_code"]).strip().upper())
             if status == "conflict":
                 if matched_id:
                     seen_record_ids.add(matched_id)
@@ -1064,14 +1334,14 @@ class BiobankSyncPipeline:
                             sequence = COALESCE(?, sequence),
                             box_id = CASE
                                 WHEN TRIM(COALESCE(freezer_id, '')) != '' THEN box_id
-                                ELSE COALESCE(?, box_id)
+                                ELSE ?
                             END,
-                            position = COALESCE(?, position),
+                            position = ?,
                             sample_code = COALESCE(?, sample_code),
-                            code_source = COALESCE(?, code_source),
-                            code_category = COALESCE(?, code_category),
-                            code_genus = COALESCE(?, code_genus),
-                            code_serial = COALESCE(?, code_serial),
+                            code_source = ?,
+                            code_category = ?,
+                            code_genus = ?,
+                            code_serial = ?,
                             metadata = ?
                         WHERE id = ?
                         """,
@@ -1152,49 +1422,38 @@ class BiobankSyncPipeline:
             )
             inserted += 1
 
+        deleted_count = missing_marked = pruned_empty = 0
+        protected_missing_codes: List[str] = []
+        guard_triggered = False
         if mark_missing_for_connector:
-            pruned_empty = self._prune_empty_remote_shell_records_with_conn(
+            (
+                deleted_count,
+                missing_marked,
+                pruned_empty,
+                protected_missing_codes,
+                guard_triggered,
+            ) = self._apply_missing_remote_actions_with_conn(
                 conn,
                 connector_id,
+                sheet_id=sheet_id,
                 seen_record_ids=seen_record_ids,
+                seen_codes_upper=seen_codes_upper,
+                now=now,
+                normalized_count=len(diff_items),
+                delete_missing_mode=delete_missing_mode,
             )
-            for rec in conn.execute(
-                """
-                SELECT id, name, accession, species, strain, source, host, collection_date,
-                       country, sequence, freezer_id, shelf_id, cabinet_id, drawer_id,
-                       sample_code, code_source, code_species, code_passage, metadata
-                FROM records
-                """
-            ).fetchall():
-                rid = str(rec["id"])
-                if rid in seen_record_ids:
-                    continue
-                if is_empty_shell_strain_record(dict(rec)):
-                    continue
-                raw_meta = rec["metadata"]
-                if not raw_meta:
-                    continue
-                try:
-                    loaded = json.loads(raw_meta)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(loaded, dict):
-                    continue
-                remote_sync = loaded.get("remoteSync")
-                if (
-                    isinstance(remote_sync, dict)
-                    and remote_sync.get("connectorId") == connector_id
-                    and not remote_sync.get("missingFromRemote")
-                ):
-                    remote_sync["missingFromRemote"] = True
-                    remote_sync["missingDetectedAt"] = now
-                    conn.execute(
-                        "UPDATE records SET metadata = ? WHERE id = ?",
-                        (json.dumps(loaded, ensure_ascii=False), rid),
-                    )
-                    missing_marked += 1
 
-        return inserted, updated, conflict, skipped, missing_marked, pruned_empty
+        return (
+            inserted,
+            updated,
+            conflict,
+            skipped,
+            missing_marked,
+            pruned_empty,
+            deleted_count,
+            protected_missing_codes,
+            guard_triggered,
+        )
 
     def _lookup_sample_ids(self, conn: sqlite3.Connection) -> Dict[str, str]:
         lookup: Dict[str, str] = {}
@@ -1347,39 +1606,56 @@ class BiobankSyncPipeline:
         raw_text: Optional[str] = None,
         force_refresh: bool = False,
         skip_unchanged_rows: bool = False,
+        delete_missing_mode: str = "prune_unreferenced",
         preloaded: Optional[Tuple[TabularDataset, str, List[Dict[str, Any]], Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """执行数据同步：落盘快照、按策略写入 SQLite 并记录审计表 `biobank_sync_runs`。"""
         if conflict_strategy not in {"keep_local", "overwrite_remote", "append_only"}:
             raise ValueError(f"不支持的冲突策略: {conflict_strategy}")
+        if delete_missing_mode not in {"prune_unreferenced", "mark_only", "force_delete"}:
+            raise ValueError(f"不支持的远端删除同步策略: {delete_missing_mode}")
 
         run_id = f"run_{uuid.uuid4().hex[:12]}"
         started_at = datetime.now(timezone.utc).isoformat()
         resolved_target = target_type or "matching_assays"
+        if preloaded is not None:
+            self.get_connector(connector_id)
+            dataset, resolved_target, normalized, clean_stats = preloaded
+        else:
+            _rec, dataset, resolved_target, normalized, clean_stats = self._fetch_and_normalize_detailed(
+                connector_id,
+                sheet_id=sheet_id,
+                target_type=target_type,
+                layout_mode=layout_mode,
+                mapping=mapping,
+                panel_id=panel_id,
+                raw_text=raw_text,
+                force_refresh=force_refresh,
+            )
+
         conn = self._connect()
         try:
-            if preloaded is not None:
-                self.get_connector(connector_id)
-                dataset, resolved_target, normalized, clean_stats = preloaded
-            else:
-                _rec, dataset, resolved_target, normalized, clean_stats = self._fetch_and_normalize_detailed(
-                    connector_id,
-                    sheet_id=sheet_id,
-                    target_type=target_type,
-                    layout_mode=layout_mode,
-                    mapping=mapping,
-                    panel_id=panel_id,
-                    raw_text=raw_text,
-                    force_refresh=force_refresh,
-                )
             now = datetime.now().isoformat()
             missing_marked = 0
             pruned_empty = 0
+            deleted_count = 0
+            protected_missing_codes: List[str] = []
+            deletion_guard_triggered = False
             if resolved_target == "strain_records":
                 diff_items, diff_counts, changed_ids, existing_meta = self._classify_strain_diff_detailed(
                     conn, normalized
                 )
-                inserted, updated, conflict, skipped, missing_marked, pruned_empty = self._apply_strain_records(
+                (
+                    inserted,
+                    updated,
+                    conflict,
+                    skipped,
+                    missing_marked,
+                    pruned_empty,
+                    deleted_count,
+                    protected_missing_codes,
+                    deletion_guard_triggered,
+                ) = self._apply_strain_records(
                     conn,
                     diff_items,
                     conflict_strategy,
@@ -1389,8 +1665,13 @@ class BiobankSyncPipeline:
                     changed_ids=changed_ids,
                     existing_meta_by_id=existing_meta,
                     skip_unchanged_rows=skip_unchanged_rows,
-                    mark_missing_for_connector=(sheet_id == ALL_STRAIN_SHEETS_ID),
+                    mark_missing_for_connector=True,
+                    delete_missing_mode=delete_missing_mode,
                 )
+                if deleted_count > 0 or pruned_empty > 0:
+                    freezers_rows = load_freezers_rows(conn)
+                    if freezers_rows:
+                        reconcile_freezer_occupancy(conn, freezers_rows)
             else:
                 diff_items, diff_counts = self._classify_assay_diff(conn, normalized, panel_id)
                 inserted, updated, conflict, skipped = self._apply_matching_assays(
@@ -1406,6 +1687,7 @@ class BiobankSyncPipeline:
             fingerprint = compute_normalized_fingerprint(normalized, target_type=resolved_target)
             summary = {
                 "strategy": conflict_strategy,
+                "delete_missing_mode": delete_missing_mode,
                 "diff_counts": diff_counts,
                 "cleaned_stats": clean_stats,
                 "fingerprint": fingerprint,
@@ -1413,8 +1695,11 @@ class BiobankSyncPipeline:
                 "updated_count": updated,
                 "conflict_count": conflict,
                 "skipped_count": skipped,
+                "deleted_count": deleted_count,
                 "missing_marked_count": missing_marked,
                 "pruned_empty_count": pruned_empty,
+                "protected_missing_codes": protected_missing_codes,
+                "deletion_guard_triggered": deletion_guard_triggered,
             }
             snap_rel_path = self._write_snapshot(connector_id, run_id, dataset, normalized, summary)
 
@@ -1445,16 +1730,29 @@ class BiobankSyncPipeline:
                     finished_at,
                 ),
             )
-            conn.execute(
-                """
-                UPDATE biobank_connectors
-                SET last_sync_status = 'completed', last_sync_at = ?, last_error = NULL,
-                    last_checked_at = ?, last_fingerprint = ?, last_change_status = 'synced',
-                    last_changed_at = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (finished_at, finished_at, fingerprint, finished_at, now, connector_id),
-            )
+            should_preserve_fp = conflict_strategy == "keep_local" and conflict > 0
+            if should_preserve_fp:
+                conn.execute(
+                    """
+                    UPDATE biobank_connectors
+                    SET last_sync_status = 'completed', last_sync_at = ?, last_error = NULL,
+                        last_checked_at = ?, last_change_status = 'synced',
+                        last_changed_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (finished_at, finished_at, finished_at, now, connector_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE biobank_connectors
+                    SET last_sync_status = 'completed', last_sync_at = ?, last_error = NULL,
+                        last_checked_at = ?, last_fingerprint = ?, last_change_status = 'synced',
+                        last_changed_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (finished_at, finished_at, fingerprint, finished_at, now, connector_id),
+                )
             conn.commit()
             return self.get_sync_run(run_id)
         except Exception as exc:
@@ -1489,6 +1787,8 @@ class BiobankSyncPipeline:
 
     def _row_to_sync_run(self, row: sqlite3.Row) -> Dict[str, Any]:
         raw_diff = row["diff_summary_json"]
+        diff_summary = json.loads(raw_diff) if raw_diff else None
+        summary_dict = diff_summary if isinstance(diff_summary, dict) else {}
         return {
             "id": row["id"],
             "connector_id": row["connector_id"],
@@ -1500,8 +1800,13 @@ class BiobankSyncPipeline:
             "updated_count": row["updated_count"],
             "conflict_count": row["conflict_count"],
             "skipped_count": row["skipped_count"],
+            "deleted_count": int(summary_dict.get("deleted_count") or 0),
+            "missing_marked_count": int(summary_dict.get("missing_marked_count") or 0),
+            "pruned_empty_count": int(summary_dict.get("pruned_empty_count") or 0),
+            "protected_missing_codes": list(summary_dict.get("protected_missing_codes") or []),
+            "deletion_guard_triggered": bool(summary_dict.get("deletion_guard_triggered")),
             "snapshot_rel_path": row["snapshot_rel_path"],
-            "diff_summary": json.loads(raw_diff) if raw_diff else None,
+            "diff_summary": diff_summary,
             "error_message": row["error_message"],
             "started_at": row["started_at"],
             "finished_at": row["finished_at"],

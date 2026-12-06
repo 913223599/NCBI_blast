@@ -14,6 +14,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from ...core.broadcaster import broadcaster
+from ..services.biobank.connectors.tencent_docs_browser import ProfileBusyError
 from ..services.biobank.preservation_service import MAX_PRESERVATION_BATCHES, PreservationService
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,8 @@ def _get_preservation_service() -> PreservationService:
 
 
 def _raise_mapped_http(exc: Exception) -> None:
+    if isinstance(exc, ProfileBusyError):
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if isinstance(exc, KeyError):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if isinstance(exc, PermissionError):

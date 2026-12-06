@@ -2092,7 +2092,7 @@ describe('3D 超低温冰箱数字孪生与交互测试套件', () => {
       expect(rig.occupiedCount).toBe(3)
       expect(rig.totalCount).toBe(expectedSlots)
 
-      // 1) 外门/外机壳不再使用 highlightRingMat 顶冠青绿条
+      // 1) 外门/外机壳不再使用 highlightRingMat 顶冠指示条
       const highlightMeshesInShell: THREE.Mesh[] = []
       rig.rootGroup.traverse((obj) => {
         if (obj instanceof THREE.Mesh && obj !== rig.interiorGroup && obj.material === assets.highlightRingMat) {
@@ -2267,6 +2267,19 @@ describe('3D 超低温冰箱数字孪生与交互测试套件', () => {
     } finally {
       vi.doUnmock('../Freezer3DSceneController')
       vi.resetModules()
+    }
+  })
+
+  it('30. 定位冻存管脉冲高亮环使用醒目橙色且独立于悬停占位环几何', () => {
+    const bag = geometryBuilders.createDisposableBag()
+    try {
+      const assets = geometryBuilders.createSharedFreezerAssets(bag)
+      expect(assets.highlightRingMat.color.getHexString()).toBe('ff6b00')
+      expect(assets.highlightRingMat.toneMapped).toBe(false)
+      expect(assets.locateHighlightRingGeo).toBeDefined()
+      expect(assets.locateHighlightRingGeo).not.toBe(assets.highlightRingGeo)
+    } finally {
+      geometryBuilders.disposeBag(bag)
     }
   })
 })

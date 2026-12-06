@@ -10,6 +10,7 @@ Biobank 新规则菌毒种批量保藏编排服务 (PreservationService)。
 """
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
@@ -25,7 +26,6 @@ from src.backend.strain_db import StrainDBManager
 
 from .connectors.tencent_docs_browser import (
     TencentDocsBrowserConnector,
-    _sanitize_profile_name,
     parse_xlsx_workbook_sheets_indexed,
 )
 from .freezer_binding import (
@@ -59,7 +59,6 @@ from .remote_sheet_writer import RemoteSheetWriter, RemoteWriteResult, TencentDo
 from .schema import ensure_biobank_schema
 from .strain_sheet_normalizer import (
     ALL_STRAIN_SHEETS_ID,
-    compute_normalized_fingerprint,
     merge_strain_metadata,
 )
 from .sync_pipeline import DEFAULT_DB_PATH, BiobankSyncPipeline
@@ -559,31 +558,36 @@ class PreservationService:
 
         sheet_name = sheet_name or ("杂菌" if code == "ZJ" else code)
         genus_cn = genus_cn or code
-        connector = self._resolve_strain_connector(payload.get("connector_id"))
-        if connector is None:
-            return {
-                "ok": False,
-                "error_code": "no_connector",
-                "sheet_name": sheet_name,
-                "message": "未找到已启用的菌毒种库在线连接器，仅已保存本地属码规则。",
-            }
-        writer = self._build_remote_writer(connector)
-        if writer is None:
-            return {
-                "ok": False,
-                "error_code": "not_supported",
-                "sheet_name": sheet_name,
-                "message": f"连接器类型 {connector.get('plugin_id')} 暂不支持自动新建远端属表。",
-            }
-        secrets = self.pipeline.secret_store.get_secrets(connector["id"])
-        return writer.ensure_genus_sheet(
-            connector.get("config") or {},
-            secrets,
-            genus_code=code,
-            genus_cn=genus_cn,
-            genus_latin=genus_latin,
-            sheet_name=sheet_name,
-        )
+        target_sample_type = "Phage" if is_phage_genus_code(code) else "Bacteria"
+        with _LOCAL_COMMIT_LOCK:
+            connector = self._resolve_strain_connector(
+                payload.get("connector_id"),
+                sample_type=target_sample_type,
+            )
+            if connector is None:
+                return {
+                    "ok": False,
+                    "error_code": "no_connector",
+                    "sheet_name": sheet_name,
+                    "message": "未找到已启用的菌毒种库在线连接器，仅已保存本地属码规则。",
+                }
+            writer = self._build_remote_writer(connector)
+            if writer is None:
+                return {
+                    "ok": False,
+                    "error_code": "not_supported",
+                    "sheet_name": sheet_name,
+                    "message": f"连接器类型 {connector.get('plugin_id')} 暂不支持自动新建远端属表。",
+                }
+            secrets = self.pipeline.secret_store.get_secrets(connector["id"])
+            return writer.ensure_genus_sheet(
+                connector.get("config") or {},
+                secrets,
+                genus_code=code,
+                genus_cn=genus_cn,
+                genus_latin=genus_latin,
+                sheet_name=sheet_name,
+            )
 
     @staticmethod
     def _extract_summary_code_pairs(row: Sequence[Any]) -> List[Tuple[str, str]]:
@@ -667,14 +671,14 @@ class PreservationService:
             return []
         plugin_id = str(connector.get("plugin_id") or "")
         cfg = dict(connector.get("config") or {})
-        xlsx_path: Optional[Path] = None
         if plugin_id == "tencent_docs_browser":
-            bc = TencentDocsBrowserConnector()
-            profile_dir = bc.get_profile_dir(_sanitize_profile_name(cfg.get("profile_name")))
-            cand = profile_dir / "export_cache.xlsx"
-            if cand.is_file():
-                xlsx_path = cand
-        elif plugin_id == "local_file_sync":
+            try:
+                return TencentDocsBrowserConnector().read_cached_export_indexed(cfg, ignore_ttl=True)
+            except Exception as exc:
+                logger.debug("读取连接器隔离缓存工作簿失败（已忽略）: %s", exc)
+                return []
+        xlsx_path: Optional[Path] = None
+        if plugin_id == "local_file_sync":
             raw_p = str(cfg.get("path") or "").strip()
             if raw_p:
                 cand = Path(raw_p).expanduser().resolve()
@@ -852,6 +856,8 @@ class PreservationService:
         self,
         connector: Optional[Dict[str, Any]],
         items: List[Dict[str, Any]],
+        *,
+        allow_idempotent_existing: bool = False,
     ) -> RemoteWriteResult:
         if connector is None:
             return RemoteWriteResult(
@@ -867,7 +873,15 @@ class PreservationService:
                 message=f"连接器类型 {connector.get('plugin_id')} 暂不支持自动直写，请复制下方 TSV 手动同步。",
             )
         secrets = self.pipeline.secret_store.get_secrets(connector["id"])
-        return writer.write_strain_items(connector.get("config") or {}, secrets, items, verify_after_write=True)
+        kwargs: Dict[str, Any] = {"verify_after_write": True}
+        if allow_idempotent_existing:
+            try:
+                sig = inspect.signature(writer.write_strain_items)
+                if "allow_idempotent_existing" in sig.parameters:
+                    kwargs["allow_idempotent_existing"] = True
+            except (TypeError, ValueError):
+                logger.debug("检查 write_strain_items 签名失败，使用基础参数。")
+        return writer.write_strain_items(connector.get("config") or {}, secrets, items, **kwargs)
 
     def _validate_commit_preconditions(
         self,
@@ -1281,35 +1295,13 @@ class PreservationService:
         self,
         connector: Optional[Dict[str, Any]],
     ) -> None:
-        """远端写回后利用刚刷新的本地导出缓存同步更新连接器指纹，防止调度器下一拍多余覆盖。"""
+        """远端写回后仅失效导出缓存，严禁在未同步远端手工变更前旁路覆盖 last_fingerprint。"""
         if not connector or str(connector.get("plugin_id") or "") != "tencent_docs_browser":
             return
         try:
-            _rec, _dataset, resolved_target, normalized, _stats = (
-                self.pipeline._fetch_and_normalize_detailed(  # noqa: SLF001
-                    connector["id"],
-                    sheet_id=ALL_STRAIN_SHEETS_ID,
-                    target_type="strain_records",
-                    layout_mode="long_table",
-                    mapping=None,
-                    panel_id=None,
-                    raw_text=None,
-                    force_refresh=False,
-                )
-            )
-            fp = compute_normalized_fingerprint(
-                normalized,
-                target_type=resolved_target or "strain_records",
-            )
-            self.pipeline.update_connector_check_state(
-                connector["id"],
-                last_fingerprint=fp,
-                last_checked_at=_utc_now_iso(),
-                last_change_status="synced",
-                clear_error=True,
-            )
+            TencentDocsBrowserConnector().invalidate_cached_export(connector.get("config") or {})
         except Exception as exc:
-            logger.debug("写回后刷新连接器指纹失败（已忽略，不影响保藏结果）: %s", exc)
+            logger.debug("写回后失效连接器导出缓存失败（已忽略，不影响保藏结果）: %s", exc)
 
     def _handle_remote_first_failure(
         self,
@@ -1592,64 +1584,69 @@ class PreservationService:
             conn.close()
 
     def retry_remote_sync(self, batch_id: str) -> Dict[str, Any]:
-        """对远端未同步或写回失败的保藏批次重试同步写入。"""
-        data = self.get_batch(batch_id)
-        batch = data["batch"]
-        items = data["items"]
-        pending_items = [it for it in items if it.get("remote_status") != "synced"]
-        if not pending_items:
-            return {
-                **data,
-                "label_print_payload": build_label_print_payload(batch, items),
-                "tsv_by_sheet": batch.get("tsv_by_sheet") or {},
-                "remote_result": RemoteWriteResult(
-                    ok=True,
-                    verified=True,
-                    synced_codes=[str(it["sample_code"]) for it in items],
-                    message="该批次记录已全部同步到远端文档。",
-                ).model_dump(),
-            }
+        """对远端未同步或写回失败的保藏批次重试同步写入（开启幂等跳过防部分已落盘卡死）。"""
+        with _LOCAL_COMMIT_LOCK:
+            data = self.get_batch(batch_id)
+            batch = data["batch"]
+            items = data["items"]
+            pending_items = [it for it in items if it.get("remote_status") != "synced"]
+            if not pending_items:
+                return {
+                    **data,
+                    "label_print_payload": build_label_print_payload(batch, items),
+                    "tsv_by_sheet": batch.get("tsv_by_sheet") or {},
+                    "remote_result": RemoteWriteResult(
+                        ok=True,
+                        verified=True,
+                        synced_codes=[str(it["sample_code"]) for it in items],
+                        message="该批次记录已全部同步到远端文档。",
+                    ).model_dump(),
+                }
 
-        connector = self._resolve_strain_connector(batch.get("connector_id"))
-        result = self._execute_remote_write(connector, pending_items)
-        self._apply_remote_write_outcome(batch_id, pending_items, result)
-
-        # 全批次总数重算（含之前已成功条目）
-        updated_data = self.get_batch(batch_id)
-        all_items = updated_data["items"]
-        synced_total = sum(1 for it in all_items if it.get("remote_status") == "synced")
-        failed_total = len(all_items) - synced_total
-        conn = self._connect()
-        try:
-            conn.execute(
-                """
-                UPDATE preservation_batches
-                SET status = ?, synced_items = ?, failed_items = ?, remote_error = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    "remote_synced" if failed_total == 0 else "remote_failed",
-                    synced_total,
-                    failed_total,
-                    None if failed_total == 0 else result.message,
-                    _utc_now_iso(),
-                    batch_id,
-                ),
+            connector = self._resolve_strain_connector(batch.get("connector_id"))
+            result = self._execute_remote_write(
+                connector,
+                pending_items,
+                allow_idempotent_existing=True,
             )
-            conn.commit()
-        finally:
-            conn.close()
+            self._apply_remote_write_outcome(batch_id, pending_items, result)
 
-        if result.ok or result.synced_codes:
-            self._refresh_connector_fingerprint_after_write(connector)
+            # 全批次总数重算（含之前已成功条目）
+            updated_data = self.get_batch(batch_id)
+            all_items = updated_data["items"]
+            synced_total = sum(1 for it in all_items if it.get("remote_status") == "synced")
+            failed_total = len(all_items) - synced_total
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    UPDATE preservation_batches
+                    SET status = ?, synced_items = ?, failed_items = ?, remote_error = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        "remote_synced" if failed_total == 0 else "remote_failed",
+                        synced_total,
+                        failed_total,
+                        None if failed_total == 0 else result.message,
+                        _utc_now_iso(),
+                        batch_id,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
 
-        final_data = self.get_batch(batch_id)
-        return {
-            **final_data,
-            "label_print_payload": build_label_print_payload(final_data["batch"], final_data["items"]),
-            "tsv_by_sheet": final_data["batch"].get("tsv_by_sheet") or {},
-            "remote_result": result.model_dump(),
-        }
+            if result.ok or result.synced_codes:
+                self._refresh_connector_fingerprint_after_write(connector)
+
+            final_data = self.get_batch(batch_id)
+            return {
+                **final_data,
+                "label_print_payload": build_label_print_payload(final_data["batch"], final_data["items"]),
+                "tsv_by_sheet": final_data["batch"].get("tsv_by_sheet") or {},
+                "remote_result": result.model_dump(),
+            }
 
     def list_batches(self, limit: int = MAX_PRESERVATION_BATCHES) -> List[Dict[str, Any]]:
         conn = self._connect()
@@ -1864,57 +1861,65 @@ class PreservationService:
             for k, v in raw_updates.items()
             if str(k).strip()
         }
-        conn = self._connect()
-        try:
-            rec = conn.execute(
-                "SELECT id, code_genus, metadata FROM records WHERE UPPER(sample_code) = ?",
-                (sample_code,),
-            ).fetchone()
-            if rec is None:
-                raise KeyError(f"本地未找到菌株记录 {sample_code}")
-            meta = json.loads(rec["metadata"] or "{}") if rec["metadata"] else {}
-            genus_code = str(rec["code_genus"] or "").strip().upper()
-            default_sheet = "杂菌" if genus_code == "ZJ" else genus_code
-            sheet_name = str(
-                payload.get("sheet_name") or meta.get("remoteSheet") or default_sheet
-            ).strip()
-            raw_row = meta.get("remoteExcelRow")
-            expected_row = int(raw_row) if isinstance(raw_row, (int, float)) or (
-                isinstance(raw_row, str) and raw_row.isdigit()
-            ) else None
-        finally:
-            conn.close()
+        with _LOCAL_COMMIT_LOCK:
+            conn = self._connect()
+            try:
+                rec = conn.execute(
+                    "SELECT id, code_genus, sample_type, metadata FROM records WHERE UPPER(sample_code) = ?",
+                    (sample_code,),
+                ).fetchone()
+                if rec is None:
+                    raise KeyError(f"本地未找到菌株记录 {sample_code}")
+                meta = json.loads(rec["metadata"] or "{}") if rec["metadata"] else {}
+                genus_code = str(rec["code_genus"] or "").strip().upper()
+                sample_type = str(rec["sample_type"] or "").strip() or (
+                    "Phage" if is_phage_genus_code(genus_code) else "Bacteria"
+                )
+                default_sheet = "杂菌" if genus_code == "ZJ" else genus_code
+                sheet_name = str(
+                    payload.get("sheet_name") or meta.get("remoteSheet") or default_sheet
+                ).strip()
+                raw_row = meta.get("remoteExcelRow")
+                expected_row = int(raw_row) if isinstance(raw_row, (int, float)) or (
+                    isinstance(raw_row, str) and raw_row.isdigit()
+                ) else None
+            finally:
+                conn.close()
 
-        connector = self._resolve_strain_connector(payload.get("connector_id"))
-        if connector is None:
-            raise KeyError("未找到可用的菌毒种库在线连接器")
-        writer = self._build_remote_writer(connector)
-        if writer is None:
-            raise ValueError(f"连接器 {connector.get('plugin_id')} 不支持远程单字段回写")
-        secrets = self.pipeline.secret_store.get_secrets(connector["id"])
-        remote_res = writer.update_strain_fields_remote(
-            connector.get("config") or {},
-            secrets,
-            sheet_name=sheet_name,
-            sample_code=sample_code,
-            updates=updates,
-            expected_excel_row=expected_row,
-        )
-        if not remote_res.ok:
+            connector = self._resolve_strain_connector(
+                payload.get("connector_id"),
+                sample_type=sample_type,
+            )
+            if connector is None:
+                raise KeyError("未找到可用的菌毒种库在线连接器")
+            writer = self._build_remote_writer(connector)
+            if writer is None:
+                raise ValueError(f"连接器 {connector.get('plugin_id')} 不支持远程单字段回写")
+            secrets = self.pipeline.secret_store.get_secrets(connector["id"])
+            remote_res = writer.update_strain_fields_remote(
+                connector.get("config") or {},
+                secrets,
+                sheet_name=sheet_name,
+                sample_code=sample_code,
+                updates=updates,
+                expected_excel_row=expected_row,
+            )
+            if not remote_res.ok:
+                return {
+                    "ok": False,
+                    "sample_code": sample_code,
+                    "remote_result": remote_res.model_dump(),
+                    "message": remote_res.message,
+                }
+
+            self._apply_remote_field_updates_locally(sample_code, remote_res.details)
+            self._refresh_connector_fingerprint_after_write(connector)
             return {
-                "ok": False,
+                "ok": True,
                 "sample_code": sample_code,
                 "remote_result": remote_res.model_dump(),
                 "message": remote_res.message,
             }
-
-        self._apply_remote_field_updates_locally(sample_code, remote_res.details)
-        return {
-            "ok": True,
-            "sample_code": sample_code,
-            "remote_result": remote_res.model_dump(),
-            "message": remote_res.message,
-        }
 
     def _apply_remote_field_updates_locally(
         self,

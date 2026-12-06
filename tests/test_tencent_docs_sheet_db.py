@@ -2428,6 +2428,260 @@ def test_clear_strain_rows_remote_preserves_location_col_on_phage_18_cols() -> N
     assert row2.get((2, 15), "") == ""
 
 
+def test_wait_until_saved_state_machine_live_verify_fast_path_and_url_cache_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """校验 wait_until_saved 状态机、同会话校验免二次导出及按 doc_url 隔离导出缓存。"""
+    import time as time_mod
+    from src.backend.services.biobank.connectors.tencent_docs_browser import TencentDocsBrowserConnector
+    from src.backend.services.biobank.preservation_allocator import STANDARD_PRESERVATION_HEADERS
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+    from src.backend.services.biobank.tencent_docs_sheet_db import TencentDocsSheetDBSession
+
+    # 1. 真实页面模式（_injected_page=None）wait_until_saved 状态机：遇到保存失败立即中止，看到 saving->saved 立即确认
+    class _SeqTipPage:
+        def __init__(self, tips: List[str]) -> None:
+            self._tips = list(tips)
+            self._idx = 0
+
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            del js, arg
+            val = self._tips[min(self._idx, len(self._tips) - 1)]
+            self._idx += 1
+            return val
+
+    monkeypatch.setattr(time_mod, "sleep", lambda _s: None)
+    sess = TencentDocsSheetDBSession({"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"})
+    sess._page = _SeqTipPage(["正在保存...", "保存失败，网络断开"])
+    res_err = sess.wait_until_saved(timeout_sec=5.0)
+    assert res_err["saved"] is False
+    assert res_err["network_error"] is True
+
+    sess._page = _SeqTipPage(["已保存"])
+    sess.mark_pre_mutation_state()
+    sess._page = _SeqTipPage(["正在保存...", "已保存 刚刚"])
+    res_ok = sess.wait_until_saved(timeout_sec=5.0)
+    assert res_ok["saved"] is True
+    assert res_ok["transitioned"] is True
+
+    # 2. 写后 wait_until_saved 返回 saved=True 时走同会话实时校验，不冷启动二次 _export_sheets_with_browser
+    headers_20 = list(STANDARD_PRESERVATION_HEADERS) + ["市面产品裂解测试（XXX产品+可裂解/不裂解）"]
+    cells: Dict[tuple[int, int], Any] = {(0, idx): h for idx, h in enumerate(headers_20)}
+    cells.update({(1, 0): "示例：HJBV0000", (1, 1): "-", (1, 2): "Vibrio example", (1, 3): "HJBV-AA-00~00"})
+    fake_page = _FakeExtendedWriterPage(
+        {"s_sbx": {"sheet_id": "s_sbx", "title": "BioStation_HJBV_Sandbox", "index": 0, "row_count": 6000, "col_count": 20, "cells": cells}}
+    )
+    export_called = 0
+
+    class _CountingConn(TencentDocsBrowserConnector):
+        def _export_sheets_with_browser(self, config: Dict[str, Any], *, force_refresh: bool = False):
+            nonlocal export_called
+            export_called += 1
+            return []
+
+    conn_inst = _CountingConn(profiles_root=tmp_path / "profiles")
+    writer = TencentDocsBrowserWriter(
+        browser_connector=conn_inst,
+        allowed_sheet_names={"BioStation_HJBV_Sandbox"},
+        sheet_name_overrides={"HJBV": "BioStation_HJBV_Sandbox"},
+        session_factory=lambda cfg, **kw: TencentDocsSheetDBSession(
+            cfg, allowed_sheet_names=kw.get("allowed_sheet_names"), page=fake_page
+        ),
+    )
+
+    # 5000+ 空行网格不再误报 truncated=True
+    with writer._open_session({"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"}) as db:
+        live = db.read_sheet_live("BioStation_HJBV_Sandbox")
+        assert live["truncated"] is False
+
+    item_ok = {
+        "sample_code": "HJBV0001",
+        "genus_code": "HJBV",
+        "sheet_name": "HJBV",
+        "source_flag": "-",
+        "species_cn": "溶藻弧菌",
+        "position": "HJBV-AA-01~03",
+        "storage_date": "2026-12-02",
+        "metadata": {"isVerified": "是", "isSequenced": "否", "isAmplificationHost": "否"},
+    }
+    res_fast = writer.write_strain_items(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"}, {}, [item_ok], verify_after_write=True
+    )
+    assert res_fast.ok is True
+    assert res_fast.verified is True
+    assert res_fast.details.get("verify_channel") == "live_session"
+    assert export_called == 0
+
+    # 3. 按 doc_url 哈希隔离导出缓存 + invalidate_cached_export 精确失效
+    xlsx_bytes = _build_synthetic_xlsx_bytes()
+    p1 = tmp_path / "doc1.xlsx"
+    p2 = tmp_path / "doc2.xlsx"
+    p1.write_bytes(xlsx_bytes)
+    p2.write_bytes(xlsx_bytes)
+    pdir = conn_inst.get_profile_dir("default")
+    url1 = "https://docs.qq.com/sheet/DExampleSheetId0001"
+    url2 = "https://docs.qq.com/sheet/DExampleSheetId0002"
+    conn_inst._write_cached_export(pdir, url1, p1)
+    conn_inst._write_cached_export(pdir, url2, p2)
+    assert len(conn_inst.read_cached_export_indexed({"doc_url": url1})) >= 1
+    assert len(conn_inst.read_cached_export_indexed({"doc_url": url2})) >= 1
+    conn_inst.invalidate_cached_export({"doc_url": url1})
+    assert conn_inst.read_cached_export_indexed({"doc_url": url1}) == []
+    assert len(conn_inst.read_cached_export_indexed({"doc_url": url2})) >= 1
+
+
+def test_cross_sheet_rollback_idempotent_retry_clear_guard_and_empty_sheet_repair() -> None:
+    """回归：跨表写入中断自动回滚、重试幂等跳过、整表清零与残余校验拦截、半建表销毁及空壳自愈、ds=None校验报错。"""
+    from src.backend.services.biobank.connectors.base import SheetMeta, TabularDataset
+    from src.backend.services.biobank.preservation_allocator import STANDARD_PRESERVATION_HEADERS
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+    from src.backend.services.biobank.tencent_docs_sheet_db import TencentDocsSheetDBSession
+
+    headers_20 = list(STANDARD_PRESERVATION_HEADERS) + ["市面产品裂解测试（XXX产品+可裂解/不裂解）"]
+    hjbv_cells: Dict[tuple[int, int], Any] = {(0, idx): h for idx, h in enumerate(headers_20)}
+    hjbv_cells.update({(1, 0): "示例：HJBV0000", (1, 1): "-", (1, 2): "Vibrio example", (1, 3): "HJBV-AA-00~00"})
+    qdba_cells: Dict[tuple[int, int], Any] = {(0, idx): h for idx, h in enumerate(headers_20)}
+    qdba_cells.update({(1, 0): "示例：QDBA0000", (1, 1): "-", (1, 2): "Aeromonas example", (1, 3): "QDBA-AA-00~00"})
+
+    class _FailOnQdbaWritePage(_FakeExtendedWriterPage):
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            if "api.setRangeValue" in js and (arg or {}).get("sheetId") == "s_qdba":
+                return {"ok": False, "error": "模拟第 2 张表网络断连"}
+            return super().evaluate(js, arg)
+
+    fake_page = _FailOnQdbaWritePage(
+        {
+            "s_hjbv": {"sheet_id": "s_hjbv", "title": "HJBV", "index": 0, "row_count": 50, "col_count": 20, "cells": dict(hjbv_cells)},
+            "s_qdba": {"sheet_id": "s_qdba", "title": "QDBA", "index": 1, "row_count": 50, "col_count": 20, "cells": dict(qdba_cells)},
+            "s_empty_shell": {"sheet_id": "s_empty_shell", "title": "YBBB", "index": 2, "row_count": 50, "col_count": 20, "cells": {}},
+        }
+    )
+
+    class _DummyConn:
+        def _export_sheets_with_browser(self, config: Dict[str, Any], *, force_refresh: bool = False):
+            del config, force_refresh
+            return [(SheetMeta(sheet_id="other", title="Other", row_count=1, col_count=1), TabularDataset(headers=["编号"], rows=[], source_label="x"))]
+
+    writer = TencentDocsBrowserWriter(
+        browser_connector=_DummyConn(),  # type: ignore[arg-type]
+        allowed_sheet_names={"HJBV", "QDBA", "YBBB", "LDPP"},
+        session_factory=lambda cfg, **kw: TencentDocsSheetDBSession(
+            cfg, allowed_sheet_names=kw.get("allowed_sheet_names"), page=fake_page
+        ),
+    )
+
+    # 1. 跨表写回第 2 表断网，自动回滚第 1 表 HJBV 写入，不留半写
+    item_h = {
+        "sample_code": "HJBV0001", "genus_code": "HJBV", "sheet_name": "HJBV",
+        "source_flag": "-", "species_cn": "溶藻弧菌", "position": "HJBV-AA-01~03", "storage_date": "2026-12-02",
+        "metadata": {"isVerified": "是", "isSequenced": "否", "isAmplificationHost": "否"},
+    }
+    item_q = {
+        "sample_code": "QDBA0001", "genus_code": "QDBA", "sheet_name": "QDBA",
+        "source_flag": "-", "species_cn": "嗜水气单胞菌", "position": "QDBA-AA-01~03", "storage_date": "2026-12-02",
+        "metadata": {"isVerified": "是", "isSequenced": "否", "isAmplificationHost": "否"},
+    }
+    res_rb = writer.write_strain_items({"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"}, {}, [item_h, item_q])
+    assert res_rb.ok is False
+    assert res_rb.details.get("error_code") == "write_rolled_back"
+    assert res_rb.details.get("rolled_back") is True
+    assert (2, 0) not in fake_page.sheets["s_hjbv"]["cells"]
+
+    # 2. allow_idempotent_existing=True 对已落盘记录幂等跳过并续写余下条目
+    res_first = writer.write_strain_items({"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"}, {}, [item_h])
+    assert res_first.ok is True
+    item_h2 = {**item_h, "sample_code": "HJBV0002", "position": "HJBV-AA-04~06"}
+    res_retry = writer.write_strain_items(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        [item_h, item_h2],
+        allow_idempotent_existing=True,
+    )
+    assert res_retry.ok is True
+    assert set(res_retry.synced_codes) == {"HJBV0001", "HJBV0002"}
+    assert res_retry.details.get("idempotent_skipped_codes") == ["HJBV0001"]
+
+    # 3. update_strain_fields_remote 在保存不确定且导出缺表(ds is None)时严禁误判成功
+    orig_wait = TencentDocsSheetDBSession.wait_until_saved
+    TencentDocsSheetDBSession.wait_until_saved = lambda self, timeout_sec=12.0: {"saved": False, "status_text": "saving"}  # type: ignore[method-assign]
+    try:
+        res_upd_miss = writer.update_strain_fields_remote(
+            {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+            {},
+            sheet_name="HJBV",
+            sample_code="HJBV0001",
+            updates={"source": "青岛"},
+        )
+        assert res_upd_miss.ok is False
+        assert res_upd_miss.details.get("error_code") == "verify_failed"
+    finally:
+        TencentDocsSheetDBSession.wait_until_saved = orig_wait  # type: ignore[method-assign]
+
+    # 4. 空壳坏表 YBBB 自动补全修复；新建表 LDPP 写表头失败自动 delete_sheet 回滚
+    res_rep = writer.ensure_genus_sheet(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        genus_code="YBBB",
+        genus_cn="芽孢杆菌属",
+        register_in_summary=False,
+    )
+    assert res_rep["ok"] is True
+    assert res_rep.get("repaired") is True
+    assert fake_page.sheets["s_empty_shell"]["cells"][(0, 0)] == "编号"
+
+    class _FailHeaderAfterCreatePage(_FakeExtendedWriterPage):
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            if "api.setRangeValue" in js:
+                target_sid = str((arg or {}).get("sheetId") or "")
+                sh_obj = self.sheets.get(target_sid)
+                if sh_obj and sh_obj.get("title") == "LDPP":
+                    return {"ok": False, "error": "模拟写表头失败"}
+            return super().evaluate(js, arg)
+
+    fail_create_page = _FailHeaderAfterCreatePage(dict(fake_page.sheets))
+    writer_fail_create = TencentDocsBrowserWriter(
+        browser_connector=_DummyConn(),  # type: ignore[arg-type]
+        allowed_sheet_names={"LDPP"},
+        session_factory=lambda cfg, **kw: TencentDocsSheetDBSession(
+            cfg, allowed_sheet_names=kw.get("allowed_sheet_names"), page=fail_create_page
+        ),
+    )
+    res_fail_sheet = writer_fail_create.ensure_genus_sheet(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        genus_code="LDPP",
+        genus_cn="邻单胞菌属",
+        register_in_summary=False,
+    )
+    assert res_fail_sheet["ok"] is False
+    assert res_fail_sheet.get("rolled_back") is True
+    assert all(s["title"] != "LDPP" for s in fail_create_page.sheets.values())
+
+    # 5. _is_cleared_grid_row_clean 拦截第2段业务列残留
+    class _DirtySecondHalfConn:
+        def _export_sheets_with_browser(self, config: Dict[str, Any], *, force_refresh: bool = False):
+            del config, force_refresh
+            dirty_row = ["" for _ in range(len(headers_20))]
+            dirty_row[3] = "HJBV-AA-01~03"
+            dirty_row[6] = "残留来源未清空"
+            return [
+                (
+                    SheetMeta(sheet_id="s_hjbv", title="HJBV", row_count=3, col_count=20),
+                    TabularDataset(headers=headers_20, rows=[dirty_row], source_label="x"),
+                )
+            ]
+
+    writer_verify = TencentDocsBrowserWriter(browser_connector=_DirtySecondHalfConn())  # type: ignore[arg-type]
+    cleared_c, failed_c = writer_verify._verify_cleared_rows_export(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        [{"sample_code": "HJBV0001", "sheet_name": "HJBV", "row_idx": 2, "loc_val": "HJBV-AA-01~03"}],
+    )
+    assert cleared_c == []
+    assert len(failed_c) == 1
+
+
+
 
 
 

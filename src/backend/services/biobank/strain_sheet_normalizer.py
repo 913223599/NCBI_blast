@@ -124,6 +124,7 @@ _EXTENDED_META_ALIASES: Dict[str, Tuple[str, ...]] = {
     "canBeLysed": ("canbelysed", "能否被裂解"),
     "lyticPhageIds": ("lyticphageids", "裂解phage编号", "裂解噬菌体编号"),
     "commercialProductLysisTest": ("commercialproductlysistest", "市面产品裂解测试"),
+    "notes": ("notes", "note", "remark", "remarks", "备注", "备注说明"),
 }
 
 _REMOTE_MANAGED_META_KEYS = frozenset(
@@ -162,6 +163,7 @@ _REMOTE_MANAGED_META_KEYS = frozenset(
         "canBeLysed",
         "lyticPhageIds",
         "commercialProductLysisTest",
+        "notes",
     }
 )
 

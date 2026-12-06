@@ -17,7 +17,10 @@ from pydantic import BaseModel, Field
 
 from ...core.broadcaster import broadcaster
 from ..services.biobank.connectors.plugin_manager import ConnectorPluginManager
-from ..services.biobank.connectors.tencent_docs_browser import TencentDocsBrowserConnector
+from ..services.biobank.connectors.tencent_docs_browser import (
+    ProfileBusyError,
+    TencentDocsBrowserConnector,
+)
 from ..services.biobank.connectors.url_parser import parse_online_doc_url
 from ..services.biobank.sync_pipeline import BiobankSyncPipeline
 from ..services.biobank.sync_scheduler import BiobankSyncScheduler, get_biobank_sync_scheduler
@@ -64,6 +67,8 @@ def _get_scheduler() -> BiobankSyncScheduler:
 
 
 def _raise_mapped_http(exc: Exception) -> None:
+    if isinstance(exc, ProfileBusyError):
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if isinstance(exc, KeyError):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if isinstance(exc, PermissionError):
@@ -150,6 +155,7 @@ class SyncCommitRequest(BaseModel):
     panel_id: Optional[str] = None
     raw_text: Optional[str] = None
     force_refresh: bool = False
+    delete_missing_mode: str = "prune_unreferenced"
 
 
 class ConnectorAutoSyncRequest(BaseModel):
@@ -541,6 +547,7 @@ async def commit_sync(
             panel_id=req.panel_id,
             raw_text=req.raw_text,
             force_refresh=req.force_refresh,
+            delete_missing_mode=req.delete_missing_mode,
         )
         await notify_biobank_sync_updated(
             {"target_type": run.get("target_type"), "exclude_client_id": x_client_id}

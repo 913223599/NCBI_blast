@@ -281,7 +281,10 @@ export function useConnectorsWorkspace() {
   async function checkConnectorNow(connector: BiobankConnectorRecord): Promise<void> {
     checkingConnectorId.value = connector.id
     try {
-      const res = await getBridge().checkConnectorNow(connector.id, { force_refresh: true })
+      const res = await getBridge().checkConnectorNow(connector.id, {
+        force_refresh: true,
+        force_sync: true,
+      })
       const err = hasBridgeError(res)
       if (err) {
         appStore.showNotification(`查询远端变更失败: ${err}`, 'error')
@@ -289,25 +292,38 @@ export function useConnectorsWorkspace() {
         return
       }
       await Promise.all([loadConnectors(), loadSyncRuns(), loadSchedulerStatus()])
-      if (res.changed) {
-        const ins = res.run?.inserted_count ?? 0
-        const upd = res.run?.updated_count ?? 0
+      const run = res.run
+      const ins = run?.inserted_count ?? 0
+      const upd = run?.updated_count ?? 0
+      const del = (run?.deleted_count ?? 0) + (run?.pruned_empty_count ?? 0)
+      const missingMarked = run?.missing_marked_count ?? 0
+      const guarded = Boolean(run?.deletion_guard_triggered)
+
+      if (guarded) {
         appStore.showNotification(
-          `检测到远端变更并已同步：新增 ${ins} 条，更新 ${upd} 条。`,
-          'success'
+          '远端同步返回 0 条有效菌株行，已触发防误清空保护，未删除本地记录。请检查工作表选择是否正确。',
+          'warning'
         )
-        if (connector.target_type === 'strain_records') {
-          try {
-            await strainStore.initFromDatabase(true)
-          } catch (syncErr) {
-            log.warn('刷新全库样本缓存失败:', syncErr)
-          }
-        }
+      } else if (res.changed || ins > 0 || upd > 0 || del > 0 || missingMarked > 0) {
+        const protSuffix =
+          missingMarked > 0 ? `，另有 ${missingMarked} 条因关联序列/配型已保留并标记“远端已删”` : ''
+        appStore.showNotification(
+          `检测到远端变更并已同步：新增 ${ins} 条，更新 ${upd} 条，清理已删 ${del} 条${protSuffix}。`,
+          missingMarked > 0 ? 'warning' : 'success'
+        )
       } else {
         appStore.showNotification(
           `远端表格无变更（共核验 ${res.total_rows ?? 0} 条有效记录），本地库已是最新。`,
           'info'
         )
+      }
+
+      if (connector.target_type === 'strain_records') {
+        try {
+          await strainStore.initFromDatabase(true)
+        } catch (syncErr) {
+          log.warn('刷新全库样本缓存失败:', syncErr)
+        }
       }
     } finally {
       checkingConnectorId.value = ''

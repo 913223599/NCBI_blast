@@ -37,20 +37,21 @@ class RecordRequest(BaseModel):
 # ─── 核心逻辑：缓存失效 ────────────────────────────────
 
 def invalidate_cache():
-    """彻底清除后端快照缓存，确保下一次请求命中磁盘最新值"""
-    global _cached_data
+    """彻底清除后端快照缓存与防抖计时器，确保下一次请求命中磁盘最新值而不触发 throttled。"""
+    global _cached_data, _last_load_time
     _cached_data = None
-    logger.info("[Cache] 数据已变更，后端快照已即时失效")
+    _last_load_time = 0
+    logger.info("[Cache] 数据已变更，后端快照与防抖计数已即时失效")
 
 # ─── 菌种数据 CRUD ────────────────────────────────────
 
 @router.get("/api/strain/load")
-async def strain_load_all():
+async def strain_load_all(force: bool = Query(False)):
     """
     性能保卫战：
     1. 内存快照机制，减少磁盘IO压力。
     2. 数据库层已做序列字段脱水优化（load_all_data 不含 sequence），安全全量下发。
-    3. 始终附带 total_count 供前端准确显示。
+    3. 始终附带 total_count 供前端准确显示；force=True 时穿透防抖与缓存直查数据库。
     """
     from ...backend.strain_db import get_strain_db_manager
     from ...utils.system_monitor import log_resources
@@ -59,12 +60,12 @@ async def strain_load_all():
     now = time.time() * 1000
     
     # 命中快照缓存
-    if _cached_data is not None and (now - _last_load_time < _LOAD_CACHE_MS):
+    if not force and _cached_data is not None and (now - _last_load_time < _LOAD_CACHE_MS):
         logger.info(f"[Cache] 命中内存快照 ({now - _last_load_time:.0f}ms)")
         return _cached_data
     
     # 强制防抖保护
-    if now - _last_load_time < _LOAD_DEBOUNCE_MS:
+    if not force and (now - _last_load_time < _LOAD_DEBOUNCE_MS):
         logger.warning("[FlowControl] 请求过频且无快照，拦截以防止IO风暴")
         return {"freezers": [], "records": [], "status": "throttled"}
 
@@ -88,7 +89,7 @@ async def strain_load_all():
         return all_data
     except Exception as e:
         logger.error(f"[Error] /api/strain/load 发生异常: {e}")
-        return {"freezers": [], "records": [], "error": str(e)}
+        return {"freezers": [], "records": [], "success": False, "error": str(e)}
 
 @router.post("/api/strain/freezer")
 async def save_freezer(req: FreezerRequest, x_client_id: Optional[str] = Header(None, alias="X-Client-ID")):

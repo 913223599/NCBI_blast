@@ -995,7 +995,10 @@ describe('W2-C 在线文档与数据插件子工作台', () => {
     // 3. 点击立即检查并同步，触发建库并刷新全库缓存
     await wrapper.find(`[data-testid="connector-check-now-${strainConnector.id}"]`).trigger('click')
     await flushPromises()
-    expect(mockBridge.checkConnectorNow).toHaveBeenCalledWith(strainConnector.id, { force_refresh: true })
+    expect(mockBridge.checkConnectorNow).toHaveBeenCalledWith(strainConnector.id, {
+      force_refresh: true,
+      force_sync: true,
+    })
     expect(mockInitFromDatabase).toHaveBeenCalledWith(true)
     expect(mockShowNotification).toHaveBeenCalledWith(expect.stringContaining('新增 503 条'), 'success')
 
@@ -1204,5 +1207,82 @@ describe('W2-C 在线文档与数据插件子工作台', () => {
     const expiredChip = wrapper.find('[data-testid="connector-browser-login-chip-conn_td_expired"]')
     expect(expiredChip.text()).toContain('登录已过期（8小时失效）')
     expect(expiredChip.classes()).toContain('warn')
+  })
+
+  it('向导同步透传 force_refresh 并展示远端已删统计与保护保留提示', async () => {
+    const conn: BiobankConnectorRecord = {
+      ...makeSampleConnectors()[0]!,
+      id: 'conn_remote_strain_01',
+      plugin_id: 'tencent_docs_browser',
+      name: '远端直连菌株表',
+      target_type: 'strain_records',
+    }
+    mockBridge.listBiobankConnectors.mockResolvedValue({ connectors: [conn] })
+    mockBridge.listConnectorSheets.mockResolvedValue({
+      sheets: [
+        { sheet_id: '__all_strain_sheets__', title: '全部菌株分表', row_count: 10, col_count: 20 },
+      ],
+    })
+    mockBridge.previewBiobankSync.mockResolvedValue({
+      connector_id: conn.id,
+      target_type: 'strain_records',
+      layout_mode: 'long_table',
+      detected_headers: ['菌株编号', '物种'],
+      total_rows: 1,
+      counts: {
+        insert: 0,
+        update: 1,
+        conflict: 0,
+        skip: 0,
+        deleted: 2,
+        missing_protected: 1,
+      },
+      preview_items: [
+        { action: 'update', external_row_key: 'HJBV0001', summary: 'HJBV0001', data: { sample_code: 'HJBV0001', species: '溶藻弧菌' } },
+        { action: 'delete', external_row_key: 'HJBV0002', summary: 'HJBV0002', data: { sample_code: 'HJBV0002', species: '副溶血弧菌' } },
+      ],
+    })
+    mockBridge.commitBiobankSync.mockResolvedValue({
+      run: {
+        ...makeSampleRuns()[0]!,
+        id: 'run_del_01',
+        inserted_count: 0,
+        updated_count: 1,
+        skipped_count: 0,
+        deleted_count: 2,
+        missing_marked_count: 1,
+      },
+    })
+
+    const wrapper = mount(ConnectorsModule)
+    await flushPromises()
+    await wrapper.find(`[data-testid="connector-sync-${conn.id}"]`).trigger('click')
+    await flushPromises()
+    expect(mockBridge.listConnectorSheets).toHaveBeenCalledWith(conn.id, true)
+
+    await wrapper.find('[data-testid="sync-preview-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockBridge.previewBiobankSync).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connector_id: conn.id,
+        force_refresh: true,
+      })
+    )
+    expect(wrapper.text()).toContain('远端已删')
+    expect(wrapper.text()).toContain('受保护保留')
+
+    await wrapper.find('[data-testid="sync-commit-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockBridge.commitBiobankSync).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connector_id: conn.id,
+        force_refresh: true,
+        delete_missing_mode: 'prune_unreferenced',
+      })
+    )
+    expect(mockShowNotification).toHaveBeenCalledWith(
+      expect.stringContaining('清理已删 2 条'),
+      'warning'
+    )
   })
 })

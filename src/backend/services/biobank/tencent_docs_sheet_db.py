@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import secrets
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -34,6 +34,57 @@ _DIRECTION_BEFORE = 2
 _DIRECTION_AFTER = 1
 _SHEET_TYPE_GRID = 1
 _SHEET_ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+_DEFAULT_MUTATION_TIMEOUT_MS = 25000
+_DEFAULT_READ_SCAN_LIMIT = 10000
+_TRAILING_EMPTY_STOP_ROWS = 150
+
+_SAVE_ERROR_KEYWORDS = (
+    "保存失败",
+    "网络断开",
+    "离线",
+    "无法保存",
+    "网络异常",
+    "offline",
+    "failed",
+    "disconnected",
+    "retry",
+)
+_SAVING_KEYWORDS = ("正在保存", "保存中", "同步中", "saving", "syncing")
+_SAVED_KEYWORDS = (
+    "已保存",
+    "saved",
+    "just now",
+    "刚刚",
+    "few seconds",
+    "less than a minute",
+)
+
+
+def _classify_save_tip(tip_text: str) -> str:
+    lower = str(tip_text or "").strip().lower()
+    if not lower:
+        return "unknown"
+    if any(kw in lower for kw in _SAVE_ERROR_KEYWORDS):
+        return "error"
+    if any(kw in lower for kw in _SAVING_KEYWORDS):
+        return "saving"
+    if any(kw in lower for kw in _SAVED_KEYWORDS):
+        return "saved"
+    return "unknown"
+
+
+def _wrap_async_js_with_timeout(js: str, timeout_ms: int) -> str:
+    """为真实 Playwright 页面异步脚本附加超时保护，防止远端 ACK 丢包导致永久挂起。"""
+    stripped = js.lstrip()
+    if not stripped.startswith("async"):
+        return js
+    return (
+        "async (__arg) => {"
+        f" const __fn = {js};"
+        f" const __timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('远端结构化操作超时 ({timeout_ms}ms)')), {int(timeout_ms)}));"
+        " return await Promise.race([__fn(__arg), __timeout]);"
+        "}"
+    )
 
 
 class CellUpdate(BaseModel):
@@ -127,6 +178,8 @@ class TencentDocsSheetDBSession:
         self._context: Any = None
         self._page: Any = page
         self._profile_lock: Any = None
+        self._pre_mutation_tip: Optional[str] = None
+        self._mutation_dispatched_at: Optional[float] = None
 
     def __enter__(self) -> "TencentDocsSheetDBSession":
         if self._page is not None:
@@ -162,13 +215,21 @@ class TencentDocsSheetDBSession:
                 pw, profile_dir, report, raw_opts, headless=self.headless
             )
             page = self._context.pages[0] if self._context.pages else self._context.new_page()
+            if hasattr(page, "set_default_timeout"):
+                page.set_default_timeout(20000)
             page.goto(target_url, wait_until="domcontentloaded", timeout=self.timeout_sec * 1000)
             page.wait_for_selector(".menu-button-file", timeout=15000)
             page.wait_for_function(
-                "() => Boolean(window.SpreadsheetApp && window.SpreadsheetApp.workbook && window.SpreadsheetApp.behaviorApi)",
+                """() => {
+                    const app = window.SpreadsheetApp;
+                    if (!app || !app.workbook || !app.behaviorApi) return false;
+                    const wm = app.workbook.worksheetManager;
+                    if (!wm || typeof wm.getSheetList !== 'function') return true;
+                    return (wm.getSheetList() || []).length > 0;
+                }""",
                 timeout=20000,
             )
-            time.sleep(1.5)
+            time.sleep(0.2)
             if _is_login_gate_url(page.url):
                 raise PermissionError("腾讯文档会话已失效，需要重新扫码登录。")
             self._page = page
@@ -183,17 +244,19 @@ class TencentDocsSheetDBSession:
 
     def close(self) -> None:
         try:
-            if self._injected_page is None and self._context is not None:
-                _safe_close_context(self._context)
-            self._context = None
-            if self._injected_page is None:
-                self._page = None
-            if self._playwright_cm is not None:
-                try:
-                    self._playwright_cm.__exit__(None, None, None)
-                except Exception as exc:
-                    logger.debug("退出 Playwright 上下文清理忽略: %s", exc)
-                self._playwright_cm = None
+            try:
+                if self._injected_page is None and self._context is not None:
+                    _safe_close_context(self._context)
+            finally:
+                self._context = None
+                if self._injected_page is None:
+                    self._page = None
+                if self._playwright_cm is not None:
+                    try:
+                        self._playwright_cm.__exit__(None, None, None)
+                    except Exception as exc:
+                        logger.debug("退出 Playwright 上下文清理忽略: %s", exc)
+                    self._playwright_cm = None
         finally:
             if self._profile_lock is not None:
                 try:
@@ -248,15 +311,18 @@ class TencentDocsSheetDBSession:
         arg: Dict[str, Any],
         *,
         extra_guard_sheets: Optional[List[str]] = None,
+        timeout_ms: int = _DEFAULT_MUTATION_TIMEOUT_MS,
     ) -> SheetMutationResult:
         self._assert_sheet_writable(sheet_name)
         for extra_name in extra_guard_sheets or []:
             self._assert_sheet_writable(extra_name)
 
         page = self._require_page()
+        eval_js = _wrap_async_js_with_timeout(js, timeout_ms) if self._injected_page is None else js
         t0 = time.perf_counter()
         try:
-            res = page.evaluate(js, arg)
+            res = page.evaluate(eval_js, arg)
+            self._mutation_dispatched_at = time.monotonic()
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if isinstance(res, dict) and res.get("ok") is False:
                 return SheetMutationResult(
@@ -448,9 +514,8 @@ class TencentDocsSheetDBSession:
     ) -> bool:
         while time.monotonic() < deadline:
             if self._is_sheet_ready(page, sheet_name, activate):
-                time.sleep(0.25)
                 return True
-            time.sleep(0.2)
+            time.sleep(0.15)
         return False
 
     def _try_click_tab_bar(self, page: Any, sheet_name: str) -> bool:
@@ -636,6 +701,55 @@ class TencentDocsSheetDBSession:
             "display": display_val,
         }
 
+    def read_cells_batch_live(
+        self,
+        sheet_name: str,
+        coords: Sequence[Tuple[int, int]],
+    ) -> Dict[Tuple[int, int], Dict[str, Any]]:
+        """批量读取同工作表多个指定坐标的实时显示值，消除 N+1 跨进程 CDP 往返。"""
+        unique_coords = list(dict.fromkeys((int(r), int(c)) for r, c in coords))
+        if not unique_coords:
+            return {}
+        if self._injected_page is not None:
+            return {
+                (r, c): self.read_cell_live(sheet_name, r, c)
+                for r, c in unique_coords
+            }
+        if not self.ensure_sheet_loaded(sheet_name, activate=False):
+            raise RuntimeError(f"工作表「{sheet_name}」未能完成前端懒加载初始化，已中止读写以防误判空表。")
+        page = self._require_page()
+        js = """({sheetName, coords}) => {
+            const wm = window.SpreadsheetApp?.workbook?.worksheetManager;
+            const sh = wm?.getSheetBySheetName?.(sheetName);
+            if (!sh) return {found: false};
+            const items = coords.map(([r, c]) => ({
+                row: r,
+                col: c,
+                data: sh.getCellDataAtPosition(r, c) || null,
+            }));
+            return {found: true, items};
+        }"""
+        res = page.evaluate(
+            js,
+            {"sheetName": sheet_name, "coords": [[r, c] for r, c in unique_coords]},
+        )
+        if not res or not res.get("found"):
+            raise KeyError(f"远端未找到工作表「{sheet_name}」")
+        result_map: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        for item in list(res.get("items") or []):
+            r = int(item.get("row", 0))
+            c = int(item.get("col", 0))
+            raw_val, fmt_val = _extract_cell_raw_and_formatted(item.get("data"))
+            display_val = fmt_val[1:] if fmt_val.startswith("'") else fmt_val
+            result_map[(r, c)] = {
+                "row": r,
+                "col": c,
+                "raw": raw_val,
+                "formatted": fmt_val,
+                "display": display_val,
+            }
+        return result_map
+
     def wait_cell_formula_value(
         self,
         sheet_name: str,
@@ -670,18 +784,20 @@ class TencentDocsSheetDBSession:
         if not self.ensure_sheet_loaded(sheet_name, activate=False):
             raise RuntimeError(f"工作表「{sheet_name}」未能完成前端懒加载初始化，已中止读写以防误判空表。")
         page = self._require_page()
-        js = """({sheetName, maxRows, maxCols}) => {
+        js = """({sheetName, maxRows, maxCols, defaultLimit, emptyStopRows}) => {
             const wm = window.SpreadsheetApp?.workbook?.worksheetManager;
             const sh = wm?.getSheetBySheetName?.(sheetName);
             if (!sh) return {found: false};
             const actualRows = Number(sh.getRowCount() || 0);
-            const scanLimit = (maxRows === null || maxRows === undefined) ? 5000 : Math.max(0, Number(maxRows));
+            const scanLimit = (maxRows === null || maxRows === undefined) ? defaultLimit : Math.max(0, Number(maxRows));
             const scanRows = Math.min(actualRows, scanLimit);
             const totalC = Math.min(Number(sh.getColCount() || 0), maxCols);
             const rawGrid = [];
             const fmtGrid = [];
             let maxNonEmptyRow = -1;
             let maxNonEmptyCol = -1;
+            let consecutiveEmptyRows = 0;
+            let earlyStopped = false;
             for (let r = 0; r < scanRows; r++) {
                 const rawRow = [];
                 const fmtRow = [];
@@ -705,7 +821,16 @@ class TencentDocsSheetDBSession:
                 }
                 rawGrid.push(rawRow);
                 fmtGrid.push(fmtRow);
-                if (rowHasVal) maxNonEmptyRow = r;
+                if (rowHasVal) {
+                    maxNonEmptyRow = r;
+                    consecutiveEmptyRows = 0;
+                } else {
+                    consecutiveEmptyRows += 1;
+                    if (maxNonEmptyRow >= 0 && consecutiveEmptyRows >= emptyStopRows) {
+                        earlyStopped = true;
+                        break;
+                    }
+                }
             }
             const trimmedRaw = maxNonEmptyRow < 0 ? [] : rawGrid.slice(0, maxNonEmptyRow + 1).map(r => r.slice(0, maxNonEmptyCol + 1));
             const trimmedFmt = maxNonEmptyRow < 0 ? [] : fmtGrid.slice(0, maxNonEmptyRow + 1).map(r => r.slice(0, maxNonEmptyCol + 1));
@@ -715,7 +840,8 @@ class TencentDocsSheetDBSession:
                 row_count: actualRows,
                 col_count: Number(sh.getColCount() || 0),
                 scan_rows: scanRows,
-                truncated: actualRows > scanRows,
+                early_stopped: earlyStopped,
+                truncated: (!earlyStopped) && (actualRows > scanRows),
                 raw_grid: trimmedRaw,
                 formatted_grid: trimmedFmt,
             };
@@ -726,17 +852,19 @@ class TencentDocsSheetDBSession:
                 "sheetName": sheet_name,
                 "maxRows": int(max_rows) if max_rows is not None else None,
                 "maxCols": int(max_cols),
+                "defaultLimit": _DEFAULT_READ_SCAN_LIMIT,
+                "emptyStopRows": _TRAILING_EMPTY_STOP_ROWS,
             },
         )
         if not res or not res.get("found"):
             raise KeyError(f"远端未找到工作表「{sheet_name}」")
         actual_rows = int(res.get("row_count") or 0)
+        raw_grid = list(res.get("raw_grid") or [])
         if "truncated" in res:
             truncated = bool(res.get("truncated"))
         else:
-            scan_limit = 5000 if max_rows is None else max(0, int(max_rows))
-            truncated = bool(actual_rows > min(actual_rows, scan_limit))
-        raw_grid = list(res.get("raw_grid") or [])
+            scan_limit = _DEFAULT_READ_SCAN_LIMIT if max_rows is None else max(0, int(max_rows))
+            truncated = bool(actual_rows > scan_limit and len(raw_grid) >= scan_limit)
         fmt_grid = list(res.get("formatted_grid") or [])
         headers = [str(c) for c in fmt_grid[0]] if fmt_grid else []
         return {
@@ -955,15 +1083,22 @@ class TencentDocsSheetDBSession:
                 sheet_name=sheet_name,
                 error=f"未找到主键列「{key_col_name}」",
             )
-        matched_rows = self.query_rows(sheet_name, where={key_col_name: key_value})
-        if not matched_rows:
+        key_col_idx = headers.index(key_col_name)
+        key_text = str(key_value).strip()
+        fmt_grid = list(live.get("formatted_grid") or [])
+        target_row_idx: Optional[int] = None
+        for r_idx, row_vals in enumerate(fmt_grid[1:], start=1):
+            cell_txt = str(row_vals[key_col_idx]).strip() if key_col_idx < len(row_vals) else ""
+            if cell_txt == key_text:
+                target_row_idx = r_idx
+                break
+        if target_row_idx is None:
             return SheetMutationResult(
                 ok=False,
                 operation="update_row_by_key",
                 sheet_name=sheet_name,
                 error=f"未找到 {key_col_name}={key_value} 的匹配行",
             )
-        target_row_idx = int(matched_rows[0]["_row_index"])
         cell_updates: List[CellUpdate] = []
         for col_name, new_val in updates.items():
             if col_name not in headers:
@@ -1211,19 +1346,68 @@ class TencentDocsSheetDBSession:
             or {}
         )
 
+    def _read_status_tip_fast(self, page: Any) -> str:
+        """非阻塞毫秒级读取保存状态条文本，避免 locator.inner_text() 30s 默认超时卡死。"""
+        if self._injected_page is None:
+            try:
+                raw = page.evaluate(
+                    "() => { const el = document.querySelector('#status-tips-content'); return el ? (el.innerText || el.textContent || '') : ''; }"
+                )
+                return str(raw or "").strip()
+            except Exception as exc:
+                if "closed" in str(exc).lower():
+                    raise
+                return ""
+        try:
+            tip_loc = page.locator("#status-tips-content").first
+            if tip_loc.count() > 0:
+                return str(tip_loc.inner_text() or "").strip()
+        except Exception as exc:
+            logger.debug("读取测试桩保存提示失败: %s", exc)
+        return ""
+
+    def mark_pre_mutation_state(self) -> None:
+        """写入前记录当前页面保存提示文本，防止 wait_until_saved 被旧 '已保存' 文案误导。"""
+        if self._page is None:
+            return
+        self._pre_mutation_tip = self._read_status_tip_fast(self._page)
+        self._mutation_dispatched_at = time.monotonic()
+
     def wait_until_saved(self, timeout_sec: float = 12.0) -> Dict[str, Any]:
         page = self._require_page()
-        deadline = time.monotonic() + timeout_sec
-        tip_loc = page.locator("#status-tips-content").first
+        if self._injected_page is not None:
+            last_tip = self._read_status_tip_fast(page)
+            kind = _classify_save_tip(last_tip)
+            return {
+                "saved": kind == "saved",
+                "network_error": kind == "error",
+                "status_text": last_tip,
+            }
+
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        settle_min_at = (self._mutation_dispatched_at or time.monotonic()) + 1.2
         last_tip = ""
+        saw_saving = False
         while time.monotonic() < deadline:
-            if tip_loc.count() > 0:
-                last_tip = str(tip_loc.inner_text() or "").strip()
-                lower = last_tip.lower()
-                if any(
-                    kw in lower
-                    for kw in ("已保存", "saved", "just now", "刚刚", "few seconds", "less than a minute")
-                ):
-                    return {"saved": True, "status_text": last_tip}
-            time.sleep(0.4)
-        return {"saved": False, "status_text": last_tip}
+            last_tip = self._read_status_tip_fast(page)
+            kind = _classify_save_tip(last_tip)
+            if kind == "error":
+                return {
+                    "saved": False,
+                    "network_error": True,
+                    "status_text": last_tip,
+                }
+            if kind == "saving":
+                saw_saving = True
+            elif kind == "saved":
+                tip_changed = (
+                    self._pre_mutation_tip is not None and last_tip != self._pre_mutation_tip
+                )
+                if saw_saving or tip_changed or time.monotonic() >= settle_min_at:
+                    return {
+                        "saved": True,
+                        "transitioned": bool(saw_saving or tip_changed),
+                        "status_text": last_tip,
+                    }
+            time.sleep(0.25)
+        return {"saved": False, "network_error": False, "status_text": last_tip}

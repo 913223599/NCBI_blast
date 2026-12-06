@@ -465,8 +465,9 @@ export const settingsAndStrainDomain = {
     }
   },
 
-  async db_load_all<T = Record<string, unknown>>(callback?: (res: T) => void) {
-    const result = await apiGet<T>('/api/strain/load')
+  async db_load_all<T = Record<string, unknown>>(callback?: (res: T) => void, force = false) {
+    const query = force ? '?force=true' : ''
+    const result = await apiGet<T>(`/api/strain/load${query}`)
     callback?.(result)
   },
 

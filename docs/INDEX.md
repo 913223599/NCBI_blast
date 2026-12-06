@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 40 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 41 份子文档）。
 
 ## 目录结构
 
@@ -45,6 +45,7 @@ docs/
 - [records/biobank/label_print_integration.md](records/biobank/label_print_integration.md) — 斑马 GT820 标签打印系统整合与菌毒种库入库全链路打通记录
 - [records/biobank/strain_phage_split_ledger_and_intake.md](records/biobank/strain_phage_split_ledger_and_intake.md) — 菌株/噬菌体分离式台账及入库、标签打印全链路适配记录
 - [records/biobank/lysis_links_and_preservation_polish_record.md](records/biobank/lysis_links_and_preservation_polish_record.md) — 保藏一致性加固（孔位校准/批次限 5/效价科学计数/遮罩）与噬菌体-菌株双向裂解关联留档
+- [records/biobank/remote_sync_reliability_and_3d_highlight_record.md](records/biobank/remote_sync_reliability_and_3d_highlight_record.md) — 冻存管 3D 橙色定位高亮、远程共享表格读写提速与防半写入回滚及远端删改同步修复留档
 
 ### 3.2 噬菌体平台与生信流水线 (`records/phage_and_bio/`)
 

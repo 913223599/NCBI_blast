@@ -22,7 +22,7 @@ import { hasBridgeError } from '../composables/useConnectorsWorkspace'
 type TargetType = 'matching_assays' | 'strain_records'
 type LayoutMode = 'long_table' | 'wide_matrix'
 type ConflictStrategy = 'overwrite_remote' | 'keep_local' | 'append_only'
-type DiffAction = 'insert' | 'update' | 'conflict' | 'skip'
+type DiffAction = 'insert' | 'update' | 'conflict' | 'skip' | 'delete' | 'missing_protected'
 
 interface NormalizedPreviewRow {
   action: DiffAction
@@ -43,6 +43,9 @@ interface BackendPreviewExtension {
     skip?: number
     unchanged?: number
     field_changed?: number
+    deleted?: number
+    missing_protected?: number
+    deletion_guard_triggered?: number
   }
 }
 
@@ -105,7 +108,14 @@ const commitLoading = ref(false)
 
 const detectedHeaders = ref<string[]>([])
 const previewRows = ref<NormalizedPreviewRow[]>([])
-const diffCounts = reactive({ insert: 0, update: 0, conflict: 0, skip: 0 })
+const diffCounts = reactive({
+  insert: 0,
+  update: 0,
+  conflict: 0,
+  skip: 0,
+  deleted: 0,
+  missingProtected: 0,
+})
 const cleanedStats = ref<SyncCleanedStats | null>(null)
 const totalRows = ref(0)
 const hasPreviewed = ref(false)
@@ -132,6 +142,8 @@ function resetPreviewState(): void {
   diffCounts.update = 0
   diffCounts.conflict = 0
   diffCounts.skip = 0
+  diffCounts.deleted = 0
+  diffCounts.missingProtected = 0
 }
 
 function clearColumnMapping(): void {
@@ -151,11 +163,11 @@ function syncDialogVisibility(open: boolean): void {
   }
 }
 
-async function loadSheets(): Promise<void> {
+async function loadSheets(forceRefresh = true): Promise<void> {
   if (!props.connector || isClipboardConnector.value) return
   sheetsLoading.value = true
   try {
-    const res = await getBridge().listConnectorSheets(props.connector.id)
+    const res = await getBridge().listConnectorSheets(props.connector.id, forceRefresh)
     const err = hasBridgeError(res)
     if (err) {
       appStore.showNotification(`获取工作表列表失败: ${err}`, 'warning')
@@ -163,7 +175,7 @@ async function loadSheets(): Promise<void> {
       return
     }
     sheets.value = Array.isArray(res.sheets) ? res.sheets : []
-    if (sheets.value.length > 0 && !sheetId.value) {
+    if (sheets.value.length > 0 && (!sheetId.value || sheetId.value === '__all_strain_sheets__')) {
       const mergedSheet =
         targetType.value === 'strain_records'
           ? sheets.value.find((item) => item.sheet_id === '__all_strain_sheets__')
@@ -180,21 +192,25 @@ function initFromConnector(): void {
   resetPreviewState()
   clearColumnMapping()
   sheets.value = []
-  sheetId.value = ''
   rawText.value = ''
   conflictStrategy.value = 'overwrite_remote'
 
   const conn = props.connector
-  if (!conn) return
+  if (!conn) {
+    sheetId.value = ''
+    return
+  }
   targetType.value = conn.target_type === 'strain_records' ? 'strain_records' : 'matching_assays'
+  sheetId.value = targetType.value === 'strain_records' ? '__all_strain_sheets__' : ''
   layoutMode.value = 'long_table'
   panelId.value = props.panels[0]?.id ?? ''
 
   if (conn.plugin_id === 'clipboard_tabular') {
+    sheetId.value = ''
     const cached = conn.config?.cached_text
     rawText.value = typeof cached === 'string' ? cached : ''
   } else {
-    void loadSheets()
+    void loadSheets(true)
   }
 }
 
@@ -249,6 +265,8 @@ function normalizeDiffAction(rawStatus: unknown): DiffAction {
   if (s === 'new' || s === 'insert') return 'insert'
   if (s === 'update') return 'update'
   if (s === 'conflict') return 'conflict'
+  if (s === 'delete') return 'delete'
+  if (s === 'missing_protected') return 'missing_protected'
   return 'skip'
 }
 
@@ -292,6 +310,8 @@ function applyPreviewResponse(res: SyncPreviewResponse & BackendPreviewExtension
   diffCounts.update = Number(res.counts?.update ?? 0)
   diffCounts.conflict = Number(res.counts?.conflict ?? 0)
   diffCounts.skip = Number(res.counts?.skip ?? 0)
+  diffCounts.deleted = Number(res.counts?.deleted ?? 0)
+  diffCounts.missingProtected = Number(res.counts?.missing_protected ?? 0)
   hasPreviewed.value = true
   currentStep.value = 2
 }
@@ -315,6 +335,7 @@ async function runPreview(): Promise<void> {
       panel_id: targetType.value === 'matching_assays' ? panelId.value || null : null,
       raw_text: isClipboardConnector.value ? rawText.value : null,
       limit: 200,
+      force_refresh: !isClipboardConnector.value,
     })
     const err = hasBridgeError(res)
     if (err) {
@@ -340,6 +361,8 @@ async function commitSync(): Promise<void> {
       conflict_strategy: conflictStrategy.value,
       panel_id: targetType.value === 'matching_assays' ? panelId.value || null : null,
       raw_text: isClipboardConnector.value ? rawText.value : null,
+      force_refresh: !isClipboardConnector.value,
+      delete_missing_mode: 'prune_unreferenced',
     })
     const err = hasBridgeError(res)
     if (err || !res.run) {
@@ -347,10 +370,21 @@ async function commitSync(): Promise<void> {
       return
     }
     const r = res.run
-    appStore.showNotification(
-      `同步完成：新增 ${r.inserted_count} 条，更新 ${r.updated_count} 条，跳过 ${r.skipped_count} 条，已归档快照。`,
-      'success'
-    )
+    const delCount = (r.deleted_count ?? 0) + (r.pruned_empty_count ?? 0)
+    const missingMarked = r.missing_marked_count ?? 0
+    if (r.deletion_guard_triggered) {
+      appStore.showNotification(
+        `同步完成：新增 ${r.inserted_count} 条，更新 ${r.updated_count} 条（远端返回 0 条有效行，已触发防误删保护）。`,
+        'warning'
+      )
+    } else {
+      const delText = delCount > 0 ? `，清理已删 ${delCount} 条` : ''
+      const protText = missingMarked > 0 ? `，受保护标记 ${missingMarked} 条` : ''
+      appStore.showNotification(
+        `同步完成：新增 ${r.inserted_count} 条，更新 ${r.updated_count} 条${delText}${protText}，跳过 ${r.skipped_count} 条，已归档快照。`,
+        missingMarked > 0 ? 'warning' : 'success'
+      )
+    }
     emit('committed')
   } finally {
     commitLoading.value = false
@@ -361,13 +395,15 @@ function actionLabel(action: DiffAction): string {
   if (action === 'insert') return '新增'
   if (action === 'update') return '更新'
   if (action === 'conflict') return '冲突'
+  if (action === 'delete') return '远端已删'
+  if (action === 'missing_protected') return '远端已删(保护)'
   return '跳过'
 }
 
 function actionChipClass(action: DiffAction): string {
   if (action === 'insert') return 'ok'
   if (action === 'update') return 'info'
-  if (action === 'conflict') return 'warn'
+  if (action === 'conflict' || action === 'delete' || action === 'missing_protected') return 'warn'
   return ''
 }
 
@@ -495,7 +531,7 @@ function handleDialogClose(): void {
                   type="button"
                   class="wb-btn-outline"
                   :disabled="sheetsLoading"
-                  @click="loadSheets"
+                  @click="loadSheets(true)"
                 >
                   {{ sheetsLoading ? '加载中...' : '刷新列表' }}
                 </button>
@@ -605,6 +641,14 @@ function handleDialogClose(): void {
             <div class="wb-kpi-card">
               <div class="kpi-label">跳过 (Skip)</div>
               <div class="kpi-value">{{ diffCounts.skip }}</div>
+            </div>
+            <div v-if="targetType === 'strain_records' || diffCounts.deleted > 0 || diffCounts.missingProtected > 0" class="wb-kpi-card">
+              <div class="kpi-label">远端已删 (待清理)</div>
+              <div class="kpi-value warn-text">{{ diffCounts.deleted }}</div>
+            </div>
+            <div v-if="diffCounts.missingProtected > 0" class="wb-kpi-card">
+              <div class="kpi-label">受保护保留</div>
+              <div class="kpi-value warn-text">{{ diffCounts.missingProtected }}</div>
             </div>
           </div>
 

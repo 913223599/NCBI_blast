@@ -1458,7 +1458,8 @@ export class Freezer3DSceneController {
                     if (!slot) continue
                     const wave = 0.5 + 0.5 * Math.sin(basePhase - i * 0.42)
                     const s = baseRingScale * (0.94 + 0.14 * wave)
-                    this.tmpPulseDummy.position.set(slot.localX, ringY, slot.localZ)
+                    const floatY = ringY + boxRig.boxHeight * 0.045 * wave
+                    this.tmpPulseDummy.position.set(slot.localX, floatY, slot.localZ)
                     this.tmpPulseDummy.rotation.set(0, 0, 0)
                     this.tmpPulseDummy.scale.set(s, 1, s)
                     this.tmpPulseDummy.updateMatrix()
@@ -1466,7 +1467,7 @@ export class Freezer3DSceneController {
                   }
                   details.highlightRingsMesh.instanceMatrix.needsUpdate = true
                   const globalWave = 0.5 + 0.5 * Math.sin(basePhase)
-                  this.sharedAssets.highlightRingMat.opacity = 0.55 + 0.42 * globalWave
+                  this.sharedAssets.highlightRingMat.opacity = 0.72 + 0.28 * globalWave
                 }
               }
 

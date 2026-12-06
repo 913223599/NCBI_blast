@@ -317,22 +317,33 @@ class BiobankSyncScheduler:
                             await self._emit_synced(unchanged_result)
                         return unchanged_result
 
+                    commit_kwargs: Dict[str, Any] = {
+                        "sheet_id": effective_sheet_id,
+                        "target_type": resolved_target,
+                        "conflict_strategy": "overwrite_remote",
+                        "skip_unchanged_rows": True,
+                        "preloaded": (dataset, resolved_target, normalized, clean_stats),
+                    }
+                    if resolved_target == "strain_records":
+                        commit_kwargs["delete_missing_mode"] = "prune_unreferenced"
                     run = await run_in_threadpool(
-                        lambda: self.pipeline.commit_sync(
-                            connector_id,
-                            sheet_id=effective_sheet_id,
-                            target_type=resolved_target,
-                            conflict_strategy="overwrite_remote",
-                            skip_unchanged_rows=True,
-                            preloaded=(dataset, resolved_target, normalized, clean_stats),
-                        )
+                        lambda: self.pipeline.commit_sync(connector_id, **commit_kwargs)
                     )
+                    summary = run.get("diff_summary") or {}
+                    actual_changes = (
+                        int(run.get("inserted_count") or 0)
+                        + int(run.get("updated_count") or 0)
+                        + int(run.get("deleted_count") or summary.get("deleted_count") or 0)
+                        + int(run.get("pruned_empty_count") or summary.get("pruned_empty_count") or 0)
+                        + int(run.get("missing_marked_count") or summary.get("missing_marked_count") or 0)
+                    )
+                    is_changed = bool(actual_changes > 0 or connector.get("last_fingerprint") != new_fingerprint)
                     result = {
                         "ok": True,
                         "connector_id": connector_id,
                         "sheet_id": effective_sheet_id,
-                        "changed": True,
-                        "status": "synced",
+                        "changed": is_changed,
+                        "status": "synced" if actual_changes > 0 else "unchanged",
                         "fingerprint": new_fingerprint,
                         "total_rows": len(normalized),
                         "cleaned_stats": clean_stats,
@@ -341,7 +352,8 @@ class BiobankSyncScheduler:
                         "target_type": resolved_target,
                         "exclude_client_id": exclude_client_id,
                     }
-                    await self._emit_synced(result)
+                    if is_changed:
+                        await self._emit_synced(result)
                     return result
                 except Exception as exc:
                     checked_at = _utc_now_iso()

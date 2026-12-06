@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -49,12 +50,19 @@ DEFAULT_HEADLESS_BROWSER_CONFIG: Dict[str, Any] = {
 _REPAIR_LOCK = threading.RLock()
 _LAST_REPORT_LOCK = threading.Lock()
 _LAST_REPORT: Optional[Dict[str, Any]] = None
+_LAST_REPORT_TS: float = 0.0
+DEFAULT_REPORT_CACHE_TTL_SEC: float = 300.0
+
+
+def _creation_flags() -> int:
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
 
 
 def _set_cached_browser_report(report: Dict[str, Any]) -> None:
-    global _LAST_REPORT
+    global _LAST_REPORT, _LAST_REPORT_TS
     with _LAST_REPORT_LOCK:
         _LAST_REPORT = dict(report)
+        _LAST_REPORT_TS = time.monotonic()
 
 
 def _emit(cb: Optional[Callable[[str], None]], msg: str) -> None:
@@ -468,6 +476,7 @@ def _is_low_integrity(target: Path) -> bool:
             errors="replace",
             timeout=10,
             check=False,
+            creationflags=_creation_flags(),
         )
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")
         return "Low Mandatory Level" in out or "低强制级别" in out
@@ -509,6 +518,7 @@ def _repair_windows_integrity(paths: List[str]) -> List[str]:
                 errors="replace",
                 timeout=15,
                 check=False,
+                creationflags=_creation_flags(),
             )
             if proc.returncode == 0:
                 repaired.append(raw)
@@ -827,6 +837,7 @@ def _install_chromium_binaries(
                 errors="replace",
                 timeout=300,
                 check=False,
+                creationflags=_creation_flags(),
             )
             if proc.returncode == 0:
                 notes.append(f"已从 {label} 成功安装 Playwright Chromium 内核")
@@ -989,9 +1000,17 @@ def get_launch_options(
     config_path: Optional[Path] = None,
     *,
     headless_override: Optional[bool] = None,
+    report: Optional[Dict[str, Any]] = None,
+    use_cache: bool = True,
 ) -> Dict[str, Any]:
     """为运行时下载器提供统一规范化的 Playwright Chromium 启动参数，并激活环境目录。"""
-    report = inspect_headless_browser(project_root=project_root, config_path=config_path, probe_launch=False)
+    if report is None:
+        if use_cache and project_root is None and config_path is None:
+            report = get_cached_browser_report()
+        else:
+            report = inspect_headless_browser(
+                project_root=project_root, config_path=config_path, probe_launch=False
+            )
     cfg = report["config"]
     custom_exe = str(cfg.get("executable_path") or "").strip()
     root = (project_root or PROJECT_ROOT).resolve()
@@ -1016,9 +1035,12 @@ def get_launch_options(
 def get_cached_browser_report(
     project_root: Optional[Path] = None,
     config_path: Optional[Path] = None,
+    *,
+    max_age_sec: float = DEFAULT_REPORT_CACHE_TTL_SEC,
 ) -> Dict[str, Any]:
-    """优先返回最近一次内存检查结果，尚无缓存时执行一次快速非探针检查。"""
-    with _LAST_REPORT_LOCK:
-        if _LAST_REPORT is not None:
-            return dict(_LAST_REPORT)
+    """优先返回有效期内最近一次内存检查结果，尚无缓存或已过期时执行快速非探针检查。"""
+    if project_root is None and config_path is None:
+        with _LAST_REPORT_LOCK:
+            if _LAST_REPORT is not None and (time.monotonic() - _LAST_REPORT_TS) <= max_age_sec:
+                return dict(_LAST_REPORT)
     return inspect_headless_browser(project_root=project_root, config_path=config_path, probe_launch=False)

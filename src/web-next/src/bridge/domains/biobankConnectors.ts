@@ -153,7 +153,7 @@ export interface SheetMetaItem {
 }
 
 export interface SyncDiffItem {
-  action: 'insert' | 'update' | 'conflict' | 'skip'
+  action: 'insert' | 'update' | 'conflict' | 'skip' | 'delete' | 'missing_protected'
   external_row_key: string
   summary: string
   data: Record<string, unknown>
@@ -172,6 +172,9 @@ export interface SyncPreviewResponse {
     update: number
     conflict: number
     skip: number
+    deleted?: number
+    missing_protected?: number
+    deletion_guard_triggered?: number
   }
   preview_items: SyncDiffItem[]
   unresolved_count?: number
@@ -188,6 +191,11 @@ export interface BiobankSyncRun {
   updated_count: number
   conflict_count: number
   skipped_count: number
+  deleted_count?: number
+  missing_marked_count?: number
+  pruned_empty_count?: number
+  protected_missing_codes?: string[]
+  deletion_guard_triggered?: boolean
   snapshot_rel_path: string | null
   diff_summary: Record<string, unknown>
   error_message: string | null
@@ -449,6 +457,7 @@ export const biobankConnectorsDomain = {
     panel_id?: string | null
     raw_text?: string | null
     force_refresh?: boolean
+    delete_missing_mode?: 'prune_unreferenced' | 'mark_only' | 'force_delete'
   }): Promise<{ run?: BiobankSyncRun; success?: boolean; error?: string }> {
     return await apiPost('/api/biobank/sync/commit', payload)
   },
