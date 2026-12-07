@@ -29,6 +29,7 @@ def _seed_matching_db(db_path: Path) -> str:
             {
                 "id": "rec_phage_1",
                 "name": "Phage Alpha",
+                "strain": "HP001",
                 "sampleCode": "SMPS0001",
                 "sampleType": "Phage",
                 "species": "Vibrio phage",
@@ -43,6 +44,7 @@ def _seed_matching_db(db_path: Path) -> str:
             {
                 "id": "rec_host_1",
                 "name": "Vibrio A",
+                "strain": "ORIG-A",
                 "sampleCode": "SMBS0001",
                 "sampleType": "Bacteria",
                 "species": "沙门氏菌",
@@ -99,6 +101,7 @@ class _FakeMatchingSheetDB:
         self.clear_calls: List[Tuple[str, int, int, int, int]] = []
         self.freeze_calls: List[Tuple[str, int, int]] = []
         self.batch_write_calls: List[Tuple[str, int]] = []
+        self.deleted_sheets: List[str] = []
         self.wait_saved_calls = 0
 
     def list_sheets_live(self) -> List[Dict[str, Any]]:
@@ -176,6 +179,16 @@ class _FakeMatchingSheetDB:
         target["col_count"] += count
         return SheetMutationResult(ok=True, operation="insert_cols", sheet_name=sheet_name, verified=True)
 
+    def delete_sheet(self, sheet_name: str) -> Any:
+        from src.backend.services.biobank.tencent_docs_sheet_db import SheetMutationResult
+
+        key = next((k for k, s in self.sheets.items() if s["title"] == sheet_name), None)
+        if key is None:
+            raise KeyError(sheet_name)
+        del self.sheets[key]
+        self.deleted_sheets.append(sheet_name)
+        return SheetMutationResult(ok=True, operation="delete_sheet", sheet_name=sheet_name, verified=True)
+
     def clear_range(self, sheet_name: str, start_row: int, end_row: int, start_col: int, end_col: int) -> Any:
         from src.backend.services.biobank.tencent_docs_sheet_db import SheetMutationResult
 
@@ -238,26 +251,50 @@ def test_matching_template_xlsx_generation_with_data_and_empty_mode(tmp_path: Pa
         build_matching_workbook_xlsx_bytes,
     )
 
+    from src.backend.services.biobank.matching_store import MatchingStore
+
     db_path = tmp_path / "strain.db"
     panel_id = _seed_matching_db(db_path)
 
     tables = build_matching_export_tables(db_path, panel_id=panel_id, include_existing_data=True)
+    assert MATCHING_DETAIL_HEADERS[:4] == ("噬菌体编号", "噬菌体原编号", "宿主菌编号", "宿主菌原编号")
     assert tables["detail_headers"] == list(MATCHING_DETAIL_HEADERS)
     assert len(tables["detail_rows"]) == 2
+    assert tables["detail_rows"][0][:4] == ["SMPS0001", "HP001", "SMBS0001", "ORIG-A"]
+    assert tables["detail_rows"][1][:4] == ["SMPS0002", "", "SMBS0002", ""]
     assert tables["matrix_headers"][0] == "噬菌体 \\ 宿主菌"
     assert len(tables["matrix_rows"]) == 2
 
     xlsx_bytes = build_matching_workbook_xlsx_bytes(db_path, panel_id=panel_id, include_existing_data=True)
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
-    assert wb.sheetnames == [MATCHING_DETAIL_SHEET_NAME, MATCHING_MATRIX_SHEET_NAME]
-    detail_ws = wb[MATCHING_DETAIL_SHEET_NAME]
+    assert wb.sheetnames == ["SMBS-明细", "SMBS-矩阵"]
+    detail_ws = wb["SMBS-明细"]
     assert [cell.value for cell in detail_ws[1]] == list(MATCHING_DETAIL_HEADERS)
     assert detail_ws.cell(row=2, column=1).value == "SMPS0001"
+    assert detail_ws.cell(row=2, column=2).value == "HP001"
     assert detail_ws.cell(row=2, column=7).value == "CL"
+
+    # 向后兼容 split_by_species=False 单工作表导出模式
+    legacy_bytes = build_matching_workbook_xlsx_bytes(
+        db_path, panel_id=panel_id, include_existing_data=True, split_by_species=False
+    )
+    wb_legacy = openpyxl.load_workbook(io.BytesIO(legacy_bytes), data_only=True)
+    assert wb_legacy.sheetnames == [MATCHING_DETAIL_SHEET_NAME, MATCHING_MATRIX_SHEET_NAME]
+
+    # 验证未绑定实体 ID 的旧测定仍能按名称/编号反查台账兜底补全编号与原编号
+    store = MatchingStore(db_path=db_path)
+    store.upsert_assays_batch(
+        [{"phage_name": "SMPS0001", "host_name": "SMBS0002", "spot_grade": "++", "lysis_score": 3}],
+        default_panel_id=panel_id,
+    )
+    fallback_tables = build_matching_export_tables(db_path, panel_id=panel_id, include_existing_data=True)
+    unlinked_row = next(r for r in fallback_tables["detail_rows"] if r[0] == "SMPS0001" and r[2] == "SMBS0002")
+    assert unlinked_row[:4] == ["SMPS0001", "HP001", "SMBS0002", ""]
 
     empty_bytes = build_matching_workbook_xlsx_bytes(db_path, include_existing_data=False)
     wb_empty = openpyxl.load_workbook(io.BytesIO(empty_bytes), data_only=True)
-    empty_ws = wb_empty[MATCHING_DETAIL_SHEET_NAME]
+    assert wb_empty.sheetnames == ["SMBS-明细", "SMBS-矩阵"]
+    empty_ws = wb_empty["SMBS-明细"]
     assert str(empty_ws.cell(row=2, column=1).value).startswith("示例：")
 
 
@@ -267,8 +304,7 @@ def test_push_matching_to_remote_initializes_sheets_clears_tail_and_syncs_finger
     from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
     from src.backend.services.biobank.connectors.tencent_docs_browser import TencentDocsBrowserConnector
     from src.backend.services.biobank.matching_sheet_sync import (
-        MATCHING_DETAIL_SHEET_NAME,
-        MATCHING_MATRIX_SHEET_NAME,
+        ALL_MATCHING_SHEETS_ID,
         push_matching_to_remote,
     )
     from src.backend.services.biobank.secret_store import BiobankSecretStore
@@ -310,14 +346,16 @@ def test_push_matching_to_remote_initializes_sheets_clears_tail_and_syncs_finger
     assert res["ok"] is True
     assert res["verified"] is True
     assert res["pushed_assay_count"] == 2
-    assert res["detail_sheet_name"] == MATCHING_DETAIL_SHEET_NAME
-    assert res["matrix_sheet_name"] == MATCHING_MATRIX_SHEET_NAME
+    assert res["split_by_species"] is True
+    assert res["detail_sheet_name"] == ALL_MATCHING_SHEETS_ID
+    assert res["detail_sheet_names"] == ["SMBS-明细"]
+    assert res["matrix_sheet_names"] == ["SMBS-矩阵"]
     titles = [s["title"] for s in fake_db.list_sheets_live()]
-    assert titles == [MATCHING_DETAIL_SHEET_NAME, MATCHING_MATRIX_SHEET_NAME]
+    assert titles == ["SMBS-明细", "SMBS-矩阵"]
     assert fake_db.wait_saved_calls == 1
 
     updated_conn = pipeline.get_connector(conn["id"])
-    assert updated_conn["auto_sync_sheet_id"] == MATCHING_DETAIL_SHEET_NAME
+    assert updated_conn["auto_sync_sheet_id"] == ALL_MATCHING_SHEETS_ID
     assert updated_conn["last_fingerprint"] == res["fingerprint"]
 
     # 写后立即触发 scheduler.check_connector_now，导出与推送指纹完全一致，应零重复写入
@@ -334,11 +372,11 @@ def test_push_matching_to_remote_initializes_sheets_clears_tail_and_syncs_finger
     assert check_res["changed"] is False
 
     # 模拟旧表存在多余尾行：向第 5 行写入垃圾数据，重新推送 2 行数据应触发 clear_range 清尾
-    detail_sh = next(s for s in fake_db.sheets.values() if s["title"] == MATCHING_DETAIL_SHEET_NAME)
+    detail_sh = next(s for s in fake_db.sheets.values() if s["title"] == "SMBS-明细")
     detail_sh["cells"][(5, 0)] = "STALE_ROW"
     res2 = push_matching_to_remote(pipeline, conn["id"], session_factory=fake_session_factory)
     assert res2["ok"] is True
-    assert any(c[0] == MATCHING_DETAIL_SHEET_NAME and c[1] == 3 and c[2] == 5 for c in fake_db.clear_calls)
+    assert any(c[0] == "SMBS-明细" and c[1] == 3 and c[2] == 5 for c in fake_db.clear_calls)
     assert (5, 0) not in detail_sh["cells"]
 
 
@@ -382,9 +420,9 @@ def test_matching_pull_sync_spot_grade_alignment_and_remote_delete_pruning(
     )
 
     remote_rows_v1 = [
-        ["示例：SMPS0001", "示例噬菌体", "SMBS0001", "示例菌株", "沙门氏菌", "spot", "++", "3", "", "", "", "", "1", "", "", "", ""],
-        ["SMPS0001", "Phage Alpha", "SMBS0001", "Vibrio A", "沙门氏菌", "spot", "+++", "", "0.9", "", "", "", "1", "2026-12-07", "Op", "更新评分", ""],
-        ["SMPS0002", "Phage Beta", "SMBS0002", "Vibrio B", "副溶血弧菌", "spot", "-", "0", "", "", "", "", "1", "2026-12-07", "Op", "", ""],
+        ["示例：SMPS0001", "HP001", "SMBS0001", "ORIG-001", "沙门氏菌", "spot", "++", "3", "", "", "", "", "1", "", "", "", ""],
+        ["SMPS0001", "HP001", "SMBS0001", "ORIG-A", "沙门氏菌", "spot", "+++", "", "0.9", "", "", "", "1", "2026-12-07", "Op", "更新评分", ""],
+        ["SMPS0002", "", "SMBS0002", "", "副溶血弧菌", "spot", "-", "0", "", "", "", "", "1", "2026-12-07", "Op", "", ""],
     ]
     monkeypatch.setattr(
         TencentDocsBrowserConnector,
@@ -482,7 +520,6 @@ def test_push_matching_diff_cell_writes_and_remote_conflict_guard(tmp_path: Path
     """推送前校验远端指纹防止多人覆盖，且仅写差异单元格并跳过未变更矩阵与表。"""
     from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
     from src.backend.services.biobank.matching_sheet_sync import (
-        MATCHING_DETAIL_SHEET_NAME,
         push_matching_to_remote,
     )
     from src.backend.services.biobank.matching_store import MatchingStore
@@ -554,7 +591,7 @@ def test_push_matching_diff_cell_writes_and_remote_conflict_guard(tmp_path: Path
     assert res3["updated_cells"] == 1
 
     # 4. 模拟同事直接改动远端在线表第 1 行点滴等级，且本地也改了一处 -> 必须触发冲突拦截
-    detail_sh = next(s for s in fake_db.sheets.values() if s["title"] == MATCHING_DETAIL_SHEET_NAME)
+    detail_sh = next(s for s in fake_db.sheets.values() if s["title"] == "SMBS-明细")
     detail_sh["cells"][(1, 6)] = "++"
     detail_sh["cells"][(1, 7)] = "3"
     store.upsert_assays_batch(
@@ -617,3 +654,375 @@ def test_push_matching_diff_cell_writes_and_remote_conflict_guard(tmp_path: Path
     assert guard_res["ok"] is False
     assert guard_res["conflict"] is True
     assert guard_res["error_code"] == "remote_conflict"
+
+
+def _seed_multi_genus_matching_db(db_path: Path) -> str:
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.strain_db import StrainDBManager
+
+    mgr = StrainDBManager(db_path=db_path)
+    mgr.save_records_batch(
+        [
+            {"id": "p_sm_1", "name": "SMPS0001", "strain": "SP-1", "sampleCode": "SMPS0001", "sampleType": "Phage"},
+            {"id": "p_hj_1", "name": "HJPV0001", "strain": "HP-1", "sampleCode": "HJPV0001", "sampleType": "Phage"},
+            {"id": "p_qd_1", "name": "QDPA0001", "strain": "QP-1", "sampleCode": "QDPA0001", "sampleType": "Phage"},
+            {"id": "h_sm_1", "name": "SMBS0001", "strain": "ORIG-SM1", "sampleCode": "SMBS0001", "sampleType": "Bacteria", "species": "沙门氏菌"},
+            {"id": "h_hj_1", "name": "HJBV0001", "strain": "ORIG-HJ1", "sampleCode": "HJBV0001", "sampleType": "Bacteria", "species": "副溶血弧菌"},
+            {"id": "h_qd_1", "name": "QDBA0001", "strain": "ORIG-QD1", "sampleCode": "QDBA0001", "sampleType": "Bacteria", "species": "嗜水气单胞菌"},
+            {"id": "h_zj_1", "name": "ZJ0001", "sampleCode": "ZJ0001", "sampleType": "Bacteria", "species": "杂菌"},
+        ]
+    )
+    store = MatchingStore(db_path=db_path)
+    panel = store.upsert_panel({"name": "多属默认面板", "assay_method": "spot"})
+    store.upsert_assays_batch(
+        [
+            {
+                "phage_sample_id": "p_sm_1",
+                "phage_name": "SMPS0001",
+                "host_strain_id": "h_sm_1",
+                "host_name": "SMBS0001",
+                "host_species": "沙门氏菌",
+                "spot_grade": "CL",
+                "lysis_score": 5,
+            },
+            {
+                "phage_sample_id": "p_hj_1",
+                "phage_name": "HJPV0001",
+                "host_strain_id": "h_hj_1",
+                "host_name": "HJBV0001",
+                "host_species": "副溶血弧菌",
+                "spot_grade": "+++",
+                "lysis_score": 4,
+            },
+            {
+                "phage_sample_id": "p_qd_1",
+                "phage_name": "QDPA0001",
+                "host_strain_id": "h_qd_1",
+                "host_name": "QDBA0001",
+                "host_species": "嗜水气单胞菌",
+                "spot_grade": "++",
+                "lysis_score": 3,
+            },
+            {
+                "phage_name": "EC_PHAGE_1",
+                "host_name": "EC_HOST_1",
+                "host_species": "大肠杆菌",
+                "spot_grade": "+",
+                "lysis_score": 2,
+            },
+            {
+                "phage_sample_id": "p_sm_1",
+                "phage_name": "SMPS0001",
+                "host_strain_id": "h_zj_1",
+                "host_name": "ZJ0001",
+                "host_species": "杂菌",
+                "spot_grade": "±",
+                "lysis_score": 1,
+            },
+            {
+                "phage_name": "ISO_PHAGE",
+                "host_name": "ISO_HOST",
+                "host_species": "未知新菌*",
+                "spot_grade": "-",
+                "lysis_score": 0,
+            },
+        ],
+        default_panel_id=panel["id"],
+    )
+    return str(panel["id"])
+
+
+def test_matching_multi_species_split_xlsx_and_isolated_matrices(tmp_path: Path) -> None:
+    openpyxl = pytest.importorskip("openpyxl")
+    from src.backend.services.biobank.matching_sheet_sync import (
+        build_matching_export_tables,
+        build_matching_workbook_xlsx_bytes,
+    )
+
+    db_path = tmp_path / "strain.db"
+    panel_id = _seed_multi_genus_matching_db(db_path)
+
+    tables = build_matching_export_tables(db_path, panel_id=panel_id, include_existing_data=True, split_by_species=True)
+    assert tables["split_by_species"] is True
+    assert tables["assay_count"] == 6
+    group_codes = [g["group_code"] for g in tables["groups"]]
+    assert set(group_codes) == {"DCBE", "HJBV", "QDBA", "SMBS", "SP::未知新菌", "ZJ"}
+    assert "UNCLASSIFIED" not in group_codes  # 有物种名时按清理后的自定义物种命名组
+
+    sm_group = next(g for g in tables["groups"] if g["group_code"] == "SMBS")
+    assert sm_group["detail_sheet_name"] == "SMBS-明细"
+    assert sm_group["matrix_sheet_name"] == "SMBS-矩阵"
+    assert sm_group["matrix_headers"] == ["噬菌体 \\ 宿主菌", "SMBS0001"]
+    assert [row[0] for row in sm_group["matrix_rows"]] == ["SMPS0001"]
+
+    hj_group = next(g for g in tables["groups"] if g["group_code"] == "HJBV")
+    assert hj_group["matrix_headers"] == ["噬菌体 \\ 宿主菌", "HJBV0001"]
+    assert [row[0] for row in hj_group["matrix_rows"]] == ["HJPV0001"]
+
+    dc_group = next(g for g in tables["groups"] if g["group_code"] == "DCBE")
+    assert dc_group["detail_sheet_name"] == "DCBE-明细"
+
+    zj_group = next(g for g in tables["groups"] if g["group_code"] == "ZJ")
+    assert zj_group["detail_sheet_name"] == "杂菌-明细"
+    assert zj_group["matrix_sheet_name"] == "杂菌-矩阵"
+
+    custom_group = next(g for g in tables["groups"] if g["detail_sheet_name"] == "未知新菌-明细")
+    assert custom_group["matrix_sheet_name"] == "未知新菌-矩阵"
+
+    xlsx_bytes = build_matching_workbook_xlsx_bytes(db_path, panel_id=panel_id, include_existing_data=True)
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
+    for g in tables["groups"]:
+        assert g["detail_sheet_name"] in wb.sheetnames
+        assert g["matrix_sheet_name"] in wb.sheetnames
+        d_idx = wb.sheetnames.index(g["detail_sheet_name"])
+        m_idx = wb.sheetnames.index(g["matrix_sheet_name"])
+        assert m_idx == d_idx + 1
+
+
+def test_push_matching_multi_species_migrates_legacy_sheets_and_roundtrips_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.connectors.tencent_docs_browser import TencentDocsBrowserConnector
+    from src.backend.services.biobank.matching_sheet_sync import (
+        ALL_MATCHING_SHEETS_ID,
+        MATCHING_DETAIL_HEADERS,
+        MATCHING_DETAIL_SHEET_NAME,
+        MATCHING_MATRIX_SHEET_NAME,
+        build_matching_export_tables,
+        push_matching_to_remote,
+    )
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.strain_sheet_normalizer import compute_normalized_fingerprint
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.services.biobank.sync_scheduler import BiobankSyncScheduler
+
+    db_path = tmp_path / "strain.db"
+    from src.backend.strain_db import StrainDBManager
+
+    mgr = StrainDBManager(db_path=db_path)
+    mgr.save_records_batch(
+        [
+            {"id": "p_sm", "name": "SMPS0001", "sampleCode": "SMPS0001", "sampleType": "Phage"},
+            {"id": "p_hj", "name": "HJPV0001", "sampleCode": "HJPV0001", "sampleType": "Phage"},
+            {"id": "h_sm", "name": "SMBS0001", "sampleCode": "SMBS0001", "sampleType": "Bacteria", "species": "沙门氏菌"},
+            {"id": "h_hj", "name": "HJBV0001", "sampleCode": "HJBV0001", "sampleType": "Bacteria", "species": "副溶血弧菌"},
+        ]
+    )
+    store = MatchingStore(db_path=db_path)
+    panel = store.upsert_panel({"name": "默认面板", "assay_method": "spot"})
+    panel_id = str(panel["id"])
+    store.upsert_assays_batch(
+        [
+            {"phage_sample_id": "p_sm", "phage_name": "SMPS0001", "host_strain_id": "h_sm", "host_name": "SMBS0001", "host_species": "沙门氏菌", "spot_grade": "CL", "lysis_score": 5},
+            {"phage_sample_id": "p_hj", "phage_name": "HJPV0001", "host_strain_id": "h_hj", "host_name": "HJBV0001", "host_species": "副溶血弧菌", "spot_grade": "+++", "lysis_score": 4},
+        ],
+        default_panel_id=panel_id,
+    )
+
+    secret_store = BiobankSecretStore(tmp_path / ".secrets.json")
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=secret_store,
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    conn = pipeline.create_connector(
+        {
+            "plugin_id": "tencent_docs_browser",
+            "name": "腾讯文档-配型旧表升级",
+            "target_type": "matching_assays",
+            "config": {"doc_url": "https://docs.qq.com/sheet/DExampleLegacy01", "profile_name": "default"},
+        }
+    )
+
+    # 预先在远端放入与本地一致的旧单表（配型明细 + 配型矩阵），并记录基线指纹
+    legacy_tables = build_matching_export_tables(
+        db_path, panel_id=panel_id, include_existing_data=True, scope=panel_id, split_by_species=False
+    )
+    legacy_fp = compute_normalized_fingerprint(legacy_tables["normalized_rows"], target_type="matching_assays")
+    pipeline.update_connector_check_state(conn["id"], last_change_status="synced", last_fingerprint=legacy_fp)
+
+    legacy_detail_cells: Dict[Tuple[int, int], Any] = {
+        (0, c_idx): h for c_idx, h in enumerate(MATCHING_DETAIL_HEADERS)
+    }
+    for r_idx, row in enumerate(legacy_tables["detail_rows"], start=1):
+        for c_idx, val in enumerate(row):
+            if val != "":
+                legacy_detail_cells[(r_idx, c_idx)] = val
+
+    fake_db = _FakeMatchingSheetDB(
+        initial_sheets={
+            "s_legacy_d": {"sheet_id": "s_legacy_d", "title": MATCHING_DETAIL_SHEET_NAME, "index": 0, "row_count": 100, "col_count": 20, "cells": legacy_detail_cells},
+            "s_legacy_m": {"sheet_id": "s_legacy_m", "title": MATCHING_MATRIX_SHEET_NAME, "index": 1, "row_count": 100, "col_count": 20, "cells": {(0, 0): "噬菌体 \\ 宿主菌"}},
+        }
+    )
+
+    @contextmanager
+    def fake_session_factory(*args: Any, **kwargs: Any):
+        del args, kwargs
+        yield fake_db
+
+    res = push_matching_to_remote(pipeline, conn["id"], panel_id=panel_id, session_factory=fake_session_factory)
+    assert res["ok"] is True
+    assert res["verified"] is True
+    assert set(res["detail_sheet_names"]) == {"HJBV-明细", "SMBS-明细"}
+    assert set(res["matrix_sheet_names"]) == {"HJBV-矩阵", "SMBS-矩阵"}
+    assert set(res["removed_legacy_sheets"]) == {MATCHING_DETAIL_SHEET_NAME, MATCHING_MATRIX_SHEET_NAME}
+    titles = [s["title"] for s in fake_db.list_sheets_live()]
+    assert MATCHING_DETAIL_SHEET_NAME not in titles
+    assert MATCHING_MATRIX_SHEET_NAME not in titles
+    assert titles == ["HJBV-明细", "HJBV-矩阵", "SMBS-明细", "SMBS-矩阵"]
+
+    updated_conn = pipeline.get_connector(conn["id"])
+    assert updated_conn["auto_sync_sheet_id"] == ALL_MATCHING_SHEETS_ID
+
+    # 调度器全量合并拉取（自动跳过 *-矩阵）：指纹应 100% 匹配并报告 unchanged
+    monkeypatch.setattr(
+        TencentDocsBrowserConnector,
+        "_export_sheets_with_browser",
+        lambda self, cfg, force_refresh=False: fake_db.to_exported_sheets(),
+    )
+    scheduler = BiobankSyncScheduler(pipeline=pipeline)
+    check_res = asyncio.run(scheduler.check_connector_now(conn["id"], force_refresh=True))
+    assert check_res["status"] == "unchanged"
+    assert check_res["changed"] is False
+
+    # 远端修改 HJBV-明细 后再推送 -> 必须触发跨分表 remote_conflict 拦截；确认强制覆盖后仅增量修复该格
+    hjbv_sh = next(s for s in fake_db.sheets.values() if s["title"] == "HJBV-明细")
+    hjbv_sh["cells"][(1, 6)] = "+"
+    hjbv_sh["cells"][(1, 7)] = "2"
+    blocked = push_matching_to_remote(pipeline, conn["id"], panel_id=panel_id, session_factory=fake_session_factory)
+    assert blocked["ok"] is False
+    assert blocked["conflict"] is True
+    assert blocked["error_code"] == "remote_conflict"
+    assert "HJBV-明细" in str(blocked["message"])
+
+    forced = push_matching_to_remote(
+        pipeline, conn["id"], panel_id=panel_id, force_overwrite=True, session_factory=fake_session_factory
+    )
+    assert forced["ok"] is True
+    assert hjbv_sh["cells"][(1, 6)] == "+++"
+
+
+def test_matching_single_species_pull_prunes_only_target_group_and_empty_group_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.backend.services.biobank.connectors.local_file_sync import LocalFileSyncConnector
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.connectors.tencent_docs_browser import TencentDocsBrowserConnector
+    from src.backend.services.biobank.matching_sheet_sync import (
+        ALL_MATCHING_SHEETS_ID,
+        build_matching_workbook_xlsx_bytes,
+        push_matching_to_remote,
+    )
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.strain_sheet_normalizer import ALL_STRAIN_SHEETS_ID
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    mgr = StrainDBManager(db_path=db_path)
+    mgr.save_records_batch(
+        [
+            {"id": "p_sm", "name": "SMPS0001", "sampleCode": "SMPS0001", "sampleType": "Phage"},
+            {"id": "p_hj", "name": "HJPV0001", "sampleCode": "HJPV0001", "sampleType": "Phage"},
+            {"id": "h_sm_1", "name": "SMBS0001", "sampleCode": "SMBS0001", "sampleType": "Bacteria", "species": "沙门氏菌"},
+            {"id": "h_sm_2", "name": "SMBS0002", "sampleCode": "SMBS0002", "sampleType": "Bacteria", "species": "沙门氏菌"},
+            {"id": "h_hj_1", "name": "HJBV0001", "sampleCode": "HJBV0001", "sampleType": "Bacteria", "species": "副溶血弧菌"},
+        ]
+    )
+    store = MatchingStore(db_path=db_path)
+    panel = store.upsert_panel({"name": "默认面板", "assay_method": "spot"})
+    panel_id = str(panel["id"])
+    store.upsert_assays_batch(
+        [
+            {"phage_sample_id": "p_sm", "phage_name": "SMPS0001", "host_strain_id": "h_sm_1", "host_name": "SMBS0001", "host_species": "沙门氏菌", "spot_grade": "CL", "lysis_score": 5},
+            {"phage_sample_id": "p_sm", "phage_name": "SMPS0001", "host_strain_id": "h_sm_2", "host_name": "SMBS0002", "host_species": "沙门氏菌", "spot_grade": "++", "lysis_score": 3},
+            {"phage_sample_id": "p_hj", "phage_name": "HJPV0001", "host_strain_id": "h_hj_1", "host_name": "HJBV0001", "host_species": "副溶血弧菌", "spot_grade": "+++", "lysis_score": 4},
+        ],
+        default_panel_id=panel_id,
+    )
+
+    # 1. local_file_sync 识别分属配型 .xlsx 为 __all_matching_sheets__ 而非 __all_strain_sheets__
+    xlsx_path = tmp_path / "split_matching.xlsx"
+    xlsx_path.write_bytes(build_matching_workbook_xlsx_bytes(db_path, panel_id=panel_id, include_existing_data=True))
+    local_conn = LocalFileSyncConnector()
+    local_sheets = local_conn.list_sheets({"path": str(xlsx_path)}, {})
+    assert local_sheets[0].sheet_id == ALL_MATCHING_SHEETS_ID
+    assert all(m.sheet_id != ALL_STRAIN_SHEETS_ID for m in local_sheets)
+    merged_local = local_conn.fetch_sheet({"path": str(xlsx_path)}, {}, sheet_id=ALL_MATCHING_SHEETS_ID)
+    assert len(merged_local.rows) == 3
+
+    # 2. 全部分属拉取接管后，单独选择 SMBS-明细 删除 1 条，绝不能误删 HJBV 的记录
+    secret_store = BiobankSecretStore(tmp_path / ".secrets.json")
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=secret_store,
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    conn = pipeline.create_connector(
+        {
+            "plugin_id": "tencent_docs_browser",
+            "name": "腾讯文档-单属防误删",
+            "target_type": "matching_assays",
+            "config": {"doc_url": "https://docs.qq.com/sheet/DExampleSingle01", "profile_name": "default"},
+        }
+    )
+    fake_db = _FakeMatchingSheetDB()
+
+    @contextmanager
+    def fake_session_factory(*args: Any, **kwargs: Any):
+        del args, kwargs
+        yield fake_db
+
+    push_matching_to_remote(pipeline, conn["id"], panel_id=panel_id, session_factory=fake_session_factory)
+    monkeypatch.setattr(
+        TencentDocsBrowserConnector,
+        "_export_sheets_with_browser",
+        lambda self, cfg, force_refresh=False: fake_db.to_exported_sheets(),
+    )
+
+    sheets_meta = pipeline.list_connector_sheets(conn["id"])
+    assert sheets_meta[0]["sheet_id"] == ALL_MATCHING_SHEETS_ID
+
+    full_run = pipeline.commit_sync(conn["id"], sheet_id=ALL_MATCHING_SHEETS_ID, target_type="matching_assays", panel_id=panel_id)
+    assert full_run["diff_summary"]["cleaned_stats"]["sheet_counts"] == {"HJBV-明细": 1, "SMBS-明细": 2}
+
+    # 删除远端 SMBS-明细 的第 2 行，仅对 SMBS-明细 提交同步
+    sm_sh = next(s for s in fake_db.sheets.values() if s["title"] == "SMBS-明细")
+    for col in range(17):
+        sm_sh["cells"].pop((2, col), None)
+    single_run = pipeline.commit_sync(
+        conn["id"],
+        sheet_id="SMBS-明细",
+        target_type="matching_assays",
+        panel_id=panel_id,
+        delete_missing_mode="prune_unreferenced",
+    )
+    assert single_run["deleted_count"] == 1
+    remaining = store.list_assays(panel_id=panel_id)
+    assert len(remaining) == 2
+    assert any(a["host_name"] == "HJBV0001" for a in remaining)
+
+    # 3. 本地移除全部 HJBV 配型后再次推送，远端废弃 HJBV 分表应自动清理
+    hjbv_assay = next(a for a in remaining if a["host_name"] == "HJBV0001")
+    with pipeline._connect() as raw_conn:
+        raw_conn.execute("DELETE FROM phage_host_assays WHERE id = ?", (hjbv_assay["id"],))
+        raw_conn.commit()
+    res_clean = push_matching_to_remote(
+        pipeline,
+        conn["id"],
+        panel_id=panel_id,
+        force_overwrite=True,
+        session_factory=fake_session_factory,
+    )
+    assert res_clean["ok"] is True
+    assert set(res_clean["removed_legacy_sheets"]) >= {"HJBV-明细", "HJBV-矩阵"}
+    assert [s["title"] for s in fake_db.list_sheets_live()] == ["SMBS-明细", "SMBS-矩阵"]

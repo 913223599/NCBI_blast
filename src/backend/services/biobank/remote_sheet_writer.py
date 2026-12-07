@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from .connectors.base import SheetMeta, TabularDataset
 from .connectors.tencent_docs_browser import TencentDocsBrowserConnector
+from .freezer_binding import extract_logical_box_code, parse_tube_slot_labels
 from .preservation_allocator import (
     STANDARD_PHAGE_PRESERVATION_HEADERS,
     STANDARD_PRESERVATION_HEADERS,
@@ -319,6 +320,21 @@ def _is_cleared_grid_row_clean(
     return True
 
 
+def _has_overlapping_box_slots(pos_a: str, pos_b: str) -> bool:
+    """判定两个位置文本是否落在同一冻存盒且孔位存在重叠。"""
+    if not pos_a or not pos_b:
+        return False
+    if pos_a == pos_b:
+        return True
+    box_a = extract_logical_box_code(pos_a)
+    box_b = extract_logical_box_code(pos_b)
+    if not box_a or not box_b or box_a != box_b:
+        return False
+    slots_a = set(parse_tube_slot_labels(pos_a))
+    slots_b = set(parse_tube_slot_labels(pos_b))
+    return bool(slots_a and slots_b and (slots_a & slots_b))
+
+
 def _scan_live_sheet_for_item(
     fmt_grid: List[List[Any]],
     headers: List[str],
@@ -335,6 +351,9 @@ def _scan_live_sheet_for_item(
 
     target_pos = str(item.get("position") or "").strip().upper()
     sample_code = str(item.get("sample_code") or "").strip().upper()
+    is_custom_layout = bool(item.get("custom_tube_layout")) or (
+        item.get("tube_count") not in (None, "", 3)
+    )
     matched_empty_row: Optional[int] = None
     last_filled_row = 1 if len(fmt_grid) > 1 else 0  # 默认跳过表头(0)与示例行(1)
 
@@ -358,7 +377,7 @@ def _scan_live_sheet_for_item(
                 ):
                     return row_idx, _IDEMPOTENT_SKIP_MARKER
                 return None, f"远端分表「{target_sheet}」中已存在编号 {sample_code}，请先刷新查新避免重复。"
-            if loc_val and target_pos and loc_val != target_pos:
+            if not is_custom_layout and loc_val and target_pos and loc_val != target_pos:
                 return (
                     None,
                     f"分表「{target_sheet}」第 {row_idx + 1} 行已预铺编号 {sample_code}，"
@@ -370,20 +389,21 @@ def _scan_live_sheet_for_item(
 
         if occupied:
             last_filled_row = row_idx
-            if loc_val and loc_val == target_pos:
+            if _has_overlapping_box_slots(loc_val, target_pos):
                 return (
                     None,
-                    f"分表「{target_sheet}」第 {row_idx + 1} 行 ({target_pos}) 已被「{code_val or name_val}」占用，已安全中止防覆写。",
+                    f"分表「{target_sheet}」第 {row_idx + 1} 行 ({loc_val}) 与待写孔位 {target_pos} 重叠，已被「{code_val or name_val}」占用，已安全中止防覆写。",
                 )
             continue
 
-        if loc_val and loc_val == target_pos and row_idx not in reserved_rows:
+        if loc_val and _has_overlapping_box_slots(loc_val, target_pos) and row_idx not in reserved_rows:
             if code_val:
-                return (
-                    None,
-                    f"分表「{target_sheet}」第 {row_idx + 1} 行 ({target_pos}) 已预铺其他编号 {code_val}，已安全中止防错位。",
-                )
-            if matched_empty_row is None:
+                if not is_custom_layout:
+                    return (
+                        None,
+                        f"分表「{target_sheet}」第 {row_idx + 1} 行 ({loc_val}) 已预铺其他编号 {code_val}，已安全中止防错位。",
+                    )
+            elif matched_empty_row is None:
                 matched_empty_row = row_idx
 
     if matched_empty_row is None:

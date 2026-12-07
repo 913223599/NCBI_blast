@@ -29,7 +29,9 @@ from .matching_analytics import SPOT_GRADE_TO_SCORE
 from .schema import ensure_biobank_schema
 from .secret_store import BiobankSecretStore
 from .strain_sheet_normalizer import (
+    ALL_MATCHING_SHEETS_ID,
     ALL_STRAIN_SHEETS_ID,
+    SOURCE_SHEET_COLUMN,
     compute_normalized_fingerprint,
     is_empty_shell_strain_record,
     is_strain_record_changed,
@@ -694,6 +696,19 @@ class BiobankSyncPipeline:
             normalized = _normalize_assay_wide_matrix(dataset, merged_mapping, connector_id, panel_id)
         else:
             normalized = _normalize_assay_long_rows(dataset, merged_mapping, connector_id, panel_id)
+            if SOURCE_SHEET_COLUMN in dataset.headers:
+                sheet_idx = dataset.headers.index(SOURCE_SHEET_COLUMN)
+                sheet_counts: Dict[str, int] = {}
+                col_idx = _build_col_index(dataset.headers, merged_mapping, _ASSAY_LONG_ALIASES)
+                for raw_row in dataset.rows:
+                    p_tok = _cell(raw_row, col_idx.get("phage_name")) or _cell(raw_row, col_idx.get("phage_code"))
+                    h_tok = _cell(raw_row, col_idx.get("host_name")) or _cell(raw_row, col_idx.get("host_code"))
+                    if p_tok.startswith("示例") or h_tok.startswith("示例") or not p_tok or not h_tok:
+                        continue
+                    src_sheet = _cell(raw_row, sheet_idx)
+                    if src_sheet:
+                        sheet_counts[src_sheet] = sheet_counts.get(src_sheet, 0) + 1
+                clean_stats["sheet_counts"] = sheet_counts
 
         return record, dataset, resolved_target, normalized, clean_stats
 
@@ -1540,6 +1555,62 @@ class BiobankSyncPipeline:
         lookup, _ = self._lookup_sample_ids_and_species(conn)
         return lookup
 
+    def _collect_scoped_missing_assay_ids(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        connector_id: str,
+        panel_id: Optional[str],
+        sheet_id: Optional[str],
+        seen_assay_ids: set[str],
+    ) -> List[str]:
+        if panel_id:
+            cand_rows = conn.execute(
+                """
+                SELECT id, phage_sample_id, phage_name, host_strain_id, host_name, host_species
+                FROM phage_host_assays
+                WHERE source_connector_id = ? AND panel_id = ?
+                """,
+                (connector_id, panel_id),
+            ).fetchall()
+        else:
+            cand_rows = conn.execute(
+                """
+                SELECT id, phage_sample_id, phage_name, host_strain_id, host_name, host_species
+                FROM phage_host_assays
+                WHERE source_connector_id = ?
+                """,
+                (connector_id,),
+            ).fetchall()
+
+        clean_sheet = str(sheet_id or "").strip()
+        is_full_scope = not clean_sheet or clean_sheet in {ALL_MATCHING_SHEETS_ID, "配型明细"}
+        if is_full_scope:
+            return [str(r["id"]) for r in cand_rows if str(r["id"]) not in seen_assay_ids]
+
+        from .matching_sheet_sync import (
+            _fetch_records_and_panels_lookup,
+            _load_genus_classification_index,
+            _resolve_record_info,
+            format_species_sheet_names,
+            resolve_assay_genus_group,
+        )
+
+        rec_map, token_map, _panel_map = _fetch_records_and_panels_lookup(self.db_path)
+        genus_index = _load_genus_classification_index(self.db_path)
+        missing: List[str] = []
+        for row in cand_rows:
+            aid = str(row["id"])
+            if aid in seen_assay_ids:
+                continue
+            p_rec = _resolve_record_info(str(row["phage_sample_id"] or "").strip(), row["phage_name"], rec_map, token_map)
+            h_rec = _resolve_record_info(str(row["host_strain_id"] or "").strip(), row["host_name"], rec_map, token_map)
+            _code, _label, prefix = resolve_assay_genus_group(dict(row), p_rec, h_rec, genus_index)
+            d_title, _m_title = format_species_sheet_names(prefix)
+            if d_title == clean_sheet:
+                missing.append(aid)
+        return missing
+
     def _apply_matching_assays(
         self,
         conn: sqlite3.Connection,
@@ -1549,6 +1620,7 @@ class BiobankSyncPipeline:
         panel_id: Optional[str],
         now: str,
         *,
+        sheet_id: Optional[str] = None,
         mark_missing_for_connector: bool = False,
         delete_missing_mode: str = "prune_unreferenced",
     ) -> Tuple[int, int, int, int, int, bool]:
@@ -1674,17 +1746,13 @@ class BiobankSyncPipeline:
         deleted_count = 0
         guard_triggered = False
         if mark_missing_for_connector and delete_missing_mode != "mark_only":
-            if panel_id:
-                cand_rows = conn.execute(
-                    "SELECT id FROM phage_host_assays WHERE source_connector_id = ? AND panel_id = ?",
-                    (connector_id, panel_id),
-                ).fetchall()
-            else:
-                cand_rows = conn.execute(
-                    "SELECT id FROM phage_host_assays WHERE source_connector_id = ?",
-                    (connector_id,),
-                ).fetchall()
-            missing_ids = [str(r["id"]) for r in cand_rows if str(r["id"]) not in seen_assay_ids]
+            missing_ids = self._collect_scoped_missing_assay_ids(
+                conn,
+                connector_id=connector_id,
+                panel_id=panel_id,
+                sheet_id=sheet_id,
+                seen_assay_ids=seen_assay_ids,
+            )
             if missing_ids:
                 if len(diff_items) == 0:
                     guard_triggered = True
@@ -1820,6 +1888,7 @@ class BiobankSyncPipeline:
                     connector_id,
                     panel_id,
                     now,
+                    sheet_id=sheet_id,
                     mark_missing_for_connector=True,
                     delete_missing_mode=delete_missing_mode,
                 )

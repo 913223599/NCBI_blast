@@ -175,11 +175,13 @@ async function loadSheets(forceRefresh = true): Promise<void> {
       return
     }
     sheets.value = Array.isArray(res.sheets) ? res.sheets : []
-    if (sheets.value.length > 0 && (!sheetId.value || sheetId.value === '__all_strain_sheets__')) {
-      const mergedSheet =
-        targetType.value === 'strain_records'
-          ? sheets.value.find((item) => item.sheet_id === '__all_strain_sheets__')
-          : undefined
+    if (
+      sheets.value.length > 0 &&
+      (!sheetId.value || sheetId.value === '__all_strain_sheets__' || sheetId.value === '__all_matching_sheets__')
+    ) {
+      const targetVirtualId =
+        targetType.value === 'strain_records' ? '__all_strain_sheets__' : '__all_matching_sheets__'
+      const mergedSheet = sheets.value.find((item) => item.sheet_id === targetVirtualId)
       sheetId.value = mergedSheet?.sheet_id ?? sheets.value[0]!.sheet_id
     }
   } finally {
@@ -201,7 +203,8 @@ function initFromConnector(): void {
     return
   }
   targetType.value = conn.target_type === 'strain_records' ? 'strain_records' : 'matching_assays'
-  sheetId.value = targetType.value === 'strain_records' ? '__all_strain_sheets__' : ''
+  sheetId.value =
+    targetType.value === 'strain_records' ? '__all_strain_sheets__' : '__all_matching_sheets__'
   layoutMode.value = 'long_table'
   panelId.value = props.panels[0]?.id ?? ''
 

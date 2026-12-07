@@ -15,13 +15,14 @@ import hashlib
 import json
 import re
 from datetime import datetime, timedelta
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .connectors.base import SheetMeta, TabularDataset
 
 NORMALIZER_SCHEMA_VERSION = "v3"
 
 ALL_STRAIN_SHEETS_ID = "__all_strain_sheets__"
+ALL_MATCHING_SHEETS_ID = "__all_matching_sheets__"
 SOURCE_SHEET_COLUMN = "__source_sheet"
 
 SUMMARY_SHEET_TITLES = frozenset({"编码汇总", "规则说明", "说明", "汇总", "readme", "summary"})
@@ -342,6 +343,45 @@ def is_summary_sheet_title(title: str) -> bool:
     return title.strip().lower() in SUMMARY_SHEET_TITLES
 
 
+def is_matching_matrix_sheet_title(title: str) -> bool:
+    """判定工作表标题是否为配型二维矩阵展示页（不作为明细导入）。"""
+    clean = str(title or "").strip().lower()
+    if not clean:
+        return False
+    if clean == "配型矩阵" or clean.endswith("-矩阵") or clean.endswith("_矩阵") or clean.endswith("矩阵"):
+        return True
+    return "matrix" in clean
+
+
+_MATCHING_PHAGE_HEADER_KEYS = frozenset(
+    {"噬菌体编号", "噬菌体名称", "噬菌体", "phage_code", "phage_name", "phage"}
+)
+_MATCHING_HOST_HEADER_KEYS = frozenset(
+    {"宿主菌编号", "宿主菌名称", "宿主编号", "宿主名称", "宿主菌", "宿主", "host_code", "host_name", "host"}
+)
+
+
+def is_matching_detail_sheet(title: str, headers: Sequence[str]) -> bool:
+    """识别工作簿内属于配型明细长表的工作表，过滤汇总页、二维矩阵页及无关辅助页。"""
+    clean_title = str(title or "").strip()
+    lower_title = clean_title.lower()
+    if not clean_title or is_summary_sheet_title(clean_title):
+        return False
+    if any(lower_title.startswith(prefix) for prefix in _TEST_OR_AUX_SHEET_PREFIXES):
+        return False
+    if is_matching_matrix_sheet_title(clean_title):
+        return False
+    if not headers:
+        return False
+    first_header = str(headers[0] or "").strip()
+    if ("\\" in first_header or "／" in first_header) and "宿主" in first_header:
+        return False
+    normalized_headers = {str(h).strip().lower() for h in headers if str(h).strip()}
+    return bool(normalized_headers & _MATCHING_PHAGE_HEADER_KEYS) and bool(
+        normalized_headers & _MATCHING_HOST_HEADER_KEYS
+    )
+
+
 def is_strain_inventory_sheet(title: str, headers: List[str]) -> bool:
     """识别工作簿内真正属于菌株入库分表的工作表，过滤编码汇总、自定义 DB 测试页及非菌株辅助页。"""
     clean_title = str(title or "").strip()
@@ -597,20 +637,17 @@ def _infer_row_sample_type(
     return "Bacteria"
 
 
-def merge_strain_workbook_sheets(
-    sheets: List[Tuple[SheetMeta, TabularDataset]],
+def _merge_selected_sheets(
+    included_sheets: List[Tuple[SheetMeta, TabularDataset]],
     *,
+    source_label: str,
     source_url: Optional[str] = None,
 ) -> TabularDataset:
-    """将工作簿内除编码汇总外的全部菌株分表合并为单一对齐数据集（自动剔除纯空 Col_XX 尾列）。"""
+    """将已筛出的多张同构工作表合并为带 `__source_sheet` 溯源列的对齐数据集。"""
     merged_headers: List[str] = []
     seen_headers: set[str] = set()
-    included_sheets: List[Tuple[SheetMeta, TabularDataset]] = []
 
-    for meta, ds in sheets:
-        if not is_strain_inventory_sheet(meta.title, ds.headers):
-            continue
-        included_sheets.append((meta, ds))
+    for _meta, ds in included_sheets:
         for col_idx, raw_header in enumerate(ds.headers):
             h = str(raw_header).strip()
             if not h or h in seen_headers:
@@ -626,10 +663,10 @@ def merge_strain_workbook_sheets(
     header_pos = {h: idx for idx, h in enumerate(merged_headers)}
     width = len(merged_headers)
     merged_rows: List[List[Any]] = []
+    sheet_col_idx = header_pos[SOURCE_SHEET_COLUMN]
 
     for meta, ds in included_sheets:
         local_positions = [header_pos.get(str(h).strip()) for h in ds.headers]
-        sheet_col_idx = header_pos[SOURCE_SHEET_COLUMN]
         for row in ds.rows:
             out_row: List[Any] = [""] * width
             for src_idx, val in enumerate(row):
@@ -644,9 +681,53 @@ def merge_strain_workbook_sheets(
     return TabularDataset(
         headers=merged_headers,
         rows=merged_rows,
-        source_label=f"全部菌株分表合并 ({len(included_sheets)} 表)",
+        source_label=source_label,
         source_url=source_url,
     )
+
+
+def merge_matching_workbook_sheets(
+    sheets: List[Tuple[SheetMeta, TabularDataset]],
+    *,
+    source_url: Optional[str] = None,
+) -> TabularDataset:
+    """将工作簿内全部分属配型明细表合并为单一对齐数据集（自动跳过矩阵页与汇总页）。"""
+    included = [
+        (meta, ds)
+        for meta, ds in sheets
+        if is_matching_detail_sheet(meta.title, ds.headers)
+    ]
+    return _merge_selected_sheets(
+        included,
+        source_label=f"merged:{len(included)}_matching_sheets",
+        source_url=source_url,
+    )
+
+
+def merge_strain_workbook_sheets(
+    sheets: List[Tuple[SheetMeta, TabularDataset]],
+    *,
+    source_url: Optional[str] = None,
+) -> TabularDataset:
+    """将工作簿内除编码汇总外的全部菌株分表合并为单一对齐数据集（自动剔除纯空 Col_XX 尾列）。"""
+    included = [
+        (meta, ds)
+        for meta, ds in sheets
+        if is_strain_inventory_sheet(meta.title, ds.headers)
+    ]
+    return _merge_selected_sheets(
+        included,
+        source_label=f"全部菌株分表合并 ({len(included)} 表)",
+        source_url=source_url,
+    )
+
+
+def filter_included_sheets(
+    sheets: List[Tuple[SheetMeta, TabularDataset]],
+    predicate: Callable[[str, List[str]], bool],
+) -> List[Tuple[SheetMeta, TabularDataset]]:
+    """按给定判定函数筛选有效分表。"""
+    return [(meta, ds) for meta, ds in sheets if predicate(meta.title, ds.headers)]
 
 
 def _extract_origin_and_host_semantics(

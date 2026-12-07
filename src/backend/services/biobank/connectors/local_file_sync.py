@@ -204,7 +204,13 @@ class LocalFileSyncConnector(BaseDocConnector):
 
         ext = target.suffix.lower()
         if ext == ".xlsx":
-            from ..strain_sheet_normalizer import ALL_STRAIN_SHEETS_ID, is_summary_sheet_title
+            from ..strain_sheet_normalizer import (
+                ALL_MATCHING_SHEETS_ID,
+                ALL_STRAIN_SHEETS_ID,
+                is_matching_detail_sheet,
+                is_strain_inventory_sheet,
+                is_summary_sheet_title,
+            )
             from .tencent_docs_browser import parse_xlsx_workbook_sheets
 
             sheets = parse_xlsx_workbook_sheets(target, source_url=None)
@@ -217,17 +223,40 @@ class LocalFileSyncConnector(BaseDocConnector):
                 )
                 for meta, _ in sheets
             ]
-            strain_sheets = [
-                meta for meta, ds in sheets if not is_summary_sheet_title(meta.title) and ds.headers
-            ]
-            if len(sheets) > 1 and strain_sheets:
-                aggregate = SheetMeta(
-                    sheet_id=ALL_STRAIN_SHEETS_ID,
-                    title=f"全部菌株分表合并 (自动跳过编码汇总，共 {len(strain_sheets)} 表)",
-                    row_count=sum(m.row_count for m in strain_sheets),
-                    col_count=max((m.col_count for m in strain_sheets), default=0),
+            matching_sheets = [meta for meta, ds in sheets if is_matching_detail_sheet(meta.title, ds.headers)]
+            strain_sheets = [meta for meta, ds in sheets if is_strain_inventory_sheet(meta.title, ds.headers)]
+            aggregates: List[SheetMeta] = []
+            if len(sheets) > 1 and matching_sheets:
+                aggregates.append(
+                    SheetMeta(
+                        sheet_id=ALL_MATCHING_SHEETS_ID,
+                        title=f"全部分属配型明细合并 (自动跳过矩阵页，共 {len(matching_sheets)} 表)",
+                        row_count=sum(m.row_count for m in matching_sheets),
+                        col_count=max((m.col_count for m in matching_sheets), default=0),
+                    )
                 )
-                return [aggregate, *raw_metas]
+            if len(sheets) > 1 and strain_sheets:
+                aggregates.append(
+                    SheetMeta(
+                        sheet_id=ALL_STRAIN_SHEETS_ID,
+                        title=f"全部菌株分表合并 (自动跳过编码汇总，共 {len(strain_sheets)} 表)",
+                        row_count=sum(m.row_count for m in strain_sheets),
+                        col_count=max((m.col_count for m in strain_sheets), default=0),
+                    )
+                )
+            elif len(sheets) > 1 and not matching_sheets:
+                non_summary = [meta for meta, ds in sheets if not is_summary_sheet_title(meta.title) and ds.headers]
+                if non_summary:
+                    aggregates.append(
+                        SheetMeta(
+                            sheet_id=ALL_STRAIN_SHEETS_ID,
+                            title=f"全部菌株分表合并 (自动跳过编码汇总，共 {len(non_summary)} 表)",
+                            row_count=sum(m.row_count for m in non_summary),
+                            col_count=max((m.col_count for m in non_summary), default=0),
+                        )
+                    )
+            if aggregates:
+                return [*aggregates, *raw_metas]
             return raw_metas
 
         headers, rows, _ = self._load_non_xlsx_file(target, encoding)
@@ -290,12 +319,22 @@ class LocalFileSyncConnector(BaseDocConnector):
     ) -> TabularDataset:
         ext = file_path.suffix.lower()
         if ext == ".xlsx":
-            from ..strain_sheet_normalizer import ALL_STRAIN_SHEETS_ID, merge_strain_workbook_sheets
+            from ..strain_sheet_normalizer import (
+                ALL_MATCHING_SHEETS_ID,
+                ALL_STRAIN_SHEETS_ID,
+                is_matching_detail_sheet,
+                merge_matching_workbook_sheets,
+                merge_strain_workbook_sheets,
+            )
             from .tencent_docs_browser import parse_xlsx_workbook_sheets
 
             sheets = parse_xlsx_workbook_sheets(file_path, source_url=None)
             if not sheets:
                 return TabularDataset(headers=[], rows=[], source_label=file_path.name, source_url=None)
+            if sheet_name == ALL_MATCHING_SHEETS_ID:
+                merged = merge_matching_workbook_sheets(sheets, source_url=None)
+                merged.source_label = f"{file_path.name}:{merged.source_label}"
+                return merged
             if sheet_name == ALL_STRAIN_SHEETS_ID:
                 merged = merge_strain_workbook_sheets(sheets, source_url=None)
                 merged.source_label = f"{file_path.name}:{merged.source_label}"
@@ -305,6 +344,12 @@ class LocalFileSyncConnector(BaseDocConnector):
                     if meta.title == sheet_name or meta.sheet_id == sheet_name:
                         ds.source_label = f"{file_path.name}:{meta.title}"
                         return ds
+                if sheet_name == "配型明细" and any(
+                    is_matching_detail_sheet(meta.title, ds.headers) for meta, ds in sheets
+                ):
+                    merged = merge_matching_workbook_sheets(sheets, source_url=None)
+                    merged.source_label = f"{file_path.name}:{merged.source_label}"
+                    return merged
             first_meta, first_ds = sheets[0]
             first_ds.source_label = f"{file_path.name}:{first_meta.title}"
             return first_ds

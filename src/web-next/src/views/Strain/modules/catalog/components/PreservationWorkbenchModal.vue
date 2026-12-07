@@ -2,7 +2,7 @@
 /**
  * PreservationWorkbenchModal - 新规则菌毒种批量保藏与算号工作台
  */
-import { nextTick, onActivated, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onMounted, ref, watch } from 'vue'
 import { PRESERVATION_BATCH_HISTORY_LIMIT } from '../../../../../bridge/domains/biobankPreservation'
 import type {
   FreezerBindingBoxOption,
@@ -69,6 +69,8 @@ const {
   applyBatchDefaults,
   addManualDraft,
   removePlannedItem,
+  handleTubeCountChange,
+  clearAllPlannedItems,
   handleGenusCodeChange,
   openNewGenusCreator,
   refreshSuggestedGenusCode,
@@ -309,6 +311,12 @@ function handleBindingDrawerChange(binding: PhysicalBoxBinding, drawerId: string
   })
 }
 
+const lastCommitTotalTubes = computed(() => {
+  const jobs = lastCommitResult.value?.label_print_payload?.jobs
+  if (!Array.isArray(jobs)) return 0
+  return jobs.reduce((sum, job) => sum + Number(job.tube_count ?? job.tube_slots?.length ?? 3), 0)
+})
+
 function handleBindingBoxChange(binding: PhysicalBoxBinding, boxId: string): void {
   const current = resolveBindingSpec(binding)
   void updateBoxBinding(binding.logical_box_code, {
@@ -347,7 +355,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
       <header class="wb-dialog-header">
         <div>
           <h3 id="preservation-modal-title" class="modal-title">
-            菌毒种批量保藏（一株三管 · 33 株/盒 · 空位优先）
+            菌毒种批量保藏（支持按株自定义管数 · 空位优先）
           </h3>
           <p class="modal-sub">
             汇总待保藏菌株，自动分配编号与冻存盒位，支持导出标签数据并写回共享表。
@@ -430,6 +438,15 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                 @click="runPlan(undefined, true)"
               >
                 {{ loadingPlan ? '正在分配编号...' : '刷新远端表并重算编号' }}
+              </button>
+              <button
+                type="button"
+                class="wb-btn-outline danger"
+                :disabled="loadingPlan || committing || plannedItems.length === 0"
+                data-testid="preservation-clear-queue-btn"
+                @click="clearAllPlannedItems"
+              >
+                一键清空
               </button>
             </div>
           </div>
@@ -532,6 +549,19 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
               class="wb-input compact-in small-in"
               placeholder="最适培养基"
             />
+            <label class="tube-count-batch">
+              <span>保种管数</span>
+              <input
+                v-model.number="batchDefaults.tube_count"
+                type="number"
+                min="1"
+                max="12"
+                class="wb-input tube-count-in"
+                aria-label="统一保种管数"
+                data-testid="batch-default-tube-count"
+              />
+              <span>管</span>
+            </label>
             <button type="button" class="wb-btn-outline" data-testid="apply-batch-defaults-btn" @click="applyBatchDefaults">应用至全表</button>
           </div>
 
@@ -843,6 +873,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                   <th>{{ isPhageMode ? '归属分表（自动匹配 P 码，可改）' : '归属分表（属码）' }}</th>
                   <th>分配编号</th>
                   <th>标识</th>
+                  <th>保种管数</th>
                   <th>分配盒号与孔位</th>
                   <th>远端行号</th>
                   <template v-if="isPhageMode">
@@ -945,6 +976,18 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                       <option value="P">P</option>
                       <option value="T">T</option>
                     </select>
+                  </td>
+                  <td>
+                    <input
+                      type="number"
+                      min="1"
+                      max="12"
+                      class="wb-input tube-count-in"
+                      :value="item.tube_count ?? (item.tube_slots?.length || 3)"
+                      aria-label="单株保种管数"
+                      :data-testid="`plan-tube-count-${idx}`"
+                      @change="handleTubeCountChange(idx, Number(($event.target as HTMLInputElement).value))"
+                    />
                   </td>
                   <td class="mono">{{ item.position || '-' }}</td>
                   <td>{{ item.target_excel_row ? `第 ${item.target_excel_row} 行` : '-' }}</td>
@@ -1134,7 +1177,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                   data-testid="direct-print-batch-btn"
                   @click="openLabelPrintForPayload(lastCommitResult.label_print_payload)"
                 >
-                  直接打印标签 ({{ lastCommitResult.label_print_payload.jobs.length }} 株×3 管)
+                  直接打印标签 ({{ lastCommitResult.label_print_payload.jobs.length }} 株 · 共 {{ lastCommitTotalTubes }} 管)
                 </button>
                 <button
                   v-if="lastCommitResult.label_print_payload"
@@ -1143,7 +1186,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                   data-testid="export-print-payload-btn"
                   @click="downloadPrintPayloadJson(lastCommitResult.label_print_payload)"
                 >
-                  导出标签打印数据 JSON ({{ lastCommitResult.label_print_payload.jobs.length }} 株×3 管)
+                  导出标签打印数据 JSON ({{ lastCommitResult.label_print_payload.jobs.length }} 株 · 共 {{ lastCommitTotalTubes }} 管)
                 </button>
                 <button
                   v-if="lastCommitResult.batch.status === 'remote_failed'"
@@ -1912,5 +1955,31 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
   font-size: 0.78rem;
   color: #475569;
   font-weight: 500;
+}
+
+.tube-count-batch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #334155;
+  white-space: nowrap;
+}
+
+.tube-count-in {
+  width: 56px;
+  min-width: 56px;
+  text-align: center;
+}
+
+.wb-btn-outline.danger {
+  color: #dc2626;
+  border-color: #fca5a5;
+}
+
+.wb-btn-outline.danger:hover:not(:disabled) {
+  background: #fef2f2;
+  border-color: #ef4444;
 }
 </style>

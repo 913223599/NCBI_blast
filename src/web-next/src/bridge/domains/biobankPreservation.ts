@@ -72,6 +72,7 @@ export interface PreservationDraftInput {
   commercial_product_lysis_test?: string
   accession?: string
   sequence?: string
+  tube_count?: number
 }
 
 export type PhysicalBindingMode = 'auto' | 'rack' | 'box' | 'logical_only'
@@ -253,6 +254,8 @@ export interface PreservationPlanItem extends PreservationDraftInput {
   box_id: string
   slot_range: string
   tube_slots: string[]
+  tube_count?: number
+  custom_tube_layout?: boolean
   position: string
   is_gap_fill: boolean
   target_excel_row: number | null

@@ -731,4 +731,50 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
     expect(last?.hasDepolymeraseHalo).toBe('否')
     expect(last?.isBaseFormula).toBe('是')
   })
+
+  it('SampleDetailDialog 编辑扩展属性支持编辑传代代数（passageNumber）并保存回写', async () => {
+    const strain = useStrainStore()
+    strain.records = [
+      {
+        id: 'smp-passage-1',
+        name: 'SMBS0020',
+        accession: '',
+        species: '沙门氏菌',
+        strain: 'ORIG-20',
+        sampleType: 'Bacteria',
+        sequenceType: 'DNA',
+        source: '海水',
+        host: '对虾',
+        country: '青岛',
+        collectionDate: '2026-11-26',
+        sampleCode: 'SMBS0020',
+        codePassage: 3,
+        metadata: { storageMedium: '20% 甘油' },
+        addedAt: '2026-11-26T00:00:00Z',
+      },
+    ]
+
+    const wrapper = mount(SampleDetailDialog, {
+      props: { record: strain.records[0]! },
+    })
+    await flushPromises()
+
+    const editBtn = wrapper.findAll('button').find((b) => b.text().trim() === '编辑')
+    expect(editBtn).toBeDefined()
+    await editBtn!.trigger('click')
+    await flushPromises()
+
+    const passageInput = wrapper.find('[data-testid="metadata-passage-input"]')
+    expect(passageInput.exists()).toBe(true)
+    expect((passageInput.element as HTMLInputElement).value).toBe('3')
+
+    await passageInput.setValue('5')
+    const saveBtn = wrapper.find('button.btn-save')
+    await saveBtn.trigger('click')
+    await flushPromises()
+
+    expect(strain.records[0]?.metadata?.passageNumber).toBe('5')
+    expect(wrapper.text()).toContain('5 代')
+    wrapper.unmount()
+  })
 })

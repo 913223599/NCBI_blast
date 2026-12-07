@@ -2035,3 +2035,96 @@ def test_preservation_batch_history_keeps_only_latest_five(tmp_path: Path) -> No
 
     ids = [b["id"] for b in svc.list_batches()]
     assert ids == ["pres_test08", "pres_test07", "pres_test06", "pres_test05", "pres_test04"]
+
+
+def test_custom_tube_count_allocation_validation_commit_and_label_payload(tmp_path: Path) -> None:
+    """验证统一/单独自定义保种管数（1~12管）的算号排布、跨盒不拆管、格式校验与标签管数展开全链路。"""
+    import sqlite3
+
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.preservation_allocator import (
+        allocate_slots_gap_first,
+        build_label_print_payload,
+        validate_preservation_row_format,
+    )
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.strain_db import StrainDBManager
+
+    allocated = allocate_slots_gap_first(
+        {},
+        [
+            {"species_cn": "副溶血弧菌", "tube_count": 1},
+            {"species_cn": "副溶血弧菌", "tube_count": 2},
+            {"species_cn": "副溶血弧菌", "tube_count": 4},
+        ],
+    )
+    assert [it["sample_code"] for it in allocated] == ["HJBV0001", "HJBV0002", "HJBV0003"]
+    assert allocated[0]["tube_slots"] == ["01"]
+    assert allocated[0]["position"] == "HJBV-AA-01"
+    assert allocated[0]["tube_count"] == 1
+    assert allocated[1]["tube_slots"] == ["02", "03"]
+    assert allocated[1]["position"] == "HJBV-AA-02~03"
+    assert allocated[2]["tube_slots"] == ["04", "05", "06", "07"]
+    assert allocated[2]["position"] == "HJBV-AA-04~07"
+
+    # 跨盒不拆管：AA 盒仅剩 99~100 两孔时，申请 4 管应自动顺延至 AB 盒 01~04
+    allocated_wrap = allocate_slots_gap_first(
+        {k: set(range(1, 34)) for k in ("HJBV",)},
+        [{"species_cn": "副溶血弧菌", "tube_count": 4}],
+        existing_occupied_slots_by_genus={"HJBV": {0: set(range(1, 99))}},
+    )
+    assert allocated_wrap[0]["position"] == "HJBV-AB-01~04"
+    assert allocated_wrap[0]["tube_slots"] == ["01", "02", "03", "04"]
+
+    # 自定义管数校验应接受单孔与 4 管区间，而未传 allow_custom_layout 时 2 孔违规仍应拦下
+    assert validate_preservation_row_format(allocated[0])["ok"] is True
+    assert validate_preservation_row_format(allocated[1])["ok"] is True
+    assert validate_preservation_row_format(allocated[2])["ok"] is True
+    assert (
+        validate_preservation_row_format(
+            {"sample_code": "HJBV0009", "genus_code": "HJBV", "species_cn": "弧菌", "position": "HJBV-AA-01~02", "storage_date": "2026-12-07"}
+        )["ok"]
+        is False
+    )
+
+    # 全链路 plan -> commit -> build_label_print_payload 保持 1 管 / 2 管 / 4 管
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path).cleanup()
+    svc = PreservationService(db_path=db_path, sequence_db=SequenceDBManager(tmp_path / "seq.db"))
+    plan = svc.plan_preservation(
+        [
+            {"source_module": "manual", "original_code": "O-1", "species_cn": "副溶血弧菌", "country": "青岛", "source": "海水", "host": "对虾", "tube_count": 1},
+            {"source_module": "manual", "original_code": "O-2", "species_cn": "副溶血弧菌", "country": "青岛", "source": "海水", "host": "对虾", "tube_count": 2},
+            {"source_module": "manual", "original_code": "O-3", "species_cn": "副溶血弧菌", "country": "青岛", "source": "海水", "host": "对虾", "tube_count": 4},
+        ],
+        refresh_remote=False,
+    )
+    assert [it["position"] for it in plan["items"]] == ["HJBV-AA-01", "HJBV-AA-02~03", "HJBV-AA-04~07"]
+    assert plan["box_bindings"][0]["tube_count"] == 7
+
+    commit_res = svc.commit_preservation(
+        {
+            "source_module": "manual",
+            "sync_to_remote": False,
+            "write_mode": "local_fallback",
+            "items": plan["items"],
+        }
+    )
+    assert commit_res["ok"] is True
+    payload = commit_res["label_print_payload"]
+    assert [job["tube_count"] for job in payload["jobs"]] == [1, 2, 4]
+    assert [job["tube_slots"] for job in payload["jobs"]] == [["01"], ["02", "03"], ["04", "05", "06", "07"]]
+
+    reloaded_payload = build_label_print_payload(commit_res["batch"], commit_res["items"])
+    assert [job["tube_count"] for job in reloaded_payload["jobs"]] == [1, 2, 4]
+
+    # 下一轮默认 3 管继续保藏，不得与前面已占 01~07 冲突
+    plan2 = svc.plan_preservation(
+        [{"source_module": "manual", "original_code": "O-4", "species_cn": "副溶血弧菌", "country": "青岛", "source": "海水", "host": "对虾"}],
+        refresh_remote=False,
+    )
+    assert plan2["items"][0]["sample_code"] == "HJBV0004"
+    assert plan2["items"][0]["position"] == "HJBV-AA-08~10"
+    with sqlite3.connect(db_path) as sql:
+        meta_row = sql.execute("SELECT metadata FROM records WHERE sample_code = 'HJBV0002'").fetchone()
+        assert '"tubeCount": 2' in str(meta_row[0])

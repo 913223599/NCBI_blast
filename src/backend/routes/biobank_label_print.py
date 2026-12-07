@@ -102,6 +102,10 @@ class StrainRecordsBuildRequest(BaseModel):
     expand_tubes: bool = True
 
 
+class ResolveLatinNamesRequest(BaseModel):
+    names: List[str] = Field(default_factory=list)
+
+
 @router.get("/printers")
 async def list_printers() -> Dict[str, Any]:
     svc = _get_service()
@@ -325,6 +329,17 @@ async def build_from_strains(req: StrainRecordsBuildRequest) -> Dict[str, Any]:
             req.record_ids,
             expand_tubes=req.expand_tubes,
         )
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/resolve-latin-names")
+async def resolve_latin_names(req: ResolveLatinNamesRequest) -> Dict[str, Any]:
+    svc = _get_service()
+    try:
+        mapping = await run_in_threadpool(svc.resolve_latin_names, req.names)
+        return {"status": "success", "mapping": mapping}
     except Exception as exc:
         _raise_mapped_http(exc)
     return {}

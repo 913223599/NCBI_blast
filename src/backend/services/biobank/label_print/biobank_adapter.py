@@ -7,15 +7,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..freezer_binding import extract_logical_box_code, parse_tube_slot_labels
 from ..preservation_allocator import LabelPrinterAdapter
 
+logger = logging.getLogger(__name__)
+
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _LATIN_TAIL_RE = re.compile(r"^(.+?[\u4e00-\u9fff])[\s(/|·-]+([A-Za-z][A-Za-z0-9.\-\s]+)\)?$")
 _PAREN_PAIR_RE = re.compile(r"^([^(（]+)[(（]([^)）]+)[)）]$")
+_LATIN_NOISE_WORD_RE = re.compile(r"\b(phage|bacteriophage|virus|unclassified|environmental)\b", re.IGNORECASE)
 
 
 def split_species_cn_latin(
@@ -164,6 +168,136 @@ def _pick_passage_value(*candidates: Any) -> str:
     return ""
 
 
+def _default_dictionary_reverse_lookup(chinese_text: str) -> List[Dict[str, str]]:
+    """延迟加载本地翻译词典数据库执行中文反向学名检索；不可用时安全降级为空列表。"""
+    try:
+        from src.utils.translation.translation_data_manager import get_translation_data_manager
+
+        mgr = get_translation_data_manager()
+        hits = mgr.reverse_lookup(chinese_text, limit=6)
+        return [dict(item) for item in hits] if isinstance(hits, list) else []
+    except Exception as exc:
+        logger.debug("标签打印读取翻译词典库失败（已降级）: %s", exc)
+        return []
+
+
+def _strip_cn_taxon_suffix(text: str) -> str:
+    cleaned = str(text or "").strip()
+    if len(cleaned) > 1 and cleaned[-1] in ("属", "种"):
+        return cleaned[:-1].strip()
+    return cleaned
+
+
+def _is_acceptable_latin_candidate(
+    english: str,
+    candidate_cn: str,
+    query_cn: str,
+    match_type: str,
+    *,
+    is_phage: bool,
+) -> bool:
+    eng = str(english or "").strip()
+    if not eng or _CJK_RE.search(eng) or len(eng) > 80:
+        return False
+    if not is_phage and _LATIN_NOISE_WORD_RE.search(eng):
+        return False
+    if match_type == "exact":
+        return True
+    if match_type == "prefix":
+        return _strip_cn_taxon_suffix(candidate_cn) == _strip_cn_taxon_suffix(query_cn)
+    return False
+
+
+def resolve_species_latin_from_dictionary(
+    species_cn: str,
+    *,
+    is_phage: bool = False,
+    lookup_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
+) -> str:
+    """从翻译词典库反向匹配中文种名对应的拉丁学名；仅采纳高置信度精确或属/种后缀等价命中。"""
+    query = str(species_cn or "").strip()
+    if not query or not _CJK_RE.search(query):
+        return ""
+    search = lookup_fn or _default_dictionary_reverse_lookup
+    try:
+        candidates = search(query) or []
+    except Exception as exc:
+        logger.debug("词典反向查询异常 (%s): %s", query, exc)
+        return ""
+
+    for hit in candidates:
+        eng = str(hit.get("english") or "").strip()
+        cand_cn = str(hit.get("chinese") or "").strip()
+        match_type = str(hit.get("match_type") or "").strip().lower()
+        if _is_acceptable_latin_candidate(
+            eng, cand_cn, query, match_type, is_phage=is_phage
+        ):
+            return eng
+    return ""
+
+
+def resolve_species_latin_batch(
+    names: Sequence[str],
+    *,
+    lookup_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
+) -> Dict[str, str]:
+    """对去重中文种名批量查询词典库返回 `{中文种名: 英文学名}`。"""
+    mapping: Dict[str, str] = {}
+    seen: set[str] = set()
+    for raw_name in names:
+        clean = str(raw_name or "").strip()
+        if not clean or clean in seen or not _CJK_RE.search(clean):
+            continue
+        seen.add(clean)
+        is_phage = "噬菌体" in clean or "phage" in clean.lower()
+        if is_phage:
+            continue
+        latin = resolve_species_latin_from_dictionary(
+            clean, is_phage=False, lookup_fn=lookup_fn
+        )
+        if latin:
+            mapping[clean] = latin
+    return mapping
+
+
+def enrich_label_records_latin_names(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    lookup_fn: Optional[Callable[[str], Sequence[Mapping[str, Any]]]] = None,
+) -> List[Dict[str, Any]]:
+    """为缺失拉丁学名的细菌标签记录批量匹配词典学名。"""
+    out = [dict(rec) for rec in records]
+    queries: List[str] = []
+    for rec in out:
+        if str(rec.get("sample_type") or "").strip().lower() == "phage":
+            continue
+        if str(rec.get("latin_name") or "").strip():
+            continue
+        name_val = str(rec.get("name") or rec.get("title") or "").strip()
+        if name_val and _CJK_RE.search(name_val):
+            queries.append(name_val)
+
+    if not queries:
+        return out
+
+    latin_map = resolve_species_latin_batch(queries, lookup_fn=lookup_fn)
+    if not latin_map:
+        return out
+
+    for rec in out:
+        if str(rec.get("sample_type") or "").strip().lower() == "phage":
+            continue
+        if str(rec.get("latin_name") or "").strip():
+            continue
+        name_val = str(rec.get("name") or rec.get("title") or "").strip()
+        resolved = latin_map.get(name_val)
+        if resolved:
+            rec["latin_name"] = resolved
+            if not str(rec.get("subtitle") or "").strip():
+                rec["subtitle"] = resolved
+    return out
+
+
 def _normalize_record_type(raw_type: str, sample_code: str) -> str:
     clean = str(raw_type or "").strip()
     low = clean.lower()
@@ -181,6 +315,7 @@ def preservation_payload_to_label_records(
     payload: Dict[str, Any],
     *,
     expand_tubes: bool = True,
+    auto_resolve_latin: bool = True,
 ) -> List[Dict[str, Any]]:
     """
     将 `biobank.label_print.v1` 保藏载荷转换为标准标签打印数据流。
@@ -308,13 +443,14 @@ def preservation_payload_to_label_records(
                     **extra_fields,
                 }
             )
-    return records
+    return enrich_label_records_latin_names(records) if auto_resolve_latin else records
 
 
 def strain_records_to_label_records(
     rows: Sequence[Dict[str, Any]],
     *,
     expand_tubes: bool = True,
+    auto_resolve_latin: bool = True,
 ) -> List[Dict[str, Any]]:
     """将菌毒种台账 records 行（含 SQLite/前端 camelCase 字段）映射为标准标签数据。"""
     records: List[Dict[str, Any]] = []
@@ -462,7 +598,7 @@ def strain_records_to_label_records(
                     **extra_fields,
                 }
             )
-    return records
+    return enrich_label_records_latin_names(records) if auto_resolve_latin else records
 
 
 class ZebraLabelPrinterAdapter(LabelPrinterAdapter):

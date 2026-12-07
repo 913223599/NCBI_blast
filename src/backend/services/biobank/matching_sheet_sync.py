@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import re
 import sqlite3
 import uuid
 from contextlib import closing, nullcontext
@@ -20,19 +21,33 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from .connectors.base import TabularDataset
 from .connectors.tencent_docs_browser import TencentDocsBrowserConnector
 from .matching_store import MatchingStore
-from .strain_sheet_normalizer import compute_normalized_fingerprint
+from .strain_sheet_normalizer import (
+    ALL_MATCHING_SHEETS_ID,
+    BUILTIN_GENUS_RULES,
+    BUILTIN_PHAGE_GENUS_RULES,
+    compute_normalized_fingerprint,
+    is_matching_detail_sheet,
+    is_matching_matrix_sheet_title,
+    is_summary_sheet_title,
+)
 from .tencent_docs_sheet_db import CellUpdate, TencentDocsSheetDBSession
 
 logger = logging.getLogger(__name__)
 
 MATCHING_DETAIL_SHEET_NAME = "配型明细"
 MATCHING_MATRIX_SHEET_NAME = "配型矩阵"
+MATCHING_DETAIL_SUFFIX = "-明细"
+MATCHING_MATRIX_SUFFIX = "-矩阵"
+
+_EXCEL_INVALID_SHEET_CHARS_RE = re.compile(r"[\\/*?:\[\]]+")
+_BACTERIA_CODE_PREFIX_RE = re.compile(r"^([A-Z]{2}B[A-Z]|ZJ)")
+_PHAGE_CODE_PREFIX_RE = re.compile(r"^([A-Z]{2}P[A-Z])")
 
 MATCHING_DETAIL_HEADERS: Tuple[str, ...] = (
     "噬菌体编号",
-    "噬菌体名称",
+    "噬菌体原编号",
     "宿主菌编号",
-    "宿主菌名称",
+    "宿主菌原编号",
     "宿主物种",
     "测定方法",
     "点滴等级",
@@ -50,9 +65,9 @@ MATCHING_DETAIL_HEADERS: Tuple[str, ...] = (
 
 MATCHING_DETAIL_EXAMPLE_ROW: Tuple[str, ...] = (
     "示例：SMPS0001",
-    "示例噬菌体 Alpha",
+    "HP001",
     "SMBS0001",
-    "示例宿主菌 A",
+    "ORIG-001",
     "沙门氏菌",
     "spot",
     "CL",
@@ -85,11 +100,49 @@ def _fmt_num(val: Any) -> str:
     return f"{num:g}"
 
 
+_EMPTY_PLACEHOLDERS = frozenset({"-", "—", "--", "无", "n/a", "na", "null", "none"})
+
+
+def _extract_original_code(strain_val: Any, metadata_raw: Any, sample_code: str) -> str:
+    """提取原始分离编号；缺失、占位符或与正式编号重复时返回空串。"""
+    meta: Dict[str, Any] = {}
+    if isinstance(metadata_raw, dict):
+        meta = metadata_raw
+    elif isinstance(metadata_raw, str) and metadata_raw.strip():
+        try:
+            parsed = json.loads(metadata_raw)
+            if isinstance(parsed, dict):
+                meta = parsed
+        except ValueError:
+            meta = {}
+
+    candidates = [
+        meta.get("phageOriginalCode"),
+        meta.get("originalCode"),
+        meta.get("original_code"),
+        meta.get("hostOriginalCode"),
+        strain_val,
+    ]
+    code_lower = sample_code.strip().lower()
+    for raw in candidates:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        if text.lower() in _EMPTY_PLACEHOLDERS:
+            continue
+        if code_lower and text.lower() == code_lower:
+            continue
+        return text
+    return ""
+
+
 def _fetch_records_and_panels_lookup(
     db_path: Path | str,
-) -> Tuple[Dict[str, Dict[str, str]], Dict[str, str]]:
-    """读取 records (sample_code/name/species) 与 matching_panels 名称映射。"""
+) -> Tuple[Dict[str, Dict[str, str]], Dict[str, Dict[str, str]], Dict[str, str]]:
+    """读取 records (id 与编号/名称双向映射) 及 matching_panels 名称映射。"""
     rec_map: Dict[str, Dict[str, str]] = {}
+    token_map: Dict[str, Dict[str, str]] = {}
+    name_fallback_map: Dict[str, Dict[str, str]] = {}
     panel_map: Dict[str, str] = {}
     with closing(sqlite3.connect(db_path)) as conn:
         conn.row_factory = sqlite3.Row
@@ -98,112 +151,286 @@ def _fetch_records_and_panels_lookup(
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
         if "records" in tables:
-            for row in conn.execute("SELECT id, name, sample_code, species FROM records").fetchall():
-                rec_map[str(row["id"])] = {
-                    "sample_code": str(row["sample_code"] or "").strip(),
-                    "name": str(row["name"] or "").strip(),
+            cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(records)").fetchall()
+            }
+            select_cols = ["id", "name", "sample_code", "species"]
+            for opt_col in ("strain", "metadata"):
+                if opt_col in cols:
+                    select_cols.append(opt_col)
+            query = f"SELECT {', '.join(select_cols)} FROM records"
+            for row in conn.execute(query).fetchall():
+                sample_code = str(row["sample_code"] or "").strip()
+                name = str(row["name"] or "").strip()
+                info = {
+                    "id": str(row["id"]),
+                    "sample_code": sample_code,
+                    "name": name,
                     "species": str(row["species"] or "").strip(),
+                    "original_code": _extract_original_code(
+                        row["strain"] if "strain" in cols else None,
+                        row["metadata"] if "metadata" in cols else None,
+                        sample_code,
+                    ),
                 }
+                rec_map[info["id"]] = info
+                if sample_code:
+                    token_map.setdefault(sample_code.lower(), info)
+                if name:
+                    name_fallback_map.setdefault(name.lower(), info)
+            for key, info in name_fallback_map.items():
+                token_map.setdefault(key, info)
         if "matching_panels" in tables:
             for row in conn.execute("SELECT id, name FROM matching_panels").fetchall():
                 panel_map[str(row["id"])] = str(row["name"] or "").strip()
-    return rec_map, panel_map
+    return rec_map, token_map, panel_map
+
+
+def _resolve_record_info(
+    raw_id: str,
+    raw_name: Any,
+    rec_map: Mapping[str, Mapping[str, str]],
+    token_map: Mapping[str, Mapping[str, str]],
+) -> Mapping[str, str]:
+    direct = rec_map.get(raw_id)
+    if direct:
+        return direct
+    id_token = raw_id[4:] if raw_id.startswith("ext:") else raw_id
+    for cand in (id_token, str(raw_name or "").strip()):
+        key = cand.strip().lower()
+        if key and key in token_map:
+            return token_map[key]
+    return {}
+
+
+def _load_genus_classification_index(db_path: Path | str) -> Dict[str, Any]:
+    """构建属码、噬菌体属码及物种关键词的统一分类索引。"""
+    bacteria_code_to_meta: Dict[str, Tuple[str, str]] = {}
+    phage_to_bacteria: Dict[str, str] = {}
+    cn_to_code: Dict[str, str] = {}
+    keyword_pairs: List[Tuple[str, str]] = []
+
+    for code, cn, latin, sheet_title in BUILTIN_GENUS_RULES:
+        b_code = code.strip().upper()
+        prefix = (sheet_title or b_code).strip()
+        label = cn.strip() or prefix
+        bacteria_code_to_meta[b_code] = (prefix, label)
+        if label:
+            cn_to_code[label] = b_code
+            keyword_pairs.append((label.lower(), b_code))
+            if label.endswith("属") and len(label) > 2:
+                keyword_pairs.append((label[:-1].lower(), b_code))
+        if latin and latin.strip():
+            keyword_pairs.append((latin.strip().lower(), b_code))
+
+    for p_code, p_cn, _latin, _sheet in BUILTIN_PHAGE_GENUS_RULES:
+        pu = p_code.strip().upper()
+        mapped_b = cn_to_code.get(p_cn.strip()) or (
+            f"{pu[:2]}B{pu[3]}" if len(pu) == 4 and pu[2] == "P" else ""
+        )
+        if mapped_b:
+            phage_to_bacteria[pu] = mapped_b
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "biobank_genus_rules" in tables:
+            for row in conn.execute("SELECT genus_code, genus_cn, genus_latin, sheet_name FROM biobank_genus_rules").fetchall():
+                raw_code = str(row["genus_code"] or "").strip().upper()
+                raw_cn = str(row["genus_cn"] or "").strip()
+                raw_latin = str(row["genus_latin"] or "").strip()
+                raw_sheet = str(row["sheet_name"] or "").strip()
+                if not raw_code:
+                    continue
+                if len(raw_code) == 4 and raw_code[2] == "P":
+                    mapped_b = cn_to_code.get(raw_cn) or f"{raw_code[:2]}B{raw_code[3]}"
+                    phage_to_bacteria[raw_code] = mapped_b
+                    continue
+                prefix = raw_sheet or ("杂菌" if raw_code == "ZJ" else raw_code)
+                label = raw_cn or prefix
+                bacteria_code_to_meta.setdefault(raw_code, (prefix, label))
+                if raw_cn:
+                    cn_to_code.setdefault(raw_cn, raw_code)
+                    keyword_pairs.append((raw_cn.lower(), raw_code))
+                    if raw_cn.endswith("属") and len(raw_cn) > 2:
+                        keyword_pairs.append((raw_cn[:-1].lower(), raw_code))
+                if raw_latin:
+                    keyword_pairs.append((raw_latin.lower(), raw_code))
+
+    unique_keywords = sorted(set(keyword_pairs), key=lambda item: len(item[0]), reverse=True)
+    return {
+        "bacteria_code_to_meta": bacteria_code_to_meta,
+        "phage_to_bacteria": phage_to_bacteria,
+        "species_keywords": unique_keywords,
+    }
+
+
+def _sanitize_excel_sheet_prefix(text: str) -> str:
+    cleaned = _EXCEL_INVALID_SHEET_CHARS_RE.sub("", str(text or "")).strip()
+    max_prefix = 31 - len(MATCHING_DETAIL_SUFFIX)
+    return cleaned[:max_prefix].strip()
+
+
+def format_species_sheet_names(sheet_prefix: str) -> Tuple[str, str]:
+    """生成不超过 Excel 31 字符限制的 `<前缀>-明细` 与 `<前缀>-矩阵` 名称。"""
+    max_prefix = 31 - max(len(MATCHING_DETAIL_SUFFIX), len(MATCHING_MATRIX_SUFFIX))
+    prefix = _EXCEL_INVALID_SHEET_CHARS_RE.sub("", str(sheet_prefix or "")).strip()[:max_prefix].strip()
+    if not prefix:
+        prefix = "未分类"
+    return f"{prefix}{MATCHING_DETAIL_SUFFIX}", f"{prefix}{MATCHING_MATRIX_SUFFIX}"
+
+
+def resolve_assay_genus_group(
+    assay: Mapping[str, Any],
+    p_rec: Mapping[str, str],
+    h_rec: Mapping[str, str],
+    genus_index: Mapping[str, Any],
+) -> Tuple[str, str, str]:
+    """按宿主编号属码 -> 宿主物种关键词 -> 噬菌体属码 -> 安全物种名/未分类解析分组。"""
+    b_meta: Mapping[str, Tuple[str, str]] = genus_index["bacteria_code_to_meta"]
+    p_to_b: Mapping[str, str] = genus_index["phage_to_bacteria"]
+    sp_keywords: Sequence[Tuple[str, str]] = genus_index["species_keywords"]
+
+    host_candidates = [
+        h_rec.get("sample_code") or "",
+        str(assay.get("host_name") or ""),
+        str(assay.get("host_strain_id") or ""),
+    ]
+    for cand in host_candidates:
+        upper = cand.strip().upper()
+        m = _BACTERIA_CODE_PREFIX_RE.match(upper)
+        if m:
+            code = m.group(1)
+            prefix, label = b_meta.get(code, ("杂菌" if code == "ZJ" else code, code))
+            return code, label, prefix
+
+    host_species = str(assay.get("host_species") or h_rec.get("species") or "").strip()
+    host_sp_lower = host_species.lower()
+    if host_sp_lower:
+        for kw, b_code in sp_keywords:
+            if kw and kw in host_sp_lower:
+                prefix, label = b_meta.get(b_code, (b_code, host_species))
+                return b_code, label, prefix
+
+    phage_candidates = [
+        p_rec.get("sample_code") or "",
+        str(assay.get("phage_name") or ""),
+        str(assay.get("phage_sample_id") or ""),
+    ]
+    for cand in phage_candidates:
+        upper = cand.strip().upper()
+        pm = _PHAGE_CODE_PREFIX_RE.match(upper)
+        if pm:
+            p_code = pm.group(1)
+            b_code = p_to_b.get(p_code) or f"{p_code[:2]}B{p_code[3]}"
+            prefix, label = b_meta.get(b_code, (b_code, b_code))
+            return b_code, label, prefix
+
+    if host_species:
+        safe_prefix = _sanitize_excel_sheet_prefix(host_species)
+        if safe_prefix:
+            return f"SP::{safe_prefix}", host_species, safe_prefix
+
+    return "UNCLASSIFIED", "未分类", "未分类"
+
+
+def _assay_sort_key(
+    item: Mapping[str, Any],
+    rec_map: Mapping[str, Mapping[str, str]],
+    token_map: Mapping[str, Mapping[str, str]],
+) -> Tuple[str, str, int, str]:
+    p_info = _resolve_record_info(
+        str(item.get("phage_sample_id") or "").strip(),
+        item.get("phage_name"),
+        rec_map,
+        token_map,
+    )
+    h_info = _resolve_record_info(
+        str(item.get("host_strain_id") or "").strip(),
+        item.get("host_name"),
+        rec_map,
+        token_map,
+    )
+    p_tok = p_info.get("sample_code") or str(item.get("phage_name") or item.get("phage_sample_id") or "")
+    h_tok = h_info.get("sample_code") or str(item.get("host_name") or "")
+    return (p_tok, h_tok, int(item.get("replicate_index") or 1), str(item.get("id") or ""))
+
+
+def _format_single_detail_row(
+    assay: Mapping[str, Any],
+    rec_map: Mapping[str, Mapping[str, str]],
+    token_map: Mapping[str, Mapping[str, str]],
+    panel_map: Mapping[str, str],
+) -> List[str]:
+    pid = str(assay.get("phage_sample_id") or "").strip()
+    hid = str(assay.get("host_strain_id") or "").strip()
+    p_rec = _resolve_record_info(pid, assay.get("phage_name"), rec_map, token_map)
+    h_rec = _resolve_record_info(hid, assay.get("host_name"), rec_map, token_map)
+
+    fallback_phage = str(
+        assay.get("phage_name") or p_rec.get("name") or (pid[4:] if pid.startswith("ext:") else pid)
+    ).strip()
+    fallback_host = str(assay.get("host_name") or h_rec.get("name") or "").strip()
+
+    phage_code = p_rec.get("sample_code") or fallback_phage
+    phage_orig = p_rec.get("original_code") or ""
+    host_code = h_rec.get("sample_code") or fallback_host
+    host_orig = h_rec.get("original_code") or ""
+    host_species = str(assay.get("host_species") or h_rec.get("species") or "").strip()
+    return [
+        phage_code,
+        phage_orig,
+        host_code,
+        host_orig,
+        host_species,
+        str(assay.get("assay_type") or "spot").strip() or "spot",
+        str(assay.get("spot_grade") or "").strip(),
+        _fmt_num(assay.get("lysis_score")),
+        _fmt_num(assay.get("eop")),
+        _fmt_num(assay.get("plaque_diameter_mm")),
+        _fmt_num(assay.get("halo_diameter_mm")),
+        _fmt_num(assay.get("moi")),
+        str(int(assay.get("replicate_index") or 1)),
+        str(assay.get("assay_date") or "").strip(),
+        str(assay.get("operator") or "").strip(),
+        str(assay.get("notes") or "").strip(),
+        panel_map.get(str(assay.get("panel_id") or ""), ""),
+    ]
 
 
 def _build_detail_rows_and_normalized(
     assays: Sequence[Mapping[str, Any]],
     rec_map: Mapping[str, Mapping[str, str]],
+    token_map: Mapping[str, Mapping[str, str]],
     panel_map: Mapping[str, str],
     *,
     scope: str,
 ) -> Tuple[List[List[str]], List[Dict[str, Any]]]:
-    detail_rows: List[List[str]] = []
-    normalized_rows: List[Dict[str, Any]] = []
+    sorted_assays = sorted(assays, key=lambda item: _assay_sort_key(item, rec_map, token_map))
+    detail_rows = [
+        _format_single_detail_row(assay, rec_map, token_map, panel_map)
+        for assay in sorted_assays
+    ]
 
-    def _sort_key(item: Mapping[str, Any]) -> Tuple[str, str, int, str]:
-        p_info = rec_map.get(str(item.get("phage_sample_id") or ""), {})
-        h_info = rec_map.get(str(item.get("host_strain_id") or ""), {})
-        p_tok = p_info.get("sample_code") or str(item.get("phage_name") or item.get("phage_sample_id") or "")
-        h_tok = h_info.get("sample_code") or str(item.get("host_name") or "")
-        return (p_tok, h_tok, int(item.get("replicate_index") or 1), str(item.get("id") or ""))
+    from .sync_pipeline import _normalize_assay_long_rows
 
-    for assay in sorted(assays, key=_sort_key):
-        pid = str(assay.get("phage_sample_id") or "").strip()
-        hid = str(assay.get("host_strain_id") or "").strip()
-        p_rec = rec_map.get(pid, {})
-        h_rec = rec_map.get(hid, {})
-
-        phage_code = p_rec.get("sample_code") or ("" if pid.startswith("ext:") else "")
-        phage_name = str(assay.get("phage_name") or p_rec.get("name") or (pid[4:] if pid.startswith("ext:") else pid)).strip()
-        host_code = h_rec.get("sample_code") or ""
-        host_name = str(assay.get("host_name") or h_rec.get("name") or "").strip()
-        host_species = str(assay.get("host_species") or h_rec.get("species") or "").strip()
-        assay_type = str(assay.get("assay_type") or "spot").strip() or "spot"
-        spot_grade = str(assay.get("spot_grade") or "").strip()
-        lysis_score = assay.get("lysis_score")
-        eop = assay.get("eop")
-        plaque_mm = assay.get("plaque_diameter_mm")
-        halo_mm = assay.get("halo_diameter_mm")
-        moi = assay.get("moi")
-        rep_idx = int(assay.get("replicate_index") or 1)
-        assay_date = str(assay.get("assay_date") or "").strip()
-        operator = str(assay.get("operator") or "").strip()
-        notes = str(assay.get("notes") or "").strip()
-        panel_name = panel_map.get(str(assay.get("panel_id") or ""), "")
-
-        detail_rows.append(
-            [
-                phage_code,
-                phage_name,
-                host_code,
-                host_name,
-                host_species,
-                assay_type,
-                spot_grade,
-                _fmt_num(lysis_score),
-                _fmt_num(eop),
-                _fmt_num(plaque_mm),
-                _fmt_num(halo_mm),
-                _fmt_num(moi),
-                str(rep_idx),
-                assay_date,
-                operator,
-                notes,
-                panel_name,
-            ]
-        )
-
-        ext_phage = phage_code or phage_name
-        ext_host = host_code or host_name
-        ext_key = f"{scope}::{ext_phage}::{ext_host}" if rep_idx == 1 else f"{scope}::{ext_phage}::{ext_host}::{rep_idx}"
-        normalized_rows.append(
-            {
-                "phage_code": phage_code or None,
-                "phage_name": phage_name or phage_code,
-                "host_code": host_code or None,
-                "host_name": host_name or host_code,
-                "host_species": host_species or None,
-                "assay_type": assay_type,
-                "spot_grade": spot_grade or None,
-                "lysis_score": int(float(lysis_score)) if lysis_score is not None and lysis_score != "" else 0,
-                "eop": float(eop) if eop is not None and eop != "" else None,
-                "plaque_diameter_mm": float(plaque_mm) if plaque_mm is not None and plaque_mm != "" else None,
-                "halo_diameter_mm": float(halo_mm) if halo_mm is not None and halo_mm != "" else None,
-                "moi": float(moi) if moi is not None and moi != "" else None,
-                "replicate_index": rep_idx,
-                "assay_date": assay_date or None,
-                "operator": operator or None,
-                "notes": notes or None,
-                "panel_name": panel_name or None,
-                "external_row_key": ext_key,
-            }
-        )
+    dataset = TabularDataset(
+        headers=list(MATCHING_DETAIL_HEADERS),
+        rows=detail_rows,
+        source_label=MATCHING_DETAIL_SHEET_NAME,
+    )
+    normalized_rows = _normalize_assay_long_rows(dataset, None, scope, None)
     return detail_rows, normalized_rows
 
 
 def _build_matrix_sheet_grid(
     assays: Sequence[Mapping[str, Any]],
     rec_map: Mapping[str, Mapping[str, str]],
+    token_map: Mapping[str, Mapping[str, str]],
 ) -> Tuple[List[str], List[List[str]]]:
     """根据测定数据构造直观的 `噬菌体 × 宿主菌` 二维矩阵表。"""
     if not assays:
@@ -216,8 +443,8 @@ def _build_matrix_sheet_grid(
     for assay in assays:
         pid = str(assay.get("phage_sample_id") or "").strip()
         hid = str(assay.get("host_strain_id") or "").strip()
-        p_rec = rec_map.get(pid, {})
-        h_rec = rec_map.get(hid, {})
+        p_rec = _resolve_record_info(pid, assay.get("phage_name"), rec_map, token_map)
+        h_rec = _resolve_record_info(hid, assay.get("host_name"), rec_map, token_map)
         p_key = p_rec.get("sample_code") or str(assay.get("phage_name") or pid)
         h_key = h_rec.get("sample_code") or str(assay.get("host_name") or hid)
         phage_labels[p_key] = p_key
@@ -250,31 +477,162 @@ def _build_matrix_sheet_grid(
     return matrix_headers, matrix_rows
 
 
+def _build_species_groups(
+    assays: Sequence[Mapping[str, Any]],
+    rec_map: Mapping[str, Mapping[str, str]],
+    token_map: Mapping[str, Mapping[str, str]],
+    panel_map: Mapping[str, str],
+    genus_index: Mapping[str, Any],
+    *,
+    split_by_species: bool,
+    scope: str,
+    detail_sheet_name: str = MATCHING_DETAIL_SHEET_NAME,
+    matrix_sheet_name: str = MATCHING_MATRIX_SHEET_NAME,
+) -> List[Dict[str, Any]]:
+    if not split_by_species:
+        detail_rows, _ = _build_detail_rows_and_normalized(
+            assays, rec_map, token_map, panel_map, scope=scope
+        )
+        m_headers, m_rows = _build_matrix_sheet_grid(assays, rec_map, token_map)
+        return [
+            {
+                "group_code": "ALL",
+                "group_label": "全库配型",
+                "sheet_prefix": detail_sheet_name,
+                "detail_sheet_name": detail_sheet_name,
+                "matrix_sheet_name": matrix_sheet_name,
+                "detail_headers": list(MATCHING_DETAIL_HEADERS),
+                "detail_rows": detail_rows,
+                "matrix_headers": m_headers,
+                "matrix_rows": m_rows,
+                "assay_count": len(assays),
+                "matrix_phages": max(0, len(m_rows)) if assays else 0,
+                "matrix_hosts": max(0, len(m_headers) - 1) if assays else 0,
+            }
+        ]
+
+    if not assays:
+        m_headers, m_rows = _build_matrix_sheet_grid([], rec_map, token_map)
+        d_title, m_title = format_species_sheet_names("SMBS")
+        return [
+            {
+                "group_code": "SMBS",
+                "group_label": "沙门氏菌",
+                "sheet_prefix": "SMBS",
+                "detail_sheet_name": d_title,
+                "matrix_sheet_name": m_title,
+                "detail_headers": list(MATCHING_DETAIL_HEADERS),
+                "detail_rows": [],
+                "matrix_headers": m_headers,
+                "matrix_rows": m_rows,
+                "assay_count": 0,
+                "matrix_phages": 0,
+                "matrix_hosts": 0,
+            }
+        ]
+
+    buckets: Dict[str, Dict[str, Any]] = {}
+    for assay in sorted(assays, key=lambda item: _assay_sort_key(item, rec_map, token_map)):
+        pid = str(assay.get("phage_sample_id") or "").strip()
+        hid = str(assay.get("host_strain_id") or "").strip()
+        p_rec = _resolve_record_info(pid, assay.get("phage_name"), rec_map, token_map)
+        h_rec = _resolve_record_info(hid, assay.get("host_name"), rec_map, token_map)
+        g_code, g_label, sheet_prefix = resolve_assay_genus_group(assay, p_rec, h_rec, genus_index)
+        bucket = buckets.setdefault(
+            g_code,
+            {
+                "group_code": g_code,
+                "group_label": g_label,
+                "sheet_prefix": sheet_prefix,
+                "assays": [],
+            },
+        )
+        bucket["assays"].append(assay)
+
+    ordered_keys = sorted(
+        buckets.keys(),
+        key=lambda code: (1 if code == "UNCLASSIFIED" else 0, code),
+    )
+    groups: List[Dict[str, Any]] = []
+    used_detail_titles: set[str] = set()
+    for g_code in ordered_keys:
+        bucket = buckets[g_code]
+        g_assays: List[Mapping[str, Any]] = bucket["assays"]
+        d_title, m_title = format_species_sheet_names(bucket["sheet_prefix"])
+        if d_title in used_detail_titles:
+            suffix_idx = 2
+            while True:
+                cand_prefix = f"{bucket['sheet_prefix'][:18]}_{suffix_idx}"
+                d_title, m_title = format_species_sheet_names(cand_prefix)
+                if d_title not in used_detail_titles:
+                    break
+                suffix_idx += 1
+        used_detail_titles.add(d_title)
+
+        g_detail_rows = [
+            _format_single_detail_row(item, rec_map, token_map, panel_map)
+            for item in g_assays
+        ]
+        m_headers, m_rows = _build_matrix_sheet_grid(g_assays, rec_map, token_map)
+        groups.append(
+            {
+                "group_code": g_code,
+                "group_label": bucket["group_label"],
+                "sheet_prefix": bucket["sheet_prefix"],
+                "detail_sheet_name": d_title,
+                "matrix_sheet_name": m_title,
+                "detail_headers": list(MATCHING_DETAIL_HEADERS),
+                "detail_rows": g_detail_rows,
+                "matrix_headers": m_headers,
+                "matrix_rows": m_rows,
+                "assay_count": len(g_assays),
+                "matrix_phages": len(m_rows),
+                "matrix_hosts": max(0, len(m_headers) - 1),
+            }
+        )
+    return groups
+
+
 def build_matching_export_tables(
     db_path: Path | str,
     *,
     panel_id: Optional[str] = None,
     include_existing_data: bool = True,
     scope: str = "matching_remote",
+    split_by_species: bool = True,
 ) -> Dict[str, Any]:
-    """生成用于模板下载与远程双表推送的 `配型明细` 与 `配型矩阵` 数据集。"""
+    """生成用于模板下载与远程推送的配型数据集（默认按种属分离明细与矩阵，兼容单表模式）。"""
     store = MatchingStore(db_path=db_path)
     assays = store.list_assays(panel_id=panel_id, limit=50000) if include_existing_data else []
-    rec_map, panel_map = _fetch_records_and_panels_lookup(db_path)
+    rec_map, token_map, panel_map = _fetch_records_and_panels_lookup(db_path)
+    genus_index = _load_genus_classification_index(db_path)
 
     detail_rows, normalized_rows = _build_detail_rows_and_normalized(
         assays,
         rec_map,
+        token_map,
         panel_map,
         scope=scope,
     )
-    matrix_headers, matrix_rows = _build_matrix_sheet_grid(assays, rec_map)
+    matrix_headers, matrix_rows = _build_matrix_sheet_grid(assays, rec_map, token_map)
+    groups = _build_species_groups(
+        assays,
+        rec_map,
+        token_map,
+        panel_map,
+        genus_index,
+        split_by_species=split_by_species,
+        scope=scope,
+    )
     return {
+        "split_by_species": bool(split_by_species),
         "detail_headers": list(MATCHING_DETAIL_HEADERS),
         "detail_rows": detail_rows,
         "normalized_rows": normalized_rows,
         "matrix_headers": matrix_headers,
         "matrix_rows": matrix_rows,
+        "groups": groups,
+        "genus_index": genus_index,
         "assay_count": len(assays),
         "matrix_phages": max(0, len(matrix_rows)) if assays else 0,
         "matrix_hosts": max(0, len(matrix_headers) - 1) if assays else 0,
@@ -295,13 +653,54 @@ def _apply_xlsx_header_style(ws: Any, headers: Sequence[str], *, freeze_cell: st
         cell.alignment = align
 
 
+def _write_matching_group_to_workbook(
+    wb: Any,
+    group: Mapping[str, Any],
+    *,
+    is_first: bool,
+    get_column_letter: Any,
+) -> None:
+    d_title = str(group["detail_sheet_name"])
+    if is_first and wb.active is not None:
+        ws_detail = wb.active
+        ws_detail.title = d_title
+    else:
+        ws_detail = wb.create_sheet(title=d_title)
+
+    detail_headers = list(group["detail_headers"])
+    detail_rows = list(group["detail_rows"])
+    ws_detail.append(detail_headers)
+    _apply_xlsx_header_style(ws_detail, detail_headers, freeze_cell="A2")
+    if not detail_rows:
+        ws_detail.append(list(MATCHING_DETAIL_EXAMPLE_ROW))
+    else:
+        for row in detail_rows:
+            ws_detail.append(row)
+    for col_idx, header in enumerate(detail_headers, start=1):
+        col_letter = get_column_letter(col_idx)
+        ws_detail.column_dimensions[col_letter].width = max(12, min(28, len(header) * 2 + 4))
+
+    ws_matrix = wb.create_sheet(title=str(group["matrix_sheet_name"]))
+    matrix_headers = list(group["matrix_headers"])
+    ws_matrix.append(matrix_headers)
+    _apply_xlsx_header_style(ws_matrix, matrix_headers, freeze_cell="B2")
+    for m_row in group["matrix_rows"]:
+        ws_matrix.append(m_row)
+    for col_idx, header in enumerate(matrix_headers, start=1):
+        col_letter = get_column_letter(col_idx)
+        ws_matrix.column_dimensions[col_letter].width = (
+            18 if col_idx == 1 else max(11, min(18, len(str(header)) + 3))
+        )
+
+
 def build_matching_workbook_xlsx_bytes(
     db_path: Path | str,
     *,
     panel_id: Optional[str] = None,
     include_existing_data: bool = True,
+    split_by_species: bool = True,
 ) -> bytes:
-    """生成包含 `配型明细` 与 `配型矩阵` 双工作表的标准 `.xlsx` 文件字节流。"""
+    """生成包含明细与矩阵工作表的标准 `.xlsx` 字节流（默认按种属分表）。"""
     try:
         import openpyxl  # type: ignore[import-untyped]
         from openpyxl.utils import get_column_letter  # type: ignore[import-untyped]
@@ -312,35 +711,17 @@ def build_matching_workbook_xlsx_bytes(
         db_path,
         panel_id=panel_id,
         include_existing_data=include_existing_data,
+        split_by_species=split_by_species,
     )
 
     wb = openpyxl.Workbook()
-    ws_detail = wb.active
-    if ws_detail is None:
-        ws_detail = wb.create_sheet(title=MATCHING_DETAIL_SHEET_NAME)
-    ws_detail.title = MATCHING_DETAIL_SHEET_NAME
-    ws_detail.append(tables["detail_headers"])
-    _apply_xlsx_header_style(ws_detail, tables["detail_headers"], freeze_cell="A2")
-
-    detail_rows = tables["detail_rows"]
-    if not detail_rows:
-        ws_detail.append(list(MATCHING_DETAIL_EXAMPLE_ROW))
-    else:
-        for row in detail_rows:
-            ws_detail.append(row)
-
-    for col_idx, header in enumerate(tables["detail_headers"], start=1):
-        col_letter = get_column_letter(col_idx)
-        ws_detail.column_dimensions[col_letter].width = max(12, min(28, len(header) * 2 + 4))
-
-    ws_matrix = wb.create_sheet(title=MATCHING_MATRIX_SHEET_NAME)
-    ws_matrix.append(tables["matrix_headers"])
-    _apply_xlsx_header_style(ws_matrix, tables["matrix_headers"], freeze_cell="B2")
-    for m_row in tables["matrix_rows"]:
-        ws_matrix.append(m_row)
-    for col_idx, header in enumerate(tables["matrix_headers"], start=1):
-        col_letter = get_column_letter(col_idx)
-        ws_matrix.column_dimensions[col_letter].width = 18 if col_idx == 1 else max(11, min(18, len(str(header)) + 3))
+    for idx, group in enumerate(tables["groups"]):
+        _write_matching_group_to_workbook(
+            wb,
+            group,
+            is_first=(idx == 0),
+            get_column_letter=get_column_letter,
+        )
 
     buf = io.BytesIO()
     wb.save(buf)
@@ -486,22 +867,43 @@ def _record_push_audit_and_connector_state(
     *,
     connector_id: str,
     panel_id: Optional[str],
-    detail_sheet_name: str,
+    effective_sheet_id: str,
     tables: Dict[str, Any],
     fingerprint: str,
+    removed_legacy_sheets: Optional[List[str]] = None,
 ) -> str:
     now_iso = datetime.now(timezone.utc).isoformat()
     run_id = f"run_{uuid.uuid4().hex[:12]}"
     conn_row = pipeline.get_connector(connector_id)
     mapping_profile = dict(conn_row.get("mapping_profile") or {})
     mapping_profile["layout_mode"] = "long_table"
-    mapping_profile["sheet_id"] = detail_sheet_name
+    mapping_profile["sheet_id"] = effective_sheet_id
     if panel_id is not None:
         mapping_profile["panel_id"] = panel_id
 
+    groups_summary = [
+        {
+            "group_code": g["group_code"],
+            "group_label": g["group_label"],
+            "detail_sheet_name": g["detail_sheet_name"],
+            "matrix_sheet_name": g["matrix_sheet_name"],
+            "assay_count": g["assay_count"],
+        }
+        for g in tables.get("groups", [])
+    ]
+    sheet_counts = {
+        str(g["detail_sheet_name"]): int(g["assay_count"])
+        for g in tables.get("groups", [])
+    }
     summary = {
         "direction": "push_remote",
-        "detail_sheet_name": detail_sheet_name,
+        "split_by_species": bool(tables.get("split_by_species")),
+        "detail_sheet_name": effective_sheet_id,
+        "detail_sheet_names": [g["detail_sheet_name"] for g in tables.get("groups", [])],
+        "matrix_sheet_names": [g["matrix_sheet_name"] for g in tables.get("groups", [])],
+        "groups": groups_summary,
+        "sheet_counts": sheet_counts,
+        "removed_legacy_sheets": list(removed_legacy_sheets or []),
         "pushed_assay_count": tables["assay_count"],
         "matrix_phages": tables["matrix_phages"],
         "matrix_hosts": tables["matrix_hosts"],
@@ -510,7 +912,7 @@ def _record_push_audit_and_connector_state(
     dataset = TabularDataset(
         headers=tables["detail_headers"],
         rows=tables["detail_rows"],
-        source_label=detail_sheet_name,
+        source_label=effective_sheet_id,
     )
     snap_rel_path = pipeline._write_snapshot(  # noqa: SLF001
         connector_id,
@@ -561,7 +963,7 @@ def _record_push_audit_and_connector_state(
             """,
             (
                 json.dumps(mapping_profile, ensure_ascii=False),
-                detail_sheet_name,
+                effective_sheet_id,
                 now_iso,
                 now_iso,
                 fingerprint,
@@ -576,48 +978,200 @@ def _record_push_audit_and_connector_state(
     return run_id
 
 
-def _check_remote_conflict(
+def _build_allowed_matching_sheets(
+    tables: Mapping[str, Any],
+    clean_detail: str,
+    clean_matrix: str,
+    genus_index: Mapping[str, Any],
+) -> set[str]:
+    allowed: set[str] = {
+        clean_detail,
+        clean_matrix,
+        MATCHING_DETAIL_SHEET_NAME,
+        MATCHING_MATRIX_SHEET_NAME,
+        "Sheet1",
+        "sheet1",
+        "工作表1",
+        "工作表 1",
+    }
+    for group in tables.get("groups", []):
+        allowed.add(str(group["detail_sheet_name"]))
+        allowed.add(str(group["matrix_sheet_name"]))
+    for prefix, _label in genus_index["bacteria_code_to_meta"].values():
+        d_name, m_name = format_species_sheet_names(prefix)
+        allowed.add(d_name)
+        allowed.add(m_name)
+    d_un, m_un = format_species_sheet_names("未分类")
+    allowed.add(d_un)
+    allowed.add(m_un)
+    return allowed
+
+
+def _is_candidate_remote_detail_sheet(title: str) -> bool:
+    clean = str(title or "").strip()
+    if not clean:
+        return False
+    if is_summary_sheet_title(clean) or is_matching_matrix_sheet_title(clean):
+        return False
+    return clean.lower() not in _EMPTY_DEFAULT_SHEET_TITLES
+
+
+def _collect_remote_detail_snapshots(
+    db: Any,
     connector_id: str,
     connector: Mapping[str, Any],
-    detail_live: Mapping[str, Any],
     *,
-    detail_sheet_name: str,
+    panel_id: Optional[str],
+    existing_titles: Sequence[str],
+    candidate_max_rows: int,
+    candidate_max_cols: int,
+) -> Tuple[Dict[str, Dict[str, Any]], List[str], List[Dict[str, Any]]]:
+    """读取远端所有配型明细表并归一化合并，返回 (prefetched_lives, 明细表名列表, merged_normalized)。"""
+    from .sync_pipeline import _normalize_assay_long_rows
+
+    prefetched: Dict[str, Dict[str, Any]] = {}
+    detail_titles: List[str] = []
+    merged_normalized: List[Dict[str, Any]] = []
+    mapping_profile = dict(connector.get("mapping_profile") or {})
+    col_mapping = mapping_profile.get("columns") if isinstance(mapping_profile.get("columns"), dict) else None
+
+    for title in existing_titles:
+        if not _is_candidate_remote_detail_sheet(title):
+            continue
+        live = db.read_sheet_live(title, max_rows=candidate_max_rows, max_cols=candidate_max_cols)
+        prefetched[title] = live
+        headers = [str(h or "") for h in (live.get("headers") or [])]
+        if not is_matching_detail_sheet(title, headers):
+            continue
+        fmt_grid = live.get("formatted_grid") or live.get("raw_grid") or []
+        rows = [list(r) for r in fmt_grid[1:]] if len(fmt_grid) > 1 else []
+        detail_titles.append(title)
+        if not rows:
+            continue
+        dataset = TabularDataset(headers=headers, rows=rows, source_label=title)
+        merged_normalized.extend(_normalize_assay_long_rows(dataset, col_mapping, connector_id, panel_id))
+
+    return prefetched, detail_titles, merged_normalized
+
+
+def _check_remote_conflict_multi(
+    db: Any,
+    connector_id: str,
+    connector: Mapping[str, Any],
+    *,
     panel_id: Optional[str],
     local_fingerprint: str,
     local_row_count: int,
-) -> Optional[Dict[str, Any]]:
-    remote_count, remote_fp = _compute_remote_detail_fingerprint(
+    existing_titles: Sequence[str],
+    max_rows: int,
+    max_cols: int,
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    prefetched, detail_titles, merged_normalized = _collect_remote_detail_snapshots(
+        db,
         connector_id,
         connector,
-        detail_live,
-        detail_sheet_name=detail_sheet_name,
         panel_id=panel_id,
+        existing_titles=existing_titles,
+        candidate_max_rows=max_rows,
+        candidate_max_cols=max_cols,
     )
+    remote_count = len(merged_normalized)
+    if remote_count == 0:
+        return None, prefetched
+
+    remote_fp = compute_normalized_fingerprint(merged_normalized, target_type="matching_assays")
     baseline_fp = str(connector.get("last_fingerprint") or "").strip()
-    if (
-        remote_count > 0
-        and remote_fp is not None
-        and remote_fp != local_fingerprint
-        and (not baseline_fp or remote_fp != baseline_fp)
-    ):
-        return {
-            "ok": False,
-            "verified": False,
-            "conflict": True,
-            "error_code": "remote_conflict",
-            "connector_id": connector_id,
-            "detail_sheet_name": detail_sheet_name,
-            "remote_row_count": remote_count,
-            "local_row_count": local_row_count,
-            "remote_fingerprint": remote_fp,
-            "baseline_fingerprint": baseline_fp or None,
-            "local_fingerprint": local_fingerprint,
-            "message": (
-                f"检测到远端「{detail_sheet_name}」包含本地尚未同步的变更（远端 {remote_count} 条，本地 {local_row_count} 条）。"
-                "为防误覆盖，已拦截本次推送，请先拉取同步后再推送或确认强制覆盖。"
-            ),
-        }
-    return None
+    if remote_fp != local_fingerprint and (not baseline_fp or remote_fp != baseline_fp):
+        sheet_label = "、".join(detail_titles) if detail_titles else MATCHING_DETAIL_SHEET_NAME
+        return (
+            {
+                "ok": False,
+                "verified": False,
+                "conflict": True,
+                "error_code": "remote_conflict",
+                "connector_id": connector_id,
+                "detail_sheet_name": sheet_label,
+                "detail_sheet_names": detail_titles,
+                "remote_row_count": remote_count,
+                "local_row_count": local_row_count,
+                "remote_fingerprint": remote_fp,
+                "baseline_fingerprint": baseline_fp or None,
+                "local_fingerprint": local_fingerprint,
+                "message": (
+                    f"检测到远端「{sheet_label}」包含本地尚未同步的变更（远端 {remote_count} 条，本地 {local_row_count} 条）。"
+                    "为防误覆盖，已拦截本次推送，请先拉取同步后再推送或确认强制覆盖。"
+                ),
+            },
+            prefetched,
+        )
+    return None, prefetched
+
+
+def _is_stale_managed_sheet(
+    title: str,
+    *,
+    target_titles: set[str],
+    allowed_titles: set[str],
+    prefetched: Mapping[str, Dict[str, Any]],
+) -> bool:
+    if title in target_titles:
+        return False
+    if title in {MATCHING_DETAIL_SHEET_NAME, MATCHING_MATRIX_SHEET_NAME}:
+        return True
+    if title not in allowed_titles:
+        return False
+    if title.endswith(MATCHING_MATRIX_SUFFIX):
+        return True
+    if title.endswith(MATCHING_DETAIL_SUFFIX):
+        live = prefetched.get(title)
+        if live is None:
+            return True
+        headers = [str(h or "") for h in (live.get("headers") or [])]
+        return not headers or is_matching_detail_sheet(title, headers)
+    return False
+
+
+def _cleanup_stale_matching_sheets(
+    db: Any,
+    *,
+    target_titles: set[str],
+    allowed_titles: set[str],
+    prefetched: Mapping[str, Dict[str, Any]],
+) -> List[str]:
+    removed: List[str] = []
+    live_sheets = list(db.list_sheets_live())
+    remaining_count = len(live_sheets)
+
+    for meta in live_sheets:
+        title = str(meta.get("title") or "").strip()
+        if not title or not _is_stale_managed_sheet(
+            title,
+            target_titles=target_titles,
+            allowed_titles=allowed_titles,
+            prefetched=prefetched,
+        ):
+            continue
+        deleted_ok = False
+        if remaining_count > 1 and hasattr(db, "delete_sheet"):
+            try:
+                res = db.delete_sheet(title)
+                if res.ok:
+                    deleted_ok = True
+                    remaining_count -= 1
+            except Exception as exc:
+                logger.warning("删除废弃配型工作表「%s」失败，将尝试清空数据: %s", title, exc)
+        if deleted_ok:
+            removed.append(title)
+            continue
+        if hasattr(db, "clear_range"):
+            live = prefetched.get(title) or db.read_sheet_live(title, max_rows=2000, max_cols=40)
+            n_rows = int(live.get("non_empty_rows") or 0)
+            n_cols = int(live.get("non_empty_cols") or 0)
+            if n_rows > 0 and n_cols > 0:
+                clr = db.clear_range(title, 0, n_rows - 1, 0, n_cols - 1)
+                if clr.ok:
+                    removed.append(title)
+    return removed
 
 
 def _push_local_workbook(
@@ -626,8 +1180,8 @@ def _push_local_workbook(
     config: Mapping[str, Any],
     *,
     panel_id: Optional[str],
-    detail_sheet_name: str,
-    matrix_sheet_name: str,
+    effective_sheet_id: str,
+    split_by_species: bool,
     sync_matrix_sheet: bool,
     tables: Dict[str, Any],
     fingerprint: str,
@@ -643,25 +1197,44 @@ def _push_local_workbook(
         pipeline.db_path,
         panel_id=panel_id,
         include_existing_data=True,
+        split_by_species=split_by_species,
     )
     target.write_bytes(xlsx_bytes)
     run_id = _record_push_audit_and_connector_state(
         pipeline,
         connector_id=connector_id,
         panel_id=panel_id,
-        detail_sheet_name=detail_sheet_name,
+        effective_sheet_id=effective_sheet_id,
         tables=tables,
         fingerprint=fingerprint,
     )
-    total_cells = sum(len(row) for row in tables["detail_rows"]) + len(tables["detail_headers"])
+    detail_names = [str(g["detail_sheet_name"]) for g in tables["groups"]]
+    matrix_names = [str(g["matrix_sheet_name"]) for g in tables["groups"]] if sync_matrix_sheet else []
+    total_cells = sum(len(row) for row in tables["detail_rows"]) + len(tables["detail_headers"]) * max(
+        1, len(tables["groups"])
+    )
     return {
         "ok": True,
         "verified": True,
         "conflict": False,
         "connector_id": connector_id,
         "run_id": run_id,
-        "detail_sheet_name": detail_sheet_name,
-        "matrix_sheet_name": matrix_sheet_name if sync_matrix_sheet else None,
+        "split_by_species": split_by_species,
+        "detail_sheet_name": effective_sheet_id,
+        "matrix_sheet_name": matrix_names[0] if matrix_names else None,
+        "detail_sheet_names": detail_names,
+        "matrix_sheet_names": matrix_names,
+        "sheet_groups": [
+            {
+                "group_code": g["group_code"],
+                "group_label": g["group_label"],
+                "detail_sheet_name": g["detail_sheet_name"],
+                "matrix_sheet_name": g["matrix_sheet_name"] if sync_matrix_sheet else None,
+                "assay_count": g["assay_count"],
+            }
+            for g in tables["groups"]
+        ],
+        "removed_legacy_sheets": [],
         "pushed_assay_count": tables["assay_count"],
         "matrix_phages": tables["matrix_phages"],
         "matrix_hosts": tables["matrix_hosts"],
@@ -672,21 +1245,138 @@ def _push_local_workbook(
         "cleared_ranges": 0,
         "force_overwritten": False,
         "fingerprint": fingerprint,
-        "message": f"已写出 {tables['assay_count']} 条配型记录至本地工作簿「{target.name}」。",
+        "message": f"已写出 {tables['assay_count']} 条配型记录（{len(tables['groups'])} 个种属分表）至本地工作簿「{target.name}」。",
     }
 
 
 def _build_remote_push_summary_message(
     assay_count: int,
+    group_count: int,
     updated_cells: int,
     skipped_unchanged: int,
     cleared_ranges: int,
+    removed_count: int,
 ) -> str:
-    if updated_cells == 0 and cleared_ranges == 0:
-        return f"在线表格与本地 {assay_count} 条配型完全一致（跳过 {skipped_unchanged} 个未变更单元格）。"
+    group_hint = f"（共 {group_count} 个种属分表）" if group_count > 0 else ""
+    if updated_cells == 0 and cleared_ranges == 0 and removed_count == 0:
+        return f"在线表格与本地 {assay_count} 条配型{group_hint}完全一致（跳过 {skipped_unchanged} 个未变更单元格）。"
+    extra_parts: List[str] = []
     if cleared_ranges > 0:
-        return f"已同步 {assay_count} 条配型至在线表：增量写入 {updated_cells} 格，清理 {cleared_ranges} 处旧区域。"
-    return f"已同步 {assay_count} 条配型至在线表：增量写入 {updated_cells} 个变更单元格（跳过 {skipped_unchanged} 格）。"
+        extra_parts.append(f"清理 {cleared_ranges} 处旧区域")
+    if removed_count > 0:
+        extra_parts.append(f"移除 {removed_count} 张旧表")
+    if not extra_parts:
+        return f"已同步 {assay_count} 条配型{group_hint}：增量写入 {updated_cells} 个变更单元格（跳过 {skipped_unchanged} 格）。"
+    return f"已同步 {assay_count} 条配型{group_hint}：增量写入 {updated_cells} 格，{'、'.join(extra_parts)}。"
+
+
+def _sync_remote_groups_and_verify(
+    db: Any,
+    *,
+    groups: Sequence[Mapping[str, Any]],
+    prefetched: Mapping[str, Dict[str, Any]],
+    sync_matrix_sheet: bool,
+    split_by_species: bool,
+    allowed_titles: set[str],
+    verify_after_write: bool,
+) -> Tuple[Dict[str, int], Dict[str, int], List[str], bool]:
+    detail_totals = {"updated_cells": 0, "skipped_unchanged_cells": 0, "cleared_ranges": 0}
+    matrix_totals = {"updated_cells": 0, "skipped_unchanged_cells": 0, "cleared_ranges": 0}
+    changed_detail_sheets: set[str] = set()
+    target_titles: set[str] = set()
+
+    for idx, group in enumerate(groups):
+        d_title = str(group["detail_sheet_name"])
+        m_title = str(group["matrix_sheet_name"])
+        d_headers = list(group["detail_headers"])
+        d_rows = list(group["detail_rows"])
+        target_titles.add(d_title)
+
+        existed_before = d_title in prefetched
+        _ensure_remote_sheet(
+            db,
+            d_title,
+            min_rows=len(d_rows) + 60,
+            min_cols=len(d_headers) + 4,
+            reuse_empty_default=(idx == 0 and not existed_before),
+        )
+        d_stats = _sync_sheet_grid_diff(
+            db,
+            d_title,
+            d_headers,
+            d_rows,
+            freeze_rows=1,
+            freeze_cols=0,
+            prefetched_live=prefetched.get(d_title),
+        )
+        for k in detail_totals:
+            detail_totals[k] += d_stats[k]
+        if d_stats["updated_cells"] > 0 or d_stats["cleared_ranges"] > 0 or not existed_before:
+            changed_detail_sheets.add(d_title)
+
+        if sync_matrix_sheet:
+            target_titles.add(m_title)
+            m_headers = list(group["matrix_headers"])
+            m_rows = list(group["matrix_rows"])
+            _ensure_remote_sheet(
+                db,
+                m_title,
+                min_rows=len(m_rows) + 30,
+                min_cols=len(m_headers) + 8,
+                reuse_empty_default=False,
+            )
+            m_stats = _sync_sheet_grid_diff(
+                db,
+                m_title,
+                m_headers,
+                m_rows,
+                freeze_rows=1,
+                freeze_cols=1,
+            )
+            for k in matrix_totals:
+                matrix_totals[k] += m_stats[k]
+
+    removed_sheets: List[str] = []
+    if split_by_species:
+        removed_sheets = _cleanup_stale_matching_sheets(
+            db,
+            target_titles=target_titles,
+            allowed_titles=allowed_titles,
+            prefetched=prefetched,
+        )
+
+    total_mutated = (
+        detail_totals["updated_cells"]
+        + matrix_totals["updated_cells"]
+        + detail_totals["cleared_ranges"]
+        + matrix_totals["cleared_ranges"]
+        + len(removed_sheets)
+    )
+    if total_mutated > 0 and hasattr(db, "wait_until_saved"):
+        db.wait_until_saved(timeout_sec=15.0)
+
+    verified = False
+    if verify_after_write:
+        all_ok = True
+        for group in groups:
+            d_title = str(group["detail_sheet_name"])
+            d_headers = list(group["detail_headers"])
+            d_rows = list(group["detail_rows"])
+            live_back = (
+                prefetched[d_title]
+                if d_title not in changed_detail_sheets and d_title in prefetched
+                else db.read_sheet_live(d_title, max_rows=max(20, len(d_rows) + 5))
+            )
+            ok_sheet = (
+                list(live_back.get("headers") or [])[: len(d_headers)] == d_headers
+                and int(live_back.get("non_empty_rows") or 0) == len(d_rows) + 1
+            )
+            if not ok_sheet:
+                all_ok = False
+                break
+        verified = all_ok
+
+    return detail_totals, matrix_totals, removed_sheets, verified
 
 
 def push_matching_to_remote(
@@ -699,9 +1389,10 @@ def push_matching_to_remote(
     sync_matrix_sheet: bool = True,
     verify_after_write: bool = True,
     force_overwrite: bool = False,
+    split_by_species: bool = True,
     session_factory: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
-    """推送本地配型双工作表至远端（推送前校对远端指纹防覆盖，按单元格级 Diff 增量写入）。"""
+    """推送本地配型工作簿至远端（默认按种属分离明细与矩阵；先跨全表校对指纹，再单元格级增量写入）。"""
     connector = pipeline.get_connector(connector_id)
     plugin_id = str(connector.get("plugin_id") or "")
     config = dict(connector.get("config") or {})
@@ -713,7 +1404,13 @@ def push_matching_to_remote(
         panel_id=panel_id,
         include_existing_data=True,
         scope=panel_id or connector_id,
+        split_by_species=split_by_species,
     )
+    if not split_by_species and tables["groups"]:
+        tables["groups"][0]["detail_sheet_name"] = clean_detail
+        tables["groups"][0]["matrix_sheet_name"] = clean_matrix
+
+    effective_sheet_id = ALL_MATCHING_SHEETS_ID if split_by_species else clean_detail
     fingerprint = compute_normalized_fingerprint(tables["normalized_rows"], target_type="matching_assays")
 
     if plugin_id == "local_file_sync":
@@ -722,8 +1419,8 @@ def push_matching_to_remote(
             connector_id,
             config,
             panel_id=panel_id,
-            detail_sheet_name=clean_detail,
-            matrix_sheet_name=clean_matrix,
+            effective_sheet_id=effective_sheet_id,
+            split_by_species=split_by_species,
             sync_matrix_sheet=sync_matrix_sheet,
             tables=tables,
             fingerprint=fingerprint,
@@ -744,7 +1441,7 @@ def push_matching_to_remote(
                 "message": "尚未完成腾讯文档扫码登录或会话已过期，请先扫码登录。",
             }
 
-    allowed = {clean_detail, clean_matrix, "Sheet1", "sheet1", "工作表1", "工作表 1"}
+    allowed = _build_allowed_matching_sheets(tables, clean_detail, clean_matrix, tables["genus_index"])
     ctx_cm = (
         session_factory(config, allowed_sheet_names=allowed, browser_connector=browser_conn)
         if session_factory is not None
@@ -756,80 +1453,35 @@ def push_matching_to_remote(
         )
     )
 
-    verified = False
-    detail_stats = {"updated_cells": 0, "skipped_unchanged_cells": 0, "cleared_ranges": 0}
-    matrix_stats = {"updated_cells": 0, "skipped_unchanged_cells": 0, "cleared_ranges": 0}
-
     with (ctx_cm if hasattr(ctx_cm, "__enter__") else nullcontext(ctx_cm)) as db:
-        _ensure_remote_sheet(
-            db,
-            clean_detail,
-            min_rows=len(tables["detail_rows"]) + 60,
-            min_cols=len(tables["detail_headers"]) + 4,
-            reuse_empty_default=True,
-        )
-        detail_live = db.read_sheet_live(
-            clean_detail,
-            max_rows=max(len(tables["detail_rows"]) + 200, 1000),
-            max_cols=max(40, len(tables["detail_headers"]) + 10),
-        )
+        existing_titles = [str(s.get("title") or "").strip() for s in db.list_sheets_live()]
+        max_rows = max(len(tables["detail_rows"]) + 200, 1000)
+        max_cols = max(40, len(tables["detail_headers"]) + 10)
+        prefetched: Dict[str, Dict[str, Any]] = {}
         if not force_overwrite:
-            conflict_res = _check_remote_conflict(
+            conflict_res, prefetched = _check_remote_conflict_multi(
+                db,
                 connector_id,
                 connector,
-                detail_live,
-                detail_sheet_name=clean_detail,
                 panel_id=panel_id,
                 local_fingerprint=fingerprint,
                 local_row_count=int(tables["assay_count"]),
+                existing_titles=existing_titles,
+                max_rows=max_rows,
+                max_cols=max_cols,
             )
             if conflict_res is not None:
                 return conflict_res
 
-        detail_stats = _sync_sheet_grid_diff(
+        detail_stats, matrix_stats, removed_sheets, verified = _sync_remote_groups_and_verify(
             db,
-            clean_detail,
-            tables["detail_headers"],
-            tables["detail_rows"],
-            freeze_rows=1,
-            freeze_cols=0,
-            prefetched_live=detail_live,
+            groups=tables["groups"],
+            prefetched=prefetched,
+            sync_matrix_sheet=sync_matrix_sheet,
+            split_by_species=split_by_species,
+            allowed_titles=allowed,
+            verify_after_write=verify_after_write,
         )
-        if sync_matrix_sheet:
-            _ensure_remote_sheet(
-                db,
-                clean_matrix,
-                min_rows=len(tables["matrix_rows"]) + 30,
-                min_cols=len(tables["matrix_headers"]) + 8,
-                reuse_empty_default=False,
-            )
-            matrix_stats = _sync_sheet_grid_diff(
-                db,
-                clean_matrix,
-                tables["matrix_headers"],
-                tables["matrix_rows"],
-                freeze_rows=1,
-                freeze_cols=1,
-            )
-
-        total_mutated = (
-            detail_stats["updated_cells"]
-            + matrix_stats["updated_cells"]
-            + detail_stats["cleared_ranges"]
-            + matrix_stats["cleared_ranges"]
-        )
-        if total_mutated > 0 and hasattr(db, "wait_until_saved"):
-            db.wait_until_saved(timeout_sec=15.0)
-        if verify_after_write:
-            live_back = (
-                detail_live
-                if total_mutated == 0
-                else db.read_sheet_live(clean_detail, max_rows=max(20, len(tables["detail_rows"]) + 5))
-            )
-            verified = (
-                list(live_back.get("headers") or [])[: len(tables["detail_headers"])] == tables["detail_headers"]
-                and int(live_back.get("non_empty_rows") or 0) == len(tables["detail_rows"]) + 1
-            )
 
     if hasattr(browser_conn, "invalidate_cached_export"):
         try:
@@ -841,21 +1493,38 @@ def push_matching_to_remote(
         pipeline,
         connector_id=connector_id,
         panel_id=panel_id,
-        detail_sheet_name=clean_detail,
+        effective_sheet_id=effective_sheet_id,
         tables=tables,
         fingerprint=fingerprint,
+        removed_legacy_sheets=removed_sheets,
     )
     updated_cells = detail_stats["updated_cells"] + matrix_stats["updated_cells"]
     skipped_unchanged = detail_stats["skipped_unchanged_cells"] + matrix_stats["skipped_unchanged_cells"]
     cleared_ranges = detail_stats["cleared_ranges"] + matrix_stats["cleared_ranges"]
+    detail_names = [str(g["detail_sheet_name"]) for g in tables["groups"]]
+    matrix_names = [str(g["matrix_sheet_name"]) for g in tables["groups"]] if sync_matrix_sheet else []
     return {
         "ok": True,
         "verified": verified,
         "conflict": False,
         "connector_id": connector_id,
         "run_id": run_id,
-        "detail_sheet_name": clean_detail,
-        "matrix_sheet_name": clean_matrix if sync_matrix_sheet else None,
+        "split_by_species": bool(split_by_species),
+        "detail_sheet_name": effective_sheet_id,
+        "matrix_sheet_name": matrix_names[0] if matrix_names else None,
+        "detail_sheet_names": detail_names,
+        "matrix_sheet_names": matrix_names,
+        "sheet_groups": [
+            {
+                "group_code": g["group_code"],
+                "group_label": g["group_label"],
+                "detail_sheet_name": g["detail_sheet_name"],
+                "matrix_sheet_name": g["matrix_sheet_name"] if sync_matrix_sheet else None,
+                "assay_count": g["assay_count"],
+            }
+            for g in tables["groups"]
+        ],
+        "removed_legacy_sheets": removed_sheets,
         "pushed_assay_count": tables["assay_count"],
         "matrix_phages": tables["matrix_phages"],
         "matrix_hosts": tables["matrix_hosts"],
@@ -868,8 +1537,10 @@ def push_matching_to_remote(
         "fingerprint": fingerprint,
         "message": _build_remote_push_summary_message(
             int(tables["assay_count"]),
+            len(tables["groups"]),
             updated_cells,
             skipped_unchanged,
             cleared_ranges,
+            len(removed_sheets),
         ),
     }

@@ -112,6 +112,67 @@ export function useLabelPrintWorkbench() {
   const importedColumns = ref<string[]>([])
   const importedRecords = ref<LabelPrintRecord[]>([])
   const parsingImport = ref<boolean>(false)
+  const resolvedLatinMap = ref<Record<string, string>>({})
+  const queriedLatinKeys = new Set<string>()
+
+  function mergeResolvedLatin(records: LabelPrintRecord[]): LabelPrintRecord[] {
+    const map = resolvedLatinMap.value
+    return records.map((rec) => {
+      if (String(rec.latin_name || '').trim()) {
+        return rec
+      }
+      const cnName = String(rec.name || '').trim()
+      const resolved = cnName ? map[cnName] : ''
+      if (!resolved) {
+        return rec
+      }
+      return {
+        ...rec,
+        latin_name: resolved,
+      }
+    })
+  }
+
+  async function enrichMissingLatinNames(records: LabelPrintRecord[]): Promise<void> {
+    const bridge = getBridge()
+    if (!bridge || typeof bridge.resolveLabelLatinNames !== 'function') {
+      return
+    }
+    const missingNames: string[] = []
+    const seen = new Set<string>()
+    for (const rec of records) {
+      if (String(rec.latin_name || '').trim()) continue
+      const cnName = String(rec.name || '').trim()
+      if (!cnName || seen.has(cnName)) continue
+      if (resolvedLatinMap.value[cnName] || queriedLatinKeys.has(cnName)) continue
+      seen.add(cnName)
+      missingNames.push(cnName)
+    }
+    if (missingNames.length === 0) return
+    for (const name of missingNames) {
+      queriedLatinKeys.add(name)
+    }
+    try {
+      const res = await bridge.resolveLabelLatinNames(missingNames)
+      const mapping = res?.mapping
+      if (!mapping || typeof mapping !== 'object') return
+      const nextUpdates: Record<string, string> = {}
+      for (const [k, v] of Object.entries(mapping)) {
+        const latin = String(v || '').trim()
+        if (k && latin) {
+          nextUpdates[k] = latin
+        }
+      }
+      if (Object.keys(nextUpdates).length > 0) {
+        resolvedLatinMap.value = {
+          ...resolvedLatinMap.value,
+          ...nextUpdates,
+        }
+      }
+    } catch (err) {
+      log.warn('resolveLabelLatinNames failed', err)
+    }
+  }
 
   const previewModalOpen = ref<boolean>(false)
   const previewPairsPage = ref<number>(0)
@@ -157,15 +218,30 @@ export function useLabelPrintWorkbench() {
   )
 
   const queueRecords = computed<LabelPrintRecord[]>(() => {
-    return strainStore.labelPrintContext?.records ?? []
+    return mergeResolvedLatin(strainStore.labelPrintContext?.records ?? [])
   })
+
+  const enrichedImportedRecords = computed<LabelPrintRecord[]>(() => {
+    return mergeResolvedLatin(importedRecords.value)
+  })
+
+  watch(
+    () => [strainStore.labelPrintContext?.records, importedRecords.value] as const,
+    ([rawQueue, rawImported]) => {
+      const combined = [...(rawQueue ?? []), ...(rawImported ?? [])]
+      if (combined.length > 0) {
+        void enrichMissingLatinNames(combined)
+      }
+    },
+    { immediate: true }
+  )
 
   const previewSampleData = computed<LabelPrintRecord>(() => {
     if (dataSourceTab.value === 'queue' && queueRecords.value.length > 0) {
       return queueRecords.value[0]!
     }
-    if (dataSourceTab.value === 'import' && importedRecords.value.length > 0) {
-      return importedRecords.value[0]!
+    if (dataSourceTab.value === 'import' && enrichedImportedRecords.value.length > 0) {
+      return enrichedImportedRecords.value[0]!
     }
     if (dataSourceTab.value === 'sequence') {
       const serial = `${seqConfig.value.prefix}${String(seqConfig.value.startNum).padStart(seqConfig.value.digits, '0')}${seqConfig.value.suffix}`
@@ -233,7 +309,7 @@ export function useLabelPrintWorkbench() {
       return queueRecords.value
     }
     if (dataSourceTab.value === 'import') {
-      return importedRecords.value
+      return enrichedImportedRecords.value
     }
     if (dataSourceTab.value === 'sequence') {
       return buildSequenceItems()
@@ -716,6 +792,7 @@ export function useLabelPrintWorkbench() {
         importedFileName.value = res.filename
         importedColumns.value = res.columns
         importedRecords.value = res.preview_rows
+        void enrichMissingLatinNames(res.preview_rows)
         appStore.showNotification(`已解析 ${res.total_count} 条导入记录`, 'success')
       } else {
         appStore.showNotification(res?.error || '表格文件解析失败', 'error')

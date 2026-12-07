@@ -24,6 +24,19 @@
       </div>
     </div>
 
+    <div class="form-group">
+      <label>传代代数</label>
+      <div class="input-with-unit">
+        <input
+          :value="modelValue.passageNumber"
+          data-testid="metadata-passage-input"
+          @input="updateField('passageNumber', ($event.target as HTMLInputElement).value)"
+          class="text-input"
+          placeholder="如：3 或 P3"
+        />
+        <span class="unit">代</span>
+      </div>
+    </div>
 
     <div class="form-group">
       <label>容器规格</label>

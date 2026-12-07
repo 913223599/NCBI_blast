@@ -8,12 +8,14 @@ const {
   mockSaveLabelTemplate,
   mockPrintLabelBatchRecords,
   mockPrintLabelTestPage,
+  mockResolveLabelLatinNames,
 } = vi.hoisted(() => ({
   mockListLabelPrinters: vi.fn(),
   mockListLabelTemplates: vi.fn(),
   mockSaveLabelTemplate: vi.fn(),
   mockPrintLabelBatchRecords: vi.fn(),
   mockPrintLabelTestPage: vi.fn(),
+  mockResolveLabelLatinNames: vi.fn(),
 }))
 
 vi.mock('../../../bridge', () => ({
@@ -24,6 +26,7 @@ vi.mock('../../../bridge', () => ({
     deleteLabelTemplate: vi.fn(),
     printLabelBatchRecords: mockPrintLabelBatchRecords,
     printLabelTestPage: mockPrintLabelTestPage,
+    resolveLabelLatinNames: mockResolveLabelLatinNames,
     calibrateLabelPrinter: vi.fn(),
     getLabelSampleFileUrl: vi.fn(() => 'http://127.0.0.1:8765/sample.xlsx'),
     parseLabelImportFile: vi.fn(),
@@ -411,6 +414,59 @@ describe('斑马标签打印系统与入库打通前端单元测试', () => {
         template_id: 'phage_cryovial_2ml_dm',
       }),
     )
+    wrapper.unmount()
+  })
+
+  it('6. LabelPrintQuickModal 打开仅含中文种名记录时自动调用词典接口补全拉丁学名', async () => {
+    mockResolveLabelLatinNames.mockResolvedValue({
+      status: 'success',
+      mapping: { 溶藻弧菌: 'Vibrio alginolyticus' },
+    })
+
+    const strainStore = useStrainStore()
+    const mapped = strainRecordsToLabelRecords(
+      [
+        {
+          id: 'bact-dict-1',
+          name: 'HJBV0052',
+          accession: '',
+          species: '溶藻弧菌',
+          strain: 'S-52',
+          sampleType: 'Bacteria',
+          sequenceType: 'DNA',
+          source: '海水',
+          host: '对虾',
+          country: '青岛',
+          collectionDate: '2026-09-15',
+          sampleCode: 'HJBV0052',
+          boxId: 'HJBV-AB',
+          position: 'HJBV-AB-55~57',
+          metadata: {},
+          addedAt: '2026-09-15T00:00:00Z',
+        },
+      ],
+      true
+    )
+    expect(mapped[0]?.latin_name).toBe('')
+
+    strainStore.openLabelPrintModal({
+      title: 'HJBV0052 标签打印',
+      records: mapped,
+      expandTubes: true,
+    })
+
+    const wrapper = mount(LabelPrintQuickModal)
+    await flushPromises()
+
+    expect(mockResolveLabelLatinNames).toHaveBeenCalledWith(['溶藻弧菌'])
+    await wrapper.find('[data-testid="qp-confirm-print-btn"]').trigger('click')
+    await flushPromises()
+
+    const sentRecords = mockPrintLabelBatchRecords.mock.calls.at(-1)?.[0]?.records as Array<{
+      latin_name?: string
+    }>
+    expect(sentRecords).toHaveLength(3)
+    expect(sentRecords[0]?.latin_name).toBe('Vibrio alginolyticus')
     wrapper.unmount()
   })
 })

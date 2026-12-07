@@ -1270,20 +1270,39 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         **kwargs: Any,
     ) -> List[SheetMeta]:
         del secrets
-        from ..strain_sheet_normalizer import ALL_STRAIN_SHEETS_ID, is_strain_inventory_sheet
+        from ..strain_sheet_normalizer import (
+            ALL_MATCHING_SHEETS_ID,
+            ALL_STRAIN_SHEETS_ID,
+            is_matching_detail_sheet,
+            is_strain_inventory_sheet,
+        )
 
         force_refresh = bool(kwargs.get("force_refresh", False))
         sheets = self._export_sheets_with_browser(config, force_refresh=force_refresh)
         metas = [meta for meta, _ in sheets]
+        matching_sheets = [meta for meta, ds in sheets if is_matching_detail_sheet(meta.title, ds.headers)]
         strain_sheets = [meta for meta, ds in sheets if is_strain_inventory_sheet(meta.title, ds.headers)]
-        if len(sheets) > 1 and strain_sheets:
-            aggregate = SheetMeta(
-                sheet_id=ALL_STRAIN_SHEETS_ID,
-                title=f"全部菌株分表合并 (自动跳过编码汇总，共 {len(strain_sheets)} 表)",
-                row_count=sum(m.row_count for m in strain_sheets),
-                col_count=max((m.col_count for m in strain_sheets), default=0),
+        aggregates: List[SheetMeta] = []
+        if len(sheets) > 1 and matching_sheets:
+            aggregates.append(
+                SheetMeta(
+                    sheet_id=ALL_MATCHING_SHEETS_ID,
+                    title=f"全部分属配型明细合并 (自动跳过矩阵页，共 {len(matching_sheets)} 表)",
+                    row_count=sum(m.row_count for m in matching_sheets),
+                    col_count=max((m.col_count for m in matching_sheets), default=0),
+                )
             )
-            return [aggregate, *metas]
+        if len(sheets) > 1 and strain_sheets:
+            aggregates.append(
+                SheetMeta(
+                    sheet_id=ALL_STRAIN_SHEETS_ID,
+                    title=f"全部菌株分表合并 (自动跳过编码汇总，共 {len(strain_sheets)} 表)",
+                    row_count=sum(m.row_count for m in strain_sheets),
+                    col_count=max((m.col_count for m in strain_sheets), default=0),
+                )
+            )
+        if aggregates:
+            return [*aggregates, *metas]
         return metas
 
     def fetch_sheet(
@@ -1294,12 +1313,22 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         **kwargs: Any,
     ) -> TabularDataset:
         del secrets
-        from ..strain_sheet_normalizer import ALL_STRAIN_SHEETS_ID, merge_strain_workbook_sheets
+        from ..strain_sheet_normalizer import (
+            ALL_MATCHING_SHEETS_ID,
+            ALL_STRAIN_SHEETS_ID,
+            is_matching_detail_sheet,
+            merge_matching_workbook_sheets,
+            merge_strain_workbook_sheets,
+        )
 
         force_refresh = bool(kwargs.get("force_refresh", False))
         sheets = self._export_sheets_with_browser(config, force_refresh=force_refresh)
         if not sheets:
             raise ValueError("未从导出的工作簿中解析到任何有效工作表。")
+        if sheet_id == ALL_MATCHING_SHEETS_ID:
+            target_url = _resolve_target_doc_url(config)
+            normalized_url = str(parse_online_doc_url(target_url)["normalized_url"])
+            return merge_matching_workbook_sheets(sheets, source_url=normalized_url)
         if sheet_id == ALL_STRAIN_SHEETS_ID:
             target_url = _resolve_target_doc_url(config)
             normalized_url = str(parse_online_doc_url(target_url)["normalized_url"])
@@ -1308,4 +1337,10 @@ class TencentDocsBrowserConnector(BaseDocConnector):
             for meta, ds in sheets:
                 if meta.sheet_id == sheet_id or meta.title == sheet_id:
                     return ds
+            if sheet_id == "配型明细" and any(
+                is_matching_detail_sheet(meta.title, ds.headers) for meta, ds in sheets
+            ):
+                target_url = _resolve_target_doc_url(config)
+                normalized_url = str(parse_online_doc_url(target_url)["normalized_url"])
+                return merge_matching_workbook_sheets(sheets, source_url=normalized_url)
         return sheets[0][1]

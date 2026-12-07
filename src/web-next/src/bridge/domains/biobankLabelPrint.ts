@@ -381,4 +381,15 @@ export const biobankLabelPrintDomain = {
       expand_tubes: expandTubes,
     })
   },
+
+  async resolveLabelLatinNames(names: string[]): Promise<{
+    status?: string
+    mapping?: Record<string, string>
+    success?: boolean
+    error?: string
+  }> {
+    return await apiPost('/api/biobank/label-print/resolve-latin-names', {
+      names,
+    })
+  },
 }

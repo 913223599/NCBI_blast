@@ -128,3 +128,36 @@
   - `npx eslint`：0 errors；
   - `npx vitest run src/views/Strain/__tests__/matchingModule.test.ts src/views/Strain/__tests__/connectorsModule.test.ts`：**2 test files passed (22 tests)**；
   - `npm run build`（`vue-tsc -b && vite build`）：构建通过（19.98s）。
+- **明细表结构与兜底反查增补**：
+  - [matching_sheet_sync.py](../../../src/backend/services/biobank/matching_sheet_sync.py)：将 `配型明细` B/D 列升级为 `噬菌体原编号` 与 `宿主菌原编号`（通过 `_extract_original_code()` 从台账 `metadata` / `strain` 提取并跳过 `-` 及与正式编号重复项），通过 `_resolve_record_info()` 为未绑定实体 ID 的测定记录兜底反查补全编号，并统一复用 `_normalize_assay_long_rows()` 保证推送与拉取指纹严格同源。
+  - 验证：`ruff check` 与 `C901 <= 25` 全通过，`npx pyright` 0 errors，`pytest tests/test_biobank_matching_online_sync.py tests/test_biobank_connectors_and_plugins.py tests/test_biobank_online_sync_and_scheduler.py -q`：**27 passed**。
+
+---
+
+## 7. 配型谱在线工作簿按种属分表分离与双向同步
+
+### 7.1 核心设计（与菌株/噬菌体入库表属码一致）
+- **成对分属工作表**：每个存在配型数据的种属独立成对生成 `<前缀>-明细`（长表主同步表）与 `<前缀>-矩阵`（该属专属 `噬菌体 × 宿主菌` 二维矩阵），消除跨属混杂：
+  - 按 `宿主编号属码 -> 宿主物种关键词（biobank_genus_rules + 内置表） -> 噬菌体属码 -> 安全清洗物种名 -> 未分类` 解析分组，`ZJ` 映射 `杂菌-明细`/`杂菌-矩阵`，常规属映射 `SMBS-明细`/`SMBS-矩阵`、`HJBV-明细`/`HJBV-矩阵`、`QDBA-明细`/`QDBA-矩阵` 等，同时满足 Excel 表名 31 字符上限并保留 `split_by_species=False` 兼容。
+- **全部分属多表合并标识 `ALL_MATCHING_SHEETS_ID`（`__all_matching_sheets__`）**：
+  - [strain_sheet_normalizer.py](../../../src/backend/services/biobank/strain_sheet_normalizer.py) 新增 `is_matching_matrix_sheet_title()`、`is_matching_detail_sheet()` 与 `merge_matching_workbook_sheets()`，合并拉取全部分属明细并自动跳过 `*-矩阵` 与汇总页，同时支持 `sheet_counts` 按分表统计。
+  - [tencent_docs_browser.py](../../../src/backend/services/biobank/connectors/tencent_docs_browser.py) 与 [local_file_sync.py](../../../src/backend/services/biobank/connectors/local_file_sync.py) 均识别配型明细多表并返回 `__all_matching_sheets__` 聚合选项，并在显式传入旧表名 `"配型明细"` 且远端已升级为分属表时无缝回退聚合拉取。
+- **跨分表冲突防护、增量写与旧表安全迁移**：
+  - [matching_sheet_sync.py](../../../src/backend/services/biobank/matching_sheet_sync.py) 推送前遍历远端全部分属明细表计算与拉取同口径指纹，拦截未拉取变更（`remote_conflict`）；逐分表按单元格级 Diff 增量写入；分属模式下安全删除或清空已迁移旧单表（`配型明细`/`配型矩阵`）及已清空废弃分属表，并更新连接器 `auto_sync_sheet_id = "__all_matching_sheets__"`。
+- **单分表删行防误删与定时同步**：
+  - [sync_pipeline.py](../../../src/backend/services/biobank/sync_pipeline.py) `_collect_scoped_missing_assay_ids()`：当仅对单分表（如 `SMBS-明细`）同步时仅清理归属该分表的缺失配型，严防误删其他种属本地记录。
+  - [sync_scheduler.py](../../../src/backend/services/biobank/sync_scheduler.py) 对多表插件下的 `matching_assays` 默认使用 `ALL_MATCHING_SHEETS_ID`。
+- **前端桥接与默认选表**：
+  - [biobankConnectors.ts](../../../src/web-next/src/bridge/domains/biobankConnectors.ts)、[MatchingOnlineSyncBar.vue](../../../src/web-next/src/views/Strain/modules/matching/components/MatchingOnlineSyncBar.vue)、[SyncPreviewDrawer.vue](../../../src/web-next/src/views/Strain/modules/connectors/components/SyncPreviewDrawer.vue) 与 [useConnectorsWorkspace.ts](../../../src/web-next/src/views/Strain/modules/connectors/composables/useConnectorsWorkspace.ts) 将 `__all_matching_sheets__` 展示为「全部分属明细」，向导抽屉与自动同步默认优先选择全部分属聚合。
+
+### 7.2 本轮全栈验证结果
+- **后端静态与复杂度检查**：
+  - `ruff check`：All checks passed!
+  - `ruff check --select C901 --config "lint.mccabe.max-complexity=25"`：All checks passed!
+  - `npx pyright`：0 errors, 0 warnings, 0 informations
+- **后端定向单测**：
+  - `pytest tests/test_biobank_matching_online_sync.py tests/test_biobank_connectors_and_plugins.py tests/test_biobank_online_sync_and_scheduler.py -q`：**30 passed**
+- **前端检查、单测与构建**：
+  - `npx eslint ...`：0 errors
+  - `npx vitest run src/views/Strain/__tests__/matchingModule.test.ts src/views/Strain/__tests__/connectorsModule.test.ts`：**2 test files passed (23 tests)**
+  - `npm run build`（`vue-tsc -b && vite build`）：构建通过（21.02s）

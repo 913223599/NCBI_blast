@@ -17,7 +17,9 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from .batch_processor import BatchProcessor, CheckpointManager
 from .biobank_adapter import (
+    enrich_label_records_latin_names,
     preservation_payload_to_label_records,
+    resolve_species_latin_batch,
     strain_records_to_label_records,
 )
 from .config import DEFAULT_LABEL_PRINT_CONFIG, LabelSpec
@@ -154,6 +156,14 @@ class LabelPrintService:
         img.save(buf, format="PNG")
         return f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode('utf-8')}"
 
+    def resolve_latin_names(self, names: Sequence[str]) -> Dict[str, str]:
+        """批量从翻译词典库检索中文种名对应的拉丁学名。"""
+        return resolve_species_latin_batch(names)
+
+    def _enrich_item_data(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        enriched = enrich_label_records_latin_names([data])
+        return enriched[0] if enriched else data
+
     def render_preview(
         self,
         *,
@@ -168,7 +178,7 @@ class LabelPrintService:
         h = resolved_spec.single_height_dots
 
         left_b64 = (
-            self._render_label_b64(w, h, template_id, left_data, custom_elements)
+            self._render_label_b64(w, h, template_id, self._enrich_item_data(left_data), custom_elements)
             if left_data is not None
             else (
                 self._render_label_b64(w, h, template_id, {}, custom_elements)
@@ -177,7 +187,7 @@ class LabelPrintService:
             )
         )
         right_b64 = (
-            self._render_label_b64(w, h, template_id, right_data, custom_elements)
+            self._render_label_b64(w, h, template_id, self._enrich_item_data(right_data), custom_elements)
             if right_data is not None
             else (left_b64 if custom_elements is not None and left_data is None else None)
         )
@@ -222,9 +232,10 @@ class LabelPrintService:
     ) -> Dict[str, Any]:
         if not items:
             raise ValueError("打印数据列表不能为空")
+        enriched_items = enrich_label_records_latin_names(items)
         resolved_spec = spec or DEFAULT_LABEL_PRINT_CONFIG.label_spec
         builder = ZplBuilder(resolved_spec)
-        pairs = LayoutEngine.pair_items_sequential(items, mode=mode)
+        pairs = LayoutEngine.pair_items_sequential(enriched_items, mode=mode)
 
         all_zpl: List[str] = []
         for left_data, right_data in pairs:
@@ -351,9 +362,10 @@ class LabelPrintService:
     ) -> Dict[str, Any]:
         if not records:
             raise ValueError("打印数据列表不能为空")
+        enriched_records = enrich_label_records_latin_names(records)
         resolved_spec = spec or DEFAULT_LABEL_PRINT_CONFIG.label_spec
         expanded = LayoutEngine.expand_items_with_copies(
-            records,
+            enriched_records,
             copies=max(1, int(copies)),
             repeat_mode=repeat_mode,
         )

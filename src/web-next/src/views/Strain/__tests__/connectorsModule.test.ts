@@ -1333,4 +1333,38 @@ describe('W2-C 在线文档与数据插件子工作台', () => {
       'success'
     )
   })
+
+  it('SyncPreviewDrawer 在 matching_assays 模式下优先默认选中 __all_matching_sheets__', async () => {
+    const matchingConn: BiobankConnectorRecord = {
+      id: 'conn_matching_multi',
+      plugin_id: 'tencent_docs_browser',
+      name: '腾讯文档-分属配型谱',
+      target_type: 'matching_assays',
+      enabled: true,
+      config: { doc_url: 'https://docs.qq.com/sheet/DMatchingMulti01' },
+      masked_secrets: {},
+      mapping_profile: {},
+      last_sync_status: 'completed',
+      last_sync_at: '2026-12-07T06:00:00Z',
+      last_error: null,
+      created_at: '2026-12-07T05:00:00Z',
+      updated_at: '2026-12-07T06:00:00Z',
+    }
+    mockBridge.listBiobankConnectors.mockResolvedValue({ connectors: [matchingConn] })
+    mockBridge.listConnectorSheets.mockResolvedValue({
+      sheets: [
+        { sheet_id: '__all_matching_sheets__', title: '全部分属配型明细合并 (自动跳过矩阵页，共 2 表)', row_count: 10, col_count: 17 },
+        { sheet_id: 'SMBS-明细', title: 'SMBS-明细', row_count: 6, col_count: 17 },
+        { sheet_id: 'HJBV-明细', title: 'HJBV-明细', row_count: 4, col_count: 17 },
+      ],
+    })
+
+    const wrapper = mount(ConnectorsModule)
+    await flushPromises()
+
+    await wrapper.find(`[data-testid="connector-sync-${matchingConn.id}"]`).trigger('click')
+    await flushPromises()
+    const sheetSelect = wrapper.find('[data-testid="sync-sheet-select"]').element as HTMLSelectElement
+    expect(sheetSelect.value).toBe('__all_matching_sheets__')
+  })
 })

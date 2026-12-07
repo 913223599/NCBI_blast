@@ -148,6 +148,7 @@ export interface PreservationDraftItem {
   sequence?: string
   identity?: number | string
   evalue?: string
+  tube_count?: number
 }
 
 export interface StrainRecord {

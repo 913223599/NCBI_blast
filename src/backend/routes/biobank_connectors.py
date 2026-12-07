@@ -188,6 +188,7 @@ class PushMatchingRequest(BaseModel):
     sync_matrix_sheet: bool = True
     verify_after_write: bool = True
     force_overwrite: bool = False
+    split_by_species: bool = True
 
 
 # ─── 插件市场与生命周期端点 ───────────────────────────────────
@@ -668,8 +669,9 @@ async def delete_sync_run(
 async def download_matching_online_template(
     panel_id: Optional[str] = Query(None),
     include_data: bool = Query(True),
+    split_by_species: bool = Query(True),
 ) -> Response:
-    """导出含「配型明细 + 配型矩阵」双工作表的标准 .xlsx，用于新建在线配型表格。"""
+    """导出含种属分离「<属码>-明细 + <属码>-矩阵」工作表的标准 .xlsx，用于新建在线配型表格。"""
     pipeline = _get_sync_pipeline()
     try:
         xlsx_bytes = await run_in_threadpool(
@@ -677,6 +679,7 @@ async def download_matching_online_template(
             pipeline.db_path,
             panel_id=panel_id,
             include_existing_data=include_data,
+            split_by_species=split_by_species,
         )
         suffix = "template" if not include_data else "sync_workbook"
         return Response(
@@ -697,7 +700,7 @@ async def push_matching_to_connector(
     req: Optional[PushMatchingRequest] = None,
     x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
 ) -> Dict[str, Any]:
-    """将本地配型测定双工作表（配型明细 + 配型矩阵）推送至远端共享表格。"""
+    """将本地配型测定工作簿（默认按种属分表）推送至远端共享表格。"""
     pipeline = _get_sync_pipeline()
     payload = req or PushMatchingRequest()
     try:
@@ -711,6 +714,7 @@ async def push_matching_to_connector(
             sync_matrix_sheet=payload.sync_matrix_sheet,
             verify_after_write=payload.verify_after_write,
             force_overwrite=payload.force_overwrite,
+            split_by_species=payload.split_by_species,
         )
         if res.get("ok"):
             await notify_biobank_sync_updated(

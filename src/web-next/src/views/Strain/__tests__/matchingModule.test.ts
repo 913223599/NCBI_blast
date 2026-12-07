@@ -860,7 +860,7 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
     expect(syncBar.text()).toContain('下载配型表格 (.xlsx)')
   })
 
-  it('在线推送遇远端冲突时弹窗确认并支持选择覆盖提交', async () => {
+  it('在线推送遇远端冲突时弹窗确认并支持选择覆盖提交，且全部分属显示人类可读标签', async () => {
     setupPopulatedMocks()
     mockListBiobankConnectors.mockResolvedValue({
       connectors: [
@@ -870,7 +870,7 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
           plugin_id: 'tencent_docs_browser',
           target_type: 'matching_assays',
           enabled: true,
-          auto_sync_sheet_id: '配型明细',
+          auto_sync_sheet_id: '__all_matching_sheets__',
           last_sync_at: '2026-12-07T06:00:00Z',
         },
       ],
@@ -880,7 +880,7 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
         ok: false,
         conflict: true,
         error_code: 'remote_conflict',
-        message: '检测到远端「配型明细」已有未同步变更',
+        message: '检测到远端「SMBS-明细」已有未同步变更',
       })
       .mockResolvedValueOnce({
         ok: true,
@@ -893,6 +893,10 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
 
     await wrapper.find('[data-testid="toggle-online-sync-btn"]').trigger('click')
     await flushPromises()
+
+    const selectEl = wrapper.find('[data-testid="matching-connector-select"]')
+    expect(selectEl.text()).toContain('全部分属明细')
+    expect(selectEl.text()).not.toContain('__all_matching_sheets__')
 
     const pushBtn = wrapper.find('[data-testid="push-matching-remote-btn"]')
     expect(pushBtn.exists()).toBe(true)

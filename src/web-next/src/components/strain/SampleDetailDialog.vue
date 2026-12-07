@@ -134,17 +134,18 @@
             <h4 class="section-label">扩展属性</h4>
             <div class="info-grid">
               <div v-for="key in expectedMetadataKeys" :key="key" class="info-item"
-                :class="{ 'full-width': isFullWidthMetadata(key, record.metadata?.[key]) }">
+                :class="{ 'full-width': isFullWidthMetadata(key, effectiveRecord.metadata?.[key]) }">
                 <span class="label">{{ getMetadataLabel(key) }}</span>
                 <div class="value">
-                  <div v-if="Array.isArray(record.metadata?.[key]) && record.metadata[key].length > 0"
+                  <div v-if="Array.isArray(effectiveRecord.metadata?.[key]) && effectiveRecord.metadata[key].length > 0"
                     class="badge-group">
-                    <span v-for="item in record.metadata[key]" :key="String(item)" class="meta-tag">{{ item }}</span>
+                    <span v-for="item in effectiveRecord.metadata[key]" :key="String(item)" class="meta-tag">{{ item
+                      }}</span>
                   </div>
-                  <span v-else-if="typeof record.metadata?.[key] === 'boolean'">
-                    {{ record.metadata[key] ? '是' : '否' }}
+                  <span v-else-if="typeof effectiveRecord.metadata?.[key] === 'boolean'">
+                    {{ effectiveRecord.metadata[key] ? '是' : '否' }}
                   </span>
-                  <span v-else>{{ formatMetadataValue(key, record.metadata?.[key]) }}</span>
+                  <span v-else>{{ formatMetadataValue(key, effectiveRecord.metadata?.[key]) }}</span>
                 </div>
               </div>
             </div>
@@ -164,7 +165,7 @@
               <div class="info-item">
                 <span class="label">入库时间</span>
                 <span class="value">{{ formatDate(record.collectionDate || String(record.metadata?.storageDate || ''))
-                }}</span>
+                  }}</span>
               </div>
               <div class="info-item full-width">
                 <span class="label">分离来源</span>
@@ -648,44 +649,12 @@ try {
   router = undefined
 }
 
-function handlePrintLabel(): void {
-  const labelRecords = strainRecordsToLabelRecords([props.record], true)
-  strainStore.openLabelPrintModal({
-    title: `样本 ${props.record.sampleCode || props.record.name}`,
-    rawStrainRecords: [props.record],
-    records: labelRecords,
-    suggestedTemplateId: pickDefaultLabelTemplateId(labelRecords),
-    expandTubes: true,
-  })
-}
-
-function handleLocateIn3D(): void {
-  if (!props.record.freezerId || !props.record.boxId) return
-  strainStore.requestLocateIn3D({
-    mode: 'single',
-    target: {
-      freezerId: props.record.freezerId,
-      shelfId: props.record.shelfId,
-      cabinetId: props.record.cabinetId,
-      drawerId: props.record.drawerId,
-      boxId: props.record.boxId,
-      position: props.record.position,
-      positions: parseTubeSlotLabels(props.record.position, props.record.metadata),
-      sampleCode: props.record.sampleCode,
-      species: props.record.species,
-    },
-  })
-  emit('close')
-  if (router && typeof router.push === 'function') {
-    void router.push('/strain/storage')
-  }
-}
-
 const {
   activeTab,
   isEditing,
   openDropdown,
   associatedSequences,
+  effectiveRecord,
   resolvedSequenceText,
   dispatchingTarget,
   lysisLinks,
@@ -727,6 +696,41 @@ const {
   openAnalysisLinkResult,
   formatLinkSummary,
 } = useSampleDetail(props, emit)
+
+function handlePrintLabel(): void {
+  const cur = effectiveRecord.value
+  const labelRecords = strainRecordsToLabelRecords([cur], true)
+  strainStore.openLabelPrintModal({
+    title: `样本 ${cur.sampleCode || cur.name}`,
+    rawStrainRecords: [cur],
+    records: labelRecords,
+    suggestedTemplateId: pickDefaultLabelTemplateId(labelRecords),
+    expandTubes: true,
+  })
+}
+
+function handleLocateIn3D(): void {
+  const cur = effectiveRecord.value
+  if (!cur.freezerId || !cur.boxId) return
+  strainStore.requestLocateIn3D({
+    mode: 'single',
+    target: {
+      freezerId: cur.freezerId,
+      shelfId: cur.shelfId,
+      cabinetId: cur.cabinetId,
+      drawerId: cur.drawerId,
+      boxId: cur.boxId,
+      position: cur.position,
+      positions: parseTubeSlotLabels(cur.position, cur.metadata),
+      sampleCode: cur.sampleCode,
+      species: cur.species,
+    },
+  })
+  emit('close')
+  if (router && typeof router.push === 'function') {
+    void router.push('/strain/storage')
+  }
+}
 
 const positivePhageLinkCount = computed(
   () => lysisLinks.value.as_phage.filter((item) => isLyticAssay(item)).length,

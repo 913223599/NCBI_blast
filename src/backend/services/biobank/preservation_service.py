@@ -43,12 +43,15 @@ from .freezer_box_transfer import (
     preview_move_boxes,
 )
 from .preservation_allocator import (
+    DEFAULT_TUBE_COUNT,
     LabelPrinterAdapter,
     NoopLabelPrinterAdapter,
     allocate_slots_gap_first,
+    box_code_to_index,
     build_label_print_payload,
     build_tsv_by_sheet,
     is_phage_genus_code,
+    normalize_tube_count,
     serial_to_box_location,
     suggest_genus_code,
     validate_preservation_items_format,
@@ -228,6 +231,14 @@ def _normalize_row_metadata_for_db(item: Dict[str, Any]) -> Dict[str, Any]:
         val = str(item.get(src_key) or "").strip()
         if val:
             meta[meta_key] = val
+    raw_slots = item.get("tube_slots")
+    if isinstance(raw_slots, list) and raw_slots:
+        clean_slots = [str(s).strip() for s in raw_slots if str(s).strip()]
+        if clean_slots:
+            meta["tubeSlots"] = clean_slots
+            meta["tubeCount"] = len(clean_slots)
+    elif item.get("tube_count") not in (None, ""):
+        meta["tubeCount"] = normalize_tube_count(item.get("tube_count"), DEFAULT_TUBE_COUNT)
     return {k: v for k, v in meta.items() if v not in (None, "")}
 
 
@@ -289,18 +300,42 @@ def _derive_manual_bindings_from_items(
 
 
 def _prepare_items_for_binding(raw_items: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """补齐待提交条目的逻辑 box_id 与 position，便于精确物理匹配。"""
+    """补齐待提交条目的逻辑 box_id、position 与自定义管数，便于精确物理匹配与打印展开。"""
     prepared: List[Dict[str, Any]] = []
     for item in raw_items:
         genus_code = str(item.get("genus_code") or "").strip().upper()
         serial_num = int(item["serial_number"])
-        slot_fallback = serial_to_box_location(genus_code, serial_num)
+        explicit_pos = str(item.get("position") or "").strip()
+        explicit_slots_raw = item.get("tube_slots")
+        explicit_slots = (
+            [str(s).strip() for s in explicit_slots_raw if str(s).strip()]
+            if isinstance(explicit_slots_raw, list)
+            else []
+        )
+        if not explicit_slots and explicit_pos:
+            explicit_slots = parse_tube_slot_labels(explicit_pos, item.get("metadata"))
+        tube_count = (
+            len(explicit_slots)
+            if explicit_slots
+            else normalize_tube_count(item.get("tube_count"), DEFAULT_TUBE_COUNT)
+        )
+        slot_fallback = serial_to_box_location(genus_code, serial_num, tube_count=tube_count)
+        resolved_pos = explicit_pos or str(slot_fallback["position"])
+        resolved_slots = explicit_slots or list(slot_fallback["tube_slots"])
+        resolved_box = str(
+            item.get("box_id")
+            or extract_logical_box_code(resolved_pos, None, item.get("metadata"))
+            or slot_fallback["box_id"]
+        )
         prepared.append(
             {
                 **item,
                 "genus_code": genus_code,
-                "box_id": str(item.get("box_id") or slot_fallback["box_id"]),
-                "position": str(item.get("position") or slot_fallback["position"]),
+                "box_id": resolved_box,
+                "position": resolved_pos,
+                "tube_slots": resolved_slots,
+                "tube_count": len(resolved_slots),
+                "custom_tube_layout": bool(item.get("custom_tube_layout")) or len(resolved_slots) != DEFAULT_TUBE_COUNT,
             }
         )
     return prepared
@@ -428,6 +463,50 @@ class PreservationService:
             if genus and serial is not None:
                 used.setdefault(genus, set()).add(int(serial))
         return used
+
+    def _existing_occupied_slots_by_genus(
+        self,
+        conn: sqlite3.Connection,
+    ) -> Tuple[Dict[str, Dict[int, set[int]]], set[str]]:
+        """从本地 records 提取各属每盒真实已占孔位集合，以及存在非标准 3 孔布局的属集合。"""
+        occupied: Dict[str, Dict[int, set[int]]] = {}
+        nonstandard: set[str] = set()
+        rows = conn.execute(
+            "SELECT code_genus, code_serial, sample_code, box_id, position, metadata FROM records"
+        ).fetchall()
+        for rec in rows:
+            genus = str(rec["code_genus"] or "").strip().upper()
+            serial = rec["code_serial"]
+            if (not genus or serial is None) and rec["sample_code"]:
+                m = re.match(r"^([A-Z]{4}|ZJ)(\d{3,6})$", str(rec["sample_code"]).strip().upper())
+                if m:
+                    genus = m.group(1)
+                    serial = int(m.group(2))
+            if not genus:
+                continue
+            meta_obj = _parse_record_meta_dict(rec["metadata"])
+            pos_txt = str(rec["position"] or "").strip()
+            box_txt = str(rec["box_id"] or "").strip()
+            slots = parse_tube_slot_labels(pos_txt, meta_obj)
+            if slots:
+                logical_box = extract_logical_box_code(pos_txt, box_txt, meta_obj)
+                box_suffix = logical_box.split("-")[-1] if "-" in logical_box else logical_box
+                b_idx = box_code_to_index(box_suffix)
+                s_nums = [int(s) for s in slots if str(s).isdigit()]
+                if s_nums:
+                    occupied.setdefault(genus, {}).setdefault(b_idx, set()).update(s_nums)
+                    if len(s_nums) != DEFAULT_TUBE_COUNT or (
+                        serial is not None
+                        and serial_to_box_location(genus, int(serial))["position"] != pos_txt.upper()
+                    ):
+                        nonstandard.add(genus)
+                    continue
+            if serial is not None:
+                std = serial_to_box_location(genus, int(serial))
+                b_idx = box_code_to_index(std["box_code"])
+                s_nums = [int(s) for s in std["tube_slots"] if str(s).isdigit()]
+                occupied.setdefault(genus, {}).setdefault(b_idx, set()).update(s_nums)
+        return occupied, nonstandard
 
     def list_genus_rules_with_stats(self) -> List[Dict[str, Any]]:
         """返回所有属码规则及对应的库存数量、盒数、中间空缺号和下一个建议编号/位置。"""
@@ -768,6 +847,7 @@ class PreservationService:
         conn = self._connect()
         try:
             used_map = self._existing_serials_by_genus(conn)
+            occupied_slots_map, nonstandard_genera = self._existing_occupied_slots_by_genus(conn)
             freezers = load_freezers_rows(conn)
             # 先按 records 事实源清理陈旧孔位占用，避免已删除记录残留标记误报冲突
             if reconcile_freezer_occupancy(conn, freezers)["cleared"]:
@@ -783,6 +863,8 @@ class PreservationService:
             rules=rules,
             row_locator_by_sheet=row_locator,
             genus_resolver=self._get_genus_resolver(),
+            existing_occupied_slots_by_genus=occupied_slots_map,
+            nonstandard_genera=nonstandard_genera,
         )
         binding_plan = resolve_physical_bindings_for_plan(
             freezers,
@@ -1707,7 +1789,26 @@ class PreservationService:
             items_list: List[Dict[str, Any]] = []
             for it in item_rows:
                 meta_obj = json.loads(it["metadata_json"] or "{}")
-                slot_info = serial_to_box_location(str(it["genus_code"]), int(it["serial_number"]))
+                meta_tube_count = (
+                    normalize_tube_count(meta_obj.get("tubeCount"))
+                    if isinstance(meta_obj, dict) and meta_obj.get("tubeCount") is not None
+                    else DEFAULT_TUBE_COUNT
+                )
+                parsed_slots = parse_tube_slot_labels(
+                    it["position"],
+                    meta_obj if isinstance(meta_obj, dict) else None,
+                )
+                if not parsed_slots:
+                    slot_info = serial_to_box_location(
+                        str(it["genus_code"]),
+                        int(it["serial_number"]),
+                        tube_count=meta_tube_count,
+                    )
+                    parsed_slots = list(slot_info["tube_slots"])
+                resolved_tube_count = normalize_tube_count(
+                    (meta_obj.get("tubeCount") if isinstance(meta_obj, dict) else None)
+                    or len(parsed_slots)
+                )
                 it_keys = set(it.keys())
                 item_genus = str(it["genus_code"] or "").strip().upper()
                 item_sample_type = "Phage" if is_phage_genus_code(item_genus) else "Bacteria"
@@ -1726,7 +1827,8 @@ class PreservationService:
                         "species_latin": it["species_latin"] or "",
                         "box_id": it["box_id"],
                         "position": it["position"],
-                        "tube_slots": slot_info["tube_slots"],
+                        "tube_slots": parsed_slots,
+                        "tube_count": resolved_tube_count,
                         "target_excel_row": it["target_excel_row"],
                         "is_gap_fill": bool(it["is_gap_fill"]),
                         "storage_date": it["storage_date"] or "",

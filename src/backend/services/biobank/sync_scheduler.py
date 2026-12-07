@@ -24,7 +24,11 @@ from .connectors.tencent_docs_browser import (
     is_tencent_docs_profile_busy,
 )
 from .schema import ensure_biobank_schema
-from .strain_sheet_normalizer import ALL_STRAIN_SHEETS_ID, compute_normalized_fingerprint
+from .strain_sheet_normalizer import (
+    ALL_MATCHING_SHEETS_ID,
+    ALL_STRAIN_SHEETS_ID,
+    compute_normalized_fingerprint,
+)
 from .sync_pipeline import BiobankSyncPipeline
 
 logger = logging.getLogger(__name__)
@@ -203,6 +207,8 @@ class BiobankSyncScheduler:
         ):
             return ALL_STRAIN_SHEETS_ID
         if connector.get("target_type") == "matching_assays":
+            if connector.get("plugin_id") in _MULTI_SHEET_PLUGIN_IDS:
+                return ALL_MATCHING_SHEETS_ID
             return "配型明细"
         return None
 

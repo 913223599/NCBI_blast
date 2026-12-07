@@ -156,8 +156,11 @@ def test_datamatrix_encode_decode_and_2ml_template():
 
         tube_el = next(el for el in tpl["elements"] if el.get("content") == "{tube_order}")
         dm_ref = next(el for el in tpl["elements"] if el.get("type") == "datamatrix")
+        loc_el = next(el for el in tpl["elements"] if "{location}" in str(el.get("content") or ""))
         assert tube_el["invert"] is True
-        assert int(tube_el["y"]) < int(dm_ref["y"])
+        assert int(tube_el["x"]) < int(dm_ref["x"])
+        assert int(tube_el["y"]) >= int(dm_ref["y"])
+        assert abs(int(tube_el["y"]) - int(loc_el["y"])) <= 2
 
     rendered = render_template_elements(
         "cryovial_2ml_dm",
@@ -616,4 +619,78 @@ def test_phage_label_print_template_adapter_and_placeholder_cleanup():
     assert img.size == (240, 120)
     zpl = ZplBuilder(LabelSpec()).build_dual_column_raster(rendered, rendered)
     assert zpl.count("^GFA,") == 2
+
+
+def test_label_latin_name_enrichment_from_dictionary_and_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证标签打印通过词典库反向检索中文种名对应的拉丁学名，并支持批量路由接口与降级。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from src.backend.routes import biobank_label_print as lp_route
+    from src.backend.services.biobank.label_print.biobank_adapter import (
+        enrich_label_records_latin_names,
+        resolve_species_latin_from_dictionary,
+    )
+    from src.backend.services.biobank.label_print.service import LabelPrintService
+
+    sample_dict_hits = {
+        "溶藻弧菌": [
+            {"english": "Vibrio alginolyticus", "chinese": "溶藻弧菌", "match_type": "exact"},
+            {"english": "Vibrio alginolyticus VEN phage", "chinese": "溶藻弧菌VEN噬菌体", "match_type": "prefix"},
+        ],
+        "沙门氏菌": [
+            {"english": "Salmonella", "chinese": "沙门氏菌属", "match_type": "prefix"},
+            {"english": "Salmonella phage", "chinese": "沙门氏菌噬菌体", "match_type": "prefix"},
+        ],
+        "模糊干扰菌": [
+            {"english": "Noise Bacterium phage", "chinese": "某某模糊干扰菌群", "match_type": "contains"},
+        ],
+    }
+
+    def fake_lookup(query: str) -> list[dict[str, str]]:
+        return sample_dict_hits.get(query, [])
+
+    assert resolve_species_latin_from_dictionary("溶藻弧菌", lookup_fn=fake_lookup) == "Vibrio alginolyticus"
+    assert resolve_species_latin_from_dictionary("沙门氏菌", lookup_fn=fake_lookup) == "Salmonella"
+    assert resolve_species_latin_from_dictionary("模糊干扰菌", lookup_fn=fake_lookup) == ""
+    assert resolve_species_latin_from_dictionary("未知未收录菌", lookup_fn=fake_lookup) == ""
+    assert resolve_species_latin_from_dictionary("溶藻弧菌", lookup_fn=lambda _q: (_ for _ in ()).throw(RuntimeError("db down"))) == ""
+
+    raw_rows = [
+        {"id": "1", "sample_code": "HJBV0052", "sample_type": "Bacteria", "species": "溶藻弧菌", "position": "HJBV-AB-55"},
+        {"id": "2", "sample_code": "SMBS0001", "sample_type": "Bacteria", "species": "沙门氏菌", "position": "SMBS-AA-01"},
+        {"id": "3", "sample_code": "HJBV0053", "sample_type": "Bacteria", "species": "副溶血弧菌 (Vibrio parahaemolyticus)", "position": "HJBV-AB-56"},
+        {"id": "4", "sample_code": "HJPV0001", "sample_type": "Phage", "species": "溶藻弧菌噬菌体", "position": "HJPV-AA-01"},
+    ]
+    mapped = strain_records_to_label_records(raw_rows, expand_tubes=False, auto_resolve_latin=False)
+    enriched = enrich_label_records_latin_names(mapped, lookup_fn=fake_lookup)
+    assert enriched[0]["latin_name"] == "Vibrio alginolyticus"
+    assert enriched[1]["latin_name"] == "Salmonella"
+    assert enriched[2]["latin_name"] == "Vibrio parahaemolyticus"  # 已有学名不得覆盖
+    assert enriched[3]["latin_name"] == ""  # 噬菌体不误套细菌词典
+
+    svc = LabelPrintService(custom_templates_dir=tmp_path / "tpls")
+    monkeypatch.setattr(lp_route, "_get_service", lambda: svc)
+    monkeypatch.setattr(
+        "src.backend.services.biobank.label_print.biobank_adapter._default_dictionary_reverse_lookup",
+        fake_lookup,
+    )
+
+    app = FastAPI()
+    app.include_router(lp_route.router)
+    client = TestClient(app)
+
+    resp = client.post(
+        "/api/biobank/label-print/resolve-latin-names",
+        json={"names": ["溶藻弧菌", "溶藻弧菌", "沙门氏菌", "模糊干扰菌", ""]},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "success"
+    assert body["mapping"] == {
+        "溶藻弧菌": "Vibrio alginolyticus",
+        "沙门氏菌": "Salmonella",
+    }
 

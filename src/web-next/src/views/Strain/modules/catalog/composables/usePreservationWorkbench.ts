@@ -20,6 +20,7 @@ import type {
   PreservationPlanItem,
 } from '../../../../../bridge/domains/biobankPreservation'
 import { useAppStore } from '../../../../../stores/app'
+import { useConfirmDialog } from '../../../../../composables/useConfirmDialog'
 import { useStrainStore, type PreservationDraftItem } from '../../../../../stores/strain'
 import { isPhageType, pickDefaultLabelTemplateId } from '../../../../../stores/strain/sampleTypeUtils'
 import { preservationPayloadToLabelRecords } from '../../labelPrint/engine/recordMapper'
@@ -49,8 +50,17 @@ type CommitResponseExt = PreservationCommitResponse & {
 
 const VALID_SOURCE_FLAGS = new Set(['-', 'B', 'G', 'P', 'T'])
 const SAMPLE_CODE_FMT_RE = /^([A-Z]{4}|ZJ)\d{4}$/
-const POSITION_FMT_RE = /^([A-Z]{4}|ZJ)-[A-Z]{2,3}-(\d{2})~(\d{2})$/
+const POSITION_FMT_RE = /^([A-Z]{4}|ZJ)-[A-Z]{2,3}-(\d{2})(?:~(\d{2}))?$/
 const DATE_FMT_RE = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/
+
+function normalizeTubeCount(raw: unknown, fallback = 3): number {
+  const num = Number(raw)
+  if (!Number.isFinite(num)) return fallback
+  const rounded = Math.round(num)
+  if (rounded < 1) return 1
+  if (rounded > 12) return 12
+  return rounded
+}
 
 function _isLiveValidatedServerError(msg: string): boolean {
   return (
@@ -69,6 +79,7 @@ function _isLiveValidatedServerError(msg: string): boolean {
 export function usePreservationWorkbench(openGetter: () => boolean) {
   const strainStore = useStrainStore()
   const appStore = useAppStore()
+  const confirmDialog = useConfirmDialog()
   let router: ReturnType<typeof useRouter> | undefined
   try {
     router = useRouter()
@@ -152,17 +163,30 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       }
 
       if (genusCode || item.matched) {
+        const expectedTubes = normalizeTubeCount(item.tube_count ?? item.tube_slots?.length, 3)
+        const isCustomLayout = Boolean(item.custom_tube_layout) || expectedTubes !== 3
         const posMatch = POSITION_FMT_RE.exec(position)
         if (!posMatch) {
           errors.push(`${sampleCode || '(空)'}: 保存位置格式非法 '${position}'（须如 HJBV-AA-01~03）`)
         } else {
           const posGenus = posMatch[1]
           const startSlot = Number(posMatch[2])
-          const endSlot = Number(posMatch[3])
+          const endSlot = posMatch[3] ? Number(posMatch[3]) : startSlot
           if (genusCode && posGenus !== genusCode) {
             errors.push(`${sampleCode}: 保存位置属码 ${posGenus} 与属码 ${genusCode} 不一致`)
           }
-          if (startSlot < 1 || startSlot > 97 || endSlot - startSlot !== 2 || (startSlot - 1) % 3 !== 0) {
+          if (isCustomLayout) {
+            if (
+              startSlot < 1 ||
+              endSlot > 100 ||
+              endSlot < startSlot ||
+              endSlot - startSlot + 1 !== expectedTubes
+            ) {
+              errors.push(
+                `${sampleCode}: 孔位 ${position} 须为盒内 01~100 范围内的连续 ${expectedTubes} 孔`
+              )
+            }
+          } else if (startSlot < 1 || startSlot > 97 || endSlot - startSlot !== 2 || (startSlot - 1) % 3 !== 0) {
             errors.push(`${sampleCode}: 孔位 ${position} 违反一株三管制（须为每盒 01~03 到 97~99 的连续 3 孔）`)
           }
         }
@@ -279,6 +303,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     lifestyle: '',
     has_depolymerase_halo: '否',
     is_base_formula: '否',
+    tube_count: 3,
   })
 
   // 手工新增条目的输入状态
@@ -299,6 +324,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     lifestyle: '',
     has_depolymerase_halo: '否',
     is_base_formula: '否',
+    tube_count: 3,
   })
 
   // 新属码登记表单状态
@@ -392,6 +418,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       commercial_product_lysis_test: item.commercial_product_lysis_test,
       accession: item.accession,
       sequence: item.sequence,
+      tube_count: normalizeTubeCount(item.tube_count ?? item.tube_slots?.length, 3),
     }))
   }
 
@@ -520,37 +547,51 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
           growth_temp: q.growth_temp || batchDefaults.growth_temp,
           accession: q.accession,
           sequence: q.sequence,
+          tube_count: normalizeTubeCount(q.tube_count ?? batchDefaults.tube_count, 3),
         }
       })
       await runPlan(inputs, refreshRemoteBeforePlan.value)
     }
   }
 
-  function applyBatchDefaults(): void {
-    plannedItems.value = plannedItems.value.map((item) => ({
-      ...item,
-      source_flag: batchDefaults.source_flag || item.source_flag,
-      storage_date: batchDefaults.storage_date || item.storage_date,
-      country: batchDefaults.country.trim() ? batchDefaults.country.trim() : item.country,
-      source: batchDefaults.source.trim() ? batchDefaults.source.trim() : item.source,
-      host: batchDefaults.host.trim() ? batchDefaults.host.trim() : item.host,
-      optimal_host_code:
-        isPhageMode.value && batchDefaults.host.trim()
-          ? batchDefaults.host.trim()
-          : item.optimal_host_code,
-      growth_temp: batchDefaults.growth_temp.trim() ? batchDefaults.growth_temp.trim() : item.growth_temp,
-      optimal_medium:
-        isPhageMode.value && batchDefaults.optimal_medium.trim()
-          ? batchDefaults.optimal_medium.trim()
-          : item.optimal_medium,
-      lifestyle: isPhageMode.value ? batchDefaults.lifestyle || item.lifestyle : item.lifestyle,
-      has_depolymerase_halo: isPhageMode.value
-        ? batchDefaults.has_depolymerase_halo || item.has_depolymerase_halo
-        : item.has_depolymerase_halo,
-      is_base_formula: isPhageMode.value
-        ? batchDefaults.is_base_formula || item.is_base_formula
-        : item.is_base_formula,
-    }))
+  async function applyBatchDefaults(): Promise<void> {
+    const nextTubeCount = normalizeTubeCount(batchDefaults.tube_count, 3)
+    batchDefaults.tube_count = nextTubeCount
+    let tubeCountChanged = false
+    plannedItems.value = plannedItems.value.map((item) => {
+      const prevCount = normalizeTubeCount(item.tube_count ?? item.tube_slots?.length, 3)
+      if (prevCount !== nextTubeCount) {
+        tubeCountChanged = true
+      }
+      return {
+        ...item,
+        tube_count: nextTubeCount,
+        source_flag: batchDefaults.source_flag || item.source_flag,
+        storage_date: batchDefaults.storage_date || item.storage_date,
+        country: batchDefaults.country.trim() ? batchDefaults.country.trim() : item.country,
+        source: batchDefaults.source.trim() ? batchDefaults.source.trim() : item.source,
+        host: batchDefaults.host.trim() ? batchDefaults.host.trim() : item.host,
+        optimal_host_code:
+          isPhageMode.value && batchDefaults.host.trim()
+            ? batchDefaults.host.trim()
+            : item.optimal_host_code,
+        growth_temp: batchDefaults.growth_temp.trim() ? batchDefaults.growth_temp.trim() : item.growth_temp,
+        optimal_medium:
+          isPhageMode.value && batchDefaults.optimal_medium.trim()
+            ? batchDefaults.optimal_medium.trim()
+            : item.optimal_medium,
+        lifestyle: isPhageMode.value ? batchDefaults.lifestyle || item.lifestyle : item.lifestyle,
+        has_depolymerase_halo: isPhageMode.value
+          ? batchDefaults.has_depolymerase_halo || item.has_depolymerase_halo
+          : item.has_depolymerase_halo,
+        is_base_formula: isPhageMode.value
+          ? batchDefaults.is_base_formula || item.is_base_formula
+          : item.is_base_formula,
+      }
+    })
+    if (tubeCountChanged && plannedItems.value.length > 0) {
+      await runPlan(undefined, false)
+    }
     appStore.showNotification('已将公共保藏参数应用到全部待保藏行', 'info')
   }
 
@@ -588,6 +629,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       source: manualForm.source.trim() || batchDefaults.source,
       host: resolvedHost,
       growth_temp: manualForm.growth_temp.trim() || batchDefaults.growth_temp,
+      tube_count: normalizeTubeCount(batchDefaults.tube_count, 3),
     }
     strainStore.enqueuePreservationDrafts([draft])
     manualForm.original_code = ''
@@ -602,6 +644,37 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     const nextInputs = _toDraftInputsFromPlanned().filter((_, i) => i !== idx)
     strainStore.removePreservationDraft(idx)
     await runPlan(nextInputs, false)
+  }
+
+  async function handleTubeCountChange(idx: number, rawCount: number): Promise<void> {
+    const targetItem = plannedItems.value[idx]
+    if (!targetItem) return
+    const nextCount = normalizeTubeCount(rawCount, 3)
+    targetItem.tube_count = nextCount
+    const inputs = _toDraftInputsFromPlanned()
+    if (inputs[idx]) {
+      inputs[idx]!.tube_count = nextCount
+    }
+    await runPlan(inputs, false)
+  }
+
+  async function clearAllPlannedItems(): Promise<void> {
+    if (plannedItems.value.length === 0) return
+    const confirmed = await confirmDialog.confirm({
+      title: '清空待保藏队列',
+      message: `确定清空当前待保藏列表中的全部 ${plannedItems.value.length} 株记录吗？该操作将同步清空暂存队列。`,
+      confirmText: '确认清空',
+      danger: true,
+    })
+    if (!confirmed) return
+    strainStore.clearPreservationQueue()
+    plannedItems.value = []
+    missingRemoteSheets.value = []
+    serverFormatValidation.value = { ok: true, errors: [], warnings: [] }
+    boxBindings.value = []
+    manualPhysicalBindings.value = {}
+    remoteCommitError.value = null
+    appStore.showNotification('已清空待保藏队列', 'success')
   }
 
   async function handleGenusCodeChange(idx: number, nextCode: string): Promise<void> {
@@ -1190,6 +1263,8 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     applyBatchDefaults,
     addManualDraft,
     removePlannedItem,
+    handleTubeCountChange,
+    clearAllPlannedItems,
     handleGenusCodeChange,
     openNewGenusCreator,
     refreshSuggestedGenusCode,

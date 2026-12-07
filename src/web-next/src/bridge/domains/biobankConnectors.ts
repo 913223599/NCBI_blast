@@ -224,6 +224,14 @@ export interface ConnectorSavePayload {
   mapping_profile?: Record<string, unknown>
 }
 
+export interface PushMatchingSheetGroup {
+  group_code: string
+  group_label: string
+  detail_sheet_name: string
+  matrix_sheet_name: string | null
+  assay_count: number
+}
+
 export interface PushMatchingResult {
   ok?: boolean
   verified?: boolean
@@ -231,8 +239,13 @@ export interface PushMatchingResult {
   error_code?: string
   connector_id?: string
   run_id?: string
+  split_by_species?: boolean
   detail_sheet_name?: string
   matrix_sheet_name?: string | null
+  detail_sheet_names?: string[]
+  matrix_sheet_names?: string[]
+  sheet_groups?: PushMatchingSheetGroup[]
+  removed_legacy_sheets?: string[]
   pushed_assay_count?: number
   matrix_phages?: number
   matrix_hosts?: number
@@ -525,6 +538,7 @@ export const biobankConnectorsDomain = {
       sync_matrix_sheet?: boolean
       verify_after_write?: boolean
       force_overwrite?: boolean
+      split_by_species?: boolean
     }
   ): Promise<PushMatchingResult> {
     return await apiPost<PushMatchingResult>(

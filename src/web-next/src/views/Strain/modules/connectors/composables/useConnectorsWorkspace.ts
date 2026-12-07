@@ -252,11 +252,15 @@ export function useConnectorsWorkspace() {
   ): Promise<void> {
     savingAutoSyncConnectorId.value = connector.id
     try {
-      const fallbackSheet =
-        connector.target_type === 'strain_records' &&
-          (connector.plugin_id === 'tencent_docs_browser' || connector.plugin_id === 'local_file_sync')
+      const isMultiSheetPlugin =
+        connector.plugin_id === 'tencent_docs_browser' || connector.plugin_id === 'local_file_sync'
+      const fallbackSheet = isMultiSheetPlugin
+        ? connector.target_type === 'strain_records'
           ? '__all_strain_sheets__'
-          : null
+          : connector.target_type === 'matching_assays'
+            ? '__all_matching_sheets__'
+            : null
+        : null
       const resolvedSheet = sheetId ?? connector.auto_sync_sheet_id ?? fallbackSheet
       const res = await getBridge().updateConnectorAutoSync(connector.id, {
         auto_sync_enabled: autoSyncEnabled,

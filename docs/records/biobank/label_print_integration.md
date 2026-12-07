@@ -35,3 +35,18 @@
 - **DM 码正上方紧凑胶囊布局**：
   - 在 `cryovial_2ml_dm` 与 `phage_cryovial_2ml_dm` 主模板中将 `{tube_order}` 挪至 DataMatrix 二维码正上方空白区域，采用黑底白字圆角胶囊（`x=223, y=35, size=11, align="right", invert=True`），并与右上角 `{passage}` 及下方 DM 码右边缘三点一线对齐；同时将两套 30x15mm 模板整体左移 5 dots（外框 `x=7, w=226`，左右边距各 7 dots 对称居中），避免整体偏右及与左侧文本碰撞。
   - 前端 `canvasRenderer.ts` 对齐后端 `rasterizer.py`：在插值结果为空时跳过空文本及空反白胶囊绘制；并在 `LabelDataSourcePanel.vue` 与 `LabelPrintQuickModal.vue` 将明细列表拆分为独立的「代数」与「管序」两列。
+
+## 5. 保藏管数自定义、传代代数编辑与词典拉丁名补全迭代
+- **标签模板管序移至 DM 码左下角对齐位置行**：
+  - 在 `cryovial_2ml_dm` 与 `phage_cryovial_2ml_dm` 模板中将 `{tube_order}` 移至 DataMatrix 二维码左下角空白区域（`x=160, y=95, size=11, align="right", invert=True`），与左侧 `{location}`（`y=94`/`95`）同行高对齐；调整噬菌体左侧多行纵向间距，释放右上方空间展示拉丁学名与编号信息。
+- **词典驱动标签拉丁名自动补全**：
+  - 在 `biobank_adapter.py` 与 `service.py` 接入 `TranslationDataManager.reverse_lookup` 批量查询通道，新增 `POST /api/biobank/label-print/resolve-latin-names` 接口，按精确匹配与属名核心词缀优先级为仅含中文种名的记录自动补全 `latin_name`（无静态硬编码兜底字典）。
+  - 在 `biobankLabelPrint.ts`、`LabelPrintQuickModal.vue` 与 `useLabelPrintWorkbench.ts` 对接该接口，加载或导入无拉丁名中文物种记录时自动查询补全并即时重绘标签预览。
+- **样本详情编辑态补齐「传代代数」**：
+  - 在 `BaseMetadataForm.vue` 增加 `传代代数`（`passageNumber`，单位 `代`）输入框；在 `useSampleDetail.ts` 的 `toggleEditMode()` 自动回填 `codePassage`/`passage`，并在 `handleSave()` 中规范化写回 `metadata.passageNumber` 及即时同步详情只读视图。
+- **批量保藏工作台一键清空与保种管数（1~12 管）自定义**：
+  - 后端 `preservation_allocator.py`、`preservation_service.py` 与 `remote_sheet_writer.py` 支持 `tube_count`（范围 `1..12`，默认 `3`），实现同一冻存盒内按实际剩余空位紧凑分配且不跨盒拆株、格式校验自适应 `custom_tube_layout`、落盘回写 `tubeSlots`/`tubeCount` 及按实配支数生成标签打印载荷。
+  - 前端 `usePreservationWorkbench.ts` 与 `PreservationWorkbenchModal.vue` 增加顶栏「一键清空」（带二次确认）、批量公共栏统一 `保种管数` 与逐行单独 `保种管数` 微调重算、兼容自定义孔位的前端格式校验，并动态展示批次总管数。
+- **影响面全栈验证结果**：
+  - 后端：`ruff check`、复杂度检查 `C901 <= 25`、`npx pyright`（0 errors, 0 warnings）及 `.\.venv\Scripts\python.exe -m pytest tests/test_biobank_label_print.py tests/test_biobank_preservation_workflow.py tests/test_tencent_docs_sheet_db.py -q`（57 passed）全部通过。
+  - 前端：`eslint`、`npx vitest run`（3 个测试套件共 41 项用例全部通过）及 `npm run build`（`vue-tsc -b && vite build`）均通过。

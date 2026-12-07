@@ -2787,4 +2787,100 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
 
     wrapper.unmount()
   })
+
+  it('支持一键清空待保藏队列及统一或单独调整保种管数并触发重算', async () => {
+    const strainStore = useStrainStore()
+    strainStore.enqueuePreservationDrafts([
+      {
+        source_module: 'manual',
+        original_code: 'TUBE-1',
+        species_cn: '副溶血弧菌',
+        species_latin: 'Vibrio parahaemolyticus',
+        country: '青岛',
+        source: '海水',
+        host: '对虾',
+      },
+      {
+        source_module: 'manual',
+        original_code: 'TUBE-2',
+        species_cn: '副溶血弧菌',
+        species_latin: 'Vibrio parahaemolyticus',
+        country: '青岛',
+        source: '海水',
+        host: '对虾',
+      },
+    ])
+
+    mockBridge.planBiobankPreservation.mockImplementation(async (req: { items?: Array<Record<string, unknown>> }) => {
+      const items = (req?.items || []).map((it, idx) => {
+        const count = Number(it.tube_count ?? 3)
+        return {
+          ...it,
+          index: idx,
+          matched: true,
+          match_basis: 'latin',
+          genus_code: 'HJBV',
+          sheet_name: 'HJBV',
+          serial_number: idx + 1,
+          sample_code: `HJBV000${idx + 1}`,
+          source_flag: '-',
+          box_code: 'AA',
+          box_id: 'HJBV-AA',
+          slot_range: count === 1 ? '01' : `01~0${count}`,
+          tube_slots: Array.from({ length: count }, (_, k) => String(k + 1).padStart(2, '0')),
+          tube_count: count,
+          position: count === 1 ? 'HJBV-AA-01' : `HJBV-AA-01~0${count}`,
+          is_gap_fill: false,
+          target_excel_row: 3 + idx,
+          storage_date: '2026-12-07',
+        }
+      })
+      return {
+        connector_id: 'conn_online_1',
+        connector_name: '在线菌株入库表',
+        remote_refreshed: false,
+        rules: [],
+        items,
+      }
+    })
+
+    const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
+    await flushPromises()
+
+    // 1. 单独调整第 1 行为 4 管
+    const rowTubeInput = wrapper.find('[data-testid="plan-tube-count-0"]')
+    expect(rowTubeInput.exists()).toBe(true)
+    await rowTubeInput.setValue('4')
+    await rowTubeInput.trigger('change')
+    await flushPromises()
+    const singlePlanReq = mockBridge.planBiobankPreservation.mock.calls.at(-1)?.[0] as {
+      items: Array<{ tube_count?: number }>
+    }
+    expect(singlePlanReq.items[0]?.tube_count).toBe(4)
+
+    // 2. 在批量公共字段统一设置为 2 管并应用至全表
+    const batchTubeInput = wrapper.find('[data-testid="batch-default-tube-count"]')
+    expect(batchTubeInput.exists()).toBe(true)
+    await batchTubeInput.setValue('2')
+    await wrapper.find('[data-testid="apply-batch-defaults-btn"]').trigger('click')
+    await flushPromises()
+    const batchPlanReq = mockBridge.planBiobankPreservation.mock.calls.at(-1)?.[0] as {
+      items: Array<{ tube_count?: number }>
+    }
+    expect(batchPlanReq.items.map((it) => it.tube_count)).toEqual([2, 2])
+
+    // 3. 一键清空队列（经确认框确认后清空）
+    const { useConfirmDialog } = await import('../../../composables/useConfirmDialog')
+    const confirmDialog = useConfirmDialog()
+    const clearBtn = wrapper.find('[data-testid="preservation-clear-queue-btn"]')
+    expect(clearBtn.exists()).toBe(true)
+    await clearBtn.trigger('click')
+    await flushPromises()
+    confirmDialog.settle(true)
+    await flushPromises()
+
+    expect(strainStore.preservationQueue).toHaveLength(0)
+    expect(wrapper.find('[data-testid="preservation-plan-table"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
 })

@@ -54,6 +54,8 @@ const loadingInit = ref(false)
 const printing = ref(false)
 const showDetails = ref(false)
 const lastResultMsg = ref<{ ok: boolean; text: string } | null>(null)
+const resolvedLatinMap = ref<Record<string, string>>({})
+const queriedLatinKeys = new Set<string>()
 
 const stored = loadStoredPrintSettings()
 const selectedPrinter = ref(stored.printerName)
@@ -94,7 +96,7 @@ const canToggleExpandTubes = computed(() => {
   return Boolean(ctx?.preservationPayload || (ctx?.rawStrainRecords && ctx.rawStrainRecords.length > 0))
 })
 
-const effectiveRecords = computed<LabelPrintRecord[]>(() => {
+const rawEffectiveRecords = computed<LabelPrintRecord[]>(() => {
   const ctx = strainStore.labelPrintContext
   if (!ctx) return []
   if (ctx.preservationPayload) {
@@ -105,6 +107,67 @@ const effectiveRecords = computed<LabelPrintRecord[]>(() => {
   }
   return ctx.records || []
 })
+
+const effectiveRecords = computed<LabelPrintRecord[]>(() => {
+  const map = resolvedLatinMap.value
+  return rawEffectiveRecords.value.map((rec) => {
+    if (String(rec.latin_name || '').trim()) {
+      return rec
+    }
+    const cnName = String(rec.name || '').trim()
+    const resolved = cnName ? map[cnName] : ''
+    if (!resolved) {
+      return rec
+    }
+    return {
+      ...rec,
+      latin_name: resolved,
+    }
+  })
+})
+
+async function enrichMissingLatinNames(records: LabelPrintRecord[]): Promise<void> {
+  const bridge = getBridge()
+  if (!bridge || typeof bridge.resolveLabelLatinNames !== 'function') {
+    return
+  }
+  const missingNames: string[] = []
+  const seen = new Set<string>()
+  for (const rec of records) {
+    if (String(rec.latin_name || '').trim()) continue
+    const cnName = String(rec.name || '').trim()
+    if (!cnName || seen.has(cnName)) continue
+    if (resolvedLatinMap.value[cnName] || queriedLatinKeys.has(cnName)) continue
+    seen.add(cnName)
+    missingNames.push(cnName)
+  }
+  if (missingNames.length === 0) {
+    return
+  }
+  for (const name of missingNames) {
+    queriedLatinKeys.add(name)
+  }
+  try {
+    const res = await bridge.resolveLabelLatinNames(missingNames)
+    const mapping = res?.mapping
+    if (!mapping || typeof mapping !== 'object') return
+    const nextUpdates: Record<string, string> = {}
+    for (const [k, v] of Object.entries(mapping)) {
+      const latin = String(v || '').trim()
+      if (k && latin) {
+        nextUpdates[k] = latin
+      }
+    }
+    if (Object.keys(nextUpdates).length > 0) {
+      resolvedLatinMap.value = {
+        ...resolvedLatinMap.value,
+        ...nextUpdates,
+      }
+    }
+  } catch {
+    // 词典检索失败不阻塞预览与打印主流程
+  }
+}
 
 const expandedRecords = computed(() =>
   expandLabelCopies(effectiveRecords.value, copies.value, repeatMode.value)
@@ -158,6 +221,7 @@ async function initModalData(): Promise<void> {
     const [printerRes, tplRes] = await Promise.all([
       getBridge().listLabelPrinters(),
       getBridge().listLabelTemplates(),
+      enrichMissingLatinNames(rawEffectiveRecords.value),
     ])
     if (Array.isArray(printerRes?.printers)) {
       printers.value = printerRes.printers
@@ -195,6 +259,10 @@ watch(
   },
   { immediate: true }
 )
+
+watch(rawEffectiveRecords, (records) => {
+  void enrichMissingLatinNames(records)
+})
 
 watch([currentPage, selectedTemplateId, selectedSpecId, layoutMode, repeatMode, copies, expandTubes, pairs], async () => {
   if (currentPage.value >= pairs.value.length) {

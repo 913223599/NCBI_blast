@@ -63,6 +63,12 @@ async function loadMatchingConnectors(): Promise<void> {
   }
 }
 
+function formatSheetLabel(sheetId?: string | null): string {
+  const clean = String(sheetId || '').trim()
+  if (!clean || clean === '__all_matching_sheets__') return '全部分属明细'
+  return clean
+}
+
 function downloadWorkbook(includeData: boolean): void {
   const bridge = getBridge() as unknown as Record<string, unknown>
   let url = ''
@@ -86,7 +92,7 @@ function downloadWorkbook(includeData: boolean): void {
   document.body.removeChild(link)
   appStore.showNotification(
     includeData
-      ? '已触发导出含「配型明细 + 配型矩阵」的 Excel，可在腾讯文档直接导入建表。'
+      ? '已触发导出按种属分表（<属码>-明细 + <属码>-矩阵）的 Excel，可在腾讯文档直接导入建表。'
       : '已触发下载空白配型模板 (.xlsx)。',
     'success'
   )
@@ -198,7 +204,7 @@ onMounted(() => {
       <div class="onboarding-text">
         <strong>快速在腾讯文档新建在线配型表：</strong>
         <span>
-          1. 先导出双工作表（含「配型明细 + 配型矩阵」）；2. 上传/导入腾讯文档生成在线表后，点击「新建配型连接器」绑定链接；3. 之后可一键互推/拉取。
+          1. 先导出按种属分表的配型工作簿（含各属明细与专属二维矩阵，如 SMBS-明细 + SMBS-矩阵）；2. 上传/导入腾讯文档生成在线表后，点击「新建配型连接器」绑定链接；3. 之后可一键互推/拉取。
         </span>
       </div>
       <div class="sync-actions">
@@ -238,7 +244,7 @@ onMounted(() => {
           data-testid="matching-connector-select"
         >
           <option v-for="conn in matchingConnectors" :key="conn.id" :value="conn.id">
-            {{ conn.name }} ({{ conn.auto_sync_sheet_id || '配型明细' }})
+            {{ conn.name }} ({{ formatSheetLabel(conn.auto_sync_sheet_id) }})
           </option>
         </select>
       </label>
