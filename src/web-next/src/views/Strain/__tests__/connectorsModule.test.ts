@@ -28,6 +28,7 @@ const mockBridge = {
   listConnectorSheets: vi.fn(),
   updateConnectorAutoSync: vi.fn(),
   checkConnectorNow: vi.fn(),
+  pushMatchingToConnector: vi.fn(),
   getBiobankSyncSchedulerStatus: vi.fn(),
   pauseBiobankSyncScheduler: vi.fn(),
   resumeBiobankSyncScheduler: vi.fn(),
@@ -1283,6 +1284,53 @@ describe('W2-C 在线文档与数据插件子工作台', () => {
     expect(mockShowNotification).toHaveBeenCalledWith(
       expect.stringContaining('清理已删 2 条'),
       'warning'
+    )
+  })
+
+  it('连接器卡片推送配型遇远端冲突时弹窗拦截并确认后强制覆盖', async () => {
+    const conn: BiobankConnectorRecord = {
+      id: 'conn_matching_card',
+      plugin_id: 'tencent_docs_browser',
+      name: '腾讯文档企业版-配型谱',
+      target_type: 'matching_assays',
+      enabled: true,
+      config: { doc_url: 'https://docs.qq.com/sheet/DExampleSheetId0001' },
+      mapping_profile: { sheet_id: '配型明细' },
+      auto_sync_enabled: false,
+      auto_sync_interval_min: 360,
+      auto_sync_sheet_id: '配型明细',
+      created_at: '2026-12-07T00:00:00Z',
+      updated_at: '2026-12-07T00:00:00Z',
+    }
+    mockBridge.listBiobankConnectors.mockResolvedValue({ connectors: [conn] })
+    mockConfirm.mockResolvedValueOnce(true)
+    mockBridge.pushMatchingToConnector
+      .mockResolvedValueOnce({
+        ok: false,
+        conflict: true,
+        error_code: 'remote_conflict',
+        message: '远端已有未拉取修改',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        updated_cells: 2,
+        message: '已强制覆盖推送 2 个变更单元格',
+      })
+
+    const wrapper = mount(ConnectorsModule)
+    await flushPromises()
+
+    await wrapper.find(`[data-testid="connector-push-matching-${conn.id}"]`).trigger('click')
+    await flushPromises()
+
+    expect(mockConfirm).toHaveBeenCalledTimes(1)
+    expect(mockBridge.pushMatchingToConnector).toHaveBeenNthCalledWith(1, conn.id, {})
+    expect(mockBridge.pushMatchingToConnector).toHaveBeenNthCalledWith(2, conn.id, {
+      force_overwrite: true,
+    })
+    expect(mockShowNotification).toHaveBeenCalledWith(
+      expect.stringContaining('2 个变更单元格'),
+      'success'
     )
   })
 })

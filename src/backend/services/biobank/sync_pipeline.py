@@ -64,7 +64,7 @@ _ASSAY_LONG_ALIASES: Dict[str, Tuple[str, ...]] = {
     "host_species": ("host_species", "宿主物种", "species"),
     "assay_type": ("assay_type", "method", "测定方法", "方法"),
     "spot_grade": ("spot_grade", "grade", "点滴等级", "点滴法等级", "裂解等级", "等级", "斑型"),
-    "lysis_score": ("lysis_score", "score", "裂解评分", "裂解评分(0-4)", "评分"),
+    "lysis_score": ("lysis_score", "score", "裂解评分", "裂解评分(0-5)", "裂解评分(0-4)", "评分"),
     "eop": ("eop", "效率", "成斑率"),
     "plaque_diameter_mm": ("plaque_diameter_mm", "plaque_mm", "噬斑直径(mm)", "噬斑直径"),
     "halo_diameter_mm": ("halo_diameter_mm", "halo_mm", "晕环直径(mm)", "晕环直径"),
@@ -150,11 +150,11 @@ def _parse_assay_cell(raw_val: Any, metric_mode: str = "auto") -> Optional[Dict[
     except ValueError:
         return {"spot_grade": text, "lysis_score": 0, "eop": None}
 
-    if metric_mode == "eop" or ("." in text and not text.endswith(".0")) or num > 4.0 or (0.0 < num < 1.0):
-        score = 4 if num >= 0.5 else (3 if num >= 0.1 else (2 if num >= 0.01 else (1 if num > 0 else 0)))
+    if metric_mode == "eop" or ("." in text and not text.endswith(".0")) or num > 5.0 or (0.0 < num < 1.0):
+        score = 5 if num >= 1.0 else (4 if num >= 0.5 else (3 if num >= 0.1 else (2 if num >= 0.01 else (1 if num > 0 else 0))))
         return {"spot_grade": None, "lysis_score": score, "eop": num}
 
-    int_score = max(0, min(4, int(round(num))))
+    int_score = max(0, min(5, int(round(num))))
     return {"spot_grade": None, "lysis_score": int_score, "eop": None}
 
 

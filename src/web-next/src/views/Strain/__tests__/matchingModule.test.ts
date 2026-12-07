@@ -22,6 +22,8 @@ const {
   mockUploadBiobankAttachment,
   mockGetBiobankAttachmentUrl,
   mockDeleteBiobankAttachment,
+  mockListBiobankConnectors,
+  mockPushMatchingToConnector,
 } = vi.hoisted(() => ({
   mockPush: vi.fn().mockResolvedValue(undefined),
   mockListMatchingPanels: vi.fn(),
@@ -39,6 +41,8 @@ const {
   mockUploadBiobankAttachment: vi.fn(),
   mockGetBiobankAttachmentUrl: vi.fn((id: string) => `http://127.0.0.1:8765/api/biobank/attachments/${id}/file`),
   mockDeleteBiobankAttachment: vi.fn(),
+  mockListBiobankConnectors: vi.fn().mockResolvedValue({ connectors: [] }),
+  mockPushMatchingToConnector: vi.fn(),
 }))
 
 vi.mock('vue-router', () => ({
@@ -66,6 +70,8 @@ vi.mock('../../../bridge', () => ({
     uploadBiobankAttachment: mockUploadBiobankAttachment,
     getBiobankAttachmentUrl: mockGetBiobankAttachmentUrl,
     deleteBiobankAttachment: mockDeleteBiobankAttachment,
+    listBiobankConnectors: mockListBiobankConnectors,
+    pushMatchingToConnector: mockPushMatchingToConnector,
     get_ui_translations: vi.fn((cb: (res: string) => void) => cb('null')),
     sync_event: { connect: vi.fn() },
   }),
@@ -252,10 +258,33 @@ function setupPopulatedMocks(): void {
 
   mockGetMatchingCoverage.mockResolvedValue({
     panel_id: 'panel_kp_01',
+    available_species: ['Klebsiella pneumoniae', 'Escherichia coli'],
     total_phages: 2,
     total_hosts: 3,
     total_assays: 6,
     positive_assays: 3,
+    species_breakdown: [
+      {
+        species: 'Klebsiella pneumoniae',
+        total_phages: 2,
+        total_hosts: 2,
+        covered_hosts_count: 1,
+        coverage_pct: 50,
+        total_assays: 4,
+        positive_assays: 2,
+        positive_rate_pct: 50,
+      },
+      {
+        species: 'Escherichia coli',
+        total_phages: 2,
+        total_hosts: 1,
+        covered_hosts_count: 1,
+        coverage_pct: 100,
+        total_assays: 2,
+        positive_assays: 1,
+        positive_rate_pct: 50,
+      },
+    ],
     phage_stats: [
       {
         phage_id: 'smp_phage_1',
@@ -536,9 +565,20 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
       entity_id: 'assay_11',
     })
 
-    // 点滴等级切换为 ++ 自动联动 lysis_score = 3
-    await wrapper.find('[data-testid="spot-grade-select"]').setValue('++')
+    // 下拉选项应展示统一的 0-5 评分与等级标注（CL=5, +++=4, ++=3 ... -=0）
+    const spotSelect = wrapper.find('[data-testid="spot-grade-select"]')
+    const optionTexts = spotSelect.findAll('option').map((opt) => opt.text())
+    expect(optionTexts).toContain('5分 · CL（全裂解）')
+    expect(optionTexts).toContain('4分 · +++（强裂解）')
+    expect(optionTexts).toContain('3分 · ++（中等裂解）')
+    expect(optionTexts).toContain('0分 · -（无裂解）')
+
+    // 点滴等级切换为 CL 自动联动 lysis_score = 5，切换为 ++ 自动联动 3
+    await spotSelect.setValue('CL')
     const scoreInput = wrapper.find('[data-testid="lysis-score-input"]').element as HTMLInputElement
+    expect(scoreInput.value).toBe('5')
+
+    await spotSelect.setValue('++')
     expect(scoreInput.value).toBe('3')
 
     await wrapper.find('[data-testid="save-assay-btn"]').trigger('click')
@@ -695,6 +735,17 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
     expect(bridgePanel.text()).toContain('KP-Refractory')
     expect(bridgePanel.text()).toContain('Phage_Alpha')
 
+    const covSpeciesSelect = wrapper.find('[data-testid="coverage-species-select"]')
+    expect(covSpeciesSelect.exists()).toBe(true)
+    await covSpeciesSelect.setValue('Klebsiella pneumoniae')
+    await flushPromises()
+    expect(mockGetMatchingCoverage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        panel_id: 'panel_kp_01',
+        host_species: 'Klebsiella pneumoniae',
+      })
+    )
+
     // 3. 下载 TSV 宽表
     await wrapper.find('[data-testid="export-tsv-btn"]').trigger('click')
     await flushPromises()
@@ -789,20 +840,81 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
 
     const table = wrapper.find('[data-testid="matching-matrix-table"]')
     expect(table.attributes('data-density')).toBe('compact')
+    expect(table.attributes('data-header-orientation')).toBe('vertical')
 
     await wrapper.find('[data-testid="density-btn-ultra"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="matching-matrix-table"]').attributes('data-density')).toBe('ultra')
+    expect(wrapper.find('[data-testid="matching-matrix-table"]').attributes('data-header-orientation')).toBe('vertical')
     expect(window.localStorage.getItem('biobank_matching_matrix_density')).toBe('ultra')
 
     await wrapper.find('[data-testid="density-btn-comfortable"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="matching-matrix-table"]').attributes('data-density')).toBe('comfortable')
+    expect(wrapper.find('[data-testid="matching-matrix-table"]').attributes('data-header-orientation')).toBe('horizontal')
 
     await wrapper.find('[data-testid="toggle-online-sync-btn"]').trigger('click')
     await flushPromises()
     const syncBar = wrapper.find('[data-testid="matching-online-sync-bar"]')
     expect(syncBar.exists()).toBe(true)
     expect(syncBar.text()).toContain('下载配型表格 (.xlsx)')
+  })
+
+  it('在线推送遇远端冲突时弹窗确认并支持选择覆盖提交', async () => {
+    setupPopulatedMocks()
+    mockListBiobankConnectors.mockResolvedValue({
+      connectors: [
+        {
+          id: 'conn_match_01',
+          name: '腾讯文档-配型谱',
+          plugin_id: 'tencent_docs_browser',
+          target_type: 'matching_assays',
+          enabled: true,
+          auto_sync_sheet_id: '配型明细',
+          last_sync_at: '2026-12-07T06:00:00Z',
+        },
+      ],
+    })
+    mockPushMatchingToConnector
+      .mockResolvedValueOnce({
+        ok: false,
+        conflict: true,
+        error_code: 'remote_conflict',
+        message: '检测到远端「配型明细」已有未同步变更',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        updated_cells: 4,
+        message: '已增量写入 4 个变更单元格',
+      })
+
+    const wrapper = mount(MatchingModule)
+    await flushPromises()
+
+    await wrapper.find('[data-testid="toggle-online-sync-btn"]').trigger('click')
+    await flushPromises()
+
+    const pushBtn = wrapper.find('[data-testid="push-matching-remote-btn"]')
+    expect(pushBtn.exists()).toBe(true)
+
+    const confirmDialog = useConfirmDialog()
+    await pushBtn.trigger('click')
+    await flushPromises()
+
+    expect(mockPushMatchingToConnector).toHaveBeenCalledTimes(1)
+    expect(mockPushMatchingToConnector).toHaveBeenNthCalledWith(1, 'conn_match_01', {
+      panel_id: 'panel_kp_01',
+      sync_matrix_sheet: true,
+    })
+    expect(confirmDialog.activeRequest.value).not.toBeNull()
+    confirmDialog.settle(true)
+    await flushPromises()
+
+    expect(mockPushMatchingToConnector).toHaveBeenCalledTimes(2)
+    expect(mockPushMatchingToConnector).toHaveBeenNthCalledWith(2, 'conn_match_01', {
+      panel_id: 'panel_kp_01',
+      sync_matrix_sheet: true,
+      force_overwrite: true,
+    })
   })
 })

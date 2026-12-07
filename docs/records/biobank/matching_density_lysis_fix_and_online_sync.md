@@ -47,3 +47,84 @@
   - `npx eslint ...`：0 errors；
   - `npx vitest run src/views/Strain/__tests__/matchingModule.test.ts src/views/Strain/__tests__/connectorsModule.test.ts src/components/strain/__tests__/lysisLinkDialog.test.ts`：**3 test files passed (30 tests)**；
   - `npm run build` (`vue-tsc -b && vite build`)：构建成功。
+
+## 4. 后续迭代：列头竖排排布与全站裂解评分标准统一
+
+### 4.1 二维矩阵竖排表头
+- 改造 [MatchingMatrixGrid.vue](../../../src/web-next/src/views/Strain/modules/matching/components/MatchingMatrixGrid.vue)：
+  - 为 `<table class="matching-matrix-table">` 绑定 `:data-header-orientation="density === 'comfortable' ? 'horizontal' : 'vertical'"`；
+  - 在 `compact`（紧凑）与 `ultra`（极简）密度下，通过 `.col-header-stack` 底部对齐并结合 `writing-mode: vertical-rl; text-orientation: mixed;` 将列名与副标签竖排展示，完整显示编号同时将列宽收窄至 `34px~44px`（紧凑）与 `26px~32px`（极简，单元格宽 `24px`）；`comfortable`（舒适）保留横向表头；行列转置视角同步生效。
+
+### 4.2 全站裂解评分（0-5 唯一映射）与点滴法等级单一事实源
+- 全栈拉开并统一为 **0–5 制**，实现等级符号与分值严格一一对应：`5分 · CL（全裂解）`、`4分 · +++（强裂解）`、`3分 · ++（中等裂解）`、`2分 · +（弱裂解）`、`1分 · ±（临界裂解）`、`0分 · -（无裂解）`：
+  - 后端 [matching_analytics.py](../../../src/backend/services/biobank/matching_analytics.py) 将 `SPOT_GRADE_TO_SCORE["CL"]` 调整为 `5`（`+++` 保持 `4`）；
+  - 后端 [sync_pipeline.py](../../../src/backend/services/biobank/sync_pipeline.py) 扩展 `_ASSAY_LONG_ALIASES["lysis_score"]` 兼容 `裂解评分(0-5)` 与旧 `裂解评分(0-4)`，并将 `_parse_assay_cell` 分值上限及 EOP 阶梯推导升级至 `0-5` 制；
+  - 后端 [matching_sheet_sync.py](../../../src/backend/services/biobank/matching_sheet_sync.py) 同步示例行 `CL -> 5`；
+  - 前端 [lysisGrading.ts](../../../src/web-next/src/utils/lysisGrading.ts) 更新 `SPOT_GRADE_SCORE_MAP`、`SPOT_GRADE_OPTIONS` 与 `scoreToSpotGrade()`（`>=5 -> CL, >=4 -> +++, ...`），供 [LysisLinkDialog.vue](../../../src/web-next/src/components/strain/LysisLinkDialog.vue) 等下拉自动继承；
+  - 同步升级 [MatchingMatrixGrid.vue](../../../src/web-next/src/views/Strain/modules/matching/components/MatchingMatrixGrid.vue) 指标文案与 `/ 5` 色阶归一化、[AssayCellDrawer.vue](../../../src/web-next/src/views/Strain/modules/matching/components/AssayCellDrawer.vue)（复用 `SPOT_GRADE_OPTIONS` 且 `max="5"`）、[CoverageAndBridgePanel.vue](../../../src/web-next/src/views/Strain/modules/matching/components/CoverageAndBridgePanel.vue)（最低裂解分 `max="5"`）、[HostMatrixTool.vue](../../../src/web-next/src/modules/figure_studio/components/HostMatrixTool.vue)（`裂解评分 (0-5)`）以及 [SampleDetailDialog.vue](../../../src/web-next/src/components/strain/SampleDetailDialog.vue) / [useSampleDetail.ts](../../../src/web-next/src/components/strain/detail/useSampleDetail.ts)（复用 `SPOT_GRADE_OPTIONS` 并双向同步提交 `spot_grade` 与 `lysis_score`）。
+
+### 4.3 本轮验收结果
+- **后端静态与定向单元测试**：
+  - `ruff check ...`：All checks passed；
+  - `pyright ...`：0 errors；
+  - `pytest tests/test_biobank_lysis_links.py tests/test_biobank_matching_and_archive.py tests/test_biobank_matching_online_sync.py tests/test_biobank_connectors_and_plugins.py -q`：**32 passed**；
+- **前端 ESLint 静态检查**：
+  - `npx eslint src/utils/lysisGrading.ts src/views/Strain/modules/matching/ src/components/strain/ src/modules/figure_studio/components/HostMatrixTool.vue src/views/Strain/__tests__/matchingModule.test.ts`：**0 errors**；
+- **前端定向 Vitest 单测**：
+  - `npx vitest run src/views/Strain/__tests__/matchingModule.test.ts src/components/strain/__tests__/lysisLinkDialog.test.ts src/components/strain/__tests__/phase3StrainUpgrade.test.ts`：**3 test files passed (30 tests)**；
+- **全量类型检查与构建**：
+  - `npm run build`（`vue-tsc -b && vite build`）：构建通过。
+
+---
+
+## 5. 按种属分类查看覆盖率、关联弹窗默认对应种属与画板色块化
+
+### 5.1 按宿主种属分类查看覆盖率与测序统计
+- **后端引擎与路由**：
+  - [matching_analytics.py](../../../src/backend/services/biobank/matching_analytics.py)：新增 `_build_species_breakdown()` 与 `filter_assays_by_host_species()`，`compute_coverage_and_set_cover()` 支持可选 `host_species` 过滤，并始终随结果返回全量 `available_species` 与各物种分组统计 `species_breakdown`（含 `total_phages`、`total_hosts`、`covered_hosts_count`、`coverage_pct`、`positive_assays`、`total_assays`、`positive_rate_pct`）。
+  - [genomic_bridge.py](../../../src/backend/services/biobank/genomic_bridge.py)：`get_panel_genomic_bridge()` 复用 `filter_assays_by_host_species()` 支持按种属过滤测序进度汇总。
+  - [biobank_matching.py](../../../src/backend/routes/biobank_matching.py)：`GET /api/biobank/matching/coverage` 与 `GET /api/biobank/matching/genomic-bridge` 透传 `host_species` 查询参数。
+- **前端展示与切换**：
+  - [biobankMatching.ts](../../../src/web-next/src/bridge/domains/biobankMatching.ts)：新增 `SpeciesCoverageStat` 类型与接口 `host_species` 参数传递。
+  - [AnalyticsModule.vue](../../../src/web-next/src/views/Strain/modules/analytics/AnalyticsModule.vue)：「在库统计」页顶部「配型与测序概览」新增「宿主种属」下拉筛选与「按宿主种属分类统计」交互表，点击任意种属行或下拉即可切换上方 4 项测序与覆盖率 KPI。
+  - [CoverageAndBridgePanel.vue](../../../src/web-next/src/views/Strain/modules/matching/components/CoverageAndBridgePanel.vue)、[useMatchingWorkspace.ts](../../../src/web-next/src/views/Strain/modules/matching/composables/useMatchingWorkspace.ts) 与 [MatchingModule.vue](../../../src/web-next/src/views/Strain/modules/matching/MatchingModule.vue)：「覆盖度与基因组关联」试算栏新增宿主种属选择与多物种快捷切换胶囊，支持按单个种属重新试算鸡尾酒推荐。
+
+### 5.2 登记关联弹窗默认匹配种属与画板色块化
+- 新建 [biobankSpeciesMatcher.ts](../../../src/web-next/src/utils/biobankSpeciesMatcher.ts)：基于属码（如 `SMBS`/`SMPS`、`HJBV`/`HJPV`、`YLBE`/`YLPE`）及归一化物种名称自动对应候选池中的同种属目标；无对应种属数据时回落「全部种属」。
+- 改造 [LysisLinkDialog.vue](../../../src/web-next/src/components/strain/LysisLinkDialog.vue) 与 [LysisLinkDialog.css](../../../src/web-next/src/components/strain/LysisLinkDialog.css)：
+  - 打开弹窗默认预选对应种属，支持随时切换为其它种属或一键点按「查看全部种属」；跨种属切换保留当前已勾/已画笔标记对象；
+  - 将「画笔标记」与底部「默认裂解程度」的收起 `<select>` 菜单替换为平铺画板色块（`5分·CL` ~ `0分·-` 对应绿/蓝/黄/橙/灰语义色块 + 画笔模式虚线「橡皮擦 · 清除」工具块），点选任意色块即自动退出橡皮擦。
+
+### 5.3 本轮增量验收结果
+- **后端检查与单测**：
+  - `ruff check` 与 `ruff check --select C901 <= 25`：All checks passed；
+  - `npx pyright`：0 errors, 0 warnings；
+  - `pytest tests/test_biobank_lysis_links.py tests/test_biobank_matching_and_archive.py tests/test_biobank_matching_online_sync.py -q`：**18 passed**。
+- **前端检查与单测**：
+  - `npx eslint ...`：0 errors；
+  - `npx vitest run src/views/Strain/__tests__/strainHubRouting.test.ts src/views/Strain/__tests__/matchingModule.test.ts src/components/strain/__tests__/lysisLinkDialog.test.ts`：**3 test files passed (23 tests)**。
+  - `npm run build`（`vue-tsc -b && vite build`）：构建通过。
+
+---
+
+## 6. 配型在线推送防覆盖冲突拦截与单元格级 Diff 增量写入
+
+### 6.1 后端实现
+- [matching_sheet_sync.py](../../../src/backend/services/biobank/matching_sheet_sync.py)：
+  - 新增 `_compute_remote_detail_fingerprint()` 与 `_check_remote_conflict()`：推送前先读取远端 `配型明细` 现存有效数据，按与拉取一致的归一化口径计算远端指纹；当非强制覆盖（`force_overwrite=False`）且远端存在有效记录、远端指纹不等于本次本地指纹、且无基准指纹或远端指纹偏离上次同步基准指纹 `last_fingerprint` 时，不执行任何写入并直接返回 `error_code="remote_conflict"`、`conflict=True` 结构化拦截响应。
+  - 将原全量覆写重构为 `_sync_sheet_grid_diff()`：逐格对比新网格与远端旧网格，仅下发值发生变化的单元格（`updated_cells`），跳过未变更单元格（`skipped_unchanged_cells`）并保留旧尾行/旧多余列清理；双表总变更为 0 时跳过 `batch_set_cells` 与多余写后回读。
+- [biobank_connectors.py](../../../src/backend/routes/biobank_connectors.py)：`PushMatchingRequest` 新增 `force_overwrite: bool = False` 并透传至 `push_matching_to_remote`。
+
+### 6.2 前端双入口冲突闭环
+- [biobankConnectors.ts](../../../src/web-next/src/bridge/domains/biobankConnectors.ts)：`PushMatchingResult` 补充 `conflict`、`updated_cells`、`detail_updated_cells`、`matrix_updated_cells`、`skipped_unchanged_cells` 等字段，推送请求支持 `force_overwrite`。
+- [MatchingOnlineSyncBar.vue](../../../src/web-next/src/views/Strain/modules/matching/components/MatchingOnlineSyncBar.vue) 与 [useConnectorsWorkspace.ts](../../../src/web-next/src/views/Strain/modules/connectors/composables/useConnectorsWorkspace.ts)：收到 `remote_conflict` 时通过 `useConfirmDialog()` 弹出冲突拦截提示，默认引导用户取消并先拉取合并；若用户明确确认，则携带 `force_overwrite: true` 执行覆盖推送。
+
+### 6.3 本轮验收结果
+- **后端检查与单测**：
+  - `ruff check` 与 `ruff check --select C901 <= 25`：`All checks passed!`
+  - `npx pyright`：`0 errors, 0 warnings, 0 informations`
+  - `pytest tests/test_biobank_matching_online_sync.py tests/test_biobank_connectors_and_plugins.py tests/test_biobank_online_sync_and_scheduler.py -q`：**27 passed**。
+- **前端检查、单测与构建**：
+  - `npx eslint`：0 errors；
+  - `npx vitest run src/views/Strain/__tests__/matchingModule.test.ts src/views/Strain/__tests__/connectorsModule.test.ts`：**2 test files passed (22 tests)**；
+  - `npm run build`（`vue-tsc -b && vite build`）：构建通过（19.98s）。

@@ -7,6 +7,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { getBridge } from '../../../../../bridge'
 import type { BiobankConnectorRecord } from '../../../../../bridge/domains/biobankConnectors'
+import { useConfirmDialog } from '../../../../../composables/useConfirmDialog'
 import { useAppStore } from '../../../../../stores/app'
 import { useStrainStore } from '../../../../../stores/strain'
 import { createLogger } from '../../../../../utils/logger'
@@ -23,6 +24,7 @@ const emit = defineEmits<{
 }>()
 
 const appStore = useAppStore()
+const confirmDialog = useConfirmDialog()
 const strainStore = useStrainStore()
 
 const connectors = ref<BiobankConnectorRecord[]>([])
@@ -90,21 +92,46 @@ function downloadWorkbook(includeData: boolean): void {
   )
 }
 
-async function handlePushToRemote(): Promise<void> {
+async function handlePushToRemote(forceOverwrite = false): Promise<void> {
   const conn = selectedConnector.value
-  if (!conn || pushing.value || pulling.value) return
+  if (!conn || (!forceOverwrite && pushing.value) || pulling.value) return
   const bridge = getBridge() as unknown as Record<string, unknown>
   if (typeof bridge.pushMatchingToConnector !== 'function') return
   pushing.value = true
   try {
     const fn = bridge.pushMatchingToConnector as (
       cid: string,
-      payload: { panel_id?: string | null; sync_matrix_sheet?: boolean }
-    ) => Promise<{ ok?: boolean; error?: string; message?: string }>
-    const res = await fn(conn.id, {
+      payload: { panel_id?: string | null; sync_matrix_sheet?: boolean; force_overwrite?: boolean }
+    ) => Promise<{
+      ok?: boolean
+      conflict?: boolean
+      error_code?: string
+      error?: string
+      message?: string
+    }>
+    const payload: { panel_id?: string | null; sync_matrix_sheet?: boolean; force_overwrite?: boolean } = {
       panel_id: props.panelId,
       sync_matrix_sheet: true,
-    })
+    }
+    if (forceOverwrite) {
+      payload.force_overwrite = true
+    }
+    const res = await fn(conn.id, payload)
+    if (!forceOverwrite && (res?.error_code === 'remote_conflict' || res?.conflict)) {
+      const ok = await confirmDialog.confirm({
+        title: '检测到远端在线表格有新改动',
+        message: `${res?.message || '远端「配型明细」存在本地尚未拉取的变更。'} 建议先取消并点「从在线表格拉取同步」合并；若确认本地为准，可强制覆盖远端。`,
+        confirmText: '仍以本地覆盖远端',
+        cancelText: '取消（先去拉取同步）',
+        danger: true,
+      })
+      if (ok) {
+        await handlePushToRemote(true)
+      } else {
+        appStore.showNotification('已取消推送，请先点击「从在线表格拉取同步」合并远端改动。', 'info')
+      }
+      return
+    }
     if (!res || res.ok === false || res.error) {
       appStore.showNotification(`推送配型在线表失败: ${res?.message || res?.error || '未知错误'}`, 'error')
       return
@@ -112,7 +139,11 @@ async function handlePushToRemote(): Promise<void> {
     appStore.showNotification(res.message || '已推送配型明细与二维矩阵至在线表格', 'success')
     await loadMatchingConnectors()
   } finally {
-    pushing.value = false
+    if (!forceOverwrite) {
+      pushing.value = false
+    } else {
+      pushing.value = false
+    }
   }
 }
 
@@ -222,7 +253,7 @@ onMounted(() => {
           class="wb-btn-primary"
           data-testid="push-matching-remote-btn"
           :disabled="pushing || pulling"
-          @click="handlePushToRemote"
+          @click="handlePushToRemote()"
         >
           {{ pushing ? '推送中...' : '推送到在线表格（明细+矩阵）' }}
         </button>

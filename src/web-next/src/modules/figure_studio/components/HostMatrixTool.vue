@@ -146,7 +146,7 @@ async function handleRender(forceDemo = false): Promise<void> {
       <div class="strain-import-box">
         <div class="strain-import-row">
           <select v-model="assayMetric" data-testid="strain-metric-select" class="neo-select metric-select">
-            <option value="lysis_score">裂解评分 (0-3)</option>
+            <option value="lysis_score">裂解评分 (0-5)</option>
             <option value="eop">成斑效率 (EOP)</option>
           </select>
           <button

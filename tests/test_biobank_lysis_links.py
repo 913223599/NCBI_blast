@@ -286,7 +286,7 @@ def test_lysis_links_clear_fields_grade_score_sync_and_role_guards(tmp_path: Pat
         }
     )
 
-    # 2. 仅更新 spot_grade="CL" 且显式传 None 清空 eop/notes -> lysis_score 应同步为 4 且旧值清空
+    # 2. 仅更新 spot_grade="CL" 且显式传 None 清空 eop/notes -> lysis_score 应同步为 5 且旧值清空
     store.save_lysis_links(
         {
             "anchor_type": "phage",
@@ -299,7 +299,7 @@ def test_lysis_links_clear_fields_grade_score_sync_and_role_guards(tmp_path: Pat
     links = store.list_lysis_links("rec_phage_t4")["as_phage"]
     assert len(links) == 1
     assert links[0]["spot_grade"] == "CL"
-    assert links[0]["lysis_score"] == 4
+    assert links[0]["lysis_score"] == 5
     assert links[0]["eop"] is None
     assert links[0]["notes"] is None
 

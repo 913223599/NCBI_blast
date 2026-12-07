@@ -56,7 +56,7 @@ MATCHING_DETAIL_EXAMPLE_ROW: Tuple[str, ...] = (
     "沙门氏菌",
     "spot",
     "CL",
-    "4",
+    "5",
     "1.0",
     "3.2",
     "",
@@ -347,16 +347,30 @@ def build_matching_workbook_xlsx_bytes(
     return buf.getvalue()
 
 
-def _chunked_batch_set(db: Any, sheet_name: str, grid: List[List[str]], *, chunk_size: int = 800) -> None:
-    updates: List[CellUpdate] = []
-    for r_idx, row in enumerate(grid):
-        for c_idx, val in enumerate(row):
-            updates.append(CellUpdate(row=r_idx, col=c_idx, value=val))
-    for start in range(0, len(updates), chunk_size):
-        batch = updates[start : start + chunk_size]
-        res = db.batch_set_cells(sheet_name, batch)
-        if not res.ok:
-            raise RuntimeError(res.error or f"写入远端工作表「{sheet_name}」失败")
+def _compute_remote_detail_fingerprint(
+    connector_id: str,
+    connector: Mapping[str, Any],
+    detail_live: Mapping[str, Any],
+    *,
+    detail_sheet_name: str,
+    panel_id: Optional[str],
+) -> Tuple[int, Optional[str]]:
+    """根据远端现存「配型明细」网格计算与本地同口径的归一化指纹。"""
+    headers = [str(h or "") for h in (detail_live.get("headers") or [])]
+    fmt_grid = detail_live.get("formatted_grid") or detail_live.get("raw_grid") or []
+    rows = [list(r) for r in fmt_grid[1:]] if len(fmt_grid) > 1 else []
+    if not headers or not rows:
+        return 0, None
+
+    from .sync_pipeline import _normalize_assay_long_rows
+
+    dataset = TabularDataset(headers=headers, rows=rows, source_label=detail_sheet_name)
+    mapping_profile = dict(connector.get("mapping_profile") or {})
+    col_mapping = mapping_profile.get("columns") if isinstance(mapping_profile.get("columns"), dict) else None
+    normalized = _normalize_assay_long_rows(dataset, col_mapping, connector_id, panel_id)
+    if not normalized:
+        return 0, None
+    return len(normalized), compute_normalized_fingerprint(normalized, target_type="matching_assays")
 
 
 def _ensure_remote_sheet(
@@ -391,7 +405,7 @@ def _ensure_remote_sheet(
         raise RuntimeError(create_res.error or f"在远端文档创建工作表「{sheet_name}」失败")
 
 
-def _overwrite_sheet_grid(
+def _sync_sheet_grid_diff(
     db: Any,
     sheet_name: str,
     headers: List[str],
@@ -399,9 +413,19 @@ def _overwrite_sheet_grid(
     *,
     freeze_rows: int = 1,
     freeze_cols: int = 0,
-) -> None:
+    prefetched_live: Optional[Dict[str, Any]] = None,
+) -> Dict[str, int]:
+    """逐格比对远端工作表与目标网格，仅下发变更单元格并清理旧多余尾行/列。"""
     grid = [headers, *rows]
-    live = db.read_sheet_live(sheet_name, max_cols=max(40, len(headers) + 10))
+    live = (
+        prefetched_live
+        if prefetched_live is not None
+        else db.read_sheet_live(
+            sheet_name,
+            max_rows=max(len(grid) + 200, 1000),
+            max_cols=max(40, len(headers) + 10),
+        )
+    )
     prev_rows = int(live.get("non_empty_rows") or 0)
     prev_cols = int(live.get("non_empty_cols") or 0)
     sheet_col_cap = max(prev_cols, len(headers))
@@ -414,19 +438,47 @@ def _overwrite_sheet_grid(
             if not ins_res.ok:
                 raise RuntimeError(ins_res.error or f"工作表「{sheet_name}」扩展列数失败")
 
+    cleared_ranges = 0
     if prev_rows > len(grid):
         clr = db.clear_range(sheet_name, len(grid), prev_rows - 1, 0, max(0, sheet_col_cap - 1))
         if not clr.ok:
             raise RuntimeError(clr.error or f"清理工作表「{sheet_name}」旧尾行失败")
+        cleared_ranges += 1
 
     if prev_cols > len(headers) and rows:
         clr_cols = db.clear_range(sheet_name, 0, len(grid) - 1, len(headers), prev_cols - 1)
         if not clr_cols.ok:
             raise RuntimeError(clr_cols.error or f"清理工作表「{sheet_name}」旧多余列失败")
+        cleared_ranges += 1
 
-    _chunked_batch_set(db, sheet_name, grid)
-    if hasattr(db, "set_freeze"):
+    old_grid = live.get("formatted_grid") or live.get("raw_grid") or []
+    diff_updates: List[CellUpdate] = []
+    skipped_unchanged = 0
+    for r_idx, row in enumerate(grid):
+        old_row = old_grid[r_idx] if r_idx < len(old_grid) else []
+        for c_idx, val in enumerate(row):
+            new_text = "" if val is None else str(val)
+            old_raw = old_row[c_idx] if c_idx < len(old_row) else ""
+            old_text = "" if old_raw is None else str(old_raw)
+            if new_text != old_text:
+                diff_updates.append(CellUpdate(row=r_idx, col=c_idx, value=new_text))
+            else:
+                skipped_unchanged += 1
+
+    for start in range(0, len(diff_updates), 800):
+        batch = diff_updates[start : start + 800]
+        res = db.batch_set_cells(sheet_name, batch)
+        if not res.ok:
+            raise RuntimeError(res.error or f"写入远端工作表「{sheet_name}」失败")
+
+    if (diff_updates or cleared_ranges > 0 or prev_rows == 0) and hasattr(db, "set_freeze"):
         db.set_freeze(sheet_name, row_count=freeze_rows, col_count=freeze_cols)
+
+    return {
+        "updated_cells": len(diff_updates),
+        "skipped_unchanged_cells": skipped_unchanged,
+        "cleared_ranges": cleared_ranges,
+    }
 
 
 def _record_push_audit_and_connector_state(
@@ -524,6 +576,119 @@ def _record_push_audit_and_connector_state(
     return run_id
 
 
+def _check_remote_conflict(
+    connector_id: str,
+    connector: Mapping[str, Any],
+    detail_live: Mapping[str, Any],
+    *,
+    detail_sheet_name: str,
+    panel_id: Optional[str],
+    local_fingerprint: str,
+    local_row_count: int,
+) -> Optional[Dict[str, Any]]:
+    remote_count, remote_fp = _compute_remote_detail_fingerprint(
+        connector_id,
+        connector,
+        detail_live,
+        detail_sheet_name=detail_sheet_name,
+        panel_id=panel_id,
+    )
+    baseline_fp = str(connector.get("last_fingerprint") or "").strip()
+    if (
+        remote_count > 0
+        and remote_fp is not None
+        and remote_fp != local_fingerprint
+        and (not baseline_fp or remote_fp != baseline_fp)
+    ):
+        return {
+            "ok": False,
+            "verified": False,
+            "conflict": True,
+            "error_code": "remote_conflict",
+            "connector_id": connector_id,
+            "detail_sheet_name": detail_sheet_name,
+            "remote_row_count": remote_count,
+            "local_row_count": local_row_count,
+            "remote_fingerprint": remote_fp,
+            "baseline_fingerprint": baseline_fp or None,
+            "local_fingerprint": local_fingerprint,
+            "message": (
+                f"检测到远端「{detail_sheet_name}」包含本地尚未同步的变更（远端 {remote_count} 条，本地 {local_row_count} 条）。"
+                "为防误覆盖，已拦截本次推送，请先拉取同步后再推送或确认强制覆盖。"
+            ),
+        }
+    return None
+
+
+def _push_local_workbook(
+    pipeline: Any,
+    connector_id: str,
+    config: Mapping[str, Any],
+    *,
+    panel_id: Optional[str],
+    detail_sheet_name: str,
+    matrix_sheet_name: str,
+    sync_matrix_sheet: bool,
+    tables: Dict[str, Any],
+    fingerprint: str,
+) -> Dict[str, Any]:
+    raw_path = str(config.get("path") or "").strip()
+    if not raw_path:
+        raise ValueError("本地文件连接器缺少 path 配置")
+    target = Path(raw_path).expanduser().resolve()
+    if target.is_dir():
+        target = target / "biobank_matching_sync.xlsx"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    xlsx_bytes = build_matching_workbook_xlsx_bytes(
+        pipeline.db_path,
+        panel_id=panel_id,
+        include_existing_data=True,
+    )
+    target.write_bytes(xlsx_bytes)
+    run_id = _record_push_audit_and_connector_state(
+        pipeline,
+        connector_id=connector_id,
+        panel_id=panel_id,
+        detail_sheet_name=detail_sheet_name,
+        tables=tables,
+        fingerprint=fingerprint,
+    )
+    total_cells = sum(len(row) for row in tables["detail_rows"]) + len(tables["detail_headers"])
+    return {
+        "ok": True,
+        "verified": True,
+        "conflict": False,
+        "connector_id": connector_id,
+        "run_id": run_id,
+        "detail_sheet_name": detail_sheet_name,
+        "matrix_sheet_name": matrix_sheet_name if sync_matrix_sheet else None,
+        "pushed_assay_count": tables["assay_count"],
+        "matrix_phages": tables["matrix_phages"],
+        "matrix_hosts": tables["matrix_hosts"],
+        "updated_cells": total_cells,
+        "detail_updated_cells": total_cells,
+        "matrix_updated_cells": 0,
+        "skipped_unchanged_cells": 0,
+        "cleared_ranges": 0,
+        "force_overwritten": False,
+        "fingerprint": fingerprint,
+        "message": f"已写出 {tables['assay_count']} 条配型记录至本地工作簿「{target.name}」。",
+    }
+
+
+def _build_remote_push_summary_message(
+    assay_count: int,
+    updated_cells: int,
+    skipped_unchanged: int,
+    cleared_ranges: int,
+) -> str:
+    if updated_cells == 0 and cleared_ranges == 0:
+        return f"在线表格与本地 {assay_count} 条配型完全一致（跳过 {skipped_unchanged} 个未变更单元格）。"
+    if cleared_ranges > 0:
+        return f"已同步 {assay_count} 条配型至在线表：增量写入 {updated_cells} 格，清理 {cleared_ranges} 处旧区域。"
+    return f"已同步 {assay_count} 条配型至在线表：增量写入 {updated_cells} 个变更单元格（跳过 {skipped_unchanged} 格）。"
+
+
 def push_matching_to_remote(
     pipeline: Any,
     connector_id: str,
@@ -533,9 +698,10 @@ def push_matching_to_remote(
     matrix_sheet_name: str = MATCHING_MATRIX_SHEET_NAME,
     sync_matrix_sheet: bool = True,
     verify_after_write: bool = True,
+    force_overwrite: bool = False,
     session_factory: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
-    """将本地配型测定全量推送至远端在线表格或本地工作簿，并同步指纹防重拉。"""
+    """推送本地配型双工作表至远端（推送前校对远端指纹防覆盖，按单元格级 Diff 增量写入）。"""
     connector = pipeline.get_connector(connector_id)
     plugin_id = str(connector.get("plugin_id") or "")
     config = dict(connector.get("config") or {})
@@ -551,40 +717,17 @@ def push_matching_to_remote(
     fingerprint = compute_normalized_fingerprint(tables["normalized_rows"], target_type="matching_assays")
 
     if plugin_id == "local_file_sync":
-        raw_path = str(config.get("path") or "").strip()
-        if not raw_path:
-            raise ValueError("本地文件连接器缺少 path 配置")
-        target = Path(raw_path).expanduser().resolve()
-        if target.is_dir():
-            target = target / "biobank_matching_sync.xlsx"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        xlsx_bytes = build_matching_workbook_xlsx_bytes(
-            pipeline.db_path,
-            panel_id=panel_id,
-            include_existing_data=True,
-        )
-        target.write_bytes(xlsx_bytes)
-        run_id = _record_push_audit_and_connector_state(
+        return _push_local_workbook(
             pipeline,
-            connector_id=connector_id,
+            connector_id,
+            config,
             panel_id=panel_id,
             detail_sheet_name=clean_detail,
+            matrix_sheet_name=clean_matrix,
+            sync_matrix_sheet=sync_matrix_sheet,
             tables=tables,
             fingerprint=fingerprint,
         )
-        return {
-            "ok": True,
-            "verified": True,
-            "connector_id": connector_id,
-            "run_id": run_id,
-            "detail_sheet_name": clean_detail,
-            "matrix_sheet_name": clean_matrix if sync_matrix_sheet else None,
-            "pushed_assay_count": tables["assay_count"],
-            "matrix_phages": tables["matrix_phages"],
-            "matrix_hosts": tables["matrix_hosts"],
-            "fingerprint": fingerprint,
-            "message": f"已写出 {tables['assay_count']} 条配型记录至本地工作簿「{target.name}」。",
-        }
 
     if plugin_id != "tencent_docs_browser":
         raise NotImplementedError(f"连接器类型 {plugin_id} 暂不支持推送配型表格，请使用「腾讯文档扫码直连」或「本地文件同步」。")
@@ -614,6 +757,9 @@ def push_matching_to_remote(
     )
 
     verified = False
+    detail_stats = {"updated_cells": 0, "skipped_unchanged_cells": 0, "cleared_ranges": 0}
+    matrix_stats = {"updated_cells": 0, "skipped_unchanged_cells": 0, "cleared_ranges": 0}
+
     with (ctx_cm if hasattr(ctx_cm, "__enter__") else nullcontext(ctx_cm)) as db:
         _ensure_remote_sheet(
             db,
@@ -622,13 +768,32 @@ def push_matching_to_remote(
             min_cols=len(tables["detail_headers"]) + 4,
             reuse_empty_default=True,
         )
-        _overwrite_sheet_grid(
+        detail_live = db.read_sheet_live(
+            clean_detail,
+            max_rows=max(len(tables["detail_rows"]) + 200, 1000),
+            max_cols=max(40, len(tables["detail_headers"]) + 10),
+        )
+        if not force_overwrite:
+            conflict_res = _check_remote_conflict(
+                connector_id,
+                connector,
+                detail_live,
+                detail_sheet_name=clean_detail,
+                panel_id=panel_id,
+                local_fingerprint=fingerprint,
+                local_row_count=int(tables["assay_count"]),
+            )
+            if conflict_res is not None:
+                return conflict_res
+
+        detail_stats = _sync_sheet_grid_diff(
             db,
             clean_detail,
             tables["detail_headers"],
             tables["detail_rows"],
             freeze_rows=1,
             freeze_cols=0,
+            prefetched_live=detail_live,
         )
         if sync_matrix_sheet:
             _ensure_remote_sheet(
@@ -638,7 +803,7 @@ def push_matching_to_remote(
                 min_cols=len(tables["matrix_headers"]) + 8,
                 reuse_empty_default=False,
             )
-            _overwrite_sheet_grid(
+            matrix_stats = _sync_sheet_grid_diff(
                 db,
                 clean_matrix,
                 tables["matrix_headers"],
@@ -647,10 +812,20 @@ def push_matching_to_remote(
                 freeze_cols=1,
             )
 
-        if hasattr(db, "wait_until_saved"):
+        total_mutated = (
+            detail_stats["updated_cells"]
+            + matrix_stats["updated_cells"]
+            + detail_stats["cleared_ranges"]
+            + matrix_stats["cleared_ranges"]
+        )
+        if total_mutated > 0 and hasattr(db, "wait_until_saved"):
             db.wait_until_saved(timeout_sec=15.0)
         if verify_after_write:
-            live_back = db.read_sheet_live(clean_detail, max_rows=max(20, len(tables["detail_rows"]) + 5))
+            live_back = (
+                detail_live
+                if total_mutated == 0
+                else db.read_sheet_live(clean_detail, max_rows=max(20, len(tables["detail_rows"]) + 5))
+            )
             verified = (
                 list(live_back.get("headers") or [])[: len(tables["detail_headers"])] == tables["detail_headers"]
                 and int(live_back.get("non_empty_rows") or 0) == len(tables["detail_rows"]) + 1
@@ -670,9 +845,13 @@ def push_matching_to_remote(
         tables=tables,
         fingerprint=fingerprint,
     )
+    updated_cells = detail_stats["updated_cells"] + matrix_stats["updated_cells"]
+    skipped_unchanged = detail_stats["skipped_unchanged_cells"] + matrix_stats["skipped_unchanged_cells"]
+    cleared_ranges = detail_stats["cleared_ranges"] + matrix_stats["cleared_ranges"]
     return {
         "ok": True,
         "verified": verified,
+        "conflict": False,
         "connector_id": connector_id,
         "run_id": run_id,
         "detail_sheet_name": clean_detail,
@@ -680,6 +859,17 @@ def push_matching_to_remote(
         "pushed_assay_count": tables["assay_count"],
         "matrix_phages": tables["matrix_phages"],
         "matrix_hosts": tables["matrix_hosts"],
+        "updated_cells": updated_cells,
+        "detail_updated_cells": detail_stats["updated_cells"],
+        "matrix_updated_cells": matrix_stats["updated_cells"],
+        "skipped_unchanged_cells": skipped_unchanged,
+        "cleared_ranges": cleared_ranges,
+        "force_overwritten": bool(force_overwrite),
         "fingerprint": fingerprint,
-        "message": f"已向在线表格推送 {tables['assay_count']} 条配型明细并生成二维矩阵视图。",
+        "message": _build_remote_push_summary_message(
+            int(tables["assay_count"]),
+            updated_cells,
+            skipped_unchanged,
+            cleared_ranges,
+        ),
     }

@@ -424,11 +424,17 @@ export function useMatchingWorkspace() {
     }
   }
 
-  async function refreshCoverageOnly(minLysisScore = 2, minEop = 0.01): Promise<void> {
+  async function refreshCoverageOnly(
+    minLysisScore = 2,
+    minEop = 0.01,
+    hostSpecies = ''
+  ): Promise<void> {
     const bridge = getBridge()
+    const cleanSpecies = hostSpecies.trim()
     try {
       const res = await bridge.getMatchingCoverage({
         panel_id: activePanelId.value,
+        host_species: cleanSpecies || undefined,
         min_lysis_score: minLysisScore,
         min_eop: minEop,
       })

@@ -116,13 +116,42 @@
                 候选来自{{ targetTypeLabel }}库；已关联对象默认隐藏并按配对去重，开启「显示已关联对象」可查看回显状态
               </span>
             </div>
-            <input
-              v-model="search"
-              type="search"
-              class="lysis-search"
-              data-testid="lysis-link-search"
-              :placeholder="`按${targetTypeLabel}编号 / 名称 / 物种 / 原编号检索`"
-            />
+            <div class="search-filter-row">
+              <input
+                v-model="search"
+                type="search"
+                class="lysis-search"
+                data-testid="lysis-link-search"
+                :placeholder="`按${targetTypeLabel}编号 / 名称 / 物种 / 原编号检索`"
+              />
+              <label class="species-filter-wrap">
+                <span class="species-filter-label">种属筛选</span>
+                <select
+                  v-model="speciesFilter"
+                  class="species-filter-select"
+                  data-testid="lysis-link-species-filter"
+                  @change="onSpeciesFilterChange"
+                >
+                  <option value="">全部种属 ({{ targetPool.length }})</option>
+                  <option v-for="opt in speciesResolution.options" :key="opt.key" :value="opt.key">
+                    {{ opt.label }}{{ opt.isMatched ? '（对应）' : '' }} ({{ opt.count }})
+                  </option>
+                </select>
+              </label>
+            </div>
+            <div v-if="speciesFilter" class="species-active-strip" data-testid="lysis-link-species-strip">
+              <span class="species-filter-chip" :class="{ matched: isCurrentSpeciesMatched }">
+                {{ isCurrentSpeciesMatched ? '已默认对应同种属' : '已按种属筛选' }}：{{ currentSpeciesLabel }}
+              </span>
+              <button
+                type="button"
+                class="species-reset-btn"
+                data-testid="lysis-link-show-all-species"
+                @click="showAllSpecies"
+              >
+                查看全部种属
+              </button>
+            </div>
             <div class="candidate-meta">
               <span class="candidate-meta-count" data-testid="lysis-link-candidate-count">
                 当前候选 {{ candidates.length }} 项（共 {{ targetPool.length }} 个可关联{{ targetTypeLabel }}）
@@ -160,24 +189,40 @@
               </label>
             </div>
             <div v-if="candidateMode === 'brush'" class="brush-bar" data-testid="lysis-link-brush-bar">
-              <label class="metric">
-                <span>画笔裂解等级</span>
-                <select v-model="brushGrade" data-testid="lysis-link-brush-grade">
-                  <option v-for="option in SPOT_GRADE_OPTIONS" :key="option.value" :value="option.value">
-                    {{ option.label }}
-                  </option>
-                </select>
-              </label>
-              <button
-                type="button"
-                class="eraser-btn"
-                :class="{ active: brushErasing }"
-                data-testid="lysis-link-brush-erase"
-                @click="brushErasing = !brushErasing"
-              >
-                橡皮擦
-              </button>
-              <span class="brush-hint">单击或拖拽框选候选即可批量标记当前等级，重复标记以最新覆盖；橡皮擦单击/拖拽可清除</span>
+              <div class="palette-section">
+                <span class="palette-title">裂解程度画板（点击色块即可切换画笔）</span>
+                <div class="grade-palette" role="group" aria-label="画笔裂解程度色板" data-testid="lysis-link-brush-palette">
+                  <button
+                    v-for="opt in SPOT_GRADE_OPTIONS"
+                    :key="opt.value"
+                    type="button"
+                    class="grade-swatch"
+                    :class="[`swatch-${opt.score}`, { active: !brushErasing && brushGrade === opt.value }]"
+                    :data-testid="`lysis-link-brush-swatch-${opt.value}`"
+                    :data-grade="opt.value"
+                    :title="opt.label"
+                    :aria-pressed="!brushErasing && brushGrade === opt.value"
+                    @click="selectBrushGrade(opt.value)"
+                  >
+                    <span class="swatch-dot" />
+                    <span class="swatch-symbol">{{ opt.value }}</span>
+                    <span class="swatch-text">{{ swatchShortText(opt.value) }}</span>
+                  </button>
+                  <span class="palette-divider" aria-hidden="true" />
+                  <button
+                    type="button"
+                    class="grade-swatch swatch-eraser"
+                    :class="{ active: brushErasing }"
+                    data-testid="lysis-link-brush-erase"
+                    :aria-pressed="brushErasing"
+                    @click="brushErasing = !brushErasing"
+                  >
+                    <span class="swatch-symbol">橡皮擦</span>
+                    <span class="swatch-text">清除</span>
+                  </button>
+                </div>
+              </div>
+              <span class="brush-hint">单击或拖拽框选候选即可批量标记当前程度，重复标记以最新覆盖；选中橡皮擦后单击/拖拽可清除</span>
             </div>
             <div
               ref="candidateGridRef"
@@ -248,14 +293,27 @@
               </label>
             </div>
             <div class="bulk-defaults">
-              <label class="metric">
-                <span>默认裂解等级</span>
-                <select v-model="defaultGrade" data-testid="lysis-link-default-score">
-                  <option v-for="option in SPOT_GRADE_OPTIONS" :key="option.value" :value="option.value">
-                    {{ option.label }}
-                  </option>
-                </select>
-              </label>
+              <div class="palette-section">
+                <span class="palette-title">默认裂解程度（选择模式通用）</span>
+                <div class="grade-palette compact" role="group" aria-label="默认裂解程度色板" data-testid="lysis-link-default-palette">
+                  <button
+                    v-for="opt in SPOT_GRADE_OPTIONS"
+                    :key="opt.value"
+                    type="button"
+                    class="grade-swatch"
+                    :class="[`swatch-${opt.score}`, { active: defaultGrade === opt.value }]"
+                    :data-testid="`lysis-link-default-swatch-${opt.value}`"
+                    :data-grade="opt.value"
+                    :title="opt.label"
+                    :aria-pressed="defaultGrade === opt.value"
+                    @click="defaultGrade = opt.value"
+                  >
+                    <span class="swatch-dot" />
+                    <span class="swatch-symbol">{{ opt.value }}</span>
+                    <span class="swatch-text">{{ swatchShortText(opt.value) }}</span>
+                  </button>
+                </div>
+              </div>
               <label class="metric">
                 <span>默认 EOP</span>
                 <input
@@ -303,6 +361,10 @@ import {
   spotGradeToScore,
   type SpotGrade,
 } from '../../utils/lysisGrading'
+import {
+  buildTargetSpeciesOptions,
+  recordMatchesSpeciesKey,
+} from '../../utils/biobankSpeciesMatcher'
 import { useAppStore } from '../../stores/app'
 import { useConfirmDialog } from '../../composables/useConfirmDialog'
 import { createLogger } from '../../utils/logger'
@@ -316,6 +378,8 @@ const appStore = useAppStore()
 const confirmDialog = useConfirmDialog()
 
 const search = ref('')
+const speciesFilter = ref('')
+const speciesFilterTouched = ref(false)
 /** 选择模式：勾选集合；保存时统一使用「默认裂解等级」 */
 const selectedIds = ref<Set<string>>(new Set())
 /** 画笔模式：逐项裂解等级，与选择模式共同组成待登记对象 */
@@ -387,6 +451,54 @@ const targetPool = computed(() =>
   )
 )
 
+const speciesResolution = computed(() =>
+  buildTargetSpeciesOptions(
+    targetPool.value,
+    anchorRecord.value,
+    context.value?.recordName || context.value?.recordId
+  )
+)
+
+const currentSpeciesLabel = computed(() => {
+  if (!speciesFilter.value) return '全部种属'
+  return (
+    speciesResolution.value.options.find((opt) => opt.key === speciesFilter.value)?.label ||
+    speciesFilter.value
+  )
+})
+
+const isCurrentSpeciesMatched = computed(() => {
+  if (!speciesFilter.value) return false
+  return speciesFilter.value === speciesResolution.value.defaultKey
+})
+
+const SWATCH_SHORT_LABELS: Record<SpotGrade, string> = {
+  CL: '5分·全裂解',
+  '+++': '4分·强裂解',
+  '++': '3分·中等',
+  '+': '2分·弱裂解',
+  '±': '1分·临界',
+  '-': '0分·无裂解',
+}
+
+function swatchShortText(grade: SpotGrade): string {
+  return SWATCH_SHORT_LABELS[grade] || grade
+}
+
+function selectBrushGrade(grade: SpotGrade): void {
+  brushGrade.value = grade
+  brushErasing.value = false
+}
+
+function onSpeciesFilterChange(): void {
+  speciesFilterTouched.value = true
+}
+
+function showAllSpecies(): void {
+  speciesFilterTouched.value = true
+  speciesFilter.value = ''
+}
+
 const targetById = computed(() => new Map(targetPool.value.map((record) => [record.id, record])))
 
 /** 选择模式勾选 + 画笔标记共同构成待登记对象 */
@@ -431,6 +543,12 @@ const candidates = computed(() => {
   return targetPool.value.filter((record) => {
     // 默认隐藏已关联对象并去重；开启开关后仅回显展示，不允许重复登记
     if (isLinked(record) && !showLinked.value) return false
+    if (
+      speciesFilter.value &&
+      !recordMatchesSpeciesKey(record, speciesFilter.value, speciesResolution.value.prefixLabelMap)
+    ) {
+      return false
+    }
     if (!keyword) return true
     const metadata = (record.metadata || {}) as Record<string, unknown>
     const haystack = [
@@ -695,6 +813,8 @@ watch(
     if (!open) {
       window.removeEventListener('keydown', handleDialogKeydown)
       search.value = ''
+      speciesFilter.value = ''
+      speciesFilterTouched.value = false
       selectedIds.value = new Set()
       brushMarks.value = new Map()
       saveError.value = ''
@@ -703,6 +823,8 @@ watch(
     }
     window.addEventListener('keydown', handleDialogKeydown)
     search.value = ''
+    speciesFilterTouched.value = false
+    speciesFilter.value = speciesResolution.value.defaultKey
     selectedIds.value = new Set()
     brushMarks.value = new Map()
     showLinked.value = false
@@ -715,6 +837,15 @@ watch(
     void loadLinks()
   },
   { immediate: true }
+)
+
+watch(
+  () => speciesResolution.value.defaultKey,
+  (nextDefault) => {
+    if (strain.lysisLinkOpen && !speciesFilterTouched.value) {
+      speciesFilter.value = nextDefault
+    }
+  }
 )
 
 onUnmounted(() => {

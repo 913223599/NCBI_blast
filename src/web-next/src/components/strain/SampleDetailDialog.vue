@@ -164,7 +164,7 @@
               <div class="info-item">
                 <span class="label">入库时间</span>
                 <span class="value">{{ formatDate(record.collectionDate || String(record.metadata?.storageDate || ''))
-                  }}</span>
+                }}</span>
               </div>
               <div class="info-item full-width">
                 <span class="label">分离来源</span>
@@ -343,12 +343,11 @@
                 </select>
               </div>
               <div class="mini-group">
-                <label>裂解评分 (0-3)</label>
-                <select v-model.number="newAssay.lysis_score" data-testid="assay-score-select" class="wb-select full-w">
-                  <option :value="0">0 - 无裂解 (-)</option>
-                  <option :value="1">1 - 浑浊微弱 (+)</option>
-                  <option :value="2">2 - 半透明 (++)</option>
-                  <option :value="3">3 - 清晰透明 (+++)</option>
+                <label>裂解等级 / 评分 (0-5)</label>
+                <select v-model="newAssay.spot_grade" data-testid="assay-score-select" class="wb-select full-w">
+                  <option v-for="opt in SPOT_GRADE_OPTIONS" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </option>
                 </select>
               </div>
               <div class="mini-group">
@@ -611,7 +610,7 @@ import { useStrainStore, type StrainRecord } from '../../stores/strain'
 import { parseTubeSlotLabels } from '../../stores/strain/freezerNaming'
 import { formatTiterScientific } from '../../utils/titerFormat'
 import { isBacteriaType, isPhageType, pickDefaultLabelTemplateId } from '../../stores/strain/sampleTypeUtils'
-import { isLyticAssay, normalizeSpotGrade, scoreToSpotGrade } from '../../utils/lysisGrading'
+import { SPOT_GRADE_OPTIONS, isLyticAssay, normalizeSpotGrade, scoreToSpotGrade } from '../../utils/lysisGrading'
 import { strainRecordsToLabelRecords } from '../../views/Strain/modules/labelPrint/engine/recordMapper'
 import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
 import BaseMetadataForm from './forms/BaseMetadataForm.vue'

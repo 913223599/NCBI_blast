@@ -294,14 +294,16 @@ async def auto_create_missing_entities(
 @router.get("/matching/coverage")
 async def get_matching_coverage(
     panel_id: Optional[str] = None,
+    host_species: Optional[str] = None,
     min_lysis_score: int = 2,
     min_eop: float = 0.01,
 ) -> Dict[str, Any]:
-    """计算宿主覆盖率、难治宿主清单与贪心集合覆盖鸡尾酒方案。"""
+    """计算宿主覆盖率、难治宿主清单与贪心集合覆盖鸡尾酒方案（支持按宿主种属筛选）。"""
     return await run_in_threadpool(
         lambda: compute_coverage_and_set_cover(
             get_matching_store(),
             panel_id=panel_id,
+            host_species=host_species,
             min_lysis_score=min_lysis_score,
             min_eop=min_eop,
         )
@@ -312,10 +314,16 @@ async def get_matching_coverage(
 
 
 @router.get("/matching/genomic-bridge")
-async def get_matching_genomic_bridge(panel_id: Optional[str] = None) -> Dict[str, Any]:
-    """查询配型谱内噬菌体与宿主的基因组测序与分析任务就绪汇总。"""
+async def get_matching_genomic_bridge(
+    panel_id: Optional[str] = None,
+    host_species: Optional[str] = None,
+) -> Dict[str, Any]:
+    """查询配型谱内噬菌体与宿主的基因组测序与分析任务就绪汇总（支持按宿主种属筛选）。"""
     return await run_in_threadpool(
-        lambda: get_genomic_bridge().get_panel_genomic_bridge(panel_id=panel_id)
+        lambda: get_genomic_bridge().get_panel_genomic_bridge(
+            panel_id=panel_id,
+            host_species=host_species,
+        )
     )
 
 

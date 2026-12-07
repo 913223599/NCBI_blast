@@ -17,12 +17,27 @@ const emit = defineEmits<{
 
 const loading = ref(false)
 const loadError = ref('')
+const selectedSpecies = ref('')
 const coverage = ref<CoverageReportResponse | null>(null)
 const genomicBridge = ref<PanelGenomicBridgeResponse | null>(null)
 
+const availableSpecies = computed(() => {
+  const fromApi = coverage.value?.available_species
+  if (Array.isArray(fromApi) && fromApi.length > 0) return fromApi
+  const fromBreakdown = (coverage.value?.species_breakdown ?? [])
+    .map((item) => item.species)
+    .filter((sp) => sp && sp !== '未标注种属')
+  return fromBreakdown
+})
+
+const speciesBreakdown = computed(() => coverage.value?.species_breakdown ?? [])
+const hasUnclassifiedSpecies = computed(() =>
+  speciesBreakdown.value.some((item) => item.species === '未标注种属')
+)
+
 const hasMatchingData = computed(() => {
   const assayCount = coverage.value?.total_assays ?? genomicBridge.value?.summary?.total_assays ?? 0
-  return assayCount > 0
+  return assayCount > 0 || speciesBreakdown.value.length > 0
 })
 
 const sequencedPhages = computed(() => genomicBridge.value?.summary?.sequenced_phages ?? 0)
@@ -53,13 +68,18 @@ async function loadMatchingOverview(): Promise<void> {
 
   try {
     const bridge = getBridge()
+    const speciesFilter = selectedSpecies.value.trim()
     const coverageCall =
       typeof bridge.getMatchingCoverage === 'function'
-        ? bridge.getMatchingCoverage()
+        ? (speciesFilter
+            ? bridge.getMatchingCoverage({ host_species: speciesFilter })
+            : bridge.getMatchingCoverage())
         : Promise.resolve(null)
     const genomicCall =
       typeof bridge.getMatchingGenomicBridge === 'function'
-        ? bridge.getMatchingGenomicBridge()
+        ? (speciesFilter
+            ? bridge.getMatchingGenomicBridge(null, speciesFilter)
+            : bridge.getMatchingGenomicBridge())
         : Promise.resolve(null)
 
     const [covRes, bridgeRes] = await Promise.allSettled([coverageCall, genomicCall])
@@ -81,6 +101,15 @@ async function loadMatchingOverview(): Promise<void> {
   }
 }
 
+function selectSpeciesOverview(species: string): void {
+  if (selectedSpecies.value === species) {
+    selectedSpecies.value = ''
+  } else {
+    selectedSpecies.value = species
+  }
+  void loadMatchingOverview()
+}
+
 onMounted(() => {
   void loadMatchingOverview()
 })
@@ -97,18 +126,46 @@ onActivated(() => {
         <div>
           <h3 class="overview-title">配型与测序概览</h3>
           <p class="overview-subtitle">
-            汇总本地样本库的配型覆盖率与测序比例。
+            汇总本地样本库的配型覆盖率与测序比例，可按宿主种属分类查看。
           </p>
         </div>
-        <button
-          type="button"
-          class="wb-btn-outline"
-          :disabled="loading"
-          data-testid="analytics-refresh-btn"
-          @click="loadMatchingOverview"
-        >
-          {{ loading ? '刷新中...' : '刷新概览' }}
-        </button>
+        <div class="overview-actions">
+          <label class="species-select-label">
+            <span>宿主种属</span>
+            <select
+              v-model="selectedSpecies"
+              class="wb-select species-select"
+              data-testid="analytics-species-select"
+              :disabled="loading"
+              @change="loadMatchingOverview"
+            >
+              <option value="">全部种属</option>
+              <option v-for="sp in availableSpecies" :key="sp" :value="sp">
+                {{ sp }}
+              </option>
+              <option v-if="hasUnclassifiedSpecies" value="未标注种属">未标注种属</option>
+            </select>
+          </label>
+          <button
+            v-if="selectedSpecies"
+            type="button"
+            class="wb-btn-outline"
+            data-testid="analytics-species-reset-btn"
+            :disabled="loading"
+            @click="selectSpeciesOverview('')"
+          >
+            返回全部种属
+          </button>
+          <button
+            type="button"
+            class="wb-btn-outline"
+            :disabled="loading"
+            data-testid="analytics-refresh-btn"
+            @click="loadMatchingOverview"
+          >
+            {{ loading ? '刷新中...' : '刷新概览' }}
+          </button>
+        </div>
       </div>
 
       <div v-if="loading && !coverage && !genomicBridge" class="overview-state">
@@ -140,29 +197,82 @@ onActivated(() => {
         </button>
       </div>
 
-      <div v-else class="wb-kpi-grid">
-        <div class="wb-kpi-card primary">
-          <div class="kpi-label">已测序噬菌体数</div>
-          <div class="kpi-value">{{ sequencedPhages }}</div>
-          <div class="kpi-sub">在谱噬菌体共 {{ totalPhages }} 株</div>
+      <div v-else class="overview-content">
+        <div class="wb-kpi-grid">
+          <div class="wb-kpi-card primary">
+            <div class="kpi-label">已测序噬菌体数</div>
+            <div class="kpi-value">{{ sequencedPhages }}</div>
+            <div class="kpi-sub">在谱噬菌体共 {{ totalPhages }} 株</div>
+          </div>
+
+          <div class="wb-kpi-card success">
+            <div class="kpi-label">已测序宿主数</div>
+            <div class="kpi-value">{{ sequencedHosts }}</div>
+            <div class="kpi-sub">在谱宿主共 {{ totalHosts }} 株</div>
+          </div>
+
+          <div class="wb-kpi-card">
+            <div class="kpi-label">阳性配型率</div>
+            <div class="kpi-value">{{ positiveRatePct }}%</div>
+            <div class="kpi-sub">阳性 {{ positiveAssays }} / 共 {{ totalAssays }} 条测定</div>
+          </div>
+
+          <div class="wb-kpi-card">
+            <div class="kpi-label">覆盖宿主数</div>
+            <div class="kpi-value">{{ coveredHosts }}</div>
+            <div class="kpi-sub">
+              {{ selectedSpecies ? `${selectedSpecies} 覆盖率` : '宿主谱总覆盖率' }} {{ coveragePct }}%
+            </div>
+          </div>
         </div>
 
-        <div class="wb-kpi-card success">
-          <div class="kpi-label">已测序宿主数</div>
-          <div class="kpi-value">{{ sequencedHosts }}</div>
-          <div class="kpi-sub">在谱宿主共 {{ totalHosts }} 株</div>
-        </div>
-
-        <div class="wb-kpi-card">
-          <div class="kpi-label">阳性配型率</div>
-          <div class="kpi-value">{{ positiveRatePct }}%</div>
-          <div class="kpi-sub">阳性 {{ positiveAssays }} / 共 {{ totalAssays }} 条测定</div>
-        </div>
-
-        <div class="wb-kpi-card">
-          <div class="kpi-label">覆盖宿主数</div>
-          <div class="kpi-value">{{ coveredHosts }}</div>
-          <div class="kpi-sub">宿主谱总覆盖率 {{ coveragePct }}%</div>
+        <div
+          v-if="speciesBreakdown.length > 0"
+          class="species-breakdown-box"
+          data-testid="analytics-species-breakdown"
+        >
+          <div class="species-breakdown-head">
+            <span class="species-breakdown-title">按宿主种属分类统计</span>
+            <span class="species-breakdown-hint">点击任意种属行可切换上方概览指标与测序进度</span>
+          </div>
+          <div class="species-table-wrap">
+            <table class="species-table">
+              <thead>
+                <tr>
+                  <th>宿主种属</th>
+                  <th>在谱噬菌体</th>
+                  <th>在谱宿主</th>
+                  <th>阳性配型率</th>
+                  <th>覆盖宿主数</th>
+                  <th>宿主谱覆盖率</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="item in speciesBreakdown"
+                  :key="item.species"
+                  class="species-row"
+                  :class="{ active: selectedSpecies === item.species }"
+                  :data-testid="`analytics-species-row-${item.species}`"
+                  @click="selectSpeciesOverview(item.species)"
+                >
+                  <td>
+                    <span class="species-name">{{ item.species }}</span>
+                  </td>
+                  <td>{{ item.total_phages }} 株</td>
+                  <td>{{ item.total_hosts }} 株</td>
+                  <td>
+                    <strong>{{ item.positive_rate_pct }}%</strong>
+                    <span class="species-sub-num">（{{ item.positive_assays }}/{{ item.total_assays }}）</span>
+                  </td>
+                  <td>{{ item.covered_hosts_count }} 株</td>
+                  <td>
+                    <span class="coverage-pill">{{ item.coverage_pct }}%</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
     </section>
@@ -193,7 +303,128 @@ onActivated(() => {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
+}
+
+.overview-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.species-select-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #475569;
+}
+
+.species-select {
+  min-width: 150px;
+}
+
+.overview-content {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.species-breakdown-box {
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #f8fafc;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.species-breakdown-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.species-breakdown-title {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: #1e293b;
+}
+
+.species-breakdown-hint {
+  font-size: 0.74rem;
+  color: #64748b;
+}
+
+.species-table-wrap {
+  overflow-x: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.species-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+
+.species-table th,
+.species-table td {
+  padding: 8px 12px;
+  border-bottom: 1px solid #f1f5f9;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.species-table th {
+  background: #f8fafc;
+  color: #475569;
+  font-weight: 600;
+}
+
+.species-row {
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.species-row:hover {
+  background: #f8fafc;
+}
+
+.species-row.active {
+  background: #eff6ff;
+}
+
+.species-name {
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.species-row.active .species-name {
+  color: #1d4ed8;
+}
+
+.species-sub-num {
+  margin-left: 4px;
+  font-size: 0.74rem;
+  color: #64748b;
+}
+
+.coverage-pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #dcfce7;
+  color: #166534;
+  font-weight: 700;
+  font-size: 0.75rem;
 }
 
 .overview-title {

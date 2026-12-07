@@ -75,7 +75,7 @@ const emit = defineEmits<{
 }>()
 
 const METRIC_OPTIONS: Array<{ value: MatchingMetric; label: string }> = [
-  { value: 'lysis_score', label: '裂解评分 (0-4)' },
+  { value: 'lysis_score', label: '裂解评分 (0-5)' },
   { value: 'eop', label: '相对成斑率 (EOP)' },
   { value: 'growth_inhibition_pct', label: '液体生长抑制率 (%)' },
   { value: 'auc_ratio', label: 'OD600 AUC 比值' },
@@ -132,7 +132,7 @@ function computeNormalizedIntensity(value: number | null): number | null {
   if (value === null || !Number.isFinite(value)) return null
   switch (props.metric) {
     case 'lysis_score':
-      return Math.max(0, Math.min(1, value / 4))
+      return Math.max(0, Math.min(1, value / 5))
     case 'eop': {
       if (value <= 0) return 0
       const logVal = Math.log10(Math.max(1e-6, value))
@@ -367,6 +367,7 @@ function onSelectAllPhagesChange(event: Event): void {
         :class="`density-${density}`"
         data-testid="matching-matrix-table"
         :data-density="density"
+        :data-header-orientation="density === 'comfortable' ? 'horizontal' : 'vertical'"
         :data-transposed="String(transposed)"
       >
         <thead v-if="!transposed">
@@ -388,17 +389,19 @@ function onSelectAllPhagesChange(event: Event): void {
               class="host-col-header"
               :title="getReadinessTooltip(matrixData.col_ids[cIdx] || '')"
             >
-              <div class="header-main">
-                <span
-                  class="readiness-dot"
-                  :class="getReadinessLevel(matrixData.col_ids[cIdx] || '')"
-                  :data-testid="`readiness-dot-${matrixData.col_ids[cIdx]}`"
-                  :title="getReadinessTooltip(matrixData.col_ids[cIdx] || '')"
-                ></span>
-                <span class="header-name">{{ colLabel }}</span>
-              </div>
-              <div v-if="matrixData.col_groups[cIdx]" class="header-sub">
-                {{ matrixData.col_groups[cIdx] }}
+              <div class="col-header-stack">
+                <div class="header-main">
+                  <span
+                    class="readiness-dot"
+                    :class="getReadinessLevel(matrixData.col_ids[cIdx] || '')"
+                    :data-testid="`readiness-dot-${matrixData.col_ids[cIdx]}`"
+                    :title="getReadinessTooltip(matrixData.col_ids[cIdx] || '')"
+                  ></span>
+                  <span class="header-name">{{ colLabel }}</span>
+                </div>
+                <div v-if="matrixData.col_groups[cIdx]" class="header-sub">
+                  {{ matrixData.col_groups[cIdx] }}
+                </div>
               </div>
             </th>
           </tr>
@@ -413,20 +416,22 @@ function onSelectAllPhagesChange(event: Event): void {
               class="host-col-header"
               :title="getReadinessTooltip(matrixData.row_ids[rIdx] || '')"
             >
-              <div class="header-main">
-                <input
-                  type="checkbox"
-                  :checked="selectedPhageIds.includes(matrixData.row_ids[rIdx] || '')"
-                  :aria-label="`选择噬菌体 ${rowLabel}`"
-                  @change="emit('toggle-phage', matrixData.row_ids[rIdx] || '')"
-                />
-                <span
-                  class="readiness-dot"
-                  :class="getReadinessLevel(matrixData.row_ids[rIdx] || '')"
-                  :data-testid="`readiness-dot-${matrixData.row_ids[rIdx]}`"
-                  :title="getReadinessTooltip(matrixData.row_ids[rIdx] || '')"
-                ></span>
-                <span class="header-name">{{ rowLabel }}</span>
+              <div class="col-header-stack">
+                <div class="header-main">
+                  <input
+                    type="checkbox"
+                    :checked="selectedPhageIds.includes(matrixData.row_ids[rIdx] || '')"
+                    :aria-label="`选择噬菌体 ${rowLabel}`"
+                    @change="emit('toggle-phage', matrixData.row_ids[rIdx] || '')"
+                  />
+                  <span
+                    class="readiness-dot"
+                    :class="getReadinessLevel(matrixData.row_ids[rIdx] || '')"
+                    :data-testid="`readiness-dot-${matrixData.row_ids[rIdx]}`"
+                    :title="getReadinessTooltip(matrixData.row_ids[rIdx] || '')"
+                  ></span>
+                  <span class="header-name">{{ rowLabel }}</span>
+                </div>
               </div>
             </th>
           </tr>
@@ -671,6 +676,13 @@ function onSelectAllPhagesChange(event: Event): void {
   text-align: center;
 }
 
+.col-header-stack {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
 .header-main {
   display: inline-flex;
   align-items: center;
@@ -780,7 +792,39 @@ function onSelectAllPhagesChange(event: Event): void {
   color: #ffffff;
 }
 
-/* 三档密度样式 */
+/* 三档密度样式（极简与紧凑采用竖排表头以贴合窄列宽并完整展示编号） */
+.matching-matrix-table[data-header-orientation='vertical'] .host-col-header {
+  vertical-align: bottom;
+}
+.matching-matrix-table[data-header-orientation='vertical'] .col-header-stack {
+  flex-direction: row;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 2px;
+  min-height: 76px;
+}
+.matching-matrix-table[data-header-orientation='vertical'] .header-main {
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.matching-matrix-table[data-header-orientation='vertical'] .header-name {
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  max-width: none;
+  max-height: 112px;
+  line-height: 1.15;
+}
+.matching-matrix-table[data-header-orientation='vertical'] .header-sub {
+  margin-top: 0;
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  max-width: none;
+  max-height: 92px;
+  line-height: 1.1;
+}
+
 .density-compact .corner-cell,
 .density-compact .phage-row-header {
   min-width: 118px;
@@ -788,13 +832,13 @@ function onSelectAllPhagesChange(event: Event): void {
   padding: 3px 8px;
 }
 .density-compact .host-col-header {
-  min-width: 48px;
-  max-width: 72px;
-  padding: 4px 3px;
+  min-width: 34px;
+  max-width: 44px;
+  padding: 6px 2px 5px;
   font-size: 0.72rem;
 }
 .density-compact .matrix-cell-btn {
-  min-width: 44px;
+  min-width: 32px;
   height: 26px;
   border-radius: 3px;
 }
@@ -809,20 +853,23 @@ function onSelectAllPhagesChange(event: Event): void {
   padding: 2px 6px;
 }
 .density-ultra .host-col-header {
-  min-width: 30px;
-  max-width: 56px;
-  padding: 3px 2px;
+  min-width: 26px;
+  max-width: 32px;
+  padding: 5px 1px 4px;
   font-size: 0.68rem;
 }
+.density-ultra .col-header-stack {
+  min-height: 68px;
+}
 .density-ultra .header-name {
-  max-width: 48px;
+  max-height: 96px;
 }
 .density-ultra .header-sub {
   display: none;
 }
 .density-ultra .matrix-cell-btn {
-  min-width: 28px;
-  width: 28px;
+  min-width: 24px;
+  width: 24px;
   height: 22px;
   border-radius: 2px;
 }

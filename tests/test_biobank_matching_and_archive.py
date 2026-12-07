@@ -431,7 +431,8 @@ def test_matching_analytics_od_matrix_clustering_and_set_cover(tmp_path: Path) -
     from src.backend.services.biobank.matching_store import MatchingStore
     from src.figure_studio.data_bridge import parse_numeric_matrix_csv
 
-    assert SPOT_GRADE_TO_SCORE["CL"] == 4
+    assert SPOT_GRADE_TO_SCORE["CL"] == 5
+    assert SPOT_GRADE_TO_SCORE["+++"] == 4
     assert SPOT_GRADE_TO_SCORE["+/-"] == 1
     assert SPOT_GRADE_TO_SCORE["-"] == 0
 
@@ -797,5 +798,98 @@ def test_biobank_matching_routes_end_to_end(tmp_path: Path, monkeypatch: pytest.
     del_panel = client.delete(f"/api/biobank/panels/{panel_id}?cascade_assays=true")
     assert del_panel.status_code == 200
     assert del_panel.json()["success"] is True
+
+
+def test_coverage_and_genomic_bridge_species_classification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """按宿主种属分类返回覆盖率明细，且支持仅统计单一种属的覆盖率与测序进度。"""
+    from src.backend.services.biobank.matching_analytics import compute_coverage_and_set_cover
+    from src.backend.services.biobank.matching_store import MatchingStore
+
+    client, strain_mgr, seq_mgr, _storage = _create_isolated_biobank_app(tmp_path, monkeypatch)
+
+    strain_mgr.save_records_batch(
+        [
+            {
+                "id": "rec_p_sp1",
+                "name": "SMPS0001",
+                "sampleCode": "SMPS0001",
+                "species": "沙门氏菌噬菌体",
+                "sampleType": "Phage",
+                "sequenceType": "WGS",
+            },
+            {
+                "id": "rec_h_sm1",
+                "name": "SMBS0001",
+                "sampleCode": "SMBS0001",
+                "species": "沙门氏菌",
+                "sampleType": "Bacteria",
+                "sequenceType": "WGS",
+            },
+        ]
+    )
+    seq_mgr.save_sequence(
+        {
+            "id": "seq_p_sp1",
+            "sample_id": "rec_p_sp1",
+            "title": "SMPS0001_wgs",
+            "seq_type": "WGS",
+            "sequence": "ATGCGTACGT" * 20,
+        }
+    )
+    seq_mgr.save_sequence(
+        {
+            "id": "seq_h_sm1",
+            "sample_id": "rec_h_sm1",
+            "title": "SMBS0001_wgs",
+            "seq_type": "WGS",
+            "sequence": "ATGCGTACGT" * 20,
+        }
+    )
+
+    store = MatchingStore(db_path=strain_mgr.db_path)
+    store.upsert_assays_batch(
+        [
+            {"phage_sample_id": "rec_p_sp1", "phage_name": "SMPS0001", "host_strain_id": "rec_h_sm1", "host_name": "SMBS0001", "host_species": "沙门氏菌", "spot_grade": "CL", "lysis_score": 5},
+            {"phage_sample_id": "rec_p_sp1", "phage_name": "SMPS0001", "host_name": "SMBS0002", "host_species": "沙门氏菌", "spot_grade": "++", "lysis_score": 3},
+            {"phage_sample_id": "rec_p_sp1", "phage_name": "SMPS0001", "host_name": "SMBS0003", "host_species": "沙门氏菌", "spot_grade": "-", "lysis_score": 0},
+            {"phage_name": "HJPV0001", "host_name": "HJBV0001", "host_species": "副溶血弧菌", "spot_grade": "+++", "lysis_score": 4},
+            {"phage_name": "HJPV0001", "host_name": "HJBV0002", "host_species": "副溶血弧菌", "spot_grade": "-", "lysis_score": 0},
+        ]
+    )
+
+    all_report = compute_coverage_and_set_cover(store)
+    assert all_report["available_species"] == ["副溶血弧菌", "沙门氏菌"]
+    by_sp = {item["species"]: item for item in all_report["species_breakdown"]}
+    assert set(by_sp.keys()) == {"沙门氏菌", "副溶血弧菌"}
+    assert by_sp["沙门氏菌"]["total_hosts"] == 3
+    assert by_sp["沙门氏菌"]["covered_hosts_count"] == 2
+    assert by_sp["沙门氏菌"]["coverage_pct"] == pytest.approx(66.67, rel=1e-2)
+    assert by_sp["沙门氏菌"]["positive_assays"] == 2
+    assert by_sp["沙门氏菌"]["total_assays"] == 3
+    assert by_sp["副溶血弧菌"]["total_hosts"] == 2
+    assert by_sp["副溶血弧菌"]["covered_hosts_count"] == 1
+    assert by_sp["副溶血弧菌"]["coverage_pct"] == pytest.approx(50.0, rel=1e-2)
+
+    sm_resp = client.get("/api/biobank/matching/coverage?host_species=沙门氏菌")
+    assert sm_resp.status_code == 200
+    sm_data = sm_resp.json()
+    assert sm_data["host_species"] == "沙门氏菌"
+    assert sm_data["total_hosts"] == 3
+    assert sm_data["covered_hosts_count"] == 2
+    assert sm_data["available_species"] == ["副溶血弧菌", "沙门氏菌"]
+    assert len(sm_data["species_breakdown"]) == 2
+
+    bridge_resp = client.get("/api/biobank/matching/genomic-bridge?host_species=沙门氏菌")
+    assert bridge_resp.status_code == 200
+    bridge_data = bridge_resp.json()
+    assert bridge_data["host_species"] == "沙门氏菌"
+    assert bridge_data["summary"]["total_hosts"] == 3
+    assert bridge_data["summary"]["sequenced_hosts"] == 1
+    assert bridge_data["summary"]["total_phages"] == 1
+    assert bridge_data["summary"]["sequenced_phages"] == 1
+
 
     strain_mgr.cleanup()

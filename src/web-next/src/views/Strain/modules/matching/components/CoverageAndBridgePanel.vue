@@ -21,16 +21,18 @@ interface Props {
   selectedHostIds: string[]
   selectedPhageArtifact: ArtifactInput | null
   selectedHostArtifact: ArtifactInput | null
+  availableSpecies?: string[]
   hasAssayData: boolean
   loading?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
   loading: false,
+  availableSpecies: () => [],
 })
 
 const emit = defineEmits<{
-  (e: 'refresh-coverage', params: { minLysisScore: number; minEop: number }): void
+  (e: 'refresh-coverage', params: { minLysisScore: number; minEop: number; hostSpecies: string }): void
   (e: 'download-wet-dry', fmt: 'json' | 'tsv' | 'csv'): void
   (e: 'toggle-phage', sampleId: string): void
   (e: 'toggle-host', sampleId: string): void
@@ -38,8 +40,17 @@ const emit = defineEmits<{
   (e: 'go-connectors'): void
 }>()
 
+const selectedSpecies = ref<string>('')
 const minLysisScore = ref<number>(2)
 const minEop = ref<number>(0.01)
+
+const speciesOptions = computed(() => {
+  const fromReport = props.coverageReport?.available_species
+  if (Array.isArray(fromReport) && fromReport.length > 0) return fromReport
+  return props.availableSpecies || []
+})
+
+const speciesBreakdown = computed(() => props.coverageReport?.species_breakdown ?? [])
 
 const SAMPLE_WORKFLOW_TARGETS: WorkflowTargetModule[] = [
   'pan_genomics',
@@ -90,7 +101,13 @@ function recalculateCoverage(): void {
   emit('refresh-coverage', {
     minLysisScore: Number.isFinite(minLysisScore.value) ? minLysisScore.value : 2,
     minEop: Number.isFinite(minEop.value) ? minEop.value : 0.01,
+    hostSpecies: selectedSpecies.value,
   })
+}
+
+function selectCoverageSpecies(species: string): void {
+  selectedSpecies.value = selectedSpecies.value === species ? '' : species
+  recalculateCoverage()
 }
 </script>
 
@@ -119,8 +136,22 @@ function recalculateCoverage(): void {
           </div>
           <div class="threshold-bar">
             <label class="threshold-field">
+              <span>宿主种属</span>
+              <select
+                v-model="selectedSpecies"
+                class="wb-select"
+                data-testid="coverage-species-select"
+                @change="recalculateCoverage"
+              >
+                <option value="">全部种属</option>
+                <option v-for="sp in speciesOptions" :key="sp" :value="sp">
+                  {{ sp }}
+                </option>
+              </select>
+            </label>
+            <label class="threshold-field">
               <span>最低裂解分</span>
-              <input v-model.number="minLysisScore" type="number" min="0" max="4" step="1" class="wb-input num-sm" />
+              <input v-model.number="minLysisScore" type="number" min="0" max="5" step="1" class="wb-input num-sm" />
             </label>
             <label class="threshold-field">
               <span>最低 EOP</span>
@@ -154,6 +185,31 @@ function recalculateCoverage(): void {
           <div class="wb-kpi-card">
             <div class="kpi-label">难治菌株数</div>
             <div class="kpi-value warn-text">{{ coverageReport?.refractory_hosts?.length ?? 0 }}</div>
+          </div>
+        </div>
+
+        <!-- 宿主种属分类速览 -->
+        <div v-if="speciesBreakdown.length > 1" class="sub-block" data-testid="coverage-species-chips">
+          <h5 class="sub-title">按宿主种属切换试算</h5>
+          <div class="refractory-badges">
+            <button
+              type="button"
+              class="species-pill-btn"
+              :class="{ active: !selectedSpecies }"
+              @click="selectCoverageSpecies('')"
+            >
+              全部种属
+            </button>
+            <button
+              v-for="item in speciesBreakdown"
+              :key="item.species"
+              type="button"
+              class="species-pill-btn"
+              :class="{ active: selectedSpecies === item.species }"
+              @click="selectCoverageSpecies(item.species)"
+            >
+              {{ item.species }} · 覆盖 {{ item.coverage_pct }}% · 阳性 {{ item.positive_rate_pct }}%
+            </button>
           </div>
         </div>
 
@@ -496,5 +552,28 @@ function recalculateCoverage(): void {
   font-size: 0.72rem;
   color: #64748b;
   font-style: italic;
+}
+
+.species-pill-btn {
+  padding: 4px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  background: #ffffff;
+  color: #334155;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.species-pill-btn:hover {
+  border-color: #60a5fa;
+  color: #1d4ed8;
+}
+
+.species-pill-btn.active {
+  border-color: #2563eb;
+  background: #2563eb;
+  color: #ffffff;
 }
 </style>

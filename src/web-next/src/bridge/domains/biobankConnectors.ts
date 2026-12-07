@@ -227,6 +227,7 @@ export interface ConnectorSavePayload {
 export interface PushMatchingResult {
   ok?: boolean
   verified?: boolean
+  conflict?: boolean
   error_code?: string
   connector_id?: string
   run_id?: string
@@ -235,6 +236,13 @@ export interface PushMatchingResult {
   pushed_assay_count?: number
   matrix_phages?: number
   matrix_hosts?: number
+  remote_row_count?: number
+  local_row_count?: number
+  updated_cells?: number
+  detail_updated_cells?: number
+  matrix_updated_cells?: number
+  skipped_unchanged_cells?: number
+  force_overwritten?: boolean
   fingerprint?: string
   message?: string
   success?: boolean
@@ -516,6 +524,7 @@ export const biobankConnectorsDomain = {
       matrix_sheet_name?: string
       sync_matrix_sheet?: boolean
       verify_after_write?: boolean
+      force_overwrite?: boolean
     }
   ): Promise<PushMatchingResult> {
     return await apiPost<PushMatchingResult>(

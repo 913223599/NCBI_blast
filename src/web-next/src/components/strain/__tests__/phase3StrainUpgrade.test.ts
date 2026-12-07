@@ -33,7 +33,7 @@ const mockBridge = vi.hoisted(() => ({
 
 vi.mock('../../../bridge', () => ({
   getBridge: () => mockBridge,
-  onEvent: () => () => {},
+  onEvent: () => () => { },
 }))
 
 vi.mock('../../../composables/useConfirmDialog', () => ({
@@ -254,7 +254,7 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
 
     const csvRes = parseCSVContent(
       'name,species,titer,hostStrain,lifestyle,morphology,latentPeriod,burstSize,hostRange,containerType,codePassage,sequenceType\n' +
-        'T7-Like,Escherichia phage T7,1e9,E. coli BL21,Virulent,Podoviridae,15,200,E. coli,2mL tube,3,DNA'
+      'T7-Like,Escherichia phage T7,1e9,E. coli BL21,Virulent,Podoviridae,15,200,E. coli,2mL tube,3,DNA'
     )
     expect(csvRes.detectedType).toBe('Phage')
     expect(csvRes.records).toHaveLength(1)
@@ -359,8 +359,13 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
     })
     await flushPromises()
 
-    // 1. 宿主裂解谱 Tab：录入与删除
+    // 1. 宿主裂解谱 Tab：使用统一 0-5 等级口径录入并联动换算评分
     await wrapper.find('[data-testid="tab-assays"]').trigger('click')
+    const scoreSelect = wrapper.find('[data-testid="assay-score-select"]')
+    const scoreOptions = scoreSelect.findAll('option').map((opt) => opt.text())
+    expect(scoreOptions).toContain('5分 · CL（全裂解）')
+    expect(scoreOptions).toContain('0分 · -（无裂解）')
+    await scoreSelect.setValue('CL')
     await wrapper.find('[data-testid="assay-host-input"]').setValue('E. coli K12')
     await wrapper.find('[data-testid="assay-eop-input"]').setValue('0.92')
     await wrapper.find('[data-testid="assay-submit-btn"]').trigger('click')
@@ -369,6 +374,8 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
       expect.objectContaining({
         phage_sample_id: 'phage-1',
         host_name: 'E. coli K12',
+        spot_grade: 'CL',
+        lysis_score: 5,
         eop: 0.92,
       })
     )
@@ -416,6 +423,12 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
 
     const wrapper = mount(HostMatrixTool)
     await flushPromises()
+
+    const metricSelect = wrapper.find('[data-testid="strain-metric-select"]')
+    const metricTexts = metricSelect.findAll('option').map((opt) => opt.text())
+    expect(metricTexts).toContain('裂解评分 (0-5)')
+    expect(metricTexts.join('|')).not.toContain('0-3')
+    expect(metricTexts.join('|')).not.toContain('0-4')
 
     const textarea = wrapper.find('textarea.neo-textarea')
     expect((textarea.element as HTMLTextAreaElement).value).toBe('')

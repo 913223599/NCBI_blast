@@ -345,13 +345,21 @@ class BiobankGenomicBridge:
             }
         return result
 
-    def get_panel_genomic_bridge(self, panel_id: Optional[str] = None) -> Dict[str, Any]:
-        """汇总配型谱内全部噬菌体与宿主的基因组就绪情况及可关联配对统计。"""
+    def get_panel_genomic_bridge(
+        self,
+        panel_id: Optional[str] = None,
+        host_species: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """汇总配型谱内全部噬菌体与宿主的基因组就绪情况及可关联配对统计（支持按宿主种属筛选）。"""
+        from .matching_analytics import filter_assays_by_host_species
+
         store = MatchingStore(db_path=self.strain_db_path)
-        assays = store.list_assays(panel_id=panel_id, limit=50000)
+        all_assays = store.list_assays(panel_id=panel_id, limit=50000)
+        cleaned_species, assays = filter_assays_by_host_species(all_assays, host_species)
         if not assays:
             return {
                 "panel_id": panel_id,
+                "host_species": cleaned_species,
                 "phages": [],
                 "hosts": [],
                 "summary": {
@@ -446,6 +454,7 @@ class BiobankGenomicBridge:
 
         return {
             "panel_id": panel_id,
+            "host_species": cleaned_species,
             "phages": phages_out,
             "hosts": hosts_out,
             "summary": {

@@ -67,7 +67,7 @@ def _seed_matching_db(db_path: Path) -> str:
                 "host_name": "Vibrio A",
                 "host_species": "沙门氏菌",
                 "spot_grade": "CL",
-                "lysis_score": 4,
+                "lysis_score": 5,
                 "eop": 1.0,
                 "assay_date": "2026-12-06",
                 "operator": "LabUser",
@@ -98,6 +98,7 @@ class _FakeMatchingSheetDB:
         }
         self.clear_calls: List[Tuple[str, int, int, int, int]] = []
         self.freeze_calls: List[Tuple[str, int, int]] = []
+        self.batch_write_calls: List[Tuple[str, int]] = []
         self.wait_saved_calls = 0
 
     def list_sheets_live(self) -> List[Dict[str, Any]]:
@@ -189,6 +190,7 @@ class _FakeMatchingSheetDB:
         from src.backend.services.biobank.tencent_docs_sheet_db import SheetMutationResult
 
         target = next(s for s in self.sheets.values() if s["title"] == sheet_name)
+        self.batch_write_calls.append((sheet_name, len(updates)))
         for u in updates:
             if u.value is None or u.value == "":
                 target["cells"].pop((int(u.row), int(u.col)), None)
@@ -349,13 +351,15 @@ def test_matching_pull_sync_spot_grade_alignment_and_remote_delete_pruning(
     from src.backend.services.biobank.matching_sheet_sync import MATCHING_DETAIL_HEADERS
     from src.backend.services.biobank.matching_store import MatchingStore
     from src.backend.services.biobank.secret_store import BiobankSecretStore
-    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline, _SPOT_GRADE_SCORES
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline, _SPOT_GRADE_SCORES, _parse_assay_cell
 
+    assert _SPOT_GRADE_SCORES["CL"] == 5
     assert _SPOT_GRADE_SCORES["+++"] == 4
     assert _SPOT_GRADE_SCORES["++"] == 3
     assert _SPOT_GRADE_SCORES["+"] == 2
     assert _SPOT_GRADE_SCORES["±"] == 1
     assert _SPOT_GRADE_SCORES["-"] == 0
+    assert _parse_assay_cell("5") == {"spot_grade": None, "lysis_score": 5, "eop": None}
 
     db_path = tmp_path / "strain.db"
     _seed_matching_db(db_path)
@@ -472,3 +476,144 @@ def test_matching_online_routes_download_and_push(tmp_path: Path, monkeypatch: p
     body = push_resp.json()
     assert body["ok"] is True
     assert (tmp_path / "matching_sync.xlsx").is_file()
+
+
+def test_push_matching_diff_cell_writes_and_remote_conflict_guard(tmp_path: Path) -> None:
+    """推送前校验远端指纹防止多人覆盖，且仅写差异单元格并跳过未变更矩阵与表。"""
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.matching_sheet_sync import (
+        MATCHING_DETAIL_SHEET_NAME,
+        push_matching_to_remote,
+    )
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+
+    db_path = tmp_path / "strain.db"
+    panel_id = _seed_matching_db(db_path)
+
+    secret_store = BiobankSecretStore(tmp_path / ".secrets.json")
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=secret_store,
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    conn = pipeline.create_connector(
+        {
+            "plugin_id": "tencent_docs_browser",
+            "name": "腾讯文档-协同测试",
+            "target_type": "matching_assays",
+            "config": {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001", "profile_name": "default"},
+        }
+    )
+
+    fake_db = _FakeMatchingSheetDB()
+
+    @contextmanager
+    def fake_session_factory(*args: Any, **kwargs: Any):
+        del args, kwargs
+        yield fake_db
+
+    # 1. 首次推送全量建表
+    res1 = push_matching_to_remote(pipeline, conn["id"], panel_id=panel_id, session_factory=fake_session_factory)
+    assert res1["ok"] is True
+    assert res1["updated_cells"] > 0
+
+    # 2. 无变更再次推送：应 0 单元格写入且跳过 batch_set_cells
+    writes_before_noop = len(fake_db.batch_write_calls)
+    res2 = push_matching_to_remote(pipeline, conn["id"], panel_id=panel_id, session_factory=fake_session_factory)
+    assert res2["ok"] is True
+    assert res2["updated_cells"] == 0
+    assert res2["skipped_unchanged_cells"] > 0
+    assert len(fake_db.batch_write_calls) == writes_before_noop
+
+    # 3. 本地仅修改 1 条备注（矩阵不变化）：远端未被他人改过，应仅写 1 个差异单元格且跳过矩阵表
+    store = MatchingStore(db_path=db_path)
+    assays = store.list_assays(panel_id=panel_id)
+    beta = next(a for a in assays if a["phage_sample_id"] == "rec_phage_2")
+    store.upsert_assays_batch(
+        [
+            {
+                "id": beta["id"],
+                "phage_sample_id": beta["phage_sample_id"],
+                "host_strain_id": beta["host_strain_id"],
+                "host_name": beta["host_name"],
+                "spot_grade": beta["spot_grade"],
+                "lysis_score": beta["lysis_score"],
+                "notes": "本地新增备注",
+            }
+        ],
+        default_panel_id=panel_id,
+    )
+    res3 = push_matching_to_remote(pipeline, conn["id"], panel_id=panel_id, session_factory=fake_session_factory)
+    assert res3["ok"] is True
+    assert res3["detail_updated_cells"] == 1
+    assert res3["matrix_updated_cells"] == 0
+    assert res3["updated_cells"] == 1
+
+    # 4. 模拟同事直接改动远端在线表第 1 行点滴等级，且本地也改了一处 -> 必须触发冲突拦截
+    detail_sh = next(s for s in fake_db.sheets.values() if s["title"] == MATCHING_DETAIL_SHEET_NAME)
+    detail_sh["cells"][(1, 6)] = "++"
+    detail_sh["cells"][(1, 7)] = "3"
+    store.upsert_assays_batch(
+        [
+            {
+                "id": beta["id"],
+                "phage_sample_id": beta["phage_sample_id"],
+                "host_strain_id": beta["host_strain_id"],
+                "host_name": beta["host_name"],
+                "spot_grade": beta["spot_grade"],
+                "lysis_score": beta["lysis_score"],
+                "notes": "冲突前本地修改",
+            }
+        ],
+        default_panel_id=panel_id,
+    )
+    writes_before_conflict = len(fake_db.batch_write_calls)
+    conflict_res = push_matching_to_remote(
+        pipeline,
+        conn["id"],
+        panel_id=panel_id,
+        session_factory=fake_session_factory,
+    )
+    assert conflict_res["ok"] is False
+    assert conflict_res["conflict"] is True
+    assert conflict_res["error_code"] == "remote_conflict"
+    assert len(fake_db.batch_write_calls) == writes_before_conflict
+    assert detail_sh["cells"][(1, 6)] == "++"
+
+    # 5. 用户确认强制覆盖后，携带 force_overwrite=True 成功写入
+    forced_res = push_matching_to_remote(
+        pipeline,
+        conn["id"],
+        panel_id=panel_id,
+        force_overwrite=True,
+        session_factory=fake_session_factory,
+    )
+    assert forced_res["ok"] is True
+    assert forced_res["verified"] is True
+    assert forced_res["force_overwritten"] is True
+    assert detail_sh["cells"][(1, 6)] == "CL"
+
+    # 6. 首次接入（last_fingerprint 为空）但远端已有与本地不同的数据时，同样保护拦截
+    conn_new = pipeline.create_connector(
+        {
+            "plugin_id": "tencent_docs_browser",
+            "name": "腾讯文档-已有表防误覆盖",
+            "target_type": "matching_assays",
+            "config": {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0002", "profile_name": "default"},
+        }
+    )
+    detail_sh["cells"][(1, 6)] = "+"
+    detail_sh["cells"][(1, 7)] = "2"
+    guard_res = push_matching_to_remote(
+        pipeline,
+        conn_new["id"],
+        panel_id=panel_id,
+        session_factory=fake_session_factory,
+    )
+    assert guard_res["ok"] is False
+    assert guard_res["conflict"] is True
+    assert guard_res["error_code"] == "remote_conflict"

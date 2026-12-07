@@ -27,7 +27,7 @@ vi.mock('../../../composables/useConfirmDialog', () => ({
 import LysisLinkDialog from '../LysisLinkDialog.vue'
 import StrainListTable from '../list/StrainListTable.vue'
 import { useStrainStore, type StrainRecord } from '../../../stores/strain'
-import { SPOT_GRADE_SCORE_MAP, spotGradeToScore } from '../../../utils/lysisGrading'
+import { SPOT_GRADE_SCORE_MAP, scoreToSpotGrade, spotGradeToScore } from '../../../utils/lysisGrading'
 
 // 登记弹窗通过 <Teleport to="body"> 挂载，因此查询与交互需直接面向 document.body
 let activeDialog: ReturnType<typeof mount> | null = null
@@ -427,23 +427,28 @@ describe('噬菌体 ⇄ 菌株裂解关联联动弹窗', () => {
 
     await bodyClick('[data-testid="lysis-link-mode-brush"]')
     expect(bodyExists('[data-testid="lysis-link-brush-bar"]')).toBe(true)
+    expect(bodyExists('[data-testid="lysis-link-brush-palette"]')).toBe(true)
     // 画笔模式下由等级徽标代替复选框，避免与单击标记冲突
     expect(bodyExists('[data-testid="lysis-link-candidate-check-host-1"]')).toBe(false)
 
-    await bodySetValue('[data-testid="lysis-link-brush-grade"]', '+++')
+    // 先点橡皮擦激活，再点击任意等级色块应自动退出橡皮擦
+    await bodyClick('[data-testid="lysis-link-brush-erase"]')
+    expect(bodyEl('[data-testid="lysis-link-brush-erase"]').classList.contains('active')).toBe(true)
+    await bodyClick('[data-testid="lysis-link-brush-swatch-+++"]')
+    expect(bodyEl('[data-testid="lysis-link-brush-erase"]').classList.contains('active')).toBe(false)
     await pointerClickCard('host-1')
     const badgeOne = bodyEl('[data-testid="lysis-link-candidate-grade-host-1"]')
     expect(badgeOne.textContent).toContain('+++')
     expect(badgeOne.getAttribute('data-grade')).toBe('+++')
 
-    await bodySetValue('[data-testid="lysis-link-brush-grade"]', '-')
+    await bodyClick('[data-testid="lysis-link-brush-swatch--"]')
     await pointerClickCard('host-2')
     expect(bodyEl('[data-testid="lysis-link-candidate-grade-host-2"]').textContent).toContain('-')
     expect(bodyEl('[data-testid="lysis-link-candidate-grade-host-1"]').textContent).toContain('+++')
     expect(bodyEl('[data-testid="lysis-link-selected-count"]').textContent).toContain('2')
 
     // 重复标记以最新等级覆盖
-    await bodySetValue('[data-testid="lysis-link-brush-grade"]', '±')
+    await bodyClick('[data-testid="lysis-link-brush-swatch-±"]')
     await pointerClickCard('host-2')
     expect(bodyEl('[data-testid="lysis-link-candidate-grade-host-2"]').getAttribute('data-grade')).toBe('±')
 
@@ -481,7 +486,7 @@ describe('噬菌体 ⇄ 菌株裂解关联联动弹窗', () => {
     await flushPromises()
 
     await bodyClick('[data-testid="lysis-link-mode-brush"]')
-    await bodySetValue('[data-testid="lysis-link-brush-grade"]', 'CL')
+    await bodyClick('[data-testid="lysis-link-brush-swatch-CL"]')
 
     const grid = bodyEl('[data-testid="lysis-link-candidate-grid"]')
     grid.getBoundingClientRect = () => domRect(0, 0, 400, 300)
@@ -680,5 +685,129 @@ describe('LysisLinkDialog 键盘关闭与保存锁保护', () => {
       items: [],
     })
     await savePromise
+  })
+
+  it('裂解等级采用平铺画板色块（含橡皮擦），不再使用收起下拉菜单', async () => {
+    const strain = useStrainStore()
+    strain.records = [PHAGE, HOST_K12]
+    strain.serverTotalCount = 2
+    strain.openLysisLinkDialog({ recordId: 'phage-1', recordName: 'PHG-01', recordType: 'Phage' })
+    mountDialog()
+    await flushPromises()
+
+    // 默认裂解等级画板色块（6 档平铺）
+    expect(bodyExists('[data-testid="lysis-link-default-score"]')).toBe(false)
+    const defaultPalette = bodyEl('[data-testid="lysis-link-default-palette"]')
+    const defaultSwatches = Array.from(defaultPalette.querySelectorAll('button.grade-swatch'))
+    expect(defaultSwatches.map((btn) => btn.getAttribute('data-grade'))).toEqual([
+      'CL',
+      '+++',
+      '++',
+      '+',
+      '±',
+      '-',
+    ])
+    expect(defaultSwatches[0]?.textContent).toContain('5分')
+    expect(defaultSwatches[5]?.textContent).toContain('0分')
+
+    // 切换到画笔模式后平铺画板色块 + 橡皮擦，无收起下拉
+    await bodyClick('[data-testid="lysis-link-mode-brush"]')
+    expect(bodyExists('[data-testid="lysis-link-brush-grade"]')).toBe(false)
+    const brushPalette = bodyEl('[data-testid="lysis-link-brush-palette"]')
+    const brushSwatches = Array.from(brushPalette.querySelectorAll('button.grade-swatch[data-grade]'))
+    expect(brushSwatches).toHaveLength(6)
+    expect(bodyExists('[data-testid="lysis-link-brush-erase"]')).toBe(true)
+
+    expect(SPOT_GRADE_SCORE_MAP['CL']).toBe(5)
+    expect(scoreToSpotGrade(5)).toBe('CL')
+    expect(scoreToSpotGrade(4)).toBe('+++')
+  })
+
+  it('发起对象存在同种属目标时默认筛选对应种属，支持手动切换其他或全部种属', async () => {
+    const strain = useStrainStore()
+    const smHost = makeRecord({
+      id: 'sm-host-1',
+      name: 'SMBS0015',
+      sampleCode: 'SMBS0015',
+      sampleType: 'Bacteria',
+      species: '沙门氏菌',
+    })
+    const hjHost = makeRecord({
+      id: 'hj-host-1',
+      name: 'HJBV0001',
+      sampleCode: 'HJBV0001',
+      sampleType: 'Bacteria',
+      species: '副溶血弧菌',
+    })
+    const smPhage = makeRecord({
+      id: 'sm-phage-1',
+      name: 'SMPS0001',
+      sampleCode: 'SMPS0001',
+      sampleType: 'Phage',
+      species: '沙门氏菌噬菌体',
+    })
+    const hjPhage = makeRecord({
+      id: 'hj-phage-1',
+      name: 'HJPV0001',
+      sampleCode: 'HJPV0001',
+      sampleType: 'Phage',
+      species: '副溶血弧菌噬菌体',
+    })
+    const paPhage = makeRecord({
+      id: 'pa-phage-1',
+      name: 'QDPA0001',
+      sampleCode: 'QDPA0001',
+      sampleType: 'Phage',
+      species: '铜绿假单胞菌噬菌体',
+    })
+
+    strain.records = [smHost, hjHost, smPhage, hjPhage, paPhage]
+    strain.serverTotalCount = 5
+    mockBridge.listLysisLinks.mockResolvedValue({
+      success: true,
+      record_id: 'sm-host-1',
+      as_phage: [],
+      as_host: [],
+      count: 0,
+    })
+
+    // 1. 从沙门氏菌株 SMBS0015 发起：默认仅展示对应沙门氏菌噬菌体 SMPS0001
+    strain.openLysisLinkDialog({ recordId: 'sm-host-1', recordName: 'SMBS0015', recordType: 'Bacteria' })
+    mountDialog()
+    await flushPromises()
+
+    const speciesFilter = bodyEl<HTMLSelectElement>('[data-testid="lysis-link-species-filter"]')
+    expect(speciesFilter.value).toBe('沙门氏菌')
+    expect(bodyExists('[data-testid="lysis-link-candidate-check-sm-phage-1"]')).toBe(true)
+    expect(bodyExists('[data-testid="lysis-link-candidate-check-hj-phage-1"]')).toBe(false)
+    expect(bodyExists('[data-testid="lysis-link-candidate-check-pa-phage-1"]')).toBe(false)
+
+    // 2. 手动切换至其他种属（副溶血弧菌）
+    await bodySetValue('[data-testid="lysis-link-species-filter"]', '副溶血弧菌')
+    expect(bodyExists('[data-testid="lysis-link-candidate-check-hj-phage-1"]')).toBe(true)
+    expect(bodyExists('[data-testid="lysis-link-candidate-check-sm-phage-1"]')).toBe(false)
+
+    // 3. 一键切换全部种属
+    await bodyClick('[data-testid="lysis-link-show-all-species"]')
+    expect(bodyExists('[data-testid="lysis-link-candidate-check-sm-phage-1"]')).toBe(true)
+    expect(bodyExists('[data-testid="lysis-link-candidate-check-hj-phage-1"]')).toBe(true)
+    expect(bodyExists('[data-testid="lysis-link-candidate-check-pa-phage-1"]')).toBe(true)
+
+    // 4. 反向：从噬菌体 SMPS0001 发起，默认筛选对应沙门氏菌宿主
+    strain.closeLysisLinkDialog()
+    await flushPromises()
+    mockBridge.listLysisLinks.mockResolvedValue({
+      success: true,
+      record_id: 'sm-phage-1',
+      as_phage: [],
+      as_host: [],
+      count: 0,
+    })
+    strain.openLysisLinkDialog({ recordId: 'sm-phage-1', recordName: 'SMPS0001', recordType: 'Phage' })
+    await flushPromises()
+
+    expect(bodyEl<HTMLSelectElement>('[data-testid="lysis-link-species-filter"]').value).toBe('沙门氏菌')
+    expect(bodyExists('[data-testid="lysis-link-candidate-check-sm-host-1"]')).toBe(true)
+    expect(bodyExists('[data-testid="lysis-link-candidate-check-hj-host-1"]')).toBe(false)
   })
 })

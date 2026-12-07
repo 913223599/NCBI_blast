@@ -356,10 +356,29 @@ export function useConnectorsWorkspace() {
     presetTargetType.value = ''
   }
 
-  async function pushMatchingToConnector(connector: BiobankConnectorRecord): Promise<void> {
+  async function pushMatchingToConnector(
+    connector: BiobankConnectorRecord,
+    forceOverwrite = false
+  ): Promise<void> {
     pushingConnectorId.value = connector.id
     try {
-      const res = await getBridge().pushMatchingToConnector(connector.id, {})
+      const payload = forceOverwrite ? { force_overwrite: true } : {}
+      const res = await getBridge().pushMatchingToConnector(connector.id, payload)
+      if (!forceOverwrite && (res.error_code === 'remote_conflict' || res.conflict)) {
+        const ok = await confirmDialog.confirm({
+          title: '检测到远端在线表格有新改动',
+          message: `${res.message || '远端「配型明细」存在本地尚未拉取的变更。'} 建议先取消并点「立即检查并同步」合并；若确认本地为准，可强制覆盖远端。`,
+          confirmText: '仍以本地覆盖远端',
+          cancelText: '取消（先去拉取同步）',
+          danger: true,
+        })
+        if (ok) {
+          await pushMatchingToConnector(connector, true)
+        } else {
+          appStore.showNotification('已取消推送，请先点击「立即检查并同步」合并远端改动。', 'info')
+        }
+        return
+      }
       const err = hasBridgeError(res)
       if (err || res.ok === false) {
         appStore.showNotification(`推送配型表失败: ${res.message || err || '未知错误'}`, 'error')

@@ -283,10 +283,24 @@ export interface SetCoverStep {
   cumulative_coverage_pct: number
 }
 
+export interface SpeciesCoverageStat {
+  species: string
+  total_phages: number
+  total_hosts: number
+  covered_hosts_count: number
+  coverage_pct: number
+  total_assays: number
+  positive_assays: number
+  positive_rate_pct: number
+}
+
 export interface CoverageReportResponse {
   success?: boolean
   error?: string
   panel_id: string | null
+  host_species?: string | null
+  available_species?: string[]
+  species_breakdown?: SpeciesCoverageStat[]
   total_phages: number
   total_hosts: number
   total_assays?: number
@@ -296,14 +310,14 @@ export interface CoverageReportResponse {
   host_stats: HostCoverageStat[]
   refractory_hosts: HostCoverageStat[]
   recommended_set:
-    | SetCoverStep[]
-    | {
-        steps: SetCoverStep[]
-        phage_ids?: string[]
-        total_covered?: number
-        total_hosts?: number
-        coverage_pct?: number
-      }
+  | SetCoverStep[]
+  | {
+    steps: SetCoverStep[]
+    phage_ids?: string[]
+    total_covered?: number
+    total_hosts?: number
+    coverage_pct?: number
+  }
   total_covered?: number
   coverage_pct: number
 }
@@ -488,19 +502,24 @@ export const biobankMatchingDomain = {
 
   async getMatchingCoverage(params?: {
     panel_id?: string | null
+    host_species?: string | null
     min_lysis_score?: number
     min_eop?: number
   }): Promise<CoverageReportResponse> {
     const q = buildQuery({
       panel_id: params?.panel_id,
+      host_species: params?.host_species,
       min_lysis_score: params?.min_lysis_score,
       min_eop: params?.min_eop,
     })
     return await apiGet<CoverageReportResponse>(`/api/biobank/matching/coverage${q}`)
   },
 
-  async getMatchingGenomicBridge(panelId?: string | null): Promise<PanelGenomicBridgeResponse> {
-    const q = buildQuery({ panel_id: panelId })
+  async getMatchingGenomicBridge(
+    panelId?: string | null,
+    hostSpecies?: string | null
+  ): Promise<PanelGenomicBridgeResponse> {
+    const q = buildQuery({ panel_id: panelId, host_species: hostSpecies })
     return await apiGet<PanelGenomicBridgeResponse>(`/api/biobank/matching/genomic-bridge${q}`)
   },
 

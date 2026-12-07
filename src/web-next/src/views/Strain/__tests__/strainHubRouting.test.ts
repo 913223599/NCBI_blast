@@ -473,5 +473,125 @@ describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
     expect(overviewText).toContain('75%')
     expect(overviewText).toContain('8')
     analyticsFullW.unmount()
+
+    // 4.6 AnalyticsModule 按宿主种属分类展示及下拉筛选联动覆盖率与测序统计
+    vi.clearAllMocks()
+    mockGetMatchingCoverage.mockImplementation(async (params?: { host_species?: string | null }) => {
+      const sp = params?.host_species
+      if (sp === '沙门氏菌') {
+        return {
+          panel_id: null,
+          host_species: '沙门氏菌',
+          available_species: ['沙门氏菌', '副溶血弧菌'],
+          total_phages: 2,
+          total_hosts: 4,
+          total_assays: 8,
+          positive_assays: 6,
+          covered_hosts_count: 3,
+          total_covered: 3,
+          coverage_pct: 75,
+          phage_stats: [],
+          host_stats: [],
+          refractory_hosts: [],
+          recommended_set: [],
+          species_breakdown: [
+            {
+              species: '沙门氏菌',
+              total_phages: 2,
+              total_hosts: 4,
+              covered_hosts_count: 3,
+              coverage_pct: 75,
+              total_assays: 8,
+              positive_assays: 6,
+              positive_rate_pct: 75,
+            },
+            {
+              species: '副溶血弧菌',
+              total_phages: 2,
+              total_hosts: 6,
+              covered_hosts_count: 5,
+              coverage_pct: 83.33,
+              total_assays: 12,
+              positive_assays: 9,
+              positive_rate_pct: 75,
+            },
+          ],
+        }
+      }
+      return {
+        panel_id: null,
+        host_species: null,
+        available_species: ['沙门氏菌', '副溶血弧菌'],
+        total_phages: 4,
+        total_hosts: 10,
+        total_assays: 20,
+        positive_assays: 15,
+        covered_hosts_count: 8,
+        total_covered: 8,
+        coverage_pct: 80,
+        phage_stats: [],
+        host_stats: [],
+        refractory_hosts: [],
+        recommended_set: [],
+        species_breakdown: [
+          {
+            species: '沙门氏菌',
+            total_phages: 2,
+            total_hosts: 4,
+            covered_hosts_count: 3,
+            coverage_pct: 75,
+            total_assays: 8,
+            positive_assays: 6,
+            positive_rate_pct: 75,
+          },
+          {
+            species: '副溶血弧菌',
+            total_phages: 2,
+            total_hosts: 6,
+            covered_hosts_count: 5,
+            coverage_pct: 83.33,
+            total_assays: 12,
+            positive_assays: 9,
+            positive_rate_pct: 75,
+          },
+        ],
+      }
+    })
+    mockGetMatchingGenomicBridge.mockResolvedValue({
+      panel_id: null,
+      phages: [],
+      hosts: [],
+      summary: {
+        total_phages: 4,
+        sequenced_phages: 2,
+        total_hosts: 10,
+        sequenced_hosts: 5,
+        both_sequenced_pairs: 6,
+        total_assays: 20,
+      },
+    })
+
+    const analyticsSpeciesW = mount(AnalyticsModule, {
+      global: {
+        stubs: { StatisticsPanel: true },
+      },
+    })
+    await flushPromises()
+
+    const speciesSelect = analyticsSpeciesW.find('[data-testid="analytics-species-select"]')
+    expect(speciesSelect.exists()).toBe(true)
+    const breakdownTable = analyticsSpeciesW.find('[data-testid="analytics-species-breakdown"]')
+    expect(breakdownTable.exists()).toBe(true)
+    expect(breakdownTable.text()).toContain('沙门氏菌')
+    expect(breakdownTable.text()).toContain('83.33%')
+
+    await speciesSelect.setValue('沙门氏菌')
+    await flushPromises()
+
+    expect(mockGetMatchingCoverage).toHaveBeenCalledWith(
+      expect.objectContaining({ host_species: '沙门氏菌' })
+    )
+    expect(mockGetMatchingGenomicBridge).toHaveBeenCalledWith(null, '沙门氏菌')
+    analyticsSpeciesW.unmount()
   })
 })

@@ -187,6 +187,7 @@ class PushMatchingRequest(BaseModel):
     matrix_sheet_name: str = MATCHING_MATRIX_SHEET_NAME
     sync_matrix_sheet: bool = True
     verify_after_write: bool = True
+    force_overwrite: bool = False
 
 
 # ─── 插件市场与生命周期端点 ───────────────────────────────────
@@ -709,6 +710,7 @@ async def push_matching_to_connector(
             matrix_sheet_name=payload.matrix_sheet_name,
             sync_matrix_sheet=payload.sync_matrix_sheet,
             verify_after_write=payload.verify_after_write,
+            force_overwrite=payload.force_overwrite,
         )
         if res.get("ok"):
             await notify_biobank_sync_updated(

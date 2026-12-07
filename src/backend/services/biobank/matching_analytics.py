@@ -19,7 +19,7 @@ import numpy as np
 from ....core.bio_runtime.upgma import upgma_cluster_from_distance
 
 SPOT_GRADE_TO_SCORE: Dict[str, int] = {
-    "CL": 4,
+    "CL": 5,
     "+++": 4,
     "++": 3,
     "+": 2,
@@ -541,18 +541,107 @@ def _run_greedy_set_cover(
     }
 
 
+def _normalize_species_label(raw: Any) -> str:
+    text = str(raw or "").strip()
+    return text if text else "未标注种属"
+
+
+def filter_assays_by_host_species(
+    assays: Sequence[Dict[str, Any]],
+    host_species: Optional[str],
+) -> Tuple[Optional[str], List[Dict[str, Any]]]:
+    """按宿主物种（含“未标注种属”）过滤配型测定列表；空过滤词原样返回。"""
+    cleaned = str(host_species or "").strip() or None
+    if cleaned is None:
+        return None, list(assays)
+    if cleaned == "未标注种属":
+        return cleaned, [a for a in assays if not str(a.get("host_species") or "").strip()]
+    target_lower = cleaned.lower()
+    return cleaned, [
+        a for a in assays if str(a.get("host_species") or "").strip().lower() == target_lower
+    ]
+
+
+def _build_species_breakdown(
+    all_assays: Sequence[Mapping[str, Any]],
+    *,
+    min_lysis_score: int,
+    min_eop: float,
+) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """按宿主物种分组统计覆盖率、阳性配型率与参测噬菌体/宿主数。"""
+    raw_species: Set[str] = set()
+    by_species: Dict[str, List[Mapping[str, Any]]] = {}
+    for assay in all_assays:
+        raw_sp = str(assay.get("host_species") or "").strip()
+        if raw_sp:
+            raw_species.add(raw_sp)
+        label = raw_sp if raw_sp else "未标注种属"
+        by_species.setdefault(label, []).append(assay)
+
+    breakdown: List[Dict[str, Any]] = []
+    for sp_label, sp_assays in by_species.items():
+        phages: Set[str] = set()
+        hosts: Set[str] = set()
+        covered_hosts: Set[str] = set()
+        pair_map: Dict[Tuple[str, str], List[Mapping[str, Any]]] = {}
+        pos_assays = 0
+
+        for a in sp_assays:
+            pid = str(a.get("phage_sample_id") or "")
+            h_name = str(a.get("host_name") or "").strip()
+            phages.add(pid)
+            if h_name:
+                hosts.add(h_name)
+            pair_map.setdefault((pid, h_name), []).append(a)
+            if _is_cell_positive([a], min_lysis_score=min_lysis_score, min_eop=min_eop):
+                pos_assays += 1
+
+        for (_pid, h_name), cell_assays in pair_map.items():
+            if h_name and _is_cell_positive(cell_assays, min_lysis_score=min_lysis_score, min_eop=min_eop):
+                covered_hosts.add(h_name)
+
+        total_h = len(hosts)
+        total_a = len(sp_assays)
+        cov_cnt = len(covered_hosts)
+        breakdown.append(
+            {
+                "species": sp_label,
+                "total_phages": len(phages),
+                "total_hosts": total_h,
+                "covered_hosts_count": cov_cnt,
+                "coverage_pct": round((cov_cnt / total_h) * 100.0, 2) if total_h else 0.0,
+                "total_assays": total_a,
+                "positive_assays": pos_assays,
+                "positive_rate_pct": round((pos_assays / total_a) * 100.0, 2) if total_a else 0.0,
+            }
+        )
+
+    breakdown.sort(key=lambda item: (-int(item["total_hosts"]), str(item["species"])))
+    return sorted(raw_species), breakdown
+
+
 def compute_coverage_and_set_cover(
     store: AssayStoreProtocol,
     *,
     panel_id: Optional[str] = None,
+    host_species: Optional[str] = None,
     min_lysis_score: int = 2,
     min_eop: float = 0.01,
 ) -> Dict[str, Any]:
     """基于真实配型测定计算噬菌体覆盖度、难治宿主清单与贪心集合覆盖鸡尾酒推荐。"""
-    assays = store.list_assays(panel_id=panel_id, limit=50000)
+    all_assays = store.list_assays(panel_id=panel_id, limit=50000)
+    available_species, species_breakdown = _build_species_breakdown(
+        all_assays,
+        min_lysis_score=min_lysis_score,
+        min_eop=min_eop,
+    )
+    cleaned_species, assays = filter_assays_by_host_species(all_assays, host_species)
     if not assays:
         return {
             "panel_id": panel_id,
+            "host_species": cleaned_species,
+            "available_species": available_species,
+            "species_breakdown": species_breakdown,
             "min_lysis_score": min_lysis_score,
             "min_eop": min_eop,
             "total_phages": 0,
@@ -671,6 +760,9 @@ def compute_coverage_and_set_cover(
 
     return {
         "panel_id": panel_id,
+        "host_species": cleaned_species,
+        "available_species": available_species,
+        "species_breakdown": species_breakdown,
         "min_lysis_score": min_lysis_score,
         "min_eop": min_eop,
         "total_phages": len(row_ids),

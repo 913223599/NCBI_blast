@@ -2,7 +2,7 @@
 /**
  * AssayCellDrawer - 单格/单条配型测定记录编辑抽屉
  * 基于原生 <dialog> 实现侧滑抽屉，包含：
- * - 区块 A：点滴法与双层琼脂指标（点滴等级自动联动裂解分 0-4）
+ * - 区块 A：点滴法与双层琼脂指标（点滴等级自动联动裂解分 0-5）
  * - 区块 B：液体生长曲线 OD600（CSV 批量解析 / 逐行编辑 / 内联 SVG 曲线绘图 / AUC 与抑制率回写）
  * - 区块 C：本地实验原始资料归档（上传 / 缩略图预览 / 下载 / 确认删除）
  */
@@ -16,6 +16,7 @@ import { useConfirmDialog } from '../../../../../composables/useConfirmDialog'
 import { useAppStore } from '../../../../../stores/app'
 import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import { createLogger } from '../../../../../utils/logger'
+import { SPOT_GRADE_OPTIONS } from '../../../../../utils/lysisGrading'
 import { mapSpotGradeToScore, type EditingCellDraft } from '../composables/useMatchingWorkspace'
 
 const logger = createLogger('BiobankMatchingDrawer')
@@ -41,7 +42,6 @@ interface EditableOdRow {
   control_od: number | null
 }
 
-const SPOT_GRADES = ['', 'CL', '+++', '++', '+', '±', '-']
 const ASSAY_METHODS: Array<{ value: EditingCellDraft['assay_type']; label: string }> = [
   { value: 'spot', label: '点滴法 (Spot Test)' },
   { value: 'eop', label: '成斑效率 (EOP)' },
@@ -454,17 +454,19 @@ function formatFileSize(bytes: number): string {
                 @change="handleSpotGradeChange"
               >
                 <option value="">未选择</option>
-                <option v-for="g in SPOT_GRADES.slice(1)" :key="g" :value="g">{{ g }}</option>
+                <option v-for="opt in SPOT_GRADE_OPTIONS" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
               </select>
             </label>
 
             <label class="field-item">
-              <span class="field-label">裂解评分 (0-4)</span>
+              <span class="field-label">裂解评分 (0-5)</span>
               <input
                 v-model.number="draft.lysis_score"
                 type="number"
                 min="0"
-                max="4"
+                max="5"
                 step="1"
                 class="wb-input"
                 data-testid="lysis-score-input"

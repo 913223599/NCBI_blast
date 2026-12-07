@@ -16,6 +16,7 @@ import { useWorkflowBusStore, type WorkflowTargetModule } from '../../../stores/
 import { useConfirmDialog } from '../../../composables/useConfirmDialog'
 import type { StrainDeleteResult } from '../../../bridge/domains/settingsAndStrain'
 import { createLogger } from '../../../utils/logger'
+import { spotGradeToScore, type SpotGrade } from '../../../utils/lysisGrading'
 import { formatTiterScientific } from '../../../utils/titerFormat'
 
 const logger = createLogger('SampleDetail')
@@ -169,6 +170,7 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     host_name: '',
     host_species: '',
     assay_type: 'spot' as 'spot' | 'eop' | 'liquid',
+    spot_grade: '++' as SpotGrade,
     lysis_score: 3,
     eop: '',
     plaque_diameter_mm: '',
@@ -548,12 +550,14 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
       return Number.isFinite(parsed) ? parsed : null
     }
 
+    const resolvedScore = spotGradeToScore(newAssay.spot_grade) ?? 0
     const saved = await strain.saveHostAssay({
       phage_sample_id: props.record.id,
       host_name: hostName,
       host_species: newAssay.host_species.trim() || null,
       assay_type: newAssay.assay_type,
-      lysis_score: Number(newAssay.lysis_score) || 0,
+      spot_grade: newAssay.spot_grade,
+      lysis_score: resolvedScore,
       eop: toNum(newAssay.eop),
       plaque_diameter_mm: toNum(newAssay.plaque_diameter_mm),
       halo_diameter_mm: toNum(newAssay.halo_diameter_mm),
@@ -564,6 +568,8 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
       appStore.showNotification('宿主裂解谱记录已保存', 'success')
       newAssay.host_name = ''
       newAssay.host_species = ''
+      newAssay.spot_grade = '++'
+      newAssay.lysis_score = 3
       newAssay.eop = ''
       newAssay.plaque_diameter_mm = ''
       newAssay.halo_diameter_mm = ''
