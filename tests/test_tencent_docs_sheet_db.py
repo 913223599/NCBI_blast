@@ -3116,6 +3116,127 @@ def test_session_enter_does_not_require_menu_button_file_and_uses_extended_timeo
     assert fake_page.wait_fn_timeouts and max(fake_page.wait_fn_timeouts) >= 35000
 
 
+def test_session_enter_recovers_from_navigation_context_destroyed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+    from src.backend.services.biobank.connectors import tencent_docs_browser as td_mod
+    from src.backend.services.biobank import tencent_docs_sheet_db as db_mod
+
+    class _RedirectingPage:
+        def __init__(self) -> None:
+            self.url = "https://docs.qq.com/sheet/DExampleSheetId0001"
+            self.wait_fn_calls = 0
+            self.load_state_calls = 0
+
+        def set_default_timeout(self, ms: int) -> None:
+            del ms
+
+        def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 45000) -> None:
+            del url, wait_until, timeout
+
+        def wait_for_load_state(self, state: str = "domcontentloaded", timeout: int = 10000) -> None:
+            del state, timeout
+            self.load_state_calls += 1
+
+        def wait_for_function(self, js: str, timeout: int = 20000) -> None:
+            del timeout
+            self.wait_fn_calls += 1
+            # 确认不再因 URL 含 'auth' 误早退
+            assert "includes('auth')" not in js
+            if self.wait_fn_calls == 1:
+                raise RuntimeError("Page.evaluate: Execution context was destroyed, most likely because of a navigation")
+
+    fake_page = _RedirectingPage()
+
+    class _FakeCtx:
+        def __init__(self) -> None:
+            self.pages = [fake_page]
+
+        def close(self) -> None:
+            pass
+
+    class _FakePW:
+        def __enter__(self) -> "_FakePW":
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+    class _FakeLock:
+        def acquire(self, blocking: bool = True, timeout: float = 120.0) -> bool:
+            del blocking, timeout
+            return True
+
+        def release(self) -> None:
+            pass
+
+    conn = td_mod.TencentDocsBrowserConnector()
+    monkeypatch.setattr(conn, "get_login_status", lambda cfg: {"logged_in": True})
+    monkeypatch.setattr(conn, "get_profile_dir", lambda name="default": tmp_path)
+    monkeypatch.setattr(conn, "_ensure_browser_ready", lambda: {"chromium_complete": True})
+    monkeypatch.setattr(db_mod, "get_tencent_docs_profile_lock", lambda _dir: _FakeLock())
+    monkeypatch.setattr(td_mod, "_open_persistent_context", lambda *a, **kw: _FakeCtx())
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", SimpleNamespace(sync_playwright=lambda: _FakePW()))
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    with TencentDocsSheetDBSession(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        browser_connector=conn,
+        timeout_sec=45,
+    ) as db:
+        assert db._page is fake_page
+    assert fake_page.wait_fn_calls == 2
+    assert fake_page.load_state_calls >= 1
+
+
+def test_readonly_evaluate_retries_on_navigation_context_destroyed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _TransientNavPage(_FakeExtendedWriterPage):
+        def __init__(self) -> None:
+            super().__init__(
+                {
+                    "s_qdba": {
+                        "sheet_id": "s_qdba",
+                        "title": "QDBA",
+                        "index": 0,
+                        "row_count": 50,
+                        "col_count": 10,
+                        "cells": {(0, 0): "编号"},
+                    }
+                }
+            )
+            self.fail_once = {"list": True, "read": True}
+
+        def wait_for_load_state(self, state: str = "domcontentloaded", timeout: int = 10000) -> None:
+            del state, timeout
+
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            if "wm.getSheetList" in js and self.fail_once["list"]:
+                self.fail_once["list"] = False
+                raise RuntimeError("Page.evaluate: Execution context was destroyed, most likely because of a navigation")
+            if "maxNonEmptyRow" in js and self.fail_once["read"]:
+                self.fail_once["read"] = False
+                raise RuntimeError("Page.evaluate: Execution context was destroyed, most likely because of a navigation")
+            return super().evaluate(js, arg)
+
+    page = _TransientNavPage()
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    with TencentDocsSheetDBSession(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        allowed_sheet_names={"QDBA"},
+        page=page,
+    ) as db:
+        sheets = db.list_sheets_live()
+        assert len(sheets) == 1 and sheets[0]["title"] == "QDBA"
+        live = db.read_sheet_live("QDBA")
+        assert live["headers"] == ["编号"]
+
+
+
 
 
 

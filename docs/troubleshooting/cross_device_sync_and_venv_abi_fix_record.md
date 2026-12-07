@@ -51,3 +51,18 @@
 4. **验证结果**：
    - `ruff check` 与 `C901 <= 25`、`npx pyright`（0 errors, 0 warnings）全部通过。
    - `.\.venv\Scripts\python.exe -m pytest tests/test_headless_browser_manager.py tests/test_tencent_docs_sheet_db.py tests/test_runtime_self_healing.py -q`：**48 passed in 10.36s**。
+
+---
+
+## 5. 续修记录：腾讯文档进入会话与只读求值期导航重定向导致上下文销毁修复
+
+1. **现场问题与根因**（[tencent_docs_sheet_db.py](../../src/backend/services/biobank/tencent_docs_sheet_db.py)、[tests/test_tencent_docs_sheet_db.py](../../tests/test_tencent_docs_sheet_db.py)）：
+   - **现象**：腾讯文档企业版进页及读取表元信息阶段在部分鉴权/SSO 重定向完成前（URL 含 `auth` 等中间跳转参数或页面发生二次跳转），触发 `Page.evaluate: Execution context was destroyed, most likely because of a navigation`。
+   - **根因**：此前 `wait_for_function` 将 `href.includes('auth')` 视作登录页提前放行，使程序在跳转过程中继续调用 `page.evaluate`；且 `wait_for_function` 与只读 `page.evaluate` 均未捕获并等待导航重建新执行上下文。
+2. **修复方案**：
+   - 新增 `_is_navigation_context_error()`、`TencentDocsSheetDBSession._wait_page_dom_quietly()`、`_wait_spreadsheet_app_ready_on_enter()`（移除 `auth` 误早退，遇导航销毁自动等待新页面 DOM 稳定并延续剩余超时重试）与 `_eval_readonly()`（为只读 `page.evaluate` 提供最多 4 次导航上下文重建恢复重试）。
+   - 将 `list_sheets_live`、`_query_sheet_init_state`、`_is_sheet_ready`、`_probe_sheet_row_signature`、`read_cell_live`、`read_cells_batch_live`、`read_sheet_live` 统一切换为 `_eval_readonly()`；写操作 `_run_mutation` 保持单次执行红线不盲目重试。
+3. **验证结果**：
+   - `ruff check` 与 `ruff check --select C901 --config "lint.mccabe.max-complexity=25"`：全部通过。
+   - `npx pyright`：0 errors, 0 warnings, 0 informations。
+   - `.\.venv\Scripts\python.exe -m pytest tests/test_tencent_docs_sheet_db.py tests/test_biobank_preservation_workflow.py -q`：**52 passed in 12.45s**。

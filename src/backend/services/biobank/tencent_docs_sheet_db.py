@@ -37,6 +37,19 @@ _SHEET_ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
 _DEFAULT_MUTATION_TIMEOUT_MS = 25000
 _DEFAULT_READ_SCAN_LIMIT = 10000
 _TRAILING_EMPTY_STOP_ROWS = 150
+_UNSET = object()
+_NAV_CONTEXT_ERROR_MARKERS = (
+    "execution context was destroyed",
+    "most likely because of a navigation",
+    "cannot find context with specified id",
+    "frame was detached",
+)
+
+
+def _is_navigation_context_error(exc: Exception) -> bool:
+    """判断异常是否由页面跳转/重定向导致当前执行上下文销毁引起。"""
+    msg = str(exc or "").lower()
+    return any(marker in msg for marker in _NAV_CONTEXT_ERROR_MARKERS)
 
 _SAVE_ERROR_KEYWORDS = (
     "保存失败",
@@ -219,20 +232,7 @@ class TencentDocsSheetDBSession:
                 page.set_default_timeout(20000)
             page.goto(target_url, wait_until="domcontentloaded", timeout=self.timeout_sec * 1000)
             ready_timeout_ms = max(35000, int(self.timeout_sec * 1000))
-            page.wait_for_function(
-                """() => {
-                    const href = String(window.location?.href || '').toLowerCase();
-                    if (href.includes('passport') || href.includes('accounts.qq.com') || href.includes('/login') || href.includes('auth')) {
-                        return true;
-                    }
-                    const app = window.SpreadsheetApp;
-                    if (!app || !app.workbook || !app.behaviorApi) return false;
-                    const wm = app.workbook.worksheetManager;
-                    if (!wm || typeof wm.getSheetList !== 'function') return true;
-                    return (wm.getSheetList() || []).length > 0;
-                }""",
-                timeout=ready_timeout_ms,
-            )
+            self._wait_spreadsheet_app_ready_on_enter(page, ready_timeout_ms)
             time.sleep(0.2)
             if _is_login_gate_url(page.url):
                 raise PermissionError("腾讯文档会话已失效，需要重新扫码登录。")
@@ -267,6 +267,66 @@ class TencentDocsSheetDBSession:
                     self._profile_lock.release()
                 finally:
                     self._profile_lock = None
+
+    def _wait_page_dom_quietly(self, page: Any, timeout_ms: int = 10000) -> None:
+        wait_load = getattr(page, "wait_for_load_state", None)
+        if callable(wait_load):
+            try:
+                wait_load("domcontentloaded", timeout=timeout_ms)
+            except Exception as exc:
+                logger.debug("等待页面 DOM 加载完成忽略异常: %s", exc)
+
+    def _eval_readonly(
+        self,
+        page: Any,
+        js: str,
+        arg: Any = _UNSET,
+        *,
+        attempts: int = 4,
+    ) -> Any:
+        max_tries = max(1, int(attempts))
+        for attempt in range(max_tries):
+            try:
+                if arg is _UNSET:
+                    return page.evaluate(js)
+                return page.evaluate(js, arg)
+            except Exception as exc:
+                if attempt + 1 >= max_tries or not _is_navigation_context_error(exc):
+                    raise
+                logger.warning(
+                    "腾讯文档只读求值遇到页面导航上下文重建，等待稳定后重试 (%d/%d): %s",
+                    attempt + 1,
+                    max_tries - 1,
+                    exc,
+                )
+                self._wait_page_dom_quietly(page)
+                time.sleep(0.5)
+        raise RuntimeError("只读页面求值重试超限。")
+
+    def _wait_spreadsheet_app_ready_on_enter(self, page: Any, ready_timeout_ms: int) -> None:
+        deadline = time.monotonic() + max(5.0, float(ready_timeout_ms) / 1000.0)
+        wait_js = """() => {
+            const href = String(window.location?.href || '').toLowerCase();
+            if (href.includes('passport') || href.includes('accounts.qq.com') || href.includes('/login')) {
+                return true;
+            }
+            const app = window.SpreadsheetApp;
+            if (!app || !app.workbook || !app.behaviorApi) return false;
+            const wm = app.workbook.worksheetManager;
+            if (!wm || typeof wm.getSheetList !== 'function') return true;
+            return (wm.getSheetList() || []).length > 0;
+        }"""
+        while True:
+            rem_ms = max(2000, int((deadline - time.monotonic()) * 1000))
+            try:
+                page.wait_for_function(wait_js, timeout=rem_ms)
+                return
+            except Exception as exc:
+                if not _is_navigation_context_error(exc) or time.monotonic() >= deadline:
+                    raise
+                logger.warning("腾讯文档进页等待期发生导航重定向，等待新上下文就绪后继续: %s", exc)
+                self._wait_page_dom_quietly(page)
+                time.sleep(0.3)
 
     def _require_page(self) -> Any:
         if self._page is None:
@@ -304,7 +364,7 @@ class TencentDocsSheetDBSession:
                 hidden: sh.getSheetState ? sh.getSheetState() !== 0 && String(sh.getSheetState()).toLowerCase() !== 'visible' : false,
             }));
         }"""
-        raw = page.evaluate(js)
+        raw = self._eval_readonly(page, js)
         return list(raw or [])
 
     def _run_mutation(
@@ -475,7 +535,8 @@ class TencentDocsSheetDBSession:
     # ─── 实时直读 (Read) & 懒加载页签激活 ────────────────────────────────
 
     def _query_sheet_init_state(self, page: Any, sheet_name: str) -> Dict[str, Any]:
-        state = page.evaluate(
+        state = self._eval_readonly(
+            page,
             """({sheetName}) => {
                 const wb = window.SpreadsheetApp?.workbook;
                 const wm = wb?.worksheetManager;
@@ -494,7 +555,8 @@ class TencentDocsSheetDBSession:
 
     def _is_sheet_ready(self, page: Any, sheet_name: str, want_active: bool) -> bool:
         return bool(
-            page.evaluate(
+            self._eval_readonly(
+                page,
                 """({sheetName, wantActive}) => {
                     const wb = window.SpreadsheetApp?.workbook;
                     const wm = wb?.worksheetManager;
@@ -687,7 +749,7 @@ class TencentDocsSheetDBSession:
             }
             return {found: true, non_empty_rows: nonEmptyRows, last_row: lastRow, header_cols: headerCols};
         }"""
-        res = page.evaluate(js, {"sheetName": sheet_name})
+        res = self._eval_readonly(page, js, {"sheetName": sheet_name})
         if not isinstance(res, dict) or not res.get("found"):
             return (0, -1, 0)
         raw_last_row = res.get("last_row")
@@ -763,7 +825,7 @@ class TencentDocsSheetDBSession:
             const data = sh.getCellDataAtPosition(row, col);
             return {found: true, data: data || null};
         }"""
-        res = page.evaluate(js, {"sheetName": sheet_name, "row": int(row), "col": int(col)})
+        res = self._eval_readonly(page, js, {"sheetName": sheet_name, "row": int(row), "col": int(col)})
         if not res or not res.get("found"):
             raise KeyError(f"远端未找到工作表「{sheet_name}」")
         raw_val, fmt_val = _extract_cell_raw_and_formatted(res.get("data"))
@@ -804,7 +866,8 @@ class TencentDocsSheetDBSession:
             }));
             return {found: true, items};
         }"""
-        res = page.evaluate(
+        res = self._eval_readonly(
+            page,
             js,
             {"sheetName": sheet_name, "coords": [[r, c] for r, c in unique_coords]},
         )
@@ -930,7 +993,8 @@ class TencentDocsSheetDBSession:
                 formatted_grid: trimmedFmt,
             };
         }"""
-        res = page.evaluate(
+        res = self._eval_readonly(
+            page,
             js,
             {
                 "sheetName": sheet_name,
