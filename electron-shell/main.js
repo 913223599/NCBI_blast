@@ -382,6 +382,7 @@ const SENSITIVE_BASENAMES = new Set([
     'mail_config.json',
     'sangon_16s_config.json',
     '.biobank_secrets.json',
+    '.cloud_db_secrets.json',
 ]);
 const ALLOWED_WRITE_SUBDIRS = ['results', 'reports', 'data', 'temp'];
 

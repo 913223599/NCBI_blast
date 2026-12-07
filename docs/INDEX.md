@@ -27,6 +27,7 @@ docs/
 ## 1. 长期规范与架构基线 (`specs/`)
 
 - [specs/biobank_strain_coding_and_layout_spec.md](specs/biobank_strain_coding_and_layout_spec.md) — 实验室菌株库 4 位属码公式、来源标识、冻存盒号与人工排布规范
+- [specs/cloud_database_schema_and_indexes.md](specs/cloud_database_schema_and_indexes.md) — TiDB Cloud 单集群双库（`biobank`：细菌/病毒）表结构、同步协议 v2.1 与验收门禁规范
 - [specs/project_structure.md](specs/project_structure.md) — 工程全目录结构与模块职责基线快照
 - [specs/category_terms_deep_audit_report.md](specs/category_terms_deep_audit_report.md) — 全数据库功能分类术语深度审计报告
 
@@ -64,6 +65,8 @@ docs/
 - [records/engineering/code_quality_governance_p2_record.md](records/engineering/code_quality_governance_p2_record.md) — 代码质量 P2 级治理与结构收口留档
 - [records/engineering/readme_update_record.md](records/engineering/readme_update_record.md) — README 文档重构与目录更新留档
 - [records/engineering/storage_maintenance_panel.md](records/engineering/storage_maintenance_panel.md) — 设置页存储空间管理维护功能研发记录
+- [records/engineering/cloud_db_settings_config.md](records/engineering/cloud_db_settings_config.md) — 设置页云端数据库配置与只读连通性检测研发记录
+- [records/engineering/cloud_db_phase1_migrator.md](records/engineering/cloud_db_phase1_migrator.md) — TiDB Cloud 单集群双库 Phase 1 幂等迁移器、逻辑备份与一致性巡检研发记录
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 

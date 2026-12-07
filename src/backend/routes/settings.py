@@ -232,3 +232,163 @@ async def repair_settings_browser_env(req: Optional[BrowserEnvUpdateRequest] = N
         probe_launch=params.probe_launch,
         patch_config=patch_cfg or None,
     )
+
+
+# ─── 云端数据库配置与只读连通性测试 ──────────────────────────
+
+class CloudDbSaveRequest(BaseModel):
+    enabled: Optional[bool] = None
+    provider: Optional[str] = None
+    host: Optional[str] = None
+    port: Optional[int] = None
+    database: Optional[str] = None
+    username: Optional[str] = None
+    password: Optional[str] = None
+    clear_password: bool = False
+    ssl_mode: Optional[str] = None
+    ssl_ca_path: Optional[str] = None
+    connect_timeout_sec: Optional[int] = None
+    read_timeout_sec: Optional[int] = None
+    write_timeout_sec: Optional[int] = None
+    pool_size: Optional[int] = None
+    max_overflow: Optional[int] = None
+    pool_recycle_sec: Optional[int] = None
+    pool_pre_ping: Optional[bool] = None
+    retry_count: Optional[int] = None
+    note: Optional[str] = None
+
+
+class CloudDbTestRequest(CloudDbSaveRequest):
+    pass
+
+
+@router.get("/api/settings/cloud_databases")
+async def get_cloud_databases():
+    """读取全部云端数据库配置槽位（敏感密码严格脱敏）。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services import cloud_db_config_service as cloud_mod
+
+    return await run_in_threadpool(cloud_mod.get_cloud_db_config_service().list_profiles)
+
+
+@router.post("/api/settings/cloud_databases/{profile_id}")
+async def save_cloud_database(profile_id: str, req: CloudDbSaveRequest):
+    """保存指定槽位的云端数据库配置及隔离密码。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services import cloud_db_config_service as cloud_mod
+
+    payload = req.model_dump(exclude_unset=True)
+    try:
+        res = await run_in_threadpool(
+            cloud_mod.get_cloud_db_config_service().save_profile,
+            profile_id,
+            payload,
+        )
+        await broadcaster.broadcast("data_updated", {"module": "cloud_db_config"})
+        return res
+    except Exception as exc:
+        return {"success": False, "error": str(exc)}
+
+
+@router.post("/api/settings/cloud_databases/{profile_id}/test")
+async def test_cloud_database(profile_id: str, req: Optional[CloudDbTestRequest] = None):
+    """使用当前草稿或已存配置执行只读连通性测试。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services import cloud_db_config_service as cloud_mod
+
+    payload = req.model_dump(exclude_unset=True) if req is not None else None
+    try:
+        return await run_in_threadpool(
+            cloud_mod.get_cloud_db_config_service().test_connection,
+            profile_id,
+            payload,
+        )
+    except Exception as exc:
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.delete("/api/settings/cloud_databases/{profile_id}/secret")
+async def delete_cloud_database_secret(profile_id: str):
+    """清空指定云端数据库槽位已保存的密码。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services import cloud_db_config_service as cloud_mod
+
+    try:
+        res = await run_in_threadpool(
+            cloud_mod.get_cloud_db_config_service().clear_password,
+            profile_id,
+        )
+        await broadcaster.broadcast("data_updated", {"module": "cloud_db_config"})
+        return res
+    except Exception as exc:
+        return {"success": False, "error": str(exc)}
+
+
+# ─── 云端数据库表结构检查、幂等迁移与双库巡检 (Phase 1) ──────────
+
+
+class CloudDbMigrateRequest(BaseModel):
+    dry_run: bool = False
+    run_explain_checks: bool = True
+
+
+class CloudDbAuditRequest(BaseModel):
+    bacterial_db: str = "biobank_bacterial"
+    viral_db: str = "biobank_viral"
+
+
+@router.get("/api/settings/cloud_databases/{profile_id}/schema")
+async def inspect_cloud_database_schema(profile_id: str):
+    """检查指定云端数据库槽位的业务表结构与迁移版本状态。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import migrator as cloud_migrator
+
+    try:
+        return await run_in_threadpool(cloud_migrator.inspect_schema, profile_id)
+    except Exception as exc:
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/settings/cloud_databases/{profile_id}/migrate")
+async def migrate_cloud_database_schema(
+    profile_id: str,
+    req: Optional[CloudDbMigrateRequest] = None,
+):
+    """执行云端数据库幂等建表迁移（支持 Dry-Run 预览与 EXPLAIN 探查）。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import migrator as cloud_migrator
+
+    params = req or CloudDbMigrateRequest()
+    try:
+        res = await run_in_threadpool(
+            cloud_migrator.apply_migrations,
+            profile_id,
+            dry_run=params.dry_run,
+            run_explain_checks=params.run_explain_checks,
+        )
+        if not params.dry_run and isinstance(res, dict) and res.get("success") and res.get("ok"):
+            await broadcaster.broadcast("data_updated", {"module": "cloud_db_schema"})
+        return res
+    except Exception as exc:
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/settings/cloud_databases/{profile_id}/audit")
+async def audit_cloud_database_consistency(
+    profile_id: str,
+    req: Optional[CloudDbAuditRequest] = None,
+):
+    """执行细菌与病毒云库之间的跨库只读一致性巡检。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import backup_and_audit as cloud_audit
+
+    params = req or CloudDbAuditRequest()
+    try:
+        return await run_in_threadpool(
+            cloud_audit.run_consistency_audit,
+            profile_id,
+            bacterial_db=params.bacterial_db,
+            viral_db=params.viral_db,
+        )
+    except Exception as exc:
+        return {"success": False, "ok": False, "error": str(exc)}

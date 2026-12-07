@@ -58,6 +58,9 @@ FEATURE_MODULE_MAP: Dict[str, ImportSpec] = {
     "qrcode": "qrcode",
     "python-barcode": "barcode",
     "pylibdmtx": "pylibdmtx",
+    "PyMySQL": "pymysql",
+    "cryptography": "cryptography",
+    "certifi": "certifi",
 }
 
 # 分级可选重型/ML 与编译依赖：仅声明于 requirements-optional.txt，缺失不阻塞启动

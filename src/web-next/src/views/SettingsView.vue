@@ -10,6 +10,7 @@ import { useI18n } from '../locales'
 // 导入业务面板组件
 import AITranslationPanel from '../components/settings/AITranslationPanel.vue'
 import DatabasePanel from '../components/settings/DatabasePanel.vue'
+import CloudDbPanel from '../components/settings/CloudDbPanel.vue'
 import StoragePanel from '../components/settings/StoragePanel.vue'
 import SystemParamsPanel from '../components/settings/SystemParamsPanel.vue'
 import UserInterfacePanel from '../components/settings/UserInterfacePanel.vue'
@@ -22,6 +23,7 @@ const { t } = useI18n()
 const panels = computed(() => [
   { id: 'ai-translation', label: t('settings.panel.ai_translation') },
   { id: 'local-db', label: t('settings.panel.local_db') },
+  { id: 'cloud-db', label: t('settings.panel.cloud_db') },
   { id: 'storage', label: t('settings.panel.storage') },
   { id: 'system-params', label: t('settings.panel.system_params') },
   { id: 'user-interface', label: t('settings.panel.user_interface') },
@@ -59,6 +61,10 @@ const activePanel = ref('ai-translation')
             <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
             <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path>
             <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
+          </svg>
+          <!-- 2.5 云端数据库 -->
+          <svg v-else-if="panel.id === 'cloud-db'" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"></path>
           </svg>
           <!-- 3. 存储空间 -->
           <svg v-else-if="panel.id === 'storage'" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -101,6 +107,7 @@ const activePanel = ref('ai-translation')
     <div class="settings-content scroll-y">
       <AITranslationPanel v-if="activePanel === 'ai-translation'" />
       <DatabasePanel v-if="activePanel === 'local-db'" />
+      <CloudDbPanel v-if="activePanel === 'cloud-db'" />
       <StoragePanel v-if="activePanel === 'storage'" @navigate-panel="activePanel = $event" />
       <SystemParamsPanel v-if="activePanel === 'system-params'" />
       <UserInterfacePanel v-if="activePanel === 'user-interface'" />

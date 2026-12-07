@@ -13,6 +13,7 @@
 sangon_16s_config.json
 .sangon_mail_index.json
 .biobank_secrets.json
+.cloud_db_secrets.json
 *.auth
 *.token
 *.secret
@@ -251,6 +252,7 @@ src/test_shm.py
 !/scripts/lint_electron.mjs
 !/scripts/generate_app_icons.py
 !/scripts/maintain_tem_truth_dataset.py
+!/scripts/cloud_db_backup_and_audit.py
 !/scripts/maintenance/
 !/scripts/maintenance/*.py
 .lingma/rules/

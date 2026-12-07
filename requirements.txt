@@ -47,6 +47,11 @@ qrcode>=7.4.2
 python-barcode>=0.15.0
 pylibdmtx>=0.1.10
 
+# 云端数据库驱动与 TLS 证书校验（TiDB Cloud / MySQL 8.0）
+PyMySQL>=1.1.0
+cryptography>=42.0.0
+certifi>=2024.0.0
+
 # 注意: edlib 在 Windows 上没有预编译 wheel，必须本地 C++ 编译器才能安装，
 # 无编译环境时会导致整份依赖安装回滚。该包为可选依赖，已移入 requirements-optional.txt。
 # 缺失时 NGCS 会退化为近似兜底实现（可跑通但 consensus/polishing 比对结果不可信）。
