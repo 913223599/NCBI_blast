@@ -66,3 +66,18 @@
    - `ruff check` 与 `ruff check --select C901 --config "lint.mccabe.max-complexity=25"`：全部通过。
    - `npx pyright`：0 errors, 0 warnings, 0 informations。
    - `.\.venv\Scripts\python.exe -m pytest tests/test_tencent_docs_sheet_db.py tests/test_biobank_preservation_workflow.py -q`：**52 passed in 12.45s**。
+
+---
+
+## 6. 续修记录：写前 `behaviorApi` 就绪守卫与导航后应用等待加固
+
+1. **现场问题与根因**（[tencent_docs_sheet_db.py](../../src/backend/services/biobank/tencent_docs_sheet_db.py)、[tests/test_tencent_docs_sheet_db.py](../../tests/test_tencent_docs_sheet_db.py)）：
+   - **现象**：日志连续触发 7 次只读导航重连（`Execution context was destroyed`）后，写回阶段直接报 `Page.evaluate: TypeError: Cannot read properties of undefined (reading 'setRangeValue')`。
+   - **根因**：一是 `_eval_readonly()` 重试导航仅等待了 `domcontentloaded` 与 `0.5s` 而未重新等待新版页面 `SpreadsheetApp` 挂载完成；二是 `_run_mutation` 执行写入 JS 时直接访问 `window.SpreadsheetApp?.behaviorApi?.cellApi.setRangeValue(...)`，当遇到企业版二次刷新尚未加载完 `behaviorApi` 或当前扫码账号仅有只读查看权限时，未做就绪校验和权限区分即直接抛出 `undefined.setRangeValue` `TypeError`。
+2. **修复方案**：
+   - 强化 `_eval_readonly()`：捕获导航上下文销毁时记录 `url`，并在真实页面上自动调用 `_wait_spreadsheet_app_ready_on_enter(..., 15000)` 确保新页面 `SpreadsheetApp` 挂载后继续求值；在 `_wait_spreadsheet_app_ready_on_enter()` 中兼容只读态检测（避免只读账号进页死等）。
+   - 新增 `_ensure_behavior_api_ready(page, required_api, timeout_sec=12.0)`：在 `_run_mutation(..., required_api=...)` 及 `undo`/`redo` 前轮询确认目标写 API（`cellApi` / `sheetApi` / `dimensionApi` / `mergeApi` / `undoRedoApi`）已挂载并耐受中途导航；若持续缺失，按现场快照区分抛出登录失效或只读编辑权限不足的明确 `PermissionError` 并记录 `behavior_keys` 与 `url` 现场日志。
+3. **验证结果**：
+   - `ruff check` 与 `ruff check --select C901 --config "lint.mccabe.max-complexity=25"`：全部通过。
+   - `npx pyright`：0 errors, 0 warnings, 0 informations。
+   - `.\.venv\Scripts\python.exe -m pytest tests/test_tencent_docs_sheet_db.py tests/test_biobank_preservation_workflow.py -q`：**54 passed in 20.89s**。

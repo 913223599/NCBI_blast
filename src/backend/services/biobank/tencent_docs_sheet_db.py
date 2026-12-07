@@ -294,13 +294,16 @@ class TencentDocsSheetDBSession:
                 if attempt + 1 >= max_tries or not _is_navigation_context_error(exc):
                     raise
                 logger.warning(
-                    "腾讯文档只读求值遇到页面导航上下文重建，等待稳定后重试 (%d/%d): %s",
+                    "腾讯文档只读求值遇到页面导航上下文重建，等待稳定后重试 (%d/%d, url=%s): %s",
                     attempt + 1,
                     max_tries - 1,
+                    getattr(page, "url", ""),
                     exc,
                 )
                 self._wait_page_dom_quietly(page)
-                time.sleep(0.5)
+                if self._injected_page is None:
+                    self._wait_spreadsheet_app_ready_on_enter(page, 15000)
+                time.sleep(0.4)
         raise RuntimeError("只读页面求值重试超限。")
 
     def _wait_spreadsheet_app_ready_on_enter(self, page: Any, ready_timeout_ms: int) -> None:
@@ -311,10 +314,13 @@ class TencentDocsSheetDBSession:
                 return true;
             }
             const app = window.SpreadsheetApp;
-            if (!app || !app.workbook || !app.behaviorApi) return false;
+            if (!app || !app.workbook) return false;
             const wm = app.workbook.worksheetManager;
-            if (!wm || typeof wm.getSheetList !== 'function') return true;
-            return (wm.getSheetList() || []).length > 0;
+            if (wm && typeof wm.getSheetList === 'function' && (wm.getSheetList() || []).length === 0) {
+                return false;
+            }
+            const readonlyMode = Boolean(app.workbook.isReadOnly && app.workbook.isReadOnly());
+            return Boolean(app.behaviorApi || readonlyMode);
         }"""
         while True:
             rem_ms = max(2000, int((deadline - time.monotonic()) * 1000))
@@ -327,6 +333,60 @@ class TencentDocsSheetDBSession:
                 logger.warning("腾讯文档进页等待期发生导航重定向，等待新上下文就绪后继续: %s", exc)
                 self._wait_page_dom_quietly(page)
                 time.sleep(0.3)
+
+    def _ensure_behavior_api_ready(
+        self,
+        page: Any,
+        required_api: str,
+        *,
+        timeout_sec: float = 12.0,
+    ) -> None:
+        """在执行写操作前确认 `SpreadsheetApp.behaviorApi.<required_api>` 已就绪并区分只读权限。"""
+        probe_js = """({requiredApi}) => {
+            const __probeBehaviorApi = true;
+            const app = window.SpreadsheetApp;
+            const bapi = app?.behaviorApi;
+            const keys = bapi && typeof bapi === 'object' ? Object.keys(bapi) : [];
+            const ready = Boolean(__probeBehaviorApi && bapi && bapi[requiredApi]);
+            return {
+                ready,
+                has_app: Boolean(app),
+                has_workbook: Boolean(app?.workbook),
+                has_behavior_api: Boolean(bapi),
+                behavior_keys: keys,
+                url: String(window.location?.href || ''),
+            };
+        }"""
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        last_snap: Dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            try:
+                snap = page.evaluate(probe_js, {"requiredApi": required_api})
+                if isinstance(snap, dict):
+                    last_snap = snap
+                    if snap.get("ready"):
+                        return
+            except Exception as exc:
+                if not _is_navigation_context_error(exc):
+                    raise
+                self._wait_page_dom_quietly(page)
+            time.sleep(0.3)
+
+        url_now = str(last_snap.get("url") or getattr(page, "url", "") or "")
+        logger.warning(
+            "腾讯文档编辑接口 (%s) 未就绪: url=%s, snap=%s",
+            required_api,
+            url_now,
+            last_snap,
+        )
+        if _is_login_gate_url(url_now):
+            raise PermissionError("腾讯文档会话已失效，需要重新扫码登录。")
+        if last_snap.get("has_workbook") or last_snap.get("readonly_hint"):
+            raise PermissionError(
+                f"腾讯文档编辑接口 ({required_api}) 未就绪，当前扫码账号可能仅有只读查看权限"
+                "（请确认该账号拥有表格编辑权限后重试）。"
+            )
+        raise RuntimeError(f"腾讯文档编辑引擎 ({required_api}) 初始化超时，请稍后重试。")
 
     def _require_page(self) -> Any:
         if self._page is None:
@@ -376,12 +436,15 @@ class TencentDocsSheetDBSession:
         *,
         extra_guard_sheets: Optional[List[str]] = None,
         timeout_ms: int = _DEFAULT_MUTATION_TIMEOUT_MS,
+        required_api: Optional[str] = None,
     ) -> SheetMutationResult:
         self._assert_sheet_writable(sheet_name)
         for extra_name in extra_guard_sheets or []:
             self._assert_sheet_writable(extra_name)
 
         page = self._require_page()
+        if self._injected_page is None and required_api:
+            self._ensure_behavior_api_ready(page, required_api, timeout_sec=12.0)
         eval_js = _wrap_async_js_with_timeout(js, timeout_ms) if self._injected_page is None else js
         t0 = time.perf_counter()
         try:
@@ -462,6 +525,7 @@ class TencentDocsSheetDBSession:
                 "rowCount": int(row_count),
                 "colCount": int(col_count),
             },
+            required_api="sheetApi",
         )
 
     def rename_sheet(self, old_name: str, new_name: str) -> SheetMutationResult:
@@ -481,6 +545,7 @@ class TencentDocsSheetDBSession:
             js,
             {"sheetId": meta["sheet_id"], "newName": new_name},
             extra_guard_sheets=[old_name],
+            required_api="sheetApi",
         )
 
     def copy_sheet(self, source_name: str, new_name: str) -> SheetMutationResult:
@@ -501,6 +566,7 @@ class TencentDocsSheetDBSession:
             new_name,
             js,
             {"sheetId": meta["sheet_id"], "newSheetId": new_sheet_id, "newSheetName": new_name},
+            required_api="sheetApi",
         )
 
     def delete_sheet(self, sheet_name: str) -> SheetMutationResult:
@@ -518,6 +584,7 @@ class TencentDocsSheetDBSession:
             sheet_name,
             js,
             {"sheetId": meta["sheet_id"], "sheetIndex": meta["index"], "sheetName": sheet_name},
+            required_api="sheetApi",
         )
 
     def set_tab_color(self, sheet_name: str, rgb_hex: str) -> SheetMutationResult:
@@ -530,7 +597,13 @@ class TencentDocsSheetDBSession:
             const sh = wm.getSheetBySheetId(sheetId);
             return {ok: true, tab_color: sh?.getTabColor?.() || null};
         }"""
-        return self._run_mutation("set_tab_color", sheet_name, js, {"sheetId": meta["sheet_id"], "rgbHex": rgb_hex})
+        return self._run_mutation(
+            "set_tab_color",
+            sheet_name,
+            js,
+            {"sheetId": meta["sheet_id"], "rgbHex": rgb_hex},
+            required_api="sheetApi",
+        )
 
     # ─── 实时直读 (Read) & 懒加载页签激活 ────────────────────────────────
 
@@ -1066,6 +1139,7 @@ class TencentDocsSheetDBSession:
             sheet_name,
             js,
             {"sheetId": meta["sheet_id"], "rangeValues": payload_items},
+            required_api="cellApi",
         )
 
     def set_cell(self, sheet_name: str, row: int, col: int, value: Any) -> SheetMutationResult:
@@ -1081,6 +1155,7 @@ class TencentDocsSheetDBSession:
             sheet_name,
             js,
             {"sheetId": meta["sheet_id"], "rowIndex": int(row), "colIndex": int(col), "userEnterValue": value},
+            required_api="cellApi",
         )
         if res.ok:
             return res
@@ -1172,6 +1247,7 @@ class TencentDocsSheetDBSession:
                 "startCol": int(start_col),
                 "endCol": int(end_col),
             },
+            required_api="cellApi",
         )
 
     def append_rows(self, sheet_name: str, rows: List[List[Any]]) -> SheetMutationResult:
@@ -1309,6 +1385,7 @@ class TencentDocsSheetDBSession:
             sheet_name,
             js,
             {"sheetId": meta["sheet_id"], "direction": direction_code, "index": int(row_index), "count": int(count)},
+            required_api="dimensionApi",
         )
 
     def delete_rows(self, sheet_name: str, row_index: int, count: int = 1) -> SheetMutationResult:
@@ -1324,6 +1401,7 @@ class TencentDocsSheetDBSession:
             sheet_name,
             js,
             {"sheetId": meta["sheet_id"], "index": int(row_index), "count": int(count)},
+            required_api="dimensionApi",
         )
 
     def insert_cols(
@@ -1347,6 +1425,7 @@ class TencentDocsSheetDBSession:
             sheet_name,
             js,
             {"sheetId": meta["sheet_id"], "direction": direction, "index": int(col_index), "count": int(count)},
+            required_api="dimensionApi",
         )
 
     def delete_cols(self, sheet_name: str, col_index: int, count: int = 1) -> SheetMutationResult:
@@ -1362,6 +1441,7 @@ class TencentDocsSheetDBSession:
             sheet_name,
             js,
             {"sheetId": meta["sheet_id"], "index": int(col_index), "count": int(count)},
+            required_api="dimensionApi",
         )
 
     def set_freeze(self, sheet_name: str, row_count: int = 1, col_count: int = 0) -> SheetMutationResult:
@@ -1391,6 +1471,7 @@ class TencentDocsSheetDBSession:
             sheet_name,
             js,
             {"sheetId": meta["sheet_id"], "rowCount": int(row_count), "colCount": int(col_count)},
+            required_api="dimensionApi",
         )
 
     def merge_cells(
@@ -1427,6 +1508,7 @@ class TencentDocsSheetDBSession:
                 "startCol": int(start_col),
                 "endCol": int(end_col),
             },
+            required_api="mergeApi",
         )
 
     def unmerge_cells(
@@ -1462,10 +1544,13 @@ class TencentDocsSheetDBSession:
                 "startCol": int(start_col),
                 "endCol": int(end_col),
             },
+            required_api="mergeApi",
         )
 
     def undo(self) -> Dict[str, Any]:
         page = self._require_page()
+        if self._injected_page is None:
+            self._ensure_behavior_api_ready(page, "undoRedoApi", timeout_sec=6.0)
         return dict(
             page.evaluate(
                 """async () => {
@@ -1481,6 +1566,8 @@ class TencentDocsSheetDBSession:
 
     def redo(self) -> Dict[str, Any]:
         page = self._require_page()
+        if self._injected_page is None:
+            self._ensure_behavior_api_ready(page, "undoRedoApi", timeout_sec=6.0)
         return dict(
             page.evaluate(
                 """async () => {

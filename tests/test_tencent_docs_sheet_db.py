@@ -3236,6 +3236,117 @@ def test_readonly_evaluate_retries_on_navigation_context_destroyed(
         assert live["headers"] == ["编号"]
 
 
+def test_ensure_behavior_api_ready_waits_for_delayed_cell_api_and_survives_nav(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = {"n": 0}
+
+    class _DelayedBehaviorPage(_FakeExtendedWriterPage):
+        def __init__(self) -> None:
+            super().__init__(
+                {
+                    "s_qdba": {
+                        "sheet_id": "s_qdba",
+                        "title": "QDBA",
+                        "index": 0,
+                        "row_count": 20,
+                        "col_count": 10,
+                        "cells": {(0, 0): "编号"},
+                    }
+                }
+            )
+            self.url = "https://docs.qq.com/sheet/DExampleSheetId0001"
+
+        def wait_for_load_state(self, state: str = "domcontentloaded", timeout: int = 10000) -> None:
+            del state, timeout
+
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            if "__probeBehaviorApi" in js:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return {
+                        "ready": False,
+                        "has_app": True,
+                        "has_workbook": True,
+                        "has_behavior_api": True,
+                        "behavior_keys": ["sheetApi"],
+                        "url": self.url,
+                    }
+                if calls["n"] == 2:
+                    raise RuntimeError("Page.evaluate: Execution context was destroyed, most likely because of a navigation")
+                return {
+                    "ready": True,
+                    "has_app": True,
+                    "has_workbook": True,
+                    "has_behavior_api": True,
+                    "behavior_keys": ["sheetApi", "cellApi"],
+                    "url": self.url,
+                }
+            return super().evaluate(js, arg)
+
+    page = _DelayedBehaviorPage()
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    with TencentDocsSheetDBSession(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        allowed_sheet_names={"QDBA"},
+        page=page,
+    ) as db:
+        db._ensure_behavior_api_ready(page, "cellApi", timeout_sec=2.0)
+    assert calls["n"] == 3
+
+
+def test_ensure_behavior_api_ready_raises_clear_permission_error_when_readonly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _ReadonlyBehaviorPage(_FakeExtendedWriterPage):
+        def __init__(self) -> None:
+            super().__init__(
+                {
+                    "s_qdba": {
+                        "sheet_id": "s_qdba",
+                        "title": "QDBA",
+                        "index": 0,
+                        "row_count": 20,
+                        "col_count": 10,
+                        "cells": {(0, 0): "编号"},
+                    }
+                }
+            )
+            self.url = "https://docs.qq.com/sheet/DExampleSheetId0001"
+
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            if "__probeBehaviorApi" in js:
+                return {
+                    "ready": False,
+                    "has_app": True,
+                    "has_workbook": True,
+                    "has_behavior_api": False,
+                    "behavior_keys": [],
+                    "readonly_hint": True,
+                    "url": self.url,
+                }
+            return super().evaluate(js, arg)
+
+    page = _ReadonlyBehaviorPage()
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    # 使用可控递增时间保证及时超时
+    t = {"v": 0.0}
+
+    def _fake_monotonic() -> float:
+        t["v"] += 0.35
+        return t["v"]
+
+    monkeypatch.setattr("time.monotonic", _fake_monotonic)
+    with TencentDocsSheetDBSession(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        allowed_sheet_names={"QDBA"},
+        page=page,
+    ) as db:
+        with pytest.raises(PermissionError, match="只读|编辑权限"):
+            db._ensure_behavior_api_ready(page, "cellApi", timeout_sec=1.0)
+
+
+
 
 
 
