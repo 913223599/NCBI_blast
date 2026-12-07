@@ -108,6 +108,7 @@ export interface LabelPrintRecord {
   date?: string
   location?: string
   passage?: string
+  tube_order?: string
   tube_index?: number
   tube_total?: number
   tube_slot?: string

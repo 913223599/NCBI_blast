@@ -2282,4 +2282,337 @@ describe('3D 超低温冰箱数字孪生与交互测试套件', () => {
       geometryBuilders.disposeBag(bag)
     }
   })
+
+  it('31. 挪盒腾空与空盒位标签独立托管：释放物理盒标签不误删空槽标签且 rack.detailBag 零泄漏', async () => {
+    const createHeadless2dContextStub = (): CanvasRenderingContext2D => {
+      const target: Record<string, unknown> = {
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        createLinearGradient: () => ({ addColorStop: () => {} }),
+        createRadialGradient: () => ({ addColorStop: () => {} }),
+        measureText: (text: string) => ({ width: text.length * 10 }),
+      }
+      return new Proxy(target, {
+        get(obj, prop: string) {
+          if (prop in obj) return obj[prop]
+          return () => {}
+        },
+        set(obj, prop: string, val) {
+          obj[prop] = val
+          return true
+        },
+      }) as unknown as CanvasRenderingContext2D
+    }
+
+    const origGetContext = HTMLCanvasElement.prototype.getContext
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(function (this: HTMLCanvasElement, contextId: string, options?: unknown) {
+        if (contextId === '2d') {
+          return createHeadless2dContextStub()
+        }
+        return origGetContext.call(this, contextId, options)
+      })
+
+    const bag = geometryBuilders.createDisposableBag()
+    try {
+      const { freezers, records } = createDemoFreezers()
+      const f1 = freezers[0]!
+      const recordMap = new Map(records.map((r) => [r.id, r]))
+      const assets = geometryBuilders.createSharedFreezerAssets(bag)
+      const rig = geometryBuilders.buildFreezerUnit(f1, recordMap, bag, assets, { lazyInterior: true })
+      geometryBuilders.ensureFreezerInteriorBuilt(rig, assets, false)
+
+      const firstShelf = rig.shelves[0]!
+      const firstRack = firstShelf.racks[0]!
+      geometryBuilders.ensureRackDetailedDrawersBuilt(firstRack, assets, rig.drawerMap, rig.boxMap)
+      const firstDrawer = firstRack.drawers[0]!
+      const occupiedBox = firstDrawer.boxes.find((b) => b.hasStoredSamples)
+      const emptyBox = firstDrawer.boxes.find((b) => !b.hasStoredSamples)
+      expect(occupiedBox).toBeDefined()
+      expect(emptyBox).toBeDefined()
+
+      // 1) 为抽屉构建初始标签：空盒位应持有独立 emptyBayLabelMesh 且 overviewLabelDisposables 为空
+      geometryBuilders.ensureDrawerBoxLabelsBuilt(firstDrawer, firstRack.detailBag, null)
+      const initialEmptyLabel = emptyBox!.emptyBayLabelMesh
+      expect(initialEmptyLabel).not.toBeNull()
+      expect(emptyBox!.emptyBayLabelDisposables.length).toBeGreaterThan(0)
+      expect(emptyBox!.overviewLabelDisposables.length).toBe(0)
+
+      // 释放空盒位可能残留的物理标签不应销毁空位标记，也不应触发重复新建
+      geometryBuilders.releasePhysicalBoxLabels(emptyBox!)
+      geometryBuilders.ensureEmptyBayLabelBuilt(emptyBox!)
+      expect(emptyBox!.emptyBayLabelMesh).toBe(initialEmptyLabel)
+
+      // 2) 模拟在 3D 挪盒模式下对同一空槽位反复进行 10 轮“预放实体盒 -> 撤回腾空”
+      const bagTexBefore = firstRack.detailBag.textures.size
+      for (let round = 0; round < 10; round++) {
+        // 预放：展示物理盒与顶/侧标
+        geometryBuilders.ensureBoxOverviewLabelBuilt(emptyBox!, firstRack.detailBag)
+        expect(emptyBox!.overviewLabelMesh).not.toBeNull()
+        // 撤回/腾空：仅释放物理盒标并确保空位标
+        geometryBuilders.releasePhysicalBoxLabels(emptyBox!)
+        geometryBuilders.ensureEmptyBayLabelBuilt(emptyBox!)
+        expect(emptyBox!.overviewLabelMesh).toBeNull()
+        expect(emptyBox!.overviewLabelDisposables.length).toBe(0)
+      }
+      // rack.detailBag 不再强引用盒标纹理，零累积泄漏
+      expect(firstRack.detailBag.textures.size).toBe(bagTexBefore)
+
+      geometryBuilders.releaseFreezerInterior(rig)
+    } finally {
+      geometryBuilders.disposeBag(bag)
+      getContextSpy.mockRestore()
+    }
+  })
+
+  it('32. 渲染档位探测与流畅模式/高清模式分辨率与阴影策略解析及设置页开关持久化', async () => {
+    const {
+      isLowEndGpuRenderer,
+      normalizeFreezer3DRenderMode,
+      resolveFreezer3DRenderProfile,
+    } = await import('../renderProfile')
+    const { default: UserInterfacePanel } = await import('../../../../components/settings/UserInterfacePanel.vue')
+    const { useAppStore } = await import('../../../../stores/app')
+
+    expect(normalizeFreezer3DRenderMode('unknown')).toBe('auto')
+    expect(isLowEndGpuRenderer('Google SwiftShader', true, 8)).toBe(true)
+    expect(isLowEndGpuRenderer('Intel(R) UHD Graphics 620', true, 8)).toBe(true)
+    expect(isLowEndGpuRenderer('NVIDIA GeForce RTX 4060', true, 16)).toBe(false)
+    expect(isLowEndGpuRenderer('NVIDIA GeForce RTX 4060', false, 16)).toBe(true)
+
+    const lowEndDetected = {
+      isWebGL2: true,
+      maxAnisotropy: 16,
+      rendererName: 'Intel(R) UHD Graphics 620',
+      hardwareConcurrency: 4,
+      isLowEndGpu: true,
+      recommendedTier: 'performance' as const,
+    }
+    const highEndDetected = {
+      isWebGL2: true,
+      maxAnisotropy: 16,
+      rendererName: 'NVIDIA GeForce RTX 4060',
+      hardwareConcurrency: 16,
+      isLowEndGpu: false,
+      recommendedTier: 'quality' as const,
+    }
+
+    const autoLow = resolveFreezer3DRenderProfile('auto', lowEndDetected)
+    expect(autoLow.tier).toBe('performance')
+    expect(autoLow.pixelRatioCap).toBe(1)
+    expect(autoLow.antialias).toBe(false)
+    expect(autoLow.enableShadows).toBe(false)
+    expect(autoLow.enableContactShadowDecal).toBe(true)
+    expect(autoLow.enableEnvironmentMap).toBe(false)
+    expect(autoLow.enableSurfaceMaps).toBe(false)
+    expect(autoLow.useLightweightMaterials).toBe(true)
+    expect(autoLow.textureScale).toBe(0.5)
+    expect(autoLow.maxAnisotropy).toBe(2)
+    expect(autoLow.pulseMaxFps).toBe(24)
+
+    const autoHigh = resolveFreezer3DRenderProfile('auto', highEndDetected)
+    expect(autoHigh.tier).toBe('quality')
+    expect(autoHigh.pixelRatioCap).toBe(2)
+    expect(autoHigh.enableShadows).toBe(true)
+    expect(autoHigh.enableContactShadowDecal).toBe(false)
+    expect(autoHigh.textureScale).toBe(1)
+
+    const forcedQualityOnLow = resolveFreezer3DRenderProfile('quality', lowEndDetected)
+    expect(forcedQualityOnLow.tier).toBe('quality')
+    expect(forcedQualityOnLow.enableShadows).toBe(true)
+
+    const forcedPerfOnHigh = resolveFreezer3DRenderProfile('performance', highEndDetected)
+    expect(forcedPerfOnHigh.tier).toBe('performance')
+    expect(forcedPerfOnHigh.enableContactShadowDecal).toBe(true)
+
+    localStorage.removeItem('freezer3d_render_mode')
+    const wrapper = mount(UserInterfacePanel)
+    await flushPromises()
+
+    for (const btn of wrapper.findAll('button')) {
+      expect(btn.attributes('type')).toBe('button')
+    }
+
+    await wrapper.find('[data-testid="freezer3d-render-mode-performance"]').trigger('click')
+    await flushPromises()
+
+    const appStore = useAppStore()
+    expect(appStore.freezer3dRenderMode).toBe('performance')
+    expect(localStorage.getItem('freezer3d_render_mode')).toBe('performance')
+
+    wrapper.unmount()
+  })
+
+  it('33. 流畅模式下 sharedAssets 使用轻量材质与静态底座阴影贴图，并按 textureScale 缩减显存', async () => {
+    const { configureTextureRuntimeCapabilities, createBoxTopOverviewTexture, resetTextureRuntimeCapabilities } =
+      await import('../textureFactory')
+
+    const stubCtx = new Proxy(
+      {
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        createLinearGradient: () => ({ addColorStop: () => {} }),
+        createRadialGradient: () => ({ addColorStop: () => {} }),
+        measureText: (text: string) => ({ width: text.length * 10 }),
+      } as Record<string, unknown>,
+      {
+        get(obj, prop: string) {
+          if (prop in obj) return obj[prop]
+          return () => {}
+        },
+        set(obj, prop: string, val) {
+          obj[prop] = val
+          return true
+        },
+      },
+    ) as unknown as CanvasRenderingContext2D
+
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((() => stubCtx) as unknown as typeof HTMLCanvasElement.prototype.getContext)
+
+    const bag = geometryBuilders.createDisposableBag()
+    try {
+      configureTextureRuntimeCapabilities({ isWebGL2: true, maxAnisotropy: 2, textureScale: 0.5 })
+      const scaledTopTex = createBoxTopOverviewTexture('HJBV-AA', 10, 10, 18)
+      expect(scaledTopTex).not.toBeNull()
+      bag.textures.add(scaledTopTex!)
+      const img = scaledTopTex!.image as { width: number; height: number }
+      expect(img.width).toBe(512)
+      expect(img.height).toBe(320)
+
+      const assets = geometryBuilders.createSharedFreezerAssets(bag, {
+        useLightweightMaterials: true,
+        enableSurfaceMaps: false,
+        enableContactShadowDecal: true,
+      })
+      expect(assets.shellWhiteMat).toBeInstanceOf(THREE.MeshLambertMaterial)
+      expect(assets.stainlessMat).toBeInstanceOf(THREE.MeshLambertMaterial)
+      expect(assets.contactShadowMat).not.toBeNull()
+
+      const { freezers, records } = createDemoFreezers()
+      const recordMap = new Map(records.map((r) => [r.id, r]))
+      const rig = geometryBuilders.buildFreezerUnit(freezers[0]!, recordMap, bag, assets, { lazyInterior: true })
+      const hasContactPlane = rig.rootGroup.children.some(
+        (child) =>
+          child instanceof THREE.Mesh &&
+          child.geometry instanceof THREE.PlaneGeometry &&
+          child.material === assets.contactShadowMat,
+      )
+      expect(hasContactPlane).toBe(true)
+    } finally {
+      geometryBuilders.disposeBag(bag)
+      resetTextureRuntimeCapabilities()
+      getContextSpy.mockRestore()
+    }
+  })
+
+  it('34. setFreezers 数据变更重建场景时复用常驻 sharedAssets 且避免重复重建', async () => {
+    const createShaderStub = () => ({})
+    const fakeGl = {
+      MAX_TEXTURE_MAX_ANISOTROPY_EXT: 0x84ff,
+      MAX_SAMPLES: 4,
+      RENDERER: 0x1f01,
+      VERSION: 0x1f02,
+      SHADING_LANGUAGE_VERSION: 0x8b8c,
+      VENDOR: 0x1f00,
+      MAX_TEXTURE_SIZE: 0x0d33,
+      MAX_VERTEX_ATTRIBS: 0x8869,
+      MAX_VERTEX_UNIFORM_VECTORS: 0x8dfb,
+      MAX_FRAGMENT_UNIFORM_VECTORS: 0x8dfd,
+      MAX_VARYING_VECTORS: 0x8dfc,
+      MAX_TEXTURE_IMAGE_UNITS: 0x8872,
+      MAX_COMBINED_TEXTURE_IMAGE_UNITS: 0x8b4d,
+      MAX_VERTEX_TEXTURE_IMAGE_UNITS: 0x8b4c,
+      MAX_CUBE_MAP_TEXTURE_SIZE: 0x851c,
+      MAX_RENDERBUFFER_SIZE: 0x84e8,
+      MAX_VIEWPORT_DIMS: 0x0d3a,
+      ALIASED_LINE_WIDTH_RANGE: 0x846e,
+      ALIASED_POINT_SIZE_RANGE: 0x846d,
+      SAMPLES: 0x80a9,
+      getExtension: (name: string) =>
+        name === 'WEBGL_lose_context' ? { loseContext: () => {} } : null,
+      getParameter: (param: number) => {
+        if (param === 0x1f02) return 'WebGL 2.0'
+        if (param === 0x1f01) return 'Intel(R) UHD Graphics 620'
+        if (param === 0x0d3a || param === 0x846e || param === 0x846d) return new Float32Array([1, 4096])
+        return 16
+      },
+      getShaderPrecisionFormat: () => ({ rangeMin: 127, rangeMax: 127, precision: 23 }),
+      createShader: createShaderStub,
+      createProgram: createShaderStub,
+      createBuffer: createShaderStub,
+      createFramebuffer: createShaderStub,
+      createRenderbuffer: createShaderStub,
+      createTexture: createShaderStub,
+      createVertexArray: createShaderStub,
+      getShaderParameter: () => true,
+      getProgramParameter: () => true,
+      getContextAttributes: () => ({ alpha: true, antialias: false, depth: true, stencil: true }),
+      checkFramebufferStatus: () => 0x8cd5,
+      getError: () => 0,
+    }
+
+    const noopProxy = new Proxy(fakeGl, {
+      get(target, prop) {
+        if (prop in target) return (target as Record<string | symbol, unknown>)[prop]
+        return () => {}
+      },
+    }) as unknown as WebGL2RenderingContext
+
+    const origGetContext = HTMLCanvasElement.prototype.getContext
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(function (this: HTMLCanvasElement, contextId: string, options?: unknown) {
+        if (contextId === 'webgl2') {
+          return noopProxy
+        }
+        return origGetContext.call(this, contextId, options)
+      })
+
+    const { Freezer3DSceneController } = await import('../Freezer3DSceneController')
+    const host = document.createElement('div')
+    Object.defineProperty(host, 'clientWidth', { value: 800, configurable: true })
+    Object.defineProperty(host, 'clientHeight', { value: 600, configurable: true })
+
+    try {
+      const ctrl = new Freezer3DSceneController(host, {}, { renderMode: 'performance' })
+      expect(ctrl.getRenderProfile().tier).toBe('performance')
+      const internal = ctrl as unknown as {
+        sharedAssets: geometryBuilders.SharedFreezerAssets
+        freezerRigs: geometryBuilders.FreezerRig[]
+      }
+      const initialSharedAssets = internal.sharedAssets
+      expect(initialSharedAssets.shellWhiteMat).toBeInstanceOf(THREE.MeshLambertMaterial)
+
+      const { freezers, records } = createDemoFreezers()
+      ctrl.setFreezers(freezers, records)
+      const firstRigRef = internal.freezerRigs[0]
+      expect(firstRigRef).toBeDefined()
+      expect(internal.sharedAssets).toBe(initialSharedAssets)
+
+      // 模拟挪盒提交后样本位置更新导致拓扑签名变化并重绘冰箱阵列
+      const mutatedFreezers = structuredClone(freezers)
+      const boxA = mutatedFreezers[0]!.shelves[0]!.cabinets[0]!.drawers[0]!.boxes[0]!
+      if (boxA.positions[0]) {
+        boxA.positions[0].occupied = !boxA.positions[0].occupied
+      }
+      ctrl.setFreezers(mutatedFreezers, records)
+      expect(internal.freezerRigs[0]).not.toBe(firstRigRef)
+      expect(internal.sharedAssets).toBe(initialSharedAssets)
+
+      ctrl.dispose()
+    } finally {
+      getContextSpy.mockRestore()
+    }
+  })
 })

@@ -28,6 +28,7 @@ import {
   ensureBoxDetailsBuilt,
   ensureBoxOverviewLabelBuilt,
   ensureDrawerBoxLabelsBuilt,
+  ensureEmptyBayLabelBuilt,
   ensureFreezerInteriorBuilt,
   ensureRackDetailedDrawersBuilt,
   ensureRackDrawerLabelsBuilt,
@@ -38,6 +39,7 @@ import {
   releaseBoxOverviewLabels,
   releaseDrawerBoxLabels,
   releaseFreezerInterior,
+  releasePhysicalBoxLabels,
   releaseRackDetailedDrawers,
   updateBoxHighlightRing,
   updateBoxHoverGhostTube,
@@ -51,6 +53,12 @@ import {
   type SlotInstanceMeta,
 } from './geometryBuilders'
 import { configureTextureRuntimeCapabilities, createLabFloorTexture } from './textureFactory'
+import {
+  detectGpuHardwareProfile,
+  resolveFreezer3DRenderProfile,
+  type Freezer3DRenderMode,
+  type Freezer3DRenderProfile,
+} from './renderProfile'
 import type {
   Freezer3DCallbacks,
   Freezer3DRelocateOverlay,
@@ -74,6 +82,10 @@ interface CameraPreset {
   elevation: number
 }
 
+export interface Freezer3DControllerOptions {
+  renderMode?: Freezer3DRenderMode
+}
+
 export class Freezer3DSceneController {
   private container: HTMLElement
   private callbacks: Freezer3DCallbacks
@@ -85,6 +97,7 @@ export class Freezer3DSceneController {
   private staticBag: DisposableBag
   private freezerBag: DisposableBag
   private sharedAssets: SharedFreezerAssets
+  private renderProfile: Freezer3DRenderProfile
 
   private freezers: Freezer[] = []
   private recordMap: Map<string, StrainRecord> = new Map()
@@ -99,6 +112,8 @@ export class Freezer3DSceneController {
   private shadowNeedsUpdate = true
   private rafId: number | null = null
   private lastTimestamp = 0
+  private lastPulseRenderMs = 0
+  private idlePulseThrottle = false
   private elapsedSeconds = 0
   private resizeObserver: ResizeObserver | null = null
 
@@ -138,18 +153,28 @@ export class Freezer3DSceneController {
   private boundOnWheel: (ev: WheelEvent) => void
   private boundOnDblClick: () => void
 
-  constructor(container: HTMLElement, callbacks: Freezer3DCallbacks = {}) {
+  constructor(
+    container: HTMLElement,
+    callbacks: Freezer3DCallbacks = {},
+    options: Freezer3DControllerOptions = {},
+  ) {
     this.container = container
     this.callbacks = callbacks
     this.staticBag = createDisposableBag()
     this.freezerBag = createDisposableBag()
 
+    const preferredMode: Freezer3DRenderMode = options.renderMode ?? 'auto'
+    const preferPerformanceContext = preferredMode === 'performance'
+
     // 1. 先探测最佳可用 WebGL 上下文，避免老旧 GPU / 远程桌面在 Three.js 内反复创建失败
     const canvas = document.createElement('canvas')
-    const acquired = Freezer3DSceneController.acquireBestWebGLContext(canvas)
+    const acquired = Freezer3DSceneController.acquireBestWebGLContext(canvas, preferPerformanceContext)
     if (!acquired) {
       throw new Error('当前显卡或远程桌面环境暂不支持 WebGL 3D 渲染')
     }
+
+    const detectedGpu = detectGpuHardwareProfile(acquired.context)
+    this.renderProfile = resolveFreezer3DRenderProfile(preferredMode, detectedGpu)
 
     // 2. 浅亮医学实验室氛围场景
     this.scene = new THREE.Scene()
@@ -163,27 +188,36 @@ export class Freezer3DSceneController {
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       context: acquired.context,
-      antialias: acquired.isWebGL2,
-      powerPreference: acquired.isWebGL2 ? 'high-performance' : 'default',
+      antialias: this.renderProfile.antialias && acquired.isWebGL2,
+      powerPreference:
+        this.renderProfile.tier === 'quality' && acquired.isWebGL2 ? 'high-performance' : 'default',
     })
     const rendererIsWebGL2 = Boolean(this.renderer.capabilities?.isWebGL2 ?? acquired.isWebGL2)
     const maxAnisotropy =
       typeof this.renderer.capabilities?.getMaxAnisotropy === 'function'
         ? this.renderer.capabilities.getMaxAnisotropy()
         : 1
-    // 必须先按真实 GPU 能力配置纹理采样策略，再构建共享材质资产（避免 WebGL 1 下 NPOT 贴图触发反复降质重采样）
+    // 必须先按真实 GPU 能力与画质档位配置纹理采样策略，再构建常驻共享材质资产（避免挪盒或重建时重复生成）
     configureTextureRuntimeCapabilities({
       isWebGL2: rendererIsWebGL2,
-      maxAnisotropy,
+      maxAnisotropy: Math.min(this.renderProfile.maxAnisotropy, maxAnisotropy),
+      textureScale: this.renderProfile.textureScale,
     })
-    this.sharedAssets = createSharedFreezerAssets(this.freezerBag)
+    this.sharedAssets = createSharedFreezerAssets(this.staticBag, {
+      useLightweightMaterials: this.renderProfile.useLightweightMaterials,
+      enableSurfaceMaps: this.renderProfile.enableSurfaceMaps,
+      enableContactShadowDecal: this.renderProfile.enableContactShadowDecal,
+    })
 
     if (rendererIsWebGL2) {
-      // 恢复最高 2x DPR 渲染清晰度，同时依赖停帧与按需重绘控制功耗
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
-      this.renderer.shadowMap.enabled = true
+      this.renderer.setPixelRatio(
+        Math.min(window.devicePixelRatio || 1, this.renderProfile.pixelRatioCap),
+      )
+      this.renderer.shadowMap.enabled = this.renderProfile.enableShadows
       this.renderer.shadowMap.autoUpdate = false
-      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
+      if (this.renderProfile.enableShadows) {
+        this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
+      }
     } else {
       log.warn('检测到当前设备仅支持 WebGL 1（如老旧核显或远程桌面 Direct3D9Ex），已自动启用兼容渲染模式与 NPOT 贴图保护')
       this.renderer.setPixelRatio(1)
@@ -202,10 +236,10 @@ export class Freezer3DSceneController {
     this.sharedCavityLight = new THREE.PointLight('#e0f2fe', 0, 2.4, 1.5)
     this.scene.add(this.sharedCavityLight)
 
-    if (rendererIsWebGL2) {
+    if (rendererIsWebGL2 && this.renderProfile.enableEnvironmentMap) {
       this.setupEnvironmentReflection()
     }
-    this.setupLightingAndFloor(rendererIsWebGL2)
+    this.setupLightingAndFloor(rendererIsWebGL2 && this.renderProfile.enableShadows)
 
     // 2. 绑定事件回调（在构造函数体内赋值以满足 TS strictPropertyInitialization）与尺寸观察器
     this.boundOnPointerDown = this.handlePointerDown.bind(this)
@@ -241,10 +275,11 @@ export class Freezer3DSceneController {
   /** 预探测当前浏览器/驱动最佳 WebGL 上下文（优先 WebGL 2，无则一次性直接降级 WebGL 1） */
   private static acquireBestWebGLContext(
     canvas: HTMLCanvasElement,
+    preferPerformance = false,
   ): { context: WebGL2RenderingContext | WebGLRenderingContext; isWebGL2: boolean } | null {
     const gl2 = canvas.getContext('webgl2', {
-      antialias: true,
-      powerPreference: 'high-performance',
+      antialias: !preferPerformance,
+      powerPreference: preferPerformance ? 'default' : 'high-performance',
     })
     if (gl2) {
       return { context: gl2, isWebGL2: true }
@@ -256,6 +291,10 @@ export class Freezer3DSceneController {
       return { context: gl1 as WebGLRenderingContext, isWebGL2: false }
     }
     return null
+  }
+
+  getRenderProfile(): Freezer3DRenderProfile {
+    return this.renderProfile
   }
 
   /** 安全检测当前运行时是否支持 WebGL2/WebGL（jsdom 环境安全返回 false） */
@@ -460,7 +499,6 @@ export class Freezer3DSceneController {
     this.freezerRigs = []
     this.cachedDetailBoxes = []
     disposeBag(this.freezerBag)
-    this.sharedAssets = createSharedFreezerAssets(this.freezerBag)
 
     for (const freezer of freezers) {
       const rig = buildFreezerUnit(freezer, this.recordMap, this.freezerBag, this.sharedAssets, {
@@ -791,12 +829,14 @@ export class Freezer3DSceneController {
   }
 
   private wakeUp(): void {
+    this.idlePulseThrottle = false
     if (this.disposed || this.paused || this.rafId !== null) return
     this.lastTimestamp = performance.now()
     this.rafId = requestAnimationFrame(this.handleAnimationFrame)
   }
 
   private stopRaf(): void {
+    this.idlePulseThrottle = false
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId)
       this.rafId = null
@@ -807,16 +847,30 @@ export class Freezer3DSceneController {
     this.rafId = null
     if (this.disposed || this.paused) return
 
+    const pulseMinIntervalMs =
+      this.renderProfile.pulseMaxFps < 60 ? 1000 / this.renderProfile.pulseMaxFps : 0
+    if (
+      this.idlePulseThrottle &&
+      pulseMinIntervalMs > 0 &&
+      now - this.lastPulseRenderMs < pulseMinIntervalMs
+    ) {
+      this.rafId = requestAnimationFrame(this.handleAnimationFrame)
+      return
+    }
+
     const dt = Math.max(0, (now - this.lastTimestamp) / 1000)
     this.lastTimestamp = now
     this.elapsedSeconds += dt
 
     const settled = this.stepAnimations(dt)
     if (this.shadowNeedsUpdate) {
-      this.renderer.shadowMap.needsUpdate = true
+      if (this.renderProfile.enableShadows) {
+        this.renderer.shadowMap.needsUpdate = true
+      }
       this.shadowNeedsUpdate = false
     }
     this.renderer.render(this.scene, this.camera)
+    this.lastPulseRenderMs = now
 
     const activeDetails = this.getActiveBoxRig()?.details ?? null
     const needsPulseLoop =
@@ -832,6 +886,7 @@ export class Freezer3DSceneController {
       ) &&
       !this.reducedMotion
 
+    this.idlePulseThrottle = settled && needsPulseLoop && !needsDropLoop && pulseMinIntervalMs > 0
     if (!settled || needsPulseLoop || needsDropLoop) {
       this.rafId = requestAnimationFrame(this.handleAnimationFrame)
     }
@@ -1317,13 +1372,21 @@ export class Freezer3DSceneController {
                 ensureBoxOverviewLabelBuilt(boxRig, rack.detailBag)
               } else if (isVacatedSource) {
                 this.evictBoxDetailsFromCache(boxRig)
+                if (
+                  boxRig.labelMesh !== null ||
+                  boxRig.overviewLabelMesh !== null ||
+                  boxRig.overviewLabelDisposables.length > 0
+                ) {
+                  releasePhysicalBoxLabels(boxRig)
+                }
+                ensureEmptyBayLabelBuilt(boxRig)
                 boxRig.physicalGroup.visible = false
                 boxRig.emptyBayGroup.visible = true
               } else if (boxRig.hasStoredSamples) {
                 boxRig.physicalGroup.visible = true
                 boxRig.emptyBayGroup.visible = false
               } else {
-                // 未使用空盒位默认置空：仅在展开入库或动画期间临时显现物理实体盒，合盖归位后对称释放并复原空槽位
+                // 未使用空盒位默认置空：仅在展开入库或动画期间临时显现物理实体盒，合盖归位后仅释放物理盒标签并保留空槽标
                 const isEmptyBoxActive =
                   isTargetBox ||
                   boxRig.flyProgress > 0.0005 ||
@@ -1339,7 +1402,7 @@ export class Freezer3DSceneController {
                     boxRig.overviewLabelMesh !== null ||
                     boxRig.overviewLabelDisposables.length > 0
                   ) {
-                    releaseBoxOverviewLabels(boxRig)
+                    releasePhysicalBoxLabels(boxRig)
                   }
                   boxRig.physicalGroup.visible = false
                   boxRig.emptyBayGroup.visible = true

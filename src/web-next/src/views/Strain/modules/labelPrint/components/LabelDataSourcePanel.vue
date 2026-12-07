@@ -129,7 +129,8 @@ function onFileChange(ev: Event): void {
                   <th>名称</th>
                   <th>编号</th>
                   <th>孔位</th>
-                  <th>管序/代数</th>
+                  <th>代数</th>
+                  <th>管序</th>
                 </tr>
               </thead>
               <tbody>
@@ -139,6 +140,7 @@ function onFileChange(ev: Event): void {
                   <td class="mono">{{ rec.vial_id }}</td>
                   <td class="mono">{{ rec.location || '-' }}</td>
                   <td>{{ rec.passage || '-' }}</td>
+                  <td>{{ rec.tube_order || '-' }}</td>
                 </tr>
               </tbody>
             </table>

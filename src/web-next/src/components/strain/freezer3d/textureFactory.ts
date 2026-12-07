@@ -11,6 +11,7 @@ const FONT_MONO = '"Consolas", "Segoe UI", "Microsoft YaHei", monospace'
 
 let runtimeIsWebGL2 = true
 let runtimeMaxAnisotropy = 16
+let runtimeTextureScale = 1
 
 /** 判断纹理边长是否为 2 的幂（WebGL 1 仅对 POT 贴图原生支持 Mipmap 与 RepeatWrapping） */
 export function isPowerOfTwo(value: number): boolean {
@@ -18,20 +19,24 @@ export function isPowerOfTwo(value: number): boolean {
   return n > 0 && (n & (n - 1)) === 0
 }
 
-/** 根据当前渲染器真实 WebGL 能力配置纹理采样策略 */
+/** 根据当前渲染器真实 WebGL 能力及画质档位配置纹理采样策略 */
 export function configureTextureRuntimeCapabilities(options: {
   isWebGL2: boolean
   maxAnisotropy?: number
+  textureScale?: number
 }): void {
   runtimeIsWebGL2 = Boolean(options.isWebGL2)
   const cap = Number(options.maxAnisotropy)
   runtimeMaxAnisotropy = Number.isFinite(cap) && cap >= 1 ? Math.min(16, Math.trunc(cap)) : 1
+  const scale = Number(options.textureScale)
+  runtimeTextureScale = Number.isFinite(scale) ? Math.max(0.5, Math.min(1, scale)) : 1
 }
 
 /** 恢复纹理采样能力到默认状态（仅供单元测试隔离调用） */
 export function resetTextureRuntimeCapabilities(): void {
   runtimeIsWebGL2 = true
   runtimeMaxAnisotropy = 16
+  runtimeTextureScale = 1
 }
 
 function shouldDisableMipmapsForSize(width: number, height: number): boolean {
@@ -59,6 +64,21 @@ function createCanvas2D(width: number, height: number): CanvasSurface | null {
     return null
   }
   return { canvas, ctx }
+}
+
+/** 按当前渲染档位缩放比例创建动态 UI/标签 Canvas，并自动设置等比坐标系变换 */
+function createScaledCanvas2D(logicalWidth: number, logicalHeight: number): CanvasSurface | null {
+  if (runtimeTextureScale >= 0.99) {
+    return createCanvas2D(logicalWidth, logicalHeight)
+  }
+  const scaledW = Math.max(4, Math.round((logicalWidth * runtimeTextureScale) / 2) * 2)
+  const scaledH = Math.max(4, Math.round((logicalHeight * runtimeTextureScale) / 2) * 2)
+  const surface = createCanvas2D(scaledW, scaledH)
+  if (!surface) return null
+  if (surface.ctx && typeof surface.ctx.scale === 'function') {
+    surface.ctx.scale(scaledW / logicalWidth, scaledH / logicalHeight)
+  }
+  return surface
 }
 
 function createDeterministicRng(initialSeed: number): () => number {
@@ -252,7 +272,7 @@ export function createFreezerLcdTexture(
 ): THREE.CanvasTexture | null {
   const width = 1024
   const height = 512
-  const surface = createCanvas2D(width, height)
+  const surface = createScaledCanvas2D(width, height)
   if (!surface) return null
   const { canvas, ctx } = surface
 
@@ -442,7 +462,7 @@ export function createRackLabelTexture(
 ): THREE.CanvasTexture | null {
   const width = 512
   const height = 128
-  const surface = createCanvas2D(width, height)
+  const surface = createScaledCanvas2D(width, height)
   if (!surface) return null
   const { canvas, ctx } = surface
 
@@ -504,7 +524,7 @@ export function createBoxLabelTexture(
 ): THREE.CanvasTexture | null {
   const width = 1024
   const height = 384
-  const surface = createCanvas2D(width, height)
+  const surface = createScaledCanvas2D(width, height)
   if (!surface) return null
   const { canvas, ctx } = surface
 
@@ -656,7 +676,7 @@ export function createLabFloorTexture(): THREE.CanvasTexture | null {
 export function createInnerDoorBadgeTexture(label: string): THREE.CanvasTexture | null {
   const width = 256
   const height = 128
-  const surface = createCanvas2D(width, height)
+  const surface = createScaledCanvas2D(width, height)
   if (!surface) return null
   const { canvas, ctx } = surface
 
@@ -730,7 +750,7 @@ export function createDrawerLabelTexture(
 ): THREE.CanvasTexture | null {
   const width = 512
   const height = 144
-  const surface = createCanvas2D(width, height)
+  const surface = createScaledCanvas2D(width, height)
   if (!surface) return null
   const { canvas, ctx } = surface
 
@@ -809,7 +829,7 @@ export function createBoxTopOverviewTexture(
 ): THREE.CanvasTexture | null {
   const width = 1024
   const height = 640
-  const surface = createCanvas2D(width, height)
+  const surface = createScaledCanvas2D(width, height)
   if (!surface) return null
   const { canvas, ctx } = surface
 
@@ -880,7 +900,7 @@ export function createBoxCoordRulerTexture(
   const count = Math.max(1, labels.length)
   const width = horizontal ? 1024 : 128
   const height = horizontal ? 128 : 1024
-  const surface = createCanvas2D(width, height)
+  const surface = createScaledCanvas2D(width, height)
   if (!surface) return null
   const { canvas, ctx } = surface
 
@@ -1065,7 +1085,7 @@ export function createPowderCoatBumpMap(): THREE.CanvasTexture | null {
 export function createEmptyBaySlotTexture(boxName: string): THREE.CanvasTexture | null {
   const width = 256
   const height = 160
-  const surface = createCanvas2D(width, height)
+  const surface = createScaledCanvas2D(width, height)
   if (!surface) return null
   const { canvas, ctx } = surface
 
@@ -1097,6 +1117,29 @@ export function createEmptyBaySlotTexture(boxName: string): THREE.CanvasTexture 
     ctx.fillStyle = '#64748b'
     ctx.font = `600 15px ${FONT_UI}`
     ctx.fillText('空位 · 点击入库', width / 2, height * 0.72)
+  }
+
+  return finalizeTexture(canvas, false)
+}
+
+/** 绘制静态底座接触阴影贴图（256x256，流畅模式下替代实时阴影 Pass） */
+export function createContactShadowTexture(): THREE.CanvasTexture | null {
+  const size = 256
+  const surface = createCanvas2D(size, size)
+  if (!surface) return null
+  const { canvas, ctx } = surface
+
+  if (ctx) {
+    ctx.clearRect(0, 0, size, size)
+    const cx = size / 2
+    const cy = size / 2
+    const grad = ctx.createRadialGradient(cx, cy, size * 0.14, cx, cy, size * 0.5)
+    grad.addColorStop(0, 'rgba(15, 23, 42, 0.36)')
+    grad.addColorStop(0.55, 'rgba(15, 23, 42, 0.18)')
+    grad.addColorStop(0.85, 'rgba(15, 23, 42, 0.05)')
+    grad.addColorStop(1, 'rgba(15, 23, 42, 0)')
+    ctx.fillStyle = grad
+    ctx.fillRect(0, 0, size, size)
   }
 
   return finalizeTexture(canvas, false)

@@ -294,6 +294,7 @@ export interface LabelPrintJob {
   tube_count: number
   storage_date: string
   original_code: string
+  passage?: string
   host?: string
   phage_original_code?: string
   initial_host_code?: string

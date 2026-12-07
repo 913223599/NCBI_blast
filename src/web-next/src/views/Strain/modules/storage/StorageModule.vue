@@ -21,10 +21,21 @@ import { useI18n } from '../../../../locales'
 import { useStrainStore, type StrainRecord } from '../../../../stores/strain'
 import { parseTubeSlotLabels } from '../../../../stores/strain/freezerNaming'
 
+const STORAGE_SIDEBAR_COLLAPSED_KEY = 'storage_sidebar_collapsed'
+
+function readInitialSidebarCollapsed(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(STORAGE_SIDEBAR_COLLAPSED_KEY) === 'true'
+  } catch {
+    return false
+  }
+}
+
 const { t } = useI18n()
 const strain = useStrainStore()
 
 const viewMode = ref<'3d' | '2d'>('3d')
+const sidebarCollapsed = ref<boolean>(readInitialSidebarCollapsed())
 const showAddDialog = ref(false)
 const showShortcutsHelp = ref(false)
 const showClaimLegacyModal = ref(false)
@@ -58,6 +69,17 @@ const freezerDetailRef = ref<InstanceType<typeof FreezerDetailPanel> | null>(nul
 const freezer3dStageRef = ref<InstanceType<typeof Freezer3DStage> | null>(null)
 const pending3DTarget = ref<LocateSampleTarget | null>(null)
 const pendingTourRequest = ref<{ stops: PreservationTourStop[]; title?: string } | null>(null)
+
+function setSidebarCollapsed(collapsed: boolean): void {
+  sidebarCollapsed.value = collapsed
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(STORAGE_SIDEBAR_COLLAPSED_KEY, String(collapsed))
+    }
+  } catch {
+    // 忽略受限存储环境
+  }
+}
 
 function handleFreezerAdded(freezerId: string): void {
   strain.setActiveFreezer(freezerId)
@@ -242,6 +264,9 @@ onUnmounted(() => {
 <template>
   <div class="storage-module">
     <StrainSidebar
+      v-show="!sidebarCollapsed"
+      :collapsed="sidebarCollapsed"
+      @update:collapsed="setSidebarCollapsed"
       @addFreezer="showAddDialog = true"
       @sampleClick="handleSampleClick"
       @locateSample="handleLocateSample"
@@ -250,6 +275,15 @@ onUnmounted(() => {
     <section class="storage-main" :aria-label="t('strain.workspace_aria')">
       <div class="storage-toolbar">
         <div class="toolbar-left">
+          <button
+            v-if="sidebarCollapsed"
+            type="button"
+            class="wb-btn-outline toolbar-compact-btn"
+            data-testid="storage-sidebar-expand-btn"
+            @click="setSidebarCollapsed(false)"
+          >
+            {{ t('strain.sidebar.expand') }}
+          </button>
           <button
             type="button"
             class="wb-btn-outline toolbar-compact-btn"

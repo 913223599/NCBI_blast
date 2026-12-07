@@ -17,7 +17,18 @@
     </div>
 
     <div class="sidebar-header">
-      <h3 class="sidebar-title">{{ t('strain.sidebar.title') }}</h3>
+      <div class="sidebar-header-row">
+        <h3 class="sidebar-title">{{ t('strain.sidebar.title') }}</h3>
+        <button
+          type="button"
+          class="btn-collapse-sidebar"
+          data-testid="strain-sidebar-collapse-btn"
+          :title="t('strain.sidebar.collapse')"
+          @click="emit('update:collapsed', true)"
+        >
+          {{ t('strain.sidebar.collapse') }}
+        </button>
+      </div>
       <button type="button" class="btn-add-freezer" @click="emit('addFreezer')">
         <span class="icon">
           <AppIcon name="plus" :size="15" />
@@ -85,60 +96,98 @@
       </div>
     </div>
 
-    <!-- 样本搜索结果 -->
+    <!-- 样本搜索结果（真分页按需渲染） -->
     <div v-show="viewMode === 'samples'" class="sample-results">
-      <div v-if="strain.filteredRecords.length === 0" class="empty-state">
-        <div class="empty-icon">
-          <AppIcon name="sample" :size="38" />
+      <div ref="sampleListScrollRef" class="sample-list-scroll">
+        <div v-if="totalSampleGroups === 0" class="empty-state">
+          <div class="empty-icon">
+            <AppIcon name="sample" :size="38" />
+          </div>
+          <p>{{ t('strain.sidebar.empty_samples') }}</p>
+          <p class="empty-hint">{{ t('strain.sidebar.empty_samples_hint') }}</p>
         </div>
-        <p>{{ t('strain.sidebar.empty_samples') }}</p>
-        <p class="empty-hint">{{ t('strain.sidebar.empty_samples_hint') }}</p>
+
+        <div
+          v-for="group in groupedRecords"
+          :key="group.main.id"
+          class="sample-card"
+          role="button"
+          tabindex="0"
+          @click="handleSampleClick(group.main)"
+          @keydown.enter.prevent="handleSampleClick(group.main)"
+          @keydown.space.prevent="handleSampleClick(group.main)"
+        >
+          <div class="sample-icon">
+            <AppIcon :name="resolveSampleTypeIcon(group.main.sampleType)" :size="20" />
+          </div>
+          <div class="sample-info">
+            <div class="sample-name text-with-badge">
+              {{ group.main.name }}
+              <span v-if="group.count > 1" class="aliquot-badge">{{ t('strain.sidebar.aliquot_badge', { count: group.count }) }}</span>
+            </div>
+            <div class="sample-meta">
+              <span class="meta-badge accession">{{ group.main.sampleCode || group.main.accession || 'N/A' }}</span>
+              <span class="type-badge" :class="getSampleTypeClass(group.main.sampleType)">
+                {{ getSampleTypeLabel(group.main.sampleType) }}
+              </span>
+            </div>
+            <div 
+              class="sample-location tooltip-native" 
+              v-if="group.count > 1"
+              :title="t('strain.sidebar.multi_location_title', { positions: group.positions.join('\n') })"
+            >
+              {{ t('strain.sidebar.multi_location_label', { count: group.count }) }}
+            </div>
+            <div class="sample-location" v-else>
+              {{ group.positions[0] }}
+            </div>
+          </div>
+          <button
+            v-if="group.main.freezerId && group.main.boxId"
+            type="button"
+            class="btn-locate-sample"
+            title="在 3D 冰箱中定位"
+            @click.stop="emit('locateSample', group.main)"
+          >
+            定位
+          </button>
+        </div>
       </div>
 
-      <div
-        v-for="group in groupedRecords"
-        :key="group.main.id"
-        class="sample-card"
-        role="button"
-        tabindex="0"
-        @click="handleSampleClick(group.main)"
-        @keydown.enter.prevent="handleSampleClick(group.main)"
-        @keydown.space.prevent="handleSampleClick(group.main)"
-      >
-        <div class="sample-icon">
-          <AppIcon :name="resolveSampleTypeIcon(group.main.sampleType)" :size="20" />
-        </div>
-        <div class="sample-info">
-          <div class="sample-name text-with-badge">
-            {{ group.main.name }}
-            <span v-if="group.count > 1" class="aliquot-badge">{{ t('strain.sidebar.aliquot_badge', { count: group.count }) }}</span>
-          </div>
-          <div class="sample-meta">
-            <span class="meta-badge accession">{{ group.main.sampleCode || group.main.accession || 'N/A' }}</span>
-            <span class="type-badge" :class="getSampleTypeClass(group.main.sampleType)">
-              {{ getSampleTypeLabel(group.main.sampleType) }}
-            </span>
-          </div>
-          <div 
-            class="sample-location tooltip-native" 
-            v-if="group.count > 1"
-            :title="t('strain.sidebar.multi_location_title', { positions: group.positions.join('\n') })"
+      <div v-if="totalSampleGroups > 0" class="sample-pagination">
+        <span class="page-summary" data-testid="sidebar-sample-page-info">
+          {{ t('strain.sidebar.page_summary', { current: currentSamplePage, total: totalSamplePages, count: totalSampleGroups }) }}
+        </span>
+        <div class="page-controls">
+          <select
+            v-model.number="samplePageSize"
+            class="page-size-select"
+            data-testid="sidebar-sample-page-size"
+            aria-label="每页显示条数"
           >
-            {{ t('strain.sidebar.multi_location_label', { count: group.count }) }}
-          </div>
-          <div class="sample-location" v-else>
-            {{ group.positions[0] }}
-          </div>
+            <option v-for="size in SAMPLE_PAGE_SIZE_OPTIONS" :key="size" :value="size">
+              {{ t('strain.sidebar.page_size_label', { size }) }}
+            </option>
+          </select>
+          <button
+            type="button"
+            class="page-btn"
+            data-testid="sidebar-sample-prev-btn"
+            :disabled="currentSamplePage <= 1"
+            @click="goToSamplePage(currentSamplePage - 1)"
+          >
+            {{ t('strain.sidebar.page_prev') }}
+          </button>
+          <button
+            type="button"
+            class="page-btn"
+            data-testid="sidebar-sample-next-btn"
+            :disabled="currentSamplePage >= totalSamplePages"
+            @click="goToSamplePage(currentSamplePage + 1)"
+          >
+            {{ t('strain.sidebar.page_next') }}
+          </button>
         </div>
-        <button
-          v-if="group.main.freezerId && group.main.boxId"
-          type="button"
-          class="btn-locate-sample"
-          title="在 3D 冰箱中定位"
-          @click.stop="emit('locateSample', group.main)"
-        >
-          定位
-        </button>
       </div>
     </div>
 
@@ -146,7 +195,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from '../../locales'
 import { useStrainStore } from '../../stores/strain'
 import { useAppStore } from '../../stores/app'
@@ -157,46 +206,104 @@ import { getTotalCabinets, getTotalDrawers, getTotalBoxes } from '../../stores/s
 import { getSampleTypeLabel as resolveNormalizedTypeLabel, normalizeSampleType } from '../../stores/strain/sampleTypeUtils'
 import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
 
+const SAMPLE_PAGE_SIZE_OPTIONS = [20, 50, 100] as const
+
 const { t } = useI18n()
 const strain = useStrainStore()
 const appStore = useAppStore()
 const confirmDialog = useConfirmDialog()
 
-const emit = defineEmits(['addFreezer', 'sampleClick', 'locateSample'])
+defineProps<{
+  collapsed?: boolean
+}>()
+
+const emit = defineEmits<{
+  (e: 'addFreezer'): void
+  (e: 'sampleClick', record: StrainRecord): void
+  (e: 'locateSample', record: StrainRecord): void
+  (e: 'update:collapsed', value: boolean): void
+}>()
 
 const viewMode = ref<'freezers' | 'samples'>('freezers')
 const searchKeyword = ref('')
+const samplePage = ref(1)
+const samplePageSize = ref<number>(20)
+const sampleListScrollRef = ref<HTMLElement | null>(null)
 
-const groupedRecords = computed(() => {
-  const map = new Map<string, { main: StrainRecord, count: number, records: StrainRecord[], positions: string[] }>()
+interface RawSampleGroup {
+  main: StrainRecord
+  count: number
+  records: StrainRecord[]
+}
+
+const allGroupedEntries = computed<RawSampleGroup[]>(() => {
+  const map = new Map<string, RawSampleGroup>()
   for (const record of strain.filteredRecords) {
-     const key = record.sampleCode || record.accession || record.id
-     if (!map.has(key)) {
-       map.set(key, { main: record, count: 1, records: [record], positions: [] })
-     } else {
-       const group = map.get(key)!
-       group.count++
-       group.records.push(record)
-     }
+    const key = record.sampleCode || record.accession || record.id
+    const existing = map.get(key)
+    if (!existing) {
+      map.set(key, { main: record, count: 1, records: [record] })
+    } else {
+      existing.count += 1
+      existing.records.push(record)
+    }
   }
-  
-  // 仅显示前 300 条侧边栏记录，防止大量 DOM 节点导致卡顿
-  // 仅对展示列表前 300 项计算层级路径（getLocationPath）
-  const results = Array.from(map.values()).slice(0, 300)
-  for (const group of results) {
-     // 最多只计算前 3 个位置，避免样本太多时展开的提示框占满屏幕并消耗性能
-     const posRecords = group.records.slice(0, 3)
-     group.positions = posRecords.map(r => getLocationPath(r))
-     if (group.records.length > 3) group.positions.push(t('strain.sidebar.more_positions', { count: group.count }))
-  }
-  return results
+  return Array.from(map.values())
 })
+
+const totalSampleGroups = computed(() => allGroupedEntries.value.length)
+const totalSamplePages = computed(() =>
+  Math.max(1, Math.ceil(totalSampleGroups.value / Math.max(1, samplePageSize.value))),
+)
+const currentSamplePage = computed(() =>
+  Math.min(Math.max(1, samplePage.value), totalSamplePages.value),
+)
+
+// 仅对当前页切片计算物理路径并渲染卡片，避免海量样本拖慢 UI
+const groupedRecords = computed(() => {
+  const safeSize = Math.max(1, samplePageSize.value)
+  const start = (currentSamplePage.value - 1) * safeSize
+  const pageItems = allGroupedEntries.value.slice(start, start + safeSize)
+  return pageItems.map((group) => {
+    const posRecords = group.records.slice(0, 3)
+    const positions = posRecords.map((r) => getLocationPath(r))
+    if (group.records.length > 3) {
+      positions.push(t('strain.sidebar.more_positions', { count: group.count }))
+    }
+    return {
+      ...group,
+      positions,
+    }
+  })
+})
+
+watch(samplePageSize, () => {
+  samplePage.value = 1
+  if (sampleListScrollRef.value) {
+    sampleListScrollRef.value.scrollTop = 0
+  }
+})
+
+watch(totalSamplePages, (nextTotal) => {
+  if (samplePage.value > nextTotal) {
+    samplePage.value = nextTotal
+  }
+})
+
+function goToSamplePage(nextPage: number): void {
+  const clamped = Math.min(Math.max(1, nextPage), totalSamplePages.value)
+  samplePage.value = clamped
+  if (sampleListScrollRef.value) {
+    sampleListScrollRef.value.scrollTop = 0
+  }
+}
 
 let searchTimer: number | null = null
 
 function handleSearch() {
   if (searchTimer) clearTimeout(searchTimer)
   searchTimer = window.setTimeout(() => {
+    samplePage.value = 1
     strain.setSearchFilter('keyword', searchKeyword.value)
     if (searchKeyword.value) {
       viewMode.value = 'samples'
@@ -205,9 +312,21 @@ function handleSearch() {
 }
 
 function clearSearch() {
+  if (searchTimer) {
+    clearTimeout(searchTimer)
+    searchTimer = null
+  }
   searchKeyword.value = ''
+  samplePage.value = 1
   strain.resetFilters()
 }
+
+onBeforeUnmount(() => {
+  if (searchTimer) {
+    clearTimeout(searchTimer)
+    searchTimer = null
+  }
+})
 
 function selectFreezer(id: string) {
   strain.setActiveFreezer(id)
@@ -349,11 +468,43 @@ function getLocationPath(record: StrainRecord): string {
   border-bottom: 1px solid #e2e8f0;
 }
 
+.sidebar-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
 .sidebar-title {
   font-size: 1.1rem;
   font-weight: 700;
   color: #1e293b;
-  margin: 0 0 12px 0;
+  margin: 0;
+}
+
+.btn-collapse-sidebar {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #475569;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.btn-collapse-sidebar:hover {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+  color: #0f172a;
+}
+
+.btn-collapse-sidebar:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
 }
 
 .btn-add-freezer {
@@ -419,11 +570,82 @@ function getLocationPath(record: StrainRecord): string {
 }
 
 /* 列表区域 */
-.freezer-list,
-.sample-results {
+.freezer-list {
   flex: 1;
   overflow-y: auto;
   padding: 12px;
+}
+
+.sample-results {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.sample-list-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+}
+
+.sample-pagination {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 12px;
+  border-top: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+
+.page-summary {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #475569;
+  white-space: nowrap;
+}
+
+.page-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.page-size-select {
+  padding: 3px 6px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #334155;
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+.page-btn {
+  padding: 3px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #334155;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.page-btn:hover:not(:disabled) {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.page-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .empty-state {

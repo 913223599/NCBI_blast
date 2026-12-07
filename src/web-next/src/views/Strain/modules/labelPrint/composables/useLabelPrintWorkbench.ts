@@ -89,7 +89,8 @@ export function useLabelPrintWorkbench() {
     vial_id: 'HJBV0001',
     location: 'HJBV-AA-01',
     date: new Date().toISOString().slice(0, 10),
-    passage: '1/3',
+    passage: 'P1',
+    tube_order: '1/3',
     original_code: 'S-01',
   })
   const directCopies = ref<number>(1)
@@ -176,7 +177,8 @@ export function useLabelPrintWorkbench() {
         sn: serial,
         location: seqConfig.value.extraLocation || '',
         date: new Date().toISOString().slice(0, 10),
-        passage: '1/1',
+        passage: '',
+        tube_order: `1/${Math.max(1, seqConfig.value.count || 1)}`,
       }
     }
     return directFormData.value
@@ -220,7 +222,8 @@ export function useLabelPrintWorkbench() {
         sn: serial,
         location: seqConfig.value.extraLocation || '',
         date: today,
-        passage: `${idx + 1}/${count}`,
+        passage: '',
+        tube_order: `${idx + 1}/${count}`,
       }
     })
   }

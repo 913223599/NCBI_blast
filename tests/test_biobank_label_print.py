@@ -138,12 +138,34 @@ def test_datamatrix_encode_decode_and_2ml_template():
         decoded = decode(dm_img.convert("L"))
         assert decoded and decoded[0].data.decode("utf-8") == "HJBV0001"
 
+    for tpl_id in ("cryovial_2ml_dm", "phage_cryovial_2ml_dm"):
+        tpl = BUILTIN_TEMPLATES[tpl_id]
+        fields_by_key = {f["key"]: f for f in tpl["fields"]}
+        assert fields_by_key["passage"]["label"] == "代数"
+        assert fields_by_key["passage"]["default"] == "P1"
+        assert fields_by_key["tube_order"]["label"] == "管序"
+        assert fields_by_key["tube_order"]["default"] == "1/3"
+
+        rect_el = next(el for el in tpl["elements"] if el.get("type") == "rect")
+        assert rect_el["x"] == 7
+        assert rect_el["x"] == 240 - (int(rect_el["x"]) + int(rect_el["w"]))
+
+        passage_el = next(el for el in tpl["elements"] if el.get("content") == "{passage}")
+        assert passage_el["align"] == "right"
+        assert passage_el["x"] == 227
+
+        tube_el = next(el for el in tpl["elements"] if el.get("content") == "{tube_order}")
+        dm_ref = next(el for el in tpl["elements"] if el.get("type") == "datamatrix")
+        assert tube_el["invert"] is True
+        assert int(tube_el["y"]) < int(dm_ref["y"])
+
     rendered = render_template_elements(
         "cryovial_2ml_dm",
         {
             "name": "溶藻弧菌",
             "latin_name": "Vibrio alginolyticus",
-            "passage": "1/3",
+            "passage": "P1",
+            "tube_order": "1/3",
             "location": "HJBV-AA-01",
             "date": "2026-12-02",
             "vial_id": "HJBV0001",
@@ -188,8 +210,30 @@ def test_zpl_builder_native_and_dual_raster():
     assert "^FO207,19^GC76,1,B^FS" in zpl_native
     assert "^FO324,15" in zpl_native
 
-    left_elems = render_template_elements("cryovial_2ml_dm", {"vial_id": "HJBV0001", "name": "弧菌", "latin_name": "Vibrio", "location": "HJBV-AA-01", "date": "2026-12-02", "passage": "1/3"})
-    right_elems = render_template_elements("cryovial_2ml_dm", {"vial_id": "HJBV0001", "name": "弧菌", "latin_name": "Vibrio", "location": "HJBV-AA-02", "date": "2026-12-02", "passage": "2/3"})
+    left_elems = render_template_elements(
+        "cryovial_2ml_dm",
+        {
+            "vial_id": "HJBV0001",
+            "name": "弧菌",
+            "latin_name": "Vibrio",
+            "location": "HJBV-AA-01",
+            "date": "2026-12-02",
+            "passage": "P1",
+            "tube_order": "1/3",
+        },
+    )
+    right_elems = render_template_elements(
+        "cryovial_2ml_dm",
+        {
+            "vial_id": "HJBV0001",
+            "name": "弧菌",
+            "latin_name": "Vibrio",
+            "location": "HJBV-AA-02",
+            "date": "2026-12-02",
+            "passage": "P1",
+            "tube_order": "2/3",
+        },
+    )
     zpl_raster = builder.build_dual_column_raster(left_elems, right_elems)
     assert zpl_raster.count("^GFA,") == 2
     assert "^FO10,5" in zpl_raster
@@ -214,10 +258,10 @@ def test_template_manager_crud_macros_and_path_traversal(tmp_path: Path):
     assert fetched is not None and fetched["name"] == "自定义菌管模板"
     assert any(t["id"] == "custom_bio_01" for t in TemplateManager.get_all_templates(custom_dir=custom_dir))
 
-    # 日期宏替换检查
+    # 日期宏与可选空占位符消隐检查
     tomorrow = (datetime.datetime.now() + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
-    interpolated = interpolate_label_text("{name} {date:+1d} {inspector}", {"name": "Vibrio"})
-    assert f"Vibrio {tomorrow} QC-01" == interpolated
+    interpolated = interpolate_label_text("{name} {date:+1d} {inspector} {passage} {tube_order}", {"name": "Vibrio"})
+    assert f"Vibrio {tomorrow} QC-01  " == interpolated
 
     # 路径穿越防护
     with pytest.raises(ValueError):
@@ -240,6 +284,12 @@ def test_template_manager_crud_macros_and_path_traversal(tmp_path: Path):
     headers = [str(cell) for cell in sheet_rows[0]]
     assert "vial_id" in headers
     assert "location" in headers
+    assert "passage" in headers
+    assert "tube_order" in headers
+    passage_idx = headers.index("passage")
+    tube_order_idx = headers.index("tube_order")
+    assert [str(r[passage_idx]) for r in sheet_rows[1:]] == ["P1", "P2", "P3", "P4", "P5"]
+    assert [str(r[tube_order_idx]) for r in sheet_rows[1:]] == ["1/5", "2/5", "3/5", "4/5", "5/5"]
 
     xlsx_sample_path = tmp_path / "sample_import.xlsx"
     xlsx_sample_path.write_bytes(xls_bytes)
@@ -296,12 +346,23 @@ def test_biobank_adapter_preservation_and_strain_records():
     expanded = preservation_payload_to_label_records(payload, expand_tubes=True)
     assert len(expanded) == 3
     assert [r["location"] for r in expanded] == ["HJBV-AA-01", "HJBV-AA-02", "HJBV-AA-03"]
-    assert [r["passage"] for r in expanded] == ["1/3", "2/3", "3/3"]
+    assert [r["passage"] for r in expanded] == ["", "", ""]
+    assert [r["tube_order"] for r in expanded] == ["1/3", "2/3", "3/3"]
     assert all(r["vial_id"] == "HJBV0001" for r in expanded)
 
     single = preservation_payload_to_label_records(payload, expand_tubes=False)
     assert len(single) == 1
     assert single[0]["location"] == "HJBV-AA-01~03"
+    assert single[0]["passage"] == ""
+    assert single[0]["tube_order"] == "3支"
+
+    payload_with_passage = {
+        **payload,
+        "jobs": [{**payload["jobs"][0], "passage": "1"}],
+    }
+    expanded_with_passage = preservation_payload_to_label_records(payload_with_passage, expand_tubes=True)
+    assert [r["passage"] for r in expanded_with_passage] == ["P1", "P1", "P1"]
+    assert [r["tube_order"] for r in expanded_with_passage] == ["1/3", "2/3", "3/3"]
 
     adapter = ZebraLabelPrinterAdapter()
     receipt = adapter.enqueue_print_job(payload)
@@ -317,14 +378,41 @@ def test_biobank_adapter_preservation_and_strain_records():
             "strain": "ORG-9",
             "position": "HJBV-AA-25~27",
             "collection_date": "2026-12-02",
+            "code_passage": 2,
             "metadata": '{"boxCode":"HJBV-AA","tubeSlots":["25","26","27"]}',
-        }
+        },
+        {
+            "id": "rec_2",
+            "sample_code": "HJBV0010",
+            "species": "溶藻弧菌 Vibrio alginolyticus",
+            "strain": "ORG-10",
+            "position": "HJBV-AA-28",
+            "collection_date": "2026-12-02",
+            "code_passage": 0,
+            "metadata": '{"boxCode":"HJBV-AA","tubeSlots":["28"],"passageNumber":"p3"}',
+        },
+        {
+            "id": "rec_3",
+            "sample_code": "HJBV0011",
+            "species": "副溶血弧菌 Vibrio parahaemolyticus",
+            "strain": "ORG-11",
+            "position": "HJBV-AA-29",
+            "collection_date": "2026-12-02",
+            "code_passage": 0,
+            "metadata": '{"boxCode":"HJBV-AA","tubeSlots":["29"]}',
+        },
     ]
     mapped = strain_records_to_label_records(strain_rows, expand_tubes=True)
-    assert len(mapped) == 3
+    assert len(mapped) == 5
     assert mapped[0]["name"] == "哈维氏弧菌"
     assert mapped[0]["latin_name"] == "Vibrio harveyi"
+    assert [r["passage"] for r in mapped[:3]] == ["P2", "P2", "P2"]
+    assert [r["tube_order"] for r in mapped[:3]] == ["1/3", "2/3", "3/3"]
     assert mapped[2]["location"] == "HJBV-AA-27"
+    assert mapped[3]["passage"] == "P3"
+    assert mapped[3]["tube_order"] == "1/1"
+    assert mapped[4]["passage"] == ""
+    assert mapped[4]["tube_order"] == "1/1"
 
 
 def test_label_print_routes_end_to_end_with_preservation_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

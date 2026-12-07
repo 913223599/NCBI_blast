@@ -83,6 +83,35 @@ function formatSingleTubeLocation(boxCode: string, position: string, slot: strin
   return cleanSlot || position || cleanBox
 }
 
+const PASSAGE_PREFIX_RE = /^[pP](\d+)$/
+
+/**
+ * 将样本代数规范化为 P1/P2 等形式；无有效代数（含库表默认 0）返回空串。
+ */
+export function formatPassageLabel(rawValue: unknown): string {
+  const raw = String(rawValue ?? '').trim()
+  if (!raw || raw === '0' || raw === '-' || raw.toLowerCase() === 'none') {
+    return ''
+  }
+  if (/^\d+$/.test(raw)) {
+    const num = parseInt(raw, 10)
+    return num > 0 ? `P${num}` : ''
+  }
+  const matched = PASSAGE_PREFIX_RE.exec(raw)
+  if (matched) {
+    return `P${parseInt(matched[1] || '0', 10)}`
+  }
+  return raw
+}
+
+function pickPassageValue(...candidates: unknown[]): string {
+  for (const cand of candidates) {
+    const formatted = formatPassageLabel(cand)
+    if (formatted) return formatted
+  }
+  return ''
+}
+
 export function preservationPayloadToLabelRecords(
   payload: LabelPrintPayload,
   expandTubes = true
@@ -105,6 +134,7 @@ export function preservationPayloadToLabelRecords(
     const titerVal = formatTiterScientific(String(job.max_titer || ''))
     const storageMedium = String(job.storage_medium || '').trim()
     const lifestyle = String(job.lifestyle || '').trim()
+    const passageVal = pickPassageValue(job.passage)
     const subtitle = isPhage
       ? buildPhageSubtitle({
           host: hostVal,
@@ -142,7 +172,8 @@ export function preservationPayloadToLabelRecords(
           sn: sampleCode,
           date: job.storage_date || '',
           location: loc,
-          passage: `${idx + 1}/${total}`,
+          passage: passageVal,
+          tube_order: `${idx + 1}/${total}`,
           tube_index: idx + 1,
           tube_total: total,
           tube_slot: slot,
@@ -165,7 +196,8 @@ export function preservationPayloadToLabelRecords(
         sn: sampleCode,
         date: job.storage_date || '',
         location: loc,
-        passage: `${Math.max(1, tubeSlots.length)}管`,
+        passage: passageVal,
+        tube_order: tubeSlots.length <= 1 ? '1/1' : `${tubeSlots.length}支`,
         original_code: originalCode,
         source_flag: job.source_flag || '-',
         title: displayName,
@@ -215,7 +247,7 @@ export function strainRecordsToLabelRecords(
       : (cleanLatin || originalCode)
     const latin = cleanLatin || (isPhage ? subtitle : '')
     const sourceFlag = String(row.codeSource || meta.sourceFlag || '-').trim() || '-'
-    const rawPassage = String(meta.passageNumber || meta.passage || '').trim()
+    const rawPassage = pickPassageValue(meta.passageNumber, meta.passage, row.codePassage)
     const tubeSlots = parseTubeSlotLabels(position, meta)
     const extraFields = {
       sample_type: sampleType,
@@ -242,7 +274,8 @@ export function strainRecordsToLabelRecords(
           sn: sampleCode,
           date: storageDate,
           location: loc,
-          passage: rawPassage || `${idx + 1}/${total}`,
+          passage: rawPassage,
+          tube_order: `${idx + 1}/${total}`,
           tube_index: idx + 1,
           tube_total: total,
           tube_slot: slot,
@@ -268,7 +301,8 @@ export function strainRecordsToLabelRecords(
         sn: sampleCode,
         date: storageDate,
         location: singleLoc,
-        passage: rawPassage || (tubeSlots.length <= 1 ? '1/1' : `${tubeSlots.length}管`),
+        passage: rawPassage,
+        tube_order: tubeSlots.length <= 1 ? '1/1' : `${tubeSlots.length}支`,
         original_code: originalCode,
         source_flag: sourceFlag,
         title: displayName,

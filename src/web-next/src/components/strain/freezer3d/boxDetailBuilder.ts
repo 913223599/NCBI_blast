@@ -39,8 +39,8 @@ export function makeSlotLabel(rowIdx: number, colNum: number): string {
   return `${rowChar}${colNum}`
 }
 
-/** 释放冻存盒概览正标、顶面简标与空位贴纸的全部 GPU 资源 */
-export function releaseBoxOverviewLabels(boxRig: BoxRig): void {
+/** 释放实体冻存盒的正面侧标与盒盖俯视简标 GPU 资源 */
+export function releasePhysicalBoxLabels(boxRig: BoxRig): void {
   if (boxRig.labelMesh) {
     boxRig.labelMesh.parent?.remove(boxRig.labelMesh)
     boxRig.labelMesh = null
@@ -49,18 +49,32 @@ export function releaseBoxOverviewLabels(boxRig: BoxRig): void {
     boxRig.overviewLabelMesh.parent?.remove(boxRig.overviewLabelMesh)
     boxRig.overviewLabelMesh = null
   }
-  if (boxRig.emptyBayLabelMesh) {
-    boxRig.emptyBayLabelMesh.parent?.remove(boxRig.emptyBayLabelMesh)
-    boxRig.emptyBayLabelMesh = null
-  }
   for (const res of boxRig.overviewLabelDisposables) {
     res.dispose()
   }
   boxRig.overviewLabelDisposables.length = 0
 }
 
-/** 抽屉拉出选盒时按需为该层内冻存盒生成正面侧标与盒盖俯视简标 */
-export function ensureBoxOverviewLabelBuilt(boxRig: BoxRig, bag: DisposableBag): void {
+/** 释放空槽位占位引导贴纸 GPU 资源 */
+export function releaseEmptyBayLabel(boxRig: BoxRig): void {
+  if (boxRig.emptyBayLabelMesh) {
+    boxRig.emptyBayLabelMesh.parent?.remove(boxRig.emptyBayLabelMesh)
+    boxRig.emptyBayLabelMesh = null
+  }
+  for (const res of boxRig.emptyBayLabelDisposables) {
+    res.dispose()
+  }
+  boxRig.emptyBayLabelDisposables.length = 0
+}
+
+/** 释放冻存盒概览正标、顶面简标与空位贴纸的全部 GPU 资源 */
+export function releaseBoxOverviewLabels(boxRig: BoxRig): void {
+  releasePhysicalBoxLabels(boxRig)
+  releaseEmptyBayLabel(boxRig)
+}
+
+/** 抽屉拉出选盒时按需为该层内冻存盒生成正面侧标与盒盖俯视简标（全部资源由 overviewLabelDisposables 单一托管） */
+export function ensureBoxOverviewLabelBuilt(boxRig: BoxRig, _bag?: DisposableBag): void {
   const boxUd: FreezerMeshUserData = {
     kind: 'box',
     freezerId: boxRig.freezerId,
@@ -78,7 +92,6 @@ export function ensureBoxOverviewLabelBuilt(boxRig: BoxRig, bag: DisposableBag):
       boxRig.occupiedCount,
     )
     if (labelTex) {
-      bag.textures.add(labelTex)
       const mat = new THREE.MeshBasicMaterial({
         map: labelTex,
         transparent: false,
@@ -89,7 +102,6 @@ export function ensureBoxOverviewLabelBuilt(boxRig: BoxRig, bag: DisposableBag):
         polygonOffsetFactor: -2,
         polygonOffsetUnits: -2,
       })
-      bag.materials.add(mat)
       const baseH = boxRig.boxHeight * 0.74
       const texImg = labelTex.image as { width?: number; height?: number } | undefined
       const texAspect =
@@ -99,7 +111,6 @@ export function ensureBoxOverviewLabelBuilt(boxRig: BoxRig, bag: DisposableBag):
       const labelW = Math.min(maxLabelW, maxLabelH * texAspect)
       const labelH = labelW / texAspect
       const geo = new THREE.PlaneGeometry(labelW, labelH)
-      bag.geometries.add(geo)
       const labelMesh = new THREE.Mesh(geo, mat)
       labelMesh.renderOrder = 3
       // 避开前左角 45 度防呆倒角与底/顶围边，贴合盒前壁平整区且无前置遮挡
@@ -119,7 +130,6 @@ export function ensureBoxOverviewLabelBuilt(boxRig: BoxRig, bag: DisposableBag):
       boxRig.occupiedCount,
     )
     if (topTex) {
-      bag.textures.add(topTex)
       const topMat = new THREE.MeshBasicMaterial({
         map: topTex,
         transparent: false,
@@ -130,14 +140,12 @@ export function ensureBoxOverviewLabelBuilt(boxRig: BoxRig, bag: DisposableBag):
         polygonOffsetFactor: -2,
         polygonOffsetUnits: -2,
       })
-      bag.materials.add(topMat)
       // 严格匹配 1.6:1（1024x640）比例并居中落于四周防堆叠围框内部平整区
       const maxTopW = boxRig.boxWidth * 0.84
       const maxTopD = boxRig.boxDepth * 0.84
       const topW = Math.min(maxTopW, maxTopD * 1.6)
       const topD = topW / 1.6
       const topGeo = new THREE.PlaneGeometry(topW, topD)
-      bag.geometries.add(topGeo)
       const topMesh = new THREE.Mesh(topGeo, topMat)
       topMesh.rotation.x = -Math.PI / 2
       topMesh.renderOrder = 3

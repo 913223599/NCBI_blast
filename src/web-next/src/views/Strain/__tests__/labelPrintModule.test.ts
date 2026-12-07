@@ -75,12 +75,15 @@ describe('斑马标签打印系统与入库打通前端单元测试', () => {
             { key: 'vial_id', label: '冻存编号', default: 'HJBV0001' },
             { key: 'location', label: '盒位', default: 'HJBV-AA-01' },
             { key: 'date', label: '日期', default: '2026-12-02' },
-            { key: 'passage', label: '代数/管序', default: '1/3' },
+            { key: 'passage', label: '代数', default: 'P1' },
+            { key: 'tube_order', label: '管序', default: '1/3' },
           ],
           elements: [
-            { type: 'rect', x: 12, y: 4, w: 226, h: 110, thickness: 2, corner_radius: 8 },
-            { type: 'text', x: 22, y: 8, size: 16, content: '{name}' },
-            { type: 'datamatrix', x: 175, y: 53, size: 57, content: '{vial_id}' },
+            { type: 'rect', x: 7, y: 4, w: 226, h: 110, thickness: 2, corner_radius: 8 },
+            { type: 'text', x: 17, y: 8, size: 16, content: '{name}' },
+            { type: 'text', x: 227, y: 10, size: 16, align: 'right', content: '{passage}' },
+            { type: 'text', x: 223, y: 35, size: 11, align: 'right', invert: true, content: '{tube_order}' },
+            { type: 'datamatrix', x: 170, y: 53, size: 57, content: '{vial_id}' },
           ],
         },
         {
@@ -93,12 +96,16 @@ describe('斑马标签打印系统与入库打通前端单元测试', () => {
             { key: 'vial_id', label: '噬菌体编号', default: 'HJPV0001' },
             { key: 'host', label: '宿主菌编号', default: 'HJBV0008' },
             { key: 'titer', label: '效价', default: '2e10' },
+            { key: 'passage', label: '代数', default: 'P1' },
+            { key: 'tube_order', label: '管序', default: '1/3' },
           ],
           elements: [
-            { type: 'rect', x: 12, y: 4, w: 226, h: 110, thickness: 2, corner_radius: 8 },
-            { type: 'text', x: 20, y: 8, size: 15, content: '{name}' },
-            { type: 'text', x: 20, y: 53, size: 13, content: 'H:{host}' },
-            { type: 'datamatrix', x: 175, y: 53, size: 57, content: '{vial_id}' },
+            { type: 'rect', x: 7, y: 4, w: 226, h: 110, thickness: 2, corner_radius: 8 },
+            { type: 'text', x: 15, y: 8, size: 15, content: '{name}' },
+            { type: 'text', x: 227, y: 9, size: 15, align: 'right', content: '{passage}' },
+            { type: 'text', x: 223, y: 35, size: 11, align: 'right', invert: true, content: '{tube_order}' },
+            { type: 'text', x: 15, y: 53, size: 13, content: 'H:{host}' },
+            { type: 'datamatrix', x: 170, y: 53, size: 57, content: '{vial_id}' },
           ],
         },
       ],
@@ -156,7 +163,36 @@ describe('斑马标签打印系统与入库打通前端单元测试', () => {
     )
     expect(records).toHaveLength(3)
     expect(records.map((r) => r.location)).toEqual(['HJBV-AA-01', 'HJBV-AA-02', 'HJBV-AA-03'])
-    expect(records.map((r) => r.passage)).toEqual(['1/3', '2/3', '3/3'])
+    expect(records.map((r) => r.passage)).toEqual(['', '', ''])
+    expect(records.map((r) => r.tube_order)).toEqual(['1/3', '2/3', '3/3'])
+
+    const withPassageRecords = preservationPayloadToLabelRecords(
+      {
+        schema_version: 'biobank.label_print.v1',
+        batch_id: 'pres_102',
+        source_module: 'blast',
+        created_at: '2026-12-02T12:00:00Z',
+        print_status: 'pending',
+        jobs: [
+          {
+            sample_code: 'HJBV0001',
+            source_flag: '-',
+            species_cn: '溶藻弧菌',
+            species_latin: 'Vibrio alginolyticus',
+            box_id: 'HJBV-AA',
+            position: 'HJBV-AA-01~03',
+            tube_slots: ['01', '02', '03'],
+            tube_count: 3,
+            storage_date: '2026-12-02',
+            original_code: 'ORG-1',
+            passage: '1',
+          },
+        ],
+      },
+      true
+    )
+    expect(withPassageRecords.map((r) => r.passage)).toEqual(['P1', 'P1', 'P1'])
+    expect(withPassageRecords.map((r) => r.tube_order)).toEqual(['1/3', '2/3', '3/3'])
 
     const expandedSet = expandLabelCopies(records.slice(0, 2), 2, 'set_first')
     expect(expandedSet.map((r) => r.location)).toEqual([
@@ -188,15 +224,39 @@ describe('斑马标签打印系统与入库打通前端单元测试', () => {
           sampleCode: 'HJBV0002',
           boxId: 'HJBV-AA',
           position: 'HJBV-AA-04~06',
+          codePassage: 2,
           metadata: {},
+          addedAt: '2026-12-02T12:00:00Z',
+        },
+        {
+          id: 'rec-2',
+          name: 'HJBV0003',
+          accession: '',
+          species: '溶藻弧菌 (Vibrio alginolyticus)',
+          strain: 'S-3',
+          sampleType: 'Bacteria',
+          sequenceType: 'DNA',
+          source: '海水',
+          host: '',
+          country: '青岛',
+          collectionDate: '2026-12-02',
+          sampleCode: 'HJBV0003',
+          boxId: 'HJBV-AA',
+          position: 'HJBV-AA-07',
+          codePassage: 0,
+          metadata: { passageNumber: 'p3' },
           addedAt: '2026-12-02T12:00:00Z',
         },
       ],
       true
     )
-    expect(strainMapped).toHaveLength(3)
+    expect(strainMapped).toHaveLength(4)
     expect(strainMapped[0]?.name).toBe('副溶血弧菌')
     expect(strainMapped[0]?.latin_name).toBe('Vibrio parahaemolyticus')
+    expect(strainMapped.slice(0, 3).map((r) => r.passage)).toEqual(['P2', 'P2', 'P2'])
+    expect(strainMapped.slice(0, 3).map((r) => r.tube_order)).toEqual(['1/3', '2/3', '3/3'])
+    expect(strainMapped[3]?.passage).toBe('P3')
+    expect(strainMapped[3]?.tube_order).toBe('1/1')
   })
 
   it('2. mediaSpecs 与 interpolateLabelText 正确换算点阵与动态宏', () => {
@@ -211,6 +271,7 @@ describe('斑马标签打印系统与入库打通前端单元测试', () => {
       vial_id: 'HJBV0001',
     })
     expect(out).toBe('溶藻弧菌 | HJBV0001 | QC-01')
+    expect(interpolateLabelText('{passage} {tube_order}', {})).toBe(' ')
   })
 
   it('3. LabelPrintQuickModal 支持三管开关切换、分页预览与确认下发打印', async () => {

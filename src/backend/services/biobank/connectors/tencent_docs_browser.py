@@ -196,6 +196,56 @@ def _is_login_gate_url(url: str) -> bool:
     return any(marker in lower for marker in _LOGIN_URL_MARKERS)
 
 
+def _find_visible_locator(page: Any, selectors: Tuple[str, ...]) -> Any:
+    for sel in selectors:
+        loc = page.locator(sel).first
+        if loc.count() > 0 and loc.is_visible():
+            return loc
+    return None
+
+
+def _wait_first_visible_locator(
+    page: Any,
+    selectors: Tuple[str, ...],
+    *,
+    timeout_sec: float = 3.0,
+) -> Any:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        found = _find_visible_locator(page, selectors)
+        if found is not None:
+            return found
+        time.sleep(0.15)
+    return None
+
+
+def _wait_spreadsheet_app_ready(page: Any) -> None:
+    """等待腾讯文档多表核心引擎 SpreadsheetApp 就绪后再触发展开菜单，兼容慢载大表与 Smartsheet 降级。"""
+    if not hasattr(page, "wait_for_function"):
+        time.sleep(0.8)
+        return
+    try:
+        page.wait_for_function(
+            """() => {
+                const app = window.SpreadsheetApp;
+                if (!app || !app.workbook) return false;
+                const wm = app.workbook.worksheetManager;
+                if (!wm || typeof wm.getSheetList !== 'function') return true;
+                return (wm.getSheetList() || []).length > 0;
+            }""",
+            timeout=20000,
+        )
+        time.sleep(0.5)
+    except Exception as app_exc:
+        if _is_target_closed_error(app_exc):
+            raise
+        logger.debug(
+            "等待 SpreadsheetApp 初始化超时（可能为智能表或新版视图），继续探测导出菜单: %s",
+            app_exc,
+        )
+        time.sleep(1.2)
+
+
 def _is_target_closed_error(exc: BaseException) -> bool:
     cls_name = type(exc).__name__.lower()
     msg = str(exc).lower()
@@ -1052,7 +1102,10 @@ class TencentDocsBrowserConnector(BaseDocConnector):
                         )
                         raise PermissionError("腾讯文档会话已过期或需要权限验证，请重新扫码登录。")
 
+                    _wait_spreadsheet_app_ready(page)
+
                     self._last_export_error: Optional[str] = None
+                    self._last_export_stage: Optional[str] = None
                     with tempfile.TemporaryDirectory() as tmp_dir:
                         export_path = self._try_trigger_xlsx_export(page, Path(tmp_dir), timeout_sec)
                         if export_path is not None and export_path.is_file():
@@ -1060,13 +1113,21 @@ class TencentDocsBrowserConnector(BaseDocConnector):
                             return parse_xlsx_workbook_sheets(export_path, source_url=normalized_url)
 
                     detail_err = getattr(self, "_last_export_error", None)
+                    stage = getattr(self, "_last_export_stage", None)
+                    logger.warning(
+                        "导出腾讯文档工作簿未完成 (url=%s, stage=%s, err=%s)",
+                        normalized_url,
+                        stage,
+                        detail_err,
+                    )
                     if detail_err:
                         raise RuntimeError(
                             f"导出远端 Excel 表格失败（{detail_err}）。"
                             "请检查网络连通性后重试，或使用【从剪贴板快速粘贴同步】。"
                         )
+                    stage_hint = f" [阶段: {stage}]" if stage else ""
                     raise RuntimeError(
-                        "已通过登录校验，但当前文档页面未暴露标准 Excel 导出菜单（或该企业文档禁止导出）。"
+                        f"已通过登录校验，但当前文档页面未暴露标准 Excel 导出菜单（或该企业文档禁止导出）{stage_hint}。"
                         "请在已打开的浏览器中全选复制表格数据后，使用【从剪贴板快速粘贴同步】。"
                     )
                 finally:
@@ -1081,8 +1142,11 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         use_hover: bool = False,
         attempts: int = 4,
     ) -> Any:
-        """点击或悬停菜单触发器并短轮询确认目标子菜单项实际渲染可见，兼容异步绑定延迟。"""
-        for _ in range(attempts):
+        """点击或悬停菜单触发器并轮询确认目标子菜单项实际渲染可见，防延迟弹出后被重复点击误关。"""
+        for attempt_idx in range(attempts):
+            already_visible = _find_visible_locator(page, target_selectors)
+            if already_visible is not None:
+                return already_visible
             try:
                 if use_hover:
                     trigger_loc.hover(timeout=3000)
@@ -1092,13 +1156,14 @@ class TencentDocsBrowserConnector(BaseDocConnector):
                 if _is_target_closed_error(exc):
                     raise
                 logger.debug("触发菜单交互重试图层: %s", exc)
-            deadline = time.monotonic() + 1.2
+            deadline = time.monotonic() + 1.6
             while time.monotonic() < deadline:
-                for sel in target_selectors:
-                    loc = page.locator(sel).first
-                    if loc.count() > 0 and loc.is_visible():
-                        return loc
+                found = _find_visible_locator(page, target_selectors)
+                if found is not None:
+                    return found
                 time.sleep(0.15)
+            if attempt_idx < attempts - 1:
+                time.sleep(0.3)
         return None
 
     def _try_trigger_xlsx_export(
@@ -1107,7 +1172,7 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         download_dir: Path,
         timeout_sec: int,
     ) -> Optional[Path]:
-        """尝试通过页面菜单触发官方导出 .xlsx；菜单不可见时返回 None，下载异常记录真实根因。"""
+        """尝试通过页面菜单触发官方导出 .xlsx；菜单不可见时记录精确阶段，下载异常记录真实根因。"""
         menu_selectors = (
             ".menu-button-file",
             "[aria-label='file']",
@@ -1128,40 +1193,35 @@ class TencentDocsBrowserConnector(BaseDocConnector):
             "text=Microsoft Excel",
         )
         self._last_export_error = None
+        self._last_export_stage = None
         try:
-            menu_loc = None
-            menu_deadline = time.monotonic() + 2.0
-            while time.monotonic() < menu_deadline and menu_loc is None:
+            first_menu = _wait_first_visible_locator(page, menu_selectors, timeout_sec=3.0)
+            if first_menu is None:
+                self._last_export_stage = "menu_not_found"
+                return None
+
+            export_sub_loc = self._ensure_submenu_visible(
+                page, first_menu, submenu_selectors, use_hover=False, attempts=4
+            )
+            if export_sub_loc is None:
                 for sel in menu_selectors:
                     loc = page.locator(sel).first
-                    if loc.count() > 0 and loc.is_visible():
-                        menu_loc = loc
-                        break
-                if menu_loc is None:
-                    time.sleep(0.15)
-
-            export_sub_loc = None
-            if menu_loc is not None:
-                export_sub_loc = self._ensure_submenu_visible(
-                    page, menu_loc, submenu_selectors, use_hover=False, attempts=3
-                )
-            for sel in menu_selectors:
-                if export_sub_loc is not None:
-                    break
-                loc = page.locator(sel).first
-                if loc.count() > 0 and loc.is_visible():
+                    if loc is first_menu or loc.count() == 0 or not loc.is_visible():
+                        continue
                     export_sub_loc = self._ensure_submenu_visible(
                         page, loc, submenu_selectors, use_hover=False, attempts=3
                     )
                     if export_sub_loc is not None:
                         break
             if export_sub_loc is None:
+                self._last_export_stage = "submenu_not_opened"
                 return None
 
             local_xlsx_loc = self._ensure_submenu_visible(
-                page, export_sub_loc, local_xlsx_selectors, use_hover=True, attempts=3
+                page, export_sub_loc, local_xlsx_selectors, use_hover=True, attempts=4
             )
             if local_xlsx_loc is None:
+                self._last_export_stage = "local_xlsx_not_found"
                 return None
 
             with page.expect_download(timeout=timeout_sec * 1000) as dl_info:

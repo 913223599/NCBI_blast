@@ -461,7 +461,8 @@ async function handleConfirmPrint(): Promise<void> {
                 <th>学名 / 宿主与效价</th>
                 <th>编号</th>
                 <th>孔位</th>
-                <th>管序/代数</th>
+                <th>代数</th>
+                <th>管序</th>
                 <th>日期</th>
               </tr>
             </thead>
@@ -473,6 +474,7 @@ async function handleConfirmPrint(): Promise<void> {
                 <td class="mono">{{ rec.vial_id }}</td>
                 <td class="mono">{{ rec.location || '-' }}</td>
                 <td>{{ rec.passage || '-' }}</td>
+                <td>{{ rec.tube_order || '-' }}</td>
                 <td>{{ rec.date || '-' }}</td>
               </tr>
             </tbody>

@@ -6,6 +6,10 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { getBridge } from '../bridge'
 import type { AppLocale } from '../locales'
+import {
+  normalizeFreezer3DRenderMode,
+  type Freezer3DRenderMode,
+} from '../components/strain/freezer3d/renderProfile'
 import { createLogger } from '../utils/logger'
 const logger = createLogger('app')
 
@@ -17,6 +21,16 @@ function readInitialLocale(): AppLocale {
     // 忽略受限存储环境
   }
   return 'zh_CN'
+}
+
+function readInitialFreezer3DRenderMode(): Freezer3DRenderMode {
+  try {
+    const saved =
+      typeof localStorage !== 'undefined' ? localStorage.getItem('freezer3d_render_mode') : null
+    return normalizeFreezer3DRenderMode(saved)
+  } catch {
+    return 'auto'
+  }
 }
 
 export interface NotificationItem {
@@ -35,6 +49,7 @@ export const useAppStore = defineStore('app', () => {
   const translations = ref<Record<string, string>>({})
   const translationsLocale = ref<AppLocale | null>(null)
   const projectRoot = ref('')
+  const freezer3dRenderMode = ref<Freezer3DRenderMode>(readInitialFreezer3DRenderMode())
 
   /* -------- 计算属性 -------- */
   const isZhCN = computed(() => locale.value === 'zh_CN')
@@ -104,6 +119,16 @@ export const useAppStore = defineStore('app', () => {
     void fetchTranslations(lang)
   }
 
+  function setFreezer3DRenderMode(mode: Freezer3DRenderMode): void {
+    const normalized = normalizeFreezer3DRenderMode(mode)
+    freezer3dRenderMode.value = normalized
+    try {
+      localStorage.setItem('freezer3d_render_mode', normalized)
+    } catch {
+      // 忽略受限存储环境
+    }
+  }
+
   function setPageTitle(title: string): void {
     pageTitle.value = title
   }
@@ -170,12 +195,14 @@ export const useAppStore = defineStore('app', () => {
     translations,
     translationsLocale,
     projectRoot,
+    freezer3dRenderMode,
     isZhCN,
     toggleSidebar,
     initSidebarState,
     showNotification,
     dismissNotification,
     setLocale,
+    setFreezer3DRenderMode,
     setPageTitle,
     fetchTranslations,
   }

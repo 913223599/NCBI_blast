@@ -18,7 +18,7 @@
 
 ### 2.2 远程表格读写提速与阻塞消除
 - **浏览器环境自检与子进程优化**（`src/utils/headless_browser_manager.py`）：`icacls` 与安装子进程补齐 Windows `CREATE_NO_WINDOW` 隐藏窗口标志；`get_cached_browser_report` 引入 `300s` TTL 缓存，`get_launch_options` 与 `TencentDocsBrowserConnector._ensure_browser_ready` 复用缓存报告，消除重复扫描与子进程启动。
-- **导出菜单动态短轮询与真实错误透出**（`src/backend/services/biobank/connectors/tencent_docs_browser.py`）：移除导出菜单入口固定 `time.sleep(1.5)` 与 `0.8s` 固定等待，改为 `0.15s` 短轮询探测菜单与子菜单；Wait 仅对超时容错，透出下载异常真实根因。
+- **导出菜单动态短轮询与真实错误透出**（`src/backend/services/biobank/connectors/tencent_docs_browser.py`）：移除导出菜单入口固定 `time.sleep(1.5)` 与 `0.8s` 固定等待，改为 `0.15s` 短轮询探测菜单与子菜单；Wait 仅对超时容错，透出下载异常真实根因；后续（`v2.7.8`）补齐 `_wait_spreadsheet_app_ready` 等待慢载大表 `SpreadsheetApp.workbook.worksheetManager` 就绪、`page.wait_for_function` 超时智能降级与 `_ensure_submenu_visible` 防延迟弹出后重复点击误关（含 `_last_export_stage` 失败阶段诊断字段）。
 - **页内读取与写入防卡死**（`src/backend/services/biobank/tencent_docs_sheet_db.py`）：
   - `__enter__` 设置 `page.set_default_timeout(20000)` 并合并检测 `worksheetManager.getSheetList().length > 0`，缩短固定等待；
   - `read_sheet_live` 默认扫描上限放宽至 `10000`，新增连续 `150` 空行早停，修复空网格超 `5000` 行误判 `truncated=True` 永久拒写；

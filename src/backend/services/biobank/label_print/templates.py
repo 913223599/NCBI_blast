@@ -28,34 +28,36 @@ BUILTIN_TEMPLATES: Dict[str, Dict[str, Any]] = {
     "cryovial_2ml_dm": {
         "id": "cryovial_2ml_dm",
         "name": "2mL 冷冻管模板 (30x15mm · DM 码)",
-        "description": "菌毒种库首选 30x15mm 冻存管模板：圆角外框、中文种名、学名、菌株编号、冻存日期、盒位、管序/代数与 DataMatrix 二维码",
+        "description": "菌毒种库首选 30x15mm 冻存管模板：圆角外框、中文种名、学名、菌株编号、冻存日期、盒位、代数、管序与 DataMatrix 二维码",
         "is_custom": False,
         "media_spec_id": "dual_30x15_g2",
         "fields": [
             {"key": "name", "label": "菌株/样本名称", "default": "大肠杆菌 DH5α"},
             {"key": "latin_name", "label": "学名/描述", "default": "E. coli DH5α"},
-            {"key": "passage", "label": "代数/管序", "default": "1/3"},
+            {"key": "passage", "label": "代数", "default": "P1"},
+            {"key": "tube_order", "label": "管序", "default": "1/3"},
             {"key": "location", "label": "盒位/位置", "default": "HJBV-AA-01"},
             {"key": "date", "label": "冻存日期", "default": "2026-12-02"},
             {"key": "vial_id", "label": "冻存编号", "default": "HJBV0001"},
             {"key": "original_code", "label": "原始编号", "default": "S-01"},
         ],
         "elements": [
-            {"type": "rect", "x": 12, "y": 4, "w": 226, "h": 110, "thickness": 2, "corner_radius": 8, "filled": False, "locked": True},
-            {"type": "text", "x": 22, "y": 8, "size": 16, "font_family": "msyh", "bold": True, "align": "left", "rotation": 0, "content": "{name}"},
-            {"type": "line", "x": 12, "y": 29, "x2": 238, "y2": 29, "width": 1, "locked": False},
-            {"type": "text", "x": 22, "y": 33, "size": 16, "font_family": "arial", "bold": True, "align": "left", "rotation": 0, "content": "{latin_name}"},
-            {"type": "text", "x": 22, "y": 53, "size": 16, "font_family": "arial", "bold": True, "align": "left", "rotation": 0, "content": "{vial_id}"},
-            {"type": "text", "x": 22, "y": 74, "size": 16, "font_family": "arial", "bold": True, "align": "left", "rotation": 0, "content": "{date}"},
-            {"type": "text", "x": 22, "y": 94, "size": 16, "font_family": "simhei", "bold": True, "align": "left", "rotation": 0, "content": "{location}"},
-            {"type": "datamatrix", "x": 175, "y": 53, "size": 57, "w": 57, "h": 57, "rotation": 0, "content": "{vial_id}"},
-            {"type": "text", "x": 210, "y": 10, "size": 16, "font_family": "arial", "bold": True, "align": "left", "rotation": 0, "content": "{passage}"},
+            {"type": "rect", "x": 7, "y": 4, "w": 226, "h": 110, "thickness": 2, "corner_radius": 8, "filled": False, "locked": True},
+            {"type": "text", "x": 17, "y": 8, "size": 16, "font_family": "msyh", "bold": True, "align": "left", "rotation": 0, "content": "{name}"},
+            {"type": "line", "x": 7, "y": 29, "x2": 233, "y2": 29, "width": 1, "locked": False},
+            {"type": "text", "x": 17, "y": 33, "size": 16, "font_family": "arial", "bold": True, "align": "left", "rotation": 0, "content": "{latin_name}"},
+            {"type": "text", "x": 17, "y": 53, "size": 16, "font_family": "arial", "bold": True, "align": "left", "rotation": 0, "content": "{vial_id}"},
+            {"type": "text", "x": 17, "y": 74, "size": 16, "font_family": "arial", "bold": True, "align": "left", "rotation": 0, "content": "{date}"},
+            {"type": "text", "x": 17, "y": 94, "size": 16, "font_family": "simhei", "bold": True, "align": "left", "rotation": 0, "content": "{location}"},
+            {"type": "text", "x": 223, "y": 35, "size": 11, "font_family": "arial", "bold": True, "align": "right", "invert": True, "rotation": 0, "content": "{tube_order}"},
+            {"type": "datamatrix", "x": 170, "y": 53, "size": 57, "w": 57, "h": 57, "rotation": 0, "content": "{vial_id}"},
+            {"type": "text", "x": 227, "y": 10, "size": 16, "font_family": "arial", "bold": True, "align": "right", "rotation": 0, "content": "{passage}"},
         ],
     },
     "phage_cryovial_2ml_dm": {
         "id": "phage_cryovial_2ml_dm",
         "name": "2mL 噬菌体冷冻管模板 (30x15mm · DM 码)",
-        "description": "噬菌体专用 30x15mm 冻存管模板：展示噬菌体名称、冻存编号、宿主菌编号、效价/原编号、位置、日期与 DataMatrix 二维码",
+        "description": "噬菌体专用 30x15mm 冻存管模板：展示噬菌体名称、代数、管序、冻存编号、宿主菌编号、效价/原编号、位置、日期与 DataMatrix 二维码",
         "is_custom": False,
         "media_spec_id": "dual_30x15_g2",
         "fields": [
@@ -65,19 +67,21 @@ BUILTIN_TEMPLATES: Dict[str, Dict[str, Any]] = {
             {"key": "titer", "label": "效价 (PFU/mL)", "default": "2e10"},
             {"key": "location", "label": "盒位/位置", "default": "HJPV-AA-01"},
             {"key": "date", "label": "冻存日期", "default": "2026-12-02"},
-            {"key": "passage", "label": "管序/代数", "default": "1/3"},
+            {"key": "passage", "label": "代数", "default": "P1"},
+            {"key": "tube_order", "label": "管序", "default": "1/3"},
             {"key": "phage_original_code", "label": "噬菌体原编号", "default": "HP001"},
         ],
         "elements": [
-            {"type": "rect", "x": 12, "y": 4, "w": 226, "h": 110, "thickness": 2, "corner_radius": 8, "filled": False, "locked": True},
-            {"type": "text", "x": 20, "y": 8, "size": 15, "font_family": "msyh", "bold": True, "align": "left", "rotation": 0, "content": "{name}"},
-            {"type": "text", "x": 210, "y": 9, "size": 15, "font_family": "arial", "bold": True, "align": "left", "rotation": 0, "content": "{passage}"},
-            {"type": "line", "x": 12, "y": 29, "x2": 238, "y2": 29, "width": 1, "locked": False},
-            {"type": "text", "x": 20, "y": 33, "size": 15, "font_family": "arial", "bold": True, "align": "left", "rotation": 0, "content": "{vial_id}  {phage_original_code}"},
-            {"type": "text", "x": 20, "y": 53, "size": 13, "font_family": "msyh", "bold": True, "align": "left", "rotation": 0, "content": "H:{host}"},
-            {"type": "text", "x": 20, "y": 73, "size": 13, "font_family": "arial", "bold": False, "align": "left", "rotation": 0, "content": "T:{titer}"},
-            {"type": "text", "x": 20, "y": 93, "size": 12, "font_family": "simhei", "bold": True, "align": "left", "rotation": 0, "content": "{location} {date}"},
-            {"type": "datamatrix", "x": 175, "y": 53, "size": 57, "w": 57, "h": 57, "rotation": 0, "content": "{vial_id}"},
+            {"type": "rect", "x": 7, "y": 4, "w": 226, "h": 110, "thickness": 2, "corner_radius": 8, "filled": False, "locked": True},
+            {"type": "text", "x": 15, "y": 8, "size": 15, "font_family": "msyh", "bold": True, "align": "left", "rotation": 0, "content": "{name}"},
+            {"type": "text", "x": 227, "y": 9, "size": 15, "font_family": "arial", "bold": True, "align": "right", "rotation": 0, "content": "{passage}"},
+            {"type": "line", "x": 7, "y": 29, "x2": 233, "y2": 29, "width": 1, "locked": False},
+            {"type": "text", "x": 15, "y": 33, "size": 15, "font_family": "arial", "bold": True, "align": "left", "rotation": 0, "content": "{vial_id}  {phage_original_code}"},
+            {"type": "text", "x": 223, "y": 35, "size": 11, "font_family": "arial", "bold": True, "align": "right", "invert": True, "rotation": 0, "content": "{tube_order}"},
+            {"type": "text", "x": 15, "y": 53, "size": 13, "font_family": "msyh", "bold": True, "align": "left", "rotation": 0, "content": "H:{host}"},
+            {"type": "text", "x": 15, "y": 73, "size": 13, "font_family": "arial", "bold": False, "align": "left", "rotation": 0, "content": "T:{titer}"},
+            {"type": "text", "x": 15, "y": 93, "size": 12, "font_family": "simhei", "bold": True, "align": "left", "rotation": 0, "content": "{location} {date}"},
+            {"type": "datamatrix", "x": 170, "y": 53, "size": 57, "w": 57, "h": 57, "rotation": 0, "content": "{vial_id}"},
         ],
     },
     "cryovial_tube": {
@@ -89,7 +93,8 @@ BUILTIN_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "fields": [
             {"key": "name", "label": "菌株/样本名称", "default": "大肠杆菌 DH5α"},
             {"key": "latin_name", "label": "学名/描述", "default": "E. coli DH5α"},
-            {"key": "passage", "label": "代数/管序", "default": "P3"},
+            {"key": "passage", "label": "代数", "default": "P1"},
+            {"key": "tube_order", "label": "管序", "default": "1/3"},
             {"key": "location", "label": "盒位/位置", "default": "HJBV-AA-01"},
             {"key": "date", "label": "冻存日期", "default": "2026-12-02"},
             {"key": "vial_id", "label": "冻存编号", "default": "HJBV0001"},
@@ -112,7 +117,8 @@ BUILTIN_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "fields": [
             {"key": "name", "label": "菌株/样本名称", "default": "大肠杆菌 DH5α"},
             {"key": "latin_name", "label": "学名/描述", "default": "E. coli DH5α"},
-            {"key": "passage", "label": "代数/管序", "default": "P3"},
+            {"key": "passage", "label": "代数", "default": "P1"},
+            {"key": "tube_order", "label": "管序", "default": "1/3"},
             {"key": "location", "label": "盒位/位置", "default": "HJBV-AA-01"},
             {"key": "date", "label": "冻存日期", "default": "2026-12-02"},
             {"key": "vial_id", "label": "冻存编号", "default": "HJBV0001"},
@@ -210,6 +216,7 @@ _KNOWN_OPTIONAL_PLACEHOLDERS = (
     "sn",
     "location",
     "passage",
+    "tube_order",
     "original_code",
     "phage_original_code",
     "host",
@@ -384,6 +391,8 @@ class TemplateManager:
                     row[key] = f"HJBV{idx:04d}"
                 elif key == "passage":
                     row[key] = f"P{idx}"
+                elif key == "tube_order":
+                    row[key] = f"{idx}/5"
                 elif key == "location":
                     row[key] = f"HJBV-AA-{idx:02d}"
                 elif key == "date":

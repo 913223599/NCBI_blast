@@ -166,6 +166,12 @@
   "strain.sidebar.multi_location_title": "All locations:\n{positions}",
   "strain.sidebar.multi_location_label": "[Multiple slots] (hover for {count} locations)",
   "strain.sidebar.more_positions": "... ({count} locations total)",
+  "strain.sidebar.collapse": "Collapse",
+  "strain.sidebar.expand": "Expand Sidebar",
+  "strain.sidebar.page_prev": "Prev",
+  "strain.sidebar.page_next": "Next",
+  "strain.sidebar.page_summary": "Page {current}/{total} · {count} items",
+  "strain.sidebar.page_size_label": "{size}/page",
 
   "strain.freezer.empty_title": "Select a Freezer",
   "strain.freezer.empty_desc": "Choose a freezer from the left list to inspect its racks, boxes, and sample layout",

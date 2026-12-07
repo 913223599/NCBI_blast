@@ -955,6 +955,13 @@ def build_label_print_payload(
         optimal_medium = _meta_val(item, meta, "optimal_medium", "optimalMedium")
         halo = _meta_val(item, meta, "has_depolymerase_halo", "hasDepolymeraseHalo")
         base_formula = _meta_val(item, meta, "is_base_formula", "isBaseFormula")
+        raw_passage = (
+            _meta_val(item, meta, "passage", "passage")
+            or _meta_val(item, meta, "passage_number", "passageNumber")
+            or _meta_val(item, meta, "code_passage", "codePassage")
+        )
+        if raw_passage == "0":
+            raw_passage = ""
         host_val = str(item.get("host") or optimal_host or initial_host or "").strip()
 
         jobs.append(
@@ -971,6 +978,7 @@ def build_label_print_payload(
                 "tube_count": len(tube_slots),
                 "storage_date": item.get("storage_date") or "",
                 "original_code": item.get("original_code") or phage_orig or "",
+                "passage": raw_passage,
                 "host": host_val,
                 "phage_original_code": phage_orig,
                 "initial_host_code": initial_host,

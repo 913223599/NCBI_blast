@@ -26,6 +26,8 @@ import {
   ensureBoxOverviewLabelBuilt,
   releaseBoxDetails,
   releaseBoxOverviewLabels,
+  releaseEmptyBayLabel,
+  releasePhysicalBoxLabels,
   updateBoxHighlightRing,
   updateBoxHoverGhostTube,
 } from './boxDetailBuilder'
@@ -41,6 +43,7 @@ import {
 } from './geometryMergeUtils'
 import {
   createBrushedMetalRoughnessMap,
+  createContactShadowTexture,
   createDrawerLabelTexture,
   createEmptyBaySlotTexture,
   createFreezerLcdTexture,
@@ -57,6 +60,8 @@ export {
   ensureBoxOverviewLabelBuilt,
   releaseBoxDetails,
   releaseBoxOverviewLabels,
+  releaseEmptyBayLabel,
+  releasePhysicalBoxLabels,
   updateBoxHighlightRing,
   updateBoxHoverGhostTube,
 }
@@ -145,6 +150,45 @@ export type FreezerMeshUserData =
       boxId: string
     }
 
+export type FreezerSurfaceMaterial = THREE.MeshStandardMaterial | THREE.MeshLambertMaterial
+
+export interface SharedFreezerAssetOptions {
+  useLightweightMaterials?: boolean
+  enableSurfaceMaps?: boolean
+  enableContactShadowDecal?: boolean
+}
+
+interface SurfaceMatParams {
+  color: THREE.ColorRepresentation
+  emissive?: THREE.ColorRepresentation
+  emissiveIntensity?: number
+  roughness?: number
+  metalness?: number
+  transparent?: boolean
+  opacity?: number
+  depthWrite?: boolean
+  bumpMap?: THREE.Texture
+  bumpScale?: number
+  roughnessMap?: THREE.Texture
+}
+
+function createSurfaceMaterial(
+  useLight: boolean,
+  params: SurfaceMatParams,
+): FreezerSurfaceMaterial {
+  if (useLight) {
+    return new THREE.MeshLambertMaterial({
+      color: params.color,
+      ...(params.emissive !== undefined ? { emissive: params.emissive } : {}),
+      ...(params.emissiveIntensity !== undefined ? { emissiveIntensity: params.emissiveIntensity } : {}),
+      ...(params.transparent !== undefined ? { transparent: params.transparent } : {}),
+      ...(params.opacity !== undefined ? { opacity: params.opacity } : {}),
+      ...(params.depthWrite !== undefined ? { depthWrite: params.depthWrite } : {}),
+    })
+  }
+  return new THREE.MeshStandardMaterial(params)
+}
+
 /** 跨冰箱共享的基础几何体与材质模板（降低 DrawCall 与显存） */
 export interface SharedFreezerAssets {
   unitBoxGeo: THREE.BoxGeometry
@@ -160,42 +204,50 @@ export interface SharedFreezerAssets {
   emptySlotBottomGeo: THREE.CircleGeometry
   highlightRingGeo: THREE.RingGeometry
   locateHighlightRingGeo: THREE.RingGeometry
-  shellWhiteMat: THREE.MeshStandardMaterial
-  darkFrameMat: THREE.MeshStandardMaterial
-  gasketMat: THREE.MeshStandardMaterial
-  rubberMat: THREE.MeshStandardMaterial
-  stainlessMat: THREE.MeshStandardMaterial
-  chromeMat: THREE.MeshStandardMaterial
-  brassLockMat: THREE.MeshStandardMaterial
-  ledStripMat: THREE.MeshStandardMaterial
-  ledIdleMat: THREE.MeshStandardMaterial
-  ledActiveMat: THREE.MeshStandardMaterial
-  rackEmptyLedMat: THREE.MeshStandardMaterial
-  drawerLedIdleMat: THREE.MeshStandardMaterial
-  drawerLedActiveMat: THREE.MeshStandardMaterial
-  innerDoorMat: THREE.MeshStandardMaterial
-  drawerTrayMat: THREE.MeshStandardMaterial
-  boxBaseMat: THREE.MeshStandardMaterial
-  boxWallMat: THREE.MeshStandardMaterial
-  staticBoxBodyMat: THREE.MeshStandardMaterial
-  staticBoxLidMat: THREE.MeshStandardMaterial
-  boxLidMat: THREE.MeshStandardMaterial
+  shellWhiteMat: FreezerSurfaceMaterial
+  darkFrameMat: FreezerSurfaceMaterial
+  gasketMat: FreezerSurfaceMaterial
+  rubberMat: FreezerSurfaceMaterial
+  stainlessMat: FreezerSurfaceMaterial
+  chromeMat: FreezerSurfaceMaterial
+  brassLockMat: FreezerSurfaceMaterial
+  ledStripMat: FreezerSurfaceMaterial
+  ledIdleMat: FreezerSurfaceMaterial
+  ledActiveMat: FreezerSurfaceMaterial
+  rackEmptyLedMat: FreezerSurfaceMaterial
+  drawerLedIdleMat: FreezerSurfaceMaterial
+  drawerLedActiveMat: FreezerSurfaceMaterial
+  innerDoorMat: FreezerSurfaceMaterial
+  drawerTrayMat: FreezerSurfaceMaterial
+  boxBaseMat: FreezerSurfaceMaterial
+  boxWallMat: FreezerSurfaceMaterial
+  staticBoxBodyMat: FreezerSurfaceMaterial
+  staticBoxLidMat: FreezerSurfaceMaterial
+  boxLidMat: FreezerSurfaceMaterial
   boxAccentHighlightMat: THREE.MeshBasicMaterial
-  tubeBodyMat: THREE.MeshStandardMaterial
-  tubeLiquidMat: THREE.MeshStandardMaterial
-  tubeCapInstanceMat: THREE.MeshStandardMaterial
-  ghostTubeBodyMat: THREE.MeshStandardMaterial
-  ghostTubeCapMat: THREE.MeshStandardMaterial
-  emptySlotMat: THREE.MeshStandardMaterial
-  emptySlotBottomMat: THREE.MeshStandardMaterial
-  emptyBayMat: THREE.MeshStandardMaterial
+  tubeBodyMat: FreezerSurfaceMaterial
+  tubeLiquidMat: FreezerSurfaceMaterial
+  tubeCapInstanceMat: FreezerSurfaceMaterial
+  ghostTubeBodyMat: FreezerSurfaceMaterial
+  ghostTubeCapMat: FreezerSurfaceMaterial
+  emptySlotMat: FreezerSurfaceMaterial
+  emptySlotBottomMat: FreezerSurfaceMaterial
+  emptyBayMat: FreezerSurfaceMaterial
   emptyBayHoverMat: THREE.MeshBasicMaterial
   invisibleHitMat: THREE.MeshBasicMaterial
   highlightRingMat: THREE.MeshBasicMaterial
-  gridDividerMat: THREE.MeshStandardMaterial
+  gridDividerMat: FreezerSurfaceMaterial
+  contactShadowMat: THREE.MeshBasicMaterial | null
 }
 
-export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAssets {
+export function createSharedFreezerAssets(
+  bag: DisposableBag,
+  options: SharedFreezerAssetOptions = {},
+): SharedFreezerAssets {
+  const useLight = Boolean(options.useLightweightMaterials)
+  const enableSurfaceMaps = options.enableSurfaceMaps !== false
+  const enableContactShadowDecal = Boolean(options.enableContactShadowDecal)
+
   const unitBoxGeo = trackGeometry(bag, new THREE.BoxGeometry(1, 1, 1))
   const unitCylinderGeo = trackGeometry(bag, new THREE.CylinderGeometry(0.5, 0.5, 1, 12))
   const unitCryoBoxBaseGeo = createUnitCryoBoxBaseGeometry(bag)
@@ -214,13 +266,41 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
   const locateHighlightRingGeo = trackGeometry(bag, new THREE.RingGeometry(0.38, 0.60, 28))
   locateHighlightRingGeo.rotateX(-Math.PI / 2)
 
-  const brushedRoughnessMap = createBrushedMetalRoughnessMap()
+  const brushedRoughnessMap = enableSurfaceMaps && !useLight ? createBrushedMetalRoughnessMap() : null
   if (brushedRoughnessMap) {
     trackTexture(bag, brushedRoughnessMap)
   }
-  const powderBumpMap = createPowderCoatBumpMap()
+  const powderBumpMap = enableSurfaceMaps && !useLight ? createPowderCoatBumpMap() : null
   if (powderBumpMap) {
     trackTexture(bag, powderBumpMap)
+  }
+
+  let contactShadowMat: THREE.MeshBasicMaterial | null = null
+  if (enableContactShadowDecal) {
+    const shadowTex = createContactShadowTexture()
+    if (shadowTex) {
+      trackTexture(bag, shadowTex)
+      contactShadowMat = trackMaterial(
+        bag,
+        new THREE.MeshBasicMaterial({
+          map: shadowTex,
+          transparent: true,
+          depthWrite: false,
+          toneMapped: false,
+        }),
+      )
+    } else {
+      contactShadowMat = trackMaterial(
+        bag,
+        new THREE.MeshBasicMaterial({
+          color: '#0f172a',
+          transparent: true,
+          opacity: 0.18,
+          depthWrite: false,
+          toneMapped: false,
+        }),
+      )
+    }
   }
 
   return {
@@ -239,7 +319,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     locateHighlightRingGeo,
     shellWhiteMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#f8fafc',
         roughness: 0.3,
         metalness: 0.14,
@@ -248,19 +328,19 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     darkFrameMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.5, metalness: 0.28 }),
+      createSurfaceMaterial(useLight, { color: '#1e293b', roughness: 0.5, metalness: 0.28 }),
     ),
     gasketMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({ color: '#0f172a', roughness: 0.78, metalness: 0.05 }),
+      createSurfaceMaterial(useLight, { color: '#0f172a', roughness: 0.78, metalness: 0.05 }),
     ),
     rubberMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({ color: '#111827', roughness: 0.85, metalness: 0.04 }),
+      createSurfaceMaterial(useLight, { color: '#111827', roughness: 0.85, metalness: 0.04 }),
     ),
     stainlessMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#d4dce6',
         roughness: 0.36,
         metalness: 0.82,
@@ -269,15 +349,15 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     chromeMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({ color: '#e8eef5', roughness: 0.14, metalness: 0.92 }),
+      createSurfaceMaterial(useLight, { color: '#e8eef5', roughness: 0.14, metalness: 0.92 }),
     ),
     brassLockMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({ color: '#d97706', roughness: 0.26, metalness: 0.85 }),
+      createSurfaceMaterial(useLight, { color: '#d97706', roughness: 0.26, metalness: 0.85 }),
     ),
     ledStripMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#e0f2fe',
         emissive: '#bae6fd',
         emissiveIntensity: 0.9,
@@ -286,7 +366,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     ledIdleMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#0284c7',
         emissive: '#0284c7',
         emissiveIntensity: 0.45,
@@ -295,7 +375,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     ledActiveMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#10b981',
         emissive: '#10b981',
         emissiveIntensity: 0.85,
@@ -304,7 +384,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     rackEmptyLedMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#334155',
         emissive: '#1e293b',
         emissiveIntensity: 0.15,
@@ -313,7 +393,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     drawerLedIdleMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#38bdf8',
         emissive: '#38bdf8',
         emissiveIntensity: 0.25,
@@ -322,7 +402,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     drawerLedActiveMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#10b981',
         emissive: '#10b981',
         emissiveIntensity: 0.85,
@@ -331,7 +411,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     innerDoorMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#dbeafe',
         roughness: 0.14,
         metalness: 0.08,
@@ -342,7 +422,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     drawerTrayMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#94a3b8',
         roughness: 0.42,
         metalness: 0.72,
@@ -351,7 +431,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     boxBaseMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#ffffff',
         emissive: '#e2e8f0',
         emissiveIntensity: 0.14,
@@ -361,11 +441,11 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     boxWallMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.34, metalness: 0.06 }),
+      createSurfaceMaterial(useLight, { color: '#e2e8f0', roughness: 0.34, metalness: 0.06 }),
     ),
     staticBoxBodyMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#ffffff',
         emissive: '#e2e8f0',
         emissiveIntensity: 0.14,
@@ -375,7 +455,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     staticBoxLidMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#0284c7',
         emissive: '#0369a1',
         emissiveIntensity: 0.25,
@@ -387,7 +467,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     boxLidMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#0ea5e9',
         emissive: '#0284c7',
         emissiveIntensity: 0.16,
@@ -404,7 +484,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     tubeBodyMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#e2e8f0',
         roughness: 0.2,
         metalness: 0.06,
@@ -414,7 +494,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     tubeLiquidMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#bae6fd',
         roughness: 0.15,
         metalness: 0.02,
@@ -424,11 +504,11 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     tubeCapInstanceMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.28, metalness: 0.15 }),
+      createSurfaceMaterial(useLight, { color: '#ffffff', roughness: 0.28, metalness: 0.15 }),
     ),
     ghostTubeBodyMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#7dd3fc',
         emissive: '#38bdf8',
         emissiveIntensity: 0.28,
@@ -441,7 +521,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     ghostTubeCapMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#0ea5e9',
         emissive: '#38bdf8',
         emissiveIntensity: 0.45,
@@ -454,7 +534,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     emptySlotMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#94a3b8',
         roughness: 0.6,
         metalness: 0.1,
@@ -464,7 +544,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     emptySlotBottomMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#cbd5e1',
         roughness: 0.72,
         metalness: 0.05,
@@ -474,7 +554,7 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     emptyBayMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({
+      createSurfaceMaterial(useLight, {
         color: '#94a3b8',
         roughness: 0.52,
         metalness: 0.25,
@@ -510,8 +590,9 @@ export function createSharedFreezerAssets(bag: DisposableBag): SharedFreezerAsse
     ),
     gridDividerMat: trackMaterial(
       bag,
-      new THREE.MeshStandardMaterial({ color: '#cbd5e1', roughness: 0.5, metalness: 0.06 }),
+      createSurfaceMaterial(useLight, { color: '#cbd5e1', roughness: 0.5, metalness: 0.06 }),
     ),
+    contactShadowMat,
   }
 }
 
@@ -567,6 +648,7 @@ export interface BoxRig {
   emptyBayLabelMesh: THREE.Mesh | null
   emptyBayHoverMesh: THREE.Mesh | null
   overviewLabelDisposables: Array<{ dispose: () => void }>
+  emptyBayLabelDisposables: Array<{ dispose: () => void }>
   selectionFrameMesh: THREE.Mesh | null
   restLocalPos: THREE.Vector3
   boxWidth: number
@@ -779,7 +861,12 @@ function buildEmptyBayLabelOnRig(boxRig: BoxRig): void {
   })
   boxRig.emptyBayGroup.add(mesh)
   boxRig.emptyBayLabelMesh = mesh
-  boxRig.overviewLabelDisposables.push(emptyTex, geo, mat)
+  boxRig.emptyBayLabelDisposables.push(emptyTex, geo, mat)
+}
+
+/** 按需确保空盒位占位贴纸已生成（幂等，已有则直接跳过） */
+export function ensureEmptyBayLabelBuilt(boxRig: BoxRig): void {
+  buildEmptyBayLabelOnRig(boxRig)
 }
 
 /** 原地刷新冻存盒侧标、顶面简标与空位标记（改名后无闪烁更新） */
@@ -1002,6 +1089,7 @@ function buildBoxRig(
     emptyBayLabelMesh: null,
     emptyBayHoverMesh,
     overviewLabelDisposables: [],
+    emptyBayLabelDisposables: [],
     selectionFrameMesh,
     restLocalPos: restLocalPos.clone(),
     boxWidth,
@@ -1681,6 +1769,17 @@ export function buildFreezerUnit(
   const { occupied, total, sampleCount, usedBoxes, totalBoxes } = countFreezerOccupancy(freezer)
 
   const { shellPickObjects: bodyPickObjects } = buildOuterCabinetBody(freezer.id, rootGroup, assets, bag)
+  if (assets.contactShadowMat) {
+    const contactGeo = trackGeometry(
+      bag,
+      new THREE.PlaneGeometry(FREEZER_DIMS.bodyWidth * 1.34, FREEZER_DIMS.bodyDepth * 1.34),
+    )
+    contactGeo.rotateX(-Math.PI / 2)
+    const contactMesh = new THREE.Mesh(contactGeo, assets.contactShadowMat)
+    contactMesh.position.set(0, 0.002, 0.02)
+    contactMesh.raycast = (): void => undefined
+    rootGroup.add(contactMesh)
+  }
   const { doorPivot, handleLeverPivot, doorPickObjects } = buildOuterDoor(
     freezer,
     occupied,

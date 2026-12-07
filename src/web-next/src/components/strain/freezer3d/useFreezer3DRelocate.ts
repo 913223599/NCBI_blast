@@ -50,22 +50,6 @@ export function buildRelocateSlotKey(ref: BoxLocationRef): string {
   return `${ref.freezer_id}|${ref.shelf_id}|${ref.cabinet_id}|${ref.drawer_id}|${ref.box_id}`
 }
 
-function isBoxOriginallyEmpty(
-  freezerId: string,
-  box: FreezerBox,
-  records: StrainRecord[],
-): boolean {
-  const hasPosOccupied = (box.positions || []).some((p) => p.occupied)
-  if (hasPosOccupied) return false
-  const boxIdLower = box.id.trim().toLowerCase()
-  const freezerLower = freezerId.trim().toLowerCase()
-  return !records.some(
-    (r) =>
-      String(r.freezerId || '').trim().toLowerCase() === freezerLower &&
-      String(r.boxId || '').trim().toLowerCase() === boxIdLower,
-  )
-}
-
 export function useFreezer3DRelocate(options: {
   getFreezers: () => Freezer[]
   getRecords: () => StrainRecord[]
@@ -80,6 +64,27 @@ export function useFreezer3DRelocate(options: {
   const activeStagedKey = ref<string | null>(null)
   const plannedMoves = ref<PlannedRelocateMove[]>([])
   const committingRelocate = ref(false)
+
+  // 将记录归属的盒键索引化，避免在批量取出/落位时对 records 全表做 O(boxes * records) 线性扫描
+  const occupiedRecordBoxKeySet = computed<Set<string>>(() => {
+    const set = new Set<string>()
+    for (const r of options.getRecords()) {
+      const fId = String(r.freezerId || '').trim().toLowerCase()
+      const bId = String(r.boxId || '').trim().toLowerCase()
+      if (fId && bId) {
+        set.add(`${fId}|${bId}`)
+      }
+    }
+    return set
+  })
+
+  function isSlotBoxOriginallyEmpty(freezerId: string, box: FreezerBox): boolean {
+    if ((box.positions || []).some((p) => p.occupied)) {
+      return false
+    }
+    const shortKey = `${freezerId.trim().toLowerCase()}|${box.id.trim().toLowerCase()}`
+    return !occupiedRecordBoxKeySet.value.has(shortKey)
+  }
 
   const activeStagedBox = computed<StagedRelocateBox | null>(() => {
     if (stagingBoxes.value.length === 0) return null
@@ -148,7 +153,7 @@ export function useFreezer3DRelocate(options: {
     const occupiedCount = (box.positions || []).filter((p) => p.occupied).length
     const totalCount = (box.positions || []).length || box.rows * box.cols
     const path = `${freezer.name} / ${shelf.name} / ${cabinet.name} / ${drawer.name} / ${box.name}`
-    const originallyEmpty = isBoxOriginallyEmpty(freezer.id, box, options.getRecords())
+    const originallyEmpty = isSlotBoxOriginallyEmpty(freezer.id, box)
     return {
       freezer,
       shelf,
@@ -365,7 +370,7 @@ export function useFreezer3DRelocate(options: {
         box_id: bx.id,
       }
       const key = buildRelocateSlotKey(ref)
-      const emptyOrigin = isBoxOriginallyEmpty(freezer.id, bx, options.getRecords())
+      const emptyOrigin = isSlotBoxOriginallyEmpty(freezer.id, bx)
       if (!emptyOrigin && !isKeyAlreadyRemovedFromOrigin(key)) {
         if (takeBoxToStaging(ref, true)) {
           taken += 1
@@ -450,7 +455,6 @@ export function useFreezer3DRelocate(options: {
         return false
       }
       await strain.initFromDatabase(true)
-      strain.refreshFreezerOccupancy(false)
       appStore.showNotification(
         `3D 挪盒已保存：迁移 ${res.moved_box_count} 个冻存盒（${res.updated_record_count} 条记录）`,
         'success',

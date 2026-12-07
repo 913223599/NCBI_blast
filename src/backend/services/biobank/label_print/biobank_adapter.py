@@ -99,6 +99,7 @@ def _build_phage_subtitle(
 
 
 _PLAIN_NUMERIC_TITER_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
+_PASSAGE_PREFIX_RE = re.compile(r"^[pP](\d+)$")
 _SCI_TITER_TEXT_RE = re.compile(
     r"^([+-]?\d+(?:\.\d+)?)\s*(?:[x×*]\s*10\s*(?:\^|\*\*)?|[eE])\s*([+-]?\d+)$"
 )
@@ -139,6 +140,28 @@ def format_titer_scientific(value: Any) -> str:
     exp_int = int(exp_part)
     exp_text = f"+{exp_int}" if exp_int >= 0 else str(exp_int)
     return f"{mantissa_clean}E{exp_text}"
+
+
+def format_passage_label(raw_value: Any) -> str:
+    """将样本代数规范化为 P1/P2 等形式；无有效代数（含库表默认 0）返回空串。"""
+    raw = str(raw_value or "").strip()
+    if not raw or raw in {"0", "-", "none", "None"}:
+        return ""
+    if raw.isdigit():
+        num = int(raw)
+        return f"P{num}" if num > 0 else ""
+    matched = _PASSAGE_PREFIX_RE.match(raw)
+    if matched:
+        return f"P{int(matched.group(1))}"
+    return raw
+
+
+def _pick_passage_value(*candidates: Any) -> str:
+    for cand in candidates:
+        formatted = format_passage_label(cand)
+        if formatted:
+            return formatted
+    return ""
 
 
 def _normalize_record_type(raw_type: str, sample_code: str) -> str:
@@ -207,7 +230,12 @@ def preservation_payload_to_label_records(
         )
         latin_name = sp_latin or (subtitle if sample_type == "Phage" else "")
         source_flag = str(job.get("source_flag") or "-").strip() or "-"
-        raw_passage = str(job.get("passage") or "").strip()
+        passage_val = _pick_passage_value(
+            job.get("passage"),
+            job.get("passage_number"),
+            job.get("passageNumber"),
+            job.get("code_passage"),
+        )
         tube_slots_raw = job.get("tube_slots")
         tube_slots = (
             [str(s).strip() for s in tube_slots_raw if str(s).strip()]
@@ -234,7 +262,6 @@ def preservation_payload_to_label_records(
             for idx, slot in enumerate(tube_slots, start=1):
                 tube_loc = _format_single_tube_location(box_code, position, slot)
                 tube_order = f"{idx}/{total_tubes}"
-                passage_val = raw_passage or tube_order
                 records.append(
                     {
                         "name": display_name,
@@ -245,6 +272,7 @@ def preservation_payload_to_label_records(
                         "date": storage_date,
                         "location": tube_loc,
                         "passage": passage_val,
+                        "tube_order": tube_order,
                         "tube_index": idx,
                         "tube_total": total_tubes,
                         "tube_slot": slot,
@@ -259,6 +287,7 @@ def preservation_payload_to_label_records(
                 )
         else:
             loc = position or box_code
+            tube_order_summary = "1/1" if len(tube_slots) <= 1 else f"{len(tube_slots)}支"
             records.append(
                 {
                     "name": display_name,
@@ -268,7 +297,8 @@ def preservation_payload_to_label_records(
                     "sn": sample_code,
                     "date": storage_date,
                     "location": loc,
-                    "passage": raw_passage or f"{max(1, len(tube_slots))}管",
+                    "passage": passage_val,
+                    "tube_order": tube_order_summary,
                     "original_code": original_code,
                     "source_flag": source_flag,
                     "title": display_name,
@@ -359,14 +389,12 @@ def strain_records_to_label_records(
             or meta.get("sourceFlag")
             or "-"
         ).strip() or "-"
-        raw_passage = str(
-            meta.get("passageNumber")
-            or meta.get("passage")
-            or row.get("code_passage")
-            or ""
-        ).strip()
-        if raw_passage == "0":
-            raw_passage = ""
+        raw_passage = _pick_passage_value(
+            meta.get("passageNumber"),
+            meta.get("passage"),
+            row.get("code_passage"),
+            row.get("codePassage"),
+        )
 
         extra_fields = {
             "sample_type": sample_type,
@@ -394,7 +422,8 @@ def strain_records_to_label_records(
                         "sn": sample_code,
                         "date": storage_date,
                         "location": tube_loc,
-                        "passage": raw_passage or f"{idx}/{total_tubes}",
+                        "passage": raw_passage,
+                        "tube_order": f"{idx}/{total_tubes}",
                         "tube_index": idx,
                         "tube_total": total_tubes,
                         "tube_slot": slot,
@@ -422,7 +451,8 @@ def strain_records_to_label_records(
                     "sn": sample_code,
                     "date": storage_date,
                     "location": single_loc,
-                    "passage": raw_passage or ("1/1" if len(tube_slots) <= 1 else f"{len(tube_slots)}管"),
+                    "passage": raw_passage,
+                    "tube_order": "1/1" if len(tube_slots) <= 1 else f"{len(tube_slots)}支",
                     "original_code": original_code,
                     "source_flag": source_flag,
                     "title": display_name,

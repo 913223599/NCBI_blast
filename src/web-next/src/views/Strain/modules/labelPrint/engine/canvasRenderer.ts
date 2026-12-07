@@ -41,6 +41,7 @@ const KNOWN_OPTIONAL_PLACEHOLDERS = [
   'sn',
   'location',
   'passage',
+  'tube_order',
   'original_code',
   'phage_original_code',
   'host',
@@ -291,6 +292,7 @@ function drawSingleElement(
 
   if (type === 'text') {
     const content = interpolateLabelText(el.content, data)
+    if (!content) return
     const size = Math.round(el.size || 13)
     const isBold = el.bold ? '600 ' : 'normal '
     let fontFam = "'Microsoft YaHei', 'PingFang SC', sans-serif"

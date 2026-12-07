@@ -2681,6 +2681,148 @@ def test_cross_sheet_rollback_idempotent_retry_clear_guard_and_empty_sheet_repai
     assert len(failed_c) == 1
 
 
+def test_export_submenu_delayed_render_and_spreadsheet_app_wait_graceful_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """校验导出子菜单延迟渲染不误点关闭、_wait_spreadsheet_app_ready 正常就绪与 Smartsheet 超时降级兼容。"""
+    import sys
+    import time as time_mod
+    from contextlib import contextmanager
+    from src.backend.services.biobank.connectors import tencent_docs_browser as td_mod
+    from src.backend.services.biobank.connectors.tencent_docs_browser import (
+        TencentDocsBrowserConnector,
+        _wait_spreadsheet_app_ready,
+    )
+
+    monkeypatch.setattr(time_mod, "sleep", lambda _s: None)
+    conn = TencentDocsBrowserConnector(profiles_root=tmp_path / "profiles")
+
+    # 1. 点击文件菜单后，导出子菜单在第 2 次轮询才渲染可见；且第 2 轮进入时若已可见不得重复点击文件菜单误关闭
+    class _DelayedLocator:
+        def __init__(self, selector: str, state: Dict[str, Any]) -> None:
+            self.selector = selector
+            self.state = state
+
+        @property
+        def first(self) -> "_DelayedLocator":
+            return self
+
+        def count(self) -> int:
+            return 1
+
+        def is_visible(self) -> bool:
+            if self.selector == ".menu-button-file":
+                return True
+            if self.selector == ".mainmenu-submenu-exportAs":
+                self.state["sub_checks"] += 1
+                return self.state["menu_open"] and self.state["sub_checks"] >= 2
+            if self.selector == ".mainmenu-item-export-local":
+                return bool(self.state["local_open"])
+            return False
+
+        def click(self, timeout: int = 3000) -> None:
+            del timeout
+            if self.selector == ".menu-button-file":
+                # 模拟切换菜单开关：再次点击会关闭！
+                self.state["menu_open"] = not self.state["menu_open"]
+                self.state["file_clicks"] += 1
+            elif self.selector == ".mainmenu-item-export-local":
+                self.state["local_clicked"] += 1
+
+        def hover(self, timeout: int = 3000) -> None:
+            del timeout
+            if self.selector == ".mainmenu-submenu-exportAs":
+                self.state["local_open"] = True
+
+    class _DummyDownload:
+        suggested_filename = "strain_export.xlsx"
+
+        def save_as(self, path: str) -> None:
+            Path(path).write_bytes(_build_synthetic_xlsx_bytes())
+
+    class _DelayedExportPage:
+        def __init__(self) -> None:
+            self.url = "https://docs.qq.com/sheet/DExampleSheetId0001"
+            self.state: Dict[str, Any] = {
+                "menu_open": False,
+                "sub_checks": 0,
+                "local_open": False,
+                "file_clicks": 0,
+                "local_clicked": 0,
+            }
+            self.wait_fn_called = 0
+
+        def locator(self, selector: str) -> _DelayedLocator:
+            return _DelayedLocator(selector, self.state)
+
+        def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 45000) -> None:
+            del url, wait_until, timeout
+
+        def wait_for_selector(self, selector: str, timeout: int = 15000) -> None:
+            del selector, timeout
+
+        def wait_for_function(self, js: str, timeout: int = 20000) -> None:
+            del js, timeout
+            self.wait_fn_called += 1
+
+        @contextmanager
+        def expect_download(self, timeout: int = 45000):
+            del timeout
+
+            class _DLInfo:
+                value = _DummyDownload()
+
+            yield _DLInfo()
+
+    page = _DelayedExportPage()
+    dl_dir = tmp_path / "dl"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    out_path = conn._try_trigger_xlsx_export(page, dl_dir, 45)
+    assert out_path is not None and out_path.is_file()
+    assert page.state["file_clicks"] == 1
+    assert page.state["local_clicked"] == 1
+
+    # 2. _wait_spreadsheet_app_ready 在 wait_for_function 超时时平滑降级不抛异常（兼容 Smartsheet）
+    class _SmartsheetLikePage:
+        def wait_for_function(self, js: str, timeout: int = 20000) -> None:
+            del js, timeout
+            raise RuntimeError("Timeout 20000ms exceeded while waiting for SpreadsheetApp")
+
+    _wait_spreadsheet_app_ready(_SmartsheetLikePage())
+
+    # 3. 验证 _export_sheets_with_browser 全流程会先等待 SpreadsheetApp 再触发导出
+    monkeypatch.setattr(td_mod, "get_launch_options", lambda headless_override=True: {"headless": headless_override})
+    monkeypatch.setattr(conn, "_ensure_browser_ready", lambda: {"chromium_complete": True})
+    monkeypatch.setattr(conn, "get_login_status", lambda cfg: {"logged_in": True})
+
+    class _FakeCtx:
+        def __init__(self, pg: Any) -> None:
+            self.pages = [pg]
+
+        def close(self) -> None:
+            pass
+
+    class _FakePW:
+        def __enter__(self) -> "_FakePW":
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+    from types import SimpleNamespace
+    page2 = _DelayedExportPage()
+    monkeypatch.setattr(td_mod, "_open_persistent_context", lambda *a, **kw: _FakeCtx(page2))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", SimpleNamespace(sync_playwright=lambda: _FakePW()))
+    exported = conn._export_sheets_with_browser(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        force_refresh=True,
+    )
+    assert page2.wait_fn_called == 1
+    assert len(exported) >= 1
+
+
+
 
 
 

@@ -1028,13 +1028,15 @@ def test_empty_shell_placeholder_guard_and_safe_prune_with_scheduler(tmp_path: P
     _build_minimal_xlsx(tmp_path / "workbook.xlsx", _sample_workbook_sheets(include_zj=False))
     run_full = pipeline.commit_sync(cid, sheet_id=ALL_STRAIN_SHEETS_ID)
     assert run_full["diff_summary"]["pruned_empty_count"] == 1
-    assert run_full["deleted_count"] == 1
+    assert run_full["deleted_count"] == 2
     assert run_full["missing_marked_count"] == 1
 
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     assert conn.execute("SELECT 1 FROM records WHERE id='rec_shell_del_3'").fetchone() is None
     assert conn.execute("SELECT 1 FROM records WHERE sample_code='ZJ0001'").fetchone() is None
+    assert conn.execute("SELECT 1 FROM records WHERE id='rec_shell_seq_prot'").fetchone() is not None
+    assert conn.execute("SELECT 1 FROM records WHERE id='rec_shell_assay_prot'").fetchone() is not None
     prot_row = conn.execute("SELECT metadata FROM records WHERE id='rec_prot_with_seq'").fetchone()
     assert prot_row is not None
     assert json.loads(prot_row["metadata"])["remoteSync"]["missingFromRemote"] is True
@@ -1064,16 +1066,18 @@ def test_remote_field_clear_notes_single_sheet_delete_guard_and_cache_invalidate
         [
             (
                 "HJBV",
-                ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
                 [
+                    ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
                     ["HJBV0001", "-", "溶藻弧菌", "HJBV-AA-01~03", "2026-12-01", "初筛菌株"],
                     ["HJBV0002", "B", "副溶血弧菌", "HJBV-AA-04~06", "2026-12-01", "备份"],
                 ],
             ),
             (
                 "杂菌",
-                ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
-                [["ZJ0001", "-", "未知杂菌", "ZJ-AA-01~03", "2026-12-01", "待鉴"]],
+                [
+                    ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
+                    ["ZJ0001", "-", "未知杂菌", "ZJ-AA-01~03", "2026-12-01", "待鉴"],
+                ],
             ),
         ],
     )
@@ -1102,13 +1106,17 @@ def test_remote_field_clear_notes_single_sheet_delete_guard_and_cache_invalidate
         [
             (
                 "HJBV",
-                ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
-                [["HJBV0001", "", "溶藻弧菌", "", "2026-12-01", "已复核改备注"]],
+                [
+                    ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
+                    ["HJBV0001", "", "溶藻弧菌", "", "2026-12-01", "已复核改备注"],
+                ],
             ),
             (
                 "杂菌",
-                ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
-                [["ZJ0001", "-", "未知杂菌", "ZJ-AA-01~03", "2026-12-01", "待鉴"]],
+                [
+                    ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
+                    ["ZJ0001", "-", "未知杂菌", "ZJ-AA-01~03", "2026-12-01", "待鉴"],
+                ],
             ),
         ],
     )
@@ -1132,13 +1140,17 @@ def test_remote_field_clear_notes_single_sheet_delete_guard_and_cache_invalidate
         [
             (
                 "HJBV",
-                ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
-                [["HJBV0001", "-", "更改物种冲突", "HJBV-AA-01~03", "2026-12-01", "冲突"]],
+                [
+                    ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
+                    ["HJBV0001", "-", "更改物种冲突", "HJBV-AA-01~03", "2026-12-01", "冲突"],
+                ],
             ),
             (
                 "杂菌",
-                ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
-                [["ZJ0001", "-", "未知杂菌", "ZJ-AA-01~03", "2026-12-01", "待鉴"]],
+                [
+                    ["编号", "标识", "种名", "保存位置", "入库时间", "备注"],
+                    ["ZJ0001", "-", "未知杂菌", "ZJ-AA-01~03", "2026-12-01", "待鉴"],
+                ],
             ),
         ],
     )
@@ -1156,7 +1168,7 @@ def test_remote_field_clear_notes_single_sheet_delete_guard_and_cache_invalidate
     # 3. 远端 0 行时触发防误清空熔断，本地记录全部保留
     _build_minimal_xlsx(
         tmp_path / "workbook.xlsx",
-        [("编码汇总", ["名称", "属码"], [["编码规则", "说明"]])],
+        [("编码汇总", [["名称", "属码"], ["编码规则", "说明"]])],
     )
     run_guard = pipeline.commit_sync(cid, sheet_id=ALL_STRAIN_SHEETS_ID, target_type="strain_records")
     assert run_guard["deletion_guard_triggered"] is True

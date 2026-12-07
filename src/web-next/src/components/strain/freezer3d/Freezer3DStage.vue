@@ -820,6 +820,9 @@ let motionMediaQuery: MediaQueryList | null = null
 let isKeyboardBound = false
 let tourTimerId: ReturnType<typeof setInterval> | null = null
 let pendingTourDropIn = false
+let syncScheduled = false
+let stageActive = true
+let pendingRenderModeRebuild = false
 
 const activeFreezers = computed<Freezer[]>(() => {
   if (demoMode.value && demoBundle.value) {
@@ -1022,8 +1025,22 @@ function togglePause(): void {
 }
 
 function isBoxEmpty(box: FreezerBox): boolean {
-  return !box.positions.some((p) => p.occupied)
+  return !occupiedBoxIdSet.value.has(box.id)
 }
+
+const occupiedBoxIdSet = computed<Set<string>>(() => {
+  const set = new Set<string>()
+  const cabinet = activeCabinet.value
+  if (!cabinet) return set
+  for (const drawer of cabinet.drawers) {
+    for (const box of drawer.boxes) {
+      if (box.positions.some((p) => p.occupied)) {
+        set.add(box.id)
+      }
+    }
+  }
+  return set
+})
 
 function toggleQuickRail(): void {
   quickRailCollapsed.value = !quickRailCollapsed.value
@@ -1294,62 +1311,66 @@ function ensureControllerReady(): void {
   if (!webglSupported.value || !hasStageContent.value || !canvasHostRef.value) return
   if (!controller) {
     try {
-      controller = new Freezer3DSceneController(canvasHostRef.value, {
-        onSelectFreezer: (freezerId) => {
-          dispatchAction({ type: 'select_freezer', freezerId })
+      controller = new Freezer3DSceneController(
+        canvasHostRef.value,
+        {
+          onSelectFreezer: (freezerId) => {
+            dispatchAction({ type: 'select_freezer', freezerId })
+          },
+          onOpenDoor: (freezerId) => {
+            openDoor(freezerId)
+          },
+          onCloseDoor: () => {
+            closeDoor()
+          },
+          onPullRack: (shelfId, cabinetId, drawerId) => {
+            pullRack(shelfId, cabinetId, drawerId)
+          },
+          onPushRack: () => {
+            pushRack()
+          },
+          onPullDrawer: (drawerId, shelfId, cabinetId) => {
+            pullDrawer(drawerId, shelfId, cabinetId)
+          },
+          onPushDrawer: () => {
+            pushDrawer()
+          },
+          onSelectDrawer: (drawerId) => {
+            pullDrawer(drawerId)
+          },
+          onOpenBox: (shelfId, cabinetId, drawerId, boxId) => {
+            openBox(shelfId, cabinetId, drawerId, boxId)
+          },
+          onRelocateClickBox: (payload) => {
+            handleRelocateBoxClick(payload)
+          },
+          onCloseBox: () => {
+            closeBox()
+          },
+          onStepBack: () => {
+            stepBackStage()
+          },
+          onClickTube: (sample) => {
+            if (demoMode.value) {
+              appStore.showNotification('演示预览模式仅限浏览交互，请添加真实冰箱后操作', 'info')
+              return
+            }
+            strain.setActiveRecord(sample)
+          },
+          onClickEmptySlot: (payload) => {
+            if (demoMode.value) {
+              appStore.showNotification('演示预览模式仅限浏览交互，无法录入样本', 'info')
+              return
+            }
+            entryPosition.value = payload
+            showEntryDialog.value = true
+          },
+          onHoverChange: (info) => {
+            hoverInfo.value = info
+          },
         },
-        onOpenDoor: (freezerId) => {
-          openDoor(freezerId)
-        },
-        onCloseDoor: () => {
-          closeDoor()
-        },
-        onPullRack: (shelfId, cabinetId, drawerId) => {
-          pullRack(shelfId, cabinetId, drawerId)
-        },
-        onPushRack: () => {
-          pushRack()
-        },
-        onPullDrawer: (drawerId, shelfId, cabinetId) => {
-          pullDrawer(drawerId, shelfId, cabinetId)
-        },
-        onPushDrawer: () => {
-          pushDrawer()
-        },
-        onSelectDrawer: (drawerId) => {
-          pullDrawer(drawerId)
-        },
-        onOpenBox: (shelfId, cabinetId, drawerId, boxId) => {
-          openBox(shelfId, cabinetId, drawerId, boxId)
-        },
-        onRelocateClickBox: (payload) => {
-          handleRelocateBoxClick(payload)
-        },
-        onCloseBox: () => {
-          closeBox()
-        },
-        onStepBack: () => {
-          stepBackStage()
-        },
-        onClickTube: (sample) => {
-          if (demoMode.value) {
-            appStore.showNotification('演示预览模式仅限浏览交互，请添加真实冰箱后操作', 'info')
-            return
-          }
-          strain.setActiveRecord(sample)
-        },
-        onClickEmptySlot: (payload) => {
-          if (demoMode.value) {
-            appStore.showNotification('演示预览模式仅限浏览交互，无法录入样本', 'info')
-            return
-          }
-          entryPosition.value = payload
-          showEntryDialog.value = true
-        },
-        onHoverChange: (info) => {
-          hoverInfo.value = info
-        },
-      })
+        { renderMode: appStore.freezer3dRenderMode },
+      )
       controller.setReducedMotion(prefersReducedMotion.value)
       controller.setPaused(userPaused.value)
       controller.setRightPanelCollapsed(quickRailCollapsed.value)
@@ -1374,6 +1395,25 @@ function syncSceneData(): void {
   if (!controller) return
   controller.setFreezers(activeFreezers.value, activeRecords.value)
   controller.setState(sceneState.value)
+}
+
+function scheduleSyncSceneData(): void {
+  if (!controller || syncScheduled) return
+  syncScheduled = true
+  void nextTick(() => {
+    syncScheduled = false
+    if (!demoMode.value && controller) {
+      syncSceneData()
+    }
+  })
+}
+
+function rebuildControllerForRenderMode(): void {
+  if (!webglSupported.value || !hasStageContent.value || !canvasHostRef.value) {
+    return
+  }
+  disposeController()
+  ensureControllerReady()
 }
 
 function disposeController(): void {
@@ -1501,7 +1541,7 @@ watch(
   [() => strain.freezers, () => strain.records],
   () => {
     if (!demoMode.value && controller) {
-      syncSceneData()
+      scheduleSyncSceneData()
     }
   },
 )
@@ -1514,12 +1554,22 @@ watch(
   { immediate: true },
 )
 
+watch(relocateOverlay, (overlay) => {
+  controller?.setRelocateOverlay(overlay)
+})
+
 watch(
-  relocateOverlay,
-  (overlay) => {
-    controller?.setRelocateOverlay(overlay)
+  () => appStore.freezer3dRenderMode,
+  () => {
+    if (!webglSupported.value || !hasStageContent.value) return
+    if (!stageActive) {
+      pendingRenderModeRebuild = true
+      return
+    }
+    void nextTick(() => {
+      rebuildControllerForRenderMode()
+    })
   },
-  { deep: true },
 )
 
 watch(
@@ -1539,6 +1589,7 @@ watch(
 )
 
 onMounted(() => {
+  stageActive = true
   initReducedMotionObserver()
   bindKeyboard()
   if (webglSupported.value && hasStageContent.value) {
@@ -1549,7 +1600,15 @@ onMounted(() => {
 })
 
 onActivated(() => {
+  stageActive = true
   bindKeyboard()
+  if (pendingRenderModeRebuild) {
+    pendingRenderModeRebuild = false
+    void nextTick(() => {
+      rebuildControllerForRenderMode()
+    })
+    return
+  }
   if (controller) {
     controller.setPaused(userPaused.value)
     controller.resize()
@@ -1561,6 +1620,7 @@ onActivated(() => {
 })
 
 onDeactivated(() => {
+  stageActive = false
   unbindKeyboard()
   clearTourTimer()
   tourAutoPlaying.value = false
@@ -1569,6 +1629,9 @@ onDeactivated(() => {
 })
 
 onBeforeUnmount(() => {
+  stageActive = false
+  syncScheduled = false
+  pendingRenderModeRebuild = false
   unbindKeyboard()
   clearTourTimer()
   tourAutoPlaying.value = false

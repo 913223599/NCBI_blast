@@ -166,6 +166,12 @@
   "strain.sidebar.multi_location_title": "所有存放点:\n{positions}",
   "strain.sidebar.multi_location_label": "[多处存放] (悬停查看 {count} 处位置)",
   "strain.sidebar.more_positions": "... 等共 {count} 个位置",
+  "strain.sidebar.collapse": "收起",
+  "strain.sidebar.expand": "展开侧栏",
+  "strain.sidebar.page_prev": "上一页",
+  "strain.sidebar.page_next": "下一页",
+  "strain.sidebar.page_summary": "{current}/{total} 页 · 共 {count} 项",
+  "strain.sidebar.page_size_label": "{size}/页",
 
   "strain.freezer.empty_title": "选择冰箱查看详情",
   "strain.freezer.empty_desc": "从左侧列表选择一个冰箱，查看其内部结构和样本分布",
