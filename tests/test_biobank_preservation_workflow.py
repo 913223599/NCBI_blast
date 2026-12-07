@@ -385,6 +385,7 @@ def test_preservation_gap_first_allocation_local_commit_and_sequence_link(tmp_pa
                 "country": "山东省青岛市",
                 "source": "生工16S订单分离",
                 "host": "养殖水体",
+                "passage": "P1",
                 "sequence": "ATCGATCGATCGATCG",
             },
             {
@@ -396,6 +397,7 @@ def test_preservation_gap_first_allocation_local_commit_and_sequence_link(tmp_pa
                 "country": "北京市海淀区",
                 "source": "标准购买",
                 "host": "参考菌株",
+                "passage": "P1",
             },
         ],
         connector_id=conn["id"],
@@ -548,6 +550,7 @@ def test_preservation_remote_writer_state_machine_retry_and_routes(tmp_path: Pat
                     "country": "福建省厦门市",
                     "source": "海水养殖",
                     "host": "凡纳滨对虾",
+                    "passage": "P1",
                 }
             ],
         },
@@ -724,6 +727,7 @@ def test_preservation_country_persistence_retry_suggest_route_and_sync_rules(
                 "source": "对虾",
                 "host": "对虾",
                 "original_code": "FZ-10",
+                "passage": "P1",
             },
             {
                 "species_cn": "奇异变形杆菌",
@@ -732,6 +736,7 @@ def test_preservation_country_persistence_retry_suggest_route_and_sync_rules(
                 "source": "平板",
                 "host": "平板菌落",
                 "original_code": "LY-20",
+                "passage": "P1",
                 "sequence_fasta": ">LY-20\nATCGATCG\nGGCCAA",
             },
         ],
@@ -1004,6 +1009,7 @@ def test_freezer_binding_slot_parsing_and_plan_matching_conflicts(tmp_path: Path
     bad_item["country"] = "山东省青岛市"
     bad_item["source"] = "水样"
     bad_item["host"] = "海参"
+    bad_item["passage"] = "P1"
     with pytest.raises(ValueError, match="冲突"):
         svc.commit_preservation(
             {
@@ -1058,6 +1064,7 @@ def test_preservation_commit_joint_freezer_persistence_and_tour_stops(tmp_path: 
                 "country": "山东省青岛市",
                 "source": "海水",
                 "host": "对虾",
+                "passage": "P1",
             },
             {
                 "original_code": "JOINT-02",
@@ -1066,6 +1073,7 @@ def test_preservation_commit_joint_freezer_persistence_and_tour_stops(tmp_path: 
                 "country": "浙江省舟山市",
                 "source": "养殖池",
                 "host": "鱼苗",
+                "passage": "P1",
             },
         ],
         refresh_remote=False,
@@ -1586,6 +1594,7 @@ def test_commit_preservation_rejects_missing_required_fields(tmp_path: Path) -> 
         "country": "山东省青岛市",
         "source": "养殖水体",
         "host": "凡纳滨对虾",
+        "passage": "P1",
     }
 
     for missing_key, cn_label in (
@@ -1593,6 +1602,7 @@ def test_commit_preservation_rejects_missing_required_fields(tmp_path: Path) -> 
         ("country", "采集地区"),
         ("source", "分离来源"),
         ("host", "宿主样本"),
+        ("passage", "传代代数"),
     ):
         bad = {**base_complete, missing_key: "   "}
         for mode in ("local_fallback", "remote_first"):
@@ -1738,6 +1748,7 @@ def test_phage_genus_rule_isolation_summary_sync_and_commit(tmp_path: Path) -> N
                 "country": "湖北省武汉市",
                 "source": "养殖水体",
                 "host": "HJBV0001",
+                "passage": "P1",
                 "max_titer": "2e10",
                 "optimal_medium": "2XLBS",
                 "has_depolymerase_halo": "是",
@@ -1852,7 +1863,7 @@ def test_phage_preservation_full_pipeline_routing_wgs_and_remote_sync(tmp_path: 
     assert unknown_phage["genus_code"] == ""
     assert unknown_phage["sheet_name"] == ""
 
-    # 3. 必填校验：噬菌体仅填 phage_original_code + source + optimal_host_code 即可放行
+    # 3. 必填校验：噬菌体须填 phage_original_code + source + optimal_host_code + passage 才可放行
     req_check = validate_preservation_required_fields(
         [
             {
@@ -1860,6 +1871,7 @@ def test_phage_preservation_full_pipeline_routing_wgs_and_remote_sync(tmp_path: 
                 "genus_code": "HJPV",
                 "sample_code": "HJPV0001",
                 "source": "广东湛江养殖海水",
+                "passage": "P1",
                 "metadata": {
                     "phageOriginalCode": "HP-99",
                     "optimalHostCode": "HJBV0008",
@@ -1886,6 +1898,7 @@ def test_phage_preservation_full_pipeline_routing_wgs_and_remote_sync(tmp_path: 
                 "phage_original_code": "HP-77",
                 "initial_host_code": "HJBV0001",
                 "optimal_host_code": "HJBV0008",
+                "passage": "P1",
                 "max_titer": "3e10",
                 "lifestyle": "烈性",
             }
@@ -2093,9 +2106,9 @@ def test_custom_tube_count_allocation_validation_commit_and_label_payload(tmp_pa
     svc = PreservationService(db_path=db_path, sequence_db=SequenceDBManager(tmp_path / "seq.db"))
     plan = svc.plan_preservation(
         [
-            {"source_module": "manual", "original_code": "O-1", "species_cn": "副溶血弧菌", "country": "青岛", "source": "海水", "host": "对虾", "tube_count": 1},
-            {"source_module": "manual", "original_code": "O-2", "species_cn": "副溶血弧菌", "country": "青岛", "source": "海水", "host": "对虾", "tube_count": 2},
-            {"source_module": "manual", "original_code": "O-3", "species_cn": "副溶血弧菌", "country": "青岛", "source": "海水", "host": "对虾", "tube_count": 4},
+            {"source_module": "manual", "original_code": "O-1", "species_cn": "副溶血弧菌", "country": "青岛", "source": "海水", "host": "对虾", "passage": "P1", "tube_count": 1},
+            {"source_module": "manual", "original_code": "O-2", "species_cn": "副溶血弧菌", "country": "青岛", "source": "海水", "host": "对虾", "passage": "P1", "tube_count": 2},
+            {"source_module": "manual", "original_code": "O-3", "species_cn": "副溶血弧菌", "country": "青岛", "source": "海水", "host": "对虾", "passage": "P1", "tube_count": 4},
         ],
         refresh_remote=False,
     )
@@ -2131,7 +2144,7 @@ def test_custom_tube_count_allocation_validation_commit_and_label_payload(tmp_pa
 
 
 def test_preservation_passage_roundtrip_to_records_and_label_payload(tmp_path: Path) -> None:
-    """验证批量保藏传代代数（如 P1/2/空）从 plan、commit 落盘到 records 与标签打印的完整闭环。"""
+    """验证批量保藏传代代数必填拦截及 P1/2 -> P1/P2 落盘到 records 与标签打印完整闭环。"""
     import json
     import sqlite3
 
@@ -2139,6 +2152,7 @@ def test_preservation_passage_roundtrip_to_records_and_label_payload(tmp_path: P
     from src.backend.services.biobank.label_print.biobank_adapter import (
         preservation_payload_to_label_records,
     )
+    from src.backend.services.biobank.preservation_allocator import validate_preservation_required_fields
     from src.backend.services.biobank.preservation_service import PreservationService
     from src.backend.strain_db import StrainDBManager
 
@@ -2146,6 +2160,38 @@ def test_preservation_passage_roundtrip_to_records_and_label_payload(tmp_path: P
     StrainDBManager(db_path).cleanup()
     svc = PreservationService(db_path=db_path, sequence_db=SequenceDBManager(tmp_path / "seq.db"))
 
+    # 1. 空传代代数与 P0/0 均应被必填校验与 commit 拦截
+    for bad_passage in ("", "   ", "0", "P0", "p0"):
+        bad_plan = svc.plan_preservation(
+            [
+                {
+                    "source_module": "manual",
+                    "original_code": "PASS-EMPTY",
+                    "species_cn": "副溶血弧菌",
+                    "species_latin": "Vibrio parahaemolyticus",
+                    "country": "青岛",
+                    "source": "海水",
+                    "host": "对虾",
+                    "passage": bad_passage,
+                }
+            ],
+            refresh_remote=False,
+        )
+        assert bad_plan["items"][0].get("passage") == ""
+        req_check = validate_preservation_required_fields(bad_plan["items"])
+        assert req_check["ok"] is False
+        assert any("传代代数" in msg for msg in req_check["errors"])
+        with pytest.raises(ValueError, match="传代代数"):
+            svc.commit_preservation(
+                {
+                    "source_module": "manual",
+                    "sync_to_remote": False,
+                    "write_mode": "local_fallback",
+                    "items": bad_plan["items"],
+                }
+            )
+
+    # 2. 正向填写 P1 / 2 -> 规范化为 P1 / P2 完整落盘与生成标签载荷
     drafts = [
         {
             "source_module": "manual",
@@ -2167,21 +2213,11 @@ def test_preservation_passage_roundtrip_to_records_and_label_payload(tmp_path: P
             "host": "对虾",
             "passage": "2",
         },
-        {
-            "source_module": "manual",
-            "original_code": "PASS-3",
-            "species_cn": "副溶血弧菌",
-            "species_latin": "Vibrio parahaemolyticus",
-            "country": "青岛",
-            "source": "海水",
-            "host": "对虾",
-            "passage": "",
-        },
     ]
 
     plan = svc.plan_preservation(drafts, refresh_remote=False)
     assert plan["format_validation"]["ok"] is True
-    assert [it.get("passage") for it in plan["items"]] == ["P1", "P2", ""]
+    assert [it.get("passage") for it in plan["items"]] == ["P1", "P2"]
 
     commit_res = svc.commit_preservation(
         {
@@ -2197,22 +2233,143 @@ def test_preservation_passage_roundtrip_to_records_and_label_payload(tmp_path: P
         sql.row_factory = sqlite3.Row
         rows = sql.execute(
             "SELECT sample_code, code_passage, metadata FROM records "
-            "WHERE sample_code IN ('HJBV0001', 'HJBV0002', 'HJBV0003') ORDER BY sample_code ASC"
+            "WHERE sample_code IN ('HJBV0001', 'HJBV0002') ORDER BY sample_code ASC"
         ).fetchall()
-    assert len(rows) == 3
-    assert [r["code_passage"] for r in rows] == [1, 2, None]
+    assert len(rows) == 2
+    assert [r["code_passage"] for r in rows] == [1, 2]
     metas = [json.loads(r["metadata"] or "{}") for r in rows]
-    assert [m.get("passageNumber") for m in metas] == ["P1", "P2", None]
+    assert [m.get("passageNumber") for m in metas] == ["P1", "P2"]
 
     jobs = commit_res["label_print_payload"]["jobs"]
-    assert [job.get("passage") for job in jobs] == ["P1", "P2", ""]
+    assert [job.get("passage") for job in jobs] == ["P1", "P2"]
 
     batch_id = commit_res["batch"]["id"]
     batch_detail = svc.get_batch(batch_id)
-    assert [it.get("passage") for it in batch_detail["items"]] == ["P1", "P2", ""]
+    assert [it.get("passage") for it in batch_detail["items"]] == ["P1", "P2"]
 
     reprint_payload = svc.get_batch_print_payload(batch_id)
-    assert [job.get("passage") for job in reprint_payload["jobs"]] == ["P1", "P2", ""]
+    assert [job.get("passage") for job in reprint_payload["jobs"]] == ["P1", "P2"]
 
     label_records = preservation_payload_to_label_records(reprint_payload, expand_tubes=False)
-    assert [rec.get("passage") for rec in label_records] == ["P1", "P2", ""]
+    assert [rec.get("passage") for rec in label_records] == ["P1", "P2"]
+
+
+def test_preservation_backfill_passage_for_legacy_batches_and_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证过往历史保藏批次与存量库存记录按缺失/按株/批量补填传代代数并同步更新路由闭环。"""
+    import json
+    import sqlite3
+
+    from src.backend.routes import biobank_preservation as route_mod
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path).cleanup()
+    svc = PreservationService(db_path=db_path, sequence_db=SequenceDBManager(tmp_path / "seq.db"))
+
+    # 先正常保藏 2 株（HJBV0001 / HJBV0002），再手工模拟历史遗留（清空代数）
+    plan = svc.plan_preservation(
+        [
+            {
+                "source_module": "manual",
+                "original_code": "LEG-1",
+                "species_cn": "副溶血弧菌",
+                "species_latin": "Vibrio parahaemolyticus",
+                "country": "青岛",
+                "source": "海水",
+                "host": "对虾",
+                "passage": "P1",
+            },
+            {
+                "source_module": "manual",
+                "original_code": "LEG-2",
+                "species_cn": "副溶血弧菌",
+                "species_latin": "Vibrio parahaemolyticus",
+                "country": "青岛",
+                "source": "海水",
+                "host": "对虾",
+                "passage": "P4",
+            },
+        ],
+        refresh_remote=False,
+    )
+    commit_res = svc.commit_preservation(
+        {"source_module": "manual", "sync_to_remote": False, "write_mode": "local_fallback", "items": plan["items"]}
+    )
+    batch_id = commit_res["batch"]["id"]
+
+    # 模拟过往未录代数的旧批次：清空 HJBV0001 代数，保留 HJBV0002 的 P4；并插入第 3 条孤立旧台账记录 HJBV0099
+    with sqlite3.connect(db_path) as sql:
+        sql.row_factory = sqlite3.Row
+        r1 = sql.execute("SELECT metadata FROM records WHERE sample_code='HJBV0001'").fetchone()
+        m1 = json.loads(r1["metadata"] or "{}")
+        m1.pop("passageNumber", None)
+        sql.execute(
+            "UPDATE records SET code_passage = NULL, metadata = ? WHERE sample_code='HJBV0001'",
+            (json.dumps(m1, ensure_ascii=False),),
+        )
+        pbi1 = sql.execute("SELECT metadata_json FROM preservation_batch_items WHERE sample_code='HJBV0001'").fetchone()
+        pm1 = json.loads(pbi1["metadata_json"] or "{}")
+        pm1.pop("passageNumber", None)
+        sql.execute(
+            "UPDATE preservation_batch_items SET metadata_json = ? WHERE sample_code='HJBV0001'",
+            (json.dumps(pm1, ensure_ascii=False),),
+        )
+        sql.execute(
+            "INSERT INTO records (id, name, species, sample_type, sample_code, code_genus, code_serial, metadata) "
+            "VALUES ('legacy_solo_1', 'HJBV0099', '副溶血弧菌', 'Bacteria', 'HJBV0099', 'HJBV', 99, '{}')"
+        )
+        sql.commit()
+
+    batches = svc.list_batches()
+    assert batches[0]["id"] == batch_id
+    assert batches[0]["missing_passage_count"] == 1
+
+    # 1. only_missing=True 只补 HJBV0001 为 P1，保留 HJBV0002 原有的 P4
+    res1 = svc.update_batch_passage(batch_id, passage="1", only_missing=True)
+    assert res1["ok"] is True
+    assert res1["updated_items"] == 1
+    assert res1["updated_records"] == 1
+    assert [j["passage"] for j in res1["label_print_payload"]["jobs"]] == ["P1", "P4"]
+    assert svc.list_batches()[0]["missing_passage_count"] == 0
+
+    with sqlite3.connect(db_path) as sql:
+        sql.row_factory = sqlite3.Row
+        rec1 = sql.execute("SELECT code_passage, metadata FROM records WHERE sample_code='HJBV0001'").fetchone()
+        rec2 = sql.execute("SELECT code_passage, metadata FROM records WHERE sample_code='HJBV0002'").fetchone()
+        assert rec1["code_passage"] == 1
+        assert json.loads(rec1["metadata"])["passageNumber"] == "P1"
+        assert rec2["code_passage"] == 4
+        assert json.loads(rec2["metadata"])["passageNumber"] == "P4"
+
+    # 2. 按株 item_passages 精准覆写并通过 FastAPI 路由校验
+    monkeypatch.setattr(route_mod, "_get_preservation_service", lambda: svc)
+    app = FastAPI()
+    app.include_router(route_mod.router)
+    client = TestClient(app)
+
+    r_batch = client.post(
+        f"/api/biobank/preservation/batches/{batch_id}/passage",
+        json={"item_passages": {"HJBV0001": "P3"}},
+    )
+    assert r_batch.status_code == 200
+    assert [j["passage"] for j in r_batch.json()["label_print_payload"]["jobs"]] == ["P3", "P4"]
+
+    # 3. scope='all_missing' 补填过往所有缺失代数的台账记录（仅补 legacy_solo_1 为 P2，不覆写 P3/P4）
+    r_all = client.post(
+        "/api/biobank/preservation/records/backfill-passage",
+        json={"passage": "P2", "only_missing": True, "scope": "all_missing"},
+    )
+    assert r_all.status_code == 200
+    assert r_all.json()["updated_records"] == 1
+
+    with sqlite3.connect(db_path) as sql:
+        sql.row_factory = sqlite3.Row
+        solo = sql.execute("SELECT code_passage, metadata FROM records WHERE id='legacy_solo_1'").fetchone()
+        assert solo["code_passage"] == 2
+        assert json.loads(solo["metadata"])["passageNumber"] == "P2"
+        rec1_after = sql.execute("SELECT code_passage FROM records WHERE sample_code='HJBV0001'").fetchone()
+        assert rec1_after["code_passage"] == 3

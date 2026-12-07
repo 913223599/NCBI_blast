@@ -55,12 +55,15 @@ const {
   requiredFieldErrors,
   hasMissingRequiredFields,
   isFieldMissing,
+  isPassageMissing,
   freezerOptions,
   boxBindings,
   manualPhysicalBindings,
   hasPhysicalConflict,
   lastCommitResult,
   batches,
+  historyBackfillPassage,
+  backfillingPassageKey,
   batchDefaults,
   manualForm,
   newGenusForm,
@@ -88,6 +91,8 @@ const {
   exportBatchPrintPayload,
   openLabelPrintForPayload,
   printPreservationBatch,
+  backfillBatchPassage,
+  backfillAllLegacyPassage,
 } = usePreservationWorkbench(() => props.open)
 
 function syncDialogVisibility(isOpen: boolean): void {
@@ -501,8 +506,8 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             <strong>
               {{
                 isPhageMode
-                  ? '必填项未完善（噬菌体原编号、毒株来源、宿主菌编号均为必填）：'
-                  : '必填项未完善（原编号、采集地区、分离来源、宿主样本均为必填）：'
+                  ? '必填项未完善（噬菌体原编号、传代代数、毒株来源、宿主菌编号均为必填）：'
+                  : '必填项未完善（原编号、传代代数、采集地区、分离来源、宿主样本均为必填）：'
               }}
             </strong>
             <span>{{ requiredFieldErrors.slice(0, 3).join('；') }}</span>
@@ -552,7 +557,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             <input
               v-model="batchDefaults.passage"
               class="wb-input compact-in small-in"
-              placeholder="传代代数（如 P1）"
+              placeholder="传代代数（必填，如 P1）"
               aria-label="统一传代代数"
               data-testid="batch-default-passage"
             />
@@ -645,7 +650,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             <input
               v-model="manualForm.passage"
               class="wb-input compact-in small-in"
-              placeholder="传代代数（如 P1）"
+              placeholder="传代代数（必填，如 P1）"
               aria-label="手工追加传代代数"
               data-testid="manual-passage"
               @keydown.enter="handleManualEnter"
@@ -889,7 +894,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                   <th>分配编号</th>
                   <th>标识</th>
                   <th>保种管数</th>
-                  <th>传代代数</th>
+                  <th>传代代数 <span class="req-star" aria-hidden="true">*</span></th>
                   <th>分配盒号与孔位</th>
                   <th>远端行号</th>
                   <template v-if="isPhageMode">
@@ -1008,8 +1013,10 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                   <td>
                     <input
                       v-model="item.passage"
+                      required
                       class="wb-input passage-in"
-                      placeholder="如 P1"
+                      :class="{ 'input-required-missing': isPassageMissing(item.passage) }"
+                      placeholder="如 P1（必填）"
                       aria-label="单株传代代数"
                       :data-testid="`plan-passage-${idx}`"
                     />
@@ -1319,8 +1326,8 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
               >
                 {{
                   isPhageMode
-                    ? '请先完善表格中标红的必填项（噬菌体原编号、毒株来源、宿主菌编号）'
-                    : '请先完善表格中标红的必填项（原编号、采集地区、分离来源、宿主样本）'
+                    ? '请先完善表格中标红的必填项（噬菌体原编号、传代代数、毒株来源、宿主菌编号）'
+                    : '请先完善表格中标红的必填项（原编号、传代代数、采集地区、分离来源、宿主样本）'
                 }}
               </span>
               <span
@@ -1346,6 +1353,34 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
         <section v-else class="tab-content">
           <div class="batch-history-hint" data-testid="preservation-batch-history-hint">
             历史保藏批次仅保留最近 {{ PRESERVATION_BATCH_HISTORY_LIMIT }} 条，新批次提交后会自动覆盖删除更早的批次；需要留档的标签数据请及时打印或导出 JSON。
+          </div>
+          <div class="history-backfill-bar wb-surface-muted" data-testid="history-passage-backfill-bar">
+            <span class="bar-title">过往项目传代代数补填：</span>
+            <input
+              v-model="historyBackfillPassage"
+              class="wb-input compact-in small-in"
+              placeholder="输入补填代数（如 P1）"
+              aria-label="历史补填传代代数"
+              data-testid="history-backfill-passage-input"
+            />
+            <button
+              type="button"
+              class="wb-btn-outline"
+              :disabled="Boolean(backfillingPassageKey) || batches.length === 0"
+              data-testid="history-backfill-batches-btn"
+              @click="backfillAllLegacyPassage('all_batches')"
+            >
+              {{ backfillingPassageKey === 'all_batches' ? '正在补填历史批次...' : '补填全部历史批次缺失项' }}
+            </button>
+            <button
+              type="button"
+              class="wb-btn-outline"
+              :disabled="Boolean(backfillingPassageKey)"
+              data-testid="history-backfill-all-records-btn"
+              @click="backfillAllLegacyPassage('all_missing')"
+            >
+              {{ backfillingPassageKey === 'all_missing' ? '正在补填全库...' : '补填全部过往库存缺失项' }}
+            </button>
           </div>
           <div v-if="loadingBatches" class="empty-queue">正在加载保藏批次历史...</div>
           <div v-else-if="batches.length === 0" class="empty-queue">暂无历史保藏批次记录</div>
@@ -1374,6 +1409,13 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                     <span class="wb-chip" :class="b.print_status === 'printed' ? 'ok' : 'info'">
                       {{ b.print_status === 'printed' ? '已打印' : '待打印' }}
                     </span>
+                    <span
+                      v-if="(b.missing_passage_count || 0) > 0"
+                      class="wb-chip warn"
+                      :data-testid="`batch-missing-passage-${b.id}`"
+                    >
+                      缺代数 {{ b.missing_passage_count }} 株
+                    </span>
                   </td>
                   <td>{{ (b.created_at || '').replace('T', ' ').slice(0, 19) }}</td>
                   <td class="result-btns">
@@ -1384,6 +1426,16 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                       @click="printPreservationBatch(b.id)"
                     >
                       打印标签
+                    </button>
+                    <button
+                      v-if="(b.missing_passage_count || 0) > 0"
+                      type="button"
+                      class="wb-btn-outline"
+                      :disabled="Boolean(backfillingPassageKey)"
+                      :data-testid="`batch-backfill-passage-btn-${b.id}`"
+                      @click="backfillBatchPassage(b.id, true)"
+                    >
+                      {{ backfillingPassageKey === b.id ? '补填中...' : '补填代数' }}
                     </button>
                     <button
                       type="button"
@@ -1999,9 +2051,18 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
 }
 
 .passage-in {
-  width: 72px;
-  min-width: 68px;
+  width: 82px;
+  min-width: 78px;
   text-align: center;
+}
+
+.history-backfill-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
 }
 
 .wb-btn-outline.danger {

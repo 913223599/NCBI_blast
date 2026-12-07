@@ -61,3 +61,16 @@
 - **本次影响面验证结果**：
   - 后端：`ruff check`、`C901 <= 25`、`npx pyright`（0 errors, 0 warnings）及 `.\.venv\Scripts\python.exe -m pytest tests/test_biobank_preservation_workflow.py tests/test_biobank_label_print.py -q`（`28 passed`）全部通过。
   - 前端：`eslint`（0 errors, 0 warnings）、`npx vitest run src/views/Strain/__tests__/preservationWorkbench.test.ts src/views/Strain/__tests__/labelPrintModule.test.ts`（2 个套件共 `29 passed`）与 `npm run build`（`vue-tsc -b && vite build`）均通过。
+
+## 7. 传代代数升级为必填项及过往项目一键补填与持久化回写
+- **批量保藏工作台必填强制约束**：
+  - 后端 [preservation_allocator.py](file:///f:/NCBI%20blast/src/backend/services/biobank/preservation_allocator.py)（`validate_preservation_required_fields`）与前端 [usePreservationWorkbench.ts](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/catalog/composables/usePreservationWorkbench.ts)、[PreservationWorkbenchModal.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/catalog/components/PreservationWorkbenchModal.vue) 同步将「传代代数」列为细菌与噬菌体通用必填项，拒绝空串及 `0`/`P0` 提交并实时标红拦截。
+  - 同步校准 [biobank_adapter.py](file:///f:/NCBI%20blast/src/backend/services/biobank/label_print/biobank_adapter.py) 与 [recordMapper.ts](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/labelPrint/engine/recordMapper.ts) 中的 `format_passage_label` / `formatPassageLabel`，确保 `"0"`、`"P0"`、`"p0"` 一律规范为空串。
+- **历史批次与过往库内样本补填闭环**：
+  - 后端 [preservation_service.py](file:///f:/NCBI%20blast/src/backend/services/biobank/preservation_service.py) 与 [biobank_preservation.py](file:///f:/NCBI%20blast/src/backend/routes/biobank_preservation.py)：在 `list_batches` 中统计并输出每批次的 `missing_passage_count`；新增 `POST /api/biobank/preservation/batches/{batch_id}/passage` 与 `POST /api/biobank/preservation/records/backfill-passage`，支持按单批次、按株映射、`all_batches`（全部历史批次）与 `all_missing`（全部过往缺失代数的台账记录）将代数值（`records.code_passage`、`records.metadata.passageNumber` 与 `preservation_batch_items.metadata_json.passageNumber`）持久化写回本地库且不覆写已有有效代数（`only_missing=True`）。
+  - 前端桥接 [biobankPreservation.ts](file:///f:/NCBI%20blast/src/web-next/src/bridge/domains/biobankPreservation.ts) 新增 `updatePreservationBatchPassage` 与 `backfillStrainPassage`。
+  - **「历史保藏批次与打印任务」页签**：展示 `缺代数 N 株` 徽标与单批次「补填代数」按钮，并提供「补填全部历史批次缺失项」「补填全部过往库存缺失项」（带二次确认）。
+  - **「斑马标签打印确认」弹窗**（[LabelPrintQuickModal.vue](file:///f:/NCBI%20blast/src/components/strain/LabelPrintQuickModal.vue)）：检测到缺失代数时弹出补填条，支持「补填缺失项并保存」「统一设为全部并保存」及明细表行内直接改写单株代数，实时刷新标签右上角 `{passage}` 预览并同步持久化回写本地库。
+- **本次影响面全栈验证结果**：
+  - 后端：`ruff check`、`C901 <= 25`、`npx pyright`（0 errors, 0 warnings）及 `.\.venv\Scripts\python.exe -m pytest tests/test_biobank_preservation_workflow.py tests/test_biobank_label_print.py tests/test_tencent_docs_sheet_db.py -q`（`67 passed`）全部通过。
+  - 前端：`eslint`（0 errors, 0 warnings）、`npx vitest run src/views/Strain/__tests__/preservationWorkbench.test.ts src/views/Strain/__tests__/labelPrintModule.test.ts`（2 个套件共 `31 passed`）及 `npm run build`（`vue-tsc -b && vite build`）均通过。

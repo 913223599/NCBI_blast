@@ -9,6 +9,8 @@ const {
   mockPrintLabelBatchRecords,
   mockPrintLabelTestPage,
   mockResolveLabelLatinNames,
+  mockUpdatePreservationBatchPassage,
+  mockBackfillStrainPassage,
 } = vi.hoisted(() => ({
   mockListLabelPrinters: vi.fn(),
   mockListLabelTemplates: vi.fn(),
@@ -16,6 +18,8 @@ const {
   mockPrintLabelBatchRecords: vi.fn(),
   mockPrintLabelTestPage: vi.fn(),
   mockResolveLabelLatinNames: vi.fn(),
+  mockUpdatePreservationBatchPassage: vi.fn(),
+  mockBackfillStrainPassage: vi.fn(),
 }))
 
 vi.mock('../../../bridge', () => ({
@@ -27,6 +31,8 @@ vi.mock('../../../bridge', () => ({
     printLabelBatchRecords: mockPrintLabelBatchRecords,
     printLabelTestPage: mockPrintLabelTestPage,
     resolveLabelLatinNames: mockResolveLabelLatinNames,
+    updatePreservationBatchPassage: mockUpdatePreservationBatchPassage,
+    backfillStrainPassage: mockBackfillStrainPassage,
     calibrateLabelPrinter: vi.fn(),
     getLabelSampleFileUrl: vi.fn(() => 'http://127.0.0.1:8765/sample.xlsx'),
     parseLabelImportFile: vi.fn(),
@@ -467,6 +473,95 @@ describe('斑马标签打印系统与入库打通前端单元测试', () => {
     }>
     expect(sentRecords).toHaveLength(3)
     expect(sentRecords[0]?.latin_name).toBe('Vibrio alginolyticus')
+    wrapper.unmount()
+  })
+
+  it('7. LabelPrintQuickModal 支持在打印前一键补填缺失代数与行内微调并持久化写回批次', async () => {
+    const legacyPayload = {
+      schema_version: 'biobank.label_print.v1',
+      batch_id: 'pres_legacy_qp_01',
+      source_module: 'sangon_16s',
+      created_at: '2026-12-07T11:02:02Z',
+      print_status: 'pending',
+      jobs: [
+        {
+          sample_code: 'QDBA0153',
+          sample_type: 'Bacteria',
+          source_flag: '-',
+          species_cn: '维氏气单胞菌',
+          species_latin: 'Aeromonas veronii',
+          box_id: 'QDBA-AE',
+          position: 'QDBA-AE-61~63',
+          tube_slots: ['61', '62', '63'],
+          tube_count: 3,
+          storage_date: '2026-12-07',
+          original_code: '2701-3',
+          passage: '',
+        },
+      ],
+    }
+    const updatedPayload = {
+      ...legacyPayload,
+      jobs: [{ ...legacyPayload.jobs[0]!, passage: 'P1' }],
+    }
+    mockUpdatePreservationBatchPassage.mockResolvedValue({
+      ok: true,
+      batch_id: 'pres_legacy_qp_01',
+      updated_items: 1,
+      updated_records: 1,
+      label_print_payload: updatedPayload,
+    })
+    mockPrintLabelBatchRecords.mockResolvedValue({
+      status: 'success',
+      result: { message: '已打印 3 张' },
+    })
+
+    const strainStore = useStrainStore()
+    strainStore.initFromDatabase = vi.fn().mockResolvedValue(undefined)
+    strainStore.openLabelPrintModal({
+      title: '保藏批次 pres_legacy_qp_01',
+      preservationBatchId: 'pres_legacy_qp_01',
+      preservationPayload: legacyPayload,
+      records: preservationPayloadToLabelRecords(legacyPayload, true),
+      expandTubes: true,
+    })
+
+    const wrapper = mount(LabelPrintQuickModal)
+    await flushPromises()
+
+    const bar = wrapper.find('[data-testid="qp-passage-backfill-bar"]')
+    expect(bar.exists()).toBe(true)
+    expect(bar.text()).toContain('缺少传代代数')
+
+    await wrapper.find('[data-testid="qp-batch-passage-input"]').setValue('1')
+    await wrapper.find('[data-testid="qp-apply-missing-passage-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockUpdatePreservationBatchPassage).toHaveBeenCalledWith('pres_legacy_qp_01', {
+      passage: 'P1',
+      only_missing: true,
+    })
+
+    // 展开待打印明细并验证单行微调代数会触发按株写回与打印载荷同步
+    await wrapper.find('.details-toggle button').trigger('click')
+    await flushPromises()
+    const rowInput = wrapper.find('[data-testid="qp-row-passage-0"]')
+    expect((rowInput.element as HTMLInputElement).value).toBe('P1')
+    await rowInput.setValue('2')
+    await rowInput.trigger('change')
+    await flushPromises()
+
+    expect(mockUpdatePreservationBatchPassage).toHaveBeenLastCalledWith('pres_legacy_qp_01', {
+      only_missing: false,
+      item_passages: { QDBA0153: 'P2' },
+    })
+
+    await wrapper.find('[data-testid="qp-confirm-print-btn"]').trigger('click')
+    await flushPromises()
+    const printedRecords = mockPrintLabelBatchRecords.mock.calls.at(-1)?.[0]?.records as Array<{
+      passage?: string
+    }>
+    expect(printedRecords.map((r) => r.passage)).toEqual(['P2', 'P2', 'P2'])
     wrapper.unmount()
   })
 })

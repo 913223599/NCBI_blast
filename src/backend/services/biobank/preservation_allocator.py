@@ -992,7 +992,7 @@ _REQUIRED_PRESERVATION_FIELDS: Tuple[Tuple[str, str], ...] = (
 def validate_preservation_required_fields(
     items: Sequence[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """校验批量保藏提交的必填业务字段（细菌 4 项 / 噬菌体 3 项）。"""
+    """校验批量保藏提交的必填业务字段（含传代代数：细菌 5 项 / 噬菌体 4 项）。"""
     errors: List[str] = []
     for idx, item in enumerate(items, start=1):
         raw_meta = item.get("metadata")
@@ -1048,6 +1048,19 @@ def validate_preservation_required_fields(
                     raw_val = item.get(key) or ""
                 if not str(raw_val).strip():
                     missing_labels.append(cn_label)
+
+        passage_cand = (
+            item.get("passage")
+            or item.get("passage_number")
+            or item.get("passageNumber")
+            or item.get("code_passage")
+            or item.get("codePassage")
+            or meta.get("passageNumber")
+            or meta.get("passage")
+        )
+        passage_label, _ = normalize_passage_value(passage_cand)
+        if not passage_label:
+            missing_labels.append("传代代数")
 
         if missing_labels:
             errors.append(f"{label}: 请填写必填项（{'、'.join(missing_labels)}）")

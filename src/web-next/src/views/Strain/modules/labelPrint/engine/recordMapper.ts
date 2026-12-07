@@ -99,7 +99,8 @@ export function formatPassageLabel(rawValue: unknown): string {
   }
   const matched = PASSAGE_PREFIX_RE.exec(raw)
   if (matched) {
-    return `P${parseInt(matched[1] || '0', 10)}`
+    const num = parseInt(matched[1] || '0', 10)
+    return num > 0 ? `P${num}` : ''
   }
   return raw
 }

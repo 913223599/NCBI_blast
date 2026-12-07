@@ -156,7 +156,8 @@ def format_passage_label(raw_value: Any) -> str:
         return f"P{num}" if num > 0 else ""
     matched = _PASSAGE_PREFIX_RE.match(raw)
     if matched:
-        return f"P{int(matched.group(1))}"
+        num = int(matched.group(1))
+        return f"P{num}" if num > 0 else ""
     return raw
 
 

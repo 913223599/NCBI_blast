@@ -17,6 +17,7 @@ import { useAppStore } from '../../stores/app'
 import { useStrainStore } from '../../stores/strain'
 import { pickDefaultLabelTemplateId } from '../../stores/strain/sampleTypeUtils'
 import { safeCloseDialog, safeShowModal } from '../../utils/dialogHelper'
+import { shouldSubmitOnEnter } from '../../utils/ime'
 import {
   BUILTIN_MEDIA_SPECS,
   computeLabelSpecDots,
@@ -30,6 +31,7 @@ import {
 } from '../../views/Strain/modules/labelPrint/engine/canvasRenderer'
 import {
   expandLabelCopies,
+  formatPassageLabel,
   pairLabelRecords,
   preservationPayloadToLabelRecords,
   strainRecordsToLabelRecords,
@@ -56,6 +58,9 @@ const showDetails = ref(false)
 const lastResultMsg = ref<{ ok: boolean; text: string } | null>(null)
 const resolvedLatinMap = ref<Record<string, string>>({})
 const queriedLatinKeys = new Set<string>()
+const batchPassageInput = ref('')
+const savingPassage = ref(false)
+const passageOverrides = ref<Record<string, string>>({})
 
 const stored = loadStoredPrintSettings()
 const selectedPrinter = ref(stored.printerName)
@@ -108,22 +113,43 @@ const rawEffectiveRecords = computed<LabelPrintRecord[]>(() => {
   return ctx.records || []
 })
 
+function getRecordOverrideKey(rec: LabelPrintRecord, idx: number): string {
+  const vid = String(rec.vial_id || '').trim().toUpperCase()
+  return vid || `__idx_${idx}`
+}
+
 const effectiveRecords = computed<LabelPrintRecord[]>(() => {
   const map = resolvedLatinMap.value
-  return rawEffectiveRecords.value.map((rec) => {
-    if (String(rec.latin_name || '').trim()) {
-      return rec
-    }
+  const overrides = passageOverrides.value
+  return rawEffectiveRecords.value.map((rec, idx) => {
+    const ovKey = getRecordOverrideKey(rec, idx)
+    const hasOverride = Object.prototype.hasOwnProperty.call(overrides, ovKey)
+    const nextPassage = hasOverride ? overrides[ovKey] : rec.passage
     const cnName = String(rec.name || '').trim()
-    const resolved = cnName ? map[cnName] : ''
-    if (!resolved) {
+    const resolvedLatin = !String(rec.latin_name || '').trim() && cnName ? map[cnName] || '' : ''
+    if (!hasOverride && !resolvedLatin) {
       return rec
     }
     return {
       ...rec,
-      latin_name: resolved,
+      ...(hasOverride ? { passage: nextPassage } : {}),
+      ...(resolvedLatin ? { latin_name: resolvedLatin } : {}),
     }
   })
+})
+
+const missingPassageCount = computed(() =>
+  effectiveRecords.value.filter((rec) => !String(rec.passage || '').trim()).length
+)
+
+const missingPassageSampleCount = computed(() => {
+  const keys = new Set<string>()
+  effectiveRecords.value.forEach((rec, idx) => {
+    if (!String(rec.passage || '').trim()) {
+      keys.add(getRecordOverrideKey(rec, idx))
+    }
+  })
+  return keys.size
 })
 
 async function enrichMissingLatinNames(records: LabelPrintRecord[]): Promise<void> {
@@ -206,6 +232,8 @@ async function initModalData(): Promise<void> {
   loadingInit.value = true
   lastResultMsg.value = null
   currentPage.value = 0
+  batchPassageInput.value = ''
+  passageOverrides.value = {}
   const ctx = strainStore.labelPrintContext
   if (ctx?.suggestedTemplateId) {
     selectedTemplateId.value = ctx.suggestedTemplateId
@@ -264,13 +292,143 @@ watch(rawEffectiveRecords, (records) => {
   void enrichMissingLatinNames(records)
 })
 
-watch([currentPage, selectedTemplateId, selectedSpecId, layoutMode, repeatMode, copies, expandTubes, pairs], async () => {
-  if (currentPage.value >= pairs.value.length) {
-    currentPage.value = Math.max(0, pairs.value.length - 1)
+watch(
+  [currentPage, selectedTemplateId, selectedSpecId, layoutMode, repeatMode, copies, expandTubes, pairs, passageOverrides],
+  async () => {
+    if (currentPage.value >= pairs.value.length) {
+      currentPage.value = Math.max(0, pairs.value.length - 1)
+    }
+    await nextTick()
+    renderPreviewCanvases()
   }
-  await nextTick()
-  renderPreviewCanvases()
-})
+)
+
+async function persistPassagesToDatabase(opts: {
+  passage?: string
+  onlyMissing: boolean
+  itemPassages?: Record<string, string>
+  targetRecords: LabelPrintRecord[]
+}): Promise<boolean> {
+  const ctx = strainStore.labelPrintContext
+  const bridge = getBridge()
+  const batchId = ctx?.preservationBatchId ? String(ctx.preservationBatchId).trim() : ''
+  if (batchId && typeof bridge.updatePreservationBatchPassage === 'function') {
+    const res = await bridge.updatePreservationBatchPassage(batchId, {
+      ...(opts.passage ? { passage: opts.passage } : {}),
+      only_missing: opts.onlyMissing,
+      ...(opts.itemPassages ? { item_passages: opts.itemPassages } : {}),
+    })
+    if (res?.error || res?.ok === false) {
+      appStore.showNotification(`回写批次传代代数失败: ${res?.error || '操作未完成'}`, 'error')
+      return false
+    }
+    if (ctx && res.label_print_payload) {
+      ctx.preservationPayload = res.label_print_payload
+    }
+    void strainStore.initFromDatabase(true)
+    return true
+  }
+
+  const targetCodes = Array.from(
+    new Set(
+      opts.targetRecords
+        .map((rec) => String(rec.vial_id || '').trim().toUpperCase())
+        .filter(Boolean)
+    )
+  )
+  const targetCodeSet = new Set(targetCodes)
+  const rawRecordIds = Array.isArray(ctx?.rawStrainRecords)
+    ? ctx.rawStrainRecords
+        .filter((row) => {
+          const code = String(row.sampleCode || row.name || '').trim().toUpperCase()
+          return code && targetCodeSet.has(code)
+        })
+        .map((row) => row.id)
+        .filter(Boolean)
+    : []
+  if ((targetCodes.length > 0 || rawRecordIds.length > 0) && typeof bridge.backfillStrainPassage === 'function') {
+    const res = await bridge.backfillStrainPassage({
+      ...(opts.passage ? { passage: opts.passage } : {}),
+      only_missing: opts.onlyMissing,
+      scope: 'selected',
+      sample_codes: targetCodes,
+      record_ids: rawRecordIds,
+      ...(opts.itemPassages ? { item_passages: opts.itemPassages } : {}),
+    })
+    if (res?.error || res?.ok === false) {
+      appStore.showNotification(`回写台账传代代数失败: ${res?.error || '操作未完成'}`, 'error')
+      return false
+    }
+    void strainStore.initFromDatabase(true)
+    return true
+  }
+  return false
+}
+
+async function applyQuickPassage(onlyMissing: boolean): Promise<void> {
+  const normalized = formatPassageLabel(batchPassageInput.value)
+  if (!normalized) {
+    appStore.showNotification('请输入有效的传代代数（如 P1）', 'warning')
+    return
+  }
+  const targetPairs = effectiveRecords.value
+    .map((rec, idx) => ({ rec, idx }))
+    .filter(({ rec }) => !onlyMissing || !String(rec.passage || '').trim())
+  if (targetPairs.length === 0) {
+    appStore.showNotification('当前待打印记录均已包含传代代数', 'info')
+    return
+  }
+  const nextOverrides = { ...passageOverrides.value }
+  for (const { rec, idx } of targetPairs) {
+    nextOverrides[getRecordOverrideKey(rec, idx)] = normalized
+  }
+  passageOverrides.value = nextOverrides
+  savingPassage.value = true
+  try {
+    const saved = await persistPassagesToDatabase({
+      passage: normalized,
+      onlyMissing,
+      targetRecords: targetPairs.map((p) => p.rec),
+    })
+    appStore.showNotification(
+      saved
+        ? `已将 ${normalized} 补填至标签预览并同步回写本地库`
+        : `已将 ${normalized} 应用至当前标签预览`,
+      'success'
+    )
+  } finally {
+    savingPassage.value = false
+  }
+}
+
+async function handleRowPassageChange(rec: LabelPrintRecord, idx: number, rawVal: string): Promise<void> {
+  const normalized = formatPassageLabel(rawVal)
+  const key = getRecordOverrideKey(rec, idx)
+  passageOverrides.value = {
+    ...passageOverrides.value,
+    [key]: normalized,
+  }
+  const vialId = String(rec.vial_id || '').trim().toUpperCase()
+  if (!normalized || !vialId) {
+    return
+  }
+  savingPassage.value = true
+  try {
+    await persistPassagesToDatabase({
+      onlyMissing: false,
+      itemPassages: { [vialId]: normalized },
+      targetRecords: [rec],
+    })
+  } finally {
+    savingPassage.value = false
+  }
+}
+
+function handleQuickPassageEnter(ev: KeyboardEvent): void {
+  if (!shouldSubmitOnEnter(ev)) return
+  ev.preventDefault()
+  void applyQuickPassage(missingPassageCount.value > 0)
+}
 
 watch([selectedPrinter, selectedTemplateId, selectedSpecId, offsetX, offsetY, darkness, speed], () => {
   saveStoredPrintSettings({
@@ -457,6 +615,51 @@ async function handleConfirmPrint(): Promise<void> {
           </div>
         </div>
 
+        <!-- 缺失代数便捷补填与持久化回写条 -->
+        <div
+          class="qp-passage-bar"
+          :class="{ 'has-missing': missingPassageCount > 0 }"
+          data-testid="qp-passage-backfill-bar"
+        >
+          <span class="qp-passage-hint">
+            <template v-if="missingPassageCount > 0">
+              检测到 {{ missingPassageSampleCount }} 株（{{ missingPassageCount }} 张）缺少传代代数，可直接补填并保存回本地库：
+            </template>
+            <template v-else>
+              传代代数统一调整（同步更新预览与本地库）：
+            </template>
+          </span>
+          <div class="qp-passage-actions">
+            <input
+              v-model="batchPassageInput"
+              class="wb-input qp-passage-in"
+              placeholder="补填代数（如 P1）"
+              aria-label="快捷补填传代代数"
+              data-testid="qp-batch-passage-input"
+              @keydown.enter="handleQuickPassageEnter"
+            />
+            <button
+              v-if="missingPassageCount > 0"
+              type="button"
+              class="wb-btn-primary"
+              :disabled="savingPassage"
+              data-testid="qp-apply-missing-passage-btn"
+              @click="applyQuickPassage(true)"
+            >
+              {{ savingPassage ? '保存中...' : '补填缺失项并保存' }}
+            </button>
+            <button
+              type="button"
+              class="wb-btn-outline"
+              :disabled="savingPassage || effectiveRecords.length === 0"
+              data-testid="qp-apply-all-passage-btn"
+              @click="applyQuickPassage(false)"
+            >
+              统一设为全部并保存
+            </button>
+          </div>
+        </div>
+
         <!-- 实时预览区 -->
         <div class="preview-stage">
           <div class="preview-toolbar">
@@ -541,7 +744,16 @@ async function handleConfirmPrint(): Promise<void> {
                 <td>{{ rec.subtitle || rec.latin_name || '-' }}</td>
                 <td class="mono">{{ rec.vial_id }}</td>
                 <td class="mono">{{ rec.location || '-' }}</td>
-                <td>{{ rec.passage || '-' }}</td>
+                <td>
+                  <input
+                    :value="rec.passage || ''"
+                    class="wb-input qp-row-passage-in"
+                    placeholder="如 P1"
+                    aria-label="标签传代代数"
+                    :data-testid="`qp-row-passage-${idx}`"
+                    @change="handleRowPassageChange(rec, idx, ($event.target as HTMLInputElement).value)"
+                  />
+                </td>
                 <td>{{ rec.tube_order || '-' }}</td>
                 <td>{{ rec.date || '-' }}</td>
               </tr>
@@ -650,6 +862,44 @@ async function handleConfirmPrint(): Promise<void> {
   border-radius: 6px;
   background: #ffffff;
   cursor: pointer;
+}
+.qp-passage-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+.qp-passage-bar.has-missing {
+  border-color: #fcd34d;
+  background: #fffbeb;
+}
+.qp-passage-hint {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #334155;
+}
+.qp-passage-bar.has-missing .qp-passage-hint {
+  color: #92400e;
+}
+.qp-passage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.qp-passage-in {
+  width: 136px;
+}
+.qp-row-passage-in {
+  width: 68px;
+  padding: 3px 6px;
+  font-size: 0.74rem;
+  text-align: center;
 }
 .preview-stage {
   border: 1px solid #e2e8f0;

@@ -96,6 +96,21 @@ class PreservationCommitRequest(BaseModel):
     physical_bindings: Optional[Dict[str, Dict[str, Any]]] = None
 
 
+class BatchPassageUpdateRequest(BaseModel):
+    passage: str = ""
+    only_missing: bool = True
+    item_passages: Optional[Dict[str, str]] = None
+
+
+class RecordsPassageBackfillRequest(BaseModel):
+    passage: str = ""
+    only_missing: bool = True
+    scope: str = "selected"
+    sample_codes: Optional[List[str]] = None
+    record_ids: Optional[List[str]] = None
+    item_passages: Optional[Dict[str, str]] = None
+
+
 class ClaimLegacyRequest(BaseModel):
     freezer_id: str
     shelf_id: str
@@ -261,6 +276,57 @@ async def get_preservation_print_payload(batch_id: str) -> Dict[str, Any]:
     svc = _get_preservation_service()
     try:
         return await run_in_threadpool(svc.get_batch_print_payload, batch_id)
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/batches/{batch_id}/passage")
+async def update_preservation_batch_passage(
+    batch_id: str,
+    req: BatchPassageUpdateRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        res = await run_in_threadpool(
+            svc.update_batch_passage,
+            batch_id,
+            passage=req.passage,
+            only_missing=req.only_missing,
+            item_passages=req.item_passages,
+        )
+        from .strains import invalidate_cache
+
+        invalidate_cache()
+        await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
+        return res
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/records/backfill-passage")
+async def backfill_records_passage(
+    req: RecordsPassageBackfillRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        res = await run_in_threadpool(
+            svc.backfill_records_passage,
+            passage=req.passage,
+            only_missing=req.only_missing,
+            scope=req.scope,
+            sample_codes=req.sample_codes,
+            record_ids=req.record_ids,
+            item_passages=req.item_passages,
+        )
+        from .strains import invalidate_cache
+
+        invalidate_cache()
+        await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
+        return res
     except Exception as exc:
         _raise_mapped_http(exc)
     return {}

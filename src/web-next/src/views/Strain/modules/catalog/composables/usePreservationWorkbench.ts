@@ -23,7 +23,7 @@ import { useAppStore } from '../../../../../stores/app'
 import { useConfirmDialog } from '../../../../../composables/useConfirmDialog'
 import { useStrainStore, type PreservationDraftItem } from '../../../../../stores/strain'
 import { isPhageType, pickDefaultLabelTemplateId } from '../../../../../stores/strain/sampleTypeUtils'
-import { preservationPayloadToLabelRecords } from '../../labelPrint/engine/recordMapper'
+import { formatPassageLabel, preservationPayloadToLabelRecords } from '../../labelPrint/engine/recordMapper'
 import { recordSampleAnalysisLink } from '../../../../../utils/analysisLinkRecorder'
 import { createLogger } from '../../../../../utils/logger'
 
@@ -128,6 +128,8 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
   const manualPhysicalBindings = ref<Record<string, ManualPhysicalBindingSpec>>({})
   const lastCommitResult = ref<PreservationCommitResponse | null>(null)
   const batches = ref<PreservationBatchRecord[]>([])
+  const historyBackfillPassage = ref('')
+  const backfillingPassageKey = ref('')
 
   const formatValidation = computed<PreservationFormatValidation>(() => {
     const errors: string[] = []
@@ -253,6 +255,10 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     return String(val ?? '').trim().length === 0
   }
 
+  function isPassageMissing(val: unknown): boolean {
+    return formatPassageLabel(val).length === 0
+  }
+
   const requiredFieldErrors = computed<string[]>(() => {
     const errors: string[] = []
     plannedItems.value.forEach((item, idx) => {
@@ -280,6 +286,9 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
         if (isFieldMissing(item.country)) missing.push('采集地区')
         if (isFieldMissing(item.source)) missing.push('分离来源')
         if (isFieldMissing(item.host)) missing.push('宿主样本')
+      }
+      if (isPassageMissing(item.passage)) {
+        missing.push('传代代数')
       }
       if (missing.length > 0) {
         const label = String(item.sample_code || '').trim().toUpperCase() || `第 ${idx + 1} 行`
@@ -906,7 +915,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     }
     if (hasMissingRequiredFields.value) {
       appStore.showNotification(
-        `保藏必填项未完善: ${requiredFieldErrors.value[0] || '原编号、采集地区、分离来源、宿主样本均为必填'}`,
+        `保藏必填项未完善: ${requiredFieldErrors.value[0] || '原编号、传代代数、采集地区、分离来源、宿主样本均为必填'}`,
         'warning'
       )
       return
@@ -1193,6 +1202,67 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     openLabelPrintForPayload(payload)
   }
 
+  async function backfillBatchPassage(batchId: string, onlyMissing = true): Promise<void> {
+    const normalized = formatPassageLabel(historyBackfillPassage.value)
+    if (!normalized) {
+      appStore.showNotification('请先输入有效的传代代数（如 P1）', 'warning')
+      return
+    }
+    backfillingPassageKey.value = batchId
+    try {
+      const res = await getBridge().updatePreservationBatchPassage(batchId, {
+        passage: normalized,
+        only_missing: onlyMissing,
+      })
+      if (res?.error || res?.ok === false) {
+        appStore.showNotification(`补填批次代数失败: ${res?.error || '操作未完成'}`, 'error')
+        return
+      }
+      await Promise.all([loadBatches(), strainStore.initFromDatabase(true)])
+      appStore.showNotification(
+        `批次 ${batchId} 已补填代数 ${normalized}（更新 ${res.updated_items ?? 0} 条批次明细）`,
+        'success'
+      )
+    } finally {
+      backfillingPassageKey.value = ''
+    }
+  }
+
+  async function backfillAllLegacyPassage(scope: 'all_batches' | 'all_missing'): Promise<void> {
+    const normalized = formatPassageLabel(historyBackfillPassage.value)
+    if (!normalized) {
+      appStore.showNotification('请先输入有效的传代代数（如 P1）', 'warning')
+      return
+    }
+    if (scope === 'all_missing') {
+      const confirmed = await confirmDialog.confirm({
+        title: '批量补填过往缺失代数',
+        message: `确定为全库中所有尚未填写传代代数的过往菌株/噬菌体记录统一补填为「${normalized}」吗？已有有效代数的记录不会被覆盖。`,
+        confirmText: `确认补填 ${normalized}`,
+      })
+      if (!confirmed) return
+    }
+    backfillingPassageKey.value = scope
+    try {
+      const res = await getBridge().backfillStrainPassage({
+        passage: normalized,
+        only_missing: true,
+        scope,
+      })
+      if (res?.error || res?.ok === false) {
+        appStore.showNotification(`批量补填代数失败: ${res?.error || '操作未完成'}`, 'error')
+        return
+      }
+      await Promise.all([loadBatches(), strainStore.initFromDatabase(true)])
+      appStore.showNotification(
+        `已完成补填代数 ${normalized}：更新 ${res.updated_records ?? 0} 条台账记录、${res.updated_items ?? 0} 条批次明细`,
+        'success'
+      )
+    } finally {
+      backfillingPassageKey.value = ''
+    }
+  }
+
   watch(
     () => strainStore.labelPrintQuickModalOpen,
     (isOpen, prevOpen) => {
@@ -1256,12 +1326,15 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     requiredFieldErrors,
     hasMissingRequiredFields,
     isFieldMissing,
+    isPassageMissing,
     freezerOptions,
     boxBindings,
     manualPhysicalBindings,
     hasPhysicalConflict,
     lastCommitResult,
     batches,
+    historyBackfillPassage,
+    backfillingPassageKey,
     batchDefaults,
     manualForm,
     newGenusForm,
@@ -1289,5 +1362,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     exportBatchPrintPayload,
     openLabelPrintForPayload,
     printPreservationBatch,
+    backfillBatchPassage,
+    backfillAllLegacyPassage,
   }
 }

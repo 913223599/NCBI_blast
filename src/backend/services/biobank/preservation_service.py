@@ -205,6 +205,97 @@ def _extract_item_passage(item: Dict[str, Any]) -> Tuple[str, Optional[int]]:
     return "", None
 
 
+def _parse_existing_passage_from_row(meta_raw: Any, code_passage: Any = None) -> str:
+    """从记录的 metadata JSON 与 code_passage 列解析有效传代代数文本，无有效值返回空串。"""
+    meta_obj = _parse_record_meta_dict(meta_raw)
+    for cand in (meta_obj.get("passageNumber"), meta_obj.get("passage"), code_passage):
+        label, _ = normalize_passage_value(cand)
+        if label:
+            return label
+    return ""
+
+
+def _resolve_normalized_passage_map(
+    passage: str,
+    item_passages: Optional[Dict[str, str]],
+) -> Tuple[Tuple[str, Optional[int]], Dict[str, Tuple[str, Optional[int]]]]:
+    """规范化统一代数与按样本编号/ID 的精确代数映射；均为空时抛出 ValueError。"""
+    default_pair = normalize_passage_value(passage)
+    explicit_map: Dict[str, Tuple[str, Optional[int]]] = {}
+    for raw_k, raw_v in (item_passages or {}).items():
+        clean_k = str(raw_k or "").strip()
+        if not clean_k:
+            continue
+        parsed = normalize_passage_value(raw_v)
+        if parsed[0]:
+            explicit_map[clean_k.upper()] = parsed
+            explicit_map[clean_k] = parsed
+    if not default_pair[0] and not explicit_map:
+        raise ValueError("请输入有效的传代代数（如 P1）")
+    return default_pair, explicit_map
+
+
+def _update_record_passage_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    record_id: Optional[str],
+    sample_code: str,
+    passage_label: str,
+    code_passage: Optional[int],
+    only_missing: bool,
+) -> bool:
+    """在事务内将传代代数写回 records 表的 code_passage 与 metadata.passageNumber。"""
+    if not passage_label:
+        return False
+    rec_row = None
+    if record_id:
+        rec_row = conn.execute(
+            "SELECT id, code_passage, metadata FROM records WHERE id = ?",
+            (record_id,),
+        ).fetchone()
+    clean_code = str(sample_code or "").strip().upper()
+    if rec_row is None and clean_code:
+        rec_row = conn.execute(
+            "SELECT id, code_passage, metadata FROM records WHERE UPPER(sample_code) = ?",
+            (clean_code,),
+        ).fetchone()
+    if rec_row is None:
+        return False
+    existing_label = _parse_existing_passage_from_row(rec_row["metadata"], rec_row["code_passage"])
+    if only_missing and existing_label:
+        return False
+    meta_obj = dict(_parse_record_meta_dict(rec_row["metadata"]))
+    meta_obj["passageNumber"] = passage_label
+    conn.execute(
+        "UPDATE records SET code_passage = ?, metadata = ? WHERE id = ?",
+        (code_passage, json.dumps(meta_obj, ensure_ascii=False), rec_row["id"]),
+    )
+    return True
+
+
+def _update_batch_item_passage_in_tx(
+    conn: sqlite3.Connection,
+    item_row: sqlite3.Row,
+    *,
+    passage_label: str,
+    only_missing: bool,
+    now_utc: str,
+) -> bool:
+    """在事务内更新保藏批次明细 preservation_batch_items.metadata_json.passageNumber。"""
+    if not passage_label:
+        return False
+    meta_obj = dict(_parse_record_meta_dict(item_row["metadata_json"]))
+    existing_label = _parse_existing_passage_from_row(meta_obj, None)
+    if only_missing and existing_label:
+        return False
+    meta_obj["passageNumber"] = passage_label
+    conn.execute(
+        "UPDATE preservation_batch_items SET metadata_json = ?, updated_at = ? WHERE id = ?",
+        (json.dumps(meta_obj, ensure_ascii=False), now_utc, item_row["id"]),
+    )
+    return True
+
+
 def _normalize_row_metadata_for_db(item: Dict[str, Any]) -> Dict[str, Any]:
     raw_extra = item.get("metadata")
     meta: Dict[str, Any] = dict(raw_extra) if isinstance(raw_extra, dict) else {}
@@ -1769,8 +1860,21 @@ class PreservationService:
                 "SELECT * FROM preservation_batches ORDER BY created_at DESC LIMIT ?",
                 (max(1, min(MAX_PRESERVATION_BATCHES, int(limit))),),
             ).fetchall()
+            batch_ids = [str(r["id"]) for r in rows]
+            missing_counts: Dict[str, int] = {bid: 0 for bid in batch_ids}
+            if batch_ids:
+                placeholders = ",".join("?" for _ in batch_ids)
+                item_rows = conn.execute(
+                    f"SELECT batch_id, metadata_json FROM preservation_batch_items WHERE batch_id IN ({placeholders})",
+                    batch_ids,
+                ).fetchall()
+                for it_row in item_rows:
+                    if not _parse_existing_passage_from_row(it_row["metadata_json"]):
+                        bid = str(it_row["batch_id"])
+                        missing_counts[bid] = missing_counts.get(bid, 0) + 1
             out: List[Dict[str, Any]] = []
             for r in rows:
+                bid = str(r["id"])
                 out.append(
                     {
                         "id": r["id"],
@@ -1780,6 +1884,7 @@ class PreservationService:
                         "total_items": int(r["total_items"] or 0),
                         "synced_items": int(r["synced_items"] or 0),
                         "failed_items": int(r["failed_items"] or 0),
+                        "missing_passage_count": missing_counts.get(bid, 0),
                         "print_status": r["print_status"],
                         "remote_error": r["remote_error"],
                         "tsv_by_sheet": json.loads(r["tsv_by_sheet_json"] or "{}"),
@@ -1911,6 +2016,190 @@ class PreservationService:
         finally:
             conn.close()
         return {"ok": True, "batch_id": batch_id, "print_status": clean_status}
+
+    def update_batch_passage(
+        self,
+        batch_id: str,
+        *,
+        passage: str = "",
+        only_missing: bool = True,
+        item_passages: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """为历史保藏批次补填或更新传代代数，同步写入批次明细与对应本地 records。"""
+        default_pair, explicit_map = _resolve_normalized_passage_map(passage, item_passages)
+        now_utc = _utc_now_iso()
+        updated_items = 0
+        updated_records = 0
+        conn = self._connect()
+        try:
+            batch_row = conn.execute(
+                "SELECT id FROM preservation_batches WHERE id = ?",
+                (batch_id,),
+            ).fetchone()
+            if batch_row is None:
+                raise KeyError(f"保藏批次不存在: {batch_id}")
+            item_rows = conn.execute(
+                "SELECT * FROM preservation_batch_items WHERE batch_id = ? ORDER BY created_at ASC, rowid ASC",
+                (batch_id,),
+            ).fetchall()
+            for it in item_rows:
+                code = str(it["sample_code"] or "").strip().upper()
+                rec_id = str(it["record_id"] or "").strip()
+                explicit_pair = explicit_map.get(code) or (explicit_map.get(rec_id) if rec_id else None)
+                row_only_missing = False if explicit_pair is not None else bool(only_missing)
+                target_label, target_num = explicit_pair if explicit_pair is not None else default_pair
+                if not target_label:
+                    continue
+                if _update_batch_item_passage_in_tx(
+                    conn,
+                    it,
+                    passage_label=target_label,
+                    only_missing=row_only_missing,
+                    now_utc=now_utc,
+                ):
+                    updated_items += 1
+                if _update_record_passage_in_tx(
+                    conn,
+                    record_id=rec_id or None,
+                    sample_code=code,
+                    passage_label=target_label,
+                    code_passage=target_num,
+                    only_missing=row_only_missing,
+                ):
+                    updated_records += 1
+            if updated_items > 0:
+                conn.execute(
+                    "UPDATE preservation_batches SET updated_at = ? WHERE id = ?",
+                    (now_utc, batch_id),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        return {
+            "ok": True,
+            "batch_id": batch_id,
+            "updated_items": updated_items,
+            "updated_records": updated_records,
+            "label_print_payload": self.get_batch_print_payload(batch_id),
+        }
+
+    def _collect_target_records_for_backfill(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        scope: str,
+        sample_codes: Optional[Sequence[str]],
+        record_ids: Optional[Sequence[str]],
+        explicit_map: Dict[str, Tuple[str, Optional[int]]],
+    ) -> List[sqlite3.Row]:
+        if scope == "all_missing":
+            return conn.execute("SELECT id, sample_code, code_passage, metadata FROM records").fetchall()
+        if scope == "all_batches":
+            batch_rows = conn.execute(
+                "SELECT DISTINCT record_id, sample_code FROM preservation_batch_items"
+            ).fetchall()
+            target_rids = [str(r["record_id"]).strip() for r in batch_rows if r["record_id"]]
+            target_codes = [str(r["sample_code"]).strip().upper() for r in batch_rows if r["sample_code"]]
+        else:
+            target_rids = [str(x).strip() for x in (record_ids or []) if str(x).strip()]
+            target_codes = [str(x).strip().upper() for x in (sample_codes or []) if str(x).strip()]
+            for key in explicit_map:
+                if key.upper() not in target_codes:
+                    target_codes.append(key.upper())
+                if key not in target_rids:
+                    target_rids.append(key)
+        clauses: List[str] = []
+        params: List[Any] = []
+        if target_rids:
+            clauses.append(f"id IN ({','.join('?' for _ in target_rids)})")
+            params.extend(target_rids)
+        if target_codes:
+            clauses.append(f"UPPER(sample_code) IN ({','.join('?' for _ in target_codes)})")
+            params.extend(target_codes)
+        if not clauses:
+            return []
+        return conn.execute(
+            f"SELECT id, sample_code, code_passage, metadata FROM records WHERE {' OR '.join(clauses)}",
+            params,
+        ).fetchall()
+
+    def backfill_records_passage(
+        self,
+        *,
+        passage: str = "",
+        only_missing: bool = True,
+        scope: str = "selected",
+        sample_codes: Optional[Sequence[str]] = None,
+        record_ids: Optional[Sequence[str]] = None,
+        item_passages: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """批量或按选定记录回填过往菌株/噬菌体传代代数，同步更新 records 与关联历史保藏批次。"""
+        clean_scope = str(scope or "selected").strip().lower()
+        if clean_scope not in {"selected", "all_batches", "all_missing"}:
+            raise ValueError(f"不支持的回填范围: {scope}")
+        default_pair, explicit_map = _resolve_normalized_passage_map(passage, item_passages)
+        now_utc = _utc_now_iso()
+        updated_records = 0
+        updated_items = 0
+        conn = self._connect()
+        try:
+            rec_rows = self._collect_target_records_for_backfill(
+                conn,
+                scope=clean_scope,
+                sample_codes=sample_codes,
+                record_ids=record_ids,
+                explicit_map=explicit_map,
+            )
+            for r in rec_rows:
+                rid = str(r["id"] or "").strip()
+                code = str(r["sample_code"] or "").strip().upper()
+                explicit_pair = explicit_map.get(code) or explicit_map.get(rid)
+                row_only_missing = False if explicit_pair is not None else bool(only_missing)
+                target_label, target_num = explicit_pair if explicit_pair is not None else default_pair
+                if not target_label:
+                    continue
+                if _update_record_passage_in_tx(
+                    conn,
+                    record_id=rid,
+                    sample_code=code,
+                    passage_label=target_label,
+                    code_passage=target_num,
+                    only_missing=row_only_missing,
+                ):
+                    updated_records += 1
+
+            pbi_rows = conn.execute(
+                "SELECT * FROM preservation_batch_items ORDER BY created_at ASC, rowid ASC"
+            ).fetchall()
+            target_code_set = {str(r["sample_code"] or "").strip().upper() for r in rec_rows if r["sample_code"]}
+            target_rid_set = {str(r["id"] or "").strip() for r in rec_rows if r["id"]}
+            for it in pbi_rows:
+                code = str(it["sample_code"] or "").strip().upper()
+                rid = str(it["record_id"] or "").strip()
+                if clean_scope == "selected" and code not in target_code_set and rid not in target_rid_set:
+                    continue
+                explicit_pair = explicit_map.get(code) or (explicit_map.get(rid) if rid else None)
+                row_only_missing = False if explicit_pair is not None else bool(only_missing)
+                target_label, _ = explicit_pair if explicit_pair is not None else default_pair
+                if not target_label:
+                    continue
+                if _update_batch_item_passage_in_tx(
+                    conn,
+                    it,
+                    passage_label=target_label,
+                    only_missing=row_only_missing,
+                    now_utc=now_utc,
+                ):
+                    updated_items += 1
+            conn.commit()
+        finally:
+            conn.close()
+        return {
+            "ok": True,
+            "scope": clean_scope,
+            "updated_records": updated_records,
+            "updated_items": updated_items,
+        }
 
     def preview_claim_legacy_to_freezer(
         self,

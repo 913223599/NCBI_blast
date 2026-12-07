@@ -432,6 +432,7 @@ def test_label_print_routes_end_to_end_with_preservation_batch(tmp_path: Path, m
                 "country": "山东青岛",
                 "source": "养殖海水",
                 "host": "凡纳滨对虾",
+                "passage": "P1",
                 "storage_date": "2026-12-02",
             }
         ],

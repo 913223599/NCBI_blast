@@ -22,6 +22,8 @@ const mockBridge = {
   listPreservationBatches: vi.fn(),
   retryPreservationRemoteSync: vi.fn(),
   getPreservationPrintPayload: vi.fn(),
+  updatePreservationBatchPassage: vi.fn(),
+  backfillStrainPassage: vi.fn(),
   extractSangonSequences: vi.fn(),
   previewClaimLegacyToFreezer: vi.fn(),
   commitClaimLegacyToFreezer: vi.fn(),
@@ -289,6 +291,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
             country: '山东省青岛市',
             source: '养殖水体',
             host: '凡纳滨对虾',
+            passage: 'P1',
             is_verified: '是',
             is_sequenced: '是',
           },
@@ -316,6 +319,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
             country: '福建省漳州市',
             source: '对虾肝胰腺',
             host: '凡纳滨对虾',
+            passage: 'P1',
             is_verified: '是',
             is_sequenced: '否',
           },
@@ -719,6 +723,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
       country: '山东省青岛市',
       source: '海水养殖',
       host: '凡纳滨对虾',
+      passage: 'P1',
       is_verified: '是',
       is_sequenced: '是',
       sequence: 'ATGCATGC',
@@ -1342,6 +1347,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
             country: '山东省青岛市',
             source: '水样',
             host: '对虾',
+            passage: 'P1',
             is_verified: '是',
             is_sequenced: '否',
             missing_remote_sheet: false,
@@ -1492,6 +1498,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
           country: '山东省青岛市',
           source: '养殖水体',
           host: '凡纳滨对虾',
+          passage: 'P1',
           is_verified: '是',
           is_sequenced: '否',
         },
@@ -1629,6 +1636,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
           country: '山东省青岛市',
           source: '水样',
           host: '对虾',
+          passage: 'P1',
           is_verified: '是',
           is_sequenced: '否',
         },
@@ -1656,6 +1664,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
           country: '浙江省舟山市',
           source: '底泥',
           host: '海参',
+          passage: 'P1',
           is_verified: '是',
           is_sequenced: '否',
         },
@@ -1752,6 +1761,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
             country: '山东省青岛市',
             source: '水样',
             host: '对虾',
+            passage: 'P1',
             is_verified: '是',
             is_sequenced: '否',
           },
@@ -1793,6 +1803,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
             country: '山东省青岛市',
             source: '水样',
             host: '对虾',
+            passage: 'P1',
             is_verified: '是',
             is_sequenced: '否',
           },
@@ -2055,12 +2066,13 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
     await flushPromises()
 
-    // 1. 4 项均为空时：输入框标红、横幅与底部警示出现，远端与纯本地模式下按钮均禁用
+    // 1. 5 项均为空时：输入框标红、横幅与底部警示出现，远端与纯本地模式下按钮均禁用
     expect(wrapper.find('[data-testid="plan-original-code-0"]').classes()).toContain('input-required-missing')
+    expect(wrapper.find('[data-testid="plan-passage-0"]').classes()).toContain('input-required-missing')
     expect(wrapper.find('[data-testid="plan-country-0"]').classes()).toContain('input-required-missing')
     expect(wrapper.find('[data-testid="plan-source-0"]').classes()).toContain('input-required-missing')
     expect(wrapper.find('[data-testid="plan-host-0"]').classes()).toContain('input-required-missing')
-    expect(wrapper.find('[data-testid="required-fields-error-banner"]').text()).toContain('原编号、采集地区、分离来源、宿主样本')
+    expect(wrapper.find('[data-testid="required-fields-error-banner"]').text()).toContain('原编号、传代代数、采集地区、分离来源、宿主样本')
     expect(wrapper.find('[data-testid="required-fields-footer-warn"]').exists()).toBe(true)
     expect((wrapper.find('[data-testid="preservation-commit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
 
@@ -2071,24 +2083,34 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     await wrapper.find('[data-testid="preservation-connector-select"]').setValue('conn_online_1')
     await flushPromises()
 
-    // 2. 通过批量公共字段填入采集地区、分离来源、宿主样本，仍缺原编号 -> 依旧阻断
+    // 2. 通过批量公共字段填入传代代数、采集地区、分离来源、宿主样本，仍缺原编号 -> 依旧阻断
+    await wrapper.find('[data-testid="batch-default-passage"]').setValue('P1')
     await wrapper.find('[data-testid="batch-default-country"]').setValue('山东青岛')
     await wrapper.find('[data-testid="batch-default-source"]').setValue('对虾肝胰腺')
     await wrapper.find('[data-testid="batch-default-host"]').setValue('凡纳滨对虾')
     await wrapper.find('[data-testid="apply-batch-defaults-btn"]').trigger('click')
     await flushPromises()
 
+    expect(wrapper.find('[data-testid="plan-passage-0"]').classes()).not.toContain('input-required-missing')
     expect(wrapper.find('[data-testid="plan-country-0"]').classes()).not.toContain('input-required-missing')
     expect(wrapper.find('[data-testid="plan-source-0"]').classes()).not.toContain('input-required-missing')
     expect(wrapper.find('[data-testid="plan-host-0"]').classes()).not.toContain('input-required-missing')
     expect(wrapper.find('[data-testid="plan-original-code-0"]').classes()).toContain('input-required-missing')
     expect((wrapper.find('[data-testid="preservation-commit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
 
-    // 3. 补齐原编号后：红框与横幅消失，提交按钮解锁并可成功提交
+    // 若清空传代代数（或改为无效 P0）也应阻断提交
     await wrapper.find('[data-testid="plan-original-code-0"]').setValue('ISO-01')
+    await wrapper.find('[data-testid="plan-passage-0"]').setValue('P0')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="plan-passage-0"]').classes()).toContain('input-required-missing')
+    expect((wrapper.find('[data-testid="preservation-commit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // 3. 补齐有效传代代数 P1 后：红框与横幅消失，提交按钮解锁并可成功提交
+    await wrapper.find('[data-testid="plan-passage-0"]').setValue('P1')
     await flushPromises()
 
     expect(wrapper.find('[data-testid="plan-original-code-0"]').classes()).not.toContain('input-required-missing')
+    expect(wrapper.find('[data-testid="plan-passage-0"]').classes()).not.toContain('input-required-missing')
     expect(wrapper.find('[data-testid="required-fields-error-banner"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="required-fields-footer-warn"]').exists()).toBe(false)
     expect((wrapper.find('[data-testid="preservation-commit-btn"]').element as HTMLButtonElement).disabled).toBe(false)
@@ -2144,6 +2166,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
           country: '山东青岛',
           source: '海水',
           host: '对虾',
+          passage: 'P1',
           is_verified: '是',
           is_sequenced: '是',
         },
@@ -2459,6 +2482,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
           is_gap_fill: false,
           target_excel_row: null,
           storage_date: '2026-12-02',
+          passage: 'P1',
           is_verified: '是',
           is_sequenced: '否',
         },
@@ -2720,6 +2744,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
           is_gap_fill: false,
           target_excel_row: 3,
           storage_date: '2026-12-04',
+          passage: 'P1',
           is_verified: '是',
           is_sequenced: '否',
         },
@@ -2758,6 +2783,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     await wrapper.find('[data-testid="manual-species-cn"]').setValue('副溶血弧菌噬菌体')
     await wrapper.find('[data-testid="manual-source"]').setValue('养殖水样')
     await wrapper.find('[data-testid="manual-optimal-host"]').setValue('HJBV0005')
+    await wrapper.find('[data-testid="manual-passage"]').setValue('P1')
     await wrapper.find('[data-testid="manual-add-draft-btn"]').trigger('click')
     await flushPromises()
 
@@ -3002,6 +3028,70 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
       items: Array<{ passage?: string }>
     }
     expect(commitReq.items.map((it) => it.passage)).toEqual(['P1', 'P3'])
+    wrapper.unmount()
+  })
+
+  it('历史保藏批次支持缺代数提醒、单批次补填与全部历史批次一键补填', async () => {
+    const strainStore = useStrainStore()
+    strainStore.initFromDatabase = mockInitFromDatabase
+    mockBridge.listPreservationBatches.mockResolvedValue({
+      batches: [
+        {
+          id: 'pres_legacy_01',
+          connector_id: 'conn_online_1',
+          source_module: 'sangon_16s',
+          status: 'remote_synced',
+          total_items: 15,
+          synced_items: 15,
+          failed_items: 0,
+          missing_passage_count: 15,
+          print_status: 'pending',
+          tsv_by_sheet: {},
+          created_at: '2026-12-07T11:02:02Z',
+          updated_at: '2026-12-07T11:02:02Z',
+        },
+      ],
+    })
+    mockBridge.updatePreservationBatchPassage.mockResolvedValue({
+      ok: true,
+      batch_id: 'pres_legacy_01',
+      updated_items: 15,
+      updated_records: 15,
+    })
+    mockBridge.backfillStrainPassage.mockResolvedValue({
+      ok: true,
+      scope: 'all_batches',
+      updated_records: 15,
+      updated_items: 15,
+    })
+
+    const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
+    await flushPromises()
+
+    await wrapper.find('[data-testid="preservation-tab-batches"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="batch-missing-passage-pres_legacy_01"]').text()).toContain('缺代数 15 株')
+    const singleBackfillBtn = wrapper.find('[data-testid="batch-backfill-passage-btn-pres_legacy_01"]')
+    expect(singleBackfillBtn.exists()).toBe(true)
+
+    await wrapper.find('[data-testid="history-backfill-passage-input"]').setValue('P1')
+    await singleBackfillBtn.trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.updatePreservationBatchPassage).toHaveBeenCalledWith('pres_legacy_01', {
+      passage: 'P1',
+      only_missing: true,
+    })
+
+    await wrapper.find('[data-testid="history-backfill-batches-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.backfillStrainPassage).toHaveBeenCalledWith({
+      passage: 'P1',
+      only_missing: true,
+      scope: 'all_batches',
+    })
     wrapper.unmount()
   })
 })

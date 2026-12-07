@@ -330,6 +330,7 @@ export interface PreservationBatchRecord {
   total_items: number
   synced_items: number
   failed_items: number
+  missing_passage_count?: number
   print_status: string
   remote_error?: string | null
   tsv_by_sheet: Record<string, string>
@@ -378,6 +379,25 @@ export interface PreservationCommitResponse {
   tsv_by_sheet?: Record<string, string>
   physical_tour_stops?: PreservationTourStop[]
   remote_result?: PreservationRemoteResult | null
+  success?: boolean
+  error?: string
+}
+
+export interface BatchPassageUpdateResponse {
+  ok: boolean
+  batch_id: string
+  updated_items: number
+  updated_records: number
+  label_print_payload?: LabelPrintPayload
+  success?: boolean
+  error?: string
+}
+
+export interface RecordsPassageBackfillResponse {
+  ok: boolean
+  scope: 'selected' | 'all_batches' | 'all_missing' | string
+  updated_records: number
+  updated_items: number
   success?: boolean
   error?: string
 }
@@ -540,6 +560,34 @@ export const biobankPreservationDomain = {
   async getPreservationPrintPayload(batchId: string): Promise<LabelPrintPayload> {
     return await apiGet<LabelPrintPayload>(
       `/api/biobank/preservation/batches/${encodeURIComponent(batchId)}/print-payload`
+    )
+  },
+
+  async updatePreservationBatchPassage(
+    batchId: string,
+    payload: {
+      passage?: string
+      only_missing?: boolean
+      item_passages?: Record<string, string>
+    }
+  ): Promise<BatchPassageUpdateResponse> {
+    return await apiPost<BatchPassageUpdateResponse>(
+      `/api/biobank/preservation/batches/${encodeURIComponent(batchId)}/passage`,
+      payload
+    )
+  },
+
+  async backfillStrainPassage(payload: {
+    passage?: string
+    only_missing?: boolean
+    scope?: 'selected' | 'all_batches' | 'all_missing'
+    sample_codes?: string[]
+    record_ids?: string[]
+    item_passages?: Record<string, string>
+  }): Promise<RecordsPassageBackfillResponse> {
+    return await apiPost<RecordsPassageBackfillResponse>(
+      '/api/biobank/preservation/records/backfill-passage',
+      payload
     )
   },
 
