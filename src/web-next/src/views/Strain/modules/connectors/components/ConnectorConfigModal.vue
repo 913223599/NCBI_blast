@@ -32,6 +32,7 @@ const props = defineProps<{
   plugins: BiobankPluginItem[]
   connector: BiobankConnectorRecord | null
   presetPluginId?: string
+  presetTargetType?: 'matching_assays' | 'strain_records' | ''
 }>()
 
 const emit = defineEmits<{
@@ -202,7 +203,7 @@ function initFormFromProps(): void {
   const pluginObj = props.plugins.find((p) => p.plugin_id === pid)
   formPluginId.value = pid
   formName.value = pluginObj ? `${pluginObj.manifest.name} 实例` : ''
-  formTargetType.value = 'matching_assays'
+  formTargetType.value = props.presetTargetType === 'strain_records' ? 'strain_records' : 'matching_assays'
   formEnabled.value = true
   populateSchemaDefaults(pid, {})
 }
@@ -216,7 +217,7 @@ function syncDialogVisibility(open: boolean): void {
 }
 
 watch(
-  () => [props.open, props.connector?.id, props.presetPluginId] as const,
+  () => [props.open, props.connector?.id, props.presetPluginId, props.presetTargetType] as const,
   async ([open]) => {
     if (open) {
       initFormFromProps()

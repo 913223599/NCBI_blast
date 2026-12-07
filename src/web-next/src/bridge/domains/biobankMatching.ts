@@ -191,6 +191,7 @@ export interface LysisLinkItem {
   panel_id: string | null
   source_type: string
   updated_at: string | null
+  is_lytic?: boolean
   assay_count?: number
   assay_ids?: string[]
 }
@@ -202,6 +203,10 @@ export interface LysisLinkBundle {
   as_phage: LysisLinkItem[]
   as_host: LysisLinkItem[]
   count: number
+  positive_as_phage_count?: number
+  positive_as_host_count?: number
+  non_lytic_as_phage_count?: number
+  non_lytic_as_host_count?: number
 }
 
 export interface LysisLinkSummary {

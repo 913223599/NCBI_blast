@@ -23,6 +23,31 @@ from .schema import ensure_biobank_schema
 logger = logging.getLogger(__name__)
 
 
+def is_assay_lytic(
+    lysis_score: Any,
+    eop: Any = None,
+    spot_grade: Any = None,
+) -> bool:
+    """判定单条配型测定是否具备实际裂解能力（过滤 0 分 / '-' 无裂解记录）。"""
+    if lysis_score is not None and lysis_score != "":
+        try:
+            if float(lysis_score) > 0.0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    if eop is not None and eop != "":
+        try:
+            if float(eop) > 0.0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    if lysis_score is None and spot_grade is not None and str(spot_grade).strip():
+        _, derived = normalize_spot_grade_and_score(str(spot_grade), None)
+        if derived > 0:
+            return True
+    return False
+
+
 def _pick(data: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
     """按优先级从映射中提取首个非 None 值。"""
     for key in keys:
@@ -919,6 +944,7 @@ class MatchingStore:
             "panel_id": row["panel_id"],
             "source_type": row["source_type"] or "manual",
             "updated_at": row["updated_at"],
+            "is_lytic": is_assay_lytic(row["lysis_score"], row["eop"], row["spot_grade"]),
         }
 
     @staticmethod
@@ -976,39 +1002,54 @@ class MatchingStore:
                 records=records,
             )
 
+        positive_as_phage_count = sum(1 for item in as_phage if item.get("is_lytic"))
+        positive_as_host_count = sum(1 for item in as_host if item.get("is_lytic"))
         return {
             "record_id": rid,
             "as_phage": as_phage,
             "as_host": as_host,
             "count": len(as_phage) + len(as_host),
+            "positive_as_phage_count": positive_as_phage_count,
+            "positive_as_host_count": positive_as_host_count,
+            "non_lytic_as_phage_count": len(as_phage) - positive_as_phage_count,
+            "non_lytic_as_host_count": len(as_host) - positive_as_host_count,
         }
 
     def get_lysis_link_summary(self) -> Dict[str, Any]:
-        """按记录统计裂解/被裂解关联数量，供台账列表与详情页同步展示。"""
+        """按记录统计具备实际裂解能力的关联数量（排除 0 分无裂解测定），与 _group_lysis_rows 同口径。"""
         with closing(self._connect()) as conn:
-            as_phage: Dict[str, int] = {}
-            for row in conn.execute(
+            rows = conn.execute(
                 """
-                SELECT phage_sample_id AS rid,
-                       COUNT(DISTINCT COALESCE(NULLIF(TRIM(host_strain_id), ''), LOWER(TRIM(host_name)))) AS cnt
+                SELECT phage_sample_id, host_strain_id, host_name, lysis_score, eop, spot_grade
                 FROM phage_host_assays
-                WHERE TRIM(COALESCE(phage_sample_id, '')) <> ''
-                GROUP BY phage_sample_id
+                ORDER BY updated_at DESC, created_at DESC
                 """
-            ).fetchall():
-                as_phage[str(row["rid"])] = int(row["cnt"] or 0)
+            ).fetchall()
 
-            as_host: Dict[str, int] = {}
-            for row in conn.execute(
-                """
-                SELECT host_strain_id AS rid, COUNT(DISTINCT phage_sample_id) AS cnt
-                FROM phage_host_assays
-                WHERE TRIM(COALESCE(host_strain_id, '')) <> ''
-                  AND host_strain_id NOT LIKE 'ext:%'
-                GROUP BY host_strain_id
-                """
-            ).fetchall():
-                as_host[str(row["rid"])] = int(row["cnt"] or 0)
+        seen_pairs: set[Tuple[str, str]] = set()
+        phage_hosts: Dict[str, set[str]] = {}
+        host_phages: Dict[str, set[str]] = {}
+        for row in rows:
+            pid = str(row["phage_sample_id"] or "").strip()
+            hid = str(row["host_strain_id"] or "").strip()
+            h_name = str(row["host_name"] or "").strip()
+            if not pid:
+                continue
+            host_key = hid if hid else (f"name:{h_name.lower()}" if h_name else "")
+            if not host_key:
+                continue
+            pair = (pid, host_key)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            if not is_assay_lytic(row["lysis_score"], row["eop"], row["spot_grade"]):
+                continue
+            phage_hosts.setdefault(pid, set()).add(host_key)
+            if hid and not hid.startswith("ext:"):
+                host_phages.setdefault(hid, set()).add(pid)
+
+        as_phage = {pid: len(hosts) for pid, hosts in phage_hosts.items() if hosts}
+        as_host = {hid: len(phages) for hid, phages in host_phages.items() if phages}
 
         return {
             "as_phage": as_phage,

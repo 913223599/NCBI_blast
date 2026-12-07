@@ -137,7 +137,7 @@
                 v-if="getLysisCell(group.representative)"
                 type="button"
                 class="lysis-link-pill"
-                :class="getLysisCell(group.representative)!.direction"
+                :class="[getLysisCell(group.representative)!.direction, { empty: getLysisCell(group.representative)!.count === 0 }]"
                 :data-testid="`lysis-link-btn-${group.representative.id}`"
                 :title="getLysisCell(group.representative)!.title"
                 @click.stop="emit('openLysisLink', group.representative)"
@@ -266,7 +266,7 @@
                   v-if="getLysisCell(duplicate)"
                   type="button"
                   class="lysis-link-pill"
-                  :class="getLysisCell(duplicate)!.direction"
+                  :class="[getLysisCell(duplicate)!.direction, { empty: getLysisCell(duplicate)!.count === 0 }]"
                   :data-testid="`lysis-link-btn-${duplicate.id}`"
                   :title="getLysisCell(duplicate)!.title"
                   @click.stop="emit('openLysisLink', duplicate)"
@@ -395,14 +395,14 @@ const emit = defineEmits([
 const EMPTY_LYSIS_SUMMARY: LysisLinkSummary = { as_phage: {}, as_host: {}, total_links: 0 }
 const lysisSummary = computed<LysisLinkSummary>(() => props.lysisSummary || EMPTY_LYSIS_SUMMARY)
 
-function getLysisCell(record: StrainRecord): { direction: 'phage' | 'host'; text: string; title: string } | null {
+function getLysisCell(record: StrainRecord): { direction: 'phage' | 'host'; count: number; text: string; title: string } | null {
   if (isPhageType(record.sampleType)) {
     const count = lysisSummary.value.as_phage?.[record.id] ?? 0
-    return { direction: 'phage', text: `裂解 ${count}`, title: `该噬菌体裂解 ${count} 株菌株，点击登记/编辑关联` }
+    return { direction: 'phage', count, text: `裂解 ${count}`, title: `该噬菌体裂解 ${count} 株菌株（不含 0 分无裂解记录），点击登记/编辑关联` }
   }
   if (normalizeSampleType(record.sampleType) === 'Bacteria') {
     const count = lysisSummary.value.as_host?.[record.id] ?? 0
-    return { direction: 'host', text: `被裂解 ${count}`, title: `该菌株被 ${count} 株噬菌体裂解，点击登记/编辑关联` }
+    return { direction: 'host', count, text: `被裂解 ${count}`, title: `该菌株被 ${count} 株噬菌体裂解（不含 0 分无裂解记录），点击登记/编辑关联` }
   }
   return null
 }
@@ -763,6 +763,18 @@ function getLocationString(record: StrainRecord) {
 .lysis-link-pill.host:hover {
   background: #bbf7d0;
   border-color: #86efac;
+}
+
+.lysis-link-pill.empty {
+  background: #f8fafc;
+  color: #94a3b8;
+  border-color: #e2e8f0;
+}
+
+.lysis-link-pill.empty:hover {
+  background: #f1f5f9;
+  color: #64748b;
+  border-color: #cbd5e1;
 }
 
 .empty-placeholder {

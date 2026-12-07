@@ -3,7 +3,7 @@
  * MatchingMatrixGrid - 二维菌株-噬菌体配型谱热图矩阵组件
  * 支持 6 项指标切换、复孔聚合策略、宿主物种过滤、UPGMA 行/列聚类、行列转置及基因组就绪提示。
  */
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import type {
   MatchingAggregation,
   MatchingMatrixCellMeta,
@@ -11,6 +11,38 @@ import type {
   MatchingMetric,
 } from '../../../../../bridge/domains/biobankMatching'
 import type { NormalizedGenomicSample } from '../composables/useMatchingWorkspace'
+
+type MatrixDensity = 'ultra' | 'compact' | 'comfortable'
+const MATRIX_DENSITY_STORAGE_KEY = 'biobank_matching_matrix_density'
+
+const DENSITY_OPTIONS: ReadonlyArray<{ value: MatrixDensity; label: string }> = [
+  { value: 'ultra', label: '极简' },
+  { value: 'compact', label: '紧凑' },
+  { value: 'comfortable', label: '舒适' },
+]
+
+function loadSavedDensity(): MatrixDensity {
+  try {
+    const saved = window.localStorage.getItem(MATRIX_DENSITY_STORAGE_KEY)
+    if (saved === 'ultra' || saved === 'compact' || saved === 'comfortable') {
+      return saved
+    }
+  } catch {
+    // 忽略无存储环境
+  }
+  return 'compact'
+}
+
+const density = ref<MatrixDensity>(loadSavedDensity())
+
+function setDensity(mode: MatrixDensity): void {
+  density.value = mode
+  try {
+    window.localStorage.setItem(MATRIX_DENSITY_STORAGE_KEY, mode)
+  } catch {
+    // 忽略持久化受限环境
+  }
+}
 
 interface Props {
   matrixData: MatchingMatrixResponse | null
@@ -129,8 +161,9 @@ function getCellStyle(value: number | null): Record<string, string> {
   }
   if (intensity <= 0.01) {
     return {
-      backgroundColor: '#f1f5f9',
-      color: '#64748b',
+      backgroundColor: '#f8fafc',
+      color: '#94a3b8',
+      borderColor: '#e2e8f0',
     }
   }
   // 真实梯度：从浅青蓝过渡到深钴蓝，高值切换浅色字体保证对比度
@@ -297,6 +330,20 @@ function onSelectAllPhagesChange(event: Event): void {
         {{ transposed ? '恢复标准视角 (噬菌体为行)' : '行列转置查看' }}
       </button>
 
+      <div class="density-switcher" role="group" aria-label="矩阵密度" data-testid="density-switcher">
+        <button
+          v-for="opt in DENSITY_OPTIONS"
+          :key="opt.value"
+          type="button"
+          class="density-btn"
+          :class="{ active: density === opt.value }"
+          :data-testid="`density-btn-${opt.value}`"
+          @click="setDensity(opt.value)"
+        >
+          {{ opt.label }}
+        </button>
+      </div>
+
       <div class="legend-strip">
         <span class="legend-item">
           <span class="readiness-dot full"></span>
@@ -317,7 +364,9 @@ function onSelectAllPhagesChange(event: Event): void {
     <div v-if="matrixData && rowCount > 0 && colCount > 0" class="matrix-scroll-area">
       <table
         class="matching-matrix-table"
+        :class="`density-${density}`"
         data-testid="matching-matrix-table"
+        :data-density="density"
         :data-transposed="String(transposed)"
       >
         <thead v-if="!transposed">
@@ -505,6 +554,35 @@ function onSelectAllPhagesChange(event: Event): void {
   cursor: pointer;
 }
 
+.density-switcher {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #ffffff;
+  overflow: hidden;
+}
+
+.density-btn {
+  padding: 4px 9px;
+  border: none;
+  border-right: 1px solid #e2e8f0;
+  background: transparent;
+  color: #475569;
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.density-btn:last-child {
+  border-right: none;
+}
+
+.density-btn.active {
+  background: #2563eb;
+  color: #ffffff;
+}
+
 .legend-strip {
   margin-left: auto;
   display: inline-flex;
@@ -521,8 +599,8 @@ function onSelectAllPhagesChange(event: Event): void {
 }
 
 .readiness-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   display: inline-block;
   flex-shrink: 0;
@@ -542,16 +620,19 @@ function onSelectAllPhagesChange(event: Event): void {
 
 .matrix-scroll-area {
   overflow: auto;
+  max-height: calc(100vh - 290px);
+  min-height: 240px;
   border: 1px solid #e2e8f0;
   border-radius: 10px;
   background: #ffffff;
 }
 
 .matching-matrix-table {
-  width: 100%;
+  width: max-content;
+  min-width: 0;
   border-collapse: separate;
   border-spacing: 0;
-  font-size: 0.8rem;
+  font-size: 0.76rem;
 }
 
 .corner-cell,
@@ -560,16 +641,21 @@ function onSelectAllPhagesChange(event: Event): void {
   background: #f8fafc;
   border-bottom: 1px solid #e2e8f0;
   border-right: 1px solid #e2e8f0;
-  padding: 8px 10px;
   text-align: left;
   vertical-align: middle;
 }
 
-.corner-cell {
-  min-width: 170px;
+.matching-matrix-table thead th {
   position: sticky;
+  top: 0;
+  z-index: 3;
+}
+
+.corner-cell {
+  position: sticky;
+  top: 0;
   left: 0;
-  z-index: 2;
+  z-index: 5 !important;
   color: #334155;
   font-weight: 700;
 }
@@ -577,12 +663,11 @@ function onSelectAllPhagesChange(event: Event): void {
 .corner-check {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   cursor: pointer;
 }
 
 .host-col-header {
-  min-width: 96px;
   text-align: center;
 }
 
@@ -590,21 +675,32 @@ function onSelectAllPhagesChange(event: Event): void {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 4px;
   font-weight: 700;
   color: #0f172a;
 }
 
+.header-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 72px;
+}
+
 .header-sub {
-  margin-top: 2px;
-  font-size: 0.7rem;
+  margin-top: 1px;
+  font-size: 0.66rem;
   font-weight: 500;
   color: #64748b;
   font-style: italic;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 72px;
 }
 
 .header-sub-inline {
-  font-size: 0.7rem;
+  font-size: 0.68rem;
   color: #64748b;
   font-style: italic;
 }
@@ -612,24 +708,25 @@ function onSelectAllPhagesChange(event: Event): void {
 .phage-row-header {
   position: sticky;
   left: 0;
-  z-index: 1;
-  min-width: 170px;
+  z-index: 2;
 }
 
 .row-header-inner {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
 }
 
 .row-name {
   font-weight: 600;
   color: #0f172a;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .matrix-cell-td {
-  padding: 2px;
+  padding: 1px;
   border-bottom: 1px solid #f1f5f9;
   border-right: 1px solid #f1f5f9;
 }
@@ -637,51 +734,127 @@ function onSelectAllPhagesChange(event: Event): void {
 .matrix-cell-btn {
   position: relative;
   width: 100%;
-  min-width: 82px;
-  height: 44px;
   border: 1px solid transparent;
-  border-radius: 6px;
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: transform 0.12s ease, border-color 0.12s ease;
+  transition: transform 0.1s ease, border-color 0.1s ease;
 }
 
 .matrix-cell-btn:hover {
   border-color: #1d4ed8;
-  transform: scale(1.02);
+  transform: scale(1.04);
+  z-index: 1;
 }
 
 .cell-val {
   font-weight: 700;
-  font-size: 0.84rem;
-  line-height: 1.1;
+  line-height: 1;
 }
 
 .cell-badges {
+  position: absolute;
+  top: 1px;
+  right: 2px;
   display: inline-flex;
-  gap: 3px;
-  margin-top: 2px;
+  gap: 1px;
+  pointer-events: none;
 }
 
 .micro-badge {
-  font-size: 0.62rem;
+  font-size: 0.54rem;
   font-weight: 700;
-  padding: 0 4px;
-  border-radius: 4px;
-  line-height: 1.3;
+  padding: 0 2px;
+  border-radius: 3px;
+  line-height: 1.15;
 }
 
 .micro-badge.od {
-  background: rgba(15, 23, 42, 0.75);
+  background: rgba(15, 23, 42, 0.78);
   color: #ffffff;
 }
 
 .micro-badge.halo {
   background: rgba(14, 116, 144, 0.85);
   color: #ffffff;
+}
+
+/* 三档密度样式 */
+.density-compact .corner-cell,
+.density-compact .phage-row-header {
+  min-width: 118px;
+  max-width: 168px;
+  padding: 3px 8px;
+}
+.density-compact .host-col-header {
+  min-width: 48px;
+  max-width: 72px;
+  padding: 4px 3px;
+  font-size: 0.72rem;
+}
+.density-compact .matrix-cell-btn {
+  min-width: 44px;
+  height: 26px;
+  border-radius: 3px;
+}
+.density-compact .cell-val {
+  font-size: 0.75rem;
+}
+
+.density-ultra .corner-cell,
+.density-ultra .phage-row-header {
+  min-width: 100px;
+  max-width: 148px;
+  padding: 2px 6px;
+}
+.density-ultra .host-col-header {
+  min-width: 30px;
+  max-width: 56px;
+  padding: 3px 2px;
+  font-size: 0.68rem;
+}
+.density-ultra .header-name {
+  max-width: 48px;
+}
+.density-ultra .header-sub {
+  display: none;
+}
+.density-ultra .matrix-cell-btn {
+  min-width: 28px;
+  width: 28px;
+  height: 22px;
+  border-radius: 2px;
+}
+.density-ultra .cell-val {
+  font-size: 0.68rem;
+}
+.density-ultra .cell-badges {
+  display: none;
+}
+
+.density-comfortable .corner-cell,
+.density-comfortable .phage-row-header {
+  min-width: 140px;
+  max-width: 196px;
+  padding: 5px 10px;
+}
+.density-comfortable .host-col-header {
+  min-width: 66px;
+  max-width: 96px;
+  padding: 5px 6px;
+}
+.density-comfortable .header-name,
+.density-comfortable .header-sub {
+  max-width: 92px;
+}
+.density-comfortable .matrix-cell-btn {
+  min-width: 60px;
+  height: 32px;
+  border-radius: 4px;
+}
+.density-comfortable .cell-val {
+  font-size: 0.82rem;
 }
 
 .loading-hint {

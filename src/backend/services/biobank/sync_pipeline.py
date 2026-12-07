@@ -25,6 +25,7 @@ from src.backend.strain_db import StrainDBManager
 from .connectors.base import TabularDataset
 from .connectors.plugin_manager import ConnectorPluginManager
 from .freezer_binding import load_freezers_rows, reconcile_freezer_occupancy
+from .matching_analytics import SPOT_GRADE_TO_SCORE
 from .schema import ensure_biobank_schema
 from .secret_store import BiobankSecretStore
 from .strain_sheet_normalizer import (
@@ -56,32 +57,30 @@ _FALLBACK_SECRET_KEYS = frozenset(
 )
 
 _ASSAY_LONG_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "phage_code": ("phage_code", "噬菌体编号"),
     "phage_name": ("phage_name", "phage", "噬菌体", "噬菌体名称"),
-    "host_name": ("host_name", "host", "宿主", "宿主菌", "宿主名称"),
+    "host_code": ("host_code", "宿主菌编号", "宿主编号"),
+    "host_name": ("host_name", "host", "宿主菌名称", "宿主名称", "宿主菌", "宿主"),
     "host_species": ("host_species", "宿主物种", "species"),
     "assay_type": ("assay_type", "method", "测定方法", "方法"),
-    "spot_grade": ("spot_grade", "grade", "裂解等级", "等级", "斑型"),
-    "lysis_score": ("lysis_score", "score", "裂解评分", "评分"),
+    "spot_grade": ("spot_grade", "grade", "点滴等级", "点滴法等级", "裂解等级", "等级", "斑型"),
+    "lysis_score": ("lysis_score", "score", "裂解评分", "裂解评分(0-4)", "评分"),
     "eop": ("eop", "效率", "成斑率"),
-    "plaque_diameter_mm": ("plaque_diameter_mm", "plaque_mm", "噬斑直径"),
-    "halo_diameter_mm": ("halo_diameter_mm", "halo_mm", "晕环直径"),
+    "plaque_diameter_mm": ("plaque_diameter_mm", "plaque_mm", "噬斑直径(mm)", "噬斑直径"),
+    "halo_diameter_mm": ("halo_diameter_mm", "halo_mm", "晕环直径(mm)", "晕环直径"),
     "moi": ("moi",),
+    "replicate_index": ("replicate_index", "复孔序号", "复孔"),
     "assay_date": ("assay_date", "date", "测定日期", "日期"),
     "operator": ("operator", "操作员"),
     "notes": ("notes", "remark", "备注"),
+    "panel_name": ("panel_name", "所属面板", "面板"),
 }
 
 _SPOT_GRADE_SCORES: Dict[str, int] = {
-    "CL": 4,
-    "+++": 3,
-    "3+": 3,
-    "++": 2,
-    "2+": 2,
-    "+": 1,
-    "1+": 1,
-    "±": 1,
-    "+/-": 1,
-    "-": 0,
+    **SPOT_GRADE_TO_SCORE,
+    "3+": SPOT_GRADE_TO_SCORE["+++"],
+    "2+": SPOT_GRADE_TO_SCORE["++"],
+    "1+": SPOT_GRADE_TO_SCORE["+"],
 }
 
 
@@ -180,9 +179,15 @@ def _normalize_assay_long_rows(
     scope = panel_id or connector_id
     normalized: List[Dict[str, Any]] = []
     for raw_row in dataset.rows:
+        phage_code = _cell(raw_row, col_idx.get("phage_code"))
         phage_name = _cell(raw_row, col_idx.get("phage_name"))
+        host_code = _cell(raw_row, col_idx.get("host_code"))
         host_name = _cell(raw_row, col_idx.get("host_name"))
-        if not phage_name or not host_name:
+        if any(tok.startswith("示例") for tok in (phage_code, phage_name, host_code, host_name) if tok):
+            continue
+        effective_phage_name = phage_name or phage_code
+        effective_host_name = host_name or host_code
+        if not effective_phage_name or not effective_host_name:
             continue
 
         spot_grade = _cell(raw_row, col_idx.get("spot_grade")) or None
@@ -196,10 +201,22 @@ def _normalize_assay_long_rows(
                 if eop is None:
                     eop = parsed["eop"]
 
+        rep_raw = _to_int_or_none(_cell(raw_row, col_idx.get("replicate_index")))
+        rep_idx = max(1, rep_raw) if rep_raw is not None else 1
+        ext_phage = phage_code or effective_phage_name
+        ext_host = host_code or effective_host_name
+        ext_key = (
+            f"{scope}::{ext_phage}::{ext_host}"
+            if rep_idx == 1
+            else f"{scope}::{ext_phage}::{ext_host}::{rep_idx}"
+        )
+
         normalized.append(
             {
-                "phage_name": phage_name,
-                "host_name": host_name,
+                "phage_code": phage_code or None,
+                "phage_name": effective_phage_name,
+                "host_code": host_code or None,
+                "host_name": effective_host_name,
                 "host_species": _cell(raw_row, col_idx.get("host_species")) or None,
                 "assay_type": _cell(raw_row, col_idx.get("assay_type")) or "spot",
                 "spot_grade": spot_grade,
@@ -208,10 +225,12 @@ def _normalize_assay_long_rows(
                 "plaque_diameter_mm": _to_float_or_none(_cell(raw_row, col_idx.get("plaque_diameter_mm"))),
                 "halo_diameter_mm": _to_float_or_none(_cell(raw_row, col_idx.get("halo_diameter_mm"))),
                 "moi": _to_float_or_none(_cell(raw_row, col_idx.get("moi"))),
+                "replicate_index": rep_idx,
                 "assay_date": _cell(raw_row, col_idx.get("assay_date")) or None,
                 "operator": _cell(raw_row, col_idx.get("operator")) or None,
                 "notes": _cell(raw_row, col_idx.get("notes")) or None,
-                "external_row_key": f"{scope}::{phage_name}::{host_name}",
+                "panel_name": _cell(raw_row, col_idx.get("panel_name")) or None,
+                "external_row_key": ext_key,
             }
         )
     return normalized
@@ -737,35 +756,73 @@ class BiobankSyncPipeline:
                 items.append(("new", None, row))
         return items, counts, changed_ids, existing_meta_by_id
 
+    @staticmethod
+    def _is_assay_row_changed(existing: sqlite3.Row, incoming: Dict[str, Any]) -> bool:
+        for field in ("host_species", "assay_type", "spot_grade", "assay_date", "operator", "notes"):
+            old_v = str(existing[field] or "").strip()
+            new_v = str(incoming.get(field) or "").strip()
+            if old_v != new_v:
+                return True
+        if int(existing["lysis_score"] or 0) != int(incoming.get("lysis_score") or 0):
+            return True
+        for num_field in ("eop", "plaque_diameter_mm", "halo_diameter_mm", "moi"):
+            old_n = existing[num_field]
+            new_n = incoming.get(num_field)
+            if (old_n is None) != (new_n is None):
+                return True
+            if old_n is not None and new_n is not None and abs(float(old_n) - float(new_n)) > 1e-9:
+                return True
+        return False
+
     def _classify_assay_diff(
         self,
         conn: sqlite3.Connection,
         rows: List[Dict[str, Any]],
         panel_id: Optional[str],
     ) -> Tuple[List[Tuple[str, Optional[str], Dict[str, Any]]], Dict[str, int]]:
-        existing_by_ext: Dict[str, str] = {}
-        existing_by_triple: Dict[Tuple[str, str, str], str] = {}
-        for rec in conn.execute(
-            "SELECT id, panel_id, phage_name, phage_sample_id, host_name, external_row_key FROM phage_host_assays"
-        ).fetchall():
+        sample_lookup, _species_lookup = self._lookup_sample_ids_and_species(conn)
+        existing_by_ext: Dict[str, sqlite3.Row] = {}
+        existing_by_ids: Dict[Tuple[str, str, int], sqlite3.Row] = {}
+        existing_by_triple: Dict[Tuple[str, str, str], sqlite3.Row] = {}
+        for rec in conn.execute("SELECT * FROM phage_host_assays").fetchall():
             if rec["external_row_key"]:
-                existing_by_ext[str(rec["external_row_key"])] = str(rec["id"])
+                existing_by_ext[str(rec["external_row_key"])] = rec
+            pid = str(rec["phage_sample_id"] or "").strip()
+            hid = str(rec["host_strain_id"] or "").strip()
+            rep = int(rec["replicate_index"] or 1)
+            if pid and hid:
+                existing_by_ids[(pid, hid, rep)] = rec
             p_name = str(rec["phage_name"] or rec["phage_sample_id"] or "").strip()
             h_name = str(rec["host_name"] or "").strip()
-            pid = str(rec["panel_id"] or "")
+            pnl = str(rec["panel_id"] or "")
             if p_name and h_name:
-                existing_by_triple[(pid, p_name, h_name)] = str(rec["id"])
+                existing_by_triple[(pnl, p_name, h_name)] = rec
 
         items: List[Tuple[str, Optional[str], Dict[str, Any]]] = []
-        counts = {"new": 0, "update": 0, "conflict": 0, "skip": 0}
+        counts = {"new": 0, "update": 0, "conflict": 0, "skip": 0, "unchanged": 0, "field_changed": 0}
         for row in rows:
             ext_key = str(row.get("external_row_key") or "")
-            matched_id = existing_by_ext.get(ext_key)
-            if not matched_id:
+            matched_row = existing_by_ext.get(ext_key)
+            if matched_row is None:
+                p_code = str(row.get("phage_code") or "").strip().lower()
+                p_name = str(row.get("phage_name") or "").strip().lower()
+                h_code = str(row.get("host_code") or "").strip().lower()
+                h_name = str(row.get("host_name") or "").strip().lower()
+                resolved_pid = sample_lookup.get(p_code) or sample_lookup.get(p_name) or ""
+                resolved_hid = sample_lookup.get(h_code) or sample_lookup.get(h_name) or ""
+                rep_idx = int(row.get("replicate_index") or 1)
+                if resolved_pid and resolved_hid:
+                    matched_row = existing_by_ids.get((resolved_pid, resolved_hid, rep_idx))
+            if matched_row is None:
                 triple = (str(panel_id or ""), str(row["phage_name"]).strip(), str(row["host_name"]).strip())
-                matched_id = existing_by_triple.get(triple)
-            if matched_id:
+                matched_row = existing_by_triple.get(triple)
+            if matched_row is not None:
+                matched_id = str(matched_row["id"])
                 counts["conflict"] += 1
+                if self._is_assay_row_changed(matched_row, row):
+                    counts["field_changed"] += 1
+                else:
+                    counts["unchanged"] += 1
                 items.append(("conflict", matched_id, row))
             else:
                 counts["new"] += 1
@@ -1455,14 +1512,32 @@ class BiobankSyncPipeline:
             guard_triggered,
         )
 
-    def _lookup_sample_ids(self, conn: sqlite3.Connection) -> Dict[str, str]:
-        lookup: Dict[str, str] = {}
-        for rec in conn.execute("SELECT id, name, sample_code FROM records").fetchall():
+    def _lookup_sample_ids_and_species(
+        self, conn: sqlite3.Connection
+    ) -> Tuple[Dict[str, str], Dict[str, str]]:
+        """按 sample_code -> accession -> name 优先级构建大小写不敏感索引与物种映射。"""
+        by_code: Dict[str, str] = {}
+        by_acc: Dict[str, str] = {}
+        by_name: Dict[str, str] = {}
+        species_by_id: Dict[str, str] = {}
+        for rec in conn.execute("SELECT id, name, sample_code, accession, species FROM records").fetchall():
             rid = str(rec["id"])
-            if rec["name"]:
-                lookup[str(rec["name"]).strip()] = rid
+            if rec["species"]:
+                species_by_id[rid] = str(rec["species"]).strip()
             if rec["sample_code"]:
-                lookup[str(rec["sample_code"]).strip()] = rid
+                by_code[str(rec["sample_code"]).strip().lower()] = rid
+            if rec["accession"]:
+                by_acc[str(rec["accession"]).strip().lower()] = rid
+            if rec["name"]:
+                by_name[str(rec["name"]).strip().lower()] = rid
+        lookup: Dict[str, str] = {}
+        lookup.update(by_name)
+        lookup.update(by_acc)
+        lookup.update(by_code)
+        return lookup, species_by_id
+
+    def _lookup_sample_ids(self, conn: sqlite3.Connection) -> Dict[str, str]:
+        lookup, _ = self._lookup_sample_ids_and_species(conn)
         return lookup
 
     def _apply_matching_assays(
@@ -1473,12 +1548,39 @@ class BiobankSyncPipeline:
         connector_id: str,
         panel_id: Optional[str],
         now: str,
-    ) -> Tuple[int, int, int, int]:
-        sample_lookup = self._lookup_sample_ids(conn)
+        *,
+        mark_missing_for_connector: bool = False,
+        delete_missing_mode: str = "prune_unreferenced",
+    ) -> Tuple[int, int, int, int, int, bool]:
+        sample_lookup, species_by_id = self._lookup_sample_ids_and_species(conn)
+        panel_lookup: Dict[str, str] = {}
+        for p_row in conn.execute("SELECT id, name FROM matching_panels").fetchall():
+            if p_row["name"]:
+                panel_lookup[str(p_row["name"]).strip()] = str(p_row["id"])
+
         inserted = updated = conflict = skipped = 0
+        seen_assay_ids: set[str] = set()
 
         for status, matched_id, row in diff_items:
+            phage_code = str(row.get("phage_code") or "").strip()
+            phage_name = str(row["phage_name"]).strip()
+            host_code = str(row.get("host_code") or "").strip()
+            host_name = str(row["host_name"]).strip()
+            phage_sample_id = (
+                sample_lookup.get(phage_code.lower())
+                or sample_lookup.get(phage_name.lower())
+                or phage_name
+            )
+            host_strain_id = (
+                sample_lookup.get(host_code.lower())
+                or sample_lookup.get(host_name.lower())
+            )
+            resolved_species = row.get("host_species") or (species_by_id.get(host_strain_id) if host_strain_id else None)
+            effective_panel_id = panel_id or panel_lookup.get(str(row.get("panel_name") or "").strip())
+
             if status == "conflict":
+                if matched_id:
+                    seen_assay_ids.add(matched_id)
                 if strategy == "keep_local":
                     conflict += 1
                     skipped += 1
@@ -1487,15 +1589,21 @@ class BiobankSyncPipeline:
                     conn.execute(
                         """
                         UPDATE phage_host_assays
-                        SET host_species = ?, assay_type = ?, lysis_score = ?, eop = ?,
+                        SET phage_sample_id = ?, phage_name = ?,
+                            host_strain_id = COALESCE(?, host_strain_id),
+                            host_name = ?, host_species = ?, assay_type = ?, lysis_score = ?, eop = ?,
                             spot_grade = ?, plaque_diameter_mm = ?, halo_diameter_mm = ?,
-                            moi = ?, assay_date = ?, operator = ?, notes = ?,
+                            moi = ?, replicate_index = ?, assay_date = ?, operator = ?, notes = ?,
                             source_type = 'connector', source_connector_id = ?,
                             external_row_key = ?, synced_at = ?, updated_at = ?
                         WHERE id = ?
                         """,
                         (
-                            row["host_species"],
+                            phage_sample_id,
+                            phage_name,
+                            host_strain_id,
+                            host_name,
+                            resolved_species,
                             row["assay_type"],
                             row["lysis_score"],
                             row["eop"],
@@ -1503,6 +1611,7 @@ class BiobankSyncPipeline:
                             row["plaque_diameter_mm"],
                             row["halo_diameter_mm"],
                             row["moi"],
+                            int(row.get("replicate_index") or 1),
                             row["assay_date"],
                             row["operator"],
                             row["notes"],
@@ -1517,10 +1626,7 @@ class BiobankSyncPipeline:
                     continue
 
             assay_id = f"assay_{uuid.uuid4().hex[:12]}"
-            phage_name = str(row["phage_name"])
-            host_name = str(row["host_name"])
-            phage_sample_id = sample_lookup.get(phage_name, phage_name)
-            host_strain_id = sample_lookup.get(host_name)
+            seen_assay_ids.add(assay_id)
             ext_key = row["external_row_key"]
             if status == "conflict" and strategy == "append_only":
                 ext_key = f"{ext_key}::append::{assay_id[-6:]}"
@@ -1530,18 +1636,18 @@ class BiobankSyncPipeline:
                 INSERT INTO phage_host_assays (
                     id, phage_sample_id, host_strain_id, host_name, host_species,
                     assay_type, lysis_score, eop, spot_grade, plaque_diameter_mm,
-                    halo_diameter_mm, moi, assay_date, operator, notes,
+                    halo_diameter_mm, moi, replicate_index, assay_date, operator, notes,
                     panel_id, phage_name, source_type, source_connector_id,
                     external_row_key, synced_at, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     assay_id,
                     phage_sample_id,
                     host_strain_id,
                     host_name,
-                    row["host_species"],
+                    resolved_species,
                     row["assay_type"],
                     row["lysis_score"],
                     row["eop"],
@@ -1549,10 +1655,11 @@ class BiobankSyncPipeline:
                     row["plaque_diameter_mm"],
                     row["halo_diameter_mm"],
                     row["moi"],
+                    int(row.get("replicate_index") or 1),
                     row["assay_date"],
                     row["operator"],
                     row["notes"],
-                    panel_id,
+                    effective_panel_id,
                     phage_name,
                     "connector",
                     connector_id,
@@ -1563,7 +1670,32 @@ class BiobankSyncPipeline:
                 ),
             )
             inserted += 1
-        return inserted, updated, conflict, skipped
+
+        deleted_count = 0
+        guard_triggered = False
+        if mark_missing_for_connector and delete_missing_mode != "mark_only":
+            if panel_id:
+                cand_rows = conn.execute(
+                    "SELECT id FROM phage_host_assays WHERE source_connector_id = ? AND panel_id = ?",
+                    (connector_id, panel_id),
+                ).fetchall()
+            else:
+                cand_rows = conn.execute(
+                    "SELECT id FROM phage_host_assays WHERE source_connector_id = ?",
+                    (connector_id,),
+                ).fetchall()
+            missing_ids = [str(r["id"]) for r in cand_rows if str(r["id"]) not in seen_assay_ids]
+            if missing_ids:
+                if len(diff_items) == 0:
+                    guard_triggered = True
+                else:
+                    conn.executemany(
+                        "DELETE FROM phage_host_assays WHERE id = ?",
+                        [(aid,) for aid in missing_ids],
+                    )
+                    deleted_count = len(missing_ids)
+
+        return inserted, updated, conflict, skipped, deleted_count, guard_triggered
 
     def _write_snapshot(
         self,
@@ -1674,8 +1806,22 @@ class BiobankSyncPipeline:
                         reconcile_freezer_occupancy(conn, freezers_rows)
             else:
                 diff_items, diff_counts = self._classify_assay_diff(conn, normalized, panel_id)
-                inserted, updated, conflict, skipped = self._apply_matching_assays(
-                    conn, diff_items, conflict_strategy, connector_id, panel_id, now
+                (
+                    inserted,
+                    updated,
+                    conflict,
+                    skipped,
+                    deleted_count,
+                    deletion_guard_triggered,
+                ) = self._apply_matching_assays(
+                    conn,
+                    diff_items,
+                    conflict_strategy,
+                    connector_id,
+                    panel_id,
+                    now,
+                    mark_missing_for_connector=True,
+                    delete_missing_mode=delete_missing_mode,
                 )
                 if panel_id:
                     conn.execute(

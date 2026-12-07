@@ -224,6 +224,23 @@ export interface ConnectorSavePayload {
   mapping_profile?: Record<string, unknown>
 }
 
+export interface PushMatchingResult {
+  ok?: boolean
+  verified?: boolean
+  error_code?: string
+  connector_id?: string
+  run_id?: string
+  detail_sheet_name?: string
+  matrix_sheet_name?: string | null
+  pushed_assay_count?: number
+  matrix_phages?: number
+  matrix_hosts?: number
+  fingerprint?: string
+  message?: string
+  success?: boolean
+  error?: string
+}
+
 export const biobankConnectorsDomain = {
   async listBiobankPlugins(): Promise<{ plugins?: BiobankPluginItem[]; success?: boolean; error?: string }> {
     return await apiGet('/api/biobank/plugins')
@@ -489,5 +506,28 @@ export const biobankConnectorsDomain = {
     connector_id?: string | null
   }): Promise<SyncRunCleanupResult> {
     return await apiPost<SyncRunCleanupResult>('/api/biobank/sync/runs/cleanup', payload)
+  },
+
+  async pushMatchingToConnector(
+    connectorId: string,
+    payload?: {
+      panel_id?: string | null
+      detail_sheet_name?: string
+      matrix_sheet_name?: string
+      sync_matrix_sheet?: boolean
+      verify_after_write?: boolean
+    }
+  ): Promise<PushMatchingResult> {
+    return await apiPost<PushMatchingResult>(
+      `/api/biobank/connectors/${encodeURIComponent(connectorId)}/push-matching`,
+      payload ?? {}
+    )
+  },
+
+  getMatchingOnlineTemplateUrl(panelId?: string | null, includeData = true): string {
+    const sp = new URLSearchParams()
+    if (panelId) sp.set('panel_id', panelId)
+    sp.set('include_data', String(includeData))
+    return `${API_BASE}/api/biobank/matching/online-template/download?${sp.toString()}`
   },
 }

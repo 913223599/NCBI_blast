@@ -48,6 +48,7 @@ vi.mock('vue-router', () => ({
 }))
 
 vi.mock('../../../bridge', () => ({
+  onEvent: vi.fn(() => vi.fn()),
   getBridge: () => ({
     listMatchingPanels: mockListMatchingPanels,
     createMatchingPanel: mockCreateMatchingPanel,
@@ -777,5 +778,31 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
     await detailTable.find('button').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="assay-cell-drawer"]').exists()).toBe(true)
+  })
+
+  it('支持矩阵密度三档切换（极简/紧凑/舒适）与持久化，并可展开在线表格同步条', async () => {
+    window.localStorage.removeItem('biobank_matching_matrix_density')
+    setupPopulatedMocks()
+
+    const wrapper = mount(MatchingModule)
+    await flushPromises()
+
+    const table = wrapper.find('[data-testid="matching-matrix-table"]')
+    expect(table.attributes('data-density')).toBe('compact')
+
+    await wrapper.find('[data-testid="density-btn-ultra"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="matching-matrix-table"]').attributes('data-density')).toBe('ultra')
+    expect(window.localStorage.getItem('biobank_matching_matrix_density')).toBe('ultra')
+
+    await wrapper.find('[data-testid="density-btn-comfortable"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="matching-matrix-table"]').attributes('data-density')).toBe('comfortable')
+
+    await wrapper.find('[data-testid="toggle-online-sync-btn"]').trigger('click')
+    await flushPromises()
+    const syncBar = wrapper.find('[data-testid="matching-online-sync-bar"]')
+    expect(syncBar.exists()).toBe(true)
+    expect(syncBar.text()).toContain('下载配型表格 (.xlsx)')
   })
 })

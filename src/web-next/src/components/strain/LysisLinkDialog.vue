@@ -44,7 +44,12 @@
                   <span class="partner-name">{{ row.link.partner_name }}</span>
                   <span v-if="row.link.partner_sample_code" class="partner-code">{{ row.link.partner_sample_code }}</span>
                   <span v-if="row.link.partner_species" class="partner-species">{{ row.link.partner_species }}</span>
-                  <span class="linked-chip">已关联</span>
+                  <span
+                    class="linked-chip"
+                    :class="{ 'non-lytic': !isRowLytic(row) }"
+                  >
+                    {{ isRowLytic(row) ? '已关联' : '无裂解（不计入裂解数）' }}
+                  </span>
                   <span v-if="(row.link.assay_count || 1) > 1" class="linked-chip subtle">
                     {{ row.link.assay_count }} 条测定
                   </span>
@@ -513,6 +518,13 @@ async function loadLinks(): Promise<void> {
   } finally {
     linksLoading.value = false
   }
+}
+
+function isRowLytic(row: ExistingRow): boolean {
+  const score = spotGradeToScore(row.grade)
+  if (score !== null && score > 0) return true
+  const eopNum = parseEop(row.eop)
+  return eopNum !== null && eopNum > 0
 }
 
 function normalizePayloadError(result: unknown, fallback: string): string {

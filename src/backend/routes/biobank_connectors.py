@@ -12,7 +12,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
 from ...core.broadcaster import broadcaster
@@ -22,6 +22,12 @@ from ..services.biobank.connectors.tencent_docs_browser import (
     TencentDocsBrowserConnector,
 )
 from ..services.biobank.connectors.url_parser import parse_online_doc_url
+from ..services.biobank.matching_sheet_sync import (
+    MATCHING_DETAIL_SHEET_NAME,
+    MATCHING_MATRIX_SHEET_NAME,
+    build_matching_workbook_xlsx_bytes,
+    push_matching_to_remote,
+)
 from ..services.biobank.sync_pipeline import BiobankSyncPipeline
 from ..services.biobank.sync_scheduler import BiobankSyncScheduler, get_biobank_sync_scheduler
 
@@ -53,8 +59,8 @@ async def notify_biobank_sync_updated(payload: Dict[str, Any]) -> None:
     invalidate_cache()
     exclude_id = payload.get("exclude_client_id")
     target_type = str(payload.get("target_type") or "")
-    if target_type == "strain_records" or not target_type:
-        await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=exclude_id)
+    # 配型测定同步后同时刷新台账页中的「裂解 N / 被裂解 N」计数
+    await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=exclude_id)
     if target_type != "strain_records":
         await broadcaster.broadcast("data_updated", {"module": "biobank_matching"}, exclude_id=exclude_id)
     await broadcaster.broadcast("data_updated", {"module": "biobank_connectors"}, exclude_id=exclude_id)
@@ -173,6 +179,14 @@ class ConnectorCheckNowRequest(BaseModel):
     sheet_id: Optional[str] = None
     force_refresh: bool = True
     force_sync: bool = False
+
+
+class PushMatchingRequest(BaseModel):
+    panel_id: Optional[str] = None
+    detail_sheet_name: str = MATCHING_DETAIL_SHEET_NAME
+    matrix_sheet_name: str = MATCHING_MATRIX_SHEET_NAME
+    sync_matrix_sheet: bool = True
+    verify_after_write: bool = True
 
 
 # ─── 插件市场与生命周期端点 ───────────────────────────────────
@@ -644,6 +658,63 @@ async def delete_sync_run(
         if "同步记录不存在" in str(exc):
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         _raise_mapped_http(exc)
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.get("/matching/online-template/download")
+async def download_matching_online_template(
+    panel_id: Optional[str] = Query(None),
+    include_data: bool = Query(True),
+) -> Response:
+    """导出含「配型明细 + 配型矩阵」双工作表的标准 .xlsx，用于新建在线配型表格。"""
+    pipeline = _get_sync_pipeline()
+    try:
+        xlsx_bytes = await run_in_threadpool(
+            build_matching_workbook_xlsx_bytes,
+            pipeline.db_path,
+            panel_id=panel_id,
+            include_existing_data=include_data,
+        )
+        suffix = "template" if not include_data else "sync_workbook"
+        return Response(
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": f'attachment; filename="phage_host_matching_{suffix}.xlsx"'
+            },
+        )
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return Response(status_code=500)
+
+
+@router.post("/connectors/{connector_id}/push-matching")
+async def push_matching_to_connector(
+    connector_id: str,
+    req: Optional[PushMatchingRequest] = None,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    """将本地配型测定双工作表（配型明细 + 配型矩阵）推送至远端共享表格。"""
+    pipeline = _get_sync_pipeline()
+    payload = req or PushMatchingRequest()
+    try:
+        res = await run_in_threadpool(
+            push_matching_to_remote,
+            pipeline,
+            connector_id,
+            panel_id=payload.panel_id,
+            detail_sheet_name=payload.detail_sheet_name,
+            matrix_sheet_name=payload.matrix_sheet_name,
+            sync_matrix_sheet=payload.sync_matrix_sheet,
+            verify_after_write=payload.verify_after_write,
+        )
+        if res.get("ok"):
+            await notify_biobank_sync_updated(
+                {"target_type": "matching_assays", "exclude_client_id": x_client_id}
+            )
+        return res
     except Exception as exc:
         _raise_mapped_http(exc)
     return {}

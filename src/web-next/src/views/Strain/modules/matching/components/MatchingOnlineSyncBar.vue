@@ -1,0 +1,297 @@
+<script setup lang="ts">
+/**
+ * MatchingOnlineSyncBar - 配型谱在线表格建表、推送与拉取同步紧凑操作条
+ * 支持下载双工作表模板/现有数据（.xlsx）、一键推送配型明细与二维矩阵至远端表格、
+ * 以及手动触发从在线表格拉取并刷新本地配型矩阵与台账裂解计数。
+ */
+import { computed, onMounted, ref } from 'vue'
+import { getBridge } from '../../../../../bridge'
+import type { BiobankConnectorRecord } from '../../../../../bridge/domains/biobankConnectors'
+import { useAppStore } from '../../../../../stores/app'
+import { useStrainStore } from '../../../../../stores/strain'
+import { createLogger } from '../../../../../utils/logger'
+
+const logger = createLogger('MatchingOnlineSyncBar')
+
+const props = defineProps<{
+  panelId: string | null
+}>()
+
+const emit = defineEmits<{
+  (e: 'synced'): void
+  (e: 'create-connector'): void
+}>()
+
+const appStore = useAppStore()
+const strainStore = useStrainStore()
+
+const connectors = ref<BiobankConnectorRecord[]>([])
+const selectedConnectorId = ref<string>('')
+const loadingConnectors = ref(false)
+const pushing = ref(false)
+const pulling = ref(false)
+
+const matchingConnectors = computed(() =>
+  connectors.value.filter(
+    (c) =>
+      c.enabled &&
+      c.target_type === 'matching_assays' &&
+      (c.plugin_id === 'tencent_docs_browser' || c.plugin_id === 'local_file_sync')
+  )
+)
+
+const selectedConnector = computed(
+  () => matchingConnectors.value.find((c) => c.id === selectedConnectorId.value) ?? null
+)
+
+async function loadMatchingConnectors(): Promise<void> {
+  const bridge = getBridge() as unknown as Record<string, unknown>
+  if (typeof bridge.listBiobankConnectors !== 'function') return
+  loadingConnectors.value = true
+  try {
+    const res = await (bridge.listBiobankConnectors as () => Promise<{ connectors?: BiobankConnectorRecord[] }>)()
+    connectors.value = Array.isArray(res?.connectors) ? res.connectors : []
+    if (!matchingConnectors.value.some((c) => c.id === selectedConnectorId.value)) {
+      selectedConnectorId.value = matchingConnectors.value[0]?.id ?? ''
+    }
+  } catch (err) {
+    logger.warn('加载配型连接器列表失败:', err)
+  } finally {
+    loadingConnectors.value = false
+  }
+}
+
+function downloadWorkbook(includeData: boolean): void {
+  const bridge = getBridge() as unknown as Record<string, unknown>
+  let url = ''
+  if (typeof bridge.getMatchingOnlineTemplateUrl === 'function') {
+    url = (bridge.getMatchingOnlineTemplateUrl as (p?: string | null, inc?: boolean) => string)(
+      props.panelId,
+      includeData
+    )
+  } else {
+    const sp = new URLSearchParams()
+    if (props.panelId) sp.set('panel_id', props.panelId)
+    sp.set('include_data', String(includeData))
+    url = `/api/biobank/matching/online-template/download?${sp.toString()}`
+  }
+  const link = document.createElement('a')
+  link.href = url
+  link.download = includeData ? 'phage_host_matching_sync_workbook.xlsx' : 'phage_host_matching_template.xlsx'
+  link.style.display = 'none'
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  appStore.showNotification(
+    includeData
+      ? '已触发导出含「配型明细 + 配型矩阵」的 Excel，可在腾讯文档直接导入建表。'
+      : '已触发下载空白配型模板 (.xlsx)。',
+    'success'
+  )
+}
+
+async function handlePushToRemote(): Promise<void> {
+  const conn = selectedConnector.value
+  if (!conn || pushing.value || pulling.value) return
+  const bridge = getBridge() as unknown as Record<string, unknown>
+  if (typeof bridge.pushMatchingToConnector !== 'function') return
+  pushing.value = true
+  try {
+    const fn = bridge.pushMatchingToConnector as (
+      cid: string,
+      payload: { panel_id?: string | null; sync_matrix_sheet?: boolean }
+    ) => Promise<{ ok?: boolean; error?: string; message?: string }>
+    const res = await fn(conn.id, {
+      panel_id: props.panelId,
+      sync_matrix_sheet: true,
+    })
+    if (!res || res.ok === false || res.error) {
+      appStore.showNotification(`推送配型在线表失败: ${res?.message || res?.error || '未知错误'}`, 'error')
+      return
+    }
+    appStore.showNotification(res.message || '已推送配型明细与二维矩阵至在线表格', 'success')
+    await loadMatchingConnectors()
+  } finally {
+    pushing.value = false
+  }
+}
+
+async function handlePullFromRemote(): Promise<void> {
+  const conn = selectedConnector.value
+  if (!conn || pushing.value || pulling.value) return
+  const bridge = getBridge() as unknown as Record<string, unknown>
+  if (typeof bridge.checkConnectorNow !== 'function') return
+  pulling.value = true
+  try {
+    const fn = bridge.checkConnectorNow as (
+      cid: string,
+      payload: { force_refresh: boolean; force_sync: boolean }
+    ) => Promise<{
+      ok?: boolean
+      error?: string
+      changed?: boolean
+      total_rows?: number
+      run?: { inserted_count?: number; updated_count?: number; deleted_count?: number } | null
+    }>
+    const res = await fn(conn.id, { force_refresh: true, force_sync: true })
+    if (!res || res.ok === false || res.error) {
+      appStore.showNotification(`拉取在线配型表失败: ${res?.error || '未知错误'}`, 'error')
+      return
+    }
+    const run = res.run
+    const ins = run?.inserted_count ?? 0
+    const upd = run?.updated_count ?? 0
+    const del = run?.deleted_count ?? 0
+    if (res.changed || ins > 0 || upd > 0 || del > 0) {
+      appStore.showNotification(`已从在线表拉取同步：新增 ${ins} 条，更新 ${upd} 条，清理 ${del} 条。`, 'success')
+    } else {
+      appStore.showNotification(`远端配型表无变更（共核验 ${res.total_rows ?? 0} 条）。`, 'info')
+    }
+    if (typeof strainStore.loadLysisLinkSummary === 'function') {
+      await strainStore.loadLysisLinkSummary()
+    }
+    emit('synced')
+  } finally {
+    pulling.value = false
+  }
+}
+
+onMounted(() => {
+  void loadMatchingConnectors()
+})
+</script>
+
+<template>
+  <div class="wb-surface-muted online-sync-bar" data-testid="matching-online-sync-bar">
+    <div v-if="matchingConnectors.length === 0" class="sync-onboarding">
+      <div class="onboarding-text">
+        <strong>快速在腾讯文档新建在线配型表：</strong>
+        <span>
+          1. 先导出双工作表（含「配型明细 + 配型矩阵」）；2. 上传/导入腾讯文档生成在线表后，点击「新建配型连接器」绑定链接；3. 之后可一键互推/拉取。
+        </span>
+      </div>
+      <div class="sync-actions">
+        <button
+          type="button"
+          class="wb-btn-outline"
+          data-testid="download-matching-xlsx-btn"
+          @click="downloadWorkbook(true)"
+        >
+          下载配型表格 (.xlsx)
+        </button>
+        <button
+          type="button"
+          class="wb-btn-outline"
+          data-testid="download-matching-empty-tpl-btn"
+          @click="downloadWorkbook(false)"
+        >
+          下载空白模板
+        </button>
+        <button
+          type="button"
+          class="wb-btn-primary"
+          data-testid="create-matching-connector-btn"
+          @click="emit('create-connector')"
+        >
+          + 新建配型在线连接器
+        </button>
+      </div>
+    </div>
+
+    <div v-else class="sync-connected">
+      <label class="conn-picker">
+        <span>在线表格连接器</span>
+        <select
+          v-model="selectedConnectorId"
+          class="wb-select"
+          data-testid="matching-connector-select"
+        >
+          <option v-for="conn in matchingConnectors" :key="conn.id" :value="conn.id">
+            {{ conn.name }} ({{ conn.auto_sync_sheet_id || '配型明细' }})
+          </option>
+        </select>
+      </label>
+
+      <span v-if="selectedConnector?.last_sync_at" class="sync-time-hint">
+        最近同步: {{ selectedConnector.last_sync_at.replace('T', ' ').slice(0, 19) }}
+      </span>
+
+      <div class="sync-actions">
+        <button
+          type="button"
+          class="wb-btn-primary"
+          data-testid="push-matching-remote-btn"
+          :disabled="pushing || pulling"
+          @click="handlePushToRemote"
+        >
+          {{ pushing ? '推送中...' : '推送到在线表格（明细+矩阵）' }}
+        </button>
+        <button
+          type="button"
+          class="wb-btn-outline"
+          data-testid="pull-matching-remote-btn"
+          :disabled="pushing || pulling"
+          @click="handlePullFromRemote"
+        >
+          {{ pulling ? '拉取中...' : '从在线表格拉取同步' }}
+        </button>
+        <button
+          type="button"
+          class="wb-btn-outline"
+          data-testid="download-matching-xlsx-btn"
+          @click="downloadWorkbook(true)"
+        >
+          导出 (.xlsx)
+        </button>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.online-sync-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.78rem;
+}
+
+.sync-onboarding,
+.sync-connected {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.onboarding-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: #334155;
+  flex: 1;
+  min-width: 260px;
+}
+
+.conn-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.sync-time-hint {
+  font-size: 0.74rem;
+  color: #64748b;
+}
+
+.sync-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+</style>

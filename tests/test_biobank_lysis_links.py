@@ -337,3 +337,89 @@ def test_lysis_links_clear_fields_grade_score_sync_and_role_guards(tmp_path: Pat
     assert mixed["created_count"] == 0
     assert mixed["skipped_count"] == 1
     assert "样本类型" in mixed["skipped"][0]["reason"]
+
+
+def test_non_lytic_assays_excluded_from_lysis_summary(tmp_path: Path) -> None:
+    """无裂解能力（lysis_score=0 / spot_grade='-' 且无正 EOP）不计入裂解统计，正 EOP 仍计入。"""
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    _seed_records(db_path)
+    mgr = StrainDBManager(db_path=db_path)
+    mgr.save_records_batch(
+        [
+            {"id": "rec_phage_p2", "name": "P2 Phage", "sampleCode": "PHG-P2", "sampleType": "Phage"},
+            {"id": "rec_phage_p3", "name": "P3 Phage", "sampleCode": "PHG-P3", "sampleType": "Phage"},
+            {"id": "rec_phage_p4", "name": "P4 Phage", "sampleCode": "PHG-P4", "sampleType": "Phage"},
+            {"id": "rec_host_c", "name": "E. coli C", "sampleCode": "BAC-C", "sampleType": "Bacteria"},
+        ]
+    )
+    store = MatchingStore(db_path=db_path)
+
+    # 1. rec_phage_t4: 1 个阳性 (++) 与 1 个无裂解 (-)；rec_phage_p1: 1 个无裂解 (-)
+    store.save_lysis_links(
+        {
+            "anchor_type": "phage",
+            "anchor_record_id": "rec_phage_t4",
+            "targets": [
+                {"record_id": "rec_host_k12", "spot_grade": "++", "lysis_score": 3},
+                {"record_id": "rec_host_b", "spot_grade": "-", "lysis_score": 0},
+            ],
+        }
+    )
+    # 2. 对 rec_host_c 登记 4 株全 0 分无裂解噬菌体
+    store.save_lysis_links(
+        {
+            "anchor_type": "strain",
+            "anchor_record_id": "rec_host_c",
+            "targets": [
+                {"record_id": "rec_phage_t4", "spot_grade": "-", "lysis_score": 0},
+                {"record_id": "rec_phage_p1", "spot_grade": "-", "lysis_score": 0},
+                {"record_id": "rec_phage_p2", "spot_grade": "-", "lysis_score": 0},
+                {"record_id": "rec_phage_p3", "spot_grade": "-", "lysis_score": 0},
+            ],
+        }
+    )
+    # 3. 仅填正 EOP 且 lysis_score=0 的测定仍视为具备裂解能力
+    store.save_lysis_links(
+        {
+            "anchor_type": "phage",
+            "anchor_record_id": "rec_phage_p4",
+            "targets": [{"record_id": "rec_host_b", "spot_grade": "-", "lysis_score": 0, "eop": 0.05}],
+        }
+    )
+
+    summary = store.get_lysis_link_summary()
+    assert summary["as_phage"].get("rec_phage_t4") == 1
+    assert summary["as_phage"].get("rec_phage_p1") is None
+    assert summary["as_phage"].get("rec_phage_p4") == 1
+    assert summary["as_host"].get("rec_host_k12") == 1
+    assert summary["as_host"].get("rec_host_b") == 1
+    assert summary["as_host"].get("rec_host_c") is None
+    assert summary["total_links"] == 2
+
+    # list_lysis_links 保留无裂解明细便于编辑/解除，同时给出准确阳性计数
+    host_c_links = store.list_lysis_links("rec_host_c")
+    assert len(host_c_links["as_host"]) == 4
+    assert all(item["is_lytic"] is False for item in host_c_links["as_host"])
+    assert host_c_links["positive_as_host_count"] == 0
+    assert host_c_links["non_lytic_as_host_count"] == 4
+
+    t4_links = store.list_lysis_links("rec_phage_t4")
+    assert len(t4_links["as_phage"]) == 3
+    assert t4_links["positive_as_phage_count"] == 1
+    assert t4_links["non_lytic_as_phage_count"] == 2
+
+    # 4. 将原本 ++ 的 rec_phage_t4 -> rec_host_k12 改为 - (0 分) 后，计数立即减 1
+    store.save_lysis_links(
+        {
+            "anchor_type": "phage",
+            "anchor_record_id": "rec_phage_t4",
+            "targets": [{"record_id": "rec_host_k12", "spot_grade": "-"}],
+        }
+    )
+    after = store.get_lysis_link_summary()
+    assert after["as_phage"].get("rec_phage_t4") is None
+    assert after["as_host"].get("rec_host_k12") is None
+    assert after["total_links"] == 1

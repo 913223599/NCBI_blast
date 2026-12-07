@@ -558,6 +558,68 @@ describe('台账列表裂解关联计数', () => {
     expect(emitted).toBeTruthy()
     expect((emitted![0]![0] as StrainRecord).id).toBe('phage-1')
   })
+
+  it('裂解计数为 0 时台账按钮渲染灰态 empty 样式；关联弹窗对 0 分测定标记无裂解', async () => {
+    const tableWrapper = mount(StrainListTable, {
+      props: {
+        records: [{ representative: HOST_K12, duplicates: [] }],
+        selectedIds: new Set<string>(),
+        visibility: { lysisLink: true, sampleCode: true },
+        ledgerMode: 'all',
+        lysisSummary: { as_phage: {}, as_host: {}, total_links: 0 },
+      },
+    })
+    const zeroHostCell = tableWrapper.find('[data-testid="lysis-link-btn-host-1"]')
+    expect(zeroHostCell.exists()).toBe(true)
+    expect(zeroHostCell.text()).toBe('被裂解 0')
+    expect(zeroHostCell.classes()).toContain('empty')
+
+    const strain = useStrainStore()
+    strain.records = [PHAGE, HOST_K12]
+    strain.serverTotalCount = 2
+    mockBridge.listLysisLinks.mockResolvedValue({
+      success: true,
+      record_id: 'host-1',
+      as_phage: [],
+      as_host: [
+        {
+          assay_id: 'assay-non-lytic',
+          direction: 'as_host',
+          partner_id: 'phage-1',
+          partner_name: 'T4 Phage',
+          partner_species: 'Escherichia phage T4',
+          partner_sample_code: 'PHG-T4',
+          partner_strain: null,
+          partner_type: 'phage',
+          phage_sample_id: 'phage-1',
+          phage_name: 'T4 Phage',
+          host_strain_id: 'host-1',
+          host_name: 'E. coli K12',
+          assay_type: 'spot',
+          lysis_score: 0,
+          spot_grade: '-',
+          eop: null,
+          assay_date: '2026-12-07',
+          operator: null,
+          notes: null,
+          panel_id: null,
+          source_type: 'manual_link',
+          updated_at: null,
+          is_lytic: false,
+        },
+      ],
+      count: 1,
+      positive_as_host_count: 0,
+      non_lytic_as_host_count: 1,
+    })
+
+    strain.openLysisLinkDialog({ recordId: 'host-1', recordName: 'BAC-K12', recordType: 'Bacteria' })
+    mountDialog()
+    await flushPromises()
+
+    const existingRow = bodyEl('[data-testid="lysis-link-existing-row"]')
+    expect(existingRow.textContent).toContain('无裂解')
+  })
 })
 
 describe('LysisLinkDialog 键盘关闭与保存锁保护', () => {

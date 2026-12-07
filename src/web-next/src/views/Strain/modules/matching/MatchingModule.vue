@@ -15,6 +15,7 @@ import AssayCellDrawer from './components/AssayCellDrawer.vue'
 import CoverageAndBridgePanel from './components/CoverageAndBridgePanel.vue'
 import EntityResolveModal from './components/EntityResolveModal.vue'
 import MatchingMatrixGrid from './components/MatchingMatrixGrid.vue'
+import MatchingOnlineSyncBar from './components/MatchingOnlineSyncBar.vue'
 import { useMatchingWorkspace } from './composables/useMatchingWorkspace'
 
 const { t } = useI18n()
@@ -51,6 +52,7 @@ const {
   resolveResult,
   hasAssayData,
   initWorkspace,
+  refreshWorkspaceData,
   refreshCoverageOnly,
   selectPanel,
   createPanel,
@@ -77,6 +79,7 @@ const {
 } = useMatchingWorkspace()
 
 const showCreatePanelBox = ref(false)
+const showOnlineSyncBar = ref(false)
 const newPanelName = ref('')
 const newPanelDesc = ref('')
 const newPanelMethod = ref('spot')
@@ -137,6 +140,15 @@ function goToConnectors(): void {
   }
 }
 
+function goToCreateMatchingConnector(): void {
+  if (router && typeof router.push === 'function') {
+    void router.push({
+      path: '/strain/connectors',
+      query: { create: 'matching_assays', plugin: 'tencent_docs_browser' },
+    })
+  }
+}
+
 onMounted(() => {
   void initWorkspace()
 })
@@ -191,6 +203,15 @@ onMounted(() => {
             compact
             label="发送选中噬菌体"
           />
+
+          <button
+            type="button"
+            class="wb-btn-outline"
+            data-testid="toggle-online-sync-btn"
+            @click="showOnlineSyncBar = !showOnlineSyncBar"
+          >
+            {{ showOnlineSyncBar ? '收起在线同步' : '在线表格同步' }}
+          </button>
 
           <button
             type="button"
@@ -263,6 +284,14 @@ onMounted(() => {
           取消
         </button>
       </div>
+
+      <!-- 在线表格双工作表同步条 -->
+      <MatchingOnlineSyncBar
+        v-if="showOnlineSyncBar"
+        :panel-id="activePanelId"
+        @synced="refreshWorkspaceData"
+        @create-connector="goToCreateMatchingConnector"
+      />
     </header>
 
     <!-- 3 个功能 Tab -->

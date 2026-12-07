@@ -13,19 +13,15 @@
         </div>
         <div class="header-actions">
           <button v-if="!isEditing" type="button" class="wb-btn-outline" @click="toggleEditMode">编辑</button>
-          <button
-            v-if="!isEditing"
-            type="button"
-            class="wb-btn-outline"
-            data-testid="detail-print-label-btn"
-            @click="handlePrintLabel"
-          >
+          <button v-if="!isEditing" type="button" class="wb-btn-outline" data-testid="detail-print-label-btn"
+            @click="handlePrintLabel">
             打印标签
           </button>
           <button v-if="isEditing" type="button" class="btn-save" @click="handleSave">保存</button>
           <button type="button" class="wb-btn-outline danger" @click="handleDelete">删除</button>
           <button type="button" class="close-btn" aria-label="关闭" @click="emit('close')">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"
+              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <line x1="18" y1="6" x2="6" y2="18" />
               <line x1="6" y1="6" x2="18" y2="18" />
             </svg>
@@ -37,40 +33,20 @@
       <div v-if="!isEditing" class="dispatch-bar" data-testid="detail-dispatch-bar">
         <span class="dispatch-label">发起分析</span>
         <div class="dispatch-actions">
-          <button
-            type="button"
-            class="dispatch-btn"
-            data-testid="dispatch-annotation"
-            :disabled="Boolean(dispatchingTarget)"
-            @click="handleDispatchAnalysis('annotation')"
-          >
+          <button type="button" class="dispatch-btn" data-testid="dispatch-annotation"
+            :disabled="Boolean(dispatchingTarget)" @click="handleDispatchAnalysis('annotation')">
             功能注释
           </button>
-          <button
-            type="button"
-            class="dispatch-btn"
-            data-testid="dispatch-phage-discovery"
-            :disabled="Boolean(dispatchingTarget)"
-            @click="handleDispatchAnalysis('phage_discovery')"
-          >
+          <button type="button" class="dispatch-btn" data-testid="dispatch-phage-discovery"
+            :disabled="Boolean(dispatchingTarget)" @click="handleDispatchAnalysis('phage_discovery')">
             前噬菌体扫描
           </button>
-          <button
-            type="button"
-            class="dispatch-btn"
-            data-testid="dispatch-phage-structure"
-            :disabled="Boolean(dispatchingTarget)"
-            @click="handleDispatchAnalysis('phage_structure')"
-          >
+          <button type="button" class="dispatch-btn" data-testid="dispatch-phage-structure"
+            :disabled="Boolean(dispatchingTarget)" @click="handleDispatchAnalysis('phage_structure')">
             噬菌体结构预测
           </button>
-          <button
-            type="button"
-            class="dispatch-btn"
-            data-testid="dispatch-phylo"
-            :disabled="Boolean(dispatchingTarget)"
-            @click="handleDispatchAnalysis('phylo')"
-          >
+          <button type="button" class="dispatch-btn" data-testid="dispatch-phylo" :disabled="Boolean(dispatchingTarget)"
+            @click="handleDispatchAnalysis('phylo')">
             系统发育树
           </button>
         </div>
@@ -78,40 +54,20 @@
 
       <!-- 详情资产 Tabs -->
       <div v-if="!isEditing" class="detail-tabs" data-testid="detail-asset-tabs">
-        <button
-          type="button"
-          class="detail-tab-btn"
-          :class="{ active: activeTab === 'overview' }"
-          data-testid="tab-overview"
-          @click="activeTab = 'overview'"
-        >
+        <button type="button" class="detail-tab-btn" :class="{ active: activeTab === 'overview' }"
+          data-testid="tab-overview" @click="activeTab = 'overview'">
           基本档案
         </button>
-        <button
-          type="button"
-          class="detail-tab-btn"
-          :class="{ active: activeTab === 'assays' }"
-          data-testid="tab-assays"
-          @click="activeTab = 'assays'"
-        >
+        <button type="button" class="detail-tab-btn" :class="{ active: activeTab === 'assays' }"
+          data-testid="tab-assays" @click="activeTab = 'assays'">
           裂解关联 / EOP ({{ lysisLinks.as_phage.length + lysisLinks.as_host.length }})
         </button>
-        <button
-          type="button"
-          class="detail-tab-btn"
-          :class="{ active: activeTab === 'batches' }"
-          data-testid="tab-batches"
-          @click="activeTab = 'batches'"
-        >
+        <button type="button" class="detail-tab-btn" :class="{ active: activeTab === 'batches' }"
+          data-testid="tab-batches" @click="activeTab = 'batches'">
           传代批次与效价 ({{ sampleBatches.length }})
         </button>
-        <button
-          type="button"
-          class="detail-tab-btn"
-          :class="{ active: activeTab === 'links' }"
-          data-testid="tab-links"
-          @click="activeTab = 'links'"
-        >
+        <button type="button" class="detail-tab-btn" :class="{ active: activeTab === 'links' }" data-testid="tab-links"
+          @click="activeTab = 'links'">
           关联生信分析 ({{ analysisLinks.length }})
         </button>
       </div>
@@ -125,13 +81,8 @@
             <div class="position-path">{{ positionPath }}</div>
             <div class="position-label">位置：{{ record.position || '暂未分配盒位' }}</div>
           </div>
-          <button
-            v-if="record.freezerId && record.boxId"
-            type="button"
-            class="wb-btn-outline position-locate-btn"
-            data-testid="detail-locate-3d-btn"
-            @click="handleLocateIn3D"
-          >
+          <button v-if="record.freezerId && record.boxId" type="button" class="wb-btn-outline position-locate-btn"
+            data-testid="detail-locate-3d-btn" @click="handleLocateIn3D">
             3D 定位
           </button>
         </div>
@@ -146,7 +97,8 @@
               </div>
               <div class="info-item">
                 <span class="label">原始编号</span>
-                <span class="value mono" data-testid="detail-original-strain">{{ record.strain || String(record.metadata?.originalCode || '-') }}</span>
+                <span class="value mono" data-testid="detail-original-strain">{{ record.strain ||
+                  String(record.metadata?.originalCode || '-') }}</span>
               </div>
               <div class="info-item">
                 <span class="label">样本名称</span>
@@ -181,15 +133,12 @@
           <div v-if="hasMetadata" class="info-section metadata-section">
             <h4 class="section-label">扩展属性</h4>
             <div class="info-grid">
-              <div
-                v-for="key in expectedMetadataKeys"
-                :key="key"
-                class="info-item"
-                :class="{ 'full-width': isFullWidthMetadata(key, record.metadata?.[key]) }"
-              >
+              <div v-for="key in expectedMetadataKeys" :key="key" class="info-item"
+                :class="{ 'full-width': isFullWidthMetadata(key, record.metadata?.[key]) }">
                 <span class="label">{{ getMetadataLabel(key) }}</span>
                 <div class="value">
-                  <div v-if="Array.isArray(record.metadata?.[key]) && record.metadata[key].length > 0" class="badge-group">
+                  <div v-if="Array.isArray(record.metadata?.[key]) && record.metadata[key].length > 0"
+                    class="badge-group">
                     <span v-for="item in record.metadata[key]" :key="String(item)" class="meta-tag">{{ item }}</span>
                   </div>
                   <span v-else-if="typeof record.metadata?.[key] === 'boolean'">
@@ -214,7 +163,8 @@
               </div>
               <div class="info-item">
                 <span class="label">入库时间</span>
-                <span class="value">{{ formatDate(record.collectionDate || String(record.metadata?.storageDate || '')) }}</span>
+                <span class="value">{{ formatDate(record.collectionDate || String(record.metadata?.storageDate || ''))
+                  }}</span>
               </div>
               <div class="info-item full-width">
                 <span class="label">分离来源</span>
@@ -307,38 +257,31 @@
           <div v-if="isLysisRelevant" class="lysis-link-panel">
             <div class="lysis-link-head">
               <h4 class="section-label">裂解关联（双向）</h4>
-              <button
-                type="button"
-                class="btn-save"
-                data-testid="lysis-link-open-btn"
-                @click="openLysisLinkDialog"
-              >
+              <button type="button" class="btn-save" data-testid="lysis-link-open-btn" @click="openLysisLinkDialog">
                 登记 / 编辑裂解关联
               </button>
             </div>
             <div class="lysis-summary">
               <span class="lysis-stat">
-                本对象裂解 {{ lysisLinks.as_phage.length }} · 被裂解 {{ lysisLinks.as_host.length }}
+                本对象裂解 {{ positivePhageLinkCount }} · 被裂解 {{ positiveHostLinkCount }}
+              </span>
+              <span v-if="nonLyticLinkCount > 0" class="lysis-tip">
+                另有 {{ nonLyticLinkCount }} 条无裂解测定（不计入裂解数）
               </span>
               <span class="lysis-tip">支持检索多选、已关联回显去重，并可编辑或解除关联</span>
             </div>
             <div v-if="lysisLinksLoading" class="gene-empty">正在加载裂解关联...</div>
-            <div
-              v-else-if="lysisLinks.as_phage.length === 0 && lysisLinks.as_host.length === 0"
-              class="gene-empty"
-              data-testid="lysis-link-empty"
-            >
+            <div v-else-if="lysisLinks.as_phage.length === 0 && lysisLinks.as_host.length === 0" class="gene-empty"
+              data-testid="lysis-link-empty">
               暂无裂解关联，点击右上角登记或解除
             </div>
             <template v-else>
-              <div
-                v-for="link in lysisLinks.as_phage"
-                :key="`phage-${link.assay_id}`"
-                class="lysis-link-row"
-                data-testid="lysis-link-row-phage"
-              >
+              <div v-for="link in lysisLinks.as_phage" :key="`phage-${link.assay_id}`" class="lysis-link-row"
+                data-testid="lysis-link-row-phage">
                 <div class="lysis-link-info">
-                  <span class="lysis-direction">裂解</span>
+                  <span class="lysis-direction" :class="{ nonlytic: !isLyticAssay(link) }">
+                    {{ isLyticAssay(link) ? '裂解' : '无裂解' }}
+                  </span>
                   <span class="gene-name">{{ link.partner_name }}</span>
                   <span v-if="link.partner_sample_code" class="lysis-code">{{ link.partner_sample_code }}</span>
                   <span v-if="link.partner_species" class="lysis-species">{{ link.partner_species }}</span>
@@ -349,23 +292,17 @@
                   <span v-if="link.eop !== null && link.eop !== undefined" class="asset-chip">EOP: {{ link.eop }}</span>
                   <span v-if="link.notes" class="lysis-notes">{{ link.notes }}</span>
                 </div>
-                <button
-                  type="button"
-                  class="btn-gene-del"
-                  data-testid="lysis-link-unlink-btn"
-                  @click="handleDeleteLysisLink(link.assay_id, link.partner_name)"
-                >
+                <button type="button" class="btn-gene-del" data-testid="lysis-link-unlink-btn"
+                  @click="handleDeleteLysisLink(link.assay_id, link.partner_name)">
                   解除
                 </button>
               </div>
-              <div
-                v-for="link in lysisLinks.as_host"
-                :key="`host-${link.assay_id}`"
-                class="lysis-link-row"
-                data-testid="lysis-link-row-host"
-              >
+              <div v-for="link in lysisLinks.as_host" :key="`host-${link.assay_id}`" class="lysis-link-row"
+                data-testid="lysis-link-row-host">
                 <div class="lysis-link-info">
-                  <span class="lysis-direction host">被裂解</span>
+                  <span class="lysis-direction host" :class="{ nonlytic: !isLyticAssay(link) }">
+                    {{ isLyticAssay(link) ? '被裂解' : '不被裂解' }}
+                  </span>
                   <span class="gene-name">{{ link.partner_name }}</span>
                   <span v-if="link.partner_sample_code" class="lysis-code">{{ link.partner_sample_code }}</span>
                   <span v-if="link.partner_species" class="lysis-species">{{ link.partner_species }}</span>
@@ -376,12 +313,8 @@
                   <span v-if="link.eop !== null && link.eop !== undefined" class="asset-chip">EOP: {{ link.eop }}</span>
                   <span v-if="link.notes" class="lysis-notes">{{ link.notes }}</span>
                 </div>
-                <button
-                  type="button"
-                  class="btn-gene-del"
-                  data-testid="lysis-link-unlink-btn"
-                  @click="handleDeleteLysisLink(link.assay_id, link.partner_name)"
-                >
+                <button type="button" class="btn-gene-del" data-testid="lysis-link-unlink-btn"
+                  @click="handleDeleteLysisLink(link.assay_id, link.partner_name)">
                   解除
                 </button>
               </div>
@@ -393,21 +326,13 @@
             <div class="asset-form-grid">
               <div class="mini-group">
                 <label>宿主名称 *</label>
-                <input
-                  v-model="newAssay.host_name"
-                  data-testid="assay-host-input"
-                  class="wb-input full-w"
-                  placeholder="如：E. coli MG1655"
-                />
+                <input v-model="newAssay.host_name" data-testid="assay-host-input" class="wb-input full-w"
+                  placeholder="如：E. coli MG1655" />
               </div>
               <div class="mini-group">
                 <label>宿主物种</label>
-                <input
-                  v-model="newAssay.host_species"
-                  data-testid="assay-species-input"
-                  class="wb-input full-w"
-                  placeholder="如：Escherichia coli"
-                />
+                <input v-model="newAssay.host_species" data-testid="assay-species-input" class="wb-input full-w"
+                  placeholder="如：Escherichia coli" />
               </div>
               <div class="mini-group">
                 <label>测定法</label>
@@ -428,30 +353,18 @@
               </div>
               <div class="mini-group">
                 <label>EOP 效价比</label>
-                <input
-                  v-model="newAssay.eop"
-                  data-testid="assay-eop-input"
-                  class="wb-input full-w"
-                  placeholder="如：0.85"
-                />
+                <input v-model="newAssay.eop" data-testid="assay-eop-input" class="wb-input full-w"
+                  placeholder="如：0.85" />
               </div>
               <div class="mini-group">
                 <label>噬斑直径 (mm)</label>
-                <input
-                  v-model="newAssay.plaque_diameter_mm"
-                  data-testid="assay-plaque-input"
-                  class="wb-input full-w"
-                  placeholder="如：2.4"
-                />
+                <input v-model="newAssay.plaque_diameter_mm" data-testid="assay-plaque-input" class="wb-input full-w"
+                  placeholder="如：2.4" />
               </div>
               <div class="mini-group">
                 <label>晕环直径 (mm)</label>
-                <input
-                  v-model="newAssay.halo_diameter_mm"
-                  data-testid="assay-halo-input"
-                  class="wb-input full-w"
-                  placeholder="如：4.5"
-                />
+                <input v-model="newAssay.halo_diameter_mm" data-testid="assay-halo-input" class="wb-input full-w"
+                  placeholder="如：4.5" />
               </div>
               <div class="mini-group">
                 <label>备注</label>
@@ -459,13 +372,8 @@
               </div>
             </div>
             <div class="mini-actions">
-              <button
-                type="button"
-                class="btn-save"
-                data-testid="assay-submit-btn"
-                :disabled="!newAssay.host_name.trim()"
-                @click="handleSaveAssay"
-              >
+              <button type="button" class="btn-save" data-testid="assay-submit-btn"
+                :disabled="!newAssay.host_name.trim()" @click="handleSaveAssay">
                 保存测定记录
               </button>
             </div>
@@ -480,40 +388,23 @@
             <div class="asset-form-grid">
               <div class="mini-group">
                 <label>批次编号 *</label>
-                <input
-                  v-model="newBatch.batch_code"
-                  data-testid="batch-code-input"
-                  class="wb-input full-w"
-                  placeholder="如：B2026-P3"
-                />
+                <input v-model="newBatch.batch_code" data-testid="batch-code-input" class="wb-input full-w"
+                  placeholder="如：B2026-P3" />
               </div>
               <div class="mini-group">
                 <label>传代代次</label>
-                <input
-                  v-model.number="newBatch.passage_number"
-                  data-testid="batch-passage-input"
-                  type="number"
-                  min="0"
-                  class="wb-input full-w"
-                />
+                <input v-model.number="newBatch.passage_number" data-testid="batch-passage-input" type="number" min="0"
+                  class="wb-input full-w" />
               </div>
               <div class="mini-group">
                 <label>初始效价</label>
-                <input
-                  v-model="newBatch.initial_titer"
-                  data-testid="batch-initial-titer-input"
-                  class="wb-input full-w"
-                  placeholder="如：1e10"
-                />
+                <input v-model="newBatch.initial_titer" data-testid="batch-initial-titer-input" class="wb-input full-w"
+                  placeholder="如：1e10" />
               </div>
               <div class="mini-group">
                 <label>当前效价</label>
-                <input
-                  v-model="newBatch.current_titer"
-                  data-testid="batch-current-titer-input"
-                  class="wb-input full-w"
-                  placeholder="如：8e9"
-                />
+                <input v-model="newBatch.current_titer" data-testid="batch-current-titer-input" class="wb-input full-w"
+                  placeholder="如：8e9" />
               </div>
               <div class="mini-group">
                 <label>效价单位</label>
@@ -521,22 +412,13 @@
               </div>
               <div class="mini-group">
                 <label>保存温度</label>
-                <input
-                  v-model="newBatch.storage_temp"
-                  data-testid="batch-temp-input"
-                  class="wb-input full-w"
-                  placeholder="如：-80°C / 4°C"
-                />
+                <input v-model="newBatch.storage_temp" data-testid="batch-temp-input" class="wb-input full-w"
+                  placeholder="如：-80°C / 4°C" />
               </div>
             </div>
             <div class="mini-actions">
-              <button
-                type="button"
-                class="btn-save"
-                data-testid="batch-submit-btn"
-                :disabled="!newBatch.batch_code.trim()"
-                @click="handleSaveBatch"
-              >
+              <button type="button" class="btn-save" data-testid="batch-submit-btn"
+                :disabled="!newBatch.batch_code.trim()" @click="handleSaveBatch">
                 保存传代批次
               </button>
             </div>
@@ -562,12 +444,8 @@
                   <span v-if="batch.notes">{{ batch.notes }}</span>
                 </div>
               </div>
-              <button
-                type="button"
-                class="btn-gene-del"
-                data-testid="batch-delete-btn"
-                @click="handleDeleteBatch(batch.id)"
-              >
+              <button type="button" class="btn-gene-del" data-testid="batch-delete-btn"
+                @click="handleDeleteBatch(batch.id)">
                 删除
               </button>
             </div>
@@ -593,20 +471,12 @@
                 </div>
               </div>
               <div class="gene-actions">
-                <button
-                  type="button"
-                  class="wb-btn-link"
-                  data-testid="link-open-btn"
-                  @click="openAnalysisLinkResult(link)"
-                >
+                <button type="button" class="wb-btn-link" data-testid="link-open-btn"
+                  @click="openAnalysisLinkResult(link)">
                   查看结果
                 </button>
-                <button
-                  type="button"
-                  class="btn-gene-del"
-                  data-testid="link-delete-btn"
-                  @click="handleDeleteLink(link.id)"
-                >
+                <button type="button" class="btn-gene-del" data-testid="link-delete-btn"
+                  @click="handleDeleteLink(link.id)">
                   移除
                 </button>
               </div>
@@ -624,7 +494,8 @@
               </div>
               <div class="form-group">
                 <label>原始编号</label>
-                <input v-model="editForm.strain" data-testid="detail-edit-strain-input" class="wb-input full-w" placeholder="例如：ATCC 25922 / 原保菌管号" />
+                <input v-model="editForm.strain" data-testid="detail-edit-strain-input" class="wb-input full-w"
+                  placeholder="例如：ATCC 25922 / 原保菌管号" />
               </div>
             </div>
 
@@ -645,13 +516,9 @@
                 <div class="select-box-neo" @click.stop="toggleDropdown('sampleType')">
                   {{ getSampleTypeLabel(editForm.sampleType) }} <span class="arrow">▼</span>
                   <div v-if="openDropdown === 'sampleType'" class="dropdown-list">
-                    <div
-                      v-for="option in SAMPLE_TYPE_OPTIONS"
-                      :key="option.value"
-                      class="opt"
+                    <div v-for="option in SAMPLE_TYPE_OPTIONS" :key="option.value" class="opt"
                       :class="{ selected: editForm.sampleType === option.value }"
-                      @click.stop="selectOption('sampleType', option.value)"
-                    >
+                      @click.stop="selectOption('sampleType', option.value)">
                       {{ option.label }}
                     </div>
                   </div>
@@ -662,13 +529,9 @@
                 <div class="select-box-neo" @click.stop="toggleDropdown('sequenceType')">
                   {{ getSequenceTypeLabel() }} <span class="arrow">▼</span>
                   <div v-if="openDropdown === 'sequenceType'" class="dropdown-list">
-                    <div
-                      v-for="option in SEQUENCE_TYPE_OPTIONS"
-                      :key="option.value"
-                      class="opt"
+                    <div v-for="option in SEQUENCE_TYPE_OPTIONS" :key="option.value" class="opt"
                       :class="{ selected: editForm.sequenceType === option.value }"
-                      @click.stop="selectOption('sequenceType', option.value)"
-                    >
+                      @click.stop="selectOption('sequenceType', option.value)">
                       {{ option.label }}
                     </div>
                   </div>
@@ -686,12 +549,17 @@
               <BaseMetadataForm v-model="editForm.metadata" />
               <div class="divider"></div>
               <div class="dynamic-metadata-area">
-                <MicrobeForm v-if="['Bacteria', 'Fungi', 'Archaea'].includes(editForm.sampleType)" v-model="editForm.metadata" />
+                <MicrobeForm v-if="['Bacteria', 'Fungi', 'Archaea'].includes(editForm.sampleType)"
+                  v-model="editForm.metadata" />
                 <PhageForm v-if="editForm.sampleType === 'Phage'" v-model="editForm.metadata" />
-                <GeneticForm v-if="['Plasmid', 'GenomicDNA', 'RNA', 'Oligo', 'Library'].includes(editForm.sampleType)" v-model="editForm.metadata" />
+                <GeneticForm v-if="['Plasmid', 'GenomicDNA', 'RNA', 'Oligo', 'Library'].includes(editForm.sampleType)"
+                  v-model="editForm.metadata" />
                 <VirusForm v-if="editForm.sampleType === 'Virus'" v-model="editForm.metadata" />
-                <ProteinForm v-if="['Protein', 'Enzyme', 'Antibody', 'Peptide', 'Antigen'].includes(editForm.sampleType)" v-model="editForm.metadata" />
-                <CellForm v-if="['CellLine', 'CompetentCell', 'Hybridomas'].includes(editForm.sampleType)" v-model="editForm.metadata" />
+                <ProteinForm
+                  v-if="['Protein', 'Enzyme', 'Antibody', 'Peptide', 'Antigen'].includes(editForm.sampleType)"
+                  v-model="editForm.metadata" />
+                <CellForm v-if="['CellLine', 'CompetentCell', 'Hybridomas'].includes(editForm.sampleType)"
+                  v-model="editForm.metadata" />
               </div>
             </div>
           </div>
@@ -701,7 +569,8 @@
             <div class="form-row">
               <div v-if="editForm.sampleType !== 'Phage'" class="form-group">
                 <label>宿主</label>
-                <input v-model="editForm.host" data-testid="detail-common-host-input" class="wb-input full-w" placeholder="例如：凡纳滨对虾 / Human" />
+                <input v-model="editForm.host" data-testid="detail-common-host-input" class="wb-input full-w"
+                  placeholder="例如：凡纳滨对虾 / Human" />
               </div>
               <div class="form-group">
                 <label>采集地区</label>
@@ -720,7 +589,8 @@
             </div>
             <div class="form-group">
               <label>序列数据</label>
-              <textarea v-model="editForm.sequence" class="wb-textarea" placeholder=">Sequence_Title&#10;ATGCGATCG..." rows="6"></textarea>
+              <textarea v-model="editForm.sequence" class="wb-textarea" placeholder=">Sequence_Title&#10;ATGCGATCG..."
+                rows="6"></textarea>
             </div>
           </div>
         </div>
@@ -741,7 +611,7 @@ import { useStrainStore, type StrainRecord } from '../../stores/strain'
 import { parseTubeSlotLabels } from '../../stores/strain/freezerNaming'
 import { formatTiterScientific } from '../../utils/titerFormat'
 import { isBacteriaType, isPhageType, pickDefaultLabelTemplateId } from '../../stores/strain/sampleTypeUtils'
-import { normalizeSpotGrade, scoreToSpotGrade } from '../../utils/lysisGrading'
+import { isLyticAssay, normalizeSpotGrade, scoreToSpotGrade } from '../../utils/lysisGrading'
 import { strainRecordsToLabelRecords } from '../../views/Strain/modules/labelPrint/engine/recordMapper'
 import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
 import BaseMetadataForm from './forms/BaseMetadataForm.vue'
@@ -858,20 +728,97 @@ const {
   openAnalysisLinkResult,
   formatLinkSummary,
 } = useSampleDetail(props, emit)
+
+const positivePhageLinkCount = computed(
+  () => lysisLinks.value.as_phage.filter((item) => isLyticAssay(item)).length,
+)
+const positiveHostLinkCount = computed(
+  () => lysisLinks.value.as_host.filter((item) => isLyticAssay(item)).length,
+)
+const nonLyticLinkCount = computed(() => {
+  const total = lysisLinks.value.as_phage.length + lysisLinks.value.as_host.length
+  return Math.max(0, total - positivePhageLinkCount.value - positiveHostLinkCount.value)
+})
 </script>
 
 <style scoped>
-.detail-dialog { width: 720px; }
-.header-left, .header-actions, .gene-main, .gene-actions, .mini-actions { display: flex; align-items: center; gap: 10px; }
-.icon-wrapper { width: 40px; height: 40px; background: linear-gradient(135deg, #f0fdf4, #dcfce7); border-radius: 10px; display: flex; align-items: center; justify-content: center; color: #16a34a; flex-shrink: 0; }
-.dialog-title { font-size: 1.1rem; font-weight: 800; color: #0f172a; margin: 0 0 2px; }
-.dialog-subtitle { font-size: 0.75rem; color: #64748b; margin: 0; }
-.btn-save { padding: 6px 12px; border-radius: 6px; font-size: 0.8rem; font-weight: 600; border: none; color: #ffffff; background: #10b981; cursor: pointer; }
-.btn-save:hover:not(:disabled) { background: #059669; }
-.btn-save:disabled { opacity: 0.55; cursor: not-allowed; }
-.footer-btn { padding: 9px 22px; font-size: 0.9rem; }
-.close-btn { background: none; border: none; color: #94a3b8; cursor: pointer; padding: 6px 8px; border-radius: 6px; }
-.close-btn:hover { background: #f1f5f9; color: #1e293b; }
+.detail-dialog {
+  width: 720px;
+}
+
+.header-left,
+.header-actions,
+.gene-main,
+.gene-actions,
+.mini-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.icon-wrapper {
+  width: 40px;
+  height: 40px;
+  background: linear-gradient(135deg, #f0fdf4, #dcfce7);
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #16a34a;
+  flex-shrink: 0;
+}
+
+.dialog-title {
+  font-size: 1.1rem;
+  font-weight: 800;
+  color: #0f172a;
+  margin: 0 0 2px;
+}
+
+.dialog-subtitle {
+  font-size: 0.75rem;
+  color: #64748b;
+  margin: 0;
+}
+
+.btn-save {
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  border: none;
+  color: #ffffff;
+  background: #10b981;
+  cursor: pointer;
+}
+
+.btn-save:hover:not(:disabled) {
+  background: #059669;
+}
+
+.btn-save:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.footer-btn {
+  padding: 9px 22px;
+  font-size: 0.9rem;
+}
+
+.close-btn {
+  background: none;
+  border: none;
+  color: #94a3b8;
+  cursor: pointer;
+  padding: 6px 8px;
+  border-radius: 6px;
+}
+
+.close-btn:hover {
+  background: #f1f5f9;
+  color: #1e293b;
+}
 
 .dispatch-bar {
   display: flex;
@@ -883,16 +830,19 @@ const {
   border-bottom: 1px solid #e2e8f0;
   flex-wrap: wrap;
 }
+
 .dispatch-label {
   font-size: 0.78rem;
   font-weight: 700;
   color: #334155;
 }
+
 .dispatch-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
 }
+
 .dispatch-btn {
   padding: 5px 11px;
   border-radius: 6px;
@@ -903,10 +853,12 @@ const {
   font-weight: 600;
   cursor: pointer;
 }
+
 .dispatch-btn:hover:not(:disabled) {
   background: #dbeafe;
   border-color: #2563eb;
 }
+
 .dispatch-btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
@@ -919,6 +871,7 @@ const {
   background: #ffffff;
   border-bottom: 1px solid #e2e8f0;
 }
+
 .detail-tab-btn {
   padding: 8px 14px;
   border: none;
@@ -929,89 +882,537 @@ const {
   font-weight: 600;
   cursor: pointer;
 }
+
 .detail-tab-btn:hover {
   color: #0f172a;
 }
+
 .detail-tab-btn.active {
   color: #2563eb;
   border-bottom-color: #2563eb;
 }
 
-.position-banner { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 12px 16px; margin-bottom: 20px; display: flex; align-items: center; gap: 12px; }
-.position-icon { display: inline-flex; align-items: center; justify-content: center; color: #1d4ed8; flex-shrink: 0; }
-.position-details { flex: 1; }
-.position-path { font-size: 0.85rem; color: #1e40af; font-weight: 600; margin-bottom: 2px; }
-.position-label { font-size: 0.75rem; color: #3b82f6; }
-.position-locate-btn { flex-shrink: 0; font-size: 0.78rem; padding: 5px 10px; }
-.info-section, .form-section { margin-bottom: 22px; }
-.section-label { font-size: 0.85rem; font-weight: 700; color: #64748b; text-transform: uppercase; letter-spacing: 0.05em; margin: 0 0 14px; }
-.section-header-flex { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
-.section-header-flex .section-label { margin-bottom: 0; }
-.info-grid, .form-row { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
-.info-item, .form-group { display: flex; flex-direction: column; gap: 5px; position: relative; }
-.form-group { margin-bottom: 14px; }
-.info-item.full-width { grid-column: 1 / -1; }
-.info-item .label { font-size: 0.75rem; font-weight: 600; color: #94a3b8; text-transform: uppercase; }
-.info-item .value { font-size: 0.9rem; color: #1e293b; font-weight: 500; }
-.info-item .value.mono, .sequence-text, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-.form-group label { font-size: 0.8rem; font-weight: 600; color: #475569; }
-.required { color: #dc2626; }
-.full-w { width: 100%; }
-.type-badge { display: inline-block; padding: 3px 9px; border-radius: 6px; font-size: 0.75rem; font-weight: 700; }
-.type-badge.dna { background: #dbeafe; color: #1e40af; }
-.type-badge.rna { background: #fce7f3; color: #be185d; }
-.type-badge.protein { background: #fef3c7; color: #92400e; }
-.sequence-text { margin: 0; font-size: 0.84rem; line-height: 1.6; color: #1e293b; white-space: pre-wrap; word-break: break-all; max-height: 180px; overflow-y: auto; }
-.metadata-section { background: #f8fafc; border-radius: 12px; padding: 16px; border: 1px solid #e2e8f0; }
-.sample-type-badge, .type-tag { display: inline-flex; align-items: center; background: #ffffff; border: 1px solid #e2e8f0; padding: 4px 10px; border-radius: 20px; font-size: 0.78rem; font-weight: 700; color: #475569; }
-.badge-group { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
-.meta-tag { background: #dcfce7; color: #166534; font-size: 0.7rem; font-weight: 700; padding: 2px 8px; border-radius: 4px; border: 1px solid #bbf7d0; }
-.select-box-neo { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 9px 12px; font-size: 0.82rem; cursor: pointer; position: relative; display: flex; justify-content: space-between; align-items: center; }
-.select-box-neo:hover { border-color: #cbd5e1; background: #ffffff; }
-.select-box-neo .arrow { color: #94a3b8; font-size: 0.6rem; margin-left: 8px; }
-.dropdown-list { position: absolute; top: 110%; left: 0; right: 0; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; z-index: 100; max-height: 200px; overflow-y: auto; padding: 6px; }
-.dropdown-list .opt { padding: 8px 10px; font-size: 0.82rem; border-radius: 6px; cursor: pointer; }
-.dropdown-list .opt:hover { background: #f1f5f9; color: #2563eb; }
-.dropdown-list .opt.selected { color: #2563eb; font-weight: 700; background: #eff6ff; }
-.metadata-container { padding: 18px; }
-.divider { height: 1px; background: #e2e8f0; margin: 18px 0; }
-.view-mode .gene-db-section { background: #fdf2f8; border: 1px dashed #f9a8d4; border-radius: 12px; padding: 16px; }
-.btn-add-gene { padding: 6px 12px; background: #db2777; color: #ffffff; border: none; border-radius: 6px; font-size: 0.75rem; font-weight: 600; cursor: pointer; }
-.btn-add-gene:disabled { opacity: 0.5; cursor: not-allowed; }
-.inline-gene-form { background: #ffffff; border: 1px solid #fbcfe8; border-radius: 8px; padding: 12px; margin: 12px 0; }
-.form-grid-mini { display: grid; grid-template-columns: 120px 1fr; gap: 12px; }
-.mini-group label { display: block; font-size: 0.72rem; color: #64748b; margin-bottom: 4px; }
-.mini-actions { justify-content: flex-end; margin-top: 12px; }
-.gene-list, .asset-list { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
-.gene-empty { text-align: center; font-size: 0.8rem; color: #94a3b8; padding: 12px; }
-.gene-item, .asset-item { display: flex; justify-content: space-between; align-items: center; background: #ffffff; padding: 10px 14px; border-radius: 8px; border: 1px solid #e2e8f0; gap: 12px; }
-.gene-badge { background: #db2777; color: #ffffff; font-size: 0.65rem; font-weight: 800; padding: 2px 6px; border-radius: 4px; }
-.gene-title-row { display: flex; flex-direction: column; }
-.gene-name { font-size: 0.85rem; font-weight: 700; color: #334155; }
-.gene-len { font-size: 0.7rem; color: #94a3b8; }
-.btn-gene-del { background: none; border: none; font-size: 0.75rem; color: #ef4444; cursor: pointer; padding: 2px 4px; }
-.mt-2 { margin-top: 8px; }
+.position-banner {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  border-radius: 10px;
+  padding: 12px 16px;
+  margin-bottom: 20px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
 
-.asset-tab-panel { display: flex; flex-direction: column; gap: 14px; }
-.inline-asset-form { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; }
-.asset-form-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
-.asset-item-main { flex: 1; display: flex; flex-direction: column; gap: 4px; }
-.asset-item-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.asset-item-sub { display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.76rem; color: #64748b; }
-.asset-chip { font-size: 0.7rem; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: #f1f5f9; color: #475569; }
-.asset-chip.score { background: #dcfce7; color: #166534; }
-.asset-chip.status { background: #dbeafe; color: #1e40af; }
+.position-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #1d4ed8;
+  flex-shrink: 0;
+}
 
-.lysis-link-panel { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
-.lysis-link-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.lysis-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; }
-.lysis-stat { font-size: 0.8rem; font-weight: 700; color: #334155; }
-.lysis-tip { font-size: 0.72rem; color: #94a3b8; }
-.lysis-link-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc; }
-.lysis-link-info { flex: 1; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
-.lysis-direction { font-size: 0.68rem; font-weight: 800; padding: 2px 7px; border-radius: 999px; background: #ede9fe; color: #5b21b6; }
-.lysis-direction.host { background: #dcfce7; color: #166534; }
-.lysis-code { font-size: 0.72rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #475569; }
-.lysis-species { font-size: 0.74rem; color: #64748b; font-style: italic; }
-.lysis-notes { font-size: 0.72rem; color: #94a3b8; }
+.position-details {
+  flex: 1;
+}
+
+.position-path {
+  font-size: 0.85rem;
+  color: #1e40af;
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+
+.position-label {
+  font-size: 0.75rem;
+  color: #3b82f6;
+}
+
+.position-locate-btn {
+  flex-shrink: 0;
+  font-size: 0.78rem;
+  padding: 5px 10px;
+}
+
+.info-section,
+.form-section {
+  margin-bottom: 22px;
+}
+
+.section-label {
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: #64748b;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin: 0 0 14px;
+}
+
+.section-header-flex {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.section-header-flex .section-label {
+  margin-bottom: 0;
+}
+
+.info-grid,
+.form-row {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 14px;
+}
+
+.info-item,
+.form-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  position: relative;
+}
+
+.form-group {
+  margin-bottom: 14px;
+}
+
+.info-item.full-width {
+  grid-column: 1 / -1;
+}
+
+.info-item .label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #94a3b8;
+  text-transform: uppercase;
+}
+
+.info-item .value {
+  font-size: 0.9rem;
+  color: #1e293b;
+  font-weight: 500;
+}
+
+.info-item .value.mono,
+.sequence-text,
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.form-group label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #475569;
+}
+
+.required {
+  color: #dc2626;
+}
+
+.full-w {
+  width: 100%;
+}
+
+.type-badge {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+.type-badge.dna {
+  background: #dbeafe;
+  color: #1e40af;
+}
+
+.type-badge.rna {
+  background: #fce7f3;
+  color: #be185d;
+}
+
+.type-badge.protein {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.sequence-text {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.6;
+  color: #1e293b;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.metadata-section {
+  background: #f8fafc;
+  border-radius: 12px;
+  padding: 16px;
+  border: 1px solid #e2e8f0;
+}
+
+.sample-type-badge,
+.type-tag {
+  display: inline-flex;
+  align-items: center;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  padding: 4px 10px;
+  border-radius: 20px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #475569;
+}
+
+.badge-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.meta-tag {
+  background: #dcfce7;
+  color: #166534;
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid #bbf7d0;
+}
+
+.select-box-neo {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 9px 12px;
+  font-size: 0.82rem;
+  cursor: pointer;
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.select-box-neo:hover {
+  border-color: #cbd5e1;
+  background: #ffffff;
+}
+
+.select-box-neo .arrow {
+  color: #94a3b8;
+  font-size: 0.6rem;
+  margin-left: 8px;
+}
+
+.dropdown-list {
+  position: absolute;
+  top: 110%;
+  left: 0;
+  right: 0;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  z-index: 100;
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 6px;
+}
+
+.dropdown-list .opt {
+  padding: 8px 10px;
+  font-size: 0.82rem;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.dropdown-list .opt:hover {
+  background: #f1f5f9;
+  color: #2563eb;
+}
+
+.dropdown-list .opt.selected {
+  color: #2563eb;
+  font-weight: 700;
+  background: #eff6ff;
+}
+
+.metadata-container {
+  padding: 18px;
+}
+
+.divider {
+  height: 1px;
+  background: #e2e8f0;
+  margin: 18px 0;
+}
+
+.view-mode .gene-db-section {
+  background: #fdf2f8;
+  border: 1px dashed #f9a8d4;
+  border-radius: 12px;
+  padding: 16px;
+}
+
+.btn-add-gene {
+  padding: 6px 12px;
+  background: #db2777;
+  color: #ffffff;
+  border: none;
+  border-radius: 6px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-add-gene:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.inline-gene-form {
+  background: #ffffff;
+  border: 1px solid #fbcfe8;
+  border-radius: 8px;
+  padding: 12px;
+  margin: 12px 0;
+}
+
+.form-grid-mini {
+  display: grid;
+  grid-template-columns: 120px 1fr;
+  gap: 12px;
+}
+
+.mini-group label {
+  display: block;
+  font-size: 0.72rem;
+  color: #64748b;
+  margin-bottom: 4px;
+}
+
+.mini-actions {
+  justify-content: flex-end;
+  margin-top: 12px;
+}
+
+.gene-list,
+.asset-list {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gene-empty {
+  text-align: center;
+  font-size: 0.8rem;
+  color: #94a3b8;
+  padding: 12px;
+}
+
+.gene-item,
+.asset-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: #ffffff;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid #e2e8f0;
+  gap: 12px;
+}
+
+.gene-badge {
+  background: #db2777;
+  color: #ffffff;
+  font-size: 0.65rem;
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.gene-title-row {
+  display: flex;
+  flex-direction: column;
+}
+
+.gene-name {
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: #334155;
+}
+
+.gene-len {
+  font-size: 0.7rem;
+  color: #94a3b8;
+}
+
+.btn-gene-del {
+  background: none;
+  border: none;
+  font-size: 0.75rem;
+  color: #ef4444;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.mt-2 {
+  margin-top: 8px;
+}
+
+.asset-tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.inline-asset-form {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 14px;
+}
+
+.asset-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+}
+
+.asset-item-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.asset-item-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.asset-item-sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 0.76rem;
+  color: #64748b;
+}
+
+.asset-chip {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.asset-chip.score {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.asset-chip.status {
+  background: #dbeafe;
+  color: #1e40af;
+}
+
+.lysis-link-panel {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lysis-link-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.lysis-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.lysis-stat {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: #334155;
+}
+
+.lysis-tip {
+  font-size: 0.72rem;
+  color: #94a3b8;
+}
+
+.lysis-link-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.lysis-link-info {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lysis-direction {
+  font-size: 0.68rem;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #ede9fe;
+  color: #5b21b6;
+}
+
+.lysis-direction.host {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.lysis-direction.nonlytic {
+  background: #f1f5f9;
+  color: #64748b;
+}
+
+.lysis-code {
+  font-size: 0.72rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #475569;
+}
+
+.lysis-species {
+  font-size: 0.74rem;
+  color: #64748b;
+  font-style: italic;
+}
+
+.lysis-notes {
+  font-size: 0.72rem;
+  color: #94a3b8;
+}
 </style>

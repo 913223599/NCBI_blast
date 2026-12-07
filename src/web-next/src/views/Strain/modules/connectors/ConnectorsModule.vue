@@ -3,7 +3,7 @@
  * ConnectorsModule - 在线文档与数据插件子工作台主入口
  * 集成数据源连接器配置、向导式差异同步、能力插件市场与本地离线快照回看。
  */
-import { computed, nextTick, onActivated, onMounted, ref, watch } from 'vue'
+import { computed, getCurrentInstance, nextTick, onActivated, onMounted, ref, watch } from 'vue'
 import { useI18n } from '../../../../locales'
 import { safeCloseDialog, safeShowModal } from '../../../../utils/dialogHelper'
 import ConnectorConfigModal from './components/ConnectorConfigModal.vue'
@@ -32,7 +32,9 @@ const {
   loading,
   configModalOpen,
   presetPluginId,
+  presetTargetType,
   testingConnectorId,
+  pushingConnectorId,
   browserLoginConnectorId,
   browserLoginStatusByConnectorId,
   formatBrowserLoginBadge,
@@ -50,6 +52,7 @@ const {
   toggleSchedulerPause,
   saveConnectorAutoSync,
   checkConnectorNow,
+  pushMatchingToConnector,
   openCreateConnector,
   openEditConnector,
   closeConfigModal,
@@ -191,8 +194,24 @@ watch(
   { immediate: true }
 )
 
-onMounted(() => {
-  void refreshAll()
+const currentInstance = getCurrentInstance()
+
+onMounted(async () => {
+  await refreshAll()
+  const globalProps = currentInstance?.appContext.config.globalProperties as
+    | {
+      $route?: { query?: Record<string, unknown> }
+      $router?: { replace?: (loc: { query: Record<string, unknown> }) => Promise<unknown> | void }
+    }
+    | undefined
+  const qCreate = typeof globalProps?.$route?.query?.create === 'string' ? globalProps.$route.query.create : ''
+  const qPlugin = typeof globalProps?.$route?.query?.plugin === 'string' ? globalProps.$route.query.plugin : ''
+  if (qCreate === 'matching_assays' || qCreate === 'strain_records') {
+    openCreateConnector(qPlugin || 'tencent_docs_browser', qCreate)
+    if (globalProps?.$router && typeof globalProps.$router.replace === 'function') {
+      void globalProps.$router.replace({ query: {} })
+    }
+  }
   void nextTick(() => {
     if (selectedSnapshot.value && !snapshotDialogRef.value?.open) {
       safeShowModal(snapshotDialogRef.value)
@@ -214,59 +233,30 @@ onActivated(() => {
     <!-- 紧凑单行导航与操作栏（避免与工作台顶栏标题三重重复） -->
     <div class="wb-card connectors-toolbar">
       <nav class="wb-tabs-bar toolbar-tabs" aria-label="连接器子工作台导航">
-        <button
-          type="button"
-          class="wb-tab-btn"
-          :class="{ active: activeTab === 'sources' }"
-          data-testid="connectors-tab-sources"
-          @click="activeTab = 'sources'"
-        >
+        <button type="button" class="wb-tab-btn" :class="{ active: activeTab === 'sources' }"
+          data-testid="connectors-tab-sources" @click="activeTab = 'sources'">
           {{ t('strain.connectors.tab_sources') }}
         </button>
-        <button
-          type="button"
-          class="wb-tab-btn"
-          :class="{ active: activeTab === 'plugins' }"
-          data-testid="connectors-tab-plugins"
-          @click="activeTab = 'plugins'"
-        >
+        <button type="button" class="wb-tab-btn" :class="{ active: activeTab === 'plugins' }"
+          data-testid="connectors-tab-plugins" @click="activeTab = 'plugins'">
           {{ t('strain.connectors.tab_plugins') }}
         </button>
-        <button
-          type="button"
-          class="wb-tab-btn"
-          :class="{ active: activeTab === 'snapshots' }"
-          data-testid="connectors-tab-snapshots"
-          @click="activeTab = 'snapshots'"
-        >
+        <button type="button" class="wb-tab-btn" :class="{ active: activeTab === 'snapshots' }"
+          data-testid="connectors-tab-snapshots" @click="activeTab = 'snapshots'">
           {{ t('strain.connectors.tab_snapshots') }}
         </button>
       </nav>
 
       <div class="top-bar-actions">
-        <button
-          type="button"
-          class="wb-btn-primary"
-          data-testid="connectors-new-btn"
-          @click="openCreateConnector()"
-        >
+        <button type="button" class="wb-btn-primary" data-testid="connectors-new-btn" @click="openCreateConnector()">
           + 新建数据源连接器
         </button>
-        <button
-          type="button"
-          class="wb-btn-outline"
-          data-testid="connectors-quick-clipboard-btn"
-          @click="openQuickClipboardSync"
-        >
+        <button type="button" class="wb-btn-outline" data-testid="connectors-quick-clipboard-btn"
+          @click="openQuickClipboardSync">
           从剪贴板快速粘贴同步
         </button>
-        <button
-          type="button"
-          class="wb-btn-outline"
-          :disabled="loading"
-          data-testid="connectors-refresh-btn"
-          @click="refreshAll"
-        >
+        <button type="button" class="wb-btn-outline" :disabled="loading" data-testid="connectors-refresh-btn"
+          @click="refreshAll">
           {{ loading ? '刷新中...' : '刷新状态' }}
         </button>
       </div>
@@ -274,11 +264,7 @@ onActivated(() => {
 
     <!-- Tab 1: 数据连接器与同步 -->
     <section v-if="activeTab === 'sources'" class="tab-panel">
-      <div
-        v-if="connectors.length === 0"
-        class="wb-card onboarding-panel"
-        data-testid="connectors-empty-state"
-      >
+      <div v-if="connectors.length === 0" class="wb-card onboarding-panel" data-testid="connectors-empty-state">
         <div class="onboarding-header">
           <h3>暂未配置在线文档或数据连接器</h3>
           <p>按表格权限选择接入方式；不确定参数时，粘贴链接即可自动识别。</p>
@@ -291,12 +277,8 @@ onActivated(() => {
             </div>
             <h4>1. 腾讯文档扫码直连 (个人 / 企业版)</h4>
             <p>直接粘贴 saas.docs.qq.com 或 docs.qq.com 链接，打开内置浏览器微信/企业微信扫码即读。</p>
-            <button
-              type="button"
-              class="wb-btn-primary"
-              data-testid="quick-create-tencent-browser"
-              @click="openCreateConnector('tencent_docs_browser')"
-            >
+            <button type="button" class="wb-btn-primary" data-testid="quick-create-tencent-browser"
+              @click="openCreateConnector('tencent_docs_browser')">
               配置扫码直连
             </button>
           </article>
@@ -309,19 +291,11 @@ onActivated(() => {
             <h4>2. 剪贴板粘贴 / 本地 Excel</h4>
             <p>在网页打开表格后 Ctrl+A / Ctrl+C 复制，或导出本地 .xlsx/.csv 后直接预览与入库归档。</p>
             <div class="guide-btn-row">
-              <button
-                type="button"
-                class="wb-btn-outline"
-                data-testid="quick-start-clipboard"
-                @click="openQuickClipboardSync"
-              >
+              <button type="button" class="wb-btn-outline" data-testid="quick-start-clipboard"
+                @click="openQuickClipboardSync">
                 剪贴板立即粘贴
               </button>
-              <button
-                type="button"
-                class="wb-btn-outline"
-                @click="openCreateConnector('local_file_sync')"
-              >
+              <button type="button" class="wb-btn-outline" @click="openCreateConnector('local_file_sync')">
                 本地表格同步
               </button>
             </div>
@@ -335,18 +309,10 @@ onActivated(() => {
             <h4>3. 企业 OpenAPI / 飞书多维表格</h4>
             <p>已有企业自建应用 Client ID / Secret 或飞书 App Token 时，可配置 OAuth2 自动拉取同步。</p>
             <div class="guide-btn-row">
-              <button
-                type="button"
-                class="wb-btn-outline"
-                @click="openCreateConnector('tencent_docs_openapi')"
-              >
+              <button type="button" class="wb-btn-outline" @click="openCreateConnector('tencent_docs_openapi')">
                 腾讯 OpenAPI
               </button>
-              <button
-                type="button"
-                class="wb-btn-outline"
-                @click="openCreateConnector('feishu_bitable')"
-              >
+              <button type="button" class="wb-btn-outline" @click="openCreateConnector('feishu_bitable')">
                 飞书多维表格
               </button>
             </div>
@@ -355,11 +321,7 @@ onActivated(() => {
       </div>
 
       <div v-else class="sources-list-shell">
-        <div
-          v-if="schedulerStatus"
-          class="wb-card scheduler-banner"
-          data-testid="biobank-scheduler-banner"
-        >
+        <div v-if="schedulerStatus" class="wb-card scheduler-banner" data-testid="biobank-scheduler-banner">
           <div class="scheduler-info">
             <span class="wb-chip" :class="schedulerStatus.paused ? 'warn' : 'ok'">
               {{ schedulerStatus.paused ? '定期自动查询已暂停' : '后台定期远端检查运行中' }}
@@ -367,27 +329,19 @@ onActivated(() => {
             <span class="scheduler-meta-text">
               已启用定时同步：{{ schedulerStatus.scheduled_connectors.length }} 个
               <template v-if="schedulerStatus.active_connector_id">
-                · 正在检测: {{ connectorNameMap.get(schedulerStatus.active_connector_id) || schedulerStatus.active_connector_id }}
+                · 正在检测: {{ connectorNameMap.get(schedulerStatus.active_connector_id) ||
+                  schedulerStatus.active_connector_id }}
               </template>
             </span>
           </div>
-          <button
-            type="button"
-            class="wb-btn-outline"
-            :disabled="togglingScheduler"
-            data-testid="biobank-scheduler-toggle-btn"
-            @click="toggleSchedulerPause"
-          >
+          <button type="button" class="wb-btn-outline" :disabled="togglingScheduler"
+            data-testid="biobank-scheduler-toggle-btn" @click="toggleSchedulerPause">
             {{ schedulerStatus.paused ? '恢复定期查询' : '暂停定期查询' }}
           </button>
         </div>
 
         <div class="connector-grid">
-          <article
-            v-for="conn in connectors"
-            :key="conn.id"
-            class="wb-card connector-card"
-          >
+          <article v-for="conn in connectors" :key="conn.id" class="wb-card connector-card">
             <div class="card-header">
               <div class="card-title-block">
                 <h3 class="connector-name">{{ conn.name }}</h3>
@@ -410,32 +364,23 @@ onActivated(() => {
               <div class="meta-item">
                 <span class="meta-label">远端查新：</span>
                 <span class="meta-val">{{ conn.last_checked_at ? formatTime(conn.last_checked_at) : '尚未查新' }}</span>
-                <span
-                  class="wb-chip"
-                  :class="changeStatusChipClass(conn.last_change_status)"
-                  :data-testid="`connector-change-status-${conn.id}`"
-                >
+                <span class="wb-chip" :class="changeStatusChipClass(conn.last_change_status)"
+                  :data-testid="`connector-change-status-${conn.id}`">
                   {{ formatChangeStatus(conn.last_change_status) }}
                 </span>
               </div>
               <div v-if="conn.plugin_id !== 'clipboard_tabular'" class="meta-item auto-sync-row">
                 <label class="auto-sync-toggle">
-                  <input
-                    type="checkbox"
-                    :checked="Boolean(conn.auto_sync_enabled)"
+                  <input type="checkbox" :checked="Boolean(conn.auto_sync_enabled)"
                     :disabled="savingAutoSyncConnectorId === conn.id"
                     :data-testid="`connector-autosync-toggle-${conn.id}`"
-                    @change="handleAutoSyncToggle(conn, $event)"
-                  />
+                    @change="handleAutoSyncToggle(conn, $event)" />
                   <span>定期自动查询变更并同步</span>
                 </label>
-                <select
-                  class="wb-select interval-select"
-                  :value="conn.sync_interval_minutes || 30"
+                <select class="wb-select interval-select" :value="conn.sync_interval_minutes || 30"
                   :disabled="savingAutoSyncConnectorId === conn.id"
                   :data-testid="`connector-autosync-interval-${conn.id}`"
-                  @change="handleAutoSyncIntervalChange(conn, $event)"
-                >
+                  @change="handleAutoSyncIntervalChange(conn, $event)">
                   <option :value="5">每 5 分钟</option>
                   <option :value="15">每 15 分钟</option>
                   <option :value="30">每 30 分钟</option>
@@ -448,17 +393,15 @@ onActivated(() => {
                 <span class="meta-label">已存密钥：</span>
                 <span class="secret-hints">
                   <code v-for="[key, mask] in formatSecretHints(conn.masked_secrets)" :key="key" class="secret-chip">
-                    {{ key }}: {{ mask }}
-                  </code>
+            {{ key }}: {{ mask }}
+          </code>
                 </span>
               </div>
               <div v-if="conn.plugin_id === 'tencent_docs_browser'" class="meta-item">
                 <span class="meta-label">扫码会话：</span>
-                <span
-                  class="wb-chip"
+                <span class="wb-chip"
                   :class="isBrowserLoginEffective(browserLoginStatusByConnectorId[conn.id]) ? 'ok' : 'warn'"
-                  :data-testid="`connector-browser-login-chip-${conn.id}`"
-                >
+                  :data-testid="`connector-browser-login-chip-${conn.id}`">
                   {{ formatBrowserLoginBadge(browserLoginStatusByConnectorId[conn.id]) }}
                 </span>
               </div>
@@ -468,57 +411,36 @@ onActivated(() => {
             </div>
 
             <div class="card-actions">
-              <button
-                v-if="conn.plugin_id === 'tencent_docs_browser'"
-                type="button"
-                class="wb-btn-outline"
-                :disabled="browserLoginConnectorId === conn.id"
-                :data-testid="`connector-browser-login-${conn.id}`"
-                @click="launchBrowserLogin(conn)"
-              >
+              <button v-if="conn.plugin_id === 'tencent_docs_browser'" type="button" class="wb-btn-outline"
+                :disabled="browserLoginConnectorId === conn.id" :data-testid="`connector-browser-login-${conn.id}`"
+                @click="launchBrowserLogin(conn)">
                 {{ browserLoginConnectorId === conn.id ? '等待扫码...' : '打开浏览器扫码登录' }}
               </button>
-              <button
-                v-if="conn.plugin_id !== 'clipboard_tabular'"
-                type="button"
-                class="wb-btn-outline"
-                :disabled="checkingConnectorId === conn.id"
-                :data-testid="`connector-check-now-${conn.id}`"
-                @click="checkConnectorNow(conn)"
-              >
+              <button v-if="conn.plugin_id !== 'clipboard_tabular'" type="button" class="wb-btn-outline"
+                :disabled="checkingConnectorId === conn.id" :data-testid="`connector-check-now-${conn.id}`"
+                @click="checkConnectorNow(conn)">
                 {{ checkingConnectorId === conn.id ? '查询同步中...' : '立即检查并同步' }}
               </button>
               <button
-                type="button"
-                class="wb-btn-outline"
-                :disabled="testingConnectorId === conn.id"
-                :data-testid="`connector-test-${conn.id}`"
-                @click="testConnector(conn.id)"
-              >
+                v-if="conn.target_type === 'matching_assays' && (conn.plugin_id === 'tencent_docs_browser' || conn.plugin_id === 'local_file_sync')"
+                type="button" class="wb-btn-outline" :disabled="pushingConnectorId === conn.id"
+                :data-testid="`connector-push-matching-${conn.id}`" @click="pushMatchingToConnector(conn)">
+                {{ pushingConnectorId === conn.id ? '推送中...' : '推送配型到在线表' }}
+              </button>
+              <button type="button" class="wb-btn-outline" :disabled="testingConnectorId === conn.id"
+                :data-testid="`connector-test-${conn.id}`" @click="testConnector(conn.id)">
                 {{ testingConnectorId === conn.id ? '测试中...' : '测试连通' }}
               </button>
-              <button
-                type="button"
-                class="wb-btn-primary"
-                :data-testid="`connector-sync-${conn.id}`"
-                @click="openSyncWizard(conn)"
-              >
+              <button type="button" class="wb-btn-primary" :data-testid="`connector-sync-${conn.id}`"
+                @click="openSyncWizard(conn)">
                 向导同步
               </button>
-              <button
-                type="button"
-                class="wb-btn-outline"
-                :data-testid="`connector-edit-${conn.id}`"
-                @click="openEditConnector(conn)"
-              >
+              <button type="button" class="wb-btn-outline" :data-testid="`connector-edit-${conn.id}`"
+                @click="openEditConnector(conn)">
                 编辑
               </button>
-              <button
-                type="button"
-                class="wb-btn-outline danger"
-                :data-testid="`connector-delete-${conn.id}`"
-                @click="deleteConnector(conn)"
-              >
+              <button type="button" class="wb-btn-outline danger" :data-testid="`connector-delete-${conn.id}`"
+                @click="deleteConnector(conn)">
                 删除
               </button>
             </div>
@@ -529,12 +451,8 @@ onActivated(() => {
 
     <!-- Tab 2: 能力插件市场 -->
     <section v-else-if="activeTab === 'plugins'" class="tab-panel">
-      <PluginCatalogPanel
-        v-model:remote-catalog-url="remoteCatalogUrl"
-        v-model:remote-catalog-items="remoteCatalogItems"
-        :plugins="plugins"
-        @refresh="loadPlugins"
-      />
+      <PluginCatalogPanel v-model:remote-catalog-url="remoteCatalogUrl"
+        v-model:remote-catalog-items="remoteCatalogItems" :plugins="plugins" @refresh="loadPlugins" />
     </section>
 
     <!-- Tab 3: 同步历史与本地快照 -->
@@ -548,22 +466,12 @@ onActivated(() => {
         <div class="runs-toolbar">
           <span class="runs-summary" data-testid="sync-runs-count">共 {{ syncRuns.length }} 条同步记录</span>
           <div class="runs-toolbar-actions">
-            <button
-              type="button"
-              class="wb-btn-outline"
-              :disabled="cleaningRuns"
-              data-testid="cleanup-keep-5-btn"
-              @click="cleanupSyncRuns(5)"
-            >
+            <button type="button" class="wb-btn-outline" :disabled="cleaningRuns" data-testid="cleanup-keep-5-btn"
+              @click="cleanupSyncRuns(5)">
               保留最近 5 条
             </button>
-            <button
-              type="button"
-              class="wb-btn-outline danger"
-              :disabled="cleaningRuns"
-              data-testid="cleanup-all-runs-btn"
-              @click="cleanupSyncRuns(0)"
-            >
+            <button type="button" class="wb-btn-outline danger" :disabled="cleaningRuns"
+              data-testid="cleanup-all-runs-btn" @click="cleanupSyncRuns(0)">
               清空全部快照
             </button>
           </div>
@@ -593,7 +501,9 @@ onActivated(() => {
                 </td>
                 <td>
                   <span class="stats-inline">
-                    +{{ run.inserted_count }} / ~{{ run.updated_count }} / !{{ run.conflict_count }} / -{{ run.skipped_count }}
+                    +{{ run.inserted_count }} / ~{{ run.updated_count }} / !{{ run.conflict_count }} / -{{
+                      run.skipped_count
+                    }}
                   </span>
                 </td>
                 <td>
@@ -601,22 +511,12 @@ onActivated(() => {
                 </td>
                 <td>
                   <div class="run-row-actions">
-                    <button
-                      type="button"
-                      class="wb-btn-outline"
-                      :disabled="!run.snapshot_rel_path"
-                      :data-testid="`view-snapshot-${run.id}`"
-                      @click="openSnapshot(run)"
-                    >
+                    <button type="button" class="wb-btn-outline" :disabled="!run.snapshot_rel_path"
+                      :data-testid="`view-snapshot-${run.id}`" @click="openSnapshot(run)">
                       查看快照
                     </button>
-                    <button
-                      type="button"
-                      class="wb-btn-outline danger"
-                      :disabled="cleaningRuns"
-                      :data-testid="`delete-sync-run-${run.id}`"
-                      @click="deleteSyncRun(run)"
-                    >
+                    <button type="button" class="wb-btn-outline danger" :disabled="cleaningRuns"
+                      :data-testid="`delete-sync-run-${run.id}`" @click="deleteSyncRun(run)">
                       清理
                     </button>
                   </div>
@@ -629,13 +529,8 @@ onActivated(() => {
     </section>
 
     <!-- 本地快照回看弹窗 -->
-    <dialog
-      ref="snapshotDialogRef"
-      class="snapshot-dialog"
-      closedby="any"
-      aria-labelledby="snapshot-modal-title"
-      @close="closeSnapshot"
-    >
+    <dialog ref="snapshotDialogRef" class="snapshot-dialog" closedby="any" aria-labelledby="snapshot-modal-title"
+      @close="closeSnapshot">
       <div v-if="selectedSnapshot" class="snapshot-shell">
         <header class="wb-dialog-header">
           <div>
@@ -643,7 +538,8 @@ onActivated(() => {
               离线同步快照预览 ({{ snapshotMeta.runId }})
             </h3>
             <p class="snapshot-meta">
-              来源: {{ snapshotMeta.sourceLabel }} · 时间: {{ formatTime(snapshotMeta.fetchedAt) }} · 路径: {{ snapshotMeta.relPath }}
+              来源: {{ snapshotMeta.sourceLabel }} · 时间: {{ formatTime(snapshotMeta.fetchedAt) }} · 路径: {{
+                snapshotMeta.relPath }}
             </p>
           </div>
           <button type="button" class="wb-btn-outline" @click="closeSnapshot">关闭</button>
@@ -671,23 +567,13 @@ onActivated(() => {
     </dialog>
 
     <!-- 动态连接器配置弹窗 -->
-    <ConnectorConfigModal
-      :open="configModalOpen"
-      :plugins="plugins"
-      :connector="editingConnector"
-      :preset-plugin-id="presetPluginId"
-      @close="closeConfigModal"
-      @saved="handleConnectorSaved"
-    />
+    <ConnectorConfigModal :open="configModalOpen" :plugins="plugins" :connector="editingConnector"
+      :preset-plugin-id="presetPluginId" :preset-target-type="presetTargetType" @close="closeConfigModal"
+      @saved="handleConnectorSaved" />
 
     <!-- 向导同步抽屉 -->
-    <SyncPreviewDrawer
-      :open="Boolean(syncTargetConnector)"
-      :connector="syncTargetConnector"
-      :panels="matchingPanels"
-      @close="closeSyncWizard"
-      @committed="handleSyncCommitted"
-    />
+    <SyncPreviewDrawer :open="Boolean(syncTargetConnector)" :connector="syncTargetConnector" :panels="matchingPanels"
+      @close="closeSyncWizard" @committed="handleSyncCommitted" />
   </div>
 </template>
 

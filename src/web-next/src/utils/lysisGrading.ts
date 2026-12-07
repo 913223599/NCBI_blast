@@ -73,3 +73,24 @@ export function formatSpotGrade(grade: unknown): string {
   const score = spotGradeToScore(normalized)
   return score === null ? normalized : `${normalized}（评分 ${score}）`
 }
+
+/** 判定测定记录是否具备实际裂解能力（0 分 '-' 且无正 EOP 视为无裂解） */
+export function isLyticAssay(item: {
+  is_lytic?: boolean | null
+  lysis_score?: number | null
+  eop?: number | null
+  spot_grade?: string | null
+}): boolean {
+  if (typeof item.is_lytic === 'boolean') return item.is_lytic
+  if (typeof item.lysis_score === 'number' && Number.isFinite(item.lysis_score) && item.lysis_score > 0) {
+    return true
+  }
+  if (typeof item.eop === 'number' && Number.isFinite(item.eop) && item.eop > 0) {
+    return true
+  }
+  if (item.lysis_score === null || item.lysis_score === undefined) {
+    const score = spotGradeToScore(item.spot_grade)
+    if (score !== null && score > 0) return true
+  }
+  return false
+}

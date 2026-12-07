@@ -92,7 +92,9 @@ export function useConnectorsWorkspace() {
   // 辅助 UI 状态
   const configModalOpen = ref<boolean>(false)
   const presetPluginId = ref<string>('')
+  const presetTargetType = ref<'matching_assays' | 'strain_records' | ''>('')
   const testingConnectorId = ref<string>('')
+  const pushingConnectorId = ref<string>('')
   const browserLoginConnectorId = ref<string>('')
   const browserLoginStatusByConnectorId = ref<Record<string, BrowserLoginStatusResult>>({})
   const selectedSnapshotRun = ref<BiobankSyncRun | null>(null)
@@ -330,15 +332,20 @@ export function useConnectorsWorkspace() {
     }
   }
 
-  function openCreateConnector(pluginId = ''): void {
+  function openCreateConnector(
+    pluginId = '',
+    targetType: 'matching_assays' | 'strain_records' | '' = ''
+  ): void {
     editingConnector.value = null
     presetPluginId.value = pluginId
+    presetTargetType.value = targetType
     configModalOpen.value = true
   }
 
   function openEditConnector(connector: BiobankConnectorRecord): void {
     editingConnector.value = connector
     presetPluginId.value = connector.plugin_id
+    presetTargetType.value = ''
     configModalOpen.value = true
   }
 
@@ -346,6 +353,23 @@ export function useConnectorsWorkspace() {
     configModalOpen.value = false
     editingConnector.value = null
     presetPluginId.value = ''
+    presetTargetType.value = ''
+  }
+
+  async function pushMatchingToConnector(connector: BiobankConnectorRecord): Promise<void> {
+    pushingConnectorId.value = connector.id
+    try {
+      const res = await getBridge().pushMatchingToConnector(connector.id, {})
+      const err = hasBridgeError(res)
+      if (err || res.ok === false) {
+        appStore.showNotification(`推送配型表失败: ${res.message || err || '未知错误'}`, 'error')
+        return
+      }
+      await Promise.all([loadConnectors(), loadSyncRuns()])
+      appStore.showNotification(res.message || '已将配型明细与矩阵推送至在线表格', 'success')
+    } finally {
+      pushingConnectorId.value = ''
+    }
   }
 
   async function openSyncWizard(connector: BiobankConnectorRecord): Promise<void> {
@@ -583,7 +607,9 @@ export function useConnectorsWorkspace() {
     loading,
     configModalOpen,
     presetPluginId,
+    presetTargetType,
     testingConnectorId,
+    pushingConnectorId,
     browserLoginConnectorId,
     browserLoginStatusByConnectorId,
     formatBrowserLoginBadge,
@@ -605,6 +631,7 @@ export function useConnectorsWorkspace() {
     toggleSchedulerPause,
     saveConnectorAutoSync,
     checkConnectorNow,
+    pushMatchingToConnector,
     openCreateConnector,
     openEditConnector,
     closeConfigModal,

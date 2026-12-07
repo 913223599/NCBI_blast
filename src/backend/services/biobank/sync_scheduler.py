@@ -194,11 +194,16 @@ class BiobankSyncScheduler:
             return explicit_sheet_id
         if connector.get("auto_sync_sheet_id"):
             return str(connector["auto_sync_sheet_id"])
+        mapping_profile = dict(connector.get("mapping_profile") or {})
+        if mapping_profile.get("sheet_id"):
+            return str(mapping_profile["sheet_id"])
         if (
             connector.get("target_type") == "strain_records"
             and connector.get("plugin_id") in _MULTI_SHEET_PLUGIN_IDS
         ):
             return ALL_STRAIN_SHEETS_ID
+        if connector.get("target_type") == "matching_assays":
+            return "配型明细"
         return None
 
     def _is_connector_due(self, connector: Dict[str, Any], now_dt: datetime) -> bool:
@@ -253,6 +258,9 @@ class BiobankSyncScheduler:
                             "message": "前台正在执行保藏写入或扫码，已跳过本轮定时同步",
                         }
                 effective_sheet_id = self._resolve_effective_sheet_id(connector, sheet_id)
+                mapping_profile = dict(connector.get("mapping_profile") or {})
+                effective_layout = str(mapping_profile.get("layout_mode") or "long_table")
+                effective_panel_id = mapping_profile.get("panel_id") or None
                 await run_in_threadpool(
                     self.pipeline.update_connector_check_state,
                     connector_id,
@@ -265,9 +273,9 @@ class BiobankSyncScheduler:
                             connector_id,
                             sheet_id=effective_sheet_id,
                             target_type=connector.get("target_type"),
-                            layout_mode="long_table",
+                            layout_mode=effective_layout,
                             mapping=None,
-                            panel_id=None,
+                            panel_id=effective_panel_id,
                             raw_text=None,
                             force_refresh=force_refresh,
                         )
@@ -320,12 +328,13 @@ class BiobankSyncScheduler:
                     commit_kwargs: Dict[str, Any] = {
                         "sheet_id": effective_sheet_id,
                         "target_type": resolved_target,
+                        "layout_mode": effective_layout,
+                        "panel_id": effective_panel_id,
                         "conflict_strategy": "overwrite_remote",
                         "skip_unchanged_rows": True,
+                        "delete_missing_mode": "prune_unreferenced",
                         "preloaded": (dataset, resolved_target, normalized, clean_stats),
                     }
-                    if resolved_target == "strain_records":
-                        commit_kwargs["delete_missing_mode"] = "prune_unreferenced"
                     run = await run_in_threadpool(
                         lambda: self.pipeline.commit_sync(connector_id, **commit_kwargs)
                     )
