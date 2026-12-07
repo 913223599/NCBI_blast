@@ -311,7 +311,14 @@ def _find_chromium_artifacts(
 ) -> Dict[str, Any]:
     """检测指定 browsers 目录下的 Chromium 或 Headless Shell 目录、二进制与 INSTALLATION_COMPLETE 状态。"""
     if not browsers_dir.is_dir():
-        return {"dir_exists": False, "dir_path": "", "exe_path": "", "complete": False}
+        return {
+            "dir_exists": False,
+            "dir_path": "",
+            "exe_path": "",
+            "complete": False,
+            "revision": "",
+            "exact_match": not bool(expected_revision),
+        }
 
     search_dirs: List[Path] = []
     if expected_revision:
@@ -322,6 +329,7 @@ def _find_chromium_artifacts(
         if child.is_dir() and child not in search_dirs:
             search_dirs.append(child)
 
+    prefix_dash = f"{dir_prefix}-"
     first_incomplete: Optional[Dict[str, Any]] = None
     for cand_dir in search_dirs:
         exe_found: Optional[Path] = None
@@ -332,11 +340,15 @@ def _find_chromium_artifacts(
                 break
         complete_marker = cand_dir / "INSTALLATION_COMPLETE"
         is_complete = exe_found is not None and complete_marker.is_file()
+        found_rev = cand_dir.name[len(prefix_dash):] if cand_dir.name.startswith(prefix_dash) else ""
+        exact_match = (not expected_revision) or (found_rev == expected_revision)
         item = {
             "dir_exists": True,
             "dir_path": str(cand_dir),
             "exe_path": str(exe_found) if exe_found is not None else "",
             "complete": is_complete,
+            "revision": found_rev,
+            "exact_match": exact_match,
         }
         if is_complete:
             return item
@@ -346,7 +358,14 @@ def _find_chromium_artifacts(
     if first_incomplete is not None:
         return first_incomplete
 
-    return {"dir_exists": False, "dir_path": "", "exe_path": "", "complete": False}
+    return {
+        "dir_exists": False,
+        "dir_path": "",
+        "exe_path": "",
+        "complete": False,
+        "revision": "",
+        "exact_match": not bool(expected_revision),
+    }
 
 
 def _chromium_rel_candidates() -> Tuple[Tuple[str, ...], ...]:
@@ -665,6 +684,9 @@ def inspect_headless_browser(
 
     need_headless_shell = bool(effective_cfg.get("headless", True))
     pw_chromium_ok = bool(pkg_installed and pkg_driver_ready and chromium_info["complete"] and (shell_info["complete"] if need_headless_shell else True))
+    chromium_rev_exact = bool(chromium_info["complete"] and chromium_info.get("exact_match", True))
+    shell_rev_exact = bool(shell_info["complete"] and shell_info.get("exact_match", True))
+    all_rev_exact = chromium_rev_exact and (shell_rev_exact if need_headless_shell else True)
     if pkg_installed and not pw_chromium_ok and not custom_exe_valid:
         if chromium_info["dir_exists"] and not chromium_info["complete"]:
             issues.append({
@@ -680,6 +702,14 @@ def inspect_headless_browser(
                 "message": f"未检测到可用 Playwright Chromium 内核 ({effective_bdir})",
                 "auto_fixable": True,
             })
+    elif pkg_installed and pw_chromium_ok and not all_rev_exact and not custom_exe_valid:
+        found_rev_label = chromium_info.get("revision") or shell_info.get("revision") or "unknown"
+        issues.append({
+            "code": "chromium_revision_mismatch",
+            "level": "warning",
+            "message": f"Playwright 期望 Chromium r{revision}，当前本地仅存 r{found_rev_label}，将优先复用现有内核并支持自动同步补齐",
+            "auto_fixable": True,
+        })
 
     if integrity_issues:
         issues.append({
@@ -718,7 +748,15 @@ def inspect_headless_browser(
     launch_probe_ok: Optional[bool] = None
     launched_version = ""
     if probe_launch and ready and enabled:
-        opts = _build_launch_options_from_state(effective_cfg, effective_bdir, mode, system_browser, custom_exe_resolved)
+        fallback_chr = "" if all_rev_exact else str(chromium_info.get("exe_path") or "")
+        opts = _build_launch_options_from_state(
+            effective_cfg,
+            effective_bdir,
+            mode,
+            system_browser,
+            custom_exe_resolved,
+            fallback_chromium_exe=fallback_chr,
+        )
         ok, ver, err = _probe_browser_launch(opts)
         launch_probe_ok = ok
         launched_version = ver
@@ -747,9 +785,12 @@ def inspect_headless_browser(
         "chromium_executable": chromium_info["exe_path"],
         "chromium_exists": bool(chromium_info["exe_path"]),
         "chromium_complete": bool(chromium_info["complete"]),
+        "chromium_revision": str(chromium_info.get("revision") or ""),
+        "chromium_revision_exact": chromium_rev_exact,
         "headless_shell_executable": shell_info["exe_path"],
         "headless_shell_exists": bool(shell_info["exe_path"]),
         "headless_shell_complete": bool(shell_info["complete"]),
+        "headless_shell_revision_exact": shell_rev_exact,
         "integrity_issue_paths": integrity_issues,
         "system_fallback_browser": system_browser,
         "launch_probe_ok": launch_probe_ok,
@@ -913,11 +954,11 @@ def repair_headless_browser(
 
         need_headless_shell = bool(cfg.get("headless", True))
         chromium_ok = bool(
-            report["chromium_complete"]
-            and (report["headless_shell_complete"] if need_headless_shell else True)
+            report.get("chromium_revision_exact")
+            and (report.get("headless_shell_revision_exact") if need_headless_shell else True)
         )
 
-        # 若 Playwright 已可用但内核缺失/半残缺，尝试自动清残与重装
+        # 若 Playwright 已可用但对应修订号内核缺失/半残缺，尝试自动清残与按修订号补齐
         if report["python_package_ready"] and report["playwright_driver_ready"] and not chromium_ok and allow_install:
             cleaned = _cleanup_incomplete_chromium_dirs(effective_bdir)
             if cleaned:
@@ -975,10 +1016,14 @@ def _build_launch_options_from_state(
     mode: str,
     system_browser: Optional[Dict[str, str]],
     custom_exe_resolved: str,
+    *,
+    fallback_chromium_exe: str = "",
 ) -> Dict[str, Any]:
     executable_path = ""
     if mode == "custom_executable" and custom_exe_resolved:
         executable_path = custom_exe_resolved
+    elif mode == "playwright_chromium" and fallback_chromium_exe:
+        executable_path = fallback_chromium_exe
     elif mode == "system_browser_fallback" and system_browser:
         executable_path = system_browser["path"]
 
@@ -1016,12 +1061,20 @@ def get_launch_options(
     root = (project_root or PROJECT_ROOT).resolve()
     custom_resolved = str(_resolve_project_path(custom_exe, root)) if custom_exe else ""
 
+    need_shell = bool(cfg.get("headless", True))
+    rev_exact = bool(
+        report.get("chromium_revision_exact", True)
+        and (report.get("headless_shell_revision_exact", True) if need_shell else True)
+    )
+    fallback_chromium_exe = "" if rev_exact else str(report.get("chromium_executable") or "")
+
     opts = _build_launch_options_from_state(
         cfg=cfg,
         effective_bdir=Path(report["effective_browsers_path"]),
         mode=str(report["mode"]),
         system_browser=report.get("system_fallback_browser"),
         custom_exe_resolved=custom_resolved,
+        fallback_chromium_exe=fallback_chromium_exe,
     )
     if headless_override is not None:
         opts["headless"] = headless_override

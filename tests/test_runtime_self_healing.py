@@ -123,3 +123,41 @@ def test_bio_tools_healer_uses_create_no_window_flag_when_available() -> None:
         healer_path = Path(__file__).resolve().parents[1] / "src" / "utils" / "bio_tools_healer.py"
         text = healer_path.read_text(encoding="utf-8")
         assert "CREATE_NO_WINDOW" in text
+
+
+def test_optional_dependencies_install_retries_per_package_when_batch_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.utils import verify_and_install_deps as vid
+    from src.utils import headless_browser_manager as hb_mgr
+
+    (tmp_path / "src" / "utils").mkdir(parents=True)
+    req_file = tmp_path / "requirements.txt"
+    req_file.write_text("fastapi\n", encoding="utf-8")
+    opt_file = tmp_path / "requirements-optional.txt"
+    opt_file.write_text("edlib\ntorch\nscikit-learn\n", encoding="utf-8")
+
+    monkeypatch.setattr(vid.Path, "resolve", lambda self: tmp_path / "src" / "utils" / "verify_and_install_deps.py")
+    monkeypatch.setattr(vid, "heal_directories", lambda _root: None)
+    monkeypatch.setattr(vid, "heal_configurations", lambda _root: None)
+    monkeypatch.setattr(vid, "heal_auxiliary_binaries", lambda _root: None)
+    monkeypatch.setattr(vid, "detect_blast_installation", lambda _root: None)
+    monkeypatch.setattr(vid, "configure_pip_mirror", lambda: None)
+    monkeypatch.setattr(vid, "read_requirement_specs", lambda p: ["edlib", "torch", "scikit-learn"] if "optional" in str(p) else ["fastapi"])
+    monkeypatch.setattr(vid, "check_missing_modules", lambda mapping: [] if "fastapi" in mapping else ["edlib", "torch"])
+    monkeypatch.setattr(hb_mgr, "repair_headless_browser", lambda **kw: {"ready": True, "mode": "playwright_chromium"})
+
+    install_kwargs: List[dict[str, Any]] = []
+
+    def _fake_install(root: Path, specs: list, label: str, **kwargs: Any) -> list:
+        del root, specs, label
+        install_kwargs.append(dict(kwargs))
+        return ["edlib"]
+
+    monkeypatch.setattr(vid, "install_packages", _fake_install)
+    rc = vid.main([])
+    assert rc == 0
+    assert len(install_kwargs) == 1
+    assert install_kwargs[0].get("retry_each") is True
+

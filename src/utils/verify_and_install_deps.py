@@ -424,15 +424,16 @@ def main(argv: Optional[list[str]] = None):
             "可选依赖",
             binary_only=True,
             quiet=True,
-            retry_each=False,
+            retry_each=True,
         )
         still_missing = check_missing_modules(OPTIONAL_MODULE_IMPORT_MAP)
         if still_missing:
             print(f"[警告] 可选依赖未能安装: {', '.join(still_missing)}")
-            print("       原因: 该包在 Windows 上无预编译 wheel，需要 Microsoft C++ Build Tools 现场编译。")
+            print("       原因: 该包在 Windows 上无预编译 wheel，或当前源暂未匹配对应 ABI。")
             print("       说明: 程序未直接调用该包，环境自愈继续执行，不影响启动。")
-            print("       影响: NGCS 组装引擎会退化为近似兜底比对, consensus/polishing 结果不可信。")
-            print("       如需启用: https://visualstudio.microsoft.com/visual-cpp-build-tools/")
+            if "edlib" in still_missing:
+                print("       影响: NGCS 组装引擎会退化为近似兜底比对, consensus/polishing 结果不可信。")
+            print("       如需启用本地编译安装: https://visualstudio.microsoft.com/visual-cpp-build-tools/")
         else:
             print("[信息] 可选依赖已全部补齐成功。")
 

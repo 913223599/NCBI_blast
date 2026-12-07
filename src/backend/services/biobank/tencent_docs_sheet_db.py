@@ -218,16 +218,20 @@ class TencentDocsSheetDBSession:
             if hasattr(page, "set_default_timeout"):
                 page.set_default_timeout(20000)
             page.goto(target_url, wait_until="domcontentloaded", timeout=self.timeout_sec * 1000)
-            page.wait_for_selector(".menu-button-file", timeout=15000)
+            ready_timeout_ms = max(35000, int(self.timeout_sec * 1000))
             page.wait_for_function(
                 """() => {
+                    const href = String(window.location?.href || '').toLowerCase();
+                    if (href.includes('passport') || href.includes('accounts.qq.com') || href.includes('/login') || href.includes('auth')) {
+                        return true;
+                    }
                     const app = window.SpreadsheetApp;
                     if (!app || !app.workbook || !app.behaviorApi) return false;
                     const wm = app.workbook.worksheetManager;
                     if (!wm || typeof wm.getSheetList !== 'function') return true;
                     return (wm.getSheetList() || []).length > 0;
                 }""",
-                timeout=20000,
+                timeout=ready_timeout_ms,
             )
             time.sleep(0.2)
             if _is_login_gate_url(page.url):

@@ -3,6 +3,7 @@
 无头浏览器配置、启动检查与自修复引擎单元测试
 """
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -352,6 +353,71 @@ class TestHeadlessBrowserManager(unittest.TestCase):
         ):
             with self.assertRaises(SangonOrderDownloadError):
                 SangonBrowserSession("15000000000", "pwd").__enter__()
+
+    def test_revision_mismatch_triggers_install_and_passes_fallback_executable_path(self):
+        from src.utils import headless_browser_manager as hb_mgr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "headless_browser": {
+                            "enabled": True,
+                            "headless": True,
+                            "auto_install": True,
+                            "use_system_browser_fallback": True,
+                        }
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            bdir = root / "vendor" / "ms-playwright"
+            old_chr = bdir / "chromium-1208" / "chrome-win64"
+            old_chr.mkdir(parents=True)
+            old_exe = old_chr / "chrome.exe"
+            old_exe.write_bytes(b"MZ")
+            (bdir / "chromium-1208" / "INSTALLATION_COMPLETE").write_text("", encoding="utf-8")
+            old_shell = bdir / "chromium_headless_shell-1208" / "chrome-headless-shell-win64"
+            old_shell.mkdir(parents=True)
+            (old_shell / "chrome-headless-shell.exe").write_bytes(b"MZ")
+            (bdir / "chromium_headless_shell-1208" / "INSTALLATION_COMPLETE").write_text("", encoding="utf-8")
+
+            pkg_1255 = {
+                "installed": True,
+                "version": "1.59.0",
+                "driver_ready": True,
+                "revision": "1255",
+                "version_browser": "159.0.8154.6",
+            }
+            install_calls = []
+
+            def _fake_install(target_dir, cfg, progress_cb=None):
+                install_calls.append((target_dir, cfg))
+                return False, ["offline mock install skipped"]
+
+            with (
+                patch.dict(os.environ, {}, clear=False),
+                patch.object(hb_mgr, "_read_playwright_package_info", return_value=pkg_1255),
+                patch.object(hb_mgr, "_detect_system_browser", return_value=None),
+                patch.object(hb_mgr, "_check_windows_integrity_issues", return_value=[]),
+                patch.object(hb_mgr, "_install_chromium_binaries", side_effect=_fake_install),
+            ):
+                os.environ.pop("PLAYWRIGHT_BROWSERS_PATH", None)
+                report = hb_mgr.inspect_headless_browser(root, cfg_path, probe_launch=False)
+                self.assertTrue(report["ready"])
+                self.assertEqual(report["mode"], "playwright_chromium")
+                self.assertFalse(report["chromium_revision_exact"])
+                self.assertTrue(any(i["code"] == "chromium_revision_mismatch" for i in report["issues"]))
+
+                opts = hb_mgr.get_launch_options(root, cfg_path, report=report, use_cache=False)
+                self.assertEqual(Path(opts["executable_path"]).resolve(), old_exe.resolve())
+
+                hb_mgr.repair_headless_browser(root, cfg_path, auto_install=True, probe_launch=False)
+                self.assertEqual(len(install_calls), 1)
+
 
 
 if __name__ == "__main__":

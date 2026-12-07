@@ -34,3 +34,20 @@
   - `ruff check` 与 `ruff check --select C901 --config "lint.mccabe.max-complexity=25"`：全部通过。
   - `npx pyright`：0 errors, 0 warnings, 0 informations。
   - `.\.venv\Scripts\python.exe -m pytest tests/test_tencent_docs_sheet_db.py tests/test_runtime_self_healing.py tests/test_biobank_preservation_workflow.py -q`：**53 passed in 12.65s**。
+
+---
+
+## 4. 续修记录：Playwright 内核修订号错配、腾讯文档 `.menu-button-file` 超时及可选依赖逐包回退
+
+1. **新 Playwright 版本内核修订号误判与启动路径兜底**（[headless_browser_manager.py](../../src/utils/headless_browser_manager.py)、[tests/test_headless_browser_manager.py](../../tests/test_headless_browser_manager.py)）：
+   - **现象**：新机 `playwright 1.59.0` 期望 `chromium-1255` 与 `chromium_headless_shell-1255`，但本地仅保留旧版 `1208` 时，`repair_headless_browser` 误判内核已完整跳过下载；实际打开腾讯文档时找不到 `chromium-1255` 被迫回退系统 Edge（并反复弹出警告）。
+   - **修复**：`_find_chromium_artifacts` 与 `inspect_headless_browser` 新增 `chromium_revision_exact` / `headless_shell_revision_exact` 精确修订号比对及 `chromium_revision_mismatch` 诊断项；`repair_headless_browser` 改为按精确修订号补齐；`get_launch_options` 在未对齐且本地存在完整旧版 Chromium 时自动将旧版 `chrome.exe` 作为 `executable_path` 兜底，避免无可用浏览器或离线频繁报错。
+2. **移除 `.menu-button-file` 15 秒硬等待阻塞**（[tencent_docs_sheet_db.py](../../src/backend/services/biobank/tencent_docs_sheet_db.py)、[tests/test_tencent_docs_sheet_db.py](../../tests/test_tencent_docs_sheet_db.py)）：
+   - **现象**：主界面菜单按钮（`.menu-button-file`）在部分 Edge 回退/慢加载环境下因可见性判定超时 15 秒中断，而下方 `SpreadsheetApp` 实际可正常等待。
+   - **修复**：`TencentDocsSheetDBSession.__enter__` 移除 `wait_for_selector(".menu-button-file")`，改为 `wait_for_function`（`timeout >= 35000ms`），同时识别登录跳转 URL 与 `SpreadsheetApp.workbook.worksheetManager` 就绪状态。
+3. **可选依赖开启逐包兜底安装**（[verify_and_install_deps.py](../../src/utils/verify_and_install_deps.py)、[tests/test_runtime_self_healing.py](../../tests/test_runtime_self_healing.py)）：
+   - **现象**：Windows 下 `edlib` 缺少预编译 wheel，原 `retry_each=False` 导致同批 `torch`、`pyrodigal`、`scikit-learn`、`joblib`、`xgboost`、`onnx` 被连坐跳过。
+   - **修复**：改为 `retry_each=True` 逐包安装，并仅在 `edlib` 缺失时输出 NGCS 降级提示。
+4. **验证结果**：
+   - `ruff check` 与 `C901 <= 25`、`npx pyright`（0 errors, 0 warnings）全部通过。
+   - `.\.venv\Scripts\python.exe -m pytest tests/test_headless_browser_manager.py tests/test_tencent_docs_sheet_db.py tests/test_runtime_self_healing.py -q`：**48 passed in 10.36s**。

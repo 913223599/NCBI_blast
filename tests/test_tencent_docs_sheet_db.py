@@ -3044,6 +3044,79 @@ def test_wait_sheet_data_stable_waits_for_growing_rows(
         assert live["sheet_name"] == "QDBA"
 
 
+def test_session_enter_does_not_require_menu_button_file_and_uses_extended_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+    from src.backend.services.biobank.connectors import tencent_docs_browser as td_mod
+    from src.backend.services.biobank import tencent_docs_sheet_db as db_mod
+
+    class _NoMenuButtonPage:
+        def __init__(self) -> None:
+            self.url = "https://docs.qq.com/sheet/DExampleSheetId0001"
+            self.wait_fn_timeouts: List[int] = []
+            self.wait_selector_calls: List[str] = []
+
+        def set_default_timeout(self, ms: int) -> None:
+            del ms
+
+        def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 45000) -> None:
+            del url, wait_until, timeout
+
+        def wait_for_selector(self, selector: str, timeout: int = 15000) -> None:
+            self.wait_selector_calls.append(selector)
+            raise RuntimeError(f"Timeout {timeout}ms exceeded while waiting for {selector}")
+
+        def wait_for_function(self, js: str, timeout: int = 20000) -> None:
+            del js
+            self.wait_fn_timeouts.append(timeout)
+
+    fake_page = _NoMenuButtonPage()
+
+    class _FakeCtx:
+        def __init__(self) -> None:
+            self.pages = [fake_page]
+
+        def close(self) -> None:
+            pass
+
+    class _FakePW:
+        def __enter__(self) -> "_FakePW":
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+    class _FakeLock:
+        def acquire(self, blocking: bool = True, timeout: float = 120.0) -> bool:
+            del blocking, timeout
+            return True
+
+        def release(self) -> None:
+            pass
+
+    conn = td_mod.TencentDocsBrowserConnector()
+    monkeypatch.setattr(conn, "get_login_status", lambda cfg: {"logged_in": True})
+    monkeypatch.setattr(conn, "get_profile_dir", lambda name="default": tmp_path)
+    monkeypatch.setattr(conn, "_ensure_browser_ready", lambda: {"chromium_complete": True})
+    monkeypatch.setattr(db_mod, "get_tencent_docs_profile_lock", lambda _dir: _FakeLock())
+    monkeypatch.setattr(td_mod, "_open_persistent_context", lambda *a, **kw: _FakeCtx())
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", SimpleNamespace(sync_playwright=lambda: _FakePW()))
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    with TencentDocsSheetDBSession(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        browser_connector=conn,
+        timeout_sec=45,
+    ) as db:
+        assert db._page is fake_page
+    assert fake_page.wait_selector_calls == []
+    assert fake_page.wait_fn_timeouts and max(fake_page.wait_fn_timeouts) >= 35000
+
+
+
 
 
 
