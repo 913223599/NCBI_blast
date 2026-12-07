@@ -466,17 +466,68 @@ def detect_and_persist_blast_and_git(
     }
 
 
+_WSL_HELP_MARKERS = (
+    "microsoft",
+    "wsl.exe",
+    "用法:",
+    "usage:",
+    "版权所有",
+    "copyright",
+    "argument",
+    "options",
+    "选项",
+    "--install",
+    "--list",
+    "--distribution",
+    "--status",
+    "--help",
+    "--inbox",
+    "--no-launch",
+    "--web-download",
+    "windows subsystem for linux",
+    "windows 子系统",
+)
+
+
+def _parse_wsl_distro_list(stdout_bytes: bytes, returncode: int) -> List[str]:
+    """仅当 wsl -l -q 成功退出时提取真实发行版名称，过滤未安装时打印的帮助文案。"""
+    if returncode != 0 or not stdout_bytes:
+        return []
+    if b"\x00" in stdout_bytes:
+        raw = stdout_bytes.decode("utf-16-le", errors="ignore").replace("\x00", "")
+    else:
+        raw = stdout_bytes.decode("utf-8", errors="ignore")
+    raw = raw.lstrip("\ufeff")
+    if not raw.strip():
+        return []
+    distros: List[str] = []
+    for line in raw.splitlines():
+        clean = line.strip()
+        if not clean:
+            continue
+        lower = clean.lower()
+        if any(marker in lower for marker in _WSL_HELP_MARKERS):
+            return []
+        distros.append(clean)
+    return distros
+
+
 def inspect_wsl_and_gpu_capabilities() -> Dict[str, Any]:
     """非阻塞探测可选 WSL 生信工具链与 PyTorch/CUDA GPU 加速能力。"""
     wsl_available = False
     wsl_distros: List[str] = []
     wsl_tools: Dict[str, bool] = {}
+    win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
     if shutil.which("wsl"):
         try:
-            r = subprocess.run(["wsl", "-l", "-q"], capture_output=True, timeout=4)
-            raw = r.stdout.decode("utf-16-le", errors="ignore").replace("\x00", "")
-            wsl_distros = [line.strip() for line in raw.splitlines() if line.strip()]
+            r = subprocess.run(
+                ["wsl", "-l", "-q"],
+                capture_output=True,
+                timeout=4,
+                creationflags=win_flags,
+            )
+            wsl_distros = _parse_wsl_distro_list(r.stdout, r.returncode)
             if wsl_distros:
                 wsl_available = True
                 target_distro = "Ubuntu" if "Ubuntu" in wsl_distros else wsl_distros[0]
@@ -493,11 +544,13 @@ def inspect_wsl_and_gpu_capabilities() -> Dict[str, Any]:
                     encoding="utf-8",
                     errors="ignore",
                     timeout=5,
+                    creationflags=win_flags,
                 )
-                for line in wr.stdout.splitlines():
-                    if "=" in line:
-                        k, v = line.split("=", 1)
-                        wsl_tools[k.strip()] = v.strip() == "1"
+                if wr.returncode == 0:
+                    for line in wr.stdout.splitlines():
+                        if "=" in line:
+                            k, v = line.split("=", 1)
+                            wsl_tools[k.strip()] = v.strip() == "1"
         except Exception as exc:
             logger.debug("探测 WSL 生物信息工具状态失败: %s", exc)
 

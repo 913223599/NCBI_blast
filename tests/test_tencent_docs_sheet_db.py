@@ -2822,6 +2822,229 @@ def test_export_submenu_delayed_render_and_spreadsheet_app_wait_graceful_fallbac
     assert len(exported) >= 1
 
 
+def test_write_strain_items_recovers_from_lazy_hydration_stale_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.backend.services.biobank.preservation_allocator import STANDARD_PRESERVATION_HEADERS
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+
+    headers = list(STANDARD_PRESERVATION_HEADERS)
+    cold_grid = [
+        headers,
+        ["示例菌株", "-", "大肠杆菌", "Escherichia coli", "E.coli", "2026-01-01", "示例", "示例", "示例", "37", "", "", "", "HJBV-AA-01~03"],
+    ]
+    hydrated_grid = [
+        *cold_grid,
+        ["NMBC0001", "-", "弗氏柠檬酸杆菌", "Citrobacter freundii", "OLD-1", "2026-10-01", "青岛", "海水", "鱼", "37", "", "", "", "NMBC-AA-01~03"],
+    ]
+
+    class _LazyHydrationDb:
+        def __init__(self) -> None:
+            self.grid = [list(r) for r in cold_grid]
+            self.read_calls: List[bool] = []
+            self.batch_writes: List[tuple[str, List[CellUpdate]]] = []
+
+        def __enter__(self) -> "_LazyHydrationDb":
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+        def list_sheets_live(self) -> List[Dict[str, Any]]:
+            return [{"sheet_id": "s_nmbc", "title": "NMBC", "index": 0}]
+
+        def read_sheet_live(self, sheet_name: str, *, wait_stable: bool = False) -> Dict[str, Any]:
+            assert sheet_name == "NMBC"
+            self.read_calls.append(wait_stable)
+            return {
+                "sheet_name": "NMBC",
+                "headers": headers,
+                "raw_grid": [list(r) for r in self.grid],
+                "formatted_grid": [list(r) for r in self.grid],
+                "truncated": False,
+            }
+
+        def read_cells_batch_live(
+            self,
+            sheet_name: str,
+            coords: List[tuple[int, int]],
+        ) -> Dict[tuple[int, int], Dict[str, Any]]:
+            assert sheet_name == "NMBC"
+            # 模拟首次切页后刚过几百毫秒前端把第 3 行水合完整
+            if len(self.grid) < len(hydrated_grid):
+                self.grid = [list(r) for r in hydrated_grid]
+            out: Dict[tuple[int, int], Dict[str, Any]] = {}
+            for r, c in coords:
+                val = self.grid[r][c] if r < len(self.grid) and c < len(self.grid[r]) else ""
+                out[(r, c)] = {"display": val}
+            return out
+
+        def batch_set_cells(self, sheet_name: str, updates: List[CellUpdate]) -> Any:
+            self.batch_writes.append((sheet_name, list(updates)))
+            for u in updates:
+                while len(self.grid) <= u.row:
+                    self.grid.append([""] * len(headers))
+                while len(self.grid[u.row]) <= u.col:
+                    self.grid[u.row].append("")
+                self.grid[u.row][u.col] = "" if u.value is None else str(u.value)
+            from src.backend.services.biobank.tencent_docs_sheet_db import SheetMutationResult
+
+            return SheetMutationResult(ok=True, operation="batch_set_cells", sheet_name=sheet_name, verified=True)
+
+        def wait_until_saved(self, timeout_sec: float = 12.0) -> Dict[str, Any]:
+            del timeout_sec
+            return {"saved": True}
+
+    fake_db = _LazyHydrationDb()
+    writer = TencentDocsBrowserWriter(session_factory=lambda *a, **kw: fake_db)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    item = {
+        "sample_code": "NMBC0002",
+        "genus_code": "NMBC",
+        "sheet_name": "NMBC",
+        "source_flag": "-",
+        "species_cn": "弗氏柠檬酸杆菌",
+        "species_latin": "Citrobacter freundii",
+        "original_code": "2707-4",
+        "storage_date": "2026-12-07",
+        "country": "青岛",
+        "source": "海水",
+        "host": "鱼",
+        "growth_temp": "37",
+        "position": "NMBC-AA-04~06",
+    }
+    res = writer.write_strain_items(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        [item],
+        verify_after_write=True,
+    )
+    assert res.ok is True
+    assert res.synced_codes == ["NMBC0002"]
+    assert fake_db.read_calls == [False, True, True] or fake_db.read_calls[:2] == [False, True]
+    assert len(fake_db.batch_writes) == 1
+    assert all(u.row == 3 for u in fake_db.batch_writes[0][1])
+    assert fake_db.grid[2][0] == "NMBC0001"
+    assert fake_db.grid[3][0] == "NMBC0002"
+
+
+def test_write_strain_items_still_aborts_on_persistent_occupancy_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.backend.services.biobank.preservation_allocator import STANDARD_PRESERVATION_HEADERS
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+
+    headers = list(STANDARD_PRESERVATION_HEADERS)
+
+    class _AlwaysRacedDb:
+        def __init__(self) -> None:
+            self.batch_calls = 0
+
+        def __enter__(self) -> "_AlwaysRacedDb":
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+        def list_sheets_live(self) -> List[Dict[str, Any]]:
+            return [{"sheet_id": "s_qdba", "title": "QDBA", "index": 0}]
+
+        def read_sheet_live(self, sheet_name: str, *, wait_stable: bool = False) -> Dict[str, Any]:
+            del sheet_name, wait_stable
+            return {
+                "sheet_name": "QDBA",
+                "headers": headers,
+                "raw_grid": [headers],
+                "formatted_grid": [headers],
+                "truncated": False,
+            }
+
+        def read_cells_batch_live(
+            self,
+            sheet_name: str,
+            coords: List[tuple[int, int]],
+        ) -> Dict[tuple[int, int], Dict[str, Any]]:
+            del sheet_name
+            return {(r, c): {"display": "OTHER9999"} for r, c in coords}
+
+        def batch_set_cells(self, sheet_name: str, updates: List[CellUpdate]) -> Any:
+            del sheet_name, updates
+            self.batch_calls += 1
+            raise AssertionError("发现持续并发占用时绝对不能调用 batch_set_cells")
+
+    fake_db = _AlwaysRacedDb()
+    writer = TencentDocsBrowserWriter(session_factory=lambda *a, **kw: fake_db)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    item = {
+        "sample_code": "QDBA0163",
+        "genus_code": "QDBA",
+        "sheet_name": "QDBA",
+        "source_flag": "-",
+        "species_cn": "维氏气单胞菌",
+        "species_latin": "Aeromonas veronii",
+        "original_code": "2707-2",
+        "storage_date": "2026-12-07",
+        "country": "青岛",
+        "source": "海水",
+        "host": "鱼",
+        "growth_temp": "37",
+        "position": "QDBA-AA-01~03",
+    }
+    res = writer.write_strain_items(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        [item],
+        verify_after_write=False,
+    )
+    assert res.ok is False
+    assert fake_db.batch_calls == 0
+    assert "并发占用" in res.message
+
+
+def test_wait_sheet_data_stable_waits_for_growing_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshots = [
+        (2, 1, 14),
+        (28, 27, 14),
+        (28, 27, 14),
+    ]
+    probe_idx = {"i": 0}
+
+    class _HydrationPage(_FakeExtendedWriterPage):
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            if "__probeSignature" in js:
+                idx = min(probe_idx["i"], len(snapshots) - 1)
+                probe_idx["i"] += 1
+                non_empty, last_row, h_cols = snapshots[idx]
+                return {"found": True, "non_empty_rows": non_empty, "last_row": last_row, "header_cols": h_cols}
+            return super().evaluate(js, arg)
+
+    page = _HydrationPage(
+        {
+            "s_qdba": {
+                "sheet_id": "s_qdba",
+                "title": "QDBA",
+                "index": 0,
+                "row_count": 100,
+                "col_count": 20,
+                "cells": {(0, 0): "编号", (2, 0): "QDBA0001"},
+            }
+        }
+    )
+    with TencentDocsSheetDBSession(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        allowed_sheet_names={"QDBA"},
+        page=page,
+    ) as db:
+        monkeypatch.setattr("time.sleep", lambda _s: None)
+        db._wait_sheet_data_stable(page, "QDBA", timeout_sec=3.0)
+        assert probe_idx["i"] == 3
+        live = db.read_sheet_live("QDBA", wait_stable=True)
+        assert live["sheet_name"] == "QDBA"
+
+
+
 
 
 

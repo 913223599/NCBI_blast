@@ -11,8 +11,10 @@
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import re
+import time
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -609,6 +611,15 @@ def _locate_row_index_for_clear(
     return None
 
 
+class _StageOccupancyConflictError(RuntimeError):
+    """写前单点复核发现计划目标行已有数据占用，支持上层在未落盘前重扫纠偏。"""
+
+    def __init__(self, message: str, *, sheet_name: str, row_idx: int) -> None:
+        super().__init__(message)
+        self.sheet_name = sheet_name
+        self.row_idx = row_idx
+
+
 class _PartialDispatchError(RuntimeError):
     """跨表批量写入在部分分表已提交后于后续分表失败时携带已提交、回滚结果与全量计划记录。"""
 
@@ -878,8 +889,20 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                 n_txt = live_map.get((row_idx, name_col), "")
                 d_txt = live_map.get((row_idx, date_col), "") if date_col is not None else ""
                 if n_txt or d_txt or (c_txt and c_txt != expected_code):
-                    raise RuntimeError(
-                        f"分表「{sheet_name}」第 {row_idx + 1} 行在写入前已被并发占用，已安全中止防覆写。"
+                    logger.warning(
+                        "分表「%s」第 %d 行写入前预检发现单元格已被占用 "
+                        "(expected=%s, live_code=%s, live_name=%s, live_date=%s)",
+                        sheet_name,
+                        row_idx + 1,
+                        expected_code,
+                        c_txt,
+                        n_txt,
+                        d_txt,
+                    )
+                    raise _StageOccupancyConflictError(
+                        f"分表「{sheet_name}」第 {row_idx + 1} 行在写入前已被并发占用，已安全中止防覆写。",
+                        sheet_name=sheet_name,
+                        row_idx=row_idx,
                     )
                 prev_row = fmt_grid[row_idx] if row_idx < len(fmt_grid) else []
                 for col_idx, val in enumerate(row_values):
@@ -1040,6 +1063,131 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
             details={"error_code": "write_failed"},
         )
 
+    def _read_live_sheet_safe(
+        self,
+        db: Any,
+        sheet_name: str,
+        *,
+        wait_stable: bool = False,
+    ) -> Dict[str, Any]:
+        """兼容支持与不支持 `wait_stable` 关键字参数的远端读表桩。"""
+        if not wait_stable:
+            return db.read_sheet_live(sheet_name)
+        read_fn = db.read_sheet_live
+        try:
+            params = inspect.signature(read_fn).parameters
+            supports_wait = "wait_stable" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            supports_wait = False
+        if supports_wait:
+            return read_fn(sheet_name, wait_stable=True)
+        return read_fn(sheet_name)
+
+    def _plan_and_dispatch_in_session(
+        self,
+        db: Any,
+        items: List[Dict[str, Any]],
+        target_sheets: List[str],
+        format_warnings: List[str],
+        *,
+        allow_idempotent_existing: bool,
+    ) -> Tuple[Optional[RemoteWriteResult], List[Dict[str, Any]], List[Dict[str, Any]], bool]:
+        """读取实时工作表、规划写入位置并下发；若尚未写入时遇懒加载滞后占用则自动重扫纠偏。"""
+        live_sheets = {tname: self._read_live_sheet_safe(db, tname, wait_stable=False) for tname in target_sheets}
+        max_stage_retries = 2
+
+        for attempt in range(max_stage_retries + 1):
+            truncated_sheets = [tname for tname, live in live_sheets.items() if live.get("truncated")]
+            if truncated_sheets:
+                return (
+                    RemoteWriteResult(
+                        ok=False,
+                        failed_codes=[str(it.get("sample_code") or "") for it in items],
+                        message=(
+                            f"工作表「{', '.join(truncated_sheets)}」行数超过单次扫描上限，"
+                            "已安全中止写入以防遗漏重复编号或占位行。"
+                        ),
+                        details={
+                            "error_code": "write_failed",
+                            "truncated_sheets": truncated_sheets,
+                            "format_warnings": format_warnings,
+                        },
+                    ),
+                    [],
+                    [],
+                    False,
+                )
+
+            already_synced_rows: List[Dict[str, Any]] = []
+            plan_by_sheet, plan_errors = plan_live_sheet_write_targets(
+                live_sheets,
+                items,
+                sheet_name_overrides=self.sheet_name_overrides,
+                allow_idempotent_existing=allow_idempotent_existing,
+                already_synced_out=already_synced_rows,
+            )
+            if plan_errors:
+                conflicts = _extract_conflict_codes_from_errors(plan_errors)
+                return (
+                    RemoteWriteResult(
+                        ok=False,
+                        failed_codes=[str(it.get("sample_code") or "") for it in items],
+                        message="; ".join(plan_errors[:3]),
+                        details={
+                            "error_code": "code_conflict" if conflicts else "write_failed",
+                            "conflict_codes": conflicts,
+                            "errors": plan_errors,
+                            "format_warnings": format_warnings,
+                        },
+                    ),
+                    [],
+                    [],
+                    False,
+                )
+
+            if not plan_by_sheet and already_synced_rows:
+                synced_codes = [w["sample_code"] for w in already_synced_rows]
+                return (
+                    RemoteWriteResult(
+                        ok=True,
+                        verified=True,
+                        synced_codes=synced_codes,
+                        message=f"经远端实时比对，{len(synced_codes)} 条记录已幂等落盘，无需重复写入。",
+                        details={
+                            "written_rows": already_synced_rows,
+                            "idempotent_skipped_codes": synced_codes,
+                            "verify_channel": "live_idempotent_skip",
+                            "format_warnings": format_warnings,
+                        },
+                    ),
+                    [],
+                    [],
+                    False,
+                )
+
+            try:
+                written_rows, dispatched = self._dispatch_plan_updates(db, live_sheets, plan_by_sheet)
+                return None, already_synced_rows, written_rows, dispatched
+            except _StageOccupancyConflictError as exc:
+                if attempt >= max_stage_retries:
+                    raise
+                logger.warning(
+                    "分表「%s」第 %d 行疑因懒加载未水合导致预检占用，等待水合稳定后重扫重规划 (%d/%d): %s",
+                    exc.sheet_name,
+                    exc.row_idx + 1,
+                    attempt + 1,
+                    max_stage_retries,
+                    exc,
+                )
+                time.sleep(0.4)
+                live_sheets[exc.sheet_name] = self._read_live_sheet_safe(
+                    db, exc.sheet_name, wait_stable=True
+                )
+
+        raise RuntimeError("远端结构化写入规划重试超限。")
+
     def write_strain_items(
         self,
         config: Dict[str, Any],
@@ -1098,62 +1246,16 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                         },
                     )
 
-                live_sheets = {tname: db.read_sheet_live(tname) for tname in target_sheets}
-                truncated_sheets = [
-                    tname for tname, live in live_sheets.items() if live.get("truncated")
-                ]
-                if truncated_sheets:
-                    return RemoteWriteResult(
-                        ok=False,
-                        failed_codes=[str(it.get("sample_code") or "") for it in items],
-                        message=(
-                            f"工作表「{', '.join(truncated_sheets)}」行数超过单次扫描上限，"
-                            "已安全中止写入以防遗漏重复编号或占位行。"
-                        ),
-                        details={
-                            "error_code": "write_failed",
-                            "truncated_sheets": truncated_sheets,
-                            "format_warnings": fmt_check["warnings"],
-                        },
-                    )
-
-                plan_by_sheet, plan_errors = plan_live_sheet_write_targets(
-                    live_sheets,
+                early_res, already_synced_rows, written_rows, dispatched = self._plan_and_dispatch_in_session(
+                    db,
                     items,
-                    sheet_name_overrides=self.sheet_name_overrides,
+                    target_sheets,
+                    fmt_check["warnings"],
                     allow_idempotent_existing=allow_idempotent_existing,
-                    already_synced_out=already_synced_rows,
                 )
-                if plan_errors:
-                    conflicts = _extract_conflict_codes_from_errors(plan_errors)
-                    return RemoteWriteResult(
-                        ok=False,
-                        failed_codes=[str(it.get("sample_code") or "") for it in items],
-                        message="; ".join(plan_errors[:3]),
-                        details={
-                            "error_code": "code_conflict" if conflicts else "write_failed",
-                            "conflict_codes": conflicts,
-                            "errors": plan_errors,
-                            "format_warnings": fmt_check["warnings"],
-                        },
-                    )
+                if early_res is not None:
+                    return early_res
 
-                if not plan_by_sheet and already_synced_rows:
-                    synced_codes = [w["sample_code"] for w in already_synced_rows]
-                    return RemoteWriteResult(
-                        ok=True,
-                        verified=True,
-                        synced_codes=synced_codes,
-                        message=f"经远端实时比对，{len(synced_codes)} 条记录已幂等落盘，无需重复写入。",
-                        details={
-                            "written_rows": already_synced_rows,
-                            "idempotent_skipped_codes": synced_codes,
-                            "verify_channel": "live_idempotent_skip",
-                            "format_warnings": fmt_check["warnings"],
-                        },
-                    )
-
-                written_rows, dispatched = self._dispatch_plan_updates(db, live_sheets, plan_by_sheet)
                 save_state = db.wait_until_saved(timeout_sec=12.0)
                 if not save_state.get("saved"):
                     save_uncertain = True

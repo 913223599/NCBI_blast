@@ -35,12 +35,25 @@ if exist "scratch\runtime_env.bat" (
     call "scratch\runtime_env.bat"
 )
 
-REM 2. Check Python VENV
+REM 2. Check Python VENV (require >=3.11 and rebuild if .venv is >=3.14 while PYTHON_EXE is <3.14 for vendor/ete4 cp313 ABI)
 if exist ".venv\Scripts\python.exe" (
+    SET "NEED_VENV_REBUILD=0"
     ".venv\Scripts\python.exe" -c "import sys; assert sys.version_info >= (3, 11)" >nul 2>&1
     if errorlevel 1 (
-        echo [WARN] Existing .venv is broken or uses unsupported Python version.
-        echo [INFO] Recreating virtual environment...
+        echo [WARN] Existing .venv is broken or uses unsupported Python version ^(<3.11^).
+        SET "NEED_VENV_REBUILD=1"
+    ) else (
+        ".venv\Scripts\python.exe" -c "import sys; assert sys.version_info < (3, 14)" >nul 2>&1
+        if errorlevel 1 (
+            "%PYTHON_EXE%" -c "import sys; assert (3, 11) <= sys.version_info < (3, 14)" >nul 2>&1
+            if not errorlevel 1 (
+                echo [WARN] Existing .venv Python ABI ^(^>=3.14^) does not match bootstrapped runtime ^(^<3.14^) for vendor/ete4.
+                SET "NEED_VENV_REBUILD=1"
+            )
+        )
+    )
+    if "!NEED_VENV_REBUILD!"=="1" (
+        echo [INFO] Recreating virtual environment .venv...
         rmdir /s /q .venv
     )
 )

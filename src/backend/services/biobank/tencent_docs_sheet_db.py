@@ -651,6 +651,73 @@ class TencentDocsSheetDBSession:
             time.sleep(0.15)
         return False
 
+    def _probe_sheet_row_signature(self, page: Any, sheet_name: str) -> Tuple[int, int, int]:
+        """探测工作表核心列已水合的非空行签名：(非空行数, 末个非空行号, 首行有效列数)。"""
+        js = """({sheetName}) => {
+            const __probeSignature = true;
+            const wm = window.SpreadsheetApp?.workbook?.worksheetManager;
+            const sh = wm?.getSheetBySheetName?.(sheetName);
+            if (!sh || !__probeSignature) return {found: false};
+            const actualRows = Number(sh.getRowCount() || 0);
+            const scanRows = Math.min(actualRows, 2000);
+            const scanCols = Math.min(Number(sh.getColCount() || 0), 8);
+            let nonEmptyRows = 0;
+            let lastRow = -1;
+            let headerCols = 0;
+            for (let r = 0; r < scanRows; r++) {
+                let rowHit = false;
+                for (let c = 0; c < scanCols; c++) {
+                    const cell = sh.getCellDataAtPosition(r, c);
+                    const rv = cell && cell.value !== undefined && cell.value !== null ? cell.value : '';
+                    const fv = cell && cell.formattedValue;
+                    const fvStr = (fv && typeof fv === 'object') ? (fv.value ?? '') : (fv ?? '');
+                    if (rv !== '' || String(fvStr).trim() !== '') {
+                        rowHit = true;
+                        if (r === 0) headerCols += 1;
+                    }
+                }
+                if (rowHit) {
+                    nonEmptyRows += 1;
+                    lastRow = r;
+                }
+            }
+            return {found: true, non_empty_rows: nonEmptyRows, last_row: lastRow, header_cols: headerCols};
+        }"""
+        res = page.evaluate(js, {"sheetName": sheet_name})
+        if not isinstance(res, dict) or not res.get("found"):
+            return (0, -1, 0)
+        raw_last_row = res.get("last_row")
+        last_row = -1 if raw_last_row is None else int(raw_last_row)
+        return (
+            int(res.get("non_empty_rows") or 0),
+            last_row,
+            int(res.get("header_cols") or 0),
+        )
+
+    def _wait_sheet_data_stable(
+        self,
+        page: Any,
+        sheet_name: str,
+        *,
+        timeout_sec: float = 4.0,
+    ) -> None:
+        """等待懒加载页签的数据模型完成异步水合，避免刚切页时只读到前几行而误判末行。"""
+        start = time.monotonic()
+        deadline = start + max(0.5, float(timeout_sec))
+        prev_sig: Optional[Tuple[int, int, int]] = None
+        same_count = 0
+        while time.monotonic() < deadline:
+            sig = self._probe_sheet_row_signature(page, sheet_name)
+            if sig == prev_sig:
+                same_count += 1
+            else:
+                same_count = 0
+                prev_sig = sig
+            # 有实数据（>1行，即超出仅表头）且连续两次探测签名稳定，或持续空表超过 1 秒则放行
+            if same_count >= 1 and (sig[0] > 1 or (time.monotonic() - start) >= 1.0):
+                return
+            time.sleep(0.25)
+
     def ensure_sheet_loaded(self, sheet_name: str, *, activate: bool = False, timeout_sec: float = 10.0) -> bool:
         """确保指定工作表已触发前端懒加载初始化；`activate=True` 时同时切换为当前视图激活页签。"""
         page = self._require_page()
@@ -660,22 +727,26 @@ class TencentDocsSheetDBSession:
         if state.get("initialized") and (not activate or state.get("is_active")):
             return True
 
+        was_uninitialized = not state.get("initialized")
         deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        ready = False
         if self._try_click_tab_bar(page, sheet_name):
-            return self._wait_sheet_ready(page, sheet_name, activate=activate, deadline=deadline)
+            ready = self._wait_sheet_ready(page, sheet_name, activate=activate, deadline=deadline)
+        else:
+            # 回退 (a): 页内 JS 直接调用 sheetApi / workbook / worksheetManager 切换目标 sheet_id
+            sheet_id = str(state.get("sheet_id") or "")
+            if self._try_activate_sheet_via_js(page, sheet_id):
+                js_deadline = min(deadline, time.monotonic() + min(2.0, float(timeout_sec) * 0.3))
+                ready = self._wait_sheet_ready(page, sheet_name, activate=activate, deadline=js_deadline)
 
-        # 回退 (a): 页内 JS 直接调用 sheetApi / workbook / worksheetManager 切换目标 sheet_id
-        sheet_id = str(state.get("sheet_id") or "")
-        if self._try_activate_sheet_via_js(page, sheet_id):
-            js_deadline = min(deadline, time.monotonic() + min(2.0, float(timeout_sec) * 0.3))
-            if self._wait_sheet_ready(page, sheet_name, activate=activate, deadline=js_deadline):
-                return True
+            # 回退 (b): 点击底栏/左下角工作表目录按钮并精确点击目标工作表菜单项
+            if not ready and self._try_activate_sheet_via_menu(page, sheet_name):
+                ready = self._wait_sheet_ready(page, sheet_name, activate=activate, deadline=deadline)
 
-        # 回退 (b): 点击底栏/左下角工作表目录按钮并精确点击目标工作表菜单项
-        if self._try_activate_sheet_via_menu(page, sheet_name):
-            return self._wait_sheet_ready(page, sheet_name, activate=activate, deadline=deadline)
-
-        return False
+        if ready and was_uninitialized and self._injected_page is None:
+            remaining = max(1.0, deadline - time.monotonic())
+            self._wait_sheet_data_stable(page, sheet_name, timeout_sec=min(4.0, remaining))
+        return ready
 
     def read_cell_live(self, sheet_name: str, row: int, col: int) -> Dict[str, Any]:
         if not self.ensure_sheet_loaded(sheet_name, activate=False):
@@ -780,10 +851,13 @@ class TencentDocsSheetDBSession:
         *,
         max_rows: Optional[int] = None,
         max_cols: int = 40,
+        wait_stable: bool = False,
     ) -> Dict[str, Any]:
         if not self.ensure_sheet_loaded(sheet_name, activate=False):
             raise RuntimeError(f"工作表「{sheet_name}」未能完成前端懒加载初始化，已中止读写以防误判空表。")
         page = self._require_page()
+        if wait_stable and self._injected_page is None:
+            self._wait_sheet_data_stable(page, sheet_name, timeout_sec=4.0)
         js = """({sheetName, maxRows, maxCols, defaultLimit, emptyStopRows}) => {
             const wm = window.SpreadsheetApp?.workbook?.worksheetManager;
             const sh = wm?.getSheetBySheetName?.(sheetName);
@@ -809,9 +883,15 @@ class TencentDocsSheetDBSession:
                         const fr = rv.formulaResult || {};
                         rv = fr.value !== undefined && fr.value !== null ? fr.value : '';
                     }
-                    const fv = cell && cell.formattedValue && cell.formattedValue.value !== undefined
-                        ? String(cell.formattedValue.value)
-                        : (rv !== '' ? String(rv) : '');
+                    const fvObj = cell ? cell.formattedValue : undefined;
+                    let fv = '';
+                    if (fvObj && typeof fvObj === 'object' && fvObj.value !== undefined && fvObj.value !== null) {
+                        fv = String(fvObj.value);
+                    } else if (fvObj !== undefined && fvObj !== null && typeof fvObj !== 'object') {
+                        fv = String(fvObj);
+                    } else if (rv !== '') {
+                        fv = String(rv);
+                    }
                     rawRow.push(rv);
                     fmtRow.push(fv);
                     if (rv !== '' || fv !== '') {

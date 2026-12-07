@@ -47,6 +47,7 @@ class TaxonomyProvider:
     _build_progress: str
     _status_code: str
     _cancel_event: threading.Event
+    _ete4_unavailable_reason: Optional[str]
 
     def __new__(cls):
         with cls._lock:
@@ -57,6 +58,7 @@ class TaxonomyProvider:
                 inst._build_progress = ""
                 inst._status_code = "idle"
                 inst._cancel_event = threading.Event()
+                inst._ete4_unavailable_reason = None
                 cls._instance = inst
         return cls._instance
 
@@ -145,6 +147,8 @@ class TaxonomyProvider:
                     "Taxonomy sqlite database is not built yet. "
                     "Trigger download or compilation first."
                 )
+            if self._ete4_unavailable_reason:
+                raise RuntimeError(self._ete4_unavailable_reason)
             try:
                 self._ensure_ete4_path()
                 from ete4.ncbi_taxonomy.ncbiquery import NCBITaxa  # type: ignore
@@ -152,7 +156,8 @@ class TaxonomyProvider:
                 self._local.ncbi = NCBITaxa(dbfile=self.db_path, update=False)
                 logger.info(f"ETE4 NCBITaxa initialized successfully using {self.db_path}.")
             except Exception as exc:
-                logger.error(f"Failed to initialize NCBITaxa: {exc}")
+                self._ete4_unavailable_reason = str(exc)
+                logger.warning("Taxonomy NCBITaxa 已降级跳过后续查询: %s", exc)
                 raise
         return self._local.ncbi
 
@@ -211,6 +216,7 @@ class TaxonomyProvider:
             self._is_building = True
             self._status_code = "building"
             self._cancel_event = threading.Event()
+            self._ete4_unavailable_reason = None
             self._build_progress = "准备中..."
 
         thread = threading.Thread(
@@ -397,6 +403,8 @@ class TaxonomyProvider:
         if not self.is_ready:
             logger.warning("Attempted taxonomy lookup, but database is not ready.")
             return []
+        if self._ete4_unavailable_reason:
+            return []
 
         try:
             if isinstance(name_or_id, str):
@@ -425,6 +433,8 @@ class TaxonomyProvider:
                 })
             return result
         except Exception as exc:
+            if self._ete4_unavailable_reason:
+                return []
             logger.error(f"Error fetching lineage for {name_or_id}: {exc}")
             return []
 

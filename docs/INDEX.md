@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 43 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 44 份子文档）。
 
 ## 目录结构
 
@@ -70,6 +70,7 @@ docs/
 - [troubleshooting/annotation_connection_fix_report.md](troubleshooting/annotation_connection_fix_report.md) — 注释流程数据库路径与引擎调度断联诊断修复报告
 - [troubleshooting/annotation_hypothetical_category_fix.md](troubleshooting/annotation_hypothetical_category_fix.md) — 注释假定蛋白分类补齐修复记录
 - [troubleshooting/ci_ruff_and_electron_dev_runner_fix_record.md](troubleshooting/ci_ruff_and_electron_dev_runner_fix_record.md) — CI Ruff 规则与 Electron dev-runner 启动修复记录
+- [troubleshooting/cross_device_sync_and_venv_abi_fix_record.md](troubleshooting/cross_device_sync_and_venv_abi_fix_record.md) — 跨设备启动 .venv ABI 自愈、WSL 误报及腾讯文档懒加载重扫修复记录
 - [troubleshooting/git_updater_conflict_recovery_fix_record.md](troubleshooting/git_updater_conflict_recovery_fix_record.md) — Git 自动更新冲突恢复机制修复记录
 - [troubleshooting/ngcs_path_py311_and_config_fix_record.md](troubleshooting/ngcs_path_py311_and_config_fix_record.md) — NGCS Python 3.11 路径解析与配置兼容修复记录
 - [troubleshooting/phage_structure_cross_device_bugfix_record.md](troubleshooting/phage_structure_cross_device_bugfix_record.md) — 噬菌体结构跨设备路径与显卡降级修复记录
