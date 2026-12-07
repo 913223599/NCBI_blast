@@ -2373,3 +2373,178 @@ def test_preservation_backfill_passage_for_legacy_batches_and_records(
         assert json.loads(solo["metadata"])["passageNumber"] == "P2"
         rec1_after = sql.execute("SELECT code_passage FROM records WHERE sample_code='HJBV0001'").fetchone()
         assert rec1_after["code_passage"] == 3
+
+
+def test_preservation_backfill_label_info_batch_and_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证通用标签遗漏信息（代数/种名/学名/日期/原编号/宿主/效价）的检测、补填、写回与打印载荷联动。"""
+    import json
+    import sqlite3
+
+    from src.backend.routes import biobank_preservation as route_mod
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.label_print.biobank_adapter import strain_records_to_label_records
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path).cleanup()
+    svc = PreservationService(db_path=db_path, sequence_db=SequenceDBManager(tmp_path / "seq.db"))
+
+    plan = svc.plan_preservation(
+        [
+            {
+                "source_module": "manual",
+                "sample_type": "Bacteria",
+                "original_code": "BAC-01",
+                "species_cn": "副溶血弧菌",
+                "species_latin": "Vibrio parahaemolyticus",
+                "country": "青岛",
+                "source": "海水",
+                "host": "对虾",
+                "passage": "P1",
+                "storage_date": "2026-12-01",
+            },
+            {
+                "source_module": "manual",
+                "sample_type": "Phage",
+                "phage_original_code": "PHG-01",
+                "original_code": "PHG-01",
+                "species_cn": "副溶血弧菌噬菌体",
+                "species_latin": "",
+                "genus_code": "HJPV",
+                "source": "海水",
+                "optimal_host_code": "HJBV0009",
+                "host": "HJBV0009",
+                "max_titer": "1e9",
+                "passage": "P1",
+                "storage_date": "2026-12-01",
+            },
+        ],
+        refresh_remote=False,
+    )
+    commit_res = svc.commit_preservation(
+        {"source_module": "manual", "sync_to_remote": False, "write_mode": "local_fallback", "items": plan["items"]}
+    )
+    batch_id = commit_res["batch"]["id"]
+
+    # 模拟遗漏关键标签字段的历史批次：细菌缺学名与代数，噬菌体缺效价与代数
+    with sqlite3.connect(db_path) as sql:
+        sql.row_factory = sqlite3.Row
+        r_bac = sql.execute("SELECT metadata FROM records WHERE sample_code='HJBV0001'").fetchone()
+        m_bac = json.loads(r_bac["metadata"] or "{}")
+        m_bac.pop("passageNumber", None)
+        m_bac.pop("speciesLatin", None)
+        sql.execute(
+            "UPDATE records SET code_passage = NULL, species = '副溶血弧菌', metadata = ? WHERE sample_code='HJBV0001'",
+            (json.dumps(m_bac, ensure_ascii=False),),
+        )
+        p_bac = sql.execute("SELECT metadata_json FROM preservation_batch_items WHERE sample_code='HJBV0001'").fetchone()
+        pm_bac = json.loads(p_bac["metadata_json"] or "{}")
+        pm_bac.pop("passageNumber", None)
+        sql.execute(
+            "UPDATE preservation_batch_items SET species_latin = '', metadata_json = ? WHERE sample_code='HJBV0001'",
+            (json.dumps(pm_bac, ensure_ascii=False),),
+        )
+
+        r_phg = sql.execute("SELECT metadata FROM records WHERE sample_code='HJPV0001'").fetchone()
+        m_phg = json.loads(r_phg["metadata"] or "{}")
+        m_phg.pop("passageNumber", None)
+        m_phg.pop("maxTiter", None)
+        sql.execute(
+            "UPDATE records SET code_passage = NULL, metadata = ? WHERE sample_code='HJPV0001'",
+            (json.dumps(m_phg, ensure_ascii=False),),
+        )
+        p_phg = sql.execute("SELECT metadata_json FROM preservation_batch_items WHERE sample_code='HJPV0001'").fetchone()
+        pm_phg = json.loads(p_phg["metadata_json"] or "{}")
+        pm_phg.pop("passageNumber", None)
+        pm_phg.pop("maxTiter", None)
+        sql.execute(
+            "UPDATE preservation_batch_items SET metadata_json = ? WHERE sample_code='HJPV0001'",
+            (json.dumps(pm_phg, ensure_ascii=False),),
+        )
+        sql.execute(
+            "INSERT INTO records (id, name, species, sample_type, sample_code, code_genus, code_serial, collection_date, metadata) "
+            "VALUES ('legacy_lbl_1', 'HJBV0088', '溶藻弧菌', 'Bacteria', 'HJBV0088', 'HJBV', 88, '2026-11-20', '{\"storageDate\": \"2026-11-20\"}')"
+        )
+        sql.commit()
+
+    batches = svc.list_batches()
+    assert batches[0]["missing_info_count"] == 2
+    assert set(["代数", "学名", "效价"]).issubset(set(batches[0]["missing_fields_summary"]))
+
+    monkeypatch.setattr(route_mod, "_get_preservation_service", lambda: svc)
+    app = FastAPI()
+    app.include_router(route_mod.router)
+    client = TestClient(app)
+
+    r_info = client.post(
+        f"/api/biobank/preservation/batches/{batch_id}/label-info",
+        json={
+            "fields": {"passage": "P1", "storage_date": "2026-12-08"},
+            "only_missing": True,
+            "item_updates": {
+                "HJBV0001": {"species_latin": "Vibrio parahaemolyticus"},
+                "HJPV0001": {"max_titer": "2e10", "host": "HJBV0001"},
+            },
+        },
+    )
+    assert r_info.status_code == 200
+    payload_jobs = r_info.json()["label_print_payload"]["jobs"]
+    assert payload_jobs[0]["passage"] == "P1"
+    assert payload_jobs[0]["species_latin"] == "Vibrio parahaemolyticus"
+    assert payload_jobs[0]["storage_date"] == "2026-12-01"
+    assert payload_jobs[1]["passage"] == "P1"
+    assert payload_jobs[1]["max_titer"] == "2e10"
+    assert payload_jobs[1]["host"] == "HJBV0001"
+
+    assert svc.list_batches()[0]["missing_info_count"] == 0
+    assert svc.list_batches()[0]["missing_fields_summary"] == []
+
+    with sqlite3.connect(db_path) as sql:
+        sql.row_factory = sqlite3.Row
+        bac_row = sql.execute("SELECT * FROM records WHERE sample_code='HJBV0001'").fetchone()
+        phg_row = sql.execute("SELECT * FROM records WHERE sample_code='HJPV0001'").fetchone()
+        assert bac_row["code_passage"] == 1
+        bac_meta = json.loads(bac_row["metadata"])
+        assert bac_meta["passageNumber"] == "P1"
+        assert bac_meta["speciesLatin"] == "Vibrio parahaemolyticus"
+        assert json.loads(phg_row["metadata"])["maxTiter"] == "2e10"
+
+        adapted = strain_records_to_label_records([dict(bac_row)], expand_tubes=False)
+        assert adapted[0]["latin_name"] == "Vibrio parahaemolyticus"
+        assert adapted[0]["passage"] == "P1"
+
+    # 测试按选定记录及全库缺失回填接口（only_missing=True 不覆写已有 collection_date='2026-11-20'）
+    r_sel = client.post(
+        "/api/biobank/preservation/records/backfill-label-info",
+        json={
+            "scope": "selected",
+            "sample_codes": ["HJBV0088"],
+            "fields": {"species_latin": "Vibrio alginolyticus", "storage_date": "2026-12-08"},
+            "only_missing": True,
+        },
+    )
+    assert r_sel.status_code == 200
+    assert r_sel.json()["updated_records"] == 1
+
+    r_all = client.post(
+        "/api/biobank/preservation/records/backfill-label-info",
+        json={
+            "scope": "all_missing",
+            "fields": {"passage": "P2"},
+            "only_missing": True,
+        },
+    )
+    assert r_all.status_code == 200
+    assert r_all.json()["updated_records"] == 1
+
+    with sqlite3.connect(db_path) as sql:
+        sql.row_factory = sqlite3.Row
+        leg = sql.execute("SELECT * FROM records WHERE id='legacy_lbl_1'").fetchone()
+        assert leg["collection_date"] == "2026-11-20"
+        assert leg["code_passage"] == 2
+        leg_meta = json.loads(leg["metadata"])
+        assert leg_meta["speciesLatin"] == "Vibrio alginolyticus"
+        assert leg_meta["passageNumber"] == "P2"

@@ -53,7 +53,7 @@ export function splitSpeciesCnLatin(
   }
 }
 
-function buildPhageSubtitle(params: {
+export function buildPhageSubtitle(params: {
   host: string
   titer: string
   phageOriginalCode: string
@@ -222,7 +222,11 @@ export function strainRecordsToLabelRecords(
     const sampleCode = String(row.sampleCode || row.name || row.accession || '').trim()
     const sampleType = resolveRecordSampleType(row.sampleType, sampleCode)
     const isPhage = isPhageType(sampleType)
-    const { cn, latin: rawLatin } = splitSpeciesCnLatin(row.species || '')
+    const { cn, latin: rawLatin } = splitSpeciesCnLatin(
+      row.species || '',
+      String(meta.speciesCn || ''),
+      String(meta.speciesLatin || '')
+    )
     const rawName = String(row.name || '').trim()
     const displayName = cn || (rawName && rawName !== sampleCode ? rawName : '') || rawLatin || sampleCode
     const cleanLatin = rawLatin && rawLatin !== displayName ? rawLatin : ''

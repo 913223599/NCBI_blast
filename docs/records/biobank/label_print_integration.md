@@ -74,3 +74,19 @@
 - **本次影响面全栈验证结果**：
   - 后端：`ruff check`、`C901 <= 25`、`npx pyright`（0 errors, 0 warnings）及 `.\.venv\Scripts\python.exe -m pytest tests/test_biobank_preservation_workflow.py tests/test_biobank_label_print.py tests/test_tencent_docs_sheet_db.py -q`（`67 passed`）全部通过。
   - 前端：`eslint`（0 errors, 0 warnings）、`npx vitest run src/views/Strain/__tests__/preservationWorkbench.test.ts src/views/Strain/__tests__/labelPrintModule.test.ts`（2 个套件共 `31 passed`）及 `npm run build`（`vue-tsc -b && vite build`）均通过。
+
+## 8. 补填代数升级为通用标签遗漏信息补填
+
+- **背景与目标**：在保留 `v2.7.14` 传代代数必填与补填能力基础上，将「补填代数」升级为面向全标签字段的「补填信息」，支持补填任意打印标签所遗漏的核心信息（细菌与通用字段：代数 `passage`、种名 `species_cn`、拉丁学名 `species_latin`、冻存日期 `storage_date`、原编号 `original_code`；噬菌体附加字段：宿主菌 `host`、效价 `max_titer`），并保证双写持久化（`preservation_batch_items` + `records`）与向后兼容，禁止伪造默认值。
+- **后端服务与路由改造**：
+  - `src/backend/services/biobank/preservation_service.py`：引入 `_LABEL_INFO_FIELD_ALIASES`、`_normalize_label_info_patch`、`_resolve_label_info_patches`、`_inspect_batch_item_missing_label_fields`、`_build_combined_item_patch`（合并统一字段与逐株覆盖为单次写库更新，避免快照覆盖）、`update_batch_label_info` 与 `backfill_records_label_info`；`list_batches` 增补 `missing_info_count` 与 `missing_fields_summary`。
+  - `src/backend/routes/biobank_preservation.py`：新增 `BatchLabelInfoUpdateRequest`、`RecordsLabelInfoBackfillRequest` 及接口 `POST /batches/{batch_id}/label-info`、`POST /records/backfill-label-info`，保持原有 `passage` 接口兼容。
+  - `src/backend/services/biobank/label_print/biobank_adapter.py`：`strain_records_to_label_records` 增加 `meta.get("speciesCn")` / `meta.get("speciesLatin")` 兜底解析。
+- **前端桥接、工作台与快捷打印确认弹窗升级**：
+  - `src/web-next/src/bridge/domains/biobankPreservation.ts`：扩展批次与明细类型，新增 `LabelInfoPatchFields` 及 `updatePreservationBatchLabelInfo`、`backfillStrainLabelInfo` 桥接调用。
+  - `src/web-next/src/views/Strain/modules/catalog/composables/usePreservationWorkbench.ts` 与 `PreservationWorkbenchModal.vue`：Tab 2 顶部「过往项目信息补填」增设冻存日期与代数批量补填；列表「缺代数」升级为「缺信息 / 补填信息」并支持展开内联批次标签信息补填面板（支持批量填充、逐株编辑、保存与保存并打印）。
+  - `src/web-next/src/views/Strain/modules/labelPrint/engine/recordMapper.ts` 与 `src/components/strain/LabelPrintQuickModal.vue`：导出 `buildPhageSubtitle` 并联动噬菌体副标题；快捷打印确认弹窗检测缺失标签字段摘要，支持一键补填代数与「逐条补填遗漏信息」表内编辑（样本名称、拉丁学名、原编号、宿主菌、效价、代数、日期），保存后实时重绘双列预览并写回后端数据库。
+- **测试补齐与门禁验证**：
+  - 新增/更新 `tests/test_biobank_preservation_workflow.py`（`test_preservation_backfill_label_info_batch_and_records`）、`src/web-next/src/views/Strain/__tests__/preservationWorkbench.test.ts`、`src/web-next/src/views/Strain/__tests__/labelPrintModule.test.ts`。
+  - 后端门禁：`ruff check` 通过、`ruff check --select C901 --config "lint.mccabe.max-complexity=25"` 通过、`npx pyright`（0 errors, 0 warnings, 0 informations）通过、`.\.venv\Scripts\python.exe -m pytest tests/test_biobank_preservation_workflow.py tests/test_biobank_label_print.py tests/test_tencent_docs_sheet_db.py -q`（`68 passed in 24.83s`）通过。
+  - 前端门禁：`eslint` 通过、`npx vitest run src/views/Strain/__tests__/preservationWorkbench.test.ts src/views/Strain/__tests__/labelPrintModule.test.ts`（2 个文件共 `31 passed`）通过、`npm run build`（`vue-tsc -b && vite build`，耗时 `35.04s`）构建成功。

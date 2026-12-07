@@ -111,6 +111,21 @@ class RecordsPassageBackfillRequest(BaseModel):
     item_passages: Optional[Dict[str, str]] = None
 
 
+class BatchLabelInfoUpdateRequest(BaseModel):
+    fields: Dict[str, str] = Field(default_factory=dict)
+    only_missing: bool = True
+    item_updates: Optional[Dict[str, Dict[str, str]]] = None
+
+
+class RecordsLabelInfoBackfillRequest(BaseModel):
+    fields: Dict[str, str] = Field(default_factory=dict)
+    only_missing: bool = True
+    scope: str = "selected"
+    sample_codes: Optional[List[str]] = None
+    record_ids: Optional[List[str]] = None
+    item_updates: Optional[Dict[str, Dict[str, str]]] = None
+
+
 class ClaimLegacyRequest(BaseModel):
     freezer_id: str
     shelf_id: str
@@ -295,6 +310,57 @@ async def update_preservation_batch_passage(
             passage=req.passage,
             only_missing=req.only_missing,
             item_passages=req.item_passages,
+        )
+        from .strains import invalidate_cache
+
+        invalidate_cache()
+        await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
+        return res
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/batches/{batch_id}/label-info")
+async def update_preservation_batch_label_info(
+    batch_id: str,
+    req: BatchLabelInfoUpdateRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        res = await run_in_threadpool(
+            svc.update_batch_label_info,
+            batch_id,
+            fields=req.fields,
+            only_missing=req.only_missing,
+            item_updates=req.item_updates,
+        )
+        from .strains import invalidate_cache
+
+        invalidate_cache()
+        await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
+        return res
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/records/backfill-label-info")
+async def backfill_records_label_info(
+    req: RecordsLabelInfoBackfillRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    svc = _get_preservation_service()
+    try:
+        res = await run_in_threadpool(
+            svc.backfill_records_label_info,
+            fields=req.fields,
+            only_missing=req.only_missing,
+            scope=req.scope,
+            sample_codes=req.sample_codes,
+            record_ids=req.record_ids,
+            item_updates=req.item_updates,
         )
         from .strains import invalidate_cache
 

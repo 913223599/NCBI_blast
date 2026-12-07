@@ -331,6 +331,8 @@ export interface PreservationBatchRecord {
   synced_items: number
   failed_items: number
   missing_passage_count?: number
+  missing_info_count?: number
+  missing_fields_summary?: string[]
   print_status: string
   remote_error?: string | null
   tsv_by_sheet: Record<string, string>
@@ -346,6 +348,7 @@ export interface PreservationBatchItemRecord extends PreservationPlanItem {
   remote_status: string
   print_status: string
   error_message?: string | null
+  metadata?: Record<string, unknown>
 }
 
 export interface PreservationRemoteResult {
@@ -381,6 +384,16 @@ export interface PreservationCommitResponse {
   remote_result?: PreservationRemoteResult | null
   success?: boolean
   error?: string
+}
+
+export interface LabelInfoPatchFields {
+  passage?: string
+  species_cn?: string
+  species_latin?: string
+  storage_date?: string
+  original_code?: string
+  host?: string
+  max_titer?: string
 }
 
 export interface BatchPassageUpdateResponse {
@@ -587,6 +600,34 @@ export const biobankPreservationDomain = {
   }): Promise<RecordsPassageBackfillResponse> {
     return await apiPost<RecordsPassageBackfillResponse>(
       '/api/biobank/preservation/records/backfill-passage',
+      payload
+    )
+  },
+
+  async updatePreservationBatchLabelInfo(
+    batchId: string,
+    payload: {
+      fields?: LabelInfoPatchFields
+      only_missing?: boolean
+      item_updates?: Record<string, LabelInfoPatchFields>
+    }
+  ): Promise<BatchPassageUpdateResponse> {
+    return await apiPost<BatchPassageUpdateResponse>(
+      `/api/biobank/preservation/batches/${encodeURIComponent(batchId)}/label-info`,
+      payload
+    )
+  },
+
+  async backfillStrainLabelInfo(payload: {
+    fields?: LabelInfoPatchFields
+    only_missing?: boolean
+    scope?: 'selected' | 'all_batches' | 'all_missing'
+    sample_codes?: string[]
+    record_ids?: string[]
+    item_updates?: Record<string, LabelInfoPatchFields>
+  }): Promise<RecordsPassageBackfillResponse> {
+    return await apiPost<RecordsPassageBackfillResponse>(
+      '/api/biobank/preservation/records/backfill-label-info',
       payload
     )
   },

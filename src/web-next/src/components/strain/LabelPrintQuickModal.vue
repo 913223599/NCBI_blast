@@ -13,11 +13,13 @@ import type {
   LabelTemplate,
   PrinterInfo,
 } from '../../bridge/domains/biobankLabelPrint'
+import type { LabelInfoPatchFields } from '../../bridge/domains/biobankPreservation'
 import { useAppStore } from '../../stores/app'
 import { useStrainStore } from '../../stores/strain'
-import { pickDefaultLabelTemplateId } from '../../stores/strain/sampleTypeUtils'
+import { isPhageType, pickDefaultLabelTemplateId } from '../../stores/strain/sampleTypeUtils'
 import { safeCloseDialog, safeShowModal } from '../../utils/dialogHelper'
 import { shouldSubmitOnEnter } from '../../utils/ime'
+import { formatTiterScientific } from '../../utils/titerFormat'
 import {
   BUILTIN_MEDIA_SPECS,
   computeLabelSpecDots,
@@ -30,6 +32,7 @@ import {
   renderLabelCanvas,
 } from '../../views/Strain/modules/labelPrint/engine/canvasRenderer'
 import {
+  buildPhageSubtitle,
   expandLabelCopies,
   formatPassageLabel,
   pairLabelRecords,
@@ -60,7 +63,7 @@ const resolvedLatinMap = ref<Record<string, string>>({})
 const queriedLatinKeys = new Set<string>()
 const batchPassageInput = ref('')
 const savingPassage = ref(false)
-const passageOverrides = ref<Record<string, string>>({})
+const fieldOverrides = ref<Record<string, Partial<LabelPrintRecord>>>({})
 
 const stored = loadStoredPrintSettings()
 const selectedPrinter = ref(stored.printerName)
@@ -120,36 +123,78 @@ function getRecordOverrideKey(rec: LabelPrintRecord, idx: number): string {
 
 const effectiveRecords = computed<LabelPrintRecord[]>(() => {
   const map = resolvedLatinMap.value
-  const overrides = passageOverrides.value
+  const overrides = fieldOverrides.value
   return rawEffectiveRecords.value.map((rec, idx) => {
     const ovKey = getRecordOverrideKey(rec, idx)
-    const hasOverride = Object.prototype.hasOwnProperty.call(overrides, ovKey)
-    const nextPassage = hasOverride ? overrides[ovKey] : rec.passage
-    const cnName = String(rec.name || '').trim()
-    const resolvedLatin = !String(rec.latin_name || '').trim() && cnName ? map[cnName] || '' : ''
-    if (!hasOverride && !resolvedLatin) {
+    const patch = overrides[ovKey]
+    const nextName = patch && patch.name !== undefined ? String(patch.name) : rec.name
+    const cnKey = String(nextName || '').trim()
+    const rawPatchLatin = patch && patch.latin_name !== undefined ? String(patch.latin_name) : undefined
+    const baseLatin = rawPatchLatin !== undefined ? rawPatchLatin : String(rec.latin_name || '')
+    const resolvedLatin = !baseLatin.trim() && cnKey ? map[cnKey] || '' : ''
+    const nextLatin = resolvedLatin || baseLatin
+    if (!patch && !resolvedLatin) {
       return rec
     }
-    return {
+    const merged: LabelPrintRecord = {
       ...rec,
-      ...(hasOverride ? { passage: nextPassage } : {}),
-      ...(resolvedLatin ? { latin_name: resolvedLatin } : {}),
+      ...(patch || {}),
+      name: nextName,
+      title: nextName,
+      latin_name: nextLatin,
     }
+    if (isPhageType(merged.sample_type)) {
+      const nextSub = buildPhageSubtitle({
+        host: String(merged.host || ''),
+        titer: String(merged.titer || ''),
+        phageOriginalCode: String(merged.phage_original_code || merged.original_code || ''),
+        speciesLatin: nextLatin,
+      })
+      merged.subtitle = nextSub
+      if (!nextLatin.trim() && nextSub) {
+        merged.latin_name = nextSub
+      }
+    }
+    return merged
   })
 })
+
+const hasPhageRecords = computed(() =>
+  effectiveRecords.value.some((rec) => isPhageType(rec.sample_type))
+)
 
 const missingPassageCount = computed(() =>
   effectiveRecords.value.filter((rec) => !String(rec.passage || '').trim()).length
 )
 
-const missingPassageSampleCount = computed(() => {
-  const keys = new Set<string>()
+const missingInfoSummary = computed<{ sampleCount: number; labelCount: number; fieldLabels: string[] }>(() => {
+  const sampleKeys = new Set<string>()
+  const fieldSet = new Set<string>()
+  let labelCount = 0
   effectiveRecords.value.forEach((rec, idx) => {
-    if (!String(rec.passage || '').trim()) {
-      keys.add(getRecordOverrideKey(rec, idx))
+    const missing: string[] = []
+    if (!String(rec.passage || '').trim()) missing.push('代数')
+    if (!String(rec.name || '').trim()) missing.push('种名')
+    if (isPhageType(rec.sample_type)) {
+      if (!String(rec.phage_original_code || rec.original_code || '').trim()) missing.push('原编号')
+      if (!String(rec.host || '').trim()) missing.push('宿主菌')
+      if (!String(rec.titer || '').trim()) missing.push('效价')
+    } else if (!String(rec.latin_name || '').trim()) {
+      missing.push('学名')
+    }
+    if (!String(rec.date || '').trim()) missing.push('日期')
+    if (missing.length > 0) {
+      labelCount += 1
+      sampleKeys.add(getRecordOverrideKey(rec, idx))
+      missing.forEach((lbl) => fieldSet.add(lbl))
     }
   })
-  return keys.size
+  const order = ['代数', '种名', '学名', '原编号', '宿主菌', '效价', '日期']
+  return {
+    sampleCount: sampleKeys.size,
+    labelCount,
+    fieldLabels: order.filter((lbl) => fieldSet.has(lbl)),
+  }
 })
 
 async function enrichMissingLatinNames(records: LabelPrintRecord[]): Promise<void> {
@@ -233,7 +278,7 @@ async function initModalData(): Promise<void> {
   lastResultMsg.value = null
   currentPage.value = 0
   batchPassageInput.value = ''
-  passageOverrides.value = {}
+  fieldOverrides.value = {}
   const ctx = strainStore.labelPrintContext
   if (ctx?.suggestedTemplateId) {
     selectedTemplateId.value = ctx.suggestedTemplateId
@@ -293,7 +338,7 @@ watch(rawEffectiveRecords, (records) => {
 })
 
 watch(
-  [currentPage, selectedTemplateId, selectedSpecId, layoutMode, repeatMode, copies, expandTubes, pairs, passageOverrides],
+  [currentPage, selectedTemplateId, selectedSpecId, layoutMode, repeatMode, copies, expandTubes, pairs, fieldOverrides],
   async () => {
     if (currentPage.value >= pairs.value.length) {
       currentPage.value = Math.max(0, pairs.value.length - 1)
@@ -303,23 +348,35 @@ watch(
   }
 )
 
-async function persistPassagesToDatabase(opts: {
-  passage?: string
+type EditableLabelField = 'name' | 'latin_name' | 'original_code' | 'host' | 'titer' | 'passage' | 'date'
+
+const LABEL_FIELD_TO_BACKEND: Record<EditableLabelField, keyof LabelInfoPatchFields> = {
+  name: 'species_cn',
+  latin_name: 'species_latin',
+  original_code: 'original_code',
+  host: 'host',
+  titer: 'max_titer',
+  passage: 'passage',
+  date: 'storage_date',
+}
+
+async function persistLabelInfoToDatabase(opts: {
+  fields?: LabelInfoPatchFields
   onlyMissing: boolean
-  itemPassages?: Record<string, string>
+  itemUpdates?: Record<string, LabelInfoPatchFields>
   targetRecords: LabelPrintRecord[]
 }): Promise<boolean> {
   const ctx = strainStore.labelPrintContext
   const bridge = getBridge()
   const batchId = ctx?.preservationBatchId ? String(ctx.preservationBatchId).trim() : ''
-  if (batchId && typeof bridge.updatePreservationBatchPassage === 'function') {
-    const res = await bridge.updatePreservationBatchPassage(batchId, {
-      ...(opts.passage ? { passage: opts.passage } : {}),
+  if (batchId && typeof bridge.updatePreservationBatchLabelInfo === 'function') {
+    const res = await bridge.updatePreservationBatchLabelInfo(batchId, {
+      ...(opts.fields ? { fields: opts.fields } : {}),
       only_missing: opts.onlyMissing,
-      ...(opts.itemPassages ? { item_passages: opts.itemPassages } : {}),
+      ...(opts.itemUpdates ? { item_updates: opts.itemUpdates } : {}),
     })
     if (res?.error || res?.ok === false) {
-      appStore.showNotification(`回写批次传代代数失败: ${res?.error || '操作未完成'}`, 'error')
+      appStore.showNotification(`回写批次标签信息失败: ${res?.error || '操作未完成'}`, 'error')
       return false
     }
     if (ctx && res.label_print_payload) {
@@ -346,17 +403,17 @@ async function persistPassagesToDatabase(opts: {
         .map((row) => row.id)
         .filter(Boolean)
     : []
-  if ((targetCodes.length > 0 || rawRecordIds.length > 0) && typeof bridge.backfillStrainPassage === 'function') {
-    const res = await bridge.backfillStrainPassage({
-      ...(opts.passage ? { passage: opts.passage } : {}),
+  if ((targetCodes.length > 0 || rawRecordIds.length > 0) && typeof bridge.backfillStrainLabelInfo === 'function') {
+    const res = await bridge.backfillStrainLabelInfo({
+      ...(opts.fields ? { fields: opts.fields } : {}),
       only_missing: opts.onlyMissing,
       scope: 'selected',
       sample_codes: targetCodes,
       record_ids: rawRecordIds,
-      ...(opts.itemPassages ? { item_passages: opts.itemPassages } : {}),
+      ...(opts.itemUpdates ? { item_updates: opts.itemUpdates } : {}),
     })
     if (res?.error || res?.ok === false) {
-      appStore.showNotification(`回写台账传代代数失败: ${res?.error || '操作未完成'}`, 'error')
+      appStore.showNotification(`回写台账标签信息失败: ${res?.error || '操作未完成'}`, 'error')
       return false
     }
     void strainStore.initFromDatabase(true)
@@ -378,15 +435,16 @@ async function applyQuickPassage(onlyMissing: boolean): Promise<void> {
     appStore.showNotification('当前待打印记录均已包含传代代数', 'info')
     return
   }
-  const nextOverrides = { ...passageOverrides.value }
+  const nextOverrides = { ...fieldOverrides.value }
   for (const { rec, idx } of targetPairs) {
-    nextOverrides[getRecordOverrideKey(rec, idx)] = normalized
+    const key = getRecordOverrideKey(rec, idx)
+    nextOverrides[key] = { ...(nextOverrides[key] || {}), passage: normalized }
   }
-  passageOverrides.value = nextOverrides
+  fieldOverrides.value = nextOverrides
   savingPassage.value = true
   try {
-    const saved = await persistPassagesToDatabase({
-      passage: normalized,
+    const saved = await persistLabelInfoToDatabase({
+      fields: { passage: normalized },
       onlyMissing,
       targetRecords: targetPairs.map((p) => p.rec),
     })
@@ -401,22 +459,39 @@ async function applyQuickPassage(onlyMissing: boolean): Promise<void> {
   }
 }
 
-async function handleRowPassageChange(rec: LabelPrintRecord, idx: number, rawVal: string): Promise<void> {
-  const normalized = formatPassageLabel(rawVal)
+async function handleRowFieldChange(
+  rec: LabelPrintRecord,
+  idx: number,
+  fieldKey: EditableLabelField,
+  rawVal: string
+): Promise<void> {
+  let cleanVal = String(rawVal ?? '').trim()
+  if (fieldKey === 'passage') {
+    cleanVal = formatPassageLabel(cleanVal)
+  } else if (fieldKey === 'titer' && cleanVal) {
+    cleanVal = formatTiterScientific(cleanVal)
+  }
   const key = getRecordOverrideKey(rec, idx)
-  passageOverrides.value = {
-    ...passageOverrides.value,
-    [key]: normalized,
+  const prevPatch = fieldOverrides.value[key] || {}
+  const nextPatch: Partial<LabelPrintRecord> = {
+    ...prevPatch,
+    [fieldKey]: cleanVal,
+    ...(fieldKey === 'original_code' && isPhageType(rec.sample_type) ? { phage_original_code: cleanVal } : {}),
+  }
+  fieldOverrides.value = {
+    ...fieldOverrides.value,
+    [key]: nextPatch,
   }
   const vialId = String(rec.vial_id || '').trim().toUpperCase()
-  if (!normalized || !vialId) {
+  if (!cleanVal || !vialId) {
     return
   }
+  const backendField = LABEL_FIELD_TO_BACKEND[fieldKey]
   savingPassage.value = true
   try {
-    await persistPassagesToDatabase({
+    await persistLabelInfoToDatabase({
       onlyMissing: false,
-      itemPassages: { [vialId]: normalized },
+      itemUpdates: { [vialId]: { [backendField]: cleanVal } },
       targetRecords: [rec],
     })
   } finally {
@@ -615,18 +690,18 @@ async function handleConfirmPrint(): Promise<void> {
           </div>
         </div>
 
-        <!-- 缺失代数便捷补填与持久化回写条 -->
+        <!-- 遗漏标签信息便捷补填与持久化回写条 -->
         <div
           class="qp-passage-bar"
-          :class="{ 'has-missing': missingPassageCount > 0 }"
+          :class="{ 'has-missing': missingInfoSummary.labelCount > 0 }"
           data-testid="qp-passage-backfill-bar"
         >
           <span class="qp-passage-hint">
-            <template v-if="missingPassageCount > 0">
-              检测到 {{ missingPassageSampleCount }} 株（{{ missingPassageCount }} 张）缺少传代代数，可直接补填并保存回本地库：
+            <template v-if="missingInfoSummary.labelCount > 0">
+              检测到 {{ missingInfoSummary.sampleCount }} 株缺少标签信息（{{ missingInfoSummary.fieldLabels.join('、') }}），可直接补填并保存回本地库：
             </template>
             <template v-else>
-              传代代数统一调整（同步更新预览与本地库）：
+              标签信息快捷补填与修正（同步更新预览与本地库）：
             </template>
           </span>
           <div class="qp-passage-actions">
@@ -646,7 +721,7 @@ async function handleConfirmPrint(): Promise<void> {
               data-testid="qp-apply-missing-passage-btn"
               @click="applyQuickPassage(true)"
             >
-              {{ savingPassage ? '保存中...' : '补填缺失项并保存' }}
+              {{ savingPassage ? '保存中...' : '补填缺失代数并保存' }}
             </button>
             <button
               type="button"
@@ -655,7 +730,15 @@ async function handleConfirmPrint(): Promise<void> {
               data-testid="qp-apply-all-passage-btn"
               @click="applyQuickPassage(false)"
             >
-              统一设为全部并保存
+              统一设全部代数并保存
+            </button>
+            <button
+              type="button"
+              class="wb-btn-outline"
+              data-testid="qp-toggle-edit-details-btn"
+              @click="showDetails = !showDetails"
+            >
+              {{ showDetails ? '收起逐条编辑' : '逐条补填遗漏信息' }}
             </button>
           </div>
         </div>
@@ -729,7 +812,12 @@ async function handleConfirmPrint(): Promise<void> {
               <tr>
                 <th>#</th>
                 <th>样本名称</th>
-                <th>学名 / 宿主与效价</th>
+                <th>拉丁学名</th>
+                <th>原编号</th>
+                <template v-if="hasPhageRecords">
+                  <th>宿主菌</th>
+                  <th>效价</th>
+                </template>
                 <th>编号</th>
                 <th>孔位</th>
                 <th>代数</th>
@@ -740,22 +828,88 @@ async function handleConfirmPrint(): Promise<void> {
             <tbody>
               <tr v-for="(rec, idx) in effectiveRecords.slice(0, 100)" :key="`${rec.vial_id}-${idx}`">
                 <td>{{ idx + 1 }}</td>
-                <td>{{ rec.name }}</td>
-                <td>{{ rec.subtitle || rec.latin_name || '-' }}</td>
+                <td>
+                  <input
+                    :value="rec.name || ''"
+                    class="wb-input qp-row-text-in"
+                    :class="{ 'qp-cell-missing': !String(rec.name || '').trim() }"
+                    placeholder="中文种名"
+                    aria-label="样本名称"
+                    :data-testid="`qp-row-name-${idx}`"
+                    @change="handleRowFieldChange(rec, idx, 'name', ($event.target as HTMLInputElement).value)"
+                  />
+                </td>
+                <td>
+                  <input
+                    :value="rec.latin_name || ''"
+                    class="wb-input qp-row-text-in"
+                    :class="{ 'qp-cell-missing': !isPhageType(rec.sample_type) && !String(rec.latin_name || '').trim() }"
+                    placeholder="拉丁学名"
+                    aria-label="拉丁学名"
+                    :data-testid="`qp-row-latin-${idx}`"
+                    @change="handleRowFieldChange(rec, idx, 'latin_name', ($event.target as HTMLInputElement).value)"
+                  />
+                </td>
+                <td>
+                  <input
+                    :value="rec.phage_original_code || rec.original_code || ''"
+                    class="wb-input qp-row-mini-in"
+                    :class="{ 'qp-cell-missing': isPhageType(rec.sample_type) && !String(rec.phage_original_code || rec.original_code || '').trim() }"
+                    placeholder="原编号"
+                    aria-label="原编号"
+                    :data-testid="`qp-row-orig-${idx}`"
+                    @change="handleRowFieldChange(rec, idx, 'original_code', ($event.target as HTMLInputElement).value)"
+                  />
+                </td>
+                <template v-if="hasPhageRecords">
+                  <td>
+                    <input
+                      :value="rec.host || ''"
+                      class="wb-input qp-row-mini-in"
+                      :class="{ 'qp-cell-missing': isPhageType(rec.sample_type) && !String(rec.host || '').trim() }"
+                      placeholder="宿主菌"
+                      aria-label="宿主菌"
+                      :data-testid="`qp-row-host-${idx}`"
+                      @change="handleRowFieldChange(rec, idx, 'host', ($event.target as HTMLInputElement).value)"
+                    />
+                  </td>
+                  <td>
+                    <input
+                      :value="rec.titer || ''"
+                      class="wb-input qp-row-mini-in"
+                      :class="{ 'qp-cell-missing': isPhageType(rec.sample_type) && !String(rec.titer || '').trim() }"
+                      placeholder="效价"
+                      aria-label="效价"
+                      :data-testid="`qp-row-titer-${idx}`"
+                      @change="handleRowFieldChange(rec, idx, 'titer', ($event.target as HTMLInputElement).value)"
+                    />
+                  </td>
+                </template>
                 <td class="mono">{{ rec.vial_id }}</td>
                 <td class="mono">{{ rec.location || '-' }}</td>
                 <td>
                   <input
                     :value="rec.passage || ''"
                     class="wb-input qp-row-passage-in"
+                    :class="{ 'qp-cell-missing': !String(rec.passage || '').trim() }"
                     placeholder="如 P1"
                     aria-label="标签传代代数"
                     :data-testid="`qp-row-passage-${idx}`"
-                    @change="handleRowPassageChange(rec, idx, ($event.target as HTMLInputElement).value)"
+                    @change="handleRowFieldChange(rec, idx, 'passage', ($event.target as HTMLInputElement).value)"
                   />
                 </td>
                 <td>{{ rec.tube_order || '-' }}</td>
-                <td>{{ rec.date || '-' }}</td>
+                <td>
+                  <input
+                    :value="rec.date || ''"
+                    class="wb-input qp-row-date-in"
+                    :class="{ 'qp-cell-missing': !String(rec.date || '').trim() }"
+                    placeholder="YYYY-MM-DD"
+                    aria-label="冻存日期"
+                    :data-testid="`qp-row-date-${idx}`"
+                    @change="handleRowFieldChange(rec, idx, 'date', ($event.target as HTMLInputElement).value)"
+                  />
+                </td>
               </tr>
             </tbody>
           </table>
@@ -900,6 +1054,25 @@ async function handleConfirmPrint(): Promise<void> {
   padding: 3px 6px;
   font-size: 0.74rem;
   text-align: center;
+}
+.qp-row-text-in {
+  width: 112px;
+  padding: 3px 6px;
+  font-size: 0.74rem;
+}
+.qp-row-mini-in {
+  width: 82px;
+  padding: 3px 6px;
+  font-size: 0.74rem;
+}
+.qp-row-date-in {
+  width: 96px;
+  padding: 3px 6px;
+  font-size: 0.74rem;
+}
+.qp-cell-missing {
+  border-color: #f59e0b;
+  background: #fffbeb;
 }
 .preview-stage {
   border: 1px solid #e2e8f0;

@@ -9,6 +9,7 @@ import type { BiobankConnectorRecord } from '../../../../../bridge/domains/bioba
 import type {
   FreezerBindingOption,
   GenusRuleItem,
+  LabelInfoPatchFields,
   LabelPrintPayload,
   ManualPhysicalBindingSpec,
   MissingRemoteSheetInfo,
@@ -129,7 +130,48 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
   const lastCommitResult = ref<PreservationCommitResponse | null>(null)
   const batches = ref<PreservationBatchRecord[]>([])
   const historyBackfillPassage = ref('')
+  const historyBackfillDate = ref('')
   const backfillingPassageKey = ref('')
+  const batchInfoEditor = reactive<{
+    visible: boolean
+    loading: boolean
+    saving: boolean
+    batchId: string
+    hasPhage: boolean
+    bulk: {
+      passage: string
+      storage_date: string
+      species_latin: string
+      host: string
+      max_titer: string
+    }
+    rows: Array<{
+      sample_code: string
+      sample_type: string
+      species_cn: string
+      species_latin: string
+      passage: string
+      storage_date: string
+      original_code: string
+      host: string
+      max_titer: string
+      position: string
+    }>
+  }>({
+    visible: false,
+    loading: false,
+    saving: false,
+    batchId: '',
+    hasPhage: false,
+    bulk: {
+      passage: '',
+      storage_date: '',
+      species_latin: '',
+      host: '',
+      max_titer: '',
+    },
+    rows: [],
+  })
 
   const formatValidation = computed<PreservationFormatValidation>(() => {
     const errors: string[] = []
@@ -1202,25 +1244,52 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     openLabelPrintForPayload(payload)
   }
 
-  async function backfillBatchPassage(batchId: string, onlyMissing = true): Promise<void> {
-    const normalized = formatPassageLabel(historyBackfillPassage.value)
-    if (!normalized) {
-      appStore.showNotification('请先输入有效的传代代数（如 P1）', 'warning')
+  async function backfillAllLegacyPassage(scope: 'all_batches' | 'all_missing'): Promise<void> {
+    const rawPassage = historyBackfillPassage.value.trim()
+    const normalizedPassage = rawPassage ? formatPassageLabel(rawPassage) : ''
+    if (rawPassage && !normalizedPassage) {
+      appStore.showNotification('传代代数格式无效，请填写如 P1', 'warning')
       return
     }
-    backfillingPassageKey.value = batchId
-    try {
-      const res = await getBridge().updatePreservationBatchPassage(batchId, {
-        passage: normalized,
-        only_missing: onlyMissing,
+    const rawDate = historyBackfillDate.value.trim()
+    if (rawDate && !DATE_FMT_RE.test(rawDate)) {
+      appStore.showNotification('冻存日期格式无效，须为 YYYY-MM-DD', 'warning')
+      return
+    }
+    const fields: LabelInfoPatchFields = {
+      ...(normalizedPassage ? { passage: normalizedPassage } : {}),
+      ...(rawDate ? { storage_date: rawDate } : {}),
+    }
+    if (Object.keys(fields).length === 0) {
+      appStore.showNotification('请先输入至少一项补填信息（传代代数或冻存日期）', 'warning')
+      return
+    }
+    const summaryLabels = [
+      normalizedPassage ? `代数 ${normalizedPassage}` : '',
+      rawDate ? `日期 ${rawDate}` : '',
+    ].filter(Boolean)
+    if (scope === 'all_missing') {
+      const confirmed = await confirmDialog.confirm({
+        title: '批量补填过往缺失信息',
+        message: `确定为全库中缺失对应字段的过往菌株/噬菌体记录统一补填（${summaryLabels.join('、')}）吗？已有有效数值的字段不会被覆盖。`,
+        confirmText: '确认批量补填',
       })
+      if (!confirmed) return
+    }
+    backfillingPassageKey.value = scope
+    try {
+      const bridge = getBridge()
+      const res =
+        typeof bridge.backfillStrainLabelInfo === 'function'
+          ? await bridge.backfillStrainLabelInfo({ fields, only_missing: true, scope })
+          : await bridge.backfillStrainPassage({ passage: normalizedPassage, only_missing: true, scope })
       if (res?.error || res?.ok === false) {
-        appStore.showNotification(`补填批次代数失败: ${res?.error || '操作未完成'}`, 'error')
+        appStore.showNotification(`批量补填信息失败: ${res?.error || '操作未完成'}`, 'error')
         return
       }
       await Promise.all([loadBatches(), strainStore.initFromDatabase(true)])
       appStore.showNotification(
-        `批次 ${batchId} 已补填代数 ${normalized}（更新 ${res.updated_items ?? 0} 条批次明细）`,
+        `已完成信息补填（${summaryLabels.join('、')}）：更新 ${res.updated_records ?? 0} 条台账记录、${res.updated_items ?? 0} 条批次明细`,
         'success'
       )
     } finally {
@@ -1228,38 +1297,122 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     }
   }
 
-  async function backfillAllLegacyPassage(scope: 'all_batches' | 'all_missing'): Promise<void> {
-    const normalized = formatPassageLabel(historyBackfillPassage.value)
-    if (!normalized) {
-      appStore.showNotification('请先输入有效的传代代数（如 P1）', 'warning')
+  async function openBatchInfoEditor(batchId: string): Promise<void> {
+    batchInfoEditor.visible = true
+    batchInfoEditor.loading = true
+    batchInfoEditor.batchId = batchId
+    batchInfoEditor.bulk = { passage: '', storage_date: '', species_latin: '', host: '', max_titer: '' }
+    batchInfoEditor.rows = []
+    try {
+      const res = await getBridge().getPreservationBatch(batchId)
+      if (res?.error || !Array.isArray(res?.items)) {
+        appStore.showNotification(`加载批次明细失败: ${res?.error || '未找到明细'}`, 'error')
+        batchInfoEditor.visible = false
+        return
+      }
+      const mapped = res.items.map((it) => {
+        const meta = (it.metadata || {}) as Record<string, unknown>
+        const rowType = String(it.sample_type || '').trim() || (isPhageType(it.sample_type) ? 'Phage' : 'Bacteria')
+        return {
+          sample_code: String(it.sample_code || '').trim(),
+          sample_type: rowType,
+          species_cn: String(it.species_cn || '').trim(),
+          species_latin: String(it.species_latin || meta.speciesLatin || '').trim(),
+          passage: formatPassageLabel(it.passage || meta.passageNumber || meta.passage),
+          storage_date: String(it.storage_date || meta.storageDate || '').trim(),
+          original_code: String(it.original_code || meta.phageOriginalCode || meta.originalCode || '').trim(),
+          host: String(it.host || meta.optimalHostCode || meta.initialHostCode || '').trim(),
+          max_titer: String(it.max_titer || meta.maxTiter || meta.titer || '').trim(),
+          position: String(it.position || '').trim(),
+        }
+      })
+      batchInfoEditor.hasPhage = mapped.some((r) => isPhageType(r.sample_type))
+      batchInfoEditor.rows = mapped
+    } finally {
+      batchInfoEditor.loading = false
+    }
+  }
+
+  function closeBatchInfoEditor(): void {
+    batchInfoEditor.visible = false
+    batchInfoEditor.rows = []
+  }
+
+  function applyBatchInfoEditorBulk(onlyMissing: boolean): void {
+    const rawPassage = batchInfoEditor.bulk.passage.trim()
+    const normPassage = rawPassage ? formatPassageLabel(rawPassage) : ''
+    if (rawPassage && !normPassage) {
+      appStore.showNotification('批量传代代数格式无效，请填写如 P1', 'warning')
       return
     }
-    if (scope === 'all_missing') {
-      const confirmed = await confirmDialog.confirm({
-        title: '批量补填过往缺失代数',
-        message: `确定为全库中所有尚未填写传代代数的过往菌株/噬菌体记录统一补填为「${normalized}」吗？已有有效代数的记录不会被覆盖。`,
-        confirmText: `确认补填 ${normalized}`,
-      })
-      if (!confirmed) return
+    const bulkDate = batchInfoEditor.bulk.storage_date.trim()
+    const bulkLatin = batchInfoEditor.bulk.species_latin.trim()
+    const bulkHost = batchInfoEditor.bulk.host.trim()
+    const bulkTiter = batchInfoEditor.bulk.max_titer.trim()
+    if (!normPassage && !bulkDate && !bulkLatin && !bulkHost && !bulkTiter) {
+      appStore.showNotification('请先在上方填写至少一项要批量应用的字段', 'warning')
+      return
     }
-    backfillingPassageKey.value = scope
+    batchInfoEditor.rows.forEach((row) => {
+      if (normPassage && (!onlyMissing || !row.passage.trim())) row.passage = normPassage
+      if (bulkDate && (!onlyMissing || !row.storage_date.trim())) row.storage_date = bulkDate
+      if (bulkLatin && (!onlyMissing || !row.species_latin.trim())) row.species_latin = bulkLatin
+      if (isPhageType(row.sample_type)) {
+        if (bulkHost && (!onlyMissing || !row.host.trim())) row.host = bulkHost
+        if (bulkTiter && (!onlyMissing || !row.max_titer.trim())) row.max_titer = bulkTiter
+      }
+    })
+  }
+
+  async function saveBatchInfoEditor(andPrint = false): Promise<void> {
+    if (!batchInfoEditor.batchId || batchInfoEditor.rows.length === 0) return
+    const itemUpdates: Record<string, LabelInfoPatchFields> = {}
+    for (const row of batchInfoEditor.rows) {
+      const code = row.sample_code.trim()
+      if (!code) continue
+      const patch: LabelInfoPatchFields = {}
+      if (row.species_cn.trim()) patch.species_cn = row.species_cn.trim()
+      if (row.species_latin.trim()) patch.species_latin = row.species_latin.trim()
+      const normPass = row.passage.trim() ? formatPassageLabel(row.passage) : ''
+      if (row.passage.trim() && !normPass) {
+        appStore.showNotification(`${code} 传代代数格式无效（请填写如 P1）`, 'warning')
+        return
+      }
+      if (normPass) patch.passage = normPass
+      if (row.storage_date.trim()) patch.storage_date = row.storage_date.trim()
+      if (row.original_code.trim()) patch.original_code = row.original_code.trim()
+      if (row.host.trim()) patch.host = row.host.trim()
+      if (row.max_titer.trim()) patch.max_titer = row.max_titer.trim()
+      if (Object.keys(patch).length > 0) {
+        itemUpdates[code] = patch
+      }
+    }
+    if (Object.keys(itemUpdates).length === 0) {
+      appStore.showNotification('请至少填写一项有效的标签信息后再保存', 'warning')
+      return
+    }
+    batchInfoEditor.saving = true
     try {
-      const res = await getBridge().backfillStrainPassage({
-        passage: normalized,
-        only_missing: true,
-        scope,
+      const res = await getBridge().updatePreservationBatchLabelInfo(batchInfoEditor.batchId, {
+        only_missing: false,
+        item_updates: itemUpdates,
       })
       if (res?.error || res?.ok === false) {
-        appStore.showNotification(`批量补填代数失败: ${res?.error || '操作未完成'}`, 'error')
+        appStore.showNotification(`保存补填信息失败: ${res?.error || '操作未完成'}`, 'error')
         return
       }
       await Promise.all([loadBatches(), strainStore.initFromDatabase(true)])
       appStore.showNotification(
-        `已完成补填代数 ${normalized}：更新 ${res.updated_records ?? 0} 条台账记录、${res.updated_items ?? 0} 条批次明细`,
+        `批次 ${batchInfoEditor.batchId} 已保存补填信息（更新 ${res.updated_items ?? 0} 条明细）`,
         'success'
       )
+      if (andPrint && res.label_print_payload) {
+        const payload = res.label_print_payload
+        closeBatchInfoEditor()
+        openLabelPrintForPayload(payload)
+      }
     } finally {
-      backfillingPassageKey.value = ''
+      batchInfoEditor.saving = false
     }
   }
 
@@ -1283,6 +1436,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
         serverFormatValidation.value = { ok: true, errors: [], warnings: [] }
         boxBindings.value = []
         manualPhysicalBindings.value = {}
+        closeBatchInfoEditor()
         const queueHasPhage = strainStore.preservationQueue.some((it) => it.sample_type === 'Phage')
         preservationEntityType.value = queueHasPhage
           ? 'Phage'
@@ -1334,7 +1488,9 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     lastCommitResult,
     batches,
     historyBackfillPassage,
+    historyBackfillDate,
     backfillingPassageKey,
+    batchInfoEditor,
     batchDefaults,
     manualForm,
     newGenusForm,
@@ -1362,7 +1518,10 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     exportBatchPrintPayload,
     openLabelPrintForPayload,
     printPreservationBatch,
-    backfillBatchPassage,
     backfillAllLegacyPassage,
+    openBatchInfoEditor,
+    closeBatchInfoEditor,
+    applyBatchInfoEditorBulk,
+    saveBatchInfoEditor,
   }
 }

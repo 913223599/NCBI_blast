@@ -20,10 +20,13 @@ const mockBridge = {
   planBiobankPreservation: vi.fn(),
   commitBiobankPreservation: vi.fn(),
   listPreservationBatches: vi.fn(),
+  getPreservationBatch: vi.fn(),
   retryPreservationRemoteSync: vi.fn(),
   getPreservationPrintPayload: vi.fn(),
   updatePreservationBatchPassage: vi.fn(),
   backfillStrainPassage: vi.fn(),
+  updatePreservationBatchLabelInfo: vi.fn(),
+  backfillStrainLabelInfo: vi.fn(),
   extractSangonSequences: vi.fn(),
   previewClaimLegacyToFreezer: vi.fn(),
   commitClaimLegacyToFreezer: vi.fn(),
@@ -3031,7 +3034,7 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     wrapper.unmount()
   })
 
-  it('历史保藏批次支持缺代数提醒、单批次补填与全部历史批次一键补填', async () => {
+  it('历史保藏批次支持缺信息提醒、单批次补填信息面板与全部历史批次一键补填', async () => {
     const strainStore = useStrainStore()
     strainStore.initFromDatabase = mockInitFromDatabase
     mockBridge.listPreservationBatches.mockResolvedValue({
@@ -3041,10 +3044,12 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
           connector_id: 'conn_online_1',
           source_module: 'sangon_16s',
           status: 'remote_synced',
-          total_items: 15,
-          synced_items: 15,
+          total_items: 2,
+          synced_items: 2,
           failed_items: 0,
-          missing_passage_count: 15,
+          missing_passage_count: 2,
+          missing_info_count: 2,
+          missing_fields_summary: ['代数', '学名'],
           print_status: 'pending',
           tsv_by_sheet: {},
           created_at: '2026-12-07T11:02:02Z',
@@ -3052,17 +3057,88 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
         },
       ],
     })
-    mockBridge.updatePreservationBatchPassage.mockResolvedValue({
+    mockBridge.getPreservationBatch.mockResolvedValue({
+      batch: {
+        id: 'pres_legacy_01',
+        connector_id: 'conn_online_1',
+        source_module: 'sangon_16s',
+        status: 'remote_synced',
+        total_items: 2,
+        synced_items: 2,
+        failed_items: 0,
+        print_status: 'pending',
+        tsv_by_sheet: {},
+        created_at: '2026-12-07T11:02:02Z',
+        updated_at: '2026-12-07T11:02:02Z',
+      },
+      items: [
+        {
+          id: 'pbi_1',
+          batch_id: 'pres_legacy_01',
+          record_id: 'rec_1',
+          sample_code: 'QDBA0153',
+          sample_type: 'Bacteria',
+          species_cn: '维氏气单胞菌',
+          species_latin: '',
+          genus_code: 'QDBA',
+          sheet_name: 'QDBA',
+          serial_number: 153,
+          source_flag: '-',
+          box_code: 'AE',
+          box_id: 'QDBA-AE',
+          slot_range: '61~63',
+          tube_slots: ['61', '62', '63'],
+          position: 'QDBA-AE-61~63',
+          is_gap_fill: false,
+          target_excel_row: 155,
+          storage_date: '',
+          original_code: '2701-3',
+          passage: '',
+          matched: true,
+          match_basis: 'latin',
+          is_verified: '是',
+          is_sequenced: '是',
+          local_status: 'committed',
+          remote_status: 'synced',
+          print_status: 'pending',
+          metadata: {},
+        },
+      ],
+    })
+    mockBridge.updatePreservationBatchLabelInfo.mockResolvedValue({
       ok: true,
       batch_id: 'pres_legacy_01',
-      updated_items: 15,
-      updated_records: 15,
+      updated_items: 1,
+      updated_records: 1,
+      label_print_payload: {
+        schema_version: 'biobank.label_print.v1',
+        batch_id: 'pres_legacy_01',
+        source_module: 'sangon_16s',
+        created_at: '2026-12-07T11:02:02Z',
+        print_status: 'pending',
+        jobs: [
+          {
+            sample_code: 'QDBA0153',
+            sample_type: 'Bacteria',
+            source_flag: '-',
+            species_cn: '维氏气单胞菌',
+            species_latin: 'Aeromonas veronii',
+            box_id: 'QDBA-AE',
+            position: 'QDBA-AE-61~63',
+            tube_slots: ['61', '62', '63'],
+            tube_count: 3,
+            storage_date: '2026-12-08',
+            original_code: '2701-3',
+            passage: 'P1',
+          },
+        ],
+      },
     })
-    mockBridge.backfillStrainPassage.mockResolvedValue({
+    mockBridge.backfillStrainLabelInfo.mockResolvedValue({
       ok: true,
       scope: 'all_batches',
-      updated_records: 15,
-      updated_items: 15,
+      updated_records: 2,
+      updated_items: 2,
     })
 
     const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
@@ -3071,24 +3147,43 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     await wrapper.find('[data-testid="preservation-tab-batches"]').trigger('click')
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="batch-missing-passage-pres_legacy_01"]').text()).toContain('缺代数 15 株')
-    const singleBackfillBtn = wrapper.find('[data-testid="batch-backfill-passage-btn-pres_legacy_01"]')
-    expect(singleBackfillBtn.exists()).toBe(true)
-
-    await wrapper.find('[data-testid="history-backfill-passage-input"]').setValue('P1')
-    await singleBackfillBtn.trigger('click')
+    const missingBadge = wrapper.find('[data-testid="batch-missing-info-pres_legacy_01"]')
+    expect(missingBadge.text()).toContain('缺信息 2 株')
+    const infoBtn = wrapper.find('[data-testid="batch-backfill-info-btn-pres_legacy_01"]')
+    expect(infoBtn.text()).toContain('补填信息')
+    await infoBtn.trigger('click')
     await flushPromises()
 
-    expect(mockBridge.updatePreservationBatchPassage).toHaveBeenCalledWith('pres_legacy_01', {
-      passage: 'P1',
-      only_missing: true,
-    })
+    expect(mockBridge.getPreservationBatch).toHaveBeenCalledWith('pres_legacy_01')
+    expect(wrapper.find('[data-testid="batch-info-editor-panel"]').exists()).toBe(true)
 
+    await wrapper.find('[data-testid="batch-info-row-latin-0"]').setValue('Aeromonas veronii')
+    await wrapper.find('[data-testid="batch-info-row-passage-0"]').setValue('1')
+    await wrapper.find('[data-testid="batch-info-row-date-0"]').setValue('2026-12-08')
+    await wrapper.find('[data-testid="batch-info-save-and-print-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.updatePreservationBatchLabelInfo).toHaveBeenCalledWith('pres_legacy_01', {
+      only_missing: false,
+      item_updates: {
+        QDBA0153: {
+          species_cn: '维氏气单胞菌',
+          species_latin: 'Aeromonas veronii',
+          passage: 'P1',
+          storage_date: '2026-12-08',
+          original_code: '2701-3',
+        },
+      },
+    })
+    expect(strainStore.labelPrintQuickModalOpen).toBe(true)
+
+    await wrapper.find('[data-testid="history-backfill-passage-input"]').setValue('P1')
+    await wrapper.find('[data-testid="history-backfill-date-input"]').setValue('2026-12-08')
     await wrapper.find('[data-testid="history-backfill-batches-btn"]').trigger('click')
     await flushPromises()
 
-    expect(mockBridge.backfillStrainPassage).toHaveBeenCalledWith({
-      passage: 'P1',
+    expect(mockBridge.backfillStrainLabelInfo).toHaveBeenCalledWith({
+      fields: { passage: 'P1', storage_date: '2026-12-08' },
       only_missing: true,
       scope: 'all_batches',
     })

@@ -63,7 +63,9 @@ const {
   lastCommitResult,
   batches,
   historyBackfillPassage,
+  historyBackfillDate,
   backfillingPassageKey,
+  batchInfoEditor,
   batchDefaults,
   manualForm,
   newGenusForm,
@@ -91,8 +93,11 @@ const {
   exportBatchPrintPayload,
   openLabelPrintForPayload,
   printPreservationBatch,
-  backfillBatchPassage,
   backfillAllLegacyPassage,
+  openBatchInfoEditor,
+  closeBatchInfoEditor,
+  applyBatchInfoEditorBulk,
+  saveBatchInfoEditor,
 } = usePreservationWorkbench(() => props.open)
 
 function syncDialogVisibility(isOpen: boolean): void {
@@ -1355,13 +1360,20 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             历史保藏批次仅保留最近 {{ PRESERVATION_BATCH_HISTORY_LIMIT }} 条，新批次提交后会自动覆盖删除更早的批次；需要留档的标签数据请及时打印或导出 JSON。
           </div>
           <div class="history-backfill-bar wb-surface-muted" data-testid="history-passage-backfill-bar">
-            <span class="bar-title">过往项目传代代数补填：</span>
+            <span class="bar-title">过往项目信息补填：</span>
             <input
               v-model="historyBackfillPassage"
               class="wb-input compact-in small-in"
-              placeholder="输入补填代数（如 P1）"
+              placeholder="补填代数（如 P1）"
               aria-label="历史补填传代代数"
               data-testid="history-backfill-passage-input"
+            />
+            <input
+              v-model="historyBackfillDate"
+              type="date"
+              class="wb-input compact-in small-in"
+              aria-label="补填冻存日期"
+              data-testid="history-backfill-date-input"
             />
             <button
               type="button"
@@ -1410,11 +1422,12 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                       {{ b.print_status === 'printed' ? '已打印' : '待打印' }}
                     </span>
                     <span
-                      v-if="(b.missing_passage_count || 0) > 0"
+                      v-if="(b.missing_info_count ?? b.missing_passage_count ?? 0) > 0"
                       class="wb-chip warn"
-                      :data-testid="`batch-missing-passage-${b.id}`"
+                      :title="`缺失字段：${(b.missing_fields_summary && b.missing_fields_summary.length > 0 ? b.missing_fields_summary : ['代数']).join('、')}`"
+                      :data-testid="`batch-missing-info-${b.id}`"
                     >
-                      缺代数 {{ b.missing_passage_count }} 株
+                      缺信息 {{ b.missing_info_count ?? b.missing_passage_count }} 株
                     </span>
                   </td>
                   <td>{{ (b.created_at || '').replace('T', ' ').slice(0, 19) }}</td>
@@ -1428,14 +1441,13 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                       打印标签
                     </button>
                     <button
-                      v-if="(b.missing_passage_count || 0) > 0"
                       type="button"
                       class="wb-btn-outline"
-                      :disabled="Boolean(backfillingPassageKey)"
-                      :data-testid="`batch-backfill-passage-btn-${b.id}`"
-                      @click="backfillBatchPassage(b.id, true)"
+                      :disabled="batchInfoEditor.loading || batchInfoEditor.saving"
+                      :data-testid="`batch-backfill-info-btn-${b.id}`"
+                      @click="openBatchInfoEditor(b.id)"
                     >
-                      {{ backfillingPassageKey === b.id ? '补填中...' : '补填代数' }}
+                      补填信息
                     </button>
                     <button
                       type="button"
@@ -1457,6 +1469,179 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                 </tr>
               </tbody>
             </table>
+          </div>
+
+          <div v-if="batchInfoEditor.visible" class="batch-info-editor-panel" data-testid="batch-info-editor-panel">
+            <div class="batch-info-editor-head">
+              <strong>补填批次 {{ batchInfoEditor.batchId }} 标签遗漏信息</strong>
+              <button type="button" class="wb-btn-outline" @click="closeBatchInfoEditor">收起</button>
+            </div>
+            <div class="batch-info-bulk-row">
+              <input
+                v-model="batchInfoEditor.bulk.passage"
+                class="wb-input compact-in small-in"
+                placeholder="传代代数（如 P1）"
+                aria-label="批次批量代数"
+                data-testid="batch-info-bulk-passage"
+              />
+              <input
+                v-model="batchInfoEditor.bulk.storage_date"
+                type="date"
+                class="wb-input compact-in small-in"
+                aria-label="批次批量日期"
+                data-testid="batch-info-bulk-date"
+              />
+              <input
+                v-model="batchInfoEditor.bulk.species_latin"
+                class="wb-input compact-in"
+                placeholder="拉丁学名"
+                aria-label="批次批量拉丁学名"
+                data-testid="batch-info-bulk-latin"
+              />
+              <template v-if="batchInfoEditor.hasPhage">
+                <input
+                  v-model="batchInfoEditor.bulk.host"
+                  class="wb-input compact-in small-in"
+                  placeholder="宿主菌编号"
+                  aria-label="批次批量宿主菌"
+                  data-testid="batch-info-bulk-host"
+                />
+                <input
+                  v-model="batchInfoEditor.bulk.max_titer"
+                  class="wb-input compact-in small-in"
+                  placeholder="效价（如 2e10）"
+                  aria-label="批次批量效价"
+                  data-testid="batch-info-bulk-titer"
+                />
+              </template>
+              <button
+                type="button"
+                class="wb-btn-outline"
+                data-testid="batch-info-bulk-missing-btn"
+                @click="applyBatchInfoEditorBulk(true)"
+              >
+                仅补填缺失项
+              </button>
+              <button
+                type="button"
+                class="wb-btn-outline"
+                data-testid="batch-info-bulk-all-btn"
+                @click="applyBatchInfoEditorBulk(false)"
+              >
+                应用至全部行
+              </button>
+            </div>
+            <div v-if="batchInfoEditor.loading" class="empty-queue">正在加载批次样本明细...</div>
+            <div v-else class="plan-table-wrap">
+              <table class="plan-table" data-testid="batch-info-editor-table">
+                <thead>
+                  <tr>
+                    <th>分配编号</th>
+                    <th>冻存孔位</th>
+                    <th>中文种名</th>
+                    <th>拉丁学名</th>
+                    <th>传代代数</th>
+                    <th>冻存日期</th>
+                    <th>原始编号</th>
+                    <template v-if="batchInfoEditor.hasPhage">
+                      <th>宿主菌</th>
+                      <th>效价</th>
+                    </template>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(row, rIdx) in batchInfoEditor.rows" :key="row.sample_code || rIdx">
+                    <td class="mono-bold">{{ row.sample_code }}</td>
+                    <td class="mono">{{ row.position || '-' }}</td>
+                    <td>
+                      <input
+                        v-model="row.species_cn"
+                        class="wb-input mini-in"
+                        :class="{ 'input-info-missing': !row.species_cn.trim() }"
+                        placeholder="中文种名"
+                        :data-testid="`batch-info-row-cn-${rIdx}`"
+                      />
+                    </td>
+                    <td>
+                      <input
+                        v-model="row.species_latin"
+                        class="wb-input mini-in"
+                        :class="{ 'input-info-missing': row.sample_type !== 'Phage' && !row.species_latin.trim() }"
+                        placeholder="拉丁学名"
+                        :data-testid="`batch-info-row-latin-${rIdx}`"
+                      />
+                    </td>
+                    <td>
+                      <input
+                        v-model="row.passage"
+                        class="wb-input passage-in"
+                        :class="{ 'input-info-missing': isPassageMissing(row.passage) }"
+                        placeholder="如 P1"
+                        :data-testid="`batch-info-row-passage-${rIdx}`"
+                      />
+                    </td>
+                    <td>
+                      <input
+                        v-model="row.storage_date"
+                        class="wb-input mini-in"
+                        :class="{ 'input-info-missing': !row.storage_date.trim() }"
+                        placeholder="YYYY-MM-DD"
+                        :data-testid="`batch-info-row-date-${rIdx}`"
+                      />
+                    </td>
+                    <td>
+                      <input
+                        v-model="row.original_code"
+                        class="wb-input mini-in"
+                        :class="{ 'input-info-missing': row.sample_type === 'Phage' && !row.original_code.trim() }"
+                        placeholder="原编号"
+                        :data-testid="`batch-info-row-orig-${rIdx}`"
+                      />
+                    </td>
+                    <template v-if="batchInfoEditor.hasPhage">
+                      <td>
+                        <input
+                          v-model="row.host"
+                          class="wb-input mini-in"
+                          :class="{ 'input-info-missing': row.sample_type === 'Phage' && !row.host.trim() }"
+                          placeholder="宿主菌"
+                          :data-testid="`batch-info-row-host-${rIdx}`"
+                        />
+                      </td>
+                      <td>
+                        <input
+                          v-model="row.max_titer"
+                          class="wb-input mini-in"
+                          :class="{ 'input-info-missing': row.sample_type === 'Phage' && !row.max_titer.trim() }"
+                          placeholder="效价"
+                          :data-testid="`batch-info-row-titer-${rIdx}`"
+                        />
+                      </td>
+                    </template>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="batch-info-editor-foot">
+              <button
+                type="button"
+                class="wb-btn-outline"
+                :disabled="batchInfoEditor.saving || batchInfoEditor.rows.length === 0"
+                data-testid="batch-info-save-btn"
+                @click="saveBatchInfoEditor(false)"
+              >
+                {{ batchInfoEditor.saving ? '保存中...' : '保存补填信息' }}
+              </button>
+              <button
+                type="button"
+                class="wb-btn-primary"
+                :disabled="batchInfoEditor.saving || batchInfoEditor.rows.length === 0"
+                data-testid="batch-info-save-and-print-btn"
+                @click="saveBatchInfoEditor(true)"
+              >
+                保存并打印标签
+              </button>
+            </div>
           </div>
         </section>
       </div>
@@ -2063,6 +2248,42 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
   gap: 8px;
   padding: 9px 12px;
   border-radius: 8px;
+}
+
+.batch-info-editor-panel {
+  border: 1px solid #93c5fd;
+  background: #f8fafc;
+  border-radius: 8px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.batch-info-editor-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.85rem;
+}
+
+.batch-info-bulk-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.batch-info-editor-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.input-info-missing {
+  border-color: #f59e0b;
+  background: #fffbeb;
 }
 
 .wb-btn-outline.danger {

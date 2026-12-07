@@ -11,6 +11,8 @@ const {
   mockResolveLabelLatinNames,
   mockUpdatePreservationBatchPassage,
   mockBackfillStrainPassage,
+  mockUpdatePreservationBatchLabelInfo,
+  mockBackfillStrainLabelInfo,
 } = vi.hoisted(() => ({
   mockListLabelPrinters: vi.fn(),
   mockListLabelTemplates: vi.fn(),
@@ -20,6 +22,8 @@ const {
   mockResolveLabelLatinNames: vi.fn(),
   mockUpdatePreservationBatchPassage: vi.fn(),
   mockBackfillStrainPassage: vi.fn(),
+  mockUpdatePreservationBatchLabelInfo: vi.fn(),
+  mockBackfillStrainLabelInfo: vi.fn(),
 }))
 
 vi.mock('../../../bridge', () => ({
@@ -33,6 +37,8 @@ vi.mock('../../../bridge', () => ({
     resolveLabelLatinNames: mockResolveLabelLatinNames,
     updatePreservationBatchPassage: mockUpdatePreservationBatchPassage,
     backfillStrainPassage: mockBackfillStrainPassage,
+    updatePreservationBatchLabelInfo: mockUpdatePreservationBatchLabelInfo,
+    backfillStrainLabelInfo: mockBackfillStrainLabelInfo,
     calibrateLabelPrinter: vi.fn(),
     getLabelSampleFileUrl: vi.fn(() => 'http://127.0.0.1:8765/sample.xlsx'),
     parseLabelImportFile: vi.fn(),
@@ -476,7 +482,7 @@ describe('斑马标签打印系统与入库打通前端单元测试', () => {
     wrapper.unmount()
   })
 
-  it('7. LabelPrintQuickModal 支持在打印前一键补填缺失代数与行内微调并持久化写回批次', async () => {
+  it('7. LabelPrintQuickModal 支持在打印前检测缺失标签信息并补填代数、学名与日期后持久化写回', async () => {
     const legacyPayload = {
       schema_version: 'biobank.label_print.v1',
       batch_id: 'pres_legacy_qp_01',
@@ -489,12 +495,12 @@ describe('斑马标签打印系统与入库打通前端单元测试', () => {
           sample_type: 'Bacteria',
           source_flag: '-',
           species_cn: '维氏气单胞菌',
-          species_latin: 'Aeromonas veronii',
+          species_latin: '',
           box_id: 'QDBA-AE',
           position: 'QDBA-AE-61~63',
           tube_slots: ['61', '62', '63'],
           tube_count: 3,
-          storage_date: '2026-12-07',
+          storage_date: '',
           original_code: '2701-3',
           passage: '',
         },
@@ -502,9 +508,16 @@ describe('斑马标签打印系统与入库打通前端单元测试', () => {
     }
     const updatedPayload = {
       ...legacyPayload,
-      jobs: [{ ...legacyPayload.jobs[0]!, passage: 'P1' }],
+      jobs: [
+        {
+          ...legacyPayload.jobs[0]!,
+          passage: 'P1',
+          species_latin: 'Aeromonas veronii',
+          storage_date: '2026-12-08',
+        },
+      ],
     }
-    mockUpdatePreservationBatchPassage.mockResolvedValue({
+    mockUpdatePreservationBatchLabelInfo.mockResolvedValue({
       ok: true,
       batch_id: 'pres_legacy_qp_01',
       updated_items: 1,
@@ -531,37 +544,56 @@ describe('斑马标签打印系统与入库打通前端单元测试', () => {
 
     const bar = wrapper.find('[data-testid="qp-passage-backfill-bar"]')
     expect(bar.exists()).toBe(true)
-    expect(bar.text()).toContain('缺少传代代数')
+    expect(bar.text()).toContain('缺少标签信息')
+    expect(bar.text()).toContain('代数')
+    expect(bar.text()).toContain('学名')
+    expect(bar.text()).toContain('日期')
 
     await wrapper.find('[data-testid="qp-batch-passage-input"]').setValue('1')
     await wrapper.find('[data-testid="qp-apply-missing-passage-btn"]').trigger('click')
     await flushPromises()
 
-    expect(mockUpdatePreservationBatchPassage).toHaveBeenCalledWith('pres_legacy_qp_01', {
-      passage: 'P1',
+    expect(mockUpdatePreservationBatchLabelInfo).toHaveBeenCalledWith('pres_legacy_qp_01', {
+      fields: { passage: 'P1' },
       only_missing: true,
     })
 
-    // 展开待打印明细并验证单行微调代数会触发按株写回与打印载荷同步
-    await wrapper.find('.details-toggle button').trigger('click')
-    await flushPromises()
-    const rowInput = wrapper.find('[data-testid="qp-row-passage-0"]')
-    expect((rowInput.element as HTMLInputElement).value).toBe('P1')
-    await rowInput.setValue('2')
-    await rowInput.trigger('change')
+    // 点击「逐条补填遗漏信息」展开明细表并补充学名与日期
+    await wrapper.find('[data-testid="qp-toggle-edit-details-btn"]').trigger('click')
     await flushPromises()
 
-    expect(mockUpdatePreservationBatchPassage).toHaveBeenLastCalledWith('pres_legacy_qp_01', {
+    const latinInput = wrapper.find('[data-testid="qp-row-latin-0"]')
+    await latinInput.setValue('Aeromonas veronii')
+    await latinInput.trigger('change')
+    await flushPromises()
+    expect(mockUpdatePreservationBatchLabelInfo).toHaveBeenCalledWith('pres_legacy_qp_01', {
       only_missing: false,
-      item_passages: { QDBA0153: 'P2' },
+      item_updates: { QDBA0153: { species_latin: 'Aeromonas veronii' } },
+    })
+
+    const dateInput = wrapper.find('[data-testid="qp-row-date-0"]')
+    await dateInput.setValue('2026-12-08')
+    await dateInput.trigger('change')
+    await flushPromises()
+    expect(mockUpdatePreservationBatchLabelInfo).toHaveBeenLastCalledWith('pres_legacy_qp_01', {
+      only_missing: false,
+      item_updates: { QDBA0153: { storage_date: '2026-12-08' } },
     })
 
     await wrapper.find('[data-testid="qp-confirm-print-btn"]').trigger('click')
     await flushPromises()
     const printedRecords = mockPrintLabelBatchRecords.mock.calls.at(-1)?.[0]?.records as Array<{
       passage?: string
+      latin_name?: string
+      date?: string
     }>
-    expect(printedRecords.map((r) => r.passage)).toEqual(['P2', 'P2', 'P2'])
+    expect(printedRecords.map((r) => r.passage)).toEqual(['P1', 'P1', 'P1'])
+    expect(printedRecords.map((r) => r.latin_name)).toEqual([
+      'Aeromonas veronii',
+      'Aeromonas veronii',
+      'Aeromonas veronii',
+    ])
+    expect(printedRecords.map((r) => r.date)).toEqual(['2026-12-08', '2026-12-08', '2026-12-08'])
     wrapper.unmount()
   })
 })

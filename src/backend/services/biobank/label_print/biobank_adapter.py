@@ -470,8 +470,8 @@ def strain_records_to_label_records(
         )
         sp_cn, sp_latin = split_species_cn_latin(
             species=str(row.get("species") or ""),
-            species_cn=str(row.get("species_cn") or ""),
-            species_latin=str(row.get("species_latin") or ""),
+            species_cn=str(row.get("species_cn") or meta.get("speciesCn") or ""),
+            species_latin=str(row.get("species_latin") or meta.get("speciesLatin") or ""),
         )
         raw_name = str(row.get("name") or "").strip()
         display_name = sp_cn or (raw_name if raw_name and raw_name != sample_code else "") or sp_latin or sample_code

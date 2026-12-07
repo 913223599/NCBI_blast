@@ -296,6 +296,332 @@ def _update_batch_item_passage_in_tx(
     return True
 
 
+_LABEL_INFO_FIELD_ALIASES: Dict[str, str] = {
+    "passage": "passage",
+    "passage_number": "passage",
+    "passageNumber": "passage",
+    "species_cn": "species_cn",
+    "speciesCn": "species_cn",
+    "name": "species_cn",
+    "species_latin": "species_latin",
+    "speciesLatin": "species_latin",
+    "latin_name": "species_latin",
+    "storage_date": "storage_date",
+    "storageDate": "storage_date",
+    "date": "storage_date",
+    "original_code": "original_code",
+    "originalCode": "original_code",
+    "phage_original_code": "original_code",
+    "phageOriginalCode": "original_code",
+    "host": "host",
+    "optimal_host_code": "host",
+    "optimalHostCode": "host",
+    "max_titer": "max_titer",
+    "maxTiter": "max_titer",
+    "titer": "max_titer",
+}
+
+
+def _normalize_label_info_patch(raw_fields: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """规范化标签补填字段载荷并校验日期、传代代数格式。"""
+    patch: Dict[str, Any] = {}
+    for raw_k, raw_v in (raw_fields or {}).items():
+        canonical = _LABEL_INFO_FIELD_ALIASES.get(str(raw_k or "").strip())
+        if not canonical:
+            continue
+        text = "" if raw_v is None else str(raw_v).strip()
+        if not text:
+            continue
+        if canonical == "passage":
+            label, num = normalize_passage_value(text)
+            if label:
+                patch["passage"] = label
+                patch["_code_passage"] = num
+        elif canonical == "storage_date":
+            try:
+                datetime.strptime(text, "%Y-%m-%d")
+            except ValueError as exc:
+                raise ValueError(f"冻存日期格式非法 {text!r}，须为 YYYY-MM-DD") from exc
+            patch["storage_date"] = text
+        else:
+            patch[canonical] = text
+    return patch
+
+
+def _resolve_label_info_patches(
+    fields: Optional[Dict[str, Any]],
+    item_updates: Optional[Dict[str, Dict[str, Any]]],
+) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
+    """解析统一补填字段与按样本覆盖字典，均为空时抛出 ValueError。"""
+    default_patch = _normalize_label_info_patch(fields)
+    explicit_map: Dict[str, Dict[str, Any]] = {}
+    for raw_k, raw_patch in (item_updates or {}).items():
+        clean_k = str(raw_k or "").strip()
+        if not clean_k or not isinstance(raw_patch, dict):
+            continue
+        norm_patch = _normalize_label_info_patch(raw_patch)
+        if norm_patch:
+            explicit_map[clean_k.upper()] = norm_patch
+            explicit_map[clean_k] = norm_patch
+    if not default_patch and not explicit_map:
+        raise ValueError("请至少填写一项有效的补填信息")
+    return default_patch, explicit_map
+
+
+def _inspect_batch_item_missing_label_fields(item_row: sqlite3.Row) -> List[str]:
+    """检测单个保藏批次明细行缺失的标签打印核心字段。"""
+    meta_obj = _parse_record_meta_dict(item_row["metadata_json"])
+    is_phage = is_phage_genus_code(str(item_row["genus_code"] or ""))
+    missing: List[str] = []
+    if not _parse_existing_passage_from_row(meta_obj):
+        missing.append("代数")
+    if not str(item_row["species_cn"] or "").strip():
+        missing.append("种名")
+    if is_phage:
+        orig_val = str(
+            item_row["original_code"] or meta_obj.get("phageOriginalCode") or meta_obj.get("originalCode") or ""
+        ).strip()
+        host_val = str(
+            item_row["host"] or meta_obj.get("optimalHostCode") or meta_obj.get("initialHostCode") or ""
+        ).strip()
+        titer_val = str(meta_obj.get("maxTiter") or meta_obj.get("titer") or "").strip()
+        if not orig_val:
+            missing.append("原编号")
+        if not host_val:
+            missing.append("宿主菌")
+        if not titer_val:
+            missing.append("效价")
+    elif not str(item_row["species_latin"] or meta_obj.get("speciesLatin") or "").strip():
+        missing.append("学名")
+    if not str(item_row["storage_date"] or meta_obj.get("storageDate") or "").strip():
+        missing.append("日期")
+    return missing
+
+
+def _resolve_batch_item_field_value(item_row: sqlite3.Row, meta_obj: Dict[str, Any], key: str) -> str:
+    is_phage = is_phage_genus_code(str(item_row["genus_code"] or ""))
+    if key == "passage":
+        return _parse_existing_passage_from_row(meta_obj)
+    if key == "species_cn":
+        return str(item_row["species_cn"] or "").strip()
+    if key == "species_latin":
+        return str(item_row["species_latin"] or meta_obj.get("speciesLatin") or "").strip()
+    if key == "storage_date":
+        return str(item_row["storage_date"] or meta_obj.get("storageDate") or "").strip()
+    if key == "original_code":
+        return str(
+            item_row["original_code"]
+            or (meta_obj.get("phageOriginalCode") if is_phage else "")
+            or meta_obj.get("originalCode")
+            or ""
+        ).strip()
+    if key == "host":
+        return str(
+            item_row["host"]
+            or (meta_obj.get("optimalHostCode") or meta_obj.get("initialHostCode") or "")
+        ).strip()
+    if key == "max_titer":
+        return str(meta_obj.get("maxTiter") or meta_obj.get("titer") or "").strip()
+    return ""
+
+
+def _build_combined_item_patch(
+    item_row: sqlite3.Row,
+    default_patch: Dict[str, Any],
+    explicit_patch: Optional[Dict[str, Any]],
+    *,
+    only_missing: bool,
+) -> Dict[str, Any]:
+    """合并统一补填载荷与按行覆写载荷，避免对同快照二次更新互相覆盖。"""
+    merged: Dict[str, Any] = {}
+    meta_obj = _parse_record_meta_dict(item_row["metadata_json"])
+    if default_patch:
+        for key, val in default_patch.items():
+            if key == "_code_passage":
+                continue
+            if only_missing and _resolve_batch_item_field_value(item_row, meta_obj, key):
+                continue
+            merged[key] = val
+            if key == "passage":
+                merged["_code_passage"] = default_patch.get("_code_passage")
+    if explicit_patch:
+        merged.update(explicit_patch)
+    return merged
+
+
+def _pick_patch_val(current_val: Any, patch: Dict[str, Any], key: str, only_missing: bool) -> Optional[str]:
+    new_val = patch.get(key)
+    if not isinstance(new_val, str) or not new_val:
+        return None
+    cur_text = str(current_val or "").strip()
+    if only_missing and cur_text:
+        return None
+    return new_val if new_val != cur_text else None
+
+
+def _apply_label_info_to_batch_item_in_tx(
+    conn: sqlite3.Connection,
+    item_row: sqlite3.Row,
+    patch: Dict[str, Any],
+    *,
+    only_missing: bool,
+    now_utc: str,
+) -> bool:
+    """在事务内把补填字段更新到 preservation_batch_items 表与 metadata_json。"""
+    if not patch:
+        return False
+    meta_obj = dict(_parse_record_meta_dict(item_row["metadata_json"]))
+    is_phage = is_phage_genus_code(str(item_row["genus_code"] or ""))
+    changed = False
+
+    species_cn = str(item_row["species_cn"] or "")
+    species_latin = str(item_row["species_latin"] or "")
+    storage_date = str(item_row["storage_date"] or "")
+    original_code = str(item_row["original_code"] or "")
+    host = str(item_row["host"] or "")
+
+    if (val := _pick_patch_val(_parse_existing_passage_from_row(meta_obj), patch, "passage", only_missing)) is not None:
+        meta_obj["passageNumber"] = val
+        changed = True
+    if (val := _pick_patch_val(species_cn, patch, "species_cn", only_missing)) is not None:
+        species_cn = val
+        meta_obj["speciesCn"] = val
+        changed = True
+    if (val := _pick_patch_val(species_latin or meta_obj.get("speciesLatin"), patch, "species_latin", only_missing)) is not None:
+        species_latin = val
+        meta_obj["speciesLatin"] = val
+        changed = True
+    if (val := _pick_patch_val(storage_date or meta_obj.get("storageDate"), patch, "storage_date", only_missing)) is not None:
+        storage_date = val
+        meta_obj["storageDate"] = val
+        changed = True
+    if (val := _pick_patch_val(original_code or meta_obj.get("phageOriginalCode") or meta_obj.get("originalCode"), patch, "original_code", only_missing)) is not None:
+        original_code = val
+        meta_obj["originalCode"] = val
+        if is_phage:
+            meta_obj["phageOriginalCode"] = val
+        changed = True
+    if (val := _pick_patch_val(host or meta_obj.get("optimalHostCode") or meta_obj.get("initialHostCode"), patch, "host", only_missing)) is not None:
+        host = val
+        if is_phage:
+            meta_obj["optimalHostCode"] = val
+        changed = True
+    if (val := _pick_patch_val(meta_obj.get("maxTiter") or meta_obj.get("titer"), patch, "max_titer", only_missing)) is not None:
+        meta_obj["maxTiter"] = val
+        changed = True
+
+    if not changed:
+        return False
+    conn.execute(
+        """
+        UPDATE preservation_batch_items
+        SET species_cn = ?, species_latin = ?, storage_date = ?, original_code = ?, host = ?,
+            metadata_json = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            species_cn,
+            species_latin,
+            storage_date,
+            original_code,
+            host,
+            json.dumps(meta_obj, ensure_ascii=False),
+            now_utc,
+            item_row["id"],
+        ),
+    )
+    return True
+
+
+def _apply_label_info_to_record_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    record_id: Optional[str],
+    sample_code: str,
+    patch: Dict[str, Any],
+    only_missing: bool,
+) -> bool:
+    """在事务内把补填字段更新到 records 表与 metadata JSON。"""
+    if not patch:
+        return False
+    rec_row = None
+    if record_id:
+        rec_row = conn.execute(
+            "SELECT id, species, strain, host, collection_date, sample_type, code_genus, code_passage, metadata "
+            "FROM records WHERE id = ?",
+            (record_id,),
+        ).fetchone()
+    clean_code = str(sample_code or "").strip().upper()
+    if rec_row is None and clean_code:
+        rec_row = conn.execute(
+            "SELECT id, species, strain, host, collection_date, sample_type, code_genus, code_passage, metadata "
+            "FROM records WHERE UPPER(sample_code) = ?",
+            (clean_code,),
+        ).fetchone()
+    if rec_row is None:
+        return False
+
+    meta_obj = dict(_parse_record_meta_dict(rec_row["metadata"]))
+    is_phage = str(rec_row["sample_type"] or "").strip().lower() in {
+        "phage",
+        "bacteriophage",
+        "噬菌体",
+    } or is_phage_genus_code(str(rec_row["code_genus"] or ""))
+    changed = False
+
+    species_val = rec_row["species"]
+    strain_val = rec_row["strain"]
+    host_val = rec_row["host"]
+    date_val = rec_row["collection_date"]
+    code_passage = rec_row["code_passage"]
+
+    if (val := _pick_patch_val(_parse_existing_passage_from_row(meta_obj, code_passage), patch, "passage", only_missing)) is not None:
+        meta_obj["passageNumber"] = val
+        code_passage = patch.get("_code_passage")
+        changed = True
+    if (val := _pick_patch_val(meta_obj.get("speciesCn") or species_val, patch, "species_cn", only_missing)) is not None:
+        species_val = val
+        meta_obj["speciesCn"] = val
+        changed = True
+    if (val := _pick_patch_val(meta_obj.get("speciesLatin"), patch, "species_latin", only_missing)) is not None:
+        meta_obj["speciesLatin"] = val
+        changed = True
+    if (val := _pick_patch_val(date_val or meta_obj.get("storageDate"), patch, "storage_date", only_missing)) is not None:
+        date_val = val
+        meta_obj["storageDate"] = val
+        changed = True
+    if (val := _pick_patch_val(strain_val or meta_obj.get("originalCode") or meta_obj.get("phageOriginalCode"), patch, "original_code", only_missing)) is not None:
+        strain_val = val
+        meta_obj["originalCode"] = val
+        if is_phage:
+            meta_obj["phageOriginalCode"] = val
+        changed = True
+    if (val := _pick_patch_val(meta_obj.get("optimalHostCode") or host_val or meta_obj.get("initialHostCode"), patch, "host", only_missing)) is not None:
+        host_val = val
+        if is_phage:
+            meta_obj["optimalHostCode"] = val
+        changed = True
+    if (val := _pick_patch_val(meta_obj.get("maxTiter") or meta_obj.get("titer"), patch, "max_titer", only_missing)) is not None:
+        meta_obj["maxTiter"] = val
+        changed = True
+
+    if not changed:
+        return False
+    conn.execute(
+        "UPDATE records SET species = ?, strain = ?, host = ?, collection_date = ?, code_passage = ?, metadata = ? WHERE id = ?",
+        (
+            species_val,
+            strain_val,
+            host_val,
+            date_val,
+            code_passage,
+            json.dumps(meta_obj, ensure_ascii=False),
+            rec_row["id"],
+        ),
+    )
+    return True
+
+
 def _normalize_row_metadata_for_db(item: Dict[str, Any]) -> Dict[str, Any]:
     raw_extra = item.get("metadata")
     meta: Dict[str, Any] = dict(raw_extra) if isinstance(raw_extra, dict) else {}
@@ -1862,16 +2188,30 @@ class PreservationService:
             ).fetchall()
             batch_ids = [str(r["id"]) for r in rows]
             missing_counts: Dict[str, int] = {bid: 0 for bid in batch_ids}
+            missing_info_counts: Dict[str, int] = {bid: 0 for bid in batch_ids}
+            missing_field_sets: Dict[str, List[str]] = {bid: [] for bid in batch_ids}
             if batch_ids:
                 placeholders = ",".join("?" for _ in batch_ids)
                 item_rows = conn.execute(
-                    f"SELECT batch_id, metadata_json FROM preservation_batch_items WHERE batch_id IN ({placeholders})",
+                    f"""
+                    SELECT batch_id, genus_code, species_cn, species_latin, storage_date,
+                           original_code, host, metadata_json
+                    FROM preservation_batch_items
+                    WHERE batch_id IN ({placeholders})
+                    """,
                     batch_ids,
                 ).fetchall()
                 for it_row in item_rows:
+                    bid = str(it_row["batch_id"])
                     if not _parse_existing_passage_from_row(it_row["metadata_json"]):
-                        bid = str(it_row["batch_id"])
                         missing_counts[bid] = missing_counts.get(bid, 0) + 1
+                    row_missing = _inspect_batch_item_missing_label_fields(it_row)
+                    if row_missing:
+                        missing_info_counts[bid] = missing_info_counts.get(bid, 0) + 1
+                        bucket = missing_field_sets.setdefault(bid, [])
+                        for lbl in row_missing:
+                            if lbl not in bucket:
+                                bucket.append(lbl)
             out: List[Dict[str, Any]] = []
             for r in rows:
                 bid = str(r["id"])
@@ -1885,6 +2225,8 @@ class PreservationService:
                         "synced_items": int(r["synced_items"] or 0),
                         "failed_items": int(r["failed_items"] or 0),
                         "missing_passage_count": missing_counts.get(bid, 0),
+                        "missing_info_count": missing_info_counts.get(bid, 0),
+                        "missing_fields_summary": missing_field_sets.get(bid, []),
                         "print_status": r["print_status"],
                         "remote_error": r["remote_error"],
                         "tsv_by_sheet": json.loads(r["tsv_by_sheet_json"] or "{}"),
@@ -2189,6 +2531,140 @@ class PreservationService:
                     passage_label=target_label,
                     only_missing=row_only_missing,
                     now_utc=now_utc,
+                ):
+                    updated_items += 1
+            conn.commit()
+        finally:
+            conn.close()
+        return {
+            "ok": True,
+            "scope": clean_scope,
+            "updated_records": updated_records,
+            "updated_items": updated_items,
+        }
+
+    def update_batch_label_info(
+        self,
+        batch_id: str,
+        *,
+        fields: Optional[Dict[str, str]] = None,
+        only_missing: bool = True,
+        item_updates: Optional[Dict[str, Dict[str, str]]] = None,
+    ) -> Dict[str, Any]:
+        """为历史保藏批次统一或按株补填/修正打印标签核心字段，同步写回批次明细与 records。"""
+        default_patch, explicit_map = _resolve_label_info_patches(fields, item_updates)
+        now_utc = _utc_now_iso()
+        updated_items = 0
+        updated_records = 0
+        conn = self._connect()
+        try:
+            batch_row = conn.execute(
+                "SELECT id FROM preservation_batches WHERE id = ?",
+                (batch_id,),
+            ).fetchone()
+            if batch_row is None:
+                raise KeyError(f"保藏批次不存在: {batch_id}")
+            item_rows = conn.execute(
+                "SELECT * FROM preservation_batch_items WHERE batch_id = ? ORDER BY created_at ASC, rowid ASC",
+                (batch_id,),
+            ).fetchall()
+            for it in item_rows:
+                code = str(it["sample_code"] or "").strip().upper()
+                rec_id = str(it["record_id"] or "").strip()
+                explicit_patch = explicit_map.get(code) or (explicit_map.get(rec_id) if rec_id else None)
+                combined_patch = _build_combined_item_patch(
+                    it, default_patch, explicit_patch, only_missing=only_missing
+                )
+                if combined_patch and _apply_label_info_to_batch_item_in_tx(
+                    conn, it, combined_patch, only_missing=False, now_utc=now_utc
+                ):
+                    updated_items += 1
+                rec_changed = False
+                if default_patch and _apply_label_info_to_record_in_tx(
+                    conn, record_id=rec_id or None, sample_code=code, patch=default_patch, only_missing=only_missing
+                ):
+                    rec_changed = True
+                if explicit_patch and _apply_label_info_to_record_in_tx(
+                    conn, record_id=rec_id or None, sample_code=code, patch=explicit_patch, only_missing=False
+                ):
+                    rec_changed = True
+                if rec_changed:
+                    updated_records += 1
+            if updated_items > 0:
+                conn.execute(
+                    "UPDATE preservation_batches SET updated_at = ? WHERE id = ?",
+                    (now_utc, batch_id),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        return {
+            "ok": True,
+            "batch_id": batch_id,
+            "updated_items": updated_items,
+            "updated_records": updated_records,
+            "label_print_payload": self.get_batch_print_payload(batch_id),
+        }
+
+    def backfill_records_label_info(
+        self,
+        *,
+        fields: Optional[Dict[str, str]] = None,
+        only_missing: bool = True,
+        scope: str = "selected",
+        sample_codes: Optional[Sequence[str]] = None,
+        record_ids: Optional[Sequence[str]] = None,
+        item_updates: Optional[Dict[str, Dict[str, str]]] = None,
+    ) -> Dict[str, Any]:
+        """批量或按选定记录补填打印标签所需核心字段，同步写回 records 与关联历史保藏批次。"""
+        clean_scope = str(scope or "selected").strip().lower()
+        if clean_scope not in {"selected", "all_batches", "all_missing"}:
+            raise ValueError(f"不支持的回填范围: {scope}")
+        default_patch, explicit_map = _resolve_label_info_patches(fields, item_updates)
+        now_utc = _utc_now_iso()
+        updated_records = 0
+        updated_items = 0
+        conn = self._connect()
+        try:
+            rec_rows = self._collect_target_records_for_backfill(
+                conn,
+                scope=clean_scope,
+                sample_codes=sample_codes,
+                record_ids=record_ids,
+                explicit_map={k: ("", None) for k in explicit_map},
+            )
+            for r in rec_rows:
+                rid = str(r["id"] or "").strip()
+                code = str(r["sample_code"] or "").strip().upper()
+                explicit_patch = explicit_map.get(code) or explicit_map.get(rid)
+                rec_changed = False
+                if default_patch and _apply_label_info_to_record_in_tx(
+                    conn, record_id=rid, sample_code=code, patch=default_patch, only_missing=only_missing
+                ):
+                    rec_changed = True
+                if explicit_patch and _apply_label_info_to_record_in_tx(
+                    conn, record_id=rid, sample_code=code, patch=explicit_patch, only_missing=False
+                ):
+                    rec_changed = True
+                if rec_changed:
+                    updated_records += 1
+
+            pbi_rows = conn.execute(
+                "SELECT * FROM preservation_batch_items ORDER BY created_at ASC, rowid ASC"
+            ).fetchall()
+            target_code_set = {str(r["sample_code"] or "").strip().upper() for r in rec_rows if r["sample_code"]}
+            target_rid_set = {str(r["id"] or "").strip() for r in rec_rows if r["id"]}
+            for it in pbi_rows:
+                code = str(it["sample_code"] or "").strip().upper()
+                rid = str(it["record_id"] or "").strip()
+                if clean_scope == "selected" and code not in target_code_set and rid not in target_rid_set:
+                    continue
+                explicit_patch = explicit_map.get(code) or (explicit_map.get(rid) if rid else None)
+                combined_patch = _build_combined_item_patch(
+                    it, default_patch, explicit_patch, only_missing=only_missing
+                )
+                if combined_patch and _apply_label_info_to_batch_item_in_tx(
+                    conn, it, combined_patch, only_missing=False, now_utc=now_utc
                 ):
                     updated_items += 1
             conn.commit()
