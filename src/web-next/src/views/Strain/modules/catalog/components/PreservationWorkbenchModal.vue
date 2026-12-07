@@ -549,6 +549,13 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
               class="wb-input compact-in small-in"
               placeholder="最适培养基"
             />
+            <input
+              v-model="batchDefaults.passage"
+              class="wb-input compact-in small-in"
+              placeholder="传代代数（如 P1）"
+              aria-label="统一传代代数"
+              data-testid="batch-default-passage"
+            />
             <label class="tube-count-batch">
               <span>保种管数</span>
               <input
@@ -635,6 +642,14 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                 @keydown.enter="handleManualEnter"
               />
             </template>
+            <input
+              v-model="manualForm.passage"
+              class="wb-input compact-in small-in"
+              placeholder="传代代数（如 P1）"
+              aria-label="手工追加传代代数"
+              data-testid="manual-passage"
+              @keydown.enter="handleManualEnter"
+            />
             <button
               type="button"
               class="wb-btn-outline"
@@ -874,6 +889,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                   <th>分配编号</th>
                   <th>标识</th>
                   <th>保种管数</th>
+                  <th>传代代数</th>
                   <th>分配盒号与孔位</th>
                   <th>远端行号</th>
                   <template v-if="isPhageMode">
@@ -987,6 +1003,15 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                       aria-label="单株保种管数"
                       :data-testid="`plan-tube-count-${idx}`"
                       @change="handleTubeCountChange(idx, Number(($event.target as HTMLInputElement).value))"
+                    />
+                  </td>
+                  <td>
+                    <input
+                      v-model="item.passage"
+                      class="wb-input passage-in"
+                      placeholder="如 P1"
+                      aria-label="单株传代代数"
+                      :data-testid="`plan-passage-${idx}`"
                     />
                   </td>
                   <td class="mono">{{ item.position || '-' }}</td>
@@ -1970,6 +1995,12 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
 .tube-count-in {
   width: 56px;
   min-width: 56px;
+  text-align: center;
+}
+
+.passage-in {
+  width: 72px;
+  min-width: 68px;
   text-align: center;
 }
 

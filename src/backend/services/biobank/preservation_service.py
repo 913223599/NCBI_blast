@@ -51,6 +51,7 @@ from .preservation_allocator import (
     build_label_print_payload,
     build_tsv_by_sheet,
     is_phage_genus_code,
+    normalize_passage_value,
     normalize_tube_count,
     serial_to_box_location,
     suggest_genus_code,
@@ -185,6 +186,25 @@ def _connector_looks_like_phage(connector: Dict[str, Any]) -> bool:
     return ("噬菌体" in name) or ("phage" in name)
 
 
+def _extract_item_passage(item: Dict[str, Any]) -> Tuple[str, Optional[int]]:
+    """提取并规范化保藏条目的传代代数，返回 `(标签文本如 'P1', 整型代数如 1)`。"""
+    raw_meta = item.get("metadata")
+    meta = raw_meta if isinstance(raw_meta, dict) else {}
+    for cand in (
+        item.get("passage"),
+        item.get("passage_number"),
+        item.get("passageNumber"),
+        item.get("code_passage"),
+        item.get("codePassage"),
+        meta.get("passageNumber"),
+        meta.get("passage"),
+    ):
+        label, num = normalize_passage_value(cand)
+        if label or num is not None:
+            return label, num
+    return "", None
+
+
 def _normalize_row_metadata_for_db(item: Dict[str, Any]) -> Dict[str, Any]:
     raw_extra = item.get("metadata")
     meta: Dict[str, Any] = dict(raw_extra) if isinstance(raw_extra, dict) else {}
@@ -231,6 +251,9 @@ def _normalize_row_metadata_for_db(item: Dict[str, Any]) -> Dict[str, Any]:
         val = str(item.get(src_key) or "").strip()
         if val:
             meta[meta_key] = val
+    passage_label, _ = _extract_item_passage(item)
+    if passage_label:
+        meta["passageNumber"] = passage_label
     raw_slots = item.get("tube_slots")
     if isinstance(raw_slots, list) and raw_slots:
         clean_slots = [str(s).strip() for s in raw_slots if str(s).strip()]
@@ -327,6 +350,7 @@ def _prepare_items_for_binding(raw_items: Sequence[Dict[str, Any]]) -> List[Dict
             or extract_logical_box_code(resolved_pos, None, item.get("metadata"))
             or slot_fallback["box_id"]
         )
+        passage_label, _ = _extract_item_passage(item)
         prepared.append(
             {
                 **item,
@@ -335,6 +359,7 @@ def _prepare_items_for_binding(raw_items: Sequence[Dict[str, Any]]) -> List[Dict
                 "position": resolved_pos,
                 "tube_slots": resolved_slots,
                 "tube_count": len(resolved_slots),
+                "passage": passage_label,
                 "custom_tube_layout": bool(item.get("custom_tube_layout")) or len(resolved_slots) != DEFAULT_TUBE_COUNT,
             }
         )
@@ -1076,6 +1101,7 @@ class PreservationService:
             db_cabinet_id = item_binding["cabinet_id"] if is_physically_bound else None
             db_drawer_id = item_binding["drawer_id"] if is_physically_bound else None
             db_box_id = item_binding["physical_box_id"] if is_physically_bound else logical_box_id
+            passage_label, code_passage = _extract_item_passage(item)
 
             meta_dict = _normalize_row_metadata_for_db(
                 {
@@ -1088,6 +1114,7 @@ class PreservationService:
                     "storage_date": storage_date,
                     "source_flag": source_flag,
                     "original_code": original_code,
+                    "passage": passage_label,
                     "sequence": sequence_text,
                 }
             )
@@ -1119,10 +1146,10 @@ class PreservationService:
                     id, name, accession, species, strain, sample_type, sequence_type,
                     source, host, collection_date,
                     freezer_id, shelf_id, cabinet_id, drawer_id, box_id, position,
-                    sample_code, code_source, code_category, code_genus, code_serial,
+                    sample_code, code_source, code_category, code_genus, code_passage, code_serial,
                     sequence, country, metadata, added_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record_id,
@@ -1145,6 +1172,7 @@ class PreservationService:
                     source_flag,
                     record_code_category,
                     genus_code,
+                    code_passage,
                     serial_num,
                     sequence_text or None,
                     country_val or None,
@@ -1175,6 +1203,7 @@ class PreservationService:
                 "storage_date": storage_date,
                 "sample_type": record_sample_type,
                 "original_code": original_code or phage_original_code,
+                "passage": passage_label,
                 "country": country_val,
                 "source": source_val,
                 "host": host_val,
@@ -1812,6 +1841,11 @@ class PreservationService:
                 it_keys = set(it.keys())
                 item_genus = str(it["genus_code"] or "").strip().upper()
                 item_sample_type = "Phage" if is_phage_genus_code(item_genus) else "Bacteria"
+                item_passage, _ = (
+                    normalize_passage_value(meta_obj.get("passageNumber") or meta_obj.get("passage"))
+                    if isinstance(meta_obj, dict)
+                    else ("", None)
+                )
                 items_list.append(
                     {
                         "id": it["id"],
@@ -1833,6 +1867,7 @@ class PreservationService:
                         "is_gap_fill": bool(it["is_gap_fill"]),
                         "storage_date": it["storage_date"] or "",
                         "original_code": it["original_code"] or "",
+                        "passage": item_passage,
                         "country": (it["country"] or "") if "country" in it_keys else "",
                         "source": it["source"] or "",
                         "host": it["host"] or "",

@@ -304,6 +304,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     has_depolymerase_halo: '否',
     is_base_formula: '否',
     tube_count: 3,
+    passage: '',
   })
 
   // 手工新增条目的输入状态
@@ -325,6 +326,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     has_depolymerase_halo: '否',
     is_base_formula: '否',
     tube_count: 3,
+    passage: '',
   })
 
   // 新属码登记表单状态
@@ -419,6 +421,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       accession: item.accession,
       sequence: item.sequence,
       tube_count: normalizeTubeCount(item.tube_count ?? item.tube_slots?.length, 3),
+      passage: item.passage,
     }))
   }
 
@@ -548,6 +551,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
           accession: q.accession,
           sequence: q.sequence,
           tube_count: normalizeTubeCount(q.tube_count ?? batchDefaults.tube_count, 3),
+          passage: q.passage || batchDefaults.passage.trim(),
         }
       })
       await runPlan(inputs, refreshRemoteBeforePlan.value)
@@ -566,6 +570,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       return {
         ...item,
         tube_count: nextTubeCount,
+        passage: batchDefaults.passage.trim() ? batchDefaults.passage.trim() : item.passage,
         source_flag: batchDefaults.source_flag || item.source_flag,
         storage_date: batchDefaults.storage_date || item.storage_date,
         country: batchDefaults.country.trim() ? batchDefaults.country.trim() : item.country,
@@ -630,12 +635,14 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       host: resolvedHost,
       growth_temp: manualForm.growth_temp.trim() || batchDefaults.growth_temp,
       tube_count: normalizeTubeCount(batchDefaults.tube_count, 3),
+      passage: manualForm.passage.trim() || batchDefaults.passage.trim(),
     }
     strainStore.enqueuePreservationDrafts([draft])
     manualForm.original_code = ''
     manualForm.species_cn = ''
     manualForm.species_latin = ''
     manualForm.max_titer = ''
+    manualForm.passage = ''
     const nextInputs = [..._toDraftInputsFromPlanned(), draft]
     await runPlan(nextInputs, false)
   }

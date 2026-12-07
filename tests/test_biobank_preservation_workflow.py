@@ -2128,3 +2128,91 @@ def test_custom_tube_count_allocation_validation_commit_and_label_payload(tmp_pa
     with sqlite3.connect(db_path) as sql:
         meta_row = sql.execute("SELECT metadata FROM records WHERE sample_code = 'HJBV0002'").fetchone()
         assert '"tubeCount": 2' in str(meta_row[0])
+
+
+def test_preservation_passage_roundtrip_to_records_and_label_payload(tmp_path: Path) -> None:
+    """验证批量保藏传代代数（如 P1/2/空）从 plan、commit 落盘到 records 与标签打印的完整闭环。"""
+    import json
+    import sqlite3
+
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.label_print.biobank_adapter import (
+        preservation_payload_to_label_records,
+    )
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path).cleanup()
+    svc = PreservationService(db_path=db_path, sequence_db=SequenceDBManager(tmp_path / "seq.db"))
+
+    drafts = [
+        {
+            "source_module": "manual",
+            "original_code": "PASS-1",
+            "species_cn": "副溶血弧菌",
+            "species_latin": "Vibrio parahaemolyticus",
+            "country": "青岛",
+            "source": "海水",
+            "host": "对虾",
+            "passage": "P1",
+        },
+        {
+            "source_module": "manual",
+            "original_code": "PASS-2",
+            "species_cn": "副溶血弧菌",
+            "species_latin": "Vibrio parahaemolyticus",
+            "country": "青岛",
+            "source": "海水",
+            "host": "对虾",
+            "passage": "2",
+        },
+        {
+            "source_module": "manual",
+            "original_code": "PASS-3",
+            "species_cn": "副溶血弧菌",
+            "species_latin": "Vibrio parahaemolyticus",
+            "country": "青岛",
+            "source": "海水",
+            "host": "对虾",
+            "passage": "",
+        },
+    ]
+
+    plan = svc.plan_preservation(drafts, refresh_remote=False)
+    assert plan["format_validation"]["ok"] is True
+    assert [it.get("passage") for it in plan["items"]] == ["P1", "P2", ""]
+
+    commit_res = svc.commit_preservation(
+        {
+            "source_module": "manual",
+            "sync_to_remote": False,
+            "write_mode": "local_fallback",
+            "items": plan["items"],
+        }
+    )
+    assert commit_res["ok"] is True
+
+    with sqlite3.connect(db_path) as sql:
+        sql.row_factory = sqlite3.Row
+        rows = sql.execute(
+            "SELECT sample_code, code_passage, metadata FROM records "
+            "WHERE sample_code IN ('HJBV0001', 'HJBV0002', 'HJBV0003') ORDER BY sample_code ASC"
+        ).fetchall()
+    assert len(rows) == 3
+    assert [r["code_passage"] for r in rows] == [1, 2, None]
+    metas = [json.loads(r["metadata"] or "{}") for r in rows]
+    assert [m.get("passageNumber") for m in metas] == ["P1", "P2", None]
+
+    jobs = commit_res["label_print_payload"]["jobs"]
+    assert [job.get("passage") for job in jobs] == ["P1", "P2", ""]
+
+    batch_id = commit_res["batch"]["id"]
+    batch_detail = svc.get_batch(batch_id)
+    assert [it.get("passage") for it in batch_detail["items"]] == ["P1", "P2", ""]
+
+    reprint_payload = svc.get_batch_print_payload(batch_id)
+    assert [job.get("passage") for job in reprint_payload["jobs"]] == ["P1", "P2", ""]
+
+    label_records = preservation_payload_to_label_records(reprint_payload, expand_tubes=False)
+    assert [rec.get("passage") for rec in label_records] == ["P1", "P2", ""]

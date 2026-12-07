@@ -50,3 +50,14 @@
 - **影响面全栈验证结果**：
   - 后端：`ruff check`、复杂度检查 `C901 <= 25`、`npx pyright`（0 errors, 0 warnings）及 `.\.venv\Scripts\python.exe -m pytest tests/test_biobank_label_print.py tests/test_biobank_preservation_workflow.py tests/test_tencent_docs_sheet_db.py -q`（57 passed）全部通过。
   - 前端：`eslint`、`npx vitest run`（3 个测试套件共 41 项用例全部通过）及 `npm run build`（`vue-tsc -b && vite build`）均通过。
+
+## 6. 批量保藏工作台传代代数（`P1`）录入、落盘与标签透传闭环
+- **前端工作台录入与透传**（[biobankPreservation.ts](file:///f:/NCBI%20blast/src/web-next/src/bridge/domains/biobankPreservation.ts)、[types.ts](file:///f:/NCBI%20blast/src/web-next/src/stores/strain/types.ts)、[usePreservationWorkbench.ts](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/catalog/composables/usePreservationWorkbench.ts)、[PreservationWorkbenchModal.vue](file:///f:/NCBI%20blast/src/web-next/src/views/Strain/modules/catalog/components/PreservationWorkbenchModal.vue)）：
+  - 在批量公共字段栏、手工追加栏及计划明细表增加 `传代代数`（默认留空，不伪造数值），支持填写统一代数（如 `P1`）一键「应用至全表」及逐行单独编辑。
+  - 在算号重算与提交保藏载荷中完整透传每条记录的 `passage` 字段。
+- **后端规范化、双端持久化与标签载荷生成**（[preservation_allocator.py](file:///f:/NCBI%20blast/src/backend/services/biobank/preservation_allocator.py)、[preservation_service.py](file:///f:/NCBI%20blast/src/backend/services/biobank/preservation_service.py)）：
+  - 新增 `normalize_passage_value()` 与 `_extract_item_passage()`，将 `1`/`p1`/`P1` 统一规整为 `("P1", 1)`，`0` 或空串返回 `("", None)`（非纯数字自定义代数仅保留标签串，不硬写入整数列）。
+  - 在 `allocate_slots_gap_first()`、`_prepare_items_for_binding()` 与 `get_batch()` 中透传 `"passage"`；在 `_persist_local_preservation_tx()` 中将整型代数写入 `records.code_passage`，并将非空标签写入 `records.metadata.passageNumber` 与 `preservation_batch_items.metadata_json.passageNumber`，确保实时打印与历史批次补打均可自动填充斑马标签右上角 `{passage}`。
+- **本次影响面验证结果**：
+  - 后端：`ruff check`、`C901 <= 25`、`npx pyright`（0 errors, 0 warnings）及 `.\.venv\Scripts\python.exe -m pytest tests/test_biobank_preservation_workflow.py tests/test_biobank_label_print.py -q`（`28 passed`）全部通过。
+  - 前端：`eslint`（0 errors, 0 warnings）、`npx vitest run src/views/Strain/__tests__/preservationWorkbench.test.ts src/views/Strain/__tests__/labelPrintModule.test.ts`（2 个套件共 `29 passed`）与 `npm run build`（`vue-tsc -b && vite build`）均通过。

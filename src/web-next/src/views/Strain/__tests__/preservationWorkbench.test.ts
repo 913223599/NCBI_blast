@@ -2883,4 +2883,125 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     expect(wrapper.find('[data-testid="preservation-plan-table"]').exists()).toBe(false)
     wrapper.unmount()
   })
+
+  it('支持批量统一设置与单行编辑传代代数并透传至重算和提交载荷', async () => {
+    const strainStore = useStrainStore()
+    strainStore.initFromDatabase = mockInitFromDatabase
+    strainStore.enqueuePreservationDrafts([
+      {
+        source_module: 'manual',
+        original_code: 'PASS-01',
+        species_cn: '副溶血弧菌',
+        species_latin: 'Vibrio parahaemolyticus',
+        country: '青岛',
+        source: '海水',
+        host: '对虾',
+      },
+      {
+        source_module: 'manual',
+        original_code: 'PASS-02',
+        species_cn: '副溶血弧菌',
+        species_latin: 'Vibrio parahaemolyticus',
+        country: '青岛',
+        source: '海水',
+        host: '对虾',
+      },
+    ])
+
+    mockBridge.planBiobankPreservation.mockImplementation(
+      async (req: { items?: Array<Record<string, unknown>> }) => {
+        const items = (req?.items || []).map((it, idx) => {
+          const count = Number(it.tube_count ?? 3)
+          return {
+            ...it,
+            index: idx,
+            matched: true,
+            match_basis: 'latin',
+            genus_code: 'HJBV',
+            sheet_name: 'HJBV',
+            serial_number: idx + 1,
+            sample_code: `HJBV000${idx + 1}`,
+            source_flag: '-',
+            box_code: 'AA',
+            box_id: 'HJBV-AA',
+            slot_range: count === 1 ? '01' : `01~0${count}`,
+            tube_slots: Array.from({ length: count }, (_, k) => String(k + 1).padStart(2, '0')),
+            tube_count: count,
+            position: count === 1 ? 'HJBV-AA-01' : `HJBV-AA-01~0${count}`,
+            is_gap_fill: false,
+            target_excel_row: 3 + idx,
+            storage_date: '2026-12-07',
+          }
+        })
+        return {
+          connector_id: 'conn_online_1',
+          connector_name: '在线菌株入库表',
+          remote_refreshed: false,
+          rules: [],
+          items,
+        }
+      }
+    )
+
+    mockBridge.commitBiobankPreservation.mockResolvedValue({
+      ok: true,
+      batch: {
+        id: 'pres_passage_01',
+        connector_id: 'conn_online_1',
+        source_module: 'manual',
+        status: 'remote_synced',
+        total_items: 2,
+        synced_items: 2,
+        failed_items: 0,
+        print_status: 'pending',
+        tsv_by_sheet: {},
+        created_at: '2026-12-07T12:00:00Z',
+        updated_at: '2026-12-07T12:00:00Z',
+      },
+      items: [],
+      label_print_payload: {
+        schema_version: 'biobank.label_print.v1',
+        batch_id: 'pres_passage_01',
+        source_module: 'manual',
+        created_at: '2026-12-07T12:00:00Z',
+        print_status: 'pending',
+        jobs: [],
+      },
+    })
+
+    const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
+    await flushPromises()
+
+    const planCountBeforeDefaults = mockBridge.planBiobankPreservation.mock.calls.length
+    const batchPassageInput = wrapper.find('[data-testid="batch-default-passage"]')
+    expect(batchPassageInput.exists()).toBe(true)
+    await batchPassageInput.setValue('P1')
+    await wrapper.find('[data-testid="apply-batch-defaults-btn"]').trigger('click')
+    await flushPromises()
+
+    expect((wrapper.find('[data-testid="plan-passage-0"]').element as HTMLInputElement).value).toBe('P1')
+    expect((wrapper.find('[data-testid="plan-passage-1"]').element as HTMLInputElement).value).toBe('P1')
+    expect(mockBridge.planBiobankPreservation.mock.calls.length).toBe(planCountBeforeDefaults)
+
+    await wrapper.find('[data-testid="plan-passage-1"]').setValue('P3')
+
+    const rowTubeInput = wrapper.find('[data-testid="plan-tube-count-0"]')
+    await rowTubeInput.setValue('4')
+    await rowTubeInput.trigger('change')
+    await flushPromises()
+
+    const replanReq = mockBridge.planBiobankPreservation.mock.calls.at(-1)?.[0] as {
+      items: Array<{ passage?: string; tube_count?: number }>
+    }
+    expect(replanReq.items.map((it) => it.passage)).toEqual(['P1', 'P3'])
+
+    await wrapper.find('[data-testid="preservation-commit-btn"]').trigger('click')
+    await flushPromises()
+
+    const commitReq = mockBridge.commitBiobankPreservation.mock.calls.at(-1)?.[0] as {
+      items: Array<{ passage?: string }>
+    }
+    expect(commitReq.items.map((it) => it.passage)).toEqual(['P1', 'P3'])
+    wrapper.unmount()
+  })
 })

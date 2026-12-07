@@ -109,6 +109,23 @@ def normalize_tube_count(raw_val: Any, default: int = DEFAULT_TUBE_COUNT) -> int
     return max(MIN_TUBE_COUNT, min(MAX_TUBE_COUNT, num))
 
 
+_PASSAGE_NUM_RE = re.compile(r"^[Pp]?(\d+)$")
+
+
+def normalize_passage_value(raw_value: Any) -> Tuple[str, Optional[int]]:
+    """规范化传代代数为 `(展示标签如 'P1', 整型代数如 1)`；0 或空串返回 `('', None)`。"""
+    text = "" if raw_value is None else str(raw_value).strip()
+    if not text:
+        return "", None
+    matched = _PASSAGE_NUM_RE.match(text)
+    if matched:
+        num = int(matched.group(1))
+        if num <= 0:
+            return "", None
+        return f"P{num}", num
+    return text, None
+
+
 def format_box_position(
     genus_code: str,
     box_index: int,
@@ -672,6 +689,17 @@ def allocate_slots_gap_first(
         host_val = str(raw_item.get("host") or "").strip()
         host_sample_val = str(raw_item.get("host_sample") or "").strip()
         original_code_val = str(raw_item.get("original_code") or raw_item.get("strain") or "").strip()
+        raw_meta_obj = raw_item.get("metadata")
+        raw_meta_dict = raw_meta_obj if isinstance(raw_meta_obj, dict) else {}
+        passage_cand = (
+            raw_item.get("passage")
+            or raw_item.get("passage_number")
+            or raw_item.get("passageNumber")
+            or raw_item.get("code_passage")
+            or raw_meta_dict.get("passageNumber")
+            or raw_meta_dict.get("passage")
+        )
+        passage_label, _ = normalize_passage_value(passage_cand)
 
         entry = dict(raw_item)
         entry.update(
@@ -704,6 +732,7 @@ def allocate_slots_gap_first(
                 "host": host_val,
                 "host_sample": host_sample_val,
                 "original_code": original_code_val,
+                "passage": passage_label,
                 "is_verified": str(raw_item.get("is_verified") or ""),
                 "is_sequenced": is_sequenced,
                 "sequence": sequence_text,
@@ -1184,13 +1213,11 @@ def build_label_print_payload(
         optimal_medium = _meta_val(item, meta, "optimal_medium", "optimalMedium")
         halo = _meta_val(item, meta, "has_depolymerase_halo", "hasDepolymeraseHalo")
         base_formula = _meta_val(item, meta, "is_base_formula", "isBaseFormula")
-        raw_passage = (
+        raw_passage, _ = normalize_passage_value(
             _meta_val(item, meta, "passage", "passage")
             or _meta_val(item, meta, "passage_number", "passageNumber")
             or _meta_val(item, meta, "code_passage", "codePassage")
         )
-        if raw_passage == "0":
-            raw_passage = ""
         host_val = str(item.get("host") or optimal_host or initial_host or "").strip()
 
         jobs.append(

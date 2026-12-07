@@ -73,6 +73,7 @@ export interface PreservationDraftInput {
   accession?: string
   sequence?: string
   tube_count?: number
+  passage?: string
 }
 
 export type PhysicalBindingMode = 'auto' | 'rack' | 'box' | 'logical_only'
