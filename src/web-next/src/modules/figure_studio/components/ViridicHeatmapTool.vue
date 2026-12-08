@@ -21,6 +21,7 @@ const clusterReorder = ref<boolean>(true)
 const showValues = ref<boolean>(true)
 const dpi = ref<number>(300)
 const title = ref<string>('VIRIDIC Intergenomic Similarity & Alignment Matrix')
+const itemCount = ref<number>(0)
 const loading = ref<boolean>(false)
 const renderResult = ref<StudioRenderResponse | null>(null)
 
@@ -85,6 +86,32 @@ const phyloSelectOptions = computed<SampleOption[]>(() =>
   }))
 )
 
+const ALL_ITEMS_VALUE = 0
+
+const availableItemCount = computed<number>(() => {
+  const job = phyloJobs.value.find((j) => j.job_id === selectedJobId.value)
+  return job?.matrix_label_count ?? 0
+})
+
+const selectableItemCounts = computed<number[]>(() => {
+  const total = availableItemCount.value
+  if (total < 3) return []
+  return Array.from({ length: total - 1 }, (_, idx) => idx + 2)
+})
+
+const allItemsLabel = computed<string>(() =>
+  availableItemCount.value >= 2
+    ? t('studio.viridic.items_all', { count: availableItemCount.value })
+    : t('studio.viridic.items_all_fallback')
+)
+
+// 切换数据源后若目标条目数超出新数据源的矩阵规模，自动回退为“全部条目”
+watch(selectedJobId, () => {
+  if (itemCount.value !== ALL_ITEMS_VALUE && itemCount.value >= availableItemCount.value) {
+    itemCount.value = ALL_ITEMS_VALUE
+  }
+})
+
 async function loadSources(): Promise<void> {
   try {
     const res = await studioApi.getSources()
@@ -108,6 +135,7 @@ async function handleRender(forceDemo = false): Promise<void> {
       use_demo: forceDemo,
       cluster_reorder: clusterReorder.value,
       show_values: showValues.value,
+      max_items: itemCount.value,
       palette: palette.value,
       title: title.value,
       formats: ['pdf', 'svg', 'png'],
@@ -151,6 +179,24 @@ onMounted(() => {
         />
         <div v-if="!phyloJobs.length" class="empty-mini">
           暂无包含 ANI 矩阵的真实分析任务。请先运行进化树与 ANI 分析，或点击右上角“{{ t('studio.common.load_demo') }}”体验排版效果。
+        </div>
+      </div>
+
+      <div class="field">
+        <label>{{ t('studio.viridic.items_label') }}</label>
+        <select
+          v-model.number="itemCount"
+          class="neo-select"
+          data-testid="viridic-item-count"
+          :disabled="availableItemCount < 2"
+        >
+          <option :value="ALL_ITEMS_VALUE">{{ allItemsLabel }}</option>
+          <option v-for="cnt in selectableItemCounts" :key="cnt" :value="cnt">
+            {{ t('studio.viridic.items_option', { count: cnt }) }}
+          </option>
+        </select>
+        <div v-if="availableItemCount >= 2" class="field-hint">
+          {{ t('studio.viridic.items_hint', { count: availableItemCount }) }}
         </div>
       </div>
 
@@ -220,6 +266,7 @@ onMounted(() => {
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field label { font-size: 11px; font-weight: 600; color: #475569; }
 .empty-mini { font-size: 11px; color: #64748b; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 6px; padding: 8px; line-height: 1.45; }
+.field-hint { font-size: 10px; color: #64748b; line-height: 1.45; }
 .neo-select, .neo-input { width: 100%; border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px 8px; font-size: 12px; background: #fff; box-sizing: border-box; }
 .chk { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #334155; cursor: pointer; }
 .btn-primary { margin-top: 4px; width: 100%; padding: 9px; border: none; border-radius: 8px; background: #0f766e; color: #fff; font-size: 12px; font-weight: 700; cursor: pointer; }

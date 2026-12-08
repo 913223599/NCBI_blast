@@ -23,6 +23,7 @@ export interface StudioPhyloSourceItem {
   status: string
   leaf_count: number
   has_ani_matrix: boolean
+  matrix_label_count: number
   top_hits_count: number
   has_newick: boolean
   created_at: number
@@ -54,6 +55,8 @@ export interface ViridicRenderPayload {
   newick?: string | null
   cluster_reorder: boolean
   show_values: boolean
+  /** 参与出图的矩阵条目数；0 表示使用数据源提供的全部条目 */
+  max_items?: number
   palette: StudioPaletteType
   title: string
   formats: StudioFormatType[]

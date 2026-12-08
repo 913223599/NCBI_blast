@@ -340,6 +340,73 @@ export class PhyloTreeModel {
     this.rebuildIndex()
   }
 
+  /** 收集某节点子树下的全部叶节点名称（折叠节点同样展开统计）。 */
+  leafNamesUnder(nodeId: string): string[] {
+    const node = this.nodesById.get(nodeId)
+    if (!node) return []
+    const out: string[] = []
+    const walk = (cur: PhyloTreeNode) => {
+      if (cur.children.length === 0) {
+        if (cur.name) out.push(cur.name)
+        return
+      }
+      for (const child of cur.children) walk(child)
+    }
+    walk(node)
+    return out
+  }
+
+  /** 当前树全部叶节点名称（按遍历顺序）。 */
+  allLeafNames(): string[] {
+    if (!this.root) return []
+    return this.leafNamesUnder(this.root.id)
+  }
+
+  /**
+   * 剔除指定叶节点并折叠退化的单子内部节点（枝长累加到唯一子节点）。
+   * 返回实际被剔除的叶名列表；若全部叶节点都被剔除则保持原树不变。
+   */
+  pruneLeaves(names: string[]): string[] {
+    if (!this.root || names.length === 0) return []
+    const targets = new Set(names)
+    const currentLeaves = this.allLeafNames()
+    if (currentLeaves.length === 0 || currentLeaves.every((name) => targets.has(name))) return []
+    const removed: string[] = []
+
+    const pruneNode = (node: PhyloTreeNode): PhyloTreeNode | null => {
+      if (node.children.length === 0) {
+        if (node.name && targets.has(node.name)) {
+          removed.push(node.name)
+          return null
+        }
+        return node
+      }
+      const kept: PhyloTreeNode[] = []
+      for (const child of node.children) {
+        const next = pruneNode(child)
+        if (next) kept.push(next)
+      }
+      node.children = kept
+      if (kept.length === 0) return null
+      if (kept.length === 1) {
+        const only = kept[0]!
+        only.branchLength += node.branchLength
+        only.parent = node.parent
+        return only
+      }
+      for (const child of kept) child.parent = node
+      return node
+    }
+
+    const nextRoot = pruneNode(this.root)
+    if (!nextRoot) return []
+    nextRoot.parent = null
+    nextRoot.branchLength = 0
+    this.root = nextRoot
+    this.rebuildIndex()
+    return removed
+  }
+
   setCladeColor(nodeId: string, color: string | null): void {
     const node = this.nodesById.get(nodeId)
     if (!node) return

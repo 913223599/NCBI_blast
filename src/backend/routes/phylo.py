@@ -64,6 +64,11 @@ class RerootJobRequest(BaseModel):
     node_name: Optional[str] = None
 
 
+class PruneJobRequest(BaseModel):
+    leaf_names: Optional[List[str]] = None
+    restore: bool = False
+
+
 class PhageAniScreenRequest(BaseModel):
     files: Optional[List[str]] = None
     scope: Optional[DeliveryScopeConfig] = None
@@ -232,6 +237,20 @@ async def reroot_phylo_job(job_id: str, req: RerootJobRequest):
     except Exception as exc:
         logger.exception(f"Reroot phylo job failed ({job_id}): {exc}")
         raise HTTPException(status_code=500, detail=f"重定根失败: {exc}") from exc
+
+
+@router.post("/jobs/{job_id}/prune", response_model=PhyloJobRecord)
+async def prune_phylo_job(job_id: str, req: PruneJobRequest):
+    try:
+        rec = get_phylo_executor().prune_saved_job(job_id, leaf_names=req.leaf_names, restore=req.restore)
+        if rec.node_metadata:
+            rec.node_metadata = enrich_node_metadata(rec.node_metadata)
+        return rec
+    except (InvalidInputError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(f"Prune phylo job failed ({job_id}): {exc}")
+        raise HTTPException(status_code=500, detail=f"修剪进化树失败: {exc}") from exc
 
 
 def _resolve_job_dir(rec: PhyloJobRecord) -> Path:

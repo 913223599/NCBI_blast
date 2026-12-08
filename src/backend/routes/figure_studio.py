@@ -98,6 +98,19 @@ def _execute_viridic(req: ViridicRenderRequest) -> Dict[str, Any]:
     elif not req.labels:
         raise ValueError("请提供 VIRIDIC 矩阵数据或关联系统发育任务，或开启示例模式 (use_demo=True)")
 
+    (
+        resolved_req.labels,
+        resolved_req.wgani_matrix,
+        resolved_req.af_matrix,
+        resolved_req.genome_lengths,
+    ) = data_bridge.truncate_viridic_items(
+        resolved_req.labels,
+        resolved_req.wgani_matrix,
+        resolved_req.af_matrix,
+        resolved_req.genome_lengths,
+        req.max_items,
+    )
+
     render_id, out_dir = data_bridge.create_render_dir("viridic")
     paths = ViridicHeatmapRenderer.render(out_dir=out_dir, req=resolved_req)
     return data_bridge.build_figure_files_and_save_meta(
@@ -106,7 +119,7 @@ def _execute_viridic(req: ViridicRenderRequest) -> Dict[str, Any]:
         resolved_req.title,
         out_dir,
         paths,
-        metadata={"is_demo": is_demo},
+        metadata={"is_demo": is_demo, "item_count": len(resolved_req.labels)},
     )
 
 

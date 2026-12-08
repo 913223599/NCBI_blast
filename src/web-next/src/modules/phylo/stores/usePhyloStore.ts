@@ -61,6 +61,7 @@ export const usePhyloStore = defineStore('phylo', () => {
     local_ref_dir: null,
     outgroup_ids: [],
     mash_top_k: 40,
+    ani_matrix_max: 16,
   })
   const aniResult = ref<AniScreenResult | null>(null)
   const referenceCandidates = ref<ReferenceCandidate[]>([])
@@ -109,6 +110,7 @@ export const usePhyloStore = defineStore('phylo', () => {
   const originalNewick = ref<string>('')
   const treeModel = shallowRef<PhyloTreeModel>(markRaw(new PhyloTreeModel()))
   const treeRevision = ref(0)
+  const prunedLeafNames = ref<string[]>([])
 
   // 主视口预览模式：交互式拓扑树 vs 出图预览
   const viewportMode = ref<'interactive' | 'publication'>('interactive')
@@ -152,6 +154,10 @@ export const usePhyloStore = defineStore('phylo', () => {
   })
 
   const hasTree = computed(() => Boolean(rawNewick.value && treeModel.value.root))
+
+  const prunedCount = computed(() => prunedLeafNames.value.length)
+
+  const hasPrunedLeaves = computed(() => prunedCount.value > 0)
 
   const availablePublicationFigures = computed<PublicationFigureItem[]>(() => {
     const raw = currentJob.value?.artifacts?.publication_figures
@@ -269,6 +275,11 @@ export const usePhyloStore = defineStore('phylo', () => {
     return merged
   }
 
+  function readPrunedLeafNames(job: PhyloJobRecord | null): string[] {
+    const raw = job?.artifacts?.pruned_leaf_names
+    return Array.isArray(raw) ? raw.filter((name): name is string => typeof name === 'string') : []
+  }
+
   function loadNewickIntoViewer(
     newick: string,
     job: PhyloJobRecord | null = null,
@@ -301,6 +312,7 @@ export const usePhyloStore = defineStore('phylo', () => {
     }
     treeModel.value = markRaw(model)
     rawNewick.value = newick
+    prunedLeafNames.value = readPrunedLeafNames(job)
     if (!preserveOriginal || !originalNewick.value) {
       originalNewick.value = newick
     }
@@ -372,6 +384,65 @@ export const usePhyloStore = defineStore('phylo', () => {
       treeModel.value.rerootOutgroup(target.id)
       rawNewick.value = treeModel.value.toNewick()
       treeRevision.value++
+    }
+  }
+
+  async function pruneNode(nodeId: string): Promise<void> {
+    const node = treeModel.value.nodesById.get(nodeId)
+    if (!node) return
+    const names = treeModel.value.leafNamesUnder(nodeId)
+    if (names.length === 0) return
+    if (treeModel.value.allLeafNames().length - names.length < 2) {
+      appStore.showNotification('至少需要保留 2 个条目，无法继续剔除', 'warning')
+      return
+    }
+
+    if (currentJob.value) {
+      try {
+        const updated = await phyloApi.pruneJob(currentJob.value.job_id, names)
+        if (updated.newick) {
+          loadNewickIntoViewer(updated.newick, updated, true)
+          await refreshHistory()
+          appStore.showNotification(
+            `已剔除 ${names.length} 个条目，历史出版图件与 iTOL 导出需重新生成`,
+            'success'
+          )
+          return
+        }
+      } catch (e: unknown) {
+        appStore.showNotification(`后端修剪失败，已切换前端本地修剪: ${errMsg(e)}`, 'warning')
+      }
+    }
+
+    const removed = treeModel.value.pruneLeaves(names)
+    if (removed.length === 0) return
+    prunedLeafNames.value = Array.from(new Set([...prunedLeafNames.value, ...removed]))
+    rawNewick.value = treeModel.value.toNewick()
+    treeRevision.value++
+    appStore.showNotification(`已在前端本地剔除 ${removed.length} 个条目（未写入任务记录）`, 'warning')
+  }
+
+  async function restorePrunedTree(): Promise<void> {
+    if (currentJob.value && prunedLeafNames.value.length > 0) {
+      try {
+        const updated = await phyloApi.pruneJob(currentJob.value.job_id, [], true)
+        if (updated.newick) {
+          loadNewickIntoViewer(updated.newick, updated, true)
+          await refreshHistory()
+          appStore.showNotification('已还原修剪前的完整进化树', 'success')
+          return
+        }
+      } catch (e: unknown) {
+        if (!originalNewick.value) {
+          appStore.showNotification(`撤销修剪失败: ${errMsg(e)}`, 'error')
+          return
+        }
+        appStore.showNotification(`后端撤销修剪失败，已还原到加载时的原始树: ${errMsg(e)}`, 'warning')
+      }
+    }
+    if (originalNewick.value) {
+      loadNewickIntoViewer(originalNewick.value, currentJob.value)
+      appStore.showNotification('已还原原始进化树', 'info')
     }
   }
 
@@ -727,6 +798,10 @@ export const usePhyloStore = defineStore('phylo', () => {
     if (job.resolved_track === 'phage_taxonomy') {
       workbenchMode.value = 'phage_taxonomy'
       if (job.config.phage_scope) Object.assign(phageScope, job.config.phage_scope)
+      // 兼容旧任务配置：历史存档可能不含 ani_matrix_max，回退默认 16 条
+      if (!Number.isFinite(phageScope.ani_matrix_max) || phageScope.ani_matrix_max < 2) {
+        phageScope.ani_matrix_max = 16
+      }
       if (job.ani_result) aniResult.value = job.ani_result
       if (job.config.selected_references?.length) {
         referenceCandidates.value = job.config.selected_references.map((r) => ({ ...r }))
@@ -905,6 +980,9 @@ export const usePhyloStore = defineStore('phylo', () => {
     treeModel,
     treeRevision,
     hasTree,
+    prunedLeafNames,
+    prunedCount,
+    hasPrunedLeaves,
     visual,
     viewportMode,
     previewFigureFilename,
@@ -944,6 +1022,8 @@ export const usePhyloStore = defineStore('phylo', () => {
     colorClade,
     rerootMidpoint,
     rerootOutgroup,
+    pruneNode,
+    restorePrunedTree,
     resetTopology,
   }
 })

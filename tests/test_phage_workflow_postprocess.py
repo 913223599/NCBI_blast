@@ -39,7 +39,7 @@ from src.phylo.pipeline.phage_workflow import (
     PhageTaxonomyWorkflow,
     _select_publication_layouts,
 )
-from src.phylo.pipeline.postprocess import extract_leaf_names
+from src.phylo.pipeline.postprocess import extract_leaf_names, prune_leaves
 
 pytestmark = pytest.mark.offline
 
@@ -57,6 +57,39 @@ def test_select_publication_layouts_threshold() -> None:
     assert _select_publication_layouts(40) == ("circular", "rectangular")
     assert _select_publication_layouts(60) == ("circular", "rectangular")
     assert _select_publication_layouts(61) == ("composite", "circular", "rectangular")
+
+
+def test_prune_leaves_removes_nodes_and_collapses_unary() -> None:
+    """验证按叶名修剪：删除目标叶、折叠单子内部节点并累加枝长，且忽略未知叶名。"""
+    nwk = "((A:0.10,B:0.20)90/95:0.05,(C:0.30,D:0.40)80/85:0.15)root;"
+    removed, pruned = prune_leaves(nwk, {"B"})
+    assert removed == ["B"]
+    names = extract_leaf_names(pruned)
+    assert names == ["A", "C", "D"]
+    # A 所在内部节点变为单子节点后被折叠：A 枝长 = 0.10 + 0.05
+    assert "A:0.150000" in pruned
+    assert "B" not in names
+
+    # 剔除整棵支系
+    removed2, pruned2 = prune_leaves(pruned, {"C", "D"})
+    assert sorted(removed2) == ["C", "D"]
+    assert extract_leaf_names(pruned2) == ["A"]
+
+    # 未知叶名原样返回
+    removed3, unchanged = prune_leaves(pruned2, {"NotExist"})
+    assert removed3 == []
+    assert extract_leaf_names(unchanged) == ["A"]
+
+
+def test_prune_leaves_handles_quoted_labels_and_rejects_all() -> None:
+    """验证单引号标签可被剔除，且剔除全部叶节点时抛出 ValueError。"""
+    nwk = "('Phage A''1':0.12,P10:0.34):0.0;"
+    removed, pruned = prune_leaves(nwk, {"Phage A'1"})
+    assert removed == ["Phage A'1"]
+    assert extract_leaf_names(pruned) == ["P10"]
+
+    with pytest.raises(ValueError):
+        prune_leaves(nwk, {"Phage A'1", "P10"})
 
 
 def _build_balanced_newick(leaf_ids: List[str]) -> str:

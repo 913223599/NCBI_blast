@@ -79,6 +79,29 @@ describe('PhyloCore TreeModel & Layout', () => {
     expect(model.leaves.map((l) => l.name).sort()).toEqual(['A', 'B', 'C', 'D'])
   })
 
+  it('prunes selected leaves and whole clades while collapsing unary nodes', () => {
+    const model = new PhyloTreeModel()
+    model.parse('((A:0.10,B:0.20)90:0.05,(C:0.30,D:0.40)80:0.15);')
+    const cladeNames = model.leafNamesUnder(model.root!.children[1]!.id)
+    expect(cladeNames.sort()).toEqual(['C', 'D'])
+
+    const removed = model.pruneLeaves(['B'])
+    expect(removed).toEqual(['B'])
+    expect(model.allLeafNames().sort()).toEqual(['A', 'C', 'D'])
+    expect(model.toNewick()).not.toContain('B')
+    const leafA = model.leaves.find((leaf) => leaf.name === 'A')!
+    expect(leafA.branchLength).toBeCloseTo(0.15, 6)
+
+    const removedClade = model.pruneLeaves(cladeNames)
+    expect(removedClade.sort()).toEqual(['C', 'D'])
+    expect(model.allLeafNames()).toEqual(['A'])
+
+    // 不允许一次剔除全部叶节点（保持原树不变）
+    const before = model.toNewick()
+    expect(model.pruneLeaves(['A'])).toEqual([])
+    expect(model.toNewick()).toBe(before)
+  })
+
   it('supports ladderize sorting and clade collapsing', () => {
     const model = new PhyloTreeModel()
     model.parse('(((A:0.1,B:0.1):0.1,C:0.2):0.1,D:0.3);')

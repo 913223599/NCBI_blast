@@ -111,6 +111,20 @@ function cellColor(val: number): string {
       </div>
 
       <div class="form-group">
+        <label>ANI 精算矩阵条目数（含查询株）</label>
+        <input
+          type="number"
+          v-model.number="store.phageScope.ani_matrix_max"
+          min="2"
+          max="200"
+          class="neo-input"
+        />
+        <span class="hint-text">
+          默认 16（1 条查询 + 15 条 Mash 近邻）。调大后第 1 步会下载并精算更多近邻，矩阵条目会同步到科研绘图工坊 VIRIDIC 出图；条目越多，wgANI 精算耗时约按平方增长。
+        </span>
+      </div>
+
+      <div class="form-group">
         <label>参考群抽样策略</label>
         <select v-model="store.phageScope.sampling_mode" class="neo-select">
           <option value="focused">属/种近邻树（近邻与同科代表）</option>

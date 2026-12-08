@@ -41,6 +41,8 @@ class DeliveryScopeConfig(BaseModel):
     local_ref_dir: Optional[str] = None
     outgroup_ids: List[str] = Field(default_factory=list)
     mash_top_k: int = Field(default=40, ge=5, le=1000)
+    # 第 1 步 VIRIDIC-wgANI 精算矩阵条目数上限（含查询株），默认 16 = 1 条查询 + 15 条 Mash 近邻
+    ani_matrix_max: int = Field(default=16, ge=2, le=200)
 
 
 class AniHitRecord(BaseModel):

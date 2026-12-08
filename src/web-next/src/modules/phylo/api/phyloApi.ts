@@ -160,6 +160,17 @@ export const phyloApi = {
     )
   },
 
+  async pruneJob(
+    jobId: string,
+    leafNames: string[],
+    restore = false
+  ): Promise<PhyloJobRecord> {
+    return checkOk<PhyloJobRecord>(
+      apiPost(`/api/phylo/jobs/${jobId}/prune`, { leaf_names: leafNames, restore }),
+      restore ? '撤销修剪失败' : '剔除进化树条目失败'
+    )
+  },
+
   async deleteJob(jobId: string): Promise<boolean> {
     const res = await checkOk<{ success: boolean }>(
       apiDelete(`/api/phylo/jobs/${jobId}`),

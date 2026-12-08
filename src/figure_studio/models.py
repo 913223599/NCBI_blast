@@ -65,6 +65,8 @@ class ViridicRenderRequest(BaseModel):
     newick: Optional[str] = None
     cluster_reorder: bool = True
     show_values: bool = True
+    # 参与出图的数据条目数（基因组合计）；0 表示使用数据源提供的全部条目
+    max_items: int = Field(default=0, ge=0, le=200)
     palette: StudioPaletteType = "nature"
     title: str = "VIRIDIC Intergenomic Similarity & Alignment Matrix"
     formats: List[StudioFormatType] = Field(default_factory=lambda: ["pdf", "svg", "png"])

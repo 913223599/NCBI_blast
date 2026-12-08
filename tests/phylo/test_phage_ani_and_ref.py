@@ -490,3 +490,80 @@ def test_inphared_index_auto_discovers_dated_files(tmp_path: Path, monkeypatch) 
     assert idx.tsv_path == tsv_file
     assert idx.msh_path == msh_file
     assert idx.is_available() is True
+
+
+def test_ani_matrix_max_caps_precise_matrix_entries(tmp_path: Path, monkeypatch) -> None:
+    """验证第 1 步精算矩阵条目数由 ani_matrix_max 控制（默认 16，含查询株）。"""
+    from src.phylo.engines.ani.mash_screener import MashHit
+    from src.phylo.models.schemas import AniScreenResult, DeliveryScopeConfig
+    from src.phylo.pipeline import phage_workflow
+
+    hits = [
+        MashHit(
+            query_id="Q1",
+            ref_accession=f"ACC_{i:02d}",
+            distance=round(0.01 * i, 4),
+            pvalue=1e-9,
+            shared_hashes=10,
+            total_hashes=100,
+        )
+        for i in range(1, 21)
+    ]
+
+    class _FakeScreener:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        def screen_against_inphared(self, **_: object):
+            return hits, "mash screen"
+
+    class _FakeCurator:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        def fetch_genomes(self, candidates, **_: object):
+            paths = {c.accession: tmp_path / f"{c.accession}.fasta" for c in candidates if c.selected}
+            return paths, []
+
+    captured: dict[str, list[str]] = {}
+
+    class _FakeCalculator:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        def compute_matrix_from_fastas(self, genome_fastas, **_: object):
+            labels = list(genome_fastas)
+            captured["labels"] = labels
+            n = len(labels)
+            mat = [[100.0] * n for _ in range(n)]
+            return labels, mat, [list(row) for row in mat], {}, "fake", "blastn"
+
+        def build_screen_result(self, **kwargs):
+            return AniScreenResult(
+                query_ids=kwargs["query_ids"],
+                matrix_labels=kwargs["matrix_labels"],
+                wgani_matrix=kwargs["wgani_matrix"],
+                af_matrix=kwargs["af_matrix"],
+            )
+
+    monkeypatch.setattr(phage_workflow, "MashScreener", _FakeScreener)
+    monkeypatch.setattr(phage_workflow, "PhageReferenceCurator", _FakeCurator)
+    monkeypatch.setattr(phage_workflow, "ViridicAniCalculator", _FakeCalculator)
+
+    capped = phage_workflow.run_ani_screening(
+        query_records=[("Q1", "ATGCTAGC" * 100)],
+        scope=DeliveryScopeConfig(ani_matrix_max=4),
+        ani_engine="viridic_blastn",
+        work_dir=tmp_path / "ani_4",
+    )
+    assert capped.matrix_labels == ["Q1", "ACC_01", "ACC_02", "ACC_03"]
+
+    default = phage_workflow.run_ani_screening(
+        query_records=[("Q1", "ATGCTAGC" * 100)],
+        scope=DeliveryScopeConfig(),
+        ani_engine="viridic_blastn",
+        work_dir=tmp_path / "ani_16",
+    )
+    assert len(default.matrix_labels) == 16
+    assert default.matrix_labels[0] == "Q1"
+    assert default.matrix_labels[1] == "ACC_01"

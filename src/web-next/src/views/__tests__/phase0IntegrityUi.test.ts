@@ -211,6 +211,44 @@ describe('Phase 0 W0.1 科研诚信去假数据与防静默 Demo 验证', () => 
       expect(spy.mock.calls[0]?.[0]?.use_demo).toBe(true)
     })
 
+    it('ViridicHeatmapTool 支持按数据源矩阵规模选择数据条目数并透传 max_items', async () => {
+      vi.spyOn(studioApi, 'getSources').mockResolvedValue({
+        phylo_jobs: [
+          {
+            job_id: 'phylo_16',
+            title: 'Phylo 16',
+            status: 'completed',
+            leaf_count: 16,
+            has_ani_matrix: true,
+            matrix_label_count: 16,
+            top_hits_count: 40,
+            has_newick: true,
+            created_at: 1700000000,
+          },
+        ],
+        annotation_tasks: [],
+        sample_presets: [],
+      })
+      const spy = vi.spyOn(studioApi, 'renderViridic').mockResolvedValue(makeRenderResult(false))
+      const wrapper = mount(ViridicHeatmapTool)
+      await flushPromises()
+
+      const select = wrapper.find('[data-testid="viridic-item-count"]')
+      expect(select.exists()).toBe(true)
+      const optionValues = select
+        .findAll('option')
+        .map((opt) => Number((opt.element as HTMLOptionElement).value))
+      expect(optionValues).toContain(0)
+      expect(optionValues).toContain(2)
+      expect(optionValues).toContain(16)
+
+      await select.setValue('6')
+      await wrapper.find('button.btn-primary').trigger('click')
+      await flushPromises()
+      expect(spy).toHaveBeenCalledTimes(1)
+      expect(spy.mock.calls[0]?.[0]?.max_items).toBe(6)
+    })
+
     it('GenomeMapTool 无真实数据时禁用主渲染，仅点击加载演示数据时传 use_demo: true', async () => {
       const spy = vi.spyOn(studioApi, 'renderGenomeMap').mockResolvedValue(makeRenderResult(true))
       const wrapper = mount(GenomeMapTool)

@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 48 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 50 份子文档）。
 
 ## 目录结构
 
@@ -58,6 +58,8 @@ docs/
 - [records/phage_and_bio/diversity_qc_optimization_record.md](records/phage_and_bio/diversity_qc_optimization_record.md) — 16S 多样性质控与处理流程优化记录
 - [records/phage_and_bio/protein_fasta_search_log.md](records/phage_and_bio/protein_fasta_search_log.md) — 蛋白 FASTA 同源检索功能研发日志
 - [records/phage_and_bio/other_tools_workbench_integration_log.md](records/phage_and_bio/other_tools_workbench_integration_log.md) — 自动化邮件与生工 16S 流水线集成日志
+- [records/phage_and_bio/figstudio_viridic_item_count_record.md](records/phage_and_bio/figstudio_viridic_item_count_record.md) — 科研绘图工坊 VIRIDIC 出图数据条目数可选与 ANI 精算矩阵上限参数化留档
+- [records/phage_and_bio/phylo_tree_prune_record.md](records/phage_and_bio/phylo_tree_prune_record.md) — 交互式进化树条目/支系剔除修剪、树快照撤销与导出联动留档
 
 ### 3.3 工程治理与通用文档 (`records/engineering/`)
 

@@ -129,6 +129,31 @@ def get_demo_viridic_payload() -> Dict[str, Any]:
     return {"labels": labels, "wgani_matrix": wg, "af_matrix": af, "genome_lengths": lengths}
 
 
+def truncate_viridic_items(
+    labels: List[str],
+    wgani_matrix: List[List[float]],
+    af_matrix: List[List[float]],
+    genome_lengths: List[int],
+    max_items: int,
+) -> Tuple[List[str], List[List[float]], List[List[float]], List[int]]:
+    """
+    按前 N 个条目截断 VIRIDIC 矩阵，返回严格同序的 (labels, wgANI, AF, lengths)。
+
+    矩阵条目顺序为“查询株 -> 最相近参考株”，因此前 N 个即查询株与最相近的前若干参考株。
+    max_items <= 0 或大于等于现有条目数时原样返回；仅 1 个条目无法构成成对矩阵，直接报错。
+    """
+    total = len(labels)
+    if max_items <= 0 or max_items >= total:
+        return labels, wgani_matrix, af_matrix, genome_lengths
+    if max_items < 2:
+        raise ValueError("VIRIDIC 矩阵数据条目数至少为 2")
+    n = max_items
+    truncated_wg = [list(row[:n]) for row in wgani_matrix[:n]]
+    truncated_af = [list(row[:n]) for row in af_matrix[:n]] if af_matrix else []
+    truncated_lengths = list(genome_lengths[:n]) if genome_lengths else []
+    return list(labels[:n]), truncated_wg, truncated_af, truncated_lengths
+
+
 def list_available_sources() -> Dict[str, Any]:
     phylo_jobs: List[Dict[str, Any]] = []
     try:
@@ -144,6 +169,7 @@ def list_available_sources() -> Dict[str, Any]:
                     "status": job.status,
                     "leaf_count": job.metrics.leaf_count if job.metrics else 0,
                     "has_ani_matrix": bool(job.ani_result and len(job.ani_result.wgani_matrix) >= 2),
+                    "matrix_label_count": len(job.ani_result.matrix_labels) if job.ani_result else 0,
                     "top_hits_count": len(job.ani_result.top_hits) if job.ani_result else 0,
                     "has_newick": has_nwk,
                     "created_at": job.created_at,

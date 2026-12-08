@@ -28,6 +28,7 @@ from src.phylo.models.schemas import (
     PublicationFigureRequest,
     ReferenceCandidate,
 )
+from src.phylo.pipeline.postprocess import extract_leaf_names
 from src.phylo.storage.archive_store import PhyloArchiveStore
 
 pytestmark = pytest.mark.offline
@@ -356,3 +357,74 @@ def test_reroot_preserves_metadata_descriptions_and_model_metrics(
     assert body_og["metrics"]["best_model"] == "LG+I+R2"
     if get_inphared_index().is_available():
         assert body_og["node_metadata"]["AY587007"]["description"] == "Escherichia phage T5"
+
+
+def test_prune_and_restore_saved_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """校验 /prune 可剔除指定叶节点、写入快照并支持 restore 还原修剪前的树。"""
+    from src.phylo.models.schemas import TreeMetrics
+    from src.phylo.pipeline.executor import PhyloJobExecutor
+
+    store = PhyloArchiveStore(base_dir=tmp_path)
+    executor = PhyloJobExecutor(store=store)
+    monkeypatch.setattr("src.backend.routes.phylo.get_phylo_executor", lambda: executor)
+    monkeypatch.setattr("src.backend.routes.phylo.get_phylo_store", lambda: store)
+
+    job_id = "phylo_prune_001"
+    job_dir = store.jobs_dir / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    leaves = extract_leaf_names(_SAMPLE_NEWICK)
+    rec = PhyloJobRecord(
+        job_id=job_id,
+        title="Prune Test",
+        status="completed",
+        resolved_track="phage_taxonomy",
+        config=PhyloJobConfig(track="phage_taxonomy"),
+        created_at=time.time(),
+        newick=_SAMPLE_NEWICK,
+        metrics=TreeMetrics(leaf_count=len(leaves), internal_count=len(leaves) - 1),
+        job_dir=str(job_dir),
+        artifacts={"publication_figures": [{"filename": "stale.svg"}], "itol_exports": []},
+    )
+    store.save_job(rec)
+    (job_dir / "final_tree.nwk").write_text(_SAMPLE_NEWICK + "\n", encoding="utf-8")
+
+    app = FastAPI()
+    app.include_router(router)
+    client = TestClient(app)
+
+    r_prune = client.post(
+        f"/api/phylo/jobs/{job_id}/prune",
+        json={"leaf_names": ["NC_055913"]},
+    )
+    assert r_prune.status_code == 200
+    body = r_prune.json()
+    pruned_leaves = extract_leaf_names(body["newick"])
+    assert "NC_055913" not in pruned_leaves
+    assert len(pruned_leaves) == len(leaves) - 1
+    assert body["metrics"]["leaf_count"] == len(pruned_leaves)
+    assert body["artifacts"]["pruned_leaf_names"] == ["NC_055913"]
+    assert "publication_figures" not in body["artifacts"]
+    assert (job_dir / "final_tree.full.nwk").is_file()
+    assert (job_dir / "final_tree.nwk").read_text(encoding="utf-8").strip() == body["newick"].strip()
+
+    # 不存在的叶名应返回 400，且不会破坏快照与当前树
+    r_missing = client.post(
+        f"/api/phylo/jobs/{job_id}/prune",
+        json={"leaf_names": ["Not_Exist_Leaf"]},
+    )
+    assert r_missing.status_code == 400
+
+    # 继续剔除一个条目后，撤销修剪应回到最初的完整树
+    r_second = client.post(
+        f"/api/phylo/jobs/{job_id}/prune",
+        json={"leaf_names": [pruned_leaves[0]]},
+    )
+    assert r_second.status_code == 200
+    assert len(r_second.json()["artifacts"]["pruned_leaf_names"]) == 2
+
+    r_restore = client.post(f"/api/phylo/jobs/{job_id}/prune", json={"restore": True})
+    assert r_restore.status_code == 200
+    restored = r_restore.json()
+    assert restored["newick"].strip() == _SAMPLE_NEWICK.strip()
+    assert "pruned_leaf_names" not in restored["artifacts"]
+    assert not (job_dir / "final_tree.full.nwk").exists()

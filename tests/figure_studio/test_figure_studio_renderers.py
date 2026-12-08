@@ -131,6 +131,52 @@ def test_viridic_heatmap_renderer_modes(tmp_path: Path) -> None:
         assert "Query_T5" in svg_txt
 
 
+def test_viridic_value_annotations_scale_to_large_matrices() -> None:
+    """验证条目数增大后（n>28）单元格相似性/覆盖度数值标注仍会绘制，而不是整片丢失。"""
+    import matplotlib.text as mtext
+    import numpy as np
+
+    from src.figure_studio.renderers.viridic_renderer import (
+        _draw_tree_triangle,
+        _draw_viridic_dual,
+    )
+
+    n = 30
+    labels = ["Q"] + [f"R{i:02d}" for i in range(1, n)]
+    wg = np.array(
+        [
+            [100.0 if i == j else round(max(0.0, 98.0 - abs(i - j) * 1.8), 2) for j in range(n)]
+            for i in range(n)
+        ]
+    )
+    af = np.where(wg > 0, np.minimum(100.0, wg * 0.95), 0.0)
+    np.fill_diagonal(af, 100.0)
+    req = ViridicRenderRequest(
+        labels=labels,
+        wgani_matrix=wg.tolist(),
+        af_matrix=af.tolist(),
+        genome_lengths=[120000] * n,
+        show_values=True,
+        formats=["png"],
+        dpi=120,
+    )
+
+    dual_fig = _draw_viridic_dual(labels, wg, af, [120000] * n, req)
+    dual_texts = [t.get_text() for t in dual_fig.findobj(mtext.Text)]
+    numeric_dual = [t for t in dual_texts if t.replace(".", "").isdigit()]
+    assert len(numeric_dual) >= n * n, "大矩阵双三角热图应保留单元格数值标注"
+
+    tri_fig = _draw_tree_triangle(labels, wg, None, req)
+    tri_texts = [t.get_text() for t in tri_fig.findobj(mtext.Text)]
+    numeric_tri = [t for t in tri_texts if t.replace(".", "").isdigit()]
+    assert len(numeric_tri) >= (n * (n - 1)) // 2, "大矩阵下三角热图应保留 ANI 数值标注"
+
+    import matplotlib.pyplot as plt
+
+    plt.close(dual_fig)
+    plt.close(tri_fig)
+
+
 def test_genome_map_renderer_circular_and_linear(tmp_path: Path) -> None:
     genome = _make_sample_genomes()[0]
     for mode in ("circular", "linear_multitrack"):
@@ -250,6 +296,81 @@ def test_host_matrix_renderer_modes(tmp_path: Path) -> None:
         by_ext = _assert_valid_outputs(paths)
         svg_txt = by_ext[".svg"].read_text(encoding="utf-8")
         assert "Depo_1" in svg_txt
+
+
+def test_viridic_truncate_items_keeps_matrix_aligned() -> None:
+    from src.figure_studio import data_bridge
+
+    labels = ["Q1", "R1", "R2", "R3"]
+    wg = [
+        [100.0, 96.0, 80.0, 20.0],
+        [96.0, 100.0, 79.0, 19.0],
+        [80.0, 79.0, 100.0, 18.0],
+        [20.0, 19.0, 18.0, 100.0],
+    ]
+    af = [
+        [100.0, 95.0, 70.0, 10.0],
+        [95.0, 100.0, 71.0, 11.0],
+        [70.0, 71.0, 100.0, 12.0],
+        [10.0, 11.0, 12.0, 100.0],
+    ]
+    lengths = [121000, 120000, 118000, 50000]
+
+    t_labels, t_wg, t_af, t_len = data_bridge.truncate_viridic_items(labels, wg, af, lengths, 2)
+    assert t_labels == ["Q1", "R1"]
+    assert t_wg == [[100.0, 96.0], [96.0, 100.0]]
+    assert t_af == [[100.0, 95.0], [95.0, 100.0]]
+    assert t_len == [121000, 120000]
+
+    # 0 或超过现有条目数时保持数据源原样
+    full = data_bridge.truncate_viridic_items(labels, wg, af, lengths, 0)
+    assert full[0] == labels and full[1] == wg
+    assert data_bridge.truncate_viridic_items(labels, wg, af, lengths, 99)[0] == labels
+
+    with pytest.raises(ValueError):
+        data_bridge.truncate_viridic_items(labels, wg, af, lengths, 1)
+
+
+def test_figure_studio_viridic_max_items(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.backend.routes.figure_studio import router
+    from src.figure_studio import data_bridge
+
+    monkeypatch.setattr(data_bridge, "get_studio_root_dir", lambda: tmp_path / "figure_studio")
+    app = FastAPI()
+    app.include_router(router)
+    client = TestClient(app)
+
+    labels = ["Q_ALPHA", "REF_BETA", "REF_GAMMA", "REF_DELTA"]
+    wg = [
+        [100.0, 96.0, 80.0, 20.0],
+        [96.0, 100.0, 79.0, 19.0],
+        [80.0, 79.0, 100.0, 18.0],
+        [20.0, 19.0, 18.0, 100.0],
+    ]
+    af = [[100.0, 95.0, 70.0, 10.0], [95.0, 100.0, 71.0, 11.0], [70.0, 71.0, 100.0, 12.0], [10.0, 11.0, 12.0, 100.0]]
+    payload = {
+        "mode": "viridic_dual",
+        "labels": labels,
+        "wgani_matrix": wg,
+        "af_matrix": af,
+        "genome_lengths": [121000, 120000, 118000, 50000],
+        "max_items": 2,
+        "formats": ["svg"],
+        "dpi": 120,
+    }
+    r_ren = client.post("/api/figure-studio/render/viridic", json=payload)
+    assert r_ren.status_code == 200
+    body = r_ren.json()
+    assert body["metadata"]["item_count"] == 2
+
+    svg_name = next(f["filename"] for f in body["figures"] if f["format"] == "svg")
+    svg_txt = (tmp_path / "figure_studio" / body["render_id"] / svg_name).read_text(encoding="utf-8")
+    assert "Q_ALPHA" in svg_txt and "REF_BETA" in svg_txt
+    assert "REF_GAMMA" not in svg_txt and "REF_DELTA" not in svg_txt
+
+    # 仅 1 个条目无法构成成对矩阵，应返回 400 业务错误
+    r_bad = client.post("/api/figure-studio/render/viridic", json={**payload, "max_items": 1})
+    assert r_bad.status_code == 400
 
 
 def test_figure_studio_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

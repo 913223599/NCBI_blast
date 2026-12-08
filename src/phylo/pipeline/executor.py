@@ -47,7 +47,13 @@ from ...core.resource_guard import GpuGuard, get_safe_cpu_budget, get_total_logi
 from ..runtime.tool_registry import get_tool_registry
 from ..storage.archive_store import PhyloArchiveStore, get_phylo_store
 from .phage_workflow import PhageTaxonomyWorkflow, run_ani_screening
-from .postprocess import compute_tree_metrics, reroot_midpoint, reroot_outgroup
+from .postprocess import (
+    compute_tree_metrics,
+    extract_leaf_names,
+    prune_leaves,
+    reroot_midpoint,
+    reroot_outgroup,
+)
 
 logger = logging.getLogger("phylo.executor")
 
@@ -1225,6 +1231,75 @@ class PhyloJobExecutor:
         nwk_path = Path(record.job_dir) / "final_tree.nwk"
         if nwk_path.parent.exists():
             nwk_path.write_text(updated + "\n", encoding="utf-8")
+        self.store.save_job(record)
+        return record
+
+    def prune_saved_job(
+        self,
+        job_id: str,
+        leaf_names: Optional[List[str]] = None,
+        restore: bool = False,
+    ) -> PhyloJobRecord:
+        """
+        剔除已保存进化树中的指定叶节点（内部节点由前端展开为其子树全部叶名），
+        并把修剪前的树快照写入 final_tree.full.nwk，支持 restore=True 撤销本次修剪。
+        """
+        from ..delivery.label_formatter import enrich_node_metadata
+
+        record = self.store.get_job(job_id)
+        if not record or not record.newick:
+            raise InvalidInputError(f"未找到可修剪的任务结果: {job_id}")
+
+        job_dir = Path(record.job_dir)
+        nwk_path = job_dir / "final_tree.nwk"
+        snapshot_path = job_dir / "final_tree.full.nwk"
+
+        if restore:
+            if not snapshot_path.is_file():
+                raise InvalidInputError("未找到修剪前的树快照，无法撤销修剪")
+            updated = snapshot_path.read_text(encoding="utf-8", errors="replace").strip()
+            if not updated:
+                raise InvalidInputError("修剪前的树快照为空，无法撤销修剪")
+            try:
+                snapshot_path.unlink()
+            except OSError as exc:
+                logger.warning("清理修剪树快照失败: %s", exc)
+            record.artifacts.pop("pruned_leaf_names", None)
+        else:
+            names = [str(n).strip() for n in (leaf_names or []) if str(n).strip()]
+            if not names:
+                raise InvalidInputError("请提供需要剔除的叶节点名称")
+            removed, updated = prune_leaves(record.newick, set(names))
+            if not removed:
+                raise InvalidInputError("指定的叶节点不在当前进化树中")
+            if len(extract_leaf_names(updated)) < 2:
+                raise InvalidInputError("剔除后叶节点少于 2 个，无法生成有效进化树")
+            # 校验通过后再落盘快照，避免非法请求留下无意义的快照
+            if not snapshot_path.is_file() and job_dir.exists():
+                snapshot_path.write_text(record.newick.strip() + "\n", encoding="utf-8")
+            raw_prev = record.artifacts.get("pruned_leaf_names")
+            prev = [str(n) for n in raw_prev] if isinstance(raw_prev, list) else []
+            record.artifacts["pruned_leaf_names"] = list(dict.fromkeys([*prev, *removed]))
+
+        best_model = (record.metrics.best_model if record.metrics else None) or record.artifacts.get("best_model")
+        best_model_bic = (
+            record.metrics.best_model_bic
+            if record.metrics and record.metrics.best_model_bic is not None
+            else record.artifacts.get("best_model_bic")
+        )
+        record.newick = updated
+        record.metrics = compute_tree_metrics(
+            updated,
+            best_model=best_model,
+            best_model_bic=best_model_bic,
+        )
+        if record.node_metadata:
+            record.node_metadata = enrich_node_metadata(record.node_metadata)
+        if nwk_path.parent.exists():
+            nwk_path.write_text(updated + "\n", encoding="utf-8")
+        # 树结构已变化，历史出版图件与 iTOL 导出不再对应当前树，需重新生成
+        record.artifacts.pop("publication_figures", None)
+        record.artifacts.pop("itol_exports", None)
         self.store.save_job(record)
         return record
 

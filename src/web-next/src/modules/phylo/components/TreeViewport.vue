@@ -5,10 +5,12 @@ import { TreeExporter } from '../core/TreeExporter'
 import type { PhyloTreeNode } from '../core/TreeModel'
 import { usePhyloStore } from '../stores/usePhyloStore'
 import { useAppStore } from '../../../stores/app'
+import { useConfirmDialog } from '../../../composables/useConfirmDialog'
 import PublicationFigurePreview from './PublicationFigurePreview.vue'
 
 const store = usePhyloStore()
 const appStore = useAppStore()
+const confirmDialog = useConfirmDialog()
 const hostRef = ref<HTMLElement | null>(null)
 const canvas = new PhyloTreeCanvas()
 
@@ -95,8 +97,8 @@ onMounted(() => {
     canvas.mount(hostRef.value)
   }
   canvas.onNodeClick = (node, clientX, clientY) => {
-    const menuW = 210
-    const menuH = 220
+    const menuW = 230
+    const menuH = 280
     const clampedX = Math.max(8, Math.min(clientX, window.innerWidth - menuW - 8))
     const clampedY = Math.max(8, Math.min(clientY, window.innerHeight - menuH - 8))
     contextMenu.value = { visible: true, x: clampedX, y: clampedY, node }
@@ -137,6 +139,21 @@ function handleColorClade(color: string | null) {
   if (n) {
     store.colorClade(n.id, color)
   }
+}
+
+async function handlePruneNode() {
+  const n = contextMenu.value.node
+  closeContextMenu()
+  if (!n) return
+  const targetLabel = n.isLeaf ? n.name : `该支系（${n.leafCount} 个条目）`
+  const confirmed = await confirmDialog.confirm({
+    title: '剔除进化树条目',
+    message: `确定从当前进化树中剔除 ${targetLabel} 吗？剔除后可在工具栏点击「撤销修剪」还原。`,
+    confirmText: '剔除',
+    danger: true,
+  })
+  if (!confirmed) return
+  await store.pruneNode(n.id)
 }
 
 async function handleCopyId() {
@@ -216,6 +233,15 @@ function handleExportNewick() {
         <button type="button" class="tb-btn" :disabled="!store.hasTree" @click="handleExportSvg">SVG</button>
         <button type="button" class="tb-btn" :disabled="!store.hasTree" @click="handleExportPng">PNG</button>
         <button type="button" class="tb-btn" :disabled="!store.hasTree" @click="handleExportNewick">Newick</button>
+        <button
+          v-if="store.hasPrunedLeaves"
+          type="button"
+          class="tb-btn tb-undo"
+          title="还原本次修剪前的完整进化树"
+          @click="store.restorePrunedTree()"
+        >
+          撤销修剪 ({{ store.prunedCount }})
+        </button>
       </div>
       <div v-else class="toolbar-mode-hint">
         正在预览导出图件，可切换至「交互式拓扑树」编辑节点
@@ -255,6 +281,9 @@ function handleExportNewick() {
       <button type="button" v-if="!contextMenu.node.isLeaf" class="nm-item" @click="handleToggleCollapse">
         {{ contextMenu.node.collapsed ? '展开此支系' : '折叠此支系' }}
       </button>
+      <button type="button" class="nm-item nm-danger" @click="handlePruneNode">
+        {{ contextMenu.node.isLeaf ? '剔除该条目' : `剔除该支系（${contextMenu.node.leafCount} 个条目）` }}
+      </button>
       <button type="button" v-if="contextMenu.node.name" class="nm-item" @click="handleCopyId">复制节点名称</button>
       <div class="nm-colors">
         <span>标记颜色:</span>
@@ -283,6 +312,8 @@ function handleExportNewick() {
 .tb-btn { padding: 5px 10px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; color: #334155; font-size: 11px; font-weight: 600; cursor: pointer; }
 .tb-btn:hover:not(:disabled) { border-color: #2563eb; color: #2563eb; background: #eff6ff; }
 .tb-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.tb-undo { border-color: #fca5a5; color: #b91c1c; }
+.tb-undo:hover:not(:disabled) { border-color: #dc2626; color: #b91c1c; background: #fef2f2; }
 .tb-sep { width: 1px; height: 16px; background: #cbd5e1; margin: 0 2px; }
 .canvas-host { flex: 1; width: 100%; height: 100%; }
 .empty-canvas { position: absolute; inset: 48px 0 0 0; display: flex; align-items: center; justify-content: center; pointer-events: none; }
@@ -294,6 +325,8 @@ function handleExportNewick() {
 .nm-info { font-size: 10px; color: #64748b; padding: 2px 8px; }
 .nm-item { text-align: left; border: none; background: none; padding: 6px 8px; border-radius: 5px; font-size: 12px; color: #334155; cursor: pointer; }
 .nm-item:hover { background: #eff6ff; color: #1d4ed8; }
+.nm-danger { color: #b91c1c; }
+.nm-danger:hover { background: #fef2f2; color: #b91c1c; }
 .nm-colors { display: flex; align-items: center; gap: 6px; padding: 4px 8px; font-size: 11px; color: #475569; border-top: 1px solid #f1f5f9; }
 .clr-dot { width: 14px; height: 14px; border-radius: 50%; border: none; cursor: pointer; }
 .clr-clear { border: none; background: none; color: #64748b; font-size: 11px; cursor: pointer; margin-left: auto; }

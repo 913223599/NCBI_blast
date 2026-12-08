@@ -101,7 +101,9 @@ def _draw_viridic_dual(
     n = len(labels)
     sim_cmap = _SIM_CMAP_MONO if req.palette == "monochrome" else _SIM_CMAP_NATURE
     cell_px = max(0.36, min(0.55, 8.8 / max(4, n)))
-    side = max(7.2, min(14.5, n * cell_px + 2.8))
+    # 条目较多时适度放大画布，保证单元格内仍能容纳数值标注（最大 20 英寸）
+    max_side = 14.5 if n <= 32 else min(20.0, 14.5 + (n - 32) * 0.30)
+    side = max(7.2, min(max_side, n * cell_px + 2.8))
     fig = plt.figure(figsize=(side * 1.15, side * 1.18), dpi=req.dpi, facecolor="white")
 
     gs = fig.add_gridspec(3, 1, height_ratios=[0.92, 0.95, max(4.8, n * 0.44)], hspace=0.10)
@@ -147,9 +149,13 @@ def _draw_viridic_dual(
     # 3. 主矩阵网格：对角线 + 右上相似性 + 左下三层指标格
     ax_mat.set_xlim(0, n)
     ax_mat.set_ylim(n, 0)
-    num_fsize = max(4.2, min(7.2, 115.0 / max(8, n)))
-    small_fsize = max(3.3, num_fsize * 0.65)
-    show_nums = req.show_values and n <= 28
+    # 标注字号与显示阈值随实际单元格尺寸自适应：条目增多时自动缩小字号而不是整片丢弃标注
+    effective_cell_in = min(cell_px, 0.78 * side / max(1, n))
+    cell_pt = effective_cell_in * 72.0
+    num_fsize = max(2.6, min(7.2, cell_pt * 0.26))
+    small_fsize = max(2.4, min(num_fsize * 0.7, cell_pt / 3.0 * 0.55))
+    show_nums = req.show_values and cell_pt >= 8.0
+    show_sub_nums = show_nums and cell_pt / 3.0 >= 5.0
 
     for i in range(n):
         for j in range(n):
@@ -168,7 +174,11 @@ def _draw_viridic_dual(
                         ha="center",
                         va="center",
                         color=t_col,
-                        fontweight="bold" if i == j or sim_val >= ICTV_SPECIES_ANI_THRESHOLD else "normal",
+                        fontweight=(
+                            "bold"
+                            if num_fsize >= 3.5 and (i == j or sim_val >= ICTV_SPECIES_ANI_THRESHOLD)
+                            else "normal"
+                        ),
                     )
             else:
                 af_row = float(af[i, j]) / 100.0
@@ -183,7 +193,7 @@ def _draw_viridic_dual(
                 ax_mat.add_patch(Rectangle((j, i + 1.0 / 3.0), 1.0, 1.0 / 3.0, facecolor=c2, edgecolor="none"))
                 ax_mat.add_patch(Rectangle((j, i + 2.0 / 3.0), 1.0, 1.0 / 3.0, facecolor=c3, edgecolor="none"))
                 ax_mat.add_patch(Rectangle((j, i), 1.0, 1.0, facecolor="none", edgecolor="#e2e8f0", linewidth=0.35))
-                if show_nums and n <= 18:
+                if show_sub_nums:
                     draw_text(ax_mat, j + 0.5, i + 0.17, f"{af_row:.2f}", fontsize=small_fsize, ha="center", va="center", color="#7c2d12")
                     draw_text(ax_mat, j + 0.5, i + 0.50, f"{l_ratio:.2f}", fontsize=small_fsize, ha="center", va="center", color="#ffffff" if l_ratio < 0.45 else "#0f172a")
                     draw_text(ax_mat, j + 0.5, i + 0.83, f"{af_col:.2f}", fontsize=small_fsize, ha="center", va="center", color="#7c2d12")
@@ -320,7 +330,7 @@ def _draw_tree_triangle(
         "tri_ani",
         ["#f8fafc", "#dcfce7", "#86efac", "#22c55e", "#15803d"] if req.palette != "monochrome" else ["#f8fafc", "#cbd5e1", "#64748b", "#0f172a"],
     )
-    h_fig = max(5.8, min(12.5, 2.2 + n * 0.42))
+    h_fig = max(5.8, min(14.0, 2.2 + n * 0.42))
     w_fig = max(9.4, h_fig * 1.45)
     fig = plt.figure(figsize=(w_fig, h_fig), dpi=req.dpi, facecolor="white")
     gs = fig.add_gridspec(1, 3, width_ratios=[1.45, 1.35, 3.2], wspace=0.04)
@@ -364,8 +374,9 @@ def _draw_tree_triangle(
     ax_tri.set_xlim(0, n)
     ax_tri.set_ylim(n, 0)
     ax_tri.axis("off")
-    num_f = max(4.8, min(7.6, 120.0 / max(6, n)))
-    show_nums = req.show_values and n <= 24
+    tri_cell_pt = (h_fig * 0.85 / max(1, n)) * 72.0
+    num_f = max(2.6, min(7.6, tri_cell_pt * 0.26))
+    show_nums = req.show_values and tri_cell_pt >= 8.0
     for i in range(n):
         for j in range(0, i + 1):
             val = float(wg[i, j])
@@ -385,7 +396,7 @@ def _draw_tree_triangle(
                     ha="center",
                     va="center",
                     color=t_col,
-                    fontweight="bold" if val >= ICTV_SPECIES_ANI_THRESHOLD else "normal",
+                    fontweight="bold" if num_f >= 3.5 and val >= ICTV_SPECIES_ANI_THRESHOLD else "normal",
                 )
 
     # 右上方附连续 ANI 图例色条

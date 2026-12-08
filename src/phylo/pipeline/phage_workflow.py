@@ -73,6 +73,21 @@ def _write_query_multifasta(records: List[Tuple[str, str]], dest: Path) -> Path:
     return dest
 
 
+def select_matrix_genomes(
+    genome_paths: Dict[str, Path],
+    query_ids: List[str],
+    max_items: int,
+) -> Dict[str, Path]:
+    """
+    按第 1 步精算矩阵条目数上限截取待精算基因组，保持“查询株 -> 近邻参考株”的原有顺序。
+    查询株数量始终优先保留，避免多查询株任务被截断后丢失查询序列。
+    """
+    cap = max(int(max_items), len(query_ids))
+    if len(genome_paths) <= cap:
+        return genome_paths
+    return {acc: genome_paths[acc] for acc in list(genome_paths)[:cap]}
+
+
 def run_ani_screening(
     query_records: List[Tuple[str, str]],
     scope: DeliveryScopeConfig,
@@ -107,7 +122,10 @@ def run_ani_screening(
         h.ref_accession: (round(h.distance, 4), h.mash_ani, h.meta) for h in mash_hits
     }
 
-    # 为避免预判阶段一次性下载过多序列耗时过长，选取 Mash Top-15 与当地参考进行精算矩阵
+    # 精算矩阵条目数由第 0 步 ani_matrix_max 控制（含查询株，默认 16 = 1 查询 + 15 近邻）；
+    # 避免预判阶段一次性下载过多序列耗时过长，同时允许出图需要时按需扩展条目
+    matrix_cap = max(2, scope.ani_matrix_max)
+    neighbor_slots = max(0, matrix_cap - len(dedup_ids))
     curator = PhageReferenceCurator(cancel_event=cancel_ev, on_log=on_log)
     screen_cands: List[ReferenceCandidate] = []
     for qid, qseq in norm_queries:
@@ -142,7 +160,7 @@ def run_ani_screening(
                             )
                         )
 
-    for h in mash_hits[:15]:
+    for h in mash_hits[:neighbor_slots]:
         if h.ref_accession in {c.accession for c in screen_cands}:
             continue
         meta = h.meta
@@ -168,6 +186,7 @@ def run_ani_screening(
         query_records=norm_queries,
         work_dir=work_dir,
     )
+    genome_paths = select_matrix_genomes(genome_paths, dedup_ids, matrix_cap)
 
     viridic = ViridicAniCalculator(cancel_event=cancel_ev, on_log=on_log)
     if set_runner:
@@ -183,7 +202,9 @@ def run_ani_screening(
         cmd_preview = f"{mash_cmd} && {ani_cmd}".strip(" &")
         actual_eng = ani_engine
     else:
-        labels = [c.accession for c in screen_cands if c.accession in genome_paths or c.role == "neighbor"][:16]
+        labels = [
+            c.accession for c in screen_cands if c.accession in genome_paths or c.role == "neighbor"
+        ][:matrix_cap]
         n = len(labels)
         wgani_mat = [[0.0] * n for _ in range(n)]
         af_mat = [[0.0] * n for _ in range(n)]

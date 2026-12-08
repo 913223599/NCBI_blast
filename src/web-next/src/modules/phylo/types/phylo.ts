@@ -30,6 +30,7 @@ export interface DeliveryScopeConfig {
   local_ref_dir: string | null
   outgroup_ids: string[]
   mash_top_k: number
+  ani_matrix_max: number
 }
 
 export interface AniHitRecord {

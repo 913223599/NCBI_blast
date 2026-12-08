@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-PostProcess - 纯 Python Newick 解析、中点/外群定根、边支持率迁移与拓扑质量统计
+PostProcess - 纯 Python Newick 解析、中点/外群定根、叶节点修剪、边支持率迁移与拓扑质量统计
 """
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from ..models.schemas import TreeMetrics
 
@@ -130,6 +130,50 @@ def extract_leaf_names(newick: str) -> List[str]:
     """从 Newick 字符串精确提取所有叶节点名称（按遍历顺序）。"""
     root = parse_newick(newick)
     return [n.name for n in _all_nodes(root) if n.is_leaf and n.name]
+
+
+def prune_leaves(newick: str, leaf_names: Set[str]) -> Tuple[List[str], str]:
+    """
+    按叶名剔除指定叶节点，并把退化的单子内部节点折叠合并枝长，返回 (实际剔除的叶名, 新 Newick)。
+
+    - 不存在的叶名会被忽略（返回列表只包含真实命中项）；
+    - 折叠单子节点时把被折叠节点的枝长累加到唯一子节点，保持根到叶的总枝长不变；
+    - 全部叶节点都被剔除时抛出 ValueError，避免生成无效树。
+    """
+    root = parse_newick(newick)
+    targets = {name for name in leaf_names if name}
+    removed: List[str] = []
+
+    def _prune(node: PhyloNode) -> Optional[PhyloNode]:
+        if node.is_leaf:
+            if node.name in targets:
+                removed.append(node.name)
+                return None
+            return node
+        kept: List[PhyloNode] = []
+        for child in node.children:
+            pruned = _prune(child)
+            if pruned is not None:
+                kept.append(pruned)
+        node.children = kept
+        if not node.children:
+            return None
+        if len(node.children) == 1:
+            only = node.children[0]
+            only.length += node.length
+            only.parent = node.parent
+            return only
+        for child in node.children:
+            child.parent = node
+        return node
+
+    pruned_root = _prune(root)
+    if pruned_root is None:
+        raise ValueError("不能剔除进化树的全部叶节点")
+    pruned_root.parent = None
+    pruned_root.length = 0.0
+    return removed, to_newick(pruned_root)
+
 
 
 def _farthest_from(start: PhyloNode) -> Tuple[PhyloNode, float, Dict[int, PhyloNode]]:
