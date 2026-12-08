@@ -39,7 +39,7 @@ export function createColumnVisibilityForMode(mode: LedgerMode): LedgerColumnVis
       species: true,
       strain: true,
       sampleType: false,
-      country: false,
+      country: true,
       source: true,
       host: true,
       initialHostCode: true,

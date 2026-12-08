@@ -6,6 +6,12 @@ import { useStrainStore, type PreservationDraftItem } from '../../stores/strain'
 import { useRouter } from 'vue-router'
 import { getBridge } from '../../bridge'
 import { useI18n } from '../../locales'
+import {
+  focusNextOriginalCodeInput,
+  normalizeOriginalCodeValue,
+  parseOriginalCodesFromClipboard,
+} from '../../utils/originalCodePaste'
+import { handleTableCellArrowNavigation } from '../../utils/tableKeyboardNav'
 import TranslateSplicer from '../common/TranslateSplicer.vue'
 
 defineProps<{
@@ -27,6 +33,7 @@ const { t } = useI18n()
 
 const selectedRowKeys = ref<Set<number>>(new Set())
 const selectionAnchorIdx = ref<number | null>(null)
+const blastTableBodyRef = ref<HTMLElement | null>(null)
 let suppressNextChangeIdx: number | null = null
 
 watch(
@@ -193,7 +200,7 @@ function hitToPreservationDraft(hit: BlastHit): PreservationDraftItem {
 
   return {
     source_module: 'blast',
-    original_code: '',
+    original_code: normalizeOriginalCodeValue(hit.originalCode),
     species_cn: speciesCn,
     species_latin: speciesLatin,
     species: displaySpecies,
@@ -227,6 +234,38 @@ function preserveSelectedHits(): void {
     return
   }
   sendHitsToPreservation(picked)
+}
+
+function handleBlastOriginalCodeInput(hit: BlastHit, event: Event): void {
+  hit.originalCode = (event.target as HTMLInputElement).value
+}
+
+function handleBlastOriginalCodePaste(startIdx: number, event: ClipboardEvent): void {
+  const rawText = event.clipboardData?.getData('text') || ''
+  if (!/[\r\n]/.test(rawText)) return
+  const values = parseOriginalCodesFromClipboard(rawText)
+  if (values.length <= 1) return
+  event.preventDefault()
+  let applied = 0
+  for (let i = 0; i < values.length; i += 1) {
+    const targetHit = blast.results[startIdx + i]
+    if (!targetHit) break
+    targetHit.originalCode = values[i] ?? ''
+    applied += 1
+  }
+  if (applied > 0) {
+    appStore.showNotification(`已批量填入 ${applied} 条原始编号`, 'success')
+  }
+}
+
+function handleBlastOriginalCodeEnter(idx: number, event: KeyboardEvent): void {
+  if (event.isComposing) return
+  event.preventDefault()
+  focusNextOriginalCodeInput(blastTableBodyRef.value, 'blast-original-code-input-', idx + 1)
+}
+
+function handleBlastTableKeydown(event: KeyboardEvent): void {
+  handleTableCellArrowNavigation(event, blastTableBodyRef.value)
 }
 
 function openNcbi(accession: string): void {
@@ -302,6 +341,7 @@ function openNcbi(accession: string): void {
                 @change="toggleSelectAllHits"
               />
             </th>
+            <th>原始编号</th>
             <th>{{ t('blast.res.query') }}</th>
             <th>{{ t('blast.res.detail') }}</th>
             <th>{{ t('blast.res.id') }}</th>
@@ -310,7 +350,7 @@ function openNcbi(accession: string): void {
             <th>{{ t('blast.res.actions') }}</th>
           </tr>
         </thead>
-        <tbody>
+        <tbody ref="blastTableBodyRef" @keydown="handleBlastTableKeydown">
           <tr v-for="(h, idx) in blast.results" :key="h.queryTitle + idx" class="blast-row-neo"
             :class="{ 'translating-pulse': h.isTranslating }">
             <td class="col-check" @click.stop="toggleSelectHit(idx, $event)">
@@ -320,6 +360,20 @@ function openNcbi(accession: string): void {
                 :data-testid="`blast-row-check-${idx}`"
                 @click.stop="handleCheckInputClick(idx, $event)"
                 @change="handleCheckInputChange(idx, $event)"
+              />
+            </td>
+            <td class="col-original-code">
+              <input
+                type="text"
+                class="blast-original-code-input"
+                :class="{ filled: Boolean((h.originalCode || '').trim()) }"
+                :value="h.originalCode || ''"
+                :data-testid="`blast-original-code-input-${idx}`"
+                placeholder="输入或粘贴原编号"
+                @click.stop
+                @input="handleBlastOriginalCodeInput(h, $event)"
+                @paste="handleBlastOriginalCodePaste(idx, $event)"
+                @keydown.enter="handleBlastOriginalCodeEnter(idx, $event)"
               />
             </td>
             <td class="mono">{{ h.queryTitle }}</td>
@@ -416,6 +470,34 @@ function openNcbi(accession: string): void {
 .btn-quick-pick:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.col-original-code {
+  width: 140px;
+  min-width: 120px;
+}
+
+.blast-original-code-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 4px 7px;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  font-family: Consolas, monospace;
+  font-size: 12px;
+  color: #0f172a;
+  background: #ffffff;
+}
+
+.blast-original-code-input:focus {
+  outline: none;
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14);
+}
+
+.blast-original-code-input.filled {
+  background: #f0f9ff;
+  border-color: #93c5fd;
 }
 
 .table-wrapper {

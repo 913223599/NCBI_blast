@@ -441,7 +441,7 @@ def test_preservation_gap_first_allocation_local_commit_and_sequence_link(tmp_pa
     assert rec21 is not None
     assert rec21["sequence_type"] is None
     meta17 = json.loads(rec17["metadata"])
-    assert meta17["isSequenced"] == "是"
+    assert meta17.get("isSequenced", "") == ""
     sql.close()
 
     linked_seqs = seq_mgr.load_sequences_by_sample(rec17["id"])
@@ -2548,3 +2548,158 @@ def test_preservation_backfill_label_info_batch_and_records(
         leg_meta = json.loads(leg["metadata"])
         assert leg_meta["speciesLatin"] == "Vibrio alginolyticus"
         assert leg_meta["passageNumber"] == "P2"
+
+
+def test_preservation_is_sequenced_no_default_yes_and_phage_origin_fields(tmp_path: Path) -> None:
+    """校验未显式录入是否测序时不再默认填是，且噬菌体地址来源与毒株来源均可正常保藏写回。"""
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.preservation_allocator import (
+        STANDARD_PHAGE_PRESERVATION_HEADERS,
+        allocate_slots_gap_first,
+        build_standard_row_values,
+        validate_preservation_required_fields,
+    )
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.strain_sheet_normalizer import ALL_STRAIN_SHEETS_ID
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    seq_db_path = tmp_path / "sequences.db"
+    StrainDBManager(db_path).cleanup()
+    seq_mgr = SequenceDBManager(seq_db_path)
+
+    xlsx_path = _build_minimal_xlsx(
+        tmp_path / "phage_origin.xlsx",
+        [
+            ("编码汇总", [["名称", "噬菌体"], ["弧菌属", "HJPV"]]),
+            ("HJPV", [list(STANDARD_PHAGE_PRESERVATION_HEADERS)]),
+        ],
+    )
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    phage_conn = pipeline.create_connector(
+        {
+            "plugin_id": "local_file_sync",
+            "name": "测试噬菌体入库表",
+            "target_type": "strain_records",
+            "config": {"path": str(xlsx_path)},
+        }
+    )
+    pipeline.commit_sync(phage_conn["id"], sheet_id=ALL_STRAIN_SHEETS_ID)
+
+    # 1. 携带序列但未指定 is_sequenced 时，不得自动填“是”
+    alloc_items = allocate_slots_gap_first(
+        {},
+        [
+            {
+                "sample_type": "Phage",
+                "genus_code": "HJPV",
+                "species_cn": "副溶血弧菌噬菌体",
+                "phage_original_code": "HP-101",
+                "original_code": "HP-101",
+                "country": "湖北省武汉市",
+                "optimal_host_code": "HJBV0001",
+                "host": "HJBV0001",
+                "passage": "P1",
+                "sequence": "ATGCTAGCTAGCTAGCTAGCTA",
+            },
+            {
+                "sample_type": "Phage",
+                "genus_code": "HJPV",
+                "species_cn": "副溶血弧菌噬菌体",
+                "phage_original_code": "HP-102",
+                "original_code": "HP-102",
+                "country": "广东省湛江市",
+                "source": "养殖水体",
+                "optimal_host_code": "HJBV0002",
+                "host": "HJBV0002",
+                "passage": "P2",
+                "is_sequenced": "否",
+            },
+        ],
+    )
+    assert alloc_items[0]["is_sequenced"] == ""
+    assert alloc_items[1]["is_sequenced"] == "否"
+
+    req_res = validate_preservation_required_fields(alloc_items)
+    assert req_res["ok"] is True
+
+    seq_col_idx = STANDARD_PHAGE_PRESERVATION_HEADERS.index("是否测序")
+    origin_col_idx = STANDARD_PHAGE_PRESERVATION_HEADERS.index("毒株来源")
+    row_vals_0 = build_standard_row_values(alloc_items[0], STANDARD_PHAGE_PRESERVATION_HEADERS)
+    row_vals_1 = build_standard_row_values(alloc_items[1], STANDARD_PHAGE_PRESERVATION_HEADERS)
+    assert row_vals_0[seq_col_idx] == ""
+    assert row_vals_0[origin_col_idx] == "湖北省武汉市"
+    assert row_vals_1[seq_col_idx] == "否"
+    assert row_vals_1[origin_col_idx] == "广东省湛江市 / 养殖水体"
+
+    # 2. 本地保藏提交应保留 country、source、组合 rawOrigin 且不自动写 isSequenced='是'
+    svc = PreservationService(db_path=db_path, pipeline=pipeline, sequence_db=seq_mgr)
+    plan = svc.plan_preservation(
+        alloc_items,
+        connector_id=phage_conn["id"],
+        refresh_remote=False,
+    )
+    committed = svc.commit_preservation(
+        {
+            "connector_id": phage_conn["id"],
+            "source_module": "manual",
+            "sync_to_remote": False,
+            "items": plan["items"],
+        }
+    )
+    assert committed["ok"] is True
+    tsv_lines = committed["tsv_by_sheet"]["HJPV"].splitlines()
+    assert tsv_lines[0].split("\t")[seq_col_idx] == ""
+    assert tsv_lines[0].split("\t")[origin_col_idx] == "湖北省武汉市"
+    assert tsv_lines[1].split("\t")[origin_col_idx] == "广东省湛江市 / 养殖水体"
+
+    with sqlite3.connect(str(db_path)) as sql:
+        sql.row_factory = sqlite3.Row
+        r0 = sql.execute(
+            "SELECT country, source, metadata FROM records WHERE sample_code=?",
+            (committed["items"][0]["sample_code"],),
+        ).fetchone()
+        r1 = sql.execute(
+            "SELECT country, source, metadata FROM records WHERE sample_code=?",
+            (committed["items"][1]["sample_code"],),
+        ).fetchone()
+        assert r0["country"] == "湖北省武汉市"
+        meta0 = json.loads(r0["metadata"])
+        assert meta0.get("isSequenced", "") == ""
+        assert meta0["rawOrigin"] == "湖北省武汉市"
+        assert r1["country"] == "广东省湛江市"
+        assert r1["source"] == "养殖水体"
+        meta1 = json.loads(r1["metadata"])
+        assert meta1["isSequenced"] == "否"
+        assert meta1["rawOrigin"] == "广东省湛江市 / 养殖水体"
+
+    # 3. 未归属属码时抛出清晰业务错误而非底层坐标异常
+    with pytest.raises(ValueError, match="属码"):
+        svc.commit_preservation(
+            {
+                "connector_id": phage_conn["id"],
+                "source_module": "manual",
+                "sync_to_remote": False,
+                "items": [
+                    {
+                        "sample_type": "Phage",
+                        "genus_code": "",
+                        "serial_number": 0,
+                        "species_cn": "未匹配噬菌体",
+                        "phage_original_code": "HP-ERR",
+                        "country": "湖北省武汉市",
+                        "optimal_host_code": "HJBV0001",
+                        "passage": "P1",
+                    }
+                ],
+            }
+        )

@@ -47,6 +47,7 @@ from ..services.other_tools.schemas import (
     SangonIgnoreRequest,
     SangonImportDownloadsRequest,
     SangonInitOrderRequest,
+    SangonOriginalCodesUpdateRequest,
     SangonRunRequest,
     SangonScanMailRequest,
     SangonSendPreviewRequest,
@@ -99,6 +100,7 @@ from .other_tools_modules.sangon_16s_routes import (
     send_sangon_order_result_mail,
     update_sangon_auth_credentials,
     update_sangon_ignored_orders,
+    update_sangon_order_original_codes,
     update_sangon_settings,
 )
 from .other_tools_modules.system_routes import (
@@ -232,6 +234,7 @@ __all__ = [
     "SangonIgnoreRequest",
     "SangonImportDownloadsRequest",
     "SangonInitOrderRequest",
+    "SangonOriginalCodesUpdateRequest",
     "SangonRunRequest",
     "SangonScanMailRequest",
     "SangonSendPreviewRequest",
@@ -272,6 +275,7 @@ __all__ = [
     "send_sangon_order_result_mail",
     "update_sangon_settings",
     "update_sangon_ignored_orders",
+    "update_sangon_order_original_codes",
     "cleanup_sangon_orders",
     "get_browser_env_status",
     "repair_browser_env",

@@ -29,6 +29,8 @@ export interface BlastTask {
 
 /** BLAST 结果行 */
 export interface BlastHit {
+    /** 实验室原始编号 / 样本编号（导出前可编辑，送保藏直接拉取） */
+    originalCode?: string
     queryTitle: string
     hitTitle: string
     /** 共识投票识别的物种名 */

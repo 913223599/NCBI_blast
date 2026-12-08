@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from ....mail_download.sender import sanitize_zip_filename
+from .sangon_order_inspector import normalize_sangon_csv_table
+from .schemas import SANGON_ORIGINAL_CODE_HEADER
 import logging
 logger = logging.getLogger(__name__)
 
@@ -75,13 +77,16 @@ def build_sangon_result_draft(
 ) -> Dict[str, Any]:
     """根据订单 16S 鉴定 CSV 构造默认邮件草稿，供前端弹窗预填与后端兜底发送共用。"""
     with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
-        rows = list(csv.reader(f))
-    data_rows = [r for r in rows[1:] if r] if len(rows) > 1 else []
+        raw_rows = list(csv.reader(f))
+    _, data_rows = normalize_sangon_csv_table(raw_rows)
     total = len(data_rows)
     no_hits = sum(
         1
         for r in data_rows
-        if ("No Hits" in (r[3] if len(r) > 3 else "") or "未找到匹配项" in (r[3] if len(r) > 3 else ""))
+        if (
+            "No Hits" in r.get("原始鉴定物种(拉丁文)", "")
+            or "未找到匹配项" in r.get("原始鉴定物种(拉丁文)", "")
+        )
     )
     with_hits = total - no_hits
 
@@ -90,13 +95,15 @@ def build_sangon_result_draft(
 
     preview_lines: List[str] = []
     for r in data_rows[:15]:
-        qid = r[0] if len(r) > 0 else "-"
-        sp_cn = r[1] if len(r) > 1 else ""
-        sp_la = r[3] if len(r) > 3 else ""
-        ident = r[7] if len(r) > 7 else ""
-        acc = r[9] if len(r) > 9 else ""
+        orig_code = str(r.get(SANGON_ORIGINAL_CODE_HEADER) or "").strip()
+        qid = str(r.get("查询序列") or "-").strip() or "-"
+        sp_cn = str(r.get("鉴定物种(中文翻译)") or "").strip()
+        sp_la = str(r.get("原始鉴定物种(拉丁文)") or "").strip()
+        ident = str(r.get("相似度 (Identity)") or "").strip()
+        acc = str(r.get("访问号") or "").strip()
         sp_disp = f"{sp_cn} ({sp_la})" if sp_cn and sp_la else (sp_cn or sp_la or "-")
-        preview_lines.append(f"  - {qid}: {sp_disp} | Identity={ident} | Acc={acc}")
+        label = f"{orig_code} ({qid})" if orig_code else qid
+        preview_lines.append(f"  - {label}: {sp_disp} | Identity={ident} | Acc={acc}")
     if total > 15:
         preview_lines.append(f"  ...（其余 {total - 15} 条结果详见附件 CSV 表格）")
 
@@ -114,7 +121,7 @@ def build_sangon_result_draft(
         body_lines.append("")
         body_lines.append("鉴定结果预览（前 15 条）：")
         body_lines.extend(preview_lines)
-    body_lines.extend(["", "完整 11 列鉴定结果请查收附件压缩包。", ""])
+    body_lines.extend(["", "完整鉴定结果请查收附件压缩包。", ""])
 
     return {
         "order_dir_name": clean_name,

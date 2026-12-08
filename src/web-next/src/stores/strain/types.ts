@@ -144,6 +144,8 @@ export interface PreservationDraftItem {
   lifestyle?: string
   has_depolymerase_halo?: string
   is_base_formula?: string
+  is_verified?: string
+  is_sequenced?: string
   accession?: string
   sequence?: string
   identity?: number | string

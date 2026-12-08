@@ -350,10 +350,13 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     host: '',
     growth_temp: '',
     optimal_medium: '',
-    // 录入时默认不录入生活史（留空），不静默写死为「烈性」；需要时由用户明确选择
+    // 录入时默认不录入生活史/解聚环/基础方/是否测序（均留空），禁止静默预设
     lifestyle: '',
-    has_depolymerase_halo: '否',
-    is_base_formula: '否',
+    has_depolymerase_halo: '',
+    is_base_formula: '',
+    initial_host_code: '',
+    is_verified: '',
+    is_sequenced: '',
     tube_count: 3,
     passage: '',
   })
@@ -372,10 +375,12 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     max_titer: '',
     growth_temp: '',
     optimal_medium: '',
-    // 录入时默认不录入生活史（留空），不静默写死为「烈性」；需要时由用户明确选择
+    // 录入时默认不录入生活史/解聚环/基础方/是否测序（均留空），禁止静默预设
     lifestyle: '',
-    has_depolymerase_halo: '否',
-    is_base_formula: '否',
+    has_depolymerase_halo: '',
+    is_base_formula: '',
+    is_verified: '',
+    is_sequenced: '',
     tube_count: 3,
     passage: '',
   })
@@ -581,13 +586,15 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
           sample_type: rowType,
           original_code: q.original_code || q.phage_original_code || '',
           phage_original_code: q.phage_original_code || q.original_code || '',
-          initial_host_code: q.initial_host_code || '',
+          initial_host_code: q.initial_host_code || batchDefaults.initial_host_code,
           optimal_host_code: q.optimal_host_code || q.host || '',
           max_titer: q.max_titer || '',
-          optimal_medium: q.optimal_medium || '',
+          optimal_medium: q.optimal_medium || batchDefaults.optimal_medium,
           lifestyle: q.lifestyle || '',
           has_depolymerase_halo: q.has_depolymerase_halo || '',
           is_base_formula: q.is_base_formula || '',
+          is_verified: q.is_verified || batchDefaults.is_verified,
+          is_sequenced: q.is_sequenced || batchDefaults.is_sequenced,
           species_cn: q.species_cn,
           species_latin: q.species_latin,
           species: q.species,
@@ -631,6 +638,10 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
           isPhageMode.value && batchDefaults.host.trim()
             ? batchDefaults.host.trim()
             : item.optimal_host_code,
+        initial_host_code:
+          isPhageMode.value && batchDefaults.initial_host_code.trim()
+            ? batchDefaults.initial_host_code.trim()
+            : item.initial_host_code,
         growth_temp: batchDefaults.growth_temp.trim() ? batchDefaults.growth_temp.trim() : item.growth_temp,
         optimal_medium:
           isPhageMode.value && batchDefaults.optimal_medium.trim()
@@ -643,6 +654,8 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
         is_base_formula: isPhageMode.value
           ? batchDefaults.is_base_formula || item.is_base_formula
           : item.is_base_formula,
+        is_verified: batchDefaults.is_verified || item.is_verified,
+        is_sequenced: batchDefaults.is_sequenced || item.is_sequenced,
       }
     })
     if (tubeCountChanged && plannedItems.value.length > 0) {
@@ -685,6 +698,8 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       source: manualForm.source.trim() || batchDefaults.source,
       host: resolvedHost,
       growth_temp: manualForm.growth_temp.trim() || batchDefaults.growth_temp,
+      is_verified: manualForm.is_verified || batchDefaults.is_verified,
+      is_sequenced: manualForm.is_sequenced || batchDefaults.is_sequenced,
       tube_count: normalizeTubeCount(batchDefaults.tube_count, 3),
       passage: manualForm.passage.trim() || batchDefaults.passage.trim(),
     }
@@ -694,6 +709,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     manualForm.species_latin = ''
     manualForm.max_titer = ''
     manualForm.passage = ''
+    manualForm.is_sequenced = ''
     const nextInputs = [..._toDraftInputsFromPlanned(), draft]
     await runPlan(nextInputs, false)
   }
@@ -956,8 +972,24 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       return
     }
     if (hasMissingRequiredFields.value) {
+      const fallbackRequired = isPhageMode.value
+        ? '噬菌体原编号、传代代数、地址/毒株来源、宿主菌编号均为必填'
+        : '原编号、传代代数、采集地区、分离来源、宿主样本均为必填'
       appStore.showNotification(
-        `保藏必填项未完善: ${requiredFieldErrors.value[0] || '原编号、传代代数、采集地区、分离来源、宿主样本均为必填'}`,
+        `保藏必填项未完善: ${requiredFieldErrors.value[0] || fallbackRequired}`,
+        'warning'
+      )
+      return
+    }
+    const unassignedRow = plannedItems.value.find(
+      (item) => !String(item.genus_code || '').trim() || !Number(item.serial_number || 0)
+    )
+    if (unassignedRow) {
+      const label = String(
+        unassignedRow.species_cn || unassignedRow.species_latin || unassignedRow.original_code || '待保藏条目'
+      ).trim()
+      appStore.showNotification(
+        `${label} 尚未匹配所属分表或分配编号，请先在表格中选择分表或按公式登记新属后再提交`,
         'warning'
       )
       return
@@ -976,16 +1008,32 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       )
       return
     }
+    const normalizedCommitItems = plannedItems.value.map((item) => {
+      if (!isPhageMode.value && !isPhageType(item.sample_type)) {
+        return item
+      }
+      const phageOrig = String(item.phage_original_code || item.original_code || '').trim()
+      const optHost = String(item.optimal_host_code || item.host || '').trim()
+      const initHost = String(item.initial_host_code || '').trim()
+      return {
+        ...item,
+        sample_type: 'Phage' as const,
+        phage_original_code: phageOrig,
+        original_code: phageOrig,
+        optimal_host_code: optHost,
+        host: optHost || initHost,
+      }
+    })
     remoteCommitError.value = null
     committing.value = true
     try {
-      const primarySource = plannedItems.value[0]?.source_module || 'manual'
+      const primarySource = normalizedCommitItems[0]?.source_module || 'manual'
       const res = (await getBridge().commitBiobankPreservation({
         connector_id: selectedConnectorId.value || null,
         source_module: primarySource,
         sync_to_remote: effectiveSyncToRemote,
         write_mode: effectiveMode,
-        items: plannedItems.value,
+        items: normalizedCommitItems,
         physical_bindings: manualPhysicalBindings.value,
       })) as CommitResponseExt
       if (res?.ok === false || res?.error || !res?.batch) {

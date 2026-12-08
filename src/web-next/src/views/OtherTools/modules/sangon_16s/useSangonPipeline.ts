@@ -23,7 +23,13 @@ import type {
   SangonSettingsMeta,
   ScannedMailItem,
 } from '../../sangonTypes'
-import { getJson, openLocalPath } from '../../api'
+import { getJson, openLocalPath, postJson } from '../../api'
+import {
+  buildCsvWithBom,
+  normalizeOriginalCodeValue,
+  ORIGINAL_CODE_HEADER,
+  parseOriginalCodesFromClipboard,
+} from '../../../../utils/originalCodePaste'
 import {
   extractErrorMessage,
   isProcessingStatus,
@@ -41,8 +47,11 @@ const MAIL_API = '/api/other_tools/mail_pipeline'
 const logger = createLogger('SangonPipeline')
 
 interface OrderResultsResponse {
+  order_no?: string
+  dir_name: string
   headers?: string[]
   rows?: Array<Record<string, string>>
+  updated_count?: number
 }
 
 interface OverviewResponse {
@@ -68,7 +77,8 @@ interface MailOverviewConfigResponse {
   }
 }
 
-export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | null>) {
+export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } | null>) {
+  const safeMailRecordsRef = mailRecordsRef ?? ref<{ expand?: () => void } | null>(null)
   const strainStore = useStrainStore()
   const appStore = useAppStore()
   let router: ReturnType<typeof useRouter> | undefined
@@ -106,6 +116,8 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
   const searchKeyword = ref('')
   const resultPage = ref(1)
   const resultPageSize = ref(20)
+  const originalCodesDirty = ref(false)
+  const savingOriginalCodes = ref(false)
   const forceReblast = ref(false)
 
   const scannedMails = ref<ScannedMailItem[]>([])
@@ -198,6 +210,7 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
 
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let followUpTimer: ReturnType<typeof setTimeout> | null = null
+  let originalCodesSaveTimer: ReturnType<typeof setTimeout> | null = null
 
   function isOrderMarkedNew(ord: SangonOrderItem): boolean {
     return !ord.ignored && Boolean(ord.is_new || recentCreatedDirs.value.includes(ord.dir_name))
@@ -364,17 +377,162 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
     }
   }
 
+  function normalizeResultPayload(
+    headers: string[],
+    rows: Array<Record<string, string>>,
+  ): { headers: string[]; rows: Array<Record<string, string>> } {
+    const rawHeaders = (headers || []).map((h) => String(h || '').trim()).filter(Boolean)
+    const hasOrig = rawHeaders.includes(ORIGINAL_CODE_HEADER)
+    const nextHeaders = hasOrig
+      ? [ORIGINAL_CODE_HEADER, ...rawHeaders.filter((h) => h !== ORIGINAL_CODE_HEADER)]
+      : [ORIGINAL_CODE_HEADER, ...rawHeaders]
+    const nextRows = (rows || []).map((r) => {
+      const normalized: Record<string, string> = {
+        ...r,
+        [ORIGINAL_CODE_HEADER]: String(
+          r?.[ORIGINAL_CODE_HEADER] ?? r?.['原编号'] ?? r?.['样本编号'] ?? ''
+        ),
+      }
+      return normalized
+    })
+    return { headers: nextHeaders, rows: nextRows }
+  }
+
+  function clearOriginalCodesSaveTimer(): void {
+    if (originalCodesSaveTimer) {
+      clearTimeout(originalCodesSaveTimer)
+      originalCodesSaveTimer = null
+    }
+  }
+
+  function collectOriginalCodesPayload(): Record<string, string> {
+    const payload: Record<string, string> = {}
+    for (const row of resultRows.value) {
+      const qKey = _rowQueryKey(row)
+      if (!qKey) continue
+      payload[qKey] = String(row[ORIGINAL_CODE_HEADER] || '').trim()
+    }
+    return payload
+  }
+
+  async function flushOriginalCodesSave(silent = false): Promise<boolean> {
+    clearOriginalCodesSaveTimer()
+    const order = selectedOrder.value
+    if (!order || !originalCodesDirty.value) return true
+    if (savingOriginalCodes.value) return true
+    savingOriginalCodes.value = true
+    try {
+      const payload = collectOriginalCodesPayload()
+      await postJson<OrderResultsResponse>(
+        `${API}/order/${encodeURIComponent(order.dir_name)}/original_codes`,
+        {
+          sangon_root: sangonRoot.value || null,
+          original_codes: payload,
+        },
+      )
+      originalCodesDirty.value = false
+      if (!silent) {
+        appStore.showNotification('已保存原始编号至订单结果 CSV', 'success')
+      }
+      return true
+    } catch (err: unknown) {
+      setError(err)
+      return false
+    } finally {
+      savingOriginalCodes.value = false
+    }
+  }
+
+  function scheduleOriginalCodesSave(): void {
+    clearOriginalCodesSaveTimer()
+    originalCodesSaveTimer = setTimeout(() => {
+      void flushOriginalCodesSave(true)
+    }, 800)
+  }
+
+  function updateRowOriginalCode(row: Record<string, string>, value: string): void {
+    row[ORIGINAL_CODE_HEADER] = value
+    originalCodesDirty.value = true
+    scheduleOriginalCodesSave()
+  }
+
+  function pasteRowOriginalCodes(startFilteredIdx: number, rawText: string): boolean {
+    if (!/[\r\n]/.test(rawText || '')) return false
+    const values = parseOriginalCodesFromClipboard(rawText)
+    if (values.length <= 1) return false
+    const list = filteredResultRows.value
+    let applied = 0
+    for (let i = 0; i < values.length; i += 1) {
+      const targetRow = list[startFilteredIdx + i]
+      if (!targetRow) break
+      targetRow[ORIGINAL_CODE_HEADER] = values[i] ?? ''
+      applied += 1
+    }
+    if (applied > 0) {
+      originalCodesDirty.value = true
+      void flushOriginalCodesSave(true)
+      appStore.showNotification(`已批量填入 ${applied} 条原始编号`, 'success')
+    }
+    return applied > 0
+  }
+
+  async function exportCurrentResultsCsv(): Promise<void> {
+    if (!selectedOrder.value || resultRows.value.length === 0) {
+      appStore.showNotification('当前没有可导出的鉴定结果', 'warning')
+      return
+    }
+    const ok = await flushOriginalCodesSave(true)
+    if (!ok) return
+    const orderTag = selectedOrder.value.order_no || selectedOrder.value.dir_name
+    const fileName = `16S鉴定结果_${orderTag}.csv`
+    const csvContent = buildCsvWithBom(resultHeaders.value, resultRows.value)
+    try {
+      const bridge = getBridge()
+      if (typeof bridge.save_file === 'function') {
+        bridge.save_file(csvContent, fileName)
+        appStore.showNotification(`已导出 ${fileName}`, 'success')
+        return
+      }
+    } catch (err) {
+      logger.warn('bridge.save_file 调用失败，降级使用浏览器下载', {
+        error: extractErrorMessage(err),
+      })
+    }
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = fileName
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+    appStore.showNotification(`已导出 ${fileName}`, 'success')
+  }
+
+  async function openResultCsvPath(csvPath: string): Promise<void> {
+    await flushOriginalCodesSave(true)
+    await openLocalPath(csvPath)
+  }
+
   async function selectOrderAndLoadResults(order: SangonOrderItem): Promise<void> {
+    if (selectedOrder.value && selectedOrder.value.dir_name !== order.dir_name) {
+      await flushOriginalCodesSave(true)
+    }
     selectedOrder.value = order
     resultPage.value = 1
+    originalCodesDirty.value = false
+    clearOriginalCodesSaveTimer()
     if (!order.has_result_csv) {
+      resultHeaders.value = []
       resultRows.value = []
       return
     }
     try {
       const data = await getJson<OrderResultsResponse>(`${API}/order/${encodeURIComponent(order.dir_name)}/results`)
-      resultHeaders.value = data.headers || []
-      resultRows.value = data.rows || []
+      const normalized = normalizeResultPayload(data.headers || [], data.rows || [])
+      resultHeaders.value = normalized.headers
+      resultRows.value = normalized.rows
     } catch (err: unknown) {
       setError(err)
     }
@@ -478,7 +636,7 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
   }
 
   const mailActions = useSangonMailActions({
-    mailRecordsRef,
+    mailRecordsRef: safeMailRecordsRef,
     sangonRoot,
     mailAccount,
     mailDisplayName,
@@ -556,7 +714,13 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
   onUnmounted(() => {
     if (pollTimer) clearInterval(pollTimer)
     clearFollowUpTimer()
+    clearOriginalCodesSaveTimer()
   })
+
+  async function openSendResultWithSave(order: SangonOrderItem): Promise<void> {
+    await flushOriginalCodesSave(true)
+    await mailActions.openSendResultModal(order)
+  }
 
   function _extractPrimaryName(rawVal: string): string {
     const first = String(rawVal || '').split(',')[0] || ''
@@ -564,13 +728,20 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
   }
 
   function _rowQueryKey(row: Record<string, string>): string {
-    return String(row['查询序列'] || Object.values(row)[0] || '').trim()
+    if (row['查询序列'] !== undefined) {
+      return String(row['查询序列'] || '').trim()
+    }
+    for (const [k, v] of Object.entries(row)) {
+      if (k !== ORIGINAL_CODE_HEADER && String(v || '').trim()) {
+        return String(v).trim()
+      }
+    }
+    return ''
   }
 
   function _normalizeOriginalCodeKey(val: unknown): string {
-    const cleaned = String(val ?? '').trim()
-    if (!cleaned || cleaned === '-') return ''
-    return cleaned.toUpperCase()
+    const cleaned = normalizeOriginalCodeValue(val)
+    return cleaned ? cleaned.toUpperCase() : ''
   }
 
   const preservedCodeIndex = computed<Map<string, StrainRecord>>(() => {
@@ -600,11 +771,18 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
     if (index.size === 0) return map
     for (const row of resultRows.value) {
       const queryKey = _rowQueryKey(row)
-      const normKey = _normalizeOriginalCodeKey(queryKey)
-      if (!normKey) continue
-      const matched = index.get(normKey)
-      if (matched) {
-        map[queryKey] = matched
+      if (!queryKey) continue
+      const filledOrigKey = _normalizeOriginalCodeKey(row[ORIGINAL_CODE_HEADER])
+      const matchedByOrig = filledOrigKey ? index.get(filledOrigKey) : undefined
+      if (matchedByOrig) {
+        map[queryKey] = matchedByOrig
+        continue
+      }
+      const normQueryKey = _normalizeOriginalCodeKey(queryKey)
+      if (!normQueryKey) continue
+      const matchedByQuery = index.get(normQueryKey)
+      if (matchedByQuery) {
+        map[queryKey] = matchedByQuery
       }
     }
     return map
@@ -747,6 +925,7 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
       appStore.showNotification('请先勾选需要送去保藏的菌株', 'warning')
       return
     }
+    await flushOriginalCodesSave(true)
 
     sendingToPreservation.value = true
     let seqMap: Record<string, string> = {}
@@ -794,9 +973,12 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
       const speciesCn = _extractPrimaryName(row['鉴定物种(中文翻译)'] || '')
       const speciesLatin = _extractPrimaryName(row['原始鉴定物种(拉丁文)'] || '')
       const acc = String(row['访问号'] || row['NCBI登录号'] || row['登录号'] || row['Accession'] || '').trim()
+      const filledOriginalCode = normalizeOriginalCodeValue(
+        row[ORIGINAL_CODE_HEADER] ?? row['原编号'] ?? row['样本编号']
+      )
       return {
         source_module: 'sangon_16s',
-        original_code: '',
+        original_code: filledOriginalCode,
         species_cn: speciesCn,
         species_latin: speciesLatin,
         species: speciesCn || speciesLatin || queryKey,
@@ -841,6 +1023,8 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
     searchKeyword,
     resultPage,
     resultPageSize,
+    originalCodesDirty,
+    savingOriginalCodes,
     forceReblast,
     scannedMails,
     hasScannedMails,
@@ -917,9 +1101,15 @@ export function useSangonPipeline(mailRecordsRef: Ref<{ expand?: () => void } | 
     clearResultSelection,
     locatePreservedRecordIn3D,
     sendCheckedResultsToPreservation,
+    updateRowOriginalCode,
+    pasteRowOriginalCodes,
+    flushOriginalCodesSave,
+    exportCurrentResultsCsv,
+    openResultCsvPath,
     loadOverview,
     selectOrderAndLoadResults,
     ...orderActions,
     ...mailActions,
+    openSendResultModal: openSendResultWithSave,
   }
 }

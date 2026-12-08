@@ -16,6 +16,7 @@ import type {
 import OperationOverlay from '../../../../../components/common/OperationOverlay.vue'
 import { safeCloseDialog, safeShowModal } from '../../../../../utils/dialogHelper'
 import { shouldSubmitOnEnter } from '../../../../../utils/ime'
+import { handleTableCellArrowNavigation } from '../../../../../utils/tableKeyboardNav'
 import { usePreservationWorkbench } from '../composables/usePreservationWorkbench'
 
 const props = defineProps<{
@@ -27,6 +28,11 @@ const emit = defineEmits<{
 }>()
 
 const dialogRef = ref<HTMLDialogElement | null>(null)
+const planTableBodyRef = ref<HTMLElement | null>(null)
+
+function handlePlanTableKeydown(event: KeyboardEvent): void {
+  handleTableCellArrowNavigation(event, planTableBodyRef.value, { enableEnterDown: true })
+}
 
 const {
   activeTab,
@@ -511,7 +517,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             <strong>
               {{
                 isPhageMode
-                  ? '必填项未完善（噬菌体原编号、传代代数、毒株来源、宿主菌编号均为必填）：'
+                  ? '必填项未完善（噬菌体原编号、传代代数、地址/毒株来源、宿主菌编号均为必填）：'
                   : '必填项未完善（原编号、传代代数、采集地区、分离来源、宿主样本均为必填）：'
               }}
             </strong>
@@ -530,16 +536,15 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             </select>
             <input v-model="batchDefaults.storage_date" type="date" class="wb-input compact-in" />
             <input
-              v-if="!isPhageMode"
               v-model="batchDefaults.country"
               class="wb-input compact-in"
-              placeholder="采集地区（必填，如 山东青岛/浙江舟山）"
+              :placeholder="isPhageMode ? '地址来源/地区（如 湖北省武汉市/广东湛江）' : '采集地区（必填，如 山东青岛/浙江舟山）'"
               data-testid="batch-default-country"
             />
             <input
               v-model="batchDefaults.source"
               class="wb-input compact-in"
-              :placeholder="isPhageMode ? '毒株来源（必填，如 广东湛江养殖海水）' : '分离来源（必填，如 对虾肝胰腺/养殖水）'"
+              :placeholder="isPhageMode ? '毒株来源/基质（如 养殖海水/对虾肝胰腺）' : '分离来源（必填，如 对虾肝胰腺/养殖水）'"
               data-testid="batch-default-source"
             />
             <input
@@ -547,6 +552,13 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
               class="wb-input compact-in"
               :placeholder="isPhageMode ? '最适宿主菌编号（必填，如 HJBV0008）' : '宿主样本（必填，如 凡纳滨对虾）'"
               data-testid="batch-default-host"
+            />
+            <input
+              v-if="isPhageMode"
+              v-model="batchDefaults.initial_host_code"
+              class="wb-input compact-in small-in"
+              placeholder="初始宿主菌"
+              data-testid="batch-default-initial-host"
             />
             <input
               v-model="batchDefaults.growth_temp"
@@ -559,6 +571,27 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
               class="wb-input compact-in small-in"
               placeholder="最适培养基"
             />
+            <select
+              v-if="isPhageMode"
+              v-model="batchDefaults.lifestyle"
+              class="wb-select mini-sel"
+              aria-label="默认生活史"
+              data-testid="batch-default-lifestyle"
+            >
+              <option value="">生活史（留空）</option>
+              <option v-for="opt in PLAN_LIFESTYLE_OPTIONS" :key="opt" :value="opt">{{ opt }}</option>
+            </select>
+            <select
+              v-model="batchDefaults.is_sequenced"
+              class="wb-select mini-sel"
+              aria-label="默认是否测序"
+              data-testid="batch-default-is-sequenced"
+            >
+              <option value="">是否测序（留空）</option>
+              <option value="是">是</option>
+              <option value="否">否</option>
+              <option value="-">-</option>
+            </select>
             <input
               v-model="batchDefaults.passage"
               class="wb-input compact-in small-in"
@@ -607,17 +640,16 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
               @keydown.enter="handleManualEnter"
             />
             <input
-              v-if="!isPhageMode"
               v-model="manualForm.country"
               class="wb-input compact-in small-in"
-              placeholder="采集地区（必填）"
+              :placeholder="isPhageMode ? '地址来源/地区' : '采集地区（必填）'"
               data-testid="manual-country"
               @keydown.enter="handleManualEnter"
             />
             <input
               v-model="manualForm.source"
               class="wb-input compact-in small-in"
-              :placeholder="isPhageMode ? '毒株来源（必填）' : '分离来源（必填）'"
+              :placeholder="isPhageMode ? '毒株来源（与地区至少填一项）' : '分离来源（必填）'"
               data-testid="manual-source"
               @keydown.enter="handleManualEnter"
             />
@@ -645,6 +677,20 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                 @keydown.enter="handleManualEnter"
               />
               <input
+                v-model="manualForm.growth_temp"
+                class="wb-input compact-in small-in"
+                placeholder="最适扩增温度"
+                data-testid="manual-growth-temp"
+                @keydown.enter="handleManualEnter"
+              />
+              <input
+                v-model="manualForm.optimal_medium"
+                class="wb-input compact-in small-in"
+                placeholder="最适培养基"
+                data-testid="manual-optimal-medium"
+                @keydown.enter="handleManualEnter"
+              />
+              <input
                 v-model="manualForm.max_titer"
                 class="wb-input compact-in small-in"
                 placeholder="最高效价 (如 2e10)"
@@ -652,6 +698,17 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                 @keydown.enter="handleManualEnter"
               />
             </template>
+            <select
+              v-model="manualForm.is_sequenced"
+              class="wb-select mini-sel"
+              aria-label="手工追加是否测序"
+              data-testid="manual-is-sequenced"
+            >
+              <option value="">是否测序（留空）</option>
+              <option value="是">是</option>
+              <option value="否">否</option>
+              <option value="-">-</option>
+            </select>
             <input
               v-model="manualForm.passage"
               class="wb-input compact-in small-in"
@@ -903,9 +960,12 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                   <th>分配盒号与孔位</th>
                   <th>远端行号</th>
                   <template v-if="isPhageMode">
-                    <th>毒株来源 <span class="req-star" aria-hidden="true">*</span></th>
+                    <th>地址来源（地区） <span class="req-star" aria-hidden="true">*</span></th>
+                    <th>毒株来源（基质）</th>
                     <th>最适宿主菌 <span class="req-star" aria-hidden="true">*</span></th>
                     <th>初始宿主菌</th>
+                    <th>扩增温度</th>
+                    <th>最适培养基</th>
                     <th>最高效价</th>
                     <th>生活史 / 性状</th>
                   </template>
@@ -914,10 +974,11 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                     <th>分离来源 <span class="req-star" aria-hidden="true">*</span></th>
                     <th>宿主样本 <span class="req-star" aria-hidden="true">*</span></th>
                   </template>
+                  <th>是否测序</th>
                   <th>操作</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody ref="planTableBodyRef" @keydown="handlePlanTableKeydown">
                 <tr v-for="(item, idx) in plannedItems" :key="`${item.sample_code}-${idx}`">
                   <td><span class="wb-chip">{{ item.source_module }}</span></td>
                   <td>
@@ -1031,11 +1092,19 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                   <template v-if="isPhageMode">
                     <td>
                       <input
-                        v-model="item.source"
-                        required
+                        v-model="item.country"
                         class="wb-input mini-in"
                         :class="{ 'input-required-missing': isFieldMissing(item.country) && isFieldMissing(item.source) }"
-                        placeholder="毒株来源（必填）"
+                        placeholder="地址来源/地区"
+                        :data-testid="`plan-country-${idx}`"
+                      />
+                    </td>
+                    <td>
+                      <input
+                        v-model="item.source"
+                        class="wb-input mini-in"
+                        :class="{ 'input-required-missing': isFieldMissing(item.country) && isFieldMissing(item.source) }"
+                        placeholder="毒株来源/基质"
                         :data-testid="`plan-source-${idx}`"
                       />
                     </td>
@@ -1060,6 +1129,22 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                     </td>
                     <td>
                       <input
+                        v-model="item.growth_temp"
+                        class="wb-input mini-in"
+                        placeholder="如 36"
+                        :data-testid="`plan-growth-temp-${idx}`"
+                      />
+                    </td>
+                    <td>
+                      <input
+                        v-model="item.optimal_medium"
+                        class="wb-input mini-in"
+                        placeholder="如 2XLBS"
+                        :data-testid="`plan-optimal-medium-${idx}`"
+                      />
+                    </td>
+                    <td>
+                      <input
                         v-model="item.max_titer"
                         class="wb-input mini-in"
                         placeholder="如 2e10"
@@ -1067,19 +1152,43 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                       />
                     </td>
                     <td>
-                      <!-- 默认留空=不录入生活史；需要时手动选择，禁止推测式默认成「烈性」 -->
-                      <select
-                        v-model="item.lifestyle"
-                        class="wb-select mini-sel"
-                        aria-label="生活史类型"
-                        :data-testid="`plan-lifestyle-${idx}`"
-                      >
-                        <option value="">未录入</option>
-                        <option v-for="opt in PLAN_LIFESTYLE_OPTIONS" :key="opt" :value="opt">{{ opt }}</option>
-                        <option v-if="item.lifestyle && !isKnownLifestyle(item.lifestyle)" :value="item.lifestyle">
-                          {{ item.lifestyle }}
-                        </option>
-                      </select>
+                      <!-- 默认留空=不录入生活史/性状；需要时手动选择，禁止推测式默认 -->
+                      <div class="phage-traits-cell">
+                        <select
+                          v-model="item.lifestyle"
+                          class="wb-select mini-sel"
+                          aria-label="生活史类型"
+                          :data-testid="`plan-lifestyle-${idx}`"
+                        >
+                          <option value="">未录入</option>
+                          <option v-for="opt in PLAN_LIFESTYLE_OPTIONS" :key="opt" :value="opt">{{ opt }}</option>
+                          <option v-if="item.lifestyle && !isKnownLifestyle(item.lifestyle)" :value="item.lifestyle">
+                            {{ item.lifestyle }}
+                          </option>
+                        </select>
+                        <select
+                          v-model="item.has_depolymerase_halo"
+                          class="wb-select mini-sel"
+                          aria-label="是否有解聚环"
+                          :data-testid="`plan-depolymerase-${idx}`"
+                        >
+                          <option value="">解聚环: 未录入</option>
+                          <option value="是">解聚环: 是</option>
+                          <option value="否">解聚环: 否</option>
+                          <option value="-">解聚环: -</option>
+                        </select>
+                        <select
+                          v-model="item.is_base_formula"
+                          class="wb-select mini-sel"
+                          aria-label="是否为基础方"
+                          :data-testid="`plan-base-formula-${idx}`"
+                        >
+                          <option value="">基础方: 未录入</option>
+                          <option value="是">基础方: 是</option>
+                          <option value="否">基础方: 否</option>
+                          <option value="-">基础方: -</option>
+                        </select>
+                      </div>
                     </td>
                   </template>
                   <template v-else>
@@ -1114,6 +1223,19 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                       />
                     </td>
                   </template>
+                  <td>
+                    <select
+                      v-model="item.is_sequenced"
+                      class="wb-select mini-sel"
+                      aria-label="是否测序"
+                      :data-testid="`plan-is-sequenced-${idx}`"
+                    >
+                      <option value="">未录入</option>
+                      <option value="是">是</option>
+                      <option value="否">否</option>
+                      <option value="-">-</option>
+                    </select>
+                  </td>
                   <td>
                     <button
                       type="button"
@@ -1331,7 +1453,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
               >
                 {{
                   isPhageMode
-                    ? '请先完善表格中标红的必填项（噬菌体原编号、传代代数、毒株来源、宿主菌编号）'
+                    ? '请先完善表格中标红的必填项（噬菌体原编号、传代代数、地址/毒株来源、宿主菌编号）'
                     : '请先完善表格中标红的必填项（原编号、传代代数、采集地区、分离来源、宿主样本）'
                 }}
               </span>
@@ -1409,7 +1531,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                   <th>操作</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody ref="planTableBodyRef" @keydown="handlePlanTableKeydown">
                 <tr v-for="b in batches" :key="b.id">
                   <td class="mono">{{ b.id }}</td>
                   <td>{{ b.source_module }}</td>
@@ -1549,7 +1671,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                     </template>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody ref="planTableBodyRef" @keydown="handlePlanTableKeydown">
                   <tr v-for="(row, rIdx) in batchInfoEditor.rows" :key="row.sample_code || rIdx">
                     <td class="mono-bold">{{ row.sample_code }}</td>
                     <td class="mono">{{ row.position || '-' }}</td>
@@ -2294,5 +2416,12 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
 .wb-btn-outline.danger:hover:not(:disabled) {
   background: #fef2f2;
   border-color: #ef4444;
+}
+
+.phage-traits-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 112px;
 }
 </style>

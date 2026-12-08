@@ -13,6 +13,7 @@ import { useAppStore } from '../stores/app'
 import { useConfirmDialog } from './useConfirmDialog'
 import { getBridge } from '../bridge'
 import { createLogger } from '../utils/logger'
+import { normalizeOriginalCodeValue, ORIGINAL_CODE_HEADER } from '../utils/originalCodePaste'
 
 const log = createLogger('BlastResultHandler')
 
@@ -99,6 +100,7 @@ export function useBlastResultHandler() {
    */
   function createPendingHit(queryId: string, csvFile: string): BlastHit {
     return {
+      originalCode: '',
       queryTitle: queryId,
       speciesName: '等待比对...',
       genusStrain: '',
@@ -128,6 +130,7 @@ export function useBlastResultHandler() {
     rawSequence?: string
   ): BlastHit {
     const hit: BlastHit = {
+      originalCode: '',
       queryTitle: queryId,
       speciesName: bestHit.species || 'Unknown',
       genusStrain: [bestHit.genus, bestHit.strain].filter(Boolean).join(' · ') || '',
@@ -152,6 +155,7 @@ export function useBlastResultHandler() {
 
   function createNoHitsHit(queryId: string, csvFile: string, xmlFile?: string): BlastHit {
     return {
+      originalCode: '',
       queryTitle: queryId,
       speciesName: '未找到匹配项 (No Hits)',
       genusStrain: '',
@@ -218,6 +222,7 @@ export function useBlastResultHandler() {
    */
   function generateCsvContent(): string {
     const headers = [
+      ORIGINAL_CODE_HEADER,
       '查询序列',
       '鉴定物种(中文翻译)',
       '鉴定概率分布(中文翻译)',
@@ -277,6 +282,7 @@ export function useBlastResultHandler() {
     }
 
     return [
+      normalizeOriginalCodeValue(hit.originalCode),
       hit.queryTitle,
       mainTrans,
       probTrans,

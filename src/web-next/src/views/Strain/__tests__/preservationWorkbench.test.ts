@@ -3189,4 +3189,277 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
     })
     wrapper.unmount()
   })
+
+  it('22. 噬菌体入库支持采集地区（地址来源）、扩增温度/培养基与是否测序默认留空，且切换模式不遗漏 sample_type', async () => {
+    const strain = useStrainStore()
+    strain.enqueuePreservationDrafts([
+      {
+        source_module: 'manual',
+        species_cn: '副溶血弧菌噬菌体',
+        species_latin: 'Vibrio parahaemolyticus',
+        phage_original_code: 'HP-NEW-01',
+        original_code: 'HP-NEW-01',
+        optimal_host_code: 'HJBV0001',
+        host: 'HJBV0001',
+        passage: 'P1',
+        sequence: 'ATGCTAGCTAGCTA',
+      },
+    ])
+
+    mockBridge.listGenusRules.mockResolvedValue({
+      rules: [
+        {
+          genus_code: 'HJPV',
+          genus_cn: '弧菌噬菌体属',
+          genus_latin: 'Vibrio phage',
+          sheet_name: 'HJPV',
+          is_builtin: true,
+          is_phage: true,
+          category: 'P',
+          notes: '',
+          in_stock_count: 1,
+          box_count: 1,
+          max_serial: 1,
+          gap_serials: [],
+          gap_count: 0,
+          next_serial: 2,
+          next_sample_code: 'HJPV0002',
+          next_position: 'HJPV-AA-04~06',
+        },
+      ],
+    })
+    mockBridge.planBiobankPreservation.mockResolvedValue({
+      connector_id: 'conn-phage',
+      connector_name: '腾讯文档-噬菌体入库表',
+      remote_refreshed: false,
+      rules: [],
+      freezer_options: [],
+      box_bindings: [],
+      missing_remote_sheets: [],
+      format_validation: { ok: true, errors: [], warnings: [] },
+      items: [
+        {
+          index: 0,
+          matched: true,
+          match_basis: 'chinese',
+          sample_type: 'Bacteria',
+          source_module: 'manual',
+          phage_original_code: 'HP-NEW-01',
+          original_code: 'HP-NEW-01',
+          optimal_host_code: 'HJBV0001',
+          host: 'HJBV0001',
+          country: '',
+          source: '',
+          species_cn: '副溶血弧菌噬菌体',
+          species_latin: 'Vibrio parahaemolyticus',
+          genus_code: 'HJPV',
+          sheet_name: 'HJPV',
+          serial_number: 2,
+          sample_code: 'HJPV0002',
+          source_flag: '-',
+          box_code: 'AA',
+          box_id: 'HJPV-AA',
+          slot_range: '04~06',
+          tube_slots: ['04', '05', '06'],
+          tube_count: 3,
+          position: 'HJPV-AA-04~06',
+          is_gap_fill: false,
+          target_excel_row: null,
+          storage_date: '2026-12-08',
+          passage: 'P1',
+          sequence: 'ATGCTAGCTAGCTA',
+          is_verified: '',
+          is_sequenced: '',
+        },
+      ],
+    })
+    mockBridge.commitBiobankPreservation.mockResolvedValue({
+      ok: true,
+      batch: {
+        id: 'pres_phage_origin',
+        connector_id: 'conn-phage',
+        source_module: 'manual',
+        status: 'remote_synced',
+        total_items: 1,
+        synced_items: 1,
+        failed_items: 0,
+        print_status: 'pending',
+        tsv_by_sheet: { HJPV: 'HJPV0002\t-' },
+        created_at: '2026-12-08',
+        updated_at: '2026-12-08',
+      },
+      items: [],
+      tsv_by_sheet: { HJPV: 'HJPV0002\t-' },
+    })
+
+    const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
+    await flushPromises()
+
+    // 切换至噬菌体入库 (P) 模式
+    await wrapper.find('[data-testid="preservation-entity-phage-btn"]').trigger('click')
+    await flushPromises()
+
+    // 批量公共字段与手工追加均存在采集地区（地址来源）及扩增温度/培养基、是否测序（默认留空）
+    expect(wrapper.find('[data-testid="batch-default-country"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="manual-country"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="manual-growth-temp"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="manual-optimal-medium"]').exists()).toBe(true)
+    expect((wrapper.find('[data-testid="batch-default-is-sequenced"]').element as HTMLSelectElement).value).toBe('')
+    expect((wrapper.find('[data-testid="manual-is-sequenced"]').element as HTMLSelectElement).value).toBe('')
+    expect((wrapper.find('[data-testid="plan-is-sequenced-0"]').element as HTMLSelectElement).value).toBe('')
+
+    // 在明细表中仅填地址来源（country）、扩增温度与培养基，不再提示缺来源报错并可提交
+    await wrapper.find('[data-testid="plan-country-0"]').setValue('湖北省武汉市')
+    await wrapper.find('[data-testid="plan-growth-temp-0"]').setValue('36')
+    await wrapper.find('[data-testid="plan-optimal-medium-0"]').setValue('2XLBS')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="required-fields-error-banner"]').exists()).toBe(false)
+    const commitBtn = wrapper.find('[data-testid="preservation-commit-btn"]').element as HTMLButtonElement
+    expect(commitBtn.disabled).toBe(false)
+
+    await wrapper.find('[data-testid="preservation-commit-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.commitBiobankPreservation).toHaveBeenCalledTimes(1)
+    const commitArgs = mockBridge.commitBiobankPreservation.mock.calls[0]?.[0]
+    expect(commitArgs.items[0].sample_type).toBe('Phage')
+    expect(commitArgs.items[0].country).toBe('湖北省武汉市')
+    expect(commitArgs.items[0].growth_temp).toBe('36')
+    expect(commitArgs.items[0].optimal_medium).toBe('2XLBS')
+    expect(commitArgs.items[0].is_sequenced).toBe('')
+    wrapper.unmount()
+  })
+
+  it('23. 菌毒种批量保藏工作台明细表支持上下左右方向键与回车切换单元格焦点', async () => {
+    const strain = useStrainStore()
+    strain.initFromDatabase = mockInitFromDatabase
+    strain.enqueuePreservationDrafts([
+      {
+        source_module: 'sangon_16s',
+        original_code: '',
+        species_cn: '维氏气单胞菌',
+        species_latin: 'Aeromonas veronii',
+      },
+      {
+        source_module: 'sangon_16s',
+        original_code: '',
+        species_cn: '大肠埃希菌',
+        species_latin: 'Escherichia coli',
+      },
+    ])
+
+    mockBridge.planBiobankPreservation.mockResolvedValue({
+      connector_id: 'conn_online_1',
+      connector_name: '在线菌株入库表',
+      remote_refreshed: false,
+      rules: [],
+      items: [
+        {
+          index: 0,
+          source_module: 'sangon_16s',
+          original_code: '',
+          species_cn: '维氏气单胞菌',
+          species_latin: 'Aeromonas veronii',
+          matched: true,
+          genus_code: 'SMBS',
+          sheet_name: 'SMBS',
+          serial_number: 1,
+          sample_code: 'SMBS0001',
+          source_flag: '-',
+          box_code: 'AA',
+          box_id: 'SMBS-AA',
+          slot_range: '01~03',
+          tube_slots: ['01', '02', '03'],
+          tube_count: 3,
+          position: 'SMBS-AA-01~03',
+          is_gap_fill: false,
+          target_excel_row: 3,
+          storage_date: '2026-12-08',
+          passage: 'P1',
+          country: '',
+          source: '',
+          host: '',
+          is_sequenced: '',
+        },
+        {
+          index: 1,
+          source_module: 'sangon_16s',
+          original_code: '',
+          species_cn: '大肠埃希菌',
+          species_latin: 'Escherichia coli',
+          matched: true,
+          genus_code: 'SMBS',
+          sheet_name: 'SMBS',
+          serial_number: 2,
+          sample_code: 'SMBS0002',
+          source_flag: '-',
+          box_code: 'AA',
+          box_id: 'SMBS-AA',
+          slot_range: '04~06',
+          tube_slots: ['04', '05', '06'],
+          tube_count: 3,
+          position: 'SMBS-AA-04~06',
+          is_gap_fill: false,
+          target_excel_row: 4,
+          storage_date: '2026-12-08',
+          passage: 'P1',
+          country: '',
+          source: '',
+          host: '',
+          is_sequenced: '',
+        },
+      ],
+    })
+
+    const wrapper = mount(PreservationWorkbenchModal, {
+      attachTo: document.body,
+      props: { open: true },
+    })
+    await flushPromises()
+
+    const code0 = wrapper.find('[data-testid="plan-original-code-0"]')
+    const code1 = wrapper.find('[data-testid="plan-original-code-1"]')
+    const genus0 = wrapper.find('[data-testid="plan-genus-select-0"]')
+    const flag0 = wrapper.find('[data-testid="plan-source-flag-0"]')
+    const tube0 = wrapper.find('[data-testid="plan-tube-count-0"]')
+    const passage0 = wrapper.find('[data-testid="plan-passage-0"]')
+    const passage1 = wrapper.find('[data-testid="plan-passage-1"]')
+
+    ;(code0.element as HTMLInputElement).focus()
+    expect(document.activeElement).toBe(code0.element)
+
+    await code0.trigger('keydown', { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(code1.element)
+
+    await code1.trigger('keydown', { key: 'ArrowUp' })
+    expect(document.activeElement).toBe(code0.element)
+
+    // 原编号为空时，ArrowRight 逐格向右跨越 input / select
+    await code0.trigger('keydown', { key: 'ArrowRight' })
+    expect(document.activeElement).toBe(genus0.element)
+
+    await genus0.trigger('keydown', { key: 'ArrowRight' })
+    expect(document.activeElement).toBe(flag0.element)
+
+    // select 内按 ArrowDown 保留原生下拉导航，不切离
+    await flag0.trigger('keydown', { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(flag0.element)
+
+    await flag0.trigger('keydown', { key: 'ArrowRight' })
+    expect(document.activeElement).toBe(tube0.element)
+
+    await tube0.trigger('keydown', { key: 'ArrowRight' })
+    expect(document.activeElement).toBe(passage0.element)
+
+    await passage0.trigger('keydown', { key: 'ArrowLeft' })
+    expect(document.activeElement).toBe(tube0.element)
+
+    // 输入框按 Enter 向下切换至下一行同列
+    ;(passage0.element as HTMLInputElement).focus()
+    await passage0.trigger('keydown', { key: 'Enter' })
+    expect(document.activeElement).toBe(passage1.element)
+
+    wrapper.unmount()
+  })
 })

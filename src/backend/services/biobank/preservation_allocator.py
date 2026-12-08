@@ -680,7 +680,7 @@ def allocate_slots_gap_first(
             target_excel_row = 0
 
         sequence_text = str(raw_item.get("sequence") or "").strip()
-        is_sequenced = str(raw_item.get("is_sequenced") or ("是" if sequence_text else "")).strip()
+        is_sequenced = str(raw_item.get("is_sequenced") or "").strip()
         storage_date = str(raw_item.get("storage_date") or today_str).strip()
         source_flag = str(raw_item.get("source_flag") or "-").strip() or "-"
         display_species = species_cn or species_latin or str(raw_item.get("name") or slot_info["sample_code"])
@@ -1073,10 +1073,9 @@ def build_standard_row_values(
 ) -> List[str]:
     """将保藏明细转换为标准 19 列（或含可选第 20 列）行列表。"""
     species_val = str(item.get("species_cn") or item.get("species") or item.get("species_latin") or "").strip()
-    seq_val = str(item.get("sequence") or "").strip()
     raw_meta = item.get("metadata")
     meta: Dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
-    is_seq = _meta_val(item, meta, "is_sequenced", "isSequenced") or ("是" if seq_val else "")
+    is_seq = _meta_val(item, meta, "is_sequenced", "isSequenced")
 
     country_val = str(item.get("country") or "").strip()
     source_val = str(item.get("source") or "").strip()
@@ -1099,6 +1098,18 @@ def build_standard_row_values(
         origin_col = raw_origin
     else:
         origin_col = source_channel or source_val
+
+    if country_val and source_val:
+        if country_val in source_val:
+            phage_origin_col = source_val
+        elif source_val in country_val:
+            phage_origin_col = country_val
+        else:
+            phage_origin_col = f"{country_val} / {source_val}"
+    elif raw_origin:
+        phage_origin_col = raw_origin
+    else:
+        phage_origin_col = origin_col
 
     host_col = host_val or host_sample_val or (
         source_val if source_val and source_val != country_val else ""
@@ -1123,7 +1134,7 @@ def build_standard_row_values(
         "保存位置": str(item.get("position") or "").strip(),
         "入库时间": str(item.get("storage_date") or "").strip(),
         "菌株来源": origin_col,
-        "毒株来源": origin_col,
+        "毒株来源": phage_origin_col,
         "宿主样本": host_col,
         "噬菌体原始编号": phage_original_val,
         "初始宿主菌编号": initial_host_val,

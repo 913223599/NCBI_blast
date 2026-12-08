@@ -27,9 +27,9 @@ from .mail_composer import (
 from .sangon_downloader import download_sangon_orders
 from .sangon_ignore_rules import list_ignored_orders, normalize_order_key
 from .sangon_order_annotator import annotate_sangon_orders
+from .sangon_order_inspector import normalize_sangon_csv_table
 from .sangon_settings import get_sangon_auth_status, load_sangon_settings
 from .sangon_zip_importer import import_order_zips_from_downloads, scan_downloads_for_sangon_zips
-from .schemas import SANGON_CSV_HEADERS
 
 
 def execute_sangon_dirs_pipeline(
@@ -269,17 +269,9 @@ def collect_sangon_overview(
 
 
 def read_sangon_csv_rows(csv_path: Path) -> Tuple[List[str], List[Dict[str, str]]]:
-    rows: List[Dict[str, str]] = []
-    headers: List[str] = SANGON_CSV_HEADERS
     with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
         reader = list(csv.reader(f))
-        if reader:
-            headers = reader[0]
-            for r in reader[1:]:
-                if not r:
-                    continue
-                rows.append({h: (r[idx] if idx < len(r) else "") for idx, h in enumerate(headers)})
-    return headers, rows
+    return normalize_sangon_csv_table(reader)
 
 
 def resolve_sangon_run_targets(

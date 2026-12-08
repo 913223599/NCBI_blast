@@ -26,6 +26,7 @@ from ...services.other_tools.sangon_ignore_rules import (
     unignore_orders,
 )
 from ...services.other_tools.sangon_mail_scanner import init_sangon_order_dir
+from ...services.other_tools.sangon_order_inspector import update_sangon_csv_original_codes
 from ...services.other_tools.sangon_pipeline_runner import (
     collect_sangon_overview,
     execute_sangon_dirs_pipeline,
@@ -54,6 +55,7 @@ from ...services.other_tools.schemas import (
     SangonIgnoreRequest,
     SangonImportDownloadsRequest,
     SangonInitOrderRequest,
+    SangonOriginalCodesUpdateRequest,
     SangonRunRequest,
     SangonScanMailRequest,
     SangonSendPreviewRequest,
@@ -140,7 +142,7 @@ async def get_sangon_16s_overview(sangon_root: Optional[str] = None, downloads_d
 
 @sangon_router.get("/sangon_16s/order/{order_dir_name}/results")
 async def get_sangon_order_results(order_dir_name: str, sangon_root: Optional[str] = None):
-    """读取指定生工 16S 订单的 11 列鉴定结果 CSV 供前端在线表格展示"""
+    """读取指定生工 16S 订单的 12 列鉴定结果 CSV 供前端在线表格展示（兼容历史 11 列自动补首列）"""
     clean_name, csv_path = _resolve_sangon_order_csv_path(order_dir_name, sangon_root)
     try:
         headers, rows = read_sangon_csv_rows(csv_path)
@@ -150,6 +152,29 @@ async def get_sangon_order_results(order_dir_name: str, sangon_root: Optional[st
         "status": "success",
         "order_dir_name": clean_name,
         "csv_path": str(csv_path),
+        "headers": headers,
+        "rows": rows,
+    }
+
+
+@sangon_router.post("/sangon_16s/order/{order_dir_name}/original_codes")
+async def update_sangon_order_original_codes(
+    order_dir_name: str,
+    req: SangonOriginalCodesUpdateRequest,
+):
+    """保存用户填写的原始编号（样本编号）并写回该订单的 16S鉴定结果.csv。"""
+    clean_name, csv_path = _resolve_sangon_order_csv_path(order_dir_name, req.sangon_root)
+    try:
+        headers, rows, updated_count = await asyncio.to_thread(
+            update_sangon_csv_original_codes, csv_path, req.original_codes
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"保存原始编号失败: {e}") from e
+    return {
+        "status": "success",
+        "order_dir_name": clean_name,
+        "csv_path": str(csv_path),
+        "updated_count": updated_count,
         "headers": headers,
         "rows": rows,
     }

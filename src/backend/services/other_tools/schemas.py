@@ -3,9 +3,12 @@
 其他功能工作台请求参数模型与常量定义模块 (Other Tools Request Schemas)
 """
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+SANGON_ORIGINAL_CODE_HEADER = "原始编号"
 
 SANGON_CSV_HEADERS: List[str] = [
+    SANGON_ORIGINAL_CODE_HEADER,
     "查询序列",
     "鉴定物种(中文翻译)",
     "鉴定概率分布(中文翻译)",
@@ -183,6 +186,11 @@ class SangonSendPreviewRequest(BaseModel):
     order_dir_name: str
     sangon_root: Optional[str] = None
     extra_note: Optional[str] = None
+
+
+class SangonOriginalCodesUpdateRequest(BaseModel):
+    sangon_root: Optional[str] = None
+    original_codes: Dict[str, str] = Field(default_factory=dict)
 
 
 class SangonCleanupRequest(BaseModel):

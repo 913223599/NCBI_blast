@@ -79,7 +79,9 @@ def test_sangon_16s_overview_and_order_results():
         detail = asyncio.run(get_sangon_order_results(first_order))
         assert detail["status"] == "success"
         assert len(detail["rows"]) > 0
-        assert len(detail["headers"]) == 11
+        assert len(detail["headers"]) == 12
+        assert detail["headers"][0] == "原始编号"
+        assert detail["headers"][1] == "查询序列"
 
 
 def test_directory_migration_and_json_rewrite():
@@ -778,7 +780,9 @@ def test_sangon_csv_natural_order_and_force_reblast(monkeypatch):
         stats = ot_routes._export_sangon_order_csv("T1_16s", out_dir)
         assert stats["total"] == 3
         lines = (out_dir / "16S鉴定结果.csv").read_text(encoding="utf-8-sig").splitlines()
-        qids = [line.split(",")[0] for line in lines[1:]]
+        headers = lines[0].split(",")
+        assert headers[:2] == ["原始编号", "查询序列"]
+        qids = [line.split(",")[1] for line in lines[1:]]
         assert qids == ["-1", "-2", "-10"]
 
         # 验证 run_pipeline 在 force_reblast=True 时确实清理旧缓存并重新创建任务
@@ -2370,6 +2374,120 @@ def test_settings_browser_env_routes(monkeypatch):
         assert d_post["ready"] is False
         assert json.loads(cfg_file.read_text(encoding="utf-8"))["headless_browser"]["enabled"] is False
         assert orig_project_root != root
+
+
+def test_sangon_original_codes_update_export_and_preserve_on_reexport(monkeypatch):
+    """验证生工 16S 原编号列规范化、持久化保存、邮件草稿展示、统计计数及重跑保留。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import src.backend.routes.other_tools as ot_routes
+    from src.backend.services.other_tools.mail_composer import build_sangon_result_draft
+    from src.backend.services.other_tools.sangon_order_inspector import (
+        export_sangon_order_csv,
+        inspect_sangon_order_dir,
+    )
+
+    app = FastAPI()
+    app.include_router(ot_routes.router)
+    client = TestClient(app)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "sangon"
+        fake_proj = Path(tmp) / "proj"
+        order_dir = root / "20261208_2140699001"
+        res_dir = order_dir / "BLAST结果"
+        res_dir.mkdir(parents=True)
+        csv_path = res_dir / "16S鉴定结果.csv"
+
+        # 1. 构造历史 11 列 CSV（缺少“原始编号”列）
+        legacy_csv = (
+            "查询序列,鉴定物种(中文翻译),鉴定概率分布(中文翻译),原始鉴定物种(拉丁文),原始鉴定概率分布(拉丁文),"
+            "分类/菌株信息,基因/序列库,相似度 (Identity),E值,访问号,详细标题\n"
+            "-1,维氏气单胞菌,维氏气单胞菌(100%),Aeromonas veronii,Aeromonas veronii(100%),"
+            "Aeromonas,16S,99.8%,0.0,NR_118947.1,Aeromonas veronii strain JCM 7375\n"
+            "-2,未找到匹配项,-,未找到匹配项 (No Hits),-, -, -,0.0%,-,-,No Hits\n"
+        )
+        csv_path.write_text(legacy_csv, encoding="utf-8-sig")
+
+        monkeypatch.setattr(ot_routes, "PROJECT_ROOT", fake_proj)
+        monkeypatch.setattr(
+            ot_routes,
+            "get_global_biology_translator",
+            lambda: type("T", (), {"translate_batch": lambda self, sp, category="species": {s: s for s in sp}})(),
+        )
+
+        # 2. GET /results 自动规范化为 12 列（首列为“原始编号”）
+        r_get = client.get(
+            f"/other_tools/sangon_16s/order/{order_dir.name}/results",
+            params={"sangon_root": str(root)},
+        )
+        assert r_get.status_code == 200
+        d_get = r_get.json()
+        assert len(d_get["headers"]) == 12
+        assert d_get["headers"][:2] == ["原始编号", "查询序列"]
+        assert d_get["rows"][0]["原始编号"] == ""
+        assert d_get["rows"][0]["查询序列"] == "-1"
+
+        # 3. 路径穿越拦截
+        r_bad = client.post(
+            "/other_tools/sangon_16s/order/..bad/original_codes",
+            json={"sangon_root": str(root), "original_codes": {"-1": "0105G-1"}},
+        )
+        assert r_bad.status_code == 400
+
+        # 4. 保存原编号并写回磁盘 CSV（带 UTF-8 BOM）
+        r_post = client.post(
+            f"/other_tools/sangon_16s/order/{order_dir.name}/original_codes",
+            json={
+                "sangon_root": str(root),
+                "original_codes": {"-1": "0105G-1", "-2": "0105G-2"},
+            },
+        )
+        assert r_post.status_code == 200
+        d_post = r_post.json()
+        assert d_post["updated_count"] == 2
+        assert d_post["headers"][:2] == ["原始编号", "查询序列"]
+        assert d_post["rows"][0]["原始编号"] == "0105G-1"
+        assert d_post["rows"][1]["原始编号"] == "0105G-2"
+        raw_bytes = csv_path.read_bytes()
+        assert raw_bytes.startswith(b"\xef\xbb\xbf")
+        assert raw_bytes.decode("utf-8-sig").splitlines()[0].startswith("原始编号,查询序列,")
+
+        # 5. 验证 12 列下 inspect_sangon_order_dir 命中统计准确
+        inspected = inspect_sangon_order_dir(order_dir, project_root=fake_proj)
+        assert inspected["total_samples"] == 2
+        assert inspected["with_hits"] == 1
+        assert inspected["no_hits"] == 1
+
+        # 6. 验证 build_sangon_result_draft 12 列统计准确且预览带出原始编号
+        draft = build_sangon_result_draft(order_dir.name, csv_path, MailConfig(account="self@qq.com"))
+        assert draft["total_samples"] == 2
+        assert draft["with_hits"] == 1
+        assert draft["no_hits"] == 1
+        assert "0105G-1" in draft["body"]
+        assert "-1" in draft["body"]
+
+        # 7. 模拟重跑 BLAST 后重新导出 CSV，原有原始编号应自动保留
+        reports_dir = fake_proj / "results" / "blast" / f"{order_dir.name}_16s" / "reports"
+        reports_dir.mkdir(parents=True)
+        for idx in (1, 2):
+            (reports_dir / f"3142612080000_-{idx}_1.csv").write_text(
+                "Query,Title,Accession,E-value,Identity,Align_Len,Mismatch,Gap,BitScore,Species,Genus,Strain,Gene_Source,Seq_Type\n",
+                encoding="utf-8-sig",
+            )
+        export_sangon_order_csv(
+            f"{order_dir.name}_16s",
+            res_dir,
+            project_root=fake_proj,
+            translator_factory=lambda: type(
+                "T", (), {"translate_batch": lambda self, sp, category="species": {s: s for s in sp}}
+            )(),
+        )
+        re_lines = csv_path.read_text(encoding="utf-8-sig").splitlines()
+        assert re_lines[0].startswith("原始编号,查询序列,")
+        assert re_lines[1].startswith("0105G-1,-1,")
+        assert re_lines[2].startswith("0105G-2,-2,")
 
 
 def test_no_emoji_and_utf8_in_new_files():

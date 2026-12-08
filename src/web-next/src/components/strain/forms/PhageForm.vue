@@ -185,6 +185,36 @@
       </select>
     </div>
 
+    <div class="form-group">
+      <label>是否验证</label>
+      <select
+        data-testid="phage-verified-select"
+        :value="readFormText(modelValue, 'isVerified')"
+        @change="updateField('isVerified', ($event.target as HTMLSelectElement).value)"
+        class="text-input select-native"
+      >
+        <option value="">未填写</option>
+        <option value="是">是</option>
+        <option value="否">否</option>
+        <option value="-">-</option>
+      </select>
+    </div>
+
+    <div class="form-group">
+      <label>是否测序</label>
+      <select
+        data-testid="phage-sequenced-select"
+        :value="readFormText(modelValue, 'isSequenced')"
+        @change="updateField('isSequenced', ($event.target as HTMLSelectElement).value)"
+        class="text-input select-native"
+      >
+        <option value="">未填写</option>
+        <option value="是">是</option>
+        <option value="否">否</option>
+        <option value="-">-</option>
+      </select>
+    </div>
+
     <div class="form-group full-width">
       <label>宿主范围备注</label>
       <input

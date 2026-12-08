@@ -634,13 +634,9 @@ def _normalize_row_metadata_for_db(item: Dict[str, Any]) -> Dict[str, Any]:
             "rawLocation": item.get("position") or meta.get("rawLocation") or "",
             "boxCode": item.get("box_code") or meta.get("boxCode") or "",
             "slotRange": item.get("slot_range") or meta.get("slotRange") or "",
-            # 是否验证/测序默认留空，仅保留显式录入值或由实际序列推导
+            # 是否验证/测序默认留空，仅保留显式录入值，不得因存在序列默认填“是”
             "isVerified": str(item.get("is_verified") or meta.get("isVerified") or ""),
-            "isSequenced": str(
-                item.get("is_sequenced")
-                or meta.get("isSequenced")
-                or ("是" if item.get("sequence") else "")
-            ),
+            "isSequenced": str(item.get("is_sequenced") or meta.get("isSequenced") or ""),
         }
     )
     optional_pairs = (
@@ -744,7 +740,13 @@ def _prepare_items_for_binding(raw_items: Sequence[Dict[str, Any]]) -> List[Dict
     prepared: List[Dict[str, Any]] = []
     for item in raw_items:
         genus_code = str(item.get("genus_code") or "").strip().upper()
-        serial_num = int(item["serial_number"])
+        try:
+            serial_num = int(item.get("serial_number") or 0)
+        except (TypeError, ValueError):
+            serial_num = 0
+        if not genus_code or serial_num < 1:
+            label = str(item.get("species_cn") or item.get("original_code") or item.get("phage_original_code") or "待入库条目").strip()
+            raise ValueError(f"{label}: 存在未归属属码或未分配编号的条目，请先在表格中选择属码分表或登记新属后再提交")
         explicit_pos = str(item.get("position") or "").strip()
         explicit_slots_raw = item.get("tube_slots")
         explicit_slots = (
@@ -1548,6 +1550,16 @@ class PreservationService:
             )
             record_sample_type = "Phage" if is_phage else (raw_sample_type or "Bacteria")
             record_code_category = "P" if is_phage else "B"
+            if is_phage and not str(meta_dict.get("rawOrigin") or "").strip():
+                if country_val and source_val:
+                    if country_val in source_val:
+                        meta_dict["rawOrigin"] = source_val
+                    elif source_val in country_val:
+                        meta_dict["rawOrigin"] = country_val
+                    else:
+                        meta_dict["rawOrigin"] = f"{country_val} / {source_val}"
+                elif country_val or source_val:
+                    meta_dict["rawOrigin"] = country_val or source_val
 
             merged_meta = merge_strain_metadata(
                 None,

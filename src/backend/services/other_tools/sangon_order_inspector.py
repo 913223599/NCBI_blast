@@ -1,20 +1,121 @@
 # -*- coding: utf-8 -*-
 """
-生工 16S 订单目录状态巡检与 11 列鉴定结果 CSV 导出服务
+生工 16S 订单目录状态巡检与 12 列鉴定结果 CSV 导出服务
 """
 import csv
+import logging
+import os
 import re
+import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
-from .schemas import SANGON_CSV_HEADERS
+from .schemas import SANGON_CSV_HEADERS, SANGON_ORIGINAL_CODE_HEADER
 from ....core.blast_utils import parse_blast_csv, select_consensus_hit
 from ....utils.translation.biology_translator import get_global_biology_translator
-import logging
+
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
+
+
+def _resolve_species_latin_col_idx(headers: List[str]) -> int:
+    for idx, name in enumerate(headers):
+        if str(name or "").strip() == "原始鉴定物种(拉丁文)":
+            return idx
+    if SANGON_ORIGINAL_CODE_HEADER in [str(h or "").strip() for h in headers]:
+        return 4
+    return 3
+
+
+def normalize_sangon_csv_table(
+    raw_rows: List[List[str]],
+) -> Tuple[List[str], List[Dict[str, str]]]:
+    """规范化生工 16S 结果表格，兼容历史 11 列并统一置“原始编号”于首列。"""
+    if not raw_rows:
+        return list(SANGON_CSV_HEADERS), []
+
+    raw_headers = [str(h or "").strip() for h in raw_rows[0]]
+    has_orig_col = SANGON_ORIGINAL_CODE_HEADER in raw_headers
+    if has_orig_col:
+        other_headers = [h for h in raw_headers if h != SANGON_ORIGINAL_CODE_HEADER]
+        norm_headers = [SANGON_ORIGINAL_CODE_HEADER, *other_headers]
+    else:
+        norm_headers = [SANGON_ORIGINAL_CODE_HEADER, *raw_headers]
+
+    rows: List[Dict[str, str]] = []
+    for raw_r in raw_rows[1:]:
+        if not raw_r or not any(str(cell or "").strip() for cell in raw_r):
+            continue
+        raw_map: Dict[str, str] = {
+            raw_headers[idx]: str(raw_r[idx] if idx < len(raw_r) else "")
+            for idx in range(len(raw_headers))
+        }
+        row_dict: Dict[str, str] = {
+            h: (raw_map.get(h, "") if (h != SANGON_ORIGINAL_CODE_HEADER or has_orig_col) else "")
+            for h in norm_headers
+        }
+        rows.append(row_dict)
+    return norm_headers, rows
+
+
+def load_existing_original_codes(csv_path: Path) -> Dict[str, str]:
+    """从现有 16S 鉴定结果 CSV 中读取非空的 {查询序列: 原始编号} 映射，便于重跑保留。"""
+    if not csv_path.exists() or not csv_path.is_file():
+        return {}
+    try:
+        with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
+            raw_rows = list(csv.reader(f))
+    except OSError as exc:
+        logger.warning("读取既有原编号映射失败 (%s): %s", csv_path, exc)
+        return {}
+    _, rows = normalize_sangon_csv_table(raw_rows)
+    mapping: Dict[str, str] = {}
+    for row in rows:
+        qkey = str(row.get("查询序列") or "").strip()
+        ocode = str(row.get(SANGON_ORIGINAL_CODE_HEADER) or "").strip()
+        if qkey and ocode:
+            mapping[qkey] = ocode
+    return mapping
+
+
+def update_sangon_csv_original_codes(
+    csv_path: Path,
+    original_codes: Dict[str, str],
+) -> Tuple[List[str], List[Dict[str, str]], int]:
+    """将用户编辑的原始编号持久化回 16S鉴定结果.csv（UTF-8-BOM 原子替换）。"""
+    with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
+        raw_rows = list(csv.reader(f))
+    headers, rows = normalize_sangon_csv_table(raw_rows)
+    clean_updates: Dict[str, str] = {
+        str(k or "").strip(): str(v or "").strip()
+        for k, v in (original_codes or {}).items()
+        if str(k or "").strip()
+    }
+    updated_count = 0
+    for row in rows:
+        qkey = str(row.get("查询序列") or "").strip()
+        if qkey and qkey in clean_updates:
+            new_val = clean_updates[qkey]
+            if row.get(SANGON_ORIGINAL_CODE_HEADER, "") != new_val:
+                updated_count += 1
+            row[SANGON_ORIGINAL_CODE_HEADER] = new_val
+
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".sangon_csv_", suffix=".tmp", dir=str(csv_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(headers)
+            for row in rows:
+                writer.writerow([row.get(h, "") for h in headers])
+        os.replace(tmp_path, csv_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    return headers, rows, updated_count
 
 
 def inspect_sangon_order_dir(order_dir: Path, project_root: Path = PROJECT_ROOT) -> Dict[str, Any]:
@@ -50,11 +151,12 @@ def inspect_sangon_order_dir(order_dir: Path, project_root: Path = PROJECT_ROOT)
             with open(csv_file, "r", encoding="utf-8-sig", errors="replace") as f:
                 reader = list(csv.reader(f))
                 if len(reader) > 1:
+                    latin_idx = _resolve_species_latin_col_idx(reader[0])
                     for row in reader[1:]:
                         if not row:
                             continue
                         total_rows += 1
-                        sp = row[3] if len(row) > 3 else ""
+                        sp = row[latin_idx] if len(row) > latin_idx else ""
                         if "No Hits" in sp or "未找到匹配项" in sp:
                             no_hits += 1
                         else:
@@ -115,8 +217,10 @@ def export_sangon_order_csv(
     project_root: Path = PROJECT_ROOT,
     translator_factory=get_global_biology_translator,
 ) -> Dict[str, int]:
-    """解析 BLAST 报告并调用 BiologyTranslator 翻译导出 11 列 16S鉴定结果.csv"""
+    """解析 BLAST 报告并调用 BiologyTranslator 翻译导出 12 列 16S鉴定结果.csv（保留既有原编号）"""
     out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "16S鉴定结果.csv"
+    existing_original_codes = load_existing_original_codes(out_path)
     reports_dir = project_root / "results" / "blast" / task_id / "reports"
     csv_files = sorted(reports_dir.glob("*.csv"), key=sangon_csv_sort_key) if reports_dir.exists() else []
 
@@ -191,6 +295,7 @@ def export_sangon_order_csv(
             gene_seq = f"{hit.get('geneSource', '')} ({hit.get('seqType', '')})"
 
         return [
+            existing_original_codes.get(hit["queryTitle"], ""),
             hit["queryTitle"],
             main_trans,
             prob_trans,
@@ -207,7 +312,6 @@ def export_sangon_order_csv(
     for r in results:
         r["translatedName"] = translated_map.get(r["speciesName"])
 
-    out_path = out_dir / "16S鉴定结果.csv"
     with open(out_path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(SANGON_CSV_HEADERS)

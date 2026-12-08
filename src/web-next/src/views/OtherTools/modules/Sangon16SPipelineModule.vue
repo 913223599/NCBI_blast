@@ -6,6 +6,11 @@
 import { ref } from 'vue'
 import { useI18n } from '../../../locales'
 import type { StrainRecord } from '../../../stores/strain'
+import {
+  focusNextOriginalCodeInput,
+  ORIGINAL_CODE_HEADER,
+} from '../../../utils/originalCodePaste'
+import { handleTableCellArrowNavigation } from '../../../utils/tableKeyboardNav'
 import PathField from '../components/PathField.vue'
 import CleanupDialog from '../components/CleanupDialog.vue'
 import PaginationBar from '../components/PaginationBar.vue'
@@ -40,6 +45,8 @@ const {
   handleResultCheckChange, toggleResultRowSelection,
   selectUnpreservedResults, invertResultSelection, clearResultSelection,
   locatePreservedRecordIn3D, sendCheckedResultsToPreservation,
+  originalCodesDirty, savingOriginalCodes, updateRowOriginalCode, pasteRowOriginalCodes,
+  flushOriginalCodesSave, exportCurrentResultsCsv, openResultCsvPath,
   loadOverview, selectOrderAndLoadResults, handleSaveRoot, handleSaveDownloadsDir,
   handleImportDownloads, handleClaimSingleOrder, handleClaimSingleCandidate, handleIgnoreOrders,
   handleToggleMailIgnore, handleSaveIgnoreKeywords, openSendResultModal, resetSangonSendDraft,
@@ -49,13 +56,46 @@ const {
   handleToggleAutoConfirmFee, handleRepairBrowser, handleAutoDownloadOrders,
 } = useSangonPipeline(mailRecordsRef)
 
+const resultTableBodyRef = ref<HTMLElement | null>(null)
+
 function getRowQueryKey(row: Record<string, string>): string {
-  return String(row['查询序列'] || Object.values(row)[0] || '').trim()
+  if (row['查询序列'] !== undefined) {
+    return String(row['查询序列'] || '').trim()
+  }
+  for (const [k, v] of Object.entries(row)) {
+    if (k !== ORIGINAL_CODE_HEADER && String(v || '').trim()) {
+      return String(v).trim()
+    }
+  }
+  return ''
 }
 
 function getPreservedForRow(row: Record<string, string>): StrainRecord | null {
   const key = getRowQueryKey(row)
   return key ? preservedRowMap.value[key] ?? null : null
+}
+
+function handleOriginalCodeInput(row: Record<string, string>, ev: Event): void {
+  const value = (ev.target as HTMLInputElement).value
+  updateRowOriginalCode(row, value)
+}
+
+function handleOriginalCodePaste(rIdx: number, ev: ClipboardEvent): void {
+  const rawText = ev.clipboardData?.getData('text') || ''
+  const startIdx = (resultPage.value - 1) * resultPageSize.value + rIdx
+  if (pasteRowOriginalCodes(startIdx, rawText)) {
+    ev.preventDefault()
+  }
+}
+
+function handleOriginalCodeEnter(rIdx: number, ev: KeyboardEvent): void {
+  if (ev.isComposing) return
+  ev.preventDefault()
+  focusNextOriginalCodeInput(resultTableBodyRef.value, 'sangon-original-code-input-', rIdx + 1)
+}
+
+function handleResultTableKeydown(ev: KeyboardEvent): void {
+  handleTableCellArrowNavigation(ev, resultTableBodyRef.value)
 }
 </script>
 
@@ -691,6 +731,16 @@ function getPreservedForRow(row: Record<string, string>): StrainRecord | null {
             清空
           </button>
           <button
+            v-if="originalCodesDirty || savingOriginalCodes"
+            type="button"
+            class="btn-outline highlight-claim"
+            data-testid="sangon-save-original-codes-btn"
+            :disabled="savingOriginalCodes"
+            @click="flushOriginalCodesSave(false)"
+          >
+            {{ savingOriginalCodes ? '正在保存原编号...' : '保存原编号' }}
+          </button>
+          <button
             type="button"
             class="btn-primary"
             data-testid="sangon-batch-preserve-btn"
@@ -699,10 +749,19 @@ function getPreservedForRow(row: Record<string, string>): StrainRecord | null {
           >
             {{ sendingToPreservation ? '正在提取序列...' : `勾选送去保藏 (${checkedResultQueries.length})` }}
           </button>
+          <button
+            v-if="resultRows.length > 0"
+            type="button"
+            class="btn-outline"
+            data-testid="sangon-export-csv-btn"
+            @click="exportCurrentResultsCsv"
+          >
+            导出 CSV
+          </button>
           <button type="button" v-if="selectedOrder.has_result_csv" class="btn-outline" @click="openSendResultModal(selectedOrder)">
             发送结果邮件
           </button>
-          <button type="button" v-if="selectedOrder.result_csv_path" class="btn-outline" @click="openLocalPath(selectedOrder.result_csv_path)">
+          <button type="button" v-if="selectedOrder.result_csv_path" class="btn-outline" @click="openResultCsvPath(selectedOrder.result_csv_path)">
             定位 CSV
           </button>
         </div>
@@ -724,7 +783,7 @@ function getPreservedForRow(row: Record<string, string>): StrainRecord | null {
               <th v-for="h in resultHeaders" :key="h">{{ h }}</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody ref="resultTableBodyRef" @keydown="handleResultTableKeydown">
             <tr v-for="(row, rIdx) in pagedResultRows" :key="rIdx">
               <td @click.stop="toggleResultRowSelection(getRowQueryKey(row), $event)">
                 <input
@@ -755,8 +814,29 @@ function getPreservedForRow(row: Record<string, string>): StrainRecord | null {
                 </template>
                 <span v-else class="unpreserved-text">-</span>
               </td>
-              <td v-for="h in resultHeaders" :key="h" :class="{ 'highlight-species': h === '鉴定物种(中文翻译)' }">
-                {{ row[h] }}
+              <td
+                v-for="h in resultHeaders"
+                :key="h"
+                :class="{
+                  'highlight-species': h === '鉴定物种(中文翻译)',
+                  'original-code-cell': h === ORIGINAL_CODE_HEADER,
+                }"
+              >
+                <input
+                  v-if="h === ORIGINAL_CODE_HEADER"
+                  type="text"
+                  class="original-code-input"
+                  :class="{ filled: Boolean((row[h] || '').trim()) }"
+                  :value="row[h] || ''"
+                  :data-testid="`sangon-original-code-input-${rIdx}`"
+                  placeholder="输入或粘贴原编号"
+                  @click.stop
+                  @input="handleOriginalCodeInput(row, $event)"
+                  @blur="flushOriginalCodesSave(true)"
+                  @paste="handleOriginalCodePaste(rIdx, $event)"
+                  @keydown.enter="handleOriginalCodeEnter(rIdx, $event)"
+                />
+                <template v-else>{{ row[h] }}</template>
               </td>
             </tr>
           </tbody>
