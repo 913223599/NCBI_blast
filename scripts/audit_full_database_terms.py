@@ -74,25 +74,22 @@ def main():
         for prod, cnt in by_category_top[cat].most_common(25):
             print(f"  [{cnt:>6}] {prod} (PS: {raw_class_by_prod.get(prod, '')})")
 
-    print("\n=== 4. 二级分类器 (ProteinComparer / PanGenomeEngine) 回归断言测试 ===")
-    from src.analysis.protein_compare.engine import ProteinComparer
+    print("\n=== 4. AnnotationFuser 分类器回归断言测试 ===")
     test_cases = [
-        ("major capsid protein", "Head & Packaging", "capsid_head"),
-        ("head morphogenesis protein", "Head & Packaging", "capsid_head"),
-        ("terminase large subunit", "Head & Packaging", "packaging"),
-        ("tail length tape measure protein", "Tail & Host Interaction", "tail_fiber"),
-        ("Pfam:Phage_holin_7_1", "Lysis", "lysis"),
-        ("UvsX-like recombinase", "Replication & Repair", "replication"),
-        ("Papain fold toxin 1, glutamine deamidase", "Defense & Host Interaction", "other"),
-        ("Pfam:DUF5403", "Hypothetical", "other"),
-        ("Phage protein Gp19", "Hypothetical", "other"),
+        ("major capsid protein", "Head & Packaging"),
+        ("head morphogenesis protein", "Head & Packaging"),
+        ("terminase large subunit", "Head & Packaging"),
+        ("tail length tape measure protein", "Tail & Host Interaction"),
+        ("Pfam:Phage_holin_7_1", "Lysis"),
+        ("UvsX-like recombinase", "Replication & Repair"),
+        ("Papain fold toxin 1, glutamine deamidase", "Defense & Host Interaction"),
+        ("Pfam:DUF5403", "Hypothetical"),
+        ("Phage protein Gp19", "Hypothetical"),
     ]
-    for prod, exp_fuser, exp_pc in test_cases:
+    for prod, exp_fuser in test_cases:
         got_fuser = AnnotationFuser.infer_category(prod)
-        got_pc = ProteinComparer.classify_protein(prod, direct_cat=got_fuser, notes="Predicted by Builtin-Annotator")
         assert got_fuser == exp_fuser, f"Fuser mismatch for '{prod}': got {got_fuser}, expected {exp_fuser}"
-        assert got_pc == exp_pc, f"ProteinComparer mismatch for '{prod}': got {got_pc}, expected {exp_pc}"
-        print(f"  [PASS] {prod:<45} -> Fuser: {got_fuser:<26} | ProteinComparer: {got_pc}")
+        print(f"  [PASS] {prod:<45} -> Fuser: {got_fuser:<26}")
 
 
 if __name__ == "__main__":

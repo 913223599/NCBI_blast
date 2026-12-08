@@ -24,6 +24,8 @@ credentials*.json
 .env.*
 config.json
 !config.default.json
+mail_config.json
+!mail_config.default.json
 
 # ------------------------------------------------------------------------------
 # 2. 数据库与持久化数据 (SQLite / DuckDB / 事务日志)
@@ -133,7 +135,6 @@ __pycache__/
 .Python
 /venv/
 /env/
-/ENV/
 /.venv/
 .pytest_cache/
 .mypy_cache/
@@ -170,8 +171,6 @@ jumbo_log*.txt
 order*.png
 login*.png
 store_*.png
-stop
-1
 
 # ------------------------------------------------------------------------------
 # 9. 临时开发脚本与草稿目录 (保留 /scripts/ 下核心生产与运维脚本)
@@ -179,21 +178,6 @@ stop
 /scratch/
 /tmp_*.py
 /temp_*.py
-check_qc.py
-fix_pfam.py
-merge_vdb.py
-save_ref.py
-finish_tree.py
-copy_component.py
-build_release.py
-sample_refinement.faa
-test_refinement.faa
-src/nucmer.error
-src/test_shm.py
-/1.bat
-# 用户私有配置（含 API Key、邮箱与本机工具路径），分别由 *.default.json 模板生成
-/config.json
-/mail_config.json
 /scripts/*
 !/scripts/build_annotation_report.py
 !/scripts/build_t5_comparative_report.py
@@ -241,10 +225,16 @@ src/test_shm.py
 !/scripts/benchmark_project_capabilities.py
 !/scripts/build_ptf_pfam_db.py
 !/scripts/benchmark_phage_structure.py
+!/scripts/benchmark_phold_3d_rescue.py
 !/scripts/validation_datasets.py
 !/scripts/validate_external_phage_structure.py
+!/scripts/sensitivity_phage_structure.py
 !/scripts/run_suite_e_blind.py
+!/scripts/run_protein_fasta_search.py
 !/scripts/benchmark_fragmented_contigs.py
+!/scripts/fix_phold_gpu_wsl.ps1
+!/scripts/remote_ops_agent.py
+!/scripts/remote_ops_client.py
 !/scripts/verify_label_display_mode.js
 !/scripts/README.md
 !/scripts/verify_all.ps1
@@ -287,9 +277,7 @@ tools/iqtree_new/
 tools/miniconda/
 tools/runtime/
 tools/_deprecated/
-src/resources/update_locales.py
 src/workbench/bin/
-src/web-next/src/core/tree/vendor_phylotree/
 iqtree*.zip
 *.zip
 *.tar

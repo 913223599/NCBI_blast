@@ -71,7 +71,6 @@ def test_rule2_no_personal_hardcoded_paths_in_core_files():
         PROJECT_ROOT / "pyrightconfig.json",
         PROJECT_ROOT / ".vscode" / "settings.json",
         PROJECT_ROOT / "run_auto_pipeline.bat",
-        PROJECT_ROOT / "build_release.py",
         PROJECT_ROOT / "src" / "backend" / "services" / "diversity_engine.py",
         PROJECT_ROOT / "src" / "backend" / "utils" / "bio_db_manager.py",
         PROJECT_ROOT / "src" / "phylo" / "runtime" / "process_runner.py",
@@ -80,7 +79,6 @@ def test_rule2_no_personal_hardcoded_paths_in_core_files():
         PROJECT_ROOT / "scripts" / "setup_phold.sh",
         PROJECT_ROOT / "scripts" / "setup_pharokka.sh",
         PROJECT_ROOT / "scripts" / "fix_minced.sh",
-        PROJECT_ROOT / "scripts" / "inspect_sangon_mail.py",
         PROJECT_ROOT / "scripts" / "process_user_downloads.py",
     ]
     scripts_dir = PROJECT_ROOT / "scripts"
@@ -404,6 +402,14 @@ def test_dead_zombie_modules_and_backend_maintenance_scripts_cleaned():
         assert not (PROJECT_ROOT / "src" / "backend" / removed_script).exists()
         assert not (PROJECT_ROOT / "scripts" / "maintenance" / removed_script).exists()
     for removed_legacy_file in (
+        "build_release.py",
+        "package-lock.json",
+        "tools/generate_help_docs.py",
+        "tools/scan_docs_errors.py",
+        "src/web-next/.vscode/extensions.json",
+        "src/web-next/README.md",
+        "src/web-next/src/config/pathConfig.ts",
+        "src/web-next/src/modules/BioSpatial-Coordinator/strategies/TODO_RiskDistribution.ts",
         "src/backend/services/taxonomy_sync_service.py",
         "src/web-next/src/components/strain/CodeLookupManager.vue",
         "src/web-next/src/components/strain/SampleCodeInput.vue",
@@ -411,6 +417,23 @@ def test_dead_zombie_modules_and_backend_maintenance_scripts_cleaned():
         "src/web-next/src/composables/useCodeLookup.ts",
     ):
         assert not (PROJECT_ROOT / removed_legacy_file).exists()
+
+
+def test_no_git_tracked_files_ignored_by_gitignore():
+    """规则 15：严禁出现既匹配 .gitignore 规则又被 Git 索引跟踪的矛盾文件。"""
+    import subprocess
+
+    out = subprocess.check_output(
+        ["git", "-c", "core.quotepath=false", "ls-files", "-ci", "--exclude-standard"],
+        cwd=PROJECT_ROOT,
+        text=True,
+        encoding="utf-8",
+    )
+    tracked_ignored = [line.strip() for line in out.splitlines() if line.strip()]
+    assert not tracked_ignored, (
+        "发现被 .gitignore 忽略但仍受 Git 跟踪的文件（应取消跟踪清理，或对正式脚本补齐白名单）:\n"
+        + "\n".join(tracked_ignored)
+    )
 
 
 def test_no_large_binaries_or_third_party_quast_tracked_in_git():
