@@ -118,6 +118,7 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
   const resultPageSize = ref(20)
   const originalCodesDirty = ref(false)
   const savingOriginalCodes = ref(false)
+  const originalCodesSaveState = ref<'idle' | 'saving' | 'saved' | 'error'>('idle')
   const forceReblast = ref(false)
 
   const scannedMails = ref<ScannedMailItem[]>([])
@@ -211,6 +212,8 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let followUpTimer: ReturnType<typeof setTimeout> | null = null
   let originalCodesSaveTimer: ReturnType<typeof setTimeout> | null = null
+  let savedToastTimer: ReturnType<typeof setTimeout> | null = null
+  let originalCodesRevision = 0
 
   function isOrderMarkedNew(ord: SangonOrderItem): boolean {
     return !ord.ignored && Boolean(ord.is_new || recentCreatedDirs.value.includes(ord.dir_name))
@@ -405,6 +408,13 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     }
   }
 
+  function clearSavedToastTimer(): void {
+    if (savedToastTimer) {
+      clearTimeout(savedToastTimer)
+      savedToastTimer = null
+    }
+  }
+
   function collectOriginalCodesPayload(): Record<string, string> {
     const payload: Record<string, string> = {}
     for (const row of resultRows.value) {
@@ -420,7 +430,12 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     const order = selectedOrder.value
     if (!order || !originalCodesDirty.value) return true
     if (savingOriginalCodes.value) return true
+
+    const targetRevision = originalCodesRevision
+    let saveSucceeded = false
     savingOriginalCodes.value = true
+    originalCodesSaveState.value = 'saving'
+    clearSavedToastTimer()
     try {
       const payload = collectOriginalCodesPayload()
       await postJson<OrderResultsResponse>(
@@ -430,16 +445,29 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
           original_codes: payload,
         },
       )
-      originalCodesDirty.value = false
+      saveSucceeded = true
+      if (originalCodesRevision === targetRevision) {
+        originalCodesDirty.value = false
+        originalCodesSaveState.value = 'saved'
+        savedToastTimer = setTimeout(() => {
+          if (originalCodesSaveState.value === 'saved' && !originalCodesDirty.value) {
+            originalCodesSaveState.value = 'idle'
+          }
+        }, 2500)
+      }
       if (!silent) {
         appStore.showNotification('已保存原始编号至订单结果 CSV', 'success')
       }
       return true
     } catch (err: unknown) {
+      originalCodesSaveState.value = 'error'
       setError(err)
       return false
     } finally {
       savingOriginalCodes.value = false
+      if (saveSucceeded && originalCodesRevision > targetRevision) {
+        void flushOriginalCodesSave(silent)
+      }
     }
   }
 
@@ -452,7 +480,12 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
 
   function updateRowOriginalCode(row: Record<string, string>, value: string): void {
     row[ORIGINAL_CODE_HEADER] = value
+    originalCodesRevision += 1
     originalCodesDirty.value = true
+    if (originalCodesSaveState.value === 'error' || originalCodesSaveState.value === 'saved') {
+      originalCodesSaveState.value = 'idle'
+    }
+    clearSavedToastTimer()
     scheduleOriginalCodesSave()
   }
 
@@ -469,7 +502,12 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
       applied += 1
     }
     if (applied > 0) {
+      originalCodesRevision += 1
       originalCodesDirty.value = true
+      if (originalCodesSaveState.value === 'error' || originalCodesSaveState.value === 'saved') {
+        originalCodesSaveState.value = 'idle'
+      }
+      clearSavedToastTimer()
       void flushOriginalCodesSave(true)
       appStore.showNotification(`已批量填入 ${applied} 条原始编号`, 'success')
     }
@@ -522,7 +560,10 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     selectedOrder.value = order
     resultPage.value = 1
     originalCodesDirty.value = false
+    originalCodesSaveState.value = 'idle'
+    originalCodesRevision += 1
     clearOriginalCodesSaveTimer()
+    clearSavedToastTimer()
     if (!order.has_result_csv) {
       resultHeaders.value = []
       resultRows.value = []
@@ -715,6 +756,7 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     if (pollTimer) clearInterval(pollTimer)
     clearFollowUpTimer()
     clearOriginalCodesSaveTimer()
+    clearSavedToastTimer()
   })
 
   async function openSendResultWithSave(order: SangonOrderItem): Promise<void> {
@@ -1025,6 +1067,7 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     resultPageSize,
     originalCodesDirty,
     savingOriginalCodes,
+    originalCodesSaveState,
     forceReblast,
     scannedMails,
     hasScannedMails,

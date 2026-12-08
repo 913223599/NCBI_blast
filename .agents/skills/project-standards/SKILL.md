@@ -14,11 +14,13 @@ description: >-
 - **任务队列与编码**：异步任务 DB 须继承 `BaseTaskDB` 并实现 `reset_interrupted_tasks()`；`subprocess` 传 `text=True` 须显式 `encoding="utf-8"`。
 - **静态与复杂度**：Ruff 圈复杂度 `C901 <= 25`；`pyrightconfig.ci.json` 与 `pyrightconfig.json` 均须 `0 errors`。
 - **依赖与复用**：第三方 Python 导入须同步至 `requirements.txt`（或 `requirements-optional.txt`）与 [dependency_manifest.py](../../../src/utils/dependency_manifest.py)；禁用手写静态字典绕过已有词典服务。
+- **可扩展 CSV 兼容**：读取业务 CSV（如 `16S鉴定结果.csv`）须按表头列名映射字段并兼容历史旧列自动补齐，禁硬编码列下标；写回须经同目录临时文件 + `os.replace` 原子写 `utf-8-sig`，重跑流水线时自动保留人工补充列。
 
 ## 2. 前端 (`src/web-next`) 与 Electron 契约
 - **模板与 A11y（`phase3UiAndA11y.test.ts` + `test_repo_hygiene.py`）**：非提交 `<button>` 显式 `type="button"`；原生 `<dialog>` 禁加 `role="dialog"` 或 `aria-modal`；禁原生 `alert`/`confirm`/`prompt`，统一用 `useConfirmDialog()`；回车提交须经 `shouldSubmitOnEnter(event)`（`src/utils/ime.ts`）过滤 IME 组字态。
 - **TS/JS 与兼容性**：生产代码禁 `any`、裸 `console.*`（改用 `createLogger()`）及原生 `Object.groupBy` / `Map.groupBy`（兼容 Node 20）。
 - **多语言与版本匹配**：`zh_CN` / `en_US` JSON 键名 1:1 对称；`three` 与 `@types/three` 主次版本一致；`electron-shell/main.js` 禁现旧名 `NCBI BLAST Pro`。
+- **可编辑表格交互复用**：批量录入表格复用 `src/utils/tableKeyboardNav.ts`（方向键/回车切格，放行 `<select>` 上下原生选择、文本格内光标移动与 IME/修饰键）及 `src/utils/originalCodePaste.ts`（Excel 多行粘贴与 UTF-8-BOM 导出）。
 
 ## 3. 分层定向验证规范（提交前必读）
 

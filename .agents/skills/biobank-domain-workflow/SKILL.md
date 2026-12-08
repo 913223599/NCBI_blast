@@ -12,6 +12,9 @@ description: >-
 ## 1. 领域字段语义与属码解析红线
 1. **字段语义对齐**：台账筛选与入库落盘中，`strain` / `original_code`（原始编号）、`sample_type`（前端 `sampleType`，样本类型/基质分类）、`country`（地区/省市行政区划）、`source`（分离来源/非生物基质如平板/水样）、`host`（宿主）须严格分离；无真实序列时不写 `sequence_type='DNA'`。
 2. **属码与词典服务**：未知属归入 `ZJ`（杂菌），新属码通过 `pypinyin` 与 `TranslationDataManager.resolve_genus_names()` 推算，缺失属名返回 `needs_manual_genus=True`，禁止截取字母或手写字头字典。
+3. **禁推测式默认值**：未实测或未录入的字段（如 `is_sequenced` 是否测序、噬菌体 `lifestyle`、`has_depolymerase_halo`、`is_base_formula`）默认留空 `''`，严禁默认填 `'是'` 或 `'未知'`。
+4. **细菌 (B) / 噬菌体 (P) 字段对称**：切换入库模式须显式同步重写 `sample_type`；噬菌体 `country`（地址来源）、`source`（毒株来源）、`growth_temp`（扩增温度）与 `optimal_medium`（培养基）须在批设条、手工追加、明细表、校验器及 `preservation_allocator.py` / `preservation_service.py` 全链路对称。
+5. **原始编号直拉契约**：生工 16S / BLAST 结果表仅在用户填写「原始编号」后直拉至 `draft.original_code`，未填保持 `''`，严禁拿查询序列号（如 `-1`）冒充原编号。
 
 ## 2. 在线文档连接器契约 (`src/backend/services/biobank/connectors/`)
 1. **基类与表单折叠**：继承 `BaseDocConnector`，`fetch_sheet(self, config, secrets, sheet_id=None, **kwargs: Any)` 必须保留 `**kwargs: Any` 以承接透传参数；高阶/OAuth 字段声明 `advanced=True` 由 `ConnectorConfigModal.vue` 自动折叠。
@@ -28,5 +31,5 @@ description: >-
 ```powershell
 $env:PYTHONPATH="."; $env:PYTHONUTF8="1"
 .\.venv\Scripts\python.exe -m pytest tests/test_biobank_connectors_and_plugins.py tests/test_biobank_matching_and_archive.py tests/test_biobank_lysis_links.py tests/test_biobank_online_sync_and_scheduler.py tests/test_biobank_preservation_workflow.py tests/test_freezer_occupancy_reconcile.py tests/test_biobank_label_print.py tests/test_repo_hygiene.py -q
-Push-Location "src\web-next"; npx vitest run src/views/Strain/__tests__/ src/components/strain/__tests__/ src/components/strain/list/__tests__/ src/components/common/__tests__/OperationOverlay.test.ts src/utils/__tests__/titerFormat.test.ts; Pop-Location
+Push-Location "src\web-next"; npx vitest run src/views/Strain/__tests__/ src/components/strain/__tests__/ src/components/strain/list/__tests__/ src/components/common/__tests__/OperationOverlay.test.ts src/utils/__tests__/titerFormat.test.ts src/views/OtherTools/__tests__/sangonOriginalCodes.test.ts; Pop-Location
 ```

@@ -109,9 +109,19 @@ describe('原始编号列编辑、多行粘贴、导出与入库直拉契约', (
     ]
 
     const savedPayloads: Array<Record<string, string>> = []
+    let failNextOriginalSave = false
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
       const url = String(input)
       if (url.includes('/order/order_dir_1/original_codes')) {
+        if (failNextOriginalSave) {
+          failNextOriginalSave = false
+          return Promise.resolve(
+            new Response(JSON.stringify({ detail: '模拟磁盘忙写失败' }), {
+              status: 500,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+          )
+        }
         const body = JSON.parse(String(init?.body || '{}')) as { original_codes?: Record<string, string> }
         savedPayloads.push(body.original_codes || {})
         return Promise.resolve(
@@ -208,6 +218,27 @@ describe('原始编号列编辑、多行粘贴、导出与入库直拉契约', (
         '-2': '0105G-2',
         '-3': '',
       })
+
+      // 自动保存模式不再在右侧工具栏弹出闪烁的“保存原编号”按钮，而是在标题区显示静默已保存状态
+      expect(wrapper.find('[data-testid="sangon-save-original-codes-btn"]').exists()).toBe(false)
+      const statusBadge = wrapper.find('[data-testid="sangon-original-codes-save-status"]')
+      expect(statusBadge.exists()).toBe(true)
+      expect(statusBadge.text()).toContain('已自动保存')
+
+      // 模拟一次保存失败并失焦，应显示重试入口，点击可重试成功
+      failNextOriginalSave = true
+      await input0.setValue('0105G-1B')
+      await input0.trigger('blur')
+      await flushPromises()
+      const retryBtn = wrapper.find('[data-testid="sangon-retry-save-original-codes-btn"]')
+      expect(retryBtn.exists()).toBe(true)
+      await retryBtn.trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="sangon-retry-save-original-codes-btn"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="sangon-original-codes-save-status"]').text()).toContain('已自动保存')
+      await input0.setValue('0105G-1')
+      await input0.trigger('blur')
+      await flushPromises()
 
       // 填入 0105G-2 后，第 1 行实时匹配到库存 AERO0001 回标已保藏
       const badge1 = wrapper.find('[data-testid="sangon-preserved-badge-1"]')

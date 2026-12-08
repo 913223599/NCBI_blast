@@ -21,3 +21,4 @@
 - **开发规范与门禁**：[project-standards](.agents/skills/project-standards/SKILL.md)
 - **版本与桌面打包**：[release-and-versioning](.agents/skills/release-and-versioning/SKILL.md)
 - **菌毒种库与连接器**：[biobank-domain-workflow](.agents/skills/biobank-domain-workflow/SKILL.md)
+- **云端数据库与用户集群**：[cloud-db-tidb-workflow](.agents/skills/cloud-db-tidb-workflow/SKILL.md)

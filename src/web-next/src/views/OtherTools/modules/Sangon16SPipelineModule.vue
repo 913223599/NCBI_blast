@@ -45,7 +45,7 @@ const {
   handleResultCheckChange, toggleResultRowSelection,
   selectUnpreservedResults, invertResultSelection, clearResultSelection,
   locatePreservedRecordIn3D, sendCheckedResultsToPreservation,
-  originalCodesDirty, savingOriginalCodes, updateRowOriginalCode, pasteRowOriginalCodes,
+  originalCodesSaveState, updateRowOriginalCode, pasteRowOriginalCodes,
   flushOriginalCodesSave, exportCurrentResultsCsv, openResultCsvPath,
   loadOverview, selectOrderAndLoadResults, handleSaveRoot, handleSaveDownloadsDir,
   handleImportDownloads, handleClaimSingleOrder, handleClaimSingleCandidate, handleIgnoreOrders,
@@ -700,6 +700,29 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
         <h4>
           {{ selectedOrder.dir_name }} 鉴定结果
           <span class="sub-count">（{{ filteredResultRows.length }} / {{ resultRows.length }}）</span>
+          <span
+            v-if="originalCodesSaveState === 'saving'"
+            class="save-state-tag saving"
+            data-testid="sangon-original-codes-save-status"
+          >
+            原编号自动保存中...
+          </span>
+          <span
+            v-else-if="originalCodesSaveState === 'saved'"
+            class="save-state-tag saved"
+            data-testid="sangon-original-codes-save-status"
+          >
+            原编号已自动保存
+          </span>
+          <button
+            v-else-if="originalCodesSaveState === 'error'"
+            type="button"
+            class="btn-mini danger save-retry-btn"
+            data-testid="sangon-retry-save-original-codes-btn"
+            @click="flushOriginalCodesSave(false)"
+          >
+            原编号保存失败 · 点击重试
+          </button>
         </h4>
         <div class="preview-tools">
           <input v-model="searchKeyword" type="text" placeholder="搜索序列号、物种名、访问号..." class="search-input" />
@@ -729,16 +752,6 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
             @click="clearResultSelection"
           >
             清空
-          </button>
-          <button
-            v-if="originalCodesDirty || savingOriginalCodes"
-            type="button"
-            class="btn-outline highlight-claim"
-            data-testid="sangon-save-original-codes-btn"
-            :disabled="savingOriginalCodes"
-            @click="flushOriginalCodesSave(false)"
-          >
-            {{ savingOriginalCodes ? '正在保存原编号...' : '保存原编号' }}
           </button>
           <button
             type="button"
