@@ -1,4 +1,4 @@
-import { onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { getBridge, onEvent } from '../../bridge'
 import type {
   CloudDbAuditCheckItem,
@@ -8,9 +8,12 @@ import type {
   CloudDbProfile,
   CloudDbProfileId,
   CloudDbProvider,
+  CloudDbPushProgressEvent,
+  CloudDbPushResult,
   CloudDbSavePayload,
   CloudDbSchemaInspectResult,
   CloudDbSslMode,
+  CloudDbSyncStatusResult,
   CloudDbTestResult,
 } from '../../bridge/domains/cloudDb'
 import { useConfirmDialog } from '../../composables/useConfirmDialog'
@@ -130,6 +133,52 @@ function formatExplainCheck(chk: CloudDbExplainCheck, idx: number): {
   }
 }
 
+export interface NormalizedPushBreakdownRow {
+  tableName: string
+  planned: number
+  pushed: number
+  idempotent: number
+  conflict: number
+  blocked: number
+}
+
+export interface SyncReviewRow {
+  key: string
+  dbTarget: string
+  tableName: string
+  entityId: string
+  type: string
+  reason: string
+}
+
+function normalizePushBreakdown(result: CloudDbPushResult | null): NormalizedPushBreakdownRow[] {
+  const raw = result?.table_breakdown
+  if (!raw) return []
+  if (Array.isArray(raw)) {
+    return raw.map((item, idx) => ({
+      tableName: item.table_name || `table_${idx}`,
+      planned: item.planned_count ?? item.planned ?? 0,
+      pushed: item.pushed_count ?? item.pushed ?? 0,
+      idempotent: item.idempotent_count ?? item.idempotent ?? 0,
+      conflict: item.conflict_count ?? item.conflict ?? 0,
+      blocked: item.blocked_count ?? item.blocked ?? 0,
+    }))
+  }
+  return Object.entries(raw).map(([tableName, val]) => {
+    if (typeof val === 'number') {
+      return { tableName, planned: val, pushed: 0, idempotent: 0, conflict: 0, blocked: 0 }
+    }
+    return {
+      tableName: val.table_name || tableName,
+      planned: val.planned_count ?? val.planned ?? 0,
+      pushed: val.pushed_count ?? val.pushed ?? 0,
+      idempotent: val.idempotent_count ?? val.idempotent ?? 0,
+      conflict: val.conflict_count ?? val.conflict ?? 0,
+      blocked: val.blocked_count ?? val.blocked ?? 0,
+    }
+  })
+}
+
 export function useCloudDbPanel() {
   const { t } = useI18n()
   const appStore = useAppStore()
@@ -156,8 +205,41 @@ export function useCloudDbPanel() {
   const testingAll = ref(false)
   const auditing = ref(false)
   const auditResult = ref<CloudDbAuditResult | null>(null)
+  const syncLoading = ref(false)
+  const syncToggling = ref(false)
+  const syncStatus = ref<CloudDbSyncStatusResult | null>(null)
+  const pushingIds = reactive<Record<string, boolean>>({})
+  const pushProgress = ref<CloudDbPushProgressEvent | null>(null)
+  const lastPushResult = ref<CloudDbPushResult | null>(null)
 
   let unsubscribeEvents: (() => void) | null = null
+  let pushElapsedTimer: ReturnType<typeof setInterval> | null = null
+  let pushStartedAtMs = 0
+
+  function stopPushElapsedTimer(): void {
+    if (pushElapsedTimer !== null) {
+      clearInterval(pushElapsedTimer)
+      pushElapsedTimer = null
+    }
+    pushStartedAtMs = 0
+  }
+
+  function startPushElapsedTimer(profileId: CloudDbProfileId): void {
+    stopPushElapsedTimer()
+    pushStartedAtMs = Date.now()
+    pushElapsedTimer = setInterval(() => {
+      const current = pushProgress.value
+      if (!current || current.profile_id !== profileId) return
+      if (current.stage !== 'scanning' && current.stage !== 'pushing') return
+      const localElapsed = Number(((Date.now() - pushStartedAtMs) / 1000).toFixed(1))
+      if (localElapsed > current.elapsed_sec) {
+        pushProgress.value = {
+          ...current,
+          elapsed_sec: localElapsed,
+        }
+      }
+    }, 250)
+  }
 
   function syncDraftFromProfile(
     profile: CloudDbProfile,
@@ -599,6 +681,8 @@ export function useCloudDbPanel() {
           t('cloud_db.audit_issues_msg', { count: res.total_issues ?? 0 }),
           'warning'
         )
+      } else if (res?.error_code === 'schema_not_initialized') {
+        appStore.showNotification(t('cloud_db.audit_not_initialized_title'), 'info')
       } else {
         appStore.showNotification(
           t('cloud_db.audit_failed_msg', { reason: res?.error || 'unknown error' }),
@@ -620,9 +704,264 @@ export function useCloudDbPanel() {
     }
   }
 
+  function resolveProfileLabel(profileId: CloudDbProfileId): string {
+    const matched = profiles.value.find((p) => p.profile_id === profileId)
+    if (matched?.display_name) return matched.display_name
+    return profileId === 'bacterial'
+      ? t('cloud_db.sync_target_bacterial')
+      : t('cloud_db.sync_target_viral')
+  }
+
+  async function loadSyncStatus(silent = false): Promise<CloudDbSyncStatusResult | null> {
+    syncLoading.value = true
+    try {
+      const res = await getBridge().get_cloud_db_sync_status()
+      if (res && typeof res === 'object' && 'sync_enabled' in res) {
+        syncStatus.value = res
+      }
+      if (res && !res.success && !silent) {
+        appStore.showNotification(
+          t('cloud_db.sync_status_failed_msg', { reason: res.error || 'unknown error' }),
+          'error'
+        )
+      }
+      return res ?? null
+    } catch (err) {
+      logger.error('读取云端同步状态失败:', err)
+      if (!silent) {
+        appStore.showNotification(
+          t('cloud_db.sync_status_failed_msg', {
+            reason: err instanceof Error ? err.message : String(err),
+          }),
+          'error'
+        )
+      }
+      return null
+    } finally {
+      syncLoading.value = false
+    }
+  }
+
+  async function toggleSyncEnabled(): Promise<void> {
+    const nextEnabled = !(syncStatus.value?.sync_enabled ?? false)
+    syncToggling.value = true
+    try {
+      const res = await getBridge().toggle_cloud_db_sync(nextEnabled)
+      if (res?.success && res?.ok) {
+        if (syncStatus.value) {
+          syncStatus.value = {
+            ...syncStatus.value,
+            sync_enabled: res.sync_enabled,
+            device_id: res.device_id || syncStatus.value.device_id,
+          }
+        }
+        await loadSyncStatus(true)
+        appStore.showNotification(
+          res.sync_enabled ? t('cloud_db.sync_toggle_on_msg') : t('cloud_db.sync_toggle_off_msg'),
+          'info'
+        )
+      } else {
+        appStore.showNotification(
+          t('cloud_db.sync_toggle_failed_msg', { reason: res?.error || 'unknown error' }),
+          'error'
+        )
+      }
+    } catch (err) {
+      logger.error('切换全局同步总开关失败:', err)
+      appStore.showNotification(
+        t('cloud_db.sync_toggle_failed_msg', {
+          reason: err instanceof Error ? err.message : String(err),
+        }),
+        'error'
+      )
+    } finally {
+      syncToggling.value = false
+    }
+  }
+
+  async function pushOutbox(
+    profileId: CloudDbProfileId,
+    dryRun: boolean
+  ): Promise<CloudDbPushResult | null> {
+    const targetName = resolveProfileLabel(profileId)
+    if (!dryRun) {
+      if (!syncStatus.value?.sync_enabled) {
+        appStore.showNotification(t('cloud_db.sync_push_disabled_hint'), 'warning')
+        return null
+      }
+      const confirmed = await confirm({
+        title: t('cloud_db.sync_confirm_push_title'),
+        message: t('cloud_db.sync_confirm_push_msg', { name: targetName }),
+      })
+      if (!confirmed) return null
+    }
+
+    pushingIds[profileId] = true
+    pushProgress.value = {
+      profile_id: profileId,
+      dry_run: dryRun,
+      stage: 'scanning',
+      current_table: '',
+      processed_rows: 0,
+      total_rows: 0,
+      percent: 0,
+      pushed_count: 0,
+      conflict_count: 0,
+      failed_count: 0,
+      elapsed_sec: 0,
+    }
+    startPushElapsedTimer(profileId)
+    try {
+      const res = await getBridge().push_cloud_db_outbox(profileId, {
+        dry_run: dryRun,
+        bootstrap_snapshot: true,
+      })
+      if (res) {
+        lastPushResult.value = res
+      }
+      if (res?.success && res?.ok) {
+        pushProgress.value = {
+          profile_id: profileId,
+          dry_run: dryRun,
+          stage: 'done',
+          current_table: '',
+          processed_rows: res.planned_count ?? 0,
+          total_rows: res.planned_count ?? 0,
+          percent: 100,
+          pushed_count: res.pushed_count ?? 0,
+          conflict_count: res.conflict_count ?? 0,
+          failed_count: res.failed_count ?? 0,
+          elapsed_sec: pushProgress.value?.elapsed_sec ?? 0,
+        }
+        if (dryRun) {
+          appStore.showNotification(
+            t('cloud_db.sync_dry_run_done_msg', {
+              name: targetName,
+              planned: res.planned_count ?? 0,
+              conflict: (res.conflict_count ?? 0) + (res.blocked_count ?? 0),
+            }),
+            'info'
+          )
+        } else {
+          appStore.showNotification(
+            t('cloud_db.sync_push_done_msg', {
+              name: targetName,
+              pushed: res.pushed_count ?? 0,
+              idempotent: res.idempotent_count ?? 0,
+              conflict: res.conflict_count ?? 0,
+            }),
+            'success'
+          )
+          await loadSyncStatus(true)
+        }
+      } else {
+        if (pushProgress.value?.profile_id === profileId) {
+          pushProgress.value = { ...pushProgress.value, stage: 'error' }
+        }
+        appStore.showNotification(
+          t('cloud_db.sync_push_failed_msg', {
+            name: targetName,
+            reason: res?.error || 'unknown error',
+          }),
+          'error'
+        )
+      }
+      return res ?? null
+    } catch (err) {
+      logger.error('执行 Outbox 推送异常:', err)
+      if (pushProgress.value?.profile_id === profileId) {
+        pushProgress.value = { ...pushProgress.value, stage: 'error' }
+      }
+      appStore.showNotification(
+        t('cloud_db.sync_push_failed_msg', {
+          name: targetName,
+          reason: err instanceof Error ? err.message : String(err),
+        }),
+        'error'
+      )
+      return null
+    } finally {
+      stopPushElapsedTimer()
+      pushingIds[profileId] = false
+    }
+  }
+
+  const syncReviewRows = computed<SyncReviewRow[]>(() => {
+    const rows: SyncReviewRow[] = []
+    const seenIds = new Set<string>()
+    const statusConflicts = syncStatus.value?.conflicts ?? []
+    const pushConflicts = lastPushResult.value?.conflicts ?? []
+
+    for (const c of [...statusConflicts, ...pushConflicts]) {
+      const dedupKey = c.conflict_id || `${c.db_target}:${c.table_name}:${c.entity_id}`
+      if (seenIds.has(dedupKey)) continue
+      seenIds.add(dedupKey)
+      rows.push({
+        key: `cnf-${dedupKey}`,
+        dbTarget: c.db_target || '-',
+        tableName: c.table_name || '-',
+        entityId: c.entity_id || '-',
+        type: c.conflict_type || 'conflict',
+        reason: c.message || '-',
+      })
+    }
+
+    const pushTarget = String(lastPushResult.value?.profile_id || '-')
+    const previews = lastPushResult.value?.previews ?? []
+    previews.forEach((p, idx) => {
+      if (!p.blocked) return
+      rows.push({
+        key: `blk-${pushTarget}-${p.table_name || 'tbl'}-${p.entity_id || idx}`,
+        dbTarget: pushTarget,
+        tableName: p.table_name || '-',
+        entityId: p.entity_id || '-',
+        type: t('cloud_db.sync_blocked_type'),
+        reason: p.reason || '-',
+      })
+    })
+    const blockedPreviews = lastPushResult.value?.blocked_previews ?? []
+    blockedPreviews.forEach((b, idx) => {
+      rows.push({
+        key: `blk-prev-${pushTarget}-${b.table_name || 'tbl'}-${b.entity_id || idx}`,
+        dbTarget: pushTarget,
+        tableName: b.table_name || '-',
+        entityId: b.entity_id || '-',
+        type: b.error_code || t('cloud_db.sync_blocked_type'),
+        reason: b.message || '-',
+      })
+    })
+    return rows
+  })
+
   onMounted(() => {
     void loadConfigs()
+    void loadSyncStatus(true)
     unsubscribeEvents = onEvent((eventType, data) => {
+      if (eventType === 'cloud_db_push_progress' && data && typeof data === 'object') {
+        const prog = data as Partial<CloudDbPushProgressEvent>
+        if (prog.profile_id) {
+          const pid = String(prog.profile_id)
+          const serverElapsed = Number(prog.elapsed_sec ?? 0)
+          const localElapsed =
+            pushingIds[pid] && pushStartedAtMs > 0
+              ? Number(((Date.now() - pushStartedAtMs) / 1000).toFixed(1))
+              : 0
+          pushProgress.value = {
+            profile_id: pid,
+            dry_run: Boolean(prog.dry_run),
+            stage: String(prog.stage || 'pushing'),
+            current_table: String(prog.current_table || ''),
+            processed_rows: Number(prog.processed_rows ?? 0),
+            total_rows: Number(prog.total_rows ?? 0),
+            percent: Number(prog.percent ?? 0),
+            pushed_count: Number(prog.pushed_count ?? 0),
+            conflict_count: Number(prog.conflict_count ?? 0),
+            failed_count: Number(prog.failed_count ?? 0),
+            elapsed_sec: Math.max(serverElapsed, localElapsed),
+          }
+        }
+        return
+      }
       if (eventType !== 'data_updated' || !data || typeof data !== 'object') return
       const payload = data as Record<string, unknown>
       if (payload.module === 'cloud_db_config') {
@@ -636,11 +975,14 @@ export function useCloudDbPanel() {
             void inspectSchemaSilent(prof.profile_id)
           }
         }
+      } else if (payload.module === 'cloud_db_sync') {
+        void loadSyncStatus(true)
       }
     })
   })
 
   onUnmounted(() => {
+    stopPushElapsedTimer()
     if (unsubscribeEvents) {
       unsubscribeEvents()
       unsubscribeEvents = null
@@ -668,7 +1010,18 @@ export function useCloudDbPanel() {
     testingAll,
     auditing,
     auditResult,
+    syncLoading,
+    syncToggling,
+    syncStatus,
+    pushingIds,
+    pushProgress,
+    lastPushResult,
+    syncReviewRows,
     loadConfigs,
+    loadSyncStatus,
+    toggleSyncEnabled,
+    pushOutbox,
+    normalizePushBreakdown,
     isDirty,
     resetDraft,
     handleProviderChange,

@@ -1,0 +1,1936 @@
+# -*- coding: utf-8 -*-
+"""
+TiDB Cloud 单集群双库（biobank_bacterial / biobank_viral）增量 Outbox 推送引擎。
+
+职责边界：
+- 仅执行本地折叠 Outbox 到云端 TiDB 的增量推送与 dry_run 只读预演；
+- 严格遵守表推送依赖拓扑、大表小批退避、分段连接复用、独立短事务提交与原子乐观锁；
+- 遇 1062 冲突自动回查甄别（同主键同指纹判为幂等成功，异主键或异指纹拦截为冲突并留档）；
+- PyMySQL / certifi 与 outbox_store / row_mapper 均采用延迟导入，保证离线单测与缺驱动场景优雅降级。
+"""
+
+from __future__ import annotations
+
+import datetime
+import importlib
+import importlib.util
+import json
+import logging
+import re
+import ssl
+import sys
+import time
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+
+from src.backend.services.cloud_db.schema_registry import (
+    SYNC_TABLE_REGISTRY,
+    TableSpec,
+    get_tables_for_profile,
+)
+from src.backend.services.cloud_db_config_service import (
+    CloudDbConfigService,
+    get_cloud_db_config_service,
+)
+
+logger = logging.getLogger(__name__)
+
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_COLUMN_DEF_RE = re.compile(r"^\s*`([A-Za-z0-9_]+)`\s+(.+)$")
+_GENERATED_COL_RE = re.compile(
+    r"\b(?:GENERATED\s+ALWAYS\s+AS|AS\s*\(.*\)\s*(?:VIRTUAL|STORED))\b",
+    re.IGNORECASE,
+)
+
+_PUSH_ORDER_BY_PROFILE: Dict[str, Tuple[str, ...]] = {
+    "bacterial": (
+        "bacterial_genus_rules",
+        "freezers",
+        "bacterial_samples",
+        "sample_slot_occupancies",
+        "bacterial_sequences",
+        "bacterial_sample_batches",
+        "preservation_batches",
+        "preservation_batch_items",
+        "sample_analysis_links",
+        "biobank_attachments",
+    ),
+    "viral": (
+        "viral_genus_rules",
+        "freezers",
+        "viral_samples",
+        "sample_slot_occupancies",
+        "viral_sequences",
+        "viral_sample_batches",
+        "matching_panels",
+        "phage_host_assays",
+        "phage_assay_curves",
+        "preservation_batches",
+        "preservation_batch_items",
+        "sample_analysis_links",
+        "biobank_attachments",
+    ),
+}
+
+_LARGE_PAYLOAD_TABLES: frozenset[str] = frozenset(
+    {
+        "bacterial_sequences",
+        "viral_sequences",
+        "phage_assay_curves",
+        "preservation_batches",
+    }
+)
+
+_SINGLE_ROW_TABLES: frozenset[str] = frozenset({"freezers"})
+_BATCH_MAX_BYTES = 1_500_000
+_CONNECTION_ERR_CODES: frozenset[int] = frozenset({0, 2003, 2006, 2013, 2055})
+_CONNECTION_ERR_CLASS_NAMES: frozenset[str] = frozenset(
+    {
+        "InterfaceError",
+        "OperationalError",
+        "_MockInterfaceError",
+        "_MockOperationalError",
+    }
+)
+
+_REVIVABLE_TABLES: frozenset[str] = frozenset(
+    {
+        "phage_host_assays",
+        "sample_analysis_links",
+    }
+)
+
+_SECONDARY_KEY_COL_BY_TABLE: Dict[str, str] = {
+    "bacterial_samples": "active_sample_code",
+    "viral_samples": "active_sample_code",
+    "sample_slot_occupancies": "active_slot_key",
+    "phage_host_assays": "active_external_row_key",
+    "sample_analysis_links": "active_link_key",
+}
+
+_NON_FINGERPRINT_COLS: frozenset[str] = frozenset(
+    {
+        "sync_version",
+        "created_at",
+        "updated_at",
+        "deleted_at",
+        "active_sample_code",
+        "active_slot_key",
+        "active_external_row_key",
+        "active_link_key",
+    }
+)
+
+_SYSTEM_MANAGED_UPDATE_EXCLUDE: frozenset[str] = frozenset(
+    {
+        "sync_version",
+        "created_at",
+        "updated_at",
+        "deleted_at",
+    }
+)
+
+
+def _get_outbox_store() -> Any:
+    cached = sys.modules.get("src.backend.services.cloud_db.outbox_store")
+    if cached is not None:
+        return cached
+    return importlib.import_module("src.backend.services.cloud_db.outbox_store")
+
+
+def _get_row_mapper() -> Any:
+    cached = sys.modules.get("src.backend.services.cloud_db.row_mapper")
+    if cached is not None:
+        return cached
+    return importlib.import_module("src.backend.services.cloud_db.row_mapper")
+
+
+def _validate_identifier(name: str, kind: str = "标识符") -> str:
+    cleaned = str(name or "").strip()
+    if not _IDENTIFIER_RE.fullmatch(cleaned):
+        raise ValueError(f"非法的{kind}: {name!r}")
+    return cleaned
+
+
+def _utc_now_str() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def _extract_physical_and_generated_columns(spec: TableSpec) -> Tuple[Tuple[str, ...], Set[str]]:
+    physical: List[str] = []
+    generated: Set[str] = set()
+    for line in spec.ddl.splitlines():
+        match = _COLUMN_DEF_RE.match(line)
+        if not match:
+            continue
+        col_name = _validate_identifier(match.group(1), "列")
+        col_rest = match.group(2)
+        if _GENERATED_COL_RE.search(col_rest):
+            generated.add(col_name)
+        else:
+            physical.append(col_name)
+    return tuple(physical), generated
+
+
+def _build_table_columns_cache() -> Dict[Tuple[str, str], Tuple[Tuple[str, ...], Set[str]]]:
+    cache: Dict[Tuple[str, str], Tuple[Tuple[str, ...], Set[str]]] = {}
+    for profile_id in ("bacterial", "viral"):
+        for spec in get_tables_for_profile(profile_id):
+            if spec.sync_enabled:
+                cache[(profile_id, spec.name)] = _extract_physical_and_generated_columns(spec)
+    return cache
+
+
+_TABLE_COLUMNS_CACHE: Dict[Tuple[str, str], Tuple[Tuple[str, ...], Set[str]]] = _build_table_columns_cache()
+
+
+def _load_pymysql_module() -> Optional[Any]:
+    cached = sys.modules.get("pymysql")
+    if cached is not None:
+        return cached
+    try:
+        if importlib.util.find_spec("pymysql") is None:
+            return None
+    except (ImportError, ValueError, AttributeError):
+        return None
+    import pymysql  # type: ignore[import-untyped]
+
+    return pymysql
+
+
+def _resolve_ca_file(custom_ca_path: str) -> Optional[str]:
+    cleaned = str(custom_ca_path or "").strip()
+    if cleaned:
+        return cleaned
+    try:
+        import certifi
+
+        return str(certifi.where())
+    except Exception as exc:
+        logger.debug("加载 certifi CA 证书路径失败，回退系统证书库: %s", exc)
+        return None
+
+
+def _build_ssl_context(ssl_mode: str, custom_ca_path: str) -> Optional[ssl.SSLContext]:
+    mode = str(ssl_mode or "verify_identity").strip()
+    if mode == "disabled":
+        return None
+    ca_file = _resolve_ca_file(custom_ca_path)
+    ctx = ssl.create_default_context(cafile=ca_file)
+    if mode == "verify_identity":
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        return ctx
+    if mode == "verify_ca":
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        return ctx
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _resolve_cloud_connect_params(
+    profile_id: str,
+    config_service: Optional[CloudDbConfigService],
+) -> Tuple[Optional[Dict[str, Any]], str, Optional[Dict[str, Any]]]:
+    svc = config_service or get_cloud_db_config_service()
+    effective, password = svc._resolve_effective_probe_params(profile_id, None)
+    missing = [
+        label
+        for key, label in (("host", "主机地址"), ("database", "数据库名"), ("username", "用户名"))
+        if not effective.get(key)
+    ]
+    if not password:
+        missing.append("密码")
+    if missing:
+        return (
+            None,
+            "",
+            {
+                "success": False,
+                "ok": False,
+                "profile_id": profile_id,
+                "dry_run": False,
+                "error_code": "invalid_config",
+                "error": f"云端数据库配置不完整，缺少: {', '.join(missing)}",
+            },
+        )
+    try:
+        effective["database"] = _validate_identifier(str(effective["database"]), "数据库")
+    except ValueError as exc:
+        return (
+            None,
+            "",
+            {
+                "success": False,
+                "ok": False,
+                "profile_id": profile_id,
+                "dry_run": False,
+                "error_code": "invalid_config",
+                "error": str(exc),
+            },
+        )
+    return effective, password, None
+
+
+def _open_cloud_connection(
+    profile_id: str,
+    effective: Optional[Dict[str, Any]],
+    password: str,
+    pymysql_mod: Optional[Any],
+    connection_factory: Optional[Callable[[], Any]],
+) -> Any:
+    if connection_factory is not None:
+        conn = connection_factory()
+        if hasattr(conn, "autocommit"):
+            try:
+                conn.autocommit(False)
+            except Exception as exc:
+                logger.debug("设置自定义连接 autocommit=False 忽略异常: %s", exc)
+        return conn
+
+    assert effective is not None and pymysql_mod is not None
+    connect_kwargs: Dict[str, Any] = {
+        "host": effective["host"],
+        "port": int(effective["port"]),
+        "user": effective["username"],
+        "password": password,
+        "connect_timeout": int(effective["connect_timeout_sec"]),
+        "read_timeout": max(int(effective["read_timeout_sec"]), 60),
+        "write_timeout": max(int(effective["write_timeout_sec"]), 60),
+        "charset": "utf8mb4",
+        "autocommit": False,
+        "init_command": "SET time_zone = '+00:00'",
+    }
+    ssl_ctx = _build_ssl_context(
+        str(effective.get("ssl_mode", "verify_identity")),
+        str(effective.get("ssl_ca_path", "")),
+    )
+    if ssl_ctx is not None:
+        connect_kwargs["ssl"] = ssl_ctx
+
+    conn = pymysql_mod.connect(**connect_kwargs)
+    db_name = _validate_identifier(str(effective["database"]), "数据库")
+    with conn.cursor() as cursor:
+        cursor.execute(f"USE `{db_name}`")
+    return conn
+
+
+def _safe_close_conn(conn: Any) -> None:
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception as exc:
+        logger.debug("关闭云端数据库连接异常: %s", exc)
+
+
+def _safe_rollback_conn(conn: Any) -> None:
+    if conn is None:
+        return
+    try:
+        conn.rollback()
+    except Exception as exc:
+        logger.debug("回滚云端数据库事务异常: %s", exc)
+
+
+class _SegmentedConnectionManager:
+    """管理分段连接复用：达到 max_batches_per_conn 或 max_conn_seconds 主动重连。"""
+
+    def __init__(
+        self,
+        *,
+        profile_id: str,
+        max_batches_per_conn: int,
+        max_conn_seconds: int,
+        effective: Optional[Dict[str, Any]],
+        password: str,
+        pymysql_mod: Optional[Any],
+        connection_factory: Optional[Callable[[], Any]],
+    ) -> None:
+        self.profile_id = profile_id
+        self.max_batches_per_conn = max(1, int(max_batches_per_conn))
+        self.max_conn_seconds = max(1, int(max_conn_seconds))
+        self.effective = effective
+        self.password = password
+        self.pymysql_mod = pymysql_mod
+        self.connection_factory = connection_factory
+        self.conn: Any = None
+        self.batches_on_conn = 0
+        self.opened_at = 0.0
+        self.reconnect_count = 0
+
+    def acquire_for_batch(self) -> Any:
+        if self.conn is not None:
+            elapsed = time.monotonic() - self.opened_at
+            if self.batches_on_conn >= self.max_batches_per_conn or elapsed >= self.max_conn_seconds:
+                _safe_close_conn(self.conn)
+                self.conn = None
+                self.reconnect_count += 1
+
+        if self.conn is None:
+            self.conn = _open_cloud_connection(
+                self.profile_id,
+                self.effective,
+                self.password,
+                self.pymysql_mod,
+                self.connection_factory,
+            )
+            self.batches_on_conn = 0
+            self.opened_at = time.monotonic()
+        return self.conn
+
+    def mark_batch_used(self) -> None:
+        self.batches_on_conn += 1
+
+    def get_existing_or_open(self) -> Any:
+        if self.conn is None:
+            self.conn = _open_cloud_connection(
+                self.profile_id,
+                self.effective,
+                self.password,
+                self.pymysql_mod,
+                self.connection_factory,
+            )
+            self.batches_on_conn = 0
+            self.opened_at = time.monotonic()
+        return self.conn
+
+    def close(self) -> None:
+        _safe_close_conn(self.conn)
+        self.conn = None
+
+    def reset_broken(self) -> None:
+        if self.conn is not None:
+            _safe_close_conn(self.conn)
+            self.conn = None
+            self.reconnect_count += 1
+        self.batches_on_conn = 0
+        self.opened_at = 0.0
+
+
+def _is_connection_error(exc: Exception) -> bool:
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    if type(exc).__name__ in _CONNECTION_ERR_CLASS_NAMES:
+        return True
+    if exc.args and isinstance(exc.args[0], int) and exc.args[0] in _CONNECTION_ERR_CODES:
+        return True
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in ("gone away", "timed out", "lost connection", "broken pipe", "connection reset")
+    )
+
+
+def _is_soft_deleted_item(operation: str, payload: Dict[str, Any]) -> bool:
+    if str(operation or "").strip().lower() == "delete":
+        return True
+    deleted_at = payload.get("deleted_at")
+    return deleted_at is not None and str(deleted_at).strip() != ""
+
+
+def _extract_error_detail(err_info: Optional[Dict[str, Any]]) -> Tuple[str, str]:
+    if not isinstance(err_info, dict):
+        return "validation_blocked", "行数据前置校验未通过"
+    code = str(err_info.get("error_code") or err_info.get("code") or "validation_blocked")
+    msg = str(err_info.get("message") or err_info.get("error") or err_info.get("reason") or code)
+    return code, msg
+
+
+def _extract_secondary_key(table_name: str, row: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    sec_col = _SECONDARY_KEY_COL_BY_TABLE.get(table_name)
+    if not sec_col:
+        return None, None
+    if _is_soft_deleted_item("upsert", row):
+        return sec_col, None
+    if table_name in ("bacterial_samples", "viral_samples"):
+        code = str(row.get("sample_code") or "").strip()
+        return sec_col, (code or None)
+    if table_name == "sample_slot_occupancies":
+        box_id = str(row.get("box_id") or "").strip()
+        slot_num = row.get("slot_number")
+        if not box_id or slot_num is None or str(slot_num).strip() == "":
+            return sec_col, None
+        return sec_col, f"{box_id}#{int(slot_num):03d}"
+    if table_name == "phage_host_assays":
+        ext_key = str(row.get("external_row_key") or "").strip()
+        return sec_col, (ext_key or None)
+    if table_name == "sample_analysis_links":
+        sid = str(row.get("sample_id") or "").strip()
+        mod = str(row.get("module") or "").strip()
+        tid = str(row.get("task_id") or "").strip()
+        if sid and mod and tid:
+            return sec_col, f"{sid}:{mod}:{tid}"
+        return sec_col, None
+    return sec_col, None
+
+
+def _serialize_sql_param(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return 1 if value else 0
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    return value
+
+
+def _normalize_compare_value(col_name: str, value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return 1 if value else 0
+    if col_name.endswith("_json") or isinstance(value, (dict, list)):
+        parsed = value
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return ""
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                return stripped
+        return json.dumps(parsed, ensure_ascii=False, sort_keys=True, default=str)
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).hex()
+    return str(value)
+
+
+def _rows_business_fingerprint_match(
+    profile_id: str,
+    table_name: str,
+    local_row: Dict[str, Any],
+    remote_row: Dict[str, Any],
+) -> bool:
+    physical_cols, _ = _TABLE_COLUMNS_CACHE[(profile_id, table_name)]
+    pk_col = str(SYNC_TABLE_REGISTRY[(profile_id, table_name)]["pk_col"])
+    if str(local_row.get(pk_col) or "") != str(remote_row.get(pk_col) or ""):
+        return False
+
+    compared = 0
+    for col in physical_cols:
+        if col in _NON_FINGERPRINT_COLS or col == pk_col:
+            continue
+        if col not in local_row or col not in remote_row:
+            continue
+        compared += 1
+        if _normalize_compare_value(col, local_row.get(col)) != _normalize_compare_value(
+            col, remote_row.get(col)
+        ):
+            return False
+    return compared > 0 or len(physical_cols) <= 5
+
+
+def _is_1062_duplicate_error(exc: Exception) -> bool:
+    if exc.args and exc.args[0] == 1062:
+        return True
+    msg = str(exc)
+    return "1062" in msg or "Duplicate entry" in msg
+
+
+def _cursor_rows_to_dicts(cursor: Any, fallback_cols: Sequence[str]) -> List[Dict[str, Any]]:
+    raw_rows = cursor.fetchall() or []
+    desc = getattr(cursor, "description", None)
+    col_names = [str(item[0]) for item in desc] if desc else list(fallback_cols)
+    results: List[Dict[str, Any]] = []
+    for row in raw_rows:
+        if isinstance(row, dict):
+            results.append(dict(row))
+        else:
+            results.append({col_names[idx]: row[idx] for idx in range(min(len(col_names), len(row)))})
+    return results
+
+
+def _build_select_columns(profile_id: str, table_name: str) -> List[str]:
+    physical_cols, _ = _TABLE_COLUMNS_CACHE[(profile_id, table_name)]
+    cols: List[str] = []
+    seen: Set[str] = set()
+    sec_col = _SECONDARY_KEY_COL_BY_TABLE.get(table_name)
+    candidates = list(physical_cols) + ([sec_col] if sec_col else [])
+    for col in candidates:
+        if col and col not in seen:
+            seen.add(col)
+            cols.append(col)
+    return cols
+
+
+def _build_prefetch_columns(profile_id: str, table_name: str) -> List[str]:
+    """批前预检仅投影主键、sync_version、deleted_at 与二级唯一键，避免回拉大字段。"""
+    physical_cols, _ = _TABLE_COLUMNS_CACHE[(profile_id, table_name)]
+    pk_col = str(SYNC_TABLE_REGISTRY[(profile_id, table_name)]["pk_col"])
+    sec_col = _SECONDARY_KEY_COL_BY_TABLE.get(table_name)
+    candidates: List[str] = [pk_col]
+    for meta_col in ("sync_version", "deleted_at"):
+        if meta_col in physical_cols:
+            candidates.append(meta_col)
+    if sec_col:
+        candidates.append(sec_col)
+    cols: List[str] = []
+    seen: Set[str] = set()
+    for col in candidates:
+        if col and col not in seen:
+            seen.add(col)
+            cols.append(col)
+    return cols
+
+
+def _prefetch_batch_remote_rows(
+    cursor: Any,
+    profile_id: str,
+    table_name: str,
+    pk_col: str,
+    items: Sequence[Dict[str, Any]],
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    select_cols = _build_prefetch_columns(profile_id, table_name)
+    col_sql = ", ".join(f"`{c}`" for c in select_cols)
+    pk_values = list(dict.fromkeys(item["pk_val"] for item in items if item["pk_val"]))
+    sec_col = _SECONDARY_KEY_COL_BY_TABLE.get(table_name)
+    sec_values = list(dict.fromkeys(item["sec_val"] for item in items if item.get("sec_val")))
+
+    if not pk_values and not sec_values:
+        return {}, {}
+
+    where_parts: List[str] = []
+    params: List[Any] = []
+    if pk_values:
+        placeholders = ", ".join(["%s"] * len(pk_values))
+        where_parts.append(f"`{pk_col}` IN ({placeholders})")
+        params.extend(pk_values)
+    if sec_col and sec_values:
+        placeholders = ", ".join(["%s"] * len(sec_values))
+        where_parts.append(f"`{sec_col}` IN ({placeholders})")
+        params.extend(sec_values)
+
+    sql = f"SELECT {col_sql} FROM `{table_name}` WHERE {' OR '.join(where_parts)}"
+    cursor.execute(sql, tuple(params))
+    rows = _cursor_rows_to_dicts(cursor, select_cols)
+
+    remote_by_pk: Dict[str, Dict[str, Any]] = {}
+    remote_by_sec: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        pk_val = str(row.get(pk_col) or "")
+        if pk_val:
+            remote_by_pk[pk_val] = row
+        if sec_col and row.get(sec_col) is not None and row.get("deleted_at") is None:
+            sec_val = str(row[sec_col])
+            if sec_val:
+                remote_by_sec[sec_val] = row
+    return remote_by_pk, remote_by_sec
+
+
+def _refetch_single_row(
+    cursor: Any,
+    profile_id: str,
+    table_name: str,
+    where_col: str,
+    where_val: str,
+) -> Optional[Dict[str, Any]]:
+    select_cols = _build_select_columns(profile_id, table_name)
+    col_sql = ", ".join(f"`{c}`" for c in select_cols)
+    sql = f"SELECT {col_sql} FROM `{table_name}` WHERE `{where_col}` = %s"
+    cursor.execute(sql, (where_val,))
+    rows = _cursor_rows_to_dicts(cursor, select_cols)
+    return rows[0] if rows else None
+
+
+def _run_dry_run_preview(
+    profile_id: str,
+    *,
+    bootstrap_snapshot: bool,
+    strain_db_path: Any,
+    sequences_db_path: Any,
+    outbox_db_path: Any,
+) -> Dict[str, Any]:
+    outbox_store = _get_outbox_store()
+    row_mapper = _get_row_mapper()
+
+    folded_items = outbox_store.fold_pending_outbox(profile_id, limit=5000, db_path=outbox_db_path)
+    preview_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for item in folded_items:
+        tbl = str(item.get("table_name") or "")
+        eid = str(item.get("entity_id") or "")
+        if tbl and eid:
+            preview_map[(tbl, eid)] = {
+                "table_name": tbl,
+                "entity_id": eid,
+                "operation": str(item.get("operation") or "upsert"),
+                "payload": dict(item.get("payload") or {}),
+            }
+
+    if bootstrap_snapshot:
+        extracted = row_mapper.extract_local_rows_for_target(
+            profile_id,
+            strain_db_path=strain_db_path,
+            sequences_db_path=sequences_db_path,
+        )
+        for tbl, rows in (extracted or {}).items():
+            reg = SYNC_TABLE_REGISTRY.get((profile_id, tbl))
+            if not reg:
+                continue
+            pk_col = str(reg["pk_col"])
+            for row in rows:
+                eid = str(row.get(pk_col) or "")
+                if eid and (tbl, eid) not in preview_map:
+                    preview_map[(tbl, eid)] = {
+                        "table_name": tbl,
+                        "entity_id": eid,
+                        "operation": "upsert",
+                        "payload": dict(row),
+                    }
+
+    planned_count = 0
+    valid_count = 0
+    degraded_sequences = 0
+    blocked_count = 0
+    blocked_previews: List[Dict[str, Any]] = []
+    table_breakdown: Dict[str, Dict[str, int]] = {}
+
+    for tbl in _PUSH_ORDER_BY_PROFILE[profile_id]:
+        tbl_items = [val for (t_name, _), val in preview_map.items() if t_name == tbl]
+        if not tbl_items:
+            continue
+        pk_col = str(SYNC_TABLE_REGISTRY[(profile_id, tbl)]["pk_col"])
+        stats = {"planned": 0, "valid": 0, "blocked": 0, "degraded_sequences": 0}
+        for item in tbl_items:
+            planned_count += 1
+            stats["planned"] += 1
+            raw_row = dict(item["payload"])
+            if pk_col not in raw_row or raw_row[pk_col] is None:
+                raw_row[pk_col] = item["entity_id"]
+            norm_row, err_info = row_mapper.validate_and_normalize_row(profile_id, tbl, raw_row)
+            if norm_row is None:
+                blocked_count += 1
+                stats["blocked"] += 1
+                err_code, err_msg = _extract_error_detail(err_info)
+                blocked_previews.append(
+                    {
+                        "table_name": tbl,
+                        "entity_id": item["entity_id"],
+                        "error_code": err_code,
+                        "message": err_msg,
+                    }
+                )
+                continue
+            valid_count += 1
+            stats["valid"] += 1
+            if row_mapper.is_sequence_degraded(raw_row, norm_row):
+                degraded_sequences += 1
+                stats["degraded_sequences"] += 1
+        table_breakdown[tbl] = stats
+
+    return {
+        "success": True,
+        "ok": True,
+        "profile_id": profile_id,
+        "dry_run": True,
+        "planned_count": planned_count,
+        "valid_count": valid_count,
+        "degraded_sequences": degraded_sequences,
+        "blocked_count": blocked_count,
+        "blocked_previews": blocked_previews,
+        "table_breakdown": table_breakdown,
+    }
+
+
+def _record_conflict_and_collect(
+    *,
+    outbox_store: Any,
+    outbox_db_path: Any,
+    profile_id: str,
+    table_name: str,
+    entity_id: str,
+    change_ids: List[str],
+    conflict_type: str,
+    message: str,
+    local_sync_version: Optional[int],
+    remote_sync_version: Optional[int],
+    local_summary: Optional[Dict[str, Any]],
+    remote_summary: Optional[Dict[str, Any]],
+    conflicts_out: List[Dict[str, Any]],
+) -> None:
+    conflict_id = outbox_store.record_conflict(
+        db_target=profile_id,
+        table_name=table_name,
+        entity_id=entity_id,
+        conflict_type=conflict_type,
+        message=message,
+        local_sync_version=local_sync_version,
+        remote_sync_version=remote_sync_version,
+        local_summary=local_summary,
+        remote_summary=remote_summary,
+        db_path=outbox_db_path,
+    )
+    outbox_store.mark_outbox_items(
+        change_ids,
+        "conflict",
+        error_code=conflict_type,
+        error_message=message,
+        db_path=outbox_db_path,
+    )
+    conflicts_out.append(
+        {
+            "conflict_id": conflict_id,
+            "table_name": table_name,
+            "entity_id": entity_id,
+            "conflict_type": conflict_type,
+            "message": message,
+        }
+    )
+
+
+def _handle_soft_delete_row(
+    cursor: Any,
+    item: Dict[str, Any],
+    remote_by_pk: Dict[str, Dict[str, Any]],
+    remote_by_sec: Dict[str, Dict[str, Any]],
+    *,
+    profile_id: str,
+    table_name: str,
+    pk_col: str,
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    pk_val = item["pk_val"]
+    remote_row = remote_by_pk.get(pk_val)
+    if remote_row is None:
+        return "idempotent", None
+
+    norm_row = item["norm_row"]
+    expected_ver = item["expected_ver"]
+    deleted_at_val = _serialize_sql_param(norm_row.get("deleted_at"))
+    sql = (
+        f"UPDATE `{table_name}` "
+        "SET `deleted_at` = COALESCE(%s, CURRENT_TIMESTAMP(3)), "
+        "`sync_version` = `sync_version` + 1, "
+        "`updated_at` = CURRENT_TIMESTAMP(3) "
+        f"WHERE `{pk_col}` = %s AND `sync_version` = %s"
+    )
+    cursor.execute(sql, (deleted_at_val, pk_val, expected_ver))
+    if cursor.rowcount != 1:
+        return "conflict", {
+            "conflict_type": "version_conflict",
+            "message": f"{table_name}.{pk_val} 软删并发版本冲突（期望 sync_version={expected_ver}）",
+            "local_sync_version": expected_ver,
+            "remote_sync_version": remote_row.get("sync_version"),
+            "local_summary": {pk_col: pk_val, "operation": "delete"},
+            "remote_summary": {pk_col: pk_val, "sync_version": remote_row.get("sync_version")},
+        }
+
+    sec_col = _SECONDARY_KEY_COL_BY_TABLE.get(table_name)
+    if sec_col and remote_row.get(sec_col) is not None:
+        remote_by_sec.pop(str(remote_row[sec_col]), None)
+    updated_remote = dict(remote_row)
+    updated_remote["deleted_at"] = deleted_at_val or _utc_now_str()
+    updated_remote["sync_version"] = int(remote_row.get("sync_version") or expected_ver) + 1
+    if sec_col:
+        updated_remote[sec_col] = None
+    remote_by_pk[pk_val] = updated_remote
+    return "pushed", None
+
+
+def _execute_update_existing(
+    cursor: Any,
+    item: Dict[str, Any],
+    remote_row: Dict[str, Any],
+    remote_by_pk: Dict[str, Dict[str, Any]],
+    remote_by_sec: Dict[str, Dict[str, Any]],
+    *,
+    profile_id: str,
+    table_name: str,
+    pk_col: str,
+    is_revive: bool,
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    pk_val = item["pk_val"]
+    norm_row = item["norm_row"]
+    physical_cols, _ = _TABLE_COLUMNS_CACHE[(profile_id, table_name)]
+    update_cols = [
+        col
+        for col in physical_cols
+        if col != pk_col and col not in _SYSTEM_MANAGED_UPDATE_EXCLUDE and col in norm_row
+    ]
+
+    set_clauses = [f"`{col}` = %s" for col in update_cols]
+    params: List[Any] = [_serialize_sql_param(norm_row[col]) for col in update_cols]
+    if is_revive:
+        set_clauses.append("`deleted_at` = NULL")
+    set_clauses.append("`sync_version` = `sync_version` + 1")
+    set_clauses.append("`updated_at` = CURRENT_TIMESTAMP(3)")
+
+    expected_ver = int(remote_row["sync_version"]) if is_revive else item["expected_ver"]
+    sql = (
+        f"UPDATE `{table_name}` "
+        f"SET {', '.join(set_clauses)} "
+        f"WHERE `{pk_col}` = %s AND `sync_version` = %s"
+    )
+    params.extend([pk_val, expected_ver])
+    cursor.execute(sql, tuple(params))
+
+    if cursor.rowcount != 1:
+        return "conflict", {
+            "conflict_type": "version_conflict",
+            "message": f"{table_name}.{pk_val} 更新乐观锁校验失败（期望 sync_version={expected_ver}）",
+            "local_sync_version": item["expected_ver"],
+            "remote_sync_version": remote_row.get("sync_version"),
+            "local_summary": {pk_col: pk_val, "sync_version": item["expected_ver"]},
+            "remote_summary": {pk_col: pk_val, "sync_version": remote_row.get("sync_version")},
+        }
+
+    sec_col = _SECONDARY_KEY_COL_BY_TABLE.get(table_name)
+    if sec_col and remote_row.get(sec_col) is not None:
+        remote_by_sec.pop(str(remote_row[sec_col]), None)
+    new_remote = dict(remote_row)
+    for col in update_cols:
+        new_remote[col] = norm_row[col]
+    if is_revive:
+        new_remote["deleted_at"] = None
+    new_remote["sync_version"] = int(remote_row.get("sync_version") or expected_ver) + 1
+    if sec_col and item.get("sec_val"):
+        new_remote[sec_col] = item["sec_val"]
+        remote_by_sec[item["sec_val"]] = new_remote
+    remote_by_pk[pk_val] = new_remote
+    return "pushed", None
+
+
+def _handle_existing_remote_row(
+    cursor: Any,
+    item: Dict[str, Any],
+    remote_row: Dict[str, Any],
+    remote_by_pk: Dict[str, Dict[str, Any]],
+    remote_by_sec: Dict[str, Dict[str, Any]],
+    *,
+    profile_id: str,
+    table_name: str,
+    pk_col: str,
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    pk_val = item["pk_val"]
+    remote_deleted = remote_row.get("deleted_at") is not None
+    is_revive = (table_name in _REVIVABLE_TABLES) and remote_deleted
+    remote_ver = int(remote_row.get("sync_version") or 1)
+    expected_ver = item["expected_ver"]
+
+    if not is_revive and (expected_ver != remote_ver or remote_deleted):
+        return "conflict", {
+            "conflict_type": "version_conflict",
+            "message": (
+                f"{table_name}.{pk_val} 版本冲突：本地基线 sync_version={expected_ver}，"
+                f"云端 sync_version={remote_ver}"
+            ),
+            "local_sync_version": expected_ver,
+            "remote_sync_version": remote_ver,
+            "local_summary": {pk_col: pk_val, "sync_version": expected_ver},
+            "remote_summary": {
+                pk_col: pk_val,
+                "sync_version": remote_ver,
+                "deleted_at": remote_row.get("deleted_at"),
+            },
+        }
+
+    return _execute_update_existing(
+        cursor,
+        item,
+        remote_row,
+        remote_by_pk,
+        remote_by_sec,
+        profile_id=profile_id,
+        table_name=table_name,
+        pk_col=pk_col,
+        is_revive=is_revive,
+    )
+
+
+def _handle_insert_duplicate_1062(
+    cursor: Any,
+    item: Dict[str, Any],
+    remote_by_pk: Dict[str, Dict[str, Any]],
+    remote_by_sec: Dict[str, Dict[str, Any]],
+    *,
+    profile_id: str,
+    table_name: str,
+    pk_col: str,
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    pk_val = item["pk_val"]
+    norm_row = item["norm_row"]
+    sec_col = _SECONDARY_KEY_COL_BY_TABLE.get(table_name)
+    sec_val = item.get("sec_val")
+
+    refetched_pk = _refetch_single_row(cursor, profile_id, table_name, pk_col, pk_val)
+    if refetched_pk is not None:
+        remote_by_pk[pk_val] = refetched_pk
+        if sec_col and refetched_pk.get(sec_col) is not None and refetched_pk.get("deleted_at") is None:
+            remote_by_sec[str(refetched_pk[sec_col])] = refetched_pk
+        if _rows_business_fingerprint_match(profile_id, table_name, norm_row, refetched_pk):
+            return "idempotent", None
+        return "conflict", {
+            "conflict_type": "version_conflict",
+            "message": f"{table_name}.{pk_val} 主键 1062 冲突且业务指纹不一致",
+            "local_sync_version": item["expected_ver"],
+            "remote_sync_version": refetched_pk.get("sync_version"),
+            "local_summary": {pk_col: pk_val, "sec_val": sec_val},
+            "remote_summary": {pk_col: pk_val, "sync_version": refetched_pk.get("sync_version")},
+        }
+
+    refetched_sec = (
+        _refetch_single_row(cursor, profile_id, table_name, sec_col, sec_val)
+        if (sec_col and sec_val)
+        else None
+    )
+    remote_pk = str(refetched_sec.get(pk_col) or "") if refetched_sec else ""
+    if refetched_sec is not None and sec_col and sec_val:
+        remote_by_sec[sec_val] = refetched_sec
+    return "conflict", {
+        "conflict_type": "unique_key_conflict",
+        "message": f"{table_name}.{pk_val} 唯一业务键 {sec_val or ''} 已被云端记录 {remote_pk or 'unknown'} 占用",
+        "local_sync_version": item["expected_ver"],
+        "remote_sync_version": refetched_sec.get("sync_version") if refetched_sec else None,
+        "local_summary": {pk_col: pk_val, "sec_key": sec_val},
+        "remote_summary": {pk_col: remote_pk, "sec_key": sec_val},
+    }
+
+
+def _cache_inserted_row(
+    item: Dict[str, Any],
+    remote_by_pk: Dict[str, Dict[str, Any]],
+    remote_by_sec: Dict[str, Dict[str, Any]],
+    *,
+    table_name: str,
+) -> None:
+    norm_row = item["norm_row"]
+    pk_val = item["pk_val"]
+    stored = dict(norm_row)
+    stored.setdefault("sync_version", max(1, int(norm_row.get("sync_version") or 1)))
+    stored.setdefault("deleted_at", None)
+    sec_col = _SECONDARY_KEY_COL_BY_TABLE.get(table_name)
+    if sec_col and item.get("sec_val"):
+        stored[sec_col] = item["sec_val"]
+        remote_by_sec[item["sec_val"]] = stored
+    remote_by_pk[pk_val] = stored
+
+
+def _execute_bulk_insert_rows(
+    cursor: Any,
+    items: Sequence[Dict[str, Any]],
+    remote_by_pk: Dict[str, Dict[str, Any]],
+    remote_by_sec: Dict[str, Dict[str, Any]],
+    *,
+    profile_id: str,
+    table_name: str,
+    pk_col: str,
+) -> Tuple[List[str], int, List[Tuple[Dict[str, Any], Dict[str, Any]]]]:
+    """纯新增行合并单条多行 INSERT，若遇 1062 并发撞键则回退逐行甄别。"""
+    physical_cols, _ = _TABLE_COLUMNS_CACHE[(profile_id, table_name)]
+    present_cols: Set[str] = set()
+    for item in items:
+        present_cols.update(item["norm_row"].keys())
+
+    data_cols = [
+        col
+        for col in physical_cols
+        if col not in ("created_at", "updated_at")
+        and (col == "sync_version" or col in present_cols)
+    ]
+    insert_cols_sql = ", ".join([f"`{c}`" for c in data_cols] + ["`created_at`", "`updated_at`"])
+    row_placeholders = f"({', '.join(['%s'] * len(data_cols) + ['CURRENT_TIMESTAMP(3)', 'CURRENT_TIMESTAMP(3)'])})"
+    values_sql = ", ".join([row_placeholders] * len(items))
+    sql = f"INSERT INTO `{table_name}` ({insert_cols_sql}) VALUES {values_sql}"
+
+    params: List[Any] = []
+    for item in items:
+        norm_row = item["norm_row"]
+        for col in data_cols:
+            if col == "sync_version":
+                params.append(max(1, int(norm_row.get("sync_version") or 1)))
+            else:
+                params.append(_serialize_sql_param(norm_row.get(col)))
+
+    try:
+        cursor.execute(sql, tuple(params))
+        pushed_ids: List[str] = []
+        for item in items:
+            _cache_inserted_row(item, remote_by_pk, remote_by_sec, table_name=table_name)
+            pushed_ids.extend(item["change_ids"])
+        return pushed_ids, 0, []
+    except Exception as exc:
+        if not _is_1062_duplicate_error(exc):
+            raise
+
+    pushed_ids = []
+    idempotent_count = 0
+    conflicts: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    for item in items:
+        outcome, conflict_payload = _process_single_row(
+            cursor,
+            item,
+            remote_by_pk,
+            remote_by_sec,
+            profile_id=profile_id,
+            table_name=table_name,
+            pk_col=pk_col,
+        )
+        if outcome == "conflict" and conflict_payload is not None:
+            conflicts.append((item, conflict_payload))
+        else:
+            pushed_ids.extend(item["change_ids"])
+            if outcome == "idempotent":
+                idempotent_count += 1
+    return pushed_ids, idempotent_count, conflicts
+
+
+def _split_sequential_and_bulk_items(
+    items: Sequence[Dict[str, Any]],
+    remote_by_pk: Dict[str, Dict[str, Any]],
+    remote_by_sec: Dict[str, Dict[str, Any]],
+    *,
+    pk_col: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """划分顺序处理项（删除/更新/撞键）与无冲突纯新增候选项。"""
+    seq_items: List[Dict[str, Any]] = []
+    bulk_items: List[Dict[str, Any]] = []
+    seen_secs: Set[str] = set()
+
+    for item in items:
+        pk_val = item["pk_val"]
+        sec_val = item.get("sec_val")
+        sec_conflict = remote_by_sec.get(sec_val) if sec_val else None
+        has_sec_conflict = bool(
+            sec_conflict is not None
+            and str(sec_conflict.get(pk_col) or "") != pk_val
+            and sec_conflict.get("deleted_at") is None
+        )
+        is_existing = pk_val in remote_by_pk
+        is_dup_sec = bool(sec_val and sec_val in seen_secs)
+        if item["is_delete"] or is_existing or has_sec_conflict or is_dup_sec:
+            seq_items.append(item)
+            continue
+        if sec_val:
+            seen_secs.add(sec_val)
+        bulk_items.append(item)
+
+    if len(bulk_items) < 2:
+        return list(items), []
+    return seq_items, bulk_items
+
+
+def _handle_insert_row(
+    cursor: Any,
+    item: Dict[str, Any],
+    remote_by_pk: Dict[str, Dict[str, Any]],
+    remote_by_sec: Dict[str, Dict[str, Any]],
+    *,
+    profile_id: str,
+    table_name: str,
+    pk_col: str,
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    norm_row = item["norm_row"]
+    physical_cols, _ = _TABLE_COLUMNS_CACHE[(profile_id, table_name)]
+
+    insert_cols: List[str] = []
+    placeholders: List[str] = []
+    params: List[Any] = []
+    for col in physical_cols:
+        if col in ("created_at", "updated_at"):
+            continue
+        if col == "sync_version":
+            insert_cols.append("`sync_version`")
+            placeholders.append("%s")
+            params.append(max(1, int(norm_row.get("sync_version") or 1)))
+            continue
+        if col in norm_row:
+            insert_cols.append(f"`{col}`")
+            placeholders.append("%s")
+            params.append(_serialize_sql_param(norm_row[col]))
+
+    insert_cols.extend(["`created_at`", "`updated_at`"])
+    placeholders.extend(["CURRENT_TIMESTAMP(3)", "CURRENT_TIMESTAMP(3)"])
+
+    sql = f"INSERT INTO `{table_name}` ({', '.join(insert_cols)}) VALUES ({', '.join(placeholders)})"
+    try:
+        cursor.execute(sql, tuple(params))
+    except Exception as exc:
+        if not _is_1062_duplicate_error(exc):
+            raise
+        return _handle_insert_duplicate_1062(
+            cursor,
+            item,
+            remote_by_pk,
+            remote_by_sec,
+            profile_id=profile_id,
+            table_name=table_name,
+            pk_col=pk_col,
+        )
+
+    _cache_inserted_row(item, remote_by_pk, remote_by_sec, table_name=table_name)
+    return "pushed", None
+
+
+def _process_single_row(
+    cursor: Any,
+    item: Dict[str, Any],
+    remote_by_pk: Dict[str, Dict[str, Any]],
+    remote_by_sec: Dict[str, Dict[str, Any]],
+    *,
+    profile_id: str,
+    table_name: str,
+    pk_col: str,
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    if item["is_delete"]:
+        return _handle_soft_delete_row(
+            cursor,
+            item,
+            remote_by_pk,
+            remote_by_sec,
+            profile_id=profile_id,
+            table_name=table_name,
+            pk_col=pk_col,
+        )
+
+    sec_val = item.get("sec_val")
+    pk_val = item["pk_val"]
+    if sec_val:
+        sec_conflict = remote_by_sec.get(sec_val)
+        if (
+            sec_conflict is not None
+            and str(sec_conflict.get(pk_col) or "") != pk_val
+            and sec_conflict.get("deleted_at") is None
+        ):
+            remote_pk = str(sec_conflict.get(pk_col) or "")
+            return "conflict", {
+                "conflict_type": "unique_key_conflict",
+                "message": f"{table_name}.{pk_val} 唯一业务键 {sec_val} 与云端在库记录 {remote_pk} 冲突",
+                "local_sync_version": item["expected_ver"],
+                "remote_sync_version": sec_conflict.get("sync_version"),
+                "local_summary": {pk_col: pk_val, "sec_key": sec_val},
+                "remote_summary": {pk_col: remote_pk, "sec_key": sec_val},
+            }
+
+    remote_row = remote_by_pk.get(pk_val)
+    if remote_row is not None:
+        return _handle_existing_remote_row(
+            cursor,
+            item,
+            remote_row,
+            remote_by_pk,
+            remote_by_sec,
+            profile_id=profile_id,
+            table_name=table_name,
+            pk_col=pk_col,
+        )
+
+    return _handle_insert_row(
+        cursor,
+        item,
+        remote_by_pk,
+        remote_by_sec,
+        profile_id=profile_id,
+        table_name=table_name,
+        pk_col=pk_col,
+    )
+
+
+def _prepare_batch_items(
+    raw_batch: Sequence[Dict[str, Any]],
+    *,
+    profile_id: str,
+    table_name: str,
+    pk_col: str,
+    row_mapper: Any,
+    outbox_store: Any,
+    outbox_db_path: Any,
+    conflicts_out: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    prepared: List[Dict[str, Any]] = []
+    degraded_count = 0
+    conflict_count = 0
+
+    for raw_item in raw_batch:
+        entity_id = str(raw_item.get("entity_id") or "")
+        change_ids = [str(cid) for cid in (raw_item.get("change_ids") or [])]
+        raw_payload = dict(raw_item.get("payload") or {})
+        if pk_col not in raw_payload or raw_payload[pk_col] is None:
+            raw_payload[pk_col] = entity_id
+
+        norm_row, err_info = row_mapper.validate_and_normalize_row(profile_id, table_name, raw_payload)
+        if norm_row is None:
+            err_code, err_msg = _extract_error_detail(err_info)
+            conflict_count += 1
+            _record_conflict_and_collect(
+                outbox_store=outbox_store,
+                outbox_db_path=outbox_db_path,
+                profile_id=profile_id,
+                table_name=table_name,
+                entity_id=entity_id,
+                change_ids=change_ids,
+                conflict_type=err_code,
+                message=err_msg,
+                local_sync_version=raw_item.get("base_sync_version"),
+                remote_sync_version=None,
+                local_summary={pk_col: entity_id},
+                remote_summary=None,
+                conflicts_out=conflicts_out,
+            )
+            continue
+
+        if row_mapper.is_sequence_degraded(raw_payload, norm_row):
+            degraded_count += 1
+
+        operation = str(raw_item.get("operation") or "upsert").strip().lower()
+        is_delete = _is_soft_deleted_item(operation, norm_row)
+        base_ver = raw_item.get("base_sync_version")
+        expected_ver = int(base_ver) if base_ver is not None else int(norm_row.get("sync_version") or 1)
+        _, sec_val = _extract_secondary_key(table_name, norm_row)
+        prepared.append(
+            {
+                "entity_id": entity_id,
+                "pk_val": str(norm_row.get(pk_col) or entity_id),
+                "change_ids": change_ids,
+                "norm_row": norm_row,
+                "is_delete": is_delete,
+                "expected_ver": expected_ver,
+                "sec_val": None if is_delete else sec_val,
+            }
+        )
+
+    # 软删排在同批新增/更新之前，支持同批释放唯一键后立即复用（T06）
+    prepared.sort(key=lambda entry: 0 if entry["is_delete"] else 1)
+    return prepared, degraded_count, conflict_count
+
+
+def _run_batch_sql_phase(
+    cursor: Any,
+    prepared: Sequence[Dict[str, Any]],
+    *,
+    profile_id: str,
+    table_name: str,
+    pk_col: str,
+) -> Tuple[List[str], int, int, List[Tuple[Dict[str, Any], Dict[str, Any]]]]:
+    remote_by_pk, remote_by_sec = _prefetch_batch_remote_rows(
+        cursor, profile_id, table_name, pk_col, prepared
+    )
+    seq_items: List[Dict[str, Any]] = []
+    deferred_inserts: List[Dict[str, Any]] = []
+    for item in prepared:
+        pk_val = item["pk_val"]
+        sec_val = item.get("sec_val")
+        sec_conflict = remote_by_sec.get(sec_val) if sec_val else None
+        has_sec_conflict = bool(
+            sec_conflict is not None
+            and str(sec_conflict.get(pk_col) or "") != pk_val
+            and sec_conflict.get("deleted_at") is None
+        )
+        if item["is_delete"] or pk_val in remote_by_pk or has_sec_conflict:
+            seq_items.append(item)
+        else:
+            deferred_inserts.append(item)
+
+    pushed_ids: List[str] = []
+    pushed_count = 0
+    idempotent_count = 0
+    conflicts: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+
+    for item in seq_items:
+        outcome, conflict_payload = _process_single_row(
+            cursor, item, remote_by_pk, remote_by_sec,
+            profile_id=profile_id, table_name=table_name, pk_col=pk_col,
+        )
+        if outcome == "conflict" and conflict_payload is not None:
+            conflicts.append((item, conflict_payload))
+        else:
+            pushed_ids.extend(item["change_ids"])
+            pushed_count += 1
+            if outcome == "idempotent":
+                idempotent_count += 1
+
+    post_seq, bulk_items = _split_sequential_and_bulk_items(
+        deferred_inserts, remote_by_pk, remote_by_sec, pk_col=pk_col
+    )
+    if bulk_items:
+        blk_ids, blk_idem, blk_cnfs = _execute_bulk_insert_rows(
+            cursor, bulk_items, remote_by_pk, remote_by_sec,
+            profile_id=profile_id, table_name=table_name, pk_col=pk_col,
+        )
+        pushed_ids.extend(blk_ids)
+        pushed_count += len(bulk_items) - len(blk_cnfs)
+        idempotent_count += blk_idem
+        conflicts.extend(blk_cnfs)
+
+    for item in post_seq:
+        outcome, conflict_payload = _process_single_row(
+            cursor, item, remote_by_pk, remote_by_sec,
+            profile_id=profile_id, table_name=table_name, pk_col=pk_col,
+        )
+        if outcome == "conflict" and conflict_payload is not None:
+            conflicts.append((item, conflict_payload))
+        else:
+            pushed_ids.extend(item["change_ids"])
+            pushed_count += 1
+            if outcome == "idempotent":
+                idempotent_count += 1
+
+    return pushed_ids, pushed_count, idempotent_count, conflicts
+
+
+def _persist_batch_results(
+    *,
+    pushed_ids: Sequence[str],
+    conflicts: Sequence[Tuple[Dict[str, Any], Dict[str, Any]]],
+    profile_id: str,
+    table_name: str,
+    outbox_store: Any,
+    outbox_db_path: Any,
+    conflicts_out: List[Dict[str, Any]],
+) -> None:
+    if pushed_ids:
+        outbox_store.mark_outbox_items(list(pushed_ids), "pushed", db_path=outbox_db_path)
+    for item, cnf in conflicts:
+        _record_conflict_and_collect(
+            outbox_store=outbox_store,
+            outbox_db_path=outbox_db_path,
+            profile_id=profile_id,
+            table_name=table_name,
+            entity_id=item["entity_id"],
+            change_ids=item["change_ids"],
+            conflict_type=cnf["conflict_type"],
+            message=cnf["message"],
+            local_sync_version=cnf.get("local_sync_version"),
+            remote_sync_version=cnf.get("remote_sync_version"),
+            local_summary=cnf.get("local_summary"),
+            remote_summary=cnf.get("remote_summary"),
+            conflicts_out=conflicts_out,
+        )
+
+
+def _execute_table_batch(
+    conn_mgr: _SegmentedConnectionManager,
+    prepared: Sequence[Dict[str, Any]],
+    *,
+    profile_id: str,
+    table_name: str,
+    pk_col: str,
+    outbox_store: Any,
+    outbox_db_path: Any,
+    conflicts_out: List[Dict[str, Any]],
+) -> Dict[str, int]:
+    stats = {"pushed": 0, "idempotent": 0, "conflict": 0, "failed": 0}
+    if not prepared:
+        return stats
+
+    last_exc: Optional[Exception] = None
+    for attempt in range(2):
+        conn: Any = None
+        try:
+            conn = conn_mgr.acquire_for_batch()
+            with conn.cursor() as cursor:
+                pushed_ids, batch_pushed, batch_idem, batch_cnfs = _run_batch_sql_phase(
+                    cursor, prepared, profile_id=profile_id, table_name=table_name, pk_col=pk_col
+                )
+            conn.commit()
+            conn_mgr.mark_batch_used()
+        except Exception as exc:
+            last_exc = exc
+            is_conn_err = _is_connection_error(exc)
+            logger.warning("云端推送批事务失败 (%s.%s, attempt=%d): %s", profile_id, table_name, attempt + 1, exc)
+            _safe_rollback_conn(conn)
+            conn_mgr.reset_broken()
+            if is_conn_err and attempt == 0:
+                continue
+            break
+
+        _persist_batch_results(
+            pushed_ids=pushed_ids,
+            conflicts=batch_cnfs,
+            profile_id=profile_id,
+            table_name=table_name,
+            outbox_store=outbox_store,
+            outbox_db_path=outbox_db_path,
+            conflicts_out=conflicts_out,
+        )
+        stats["pushed"] = batch_pushed
+        stats["idempotent"] = batch_idem
+        stats["conflict"] = len(batch_cnfs)
+        return stats
+
+    failed_ids = [cid for item in prepared for cid in item["change_ids"]]
+    err_msg = f"{type(last_exc).__name__}: {last_exc}" if last_exc is not None else "batch_push_failed"
+    outbox_store.mark_outbox_items(
+        failed_ids, "failed", error_code="batch_push_failed", error_message=err_msg, db_path=outbox_db_path
+    )
+    stats["failed"] = len(prepared)
+    return stats
+
+
+def _write_cloud_sync_run(
+    conn_mgr: _SegmentedConnectionManager,
+    *,
+    profile_id: str,
+    device_id: str,
+    status: str,
+    pushed_count: int,
+    conflict_count: int,
+    summary_payload: Dict[str, Any],
+    started_at: str,
+) -> None:
+    sql = (
+        "INSERT INTO `cloud_sync_runs` "
+        "(`device_id`, `direction`, `scope`, `status`, `pushed_count`, `pulled_count`, "
+        "`conflict_count`, `summary_json`, `started_at`, `finished_at`) "
+        "VALUES (%s, 'push', %s, %s, %s, 0, %s, %s, %s, CURRENT_TIMESTAMP(3))"
+    )
+    try:
+        conn = conn_mgr.get_existing_or_open()
+        with conn.cursor() as cursor:
+            cursor.execute(
+                sql,
+                (
+                    device_id,
+                    profile_id,
+                    status,
+                    pushed_count,
+                    conflict_count,
+                    json.dumps(summary_payload, ensure_ascii=False),
+                    started_at,
+                ),
+            )
+        conn.commit()
+    except Exception as exc:
+        logger.warning("写入 cloud_sync_runs 审计记录失败 (%s): %s", profile_id, exc)
+        _safe_rollback_conn(conn_mgr.conn)
+
+
+def _table_batch_limit(table_name: str, requested_batch_size: int) -> int:
+    if table_name in _SINGLE_ROW_TABLES:
+        return 1
+    cap = 30 if table_name in _LARGE_PAYLOAD_TABLES else 100
+    return max(1, min(int(requested_batch_size), cap))
+
+
+def _estimate_item_bytes(item: Dict[str, Any]) -> int:
+    payload = item.get("payload")
+    if payload is None:
+        return 0
+    return len(json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"))
+
+
+def _iter_byte_bounded_batches(
+    table_name: str,
+    items: Sequence[Dict[str, Any]],
+    max_rows: int,
+) -> List[List[Dict[str, Any]]]:
+    if max_rows <= 1 or table_name in _SINGLE_ROW_TABLES:
+        return [[item] for item in items]
+    batches: List[List[Dict[str, Any]]] = []
+    cur: List[Dict[str, Any]] = []
+    cur_bytes = 0
+    for item in items:
+        item_bytes = _estimate_item_bytes(item)
+        if cur and (len(cur) >= max_rows or cur_bytes + item_bytes > _BATCH_MAX_BYTES):
+            batches.append(cur)
+            cur = []
+            cur_bytes = 0
+        cur.append(item)
+        cur_bytes += item_bytes
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def _emit_progress(
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]],
+    *,
+    profile_id: str,
+    dry_run: bool,
+    stage: str,
+    current_table: str = "",
+    processed_rows: int = 0,
+    total_rows: int = 0,
+    pushed_count: int = 0,
+    conflict_count: int = 0,
+    failed_count: int = 0,
+    started_monotonic: float = 0.0,
+) -> None:
+    if progress_callback is None:
+        return
+    percent = (
+        100
+        if stage == "done"
+        else (min(99, int((processed_rows * 100) / total_rows)) if total_rows > 0 else 0)
+    )
+    elapsed = (
+        round(max(0.0, time.monotonic() - started_monotonic), 2)
+        if started_monotonic > 0
+        else 0.0
+    )
+    payload: Dict[str, Any] = {
+        "profile_id": profile_id,
+        "dry_run": bool(dry_run),
+        "stage": stage,
+        "current_table": current_table,
+        "processed_rows": int(processed_rows),
+        "total_rows": int(total_rows),
+        "percent": percent,
+        "pushed_count": int(pushed_count),
+        "conflict_count": int(conflict_count),
+        "failed_count": int(failed_count),
+        "elapsed_sec": elapsed,
+    }
+    try:
+        progress_callback(payload)
+    except Exception as exc:
+        logger.debug("触发云端推送进度回调异常 (%s): %s", profile_id, exc)
+
+
+def _execute_all_tables(
+    conn_mgr: _SegmentedConnectionManager,
+    items_by_table: Dict[str, List[Dict[str, Any]]],
+    *,
+    pid: str,
+    batch_size: int,
+    total_rows: int,
+    row_mapper: Any,
+    outbox_store: Any,
+    eff_outbox_db: Any,
+    conflicts_out: List[Dict[str, Any]],
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]],
+    started_mono: float,
+) -> Tuple[Dict[str, int], Dict[str, Dict[str, int]]]:
+    totals = {
+        "planned": total_rows,
+        "pushed": 0,
+        "idempotent": 0,
+        "conflict": 0,
+        "failed": 0,
+        "degraded": 0,
+    }
+    table_breakdown: Dict[str, Dict[str, int]] = {}
+    processed_rows = 0
+
+    for table_name in _PUSH_ORDER_BY_PROFILE[pid]:
+        table_items = items_by_table.get(table_name)
+        if not table_items:
+            continue
+        pk_col = str(SYNC_TABLE_REGISTRY[(pid, table_name)]["pk_col"])
+        tbl_batch_size = _table_batch_limit(table_name, batch_size)
+        tbl_stats = {
+            "planned": len(table_items),
+            "pushed": 0,
+            "idempotent": 0,
+            "conflict": 0,
+            "failed": 0,
+            "degraded": 0,
+        }
+
+        _emit_progress(
+            progress_callback,
+            profile_id=pid,
+            dry_run=False,
+            stage="pushing",
+            current_table=table_name,
+            processed_rows=processed_rows,
+            total_rows=total_rows,
+            pushed_count=totals["pushed"],
+            conflict_count=totals["conflict"],
+            failed_count=totals["failed"],
+            started_monotonic=started_mono,
+        )
+
+        for raw_batch in _iter_byte_bounded_batches(table_name, table_items, tbl_batch_size):
+            prepared, degraded_cnt, pre_conflict_cnt = _prepare_batch_items(
+                raw_batch,
+                profile_id=pid,
+                table_name=table_name,
+                pk_col=pk_col,
+                row_mapper=row_mapper,
+                outbox_store=outbox_store,
+                outbox_db_path=eff_outbox_db,
+                conflicts_out=conflicts_out,
+            )
+            totals["degraded"] += degraded_cnt
+            totals["conflict"] += pre_conflict_cnt
+            tbl_stats["degraded"] += degraded_cnt
+            tbl_stats["conflict"] += pre_conflict_cnt
+
+            batch_res = _execute_table_batch(
+                conn_mgr,
+                prepared,
+                profile_id=pid,
+                table_name=table_name,
+                pk_col=pk_col,
+                outbox_store=outbox_store,
+                outbox_db_path=eff_outbox_db,
+                conflicts_out=conflicts_out,
+            )
+            for key in ("pushed", "idempotent", "conflict", "failed"):
+                totals[key] += batch_res[key]
+                tbl_stats[key] += batch_res[key]
+
+            processed_rows += len(raw_batch)
+            _emit_progress(
+                progress_callback,
+                profile_id=pid,
+                dry_run=False,
+                stage="pushing",
+                current_table=table_name,
+                processed_rows=processed_rows,
+                total_rows=total_rows,
+                pushed_count=totals["pushed"],
+                conflict_count=totals["conflict"],
+                failed_count=totals["failed"],
+                started_monotonic=started_mono,
+            )
+
+        table_breakdown[table_name] = tbl_stats
+
+    return totals, table_breakdown
+
+
+def push_outbox_to_cloud(
+    profile_id: str,
+    *,
+    dry_run: bool = True,
+    bootstrap_snapshot: bool = False,
+    retry_failed: bool = True,
+    batch_size: int = 100,
+    max_batches_per_conn: int = 15,
+    max_conn_seconds: int = 180,
+    strain_db_path: Optional[Union[str, Path]] = None,
+    sequences_db_path: Optional[Union[str, Path]] = None,
+    outbox_db_path: Optional[Union[str, Path]] = None,
+    config_service: Optional[CloudDbConfigService] = None,
+    connection_factory: Optional[Callable[[], Any]] = None,
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    """将本地 Outbox 折叠变更增量推送至云端 TiDB（支持 dry_run 绝对只读预演与实时进度回调）。"""
+    pid = str(profile_id or "").strip().lower()
+    get_tables_for_profile(pid)
+    started_mono = time.monotonic()
+
+    outbox_store = _get_outbox_store()
+    eff_strain_db = strain_db_path if strain_db_path is not None else outbox_store.DEFAULT_STRAIN_DB_PATH
+    eff_seq_db = sequences_db_path if sequences_db_path is not None else outbox_store.DEFAULT_SEQUENCES_DB_PATH
+    eff_outbox_db = outbox_db_path if outbox_db_path is not None else strain_db_path
+
+    if dry_run:
+        _emit_progress(
+            progress_callback,
+            profile_id=pid,
+            dry_run=True,
+            stage="scanning",
+            started_monotonic=started_mono,
+        )
+        preview_res = _run_dry_run_preview(
+            pid,
+            bootstrap_snapshot=bootstrap_snapshot,
+            strain_db_path=eff_strain_db,
+            sequences_db_path=eff_seq_db,
+            outbox_db_path=eff_outbox_db,
+        )
+        planned = int(preview_res.get("planned_count") or 0)
+        _emit_progress(
+            progress_callback,
+            profile_id=pid,
+            dry_run=True,
+            stage="done",
+            processed_rows=planned,
+            total_rows=planned,
+            conflict_count=int(preview_res.get("blocked_count") or 0),
+            started_monotonic=started_mono,
+        )
+        return preview_res
+
+    if not outbox_store.get_sync_enabled(db_path=eff_outbox_db):
+        return {
+            "success": False,
+            "ok": False,
+            "profile_id": pid,
+            "dry_run": False,
+            "error_code": "sync_disabled",
+            "error": "云端同步总开关当前处于关闭状态，请先开启同步开关后再执行正式推送。",
+        }
+
+    _emit_progress(
+        progress_callback,
+        profile_id=pid,
+        dry_run=False,
+        stage="scanning",
+        started_monotonic=started_mono,
+    )
+
+    requeued_failed = 0
+    if retry_failed and hasattr(outbox_store, "requeue_failed_outbox"):
+        requeued_failed = int(outbox_store.requeue_failed_outbox(pid, db_path=eff_outbox_db) or 0)
+
+    if bootstrap_snapshot:
+        outbox_store.enqueue_local_snapshot(
+            pid,
+            strain_db_path=eff_strain_db,
+            sequences_db_path=eff_seq_db,
+            db_path=eff_outbox_db,
+        )
+
+    folded_items = outbox_store.fold_pending_outbox(pid, limit=5000, db_path=eff_outbox_db)
+    if not folded_items:
+        _emit_progress(
+            progress_callback,
+            profile_id=pid,
+            dry_run=False,
+            stage="done",
+            started_monotonic=started_mono,
+        )
+        return {
+            "success": True,
+            "ok": True,
+            "profile_id": pid,
+            "dry_run": False,
+            "status": "success",
+            "requeued_failed_count": requeued_failed,
+            "planned_count": 0,
+            "pushed_count": 0,
+            "idempotent_count": 0,
+            "conflict_count": 0,
+            "failed_count": 0,
+            "degraded_sequences": 0,
+            "reconnect_count": 0,
+            "table_breakdown": {},
+            "conflicts": [],
+        }
+
+    effective: Optional[Dict[str, Any]] = None
+    password = ""
+    pymysql_mod: Optional[Any] = None
+    if connection_factory is None:
+        effective, password, err_res = _resolve_cloud_connect_params(pid, config_service)
+        if err_res is not None:
+            _emit_progress(
+                progress_callback,
+                profile_id=pid,
+                dry_run=False,
+                stage="error",
+                started_monotonic=started_mono,
+            )
+            return err_res
+        pymysql_mod = _load_pymysql_module()
+        if pymysql_mod is None:
+            _emit_progress(
+                progress_callback,
+                profile_id=pid,
+                dry_run=False,
+                stage="error",
+                started_monotonic=started_mono,
+            )
+            return {
+                "success": False,
+                "ok": False,
+                "profile_id": pid,
+                "dry_run": False,
+                "error_code": "driver_missing",
+                "error": "缺少 PyMySQL 驱动，请安装 requirements.txt 中的 PyMySQL。",
+            }
+
+    row_mapper = _get_row_mapper()
+    device_id = str(outbox_store.get_device_id(db_path=eff_outbox_db) or "")
+    started_at = _utc_now_str()
+
+    conn_mgr = _SegmentedConnectionManager(
+        profile_id=pid,
+        max_batches_per_conn=max_batches_per_conn,
+        max_conn_seconds=max_conn_seconds,
+        effective=effective,
+        password=password,
+        pymysql_mod=pymysql_mod,
+        connection_factory=connection_factory,
+    )
+
+    items_by_table: Dict[str, List[Dict[str, Any]]] = {}
+    for item in folded_items:
+        tbl = str(item.get("table_name") or "")
+        if (pid, tbl) in SYNC_TABLE_REGISTRY:
+            items_by_table.setdefault(tbl, []).append(item)
+
+    total_rows = len(folded_items)
+    conflicts_out: List[Dict[str, Any]] = []
+
+    try:
+        totals, table_breakdown = _execute_all_tables(
+            conn_mgr,
+            items_by_table,
+            pid=pid,
+            batch_size=batch_size,
+            total_rows=total_rows,
+            row_mapper=row_mapper,
+            outbox_store=outbox_store,
+            eff_outbox_db=eff_outbox_db,
+            conflicts_out=conflicts_out,
+            progress_callback=progress_callback,
+            started_mono=started_mono,
+        )
+
+        run_status = "success"
+        if totals["failed"] > 0 and totals["pushed"] == 0:
+            run_status = "failed"
+        elif totals["conflict"] > 0 or totals["failed"] > 0:
+            run_status = "partial"
+
+        summary_payload: Dict[str, Any] = {
+            "profile_id": pid,
+            "status": run_status,
+            "planned_count": totals["planned"],
+            "pushed_count": totals["pushed"],
+            "idempotent_count": totals["idempotent"],
+            "conflict_count": totals["conflict"],
+            "failed_count": totals["failed"],
+            "degraded_sequences": totals["degraded"],
+            "reconnect_count": conn_mgr.reconnect_count,
+            "table_breakdown": table_breakdown,
+        }
+        if conn_mgr.conn is not None:
+            _write_cloud_sync_run(
+                conn_mgr,
+                profile_id=pid,
+                device_id=device_id,
+                status=run_status,
+                pushed_count=totals["pushed"],
+                conflict_count=totals["conflict"],
+                summary_payload=summary_payload,
+                started_at=started_at,
+            )
+    finally:
+        conn_mgr.close()
+
+    _emit_progress(
+        progress_callback,
+        profile_id=pid,
+        dry_run=False,
+        stage="done",
+        processed_rows=total_rows,
+        total_rows=total_rows,
+        pushed_count=totals["pushed"],
+        conflict_count=totals["conflict"],
+        failed_count=totals["failed"],
+        started_monotonic=started_mono,
+    )
+
+    result = {
+        "success": totals["failed"] == 0,
+        "ok": totals["failed"] == 0,
+        "profile_id": pid,
+        "dry_run": False,
+        "status": run_status,
+        "requeued_failed_count": requeued_failed,
+        "planned_count": totals["planned"],
+        "pushed_count": totals["pushed"],
+        "idempotent_count": totals["idempotent"],
+        "conflict_count": totals["conflict"],
+        "failed_count": totals["failed"],
+        "degraded_sequences": totals["degraded"],
+        "reconnect_count": conn_mgr.reconnect_count,
+        "table_breakdown": table_breakdown,
+        "conflicts": conflicts_out,
+    }
+    outbox_store.save_last_push_summary(pid, result, db_path=eff_outbox_db)
+    return result
+
+
+__all__ = ["push_outbox_to_cloud"]

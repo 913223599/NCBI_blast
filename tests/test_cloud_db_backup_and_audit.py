@@ -374,14 +374,27 @@ def test_prune_expired_backups_respects_retention_days(tmp_path: Path) -> None:
     assert latest_manifest.exists()
 
 
+_DEFAULT_AUDIT_TABLES: List[Tuple[str, str]] = [
+    ("biobank_bacterial", "bacterial_samples"),
+    ("biobank_bacterial", "sample_slot_occupancies"),
+    ("biobank_viral", "viral_samples"),
+    ("biobank_viral", "sample_slot_occupancies"),
+    ("biobank_viral", "phage_host_assays"),
+]
+
+
 class _FakeAuditCursor:
     def __init__(
         self,
         responses: Dict[str, Tuple[List[str], List[Tuple[Any, ...]]]],
         executed_sqls: List[str],
+        existing_tables: Optional[List[Tuple[str, str]]] = None,
     ) -> None:
         self._responses = responses
         self._executed_sqls = executed_sqls
+        self._existing_tables = (
+            list(existing_tables) if existing_tables is not None else list(_DEFAULT_AUDIT_TABLES)
+        )
         self._rows: List[Tuple[Any, ...]] = []
         self._offset = 0
         self.description: Optional[List[Tuple[Any, ...]]] = None
@@ -395,6 +408,10 @@ class _FakeAuditCursor:
     def execute(self, sql: str, args: Any = None) -> None:
         self._executed_sqls.append(sql)
         self._offset = 0
+        if "information_schema.TABLES" in sql and "information_schema.TABLES" not in self._responses:
+            self._rows = list(self._existing_tables)
+            self.description = [("TABLE_SCHEMA",), ("TABLE_NAME",)]
+            return
         matched_key = None
         for key in self._responses:
             if key in sql:
@@ -407,6 +424,11 @@ class _FakeAuditCursor:
         cols, rows = self._responses[matched_key]
         self._rows = list(rows)
         self.description = [(col,) for col in cols]
+
+    def fetchall(self) -> List[Tuple[Any, ...]]:
+        remaining = self._rows[self._offset :]
+        self._offset = len(self._rows)
+        return remaining
 
     def fetchmany(self, size: int = 500) -> List[Tuple[Any, ...]]:
         if self._offset >= len(self._rows):
@@ -461,7 +483,8 @@ def test_run_consistency_audit_all_zero_passed(
         assert check["issue_count"] == 0
         assert check["passed"] is True
         assert check["sample_rows"] == []
-    assert len(executed_sqls) == 8
+    assert len(executed_sqls) == 9
+    assert "information_schema.TABLES" in executed_sqls[0]
     joined_sql = "\n".join(executed_sqls)
     assert "NOT LIKE 'ext:%'" in joined_sql
     assert "`biobank_bacterial`.`bacterial_samples`" in joined_sql
@@ -515,6 +538,77 @@ def test_run_consistency_audit_detects_orphan_hosts_and_dangling_slots(
     assert res["checks"]["bacterial_dangling_slots"]["sample_rows"] == [
         {"id": "occ-42", "sample_id": "bact-deleted", "active_slot_key": "QDBA-AA#001"}
     ]
+
+
+@pytest.mark.parametrize(
+    ("existing_tables", "expected_missing"),
+    [
+        (
+            [
+                ("biobank_bacterial", "bacterial_samples"),
+                ("biobank_viral", "viral_samples"),
+            ],
+            [
+                "biobank_bacterial.sample_slot_occupancies",
+                "biobank_viral.sample_slot_occupancies",
+                "biobank_viral.phage_host_assays",
+            ],
+        ),
+        (
+            [],
+            [
+                "biobank_bacterial.bacterial_samples",
+                "biobank_bacterial.sample_slot_occupancies",
+                "biobank_viral.viral_samples",
+                "biobank_viral.sample_slot_occupancies",
+                "biobank_viral.phage_host_assays",
+            ],
+        ),
+    ],
+)
+def test_run_consistency_audit_missing_tables_returns_friendly_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    existing_tables: List[Tuple[str, str]],
+    expected_missing: List[str],
+) -> None:
+    svc = _make_config_service(tmp_path, "bacterial")
+    executed_sqls: List[str] = []
+
+    class _FakeConn:
+        def cursor(self) -> _FakeAuditCursor:
+            return _FakeAuditCursor({}, executed_sqls, existing_tables=existing_tables)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setitem(
+        sys.modules,
+        "pymysql",
+        types.SimpleNamespace(connect=lambda **kwargs: _FakeConn()),
+    )
+
+    res = run_consistency_audit(
+        profile_id="bacterial",
+        bacterial_db="biobank_bacterial",
+        viral_db="biobank_viral",
+        config_service=svc,
+    )
+
+    assert res["success"] is False
+    assert res["ok"] is False
+    assert res["passed"] is False
+    assert res["total_issues"] == 0
+    assert res["profile_id"] == "bacterial"
+    assert res["bacterial_db"] == "biobank_bacterial"
+    assert res["viral_db"] == "biobank_viral"
+    assert res["error_code"] == "schema_not_initialized"
+    assert res["missing_tables"] == expected_missing
+    for tbl in expected_missing:
+        assert tbl in res["error"]
+    assert "初始化表结构" in res["error"]
+    assert len(executed_sqls) == 1
+    assert "information_schema.TABLES" in executed_sqls[0]
 
 
 def test_identifier_validation_and_driver_missing(

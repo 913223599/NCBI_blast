@@ -55,6 +55,14 @@ _AUDIT_SPECS: Tuple[Tuple[str, str, str], ...] = (
     ("viral_dangling_slots", "dangling_slots", "病毒库悬挂冻存孔位检查"),
 )
 
+_AUDIT_REQUIRED_TABLES: Tuple[Tuple[str, str], ...] = (
+    ("bacterial", "bacterial_samples"),
+    ("bacterial", "sample_slot_occupancies"),
+    ("viral", "viral_samples"),
+    ("viral", "sample_slot_occupancies"),
+    ("viral", "phage_host_assays"),
+)
+
 
 def _validate_identifier(name: str, kind: str = "数据库/表") -> str:
     cleaned = str(name or "").strip()
@@ -711,6 +719,33 @@ def _to_json_primitive(value: Any) -> Any:
     return str(value)
 
 
+def _check_audit_required_tables(cursor: Any, bact_db: str, vir_db: str) -> List[str]:
+    """在执行双库巡检前核查 5 张核心表是否均已在云端初始化。"""
+    required_tables = tuple(
+        (bact_db if scope == "bacterial" else vir_db, table_name)
+        for scope, table_name in _AUDIT_REQUIRED_TABLES
+    )
+    table_names = tuple(dict.fromkeys(table_name for _, table_name in required_tables))
+    placeholders = ", ".join(["%s"] * len(table_names))
+    sql = (
+        "SELECT TABLE_SCHEMA, TABLE_NAME "
+        "FROM information_schema.TABLES "
+        f"WHERE TABLE_SCHEMA IN (%s, %s) AND TABLE_NAME IN ({placeholders})"
+    )
+    cursor.execute(sql, (bact_db, vir_db, *table_names))
+    rows = cursor.fetchall() or []
+    existing: Set[Tuple[str, str]] = {
+        (str(row[0]), str(row[1]))
+        for row in rows
+        if row and len(row) >= 2 and row[0] and row[1]
+    }
+    return [
+        f"{schema}.{table}"
+        for schema, table in required_tables
+        if (schema, table) not in existing
+    ]
+
+
 def _run_single_audit_check(
     cursor: Any,
     name: str,
@@ -769,6 +804,23 @@ def run_consistency_audit(
     try:
         conn = _open_cluster_connection(pymysql_mod, effective, password)
         with conn.cursor() as cursor:
+            missing_tables = _check_audit_required_tables(cursor, bact_db, vir_db)
+            if missing_tables:
+                return {
+                    "success": False,
+                    "ok": False,
+                    "passed": False,
+                    "total_issues": 0,
+                    "profile_id": pid,
+                    "bacterial_db": bact_db,
+                    "viral_db": vir_db,
+                    "error_code": "schema_not_initialized",
+                    "missing_tables": missing_tables,
+                    "error": (
+                        f"云端数据库尚未完成表结构初始化，缺少以下核心表：{', '.join(missing_tables)}。"
+                        "请先在细菌库和病毒库槽位点击「初始化表结构」后再执行双库一致性巡检。"
+                    ),
+                }
             for check_name, category, description in _AUDIT_SPECS:
                 checks[check_name] = _run_single_audit_check(
                     cursor,

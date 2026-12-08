@@ -26,7 +26,18 @@ const {
   testingAll,
   auditing,
   auditResult,
+  syncLoading,
+  syncToggling,
+  syncStatus,
+  pushingIds,
+  pushProgress,
+  lastPushResult,
+  syncReviewRows,
   loadConfigs,
+  loadSyncStatus,
+  toggleSyncEnabled,
+  pushOutbox,
+  normalizePushBreakdown,
   isDirty,
   resetDraft,
   handleProviderChange,
@@ -120,25 +131,68 @@ const {
     <section
       v-if="auditResult"
       class="p-card cloud-audit-card"
-      :class="auditResult.passed ? 'ok' : 'fail'"
+      :class="
+        auditResult.error_code === 'schema_not_initialized'
+          ? 'warn'
+          : auditResult.passed
+            ? 'ok'
+            : 'fail'
+      "
       data-testid="cloud-audit-panel"
     >
       <div class="cloud-diag-header">
         <div class="cloud-diag-title">
           <span>{{ t('cloud_db.audit_result_title') }}</span>
-          <span class="cloud-pill" :class="auditResult.passed ? 'cloud-pill-ok' : 'cloud-pill-fail'">
+          <span
+            class="cloud-pill"
+            :class="
+              auditResult.error_code === 'schema_not_initialized'
+                ? 'cloud-pill-warn'
+                : auditResult.passed
+                  ? 'cloud-pill-ok'
+                  : 'cloud-pill-fail'
+            "
+          >
             {{
-              auditResult.passed
-                ? t('cloud_db.audit_passed')
-                : auditResult.success
-                  ? t('cloud_db.audit_has_issues')
-                  : t('cloud_db.audit_failed')
+              auditResult.error_code === 'schema_not_initialized'
+                ? t('cloud_db.audit_not_initialized')
+                : auditResult.passed
+                  ? t('cloud_db.audit_passed')
+                  : auditResult.success
+                    ? t('cloud_db.audit_has_issues')
+                    : t('cloud_db.audit_failed')
             }}
           </span>
         </div>
         <span v-if="auditResult.checked_at" class="cloud-diag-time">
           {{ auditResult.checked_at }}
         </span>
+      </div>
+
+      <div
+        v-if="auditResult.error_code === 'schema_not_initialized'"
+        class="cloud-audit-guide-banner"
+        data-testid="audit-not-initialized-banner"
+      >
+        <div class="cloud-audit-guide-title">
+          {{ t('cloud_db.audit_not_initialized_title') }}
+        </div>
+        <p class="cloud-audit-guide-desc">
+          {{ t('cloud_db.audit_not_initialized_desc') }}
+        </p>
+        <div
+          v-if="(auditResult.missing_tables || []).length > 0"
+          class="cloud-table-chips"
+        >
+          <span class="cloud-diag-label">{{ t('cloud_db.audit_missing_tables_label') }}:</span>
+          <span
+            v-for="tbl in auditResult.missing_tables"
+            :key="`audit-missing-${tbl}`"
+            class="cloud-pill cloud-pill-code"
+          >
+            {{ tbl }}
+          </span>
+        </div>
       </div>
 
       <div class="cloud-audit-summary">
@@ -154,7 +208,10 @@ const {
         </span>
       </div>
 
-      <div v-if="auditResult.error" class="cloud-diag-error">
+      <div
+        v-if="auditResult.error && auditResult.error_code !== 'schema_not_initialized'"
+        class="cloud-diag-error"
+      >
         {{ auditResult.error }}
       </div>
 
@@ -176,6 +233,300 @@ const {
           </span>
         </li>
       </ul>
+    </section>
+
+    <section class="p-card cloud-sync-card" data-testid="cloud-sync-panel">
+      <div class="cloud-card-head">
+        <div>
+          <h3 class="cloud-card-title">{{ t('cloud_db.sync_section_title') }}</h3>
+          <p class="cloud-sync-desc">{{ t('cloud_db.sync_section_desc') }}</p>
+        </div>
+        <button
+          type="button"
+          class="p-btn p-btn-outline cloud-btn-sm"
+          data-testid="sync-refresh-btn"
+          :disabled="syncLoading || syncToggling"
+          @click="loadSyncStatus(false)"
+        >
+          {{ syncLoading ? t('cloud_db.sync_refreshing_btn') : t('cloud_db.sync_refresh_btn') }}
+        </button>
+      </div>
+
+      <div class="cloud-sync-switch-bar">
+        <div class="cloud-sync-switch-meta">
+          <span class="cloud-sync-switch-label">{{ t('cloud_db.sync_switch_label') }}</span>
+          <span
+            class="cloud-pill"
+            :class="syncStatus?.sync_enabled ? 'cloud-pill-ok' : 'cloud-pill-warn'"
+          >
+            {{
+              syncStatus?.sync_enabled
+                ? t('cloud_db.sync_switch_on')
+                : t('cloud_db.sync_switch_off')
+            }}
+          </span>
+          <span class="cloud-pill cloud-pill-code">
+            {{ t('cloud_db.sync_device_id') }}: {{ syncStatus?.device_id || '-' }}
+          </span>
+        </div>
+        <button
+          type="button"
+          class="p-btn cloud-btn-sm"
+          :class="syncStatus?.sync_enabled ? 'p-btn-outline' : 'p-btn-primary'"
+          data-testid="sync-toggle-btn"
+          :disabled="syncToggling || syncLoading"
+          @click="toggleSyncEnabled()"
+        >
+          {{
+            syncToggling
+              ? t('cloud_db.sync_toggling_btn')
+              : syncStatus?.sync_enabled
+                ? t('cloud_db.sync_toggle_disable_btn')
+                : t('cloud_db.sync_toggle_enable_btn')
+          }}
+        </button>
+      </div>
+
+      <div class="cloud-outbox-grid">
+        <div class="cloud-outbox-stat">
+          <span class="cloud-diag-label">{{ t('cloud_db.sync_stat_pending') }}</span>
+          <span class="cloud-outbox-num">{{ syncStatus?.outbox_counts?.pending ?? 0 }}</span>
+        </div>
+        <div class="cloud-outbox-stat">
+          <span class="cloud-diag-label">{{ t('cloud_db.sync_stat_pushed') }}</span>
+          <span class="cloud-outbox-num ok">{{ syncStatus?.outbox_counts?.pushed ?? 0 }}</span>
+        </div>
+        <div class="cloud-outbox-stat">
+          <span class="cloud-diag-label">{{ t('cloud_db.sync_stat_conflict') }}</span>
+          <div class="cloud-outbox-conflict-row">
+            <span class="cloud-outbox-num warn">{{ syncStatus?.outbox_counts?.conflict ?? 0 }}</span>
+            <span v-if="(syncStatus?.open_conflict_count ?? 0) > 0" class="cloud-pill cloud-pill-fail">
+              {{ t('cloud_db.sync_open_conflicts_badge', { count: syncStatus?.open_conflict_count ?? 0 }) }}
+            </span>
+          </div>
+        </div>
+        <div class="cloud-outbox-stat">
+          <span class="cloud-diag-label">{{ t('cloud_db.sync_stat_failed') }}</span>
+          <span class="cloud-outbox-num fail">{{ syncStatus?.outbox_counts?.failed ?? 0 }}</span>
+        </div>
+      </div>
+
+      <div class="cloud-sync-targets">
+        <div class="cloud-sync-target-box">
+          <span class="cloud-sync-target-title">{{ t('cloud_db.sync_target_bacterial') }}</span>
+          <div class="cloud-sync-target-actions">
+            <button
+              type="button"
+              class="p-btn p-btn-outline cloud-btn-sm"
+              data-testid="sync-dry-run-bacterial"
+              :disabled="Boolean(pushingIds.bacterial)"
+              @click="pushOutbox('bacterial', true)"
+            >
+              {{ pushingIds.bacterial ? t('cloud_db.sync_pushing_btn') : t('cloud_db.sync_dry_run_btn') }}
+            </button>
+            <button
+              type="button"
+              class="p-btn p-btn-primary cloud-btn-sm"
+              data-testid="sync-push-bacterial"
+              :disabled="!syncStatus?.sync_enabled || Boolean(pushingIds.bacterial)"
+              @click="pushOutbox('bacterial', false)"
+            >
+              {{ pushingIds.bacterial ? t('cloud_db.sync_pushing_btn') : t('cloud_db.sync_push_btn') }}
+            </button>
+          </div>
+        </div>
+
+        <div class="cloud-sync-target-box">
+          <span class="cloud-sync-target-title">{{ t('cloud_db.sync_target_viral') }}</span>
+          <div class="cloud-sync-target-actions">
+            <button
+              type="button"
+              class="p-btn p-btn-outline cloud-btn-sm"
+              data-testid="sync-dry-run-viral"
+              :disabled="Boolean(pushingIds.viral)"
+              @click="pushOutbox('viral', true)"
+            >
+              {{ pushingIds.viral ? t('cloud_db.sync_pushing_btn') : t('cloud_db.sync_dry_run_btn') }}
+            </button>
+            <button
+              type="button"
+              class="p-btn p-btn-primary cloud-btn-sm"
+              data-testid="sync-push-viral"
+              :disabled="!syncStatus?.sync_enabled || Boolean(pushingIds.viral)"
+              @click="pushOutbox('viral', false)"
+            >
+              {{ pushingIds.viral ? t('cloud_db.sync_pushing_btn') : t('cloud_db.sync_push_btn') }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="!syncStatus?.sync_enabled" class="cloud-sync-hint">
+        {{ t('cloud_db.sync_push_disabled_hint') }}
+      </div>
+
+      <div
+        v-if="
+          pushProgress &&
+          (pushingIds[pushProgress.profile_id] ||
+            pushProgress.stage === 'pushing' ||
+            pushProgress.stage === 'scanning')
+        "
+        class="cloud-sync-progress-box"
+        data-testid="sync-push-progress"
+      >
+        <div class="cloud-sync-progress-head">
+          <div class="cloud-sync-progress-meta">
+            <span class="cloud-sync-progress-title">{{ t('cloud_db.sync_progress_title') }}</span>
+            <span class="cloud-pill cloud-pill-code">{{ pushProgress.profile_id }}</span>
+            <span class="cloud-pill cloud-pill-code">
+              {{
+                pushProgress.stage === 'scanning'
+                  ? t('cloud_db.sync_progress_scanning')
+                  : pushProgress.stage === 'done'
+                    ? t('cloud_db.sync_progress_done')
+                    : t('cloud_db.sync_progress_pushing')
+              }}
+            </span>
+            <span v-if="pushProgress.current_table" class="cloud-pill cloud-pill-code">
+              {{ pushProgress.current_table }}
+            </span>
+          </div>
+          <span class="cloud-sync-progress-pct">{{ pushProgress.percent }}%</span>
+        </div>
+        <div
+          class="cloud-sync-progress-track"
+          :class="{ 'is-active': pushProgress.stage === 'scanning' || pushProgress.stage === 'pushing' }"
+        >
+          <div
+            class="cloud-sync-progress-bar"
+            :class="{ 'is-active': pushProgress.stage === 'scanning' || pushProgress.stage === 'pushing' }"
+            :style="{ width: `${Math.min(100, Math.max(0, pushProgress.percent))}%` }"
+          ></div>
+        </div>
+        <div class="cloud-sync-progress-foot">
+          <span>
+            {{ t('cloud_db.sync_progress_rows') }}:
+            <strong>{{ pushProgress.processed_rows }} / {{ pushProgress.total_rows }}</strong>
+          </span>
+          <span>
+            {{ t('cloud_db.sync_progress_elapsed') }}:
+            <strong>{{ pushProgress.elapsed_sec.toFixed(1) }}s</strong>
+          </span>
+        </div>
+      </div>
+
+      <div
+        v-if="lastPushResult"
+        class="cloud-diag-panel"
+        :class="lastPushResult.ok ? 'ok' : 'fail'"
+        data-testid="sync-push-summary"
+      >
+        <div class="cloud-diag-header">
+          <div class="cloud-diag-title">
+            <span>{{ t('cloud_db.sync_summary_title') }}</span>
+            <span class="cloud-pill cloud-pill-code">{{ lastPushResult.profile_id }}</span>
+            <span class="cloud-pill cloud-pill-code">
+              {{ lastPushResult.dry_run ? t('cloud_db.sync_mode_dry_run') : t('cloud_db.sync_mode_live') }}
+            </span>
+            <span class="cloud-pill" :class="lastPushResult.ok ? 'cloud-pill-ok' : 'cloud-pill-fail'">
+              {{ lastPushResult.ok ? t('cloud_db.sync_result_ok') : t('cloud_db.sync_result_fail') }}
+            </span>
+          </div>
+          <span v-if="lastPushResult.checked_at" class="cloud-diag-time">
+            {{ lastPushResult.checked_at }}
+          </span>
+        </div>
+
+        <div class="cloud-sync-metrics">
+          <div class="cloud-diag-item">
+            <span class="cloud-diag-label">{{ t('cloud_db.sync_metric_planned') }}</span>
+            <span class="cloud-diag-value">{{ lastPushResult.planned_count ?? 0 }}</span>
+          </div>
+          <div class="cloud-diag-item">
+            <span class="cloud-diag-label">{{ t('cloud_db.sync_metric_pushed') }}</span>
+            <span class="cloud-diag-value">{{ lastPushResult.pushed_count ?? 0 }}</span>
+          </div>
+          <div class="cloud-diag-item">
+            <span class="cloud-diag-label">{{ t('cloud_db.sync_metric_idempotent') }}</span>
+            <span class="cloud-diag-value">{{ lastPushResult.idempotent_count ?? 0 }}</span>
+          </div>
+          <div class="cloud-diag-item">
+            <span class="cloud-diag-label">{{ t('cloud_db.sync_metric_conflict') }}</span>
+            <span class="cloud-diag-value">{{ lastPushResult.conflict_count ?? 0 }}</span>
+          </div>
+          <div class="cloud-diag-item">
+            <span class="cloud-diag-label">{{ t('cloud_db.sync_metric_degraded') }}</span>
+            <span class="cloud-diag-value">{{ lastPushResult.degraded_sequences ?? 0 }}</span>
+          </div>
+          <div class="cloud-diag-item">
+            <span class="cloud-diag-label">{{ t('cloud_db.sync_metric_blocked') }}</span>
+            <span class="cloud-diag-value">{{ lastPushResult.blocked_count ?? 0 }}</span>
+          </div>
+          <div class="cloud-diag-item">
+            <span class="cloud-diag-label">{{ t('cloud_db.sync_metric_reconnect') }}</span>
+            <span class="cloud-diag-value">{{ lastPushResult.reconnect_count ?? 0 }}</span>
+          </div>
+        </div>
+
+        <div v-if="normalizePushBreakdown(lastPushResult).length > 0" class="cloud-explain-box">
+          <div class="cloud-explain-title">{{ t('cloud_db.sync_breakdown_title') }}</div>
+          <ul class="cloud-explain-list">
+            <li
+              v-for="row in normalizePushBreakdown(lastPushResult)"
+              :key="`brk-${row.tableName}`"
+              class="cloud-explain-item"
+            >
+              <span class="cloud-explain-name">{{ row.tableName }}</span>
+              <span class="cloud-explain-badges">
+                <span class="cloud-pill cloud-pill-code">
+                  {{ t('cloud_db.sync_metric_planned') }}: {{ row.planned }}
+                </span>
+                <span class="cloud-pill cloud-pill-code">
+                  {{ t('cloud_db.sync_metric_pushed') }}: {{ row.pushed }}
+                </span>
+                <span v-if="row.conflict > 0" class="cloud-pill cloud-pill-fail">
+                  {{ t('cloud_db.sync_metric_conflict') }}: {{ row.conflict }}
+                </span>
+              </span>
+            </li>
+          </ul>
+        </div>
+
+        <div v-if="lastPushResult.error" class="cloud-diag-error">
+          {{ lastPushResult.error }}
+        </div>
+      </div>
+
+      <div
+        v-if="syncReviewRows.length > 0"
+        class="cloud-sync-conflicts-box"
+        data-testid="sync-conflicts-panel"
+      >
+        <div class="cloud-explain-title">{{ t('cloud_db.sync_conflicts_title') }}</div>
+        <div class="cloud-sync-table-wrap">
+          <table class="cloud-sync-table">
+            <thead>
+              <tr>
+                <th>{{ t('cloud_db.sync_col_target') }}</th>
+                <th>{{ t('cloud_db.sync_col_table') }}</th>
+                <th>{{ t('cloud_db.sync_col_entity') }}</th>
+                <th>{{ t('cloud_db.sync_col_type') }}</th>
+                <th>{{ t('cloud_db.sync_col_reason') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in syncReviewRows" :key="item.key">
+                <td>{{ item.dbTarget }}</td>
+                <td><span class="cloud-pill cloud-pill-code">{{ item.tableName }}</span></td>
+                <td><span class="cloud-pill cloud-pill-code">{{ item.entityId }}</span></td>
+                <td><span class="cloud-pill cloud-pill-warn">{{ item.type }}</span></td>
+                <td>{{ item.reason }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </section>
 
     <section

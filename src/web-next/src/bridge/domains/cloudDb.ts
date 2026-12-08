@@ -183,10 +183,133 @@ export interface CloudDbAuditResult {
   bacterial_db?: string
   viral_db?: string
   total_issues?: number
+  missing_tables?: string[]
   checks?: CloudDbAuditCheckItem[] | Record<string, CloudDbAuditCheckItem>
   checked_at?: string
   error_code?: string
   error?: string
+}
+
+export interface CloudDbSyncConflictItem {
+  conflict_id: string
+  db_target: string
+  table_name: string
+  entity_id: string
+  conflict_type: string
+  message: string
+  local_sync_version?: number
+  remote_sync_version?: number
+  status: string
+  created_at: string
+}
+
+export interface CloudDbOutboxCounts {
+  pending: number
+  pushed: number
+  conflict: number
+  failed: number
+  total: number
+}
+
+export interface CloudDbPushTableBreakdownItem {
+  table_name?: string
+  planned_count?: number
+  pushed_count?: number
+  idempotent_count?: number
+  conflict_count?: number
+  blocked_count?: number
+  planned?: number
+  valid?: number
+  pushed?: number
+  idempotent?: number
+  conflict?: number
+  blocked?: number
+  failed?: number
+  degraded?: number
+  degraded_sequences?: number
+}
+
+export interface CloudDbPushPreviewItem {
+  table_name?: string
+  entity_id?: string
+  op?: string
+  reason?: string
+  blocked?: boolean
+}
+
+export interface CloudDbPushBlockedPreviewItem {
+  table_name?: string
+  entity_id?: string
+  error_code?: string
+  message?: string
+}
+
+export interface CloudDbPushPayload {
+  dry_run?: boolean
+  bootstrap_snapshot?: boolean
+  batch_size?: number
+}
+
+export interface CloudDbPushResult {
+  success: boolean
+  ok: boolean
+  profile_id: CloudDbProfileId | string
+  dry_run: boolean
+  status?: string
+  requeued_failed_count?: number
+  planned_count?: number
+  valid_count?: number
+  pushed_count?: number
+  idempotent_count?: number
+  conflict_count?: number
+  failed_count?: number
+  degraded_sequences?: number
+  blocked_count?: number
+  reconnect_count?: number
+  table_breakdown?:
+    | Record<string, CloudDbPushTableBreakdownItem | number>
+    | CloudDbPushTableBreakdownItem[]
+  previews?: CloudDbPushPreviewItem[]
+  blocked_previews?: CloudDbPushBlockedPreviewItem[]
+  conflicts?: CloudDbSyncConflictItem[]
+  checked_at?: string
+  error_code?: string
+  error?: string
+}
+
+export interface CloudDbSyncStatusResult {
+  success: boolean
+  ok: boolean
+  sync_enabled: boolean
+  device_id: string
+  outbox_counts: CloudDbOutboxCounts
+  by_target?: Record<string, CloudDbOutboxCounts>
+  open_conflict_count: number
+  conflicts: CloudDbSyncConflictItem[]
+  last_push_summaries?: Record<string, CloudDbPushResult>
+  error?: string
+}
+
+export interface CloudDbSyncToggleResult {
+  success: boolean
+  ok: boolean
+  sync_enabled: boolean
+  device_id?: string
+  error?: string
+}
+
+export interface CloudDbPushProgressEvent {
+  profile_id: CloudDbProfileId | string
+  dry_run: boolean
+  stage: 'scanning' | 'pushing' | 'done' | 'error' | string
+  current_table: string
+  processed_rows: number
+  total_rows: number
+  percent: number
+  pushed_count: number
+  conflict_count: number
+  failed_count: number
+  elapsed_sec: number
 }
 
 export const cloudDbDomain = {
@@ -248,6 +371,27 @@ export const cloudDbDomain = {
       `/api/settings/cloud_databases/${encodeURIComponent(profileId)}/audit`,
       payload ?? {},
       { timeoutMs: 45000 }
+    )
+  },
+
+  async get_cloud_db_sync_status(): Promise<CloudDbSyncStatusResult> {
+    return apiGet<CloudDbSyncStatusResult>('/api/settings/cloud_databases/sync/status')
+  },
+
+  async toggle_cloud_db_sync(enabled: boolean): Promise<CloudDbSyncToggleResult> {
+    return apiPost<CloudDbSyncToggleResult>('/api/settings/cloud_databases/sync/toggle', {
+      enabled,
+    })
+  },
+
+  async push_cloud_db_outbox(
+    profileId: CloudDbProfileId,
+    payload?: CloudDbPushPayload
+  ): Promise<CloudDbPushResult> {
+    return apiPost<CloudDbPushResult>(
+      `/api/settings/cloud_databases/${encodeURIComponent(profileId)}/push`,
+      payload ?? {},
+      { timeoutMs: 180000 }
     )
   },
 }

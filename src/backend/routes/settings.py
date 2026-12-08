@@ -392,3 +392,151 @@ async def audit_cloud_database_consistency(
         )
     except Exception as exc:
         return {"success": False, "ok": False, "error": str(exc)}
+
+
+# ─── 云端数据库同步开关、Outbox 状态与本地->云单向推送 (Phase 2A) ────
+
+
+class CloudDbSyncToggleRequest(BaseModel):
+    enabled: bool
+
+
+class CloudDbPushRequest(BaseModel):
+    dry_run: bool = True
+    bootstrap_snapshot: bool = False
+    batch_size: int = 100
+
+
+@router.get("/api/settings/cloud_databases/sync/status")
+async def get_cloud_db_sync_status():
+    """查询全局云端同步开关状态、设备 ID、Outbox 计数与未解决冲突列表。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import outbox_store
+
+    try:
+        return await run_in_threadpool(outbox_store.get_sync_status)
+    except Exception as exc:
+        logger.warning("获取云端数据库同步状态失败: %s", exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/settings/cloud_databases/sync/toggle")
+async def toggle_cloud_db_sync(req: CloudDbSyncToggleRequest):
+    """切换云端数据库全局同步总开关。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import outbox_store
+
+    try:
+        res = await run_in_threadpool(outbox_store.set_sync_enabled, req.enabled)
+        if isinstance(res, dict) and res.get("success") and res.get("ok", True):
+            await broadcaster.broadcast("data_updated", {"module": "cloud_db_sync"})
+        return res
+    except Exception as exc:
+        logger.warning("切换云端数据库同步开关失败: %s", exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/settings/cloud_databases/{profile_id}/push")
+async def push_cloud_db_outbox(
+    profile_id: str,
+    req: Optional[CloudDbPushRequest] = None,
+):
+    """执行本地 Outbox 向指定云端数据库的单向灰度推送或影子预演。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import push_engine
+
+    params = req or CloudDbPushRequest()
+
+    def _emit_push_progress(payload: Dict[str, object]) -> None:
+        broadcaster.broadcast_sync("cloud_db_push_progress", payload)
+
+    try:
+        res = await run_in_threadpool(
+            push_engine.push_outbox_to_cloud,
+            profile_id,
+            dry_run=params.dry_run,
+            bootstrap_snapshot=params.bootstrap_snapshot,
+            batch_size=params.batch_size,
+            progress_callback=_emit_push_progress,
+        )
+        if (
+            not params.dry_run
+            and isinstance(res, dict)
+            and res.get("success")
+            and res.get("ok", True)
+        ):
+            await broadcaster.broadcast("data_updated", {"module": "cloud_db_sync"})
+        return res
+    except Exception as exc:
+        logger.warning("执行云端数据库推送失败 (profile=%s): %s", profile_id, exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+# ─── 云端数据库云->本地只读游标拉取 (Phase 2B) ──────────────────
+
+
+class CloudDbPullRequest(BaseModel):
+    target_mode: str = "shadow"
+    page_size: int = 200
+    reset_cursors: bool = False
+    compare_with_local: bool = False
+
+
+@router.get("/api/settings/cloud_databases/pull/status")
+async def get_cloud_db_pull_status():
+    """查询云端数据库拉取游标与最近一次拉取摘要。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import outbox_store
+
+    try:
+        return await run_in_threadpool(outbox_store.get_pull_status)
+    except Exception as exc:
+        logger.warning("获取云端数据库拉取状态失败: %s", exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/settings/cloud_databases/{profile_id}/pull")
+async def pull_cloud_db_to_local(
+    profile_id: str,
+    req: Optional[CloudDbPullRequest] = None,
+):
+    """执行云端->本地只读游标拉取（默认落入隔离影子库，支持与本地生产库对比）。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import local_applier, pull_engine
+
+    params = req or CloudDbPullRequest()
+
+    def _emit_pull_progress(payload: Dict[str, object]) -> None:
+        broadcaster.broadcast_sync("cloud_db_pull_progress", payload)
+
+    try:
+        res = await run_in_threadpool(
+            pull_engine.pull_cloud_to_local,
+            profile_id,
+            target_mode=params.target_mode,
+            page_size=params.page_size,
+            reset_cursors=params.reset_cursors,
+            progress_callback=_emit_pull_progress,
+        )
+        if (
+            params.target_mode == "shadow"
+            and params.compare_with_local
+            and isinstance(res, dict)
+            and res.get("success")
+            and res.get("ok", True)
+        ):
+            res["shadow_comparison"] = await run_in_threadpool(
+                local_applier.compare_shadow_with_local,
+                profile_id,
+            )
+        if (
+            params.target_mode == "production"
+            and isinstance(res, dict)
+            and res.get("success")
+            and res.get("ok", True)
+        ):
+            await broadcaster.broadcast("data_updated", {"module": "cloud_db_sync"})
+        return res
+    except Exception as exc:
+        logger.warning("执行云端数据库拉取失败 (profile=%s): %s", profile_id, exc)
+        return {"success": False, "ok": False, "error": str(exc)}
