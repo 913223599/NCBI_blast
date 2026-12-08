@@ -15,6 +15,30 @@ const mockAuditCloudDbConsistency = vi.fn()
 const mockGetCloudDbSyncStatus = vi.fn()
 const mockToggleCloudDbSync = vi.fn()
 const mockPushCloudDbOutbox = vi.fn()
+
+// Phase 2B / 2C mocks
+const mockGetCloudDbPullStatus = vi.fn()
+const mockPullCloudDbToLocal = vi.fn()
+const mockGetCloudDbSyncPolicy = vi.fn()
+const mockUpdateCloudDbSyncPolicy = vi.fn()
+const mockGetCloudDbSchedulerStatus = vi.fn()
+const mockControlCloudDbScheduler = vi.fn()
+const mockReconcileCloudDbHashes = vi.fn()
+const mockResolveCloudDbConflict = vi.fn()
+const mockPreflightCloudDbMerge = vi.fn()
+
+// Auth mocks
+const mockGetAuthStatus = vi.fn()
+const mockToggleAuthEnabled = vi.fn()
+const mockBootstrapAuthAdmin = vi.fn()
+const mockAuthLogin = vi.fn()
+const mockAuthLogout = vi.fn()
+const mockGetAuthMe = vi.fn()
+const mockChangeAuthPassword = vi.fn()
+const mockListAuthUsers = vi.fn()
+const mockCreateAuthUser = vi.fn()
+const mockSetAuthUserActive = vi.fn()
+
 const mockConfirm = vi.fn()
 
 vi.mock('../../../bridge', () => ({
@@ -29,6 +53,25 @@ vi.mock('../../../bridge', () => ({
     get_cloud_db_sync_status: mockGetCloudDbSyncStatus,
     toggle_cloud_db_sync: mockToggleCloudDbSync,
     push_cloud_db_outbox: mockPushCloudDbOutbox,
+    get_cloud_db_pull_status: mockGetCloudDbPullStatus,
+    pull_cloud_db_to_local: mockPullCloudDbToLocal,
+    get_cloud_db_sync_policy: mockGetCloudDbSyncPolicy,
+    update_cloud_db_sync_policy: mockUpdateCloudDbSyncPolicy,
+    get_cloud_db_scheduler_status: mockGetCloudDbSchedulerStatus,
+    control_cloud_db_scheduler: mockControlCloudDbScheduler,
+    reconcile_cloud_db_hashes: mockReconcileCloudDbHashes,
+    resolve_cloud_db_conflict: mockResolveCloudDbConflict,
+    preflight_cloud_db_merge: mockPreflightCloudDbMerge,
+    get_auth_status: mockGetAuthStatus,
+    toggle_auth_enabled: mockToggleAuthEnabled,
+    bootstrap_auth_admin: mockBootstrapAuthAdmin,
+    auth_login: mockAuthLogin,
+    auth_logout: mockAuthLogout,
+    get_auth_me: mockGetAuthMe,
+    change_auth_password: mockChangeAuthPassword,
+    list_auth_users: mockListAuthUsers,
+    create_auth_user: mockCreateAuthUser,
+    set_auth_user_active: mockSetAuthUserActive,
   }),
   onEvent: (cb: EventCb) => {
     registeredEventCb = cb
@@ -44,7 +87,9 @@ vi.mock('../../../composables/useConfirmDialog', () => ({
   }),
 }))
 
-function createMockProfiles(overrides: Partial<Record<'viral' | 'bacterial', Record<string, unknown>>> = {}) {
+function createMockProfiles(
+  overrides: Partial<Record<'viral' | 'bacterial' | 'auth', Record<string, unknown>>> = {}
+) {
   return {
     success: true,
     driver_available: true,
@@ -105,14 +150,42 @@ function createMockProfiles(overrides: Partial<Record<'viral' | 'bacterial', Rec
         last_test: null,
         ...(overrides.bacterial ?? {}),
       },
+      {
+        profile_id: 'auth',
+        display_name: '用户认证云数据库',
+        suggested_database: 'biobank_auth',
+        enabled: false,
+        provider: 'tidb_cloud',
+        host: '',
+        port: 4000,
+        database: '',
+        username: '',
+        has_password: false,
+        password_masked: '',
+        ssl_mode: 'verify_identity',
+        ssl_ca_path: '',
+        connect_timeout_sec: 15,
+        read_timeout_sec: 30,
+        write_timeout_sec: 30,
+        pool_size: 3,
+        max_overflow: 5,
+        pool_recycle_sec: 270,
+        pool_pre_ping: true,
+        retry_count: 3,
+        note: '',
+        updated_at: '',
+        last_test: null,
+        ...(overrides.auth ?? {}),
+      },
     ],
   }
 }
 
-describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
+describe('CloudDbPanel 4-Tab 模块化云端数据库设置面板', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     registeredEventCb = null
+
     mockGetCloudDbConfigs.mockReset()
     mockSaveCloudDbConfig.mockReset()
     mockTestCloudDbConnection.mockReset()
@@ -123,8 +196,31 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     mockGetCloudDbSyncStatus.mockReset()
     mockToggleCloudDbSync.mockReset()
     mockPushCloudDbOutbox.mockReset()
+
+    mockGetCloudDbPullStatus.mockReset()
+    mockPullCloudDbToLocal.mockReset()
+    mockGetCloudDbSyncPolicy.mockReset()
+    mockUpdateCloudDbSyncPolicy.mockReset()
+    mockGetCloudDbSchedulerStatus.mockReset()
+    mockControlCloudDbScheduler.mockReset()
+    mockReconcileCloudDbHashes.mockReset()
+    mockResolveCloudDbConflict.mockReset()
+    mockPreflightCloudDbMerge.mockReset()
+
+    mockGetAuthStatus.mockReset()
+    mockToggleAuthEnabled.mockReset()
+    mockBootstrapAuthAdmin.mockReset()
+    mockAuthLogin.mockReset()
+    mockAuthLogout.mockReset()
+    mockGetAuthMe.mockReset()
+    mockChangeAuthPassword.mockReset()
+    mockListAuthUsers.mockReset()
+    mockCreateAuthUser.mockReset()
+    mockSetAuthUserActive.mockReset()
+
     mockConfirm.mockReset()
     mockConfirm.mockResolvedValue(true)
+
     mockGetCloudDbSyncStatus.mockResolvedValue({
       success: true,
       ok: true,
@@ -140,19 +236,99 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
       open_conflict_count: 0,
       conflicts: [],
     })
+
+    mockGetCloudDbPullStatus.mockResolvedValue({
+      success: true,
+      ok: true,
+      device_id: 'dev-test-default',
+      cursors: [],
+      last_pull_summaries: {},
+    })
+
+    mockGetCloudDbSyncPolicy.mockResolvedValue({
+      success: true,
+      ok: true,
+      read_only_mode: false,
+      operator_name: '',
+      policy: {
+        auto_sync_enabled: false,
+        push_debounce_sec: 3,
+        pull_min_interval_sec: 60,
+        pull_max_interval_sec: 300,
+        target_mode: 'shadow',
+        daily_reconcile_enabled: false,
+      },
+      scheduler: {
+        running: true,
+        paused: false,
+        current_pull_interval_sec: 60,
+        last_push_at: null,
+        last_pull_at: null,
+        last_reconcile_at: null,
+      },
+    })
+
+    mockGetCloudDbSchedulerStatus.mockResolvedValue({
+      success: true,
+      ok: true,
+      running: true,
+      paused: false,
+      current_pull_interval_sec: 60,
+      last_push_at: null,
+      last_pull_at: null,
+      last_reconcile_at: null,
+    })
+
+    mockGetAuthStatus.mockResolvedValue({
+      success: true,
+      ok: true,
+      auth_enabled: false,
+      admin_exists: false,
+      cluster_configured: false,
+      schema_ready: false,
+      user_count: 0,
+    })
+
+    mockListAuthUsers.mockResolvedValue({
+      success: true,
+      ok: true,
+      users: [],
+    })
   })
 
-  it('渲染双集群配置卡片、空态提示、脱敏密码徽章与 sys 风险提醒', async () => {
+  it('渲染 4-Tab 无障碍标签栏、支持键盘焦点切换，并渲染含 auth 在内的 3 槽位连接卡片', async () => {
     mockGetCloudDbConfigs.mockResolvedValue(createMockProfiles())
 
     const CloudDbPanel = (await import('../CloudDbPanel.vue')).default
-    const wrapper = mount(CloudDbPanel)
+    const wrapper = mount(CloudDbPanel, { attachTo: document.body })
     await flushPromises()
 
+    const tablist = wrapper.find('[role="tablist"]')
+    const tabBtns = wrapper.findAll('[role="tab"]')
+    expect(tablist.exists()).toBe(true)
+    expect(tabBtns.length).toBe(4)
+    expect(tabBtns[0]!.attributes('aria-selected')).toBe('true')
+    expect(wrapper.find('[data-testid="cloud-db-tab-auth-standby"]').text()).toContain('未启用（待机中）')
+
+    // 键盘 ArrowRight / End / Home 切换验证
+    await tabBtns[0]!.trigger('keydown', { key: 'ArrowRight' })
+    expect(wrapper.find('[data-testid="cloud-db-tab-sync"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.find('#cloud-db-panel-sync').attributes('hidden')).toBeUndefined()
+    expect(wrapper.find('#cloud-db-panel-connections').attributes('hidden')).toBeDefined()
+
+    await tabBtns[1]!.trigger('keydown', { key: 'End' })
+    expect(wrapper.find('[data-testid="cloud-db-tab-auth"]').attributes('aria-selected')).toBe('true')
+
+    await tabBtns[3]!.trigger('keydown', { key: 'Home' })
+    expect(wrapper.find('[data-testid="cloud-db-tab-connections"]').attributes('aria-selected')).toBe('true')
+
+    // 3 槽位（viral, bacterial, auth）全部渲染
     const viralCard = wrapper.find('[data-testid="cloud-db-card-viral"]')
     const bacterialCard = wrapper.find('[data-testid="cloud-db-card-bacterial"]')
+    const authCard = wrapper.find('[data-testid="cloud-db-card-auth"]')
     expect(viralCard.exists()).toBe(true)
     expect(bacterialCard.exists()).toBe(true)
+    expect(authCard.exists()).toBe(true)
 
     expect(viralCard.text()).toContain('尚未配置连接参数')
     expect(bacterialCard.text()).toContain('Ba******99')
@@ -162,6 +338,7 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     expect(viralCard.text()).toContain('biobank_viral')
 
     expect(typeof registeredEventCb).toBe('function')
+    wrapper.unmount()
   })
 
   it('保存时留空密码不清除已存密钥，测试连接展示诊断结果并支持二次确认清空密码', async () => {
@@ -201,14 +378,12 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
 
     const bacterialCard = wrapper.find('[data-testid="cloud-db-card-bacterial"]')
 
-    // 展开高级参数检查与修改
     const advBtn = bacterialCard.find('[data-testid="toggle-advanced-bacterial"]')
     await advBtn.trigger('click')
     const poolInput = bacterialCard.find('input[data-field="pool_size"]')
     expect(poolInput.exists()).toBe(true)
     await poolInput.setValue('5')
 
-    // 未填新密码直接保存
     const saveBtn = bacterialCard.find('[data-testid="save-btn-bacterial"]')
     await saveBtn.trigger('click')
     await flushPromises()
@@ -220,7 +395,6 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     expect(savedPayload.password).toBeUndefined()
     expect(savedPayload.clear_password).toBeUndefined()
 
-    // 测试连接
     const testBtn = bacterialCard.find('[data-testid="test-btn-bacterial"]')
     await testBtn.trigger('click')
     await flushPromises()
@@ -230,7 +404,6 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     expect(bacterialCard.text()).toContain('218.4')
     expect(bacterialCard.text()).toContain('8.0.11-TiDB-v8.5.3-serverless')
 
-    // 清空密码（需确认对话框）
     const clearBtn = bacterialCard.find('[data-testid="clear-secret-btn-bacterial"]')
     await clearBtn.trigger('click')
     await flushPromises()
@@ -310,9 +483,7 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
 
     const bacterialCard = wrapper.find('[data-testid="cloud-db-card-bacterial"]')
 
-    // 1. 检查表结构
     const inspectBtn = bacterialCard.find('[data-testid="inspect-schema-btn-bacterial"]')
-    expect(inspectBtn.exists()).toBe(true)
     await inspectBtn.trigger('click')
     await flushPromises()
 
@@ -320,9 +491,7 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     expect(bacterialCard.text()).toContain('12 / 12')
     expect(bacterialCard.text()).toContain('20261207_v2_1')
 
-    // 2. Dry-Run 预览
     const dryRunBtn = bacterialCard.find('[data-testid="dry-run-migrate-btn-bacterial"]')
-    expect(dryRunBtn.exists()).toBe(true)
     await dryRunBtn.trigger('click')
     await flushPromises()
 
@@ -333,16 +502,13 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     expect(bacterialCard.text()).toContain('strains')
     expect(bacterialCard.text()).toContain('strain_aliases')
 
-    // 3. 初始化表结构：取消时不执行
     const migrateBtn = bacterialCard.find('[data-testid="migrate-btn-bacterial"]')
-    expect(migrateBtn.exists()).toBe(true)
     mockConfirm.mockResolvedValueOnce(false)
     await migrateBtn.trigger('click')
     await flushPromises()
     expect(mockConfirm).toHaveBeenCalledTimes(1)
     expect(mockMigrateCloudDbSchema).toHaveBeenCalledTimes(1)
 
-    // 4. 初始化表结构：确认后执行并展示 EXPLAIN Point_Get
     mockConfirm.mockResolvedValueOnce(true)
     await migrateBtn.trigger('click')
     await flushPromises()
@@ -391,7 +557,6 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     await flushPromises()
 
     const auditBtn = wrapper.find('[data-testid="run-audit-btn"]')
-    expect(auditBtn.exists()).toBe(true)
     await auditBtn.trigger('click')
     await flushPromises()
 
@@ -425,21 +590,25 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     const wrapper = mount(CloudDbPanel)
     await flushPromises()
 
+    await wrapper.find('[data-testid="cloud-db-tab-sync"]').trigger('click')
+
     const syncPanel = wrapper.find('[data-testid="cloud-sync-panel"]')
     expect(syncPanel.exists()).toBe(true)
     expect(syncPanel.text()).toContain('dev-lab-workstation-01')
-    expect(syncPanel.text()).toContain('14')
-    expect(syncPanel.text()).toContain('82')
-    expect(syncPanel.text()).toContain('2')
-    expect(syncPanel.text()).toContain('1')
     expect(syncPanel.text()).toContain('已关闭（仅允许影子预演）')
-
     expect(syncPanel.find('[data-testid="sync-toggle-btn"]').exists()).toBe(true)
     expect(syncPanel.find('[data-testid="sync-dry-run-bacterial"]').exists()).toBe(true)
     expect(syncPanel.find('[data-testid="sync-push-bacterial"]').exists()).toBe(true)
     expect(syncPanel.find('[data-testid="sync-dry-run-viral"]').exists()).toBe(true)
     expect(syncPanel.find('[data-testid="sync-push-viral"]').exists()).toBe(true)
     expect((syncPanel.find('[data-testid="sync-push-bacterial"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    await wrapper.find('[data-testid="cloud-db-tab-conflicts"]').trigger('click')
+    const conflictsTab = wrapper.find('#cloud-db-panel-conflicts')
+    expect(conflictsTab.text()).toContain('14')
+    expect(conflictsTab.text()).toContain('82')
+    expect(conflictsTab.text()).toContain('2')
+    expect(conflictsTab.text()).toContain('1')
   })
 
   it('Phase 2A 切换全局同步总开关调用 toggle_cloud_db_sync 并更新状态', async () => {
@@ -474,6 +643,7 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     const wrapper = mount(CloudDbPanel)
     await flushPromises()
 
+    await wrapper.find('[data-testid="cloud-db-tab-sync"]').trigger('click')
     const toggleBtn = wrapper.find('[data-testid="sync-toggle-btn"]')
     await toggleBtn.trigger('click')
     await flushPromises()
@@ -509,6 +679,7 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     const wrapper = mount(CloudDbPanel)
     await flushPromises()
 
+    await wrapper.find('[data-testid="cloud-db-tab-sync"]').trigger('click')
     await wrapper.find('[data-testid="sync-dry-run-bacterial"]').trigger('click')
     await flushPromises()
 
@@ -554,15 +725,15 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     const wrapper = mount(CloudDbPanel)
     await flushPromises()
 
+    await wrapper.find('[data-testid="cloud-db-tab-sync"]').trigger('click')
     const pushBtn = wrapper.find('[data-testid="sync-push-bacterial"]')
-    // 未确认时不执行推送
+
     mockConfirm.mockResolvedValueOnce(false)
     await pushBtn.trigger('click')
     await flushPromises()
     expect(mockConfirm).toHaveBeenCalledTimes(1)
     expect(mockPushCloudDbOutbox).not.toHaveBeenCalled()
 
-    // 确认后提交 dry_run: false 且刷新 syncStatus
     mockConfirm.mockResolvedValueOnce(true)
     await pushBtn.trigger('click')
     await flushPromises()
@@ -621,7 +792,7 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
           db_target: 'bacterial',
           table_name: 'strains',
           entity_id: 'ST-2026-009',
-          conflict_type: 'version_mismatch',
+          conflict_type: 'version_conflict',
           message: '云端版本高于本地基线，已阻断覆盖',
           local_sync_version: 1,
           remote_sync_version: 4,
@@ -653,15 +824,17 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     const wrapper = mount(CloudDbPanel)
     await flushPromises()
 
+    await wrapper.find('[data-testid="cloud-db-tab-sync"]').trigger('click')
     await wrapper.find('[data-testid="sync-dry-run-viral"]').trigger('click')
     await flushPromises()
 
+    await wrapper.find('[data-testid="cloud-db-tab-conflicts"]').trigger('click')
     const conflictsPanel = wrapper.find('[data-testid="sync-conflicts-panel"]')
     expect(conflictsPanel.exists()).toBe(true)
     expect(conflictsPanel.text()).toContain('bacterial')
     expect(conflictsPanel.text()).toContain('strains')
     expect(conflictsPanel.text()).toContain('ST-2026-009')
-    expect(conflictsPanel.text()).toContain('version_mismatch')
+    expect(conflictsPanel.text()).toContain('version_conflict')
     expect(conflictsPanel.text()).toContain('云端版本高于本地基线，已阻断覆盖')
     expect(conflictsPanel.text()).toContain('PH-007')
     expect(conflictsPanel.text()).toContain('宿主菌株未在云端就绪，已暂存阻断')
@@ -695,6 +868,7 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     const wrapper = mount(CloudDbPanel)
     await flushPromises()
 
+    await wrapper.find('[data-testid="cloud-db-tab-sync"]').trigger('click')
     await wrapper.find('[data-testid="sync-dry-run-bacterial"]').trigger('click')
     await flushPromises()
 
@@ -702,6 +876,7 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     expect(summary.text()).toContain('bacterial_samples')
     expect(summary.text()).toContain('12')
 
+    await wrapper.find('[data-testid="cloud-db-tab-conflicts"]').trigger('click')
     const conflictsPanel = wrapper.find('[data-testid="sync-conflicts-panel"]')
     expect(conflictsPanel.exists()).toBe(true)
     expect(conflictsPanel.text()).toContain('smp-tmp-01')
@@ -716,6 +891,7 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     const wrapper = mount(CloudDbPanel)
     await flushPromises()
 
+    await wrapper.find('[data-testid="cloud-db-tab-sync"]').trigger('click')
     expect(registeredEventCb).not.toBeNull()
     registeredEventCb?.('cloud_db_push_progress', {
       profile_id: 'bacterial',
@@ -754,6 +930,8 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     const wrapper = mount(CloudDbPanel)
     await flushPromises()
 
+    await wrapper.find('[data-testid="cloud-db-tab-sync"]').trigger('click')
+
     vi.useFakeTimers()
     try {
       await wrapper.find('[data-testid="sync-dry-run-bacterial"]').trigger('click')
@@ -786,5 +964,338 @@ describe('CloudDbPanel 云端数据库配置与连通性测试面板', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('Phase 2B/2C Tab 2 支持只读保护切换、操作员保存、策略与调度器控制、影子拉取、哈希对账与合库预检', async () => {
+    mockGetCloudDbConfigs.mockResolvedValue(createMockProfiles())
+    mockUpdateCloudDbSyncPolicy.mockImplementation(async (payload: Record<string, unknown>) => ({
+      success: true,
+      ok: true,
+      read_only_mode: typeof payload.read_only_mode === 'boolean' ? payload.read_only_mode : false,
+      operator_name: typeof payload.operator_name === 'string' ? payload.operator_name : 'LabOperatorA',
+      policy: {
+        auto_sync_enabled: true,
+        push_debounce_sec: 5,
+        pull_min_interval_sec: 60,
+        pull_max_interval_sec: 300,
+        target_mode: 'shadow',
+        daily_reconcile_enabled: true,
+      },
+      scheduler: {
+        running: true,
+        paused: false,
+        current_pull_interval_sec: 60,
+      },
+    }))
+    mockControlCloudDbScheduler.mockResolvedValue({
+      success: true,
+      ok: true,
+      action: 'trigger_now',
+      total_pushed: 3,
+      total_pulled: 5,
+      scheduler: {
+        running: true,
+        paused: false,
+        current_pull_interval_sec: 60,
+      },
+    })
+    mockPullCloudDbToLocal.mockResolvedValue({
+      success: true,
+      ok: true,
+      profile_id: 'bacterial',
+      target_mode: 'shadow',
+      upper_bound_ts: '2026-12-08 02:00:00.000',
+      pulled_count: 12,
+      deleted_count: 1,
+      reconnect_count: 0,
+      shadow_comparison: {
+        matched: true,
+        tables: {
+          bacterial_samples: { matched: true, shadow_count: 12, prod_count: 12 },
+        },
+      },
+    })
+    mockReconcileCloudDbHashes.mockResolvedValue({
+      success: true,
+      ok: true,
+      profile_id: 'bacterial',
+      target_mode: 'shadow',
+      total_cloud_rows: 100,
+      total_local_rows: 99,
+      drift_count: 1,
+      healed_count: 1,
+      checked_at: '2026-12-08T02:01:00Z',
+    })
+    mockPreflightCloudDbMerge.mockResolvedValue({
+      success: true,
+      ok: true,
+      profile_id: 'bacterial',
+      local_sample_count: 50,
+      cloud_active_sample_count: 52,
+      only_local_count: 2,
+      only_cloud_count: 4,
+      both_count: 48,
+      same_code_diff_id_conflicts: [
+        { sample_code: 'EC-26-0001', local_id: 'loc-1', cloud_id: 'cld-9' },
+      ],
+      recommended_action: 'resolve_duplicate_codes_before_sync',
+      recommendation_reason: '发现 1 组同编号不同 UUID 的样本冲突',
+    })
+
+    const CloudDbPanel = (await import('../CloudDbPanel.vue')).default
+    const wrapper = mount(CloudDbPanel)
+    await flushPromises()
+
+    await wrapper.find('[data-testid="cloud-db-tab-sync"]').trigger('click')
+
+    // 操作员保存与只读开关
+    await wrapper.find('[data-testid="sync-operator-input"]').setValue('LabOperatorA')
+    await wrapper.find('[data-testid="sync-operator-save-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockUpdateCloudDbSyncPolicy).toHaveBeenCalledWith({ operator_name: 'LabOperatorA' })
+
+    await wrapper.find('[data-testid="sync-readonly-toggle-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockUpdateCloudDbSyncPolicy).toHaveBeenCalledWith({ read_only_mode: true })
+    expect(wrapper.find('[data-testid="sync-readonly-banner"]').exists()).toBe(true)
+    expect(
+      (wrapper.find('[data-testid="sync-push-bacterial"]').element as HTMLButtonElement).disabled
+    ).toBe(true)
+
+    // 策略与调度器控制
+    await wrapper.find('[data-testid="policy-auto-sync-checkbox"]').setValue(true)
+    await wrapper.find('[data-testid="sync-policy-save-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockUpdateCloudDbSyncPolicy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        policy: expect.objectContaining({ auto_sync_enabled: true }),
+      })
+    )
+
+    await wrapper.find('[data-testid="scheduler-trigger-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockControlCloudDbScheduler).toHaveBeenCalledWith({
+      action: 'trigger_now',
+      direction: 'both',
+      profiles: ['bacterial', 'viral'],
+    })
+
+    // 影子拉取对比与实时 pull 进度事件
+    registeredEventCb?.('cloud_db_pull_progress', {
+      profile_id: 'bacterial',
+      target_mode: 'shadow',
+      stage: 'pulling',
+      current_table: 'bacterial_samples',
+      completed_tables: 3,
+      total_tables: 10,
+      pulled_count: 10,
+      deleted_count: 0,
+      percent: 30,
+      elapsed_sec: 1.2,
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="sync-pull-progress"]').text()).toContain('30%')
+
+    await wrapper.find('[data-testid="sync-pull-shadow-bacterial"]').trigger('click')
+    await flushPromises()
+    expect(mockPullCloudDbToLocal).toHaveBeenCalledWith('bacterial', {
+      target_mode: 'shadow',
+      page_size: 200,
+      reset_cursors: false,
+      compare_with_local: true,
+    })
+    expect(wrapper.find('[data-testid="sync-pull-summary"]').text()).toContain('12')
+
+    // 哈希对账
+    await wrapper.find('[data-testid="sync-reconcile-bacterial"]').trigger('click')
+    await flushPromises()
+    expect(mockReconcileCloudDbHashes).toHaveBeenCalledWith('bacterial', {
+      target_mode: 'shadow',
+      auto_heal: true,
+    })
+    expect(wrapper.find('[data-testid="sync-reconcile-summary"]').text()).toContain('100')
+
+    // 合库预检
+    await wrapper.find('[data-testid="sync-preflight-bacterial"]').trigger('click')
+    await flushPromises()
+    expect(mockPreflightCloudDbMerge).toHaveBeenCalledWith('bacterial')
+    expect(wrapper.find('[data-testid="sync-preflight-summary"]').text()).toContain('EC-26-0001')
+  })
+
+  it('Phase 2C Tab 3 展示拉取游标并支持人工冲突处置与唯一键强覆禁用守卫', async () => {
+    mockGetCloudDbConfigs.mockResolvedValue(createMockProfiles())
+    mockGetCloudDbPullStatus.mockResolvedValue({
+      success: true,
+      ok: true,
+      device_id: 'dev-03',
+      cursors: [
+        {
+          db_target: 'bacterial',
+          table_name: 'bacterial_samples',
+          last_cursor_ts: '2026-12-08 01:00:00.000',
+          last_cursor_pk: 'smp-100',
+          in_flight_active: false,
+          last_pulled_rows: 484,
+        },
+      ],
+    })
+    mockGetCloudDbSyncStatus.mockResolvedValue({
+      success: true,
+      ok: true,
+      sync_enabled: true,
+      device_id: 'dev-03',
+      outbox_counts: { pending: 1, pushed: 50, conflict: 2, failed: 0, total: 53 },
+      open_conflict_count: 2,
+      conflicts: [
+        {
+          conflict_id: 'cnf-ver-1',
+          db_target: 'bacterial',
+          table_name: 'bacterial_samples',
+          entity_id: 'smp-1',
+          conflict_type: 'version_conflict',
+          message: '版本号滞后',
+          local_sync_version: 2,
+          remote_sync_version: 5,
+          status: 'open',
+          created_at: '2026-12-08 01:10:00',
+        },
+        {
+          conflict_id: 'cnf-uniq-2',
+          db_target: 'bacterial',
+          table_name: 'bacterial_samples',
+          entity_id: 'smp-2',
+          conflict_type: 'unique_key_conflict',
+          message: '编号唯一键冲突',
+          local_sync_version: 1,
+          remote_sync_version: 2,
+          status: 'open',
+          created_at: '2026-12-08 01:12:00',
+        },
+      ],
+    })
+    mockResolveCloudDbConflict.mockResolvedValue({
+      success: true,
+      ok: true,
+      conflict_id: 'cnf-ver-1',
+      resolution: 'adopt_cloud',
+      status: 'resolved',
+    })
+
+    const CloudDbPanel = (await import('../CloudDbPanel.vue')).default
+    const wrapper = mount(CloudDbPanel)
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="cloud-db-tab-conflicts-badge"]').text()).toBe('2')
+    await wrapper.find('[data-testid="cloud-db-tab-conflicts"]').trigger('click')
+
+    const cursorsTable = wrapper.find('[data-testid="pull-cursors-table"]')
+    expect(cursorsTable.exists()).toBe(true)
+    expect(cursorsTable.text()).toContain('bacterial_samples')
+    expect(cursorsTable.text()).toContain('smp-100')
+
+    // unique_key_conflict 禁止 force_local
+    const forceBlockedBtn = wrapper.find('[data-testid="conflict-force-cnf-uniq-2"]')
+    expect((forceBlockedBtn.element as HTMLButtonElement).disabled).toBe(true)
+
+    // 填写备注并执行 adopt_cloud
+    await wrapper.find('[data-testid="conflict-note-cnf-ver-1"]').setValue('以云端主库为准')
+    await wrapper.find('[data-testid="conflict-adopt-cnf-ver-1"]').trigger('click')
+    await flushPromises()
+
+    expect(mockConfirm).toHaveBeenCalledTimes(1)
+    expect(mockResolveCloudDbConflict).toHaveBeenCalledWith('cnf-ver-1', {
+      resolution: 'adopt_cloud',
+      resolution_note: '以云端主库为准',
+      target_mode: 'production',
+    })
+  })
+
+  it('Phase 4 Tab 4 默认展示未启用待机横幅并支持初始化管理员、试登录与全局开关确认', async () => {
+    mockGetCloudDbConfigs.mockResolvedValue(createMockProfiles())
+    mockBootstrapAuthAdmin.mockResolvedValue({
+      success: true,
+      ok: true,
+      token: 'tok-admin-1',
+      user: {
+        user_id: 'u-1',
+        username: 'lab_admin',
+        display_name: '实验室管理员',
+        role: 'admin',
+        is_active: true,
+      },
+    })
+    mockAuthLogin.mockResolvedValue({
+      success: true,
+      ok: true,
+      token: 'tok-session-2',
+      user: {
+        user_id: 'u-1',
+        username: 'lab_admin',
+        display_name: '实验室管理员',
+        role: 'admin',
+        is_active: true,
+      },
+    })
+    mockAuthLogout.mockResolvedValue({ success: true, ok: true })
+    mockToggleAuthEnabled.mockResolvedValue({
+      success: true,
+      ok: true,
+      auth_enabled: true,
+    })
+
+    const CloudDbPanel = (await import('../CloudDbPanel.vue')).default
+    const wrapper = mount(CloudDbPanel)
+    await flushPromises()
+
+    await wrapper.find('[data-testid="cloud-db-tab-auth"]').trigger('click')
+
+    const standbyBanner = wrapper.find('[data-testid="auth-standby-banner"]')
+    expect(standbyBanner.exists()).toBe(true)
+    expect(standbyBanner.text()).toContain('未启用（待机中）')
+    expect(standbyBanner.text()).toContain('免登录正常运行')
+
+    // 初始化管理员表单校验与提交
+    const initForm = wrapper.find('[data-testid="auth-bootstrap-form"]')
+    expect(initForm.find('input#auth-init-username').attributes('autocomplete')).toBe('username')
+    expect(initForm.find('input#auth-init-password').attributes('autocomplete')).toBe('new-password')
+
+    await initForm.find('input#auth-init-username').setValue('lab_admin')
+    await initForm.find('input#auth-init-display-name').setValue('实验室管理员')
+    await initForm.find('input#auth-init-password').setValue('StrongPass123!')
+    await initForm.trigger('submit')
+    await flushPromises()
+
+    expect(mockBootstrapAuthAdmin).toHaveBeenCalledWith({
+      username: 'lab_admin',
+      display_name: '实验室管理员',
+      password: 'StrongPass123!',
+    })
+
+    // 账户试登录表单
+    const loginForm = wrapper.find('[data-testid="auth-login-form"]')
+    expect(loginForm.find('input#auth-login-username').attributes('autocomplete')).toBe('username')
+    expect(loginForm.find('input#auth-login-password').attributes('autocomplete')).toBe('current-password')
+
+    await loginForm.find('input#auth-login-username').setValue('lab_admin')
+    await loginForm.find('input#auth-login-password').setValue('StrongPass123!')
+    await loginForm.trigger('submit')
+    await flushPromises()
+
+    expect(mockAuthLogin).toHaveBeenCalledWith({
+      username: 'lab_admin',
+      password: 'StrongPass123!',
+    })
+    expect(wrapper.find('[data-testid="auth-current-session"]').text()).toContain('lab_admin')
+
+    // 退出试登录
+    await wrapper.find('[data-testid="auth-logout-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockAuthLogout).toHaveBeenCalledWith('tok-session-2')
+
+    // 启用全局认证开关需经过二次确认
+    await wrapper.find('[data-testid="auth-toggle-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockConfirm).toHaveBeenCalledTimes(1)
+    expect(mockToggleAuthEnabled).toHaveBeenCalledWith(true)
   })
 })

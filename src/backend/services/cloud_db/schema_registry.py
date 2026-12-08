@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Dict, Tuple
 
 SCHEMA_VERSION = "20261207_v2_1"
+AUTH_SCHEMA_VERSION = "20261208_auth_v1"
 
 
 @dataclass(frozen=True)
@@ -1215,9 +1216,113 @@ VIRAL_TABLES: Tuple[TableSpec, ...] = (
 )
 
 
+AUTH_TABLES: Tuple[TableSpec, ...] = (
+    TableSpec(
+        name="schema_migrations",
+        pk_col="version",
+        sync_enabled=False,
+        ddl=_DDL_SCHEMA_MIGRATIONS,
+        required_columns=("version", "description", "checksum", "applied_by", "applied_at"),
+        required_indexes=("PRIMARY",),
+    ),
+    TableSpec(
+        name="auth_users",
+        pk_col="id",
+        sync_enabled=False,
+        ddl="""CREATE TABLE IF NOT EXISTS `auth_users` (
+  `id` VARCHAR(64) NOT NULL COMMENT '用户 UUID',
+  `username` VARCHAR(64) NOT NULL COMMENT '登录账号名',
+  `display_name` VARCHAR(128) NOT NULL DEFAULT '' COMMENT '显示姓名',
+  `role` VARCHAR(32) NOT NULL DEFAULT 'member' COMMENT '角色: admin/member/viewer',
+  `password_hash` VARCHAR(255) NOT NULL COMMENT 'scrypt 哈希密文',
+  `password_salt` VARCHAR(64) NOT NULL COMMENT '随机盐十六进制串',
+  `is_active` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '1=启用, 0=停用',
+  `failed_attempts` INT NOT NULL DEFAULT 0 COMMENT '连续登录失败计数',
+  `locked_until` DATETIME(3) NULL DEFAULT NULL COMMENT '锁定截止 UTC 时间',
+  `last_login_at` DATETIME(3) NULL DEFAULT NULL COMMENT '最近一次成功登录 UTC 时间',
+  `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_au_username` (`username`),
+  KEY `idx_au_role_active` (`role`, `is_active`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户服务账号表';""",
+        required_columns=(
+            "id",
+            "username",
+            "display_name",
+            "role",
+            "password_hash",
+            "password_salt",
+            "is_active",
+            "failed_attempts",
+            "locked_until",
+            "last_login_at",
+            "created_at",
+            "updated_at",
+        ),
+        required_indexes=("PRIMARY", "uk_au_username", "idx_au_role_active"),
+    ),
+    TableSpec(
+        name="auth_sessions",
+        pk_col="id",
+        sync_enabled=False,
+        ddl="""CREATE TABLE IF NOT EXISTS `auth_sessions` (
+  `id` VARCHAR(64) NOT NULL COMMENT '会话 UUID',
+  `user_id` VARCHAR(64) NOT NULL COMMENT '关联 auth_users.id',
+  `token_sha256` CHAR(64) NOT NULL COMMENT '会话令牌 SHA-256 摘要（绝不存明文）',
+  `device_id` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '登录设备标识',
+  `expires_at` DATETIME(3) NOT NULL COMMENT '过期 UTC 时间',
+  `revoked_at` DATETIME(3) NULL DEFAULT NULL COMMENT '吊销 UTC 时间',
+  `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_as_token_sha256` (`token_sha256`),
+  KEY `idx_as_user_expires` (`user_id`, `expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户服务会话令牌表';""",
+        required_columns=(
+            "id",
+            "user_id",
+            "token_sha256",
+            "device_id",
+            "expires_at",
+            "revoked_at",
+            "created_at",
+        ),
+        required_indexes=("PRIMARY", "uk_as_token_sha256", "idx_as_user_expires"),
+    ),
+    TableSpec(
+        name="auth_audit_logs",
+        pk_col="id",
+        sync_enabled=False,
+        ddl="""CREATE TABLE IF NOT EXISTS `auth_audit_logs` (
+  `id` BIGINT UNSIGNED NOT NULL AUTO_RANDOM COMMENT 'TiDB 随机打散主键',
+  `username` VARCHAR(64) NOT NULL COMMENT '操作涉及账号名',
+  `user_id` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '关联 auth_users.id',
+  `action` VARCHAR(32) NOT NULL COMMENT '审计动作标识',
+  `device_id` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '客户端设备标识',
+  `detail` VARCHAR(512) NOT NULL DEFAULT '' COMMENT '脱敏审计详情',
+  `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (`id`),
+  KEY `idx_aal_user_time` (`username`, `created_at`),
+  KEY `idx_aal_action_time` (`action`, `created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户服务认证审计日志表';""",
+        required_columns=(
+            "id",
+            "username",
+            "user_id",
+            "action",
+            "device_id",
+            "detail",
+            "created_at",
+        ),
+        required_indexes=("PRIMARY", "idx_aal_user_time", "idx_aal_action_time"),
+    ),
+)
+
+
 _PROFILE_TABLE_MAP: Dict[str, Tuple[TableSpec, ...]] = {
     "bacterial": BACTERIAL_TABLES,
     "viral": VIRAL_TABLES,
+    "auth": AUTH_TABLES,
 }
 
 
@@ -1240,7 +1345,27 @@ def _compute_schema_checksum() -> str:
     return hasher.hexdigest()
 
 
+def _compute_auth_schema_checksum() -> str:
+    hasher = hashlib.sha256()
+    hasher.update(AUTH_SCHEMA_VERSION.encode("utf-8"))
+    for spec in AUTH_TABLES:
+        hasher.update(f"\n-- auth.{spec.name}\n".encode("utf-8"))
+        hasher.update(spec.ddl.encode("utf-8"))
+    return hasher.hexdigest()
+
+
 SCHEMA_CHECKSUM: str = _compute_schema_checksum()
+AUTH_SCHEMA_CHECKSUM: str = _compute_auth_schema_checksum()
+
+
+def get_schema_meta(profile_id: str) -> Tuple[str, str]:
+    """根据云端数据库槽位标识返回对应的 (schema_version, schema_checksum)。"""
+    pid = str(profile_id or "").strip().lower()
+    if pid not in _PROFILE_TABLE_MAP:
+        raise ValueError(f"不支持的云端数据库槽位 profile_id: {profile_id}")
+    if pid == "auth":
+        return AUTH_SCHEMA_VERSION, AUTH_SCHEMA_CHECKSUM
+    return SCHEMA_VERSION, SCHEMA_CHECKSUM
 
 
 def _build_sync_table_registry() -> Dict[Tuple[str, str], Dict[str, object]]:

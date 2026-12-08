@@ -3,7 +3,7 @@
 设置页云端数据库配置、隔离密钥存储与只读连通性诊断服务。
 
 职责边界：
-- 仅管理各预设云库槽位（如 viral、bacterial）的连接参数、连接池策略与只读探活；
+- 仅管理各预设云库槽位（如 viral、bacterial、auth）的连接参数、连接池策略与只读探活；
 - 密码独立存放于 `<PROJECT_ROOT>/storage/cloud_db/.cloud_db_secrets.json`，普通配置与对外返回严格脱敏；
 - 不涉及任何云库业务表结构创建或数据同步逻辑。
 """
@@ -33,7 +33,7 @@ SECRET_STORE_REL_PATH = "storage/cloud_db/.cloud_db_secrets.json"
 
 ALLOWED_PROVIDERS = ("tidb_cloud", "mysql")
 ALLOWED_SSL_MODES = ("verify_identity", "verify_ca", "tls_no_verify", "disabled")
-PROFILE_ORDER = ("viral", "bacterial")
+PROFILE_ORDER = ("viral", "bacterial", "auth")
 
 DEFAULT_PROFILE_SPECS: Dict[str, Dict[str, Any]] = {
     "viral": {
@@ -47,6 +47,13 @@ DEFAULT_PROFILE_SPECS: Dict[str, Dict[str, Any]] = {
         "profile_id": "bacterial",
         "display_name": "细菌云数据库",
         "suggested_database": "biobank_bacterial",
+        "provider": "tidb_cloud",
+        "default_port": 4000,
+    },
+    "auth": {
+        "profile_id": "auth",
+        "display_name": "用户服务云数据库",
+        "suggested_database": "biobank_auth",
         "provider": "tidb_cloud",
         "default_port": 4000,
     },

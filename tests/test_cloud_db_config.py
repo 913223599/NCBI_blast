@@ -38,9 +38,13 @@ def test_default_profiles_are_empty_and_safe(tmp_path: Path):
     assert res["secret_store_rel"] == "storage/cloud_db/.cloud_db_secrets.json"
 
     profiles = {item["profile_id"]: item for item in res["profiles"]}
-    assert set(profiles.keys()) == {"viral", "bacterial"}
+    assert set(profiles.keys()) == {"viral", "bacterial", "auth"}
 
-    for pid, expected_db in (("viral", "biobank_viral"), ("bacterial", "biobank_bacterial")):
+    for pid, expected_db in (
+        ("viral", "biobank_viral"),
+        ("bacterial", "biobank_bacterial"),
+        ("auth", "biobank_auth"),
+    ):
         item = profiles[pid]
         assert item["enabled"] is False
         assert item["provider"] == "tidb_cloud"
@@ -304,7 +308,9 @@ def test_settings_cloud_db_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert resp_list.status_code == 200
     body_list = resp_list.json()
     assert body_list["success"] is True
-    assert len(body_list["profiles"]) == 2
+    assert len(body_list["profiles"]) == 3
+    profile_ids = [item["profile_id"] for item in body_list["profiles"]]
+    assert profile_ids == ["viral", "bacterial", "auth"]
 
     resp_save = client.post(
         "/api/settings/cloud_databases/viral",

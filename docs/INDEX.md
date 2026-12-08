@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 47 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 48 份子文档）。
 
 ## 目录结构
 
@@ -70,6 +70,7 @@ docs/
 - [records/engineering/cloud_db_phase2a_shadow_push.md](records/engineering/cloud_db_phase2a_shadow_push.md) — TiDB Cloud 单集群双库 Phase 2A 单向影子推送与巡检缺表引导研发记录
 - [records/engineering/cloud_db_phase2b_pull_engine.md](records/engineering/cloud_db_phase2b_pull_engine.md) — TiDB Cloud 单集群双库 Phase 2B 云->本地只读拉取、无损落库与影子验证研发记录
 - [records/engineering/cloud_db_phase2c_and_realtime_sync.md](records/engineering/cloud_db_phase2c_and_realtime_sync.md) — TiDB Cloud Phase 2C 双向自愈、业务实时写钩子与 Phase 3A/3B 对账研发记录
+- [records/engineering/cloud_db_auth_and_ui_refactor.md](records/engineering/cloud_db_auth_and_ui_refactor.md) — 云端用户服务集群、默认待机账户密码登录与四标签云数据库设置页重构留档
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 

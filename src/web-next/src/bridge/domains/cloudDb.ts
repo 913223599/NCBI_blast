@@ -1,11 +1,12 @@
 /**
- * 桥接域模块：设置页云端数据库配置与只读连通性检测
+ * 桥接域模块：设置页云端数据库配置、表结构迁移、同步调度、冲突处置与认证服务
  */
 import { apiDelete, apiGet, apiPost } from '../httpClient'
 
-export type CloudDbProfileId = 'viral' | 'bacterial'
+export type CloudDbProfileId = 'viral' | 'bacterial' | 'auth'
 export type CloudDbProvider = 'tidb_cloud' | 'mysql'
 export type CloudDbSslMode = 'verify_identity' | 'verify_ca' | 'tls_no_verify' | 'disabled'
+export type CloudDbTargetMode = 'shadow' | 'production'
 
 export interface CloudDbTestResult {
   success?: boolean
@@ -312,6 +313,355 @@ export interface CloudDbPushProgressEvent {
   elapsed_sec: number
 }
 
+// ─── Phase 2B: 云->本地拉取游标与影子对比 ──────────────────────────
+
+export interface CloudDbPullCursorItem {
+  device_id?: string
+  db_target: string
+  table_name: string
+  last_cursor_ts?: string
+  last_cursor_pk?: string
+  in_flight_upper_bound_ts?: string
+  in_flight_page_ts?: string
+  in_flight_page_pk?: string
+  in_flight_active?: boolean
+  last_pulled_rows?: number
+  updated_at?: string
+}
+
+export interface CloudDbShadowTableDiff {
+  matched: boolean
+  shadow_count: number
+  prod_count: number
+  only_in_shadow?: string[]
+  only_in_prod?: string[]
+  mismatched_ids?: string[]
+}
+
+export interface CloudDbShadowComparison {
+  success?: boolean
+  ok?: boolean
+  profile_id?: CloudDbProfileId | string
+  matched: boolean
+  tables?: Record<string, CloudDbShadowTableDiff>
+}
+
+export interface CloudDbPullPayload {
+  target_mode?: CloudDbTargetMode
+  page_size?: number
+  reset_cursors?: boolean
+  compare_with_local?: boolean
+}
+
+export interface CloudDbPullTableBreakdownItem {
+  pulled?: number
+  deleted?: number
+  pages?: number
+  cursor_ts?: string
+  cursor_pk?: string
+}
+
+export interface CloudDbPullResult {
+  success: boolean
+  ok: boolean
+  profile_id: CloudDbProfileId | string
+  target_mode?: CloudDbTargetMode | string
+  upper_bound_ts?: string
+  pulled_count?: number
+  deleted_count?: number
+  reconnect_count?: number
+  table_breakdown?: Record<string, CloudDbPullTableBreakdownItem>
+  shadow_comparison?: CloudDbShadowComparison
+  checked_at?: string
+  error_code?: string
+  error?: string
+}
+
+export interface CloudDbPullStatusResult {
+  success: boolean
+  ok: boolean
+  device_id?: string
+  cursors: CloudDbPullCursorItem[]
+  last_pull_summaries?: Record<string, CloudDbPullResult | null>
+  error?: string
+}
+
+export interface CloudDbPullProgressEvent {
+  profile_id: CloudDbProfileId | string
+  target_mode: CloudDbTargetMode | string
+  stage: 'scanning' | 'pulling' | 'done' | 'error' | string
+  current_table: string
+  completed_tables: number
+  total_tables: number
+  pulled_count: number
+  deleted_count: number
+  percent: number
+  elapsed_sec: number
+}
+
+// ─── Phase 2C: 自动同步策略、调度器、哈希对账、冲突处置与合库预检 ───
+
+export interface CloudDbAutoSyncPolicy {
+  auto_sync_enabled: boolean
+  push_debounce_sec: number
+  pull_min_interval_sec: number
+  pull_max_interval_sec: number
+  target_mode: CloudDbTargetMode
+  daily_reconcile_enabled: boolean
+}
+
+export interface CloudDbSchedulerStatus {
+  success?: boolean
+  ok?: boolean
+  running: boolean
+  paused: boolean
+  policy?: CloudDbAutoSyncPolicy
+  sync_enabled?: boolean
+  read_only_mode?: boolean
+  current_pull_interval_sec: number
+  last_push_at?: string | null
+  last_pull_at?: string | null
+  last_reconcile_at?: string | null
+  pending_debounce_targets?: string[]
+  last_error?: string | null
+  error?: string
+}
+
+export interface CloudDbSyncPolicyPayload {
+  operator_name?: string
+  read_only_mode?: boolean
+  policy?: Partial<CloudDbAutoSyncPolicy>
+}
+
+export interface CloudDbReconcileTableDigest {
+  cloud_active_rows?: number
+  local_active_rows?: number
+  drift_count?: number
+  healed_count?: number
+  missing_local_ids?: string[]
+  stale_version_ids?: string[]
+  unpropagated_delete_ids?: string[]
+}
+
+export interface CloudDbReconcilePayload {
+  target_mode?: CloudDbTargetMode
+  auto_heal?: boolean
+}
+
+export interface CloudDbReconcileResult {
+  success: boolean
+  ok: boolean
+  profile_id: CloudDbProfileId | string
+  target_mode?: CloudDbTargetMode | string
+  auto_heal?: boolean
+  total_cloud_rows?: number
+  total_local_rows?: number
+  drift_count?: number
+  healed_count?: number
+  reconnect_count?: number
+  table_digests?: Record<string, CloudDbReconcileTableDigest>
+  checked_at?: string
+  error_code?: string
+  error?: string
+}
+
+export interface CloudDbSyncPolicyResult {
+  success: boolean
+  ok: boolean
+  read_only_mode: boolean
+  operator_name: string
+  policy: CloudDbAutoSyncPolicy
+  last_reconcile_summaries?: Record<string, CloudDbReconcileResult | null>
+  scheduler?: CloudDbSchedulerStatus
+  error?: string
+}
+
+export type CloudDbSchedulerControlAction = 'pause' | 'resume' | 'trigger_now'
+
+export interface CloudDbSchedulerControlPayload {
+  action: CloudDbSchedulerControlAction
+  direction?: 'push' | 'pull' | 'both'
+  profiles?: string[]
+}
+
+export interface CloudDbSchedulerControlResult {
+  success: boolean
+  ok: boolean
+  action?: string
+  direction?: string
+  profiles?: string[]
+  sync_enabled?: boolean
+  read_only_mode?: boolean
+  push_skipped_reason?: string
+  pull_skipped_reason?: string
+  total_pushed?: number
+  total_pulled?: number
+  total_deleted?: number
+  current_pull_interval_sec?: number
+  last_error?: string | null
+  scheduler?: CloudDbSchedulerStatus
+  error_code?: string
+  error?: string
+}
+
+export type CloudDbConflictResolution = 'adopt_cloud' | 'force_local' | 'dismiss'
+
+export interface CloudDbResolveConflictPayload {
+  resolution: CloudDbConflictResolution
+  resolution_note?: string
+  target_mode?: CloudDbTargetMode
+}
+
+export interface CloudDbResolveConflictResult {
+  success: boolean
+  ok: boolean
+  conflict_id: string
+  db_target?: string
+  table_name?: string
+  entity_id?: string
+  resolution?: CloudDbConflictResolution
+  status?: string
+  adopted_remote_row?: boolean
+  cleaned_local_draft?: boolean
+  requeued_outbox_count?: number
+  cleared_outbox_count?: number
+  error_code?: string
+  error?: string
+}
+
+export interface CloudDbPreflightConflictItem {
+  sample_code: string
+  local_id: string
+  cloud_id: string
+  cloud_sync_version?: number
+}
+
+export interface CloudDbPreflightMergeResult {
+  success: boolean
+  ok: boolean
+  profile_id: CloudDbProfileId | string
+  samples_table?: string
+  local_sample_count?: number
+  local_freezer_count?: number
+  cloud_active_sample_count?: number
+  cloud_deleted_sample_count?: number
+  only_local_count?: number
+  only_cloud_count?: number
+  both_count?: number
+  same_code_diff_id_conflicts?: CloudDbPreflightConflictItem[]
+  recommended_action?: string
+  recommendation_reason?: string
+  checked_at?: string
+  error_code?: string
+  error?: string
+}
+
+// ─── Auth 域（默认待机） ──────────────────────────────────────────
+
+export type CloudDbAuthRole = 'admin' | 'member' | 'viewer' | string
+
+export interface CloudDbAuthUser {
+  id?: string
+  user_id?: string
+  username: string
+  display_name?: string
+  role: CloudDbAuthRole
+  is_active: boolean
+  last_login_at?: string | null
+  created_at?: string
+}
+
+export interface CloudDbAuthStatusResult {
+  success: boolean
+  ok?: boolean
+  auth_enabled: boolean
+  initialized?: boolean
+  admin_initialized?: boolean
+  admin_exists?: boolean
+  has_admin?: boolean
+  profile_configured?: boolean
+  cluster_configured?: boolean
+  schema_ready?: boolean
+  user_count?: number
+  probe_error?: string
+  error_code?: string
+  error?: string
+}
+
+export interface CloudDbAuthToggleResult {
+  success: boolean
+  ok?: boolean
+  auth_enabled: boolean
+  error_code?: string
+  error?: string
+}
+
+export interface CloudDbAuthBootstrapAdminPayload {
+  username: string
+  password: string
+  display_name?: string
+}
+
+export interface CloudDbAuthLoginPayload {
+  username: string
+  password: string
+}
+
+export interface CloudDbAuthSessionResult {
+  success: boolean
+  ok?: boolean
+  token?: string
+  access_token?: string
+  expires_at?: string
+  user?: CloudDbAuthUser
+  error_code?: string
+  error?: string
+}
+
+export interface CloudDbAuthMeResult {
+  success: boolean
+  ok?: boolean
+  authenticated?: boolean
+  user?: CloudDbAuthUser
+  error_code?: string
+  error?: string
+}
+
+export interface CloudDbAuthChangePasswordPayload {
+  username: string
+  old_password: string
+  new_password: string
+  token?: string
+}
+
+export interface CloudDbAuthUsersListResult {
+  success: boolean
+  ok?: boolean
+  users: CloudDbAuthUser[]
+  error_code?: string
+  error?: string
+}
+
+export interface CloudDbAuthCreateUserPayload {
+  username: string
+  password: string
+  display_name?: string
+  role: CloudDbAuthRole
+}
+
+export interface CloudDbAuthUserMutationResult {
+  success: boolean
+  ok?: boolean
+  user?: CloudDbAuthUser
+  error_code?: string
+  error?: string
+}
+
+function buildBearerHeaders(token?: string): Record<string, string> | undefined {
+  const cleaned = token?.trim()
+  return cleaned ? { Authorization: `Bearer ${cleaned}` } : undefined
+}
+
 export const cloudDbDomain = {
   async get_cloud_db_configs(): Promise<CloudDbListResponse> {
     return apiGet<CloudDbListResponse>('/api/settings/cloud_databases')
@@ -392,6 +742,157 @@ export const cloudDbDomain = {
       `/api/settings/cloud_databases/${encodeURIComponent(profileId)}/push`,
       payload ?? {},
       { timeoutMs: 180000 }
+    )
+  },
+
+  // ─── Phase 2B ────────────────────────────────────────────────
+
+  async get_cloud_db_pull_status(): Promise<CloudDbPullStatusResult> {
+    return apiGet<CloudDbPullStatusResult>('/api/settings/cloud_databases/pull/status')
+  },
+
+  async pull_cloud_db_to_local(
+    profileId: CloudDbProfileId,
+    payload?: CloudDbPullPayload
+  ): Promise<CloudDbPullResult> {
+    return apiPost<CloudDbPullResult>(
+      `/api/settings/cloud_databases/${encodeURIComponent(profileId)}/pull`,
+      payload ?? {},
+      { timeoutMs: 180000 }
+    )
+  },
+
+  // ─── Phase 2C ────────────────────────────────────────────────
+
+  async get_cloud_db_sync_policy(): Promise<CloudDbSyncPolicyResult> {
+    return apiGet<CloudDbSyncPolicyResult>('/api/settings/cloud_databases/sync/policy')
+  },
+
+  async update_cloud_db_sync_policy(
+    payload: CloudDbSyncPolicyPayload
+  ): Promise<CloudDbSyncPolicyResult> {
+    return apiPost<CloudDbSyncPolicyResult>(
+      '/api/settings/cloud_databases/sync/policy',
+      payload
+    )
+  },
+
+  async get_cloud_db_scheduler_status(): Promise<CloudDbSchedulerStatus> {
+    return apiGet<CloudDbSchedulerStatus>(
+      '/api/settings/cloud_databases/sync/scheduler/status'
+    )
+  },
+
+  async control_cloud_db_scheduler(
+    payload: CloudDbSchedulerControlPayload
+  ): Promise<CloudDbSchedulerControlResult> {
+    return apiPost<CloudDbSchedulerControlResult>(
+      '/api/settings/cloud_databases/sync/scheduler/control',
+      payload
+    )
+  },
+
+  async reconcile_cloud_db_hashes(
+    profileId: CloudDbProfileId,
+    payload?: CloudDbReconcilePayload
+  ): Promise<CloudDbReconcileResult> {
+    return apiPost<CloudDbReconcileResult>(
+      `/api/settings/cloud_databases/${encodeURIComponent(profileId)}/reconcile`,
+      payload ?? {},
+      { timeoutMs: 180000 }
+    )
+  },
+
+  async resolve_cloud_db_conflict(
+    conflictId: string,
+    payload: CloudDbResolveConflictPayload
+  ): Promise<CloudDbResolveConflictResult> {
+    return apiPost<CloudDbResolveConflictResult>(
+      `/api/settings/cloud_databases/conflicts/${encodeURIComponent(conflictId)}/resolve`,
+      payload
+    )
+  },
+
+  async preflight_cloud_db_merge(
+    profileId: CloudDbProfileId
+  ): Promise<CloudDbPreflightMergeResult> {
+    return apiGet<CloudDbPreflightMergeResult>(
+      `/api/settings/cloud_databases/${encodeURIComponent(profileId)}/preflight_merge`,
+      { timeoutMs: 120000 }
+    )
+  },
+
+  // ─── Auth 域（默认待机） ─────────────────────────────────────
+
+  async get_auth_status(): Promise<CloudDbAuthStatusResult> {
+    return apiGet<CloudDbAuthStatusResult>('/api/auth/status')
+  },
+
+  async toggle_auth_enabled(enabled: boolean): Promise<CloudDbAuthToggleResult> {
+    return apiPost<CloudDbAuthToggleResult>('/api/auth/toggle', { enabled })
+  },
+
+  async bootstrap_auth_admin(
+    payload: CloudDbAuthBootstrapAdminPayload
+  ): Promise<CloudDbAuthSessionResult> {
+    return apiPost<CloudDbAuthSessionResult>('/api/auth/bootstrap_admin', payload)
+  },
+
+  async auth_login(payload: CloudDbAuthLoginPayload): Promise<CloudDbAuthSessionResult> {
+    return apiPost<CloudDbAuthSessionResult>('/api/auth/login', payload)
+  },
+
+  async auth_logout(token?: string): Promise<{ success: boolean; ok?: boolean; error?: string }> {
+    return apiPost<{ success: boolean; ok?: boolean; error?: string }>(
+      '/api/auth/logout',
+      token ? { token } : {},
+      { headers: buildBearerHeaders(token) }
+    )
+  },
+
+  async get_auth_me(token: string): Promise<CloudDbAuthMeResult> {
+    return apiGet<CloudDbAuthMeResult>(
+      `/api/auth/me?token=${encodeURIComponent(token)}`,
+      { headers: buildBearerHeaders(token) }
+    )
+  },
+
+  async change_auth_password(
+    payload: CloudDbAuthChangePasswordPayload,
+    token?: string
+  ): Promise<{ success: boolean; ok?: boolean; error?: string }> {
+    const authToken = token || payload.token
+    return apiPost<{ success: boolean; ok?: boolean; error?: string }>(
+      '/api/auth/change_password',
+      payload,
+      { headers: buildBearerHeaders(authToken) }
+    )
+  },
+
+  async list_auth_users(token?: string): Promise<CloudDbAuthUsersListResult> {
+    return apiGet<CloudDbAuthUsersListResult>('/api/auth/users', {
+      headers: buildBearerHeaders(token),
+    })
+  },
+
+  async create_auth_user(
+    payload: CloudDbAuthCreateUserPayload,
+    token?: string
+  ): Promise<CloudDbAuthUserMutationResult> {
+    return apiPost<CloudDbAuthUserMutationResult>('/api/auth/users', payload, {
+      headers: buildBearerHeaders(token),
+    })
+  },
+
+  async set_auth_user_active(
+    userId: string,
+    isActive: boolean,
+    token?: string
+  ): Promise<CloudDbAuthUserMutationResult> {
+    return apiPost<CloudDbAuthUserMutationResult>(
+      `/api/auth/users/${encodeURIComponent(userId)}/active`,
+      { is_active: isActive },
+      { headers: buildBearerHeaders(token) }
     )
   },
 }

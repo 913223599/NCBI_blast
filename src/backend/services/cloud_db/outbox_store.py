@@ -243,6 +243,45 @@ def set_sync_enabled(
     }
 
 
+def get_auth_enabled(db_path: Optional[Union[str, Path]] = None) -> bool:
+    """读取本地账户密码登录门禁开关状态（默认 False）。"""
+    with closing(_open_conn(db_path)) as conn:
+        _create_tables_on_conn(conn)
+        row = conn.execute(
+            "SELECT state_value FROM cloud_sync_state WHERE state_key = 'auth_enabled'"
+        ).fetchone()
+        conn.commit()
+        if row is None:
+            return False
+        return str(row[0] or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def set_auth_enabled(
+    enabled: bool,
+    db_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """设置本地账户密码登录门禁开关并持久化保存。"""
+    flag = bool(enabled)
+    now = _utc_now_iso()
+    with closing(_open_conn(db_path)) as conn:
+        _create_tables_on_conn(conn)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO cloud_sync_state (state_key, state_value, updated_at)
+            VALUES ('auth_enabled', ?, ?)
+            """,
+            ("1" if flag else "0", now),
+        )
+        dev_id = _get_or_create_device_id(conn)
+        conn.commit()
+    return {
+        "success": True,
+        "ok": True,
+        "auth_enabled": flag,
+        "device_id": dev_id,
+    }
+
+
 def _validate_target(db_target: str) -> str:
     target = str(db_target or "").strip().lower()
     if target not in _VALID_TARGETS:

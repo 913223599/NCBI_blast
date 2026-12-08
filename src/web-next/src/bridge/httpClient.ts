@@ -30,9 +30,26 @@ if (typeof window !== 'undefined') {
   }
 }
 
-export async function apiGet<T = any>(endpoint: string): Promise<T> {
+export interface ApiRequestOptions {
+  timeoutMs?: number
+  headers?: Record<string, string>
+}
+
+export async function apiGet<T = any>(endpoint: string, options?: ApiRequestOptions): Promise<T> {
+  const timeoutMs = options?.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : 0
+  const controller = timeoutMs > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null
+  const timer =
+    controller !== null
+      ? setTimeout(() => {
+          controller.abort()
+        }, timeoutMs)
+      : null
+
   try {
-    const response = await fetch(`${API_BASE}${endpoint}`)
+    const response = await fetch(`${API_BASE}${endpoint}`, {
+      headers: options?.headers ? { ...options.headers } : undefined,
+      signal: controller ? controller.signal : undefined,
+    })
     if (!response.ok) return { success: false, error: `HTTP ${response.status}`, status: response.status } as T
 
     const contentType = response.headers.get('content-type')
@@ -41,14 +58,23 @@ export async function apiGet<T = any>(endpoint: string): Promise<T> {
     }
     return { success: true, text: await response.text() } as T
   } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      const timeoutSec = Math.round(timeoutMs / 1000)
+      return {
+        success: false,
+        error: `请求超时（超过 ${timeoutSec} 秒），请稍后刷新重试。`,
+      } as T
+    }
     bridgeLog.error(`GET ${endpoint} 失败:`, err)
     return { success: false, error: String(err) } as T
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer)
+    }
   }
 }
 
-export interface ApiPostOptions {
-  timeoutMs?: number
-}
+export type ApiPostOptions = ApiRequestOptions
 
 export async function apiPost<T = any>(
   endpoint: string,
@@ -70,8 +96,9 @@ export async function apiPost<T = any>(
       headers: {
         'Content-Type': 'application/json',
         'X-Client-ID': MY_CLIENT_ID,
+        ...(options?.headers ?? {}),
       },
-      body: body ? JSON.stringify(body) : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: controller ? controller.signal : undefined,
     })
 

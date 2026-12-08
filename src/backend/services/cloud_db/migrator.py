@@ -18,9 +18,8 @@ import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.backend.services.cloud_db.schema_registry import (
-    SCHEMA_CHECKSUM,
-    SCHEMA_VERSION,
     TableSpec,
+    get_schema_meta,
     get_tables_for_profile,
 )
 from src.backend.services.cloud_db_config_service import (
@@ -32,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 _SAFE_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _MIGRATION_DESCRIPTION = "Phase 1 TiDB single-cluster dual-database baseline schema (v2.1)"
+_AUTH_MIGRATION_DESCRIPTION = "Phase 3 TiDB auth service baseline schema (auth_v1)"
 
 
 def _validate_database_name(database: str) -> str:
@@ -287,7 +287,8 @@ def _collect_schema_state(
     )
     applied_migrations = _fetch_applied_migrations(cursor, existing_tables)
     schema_ready = not missing_tables and not missing_columns and not missing_indexes
-    current_applied = any(item["version"] == SCHEMA_VERSION for item in applied_migrations)
+    schema_version, _ = get_schema_meta(profile_id)
+    current_applied = any(item["version"] == schema_version for item in applied_migrations)
 
     return {
         "schema_exists": True,
@@ -301,17 +302,23 @@ def _collect_schema_state(
     }
 
 
-def _record_migration_if_needed(cursor: Any, applied_by: str) -> bool:
+def _record_migration_if_needed(
+    cursor: Any,
+    applied_by: str,
+    profile_id: str = "bacterial",
+) -> bool:
+    schema_version, schema_checksum = get_schema_meta(profile_id)
+    desc = _AUTH_MIGRATION_DESCRIPTION if profile_id == "auth" else _MIGRATION_DESCRIPTION
     cursor.execute(
         "SELECT version, checksum FROM `schema_migrations` WHERE version = %s",
-        (SCHEMA_VERSION,),
+        (schema_version,),
     )
     if cursor.fetchone() is not None:
         return False
     cursor.execute(
         "INSERT INTO `schema_migrations` (version, description, checksum, applied_by) "
         "VALUES (%s, %s, %s, %s)",
-        (SCHEMA_VERSION, _MIGRATION_DESCRIPTION, SCHEMA_CHECKSUM, applied_by),
+        (schema_version, desc, schema_checksum, applied_by),
     )
     return True
 
@@ -321,27 +328,44 @@ def _serialize_explain_rows(rows: List[Tuple[Any, ...]]) -> List[str]:
 
 
 def _run_explain_checks(cursor: Any, profile_id: str) -> List[Dict[str, Any]]:
-    main_table = "bacterial_samples" if profile_id == "bacterial" else "viral_samples"
-    expected_sample_uk = (
-        "uk_bs_active_sample_code" if profile_id == "bacterial" else "uk_vs_active_sample_code"
-    )
-    expected_slot_uk = (
-        "uk_bsso_active_slot" if profile_id == "bacterial" else "uk_vsso_active_slot"
-    )
-    queries = (
-        (
-            main_table,
-            "active_sample_code",
-            expected_sample_uk,
-            f"EXPLAIN SELECT id, sample_code FROM `{main_table}` WHERE active_sample_code = 'QDBA0001'",
-        ),
-        (
-            "sample_slot_occupancies",
-            "active_slot_key",
-            expected_slot_uk,
-            "EXPLAIN SELECT id, sample_id FROM `sample_slot_occupancies` WHERE active_slot_key = 'QDBA-AE#061'",
-        ),
-    )
+    if profile_id == "auth":
+        queries: Tuple[Tuple[str, str, str, str], ...] = (
+            (
+                "auth_users",
+                "username",
+                "uk_au_username",
+                "EXPLAIN SELECT id, username FROM `auth_users` WHERE username = 'admin'",
+            ),
+            (
+                "auth_sessions",
+                "token_sha256",
+                "uk_as_token_sha256",
+                "EXPLAIN SELECT id, user_id FROM `auth_sessions` "
+                "WHERE token_sha256 = '0000000000000000000000000000000000000000000000000000000000000000'",
+            ),
+        )
+    else:
+        main_table = "bacterial_samples" if profile_id == "bacterial" else "viral_samples"
+        expected_sample_uk = (
+            "uk_bs_active_sample_code" if profile_id == "bacterial" else "uk_vs_active_sample_code"
+        )
+        expected_slot_uk = (
+            "uk_bsso_active_slot" if profile_id == "bacterial" else "uk_vsso_active_slot"
+        )
+        queries = (
+            (
+                main_table,
+                "active_sample_code",
+                expected_sample_uk,
+                f"EXPLAIN SELECT id, sample_code FROM `{main_table}` WHERE active_sample_code = 'QDBA0001'",
+            ),
+            (
+                "sample_slot_occupancies",
+                "active_slot_key",
+                expected_slot_uk,
+                "EXPLAIN SELECT id, sample_id FROM `sample_slot_occupancies` WHERE active_slot_key = 'QDBA-AE#061'",
+            ),
+        )
     results: List[Dict[str, Any]] = []
     for table_name, col_name, expected_index, sql in queries:
         cursor.execute(sql)
@@ -398,6 +422,7 @@ def inspect_schema(
     finally:
         conn.close()
 
+    schema_version, schema_checksum = get_schema_meta(pid)
     return {
         "success": True,
         "ok": True,
@@ -405,8 +430,8 @@ def inspect_schema(
         "database": database,
         "server_version": server_version,
         "is_tidb": is_tidb,
-        "schema_version": SCHEMA_VERSION,
-        "schema_checksum": SCHEMA_CHECKSUM,
+        "schema_version": schema_version,
+        "schema_checksum": schema_checksum,
         **state,
     }
 
@@ -435,6 +460,7 @@ def apply_migrations(
 
     database = str(effective["database"])
     tables = get_tables_for_profile(pid)
+    schema_version, schema_checksum = get_schema_meta(pid)
     table_map = {spec.name: spec for spec in tables}
 
     try:
@@ -469,8 +495,8 @@ def apply_migrations(
                     "database": database,
                     "server_version": server_version,
                     "is_tidb": is_tidb,
-                    "schema_version": SCHEMA_VERSION,
-                    "schema_checksum": SCHEMA_CHECKSUM,
+                    "schema_version": schema_version,
+                    "schema_checksum": schema_checksum,
                     "planned_tables": planned_tables,
                     "planned_statements": planned_statements,
                     "applied_tables": [],
@@ -492,7 +518,7 @@ def apply_migrations(
                 applied_tables.append(table_name)
 
             migration_recorded = _record_migration_if_needed(
-                cur, f"{effective['username']}@migrator"
+                cur, f"{effective['username']}@migrator", pid
             )
             post_state = _collect_schema_state(conn, cur, pid, database)
             explain_checks = (
@@ -514,8 +540,8 @@ def apply_migrations(
         "database": database,
         "server_version": server_version,
         "is_tidb": is_tidb,
-        "schema_version": SCHEMA_VERSION,
-        "schema_checksum": SCHEMA_CHECKSUM,
+        "schema_version": schema_version,
+        "schema_checksum": schema_checksum,
         "planned_tables": planned_tables,
         "planned_statements": planned_statements,
         "applied_tables": applied_tables,
