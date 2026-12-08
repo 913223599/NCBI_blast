@@ -250,6 +250,17 @@ async def _start_core_engines_and_queues(app: FastAPI, bg_tasks: set[asyncio.Tas
     except Exception as exc:
         logger.error(f"Biobank 定期同步调度器启动失败: {exc}")
 
+    try:
+        from .services.cloud_db import write_hooks
+        from .services.cloud_db.sync_scheduler import get_cloud_db_sync_scheduler
+
+        cloud_scheduler = get_cloud_db_sync_scheduler()
+        cloud_scheduler.set_event_notifier(broadcaster.broadcast_sync)
+        write_hooks.register_local_write_listener(cloud_scheduler.notify_local_write)
+        cloud_scheduler.start()
+    except Exception as exc:
+        logger.error(f"CloudDB 同步调度器启动失败: {exc}")
+
 
 def _init_lan_and_wsl(app: FastAPI) -> None:
     try:
@@ -327,6 +338,16 @@ async def _shutdown_runtime_services(bg_tasks: set[asyncio.Task]) -> None:
         await get_biobank_sync_scheduler().stop()
     except Exception as exc:
         logger.debug("停止 Biobank 定期同步调度器失败: %s", exc)
+
+    try:
+        from .services.cloud_db import write_hooks
+        from .services.cloud_db.sync_scheduler import get_cloud_db_sync_scheduler
+
+        cloud_scheduler = get_cloud_db_sync_scheduler()
+        write_hooks.unregister_local_write_listener(cloud_scheduler.notify_local_write)
+        cloud_scheduler.stop(timeout_sec=3.0)
+    except Exception as exc:
+        logger.debug("停止 CloudDB 同步调度器失败: %s", exc)
 
     _clear_biobank_browser_sessions_safely("shutdown")
 

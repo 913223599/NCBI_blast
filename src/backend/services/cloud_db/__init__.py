@@ -3,8 +3,14 @@
 
 from __future__ import annotations
 
+from src.backend.services.cloud_db.conflict_resolver import (
+    preflight_production_merge,
+    resolve_conflict,
+)
 from src.backend.services.cloud_db.migrator import apply_migrations, inspect_schema
 from src.backend.services.cloud_db.pull_engine import pull_cloud_to_local
+from src.backend.services.cloud_db.push_engine import push_outbox_to_cloud
+from src.backend.services.cloud_db.reconciler import run_hash_reconciliation
 from src.backend.services.cloud_db.schema_registry import (
     BACTERIAL_TABLES,
     SCHEMA_CHECKSUM,
@@ -14,6 +20,12 @@ from src.backend.services.cloud_db.schema_registry import (
     TableSpec,
     get_tables_for_profile,
 )
+from src.backend.services.cloud_db.sync_scheduler import get_cloud_db_sync_scheduler
+from src.backend.services.cloud_db.tencent_reconciler import (
+    aggregate_phage_host_matrix,
+    reconcile_sheet_rows_with_db,
+    validate_writeback_plan,
+)
 
 __all__ = [
     "BACTERIAL_TABLES",
@@ -22,8 +34,16 @@ __all__ = [
     "SYNC_TABLE_REGISTRY",
     "TableSpec",
     "VIRAL_TABLES",
+    "aggregate_phage_host_matrix",
     "apply_migrations",
+    "get_cloud_db_sync_scheduler",
     "get_tables_for_profile",
     "inspect_schema",
+    "preflight_production_merge",
     "pull_cloud_to_local",
+    "push_outbox_to_cloud",
+    "reconcile_sheet_rows_with_db",
+    "resolve_conflict",
+    "run_hash_reconciliation",
+    "validate_writeback_plan",
 ]

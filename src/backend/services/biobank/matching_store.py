@@ -302,17 +302,50 @@ class MatchingStore:
                     now,
                 ),
             )
+            panel_row = conn.execute("SELECT * FROM matching_panels WHERE id = ?", (panel_id,)).fetchone()
+            targets: List[str] = []
+            if panel_row is not None:
+                from src.backend.services.cloud_db import write_hooks
+
+                targets = write_hooks.record_panel_upsert_in_tx(conn, dict(panel_row))
             conn.commit()
+        if targets:
+            from src.backend.services.cloud_db import write_hooks
+
+            write_hooks.emit_after_commit(targets)
 
         saved = self.get_panel(panel_id)
         if saved is None:
             raise RuntimeError(f"保存配型谱面板失败: {panel_id}")
         return saved
 
+    @staticmethod
+    def _emit_assays_upsert_in_tx(conn: sqlite3.Connection, assay_ids: Sequence[str]) -> List[str]:
+        cleaned = [str(aid).strip() for aid in assay_ids if str(aid or "").strip()]
+        if not cleaned:
+            return []
+        from src.backend.services.cloud_db import write_hooks
+
+        targets: List[str] = []
+        for idx in range(0, len(cleaned), 500):
+            chunk = cleaned[idx : idx + 500]
+            placeholders = ", ".join(["?"] * len(chunk))
+            rows = conn.execute(
+                f"SELECT * FROM phage_host_assays WHERE id IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                targets.extend(write_hooks.record_assay_upsert_in_tx(conn, dict(row)))
+        return targets
+
     def delete_panel(self, panel_id: str, *, cascade_assays: bool = False) -> bool:
         """删除配型谱面板；默认保留测定并将 panel_id 置空，cascade_assays=True 时级联删除。"""
         now = datetime.now().isoformat()
         with closing(self._connect()) as conn:
+            affected_assays = conn.execute(
+                "SELECT id, external_row_key, od_curve_json FROM phage_host_assays WHERE panel_id = ?",
+                (panel_id,),
+            ).fetchall()
             if cascade_assays:
                 conn.execute("DELETE FROM phage_host_assays WHERE panel_id = ?", (panel_id,))
             else:
@@ -321,8 +354,36 @@ class MatchingStore:
                     (now, panel_id),
                 )
             cursor = conn.execute("DELETE FROM matching_panels WHERE id = ?", (panel_id,))
+            deleted = cursor.rowcount > 0
+
+            from src.backend.services.cloud_db import write_hooks
+
+            targets: List[str] = []
+            if cascade_assays:
+                for row in affected_assays:
+                    targets.extend(
+                        write_hooks.record_assay_delete_in_tx(
+                            conn,
+                            str(row["id"]),
+                            external_row_key=row["external_row_key"],
+                            has_od_curve=bool(str(row["od_curve_json"] or "").strip()),
+                        )
+                    )
+            else:
+                targets.extend(
+                    self._emit_assays_upsert_in_tx(
+                        conn, [str(row["id"]) for row in affected_assays]
+                    )
+                )
+            if deleted:
+                targets.extend(write_hooks.record_panel_delete_in_tx(conn, panel_id))
+
             conn.commit()
-            return cursor.rowcount > 0
+        if targets:
+            from src.backend.services.cloud_db import write_hooks
+
+            write_hooks.emit_after_commit(targets)
+        return deleted
 
     # ─── 宿主谱测定 (phage_host_assays) ────────────────────────
 
@@ -478,7 +539,12 @@ class MatchingStore:
                     updated_count += 1
                 else:
                     inserted_count += 1
+            targets = self._emit_assays_upsert_in_tx(conn, saved_ids)
             conn.commit()
+            if targets:
+                from src.backend.services.cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(targets)
 
             saved_items: List[Dict[str, Any]] = []
             for aid in saved_ids:
@@ -606,7 +672,12 @@ class MatchingStore:
                     assay_id,
                 ),
             )
+            targets = self._emit_assays_upsert_in_tx(conn, [assay_id])
             conn.commit()
+        if targets:
+            from src.backend.services.cloud_db import write_hooks
+
+            write_hooks.emit_after_commit(targets)
 
         updated = self.get_assay(assay_id)
         if updated is None:
@@ -776,6 +847,8 @@ class MatchingStore:
         """将确认的未建档噬菌体/宿主一键逻辑入库至 records 并回填测定关联。"""
         now = datetime.now().isoformat()
         created_records: List[Dict[str, Any]] = []
+        created_ids: List[str] = []
+        backfilled_assay_ids: List[str] = []
         updated_assays_count = 0
 
         with closing(self._connect()) as conn:
@@ -825,6 +898,7 @@ class MatchingStore:
                     ),
                 )
                 valid_ids.add(rec_id)
+                created_ids.append(rec_id)
                 created_records.append(
                     {
                         "id": rec_id,
@@ -849,9 +923,34 @@ class MatchingStore:
                     panel_scope=panel_scope,
                     valid_ids=valid_ids,
                     now=now,
+                    updated_assay_ids=backfilled_assay_ids,
                 )
 
+            targets: List[str] = []
+            if created_ids:
+                placeholders = ", ".join(["?"] * len(created_ids))
+                new_rec_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT * FROM records WHERE id IN ({placeholders})",
+                        tuple(created_ids),
+                    ).fetchall()
+                ]
+                from src.backend.services.cloud_db import write_hooks
+
+                targets.extend(
+                    write_hooks.record_samples_upsert_in_tx(
+                        conn, old_rows_by_id={}, new_rows=new_rec_rows
+                    )
+                )
+            if backfilled_assay_ids:
+                targets.extend(self._emit_assays_upsert_in_tx(conn, backfilled_assay_ids))
+
             conn.commit()
+        if targets:
+            from src.backend.services.cloud_db import write_hooks
+
+            write_hooks.emit_after_commit(targets)
 
         return {
             "created_count": len(created_records),
@@ -1315,7 +1414,12 @@ class MatchingStore:
                 else:
                     created_count += 1
 
+            targets = self._emit_assays_upsert_in_tx(conn, saved_ids)
             conn.commit()
+            if targets:
+                from src.backend.services.cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(targets)
             saved_items: List[Dict[str, Any]] = []
             for aid in saved_ids:
                 row = cursor.execute("SELECT * FROM phage_host_assays WHERE id = ?", (aid,)).fetchone()
@@ -1347,14 +1451,40 @@ class MatchingStore:
             phage_id = str(row["phage_sample_id"] or "").strip()
             host_id = str(row["host_strain_id"] or "").strip()
             if phage_id and host_id:
+                old_assays = conn.execute(
+                    "SELECT id, external_row_key, od_curve_json FROM phage_host_assays WHERE phage_sample_id = ? AND host_strain_id = ?",
+                    (phage_id, host_id),
+                ).fetchall()
                 cursor = conn.execute(
                     "DELETE FROM phage_host_assays WHERE phage_sample_id = ? AND host_strain_id = ?",
                     (phage_id, host_id),
                 )
             else:
+                old_assays = conn.execute(
+                    "SELECT id, external_row_key, od_curve_json FROM phage_host_assays WHERE id = ?",
+                    (aid,),
+                ).fetchall()
                 cursor = conn.execute("DELETE FROM phage_host_assays WHERE id = ?", (aid,))
+            deleted = cursor.rowcount > 0
+            targets: List[str] = []
+            if deleted:
+                from src.backend.services.cloud_db import write_hooks
+
+                for old_assay in old_assays:
+                    targets.extend(
+                        write_hooks.record_assay_delete_in_tx(
+                            conn,
+                            str(old_assay["id"]),
+                            external_row_key=old_assay["external_row_key"],
+                            has_od_curve=bool(str(old_assay["od_curve_json"] or "").strip()),
+                        )
+                    )
             conn.commit()
-            return cursor.rowcount > 0
+        if targets:
+            from src.backend.services.cloud_db import write_hooks
+
+            write_hooks.emit_after_commit(targets)
+        return deleted
 
     @staticmethod
     def _backfill_assays_for_created_record(
@@ -1368,6 +1498,7 @@ class MatchingStore:
         panel_scope: Optional[str],
         valid_ids: set[str],
         now: str,
+        updated_assay_ids: Optional[List[str]] = None,
     ) -> int:
         updated = 0
         rows = conn.execute("SELECT id, panel_id, phage_sample_id, phage_name, host_strain_id, host_name FROM phage_host_assays").fetchall()
@@ -1394,6 +1525,8 @@ class MatchingStore:
                         """,
                         (rec_id, name, now, row["id"]),
                     )
+                    if updated_assay_ids is not None:
+                        updated_assay_ids.append(str(row["id"]))
                     updated += 1
             else:
                 hid = str(row["host_strain_id"] or "").strip()
@@ -1408,5 +1541,7 @@ class MatchingStore:
                         """,
                         (rec_id, species, now, row["id"]),
                     )
+                    if updated_assay_ids is not None:
+                        updated_assay_ids.append(str(row["id"]))
                     updated += 1
         return updated

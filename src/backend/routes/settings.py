@@ -2,7 +2,7 @@
 import logging
 from fastapi import APIRouter
 from pydantic import BaseModel
-from typing import Optional, Dict
+from typing import Any, Dict, List, Optional
 from ...core.broadcaster import broadcaster
 
 logger = logging.getLogger("api_server")
@@ -539,4 +539,295 @@ async def pull_cloud_db_to_local(
         return res
     except Exception as exc:
         logger.warning("执行云端数据库拉取失败 (profile=%s): %s", profile_id, exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+# ─── Phase 2C & Phase 3 策略、调度、对账、冲突处置与腾讯对账路由 ─────
+
+
+class CloudDbSyncPolicyRequest(BaseModel):
+    operator_name: Optional[str] = None
+    read_only_mode: Optional[bool] = None
+    policy: Optional[Dict[str, Any]] = None
+
+
+class CloudDbSchedulerControlRequest(BaseModel):
+    action: str
+    direction: str = "both"
+    profiles: List[str] = ["bacterial", "viral"]
+
+
+class CloudDbReconcileRequest(BaseModel):
+    target_mode: str = "shadow"
+    auto_heal: bool = True
+
+
+class CloudDbConflictResolveRequest(BaseModel):
+    resolution: str
+    resolution_note: str = ""
+    target_mode: str = "production"
+
+
+class CloudDbAllocationProbeRequest(BaseModel):
+    genus_code: str
+    box_ids: List[str] = []
+
+
+class CloudDbPromoteTempRequest(BaseModel):
+    mappings: List[Dict[str, str]]
+
+
+class CloudDbTencentReconcileRequest(BaseModel):
+    sheet_rows: List[Dict[str, Any]]
+    db_samples: List[Dict[str, Any]]
+    header_aliases: Optional[Dict[str, str]] = None
+    compare_fields: List[str] = ["species", "original_code", "box_id", "position"]
+
+
+class CloudDbTencentWritebackRequest(BaseModel):
+    planned_writes: List[Dict[str, Any]]
+    current_sheet_rows: List[Dict[str, Any]]
+    header_aliases: Optional[Dict[str, str]] = None
+
+
+class CloudDbTencentMatrixRequest(BaseModel):
+    assays: List[Dict[str, Any]]
+
+
+@router.get("/api/settings/cloud_databases/sync/policy")
+async def get_cloud_db_sync_policy():
+    """获取同步策略、只读开关、操作员标识、最近对账摘要与调度器运行态。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import outbox_store, sync_scheduler
+
+    def _collect() -> Dict[str, Any]:
+        status = outbox_store.get_reconcile_status()
+        status["scheduler"] = sync_scheduler.get_cloud_db_sync_scheduler().get_runtime_status()
+        return status
+
+    try:
+        return await run_in_threadpool(_collect)
+    except Exception as exc:
+        logger.warning("获取云端数据库同步策略失败: %s", exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/settings/cloud_databases/sync/policy")
+async def update_cloud_db_sync_policy(req: CloudDbSyncPolicyRequest):
+    """更新操作员名称、只读保护模式与自动同步退避策略。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import outbox_store, sync_scheduler
+
+    def _apply() -> Dict[str, Any]:
+        if req.operator_name is not None:
+            outbox_store.set_operator_name(req.operator_name)
+        if req.read_only_mode is not None:
+            outbox_store.set_read_only_mode(req.read_only_mode)
+        if req.policy is not None:
+            outbox_store.set_auto_sync_policy(req.policy)
+        status = outbox_store.get_reconcile_status()
+        status["scheduler"] = sync_scheduler.get_cloud_db_sync_scheduler().get_runtime_status()
+        return status
+
+    try:
+        res = await run_in_threadpool(_apply)
+        await broadcaster.broadcast("data_updated", {"module": "cloud_db_sync"})
+        return res
+    except Exception as exc:
+        logger.warning("更新云端数据库同步策略失败: %s", exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.get("/api/settings/cloud_databases/sync/scheduler/status")
+async def get_cloud_db_scheduler_status():
+    """查询后台云同步调度器实时运行态。"""
+    from ..services.cloud_db import sync_scheduler
+
+    try:
+        res = sync_scheduler.get_cloud_db_sync_scheduler().get_runtime_status()
+        res.setdefault("success", True)
+        res.setdefault("ok", True)
+        return res
+    except Exception as exc:
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/settings/cloud_databases/sync/scheduler/control")
+async def control_cloud_db_scheduler(req: CloudDbSchedulerControlRequest):
+    """控制后台同步调度器（pause / resume / trigger_now）。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import sync_scheduler
+
+    action = str(req.action or "").strip().lower()
+    sched = sync_scheduler.get_cloud_db_sync_scheduler()
+    try:
+        if action == "pause":
+            sched.pause()
+            return {"success": True, "ok": True, "action": action, "scheduler": sched.get_runtime_status()}
+        if action == "resume":
+            sched.resume()
+            return {"success": True, "ok": True, "action": action, "scheduler": sched.get_runtime_status()}
+        if action == "trigger_now":
+            return await run_in_threadpool(
+                sched.trigger_now,
+                direction=req.direction,
+                profiles=tuple(req.profiles) if req.profiles else ("bacterial", "viral"),
+            )
+        return {"success": False, "ok": False, "error": f"不支持的调度动作: {req.action}"}
+    except Exception as exc:
+        logger.warning("控制云端同步调度器失败 (action=%s): %s", action, exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/settings/cloud_databases/tencent/reconcile")
+async def reconcile_tencent_sheet(req: CloudDbTencentReconcileRequest):
+    """基于稳定记录身份对腾讯文档行与云/本地样本执行只读对账。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import tencent_reconciler
+
+    try:
+        return await run_in_threadpool(
+            tencent_reconciler.reconcile_sheet_rows_with_db,
+            req.sheet_rows,
+            req.db_samples,
+            header_aliases=req.header_aliases,
+            compare_fields=tuple(req.compare_fields),
+        )
+    except Exception as exc:
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/settings/cloud_databases/tencent/validate_writeback")
+async def validate_tencent_writeback(req: CloudDbTencentWritebackRequest):
+    """受控回写前置漂移校验门禁。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import tencent_reconciler
+
+    try:
+        return await run_in_threadpool(
+            tencent_reconciler.validate_writeback_plan,
+            req.planned_writes,
+            req.current_sheet_rows,
+            header_aliases=req.header_aliases,
+        )
+    except Exception as exc:
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/settings/cloud_databases/tencent/matrix")
+async def aggregate_tencent_phage_matrix(req: CloudDbTencentMatrixRequest):
+    """实时从配型明细聚合噬菌体-宿主裂解双向矩阵。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import tencent_reconciler
+
+    try:
+        return await run_in_threadpool(
+            tencent_reconciler.aggregate_phage_host_matrix,
+            req.assays,
+        )
+    except Exception as exc:
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/settings/cloud_databases/{profile_id}/reconcile")
+async def reconcile_cloud_db_hashes(
+    profile_id: str,
+    req: Optional[CloudDbReconcileRequest] = None,
+):
+    """执行全量摘要与轻量版本号对账，并在开启 auto_heal 时定点补拉自愈。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import reconciler
+
+    params = req or CloudDbReconcileRequest()
+    try:
+        return await run_in_threadpool(
+            reconciler.run_hash_reconciliation,
+            profile_id,
+            target_mode=params.target_mode,
+            auto_heal=params.auto_heal,
+        )
+    except Exception as exc:
+        logger.warning("执行云端哈希对账失败 (profile=%s): %s", profile_id, exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/settings/cloud_databases/conflicts/{conflict_id}/resolve")
+async def resolve_cloud_db_conflict(
+    conflict_id: str,
+    req: CloudDbConflictResolveRequest,
+):
+    """人工处置冲突（adopt_cloud / force_local / dismiss）。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import conflict_resolver
+
+    try:
+        res = await run_in_threadpool(
+            conflict_resolver.resolve_conflict,
+            conflict_id,
+            resolution=req.resolution,
+            resolution_note=req.resolution_note,
+            target_mode=req.target_mode,
+        )
+        if isinstance(res, dict) and res.get("success") and res.get("ok", True):
+            await broadcaster.broadcast("data_updated", {"module": "cloud_db_sync"})
+        return res
+    except Exception as exc:
+        logger.warning("处置云端同步冲突失败 (conflict=%s): %s", conflict_id, exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.get("/api/settings/cloud_databases/{profile_id}/preflight_merge")
+async def preflight_cloud_db_merge(profile_id: str):
+    """首次切换生产合库前只读预检重号与存量差异。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import conflict_resolver
+
+    try:
+        return await run_in_threadpool(conflict_resolver.preflight_production_merge, profile_id)
+    except Exception as exc:
+        logger.warning("执行合库预检失败 (profile=%s): %s", profile_id, exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/settings/cloud_databases/{profile_id}/allocation/probe")
+async def probe_cloud_db_allocation(
+    profile_id: str,
+    req: CloudDbAllocationProbeRequest,
+):
+    """只读探测云端该属已占流水号与目标冻存盒占用孔位（断网优雅降级）。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import allocation_guard
+
+    try:
+        return await run_in_threadpool(
+            allocation_guard.probe_cloud_occupied_codes_and_slots,
+            profile_id,
+            req.genus_code,
+            box_ids=req.box_ids,
+        )
+    except Exception as exc:
+        logger.warning("云端编号与孔位探测失败 (profile=%s): %s", profile_id, exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/settings/cloud_databases/{profile_id}/allocation/promote")
+async def promote_cloud_db_temp_codes(
+    profile_id: str,
+    req: CloudDbPromoteTempRequest,
+):
+    """将离线 TMP- 临时编号样本原子转正并进入 Outbox 推送队列。"""
+    from starlette.concurrency import run_in_threadpool
+    from ..services.cloud_db import allocation_guard
+
+    try:
+        res = await run_in_threadpool(
+            allocation_guard.promote_temp_sample_codes,
+            profile_id,
+            req.mappings,
+        )
+        if isinstance(res, dict) and res.get("success") and res.get("ok", True):
+            await broadcaster.broadcast("data_updated", {"module": "cloud_db_sync"})
+        return res
+    except Exception as exc:
+        logger.warning("离线临时编号转正失败 (profile=%s): %s", profile_id, exc)
         return {"success": False, "ok": False, "error": str(exc)}

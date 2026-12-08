@@ -10,7 +10,7 @@ import uuid
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -36,11 +36,26 @@ def _compute_gc_content(sequence: str) -> Optional[float]:
 
 
 class SequenceDBManager:
-    def __init__(self, db_path: str | Path = "database/sequences.db") -> None:
+    def __init__(
+        self,
+        db_path: str | Path = "database/sequences.db",
+        *,
+        strain_db_path: Optional[str | Path] = None,
+    ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._strain_db_path = Path(strain_db_path) if strain_db_path is not None else None
         self.logger = logging.getLogger(__name__)
         self._init_db()
+
+    def _resolve_outbox_db_path(self) -> Optional[Path]:
+        """仅当显式指定或同级 strain.db 存在时返回关联 Outbox 路径，避免污染纯单测目录。"""
+        if self._strain_db_path is not None:
+            return self._strain_db_path
+        sibling = self.db_path.parent / "strain.db"
+        if sibling.exists():
+            return sibling
+        return None
 
     def _init_db(self) -> None:
         """初始化基因序列数据库并幂等迁移扩展列。"""
@@ -147,6 +162,27 @@ class SequenceDBManager:
                     ),
                 )
                 conn.commit()
+            outbox_db = self._resolve_outbox_db_path()
+            if outbox_db is not None:
+                from .services.cloud_db import write_hooks
+
+                targets = write_hooks.record_sequence_upsert(
+                    {
+                        "id": str(seq_id),
+                        "sample_id": sample_id,
+                        "sample_code": sample_code,
+                        "seq_type": seq_type,
+                        "title": title,
+                        "sequence": sequence,
+                        "seq_len": seq_len,
+                        "gc_content": gc_content,
+                        "metadata": metadata_str,
+                        "added_at": added_at,
+                        "created_at": created_at,
+                    },
+                    outbox_db_path=outbox_db,
+                )
+                write_hooks.emit_after_commit(targets)
             return True
         except Exception as exc:
             self.logger.error("Error saving sequence: %s", exc)
@@ -186,10 +222,29 @@ class SequenceDBManager:
     def delete_sequence(self, seq_id: str) -> bool:
         """删除单条序列记录。"""
         try:
+            old_row: Optional[Tuple[Any, Any, Any]] = None
+            deleted = False
             with closing(sqlite3.connect(self.db_path)) as conn:
                 cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT id, sample_id, sample_code FROM sequences WHERE id = ?",
+                    (seq_id,),
+                )
+                old_row = cursor.fetchone()
                 cursor.execute("DELETE FROM sequences WHERE id = ?", (seq_id,))
+                deleted = cursor.rowcount > 0
                 conn.commit()
+            outbox_db = self._resolve_outbox_db_path()
+            if deleted and old_row is not None and outbox_db is not None:
+                from .services.cloud_db import write_hooks
+
+                targets = write_hooks.record_sequence_delete(
+                    str(old_row[0]),
+                    sample_id=str(old_row[1] or ""),
+                    sample_code=str(old_row[2] or ""),
+                    outbox_db_path=outbox_db,
+                )
+                write_hooks.emit_after_commit(targets)
             return True
         except Exception as exc:
             self.logger.error("Error deleting sequence: %s", exc)
@@ -198,10 +253,31 @@ class SequenceDBManager:
     def delete_sequences_by_sample(self, sample_id: str) -> bool:
         """按样本 ID 清理关联序列。"""
         try:
+            old_rows: List[Tuple[Any, Any, Any]] = []
             with closing(sqlite3.connect(self.db_path)) as conn:
                 cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT id, sample_id, sample_code FROM sequences WHERE sample_id = ?",
+                    (sample_id,),
+                )
+                old_rows = cursor.fetchall()
                 cursor.execute("DELETE FROM sequences WHERE sample_id = ?", (sample_id,))
                 conn.commit()
+            outbox_db = self._resolve_outbox_db_path()
+            if old_rows and outbox_db is not None:
+                from .services.cloud_db import write_hooks
+
+                all_targets: List[str] = []
+                for row in old_rows:
+                    all_targets.extend(
+                        write_hooks.record_sequence_delete(
+                            str(row[0]),
+                            sample_id=str(row[1] or ""),
+                            sample_code=str(row[2] or ""),
+                            outbox_db_path=outbox_db,
+                        )
+                    )
+                write_hooks.emit_after_commit(all_targets)
             return True
         except Exception as exc:
             self.logger.error("Error deleting sequences for sample %s: %s", sample_id, exc)

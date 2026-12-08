@@ -72,6 +72,7 @@ OPTIONAL_MODULE_MAP: Dict[str, ImportSpec] = {
     "joblib": "joblib",
     "xgboost": "xgboost",
     "onnx": "onnx",
+    "boto3": "boto3",
 }
 
 # 兼容既有的全量主清单映射（含 requirements.txt 除 uv 外的全部包）

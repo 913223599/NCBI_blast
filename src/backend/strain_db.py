@@ -248,12 +248,149 @@ class StrainDBManager:
                 INSERT OR REPLACE INTO freezers (id, name, model, location, structure, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, COALESCE((SELECT created_at FROM freezers WHERE id=?), ?), ?)
             ''', (fid, name, model, location, structure, fid, now, now))
-            
+
+            cursor.execute("SELECT * FROM freezers WHERE id = ?", (fid,))
+            saved_freezer = cursor.fetchone()
+            targets: List[str] = []
+            if saved_freezer is not None:
+                from .services.cloud_db import write_hooks
+
+                targets = write_hooks.record_freezer_upsert_in_tx(conn, dict(saved_freezer))
+
             conn.commit()
+            if targets:
+                from .services.cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(targets)
             return True
         except Exception as e:
             self.logger.error(f"Error saving freezer: {e}")
             return False
+
+    @staticmethod
+    def _fetch_records_by_ids(
+        cursor: sqlite3.Cursor,
+        record_ids: List[str],
+    ) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
+        rows_by_id: Dict[str, Dict[str, Any]] = {}
+        ordered_rows: List[Dict[str, Any]] = []
+        cleaned = [str(rid).strip() for rid in record_ids if str(rid or "").strip()]
+        for idx in range(0, len(cleaned), 500):
+            chunk = cleaned[idx : idx + 500]
+            placeholders = ", ".join(["?"] * len(chunk))
+            cursor.execute(f"SELECT * FROM records WHERE id IN ({placeholders})", tuple(chunk))
+            for row in cursor.fetchall():
+                d = dict(row)
+                rid = str(d.get("id") or "")
+                rows_by_id[rid] = d
+                ordered_rows.append(d)
+        return rows_by_id, ordered_rows
+
+    @staticmethod
+    def _fetch_cascade_children(
+        cursor: sqlite3.Cursor,
+        record_ids: List[str],
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        if not record_ids:
+            return [], [], []
+        assays: List[Dict[str, Any]] = []
+        links: List[Dict[str, Any]] = []
+        batches: List[Dict[str, Any]] = []
+        seen_assay_ids: set[str] = set()
+        for idx in range(0, len(record_ids), 250):
+            chunk = record_ids[idx : idx + 250]
+            placeholders = ", ".join(["?"] * len(chunk))
+            cursor.execute(
+                f"""
+                SELECT id, external_row_key, od_curve_json
+                FROM phage_host_assays
+                WHERE phage_sample_id IN ({placeholders}) OR host_strain_id IN ({placeholders})
+                """,
+                tuple(chunk) + tuple(chunk),
+            )
+            for row in cursor.fetchall():
+                aid = str(row["id"])
+                if aid not in seen_assay_ids:
+                    seen_assay_ids.add(aid)
+                    assays.append(dict(row))
+
+            cursor.execute(
+                f"SELECT sample_id, module, task_id FROM sample_analysis_links WHERE sample_id IN ({placeholders})",
+                tuple(chunk),
+            )
+            links.extend(dict(r) for r in cursor.fetchall())
+
+            cursor.execute(
+                f"SELECT id, sample_id FROM sample_batches WHERE sample_id IN ({placeholders})",
+                tuple(chunk),
+            )
+            batches.extend(dict(r) for r in cursor.fetchall())
+        return assays, links, batches
+
+    @staticmethod
+    def _emit_cascade_children_tombstones(
+        conn: sqlite3.Connection,
+        old_records: List[Dict[str, Any]],
+        child_assays: List[Dict[str, Any]],
+        child_links: List[Dict[str, Any]],
+        child_batches: List[Dict[str, Any]],
+    ) -> List[str]:
+        from .services.cloud_db import row_mapper, write_hooks
+
+        sample_targets: Dict[str, str] = {}
+        for rec in old_records:
+            target = row_mapper._classify_record_target(rec)
+            if target is not None:
+                sample_targets[str(rec.get("id") or "")] = target
+
+        touched: List[str] = []
+        for assay in child_assays:
+            touched.extend(
+                write_hooks.record_assay_delete_in_tx(
+                    conn,
+                    str(assay.get("id") or ""),
+                    external_row_key=assay.get("external_row_key"),
+                    has_od_curve=bool(str(assay.get("od_curve_json") or "").strip()),
+                )
+            )
+        for link in child_links:
+            sid = str(link.get("sample_id") or "")
+            target = sample_targets.get(sid)
+            if target:
+                touched.extend(
+                    write_hooks.record_analysis_link_delete_in_tx(
+                        conn,
+                        target,
+                        sid,
+                        str(link.get("module") or ""),
+                        str(link.get("task_id") or ""),
+                    )
+                )
+        for batch in child_batches:
+            sid = str(batch.get("sample_id") or "")
+            target = sample_targets.get(sid)
+            if target:
+                touched.extend(
+                    write_hooks.record_sample_batch_delete_in_tx(
+                        conn, target, str(batch.get("id") or "")
+                    )
+                )
+        return touched
+
+    @staticmethod
+    def _resolve_sample_target(cursor: sqlite3.Cursor, sample_id: str) -> Optional[str]:
+        if not sample_id:
+            return None
+        cursor.execute(
+            "SELECT id, sample_code, code_category, sample_type FROM records WHERE id = ?",
+            (sample_id,),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        from .services.cloud_db import row_mapper
+
+        return row_mapper._classify_record_target(dict(row))
 
     def _cascade_delete_sample_children(self, cursor: sqlite3.Cursor, record_ids: List[str]) -> None:
         """同步清理与样本记录关联的子表数据，防止孤儿记录。"""
@@ -281,12 +418,26 @@ class StrainDBManager:
         try:
             conn = self._get_connection()
             cursor = conn.cursor()
-            cursor.execute("SELECT id FROM records WHERE freezer_id = ?", (freezer_id,))
-            record_ids = [row["id"] for row in cursor.fetchall()]
+            cursor.execute("SELECT * FROM records WHERE freezer_id = ?", (freezer_id,))
+            old_records = [dict(row) for row in cursor.fetchall()]
+            record_ids = [str(row["id"]) for row in old_records]
+            child_assays, child_links, child_batches = self._fetch_cascade_children(cursor, record_ids)
             self._cascade_delete_sample_children(cursor, record_ids)
             cursor.execute("DELETE FROM records WHERE freezer_id = ?", (freezer_id,))
             cursor.execute("DELETE FROM freezers WHERE id = ?", (freezer_id,))
+
+            from .services.cloud_db import write_hooks
+
+            targets = write_hooks.record_freezer_delete_in_tx(
+                conn, freezer_id, old_record_rows=old_records
+            )
+            targets.extend(
+                self._emit_cascade_children_tombstones(
+                    conn, old_records, child_assays, child_links, child_batches
+                )
+            )
             conn.commit()
+            write_hooks.emit_after_commit(targets)
             return True
         except Exception as e:
             self.logger.error(f"Error deleting freezer: {e}")
@@ -336,13 +487,19 @@ class StrainDBManager:
             placeholders = ", ".join(["?"] * len(col_names))
 
             data_to_insert = []
+            record_ids: List[str] = []
             for record_data in records_list:
+                rid = str(_pick(record_data, "id", default="") or "").strip()
+                if rid:
+                    record_ids.append(rid)
                 raw_meta = record_data.get("metadata", {})
                 metadata = raw_meta if isinstance(raw_meta, str) else json.dumps(raw_meta or {}, ensure_ascii=False)
                 values = [_pick(record_data, m[1], m[0]) for m in fields_mapping]
                 values.append(metadata)
                 values.append(_pick(record_data, "addedAt", "added_at", default=now))
                 data_to_insert.append(tuple(values))
+
+            old_rows_by_id, _ = self._fetch_records_by_ids(cursor, record_ids)
 
             cursor.executemany(
                 f"""
@@ -352,7 +509,14 @@ class StrainDBManager:
                 data_to_insert,
             )
 
+            _, new_rows = self._fetch_records_by_ids(cursor, record_ids)
+            from .services.cloud_db import write_hooks
+
+            targets = write_hooks.record_samples_upsert_in_tx(
+                conn, old_rows_by_id=old_rows_by_id, new_rows=new_rows
+            )
             conn.commit()
+            write_hooks.emit_after_commit(targets)
             return True
         except Exception as e:
             self.logger.error(f"Error saving batch records: {e}")
@@ -370,11 +534,23 @@ class StrainDBManager:
         try:
             conn = self._get_connection()
             cursor = conn.cursor()
+            _, old_records = self._fetch_records_by_ids(cursor, record_ids)
+            child_assays, child_links, child_batches = self._fetch_cascade_children(cursor, record_ids)
             # 规避 SQLite 默认变量绑定数量上限限制
             self._cascade_delete_sample_children(cursor, record_ids)
             data_to_delete = [(rid,) for rid in record_ids]
             cursor.executemany("DELETE FROM records WHERE id = ?", data_to_delete)
+
+            from .services.cloud_db import write_hooks
+
+            targets = write_hooks.record_samples_delete_in_tx(conn, old_records)
+            targets.extend(
+                self._emit_cascade_children_tombstones(
+                    conn, old_records, child_assays, child_links, child_batches
+                )
+            )
             conn.commit()
+            write_hooks.emit_after_commit(targets)
             return True
         except Exception as e:
             self.logger.error(f"Error deleting batch records: {e}")
@@ -867,9 +1043,18 @@ class StrainDBManager:
                 """,
                 params,
             )
-            conn.commit()
             cursor.execute("SELECT * FROM phage_host_assays WHERE id = ?", (assay_id,))
             saved = cursor.fetchone()
+            targets: List[str] = []
+            if saved is not None:
+                from .services.cloud_db import write_hooks
+
+                targets = write_hooks.record_assay_upsert_in_tx(conn, dict(saved))
+            conn.commit()
+            if targets:
+                from .services.cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(targets)
             return self._row_to_host_assay(saved) if saved else None
         except Exception as exc:
             self.logger.error("Error upserting host assay: %s", exc)
@@ -880,9 +1065,29 @@ class StrainDBManager:
         try:
             conn = self._get_connection()
             cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id, external_row_key, od_curve_json FROM phage_host_assays WHERE id = ?",
+                (assay_id,),
+            )
+            old_assay = cursor.fetchone()
             cursor.execute("DELETE FROM phage_host_assays WHERE id = ?", (assay_id,))
+            deleted = cursor.rowcount > 0
+            targets: List[str] = []
+            if deleted and old_assay is not None:
+                from .services.cloud_db import write_hooks
+
+                targets = write_hooks.record_assay_delete_in_tx(
+                    conn,
+                    str(old_assay["id"]),
+                    external_row_key=old_assay["external_row_key"],
+                    has_od_curve=bool(str(old_assay["od_curve_json"] or "").strip()),
+                )
             conn.commit()
-            return cursor.rowcount > 0
+            if targets:
+                from .services.cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(targets)
+            return deleted
         except Exception as exc:
             self.logger.error("Error deleting host assay %s: %s", assay_id, exc)
             return False
@@ -1110,9 +1315,22 @@ class StrainDBManager:
                     now,
                 ),
             )
-            conn.commit()
             cursor.execute("SELECT * FROM sample_analysis_links WHERE id = ?", (link_id,))
             saved = cursor.fetchone()
+            targets: List[str] = []
+            if saved is not None:
+                target = self._resolve_sample_target(cursor, sample_id)
+                if target:
+                    from .services.cloud_db import write_hooks
+
+                    targets = write_hooks.record_analysis_link_upsert_in_tx(
+                        conn, target, dict(saved)
+                    )
+            conn.commit()
+            if targets:
+                from .services.cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(targets)
             return self._row_to_analysis_link(saved) if saved else None
         except Exception as exc:
             self.logger.error("Error upserting analysis link: %s", exc)
@@ -1123,9 +1341,33 @@ class StrainDBManager:
         try:
             conn = self._get_connection()
             cursor = conn.cursor()
+            cursor.execute(
+                "SELECT sample_id, module, task_id FROM sample_analysis_links WHERE id = ?",
+                (link_id,),
+            )
+            old_link = cursor.fetchone()
             cursor.execute("DELETE FROM sample_analysis_links WHERE id = ?", (link_id,))
+            deleted = cursor.rowcount > 0
+            targets: List[str] = []
+            if deleted and old_link is not None:
+                sid = str(old_link["sample_id"] or "")
+                target = self._resolve_sample_target(cursor, sid)
+                if target:
+                    from .services.cloud_db import write_hooks
+
+                    targets = write_hooks.record_analysis_link_delete_in_tx(
+                        conn,
+                        target,
+                        sid,
+                        str(old_link["module"] or ""),
+                        str(old_link["task_id"] or ""),
+                    )
             conn.commit()
-            return cursor.rowcount > 0
+            if targets:
+                from .services.cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(targets)
+            return deleted
         except Exception as exc:
             self.logger.error("Error deleting analysis link %s: %s", link_id, exc)
             return False
@@ -1209,9 +1451,22 @@ class StrainDBManager:
                     now,
                 ),
             )
-            conn.commit()
             cursor.execute("SELECT * FROM sample_batches WHERE id = ?", (batch_id,))
             saved = cursor.fetchone()
+            targets: List[str] = []
+            if saved is not None:
+                target = self._resolve_sample_target(cursor, sample_id)
+                if target:
+                    from .services.cloud_db import write_hooks
+
+                    targets = write_hooks.record_sample_batch_upsert_in_tx(
+                        conn, target, dict(saved)
+                    )
+            conn.commit()
+            if targets:
+                from .services.cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(targets)
             return self._row_to_sample_batch(saved) if saved else None
         except Exception as exc:
             self.logger.error("Error upserting sample batch: %s", exc)
@@ -1222,9 +1477,25 @@ class StrainDBManager:
         try:
             conn = self._get_connection()
             cursor = conn.cursor()
+            cursor.execute("SELECT sample_id FROM sample_batches WHERE id = ?", (batch_id,))
+            old_batch = cursor.fetchone()
             cursor.execute("DELETE FROM sample_batches WHERE id = ?", (batch_id,))
+            deleted = cursor.rowcount > 0
+            targets: List[str] = []
+            if deleted and old_batch is not None:
+                target = self._resolve_sample_target(cursor, str(old_batch["sample_id"] or ""))
+                if target:
+                    from .services.cloud_db import write_hooks
+
+                    targets = write_hooks.record_sample_batch_delete_in_tx(
+                        conn, target, batch_id
+                    )
             conn.commit()
-            return cursor.rowcount > 0
+            if targets:
+                from .services.cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(targets)
+            return deleted
         except Exception as exc:
             self.logger.error("Error deleting sample batch %s: %s", batch_id, exc)
             return False

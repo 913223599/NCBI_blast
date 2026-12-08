@@ -1307,3 +1307,302 @@ def get_pull_status(*, db_path: Optional[Union[str, Path]] = None) -> Dict[str, 
         "cursors": [_row_to_cursor_dict(r) for r in cursor_rows],
         "last_pull_summaries": last_pull_summaries,
     }
+
+
+_DEFAULT_AUTO_SYNC_POLICY: Dict[str, Any] = {
+    "auto_sync_enabled": False,
+    "push_debounce_sec": 3.0,
+    "pull_min_interval_sec": 60,
+    "pull_max_interval_sec": 300,
+    "target_mode": "shadow",
+    "daily_reconcile_enabled": False,
+}
+
+
+def _read_state_value(
+    key: str,
+    *,
+    db_path: Optional[Union[str, Path]] = None,
+) -> Optional[str]:
+    with closing(_open_conn(db_path)) as conn:
+        _create_tables_on_conn(conn)
+        row = conn.execute(
+            "SELECT state_value FROM cloud_sync_state WHERE state_key = ?",
+            (key,),
+        ).fetchone()
+        conn.commit()
+        return str(row["state_value"]) if row is not None else None
+
+
+def _write_state_value(
+    key: str,
+    value: str,
+    *,
+    db_path: Optional[Union[str, Path]] = None,
+) -> None:
+    now = _utc_now_iso()
+    with closing(_open_conn(db_path)) as conn:
+        _create_tables_on_conn(conn)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO cloud_sync_state (state_key, state_value, updated_at)
+            VALUES (?, ?, ?)
+            """,
+            (key, value, now),
+        )
+        conn.commit()
+
+
+def get_operator_name(db_path: Optional[Union[str, Path]] = None) -> str:
+    """读取当前工作站配置的操作员名称（用于写入 cloud.updated_by 审计追踪）。"""
+    val = _read_state_value("operator_name", db_path=db_path)
+    return str(val or "").strip()
+
+
+def set_operator_name(
+    name: str,
+    db_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """持久化保存当前工作站操作员名称。"""
+    cleaned = str(name or "").strip()[:120]
+    _write_state_value("operator_name", cleaned, db_path=db_path)
+    return {"success": True, "ok": True, "operator_name": cleaned}
+
+
+def get_read_only_mode(db_path: Optional[Union[str, Path]] = None) -> bool:
+    """读取一键只读模式开关状态（默认 False；开启后禁止执行任何云端写入推送）。"""
+    val = _read_state_value("read_only_mode", db_path=db_path)
+    return str(val or "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def set_read_only_mode(
+    enabled: bool,
+    db_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """设置云端同步只读保护模式开关。"""
+    flag = bool(enabled)
+    _write_state_value("read_only_mode", "1" if flag else "0", db_path=db_path)
+    return {"success": True, "ok": True, "read_only_mode": flag}
+
+
+def _normalize_auto_sync_policy(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    merged = dict(_DEFAULT_AUTO_SYNC_POLICY)
+    if isinstance(raw, dict):
+        if "auto_sync_enabled" in raw:
+            merged["auto_sync_enabled"] = bool(raw["auto_sync_enabled"])
+        if "push_debounce_sec" in raw:
+            try:
+                merged["push_debounce_sec"] = max(0.2, min(60.0, float(raw["push_debounce_sec"])))
+            except (TypeError, ValueError):
+                pass
+        if "pull_min_interval_sec" in raw:
+            try:
+                merged["pull_min_interval_sec"] = max(5, min(3600, int(raw["pull_min_interval_sec"])))
+            except (TypeError, ValueError):
+                pass
+        if "pull_max_interval_sec" in raw:
+            try:
+                merged["pull_max_interval_sec"] = max(10, min(86400, int(raw["pull_max_interval_sec"])))
+            except (TypeError, ValueError):
+                pass
+        if merged["pull_max_interval_sec"] < merged["pull_min_interval_sec"]:
+            merged["pull_max_interval_sec"] = merged["pull_min_interval_sec"]
+        if "target_mode" in raw:
+            mode = str(raw["target_mode"] or "shadow").strip().lower()
+            if mode in ("shadow", "production"):
+                merged["target_mode"] = mode
+        if "daily_reconcile_enabled" in raw:
+            merged["daily_reconcile_enabled"] = bool(raw["daily_reconcile_enabled"])
+    return merged
+
+
+def get_auto_sync_policy(db_path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+    """读取自动同步与防抖退避策略配置（含规范化默认值）。"""
+    raw_json = _read_state_value("auto_sync_policy_json", db_path=db_path)
+    decoded = _decode_json_dict(raw_json)
+    return _normalize_auto_sync_policy(decoded)
+
+
+def set_auto_sync_policy(
+    policy: Dict[str, Any],
+    db_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """校验并保存自动同步与退避策略配置。"""
+    current = get_auto_sync_policy(db_path=db_path)
+    if isinstance(policy, dict):
+        current.update(policy)
+    normalized = _normalize_auto_sync_policy(current)
+    _write_state_value(
+        "auto_sync_policy_json",
+        json.dumps(normalized, ensure_ascii=False),
+        db_path=db_path,
+    )
+    return {"success": True, "ok": True, "policy": normalized}
+
+
+def get_conflict_by_id(
+    conflict_id: str,
+    db_path: Optional[Union[str, Path]] = None,
+) -> Optional[Dict[str, Any]]:
+    """按 conflict_id 查询单条冲突详情。"""
+    cid = str(conflict_id or "").strip()
+    if not cid:
+        return None
+    with closing(_open_conn(db_path)) as conn:
+        _create_tables_on_conn(conn)
+        row = conn.execute(
+            "SELECT * FROM cloud_sync_conflicts WHERE conflict_id = ?",
+            (cid,),
+        ).fetchone()
+        conn.commit()
+    if row is None:
+        return None
+    return {
+        "conflict_id": row["conflict_id"],
+        "db_target": row["db_target"],
+        "table_name": row["table_name"],
+        "entity_id": row["entity_id"],
+        "conflict_type": row["conflict_type"],
+        "message": row["message"],
+        "local_sync_version": row["local_sync_version"],
+        "remote_sync_version": row["remote_sync_version"],
+        "local_summary_json": row["local_summary_json"],
+        "remote_summary_json": row["remote_summary_json"],
+        "local_summary": _decode_json_dict(row["local_summary_json"]),
+        "remote_summary": _decode_json_dict(row["remote_summary_json"]),
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "resolved_at": row["resolved_at"],
+    }
+
+
+def mark_conflict_resolved(
+    conflict_id: str,
+    *,
+    status: str = "resolved",
+    resolution_note: str = "",
+    db_path: Optional[Union[str, Path]] = None,
+) -> bool:
+    """将指定冲突台账条目更新为 resolved 或 dismissed，并记录解决时间戳。"""
+    norm_status = str(status or "resolved").strip().lower()
+    if norm_status not in ("resolved", "dismissed"):
+        raise ValueError(f"非法的冲突处置状态: {status}")
+    cid = str(conflict_id or "").strip()
+    if not cid:
+        return False
+    now = _utc_now_iso()
+    note = str(resolution_note or "").strip()
+    with closing(_open_conn(db_path)) as conn:
+        _create_tables_on_conn(conn)
+        if note:
+            cur = conn.execute(
+                """
+                UPDATE cloud_sync_conflicts
+                SET status = ?,
+                    resolved_at = ?,
+                    message = message || ' [处置: ' || ? || ']'
+                WHERE conflict_id = ?
+                """,
+                (norm_status, now, note, cid),
+            )
+        else:
+            cur = conn.execute(
+                """
+                UPDATE cloud_sync_conflicts
+                SET status = ?, resolved_at = ?
+                WHERE conflict_id = ?
+                """,
+                (norm_status, now, cid),
+            )
+        conn.commit()
+        return int(cur.rowcount or 0) > 0
+
+
+def clear_entity_outbox_conflicts(
+    db_target: str,
+    table_name: str,
+    entity_id: str,
+    *,
+    new_status: str = "pushed",
+    db_path: Optional[Union[str, Path]] = None,
+) -> int:
+    """将指定实体的 conflict 状态 outbox 条目批量更新为目标状态（默认 pushed）。"""
+    target = _validate_target(db_target)
+    norm_status = str(new_status or "pushed").strip().lower()
+    if norm_status not in _OUTBOX_STATUSES:
+        raise ValueError(f"非法的 outbox 目标状态: {new_status}")
+    now = _utc_now_iso()
+    with closing(_open_conn(db_path)) as conn:
+        _create_tables_on_conn(conn)
+        cur = conn.execute(
+            """
+            UPDATE sync_outbox
+            SET status = ?, error_code = '', error_message = '', updated_at = ?
+            WHERE db_target = ? AND table_name = ? AND entity_id = ? AND status = 'conflict'
+            """,
+            (norm_status, now, target, str(table_name), str(entity_id)),
+        )
+        conn.commit()
+        return int(cur.rowcount or 0)
+
+
+def save_last_reconcile_summary(
+    db_target: str,
+    summary: Dict[str, Any],
+    *,
+    db_path: Optional[Union[str, Path]] = None,
+) -> None:
+    """保存最近一次全量哈希对账摘要到 cloud_sync_state。"""
+    target = _validate_target(db_target)
+    _write_state_value(
+        f"last_reconcile_summary_json:{target}",
+        json.dumps(summary, ensure_ascii=False),
+        db_path=db_path,
+    )
+
+
+def get_reconcile_status(db_path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+    """查询双库最近一次哈希对账摘要与策略配置。"""
+    with closing(_open_conn(db_path)) as conn:
+        _create_tables_on_conn(conn)
+        state_rows = conn.execute(
+            "SELECT state_key, state_value FROM cloud_sync_state"
+        ).fetchall()
+        conn.commit()
+    states = {str(r["state_key"]): str(r["state_value"]) for r in state_rows}
+    summaries: Dict[str, Optional[Dict[str, Any]]] = {
+        target: _decode_json_dict(states.get(f"last_reconcile_summary_json:{target}"))
+        for target in ("bacterial", "viral")
+    }
+    policy = _normalize_auto_sync_policy(_decode_json_dict(states.get("auto_sync_policy_json")))
+    return {
+        "success": True,
+        "ok": True,
+        "read_only_mode": str(states.get("read_only_mode", "0")).strip().lower()
+        in ("1", "true", "yes", "on"),
+        "operator_name": str(states.get("operator_name") or "").strip(),
+        "policy": policy,
+        "last_reconcile_summaries": summaries,
+    }
+
+
+def get_entity_remote_version(
+    conn: sqlite3.Connection,
+    db_target: str,
+    table_name: str,
+    entity_id: str,
+) -> int:
+    """在同一连接内查询实体当前记录的云端 sync_version 基线（不存在时返回 1）。"""
+    _create_tables_on_conn(conn)
+    target = _validate_target(db_target)
+    row = conn.execute(
+        """
+        SELECT remote_sync_version
+        FROM cloud_sync_entity_versions
+        WHERE db_target = ? AND table_name = ? AND entity_id = ?
+        """,
+        (target, str(table_name), str(entity_id)),
+    ).fetchone()
+    if row is None:
+        return 1
+    return max(1, int(row["remote_sync_version"] or 1))
