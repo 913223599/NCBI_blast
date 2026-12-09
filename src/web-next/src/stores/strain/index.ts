@@ -159,6 +159,10 @@ export const useStrainStore = defineStore('strain', () => {
     s.preservationQueue.value = s.preservationQueue.value.filter((_, i) => i !== index)
   }
 
+  function replacePreservationQueue(items: PreservationDraftItem[]) {
+    s.preservationQueue.value = items.map((it) => ({ ...it }))
+  }
+
   function clearPreservationQueue() {
     s.preservationQueue.value = []
   }
@@ -302,6 +306,7 @@ export const useStrainStore = defineStore('strain', () => {
     consumePendingBlastDraft,
     enqueuePreservationDrafts,
     removePreservationDraft,
+    replacePreservationQueue,
     clearPreservationQueue,
     openPreservationWorkbench,
     closePreservationWorkbench,

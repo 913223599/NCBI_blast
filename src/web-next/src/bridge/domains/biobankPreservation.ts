@@ -393,6 +393,8 @@ export interface LabelInfoPatchFields {
   storage_date?: string
   original_code?: string
   host?: string
+  optimal_host_code?: string
+  initial_host_code?: string
   max_titer?: string
 }
 

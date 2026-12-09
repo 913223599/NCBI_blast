@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 58 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 59 份子文档）。
 
 ## 目录结构
 
@@ -51,6 +51,7 @@ docs/
 - [records/biobank/matching_density_lysis_fix_and_online_sync.md](records/biobank/matching_density_lysis_fix_and_online_sync.md) — 配型谱信息密度重构、无裂解统计口径修复与在线双工作表同步留档
 - [records/biobank/phage_preservation_fields_and_sequencing_fix.md](records/biobank/phage_preservation_fields_and_sequencing_fix.md) — 噬菌体入库字段缺失（地址来源等）与「是否测序」默认填“是”问题修复记录
 - [records/biobank/sangon_and_blast_original_code_column.md](records/biobank/sangon_and_blast_original_code_column.md) — 生工 16S 与常规 BLAST 结果表新增「原始编号」列（导出前编辑/批量粘贴与入库直拉）研发留档
+- [records/biobank/phage_host_param_propagation_fix.md](records/biobank/phage_host_param_propagation_fix.md) — 噬菌体保藏最适宿主/初始宿主参数传递、行内保存与远端写回防污染修复记录
 
 ### 3.2 噬菌体平台与生信流水线 (`records/phage_and_bio/`)
 

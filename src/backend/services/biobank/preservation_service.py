@@ -316,6 +316,8 @@ _LABEL_INFO_FIELD_ALIASES: Dict[str, str] = {
     "host": "host",
     "optimal_host_code": "host",
     "optimalHostCode": "host",
+    "initial_host_code": "initial_host_code",
+    "initialHostCode": "initial_host_code",
     "max_titer": "max_titer",
     "maxTiter": "max_titer",
     "titer": "max_titer",
@@ -420,6 +422,8 @@ def _resolve_batch_item_field_value(item_row: sqlite3.Row, meta_obj: Dict[str, A
             item_row["host"]
             or (meta_obj.get("optimalHostCode") or meta_obj.get("initialHostCode") or "")
         ).strip()
+    if key == "initial_host_code":
+        return str(meta_obj.get("initialHostCode") or "").strip()
     if key == "max_titer":
         return str(meta_obj.get("maxTiter") or meta_obj.get("titer") or "").strip()
     return ""
@@ -505,6 +509,11 @@ def _apply_label_info_to_batch_item_in_tx(
         host = val
         if is_phage:
             meta_obj["optimalHostCode"] = val
+        changed = True
+    if is_phage and (val := _pick_patch_val(meta_obj.get("initialHostCode"), patch, "initial_host_code", only_missing)) is not None:
+        meta_obj["initialHostCode"] = val
+        if not host:
+            host = val
         changed = True
     if (val := _pick_patch_val(meta_obj.get("maxTiter") or meta_obj.get("titer"), patch, "max_titer", only_missing)) is not None:
         meta_obj["maxTiter"] = val
@@ -601,6 +610,11 @@ def _apply_label_info_to_record_in_tx(
         if is_phage:
             meta_obj["optimalHostCode"] = val
         changed = True
+    if is_phage and (val := _pick_patch_val(meta_obj.get("initialHostCode"), patch, "initial_host_code", only_missing)) is not None:
+        meta_obj["initialHostCode"] = val
+        if not host_val:
+            host_val = val
+        changed = True
     if (val := _pick_patch_val(meta_obj.get("maxTiter") or meta_obj.get("titer"), patch, "max_titer", only_missing)) is not None:
         meta_obj["maxTiter"] = val
         changed = True
@@ -661,9 +675,16 @@ def _normalize_row_metadata_for_db(item: Dict[str, Any]) -> Dict[str, Any]:
         ("commercialProductLysisTest", "commercial_product_lysis_test"),
     )
     for meta_key, src_key in optional_pairs:
-        val = str(item.get(src_key) or "").strip()
-        if val:
-            meta[meta_key] = val
+        if src_key in item and item.get(src_key) is not None:
+            val = str(item.get(src_key) or "").strip()
+            if val:
+                meta[meta_key] = val
+            else:
+                meta.pop(meta_key, None)
+        else:
+            val = str(item.get(src_key) or "").strip()
+            if val:
+                meta[meta_key] = val
     passage_label, _ = _extract_item_passage(item)
     if passage_label:
         meta["passageNumber"] = passage_label
@@ -770,18 +791,44 @@ def _prepare_items_for_binding(raw_items: Sequence[Dict[str, Any]]) -> List[Dict
             or slot_fallback["box_id"]
         )
         passage_label, _ = _extract_item_passage(item)
-        prepared.append(
-            {
-                **item,
-                "genus_code": genus_code,
-                "box_id": resolved_box,
-                "position": resolved_pos,
-                "tube_slots": resolved_slots,
-                "tube_count": len(resolved_slots),
-                "passage": passage_label,
-                "custom_tube_layout": bool(item.get("custom_tube_layout")) or len(resolved_slots) != DEFAULT_TUBE_COUNT,
-            }
-        )
+        entry: Dict[str, Any] = {
+            **item,
+            "genus_code": genus_code,
+            "box_id": resolved_box,
+            "position": resolved_pos,
+            "tube_slots": resolved_slots,
+            "tube_count": len(resolved_slots),
+            "passage": passage_label,
+            "custom_tube_layout": bool(item.get("custom_tube_layout")) or len(resolved_slots) != DEFAULT_TUBE_COUNT,
+        }
+        raw_type = str(item.get("sample_type") or "").strip().lower()
+        is_phage_entry = raw_type in {"phage", "bacteriophage", "噬菌体"} or is_phage_genus_code(genus_code)
+        if is_phage_entry:
+            raw_meta = item.get("metadata")
+            meta_copy: Dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+            if "optimal_host_code" in item and item.get("optimal_host_code") is not None:
+                opt_host = str(item.get("optimal_host_code") or "").strip()
+            else:
+                opt_host = str(meta_copy.get("optimalHostCode") or item.get("host") or "").strip()
+            if "initial_host_code" in item and item.get("initial_host_code") is not None:
+                init_host = str(item.get("initial_host_code") or "").strip()
+            else:
+                init_host = str(meta_copy.get("initialHostCode") or "").strip()
+            resolved_host = opt_host or str(item.get("host") or "").strip() or init_host
+            entry["optimal_host_code"] = opt_host or resolved_host
+            entry["initial_host_code"] = init_host
+            entry["host"] = resolved_host
+            if isinstance(raw_meta, dict):
+                if entry["optimal_host_code"]:
+                    meta_copy["optimalHostCode"] = entry["optimal_host_code"]
+                else:
+                    meta_copy.pop("optimalHostCode", None)
+                if init_host:
+                    meta_copy["initialHostCode"] = init_host
+                else:
+                    meta_copy.pop("initialHostCode", None)
+                entry["metadata"] = meta_copy
+        prepared.append(entry)
     return prepared
 
 
@@ -1495,17 +1542,24 @@ class PreservationService:
             strain_val = original_code or phage_original_code or str(item.get("strain") or "").strip()
             country_val = str(item.get("country") or "").strip()
             source_val = str(item.get("source") or "").strip()
-            optimal_host_code = str(
-                item.get("optimal_host_code")
-                or (item.get("metadata") or {}).get("optimalHostCode")
-                or ""
-            ).strip()
-            initial_host_code = str(
-                item.get("initial_host_code")
-                or (item.get("metadata") or {}).get("initialHostCode")
-                or ""
-            ).strip()
-            host_val = str(item.get("host") or optimal_host_code or initial_host_code or "").strip()
+            raw_meta_obj = item.get("metadata")
+            raw_meta_map: Dict[str, Any] = raw_meta_obj if isinstance(raw_meta_obj, dict) else {}
+            if "optimal_host_code" in item and item.get("optimal_host_code") is not None:
+                optimal_host_code = str(item.get("optimal_host_code") or "").strip()
+            else:
+                optimal_host_code = str(raw_meta_map.get("optimalHostCode") or "").strip()
+            if "initial_host_code" in item and item.get("initial_host_code") is not None:
+                initial_host_code = str(item.get("initial_host_code") or "").strip()
+            else:
+                initial_host_code = str(raw_meta_map.get("initialHostCode") or "").strip()
+            raw_sample_type_hint = str(item.get("sample_type") or "").strip().lower()
+            is_phage_hint = raw_sample_type_hint in {"phage", "bacteriophage", "噬菌体"} or is_phage_genus_code(
+                genus_code
+            )
+            if is_phage_hint:
+                host_val = str(optimal_host_code or item.get("host") or initial_host_code or "").strip()
+            else:
+                host_val = str(item.get("host") or optimal_host_code or initial_host_code or "").strip()
             sequence_text, has_seq_binding = _extract_sequence_from_item(item)
             explicit_seq_type = str(item.get("sequence_type") or "").strip()
             record_seq_type = explicit_seq_type or ("DNA" if has_seq_binding else None)

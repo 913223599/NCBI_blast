@@ -3462,4 +3462,213 @@ describe('新规则菌株批量保藏工作台、BLAST多选送保藏与属码�
 
     wrapper.unmount()
   })
+
+  it('24. 噬菌体最适宿主与初始宿主独立编辑、仅补填缺失、手工追加与弹窗重开均不串值且完整提交', async () => {
+    const strain = useStrainStore()
+    strain.initFromDatabase = mockInitFromDatabase
+    strain.preservationDefaultSampleType = 'Phage'
+
+    mockBridge.listBiobankConnectors.mockResolvedValue({
+      connectors: [
+        {
+          id: 'conn_phage_host',
+          plugin_id: 'tencent_docs_browser',
+          name: '腾讯文档-噬菌体入库表',
+          enabled: true,
+          target_type: 'strain_records',
+          config: {},
+          masked_secrets: {},
+          mapping_profile: {},
+          last_sync_status: 'completed',
+          last_sync_at: null,
+          last_error: null,
+          created_at: null,
+          updated_at: null,
+        },
+      ],
+    })
+    mockBridge.listGenusRules.mockResolvedValue({
+      rules: [
+        {
+          genus_code: 'SMPS',
+          genus_cn: '沙门氏菌噬菌体',
+          genus_latin: 'Salmonella phage',
+          sheet_name: 'SMPS',
+          is_builtin: true,
+          is_phage: true,
+          category: 'P',
+          notes: '',
+          in_stock_count: 10,
+          box_count: 1,
+          max_serial: 10,
+          gap_serials: [],
+          gap_count: 0,
+          next_serial: 11,
+          next_sample_code: 'SMPS0011',
+          next_position: 'SMPS-AA-31~33',
+        },
+      ],
+    })
+    mockBridge.planBiobankPreservation.mockImplementation(
+      async (req: { items?: Array<Record<string, unknown>> }) => {
+        const items = (req?.items || []).map((it, idx) => ({
+          ...it,
+          index: idx,
+          matched: true,
+          match_basis: 'chinese',
+          sample_type: 'Phage',
+          genus_code: 'SMPS',
+          sheet_name: 'SMPS',
+          serial_number: 11 + idx,
+          sample_code: `SMPS00${11 + idx}`,
+          source_flag: String(it.source_flag || '-'),
+          box_code: 'AA',
+          box_id: 'SMPS-AA',
+          slot_range: `${31 + idx * 3}~${33 + idx * 3}`,
+          tube_slots: [
+            String(31 + idx * 3).padStart(2, '0'),
+            String(32 + idx * 3).padStart(2, '0'),
+            String(33 + idx * 3).padStart(2, '0'),
+          ],
+          tube_count: 3,
+          position: `SMPS-AA-${31 + idx * 3}~${33 + idx * 3}`,
+          is_gap_fill: false,
+          target_excel_row: 13 + idx,
+          storage_date: String(it.storage_date || '2026-12-09'),
+          is_verified: String(it.is_verified || ''),
+          is_sequenced: String(it.is_sequenced || ''),
+          metadata: {
+            optimalHostCode: 'SMBS0016',
+            initialHostCode: 'SMBS0016',
+          },
+        }))
+        return {
+          connector_id: 'conn_phage_host',
+          connector_name: '腾讯文档-噬菌体入库表',
+          remote_refreshed: false,
+          rules: [],
+          freezer_options: [],
+          box_bindings: [],
+          missing_remote_sheets: [],
+          format_validation: { ok: true, errors: [], warnings: [] },
+          items,
+        }
+      }
+    )
+    mockBridge.commitBiobankPreservation.mockResolvedValue({
+      ok: true,
+      batch: {
+        id: 'pres_phage_host_01',
+        connector_id: 'conn_phage_host',
+        source_module: 'manual',
+        status: 'remote_synced',
+        total_items: 3,
+        synced_items: 3,
+        failed_items: 0,
+        print_status: 'pending',
+        tsv_by_sheet: {},
+        created_at: '2026-12-09T12:00:00Z',
+        updated_at: '2026-12-09T12:00:00Z',
+      },
+      items: [],
+      label_print_payload: {
+        schema_version: 'biobank.label_print.v1',
+        batch_id: 'pres_phage_host_01',
+        source_module: 'manual',
+        created_at: '2026-12-09T12:00:00Z',
+        print_status: 'pending',
+        jobs: [],
+      },
+    })
+
+    const wrapper = mount(PreservationWorkbenchModal, { props: { open: true } })
+    await flushPromises()
+
+    // 1. 顶部批量公共字段设置：来源标识 P、最适宿主 SMBS0016、初始宿主 SMBS0010、传代代数 P1
+    await wrapper.find('select[aria-label="默认来源标识"]').setValue('P')
+    await wrapper.find('[data-testid="batch-default-host"]').setValue('SMBS0016')
+    await wrapper.find('[data-testid="batch-default-initial-host"]').setValue('SMBS0010')
+    await wrapper.find('[data-testid="batch-default-passage"]').setValue('P1')
+
+    // 2. 手工追加 3 株噬菌体：第 1 株留空宿主走公共默认，第 2/3 株手动输入不同宿主
+    await wrapper.find('[data-testid="manual-original-code"]').setValue('S16 C')
+    await wrapper.find('[data-testid="manual-species-cn"]').setValue('沙门氏菌噬菌体')
+    await wrapper.find('[data-testid="manual-country"]').setValue('未知')
+    await wrapper.find('[data-testid="manual-add-draft-btn"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.find('[data-testid="manual-original-code"]').setValue('S18 AX')
+    await wrapper.find('[data-testid="manual-species-cn"]').setValue('沙门氏菌噬菌体')
+    await wrapper.find('[data-testid="manual-optimal-host"]').setValue('SMBS0018')
+    await wrapper.find('[data-testid="manual-add-draft-btn"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.find('[data-testid="manual-original-code"]').setValue('S19 AZ')
+    await wrapper.find('[data-testid="manual-species-cn"]').setValue('沙门氏菌噬菌体')
+    await wrapper.find('[data-testid="manual-optimal-host"]').setValue('SMBS0019')
+    await wrapper.find('[data-testid="manual-initial-host"]').setValue('SMBS0017')
+    await wrapper.find('[data-testid="manual-add-draft-btn"]').trigger('click')
+    await flushPromises()
+
+    // 断言手工追加已继承批量公共来源标识 P 和初始宿主 SMBS0010
+    expect((wrapper.find('[data-testid="plan-source-flag-0"]').element as HTMLSelectElement).value).toBe('P')
+    expect((wrapper.find('[data-testid="plan-host-0"]').element as HTMLInputElement).value).toBe('SMBS0016')
+    expect((wrapper.find('[data-testid="plan-initial-host-0"]').element as HTMLInputElement).value).toBe('SMBS0010')
+
+    // 3. 在明细表行内修改第 2 株最适宿主为 SMBS0018、清空其初始宿主；第 3 株保持 SMBS0019 / SMBS0017
+    await wrapper.find('[data-testid="plan-host-1"]').setValue('SMBS0018')
+    await wrapper.find('[data-testid="plan-initial-host-1"]').setValue('')
+
+    // 4. 点击「仅补填缺失项」不应把行内已改好的 SMBS0018/SMBS0019 覆盖回顶部的 SMBS0016
+    await wrapper.find('[data-testid="apply-batch-defaults-missing-btn"]').trigger('click')
+    await flushPromises()
+    expect((wrapper.find('[data-testid="plan-host-0"]').element as HTMLInputElement).value).toBe('SMBS0016')
+    expect((wrapper.find('[data-testid="plan-host-1"]').element as HTMLInputElement).value).toBe('SMBS0018')
+    expect((wrapper.find('[data-testid="plan-host-2"]').element as HTMLInputElement).value).toBe('SMBS0019')
+    expect((wrapper.find('[data-testid="plan-initial-host-2"]').element as HTMLInputElement).value).toBe('SMBS0017')
+
+    // 再次清空第 2 株初始宿主，确认关闭再重开弹窗不会丢失行内修改
+    await wrapper.find('[data-testid="plan-initial-host-1"]').setValue('')
+    await wrapper.setProps({ open: false })
+    await flushPromises()
+    await wrapper.setProps({ open: true })
+    await flushPromises()
+    expect((wrapper.find('[data-testid="plan-host-1"]').element as HTMLInputElement).value).toBe('SMBS0018')
+    expect((wrapper.find('[data-testid="plan-host-2"]').element as HTMLInputElement).value).toBe('SMBS0019')
+    expect((wrapper.find('[data-testid="plan-initial-host-2"]').element as HTMLInputElement).value).toBe('SMBS0017')
+
+    // 5. 提交保藏：断言每行显式透传独立的 optimal_host_code / initial_host_code / host 且清理旧 metadata
+    await wrapper.find('[data-testid="preservation-commit-btn"]').trigger('click')
+    await flushPromises()
+    const commitReq = mockBridge.commitBiobankPreservation.mock.calls.at(-1)?.[0] as {
+      items: Array<{
+        optimal_host_code?: string
+        initial_host_code?: string
+        host?: string
+        metadata?: Record<string, unknown>
+      }>
+    }
+    expect(commitReq.items).toHaveLength(3)
+    expect(commitReq.items[0]?.optimal_host_code).toBe('SMBS0016')
+    expect(commitReq.items[0]?.initial_host_code).toBe('SMBS0010')
+    expect(commitReq.items[0]?.host).toBe('SMBS0016')
+
+    expect(commitReq.items[1]?.optimal_host_code).toBe('SMBS0018')
+    expect(commitReq.items[1]?.initial_host_code).toBe('')
+    expect(commitReq.items[1]?.host).toBe('SMBS0018')
+    expect(commitReq.items[1]?.metadata?.optimalHostCode).toBe('SMBS0018')
+    expect(commitReq.items[1]?.metadata?.initialHostCode).toBeUndefined()
+
+    expect(commitReq.items[2]?.optimal_host_code).toBe('SMBS0019')
+    expect(commitReq.items[2]?.initial_host_code).toBe('SMBS0017')
+    expect(commitReq.items[2]?.host).toBe('SMBS0019')
+    expect(commitReq.items[2]?.metadata?.optimalHostCode).toBe('SMBS0019')
+    expect(commitReq.items[2]?.metadata?.initialHostCode).toBe('SMBS0017')
+
+    // 6. 提交成功清空队列后，顶部公共宿主字段已重置，防止污染下一批次
+    expect((wrapper.find('[data-testid="batch-default-host"]').element as HTMLInputElement).value).toBe('')
+    expect((wrapper.find('[data-testid="batch-default-initial-host"]').element as HTMLInputElement).value).toBe('')
+
+    wrapper.unmount()
+  })
 })

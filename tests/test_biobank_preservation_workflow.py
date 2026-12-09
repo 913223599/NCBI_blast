@@ -1882,8 +1882,10 @@ def test_phage_preservation_full_pipeline_routing_wgs_and_remote_sync(tmp_path: 
     assert req_check["ok"] is True
 
     # 4. 未显式传 connector_id 时，_resolve_strain_connector 应按 sample_type 分流到对应连接器
-    assert svc._resolve_strain_connector(None, sample_type="Phage")["id"] == phage_conn["id"]
-    assert svc._resolve_strain_connector(None, sample_type="Bacteria")["id"] == bac_conn["id"]
+    resolved_phage_conn = svc._resolve_strain_connector(None, sample_type="Phage")
+    resolved_bac_conn = svc._resolve_strain_connector(None, sample_type="Bacteria")
+    assert resolved_phage_conn is not None and resolved_phage_conn["id"] == phage_conn["id"]
+    assert resolved_bac_conn is not None and resolved_bac_conn["id"] == bac_conn["id"]
 
     # 5. 提交噬菌体保藏附带序列 -> 应记为 WGS 而非 16S，且 get_batch 输出含 sample_type
     plan = svc.plan_preservation(
@@ -2703,3 +2705,231 @@ def test_preservation_is_sequenced_no_default_yes_and_phage_origin_fields(tmp_pa
                 ],
             }
         )
+
+
+def test_phage_host_fields_not_polluted_by_stale_host_or_metadata(tmp_path: Path) -> None:
+    """回归：噬菌体行内修改最适宿主/初始宿主时，不得被陈旧 host 或 metadata 反向污染，远端与本地均须独立保留。"""
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.preservation_allocator import (
+        STANDARD_PHAGE_PRESERVATION_HEADERS,
+        build_standard_row_values,
+    )
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.services.biobank.remote_sheet_writer import RemoteSheetWriter, RemoteWriteResult
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    seq_db_path = tmp_path / "sequences.db"
+    StrainDBManager(db_path).cleanup()
+    seq_mgr = SequenceDBManager(seq_db_path)
+
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    svc = PreservationService(db_path=db_path, pipeline=pipeline, sequence_db=seq_mgr)
+    svc.upsert_genus_rule(
+        {
+            "genus_code": "SMPS",
+            "genus_cn": "沙门氏菌噬菌体",
+            "genus_latin": "Salmonella phage",
+            "sheet_name": "SMPS",
+        }
+    )
+    phage_conn = svc.pipeline.create_connector(
+        {
+            "plugin_id": "tencent_docs_browser",
+            "name": "腾讯文档-噬菌体入库表",
+            "target_type": "strain_records",
+            "enabled": True,
+            "config": {"doc_url": "https://docs.qq.com/sheet/example_phage_host"},
+        }
+    )
+
+    # 1. 预检算号：3 株同批次噬菌体，第 2 株修改最适宿主为 SMBS0018 并清空初始宿主（但旧 host/metadata 残留 SMBS0016），
+    #    第 3 株分别指定不同的初始宿主 SMBS0017 与最适宿主 SMBS0019。
+    plan = svc.plan_preservation(
+        [
+            {
+                "sample_type": "Phage",
+                "genus_code": "SMPS",
+                "species_cn": "沙门氏菌噬菌体",
+                "phage_original_code": "S16 C 12/2026",
+                "country": "未知",
+                "host": "SMBS0016",
+                "optimal_host_code": "SMBS0016",
+                "initial_host_code": "SMBS0016",
+                "passage": "P1",
+            },
+            {
+                "sample_type": "Phage",
+                "genus_code": "SMPS",
+                "species_cn": "沙门氏菌噬菌体",
+                "phage_original_code": "S18 AX 12/2026",
+                "country": "未知",
+                "host": "SMBS0016",
+                "optimal_host_code": "SMBS0018",
+                "initial_host_code": "",
+                "metadata": {
+                    "optimalHostCode": "SMBS0016",
+                    "initialHostCode": "SMBS0016",
+                },
+                "passage": "P1",
+            },
+            {
+                "sample_type": "Phage",
+                "genus_code": "SMPS",
+                "species_cn": "沙门氏菌噬菌体",
+                "phage_original_code": "S19 AZ 12/2026",
+                "country": "未知",
+                "host": "SMBS0016",
+                "optimal_host_code": "SMBS0019",
+                "initial_host_code": "SMBS0017",
+                "metadata": {
+                    "optimalHostCode": "SMBS0016",
+                    "initialHostCode": "SMBS0016",
+                },
+                "passage": "P1",
+            },
+        ],
+        connector_id=phage_conn["id"],
+        refresh_remote=False,
+    )
+    items = plan["items"]
+    assert len(items) == 3
+    assert items[0]["optimal_host_code"] == "SMBS0016"
+    assert items[0]["initial_host_code"] == "SMBS0016"
+    assert items[0]["host"] == "SMBS0016"
+
+    assert items[1]["optimal_host_code"] == "SMBS0018"
+    assert items[1]["initial_host_code"] == ""
+    assert items[1]["host"] == "SMBS0018"
+
+    assert items[2]["optimal_host_code"] == "SMBS0019"
+    assert items[2]["initial_host_code"] == "SMBS0017"
+    assert items[2]["host"] == "SMBS0019"
+
+    # 2. 写表行值构建：验证 H 列（初始宿主菌编号）与 I 列（最适宿主菌编号）严格独立且不受旧值污染
+    init_col = STANDARD_PHAGE_PRESERVATION_HEADERS.index("初始宿主菌编号")
+    opt_col = STANDARD_PHAGE_PRESERVATION_HEADERS.index("最适宿主菌编号")
+
+    # 即使直接传入带陈旧 host/metadata 的 raw item，build_standard_row_values 也必须以顶层显式修改为准
+    stale_row2 = build_standard_row_values(
+        {
+            **items[1],
+            "host": "SMBS0016",
+            "optimal_host_code": "SMBS0018",
+            "initial_host_code": "",
+            "metadata": {"optimalHostCode": "SMBS0016", "initialHostCode": "SMBS0016"},
+        },
+        STANDARD_PHAGE_PRESERVATION_HEADERS,
+    )
+    assert stale_row2[opt_col] == "SMBS0018"
+    assert stale_row2[init_col] == "SMBS0018"
+
+    row3 = build_standard_row_values(items[2], STANDARD_PHAGE_PRESERVATION_HEADERS)
+    assert row3[init_col] == "SMBS0017"
+    assert row3[opt_col] == "SMBS0019"
+
+    # 3. 提交保藏：同时拦截远端直写入参并核查本地 SQLite 落盘
+    captured_remote_rows: list[tuple[str, str, str]] = []
+
+    class _CapturePhageWriter(RemoteSheetWriter):
+        def write_strain_items(self, config, secrets, items, *, verify_after_write=True):
+            for it in items:
+                vals = build_standard_row_values(it, STANDARD_PHAGE_PRESERVATION_HEADERS)
+                captured_remote_rows.append(
+                    (str(it.get("sample_code") or ""), vals[init_col], vals[opt_col])
+                )
+            return RemoteWriteResult(
+                ok=True,
+                verified=True,
+                synced_codes=[str(it.get("sample_code") or "") for it in items],
+                failed_codes=[],
+                message="ok",
+            )
+
+    svc.remote_writer = _CapturePhageWriter()
+    # 故意把 commit 入参第 2 株的 host 与 metadata 保留旧 SMBS0016，模拟脏数据直传
+    commit_items = [
+        items[0],
+        {
+            **items[1],
+            "host": "SMBS0016",
+            "optimal_host_code": "SMBS0018",
+            "initial_host_code": "",
+            "metadata": {"optimalHostCode": "SMBS0016", "initialHostCode": "SMBS0016"},
+        },
+        {
+            **items[2],
+            "host": "SMBS0016",
+            "optimal_host_code": "SMBS0019",
+            "initial_host_code": "SMBS0017",
+            "metadata": {"optimalHostCode": "SMBS0016", "initialHostCode": "SMBS0016"},
+        },
+    ]
+    res = svc.commit_preservation(
+        {
+            "connector_id": phage_conn["id"],
+            "source_module": "manual",
+            "sync_to_remote": True,
+            "write_mode": "remote_first",
+            "items": commit_items,
+        }
+    )
+    assert res["ok"] is True
+    assert captured_remote_rows == [
+        ("SMPS0001", "SMBS0016", "SMBS0016"),
+        ("SMPS0002", "SMBS0018", "SMBS0018"),
+        ("SMPS0003", "SMBS0017", "SMBS0019"),
+    ]
+
+    with sqlite3.connect(svc.db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        r2 = conn.execute(
+            "SELECT host, metadata FROM records WHERE sample_code = 'SMPS0002'"
+        ).fetchone()
+        r3 = conn.execute(
+            "SELECT host, metadata FROM records WHERE sample_code = 'SMPS0003'"
+        ).fetchone()
+        assert r2 is not None and r3 is not None
+        assert r2["host"] == "SMBS0018"
+        m2 = json.loads(r2["metadata"])
+        assert m2.get("optimalHostCode") == "SMBS0018"
+        assert m2.get("initialHostCode") in (None, "")
+        assert r3["host"] == "SMBS0019"
+        m3 = json.loads(r3["metadata"])
+        assert m3.get("optimalHostCode") == "SMBS0019"
+        assert m3.get("initialHostCode") == "SMBS0017"
+
+    # 4. 历史批次补填：支持同时修正最适宿主与初始宿主
+    batch_id = res["batch"]["id"]
+    upd = svc.update_batch_label_info(
+        batch_id,
+        only_missing=False,
+        item_updates={
+            "SMPS0002": {
+                "host": "SMBS0020",
+                "initial_host_code": "SMBS0018",
+            }
+        },
+    )
+    assert upd["ok"] is True
+    assert upd["updated_items"] == 1
+    with sqlite3.connect(svc.db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        r2_after = conn.execute(
+            "SELECT host, metadata FROM records WHERE sample_code = 'SMPS0002'"
+        ).fetchone()
+        assert r2_after is not None
+        assert r2_after["host"] == "SMBS0020"
+        m2_after = json.loads(r2_after["metadata"])
+        assert m2_after.get("optimalHostCode") == "SMBS0020"
+        assert m2_after.get("initialHostCode") == "SMBS0018"
+

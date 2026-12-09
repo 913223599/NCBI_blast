@@ -68,7 +68,7 @@ _PHAGE_GENUS_CODE_RE = re.compile(r"^[A-Z]{2}P[A-Z]$")
 
 def infer_genus_category(genus_code: str) -> str:
     """根据 4 位实验室属码第 3 位字母推断分类（ZJ / P / B）。"""
-    clean = str(genus_code or "").strip().upper()
+    clean = (genus_code or "").strip().upper()
     if clean == "ZJ":
         return "ZJ"
     if _PHAGE_GENUS_CODE_RE.match(clean):
@@ -92,7 +92,7 @@ def index_to_box_code(box_index: int) -> str:
 
 def box_code_to_index(box_code: str) -> int:
     """将两位大写字母盒号转换回 0-based 盒序号（AA->0, AB->1, BA->26）。"""
-    clean = str(box_code or "").strip().upper()
+    clean = (box_code or "").strip().upper()
     if len(clean) == 2 and clean.isalpha():
         return (ord(clean[0]) - 65) * 26 + (ord(clean[1]) - 65)
     return 0
@@ -133,7 +133,7 @@ def format_box_position(
     tube_count: int,
 ) -> Dict[str, Any]:
     """根据盒序号、起始孔号与管数生成标准盒位区间与孔位数组。"""
-    clean_genus = str(genus_code or "").strip().upper()
+    clean_genus = (genus_code or "").strip().upper()
     count = normalize_tube_count(tube_count)
     box_code = index_to_box_code(box_index)
     box_id = f"{clean_genus}-{box_code}"
@@ -156,7 +156,7 @@ def serial_to_box_location(
     tube_count: int = DEFAULT_TUBE_COUNT,
 ) -> Dict[str, Any]:
     """根据属码与 1-based 流水号计算标准编号、盒号、连管孔位与完整位置文本。"""
-    clean_genus = str(genus_code or "").strip().upper()
+    clean_genus = (genus_code or "").strip().upper()
     if not clean_genus:
         raise ValueError("genus_code 不能为空")
     if serial < 1:
@@ -199,7 +199,7 @@ def serial_to_box_location(
 
 def _extract_chinese_initials_checked(genus_cn: str) -> Tuple[List[str], Optional[str]]:
     """剥离中文属名尾部'属'并提取前 2 个汉字的拼音首字母大写，缺 pypinyin 时返回明确依赖标识。"""
-    cleaned = str(genus_cn or "").strip()
+    cleaned = (genus_cn or "").strip()
     if cleaned.endswith("属") and len(cleaned) > 1:
         cleaned = cleaned[:-1].strip()
     hanzi = [ch for ch in cleaned if "\u4e00" <= ch <= "\u9fff"]
@@ -213,7 +213,7 @@ def _extract_chinese_initials_checked(genus_cn: str) -> Tuple[List[str], Optiona
     res = lazy_pinyin("".join(hanzi[:2]), style=Style.FIRST_LETTER)
     initials: List[str] = []
     for item in res:
-        token = str(item or "").strip()
+        token = (item or "").strip()
         if token and token[0].isalpha():
             initials.append(token[0].upper())
     return initials[:2], None
@@ -225,7 +225,7 @@ def _extract_chinese_initials(genus_cn: str) -> List[str]:
 
 
 def _extract_latin_genus_word(species_latin: str) -> str:
-    cleaned = str(species_latin or "").strip()
+    cleaned = (species_latin or "").strip()
     if not cleaned:
         return ""
     tokens = re.findall(r"[A-Za-z]+", cleaned)
@@ -243,7 +243,7 @@ def _invoke_genus_resolver(
 ) -> Tuple[str, str]:
     if genus_resolver is None:
         return "", ""
-    res = genus_resolver(str(species_cn or "").strip(), str(species_latin or "").strip())
+    res = genus_resolver((species_cn or "").strip(), (species_latin or "").strip())
     if not isinstance(res, dict):
         return "", ""
     cn = str(res.get("genus_cn") or "").strip()
@@ -262,11 +262,11 @@ def suggest_genus_code(
     category: str = "B",
 ) -> Dict[str, Any]:
     """按公式 `[中文属名前2字拼音首字母] + (B|P) + [拉丁属名首字母]` 生成 4 位属码建议。"""
-    cat_char = "P" if str(category or "").strip().upper() in {"P", "PHAGE", "噬菌体"} else "B"
-    raw_genus_cn = str(genus_cn or "").strip()
+    cat_char = "P" if (category or "").strip().upper() in {"P", "PHAGE", "噬菌体"} else "B"
+    raw_genus_cn = (genus_cn or "").strip()
     raw_genus_latin = _extract_latin_genus_word(genus_latin)
-    sp_cn = str(species_cn or "").strip()
-    sp_latin = str(species_latin or "").strip()
+    sp_cn = (species_cn or "").strip()
+    sp_latin = (species_latin or "").strip()
 
     res_cn, res_latin = "", ""
     if genus_resolver is not None and (not raw_genus_cn or not raw_genus_latin or sp_cn or sp_latin):
@@ -348,10 +348,10 @@ def resolve_species_to_genus(
     sample_type: str = "Bacteria",
 ) -> Dict[str, Any]:
     """双路（词典解析属名 -> 拉丁属名优先 -> 中文属名关键词）将细菌/噬菌体种名映射至对应属码分表。"""
-    cn_text = str(species_cn or "").strip()
-    latin_raw = str(species_latin or "").strip()
+    cn_text = (species_cn or "").strip()
+    latin_raw = (species_latin or "").strip()
     is_phage = (
-        str(sample_type or "").strip().lower() in {"phage", "bacteriophage", "p", "噬菌体"}
+        (sample_type or "").strip().lower() in {"phage", "bacteriophage", "p", "噬菌体"}
         or "噬菌体" in cn_text
         or "phage" in latin_raw.lower()
     )
@@ -458,7 +458,7 @@ def _build_box_occupancy_from_records(
     occupied_by_box: Dict[int, set[int]] = {}
     if explicit_occupied:
         for b_idx, slots in explicit_occupied.items():
-            occupied_by_box[int(b_idx)] = set(slots)
+            occupied_by_box[b_idx] = set(slots)
         return occupied_by_box
 
     for serial in used_serials:
@@ -588,7 +588,7 @@ def allocate_slots_gap_first(
     }
     loc_map = row_locator_by_sheet or {}
     today_str = default_date or datetime.now().strftime("%Y-%m-%d")
-    nonstd_set = {str(g).strip().upper() for g in (nonstandard_genera or set()) if str(g).strip()}
+    nonstd_set = {g.strip().upper() for g in (nonstandard_genera or set()) if g.strip()}
 
     pre_resolved = [
         _resolve_item_genus_and_type(
@@ -628,8 +628,9 @@ def allocate_slots_gap_first(
         species_cn = str(raw_item.get("species_cn") or raw_item.get("species") or "").strip()
         species_latin = str(raw_item.get("species_latin") or "").strip()
         tube_count = normalize_tube_count(raw_item.get("tube_count"), DEFAULT_TUBE_COUNT)
-        use_custom_layout = bool(genus_has_custom.get(genus_code, False))
+        use_custom_layout = genus_has_custom.get(genus_code, False)
 
+        slot_info: Dict[str, Any]
         if genus_code:
             used = used_map.setdefault(genus_code, set())
             initial_max = initial_max_map.get(genus_code, 0)
@@ -659,11 +660,13 @@ def allocate_slots_gap_first(
                 }
             is_gap_fill = serial < initial_max
             sheet_loc = loc_map.get(sheet_name) or {}
-            target_excel_row = sheet_loc.get(slot_info["position"])
+            pos_key = str(slot_info.get("position") or "")
+            target_excel_row = sheet_loc.get(pos_key)
             if target_excel_row is None and not use_custom_layout:
                 target_excel_row = 2 + serial
             elif target_excel_row is None:
-                target_excel_row = sheet_loc.get(std_slot_info["position"]) or (2 + serial)
+                std_pos_key = str(std_slot_info.get("position") or "")
+                target_excel_row = sheet_loc.get(std_pos_key) or (2 + serial)
         else:
             serial = 0
             slot_info = {
@@ -690,7 +693,26 @@ def allocate_slots_gap_first(
         host_sample_val = str(raw_item.get("host_sample") or "").strip()
         original_code_val = str(raw_item.get("original_code") or raw_item.get("strain") or "").strip()
         raw_meta_obj = raw_item.get("metadata")
-        raw_meta_dict = raw_meta_obj if isinstance(raw_meta_obj, dict) else {}
+        raw_meta_dict = dict(raw_meta_obj) if isinstance(raw_meta_obj, dict) else {}
+        is_phage_row = (
+            effective_sample_type.lower() in {"phage", "bacteriophage", "噬菌体"}
+            or is_phage_genus_code(genus_code)
+        )
+        optimal_host_val = _resolve_explicit_or_meta(raw_item, raw_meta_dict, "optimal_host_code", "optimalHostCode")
+        initial_host_val = _resolve_explicit_or_meta(raw_item, raw_meta_dict, "initial_host_code", "initialHostCode")
+        if is_phage_row:
+            if not optimal_host_val and "optimal_host_code" not in raw_item:
+                optimal_host_val = host_val
+            host_val = optimal_host_val or host_val or initial_host_val
+            if raw_meta_dict:
+                if optimal_host_val:
+                    raw_meta_dict["optimalHostCode"] = optimal_host_val
+                elif "optimal_host_code" in raw_item:
+                    raw_meta_dict.pop("optimalHostCode", None)
+                if initial_host_val:
+                    raw_meta_dict["initialHostCode"] = initial_host_val
+                elif "initial_host_code" in raw_item:
+                    raw_meta_dict.pop("initialHostCode", None)
         passage_cand = (
             raw_item.get("passage")
             or raw_item.get("passage_number")
@@ -702,6 +724,11 @@ def allocate_slots_gap_first(
         passage_label, _ = normalize_passage_value(passage_cand)
 
         entry = dict(raw_item)
+        if raw_meta_obj is not None and isinstance(raw_meta_obj, dict):
+            entry["metadata"] = raw_meta_dict
+        slot_tube_slots: List[str] = (
+            list(slot_info["tube_slots"]) if isinstance(slot_info.get("tube_slots"), list) else []
+        )
         entry.update(
             {
                 "index": idx,
@@ -717,8 +744,8 @@ def allocate_slots_gap_first(
                 "box_code": slot_info["box_code"],
                 "box_id": slot_info["box_id"],
                 "slot_range": slot_info["slot_range"],
-                "tube_slots": slot_info["tube_slots"],
-                "tube_count": len(slot_info["tube_slots"]) if genus_code else tube_count,
+                "tube_slots": slot_tube_slots,
+                "tube_count": len(slot_tube_slots) if genus_code else tube_count,
                 "custom_tube_layout": use_custom_layout,
                 "position": slot_info["position"],
                 "is_gap_fill": is_gap_fill,
@@ -738,6 +765,9 @@ def allocate_slots_gap_first(
                 "sequence": sequence_text,
             }
         )
+        if is_phage_row:
+            entry["optimal_host_code"] = optimal_host_val
+            entry["initial_host_code"] = initial_host_val
         allocated.append(entry)
     return allocated
 
@@ -746,6 +776,18 @@ def _meta_val(item: Dict[str, Any], meta: Dict[str, Any], snake_key: str, camel_
     top = str(item.get(snake_key) or "").strip()
     if top:
         return top
+    return str(meta.get(camel_key) or "").strip()
+
+
+def _resolve_explicit_or_meta(
+    item: Dict[str, Any],
+    meta: Dict[str, Any],
+    snake_key: str,
+    camel_key: str,
+) -> str:
+    """顶层显式传入键（含空串）时以顶层为准，防止旧 metadata 反向覆盖用户最新修改。"""
+    if snake_key in item and item.get(snake_key) is not None:
+        return str(item.get(snake_key) or "").strip()
     return str(meta.get(camel_key) or "").strip()
 
 
@@ -799,8 +841,8 @@ def _validate_position_text(
     allow_custom_layout: bool = False,
 ) -> List[str]:
     """校验保存位置格式、属码一致性与一株连续孔位约束。"""
-    pos_upper = str(position or "").strip().upper()
-    clean_genus = str(genus_code or "").strip().upper()
+    pos_upper = (position or "").strip().upper()
+    clean_genus = (genus_code or "").strip().upper()
     prefix = f"{label_prefix}: " if label_prefix else ""
 
     pos_match = _POSITION_FMT_RE.match(pos_upper)
@@ -822,7 +864,7 @@ def _validate_position_text(
         errors.append(f"{prefix}保存位置属码 {pos_genus} 与属码 {clean_genus} 不一致")
 
     span = end_s - start_s + 1
-    is_custom = bool(allow_custom_layout) or (tube_count is not None and int(tube_count) != DEFAULT_TUBE_COUNT)
+    is_custom = allow_custom_layout or (tube_count is not None and tube_count != DEFAULT_TUBE_COUNT)
     if not is_custom:
         if single_match is not None or start_s < 1 or start_s > 97 or end_s - start_s != 2 or (start_s - 1) % 3 != 0:
             errors.append(
@@ -832,14 +874,14 @@ def _validate_position_text(
 
     if start_s < 1 or end_s > SLOTS_PER_BOX or start_s > end_s or span > MAX_TUBE_COUNT:
         errors.append(f"{prefix}孔位 {pos_upper} 越界（单株须为同盒 01~100 内连续 1~{MAX_TUBE_COUNT} 孔）")
-    elif tube_count is not None and span != int(tube_count):
+    elif tube_count is not None and span != tube_count:
         errors.append(f"{prefix}孔位 {pos_upper} 孔数 ({span}) 与设定管数 ({tube_count}) 不一致")
     return errors
 
 
 def _validate_strict_iso_date(date_text: str) -> Optional[str]:
     """严格校验入库时间非空且满足 YYYY-MM-DD 合法日历日期。"""
-    val = str(date_text or "").strip()
+    val = (date_text or "").strip()
     if not val:
         return "入库时间不能为空"
     m = _STRICT_ISO_DATE_RE.match(val)
@@ -862,13 +904,13 @@ def validate_preservation_field_updates(
 ) -> Dict[str, Any]:
     """对单字段远端更新载荷中的受约束关键列执行实验室编码与格式规范校验。"""
     errors: List[str] = []
-    clean_genus = str(genus_code or "").strip().upper()
+    clean_genus = (genus_code or "").strip().upper()
     for raw_k, raw_v in (updates or {}).items():
-        clean_k = str(raw_k or "").strip()
+        clean_k = (raw_k or "").strip()
         canonical = _FIELD_UPDATE_CANONICAL.get(clean_k)
         if not canonical:
             continue
-        val = "" if raw_v is None else str(raw_v).strip()
+        val = "" if raw_v is None else raw_v.strip()
         if canonical == "标识":
             if val not in _VALID_SOURCE_FLAGS:
                 errors.append(f"来源标识 {val!r} 非法，仅允许 -/B/G/P/T")
@@ -1116,16 +1158,23 @@ def build_standard_row_values(
     )
 
     phage_original_val = _meta_val(item, meta, "phage_original_code", "phageOriginalCode") or original_code_val
-    initial_host_val = _meta_val(item, meta, "initial_host_code", "initialHostCode") or host_col
-    optimal_host_val = _meta_val(item, meta, "optimal_host_code", "optimalHostCode") or host_col
-    growth_temp_val = _meta_val(item, meta, "growth_temp", "growthTemp")
-    max_titer_val = _meta_val(item, meta, "max_titer", "maxTiter") or _meta_val(item, meta, "titer", "titer")
-    optimal_medium_val = _meta_val(item, meta, "optimal_medium", "optimalMedium")
-    lifestyle_val = _meta_val(item, meta, "lifestyle", "lifestyle")
+    optimal_host_explicit = _resolve_explicit_or_meta(item, meta, "optimal_host_code", "optimalHostCode")
+    initial_host_explicit = _resolve_explicit_or_meta(item, meta, "initial_host_code", "initialHostCode")
     is_phage_item = (
         str(item.get("sample_type") or "").strip().lower() in {"phage", "bacteriophage", "噬菌体"}
         or is_phage_genus_code(str(item.get("genus_code") or item.get("sample_code") or "")[:4])
     )
+    if is_phage_item:
+        optimal_host_val = optimal_host_explicit or host_val or initial_host_explicit or host_sample_val
+        initial_host_val = initial_host_explicit or optimal_host_val
+        host_col = optimal_host_val or host_col
+    else:
+        initial_host_val = initial_host_explicit or host_col
+        optimal_host_val = optimal_host_explicit or host_col
+    growth_temp_val = _meta_val(item, meta, "growth_temp", "growthTemp")
+    max_titer_val = _meta_val(item, meta, "max_titer", "maxTiter") or _meta_val(item, meta, "titer", "titer")
+    optimal_medium_val = _meta_val(item, meta, "optimal_medium", "optimalMedium")
+    lifestyle_val = _meta_val(item, meta, "lifestyle", "lifestyle")
 
     core_map: Dict[str, str] = {
         "编号": str(item.get("sample_code") or "").strip(),
@@ -1162,7 +1211,7 @@ def build_standard_row_values(
     target_headers = list(headers or default_headers)
     out: List[str] = []
     for hdr in target_headers:
-        clean_h = str(hdr).strip()
+        clean_h = hdr.strip()
         if clean_h in core_map:
             out.append(core_map[clean_h])
         elif "产品裂解测试" in clean_h:

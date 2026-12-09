@@ -143,6 +143,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       storage_date: string
       species_latin: string
       host: string
+      initial_host_code: string
       max_titer: string
     }
     rows: Array<{
@@ -154,6 +155,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       storage_date: string
       original_code: string
       host: string
+      initial_host_code: string
       max_titer: string
       position: string
     }>
@@ -168,6 +170,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       storage_date: '',
       species_latin: '',
       host: '',
+      initial_host_code: '',
       max_titer: '',
     },
     rows: [],
@@ -422,9 +425,73 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     return (match ?? enabled[0])?.id || ''
   }
 
+  function resetHostDraftInputs(): void {
+    batchDefaults.host = ''
+    batchDefaults.initial_host_code = ''
+    manualForm.host = ''
+    manualForm.optimal_host_code = ''
+    manualForm.initial_host_code = ''
+  }
+
+  function syncItemHostMetadata(
+    item: PreservationPlanItem,
+    optHost: string,
+    initHost: string
+  ): void {
+    const rawMeta = (item as PreservationPlanItem & { metadata?: Record<string, unknown> }).metadata
+    if (!rawMeta || typeof rawMeta !== 'object') return
+    const nextMeta: Record<string, unknown> = { ...rawMeta }
+    if (optHost) {
+      nextMeta.optimalHostCode = optHost
+    } else {
+      delete nextMeta.optimalHostCode
+    }
+    if (initHost) {
+      nextMeta.initialHostCode = initHost
+    } else {
+      delete nextMeta.initialHostCode
+    }
+    ;(item as PreservationPlanItem & { metadata?: Record<string, unknown> }).metadata = nextMeta
+  }
+
+  function syncPlannedEditsToQueue(): void {
+    if (plannedItems.value.length === 0) return
+    const nextQueue = _toDraftInputsFromPlanned()
+    if (typeof strainStore.replacePreservationQueue === 'function') {
+      strainStore.replacePreservationQueue(nextQueue)
+    } else {
+      strainStore.preservationQueue = nextQueue
+    }
+  }
+
+  function updatePlannedOptimalHost(idx: number, rawValue: string): void {
+    const item = plannedItems.value[idx]
+    if (!item) return
+    item.optimal_host_code = rawValue
+    const cleanOpt = rawValue.trim()
+    const cleanInit = String(item.initial_host_code ?? '').trim()
+    item.host = cleanOpt || cleanInit
+    syncItemHostMetadata(item, cleanOpt, cleanInit)
+    syncPlannedEditsToQueue()
+  }
+
+  function updatePlannedInitialHost(idx: number, rawValue: string): void {
+    const item = plannedItems.value[idx]
+    if (!item) return
+    item.initial_host_code = rawValue
+    const cleanOpt = String(item.optimal_host_code ?? '').trim()
+    const cleanInit = rawValue.trim()
+    if (!cleanOpt) {
+      item.host = cleanInit
+    }
+    syncItemHostMetadata(item, cleanOpt, cleanInit)
+    syncPlannedEditsToQueue()
+  }
+
   async function switchEntityType(nextType: 'Bacteria' | 'Phage'): Promise<void> {
     if (preservationEntityType.value === nextType) return
     preservationEntityType.value = nextType
+    resetHostDraftInputs()
     const preferredConn = pickPreferredConnectorId(nextType)
     if (preferredConn) {
       selectedConnectorId.value = preferredConn
@@ -440,45 +507,62 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
   }
 
   function _toDraftInputsFromPlanned(): PreservationDraftInput[] {
-    return plannedItems.value.map((item) => ({
-      source_module: item.source_module,
-      sample_type: item.sample_type || preservationEntityType.value,
-      original_code: item.original_code,
-      phage_original_code: item.phage_original_code,
-      initial_host_code: item.initial_host_code,
-      optimal_host_code: item.optimal_host_code,
-      max_titer: item.max_titer,
-      optimal_medium: item.optimal_medium,
-      lifestyle: item.lifestyle,
-      has_depolymerase_halo: item.has_depolymerase_halo,
-      is_base_formula: item.is_base_formula,
-      species_cn: item.species_cn,
-      species_latin: item.species_latin,
-      species: item.species,
-      genus_code: item.genus_code,
-      source_flag: item.source_flag,
-      storage_date: item.storage_date,
-      country: item.country,
-      source: item.source,
-      host: item.host,
-      notes: item.notes,
-      virulence_genes: item.virulence_genes,
-      growth_temp: item.growth_temp,
-      selective_plate1: item.selective_plate1,
-      selective_plate2: item.selective_plate2,
-      oxidase_test: item.oxidase_test,
-      catalase_test: item.catalase_test,
-      is_verified: item.is_verified,
-      is_sequenced: item.is_sequenced,
-      is_amplification_host: item.is_amplification_host,
-      can_be_lysed: item.can_be_lysed,
-      lytic_phage_ids: item.lytic_phage_ids,
-      commercial_product_lysis_test: item.commercial_product_lysis_test,
-      accession: item.accession,
-      sequence: item.sequence,
-      tube_count: normalizeTubeCount(item.tube_count ?? item.tube_slots?.length, 3),
-      passage: item.passage,
-    }))
+    return plannedItems.value.map((item) => {
+      const rowType = item.sample_type || preservationEntityType.value
+      const rowIsPhage = isPhageType(rowType)
+      const optHost = rowIsPhage
+        ? item.optimal_host_code !== undefined
+          ? String(item.optimal_host_code).trim()
+          : String(item.host || '').trim()
+        : item.optimal_host_code
+      const initHost = rowIsPhage
+        ? item.initial_host_code !== undefined
+          ? String(item.initial_host_code).trim()
+          : ''
+        : item.initial_host_code
+      const resolvedHost = rowIsPhage
+        ? (optHost || initHost || '')
+        : String(item.host || '').trim()
+      return {
+        source_module: item.source_module,
+        sample_type: rowType,
+        original_code: item.original_code,
+        phage_original_code: item.phage_original_code,
+        initial_host_code: initHost,
+        optimal_host_code: optHost,
+        max_titer: item.max_titer,
+        optimal_medium: item.optimal_medium,
+        lifestyle: item.lifestyle,
+        has_depolymerase_halo: item.has_depolymerase_halo,
+        is_base_formula: item.is_base_formula,
+        species_cn: item.species_cn,
+        species_latin: item.species_latin,
+        species: item.species,
+        genus_code: item.genus_code,
+        source_flag: item.source_flag,
+        storage_date: item.storage_date,
+        country: item.country,
+        source: item.source,
+        host: resolvedHost,
+        notes: item.notes,
+        virulence_genes: item.virulence_genes,
+        growth_temp: item.growth_temp,
+        selective_plate1: item.selective_plate1,
+        selective_plate2: item.selective_plate2,
+        oxidase_test: item.oxidase_test,
+        catalase_test: item.catalase_test,
+        is_verified: item.is_verified,
+        is_sequenced: item.is_sequenced,
+        is_amplification_host: item.is_amplification_host,
+        can_be_lysed: item.can_be_lysed,
+        lytic_phage_ids: item.lytic_phage_ids,
+        commercial_product_lysis_test: item.commercial_product_lysis_test,
+        accession: item.accession,
+        sequence: item.sequence,
+        tube_count: normalizeTubeCount(item.tube_count ?? item.tube_slots?.length, 3),
+        passage: item.passage,
+      }
+    })
   }
 
   async function loadConnectorsAndRules(): Promise<void> {
@@ -581,13 +665,27 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       const inputs: PreservationDraftInput[] = strainStore.preservationQueue.map((q) => {
         const qExtra = q as PreservationQueueDraft
         const rowType = q.sample_type || preservationEntityType.value
+        const rowIsPhage = isPhageType(rowType)
+        const resolvedOptHost = rowIsPhage
+          ? q.optimal_host_code !== undefined
+            ? String(q.optimal_host_code).trim()
+            : String(q.host || batchDefaults.host || '').trim()
+          : q.optimal_host_code || q.host || ''
+        const resolvedInitHost = rowIsPhage
+          ? q.initial_host_code !== undefined
+            ? String(q.initial_host_code).trim()
+            : String(batchDefaults.initial_host_code || '').trim()
+          : q.initial_host_code || batchDefaults.initial_host_code
+        const resolvedHost = rowIsPhage
+          ? resolvedOptHost || resolvedInitHost
+          : q.host || batchDefaults.host
         return {
           source_module: q.source_module,
           sample_type: rowType,
           original_code: q.original_code || q.phage_original_code || '',
           phage_original_code: q.phage_original_code || q.original_code || '',
-          initial_host_code: q.initial_host_code || batchDefaults.initial_host_code,
-          optimal_host_code: q.optimal_host_code || q.host || '',
+          initial_host_code: resolvedInitHost,
+          optimal_host_code: resolvedOptHost,
           max_titer: q.max_titer || '',
           optimal_medium: q.optimal_medium || batchDefaults.optimal_medium,
           lifestyle: q.lifestyle || '',
@@ -603,7 +701,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
           storage_date: q.storage_date || batchDefaults.storage_date,
           country: qExtra.country || batchDefaults.country,
           source: q.source || batchDefaults.source,
-          host: q.optimal_host_code || q.host || batchDefaults.host,
+          host: resolvedHost,
           notes: qExtra.notes || '',
           growth_temp: q.growth_temp || batchDefaults.growth_temp,
           accession: q.accession,
@@ -616,52 +714,84 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     }
   }
 
-  async function applyBatchDefaults(): Promise<void> {
+  async function applyBatchDefaults(onlyMissing = false): Promise<void> {
     const nextTubeCount = normalizeTubeCount(batchDefaults.tube_count, 3)
     batchDefaults.tube_count = nextTubeCount
     let tubeCountChanged = false
+    const pick = (current: string | undefined, nextVal: string): string | undefined => {
+      const cleanNext = nextVal.trim()
+      if (!cleanNext) return current
+      const curText = String(current ?? '').trim()
+      if (onlyMissing && curText) return current
+      return cleanNext
+    }
     plannedItems.value = plannedItems.value.map((item) => {
       const prevCount = normalizeTubeCount(item.tube_count ?? item.tube_slots?.length, 3)
-      if (prevCount !== nextTubeCount) {
+      const effectiveTubeCount = onlyMissing ? prevCount : nextTubeCount
+      if (prevCount !== effectiveTubeCount) {
         tubeCountChanged = true
       }
-      return {
+      const nextOptHost = isPhageMode.value
+        ? pick(item.optimal_host_code ?? item.host, batchDefaults.host)
+        : item.optimal_host_code
+      const nextInitHost = isPhageMode.value
+        ? pick(item.initial_host_code, batchDefaults.initial_host_code)
+        : item.initial_host_code
+      const nextHost = isPhageMode.value
+        ? String(nextOptHost ?? '').trim() || String(nextInitHost ?? '').trim() || String(item.host ?? '').trim()
+        : pick(item.host, batchDefaults.host)
+      const nextSourceFlag =
+        onlyMissing && String(item.source_flag || '').trim() && item.source_flag !== '-'
+          ? item.source_flag
+          : batchDefaults.source_flag || item.source_flag
+      const nextStorageDate =
+        onlyMissing && String(item.storage_date || '').trim()
+          ? item.storage_date
+          : batchDefaults.storage_date || item.storage_date
+      const updated: PreservationPlanItem = {
         ...item,
-        tube_count: nextTubeCount,
-        passage: batchDefaults.passage.trim() ? batchDefaults.passage.trim() : item.passage,
-        source_flag: batchDefaults.source_flag || item.source_flag,
-        storage_date: batchDefaults.storage_date || item.storage_date,
-        country: batchDefaults.country.trim() ? batchDefaults.country.trim() : item.country,
-        source: batchDefaults.source.trim() ? batchDefaults.source.trim() : item.source,
-        host: batchDefaults.host.trim() ? batchDefaults.host.trim() : item.host,
-        optimal_host_code:
-          isPhageMode.value && batchDefaults.host.trim()
-            ? batchDefaults.host.trim()
-            : item.optimal_host_code,
-        initial_host_code:
-          isPhageMode.value && batchDefaults.initial_host_code.trim()
-            ? batchDefaults.initial_host_code.trim()
-            : item.initial_host_code,
-        growth_temp: batchDefaults.growth_temp.trim() ? batchDefaults.growth_temp.trim() : item.growth_temp,
-        optimal_medium:
-          isPhageMode.value && batchDefaults.optimal_medium.trim()
-            ? batchDefaults.optimal_medium.trim()
-            : item.optimal_medium,
-        lifestyle: isPhageMode.value ? batchDefaults.lifestyle || item.lifestyle : item.lifestyle,
+        tube_count: effectiveTubeCount,
+        passage: pick(item.passage, batchDefaults.passage),
+        source_flag: nextSourceFlag,
+        storage_date: nextStorageDate,
+        country: pick(item.country, batchDefaults.country),
+        source: pick(item.source, batchDefaults.source),
+        host: nextHost,
+        optimal_host_code: nextOptHost,
+        initial_host_code: nextInitHost,
+        growth_temp: pick(item.growth_temp, batchDefaults.growth_temp),
+        optimal_medium: isPhageMode.value
+          ? pick(item.optimal_medium, batchDefaults.optimal_medium)
+          : item.optimal_medium,
+        lifestyle: isPhageMode.value ? pick(item.lifestyle, batchDefaults.lifestyle) : item.lifestyle,
         has_depolymerase_halo: isPhageMode.value
-          ? batchDefaults.has_depolymerase_halo || item.has_depolymerase_halo
+          ? pick(item.has_depolymerase_halo, batchDefaults.has_depolymerase_halo)
           : item.has_depolymerase_halo,
         is_base_formula: isPhageMode.value
-          ? batchDefaults.is_base_formula || item.is_base_formula
+          ? pick(item.is_base_formula, batchDefaults.is_base_formula)
           : item.is_base_formula,
-        is_verified: batchDefaults.is_verified || item.is_verified,
-        is_sequenced: batchDefaults.is_sequenced || item.is_sequenced,
+        is_verified: pick(item.is_verified, batchDefaults.is_verified) ?? '',
+        is_sequenced: pick(item.is_sequenced, batchDefaults.is_sequenced) ?? '',
       }
+      if (isPhageMode.value) {
+        syncItemHostMetadata(
+          updated,
+          String(updated.optimal_host_code ?? '').trim(),
+          String(updated.initial_host_code ?? '').trim()
+        )
+      }
+      return updated
     })
+    syncPlannedEditsToQueue()
     if (tubeCountChanged && plannedItems.value.length > 0) {
       await runPlan(undefined, false)
     }
-    appStore.showNotification('已将公共保藏参数应用到全部待保藏行', 'info')
+    appStore.showNotification(
+      onlyMissing
+        ? '已将公共保藏参数仅补填至空白项（已有行内修改已保留）'
+        : '已将公共保藏参数应用到全部待保藏行',
+      'info'
+    )
   }
 
   async function addManualDraft(): Promise<void> {
@@ -673,16 +803,27 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       return
     }
     const entityType = preservationEntityType.value
+    const resolvedInitHost =
+      entityType === 'Phage'
+        ? manualForm.initial_host_code.trim() || batchDefaults.initial_host_code.trim()
+        : undefined
     const resolvedHost =
       entityType === 'Phage'
-        ? manualForm.optimal_host_code.trim() || manualForm.host.trim() || manualForm.initial_host_code.trim() || batchDefaults.host
-        : manualForm.host.trim() || batchDefaults.host
+        ? manualForm.optimal_host_code.trim() ||
+          manualForm.host.trim() ||
+          batchDefaults.host.trim() ||
+          String(resolvedInitHost || '').trim()
+        : manualForm.host.trim() || batchDefaults.host.trim()
+    const resolvedSourceFlag =
+      manualForm.source_flag && manualForm.source_flag !== '-'
+        ? manualForm.source_flag
+        : batchDefaults.source_flag || '-'
     const draft: PreservationDraftInput = {
       source_module: 'manual',
       sample_type: entityType,
       original_code: orig,
       phage_original_code: entityType === 'Phage' ? orig : undefined,
-      initial_host_code: entityType === 'Phage' ? manualForm.initial_host_code.trim() : undefined,
+      initial_host_code: resolvedInitHost,
       optimal_host_code: entityType === 'Phage' ? resolvedHost : undefined,
       max_titer: entityType === 'Phage' ? manualForm.max_titer.trim() : undefined,
       optimal_medium: entityType === 'Phage' ? (manualForm.optimal_medium.trim() || batchDefaults.optimal_medium) : undefined,
@@ -692,7 +833,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       species_cn: cn,
       species_latin: latin,
       species: cn || latin,
-      source_flag: manualForm.source_flag || batchDefaults.source_flag,
+      source_flag: resolvedSourceFlag,
       storage_date: batchDefaults.storage_date,
       country: manualForm.country.trim() || batchDefaults.country,
       source: manualForm.source.trim() || batchDefaults.source,
@@ -703,14 +844,21 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       tube_count: normalizeTubeCount(batchDefaults.tube_count, 3),
       passage: manualForm.passage.trim() || batchDefaults.passage.trim(),
     }
-    strainStore.enqueuePreservationDrafts([draft])
+    const nextInputs = [..._toDraftInputsFromPlanned(), draft]
+    if (typeof strainStore.replacePreservationQueue === 'function') {
+      strainStore.replacePreservationQueue(nextInputs)
+    } else {
+      strainStore.enqueuePreservationDrafts([draft])
+    }
     manualForm.original_code = ''
     manualForm.species_cn = ''
     manualForm.species_latin = ''
+    manualForm.host = ''
+    manualForm.optimal_host_code = ''
+    manualForm.initial_host_code = ''
     manualForm.max_titer = ''
     manualForm.passage = ''
     manualForm.is_sequenced = ''
-    const nextInputs = [..._toDraftInputsFromPlanned(), draft]
     await runPlan(nextInputs, false)
   }
 
@@ -748,6 +896,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     boxBindings.value = []
     manualPhysicalBindings.value = {}
     remoteCommitError.value = null
+    resetHostDraftInputs()
     appStore.showNotification('已清空待保藏队列', 'success')
   }
 
@@ -1013,15 +1162,36 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
         return item
       }
       const phageOrig = String(item.phage_original_code || item.original_code || '').trim()
-      const optHost = String(item.optimal_host_code || item.host || '').trim()
+      const optHost =
+        item.optimal_host_code !== undefined
+          ? String(item.optimal_host_code).trim()
+          : String(item.host || '').trim()
       const initHost = String(item.initial_host_code || '').trim()
+      const resolvedHost = optHost || initHost
+      const rawMeta = (item as PreservationPlanItem & { metadata?: Record<string, unknown> }).metadata
+      let syncedMetadata: Record<string, unknown> | undefined
+      if (rawMeta && typeof rawMeta === 'object') {
+        syncedMetadata = { ...rawMeta }
+        if (optHost) {
+          syncedMetadata.optimalHostCode = optHost
+        } else {
+          delete syncedMetadata.optimalHostCode
+        }
+        if (initHost) {
+          syncedMetadata.initialHostCode = initHost
+        } else {
+          delete syncedMetadata.initialHostCode
+        }
+      }
       return {
         ...item,
+        ...(syncedMetadata ? { metadata: syncedMetadata } : {}),
         sample_type: 'Phage' as const,
         phage_original_code: phageOrig,
         original_code: phageOrig,
         optimal_host_code: optHost,
-        host: optHost || initHost,
+        initial_host_code: initHost,
+        host: resolvedHost,
       }
     })
     remoteCommitError.value = null
@@ -1135,6 +1305,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       boxBindings.value = []
       manualPhysicalBindings.value = {}
       serverFormatValidation.value = { ok: true, errors: [], warnings: [] }
+      resetHostDraftInputs()
       await Promise.all([loadBatches(), strainStore.initFromDatabase(true)])
 
       const blastLinkTasks = (res.items ?? [])
@@ -1349,7 +1520,14 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     batchInfoEditor.visible = true
     batchInfoEditor.loading = true
     batchInfoEditor.batchId = batchId
-    batchInfoEditor.bulk = { passage: '', storage_date: '', species_latin: '', host: '', max_titer: '' }
+    batchInfoEditor.bulk = {
+      passage: '',
+      storage_date: '',
+      species_latin: '',
+      host: '',
+      initial_host_code: '',
+      max_titer: '',
+    }
     batchInfoEditor.rows = []
     try {
       const res = await getBridge().getPreservationBatch(batchId)
@@ -1369,7 +1547,8 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
           passage: formatPassageLabel(it.passage || meta.passageNumber || meta.passage),
           storage_date: String(it.storage_date || meta.storageDate || '').trim(),
           original_code: String(it.original_code || meta.phageOriginalCode || meta.originalCode || '').trim(),
-          host: String(it.host || meta.optimalHostCode || meta.initialHostCode || '').trim(),
+          host: String(it.optimal_host_code || meta.optimalHostCode || it.host || meta.initialHostCode || '').trim(),
+          initial_host_code: String(it.initial_host_code || meta.initialHostCode || '').trim(),
           max_titer: String(it.max_titer || meta.maxTiter || meta.titer || '').trim(),
           position: String(it.position || '').trim(),
         }
@@ -1396,8 +1575,9 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     const bulkDate = batchInfoEditor.bulk.storage_date.trim()
     const bulkLatin = batchInfoEditor.bulk.species_latin.trim()
     const bulkHost = batchInfoEditor.bulk.host.trim()
+    const bulkInitialHost = batchInfoEditor.bulk.initial_host_code.trim()
     const bulkTiter = batchInfoEditor.bulk.max_titer.trim()
-    if (!normPassage && !bulkDate && !bulkLatin && !bulkHost && !bulkTiter) {
+    if (!normPassage && !bulkDate && !bulkLatin && !bulkHost && !bulkInitialHost && !bulkTiter) {
       appStore.showNotification('请先在上方填写至少一项要批量应用的字段', 'warning')
       return
     }
@@ -1407,6 +1587,9 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       if (bulkLatin && (!onlyMissing || !row.species_latin.trim())) row.species_latin = bulkLatin
       if (isPhageType(row.sample_type)) {
         if (bulkHost && (!onlyMissing || !row.host.trim())) row.host = bulkHost
+        if (bulkInitialHost && (!onlyMissing || !row.initial_host_code.trim())) {
+          row.initial_host_code = bulkInitialHost
+        }
         if (bulkTiter && (!onlyMissing || !row.max_titer.trim())) row.max_titer = bulkTiter
       }
     })
@@ -1430,6 +1613,9 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       if (row.storage_date.trim()) patch.storage_date = row.storage_date.trim()
       if (row.original_code.trim()) patch.original_code = row.original_code.trim()
       if (row.host.trim()) patch.host = row.host.trim()
+      if (isPhageType(row.sample_type) && row.initial_host_code.trim()) {
+        patch.initial_host_code = row.initial_host_code.trim()
+      }
       if (row.max_titer.trim()) patch.max_titer = row.max_titer.trim()
       if (Object.keys(patch).length > 0) {
         itemUpdates[code] = patch
@@ -1475,7 +1661,11 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
 
   watch(
     openGetter,
-    async (isOpen) => {
+    async (isOpen, prevOpen) => {
+      if (!isOpen && prevOpen) {
+        syncPlannedEditsToQueue()
+        return
+      }
       if (isOpen) {
         activeTab.value = 'plan'
         lastCommitResult.value = null
@@ -1544,6 +1734,8 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     newGenusForm,
     runPlan,
     updateBoxBinding,
+    updatePlannedOptimalHost,
+    updatePlannedInitialHost,
     applyBatchDefaults,
     addManualDraft,
     removePlannedItem,

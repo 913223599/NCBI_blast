@@ -77,6 +77,8 @@ const {
   newGenusForm,
   runPlan,
   updateBoxBinding,
+  updatePlannedOptimalHost,
+  updatePlannedInitialHost,
   applyBatchDefaults,
   addManualDraft,
   removePlannedItem,
@@ -612,7 +614,22 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
               />
               <span>管</span>
             </label>
-            <button type="button" class="wb-btn-outline" data-testid="apply-batch-defaults-btn" @click="applyBatchDefaults">应用至全表</button>
+            <button
+              type="button"
+              class="wb-btn-outline"
+              data-testid="apply-batch-defaults-missing-btn"
+              @click="applyBatchDefaults(true)"
+            >
+              仅补填缺失项
+            </button>
+            <button
+              type="button"
+              class="wb-btn-outline"
+              data-testid="apply-batch-defaults-btn"
+              @click="applyBatchDefaults(false)"
+            >
+              应用至全表
+            </button>
           </div>
 
           <!-- 手工快速追加一行 -->
@@ -1110,21 +1127,22 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                     </td>
                     <td>
                       <input
-                        :value="item.optimal_host_code || item.host || ''"
+                        :value="item.optimal_host_code ?? item.host ?? ''"
                         required
                         class="wb-input mini-in"
                         :class="{ 'input-required-missing': isFieldMissing(item.optimal_host_code) && isFieldMissing(item.initial_host_code) && isFieldMissing(item.host) }"
                         placeholder="最适宿主菌（必填）"
                         :data-testid="`plan-host-${idx}`"
-                        @input="item.optimal_host_code = ($event.target as HTMLInputElement).value; item.host = item.optimal_host_code"
+                        @input="updatePlannedOptimalHost(idx, ($event.target as HTMLInputElement).value)"
                       />
                     </td>
                     <td>
                       <input
-                        v-model="item.initial_host_code"
+                        :value="item.initial_host_code ?? ''"
                         class="wb-input mini-in"
                         placeholder="初始宿主菌"
                         :data-testid="`plan-initial-host-${idx}`"
+                        @input="updatePlannedInitialHost(idx, ($event.target as HTMLInputElement).value)"
                       />
                     </td>
                     <td>
@@ -1624,9 +1642,16 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                 <input
                   v-model="batchInfoEditor.bulk.host"
                   class="wb-input compact-in small-in"
-                  placeholder="宿主菌编号"
-                  aria-label="批次批量宿主菌"
+                  placeholder="最适宿主菌"
+                  aria-label="批次批量最适宿主菌"
                   data-testid="batch-info-bulk-host"
+                />
+                <input
+                  v-model="batchInfoEditor.bulk.initial_host_code"
+                  class="wb-input compact-in small-in"
+                  placeholder="初始宿主菌"
+                  aria-label="批次批量初始宿主菌"
+                  data-testid="batch-info-bulk-initial-host"
                 />
                 <input
                   v-model="batchInfoEditor.bulk.max_titer"
@@ -1666,7 +1691,8 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                     <th>冻存日期</th>
                     <th>原始编号</th>
                     <template v-if="batchInfoEditor.hasPhage">
-                      <th>宿主菌</th>
+                      <th>最适宿主菌</th>
+                      <th>初始宿主菌</th>
                       <th>效价</th>
                     </template>
                   </tr>
@@ -1726,8 +1752,16 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                           v-model="row.host"
                           class="wb-input mini-in"
                           :class="{ 'input-info-missing': row.sample_type === 'Phage' && !row.host.trim() }"
-                          placeholder="宿主菌"
+                          placeholder="最适宿主菌"
                           :data-testid="`batch-info-row-host-${rIdx}`"
+                        />
+                      </td>
+                      <td>
+                        <input
+                          v-model="row.initial_host_code"
+                          class="wb-input mini-in"
+                          placeholder="初始宿主菌"
+                          :data-testid="`batch-info-row-initial-host-${rIdx}`"
                         />
                       </td>
                       <td>
