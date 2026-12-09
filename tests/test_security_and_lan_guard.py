@@ -236,3 +236,32 @@ def test_api_server_import_has_no_stdout_or_signal_side_effects():
     )
     assert res.returncode == 0, res.stderr
     assert "Python API Server Process Started" not in res.stdout
+
+def test_resolve_dist_dir_prefers_newest_build_across_layouts(tmp_path: Path) -> None:
+    """局域网静态目录应同时兼容仓库 dist 与安装包 web-next-dist，并取 index.html 最新的一份。"""
+    import os
+
+    from src.backend.lan_share import resolve_dist_dir
+
+    project = tmp_path / "app"
+    repo_dist = project / "src" / "web-next" / "dist"
+    repo_dist.mkdir(parents=True)
+    (repo_dist / "index.html").write_text("repo", encoding="utf-8")
+    os.utime(repo_dist / "index.html", (1000, 1000))
+
+    packed = tmp_path / "web-next-dist"
+    packed.mkdir()
+    (packed / "index.html").write_text("packed", encoding="utf-8")
+    os.utime(packed / "index.html", (2000, 2000))
+
+    assert resolve_dist_dir(project) == packed
+
+    custom = tmp_path / "custom-dist"
+    custom.mkdir()
+    (custom / "index.html").write_text("custom", encoding="utf-8")
+    os.utime(custom / "index.html", (3000, 3000))
+    assert resolve_dist_dir(project, env_dir=str(custom)) == custom
+
+    empty_root = tmp_path / "isolated" / "empty"
+    empty_root.mkdir(parents=True)
+    assert resolve_dist_dir(empty_root) is None

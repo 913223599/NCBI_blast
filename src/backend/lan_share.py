@@ -1,3 +1,4 @@
+import os
 import socket
 import logging
 from typing import Optional
@@ -7,6 +8,28 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
 logger = logging.getLogger("lan_share")
+
+_NO_STORE_HEADERS = {"Cache-Control": "no-cache, no-store, must-revalidate"}
+
+
+def resolve_dist_dir(project_root: Path, *, env_dir: Optional[str] = None) -> Optional[Path]:
+    """解析前端静态目录，兼容「仓库运行」与「打包安装」两种布局，取 index.html 最新的一份。
+
+    优先级：环境变量 NCBI_WEB_DIST → 仓库 src/web-next/dist → 安装目录 web-next-dist
+    （打包时 electron-builder 会把 dist 复制到 resources/web-next-dist，
+    而 Python 侧从 resources/app/src/backend 运行时 project_root 是 resources/app）。
+    """
+    candidates = []
+    if env_dir and str(env_dir).strip():
+        candidates.append(Path(str(env_dir).strip()))
+    candidates.append(Path(project_root) / "src" / "web-next" / "dist")
+    candidates.append(Path(project_root).parent / "web-next-dist")
+    candidates.append(Path(project_root) / "web-next-dist")
+
+    existing = [path for path in candidates if (path / "index.html").is_file()]
+    if not existing:
+        return None
+    return max(existing, key=lambda path: (path / "index.html").stat().st_mtime)
 
 
 def resolve_safe_dist_file(dist_path: Path, full_path: str) -> Optional[Path]:
@@ -40,7 +63,12 @@ class LanShareManager:
         self.app = app
         # 解析项目根目录 (src/backend/lan_share.py -> src/backend -> src -> root)
         self.project_root = Path(__file__).resolve().parent.parent.parent
-        self.dist_path = self.project_root / 'src' / 'web-next' / 'dist'
+        resolved = resolve_dist_dir(self.project_root, env_dir=os.environ.get("NCBI_WEB_DIST"))
+        self.dist_path = resolved or (self.project_root / 'src' / 'web-next' / 'dist')
+        if resolved is not None:
+            logger.info("局域网共享前端目录: %s", resolved)
+        else:
+            logger.warning("未找到可用的前端构建目录（仓库 dist 或安装包 web-next-dist）")
 
     def setup(self):
         """挂载前端静态文件，实现局域网共享访问"""
@@ -69,7 +97,7 @@ class LanShareManager:
             if index_path.exists():
                 return FileResponse(
                     str(index_path), 
-                    headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
+                    headers=_NO_STORE_HEADERS
                 )
             return {"status": "lan_share_active_but_ui_missing"}
         
@@ -91,7 +119,7 @@ class LanShareManager:
 
             index_path = self.dist_path / "index.html"
             if index_path.exists():
-                return FileResponse(str(index_path))
+                return FileResponse(str(index_path), headers=_NO_STORE_HEADERS)
             raise HTTPException(status_code=404, detail="Resource Not Found")
         
         # 4. 挂载已编译静态资源 (注意：StaticFiles 挂载是底层的，通常不建议在里面做动态鉴权，但可以通过 Middleware 处理。
