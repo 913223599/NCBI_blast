@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import { getBridge } from '../../bridge'
+import type { FrontendBuildResult, FrontendBuildStatus } from '../../bridge/domains/settingsAndStrain'
 import { useAppStore } from '../../stores/app'
+import { useConfirmDialog } from '../../composables/useConfirmDialog'
 import HeadlessBrowserPanel from './HeadlessBrowserPanel.vue'
 
 interface LanShareInfo {
@@ -11,14 +13,51 @@ interface LanShareInfo {
 }
 
 const appStore = useAppStore()
+const confirmDialog = useConfirmDialog()
 const lanEnabled = ref(false)
 const lanShareInfo = ref<LanShareInfo | null>(null)
+const buildStatus = ref<FrontendBuildStatus | null>(null)
+const buildResult = ref<FrontendBuildResult | null>(null)
+const building = ref(false)
 
 async function loadLanShareInfo() {
   const result = await getBridge().get_lan_share_info()
   if (result) {
     lanEnabled.value = Boolean(result.enabled)
     lanShareInfo.value = result
+  }
+}
+
+async function loadBuildStatus() {
+  try {
+    buildStatus.value = await getBridge().get_frontend_build_status()
+  } catch {
+    buildStatus.value = null
+  }
+}
+
+async function rebuildFrontend() {
+  const confirmed = await confirmDialog.confirm({
+    title: '重新构建前端',
+    message:
+      '将执行 npm run build（约 20–60 秒），完成后局域网访问刷新页面即可看到最新界面。构建期间请勿关闭应用。',
+    confirmText: '开始构建',
+    cancelText: '取消',
+  })
+  if (!confirmed) return
+  building.value = true
+  buildResult.value = null
+  try {
+    const res = await getBridge().rebuild_frontend()
+    buildResult.value = res
+    if (res?.success) {
+      appStore.showNotification(res.message || '前端构建完成', 'success')
+    } else {
+      appStore.showNotification(res?.error || '前端构建失败', 'error')
+    }
+    await loadBuildStatus()
+  } finally {
+    building.value = false
   }
 }
 
@@ -33,7 +72,10 @@ function copyToClipboard(text: string) {
   })
 }
 
-onMounted(() => loadLanShareInfo())
+onMounted(() => {
+  void loadLanShareInfo()
+  void loadBuildStatus()
+})
 </script>
 
 <template>
@@ -70,6 +112,47 @@ onMounted(() => loadLanShareInfo())
       <div class="footer-actions mt-24" style="text-align: right;">
         <button type="button" class="p-btn p-btn-primary" @click="saveLanSettings">应用系统更改</button>
       </div>
+    </div>
+
+    <div class="p-card">
+      <h3>前端构建更新</h3>
+      <p class="desc-sm">
+        界面改动后在这里重建前端静态包；完成后局域网访问刷新页面即可看到最新界面（当前访问地址即上方专用地址）。
+      </p>
+
+      <div class="build-meta mt-24">
+        <div class="meta-row">
+          <span class="meta-label">当前入口文件</span>
+          <code class="meta-code">{{ buildStatus?.asset_hash || '未检测到' }}</code>
+        </div>
+        <div class="meta-row">
+          <span class="meta-label">构建时间</span>
+          <span class="meta-value">{{ buildStatus?.index_mtime || '—' }}</span>
+        </div>
+        <div class="meta-row">
+          <span class="meta-label">静态目录</span>
+          <code class="meta-code path">{{ buildStatus?.dist_dir || '未找到' }}</code>
+        </div>
+      </div>
+
+      <p v-if="buildStatus && !buildStatus.build_available" class="build-warning">
+        当前运行目录不含前端源码（安装包运行），无法在本机重建；请在开发仓库构建后重新打包安装。
+      </p>
+
+      <div class="footer-actions mt-24" style="text-align: right;">
+        <button
+          type="button"
+          class="p-btn p-btn-primary"
+          :disabled="building || !buildStatus?.build_available"
+          @click="rebuildFrontend"
+        >
+          {{ building ? '构建中…' : '重新构建前端' }}
+        </button>
+      </div>
+
+      <p v-if="building" class="build-hint">正在执行 npm run build，请勿关闭应用…</p>
+      <p v-if="buildResult?.error" class="build-warning">{{ buildResult.error }}</p>
+      <pre v-if="buildResult?.log" class="build-log">{{ buildResult.log }}</pre>
     </div>
 
     <HeadlessBrowserPanel />
@@ -118,4 +201,77 @@ input:checked + .p-slider:before { transform: translateX(24px); }
 }
 .btn-sm { height: 38px; }
 .mt-24 { margin-top: 24px; }
+
+.build-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 12px 16px;
+}
+
+.meta-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 0.8rem;
+}
+
+.meta-label {
+  width: 96px;
+  flex-shrink: 0;
+  color: #94a3b8;
+  font-weight: 700;
+}
+
+.meta-code {
+  font-family: monospace;
+  color: #2563eb;
+  font-weight: 600;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  padding: 2px 8px;
+}
+
+.meta-code.path {
+  color: #475569;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.meta-value {
+  color: #334155;
+}
+
+.build-warning {
+  margin-top: 10px;
+  font-size: 0.78rem;
+  color: #b45309;
+}
+
+.build-hint {
+  margin-top: 10px;
+  font-size: 0.78rem;
+  color: #2563eb;
+}
+
+.build-log {
+  margin-top: 12px;
+  max-height: 220px;
+  overflow: auto;
+  background: #0f172a;
+  color: #e2e8f0;
+  border-radius: 8px;
+  padding: 12px 14px;
+  font-size: 0.72rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
 </style>

@@ -1,6 +1,6 @@
 
 import logging
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 from typing import Any, Dict, List, Optional
 from ...core.broadcaster import broadcaster
@@ -831,3 +831,23 @@ async def promote_cloud_db_temp_codes(
     except Exception as exc:
         logger.warning("离线临时编号转正失败 (profile=%s): %s", profile_id, exc)
         return {"success": False, "ok": False, "error": str(exc)}
+
+# ─── 前端构建更新（系统设置） ─────────────────────────
+
+@router.get("/api/settings/frontend-build")
+async def get_frontend_build_status_api():
+    from fastapi.concurrency import run_in_threadpool
+    from ..services.frontend_build import get_frontend_build_status
+
+    return await run_in_threadpool(get_frontend_build_status)
+
+
+@router.post("/api/settings/frontend-build")
+async def rebuild_frontend_api(request: Request):
+    from fastapi.concurrency import run_in_threadpool
+    from ..services.frontend_build import rebuild_frontend
+
+    client_host = request.client.host if request.client else ""
+    if client_host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(status_code=403, detail="仅允许在本机触发前端构建")
+    return await run_in_threadpool(rebuild_frontend)

@@ -28,6 +28,32 @@ export interface LanShareInfoResponse {
   [key: string]: unknown
 }
 
+export interface FrontendBuildStatus {
+  success?: boolean
+  build_available?: boolean
+  npm_path?: string | null
+  web_dir?: string
+  dist_dir?: string | null
+  index_mtime?: string | null
+  asset_hash?: string
+  building?: boolean
+  last_build?: FrontendBuildResult | null
+  [key: string]: unknown
+}
+
+export interface FrontendBuildResult {
+  success?: boolean
+  error?: string
+  message?: string
+  returncode?: number
+  duration_seconds?: number
+  log?: string
+  asset_hash?: string | null
+  index_mtime?: string | null
+  dist_dir?: string | null
+  [key: string]: unknown
+}
+
 export interface DbStatusResponse {
   success?: boolean
   data?: unknown[]
@@ -368,6 +394,14 @@ export const settingsAndStrainDomain = {
 
   async save_lan_share_settings(enabled: boolean) {
     return await apiPost<Record<string, unknown>>('/api/settings/lan_share', { enabled })
+  },
+
+  async get_frontend_build_status() {
+    return await apiGet<FrontendBuildStatus>('/api/settings/frontend-build')
+  },
+
+  async rebuild_frontend() {
+    return await apiPost<FrontendBuildResult>('/api/settings/frontend-build', {})
   },
 
   async save_selected_model(modelKey: string, callback?: (res: boolean) => void) {
