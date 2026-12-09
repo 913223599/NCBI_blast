@@ -21,11 +21,12 @@ import ExperimentDesignPanel from '../modules/matching/components/ExperimentDesi
 function seedStrainStore(): void {
   const store = useStrainStore()
   store.isInitialized = true
+  // 故意打乱顺序，验证候选列表会按编号自然排序（避免像 SMPS0007 这样被插入顺序挤到列表末尾）
   store.records = [
-    { id: 'b1', name: 'KP-101', sampleCode: 'KP-101', species: 'Klebsiella pneumoniae', sampleType: 'Bacteria' },
     { id: 'b2', name: 'KP-102', sampleCode: 'KP-102', species: 'Klebsiella pneumoniae', sampleType: 'Bacteria' },
-    { id: 'p1', name: 'Phage-1', sampleCode: 'HJV001', species: 'Phage', sampleType: 'Phage' },
     { id: 'p2', name: 'Phage-2', sampleCode: 'HJV002', species: 'Phage', sampleType: 'Phage' },
+    { id: 'b1', name: 'KP-101', sampleCode: 'KP-101', species: 'Klebsiella pneumoniae', sampleType: 'Bacteria' },
+    { id: 'p1', name: 'Phage-1', sampleCode: 'HJV001', species: 'Phage', sampleType: 'Phage' },
   ] as never
 }
 
@@ -64,6 +65,20 @@ describe('ExperimentDesignPanel', () => {
     const wrapper = await mountPanel()
     expect(wrapper.get('[data-testid="host-candidate-list"]').findAll('input[type="checkbox"]')).toHaveLength(2)
     expect(wrapper.get('[data-testid="phage-candidate-list"]').findAll('input[type="checkbox"]')).toHaveLength(2)
+  })
+
+  it('候选列表按编号自然排序，不受台账插入顺序影响', async () => {
+    const wrapper = await mountPanel()
+    const hostCodes = wrapper
+      .get('[data-testid="host-candidate-list"]')
+      .findAll('.record-code')
+      .map((node) => node.text())
+    const phageCodes = wrapper
+      .get('[data-testid="phage-candidate-list"]')
+      .findAll('.record-code')
+      .map((node) => node.text())
+    expect(hostCodes).toEqual(['KP-101', 'KP-102'])
+    expect(phageCodes).toEqual(['HJV001', 'HJV002'])
   })
 
   it('勾选范围与板型后预演板数与点位数', async () => {

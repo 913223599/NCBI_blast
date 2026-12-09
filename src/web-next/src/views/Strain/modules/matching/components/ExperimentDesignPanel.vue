@@ -76,8 +76,18 @@ const dragState = ref<{
   deselecting: boolean
 } | null>(null)
 
-const allHosts = computed(() => strainStore.records.filter((r) => r.sampleType === 'Bacteria'))
-const allPhages = computed(() => strainStore.records.filter((r) => r.sampleType === 'Phage'))
+function compareRecordCode(a: RecordLike, b: RecordLike): number {
+  const codeA = String(a.sampleCode || a.name || '').trim()
+  const codeB = String(b.sampleCode || b.name || '').trim()
+  return codeA.localeCompare(codeB, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' })
+}
+
+const allHosts = computed(() =>
+  strainStore.records.filter((r) => r.sampleType === 'Bacteria').sort(compareRecordCode)
+)
+const allPhages = computed(() =>
+  strainStore.records.filter((r) => r.sampleType === 'Phage').sort(compareRecordCode)
+)
 
 interface RecordLike {
   id: string
