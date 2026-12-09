@@ -1,0 +1,119 @@
+# 配型谱「实验-板-点位」录入模型阶段 1 研发留档
+
+> 对应规范：[docs/specs/biobank_matching_experiment_plate_spec.md](../../specs/biobank_matching_experiment_plate_spec.md)
+> 目标：把「点样平板读数 → 录入」从逐格开抽屉，改为「按实验设计板 → 按板读数 → 整板一次提交」。
+
+## 1. 背景
+
+原配型矩阵是事后统计视图：行列由已有测定反推，未测组合不出现；单元格是按钮，点击开右侧抽屉逐条填写，每格重复输入日期、操作员、方法，一次整板录入动辄上百次操作。后端 `POST /api/biobank/matching/assays/batch` 本就支持数组批量，前端却每次只提交 1 条。
+
+## 2. 本次落地内容
+
+### 2.1 数据层（[schema.py](../../../src/backend/services/biobank/schema.py)）
+
+沿用既有幂等 `ALTER TABLE` 迁移模式，零数据迁移：
+
+- `matching_panels` 追加 10 列：`experiment_code / dish_shape / plate_capacity / layout_json / fill_order / axis / replicate_count / status / operator / assay_date`，使其从「面板」升级为「实验」。
+- 新建 `matching_plates`（板：宿主 × 分段 × 复孔，唯一键 `panel_id + host_name + block_index + replicate_index`）与 `matching_plate_wells`（点位：`well_label / well_index / row / col / pos_x / pos_y / phage_sample_id`）。
+- `phage_host_assays` 追加 `plate_id` / `well_label` 溯源列与联合索引。
+- `clear_biobank_tables` 同步清理板与点位。
+
+### 2.2 存储层（[matching_store.py](../../../src/backend/services/biobank/matching_store.py)）
+
+- 新方法：`list_plates` / `get_plate` / `create_plates`（幂等，已存在板跳过且**不覆盖用户已编辑的点位绑定**）/ `replace_well_bindings` / `set_plate_status` / `get_plate_assay_index`。
+- 批量写入增加 `plate_id` / `well_label` 两列；`_prepare_assay_params` 在本次提交未携带溯源字段时**沿用旧值**，避免裂解关联登记等其它写入路径（`INSERT OR REPLACE` 语义）把溯源抹掉。
+- `list_assays` 默认排除 `status='void'` 的板，矩阵/覆盖率/明细自动获得作废语义；`include_void_plates=True` 可追溯。
+
+### 2.3 领域服务（[matching_plates.py](../../../src/backend/services/biobank/matching_plates.py)，新增）
+
+- `preview_plan`：板数 `|宿主| × ceil(|噬菌体|/容量) × 复孔数`、末板点样数、容量与间距告警。
+- `normalize_layout`：校验板型、点位数量上限（96）、`well_label` 唯一、坐标 `[0,1]`。
+- `generate_plates`：保存实验设计（含 `layout.scope` 回显选中范围）+ 按 `fill_order` 铺点位 + 幂等建板。
+- `update_wells` / `submit_readings` / `set_plate_void`：整板读数按 `(plate_id, well_label)` 定位覆盖，空孔与作废板跳过。
+
+### 2.4 路由（[biobank_matching.py](../../../src/backend/routes/biobank_matching.py)）
+
+新增 7 个端点，全部走 `run_in_threadpool` + `broadcaster.broadcast("data_updated", {"module": "biobank_matching"})`，错误按 `ValueError→400` / `LookupError→404` 映射。
+
+### 2.5 前端
+
+- [plateLayout.ts](../../../src/web-next/src/utils/plateLayout.ts)（新增）：方皿网格、圆皿同心环、8 种视图变换、填充顺序、板数估算。布局算法只在前端实现一次，后端只校验。
+- [ExperimentDesignPanel.vue](../../../src/web-next/src/views/Strain/modules/matching/components/ExperimentDesignPanel.vue)（新增）：Step 0 建实验 → 实验信息 → 宿主/噬菌体范围（按台账 `sampleType` 拆分）→ 板型与排布（方皿 36/80、圆皿 24 预设 + 自定义）→ 规模预演 → 生成。
+- [PlateReadingBoard.vue](../../../src/web-next/src/views/Strain/modules/matching/components/PlateReadingBoard.vue)（新增）：板列表 + 点阵 + 六键调色板；默认全阴底稿；`0–5` 赋值跳点、方向键移动、空格整板全阴、`Ctrl+Enter` 提交；视图旋转/镜像、整板作废、丢弃未保存。
+- [MatchingModule.vue](../../../src/web-next/src/views/Strain/modules/matching/MatchingModule.vue)：Tab 扩为 `实验设计 / 板读数录入 / 二维配型矩阵 / 实验明细与曲线 / 覆盖度与基因组关联`；空态首选入口改为「新建实验并生成板」，保留单条手工录入。
+- 桥接层新增 7 个方法与类型（`MatchingPlateSummary/Detail`、`ExperimentDesignPayload`、`PlateReadingInput` 等），`MatchingAssayItem` 补 `plate_id/well_label`。
+
+## 3. 关键决策
+
+1. **不新建 experiments 表**，直接把 `matching_panels` 升级为实验，避免 panel/experiment 双轨；旧面板 `layout_json` 为空即「自由录入模式」，行为不变。
+2. **布局算法单实现**（前端），后端只校验结构，杜绝 TS/Python 双份漂移。
+3. **点位标签改为「行字母 + 列号」**（A1/H10），与 96 孔板习惯一致；原先规范写的「列字母 + 行号」已修正。
+4. **圆皿 24 点取 8+16**：环半径 `0.42×i/k`、每环点数按半径等比分配，两环弧距相等约 14.8 mm；若按 6+18 分布则内外疏密不均。
+5. **作废语义下沉到 `list_assays`**，而不是在每个分析函数里过滤。
+6. **`axis=phage_per_plate` 阶段 1 显式拒绝**——板模型当前只有单宿主字段，硬转置会丢信息。
+
+## 4. 验证
+
+```powershell
+$env:PYTHONPATH="."; $env:PYTHONUTF8="1"
+.\.venv\Scripts\python.exe -m pytest tests/test_biobank_matching_plates.py -q   # 8 passed
+.\.venv\Scripts\python.exe -m pytest tests/test_biobank_connectors_and_plugins.py tests/test_biobank_matching_and_archive.py tests/test_biobank_lysis_links.py tests/test_biobank_online_sync_and_scheduler.py tests/test_biobank_preservation_workflow.py tests/test_freezer_occupancy_reconcile.py tests/test_biobank_label_print.py tests/test_biobank_matching_plates.py -q   # 79 passed
+
+Push-Location "src\web-next"
+npx vue-tsc -b --pretty false                                                  # 0 error
+npx eslint <changed files>                                                     # 0 error
+npx vitest run src/utils/__tests__/plateLayout.test.ts src/views/Strain/__tests__/matchingPlateReading.test.ts src/views/Strain/__tests__/matchingExperimentDesign.test.ts   # 25 passed
+npx vitest run src/views/Strain/__tests__/ src/components/strain/__tests__/ src/components/strain/list/__tests__/ ... # 116 passed
+Pop-Location
+```
+
+## 5. 迭代 2：界面密度与选择效率（用户试用反馈）
+
+试用后按四条反馈调整：
+
+1. **信息密度过低**：实验设计页由「四张卡片纵向堆叠」改为**紧凑双栏**（左栏范围选择 / 右栏实验信息+板型+预演），卡片内边距与字号下调，点阵预览缩到 116px；读数页板列表、调色板、按钮同步收紧。
+2. **选择样本太慢**：两条范围内新增
+   - **编号区间**：`HJBV0001-HJBV0012` / `HJBV0001-12` / `A~B` / `A 至 B`，回车即选中区间内全部样本（替换当前选择，避免误合并）；编号自身含 `-` 时改用 `~`，分隔符优先级已在解析器中处理；
+   - **拖拽框选**：在列表上按住拖出矩形，框到的样本追加进选择（`pointerdown/move/up` + `data-record-id` 命中判定，位移 <4px 视作普通点击）。
+3. **圆皿不要环形布点**：`generateRoundLayout` 改为复用方皿的「行 × 列」网格，再整体等比压缩到半径 0.45 的圆内（压缩比 <0.85 时提示减少点数）。圆皿 24 点预设改为 4×6；好处是读数可完全按行列复述，点标签从 `1..N` 变为 `A1..D6`。
+4. **筛选按钮被遮挡**：板列表改为 `flex:1; min-height:0` 的独立滚动区，筛选条 `flex:0 0 auto` 固定在列表上方；顺带补了窄屏断点（≤1180px 单栏 + 板列表横滑 + 调色板 6 列，≤720px 范围列表单列、预演指标 2 列）。
+
+行标签规则、视图变换、后端契约均未变，故后端零改动；`normalize_layout` 本就接受任意 `label`，无需迁移。
+
+## 5.1 迭代 3：全屏密度、朝向防错与「录完就换板」
+
+第二轮反馈落地：
+
+1. **全屏信息量**：设计页 `≥1600px` 时左栏加宽到 `1.55fr`、样本列表高度改为 `clamp(280px, calc(100vh - 480px), 760px)`、列表列宽缩到 138px；读数点阵上限收敛到 500px 并居中（720px 时点到点之间空白过大）。
+2. **创建实验区**：改成左对齐的窄条（`flex-direction: row`），不再是一大片居中空白。
+3. **框选可反向**：拖拽起手若落在已选中样本上，本次矩形内已选项会被取消；从空白处起手仍是追加。反复框选可纠错。
+4. **录完即换板**：录入序列只含已指派噬菌体的点位（空孔跳过），录到本板最后一点就停住；本板全部录完后显示提示条，`Enter` 直接切到下一块未读板（`plate-done-hint` / `next-plate-btn`）。
+5. **按属分组**：`genusOf()` 优先取台账 `codeGenus`，缺失则取编号前缀；属下拉列出「属码 · 物种（数量）」，支持「整属选中」，因此沙门氏菌与肠道沙门氏菌会归到同一 SMBS/SMPS 组。
+6. **朝向防错**：读数页顶部显示「视向：正面/反面 · 旋转角度 · 左上锚点 · 当前点位」，画布左上角钉方位锚标签、右上角标「↑ 上」；按钮为「旋转 90° / 翻到反面 / 重置回正面」（正面 0° 时置灰）；孔位标签字号与字重上调。
+7. **旋转/镜像后按视觉顺序录入**：新增 `orderPointsForDisplay`，按显示坐标排序得到导航序列，`↑/↓` 使用显示列数，避免转过视图后跳格。
+
+## 5.2 迭代 4：板号规则与逐行点数
+
+1. **板号改成「短码-宿主编号-分板号」**：`E1209-HJBV0001-01`，复孔追加 `-R2`。原实现用「宿主序号」并退化成面板 ID 尾 2 位（出现 `6d` 这类短码），现在实验短码默认 `E{MMDD}`，宿主片段取宿主样本编号（空白/斜杠替换为 `-`）。
+2. **逐行点数**：排布从「单一 capacity」改为 `rowCounts[]`，界面提供「行数 + 每行点数」输入，支持第一行 6 个、第二行 8 个这类不等长行；`generateRaggedLayout` 在每行内等距分布，圆皿再把整张不等长网格压进圆内。
+3. 读数页 `↑/↓` 改为「按视觉行取最近 x」（`moveVerticalIndex`），逐行不等长时也不会跳错行；`rowCounts` 会随实验设计落库（`layout.points` 的 `row` 分布），重开向导可回显。
+
+## 5.3 迭代 5：异常点位、判读参照、孔位可读性与两级顺序
+
+按用户取舍，阶段 2 只做 2.4（异常点位）与 2.5（判读参照），并追加两项现场需求：
+
+1. **单点异常（2.4）**：`matching_plate_wells` 新增 `well_status`（`normal|void`）与 `notes`；`submit_readings` 跳过异常点位且不生成测定记录，整板与其它点位不受影响；读数页「点位编辑」里可勾选异常并填原因。
+2. **判读参照（2.5）**：读数页新增「判读参照」面板，给出 CL/+++/++/+/±/- 六级标准与判读要点（后续可替换为实验室实拍标准图）。
+3. **孔位显示噬菌体**：点位圆环改为「等级 + 噬菌体编号 + 孔位」三行，可一键隐藏编号；新增「孔位对照」表（孔位 → 噬菌体 → 当前等级，点击定位）。
+4. **两级顺序**：
+   - 模板级：`fill_order` 增加 `serpentine`（蛇形往返），并支持自定义 `point_order`（**弹出整板「板图编辑器」**：拖拽点位插入、输入目标序号移动，内置行/列/蛇形/反转/重置预设，并直接显示已选噬菌体按序落到哪个点位；落库到 `layout_json.point_order`），后端 `_order_for_assignment` 优先按 `point_order` 指派；
+   - 单板级：读数页「点位编辑」同样复用该板图编辑器（显示每个点位已绑定的噬菌体），应用后立即写回本板 `well_index`。
+5. 后端 `update_wells` 支持写回 `well_index/well_status/notes`，并校验状态枚举；`PUT /plates/{id}/wells` 无需新增路由。
+
+## 6. 遗留（阶段 2/3）
+
+- 工作单导出/打印（2.1 暂缓）、扫码带出编号（2.3 暂缓）、旧板号迁移（2.6 暂缓）。
+- 点位拖拽交换与手工改号的前端交互（后端 `PUT /plates/{id}/wells` 已就绪；当前用 ↑/↓ 改顺序、设计页逐项排序）。
+- 本地 xlsx 反向导入布局与读数；矩阵按实验过滤。
+- 圆皿重叠点位的手工微调（当前只支持整体网格压缩）。
+- `phage_per_plate` 轴向。

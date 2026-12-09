@@ -1,0 +1,291 @@
+import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+const {
+  mockListMatchingPlates,
+  mockGetMatchingPlate,
+  mockSubmitMatchingPlateReadings,
+  mockVoidMatchingPlate,
+  mockUpdateMatchingPlateWells,
+} = vi.hoisted(() => ({
+  mockListMatchingPlates: vi.fn(),
+  mockGetMatchingPlate: vi.fn(),
+  mockSubmitMatchingPlateReadings: vi.fn(),
+  mockVoidMatchingPlate: vi.fn(),
+  mockUpdateMatchingPlateWells: vi.fn(),
+}))
+
+vi.mock('../../../bridge', () => ({
+  onEvent: vi.fn(() => vi.fn()),
+  getBridge: () => ({
+    listMatchingPlates: mockListMatchingPlates,
+    getMatchingPlate: mockGetMatchingPlate,
+    submitMatchingPlateReadings: mockSubmitMatchingPlateReadings,
+    voidMatchingPlate: mockVoidMatchingPlate,
+    updateMatchingPlateWells: mockUpdateMatchingPlateWells,
+  }),
+}))
+
+import PlateReadingBoard from '../modules/matching/components/PlateReadingBoard.vue'
+
+const PLATE_SUMMARY = {
+  id: 'plate_1',
+  panel_id: 'panel_1',
+  plate_no: 'E0101-01-01-01',
+  host_strain_id: 'h1',
+  host_name: '宿主1',
+  host_species: 'Klebsiella pneumoniae',
+  block_index: 1,
+  replicate_index: 1,
+  capacity: 4,
+  status: 'designed',
+  well_count: 4,
+  assigned_count: 3,
+  read_count: 0,
+}
+
+const WELLS = [
+  { id: 'w1', plate_id: 'plate_1', well_label: 'A1', well_index: 0, row: 0, col: 0, pos_x: 0.3, pos_y: 0.3, phage_sample_id: 'p1', phage_name: '噬菌体1' },
+  { id: 'w2', plate_id: 'plate_1', well_label: 'A2', well_index: 1, row: 0, col: 1, pos_x: 0.7, pos_y: 0.3, phage_sample_id: 'p2', phage_name: '噬菌体2' },
+  { id: 'w3', plate_id: 'plate_1', well_label: 'B1', well_index: 2, row: 1, col: 0, pos_x: 0.3, pos_y: 0.7, phage_sample_id: 'p3', phage_name: '噬菌体3' },
+  { id: 'w4', plate_id: 'plate_1', well_label: 'B2', well_index: 3, row: 1, col: 1, pos_x: 0.7, pos_y: 0.7, phage_sample_id: null, phage_name: null },
+]
+
+const EXISTING_ASSAY = {
+  id: 'assay_1',
+  panel_id: 'panel_1',
+  phage_sample_id: 'p1',
+  phage_name: '噬菌体1',
+  host_strain_id: 'h1',
+  host_name: '宿主1',
+  host_species: 'Klebsiella pneumoniae',
+  assay_type: 'spot',
+  lysis_score: 3,
+  eop: null,
+  spot_grade: '++',
+  plaque_diameter_mm: null,
+  halo_diameter_mm: null,
+  moi: null,
+  replicate_index: 1,
+  growth_inhibition_pct: null,
+  auc_ratio: null,
+  od_curve: null,
+  assay_date: null,
+  operator: null,
+  notes: null,
+  source_type: 'manual',
+  source_connector_id: null,
+  external_row_key: null,
+  synced_at: null,
+  is_verified: true,
+  plate_id: 'plate_1',
+  well_label: 'A1',
+  created_at: null,
+  updated_at: null,
+}
+
+function setupMocks(): void {
+  mockListMatchingPlates.mockResolvedValue({ items: [PLATE_SUMMARY], total: 1 })
+  mockGetMatchingPlate.mockResolvedValue({
+    success: true,
+    item: {
+      ...PLATE_SUMMARY,
+      layout: { shape: 'square', capacity: 4, points: [], warnings: [] },
+      wells: WELLS,
+      assays: [EXISTING_ASSAY],
+      read_count: 1,
+    },
+  })
+  mockSubmitMatchingPlateReadings.mockResolvedValue({
+    success: true,
+    inserted_count: 0,
+    updated_count: 2,
+  })
+  mockVoidMatchingPlate.mockResolvedValue({ success: true })
+  mockUpdateMatchingPlateWells.mockResolvedValue({ success: true })
+}
+
+/** 两块板的场景：用于验证「录完回车进入下一板」 */
+function setupTwoPlates(): void {
+  const second = { ...PLATE_SUMMARY, id: 'plate_2', plate_no: 'E0101-01-02-01' }
+  mockListMatchingPlates.mockResolvedValue({ items: [PLATE_SUMMARY, second], total: 2 })
+  mockGetMatchingPlate.mockImplementation(async (plateId: string) => ({
+    success: true,
+    item:
+      plateId === 'plate_2'
+        ? {
+            ...second,
+            layout: { shape: 'square', capacity: 4, points: [], warnings: [] },
+            wells: WELLS.map((well) => ({ ...well, plate_id: 'plate_2' })),
+            assays: [],
+            read_count: 0,
+          }
+        : {
+            ...PLATE_SUMMARY,
+            layout: { shape: 'square', capacity: 4, points: [], warnings: [] },
+            wells: WELLS,
+            assays: [EXISTING_ASSAY],
+            read_count: 1,
+          },
+  }))
+}
+
+async function mountBoard() {
+  const wrapper = mount(PlateReadingBoard, {
+    props: {
+      panelId: 'panel_1',
+      panel: { id: 'panel_1', name: '实验A', assay_date: '2026-12-09', operator: '张三' },
+    },
+  })
+  await flushPromises()
+  return wrapper
+}
+
+describe('PlateReadingBoard', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    setupMocks()
+    vi.clearAllMocks()
+    setupMocks()
+  })
+
+  it('加载实验板并回显已有读数', async () => {
+    const wrapper = await mountBoard()
+    expect(wrapper.text()).toContain('E0101-01-01-01')
+    expect(wrapper.text()).toContain('宿主1')
+    expect(wrapper.findAll('[data-testid^="board-well-"]')).toHaveLength(4)
+    const a1 = wrapper.get('[data-testid="board-well-A1"]')
+    expect(a1.text()).toContain('++')
+    expect(a1.classes()).toContain('touched')
+  })
+
+  it('焦点从首个未读点位开始，数字键赋值后跳到下一个未读点位', async () => {
+    const wrapper = await mountBoard()
+    const board = wrapper.get('[data-testid="plate-board"]')
+    // A1 已有读数，首个未读点位是 A2
+    await board.trigger('keydown', { key: '5' })
+    expect(wrapper.get('[data-testid="board-well-A2"]').text()).toContain('CL')
+    // 再按 0 给下一个点位 B1 赋无裂解，空孔 B2 不参与
+    await board.trigger('keydown', { key: '0' })
+    expect(wrapper.get('[data-testid="board-well-B1"]').text()).toContain('-')
+    expect(wrapper.find('[data-testid="plate-done-hint"]').exists()).toBe(true)
+  })
+
+  it('旋转/翻面后可一键重置回正面 0°', async () => {
+    const wrapper = await mountBoard()
+    const resetBtn = wrapper.get('[data-testid="reset-view-btn"]')
+    expect(resetBtn.attributes('disabled')).toBeDefined()
+
+    await wrapper.get('[data-testid="rotate-view-btn"]').trigger('click')
+    await wrapper.get('[data-testid="mirror-view-btn"]').trigger('click')
+    expect(wrapper.get('[data-testid="view-strip"]').text()).toContain('90°')
+    expect(wrapper.get('[data-testid="view-strip"]').text()).toContain('反面')
+    expect(resetBtn.attributes('disabled')).toBeUndefined()
+
+    await resetBtn.trigger('click')
+    expect(wrapper.get('[data-testid="view-strip"]').text()).toContain('0°')
+    expect(wrapper.get('[data-testid="view-strip"]').text()).toContain('正面')
+    expect(wrapper.get('[data-testid="reset-view-btn"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('整板录完后按 Enter 进入下一块实验板', async () => {
+    setupTwoPlates()
+    const wrapper = await mountBoard()
+    await wrapper.get('[data-testid="fill-all-negative-btn"]').trigger('click')
+    await wrapper.get('[data-testid="plate-board"]').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+
+    expect(mockGetMatchingPlate).toHaveBeenLastCalledWith('plate_2')
+    expect(wrapper.text()).toContain('E0101-01-02-01')
+  })
+
+  it('孔位对照表显示孔位对应的噬菌体，判读参照给出六级标准', async () => {
+    const wrapper = await mountBoard()
+    await wrapper.get('[data-testid="toggle-well-table"]').trigger('click')
+    const rows = wrapper.get('[data-testid="well-table-panel"]').findAll('.well-table-row')
+    expect(rows).toHaveLength(4)
+    expect(rows[0].text()).toContain('A1')
+    expect(rows[0].text()).toContain('噬菌体1')
+    expect(rows[3].text()).toContain('空孔')
+
+    await wrapper.get('[data-testid="toggle-reference-panel"]').trigger('click')
+    const reference = wrapper.get('[data-testid="reference-panel"]')
+    expect(reference.text()).toContain('全裂解')
+    expect(reference.text()).toContain('无裂解')
+    expect(reference.findAll('.ref-row')).toHaveLength(6)
+  })
+
+  it('点位编辑可标记异常，并通过板图拖拽调整单板顺序', async () => {
+    const wrapper = await mountBoard()
+    await wrapper.get('[data-testid="toggle-well-editor"]').trigger('click')
+    expect(wrapper.get('[data-testid="well-editor-panel"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="well-void-A1"]').setValue(true)
+    await wrapper.get('[data-testid="well-note-A1"]').setValue('双斑')
+
+    await wrapper.get('[data-testid="open-plate-order-dialog"]').trigger('click')
+    await flushPromises()
+    const dialogEl = document.querySelector('[data-testid="plate-order-dialog"]') as HTMLElement
+    expect(dialogEl).not.toBeNull()
+    const dialog = new DOMWrapper(dialogEl)
+    // 板图里显示每个点位已绑定的噬菌体
+    expect(dialog.get('[data-testid="order-well-A1"]').text()).toContain('噬菌体1')
+
+    await dialog.get('[data-testid="order-well-A2"]').trigger('dragstart')
+    await dialog.get('[data-testid="order-well-A1"]').trigger('drop')
+    await flushPromises()
+    await dialog.get('[data-testid="order-confirm-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockUpdateMatchingPlateWells).toHaveBeenCalledTimes(1)
+    const [plateId, wells] = mockUpdateMatchingPlateWells.mock.calls[0]
+    expect(plateId).toBe('plate_1')
+    const order = wells.map((well: { well_label: string }) => well.well_label)
+    expect(order.slice(0, 2)).toEqual(['A2', 'A1'])
+    const a1 = wells.find((well: { well_label: string }) => well.well_label === 'A1')
+    expect(a1.well_status).toBe('void')
+    expect(a1.notes).toBe('双斑')
+    expect(wells.map((well: { well_index: number }) => well.well_index)).toEqual([0, 1, 2, 3])
+    wrapper.unmount()
+  })
+
+  it('孔位默认显示噬菌体编号，可一键隐藏', async () => {
+    const wrapper = await mountBoard()
+    expect(wrapper.get('[data-testid="board-well-A1"]').find('.well-phage').text()).toContain('噬菌体1')
+    await wrapper.get('[data-testid="toggle-phage-label"]').trigger('click')
+    expect(wrapper.get('[data-testid="board-well-A1"]').find('.well-phage').exists()).toBe(false)
+  })
+
+  it('整板全阴一键填充并提交时跳过空孔', async () => {
+    const wrapper = await mountBoard()
+    await wrapper.get('[data-testid="fill-all-negative-btn"]').trigger('click')
+    const submit = wrapper.get('[data-testid="submit-plate-readings-btn"]')
+    expect(submit.text()).toContain('3')
+    await submit.trigger('click')
+    await flushPromises()
+
+    expect(mockSubmitMatchingPlateReadings).toHaveBeenCalledTimes(1)
+    const [plateId, readings] = mockSubmitMatchingPlateReadings.mock.calls[0]
+    expect(plateId).toBe('plate_1')
+    expect(readings.map((r: { well_label: string }) => r.well_label)).toEqual(['A1', 'A2', 'B1'])
+    expect(readings.every((r: { spot_grade: string }) => r.spot_grade === '-')).toBe(true)
+    expect(readings[0].assay_date).toBe('2026-12-09')
+    expect(readings[0].operator).toBe('张三')
+  })
+
+  it('点击调色板后点击点位即按画笔等级落值', async () => {
+    const wrapper = await mountBoard()
+    await wrapper.get('[data-testid="palette-+++"]').trigger('click')
+    await wrapper.get('[data-testid="board-well-B1"]').trigger('click')
+    expect(wrapper.get('[data-testid="board-well-B1"]').text()).toContain('+++')
+  })
+
+  it('未选择画笔时点击点位只切换焦点不写值', async () => {
+    const wrapper = await mountBoard()
+    await wrapper.get('[data-testid="board-well-A2"]').trigger('click')
+    expect(wrapper.get('[data-testid="board-well-A2"]').classes()).toContain('active')
+    expect(wrapper.get('[data-testid="board-well-A2"]').text()).toContain('-')
+    expect(wrapper.get('[data-testid="board-well-A2"]').classes()).not.toContain('touched')
+  })
+})

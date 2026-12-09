@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 59 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 62 份子文档）。
 
 ## 目录结构
 
@@ -27,6 +27,7 @@ docs/
 ## 1. 长期规范与架构基线 (`specs/`)
 
 - [specs/biobank_strain_coding_and_layout_spec.md](specs/biobank_strain_coding_and_layout_spec.md) — 实验室菌株库 4 位属码公式、来源标识、冻存盒号与人工排布规范
+- [specs/biobank_matching_experiment_plate_spec.md](specs/biobank_matching_experiment_plate_spec.md) — 配型谱「实验-板-点位」录入模型、方皿/圆皿布局算法与整板读数提交规范
 - [specs/cloud_database_schema_and_indexes.md](specs/cloud_database_schema_and_indexes.md) — TiDB Cloud 单集群双库（`biobank`：细菌/病毒）表结构、同步协议 v2.1 与验收门禁规范
 - [specs/project_structure.md](specs/project_structure.md) — 工程全目录结构与模块职责基线快照
 - [specs/category_terms_deep_audit_report.md](specs/category_terms_deep_audit_report.md) — 全数据库功能分类术语深度审计报告
@@ -34,6 +35,7 @@ docs/
 ## 2. 升级与重构实施计划 (`plans/`)
 
 - [plans/biobank_matching_upgrade_plan.md](plans/biobank_matching_upgrade_plan.md) — 菌毒种库 6 卡片重构、配型谱与在线文档插件体系实施计划
+- [plans/matching_plate_phase2_plan.md](plans/matching_plate_phase2_plan.md) — 配型谱「实验-板-点位」阶段 2/3 实施计划（工作单、点位编辑、矩阵按实验过滤）
 - [plans/phage_platform_upgrade_plan.md](plans/phage_platform_upgrade_plan.md) — 噬菌体研究能力补齐、架构消重与交互重做 5 阶段实施计划
 - [plans/phage_structure_optimization_plan.md](plans/phage_structure_optimization_plan.md) — 噬菌体结构与尾型预测优化阶段计划
 
@@ -52,6 +54,7 @@ docs/
 - [records/biobank/phage_preservation_fields_and_sequencing_fix.md](records/biobank/phage_preservation_fields_and_sequencing_fix.md) — 噬菌体入库字段缺失（地址来源等）与「是否测序」默认填“是”问题修复记录
 - [records/biobank/sangon_and_blast_original_code_column.md](records/biobank/sangon_and_blast_original_code_column.md) — 生工 16S 与常规 BLAST 结果表新增「原始编号」列（导出前编辑/批量粘贴与入库直拉）研发留档
 - [records/biobank/phage_host_param_propagation_fix.md](records/biobank/phage_host_param_propagation_fix.md) — 噬菌体保藏最适宿主/初始宿主参数传递、行内保存与远端写回防污染修复记录
+- [records/biobank/matching_experiment_plate_record.md](records/biobank/matching_experiment_plate_record.md) — 配型谱「实验-板-点位」录入模型阶段 1（实验设计、整板读数、作废语义）研发留档
 
 ### 3.2 噬菌体平台与生信流水线 (`records/phage_and_bio/`)
 

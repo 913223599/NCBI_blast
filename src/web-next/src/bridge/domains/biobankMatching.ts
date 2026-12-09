@@ -1,6 +1,7 @@
 /**
  * 桥接域模块：菌毒种库配型谱、干湿基因组桥接与本地实验资料附件归档
  */
+import type { PlateLayout } from '../../utils/plateLayout'
 import { API_BASE, apiDelete, apiGet, apiPost, getClientId } from '../httpClient'
 
 export type MatchingMetric =
@@ -26,6 +27,17 @@ export interface MatchingPanel {
   created_at: string | null
   updated_at: string | null
   assay_count?: number
+  /** 实验短码，例如 E1209-01 */
+  experiment_code?: string | null
+  dish_shape?: 'square' | 'round'
+  plate_capacity?: number
+  layout?: PlateLayout | null
+  fill_order?: 'row' | 'col' | 'serpentine'
+  axis?: 'host_per_plate' | 'phage_per_plate'
+  replicate_count?: number
+  status?: 'draft' | 'designed' | 'reading' | 'done'
+  operator?: string | null
+  assay_date?: string | null
 }
 
 export interface MatchingPanelPayload {
@@ -37,6 +49,99 @@ export interface MatchingPanelPayload {
   default_conditions?: Record<string, unknown>
   connector_id?: string | null
   is_local_archived?: boolean
+  experiment_code?: string
+  dish_shape?: 'square' | 'round'
+  plate_capacity?: number
+  layout?: PlateLayout
+  fill_order?: 'row' | 'col' | 'serpentine'
+  replicate_count?: number
+  status?: string
+  operator?: string | null
+  assay_date?: string | null
+}
+
+export interface ExperimentScopeEntry {
+  sample_id?: string
+  name: string
+  species?: string
+}
+
+export interface ExperimentDesignPayload {
+  hosts: ExperimentScopeEntry[]
+  phages: ExperimentScopeEntry[]
+  layout: PlateLayout
+  fill_order?: 'row' | 'col' | 'serpentine'
+  replicate_count?: number
+  experiment_code?: string
+  operator?: string
+  assay_date?: string
+}
+
+export interface ExperimentPreview {
+  success?: boolean
+  axis?: string
+  capacity: number
+  host_count: number
+  phage_count: number
+  blocks: number
+  plates_per_unit: number
+  total_plates: number
+  total_wells: number
+  last_block_fill: number
+  empty_wells_per_plate?: number
+  warnings: string[]
+}
+
+export interface MatchingPlateWell {
+  id?: string
+  plate_id?: string
+  well_label: string
+  well_index: number
+  row: number | null
+  col: number | null
+  pos_x: number
+  pos_y: number
+  phage_sample_id: string | null
+  phage_name: string | null
+  /** normal | void（异常/双斑/污染点位不参与读数统计） */
+  well_status?: 'normal' | 'void' | string
+  notes?: string | null
+}
+
+export type MatchingPlateStatus = 'designed' | 'spotted' | 'read' | 'void'
+
+export interface MatchingPlateSummary {
+  id: string
+  panel_id: string
+  plate_no: string
+  host_strain_id: string | null
+  host_name: string
+  host_species: string | null
+  block_index: number
+  replicate_index: number
+  capacity: number
+  status: MatchingPlateStatus
+  layout?: PlateLayout | null
+  orientation?: Record<string, unknown> | null
+  well_count: number
+  assigned_count: number
+  read_count: number
+  notes?: string | null
+}
+
+export interface MatchingPlateDetail extends MatchingPlateSummary {
+  wells: MatchingPlateWell[]
+  assays: MatchingAssayItem[]
+}
+
+export interface PlateReadingInput {
+  well_label: string
+  spot_grade?: string | null
+  lysis_score?: number | null
+  eop?: number | null
+  notes?: string | null
+  assay_date?: string | null
+  operator?: string | null
 }
 
 export interface OdCurvePoint {
@@ -75,6 +180,8 @@ export interface MatchingAssayItem {
   external_row_key: string | null
   synced_at: string | null
   is_verified: boolean
+  plate_id?: string | null
+  well_label?: string | null
   created_at: string | null
   updated_at: string | null
 }
@@ -460,6 +567,89 @@ export const biobankMatchingDomain = {
     items: BatchAssayInput[]
   }): Promise<{ success?: boolean; saved_count?: number; items?: MatchingAssayItem[]; error?: string }> {
     return await apiPost('/api/biobank/matching/assays/batch', payload)
+  },
+
+  async previewMatchingExperiment(payload: {
+    host_count: number
+    phage_count: number
+    capacity: number
+    replicate_count?: number
+    axis?: string
+  }): Promise<ExperimentPreview> {
+    return await apiPost<ExperimentPreview>('/api/biobank/matching/experiments/preview', payload)
+  },
+
+  async generateMatchingPlates(
+    panelId: string,
+    payload: ExperimentDesignPayload
+  ): Promise<{
+    success?: boolean
+    experiment_code?: string
+    generated_plates?: number
+    plates?: MatchingPlateSummary[]
+    error?: string
+  }> {
+    return await apiPost(
+      `/api/biobank/panels/${encodeURIComponent(panelId)}/plates/generate`,
+      payload
+    )
+  },
+
+  async listMatchingPlates(
+    panelId: string
+  ): Promise<{ items?: MatchingPlateSummary[]; total?: number; error?: string }> {
+    return await apiGet(`/api/biobank/panels/${encodeURIComponent(panelId)}/plates`)
+  },
+
+  async getMatchingPlate(
+    plateId: string
+  ): Promise<{ success?: boolean; item?: MatchingPlateDetail; error?: string }> {
+    return await apiGet(`/api/biobank/plates/${encodeURIComponent(plateId)}`)
+  },
+
+  async updateMatchingPlateWells(
+    plateId: string,
+    wells: MatchingPlateWell[]
+  ): Promise<{ success?: boolean; plate?: MatchingPlateDetail; error?: string }> {
+    try {
+      const res = await fetch(`${API_BASE}/api/biobank/plates/${encodeURIComponent(plateId)}/wells`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-ID': getClientId(),
+        },
+        body: JSON.stringify({ wells }),
+      })
+      if (!res.ok) {
+        return { success: false, error: `HTTP ${res.status}: ${await res.text().catch(() => '')}` }
+      }
+      return (await res.json()) as { success?: boolean; plate?: MatchingPlateDetail }
+    } catch (err) {
+      return { success: false, error: String(err) }
+    }
+  },
+
+  async submitMatchingPlateReadings(
+    plateId: string,
+    readings: PlateReadingInput[]
+  ): Promise<{
+    success?: boolean
+    inserted_count?: number
+    updated_count?: number
+    skipped?: Array<{ well_label?: string; reason?: string }>
+    plate?: MatchingPlateDetail
+    error?: string
+  }> {
+    return await apiPost(`/api/biobank/plates/${encodeURIComponent(plateId)}/readings`, { readings })
+  },
+
+  async voidMatchingPlate(
+    plateId: string,
+    notes?: string
+  ): Promise<{ success?: boolean; plate?: MatchingPlateDetail; error?: string }> {
+    return await apiPost(`/api/biobank/plates/${encodeURIComponent(plateId)}/void`, {
+      notes: notes ?? null,
+    })
   },
 
   async saveAssayOdCurve(payload: {

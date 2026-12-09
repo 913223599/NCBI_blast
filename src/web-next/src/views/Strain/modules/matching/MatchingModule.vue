@@ -14,8 +14,10 @@ import { shouldSubmitOnEnter } from '../../../../utils/ime'
 import AssayCellDrawer from './components/AssayCellDrawer.vue'
 import CoverageAndBridgePanel from './components/CoverageAndBridgePanel.vue'
 import EntityResolveModal from './components/EntityResolveModal.vue'
+import ExperimentDesignPanel from './components/ExperimentDesignPanel.vue'
 import MatchingMatrixGrid from './components/MatchingMatrixGrid.vue'
 import MatchingOnlineSyncBar from './components/MatchingOnlineSyncBar.vue'
+import PlateReadingBoard from './components/PlateReadingBoard.vue'
 import { useMatchingWorkspace } from './composables/useMatchingWorkspace'
 
 const { t } = useI18n()
@@ -147,6 +149,10 @@ function goToCreateMatchingConnector(): void {
       query: { create: 'matching_assays', plugin: 'tencent_docs_browser' },
     })
   }
+}
+
+function onExperimentGenerated(): void {
+  void refreshWorkspaceData()
 }
 
 onMounted(() => {
@@ -294,8 +300,30 @@ onMounted(() => {
       />
     </header>
 
-    <!-- 3 个功能 Tab -->
+    <!-- 功能 Tab -->
     <div class="wb-tabs-bar" role="tablist">
+      <button
+        type="button"
+        role="tab"
+        class="wb-tab-btn"
+        :class="{ active: activeTab === 'design' }"
+        data-testid="tab-btn-design"
+        :aria-selected="activeTab === 'design'"
+        @click="activeTab = 'design'"
+      >
+        实验设计
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="wb-tab-btn"
+        :class="{ active: activeTab === 'reading' }"
+        data-testid="tab-btn-reading"
+        :aria-selected="activeTab === 'reading'"
+        @click="activeTab = 'reading'"
+      >
+        板读数录入
+      </button>
       <button
         type="button"
         role="tab"
@@ -331,18 +359,48 @@ onMounted(() => {
       </button>
     </div>
 
-    <!-- Tab 1：二维配型矩阵 -->
-    <section v-if="activeTab === 'matrix'">
+    <!-- Tab 1：实验设计（命名 → 范围 → 板型 → 生成板与点位） -->
+    <section v-if="activeTab === 'design'">
+      <ExperimentDesignPanel
+        :panel-id="activePanelId"
+        :panel="activePanel"
+        @generated="onExperimentGenerated"
+        @go-reading="activeTab = 'reading'"
+        @select-panel="(id) => selectPanel(id)"
+      />
+    </section>
+
+    <!-- Tab 2：板读数录入 -->
+    <section v-else-if="activeTab === 'reading'">
+      <PlateReadingBoard
+        :panel-id="activePanelId"
+        :panel="activePanel"
+        @refresh="onExperimentGenerated"
+      />
+    </section>
+
+    <!-- Tab 3：二维配型矩阵 -->
+    <section v-else-if="activeTab === 'matrix'">
       <div v-if="!hasAssayData && !loading" class="wb-card empty-state-card">
         <h3 class="empty-title">{{ t('strain.matching.empty_title') }}</h3>
         <p class="empty-desc">{{ t('strain.matching.empty_desc') }}</p>
         <div class="starter-steps-grid">
           <div class="starter-step-card">
             <span class="step-index">方式 1</span>
-            <h4>手工录入湿实验测定</h4>
-            <p>逐条填写噬菌体、宿主菌株、点滴裂解分、EOP 与 OD600 生长曲线。</p>
-            <button type="button" class="wb-btn-primary" @click="openNewAssayDrawer">
-              + 新增测定记录
+            <h4>按实验设计板并录入</h4>
+            <p>
+              命名本次实验、勾选宿主与噬菌体范围、选择板型与每板点样数，生成实验板后按点位整板读数。
+            </p>
+            <button
+              type="button"
+              class="wb-btn-primary"
+              data-testid="start-design-btn"
+              @click="activeTab = 'design'"
+            >
+              新建实验并生成板
+            </button>
+            <button type="button" class="wb-btn-outline" @click="openNewAssayDrawer">
+              单条手工录入
             </button>
           </div>
           <div class="starter-step-card">
@@ -476,8 +534,8 @@ onMounted(() => {
       </div>
     </section>
 
-    <!-- Tab 3：覆盖度与干湿联动 -->
-    <section v-else>
+    <!-- Tab 5：覆盖度与干湿联动 -->
+    <section v-else-if="activeTab === 'bridge'">
       <CoverageAndBridgePanel
         :coverage-report="coverageReport"
         :genomic-bridge="genomicBridge"

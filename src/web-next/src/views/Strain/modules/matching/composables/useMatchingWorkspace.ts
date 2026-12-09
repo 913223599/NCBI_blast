@@ -28,7 +28,7 @@ import { createLogger } from '../../../../../utils/logger'
 
 const logger = createLogger('BiobankMatching')
 
-export type MatchingTabKey = 'matrix' | 'assays' | 'bridge'
+export type MatchingTabKey = 'design' | 'reading' | 'matrix' | 'assays' | 'bridge'
 
 export interface EditingCellDraft {
   id?: string

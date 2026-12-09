@@ -26,10 +26,11 @@ description: >-
 - 双向裂解关联经 `/api/biobank/matching/links*` 端点按 `phage + host` 对去重维护，裂解等级 ⇄ 评分统一复用 `src/web-next/src/utils/lysisGrading.ts`（对齐后端 `SPOT_GRADE_TO_SCORE`），写删后须同时广播 `strains` 与 `biobank_matching`。
 - `POST /api/biobank/sync/commit` 后必须调用 `invalidate_cache()` 并广播 WebSocket；跨模块分析结果通过 `recordSampleAnalysisLink()` 幂等回写。
 - `+ 快速入库` 按钮仅在 Hub 首页、`storage`、`catalog` 视图展示；同步调度器 `BiobankSyncScheduler` 启动时自动重置僵尸 `checking`/`running` 状态。
+- **配型实验-板-点位**：`matching_panels` 即「实验」（`experiment_code/dish_shape/plate_capacity/layout_json/status/operator/assay_date`），`matching_plates`（宿主 × 分段 × 复孔，`plate_no`）与 `matching_plate_wells`（点位绑定，方皿 `A1` 行字母+列号、圆皿序号）。布局几何只由 `src/web-next/src/utils/plateLayout.ts` 生成、后端仅校验（容量 ≤96、标签唯一、坐标 0..1）；读数按 `(plate_id, well_label)` 覆盖写入 `phage_host_assays`，作废板（`status='void'`）由 `list_assays` 默认排除，复用 `POST /api/biobank/matching/assays/batch`。
 
 ## 4. 专属测试命令
 ```powershell
 $env:PYTHONPATH="."; $env:PYTHONUTF8="1"
-.\.venv\Scripts\python.exe -m pytest tests/test_biobank_connectors_and_plugins.py tests/test_biobank_matching_and_archive.py tests/test_biobank_lysis_links.py tests/test_biobank_online_sync_and_scheduler.py tests/test_biobank_preservation_workflow.py tests/test_freezer_occupancy_reconcile.py tests/test_biobank_label_print.py tests/test_repo_hygiene.py -q
+.\.venv\Scripts\python.exe -m pytest tests/test_biobank_connectors_and_plugins.py tests/test_biobank_matching_and_archive.py tests/test_biobank_lysis_links.py tests/test_biobank_online_sync_and_scheduler.py tests/test_biobank_preservation_workflow.py tests/test_freezer_occupancy_reconcile.py tests/test_biobank_label_print.py tests/test_biobank_matching_plates.py tests/test_repo_hygiene.py -q
 Push-Location "src\web-next"; npx vitest run src/views/Strain/__tests__/ src/components/strain/__tests__/ src/components/strain/list/__tests__/ src/components/common/__tests__/OperationOverlay.test.ts src/utils/__tests__/titerFormat.test.ts src/views/OtherTools/__tests__/sangonOriginalCodes.test.ts; Pop-Location
 ```

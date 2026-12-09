@@ -210,6 +210,7 @@ class MatchingStore:
     @staticmethod
     def _row_to_panel(row: sqlite3.Row, assay_count: Optional[int] = None) -> Dict[str, Any]:
         raw_cond = row["default_conditions_json"]
+        raw_layout = row["layout_json"] if "layout_json" in row.keys() else None
         result: Dict[str, Any] = {
             "id": row["id"],
             "name": row["name"],
@@ -221,6 +222,17 @@ class MatchingStore:
             "connector_id": row["connector_id"],
             "last_synced_at": row["last_synced_at"],
             "is_local_archived": bool(row["is_local_archived"]),
+            "experiment_code": row["experiment_code"] if "experiment_code" in row.keys() else None,
+            "dish_shape": (row["dish_shape"] if "dish_shape" in row.keys() else None) or "square",
+            "plate_capacity": int(row["plate_capacity"]) if "plate_capacity" in row.keys() and row["plate_capacity"] else 36,
+            "layout_json": raw_layout,
+            "layout": _deserialize_json_field(raw_layout, context="panel.layout"),
+            "fill_order": (row["fill_order"] if "fill_order" in row.keys() else None) or "row",
+            "axis": (row["axis"] if "axis" in row.keys() else None) or "host_per_plate",
+            "replicate_count": int(row["replicate_count"]) if "replicate_count" in row.keys() and row["replicate_count"] else 1,
+            "status": (row["status"] if "status" in row.keys() else None) or "draft",
+            "operator": row["operator"] if "operator" in row.keys() else None,
+            "assay_date": row["assay_date"] if "assay_date" in row.keys() else None,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -262,44 +274,124 @@ class MatchingStore:
             return self._row_to_panel(row, assay_count=row["assay_count"]) if row else None
 
     def upsert_panel(self, data: Mapping[str, Any]) -> Dict[str, Any]:
-        """创建或更新配型谱面板，兼容 snake_case 与 camelCase。"""
+        """创建或更新配型谱面板，兼容 snake_case 与 camelCase；未提交字段沿用库内旧值。"""
         name = str(_pick(data, "name", default="") or "").strip()
         if not name:
             raise ValueError("配型谱名称不能为空")
 
         now = datetime.now().isoformat()
         panel_id = str(_pick(data, "id", default="") or "").strip() or f"panel_{uuid.uuid4().hex[:12]}"
-        assay_method = str(_pick(data, "assay_method", "assayMethod", default="spot") or "spot").strip()
-        default_metric = str(_pick(data, "default_metric", "defaultMetric", default="lysis_score") or "lysis_score").strip()
-        raw_cond = _pick(data, "default_conditions", "defaultConditions", "default_conditions_json", "defaultConditionsJson")
-        cond_str = _serialize_json_field(raw_cond)
-        is_archived = 1 if bool(_pick(data, "is_local_archived", "isLocalArchived", default=True)) else 0
 
         with closing(self._connect()) as conn:
-            existing = conn.execute("SELECT created_at FROM matching_panels WHERE id = ?", (panel_id,)).fetchone()
+            existing = conn.execute("SELECT * FROM matching_panels WHERE id = ?", (panel_id,)).fetchone()
             created_at = existing["created_at"] if existing else _pick(data, "created_at", "createdAt", default=now)
+
+            def _pick_or_existing(column: str, *keys: str, default: Any = None) -> Any:
+                """优先取本次提交值，其次保留库内旧值，最后回落默认值。"""
+                val = _pick(data, *keys, default=None)
+                if val is not None:
+                    return val
+                if existing is not None and column in existing.keys() and existing[column] is not None:
+                    return existing[column]
+                return default
+
+            description = _pick_or_existing("description", "description", default=None)
+            assay_method = str(
+                _pick_or_existing("assay_method", "assay_method", "assayMethod", default="spot") or "spot"
+            ).strip()
+            default_metric = str(
+                _pick_or_existing("default_metric", "default_metric", "defaultMetric", default="lysis_score")
+                or "lysis_score"
+            ).strip()
+            raw_cond = _pick(
+                data,
+                "default_conditions",
+                "defaultConditions",
+                "default_conditions_json",
+                "defaultConditionsJson",
+                default=None,
+            )
+            if raw_cond is None:
+                cond_str = existing["default_conditions_json"] if existing is not None else None
+            else:
+                cond_str = _serialize_json_field(raw_cond)
+            archived_raw = _pick(data, "is_local_archived", "isLocalArchived", default=None)
+            if archived_raw is None:
+                is_archived = (
+                    int(existing["is_local_archived"])
+                    if existing is not None and existing["is_local_archived"] is not None
+                    else 1
+                )
+            else:
+                is_archived = 1 if bool(archived_raw) else 0
+            connector_id = _pick_or_existing("connector_id", "connector_id", "connectorId", default=None)
+            last_synced_at = _pick_or_existing("last_synced_at", "last_synced_at", "lastSyncedAt", default=None)
+
+            experiment_code = str(
+                _pick_or_existing("experiment_code", "experiment_code", "experimentCode", default="") or ""
+            ).strip() or None
+            dish_shape = str(
+                _pick_or_existing("dish_shape", "dish_shape", "dishShape", default="square") or "square"
+            ).strip() or "square"
+            plate_capacity = _to_int_or_default(
+                _pick_or_existing("plate_capacity", "plate_capacity", "plateCapacity", default=36), 36
+            )
+            raw_layout = _pick(data, "layout", "layout_json", "layoutJson", default=None)
+            if raw_layout is None:
+                layout_str = existing["layout_json"] if existing is not None else None
+            else:
+                layout_str = _serialize_json_field(raw_layout)
+            fill_order = str(
+                _pick_or_existing("fill_order", "fill_order", "fillOrder", default="row") or "row"
+            ).strip() or "row"
+            axis = str(
+                _pick_or_existing("axis", "axis", default="host_per_plate") or "host_per_plate"
+            ).strip() or "host_per_plate"
+            replicate_count = max(
+                1,
+                _to_int_or_default(
+                    _pick_or_existing("replicate_count", "replicate_count", "replicateCount", default=1), 1
+                ),
+            )
+            status = str(
+                _pick_or_existing("status", "status", default="draft") or "draft"
+            ).strip() or "draft"
+            operator = _pick_or_existing("operator", "operator", default=None)
+            assay_date = _pick_or_existing("assay_date", "assay_date", "assayDate", default=None)
 
             conn.execute(
                 """
                 INSERT OR REPLACE INTO matching_panels (
                     id, name, description, assay_method, default_metric,
                     default_conditions_json, connector_id, last_synced_at,
-                    is_local_archived, created_at, updated_at
+                    is_local_archived, created_at, updated_at,
+                    experiment_code, dish_shape, plate_capacity, layout_json,
+                    fill_order, axis, replicate_count, status, operator, assay_date
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     panel_id,
                     name,
-                    _pick(data, "description"),
+                    description,
                     assay_method,
                     default_metric,
                     cond_str,
-                    _pick(data, "connector_id", "connectorId"),
-                    _pick(data, "last_synced_at", "lastSyncedAt"),
+                    connector_id,
+                    last_synced_at,
                     is_archived,
                     created_at,
                     now,
+                    experiment_code,
+                    dish_shape,
+                    plate_capacity,
+                    layout_str,
+                    fill_order,
+                    axis,
+                    replicate_count,
+                    status,
+                    operator,
+                    assay_date,
                 ),
             )
             panel_row = conn.execute("SELECT * FROM matching_panels WHERE id = ?", (panel_id,)).fetchone()
@@ -385,6 +477,245 @@ class MatchingStore:
             write_hooks.emit_after_commit(targets)
         return deleted
 
+    # ─── 配型实验板与点位 (matching_plates / matching_plate_wells) ────
+
+    @staticmethod
+    def _row_to_plate(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "panel_id": row["panel_id"],
+            "plate_no": row["plate_no"],
+            "host_strain_id": row["host_strain_id"],
+            "host_name": row["host_name"],
+            "host_species": row["host_species"],
+            "block_index": int(row["block_index"] or 1),
+            "replicate_index": int(row["replicate_index"] or 1),
+            "capacity": int(row["capacity"] or 0),
+            "layout": _deserialize_json_field(row["layout_json"], context="plate.layout"),
+            "orientation": _deserialize_json_field(row["orientation_json"], context="plate.orientation"),
+            "status": row["status"] or "designed",
+            "spotted_at": row["spotted_at"],
+            "read_at": row["read_at"],
+            "notes": row["notes"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _row_to_well(row: sqlite3.Row) -> Dict[str, Any]:
+        keys = row.keys()
+        return {
+            "id": row["id"],
+            "plate_id": row["plate_id"],
+            "well_label": row["well_label"],
+            "well_index": int(row["well_index"] or 0),
+            "row": row["row"],
+            "col": row["col"],
+            "pos_x": row["pos_x"],
+            "pos_y": row["pos_y"],
+            "phage_sample_id": row["phage_sample_id"],
+            "phage_name": row["phage_name"],
+            "well_status": (row["well_status"] if "well_status" in keys else None) or "normal",
+            "notes": row["notes"] if "notes" in keys else None,
+        }
+
+    def list_plates(self, panel_id: str) -> List[Dict[str, Any]]:
+        """列出某实验的全部板及点位指派/读数进度摘要。"""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT p.*,
+                    (SELECT COUNT(*) FROM matching_plate_wells w WHERE w.plate_id = p.id) AS well_count,
+                    (SELECT COUNT(*) FROM matching_plate_wells w
+                        WHERE w.plate_id = p.id AND w.phage_sample_id IS NOT NULL) AS assigned_count,
+                    (SELECT COUNT(*) FROM phage_host_assays a WHERE a.plate_id = p.id) AS read_count
+                FROM matching_plates p
+                WHERE p.panel_id = ?
+                ORDER BY p.block_index ASC, p.replicate_index ASC, p.plate_no ASC
+                """,
+                (panel_id,),
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for row in rows:
+                item = self._row_to_plate(row)
+                item["well_count"] = int(row["well_count"] or 0)
+                item["assigned_count"] = int(row["assigned_count"] or 0)
+                item["read_count"] = int(row["read_count"] or 0)
+                out.append(item)
+            return out
+
+    def get_plate(self, plate_id: str) -> Optional[Dict[str, Any]]:
+        """查询单板详情（含点位指派与已存读数）。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM matching_plates WHERE id = ?", (plate_id,)).fetchone()
+            if row is None:
+                return None
+            plate = self._row_to_plate(row)
+            wells = conn.execute(
+                "SELECT * FROM matching_plate_wells WHERE plate_id = ? ORDER BY well_index ASC",
+                (plate_id,),
+            ).fetchall()
+            assays = conn.execute(
+                "SELECT * FROM phage_host_assays WHERE plate_id = ? ORDER BY well_label ASC",
+                (plate_id,),
+            ).fetchall()
+            plate["wells"] = [self._row_to_well(w) for w in wells]
+            plate["assays"] = [self._row_to_assay(a) for a in assays]
+            plate["well_count"] = len(plate["wells"])
+            plate["assigned_count"] = sum(1 for w in plate["wells"] if w["phage_sample_id"])
+            plate["read_count"] = len(plate["assays"])
+            return plate
+
+    def create_plates(self, plates: Sequence[Mapping[str, Any]]) -> List[str]:
+        """幂等写入板与点位：已存在的板（同宿主/分段/复孔）跳过，保留用户已编辑的点位绑定。"""
+        now = datetime.now().isoformat()
+        saved_ids: List[str] = []
+        with closing(self._connect()) as conn:
+            for spec in plates:
+                panel_id = str(_pick(spec, "panel_id", "panelId", default="") or "").strip()
+                host_name = str(_pick(spec, "host_name", "hostName", default="") or "").strip()
+                if not panel_id or not host_name:
+                    continue
+                block_index = _to_int_or_default(_pick(spec, "block_index", "blockIndex"), 1)
+                replicate_index = _to_int_or_default(_pick(spec, "replicate_index", "replicateIndex"), 1)
+                plate_id = str(_pick(spec, "id", default="") or "").strip() or f"plate_{uuid.uuid4().hex[:12]}"
+                cursor = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO matching_plates (
+                        id, panel_id, plate_no, host_strain_id, host_name, host_species,
+                        block_index, replicate_index, capacity, layout_json, orientation_json,
+                        status, notes, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        plate_id,
+                        panel_id,
+                        str(_pick(spec, "plate_no", "plateNo", default="") or "").strip(),
+                        _pick(spec, "host_strain_id", "hostStrainId"),
+                        host_name,
+                        _pick(spec, "host_species", "hostSpecies"),
+                        block_index,
+                        replicate_index,
+                        _to_int_or_default(_pick(spec, "capacity"), 0),
+                        _serialize_json_field(_pick(spec, "layout")),
+                        _serialize_json_field(_pick(spec, "orientation")),
+                        str(_pick(spec, "status", default="designed") or "designed"),
+                        _pick(spec, "notes"),
+                        now,
+                        now,
+                    ),
+                )
+                if cursor.rowcount == 0:
+                    existing = conn.execute(
+                        """
+                        SELECT id FROM matching_plates
+                        WHERE panel_id = ? AND host_name = ? AND block_index = ? AND replicate_index = ?
+                        """,
+                        (panel_id, host_name, block_index, replicate_index),
+                    ).fetchone()
+                    if existing is not None:
+                        saved_ids.append(str(existing["id"]))
+                    continue
+
+                for well in _pick(spec, "wells", default=[]) or []:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO matching_plate_wells (
+                            id, plate_id, well_label, well_index, row, col,
+                            pos_x, pos_y, phage_sample_id, phage_name,
+                            well_status, notes, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            f"well_{uuid.uuid4().hex[:12]}",
+                            plate_id,
+                            str(_pick(well, "well_label", "wellLabel", default="") or "").strip(),
+                            _to_int_or_default(_pick(well, "well_index", "wellIndex"), 0),
+                            _pick(well, "row"),
+                            _pick(well, "col"),
+                            float(_pick(well, "pos_x", "posX", default=0.0) or 0.0),
+                            float(_pick(well, "pos_y", "posY", default=0.0) or 0.0),
+                            _pick(well, "phage_sample_id", "phageSampleId"),
+                            _pick(well, "phage_name", "phageName"),
+                            str(_pick(well, "well_status", "wellStatus", default="normal") or "normal"),
+                            _pick(well, "notes"),
+                            now,
+                            now,
+                        ),
+                    )
+                saved_ids.append(plate_id)
+            conn.commit()
+        return saved_ids
+
+    def replace_well_bindings(self, plate_id: str, wells: Sequence[Mapping[str, Any]]) -> bool:
+        """全量覆盖某板的点位绑定（用于交换、重排与手工指派）。"""
+        now = datetime.now().isoformat()
+        with closing(self._connect()) as conn:
+            exists = conn.execute("SELECT id FROM matching_plates WHERE id = ?", (plate_id,)).fetchone()
+            if exists is None:
+                return False
+            conn.execute("DELETE FROM matching_plate_wells WHERE plate_id = ?", (plate_id,))
+            for well in wells:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO matching_plate_wells (
+                        id, plate_id, well_label, well_index, row, col,
+                        pos_x, pos_y, phage_sample_id, phage_name,
+                        well_status, notes, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"well_{uuid.uuid4().hex[:12]}",
+                        plate_id,
+                        str(_pick(well, "well_label", "wellLabel", default="") or "").strip(),
+                        _to_int_or_default(_pick(well, "well_index", "wellIndex"), 0),
+                        _pick(well, "row"),
+                        _pick(well, "col"),
+                        float(_pick(well, "pos_x", "posX", default=0.0) or 0.0),
+                        float(_pick(well, "pos_y", "posY", default=0.0) or 0.0),
+                        _pick(well, "phage_sample_id", "phageSampleId"),
+                        _pick(well, "phage_name", "phageName"),
+                        str(_pick(well, "well_status", "wellStatus", default="normal") or "normal"),
+                        _pick(well, "notes"),
+                        now,
+                        now,
+                    ),
+                )
+            conn.execute("UPDATE matching_plates SET updated_at = ? WHERE id = ?", (now, plate_id))
+            conn.commit()
+        return True
+
+    def set_plate_status(self, plate_id: str, status: str, notes: Optional[str] = None) -> bool:
+        """更新板状态（designed / spotted / read / void）。"""
+        now = datetime.now().isoformat()
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                "UPDATE matching_plates SET status = ?, notes = COALESCE(?, notes), updated_at = ? WHERE id = ?",
+                (status, notes, now, plate_id),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def get_plate_assay_index(self, plate_id: str) -> Dict[str, Dict[str, Any]]:
+        """返回 {well_label: {"id", "phage_sample_id", "replicate_index"}}，用于整板读数幂等定位。"""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT id, well_label, phage_sample_id, replicate_index FROM phage_host_assays WHERE plate_id = ?",
+                (plate_id,),
+            ).fetchall()
+            return {
+                str(row["well_label"]): {
+                    "id": str(row["id"]),
+                    "phage_sample_id": row["phage_sample_id"],
+                    "replicate_index": int(row["replicate_index"] or 1),
+                }
+                for row in rows
+                if str(row["well_label"] or "").strip()
+            }
+
     # ─── 宿主谱测定 (phage_host_assays) ────────────────────────
 
     @staticmethod
@@ -421,6 +752,8 @@ class MatchingStore:
             "external_row_key": row["external_row_key"],
             "synced_at": row["synced_at"],
             "is_verified": bool(row["is_verified"]) if row["is_verified"] is not None else True,
+            "plate_id": row["plate_id"] if "plate_id" in row.keys() else None,
+            "well_label": row["well_label"] if "well_label" in row.keys() else None,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -439,8 +772,9 @@ class MatchingStore:
         host_name: Optional[str] = None,
         source_type: Optional[str] = None,
         limit: int = 5000,
+        include_void_plates: bool = False,
     ) -> List[Dict[str, Any]]:
-        """按多维度条件过滤查询宿主谱测定列表。"""
+        """按多维度条件过滤查询宿主谱测定列表；默认排除已作废实验板的读数。"""
         clauses: List[str] = []
         params: List[Any] = []
         filters = (
@@ -454,6 +788,11 @@ class MatchingStore:
             if val is not None and str(val).strip() != "":
                 clauses.append(sql_frag)
                 params.append(str(val).strip())
+
+        if not include_void_plates:
+            clauses.append(
+                "(plate_id IS NULL OR plate_id NOT IN (SELECT id FROM matching_plates WHERE status = 'void'))"
+            )
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, int(limit)))
@@ -474,14 +813,17 @@ class MatchingStore:
         panel_id: Optional[str],
     ) -> Optional[sqlite3.Row]:
         if explicit_id:
-            row = cursor.execute("SELECT id, created_at FROM phage_host_assays WHERE id = ?", (explicit_id,)).fetchone()
+            row = cursor.execute(
+                "SELECT id, created_at, plate_id, well_label FROM phage_host_assays WHERE id = ?",
+                (explicit_id,),
+            ).fetchone()
             if row:
                 return row
         if connector_id and external_row_key:
             if panel_id:
                 row = cursor.execute(
                     """
-                    SELECT id, created_at FROM phage_host_assays
+                    SELECT id, created_at, plate_id, well_label FROM phage_host_assays
                     WHERE source_connector_id = ? AND external_row_key = ? AND panel_id = ?
                     """,
                     (connector_id, external_row_key, panel_id),
@@ -489,7 +831,7 @@ class MatchingStore:
             else:
                 row = cursor.execute(
                     """
-                    SELECT id, created_at FROM phage_host_assays
+                    SELECT id, created_at, plate_id, well_label FROM phage_host_assays
                     WHERE source_connector_id = ? AND external_row_key = ?
                     """,
                     (connector_id, external_row_key),
@@ -528,9 +870,9 @@ class MatchingStore:
                         panel_id, phage_name, condition_json, replicate_index,
                         growth_inhibition_pct, auc_ratio, od_curve_json,
                         source_type, source_connector_id, external_row_key,
-                        synced_at, is_verified
+                        synced_at, is_verified, plate_id, well_label
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     params,
                 )
@@ -605,6 +947,20 @@ class MatchingStore:
         raw_od = _pick(item, "od_curve", "odCurve", "od_curve_json", "odCurveJson")
         is_verified = 1 if bool(_pick(item, "is_verified", "isVerified", default=True)) else 0
 
+        # 板/点位溯源：本次提交未携带时沿用旧值，避免其它写入路径（如裂解关联登记）抹掉溯源
+        raw_plate_id = _pick(item, "plate_id", "plateId")
+        raw_well_label = _pick(item, "well_label", "wellLabel")
+        plate_id_val = str(raw_plate_id).strip() if raw_plate_id is not None and str(raw_plate_id).strip() else None
+        well_label_val = (
+            str(raw_well_label).strip() if raw_well_label is not None and str(raw_well_label).strip() else None
+        )
+        if existing is not None:
+            existing_keys = existing.keys()
+            if plate_id_val is None and "plate_id" in existing_keys:
+                plate_id_val = existing["plate_id"]
+            if well_label_val is None and "well_label" in existing_keys:
+                well_label_val = existing["well_label"]
+
         params = (
             assay_id,
             raw_phage_id,
@@ -635,6 +991,8 @@ class MatchingStore:
             external_key,
             _pick(item, "synced_at", "syncedAt"),
             is_verified,
+            plate_id_val,
+            well_label_val,
         )
         return is_update, assay_id, params
 
@@ -1402,9 +1760,9 @@ class MatchingStore:
                         panel_id, phage_name, condition_json, replicate_index,
                         growth_inhibition_pct, auc_ratio, od_curve_json,
                         source_type, source_connector_id, external_row_key,
-                        synced_at, is_verified
+                        synced_at, is_verified, plate_id, well_label
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     params,
                 )

@@ -21,6 +21,13 @@ from ..services.biobank.matching_analytics import (
     compute_coverage_and_set_cover,
 )
 from ..services.biobank.matching_store import MatchingStore
+from ..services.biobank.matching_plates import (
+    generate_plates,
+    preview_plan,
+    set_plate_void,
+    submit_readings,
+    update_wells,
+)
 from ..services.biobank.storage_archive import MAX_ATTACHMENT_BYTES, BiobankArchiveService
 
 logger = logging.getLogger("biobank_matching")
@@ -48,6 +55,26 @@ class ResolveEntitiesRequest(BaseModel):
 
 class AutoCreateEntitiesRequest(BaseModel):
     entities: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class ExperimentPreviewRequest(BaseModel):
+    host_count: int = 0
+    phage_count: int = 0
+    capacity: int = 36
+    replicate_count: int = 1
+    axis: str = "host_per_plate"
+
+
+class PlateWellsUpdateRequest(BaseModel):
+    wells: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class PlateReadingsRequest(BaseModel):
+    readings: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class PlateVoidRequest(BaseModel):
+    notes: Optional[str] = None
 
 
 def _unwrap_payload(req: Dict[str, Any]) -> Dict[str, Any]:
@@ -134,6 +161,110 @@ async def delete_matching_panel(
     if deleted:
         await broadcaster.broadcast("data_updated", {"module": "biobank_matching"}, exclude_id=x_client_id)
     return {"success": deleted, "id": panel_id}
+
+
+# ─── 配型实验设计与板/点位录入 ────────────────────────────
+
+
+@router.post("/matching/experiments/preview")
+async def preview_matching_experiment(req: ExperimentPreviewRequest) -> Dict[str, Any]:
+    """预演实验规模（板数、点位数），不落库。"""
+    return preview_plan(
+        host_count=req.host_count,
+        phage_count=req.phage_count,
+        capacity=req.capacity,
+        replicate_count=req.replicate_count,
+        axis=req.axis,
+    )
+
+
+@router.post("/panels/{panel_id}/plates/generate")
+async def generate_matching_plates(
+    panel_id: str,
+    req: Dict[str, Any],
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    """保存实验设计（宿主×噬菌体范围、板型、容量、排布）并幂等生成板与点位。"""
+    payload = _unwrap_payload(req)
+    try:
+        result = await run_in_threadpool(lambda: generate_plates(get_matching_store(), panel_id, payload))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await broadcaster.broadcast("data_updated", {"module": "biobank_matching"}, exclude_id=x_client_id)
+    return result
+
+
+@router.get("/panels/{panel_id}/plates")
+async def list_matching_plates(panel_id: str) -> Dict[str, Any]:
+    """列出某实验的全部板及点位指派/读数进度。"""
+    items = await run_in_threadpool(lambda: get_matching_store().list_plates(panel_id))
+    return {"items": items, "total": len(items)}
+
+
+@router.get("/plates/{plate_id}")
+async def get_matching_plate(plate_id: str) -> Dict[str, Any]:
+    """查询单板详情（含点位指派与已存读数）。"""
+    plate = await run_in_threadpool(lambda: get_matching_store().get_plate(plate_id))
+    if plate is None:
+        raise HTTPException(status_code=404, detail=f"实验板不存在: {plate_id}")
+    return {"success": True, "item": plate}
+
+
+@router.put("/plates/{plate_id}/wells")
+async def update_matching_plate_wells(
+    plate_id: str,
+    req: PlateWellsUpdateRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    """全量覆盖点位绑定（交换、重排与手工指派）。"""
+    try:
+        result = await run_in_threadpool(
+            lambda: update_wells(get_matching_store(), plate_id, req.wells)
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await broadcaster.broadcast("data_updated", {"module": "biobank_matching"}, exclude_id=x_client_id)
+    return result
+
+
+@router.post("/plates/{plate_id}/readings")
+async def submit_matching_plate_readings(
+    plate_id: str,
+    req: PlateReadingsRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    """整板读数提交：按 (板, 点位) 定位覆盖，空点位自动跳过。"""
+    try:
+        result = await run_in_threadpool(
+            lambda: submit_readings(get_matching_store(), plate_id, req.readings)
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await broadcaster.broadcast("data_updated", {"module": "biobank_matching"}, exclude_id=x_client_id)
+    return result
+
+
+@router.post("/plates/{plate_id}/void")
+async def void_matching_plate(
+    plate_id: str,
+    req: PlateVoidRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    """整板作废（读数保留但排除出统计）。"""
+    try:
+        result = await run_in_threadpool(
+            lambda: set_plate_void(get_matching_store(), plate_id, req.notes)
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await broadcaster.broadcast("data_updated", {"module": "biobank_matching"}, exclude_id=x_client_id)
+    return result
 
 
 # ─── 配型矩阵、测定批量录入与 OD 曲线 ──────────────────────

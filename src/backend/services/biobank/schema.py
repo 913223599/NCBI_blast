@@ -28,6 +28,21 @@ _PHAGE_HOST_ASSAYS_EXTRA_COLUMNS: Tuple[Tuple[str, str], ...] = (
     ("external_row_key", "TEXT"),
     ("synced_at", "TEXT"),
     ("is_verified", "INTEGER DEFAULT 1"),
+    ("plate_id", "TEXT"),
+    ("well_label", "TEXT"),
+)
+
+_MATCHING_PANELS_EXTRA_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("experiment_code", "TEXT"),
+    ("dish_shape", "TEXT DEFAULT 'square'"),
+    ("plate_capacity", "INTEGER DEFAULT 36"),
+    ("layout_json", "TEXT"),
+    ("fill_order", "TEXT DEFAULT 'row'"),
+    ("axis", "TEXT DEFAULT 'host_per_plate'"),
+    ("replicate_count", "INTEGER DEFAULT 1"),
+    ("status", "TEXT DEFAULT 'draft'"),
+    ("operator", "TEXT"),
+    ("assay_date", "TEXT"),
 )
 
 _BIOBANK_CONNECTORS_EXTRA_COLUMNS: Tuple[Tuple[str, str], ...] = (
@@ -42,6 +57,11 @@ _BIOBANK_CONNECTORS_EXTRA_COLUMNS: Tuple[Tuple[str, str], ...] = (
 
 _PRESERVATION_BATCH_ITEMS_EXTRA_COLUMNS: Tuple[Tuple[str, str], ...] = (
     ("country", "TEXT"),
+)
+
+_MATCHING_PLATE_WELLS_EXTRA_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("well_status", "TEXT DEFAULT 'normal'"),
+    ("notes", "TEXT"),
 )
 
 
@@ -79,6 +99,14 @@ def ensure_biobank_schema(cursor: sqlite3.Cursor) -> None:
         )
         """
     )
+    cursor.execute("PRAGMA table_info(matching_panels)")
+    existing_panel_cols = {row[1] for row in cursor.fetchall()}
+    for col_name, col_def in _MATCHING_PANELS_EXTRA_COLUMNS:
+        if col_name not in existing_panel_cols:
+            logger.info("Biobank Schema Migration: 为 matching_panels 追加列 %s", col_name)
+            cursor.execute(f"ALTER TABLE matching_panels ADD COLUMN {col_name} {col_def}")
+
+    _ensure_matching_plate_schema(cursor)
 
     cursor.execute(
         """
@@ -257,6 +285,65 @@ def ensure_biobank_schema(cursor: sqlite3.Cursor) -> None:
     )
 
 
+def _ensure_matching_plate_schema(cursor: sqlite3.Cursor) -> None:
+    """幂等创建配型谱「板 / 点位」结构及溯源索引。"""
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS matching_plates (
+            id TEXT PRIMARY KEY,
+            panel_id TEXT NOT NULL,
+            plate_no TEXT NOT NULL,
+            host_strain_id TEXT,
+            host_name TEXT NOT NULL,
+            host_species TEXT,
+            block_index INTEGER NOT NULL DEFAULT 1,
+            replicate_index INTEGER NOT NULL DEFAULT 1,
+            capacity INTEGER NOT NULL DEFAULT 36,
+            layout_json TEXT,
+            orientation_json TEXT,
+            status TEXT NOT NULL DEFAULT 'designed',
+            spotted_at TEXT,
+            read_at TEXT,
+            notes TEXT,
+            created_at TEXT,
+            updated_at TEXT,
+            UNIQUE(panel_id, host_name, block_index, replicate_index)
+        )
+        """
+    )
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_mp_panel ON matching_plates(panel_id)")
+
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS matching_plate_wells (
+            id TEXT PRIMARY KEY,
+            plate_id TEXT NOT NULL,
+            well_label TEXT NOT NULL,
+            well_index INTEGER NOT NULL,
+            row INTEGER,
+            col INTEGER,
+            pos_x REAL NOT NULL,
+            pos_y REAL NOT NULL,
+            phage_sample_id TEXT,
+            phage_name TEXT,
+            created_at TEXT,
+            updated_at TEXT,
+            UNIQUE(plate_id, well_label)
+        )
+        """
+    )
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_mpw_plate ON matching_plate_wells(plate_id)")
+    cursor.execute("PRAGMA table_info(matching_plate_wells)")
+    existing_well_cols = {row[1] for row in cursor.fetchall()}
+    for col_name, col_def in _MATCHING_PLATE_WELLS_EXTRA_COLUMNS:
+        if col_name not in existing_well_cols:
+            logger.info("Biobank Schema Migration: 为 matching_plate_wells 追加列 %s", col_name)
+            cursor.execute(f"ALTER TABLE matching_plate_wells ADD COLUMN {col_name} {col_def}")
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_pha_plate_well ON phage_host_assays(plate_id, well_label)"
+    )
+
+
 def cascade_delete_biobank_attachments(cursor: sqlite3.Cursor, record_ids: Iterable[str]) -> None:
     """删除样本关联的本地附件索引（供 StrainDBManager 级联删除调用）。"""
     ids: List[str] = [str(rid) for rid in record_ids if rid]
@@ -271,5 +358,7 @@ def cascade_delete_biobank_attachments(cursor: sqlite3.Cursor, record_ids: Itera
 def clear_biobank_tables(cursor: sqlite3.Cursor) -> None:
     """清空配型谱、附件索引与同步审计表（保留连接器配置由用户自主管理或另行清理）。"""
     cursor.execute("DELETE FROM biobank_attachments")
+    cursor.execute("DELETE FROM matching_plate_wells")
+    cursor.execute("DELETE FROM matching_plates")
     cursor.execute("DELETE FROM matching_panels")
     cursor.execute("DELETE FROM biobank_sync_runs")
