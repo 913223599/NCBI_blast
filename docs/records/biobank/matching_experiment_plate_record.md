@@ -123,6 +123,17 @@ Pop-Location
 
 注意：回流仍不会回填「点位」，即在线表改的是该宿主/噬菌体对应的测定，而不是某个孔位；这是「只提交结果、不带过程」口径下的预期行为。
 
+## 5.5 迭代 7：覆盖前冲突提示（本地保存 / 推送 / 拉取）
+
+按「远端不一定支持行级合并，统一用新值覆盖旧值」的口径，在三处覆盖动作前加提示：
+
+1. **整板读数提交**：保存前对比本板已有读数，若等级发生变化，弹出「孔位 · 噬菌体：旧值 → 新值」清单（最多 12 条 + 总数），确认后才覆盖；值相同不提示。
+2. **单条测定编辑**：编辑已有记录且等级/评分/EOP 变化时，同样弹出覆盖确认；保存成功后同步更新基线，避免重复提示。
+3. **推送腾讯文档**：远端明细表的「所属面板」列若包含其它实验的行，推送拦截并返回 `remote_conflict / conflict_scope=other_panel`，提示涉及哪些实验、多少行将被覆盖；确认（force_overwrite）后才整表重写。
+4. **拉取在线表**：拉取前调用 `sync/preview` 统计 `field_changed`，非 0 时列出行并提示「拉取将用远端值覆盖本地」，确认后才执行；预检失败不阻塞。
+
+新增/更新用例：`tests/test_biobank_matching_online_plate_sync.py`（回流去重）、`test_biobank_matching_online_sync.py::test_push_blocks_when_remote_contains_other_experiment_rows`（跨实验覆盖拦截）、`matchingPlateReading.test.ts`（覆盖确认/相同值不提示）、`matchingModule.test.ts`（单条编辑覆盖确认）。
+
 ## 6. 遗留（阶段 2/3）
 
 - 工作单导出/打印（2.1 暂缓）、扫码带出编号（2.3 暂缓）、旧板号迁移（2.6 暂缓）。

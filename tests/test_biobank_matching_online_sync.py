@@ -1026,3 +1026,74 @@ def test_matching_single_species_pull_prunes_only_target_group_and_empty_group_c
     assert res_clean["ok"] is True
     assert set(res_clean["removed_legacy_sheets"]) >= {"HJBV-明细", "HJBV-矩阵"}
     assert [s["title"] for s in fake_db.list_sheets_live()] == ["SMBS-明细", "SMBS-矩阵"]
+
+def test_push_blocks_when_remote_contains_other_experiment_rows(tmp_path: Path) -> None:
+    """远端表里混有其它实验的数据时，推送前必须提示将覆盖其它实验，确认后才整表重写。"""
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.matching_sheet_sync import push_matching_to_remote
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+
+    db_path = tmp_path / "strain.db"
+    panel_a = _seed_matching_db(db_path)
+
+    secret_store = BiobankSecretStore(tmp_path / ".secrets.json")
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=secret_store,
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    conn = pipeline.create_connector(
+        {
+            "plugin_id": "tencent_docs_browser",
+            "name": "腾讯文档-跨实验冲突",
+            "target_type": "matching_assays",
+            "config": {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001", "profile_name": "default"},
+        }
+    )
+    fake_db = _FakeMatchingSheetDB()
+
+    @contextmanager
+    def fake_session_factory(*args: Any, **kwargs: Any):
+        del args, kwargs
+        yield fake_db
+
+    first = push_matching_to_remote(pipeline, conn["id"], panel_id=panel_a, session_factory=fake_session_factory)
+    assert first["ok"] is True
+
+    # 次日另一个人新建实验，只录自己的重叠组合
+    store = MatchingStore(db_path=db_path)
+    panel_b = store.upsert_panel({"name": "次日重复实验"})
+    store.upsert_assays_batch(
+        [
+            {
+                "phage_sample_id": "rec_phage_1",
+                "phage_name": "Phage Alpha",
+                "host_strain_id": "rec_host_1",
+                "host_name": "Vibrio A",
+                "spot_grade": "+",
+                "lysis_score": 2,
+            }
+        ],
+        default_panel_id=panel_b["id"],
+    )
+
+    blocked = push_matching_to_remote(
+        pipeline, conn["id"], panel_id=panel_b["id"], session_factory=fake_session_factory
+    )
+    assert blocked["ok"] is False
+    assert blocked["error_code"] == "remote_conflict"
+    assert blocked.get("conflict_scope") == "other_panel"
+    assert "默认配型面板" in blocked["message"]
+
+    forced = push_matching_to_remote(
+        pipeline,
+        conn["id"],
+        panel_id=panel_b["id"],
+        force_overwrite=True,
+        session_factory=fake_session_factory,
+    )
+    assert forced["ok"] is True

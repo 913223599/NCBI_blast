@@ -4,7 +4,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { STATIC_LOCALES } from '../../../locales'
 import { useWorkflowBusStore } from '../../../stores/workflowBus'
 import { useConfirmDialog } from '../../../composables/useConfirmDialog'
-
 const {
   mockPush,
   mockListMatchingPanels,
@@ -582,6 +581,12 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
     expect(scoreInput.value).toBe('3')
 
     await wrapper.find('[data-testid="save-assay-btn"]').trigger('click')
+    await flushPromises()
+    // 覆盖已有读数前应弹出冲突确认
+    const saveConfirm = useConfirmDialog()
+    expect(saveConfirm.activeRequest.value?.title).toBe('覆盖已有读数')
+    expect(saveConfirm.activeRequest.value?.message).toContain('Phage_Alpha')
+    saveConfirm.settle(true)
     await flushPromises()
     expect(mockBatchUpsertMatchingAssays).toHaveBeenCalledWith(
       expect.objectContaining({

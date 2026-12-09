@@ -51,6 +51,8 @@ const plates = ref<MatchingPlateSummary[]>([])
 const selectedPlateId = ref<string | null>(null)
 const plate = ref<MatchingPlateDetail | null>(null)
 const grades = ref<Record<string, SpotGrade>>({})
+/** 本板已有读数的原始等级，用于覆盖前提示冲突 */
+const originalGrades = ref<Record<string, SpotGrade>>({})
 const dirty = ref<Set<string>>(new Set())
 const activePos = ref(0)
 const brushGrade = ref<SpotGrade>('-')
@@ -400,6 +402,7 @@ function loadGradesFromAssays(): void {
   if (!plate.value) return
   const next: Record<string, SpotGrade> = {}
   const touched = new Set<string>()
+  const originals: Record<string, SpotGrade> = {}
   for (const well of plate.value.wells) {
     next[well.well_label] = '-'
   }
@@ -408,9 +411,11 @@ function loadGradesFromAssays(): void {
     const grade =
       normalizeSpotGrade(assay.spot_grade) || scoreToSpotGrade(assay.lysis_score)
     next[assay.well_label] = grade
+    originals[assay.well_label] = grade
     touched.add(assay.well_label)
   }
   grades.value = next
+  originalGrades.value = originals
   dirty.value = touched
 }
 
@@ -543,9 +548,8 @@ function handleKeydown(event: KeyboardEvent): void {
   }
 }
 
-async function submitReadings(): Promise<void> {
-  if (!plate.value) return
-  const readings: PlateReadingInput[] = assignedLabels.value
+function buildPendingReadings(): PlateReadingInput[] {
+  return assignedLabels.value
     .filter((label) => dirty.value.has(label))
     .map((label) => ({
       well_label: label,
@@ -553,10 +557,58 @@ async function submitReadings(): Promise<void> {
       assay_date: props.panel?.assay_date || undefined,
       operator: props.panel?.operator || undefined,
     }))
+}
+
+/** 与已有读数不同、即将被覆盖的点位 */
+function collectOverwriteConflicts(readings: PlateReadingInput[]): Array<{
+  well: string
+  phage: string
+  oldGrade: SpotGrade
+  newGrade: SpotGrade
+}> {
+  const conflicts: Array<{ well: string; phage: string; oldGrade: SpotGrade; newGrade: SpotGrade }> = []
+  for (const reading of readings) {
+    const oldGrade = originalGrades.value[reading.well_label]
+    if (oldGrade === undefined) continue
+    const newGrade = normalizeSpotGrade(reading.spot_grade) || '-'
+    if (oldGrade === newGrade) continue
+    conflicts.push({
+      well: reading.well_label,
+      phage: wellByLabel.value.get(reading.well_label)?.phageName || '空孔',
+      oldGrade,
+      newGrade,
+    })
+  }
+  return conflicts
+}
+
+async function submitReadings(): Promise<void> {
+  if (!plate.value) return
+  const readings = buildPendingReadings()
   if (readings.length === 0) {
     appStore.showNotification('本板没有新的读数需要提交', 'info')
     return
   }
+  const conflicts = collectOverwriteConflicts(readings)
+  if (conflicts.length > 0) {
+    const lines = conflicts
+      .slice(0, 12)
+      .map((item) => `${item.well} · ${item.phage}：${item.oldGrade} → ${item.newGrade}`)
+    if (conflicts.length > 12) lines.push(`… 共 ${conflicts.length} 个点位`)
+    const confirmed = await confirmDialog.confirm({
+      title: '覆盖已有读数',
+      message: `以下点位已有不同读数，保存后将用新值覆盖旧值：\n${lines.join('\n')}`,
+      confirmText: '覆盖保存',
+      cancelText: '取消',
+      danger: true,
+    })
+    if (!confirmed) return
+  }
+  await performSubmit(readings)
+}
+
+async function performSubmit(readings: PlateReadingInput[]): Promise<void> {
+  if (!plate.value) return
   saving.value = true
   try {
     const res = await getBridge().submitMatchingPlateReadings(plate.value.id, readings)

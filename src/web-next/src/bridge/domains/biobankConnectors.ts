@@ -175,6 +175,10 @@ export interface SyncPreviewResponse {
     deleted?: number
     missing_protected?: number
     deletion_guard_triggered?: number
+    /** 与本地值不同、拉取时会被覆盖的行数 */
+    field_changed?: number
+    unchanged?: number
+    ambiguous_duplicate?: number
   }
   preview_items: SyncDiffItem[]
   unresolved_count?: number

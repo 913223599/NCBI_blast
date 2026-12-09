@@ -205,6 +205,9 @@ CREATE INDEX IF NOT EXISTS idx_pha_plate_well ON phage_host_assays(plate_id, wel
 | 整板作废 | 置 `void`，矩阵与覆盖率排除，明细保留 |
 | 重复提交 | 按 `(plate_id, well_label)` 定位覆盖，天然幂等 |
 | 在线表回流（拉取） | 按 `external_row_key` → **实验内** `(噬菌体, 宿主, 复孔)` → 实验内名称兜底顺序匹配；命中板录入记录时只更新读数、保留 `plate_id/well_label/source_type`；同实验内出现重复键时跳过并计入 `ambiguous_duplicate`，不再新增重复行；未指定实验时仅按实体 ID 强匹配，避免跨实验按名称误覆盖 |
+| 覆盖已有读数（保存） | 整板提交/单条编辑时，若该点位已有读数且等级/评分/EOP 发生变化，先弹出「孔位 · 噬菌体：旧值 → 新值」清单，用户确认后才覆盖；值相同不打扰 |
+| 推送时远端有其它实验 | 推送前扫描远端明细表的「所属面板」，若存在非当前实验的行，返回 `remote_conflict / conflict_scope=other_panel` 并提示将覆盖哪些实验，确认后才整表重写；`force_overwrite` 跳过该拦截 |
+| 拉取前预检 | 「从在线表格拉取同步」先用 `sync/preview` 统计 `field_changed`，非 0 时列出行并提示「拉取将用远端值覆盖本地」，确认后才执行；预检失败不阻塞拉取 |
 
 ## 9. 测试清单
 

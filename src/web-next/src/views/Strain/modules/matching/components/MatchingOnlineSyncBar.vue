@@ -124,11 +124,15 @@ async function handlePushToRemote(forceOverwrite = false): Promise<void> {
     }
     const res = await fn(conn.id, payload)
     if (!forceOverwrite && (res?.error_code === 'remote_conflict' || res?.conflict)) {
+      const scope = (res as { conflict_scope?: string }).conflict_scope
+      const otherPanel = scope === 'other_panel'
       const ok = await confirmDialog.confirm({
-        title: '检测到远端在线表格有新改动',
-        message: `${res?.message || '远端「配型明细」存在本地尚未拉取的变更。'} 建议先取消并点「从在线表格拉取同步」合并；若确认本地为准，可强制覆盖远端。`,
-        confirmText: '仍以本地覆盖远端',
-        cancelText: '取消（先去拉取同步）',
+        title: otherPanel ? '远端还有其它实验的数据' : '检测到远端在线表格有新改动',
+        message: otherPanel
+          ? `${res?.message || '远端存在其它实验的数据。'}\n\n继续推送会用当前实验的数据覆盖整张表，是否继续？`
+          : `${res?.message || '远端「配型明细」存在本地尚未拉取的变更。'} 建议先取消并点「从在线表格拉取同步」合并；若确认本地为准，可强制覆盖远端。`,
+        confirmText: otherPanel ? '覆盖其它实验并推送' : '仍以本地覆盖远端',
+        cancelText: otherPanel ? '取消' : '取消（先去拉取同步）',
         danger: true,
       })
       if (ok) {
@@ -160,6 +164,52 @@ async function handlePullFromRemote(): Promise<void> {
   if (typeof bridge.checkConnectorNow !== 'function') return
   pulling.value = true
   try {
+    // 拉取前先预检：远端与本地读数不同的行会被覆盖，先提示用户确认
+    const previewFn = bridge.previewBiobankSync as
+      | ((payload: {
+          connector_id: string
+          target_type: string
+          panel_id?: string | null
+          conflict_strategy: string
+          force_refresh: boolean
+        }) => Promise<unknown>)
+      | undefined
+    if (typeof previewFn === 'function') {
+      try {
+        const previewRaw = await previewFn({
+          connector_id: conn.id,
+          target_type: 'matching_assays',
+          panel_id: props.panelId,
+          conflict_strategy: 'overwrite_remote',
+          force_refresh: false,
+        })
+        const preview = previewRaw as {
+          success?: boolean
+          counts?: { field_changed?: number }
+          preview_items?: Array<{ status?: string; phage_name?: string; host_name?: string }>
+        }
+        const changed = Number(preview?.counts?.field_changed ?? 0)
+        if (preview?.success !== false && changed > 0) {
+          const items = (preview.preview_items || [])
+            .filter((item) => item.status === 'conflict')
+            .slice(0, 10)
+            .map((item) => `${item.phage_name || ''} × ${item.host_name || ''}`)
+          const confirmed = await confirmDialog.confirm({
+            title: '拉取将覆盖本地冲突读数',
+            message:
+              `远端有 ${changed} 行与本地读数不同，拉取后将用远端值覆盖本地：\n` +
+              `${items.join('\n')}${changed > items.length ? `\n… 共 ${changed} 行` : ''}`,
+            confirmText: '覆盖并拉取',
+            cancelText: '取消',
+            danger: true,
+          })
+          if (!confirmed) return
+        }
+      } catch {
+        // 预检失败不阻塞拉取（例如连接器不支持预览）
+      }
+    }
+
     const fn = bridge.checkConnectorNow as (
       cid: string,
       payload: { force_refresh: boolean; force_sync: boolean }

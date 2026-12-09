@@ -2,6 +2,8 @@ import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { useConfirmDialog } from '../../../composables/useConfirmDialog'
+
 const {
   mockListMatchingPlates,
   mockGetMatchingPlate,
@@ -257,12 +259,58 @@ describe('PlateReadingBoard', () => {
     expect(wrapper.get('[data-testid="board-well-A1"]').find('.well-phage').exists()).toBe(false)
   })
 
+  it('覆盖已有读数前提示冲突清单，可取消或确认', async () => {
+    const wrapper = await mountBoard()
+    const dialog = useConfirmDialog()
+
+    // A1 已有 '++'，改成 CL 后提交应弹出覆盖确认
+    await wrapper.get('[data-testid="palette-CL"]').trigger('click')
+    await wrapper.get('[data-testid="board-well-A1"]').trigger('click')
+    await wrapper.get('[data-testid="submit-plate-readings-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(dialog.activeRequest.value?.title).toBe('覆盖已有读数')
+    expect(dialog.activeRequest.value?.message).toContain('A1')
+    expect(dialog.activeRequest.value?.message).toContain('++ → CL')
+    dialog.settle(false)
+    await flushPromises()
+    expect(mockSubmitMatchingPlateReadings).not.toHaveBeenCalled()
+
+    // 再次提交并确认覆盖
+    await wrapper.get('[data-testid="submit-plate-readings-btn"]').trigger('click')
+    await flushPromises()
+    dialog.settle(true)
+    await flushPromises()
+    expect(mockSubmitMatchingPlateReadings).toHaveBeenCalledTimes(1)
+    const [, readings] = mockSubmitMatchingPlateReadings.mock.calls[0]
+    expect(readings.find((r: { well_label: string }) => r.well_label === 'A1').spot_grade).toBe('CL')
+    wrapper.unmount()
+  })
+
+  it('提交与已有读数相同的值时不再提示覆盖', async () => {
+    const wrapper = await mountBoard()
+    const dialog = useConfirmDialog()
+    // A1 原值 '++'，重新标记为同样的 '++'
+    await wrapper.get('[data-testid="palette-++"]').trigger('click')
+    await wrapper.get('[data-testid="board-well-A1"]').trigger('click')
+    await wrapper.get('[data-testid="submit-plate-readings-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(dialog.activeRequest.value).toBeNull()
+    expect(mockSubmitMatchingPlateReadings).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
   it('整板全阴一键填充并提交时跳过空孔', async () => {
     const wrapper = await mountBoard()
+    const dialog = useConfirmDialog()
     await wrapper.get('[data-testid="fill-all-negative-btn"]').trigger('click')
     const submit = wrapper.get('[data-testid="submit-plate-readings-btn"]')
     expect(submit.text()).toContain('3')
     await submit.trigger('click')
+    await flushPromises()
+    // 整板全阴会覆盖已有 A1 的 '++'，需确认
+    dialog.settle(true)
     await flushPromises()
 
     expect(mockSubmitMatchingPlateReadings).toHaveBeenCalledTimes(1)
@@ -272,6 +320,7 @@ describe('PlateReadingBoard', () => {
     expect(readings.every((r: { spot_grade: string }) => r.spot_grade === '-')).toBe(true)
     expect(readings[0].assay_date).toBe('2026-12-09')
     expect(readings[0].operator).toBe('张三')
+    wrapper.unmount()
   })
 
   it('点击调色板后点击点位即按画笔等级落值', async () => {

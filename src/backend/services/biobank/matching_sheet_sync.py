@@ -1065,6 +1065,7 @@ def _check_remote_conflict_multi(
     existing_titles: Sequence[str],
     max_rows: int,
     max_cols: int,
+    local_panel_name: str = "",
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
     prefetched, detail_titles, merged_normalized = _collect_remote_detail_snapshots(
         db,
@@ -1079,16 +1080,51 @@ def _check_remote_conflict_multi(
     if remote_count == 0:
         return None, prefetched
 
+    sheet_label = "、".join(detail_titles) if detail_titles else MATCHING_DETAIL_SHEET_NAME
+
+    # 远端表里混入了其它实验的数据：本次推送按当前实验整表重写，会把这些行覆盖掉，必须先提示
+    target_panel = (local_panel_name or "").strip()
+    if target_panel:
+        other_panels: Dict[str, int] = {}
+        for row in merged_normalized:
+            ref_panel = str(row.get("panel_name") or "").strip()
+            if ref_panel and ref_panel != target_panel:
+                other_panels[ref_panel] = other_panels.get(ref_panel, 0) + 1
+        if other_panels:
+            other_count = sum(other_panels.values())
+            names = "、".join(list(other_panels.keys())[:5])
+            return (
+                {
+                    "ok": False,
+                    "verified": False,
+                    "conflict": True,
+                    "error_code": "remote_conflict",
+                    "conflict_scope": "other_panel",
+                    "connector_id": connector_id,
+                    "detail_sheet_name": sheet_label,
+                    "detail_sheet_names": detail_titles,
+                    "remote_row_count": remote_count,
+                    "local_row_count": local_row_count,
+                    "other_panel_count": other_count,
+                    "other_panel_names": list(other_panels.keys())[:20],
+                    "message": (
+                        f"远端「{sheet_label}」中还有其它实验的数据（{other_count} 条，涉及：{names}）。"
+                        f"本次推送会用「{target_panel}」的数据重写整张表并覆盖这些行，请先确认。"
+                    ),
+                },
+                prefetched,
+            )
+
     remote_fp = compute_normalized_fingerprint(merged_normalized, target_type="matching_assays")
     baseline_fp = str(connector.get("last_fingerprint") or "").strip()
     if remote_fp != local_fingerprint and (not baseline_fp or remote_fp != baseline_fp):
-        sheet_label = "、".join(detail_titles) if detail_titles else MATCHING_DETAIL_SHEET_NAME
         return (
             {
                 "ok": False,
                 "verified": False,
                 "conflict": True,
                 "error_code": "remote_conflict",
+                "conflict_scope": "remote_newer",
                 "connector_id": connector_id,
                 "detail_sheet_name": sheet_label,
                 "detail_sheet_names": detail_titles,
@@ -1459,6 +1495,10 @@ def push_matching_to_remote(
         max_cols = max(40, len(tables["detail_headers"]) + 10)
         prefetched: Dict[str, Dict[str, Any]] = {}
         if not force_overwrite:
+            local_panel_name = ""
+            if panel_id:
+                panel_row = MatchingStore(db_path=pipeline.db_path).get_panel(panel_id)
+                local_panel_name = str((panel_row or {}).get("name") or "").strip()
             conflict_res, prefetched = _check_remote_conflict_multi(
                 db,
                 connector_id,
@@ -1469,6 +1509,7 @@ def push_matching_to_remote(
                 existing_titles=existing_titles,
                 max_rows=max_rows,
                 max_cols=max_cols,
+                local_panel_name=local_panel_name,
             )
             if conflict_res is not None:
                 return conflict_res

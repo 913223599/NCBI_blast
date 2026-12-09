@@ -225,6 +225,8 @@ export function useMatchingWorkspace() {
   const selectedPhageIds = ref<string[]>([])
   const selectedHostIds = ref<string[]>([])
   const editingCell = ref<EditingCellDraft | null>(null)
+  /** 打开抽屉时的原始读数，用于保存前提示「将覆盖旧值」 */
+  const editingBaseline = ref<{ spot_grade: string; lysis_score: number; eop: number | null } | null>(null)
   const activeTab = ref<MatchingTabKey>('matrix')
   const resolveModalOpen = ref<boolean>(false)
   const resolveResult = ref<ResolveEntitiesResponse | null>(null)
@@ -634,6 +636,7 @@ export function useMatchingWorkspace() {
   }
 
   function openNewAssayDrawer(): void {
+    editingBaseline.value = null
     editingCell.value = createDefaultDraft(activePanelId.value)
   }
 
@@ -672,6 +675,13 @@ export function useMatchingWorkspace() {
       auc_ratio: cached?.auc_ratio ?? meta?.auc_ratio ?? null,
       od_curve: cached?.od_curve ? [...cached.od_curve] : [],
     }
+    editingBaseline.value = assayId
+      ? {
+          spot_grade: cached?.spot_grade ?? meta?.spot_grade ?? '',
+          lysis_score: cached?.lysis_score ?? meta?.lysis_score ?? 0,
+          eop: cached?.eop ?? meta?.eop ?? null,
+        }
+      : null
   }
 
   function openAssayRowDrawer(row: AssayListRow): void {
@@ -699,10 +709,18 @@ export function useMatchingWorkspace() {
       auc_ratio: cached?.auc_ratio ?? row.aucRatio ?? null,
       od_curve: cached?.od_curve ? [...cached.od_curve] : [],
     }
+    editingBaseline.value = row.assayId
+      ? {
+          spot_grade: cached?.spot_grade ?? row.spotGrade ?? '',
+          lysis_score: cached?.lysis_score ?? row.lysisScore ?? 0,
+          eop: cached?.eop ?? row.eop ?? null,
+        }
+      : null
   }
 
   function closeEditingDrawer(): void {
     editingCell.value = null
+    editingBaseline.value = null
   }
 
   function buildBatchInputFromDraft(draft: EditingCellDraft): BatchAssayInput {
@@ -741,6 +759,32 @@ export function useMatchingWorkspace() {
       return null
     }
 
+    // 编辑已有记录且读数发生变化时，覆盖前提示用户
+    if (draft.id && editingBaseline.value) {
+      const base = editingBaseline.value
+      const prevGrade = (base.spot_grade || '').trim()
+      const nextGrade = (draft.spot_grade || '').trim()
+      const prevScore = Number(base.lysis_score ?? 0)
+      const nextScore = Number(draft.lysis_score ?? 0)
+      const prevEop = base.eop ?? null
+      const nextEop = draft.eop ?? null
+      if (prevGrade !== nextGrade || prevScore !== nextScore || prevEop !== nextEop) {
+        const changedParts = [
+          `${prevGrade || '-'} → ${nextGrade || '-'}`,
+          prevScore !== nextScore ? `评分 ${prevScore} → ${nextScore}` : '',
+          prevEop !== nextEop ? `EOP ${prevEop ?? '空'} → ${nextEop ?? '空'}` : '',
+        ].filter(Boolean)
+        const confirmed = await confirmDialog.confirm({
+          title: '覆盖已有读数',
+          message: `${draft.phage_name || '噬菌体'} × ${draft.host_name || '宿主菌'} 已有读数，保存后将用新值覆盖旧值：\n${changedParts.join('；')}`,
+          confirmText: '覆盖保存',
+          cancelText: '取消',
+          danger: true,
+        })
+        if (!confirmed) return null
+      }
+    }
+
     const bridge = getBridge()
     saving.value = true
     try {
@@ -762,6 +806,11 @@ export function useMatchingWorkspace() {
           phage_name: savedItem.phage_name ?? draft.phage_name,
           lysis_score: savedItem.lysis_score,
           spot_grade: savedItem.spot_grade ?? draft.spot_grade,
+        }
+        editingBaseline.value = {
+          spot_grade: savedItem.spot_grade ?? draft.spot_grade,
+          lysis_score: savedItem.lysis_score,
+          eop: savedItem.eop ?? null,
         }
       }
       notify('测定记录已保存', 'success')
