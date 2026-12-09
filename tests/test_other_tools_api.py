@@ -740,8 +740,8 @@ def test_sangon_zip_importer_scan_and_archive():
         assert len(scanned) == 3
         assert scanned[0]["order_no"] in ("2140601771", "2140608938")
 
-        # 1. 仅匹配已有订单
-        imp1 = import_order_zips_from_downloads(root, dl, auto_create_order=False)
+        # 1. 仅匹配已有订单（临时目录不读取真实用户配置中的全局忽略规则）
+        imp1 = import_order_zips_from_downloads(root, dl, auto_create_order=False, respect_ignore=False)
         assert imp1["imported_count"] == 1
         assert imp1["imported"][0]["zip_name"] == new_zip.name
         assert (order_dir / "原始压缩包" / new_zip.name).exists()
@@ -749,7 +749,7 @@ def test_sangon_zip_importer_scan_and_archive():
         assert new_zip.exists()
 
         # 2. 再次导入跳过同大小重复包；开启 auto_create_order 时自动建 2140601771 目录
-        imp2 = import_order_zips_from_downloads(root, dl, auto_create_order=True)
+        imp2 = import_order_zips_from_downloads(root, dl, auto_create_order=True, respect_ignore=False)
         assert imp2["skipped_existing"] == 1
         assert imp2["imported_count"] == 1
         assert len(imp2["created_dirs"]) == 1
