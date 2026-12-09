@@ -258,6 +258,10 @@ def _is_target_closed_error(exc: BaseException) -> bool:
     )
 
 
+# 菜单未就绪类阶段：刷新页面重试一次往往能恢复（慢载/半渲染）
+_MENU_STAGES = frozenset({"menu_not_found", "submenu_not_opened", "local_xlsx_not_found"})
+
+
 class ProfileBusyError(RuntimeError):
     """同一持久化浏览器配置目录正被其他线程占用时抛出的显式异常。"""
 
@@ -667,8 +671,33 @@ def _resolve_target_doc_url(config: Dict[str, Any]) -> str:
 class TencentDocsBrowserConnector(BaseDocConnector):
     """基于本地可见浏览器扫码登录态的腾讯文档直连读取器。"""
 
+    # 文件菜单入口（不同版本类名/可达性不同，按顺序探测）
+    _FILE_MENU_SELECTORS: Tuple[str, ...] = (
+        ".menu-button-file",
+        "[aria-label='file']",
+        "[aria-label*='菜单']",
+        "[data-testid*='menu']",
+        "button:has-text('文件')",
+        ".toolbar-menu-button",
+    )
+    # 「导出为/下载」触发器：优先结构化类名，避免文本子串误命中
+    _EXPORT_TRIGGER_STRICT: Tuple[str, ...] = (".mainmenu-submenu-exportAs",)
+    _EXPORT_TRIGGER_LOOSE: Tuple[str, ...] = (r"text=/^(导出为|下载为|另存为|导出|下载)$/",)
+    # 「本地Excel表格」子项：类名之外兼容不同版本文案
+    _LOCAL_XLSX_SELECTORS: Tuple[str, ...] = (
+        ".mainmenu-item-export-local",
+        r"text=/^本地\s*Excel/",
+        r"text=/^Excel\s*(表格|文件|工作簿)/i",
+        r"text=/Microsoft\s*Excel/i",
+        r"text=/^下载\s*Excel/",
+        r"text=/^导出\s*Excel/",
+    )
+
     def __init__(self, profiles_root: Optional[Path] = None) -> None:
         self._profiles_root = Path(profiles_root) if profiles_root is not None else DEFAULT_PROFILES_ROOT
+        self._last_export_error: Optional[str] = None
+        self._last_export_stage: Optional[str] = None
+        self._last_export_diag: Dict[str, Any] = {}
 
     @property
     def manifest(self) -> ConnectorManifest:
@@ -1104,30 +1133,40 @@ class TencentDocsBrowserConnector(BaseDocConnector):
 
                     _wait_spreadsheet_app_ready(page)
 
-                    self._last_export_error: Optional[str] = None
-                    self._last_export_stage: Optional[str] = None
+                    self._last_export_error = None
+                    self._last_export_stage = None
+                    self._last_export_diag = {}
                     with tempfile.TemporaryDirectory() as tmp_dir:
                         export_path = self._try_trigger_xlsx_export(page, Path(tmp_dir), timeout_sec)
                         if export_path is not None and export_path.is_file():
                             self._write_cached_export(profile_dir, normalized_url, export_path)
                             return parse_xlsx_workbook_sheets(export_path, source_url=normalized_url)
 
-                    detail_err = getattr(self, "_last_export_error", None)
-                    stage = getattr(self, "_last_export_stage", None)
+                    detail_err = self._last_export_error
+                    stage = self._last_export_stage or ""
+                    menu_texts = [str(t) for t in (self._last_export_diag or {}).get("menu_texts") or []]
                     logger.warning(
-                        "导出腾讯文档工作簿未完成 (url=%s, stage=%s, err=%s)",
+                        "导出腾讯文档工作簿未完成 (url=%s, stage=%s, err=%s, menu=%s)",
                         normalized_url,
-                        stage,
+                        stage or None,
                         detail_err,
+                        " | ".join(menu_texts[:12])[:800],
                     )
+                    debug_dir = self._capture_export_diagnostics(page, profile_dir, target_url, normalized_url)
                     if detail_err:
                         raise RuntimeError(
                             f"导出远端 Excel 表格失败（{detail_err}）。"
                             "请检查网络连通性后重试，或使用【从剪贴板快速粘贴同步】。"
                         )
                     stage_hint = f" [阶段: {stage}]" if stage else ""
+                    stage_reason = {
+                        "menu_not_found": "未找到文档工具栏的『文件』菜单（页面可能仍在加载，或被权限/验证提示遮挡）",
+                        "submenu_not_opened": "已打开『文件』菜单，但未找到『导出为/下载』入口（该账号可能只有查看权限，或文档处于只读/预览状态）",
+                        "local_xlsx_not_found": "已打开『导出为』菜单，但未找到『本地Excel表格』子项（页面菜单结构可能已更新）",
+                    }.get(stage, "当前文档页面未暴露标准 Excel 导出菜单")
+                    debug_hint = f"，诊断快照: {debug_dir}" if debug_dir else ""
                     raise RuntimeError(
-                        f"已通过登录校验，但当前文档页面未暴露标准 Excel 导出菜单（或该企业文档禁止导出）{stage_hint}。"
+                        f"{stage_reason}{stage_hint}{debug_hint}。"
                         "请在已打开的浏览器中全选复制表格数据后，使用【从剪贴板快速粘贴同步】。"
                     )
                 finally:
@@ -1172,68 +1211,228 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         download_dir: Path,
         timeout_sec: int,
     ) -> Optional[Path]:
-        """尝试通过页面菜单触发官方导出 .xlsx；菜单不可见时记录精确阶段，下载异常记录真实根因。"""
-        menu_selectors = (
-            ".menu-button-file",
-            "[aria-label='file']",
-            "[aria-label*='菜单']",
-            "[data-testid*='menu']",
-            "button:has-text('文件')",
-            ".toolbar-menu-button",
-        )
-        submenu_selectors = (
-            ".mainmenu-submenu-exportAs",
-            "text=导出为",
-            "text=下载",
-        )
-        local_xlsx_selectors = (
-            ".mainmenu-item-export-local",
-            "text=本地Excel表格",
-            "text=Excel表格(.xlsx)",
-            "text=Microsoft Excel",
-        )
+        """尝试通过页面菜单触发官方导出 .xlsx。
+
+        菜单结构在不同企业版/灰度版本间存在差异，因此：
+        1. 逐层探测（文件菜单 → 导出为/下载 → 本地Excel表格），严格类名优先、文本兜底；
+        2. 菜单阶段失败时刷新页面重试一次，覆盖慢载与半渲染；
+        3. 记录可见菜单文本与失败阶段，供上层落盘诊断。
+        """
         self._last_export_error = None
         self._last_export_stage = None
-        try:
-            first_menu = _wait_first_visible_locator(page, menu_selectors, timeout_sec=3.0)
-            if first_menu is None:
-                self._last_export_stage = "menu_not_found"
-                return None
+        self._last_export_diag = {}
 
-            export_sub_loc = self._ensure_submenu_visible(
-                page, first_menu, submenu_selectors, use_hover=False, attempts=4
-            )
-            if export_sub_loc is None:
-                for sel in menu_selectors:
-                    loc = page.locator(sel).first
-                    if loc is first_menu or loc.count() == 0 or not loc.is_visible():
-                        continue
-                    export_sub_loc = self._ensure_submenu_visible(
-                        page, loc, submenu_selectors, use_hover=False, attempts=3
-                    )
-                    if export_sub_loc is not None:
-                        break
-            if export_sub_loc is None:
-                self._last_export_stage = "submenu_not_opened"
-                return None
-
-            local_xlsx_loc = self._ensure_submenu_visible(
-                page, export_sub_loc, local_xlsx_selectors, use_hover=True, attempts=4
-            )
-            if local_xlsx_loc is None:
-                self._last_export_stage = "local_xlsx_not_found"
-                return None
-
-            with page.expect_download(timeout=timeout_sec * 1000) as dl_info:
-                local_xlsx_loc.click(timeout=5000)
-            dl = dl_info.value
-            out_file = download_dir / (dl.suggested_filename or "tencent_export.xlsx")
-            dl.save_as(str(out_file))
-            return out_file
-        except Exception as exc:
-            self._last_export_error = str(exc)
-            logger.info("页面触发 Excel 导出未完成: %s", exc)
+        for attempt_idx in range(2):
+            try:
+                export_path = self._attempt_menu_xlsx_export(page, download_dir, timeout_sec)
+            except Exception as exc:
+                if _is_target_closed_error(exc):
+                    raise
+                self._last_export_error = str(exc)
+                logger.info("页面触发 Excel 导出未完成: %s", exc)
+                export_path = None
+            if export_path is not None:
+                return export_path
+            if attempt_idx > 0 or self._last_export_error:
+                break
+            if self._last_export_stage not in _MENU_STAGES:
+                break
+            if not self._reload_page_for_export(page, timeout_sec):
+                break
+            logger.info("导出菜单未就绪(%s)，已刷新页面并重试一次", self._last_export_stage)
         return None
+
+    def _attempt_menu_xlsx_export(
+        self,
+        page: Any,
+        download_dir: Path,
+        timeout_sec: int,
+    ) -> Optional[Path]:
+        """单轮菜单点击导出流程；失败时写入精确阶段与菜单快照，不抛异常。"""
+        diag: Dict[str, Any] = {
+            "file_menu": False,
+            "export_trigger": None,
+            "local_item": False,
+            "menu_texts": [],
+        }
+        self._last_export_diag = diag
+
+        file_menu = _wait_first_visible_locator(page, self._FILE_MENU_SELECTORS, timeout_sec=3.0)
+        if file_menu is None:
+            self._last_export_stage = "menu_not_found"
+            diag["menu_texts"] = self._collect_visible_menu_texts(page)
+            return None
+        diag["file_menu"] = True
+
+        export_trigger, trigger_kind = self._open_export_trigger(page, file_menu)
+        diag["export_trigger"] = trigger_kind
+        if export_trigger is None:
+            self._last_export_stage = "submenu_not_opened"
+            diag["menu_texts"] = self._collect_visible_menu_texts(page)
+            return None
+
+        local_xlsx_loc = self._ensure_submenu_visible(
+            page, export_trigger, self._LOCAL_XLSX_SELECTORS, use_hover=True, attempts=4
+        )
+        if local_xlsx_loc is None:
+            self._last_export_stage = "local_xlsx_not_found"
+            diag["menu_texts"] = self._collect_visible_menu_texts(page)
+            return None
+        diag["local_item"] = True
+
+        with page.expect_download(timeout=timeout_sec * 1000) as dl_info:
+            local_xlsx_loc.click(timeout=5000)
+        dl = dl_info.value
+        out_file = download_dir / (dl.suggested_filename or "tencent_export.xlsx")
+        dl.save_as(str(out_file))
+        return out_file
+
+    def _open_export_trigger(self, page: Any, file_menu: Any) -> Tuple[Any, Optional[str]]:
+        """展开文件菜单并定位「导出为/下载」触发器，返回 (locator, strict|loose|None)。"""
+        trigger = self._ensure_submenu_visible(
+            page, file_menu, self._EXPORT_TRIGGER_STRICT, use_hover=False, attempts=4
+        )
+        if trigger is not None:
+            return trigger, "strict"
+
+        for sel in self._FILE_MENU_SELECTORS[1:]:
+            try:
+                loc = page.locator(sel).first
+                if loc.count() == 0 or not loc.is_visible():
+                    continue
+            except Exception as exc:
+                if _is_target_closed_error(exc):
+                    raise
+                continue
+            trigger = self._ensure_submenu_visible(
+                page, loc, self._EXPORT_TRIGGER_STRICT, use_hover=False, attempts=2
+            )
+            if trigger is not None:
+                return trigger, "strict"
+
+        if not self._is_menu_overlay_visible(page):
+            try:
+                file_menu.click(timeout=2000)
+            except Exception as exc:
+                if _is_target_closed_error(exc):
+                    raise
+                logger.debug("重新展开文件菜单失败: %s", exc)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            found = _find_visible_locator(page, self._EXPORT_TRIGGER_LOOSE)
+            if found is not None:
+                return found, "loose"
+            time.sleep(0.15)
+        return None, None
+
+    def _is_menu_overlay_visible(self, page: Any) -> bool:
+        """判断文件菜单浮层是否已展开，避免重复点击把菜单关掉。"""
+        try:
+            loc = page.locator("[class*='mainmenu']")
+            total = min(int(loc.count()), 12)
+        except Exception:
+            return False
+        for idx in range(total):
+            try:
+                if loc.nth(idx).is_visible():
+                    return True
+            except Exception as exc:
+                logger.debug("探测菜单浮层可见性失败: %s", exc)
+                continue
+        return False
+
+    def _collect_visible_menu_texts(self, page: Any, limit: int = 40) -> List[str]:
+        """采集当前可见菜单/浮层文本，失败时随日志与诊断文件一并留痕。"""
+        evaluate = getattr(page, "evaluate", None)
+        if not callable(evaluate):
+            return []
+        script = """() => {
+            const out = [];
+            const nodes = document.querySelectorAll(
+                '[class*="mainmenu"], [class*="menu-"], [role="menu"], [role="menuitem"], [class*="dropdown"], [class*="popover"]'
+            );
+            for (const el of nodes) {
+                const rect = el.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) continue;
+                const text = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                if (!text || text.length > 200) continue;
+                if (!out.includes(text)) out.push(text);
+                if (out.length >= 40) break;
+            }
+            return out;
+        }"""
+        try:
+            raw = evaluate(script)
+        except Exception as exc:
+            logger.debug("采集菜单文本失败: %s", exc)
+            return []
+        if not isinstance(raw, list):
+            return []
+        return [str(item) for item in raw][:limit]
+
+    def _reload_page_for_export(self, page: Any, timeout_sec: int) -> bool:
+        """刷新文档页面并等待表格引擎就绪，用于覆盖慢载/半渲染导致的菜单缺失。"""
+        reload_fn = getattr(page, "reload", None)
+        if not callable(reload_fn):
+            return False
+        try:
+            reload_fn(wait_until="domcontentloaded", timeout=timeout_sec * 1000)
+            _wait_spreadsheet_app_ready(page)
+            time.sleep(0.4)
+            return True
+        except Exception as exc:
+            if _is_target_closed_error(exc):
+                raise
+            logger.debug("刷新页面后重试导出失败: %s", exc)
+            return False
+
+    def _capture_export_diagnostics(
+        self,
+        page: Any,
+        profile_dir: Path,
+        doc_url: str,
+        normalized_url: str,
+    ) -> Optional[Path]:
+        """导出失败时保存截图与菜单快照，便于在目标机器上定位真实页面状态。"""
+        try:
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            debug_root = Path(profile_dir) / "export_debug"
+            out_dir = debug_root / f"fail_{stamp}"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "doc_url": doc_url,
+                "normalized_url": normalized_url,
+                "page_url": str(getattr(page, "url", "")),
+                "stage": self._last_export_stage,
+                "error": self._last_export_error,
+                "diagnostics": self._last_export_diag,
+            }
+            (out_dir / "diagnostics.json").write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            shot = getattr(page, "screenshot", None)
+            if callable(shot):
+                try:
+                    shot(path=str(out_dir / "page.png"), full_page=False)
+                except Exception as exc:
+                    logger.debug("保存导出失败截图失败: %s", exc)
+            self._prune_export_debug(debug_root, keep=5)
+            return out_dir
+        except Exception as exc:
+            logger.debug("保存导出诊断信息失败: %s", exc)
+            return None
+
+    @staticmethod
+    def _prune_export_debug(root: Path, keep: int = 5) -> None:
+        try:
+            snapshots = sorted(
+                (item for item in root.iterdir() if item.is_dir() and item.name.startswith("fail_")),
+                key=lambda item: item.name,
+            )
+        except Exception:
+            return
+        for stale in snapshots[:-keep]:
+            shutil.rmtree(stale, ignore_errors=True)
 
     def test_connection(
         self,

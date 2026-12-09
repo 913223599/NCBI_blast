@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import builtins
 import io
+import json
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List
@@ -2824,6 +2825,160 @@ def test_export_submenu_delayed_render_and_spreadsheet_app_wait_graceful_fallbac
     )
     assert page2.wait_fn_called == 1
     assert len(exported) >= 1
+
+
+def test_export_menu_selectors_avoid_loose_download_substring() -> None:
+    """宽松触发器不得再用裸 text=下载（子串匹配会误命中只读提示/客户端下载入口）。"""
+    from src.backend.services.biobank.connectors.tencent_docs_browser import TencentDocsBrowserConnector
+
+    assert TencentDocsBrowserConnector._EXPORT_TRIGGER_STRICT == (".mainmenu-submenu-exportAs",)
+    assert all(item != "text=下载" for item in TencentDocsBrowserConnector._EXPORT_TRIGGER_LOOSE)
+    assert all(item != "text=下载" for item in TencentDocsBrowserConnector._LOCAL_XLSX_SELECTORS)
+    assert any("本地" in item for item in TencentDocsBrowserConnector._LOCAL_XLSX_SELECTORS)
+
+
+def test_export_failure_diagnostics_snapshot_written_and_pruned(tmp_path: Path) -> None:
+    """失败诊断需落盘 JSON + 截图，并且只保留最近 5 份。"""
+    from src.backend.services.biobank.connectors.tencent_docs_browser import TencentDocsBrowserConnector
+
+    class _ShotPage:
+        url = "https://docs.qq.com/sheet/DExampleSheetId0001"
+
+        def evaluate(self, script: str) -> List[str]:
+            del script
+            return ["导出为", "本地Excel表格", "下载客户端"]
+
+        def screenshot(self, path: str, full_page: bool = False) -> None:
+            del full_page
+            Path(path).write_bytes(b"png-bytes")
+
+    profile_dir = tmp_path / "profiles" / "default"
+    debug_root = profile_dir / "export_debug"
+    for idx in range(6):
+        (debug_root / f"fail_2020010{idx}_000000").mkdir(parents=True)
+    conn = TencentDocsBrowserConnector(profiles_root=tmp_path / "profiles")
+    conn._last_export_stage = "local_xlsx_not_found"
+    conn._last_export_error = None
+    conn._last_export_diag = {"menu_texts": ["导出为"]}
+
+    out = conn._capture_export_diagnostics(
+        _ShotPage(),
+        profile_dir,
+        "https://docs.qq.com/sheet/DExampleSheetId0001",
+        "https://docs.qq.com/sheet/DExampleSheetId0001",
+    )
+
+    assert out is not None
+    payload = json.loads((out / "diagnostics.json").read_text(encoding="utf-8"))
+    assert payload["stage"] == "local_xlsx_not_found"
+    assert payload["diagnostics"]["menu_texts"] == ["导出为"]
+    assert (out / "page.png").read_bytes() == b"png-bytes"
+    remaining = sorted(item.name for item in debug_root.iterdir() if item.is_dir())
+    assert len(remaining) == 5
+    assert out.name in remaining
+
+
+def test_export_refreshes_page_once_when_menu_initially_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """首轮找不到文件菜单时应刷新页面重试一次，而不是直接报 500。"""
+    import time as time_mod
+    from contextlib import contextmanager
+    from src.backend.services.biobank.connectors.tencent_docs_browser import TencentDocsBrowserConnector
+
+    monkeypatch.setattr(time_mod, "sleep", lambda _s: None)
+
+    class _RetryDownload:
+        suggested_filename = "retry_export.xlsx"
+
+        def save_as(self, path: str) -> None:
+            Path(path).write_bytes(_build_synthetic_xlsx_bytes())
+
+    class _RetryLocator:
+        def __init__(self, selector: str, page: "_RetryPage") -> None:
+            self.selector = selector
+            self.page = page
+
+        @property
+        def first(self) -> "_RetryLocator":
+            return self
+
+        def count(self) -> int:
+            return 1
+
+        def is_visible(self) -> bool:
+            if not self.page.menu_ready:
+                return False
+            return self.selector in (
+                ".menu-button-file",
+                ".mainmenu-submenu-exportAs",
+                ".mainmenu-item-export-local",
+            )
+
+        def click(self, timeout: int = 3000) -> None:
+            del timeout
+
+        def hover(self, timeout: int = 3000) -> None:
+            del timeout
+
+    class _RetryPage:
+        url = "https://docs.qq.com/sheet/DExampleSheetId0001"
+
+        def __init__(self) -> None:
+            self.menu_ready = False
+            self.reloads = 0
+
+        def locator(self, selector: str) -> _RetryLocator:
+            return _RetryLocator(selector, self)
+
+        def reload(self, wait_until: str = "domcontentloaded", timeout: int = 45000) -> None:
+            del wait_until, timeout
+            self.reloads += 1
+            self.menu_ready = True
+
+        def wait_for_function(self, js: str, timeout: int = 20000) -> None:
+            del js, timeout
+
+        @contextmanager
+        def expect_download(self, timeout: int = 45000):
+            del timeout
+
+            class _Info:
+                value = _RetryDownload()
+
+            yield _Info()
+
+    conn = TencentDocsBrowserConnector(profiles_root=tmp_path / "profiles")
+    page = _RetryPage()
+    dl_dir = tmp_path / "dl"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+
+    out_path = conn._try_trigger_xlsx_export(page, dl_dir, 45)
+
+    assert page.reloads == 1
+    assert out_path is not None and out_path.is_file()
+
+
+def test_export_reports_menu_not_found_without_reload_support(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """页面不支持 reload 时只记录 menu_not_found，不得抛异常或误报导出成功。"""
+    from src.backend.services.biobank.connectors import tencent_docs_browser as td_mod
+    from src.backend.services.biobank.connectors.tencent_docs_browser import TencentDocsBrowserConnector
+
+    monkeypatch.setattr(td_mod, "_wait_first_visible_locator", lambda *args, **kwargs: None)
+
+    class _NoMenuPage:
+        url = "https://docs.qq.com/sheet/DExampleSheetId0001"
+
+    conn = TencentDocsBrowserConnector(profiles_root=tmp_path / "profiles")
+    out_path = conn._try_trigger_xlsx_export(_NoMenuPage(), tmp_path, 45)
+
+    assert out_path is None
+    assert conn._last_export_stage == "menu_not_found"
+    assert conn._last_export_error is None
 
 
 def test_write_strain_items_recovers_from_lazy_hydration_stale_plan(
