@@ -204,6 +204,7 @@ CREATE INDEX IF NOT EXISTS idx_pha_plate_well ON phage_host_assays(plate_id, wel
 | 读数后交换点位 | 后端 `PUT /plates/{id}/wells` 允许全量改写；前端交互与二次确认放阶段 2 |
 | 整板作废 | 置 `void`，矩阵与覆盖率排除，明细保留 |
 | 重复提交 | 按 `(plate_id, well_label)` 定位覆盖，天然幂等 |
+| 在线表回流（拉取） | 按 `external_row_key` → **实验内** `(噬菌体, 宿主, 复孔)` → 实验内名称兜底顺序匹配；命中板录入记录时只更新读数、保留 `plate_id/well_label/source_type`；同实验内出现重复键时跳过并计入 `ambiguous_duplicate`，不再新增重复行；未指定实验时仅按实体 ID 强匹配，避免跨实验按名称误覆盖 |
 
 ## 9. 测试清单
 

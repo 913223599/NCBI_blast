@@ -795,29 +795,62 @@ class BiobankSyncPipeline:
         rows: List[Dict[str, Any]],
         panel_id: Optional[str],
     ) -> Tuple[List[Tuple[str, Optional[str], Dict[str, Any]]], Dict[str, int]]:
+        """比对在线表行与本地测定：优先按 external_row_key，其次按「面板 + 噬菌体 + 宿主 + 复孔」，
+        避免在线表格回流时与板录入（plate_id/well_label）的同一测定重复入库或跨实验误覆盖。"""
         sample_lookup, _species_lookup = self._lookup_sample_ids_and_species(conn)
+        panel_lookup: Dict[str, str] = {}
+        for panel_row in conn.execute("SELECT id, name FROM matching_panels").fetchall():
+            if panel_row["name"]:
+                panel_lookup[str(panel_row["name"]).strip()] = str(panel_row["id"])
+
         existing_by_ext: Dict[str, sqlite3.Row] = {}
-        existing_by_ids: Dict[Tuple[str, str, int], sqlite3.Row] = {}
-        existing_by_triple: Dict[Tuple[str, str, str], sqlite3.Row] = {}
+        existing_by_panel_ids: Dict[Tuple[str, str, str, int], sqlite3.Row] = {}
+        existing_by_panel_names: Dict[Tuple[str, str, str, int], sqlite3.Row] = {}
+        existing_by_ids_global: Dict[Tuple[str, str, int], sqlite3.Row] = {}
+        ambiguous_panel_ids: set[Tuple[str, str, str, int]] = set()
+        ambiguous_panel_names: set[Tuple[str, str, str, int]] = set()
+        ambiguous_ids_global: set[Tuple[str, str, int]] = set()
         for rec in conn.execute("SELECT * FROM phage_host_assays").fetchall():
             if rec["external_row_key"]:
                 existing_by_ext[str(rec["external_row_key"])] = rec
-            pid = str(rec["phage_sample_id"] or "").strip()
-            hid = str(rec["host_strain_id"] or "").strip()
+            rec_panel = str(rec["panel_id"] or "")
             rep = int(rec["replicate_index"] or 1)
-            if pid and hid:
-                existing_by_ids[(pid, hid, rep)] = rec
-            p_name = str(rec["phage_name"] or rec["phage_sample_id"] or "").strip()
-            h_name = str(rec["host_name"] or "").strip()
-            pnl = str(rec["panel_id"] or "")
-            if p_name and h_name:
-                existing_by_triple[(pnl, p_name, h_name)] = rec
+            pid_raw = str(rec["phage_sample_id"] or "").strip().lower()
+            hid_raw = str(rec["host_strain_id"] or "").strip().lower()
+            p_name = str(rec["phage_name"] or "").strip().lower() or pid_raw
+            h_name = str(rec["host_name"] or "").strip().lower()
+            if pid_raw and hid_raw:
+                global_key = (pid_raw, hid_raw, rep)
+                if global_key in existing_by_ids_global:
+                    ambiguous_ids_global.add(global_key)
+                else:
+                    existing_by_ids_global[global_key] = rec
+            for index, ambiguous, phage_key, host_key in (
+                (existing_by_panel_ids, ambiguous_panel_ids, pid_raw, hid_raw),
+                (existing_by_panel_names, ambiguous_panel_names, p_name, h_name),
+            ):
+                if not phage_key or not host_key:
+                    continue
+                pair_key = (rec_panel, phage_key, host_key, rep)
+                if pair_key in index:
+                    ambiguous.add(pair_key)
+                else:
+                    index[pair_key] = rec
 
         items: List[Tuple[str, Optional[str], Dict[str, Any]]] = []
-        counts = {"new": 0, "update": 0, "conflict": 0, "skip": 0, "unchanged": 0, "field_changed": 0}
+        counts = {
+            "new": 0,
+            "update": 0,
+            "conflict": 0,
+            "skip": 0,
+            "unchanged": 0,
+            "field_changed": 0,
+            "ambiguous_duplicate": 0,
+        }
         for row in rows:
             ext_key = str(row.get("external_row_key") or "")
             matched_row = existing_by_ext.get(ext_key)
+            ambiguous = False
             if matched_row is None:
                 p_code = str(row.get("phage_code") or "").strip().lower()
                 p_name = str(row.get("phage_name") or "").strip().lower()
@@ -826,11 +859,37 @@ class BiobankSyncPipeline:
                 resolved_pid = sample_lookup.get(p_code) or sample_lookup.get(p_name) or ""
                 resolved_hid = sample_lookup.get(h_code) or sample_lookup.get(h_name) or ""
                 rep_idx = int(row.get("replicate_index") or 1)
-                if resolved_pid and resolved_hid:
-                    matched_row = existing_by_ids.get((resolved_pid, resolved_hid, rep_idx))
-            if matched_row is None:
-                triple = (str(panel_id or ""), str(row["phage_name"]).strip(), str(row["host_name"]).strip())
-                matched_row = existing_by_triple.get(triple)
+                row_panel = str(panel_id or "").strip()
+                if not row_panel:
+                    row_panel = panel_lookup.get(str(row.get("panel_name") or "").strip(), "")
+                # 面板内匹配：实体 ID 优先、名称兜底，不跨实验
+                ids_key = (resolved_pid.lower(), resolved_hid.lower(), rep_idx)
+                if row_panel:
+                    for index, ambiguous_set, phage_key, host_key in (
+                        (existing_by_panel_ids, ambiguous_panel_ids, resolved_pid.lower(), resolved_hid.lower()),
+                        (existing_by_panel_names, ambiguous_panel_names, p_name, h_name),
+                    ):
+                        if not phage_key or not host_key:
+                            continue
+                        pair_key = (row_panel, phage_key, host_key, rep_idx)
+                        if pair_key in ambiguous_set:
+                            ambiguous = True
+                            break
+                        candidate = index.get(pair_key)
+                        if candidate is not None:
+                            matched_row = candidate
+                            break
+                elif ids_key[0] and ids_key[1]:
+                    # 未指定实验时只能用实体 ID 强匹配，避免按名称跨实验误覆盖
+                    if ids_key in ambiguous_ids_global:
+                        ambiguous = True
+                    else:
+                        matched_row = existing_by_ids_global.get(ids_key)
+            if ambiguous:
+                counts["ambiguous_duplicate"] += 1
+                counts["skip"] += 1
+                items.append(("skip", None, row))
+                continue
             if matched_row is not None:
                 matched_id = str(matched_row["id"])
                 counts["conflict"] += 1
@@ -1658,6 +1717,48 @@ class BiobankSyncPipeline:
                     skipped += 1
                     continue
                 if strategy == "overwrite_remote" and matched_id:
+                    # 板录入的测定（plate_id 非空）只同步读数，不改变其来源与板/点位溯源，
+                    # 否则该行会被当作连接器数据，后续远端删除时可能被误清理。
+                    plate_row = conn.execute(
+                        "SELECT plate_id FROM phage_host_assays WHERE id = ?", (matched_id,)
+                    ).fetchone()
+                    is_plate_linked = bool(plate_row and plate_row["plate_id"])
+                    if is_plate_linked:
+                        conn.execute(
+                            """
+                            UPDATE phage_host_assays
+                            SET phage_sample_id = ?, phage_name = ?,
+                                host_strain_id = COALESCE(?, host_strain_id),
+                                host_name = ?, host_species = ?, assay_type = ?, lysis_score = ?, eop = ?,
+                                spot_grade = ?, plaque_diameter_mm = ?, halo_diameter_mm = ?,
+                                moi = ?, replicate_index = ?, assay_date = ?, operator = ?, notes = ?,
+                                synced_at = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                phage_sample_id,
+                                phage_name,
+                                host_strain_id,
+                                host_name,
+                                resolved_species,
+                                row["assay_type"],
+                                row["lysis_score"],
+                                row["eop"],
+                                row["spot_grade"],
+                                row["plaque_diameter_mm"],
+                                row["halo_diameter_mm"],
+                                row["moi"],
+                                int(row.get("replicate_index") or 1),
+                                row["assay_date"],
+                                row["operator"],
+                                row["notes"],
+                                now,
+                                now,
+                                matched_id,
+                            ),
+                        )
+                        updated += 1
+                        continue
                     conn.execute(
                         """
                         UPDATE phage_host_assays
@@ -1696,6 +1797,10 @@ class BiobankSyncPipeline:
                     )
                     updated += 1
                     continue
+
+            if status == "skip":
+                skipped += 1
+                continue
 
             assay_id = f"assay_{uuid.uuid4().hex[:12]}"
             seen_assay_ids.add(assay_id)
