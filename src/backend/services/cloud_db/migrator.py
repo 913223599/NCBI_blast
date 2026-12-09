@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 _SAFE_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _MIGRATION_DESCRIPTION = "Phase 1 TiDB single-cluster dual-database baseline schema (v2.1)"
-_AUTH_MIGRATION_DESCRIPTION = "Phase 3 TiDB auth service baseline schema (auth_v1)"
+_AUTH_MIGRATION_DESCRIPTION = "Phase 3 TiDB auth service baseline schema (auth_v2 with invite codes)"
 
 
 def _validate_database_name(database: str) -> str:
@@ -342,6 +342,13 @@ def _run_explain_checks(cursor: Any, profile_id: str) -> List[Dict[str, Any]]:
                 "uk_as_token_sha256",
                 "EXPLAIN SELECT id, user_id FROM `auth_sessions` "
                 "WHERE token_sha256 = '0000000000000000000000000000000000000000000000000000000000000000'",
+            ),
+            (
+                "auth_invite_codes",
+                "code_sha256",
+                "uk_aic_code_sha256",
+                "EXPLAIN SELECT id, role FROM `auth_invite_codes` "
+                "WHERE code_sha256 = '0000000000000000000000000000000000000000000000000000000000000000'",
             ),
         )
     else:

@@ -6,6 +6,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAppStore } from '../../stores/app'
+import { useAuthStore } from '../../stores/auth'
 import { useTaskCenterStore } from '../../stores/taskCenter'
 import { apiGet } from '../../bridge/electron-bridge'
 import { useI18n } from '../../locales'
@@ -36,6 +37,7 @@ interface SystemMetricsPayload {
 const router = useRouter() as ReturnType<typeof useRouter> | undefined
 const route = useRoute() as ReturnType<typeof useRoute> | undefined
 const appStore = useAppStore()
+const authStore = useAuthStore()
 const taskCenter = useTaskCenterStore()
 const { t } = useI18n()
 
@@ -350,6 +352,26 @@ onUnmounted(() => {
         <span>{{ apiOnline === 'online' ? t('header.status_online') : apiOnline === 'offline' ? t('header.status_offline') : t('header.status_checking') }}</span>
       </button>
 
+      <div
+        v-if="authStore.authenticated && authStore.currentUser"
+        class="header-auth-chip"
+        data-testid="header-auth-user"
+      >
+        <span class="header-auth-name">
+          {{ authStore.currentUser.display_name || authStore.currentUser.username }}
+        </span>
+        <span class="header-auth-role">{{ authStore.currentUser.role }}</span>
+        <button
+          type="button"
+          class="header-auth-logout"
+          data-testid="header-auth-logout-btn"
+          :title="t('cloud_db.auth.logout_btn')"
+          @click="authStore.logout()"
+        >
+          {{ t('cloud_db.auth.logout_btn') }}
+        </button>
+      </div>
+
       <button
         type="button"
         class="header-icon-btn"
@@ -457,6 +479,45 @@ onUnmounted(() => {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+}
+
+.header-auth-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--bg-subtle, #f1f5f9);
+  border: 1px solid var(--border-color, #e2e8f0);
+  font-size: 12px;
+}
+
+.header-auth-name {
+  font-weight: 600;
+  color: var(--text-primary, #0f172a);
+}
+
+.header-auth-role {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #dbeafe;
+  color: #1d4ed8;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.header-auth-logout {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary, #475569);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.header-auth-logout:hover {
+  color: #b91c1c;
 }
 
 .header-search-btn {

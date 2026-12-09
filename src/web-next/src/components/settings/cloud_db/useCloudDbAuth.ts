@@ -1,6 +1,8 @@
 import { computed, reactive, ref } from 'vue'
 import { getBridge } from '../../../bridge'
 import type {
+  CloudDbAuthAuditLog,
+  CloudDbAuthInvite,
   CloudDbAuthRole,
   CloudDbAuthStatusResult,
   CloudDbAuthUser,
@@ -8,6 +10,7 @@ import type {
 import { useConfirmDialog } from '../../../composables/useConfirmDialog'
 import { useI18n } from '../../../locales'
 import { useAppStore } from '../../../stores/app'
+import { useAuthStore } from '../../../stores/auth'
 import { createLogger } from '../../../utils/logger'
 
 const logger = createLogger('CloudDbAuth')
@@ -15,6 +18,7 @@ const logger = createLogger('CloudDbAuth')
 export function useCloudDbAuth() {
   const { t } = useI18n()
   const appStore = useAppStore()
+  const authStore = useAuthStore()
   const confirmDialog = useConfirmDialog()
 
   const authLoading = ref(false)
@@ -22,6 +26,13 @@ export function useCloudDbAuth() {
   const authStatus = ref<CloudDbAuthStatusResult | null>(null)
   const authUsers = ref<CloudDbAuthUser[]>([])
   const usersLoading = ref(false)
+  const authInvites = ref<CloudDbAuthInvite[]>([])
+  const invitesLoading = ref(false)
+  const creatingInvite = ref(false)
+  const latestPlainInvite = ref('')
+  const revokingInviteIds = reactive<Record<string, boolean>>({})
+  const authAuditLogs = ref<CloudDbAuthAuditLog[]>([])
+  const auditLogsLoading = ref(false)
 
   // 会话 Token 仅保存在内存 state，供设置页试登录验证，绝不阻塞实验室其余业务页面
   const sessionToken = ref('')
@@ -58,6 +69,13 @@ export function useCloudDbAuth() {
     new_password: '',
   })
 
+  const inviteForm = reactive({
+    role: 'member' as CloudDbAuthRole,
+    max_uses: 1,
+    expires_days: 7,
+    note: '',
+  })
+
   const authEnabled = computed(() => Boolean(authStatus.value?.auth_enabled))
   const adminExists = computed(() =>
     Boolean(
@@ -74,6 +92,7 @@ export function useCloudDbAuth() {
       const res = await getBridge().get_auth_status?.()
       if (res && typeof res === 'object' && 'auth_enabled' in res) {
         authStatus.value = res
+        authStore.applyStatus(res)
       }
       return res ?? null
     } catch (err) {
@@ -162,6 +181,9 @@ export function useCloudDbAuth() {
         }
         if (res.user) {
           currentUser.value = res.user
+          if (token) {
+            authStore.applySession(token, res.user)
+          }
           if (!changePasswordForm.username) {
             changePasswordForm.username = res.user.username
           }
@@ -212,6 +234,9 @@ export function useCloudDbAuth() {
             currentUser.value = meRes.user
           }
         }
+        if (token && currentUser.value) {
+          authStore.applySession(token, currentUser.value)
+        }
         if (!changePasswordForm.username) {
           changePasswordForm.username = currentUser.value?.username || username
         }
@@ -248,6 +273,7 @@ export function useCloudDbAuth() {
       await getBridge().auth_logout(sessionToken.value || undefined)
       sessionToken.value = ''
       currentUser.value = null
+      authStore.clearSession()
       appStore.showNotification(t('cloud_db.auth.logout_success_msg'), 'info')
     } catch (err) {
       logger.error('退出登录异常:', err)
@@ -371,12 +397,123 @@ export function useCloudDbAuth() {
     }
   }
 
+  async function loadAuthInvites(): Promise<void> {
+    invitesLoading.value = true
+    try {
+      const res = await getBridge().list_auth_invites?.(sessionToken.value || undefined)
+      if (res?.success && Array.isArray(res.invites)) {
+        authInvites.value = res.invites
+      }
+    } catch (err) {
+      logger.error('加载邀请码列表失败:', err)
+    } finally {
+      invitesLoading.value = false
+    }
+  }
+
+  async function submitCreateInvite(): Promise<boolean> {
+    creatingInvite.value = true
+    try {
+      const res = await getBridge().create_auth_invite?.(
+        {
+          role: inviteForm.role,
+          max_uses: Number(inviteForm.max_uses) || 1,
+          expires_days: Number(inviteForm.expires_days ?? 7),
+          note: inviteForm.note.trim() || undefined,
+          created_by: currentUser.value?.username || 'admin',
+        },
+        sessionToken.value || undefined
+      )
+      if (res?.success && res.invite_code) {
+        latestPlainInvite.value = res.invite_code
+        inviteForm.note = ''
+        appStore.showNotification(t('cloud_db.auth.invite_create_success_msg'), 'success')
+        await Promise.all([loadAuthInvites(), loadAuthAuditLogs()])
+        return true
+      }
+      appStore.showNotification(
+        t('cloud_db.auth.invite_create_failed_msg', { reason: res?.error || 'unknown error' }),
+        'error'
+      )
+      return false
+    } catch (err) {
+      logger.error('签发邀请码异常:', err)
+      appStore.showNotification(
+        t('cloud_db.auth.invite_create_failed_msg', {
+          reason: err instanceof Error ? err.message : String(err),
+        }),
+        'error'
+      )
+      return false
+    } finally {
+      creatingInvite.value = false
+    }
+  }
+
+  async function revokeInvite(inviteId: string): Promise<void> {
+    if (!inviteId) return
+    revokingInviteIds[inviteId] = true
+    try {
+      const res = await getBridge().revoke_auth_invite?.(inviteId, sessionToken.value || undefined)
+      if (res?.success) {
+        appStore.showNotification(t('cloud_db.auth.invite_revoke_success_msg'), 'info')
+        await Promise.all([loadAuthInvites(), loadAuthAuditLogs()])
+      } else {
+        appStore.showNotification(
+          t('cloud_db.auth.invite_revoke_failed_msg', { reason: res?.error || 'unknown error' }),
+          'error'
+        )
+      }
+    } catch (err) {
+      logger.error('吊销邀请码异常:', err)
+      appStore.showNotification(
+        t('cloud_db.auth.invite_revoke_failed_msg', {
+          reason: err instanceof Error ? err.message : String(err),
+        }),
+        'error'
+      )
+    } finally {
+      revokingInviteIds[inviteId] = false
+    }
+  }
+
+  async function copyLatestInvite(): Promise<void> {
+    if (!latestPlainInvite.value || typeof navigator === 'undefined' || !navigator.clipboard) return
+    try {
+      await navigator.clipboard.writeText(latestPlainInvite.value)
+      appStore.showNotification(t('cloud_db.auth.invite_copied_msg'), 'success')
+    } catch (err) {
+      logger.warn('复制邀请码失败:', err)
+    }
+  }
+
+  async function loadAuthAuditLogs(limit = 30): Promise<void> {
+    auditLogsLoading.value = true
+    try {
+      const res = await getBridge().list_auth_audit_logs?.(limit, sessionToken.value || undefined)
+      if (res?.success && Array.isArray(res.logs)) {
+        authAuditLogs.value = res.logs
+      }
+    } catch (err) {
+      logger.error('加载认证审计日志失败:', err)
+    } finally {
+      auditLogsLoading.value = false
+    }
+  }
+
   return {
     authLoading,
     authToggling,
     authStatus,
     authUsers,
     usersLoading,
+    authInvites,
+    invitesLoading,
+    creatingInvite,
+    latestPlainInvite,
+    revokingInviteIds,
+    authAuditLogs,
+    auditLogsLoading,
     sessionToken,
     currentUser,
     bootstrapping,
@@ -389,10 +526,16 @@ export function useCloudDbAuth() {
     loginForm,
     createUserForm,
     changePasswordForm,
+    inviteForm,
     authEnabled,
     adminExists,
     loadAuthStatus,
     loadAuthUsers,
+    loadAuthInvites,
+    submitCreateInvite,
+    revokeInvite,
+    copyLatestInvite,
+    loadAuthAuditLogs,
     toggleAuthEnabled,
     submitBootstrapAdmin,
     submitLogin,

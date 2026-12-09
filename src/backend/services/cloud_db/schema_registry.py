@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Dict, Tuple
 
 SCHEMA_VERSION = "20261207_v2_1"
-AUTH_SCHEMA_VERSION = "20261208_auth_v1"
+AUTH_SCHEMA_VERSION = "20261209_auth_v2"
 
 
 @dataclass(frozen=True)
@@ -1288,6 +1288,41 @@ AUTH_TABLES: Tuple[TableSpec, ...] = (
             "created_at",
         ),
         required_indexes=("PRIMARY", "uk_as_token_sha256", "idx_as_user_expires"),
+    ),
+    TableSpec(
+        name="auth_invite_codes",
+        pk_col="id",
+        sync_enabled=False,
+        ddl="""CREATE TABLE IF NOT EXISTS `auth_invite_codes` (
+  `id` VARCHAR(64) NOT NULL COMMENT '邀请码记录 UUID',
+  `code_sha256` CHAR(64) NOT NULL COMMENT '邀请码标准化后 SHA-256 摘要（绝不存明文）',
+  `code_prefix` VARCHAR(24) NOT NULL COMMENT '脱敏展示前缀，如 BIO-A1B2***',
+  `role` VARCHAR(32) NOT NULL DEFAULT 'member' COMMENT '注册赋予角色: admin/member/viewer',
+  `max_uses` INT NOT NULL DEFAULT 1 COMMENT '最大允许注册次数',
+  `used_count` INT NOT NULL DEFAULT 0 COMMENT '已使用注册次数',
+  `note` VARCHAR(255) NOT NULL DEFAULT '' COMMENT '用途备注',
+  `created_by` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '签发管理员账号',
+  `expires_at` DATETIME(3) NULL DEFAULT NULL COMMENT '过期 UTC 时间（NULL 表示长期有效）',
+  `revoked_at` DATETIME(3) NULL DEFAULT NULL COMMENT '吊销 UTC 时间',
+  `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_aic_code_sha256` (`code_sha256`),
+  KEY `idx_aic_created_at` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户自助注册验证邀请码表';""",
+        required_columns=(
+            "id",
+            "code_sha256",
+            "code_prefix",
+            "role",
+            "max_uses",
+            "used_count",
+            "note",
+            "created_by",
+            "expires_at",
+            "revoked_at",
+            "created_at",
+        ),
+        required_indexes=("PRIMARY", "uk_aic_code_sha256", "idx_aic_created_at"),
     ),
     TableSpec(
         name="auth_audit_logs",

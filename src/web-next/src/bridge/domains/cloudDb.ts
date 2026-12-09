@@ -618,6 +618,88 @@ export interface CloudDbAuthSessionResult {
   error?: string
 }
 
+export interface CloudDbAuthRegisterPayload {
+  username: string
+  password: string
+  display_name?: string
+  invite_code?: string
+  remember_days?: number
+  sync_operator?: boolean
+}
+
+export interface CloudDbAuthRegisterResult extends CloudDbAuthSessionResult {
+  verified?: boolean
+  pending_approval?: boolean
+  operator_synced?: boolean
+  message?: string
+}
+
+export interface CloudDbAuthInvite {
+  id: string
+  code_prefix: string
+  role: CloudDbAuthRole
+  max_uses: number
+  used_count: number
+  note: string
+  created_by: string
+  expires_at: string | null
+  revoked_at: string | null
+  created_at: string
+  status: 'active' | 'revoked' | 'expired' | 'exhausted' | string
+}
+
+export interface CloudDbAuthCreateInvitePayload {
+  role?: CloudDbAuthRole
+  max_uses?: number
+  expires_days?: number
+  note?: string
+  created_by?: string
+}
+
+export interface CloudDbAuthCreateInviteResult {
+  success: boolean
+  ok?: boolean
+  invite_code?: string
+  invite?: CloudDbAuthInvite
+  error_code?: string
+  error?: string
+}
+
+export interface CloudDbAuthInvitesListResult {
+  success: boolean
+  ok?: boolean
+  invites?: CloudDbAuthInvite[]
+  error_code?: string
+  error?: string
+}
+
+export interface CloudDbAuthRevokeInviteResult {
+  success: boolean
+  ok?: boolean
+  invite_id?: string
+  revoked?: boolean
+  error_code?: string
+  error?: string
+}
+
+export interface CloudDbAuthAuditLog {
+  id: string
+  username: string
+  user_id: string
+  action: string
+  device_id: string
+  detail: string
+  created_at: string
+}
+
+export interface CloudDbAuthAuditLogsResult {
+  success: boolean
+  ok?: boolean
+  logs?: CloudDbAuthAuditLog[]
+  error_code?: string
+  error?: string
+}
+
 export interface CloudDbAuthMeResult {
   success: boolean
   ok?: boolean
@@ -892,6 +974,48 @@ export const cloudDbDomain = {
     return apiPost<CloudDbAuthUserMutationResult>(
       `/api/auth/users/${encodeURIComponent(userId)}/active`,
       { is_active: isActive },
+      { headers: buildBearerHeaders(token) }
+    )
+  },
+
+  async auth_register(
+    payload: CloudDbAuthRegisterPayload
+  ): Promise<CloudDbAuthRegisterResult> {
+    return apiPost<CloudDbAuthRegisterResult>('/api/auth/register', payload)
+  },
+
+  async list_auth_invites(token?: string): Promise<CloudDbAuthInvitesListResult> {
+    return apiGet<CloudDbAuthInvitesListResult>('/api/auth/invites', {
+      headers: buildBearerHeaders(token),
+    })
+  },
+
+  async create_auth_invite(
+    payload: CloudDbAuthCreateInvitePayload,
+    token?: string
+  ): Promise<CloudDbAuthCreateInviteResult> {
+    return apiPost<CloudDbAuthCreateInviteResult>('/api/auth/invites', payload, {
+      headers: buildBearerHeaders(token),
+    })
+  },
+
+  async revoke_auth_invite(
+    inviteId: string,
+    token?: string
+  ): Promise<CloudDbAuthRevokeInviteResult> {
+    return apiPost<CloudDbAuthRevokeInviteResult>(
+      `/api/auth/invites/${encodeURIComponent(inviteId)}/revoke`,
+      {},
+      { headers: buildBearerHeaders(token) }
+    )
+  },
+
+  async list_auth_audit_logs(
+    limit = 50,
+    token?: string
+  ): Promise<CloudDbAuthAuditLogsResult> {
+    return apiGet<CloudDbAuthAuditLogsResult>(
+      `/api/auth/audit_logs?limit=${encodeURIComponent(String(limit))}`,
       { headers: buildBearerHeaders(token) }
     )
   },

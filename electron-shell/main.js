@@ -458,16 +458,20 @@ function isSafeWritePath(targetPath) {
 function killPortProcess(port) {
     if (process.platform === 'win32') {
         try {
-            const { execSync } = require('child_process');
-            const cmd = `powershell -NoProfile -Command "Get-NetTCPConnection -LocalPort ${port} -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess"`;
-            const out = execSync(cmd).toString().trim();
+            const { execFileSync } = require('child_process');
+            const psScript = `$c = @(Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue); if ($c.Count -gt 0) { $c | Select-Object -ExpandProperty OwningProcess -Unique }; exit 0`;
+            const out = execFileSync(
+                'powershell',
+                ['-NoProfile', '-Command', psScript],
+                { windowsHide: true, encoding: 'utf-8' }
+            ).trim();
             if (out) {
                 const pids = [...new Set(out.split(/\r?\n/).map(p => p.trim()).filter(Boolean))];
                 for (const pid of pids) {
                     if (pid && pid !== '0' && pid !== String(process.pid)) {
                         console.log(`[Electron] 检测到残留孤儿进程 PID ${pid} 占用端口 ${port}，正在执行端口清理自愈...`);
                         try {
-                            execSync(`taskkill /F /PID ${pid}`, { stdio: 'ignore' });
+                            execFileSync('taskkill', ['/F', '/PID', pid], { stdio: 'ignore', windowsHide: true });
                             console.log(`[Electron] 成功释放端口 ${port} (已终止进程 PID ${pid})`);
                         } catch (err) {
                             console.warn(`[Electron] 清理端口 ${port} 进程 PID ${pid} 失败:`, err && err.message ? err.message : err);
@@ -479,6 +483,14 @@ function killPortProcess(port) {
             console.warn('[Electron] 检查端口占用提示:', e.message);
         }
     }
+}
+
+function formatExitCode(code) {
+    if (typeof code !== 'number' || !Number.isFinite(code)) {
+        return String(code);
+    }
+    const hex = (code >>> 0).toString(16).toUpperCase().padStart(8, '0');
+    return `${code} (0x${hex})`;
 }
 
 function pushPythonStderrTail(line) {
@@ -850,6 +862,22 @@ function createWindow() {
             console.error(`[Electron] 前端加载失败 (${errorCode} ${errorDescription}): ${validatedURL}`);
         });
 
+        // 捕获渲染进程异常退出（如 Windows Low Integrity Label 导致的 0x80000003 沙盒崩溃）
+        mainWindow.webContents.on('render-process-gone', (_event, details) => {
+            const reason = details && details.reason ? details.reason : 'unknown';
+            const exitCode = details ? details.exitCode : null;
+            console.error(
+                `[Electron] 渲染进程异常退出: reason=${reason}, exitCode=${formatExitCode(exitCode)}`
+            );
+            if (exitCode === -2147483645 || reason === 'launch-failed') {
+                console.error(
+                    '[Electron] 诊断建议: 检测到 Chromium 沙盒映像加载拦截 (0x80000003)。请执行 '
+                    + 'powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\repair_integrity.ps1 '
+                    + '修复 electron\\dist 目录及伴随 DLL 的 Windows 完整性标签后重启。'
+                );
+            }
+        });
+
         // 拦截所有新窗口创建请求（例如 window.open），仅允许 http/https 协议外链
         mainWindow.webContents.setWindowOpenHandler(({ url }) => {
             if (isAllowedExternalUrl(url)) {
@@ -1173,6 +1201,17 @@ app.whenReady().then(async () => {
         isQuitting = true;
         forceQuit = true;
         app.exit(1);
+    }
+});
+
+app.on('child-process-gone', (_event, details) => {
+    const procType = details && details.type ? details.type : 'unknown';
+    const reason = details && details.reason ? details.reason : 'unknown';
+    const exitCode = details ? details.exitCode : null;
+    if (reason !== 'clean-exit') {
+        console.error(
+            `[Electron] Chromium 子进程异常退出: type=${procType}, reason=${reason}, exitCode=${formatExitCode(exitCode)}`
+        );
     }
 });
 

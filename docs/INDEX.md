@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 56 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 58 份子文档）。
 
 ## 目录结构
 
@@ -76,6 +76,7 @@ docs/
 - [records/engineering/cloud_db_phase2c_and_realtime_sync.md](records/engineering/cloud_db_phase2c_and_realtime_sync.md) — TiDB Cloud Phase 2C 双向自愈、业务实时写钩子与 Phase 3A/3B 对账研发记录
 - [records/engineering/cloud_db_auth_and_ui_refactor.md](records/engineering/cloud_db_auth_and_ui_refactor.md) — 云端用户服务集群、默认待机账户密码登录与四标签云数据库设置页重构留档
 - [records/engineering/repo_hygiene_and_git_tracking_cleanup.md](records/engineering/repo_hygiene_and_git_tracking_cleanup.md) — 仓库遗留失效文件清理与 Git 跟踪纠偏记录
+- [records/engineering/cloud_db_auth_cluster_and_registration_verification.md](records/engineering/cloud_db_auth_cluster_and_registration_verification.md) — TiDB Cloud 用户服务集群部署与用户注册使用验证服务留档
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 
@@ -94,6 +95,7 @@ docs/
 - [troubleshooting/remote_executor_and_workspace_inspector_record.md](troubleshooting/remote_executor_and_workspace_inspector_record.md) — 远端执行器与工作区检查器排错记录
 - [troubleshooting/remote_log_diagnostics_and_fixes_record.md](troubleshooting/remote_log_diagnostics_and_fixes_record.md) — 远端运行日志诊断与批量修复记录
 - [troubleshooting/system_monitor_metrics_fix_record.md](troubleshooting/system_monitor_metrics_fix_record.md) — 系统硬件监控指标采集修复记录
+- [troubleshooting/electron_renderer_sandbox_low_integrity_fix.md](troubleshooting/electron_renderer_sandbox_low_integrity_fix.md) — Electron 35 渲染进程沙盒崩溃（0x80000003）与端口探测误报排查修复记录
 
 ## 5. 历史专项归档 (`archive/`)
 

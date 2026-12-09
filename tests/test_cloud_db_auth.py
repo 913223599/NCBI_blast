@@ -48,6 +48,7 @@ class _FakeAuthTiDBState:
         self.migrations: Dict[str, List[Dict[str, str]]] = {}
         self.users: Dict[str, Dict[str, Any]] = {}
         self.sessions: Dict[str, Dict[str, Any]] = {}
+        self.invites: Dict[str, Dict[str, Any]] = {}
         self.audit_logs: List[Dict[str, Any]] = []
         self._audit_seq = 1
 
@@ -323,6 +324,95 @@ class _FakeAuthCursor:
             )
             self._state._audit_seq += 1
             self.rowcount = 1
+        elif upper.startswith("SELECT ID, USERNAME, USER_ID, ACTION, DEVICE_ID, DETAIL, CREATED_AT FROM AUTH_AUDIT_LOGS ORDER BY CREATED_AT DESC LIMIT %S"):
+            self._ensure_table("auth_audit_logs")
+            limit = int(args[0])
+            logs_desc = sorted(
+                self._state.audit_logs,
+                key=lambda item: (item["created_at"], item["id"]),
+                reverse=True,
+            )[:limit]
+            self._rows = [
+                (
+                    item["id"],
+                    item["username"],
+                    item["user_id"],
+                    item["action"],
+                    item["device_id"],
+                    item["detail"],
+                    item["created_at"],
+                )
+                for item in logs_desc
+            ]
+        elif upper.startswith("INSERT INTO AUTH_INVITE_CODES "):
+            self._ensure_table("auth_invite_codes")
+            inv_id, code_sha, code_prefix, role, max_uses, note, created_by, expires_at = args
+            if any(v["code_sha256"] == str(code_sha) for v in self._state.invites.values()):
+                raise RuntimeError("Duplicate entry for key 'uk_aic_code_sha256'")
+            self._state.invites[str(inv_id)] = {
+                "id": str(inv_id),
+                "code_sha256": str(code_sha),
+                "code_prefix": str(code_prefix),
+                "role": str(role),
+                "max_uses": int(max_uses),
+                "used_count": 0,
+                "note": str(note),
+                "created_by": str(created_by),
+                "expires_at": str(expires_at) if expires_at is not None else None,
+                "revoked_at": None,
+                "created_at": self._now_str(),
+            }
+            self.rowcount = 1
+        elif upper.startswith("SELECT ID, CODE_PREFIX, ROLE, MAX_USES, USED_COUNT, NOTE, CREATED_BY, EXPIRES_AT, REVOKED_AT, CREATED_AT FROM AUTH_INVITE_CODES ORDER BY CREATED_AT DESC"):
+            self._ensure_table("auth_invite_codes")
+            ordered = sorted(self._state.invites.values(), key=lambda x: x["created_at"], reverse=True)
+            self._rows = [
+                (
+                    v["id"],
+                    v["code_prefix"],
+                    v["role"],
+                    v["max_uses"],
+                    v["used_count"],
+                    v["note"],
+                    v["created_by"],
+                    v["expires_at"],
+                    v["revoked_at"],
+                    v["created_at"],
+                )
+                for v in ordered
+            ]
+        elif upper.startswith("SELECT ID, CODE_PREFIX, ROLE, MAX_USES, USED_COUNT, NOTE, CREATED_BY, EXPIRES_AT, REVOKED_AT, CREATED_AT FROM AUTH_INVITE_CODES WHERE CODE_SHA256 = %S"):
+            self._ensure_table("auth_invite_codes")
+            code_sha = str(args[0])
+            for v in self._state.invites.values():
+                if v["code_sha256"] == code_sha:
+                    self._rows = [
+                        (
+                            v["id"],
+                            v["code_prefix"],
+                            v["role"],
+                            v["max_uses"],
+                            v["used_count"],
+                            v["note"],
+                            v["created_by"],
+                            v["expires_at"],
+                            v["revoked_at"],
+                            v["created_at"],
+                        )
+                    ]
+                    break
+        elif upper == "UPDATE AUTH_INVITE_CODES SET USED_COUNT = USED_COUNT + 1 WHERE ID = %S AND REVOKED_AT IS NULL AND USED_COUNT < MAX_USES":
+            inv_id = str(args[0])
+            v = self._state.invites.get(inv_id)
+            if v and v["revoked_at"] is None and int(v["used_count"]) < int(v["max_uses"]):
+                v["used_count"] = int(v["used_count"]) + 1
+                self.rowcount = 1
+        elif upper == "UPDATE AUTH_INVITE_CODES SET REVOKED_AT = %S WHERE ID = %S AND REVOKED_AT IS NULL":
+            revoked_at, inv_id = args
+            v = self._state.invites.get(str(inv_id))
+            if v and v["revoked_at"] is None:
+                v["revoked_at"] = str(revoked_at)
+                self.rowcount = 1
         else:
             raise AssertionError(f"未预期 SQL 语句: {sql_str}")
 
@@ -351,6 +441,8 @@ class _FakeAuthCursor:
             self._rows = [("Point_Get_1", "1.00", "root", "table:auth_users, index:uk_au_username(username)", "handle:1")]
         elif "auth_sessions" in norm_sql and "token_sha256" in norm_sql:
             self._rows = [("Point_Get_1", "1.00", "root", "table:auth_sessions, index:uk_as_token_sha256(token_sha256)", "handle:1")]
+        elif "auth_invite_codes" in norm_sql and "code_sha256" in norm_sql:
+            self._rows = [("Point_Get_1", "1.00", "root", "table:auth_invite_codes, index:uk_aic_code_sha256(code_sha256)", "handle:1")]
         else:
             self._rows = [("TableFullScan_1", "100.00", "root", "table:unknown", "")]
 
@@ -432,13 +524,14 @@ def test_auth_schema_registry_and_migrator(tmp_path: Path, monkeypatch: pytest.M
         inspect_schema,
     )
 
-    assert AUTH_SCHEMA_VERSION == "20261208_auth_v1"
+    assert AUTH_SCHEMA_VERSION == "20261209_auth_v2"
     assert len(AUTH_SCHEMA_CHECKSUM) == 64
-    assert len(AUTH_TABLES) == 4
+    assert len(AUTH_TABLES) == 5
     assert [t.name for t in AUTH_TABLES] == [
         "schema_migrations",
         "auth_users",
         "auth_sessions",
+        "auth_invite_codes",
         "auth_audit_logs",
     ]
     assert all(not t.sync_enabled for t in AUTH_TABLES)
@@ -462,14 +555,16 @@ def test_auth_schema_registry_and_migrator(tmp_path: Path, monkeypatch: pytest.M
     assert res_apply["ok"] is True
     assert res_apply["schema_version"] == AUTH_SCHEMA_VERSION
     assert res_apply["schema_checksum"] == AUTH_SCHEMA_CHECKSUM
-    assert len(res_apply["applied_tables"]) == 4
+    assert len(res_apply["applied_tables"]) == 5
     assert res_apply["migration_recorded"] is True
     assert res_apply["schema_ready"] is True
-    assert len(res_apply["explain_checks"]) == 2
+    assert len(res_apply["explain_checks"]) == 3
     assert res_apply["explain_checks"][0]["expected_index"] == "uk_au_username"
     assert res_apply["explain_checks"][0]["index_hit"] is True
     assert res_apply["explain_checks"][1]["expected_index"] == "uk_as_token_sha256"
     assert res_apply["explain_checks"][1]["index_hit"] is True
+    assert res_apply["explain_checks"][2]["expected_index"] == "uk_aic_code_sha256"
+    assert res_apply["explain_checks"][2]["index_hit"] is True
 
     res_inspect = inspect_schema("auth", config_service=svc)
     assert res_inspect["success"] is True
@@ -1023,3 +1118,289 @@ def test_auth_routes_thin_layer_and_no_api_server_import(
     )
     assert r_active.status_code == 200
     assert r_active.json()["user"]["is_active"] is False
+
+
+def test_auth_invite_registration_pending_approval_and_audit_logs(tmp_path: Path) -> None:
+    from src.backend.services.cloud_db import auth_registration_service, auth_service
+
+    state = _FakeAuthTiDBState()
+    state.bootstrap_auth_tables()
+    svc = _make_auth_config_service(tmp_path)
+    db_file = tmp_path / "strain.db"
+
+    def _conn_factory() -> _FakeAuthConn:
+        return _FakeAuthConn(state, default_db="biobank_auth")
+
+    # 1. 先初始化管理员
+    boot = auth_service.bootstrap_admin(
+        "lab_admin",
+        "LabAdmin#2026",
+        display_name="实验室管理员",
+        config_service=svc,
+        db_path=db_file,
+        connection_factory=_conn_factory,
+    )
+    assert boot["success"] is True
+
+    # 2. 签发一次性邀请码（仅返回一次明文，数据库只存 SHA-256）
+    inv_res = auth_registration_service.create_invite_code(
+        role="member",
+        max_uses=1,
+        expires_days=7,
+        note="2026级新成员",
+        created_by="lab_admin",
+        config_service=svc,
+        db_path=db_file,
+        connection_factory=_conn_factory,
+    )
+    assert inv_res["success"] is True
+    raw_code = inv_res["invite_code"]
+    assert raw_code.startswith("BIO-")
+    invite_id = inv_res["invite"]["id"]
+    stored = state.invites[invite_id]
+    assert stored["code_sha256"] == hashlib.sha256(raw_code.encode("utf-8")).hexdigest()
+    assert raw_code not in str(stored)
+
+    # 3. 持邀请码注册 -> 立即激活并签发会话令牌（免等待审批）
+    reg_ok = auth_registration_service.register_user(
+        username="alice_bio",
+        password="AliceUser#2026",
+        display_name="爱丽丝",
+        invite_code=raw_code,
+        config_service=svc,
+        db_path=db_file,
+        connection_factory=_conn_factory,
+    )
+    assert reg_ok["success"] is True
+    assert reg_ok["verified"] is True
+    assert reg_ok["pending_approval"] is False
+    assert reg_ok["user"]["role"] == "member"
+    assert reg_ok["user"]["is_active"] is True
+    assert reg_ok.get("token")
+
+    me_ok = auth_service.verify_session(
+        reg_ok["token"],
+        config_service=svc,
+        connection_factory=_conn_factory,
+    )
+    assert me_ok["authenticated"] is True
+    assert me_ok["user"]["username"] == "alice_bio"
+
+    # 4. 一次性邀请码再次使用应被拒绝
+    reg_exhausted = auth_registration_service.register_user(
+        username="bob_bio",
+        password="BobUser#2026",
+        display_name="鲍勃",
+        invite_code=raw_code,
+        config_service=svc,
+        db_path=db_file,
+        connection_factory=_conn_factory,
+    )
+    assert reg_exhausted["success"] is False
+    assert reg_exhausted["error_code"] == "invite_exhausted"
+
+    # 5. 签发第二个邀请码后立即吊销，吊销后不可用于注册
+    inv2 = auth_registration_service.create_invite_code(
+        role="viewer",
+        max_uses=5,
+        expires_days=3,
+        note="临时访客",
+        created_by="lab_admin",
+        config_service=svc,
+        db_path=db_file,
+        connection_factory=_conn_factory,
+    )
+    rev_res = auth_registration_service.revoke_invite_code(
+        inv2["invite"]["id"],
+        config_service=svc,
+        db_path=db_file,
+        connection_factory=_conn_factory,
+    )
+    assert rev_res["success"] is True
+    assert rev_res["revoked"] is True
+
+    reg_revoked = auth_registration_service.register_user(
+        username="charlie_bio",
+        password="Charlie#2026",
+        display_name="查理",
+        invite_code=inv2["invite_code"],
+        config_service=svc,
+        db_path=db_file,
+        connection_factory=_conn_factory,
+    )
+    assert reg_revoked["success"] is False
+    assert reg_revoked["error_code"] == "invite_revoked"
+
+    # 6. 无邀请码提交自助注册申请 -> 创建 is_active=0 待审核账号，未批准前禁止登录
+    reg_pending = auth_registration_service.register_user(
+        username="david_bio",
+        password="DavidUser#2026",
+        display_name="大卫",
+        invite_code="",
+        config_service=svc,
+        db_path=db_file,
+        connection_factory=_conn_factory,
+    )
+    assert reg_pending["success"] is True
+    assert reg_pending["verified"] is False
+    assert reg_pending["pending_approval"] is True
+    assert reg_pending["user"]["is_active"] is False
+    assert not reg_pending.get("token")
+
+    login_blocked = auth_service.login(
+        "david_bio",
+        "DavidUser#2026",
+        config_service=svc,
+        db_path=db_file,
+        connection_factory=_conn_factory,
+    )
+    assert login_blocked["success"] is False
+    assert login_blocked["error_code"] == "account_disabled"
+
+    # 7. 管理员审批激活后即可正常登录验证
+    approve_res = auth_service.set_user_active(
+        reg_pending["user"]["id"],
+        True,
+        config_service=svc,
+        db_path=db_file,
+        connection_factory=_conn_factory,
+    )
+    assert approve_res["success"] is True
+    login_ok = auth_service.login(
+        "david_bio",
+        "DavidUser#2026",
+        config_service=svc,
+        db_path=db_file,
+        connection_factory=_conn_factory,
+    )
+    assert login_ok["success"] is True
+    assert login_ok["token"]
+
+    # 8. 邀请码列表脱敏 & 审计日志完整留痕
+    inv_list = auth_registration_service.list_invite_codes(
+        config_service=svc,
+        connection_factory=_conn_factory,
+    )
+    assert inv_list["success"] is True
+    assert len(inv_list["invites"]) == 2
+    assert all("code_sha256" not in item for item in inv_list["invites"])
+
+    logs_res = auth_registration_service.list_audit_logs(
+        limit=20,
+        config_service=svc,
+        connection_factory=_conn_factory,
+    )
+    assert logs_res["success"] is True
+    actions = {item["action"] for item in logs_res["logs"]}
+    assert {"invite_create", "register_invite", "invite_revoke", "register_pending", "login_ok"} <= actions
+
+
+def test_auth_registration_and_invite_fastapi_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.backend.routes.auth import router as auth_router
+    from src.backend.services.cloud_db import auth_registration_service, auth_service
+
+    state = _FakeAuthTiDBState()
+    state.bootstrap_auth_tables()
+    svc = _make_auth_config_service(tmp_path)
+    db_file = tmp_path / "strain.db"
+
+    def _conn_factory() -> _FakeAuthConn:
+        return _FakeAuthConn(state, default_db="biobank_auth")
+
+    orig_boot = auth_service.bootstrap_admin
+    orig_reg = auth_registration_service.register_user
+    orig_create_inv = auth_registration_service.create_invite_code
+    orig_list_inv = auth_registration_service.list_invite_codes
+    orig_revoke_inv = auth_registration_service.revoke_invite_code
+    orig_logs = auth_registration_service.list_audit_logs
+
+    monkeypatch.setattr(
+        auth_service,
+        "bootstrap_admin",
+        lambda u, p, d="管理员": orig_boot(u, p, display_name=d, config_service=svc, db_path=db_file, connection_factory=_conn_factory),
+    )
+    monkeypatch.setattr(
+        auth_registration_service,
+        "register_user",
+        lambda username, password, display_name="", invite_code="", device_id="", remember_days=7, sync_operator=True: orig_reg(
+            username=username,
+            password=password,
+            display_name=display_name,
+            invite_code=invite_code,
+            device_id=device_id,
+            remember_days=remember_days,
+            sync_operator=sync_operator,
+            config_service=svc,
+            db_path=db_file,
+            connection_factory=_conn_factory,
+        ),
+    )
+    monkeypatch.setattr(
+        auth_registration_service,
+        "create_invite_code",
+        lambda role="member", max_uses=1, expires_days=7, note="", created_by="admin": orig_create_inv(
+            role=role,
+            max_uses=max_uses,
+            expires_days=expires_days,
+            note=note,
+            created_by=created_by,
+            config_service=svc,
+            db_path=db_file,
+            connection_factory=_conn_factory,
+        ),
+    )
+    monkeypatch.setattr(
+        auth_registration_service,
+        "list_invite_codes",
+        lambda: orig_list_inv(config_service=svc, connection_factory=_conn_factory),
+    )
+    monkeypatch.setattr(
+        auth_registration_service,
+        "revoke_invite_code",
+        lambda invite_id: orig_revoke_inv(invite_id, config_service=svc, db_path=db_file, connection_factory=_conn_factory),
+    )
+    monkeypatch.setattr(
+        auth_registration_service,
+        "list_audit_logs",
+        lambda limit=50: orig_logs(limit=limit, config_service=svc, connection_factory=_conn_factory),
+    )
+
+    app = FastAPI()
+    app.include_router(auth_router)
+    client = TestClient(app)
+
+    assert client.post(
+        "/api/auth/bootstrap_admin",
+        json={"username": "admin_r", "password": "AdminRoute#2026", "display_name": "超管"},
+    ).json()["success"] is True
+
+    r_inv = client.post(
+        "/api/auth/invites",
+        json={"role": "member", "max_uses": 2, "expires_days": 7, "note": "路由测试"},
+    )
+    assert r_inv.status_code == 200
+    inv_data = r_inv.json()
+    assert inv_data["success"] is True
+    code = inv_data["invite_code"]
+    inv_id = inv_data["invite"]["id"]
+
+    r_reg = client.post(
+        "/api/auth/register",
+        json={"username": "new_user_r", "password": "NewUser#2026", "display_name": "新成员", "invite_code": code},
+    )
+    assert r_reg.status_code == 200
+    assert r_reg.json()["verified"] is True
+    assert r_reg.json()["token"]
+
+    r_list = client.get("/api/auth/invites")
+    assert r_list.status_code == 200
+    assert len(r_list.json()["invites"]) == 1
+
+    r_rev = client.post(f"/api/auth/invites/{inv_id}/revoke")
+    assert r_rev.status_code == 200
+    assert r_rev.json()["revoked"] is True
+
+    r_logs = client.get("/api/auth/audit_logs?limit=10")
+    assert r_logs.status_code == 200
+    assert r_logs.json()["success"] is True
+    assert len(r_logs.json()["logs"]) >= 3

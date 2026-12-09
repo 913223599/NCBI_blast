@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from ...core.broadcaster import broadcaster
-from ..services.cloud_db import auth_service
+from ..services.cloud_db import auth_registration_service, auth_service
 
 logger = logging.getLogger("api_server")
 router = APIRouter(tags=["Auth"])
@@ -60,6 +60,24 @@ class CreateUserRequest(BaseModel):
 
 class SetUserActiveRequest(BaseModel):
     is_active: bool
+
+
+class RegisterUserRequest(BaseModel):
+    username: str
+    password: str
+    display_name: str = ""
+    invite_code: str = ""
+    device_id: str = ""
+    remember_days: int = 7
+    sync_operator: bool = True
+
+
+class CreateInviteRequest(BaseModel):
+    role: str = "member"
+    max_uses: int = 1
+    expires_days: int = 7
+    note: str = ""
+    created_by: str = "admin"
 
 
 def _extract_token(authorization: Optional[str], fallback: Optional[str] = None) -> str:
@@ -213,4 +231,79 @@ async def update_user_active(user_id: str, req: SetUserActiveRequest):
         return res
     except Exception as exc:
         logger.warning("更新用户启用状态失败: %s", exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/auth/register")
+async def register_account(req: RegisterUserRequest):
+    """用户自助注册（携带有效邀请码即时激活并登录，无邀请码进入管理员审批验证队列）。"""
+    try:
+        res = await run_in_threadpool(
+            auth_registration_service.register_user,
+            username=req.username,
+            password=req.password,
+            display_name=req.display_name,
+            invite_code=req.invite_code,
+            device_id=req.device_id,
+            remember_days=req.remember_days,
+            sync_operator=req.sync_operator,
+        )
+        if isinstance(res, dict) and res.get("success"):
+            await broadcaster.broadcast("data_updated", {"module": "auth"})
+        return res
+    except Exception as exc:
+        logger.warning("用户自助注册失败: %s", exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.get("/api/auth/invites")
+async def list_auth_invites():
+    """查询脱敏邀请码台账。"""
+    try:
+        return await run_in_threadpool(auth_registration_service.list_invite_codes)
+    except Exception as exc:
+        logger.warning("查询邀请码列表失败: %s", exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/auth/invites")
+async def create_auth_invite(req: CreateInviteRequest):
+    """签发新的注册验证邀请码（明文仅本次返回）。"""
+    try:
+        res = await run_in_threadpool(
+            auth_registration_service.create_invite_code,
+            role=req.role,
+            max_uses=req.max_uses,
+            expires_days=req.expires_days,
+            note=req.note,
+            created_by=req.created_by,
+        )
+        if isinstance(res, dict) and res.get("success"):
+            await broadcaster.broadcast("data_updated", {"module": "auth"})
+        return res
+    except Exception as exc:
+        logger.warning("签发邀请码失败: %s", exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.post("/api/auth/invites/{invite_id}/revoke")
+async def revoke_auth_invite(invite_id: str):
+    """立即吊销指定邀请码。"""
+    try:
+        res = await run_in_threadpool(auth_registration_service.revoke_invite_code, invite_id)
+        if isinstance(res, dict) and res.get("success"):
+            await broadcaster.broadcast("data_updated", {"module": "auth"})
+        return res
+    except Exception as exc:
+        logger.warning("吊销邀请码失败: %s", exc)
+        return {"success": False, "ok": False, "error": str(exc)}
+
+
+@router.get("/api/auth/audit_logs")
+async def list_auth_audit_logs(limit: int = Query(default=50, ge=1, le=200)):
+    """查询最近的注册与使用验证审计日志。"""
+    try:
+        return await run_in_threadpool(auth_registration_service.list_audit_logs, limit)
+    except Exception as exc:
+        logger.warning("查询认证审计日志失败: %s", exc)
         return {"success": False, "ok": False, "error": str(exc)}

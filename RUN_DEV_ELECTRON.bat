@@ -3,7 +3,7 @@ chcp 65001 >nul
 SETLOCAL EnableDelayedExpansion
 
 REM ----------------------------------------------------
-REM  NCBI BLAST Pro - Dev Launcher and Self-Healing
+REM  NCBI Bio-Station - Dev Launcher and Self-Healing
 REM ----------------------------------------------------
 
 SET "PROJECT_ROOT=%~dp0"
@@ -16,10 +16,10 @@ for %%A in (%*) do (
     if /I "%%~A"=="--simulate-clean-host" SET "BOOTSTRAP_EXTRA=-DisableSystemProbe -DisableBundledProbe -WingetMode Disabled"
 )
 
-TITLE NCBI BLAST Pro Dev Launcher
+TITLE NCBI Bio-Station Dev Launcher
 
 echo ===================================================
-echo   NCBI BLAST Pro - Dev Mode and Environment Self-Healing
+echo   NCBI Bio-Station - Dev Mode and Environment Self-Healing
 echo ===================================================
 echo [Status] Project Root: %PROJECT_ROOT%
 

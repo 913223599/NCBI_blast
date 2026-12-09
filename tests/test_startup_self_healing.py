@@ -211,6 +211,76 @@ class TestStartupSelfHealing:
         for expected in ("mafft.exe", "iqtree.exe", "mb.exe", "prefetch.exe", "fasterq-dump.exe", "chrome.exe"):
             assert expected in text, f"repair_integrity.ps1 遗漏关键可执行文件: {expected}"
 
+    def test_repair_integrity_repairs_low_electron_dist_dlls_even_when_exe_is_medium(self, tmp_path):
+        script = REPO_ROOT / "scripts" / "repair_integrity.ps1"
+        text = script.read_text(encoding="utf-8")
+        assert "electron-shell\\node_modules\\electron\\dist" in text
+        assert "ffmpeg.dll" in text
+
+        if sys.platform == "win32":
+            # 模拟 electron.exe 已为 Medium，但同目录伴随 DLL (ffmpeg.dll) 继承了 Low Mandatory Level
+            dist_dir = tmp_path / "electron-shell" / "node_modules" / "electron" / "dist"
+            dist_dir.mkdir(parents=True)
+            fake_exe = dist_dir / "electron.exe"
+            fake_dll = dist_dir / "ffmpeg.dll"
+            fake_exe.write_bytes(b"MZ")
+            fake_dll.write_bytes(b"DLL")
+
+            set_low = subprocess.run(
+                ["icacls", str(fake_dll), "/setintegritylevel", "Low"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if set_low.returncode == 0:
+                before = subprocess.run(
+                    ["icacls", str(fake_dll)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                assert "Low Mandatory Level" in before.stdout
+
+                res = subprocess.run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(script),
+                        "-ProjectRoot",
+                        str(tmp_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                )
+                assert res.returncode == 0, f"repair_integrity 执行失败: {res.stdout}\n{res.stderr}"
+                after = subprocess.run(
+                    ["icacls", str(fake_dll)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                assert "Low Mandatory Level" not in after.stdout, (
+                    f"修复后 ffmpeg.dll 仍带 Low Mandatory Level:\n{after.stdout}"
+                )
+
+    def test_electron_main_logs_renderer_crash_and_handles_idle_port_cleanly(self):
+        main_js = (REPO_ROOT / "electron-shell" / "main.js").read_text(encoding="utf-8")
+        assert "render-process-gone" in main_js, "main.js 必须监听 render-process-gone 记录崩溃退出码与原因"
+        assert "child-process-gone" in main_js, "main.js 必须监听 child-process-gone 捕获子进程异常退出"
+        assert "repair_integrity.ps1" in main_js, "main.js 遇到 0x80000003 沙盒崩溃时应给出完整性修复指引"
+        assert "-State Listen" in main_js and "exit 0" in main_js, (
+            "killPortProcess 必须仅筛选 Listen 连接并显式 exit 0，避免空闲端口误报 Command failed"
+        )
+
     def test_no_emoji_in_startup_healing_files(self):
         emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
         targets = [

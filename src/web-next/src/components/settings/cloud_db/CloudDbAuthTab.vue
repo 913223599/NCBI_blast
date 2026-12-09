@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useI18n } from '../../../locales'
+import CloudDbAuthInvitesSection from './CloudDbAuthInvitesSection.vue'
 import type { useCloudDbAuth } from './useCloudDbAuth'
 
 const props = defineProps<{
@@ -581,6 +582,8 @@ const showNewPwd = ref(false)
         </table>
       </div>
     </section>
+
+    <CloudDbAuthInvitesSection :ctx="ctx" />
   </div>
 </template>
 

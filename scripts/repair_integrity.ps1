@@ -12,12 +12,14 @@
     startup: the process exits with 0x80000003 (STATUS_BREAKPOINT) and prints
     nothing at all - the main script never runs, so no application log is written.
 
-    Only the integrity label of an EXECUTABLE IMAGE decides the integrity level of
-    the process it starts. Data files stay readable and writable for a Medium
-    process, so repairing the launch-critical executables is enough and completes
-    in milliseconds instead of minutes.
+    Furthermore, Chromium's renderer sandbox enables IMAGE_LOAD_NO_LOW_LABEL:
+    even when electron.exe itself is Medium, any companion DLL/snapshot inside
+    electron\dist (e.g. ffmpeg.dll, libEGL.dll, v8_context_snapshot.bin) carrying
+    an inherited Low integrity label causes every sandboxed renderer process to
+    crash immediately with 0x80000003 (-2147483645).
 
-    Default behaviour repairs only the launch-critical executables.
+    Default behaviour checks and repairs launch-critical executables plus
+    Chromium/Electron runtime directories (fast, typically < 300ms).
     Use -Full to re-label the whole project tree (slower, but cleans up everything).
 
 .PARAMETER ProjectRoot
@@ -46,10 +48,16 @@ if (-not $ProjectRoot) {
     $ProjectRoot = Split-Path -Parent $scriptDir
 }
 
-# Executable images that actually get launched; their label decides the process
-# integrity level of everything they start.
+# Executable images and sandbox-critical companion binaries.
 $CriticalImages = @(
     "electron-shell\node_modules\electron\dist\electron.exe",
+    "electron-shell\node_modules\electron\dist\ffmpeg.dll",
+    "electron-shell\node_modules\electron\dist\libEGL.dll",
+    "electron-shell\node_modules\electron\dist\libGLESv2.dll",
+    "electron-shell\node_modules\electron\dist\d3dcompiler_47.dll",
+    "electron-shell\node_modules\electron\dist\v8_context_snapshot.bin",
+    "electron-shell\node_modules\electron\dist\icudtl.dat",
+    "electron-shell\preload.js",
     ".venv\Scripts\python.exe",
     ".venv\Scripts\pythonw.exe",
     "tools\runtime\node\node.exe",
@@ -71,11 +79,19 @@ $CriticalImages = @(
     "tools\ncbi_dist\bin\sra-tools\libwinpthread-1.dll"
 )
 
-# Also check any Playwright headless/Chromium binaries cached inside vendor\ms-playwright
+# Runtime directories whose companion DLLs/resources must all be Medium for Chromium sandbox.
+$CriticalRuntimeDirs = @(
+    (Join-Path $ProjectRoot "electron-shell\node_modules\electron\dist")
+)
+
+# Also check any Playwright headless/Chromium binaries and their parent runtime dirs inside vendor\ms-playwright
 $PlaywrightVendorRoot = Join-Path $ProjectRoot "vendor\ms-playwright"
 if (Test-Path $PlaywrightVendorRoot) {
     Get-ChildItem -Path $PlaywrightVendorRoot -Recurse -File -Include "chrome.exe","chrome-headless-shell.exe" -ErrorAction SilentlyContinue | ForEach-Object {
         $CriticalImages += $_.FullName.Substring($ProjectRoot.Length + 1)
+        if ($CriticalRuntimeDirs -notcontains $_.DirectoryName) {
+            $CriticalRuntimeDirs += $_.DirectoryName
+        }
     }
 }
 
@@ -96,6 +112,28 @@ function Set-Medium([string]$Path) {
     }
 }
 
+function Set-DirTreeMedium([string]$DirPath) {
+    try {
+        & icacls $DirPath /setintegritylevel "(OI)(CI)Medium" /T /C /Q 2>&1 | Out-Null
+        return $LASTEXITCODE -eq 0
+    } catch {
+        return $false
+    }
+}
+
+function Test-RuntimeDirHasLowIntegrity([string]$DirPath) {
+    if (-not (Test-Path $DirPath -PathType Container)) { return $false }
+    if (Test-LowIntegrity $DirPath) { return $true }
+    $runtimeExts = @(".exe", ".dll", ".bin", ".pak", ".dat")
+    $files = Get-ChildItem -Path $DirPath -File -ErrorAction SilentlyContinue | Where-Object {
+        $runtimeExts -contains $_.Extension.ToLowerInvariant()
+    }
+    foreach ($file in $files) {
+        if (Test-LowIntegrity $file.FullName) { return $true }
+    }
+    return $false
+}
+
 # ---- Full mode: re-label the whole tree (slow) -----------------------------
 if ($Full) {
     Write-Host "[integrity] Full re-label of the project tree (this can take a few minutes)..."
@@ -108,7 +146,7 @@ if ($Full) {
     exit 0
 }
 
-# ---- Default mode: repair launch-critical images only (milliseconds) -------
+# ---- Default mode: repair launch-critical images & Chromium runtime dirs ---
 $watch = [Diagnostics.Stopwatch]::StartNew()
 
 $lowImages = @()
@@ -119,17 +157,34 @@ foreach ($rel in $CriticalImages) {
     }
 }
 
-if ($lowImages.Count -eq 0) {
+$lowRuntimeDirs = @()
+foreach ($dirPath in $CriticalRuntimeDirs) {
+    if (Test-RuntimeDirHasLowIntegrity $dirPath) {
+        $lowRuntimeDirs += $dirPath
+    }
+}
+
+$rootIsLow = Test-LowIntegrity $ProjectRoot
+
+if ($lowImages.Count -eq 0 -and $lowRuntimeDirs.Count -eq 0 -and -not $rootIsLow) {
     Write-Host "[integrity] Integrity labels are normal (Medium), nothing to repair."
     exit 0
 }
 
-Write-Host "[integrity][WARN] Low integrity label detected on $($lowImages.Count) launch-critical image(s)."
-Write-Host "[integrity] A Low-labelled binary makes Chromium abort at startup (0x80000003) with no output."
+Write-Host "[integrity][WARN] Low integrity label detected (images=$($lowImages.Count), runtimeDirs=$($lowRuntimeDirs.Count), rootLow=$rootIsLow)."
+Write-Host "[integrity] Low-labelled Chromium binaries/DLLs cause 0x80000003 sandbox crashes."
+
+foreach ($dirPath in $lowRuntimeDirs) {
+    if (Set-DirTreeMedium $dirPath) {
+        Write-Host "[integrity] Repaired runtime directory: $dirPath"
+    }
+}
 
 foreach ($image in $lowImages) {
-    if (Set-Medium $image) {
-        Write-Host "[integrity] Repaired: $image"
+    if (Test-LowIntegrity $image) {
+        if (Set-Medium $image) {
+            Write-Host "[integrity] Repaired: $image"
+        }
     }
 }
 
@@ -140,8 +195,9 @@ try { & icacls $ProjectRoot /setintegritylevel "(OI)(CI)Medium" 2>&1 | Out-Null 
 $watch.Stop()
 
 $stillLow = @($lowImages | Where-Object { Test-LowIntegrity $_ })
-if ($stillLow.Count -gt 0) {
-    Write-Host "[integrity][WARN] Repair failed for: $($stillLow -join ', ')"
+$stillLowDirs = @($lowRuntimeDirs | Where-Object { Test-RuntimeDirHasLowIntegrity $_ })
+if ($stillLow.Count -gt 0 -or $stillLowDirs.Count -gt 0) {
+    Write-Host "[integrity][WARN] Repair failed for: $(($stillLow + $stillLowDirs) -join ', ')"
     Write-Host "[integrity][WARN] Run as Administrator, or use -Full for a whole-tree pass."
     exit 1
 }

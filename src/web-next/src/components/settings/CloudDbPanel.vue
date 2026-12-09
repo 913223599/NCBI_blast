@@ -70,6 +70,8 @@ onMounted(() => {
   void sync.refreshAllSyncState(true)
   void auth.loadAuthStatus()
   void auth.loadAuthUsers()
+  void auth.loadAuthInvites()
+  void auth.loadAuthAuditLogs()
   unsubscribeEvents = onEvent((eventType, data) => {
     connections.handleConnectionEvent(eventType, data)
     sync.handleSyncEvent(eventType, data)

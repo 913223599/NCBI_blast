@@ -10,8 +10,10 @@ import AppHeader from './components/layout/AppHeader.vue'
 import NotificationStack from './components/common/NotificationStack.vue'
 import AppConfirmDialog from './components/common/AppConfirmDialog.vue'
 import TaskCenterDrawer from './components/common/TaskCenterDrawer.vue'
+import AuthGateOverlay from './components/auth/AuthGateOverlay.vue'
 import { useAppStore } from './stores/app'
 import type { NotificationItem } from './stores/app'
+import { useAuthStore } from './stores/auth'
 import { setupBridge, getBridge, getClientId, onEvent } from './bridge'
 import { useBlastStore } from './stores/blast'
 import { useStrainStore } from './stores/strain'
@@ -22,6 +24,7 @@ import { createLogger } from './utils/logger'
 
 const logger = createLogger('App')
 const appStore = useAppStore()
+const authStore = useAuthStore()
 const router = useRouter() as ReturnType<typeof useRouter> | undefined
 const workflowBus = useWorkflowBusStore()
 const taskCenterStore = useTaskCenterStore()
@@ -130,6 +133,7 @@ onMounted(async () => {
 
     const blastWithLoader = blastStore as typeof blastStore & { loadAllHistory?: () => Promise<void> }
     void Promise.allSettled([
+      authStore.initAuthGate(),
       strainStore.initFromDatabase(),
       taskCenterStore.init(),
       typeof blastWithLoader.loadAllHistory === 'function'
@@ -180,6 +184,7 @@ onUnmounted(() => {
     <TaskCenterDrawer />
     <NotificationStack />
     <AppConfirmDialog />
+    <AuthGateOverlay />
   </div>
 </template>
 
