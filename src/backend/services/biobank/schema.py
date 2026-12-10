@@ -305,12 +305,18 @@ def _ensure_matching_plate_schema(cursor: sqlite3.Cursor) -> None:
             spotted_at TEXT,
             read_at TEXT,
             notes TEXT,
+            layout_locked INTEGER NOT NULL DEFAULT 0,
             created_at TEXT,
             updated_at TEXT,
             UNIQUE(panel_id, host_name, block_index, replicate_index)
         )
         """
     )
+    cursor.execute("PRAGMA table_info(matching_plates)")
+    existing_plate_cols = {row[1] for row in cursor.fetchall()}
+    if "layout_locked" not in existing_plate_cols:
+        logger.info("Biobank Schema Migration: 为 matching_plates 追加列 layout_locked")
+        cursor.execute("ALTER TABLE matching_plates ADD COLUMN layout_locked INTEGER NOT NULL DEFAULT 0")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_mp_panel ON matching_plates(panel_id)")
 
     cursor.execute(

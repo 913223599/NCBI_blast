@@ -146,7 +146,7 @@ CREATE INDEX IF NOT EXISTS idx_pha_plate_well ON phage_host_assays(plate_id, wel
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/matching/experiments/preview` | 传宿主数、噬菌体数、容量、复孔数 → 返回板数、总点位数、每板分段方案，**不落库** |
-| POST | `/panels/{panel_id}/plates/generate` | 保存实验设计（板型/容量/排布/范围/复孔，写入 `layout_json` 与面板列）并幂等生成板与点位 |
+| POST | `/panels/{panel_id}/plates/generate` | 保存实验设计（板型/容量/排布/范围/复孔，写入 `layout_json` 与面板列）并幂等生成板与点位；**未录读数且点位未被手工调整**（`layout_locked=0`）的已有板会按最新顺序重建，已有读数或手工调过点位的板保留 |
 | GET | `/panels/{panel_id}/plates` | 板列表（含点位指派数、已读数与状态） |
 | GET | `/plates/{plate_id}` | 单板详情（含 wells 与已存读数） |
 | PUT | `/plates/{plate_id}/wells` | 批量改写点位绑定（交换、重排、手工指定），全量覆盖式提交 |

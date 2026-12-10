@@ -218,6 +218,49 @@ describe('ExperimentDesignPanel', () => {
     wrapper.unmount()
   })
 
+  it('回显已保存实验时兼容 scope.sample_id，并保留自定义点位顺序', async () => {
+    const layout = {
+      shape: 'square',
+      capacity: 4,
+      points: [
+        { label: 'A1', index: 0, row: 0, col: 0, x: 0.2, y: 0.2 },
+        { label: 'A2', index: 1, row: 0, col: 1, x: 0.8, y: 0.2 },
+        { label: 'B1', index: 2, row: 1, col: 0, x: 0.2, y: 0.8 },
+        { label: 'B2', index: 3, row: 1, col: 1, x: 0.8, y: 0.8 },
+      ],
+      point_order: ['A2', 'A1', 'B2', 'B1'],
+      scope: { hosts: [{ sample_id: 'b1' }], phages: [{ sample_id: 'p1' }] },
+    }
+    const wrapper = mount(ExperimentDesignPanel, {
+      props: {
+        panelId: 'panel_1',
+        panel: {
+          id: 'panel_1',
+          name: '实验A',
+          assay_method: 'spot',
+          experiment_code: 'E1209-01',
+          dish_shape: 'square',
+          plate_capacity: 4,
+          layout,
+          fill_order: 'row',
+          replicate_count: 1,
+        },
+      },
+    })
+    await flushPromises()
+
+    const hostChecks = wrapper.get('[data-testid="host-candidate-list"]').findAll('input[type="checkbox"]')
+    const phageChecks = wrapper.get('[data-testid="phage-candidate-list"]').findAll('input[type="checkbox"]')
+    expect((hostChecks[0].element as HTMLInputElement).checked).toBe(true)
+    expect((phageChecks[0].element as HTMLInputElement).checked).toBe(true)
+
+    await wrapper.get('[data-testid="generate-plates-btn"]').trigger('click')
+    await flushPromises()
+    const payload = mockGenerateMatchingPlates.mock.calls.at(-1)?.[1]
+    expect(payload.layout.point_order).toEqual(['A2', 'A1', 'B2', 'B1'])
+    wrapper.unmount()
+  })
+
   it('板图编辑器插入的占位孔会进入生成请求的点位与顺序', async () => {
     const wrapper = await mountPanel()
     await wrapper.get('[data-testid="open-order-dialog"]').trigger('click')

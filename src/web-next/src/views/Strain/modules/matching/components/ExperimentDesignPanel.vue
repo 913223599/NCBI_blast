@@ -4,7 +4,7 @@
  * 左栏：宿主 / 噬菌体范围（支持编号区间、拖拽框选）；右栏：实验信息、板型与排布、规模预演与生成。
  * 布局几何由 utils/plateLayout 统一生成（方皿与圆皿都用行列网格），后端仅校验。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import MatchingPlateOrderDialog from './PlateOrderDialog.vue'
 import { getBridge } from '../../../../../bridge'
 import type { MatchingPanel } from '../../../../../bridge/domains/biobankMatching'
@@ -60,6 +60,8 @@ const fillOrder = ref<FillOrder>('row')
 const pointOrder = ref<string[] | null>(null)
 /** 板图编辑器返回的点位几何（自由摆放/占位孔）；为空时按行列规则生成 */
 const layoutOverride = ref<PlatePoint[] | null>(null)
+/** 正在从已保存实验回填时，抑制行数 watch 清空自定义顺序 */
+let restoringRows = false
 const orderDialogOpen = ref(false)
 const replicateCount = ref(1)
 const generating = ref(false)
@@ -276,6 +278,7 @@ function resetOrder(): void {
 watch(
   () => rowCounts.value.join(','),
   () => {
+    if (restoringRows) return
     pointOrder.value = null
     layoutOverride.value = null
     orderDialogOpen.value = false
@@ -303,12 +306,17 @@ function defaultCode(): string {
 
 function resetFromPanel(): void {
   const panel = props.panel
+  restoringRows = true
   experimentCode.value = panel?.experiment_code || defaultCode()
   assayDate.value = panel?.assay_date || new Date().toISOString().slice(0, 10)
   operator.value = panel?.operator || ''
-  const scope = (panel?.layout as { scope?: { hosts?: Array<{ id: string }>; phages?: Array<{ id: string }> } } | null)?.scope
-  selectedHostIds.value = (scope?.hosts || []).map((h) => h.id).filter(Boolean)
-  selectedPhageIds.value = (scope?.phages || []).map((p) => p.id).filter(Boolean)
+  const scope = (panel?.layout as { scope?: { hosts?: Array<{ id?: string; sample_id?: string }>; phages?: Array<{ id?: string; sample_id?: string }> } } | null)?.scope
+  selectedHostIds.value = (scope?.hosts || [])
+    .map((h) => h.id || h.sample_id || '')
+    .filter(Boolean)
+  selectedPhageIds.value = (scope?.phages || [])
+    .map((p) => p.id || p.sample_id || '')
+    .filter(Boolean)
   if (panel?.dish_shape === 'round' || panel?.dish_shape === 'square') {
     dishShape.value = panel.dish_shape
   }
@@ -331,6 +339,9 @@ function resetFromPanel(): void {
   }
   if (panel?.replicate_count) replicateCount.value = panel.replicate_count
   generatedSummary.value = ''
+  void nextTick(() => {
+    restoringRows = false
+  })
 }
 
 function toggleSelection(list: string[], id: string): string[] {

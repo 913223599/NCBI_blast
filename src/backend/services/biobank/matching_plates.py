@@ -271,7 +271,7 @@ def build_plate_specs(
             for rep in range(1, reps + 1):
                 wells: List[Dict[str, Any]] = []
                 cursor = 0
-                for idx in order:
+                for rank, idx in enumerate(order):
                     point = points[idx]
                     if point.get("placeholder"):
                         bound = None
@@ -281,7 +281,8 @@ def build_plate_specs(
                     wells.append(
                         {
                             "well_label": point["label"],
-                            "well_index": point.get("index", idx),
+                            # 读数顺序 = 应用后的点位顺序（不是原始行列 index）
+                            "well_index": rank,
                             "row": point.get("row"),
                             "col": point.get("col"),
                             "pos_x": point.get("x", 0.0),

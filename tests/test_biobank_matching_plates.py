@@ -532,3 +532,58 @@ def test_placeholder_points_keep_position_but_skip_phage_assignment(store) -> No
         },
     )
     assert many["generated_plates"] == 2
+
+def test_well_index_follows_point_order(store) -> None:
+    """应用自定义点位顺序后，well_index 必须按应用后的顺序编号，读数页才能按新顺序录入。"""
+    from src.backend.services.biobank.matching_plates import generate_plates
+
+    layout = _square_layout(4)
+    layout["point_order"] = ["B2", "A1", "B1", "A2"]
+    result = generate_plates(
+        store,
+        store.upsert_panel({"name": "顺序生效验证"})["id"],
+        {
+            "hosts": _hosts(["H1"]),
+            "phages": _phages(["P1", "P2"]),
+            "layout": layout,
+        },
+    )
+    plate = store.get_plate(result["plates"][0]["id"])
+    ordered = sorted(plate["wells"], key=lambda well: int(well["well_index"]))
+    assert [well["well_label"] for well in ordered] == ["B2", "A1", "B1", "A2"]
+    assert ordered[0]["phage_name"] == "P1"
+    assert ordered[1]["phage_name"] == "P2"
+    assert ordered[2]["phage_name"] is None
+
+def test_regenerate_refreshes_unread_plate_but_keeps_read_plate(store) -> None:
+    """尚未录入读数的板在重新生成时应按最新点位顺序刷新；已有读数的板保留原样。"""
+    from src.backend.services.biobank.matching_plates import generate_plates, submit_readings
+
+    panel_id = store.upsert_panel({"name": "重复生成"})["id"]
+    layout = _square_layout(4)
+    payload = {
+        "hosts": _hosts(["H1"]),
+        "phages": _phages(["P1", "P2"]),
+        "layout": layout,
+    }
+    first = generate_plates(store, panel_id, payload)
+    plate_id = first["plates"][0]["id"]
+
+    layout2 = _square_layout(4)
+    layout2["point_order"] = ["B2", "A1", "B1", "A2"]
+    second = generate_plates(store, panel_id, {**payload, "layout": layout2})
+    assert second["generated_plates"] == 1
+    plate = store.get_plate(plate_id)
+    ordered = sorted(plate["wells"], key=lambda well: int(well["well_index"]))
+    assert [well["well_label"] for well in ordered] == ["B2", "A1", "B1", "A2"]
+    assert ordered[0]["phage_name"] == "P1"
+
+    # 录入读数后再次改顺序重新生成：不得覆盖已有读数板的绑定
+    submit_readings(store, plate_id, [{"well_label": "B2", "spot_grade": "CL"}])
+    layout3 = _square_layout(4)
+    layout3["point_order"] = ["A1", "A2", "B1", "B2"]
+    generate_plates(store, panel_id, {**payload, "layout": layout3})
+    kept = store.get_plate(plate_id)
+    kept_ordered = sorted(kept["wells"], key=lambda well: int(well["well_index"]))
+    assert kept_ordered[0]["well_label"] == "B2"
+    assert kept_ordered[0]["phage_name"] == "P1"

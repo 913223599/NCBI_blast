@@ -571,6 +571,35 @@ class MatchingStore:
         now = datetime.now().isoformat()
         saved_ids: List[str] = []
         with closing(self._connect()) as conn:
+            def _insert_wells(target_plate_id: str, wells: Sequence[Mapping[str, Any]]) -> None:
+                for well in wells:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO matching_plate_wells (
+                            id, plate_id, well_label, well_index, row, col,
+                            pos_x, pos_y, phage_sample_id, phage_name,
+                            well_status, notes, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            f"well_{uuid.uuid4().hex[:12]}",
+                            target_plate_id,
+                            str(_pick(well, "well_label", "wellLabel", default="") or "").strip(),
+                            _to_int_or_default(_pick(well, "well_index", "wellIndex"), 0),
+                            _pick(well, "row"),
+                            _pick(well, "col"),
+                            float(_pick(well, "pos_x", "posX", default=0.0) or 0.0),
+                            float(_pick(well, "pos_y", "posY", default=0.0) or 0.0),
+                            _pick(well, "phage_sample_id", "phageSampleId"),
+                            _pick(well, "phage_name", "phageName"),
+                            str(_pick(well, "well_status", "wellStatus", default="normal") or "normal"),
+                            _pick(well, "notes"),
+                            now,
+                            now,
+                        ),
+                    )
+
             for spec in plates:
                 panel_id = str(_pick(spec, "panel_id", "panelId", default="") or "").strip()
                 host_name = str(_pick(spec, "host_name", "hostName", default="") or "").strip()
@@ -609,42 +638,43 @@ class MatchingStore:
                 if cursor.rowcount == 0:
                     existing = conn.execute(
                         """
-                        SELECT id FROM matching_plates
+                        SELECT id, layout_locked FROM matching_plates
                         WHERE panel_id = ? AND host_name = ? AND block_index = ? AND replicate_index = ?
                         """,
                         (panel_id, host_name, block_index, replicate_index),
                     ).fetchone()
                     if existing is not None:
-                        saved_ids.append(str(existing["id"]))
+                        existing_id = str(existing["id"])
+                        # 尚未录入读数、且点位未被手工调整的板，才按最新设计重建；
+                        # 已录入读数或已手工调过点位/顺序的板保留原样，避免覆盖实验数据。
+                        assay_count = 0
+                        try:
+                            row = conn.execute(
+                                "SELECT COUNT(*) AS c FROM phage_host_assays WHERE plate_id = ?",
+                                (existing_id,),
+                            ).fetchone()
+                            assay_count = int(row["c"] or 0) if row is not None else 0
+                        except Exception:
+                            assay_count = 0
+                        locked = int(existing["layout_locked"] or 0) != 0
+                        if assay_count == 0 and not locked:
+                            conn.execute(
+                                "DELETE FROM matching_plate_wells WHERE plate_id = ?", (existing_id,)
+                            )
+                            conn.execute(
+                                "UPDATE matching_plates SET capacity = ?, layout_json = ?, updated_at = ? WHERE id = ?",
+                                (
+                                    _to_int_or_default(_pick(spec, "capacity"), 0),
+                                    _serialize_json_field(_pick(spec, "layout")),
+                                    now,
+                                    existing_id,
+                                ),
+                            )
+                            _insert_wells(existing_id, _pick(spec, "wells", default=[]) or [])
+                        saved_ids.append(existing_id)
                     continue
 
-                for well in _pick(spec, "wells", default=[]) or []:
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO matching_plate_wells (
-                            id, plate_id, well_label, well_index, row, col,
-                            pos_x, pos_y, phage_sample_id, phage_name,
-                            well_status, notes, created_at, updated_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            f"well_{uuid.uuid4().hex[:12]}",
-                            plate_id,
-                            str(_pick(well, "well_label", "wellLabel", default="") or "").strip(),
-                            _to_int_or_default(_pick(well, "well_index", "wellIndex"), 0),
-                            _pick(well, "row"),
-                            _pick(well, "col"),
-                            float(_pick(well, "pos_x", "posX", default=0.0) or 0.0),
-                            float(_pick(well, "pos_y", "posY", default=0.0) or 0.0),
-                            _pick(well, "phage_sample_id", "phageSampleId"),
-                            _pick(well, "phage_name", "phageName"),
-                            str(_pick(well, "well_status", "wellStatus", default="normal") or "normal"),
-                            _pick(well, "notes"),
-                            now,
-                            now,
-                        ),
-                    )
+                _insert_wells(plate_id, _pick(spec, "wells", default=[]) or [])
                 saved_ids.append(plate_id)
             conn.commit()
         return saved_ids
@@ -684,7 +714,10 @@ class MatchingStore:
                         now,
                     ),
                 )
-            conn.execute("UPDATE matching_plates SET updated_at = ? WHERE id = ?", (now, plate_id))
+            conn.execute(
+                "UPDATE matching_plates SET layout_locked = 1, updated_at = ? WHERE id = ?",
+                (now, plate_id),
+            )
             conn.commit()
         return True
 

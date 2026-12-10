@@ -77,6 +77,19 @@ const orderedPoints = computed(() =>
 const selectedLabel = computed(() => (selectedIndex.value !== null ? order.value[selectedIndex.value] : ''))
 const selectedPoint = computed(() => (selectedLabel.value ? byLabel.value.get(selectedLabel.value) : undefined))
 
+/** 孔位固定序号（按默认行列顺序），不随拖拽变化；拖拽只换噬菌体分配 */
+const ordinalByLabel = computed(() => {
+  const map: Record<string, number> = {}
+  props.defaultOrder.forEach((label, idx) => {
+    map[label] = idx + 1
+  })
+  return map
+})
+
+function ordinalOf(label: string): number {
+  return ordinalByLabel.value[label] ?? order.value.indexOf(label) + 1
+}
+
 function initState(): void {
   points.value = props.layout.points.map((point) => ({ ...point }))
   const labels = points.value.map((point) => point.label)
@@ -425,7 +438,7 @@ function confirm(): void {
               @drop="onWellDrop($event, idx)"
               @click="select(idx)"
             >
-              <span class="order-seq">{{ idx + 1 }}</span>
+              <span class="order-seq">{{ ordinalOf(point.label) }}</span>
               <span class="order-label">{{ point.label }}</span>
               <span v-if="point.placeholder" class="order-placeholder">空孔</span>
               <span v-else-if="phageFor(point.label, idx)" class="order-phage">
@@ -513,7 +526,7 @@ function confirm(): void {
             </div>
 
             <p class="order-hint">
-              提示：插入/交换只改顺序；自由摆放只改点位在板上的位置，不改顺序；「重置位置」把所有孔恢复成规则网格。占位孔会并入所在行等距排列，保留位置但不分配噬菌体。
+              提示：孔位序号固定（按行列顺序），拖拽只调整「哪个噬菌体分到哪个孔」，不会改动孔位编号。插入/交换只改顺序；自由摆放只改点位在板上的位置，不改顺序；「重置位置」把所有孔恢复成规则网格。
             </p>
           </aside>
         </div>
