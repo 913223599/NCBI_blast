@@ -493,6 +493,8 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
         cluster_rows: true,
       })
     )
+    expect(wrapper.find('[data-testid="row-cluster-applied"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="col-cluster-applied"]').exists()).toBe(false)
 
     // 行列转置切换
     await wrapper.find('[data-testid="transpose-btn"]').trigger('click')

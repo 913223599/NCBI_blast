@@ -321,6 +321,13 @@ function onSelectAllPhagesChange(event: Event): void {
           @change="onClusterRowsChange"
         />
         <span>行聚类 (UPGMA)</span>
+        <span
+          v-if="clusterRows && matrixData?.row_newick"
+          class="cluster-applied"
+          data-testid="row-cluster-applied"
+        >
+          已聚类
+        </span>
       </label>
 
       <label class="control-check">
@@ -331,6 +338,13 @@ function onSelectAllPhagesChange(event: Event): void {
           @change="onClusterColsChange"
         />
         <span>列聚类 (UPGMA)</span>
+        <span
+          v-if="clusterCols && matrixData?.col_newick"
+          class="cluster-applied"
+          data-testid="col-cluster-applied"
+        >
+          已聚类
+        </span>
       </label>
 
       <button
@@ -569,6 +583,15 @@ function onSelectAllPhagesChange(event: Event): void {
   font-size: 0.8rem;
   color: #334155;
   cursor: pointer;
+}
+
+.cluster-applied {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #dcfce7;
+  color: #166534;
+  font-size: 0.66rem;
+  font-weight: 700;
 }
 
 .density-switcher {

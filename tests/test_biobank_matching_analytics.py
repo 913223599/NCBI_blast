@@ -129,3 +129,39 @@ def test_matrix_sorts_rows_and_columns_naturally_without_clustering(tmp_path: Pa
     # 值仍与排序后的行列对齐
     assert matrix["values"][0][0] == 0
     assert matrix["values"][2][2] == 3
+
+def test_row_clustering_reorders_on_distinct_profiles(tmp_path: Path) -> None:
+    """行聚类应按裂解谱重排噬菌体行（与自然顺序不同），并返回 Newick。"""
+    from src.backend.services.biobank.matching_analytics import build_matching_matrix
+    from src.backend.services.biobank.matching_store import MatchingStore
+
+    store = MatchingStore(db_path=tmp_path / "strain.db")
+    patterns = {
+        "p1": [5, 5, 0, 0],
+        "p2": [0, 0, 5, 5],
+        "p3": [5, 0, 5, 0],
+    }
+    items = []
+    for pid, values in patterns.items():
+        for idx, value in enumerate(values):
+            items.append(
+                {
+                    "phage_sample_id": pid,
+                    "phage_name": pid.upper(),
+                    "host_strain_id": f"h{idx}",
+                    "host_name": f"H{idx}",
+                    "host_species": "种A",
+                    "lysis_score": value,
+                    "spot_grade": "CL" if value == 5 else "-",
+                }
+            )
+    store.upsert_assays_batch(items)
+
+    plain = build_matching_matrix(store)
+    clustered = build_matching_matrix(store, cluster_rows=True)
+    assert clustered["row_newick"]
+    assert clustered["row_labels"] != plain["row_labels"]
+    assert set(clustered["row_labels"]) == set(plain["row_labels"])
+    # 行重排后数值跟随标签对齐：P2 的整行应全为 5/5 在后两列
+    p2_idx = clustered["row_labels"].index("P2")
+    assert clustered["values"][p2_idx] == [0, 0, 5, 5]
