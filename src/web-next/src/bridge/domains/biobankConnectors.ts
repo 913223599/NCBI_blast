@@ -33,6 +33,9 @@ export interface RemoteBrowserLoginSession {
   status?: string
   message?: string
   qr_data_url?: string
+  page_shot?: string
+  page_size?: { width: number; height: number } | null
+  scanned?: boolean
   remaining_sec?: number
   expires_at?: string
   profile_name?: string
@@ -510,6 +513,17 @@ export const biobankConnectorsDomain = {
   ): Promise<{ ok?: boolean; session?: RemoteBrowserLoginSession; error?: string }> {
     return await apiDelete(
       `/api/biobank/connectors/${encodeURIComponent(connectorId)}/login-session/${encodeURIComponent(sessionId)}`
+    )
+  },
+
+  async clickBrowserLoginSession(
+    connectorId: string,
+    sessionId: string,
+    payload: { x_ratio: number; y_ratio: number }
+  ): Promise<{ ok?: boolean; session?: RemoteBrowserLoginSession; error?: string }> {
+    return await apiPost(
+      `/api/biobank/connectors/${encodeURIComponent(connectorId)}/login-session/${encodeURIComponent(sessionId)}/click`,
+      payload
     )
   },
 

@@ -32,6 +32,8 @@ let pollTimer: ReturnType<typeof setInterval> | null = null
 let countdownTimer: ReturnType<typeof setInterval> | null = null
 
 const qrSrc = computed(() => session.value?.qr_data_url || '')
+const pageShot = computed(() => session.value?.page_shot || '')
+const showPageShot = computed(() => Boolean(pageShot.value) && session.value?.status === 'scanned')
 const statusText = computed(() => {
   if (starting.value) return '正在打开登录页并获取二维码…'
   if (errorText.value) return errorText.value
@@ -40,6 +42,24 @@ const statusText = computed(() => {
 const finished = computed(() =>
   ['success', 'expired', 'cancelled', 'error'].includes(String(session.value?.status || ''))
 )
+
+async function onPageShotClick(event: MouseEvent): Promise<void> {
+  const sid = session.value?.session_id
+  if (!sid || !props.connectorId) return
+  const target = event.currentTarget as HTMLElement
+  const rect = target.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return
+  const xRatio = Math.min(0.995, Math.max(0.005, (event.clientX - rect.left) / rect.width))
+  const yRatio = Math.min(0.995, Math.max(0.005, (event.clientY - rect.top) / rect.height))
+  try {
+    await getBridge().clickBrowserLoginSession(props.connectorId, sid, {
+      x_ratio: xRatio,
+      y_ratio: yRatio,
+    })
+  } catch (err) {
+    errorText.value = err instanceof Error ? err.message : '页面点选失败'
+  }
+}
 
 function stopTimers(): void {
   if (pollTimer) {
@@ -156,13 +176,24 @@ onBeforeUnmount(() => {
         </header>
 
         <div class="qr-body">
-          <div class="qr-image-box">
-            <img v-if="qrSrc" :src="qrSrc" alt="腾讯文档登录二维码" class="qr-image" data-testid="remote-login-qr-image" />
+          <div class="qr-image-box" :class="{ 'page-shot-box': showPageShot }">
+            <img
+              v-if="showPageShot"
+              :src="pageShot"
+              alt="扫码后登录页"
+              class="page-shot"
+              data-testid="remote-login-page-shot"
+              @click="onPageShotClick"
+            />
+            <img v-else-if="qrSrc" :src="qrSrc" alt="腾讯文档登录二维码" class="qr-image" data-testid="remote-login-qr-image" />
             <div v-else class="qr-placeholder" data-testid="remote-login-qr-placeholder">
               {{ starting ? '正在获取二维码…' : '暂无二维码' }}
             </div>
           </div>
           <p class="qr-status" data-testid="remote-login-status">{{ statusText }}</p>
+          <p v-if="showPageShot" class="qr-action-hint">
+            已扫码：直接在上方页面里点选要登录的账号/企业，或点击「进入」按钮；登录成功后弹窗会自动关闭。
+          </p>
           <p v-if="remaining > 0 && !finished" class="qr-countdown">
             二维码剩余有效时间约 {{ Math.floor(remaining / 60) }}:{{ String(remaining % 60).padStart(2, '0') }}
           </p>
@@ -255,6 +286,27 @@ onBeforeUnmount(() => {
   border-radius: 10px;
   background: #f8fafc;
   overflow: hidden;
+}
+
+.qr-image-box.page-shot-box {
+  width: 360px;
+  height: 240px;
+  align-items: flex-start;
+}
+
+.page-shot {
+  width: 100%;
+  height: auto;
+  cursor: crosshair;
+  border-radius: 6px;
+}
+
+.qr-action-hint {
+  margin: 0;
+  font-size: 0.7rem;
+  color: #2563eb;
+  text-align: center;
+  line-height: 1.5;
 }
 
 .qr-image {

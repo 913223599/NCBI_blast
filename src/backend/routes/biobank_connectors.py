@@ -143,6 +143,11 @@ class BrowserLoginSessionRequest(BaseModel):
     wait_timeout_sec: int = Field(180, ge=60, le=600)
 
 
+class BrowserLoginSessionClickRequest(BaseModel):
+    x_ratio: float = Field(..., ge=0.0, le=1.0)
+    y_ratio: float = Field(..., ge=0.0, le=1.0)
+
+
 class SyncPreviewRequest(BaseModel):
     connector_id: str
     sheet_id: Optional[str] = None
@@ -564,6 +569,34 @@ async def get_browser_login_session(
     try:
         session = await run_in_threadpool(
             browser_conn.get_remote_login_session, session_id, client_id=x_client_id or ""
+        )
+        return {"ok": True, "session": session}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/connectors/{connector_id}/login-session/{session_id}/click")
+async def click_browser_login_session(
+    connector_id: str,
+    session_id: str,
+    req: BrowserLoginSessionClickRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    """扫码后的账号/企业选择页：按相对坐标远程点选。"""
+    del connector_id
+    browser_conn = TencentDocsBrowserConnector()
+    try:
+        session = await run_in_threadpool(
+            browser_conn.queue_remote_login_click,
+            session_id,
+            x_ratio=req.x_ratio,
+            y_ratio=req.y_ratio,
+            client_id=x_client_id or "",
         )
         return {"ok": True, "session": session}
     except PermissionError as exc:

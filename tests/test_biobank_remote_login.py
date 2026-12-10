@@ -168,3 +168,61 @@ def test_capture_login_qr_returns_data_url_from_element(monkeypatch, tmp_path: P
     monkeypatch.setattr(connector, "_looks_like_qr_image", lambda png: True)
     data_url = connector._capture_login_qr(FakePage())
     assert data_url.startswith("data:image/png;base64,")
+
+def test_remote_login_click_is_bound_and_clamped(tmp_path: Path) -> None:
+    from src.backend.services.biobank.connectors import tencent_docs_browser as tdb
+
+    connector = tdb.TencentDocsBrowserConnector(profiles_root=tmp_path / "profiles")
+    session_id = "login_test_click"
+    now = time.time()
+    with tdb._REMOTE_LOGIN_LOCK:
+        tdb._REMOTE_LOGIN_SESSIONS[session_id] = {
+            "session_id": session_id,
+            "connector_id": "conn_1",
+            "client_id": "client_a",
+            "profile_name": "default",
+            "status": "scanned",
+            "message": "请选择账号",
+            "qr_data_url": "",
+            "page_shot": "data:image/jpeg;base64,AAAA",
+            "page_size": {"width": 1280, "height": 720},
+            "scanned": True,
+            "pending_click": None,
+            "created_at": now,
+            "expires_at": now + 180,
+            "wait_timeout_sec": 180,
+            "cancel_requested": False,
+            "thread": None,
+        }
+    try:
+        public = connector.queue_remote_login_click(
+            session_id, x_ratio=1.5, y_ratio=-0.2, client_id="client_a"
+        )
+        assert public["status"] == "scanned"
+        with tdb._REMOTE_LOGIN_LOCK:
+            pending = tdb._REMOTE_LOGIN_SESSIONS[session_id]["pending_click"]
+        assert pending == {"x": 0.995, "y": 0.005}
+
+        with pytest.raises(PermissionError):
+            connector.queue_remote_login_click(session_id, x_ratio=0.5, y_ratio=0.5, client_id="client_b")
+    finally:
+        _cleanup_session(session_id)
+
+def test_page_has_scanned_text_detects_wechat_confirmation(tmp_path: Path) -> None:
+    from src.backend.services.biobank.connectors import tencent_docs_browser as tdb
+
+    class FakeBody:
+        def inner_text(self, timeout: int = 0) -> str:
+            del timeout
+            return "扫描成功，请在微信中确认登录"
+
+    class FakeFrame:
+        def locator(self, selector: str) -> FakeBody:
+            del selector
+            return FakeBody()
+
+    class FakePage:
+        frames = [FakeFrame()]
+
+    connector = tdb.TencentDocsBrowserConnector(profiles_root=tmp_path / "profiles")
+    assert connector._page_has_scanned_text(FakePage()) is True

@@ -1001,6 +1001,10 @@ class TencentDocsBrowserConnector(BaseDocConnector):
             "status": "starting",
             "message": "正在打开腾讯文档登录页并获取二维码…",
             "qr_data_url": "",
+            "page_shot": "",
+            "page_size": None,
+            "scanned": False,
+            "pending_click": None,
             "created_at": now,
             "expires_at": now + timeout_sec,
             "wait_timeout_sec": timeout_sec,
@@ -1044,6 +1048,9 @@ class TencentDocsBrowserConnector(BaseDocConnector):
             "status": entry.get("status"),
             "message": entry.get("message") or "",
             "qr_data_url": entry.get("qr_data_url") or "",
+            "page_shot": entry.get("page_shot") or "",
+            "page_size": entry.get("page_size"),
+            "scanned": bool(entry.get("scanned")),
             "remaining_sec": remaining,
             "expires_at": _format_utc_iso(float(entry.get("expires_at") or now)),
             "profile_name": entry.get("profile_name"),
@@ -1071,6 +1078,69 @@ class TencentDocsBrowserConnector(BaseDocConnector):
                 entry["status"] = "cancelled"
                 entry["message"] = "已取消扫码登录"
         return self._public_login_session(entry)
+
+    def queue_remote_login_click(
+        self,
+        session_id: str,
+        *,
+        x_ratio: float,
+        y_ratio: float,
+        client_id: str = "",
+    ) -> Dict[str, Any]:
+        """已扫码后的页面（账号/企业选择、二次确认）允许远程按坐标点选。"""
+        with _REMOTE_LOGIN_LOCK:
+            entry = _REMOTE_LOGIN_SESSIONS.get(session_id)
+            if entry is None:
+                raise LookupError("扫码会话不存在或已过期")
+            if entry.get("client_id") and client_id and entry["client_id"] != client_id:
+                raise PermissionError("该扫码会话属于其他客户端")
+            if entry.get("status") in {"success", "expired", "cancelled", "error"}:
+                raise ValueError("当前扫码会话已结束")
+            entry["pending_click"] = {
+                "x": min(0.995, max(0.005, float(x_ratio))),
+                "y": min(0.995, max(0.005, float(y_ratio))),
+            }
+            entry["message"] = "已收到点选，正在执行…"
+        return self._public_login_session(entry)
+
+    @staticmethod
+    def _page_has_scanned_text(page: Any) -> bool:
+        markers = (
+            "扫描成功",
+            "已扫描",
+            "请在微信中确认",
+            "请在手机上确认",
+            "Scan successful",
+            "Scanned",
+            "已扫码",
+        )
+        try:
+            frames = list(page.frames)
+        except Exception:
+            frames = []
+        for frame in frames:
+            try:
+                text = frame.locator("body").inner_text(timeout=1200)
+            except Exception as exc:
+                logger.debug("读取登录页文本失败: %s", exc)
+                continue
+            if any(marker in text for marker in markers):
+                return True
+        return False
+
+    def _capture_page_shot(self, page: Any) -> tuple[str, Dict[str, int]]:
+        try:
+            viewport = page.viewport_size or {"width": 1280, "height": 720}
+        except Exception:
+            viewport = {"width": 1280, "height": 720}
+        try:
+            png = page.screenshot(timeout=6000, type="jpeg", quality=70)
+            if png:
+                data_url = "data:image/jpeg;base64," + base64.b64encode(png).decode("ascii")
+                return data_url, {"width": int(viewport.get("width") or 1280), "height": int(viewport.get("height") or 720)}
+        except Exception as exc:
+            logger.debug("扫码后页面截图失败: %s", exc)
+        return "", {"width": int(viewport.get("width") or 1280), "height": int(viewport.get("height") or 720)}
 
     def _try_enter_login_qr(self, page: Any) -> None:
         """腾讯文档登录落地页默认只显示「Log in now」，点一下后才会在 iframe 里加载微信二维码。"""
@@ -1242,36 +1312,94 @@ class TencentDocsBrowserConnector(BaseDocConnector):
                     self._try_enter_login_qr(page)
                     last_enter_attempt = time.monotonic()
                     last_qr = ""
+                    last_shot_at = 0.0
+                    qr_lost_count = 0
+                    scanned_mode = False
                     while time.monotonic() < deadline:
                         with _REMOTE_LOGIN_LOCK:
                             current = _REMOTE_LOGIN_SESSIONS.get(session_id)
                             if current is None or current.get("cancel_requested"):
                                 break
+                            pending_click = current.get("pending_click")
                         active_page = _get_active_page(context, page) or page
                         last_url = str(getattr(active_page, "url", "") or last_url)
                         if not _is_login_gate_url(last_url) and _is_document_url(last_url):
                             logged_in = True
                             break
+                        if pending_click:
+                            try:
+                                viewport = active_page.viewport_size or {"width": 1280, "height": 720}
+                                active_page.mouse.click(
+                                    float(pending_click["x"]) * int(viewport.get("width") or 1280),
+                                    float(pending_click["y"]) * int(viewport.get("height") or 720),
+                                )
+                                with _REMOTE_LOGIN_LOCK:
+                                    current = _REMOTE_LOGIN_SESSIONS.get(session_id)
+                                    if current is not None:
+                                        current["pending_click"] = None
+                                update(message="已点选，等待页面响应…")
+                            except Exception as exc:
+                                logger.debug("执行远程点选失败: %s", exc)
+                            time.sleep(1.2)
+                            continue
+                        if not scanned_mode and self._page_has_scanned_text(active_page):
+                            scanned_mode = True
+                            update(
+                                scanned=True,
+                                status="scanned",
+                                qr_data_url="",
+                                message="已扫码，请在页面上点选要登录的账号/企业",
+                            )
+                        if scanned_mode:
+                            if time.monotonic() - last_shot_at > 2:
+                                shot, page_size = self._capture_page_shot(active_page)
+                                last_shot_at = time.monotonic()
+                                update(
+                                    page_shot=shot,
+                                    page_size=page_size,
+                                    scanned=True,
+                                    status="scanned",
+                                    message="已扫码：请在页面上点选要登录的账号/企业，或点击「进入」按钮",
+                                )
+                            time.sleep(1.0)
+                            continue
                         qr = self._capture_login_qr(active_page)
                         if qr and qr != last_qr:
                             last_qr = qr
+                            qr_lost_count = 0
                             update(
                                 qr_data_url=qr,
                                 status="waiting_scan",
                                 message="请用微信/企业微信扫描二维码；登录成功后本弹窗会自动关闭",
                             )
                         elif not qr:
-                            has_wx_frame = any(
-                                "open.weixin.qq.com" in child.url or "open.work.weixin.qq.com" in child.url
-                                for child in active_page.frames
-                            )
-                            if not has_wx_frame and time.monotonic() - last_enter_attempt > 6:
-                                self._try_enter_login_qr(active_page)
-                                last_enter_attempt = time.monotonic()
-                            update(
-                                status="waiting_scan",
-                                message="未识别到二维码，请点击「刷新二维码」重试",
-                            )
+                            if last_qr:
+                                qr_lost_count += 1
+                            if last_qr and qr_lost_count >= 3:
+                                scanned_mode = True
+                                shot, page_size = self._capture_page_shot(active_page)
+                                last_shot_at = time.monotonic()
+                                update(
+                                    scanned=True,
+                                    status="scanned",
+                                    qr_data_url="",
+                                    page_shot=shot,
+                                    page_size=page_size,
+                                    message="已扫码：请在页面上点选要登录的账号/企业，或点击「进入」按钮",
+                                )
+                            else:
+                                has_wx_frame = any(
+                                    "open.weixin.qq.com" in child.url or "open.work.weixin.qq.com" in child.url
+                                    for child in active_page.frames
+                                )
+                                if not has_wx_frame and time.monotonic() - last_enter_attempt > 6:
+                                    self._try_enter_login_qr(active_page)
+                                    last_enter_attempt = time.monotonic()
+                                if not last_qr:
+                                    update(
+                                        status="waiting_scan",
+                                        message="未识别到二维码，请点击「刷新二维码」重试",
+                                    )
                         time.sleep(1.5)
         except Exception as exc:
             logger.warning("远程扫码登录会话异常 (%s): %s", session_id, exc)
@@ -1286,6 +1414,7 @@ class TencentDocsBrowserConnector(BaseDocConnector):
             update(
                 status="success",
                 qr_data_url="",
+                page_shot="",
                 message="扫码登录成功。注意：这是服务器共享会话，局域网所有用户共用该腾讯文档登录态。",
             )
             self._save_login_status(
