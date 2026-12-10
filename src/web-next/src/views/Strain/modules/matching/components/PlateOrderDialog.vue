@@ -10,6 +10,7 @@
  * 模板模式还支持插入/删除「占位孔」（保留位置但不分配噬菌体）。
  */
 import { computed, ref, watch } from 'vue'
+import { generateRowLayout } from '../../../../../utils/plateLayout'
 import type { PlateLayout, PlatePoint } from '../../../../../utils/plateLayout'
 
 type DragMode = 'insert' | 'swap' | 'free'
@@ -205,6 +206,67 @@ function placePointAt(orderIndex: number, position: { x: number; y: number } | n
   points.value = [...points.value]
 }
 
+/**
+ * 按「行」重新均匀排布有点位：同一行的孔等距、对齐，占位孔也真正并入行内，
+ * 不再用固定偏移量斜着塞进去导致错位/重叠。自由摆放（row=null）的点不参与。
+ */
+function relayoutRows(list: PlatePoint[]): boolean {
+  const rows = new Map<number, PlatePoint[]>()
+  for (const point of list) {
+    if (point.row === null || point.row === undefined) continue
+    const bucket = rows.get(point.row) ?? []
+    bucket.push(point)
+    rows.set(point.row, bucket)
+  }
+  const keys = [...rows.keys()].sort((a, b) => a - b)
+  if (keys.length === 0) return false
+  const counts = keys.map((key) => rows.get(key)?.length ?? 0)
+  if (counts.reduce((sum, count) => sum + count, 0) > 96) return false
+  let grid: PlateLayout
+  try {
+    grid = generateRowLayout(props.layout.shape, counts)
+  } catch {
+    return false
+  }
+  const gridRows = new Map<number, PlatePoint[]>()
+  for (const point of grid.points) {
+    if (point.row === null) continue
+    const bucket = gridRows.get(point.row) ?? []
+    bucket.push(point)
+    gridRows.set(point.row, bucket)
+  }
+  keys.forEach((key, rowIdx) => {
+    const line = (rows.get(key) ?? []).sort((a, b) => (a.col ?? 999) - (b.col ?? 999))
+    const targets = (gridRows.get(rowIdx) ?? []).sort((a, b) => (a.col ?? 0) - (b.col ?? 0))
+    line.forEach((point, colIdx) => {
+      const target = targets[colIdx]
+      if (!target) return
+      point.x = target.x
+      point.y = target.y
+      point.col = target.col
+      // 保留原始行号（标签语义），只借用网格的行内坐标
+    })
+  })
+  return true
+}
+
+/** 所有点位回到规则网格：自由摆放的坐标被清除，占位孔并入最后一行 */
+function resetPositions(): void {
+  const list = points.value.map((point) => ({ ...point }))
+  const rowKeys = [...new Set(list.filter((point) => point.row !== null).map((point) => point.row as number))].sort(
+    (a, b) => a - b
+  )
+  const fallbackRow = rowKeys.length ? (rowKeys[rowKeys.length - 1] as number) : 0
+  for (const point of list) {
+    if (point.row === null) {
+      point.row = fallbackRow
+      point.col = 999
+    }
+  }
+  if (!relayoutRows(list)) return
+  points.value = list
+}
+
 function select(index: number): void {
   selectedIndex.value = index
   moveTo.value = index + 1
@@ -247,16 +309,33 @@ function insertPlaceholder(): void {
   while (labels.has(`P${serial}`)) serial += 1
   const label = `P${serial}`
   const selected = selectedPoint.value
+  const rowKeys = [...new Set(points.value.filter((point) => point.row !== null).map((point) => point.row as number))].sort(
+    (a, b) => a - b
+  )
+  const rowCounts = new Map<number, number>()
+  for (const point of points.value) {
+    if (point.row === null) continue
+    rowCounts.set(point.row, (rowCounts.get(point.row) ?? 0) + 1)
+  }
+  const emptiestRow = rowKeys.reduce<number | null>((best, key) => {
+    if (best === null) return key
+    return (rowCounts.get(key) ?? 0) < (rowCounts.get(best) ?? 0) ? key : best
+  }, null)
+  const targetRow = selected?.row ?? emptiestRow ?? 0
+  const insertCol = selected && selected.row === targetRow ? (selected.col ?? 0) + 0.5 : 999
   const newPoint: PlatePoint = {
     label,
     index: points.value.length,
-    row: null,
-    col: null,
-    x: Number(clamp01((selected?.x ?? 0.5) + 0.04).toFixed(6)),
-    y: Number(clamp01((selected?.y ?? 0.5) + 0.04).toFixed(6)),
+    row: targetRow,
+    col: insertCol,
+    x: 0.5,
+    y: 0.5,
     placeholder: true,
   }
-  points.value = [...points.value, newPoint]
+  const nextPoints = [...points.value.map((point) => ({ ...point })), newPoint]
+  // 并入行后整行重新等距排布：占位孔与同排点位对齐，避免斜插造成的错位/重叠
+  relayoutRows(nextPoints)
+  points.value = nextPoints
   const insertAt = selectedIndex.value === null ? order.value.length : selectedIndex.value + 1
   const next = [...order.value]
   next.splice(insertAt, 0, label)
@@ -428,10 +507,13 @@ function confirm(): void {
               >
                 删除选中空孔
               </button>
+              <button type="button" class="wb-btn-outline" data-testid="reset-positions-btn" @click="resetPositions">
+                重置位置
+              </button>
             </div>
 
             <p class="order-hint">
-              提示：插入/交换只改顺序；自由摆放只改点位在板上的位置，不改顺序。占位孔保留位置但不分配噬菌体。
+              提示：插入/交换只改顺序；自由摆放只改点位在板上的位置，不改顺序；「重置位置」把所有孔恢复成规则网格。占位孔会并入所在行等距排列，保留位置但不分配噬菌体。
             </p>
           </aside>
         </div>

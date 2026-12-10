@@ -99,7 +99,7 @@ describe('PlateOrderDialog', () => {
     wrapper.unmount()
   })
 
-  it('可插入与删除占位孔', async () => {
+  it('可插入与删除占位孔，占位孔并入所在行且与同排对齐', async () => {
     const { wrapper, dialog } = await mountDialog()
     await dialog.get('[data-testid="insert-placeholder-btn"]').trigger('click')
     await flushPromises()
@@ -108,7 +108,37 @@ describe('PlateOrderDialog', () => {
     expect(payload.order).toHaveLength(5)
     const placeholder = payload.points.find((point) => point.placeholder)
     expect(placeholder?.label).toBe('P1')
+    expect(placeholder?.row).not.toBeNull()
+    const sameRow = payload.points.filter((point) => point.row === placeholder?.row && !point.placeholder)
+    expect(sameRow.length).toBeGreaterThan(0)
+    // 与同排点位的 y 对齐，且不与任何点位重叠
+    for (const sibling of sameRow) {
+      expect(placeholder?.y).toBeCloseTo(sibling.y, 6)
+      const distance = Math.hypot((placeholder?.x ?? 0) - sibling.x, (placeholder?.y ?? 0) - sibling.y)
+      expect(distance).toBeGreaterThan(0.05)
+    }
     expect(payload.order[payload.order.length - 1]).toBe('P1')
+    wrapper.unmount()
+  })
+
+  it('重置位置：自由摆放过的点位回到规则网格', async () => {
+    const { wrapper, dialog } = await mountDialog()
+    await dialog.get('[data-testid="order-mode-free"]').trigger('click')
+    const canvas = dialog.get('[data-testid="order-canvas"]')
+    stubRect(canvas.element, { width: 200, height: 200 })
+    dispatchDrag(dialog.get('[data-testid="order-well-A1"]').element, 'dragstart')
+    dispatchDrag(canvas.element, 'drop', { clientX: 180, clientY: 20 })
+    await flushPromises()
+    await dialog.get('[data-testid="reset-positions-btn"]').trigger('click')
+    await flushPromises()
+    await dialog.get('[data-testid="order-confirm-btn"]').trigger('click')
+    const payload = wrapper.emitted('apply')?.[0]?.[0] as { points: PlatePoint[] }
+    const moved = payload.points.find((point) => point.label === 'A1')
+    expect(moved?.row).not.toBeNull()
+    // 重置后与同排点位对齐，不再停在自由摆放的角落
+    const sameRow = payload.points.filter((point) => point.row === moved?.row && point.label !== 'A1')
+    expect(sameRow.length).toBeGreaterThan(0)
+    expect(sameRow.some((point) => Math.abs(point.y - (moved?.y ?? -1)) < 1e-6)).toBe(true)
     wrapper.unmount()
   })
 
