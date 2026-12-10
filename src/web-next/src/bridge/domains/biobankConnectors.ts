@@ -28,8 +28,19 @@ export interface ParsedOnlineDocUrlResult {
   notes: string
 }
 
-export interface BrowserLoginStatusResult {
-  ok?: boolean
+export interface RemoteBrowserLoginSession {
+  session_id?: string
+  status?: string
+  message?: string
+  qr_data_url?: string
+  remaining_sec?: number
+  expires_at?: string
+  profile_name?: string
+  shared_session?: boolean
+  error?: string
+}
+
+export interface BrowserLoginStatusResult {  ok?: boolean
   logged_in: boolean
   expired?: boolean
   profile_name?: string
@@ -472,6 +483,34 @@ export const biobankConnectorsDomain = {
     payload?: { doc_url?: string; timeout_sec?: number }
   ): Promise<BrowserLoginStatusResult> {
     return await apiPost(`/api/biobank/connectors/${encodeURIComponent(connectorId)}/browser-login`, payload ?? {})
+  },
+
+  async createBrowserLoginSession(
+    connectorId: string,
+    payload?: { doc_url?: string; wait_timeout_sec?: number }
+  ): Promise<{ ok?: boolean; session?: RemoteBrowserLoginSession; error?: string }> {
+    return await apiPost(
+      `/api/biobank/connectors/${encodeURIComponent(connectorId)}/login-session`,
+      payload ?? {}
+    )
+  },
+
+  async getBrowserLoginSession(
+    connectorId: string,
+    sessionId: string
+  ): Promise<{ ok?: boolean; session?: RemoteBrowserLoginSession; error?: string }> {
+    return await apiGet(
+      `/api/biobank/connectors/${encodeURIComponent(connectorId)}/login-session/${encodeURIComponent(sessionId)}`
+    )
+  },
+
+  async cancelBrowserLoginSession(
+    connectorId: string,
+    sessionId: string
+  ): Promise<{ ok?: boolean; session?: RemoteBrowserLoginSession; error?: string }> {
+    return await apiDelete(
+      `/api/biobank/connectors/${encodeURIComponent(connectorId)}/login-session/${encodeURIComponent(sessionId)}`
+    )
   },
 
   async previewBiobankSync(payload: {

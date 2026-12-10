@@ -97,6 +97,17 @@ export function useConnectorsWorkspace() {
   const pushingConnectorId = ref<string>('')
   const browserLoginConnectorId = ref<string>('')
   const browserLoginStatusByConnectorId = ref<Record<string, BrowserLoginStatusResult>>({})
+  const remoteLoginConnector = ref<{ id: string; name: string; docUrl?: string } | null>(null)
+
+  function isRemoteClient(): boolean {
+    if (typeof window === 'undefined') return false
+    const host = (window.location.hostname || '').toLowerCase()
+    return Boolean(host) && !['127.0.0.1', 'localhost', '::1', '0.0.0.0'].includes(host)
+  }
+
+  function closeRemoteLogin(): void {
+    remoteLoginConnector.value = null
+  }
   const selectedSnapshotRun = ref<BiobankSyncRun | null>(null)
   const matchingPanels = ref<MatchingPanel[]>([])
   const schedulerStatus = ref<BiobankSyncSchedulerStatus | null>(null)
@@ -147,10 +158,15 @@ export function useConnectorsWorkspace() {
   }
 
   async function launchBrowserLogin(connector: BiobankConnectorRecord): Promise<void> {
+    const docUrl = typeof connector.config?.doc_url === 'string' ? connector.config.doc_url : undefined
+    if (isRemoteClient()) {
+      // 远程/局域网访问：服务器无法把浏览器窗口弹到客户端，改为在页面内展示二维码
+      remoteLoginConnector.value = { id: connector.id, name: connector.name, docUrl }
+      return
+    }
     browserLoginConnectorId.value = connector.id
     try {
       appStore.showNotification('正在启动内置浏览器，请使用微信或企业微信扫码登录腾讯文档...', 'info')
-      const docUrl = typeof connector.config?.doc_url === 'string' ? connector.config.doc_url : undefined
       const res = await getBridge().openBrowserLogin(connector.id, { doc_url: docUrl, timeout_sec: 180 })
       const err = hasBridgeError(res)
       if (err) {
@@ -635,6 +651,9 @@ export function useConnectorsWorkspace() {
     pushingConnectorId,
     browserLoginConnectorId,
     browserLoginStatusByConnectorId,
+    remoteLoginConnector,
+    closeRemoteLogin,
+    refreshAllBrowserStatuses,
     formatBrowserLoginBadge,
     isBrowserLoginEffective,
     selectedSnapshotRun,

@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 64 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 65 份子文档）。
 
 ## 目录结构
 
@@ -81,6 +81,7 @@ docs/
 - [records/engineering/cloud_db_auth_and_ui_refactor.md](records/engineering/cloud_db_auth_and_ui_refactor.md) — 云端用户服务集群、默认待机账户密码登录与四标签云数据库设置页重构留档
 - [records/engineering/repo_hygiene_and_git_tracking_cleanup.md](records/engineering/repo_hygiene_and_git_tracking_cleanup.md) — 仓库遗留失效文件清理与 Git 跟踪纠偏记录
 - [records/engineering/cloud_db_auth_cluster_and_registration_verification.md](records/engineering/cloud_db_auth_cluster_and_registration_verification.md) — TiDB Cloud 用户服务集群部署与用户注册使用验证服务留档
+- [records/biobank/remote_login_qr_record.md](records/biobank/remote_login_qr_record.md) — 局域网远程扫码登录：headless 截取二维码回传页面展示（共享会话）留档
 - [records/engineering/frontend_build_settings_record.md](records/engineering/frontend_build_settings_record.md) — 系统设置新增「前端构建更新」：LAN 静态目录解析、本机重建前端与日志回显留档
 - [records/engineering/desktop_data_dir_record.md](records/engineering/desktop_data_dir_record.md) — 桌面端数据目录迁到用户数据区（修复便携版重启丢数据）与「本地数据存储」诊断卡留档
 

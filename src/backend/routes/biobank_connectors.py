@@ -138,6 +138,11 @@ class BrowserLoginRequest(BaseModel):
     timeout_sec: int = Field(180, ge=15, le=600)
 
 
+class BrowserLoginSessionRequest(BaseModel):
+    doc_url: Optional[str] = None
+    wait_timeout_sec: int = Field(180, ge=60, le=600)
+
+
 class SyncPreviewRequest(BaseModel):
     connector_id: str
     sheet_id: Optional[str] = None
@@ -515,6 +520,78 @@ async def trigger_connector_browser_login(
         browser_conn = TencentDocsBrowserConnector()
         result = await run_in_threadpool(browser_conn.launch_interactive_login, cfg, timeout_sec)
         return result
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/connectors/{connector_id}/login-session")
+async def create_browser_login_session(
+    connector_id: str,
+    req: Optional[BrowserLoginSessionRequest] = None,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    """创建远程扫码会话：headless 打开登录页，二维码返回给当前客户端展示。"""
+    pipeline = _get_sync_pipeline()
+    try:
+        conn = await run_in_threadpool(pipeline.get_connector, connector_id)
+        cfg = dict(conn.get("config") or {})
+        cfg["__connector_id"] = connector_id
+        if req is not None and req.doc_url:
+            cfg["doc_url"] = req.doc_url
+        wait_timeout = req.wait_timeout_sec if req is not None else 180
+        browser_conn = TencentDocsBrowserConnector()
+        session = await run_in_threadpool(
+            browser_conn.start_remote_login,
+            cfg,
+            client_id=x_client_id or "",
+            wait_timeout_sec=wait_timeout,
+        )
+        return {"ok": True, "session": session}
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.get("/connectors/{connector_id}/login-session/{session_id}")
+async def get_browser_login_session(
+    connector_id: str,
+    session_id: str,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    del connector_id  # 会话本身已绑定连接器，路径参数仅用于前端语义
+    browser_conn = TencentDocsBrowserConnector()
+    try:
+        session = await run_in_threadpool(
+            browser_conn.get_remote_login_session, session_id, client_id=x_client_id or ""
+        )
+        return {"ok": True, "session": session}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.delete("/connectors/{connector_id}/login-session/{session_id}")
+async def cancel_browser_login_session(
+    connector_id: str,
+    session_id: str,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    del connector_id
+    browser_conn = TencentDocsBrowserConnector()
+    try:
+        session = await run_in_threadpool(
+            browser_conn.cancel_remote_login_session, session_id, client_id=x_client_id or ""
+        )
+        return {"ok": True, "session": session}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         _raise_mapped_http(exc)
     return {}

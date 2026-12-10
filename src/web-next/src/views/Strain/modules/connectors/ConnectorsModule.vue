@@ -9,6 +9,7 @@ import { safeCloseDialog, safeShowModal } from '../../../../utils/dialogHelper'
 import ConnectorConfigModal from './components/ConnectorConfigModal.vue'
 import PluginCatalogPanel from './components/PluginCatalogPanel.vue'
 import SyncPreviewDrawer from './components/SyncPreviewDrawer.vue'
+import RemoteLoginQrModal from '../../../../components/biobank/RemoteLoginQrModal.vue'
 import { useConnectorsWorkspace } from './composables/useConnectorsWorkspace'
 
 interface SnapshotDatasetShape {
@@ -37,6 +38,9 @@ const {
   pushingConnectorId,
   browserLoginConnectorId,
   browserLoginStatusByConnectorId,
+  remoteLoginConnector,
+  closeRemoteLogin,
+  refreshAllBrowserStatuses,
   formatBrowserLoginBadge,
   isBrowserLoginEffective,
   selectedSnapshotRun,
@@ -570,6 +574,16 @@ onActivated(() => {
     <ConnectorConfigModal :open="configModalOpen" :plugins="plugins" :connector="editingConnector"
       :preset-plugin-id="presetPluginId" :preset-target-type="presetTargetType" @close="closeConfigModal"
       @saved="handleConnectorSaved" />
+
+    <!-- 远程扫码登录（局域网客户端展示二维码） -->
+    <RemoteLoginQrModal
+      :open="Boolean(remoteLoginConnector)"
+      :connector-id="remoteLoginConnector?.id || ''"
+      :connector-name="remoteLoginConnector?.name || ''"
+      :doc-url="remoteLoginConnector?.docUrl || ''"
+      @close="closeRemoteLogin"
+      @success="refreshAllBrowserStatuses"
+    />
 
     <!-- 向导同步抽屉 -->
     <SyncPreviewDrawer :open="Boolean(syncTargetConnector)" :connector="syncTargetConnector" :panels="matchingPanels"
