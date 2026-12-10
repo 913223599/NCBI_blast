@@ -10,6 +10,8 @@ import type {
   PanelGenomicBridgeResponse,
 } from '../../../../bridge/domains/biobankMatching'
 import StatisticsPanel from '../../../../components/strain/StatisticsPanel.vue'
+import SpeciesGenusFilter from '../../../../components/strain/SpeciesGenusFilter.vue'
+import { buildSpeciesGroups } from '../../../../utils/hostSpeciesGroups'
 
 const emit = defineEmits<{
   (e: 'open-matching'): void
@@ -17,7 +19,7 @@ const emit = defineEmits<{
 
 const loading = ref(false)
 const loadError = ref('')
-const selectedSpecies = ref('')
+const selectedSpecies = ref<string[]>([])
 const coverage = ref<CoverageReportResponse | null>(null)
 const genomicBridge = ref<PanelGenomicBridgeResponse | null>(null)
 
@@ -31,9 +33,15 @@ const availableSpecies = computed(() => {
 })
 
 const speciesBreakdown = computed(() => coverage.value?.species_breakdown ?? [])
-const hasUnclassifiedSpecies = computed(() =>
-  speciesBreakdown.value.some((item) => item.species === '未标注种属')
+const speciesGroups = computed(() =>
+  buildSpeciesGroups(
+    availableSpecies.value,
+    coverage.value?.species_genera,
+    undefined,
+    speciesBreakdown.value
+  )
 )
+const speciesTotal = computed(() => speciesGroups.value.reduce((sum, group) => sum + group.count, 0))
 
 const hasMatchingData = computed(() => {
   const assayCount = coverage.value?.total_assays ?? genomicBridge.value?.summary?.total_assays ?? 0
@@ -68,7 +76,7 @@ async function loadMatchingOverview(): Promise<void> {
 
   try {
     const bridge = getBridge()
-    const speciesFilter = selectedSpecies.value.trim()
+    const speciesFilter = selectedSpecies.value.join(',')
     const coverageCall =
       typeof bridge.getMatchingCoverage === 'function'
         ? (speciesFilter
@@ -101,12 +109,16 @@ async function loadMatchingOverview(): Promise<void> {
   }
 }
 
+function onSpeciesMultiChange(values: string[]): void {
+  selectedSpecies.value = values
+  void loadMatchingOverview()
+}
+
 function selectSpeciesOverview(species: string): void {
-  if (selectedSpecies.value === species) {
-    selectedSpecies.value = ''
-  } else {
-    selectedSpecies.value = species
-  }
+  const next = new Set(selectedSpecies.value)
+  if (next.has(species)) next.delete(species)
+  else next.add(species)
+  selectedSpecies.value = [...next]
   void loadMatchingOverview()
 }
 
@@ -132,27 +144,21 @@ onActivated(() => {
         <div class="overview-actions">
           <label class="species-select-label">
             <span>宿主种属</span>
-            <select
-              v-model="selectedSpecies"
-              class="wb-select species-select"
-              data-testid="analytics-species-select"
-              :disabled="loading"
-              @change="loadMatchingOverview"
-            >
-              <option value="">全部种属</option>
-              <option v-for="sp in availableSpecies" :key="sp" :value="sp">
-                {{ sp }}
-              </option>
-              <option v-if="hasUnclassifiedSpecies" value="未标注种属">未标注种属</option>
-            </select>
+            <SpeciesGenusFilter
+              :groups="speciesGroups"
+              :model-value="selectedSpecies"
+              :total="speciesTotal"
+              testid="analytics-species-select"
+              @update:model-value="onSpeciesMultiChange"
+            />
           </label>
           <button
-            v-if="selectedSpecies"
+            v-if="selectedSpecies.length > 0"
             type="button"
             class="wb-btn-outline"
             data-testid="analytics-species-reset-btn"
             :disabled="loading"
-            @click="selectSpeciesOverview('')"
+            @click="onSpeciesMultiChange([])"
           >
             返回全部种属
           </button>
@@ -221,7 +227,7 @@ onActivated(() => {
             <div class="kpi-label">覆盖宿主数</div>
             <div class="kpi-value">{{ coveredHosts }}</div>
             <div class="kpi-sub">
-              {{ selectedSpecies ? `${selectedSpecies} 覆盖率` : '宿主谱总覆盖率' }} {{ coveragePct }}%
+              {{ selectedSpecies.length ? `${selectedSpecies.join('、')} 覆盖率` : '宿主谱总覆盖率' }} {{ coveragePct }}%
             </div>
           </div>
         </div>
@@ -239,6 +245,7 @@ onActivated(() => {
             <table class="species-table">
               <thead>
                 <tr>
+                  <th>属码</th>
                   <th>宿主种属</th>
                   <th>在谱噬菌体</th>
                   <th>在谱宿主</th>
@@ -252,10 +259,13 @@ onActivated(() => {
                   v-for="item in speciesBreakdown"
                   :key="item.species"
                   class="species-row"
-                  :class="{ active: selectedSpecies === item.species }"
+                  :class="{ active: selectedSpecies.includes(item.species) }"
                   :data-testid="`analytics-species-row-${item.species}`"
                   @click="selectSpeciesOverview(item.species)"
                 >
+                  <td>
+                    <span class="genus-code-pill">{{ item.genus_code || '其他' }}</span>
+                  </td>
                   <td>
                     <span class="species-name">{{ item.species }}</span>
                   </td>
@@ -409,6 +419,17 @@ onActivated(() => {
 
 .species-row.active .species-name {
   color: #1d4ed8;
+}
+
+.genus-code-pill {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-family: monospace;
+  font-size: 0.74rem;
+  font-weight: 700;
 }
 
 .species-sub-num {

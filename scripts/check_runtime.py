@@ -21,7 +21,14 @@ REPO = Path(__file__).resolve().parents[1]
 
 def _run(cmd: list[str]) -> str:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.strip()
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        ).stdout.strip()
     except Exception as exc:  # pragma: no cover - 诊断脚本容错
         return f"<failed: {exc}>"
 

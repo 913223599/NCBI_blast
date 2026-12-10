@@ -11,6 +11,8 @@ import type {
   MatchingMetric,
 } from '../../../../../bridge/domains/biobankMatching'
 import type { NormalizedGenomicSample } from '../composables/useMatchingWorkspace'
+import SpeciesGenusFilter from '../../../../../components/strain/SpeciesGenusFilter.vue'
+import { buildSpeciesGroups } from '../../../../../utils/hostSpeciesGroups'
 
 type MatrixDensity = 'ultra' | 'compact' | 'comfortable'
 const MATRIX_DENSITY_STORAGE_KEY = 'biobank_matching_matrix_density'
@@ -92,6 +94,21 @@ const AGGREGATION_OPTIONS: Array<{ value: MatchingAggregation; label: string }> 
 
 const rowCount = computed(() => props.matrixData?.row_ids.length ?? 0)
 const colCount = computed(() => props.matrixData?.col_ids.length ?? 0)
+
+const selectedSpecies = computed(() =>
+  props.hostSpeciesFilter
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+)
+const speciesGroups = computed(() =>
+  buildSpeciesGroups(
+    props.matrixData?.available_species ?? props.availableSpecies,
+    props.matrixData?.species_genera,
+    props.matrixData?.species_host_counts
+  )
+)
+const speciesTotal = computed(() => speciesGroups.value.reduce((sum, group) => sum + group.count, 0))
 
 const allPhagesSelected = computed(() => {
   const ids = props.matrixData?.row_ids ?? []
@@ -233,9 +250,8 @@ function onAggregationChange(event: Event): void {
   emit('update:aggregation', target.value as MatchingAggregation)
 }
 
-function onSpeciesChange(event: Event): void {
-  const target = event.target as HTMLSelectElement
-  emit('update:hostSpeciesFilter', target.value)
+function onSpeciesChange(values: string[]): void {
+  emit('update:hostSpeciesFilter', values.join(','))
 }
 
 function onClusterRowsChange(event: Event): void {
@@ -288,17 +304,13 @@ function onSelectAllPhagesChange(event: Event): void {
 
       <label class="control-item">
         <span class="control-label">宿主物种</span>
-        <select
-          class="wb-select"
-          data-testid="species-filter-select"
-          :value="hostSpeciesFilter"
-          @change="onSpeciesChange"
-        >
-          <option value="">全部物种</option>
-          <option v-for="sp in availableSpecies" :key="sp" :value="sp">
-            {{ sp }}
-          </option>
-        </select>
+        <SpeciesGenusFilter
+          :groups="speciesGroups"
+          :model-value="selectedSpecies"
+          :total="speciesTotal"
+          testid="species-filter-select"
+          @update:model-value="onSpeciesChange"
+        />
       </label>
 
       <label class="control-check">

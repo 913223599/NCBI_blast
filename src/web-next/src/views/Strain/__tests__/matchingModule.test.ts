@@ -742,7 +742,10 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
 
     const covSpeciesSelect = wrapper.find('[data-testid="coverage-species-select"]')
     expect(covSpeciesSelect.exists()).toBe(true)
-    await covSpeciesSelect.setValue('Klebsiella pneumoniae')
+    await covSpeciesSelect.trigger('click')
+    const speciesPanel = wrapper.get('[data-testid="coverage-species-select-panel"]')
+    await speciesPanel.get('[data-testid="coverage-species-select-expand-其他"]').trigger('click')
+    await speciesPanel.get('[data-testid="coverage-species-select-species-Klebsiella pneumoniae"]').setValue(true)
     await flushPromises()
     expect(mockGetMatchingCoverage).toHaveBeenCalledWith(
       expect.objectContaining({

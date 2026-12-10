@@ -585,7 +585,10 @@ describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
     expect(breakdownTable.text()).toContain('沙门氏菌')
     expect(breakdownTable.text()).toContain('83.33%')
 
-    await speciesSelect.setValue('沙门氏菌')
+    await speciesSelect.trigger('click')
+    const speciesPanel = analyticsSpeciesW.get('[data-testid="analytics-species-select-panel"]')
+    await speciesPanel.get('[data-testid="analytics-species-select-expand-其他"]').trigger('click')
+    await speciesPanel.get('[data-testid="analytics-species-select-species-沙门氏菌"]').setValue(true)
     await flushPromises()
 
     expect(mockGetMatchingCoverage).toHaveBeenCalledWith(

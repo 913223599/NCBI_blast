@@ -9,6 +9,8 @@ import type {
   PanelGenomicBridgeResponse,
 } from '../../../../../bridge/domains/biobankMatching'
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
+import SpeciesGenusFilter from '../../../../../components/strain/SpeciesGenusFilter.vue'
+import { buildSpeciesGroups } from '../../../../../utils/hostSpeciesGroups'
 import type { ArtifactInput, WorkflowTargetModule } from '../../../../../stores/workflowBus'
 import type { NormalizedGenomicSample } from '../composables/useMatchingWorkspace'
 
@@ -41,6 +43,12 @@ const emit = defineEmits<{
 }>()
 
 const selectedSpecies = ref<string>('')
+const selectedSpeciesList = computed(() =>
+  selectedSpecies.value
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+)
 const minLysisScore = ref<number>(2)
 const minEop = ref<number>(0.01)
 
@@ -51,6 +59,20 @@ const speciesOptions = computed(() => {
 })
 
 const speciesBreakdown = computed(() => props.coverageReport?.species_breakdown ?? [])
+
+const speciesGroups = computed(() =>
+  buildSpeciesGroups(
+    speciesOptions.value,
+    props.coverageReport?.species_genera,
+    undefined,
+    speciesBreakdown.value
+  )
+)
+
+function onSpeciesMultiChange(values: string[]): void {
+  selectedSpecies.value = values.join(',')
+  recalculateCoverage()
+}
 
 const SAMPLE_WORKFLOW_TARGETS: WorkflowTargetModule[] = [
   'pan_genomics',
@@ -106,7 +128,15 @@ function recalculateCoverage(): void {
 }
 
 function selectCoverageSpecies(species: string): void {
-  selectedSpecies.value = selectedSpecies.value === species ? '' : species
+  if (!species) {
+    selectedSpecies.value = ''
+    recalculateCoverage()
+    return
+  }
+  const next = new Set(selectedSpeciesList.value)
+  if (next.has(species)) next.delete(species)
+  else next.add(species)
+  selectedSpecies.value = [...next].join(',')
   recalculateCoverage()
 }
 </script>
@@ -137,17 +167,13 @@ function selectCoverageSpecies(species: string): void {
           <div class="threshold-bar">
             <label class="threshold-field">
               <span>宿主种属</span>
-              <select
-                v-model="selectedSpecies"
-                class="wb-select"
-                data-testid="coverage-species-select"
-                @change="recalculateCoverage"
-              >
-                <option value="">全部种属</option>
-                <option v-for="sp in speciesOptions" :key="sp" :value="sp">
-                  {{ sp }}
-                </option>
-              </select>
+              <SpeciesGenusFilter
+                :groups="speciesGroups"
+                :model-value="selectedSpeciesList"
+                :total="speciesGroups.reduce((sum, group) => sum + group.count, 0)"
+                testid="coverage-species-select"
+                @update:model-value="onSpeciesMultiChange"
+              />
             </label>
             <label class="threshold-field">
               <span>最低裂解分</span>
@@ -205,7 +231,7 @@ function selectCoverageSpecies(species: string): void {
               :key="item.species"
               type="button"
               class="species-pill-btn"
-              :class="{ active: selectedSpecies === item.species }"
+              :class="{ active: selectedSpeciesList.includes(item.species) }"
               @click="selectCoverageSpecies(item.species)"
             >
               {{ item.species }} · 覆盖 {{ item.coverage_pct }}% · 阳性 {{ item.positive_rate_pct }}%

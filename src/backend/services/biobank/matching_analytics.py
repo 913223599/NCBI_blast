@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import io
 import math
+import re
 import statistics
 from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Set, Tuple
 
@@ -376,14 +377,30 @@ def build_matching_matrix(
 
     raw_assays = store.list_assays(panel_id=panel_id, limit=50000)
     pid_filter = {p.strip() for p in (phage_ids or []) if p and p.strip()}
-    species_filter = host_species.strip().lower() if host_species and host_species.strip() else None
+    species_targets = {item.lower() for item in _split_species_filters(host_species)}
+    include_unlabeled = any(item == "未标注种属" for item in _split_species_filters(host_species))
+    species_genera = _species_genus_mapping(raw_assays)
+    species_host_counts: Dict[str, int] = {}
+    host_species_of: Dict[str, str] = {}
+    for assay in raw_assays:
+        host_name = str(assay.get("host_name") or "").strip()
+        if host_name and host_name not in host_species_of:
+            host_species_of[host_name] = _normalize_species_label(assay.get("host_species"))
+    for species_label in host_species_of.values():
+        species_host_counts[species_label] = species_host_counts.get(species_label, 0) + 1
+    available_species = sorted(species_genera.keys())
 
     filtered: List[Dict[str, Any]] = []
     for assay in raw_assays:
         if pid_filter and str(assay.get("phage_sample_id") or "") not in pid_filter:
             continue
-        if species_filter is not None and str(assay.get("host_species") or "").strip().lower() != species_filter:
-            continue
+        if species_targets:
+            raw_species = str(assay.get("host_species") or "").strip().lower()
+            if raw_species:
+                if raw_species not in species_targets:
+                    continue
+            elif not include_unlabeled:
+                continue
         filtered.append(assay)
 
     if not filtered:
@@ -402,6 +419,9 @@ def build_matching_matrix(
             "row_newick": None,
             "col_newick": None,
             "assay_count": 0,
+            "available_species": available_species,
+            "species_genera": species_genera,
+            "species_host_counts": species_host_counts,
         }
 
     # 按时间正序保证 latest 聚合取最后一条
@@ -459,6 +479,9 @@ def build_matching_matrix(
         "row_newick": row_newick,
         "col_newick": col_newick,
         "assay_count": len(filtered),
+        "available_species": available_species,
+        "species_genera": species_genera,
+        "species_host_counts": species_host_counts,
     }
 
 
@@ -546,20 +569,51 @@ def _normalize_species_label(raw: Any) -> str:
     return text if text else "未标注种属"
 
 
+def _split_species_filters(host_species: Optional[str]) -> List[str]:
+    """支持逗号分隔的多物种过滤（前端属/种多选后按种名拼接）。"""
+    if not host_species:
+        return []
+    parts = [str(item).strip() for item in str(host_species).split(",")]
+    return [item for item in parts if item]
+
+
+def _genus_of_host_name(name: Any) -> str:
+    """从宿主编号前缀推导属码（SMBS0001 → SMBS），无编号时归入「其他」。"""
+    match = re.match(r"^([A-Za-z]{2,6})", str(name or "").strip())
+    return match.group(1).upper() if match else "其他"
+
+
+def _species_genus_mapping(assays: Sequence[Mapping[str, Any]]) -> Dict[str, str]:
+    """物种 → 属码映射，取该物种下第一条宿主编号前缀。"""
+    mapping: Dict[str, str] = {}
+    for assay in assays:
+        species = _normalize_species_label(assay.get("host_species"))
+        if species not in mapping:
+            mapping[species] = _genus_of_host_name(assay.get("host_name"))
+    return mapping
+
+
 def filter_assays_by_host_species(
     assays: Sequence[Dict[str, Any]],
     host_species: Optional[str],
 ) -> Tuple[Optional[str], List[Dict[str, Any]]]:
-    """按宿主物种（含“未标注种属”）过滤配型测定列表；空过滤词原样返回。"""
-    cleaned = str(host_species or "").strip() or None
+    """按宿主物种（含“未标注种属”）过滤配型测定列表；支持逗号分隔的多选；空过滤词原样返回。"""
+    targets = _split_species_filters(host_species)
+    cleaned = ",".join(targets) if targets else None
     if cleaned is None:
         return None, list(assays)
-    if cleaned == "未标注种属":
-        return cleaned, [a for a in assays if not str(a.get("host_species") or "").strip()]
-    target_lower = cleaned.lower()
-    return cleaned, [
-        a for a in assays if str(a.get("host_species") or "").strip().lower() == target_lower
-    ]
+    target_lower = {item.lower() for item in targets}
+    include_unlabeled = any(item == "未标注种属" for item in targets)
+    filtered: List[Dict[str, Any]] = []
+    for assay in assays:
+        raw = str(assay.get("host_species") or "").strip()
+        if not raw:
+            if include_unlabeled:
+                filtered.append(assay)
+            continue
+        if raw.lower() in target_lower:
+            filtered.append(assay)
+    return cleaned, filtered
 
 
 def _build_species_breakdown(
@@ -603,9 +657,11 @@ def _build_species_breakdown(
         total_h = len(hosts)
         total_a = len(sp_assays)
         cov_cnt = len(covered_hosts)
+        genus_hint = next((a.get("host_name") for a in sp_assays if a.get("host_name")), None)
         breakdown.append(
             {
                 "species": sp_label,
+                "genus_code": _genus_of_host_name(genus_hint),
                 "total_phages": len(phages),
                 "total_hosts": total_h,
                 "covered_hosts_count": cov_cnt,
@@ -636,11 +692,13 @@ def compute_coverage_and_set_cover(
         min_eop=min_eop,
     )
     cleaned_species, assays = filter_assays_by_host_species(all_assays, host_species)
+    species_genera = {item["species"]: item.get("genus_code") or "其他" for item in species_breakdown}
     if not assays:
         return {
             "panel_id": panel_id,
             "host_species": cleaned_species,
             "available_species": available_species,
+            "species_genera": species_genera,
             "species_breakdown": species_breakdown,
             "min_lysis_score": min_lysis_score,
             "min_eop": min_eop,
@@ -762,6 +820,7 @@ def compute_coverage_and_set_cover(
         "panel_id": panel_id,
         "host_species": cleaned_species,
         "available_species": available_species,
+        "species_genera": species_genera,
         "species_breakdown": species_breakdown,
         "min_lysis_score": min_lysis_score,
         "min_eop": min_eop,

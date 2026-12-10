@@ -217,6 +217,9 @@ export interface MatchingMatrixResponse {
   row_newick: string | null
   col_newick: string | null
   assay_count: number
+  available_species?: string[]
+  species_genera?: Record<string, string>
+  species_host_counts?: Record<string, number>
 }
 
 export interface BatchAssayInput {
@@ -392,6 +395,7 @@ export interface SetCoverStep {
 
 export interface SpeciesCoverageStat {
   species: string
+  genus_code?: string
   total_phages: number
   total_hosts: number
   covered_hosts_count: number
@@ -407,6 +411,7 @@ export interface CoverageReportResponse {
   panel_id: string | null
   host_species?: string | null
   available_species?: string[]
+  species_genera?: Record<string, string>
   species_breakdown?: SpeciesCoverageStat[]
   total_phages: number
   total_hosts: number
