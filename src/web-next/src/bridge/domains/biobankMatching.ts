@@ -591,6 +591,8 @@ export const biobankMatchingDomain = {
     success?: boolean
     experiment_code?: string
     generated_plates?: number
+    saved_plates?: number
+    warning?: string
     plates?: MatchingPlateSummary[]
     error?: string
   }> {

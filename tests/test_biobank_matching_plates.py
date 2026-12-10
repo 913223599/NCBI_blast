@@ -587,3 +587,91 @@ def test_regenerate_refreshes_unread_plate_but_keeps_read_plate(store) -> None:
     kept_ordered = sorted(kept["wells"], key=lambda well: int(well["well_index"]))
     assert kept_ordered[0]["well_label"] == "B2"
     assert kept_ordered[0]["phage_name"] == "P1"
+
+def test_same_name_hosts_generate_separate_plates(store) -> None:
+    """不同宿主记录可以同名：板按 host_strain_id 区分，不能因重名被合并。"""
+    from src.backend.services.biobank.matching_plates import generate_plates
+
+    result = generate_plates(
+        store,
+        store.upsert_panel({"name": "重名宿主实验"})["id"],
+        {
+            "hosts": [
+                {"sample_id": "h1", "name": "同名宿主", "species": "沙门氏菌"},
+                {"sample_id": "h2", "name": "同名宿主", "species": "沙门氏菌"},
+            ],
+            "phages": _phages(["P1"]),
+            "layout": _square_layout(4),
+        },
+    )
+    assert result["generated_plates"] == 2
+    assert result["saved_plates"] == 2
+    assert "warning" not in result
+    host_ids = {plate["host_strain_id"] for plate in result["plates"]}
+    assert host_ids == {"h1", "h2"}
+    plate_nos = {plate["plate_no"] for plate in result["plates"]}
+    assert len(plate_nos) == 2
+
+
+def test_legacy_plate_table_unique_constraint_is_migrated(tmp_path: Path) -> None:
+    """旧库 matching_plates 带 UNIQUE(panel_id, host_name,...) 时，初始化应重建为按宿主 ID 唯一。"""
+    import sqlite3
+
+    from src.backend.services.biobank.matching_store import MatchingStore
+
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE matching_plates (
+            id TEXT PRIMARY KEY,
+            panel_id TEXT NOT NULL,
+            plate_no TEXT NOT NULL,
+            host_strain_id TEXT,
+            host_name TEXT NOT NULL,
+            host_species TEXT,
+            block_index INTEGER NOT NULL DEFAULT 1,
+            replicate_index INTEGER NOT NULL DEFAULT 1,
+            capacity INTEGER NOT NULL DEFAULT 36,
+            layout_json TEXT,
+            orientation_json TEXT,
+            status TEXT NOT NULL DEFAULT 'designed',
+            spotted_at TEXT,
+            read_at TEXT,
+            notes TEXT,
+            created_at TEXT,
+            updated_at TEXT,
+            UNIQUE(panel_id, host_name, block_index, replicate_index)
+        );
+        INSERT INTO matching_plates (id, panel_id, plate_no, host_strain_id, host_name, block_index, replicate_index)
+        VALUES ('plate_old', 'panel_old', 'OLD-01', 'h1', '同名宿主', 1, 1);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = MatchingStore(db_path=db_path)
+    store.create_plates(
+        [
+            {
+                "panel_id": "panel_old",
+                "plate_no": "OLD-02",
+                "host_strain_id": "h2",
+                "host_name": "同名宿主",
+                "block_index": 1,
+                "replicate_index": 1,
+                "capacity": 4,
+                "wells": [
+                    {"well_label": "A1", "well_index": 0, "pos_x": 0.2, "pos_y": 0.2},
+                ],
+            }
+        ]
+    )
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute("SELECT id, host_strain_id FROM matching_plates WHERE panel_id='panel_old'").fetchall()
+    assert {row["host_strain_id"] for row in rows} == {"h1", "h2"}
+    assert len(rows) == 2
+    table_sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='matching_plates'").fetchone()[0]
+    assert "UNIQUE(panel_id, host_name" not in " ".join(table_sql.split())
+    conn.close()

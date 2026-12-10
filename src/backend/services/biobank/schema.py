@@ -307,16 +307,78 @@ def _ensure_matching_plate_schema(cursor: sqlite3.Cursor) -> None:
             notes TEXT,
             layout_locked INTEGER NOT NULL DEFAULT 0,
             created_at TEXT,
-            updated_at TEXT,
-            UNIQUE(panel_id, host_name, block_index, replicate_index)
+            updated_at TEXT
         )
         """
     )
+    # 兼容旧库：早期 UNIQUE(panel_id, host_name, ...) 会让重名宿主在生成板时被静默合并，
+    # 这里重建表改为按 host_strain_id 唯一（缺失时才退回 host_name）。
     cursor.execute("PRAGMA table_info(matching_plates)")
     existing_plate_cols = {row[1] for row in cursor.fetchall()}
     if "layout_locked" not in existing_plate_cols:
         logger.info("Biobank Schema Migration: 为 matching_plates 追加列 layout_locked")
         cursor.execute("ALTER TABLE matching_plates ADD COLUMN layout_locked INTEGER NOT NULL DEFAULT 0")
+    row = cursor.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='matching_plates'"
+    ).fetchone()
+    if row and "UNIQUE(panel_id, host_name" in " ".join((row[0] or "").split()):
+        logger.info("Biobank Schema Migration: 重建 matching_plates 以移除 host_name 唯一约束")
+        cursor.execute("PRAGMA foreign_keys=OFF")
+        cursor.execute("ALTER TABLE matching_plates RENAME TO matching_plates_legacy")
+        cursor.execute(
+            """
+            CREATE TABLE matching_plates (
+                id TEXT PRIMARY KEY,
+                panel_id TEXT NOT NULL,
+                plate_no TEXT NOT NULL,
+                host_strain_id TEXT,
+                host_name TEXT NOT NULL,
+                host_species TEXT,
+                block_index INTEGER NOT NULL DEFAULT 1,
+                replicate_index INTEGER NOT NULL DEFAULT 1,
+                capacity INTEGER NOT NULL DEFAULT 36,
+                layout_json TEXT,
+                orientation_json TEXT,
+                status TEXT NOT NULL DEFAULT 'designed',
+                spotted_at TEXT,
+                read_at TEXT,
+                notes TEXT,
+                layout_locked INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT,
+                updated_at TEXT
+            )
+            """
+        )
+        cursor.execute(
+            """
+            INSERT INTO matching_plates (
+                id, panel_id, plate_no, host_strain_id, host_name, host_species,
+                block_index, replicate_index, capacity, layout_json, orientation_json,
+                status, spotted_at, read_at, notes, layout_locked, created_at, updated_at
+            )
+            SELECT
+                id, panel_id, plate_no, host_strain_id, host_name, host_species,
+                block_index, replicate_index, capacity, layout_json, orientation_json,
+                status, spotted_at, read_at, notes, layout_locked, created_at, updated_at
+            FROM matching_plates_legacy
+            """
+        )
+        cursor.execute("DROP TABLE matching_plates_legacy")
+        cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_mp_host_id_unique
+        ON matching_plates(panel_id, host_strain_id, block_index, replicate_index)
+        WHERE host_strain_id IS NOT NULL AND host_strain_id <> ''
+        """
+    )
+    cursor.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_mp_host_name_unique
+        ON matching_plates(panel_id, host_name, block_index, replicate_index)
+        WHERE host_strain_id IS NULL OR host_strain_id = ''
+        """
+    )
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_mp_panel ON matching_plates(panel_id)")
 
     cursor.execute(

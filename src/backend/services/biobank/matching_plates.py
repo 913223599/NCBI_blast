@@ -262,9 +262,13 @@ def build_plate_specs(
     reps = max(1, _as_int(replicate_count, 1))
     code = _clean_str(experiment_code) or default_experiment_code()
     specs: List[Dict[str, Any]] = []
+    used_host_slugs: set[str] = set()
 
     for host_idx, host in enumerate(hosts):
         host_slug = _host_slug(str(host.get("name") or ""), host_idx + 1)
+        if host_slug in used_host_slugs:
+            host_slug = f"{host_slug}-{host_idx + 1}"
+        used_host_slugs.add(host_slug)
         block_total = math.ceil(len(phages) / usable_capacity) if phages else 0
         for block_idx in range(block_total):
             block = list(phages)[block_idx * usable_capacity : (block_idx + 1) * usable_capacity]
@@ -370,15 +374,21 @@ def generate_plates(store: MatchingStore, panel_id: str, payload: Mapping[str, A
         replicate_count=replicate_count,
         experiment_code=experiment_code,
     )
-    store.create_plates(specs)
+    saved_plate_ids = store.create_plates(specs)
     plates = store.list_plates(panel_id)
-    return {
+    requested = len(specs)
+    saved = len(saved_plate_ids)
+    result: Dict[str, Any] = {
         "success": True,
         "experiment_code": experiment_code,
-        "generated_plates": len(specs),
+        "generated_plates": requested,
+        "saved_plates": saved,
         "plates": plates,
         "total_assigned_wells": sum(int(p.get("assigned_count") or 0) for p in plates),
     }
+    if saved < requested:
+        result["warning"] = f"有 {requested - saved} 块板未落库（可能宿主重名或点位唯一约束冲突），请检查宿主编号"
+    return result
 
 
 def update_wells(store: MatchingStore, plate_id: str, wells: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:

@@ -615,6 +615,26 @@ async function createExperiment(): Promise<void> {
 
 async function handleGenerate(): Promise<void> {
   if (!props.panelId || !canGenerate.value) return
+  // 其他设备可能只加载了部分台账：先核对已选 ID 是否都能在本地记录中找到，避免静默少生成板
+  const missingHosts = selectedHostIds.value.filter((id) => !allHosts.value.some((record) => record.id === id))
+  const missingPhages = selectedPhageIds.value.filter((id) => !allPhages.value.some((record) => record.id === id))
+  if (missingHosts.length > 0 || missingPhages.length > 0) {
+    appStore.showNotification(
+      `有 ${missingHosts.length} 个宿主、${missingPhages.length} 个噬菌体尚未加载，正在重新拉取台账…`,
+      'warning'
+    )
+    await strainStore.initFromDatabase?.(true)
+    await nextTick()
+    const stillMissingHosts = selectedHostIds.value.filter((id) => !allHosts.value.some((record) => record.id === id))
+    const stillMissingPhages = selectedPhageIds.value.filter((id) => !allPhages.value.some((record) => record.id === id))
+    if (stillMissingHosts.length > 0 || stillMissingPhages.length > 0) {
+      appStore.showNotification(
+        `已选样本仍有 ${stillMissingHosts.length} 个宿主、${stillMissingPhages.length} 个噬菌体未找到，已取消生成；请刷新台账后重试`,
+        'error'
+      )
+      return
+    }
+  }
   const hostRecords = allHosts.value.filter((r) => selectedHostIds.value.includes(r.id))
   const phageRecords = allPhages.value.filter((r) => selectedPhageIds.value.includes(r.id))
   generating.value = true
@@ -640,6 +660,9 @@ async function handleGenerate(): Promise<void> {
     if (res?.success === false) {
       appStore.showNotification(res.error || '生成实验板失败', 'error')
       return
+    }
+    if (res?.warning) {
+      appStore.showNotification(res.warning, 'warning')
     }
     const plateCount = Number(res?.generated_plates || res?.plates?.length || 0)
     generatedSummary.value = `已生成 ${plateCount} 块板 · 实验短码 ${res?.experiment_code || experimentCode.value}`

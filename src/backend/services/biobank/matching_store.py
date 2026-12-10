@@ -646,13 +646,23 @@ class MatchingStore:
                     ),
                 )
                 if cursor.rowcount == 0:
-                    existing = conn.execute(
-                        """
-                        SELECT id, layout_locked FROM matching_plates
-                        WHERE panel_id = ? AND host_name = ? AND block_index = ? AND replicate_index = ?
-                        """,
-                        (panel_id, host_name, block_index, replicate_index),
-                    ).fetchone()
+                    host_strain_id = str(_pick(spec, "host_strain_id", "hostStrainId", default="") or "").strip()
+                    if host_strain_id:
+                        existing = conn.execute(
+                            """
+                            SELECT id, layout_locked FROM matching_plates
+                            WHERE panel_id = ? AND host_strain_id = ? AND block_index = ? AND replicate_index = ?
+                            """,
+                            (panel_id, host_strain_id, block_index, replicate_index),
+                        ).fetchone()
+                    else:
+                        existing = conn.execute(
+                            """
+                            SELECT id, layout_locked FROM matching_plates
+                            WHERE panel_id = ? AND host_name = ? AND block_index = ? AND replicate_index = ?
+                            """,
+                            (panel_id, host_name, block_index, replicate_index),
+                        ).fetchone()
                     if existing is not None:
                         existing_id = str(existing["id"])
                         # 尚未录入读数、且点位未被手工调整的板，才按最新设计重建；
