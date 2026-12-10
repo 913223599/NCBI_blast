@@ -191,15 +191,38 @@ describe('PlateReadingBoard', () => {
     expect(wrapper.get('[data-testid="reset-view-btn"]').attributes('disabled')).toBeDefined()
   })
 
-  it('整板录完后按 Enter 进入下一块实验板', async () => {
+  it('整板录完后按 Enter 先提交再进入下一块实验板', async () => {
     setupTwoPlates()
     const wrapper = await mountBoard()
     await wrapper.get('[data-testid="fill-all-negative-btn"]').trigger('click')
     await wrapper.get('[data-testid="plate-board"]').trigger('keydown', { key: 'Enter' })
     await flushPromises()
 
+    // 整板全阴会覆盖 A1 原值，需确认后才提交并进入下一板
+    const dialog = useConfirmDialog()
+    expect(dialog.activeRequest.value?.title).toBe('覆盖已有读数')
+    dialog.settle(true)
+    await flushPromises()
+
+    expect(mockSubmitMatchingPlateReadings).toHaveBeenCalledTimes(1)
     expect(mockGetMatchingPlate).toHaveBeenLastCalledWith('plate_2')
     expect(wrapper.text()).toContain('E0101-01-02-01')
+  })
+
+  it('覆盖确认取消时停留在当前板，不进入下一板', async () => {
+    setupTwoPlates()
+    const wrapper = await mountBoard()
+    await wrapper.get('[data-testid="fill-all-negative-btn"]').trigger('click')
+    await wrapper.get('[data-testid="plate-board"]').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+
+    const dialog = useConfirmDialog()
+    dialog.settle(false)
+    await flushPromises()
+
+    expect(mockSubmitMatchingPlateReadings).not.toHaveBeenCalled()
+    expect(mockGetMatchingPlate).not.toHaveBeenCalledWith('plate_2')
+    expect(wrapper.text()).toContain('E0101-01-01-01')
   })
 
   it('孔位对照表显示孔位对应的噬菌体，判读参照给出六级标准', async () => {

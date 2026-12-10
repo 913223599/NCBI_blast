@@ -475,6 +475,12 @@ async function goNextPlate(): Promise<void> {
     appStore.showNotification('已经是最后一块实验板了', 'info')
     return
   }
+  // 本板还有未提交的改动时先保存，再进入下一板，避免「填完按回车，读数丢了」
+  const hasPending = assignedLabels.value.some((label) => dirty.value.has(label))
+  if (hasPending) {
+    const saved = await submitReadings()
+    if (!saved) return
+  }
   await selectPlate(target.id)
 }
 
@@ -583,12 +589,12 @@ function collectOverwriteConflicts(readings: PlateReadingInput[]): Array<{
   return conflicts
 }
 
-async function submitReadings(): Promise<void> {
-  if (!plate.value) return
+async function submitReadings(): Promise<boolean> {
+  if (!plate.value) return false
   const readings = buildPendingReadings()
   if (readings.length === 0) {
     appStore.showNotification('本板没有新的读数需要提交', 'info')
-    return
+    return true
   }
   const conflicts = collectOverwriteConflicts(readings)
   if (conflicts.length > 0) {
@@ -603,19 +609,19 @@ async function submitReadings(): Promise<void> {
       cancelText: '取消',
       danger: true,
     })
-    if (!confirmed) return
+    if (!confirmed) return false
   }
-  await performSubmit(readings)
+  return await performSubmit(readings)
 }
 
-async function performSubmit(readings: PlateReadingInput[]): Promise<void> {
-  if (!plate.value) return
+async function performSubmit(readings: PlateReadingInput[]): Promise<boolean> {
+  if (!plate.value) return false
   saving.value = true
   try {
     const res = await getBridge().submitMatchingPlateReadings(plate.value.id, readings)
     if (res?.success === false) {
       appStore.showNotification(res.error || '整板读数提交失败', 'error')
-      return
+      return false
     }
     appStore.showNotification(
       `已提交 ${readings.length} 个点位：新增 ${res?.inserted_count ?? 0} 条、更新 ${res?.updated_count ?? 0} 条`,
@@ -623,9 +629,11 @@ async function performSubmit(readings: PlateReadingInput[]): Promise<void> {
     )
     await loadPlates()
     emit('refresh')
+    return true
   } catch (err) {
     logger.error('整板读数提交异常', err)
     appStore.showNotification('整板读数提交失败', 'error')
+    return false
   } finally {
     saving.value = false
   }
@@ -848,7 +856,7 @@ onMounted(() => {
                 data-testid="next-plate-btn"
                 @click="goNextPlate"
               >
-                回车进入下一板 · {{ nextPlate.plate_no }}
+                保存并进入下一板 · {{ nextPlate.plate_no }}
               </button>
               <span v-else class="hint-muted">已是最后一块板</span>
             </div>
@@ -875,7 +883,7 @@ onMounted(() => {
 
             <p class="keyboard-hint">
               点选等级后点击点位即可打点；也可用键盘 <kbd>0</kbd>–<kbd>5</kbd> 给当前点位赋值并自动跳到下一个未读点位，
-              <kbd>Enter</kbd> 跳到下一未读点位（本板录完后 <kbd>Enter</kbd> 进入下一板），<kbd>空格</kbd> 整板全阴，
+              <kbd>Enter</kbd> 跳到下一未读点位（本板录完后 <kbd>Enter</kbd> 保存并进入下一板），<kbd>空格</kbd> 整板全阴，
               <kbd>Ctrl</kbd>+<kbd>Enter</kbd> 提交。
             </p>
 
