@@ -2,9 +2,10 @@ import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { mockGenerateMatchingPlates, mockCreateMatchingPanel } = vi.hoisted(() => ({
+const { mockGenerateMatchingPlates, mockCreateMatchingPanel, mockListMatchingPlates } = vi.hoisted(() => ({
   mockGenerateMatchingPlates: vi.fn(),
   mockCreateMatchingPanel: vi.fn(),
+  mockListMatchingPlates: vi.fn(),
 }))
 
 vi.mock('../../../bridge', () => ({
@@ -12,8 +13,11 @@ vi.mock('../../../bridge', () => ({
   getBridge: () => ({
     generateMatchingPlates: mockGenerateMatchingPlates,
     createMatchingPanel: mockCreateMatchingPanel,
+    listMatchingPlates: mockListMatchingPlates,
   }),
 }))
+
+import { useConfirmDialog } from '../../../composables/useConfirmDialog'
 
 import { useStrainStore } from '../../../stores/strain'
 import ExperimentDesignPanel from '../modules/matching/components/ExperimentDesignPanel.vue'
@@ -49,6 +53,8 @@ describe('ExperimentDesignPanel', () => {
     seedStrainStore()
     mockGenerateMatchingPlates.mockReset()
     mockCreateMatchingPanel.mockReset()
+    mockListMatchingPlates.mockReset()
+    mockListMatchingPlates.mockResolvedValue({ items: [] })
     mockGenerateMatchingPlates.mockResolvedValue({
       success: true,
       experiment_code: 'E1209-01',
@@ -215,6 +221,28 @@ describe('ExperimentDesignPanel', () => {
     const dialog = new DOMWrapper(document.querySelector('[data-testid="plate-order-dialog"]') as HTMLElement)
     expect(dialog.get('[data-testid="order-well-A1"]').text()).toContain('HJV001')
     expect(dialog.get('[data-testid="order-well-A2"]').text()).toContain('HJV002')
+    wrapper.unmount()
+  })
+
+  it('已有实验板时应用新顺序会提示并可直接重新生成', async () => {
+    mockListMatchingPlates.mockResolvedValue({ items: [{ id: 'plate_1' }] })
+    const wrapper = await mountPanel()
+    await wrapper.get('[data-testid="host-candidate-list"]').findAll('input[type="checkbox"]')[0].setValue(true)
+    await wrapper.get('[data-testid="phage-candidate-list"]').findAll('input[type="checkbox"]')[0].setValue(true)
+    await flushPromises()
+
+    await wrapper.get('[data-testid="open-order-dialog"]').trigger('click')
+    await flushPromises()
+    const dialog = new DOMWrapper(document.querySelector('[data-testid="plate-order-dialog"]') as HTMLElement)
+    const confirm = dialog.get('[data-testid="order-confirm-btn"]')
+    await confirm.trigger('click')
+    await flushPromises()
+
+    const confirmDialog = useConfirmDialog()
+    expect(confirmDialog.activeRequest.value?.title).toBe('让新点位顺序生效')
+    confirmDialog.settle(true)
+    await flushPromises()
+    expect(mockGenerateMatchingPlates).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 

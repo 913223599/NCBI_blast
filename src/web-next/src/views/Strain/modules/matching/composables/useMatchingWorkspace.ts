@@ -493,6 +493,20 @@ export function useMatchingWorkspace() {
     }
   }
 
+  async function reloadPanels(): Promise<void> {
+    const bridge = getBridge()
+    try {
+      const res = await bridge.listMatchingPanels()
+      const items = Array.isArray(res?.items) ? res.items : []
+      panels.value = items
+      if (!items.some((item) => item.id === activePanelId.value)) {
+        activePanelId.value = items[0]?.id ?? null
+      }
+    } catch (err) {
+      logger.error('刷新配型面板列表异常', err)
+    }
+  }
+
   async function initWorkspace(): Promise<void> {
     const bridge = getBridge()
     loading.value = true
@@ -1021,6 +1035,7 @@ export function useMatchingWorkspace() {
     resolveResult,
     hasAssayData,
     initWorkspace,
+    reloadPanels,
     refreshWorkspaceData,
     refreshMatrixOnly,
     refreshCoverageOnly,

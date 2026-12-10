@@ -54,6 +54,7 @@ const {
   resolveResult,
   hasAssayData,
   initWorkspace,
+  reloadPanels,
   refreshWorkspaceData,
   refreshCoverageOnly,
   selectPanel,
@@ -152,7 +153,8 @@ function goToCreateMatchingConnector(): void {
 }
 
 function onExperimentGenerated(): void {
-  void refreshWorkspaceData()
+  // 生成后回读面板（layout/顺序/范围已落库），否则再次进入实验设计时拿到的还是旧对象
+  void reloadPanels().then(() => refreshWorkspaceData())
 }
 
 onMounted(() => {

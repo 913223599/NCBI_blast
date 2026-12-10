@@ -9,6 +9,7 @@ import MatchingPlateOrderDialog from './PlateOrderDialog.vue'
 import { getBridge } from '../../../../../bridge'
 import type { MatchingPanel } from '../../../../../bridge/domains/biobankMatching'
 import { useAppStore } from '../../../../../stores/app'
+import { useConfirmDialog } from '../../../../../composables/useConfirmDialog'
 import { useStrainStore } from '../../../../../stores/strain'
 import { createLogger } from '../../../../../utils/logger'
 import {
@@ -38,6 +39,7 @@ const emit = defineEmits<{
 }>()
 
 const appStore = useAppStore()
+const confirmDialog = useConfirmDialog()
 const strainStore = useStrainStore()
 
 const experimentCode = ref('')
@@ -251,10 +253,41 @@ function toggleOrderEditor(): void {
 }
 
 /** 板图编辑器给出的标签顺序与点位几何（含自由摆放/占位孔） */
-function applyPointOrder(payload: { order: string[]; points: PlatePoint[] }): void {
+async function applyPointOrder(payload: { order: string[]; points: PlatePoint[] }): Promise<void> {
   pointOrder.value = payload.order
   layoutOverride.value = payload.points.map((point) => ({ ...point }))
   orderDialogOpen.value = false
+  if (!props.panelId) {
+    appStore.showNotification('点位顺序已应用', 'success')
+    return
+  }
+  let hasPlates = false
+  try {
+    const res = await getBridge().listMatchingPlates(props.panelId)
+    hasPlates = Array.isArray(res?.items) && res.items.length > 0
+  } catch {
+    hasPlates = false
+  }
+  if (!hasPlates) {
+    appStore.showNotification('点位顺序已应用，生成实验板后生效', 'success')
+    return
+  }
+  if (!canGenerate.value) {
+    appStore.showNotification('顺序已应用；补齐宿主/噬菌体范围后重新生成实验板即可生效', 'info')
+    return
+  }
+  const confirmed = await confirmDialog.confirm({
+    title: '让新点位顺序生效',
+    message:
+      '检测到该实验已经生成过实验板。是否立即按新顺序重新生成？已录入读数的板会保留原顺序，避免读数错位。',
+    confirmText: '重新生成',
+    cancelText: '稍后手动生成',
+  })
+  if (!confirmed) {
+    appStore.showNotification('顺序已应用；请点击「生成实验板」使其生效', 'info')
+    return
+  }
+  await handleGenerate()
 }
 
 const defaultOrder = computed(() =>
