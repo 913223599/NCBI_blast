@@ -36,3 +36,5 @@
 
 - 便携版此前写进临时目录的数据无法在重启后找回；升级到本版本后新数据会落到 `%APPDATA%/<产品名>/data/database/strain.db`。
 - 安装版旧库会在首次启动时自动迁移到用户数据目录；迁移前建议先备份安装目录下的 `database/`。
+- 排查「改了代码但界面不变」：`设置 → 系统参数` 顶部会显示「当前页面加载」——`/src/main.ts` 表示跑的是 Vite 开发源（热更新），`assets/index-*.js` 表示跑的是静态构建（需重新构建/重启）；对照 `src/web-next/dist/index.html` 的入口即可判断窗口/浏览器是否加载了同一份代码。
+- 仓库内提供 `scripts/check_runtime.py`：输出仓库提交、dist 入口、运行中的 Electron/Python/8765 端口、所有候选 `strain.db` 的读数计数，便于在出问题的机器上一次性收集信息。

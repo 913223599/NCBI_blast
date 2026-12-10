@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { computed, ref, onMounted } from 'vue'
 import { getBridge } from '../../bridge'
 import type {
   FrontendBuildResult,
@@ -25,6 +25,15 @@ const buildResult = ref<FrontendBuildResult | null>(null)
 const building = ref(false)
 const storageInfo = ref<LocalStorageInfo | null>(null)
 const storageLoading = ref(false)
+
+/** 当前页面实际加载的前端入口（用于确认重启后是否换成了新构建） */
+const loadedBundle = computed(() => {
+  if (typeof document === 'undefined') return ''
+  const script = document.querySelector('script[type="module"][src]') as HTMLScriptElement | null
+  const src = script?.src || ''
+  const match = src.match(/assets\/index-[A-Za-z0-9_-]+\.js/)
+  return match?.[0] ?? src
+})
 
 async function loadStorageInfo() {
   storageLoading.value = true
@@ -139,6 +148,10 @@ onMounted(() => {
       </p>
 
       <div class="build-meta mt-24">
+        <div class="meta-row">
+          <span class="meta-label">当前页面加载</span>
+          <code class="meta-code">{{ loadedBundle || '未知' }}</code>
+        </div>
         <div class="meta-row">
           <span class="meta-label">当前入口文件</span>
           <code class="meta-code">{{ buildStatus?.asset_hash || '未检测到' }}</code>
