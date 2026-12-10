@@ -496,3 +496,39 @@ def test_matching_plate_routes_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyP
         ).status_code
         == 400
     )
+
+def test_placeholder_points_keep_position_but_skip_phage_assignment(store) -> None:
+    """占位孔保留物理位置，但不分配噬菌体，也不占用每板可用点位数。"""
+    from src.backend.services.biobank.matching_plates import generate_plates
+
+    layout = _square_layout(4)
+    layout["points"][1]["placeholder"] = True
+    result = generate_plates(
+        store,
+        store.upsert_panel({"name": "占位孔实验"})["id"],
+        {
+            "hosts": _hosts(["H1"]),
+            "phages": _phages(["P1", "P2", "P3"]),
+            "layout": layout,
+        },
+    )
+    plate = store.get_plate(result["plates"][0]["id"])
+    bound = {well["well_label"]: well["phage_name"] for well in plate["wells"]}
+    assert plate["capacity"] == 4
+    assert bound["A1"] == "P1"
+    assert bound["A2"] is None
+    assert bound["B1"] == "P2"
+    assert bound["B2"] == "P3"
+    assert result["generated_plates"] == 1  # 3 个噬菌体 / 3 个可用点位 = 1 块板
+
+    # 4 个噬菌体 + 1 个占位孔 -> 可用 3 位/板，拆成 2 块
+    many = generate_plates(
+        store,
+        store.upsert_panel({"name": "占位孔分板"})["id"],
+        {
+            "hosts": _hosts(["H1"]),
+            "phages": _phages(["P1", "P2", "P3", "P4"]),
+            "layout": layout,
+        },
+    )
+    assert many["generated_plates"] == 2

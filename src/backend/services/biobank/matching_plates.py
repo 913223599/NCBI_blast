@@ -110,6 +110,7 @@ def normalize_layout(layout: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
                 "col": _as_int(col, -1) if col is not None else None,
                 "x": round(x, 6),
                 "y": round(y, 6),
+                "placeholder": bool(raw.get("placeholder")),
             }
         )
     result: Dict[str, Any] = {"shape": shape, "capacity": len(points), "points": points}
@@ -256,20 +257,27 @@ def build_plate_specs(
     if capacity == 0:
         return []
     order = _order_for_assignment(points, fill_order, layout.get("point_order"))
+    placeholder_count = sum(1 for point in points if point.get("placeholder"))
+    usable_capacity = max(1, capacity - placeholder_count)
     reps = max(1, _as_int(replicate_count, 1))
     code = _clean_str(experiment_code) or default_experiment_code()
     specs: List[Dict[str, Any]] = []
 
     for host_idx, host in enumerate(hosts):
         host_slug = _host_slug(str(host.get("name") or ""), host_idx + 1)
-        block_total = math.ceil(len(phages) / capacity) if phages else 0
+        block_total = math.ceil(len(phages) / usable_capacity) if phages else 0
         for block_idx in range(block_total):
-            block = list(phages)[block_idx * capacity : (block_idx + 1) * capacity]
+            block = list(phages)[block_idx * usable_capacity : (block_idx + 1) * usable_capacity]
             for rep in range(1, reps + 1):
                 wells: List[Dict[str, Any]] = []
-                for pos, idx in enumerate(order):
+                cursor = 0
+                for idx in order:
                     point = points[idx]
-                    bound = block[pos] if pos < len(block) else None
+                    if point.get("placeholder"):
+                        bound = None
+                    else:
+                        bound = block[cursor] if cursor < len(block) else None
+                        cursor += 1
                     wells.append(
                         {
                             "well_label": point["label"],

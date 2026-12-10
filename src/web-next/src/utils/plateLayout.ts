@@ -19,6 +19,8 @@ export interface PlatePoint {
   col: number | null
   x: number
   y: number
+  /** 占位孔：保留物理位置但不分配噬菌体（用于空孔/预留孔） */
+  placeholder?: boolean
 }
 
 export interface PlateLayout {

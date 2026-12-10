@@ -20,6 +20,7 @@ import {
   type DishShape,
   type FillOrder,
   type PlateLayout,
+  type PlatePoint,
 } from '../../../../../utils/plateLayout'
 
 const logger = createLogger('MatchingExperimentDesign')
@@ -57,6 +58,8 @@ const rowCounts = ref<number[]>(buildRowCounts(36))
 const rowCount = ref(rowCounts.value.length)
 const fillOrder = ref<FillOrder>('row')
 const pointOrder = ref<string[] | null>(null)
+/** 板图编辑器返回的点位几何（自由摆放/占位孔）；为空时按行列规则生成 */
+const layoutOverride = ref<PlatePoint[] | null>(null)
 const orderDialogOpen = ref(false)
 const replicateCount = ref(1)
 const generating = ref(false)
@@ -153,11 +156,22 @@ const phageGenusOptions = computed(() => buildGenusGroups(allPhages.value as Rec
 
 const layout = computed<PlateLayout>(() => {
   const base = generateRowLayout(dishShape.value, rowCounts.value)
+  const override = layoutOverride.value
+  let result: PlateLayout =
+    override && override.length
+      ? {
+          ...base,
+          capacity: override.length,
+          points: override.map((point) => ({ ...point })),
+        }
+      : base
   const custom = pointOrder.value
-  if (!custom) return base
-  const labels = new Set(base.points.map((point) => point.label))
-  const filtered = custom.filter((label) => labels.has(label))
-  return filtered.length ? { ...base, point_order: filtered } : base
+  if (custom) {
+    const labels = new Set(result.points.map((point) => point.label))
+    const filtered = custom.filter((label) => labels.has(label))
+    if (filtered.length) result = { ...result, point_order: filtered }
+  }
+  return result
 })
 const layoutWarnings = computed(() => layout.value.warnings)
 const gridSummary = computed(() => {
@@ -234,9 +248,10 @@ function toggleOrderEditor(): void {
   orderDialogOpen.value = true
 }
 
-/** 板图顺序编辑器给出的标签序列 */
-function applyPointOrder(order: string[]): void {
-  pointOrder.value = order
+/** 板图编辑器给出的标签顺序与点位几何（含自由摆放/占位孔） */
+function applyPointOrder(payload: { order: string[]; points: PlatePoint[] }): void {
+  pointOrder.value = payload.order
+  layoutOverride.value = payload.points.map((point) => ({ ...point }))
   orderDialogOpen.value = false
 }
 
@@ -255,12 +270,14 @@ const selectedPhageCodes = computed(() =>
 
 function resetOrder(): void {
   pointOrder.value = null
+  layoutOverride.value = null
 }
 
 watch(
   () => rowCounts.value.join(','),
   () => {
     pointOrder.value = null
+    layoutOverride.value = null
     orderDialogOpen.value = false
   }
 )
@@ -300,6 +317,12 @@ function resetFromPanel(): void {
   )
   if (savedRows) applyRowCounts(savedRows)
   else if (panel?.plate_capacity) applyRowCounts(buildRowCounts(panel.plate_capacity))
+  const savedPoints = (panel?.layout as { points?: PlatePoint[] } | null)?.points
+  if (savedPoints && savedPoints.length) {
+    layoutOverride.value = savedPoints.map((point) => ({ ...point }))
+  } else {
+    layoutOverride.value = null
+  }
   const savedOrder = (panel?.layout as { point_order?: string[] } | null)?.point_order
   pointOrder.value = savedOrder && savedOrder.length ? [...savedOrder] : null
   orderDialogOpen.value = false
@@ -316,6 +339,8 @@ function toggleSelection(list: string[], id: string): string[] {
 
 function onShapeChange(shape: DishShape): void {
   dishShape.value = shape
+  pointOrder.value = null
+  layoutOverride.value = null
   applyRowCounts(buildRowCounts(PLATE_PRESETS[shape][0]?.capacity ?? 24))
 }
 
@@ -944,6 +969,7 @@ watch(
       :default-order="defaultOrder"
       :current-order="pointOrder"
       :phage-sequence="selectedPhageCodes"
+      :allow-layout-editing="true"
       title="板布局与点位顺序"
       @close="orderDialogOpen = false"
       @apply="applyPointOrder"

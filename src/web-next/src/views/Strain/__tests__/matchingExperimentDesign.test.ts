@@ -218,6 +218,30 @@ describe('ExperimentDesignPanel', () => {
     wrapper.unmount()
   })
 
+  it('板图编辑器插入的占位孔会进入生成请求的点位与顺序', async () => {
+    const wrapper = await mountPanel()
+    await wrapper.get('[data-testid="open-order-dialog"]').trigger('click')
+    await flushPromises()
+    const dialog = new DOMWrapper(document.querySelector('[data-testid="plate-order-dialog"]') as HTMLElement)
+    await dialog.get('[data-testid="insert-placeholder-btn"]').trigger('click')
+    await flushPromises()
+    await dialog.get('[data-testid="order-confirm-btn"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="host-candidate-list"]').findAll('input[type="checkbox"]')[0].setValue(true)
+    await wrapper.get('[data-testid="phage-candidate-list"]').findAll('input[type="checkbox"]')[0].setValue(true)
+    await flushPromises()
+    await wrapper.get('[data-testid="generate-plates-btn"]').trigger('click')
+    await flushPromises()
+
+    const payload = mockGenerateMatchingPlates.mock.calls.at(-1)?.[1]
+    const placeholder = payload.layout.points.find((point: { placeholder?: boolean }) => point.placeholder)
+    expect(placeholder).toBeTruthy()
+    expect(payload.layout.point_order).toContain(placeholder.label)
+    expect(payload.layout.points).toHaveLength(37)
+    wrapper.unmount()
+  })
+
   it('未选择实验面板时可直接创建并切换到新实验', async () => {
     const wrapper = await mountPanel(null)
     expect(wrapper.find('[data-testid="create-experiment-card"]').exists()).toBe(true)

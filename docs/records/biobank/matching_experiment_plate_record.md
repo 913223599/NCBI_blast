@@ -134,6 +134,19 @@ Pop-Location
 
 新增/更新用例：`tests/test_biobank_matching_online_plate_sync.py`（回流去重）、`test_biobank_matching_online_sync.py::test_push_blocks_when_remote_contains_other_experiment_rows`（跨实验覆盖拦截）、`matchingPlateReading.test.ts`（覆盖确认/相同值不提示）、`matchingModule.test.ts`（单条编辑覆盖确认）。
 
+## 5.6 迭代 8：板图编辑器三模式拖拽 + 自由摆放 + 占位孔
+
+问题：原板图编辑器只有一种拖拽行为（插入），用户分不清是交换还是插入；也无法把点位摆到空白处、不能预留不点样的空孔。
+
+处理：
+
+1. **显式拖拽模式**（顶部模式条）：`插入`（拖到目标点位左/右，显示蓝色竖线插入标记）、`交换`（拖到点位上，目标显示红圈）、`自由摆放`（拖到画布空白处，显示落点虚影并把该点位坐标改到此处，`row/col` 置空）。
+2. **自由摆放**只改点位坐标、不改顺序；「行优先/列优先/蛇形/重置」仍只改顺序，互不干扰。
+3. **占位孔**：模板模式可「在选中位置插入空孔」「删除选中空孔」；占位孔 `placeholder=true`，保留物理位置但不分配噬菌体，后端 `build_plate_specs` 按「可用点位 = 容量 - 占位孔数」分板并跳过占位孔。
+4. 设计页新增 `layoutOverride`：板图编辑器返回的完整点位（含自由坐标与占位孔）会随实验设计一起落库（`layout_json.points`），重新打开可回显；改行数/板型时清除 override。
+
+新增用例：`tests/plateOrderDialog.test.ts`（插入/交换/自由摆放/占位孔/只读模式 5 例）、设计页占位孔进入生成请求 1 例、后端占位孔跳过分配与分板 1 例。
+
 ## 6. 遗留（阶段 2/3）
 
 - 工作单导出/打印（2.1 暂缓）、扫码带出编号（2.3 暂缓）、旧板号迁移（2.6 暂缓）。

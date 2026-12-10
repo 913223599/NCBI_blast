@@ -1,11 +1,18 @@
 <script setup lang="ts">
 /**
- * PlateOrderDialog - 板布局顺序编辑器
- * 弹出一整张板，拖拽点位到目标位置即可插入；也可选中后输入序号移动。
- * 结果是一串点位标签顺序（point_order），交给后端在建板时依次分配噬菌体。
+ * PlateOrderDialog - 板布局与点位顺序编辑器
+ *
+ * 三种拖拽模式，避免「拖过去到底是交换还是插入」的歧义：
+ * - 插入（默认）：拖到某个点位前/后插入，画布显示插入标记；
+ * - 交换：拖到某个点位上与该点位交换顺序；
+ * - 自由摆放：拖到画布任意空白处，把点位放到该坐标（用于不规则摆位）。
+ *
+ * 模板模式还支持插入/删除「占位孔」（保留位置但不分配噬菌体）。
  */
 import { computed, ref, watch } from 'vue'
-import type { PlateLayout } from '../../../../../utils/plateLayout'
+import type { PlateLayout, PlatePoint } from '../../../../../utils/plateLayout'
+
+type DragMode = 'insert' | 'swap' | 'free'
 
 interface Props {
   open: boolean
@@ -18,6 +25,8 @@ interface Props {
   phageSequence?: string[]
   /** 单板模式：按点位标签显示该点位已绑定的噬菌体编号 */
   phageByLabel?: Record<string, string | null>
+  /** 是否允许改点位几何（自由摆放、插入/删除占位孔） */
+  allowLayoutEditing?: boolean
   title?: string
   confirmText?: string
 }
@@ -26,52 +35,83 @@ const props = withDefaults(defineProps<Props>(), {
   currentOrder: null,
   phageSequence: () => [],
   phageByLabel: () => ({}),
+  allowLayoutEditing: false,
   title: '板布局与点位顺序',
   confirmText: '应用顺序',
 })
 
 const emit = defineEmits<{
   (e: 'close'): void
-  (e: 'apply', order: string[]): void
+  (e: 'apply', payload: { order: string[]; points: PlatePoint[] }): void
 }>()
 
+const canvasRef = ref<HTMLElement | null>(null)
+const points = ref<PlatePoint[]>([])
 const order = ref<string[]>([])
+const mode = ref<DragMode>('insert')
 const dragIndex = ref<number | null>(null)
 const selectedIndex = ref<number | null>(null)
 const moveTo = ref<number | null>(null)
 const hoverIndex = ref<number | null>(null)
+const dropSide = ref<'before' | 'after'>('before')
+const freePreview = ref<{ x: number; y: number } | null>(null)
 
-const points = computed(() => props.layout.points)
+const MODE_OPTIONS: Array<{ value: DragMode; label: string; hint: string }> = [
+  { value: 'insert', label: '插入', hint: '拖到点位前/后插入，其余点位顺延' },
+  { value: 'swap', label: '交换', hint: '拖到点位上，与目标点位交换顺序' },
+  { value: 'free', label: '自由摆放', hint: '拖到画布空白处，把点位放到该位置' },
+]
+
+const activeHint = computed(() => MODE_OPTIONS.find((item) => item.value === mode.value)?.hint ?? '')
+
 const byLabel = computed(() => new Map(points.value.map((point) => [point.label, point])))
 
-const displayOrder = computed(() =>
+/** 按当前顺序排好的点位（画布渲染用） */
+const orderedPoints = computed(() =>
   order.value
     .map((label) => byLabel.value.get(label))
-    .filter((point): point is NonNullable<typeof point> => Boolean(point))
+    .filter((point): point is PlatePoint => Boolean(point))
 )
 
-function initOrder(): void {
+const selectedLabel = computed(() => (selectedIndex.value !== null ? order.value[selectedIndex.value] : ''))
+const selectedPoint = computed(() => (selectedLabel.value ? byLabel.value.get(selectedLabel.value) : undefined))
+
+function initState(): void {
+  points.value = props.layout.points.map((point) => ({ ...point }))
   const labels = points.value.map((point) => point.label)
   const valid = new Set(labels)
   const source = (props.currentOrder && props.currentOrder.length ? props.currentOrder : props.defaultOrder).filter(
     (label) => valid.has(label)
   )
   const seen = new Set(source)
-  const rest = labels.filter((label) => !seen.has(label))
-  order.value = [...source, ...rest]
+  order.value = [...source, ...labels.filter((label) => !seen.has(label))]
   selectedIndex.value = null
   dragIndex.value = null
   moveTo.value = null
   hoverIndex.value = null
+  freePreview.value = null
 }
 
 watch(
   () => props.open,
   (open) => {
-    if (open) initOrder()
+    if (open) initState()
   },
   { immediate: true }
 )
+
+function clamp01(value: number): number {
+  return Math.min(0.97, Math.max(0.03, value))
+}
+
+function pointFromEvent(event: DragEvent | MouseEvent): { x: number; y: number } | null {
+  const rect = canvasRef.value?.getBoundingClientRect()
+  if (!rect || rect.width === 0 || rect.height === 0) return null
+  return {
+    x: clamp01((event.clientX - rect.left) / rect.width),
+    y: clamp01((event.clientY - rect.top) / rect.height),
+  }
+}
 
 function moveItem(from: number, to: number): void {
   if (from === to) return
@@ -83,28 +123,91 @@ function moveItem(from: number, to: number): void {
   order.value = next
 }
 
-function onDrop(targetIndex: number): void {
-  if (dragIndex.value === null) return
-  moveItem(dragIndex.value, targetIndex)
-  dragIndex.value = null
-  hoverIndex.value = null
-}
-
 function onDragStart(index: number): void {
   dragIndex.value = index
   selectedIndex.value = index
+  moveTo.value = index + 1
+}
+
+function onWellDragOver(event: DragEvent, index: number): void {
+  event.preventDefault()
+  hoverIndex.value = index
+  if (mode.value === 'free') {
+    freePreview.value = pointFromEvent(event)
+    return
+  }
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  dropSide.value = event.clientX - rect.left < rect.width / 2 ? 'before' : 'after'
+}
+
+function onWellDrop(event: DragEvent, index: number): void {
+  event.preventDefault()
+  event.stopPropagation()
+  const from = dragIndex.value
+  hoverIndex.value = null
+  dragIndex.value = null
+  if (from === null) return
+  if (mode.value === 'swap') {
+    const next = [...order.value]
+    const a = next[from]
+    const b = next[index]
+    if (a && b) {
+      next[from] = b
+      next[index] = a
+      order.value = next
+      selectedIndex.value = index
+    }
+    return
+  }
+  if (mode.value === 'free') {
+    placePointAt(from, pointFromEvent(event))
+    return
+  }
+  const target = index + (dropSide.value === 'after' ? 1 : 0)
+  moveItem(from, Math.min(order.value.length - 1, Math.max(0, target > from ? target - 1 : target)))
+  selectedIndex.value = Math.min(order.value.length - 1, Math.max(0, target > from ? target - 1 : target))
+}
+
+function onCanvasDragOver(event: DragEvent): void {
+  if (dragIndex.value === null) return
+  event.preventDefault()
+  if (mode.value === 'free') {
+    freePreview.value = pointFromEvent(event)
+  }
+}
+
+function onCanvasDrop(event: DragEvent): void {
+  const from = dragIndex.value
+  if (from === null) return
+  event.preventDefault()
+  event.stopPropagation()
+  if (mode.value === 'free') {
+    placePointAt(from, pointFromEvent(event))
+  } else if (mode.value === 'insert') {
+    // 空白处松手：追加到顺序末尾，并给出明确结果
+    moveItem(from, order.value.length - 1)
+    selectedIndex.value = order.value.length - 1
+  }
+  dragIndex.value = null
+  freePreview.value = null
+}
+
+function placePointAt(orderIndex: number, position: { x: number; y: number } | null): void {
+  if (!position) return
+  const label = order.value[orderIndex]
+  if (!label) return
+  const point = byLabel.value.get(label)
+  if (!point) return
+  point.x = Number(position.x.toFixed(6))
+  point.y = Number(position.y.toFixed(6))
+  point.row = null
+  point.col = null
+  points.value = [...points.value]
 }
 
 function select(index: number): void {
   selectedIndex.value = index
   moveTo.value = index + 1
-}
-
-/** 当前顺序下该点位对应的噬菌体：单板模式按标签取，模板模式按「第几位」取 */
-function phageFor(label: string, index: number): string {
-  const bound = props.phageByLabel[label]
-  if (bound) return bound
-  return props.phageSequence[index] || ''
 }
 
 function moveSelectedTo(): void {
@@ -115,15 +218,15 @@ function moveSelectedTo(): void {
   moveTo.value = target
 }
 
-function applyPreset(mode: 'row' | 'col' | 'serpentine'): void {
+function applyPreset(preset: 'row' | 'col' | 'serpentine'): void {
   const sorted = [...points.value].sort((a, b) => {
     const rowA = a.row ?? 0
     const rowB = b.row ?? 0
-    if (mode === 'col') {
+    if (preset === 'col') {
       return (a.col ?? 0) - (b.col ?? 0) || rowA - rowB
     }
     if (rowA !== rowB) return rowA - rowB
-    const dir = mode === 'serpentine' && rowA % 2 === 1 ? -1 : 1
+    const dir = preset === 'serpentine' && rowA % 2 === 1 ? -1 : 1
     return dir * ((a.col ?? 0) - (b.col ?? 0))
   })
   order.value = sorted.map((point) => point.label)
@@ -137,8 +240,48 @@ function resetOrder(): void {
   order.value = [...props.defaultOrder]
 }
 
+function insertPlaceholder(): void {
+  if (!props.allowLayoutEditing) return
+  const labels = new Set(points.value.map((point) => point.label))
+  let serial = 1
+  while (labels.has(`P${serial}`)) serial += 1
+  const label = `P${serial}`
+  const selected = selectedPoint.value
+  const newPoint: PlatePoint = {
+    label,
+    index: points.value.length,
+    row: null,
+    col: null,
+    x: Number(clamp01((selected?.x ?? 0.5) + 0.04).toFixed(6)),
+    y: Number(clamp01((selected?.y ?? 0.5) + 0.04).toFixed(6)),
+    placeholder: true,
+  }
+  points.value = [...points.value, newPoint]
+  const insertAt = selectedIndex.value === null ? order.value.length : selectedIndex.value + 1
+  const next = [...order.value]
+  next.splice(insertAt, 0, label)
+  order.value = next
+  selectedIndex.value = insertAt
+  moveTo.value = insertAt + 1
+}
+
+function removeSelectedPlaceholder(): void {
+  const point = selectedPoint.value
+  if (!props.allowLayoutEditing || !point?.placeholder) return
+  points.value = points.value.filter((item) => item.label !== point.label)
+  order.value = order.value.filter((label) => label !== point.label)
+  selectedIndex.value = null
+  moveTo.value = null
+}
+
+function phageFor(label: string, orderIndex: number): string {
+  const bound = props.phageByLabel[label]
+  if (bound) return bound
+  return props.phageSequence[orderIndex] || ''
+}
+
 function confirm(): void {
-  emit('apply', [...order.value])
+  emit('apply', { order: [...order.value], points: points.value.map((point) => ({ ...point })) })
 }
 </script>
 
@@ -149,17 +292,39 @@ function confirm(): void {
         <header class="order-header">
           <div>
             <h3>{{ title }}</h3>
-            <p>拖动点位到目标位置即可插入；也可选中点位后输入目标序号。顺序决定「第几个噬菌体分到哪个点位」。</p>
+            <p>先选拖拽模式再拖点位：{{ activeHint }}。顺序决定「第几个噬菌体分到哪个点位」。</p>
           </div>
           <button type="button" class="wb-btn-outline" data-testid="order-close-btn" @click="emit('close')">
             关闭
           </button>
         </header>
 
+        <div class="mode-bar" data-testid="order-mode-bar">
+          <button
+            v-for="option in MODE_OPTIONS"
+            :key="option.value"
+            type="button"
+            class="mode-btn"
+            :class="{ active: mode === option.value }"
+            :data-testid="`order-mode-${option.value}`"
+            @click="mode = option.value"
+          >
+            {{ option.label }}
+          </button>
+          <span class="mode-hint">{{ activeHint }}</span>
+        </div>
+
         <div class="order-body">
-          <div class="order-canvas" :class="layout.shape === 'round' ? 'canvas-round' : 'canvas-square'">
+          <div
+            ref="canvasRef"
+            class="order-canvas"
+            :class="[layout.shape === 'round' ? 'canvas-round' : 'canvas-square', `mode-${mode}`]"
+            data-testid="order-canvas"
+            @dragover="onCanvasDragOver"
+            @drop="onCanvasDrop"
+          >
             <button
-              v-for="(point, idx) in displayOrder"
+              v-for="(point, idx) in orderedPoints"
               :key="point.label"
               type="button"
               class="order-well"
@@ -167,26 +332,36 @@ function confirm(): void {
                 selected: selectedIndex === idx,
                 dragging: dragIndex === idx,
                 hovered: hoverIndex === idx,
+                'drop-before': hoverIndex === idx && dropSide === 'before' && mode === 'insert',
+                'drop-after': hoverIndex === idx && dropSide === 'after' && mode === 'insert',
+                'drop-swap': hoverIndex === idx && mode === 'swap',
+                placeholder: point.placeholder,
               }"
               :style="{ left: `${point.x * 100}%`, top: `${point.y * 100}%` }"
               draggable="true"
               :data-testid="`order-well-${point.label}`"
               @dragstart="onDragStart(idx)"
-              @dragend="dragIndex = null; hoverIndex = null"
-              @dragover.prevent="hoverIndex = idx"
-              @drop.prevent="onDrop(idx)"
+              @dragend="dragIndex = null; hoverIndex = null; freePreview = null"
+              @dragover="onWellDragOver($event, idx)"
+              @drop="onWellDrop($event, idx)"
               @click="select(idx)"
             >
               <span class="order-seq">{{ idx + 1 }}</span>
               <span class="order-label">{{ point.label }}</span>
-              <span v-if="phageFor(point.label, idx)" class="order-phage">
+              <span v-if="point.placeholder" class="order-placeholder">空孔</span>
+              <span v-else-if="phageFor(point.label, idx)" class="order-phage">
                 {{ phageFor(point.label, idx) }}
               </span>
             </button>
+            <span
+              v-if="freePreview"
+              class="free-ghost"
+              :style="{ left: `${freePreview.x * 100}%`, top: `${freePreview.y * 100}%` }"
+            />
           </div>
 
           <aside class="order-side">
-            <p class="order-count">共 {{ order.length }} 个点位</p>
+            <p class="order-count">共 {{ order.length }} 个点位（含占位孔）</p>
 
             <div class="order-presets">
               <button type="button" class="mini-btn" data-testid="order-preset-row" @click="applyPreset('row')">
@@ -209,11 +384,7 @@ function confirm(): void {
             <div class="order-move">
               <label>
                 选中点位
-                <input
-                  :value="selectedIndex !== null ? displayOrder[selectedIndex]?.label ?? '' : ''"
-                  class="wb-input"
-                  readonly
-                />
+                <input :value="selectedLabel" class="wb-input" readonly />
               </label>
               <label>
                 移到第
@@ -239,8 +410,28 @@ function confirm(): void {
               </button>
             </div>
 
+            <div v-if="allowLayoutEditing" class="layout-tools">
+              <button
+                type="button"
+                class="wb-btn-outline"
+                data-testid="insert-placeholder-btn"
+                @click="insertPlaceholder"
+              >
+                在选中位置插入空孔
+              </button>
+              <button
+                type="button"
+                class="wb-btn-outline"
+                data-testid="remove-placeholder-btn"
+                :disabled="!selectedPoint?.placeholder"
+                @click="removeSelectedPlaceholder"
+              >
+                删除选中空孔
+              </button>
+            </div>
+
             <p class="order-hint">
-              提示：拖拽只是「改顺序」，不会移动点位在板上的物理位置；生成后每个宿主/分段都会按该顺序分配噬菌体。
+              提示：插入/交换只改顺序；自由摆放只改点位在板上的位置，不改顺序。占位孔保留位置但不分配噬菌体。
             </p>
           </aside>
         </div>
@@ -269,7 +460,7 @@ function confirm(): void {
 }
 
 .order-shell {
-  width: min(860px, 96vw);
+  width: min(900px, 96vw);
   max-height: 92vh;
   background: #f8fafc;
   border-radius: 10px;
@@ -301,9 +492,41 @@ function confirm(): void {
   color: #64748b;
 }
 
+.mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  background: #ffffff;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.mode-btn {
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  border-radius: 5px;
+  padding: 3px 12px;
+  font-size: 0.74rem;
+  color: #475569;
+  cursor: pointer;
+}
+
+.mode-btn.active {
+  border-color: #2563eb;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-weight: 700;
+}
+
+.mode-hint {
+  margin-left: 6px;
+  font-size: 0.7rem;
+  color: #94a3b8;
+}
+
 .order-body {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 220px;
+  grid-template-columns: minmax(0, 1fr) 230px;
   gap: 14px;
   padding: 14px 16px;
   overflow-y: auto;
@@ -318,6 +541,11 @@ function confirm(): void {
   border-radius: 8px;
 }
 
+.order-canvas.mode-free {
+  border-style: dashed;
+  border-color: #93c5fd;
+}
+
 .order-canvas.canvas-round {
   border-radius: 50%;
 }
@@ -325,8 +553,8 @@ function confirm(): void {
 .order-well {
   position: absolute;
   transform: translate(-50%, -50%);
-  width: clamp(40px, 4.6vw, 54px);
-  height: clamp(40px, 4.6vw, 54px);
+  width: clamp(44px, 5vw, 58px);
+  height: clamp(44px, 5vw, 58px);
   border-radius: 50%;
   border: 1px solid #cbd5e1;
   background: #ffffff;
@@ -357,8 +585,38 @@ function confirm(): void {
   box-shadow: 0 0 0 2px #fde68a;
 }
 
+.order-well.drop-swap {
+  border-color: #dc2626;
+  box-shadow: 0 0 0 2px #fecaca;
+}
+
+.order-well.placeholder {
+  border-style: dashed;
+  background: #f8fafc;
+}
+
+/* 插入位置标记：目标点位左/右侧竖线 */
+.order-well.drop-before::before,
+.order-well.drop-after::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  width: 3px;
+  background: #2563eb;
+  border-radius: 2px;
+}
+
+.order-well.drop-before::before {
+  left: -8px;
+}
+
+.order-well.drop-after::after {
+  right: -8px;
+}
+
 .order-seq {
-  font-size: 0.72rem;
+  font-size: 0.74rem;
   font-weight: 700;
   color: #1d4ed8;
   line-height: 1;
@@ -375,10 +633,27 @@ function confirm(): void {
   font-weight: 600;
   color: #2563eb;
   line-height: 1.1;
-  max-width: 52px;
+  max-width: 54px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.order-placeholder {
+  font-size: 0.5rem;
+  font-weight: 700;
+  color: #b45309;
+  line-height: 1.1;
+}
+
+.free-ghost {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  border: 2px dashed #2563eb;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
 }
 
 .order-side {
@@ -432,6 +707,17 @@ function confirm(): void {
 
 .order-move-input {
   width: 64px;
+}
+
+.layout-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.layout-tools .wb-btn-outline {
+  padding: 3px 8px;
+  font-size: 0.72rem;
 }
 
 .order-hint {

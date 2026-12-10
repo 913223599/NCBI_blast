@@ -214,8 +214,9 @@ function openPlateOrderDialog(): void {
   orderDialogOpen.value = true
 }
 
-/** 板图编辑器应用后：按新顺序重排 draftWells 并保存 */
-async function applyPlateOrder(order: string[]): Promise<void> {
+/** 板图编辑器应用后：按新顺序重排 draftWells 并保存（单板模式不改点位几何） */
+async function applyPlateOrder(payload: { order: string[]; points: PlatePoint[] }): Promise<void> {
+  const order = payload.order
   const byLabel = new Map(draftWells.value.map((well) => [well.well_label, well]))
   const next: MatchingPlateWell[] = []
   for (const label of order) {
