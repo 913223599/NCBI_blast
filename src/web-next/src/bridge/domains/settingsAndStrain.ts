@@ -54,6 +54,20 @@ export interface FrontendBuildResult {
   [key: string]: unknown
 }
 
+export interface LocalStorageInfo {
+  success?: boolean
+  error?: string
+  db_path?: string
+  db_exists?: boolean
+  db_size_bytes?: number
+  panels?: number
+  plates?: number
+  assays_total?: number
+  assays_with_plate?: number
+  last_assay_updated_at?: string | null
+  [key: string]: unknown
+}
+
 export interface DbStatusResponse {
   success?: boolean
   data?: unknown[]
@@ -402,6 +416,10 @@ export const settingsAndStrainDomain = {
 
   async rebuild_frontend() {
     return await apiPost<FrontendBuildResult>('/api/settings/frontend-build', {})
+  },
+
+  async get_storage_info() {
+    return await apiGet<LocalStorageInfo>('/api/settings/storage-info')
   },
 
   async save_selected_model(modelKey: string, callback?: (res: boolean) => void) {

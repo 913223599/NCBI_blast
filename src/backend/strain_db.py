@@ -12,6 +12,15 @@ from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DB_PATH = _PROJECT_ROOT / "database" / "strain.db"
+
+
+def _default_db_path() -> Path:
+    from .db_paths import resolve_default_db_path
+
+    return resolve_default_db_path()
+
 
 def _pick(data: Dict[str, Any], *keys: str, default: Any = None) -> Any:
     """按优先级从字典中提取首个非 None 值。"""
@@ -34,8 +43,8 @@ def _to_int_or_default(value: Any, default: int = 0) -> int:
 
 
 class StrainDBManager:
-    def __init__(self, db_path: str | Path = "database/strain.db") -> None:
-        self.db_path = Path(db_path)
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        self.db_path = Path(db_path) if db_path is not None else _default_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.logger = logging.getLogger(__name__)
         # 按线程隔离缓存数据库连接，避免 FastAPI 线程池跨线程复用 sqlite3.Connection 报错

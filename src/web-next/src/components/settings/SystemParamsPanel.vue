@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import { getBridge } from '../../bridge'
-import type { FrontendBuildResult, FrontendBuildStatus } from '../../bridge/domains/settingsAndStrain'
+import type {
+  FrontendBuildResult,
+  FrontendBuildStatus,
+  LocalStorageInfo,
+} from '../../bridge/domains/settingsAndStrain'
 import { useAppStore } from '../../stores/app'
 import { useConfirmDialog } from '../../composables/useConfirmDialog'
 import HeadlessBrowserPanel from './HeadlessBrowserPanel.vue'
@@ -19,6 +23,19 @@ const lanShareInfo = ref<LanShareInfo | null>(null)
 const buildStatus = ref<FrontendBuildStatus | null>(null)
 const buildResult = ref<FrontendBuildResult | null>(null)
 const building = ref(false)
+const storageInfo = ref<LocalStorageInfo | null>(null)
+const storageLoading = ref(false)
+
+async function loadStorageInfo() {
+  storageLoading.value = true
+  try {
+    storageInfo.value = await getBridge().get_storage_info()
+  } catch {
+    storageInfo.value = null
+  } finally {
+    storageLoading.value = false
+  }
+}
 
 async function loadLanShareInfo() {
   const result = await getBridge().get_lan_share_info()
@@ -75,6 +92,7 @@ function copyToClipboard(text: string) {
 onMounted(() => {
   void loadLanShareInfo()
   void loadBuildStatus()
+  void loadStorageInfo()
 })
 </script>
 
@@ -153,6 +171,42 @@ onMounted(() => {
       <p v-if="building" class="build-hint">正在执行 npm run build，请勿关闭应用…</p>
       <p v-if="buildResult?.error" class="build-warning">{{ buildResult.error }}</p>
       <pre v-if="buildResult?.log" class="build-log">{{ buildResult.log }}</pre>
+    </div>
+
+    <div class="p-card">
+      <h3>本地数据存储</h3>
+      <p class="desc-sm">
+        用于核对读数实际写入的数据库文件。提交整板读数后，「带板溯源测定」条数应随之增加；重启后若仍为 0，说明应用写入的不是这个库。
+      </p>
+
+      <div class="build-meta mt-24">
+        <div class="meta-row">
+          <span class="meta-label">数据库文件</span>
+          <code class="meta-code path">{{ storageInfo?.db_path || '未获取' }}</code>
+        </div>
+        <div class="meta-row">
+          <span class="meta-label">面板 / 实验板</span>
+          <span class="meta-value">{{ storageInfo?.panels ?? '—' }} / {{ storageInfo?.plates ?? '—' }}</span>
+        </div>
+        <div class="meta-row">
+          <span class="meta-label">测定记录</span>
+          <span class="meta-value">
+            {{ storageInfo?.assays_total ?? '—' }} 条（带板溯源 {{ storageInfo?.assays_with_plate ?? '—' }} 条）
+          </span>
+        </div>
+        <div class="meta-row">
+          <span class="meta-label">最后更新</span>
+          <span class="meta-value">{{ storageInfo?.last_assay_updated_at || '—' }}</span>
+        </div>
+      </div>
+
+      <p v-if="storageInfo?.error" class="build-warning">{{ storageInfo.error }}</p>
+
+      <div class="footer-actions mt-24" style="text-align: right;">
+        <button type="button" class="p-btn" :disabled="storageLoading" @click="loadStorageInfo">
+          {{ storageLoading ? '读取中…' : '刷新存储信息' }}
+        </button>
+      </div>
     </div>
 
     <HeadlessBrowserPanel />

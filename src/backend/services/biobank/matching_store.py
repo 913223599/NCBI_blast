@@ -94,11 +94,21 @@ def _deserialize_json_field(raw: Optional[str], *, context: str) -> Any:
         return None
 
 
+_PROJECT_ROOT = Path(__file__).resolve().parents[4]
+DEFAULT_DB_PATH = _PROJECT_ROOT / "database" / "strain.db"
+
+
+def _default_db_path() -> Path:
+    from ...db_paths import resolve_default_db_path
+
+    return resolve_default_db_path()
+
+
 class MatchingStore:
     """基于 strain.db 的配型谱与测定记录持久化仓储。"""
 
-    def __init__(self, db_path: str | Path = "database/strain.db") -> None:
-        self.db_path = Path(db_path)
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        self.db_path = Path(db_path) if db_path is not None else _default_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 

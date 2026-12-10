@@ -851,3 +851,10 @@ async def rebuild_frontend_api(request: Request):
     if client_host not in ("127.0.0.1", "::1", "localhost"):
         raise HTTPException(status_code=403, detail="仅允许在本机触发前端构建")
     return await run_in_threadpool(rebuild_frontend)
+
+@router.get("/api/settings/storage-info")
+async def get_storage_info_api():
+    from fastapi.concurrency import run_in_threadpool
+    from ..services.storage_info import get_local_storage_info
+
+    return await run_in_threadpool(get_local_storage_info)

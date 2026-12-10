@@ -61,6 +61,27 @@ function resolveProjectRoot() {
 
 const PROJECT_ROOT = resolveProjectRoot();
 
+/**
+ * 安装包/便携版把后端放在 resources（便携版还是临时解压目录），
+ * 数据库必须写到稳定的用户数据目录，否则重启后读数会丢。
+ */
+function resolveDataDir() {
+    const envDir = (process.env.BIOSTATION_DATA_DIR || process.env.NCBI_DATA_DIR || '').trim();
+    if (envDir) return envDir;
+    if (app && app.isPackaged && typeof app.getPath === 'function') {
+        const dir = path.join(app.getPath('userData'), 'data');
+        try {
+            fs.mkdirSync(dir, { recursive: true });
+        } catch (err) {
+            console.warn(`[Electron] 创建用户数据目录失败: ${err && err.message ? err.message : err}`);
+        }
+        return dir;
+    }
+    return '';
+}
+
+const DATA_DIR = resolveDataDir();
+
 function loadAppMetadata() {
     const runtimeVersion =
         app && typeof app.getVersion === 'function' ? app.getVersion() : '';
@@ -614,6 +635,7 @@ function startPythonSidecar(sidecarTarget) {
             PYTHONIOENCODING: 'utf-8',
             PYTHONLEGACYWINDOWSSTDIO: 'utf-8',
             PATH: process.env.PATH,
+            ...(DATA_DIR ? { BIOSTATION_DATA_DIR: DATA_DIR } : {}),
         },
         stdio: ['pipe', 'pipe', 'pipe'],
     });
