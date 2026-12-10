@@ -392,16 +392,47 @@ describe('ExperimentDesignPanel', () => {
 
   it('按属码分组并支持整属选中', async () => {
     const wrapper = await mountPanel()
-    const genusSelect = wrapper.get('[data-testid="host-genus-select"]')
-    const optionTexts = genusSelect.findAll('option').map((option) => option.text())
-    expect(optionTexts[0]).toContain('全部属')
-    expect(optionTexts[1]).toContain('KP')
-    expect(optionTexts[1]).toContain('Klebsiella pneumoniae')
+    await wrapper.get('[data-testid="host-genus-select"]').trigger('click')
+    const panel = wrapper.get('[data-testid="host-genus-select-panel"]')
+    expect(panel.text()).toContain('全部属（2）')
+    expect(panel.text()).toContain('KP')
+    expect(panel.text()).toContain('Klebsiella pneumoniae')
 
-    await genusSelect.setValue('KP')
+    await panel.get('[data-testid="host-genus-select-option-KP"]').setValue(true)
     await wrapper.get('[data-testid="select-host-genus-btn"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('2/2')
+    wrapper.unmount()
+  })
+
+  it('同属内可按种细分多选', async () => {
+    const store = useStrainStore()
+    store.records = [
+      ...store.records,
+      {
+        id: 'b3',
+        name: 'KP-103',
+        sampleCode: 'KP-103',
+        species: 'Klebsiella oxytoca',
+        sampleType: 'Bacteria',
+      },
+    ] as never
+    const wrapper = await mountPanel()
+    await wrapper.get('[data-testid="host-genus-select"]').trigger('click')
+    const panel = wrapper.get('[data-testid="host-genus-select-panel"]')
+    await panel.get('[data-testid="host-genus-select-expand-KP"]').trigger('click')
+    await panel.get('[data-testid="host-genus-select-species-Klebsiella oxytoca"]').setValue(true)
+    await flushPromises()
+
+    await wrapper.get('[data-testid="select-host-genus-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('1/3')
+    const checked = wrapper
+      .get('[data-testid="host-candidate-list"]')
+      .findAll('input[type="checkbox"]')
+      .map((box) => (box.element as HTMLInputElement).checked)
+    expect(checked.filter(Boolean)).toHaveLength(1)
+    wrapper.unmount()
   })
 
   it('再次框选已选中的样本可取消选择', async () => {

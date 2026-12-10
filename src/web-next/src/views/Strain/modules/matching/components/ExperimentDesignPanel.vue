@@ -6,6 +6,7 @@
  */
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import MatchingPlateOrderDialog from './PlateOrderDialog.vue'
+import GenusFilterSelect from './GenusFilterSelect.vue'
 import { getBridge } from '../../../../../bridge'
 import type { MatchingPanel } from '../../../../../bridge/domains/biobankMatching'
 import { useAppStore } from '../../../../../stores/app'
@@ -49,8 +50,10 @@ const newExperimentName = ref('')
 const creating = ref(false)
 const hostKeyword = ref('')
 const phageKeyword = ref('')
-const hostGenus = ref('')
-const phageGenus = ref('')
+const hostGenusSel = ref<string[]>([])
+const hostSpeciesSel = ref<string[]>([])
+const phageGenusSel = ref<string[]>([])
+const phageSpeciesSel = ref<string[]>([])
 const hostRange = ref('')
 const phageRange = ref('')
 const selectedHostIds = ref<string[]>([])
@@ -116,15 +119,22 @@ function filterRecords(records: RecordLike[], keyword: string): RecordLike[] {
 }
 
 const hostCandidates = computed(() =>
-  filterRecords(allHosts.value as RecordLike[], hostKeyword.value).filter(
-    (record) => !hostGenus.value || genusOf(record) === hostGenus.value
+  filterRecords(allHosts.value as RecordLike[], hostKeyword.value).filter((record) =>
+    matchesGenusFilter(record, hostGenusSel.value, hostSpeciesSel.value)
   )
 )
 const phageCandidates = computed(() =>
-  filterRecords(allPhages.value as RecordLike[], phageKeyword.value).filter(
-    (record) => !phageGenus.value || genusOf(record) === phageGenus.value
+  filterRecords(allPhages.value as RecordLike[], phageKeyword.value).filter((record) =>
+    matchesGenusFilter(record, phageGenusSel.value, phageSpeciesSel.value)
   )
 )
+
+/** 属/种筛选：选属=整属，选种=仅该种；都为空=全部 */
+function matchesGenusFilter(record: RecordLike, genera: string[], speciesNames: string[]): boolean {
+  if (genera.length === 0 && speciesNames.length === 0) return true
+  if (genera.includes(genusOf(record))) return true
+  return Boolean(record.species && speciesNames.includes(record.species))
+}
 
 /** 属码：优先用台账 codeGenus，其次取编号前缀（SMPS0001 → SMPS、HJBV0001 → HJBV） */
 function genusOf(record: RecordLike): string {
@@ -135,10 +145,15 @@ function genusOf(record: RecordLike): string {
   return match?.[1] ?? '其他'
 }
 
+interface GenusSpeciesCount {
+  name: string
+  count: number
+}
+
 interface GenusGroup {
   code: string
   count: number
-  species: string[]
+  species: GenusSpeciesCount[]
 }
 
 function buildGenusGroups(records: RecordLike[]): GenusGroup[] {
@@ -147,10 +162,16 @@ function buildGenusGroups(records: RecordLike[]): GenusGroup[] {
     const code = genusOf(record)
     const entry = map.get(code) ?? { code, count: 0, species: [] }
     entry.count += 1
-    if (record.species && !entry.species.includes(record.species) && entry.species.length < 2) {
-      entry.species.push(record.species)
+    const speciesName = (record.species || '').trim()
+    if (speciesName) {
+      const existing = entry.species.find((item) => item.name === speciesName)
+      if (existing) existing.count += 1
+      else entry.species.push({ name: speciesName, count: 1 })
     }
     map.set(code, entry)
+  }
+  for (const group of map.values()) {
+    group.species.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
   }
   return [...map.values()].sort((a, b) => a.code.localeCompare(b.code))
 }
@@ -465,15 +486,23 @@ function listEl(kind: 'host' | 'phage'): HTMLElement | null {
 }
 
 function selectGenus(kind: 'host' | 'phage'): void {
-  const code = kind === 'host' ? hostGenus.value : phageGenus.value
-  if (!code) {
-    appStore.showNotification('请先选择属', 'info')
+  const genera = kind === 'host' ? hostGenusSel.value : phageGenusSel.value
+  const speciesNames = kind === 'host' ? hostSpeciesSel.value : phageSpeciesSel.value
+  const pool = (kind === 'host' ? allHosts.value : allPhages.value) as RecordLike[]
+  if (genera.length === 0 && speciesNames.length === 0) {
+    setListSelection(kind, pool.map((record) => record.id))
+    appStore.showNotification(`已选中全部 ${pool.length} 个样本`, 'success')
     return
   }
-  const pool = (kind === 'host' ? allHosts.value : allPhages.value) as RecordLike[]
-  const ids = pool.filter((record) => genusOf(record) === code).map((record) => record.id)
+  const ids = pool.filter((record) => matchesGenusFilter(record, genera, speciesNames)).map((record) => record.id)
+  const hint = [
+    genera.length ? `${genera.join('/')} 属` : '',
+    speciesNames.length ? `${speciesNames.join('/')} 种` : '',
+  ]
+    .filter(Boolean)
+    .join(' + ')
   setListSelection(kind, ids)
-  appStore.showNotification(`已选中 ${code} 属 ${ids.length} 个样本`, 'success')
+  appStore.showNotification(`已选中 ${hint} 的 ${ids.length} 个样本`, 'success')
 }
 
 function onItemClick(kind: 'host' | 'phage', id: string): void {
@@ -679,12 +708,13 @@ watch(
               </span>
             </div>
             <div class="genus-row">
-              <select v-model="hostGenus" class="wb-select genus-select" data-testid="host-genus-select">
-                <option value="">全部属（{{ allHosts.length }}）</option>
-                <option v-for="group in hostGenusOptions" :key="group.code" :value="group.code">
-                  {{ group.code }}{{ group.species.length ? ` · ${group.species.join('/')}` : '' }}（{{ group.count }}）
-                </option>
-              </select>
+              <GenusFilterSelect
+                v-model="hostGenusSel"
+                v-model:species-value="hostSpeciesSel"
+                :genera="hostGenusOptions"
+                :total="allHosts.length"
+                testid="host-genus-select"
+              />
               <button
                 type="button"
                 class="mini-btn"
@@ -748,12 +778,13 @@ watch(
               </span>
             </div>
             <div class="genus-row">
-              <select v-model="phageGenus" class="wb-select genus-select" data-testid="phage-genus-select">
-                <option value="">全部属（{{ allPhages.length }}）</option>
-                <option v-for="group in phageGenusOptions" :key="group.code" :value="group.code">
-                  {{ group.code }}{{ group.species.length ? ` · ${group.species.join('/')}` : '' }}（{{ group.count }}）
-                </option>
-              </select>
+              <GenusFilterSelect
+                v-model="phageGenusSel"
+                v-model:species-value="phageSpeciesSel"
+                :genera="phageGenusOptions"
+                :total="allPhages.length"
+                testid="phage-genus-select"
+              />
               <button
                 type="button"
                 class="mini-btn"
