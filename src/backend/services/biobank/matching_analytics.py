@@ -428,10 +428,20 @@ def build_matching_matrix(
     filtered.sort(key=lambda a: (str(a.get("updated_at") or ""), str(a.get("created_at") or ""), str(a.get("id") or "")))
 
     row_ids, pid_to_label = _resolve_phage_labels(filtered, store)
+    col_ids, col_labels, col_groups, col_index = _resolve_host_columns(filtered)
+
+    # 非聚类时按编号自然顺序展示（SMPS0002 在 SMPS0010 之前），聚类时保留 UPGMA 顺序
+    if not cluster_rows:
+        row_ids = sorted(row_ids, key=lambda pid: _natural_sort_key(pid_to_label.get(pid, pid)))
+    if not cluster_cols:
+        columns = list(zip(col_ids, col_labels, col_groups))
+        columns.sort(key=lambda item: _natural_sort_key(item[1]))
+        col_ids = [item[0] for item in columns]
+        col_labels = [item[1] for item in columns]
+        col_groups = [item[2] for item in columns]
     row_labels = [pid_to_label[pid] for pid in row_ids]
     row_index = {pid: idx for idx, pid in enumerate(row_ids)}
-
-    col_ids, col_labels, col_groups, col_index = _resolve_host_columns(filtered)
+    col_index = {str(label).strip(): idx for idx, label in enumerate(col_labels)}
 
     buckets: List[List[List[Dict[str, Any]]]] = [[[] for _ in col_labels] for _ in row_ids]
     for assay in filtered:
@@ -581,6 +591,17 @@ def _genus_of_host_name(name: Any) -> str:
     """从宿主编号前缀推导属码（SMBS0001 → SMBS），无编号时归入「其他」。"""
     match = re.match(r"^([A-Za-z]{2,6})", str(name or "").strip())
     return match.group(1).upper() if match else "其他"
+
+
+def _natural_sort_key(value: Any) -> List[Tuple[int, Any]]:
+    """编号自然排序键：SMPS0002 < SMPS0010；非数字片段按小写字符串比较。"""
+    parts = re.split(r"(\d+)", str(value or ""))
+    key: List[Tuple[int, Any]] = []
+    for part in parts:
+        if not part:
+            continue
+        key.append((1, int(part)) if part.isdigit() else (0, part.lower()))
+    return key
 
 
 def _species_genus_mapping(assays: Sequence[Mapping[str, Any]]) -> Dict[str, str]:
