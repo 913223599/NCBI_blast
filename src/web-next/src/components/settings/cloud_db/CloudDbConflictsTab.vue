@@ -32,10 +32,34 @@ const { t } = useI18n()
         <div class="cloud-outbox-stat">
           <span class="cloud-diag-label">{{ t('cloud_db.sync_stat_pending') }}</span>
           <span class="cloud-outbox-num">{{ ctx.syncStatus.value?.outbox_counts?.pending ?? 0 }}</span>
+          <span
+            v-if="ctx.syncStatus.value?.by_target"
+            class="cloud-outbox-sub"
+            data-testid="outbox-split-pending"
+          >
+            {{
+              t('cloud_db.sync_stat_by_target', {
+                bacterial: ctx.syncStatus.value?.by_target?.bacterial?.pending ?? 0,
+                viral: ctx.syncStatus.value?.by_target?.viral?.pending ?? 0,
+              })
+            }}
+          </span>
         </div>
         <div class="cloud-outbox-stat">
           <span class="cloud-diag-label">{{ t('cloud_db.sync_stat_pushed') }}</span>
           <span class="cloud-outbox-num ok">{{ ctx.syncStatus.value?.outbox_counts?.pushed ?? 0 }}</span>
+          <span
+            v-if="ctx.syncStatus.value?.by_target"
+            class="cloud-outbox-sub"
+            data-testid="outbox-split-pushed"
+          >
+            {{
+              t('cloud_db.sync_stat_by_target', {
+                bacterial: ctx.syncStatus.value?.by_target?.bacterial?.pushed ?? 0,
+                viral: ctx.syncStatus.value?.by_target?.viral?.pushed ?? 0,
+              })
+            }}
+          </span>
         </div>
         <div class="cloud-outbox-stat">
           <span class="cloud-diag-label">{{ t('cloud_db.sync_stat_conflict') }}</span>
@@ -45,10 +69,34 @@ const { t } = useI18n()
               {{ t('cloud_db.sync_open_conflicts_badge', { count: ctx.openConflictCount.value }) }}
             </span>
           </div>
+          <span
+            v-if="ctx.syncStatus.value?.by_target"
+            class="cloud-outbox-sub"
+            data-testid="outbox-split-conflict"
+          >
+            {{
+              t('cloud_db.sync_stat_by_target', {
+                bacterial: ctx.syncStatus.value?.by_target?.bacterial?.conflict ?? 0,
+                viral: ctx.syncStatus.value?.by_target?.viral?.conflict ?? 0,
+              })
+            }}
+          </span>
         </div>
         <div class="cloud-outbox-stat">
           <span class="cloud-diag-label">{{ t('cloud_db.sync_stat_failed') }}</span>
           <span class="cloud-outbox-num fail">{{ ctx.syncStatus.value?.outbox_counts?.failed ?? 0 }}</span>
+          <span
+            v-if="ctx.syncStatus.value?.by_target"
+            class="cloud-outbox-sub"
+            data-testid="outbox-split-failed"
+          >
+            {{
+              t('cloud_db.sync_stat_by_target', {
+                bacterial: ctx.syncStatus.value?.by_target?.bacterial?.failed ?? 0,
+                viral: ctx.syncStatus.value?.by_target?.viral?.failed ?? 0,
+              })
+            }}
+          </span>
         </div>
       </div>
     </section>

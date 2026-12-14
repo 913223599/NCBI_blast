@@ -1145,6 +1145,10 @@ describe('CloudDbPanel 4-Tab 模块化云端数据库设置面板', () => {
       sync_enabled: true,
       device_id: 'dev-03',
       outbox_counts: { pending: 1, pushed: 50, conflict: 2, failed: 0, total: 53 },
+      by_target: {
+        bacterial: { pending: 1, pushed: 20, conflict: 2, failed: 0, total: 23 },
+        viral: { pending: 0, pushed: 30, conflict: 0, failed: 0, total: 30 },
+      },
       open_conflict_count: 2,
       conflicts: [
         {
@@ -1187,6 +1191,11 @@ describe('CloudDbPanel 4-Tab 模块化云端数据库设置面板', () => {
 
     expect(wrapper.find('[data-testid="cloud-db-tab-conflicts-badge"]').text()).toBe('2')
     await wrapper.find('[data-testid="cloud-db-tab-conflicts"]').trigger('click')
+
+    expect(wrapper.find('[data-testid="outbox-split-pending"]').text()).toContain('1')
+    expect(wrapper.find('[data-testid="outbox-split-pending"]').text()).toContain('0')
+    expect(wrapper.find('[data-testid="outbox-split-pushed"]').text()).toContain('20')
+    expect(wrapper.find('[data-testid="outbox-split-pushed"]').text()).toContain('30')
 
     const cursorsTable = wrapper.find('[data-testid="pull-cursors-table"]')
     expect(cursorsTable.exists()).toBe(true)

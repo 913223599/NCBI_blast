@@ -563,6 +563,12 @@
   color: #b91c1c;
 }
 
+.cloud-outbox-sub {
+  font-size: 0.72rem;
+  color: #64748b;
+  margin-top: 2px;
+}
+
 .cloud-outbox-conflict-row {
   display: flex;
   align-items: center;
