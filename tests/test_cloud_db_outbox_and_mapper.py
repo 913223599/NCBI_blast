@@ -1406,3 +1406,103 @@ def test_viral_host_strain_code_only_accepts_formal_bacterial_codes(tmp_path: Pa
     assert v_map["vir_formal"]["host_strain_code"] == "QDBA0153"
     assert v_map["vir_formal"]["host_strain_id"] == "bac_ok"
 
+
+def test_row_mapper_filters_orphan_plates_and_purge_cleans_local_and_outbox(tmp_path: Path) -> None:
+    """孤儿实验板/孔禁止被快照映射提取；purge_orphan_plates_and_wells 清理本地孤儿并按推送状态精准处理 Outbox。"""
+    from src.backend.services.biobank.matching_plates import generate_plates
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.services.cloud_db import outbox_store
+    from src.backend.services.cloud_db.row_mapper import extract_local_rows_for_target
+
+    strain_db = tmp_path / "strain.db"
+    seq_db = tmp_path / "seq.db"
+    with sqlite3.connect(seq_db) as conn:
+        conn.execute("CREATE TABLE sequences (id TEXT PRIMARY KEY)")
+        conn.commit()
+
+    store = MatchingStore(db_path=strain_db)
+    valid_panel = store.upsert_panel({"name": "有效面板"})
+    orphan_panel = store.upsert_panel({"name": "将被直接抹除的旧面板"})
+    layout = {
+        "shape": "square",
+        "points": [
+            {"label": "A1", "index": 0, "row": 0, "col": 0, "x": 0.25, "y": 0.25},
+            {"label": "A2", "index": 1, "row": 0, "col": 1, "x": 0.75, "y": 0.25},
+        ],
+    }
+    valid_gen = generate_plates(
+        store,
+        valid_panel["id"],
+        {"hosts": [{"id": "h1", "name": "H1"}], "phages": [{"id": "p1", "name": "P1"}], "layout": layout},
+    )
+    orphan_gen = generate_plates(
+        store,
+        orphan_panel["id"],
+        {"hosts": [{"id": "h2", "name": "H2"}], "phages": [{"id": "p2", "name": "P2"}], "layout": layout},
+    )
+    valid_plate_id = valid_gen["plates"][0]["id"]
+    orphan_plate_id = orphan_gen["plates"][0]["id"]
+
+    # 模拟旧版遗留：直接删掉 orphan_panel 但留下孤儿板/孔；其中孤儿板与第 1 个孔模拟已推送，第 2 个孔仍 pending
+    with sqlite3.connect(strain_db) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("DELETE FROM matching_panels WHERE id = ?", (orphan_panel["id"],))
+        orphan_wells = [
+            str(r["id"])
+            for r in conn.execute(
+                "SELECT id FROM matching_plate_wells WHERE plate_id = ? ORDER BY well_index ASC",
+                (orphan_plate_id,),
+            ).fetchall()
+        ]
+        assert len(orphan_wells) == 2
+        conn.execute(
+            "UPDATE sync_outbox SET status = 'pushed' WHERE table_name = 'matching_plates' AND entity_id = ?",
+            (orphan_plate_id,),
+        )
+        conn.execute(
+            "UPDATE sync_outbox SET status = 'pushed' WHERE table_name = 'matching_plate_wells' AND entity_id = ?",
+            (orphan_wells[0],),
+        )
+        conn.execute(
+            "UPDATE sync_outbox SET status = 'pending' WHERE table_name = 'matching_plate_wells' AND entity_id = ?",
+            (orphan_wells[1],),
+        )
+        conn.commit()
+
+    # 1. row_mapper 源头防呆：只提取有效面板名下的板与孔，彻底忽略孤儿
+    extracted = extract_local_rows_for_target("viral", strain_db_path=strain_db, sequences_db_path=seq_db)
+    assert [p["id"] for p in extracted["matching_plates"]] == [valid_plate_id]
+    assert all(w["plate_id"] == valid_plate_id for w in extracted["matching_plate_wells"])
+    assert len(extracted["matching_plate_wells"]) == 2
+
+    # 2. purge_orphan_plates_and_wells：删除孤儿、撤单未推 pending、仅为已推上云端的孤儿写 delete 墓碑
+    summary = store.purge_orphan_plates_and_wells()
+    assert summary["deleted_plates"] == 1
+    assert summary["deleted_wells"] == 2
+    assert summary["cancelled_outbox_rows"] >= 1
+    assert summary["cloud_delete_plates"] == 1
+    assert summary["cloud_delete_wells"] == 1
+
+    with sqlite3.connect(strain_db) as conn:
+        conn.row_factory = sqlite3.Row
+        rem_plates = [r["id"] for r in conn.execute("SELECT id FROM matching_plates").fetchall()]
+        assert rem_plates == [valid_plate_id]
+        pending_rows = conn.execute(
+            "SELECT table_name, entity_id, operation FROM sync_outbox WHERE db_target = 'viral' AND status = 'pending'"
+        ).fetchall()
+        # 未曾推过的第 2 个孤儿孔不再留在 pending 中
+        assert not any(r["entity_id"] == orphan_wells[1] for r in pending_rows)
+        # 曾推过的孤儿板和第 1 个孤儿孔均生成了 delete 墓碑
+        assert any(
+            r["table_name"] == "matching_plates" and r["entity_id"] == orphan_plate_id and r["operation"] == "delete"
+            for r in pending_rows
+        )
+        assert any(
+            r["table_name"] == "matching_plate_wells"
+            and r["entity_id"] == orphan_wells[0]
+            and r["operation"] == "delete"
+            for r in pending_rows
+        )
+    assert outbox_store.count_pending_outbox("viral", db_path=strain_db) >= 2
+
+

@@ -540,6 +540,163 @@ class MatchingStore:
             write_hooks.emit_after_commit(targets)
         return deleted
 
+    @staticmethod
+    def _query_pushed_outbox_entities(
+        conn: sqlite3.Connection,
+        table_name: str,
+        entity_ids: Sequence[str],
+    ) -> set[str]:
+        pushed: set[str] = set()
+        if not entity_ids:
+            return pushed
+        for idx in range(0, len(entity_ids), 400):
+            batch = list(entity_ids[idx : idx + 400])
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"""
+                SELECT DISTINCT entity_id
+                FROM sync_outbox
+                WHERE db_target = 'viral'
+                  AND table_name = ?
+                  AND status = 'pushed'
+                  AND entity_id IN ({placeholders})
+                """,
+                (table_name, *batch),
+            ).fetchall()
+            for r in rows:
+                pushed.add(str(r[0]))
+        return pushed
+
+    @staticmethod
+    def _delete_unsent_outbox_entities(
+        conn: sqlite3.Connection,
+        table_name: str,
+        entity_ids: Sequence[str],
+    ) -> int:
+        deleted = 0
+        if not entity_ids:
+            return 0
+        for idx in range(0, len(entity_ids), 400):
+            batch = list(entity_ids[idx : idx + 400])
+            placeholders = ",".join("?" for _ in batch)
+            cur = conn.execute(
+                f"""
+                DELETE FROM sync_outbox
+                WHERE db_target = 'viral'
+                  AND table_name = ?
+                  AND status IN ('pending', 'failed')
+                  AND entity_id IN ({placeholders})
+                """,
+                (table_name, *batch),
+            )
+            deleted += int(cur.rowcount or 0)
+        return deleted
+
+    def purge_orphan_plates_and_wells(self, *, emit_cloud_deletes: bool = True) -> Dict[str, int]:
+        """清理所属 panel_id 已不存在的孤儿实验板与孤儿点位，撤单未推 Outbox 并对已推孤儿写出云端软删墓碑。"""
+        now = datetime.now().isoformat()
+        with closing(self._connect()) as conn:
+            orphan_plate_ids = [
+                str(r["id"])
+                for r in conn.execute(
+                    """
+                    SELECT id FROM matching_plates
+                    WHERE COALESCE(TRIM(panel_id), '') = ''
+                       OR panel_id NOT IN (SELECT id FROM matching_panels)
+                    """
+                ).fetchall()
+            ]
+            orphan_well_ids = [
+                str(r["id"])
+                for r in conn.execute(
+                    """
+                    SELECT id FROM matching_plate_wells
+                    WHERE COALESCE(TRIM(plate_id), '') = ''
+                       OR plate_id NOT IN (
+                           SELECT id FROM matching_plates
+                           WHERE panel_id IN (SELECT id FROM matching_panels)
+                       )
+                    """
+                ).fetchall()
+            ]
+
+            if not orphan_plate_ids and not orphan_well_ids:
+                return {
+                    "deleted_plates": 0,
+                    "deleted_wells": 0,
+                    "detached_assays": 0,
+                    "cancelled_outbox_rows": 0,
+                    "cloud_delete_plates": 0,
+                    "cloud_delete_wells": 0,
+                }
+
+            detached_assays = 0
+            for idx in range(0, len(orphan_plate_ids), 400):
+                batch = orphan_plate_ids[idx : idx + 400]
+                placeholders = ",".join("?" for _ in batch)
+                cur = conn.execute(
+                    f"""
+                    UPDATE phage_host_assays
+                    SET plate_id = NULL, well_label = NULL, updated_at = ?
+                    WHERE plate_id IN ({placeholders})
+                    """,
+                    (now, *batch),
+                )
+                detached_assays += int(cur.rowcount or 0)
+
+            for idx in range(0, len(orphan_well_ids), 400):
+                batch = orphan_well_ids[idx : idx + 400]
+                placeholders = ",".join("?" for _ in batch)
+                conn.execute(f"DELETE FROM matching_plate_wells WHERE id IN ({placeholders})", batch)
+
+            for idx in range(0, len(orphan_plate_ids), 400):
+                batch = orphan_plate_ids[idx : idx + 400]
+                placeholders = ",".join("?" for _ in batch)
+                conn.execute(f"DELETE FROM matching_plates WHERE id IN ({placeholders})", batch)
+
+            existing_tables = {
+                str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            cancelled_outbox_rows = 0
+            cloud_delete_plates = 0
+            cloud_delete_wells = 0
+            targets: List[str] = []
+
+            if "sync_outbox" in existing_tables:
+                pushed_wells = self._query_pushed_outbox_entities(conn, "matching_plate_wells", orphan_well_ids)
+                pushed_plates = self._query_pushed_outbox_entities(conn, "matching_plates", orphan_plate_ids)
+                cancelled_outbox_rows += self._delete_unsent_outbox_entities(
+                    conn, "matching_plate_wells", orphan_well_ids
+                )
+                cancelled_outbox_rows += self._delete_unsent_outbox_entities(
+                    conn, "matching_plates", orphan_plate_ids
+                )
+                if emit_cloud_deletes and (pushed_wells or pushed_plates):
+                    from src.backend.services.cloud_db import write_hooks
+
+                    for wid in sorted(pushed_wells):
+                        targets.extend(write_hooks.record_plate_well_delete_in_tx(conn, wid))
+                        cloud_delete_wells += 1
+                    for pid in sorted(pushed_plates):
+                        targets.extend(write_hooks.record_plate_delete_in_tx(conn, pid))
+                        cloud_delete_plates += 1
+
+            conn.commit()
+
+        if targets:
+            from src.backend.services.cloud_db import write_hooks
+
+            write_hooks.emit_after_commit(targets)
+
+        return {
+            "deleted_plates": len(orphan_plate_ids),
+            "deleted_wells": len(orphan_well_ids),
+            "detached_assays": detached_assays,
+            "cancelled_outbox_rows": cancelled_outbox_rows,
+            "cloud_delete_plates": cloud_delete_plates,
+            "cloud_delete_wells": cloud_delete_wells,
+        }
+
     # ─── 配型实验板与点位 (matching_plates / matching_plate_wells) ────
 
     @staticmethod

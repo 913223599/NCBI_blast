@@ -1110,14 +1110,22 @@ def _extract_viral_matching(
                 }
             )
 
+    valid_panel_ids = {str(p["id"]) for p in panels}
+    has_panels_table = "matching_panels" in tables
+
     plates: List[Dict[str, Any]] = []
+    valid_plate_ids: set[str] = set()
     if "matching_plates" in tables:
         for raw in conn.execute("SELECT * FROM matching_plates").fetchall():
             r = _row_dict(raw)
+            plate_panel_id = str(r.get("panel_id") or "")
+            if has_panels_table and plate_panel_id not in valid_panel_ids:
+                continue
+            valid_plate_ids.add(str(r["id"]))
             plates.append(
                 {
                     "id": r["id"],
-                    "panel_id": r.get("panel_id") or "",
+                    "panel_id": plate_panel_id,
                     "plate_no": r.get("plate_no") or "",
                     "host_strain_id": r.get("host_strain_id"),
                     "host_name": r.get("host_name") or "",
@@ -1140,13 +1148,17 @@ def _extract_viral_matching(
             )
 
     wells: List[Dict[str, Any]] = []
+    has_plates_table = "matching_plates" in tables
     if "matching_plate_wells" in tables:
         for raw in conn.execute("SELECT * FROM matching_plate_wells").fetchall():
             r = _row_dict(raw)
+            well_plate_id = str(r.get("plate_id") or "")
+            if has_plates_table and well_plate_id not in valid_plate_ids:
+                continue
             wells.append(
                 {
                     "id": r["id"],
-                    "plate_id": r.get("plate_id") or "",
+                    "plate_id": well_plate_id,
                     "well_label": r.get("well_label") or "",
                     "well_index": int(r.get("well_index") or 0),
                     "row": r.get("row"),
