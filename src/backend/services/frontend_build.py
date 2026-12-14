@@ -88,6 +88,7 @@ def rebuild_frontend(timeout_seconds: int = 900) -> Dict[str, Any]:
         return {"success": False, "error": "已有构建任务在进行，请稍候再试。"}
 
     started = time.time()
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run(
             [npm, "run", "build"],
@@ -98,6 +99,7 @@ def rebuild_frontend(timeout_seconds: int = 900) -> Dict[str, Any]:
             errors="replace",
             shell=False,
             timeout=max(60, int(timeout_seconds)),
+            creationflags=creationflags,
         )
         raw_output = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
         log_lines = raw_output.splitlines()[-MAX_LOG_LINES:]

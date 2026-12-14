@@ -58,11 +58,20 @@ def test_rebuild_frontend_success_and_failure(monkeypatch, tmp_path: Path) -> No
     monkeypatch.setattr(fb, "_find_npm", lambda: "npm")
     monkeypatch.setattr(fb, "_resolve_dist_dir", lambda: dist_dir)
 
-    monkeypatch.setattr(fb.subprocess, "run", lambda *a, **k: _FakeProc(0, "vite build done", ""))
+    captured_kwargs: dict = {}
+
+    def _fake_run(*args, **kwargs):
+        del args
+        captured_kwargs.update(kwargs)
+        return _FakeProc(0, "vite build done", "")
+
+    monkeypatch.setattr(fb.subprocess, "run", _fake_run)
     result = fb.rebuild_frontend()
     assert result["success"] is True
     assert result["asset_hash"] == "assets/index-NEW999.js"
     assert "vite build done" in result["log"]
+    if sys.platform == "win32":
+        assert captured_kwargs.get("creationflags") == getattr(fb.subprocess, "CREATE_NO_WINDOW", 0)
 
     monkeypatch.setattr(fb.subprocess, "run", lambda *a, **k: _FakeProc(2, "", "type error"))
     failed = fb.rebuild_frontend()

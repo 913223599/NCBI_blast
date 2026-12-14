@@ -8,7 +8,10 @@ import type {
 } from '../../bridge/domains/settingsAndStrain'
 import { useAppStore } from '../../stores/app'
 import { useConfirmDialog } from '../../composables/useConfirmDialog'
+import { createLogger } from '../../utils/logger'
 import HeadlessBrowserPanel from './HeadlessBrowserPanel.vue'
+
+const logger = createLogger('SystemParamsPanel')
 
 interface LanShareInfo {
   enabled?: boolean
@@ -35,11 +38,18 @@ const loadedBundle = computed(() => {
   return match?.[0] ?? src
 })
 
+const isRemoteClient = computed(() => {
+  if (typeof window === 'undefined') return false
+  const host = (window.location.hostname || '').toLowerCase().replace(/^\[|\]$/g, '')
+  return Boolean(host) && !['127.0.0.1', 'localhost', '::1', '0.0.0.0'].includes(host)
+})
+
 async function loadStorageInfo() {
   storageLoading.value = true
   try {
     storageInfo.value = await getBridge().get_storage_info()
-  } catch {
+  } catch (err) {
+    logger.warn('读取本地存储诊断信息失败', err)
     storageInfo.value = null
   } finally {
     storageLoading.value = false
@@ -57,12 +67,17 @@ async function loadLanShareInfo() {
 async function loadBuildStatus() {
   try {
     buildStatus.value = await getBridge().get_frontend_build_status()
-  } catch {
+  } catch (err) {
+    logger.warn('读取前端构建状态失败', err)
     buildStatus.value = null
   }
 }
 
 async function rebuildFrontend() {
+  if (isRemoteClient.value) {
+    appStore.showNotification('仅允许在本机桌面端或本机浏览器触发前端重建', 'warning')
+    return
+  }
   const confirmed = await confirmDialog.confirm({
     title: '重新构建前端',
     message:
@@ -82,6 +97,11 @@ async function rebuildFrontend() {
       appStore.showNotification(res?.error || '前端构建失败', 'error')
     }
     await loadBuildStatus()
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '前端构建请求失败'
+    logger.error('触发前端重建异常', err)
+    buildResult.value = { success: false, error: msg }
+    appStore.showNotification(msg, 'error')
   } finally {
     building.value = false
   }
@@ -92,10 +112,26 @@ async function saveLanSettings() {
   if (result.success) appStore.showNotification('系统参数已同步保存', 'success')
 }
 
-function copyToClipboard(text: string) {
-  navigator.clipboard.writeText(text).then(() => {
+async function copyToClipboard(text: string) {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text)
+    } else {
+      const textarea = document.createElement('textarea')
+      textarea.value = text
+      textarea.style.position = 'fixed'
+      textarea.style.opacity = '0'
+      document.body.appendChild(textarea)
+      textarea.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(textarea)
+      if (!ok) throw new Error('浏览器不支持自动复制')
+    }
     appStore.showNotification('访问链接已复制', 'success')
-  })
+  } catch (err) {
+    logger.warn('复制访问链接失败', err)
+    appStore.showNotification('复制失败，请手动选中链接复制', 'warning')
+  }
 }
 
 onMounted(() => {
@@ -166,7 +202,10 @@ onMounted(() => {
         </div>
       </div>
 
-      <p v-if="buildStatus && !buildStatus.build_available" class="build-warning">
+      <p v-if="isRemoteClient" class="build-warning">
+        当前为局域网远程访问，重建前端仅允许在本机桌面端或本机浏览器执行。
+      </p>
+      <p v-else-if="buildStatus && !buildStatus.build_available" class="build-warning">
         当前运行目录不含前端源码（安装包运行），无法在本机重建；请在开发仓库构建后重新打包安装。
       </p>
 
@@ -174,7 +213,7 @@ onMounted(() => {
         <button
           type="button"
           class="p-btn p-btn-primary"
-          :disabled="building || !buildStatus?.build_available"
+          :disabled="building || isRemoteClient || !buildStatus?.build_available"
           @click="rebuildFrontend"
         >
           {{ building ? '构建中…' : '重新构建前端' }}

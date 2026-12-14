@@ -847,8 +847,10 @@ async def rebuild_frontend_api(request: Request):
     from fastapi.concurrency import run_in_threadpool
     from ..services.frontend_build import rebuild_frontend
 
-    client_host = request.client.host if request.client else ""
-    if client_host not in ("127.0.0.1", "::1", "localhost"):
+    loopback_hosts = {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
+    client_host = (request.client.host if request.client else "").strip().lower()
+    forwarded_for = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip().lower()
+    if client_host not in loopback_hosts or (forwarded_for and forwarded_for not in loopback_hosts):
         raise HTTPException(status_code=403, detail="仅允许在本机触发前端构建")
     return await run_in_threadpool(rebuild_frontend)
 

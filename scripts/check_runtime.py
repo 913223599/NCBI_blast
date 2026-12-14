@@ -29,6 +29,7 @@ def _run(cmd: list[str]) -> str:
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ).stdout.strip()
     except Exception as exc:  # pragma: no cover - 诊断脚本容错
         return f"<failed: {exc}>"
