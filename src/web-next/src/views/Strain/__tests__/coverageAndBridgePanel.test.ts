@@ -125,12 +125,16 @@ describe('CoverageAndBridgePanel 整理收纳与按需展开', () => {
       },
     })
 
-    // 默认折叠：3 个物种分组，0 个难治菌株红药丸直接铺开
+    // 默认折叠：3 个物种分组（紧凑网格不跨整行），0 个难治菌株红药丸直接铺开
     expect(wrapper.findAll('[data-testid^="refractory-group-"]')).toHaveLength(3)
+    expect(wrapper.findAll('.refractory-group-card.expanded')).toHaveLength(0)
     expect(wrapper.findAll('[data-testid="refractory-host-chip"]')).toHaveLength(0)
+    // KPI 难治菌株占比文案应展示
+    expect(wrapper.text()).toContain('占当前宿主')
 
-    // 点击「溶藻弧菌」分组展开 20 株
+    // 点击「溶藻弧菌」分组展开 20 株且该卡片切换为跨整行展开态
     await wrapper.get('[data-testid="refractory-group-溶藻弧菌"]').trigger('click')
+    expect(wrapper.findAll('.refractory-group-card.expanded')).toHaveLength(1)
     expect(wrapper.findAll('[data-testid="refractory-host-chip"]')).toHaveLength(20)
 
     // 关键词过滤 SMBS0012：自动展开命中的沙门氏菌分组并仅渲染 1 株

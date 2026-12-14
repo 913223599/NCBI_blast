@@ -1,7 +1,7 @@
-# 配型谱按需加载/渲染性能优化与宿主谱热图大矩阵分值修复留档（v2.7.38 – v2.7.41）
+# 配型谱按需加载/渲染性能优化与宿主谱热图大矩阵分值修复留档（v2.7.38 – v2.7.43）
 
 - **日期**：2026-12-14
-- **版本范围**：`v2.7.38` – `v2.7.41`（按每项问题递增 `0.0.1`）
+- **版本范围**：`v2.7.38` – `v2.7.43`（按每项问题递增 `0.0.1`）
 - **关联模块**：
   - `src/figure_studio/renderers/host_matrix_renderer.py`
   - `src/web-next/src/views/Strain/modules/matching/composables/useMatchingWorkspace.ts`
@@ -47,6 +47,14 @@
   - **推荐噬菌体组合**：单步新增覆盖超过 8 株宿主时默认截断预览并提供「展开全部 (N) / 收起」。
   - **测序清单双表**：超过 30 株时默认按需渲染前 30 行并可展开全部，同时固定表头与 360px 滚动视口。
 - 新增 `src/web-next/src/views/Strain/__tests__/coverageAndBridgePanel.test.ts` 验证上述 4 类收纳与按需展开交互。
+
+### 2.5 `v2.7.42` — 种属筛选计数归零修复与已选种属范围过滤
+- `hostSpeciesGroups.ts`：修复 `buildSpeciesGroups` 在未传 `counts` 时提前将 `labels` 以 `0` 记入 `seen` 导致 `fallback.total_hosts` 被跳过的缺陷，恢复属/种真实宿主计数。
+- `SpeciesGenusFilter.vue`：已选种属时汇总括号显示已选物种实际宿主数。
+- `CoverageAndBridgePanel.vue`：已选属/种时，「按宿主种属切换试算」仅展示筛选范围内的种属胶囊（过滤无关物种），保留「重置为全部种属」快捷按钮，并修复「展开其余 0 个种属」按钮误显缺陷。
+
+### 2.6 `v2.7.43` — 难治菌株警告清单多列紧凑网格与 KPI 副文案补齐
+- `CoverageAndBridgePanel.vue`：难治菌株物种分组由单列通栏改为自适应多列网格（`repeat(auto-fill, minmax(230px, 1fr))`），折叠态大幅减少整行留白；点击单组展开时通过 `grid-column: 1 / -1` 跨整行展示明细；补齐「宿主总数」与「难治菌株数」KPI 卡片的底部范围/占比说明。
 
 ---
 

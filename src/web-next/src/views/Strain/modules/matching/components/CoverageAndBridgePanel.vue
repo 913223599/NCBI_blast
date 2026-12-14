@@ -237,6 +237,21 @@ const positiveRateText = computed(() => {
   return `${((pos / total) * 100).toFixed(1)}%`
 })
 
+const refractoryRateText = computed(() => {
+  const totalHosts = props.coverageReport?.total_hosts ?? 0
+  const count = allRefractoryHosts.value.length
+  if (totalHosts <= 0) return '占当前宿主 0.0%'
+  return `占当前宿主 ${((count / totalHosts) * 100).toFixed(1)}%`
+})
+
+const hostScopeFootText = computed(() => {
+  if (selectedSpeciesList.value.length > 0) {
+    return `已选 ${selectedSpeciesList.value.length} 个种属`
+  }
+  const speciesCount = speciesBreakdown.value.length || speciesOptions.value.length
+  return speciesCount > 0 ? `涵盖 ${speciesCount} 个种属` : '全部配型宿主'
+})
+
 const recommendedSteps = computed(() => {
   const rec = props.coverageReport?.recommended_set
   if (!rec) return []
@@ -341,6 +356,7 @@ function selectCoverageSpecies(species: string): void {
           <div class="wb-kpi-card">
             <div class="kpi-label">宿主总数</div>
             <div class="kpi-value">{{ coverageReport?.total_hosts ?? 0 }}</div>
+            <div class="kpi-foot">{{ hostScopeFootText }}</div>
           </div>
           <div class="wb-kpi-card primary">
             <div class="kpi-label">阳性配型率</div>
@@ -359,6 +375,7 @@ function selectCoverageSpecies(species: string): void {
           <div class="wb-kpi-card">
             <div class="kpi-label">难治菌株数</div>
             <div class="kpi-value warn-text">{{ coverageReport?.refractory_hosts?.length ?? 0 }}</div>
+            <div class="kpi-foot">{{ refractoryRateText }}</div>
           </div>
         </div>
 
@@ -449,11 +466,12 @@ function selectCoverageSpecies(species: string): void {
           >
             未检索到匹配的难治菌株。
           </div>
-          <div v-else class="refractory-group-list">
+          <div v-else class="refractory-group-grid">
             <div
               v-for="group in filteredRefractoryGroups"
               :key="group.species"
               class="refractory-group-card"
+              :class="{ expanded: isRefractoryGroupExpanded(group.species) }"
             >
               <button
                 type="button"
@@ -462,19 +480,22 @@ function selectCoverageSpecies(species: string): void {
                 :aria-expanded="isRefractoryGroupExpanded(group.species)"
                 @click="toggleRefractoryGroup(group.species)"
               >
-                <span class="group-title-wrap">
-                  <span class="group-species-name">{{ group.species }}</span>
-                  <span class="group-count-badge">{{ group.hosts.length }} 株</span>
-                </span>
-                <span
+                <div class="group-top-row">
+                  <span class="group-title-wrap">
+                    <span class="group-species-name">{{ group.species }}</span>
+                    <span class="group-count-badge">{{ group.hosts.length }} 株</span>
+                  </span>
+                  <span class="group-toggle-hint">
+                    {{ isRefractoryGroupExpanded(group.species) ? '收起' : '展开' }}
+                  </span>
+                </div>
+                <div
                   v-if="!isRefractoryGroupExpanded(group.species)"
                   class="group-preview-text"
+                  :title="group.previewText"
                 >
                   {{ group.previewText }}
-                </span>
-                <span class="group-toggle-hint">
-                  {{ isRefractoryGroupExpanded(group.species) ? '收起' : '展开' }}
-                </span>
+                </div>
               </button>
               <div
                 v-if="isRefractoryGroupExpanded(group.species)"
@@ -925,10 +946,11 @@ function selectCoverageSpecies(species: string): void {
   font-size: 0.75rem;
 }
 
-.refractory-group-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+.refractory-group-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px;
+  align-items: start;
 }
 
 .refractory-group-card {
@@ -936,15 +958,21 @@ function selectCoverageSpecies(species: string): void {
   border-radius: 8px;
   background: #fffafb;
   overflow: hidden;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.refractory-group-card.expanded {
+  grid-column: 1 / -1;
+  border-color: #fca5a5;
+  box-shadow: 0 2px 8px rgba(185, 28, 28, 0.06);
 }
 
 .refractory-group-header {
   width: 100%;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 7px 12px;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 10px;
   border: none;
   background: transparent;
   text-align: left;
@@ -955,41 +983,52 @@ function selectCoverageSpecies(species: string): void {
   background: #fef2f2;
 }
 
+.group-top-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .group-title-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
+  gap: 6px;
+  min-width: 0;
 }
 
 .group-species-name {
-  font-size: 0.8rem;
+  font-size: 0.79rem;
   font-weight: 700;
   color: #991b1b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .group-count-badge {
-  padding: 1px 7px;
+  flex-shrink: 0;
+  padding: 1px 6px;
   border-radius: 999px;
   background: #fee2e2;
   color: #b91c1c;
-  font-size: 0.72rem;
+  font-size: 0.7rem;
   font-weight: 700;
 }
 
 .group-preview-text {
-  flex: 1;
-  min-width: 0;
+  width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 0.75rem;
+  font-size: 0.72rem;
   color: #64748b;
 }
 
 .group-toggle-hint {
   flex-shrink: 0;
-  font-size: 0.74rem;
+  font-size: 0.72rem;
   font-weight: 600;
   color: #b91c1c;
 }
