@@ -3,7 +3,7 @@
  * HelpView - 帮助中心页面
  * 双栏布局：左侧支持即时检索的主题导航 + 右侧带章节大纲锚点（TOC）的安全 Markdown 渲染区
  */
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { getBridge } from '../bridge'
 import {
   extractMarkdownHeadings,
@@ -13,10 +13,12 @@ import {
 } from '../utils/safeHtml'
 import { shouldSubmitOnEnter } from '../utils/ime'
 import { useI18n } from '../locales'
+import { useAppStore } from '../stores/app'
 import { createLogger } from '../utils/logger'
 const logger = createLogger('HelpView')
 
 const { t } = useI18n()
+const appStore = useAppStore()
 
 interface HelpTopic {
   id: string
@@ -102,10 +104,48 @@ function handleSearchKeydown(event: KeyboardEvent): void {
   }
 }
 
+function buildFallbackTopics(locale: string): HelpTopic[] {
+  if (locale === 'en_US') {
+    return [
+      { id: 'quick_start', title: 'Quick Start', category: 'Getting Started & Environment' },
+      { id: 'startup_and_troubleshooting', title: 'Startup, Deployment & Troubleshooting', category: 'Getting Started & Environment' },
+      { id: 'local_blast', title: 'Local BLAST & 16S Diversity', category: 'Sequence, Assembly & Analysis' },
+      { id: 'genome_assembly', title: 'NGCS Genome Assembly', category: 'Sequence, Assembly & Analysis' },
+      { id: 'analysis_workbench', title: 'Post-Assembly Analysis Workbench', category: 'Sequence, Assembly & Analysis' },
+      { id: 'figure_studio', title: 'Phylogenetics & Figure Studio', category: 'Sequence, Assembly & Analysis' },
+      { id: 'strain_bank', title: 'Biobank & Cryo Storage', category: 'Biobank & Lab Automation' },
+      { id: 'strain_preservation_and_coding', title: 'Batch Preservation, Coding & Labels', category: 'Biobank & Lab Automation' },
+      { id: 'strain_matching_and_sync', title: 'Phage-Host Matching & Sheet Sync', category: 'Biobank & Lab Automation' },
+      { id: 'automation_pipelines', title: 'Mail Annotation & Sangon 16S Pipelines', category: 'Biobank & Lab Automation' },
+      { id: 'database_manager', title: 'Local Database Deployment & Indexing', category: 'Data, Cloud Sync & Settings' },
+      { id: 'cloud_database_and_sync', title: 'Cloud Database & Multi-Device Sync', category: 'Data, Cloud Sync & Settings' },
+      { id: 'history', title: 'Analysis History & Task Center', category: 'Data, Cloud Sync & Settings' },
+      { id: 'settings', title: 'Settings, Storage & Updates', category: 'Data, Cloud Sync & Settings' },
+    ]
+  }
+  return [
+    { id: 'quick_start', title: '快速入门', category: '入门与环境' },
+    { id: 'startup_and_troubleshooting', title: '启动部署与环境排查', category: '入门与环境' },
+    { id: 'local_blast', title: '本地 BLAST 与 16S 多样性', category: '序列、组装与深度分析' },
+    { id: 'genome_assembly', title: 'NGCS 基因组拼接组装', category: '序列、组装与深度分析' },
+    { id: 'analysis_workbench', title: '组装后分析工作台', category: '序列、组装与深度分析' },
+    { id: 'figure_studio', title: '系统发育与科研绘图工坊', category: '序列、组装与深度分析' },
+    { id: 'strain_bank', title: '菌毒种库与冻存管理', category: '菌毒种库与实验室自动化' },
+    { id: 'strain_preservation_and_coding', title: '批量保藏、属码规则与标签打印', category: '菌毒种库与实验室自动化' },
+    { id: 'strain_matching_and_sync', title: '配型谱、板读数与在线表格同步', category: '菌毒种库与实验室自动化' },
+    { id: 'automation_pipelines', title: '邮件注释与生工 16S 流水线', category: '菌毒种库与实验室自动化' },
+    { id: 'database_manager', title: '本地数据库部署与建库', category: '数据、云同步与系统设置' },
+    { id: 'cloud_database_and_sync', title: '云端数据库与多端同步', category: '数据、云同步与系统设置' },
+    { id: 'history', title: '分析历史与任务中心', category: '数据、云同步与系统设置' },
+    { id: 'settings', title: '系统设置、存储维护与更新', category: '数据、云同步与系统设置' },
+  ]
+}
+
 async function loadTopics(): Promise<void> {
   isLoading.value = true
+  const lang = appStore.locale
   try {
-    const res = await getBridge().get_help_structure()
+    const res = await getBridge().get_help_structure(lang)
     const parsed = normalizeTopics(res)
     if (parsed.length > 0) {
       topics.value = parsed
@@ -117,42 +157,52 @@ async function loadTopics(): Promise<void> {
     isLoading.value = false
   }
 
-  topics.value = [
-    { id: 'quick_start', title: '快速入门', category: '入门与环境' },
-    { id: 'startup_and_troubleshooting', title: '启动部署与环境排查', category: '入门与环境' },
-    { id: 'local_blast', title: '本地 BLAST 与 16S 多样性', category: '序列、组装与深度分析' },
-    { id: 'genome_assembly', title: 'NGCS 基因组拼接组装', category: '序列、组装与深度分析' },
-    { id: 'analysis_workbench', title: '组装后分析工作台', category: '序列、组装与深度分析' },
-    { id: 'figure_studio', title: '系统发育与科研绘图工坊', category: '序列、组装与深度分析' },
-    { id: 'strain_bank', title: '菌毒种库与冻存管理', category: '菌毒种库与实验室自动化' },
-    { id: 'strain_preservation_and_coding', title: '批量保藏、属码规则与盒位排布', category: '菌毒种库与实验室自动化' },
-    { id: 'strain_matching_and_sync', title: '配型谱与在线表格同步', category: '菌毒种库与实验室自动化' },
-    { id: 'automation_pipelines', title: '邮件注释与生工 16S 流水线', category: '菌毒种库与实验室自动化' },
-    { id: 'database_manager', title: '本地数据库部署与建库', category: '数据、词典与系统设置' },
-    { id: 'history', title: '分析历史与任务中心', category: '数据、词典与系统设置' },
-    { id: 'settings', title: '系统设置与在线更新', category: '数据、词典与系统设置' },
-  ]
+  topics.value = buildFallbackTopics(lang)
 }
 
 async function selectTopic(topicId: string): Promise<void> {
   activeTopic.value = topicId
   isContentLoading.value = true
+  const lang = appStore.locale
+  const emptyFallback =
+    lang === 'en_US'
+      ? '# Notice\n\nNo help content is available for this topic yet.'
+      : '# 提示\n\n当前主题暂无可用内容。'
+  const errorFallback =
+    lang === 'en_US'
+      ? '# Load Failed\n\nUnable to load this help topic. Please confirm the local backend service is running.'
+      : '# 加载失败\n\n暂时无法读取该帮助文档，请确认本地后端服务已启动。'
   try {
-    const res = await getBridge().get_help_content(topicId)
+    const res = await getBridge().get_help_content(topicId, lang)
     const rawContent =
       typeof res === 'string'
         ? res
         : typeof res?.content === 'string'
           ? res.content
-          : '# 提示\n\n当前主题暂无可用内容。'
+          : emptyFallback
     isContentLoading.value = false
     await renderMarkdownSafely(rawContent)
   } catch (error) {
     logger.warn('[Help] 加载帮助正文失败:', error)
     isContentLoading.value = false
-    await renderMarkdownSafely('# 加载失败\n\n暂时无法读取该帮助文档，请确认本地后端服务已启动。')
+    await renderMarkdownSafely(errorFallback)
   }
 }
+
+watch(
+  () => appStore.locale,
+  async () => {
+    const currentId = activeTopic.value
+    await loadTopics()
+    const nextId =
+      currentId && topics.value.some((item) => item.id === currentId)
+        ? currentId
+        : (topics.value[0]?.id ?? '')
+    if (nextId) {
+      await selectTopic(nextId)
+    }
+  }
+)
 
 onMounted(async () => {
   await loadTopics()

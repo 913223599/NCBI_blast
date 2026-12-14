@@ -554,16 +554,20 @@ export const settingsAndStrainDomain = {
     callback?.(result.success)
   },
 
-  async get_help_structure() {
-    const result = await apiGet<Record<string, unknown>>('/api/help/structure')
+  async get_help_structure(lang?: string) {
+    const query = lang ? `?lang=${encodeURIComponent(lang)}` : ''
+    const result = await apiGet<Record<string, unknown>>(`/api/help/structure${query}`)
     if (window.handleBridgeEvent) {
       window.handleBridgeEvent('help_structure', result)
     }
     return result
   },
 
-  async get_help_content(topicId: string) {
-    const result = await apiGet<Record<string, unknown>>(`/api/help/content/${encodeURIComponent(topicId)}`)
+  async get_help_content(topicId: string, lang?: string) {
+    const query = lang ? `?lang=${encodeURIComponent(lang)}` : ''
+    const result = await apiGet<Record<string, unknown>>(
+      `/api/help/content/${encodeURIComponent(topicId)}${query}`
+    )
     if (window.handleBridgeEvent) {
       window.handleBridgeEvent('help_content', result)
     }

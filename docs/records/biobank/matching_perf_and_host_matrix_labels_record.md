@@ -1,7 +1,7 @@
-# 配型谱性能优化、双进化树、表型相似度推测与板读数 H/T 升级留档（v2.7.38 – v2.7.61）
+# 配型谱性能优化、双进化树、表型相似度推测与板读数 H/T 升级留档（v2.7.38 – v2.7.63）
 
 - **日期**：2026-12-14
-- **版本范围**：`v2.7.38` – `v2.7.61`（按每项问题递增 `0.0.1`）
+- **版本范围**：`v2.7.38` – `v2.7.63`（按每项问题递增 `0.0.1`）
 - **关联模块**：
   - `src/figure_studio/renderers/host_matrix_renderer.py`
   - `src/web-next/src/views/Strain/modules/matching/composables/useMatchingWorkspace.ts`
@@ -121,6 +121,13 @@
   - `H`/`T` 轮分别支持 `H`/`1` 与 `T`/`1` 标阳、`0` 清除；
   - 空格键三轮统一升级为「短按跳过本孔并前进，长按（450ms）本步全阴并自动推进至下一轮」；
   - `Enter` 改为逐轮跳转（`0-5 → H → T → 保存进下一板`），`Ctrl+Enter` 随时提交；其余鼠标笔刷、读板时点、方向键导航等均完整保留。
+
+### 2.23 `v2.7.62` — 二维配型矩阵聚类树单按钮四态轮换
+- `MatchingMatrixGrid.vue`、`MatchingModule.vue`、`useMatchingWorkspace.ts`：将控件栏中「行聚类」「列聚类」「双进化树」3 个控件合并为 1 个「聚类树」轮换按钮（点击按 `关闭 → 双进化树 → 仅行树 → 仅列树 → 关闭` 轮换，单次请求切换），压缩控件栏占用。
+
+### 2.24 `v2.7.63` — 全面完善中英文双语帮助中心（14 篇中英对称 + 语言热切换）
+- `src/utils/help_manager.py`、`src/backend/routes/core.py`、`settingsAndStrain.ts`、`HelpView.vue`：打通 `?lang=` 双语帮助目录与正文拉取（英文优先读 `resources/help/en/*.md`，缺失安全回退中文，保持严格路径穿越守卫），前端监听 `appStore.locale` 实时热切换并保持当前阅读主题。
+- 全面更新 `resources/help/*.md` 并新增云端数据库专题 `cloud_database_and_sync.md`（共 14 篇），补全 8 卡片菌毒种库、斑马标签打印、实验板与三轮键盘读数、内嵌轮换进化树、表型相似度推测、TiDB Cloud 双库同步、存储维护与前端构建更新等内容；同步新建 14 篇 1:1 对应的英文版 `resources/help/en/*.md` 及前后端双语单测。
 
 ---
 

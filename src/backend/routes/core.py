@@ -14,14 +14,14 @@ logger = logging.getLogger("api_server")
 router = APIRouter(tags=["Core"])
 
 @router.get("/api/help/structure")
-async def get_help_structure():
+async def get_help_structure(lang: Optional[str] = None):
     from ...utils.help_manager import get_help_manager
-    return get_help_manager().get_help_structure()
+    return get_help_manager().get_help_structure(lang=lang)
 
 @router.get("/api/help/content/{topic_id}")
-async def get_help_content(topic_id: str):
+async def get_help_content(topic_id: str, lang: Optional[str] = None):
     from ...utils.help_manager import get_help_manager
-    return {"content": get_help_manager().get_help_content(topic_id)}
+    return {"content": get_help_manager().get_help_content(topic_id, lang=lang)}
 
 @router.get("/api/core/annotations")
 async def get_annotations(hashes: str):
