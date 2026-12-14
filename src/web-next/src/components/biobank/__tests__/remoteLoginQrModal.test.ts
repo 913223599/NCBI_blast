@@ -83,6 +83,21 @@ describe('RemoteLoginQrModal', () => {
 })
 
 describe('RemoteLoginQrModal 扫码后页面点选', () => {
+  beforeEach(() => {
+    mockCreate.mockReset()
+    mockGet.mockReset()
+    mockCancel.mockReset()
+    mockClick.mockReset()
+    mockCreate.mockResolvedValue({ ok: true, session: session() })
+    mockGet.mockResolvedValue({ ok: true, session: session() })
+    mockCancel.mockResolvedValue({ ok: true, session: session({ status: 'cancelled' }) })
+    mockClick.mockResolvedValue({ ok: true, session: session({ status: 'scanned' }) })
+  })
+
+  afterEach(() => {
+    document.body.innerHTML = ''
+  })
+
   it('scanned 状态展示页面截图，点击后回传相对坐标', async () => {
     mockGet.mockResolvedValue({
       ok: true,
@@ -110,5 +125,29 @@ describe('RemoteLoginQrModal 扫码后页面点选', () => {
     shot.element.dispatchEvent(event)
     await flushPromises()
     expect(mockClick).toHaveBeenCalledWith('conn_1', 'login_1', { x_ratio: 0.25, y_ratio: 0.25 })
+  })
+
+  it('刷新二维码与外部关闭弹窗前均先取消旧会话避免锁冲突', async () => {
+    mockCreate
+      .mockResolvedValueOnce({ ok: true, session: session({ session_id: 'login_old' }) })
+      .mockResolvedValueOnce({ ok: true, session: session({ session_id: 'login_new' }) })
+    mockGet.mockImplementation((_cid: string, sid: string) =>
+      Promise.resolve({ ok: true, session: session({ session_id: sid }) })
+    )
+
+    const wrapper = mount(RemoteLoginQrModal, {
+      props: { open: true, connectorId: 'conn_1' },
+    })
+    await flushPromises()
+    expect(mockCreate).toHaveBeenCalledTimes(1)
+
+    await new DOMWrapper(document.querySelector('[data-testid="remote-login-refresh"]') as HTMLElement).trigger('click')
+    await flushPromises()
+    expect(mockCancel).toHaveBeenCalledWith('conn_1', 'login_old')
+    expect(mockCreate).toHaveBeenCalledTimes(2)
+
+    await wrapper.setProps({ open: false })
+    await flushPromises()
+    expect(mockCancel).toHaveBeenCalledWith('conn_1', 'login_new')
   })
 })

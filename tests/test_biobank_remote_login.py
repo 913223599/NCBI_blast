@@ -334,3 +334,48 @@ def test_remote_login_rejects_empty_client_id_and_mismatched_connector(tmp_path:
     finally:
         _cleanup_session(session_id)
 
+
+def test_remote_login_scanned_cancel_purge_and_click_pop(tmp_path: Path) -> None:
+    from src.backend.services.biobank.connectors import tencent_docs_browser as tdb
+
+    connector = tdb.TencentDocsBrowserConnector(profiles_root=tmp_path / "profiles")
+    sid = "login_test_scanned_lifecycle"
+    old_ts = time.time() - (tdb._REMOTE_LOGIN_RETENTION_SEC + 60)
+    with tdb._REMOTE_LOGIN_LOCK:
+        tdb._REMOTE_LOGIN_SESSIONS[sid] = {
+            "session_id": sid,
+            "connector_id": "conn_1",
+            "client_id": "client_a",
+            "profile_name": "default",
+            "status": "scanned",
+            "message": "请选择账号",
+            "qr_data_url": "",
+            "page_shot": "data:image/jpeg;base64,BBBB",
+            "page_size": {"width": 1280, "height": 720},
+            "scanned": True,
+            "pending_click": {"x": 0.5, "y": 0.5},
+            "created_at": old_ts,
+            "expires_at": time.time() + 120,
+            "wait_timeout_sec": 180,
+            "cancel_requested": False,
+            "thread": None,
+        }
+    try:
+        # scanned 属于活跃会话，不应被 purge 清理
+        connector._purge_remote_login_sessions()
+        with tdb._REMOTE_LOGIN_LOCK:
+            assert sid in tdb._REMOTE_LOGIN_SESSIONS
+
+        # 原子 pop pending_click，即使点击抛错也不会保留旧点击造成死循环
+        popped = connector._pop_remote_pending_click(sid)
+        assert popped == {"x": 0.5, "y": 0.5}
+        assert connector._pop_remote_pending_click(sid) is None
+
+        # scanned 状态取消应立刻切为 cancelled 并清空 page_shot
+        cancelled = connector.cancel_remote_login_session(sid, client_id="client_a", connector_id="conn_1")
+        assert cancelled["status"] == "cancelled"
+        assert cancelled["page_shot"] == ""
+    finally:
+        _cleanup_session(sid)
+
+

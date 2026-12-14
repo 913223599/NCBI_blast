@@ -30,6 +30,8 @@ const errorText = ref('')
 const remaining = ref(0)
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let countdownTimer: ReturnType<typeof setInterval> | null = null
+let autoCloseTimer: ReturnType<typeof setTimeout> | null = null
+let pollingInFlight = false
 
 const qrSrc = computed(() => session.value?.qr_data_url || '')
 const pageShot = computed(() => session.value?.page_shot || '')
@@ -70,10 +72,18 @@ function stopTimers(): void {
     clearInterval(countdownTimer)
     countdownTimer = null
   }
+  if (autoCloseTimer) {
+    clearTimeout(autoCloseTimer)
+    autoCloseTimer = null
+  }
+  pollingInFlight = false
 }
 
 async function startSession(): Promise<void> {
   if (!props.connectorId) return
+  if (session.value?.session_id && !finished.value) {
+    await cancelCurrent()
+  }
   stopTimers()
   errorText.value = ''
   session.value = null
@@ -103,35 +113,44 @@ async function startSession(): Promise<void> {
 
 async function pollSession(): Promise<void> {
   const sid = session.value?.session_id
-  if (!sid || !props.connectorId) return
+  if (!sid || !props.connectorId || pollingInFlight) return
+  pollingInFlight = true
   try {
     const res = await getBridge().getBrowserLoginSession(props.connectorId, sid)
+    if (session.value?.session_id !== sid) return
     if (res?.session) {
       session.value = res.session
       remaining.value = res.session.remaining_sec ?? remaining.value
       if (res.session.status === 'success') {
         stopTimers()
         emit('success')
-        window.setTimeout(() => emit('close'), 800)
+        autoCloseTimer = setTimeout(() => {
+          autoCloseTimer = null
+          emit('close')
+        }, 800)
       } else if (['expired', 'cancelled', 'error'].includes(String(res.session.status))) {
         stopTimers()
       }
     }
   } catch (err) {
     errorText.value = err instanceof Error ? err.message : '查询扫码状态失败'
+  } finally {
+    pollingInFlight = false
   }
 }
 
 async function cancelCurrent(): Promise<void> {
   const sid = session.value?.session_id
-  if (sid && props.connectorId) {
+  const status = String(session.value?.status || '')
+  const active = Boolean(sid) && !['success', 'expired', 'cancelled', 'error'].includes(status)
+  stopTimers()
+  if (active && sid && props.connectorId) {
     try {
       await getBridge().cancelBrowserLoginSession(props.connectorId, sid)
     } catch {
       // 取消失败不阻塞关闭
     }
   }
-  stopTimers()
 }
 
 async function close(): Promise<void> {
@@ -140,24 +159,34 @@ async function close(): Promise<void> {
   emit('close')
 }
 
-function refreshQr(): void {
-  void startSession()
+async function refreshQr(): Promise<void> {
+  await startSession()
+}
+
+function onWindowKeydown(event: KeyboardEvent): void {
+  if (props.open && event.key === 'Escape') {
+    void close()
+  }
 }
 
 watch(
   () => props.open,
   (open) => {
     if (open) {
+      window.addEventListener('keydown', onWindowKeydown)
       void startSession()
     } else {
-      stopTimers()
-      session.value = null
+      window.removeEventListener('keydown', onWindowKeydown)
+      void cancelCurrent().finally(() => {
+        session.value = null
+      })
     }
   },
   { immediate: true }
 )
 
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onWindowKeydown)
   stopTimers()
   void cancelCurrent()
 })

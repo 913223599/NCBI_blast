@@ -1026,7 +1026,9 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         with _REMOTE_LOGIN_LOCK:
             if len(_REMOTE_LOGIN_SESSIONS) >= _REMOTE_LOGIN_MAX_SESSIONS:
                 oldest = min(_REMOTE_LOGIN_SESSIONS.items(), key=lambda item: item[1]["created_at"])[0]
-                _REMOTE_LOGIN_SESSIONS.pop(oldest, None)
+                evicted = _REMOTE_LOGIN_SESSIONS.pop(oldest, None)
+                if evicted is not None:
+                    evicted["cancel_requested"] = True
             _REMOTE_LOGIN_SESSIONS[session_id] = entry
         thread = threading.Thread(
             target=self._run_remote_login,
@@ -1045,10 +1047,22 @@ class TencentDocsBrowserConnector(BaseDocConnector):
                 sid
                 for sid, item in _REMOTE_LOGIN_SESSIONS.items()
                 if now - float(item.get("created_at") or 0) > _REMOTE_LOGIN_RETENTION_SEC
-                and item.get("status") not in {"starting", "waiting_scan"}
+                and item.get("status") not in {"starting", "waiting_scan", "scanned"}
             ]
             for sid in stale:
                 _REMOTE_LOGIN_SESSIONS.pop(sid, None)
+
+    @staticmethod
+    def _pop_remote_pending_click(session_id: str) -> Optional[Dict[str, float]]:
+        """在锁内原子取出并清空待执行点击，避免异常时死循环重试或覆盖新点击。"""
+        with _REMOTE_LOGIN_LOCK:
+            current = _REMOTE_LOGIN_SESSIONS.get(session_id)
+            if current is None:
+                return None
+            pending = current.get("pending_click")
+            if pending is not None:
+                current["pending_click"] = None
+            return dict(pending) if isinstance(pending, dict) else None
 
     @staticmethod
     def _public_login_session(entry: Dict[str, Any]) -> Dict[str, Any]:
@@ -1112,9 +1126,12 @@ class TencentDocsBrowserConnector(BaseDocConnector):
                 raise LookupError("扫码会话不存在或已过期")
             self._assert_remote_session_access(entry, client_id=client_id, connector_id=connector_id)
             entry["cancel_requested"] = True
-            if entry.get("status") in {"starting", "waiting_scan"}:
+            entry["pending_click"] = None
+            if entry.get("status") in {"starting", "waiting_scan", "scanned"}:
                 entry["status"] = "cancelled"
                 entry["message"] = "已取消扫码登录"
+                entry["qr_data_url"] = ""
+                entry["page_shot"] = ""
         return self._public_login_session(entry)
 
     def queue_remote_login_click(
@@ -1358,7 +1375,7 @@ class TencentDocsBrowserConnector(BaseDocConnector):
                             current = _REMOTE_LOGIN_SESSIONS.get(session_id)
                             if current is None or current.get("cancel_requested"):
                                 break
-                            pending_click = current.get("pending_click")
+                        pending_click = self._pop_remote_pending_click(session_id)
                         active_page = _get_active_page(context, page) or page
                         last_url = str(getattr(active_page, "url", "") or last_url)
                         if not _is_login_gate_url(last_url) and _is_document_url(last_url):
@@ -1371,13 +1388,10 @@ class TencentDocsBrowserConnector(BaseDocConnector):
                                     float(pending_click["x"]) * int(viewport.get("width") or 1280),
                                     float(pending_click["y"]) * int(viewport.get("height") or 720),
                                 )
-                                with _REMOTE_LOGIN_LOCK:
-                                    current = _REMOTE_LOGIN_SESSIONS.get(session_id)
-                                    if current is not None:
-                                        current["pending_click"] = None
                                 update(message="已点选，等待页面响应…")
                             except Exception as exc:
                                 logger.debug("执行远程点选失败: %s", exc)
+                                update(message="页面点选执行失败，请重试点选")
                             time.sleep(1.2)
                             continue
                         if not scanned_mode and self._page_has_scanned_text(active_page):
@@ -1484,6 +1498,8 @@ class TencentDocsBrowserConnector(BaseDocConnector):
                         else "等待扫码超时，请点击「刷新二维码」重新发起"
                     )
                     current["qr_data_url"] = ""
+                    current["page_shot"] = ""
+                    current["pending_click"] = None
 
     def _read_cached_export(
         self,

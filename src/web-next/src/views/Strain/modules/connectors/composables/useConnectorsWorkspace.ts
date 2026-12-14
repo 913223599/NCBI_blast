@@ -101,7 +101,7 @@ export function useConnectorsWorkspace() {
 
   function isRemoteClient(): boolean {
     if (typeof window === 'undefined') return false
-    const host = (window.location.hostname || '').toLowerCase()
+    const host = (window.location.hostname || '').toLowerCase().replace(/^\[|\]$/g, '')
     return Boolean(host) && !['127.0.0.1', 'localhost', '::1', '0.0.0.0'].includes(host)
   }
 
