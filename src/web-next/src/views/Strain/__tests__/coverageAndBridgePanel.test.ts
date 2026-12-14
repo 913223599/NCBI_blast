@@ -1,0 +1,178 @@
+import { mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { beforeEach, describe, expect, it } from 'vitest'
+import type { CoverageReportResponse } from '../../../../bridge/domains/biobankMatching'
+import CoverageAndBridgePanel from '../modules/matching/components/CoverageAndBridgePanel.vue'
+import type { NormalizedGenomicSample } from '../modules/matching/composables/useMatchingWorkspace'
+
+function buildCoverageReport(): CoverageReportResponse {
+  const refractoryHosts = [
+    ...Array.from({ length: 20 }, (_, i) => ({
+      host_key: `h_va_${i}`,
+      host_name: `HJBV${String(i + 1).padStart(4, '0')}`,
+      host_species: '溶藻弧菌',
+      tested_phages_count: 25,
+      max_lysis_score: 0,
+      max_eop: null,
+    })),
+    ...Array.from({ length: 12 }, (_, i) => ({
+      host_key: `h_sm_${i}`,
+      host_name: `SMBS${String(i + 1).padStart(4, '0')}`,
+      host_species: '沙门氏菌',
+      tested_phages_count: 22,
+      max_lysis_score: 0,
+      max_eop: null,
+    })),
+    ...Array.from({ length: 4 }, (_, i) => ({
+      host_key: `h_eu_${i}`,
+      host_name: `EUBV${String(i + 1).padStart(4, '0')}`,
+      host_species: '欧文斯弧菌',
+      tested_phages_count: 18,
+      max_lysis_score: 0,
+      max_eop: null,
+    })),
+  ]
+
+  const speciesBreakdown = Array.from({ length: 12 }, (_, i) => ({
+    species: `测试物种_${i + 1}`,
+    total_hosts: 10,
+    covered_hosts: 5,
+    coverage_pct: 50,
+    total_assays: 100,
+    positive_assays: 20,
+    positive_rate_pct: 20,
+    refractory_count: 5,
+  }))
+
+  const newlyCovered15 = Array.from({ length: 15 }, (_, i) => `HJBV${String(100 + i).padStart(4, '0')}`)
+
+  return {
+    panel_id: 'panel_cov_01',
+    total_hosts: 142,
+    covered_hosts_count: 64,
+    total_covered: 64,
+    coverage_pct: 45.1,
+    total_assays: 3621,
+    positive_assays: 380,
+    refractory_hosts: refractoryHosts,
+    available_species: speciesBreakdown.map((s) => s.species),
+    species_breakdown: speciesBreakdown,
+    recommended_set: [
+      {
+        step: 1,
+        phage_sample_id: 'ph_1',
+        phage_name: 'HJPV0050',
+        newly_covered_hosts: newlyCovered15,
+        newly_covered_count: 15,
+        cumulative_covered: 15,
+        cumulative_coverage_pct: 10.6,
+      },
+      {
+        step: 2,
+        phage_sample_id: 'ph_2',
+        phage_name: 'SMPS0002',
+        newly_covered_hosts: ['SMBS0001', 'SMBS0002'],
+        newly_covered_count: 2,
+        cumulative_covered: 17,
+        cumulative_coverage_pct: 12.0,
+      },
+    ],
+  }
+}
+
+function buildNormalizedSamples(count: number, role: 'phage' | 'host'): NormalizedGenomicSample[] {
+  return Array.from({ length: count }, (_, i) => ({
+    sampleId: `${role}_${i + 1}`,
+    name: `${role === 'phage' ? 'HJPV' : 'HJBV'}${String(i + 1).padStart(4, '0')}`,
+    role,
+    species: role === 'host' ? '溶藻弧菌' : 'Vibrio phage',
+    isLinked: true,
+    sequenceCount: 1,
+    hasWgs: true,
+    seqLen: 50000,
+    gcContent: 45.2,
+    readinessLevel: 'full',
+    phageMorphotype: null,
+    phageLifestyle: null,
+    checkvCompleteness: null,
+    defenseCount: 2,
+  }))
+}
+
+describe('CoverageAndBridgePanel 整理收纳与按需展开', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
+  it('难治菌株超过 6 株时默认按物种分组折叠收纳，支持单组展开、关键词过滤与全部展开', async () => {
+    const wrapper = mount(CoverageAndBridgePanel, {
+      props: {
+        coverageReport: buildCoverageReport(),
+        genomicBridge: null,
+        phages: buildNormalizedSamples(4, 'phage'),
+        hosts: buildNormalizedSamples(45, 'host'),
+        selectedPhageIds: [],
+        selectedHostIds: [],
+        selectedPhageArtifact: null,
+        selectedHostArtifact: null,
+        availableSpecies: [],
+        hasAssayData: true,
+        loading: false,
+      },
+    })
+
+    // 默认折叠：3 个物种分组，0 个难治菌株红药丸直接铺开
+    expect(wrapper.findAll('[data-testid^="refractory-group-"]')).toHaveLength(3)
+    expect(wrapper.findAll('[data-testid="refractory-host-chip"]')).toHaveLength(0)
+
+    // 点击「溶藻弧菌」分组展开 20 株
+    await wrapper.get('[data-testid="refractory-group-溶藻弧菌"]').trigger('click')
+    expect(wrapper.findAll('[data-testid="refractory-host-chip"]')).toHaveLength(20)
+
+    // 关键词过滤 SMBS0012：自动展开命中的沙门氏菌分组并仅渲染 1 株
+    await wrapper.get('[data-testid="refractory-search-input"]').setValue('SMBS0012')
+    expect(wrapper.findAll('[data-testid="refractory-host-chip"]')).toHaveLength(1)
+    expect(wrapper.get('[data-testid="refractory-host-chip"]').text()).toContain('SMBS0012')
+
+    // 清空搜索并点击「全部展开」显示全部 36 株，再次点击收起
+    await wrapper.get('[data-testid="refractory-search-input"]').setValue('')
+    await wrapper.get('[data-testid="refractory-toggle-all-btn"]').trigger('click')
+    expect(wrapper.findAll('[data-testid="refractory-host-chip"]')).toHaveLength(36)
+    await wrapper.get('[data-testid="refractory-toggle-all-btn"]').trigger('click')
+    expect(wrapper.findAll('[data-testid="refractory-host-chip"]')).toHaveLength(0)
+  })
+
+  it('物种快捷胶囊、推荐组合长宿主列表与测序清单均支持默认收纳并按需展开', async () => {
+    const wrapper = mount(CoverageAndBridgePanel, {
+      props: {
+        coverageReport: buildCoverageReport(),
+        genomicBridge: null,
+        phages: buildNormalizedSamples(4, 'phage'),
+        hosts: buildNormalizedSamples(45, 'host'),
+        selectedPhageIds: [],
+        selectedHostIds: [],
+        selectedPhageArtifact: null,
+        selectedHostArtifact: null,
+        availableSpecies: [],
+        hasAssayData: true,
+        loading: false,
+      },
+    })
+
+    // 1. 物种快捷胶囊默认显示 1(全部种属) + 8 = 9 个，点击展开后显示 13 个
+    const chipsContainer = wrapper.get('[data-testid="coverage-species-chips"]')
+    expect(chipsContainer.findAll('.species-pill-btn')).toHaveLength(9)
+    await wrapper.get('[data-testid="toggle-species-pills-btn"]').trigger('click')
+    expect(chipsContainer.findAll('.species-pill-btn')).toHaveLength(13)
+
+    // 2. 推荐组合第 1 步有 15 株新增宿主，默认折叠不渲染第 15 株，点击展开后完整显示
+    expect(wrapper.text()).not.toContain('HJBV0114')
+    await wrapper.get('[data-testid="toggle-step-hosts-1"]').trigger('click')
+    expect(wrapper.text()).toContain('HJBV0114')
+
+    // 3. 宿主测序清单共 45 株，默认按需渲染前 30 行，点击展开后渲染全部 45 行
+    expect(wrapper.findAll('[data-testid="bridge-hosts-table"] tbody tr')).toHaveLength(30)
+    await wrapper.get('[data-testid="toggle-bridge-hosts-btn"]').trigger('click')
+    expect(wrapper.findAll('[data-testid="bridge-hosts-table"] tbody tr')).toHaveLength(45)
+  })
+})

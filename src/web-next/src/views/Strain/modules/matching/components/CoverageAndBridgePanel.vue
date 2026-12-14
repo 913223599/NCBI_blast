@@ -3,11 +3,13 @@
  * CoverageAndBridgePanel - 宿主覆盖度、鸡尾酒试算与干湿基因组联动面板
  * 展示真实宿主统计、难治菌株预警、贪心集合覆盖推荐步骤、测序就绪矩阵与多模块流转入口。
  */
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type {
   CoverageReportResponse,
   PanelGenomicBridgeResponse,
 } from '../../../../../bridge/domains/biobankMatching'
+
+type RefractoryHostEntry = CoverageReportResponse['refractory_hosts'][number]
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
 import SpeciesGenusFilter from '../../../../../components/strain/SpeciesGenusFilter.vue'
 import {
@@ -58,6 +60,148 @@ const speciesOptions = computed(() => {
 })
 
 const speciesBreakdown = computed(() => props.coverageReport?.species_breakdown ?? [])
+
+const SPECIES_PILL_COLLAPSE_LIMIT = 8
+const showAllSpeciesPills = ref(false)
+
+const visibleSpeciesBreakdown = computed(() => {
+  const list = speciesBreakdown.value
+  if (showAllSpeciesPills.value || list.length <= SPECIES_PILL_COLLAPSE_LIMIT) {
+    return list
+  }
+  const head = list.slice(0, SPECIES_PILL_COLLAPSE_LIMIT)
+  const headSet = new Set(head.map((item) => item.species))
+  const selectedExtra = list.filter(
+    (item) => !headSet.has(item.species) && selectedSpeciesList.value.includes(item.species)
+  )
+  return [...head, ...selectedExtra]
+})
+
+const hiddenSpeciesPillCount = computed(() =>
+  Math.max(0, speciesBreakdown.value.length - visibleSpeciesBreakdown.value.length)
+)
+
+const REFRACTORY_AUTO_EXPAND_MAX = 6
+const refractorySearchQuery = ref('')
+const expandedRefractorySpecies = ref<string[]>([])
+
+interface RefractorySpeciesGroup {
+  species: string
+  hosts: RefractoryHostEntry[]
+  previewText: string
+}
+
+const allRefractoryHosts = computed(() => props.coverageReport?.refractory_hosts ?? [])
+
+const filteredRefractoryGroups = computed<RefractorySpeciesGroup[]>(() => {
+  const query = refractorySearchQuery.value.trim().toLowerCase()
+  const grouped = new Map<string, RefractoryHostEntry[]>()
+  for (const host of allRefractoryHosts.value) {
+    const speciesLabel = (host.host_species || '').trim() || '未标注物种'
+    if (query) {
+      const nameHit = (host.host_name || '').toLowerCase().includes(query)
+      const speciesHit = speciesLabel.toLowerCase().includes(query)
+      if (!nameHit && !speciesHit) continue
+    }
+    const bucket = grouped.get(speciesLabel)
+    if (bucket) {
+      bucket.push(host)
+    } else {
+      grouped.set(speciesLabel, [host])
+    }
+  }
+  const groups: RefractorySpeciesGroup[] = []
+  for (const [species, hosts] of grouped.entries()) {
+    const previewNames = hosts.slice(0, 3).map((item) => item.host_name)
+    const previewText =
+      hosts.length > 3
+        ? `${previewNames.join('、')} 等 ${hosts.length} 株`
+        : previewNames.join('、')
+    groups.push({ species, hosts, previewText })
+  }
+  groups.sort((a, b) => b.hosts.length - a.hosts.length || a.species.localeCompare(b.species))
+  return groups
+})
+
+const filteredRefractoryCount = computed(() =>
+  filteredRefractoryGroups.value.reduce((sum, group) => sum + group.hosts.length, 0)
+)
+
+const isRefractoryFiltering = computed(() => refractorySearchQuery.value.trim().length > 0)
+
+function isRefractoryGroupExpanded(species: string): boolean {
+  if (isRefractoryFiltering.value) return true
+  if (allRefractoryHosts.value.length <= REFRACTORY_AUTO_EXPAND_MAX) return true
+  return expandedRefractorySpecies.value.includes(species)
+}
+
+function toggleRefractoryGroup(species: string): void {
+  if (expandedRefractorySpecies.value.includes(species)) {
+    expandedRefractorySpecies.value = expandedRefractorySpecies.value.filter((s) => s !== species)
+  } else {
+    expandedRefractorySpecies.value = [...expandedRefractorySpecies.value, species]
+  }
+}
+
+const allRefractoryGroupsExpanded = computed(() => {
+  const groups = filteredRefractoryGroups.value
+  if (groups.length === 0) return false
+  return groups.every((group) => expandedRefractorySpecies.value.includes(group.species))
+})
+
+function toggleAllRefractoryGroups(): void {
+  if (allRefractoryGroupsExpanded.value) {
+    expandedRefractorySpecies.value = []
+  } else {
+    expandedRefractorySpecies.value = filteredRefractoryGroups.value.map((group) => group.species)
+  }
+}
+
+const STEP_HOST_PREVIEW_LIMIT = 8
+const expandedStepNumbers = ref<number[]>([])
+
+function isStepHostsExpanded(stepNumber: number): boolean {
+  return expandedStepNumbers.value.includes(stepNumber)
+}
+
+function toggleStepHosts(stepNumber: number): void {
+  if (expandedStepNumbers.value.includes(stepNumber)) {
+    expandedStepNumbers.value = expandedStepNumbers.value.filter((n) => n !== stepNumber)
+  } else {
+    expandedStepNumbers.value = [...expandedStepNumbers.value, stepNumber]
+  }
+}
+
+function formatStepHostsText(hosts: string[], stepNumber: number): string {
+  if (hosts.length <= STEP_HOST_PREVIEW_LIMIT || isStepHostsExpanded(stepNumber)) {
+    return hosts.join(', ')
+  }
+  return `${hosts.slice(0, STEP_HOST_PREVIEW_LIMIT).join(', ')} ...（共 ${hosts.length} 株）`
+}
+
+const BRIDGE_TABLE_COLLAPSE_LIMIT = 30
+const showAllBridgePhages = ref(false)
+const showAllBridgeHosts = ref(false)
+
+const visibleBridgePhages = computed(() =>
+  showAllBridgePhages.value || props.phages.length <= BRIDGE_TABLE_COLLAPSE_LIMIT
+    ? props.phages
+    : props.phages.slice(0, BRIDGE_TABLE_COLLAPSE_LIMIT)
+)
+
+const visibleBridgeHosts = computed(() =>
+  showAllBridgeHosts.value || props.hosts.length <= BRIDGE_TABLE_COLLAPSE_LIMIT
+    ? props.hosts
+    : props.hosts.slice(0, BRIDGE_TABLE_COLLAPSE_LIMIT)
+)
+
+watch(
+  () => props.coverageReport,
+  () => {
+    expandedRefractorySpecies.value = []
+    expandedStepNumbers.value = []
+  }
+)
 
 const speciesGroups = computed(() =>
   buildSpeciesGroups(
@@ -215,7 +359,18 @@ function selectCoverageSpecies(species: string): void {
 
         <!-- 宿主种属分类速览 -->
         <div v-if="speciesBreakdown.length > 1" class="sub-block" data-testid="coverage-species-chips">
-          <h5 class="sub-title">按宿主种属切换试算</h5>
+          <div class="sub-header-row">
+            <h5 class="sub-title">按宿主种属切换试算 ({{ speciesBreakdown.length }})</h5>
+            <button
+              v-if="speciesBreakdown.length > SPECIES_PILL_COLLAPSE_LIMIT"
+              type="button"
+              class="inline-link-btn"
+              data-testid="toggle-species-pills-btn"
+              @click="showAllSpeciesPills = !showAllSpeciesPills"
+            >
+              {{ showAllSpeciesPills ? '收起种属列表' : `展开其余 ${hiddenSpeciesPillCount} 个种属` }}
+            </button>
+          </div>
           <div class="refractory-badges">
             <button
               type="button"
@@ -226,7 +381,7 @@ function selectCoverageSpecies(species: string): void {
               全部种属
             </button>
             <button
-              v-for="item in speciesBreakdown"
+              v-for="item in visibleSpeciesBreakdown"
               :key="item.species"
               type="button"
               class="species-pill-btn"
@@ -238,20 +393,91 @@ function selectCoverageSpecies(species: string): void {
           </div>
         </div>
 
-        <!-- 难治菌株警告徽章列表 -->
-        <div class="sub-block">
-          <h5 class="sub-title">难治菌株警告清单</h5>
-          <div v-if="!coverageReport?.refractory_hosts || coverageReport.refractory_hosts.length === 0"
-            class="wb-surface-muted empty-inline">
+        <!-- 难治菌株警告清单（按物种分组折叠收纳） -->
+        <div class="sub-block" data-testid="refractory-section">
+          <div class="sub-header-row">
+            <h5 class="sub-title">
+              难治菌株警告清单
+              <span v-if="allRefractoryHosts.length > 0" class="sub-title-meta">
+                ({{ filteredRefractoryCount }} / {{ allRefractoryHosts.length }} 株 ·
+                {{ filteredRefractoryGroups.length }} 个种属)
+              </span>
+            </h5>
+            <div v-if="allRefractoryHosts.length > 0" class="refractory-tools">
+              <input
+                v-model="refractorySearchQuery"
+                type="text"
+                class="wb-input refractory-search-input"
+                data-testid="refractory-search-input"
+                placeholder="筛选菌株编号或物种..."
+              />
+              <button
+                v-if="allRefractoryHosts.length > REFRACTORY_AUTO_EXPAND_MAX && !isRefractoryFiltering"
+                type="button"
+                class="wb-btn-outline compact-tool-btn"
+                data-testid="refractory-toggle-all-btn"
+                @click="toggleAllRefractoryGroups"
+              >
+                {{ allRefractoryGroupsExpanded ? '全部收起' : '全部展开' }}
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-if="allRefractoryHosts.length === 0"
+            class="wb-surface-muted empty-inline"
+          >
             当前阈值下暂无难治菌株（所有宿主均至少被 1 株噬菌体覆盖）。
           </div>
-          <div v-else class="refractory-badges">
-            <span v-for="host in coverageReport.refractory_hosts" :key="host.host_key || host.host_name"
-              class="wb-chip warn">
-              {{ host.host_name }}
-              <span v-if="host.host_species">({{ host.host_species }})</span>
-              - 已测 {{ host.tested_phages_count }} 株无有效裂解
-            </span>
+          <div
+            v-else-if="filteredRefractoryGroups.length === 0"
+            class="wb-surface-muted empty-inline"
+          >
+            未检索到匹配的难治菌株。
+          </div>
+          <div v-else class="refractory-group-list">
+            <div
+              v-for="group in filteredRefractoryGroups"
+              :key="group.species"
+              class="refractory-group-card"
+            >
+              <button
+                type="button"
+                class="refractory-group-header"
+                :data-testid="`refractory-group-${group.species}`"
+                :aria-expanded="isRefractoryGroupExpanded(group.species)"
+                @click="toggleRefractoryGroup(group.species)"
+              >
+                <span class="group-title-wrap">
+                  <span class="group-species-name">{{ group.species }}</span>
+                  <span class="group-count-badge">{{ group.hosts.length }} 株</span>
+                </span>
+                <span
+                  v-if="!isRefractoryGroupExpanded(group.species)"
+                  class="group-preview-text"
+                >
+                  {{ group.previewText }}
+                </span>
+                <span class="group-toggle-hint">
+                  {{ isRefractoryGroupExpanded(group.species) ? '收起' : '展开' }}
+                </span>
+              </button>
+              <div
+                v-if="isRefractoryGroupExpanded(group.species)"
+                class="refractory-group-body"
+              >
+                <span
+                  v-for="host in group.hosts"
+                  :key="host.host_key || host.host_name"
+                  class="wb-chip warn refractory-host-chip"
+                  data-testid="refractory-host-chip"
+                  :title="`${host.host_name} (${group.species}) - 已测 ${host.tested_phages_count} 株无有效裂解`"
+                >
+                  <strong>{{ host.host_name }}</strong>
+                  <span class="chip-meta">· 已测 {{ host.tested_phages_count }} 株</span>
+                </span>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -276,7 +502,22 @@ function selectCoverageSpecies(species: string): void {
                 <tr v-for="step in recommendedSteps" :key="step.step">
                   <td>#{{ step.step }}</td>
                   <td><strong>{{ step.phage_name }}</strong></td>
-                  <td>{{ step.newly_covered_hosts.join(', ') }}</td>
+                  <td class="step-hosts-cell">
+                    <span>{{ formatStepHostsText(step.newly_covered_hosts, step.step) }}</span>
+                    <button
+                      v-if="step.newly_covered_hosts.length > STEP_HOST_PREVIEW_LIMIT"
+                      type="button"
+                      class="inline-link-btn step-toggle-btn"
+                      :data-testid="`toggle-step-hosts-${step.step}`"
+                      @click="toggleStepHosts(step.step)"
+                    >
+                      {{
+                        isStepHostsExpanded(step.step)
+                          ? '收起'
+                          : `展开全部 (${step.newly_covered_hosts.length})`
+                      }}
+                    </button>
+                  </td>
                   <td>{{ step.cumulative_covered }}</td>
                   <td>{{ step.cumulative_coverage_pct.toFixed(1) }}%</td>
                 </tr>
@@ -327,8 +568,8 @@ function selectCoverageSpecies(species: string): void {
                   :disabled="!selectedPhageArtifact" compact label="发送选中噬菌体" />
               </div>
             </div>
-            <div class="table-wrap">
-              <table class="data-table">
+            <div class="table-wrap bridge-table-scroll">
+              <table class="data-table" data-testid="bridge-phages-table">
                 <thead>
                   <tr>
                     <th>选</th>
@@ -339,7 +580,7 @@ function selectCoverageSpecies(species: string): void {
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="phage in phages" :key="phage.sampleId">
+                  <tr v-for="phage in visibleBridgePhages" :key="phage.sampleId">
                     <td>
                       <input type="checkbox" :data-testid="`bridge-phage-check-${phage.sampleId}`"
                         :checked="selectedPhageIds.includes(phage.sampleId)"
@@ -363,6 +604,17 @@ function selectCoverageSpecies(species: string): void {
                 </tbody>
               </table>
             </div>
+            <div v-if="phages.length > BRIDGE_TABLE_COLLAPSE_LIMIT" class="bridge-table-foot">
+              <span>当前显示 {{ visibleBridgePhages.length }} / {{ phages.length }} 株</span>
+              <button
+                type="button"
+                class="inline-link-btn"
+                data-testid="toggle-bridge-phages-btn"
+                @click="showAllBridgePhages = !showAllBridgePhages"
+              >
+                {{ showAllBridgePhages ? '收起至前 30 株' : `展开全部 ${phages.length} 株` }}
+              </button>
+            </div>
           </div>
 
           <!-- 宿主测序清单 -->
@@ -374,8 +626,8 @@ function selectCoverageSpecies(species: string): void {
                   :disabled="!selectedHostArtifact" compact label="发送选中宿主" />
               </div>
             </div>
-            <div class="table-wrap">
-              <table class="data-table">
+            <div class="table-wrap bridge-table-scroll">
+              <table class="data-table" data-testid="bridge-hosts-table">
                 <thead>
                   <tr>
                     <th>选</th>
@@ -386,7 +638,7 @@ function selectCoverageSpecies(species: string): void {
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="host in hosts" :key="host.sampleId">
+                  <tr v-for="host in visibleBridgeHosts" :key="host.sampleId">
                     <td>
                       <input type="checkbox" :data-testid="`bridge-host-check-${host.sampleId}`"
                         :checked="selectedHostIds.includes(host.sampleId)"
@@ -410,6 +662,17 @@ function selectCoverageSpecies(species: string): void {
                   </tr>
                 </tbody>
               </table>
+            </div>
+            <div v-if="hosts.length > BRIDGE_TABLE_COLLAPSE_LIMIT" class="bridge-table-foot">
+              <span>当前显示 {{ visibleBridgeHosts.length }} / {{ hosts.length }} 株</span>
+              <button
+                type="button"
+                class="inline-link-btn"
+                data-testid="toggle-bridge-hosts-btn"
+                @click="showAllBridgeHosts = !showAllBridgeHosts"
+              >
+                {{ showAllBridgeHosts ? '收起至前 30 株' : `展开全部 ${hosts.length} 株` }}
+              </button>
             </div>
           </div>
         </div>
@@ -600,5 +863,166 @@ function selectCoverageSpecies(species: string): void {
   border-color: #2563eb;
   background: #2563eb;
   color: #ffffff;
+}
+
+.sub-header-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.sub-title-meta {
+  font-weight: 500;
+  color: #64748b;
+  font-size: 0.76rem;
+}
+
+.inline-link-btn {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #2563eb;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.inline-link-btn:hover {
+  text-decoration: underline;
+}
+
+.refractory-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.refractory-search-input {
+  width: 190px;
+  padding: 4px 8px;
+  font-size: 0.76rem;
+}
+
+.compact-tool-btn {
+  padding: 4px 10px;
+  font-size: 0.75rem;
+}
+
+.refractory-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.refractory-group-card {
+  border: 1px solid #fecaca;
+  border-radius: 8px;
+  background: #fffafb;
+  overflow: hidden;
+}
+
+.refractory-group-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.refractory-group-header:hover {
+  background: #fef2f2;
+}
+
+.group-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.group-species-name {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: #991b1b;
+}
+
+.group-count-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #fee2e2;
+  color: #b91c1c;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.group-preview-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  color: #64748b;
+}
+
+.group-toggle-hint {
+  flex-shrink: 0;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: #b91c1c;
+}
+
+.refractory-group-body {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px 10px;
+  border-top: 1px solid #fee2e2;
+  background: #ffffff;
+}
+
+.refractory-host-chip {
+  font-size: 0.74rem;
+}
+
+.chip-meta {
+  font-weight: 500;
+  opacity: 0.85;
+}
+
+.step-hosts-cell {
+  line-height: 1.5;
+}
+
+.step-toggle-btn {
+  margin-left: 8px;
+  white-space: nowrap;
+}
+
+.bridge-table-scroll {
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.bridge-table-scroll thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.bridge-table-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.76rem;
+  color: #64748b;
 }
 </style>

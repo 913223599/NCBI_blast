@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 66 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 67 份子文档）。
 
 ## 目录结构
 
@@ -56,6 +56,7 @@ docs/
 - [records/biobank/phage_host_param_propagation_fix.md](records/biobank/phage_host_param_propagation_fix.md) — 噬菌体保藏最适宿主/初始宿主参数传递、行内保存与远端写回防污染修复记录
 - [records/biobank/matching_experiment_plate_record.md](records/biobank/matching_experiment_plate_record.md) — 配型谱「实验-板-点位」录入模型阶段 1（实验设计、整板读数、作废语义）研发留档
 - [records/biobank/remote_login_qr_record.md](records/biobank/remote_login_qr_record.md) — 局域网远程扫码登录：headless 截取二维码回传页面展示（共享会话）留档
+- [records/biobank/matching_perf_and_host_matrix_labels_record.md](records/biobank/matching_perf_and_host_matrix_labels_record.md) — 配型谱按需加载/渲染性能优化、覆盖度收纳与宿主谱热图大矩阵分值修复留档（v2.7.38 – v2.7.41）
 
 ### 3.2 噬菌体平台与生信流水线 (`records/phage_and_bio/`)
 

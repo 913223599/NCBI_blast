@@ -1,0 +1,57 @@
+# 配型谱按需加载/渲染性能优化与宿主谱热图大矩阵分值修复留档（v2.7.38 – v2.7.41）
+
+- **日期**：2026-12-14
+- **版本范围**：`v2.7.38` – `v2.7.41`（按每项问题递增 `0.0.1`）
+- **关联模块**：
+  - `src/figure_studio/renderers/host_matrix_renderer.py`
+  - `src/web-next/src/views/Strain/modules/matching/composables/useMatchingWorkspace.ts`
+  - `src/web-next/src/views/Strain/modules/matching/MatchingModule.vue`
+  - `src/web-next/src/views/Strain/modules/matching/components/MatchingMatrixGrid.vue`
+  - `src/web-next/src/views/Strain/modules/matching/components/CoverageAndBridgePanel.vue`
+
+---
+
+## 1. 背景与实测问题
+
+在大规模配型谱数据（50 株噬菌体 × 142 株宿主菌、3,621 条实测记录、80+ 株难治菌株）实测中，存在以下 4 项渲染与性能瓶颈：
+
+1. **科研绘图工坊「双树联动宿主谱与特异性矩阵」大矩阵无单元格数值**：`HostMatrixRenderer._draw_dual_tree_heatmap` 硬编码了 `nr <= 16 and nc <= 18` 才绘制格子分值，大矩阵勾选「单元格内显示裂解/抑制分值」后仍为空白；且小数（如 EOP `0.05`）被整型格式化丢精度；稀疏特异性矩阵未响应 `show_values`。
+2. **配型工作台首屏全量并发拉取 + 3,621 行明细表全量挂载**：`refreshWorkspaceData()` 首屏即并发拉取 4 个重接口（矩阵、覆盖度、基因组关联、全量明细 JSON），且「实验明细与曲线」Tab 一次性挂载 3,621 行 `<tr>`。
+3. **二维配型矩阵大行列全量挂载**：50 × 142 = 7,100 个格（近 3 万 DOM 节点）一次性渲染，切换视角或筛选时交互卡顿。
+4. **覆盖度面板信息铺排冗长**：80+ 株难治菌株全部平铺为红药丸刷屏，物种快捷胶囊、推荐组合长宿主列表及测序清单表未做折叠收纳。
+
+---
+
+## 2. 分批次改动清单
+
+### 2.1 `v2.7.38` — 宿主谱热图大矩阵单元格分值与小数精度修复
+- 参照 VIRIDIC 双向热图大矩阵数值自适应策略（见 [figstudio_viridic_item_count_record.md](../phage_and_bio/figstudio_viridic_item_count_record.md)），移除 `src/figure_studio/renderers/host_matrix_renderer.py` 中 `nr <= 16 and nc <= 18` 硬限制。
+- 放宽大矩阵画布尺寸上限（宽最高 34 英寸、高最高 28 英寸），按单格物理尺寸（pt）动态计算字号与网格线宽，`cell_pt >= 4.5` 即绘制分值。
+- 新增 `_format_cell_value`：整数保持紧凑输出，小数（如 EOP `0.05`、`0.125`）保留有效小数位，避免被误格式化为 `0`。
+- `_draw_sparse_specificity` 同步响应 `req.show_values`。
+- 补充大矩阵（32 × 60）与 EOP 小数渲染回归测试于 `tests/figure_studio/test_figure_studio_renderers.py`。
+
+### 2.2 `v2.7.39` — 配型工作台 Tab 按需懒加载与实验明细表分页渲染
+- `useMatchingWorkspace.ts`：引入 `loadedTabs`、`workspaceEpoch` 与分 Tab 加载函数（`loadMatrixTabData`、`loadAssayDetailsOnly`、`loadBridgeTabData`），首屏位于 `matrix` Tab 时不再提前拉取 3,621 行全量明细与覆盖度报告；通过 `watch(activeTab)` 首次切入对应 Tab 时按需拉取并缓存；新增 `assayBadgeCount`、`assaysLoading`、`coverageLoading`。
+- `MatchingModule.vue`：明细表默认按 50 条/页分页渲染（可选 50 / 100 / 200 条/页），筛选或切换面板时自动复位第 1 页；为表格行添加 `contain: layout style`；传递组合加载态给覆盖度面板。
+- `matchingModule.test.ts` 新增第 9 项回归测试，验证首屏不请求明细/覆盖度、切 Tab 懒加载及 120 条明细按页渲染与翻页边界。
+
+### 2.3 `v2.7.40` — 二维配型矩阵大行列按需视窗分片渲染
+- `MatchingMatrixGrid.vue`：当显示行数 > 30 或显示列数 > 40 时启用按需视窗分页栏（默认 30 行 × 40 列，支持 30/60/全部行、40/80/全部列以及一键「展开全部单元格 / 恢复按需窗口」），同时兼容标准视角与转置视角，单元格 `edit-cell` 始终回传全局真实行列索引；小矩阵（<= 30 行且 <= 40 列）不显示多余分页栏。
+- 新增 `src/web-next/src/views/Strain/__tests__/matchingMatrixGrid.test.ts` 验证小矩阵零干扰与 45 × 95 大矩阵分片、翻页、转置及全展开。
+
+### 2.4 `v2.7.41` — 覆盖度面板难治菌株分组收纳与长列表整理
+- `CoverageAndBridgePanel.vue`：
+  - **难治菌株警告清单**：超过 6 株时默认按物种分组（`Map` 分组、按株数降序）折叠收纳，展示物种计数与前 3 株预览，点击分组按需展开单组标签，并内置关键词过滤（命中自动展开）与「全部展开 / 全部收起」；不超过 6 株时默认展开。
+  - **物种快捷胶囊**：超过 8 个种属时默认展示前 8 个（已选种属优先保留），提供「展开其余 N 个种属 / 收起」切换。
+  - **推荐噬菌体组合**：单步新增覆盖超过 8 株宿主时默认截断预览并提供「展开全部 (N) / 收起」。
+  - **测序清单双表**：超过 30 株时默认按需渲染前 30 行并可展开全部，同时固定表头与 360px 滚动视口。
+- 新增 `src/web-next/src/views/Strain/__tests__/coverageAndBridgePanel.test.ts` 验证上述 4 类收纳与按需展开交互。
+
+---
+
+## 3. 验证记录
+
+- 后端定向单测：`pytest tests/figure_studio/test_figure_studio_renderers.py tests/test_repo_hygiene.py -q` 通过。
+- 前端定向单测：`npx vitest run src/views/Strain/__tests__/matchingModule.test.ts src/views/Strain/__tests__/matchingMatrixGrid.test.ts src/views/Strain/__tests__/coverageAndBridgePanel.test.ts src/__tests__/vueSfcCompile.test.ts` 全部通过。
+- 前端静态检查与构建：`npm run lint`、`npx vue-tsc -b --noEmit`、`npm run build` 全部通过。
