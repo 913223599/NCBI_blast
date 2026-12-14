@@ -191,11 +191,17 @@ describe('PlateReadingBoard', () => {
     expect(wrapper.get('[data-testid="reset-view-btn"]').attributes('disabled')).toBeDefined()
   })
 
-  it('整板录完后按 Enter 先提交再进入下一块实验板', async () => {
+  it('整板录完后按 Enter 逐轮跳转（0-5 → H → T → 保存进入下一块实验板）', async () => {
     setupTwoPlates()
     const wrapper = await mountBoard()
+    const board = wrapper.get('[data-testid="plate-board"]')
     await wrapper.get('[data-testid="fill-all-negative-btn"]').trigger('click')
-    await wrapper.get('[data-testid="plate-board"]').trigger('keydown', { key: 'Enter' })
+    // 0-5 轮 -> Enter 切入 H 轮 -> Enter 切入 T 轮 -> Enter 触发保存并进入下一板
+    await board.trigger('keydown', { key: 'Enter' })
+    expect(wrapper.get('[data-testid="phase-btn-halo"]').classes()).toContain('active')
+    await board.trigger('keydown', { key: 'Enter' })
+    expect(wrapper.get('[data-testid="phase-btn-turbid"]').classes()).toContain('active')
+    await board.trigger('keydown', { key: 'Enter' })
     await flushPromises()
 
     // 整板全阴会覆盖 A1 原值，需确认后才提交并进入下一板
@@ -212,8 +218,11 @@ describe('PlateReadingBoard', () => {
   it('覆盖确认取消时停留在当前板，不进入下一板', async () => {
     setupTwoPlates()
     const wrapper = await mountBoard()
+    const board = wrapper.get('[data-testid="plate-board"]')
     await wrapper.get('[data-testid="fill-all-negative-btn"]').trigger('click')
-    await wrapper.get('[data-testid="plate-board"]').trigger('keydown', { key: 'Enter' })
+    await board.trigger('keydown', { key: 'Enter' })
+    await board.trigger('keydown', { key: 'Enter' })
+    await board.trigger('keydown', { key: 'Enter' })
     await flushPromises()
 
     const dialog = useConfirmDialog()
@@ -450,15 +459,18 @@ describe('PlateReadingBoard', () => {
     expect(wrapper.find('[data-testid="plate-item-E1209-H02-01"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="plate-item-E1209-H03-01"]').exists()).toBe(true)
 
-    // 已读板未做任何修改，直接按 Enter 切换下一板：不应重复提交，且应跳过 plate_void 直接进 plate_3
-    await wrapper.get('[data-testid="plate-board"]').trigger('keydown', { key: 'Enter' })
+    // 已读板未做任何修改，连续按 Enter 走完 0-5 -> H -> T -> 切换下一板：不应重复提交，且跳过 plate_void 直接进 plate_3
+    const board = wrapper.get('[data-testid="plate-board"]')
+    await board.trigger('keydown', { key: 'Enter' })
+    await board.trigger('keydown', { key: 'Enter' })
+    await board.trigger('keydown', { key: 'Enter' })
     await flushPromises()
     expect(mockSubmitMatchingPlateReadings).not.toHaveBeenCalled()
     expect(mockGetMatchingPlate).toHaveBeenLastCalledWith('plate_3')
     wrapper.unmount()
   })
 
-  it('支持键盘 H/T 自动回溯标给刚赋阳性分的孔、标记笔刷、阴性自动清空与读板时点提交', async () => {
+  it('支持三轮循环录入（0-5 -> H -> T 均遍历全部已指派孔）、短按空格跳过、鼠标笔刷与读板时点提交', async () => {
     window.localStorage.removeItem('biobank_plate_read_timepoint')
     mockGetMatchingPlate.mockResolvedValue({
       success: true,
@@ -477,39 +489,61 @@ describe('PlateReadingBoard', () => {
     })
     const wrapper = await mountBoard()
 
-    // 1. 回显既有 H 标记与读板时点
+    // 1. 回显既有 H 标记与读板时点，初始处于 0-5 裂解轮
+    expect(wrapper.get('[data-testid="phase-btn-grade"]').classes()).toContain('active')
     expect(wrapper.get('[data-testid="board-well-A1"]').find('[data-testid="well-flag-H-A1"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="board-well-A1"]').find('[data-testid="well-flag-T-A1"]').exists()).toBe(false)
     const tpSelect = wrapper.get('[data-testid="read-timepoint-select"]')
     expect((tpSelect.element as HTMLSelectElement).value).toBe('24h')
 
-    // 2. 键盘流：当前焦点 A2（首个未读），按 4 赋 +++ 并自动跳到 B1，紧按 h 与 t 应自动回溯打给 A2
+    // 2. 0-5 轮：A2 赋 4(+++) 自动跳到 B1；在 0-5 轮直接按 h 不会再偷偷回溯打给 A2
     const board = wrapper.get('[data-testid="plate-board"]')
     await board.trigger('keydown', { key: '4' })
     expect(wrapper.get('[data-testid="board-well-A2"]').text()).toContain('+++')
     expect(wrapper.get('[data-testid="board-well-B1"]').classes()).toContain('active')
+    await board.trigger('keydown', { key: 'h' })
+    expect(wrapper.get('[data-testid="board-well-A2"]').find('[data-testid="well-flag-H-A2"]').exists()).toBe(false)
+
+    // 3. 给末孔 B1 赋 0(-) 后，自动循环回到首位 A1 并切入 H 轮
+    await board.trigger('keydown', { key: '0' })
+    expect(wrapper.get('[data-testid="phase-btn-halo"]').classes()).toContain('active')
+    expect(wrapper.get('[data-testid="board-well-A1"]').classes()).toContain('active')
+
+    // 4. H 轮遍历全部已指派孔（A1, A2, B1）：
+    // A1 短按空格跳过（保留既有 H）-> 焦至 A2 -> 按 h 标 H 焦至 B1 -> B1（阴性）短按空格跳过 -> 自动循环至首位 A1 切入 T 轮
+    await board.trigger('keydown', { key: ' ' })
+    await board.trigger('keyup', { key: ' ' })
+    expect(wrapper.get('[data-testid="board-well-A1"]').find('[data-testid="well-flag-H-A1"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="board-well-A2"]').classes()).toContain('active')
 
     await board.trigger('keydown', { key: 'h' })
-    await board.trigger('keydown', { key: 't' })
     expect(wrapper.get('[data-testid="board-well-A2"]').find('[data-testid="well-flag-H-A2"]').exists()).toBe(true)
-    expect(wrapper.get('[data-testid="board-well-A2"]').find('[data-testid="well-flag-T-A2"]').exists()).toBe(true)
-    // 焦点保持在 B1 不乱跳
     expect(wrapper.get('[data-testid="board-well-B1"]').classes()).toContain('active')
 
-    // 3. 鼠标标记笔刷：选中 T 笔刷点 A1（阳性）切换出 T，点 B1（未读阴性）不应标出 T
-    await wrapper.get('[data-testid="flag-brush-T"]').trigger('click')
-    await wrapper.get('[data-testid="board-well-A1"]').trigger('click')
-    expect(wrapper.get('[data-testid="board-well-A1"]').find('[data-testid="well-flag-T-A1"]').exists()).toBe(true)
-    await wrapper.get('[data-testid="board-well-B1"]').trigger('click')
-    expect(wrapper.get('[data-testid="board-well-B1"]').find('[data-testid="well-flag-T-B1"]').exists()).toBe(false)
+    await board.trigger('keydown', { key: ' ' })
+    await board.trigger('keyup', { key: ' ' })
+    expect(wrapper.get('[data-testid="phase-btn-turbid"]').classes()).toContain('active')
+    expect(wrapper.get('[data-testid="board-well-A1"]').classes()).toContain('active')
 
-    // 4. 将 A2 改回阴性 '-' 时自动清除 A2 的 H/T
+    // 5. T 轮：A1 按 t 标 T -> A2 按 1 标 T -> B1 短按空格跳过完成
+    await board.trigger('keydown', { key: 't' })
+    expect(wrapper.get('[data-testid="board-well-A1"]').find('[data-testid="well-flag-T-A1"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="board-well-A2"]').classes()).toContain('active')
+
+    await board.trigger('keydown', { key: '1' })
+    expect(wrapper.get('[data-testid="board-well-A2"]').find('[data-testid="well-flag-T-A2"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="board-well-B1"]').classes()).toContain('active')
+
+    await board.trigger('keydown', { key: ' ' })
+    await board.trigger('keyup', { key: ' ' })
+
+    // 6. 鼠标笔刷仍保留可用：把 A2 改回阴性 '-' 自动清除其 H/T
     await wrapper.get('[data-testid="palette--"]').trigger('click')
     await wrapper.get('[data-testid="board-well-A2"]').trigger('click')
     expect(wrapper.get('[data-testid="board-well-A2"]').find('[data-testid="well-flag-H-A2"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="board-well-A2"]').find('[data-testid="well-flag-T-A2"]').exists()).toBe(false)
 
-    // 5. 切换读板时点为 48h 并提交，校验 payload
+    // 7. 读板时点切换为 48h 并提交，校验 payload
     await tpSelect.setValue('48h')
     await wrapper.get('[data-testid="submit-plate-readings-btn"]').trigger('click')
     await flushPromises()
@@ -523,12 +557,66 @@ describe('PlateReadingBoard', () => {
     expect(a2Payload.has_halo).toBe(false)
     expect(a2Payload.is_turbid).toBe(false)
 
-    // 6. 判读参照包含自外裂解复点与 H/T 口径说明
+    // 8. 判读参照包含自外裂解复点与 H/T 口径说明
     await wrapper.get('[data-testid="toggle-reference-panel"]').trigger('click')
     const refPanel = wrapper.get('[data-testid="reference-panel"]')
     expect(refPanel.text()).toContain('稀释复点')
     expect(refPanel.text()).toContain('H')
     expect(refPanel.text()).toContain('T')
     wrapper.unmount()
+  })
+
+  it('三轮均支持长按空格执行本步全阴并自动推进至下一轮', async () => {
+    vi.useFakeTimers()
+    try {
+      mockGetMatchingPlate.mockResolvedValue({
+        success: true,
+        item: {
+          ...PLATE_SUMMARY,
+          layout: { shape: 'square', capacity: 4, points: [], warnings: [] },
+          wells: WELLS,
+          assays: [
+            {
+              ...EXISTING_ASSAY,
+              condition: { has_halo: true, is_turbid: true },
+            },
+          ],
+          read_count: 1,
+        },
+      })
+      const wrapper = await mountBoard()
+      const board = wrapper.get('[data-testid="plate-board"]')
+
+      // 1. 先切到 H 轮，长按空格清掉全板 H 并自动切入 T 轮首位
+      await wrapper.get('[data-testid="phase-btn-halo"]').trigger('click')
+      expect(wrapper.get('[data-testid="board-well-A1"]').find('[data-testid="well-flag-H-A1"]').exists()).toBe(true)
+      await board.trigger('keydown', { key: ' ' })
+      vi.advanceTimersByTime(500)
+      await board.trigger('keyup', { key: ' ' })
+      expect(wrapper.get('[data-testid="board-well-A1"]').find('[data-testid="well-flag-H-A1"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="phase-btn-turbid"]').classes()).toContain('active')
+      expect(wrapper.get('[data-testid="board-well-A1"]').classes()).toContain('active')
+
+      // 2. 在 T 轮长按空格清掉全板 T
+      expect(wrapper.get('[data-testid="board-well-A1"]').find('[data-testid="well-flag-T-A1"]').exists()).toBe(true)
+      await board.trigger('keydown', { key: ' ' })
+      vi.advanceTimersByTime(500)
+      await board.trigger('keyup', { key: ' ' })
+      expect(wrapper.get('[data-testid="board-well-A1"]').find('[data-testid="well-flag-T-A1"]').exists()).toBe(false)
+
+      // 3. 切回 0-5 轮长按空格整板全阴并自动进入 H 轮首位
+      await wrapper.get('[data-testid="phase-btn-grade"]').trigger('click')
+      await board.trigger('keydown', { key: ' ' })
+      vi.advanceTimersByTime(500)
+      await board.trigger('keyup', { key: ' ' })
+      expect(wrapper.get('[data-testid="board-well-A1"]').text()).toContain('-')
+      expect(wrapper.get('[data-testid="board-well-A2"]').text()).toContain('-')
+      expect(wrapper.get('[data-testid="board-well-B1"]').text()).toContain('-')
+      expect(wrapper.get('[data-testid="phase-btn-halo"]').classes()).toContain('active')
+      expect(wrapper.get('[data-testid="board-well-A1"]').classes()).toContain('active')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

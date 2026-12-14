@@ -1,6 +1,6 @@
 {
   "name": "ncbi-blast-root",
-  "version": "2.7.60",
+  "version": "2.7.61",
   "private": true,
   "scripts": {
     "dev": "npm run dev --prefix src/web-next",

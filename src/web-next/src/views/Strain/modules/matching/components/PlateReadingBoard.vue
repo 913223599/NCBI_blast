@@ -1,10 +1,10 @@
 <script setup lang="ts">
 /**
  * MatchingPlateReading - 单板读数录入
- * 左侧板列表、右侧点位点阵；默认全阴底稿，只改阳性点位，整板一次提交。
- * 键盘：0-5 赋等级、←/→ 或 ↑/↓ 移动点位、空格整板全阴、Ctrl+Enter 提交。
+ * 左侧板列表、右侧点位点阵；三轮循环录入（0-5 裂解 -> H 晕环 -> T 中心混浊），整板一次提交。
+ * 键盘：0-5 赋等级、H/T 或 1 标表型、0 清除、短按空格跳过/长按空格本步全阴、Enter 逐轮跳转、Ctrl+Enter 提交。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getBridge } from '../../../../../bridge'
 import type {
   MatchingPanel,
@@ -75,6 +75,16 @@ function persistTimepoint(val: string): void {
   }
 }
 
+type ReadingPhase = 'grade' | 'halo' | 'turbid'
+
+const READING_PHASE_OPTIONS: ReadonlyArray<{ value: ReadingPhase; step: string; label: string; hint: string }> = [
+  { value: 'grade', step: '1', label: '裂解 0-5', hint: '0–5 赋分' },
+  { value: 'halo', step: '2', label: '晕环 H', hint: 'H/1 标记 · 0 清' },
+  { value: 'turbid', step: '3', label: '混浊 T', hint: 'T/1 标记 · 0 清' },
+]
+
+const SPACE_HOLD_MS = 450
+
 const plates = ref<MatchingPlateSummary[]>([])
 const selectedPlateId = ref<string | null>(null)
 const plate = ref<MatchingPlateDetail | null>(null)
@@ -82,8 +92,11 @@ const grades = ref<Record<string, SpotGrade>>({})
 /** 单点位可选表型标记（仅阳性孔生效）：H=有晕环，T=中心混浊(疑似温和) */
 const haloFlags = ref<Record<string, boolean>>({})
 const turbidFlags = ref<Record<string, boolean>>({})
-/** 最近一次被赋阳性分的点位，用于键盘自动跳格后紧按 H/T 回溯标记 */
-const lastGradedLabel = ref<string | null>(null)
+/** 当前键盘三轮录入阶段：裂解 0-5 -> 晕环 H -> 中心混浊 T */
+const readingPhase = ref<ReadingPhase>('grade')
+const spaceHolding = ref(false)
+let spaceHoldTimer: ReturnType<typeof setTimeout> | null = null
+let spaceHoldTriggered = false
 /** 本板已有读数的原始等级，用于覆盖前提示冲突 */
 const originalGrades = ref<Record<string, SpotGrade>>({})
 const dirty = ref<Set<string>>(new Set())
@@ -426,11 +439,6 @@ function setGrade(label: string, grade: SpotGrade): void {
     if (turbidFlags.value[label]) {
       turbidFlags.value = { ...turbidFlags.value, [label]: false }
     }
-    if (lastGradedLabel.value === label) {
-      lastGradedLabel.value = null
-    }
-  } else {
-    lastGradedLabel.value = label
   }
   const next = new Set(dirty.value)
   next.add(label)
@@ -440,23 +448,98 @@ function setGrade(label: string, grade: SpotGrade): void {
   unsavedLabels.value = nextUnsaved
 }
 
-function toggleWellFlag(label: string, flag: 'H' | 'T'): void {
-  if (!wellByLabel.value.get(label)?.phageId) return
-  if (gradeOf(label) === '-') {
+function setWellFlagValue(label: string, flag: 'H' | 'T', value: boolean): boolean {
+  if (!wellByLabel.value.get(label)?.phageId) return false
+  if (value && gradeOf(label) === '-') {
     appStore.showNotification('仅阳性裂解孔可标记 H（晕环）或 T（中心混浊）', 'info')
-    return
+    return false
+  }
+  const prev = flag === 'H' ? Boolean(haloFlags.value[label]) : Boolean(turbidFlags.value[label])
+  if (flag === 'H') {
+    haloFlags.value = { ...haloFlags.value, [label]: value }
+  } else {
+    turbidFlags.value = { ...turbidFlags.value, [label]: value }
+  }
+  if (prev !== value || value) {
+    const next = new Set(dirty.value)
+    next.add(label)
+    dirty.value = next
+    const nextUnsaved = new Set(unsavedLabels.value)
+    nextUnsaved.add(label)
+    unsavedLabels.value = nextUnsaved
+  }
+  return true
+}
+
+function toggleWellFlag(label: string, flag: 'H' | 'T'): void {
+  const current = flag === 'H' ? Boolean(haloFlags.value[label]) : Boolean(turbidFlags.value[label])
+  setWellFlagValue(label, flag, !current)
+}
+
+function clearAllFlag(flag: 'H' | 'T'): void {
+  const targetMap = flag === 'H' ? { ...haloFlags.value } : { ...turbidFlags.value }
+  const touched = new Set(dirty.value)
+  const nextUnsaved = new Set(unsavedLabels.value)
+  for (const label of assignedLabels.value) {
+    if (targetMap[label]) {
+      targetMap[label] = false
+      touched.add(label)
+      nextUnsaved.add(label)
+    }
   }
   if (flag === 'H') {
-    haloFlags.value = { ...haloFlags.value, [label]: !haloFlags.value[label] }
+    haloFlags.value = targetMap
   } else {
-    turbidFlags.value = { ...turbidFlags.value, [label]: !turbidFlags.value[label] }
+    turbidFlags.value = targetMap
   }
-  const next = new Set(dirty.value)
-  next.add(label)
-  dirty.value = next
-  const nextUnsaved = new Set(unsavedLabels.value)
-  nextUnsaved.add(label)
+  dirty.value = touched
   unsavedLabels.value = nextUnsaved
+}
+
+function setReadingPhase(phase: ReadingPhase, focusBoard = false): void {
+  readingPhase.value = phase
+  activePos.value = 0
+  if (focusBoard) {
+    boardRef.value?.focus()
+  }
+}
+
+function advanceOrCyclePhase(): void {
+  const total = navigableOrder.value.length
+  if (total === 0) return
+  if (activePos.value < total - 1) {
+    moveActive(1)
+    return
+  }
+  if (readingPhase.value === 'grade') {
+    setReadingPhase('halo')
+  } else if (readingPhase.value === 'halo') {
+    setReadingPhase('turbid')
+  }
+}
+
+function cancelSpaceHold(): void {
+  if (spaceHoldTimer !== null) {
+    clearTimeout(spaceHoldTimer)
+    spaceHoldTimer = null
+  }
+  spaceHolding.value = false
+  spaceHoldTriggered = false
+}
+
+function executeSpaceHoldNegative(): void {
+  if (readingPhase.value === 'grade') {
+    fillAll('-')
+    setReadingPhase('halo')
+    appStore.showNotification('本板裂解等级已全设为阴性（-），进入 H 晕环轮', 'info')
+  } else if (readingPhase.value === 'halo') {
+    clearAllFlag('H')
+    setReadingPhase('turbid')
+    appStore.showNotification('本板晕环 H 已全清，进入 T 混浊轮', 'info')
+  } else {
+    clearAllFlag('T')
+    appStore.showNotification('本板中心混浊 T 已全清，按 Enter 保存并进入下一板', 'info')
+  }
 }
 
 function applyBrush(label: string): void {
@@ -535,9 +618,6 @@ function fillAll(grade: SpotGrade): void {
   grades.value = next
   haloFlags.value = nextHalo
   turbidFlags.value = nextTurbid
-  if (grade === '-') {
-    lastGradedLabel.value = null
-  }
   dirty.value = touched
   unsavedLabels.value = nextUnsaved
 }
@@ -578,7 +658,6 @@ function loadGradesFromAssays(): void {
   haloFlags.value = nextHalo
   turbidFlags.value = nextTurbid
   originalGrades.value = originals
-  lastGradedLabel.value = null
   if (detectedTimepoint) {
     readTimepoint.value = detectedTimepoint
   }
@@ -622,6 +701,8 @@ async function loadPlate(plateId: string): Promise<void> {
       return
     }
     plate.value = res.item
+    readingPhase.value = 'grade'
+    cancelSpaceHold()
     loadGradesFromAssays()
     syncActiveToFirstUnread()
   } catch (err) {
@@ -656,14 +737,6 @@ function moveActive(delta: number): void {
   activePos.value = Math.min(total - 1, Math.max(0, activePos.value + delta))
 }
 
-function moveToNextUnread(): void {
-  const nextPos = navigableOrder.value.findIndex((idx) => {
-    const label = displayPoints.value[idx]?.label
-    return Boolean(label && !dirty.value.has(label))
-  })
-  if (nextPos >= 0) activePos.value = nextPos
-}
-
 function handleKeydown(event: KeyboardEvent): void {
   if (!plate.value) return
   const key = event.key
@@ -674,43 +747,80 @@ function handleKeydown(event: KeyboardEvent): void {
   }
   if (key === 'Enter') {
     event.preventDefault()
-    if (plateComplete.value) {
-      void goNextPlate()
+    if (readingPhase.value === 'grade') {
+      setReadingPhase('halo')
+    } else if (readingPhase.value === 'halo') {
+      setReadingPhase('turbid')
     } else {
-      moveToNextUnread()
+      void goNextPlate()
     }
     return
   }
-  if (GRADE_KEY_MAP[key]) {
-    const rawIndex = activeRawIndex.value
-    const label = rawIndex >= 0 ? displayPoints.value[rawIndex]?.label : undefined
+  if (key === ' ') {
+    event.preventDefault()
+    if (event.repeat || spaceHoldTimer !== null || spaceHoldTriggered) return
+    spaceHolding.value = true
+    spaceHoldTriggered = false
+    spaceHoldTimer = setTimeout(() => {
+      spaceHoldTimer = null
+      spaceHolding.value = false
+      spaceHoldTriggered = true
+      executeSpaceHoldNegative()
+    }, SPACE_HOLD_MS)
+    return
+  }
+
+  const rawIndex = activeRawIndex.value
+  const label = rawIndex >= 0 ? displayPoints.value[rawIndex]?.label : undefined
+  const noModifier = !event.ctrlKey && !event.metaKey && !event.altKey
+
+  if (readingPhase.value === 'grade' && noModifier && GRADE_KEY_MAP[key]) {
     if (label) {
       event.preventDefault()
       setGrade(label, GRADE_KEY_MAP[key])
-      // 录到本板最后一个点位就停住，不再向后跳空孔
-      if (activePos.value < navigableOrder.value.length - 1) moveActive(1)
+      advanceOrCyclePhase()
     }
     return
   }
-  if (!event.ctrlKey && !event.metaKey && !event.altKey && (key === 'h' || key === 'H' || key === 't' || key === 'T')) {
-    const flag: 'H' | 'T' = key === 'h' || key === 'H' ? 'H' : 'T'
-    const rawIndex = activeRawIndex.value
-    const curLabel = rawIndex >= 0 ? displayPoints.value[rawIndex]?.label : undefined
-    // 当前焦点已是阳性则切当前孔；若刚打完阳性分自动跳到下一格，则回溯标给刚打完的阳性孔
-    let targetLabel = curLabel
-    if (
-      (!curLabel || gradeOf(curLabel) === '-') &&
-      lastGradedLabel.value &&
-      gradeOf(lastGradedLabel.value) !== '-'
-    ) {
-      targetLabel = lastGradedLabel.value
+  if (readingPhase.value === 'halo' && noModifier) {
+    if (key === 'h' || key === 'H' || key === '1') {
+      if (label) {
+        event.preventDefault()
+        if (setWellFlagValue(label, 'H', true)) {
+          advanceOrCyclePhase()
+        }
+      }
+      return
     }
-    if (targetLabel) {
-      event.preventDefault()
-      toggleWellFlag(targetLabel, flag)
+    if (key === '0') {
+      if (label) {
+        event.preventDefault()
+        setWellFlagValue(label, 'H', false)
+        advanceOrCyclePhase()
+      }
+      return
     }
-    return
   }
+  if (readingPhase.value === 'turbid' && noModifier) {
+    if (key === 't' || key === 'T' || key === '1') {
+      if (label) {
+        event.preventDefault()
+        if (setWellFlagValue(label, 'T', true)) {
+          advanceOrCyclePhase()
+        }
+      }
+      return
+    }
+    if (key === '0') {
+      if (label) {
+        event.preventDefault()
+        setWellFlagValue(label, 'T', false)
+        advanceOrCyclePhase()
+      }
+      return
+    }
+  }
+
   switch (key) {
     case 'ArrowRight':
     case 'Tab':
@@ -731,12 +841,18 @@ function handleKeydown(event: KeyboardEvent): void {
       else moveActive(delta)
       break
     }
-    case ' ':
-      event.preventDefault()
-      fillAll('-')
-      break
     default:
       break
+  }
+}
+
+function handleKeyup(event: KeyboardEvent): void {
+  if (event.key !== ' ') return
+  event.preventDefault()
+  const alreadyTriggered = spaceHoldTriggered
+  cancelSpaceHold()
+  if (!alreadyTriggered && plate.value) {
+    advanceOrCyclePhase()
   }
 }
 
@@ -889,6 +1005,10 @@ watch(
 onMounted(() => {
   void loadPlates()
 })
+
+onBeforeUnmount(() => {
+  cancelSpaceHold()
+})
 </script>
 
 <template>
@@ -999,13 +1119,35 @@ onMounted(() => {
 
         <div class="board-body">
           <div class="board-stage">
+            <div class="phase-strip" data-testid="reading-phase-strip">
+              <button
+                v-for="item in READING_PHASE_OPTIONS"
+                :key="item.value"
+                type="button"
+                class="phase-pill"
+                :class="[`phase-${item.value}`, { active: readingPhase === item.value }]"
+                :data-testid="`phase-btn-${item.value}`"
+                @click="setReadingPhase(item.value, true)"
+              >
+                <span class="phase-step">{{ item.step }}</span>
+                <strong>{{ item.label }}</strong>
+                <small>{{ item.hint }}</small>
+              </button>
+              <span v-if="spaceHolding" class="space-hold-tip">按住清本步…松开跳过</span>
+            </div>
+
             <div
               ref="boardRef"
               class="board-canvas"
-              :class="plate.layout?.shape === 'round' ? 'board-round' : 'board-square'"
+              :class="[
+                plate.layout?.shape === 'round' ? 'board-round' : 'board-square',
+                `canvas-phase-${readingPhase}`,
+              ]"
               tabindex="0"
               data-testid="plate-board"
               @keydown="handleKeydown"
+              @keyup="handleKeyup"
+              @blur="cancelSpaceHold"
             >
               <span class="board-corner" data-testid="board-corner">左上 {{ anchorLabel }}</span>
               <span class="board-up">↑ 上</span>
@@ -1067,7 +1209,7 @@ onMounted(() => {
               <span v-else class="hint-muted">已是最后一块板</span>
             </div>
             <p v-else class="board-progress-hint">
-              已录 {{ readCount }}/{{ assignedLabels.length }} · 下一个未读点位按 <kbd>Enter</kbd> 跳转
+              已录 {{ readCount }}/{{ assignedLabels.length }} · 短按 <kbd>空格</kbd> 跳过、长按本步全阴 · <kbd>Enter</kbd> 下一轮
             </p>
           </div>
 
@@ -1113,9 +1255,8 @@ onMounted(() => {
             </div>
 
             <p class="keyboard-hint">
-              点选等级或标记笔刷后点击点位；键盘 <kbd>0</kbd>–<kbd>5</kbd> 赋值并自动跳格，
-              <kbd>H</kbd>/<kbd>T</kbd> 给刚赋分或当前阳性孔标晕环/混浊，<kbd>Enter</kbd> 下一未读/下一板，
-              <kbd>空格</kbd> 全阴，<kbd>Ctrl</kbd>+<kbd>Enter</kbd> 提交。
+              键盘按三轮循环：<kbd>0</kbd>–<kbd>5</kbd> 录完自动回首位进 <kbd>H</kbd> 轮（<kbd>H</kbd>/<kbd>1</kbd> 标、<kbd>0</kbd> 清）再进 <kbd>T</kbd> 轮（<kbd>T</kbd>/<kbd>1</kbd> 标、<kbd>0</kbd> 清）；
+              短按 <kbd>空格</kbd> 跳过本孔，长按 <kbd>空格</kbd> 本步全阴；<kbd>Enter</kbd> 逐轮跳转（0-5→H→T→下一板），<kbd>Ctrl</kbd>+<kbd>Enter</kbd> 随时提交。
             </p>
 
             <div class="quick-actions">

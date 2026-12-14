@@ -239,6 +239,101 @@
   min-width: 0;
 }
 
+.phase-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.phase-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #475569;
+  font-size: 0.68rem;
+  cursor: pointer;
+  line-height: 1.25;
+}
+
+.phase-pill small {
+  font-size: 0.6rem;
+  color: #94a3b8;
+  font-weight: 500;
+}
+
+.phase-step {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #e2e8f0;
+  color: #475569;
+  font-size: 0.6rem;
+  font-weight: 700;
+}
+
+.phase-pill.phase-grade.active {
+  border-color: #2563eb;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.phase-pill.phase-grade.active .phase-step {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.phase-pill.phase-halo.active {
+  border-color: #0e7490;
+  background: #ecfeff;
+  color: #0e7490;
+}
+
+.phase-pill.phase-halo.active .phase-step {
+  background: #0e7490;
+  color: #ffffff;
+}
+
+.phase-pill.phase-turbid.active {
+  border-color: #d97706;
+  background: #fffbeb;
+  color: #b45309;
+}
+
+.phase-pill.phase-turbid.active .phase-step {
+  background: #d97706;
+  color: #ffffff;
+}
+
+.phase-pill.active small {
+  color: inherit;
+  opacity: 0.78;
+}
+
+.space-hold-tip {
+  font-size: 0.66rem;
+  color: #b45309;
+  background: #fef3c7;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-weight: 600;
+}
+
+.board-canvas.canvas-phase-halo {
+  border-color: #67e8f9;
+}
+
+.board-canvas.canvas-phase-turbid {
+  border-color: #fcd34d;
+}
+
 .view-strip {
   margin: 0;
   display: flex;
