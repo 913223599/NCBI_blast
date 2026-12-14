@@ -4,7 +4,7 @@
  * 集成配型面板管理、二维配型矩阵、实验明细与 OD600 曲线编辑、覆盖度试算、
  * 干湿基因组联动与 Figure Studio / Pan-Genomics 跨模块流转。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import type { MatchingMetric } from '../../../../bridge/domains/biobankMatching'
 import SendToMenu from '../../../../components/common/SendToMenu.vue'
@@ -41,7 +41,10 @@ const {
   normalizedHosts,
   readinessById,
   assayListRows,
+  assayBadgeCount,
   loading,
+  assaysLoading,
+  coverageLoading,
   saving,
   resolving,
   selectedPhageIds,
@@ -90,6 +93,9 @@ const newPanelMetric = ref<MatchingMetric>('lysis_score')
 
 const assaySearchQuery = ref('')
 const assayOutcomeFilter = ref<'all' | 'positive' | 'negative'>('all')
+const assayPage = ref(1)
+const assayPageSize = ref(50)
+const ASSAY_PAGE_SIZE_OPTIONS = [50, 100, 200]
 
 const MATRIX_PHAGE_TARGETS: WorkflowTargetModule[] = ['pan_genomics', 'phylo']
 
@@ -110,6 +116,47 @@ const filteredAssayRows = computed(() => {
     )
   })
 })
+
+const assayTotalPages = computed(() =>
+  Math.max(1, Math.ceil(filteredAssayRows.value.length / assayPageSize.value))
+)
+
+const pagedAssayRows = computed(() => {
+  const safePage = Math.min(Math.max(1, assayPage.value), assayTotalPages.value)
+  const start = (safePage - 1) * assayPageSize.value
+  return filteredAssayRows.value.slice(start, start + assayPageSize.value)
+})
+
+const assayRangeText = computed(() => {
+  const total = filteredAssayRows.value.length
+  if (total === 0) return '0 / 0'
+  const safePage = Math.min(Math.max(1, assayPage.value), assayTotalPages.value)
+  const start = (safePage - 1) * assayPageSize.value + 1
+  const end = Math.min(total, start + assayPageSize.value - 1)
+  return `${start} - ${end} / 共 ${total} 条`
+})
+
+watch([assaySearchQuery, assayOutcomeFilter, assayPageSize, activePanelId], () => {
+  assayPage.value = 1
+})
+
+watch(assayTotalPages, (maxPage) => {
+  if (assayPage.value > maxPage) {
+    assayPage.value = maxPage
+  }
+})
+
+function prevAssayPage(): void {
+  if (assayPage.value > 1) {
+    assayPage.value -= 1
+  }
+}
+
+function nextAssayPage(): void {
+  if (assayPage.value < assayTotalPages.value) {
+    assayPage.value += 1
+  }
+}
 
 function onPanelSelectChange(event: Event): void {
   const target = event.target as HTMLSelectElement
@@ -346,7 +393,7 @@ onMounted(() => {
         :aria-selected="activeTab === 'assays'"
         @click="activeTab = 'assays'"
       >
-        {{ t('strain.matching.tab_assays') }} ({{ assayListRows.length }})
+        {{ t('strain.matching.tab_assays') }} ({{ assayBadgeCount }})
       </button>
       <button
         type="button"
@@ -475,65 +522,104 @@ onMounted(() => {
         </select>
       </div>
 
-      <div v-if="filteredAssayRows.length === 0" class="wb-surface-muted empty-inline-box">
+      <div v-if="assaysLoading" class="wb-surface-muted empty-inline-box">
+        <p>正在按需加载实验明细...</p>
+      </div>
+
+      <div v-else-if="filteredAssayRows.length === 0" class="wb-surface-muted empty-inline-box">
         <p>{{ t('strain.matching.empty_title') }}</p>
         <button type="button" class="wb-btn-outline" @click="openNewAssayDrawer">
           + 录入首条测定记录
         </button>
       </div>
 
-      <div v-else class="assays-table-wrap">
-        <table class="assays-table" data-testid="assays-detail-table">
-          <thead>
-            <tr>
-              <th>噬菌体</th>
-              <th>宿主菌</th>
-              <th>宿主物种</th>
-              <th>点滴等级</th>
-              <th>裂解分</th>
-              <th>EOP</th>
-              <th>噬斑 / 晕环 (mm)</th>
-              <th>OD600 抑制率 / AUC</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="row in filteredAssayRows" :key="row.rowKey">
-              <td><strong>{{ row.phageName }}</strong></td>
-              <td>{{ row.hostName }}</td>
-              <td class="species-cell">{{ row.hostSpecies || '-' }}</td>
-              <td>{{ row.spotGrade || '-' }}</td>
-              <td>{{ row.lysisScore !== null ? row.lysisScore : '-' }}</td>
-              <td>{{ row.eop !== null ? row.eop : '-' }}</td>
-              <td>
-                {{ row.plaqueDiameterMm ?? '-' }} / {{ row.haloDiameterMm ?? '-' }}
-              </td>
-              <td>
-                <span v-if="row.hasOdCurve" class="wb-chip info">
-                  {{
-                    row.growthInhibitionPct !== null
-                      ? `${row.growthInhibitionPct.toFixed(1)}%`
-                      : '有曲线'
-                  }}
-                  <template v-if="row.aucRatio !== null">
-                    (AUC {{ row.aucRatio.toFixed(2) }})
-                  </template>
-                </span>
-                <span v-else>-</span>
-              </td>
-              <td>
-                <button
-                  type="button"
-                  class="wb-btn-outline"
-                  @click="openAssayRowDrawer(row)"
-                >
-                  编辑 / OD曲线
-                </button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <template v-else>
+        <div class="assays-table-wrap">
+          <table class="assays-table" data-testid="assays-detail-table">
+            <thead>
+              <tr>
+                <th>噬菌体</th>
+                <th>宿主菌</th>
+                <th>宿主物种</th>
+                <th>点滴等级</th>
+                <th>裂解分</th>
+                <th>EOP</th>
+                <th>噬斑 / 晕环 (mm)</th>
+                <th>OD600 抑制率 / AUC</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in pagedAssayRows" :key="row.rowKey">
+                <td><strong>{{ row.phageName }}</strong></td>
+                <td>{{ row.hostName }}</td>
+                <td class="species-cell">{{ row.hostSpecies || '-' }}</td>
+                <td>{{ row.spotGrade || '-' }}</td>
+                <td>{{ row.lysisScore !== null ? row.lysisScore : '-' }}</td>
+                <td>{{ row.eop !== null ? row.eop : '-' }}</td>
+                <td>
+                  {{ row.plaqueDiameterMm ?? '-' }} / {{ row.haloDiameterMm ?? '-' }}
+                </td>
+                <td>
+                  <span v-if="row.hasOdCurve" class="wb-chip info">
+                    {{
+                      row.growthInhibitionPct !== null
+                        ? `${row.growthInhibitionPct.toFixed(1)}%`
+                        : '有曲线'
+                    }}
+                    <template v-if="row.aucRatio !== null">
+                      (AUC {{ row.aucRatio.toFixed(2) }})
+                    </template>
+                  </span>
+                  <span v-else>-</span>
+                </td>
+                <td>
+                  <button
+                    type="button"
+                    class="wb-btn-outline"
+                    @click="openAssayRowDrawer(row)"
+                  >
+                    编辑 / OD曲线
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="assays-pagination" data-testid="assays-pagination">
+          <span class="pagination-summary">显示 {{ assayRangeText }}</span>
+          <div class="pagination-controls">
+            <label class="page-size-label">
+              每页
+              <select v-model.number="assayPageSize" class="wb-select page-size-select">
+                <option v-for="size in ASSAY_PAGE_SIZE_OPTIONS" :key="size" :value="size">
+                  {{ size }} 条
+                </option>
+              </select>
+            </label>
+            <button
+              type="button"
+              class="wb-btn-outline"
+              data-testid="assays-page-prev"
+              :disabled="assayPage <= 1"
+              @click="prevAssayPage"
+            >
+              上一页
+            </button>
+            <span class="page-indicator">第 {{ assayPage }} / {{ assayTotalPages }} 页</span>
+            <button
+              type="button"
+              class="wb-btn-outline"
+              data-testid="assays-page-next"
+              :disabled="assayPage >= assayTotalPages"
+              @click="nextAssayPage"
+            >
+              下一页
+            </button>
+          </div>
+        </div>
+      </template>
     </section>
 
     <!-- Tab 5：覆盖度与干湿联动 -->
@@ -549,7 +635,7 @@ onMounted(() => {
         :selected-host-artifact="selectedHostArtifact"
         :available-species="availableSpecies"
         :has-assay-data="hasAssayData"
-        :loading="loading"
+        :loading="loading || coverageLoading"
         @refresh-coverage="(p) => refreshCoverageOnly(p.minLysisScore, p.minEop, p.hostSpecies)"
         @download-wet-dry="downloadWetDryDataset"
         @toggle-phage="togglePhageSelection"
@@ -740,5 +826,43 @@ onMounted(() => {
 .species-cell {
   font-style: italic;
   color: #475569;
+}
+
+.assays-table tbody tr {
+  contain: layout style;
+}
+
+.assays-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  font-size: 0.8rem;
+  color: #475569;
+}
+
+.pagination-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.page-size-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.page-size-select {
+  min-width: 82px;
+  padding: 4px 8px;
+}
+
+.page-indicator {
+  font-weight: 600;
+  color: #0f172a;
 }
 </style>

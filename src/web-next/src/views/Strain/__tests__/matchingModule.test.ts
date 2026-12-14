@@ -931,4 +931,52 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
       force_overwrite: true,
     })
   })
+
+  it('9. 首屏仅按需加载当前 Tab 数据，实验明细表按页渲染不一次性挂载全量行', async () => {
+    setupPopulatedMocks()
+    const bigRows = Array.from({ length: 120 }, (_, i) => ({
+      assay_id: `a_${i + 1}`,
+      phage_sample_id: `ph_${i + 1}`,
+      phage_name: `SMPS${String(i + 1).padStart(4, '0')}`,
+      host_strain_id: `h_${i + 1}`,
+      host_name: `SMBS${String(i + 1).padStart(4, '0')}`,
+      host_species: '沙门氏菌',
+      spot_grade: i % 2 === 0 ? '++' : '-',
+      lysis_score: i % 2 === 0 ? 3 : 0,
+      eop: null,
+      plaque_diameter_mm: null,
+      halo_diameter_mm: null,
+      growth_inhibition_pct: null,
+      auc_ratio: null,
+      has_od_curve: false,
+    }))
+    mockExportWetDryDataset.mockResolvedValue({ success: true, rows: bigRows })
+
+    const wrapper = mount(MatchingModule)
+    await flushPromises()
+
+    // 默认在二维配型矩阵 Tab，不应在首屏立即拉取 3621 行实验明细与覆盖度
+    expect(mockGetMatchingMatrix).toHaveBeenCalledTimes(1)
+    expect(mockExportWetDryDataset).not.toHaveBeenCalled()
+    expect(mockGetMatchingCoverage).not.toHaveBeenCalled()
+
+    // 切到「实验明细与曲线」Tab 才按需拉取，且默认仅渲染前 50 行
+    await wrapper.get('[data-testid="tab-btn-assays"]').trigger('click')
+    await flushPromises()
+    expect(mockExportWetDryDataset).toHaveBeenCalledTimes(1)
+    expect(wrapper.findAll('[data-testid="assays-detail-table"] tbody tr')).toHaveLength(50)
+    expect(wrapper.get('[data-testid="assays-pagination"]').text()).toContain('第 1 / 3 页')
+
+    // 翻至第 3 页仅剩 20 行
+    await wrapper.get('[data-testid="assays-page-next"]').trigger('click')
+    await wrapper.get('[data-testid="assays-page-next"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="assays-detail-table"] tbody tr')).toHaveLength(20)
+    expect(wrapper.get('[data-testid="assays-pagination"]').text()).toContain('第 3 / 3 页')
+
+    // 切到「覆盖度与基因组关联」Tab 才按需拉取覆盖度
+    await wrapper.get('[data-testid="tab-btn-bridge"]').trigger('click')
+    await flushPromises()
+    expect(mockGetMatchingCoverage).toHaveBeenCalledTimes(1)
+  })
 })

@@ -2,7 +2,7 @@
  * 菌株-噬菌体配型谱工作台状态与业务编排 Composable
  * 负责配型面板、二维矩阵、OD600 曲线、实体解析、覆盖度试算、干湿联动导出与工作流分发。
  */
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { getActivePinia } from 'pinia'
 import { getBridge } from '../../../../../bridge'
 import type {
@@ -220,8 +220,13 @@ export function useMatchingWorkspace() {
   const genomicBridge = ref<PanelGenomicBridgeResponse | null>(null)
   const wetDryRows = ref<Array<Record<string, unknown>>>([])
   const loading = ref<boolean>(false)
+  const assaysLoading = ref<boolean>(false)
+  const coverageLoading = ref<boolean>(false)
+  const assaysLoaded = ref<boolean>(false)
   const saving = ref<boolean>(false)
   const resolving = ref<boolean>(false)
+  const loadedTabs = new Set<'matrix' | 'assays' | 'bridge'>()
+  let workspaceEpoch = 0
   const selectedPhageIds = ref<string[]>([])
   const selectedHostIds = ref<string[]>([])
   const editingCell = ref<EditingCellDraft | null>(null)
@@ -372,6 +377,13 @@ export function useMatchingWorkspace() {
     })
   })
 
+  const assayBadgeCount = computed<number>(() => {
+    if (assaysLoaded.value) {
+      return assayListRows.value.length
+    }
+    return matrixData.value?.assay_count ?? activePanel.value?.assay_count ?? assayListRows.value.length
+  })
+
   const selectedPhageArtifact = computed<ArtifactInput | null>(() => {
     if (selectedPhageIds.value.length === 0) return null
     const linked = selectedPhageIds.value.filter((id) => !id.startsWith('ext:'))
@@ -433,6 +445,8 @@ export function useMatchingWorkspace() {
   ): Promise<void> {
     const bridge = getBridge()
     const cleanSpecies = hostSpecies.trim()
+    const epoch = workspaceEpoch
+    coverageLoading.value = true
     try {
       const res = await bridge.getMatchingCoverage({
         panel_id: activePanelId.value,
@@ -440,58 +454,164 @@ export function useMatchingWorkspace() {
         min_lysis_score: minLysisScore,
         min_eop: minEop,
       })
+      if (epoch !== workspaceEpoch) return
       if (res && res.success !== false) {
         coverageReport.value = res
+        loadedTabs.add('bridge')
       }
     } catch (err) {
       logger.error('刷新覆盖度统计异常', err)
+    } finally {
+      if (epoch === workspaceEpoch) {
+        coverageLoading.value = false
+      }
     }
   }
 
-  async function refreshWorkspaceData(): Promise<void> {
+  async function loadMatrixTabData(epoch: number): Promise<void> {
     const bridge = getBridge()
-    loading.value = true
+    const [matrixRes, bridgeRes] = await Promise.all([
+      bridge.getMatchingMatrix({
+        panel_id: activePanelId.value,
+        metric: metric.value,
+        aggregation: aggregation.value,
+        host_species: hostSpeciesFilter.value || null,
+        cluster_rows: clusterRows.value,
+        cluster_cols: clusterCols.value,
+      }),
+      bridge.getMatchingGenomicBridge(activePanelId.value),
+    ])
+    if (epoch !== workspaceEpoch) return
+    if (matrixRes && matrixRes.success !== false) {
+      matrixData.value = matrixRes
+    }
+    if (bridgeRes && bridgeRes.success !== false) {
+      genomicBridge.value = bridgeRes
+    }
+    loadedTabs.add('matrix')
+  }
+
+  async function loadAssayDetailsOnly(force = false): Promise<void> {
+    if (!force && loadedTabs.has('assays')) return
+    const bridge = getBridge()
+    const epoch = workspaceEpoch
+    assaysLoading.value = true
     try {
-      const [matrixRes, coverageRes, bridgeRes, wetDryRes] = await Promise.all([
-        bridge.getMatchingMatrix({
-          panel_id: activePanelId.value,
-          metric: metric.value,
-          aggregation: aggregation.value,
-          host_species: hostSpeciesFilter.value || null,
-          cluster_rows: clusterRows.value,
-          cluster_cols: clusterCols.value,
-        }),
+      const wetDryRes = await bridge.exportWetDryDataset({
+        panel_id: activePanelId.value,
+        fmt: 'json',
+      })
+      if (epoch !== workspaceEpoch) return
+      if (wetDryRes && wetDryRes.success !== false && Array.isArray(wetDryRes.rows)) {
+        wetDryRows.value = wetDryRes.rows
+      } else {
+        wetDryRows.value = []
+      }
+      loadedTabs.add('assays')
+      assaysLoaded.value = true
+    } catch (err) {
+      logger.error('加载配型实验明细异常', err)
+      notify('加载实验明细失败，请稍后重试', 'error')
+    } finally {
+      if (epoch === workspaceEpoch) {
+        assaysLoading.value = false
+      }
+    }
+  }
+
+  async function loadBridgeTabData(force = false): Promise<void> {
+    if (!force && loadedTabs.has('bridge')) return
+    const bridge = getBridge()
+    const epoch = workspaceEpoch
+    coverageLoading.value = true
+    try {
+      const needsGenomic = !genomicBridge.value
+      const [coverageRes, bridgeRes] = await Promise.all([
         bridge.getMatchingCoverage({
           panel_id: activePanelId.value,
         }),
-        bridge.getMatchingGenomicBridge(activePanelId.value),
-        bridge.exportWetDryDataset({
-          panel_id: activePanelId.value,
-          fmt: 'json',
-        }),
+        needsGenomic ? bridge.getMatchingGenomicBridge(activePanelId.value) : Promise.resolve(null),
       ])
-
-      if (matrixRes && matrixRes.success !== false) {
-        matrixData.value = matrixRes
-      }
+      if (epoch !== workspaceEpoch) return
       if (coverageRes && coverageRes.success !== false) {
         coverageReport.value = coverageRes
       }
       if (bridgeRes && bridgeRes.success !== false) {
         genomicBridge.value = bridgeRes
       }
-      if (wetDryRes && wetDryRes.success !== false && Array.isArray(wetDryRes.rows)) {
-        wetDryRows.value = wetDryRes.rows
-      } else {
-        wetDryRows.value = []
-      }
+      loadedTabs.add('bridge')
     } catch (err) {
-      logger.error('并行加载配型工作台数据异常', err)
-      notify('加载配型谱数据失败，请检查后端服务状态', 'error')
+      logger.error('加载覆盖度与基因组关联异常', err)
+      notify('加载覆盖度与基因组关联失败', 'error')
     } finally {
-      loading.value = false
+      if (epoch === workspaceEpoch) {
+        coverageLoading.value = false
+      }
     }
   }
+
+  async function ensureTabDataLoaded(tab: MatchingTabKey): Promise<void> {
+    const epoch = workspaceEpoch
+    if (tab === 'matrix') {
+      if (loadedTabs.has('matrix')) return
+      loading.value = true
+      try {
+        await loadMatrixTabData(epoch)
+      } catch (err) {
+        logger.error('按需加载配型矩阵异常', err)
+        notify('加载配型矩阵失败，请检查后端服务状态', 'error')
+      } finally {
+        if (epoch === workspaceEpoch) {
+          loading.value = false
+        }
+      }
+      return
+    }
+    if (tab === 'assays') {
+      await loadAssayDetailsOnly(false)
+      return
+    }
+    if (tab === 'bridge') {
+      await loadBridgeTabData(false)
+    }
+  }
+
+  async function refreshWorkspaceData(): Promise<void> {
+    workspaceEpoch += 1
+    const epoch = workspaceEpoch
+    loadedTabs.clear()
+    assaysLoaded.value = false
+    wetDryRows.value = []
+    coverageReport.value = null
+    genomicBridge.value = null
+
+    const tab = activeTab.value
+    if (tab === 'design' || tab === 'reading') {
+      return
+    }
+
+    loading.value = true
+    try {
+      if (tab === 'matrix') {
+        await loadMatrixTabData(epoch)
+      } else if (tab === 'assays') {
+        await Promise.all([loadMatrixTabData(epoch), loadAssayDetailsOnly(true)])
+      } else if (tab === 'bridge') {
+        await Promise.all([loadMatrixTabData(epoch), loadBridgeTabData(true)])
+      }
+    } catch (err) {
+      logger.error('加载配型工作台数据异常', err)
+      notify('加载配型谱数据失败，请检查后端服务状态', 'error')
+    } finally {
+      if (epoch === workspaceEpoch) {
+        loading.value = false
+      }
+    }
+  }
+
+  watch(activeTab, (tab) => {
+    void ensureTabDataLoaded(tab)
+  })
 
   async function reloadPanels(): Promise<void> {
     const bridge = getBridge()
@@ -1022,7 +1142,10 @@ export function useMatchingWorkspace() {
     normalizedHosts,
     readinessById,
     assayListRows,
+    assayBadgeCount,
     loading,
+    assaysLoading,
+    coverageLoading,
     saving,
     resolving,
     selectedPhageIds,
