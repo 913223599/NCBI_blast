@@ -10,7 +10,7 @@
  * 模板模式还支持插入/删除「占位孔」（保留位置但不分配噬菌体）。
  */
 import { computed, ref, watch } from 'vue'
-import { generateRowLayout } from '../../../../../utils/plateLayout'
+import { generateRowLayout, MAX_PLATE_CAPACITY } from '../../../../../utils/plateLayout'
 import type { PlateLayout, PlatePoint } from '../../../../../utils/plateLayout'
 
 type DragMode = 'insert' | 'swap' | 'free'
@@ -63,6 +63,10 @@ const MODE_OPTIONS: Array<{ value: DragMode; label: string; hint: string }> = [
   { value: 'free', label: '自由摆放', hint: '拖到画布空白处，把点位放到该位置' },
 ]
 
+const visibleModeOptions = computed(() =>
+  props.allowLayoutEditing ? MODE_OPTIONS : MODE_OPTIONS.filter((item) => item.value !== 'free')
+)
+
 const activeHint = computed(() => MODE_OPTIONS.find((item) => item.value === mode.value)?.hint ?? '')
 
 const byLabel = computed(() => new Map(points.value.map((point) => [point.label, point])))
@@ -104,6 +108,9 @@ function initState(): void {
   moveTo.value = null
   hoverIndex.value = null
   freePreview.value = null
+  if (!props.allowLayoutEditing && mode.value === 'free') {
+    mode.value = 'insert'
+  }
 }
 
 watch(
@@ -312,11 +319,16 @@ function reverseOrder(): void {
 }
 
 function resetOrder(): void {
-  order.value = [...props.defaultOrder]
+  const valid = new Set(points.value.map((point) => point.label))
+  const base = props.defaultOrder.filter((label) => valid.has(label))
+  const seen = new Set(base)
+  const extras = points.value.map((point) => point.label).filter((label) => !seen.has(label))
+  order.value = [...base, ...extras]
 }
 
 function insertPlaceholder(): void {
   if (!props.allowLayoutEditing) return
+  if (points.value.length >= MAX_PLATE_CAPACITY) return
   const labels = new Set(points.value.map((point) => point.label))
   let serial = 1
   while (labels.has(`P${serial}`)) serial += 1
@@ -360,16 +372,27 @@ function insertPlaceholder(): void {
 function removeSelectedPlaceholder(): void {
   const point = selectedPoint.value
   if (!props.allowLayoutEditing || !point?.placeholder) return
-  points.value = points.value.filter((item) => item.label !== point.label)
+  const remaining = points.value.filter((item) => item.label !== point.label).map((item) => ({ ...item }))
+  relayoutRows(remaining)
+  points.value = remaining
   order.value = order.value.filter((label) => label !== point.label)
   selectedIndex.value = null
   moveTo.value = null
 }
 
 function phageFor(label: string, orderIndex: number): string {
+  const point = byLabel.value.get(label)
+  if (point?.placeholder) return ''
   const bound = props.phageByLabel[label]
   if (bound) return bound
-  return props.phageSequence[orderIndex] || ''
+  let nonPlaceholderRank = 0
+  for (let i = 0; i < orderIndex; i += 1) {
+    const prevLabel = order.value[i]
+    if (prevLabel && !byLabel.value.get(prevLabel)?.placeholder) {
+      nonPlaceholderRank += 1
+    }
+  }
+  return props.phageSequence[nonPlaceholderRank] || ''
 }
 
 function confirm(): void {
@@ -393,7 +416,7 @@ function confirm(): void {
 
         <div class="mode-bar" data-testid="order-mode-bar">
           <button
-            v-for="option in MODE_OPTIONS"
+            v-for="option in visibleModeOptions"
             :key="option.value"
             type="button"
             class="mode-btn"

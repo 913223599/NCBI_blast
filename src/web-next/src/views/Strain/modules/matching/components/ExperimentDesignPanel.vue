@@ -13,6 +13,7 @@ import { useAppStore } from '../../../../../stores/app'
 import { useConfirmDialog } from '../../../../../composables/useConfirmDialog'
 import { useStrainStore } from '../../../../../stores/strain'
 import { createLogger } from '../../../../../utils/logger'
+import { shouldSubmitOnEnter } from '../../../../../utils/ime'
 import {
   buildRowCounts,
   estimatePlates,
@@ -207,11 +208,16 @@ const gridSummary = computed(() => {
   return min === max ? `${counts.length} 行 × ${min} 列` : `${counts.length} 行（每行 ${min}~${max} 点）`
 })
 
+const usableCapacity = computed(() => {
+  const placeholders = layout.value.points.filter((point) => point.placeholder).length
+  return Math.max(1, layout.value.capacity - placeholders)
+})
+
 const preview = computed(() =>
   estimatePlates(
     selectedHostIds.value.length,
     selectedPhageIds.value.length,
-    layout.value.capacity,
+    usableCapacity.value,
     replicateCount.value
   )
 )
@@ -286,7 +292,8 @@ async function applyPointOrder(payload: { order: string[]; points: PlatePoint[] 
   try {
     const res = await getBridge().listMatchingPlates(props.panelId)
     hasPlates = Array.isArray(res?.items) && res.items.length > 0
-  } catch {
+  } catch (err) {
+    logger.warn('检查当前实验是否已生成实验板失败', err)
     hasPlates = false
   }
   if (!hasPlates) {
@@ -592,6 +599,18 @@ function onListPointerUp(event: PointerEvent): void {
   setListSelection(drag.kind, next)
 }
 
+function onEnterCreateExperiment(event: KeyboardEvent): void {
+  if (!shouldSubmitOnEnter(event)) return
+  event.preventDefault()
+  void createExperiment()
+}
+
+function onEnterApplyRange(kind: 'host' | 'phage', event: KeyboardEvent): void {
+  if (!shouldSubmitOnEnter(event)) return
+  event.preventDefault()
+  applyCodeRange(kind)
+}
+
 async function createExperiment(): Promise<void> {
   const name = newExperimentName.value.trim()
   if (!name) return
@@ -698,7 +717,7 @@ watch(
         class="wb-input create-name-input"
         data-testid="new-experiment-name-input"
         placeholder="命名本次配型实验，例如 2026-12 肺炎克雷伯菌宿主谱"
-        @keydown.enter.prevent="createExperiment"
+        @keydown.enter="onEnterCreateExperiment"
       />
       <button
         type="button"
@@ -753,7 +772,7 @@ watch(
                 class="wb-input range-input"
                 data-testid="host-range-input"
                 placeholder="编号区间：HJBV0001-HJBV0012 回车选中"
-                @keydown.enter.prevent="applyCodeRange('host')"
+                @keydown.enter="onEnterApplyRange('host', $event)"
               />
               <button type="button" class="mini-btn" @click="applyCodeRange('host')">应用</button>
             </div>
@@ -823,7 +842,7 @@ watch(
                 class="wb-input range-input"
                 data-testid="phage-range-input"
                 placeholder="编号区间：HJV0001-HJV0030 回车选中"
-                @keydown.enter.prevent="applyCodeRange('phage')"
+                @keydown.enter="onEnterApplyRange('phage', $event)"
               />
               <button type="button" class="mini-btn" @click="applyCodeRange('phage')">应用</button>
             </div>

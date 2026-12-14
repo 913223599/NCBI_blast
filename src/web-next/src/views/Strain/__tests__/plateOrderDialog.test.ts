@@ -142,9 +142,50 @@ describe('PlateOrderDialog', () => {
     wrapper.unmount()
   })
 
-  it('未开启布局编辑时不显示占位孔按钮', async () => {
+  it('未开启布局编辑时不显示占位孔按钮且隐藏自由摆放模式', async () => {
     const { wrapper, dialog } = await mountDialog({ allowLayoutEditing: false })
     expect(dialog.find('[data-testid="insert-placeholder-btn"]').exists()).toBe(false)
+    expect(dialog.find('[data-testid="order-mode-free"]').exists()).toBe(false)
     wrapper.unmount()
+  })
+
+  it('占位孔不占用噬菌体序号、重置顺序保留占位孔且上限不超过96孔', async () => {
+    const { wrapper, dialog } = await mountDialog({
+      phageSequence: ['P-01', 'P-02', 'P-03', 'P-04'],
+    })
+    // 选中 A1 后插入占位孔 P1（排在 A1 后、A2 前）
+    await dialog.get('[data-testid="order-well-A1"]').trigger('click')
+    await dialog.get('[data-testid="insert-placeholder-btn"]').trigger('click')
+    await flushPromises()
+
+    // P1 不应显示噬菌体，A2 应顺延拿到第 2 个噬菌体 P-02（而非错位成 P-03）
+    expect(dialog.get('[data-testid="order-well-P1"]').text()).not.toContain('P-02')
+    expect(dialog.get('[data-testid="order-well-A2"]').text()).toContain('P-02')
+
+    // 重置顺序后 P1 仍应保留在画布中，不会凭空丢失
+    await dialog.get('[data-testid="order-reset-btn"]').trigger('click')
+    await flushPromises()
+    expect(dialog.find('[data-testid="order-well-P1"]').exists()).toBe(true)
+    wrapper.unmount()
+
+    // 96 孔满额时禁止继续插入占位孔
+    const fullPoints: PlatePoint[] = Array.from({ length: 96 }, (_, i) => ({
+      label: `W${i + 1}`,
+      index: i,
+      row: Math.floor(i / 12),
+      col: i % 12,
+      x: 0.1 + ((i % 12) / 12) * 0.8,
+      y: 0.1 + (Math.floor(i / 12) / 8) * 0.8,
+    }))
+    const { wrapper: wFull, dialog: dFull } = await mountDialog({
+      layout: { shape: 'square', capacity: 96, points: fullPoints, warnings: [] },
+      defaultOrder: fullPoints.map((p) => p.label),
+    })
+    await dFull.get('[data-testid="insert-placeholder-btn"]').trigger('click')
+    await flushPromises()
+    await dFull.get('[data-testid="order-confirm-btn"]').trigger('click')
+    const fullPayload = wFull.emitted('apply')?.[0]?.[0] as { points: PlatePoint[] }
+    expect(fullPayload.points).toHaveLength(96)
+    wFull.unmount()
   })
 })

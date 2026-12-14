@@ -481,4 +481,20 @@ describe('ExperimentDesignPanel', () => {
     const boxes = wrapper.get('[data-testid="host-candidate-list"]').findAll<HTMLInputElement>('input[type="checkbox"]')
     expect(boxes.map((box) => box.element.checked)).toEqual([false, false])
   })
+
+  it('中文输入法组字态按回车不应触发新建实验或编号区间应用', async () => {
+    const wrapper = mount(ExperimentDesignPanel, {
+      props: { panelId: null, panel: null },
+    })
+    await flushPromises()
+    const input = wrapper.get('[data-testid="new-experiment-name-input"]')
+    await input.setValue('弧菌配型')
+    await input.trigger('keydown', { key: 'Enter', isComposing: true })
+    await flushPromises()
+    expect(mockCreateMatchingPanel).not.toHaveBeenCalled()
+
+    await input.trigger('keydown', { key: 'Enter', isComposing: false })
+    await flushPromises()
+    expect(mockCreateMatchingPanel).toHaveBeenCalledTimes(1)
+  })
 })
