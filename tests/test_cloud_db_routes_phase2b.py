@@ -39,20 +39,20 @@ def _install_mock_pull_services(
     *,
     outbox_attrs: dict[str, Any] | None = None,
     pull_attrs: dict[str, Any] | None = None,
-    applier_attrs: dict[str, Any] | None = None,
+    hash_attrs: dict[str, Any] | None = None,
 ) -> None:
     pkg_name = "src.backend.services.cloud_db"
     pkg_mod = importlib.import_module(pkg_name)
     outbox_mod = _ensure_submod(monkeypatch, pkg_mod, pkg_name, "outbox_store")
     pull_mod = _ensure_submod(monkeypatch, pkg_mod, pkg_name, "pull_engine")
-    applier_mod = _ensure_submod(monkeypatch, pkg_mod, pkg_name, "local_applier")
+    hash_mod = _ensure_submod(monkeypatch, pkg_mod, pkg_name, "hash_diff_engine")
 
     for k, v in (outbox_attrs or {}).items():
         monkeypatch.setattr(outbox_mod, k, v, raising=False)
     for k, v in (pull_attrs or {}).items():
         monkeypatch.setattr(pull_mod, k, v, raising=False)
-    for k, v in (applier_attrs or {}).items():
-        monkeypatch.setattr(applier_mod, k, v, raising=False)
+    for k, v in (hash_attrs or {}).items():
+        monkeypatch.setattr(hash_mod, k, v, raising=False)
 
 
 def _make_client() -> TestClient:
@@ -116,12 +116,42 @@ def test_pull_cloud_db_route_shadow_compare_progress_and_error(
     )
 
     pull_calls: list[dict[str, Any]] = []
-    compare_calls: list[str] = []
+    hash_compare_calls: list[str] = []
+
+    def _fake_hash_compare(
+        profile_id: str,
+        *,
+        progress_callback: Any = None,
+    ) -> dict[str, Any]:
+        hash_compare_calls.append(profile_id)
+        if callable(progress_callback):
+            progress_callback(
+                {
+                    "profile_id": profile_id,
+                    "target_mode": "shadow",
+                    "stage": "pulling",
+                    "current_table": "bacterial_samples",
+                    "pulled_count": 0,
+                    "percent": 50,
+                }
+            )
+        return {
+            "success": True,
+            "ok": True,
+            "profile_id": profile_id,
+            "target_mode": "shadow",
+            "compare_mode": "three_tier_indexed",
+            "pulled_count": 0,
+            "deleted_count": 0,
+            "reconnect_count": 0,
+            "hash_stats": {"skipped_rows": 2185, "diff_buckets": 0, "buckets_scanned": 0},
+            "shadow_comparison": {"matched": True, "compare_mode": "three_tier_indexed", "tables": {}},
+        }
 
     def _fake_pull(
         profile_id: str,
         *,
-        target_mode: str = "shadow",
+        target_mode: str = "production",
         page_size: int = 200,
         reset_cursors: bool = False,
         progress_callback: Any = None,
@@ -140,7 +170,7 @@ def test_pull_cloud_db_route_shadow_compare_progress_and_error(
                     "profile_id": profile_id,
                     "target_mode": target_mode,
                     "stage": "pulling",
-                    "current_table": "bacterial_samples",
+                    "current_table": "viral_samples",
                     "pulled_count": 100,
                     "percent": 50,
                 }
@@ -156,39 +186,31 @@ def test_pull_cloud_db_route_shadow_compare_progress_and_error(
             "table_breakdown": {},
         }
 
-    def _fake_compare(profile_id: str) -> dict[str, Any]:
-        compare_calls.append(profile_id)
-        return {"matched": True, "profile_id": profile_id, "tables": {}}
-
     _install_mock_pull_services(
         monkeypatch,
         pull_attrs={"pull_cloud_to_local": _fake_pull},
-        applier_attrs={"compare_shadow_with_local": _fake_compare},
+        hash_attrs={"compare_cloud_with_local_by_hash": _fake_hash_compare},
     )
     client = _make_client()
 
-    # 默认 shadow 模式 + compare_with_local=True 不应触发生产库 data_updated 广播
+    # 默认 shadow 模式唯一走三级索引对比引擎，不触发旧全量拉取与 data_updated 广播
     resp_shadow = client.post(
         "/api/settings/cloud_databases/bacterial/pull",
-        json={"compare_with_local": True},
+        json={},
     )
     assert resp_shadow.status_code == 200
     body_shadow = resp_shadow.json()
     assert body_shadow["ok"] is True
     assert body_shadow["target_mode"] == "shadow"
+    assert body_shadow["compare_mode"] == "three_tier_indexed"
     assert body_shadow["shadow_comparison"]["matched"] is True
-    assert pull_calls[-1] == {
-        "profile_id": "bacterial",
-        "target_mode": "shadow",
-        "page_size": 200,
-        "reset_cursors": False,
-    }
-    assert compare_calls == ["bacterial"]
+    assert hash_compare_calls == ["bacterial"]
+    assert pull_calls == []
     assert len(broadcast_sync_calls) == 1
     assert broadcast_sync_calls[0][0] == "cloud_db_pull_progress"
     assert broadcast_calls == []
 
-    # production 模式成功应广播 data_updated
+    # production 模式走游标增量拉取，成功应广播 data_updated
     resp_prod = client.post(
         "/api/settings/cloud_databases/viral/pull",
         json={"target_mode": "production", "page_size": 50, "reset_cursors": True},
@@ -203,52 +225,12 @@ def test_pull_cloud_db_route_shadow_compare_progress_and_error(
     }
     assert broadcast_calls == [("data_updated", {"module": "cloud_db_sync"})]
 
-    # 异常兜底
-    def _raise_pull(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+    # 异常兜底（shadow 对比异常）
+    def _raise_hash(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         raise RuntimeError("pull_network_down")
 
-    _install_mock_pull_services(monkeypatch, pull_attrs={"pull_cloud_to_local": _raise_pull})
+    _install_mock_pull_services(monkeypatch, hash_attrs={"compare_cloud_with_local_by_hash": _raise_hash})
     resp_err = client.post("/api/settings/cloud_databases/bacterial/pull", json={})
     assert resp_err.status_code == 200
     assert resp_err.json() == {"success": False, "ok": False, "error": "pull_network_down"}
-
-
-def test_pull_route_hash_chunked_dispatches_to_hash_diff_engine(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """compare_mode=hash_chunked 时直接走分层哈希分块对比，不触发全量影子拉取。"""
-    from src.backend.services.cloud_db import hash_diff_engine
-
-    called: list[str] = []
-
-    def _fake_hash_compare(profile_id: str, **kwargs: Any) -> dict[str, Any]:
-        cb = kwargs.get("progress_callback")
-        if callable(cb):
-            cb({"profile_id": profile_id, "stage": "done", "percent": 100})
-        called.append(profile_id)
-        return {
-            "success": True,
-            "ok": True,
-            "profile_id": profile_id,
-            "target_mode": "shadow",
-            "compare_mode": "hash_chunked",
-            "pulled_count": 0,
-            "deleted_count": 0,
-            "hash_stats": {"skipped_rows": 3995, "diff_buckets": 0, "buckets_scanned": 0},
-            "shadow_comparison": {"matched": True, "compare_mode": "hash_chunked", "tables": {}},
-        }
-
-    monkeypatch.setattr(hash_diff_engine, "compare_cloud_with_local_by_hash", _fake_hash_compare)
-    client = _make_client()
-    resp = client.post(
-        "/api/settings/cloud_databases/viral/pull",
-        json={"target_mode": "shadow", "compare_with_local": True, "compare_mode": "hash_chunked"},
-    )
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["ok"] is True
-    assert body["compare_mode"] == "hash_chunked"
-    assert body["pulled_count"] == 0
-    assert body["hash_stats"]["skipped_rows"] == 3995
-    assert called == ["viral"]
 

@@ -479,8 +479,6 @@ class CloudDbPullRequest(BaseModel):
     target_mode: str = "shadow"
     page_size: int = 200
     reset_cursors: bool = False
-    compare_with_local: bool = False
-    compare_mode: str = "auto"
 
 
 @router.get("/api/settings/cloud_databases/pull/status")
@@ -501,9 +499,9 @@ async def pull_cloud_db_to_local(
     profile_id: str,
     req: Optional[CloudDbPullRequest] = None,
 ):
-    """执行云端->本地只读拉取或分层哈希分块对比（支持 shadow 对比与 production 落盘）。"""
+    """执行云端->本地对比拉取（shadow 走三级索引差异对比；production 走增量游标落盘）。"""
     from starlette.concurrency import run_in_threadpool
-    from ..services.cloud_db import hash_diff_engine, local_applier, pull_engine
+    from ..services.cloud_db import hash_diff_engine, pull_engine
 
     params = req or CloudDbPullRequest()
 
@@ -511,12 +509,7 @@ async def pull_cloud_db_to_local(
         broadcaster.broadcast_sync("cloud_db_pull_progress", payload)
 
     try:
-        if (
-            params.target_mode == "shadow"
-            and params.compare_with_local
-            and params.compare_mode == "hash_chunked"
-            and not params.reset_cursors
-        ):
+        if params.target_mode == "shadow":
             return await run_in_threadpool(
                 hash_diff_engine.compare_cloud_with_local_by_hash,
                 profile_id,
@@ -531,17 +524,6 @@ async def pull_cloud_db_to_local(
             reset_cursors=params.reset_cursors,
             progress_callback=_emit_pull_progress,
         )
-        if (
-            params.target_mode == "shadow"
-            and params.compare_with_local
-            and isinstance(res, dict)
-            and res.get("success")
-            and res.get("ok", True)
-        ):
-            res["shadow_comparison"] = await run_in_threadpool(
-                local_applier.compare_shadow_with_local,
-                profile_id,
-            )
         if (
             params.target_mode == "production"
             and isinstance(res, dict)

@@ -1,17 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-TiDB Cloud 单集群双库（biobank_bacterial / biobank_viral）每日低频全量哈希对账与定点补拉自愈引擎（Phase 2C / T03）。
+TiDB Cloud 单集群双库（biobank_bacterial / biobank_viral）三级索引驱动哈希对账与定点补拉自愈引擎（T03）。
 
 职责边界：
-- 仅对云端 TiDB 执行轻量只读分页扫描（仅投影主键、sync_version、updated_at、deleted_at，严禁拉取大字段）；
-- 计算确定性表级 SHA-256 摘要，与本地 cloud_sync_entity_versions 逐实体比对，识别缺失、版本滞后与未传播软删；
-- auto_heal=True 时按 chunk_size=100 定点 IN (...) 补拉完整行并经 local_applier 落盘，随后刷新 payload_hash（确保 0 乒乓）；
+- 复用 hash_diff_engine 三级索引调度（L0 单 RTT 水位快筛 -> L1 增量窗口 -> L2/L3 有序主键区间 Range Scan）；
+- auto_heal=True 时按 chunk_size=100 定点 IN (...) 补拉差异完整行并经 local_applier 落盘，随后刷新 payload_hash 与核验水位（0 乒乓）；
 - 持久化对账摘要到 cloud_sync_state，供前端状态页及排障审计使用。
 """
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import sqlite3
 import time
@@ -20,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
-from src.backend.services.cloud_db import hash_diff_engine, local_applier, outbox_store, pull_engine, push_engine
+from src.backend.services.cloud_db import hash_diff_engine, local_applier, outbox_store, push_engine
 from src.backend.services.cloud_db.schema_registry import (
     SYNC_TABLE_REGISTRY,
     get_tables_for_profile,
@@ -29,7 +27,6 @@ from src.backend.services.cloud_db_config_service import CloudDbConfigService
 
 logger = logging.getLogger(__name__)
 
-_SCAN_PAGE_SIZE = 1000
 _HEAL_CHUNK_SIZE = 100
 
 
@@ -91,43 +88,6 @@ def _exec_readonly_select(
     raise last_exc
 
 
-def _scan_cloud_table_metadata(
-    conn_mgr: Any,
-    *,
-    table_name: str,
-    pk_col: str,
-) -> List[Dict[str, Any]]:
-    """按主键游标轻量分页扫描云端单表，仅读取元数据列。"""
-    cols = [pk_col, "sync_version", "updated_at", "deleted_at"]
-    col_sql = ", ".join(f"`{c}`" for c in cols)
-    collected: List[Dict[str, Any]] = []
-    last_pk: Optional[str] = None
-
-    while True:
-        if last_pk is None:
-            sql = (
-                f"SELECT {col_sql} FROM `{table_name}` "
-                f"ORDER BY `{pk_col}` ASC LIMIT %s"
-            )
-            params: Tuple[Any, ...] = (_SCAN_PAGE_SIZE,)
-        else:
-            sql = (
-                f"SELECT {col_sql} FROM `{table_name}` "
-                f"WHERE `{pk_col}` > %s ORDER BY `{pk_col}` ASC LIMIT %s"
-            )
-            params = (last_pk, _SCAN_PAGE_SIZE)
-
-        page = _exec_readonly_select(conn_mgr, sql, params, cols)
-        if not page:
-            break
-        collected.extend(page)
-        last_pk = str(page[-1].get(pk_col) or "")
-        if len(page) < _SCAN_PAGE_SIZE:
-            break
-
-    return collected
-
-
 def _load_local_entity_baselines(
     strain_conn: sqlite3.Connection,
     *,
@@ -153,107 +113,6 @@ def _load_local_entity_baselines(
             "is_deleted": bool(row["is_deleted"]),
         }
     return result
-
-
-def _compute_table_digest(
-    active_count: int,
-    max_updated_at: str,
-    entries: Sequence[Tuple[str, int, str, str]],
-) -> str:
-    """根据非删除行数、最大更新时间与逐实体四元组生成确定性 SHA-256 摘要。"""
-    hasher = hashlib.sha256()
-    hasher.update(f"active={active_count};max_updated={max_updated_at}\n".encode("utf-8"))
-    for eid, sync_ver, del_flag_or_ts, updated_ts in sorted(entries, key=lambda x: x[0]):
-        line = f"{eid}|{sync_ver}|{del_flag_or_ts}|{updated_ts}\n"
-        hasher.update(line.encode("utf-8"))
-    return hasher.hexdigest()
-
-
-def _compare_cloud_and_local_table(
-    cloud_rows: Sequence[Dict[str, Any]],
-    local_baselines: Dict[str, Dict[str, Any]],
-    *,
-    pk_col: str,
-) -> Dict[str, Any]:
-    cloud_entries: List[Tuple[str, int, str, str]] = []
-    cloud_active = 0
-    cloud_deleted = 0
-    max_updated_at = ""
-
-    missing_local_ids: List[str] = []
-    stale_version_ids: List[str] = []
-    unpropagated_delete_ids: List[str] = []
-
-    for row in cloud_rows:
-        eid = str(row.get(pk_col) or "").strip()
-        if not eid:
-            continue
-        sync_ver = max(1, int(row.get("sync_version") or 1))
-        updated_ts = local_applier.format_remote_ts(row.get("updated_at"))
-        is_del = local_applier._is_row_deleted(row)
-        del_mark = "1" if is_del else "0"
-
-        if updated_ts and updated_ts > max_updated_at:
-            max_updated_at = updated_ts
-        if is_del:
-            cloud_deleted += 1
-        else:
-            cloud_active += 1
-        cloud_entries.append((eid, sync_ver, del_mark, updated_ts))
-
-        baseline = local_baselines.get(eid)
-        if is_del:
-            if baseline is not None and not baseline["is_deleted"]:
-                unpropagated_delete_ids.append(eid)
-            continue
-
-        if baseline is None or baseline["is_deleted"]:
-            missing_local_ids.append(eid)
-            continue
-
-        local_ver = baseline["remote_sync_version"]
-        local_updated = baseline["remote_updated_at"]
-        if sync_ver > local_ver or (
-            sync_ver == local_ver and updated_ts and updated_ts > local_updated
-        ):
-            stale_version_ids.append(eid)
-
-    local_entries: List[Tuple[str, int, str, str]] = []
-    local_active = 0
-    local_max_updated = ""
-    for eid, b in local_baselines.items():
-        is_del_b = bool(b["is_deleted"])
-        if not is_del_b:
-            local_active += 1
-        u_ts = str(b["remote_updated_at"] or "")
-        if u_ts and u_ts > local_max_updated:
-            local_max_updated = u_ts
-        local_entries.append(
-            (eid, int(b["remote_sync_version"]), "1" if is_del_b else "0", u_ts)
-        )
-
-    cloud_digest = _compute_table_digest(cloud_active, max_updated_at, cloud_entries)
-    local_digest = _compute_table_digest(local_active, local_max_updated, local_entries)
-    missing_local_ids.sort()
-    stale_version_ids.sort()
-    unpropagated_delete_ids.sort()
-    drift_count = (
-        len(missing_local_ids) + len(stale_version_ids) + len(unpropagated_delete_ids)
-    )
-
-    return {
-        "cloud_active_rows": cloud_active,
-        "cloud_deleted_rows": cloud_deleted,
-        "local_active_rows": local_active,
-        "max_updated_at": max_updated_at,
-        "cloud_digest": cloud_digest,
-        "local_digest": local_digest,
-        "missing_local_ids": missing_local_ids,
-        "stale_version_ids": stale_version_ids,
-        "unpropagated_delete_ids": unpropagated_delete_ids,
-        "drift_count": drift_count,
-        "healed_count": 0,
-    }
 
 
 def _heal_table_drifts(
@@ -354,9 +213,7 @@ def run_hash_reconciliation(
     diff_buckets_total = 0
 
     try:
-        table_summaries: Optional[Dict[str, Tuple[int, str]]] = None
         columns_by_table: Dict[str, Set[str]] = {}
-        three_tier_res: Optional[Dict[str, Any]] = None
         saved_watermarks = outbox_store.load_hash_watermarks(pid, db_path=eff_strain_db)
 
         with closing(sqlite3.connect(eff_strain_db)) as strain_conn, closing(
@@ -375,14 +232,18 @@ def run_hash_reconciliation(
                 saved_watermarks=saved_watermarks,
                 prod_active_ids_by_table=None,
             )
-            if three_tier_res is not None:
-                hash_pruning_enabled = True
-                missing_tables = list(three_tier_res["missing_tables"])
-                columns_by_table = {}
-            elif connection_factory is None:
-                table_summaries, missing_tables, columns_by_table = pull_engine._probe_cloud_table_summaries(
-                    conn_mgr, table_list
-                )
+            if three_tier_res is None:
+                return {
+                    "success": False,
+                    "ok": False,
+                    "profile_id": pid,
+                    "target_mode": mode,
+                    "error_code": "reconcile_probe_unavailable",
+                    "error": "云端索引水位与哈希指纹探查不可用，已中止全量对账。",
+                    "checked_at": _utc_now_iso(),
+                }
+            hash_pruning_enabled = True
+            missing_tables = list(three_tier_res["missing_tables"])
             missing_set = set(missing_tables)
 
             for table_name in table_list:
@@ -403,44 +264,29 @@ def run_hash_reconciliation(
                     }
                     continue
                 pk_col = str(SYNC_TABLE_REGISTRY[(pid, table_name)]["pk_col"])
-                if three_tier_res is not None:
-                    diff_info = three_tier_res["resolved_diffs"][table_name]
-                    c_ts, _c_tot = three_tier_res["cloud_watermarks"].get(table_name, ("", 0))
-                    buckets_scanned_total += int(diff_info["buckets_scanned"])
-                    diff_buckets_total += int(diff_info["diff_buckets"])
-                    miss_ids = list(diff_info["cloud_only_ids"])
-                    stale_ids = list(diff_info["version_drift_ids"])
-                    del_ids = list(diff_info["unpropagated_delete_ids"])
-                    tbl_report: Dict[str, Any] = {
-                        "cloud_active_rows": int(diff_info["cloud_active_rows"]),
-                        "cloud_deleted_rows": int(diff_info["cloud_deleted_rows"]),
-                        "local_active_rows": int(diff_info["local_active_rows"]),
-                        "max_updated_at": c_ts,
-                        "cloud_digest": f"{diff_info['compare_method']}:{diff_info['cloud_active_rows']}",
-                        "local_digest": f"{diff_info['compare_method']}:{diff_info['local_active_rows']}",
-                        "compare_method": str(diff_info["compare_method"]),
-                        "buckets_scanned": int(diff_info["buckets_scanned"]),
-                        "diff_buckets": int(diff_info["diff_buckets"]),
-                        "missing_local_ids": miss_ids,
-                        "stale_version_ids": stale_ids,
-                        "unpropagated_delete_ids": del_ids,
-                        "drift_count": len(miss_ids) + len(stale_ids) + len(del_ids),
-                        "healed_count": 0,
-                    }
-                else:
-                    baselines = _load_local_entity_baselines(
-                        strain_conn, db_target=pid, table_name=table_name
-                    )
-                    tbl_summary = table_summaries.get(table_name) if table_summaries is not None else None
-                    if tbl_summary is not None and tbl_summary[0] == 0:
-                        cloud_meta: List[Dict[str, Any]] = []
-                    else:
-                        cloud_meta = _scan_cloud_table_metadata(
-                            conn_mgr, table_name=table_name, pk_col=pk_col
-                        )
-                    tbl_report = _compare_cloud_and_local_table(
-                        cloud_meta, baselines, pk_col=pk_col
-                    )
+                diff_info = three_tier_res["resolved_diffs"][table_name]
+                c_ts, _c_tot = three_tier_res["cloud_watermarks"].get(table_name, ("", 0))
+                buckets_scanned_total += int(diff_info["buckets_scanned"])
+                diff_buckets_total += int(diff_info["diff_buckets"])
+                miss_ids = list(diff_info["cloud_only_ids"])
+                stale_ids = list(diff_info["version_drift_ids"])
+                del_ids = list(diff_info["unpropagated_delete_ids"])
+                tbl_report: Dict[str, Any] = {
+                    "cloud_active_rows": int(diff_info["cloud_active_rows"]),
+                    "cloud_deleted_rows": int(diff_info["cloud_deleted_rows"]),
+                    "local_active_rows": int(diff_info["local_active_rows"]),
+                    "max_updated_at": c_ts,
+                    "cloud_digest": f"{diff_info['compare_method']}:{diff_info['cloud_active_rows']}",
+                    "local_digest": f"{diff_info['compare_method']}:{diff_info['local_active_rows']}",
+                    "compare_method": str(diff_info["compare_method"]),
+                    "buckets_scanned": int(diff_info["buckets_scanned"]),
+                    "diff_buckets": int(diff_info["diff_buckets"]),
+                    "missing_local_ids": miss_ids,
+                    "stale_version_ids": stale_ids,
+                    "unpropagated_delete_ids": del_ids,
+                    "drift_count": len(miss_ids) + len(stale_ids) + len(del_ids),
+                    "healed_count": 0,
+                }
 
                 drift_ids = sorted(
                     set(tbl_report["missing_local_ids"])
@@ -448,7 +294,7 @@ def run_hash_reconciliation(
                     | set(tbl_report["unpropagated_delete_ids"])
                 )
                 if auto_heal and drift_ids:
-                    if table_name not in columns_by_table and three_tier_res is not None:
+                    if table_name not in columns_by_table:
                         columns_by_table.update(
                             hash_diff_engine.fetch_cloud_columns_for_tables(conn_mgr, [table_name])
                         )
@@ -467,7 +313,7 @@ def run_hash_reconciliation(
                     total_healed_count += healed
                     if healed > 0:
                         healed_tables.append(table_name)
-                        if three_tier_res is not None and healed >= len(drift_ids):
+                        if healed >= len(drift_ids):
                             post_baselines = _load_local_entity_baselines(
                                 strain_conn, db_target=pid, table_name=table_name
                             )
@@ -483,10 +329,9 @@ def run_hash_reconciliation(
                 total_drift_count += int(tbl_report["drift_count"])
                 table_digests[table_name] = tbl_report
 
-        if three_tier_res is not None:
-            outbox_store.save_hash_watermarks(
-                pid, three_tier_res["updated_watermarks"], db_path=eff_strain_db
-            )
+        outbox_store.save_hash_watermarks(
+            pid, three_tier_res["updated_watermarks"], db_path=eff_strain_db
+        )
 
         if auto_heal and total_healed_count > 0:
             local_applier.refresh_pulled_entity_hashes(

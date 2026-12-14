@@ -1004,14 +1004,21 @@ describe('CloudDbPanel 4-Tab 模块化云端数据库设置面板', () => {
       ok: true,
       profile_id: 'bacterial',
       target_mode: 'shadow',
+      compare_mode: 'three_tier_indexed',
       upper_bound_ts: '2026-12-08 02:00:00.000',
       pulled_count: 12,
       deleted_count: 1,
       reconnect_count: 0,
       shadow_comparison: {
         matched: true,
+        compare_mode: 'three_tier_indexed',
         tables: {
-          bacterial_samples: { matched: true, shadow_count: 12, prod_count: 12 },
+          bacterial_samples: {
+            matched: true,
+            shadow_count: 12,
+            prod_count: 12,
+            compare_method: 'watermark_fast_path',
+          },
         },
       },
     })
@@ -1102,10 +1109,9 @@ describe('CloudDbPanel 4-Tab 模块化云端数据库设置面板', () => {
       target_mode: 'shadow',
       page_size: 200,
       reset_cursors: false,
-      compare_with_local: true,
-      compare_mode: 'hash_chunked',
     })
     expect(wrapper.find('[data-testid="sync-pull-summary"]').text()).toContain('12')
+    expect(wrapper.find('[data-testid="sync-pull-summary"]').text()).toContain('L0 水位')
 
     // 哈希对账
     await wrapper.find('[data-testid="sync-reconcile-bacterial"]').trigger('click')

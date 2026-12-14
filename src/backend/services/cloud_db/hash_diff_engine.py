@@ -939,24 +939,23 @@ def compare_cloud_with_local_by_hash(
             )
 
         if eval_res is None:
-            fallback_res = pull_engine.pull_cloud_to_local(
-                pid,
+            pull_engine._emit_pull_progress(
+                progress_callback,
+                profile_id=pid,
                 target_mode="shadow",
-                strain_db_path=shadow_strain_db,
-                sequences_db_path=shadow_seq_db,
-                config_service=config_service,
-                connection_factory=connection_factory,
-                progress_callback=progress_callback,
+                stage="error",
+                total_tables=total_tables,
+                started_monotonic=started_mono,
             )
-            if fallback_res.get("ok"):
-                fallback_res["shadow_comparison"] = local_applier.compare_shadow_with_local(
-                    pid,
-                    shadow_strain_db=shadow_strain_db,
-                    shadow_sequences_db=shadow_seq_db,
-                    prod_strain_db=prod_strain_db,
-                    prod_sequences_db=prod_seq_db,
-                )
-            return fallback_res
+            return {
+                "success": False,
+                "ok": False,
+                "profile_id": pid,
+                "target_mode": "shadow",
+                "compare_mode": "three_tier_indexed",
+                "error_code": "hash_probe_unavailable",
+                "error": "云端索引水位与哈希指纹查询不可用，已中止以避免触发全量扫表。",
+            }
 
         server_upper_bound = str(eval_res.get("server_upper_bound") or "")
         if not server_upper_bound:
@@ -1089,7 +1088,7 @@ def compare_cloud_with_local_by_hash(
             "ok": False,
             "profile_id": pid,
             "target_mode": "shadow",
-            "compare_mode": "hash_chunked",
+            "compare_mode": "three_tier_indexed",
             "error_code": "hash_compare_failed",
             "error": str(exc),
         }
@@ -1113,7 +1112,7 @@ def compare_cloud_with_local_by_hash(
         "ok": True,
         "profile_id": pid,
         "target_mode": "shadow",
-        "compare_mode": "hash_chunked",
+        "compare_mode": "three_tier_indexed",
         "upper_bound_ts": server_upper_bound,
         "pulled_count": fetched_rows_total,
         "deleted_count": deleted_rows_total,
@@ -1132,7 +1131,7 @@ def compare_cloud_with_local_by_hash(
         },
         "shadow_comparison": {
             "matched": all_matched,
-            "compare_mode": "hash_chunked",
+            "compare_mode": "three_tier_indexed",
             "tables": comparison_tables,
         },
     }

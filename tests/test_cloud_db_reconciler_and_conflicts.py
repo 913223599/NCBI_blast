@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import zlib
 from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -71,7 +72,7 @@ class _MockCloudCursor:
         return None
 
     def execute(self, sql: str, params: Any = None) -> None:
-        args = tuple(params) if params is not None else ()
+        args: Tuple[Any, ...] = tuple(params) if params is not None else ()
         stripped = sql.strip()
         self._db.executed_sqls.append(stripped)
         self._db.executed_queries.append((stripped, args))
@@ -93,11 +94,94 @@ class _MockCloudCursor:
             self.rowcount = 1
             return
 
+        if upper.startswith("SHOW TABLES"):
+            tbls = sorted(tbl for (prof, tbl) in SYNC_TABLE_REGISTRY if prof == self._db.profile_id)
+            self._rows = [(t,) for t in tbls]
+            self.description = [("Tables_in_db",)]
+            return
+
         assert upper.startswith("SELECT "), f"只读云库仅允许 SELECT 语句: {stripped}"
 
         if "CURRENT_TIMESTAMP(3)" in upper:
             self._rows = [(self._db.server_now,)]
             self.description = [("server_now",)]
+            return
+
+        if "FROM INFORMATION_SCHEMA.COLUMNS" in upper:
+            allowed = {str(a) for a in args} if args else None
+            out_cols: List[Tuple[Any, ...]] = []
+            for prof, tbl in sorted(SYNC_TABLE_REGISTRY):
+                if prof != self._db.profile_id:
+                    continue
+                if allowed is not None and tbl not in allowed:
+                    continue
+                for col in push_engine._build_select_columns(prof, tbl):
+                    out_cols.append((tbl, col))
+            self._rows = out_cols
+            self.description = [("TABLE_NAME",), ("COLUMN_NAME",)]
+            return
+
+        if "AS MAX_UPDATED_AT" in upper and "AS TOTAL_CNT" in upper and "BIT_XOR(" not in upper:
+            parts = re.split(r"\bUNION ALL\b", stripped, flags=re.IGNORECASE)
+            out_wm: List[Tuple[Any, ...]] = []
+            for part in parts:
+                m_tbl = re.search(r"SELECT\s+'([^']+)'\s+AS\s+table_name", part, flags=re.IGNORECASE)
+                assert m_tbl
+                tname = m_tbl.group(1)
+                t_rows = list(self._db.tables.get(tname, {}).values())
+                max_ts = max((str(r.get("updated_at") or "") for r in t_rows), default=None)
+                out_wm.append((tname, max_ts, len(t_rows), self._db.server_now))
+            self._rows = out_wm
+            self.description = [("table_name",), ("max_updated_at",), ("total_cnt",), ("server_now",)]
+            return
+
+        if "BIT_XOR(" in upper and "GROUP BY" not in upper:
+            parts = re.split(r"\bUNION ALL\b", stripped, flags=re.IGNORECASE)
+            out_fp: List[Tuple[Any, ...]] = []
+            for part in parts:
+                m_tbl = re.search(r"FROM\s+`([^`]+)`", part, flags=re.IGNORECASE)
+                m_pk = re.search(r"CONCAT\(`([^`]+)`", part, flags=re.IGNORECASE)
+                assert m_tbl and m_pk
+                tname = m_tbl.group(1)
+                pk_col = m_pk.group(1)
+                t_rows = list(self._db.tables.get(tname, {}).values())
+                act_cnt = del_cnt = ver_sum = act_xor = del_xor = 0
+                for row in t_rows:
+                    ver = max(1, int(row.get("sync_version") or 1))
+                    crc = zlib.crc32(f"{row[pk_col]}|{ver}".encode("utf-8")) & 0xFFFFFFFF
+                    if row.get("deleted_at") is not None:
+                        del_cnt += 1
+                        del_xor ^= crc
+                    else:
+                        act_cnt += 1
+                        ver_sum += ver
+                        act_xor ^= crc
+                out_fp.append((tname, act_cnt, del_cnt, ver_sum, act_xor, del_xor))
+            self._rows = out_fp
+            self.description = [
+                ("table_name",),
+                ("active_cnt",),
+                ("deleted_cnt",),
+                ("active_ver_sum",),
+                ("active_xor_crc",),
+                ("deleted_xor_crc",),
+            ]
+            return
+
+        if "WHERE `UPDATED_AT` >=" in upper and "ORDER BY `UPDATED_AT` ASC LIMIT" in upper:
+            m_inc = re.search(r"SELECT\s+(.+?)\s+FROM\s+`([^`]+)`", stripped, re.IGNORECASE | re.DOTALL)
+            assert m_inc
+            cols = [c.strip().strip("`") for c in m_inc.group(1).split(",")]
+            tname = m_inc.group(2)
+            since = str(args[0])
+            limit = int(args[1])
+            matched = [
+                r for r in self._db.tables.get(tname, {}).values()
+                if str(r.get("updated_at") or "") >= since
+            ]
+            matched.sort(key=lambda r: (str(r.get("updated_at") or ""), str(r.get(cols[0]) or "")))
+            self._rows = [tuple(r.get(c) for c in cols) for r in matched[:limit]]
+            self.description = [(c,) for c in cols]
             return
 
         self._handle_select(stripped, args)
@@ -185,6 +269,39 @@ class _MockCloudCursor:
             page_rows = filtered[:limit]
             self.description = [(c,) for c in cols]
             self._rows = [tuple(r.get(c) for c in cols) for r in page_rows]
+            return
+
+        # 4b. L3-a 主键范围扫描 WHERE `<pk>` >= %s / `<pk>` < %s
+        m_range = re.search(
+            r"SELECT\s+(.+?)\s+FROM\s+`([^`]+)`\s+WHERE\s+(.+)$",
+            sql,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if m_range and (">=" in m_range.group(3) or "< %s" in m_range.group(3)):
+            cols = [c.strip().strip("`") for c in m_range.group(1).split(",")]
+            table_name = m_range.group(2)
+            where_part = m_range.group(3)
+            m_col = re.search(r"`([^`]+)`", where_part)
+            assert m_col
+            pk_col = m_col.group(1)
+            idx_a = 0
+            low_pk: Optional[str] = None
+            high_pk: Optional[str] = None
+            if ">=" in where_part:
+                low_pk = str(args[idx_a])
+                idx_a += 1
+            if "< %s" in where_part:
+                high_pk = str(args[idx_a])
+            matched = []
+            for r in self._db.tables.get(table_name, {}).values():
+                v = str(r.get(pk_col) or "")
+                if low_pk is not None and v < low_pk:
+                    continue
+                if high_pk is not None and v >= high_pk:
+                    continue
+                matched.append(r)
+            self.description = [(c,) for c in cols]
+            self._rows = [tuple(r.get(c) for c in cols) for r in matched]
             return
 
         # 5. 无 WHERE 全表只读 SELECT
@@ -536,7 +653,9 @@ def test_reconciler_chunked_in_query_over_100_rows(tmp_path: Path) -> None:
     assert res["healed_count"] == 105
 
     in_queries = [
-        args for sql, args in cloud_db.executed_queries if " IN (" in sql.upper()
+        args
+        for sql, args in cloud_db.executed_queries
+        if " IN (" in sql.upper() and "INFORMATION_SCHEMA" not in sql.upper()
     ]
     assert len(in_queries) == 2
     assert len(in_queries[0]) == 100

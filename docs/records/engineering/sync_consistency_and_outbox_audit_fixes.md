@@ -1,4 +1,4 @@
-# 菌毒种库在线同步与 TiDB Outbox 一致性异常修复留档（v2.7.72 – v2.7.83）
+# 菌毒种库在线同步与 TiDB Outbox 一致性异常修复留档（v2.7.72 – v2.7.84）
 
 ## 1. 现象与根因定位
 
@@ -104,6 +104,18 @@
 - TiDB Cloud 实机基准对比（双库一致状态，拉取 0 行）：
   - `bacterial`（10 表、2185 行）：`v2.7.82` 全表哈希 `4.44s` → `v2.7.83` 热连接 L0 单 RTT **`0.45s`**（冷建连首轮 `2.92s`）；
   - `viral`（15 表、3995 行）：`v2.7.82` 全表哈希 `3.18s` → `v2.7.83` 热连接 L0 单 RTT **`0.49s`**（冷建连首轮 `2.35s`）。
+
+### 2.13 `v2.7.84` — 移除已替代的旧影子拉取对比与全表扫描路径，清洁云库前后端模块
+- 后端清理：
+  - `src/backend/services/cloud_db/local_applier.py`：移除已被替代的全量影子库逐行对比函数 `compare_shadow_with_local()`、`_semantic_normalize_row()`、`_safe_extract_rows()` 与 `_COMPARE_IGNORE_FIELDS`；
+  - `src/backend/services/cloud_db/reconciler.py`：移除旧全表元数据分页扫描函数 `_scan_cloud_table_metadata()`、`_compute_table_digest()`、`_compare_cloud_and_local_table()` 及对 `pull_engine._probe_cloud_table_summaries()` 的依赖，统一只走 `hash_diff_engine.evaluate_tables_with_three_tier_diff()`；
+  - `src/backend/services/cloud_db/hash_diff_engine.py`：移除 `eval_res is None` 时回退到旧全量影子拉取的危险兜底分支，避免异常时意外触发全表拉取消耗 RU；`compare_mode` 统一升级为 `"three_tier_indexed"`；
+  - `src/backend/services/cloud_db/sync_scheduler.py`：`_default_pull_fn()` 在 `target_mode="shadow"` 下直接调用 `hash_diff_engine.compare_cloud_with_local_by_hash()`，仅 `target_mode="production"` 走生产库游标增量落盘；
+  - `src/backend/routes/settings.py`：`CloudDbPullRequest` 移除废弃参数 `compare_with_local` / `compare_mode`，`/pull` 路由中 `target_mode="shadow"` 唯一派发至三级索引对比引擎。
+- 前端与双语清理：
+  - `src/web-next/src/bridge/domains/cloudDb.ts`、`useCloudDbSync.ts`、`CloudDbSyncTab.vue`：移除旧 `compare_mode` / `compare_with_local` 过渡参数及 `only_in_shadow` / `only_in_prod` / `mismatched_ids` 死字段；更新摘要与逐表对比面板展示，新增每表命中层级标签（`L0 水位` / `L1 增量` / `L2 哈希` / `L3 区间`）；
+  - `src/resources/locales/{zh_CN,en_US}/shell.json`：移除旧“影子库对比 / 分层哈希分块”过时文案，保持中英双语键完全对称。
+- 测试同步：更新 `test_cloud_db_routes_phase2b.py`、`test_cloud_db_pull_engine.py`、`test_cloud_db_reconciler_and_conflicts.py` 与 `CloudDbPanel.test.ts` 全部覆盖清理后的唯一新路径。
 
 ---
 

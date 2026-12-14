@@ -129,11 +129,21 @@ def _default_pull_fn(
     strain_db_path: Optional[Union[str, Path]] = None,
     sequences_db_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
+    mode = str(target_mode or "shadow").strip().lower()
+    if mode == "shadow":
+        from src.backend.services.cloud_db.hash_diff_engine import compare_cloud_with_local_by_hash
+
+        return compare_cloud_with_local_by_hash(
+            profile_id,
+            strain_db_path=strain_db_path,
+            sequences_db_path=sequences_db_path,
+        )
+
     from src.backend.services.cloud_db.pull_engine import pull_cloud_to_local
 
     return pull_cloud_to_local(
         profile_id,
-        target_mode=target_mode,
+        target_mode=mode,
         strain_db_path=strain_db_path,
         sequences_db_path=sequences_db_path,
     )

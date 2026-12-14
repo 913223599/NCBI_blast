@@ -337,9 +337,6 @@ export interface CloudDbShadowTableDiff {
   buckets_scanned?: number
   diff_buckets?: number
   fetched_rows?: number
-  only_in_shadow?: string[]
-  only_in_prod?: string[]
-  mismatched_ids?: string[]
   cloud_only_ids?: string[]
   local_only_ids?: string[]
   version_drift_ids?: string[]
@@ -368,8 +365,6 @@ export interface CloudDbPullPayload {
   target_mode?: CloudDbTargetMode
   page_size?: number
   reset_cursors?: boolean
-  compare_with_local?: boolean
-  compare_mode?: 'auto' | 'hash_chunked' | 'full_shadow'
 }
 
 export interface CloudDbPullTableBreakdownItem {

@@ -29,6 +29,21 @@ const sortedShadowComparisonRows = computed<Array<{ tableName: string; diff: Clo
       return a.tableName.localeCompare(b.tableName)
     })
 })
+
+function formatCompareMethodLabel(method?: string): string {
+  switch (method) {
+    case 'watermark_fast_path':
+      return t('cloud_db.pull_method_l0')
+    case 'incremental_window':
+      return t('cloud_db.pull_method_l1')
+    case 'table_hash_matched':
+      return t('cloud_db.pull_method_l2')
+    case 'pk_range_diff':
+      return t('cloud_db.pull_method_l3')
+    default:
+      return ''
+  }
+}
 </script>
 
 <template>
@@ -172,7 +187,7 @@ const sortedShadowComparisonRows = computed<Array<{ tableName: string; diff: Clo
               class="p-btn p-btn-outline cloud-btn-sm"
               :data-testid="`sync-pull-shadow-${target.id}`"
               :disabled="Boolean(ctx.pullingIds[target.id])"
-              @click="ctx.pullToLocal(target.id, { target_mode: 'shadow', compare_with_local: true, compare_mode: 'hash_chunked' })"
+              @click="ctx.pullToLocal(target.id, { target_mode: 'shadow' })"
             >
               {{ ctx.pullingIds[target.id] ? t('cloud_db.pulling_btn') : t('cloud_db.pull_shadow_btn') }}
             </button>
@@ -392,10 +407,10 @@ const sortedShadowComparisonRows = computed<Array<{ tableName: string; diff: Clo
             <span class="cloud-pill cloud-pill-code">{{ ctx.lastPullResult.value.profile_id }}</span>
             <span class="cloud-pill cloud-pill-code">{{ ctx.lastPullResult.value.target_mode || 'shadow' }}</span>
             <span
-              v-if="ctx.lastPullResult.value.compare_mode === 'hash_chunked'"
+              v-if="ctx.lastPullResult.value.compare_mode === 'three_tier_indexed'"
               class="cloud-pill cloud-pill-info"
             >
-              {{ t('cloud_db.pull_mode_hash_chunked') }}
+              {{ t('cloud_db.pull_mode_indexed') }}
             </span>
             <span
               v-if="ctx.lastPullResult.value.shadow_comparison"
@@ -455,6 +470,12 @@ const sortedShadowComparisonRows = computed<Array<{ tableName: string; diff: Clo
             >
               <span class="cloud-explain-name">{{ item.tableName }}</span>
               <span class="cloud-explain-badges">
+                <span
+                  v-if="formatCompareMethodLabel(item.diff.compare_method)"
+                  class="cloud-pill cloud-pill-info"
+                >
+                  {{ formatCompareMethodLabel(item.diff.compare_method) }}
+                </span>
                 <span class="cloud-pill cloud-pill-code">
                   {{ item.diff.shadow_count }} / {{ item.diff.prod_count }}
                 </span>

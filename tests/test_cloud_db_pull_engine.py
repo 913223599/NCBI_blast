@@ -878,14 +878,11 @@ def test_zero_pingpong_echo_and_freezer_expand_and_base_version_tracking(tmp_pat
     assert folded[0]["base_sync_version"] == 4
 
 
-def test_shadow_mode_isolation_and_compare_shadow_with_local(tmp_path: Path) -> None:
-    """shadow 模式绝不触碰生产库，且 compare_shadow_with_local 能精确核对差异。"""
+def test_shadow_mode_isolation_does_not_touch_production_db(tmp_path: Path) -> None:
+    """shadow 模式落盘仅写入隔离路径，绝不触碰生产库；production 模式再正常落库。"""
     import sqlite3
 
-    from src.backend.services.cloud_db.local_applier import (
-        compare_shadow_with_local,
-        ensure_local_biobank_schema,
-    )
+    from src.backend.services.cloud_db.local_applier import ensure_local_biobank_schema
     from src.backend.services.cloud_db.pull_engine import pull_cloud_to_local
 
     prod_strain = tmp_path / "prod_strain.db"
@@ -914,23 +911,16 @@ def test_shadow_mode_isolation_and_compare_shadow_with_local(tmp_path: Path) -> 
     assert res["ok"] is True
     assert res["target_mode"] == "shadow"
 
-    # 生产库保持空，未受 shadow 拉取污染
+    # 生产库保持空，影子库写入 1 条
     pconn = sqlite3.connect(prod_strain)
     assert pconn.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 0
     pconn.close()
 
-    diff_cmp = compare_shadow_with_local(
-        "bacterial",
-        shadow_strain_db=shadow_strain,
-        shadow_sequences_db=shadow_seq,
-        prod_strain_db=prod_strain,
-        prod_sequences_db=prod_seq,
-    )
-    assert diff_cmp["matched"] is False
-    assert diff_cmp["tables"]["bacterial_samples"]["shadow_count"] == 1
-    assert diff_cmp["tables"]["bacterial_samples"]["prod_count"] == 0
+    sconn = sqlite3.connect(shadow_strain)
+    assert sconn.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 1
+    sconn.close()
 
-    # 将相同数据写入生产库后应匹配一致
+    # production 模式写入生产库成功
     assert pull_cloud_to_local(
         "bacterial",
         target_mode="production",
@@ -938,15 +928,9 @@ def test_shadow_mode_isolation_and_compare_shadow_with_local(tmp_path: Path) -> 
         sequences_db_path=prod_seq,
         connection_factory=db.connection_factory,
     )["ok"] is True
-
-    same_cmp = compare_shadow_with_local(
-        "bacterial",
-        shadow_strain_db=shadow_strain,
-        shadow_sequences_db=shadow_seq,
-        prod_strain_db=prod_strain,
-        prod_sequences_db=prod_seq,
-    )
-    assert same_cmp["matched"] is True
+    pconn2 = sqlite3.connect(prod_strain)
+    assert pconn2.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 1
+    pconn2.close()
 
 
 def test_pull_emits_progress_callbacks_and_segmented_reconnect(tmp_path: Path) -> None:

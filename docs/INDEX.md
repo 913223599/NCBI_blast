@@ -87,7 +87,7 @@ docs/
 - [records/engineering/desktop_data_dir_record.md](records/engineering/desktop_data_dir_record.md) — 桌面端数据目录迁到用户数据区（修复便携版重启丢数据）与「本地数据存储」诊断卡留档
 - [records/engineering/post_v2_7_25_audit_and_fixes_record.md](records/engineering/post_v2_7_25_audit_and_fixes_record.md) — v2.7.25 之后 22 个提交全栈安全、数据一致性、云同步与规范整改留档（v2.7.26 – v2.7.37）
 - [records/engineering/local_db_recognition_and_tidb_perf_record.md](records/engineering/local_db_recognition_and_tidb_perf_record.md) — 本地数据库（CheckV/ICTV VMR）识别修复与 TiDB 云数据库读写提速留档（v2.7.68 – v2.7.71）
-- [records/engineering/sync_consistency_and_outbox_audit_fixes.md](records/engineering/sync_consistency_and_outbox_audit_fixes.md) — 菌毒种库在线同步与 TiDB Outbox 一致性异常修复留档（v2.7.72 – v2.7.83）
+- [records/engineering/sync_consistency_and_outbox_audit_fixes.md](records/engineering/sync_consistency_and_outbox_audit_fixes.md) — 菌毒种库在线同步与 TiDB Outbox 一致性异常修复留档（v2.7.72 – v2.7.84）
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 
