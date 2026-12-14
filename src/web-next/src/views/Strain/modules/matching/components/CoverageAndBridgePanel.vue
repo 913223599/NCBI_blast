@@ -355,6 +355,7 @@ function selectCoverageSpecies(species: string): void {
                 :groups="speciesGroups"
                 :model-value="selectedSpeciesList"
                 :total="speciesGroups.reduce((sum, group) => sum + group.count, 0)"
+                align="right"
                 testid="coverage-species-select"
                 @update:model-value="onSpeciesMultiChange"
               />

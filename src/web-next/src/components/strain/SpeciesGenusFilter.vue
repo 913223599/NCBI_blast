@@ -12,12 +12,14 @@ interface Props {
   total?: number
   placeholder?: string
   testid?: string
+  align?: 'left' | 'right'
 }
 
 const props = withDefaults(defineProps<Props>(), {
   total: 0,
   placeholder: '全部种属',
   testid: 'species-genus-filter',
+  align: 'left',
 })
 
 const emit = defineEmits<{
@@ -86,12 +88,24 @@ function clearAll(): void {
 }
 
 function onDocumentClick(event: MouseEvent): void {
-  if (!props.groups.length) return
+  if (!open.value) return
   if (root.value && !root.value.contains(event.target as Node)) open.value = false
 }
 
-onMounted(() => document.addEventListener('click', onDocumentClick))
-onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
+function onWindowKeydown(event: KeyboardEvent): void {
+  if (open.value && event.key === 'Escape') {
+    open.value = false
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('click', onDocumentClick)
+  window.addEventListener('keydown', onWindowKeydown)
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('click', onDocumentClick)
+  window.removeEventListener('keydown', onWindowKeydown)
+})
 </script>
 
 <template>
@@ -101,7 +115,13 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
       <span class="species-caret">▾</span>
     </button>
 
-    <div v-if="open" class="species-panel" :data-testid="`${testid}-panel`" @click.stop>
+    <div
+      v-if="open"
+      class="species-panel"
+      :class="{ 'align-right': align === 'right' }"
+      :data-testid="`${testid}-panel`"
+      @click.stop
+    >
       <button type="button" class="species-reset" :data-testid="`${testid}-all`" @click="clearAll">
         {{ placeholder }}（{{ total }}）
       </button>
@@ -187,6 +207,11 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
   border-radius: 8px;
   box-shadow: 0 12px 30px rgba(15, 23, 42, 0.16);
   padding: 6px;
+}
+
+.species-panel.align-right {
+  left: auto;
+  right: 0;
 }
 
 .species-reset {

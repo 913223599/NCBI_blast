@@ -216,11 +216,17 @@ describe('CoverageAndBridgePanel 整理收纳与按需展开', () => {
     const trigger = wrapper.get('[data-testid="coverage-species-select"]')
     expect(trigger.text()).toContain('120')
 
-    // 勾选 HJBV 属（包含 测试物种_1 ~ 测试物种_8，共 80 株宿主）
+    // 勾选 HJBV 属（包含 测试物种_1 ~ 测试物种_8，共 80 株宿主），下拉面板应采用右对齐且支持 Escape 收起
     await trigger.trigger('click')
-    expect(wrapper.get('[data-testid="coverage-species-select-panel"]').text()).toContain('HJBV')
-    expect(wrapper.get('[data-testid="coverage-species-select-panel"]').text()).toContain('80')
+    const dropdownPanel = wrapper.get('[data-testid="coverage-species-select-panel"]')
+    expect(dropdownPanel.classes()).toContain('align-right')
+    expect(dropdownPanel.text()).toContain('HJBV')
+    expect(dropdownPanel.text()).toContain('80')
     await wrapper.get('[data-testid="coverage-species-select-genus-HJBV"]').setValue(true)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-testid="coverage-species-select-panel"]').exists()).toBe(false)
 
     // 下拉触发器应显示已选 8 种（80）
     expect(trigger.text()).toContain('已选 8 种（80）')
