@@ -341,13 +341,13 @@ function openNcbi(accession: string): void {
                 @change="toggleSelectAllHits"
               />
             </th>
-            <th>原始编号</th>
-            <th>{{ t('blast.res.query') }}</th>
-            <th>{{ t('blast.res.detail') }}</th>
-            <th>{{ t('blast.res.id') }}</th>
-            <th>{{ t('blast.res.eval') }}</th>
-            <th>NCBI</th>
-            <th>{{ t('blast.res.actions') }}</th>
+            <th class="col-original-code">原始编号</th>
+            <th class="col-query">{{ t('blast.res.query') }}</th>
+            <th class="col-detail">{{ t('blast.res.detail') }}</th>
+            <th class="col-identity">{{ t('blast.res.id') }}</th>
+            <th class="col-evalue">{{ t('blast.res.eval') }}</th>
+            <th class="col-ncbi">NCBI</th>
+            <th class="col-actions">{{ t('blast.res.actions') }}</th>
           </tr>
         </thead>
         <tbody ref="blastTableBodyRef" @keydown="handleBlastTableKeydown">
@@ -376,8 +376,16 @@ function openNcbi(accession: string): void {
                 @keydown.enter="handleBlastOriginalCodeEnter(idx, $event)"
               />
             </td>
-            <td class="mono">{{ h.queryTitle }}</td>
-            <td class="detail-cell-neo" role="button" tabindex="0" @click="handleRowTranslate(h)"
+            <td class="col-query mono">
+              <div
+                class="query-title-clamp"
+                :title="h.queryTitle"
+                :data-testid="`blast-query-title-${idx}`"
+              >
+                {{ h.queryTitle }}
+              </div>
+            </td>
+            <td class="detail-cell-neo col-detail" role="button" tabindex="0" @click="handleRowTranslate(h)"
               @keydown.enter.prevent="handleRowTranslate(h)" @keydown.space.prevent="handleRowTranslate(h)">
               <div class="sp">
                 <TranslateSplicer :original="h.speciesName" :translated="h.translatedName"
@@ -390,7 +398,7 @@ function openNcbi(accession: string): void {
                 {{ t('blast.res.view_all') }} ({{ h.csvFile ? '更多' : '0' }}) →
               </button>
             </td>
-            <td>
+            <td class="col-identity">
               <div v-if="h.status === 'pending'" class="pending-spinner">
                 <span class="spinner-text">计算中</span>
               </div>
@@ -398,16 +406,18 @@ function openNcbi(accession: string): void {
                 {{ h.identity.toFixed(1) }}%
               </div>
             </td>
-            <td class="mono">{{ h.evalue }}</td>
-            <td>
+            <td class="col-evalue mono">{{ h.evalue }}</td>
+            <td class="col-ncbi">
               <button type="button" v-if="h.accession && h.accession !== '-' && h.accession !== 'N/A'" class="link-btn"
                 @click="openNcbi(h.accession)" title="NCBI">查看</button>
               <span v-else class="no-link">-</span>
             </td>
-            <td>
-              <button type="button" class="btn-action-vis" @click="emit('showAlignmentMap', h)">{{ t('blast.btn.vis')
-              }}</button>
-              <button type="button" class="btn-action-save" @click="saveToStore(h)">{{ t('blast.btn.save') }}</button>
+            <td class="col-actions">
+              <div class="row-actions-group">
+                <button type="button" class="btn-action-vis" @click="emit('showAlignmentMap', h)">{{ t('blast.btn.vis')
+                }}</button>
+                <button type="button" class="btn-action-save" @click="saveToStore(h)">{{ t('blast.btn.save') }}</button>
+              </div>
             </td>
           </tr>
         </tbody>
@@ -545,6 +555,46 @@ td {
   color: #475569;
 }
 
+.col-query {
+  width: 220px;
+  min-width: 150px;
+  max-width: 240px;
+}
+
+.query-title-clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  white-space: normal;
+  line-height: 1.45;
+  max-height: calc(1.45em * 2);
+  max-width: 220px;
+}
+
+.col-detail {
+  min-width: 200px;
+  overflow-wrap: anywhere;
+}
+
+.col-identity,
+.col-evalue,
+.col-ncbi,
+.col-actions {
+  white-space: nowrap;
+}
+
+.row-actions-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
 .detail-cell-neo .sp {
   font-weight: 700;
   color: #111827;
@@ -596,9 +646,10 @@ td {
 .link-btn {
   background: #f1f5f9;
   border: none;
-  padding: 6px;
+  padding: 6px 10px;
   border-radius: 6px;
   cursor: pointer;
+  white-space: nowrap;
   transition: background 0.2s;
 }
 
@@ -614,7 +665,7 @@ td {
   font-size: 0.75rem;
   font-weight: 600;
   cursor: pointer;
-  margin-right: 6px;
+  white-space: nowrap;
   transition: transform 0.1s;
 }
 
