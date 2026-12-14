@@ -1097,3 +1097,119 @@ def test_push_blocks_when_remote_contains_other_experiment_rows(tmp_path: Path) 
         session_factory=fake_session_factory,
     )
     assert forced["ok"] is True
+
+
+def test_matching_detail_sheet_and_cloud_sync_preserve_phenotype_flags_without_touching_notes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """表型标记(H/T)与读板时点使用独立列双向同步腾讯文档（不污染备注列），并完整映射至云库 condition_json。"""
+    import json
+
+    from src.backend.services.biobank.connectors.base import SheetMeta, TabularDataset
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.connectors.tencent_docs_browser import (
+        TencentDocsBrowserConnector,
+    )
+    from src.backend.services.biobank.matching_sheet_sync import (
+        MATCHING_DETAIL_HEADERS,
+        build_matching_export_tables,
+    )
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.services.cloud_db import row_mapper
+
+    db_path = tmp_path / "ht_sync.db"
+    panel_id = _seed_matching_db(db_path)
+    store = MatchingStore(db_path=db_path)
+    store.upsert_assays_batch(
+        [
+            {
+                "phage_sample_id": "rec_phage_1",
+                "phage_name": "SMPS0001",
+                "host_strain_id": "rec_host_1",
+                "host_name": "SMBS0001",
+                "host_species": "沙门氏菌",
+                "spot_grade": "CL",
+                "lysis_score": 5,
+                "notes": "纯人工备注勿动",
+                "condition": {"has_halo": True, "is_turbid": True, "read_timepoint": "48h"},
+            }
+        ],
+        default_panel_id=panel_id,
+    )
+
+    # 1. 腾讯文档明细导出：独立第 18/19 列展示 H,T 与 48h，备注列完全纯净
+    assert MATCHING_DETAIL_HEADERS[-2:] == ("表型标记", "读板时点")
+    tables = build_matching_export_tables(db_path, panel_id=panel_id, include_existing_data=True)
+    target_row = next(r for r in tables["detail_rows"] if r[0] == "SMPS0001" and r[15] == "纯人工备注勿动")
+    assert target_row[15] == "纯人工备注勿动"
+    assert target_row[17] == "H,T"
+    assert target_row[18] == "48h"
+
+    # 2. TiDB 云同步 row_mapper 完整包含 condition_json
+    mapped = row_mapper.extract_local_rows_for_target("viral", strain_db_path=db_path)["phage_host_assays"]
+    cloud_row = next(r for r in mapped if r.get("notes") == "纯人工备注勿动")
+    cond_obj = json.loads(cloud_row["condition_json"])
+    assert cond_obj["has_halo"] is True
+    assert cond_obj["is_turbid"] is True
+    assert cond_obj["read_timepoint"] == "48h"
+
+    # 3. 腾讯文档拉取：独立列完整还原到新库 condition_json，且旧版 17 列表不抹空已有 condition_json
+    db_pull = tmp_path / "ht_pull.db"
+    MatchingStore(db_path=db_pull)
+    secret_store = BiobankSecretStore(tmp_path / ".secrets_pull.json")
+    plugin_mgr = ConnectorPluginManager(db_path=db_pull, plugins_dir=tmp_path / "plugins_pull")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_pull,
+        plugin_manager=plugin_mgr,
+        secret_store=secret_store,
+        snapshots_dir=tmp_path / "snaps_pull",
+    )
+    conn = pipeline.create_connector(
+        {
+            "name": "配型连接器",
+            "plugin_id": "tencent_docs_browser",
+            "target_type": "matching_assays",
+            "config": {"doc_url": "https://docs.qq.com/sheet/demo"},
+        }
+    )
+    monkeypatch.setattr(
+        TencentDocsBrowserConnector,
+        "_export_sheets_with_browser",
+        lambda self, cfg, force_refresh=False: [
+            (
+                SheetMeta(sheet_id="配型明细", title="配型明细", row_count=1, col_count=len(MATCHING_DETAIL_HEADERS)),
+                TabularDataset(headers=list(MATCHING_DETAIL_HEADERS), rows=[target_row], source_label="配型明细"),
+            )
+        ],
+    )
+    pipeline.commit_sync(conn["id"], sheet_id="配型明细", target_type="matching_assays")
+    pulled = MatchingStore(db_path=db_pull).list_assays()
+    assert len(pulled) == 1
+    assert pulled[0]["notes"] == "纯人工备注勿动"
+    assert pulled[0]["condition"]["has_halo"] is True
+    assert pulled[0]["condition"]["is_turbid"] is True
+    assert pulled[0]["condition"]["read_timepoint"] == "48h"
+
+    # 用旧版 17 列表再次拉取覆盖，不应抹掉本地已有的 condition_json
+    monkeypatch.setattr(
+        TencentDocsBrowserConnector,
+        "_export_sheets_with_browser",
+        lambda self, cfg, force_refresh=False: [
+            (
+                SheetMeta(sheet_id="配型明细", title="配型明细", row_count=1, col_count=17),
+                TabularDataset(
+                    headers=list(MATCHING_DETAIL_HEADERS[:17]),
+                    rows=[target_row[:17]],
+                    source_label="配型明细",
+                ),
+            )
+        ],
+    )
+    pipeline.commit_sync(conn["id"], sheet_id="配型明细", target_type="matching_assays")
+    pulled_after_17 = MatchingStore(db_path=db_pull).list_assays()
+    assert pulled_after_17[0]["condition"]["has_halo"] is True
+    assert pulled_after_17[0]["condition"]["read_timepoint"] == "48h"
+

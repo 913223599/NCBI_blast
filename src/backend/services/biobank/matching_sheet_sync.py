@@ -61,6 +61,8 @@ MATCHING_DETAIL_HEADERS: Tuple[str, ...] = (
     "操作员",
     "备注",
     "所属面板",
+    "表型标记",
+    "读板时点",
 )
 
 MATCHING_DETAIL_EXAMPLE_ROW: Tuple[str, ...] = (
@@ -81,6 +83,8 @@ MATCHING_DETAIL_EXAMPLE_ROW: Tuple[str, ...] = (
     "LabUser",
     "此示例行同步时自动跳过",
     "默认配型面板",
+    "",
+    "24h",
 )
 
 _EMPTY_DEFAULT_SHEET_TITLES = frozenset({"sheet1", "工作表1", "工作表 1"})
@@ -381,6 +385,25 @@ def _format_single_detail_row(
     host_code = h_rec.get("sample_code") or fallback_host
     host_orig = h_rec.get("original_code") or ""
     host_species = str(assay.get("host_species") or h_rec.get("species") or "").strip()
+    cond_dict: Dict[str, Any] = {}
+    raw_cond = assay.get("condition")
+    if isinstance(raw_cond, Mapping):
+        cond_dict = dict(raw_cond)
+    elif isinstance(assay.get("condition_json"), str) and str(assay.get("condition_json") or "").strip():
+        try:
+            parsed_cond = json.loads(str(assay.get("condition_json")))
+            if isinstance(parsed_cond, dict):
+                cond_dict = parsed_cond
+        except ValueError:
+            cond_dict = {}
+    flag_parts: List[str] = []
+    if cond_dict.get("has_halo"):
+        flag_parts.append("H")
+    if cond_dict.get("is_turbid"):
+        flag_parts.append("T")
+    phenotype_flags = ",".join(flag_parts)
+    read_timepoint = str(cond_dict.get("read_timepoint") or "").strip()
+
     return [
         phage_code,
         phage_orig,
@@ -399,6 +422,8 @@ def _format_single_detail_row(
         str(assay.get("operator") or "").strip(),
         str(assay.get("notes") or "").strip(),
         panel_map.get(str(assay.get("panel_id") or ""), ""),
+        phenotype_flags,
+        read_timepoint,
     ]
 
 

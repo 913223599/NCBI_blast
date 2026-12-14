@@ -857,3 +857,68 @@ def test_regenerate_updates_plate_no_prunes_unread_and_avoids_slug_collision(tmp
     assert remaining["H1"]["plate_no"].startswith("E1002-")
 
 
+def test_plate_readings_persist_halo_turbid_timepoint_and_expose_in_matrix(tmp_path: Path) -> None:
+    """板读数 H/T 与读板时点写入 condition_json，阴性自动清理，且不覆盖已有备注并在矩阵 cell_meta 透出。"""
+    from src.backend.services.biobank.matching_analytics import build_matching_matrix
+    from src.backend.services.biobank.matching_plates import generate_plates, submit_readings
+    from src.backend.services.biobank.matching_store import MatchingStore
+
+    store = MatchingStore(db_path=tmp_path / "ht_plate.db")
+    panel = store.upsert_panel({"name": "晕环与温和标记实验"})
+    gen = generate_plates(
+        store,
+        panel["id"],
+        {
+            "hosts": _hosts(["HJBV0001"]),
+            "phages": _phages(["P1", "P2"]),
+            "layout": _square_layout(4),
+        },
+    )
+    plate_id = gen["plates"][0]["id"]
+
+    submit_readings(
+        store,
+        plate_id,
+        [
+            {
+                "well_label": "A1",
+                "spot_grade": "+++",
+                "has_halo": True,
+                "is_turbid": True,
+                "read_timepoint": "48h",
+                "notes": "人工原始备注",
+            },
+            {
+                "well_label": "A2",
+                "spot_grade": "-",
+                "has_halo": True,  # 无裂解时应自动清除 H/T 标记防脏数据
+                "is_turbid": True,
+                "read_timepoint": "48h",
+            },
+        ],
+    )
+    assays = {a["well_label"]: a for a in store.get_plate(plate_id)["assays"]}
+    assert assays["A1"]["condition"]["has_halo"] is True
+    assert assays["A1"]["condition"]["is_turbid"] is True
+    assert assays["A1"]["condition"]["read_timepoint"] == "48h"
+    assert assays["A1"]["notes"] == "人工原始备注"
+    assert assays["A1"]["halo_diameter_mm"] is None  # 绝不伪造毫米数
+    assert assays["A2"]["condition"].get("has_halo") is not True
+    assert assays["A2"]["condition"].get("is_turbid") is not True
+
+    # 仅改等级再提交时，不应把旧备注抹空
+    submit_readings(store, plate_id, [{"well_label": "A1", "spot_grade": "CL", "has_halo": True, "is_turbid": False}])
+    re_a1 = {a["well_label"]: a for a in store.get_plate(plate_id)["assays"]}["A1"]
+    assert re_a1["notes"] == "人工原始备注"
+    assert re_a1["condition"]["has_halo"] is True
+    assert re_a1["condition"].get("is_turbid") is False
+
+    # 二维矩阵 cell_meta 正确透出 has_halo / is_turbid
+    matrix = build_matching_matrix(store, panel_id=panel["id"])
+    r_idx = matrix["row_labels"].index("P1")
+    meta = matrix["cell_meta"][r_idx][0]
+    assert meta["has_halo"] is True
+    assert meta["is_turbid"] is False
+
+
+

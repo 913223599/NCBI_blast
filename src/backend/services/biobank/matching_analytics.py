@@ -263,6 +263,21 @@ def _resolve_host_columns(
     return col_ids, col_labels, col_groups, col_index
 
 
+def _extract_condition_dict(assay: Mapping[str, Any]) -> Dict[str, Any]:
+    raw = assay.get("condition")
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    raw_json = assay.get("condition_json")
+    if isinstance(raw_json, str) and raw_json.strip():
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            return {}
+    return {}
+
+
 def _build_cell_meta(cell_assays: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     if not cell_assays:
         return {
@@ -271,21 +286,44 @@ def _build_cell_meta(cell_assays: Sequence[Mapping[str, Any]]) -> Dict[str, Any]
             "spot_grade": None,
             "lysis_score": None,
             "eop": None,
+            "plaque_diameter_mm": None,
+            "halo_diameter_mm": None,
             "growth_inhibition_pct": None,
             "auc_ratio": None,
             "moi": None,
+            "has_od_curve": False,
+            "has_halo": False,
+            "is_turbid": False,
             "is_verified": False,
         }
     latest = cell_assays[-1]
+    conds = [_extract_condition_dict(a) for a in cell_assays]
+    has_halo = any(
+        a.get("halo_diameter_mm") is not None or bool(c.get("has_halo"))
+        for a, c in zip(cell_assays, conds)
+    )
+    is_turbid = any(bool(c.get("is_turbid")) for c in conds)
+    has_od_curve = any(
+        bool(a.get("od_curve"))
+        or bool(a.get("od_curve_json"))
+        or a.get("auc_ratio") is not None
+        or a.get("growth_inhibition_pct") is not None
+        for a in cell_assays
+    )
     return {
         "count": len(cell_assays),
         "assay_ids": [str(a["id"]) for a in cell_assays],
         "spot_grade": latest.get("spot_grade"),
         "lysis_score": latest.get("lysis_score"),
         "eop": latest.get("eop"),
+        "plaque_diameter_mm": latest.get("plaque_diameter_mm"),
+        "halo_diameter_mm": latest.get("halo_diameter_mm"),
         "growth_inhibition_pct": latest.get("growth_inhibition_pct"),
         "auc_ratio": latest.get("auc_ratio"),
         "moi": latest.get("moi"),
+        "has_od_curve": has_od_curve,
+        "has_halo": has_halo,
+        "is_turbid": is_turbid,
         "is_verified": all(bool(a.get("is_verified", 1)) for a in cell_assays),
     }
 

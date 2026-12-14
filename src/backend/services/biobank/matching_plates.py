@@ -466,6 +466,45 @@ def submit_readings(store: MatchingStore, plate_id: str, readings: Sequence[Mapp
             skipped.append({"well_label": label, "reason": "该点位已标记异常/作废"})
             continue
         existing = assay_index.get(label)
+        spot_grade_val = raw.get("spot_grade") if raw.get("spot_grade") is not None else raw.get("spotGrade")
+        lysis_score_val = raw.get("lysis_score") if raw.get("lysis_score") is not None else raw.get("lysisScore")
+        is_negative_spot = str(spot_grade_val or "").strip() in ("-", "") and (
+            lysis_score_val is None or float(lysis_score_val) <= 0.0
+        )
+
+        # 合并 condition_json：保留原有条件字段，按本次提交更新 has_halo / is_turbid / read_timepoint
+        merged_cond: Dict[str, Any] = {}
+        if existing and isinstance(existing.get("condition"), dict):
+            merged_cond.update(existing["condition"])
+        raw_cond = raw.get("condition")
+        if isinstance(raw_cond, Mapping):
+            merged_cond.update(raw_cond)
+        if "has_halo" in raw or "hasHalo" in raw:
+            merged_cond["has_halo"] = bool(raw.get("has_halo") if "has_halo" in raw else raw.get("hasHalo"))
+        if "is_turbid" in raw or "isTurbid" in raw:
+            merged_cond["is_turbid"] = bool(raw.get("is_turbid") if "is_turbid" in raw else raw.get("isTurbid"))
+        raw_timepoint = raw.get("read_timepoint") if "read_timepoint" in raw else raw.get("readTimepoint")
+        if raw_timepoint is not None:
+            cleaned_tp = str(raw_timepoint).strip()
+            if cleaned_tp:
+                merged_cond["read_timepoint"] = cleaned_tp
+            else:
+                merged_cond.pop("read_timepoint", None)
+        if is_negative_spot:
+            merged_cond.pop("has_halo", None)
+            merged_cond.pop("is_turbid", None)
+
+        notes_val = raw.get("notes") if "notes" in raw else (existing.get("notes") if existing else None)
+        plaque_mm_val = (
+            raw.get("plaque_diameter_mm")
+            if "plaque_diameter_mm" in raw
+            else (existing.get("plaque_diameter_mm") if existing else None)
+        )
+        halo_mm_val = (
+            raw.get("halo_diameter_mm")
+            if "halo_diameter_mm" in raw
+            else (existing.get("halo_diameter_mm") if existing else None)
+        )
         items.append(
             {
                 "id": existing["id"] if existing else None,
@@ -478,14 +517,17 @@ def submit_readings(store: MatchingStore, plate_id: str, readings: Sequence[Mapp
                 "host_name": plate["host_name"],
                 "host_species": plate.get("host_species"),
                 "assay_type": raw.get("assay_type") or "spot",
-                "spot_grade": raw.get("spot_grade") if raw.get("spot_grade") is not None else raw.get("spotGrade"),
-                "lysis_score": raw.get("lysis_score") if raw.get("lysis_score") is not None else raw.get("lysisScore"),
-                "eop": raw.get("eop"),
-                "moi": raw.get("moi"),
+                "spot_grade": spot_grade_val,
+                "lysis_score": lysis_score_val,
+                "eop": raw.get("eop") if "eop" in raw else (existing.get("eop") if existing else None),
+                "plaque_diameter_mm": plaque_mm_val,
+                "halo_diameter_mm": halo_mm_val,
+                "moi": raw.get("moi") if "moi" in raw else (existing.get("moi") if existing else None),
                 "replicate_index": int(existing["replicate_index"]) if existing else int(plate.get("replicate_index") or 1),
-                "assay_date": raw.get("assay_date") or raw.get("assayDate"),
-                "operator": raw.get("operator"),
-                "notes": raw.get("notes"),
+                "assay_date": raw.get("assay_date") or raw.get("assayDate") or (existing.get("assay_date") if existing else None),
+                "operator": raw.get("operator") if "operator" in raw else (existing.get("operator") if existing else None),
+                "notes": notes_val,
+                "condition": merged_cond if merged_cond else {},
                 "source_type": "manual",
             }
         )

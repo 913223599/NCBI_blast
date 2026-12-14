@@ -966,18 +966,14 @@ class MatchingStore:
         return updated
 
     def get_plate_assay_index(self, plate_id: str) -> Dict[str, Dict[str, Any]]:
-        """返回 {well_label: {"id", "phage_sample_id", "replicate_index"}}，用于整板读数幂等定位。"""
+        """返回 {well_label: 完整测定字典}，用于整板读数幂等定位并保留原有备注与条件字段。"""
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT id, well_label, phage_sample_id, replicate_index FROM phage_host_assays WHERE plate_id = ?",
+                "SELECT * FROM phage_host_assays WHERE plate_id = ?",
                 (plate_id,),
             ).fetchall()
             return {
-                str(row["well_label"]): {
-                    "id": str(row["id"]),
-                    "phage_sample_id": row["phage_sample_id"],
-                    "replicate_index": int(row["replicate_index"] or 1),
-                }
+                str(row["well_label"]): self._row_to_assay(row)
                 for row in rows
                 if str(row["well_label"] or "").strip()
             }
@@ -1211,7 +1207,7 @@ class MatchingStore:
         raw_od = _pick(item, "od_curve", "odCurve", "od_curve_json", "odCurveJson")
         is_verified = 1 if bool(_pick(item, "is_verified", "isVerified", default=True)) else 0
 
-        # 板/点位溯源：本次提交未携带时沿用旧值，避免其它写入路径（如裂解关联登记）抹掉溯源
+        # 板/点位溯源与扩展条件：本次提交未携带时沿用旧值，避免其它写入路径抹掉已有信息
         raw_plate_id = _pick(item, "plate_id", "plateId")
         raw_well_label = _pick(item, "well_label", "wellLabel")
         plate_id_val = str(raw_plate_id).strip() if raw_plate_id is not None and str(raw_plate_id).strip() else None
@@ -1224,6 +1220,10 @@ class MatchingStore:
                 plate_id_val = existing["plate_id"]
             if well_label_val is None and "well_label" in existing_keys:
                 well_label_val = existing["well_label"]
+            if raw_cond is None and "condition_json" in existing_keys:
+                raw_cond = existing["condition_json"]
+            if raw_od is None and "od_curve_json" in existing_keys:
+                raw_od = existing["od_curve_json"]
 
         params = (
             assay_id,

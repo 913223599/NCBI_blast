@@ -18,7 +18,7 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from src.backend.strain_db import StrainDBManager
 
@@ -76,6 +76,8 @@ _ASSAY_LONG_ALIASES: Dict[str, Tuple[str, ...]] = {
     "operator": ("operator", "操作员"),
     "notes": ("notes", "remark", "备注"),
     "panel_name": ("panel_name", "所属面板", "面板"),
+    "phenotype_flags": ("phenotype_flags", "表型标记", "形态标记", "晕环/混浊"),
+    "read_timepoint": ("read_timepoint", "读板时点", "培养时长", "观测时点"),
 }
 
 _SPOT_GRADE_SCORES: Dict[str, int] = {
@@ -135,6 +137,60 @@ def _cell(row: List[Any], idx: Optional[int]) -> str:
         return ""
     val = row[idx]
     return "" if val is None else str(val).strip()
+
+
+def _parse_phenotype_flags(raw_val: str) -> Tuple[bool, bool]:
+    """解析独立表型标记列（如 'H' / 'T' / 'H,T' / 'H/T' / '晕环,混浊'）。"""
+    text = (raw_val or "").strip()
+    if not text:
+        return False, False
+    tokens = [
+        tok.strip().upper()
+        for tok in text.replace("，", ",").replace("；", ",").replace(";", ",").replace("/", ",").replace("|", ",").replace(" ", ",").split(",")
+        if tok.strip()
+    ]
+    has_halo = any(tok in {"H", "HALO", "晕环", "有晕环"} for tok in tokens)
+    is_turbid = any(tok in {"T", "TURBID", "混浊", "浑浊", "中心混浊", "疑似温和"} for tok in tokens)
+    return has_halo, is_turbid
+
+
+def _parse_condition_dict(raw_val: Optional[str]) -> Dict[str, Any]:
+    if not raw_val or not isinstance(raw_val, str) or not raw_val.strip():
+        return {}
+    try:
+        parsed = json.loads(raw_val)
+        return dict(parsed) if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _merge_assay_condition_json(
+    existing_raw: Optional[str],
+    patch: Optional[Mapping[str, Any]],
+) -> Optional[str]:
+    """合并在线表格独立列解析出的表型标记与读板时点；patch 为 None 时原样保留旧值。"""
+    if patch is None:
+        return existing_raw
+    cond = _parse_condition_dict(existing_raw)
+    if "has_halo" in patch:
+        if bool(patch["has_halo"]):
+            cond["has_halo"] = True
+        else:
+            cond.pop("has_halo", None)
+    if "is_turbid" in patch:
+        if bool(patch["is_turbid"]):
+            cond["is_turbid"] = True
+        else:
+            cond.pop("is_turbid", None)
+    if "read_timepoint" in patch:
+        tp = str(patch["read_timepoint"] or "").strip()
+        if tp:
+            cond["read_timepoint"] = tp
+        else:
+            cond.pop("read_timepoint", None)
+    if not cond:
+        return None
+    return json.dumps(cond, ensure_ascii=False)
 
 
 def _parse_assay_cell(raw_val: Any, metric_mode: str = "auto") -> Optional[Dict[str, Any]]:
@@ -213,6 +269,26 @@ def _normalize_assay_long_rows(
             else f"{scope}::{ext_phage}::{ext_host}::{rep_idx}"
         )
 
+        effective_score = lysis_score if lysis_score is not None else 0
+        condition_patch: Optional[Dict[str, Any]] = None
+        has_flags_col = "phenotype_flags" in col_idx
+        has_tp_col = "read_timepoint" in col_idx
+        if has_flags_col or has_tp_col:
+            condition_patch = {}
+            if has_flags_col:
+                has_halo, is_turbid = _parse_phenotype_flags(
+                    _cell(raw_row, col_idx.get("phenotype_flags"))
+                )
+                if spot_grade == "-" and effective_score <= 0:
+                    has_halo = False
+                    is_turbid = False
+                condition_patch["has_halo"] = has_halo
+                condition_patch["is_turbid"] = is_turbid
+            if has_tp_col:
+                condition_patch["read_timepoint"] = (
+                    _cell(raw_row, col_idx.get("read_timepoint")) or None
+                )
+
         normalized.append(
             {
                 "phage_code": phage_code or None,
@@ -222,7 +298,7 @@ def _normalize_assay_long_rows(
                 "host_species": _cell(raw_row, col_idx.get("host_species")) or None,
                 "assay_type": _cell(raw_row, col_idx.get("assay_type")) or "spot",
                 "spot_grade": spot_grade,
-                "lysis_score": lysis_score if lysis_score is not None else 0,
+                "lysis_score": effective_score,
                 "eop": eop,
                 "plaque_diameter_mm": _to_float_or_none(_cell(raw_row, col_idx.get("plaque_diameter_mm"))),
                 "halo_diameter_mm": _to_float_or_none(_cell(raw_row, col_idx.get("halo_diameter_mm"))),
@@ -232,6 +308,7 @@ def _normalize_assay_long_rows(
                 "operator": _cell(raw_row, col_idx.get("operator")) or None,
                 "notes": _cell(raw_row, col_idx.get("notes")) or None,
                 "panel_name": _cell(raw_row, col_idx.get("panel_name")) or None,
+                "condition_patch": condition_patch,
                 "external_row_key": ext_key,
             }
         )
@@ -790,6 +867,14 @@ class BiobankSyncPipeline:
             if (old_n is None) != (new_n is None):
                 return True
             if old_n is not None and new_n is not None and abs(float(old_n) - float(new_n)) > 1e-9:
+                return True
+        if incoming.get("condition_patch") is not None:
+            old_cond = _parse_condition_dict(existing["condition_json"])
+            merged_raw = _merge_assay_condition_json(
+                existing["condition_json"], incoming.get("condition_patch")
+            )
+            new_cond = _parse_condition_dict(merged_raw)
+            if old_cond != new_cond:
                 return True
         return False
 
@@ -1736,9 +1821,14 @@ class BiobankSyncPipeline:
                     # 板录入的测定（plate_id 非空）只同步读数，不改变其来源与板/点位溯源，
                     # 否则该行会被当作连接器数据，后续远端删除时可能被误清理。
                     plate_row = conn.execute(
-                        "SELECT plate_id FROM phage_host_assays WHERE id = ?", (matched_id,)
+                        "SELECT plate_id, condition_json FROM phage_host_assays WHERE id = ?",
+                        (matched_id,),
                     ).fetchone()
                     is_plate_linked = bool(plate_row and plate_row["plate_id"])
+                    merged_cond_json = _merge_assay_condition_json(
+                        plate_row["condition_json"] if plate_row else None,
+                        row.get("condition_patch"),
+                    )
                     if is_plate_linked:
                         conn.execute(
                             """
@@ -1748,7 +1838,7 @@ class BiobankSyncPipeline:
                                 host_name = ?, host_species = ?, assay_type = ?, lysis_score = ?, eop = ?,
                                 spot_grade = ?, plaque_diameter_mm = ?, halo_diameter_mm = ?,
                                 moi = ?, replicate_index = ?, assay_date = ?, operator = ?, notes = ?,
-                                synced_at = ?, updated_at = ?
+                                condition_json = ?, synced_at = ?, updated_at = ?
                             WHERE id = ?
                             """,
                             (
@@ -1768,6 +1858,7 @@ class BiobankSyncPipeline:
                                 row["assay_date"],
                                 row["operator"],
                                 row["notes"],
+                                merged_cond_json,
                                 now,
                                 now,
                                 matched_id,
@@ -1790,6 +1881,7 @@ class BiobankSyncPipeline:
                             host_name = ?, host_species = ?, assay_type = ?, lysis_score = ?, eop = ?,
                             spot_grade = ?, plaque_diameter_mm = ?, halo_diameter_mm = ?,
                             moi = ?, replicate_index = ?, assay_date = ?, operator = ?, notes = ?,
+                            condition_json = ?,
                             source_type = 'connector', source_connector_id = ?,
                             external_row_key = ?, synced_at = ?, updated_at = ?
                         WHERE id = ?
@@ -1811,6 +1903,7 @@ class BiobankSyncPipeline:
                             row["assay_date"],
                             row["operator"],
                             row["notes"],
+                            merged_cond_json,
                             connector_id,
                             row["external_row_key"],
                             now,
@@ -1818,6 +1911,13 @@ class BiobankSyncPipeline:
                             matched_id,
                         ),
                     )
+                    updated_row = conn.execute(
+                        "SELECT * FROM phage_host_assays WHERE id = ?", (matched_id,)
+                    ).fetchone()
+                    if updated_row is not None:
+                        from src.backend.services.cloud_db import write_hooks
+
+                        write_hooks.record_assay_upsert_in_tx(conn, dict(updated_row))
                     updated += 1
                     continue
 
@@ -1831,16 +1931,17 @@ class BiobankSyncPipeline:
             if status == "conflict" and strategy == "append_only":
                 ext_key = f"{ext_key}::append::{assay_id[-6:]}"
 
+            initial_cond_json = _merge_assay_condition_json(None, row.get("condition_patch"))
             conn.execute(
                 """
                 INSERT INTO phage_host_assays (
                     id, phage_sample_id, host_strain_id, host_name, host_species,
                     assay_type, lysis_score, eop, spot_grade, plaque_diameter_mm,
                     halo_diameter_mm, moi, replicate_index, assay_date, operator, notes,
-                    panel_id, phage_name, source_type, source_connector_id,
+                    condition_json, panel_id, phage_name, source_type, source_connector_id,
                     external_row_key, synced_at, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     assay_id,
@@ -1859,6 +1960,7 @@ class BiobankSyncPipeline:
                     row["assay_date"],
                     row["operator"],
                     row["notes"],
+                    initial_cond_json,
                     effective_panel_id,
                     phage_name,
                     "connector",
@@ -1869,6 +1971,13 @@ class BiobankSyncPipeline:
                     now,
                 ),
             )
+            inserted_row = conn.execute(
+                "SELECT * FROM phage_host_assays WHERE id = ?", (assay_id,)
+            ).fetchone()
+            if inserted_row is not None:
+                from src.backend.services.cloud_db import write_hooks
+
+                write_hooks.record_assay_upsert_in_tx(conn, dict(inserted_row))
             inserted += 1
 
         deleted_count = 0
@@ -2097,6 +2206,10 @@ class BiobankSyncPipeline:
                     (finished_at, finished_at, fingerprint, finished_at, now, connector_id),
                 )
             conn.commit()
+            if resolved_target != "strain_records" and (inserted > 0 or updated > 0):
+                from src.backend.services.cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(["viral"])
             return self.get_sync_run(run_id)
         except Exception as exc:
             finished_at = datetime.now(timezone.utc).isoformat()
