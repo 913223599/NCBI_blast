@@ -20,6 +20,7 @@ from ..services.biobank.matching_analytics import (
     build_matching_matrix,
     compute_coverage_and_set_cover,
 )
+from ..services.biobank.matching_similarity import compute_phenotype_similarity
 from ..services.biobank.matching_store import MatchingStore
 from ..services.biobank.matching_plates import (
     generate_plates,
@@ -439,6 +440,34 @@ async def get_matching_coverage(
             min_eop=min_eop,
         )
     )
+
+
+@router.get("/matching/similarity")
+async def get_matching_similarity(
+    entity_type: str = "phage",
+    panel_id: Optional[str] = None,
+    host_species: Optional[str] = None,
+    min_lysis_score: int = 2,
+    min_eop: float = 0.01,
+    min_similarity: float = 0.90,
+    min_shared_positives: int = 2,
+) -> Dict[str, Any]:
+    """基于湿实验配型数据计算噬菌体/宿主菌表型相似度与 UPGMA 分组（默认阈值 90% 可调）。"""
+    try:
+        return await run_in_threadpool(
+            lambda: compute_phenotype_similarity(
+                get_matching_store(),
+                entity_type=entity_type,
+                panel_id=panel_id,
+                host_species=host_species,
+                min_lysis_score=min_lysis_score,
+                min_eop=min_eop,
+                min_similarity=min_similarity,
+                min_shared_positives=min_shared_positives,
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # ─── 干湿基因组桥接与宽表导出 ──────────────────────────────
