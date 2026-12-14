@@ -3,7 +3,7 @@
  * MatchingMatrixGrid - 二维菌株-噬菌体配型谱热图矩阵组件
  * 支持 6 项指标切换、复孔聚合策略、宿主物种过滤、UPGMA 行/列聚类、行列转置及基因组就绪提示。
  */
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type {
   MatchingAggregation,
   MatchingMatrixCellMeta,
@@ -98,6 +98,140 @@ const AGGREGATION_OPTIONS: Array<{ value: MatchingAggregation; label: string }> 
 
 const rowCount = computed(() => props.matrixData?.row_ids.length ?? 0)
 const colCount = computed(() => props.matrixData?.col_ids.length ?? 0)
+
+const DEFAULT_ROW_WINDOW = 30
+const DEFAULT_COL_WINDOW = 40
+const ROW_WINDOW_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
+  { value: 30, label: '30 行/页' },
+  { value: 60, label: '60 行/页' },
+  { value: 0, label: '全部行' },
+]
+const COL_WINDOW_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
+  { value: 40, label: '40 列/页' },
+  { value: 80, label: '80 列/页' },
+  { value: 0, label: '全部列' },
+]
+
+const scrollAreaRef = ref<HTMLElement | null>(null)
+const rowPage = ref(1)
+const colPage = ref(1)
+const rowWindowSize = ref<number>(DEFAULT_ROW_WINDOW)
+const colWindowSize = ref<number>(DEFAULT_COL_WINDOW)
+
+const displayRowTotal = computed(() => (props.transposed ? colCount.value : rowCount.value))
+const displayColTotal = computed(() => (props.transposed ? rowCount.value : colCount.value))
+
+const needsRowPaging = computed(() => displayRowTotal.value > DEFAULT_ROW_WINDOW)
+const needsColPaging = computed(() => displayColTotal.value > DEFAULT_COL_WINDOW)
+const needsViewportControls = computed(() => needsRowPaging.value || needsColPaging.value)
+
+const rowTotalPages = computed(() => {
+  if (rowWindowSize.value <= 0 || displayRowTotal.value === 0) return 1
+  return Math.max(1, Math.ceil(displayRowTotal.value / rowWindowSize.value))
+})
+
+const colTotalPages = computed(() => {
+  if (colWindowSize.value <= 0 || displayColTotal.value === 0) return 1
+  return Math.max(1, Math.ceil(displayColTotal.value / colWindowSize.value))
+})
+
+const visibleDisplayRowIndices = computed<number[]>(() => {
+  const total = displayRowTotal.value
+  if (total === 0) return []
+  if (rowWindowSize.value <= 0) {
+    return Array.from({ length: total }, (_, idx) => idx)
+  }
+  const safePage = Math.min(Math.max(1, rowPage.value), rowTotalPages.value)
+  const start = (safePage - 1) * rowWindowSize.value
+  const end = Math.min(total, start + rowWindowSize.value)
+  return Array.from({ length: end - start }, (_, idx) => start + idx)
+})
+
+const visibleDisplayColIndices = computed<number[]>(() => {
+  const total = displayColTotal.value
+  if (total === 0) return []
+  if (colWindowSize.value <= 0) {
+    return Array.from({ length: total }, (_, idx) => idx)
+  }
+  const safePage = Math.min(Math.max(1, colPage.value), colTotalPages.value)
+  const start = (safePage - 1) * colWindowSize.value
+  const end = Math.min(total, start + colWindowSize.value)
+  return Array.from({ length: end - start }, (_, idx) => start + idx)
+})
+
+const rowRangeLabel = computed(() => {
+  const indices = visibleDisplayRowIndices.value
+  if (indices.length === 0) return '0 / 0'
+  return `${indices[0]! + 1}-${indices[indices.length - 1]! + 1} / ${displayRowTotal.value}`
+})
+
+const colRangeLabel = computed(() => {
+  const indices = visibleDisplayColIndices.value
+  if (indices.length === 0) return '0 / 0'
+  return `${indices[0]! + 1}-${indices[indices.length - 1]! + 1} / ${displayColTotal.value}`
+})
+
+const isShowingAllCells = computed(
+  () =>
+    (!needsRowPaging.value || rowWindowSize.value === 0) &&
+    (!needsColPaging.value || colWindowSize.value === 0)
+)
+
+watch(
+  () => [rowCount.value, colCount.value, props.transposed],
+  () => {
+    rowPage.value = 1
+    colPage.value = 1
+  }
+)
+
+watch(rowWindowSize, () => {
+  rowPage.value = 1
+})
+
+watch(colWindowSize, () => {
+  colPage.value = 1
+})
+
+function prevRowPage(): void {
+  if (rowPage.value > 1) {
+    rowPage.value -= 1
+    if (scrollAreaRef.value) scrollAreaRef.value.scrollTop = 0
+  }
+}
+
+function nextRowPage(): void {
+  if (rowPage.value < rowTotalPages.value) {
+    rowPage.value += 1
+    if (scrollAreaRef.value) scrollAreaRef.value.scrollTop = 0
+  }
+}
+
+function prevColPage(): void {
+  if (colPage.value > 1) {
+    colPage.value -= 1
+    if (scrollAreaRef.value) scrollAreaRef.value.scrollLeft = 0
+  }
+}
+
+function nextColPage(): void {
+  if (colPage.value < colTotalPages.value) {
+    colPage.value += 1
+    if (scrollAreaRef.value) scrollAreaRef.value.scrollLeft = 0
+  }
+}
+
+function toggleShowAllWindow(): void {
+  if (isShowingAllCells.value) {
+    rowWindowSize.value = DEFAULT_ROW_WINDOW
+    colWindowSize.value = DEFAULT_COL_WINDOW
+  } else {
+    rowWindowSize.value = 0
+    colWindowSize.value = 0
+  }
+  rowPage.value = 1
+  colPage.value = 1
+}
 
 const selectedSpecies = computed(() => decodeSpeciesFilter(props.hostSpeciesFilter))
 const speciesGroups = computed(() =>
@@ -385,8 +519,97 @@ function onSelectAllPhagesChange(event: Event): void {
       </div>
     </div>
 
+    <!-- 大矩阵按需视窗分页栏 -->
+    <div
+      v-if="matrixData && needsViewportControls"
+      class="matrix-viewport-bar"
+      data-testid="matrix-viewport-bar"
+    >
+      <span class="viewport-summary">
+        按需视窗 · 行 {{ rowRangeLabel }} · 列 {{ colRangeLabel }}
+      </span>
+      <div class="viewport-controls">
+        <div v-if="needsRowPaging" class="viewport-axis-group">
+          <select
+            v-model.number="rowWindowSize"
+            class="wb-select viewport-select"
+            aria-label="每页显示行数"
+            data-testid="matrix-row-size-select"
+          >
+            <option v-for="opt in ROW_WINDOW_OPTIONS" :key="opt.value" :value="opt.value">
+              {{ opt.label }}
+            </option>
+          </select>
+          <button
+            type="button"
+            class="wb-btn-outline viewport-btn"
+            data-testid="matrix-row-prev"
+            :disabled="rowPage <= 1 || rowWindowSize === 0"
+            @click="prevRowPage"
+          >
+            上一行页
+          </button>
+          <span class="viewport-page-tag">{{ rowPage }}/{{ rowTotalPages }}</span>
+          <button
+            type="button"
+            class="wb-btn-outline viewport-btn"
+            data-testid="matrix-row-next"
+            :disabled="rowPage >= rowTotalPages || rowWindowSize === 0"
+            @click="nextRowPage"
+          >
+            下一行页
+          </button>
+        </div>
+
+        <div v-if="needsColPaging" class="viewport-axis-group">
+          <select
+            v-model.number="colWindowSize"
+            class="wb-select viewport-select"
+            aria-label="每页显示列数"
+            data-testid="matrix-col-size-select"
+          >
+            <option v-for="opt in COL_WINDOW_OPTIONS" :key="opt.value" :value="opt.value">
+              {{ opt.label }}
+            </option>
+          </select>
+          <button
+            type="button"
+            class="wb-btn-outline viewport-btn"
+            data-testid="matrix-col-prev"
+            :disabled="colPage <= 1 || colWindowSize === 0"
+            @click="prevColPage"
+          >
+            上一列页
+          </button>
+          <span class="viewport-page-tag">{{ colPage }}/{{ colTotalPages }}</span>
+          <button
+            type="button"
+            class="wb-btn-outline viewport-btn"
+            data-testid="matrix-col-next"
+            :disabled="colPage >= colTotalPages || colWindowSize === 0"
+            @click="nextColPage"
+          >
+            下一列页
+          </button>
+        </div>
+
+        <button
+          type="button"
+          class="wb-btn-outline viewport-btn"
+          data-testid="matrix-show-all-btn"
+          @click="toggleShowAllWindow"
+        >
+          {{ isShowingAllCells ? '恢复按需窗口' : '展开全部单元格' }}
+        </button>
+      </div>
+    </div>
+
     <!-- 矩阵表主体 -->
-    <div v-if="matrixData && rowCount > 0 && colCount > 0" class="matrix-scroll-area">
+    <div
+      v-if="matrixData && rowCount > 0 && colCount > 0"
+      ref="scrollAreaRef"
+      class="matrix-scroll-area"
+    >
       <table
         class="matching-matrix-table"
         :class="`density-${density}`"
@@ -409,7 +632,7 @@ function onSelectAllPhagesChange(event: Event): void {
               </label>
             </th>
             <th
-              v-for="(colLabel, cIdx) in matrixData.col_labels"
+              v-for="cIdx in visibleDisplayColIndices"
               :key="`${matrixData.col_ids[cIdx]}-${cIdx}`"
               class="host-col-header"
               :title="getReadinessTooltip(matrixData.col_ids[cIdx] || '')"
@@ -422,7 +645,7 @@ function onSelectAllPhagesChange(event: Event): void {
                     :data-testid="`readiness-dot-${matrixData.col_ids[cIdx]}`"
                     :title="getReadinessTooltip(matrixData.col_ids[cIdx] || '')"
                   ></span>
-                  <span class="header-name">{{ colLabel }}</span>
+                  <span class="header-name">{{ matrixData.col_labels[cIdx] }}</span>
                 </div>
                 <div v-if="matrixData.col_groups[cIdx]" class="header-sub">
                   {{ matrixData.col_groups[cIdx] }}
@@ -436,7 +659,7 @@ function onSelectAllPhagesChange(event: Event): void {
           <tr>
             <th class="corner-cell">宿主菌 \ 噬菌体</th>
             <th
-              v-for="(rowLabel, rIdx) in matrixData.row_labels"
+              v-for="rIdx in visibleDisplayColIndices"
               :key="`${matrixData.row_ids[rIdx]}-${rIdx}`"
               class="host-col-header"
               :title="getReadinessTooltip(matrixData.row_ids[rIdx] || '')"
@@ -446,7 +669,7 @@ function onSelectAllPhagesChange(event: Event): void {
                   <input
                     type="checkbox"
                     :checked="selectedPhageIds.includes(matrixData.row_ids[rIdx] || '')"
-                    :aria-label="`选择噬菌体 ${rowLabel}`"
+                    :aria-label="`选择噬菌体 ${matrixData.row_labels[rIdx]}`"
                     @change="emit('toggle-phage', matrixData.row_ids[rIdx] || '')"
                   />
                   <span
@@ -455,7 +678,7 @@ function onSelectAllPhagesChange(event: Event): void {
                     :data-testid="`readiness-dot-${matrixData.row_ids[rIdx]}`"
                     :title="getReadinessTooltip(matrixData.row_ids[rIdx] || '')"
                   ></span>
-                  <span class="header-name">{{ rowLabel }}</span>
+                  <span class="header-name">{{ matrixData.row_labels[rIdx] }}</span>
                 </div>
               </div>
             </th>
@@ -463,13 +686,16 @@ function onSelectAllPhagesChange(event: Event): void {
         </thead>
 
         <tbody v-if="!transposed">
-          <tr v-for="(rowLabel, rIdx) in matrixData.row_labels" :key="`${matrixData.row_ids[rIdx]}-${rIdx}`">
+          <tr
+            v-for="rIdx in visibleDisplayRowIndices"
+            :key="`${matrixData.row_ids[rIdx]}-${rIdx}`"
+          >
             <th class="phage-row-header">
               <div class="row-header-inner">
                 <input
                   type="checkbox"
                   :checked="selectedPhageIds.includes(matrixData.row_ids[rIdx] || '')"
-                  :aria-label="`选择噬菌体 ${rowLabel}`"
+                  :aria-label="`选择噬菌体 ${matrixData.row_labels[rIdx]}`"
                   @change="emit('toggle-phage', matrixData.row_ids[rIdx] || '')"
                 />
                 <span
@@ -478,11 +704,11 @@ function onSelectAllPhagesChange(event: Event): void {
                   :data-testid="`readiness-dot-${matrixData.row_ids[rIdx]}`"
                   :title="getReadinessTooltip(matrixData.row_ids[rIdx] || '')"
                 ></span>
-                <span class="row-name">{{ rowLabel }}</span>
+                <span class="row-name">{{ matrixData.row_labels[rIdx] }}</span>
               </div>
             </th>
             <td
-              v-for="(_, cIdx) in matrixData.col_labels"
+              v-for="cIdx in visibleDisplayColIndices"
               :key="`${rIdx}-${cIdx}`"
               class="matrix-cell-td"
             >
@@ -505,7 +731,10 @@ function onSelectAllPhagesChange(event: Event): void {
         </tbody>
 
         <tbody v-else>
-          <tr v-for="(colLabel, cIdx) in matrixData.col_labels" :key="`${matrixData.col_ids[cIdx]}-${cIdx}`">
+          <tr
+            v-for="cIdx in visibleDisplayRowIndices"
+            :key="`${matrixData.col_ids[cIdx]}-${cIdx}`"
+          >
             <th class="phage-row-header">
               <div class="row-header-inner">
                 <span
@@ -513,14 +742,14 @@ function onSelectAllPhagesChange(event: Event): void {
                   :class="getReadinessLevel(matrixData.col_ids[cIdx] || '')"
                   :title="getReadinessTooltip(matrixData.col_ids[cIdx] || '')"
                 ></span>
-                <span class="row-name">{{ colLabel }}</span>
+                <span class="row-name">{{ matrixData.col_labels[cIdx] }}</span>
                 <span v-if="matrixData.col_groups[cIdx]" class="header-sub-inline">
                   {{ matrixData.col_groups[cIdx] }}
                 </span>
               </div>
             </th>
             <td
-              v-for="(_, rIdx) in matrixData.row_labels"
+              v-for="rIdx in visibleDisplayColIndices"
               :key="`t-${cIdx}-${rIdx}`"
               class="matrix-cell-td"
             >
@@ -657,6 +886,56 @@ function onSelectAllPhagesChange(event: Event): void {
   background: #94a3b8;
 }
 
+.matrix-viewport-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 6px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: 0.76rem;
+  color: #475569;
+}
+
+.viewport-summary {
+  font-weight: 600;
+  color: #334155;
+}
+
+.viewport-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.viewport-axis-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.viewport-select {
+  min-width: 84px;
+  padding: 2px 6px;
+  font-size: 0.74rem;
+}
+
+.viewport-btn {
+  padding: 2px 8px;
+  font-size: 0.74rem;
+}
+
+.viewport-page-tag {
+  min-width: 34px;
+  text-align: center;
+  font-weight: 600;
+  color: #0f172a;
+}
+
 .matrix-scroll-area {
   overflow: auto;
   max-height: calc(100vh - 290px);
@@ -664,6 +943,10 @@ function onSelectAllPhagesChange(event: Event): void {
   border: 1px solid #e2e8f0;
   border-radius: 10px;
   background: #ffffff;
+}
+
+.matching-matrix-table tbody tr {
+  contain: layout style;
 }
 
 .matching-matrix-table {
@@ -775,6 +1058,7 @@ function onSelectAllPhagesChange(event: Event): void {
   padding: 1px;
   border-bottom: 1px solid #f1f5f9;
   border-right: 1px solid #f1f5f9;
+  contain: layout style;
 }
 
 .matrix-cell-btn {
