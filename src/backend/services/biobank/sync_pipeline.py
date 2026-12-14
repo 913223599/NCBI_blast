@@ -853,13 +853,30 @@ class BiobankSyncPipeline:
         return items, counts, changed_ids, existing_meta_by_id
 
     @staticmethod
-    def _is_assay_row_changed(existing: sqlite3.Row, incoming: Dict[str, Any]) -> bool:
-        for field in ("host_species", "assay_type", "spot_grade", "assay_date", "operator", "notes"):
+    def _is_assay_row_changed(
+        existing: sqlite3.Row,
+        incoming: Dict[str, Any],
+        *,
+        resolved_species: Optional[str] = None,
+        resolved_phage_id: Optional[str] = None,
+        resolved_host_id: Optional[str] = None,
+    ) -> bool:
+        for field in ("phage_name", "host_name", "assay_type", "spot_grade", "assay_date", "operator", "notes"):
             old_v = str(existing[field] or "").strip()
             new_v = str(incoming.get(field) or "").strip()
             if old_v != new_v:
                 return True
+        old_species = str(existing["host_species"] or "").strip()
+        new_species = str(incoming.get("host_species") or resolved_species or "").strip()
+        if old_species != new_species:
+            return True
+        if resolved_phage_id and str(existing["phage_sample_id"] or "").strip() != resolved_phage_id:
+            return True
+        if resolved_host_id and not str(existing["host_strain_id"] or "").strip():
+            return True
         if int(existing["lysis_score"] or 0) != int(incoming.get("lysis_score") or 0):
+            return True
+        if int(existing["replicate_index"] or 1) != int(incoming.get("replicate_index") or 1):
             return True
         for num_field in ("eop", "plaque_diameter_mm", "halo_diameter_mm", "moi"):
             old_n = existing[num_field]
@@ -884,9 +901,18 @@ class BiobankSyncPipeline:
         rows: List[Dict[str, Any]],
         panel_id: Optional[str],
     ) -> Tuple[List[Tuple[str, Optional[str], Dict[str, Any]]], Dict[str, int]]:
+        items, counts, _changed_ids = self._classify_assay_diff_detailed(conn, rows, panel_id)
+        return items, counts
+
+    def _classify_assay_diff_detailed(
+        self,
+        conn: sqlite3.Connection,
+        rows: List[Dict[str, Any]],
+        panel_id: Optional[str],
+    ) -> Tuple[List[Tuple[str, Optional[str], Dict[str, Any]]], Dict[str, int], set[str]]:
         """比对在线表行与本地测定：优先按 external_row_key，其次按「面板 + 噬菌体 + 宿主 + 复孔」，
-        避免在线表格回流时与板录入（plate_id/well_label）的同一测定重复入库或跨实验误覆盖。"""
-        sample_lookup, _species_lookup = self._lookup_sample_ids_and_species(conn)
+        返回差异清单、计数摘要及真正存在字段变动的测定 ID 集合。"""
+        sample_lookup, species_by_id = self._lookup_sample_ids_and_species(conn)
         panel_lookup: Dict[str, str] = {}
         for panel_row in conn.execute("SELECT id, name FROM matching_panels").fetchall():
             if panel_row["name"]:
@@ -939,6 +965,7 @@ class BiobankSyncPipeline:
                     index[pair_key] = rec
 
         items: List[Tuple[str, Optional[str], Dict[str, Any]]] = []
+        changed_ids: set[str] = set()
         counts = {
             "new": 0,
             "update": 0,
@@ -950,15 +977,17 @@ class BiobankSyncPipeline:
         }
         for row in rows:
             ext_key = str(row.get("external_row_key") or "")
+            p_code = str(row.get("phage_code") or "").strip().lower()
+            p_name = str(row.get("phage_name") or "").strip().lower()
+            h_code = str(row.get("host_code") or "").strip().lower()
+            h_name = str(row.get("host_name") or "").strip().lower()
+            resolved_pid = sample_lookup.get(p_code) or sample_lookup.get(p_name) or ""
+            resolved_hid = sample_lookup.get(h_code) or sample_lookup.get(h_name) or ""
+            resolved_species = species_by_id.get(resolved_hid) if resolved_hid else None
+
             matched_row = existing_by_ext.get(ext_key)
             ambiguous = False
             if matched_row is None:
-                p_code = str(row.get("phage_code") or "").strip().lower()
-                p_name = str(row.get("phage_name") or "").strip().lower()
-                h_code = str(row.get("host_code") or "").strip().lower()
-                h_name = str(row.get("host_name") or "").strip().lower()
-                resolved_pid = sample_lookup.get(p_code) or sample_lookup.get(p_name) or ""
-                resolved_hid = sample_lookup.get(h_code) or sample_lookup.get(h_name) or ""
                 rep_idx = int(row.get("replicate_index") or 1)
                 row_panel = str(panel_id or "").strip()
                 if not row_panel:
@@ -994,7 +1023,14 @@ class BiobankSyncPipeline:
             if matched_row is not None:
                 matched_id = str(matched_row["id"])
                 counts["conflict"] += 1
-                if self._is_assay_row_changed(matched_row, row):
+                if self._is_assay_row_changed(
+                    matched_row,
+                    row,
+                    resolved_species=resolved_species,
+                    resolved_phage_id=resolved_pid or None,
+                    resolved_host_id=resolved_hid or None,
+                ):
+                    changed_ids.add(matched_id)
                     counts["field_changed"] += 1
                 else:
                     counts["unchanged"] += 1
@@ -1002,7 +1038,7 @@ class BiobankSyncPipeline:
             else:
                 counts["new"] += 1
                 items.append(("new", None, row))
-        return items, counts
+        return items, counts, changed_ids
 
     def preview_sync(
         self,
@@ -1781,6 +1817,8 @@ class BiobankSyncPipeline:
         now: str,
         *,
         sheet_id: Optional[str] = None,
+        changed_ids: Optional[set[str]] = None,
+        skip_unchanged_rows: bool = False,
         mark_missing_for_connector: bool = False,
         delete_missing_mode: str = "prune_unreferenced",
     ) -> Tuple[int, int, int, int, int, bool]:
@@ -1818,6 +1856,9 @@ class BiobankSyncPipeline:
                     skipped += 1
                     continue
                 if strategy == "overwrite_remote" and matched_id:
+                    if skip_unchanged_rows and changed_ids is not None and matched_id not in changed_ids:
+                        skipped += 1
+                        continue
                     # 板录入的测定（plate_id 非空）只同步读数，不改变其来源与板/点位溯源，
                     # 否则该行会被当作连接器数据，后续远端删除时可能被误清理。
                     plate_row = conn.execute(
@@ -2110,7 +2151,9 @@ class BiobankSyncPipeline:
                     if freezers_rows:
                         reconcile_freezer_occupancy(conn, freezers_rows)
             else:
-                diff_items, diff_counts = self._classify_assay_diff(conn, normalized, panel_id)
+                diff_items, diff_counts, changed_assay_ids = self._classify_assay_diff_detailed(
+                    conn, normalized, panel_id
+                )
                 (
                     inserted,
                     updated,
@@ -2126,6 +2169,8 @@ class BiobankSyncPipeline:
                     panel_id,
                     now,
                     sheet_id=sheet_id,
+                    changed_ids=changed_assay_ids,
+                    skip_unchanged_rows=skip_unchanged_rows,
                     mark_missing_for_connector=True,
                     delete_missing_mode=delete_missing_mode,
                 )

@@ -171,6 +171,7 @@ class SyncCommitRequest(BaseModel):
     panel_id: Optional[str] = None
     raw_text: Optional[str] = None
     force_refresh: bool = False
+    skip_unchanged_rows: bool = True
     delete_missing_mode: str = "prune_unreferenced"
 
 
@@ -677,6 +678,7 @@ async def commit_sync(
             panel_id=req.panel_id,
             raw_text=req.raw_text,
             force_refresh=req.force_refresh,
+            skip_unchanged_rows=req.skip_unchanged_rows,
             delete_missing_mode=req.delete_missing_mode,
         )
         await notify_biobank_sync_updated(

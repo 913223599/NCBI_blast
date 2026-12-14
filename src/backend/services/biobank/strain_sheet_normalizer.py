@@ -1202,6 +1202,20 @@ def compute_normalized_fingerprint(
             cleaned_meta = dict(meta)
             cleaned_meta.pop("remoteSync", None)
             item["metadata"] = cleaned_meta
+        if target_type == "matching_assays":
+            # 规范化 condition_patch：17 列旧表与 19 列空表型标记/空时点表保持同一指纹
+            raw_patch = item.pop("condition_patch", None)
+            if isinstance(raw_patch, dict):
+                compact_patch: Dict[str, Any] = {}
+                if raw_patch.get("has_halo"):
+                    compact_patch["has_halo"] = True
+                if raw_patch.get("is_turbid"):
+                    compact_patch["is_turbid"] = True
+                tp_val = str(raw_patch.get("read_timepoint") or "").strip()
+                if tp_val:
+                    compact_patch["read_timepoint"] = tp_val
+                if compact_patch:
+                    item["condition_patch"] = compact_patch
         canonical_rows.append(item)
 
     def _sort_key(entry: Dict[str, Any]) -> Tuple[str, str, str]:

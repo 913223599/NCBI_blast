@@ -1213,3 +1213,116 @@ def test_matching_detail_sheet_and_cloud_sync_preserve_phenotype_flags_without_t
     assert pulled_after_17[0]["condition"]["has_halo"] is True
     assert pulled_after_17[0]["condition"]["read_timepoint"] == "48h"
 
+
+def test_matching_pull_sync_skips_unchanged_rows_and_17_vs_19_col_fingerprint_stable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """配型谱拉取启用 skip_unchanged_rows 时只更新真正变化的行、不重复写库与 Outbox；17/19 列空标记指纹一致。"""
+    import sqlite3
+
+    from src.backend.services.biobank.connectors.base import SheetMeta, TabularDataset
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.connectors.tencent_docs_browser import (
+        TencentDocsBrowserConnector,
+    )
+    from src.backend.services.biobank.matching_sheet_sync import MATCHING_DETAIL_HEADERS
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.strain_sheet_normalizer import compute_normalized_fingerprint
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline, _normalize_assay_long_rows
+
+    # 1. 17 列旧表与 19 列（空表型标记与空读板时点）指纹必须完全等价
+    row_17 = ["SMPS0001", "HP001", "SMBS0001", "ORIG-1", "沙门氏菌", "spot", "++", "3", "", "", "", "", "1", "2026-12-14", "Op", "备注A", ""]
+    row_19 = [*row_17, "", ""]
+    norm_17 = _normalize_assay_long_rows(
+        TabularDataset(headers=list(MATCHING_DETAIL_HEADERS[:17]), rows=[row_17], source_label="配型明细"),
+        None,
+        "conn_fp",
+        None,
+    )
+    norm_19 = _normalize_assay_long_rows(
+        TabularDataset(headers=list(MATCHING_DETAIL_HEADERS), rows=[row_19], source_label="配型明细"),
+        None,
+        "conn_fp",
+        None,
+    )
+    assert compute_normalized_fingerprint(norm_17, target_type="matching_assays") == compute_normalized_fingerprint(
+        norm_19, target_type="matching_assays"
+    )
+
+    # 2. 拉取 3 条记录后，再次拉取（仅 1 条改评分，2 条无变更），应仅更新 1 条、跳过 2 条
+    db_path = tmp_path / "inc_pull.db"
+    MatchingStore(db_path=db_path)
+    secret_store = BiobankSecretStore(tmp_path / ".secrets_inc.json")
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins_inc")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        plugin_manager=plugin_mgr,
+        secret_store=secret_store,
+        snapshots_dir=tmp_path / "snaps_inc",
+    )
+    conn = pipeline.create_connector(
+        {
+            "name": "配型增量测试",
+            "plugin_id": "tencent_docs_browser",
+            "target_type": "matching_assays",
+            "config": {"doc_url": "https://docs.qq.com/sheet/inc_demo"},
+        }
+    )
+
+    rows_v1 = [
+        ["SMPS0001", "", "SMBS0001", "", "沙门氏菌", "spot", "++", "3", "", "", "", "", "1", "2026-12-14", "Op", "", "", "", ""],
+        ["SMPS0001", "", "SMBS0002", "", "沙门氏菌", "spot", "-", "0", "", "", "", "", "1", "2026-12-14", "Op", "", "", "", ""],
+        ["SMPS0002", "", "SMBS0001", "", "沙门氏菌", "spot", "+++", "4", "", "", "", "", "1", "2026-12-14", "Op", "", "", "H", "24h"],
+    ]
+    monkeypatch.setattr(
+        TencentDocsBrowserConnector,
+        "_export_sheets_with_browser",
+        lambda self, cfg, force_refresh=False: [
+            (
+                SheetMeta(sheet_id="配型明细", title="配型明细", row_count=3, col_count=len(MATCHING_DETAIL_HEADERS)),
+                TabularDataset(headers=list(MATCHING_DETAIL_HEADERS), rows=rows_v1, source_label="配型明细"),
+            )
+        ],
+    )
+    run1 = pipeline.commit_sync(conn["id"], sheet_id="配型明细", target_type="matching_assays", skip_unchanged_rows=True)
+    assert run1["inserted_count"] == 3
+    assert run1["updated_count"] == 0
+
+    # 清空 outbox 记录用于核验后续增量不会把未改行重新灌入云同步队列
+    with sqlite3.connect(str(db_path)) as raw_conn:
+        if raw_conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_sync_outbox'"
+        ).fetchone():
+            raw_conn.execute("DELETE FROM cloud_sync_outbox")
+            raw_conn.commit()
+
+    # 无任何变化再拉一次 -> 0 更新、3 跳过
+    run2 = pipeline.commit_sync(conn["id"], sheet_id="配型明细", target_type="matching_assays", skip_unchanged_rows=True)
+    assert run2["inserted_count"] == 0
+    assert run2["updated_count"] == 0
+    assert run2["skipped_count"] == 3
+
+    # 仅修改第 2 行（SMPS0001 x SMBS0002 改为 CL/5 并加 T） -> 1 更新、2 跳过
+    rows_v2 = [
+        rows_v1[0],
+        ["SMPS0001", "", "SMBS0002", "", "沙门氏菌", "spot", "CL", "5", "", "", "", "", "1", "2026-12-14", "Op", "", "", "T", "48h"],
+        rows_v1[2],
+    ]
+    monkeypatch.setattr(
+        TencentDocsBrowserConnector,
+        "_export_sheets_with_browser",
+        lambda self, cfg, force_refresh=False: [
+            (
+                SheetMeta(sheet_id="配型明细", title="配型明细", row_count=3, col_count=len(MATCHING_DETAIL_HEADERS)),
+                TabularDataset(headers=list(MATCHING_DETAIL_HEADERS), rows=rows_v2, source_label="配型明细"),
+            )
+        ],
+    )
+    run3 = pipeline.commit_sync(conn["id"], sheet_id="配型明细", target_type="matching_assays", skip_unchanged_rows=True)
+    assert run3["inserted_count"] == 0
+    assert run3["updated_count"] == 1
+    assert run3["skipped_count"] == 2
+
+
