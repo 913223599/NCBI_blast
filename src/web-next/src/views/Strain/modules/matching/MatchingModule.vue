@@ -62,6 +62,7 @@ const {
   refreshCoverageOnly,
   selectPanel,
   createPanel,
+  updateActivePanelDescription,
   deleteActivePanel,
   setMetric,
   setAggregation,
@@ -91,6 +92,52 @@ const newPanelName = ref('')
 const newPanelDesc = ref('')
 const newPanelMethod = ref('spot')
 const newPanelMetric = ref<MatchingMetric>('lysis_score')
+const editingPanelDesc = ref(false)
+const panelDescDraft = ref('')
+
+const ASSAY_METHOD_LABEL: Record<string, string> = {
+  spot: '点滴法',
+  eop: 'EOP 滴度',
+  liquid_od: '液体 OD600',
+  plaque: '噬斑形态',
+}
+
+const METRIC_LABEL: Record<string, string> = {
+  lysis_score: '裂解评分',
+  eop: '相对成斑率 (EOP)',
+  growth_inhibition_pct: '液体生长抑制率',
+  auc_ratio: 'OD600 AUC 比值',
+  plaque_diameter_mm: '噬斑直径',
+  halo_diameter_mm: '晕环直径',
+}
+
+function startEditPanelDesc(): void {
+  panelDescDraft.value = activePanel.value?.description ?? ''
+  editingPanelDesc.value = true
+}
+
+function cancelEditPanelDesc(): void {
+  editingPanelDesc.value = false
+  panelDescDraft.value = ''
+}
+
+async function savePanelDesc(): Promise<void> {
+  const updated = await updateActivePanelDescription(panelDescDraft.value)
+  if (updated) {
+    editingPanelDesc.value = false
+  }
+}
+
+function onPanelDescKeydown(event: KeyboardEvent): void {
+  if (!shouldSubmitOnEnter(event)) return
+  event.preventDefault()
+  void savePanelDesc()
+}
+
+watch(activePanelId, () => {
+  editingPanelDesc.value = false
+  panelDescDraft.value = ''
+})
 
 const assaySearchQuery = ref('')
 const assayOutcomeFilter = ref<'all' | 'positive' | 'negative'>('all')
@@ -225,7 +272,12 @@ onMounted(() => {
               @change="onPanelSelectChange"
             >
               <option value="">全部配型记录</option>
-              <option v-for="p in panels" :key="p.id" :value="p.id">
+              <option
+                v-for="p in panels"
+                :key="p.id"
+                :value="p.id"
+                :title="p.description || undefined"
+              >
                 {{ p.name }} ({{ p.assay_count ?? 0 }})
               </option>
             </select>
@@ -296,6 +348,63 @@ onMounted(() => {
             @click="sendMatrixToFigureStudio"
           >
             绘制宿主谱热图 (Figure Studio)
+          </button>
+        </div>
+      </div>
+
+      <!-- 当前面板方法、指标与说明条 -->
+      <div v-if="activePanel" class="panel-meta-bar" data-testid="active-panel-meta-bar">
+        <div class="panel-meta-tags">
+          <span class="panel-meta-chip">
+            {{ ASSAY_METHOD_LABEL[activePanel.assay_method] || activePanel.assay_method || '点滴法' }}
+          </span>
+          <span class="panel-meta-chip">
+            默认指标：{{ METRIC_LABEL[activePanel.default_metric] || activePanel.default_metric || '裂解评分' }}
+          </span>
+        </div>
+
+        <div v-if="!editingPanelDesc" class="panel-desc-display">
+          <span
+            class="panel-desc-text"
+            :class="{ muted: !activePanel.description }"
+            data-testid="active-panel-description"
+          >
+            {{ activePanel.description ? `说明：${activePanel.description}` : '暂无面板说明' }}
+          </span>
+          <button
+            type="button"
+            class="panel-desc-edit-btn"
+            data-testid="edit-panel-desc-btn"
+            @click="startEditPanelDesc"
+          >
+            {{ activePanel.description ? '编辑说明' : '添加说明' }}
+          </button>
+        </div>
+
+        <div v-else class="panel-desc-editor">
+          <input
+            v-model="panelDescDraft"
+            type="text"
+            class="wb-input panel-desc-input"
+            data-testid="edit-panel-desc-input"
+            placeholder="输入该配型面板的实验目的、菌株来源或批次说明..."
+            @keydown="onPanelDescKeydown"
+          />
+          <button
+            type="button"
+            class="wb-btn-primary compact-desc-btn"
+            data-testid="save-panel-desc-btn"
+            :disabled="saving"
+            @click="savePanelDesc"
+          >
+            保存
+          </button>
+          <button
+            type="button"
+            class="wb-btn-outline compact-desc-btn"
+            @click="cancelEditPanelDesc"
+          >
+            取消
           </button>
         </div>
       </div>
@@ -866,5 +975,82 @@ onMounted(() => {
 .page-indicator {
   font-weight: 600;
   color: #0f172a;
+}
+
+.panel-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding-top: 8px;
+  border-top: 1px solid #f1f5f9;
+  font-size: 0.78rem;
+}
+
+.panel-meta-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.panel-meta-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #334155;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.panel-desc-display {
+  flex: 1;
+  min-width: 200px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.panel-desc-text {
+  color: #334155;
+  line-height: 1.4;
+}
+
+.panel-desc-text.muted {
+  color: #94a3b8;
+}
+
+.panel-desc-edit-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: #2563eb;
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.panel-desc-edit-btn:hover {
+  text-decoration: underline;
+}
+
+.panel-desc-editor {
+  flex: 1;
+  min-width: 240px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.panel-desc-input {
+  flex: 1;
+  padding: 4px 8px;
+  font-size: 0.78rem;
+}
+
+.compact-desc-btn {
+  padding: 4px 10px;
+  font-size: 0.74rem;
 }
 </style>

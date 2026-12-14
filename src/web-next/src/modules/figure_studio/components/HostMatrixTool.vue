@@ -42,7 +42,12 @@ function consumeWorkflowMatrix(): void {
       if (Array.isArray(metaGroups)) {
         colGroups.value = metaGroups.map((item) => String(item))
       }
-      importSummary.value = artifact.label || '已从工作流总线接收宿主谱矩阵'
+      const panelDesc =
+        typeof artifact.metadata?.panelDescription === 'string'
+          ? artifact.metadata.panelDescription.trim()
+          : ''
+      const baseSummary = artifact.label || '已从工作流总线接收宿主谱矩阵'
+      importSummary.value = panelDesc ? `${baseSummary} — ${panelDesc}` : baseSummary
       appStore.showNotification('已载入工作流传递的宿主谱矩阵', 'info')
     }
   } catch (err) {

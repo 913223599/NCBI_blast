@@ -1,7 +1,7 @@
-# 配型谱按需加载/渲染性能优化与宿主谱热图大矩阵分值修复留档（v2.7.38 – v2.7.43）
+# 配型谱按需加载/渲染性能优化与宿主谱热图大矩阵分值修复留档（v2.7.38 – v2.7.48）
 
 - **日期**：2026-12-14
-- **版本范围**：`v2.7.38` – `v2.7.43`（按每项问题递增 `0.0.1`）
+- **版本范围**：`v2.7.38` – `v2.7.48`（按每项问题递增 `0.0.1`）
 - **关联模块**：
   - `src/figure_studio/renderers/host_matrix_renderer.py`
   - `src/web-next/src/views/Strain/modules/matching/composables/useMatchingWorkspace.ts`
@@ -55,6 +55,23 @@
 
 ### 2.6 `v2.7.43` — 难治菌株警告清单多列紧凑网格与 KPI 副文案补齐
 - `CoverageAndBridgePanel.vue`：难治菌株物种分组由单列通栏改为自适应多列网格（`repeat(auto-fill, minmax(230px, 1fr))`），折叠态大幅减少整行留白；点击单组展开时通过 `grid-column: 1 / -1` 跨整行展示明细；补齐「宿主总数」与「难治菌株数」KPI 卡片的底部范围/占比说明。
+
+### 2.7 `v2.7.44` — 覆盖度页宿主菌测序清单联动种属筛选
+- `CoverageAndBridgePanel.vue`：下方「测序状态与下游分析 → 宿主菌测序清单」联动上方已选种属范围过滤，同步更新测序宿主计数并在标题旁展示当前种属筛选徽标。
+
+### 2.8 `v2.7.45` — 种属筛选下拉面板右对齐展开与 Escape 自动收起
+- `SpeciesGenusFilter.vue`：新增 `align?: 'left' | 'right'` 支持与 `Escape` 快捷键关闭；覆盖度页右上角筛选器采用 `align="right"` 贴合顶栏，避免向左压住 KPI 卡片。
+
+### 2.9 `v2.7.46` — 宿主谱热图新增「仅标注非零/阳性分值」开关
+- `src/figure_studio/models.py`、`host_matrix_renderer.py`、`HostMatrixTool.vue` 及中英文词典：新增 `hide_zero_values` 参数与前端勾选开关（默认勾选，隐藏稀疏大矩阵中的 0 值文本、仅清晰标注阳性分值），并补充回归测试。
+
+### 2.10 `v2.7.47` — 二维配型矩阵支持一键即时计算并交互展示双进化树
+- 新增 `src/web-next/src/utils/newickTree.ts`（轻量 Newick 解析与直角矩形进化树布局）与 `MatchingDualTreePanel.vue`（双栏交互式 SVG 系统发育树、搜索高亮与 `.nwk` 导出）。
+- `useMatchingWorkspace.ts` 新增 `setDualClustering`（单次请求同步行+列 UPGMA 聚类）；`MatchingMatrixGrid.vue` 新增「双进化树 (UPGMA)」一键按钮、可收起双树预览区及点击叶节点联动切换矩阵按需视窗页并高亮目标行/列。
+
+### 2.11 `v2.7.48` — 配型面板说明与默认方法/指标全链路展示及行内编辑
+- `useMatchingWorkspace.ts` 新增 `updateActivePanelDescription`，切换面板时同步面板默认指标，发送 Figure Studio 工作流总线时附带 `panelDescription`。
+- `MatchingModule.vue` 选中具体面板时在顶栏展示测定方法、默认指标与面板说明，并支持行内编辑保存（含 IME 回车守卫）；`HostMatrixTool.vue` 接收工作流工件时一并展示面板说明。
 
 ---
 

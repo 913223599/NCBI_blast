@@ -8,6 +8,7 @@ const {
   mockPush,
   mockListMatchingPanels,
   mockCreateMatchingPanel,
+  mockUpdateMatchingPanel,
   mockDeleteMatchingPanel,
   mockGetMatchingMatrix,
   mockBatchUpsertMatchingAssays,
@@ -27,6 +28,7 @@ const {
   mockPush: vi.fn().mockResolvedValue(undefined),
   mockListMatchingPanels: vi.fn(),
   mockCreateMatchingPanel: vi.fn(),
+  mockUpdateMatchingPanel: vi.fn(),
   mockDeleteMatchingPanel: vi.fn(),
   mockGetMatchingMatrix: vi.fn(),
   mockBatchUpsertMatchingAssays: vi.fn(),
@@ -55,7 +57,7 @@ vi.mock('../../../bridge', () => ({
   getBridge: () => ({
     listMatchingPanels: mockListMatchingPanels,
     createMatchingPanel: mockCreateMatchingPanel,
-    updateMatchingPanel: vi.fn().mockResolvedValue({ success: true }),
+    updateMatchingPanel: mockUpdateMatchingPanel,
     deleteMatchingPanel: mockDeleteMatchingPanel,
     getMatchingMatrix: mockGetMatchingMatrix,
     batchUpsertMatchingAssays: mockBatchUpsertMatchingAssays,
@@ -978,5 +980,56 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
     await wrapper.get('[data-testid="tab-btn-bridge"]').trigger('click')
     await flushPromises()
     expect(mockGetMatchingCoverage).toHaveBeenCalledTimes(1)
+  })
+
+  it('10. 选中面板后展示面板说明与方法/指标，支持行内编辑保存并在发送 Figure Studio 时附带说明', async () => {
+    setupPopulatedMocks()
+    mockUpdateMatchingPanel.mockResolvedValue({
+      success: true,
+      item: {
+        id: 'panel_kp_01',
+        name: '肺炎克雷伯菌宿主谱面板',
+        description: '补充 2026Q4 临床复测备注',
+        assay_method: 'spot',
+        default_metric: 'lysis_score',
+        default_conditions: { moi: 0.1 },
+        connector_id: null,
+        last_synced_at: null,
+        is_local_archived: true,
+        created_at: '2026-12-01T00:00:00Z',
+        updated_at: '2026-12-14T00:00:00Z',
+        assay_count: 4,
+      },
+    })
+
+    const wrapper = mount(MatchingModule)
+    await flushPromises()
+
+    const metaBar = wrapper.get('[data-testid="active-panel-meta-bar"]')
+    expect(metaBar.text()).toContain('点滴法')
+    expect(metaBar.text()).toContain('裂解评分')
+    expect(wrapper.get('[data-testid="active-panel-description"]').text()).toContain('临床耐药菌株交叉配型')
+
+    // 点击编辑说明并保存
+    await wrapper.get('[data-testid="edit-panel-desc-btn"]').trigger('click')
+    await wrapper.get('[data-testid="edit-panel-desc-input"]').setValue('补充 2026Q4 临床复测备注')
+    await wrapper.get('[data-testid="save-panel-desc-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockUpdateMatchingPanel).toHaveBeenCalledWith(
+      'panel_kp_01',
+      expect.objectContaining({
+        name: '肺炎克雷伯菌宿主谱面板',
+        description: '补充 2026Q4 临床复测备注',
+      })
+    )
+    expect(wrapper.get('[data-testid="active-panel-description"]').text()).toContain('补充 2026Q4 临床复测备注')
+
+    // 发送至 Figure Studio 时 metadata 携带最新面板说明
+    const workflowBus = useWorkflowBusStore()
+    await wrapper.get('[data-testid="send-to-studio-btn"]').trigger('click')
+    await flushPromises()
+    const pending = workflowBus.peek('studio_host_matrix')
+    expect(pending?.metadata?.panelDescription).toBe('补充 2026Q4 临床复测备注')
   })
 })

@@ -650,7 +650,53 @@ export function useMatchingWorkspace() {
     activePanelId.value = panelId
     selectedPhageIds.value = []
     selectedHostIds.value = []
+    const targetPanel = panelId ? panels.value.find((p) => p.id === panelId) : null
+    if (targetPanel?.default_metric) {
+      const m = targetPanel.default_metric as MatchingMetric
+      if (
+        m === 'lysis_score' ||
+        m === 'eop' ||
+        m === 'growth_inhibition_pct' ||
+        m === 'auc_ratio' ||
+        m === 'plaque_diameter_mm' ||
+        m === 'halo_diameter_mm'
+      ) {
+        metric.value = m
+      }
+    }
     await refreshWorkspaceData()
+  }
+
+  async function updateActivePanelDescription(description: string): Promise<MatchingPanel | null> {
+    const panel = activePanel.value
+    if (!panel) return null
+    const bridge = getBridge()
+    saving.value = true
+    try {
+      const cleaned = description.trim()
+      const res = await bridge.updateMatchingPanel(panel.id, {
+        name: panel.name,
+        description: cleaned,
+        assay_method: panel.assay_method,
+        default_metric: panel.default_metric,
+      })
+      if (res?.success === false) {
+        notify(res.error || '更新面板说明失败', 'error')
+        return null
+      }
+      const updatedItem: MatchingPanel = res?.item
+        ? { ...panel, ...res.item }
+        : { ...panel, description: cleaned }
+      panels.value = panels.value.map((item) => (item.id === panel.id ? updatedItem : item))
+      notify('面板说明已更新', 'success')
+      return updatedItem
+    } catch (err) {
+      logger.error('更新面板说明异常', err)
+      notify('更新面板说明失败', 'error')
+      return null
+    } finally {
+      saving.value = false
+    }
   }
 
   async function createPanel(payload: MatchingPanelPayload): Promise<MatchingPanel | null> {
@@ -1124,6 +1170,7 @@ export function useMatchingWorkspace() {
         metric: metric.value,
         rowNewick: matrix.row_newick,
         colNewick: matrix.col_newick,
+        panelDescription: activePanel.value?.description?.trim() || undefined,
       },
     })
     notify(`已将「${label}」发送至 Figure Studio 宿主谱矩阵`, 'success')
@@ -1170,6 +1217,7 @@ export function useMatchingWorkspace() {
     refreshCoverageOnly,
     selectPanel,
     createPanel,
+    updateActivePanelDescription,
     deleteActivePanel,
     setMetric,
     setAggregation,
