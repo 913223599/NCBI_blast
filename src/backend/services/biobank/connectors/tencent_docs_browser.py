@@ -722,7 +722,12 @@ class TencentDocsBrowserConnector(BaseDocConnector):
     )
 
     def __init__(self, profiles_root: Optional[Path] = None) -> None:
-        self._profiles_root = Path(profiles_root) if profiles_root is not None else DEFAULT_PROFILES_ROOT
+        if profiles_root is not None:
+            self._profiles_root = Path(profiles_root)
+        else:
+            from ....db_paths import resolve_storage_subdir
+
+            self._profiles_root = resolve_storage_subdir("biobank", "browser_profiles", "tencent_docs")
         self._last_export_error: Optional[str] = None
         self._last_export_stage: Optional[str] = None
         self._last_export_diag: Dict[str, Any] = {}

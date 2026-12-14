@@ -79,17 +79,29 @@ class BiobankGenomicBridge:
 
     def __init__(
         self,
-        strain_db_path: str | Path = "database/strain.db",
-        seq_db_path: str | Path = "database/sequences.db",
-        annotation_db_path: str | Path = "database/annotation.db",
-        phage_discovery_db_path: str | Path = "database/phage_discovery.db",
-        phage_structure_db_path: str | Path = "database/phage_structure.db",
+        strain_db_path: Optional[str | Path] = None,
+        seq_db_path: Optional[str | Path] = None,
+        annotation_db_path: Optional[str | Path] = None,
+        phage_discovery_db_path: Optional[str | Path] = None,
+        phage_structure_db_path: Optional[str | Path] = None,
     ) -> None:
-        self.strain_db_path = Path(strain_db_path)
-        self.seq_db_path = Path(seq_db_path)
-        self.annotation_db_path = Path(annotation_db_path)
-        self.phage_discovery_db_path = Path(phage_discovery_db_path)
-        self.phage_structure_db_path = Path(phage_structure_db_path)
+        from ...db_paths import resolve_db_path, resolve_default_db_path
+
+        self.strain_db_path = Path(strain_db_path) if strain_db_path is not None else resolve_default_db_path()
+        self.seq_db_path = Path(seq_db_path) if seq_db_path is not None else resolve_db_path("sequences.db")
+        self.annotation_db_path = (
+            Path(annotation_db_path) if annotation_db_path is not None else resolve_db_path("annotation.db", migrate_legacy=False)
+        )
+        self.phage_discovery_db_path = (
+            Path(phage_discovery_db_path)
+            if phage_discovery_db_path is not None
+            else resolve_db_path("phage_discovery.db", migrate_legacy=False)
+        )
+        self.phage_structure_db_path = (
+            Path(phage_structure_db_path)
+            if phage_structure_db_path is not None
+            else resolve_db_path("phage_structure.db", migrate_legacy=False)
+        )
 
     @staticmethod
     def _query_existing_db(

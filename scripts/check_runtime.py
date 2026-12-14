@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -68,7 +69,7 @@ def db_stats(label: str, path: Path) -> None:
         print(f"{label}: {path} (不存在)")
         return
     try:
-        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"file:{quote(path.resolve().as_posix(), safe='/:')}?mode=ro", uri=True)
         try:
             panels = conn.execute("SELECT COUNT(*) FROM matching_panels").fetchone()[0]
             plates = conn.execute("SELECT COUNT(*) FROM matching_plates").fetchone()[0]

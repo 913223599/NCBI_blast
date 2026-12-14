@@ -47,8 +47,9 @@ _SAFE_ENTITY_ID_RE = re.compile(r"^[A-Za-z0-9._\-]{1,128}$")
 
 
 def _default_storage_dir() -> Path:
-    project_root = Path(__file__).resolve().parents[4]
-    return project_root / "storage" / "biobank" / "attachments"
+    from ...db_paths import resolve_storage_subdir
+
+    return resolve_storage_subdir("biobank", "attachments")
 
 
 def _sanitize_filename(raw_name: str) -> Tuple[str, str]:
@@ -79,10 +80,12 @@ class BiobankArchiveService:
 
     def __init__(
         self,
-        db_path: str | Path = "database/strain.db",
+        db_path: Optional[str | Path] = None,
         storage_dir: Optional[str | Path] = None,
     ) -> None:
-        self.db_path = Path(db_path)
+        from ...db_paths import resolve_default_db_path
+
+        self.db_path = Path(db_path) if db_path is not None else resolve_default_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.base_dir = Path(storage_dir) if storage_dir is not None else _default_storage_dir()
         self.base_dir.mkdir(parents=True, exist_ok=True)

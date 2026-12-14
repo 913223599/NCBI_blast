@@ -146,8 +146,12 @@ class ConnectorPluginManager:
         plugins_dir: Optional[Union[str, Path]] = None,
         dependency_whitelist: Optional[Iterable[str]] = None,
     ) -> None:
-        self.db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
-        self.plugins_dir = Path(plugins_dir) if plugins_dir is not None else DEFAULT_PLUGINS_DIR
+        from ....db_paths import resolve_default_db_path, resolve_storage_subdir
+
+        self.db_path = Path(db_path) if db_path is not None else resolve_default_db_path()
+        self.plugins_dir = (
+            Path(plugins_dir) if plugins_dir is not None else resolve_storage_subdir("biobank", "plugins")
+        )
         self.dependency_whitelist: Set[str] = {
             item.lower() for item in (dependency_whitelist or DEFAULT_DEPENDENCY_WHITELIST)
         }

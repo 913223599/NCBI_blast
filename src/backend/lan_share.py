@@ -19,13 +19,16 @@ def resolve_dist_dir(project_root: Path, *, env_dir: Optional[str] = None) -> Op
     （打包时 electron-builder 会把 dist 复制到 resources/web-next-dist，
     而 Python 侧从 resources/app/src/backend 运行时 project_root 是 resources/app）。
     """
-    candidates = []
     if env_dir and str(env_dir).strip():
-        candidates.append(Path(str(env_dir).strip()))
-    candidates.append(Path(project_root) / "src" / "web-next" / "dist")
-    candidates.append(Path(project_root).parent / "web-next-dist")
-    candidates.append(Path(project_root) / "web-next-dist")
+        env_path = Path(str(env_dir).strip())
+        if (env_path / "index.html").is_file():
+            return env_path
 
+    candidates = [
+        Path(project_root) / "src" / "web-next" / "dist",
+        Path(project_root).parent / "web-next-dist",
+        Path(project_root) / "web-next-dist",
+    ]
     existing = [path for path in candidates if (path / "index.html").is_file()]
     if not existing:
         return None

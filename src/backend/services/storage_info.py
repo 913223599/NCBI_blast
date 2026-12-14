@@ -29,7 +29,9 @@ def get_local_storage_info() -> Dict[str, Any]:
         return info
 
     try:
-        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        from ..db_paths import sqlite_readonly_uri
+
+        conn = sqlite3.connect(sqlite_readonly_uri(db_path), uri=True)
         try:
             info["panels"] = int(conn.execute("SELECT COUNT(*) FROM matching_panels").fetchone()[0])
             info["plates"] = int(conn.execute("SELECT COUNT(*) FROM matching_plates").fetchone()[0])

@@ -38,11 +38,13 @@ def _compute_gc_content(sequence: str) -> Optional[float]:
 class SequenceDBManager:
     def __init__(
         self,
-        db_path: str | Path = "database/sequences.db",
+        db_path: Optional[str | Path] = None,
         *,
         strain_db_path: Optional[str | Path] = None,
     ) -> None:
-        self.db_path = Path(db_path)
+        from .db_paths import resolve_db_path
+
+        self.db_path = Path(db_path) if db_path is not None else resolve_db_path("sequences.db")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._strain_db_path = Path(strain_db_path) if strain_db_path is not None else None
         self.logger = logging.getLogger(__name__)

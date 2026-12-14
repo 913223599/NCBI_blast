@@ -316,10 +316,14 @@ class BiobankSyncPipeline:
         plugin_manager: Optional[ConnectorPluginManager] = None,
         snapshots_dir: Optional[Union[str, Path]] = None,
     ) -> None:
-        self.db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+        from ...db_paths import resolve_default_db_path, resolve_storage_subdir
+
+        self.db_path = Path(db_path) if db_path is not None else resolve_default_db_path()
         self.secret_store = secret_store or BiobankSecretStore()
         self.plugin_manager = plugin_manager or ConnectorPluginManager(db_path=self.db_path)
-        self.snapshots_dir = Path(snapshots_dir) if snapshots_dir is not None else DEFAULT_SNAPSHOTS_DIR
+        self.snapshots_dir = (
+            Path(snapshots_dir) if snapshots_dir is not None else resolve_storage_subdir("biobank", "snapshots")
+        )
         self._db_ready = False
 
     def _connect(self) -> sqlite3.Connection:

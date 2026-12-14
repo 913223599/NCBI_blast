@@ -259,7 +259,8 @@ def test_resolve_dist_dir_prefers_newest_build_across_layouts(tmp_path: Path) ->
     custom = tmp_path / "custom-dist"
     custom.mkdir()
     (custom / "index.html").write_text("custom", encoding="utf-8")
-    os.utime(custom / "index.html", (3000, 3000))
+    # 即使环境变量目录 mtime 早于仓库/安装目录，显式设置 NCBI_WEB_DIST 仍应绝对优先
+    os.utime(custom / "index.html", (500, 500))
     assert resolve_dist_dir(project, env_dir=str(custom)) == custom
 
     empty_root = tmp_path / "isolated" / "empty"

@@ -42,7 +42,11 @@ def _utc_now_iso() -> str:
 
 
 def _resolve_db_path(db_path: Optional[Union[str, Path]]) -> Path:
-    return Path(db_path) if db_path is not None else DEFAULT_STRAIN_DB_PATH
+    if db_path is not None:
+        return Path(db_path)
+    from src.backend.db_paths import resolve_default_db_path
+
+    return resolve_default_db_path()
 
 
 def _open_conn(db_path: Optional[Union[str, Path]]) -> sqlite3.Connection:
