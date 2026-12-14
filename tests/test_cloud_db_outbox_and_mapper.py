@@ -1506,3 +1506,68 @@ def test_row_mapper_filters_orphan_plates_and_purge_cleans_local_and_outbox(tmp_
     assert outbox_store.count_pending_outbox("viral", db_path=strain_db) >= 2
 
 
+def test_get_sync_status_counts_unique_active_entities_never_exceeding_actual_data(tmp_path: Path) -> None:
+    """get_sync_status 按去重实际业务实体计数：多次修改同一记录不累加，软删不计入已推送，裁剪流水不影响已同步数。"""
+    from src.backend.services.cloud_db import outbox_store
+
+    db_path = tmp_path / "strain.db"
+    outbox_store.ensure_outbox_schema(db_path)
+
+    # 1. 实体 v-1 连续推送 3 次（同一条记录反复修改推送）
+    for ver in (1, 2, 3):
+        cid = outbox_store.enqueue_outbox_event(
+            "viral",
+            "viral_samples",
+            "v-1",
+            "upsert",
+            payload={"id": "v-1", "name": f"Phage-rev-{ver}"},
+            db_path=db_path,
+        )
+        outbox_store.mark_outbox_items([cid], "pushed", db_path=db_path)
+        outbox_store.upsert_entity_versions_batch(
+            "viral",
+            "viral_samples",
+            [{"entity_id": "v-1", "remote_sync_version": ver, "is_deleted": False}],
+            db_path=db_path,
+        )
+
+    # 2. 实体 v-2 先推送后软删（不应再计入在库已推送条目）
+    cid_ins = outbox_store.enqueue_outbox_event(
+        "viral", "viral_samples", "v-2", "upsert", payload={"id": "v-2"}, db_path=db_path
+    )
+    cid_del = outbox_store.enqueue_outbox_event(
+        "viral", "viral_samples", "v-2", "delete", payload={"id": "v-2", "deleted_at": "2026-12-14"}, db_path=db_path
+    )
+    outbox_store.mark_outbox_items([cid_ins, cid_del], "pushed", db_path=db_path)
+    outbox_store.upsert_entity_versions_batch(
+        "viral",
+        "viral_samples",
+        [{"entity_id": "v-2", "remote_sync_version": 2, "is_deleted": True}],
+        db_path=db_path,
+    )
+
+    # 3. 实体 v-3 连续修改 4 次未推（待推送按实体去重只计 1 条）
+    for step in range(4):
+        outbox_store.enqueue_outbox_event(
+            "viral",
+            "viral_samples",
+            "v-3",
+            "upsert",
+            payload={"id": "v-3", "notes": f"edit-{step}"},
+            db_path=db_path,
+        )
+
+    status_before = outbox_store.get_sync_status(db_path=db_path)
+    assert status_before["by_target"]["viral"]["pushed"] == 1
+    assert status_before["by_target"]["viral"]["pending"] == 1
+    assert status_before["outbox_counts"]["pushed"] == 1
+    assert status_before["outbox_counts"]["pending"] == 1
+
+    # 4. 清空全部历史已推送流水后，实际已同步条目数仍保持 1（不丢失）
+    outbox_store.prune_pushed_outbox("viral", retain_days=0, max_keep=0, db_path=db_path)
+    status_after = outbox_store.get_sync_status(db_path=db_path)
+    assert status_after["by_target"]["viral"]["pushed"] == 1
+    assert status_after["by_target"]["viral"]["pending"] == 1
+
+
+

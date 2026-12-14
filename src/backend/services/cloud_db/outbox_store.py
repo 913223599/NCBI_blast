@@ -851,14 +851,19 @@ def get_sync_status(
         ).fetchall()
         states = {str(r["state_key"]): str(r["state_value"]) for r in state_rows}
 
-        count_rows = conn.execute(
+        # 1. 待推送 / 冲突 / 失败：按去重业务实体 (table_name, entity_id) 统计，同一记录多次修改不重复累加
+        active_queue_rows = conn.execute(
             """
             SELECT db_target, status, COUNT(*) AS cnt
-            FROM sync_outbox
+            FROM (
+                SELECT DISTINCT db_target, status, table_name, entity_id
+                FROM sync_outbox
+                WHERE status IN ('pending', 'conflict', 'failed')
+            )
             GROUP BY db_target, status
             """
         ).fetchall()
-        for r in count_rows:
+        for r in active_queue_rows:
             t = str(r["db_target"])
             st = str(r["status"])
             cnt = int(r["cnt"] or 0)
@@ -868,6 +873,53 @@ def get_sync_status(
             if st in _OUTBOX_STATUSES:
                 totals[st] += cnt
                 totals["total"] += cnt
+
+        # 2. 已推送：按云端在库实际去重实体统计（cloud_sync_entity_versions 中 is_deleted=0 为准，
+        #    兼容尚未建立版本基线的非删除 pushed 实体），绝不大于实际在库数据条目数
+        pushed_entity_rows = conn.execute(
+            """
+            SELECT db_target, COUNT(*) AS cnt
+            FROM (
+                SELECT db_target, table_name, entity_id
+                FROM cloud_sync_entity_versions
+                WHERE is_deleted = 0
+                UNION
+                SELECT o.db_target, o.table_name, o.entity_id
+                FROM sync_outbox o
+                WHERE o.status = 'pushed'
+                  AND o.operation != 'delete'
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM cloud_sync_entity_versions v
+                      WHERE v.db_target = o.db_target
+                        AND v.table_name = o.table_name
+                        AND v.entity_id = o.entity_id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM sync_outbox o2
+                      WHERE o2.db_target = o.db_target
+                        AND o2.table_name = o.table_name
+                        AND o2.entity_id = o.entity_id
+                        AND o2.status = 'pushed'
+                        AND o2.operation = 'delete'
+                        AND (
+                            o2.updated_at > o.updated_at
+                            OR (o2.updated_at = o.updated_at AND o2.rowid > o.rowid)
+                        )
+                  )
+            )
+            GROUP BY db_target
+            """
+        ).fetchall()
+        for r in pushed_entity_rows:
+            t = str(r["db_target"])
+            cnt = int(r["cnt"] or 0)
+            if t in by_target:
+                by_target[t]["pushed"] += cnt
+                by_target[t]["total"] += cnt
+            totals["pushed"] += cnt
+            totals["total"] += cnt
 
         open_row = conn.execute(
             "SELECT COUNT(*) AS cnt FROM cloud_sync_conflicts WHERE status = 'open'"

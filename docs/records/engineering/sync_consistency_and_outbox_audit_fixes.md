@@ -1,4 +1,4 @@
-# 菌毒种库在线同步与 TiDB Outbox 一致性异常修复留档（v2.7.72 – v2.7.79）
+# 菌毒种库在线同步与 TiDB Outbox 一致性异常修复留档（v2.7.72 – v2.7.80）
 
 ## 1. 现象与根因定位
 
@@ -71,6 +71,12 @@
   - `bacterial`：全量推送 `2185` 行（`24.58s`），7 张有效业务表 `local == cloud == ver_base` 全部 100% 一致（含 `bacterial_samples=537`、`sample_slot_occupancies=1611`）。
   - `viral`：全量推送 `3990` 行（`24.89s`）+ 补齐 5 条老键升级，全部 7 张有效业务表 `local == cloud == ver_base` 100% 一致（含 `viral_samples=108`、`phage_host_assays=3717`、`matching_plates=0`、`matching_plate_wells=0`）。
   - 最终队列状态：`pending=0`、`conflict=0`、`failed=0`、`open_conflicts=0`，近期已推流水自动裁剪至每库 `2000` 条。
+
+### 2.9 `v2.7.80` — 队列四态统计全面切换为去重实际业务实体口径（已推送绝不大于实际数据）
+- `src/backend/services/cloud_db/outbox_store.py`：`get_sync_status()` 改为按 `(db_target, table_name, entity_id)` 去重统计实际业务实体：
+  - `pending` / `conflict` / `failed` 按去重待同步实体计数，同一记录多次修改不再重复累加；
+  - `pushed` 以 `cloud_sync_entity_versions (is_deleted = 0)` 为基准（并兼容未落版本基线的非删除 `pushed` 实体），排除已软删记录，不受 `prune_pushed_outbox` 裁剪流水影响，且永远不大于实际在库数据条目数（本机实测：细菌 `2185`、病毒 `3995`、合计 `6180`）。
+- `src/resources/locales/{zh_CN,en_US}/shell.json`：更新统计口径说明为「已推送条目 (pushed)」。
 
 ---
 
