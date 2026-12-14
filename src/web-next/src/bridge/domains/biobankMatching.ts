@@ -452,6 +452,65 @@ export interface CoverageReportResponse {
   coverage_pct: number
 }
 
+export type PhenotypeSimilarityEntityType = 'phage' | 'host'
+
+export interface PhenotypeSimilarityMember {
+  id: string
+  name: string
+  species: string
+  positive_count: number
+}
+
+export interface PhenotypeSimilarityCluster {
+  cluster_id: string
+  member_count: number
+  members: PhenotypeSimilarityMember[]
+  avg_similarity_pct: number
+  avg_jaccard_pct: number
+  avg_cosine_pct: number
+  core_shared_targets: string[]
+  core_shared_count: number
+  cross_species: boolean
+  hint: string
+}
+
+export interface PhenotypeSimilarityPair {
+  entity_a_id: string
+  entity_a_name: string
+  entity_a_species: string
+  entity_b_id: string
+  entity_b_name: string
+  entity_b_species: string
+  similarity_pct: number
+  jaccard_pct: number
+  cosine_pct: number
+  shared_positives: number
+  only_a_positives: number
+  only_b_positives: number
+  shared_tested: number
+  shared_targets_preview: string[]
+  cross_species: boolean
+  hint: string
+}
+
+export interface PhenotypeSimilarityResponse {
+  success?: boolean
+  error?: string
+  panel_id: string | null
+  entity_type: PhenotypeSimilarityEntityType
+  host_species?: string | null
+  min_lysis_score: number
+  min_eop: number
+  min_similarity: number
+  min_shared_positives: number
+  total_entities: number
+  evaluated_entities: number
+  excluded_low_positive_count: number
+  clusters: PhenotypeSimilarityCluster[]
+  pairs: PhenotypeSimilarityPair[]
+  total_pairs: number
+}
+
 export interface SampleGenomicReadiness {
   sample_id: string
   name: string
@@ -728,6 +787,27 @@ export const biobankMatchingDomain = {
       min_eop: params?.min_eop,
     })
     return await apiGet<CoverageReportResponse>(`/api/biobank/matching/coverage${q}`)
+  },
+
+  async getMatchingSimilarity(params?: {
+    entity_type?: PhenotypeSimilarityEntityType
+    panel_id?: string | null
+    host_species?: string | null
+    min_lysis_score?: number
+    min_eop?: number
+    min_similarity?: number
+    min_shared_positives?: number
+  }): Promise<PhenotypeSimilarityResponse> {
+    const q = buildQuery({
+      entity_type: params?.entity_type ?? 'phage',
+      panel_id: params?.panel_id,
+      host_species: params?.host_species,
+      min_lysis_score: params?.min_lysis_score,
+      min_eop: params?.min_eop,
+      min_similarity: params?.min_similarity,
+      min_shared_positives: params?.min_shared_positives,
+    })
+    return await apiGet<PhenotypeSimilarityResponse>(`/api/biobank/matching/similarity${q}`)
   },
 
   async getMatchingGenomicBridge(

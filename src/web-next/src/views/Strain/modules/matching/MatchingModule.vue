@@ -736,6 +736,7 @@ onMounted(() => {
     <!-- Tab 5：覆盖度与干湿联动 -->
     <section v-else-if="activeTab === 'bridge'">
       <CoverageAndBridgePanel
+        :panel-id="activePanelId"
         :coverage-report="coverageReport"
         :genomic-bridge="genomicBridge"
         :phages="normalizedPhages"
@@ -744,6 +745,7 @@ onMounted(() => {
         :selected-host-ids="selectedHostIds"
         :selected-phage-artifact="selectedPhageArtifact"
         :selected-host-artifact="selectedHostArtifact"
+        :readiness-by-id="readinessById"
         :available-species="availableSpecies"
         :has-assay-data="hasAssayData"
         :loading="loading || coverageLoading"

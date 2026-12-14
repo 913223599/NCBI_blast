@@ -12,6 +12,7 @@ import type {
 type RefractoryHostEntry = CoverageReportResponse['refractory_hosts'][number]
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
 import SpeciesGenusFilter from '../../../../../components/strain/SpeciesGenusFilter.vue'
+import PhenotypeSimilarityPanel from './PhenotypeSimilarityPanel.vue'
 import {
   buildSpeciesGroups,
   decodeSpeciesFilter,
@@ -21,6 +22,7 @@ import type { ArtifactInput, WorkflowTargetModule } from '../../../../../stores/
 import type { NormalizedGenomicSample } from '../composables/useMatchingWorkspace'
 
 interface Props {
+  panelId?: string | null
   coverageReport: CoverageReportResponse | null
   genomicBridge: PanelGenomicBridgeResponse | null
   phages: NormalizedGenomicSample[]
@@ -29,15 +31,20 @@ interface Props {
   selectedHostIds: string[]
   selectedPhageArtifact: ArtifactInput | null
   selectedHostArtifact: ArtifactInput | null
+  readinessById?: Record<string, NormalizedGenomicSample>
   availableSpecies?: string[]
   hasAssayData: boolean
   loading?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
+  panelId: null,
+  readinessById: () => ({}),
   loading: false,
   availableSpecies: () => [],
 })
+
+const activeSubView = ref<'coverage' | 'similarity'>('coverage')
 
 const emit = defineEmits<{
   (e: 'refresh-coverage', params: { minLysisScore: number; minEop: number; hostSpecies: string }): void
@@ -341,6 +348,42 @@ function selectCoverageSpecies(species: string): void {
     </div>
 
     <template v-else>
+      <!-- 二级子视图切换：覆盖度与鸡尾酒 / 表型相似推测（按需加载） -->
+      <div class="bridge-subview-bar" role="tablist" data-testid="bridge-subview-tabs">
+        <button
+          type="button"
+          role="tab"
+          class="subview-tab-btn"
+          :class="{ active: activeSubView === 'coverage' }"
+          :aria-selected="activeSubView === 'coverage'"
+          data-testid="subview-tab-coverage"
+          @click="activeSubView = 'coverage'"
+        >
+          覆盖度与鸡尾酒
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="subview-tab-btn"
+          :class="{ active: activeSubView === 'similarity' }"
+          :aria-selected="activeSubView === 'similarity'"
+          data-testid="subview-tab-similarity"
+          @click="activeSubView = 'similarity'"
+        >
+          表型相似推测
+        </button>
+      </div>
+
+      <PhenotypeSimilarityPanel
+        v-if="activeSubView === 'similarity'"
+        :panel-id="panelId"
+        :host-species="selectedSpecies"
+        :min-lysis-score="minLysisScore"
+        :min-eop="minEop"
+        :readiness-by-id="readinessById"
+      />
+
+      <template v-else>
       <!-- 1. 宿主覆盖度与鸡尾酒推荐 -->
       <section class="wb-card">
         <div class="section-header-row">
@@ -782,6 +825,7 @@ function selectCoverageSpecies(species: string): void {
           </div>
         </div>
       </section>
+      </template>
     </template>
   </div>
 </template>
@@ -791,6 +835,33 @@ function selectCoverageSpecies(species: string): void {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.bridge-subview-bar {
+  display: inline-flex;
+  align-self: flex-start;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+}
+
+.subview-tab-btn {
+  padding: 5px 14px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #475569;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.subview-tab-btn.active {
+  background: #ffffff;
+  color: #1d4ed8;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
 }
 
 .empty-bridge-card {
