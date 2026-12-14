@@ -61,6 +61,7 @@ function buildCoverageReport(): CoverageReportResponse {
     available_species: speciesBreakdown.map((s) => s.species),
     species_genera: speciesGenera,
     species_breakdown: speciesBreakdown,
+    cross_genus_warning: true,
     recommended_set: [
       {
         step: 1,
@@ -68,6 +69,9 @@ function buildCoverageReport(): CoverageReportResponse {
         phage_name: 'HJPV0050',
         newly_covered_hosts: newlyCovered15,
         newly_covered_count: 15,
+        gain_mean_lysis_score: 4.2,
+        alternatives: [{ phage_sample_id: 'ph_alt', phage_name: 'HJPV0049', overlap_pct: 93.3 }],
+        similar_to_steps: [],
         cumulative_covered: 15,
         cumulative_coverage_pct: 10.6,
       },
@@ -77,6 +81,9 @@ function buildCoverageReport(): CoverageReportResponse {
         phage_name: 'SMPS0002',
         newly_covered_hosts: ['SMBS0001', 'SMBS0002'],
         newly_covered_count: 2,
+        gain_mean_lysis_score: 3.5,
+        alternatives: [],
+        similar_to_steps: [{ step: 1, phage_name: 'HJPV0050', jaccard_pct: 75.0 }],
         cumulative_covered: 17,
         cumulative_coverage_pct: 12.0,
       },
@@ -173,7 +180,10 @@ describe('CoverageAndBridgePanel 整理收纳与按需展开', () => {
     await wrapper.get('[data-testid="toggle-species-pills-btn"]').trigger('click')
     expect(chipsContainer.findAll('.species-pill-btn')).toHaveLength(13)
 
-    // 2. 推荐组合第 1 步有 15 株新增宿主，默认折叠不渲染第 15 株，点击展开后完整显示
+    // 2. 推荐组合第 1 步有 15 株新增宿主，默认折叠不渲染第 15 株，点击展开后完整显示；并展示平替株、跨属提示与谱型相近提示
+    expect(wrapper.find('[data-testid="cross-genus-warning"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="step-alternatives"]').text()).toContain('HJPV0049')
+    expect(wrapper.get('[data-testid="step-similar-hint"]').text()).toContain('#1')
     expect(wrapper.text()).not.toContain('HJBV0114')
     await wrapper.get('[data-testid="toggle-step-hosts-1"]').trigger('click')
     expect(wrapper.text()).toContain('HJBV0114')

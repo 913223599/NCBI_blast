@@ -540,7 +540,16 @@ function selectCoverageSpecies(species: string): void {
 
         <!-- 贪心集合覆盖步骤表 -->
         <div class="sub-block">
-          <h5 class="sub-title">推荐噬菌体组合</h5>
+          <div class="sub-header-row">
+            <h5 class="sub-title">推荐噬菌体组合</h5>
+            <span
+              v-if="coverageReport?.cross_genus_warning && selectedSpeciesList.length === 0"
+              class="cross-genus-hint"
+              data-testid="cross-genus-warning"
+            >
+              当前为跨属合并试算，设计单病原鸡尾酒请先筛选目标种属
+            </span>
+          </div>
           <div v-if="recommendedSteps.length === 0" class="wb-surface-muted empty-inline">
             暂无可覆盖目标宿主的候选噬菌体组合。
           </div>
@@ -551,6 +560,7 @@ function selectCoverageSpecies(species: string): void {
                   <th>步骤</th>
                   <th>推荐噬菌体</th>
                   <th>本步新增覆盖宿主</th>
+                  <th>新增均分</th>
                   <th>累计覆盖宿主数</th>
                   <th>累计覆盖率</th>
                 </tr>
@@ -558,7 +568,25 @@ function selectCoverageSpecies(species: string): void {
               <tbody>
                 <tr v-for="step in recommendedSteps" :key="step.step">
                   <td>#{{ step.step }}</td>
-                  <td><strong>{{ step.phage_name }}</strong></td>
+                  <td>
+                    <div class="step-phage-cell">
+                      <strong>{{ step.phage_name }}</strong>
+                      <div
+                        v-if="step.alternatives && step.alternatives.length > 0"
+                        class="step-sub-meta"
+                        data-testid="step-alternatives"
+                      >
+                        可平替：{{ step.alternatives.map((a) => `${a.phage_name}(${a.overlap_pct}%)`).join('、') }}
+                      </div>
+                      <div
+                        v-if="step.similar_to_steps && step.similar_to_steps.length > 0"
+                        class="step-sim-hint"
+                        data-testid="step-similar-hint"
+                      >
+                        与 {{ step.similar_to_steps.map((s) => `#${s.step}`).join('、') }} 谱型相近
+                      </div>
+                    </div>
+                  </td>
                   <td class="step-hosts-cell">
                     <span>{{ formatStepHostsText(step.newly_covered_hosts, step.step) }}</span>
                     <button
@@ -574,6 +602,13 @@ function selectCoverageSpecies(species: string): void {
                           : `展开全部 (${step.newly_covered_hosts.length})`
                       }}
                     </button>
+                  </td>
+                  <td>
+                    {{
+                      step.gain_mean_lysis_score !== null && step.gain_mean_lysis_score !== undefined
+                        ? step.gain_mean_lysis_score.toFixed(1)
+                        : '-'
+                    }}
                   </td>
                   <td>{{ step.cumulative_covered }}</td>
                   <td>{{ step.cumulative_coverage_pct.toFixed(1) }}%</td>
@@ -1093,6 +1128,31 @@ function selectCoverageSpecies(species: string): void {
 .step-toggle-btn {
   margin-left: 8px;
   white-space: nowrap;
+}
+
+.cross-genus-hint {
+  font-size: 0.74rem;
+  color: #b45309;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+
+.step-phage-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.step-sub-meta {
+  font-size: 0.71rem;
+  color: #64748b;
+}
+
+.step-sim-hint {
+  font-size: 0.71rem;
+  color: #b45309;
 }
 
 .bridge-table-scroll {

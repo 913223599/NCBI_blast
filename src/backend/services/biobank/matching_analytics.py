@@ -499,18 +499,47 @@ def build_matching_matrix(
     }
 
 
+def _aggregate_cell_metrics(
+    cell_assays: Sequence[Mapping[str, Any]],
+) -> Tuple[Optional[float], Optional[float]]:
+    """按复孔分别聚合有效裂解分与有效 EOP 均值（避免纯 EOP 记录的 0 占位值拉低点滴评分）。"""
+    scores: List[float] = []
+    eops: List[float] = []
+    for assay in cell_assays:
+        raw_score = assay.get("lysis_score")
+        raw_eop = assay.get("eop")
+        assay_type = str(assay.get("assay_type") or "").strip().lower()
+        spot_grade = str(assay.get("spot_grade") or "").strip()
+        if raw_eop is not None:
+            eops.append(float(raw_eop))
+        if raw_score is not None:
+            score_val = float(raw_score)
+            if assay_type == "eop" and not spot_grade and score_val == 0.0 and raw_eop is not None:
+                continue
+            scores.append(score_val)
+    mean_score = (sum(scores) / len(scores)) if scores else None
+    mean_eop = (sum(eops) / len(eops)) if eops else None
+    return mean_score, mean_eop
+
+
 def _is_cell_positive(
     cell_assays: Sequence[Mapping[str, Any]],
     *,
     min_lysis_score: int,
     min_eop: float,
 ) -> bool:
-    for assay in cell_assays:
-        score = assay.get("lysis_score")
-        eop = assay.get("eop")
-        if score is not None and int(score) >= min_lysis_score:
+    mean_score, mean_eop = _aggregate_cell_metrics(cell_assays)
+    if mean_score is not None:
+        if min_lysis_score > 0:
+            if mean_score >= float(min_lysis_score):
+                return True
+        elif mean_score > 0.0:
             return True
-        if eop is not None and float(eop) >= min_eop:
+    if mean_eop is not None:
+        if min_eop > 0.0:
+            if mean_eop >= float(min_eop):
+                return True
+        elif mean_eop > 0.0:
             return True
     return False
 
@@ -520,40 +549,121 @@ def _run_greedy_set_cover(
     phage_meta_map: Dict[str, Dict[str, Any]],
     host_name_map: Dict[str, str],
     total_hosts: int,
+    *,
+    pair_score_map: Optional[Mapping[Tuple[str, str], float]] = None,
 ) -> Dict[str, Any]:
-    """执行确定性贪心集合覆盖，求解覆盖最大阳性宿主集合的最简噬菌体组合。"""
+    """执行确定性贪心集合覆盖 + 冗余子集回剪，求解覆盖最大阳性宿主集合的最简噬菌体组合。"""
+    scores_lookup = pair_score_map or {}
     coverable: Set[str] = set()
     for covered_set in phage_covered.values():
         coverable.update(covered_set)
 
-    uncovered = set(coverable)
-    covered_so_far: Set[str] = set()
-    used_phages: Set[str] = set()
-    steps: List[Dict[str, Any]] = []
+    def _mean_score_on_hosts(pid: str, hosts: Set[str]) -> float:
+        vals = [scores_lookup[(pid, h)] for h in hosts if (pid, h) in scores_lookup]
+        if vals:
+            return sum(vals) / len(vals)
+        stat = phage_meta_map[pid]
+        return float(stat["mean_lysis_score"]) if stat["mean_lysis_score"] is not None else -1.0
 
-    step_num = 1
+    uncovered = set(coverable)
+    selected_order: List[str] = []
+    used_phages: Set[str] = set()
+
     while uncovered:
-        candidates: List[Tuple[int, int, float, str, Set[str]]] = []
+        candidates: List[Tuple[int, float, int, float, str]] = []
         for pid, cov_set in phage_covered.items():
             if pid in used_phages:
                 continue
             gain = cov_set & uncovered
             if not gain:
                 continue
-            stat = phage_meta_map[pid]
-            mean_score = float(stat["mean_lysis_score"]) if stat["mean_lysis_score"] is not None else -1.0
-            candidates.append((len(gain), len(cov_set), mean_score, pid, gain))
+            gain_mean = _mean_score_on_hosts(pid, gain)
+            pos_mean = _mean_score_on_hosts(pid, cov_set)
+            candidates.append((len(gain), gain_mean, len(cov_set), pos_mean, pid))
 
         if not candidates:
             break
 
-        # 确定性排序：优先增益最多 -> 总覆盖最多 -> 平均裂解分最高 -> phage_sample_id 字典序
-        candidates.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
-        _, _, _, best_pid, best_gain = candidates[0]
-
+        # 确定性排序：新增宿主数 -> 本步新增宿主均分 -> 总覆盖宿主数 -> 阳性均分 -> 自然编号
+        candidates.sort(key=lambda item: (-item[0], -item[1], -item[2], -item[3], _natural_sort_key(item[4])))
+        best_pid = candidates[0][4]
         used_phages.add(best_pid)
-        uncovered -= best_gain
+        selected_order.append(best_pid)
+        uncovered -= phage_covered[best_pid]
+
+    # 冗余子集回剪：移除被剩余入选株完全涵盖的多余株
+    pruned_order = list(selected_order)
+    idx = 0
+    while idx < len(pruned_order):
+        other_cover: Set[str] = set()
+        for j, other_pid in enumerate(pruned_order):
+            if j != idx:
+                other_cover.update(phage_covered[other_pid])
+        if other_cover == coverable:
+            pruned_order.pop(idx)
+        else:
+            idx += 1
+
+    # 按边际贡献重排并生成步骤、平替株与谱型相近提示
+    final_used = set(pruned_order)
+    covered_so_far: Set[str] = set()
+    steps: List[Dict[str, Any]] = []
+    remaining = list(pruned_order)
+    step_num = 1
+    while remaining:
+        remaining.sort(
+            key=lambda pid: (
+                -len(phage_covered[pid] - covered_so_far),
+                -_mean_score_on_hosts(pid, phage_covered[pid] - covered_so_far),
+                -len(phage_covered[pid]),
+                _natural_sort_key(pid),
+            )
+        )
+        best_pid = remaining.pop(0)
+        best_gain = phage_covered[best_pid] - covered_so_far
+        if not best_gain:
+            continue
         covered_so_far |= best_gain
+        gain_vals = [scores_lookup[(best_pid, h)] for h in best_gain if (best_pid, h) in scores_lookup]
+        gain_mean_val = round(sum(gain_vals) / len(gain_vals), 2) if gain_vals else None
+
+        # 查找覆盖本步新增宿主 >= 80% 的可平替噬菌体
+        alt_candidates: List[Tuple[float, float, str]] = []
+        for alt_pid, alt_cov in phage_covered.items():
+            if alt_pid in final_used:
+                continue
+            overlap_cnt = len(alt_cov & best_gain)
+            if overlap_cnt == 0:
+                continue
+            ratio = overlap_cnt / len(best_gain)
+            if ratio >= 0.8:
+                alt_candidates.append((ratio, _mean_score_on_hosts(alt_pid, alt_cov & best_gain), alt_pid))
+        alt_candidates.sort(key=lambda item: (-item[0], -item[1], _natural_sort_key(item[2])))
+        alternatives = [
+            {
+                "phage_sample_id": alt_pid,
+                "phage_name": phage_meta_map[alt_pid]["phage_name"],
+                "overlap_pct": round(ratio * 100.0, 1),
+            }
+            for ratio, _, alt_pid in alt_candidates[:3]
+        ]
+
+        # 检查与前面已选步骤是否存在高谱型重合（Jaccard >= 0.70 且共阳 >= 2）
+        similar_to_steps: List[Dict[str, Any]] = []
+        cur_cov = phage_covered[best_pid]
+        for prev in steps:
+            prev_pid = str(prev["phage_sample_id"])
+            prev_cov = phage_covered[prev_pid]
+            inter = len(cur_cov & prev_cov)
+            union = len(cur_cov | prev_cov)
+            if inter >= 2 and union > 0 and (inter / union) >= 0.70:
+                similar_to_steps.append(
+                    {
+                        "step": prev["step"],
+                        "phage_name": prev["phage_name"],
+                        "jaccard_pct": round((inter / union) * 100.0, 1),
+                    }
+                )
 
         steps.append(
             {
@@ -562,6 +672,9 @@ def _run_greedy_set_cover(
                 "phage_name": phage_meta_map[best_pid]["phage_name"],
                 "newly_covered_hosts": sorted(host_name_map[h] for h in best_gain),
                 "newly_covered_count": len(best_gain),
+                "gain_mean_lysis_score": gain_mean_val,
+                "alternatives": alternatives,
+                "similar_to_steps": similar_to_steps,
                 "cumulative_covered": len(covered_so_far),
                 "total_hosts": total_hosts,
                 "cumulative_coverage_pct": round((len(covered_so_far) / total_hosts) * 100.0, 2) if total_hosts else 0.0,
@@ -758,6 +871,7 @@ def compute_coverage_and_set_cover(
             "available_species": available_species,
             "species_genera": species_genera,
             "species_breakdown": species_breakdown,
+            "cross_genus_warning": False,
             "min_lysis_score": min_lysis_score,
             "min_eop": min_eop,
             "total_phages": 0,
@@ -803,16 +917,17 @@ def compute_coverage_and_set_cover(
     phage_eops: Dict[str, List[float]] = {pid: [] for pid in row_ids}
     phage_tested: Dict[str, Set[str]] = {pid: set() for pid in row_ids}
     host_tested: Dict[str, Set[str]] = {h: set() for h in all_hosts}
+    pair_score_map: Dict[Tuple[str, str], float] = {}
 
     for (pid, h_name), cell_assays in pair_buckets.items():
         phage_tested[pid].add(h_name)
         host_tested[h_name].add(pid)
-        scores = [float(a["lysis_score"]) for a in cell_assays if a.get("lysis_score") is not None]
-        eops = [float(a["eop"]) for a in cell_assays if a.get("eop") is not None]
-        if scores:
-            phage_scores[pid].append(max(scores))
-        if eops:
-            phage_eops[pid].append(max(eops))
+        mean_cell_score, mean_cell_eop = _aggregate_cell_metrics(cell_assays)
+        if mean_cell_score is not None:
+            phage_scores[pid].append(mean_cell_score)
+            pair_score_map[(pid, h_name)] = mean_cell_score
+        if mean_cell_eop is not None:
+            phage_eops[pid].append(mean_cell_eop)
         if _is_cell_positive(cell_assays, min_lysis_score=min_lysis_score, min_eop=min_eop):
             phage_covered[pid].add(h_name)
             host_covering[h_name].add(pid)
@@ -866,13 +981,21 @@ def compute_coverage_and_set_cover(
             refractory_hosts.append(h_stat)
 
     host_name_map = {h: h for h in all_hosts}
-    recommended_set = _run_greedy_set_cover(phage_covered, phage_meta_map, host_name_map, total_hosts)
+    recommended_set = _run_greedy_set_cover(
+        phage_covered,
+        phage_meta_map,
+        host_name_map,
+        total_hosts,
+        pair_score_map=pair_score_map,
+    )
     covered_hosts_count = sum(1 for h in all_hosts if host_covering[h])
     positive_assays = sum(
         1
         for assay in assays
         if _is_cell_positive([assay], min_lysis_score=min_lysis_score, min_eop=min_eop)
     )
+    distinct_std_genera = {code for code in (_genus_of_host_name(h) for h in all_hosts) if code != "其他"}
+    cross_genus_warning = cleaned_species is None and len(distinct_std_genera) >= 2
 
     return {
         "panel_id": panel_id,
@@ -880,6 +1003,7 @@ def compute_coverage_and_set_cover(
         "available_species": available_species,
         "species_genera": species_genera,
         "species_breakdown": species_breakdown,
+        "cross_genus_warning": cross_genus_warning,
         "min_lysis_score": min_lysis_score,
         "min_eop": min_eop,
         "total_phages": len(row_ids),

@@ -384,11 +384,28 @@ export interface HostCoverageStat {
   is_refractory: boolean
 }
 
+export interface SetCoverAlternative {
+  phage_sample_id: string
+  phage_name: string
+  overlap_pct: number
+}
+
+export interface SetCoverSimilarityHint {
+  step: number
+  phage_name: string
+  jaccard_pct: number
+}
+
 export interface SetCoverStep {
   step: number
-  phage_id: string
+  phage_id?: string
+  phage_sample_id?: string
   phage_name: string
   newly_covered_hosts: string[]
+  newly_covered_count?: number
+  gain_mean_lysis_score?: number | null
+  alternatives?: SetCoverAlternative[]
+  similar_to_steps?: SetCoverSimilarityHint[]
   cumulative_covered: number
   cumulative_coverage_pct: number
 }
@@ -413,6 +430,7 @@ export interface CoverageReportResponse {
   available_species?: string[]
   species_genera?: Record<string, string>
   species_breakdown?: SpeciesCoverageStat[]
+  cross_genus_warning?: boolean
   total_phages: number
   total_hosts: number
   total_assays?: number
