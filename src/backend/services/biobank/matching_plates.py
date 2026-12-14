@@ -265,9 +265,12 @@ def build_plate_specs(
     used_host_slugs: set[str] = set()
 
     for host_idx, host in enumerate(hosts):
-        host_slug = _host_slug(str(host.get("name") or ""), host_idx + 1)
-        if host_slug in used_host_slugs:
-            host_slug = f"{host_slug}-{host_idx + 1}"
+        base_slug = _host_slug(str(host.get("name") or ""), host_idx + 1)
+        host_slug = base_slug
+        suffix_num = 2
+        while host_slug in used_host_slugs:
+            host_slug = f"{base_slug}-{suffix_num}"
+            suffix_num += 1
         used_host_slugs.add(host_slug)
         block_total = math.ceil(len(phages) / usable_capacity) if phages else 0
         for block_idx in range(block_total):
@@ -374,7 +377,7 @@ def generate_plates(store: MatchingStore, panel_id: str, payload: Mapping[str, A
         replicate_count=replicate_count,
         experiment_code=experiment_code,
     )
-    saved_plate_ids = store.create_plates(specs)
+    saved_plate_ids = store.create_plates(specs, prune_panel_id=panel_id)
     plates = store.list_plates(panel_id)
     requested = len(specs)
     saved = len(saved_plate_ids)

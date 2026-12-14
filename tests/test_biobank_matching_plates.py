@@ -782,3 +782,78 @@ def test_update_wells_unbinds_stale_assay_when_phage_reassigned(tmp_path: Path) 
     # 原 A1 (p0) 的读数应解绑 plate_id/well_label，避免张冠李戴
     assert store.get_plate_assay_index(plate_id) == {}
 
+
+def test_plate_status_writes_read_at_and_updates_panel_status(tmp_path: Path) -> None:
+    from src.backend.services.biobank.matching_plates import generate_plates, submit_readings
+    from src.backend.services.biobank.matching_store import MatchingStore
+
+    store = MatchingStore(db_path=tmp_path / "status_flow.db")
+    panel = store.upsert_panel({"name": "状态流转实验"})
+    gen = generate_plates(
+        store,
+        panel["id"],
+        {"hosts": _hosts(["H1", "H2"]), "phages": _phages(["P1"]), "layout": _square_layout(4)},
+    )
+    assert len(gen["plates"]) == 2
+    p1_id, p2_id = gen["plates"][0]["id"], gen["plates"][1]["id"]
+
+    res1 = submit_readings(store, p1_id, [{"well_label": "A1", "spot_grade": "++"}])
+    assert res1["plate"]["read_at"]
+    assert (store.get_panel(panel["id"]) or {}).get("status") == "in_progress"
+
+    submit_readings(store, p2_id, [{"well_label": "A1", "spot_grade": "CL"}])
+    assert (store.get_panel(panel["id"]) or {}).get("status") == "completed"
+
+
+def test_regenerate_updates_plate_no_prunes_unread_and_avoids_slug_collision(tmp_path: Path) -> None:
+    from src.backend.services.biobank.matching_plates import build_plate_specs, generate_plates, submit_readings
+    from src.backend.services.biobank.matching_store import MatchingStore
+
+    # 1. 重名 slug 撞名防冲突: ["A", "A-3", "A"]
+    specs = build_plate_specs(
+        "panel_slug",
+        [
+            {"id": "h1", "name": "A"},
+            {"id": "h2", "name": "A-3"},
+            {"id": "h3", "name": "A"},
+        ],
+        _phages(["P1"]),
+        _square_layout(4),
+        experiment_code="E0101",
+    )
+    plate_nos = [s["plate_no"] for s in specs]
+    assert len(set(plate_nos)) == 3
+
+    # 2. 改 experiment_code + 缩小范围：更新未读板 plate_no，清理超出范围的未读板，保留已读板
+    store = MatchingStore(db_path=tmp_path / "regen_prune.db")
+    panel = store.upsert_panel({"name": "重生成清理实验"})
+    gen1 = generate_plates(
+        store,
+        panel["id"],
+        {
+            "hosts": _hosts(["H1", "H2", "H3"]),
+            "phages": _phages(["P1"]),
+            "layout": _square_layout(4),
+            "experiment_code": "E1001",
+        },
+    )
+    by_host = {p["host_name"]: p["id"] for p in gen1["plates"]}
+    # H3 已读数，H2 未读数，新设计只保留 H1
+    submit_readings(store, by_host["H3"], [{"well_label": "A1", "spot_grade": "+"}])
+
+    gen2 = generate_plates(
+        store,
+        panel["id"],
+        {
+            "hosts": [_hosts(["H1"])[0]],
+            "phages": _phages(["P1"]),
+            "layout": _square_layout(4),
+            "experiment_code": "E1002",
+        },
+    )
+    remaining = {p["host_name"]: p for p in gen2["plates"]}
+    assert "H2" not in remaining
+    assert "H3" in remaining  # 已读板受保护保留
+    assert remaining["H1"]["plate_no"].startswith("E1002-")
+
+

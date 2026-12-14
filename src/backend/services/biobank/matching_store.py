@@ -595,8 +595,13 @@ class MatchingStore:
             plate["read_count"] = len(plate["assays"])
             return plate
 
-    def create_plates(self, plates: Sequence[Mapping[str, Any]]) -> List[str]:
-        """幂等写入板与点位：已存在的板（同宿主/分段/复孔）跳过，保留用户已编辑的点位绑定。"""
+    def create_plates(
+        self,
+        plates: Sequence[Mapping[str, Any]],
+        *,
+        prune_panel_id: Optional[str] = None,
+    ) -> List[str]:
+        """幂等写入板与点位：已存在的未读未锁定板按新设计同步重建，可选清理超出范围的未读旧板。"""
         now = datetime.now().isoformat()
         saved_ids: List[str] = []
         with closing(self._connect()) as conn:
@@ -701,8 +706,16 @@ class MatchingStore:
                                 "DELETE FROM matching_plate_wells WHERE plate_id = ?", (existing_id,)
                             )
                             conn.execute(
-                                "UPDATE matching_plates SET capacity = ?, layout_json = ?, updated_at = ? WHERE id = ?",
+                                """
+                                UPDATE matching_plates
+                                SET plate_no = ?, host_name = ?, host_species = ?,
+                                    capacity = ?, layout_json = ?, updated_at = ?
+                                WHERE id = ?
+                                """,
                                 (
+                                    str(_pick(spec, "plate_no", "plateNo", default="") or "").strip(),
+                                    host_name,
+                                    _pick(spec, "host_species", "hostSpecies"),
                                     _to_int_or_default(_pick(spec, "capacity"), 0),
                                     _serialize_json_field(_pick(spec, "layout")),
                                     now,
@@ -715,6 +728,36 @@ class MatchingStore:
 
                 _insert_wells(plate_id, _pick(spec, "wells", default=[]) or [])
                 saved_ids.append(plate_id)
+
+            if prune_panel_id:
+                keep_set = set(saved_ids)
+                stale_rows = conn.execute(
+                    """
+                    SELECT p.id, p.layout_locked, p.status,
+                           (SELECT COUNT(*) FROM phage_host_assays a WHERE a.plate_id = p.id) AS assay_cnt
+                    FROM matching_plates p
+                    WHERE p.panel_id = ?
+                    """,
+                    (prune_panel_id,),
+                ).fetchall()
+                stale_ids = [
+                    str(r["id"])
+                    for r in stale_rows
+                    if str(r["id"]) not in keep_set
+                    and int(r["assay_cnt"] or 0) == 0
+                    and int(r["layout_locked"] or 0) == 0
+                    and str(r["status"] or "") != "void"
+                ]
+                if stale_ids:
+                    placeholders = ", ".join(["?"] * len(stale_ids))
+                    conn.execute(
+                        f"DELETE FROM matching_plate_wells WHERE plate_id IN ({placeholders})",
+                        tuple(stale_ids),
+                    )
+                    conn.execute(
+                        f"DELETE FROM matching_plates WHERE id IN ({placeholders})",
+                        tuple(stale_ids),
+                    )
             conn.commit()
         return saved_ids
 
@@ -789,13 +832,45 @@ class MatchingStore:
         return True
 
     def set_plate_status(self, plate_id: str, status: str, notes: Optional[str] = None) -> bool:
-        """更新板状态（designed / spotted / read / void）。"""
+        """更新板状态（designed / spotted / read / void），写入对应时间戳并同步实验面板状态。"""
         now = datetime.now().isoformat()
         with closing(self._connect()) as conn:
+            row = conn.execute("SELECT panel_id FROM matching_plates WHERE id = ?", (plate_id,)).fetchone()
+            if row is None:
+                return False
+            panel_id = str(row["panel_id"] or "").strip()
+            extra_set = ""
+            params: List[Any] = [status, notes]
+            if status == "read":
+                extra_set = ", read_at = ?"
+                params.append(now)
+            elif status == "spotted":
+                extra_set = ", spotted_at = ?"
+                params.append(now)
+            params.extend([now, plate_id])
             cursor = conn.execute(
-                "UPDATE matching_plates SET status = ?, notes = COALESCE(?, notes), updated_at = ? WHERE id = ?",
-                (status, notes, now, plate_id),
+                f"UPDATE matching_plates SET status = ?, notes = COALESCE(?, notes){extra_set}, updated_at = ? WHERE id = ?",
+                tuple(params),
             )
+            if panel_id:
+                active_statuses = [
+                    str(r["status"] or "")
+                    for r in conn.execute(
+                        "SELECT status FROM matching_plates WHERE panel_id = ? AND status <> 'void'",
+                        (panel_id,),
+                    ).fetchall()
+                ]
+                if active_statuses:
+                    if all(st == "read" for st in active_statuses):
+                        panel_status = "completed"
+                    elif any(st in {"read", "spotted"} for st in active_statuses):
+                        panel_status = "in_progress"
+                    else:
+                        panel_status = "designed"
+                    conn.execute(
+                        "UPDATE matching_panels SET status = ?, updated_at = ? WHERE id = ?",
+                        (panel_status, now, panel_id),
+                    )
             conn.commit()
             return cursor.rowcount > 0
 

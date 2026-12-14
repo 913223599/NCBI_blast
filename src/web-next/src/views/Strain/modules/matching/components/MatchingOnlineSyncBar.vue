@@ -174,6 +174,7 @@ async function handlePullFromRemote(): Promise<void> {
           force_refresh: boolean
         }) => Promise<unknown>)
       | undefined
+    let previewFresh = false
     if (typeof previewFn === 'function') {
       try {
         const previewRaw = await previewFn({
@@ -181,32 +182,44 @@ async function handlePullFromRemote(): Promise<void> {
           target_type: 'matching_assays',
           panel_id: props.panelId,
           conflict_strategy: 'overwrite_remote',
-          force_refresh: false,
+          force_refresh: true,
         })
         const preview = previewRaw as {
           success?: boolean
-          counts?: { field_changed?: number }
+          counts?: { field_changed?: number; ambiguous_duplicate?: number }
           preview_items?: Array<{ status?: string; phage_name?: string; host_name?: string }>
         }
+        if (preview?.success !== false) {
+          previewFresh = true
+        }
         const changed = Number(preview?.counts?.field_changed ?? 0)
-        if (preview?.success !== false && changed > 0) {
+        const ambiguous = Number(preview?.counts?.ambiguous_duplicate ?? 0)
+        if (preview?.success !== false && (changed > 0 || ambiguous > 0)) {
           const items = (preview.preview_items || [])
             .filter((item) => item.status === 'conflict')
             .slice(0, 10)
             .map((item) => `${item.phage_name || ''} × ${item.host_name || ''}`)
+          const parts: string[] = []
+          if (changed > 0) {
+            parts.push(
+              `远端有 ${changed} 行与本地读数不同，拉取后将用远端值覆盖本地：\n` +
+                `${items.join('\n')}${changed > items.length ? `\n… 共 ${changed} 行` : ''}`
+            )
+          }
+          if (ambiguous > 0) {
+            parts.push(`另有 ${ambiguous} 行同实验内存在重复测定键，本次将跳过不覆盖。`)
+          }
           const confirmed = await confirmDialog.confirm({
             title: '拉取将覆盖本地冲突读数',
-            message:
-              `远端有 ${changed} 行与本地读数不同，拉取后将用远端值覆盖本地：\n` +
-              `${items.join('\n')}${changed > items.length ? `\n… 共 ${changed} 行` : ''}`,
+            message: parts.join('\n\n'),
             confirmText: '覆盖并拉取',
             cancelText: '取消',
             danger: true,
           })
           if (!confirmed) return
         }
-      } catch {
-        // 预检失败不阻塞拉取（例如连接器不支持预览）
+      } catch (err) {
+        logger.warn('在线配型表拉取前冲突预检异常，将直接强制刷新拉取', err)
       }
     }
 
@@ -220,7 +233,7 @@ async function handlePullFromRemote(): Promise<void> {
       total_rows?: number
       run?: { inserted_count?: number; updated_count?: number; deleted_count?: number } | null
     }>
-    const res = await fn(conn.id, { force_refresh: true, force_sync: true })
+    const res = await fn(conn.id, { force_refresh: !previewFresh, force_sync: true })
     if (!res || res.ok === false || res.error) {
       appStore.showNotification(`拉取在线配型表失败: ${res?.error || '未知错误'}`, 'error')
       return
