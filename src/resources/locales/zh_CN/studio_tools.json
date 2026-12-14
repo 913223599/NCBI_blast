@@ -146,6 +146,7 @@
   "studio.host.chk_rows": "自动聚类重排宿主菌株行",
   "studio.host.chk_cols": "自动聚类重排噬菌体列",
   "studio.host.chk_values": "单元格内显示裂解/抑制分值",
+  "studio.host.chk_hide_zeros": "仅标注非零/阳性分值（隐藏 0 值）",
   "studio.host.btn_rendering": "正在聚类排序并渲染...",
   "studio.host.btn_submit": "生成宿主谱矩阵图",
   "studio.host.empty_title": "双树宿主谱热图与特异性矩阵预览区",

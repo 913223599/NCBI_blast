@@ -146,6 +146,7 @@
   "studio.host.chk_rows": "Auto-cluster and reorder host strain rows",
   "studio.host.chk_cols": "Auto-cluster and reorder phage columns",
   "studio.host.chk_values": "Display lysis/inhibition scores in cells",
+  "studio.host.chk_hide_zeros": "Annotate non-zero / positive scores only (hide zeros)",
   "studio.host.btn_rendering": "Clustering & rendering...",
   "studio.host.btn_submit": "Generate Host-Range Matrix",
   "studio.host.empty_title": "Dual-Tree Host Range Matrix Preview",

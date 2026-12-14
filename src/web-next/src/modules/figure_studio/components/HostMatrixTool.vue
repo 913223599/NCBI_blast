@@ -23,6 +23,7 @@ const importSummary = ref<string>('')
 const clusterRows = ref<boolean>(true)
 const clusterCols = ref<boolean>(true)
 const showValues = ref<boolean>(true)
+const hideZeroValues = ref<boolean>(true)
 const palette = ref<StudioPaletteType>('nature')
 const dpi = ref<number>(300)
 const title = ref<string>('Phage-Host Interaction & Receptor Specificity Matrix')
@@ -118,6 +119,7 @@ async function handleRender(forceDemo = false): Promise<void> {
       cluster_rows: clusterRows.value,
       cluster_cols: clusterCols.value,
       show_values: showValues.value,
+      hide_zero_values: hideZeroValues.value,
       palette: palette.value,
       title: title.value,
       formats: ['pdf', 'svg', 'png'],
@@ -229,6 +231,10 @@ async function handleRender(forceDemo = false): Promise<void> {
         <input type="checkbox" v-model="showValues" />
         <span>{{ t('studio.host.chk_values') }}</span>
       </label>
+      <label v-if="showValues" class="chk chk-sub">
+        <input type="checkbox" v-model="hideZeroValues" data-testid="hide-zero-values-checkbox" />
+        <span>{{ t('studio.host.chk_hide_zeros') }}</span>
+      </label>
 
       <button type="button" class="btn-primary" :disabled="loading || !hasValidInput" @click="handleRender(false)">
         {{ loading ? t('studio.host.btn_rendering') : t('studio.host.btn_submit') }}
@@ -267,6 +273,7 @@ async function handleRender(forceDemo = false): Promise<void> {
 .neo-textarea { font-family: monospace; font-size: 11px; resize: vertical; }
 .neo-file { font-size: 11px; color: #475569; }
 .chk { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #334155; cursor: pointer; }
+.chk-sub { padding-left: 18px; color: #475569; }
 .btn-primary { margin-top: 4px; width: 100%; padding: 9px; border: none; border-radius: 8px; background: #0f766e; color: #fff; font-size: 12px; font-weight: 700; cursor: pointer; }
 .btn-primary:hover:not(:disabled) { background: #115e59; }
 .btn-primary:disabled { opacity: 0.6; cursor: not-allowed; }

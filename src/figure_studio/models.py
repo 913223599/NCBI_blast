@@ -149,6 +149,7 @@ class HostMatrixRenderRequest(BaseModel):
     cluster_rows: bool = True
     cluster_cols: bool = True
     show_values: bool = False
+    hide_zero_values: bool = False
     palette: StudioPaletteType = "nature"
     title: str = "Phage-Host Interaction & Receptor Specificity Matrix"
     formats: List[StudioFormatType] = Field(default_factory=lambda: ["pdf", "svg", "png"])

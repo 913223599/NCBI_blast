@@ -154,7 +154,7 @@ def _draw_dual_tree_heatmap(
             norm = float(np.clip((v - vmin) / span, 0.0, 1.0))
             rgba = cmap(norm)
             ax_mat.add_patch(Rectangle((j, i), 1.0, 1.0, facecolor=rgba, edgecolor="#ffffff", linewidth=edge_lw))
-            if show_nums:
+            if show_nums and (not req.hide_zero_values or abs(v) > 1e-12):
                 t_col = "#ffffff" if norm >= 0.52 else "#0f172a"
                 draw_text(
                     ax_mat,

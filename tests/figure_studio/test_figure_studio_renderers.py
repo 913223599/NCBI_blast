@@ -366,6 +366,44 @@ def test_host_matrix_value_annotations_scale_to_large_matrices() -> None:
     assert wide_texts.count("5") >= wide_nr
     plt.close(wide_fig)
 
+    # 开启 hide_zero_values=True 时仅标注非零/阳性分值，隐藏 0 值
+    sparse_zero_mat = np.zeros((6, 10), dtype=float)
+    sparse_zero_mat[0, 1] = 4.0
+    sparse_zero_mat[2, 5] = 0.25
+    hide_zero_req = HostMatrixRenderRequest(
+        mode="dual_tree_heatmap",
+        row_labels=[f"P{i}" for i in range(6)],
+        col_labels=[f"H{j}" for j in range(10)],
+        values=sparse_zero_mat.tolist(),
+        show_values=True,
+        hide_zero_values=True,
+        cluster_rows=False,
+        cluster_cols=False,
+        formats=["png"],
+        dpi=120,
+    )
+    hz_fig = _draw_dual_tree_heatmap(
+        list(hide_zero_req.row_labels),
+        list(hide_zero_req.col_labels),
+        sparse_zero_mat.copy(),
+        hide_zero_req,
+    )
+    hz_mat_texts = [t.get_text() for t in hz_fig.axes[2].findobj(mtext.Text)]
+    assert "4" in hz_mat_texts
+    assert "0.25" in hz_mat_texts
+    assert "0" not in hz_mat_texts
+    plt.close(hz_fig)
+
+    show_zero_fig = _draw_dual_tree_heatmap(
+        list(hide_zero_req.row_labels),
+        list(hide_zero_req.col_labels),
+        sparse_zero_mat.copy(),
+        hide_zero_req.model_copy(update={"hide_zero_values": False}),
+    )
+    sz_mat_texts = [t.get_text() for t in show_zero_fig.axes[2].findobj(mtext.Text)]
+    assert sz_mat_texts.count("0") == 58
+    plt.close(show_zero_fig)
+
 
 def test_viridic_truncate_items_keeps_matrix_aligned() -> None:
     from src.figure_studio import data_bridge

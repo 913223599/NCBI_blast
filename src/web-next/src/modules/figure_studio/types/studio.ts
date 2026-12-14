@@ -136,6 +136,7 @@ export interface HostMatrixRenderPayload {
   cluster_rows: boolean
   cluster_cols: boolean
   show_values: boolean
+  hide_zero_values?: boolean
   palette: StudioPaletteType
   title: string
   formats: StudioFormatType[]
