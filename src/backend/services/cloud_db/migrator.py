@@ -17,6 +17,7 @@ import ssl
 import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from src.backend.services.cloud_db import conn_pool
 from src.backend.services.cloud_db.schema_registry import (
     TableSpec,
     get_schema_meta,
@@ -73,21 +74,7 @@ def _resolve_ca_file(custom_ca_path: str) -> Optional[str]:
 
 
 def _build_ssl_context(ssl_mode: str, custom_ca_path: str) -> Optional[ssl.SSLContext]:
-    mode = str(ssl_mode or "verify_identity").strip()
-    if mode == "disabled":
-        return None
-    cafile = _resolve_ca_file(custom_ca_path)
-    ctx = ssl.create_default_context(cafile=cafile)
-    if mode == "verify_identity":
-        ctx.check_hostname = True
-        ctx.verify_mode = ssl.CERT_REQUIRED
-    elif mode == "verify_ca":
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_REQUIRED
-    else:
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+    return conn_pool.get_cached_ssl_context(ssl_mode, custom_ca_path)
 
 
 def _build_failure(
@@ -257,7 +244,9 @@ def _collect_schema_state(
     cursor: Any,
     profile_id: str,
     database: str,
-) -> Dict[str, Any]:
+    *,
+    return_column_map: bool = False,
+) -> Any:
     tables = get_tables_for_profile(profile_id)
     cursor.execute(
         "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = %s",
@@ -267,7 +256,7 @@ def _collect_schema_state(
 
     if not schema_exists:
         missing_tables = [spec.name for spec in tables]
-        return {
+        empty_state = {
             "schema_exists": False,
             "existing_tables": [],
             "missing_tables": missing_tables,
@@ -277,6 +266,7 @@ def _collect_schema_state(
             "schema_ready": False,
             "current_migration_applied": False,
         }
+        return (empty_state, {}) if return_column_map else empty_state
 
     conn.select_db(database)
     existing_tables, columns_by_table, indexes_by_table = _fetch_existing_schema_objects(
@@ -290,7 +280,7 @@ def _collect_schema_state(
     schema_version, _ = get_schema_meta(profile_id)
     current_applied = any(item["version"] == schema_version for item in applied_migrations)
 
-    return {
+    state = {
         "schema_exists": True,
         "existing_tables": sorted(existing_tables),
         "missing_tables": missing_tables,
@@ -300,6 +290,7 @@ def _collect_schema_state(
         "schema_ready": schema_ready,
         "current_migration_applied": current_applied,
     }
+    return (state, columns_by_table) if return_column_map else state
 
 
 def _record_migration_if_needed(
@@ -489,12 +480,14 @@ def apply_migrations(
                     is_tidb=False,
                 )
 
-            pre_state = _collect_schema_state(conn, cur, pid, database)
+            pre_state, existing_cols_map = _collect_schema_state(
+                conn, cur, pid, database, return_column_map=True
+            )
             planned_tables = list(pre_state["missing_tables"])
             planned_statements = [table_map[name].ddl for name in planned_tables]
             planned_alter_statements: List[str] = []
             if pre_state["schema_exists"]:
-                existing_tables_set, existing_cols_map, _ = _fetch_existing_schema_objects(cur, database)
+                existing_tables_set = set(pre_state["existing_tables"])
                 for spec in tables:
                     if spec.name in existing_tables_set and spec.column_migrations:
                         present = existing_cols_map.get(spec.name, set())

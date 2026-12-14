@@ -323,7 +323,7 @@ def pull_cloud_to_local(
     target_mode: str = "shadow",
     page_size: int = 200,
     reset_cursors: bool = False,
-    max_batches_per_conn: int = 15,
+    max_batches_per_conn: int = 200,
     max_conn_seconds: int = 180,
     strain_db_path: Optional[Union[str, Path]] = None,
     sequences_db_path: Optional[Union[str, Path]] = None,

@@ -24,6 +24,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
+from src.backend.services.cloud_db import conn_pool
 from src.backend.services.cloud_db.schema_registry import (
     SYNC_TABLE_REGISTRY,
     TableSpec,
@@ -215,22 +216,7 @@ def _resolve_ca_file(custom_ca_path: str) -> Optional[str]:
 
 
 def _build_ssl_context(ssl_mode: str, custom_ca_path: str) -> Optional[ssl.SSLContext]:
-    mode = str(ssl_mode or "verify_identity").strip()
-    if mode == "disabled":
-        return None
-    ca_file = _resolve_ca_file(custom_ca_path)
-    ctx = ssl.create_default_context(cafile=ca_file)
-    if mode == "verify_identity":
-        ctx.check_hostname = True
-        ctx.verify_mode = ssl.CERT_REQUIRED
-        return ctx
-    if mode == "verify_ca":
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_REQUIRED
-        return ctx
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+    return conn_pool.get_cached_ssl_context(ssl_mode, custom_ca_path)
 
 
 def _resolve_cloud_connect_params(
@@ -294,11 +280,13 @@ def _open_cloud_connection(
         return conn
 
     assert effective is not None and pymysql_mod is not None
+    db_name = _validate_identifier(str(effective["database"]), "数据库")
     connect_kwargs: Dict[str, Any] = {
         "host": effective["host"],
         "port": int(effective["port"]),
         "user": effective["username"],
         "password": password,
+        "database": db_name,
         "connect_timeout": int(effective["connect_timeout_sec"]),
         "read_timeout": max(int(effective["read_timeout_sec"]), 60),
         "write_timeout": max(int(effective["write_timeout_sec"]), 60),
@@ -313,11 +301,7 @@ def _open_cloud_connection(
     if ssl_ctx is not None:
         connect_kwargs["ssl"] = ssl_ctx
 
-    conn = pymysql_mod.connect(**connect_kwargs)
-    db_name = _validate_identifier(str(effective["database"]), "数据库")
-    with conn.cursor() as cursor:
-        cursor.execute(f"USE `{db_name}`")
-    return conn
+    return pymysql_mod.connect(**connect_kwargs)
 
 
 def _safe_close_conn(conn: Any) -> None:
@@ -360,9 +344,36 @@ class _SegmentedConnectionManager:
         self.pymysql_mod = pymysql_mod
         self.connection_factory = connection_factory
         self.conn: Any = None
+        self._pool_key: Optional[conn_pool.PoolKey] = None
         self.batches_on_conn = 0
         self.opened_at = 0.0
         self.reconnect_count = 0
+        self.pool_reused = False
+
+    def _open_managed_conn(self) -> Any:
+        if self.connection_factory is not None:
+            self._pool_key = None
+            return _open_cloud_connection(
+                self.profile_id,
+                self.effective,
+                self.password,
+                self.pymysql_mod,
+                self.connection_factory,
+            )
+        assert self.effective is not None and self.pymysql_mod is not None
+        pool = conn_pool.get_cloud_db_connection_pool()
+        key, conn, reused = pool.acquire(
+            self.profile_id,
+            self.effective,
+            self.password,
+            self.pymysql_mod,
+            autocommit=False,
+            select_database=True,
+        )
+        self._pool_key = key
+        if reused:
+            self.pool_reused = True
+        return conn
 
     def acquire_for_batch(self) -> Any:
         if self.conn is not None:
@@ -370,16 +381,11 @@ class _SegmentedConnectionManager:
             if self.batches_on_conn >= self.max_batches_per_conn or elapsed >= self.max_conn_seconds:
                 _safe_close_conn(self.conn)
                 self.conn = None
+                self._pool_key = None
                 self.reconnect_count += 1
 
         if self.conn is None:
-            self.conn = _open_cloud_connection(
-                self.profile_id,
-                self.effective,
-                self.password,
-                self.pymysql_mod,
-                self.connection_factory,
-            )
+            self.conn = self._open_managed_conn()
             self.batches_on_conn = 0
             self.opened_at = time.monotonic()
         return self.conn
@@ -389,25 +395,32 @@ class _SegmentedConnectionManager:
 
     def get_existing_or_open(self) -> Any:
         if self.conn is None:
-            self.conn = _open_cloud_connection(
-                self.profile_id,
-                self.effective,
-                self.password,
-                self.pymysql_mod,
-                self.connection_factory,
-            )
+            self.conn = self._open_managed_conn()
             self.batches_on_conn = 0
             self.opened_at = time.monotonic()
         return self.conn
 
     def close(self) -> None:
-        _safe_close_conn(self.conn)
+        if self.conn is not None:
+            if self._pool_key is not None and self.connection_factory is None:
+                conn_pool.get_cloud_db_connection_pool().release(
+                    self._pool_key, self.conn, broken=False
+                )
+            else:
+                _safe_close_conn(self.conn)
         self.conn = None
+        self._pool_key = None
 
     def reset_broken(self) -> None:
         if self.conn is not None:
-            _safe_close_conn(self.conn)
+            if self._pool_key is not None and self.connection_factory is None:
+                conn_pool.get_cloud_db_connection_pool().release(
+                    self._pool_key, self.conn, broken=True
+                )
+            else:
+                _safe_close_conn(self.conn)
             self.conn = None
+            self._pool_key = None
             self.reconnect_count += 1
         self.batches_on_conn = 0
         self.opened_at = 0.0
@@ -1695,7 +1708,7 @@ def push_outbox_to_cloud(
     bootstrap_snapshot: bool = False,
     retry_failed: bool = True,
     batch_size: int = 100,
-    max_batches_per_conn: int = 15,
+    max_batches_per_conn: int = 200,
     max_conn_seconds: int = 180,
     strain_db_path: Optional[Union[str, Path]] = None,
     sequences_db_path: Optional[Union[str, Path]] = None,

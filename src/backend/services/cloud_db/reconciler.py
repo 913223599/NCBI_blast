@@ -304,7 +304,7 @@ def run_hash_reconciliation(
     sequences_db_path: Optional[Union[str, Path]] = None,
     config_service: Optional[CloudDbConfigService] = None,
     connection_factory: Optional[Callable[[], Any]] = None,
-    max_batches_per_conn: int = 15,
+    max_batches_per_conn: int = 200,
     max_conn_seconds: int = 180,
 ) -> Dict[str, Any]:
     """执行全量轻量元数据扫描、表级 SHA-256 摘要比对及可选的定点补拉自愈（T03）。"""

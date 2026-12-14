@@ -1098,7 +1098,12 @@ def test_real_pymysql_ssl_utc_connection_and_driver_missing(
     assert isinstance(captured_kwargs["ssl"], ssl.SSLContext)
     assert captured_kwargs["init_command"] == "SET time_zone = '+00:00'"
     assert captured_kwargs["autocommit"] is False
-    assert any(sql.strip() == "USE `biobank_bacterial`" for sql in db.executed_sqls)
+    assert captured_kwargs.get("database") == "biobank_bacterial" or any(
+        sql.strip() == "USE `biobank_bacterial`" for sql in db.executed_sqls
+    )
+    from src.backend.services.cloud_db import conn_pool
+
+    conn_pool.close_all_pooled_connections()
 
     # 2. 缺失 PyMySQL 驱动时返回 driver_missing
     monkeypatch.delitem(sys.modules, "pymysql", raising=False)
