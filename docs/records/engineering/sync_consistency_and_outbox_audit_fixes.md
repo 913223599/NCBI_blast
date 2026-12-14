@@ -1,4 +1,4 @@
-# 菌毒种库在线同步与 TiDB Outbox 一致性异常修复留档（v2.7.72 – v2.7.82）
+# 菌毒种库在线同步与 TiDB Outbox 一致性异常修复留档（v2.7.72 – v2.7.83）
 
 ## 1. 现象与根因定位
 
@@ -91,6 +91,19 @@
   - **L3 按需分块拉取**：仅拉取差异分块轻量元数据并按差异主键 `IN (...)` 拉回真正不一致的完整行。
 - 接入 `reconciler.py`（哈希对账自愈同步接入 L1/L2 剪枝）、`routes/settings.py`（`compare_mode="hash_chunked"`）及 `CloudDbSyncTab.vue`（按钮升级为「哈希对比拉取」，展示跳过一致行、差异分块、耗时与差异置顶紧凑表）。
 - 实机验证：双库一致时 `bacterial`（2185 行）拉取 `0` 行耗时 `4.44s`，`viral`（3995 行）拉取 `0` 行耗时 `3.18s`，大幅节省 TiDB Serverless RU 与下行流量。
+
+### 2.12 `v2.7.83` — 升级三级索引驱动对比引擎（L0 单 RTT 水位快筛 + L1 增量窗口 + L2/L3 主键 Range Scan）
+- 背景：消除 `v2.7.82` 的两项瓶颈——每次对比无论是否变化仍做全表 `BIT_XOR` 扫描，以及 `MOD(CRC32(pk), N)` 无法命中主键索引且受 64 桶硬上限约束。
+- `src/backend/services/cloud_db/outbox_store.py`：新增 `load_hash_watermarks()` / `save_hash_watermarks()`，在 `cloud_sync_state` 持久化各表已核验水位 `(max_updated_at, total_cnt)` 与五元组指纹。
+- `src/backend/services/cloud_db/hash_diff_engine.py`：重构为全索引驱动三级引擎：
+  - **L0 索引水位快筛（单 RTT）**：单条 `UNION ALL` 查询每表 `(SELECT updated_at FROM tbl ORDER BY updated_at DESC LIMIT 1)`（TiDB `EXPLAIN` 实测走 `idx_sync_cursor` `Limit(1)` `estRows=1.00`）、`(SELECT COUNT(*) FROM tbl)` 与 `UTC_TIMESTAMP(6)`；仅在表结构变更或无历史水位时回退 `SHOW TABLES`，仅存在差异行需要回拉完整列时按需查询差异表 `information_schema.COLUMNS`。命中 4 重核验（本地生产主键集一致、总行数一致、最大 `updated_at` 一致、基线五元组指纹一致）时直接跳过，0 次全表扫描。
+  - **L1 时间索引增量窗口**：水位推进且云端总行数非减时，走 `WHERE updated_at >= since ORDER BY updated_at ASC LIMIT 1001` 仅拉取近期变更行元数据，并以 `saved_total + new_pks == cloud_total_cnt` 闭环校验，不满足时自动退回 L2 兜底。
+  - **L2/L3 有序主键区间 Range Scan**：按排序本地主键分位递归切分连续区间 `[low_pk, high_pk)`（最多 3 层 × 32 扇出 × 400 行叶区间，无 64 桶硬上限、覆盖千万级数据），子层聚合与 L3-a 元数据读取均严格命中主键 `TableRangeScan`，L3-b 按精确差异主键 `IN (...)` 拉取完整行。
+- `src/backend/services/cloud_db/reconciler.py`：`run_hash_reconciliation()` 统一接入 `evaluate_tables_with_three_tier_diff()`，自愈完成后自动回写最新核验水位，并兼容老测试桩自动回退。
+- `tests/test_cloud_db_hash_diff_engine.py`：新增 5 项索引感知测试，覆盖 L0 单 SQL 零扫描、L1 仅扫 2 行增量窗口、L2/L3 千行大表局部区间 Range Scan（`<=400` 行）、本地未推记录打破 L0 及 `reconciler` 自愈后二次零扫描。
+- TiDB Cloud 实机基准对比（双库一致状态，拉取 0 行）：
+  - `bacterial`（10 表、2185 行）：`v2.7.82` 全表哈希 `4.44s` → `v2.7.83` 热连接 L0 单 RTT **`0.45s`**（冷建连首轮 `2.92s`）；
+  - `viral`（15 表、3995 行）：`v2.7.82` 全表哈希 `3.18s` → `v2.7.83` 热连接 L0 单 RTT **`0.49s`**（冷建连首轮 `2.35s`）。
 
 ---
 

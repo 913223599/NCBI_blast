@@ -1788,3 +1788,47 @@ def get_entity_remote_version(
     if row is None:
         return 1
     return max(1, int(row[0] or 1))
+
+
+def load_hash_watermarks(
+    db_target: str,
+    *,
+    db_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """读取指定目标库各表上次哈希核验通过的水位与指纹快照。"""
+    target = _validate_target(db_target)
+    state_key = f"hash_verified_watermarks_json:{target}"
+    with closing(_open_conn(db_path)) as conn:
+        _create_tables_on_conn(conn)
+        row = conn.execute(
+            "SELECT state_value FROM cloud_sync_state WHERE state_key = ?",
+            (state_key,),
+        ).fetchone()
+    if row is None or not row[0]:
+        return {}
+    parsed = _decode_json_dict(row[0])
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(k): dict(v) for k, v in parsed.items() if isinstance(v, dict)}
+
+
+def save_hash_watermarks(
+    db_target: str,
+    watermarks: Dict[str, Dict[str, Any]],
+    *,
+    db_path: Optional[Union[str, Path]] = None,
+) -> None:
+    """持久化指定目标库各表已核验一致的索引水位与指纹快照。"""
+    target = _validate_target(db_target)
+    state_key = f"hash_verified_watermarks_json:{target}"
+    now = _utc_now_iso()
+    with closing(_open_conn(db_path)) as conn:
+        _create_tables_on_conn(conn)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO cloud_sync_state (state_key, state_value, updated_at)
+            VALUES (?, ?, ?)
+            """,
+            (state_key, json.dumps(watermarks, ensure_ascii=False), now),
+        )
+        conn.commit()

@@ -354,21 +354,10 @@ def run_hash_reconciliation(
     diff_buckets_total = 0
 
     try:
-        table_fingerprints: Optional[Dict[str, hash_diff_engine.HashFingerprint]] = None
         table_summaries: Optional[Dict[str, Tuple[int, str]]] = None
         columns_by_table: Dict[str, Set[str]] = {}
-        table_fingerprints, fp_missing, fp_cols = hash_diff_engine.probe_cloud_table_fingerprints(
-            conn_mgr, pid, table_list
-        )
-        if table_fingerprints is not None:
-            hash_pruning_enabled = True
-            missing_tables = fp_missing
-            columns_by_table = fp_cols
-        elif connection_factory is None:
-            table_summaries, missing_tables, columns_by_table = pull_engine._probe_cloud_table_summaries(
-                conn_mgr, table_list
-            )
-        missing_set = set(missing_tables)
+        three_tier_res: Optional[Dict[str, Any]] = None
+        saved_watermarks = outbox_store.load_hash_watermarks(pid, db_path=eff_strain_db)
 
         with closing(sqlite3.connect(eff_strain_db)) as strain_conn, closing(
             sqlite3.connect(eff_seq_db)
@@ -377,6 +366,24 @@ def run_hash_reconciliation(
             seq_conn.row_factory = sqlite3.Row
             strain_conn.execute("PRAGMA busy_timeout=5000")
             seq_conn.execute("PRAGMA busy_timeout=5000")
+
+            three_tier_res = hash_diff_engine.evaluate_tables_with_three_tier_diff(
+                conn_mgr,
+                strain_conn,
+                profile_id=pid,
+                table_list=table_list,
+                saved_watermarks=saved_watermarks,
+                prod_active_ids_by_table=None,
+            )
+            if three_tier_res is not None:
+                hash_pruning_enabled = True
+                missing_tables = list(three_tier_res["missing_tables"])
+                columns_by_table = {}
+            elif connection_factory is None:
+                table_summaries, missing_tables, columns_by_table = pull_engine._probe_cloud_table_summaries(
+                    conn_mgr, table_list
+                )
+            missing_set = set(missing_tables)
 
             for table_name in table_list:
                 if table_name in missing_set:
@@ -396,19 +403,9 @@ def run_hash_reconciliation(
                     }
                     continue
                 pk_col = str(SYNC_TABLE_REGISTRY[(pid, table_name)]["pk_col"])
-                baselines = _load_local_entity_baselines(
-                    strain_conn, db_target=pid, table_name=table_name
-                )
-                if table_fingerprints is not None:
-                    cloud_fp = table_fingerprints.get(table_name, (0, 0, 0, 0, 0))
-                    diff_info = hash_diff_engine.diff_table_with_chunked_hash(
-                        conn_mgr,
-                        table_name=table_name,
-                        pk_col=pk_col,
-                        cloud_fp=cloud_fp,
-                        baselines=baselines,
-                        prod_active_ids=None,
-                    )
+                if three_tier_res is not None:
+                    diff_info = three_tier_res["resolved_diffs"][table_name]
+                    c_ts, _c_tot = three_tier_res["cloud_watermarks"].get(table_name, ("", 0))
                     buckets_scanned_total += int(diff_info["buckets_scanned"])
                     diff_buckets_total += int(diff_info["diff_buckets"])
                     miss_ids = list(diff_info["cloud_only_ids"])
@@ -418,9 +415,9 @@ def run_hash_reconciliation(
                         "cloud_active_rows": int(diff_info["cloud_active_rows"]),
                         "cloud_deleted_rows": int(diff_info["cloud_deleted_rows"]),
                         "local_active_rows": int(diff_info["local_active_rows"]),
-                        "max_updated_at": "",
-                        "cloud_digest": f"crc32:{cloud_fp[0]}:{cloud_fp[2]}:{cloud_fp[3]:08x}",
-                        "local_digest": f"crc32:{diff_info['local_active_rows']}:{cloud_fp[2] if diff_info['matched'] else -1}",
+                        "max_updated_at": c_ts,
+                        "cloud_digest": f"{diff_info['compare_method']}:{diff_info['cloud_active_rows']}",
+                        "local_digest": f"{diff_info['compare_method']}:{diff_info['local_active_rows']}",
                         "compare_method": str(diff_info["compare_method"]),
                         "buckets_scanned": int(diff_info["buckets_scanned"]),
                         "diff_buckets": int(diff_info["diff_buckets"]),
@@ -431,6 +428,9 @@ def run_hash_reconciliation(
                         "healed_count": 0,
                     }
                 else:
+                    baselines = _load_local_entity_baselines(
+                        strain_conn, db_target=pid, table_name=table_name
+                    )
                     tbl_summary = table_summaries.get(table_name) if table_summaries is not None else None
                     if tbl_summary is not None and tbl_summary[0] == 0:
                         cloud_meta: List[Dict[str, Any]] = []
@@ -448,6 +448,10 @@ def run_hash_reconciliation(
                     | set(tbl_report["unpropagated_delete_ids"])
                 )
                 if auto_heal and drift_ids:
+                    if table_name not in columns_by_table and three_tier_res is not None:
+                        columns_by_table.update(
+                            hash_diff_engine.fetch_cloud_columns_for_tables(conn_mgr, [table_name])
+                        )
                     avail_cols = columns_by_table.get(table_name)
                     healed = _heal_table_drifts(
                         conn_mgr,
@@ -463,11 +467,26 @@ def run_hash_reconciliation(
                     total_healed_count += healed
                     if healed > 0:
                         healed_tables.append(table_name)
+                        if three_tier_res is not None and healed >= len(drift_ids):
+                            post_baselines = _load_local_entity_baselines(
+                                strain_conn, db_target=pid, table_name=table_name
+                            )
+                            post_fp = hash_diff_engine.compute_local_table_fingerprint(post_baselines)
+                            c_ts, c_tot = three_tier_res["cloud_watermarks"].get(table_name, ("", 0))
+                            if post_fp[0] + post_fp[1] == c_tot:
+                                three_tier_res["updated_watermarks"][table_name] = (
+                                    hash_diff_engine._make_watermark_record(c_ts, c_tot, post_fp)
+                                )
 
                 total_cloud_rows += int(tbl_report["cloud_active_rows"])
                 total_local_rows += int(tbl_report["local_active_rows"])
                 total_drift_count += int(tbl_report["drift_count"])
                 table_digests[table_name] = tbl_report
+
+        if three_tier_res is not None:
+            outbox_store.save_hash_watermarks(
+                pid, three_tier_res["updated_watermarks"], db_path=eff_strain_db
+            )
 
         if auto_heal and total_healed_count > 0:
             local_applier.refresh_pulled_entity_hashes(
