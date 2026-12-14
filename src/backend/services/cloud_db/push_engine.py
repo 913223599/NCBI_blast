@@ -87,6 +87,8 @@ _LARGE_PAYLOAD_TABLES: frozenset[str] = frozenset(
 
 _SINGLE_ROW_TABLES: frozenset[str] = frozenset({"freezers"})
 _BATCH_MAX_BYTES = 1_500_000
+_BULK_UPDATE_CHUNK_SIZE = 50
+_BULK_DELETE_CHUNK_SIZE = 80
 _CONNECTION_ERR_CODES: frozenset[int] = frozenset({0, 2003, 2006, 2013, 2055})
 _CONNECTION_ERR_CLASS_NAMES: frozenset[str] = frozenset(
     {
@@ -550,6 +552,51 @@ def _is_1062_duplicate_error(exc: Exception) -> bool:
     return "1062" in msg or "Duplicate entry" in msg
 
 
+def _is_table_missing_1146_error(exc: Exception) -> bool:
+    if exc.args and exc.args[0] == 1146:
+        return True
+    msg = str(exc)
+    return "1146" in msg or "doesn't exist" in msg
+
+
+def _is_column_missing_1054_error(exc: Exception) -> bool:
+    if exc.args and exc.args[0] == 1054:
+        return True
+    msg = str(exc)
+    return "1054" in msg or "Unknown column" in msg
+
+
+def _ensure_missing_schema_on_conn(
+    conn: Any,
+    profile_id: str,
+    table_name: str,
+    *,
+    is_missing_table: bool,
+) -> bool:
+    """在推送遇 1146/1054 时仅执行幂等 CREATE TABLE IF NOT EXISTS 或补列，绝不执行 DROP。"""
+    spec = next((s for s in get_tables_for_profile(profile_id) if s.name == table_name), None)
+    if spec is None:
+        return False
+    executed = False
+    with conn.cursor() as cursor:
+        if is_missing_table:
+            cursor.execute(spec.ddl)
+            executed = True
+        elif spec.column_migrations:
+            for col_name, col_def in spec.column_migrations:
+                try:
+                    cursor.execute(f"ALTER TABLE `{table_name}` ADD COLUMN `{col_name}` {col_def}")
+                    executed = True
+                except Exception as col_exc:
+                    if "1060" in str(col_exc) or "Duplicate column" in str(col_exc):
+                        continue
+                    raise
+    if executed:
+        conn.commit()
+        logger.info("云端推送自动幂等补齐缺失结构: %s.%s", profile_id, table_name)
+    return executed
+
+
 def _cursor_rows_to_dicts(cursor: Any, fallback_cols: Sequence[str]) -> List[Dict[str, Any]]:
     raw_rows = cursor.fetchall() or []
     desc = getattr(cursor, "description", None)
@@ -612,18 +659,18 @@ def _prefetch_batch_remote_rows(
     if not pk_values and not sec_values:
         return {}, {}
 
-    where_parts: List[str] = []
+    select_parts: List[str] = []
     params: List[Any] = []
     if pk_values:
         placeholders = ", ".join(["%s"] * len(pk_values))
-        where_parts.append(f"`{pk_col}` IN ({placeholders})")
+        select_parts.append(f"SELECT {col_sql} FROM `{table_name}` WHERE `{pk_col}` IN ({placeholders})")
         params.extend(pk_values)
     if sec_col and sec_values:
         placeholders = ", ".join(["%s"] * len(sec_values))
-        where_parts.append(f"`{sec_col}` IN ({placeholders})")
+        select_parts.append(f"SELECT {col_sql} FROM `{table_name}` WHERE `{sec_col}` IN ({placeholders})")
         params.extend(sec_values)
 
-    sql = f"SELECT {col_sql} FROM `{table_name}` WHERE {' OR '.join(where_parts)}"
+    sql = " UNION ".join(select_parts)
     cursor.execute(sql, tuple(params))
     rows = _cursor_rows_to_dicts(cursor, select_cols)
 
@@ -1314,6 +1361,263 @@ def _prepare_batch_items(
     return prepared, degraded_count, conflict_count
 
 
+def _fallback_process_rows(
+    cursor: Any,
+    items: Sequence[Dict[str, Any]],
+    remote_by_pk: Dict[str, Dict[str, Any]],
+    remote_by_sec: Dict[str, Dict[str, Any]],
+    *,
+    profile_id: str,
+    table_name: str,
+    pk_col: str,
+) -> Tuple[List[str], int, int, List[Tuple[Dict[str, Any], Dict[str, Any]]]]:
+    pushed_ids: List[str] = []
+    pushed_count = 0
+    idempotent_count = 0
+    conflicts: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    for item in items:
+        outcome, conflict_payload = _process_single_row(
+            cursor,
+            item,
+            remote_by_pk,
+            remote_by_sec,
+            profile_id=profile_id,
+            table_name=table_name,
+            pk_col=pk_col,
+        )
+        if outcome == "conflict" and conflict_payload is not None:
+            conflicts.append((item, conflict_payload))
+        else:
+            pushed_ids.extend(item["change_ids"])
+            pushed_count += 1
+            if outcome == "idempotent":
+                idempotent_count += 1
+    return pushed_ids, pushed_count, idempotent_count, conflicts
+
+
+def _execute_bulk_soft_delete_rows(
+    cursor: Any,
+    items: Sequence[Dict[str, Any]],
+    remote_by_pk: Dict[str, Dict[str, Any]],
+    remote_by_sec: Dict[str, Dict[str, Any]],
+    *,
+    profile_id: str,
+    table_name: str,
+    pk_col: str,
+) -> Tuple[List[str], int, int, List[Tuple[Dict[str, Any], Dict[str, Any]]]]:
+    """同批多条无冲突软删合并为单条批量 UPDATE，遇并发版本不符时回滚 SAVEPOINT 并回退逐行。"""
+    pushed_ids: List[str] = []
+    pushed_count = 0
+    idempotent_count = 0
+    conflicts: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    bulk_candidates: List[Dict[str, Any]] = []
+    fallback_items: List[Dict[str, Any]] = []
+
+    for item in items:
+        pk_val = item["pk_val"]
+        remote_row = remote_by_pk.get(pk_val)
+        if remote_row is None:
+            pushed_ids.extend(item["change_ids"])
+            pushed_count += 1
+            idempotent_count += 1
+            continue
+        remote_ver = int(remote_row.get("sync_version") or 1)
+        if item["expected_ver"] != remote_ver:
+            fallback_items.append(item)
+            continue
+        bulk_candidates.append(item)
+
+    if len(bulk_candidates) < 2:
+        fallback_items.extend(bulk_candidates)
+        bulk_candidates = []
+
+    sec_col = _SECONDARY_KEY_COL_BY_TABLE.get(table_name)
+    for start in range(0, len(bulk_candidates), _BULK_DELETE_CHUNK_SIZE):
+        chunk = bulk_candidates[start : start + _BULK_DELETE_CHUNK_SIZE]
+        case_parts: List[str] = []
+        where_parts: List[str] = []
+        params: List[Any] = []
+        for item in chunk:
+            pk_val = item["pk_val"]
+            deleted_at_val = _serialize_sql_param(item["norm_row"].get("deleted_at"))
+            case_parts.append("WHEN %s THEN COALESCE(%s, CURRENT_TIMESTAMP(3))")
+            params.extend([pk_val, deleted_at_val])
+        for item in chunk:
+            where_parts.append(f"(`{pk_col}` = %s AND `sync_version` = %s)")
+            params.extend([item["pk_val"], item["expected_ver"]])
+
+        sql = (
+            f"UPDATE `{table_name}` "
+            f"SET `deleted_at` = CASE `{pk_col}` {' '.join(case_parts)} END, "
+            "`sync_version` = `sync_version` + 1, "
+            "`updated_at` = CURRENT_TIMESTAMP(3) "
+            f"WHERE {' OR '.join(where_parts)}"
+        )
+        cursor.execute("SAVEPOINT sp_bulk_del")
+        try:
+            cursor.execute(sql, tuple(params))
+            if cursor.rowcount == len(chunk):
+                cursor.execute("RELEASE SAVEPOINT sp_bulk_del")
+                now_str = _utc_now_str()
+                for item in chunk:
+                    pk_val = item["pk_val"]
+                    remote_row = remote_by_pk[pk_val]
+                    if sec_col and remote_row.get(sec_col) is not None:
+                        remote_by_sec.pop(str(remote_row[sec_col]), None)
+                    updated_remote = dict(remote_row)
+                    updated_remote["deleted_at"] = _serialize_sql_param(item["norm_row"].get("deleted_at")) or now_str
+                    updated_remote["sync_version"] = int(remote_row.get("sync_version") or item["expected_ver"]) + 1
+                    if sec_col:
+                        updated_remote[sec_col] = None
+                    remote_by_pk[pk_val] = updated_remote
+                    pushed_ids.extend(item["change_ids"])
+                    pushed_count += 1
+                continue
+        except Exception as exc:
+            if not _is_1062_duplicate_error(exc):
+                cursor.execute("ROLLBACK TO SAVEPOINT sp_bulk_del")
+                cursor.execute("RELEASE SAVEPOINT sp_bulk_del")
+                raise
+        cursor.execute("ROLLBACK TO SAVEPOINT sp_bulk_del")
+        cursor.execute("RELEASE SAVEPOINT sp_bulk_del")
+        fallback_items.extend(chunk)
+
+    if fallback_items:
+        f_ids, f_push, f_idem, f_cnfs = _fallback_process_rows(
+            cursor, fallback_items, remote_by_pk, remote_by_sec,
+            profile_id=profile_id, table_name=table_name, pk_col=pk_col,
+        )
+        pushed_ids.extend(f_ids)
+        pushed_count += f_push
+        idempotent_count += f_idem
+        conflicts.extend(f_cnfs)
+
+    return pushed_ids, pushed_count, idempotent_count, conflicts
+
+
+def _execute_bulk_update_rows(
+    cursor: Any,
+    items: Sequence[Dict[str, Any]],
+    remote_by_pk: Dict[str, Dict[str, Any]],
+    remote_by_sec: Dict[str, Dict[str, Any]],
+    *,
+    profile_id: str,
+    table_name: str,
+    pk_col: str,
+) -> Tuple[List[str], int, int, List[Tuple[Dict[str, Any], Dict[str, Any]]]]:
+    """同批多条常规更新合并为单条 CASE WHEN UPDATE，并发或唯一键冲突时回滚 SAVEPOINT 并回退逐行。"""
+    physical_cols, _ = _TABLE_COLUMNS_CACHE[(profile_id, table_name)]
+    sec_col = _SECONDARY_KEY_COL_BY_TABLE.get(table_name)
+    groups: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
+    fallback_items: List[Dict[str, Any]] = []
+    seen_secs: Set[str] = set()
+
+    for item in items:
+        pk_val = item["pk_val"]
+        remote_row = remote_by_pk.get(pk_val)
+        if remote_row is None:
+            fallback_items.append(item)
+            continue
+        remote_deleted = remote_row.get("deleted_at") is not None
+        remote_ver = int(remote_row.get("sync_version") or 1)
+        sec_val = item.get("sec_val")
+        sec_conflict = remote_by_sec.get(sec_val) if sec_val else None
+        has_sec_conflict = bool(
+            sec_conflict is not None
+            and str(sec_conflict.get(pk_col) or "") != pk_val
+            and sec_conflict.get("deleted_at") is None
+        )
+        is_dup_sec = bool(sec_val and sec_val in seen_secs)
+        if remote_deleted or item["expected_ver"] != remote_ver or has_sec_conflict or is_dup_sec:
+            fallback_items.append(item)
+            continue
+        update_cols = tuple(
+            col
+            for col in physical_cols
+            if col != pk_col and col not in _SYSTEM_MANAGED_UPDATE_EXCLUDE and col in item["norm_row"]
+        )
+        if not update_cols:
+            fallback_items.append(item)
+            continue
+        if sec_val:
+            seen_secs.add(sec_val)
+        groups.setdefault(update_cols, []).append(item)
+
+    pushed_ids: List[str] = []
+    pushed_count = 0
+    idempotent_count = 0
+    conflicts: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+
+    for update_cols, group_items in groups.items():
+        if len(group_items) < 2:
+            fallback_items.extend(group_items)
+            continue
+        for start in range(0, len(group_items), _BULK_UPDATE_CHUNK_SIZE):
+            chunk = group_items[start : start + _BULK_UPDATE_CHUNK_SIZE]
+            set_clauses: List[str] = []
+            params: List[Any] = []
+            for col in update_cols:
+                when_parts: List[str] = []
+                for item in chunk:
+                    when_parts.append("WHEN %s THEN %s")
+                    params.extend([item["pk_val"], _serialize_sql_param(item["norm_row"][col])])
+                set_clauses.append(f"`{col}` = CASE `{pk_col}` {' '.join(when_parts)} END")
+            set_clauses.append("`sync_version` = `sync_version` + 1")
+            set_clauses.append("`updated_at` = CURRENT_TIMESTAMP(3)")
+
+            where_parts: List[str] = []
+            for item in chunk:
+                where_parts.append(f"(`{pk_col}` = %s AND `sync_version` = %s)")
+                params.extend([item["pk_val"], item["expected_ver"]])
+
+            sql = (
+                f"UPDATE `{table_name}` "
+                f"SET {', '.join(set_clauses)} "
+                f"WHERE {' OR '.join(where_parts)}"
+            )
+            cursor.execute("SAVEPOINT sp_bulk_upd")
+            try:
+                cursor.execute(sql, tuple(params))
+                if cursor.rowcount == len(chunk):
+                    cursor.execute("RELEASE SAVEPOINT sp_bulk_upd")
+                    for item in chunk:
+                        pk_val = item["pk_val"]
+                        remote_row = remote_by_pk[pk_val]
+                        if sec_col and remote_row.get(sec_col) is not None:
+                            remote_by_sec.pop(str(remote_row[sec_col]), None)
+                        new_remote = dict(remote_row)
+                        for col in update_cols:
+                            new_remote[col] = item["norm_row"][col]
+                        new_remote["sync_version"] = int(remote_row.get("sync_version") or item["expected_ver"]) + 1
+                        if sec_col and item.get("sec_val"):
+                            new_remote[sec_col] = item["sec_val"]
+                            remote_by_sec[item["sec_val"]] = new_remote
+                        remote_by_pk[pk_val] = new_remote
+                        pushed_ids.extend(item["change_ids"])
+                        pushed_count += 1
+                    continue
+            except Exception as exc:
+                if not _is_1062_duplicate_error(exc):
+                    cursor.execute("ROLLBACK TO SAVEPOINT sp_bulk_upd")
+                    cursor.execute("RELEASE SAVEPOINT sp_bulk_upd")
+                    raise
+            cursor.execute("ROLLBACK TO SAVEPOINT sp_bulk_upd")
+            cursor.execute("RELEASE SAVEPOINT sp_bulk_upd")
+            fallback_items.extend(chunk)
+
+    if fallback_items:
+        f_ids, f_push, f_idem, f_cnfs = _fallback_process_rows(
+            cursor, fallback_items, remote_by_pk, remote_by_sec,
+            profile_id=profile_id, table_name=table_name, pk_col=pk_col,
+        )
+        pushed_ids.extend(f_ids)
+        pushed_count += f_push
+        idempotent_count += f_idem
+        conflicts.extend(f_cnfs)
+
+    return pushed_ids, pushed_count, idempotent_count, conflicts
+
+
 def _run_batch_sql_phase(
     cursor: Any,
     prepared: Sequence[Dict[str, Any]],
@@ -1325,10 +1629,19 @@ def _run_batch_sql_phase(
     remote_by_pk, remote_by_sec = _prefetch_batch_remote_rows(
         cursor, profile_id, table_name, pk_col, prepared
     )
-    seq_items: List[Dict[str, Any]] = []
+    delete_items: List[Dict[str, Any]] = []
+    update_items: List[Dict[str, Any]] = []
+    sec_conflict_items: List[Dict[str, Any]] = []
     deferred_inserts: List[Dict[str, Any]] = []
+
     for item in prepared:
+        if item["is_delete"]:
+            delete_items.append(item)
+            continue
         pk_val = item["pk_val"]
+        if pk_val in remote_by_pk:
+            update_items.append(item)
+            continue
         sec_val = item.get("sec_val")
         sec_conflict = remote_by_sec.get(sec_val) if sec_val else None
         has_sec_conflict = bool(
@@ -1336,8 +1649,8 @@ def _run_batch_sql_phase(
             and str(sec_conflict.get(pk_col) or "") != pk_val
             and sec_conflict.get("deleted_at") is None
         )
-        if item["is_delete"] or pk_val in remote_by_pk or has_sec_conflict:
-            seq_items.append(item)
+        if has_sec_conflict:
+            sec_conflict_items.append(item)
         else:
             deferred_inserts.append(item)
 
@@ -1346,19 +1659,40 @@ def _run_batch_sql_phase(
     idempotent_count = 0
     conflicts: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
 
-    for item in seq_items:
-        outcome, conflict_payload = _process_single_row(
-            cursor, item, remote_by_pk, remote_by_sec,
+    # 1. 先执行同批软删（释放唯一键供后续同批新增/更新复用 T06）
+    if delete_items:
+        d_ids, d_push, d_idem, d_cnfs = _execute_bulk_soft_delete_rows(
+            cursor, delete_items, remote_by_pk, remote_by_sec,
             profile_id=profile_id, table_name=table_name, pk_col=pk_col,
         )
-        if outcome == "conflict" and conflict_payload is not None:
-            conflicts.append((item, conflict_payload))
-        else:
-            pushed_ids.extend(item["change_ids"])
-            pushed_count += 1
-            if outcome == "idempotent":
-                idempotent_count += 1
+        pushed_ids.extend(d_ids)
+        pushed_count += d_push
+        idempotent_count += d_idem
+        conflicts.extend(d_cnfs)
 
+    # 2. 执行已存在行更新（合并为单条 CASE WHEN UPDATE）
+    if update_items:
+        u_ids, u_push, u_idem, u_cnfs = _execute_bulk_update_rows(
+            cursor, update_items, remote_by_pk, remote_by_sec,
+            profile_id=profile_id, table_name=table_name, pk_col=pk_col,
+        )
+        pushed_ids.extend(u_ids)
+        pushed_count += u_push
+        idempotent_count += u_idem
+        conflicts.extend(u_cnfs)
+
+    # 3. 处理潜在二级键冲突项（可能在步骤 1 软删后已解除冲突）
+    if sec_conflict_items:
+        s_ids, s_push, s_idem, s_cnfs = _fallback_process_rows(
+            cursor, sec_conflict_items, remote_by_pk, remote_by_sec,
+            profile_id=profile_id, table_name=table_name, pk_col=pk_col,
+        )
+        pushed_ids.extend(s_ids)
+        pushed_count += s_push
+        idempotent_count += s_idem
+        conflicts.extend(s_cnfs)
+
+    # 4. 纯新增行批量 INSERT
     post_seq, bulk_items = _split_sequential_and_bulk_items(
         deferred_inserts, remote_by_pk, remote_by_sec, pk_col=pk_col
     )
@@ -1372,18 +1706,15 @@ def _run_batch_sql_phase(
         idempotent_count += blk_idem
         conflicts.extend(blk_cnfs)
 
-    for item in post_seq:
-        outcome, conflict_payload = _process_single_row(
-            cursor, item, remote_by_pk, remote_by_sec,
+    if post_seq:
+        p_ids, p_push, p_idem, p_cnfs = _fallback_process_rows(
+            cursor, post_seq, remote_by_pk, remote_by_sec,
             profile_id=profile_id, table_name=table_name, pk_col=pk_col,
         )
-        if outcome == "conflict" and conflict_payload is not None:
-            conflicts.append((item, conflict_payload))
-        else:
-            pushed_ids.extend(item["change_ids"])
-            pushed_count += 1
-            if outcome == "idempotent":
-                idempotent_count += 1
+        pushed_ids.extend(p_ids)
+        pushed_count += p_push
+        idempotent_count += p_idem
+        conflicts.extend(p_cnfs)
 
     return pushed_ids, pushed_count, idempotent_count, conflicts
 
@@ -1434,6 +1765,7 @@ def _execute_table_batch(
         return stats
 
     last_exc: Optional[Exception] = None
+    schema_healed = False
     for attempt in range(2):
         conn: Any = None
         try:
@@ -1447,8 +1779,19 @@ def _execute_table_batch(
         except Exception as exc:
             last_exc = exc
             is_conn_err = _is_connection_error(exc)
+            is_missing_tbl = _is_table_missing_1146_error(exc)
+            is_missing_col = _is_column_missing_1054_error(exc)
             logger.warning("云端推送批事务失败 (%s.%s, attempt=%d): %s", profile_id, table_name, attempt + 1, exc)
             _safe_rollback_conn(conn)
+            if (is_missing_tbl or is_missing_col) and not schema_healed and attempt == 0 and conn is not None:
+                schema_healed = True
+                try:
+                    if _ensure_missing_schema_on_conn(
+                        conn, profile_id, table_name, is_missing_table=is_missing_tbl
+                    ):
+                        continue
+                except Exception as heal_exc:
+                    logger.warning("自动补齐缺失云端表结构失败 (%s.%s): %s", profile_id, table_name, heal_exc)
             conn_mgr.reset_broken()
             if is_conn_err and attempt == 0:
                 continue
@@ -1518,7 +1861,7 @@ def _write_cloud_sync_run(
 def _table_batch_limit(table_name: str, requested_batch_size: int) -> int:
     if table_name in _SINGLE_ROW_TABLES:
         return 1
-    cap = 30 if table_name in _LARGE_PAYLOAD_TABLES else 100
+    cap = 50 if table_name in _LARGE_PAYLOAD_TABLES else 250
     return max(1, min(int(requested_batch_size), cap))
 
 
@@ -1707,7 +2050,7 @@ def push_outbox_to_cloud(
     dry_run: bool = True,
     bootstrap_snapshot: bool = False,
     retry_failed: bool = True,
-    batch_size: int = 100,
+    batch_size: int = 200,
     max_batches_per_conn: int = 200,
     max_conn_seconds: int = 180,
     strain_db_path: Optional[Union[str, Path]] = None,
@@ -1808,6 +2151,7 @@ def push_outbox_to_cloud(
             "failed_count": 0,
             "degraded_sequences": 0,
             "reconnect_count": 0,
+            "elapsed_sec": round(max(0.0, time.monotonic() - started_mono), 2),
             "table_breakdown": {},
             "conflicts": [],
         }
@@ -1941,6 +2285,7 @@ def push_outbox_to_cloud(
         "failed_count": totals["failed"],
         "degraded_sequences": totals["degraded"],
         "reconnect_count": conn_mgr.reconnect_count,
+        "elapsed_sec": round(max(0.0, time.monotonic() - started_mono), 2),
         "table_breakdown": table_breakdown,
         "conflicts": conflicts_out,
     }

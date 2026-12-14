@@ -190,6 +190,8 @@ class _InMemoryTiDB:
     def __init__(self, profile_id: str = "bacterial") -> None:
         self.profile_id = profile_id
         self.tables: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self.savepoints: Dict[str, Dict[str, Dict[str, Dict[str, Any]]]] = {}
+        self.missing_tables: Set[str] = set()
         self.sync_runs: List[Dict[str, Any]] = []
         self.executed_sqls: List[str] = []
         self.open_count = 0
@@ -285,6 +287,26 @@ class _MockCursor:
 
         if upper.startswith("USE "):
             return
+        if upper.startswith("SAVEPOINT "):
+            sp_name = stripped.split(None, 1)[1].strip().strip("`")
+            self._db.savepoints[sp_name] = copy.deepcopy(self._db.tables)
+            return
+        if upper.startswith("ROLLBACK TO SAVEPOINT "):
+            sp_name = stripped.split(None, 3)[3].strip().strip("`")
+            if sp_name in self._db.savepoints:
+                self._db.tables = copy.deepcopy(self._db.savepoints[sp_name])
+            return
+        if upper.startswith("RELEASE SAVEPOINT "):
+            sp_name = stripped.split(None, 2)[2].strip().strip("`")
+            self._db.savepoints.pop(sp_name, None)
+            return
+        if upper.startswith("CREATE TABLE "):
+            m_ct = re.search(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`([^`]+)`", stripped, re.IGNORECASE)
+            if m_ct:
+                tbl = m_ct.group(1)
+                self._db.missing_tables.discard(tbl)
+                self._db.tables.setdefault(tbl, {})
+            return
         if upper.startswith("SELECT "):
             self._handle_select(stripped, args)
             return
@@ -295,10 +317,37 @@ class _MockCursor:
             self._handle_update(stripped, args)
             return
 
+    def _check_table_exists(self, table_name: str) -> None:
+        if table_name in self._db.missing_tables:
+            exc = Exception(1146, f"Table '{self._db.profile_id}.{table_name}' doesn't exist")
+            exc.args = (1146, f"Table '{self._db.profile_id}.{table_name}' doesn't exist")
+            raise exc
+
     def _handle_select(self, sql: str, args: Tuple[Any, ...]) -> None:
+        union_parts = re.split(r"\s+UNION(?:\s+ALL)?\s+", sql, flags=re.IGNORECASE)
+        if len(union_parts) > 1:
+            arg_idx = 0
+            merged_rows: List[Tuple[Any, ...]] = []
+            seen_tuples: Set[Tuple[Any, ...]] = set()
+            final_desc: Optional[List[Tuple[Any, ...]]] = None
+            for part in union_parts:
+                ph_cnt = part.count("%s")
+                sub_args = args[arg_idx : arg_idx + ph_cnt]
+                arg_idx += ph_cnt
+                self._handle_select(part.strip(), sub_args)
+                final_desc = self.description
+                for r in self._rows:
+                    if r not in seen_tuples:
+                        seen_tuples.add(r)
+                        merged_rows.append(r)
+            self.description = final_desc
+            self._rows = merged_rows
+            return
+
         m = re.search(r"SELECT\s+(.+?)\s+FROM\s+`([^`]+)`(?:\s+WHERE\s+(.+))?$", sql, re.IGNORECASE | re.DOTALL)
         assert m, f"Unsupported SELECT: {sql}"
         cols_raw, table_name, where_clause = m.group(1), m.group(2), m.group(3)
+        self._check_table_exists(table_name)
         cols = [c.strip().strip("`") for c in cols_raw.split(",")]
         table_rows = list(self._db.tables.get(table_name, {}).values())
 
@@ -391,6 +440,15 @@ class _MockCursor:
         self.rowcount = len(staged)
 
     def _handle_update(self, sql: str, args: Tuple[Any, ...]) -> None:
+        bulk_m = re.search(
+            r"UPDATE\s+`([^`]+)`\s+SET\s+(.+?)\s+WHERE\s+(.+)$",
+            sql,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if bulk_m and " OR " in bulk_m.group(3).upper():
+            self._handle_bulk_update(bulk_m.group(1), bulk_m.group(2), bulk_m.group(3), args)
+            return
+
         m = re.search(
             r"UPDATE\s+`([^`]+)`\s+SET\s+(.+?)\s+WHERE\s+`([^`]+)`\s*=\s*%s\s+AND\s+`sync_version`\s*=\s*%s",
             sql,
@@ -398,6 +456,7 @@ class _MockCursor:
         )
         assert m, f"Unsupported UPDATE: {sql}"
         table_name, set_clause = m.group(1), m.group(2)
+        self._check_table_exists(table_name)
         assignments = [a.strip() for a in re.split(r",\s*(?=`[^`]+`\s*=)", set_clause)]
 
         arg_idx = 0
@@ -447,6 +506,84 @@ class _MockCursor:
 
         table_map[pk_val] = candidate
         self.rowcount = 1
+
+    def _handle_bulk_update(
+        self,
+        table_name: str,
+        set_clause: str,
+        where_clause: str,
+        args: Tuple[Any, ...],
+    ) -> None:
+        self._check_table_exists(table_name)
+        assignments = [a.strip() for a in re.split(r",\s*(?=`[^`]+`\s*=)", set_clause)]
+        arg_idx = 0
+        now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        per_pk_updates: Dict[str, Dict[str, Any]] = {}
+        const_updates: Dict[str, Any] = {}
+        bump_version = False
+
+        for assign in assignments:
+            lhs, rhs = [x.strip() for x in assign.split("=", 1)]
+            col = lhs.strip("`")
+            rhs_upper = rhs.upper()
+            if rhs_upper.startswith("CASE "):
+                when_clauses = re.findall(r"WHEN\s+%s\s+THEN\s+(COALESCE\(%s,\s*CURRENT_TIMESTAMP\(3\)\)|%s)", rhs, re.IGNORECASE)
+                for then_expr in when_clauses:
+                    pk_key = str(args[arg_idx])
+                    val = args[arg_idx + 1]
+                    arg_idx += 2
+                    if then_expr.upper().startswith("COALESCE"):
+                        val = val if val is not None else now_str
+                    per_pk_updates.setdefault(pk_key, {})[col] = val
+            elif rhs == "%s":
+                const_updates[col] = args[arg_idx]
+                arg_idx += 1
+            elif rhs_upper.startswith("COALESCE(%S"):
+                val = args[arg_idx]
+                arg_idx += 1
+                const_updates[col] = val if val is not None else now_str
+            elif rhs_upper == "NULL":
+                const_updates[col] = None
+            elif rhs_upper.startswith("CURRENT_TIMESTAMP"):
+                const_updates[col] = now_str
+            elif col == "sync_version" and "+ 1" in rhs_upper:
+                bump_version = True
+
+        or_parts = re.split(r"\s+OR\s+", where_clause, flags=re.IGNORECASE)
+        table_map = self._db.tables.setdefault(table_name, {})
+        sec_col = self._db._sec_col(table_name)
+        matched_count = 0
+        staged: Dict[str, Dict[str, Any]] = {}
+
+        for _ in or_parts:
+            pk_val = str(args[arg_idx])
+            expected_ver = int(args[arg_idx + 1])
+            arg_idx += 2
+            target = table_map.get(pk_val)
+            if target is None or int(target.get("sync_version", 1)) != expected_ver:
+                continue
+            cand = dict(target)
+            cand.update(const_updates)
+            cand.update(per_pk_updates.get(pk_val, {}))
+            if bump_version:
+                cand["sync_version"] = int(target.get("sync_version", 1)) + 1
+            cand = _compute_generated_fields(table_name, cand)
+            staged[pk_val] = cand
+            matched_count += 1
+
+        if sec_col:
+            merged_map = dict(table_map)
+            merged_map.update(staged)
+            seen_sec: Set[Any] = set()
+            for r in merged_map.values():
+                sv = r.get(sec_col)
+                if sv is not None:
+                    if sv in seen_sec:
+                        raise _MockIntegrityError(f"Duplicate entry '{sv}' for key '{sec_col}'")
+                    seen_sec.add(sv)
+
+        table_map.update(staged)
+        self.rowcount = matched_count
 
     def fetchall(self) -> List[Tuple[Any, ...]]:
         return list(self._rows)
@@ -1603,3 +1740,142 @@ def test_prefetch_uses_lightweight_columns_without_large_blobs(
         assert "metadata_json" not in select_head
         assert "`species`" not in select_head
         assert "`notes`" not in select_head
+
+
+def test_bulk_update_merges_multiple_existing_rows_into_single_sql(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同批多条常规更新应合并为单条 CASE WHEN UPDATE，避免 N 次串行网络 RTT。"""
+    from src.backend.services.cloud_db.push_engine import push_outbox_to_cloud
+
+    db = _InMemoryTiDB("bacterial")
+    outbox = _FakeOutboxStore()
+    for i in range(1, 21):
+        sid = f"b-upd-{i:03d}"
+        code = f"QDBA{i:04d}"
+        db.seed_row("bacterial_samples", {"id": sid, "sample_code": code, "species": "Old sp", "sync_version": 1})
+        outbox.items_by_target["bacterial"].append(
+            _outbox_item(
+                "bacterial",
+                "bacterial_samples",
+                sid,
+                {"id": sid, "sample_code": code, "species": f"New sp {i}"},
+                base_sync_version=1,
+            )
+        )
+    _install_mock_deps(monkeypatch, outbox, _FakeRowMapper())
+
+    res = push_outbox_to_cloud("bacterial", dry_run=False, connection_factory=db.connection_factory)
+    assert res["ok"] is True
+    assert res["pushed_count"] == 20
+    assert "elapsed_sec" in res
+    update_sqls = [s for s in db.executed_sqls if s.strip().upper().startswith("UPDATE `BACTERIAL_SAMPLES`")]
+    assert len(update_sqls) == 1
+    for i in range(1, 21):
+        row = db.tables["bacterial_samples"][f"b-upd-{i:03d}"]
+        assert row["species"] == f"New sp {i}"
+        assert row["sync_version"] == 2
+
+
+def test_bulk_update_falls_back_to_row_level_on_concurrent_version_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """批量 UPDATE 遇并发修改导致 rowcount 不足时，须通过 SAVEPOINT 回滚并回退逐行精准甄别冲突。"""
+    from src.backend.services.cloud_db.push_engine import push_outbox_to_cloud
+
+    db = _InMemoryTiDB("bacterial")
+    outbox = _FakeOutboxStore()
+    for i in range(1, 5):
+        sid = f"b-race-{i}"
+        code = f"QDBA90{i:02d}"
+        db.seed_row("bacterial_samples", {"id": sid, "sample_code": code, "species": "Init", "sync_version": 1})
+        outbox.items_by_target["bacterial"].append(
+            _outbox_item(
+                "bacterial",
+                "bacterial_samples",
+                sid,
+                {"id": sid, "sample_code": code, "species": f"Updated-{i}"},
+                base_sync_version=1,
+            )
+        )
+
+    injected = False
+
+    def _race_hook(sql: str, _args: Tuple[Any, ...], mem: _InMemoryTiDB) -> None:
+        nonlocal injected
+        if not injected and sql.strip().upper().startswith("UPDATE ") and "CASE " in sql.upper():
+            injected = True
+            # 模拟外部独立事务已提交 sync_version=2（不受当前事务 SAVEPOINT 回滚撤销）
+            mem.tables["bacterial_samples"]["b-race-2"]["sync_version"] = 2
+            for sp_snap in mem.savepoints.values():
+                if "bacterial_samples" in sp_snap and "b-race-2" in sp_snap["bacterial_samples"]:
+                    sp_snap["bacterial_samples"]["b-race-2"]["sync_version"] = 2
+
+    db.before_execute_hook = _race_hook
+    _install_mock_deps(monkeypatch, outbox, _FakeRowMapper())
+
+    res = push_outbox_to_cloud("bacterial", dry_run=False, connection_factory=db.connection_factory)
+    assert res["pushed_count"] == 3
+    assert res["conflict_count"] == 1
+    assert db.tables["bacterial_samples"]["b-race-1"]["species"] == "Updated-1"
+    assert db.tables["bacterial_samples"]["b-race-2"]["species"] == "Init"
+    assert db.tables["bacterial_samples"]["b-race-3"]["species"] == "Updated-3"
+    assert db.tables["bacterial_samples"]["b-race-4"]["species"] == "Updated-4"
+
+
+def test_bulk_soft_delete_merges_multiple_deletes_into_single_sql(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同批多条软删应合并为单条批量 UPDATE。"""
+    from src.backend.services.cloud_db.push_engine import push_outbox_to_cloud
+
+    db = _InMemoryTiDB("viral")
+    outbox = _FakeOutboxStore()
+    for i in range(1, 11):
+        wid = f"well-del-{i:03d}"
+        db.seed_row("matching_plate_wells", {"id": wid, "plate_id": "pl-1", "well_label": f"A{i}", "sync_version": 1})
+        outbox.items_by_target["viral"].append(
+            _outbox_item(
+                "viral",
+                "matching_plate_wells",
+                wid,
+                {"id": wid, "deleted_at": "2026-12-14 08:00:00"},
+                operation="delete",
+                base_sync_version=1,
+            )
+        )
+    _install_mock_deps(monkeypatch, outbox, _FakeRowMapper())
+
+    res = push_outbox_to_cloud("viral", dry_run=False, connection_factory=db.connection_factory)
+    assert res["ok"] is True
+    assert res["pushed_count"] == 10
+    del_sqls = [s for s in db.executed_sqls if s.strip().upper().startswith("UPDATE `MATCHING_PLATE_WELLS`")]
+    assert len(del_sqls) == 1
+    for i in range(1, 11):
+        assert db.tables["matching_plate_wells"][f"well-del-{i:03d}"]["deleted_at"] is not None
+
+
+def test_push_auto_creates_missing_table_on_1146_and_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """云端缺少新增同步表（1146）时，推送引擎应自动执行幂等 CREATE TABLE IF NOT EXISTS 并重试成功。"""
+    from src.backend.services.cloud_db.push_engine import push_outbox_to_cloud
+
+    db = _InMemoryTiDB("viral")
+    db.missing_tables.add("matching_plates")
+    outbox = _FakeOutboxStore()
+    outbox.items_by_target["viral"] = [
+        _outbox_item(
+            "viral",
+            "matching_plates",
+            "plate-1",
+            {"id": "plate-1", "panel_id": "pan-1", "plate_no": "P01", "host_name": "SMBS0001"},
+        )
+    ]
+    _install_mock_deps(monkeypatch, outbox, _FakeRowMapper())
+
+    res = push_outbox_to_cloud("viral", dry_run=False, connection_factory=db.connection_factory)
+    assert res["ok"] is True
+    assert res["pushed_count"] == 1
+    assert "plate-1" in db.tables["matching_plates"]
+    assert any("CREATE TABLE IF NOT EXISTS `matching_plates`" in s for s in db.executed_sqls)
