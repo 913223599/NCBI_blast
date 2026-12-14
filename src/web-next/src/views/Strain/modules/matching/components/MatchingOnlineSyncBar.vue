@@ -32,7 +32,6 @@ const selectedConnectorId = ref<string>('')
 const loadingConnectors = ref(false)
 const pushing = ref(false)
 const pulling = ref(false)
-const ensuringCols = ref(false)
 
 const matchingConnectors = computed(() =>
   connectors.value.filter(
@@ -97,36 +96,6 @@ function downloadWorkbook(includeData: boolean): void {
       : '已触发下载空白配型模板 (.xlsx)。',
     'success'
   )
-}
-
-async function handleEnsureRemoteColumns(): Promise<void> {
-  const conn = selectedConnector.value
-  if (!conn || pushing.value || pulling.value || ensuringCols.value) return
-  const bridge = getBridge() as unknown as Record<string, unknown>
-  if (typeof bridge.ensureRemoteMatchingColumns !== 'function') return
-  ensuringCols.value = true
-  try {
-    const fn = bridge.ensureRemoteMatchingColumns as (cid: string) => Promise<{
-      ok?: boolean
-      error?: string
-      message?: string
-      added_cells?: number
-    }>
-    const res = await fn(conn.id)
-    if (!res || res.ok === false || res.error) {
-      appStore.showNotification(
-        `远端补齐表头列失败: ${res?.message || res?.error || '未知错误'}`,
-        'error'
-      )
-      return
-    }
-    appStore.showNotification(
-      res.message || '已完成远端配型明细表头列核验',
-      (res.added_cells ?? 0) > 0 ? 'success' : 'info'
-    )
-  } finally {
-    ensuringCols.value = false
-  }
 }
 
 async function handlePushToRemote(forceOverwrite = false): Promise<void> {
@@ -352,7 +321,7 @@ onMounted(() => {
           type="button"
           class="wb-btn-primary"
           data-testid="push-matching-remote-btn"
-          :disabled="pushing || pulling || ensuringCols"
+          :disabled="pushing || pulling"
           @click="handlePushToRemote()"
         >
           {{ pushing ? '推送中...' : '推送到在线表格（明细+矩阵）' }}
@@ -361,20 +330,10 @@ onMounted(() => {
           type="button"
           class="wb-btn-outline"
           data-testid="pull-matching-remote-btn"
-          :disabled="pushing || pulling || ensuringCols"
+          :disabled="pushing || pulling"
           @click="handlePullFromRemote"
         >
           {{ pulling ? '拉取中...' : '从在线表格拉取同步' }}
-        </button>
-        <button
-          type="button"
-          class="wb-btn-outline"
-          data-testid="ensure-matching-cols-btn"
-          :disabled="pushing || pulling || ensuringCols"
-          title="仅为远端各配型明细表第 1 行补齐缺失的「表型标记」「读板时点」列，不改写业务数据行"
-          @click="handleEnsureRemoteColumns"
-        >
-          {{ ensuringCols ? '补列中...' : '补齐远端新列' }}
         </button>
         <button
           type="button"

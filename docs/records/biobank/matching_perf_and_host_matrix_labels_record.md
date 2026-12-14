@@ -1,7 +1,7 @@
-# 配型谱性能优化、双进化树、表型相似度推测与板读数 H/T 升级留档（v2.7.38 – v2.7.59）
+# 配型谱性能优化、双进化树、表型相似度推测与板读数 H/T 升级留档（v2.7.38 – v2.7.60）
 
 - **日期**：2026-12-14
-- **版本范围**：`v2.7.38` – `v2.7.59`（按每项问题递增 `0.0.1`）
+- **版本范围**：`v2.7.38` – `v2.7.60`（按每项问题递增 `0.0.1`）
 - **关联模块**：
   - `src/figure_studio/renderers/host_matrix_renderer.py`
   - `src/web-next/src/views/Strain/modules/matching/composables/useMatchingWorkspace.ts`
@@ -111,9 +111,9 @@
 - `biobank_connectors.py`：`SyncCommitRequest` 默认开启 `skip_unchanged_rows=True`，使手动同步与自动定时同步统一按增量执行。
 - `strain_sheet_normalizer.py`：`compute_normalized_fingerprint` 剥离空 `condition_patch`，保证旧版 17 列与新版 19 列空表型表的指纹等价，杜绝升级后误触发全量同步或推送假冲突。
 
-### 2.21 `v2.7.59` — 远端配型明细表无损预先构造扩展列（表型标记 / 读板时点）
-- `matching_sheet_sync.py`：新增 `ensure_remote_matching_columns`（兼容腾讯文档扫码直连与本地工作簿），自动识别所有配型明细表，按需扩容并仅在第 1 行写入缺失的 `表型标记`、`读板时点` 表头单元格，不碰业务数据行与备注列且多次执行幂等。
-- `biobank_connectors.py`、`biobankConnectors.ts`、`MatchingOnlineSyncBar.vue`：暴露 `POST /api/biobank/connectors/{connector_id}/ensure-matching-columns` 并在配型在线同步条新增「补齐远端新列」一键按钮。
+### 2.21 `v2.7.59` – `v2.7.60` — 远端配型明细表一次性无损预构造扩展列并精简常驻界面
+- `matching_sheet_sync.py`：提供幂等底层迁移工具函数 `ensure_remote_matching_columns`（兼容腾讯文档扫码直连与本地工作簿），自动识别所有配型明细表，按需扩容并仅在第 1 行写入缺失的 `表型标记`、`读板时点` 表头单元格，不碰业务数据行与备注列。
+- `v2.7.60`：因该补列为一次性结构平滑演进，移除前台在线同步条的常驻「补齐远端新列」按钮及独立 API 路由，保持工作台界面简洁（后续常规推送也会自动按需扩列与增量同步）。
 
 ---
 

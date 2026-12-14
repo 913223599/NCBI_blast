@@ -250,22 +250,6 @@ export interface PushMatchingSheetGroup {
   assay_count: number
 }
 
-export interface EnsureMatchingColumnsResult {
-  ok?: boolean
-  error_code?: string
-  error?: string
-  connector_id?: string
-  checked_sheets?: number
-  updated_sheets?: Array<{
-    sheet_name: string
-    added_columns: string[]
-    start_col: number
-  }>
-  skipped_sheets?: string[]
-  added_cells?: number
-  message?: string
-}
-
 export interface PushMatchingResult {
   ok?: boolean
   verified?: boolean
@@ -617,13 +601,6 @@ export const biobankConnectorsDomain = {
     return await apiPost<PushMatchingResult>(
       `/api/biobank/connectors/${encodeURIComponent(connectorId)}/push-matching`,
       payload ?? {}
-    )
-  },
-
-  async ensureRemoteMatchingColumns(connectorId: string): Promise<EnsureMatchingColumnsResult> {
-    return await apiPost<EnsureMatchingColumnsResult>(
-      `/api/biobank/connectors/${encodeURIComponent(connectorId)}/ensure-matching-columns`,
-      {}
     )
   },
 
