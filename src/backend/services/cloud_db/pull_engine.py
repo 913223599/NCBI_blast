@@ -12,12 +12,15 @@ TiDB Cloud 单集群双库（biobank_bacterial / biobank_viral）Phase 2B 只读
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import time
+import zlib
 from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from src.backend.services.cloud_db import local_applier, outbox_store, push_engine
 from src.backend.services.cloud_db.schema_registry import (
@@ -39,12 +42,98 @@ _LARGE_PULL_TABLES: frozenset[str] = frozenset(
 
 
 def _table_page_limit(table_name: str, requested_page_size: int) -> int:
-    req = max(1, min(int(requested_page_size), 200))
+    req = max(1, min(int(requested_page_size), 500))
     if table_name == "freezers":
-        return 1
+        return min(req, 10)
     if table_name in _LARGE_PULL_TABLES:
-        return min(req, 20)
+        return min(req, 50)
     return req
+
+
+def _parse_utc_ts(ts_text: str) -> Optional[datetime]:
+    cleaned = str(ts_text or "").strip().replace("T", " ").rstrip("Z")
+    if not cleaned:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(cleaned[:26], fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _is_max_ts_older_than_lookback(max_ts: str, last_cursor_ts: str, lookback_sec: int = 60) -> bool:
+    if not last_cursor_ts:
+        return False
+    if not max_ts:
+        return True
+    dt_max = _parse_utc_ts(max_ts)
+    dt_cur = _parse_utc_ts(last_cursor_ts)
+    if dt_max is None or dt_cur is None:
+        return False
+    return dt_max < (dt_cur - timedelta(seconds=lookback_sec))
+
+
+def _probe_cloud_table_summaries(
+    conn_mgr: Any,
+    table_list: Sequence[str],
+) -> Tuple[Optional[Dict[str, Tuple[int, str]]], List[str], Dict[str, Set[str]]]:
+    """通过 2 次轻量只读查询探测云端已存在表、各表实际列集合及 (行数, MAX(updated_at))，跳过空表/未变更表并隔离缺表缺列。"""
+    if not table_list:
+        return {}, [], {}
+    last_exc: Optional[Exception] = None
+    for attempt in range(2):
+        try:
+            conn = conn_mgr.acquire_for_batch()
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()"
+                )
+                col_rows = cursor.fetchall() or []
+            conn_mgr.mark_batch_used()
+
+            columns_by_table: Dict[str, Set[str]] = {}
+            for row in col_rows:
+                if row and len(row) >= 2 and row[0] and row[1]:
+                    columns_by_table.setdefault(str(row[0]), set()).add(str(row[1]))
+                elif row and len(row) == 1 and row[0]:
+                    # 兼容仅返回 TABLE_NAME 的简化测试桩
+                    columns_by_table.setdefault(str(row[0]), set())
+
+            existing_set = set(columns_by_table.keys())
+            missing = [t for t in table_list if t not in existing_set]
+            present = [t for t in table_list if t in existing_set]
+            if not present:
+                return {}, missing, columns_by_table
+
+            union_sql = " UNION ALL ".join(
+                f"SELECT '{tbl}' AS table_name, COUNT(*) AS row_count, MAX(`updated_at`) AS max_updated_at FROM `{tbl}`"
+                for tbl in present
+            )
+            with conn.cursor() as cursor:
+                cursor.execute(union_sql)
+                rows = cursor.fetchall() or []
+            conn_mgr.mark_batch_used()
+
+            summary: Dict[str, Tuple[int, str]] = {}
+            for row in rows:
+                if not row or len(row) < 3:
+                    continue
+                tname = str(row[0] or "")
+                cnt = int(row[1] or 0)
+                max_ts = local_applier.format_remote_ts(row[2]) if row[2] is not None else ""
+                if tname:
+                    summary[tname] = (cnt, max_ts)
+            return summary, missing, columns_by_table
+        except Exception as exc:
+            last_exc = exc
+            if push_engine._is_connection_error(exc) and attempt == 0:
+                conn_mgr.reset_broken()
+                continue
+            logger.debug("表级聚合摘要预探不可用，回退常规逐表分页拉取: %s", exc)
+            return None, [], {}
+    logger.debug("表级聚合摘要预探失败 (%s)，回退常规拉取", last_exc)
+    return None, [], {}
 
 
 def _emit_pull_progress(
@@ -124,8 +213,11 @@ def _build_page_query(
     page_ts: str,
     page_pk: str,
     page_size: int,
+    available_cols: Optional[Set[str]] = None,
 ) -> Tuple[str, Tuple[Any, ...], List[str]]:
     cols = push_engine._build_select_columns(profile_id, table_name)
+    if available_cols:
+        cols = [c for c in cols if c in available_cols]
     col_sql = ", ".join(f"`{c}`" for c in cols)
     if page_ts and page_pk:
         sql = (
@@ -149,6 +241,26 @@ def _build_page_query(
     return sql, (upper_bound_ts, page_size), cols
 
 
+def _decode_compressed_page_blob(blob: Any, pk_col: str) -> List[Dict[str, Any]]:
+    if blob is None:
+        return []
+    raw_bytes = bytes(blob)
+    if len(raw_bytes) <= 4:
+        return []
+    decompressed = zlib.decompress(raw_bytes[4:])
+    parsed = json.loads(decompressed.decode("utf-8"))
+    if not isinstance(parsed, list):
+        return []
+    rows = [item for item in parsed if isinstance(item, dict)]
+    rows.sort(
+        key=lambda r: (
+            local_applier.format_remote_ts(r.get("updated_at")),
+            str(r.get(pk_col) or ""),
+        )
+    )
+    return rows
+
+
 def _fetch_single_page(
     conn_mgr: Any,
     *,
@@ -160,6 +272,8 @@ def _fetch_single_page(
     page_ts: str,
     page_pk: str,
     page_size: int,
+    available_cols: Optional[Set[str]] = None,
+    use_page_compression: bool = False,
 ) -> List[Dict[str, Any]]:
     sql, params, cols = _build_page_query(
         profile_id=profile_id,
@@ -170,7 +284,27 @@ def _fetch_single_page(
         page_ts=page_ts,
         page_pk=page_pk,
         page_size=page_size,
+        available_cols=available_cols,
     )
+    if use_page_compression and cols:
+        kv_expr = ", ".join(f"'{c}', `{c}`" for c in cols)
+        comp_sql = f"SELECT COMPRESS(JSON_ARRAYAGG(JSON_OBJECT({kv_expr}))) FROM ({sql}) AS _p"
+        for attempt in range(2):
+            try:
+                conn = conn_mgr.acquire_for_batch()
+                with conn.cursor() as cursor:
+                    cursor.execute(comp_sql, params)
+                    comp_row = cursor.fetchone()
+                conn_mgr.mark_batch_used()
+                blob = comp_row[0] if comp_row else None
+                return _decode_compressed_page_blob(blob, pk_col)
+            except Exception as exc:
+                if push_engine._is_connection_error(exc) and attempt == 0:
+                    conn_mgr.reset_broken()
+                    continue
+                logger.debug("整页压缩拉取回退至常规分页 (%s.%s): %s", profile_id, table_name, exc)
+                break
+
     last_exc: Optional[Exception] = None
     for attempt in range(2):
         try:
@@ -200,6 +334,9 @@ def _pull_single_table(
     table_name: str,
     server_upper_bound: str,
     requested_page_size: int,
+    table_summary: Optional[Tuple[int, str]] = None,
+    available_cols: Optional[Set[str]] = None,
+    use_page_compression: bool = False,
 ) -> Dict[str, Any]:
     pk_col = str(SYNC_TABLE_REGISTRY[(profile_id, table_name)]["pk_col"])
     eff_page_size = _table_page_limit(table_name, requested_page_size)
@@ -219,6 +356,29 @@ def _pull_single_table(
     page_ts = cursor_state["in_flight_page_ts"]
     page_pk = cursor_state["in_flight_page_pk"]
 
+    # 若预探摘要表明云端为空表或最大更新时间严格早于回溯窗口且无断点续传，0 RTT 直接推进游标跳过
+    if table_summary is not None and not (page_ts and page_pk):
+        row_cnt, max_updated_ts = table_summary
+        if row_cnt == 0 or _is_max_ts_older_than_lookback(max_updated_ts, last_cursor_ts, lookback_sec=60):
+            outbox_store.commit_table_cursor_in_tx(
+                strain_conn,
+                device_id=device_id,
+                db_target=profile_id,
+                table_name=table_name,
+                final_cursor_ts=upper_bound,
+                final_cursor_pk=last_cursor_pk,
+                pulled_rows=0,
+            )
+            strain_conn.commit()
+            return {
+                "pulled": 0,
+                "deleted": 0,
+                "pages": 0,
+                "skipped": True,
+                "cursor_ts": upper_bound,
+                "cursor_pk": last_cursor_pk,
+            }
+
     tbl_pulled = 0
     tbl_deleted = 0
     pages = 0
@@ -234,6 +394,8 @@ def _pull_single_table(
             page_ts=page_ts,
             page_pk=page_pk,
             page_size=eff_page_size,
+            available_cols=available_cols,
+            use_page_compression=use_page_compression,
         )
         if not page_rows:
             break
@@ -268,7 +430,7 @@ def _pull_single_table(
         if len(page_rows) < eff_page_size:
             break
 
-    final_ts = page_ts if page_ts else upper_bound
+    final_ts = upper_bound if (not page_ts or upper_bound >= page_ts) else page_ts
     final_pk = page_pk if page_pk else last_cursor_pk
     outbox_store.commit_table_cursor_in_tx(
         strain_conn,
@@ -321,10 +483,11 @@ def pull_cloud_to_local(
     profile_id: str,
     *,
     target_mode: str = "shadow",
-    page_size: int = 200,
+    page_size: int = 500,
     reset_cursors: bool = False,
     max_batches_per_conn: int = 200,
     max_conn_seconds: int = 180,
+    use_table_summary_probe: Optional[bool] = None,
     strain_db_path: Optional[Union[str, Path]] = None,
     sequences_db_path: Optional[Union[str, Path]] = None,
     config_service: Optional[CloudDbConfigService] = None,
@@ -387,9 +550,27 @@ def pull_cloud_to_local(
     total_pulled = 0
     total_deleted = 0
     table_breakdown: Dict[str, Dict[str, Any]] = {}
+    missing_tables: List[str] = []
+    missing_columns: Dict[str, List[str]] = {}
+    skipped_tables: List[str] = []
+    pulled_tables: List[str] = []
+    enable_summary_probe = (
+        bool(use_table_summary_probe)
+        if use_table_summary_probe is not None
+        else (connection_factory is None)
+    )
+    use_page_compression = connection_factory is None
 
     try:
         server_upper_bound = _fetch_server_upper_bound(conn_mgr)
+        table_summaries: Optional[Dict[str, Tuple[int, str]]] = None
+        columns_by_table: Dict[str, Set[str]] = {}
+        if enable_summary_probe:
+            table_summaries, missing_tables, columns_by_table = _probe_cloud_table_summaries(
+                conn_mgr, table_list
+            )
+        missing_set = set(missing_tables)
+
         with closing(sqlite3.connect(eff_strain_db)) as strain_conn, closing(
             sqlite3.connect(eff_seq_db)
         ) as seq_conn:
@@ -399,6 +580,20 @@ def pull_cloud_to_local(
             seq_conn.execute("PRAGMA busy_timeout=5000")
 
             for idx, tbl in enumerate(table_list):
+                if tbl in missing_set:
+                    table_breakdown[tbl] = {
+                        "pulled": 0,
+                        "deleted": 0,
+                        "pages": 0,
+                        "missing_remote_table": True,
+                    }
+                    continue
+                avail_cols = columns_by_table.get(tbl)
+                if avail_cols:
+                    expected_cols = push_engine._build_select_columns(pid, tbl)
+                    miss_cols = [c for c in expected_cols if c not in avail_cols]
+                    if miss_cols:
+                        missing_columns[tbl] = miss_cols
                 _emit_pull_progress(
                     progress_callback,
                     profile_id=pid,
@@ -420,17 +615,27 @@ def pull_cloud_to_local(
                     table_name=tbl,
                     server_upper_bound=server_upper_bound,
                     requested_page_size=page_size,
+                    table_summary=(table_summaries.get(tbl) if table_summaries is not None else None),
+                    available_cols=(avail_cols if avail_cols else None),
+                    use_page_compression=use_page_compression,
                 )
-                total_pulled += int(tbl_res["pulled"])
+                tbl_pulled = int(tbl_res["pulled"])
+                total_pulled += tbl_pulled
                 total_deleted += int(tbl_res["deleted"])
+                if tbl_res.get("skipped"):
+                    skipped_tables.append(tbl)
+                if tbl_pulled > 0:
+                    pulled_tables.append(tbl)
                 table_breakdown[tbl] = tbl_res
 
-        local_applier.refresh_pulled_entity_hashes(
-            pid,
-            strain_db_path=eff_strain_db,
-            sequences_db_path=eff_seq_db,
-            outbox_db_path=eff_strain_db,
-        )
+        if pulled_tables:
+            local_applier.refresh_pulled_entity_hashes(
+                pid,
+                strain_db_path=eff_strain_db,
+                sequences_db_path=eff_seq_db,
+                outbox_db_path=eff_strain_db,
+                only_tables=pulled_tables,
+            )
     except Exception as exc:
         logger.warning("云端拉取中途失败 (%s, mode=%s): %s", pid, mode, exc)
         _emit_pull_progress(
@@ -481,6 +686,10 @@ def pull_cloud_to_local(
         "pulled_count": total_pulled,
         "deleted_count": total_deleted,
         "reconnect_count": conn_mgr.reconnect_count,
+        "elapsed_sec": round(max(0.0, time.monotonic() - started_mono), 2),
+        "missing_tables": missing_tables,
+        "missing_columns": missing_columns,
+        "skipped_tables": skipped_tables,
         "table_breakdown": table_breakdown,
     }
     outbox_store.save_last_pull_summary(pid, result, db_path=eff_strain_db)

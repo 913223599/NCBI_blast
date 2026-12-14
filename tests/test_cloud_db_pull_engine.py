@@ -48,6 +48,8 @@ class _InMemoryPullTiDB:
         self.profile_id = profile_id
         self.server_now = server_now
         self.tables: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self.missing_tables: set[str] = set()
+        self.missing_columns: Dict[str, set[str]] = {}
         self.executed_sqls: List[str] = []
         self.executed_queries: List[Tuple[str, Tuple[Any, ...]]] = []
         self.open_count = 0
@@ -101,6 +103,39 @@ class _MockReadCursor:
         if "CURRENT_TIMESTAMP(3)" in upper:
             self._rows = [(self._db.server_now,)]
             self.description = [("server_now",)]
+            return
+
+        if "INFORMATION_SCHEMA.COLUMNS" in upper or "INFORMATION_SCHEMA.TABLES" in upper:
+            from src.backend.services.cloud_db import push_engine
+
+            col_rows: List[Tuple[Any, ...]] = []
+            for tbl in push_engine._PUSH_ORDER_BY_PROFILE[self._db.profile_id]:
+                if tbl in self._db.missing_tables:
+                    continue
+                cols = push_engine._build_select_columns(self._db.profile_id, tbl)
+                omitted = self._db.missing_columns.get(tbl, set())
+                for c in cols:
+                    if c not in omitted:
+                        col_rows.append((tbl, c))
+            self._rows = col_rows
+            self.description = [("TABLE_NAME",), ("COLUMN_NAME",)]
+            return
+
+        if "COUNT(*)" in upper and "MAX(`UPDATED_AT`)" in upper:
+            import re
+
+            summary_rows: List[Tuple[Any, ...]] = []
+            for part in re.split(r"\s+UNION\s+ALL\s+", stripped, flags=re.IGNORECASE):
+                m_sum = re.search(r"FROM\s+`([^`]+)`", part, re.IGNORECASE)
+                if not m_sum:
+                    continue
+                tname = m_sum.group(1)
+                trows = list(self._db.tables.get(tname, {}).values())
+                cnt = len(trows)
+                max_ts = max((_norm_ts(r.get("updated_at")) for r in trows), default=None) if cnt else None
+                summary_rows.append((tname, cnt, max_ts))
+            self._rows = summary_rows
+            self.description = [("table_name",), ("row_count",), ("max_updated_at",)]
             return
 
         self._handle_table_select(stripped, args)
@@ -955,3 +990,107 @@ def test_pull_emits_progress_callbacks_and_segmented_reconnect(tmp_path: Path) -
     assert stages[-1] == "done"
     assert events[-1]["percent"] == 100
     assert events[-1]["pulled_count"] == 5
+
+
+def test_pull_summary_probe_skips_empty_unchanged_and_missing_tables(tmp_path: Path) -> None:
+    """启用表级聚合摘要预探时：缺失表安全跳过不报错、空表/未变动表 0 次分页 SELECT、且增量 0 拉取跳过哈希重算。"""
+    from unittest.mock import patch
+    from src.backend.services.cloud_db import local_applier
+    from src.backend.services.cloud_db.pull_engine import pull_cloud_to_local
+
+    db = _InMemoryPullTiDB("viral", server_now="2026-12-08 02:00:00.000")
+    db.missing_tables.update({"matching_plates", "matching_plate_wells"})
+    _seed_sample_row(
+        db,
+        target="viral",
+        sample_id="v-fast-1",
+        sample_code="HJPV0001",
+        updated_at="2026-12-08 01:00:00.000",
+    )
+
+    strain_db = tmp_path / "fast_strain.db"
+    seq_db = tmp_path / "fast_seq.db"
+
+    res1 = pull_cloud_to_local(
+        "viral",
+        target_mode="shadow",
+        use_table_summary_probe=True,
+        strain_db_path=strain_db,
+        sequences_db_path=seq_db,
+        connection_factory=db.connection_factory,
+    )
+    assert res1["ok"] is True
+    assert res1["pulled_count"] == 1
+    assert set(res1["missing_tables"]) == {"matching_plates", "matching_plate_wells"}
+    assert "viral_samples" not in res1["skipped_tables"]
+    assert "phage_host_assays" in res1["skipped_tables"]
+    assert "elapsed_sec" in res1
+    # 空表不应发出任何分页 SELECT
+    page_selects = [s for s in db.executed_sqls if "ORDER BY `updated_at`" in s]
+    assert len(page_selects) == 1
+    assert "FROM `viral_samples`" in page_selects[0]
+
+    # 第二次增量拉取（云端无任何更新，server_now 前进 10 分钟）：所有表均跳过，0 次分页查询且不触发本地全库哈希重算
+    db.server_now = "2026-12-08 02:10:00.000"
+    db.executed_sqls.clear()
+    with patch.object(local_applier, "refresh_pulled_entity_hashes", wraps=local_applier.refresh_pulled_entity_hashes) as spy_hash:
+        res2 = pull_cloud_to_local(
+            "viral",
+            target_mode="shadow",
+            use_table_summary_probe=True,
+            strain_db_path=strain_db,
+            sequences_db_path=seq_db,
+            connection_factory=db.connection_factory,
+        )
+    assert res2["ok"] is True
+    assert res2["pulled_count"] == 0
+    assert [s for s in db.executed_sqls if "ORDER BY `updated_at`" in s] == []
+    assert spy_hash.call_count == 0
+
+
+def test_pull_handles_missing_columns_and_decodes_compressed_page_in_order(tmp_path: Path) -> None:
+    """云端旧表缺少新增列时自动过滤投影不报 1054，且整页压缩 BLOB 解压后严格按 (updated_at, pk) 排序。"""
+    import struct
+    import zlib
+    from src.backend.services.cloud_db.pull_engine import (
+        _decode_compressed_page_blob,
+        pull_cloud_to_local,
+    )
+
+    db = _InMemoryPullTiDB("viral", server_now="2026-12-08 03:00:00.000")
+    db.missing_columns["matching_panels"] = {"experiment_code", "dish_shape"}
+    db.seed_row(
+        "matching_panels",
+        {
+            "id": "pan-old-1",
+            "name": "旧版配型面板",
+            "assay_method": "spot",
+            "default_metric": "lysis_score",
+            "updated_at": "2026-12-08 02:30:00.000",
+        },
+    )
+
+    res = pull_cloud_to_local(
+        "viral",
+        target_mode="shadow",
+        use_table_summary_probe=True,
+        strain_db_path=tmp_path / "col_strain.db",
+        sequences_db_path=tmp_path / "col_seq.db",
+        connection_factory=db.connection_factory,
+    )
+    assert res["ok"] is True
+    assert res["pulled_count"] == 1
+    assert "experiment_code" in res["missing_columns"].get("matching_panels", [])
+    panel_sqls = [s for s in db.executed_sqls if "FROM `matching_panels`" in s and "ORDER BY" in s]
+    assert panel_sqls and "`experiment_code`" not in panel_sqls[0]
+
+    # 验证整页压缩解码与乱序行严格排序
+    unsorted_rows = [
+        {"id": "b", "updated_at": "2026-12-08 02:00:00.000"},
+        {"id": "a", "updated_at": "2026-12-08 02:00:00.000"},
+        {"id": "c", "updated_at": "2026-12-08 01:00:00.000"},
+    ]
+    raw_json = json.dumps(unsorted_rows).encode("utf-8")
+    blob = struct.pack("<I", len(raw_json)) + zlib.compress(raw_json)
+    decoded = _decode_compressed_page_blob(blob, "id")
+    assert [r["id"] for r in decoded] == ["c", "a", "b"]

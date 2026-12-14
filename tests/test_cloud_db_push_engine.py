@@ -1879,3 +1879,29 @@ def test_push_auto_creates_missing_table_on_1146_and_retries(
     assert res["pushed_count"] == 1
     assert "plate-1" in db.tables["matching_plates"]
     assert any("CREATE TABLE IF NOT EXISTS `matching_plates`" in s for s in db.executed_sqls)
+
+
+def test_encode_wire_param_compresses_large_json_and_text() -> None:
+    """大 JSON 与大文本载荷在允许压缩时自动转为 MySQL UNCOMPRESS 字节包，小字段保持原样。"""
+    import struct
+    import zlib
+    from src.backend.services.cloud_db.push_engine import _encode_wire_param
+
+    short_expr, short_val = _encode_wire_param("notes", "short", allow_compress=True)
+    assert short_expr == "%s"
+    assert short_val == "short"
+
+    large_json = json.dumps({"slots": [{"slot": i, "code": "SMBS0001"} for i in range(120)]})
+    expr_json, packed_json = _encode_wire_param("structure_json", large_json, allow_compress=True)
+    assert "UNCOMPRESS(%s)" in expr_json and "AS JSON" in expr_json
+    assert isinstance(packed_json, bytes)
+    raw_len = struct.unpack("<I", packed_json[:4])[0]
+    restored = zlib.decompress(packed_json[4:]).decode("utf-8")
+    assert raw_len == len(large_json.encode("utf-8"))
+    assert restored == large_json
+    assert len(packed_json) < len(large_json.encode("utf-8")) * 0.3
+
+    large_seq = "ATCG" * 1000
+    expr_txt, packed_txt = _encode_wire_param("sequence_text", large_seq, allow_compress=True)
+    assert "UNCOMPRESS(%s)" in expr_txt and "AS JSON" not in expr_txt
+    assert zlib.decompress(packed_txt[4:]).decode("utf-8") == large_seq

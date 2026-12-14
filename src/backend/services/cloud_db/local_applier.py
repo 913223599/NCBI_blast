@@ -1207,9 +1207,15 @@ def refresh_pulled_entity_hashes(
     strain_db_path: Union[str, Path],
     sequences_db_path: Union[str, Path],
     outbox_db_path: Optional[Union[str, Path]] = None,
+    only_tables: Optional[Sequence[str]] = None,
 ) -> int:
     """在拉取全部表落地后按本地提取结果回填 cloud_sync_entity_versions.payload_hash 以防 0 乒乓。"""
     target = str(db_target or "").strip().lower()
+    table_filter: Optional[Set[str]] = None
+    if only_tables is not None:
+        table_filter = {str(t).strip() for t in only_tables if str(t).strip()}
+        if not table_filter:
+            return 0
     rows_by_table = row_mapper.extract_local_rows_for_target(
         target,
         strain_db_path=strain_db_path,
@@ -1217,6 +1223,8 @@ def refresh_pulled_entity_hashes(
     )
     entries: List[Tuple[str, str, str]] = []
     for tbl, tbl_rows in rows_by_table.items():
+        if table_filter is not None and tbl not in table_filter:
+            continue
         spec = SYNC_TABLE_REGISTRY.get((target, tbl))
         pk_col = str(spec["pk_col"]) if spec else "id"
         for item in tbl_rows:

@@ -18,8 +18,10 @@ import json
 import logging
 import re
 import ssl
+import struct
 import sys
 import time
+import zlib
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
@@ -89,6 +91,7 @@ _SINGLE_ROW_TABLES: frozenset[str] = frozenset({"freezers"})
 _BATCH_MAX_BYTES = 1_500_000
 _BULK_UPDATE_CHUNK_SIZE = 50
 _BULK_DELETE_CHUNK_SIZE = 80
+_COMPRESS_WIRE_MIN_BYTES = 2048
 _CONNECTION_ERR_CODES: frozenset[int] = frozenset({0, 2003, 2006, 2013, 2055})
 _CONNECTION_ERR_CLASS_NAMES: frozenset[str] = frozenset(
     {
@@ -493,6 +496,23 @@ def _serialize_sql_param(value: Any) -> Any:
     if isinstance(value, (dict, list)):
         return json.dumps(value, ensure_ascii=False)
     return value
+
+
+def _encode_wire_param(col_name: str, value: Any, *, allow_compress: bool) -> Tuple[str, Any]:
+    """对大文本/大 JSON 字段透明应用 MySQL COMPRESS/UNCOMPRESS 协议压缩，大幅降低跨境上行耗时。"""
+    serialized = _serialize_sql_param(value)
+    if not allow_compress or not isinstance(serialized, str):
+        return "%s", serialized
+    raw_bytes = serialized.encode("utf-8")
+    if len(raw_bytes) < _COMPRESS_WIRE_MIN_BYTES:
+        return "%s", serialized
+    compressed = zlib.compress(raw_bytes, level=6)
+    if len(compressed) + 4 >= int(len(raw_bytes) * 0.85):
+        return "%s", serialized
+    packed = struct.pack("<I", len(raw_bytes)) + compressed
+    if col_name.endswith("_json"):
+        return "CAST(CAST(UNCOMPRESS(%s) AS CHAR CHARACTER SET utf8mb4) AS JSON)", packed
+    return "CAST(UNCOMPRESS(%s) AS CHAR CHARACTER SET utf8mb4)", packed
 
 
 def _normalize_compare_value(col_name: str, value: Any) -> Any:
@@ -906,6 +926,7 @@ def _execute_update_existing(
     table_name: str,
     pk_col: str,
     is_revive: bool,
+    allow_compress: bool = False,
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
     pk_val = item["pk_val"]
     norm_row = item["norm_row"]
@@ -916,8 +937,12 @@ def _execute_update_existing(
         if col != pk_col and col not in _SYSTEM_MANAGED_UPDATE_EXCLUDE and col in norm_row
     ]
 
-    set_clauses = [f"`{col}` = %s" for col in update_cols]
-    params: List[Any] = [_serialize_sql_param(norm_row[col]) for col in update_cols]
+    set_clauses: List[str] = []
+    params: List[Any] = []
+    for col in update_cols:
+        expr, param_val = _encode_wire_param(col, norm_row[col], allow_compress=allow_compress)
+        set_clauses.append(f"`{col}` = {expr}")
+        params.append(param_val)
     if is_revive:
         set_clauses.append("`deleted_at` = NULL")
     set_clauses.append("`sync_version` = `sync_version` + 1")
@@ -968,6 +993,7 @@ def _handle_existing_remote_row(
     profile_id: str,
     table_name: str,
     pk_col: str,
+    allow_compress: bool = False,
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
     pk_val = item["pk_val"]
     remote_deleted = remote_row.get("deleted_at") is not None
@@ -1002,6 +1028,7 @@ def _handle_existing_remote_row(
         table_name=table_name,
         pk_col=pk_col,
         is_revive=is_revive,
+        allow_compress=allow_compress,
     )
 
 
@@ -1082,6 +1109,7 @@ def _execute_bulk_insert_rows(
     profile_id: str,
     table_name: str,
     pk_col: str,
+    allow_compress: bool = False,
 ) -> Tuple[List[str], int, List[Tuple[Dict[str, Any], Dict[str, Any]]]]:
     """纯新增行合并单条多行 INSERT，若遇 1062 并发撞键则回退逐行甄别。"""
     physical_cols, _ = _TABLE_COLUMNS_CACHE[(profile_id, table_name)]
@@ -1096,18 +1124,23 @@ def _execute_bulk_insert_rows(
         and (col == "sync_version" or col in present_cols)
     ]
     insert_cols_sql = ", ".join([f"`{c}`" for c in data_cols] + ["`created_at`", "`updated_at`"])
-    row_placeholders = f"({', '.join(['%s'] * len(data_cols) + ['CURRENT_TIMESTAMP(3)', 'CURRENT_TIMESTAMP(3)'])})"
-    values_sql = ", ".join([row_placeholders] * len(items))
-    sql = f"INSERT INTO `{table_name}` ({insert_cols_sql}) VALUES {values_sql}"
-
+    row_sql_parts: List[str] = []
     params: List[Any] = []
     for item in items:
         norm_row = item["norm_row"]
+        col_exprs: List[str] = []
         for col in data_cols:
             if col == "sync_version":
+                col_exprs.append("%s")
                 params.append(max(1, int(norm_row.get("sync_version") or 1)))
             else:
-                params.append(_serialize_sql_param(norm_row.get(col)))
+                expr, pval = _encode_wire_param(col, norm_row.get(col), allow_compress=allow_compress)
+                col_exprs.append(expr)
+                params.append(pval)
+        col_exprs.extend(["CURRENT_TIMESTAMP(3)", "CURRENT_TIMESTAMP(3)"])
+        row_sql_parts.append(f"({', '.join(col_exprs)})")
+    values_sql = ", ".join(row_sql_parts)
+    sql = f"INSERT INTO `{table_name}` ({insert_cols_sql}) VALUES {values_sql}"
 
     try:
         cursor.execute(sql, tuple(params))
@@ -1186,6 +1219,7 @@ def _handle_insert_row(
     profile_id: str,
     table_name: str,
     pk_col: str,
+    allow_compress: bool = False,
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
     norm_row = item["norm_row"]
     physical_cols, _ = _TABLE_COLUMNS_CACHE[(profile_id, table_name)]
@@ -1203,8 +1237,9 @@ def _handle_insert_row(
             continue
         if col in norm_row:
             insert_cols.append(f"`{col}`")
-            placeholders.append("%s")
-            params.append(_serialize_sql_param(norm_row[col]))
+            expr, pval = _encode_wire_param(col, norm_row[col], allow_compress=allow_compress)
+            placeholders.append(expr)
+            params.append(pval)
 
     insert_cols.extend(["`created_at`", "`updated_at`"])
     placeholders.extend(["CURRENT_TIMESTAMP(3)", "CURRENT_TIMESTAMP(3)"])
@@ -1238,6 +1273,7 @@ def _process_single_row(
     profile_id: str,
     table_name: str,
     pk_col: str,
+    allow_compress: bool = False,
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
     if item["is_delete"]:
         return _handle_soft_delete_row(
@@ -1280,6 +1316,7 @@ def _process_single_row(
             profile_id=profile_id,
             table_name=table_name,
             pk_col=pk_col,
+            allow_compress=allow_compress,
         )
 
     return _handle_insert_row(
@@ -1290,6 +1327,7 @@ def _process_single_row(
         profile_id=profile_id,
         table_name=table_name,
         pk_col=pk_col,
+        allow_compress=allow_compress,
     )
 
 
@@ -1370,6 +1408,7 @@ def _fallback_process_rows(
     profile_id: str,
     table_name: str,
     pk_col: str,
+    allow_compress: bool = False,
 ) -> Tuple[List[str], int, int, List[Tuple[Dict[str, Any], Dict[str, Any]]]]:
     pushed_ids: List[str] = []
     pushed_count = 0
@@ -1384,6 +1423,7 @@ def _fallback_process_rows(
             profile_id=profile_id,
             table_name=table_name,
             pk_col=pk_col,
+            allow_compress=allow_compress,
         )
         if outcome == "conflict" and conflict_payload is not None:
             conflicts.append((item, conflict_payload))
@@ -1404,6 +1444,7 @@ def _execute_bulk_soft_delete_rows(
     profile_id: str,
     table_name: str,
     pk_col: str,
+    allow_compress: bool = False,
 ) -> Tuple[List[str], int, int, List[Tuple[Dict[str, Any], Dict[str, Any]]]]:
     """同批多条无冲突软删合并为单条批量 UPDATE，遇并发版本不符时回滚 SAVEPOINT 并回退逐行。"""
     pushed_ids: List[str] = []
@@ -1486,6 +1527,7 @@ def _execute_bulk_soft_delete_rows(
         f_ids, f_push, f_idem, f_cnfs = _fallback_process_rows(
             cursor, fallback_items, remote_by_pk, remote_by_sec,
             profile_id=profile_id, table_name=table_name, pk_col=pk_col,
+            allow_compress=allow_compress,
         )
         pushed_ids.extend(f_ids)
         pushed_count += f_push
@@ -1504,6 +1546,7 @@ def _execute_bulk_update_rows(
     profile_id: str,
     table_name: str,
     pk_col: str,
+    allow_compress: bool = False,
 ) -> Tuple[List[str], int, int, List[Tuple[Dict[str, Any], Dict[str, Any]]]]:
     """同批多条常规更新合并为单条 CASE WHEN UPDATE，并发或唯一键冲突时回滚 SAVEPOINT 并回退逐行。"""
     physical_cols, _ = _TABLE_COLUMNS_CACHE[(profile_id, table_name)]
@@ -1559,8 +1602,9 @@ def _execute_bulk_update_rows(
             for col in update_cols:
                 when_parts: List[str] = []
                 for item in chunk:
-                    when_parts.append("WHEN %s THEN %s")
-                    params.extend([item["pk_val"], _serialize_sql_param(item["norm_row"][col])])
+                    expr, pval = _encode_wire_param(col, item["norm_row"][col], allow_compress=allow_compress)
+                    when_parts.append(f"WHEN %s THEN {expr}")
+                    params.extend([item["pk_val"], pval])
                 set_clauses.append(f"`{col}` = CASE `{pk_col}` {' '.join(when_parts)} END")
             set_clauses.append("`sync_version` = `sync_version` + 1")
             set_clauses.append("`updated_at` = CURRENT_TIMESTAMP(3)")
@@ -1609,6 +1653,7 @@ def _execute_bulk_update_rows(
         f_ids, f_push, f_idem, f_cnfs = _fallback_process_rows(
             cursor, fallback_items, remote_by_pk, remote_by_sec,
             profile_id=profile_id, table_name=table_name, pk_col=pk_col,
+            allow_compress=allow_compress,
         )
         pushed_ids.extend(f_ids)
         pushed_count += f_push
@@ -1625,6 +1670,7 @@ def _run_batch_sql_phase(
     profile_id: str,
     table_name: str,
     pk_col: str,
+    allow_compress: bool = False,
 ) -> Tuple[List[str], int, int, List[Tuple[Dict[str, Any], Dict[str, Any]]]]:
     remote_by_pk, remote_by_sec = _prefetch_batch_remote_rows(
         cursor, profile_id, table_name, pk_col, prepared
@@ -1675,6 +1721,7 @@ def _run_batch_sql_phase(
         u_ids, u_push, u_idem, u_cnfs = _execute_bulk_update_rows(
             cursor, update_items, remote_by_pk, remote_by_sec,
             profile_id=profile_id, table_name=table_name, pk_col=pk_col,
+            allow_compress=allow_compress,
         )
         pushed_ids.extend(u_ids)
         pushed_count += u_push
@@ -1686,6 +1733,7 @@ def _run_batch_sql_phase(
         s_ids, s_push, s_idem, s_cnfs = _fallback_process_rows(
             cursor, sec_conflict_items, remote_by_pk, remote_by_sec,
             profile_id=profile_id, table_name=table_name, pk_col=pk_col,
+            allow_compress=allow_compress,
         )
         pushed_ids.extend(s_ids)
         pushed_count += s_push
@@ -1700,6 +1748,7 @@ def _run_batch_sql_phase(
         blk_ids, blk_idem, blk_cnfs = _execute_bulk_insert_rows(
             cursor, bulk_items, remote_by_pk, remote_by_sec,
             profile_id=profile_id, table_name=table_name, pk_col=pk_col,
+            allow_compress=allow_compress,
         )
         pushed_ids.extend(blk_ids)
         pushed_count += len(bulk_items) - len(blk_cnfs)
@@ -1710,6 +1759,7 @@ def _run_batch_sql_phase(
         p_ids, p_push, p_idem, p_cnfs = _fallback_process_rows(
             cursor, post_seq, remote_by_pk, remote_by_sec,
             profile_id=profile_id, table_name=table_name, pk_col=pk_col,
+            allow_compress=allow_compress,
         )
         pushed_ids.extend(p_ids)
         pushed_count += p_push
@@ -1770,9 +1820,15 @@ def _execute_table_batch(
         conn: Any = None
         try:
             conn = conn_mgr.acquire_for_batch()
+            allow_compress = conn_mgr.connection_factory is None
             with conn.cursor() as cursor:
                 pushed_ids, batch_pushed, batch_idem, batch_cnfs = _run_batch_sql_phase(
-                    cursor, prepared, profile_id=profile_id, table_name=table_name, pk_col=pk_col
+                    cursor,
+                    prepared,
+                    profile_id=profile_id,
+                    table_name=table_name,
+                    pk_col=pk_col,
+                    allow_compress=allow_compress,
                 )
             conn.commit()
             conn_mgr.mark_batch_used()

@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 67 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 68 份子文档）。
 
 ## 目录结构
 
@@ -86,6 +86,7 @@ docs/
 - [records/engineering/frontend_build_settings_record.md](records/engineering/frontend_build_settings_record.md) — 系统设置新增「前端构建更新」：LAN 静态目录解析、本机重建前端与日志回显留档
 - [records/engineering/desktop_data_dir_record.md](records/engineering/desktop_data_dir_record.md) — 桌面端数据目录迁到用户数据区（修复便携版重启丢数据）与「本地数据存储」诊断卡留档
 - [records/engineering/post_v2_7_25_audit_and_fixes_record.md](records/engineering/post_v2_7_25_audit_and_fixes_record.md) — v2.7.25 之后 22 个提交全栈安全、数据一致性、云同步与规范整改留档（v2.7.26 – v2.7.37）
+- [records/engineering/local_db_recognition_and_tidb_perf_record.md](records/engineering/local_db_recognition_and_tidb_perf_record.md) — 本地数据库（CheckV/ICTV VMR）识别修复与 TiDB 云数据库读写提速留档（v2.7.68 – v2.7.71）
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 

@@ -14,12 +14,13 @@ from __future__ import annotations
 import hashlib
 import logging
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
-from src.backend.services.cloud_db import local_applier, outbox_store, push_engine
+from src.backend.services.cloud_db import local_applier, outbox_store, pull_engine, push_engine
 from src.backend.services.cloud_db.schema_registry import (
     SYNC_TABLE_REGISTRY,
     get_tables_for_profile,
@@ -264,10 +265,13 @@ def _heal_table_drifts(
     table_name: str,
     pk_col: str,
     drift_ids: Sequence[str],
+    available_cols: Optional[Set[str]] = None,
 ) -> int:
     if not drift_ids:
         return 0
     cols = push_engine._build_select_columns(profile_id, table_name)
+    if available_cols:
+        cols = [c for c in cols if c in available_cols]
     col_sql = ", ".join(f"`{c}`" for c in cols)
     healed_total = 0
 
@@ -311,6 +315,7 @@ def run_hash_reconciliation(
     pid = str(profile_id or "").strip().lower()
     get_tables_for_profile(pid)
     mode = str(target_mode or "shadow").strip().lower()
+    started_mono = time.monotonic()
 
     eff_strain_db, eff_seq_db = local_applier.resolve_target_db_paths(
         mode,
@@ -342,8 +347,18 @@ def run_hash_reconciliation(
     total_local_rows = 0
     total_drift_count = 0
     total_healed_count = 0
+    missing_tables: List[str] = []
+    healed_tables: List[str] = []
 
     try:
+        table_summaries: Optional[Dict[str, Tuple[int, str]]] = None
+        columns_by_table: Dict[str, Set[str]] = {}
+        if connection_factory is None:
+            table_summaries, missing_tables, columns_by_table = pull_engine._probe_cloud_table_summaries(
+                conn_mgr, table_list
+            )
+        missing_set = set(missing_tables)
+
         with closing(sqlite3.connect(eff_strain_db)) as strain_conn, closing(
             sqlite3.connect(eff_seq_db)
         ) as seq_conn:
@@ -353,10 +368,30 @@ def run_hash_reconciliation(
             seq_conn.execute("PRAGMA busy_timeout=5000")
 
             for table_name in table_list:
+                if table_name in missing_set:
+                    table_digests[table_name] = {
+                        "cloud_active_rows": 0,
+                        "cloud_deleted_rows": 0,
+                        "local_active_rows": 0,
+                        "max_updated_at": "",
+                        "cloud_digest": "",
+                        "local_digest": "",
+                        "missing_local_ids": [],
+                        "stale_version_ids": [],
+                        "unpropagated_delete_ids": [],
+                        "drift_count": 0,
+                        "healed_count": 0,
+                        "missing_remote_table": True,
+                    }
+                    continue
                 pk_col = str(SYNC_TABLE_REGISTRY[(pid, table_name)]["pk_col"])
-                cloud_meta = _scan_cloud_table_metadata(
-                    conn_mgr, table_name=table_name, pk_col=pk_col
-                )
+                tbl_summary = table_summaries.get(table_name) if table_summaries is not None else None
+                if tbl_summary is not None and tbl_summary[0] == 0:
+                    cloud_meta: List[Dict[str, Any]] = []
+                else:
+                    cloud_meta = _scan_cloud_table_metadata(
+                        conn_mgr, table_name=table_name, pk_col=pk_col
+                    )
                 baselines = _load_local_entity_baselines(
                     strain_conn, db_target=pid, table_name=table_name
                 )
@@ -370,6 +405,7 @@ def run_hash_reconciliation(
                     | set(tbl_report["unpropagated_delete_ids"])
                 )
                 if auto_heal and drift_ids:
+                    avail_cols = columns_by_table.get(table_name)
                     healed = _heal_table_drifts(
                         conn_mgr,
                         strain_conn,
@@ -378,9 +414,12 @@ def run_hash_reconciliation(
                         table_name=table_name,
                         pk_col=pk_col,
                         drift_ids=drift_ids,
+                        available_cols=(avail_cols if avail_cols else None),
                     )
                     tbl_report["healed_count"] = healed
                     total_healed_count += healed
+                    if healed > 0:
+                        healed_tables.append(table_name)
 
                 total_cloud_rows += int(tbl_report["cloud_active_rows"])
                 total_local_rows += int(tbl_report["local_active_rows"])
@@ -393,6 +432,7 @@ def run_hash_reconciliation(
                 strain_db_path=eff_strain_db,
                 sequences_db_path=eff_seq_db,
                 outbox_db_path=eff_strain_db,
+                only_tables=healed_tables or None,
             )
     except Exception as exc:
         logger.warning("全量哈希对账失败 (%s, mode=%s): %s", pid, mode, exc)
@@ -426,6 +466,8 @@ def run_hash_reconciliation(
         "drift_count": total_drift_count,
         "healed_count": total_healed_count,
         "reconnect_count": conn_mgr.reconnect_count,
+        "elapsed_sec": round(max(0.0, time.monotonic() - started_mono), 2),
+        "missing_tables": missing_tables,
         "table_digests": table_digests,
         "checked_at": _utc_now_iso(),
     }
