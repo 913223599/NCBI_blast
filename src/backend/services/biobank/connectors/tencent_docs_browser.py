@@ -27,6 +27,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from src.core.http_guard import validate_http_url
 from src.utils.headless_browser_manager import (
@@ -673,10 +674,21 @@ def parse_xlsx_workbook_sheets(
     return [(meta, ds) for meta, ds, _ in parse_xlsx_workbook_sheets_indexed(xlsx_path, source_url=source_url)]
 
 
+def _is_allowed_tencent_docs_host(hostname: str) -> bool:
+    host = (hostname or "").strip().lower().rstrip(".")
+    return host == "docs.qq.com" or host.endswith(".docs.qq.com")
+
+
 def _resolve_target_doc_url(config: Dict[str, Any]) -> str:
     raw_url = str(config.get("doc_url") or "").strip()
     if raw_url:
-        return validate_http_url(raw_url, allowed_schemes=("http", "https"))
+        validated = validate_http_url(raw_url, allowed_schemes=("https",))
+        parsed = urlparse(validated)
+        if not _is_allowed_tencent_docs_host(parsed.hostname or ""):
+            raise ValueError(
+                f"仅允许访问腾讯文档域名（docs.qq.com / *.docs.qq.com），拒绝目标地址: {parsed.hostname or raw_url}"
+            )
+        return validated
     file_id = str(config.get("file_id") or "").strip()
     if file_id:
         doc_type = "smartsheet" if str(config.get("doc_type") or "").strip() == "smartsheet" else "sheet"
@@ -1057,22 +1069,48 @@ class TencentDocsBrowserConnector(BaseDocConnector):
             "shared_session": True,
         }
 
-    def get_remote_login_session(self, session_id: str, *, client_id: str = "") -> Dict[str, Any]:
+    @staticmethod
+    def _assert_remote_session_access(
+        entry: Dict[str, Any],
+        *,
+        client_id: str = "",
+        connector_id: str = "",
+    ) -> None:
+        owner_client = str(entry.get("client_id") or "").strip()
+        req_client = str(client_id or "").strip()
+        if owner_client and req_client != owner_client:
+            raise PermissionError("该扫码会话属于其他客户端，请重新发起")
+        owner_conn = str(entry.get("connector_id") or "").strip()
+        req_conn = str(connector_id or "").strip()
+        if owner_conn and req_conn and req_conn != owner_conn:
+            raise PermissionError("该扫码会话不属于当前连接器")
+
+    def get_remote_login_session(
+        self,
+        session_id: str,
+        *,
+        client_id: str = "",
+        connector_id: str = "",
+    ) -> Dict[str, Any]:
         with _REMOTE_LOGIN_LOCK:
             entry = _REMOTE_LOGIN_SESSIONS.get(session_id)
         if entry is None:
             raise LookupError("扫码会话不存在或已过期，请重新发起")
-        if entry.get("client_id") and client_id and entry["client_id"] != client_id:
-            raise PermissionError("该扫码会话属于其他客户端，请重新发起")
+        self._assert_remote_session_access(entry, client_id=client_id, connector_id=connector_id)
         return self._public_login_session(entry)
 
-    def cancel_remote_login_session(self, session_id: str, *, client_id: str = "") -> Dict[str, Any]:
+    def cancel_remote_login_session(
+        self,
+        session_id: str,
+        *,
+        client_id: str = "",
+        connector_id: str = "",
+    ) -> Dict[str, Any]:
         with _REMOTE_LOGIN_LOCK:
             entry = _REMOTE_LOGIN_SESSIONS.get(session_id)
             if entry is None:
                 raise LookupError("扫码会话不存在或已过期")
-            if entry.get("client_id") and client_id and entry["client_id"] != client_id:
-                raise PermissionError("该扫码会话属于其他客户端")
+            self._assert_remote_session_access(entry, client_id=client_id, connector_id=connector_id)
             entry["cancel_requested"] = True
             if entry.get("status") in {"starting", "waiting_scan"}:
                 entry["status"] = "cancelled"
@@ -1086,14 +1124,14 @@ class TencentDocsBrowserConnector(BaseDocConnector):
         x_ratio: float,
         y_ratio: float,
         client_id: str = "",
+        connector_id: str = "",
     ) -> Dict[str, Any]:
         """已扫码后的页面（账号/企业选择、二次确认）允许远程按坐标点选。"""
         with _REMOTE_LOGIN_LOCK:
             entry = _REMOTE_LOGIN_SESSIONS.get(session_id)
             if entry is None:
                 raise LookupError("扫码会话不存在或已过期")
-            if entry.get("client_id") and client_id and entry["client_id"] != client_id:
-                raise PermissionError("该扫码会话属于其他客户端")
+            self._assert_remote_session_access(entry, client_id=client_id, connector_id=connector_id)
             if entry.get("status") in {"success", "expired", "cancelled", "error"}:
                 raise ValueError("当前扫码会话已结束")
             entry["pending_click"] = {

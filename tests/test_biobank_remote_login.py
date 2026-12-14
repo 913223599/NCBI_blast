@@ -226,3 +226,111 @@ def test_page_has_scanned_text_detects_wechat_confirmation(tmp_path: Path) -> No
 
     connector = tdb.TencentDocsBrowserConnector(profiles_root=tmp_path / "profiles")
     assert connector._page_has_scanned_text(FakePage()) is True
+
+
+def test_remote_login_rejects_non_tencent_docs_urls(monkeypatch, tmp_path: Path) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from src.backend.routes import biobank_connectors as routes
+    from src.backend.services.biobank.connectors import tencent_docs_browser as tdb
+
+    for bad_url in (
+        "http://127.0.0.1:8765/",
+        "http://localhost:8765/api/settings/frontend-build",
+        "http://192.168.1.10/admin",
+        "https://evil.example.com/sheet/DExampleSheetId0001",
+        "https://docs.qq.com.evil.com/sheet/DExampleSheetId0001",
+    ):
+        with pytest.raises(ValueError):
+            tdb._resolve_target_doc_url({"doc_url": bad_url})
+
+    assert tdb._resolve_target_doc_url(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"}
+    ).startswith("https://docs.qq.com/")
+    assert tdb._resolve_target_doc_url(
+        {"doc_url": "https://saas.docs.qq.com/smartsheet/DExampleSheetId0001"}
+    ).startswith("https://saas.docs.qq.com/")
+
+    class FakePipeline:
+        def get_connector(self, connector_id: str):
+            return {"id": connector_id, "config": {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"}}
+
+    monkeypatch.setattr(routes, "_get_sync_pipeline", lambda: FakePipeline())
+    app = FastAPI()
+    app.include_router(routes.router)
+    client = TestClient(app)
+
+    resp = client.post(
+        "/api/biobank/connectors/conn_1/login-session",
+        json={"doc_url": "http://127.0.0.1:8765/", "wait_timeout_sec": 120},
+        headers={"X-Client-ID": "client_a"},
+    )
+    assert resp.status_code == 400
+
+
+def test_remote_login_rejects_empty_client_id_and_mismatched_connector(tmp_path: Path) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from src.backend.routes import biobank_connectors as routes
+    from src.backend.services.biobank.connectors import tencent_docs_browser as tdb
+
+    connector = tdb.TencentDocsBrowserConnector(profiles_root=tmp_path / "profiles")
+    session_id = "login_test_auth_guard"
+    now = time.time()
+    with tdb._REMOTE_LOGIN_LOCK:
+        tdb._REMOTE_LOGIN_SESSIONS[session_id] = {
+            "session_id": session_id,
+            "connector_id": "conn_1",
+            "client_id": "client_a",
+            "profile_name": "default",
+            "status": "scanned",
+            "message": "请选择账号",
+            "qr_data_url": "",
+            "page_shot": "data:image/jpeg;base64,AAAA",
+            "page_size": {"width": 1280, "height": 720},
+            "scanned": True,
+            "pending_click": None,
+            "created_at": now,
+            "expires_at": now + 180,
+            "wait_timeout_sec": 180,
+            "cancel_requested": False,
+            "thread": None,
+        }
+    try:
+        # 省略 client_id 不可绕过归属校验
+        with pytest.raises(PermissionError):
+            connector.get_remote_login_session(session_id, client_id="", connector_id="conn_1")
+        with pytest.raises(PermissionError):
+            connector.queue_remote_login_click(session_id, x_ratio=0.5, y_ratio=0.5, client_id="", connector_id="conn_1")
+        with pytest.raises(PermissionError):
+            connector.cancel_remote_login_session(session_id, client_id="", connector_id="conn_1")
+
+        # 跨连接器访问不可越权
+        with pytest.raises(PermissionError):
+            connector.get_remote_login_session(session_id, client_id="client_a", connector_id="conn_other")
+
+        app = FastAPI()
+        app.include_router(routes.router)
+        client = TestClient(app)
+
+        assert client.get(f"/api/biobank/connectors/conn_1/login-session/{session_id}").status_code == 403
+        assert (
+            client.post(
+                f"/api/biobank/connectors/conn_1/login-session/{session_id}/click",
+                json={"x_ratio": 0.5, "y_ratio": 0.5},
+            ).status_code
+            == 403
+        )
+        assert client.delete(f"/api/biobank/connectors/conn_1/login-session/{session_id}").status_code == 403
+        assert (
+            client.get(
+                f"/api/biobank/connectors/conn_other/login-session/{session_id}",
+                headers={"X-Client-ID": "client_a"},
+            ).status_code
+            == 403
+        )
+    finally:
+        _cleanup_session(session_id)
+

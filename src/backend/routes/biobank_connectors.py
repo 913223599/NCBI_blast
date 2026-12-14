@@ -564,11 +564,13 @@ async def get_browser_login_session(
     session_id: str,
     x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
 ) -> Dict[str, Any]:
-    del connector_id  # 会话本身已绑定连接器，路径参数仅用于前端语义
     browser_conn = TencentDocsBrowserConnector()
     try:
         session = await run_in_threadpool(
-            browser_conn.get_remote_login_session, session_id, client_id=x_client_id or ""
+            browser_conn.get_remote_login_session,
+            session_id,
+            client_id=x_client_id or "",
+            connector_id=connector_id,
         )
         return {"ok": True, "session": session}
     except PermissionError as exc:
@@ -588,7 +590,6 @@ async def click_browser_login_session(
     x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
 ) -> Dict[str, Any]:
     """扫码后的账号/企业选择页：按相对坐标远程点选。"""
-    del connector_id
     browser_conn = TencentDocsBrowserConnector()
     try:
         session = await run_in_threadpool(
@@ -597,6 +598,7 @@ async def click_browser_login_session(
             x_ratio=req.x_ratio,
             y_ratio=req.y_ratio,
             client_id=x_client_id or "",
+            connector_id=connector_id,
         )
         return {"ok": True, "session": session}
     except PermissionError as exc:
@@ -614,11 +616,13 @@ async def cancel_browser_login_session(
     session_id: str,
     x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
 ) -> Dict[str, Any]:
-    del connector_id
     browser_conn = TencentDocsBrowserConnector()
     try:
         session = await run_in_threadpool(
-            browser_conn.cancel_remote_login_session, session_id, client_id=x_client_id or ""
+            browser_conn.cancel_remote_login_session,
+            session_id,
+            client_id=x_client_id or "",
+            connector_id=connector_id,
         )
         return {"ok": True, "session": session}
     except PermissionError as exc:
