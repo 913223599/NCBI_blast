@@ -466,6 +466,14 @@ def test_sangon_scan_dedup_history_and_pagination():
 
 def test_mail_inbox_browser_and_fetcher_dedup():
     """验证邮件收件箱浏览器与 MailFetcher 的 Message-ID 去重、only_new 过滤和服务端翻页"""
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+
+    base_dt = datetime.now(timezone.utc) - timedelta(days=1)
+    d1 = format_datetime(base_dt)
+    d2 = format_datetime(base_dt + timedelta(minutes=1))
+    d3 = format_datetime(base_dt + timedelta(hours=1))
+    d4 = format_datetime(base_dt + timedelta(hours=2))
     fasta1 = ">seq1\nATGC\n"
     fasta2 = ">seq2\nGGGG\n"
     fasta3 = ">seq3\nCCCC\n"
@@ -474,7 +482,7 @@ def test_mail_inbox_browser_and_fetcher_dedup():
             "yssw_service@163.com",
             "拼接批次 A",
             message_id="<dup-msg@163.com>",
-            date_str="Wed, 11 Nov 2026 08:00:00 +0800",
+            date_str=d1,
             attachments=[("a.fasta", fasta1)],
         ),
         # 同 Message-ID 重复投递
@@ -482,21 +490,21 @@ def test_mail_inbox_browser_and_fetcher_dedup():
             "yssw_service@163.com",
             "拼接批次 A",
             message_id="<dup-msg@163.com>",
-            date_str="Wed, 11 Nov 2026 08:01:00 +0800",
+            date_str=d2,
             attachments=[("a.fasta", fasta1)],
         ),
         _make_mime_mail(
             "yssw_service@163.com",
             "拼接批次 B",
             message_id="<msg-b@163.com>",
-            date_str="Wed, 11 Nov 2026 09:00:00 +0800",
+            date_str=d3,
             attachments=[("b.fasta", fasta2)],
         ),
         _make_mime_mail(
             "yssw_service@163.com",
             "拼接批次 C",
             message_id="<msg-c@163.com>",
-            date_str="Wed, 11 Nov 2026 10:00:00 +0800",
+            date_str=d4,
             attachments=[("c.fasta", fasta3)],
         ),
     ]

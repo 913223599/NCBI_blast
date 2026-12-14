@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 65 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 66 份子文档）。
 
 ## 目录结构
 
@@ -55,6 +55,7 @@ docs/
 - [records/biobank/sangon_and_blast_original_code_column.md](records/biobank/sangon_and_blast_original_code_column.md) — 生工 16S 与常规 BLAST 结果表新增「原始编号」列（导出前编辑/批量粘贴与入库直拉）研发留档
 - [records/biobank/phage_host_param_propagation_fix.md](records/biobank/phage_host_param_propagation_fix.md) — 噬菌体保藏最适宿主/初始宿主参数传递、行内保存与远端写回防污染修复记录
 - [records/biobank/matching_experiment_plate_record.md](records/biobank/matching_experiment_plate_record.md) — 配型谱「实验-板-点位」录入模型阶段 1（实验设计、整板读数、作废语义）研发留档
+- [records/biobank/remote_login_qr_record.md](records/biobank/remote_login_qr_record.md) — 局域网远程扫码登录：headless 截取二维码回传页面展示（共享会话）留档
 
 ### 3.2 噬菌体平台与生信流水线 (`records/phage_and_bio/`)
 
@@ -81,9 +82,9 @@ docs/
 - [records/engineering/cloud_db_auth_and_ui_refactor.md](records/engineering/cloud_db_auth_and_ui_refactor.md) — 云端用户服务集群、默认待机账户密码登录与四标签云数据库设置页重构留档
 - [records/engineering/repo_hygiene_and_git_tracking_cleanup.md](records/engineering/repo_hygiene_and_git_tracking_cleanup.md) — 仓库遗留失效文件清理与 Git 跟踪纠偏记录
 - [records/engineering/cloud_db_auth_cluster_and_registration_verification.md](records/engineering/cloud_db_auth_cluster_and_registration_verification.md) — TiDB Cloud 用户服务集群部署与用户注册使用验证服务留档
-- [records/biobank/remote_login_qr_record.md](records/biobank/remote_login_qr_record.md) — 局域网远程扫码登录：headless 截取二维码回传页面展示（共享会话）留档
 - [records/engineering/frontend_build_settings_record.md](records/engineering/frontend_build_settings_record.md) — 系统设置新增「前端构建更新」：LAN 静态目录解析、本机重建前端与日志回显留档
 - [records/engineering/desktop_data_dir_record.md](records/engineering/desktop_data_dir_record.md) — 桌面端数据目录迁到用户数据区（修复便携版重启丢数据）与「本地数据存储」诊断卡留档
+- [records/engineering/post_v2_7_25_audit_and_fixes_record.md](records/engineering/post_v2_7_25_audit_and_fixes_record.md) — v2.7.25 之后 22 个提交全栈安全、数据一致性、云同步与规范整改留档（v2.7.26 – v2.7.37）
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 

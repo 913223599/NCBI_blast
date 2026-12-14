@@ -69,6 +69,7 @@ def _seed_plate_experiment(db_path: Path, panel_name: str, host_code: str, phage
     )
     plate_id = result["plates"][0]["id"]
     detail = store.get_plate(plate_id)
+    assert detail is not None
     submit_readings(
         store,
         plate_id,

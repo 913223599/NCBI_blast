@@ -745,7 +745,9 @@ def test_resolve_conflict_force_local_and_security_blocks(tmp_path: Path) -> Non
         )
         assert blocked_res["success"] is False
         assert blocked_res["error_code"] == "force_local_not_allowed"
-        assert outbox_store.get_conflict_by_id(blocked_cid, db_path=strain_db)["status"] == "open"
+        conflict_row = outbox_store.get_conflict_by_id(blocked_cid, db_path=strain_db)
+        assert conflict_row is not None
+        assert conflict_row["status"] == "open"
 
     # 2. version_conflict 允许 force_local
     change_id = outbox_store.enqueue_outbox_event(

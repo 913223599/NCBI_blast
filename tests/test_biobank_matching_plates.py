@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pytest
 from fastapi import FastAPI
@@ -18,7 +18,7 @@ if str(project_root) not in sys.path:
 pytestmark = pytest.mark.offline
 
 
-def _square_layout(count: int, rows: int = None, cols: int = None) -> Dict[str, Any]:
+def _square_layout(count: int, rows: Optional[int] = None, cols: Optional[int] = None) -> Dict[str, Any]:
     """生成方皿布局（与前端 plateLayout.generateSquareLayout 同构）。"""
     side_cols = cols or int(math.ceil(math.sqrt(count)))
     side_rows = rows or int(math.ceil(count / side_cols))
