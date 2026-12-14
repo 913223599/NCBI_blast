@@ -1567,6 +1567,26 @@ def test_online_matching_sync_keeps_distinct_dates_as_separate_assays_and_is_ide
     assert run4["updated_count"] == 0
     assert run4["skipped_count"] == 5
 
+    # 5. 若历史库中某条第二日期记录曾遗留旧无日期键，再同步时应自动将 external_row_key 升级为 ::date=
+    import sqlite3
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE phage_host_assays SET external_row_key = ? WHERE phage_sample_id = 'rec_p2' AND assay_date = '2026-12-12'",
+            (f"{conn_cfg['id']}::SMPS0002::SMBS0009",),
+        )
+        conn.commit()
+    run5 = pipeline.commit_sync(
+        conn_cfg["id"],
+        conflict_strategy="overwrite_remote",
+        skip_unchanged_rows=True,
+    )
+    assert run5["inserted_count"] == 0
+    assert run5["updated_count"] == 1
+    assert run5["skipped_count"] == 4
+    upgraded = [a for a in store.list_assays() if a["phage_sample_id"] == "rec_p2" and a["assay_date"] == "2026-12-12"][0]
+    assert upgraded["external_row_key"] == f"{conn_cfg['id']}::SMPS0002::SMBS0009::date=2026-12-12"
+
 
 
 

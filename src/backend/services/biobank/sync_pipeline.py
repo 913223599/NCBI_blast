@@ -968,6 +968,10 @@ class BiobankSyncPipeline:
             new_cond = _parse_condition_dict(merged_raw)
             if old_cond != new_cond:
                 return True
+        incoming_ext = str(incoming.get("external_row_key") or "").strip()
+        existing_ext = str(existing["external_row_key"] or "").strip()
+        if ("::date=" in incoming_ext or "::row=" in incoming_ext) and incoming_ext != existing_ext:
+            return True
         return False
 
     def _classify_assay_diff(

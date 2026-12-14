@@ -1,4 +1,4 @@
-# 菌毒种库在线同步与 TiDB Outbox 一致性异常修复留档（v2.7.72 – v2.7.75）
+# 菌毒种库在线同步与 TiDB Outbox 一致性异常修复留档（v2.7.72 – v2.7.79）
 
 ## 1. 现象与根因定位
 
@@ -52,9 +52,30 @@
   - 为已误推上云端的 `149` 块板 + `1052` 个孔写入云端软删墓碑；
   - 将当日漏入队列的 `38` 条噬菌体变更精准补入 `viral_samples`（`38` 条）与 `sample_slot_occupancies`（`114` 条）。
 
+### 2.5 `v2.7.76` — 推送成功后回写本地 `cloud_sync_entity_versions` 消除自冲突 + 自动裁剪过期已推流水
+- **根因**：此前仅 `pull_engine` 回写 `cloud_sync_entity_versions`，`push_engine` 推完未回写；导致单机连续修改并推送 2 次后云端 `sync_version=2`，第 3 次本地写钩子查不到版本基线仍填 `1`，从而在单机自撞 `76` 条 `version_conflict`；同时 `sync_outbox` 的 `pushed` 行只增不删，累计膨胀至 `13988` 条；且 `get_entity_remote_version()` 对非 `sqlite3.Row` 连接下标访问抛 `TypeError` 被静默回退为 `1`。
+- `src/backend/services/cloud_db/outbox_store.py`：新增 `upsert_entity_versions_batch()` 与 `prune_pushed_outbox(retain_days=7, max_keep=2000)`，修复 `get_entity_remote_version()` 改用 `row[0]` 兼容所有 SQLite 连接。
+- `src/backend/services/cloud_db/push_engine.py`：`_run_batch_sql_phase()` 收集推送成功/幂等后的最新 `remote_sync_version` 与 `is_deleted`，在 `_persist_batch_results()` 批量回写 `cloud_sync_entity_versions`；推送成功收尾自动调用 `prune_pushed_outbox()` 控制已推流水上限。
+
+### 2.6 `v2.7.77` — 修复已入物理冰箱菌株同步 `box_id` 比对不对称导致反复误更新
+- **根因**：`_apply_strain_records` 的 `UPDATE` SQL 对已入物理冰箱（`freezer_id` 非空）菌株保护本地物理 `box_id` 不被表格逻辑盒号覆盖，但 `is_strain_record_changed()` 与 `_classify_strain_diff_detailed()` 未同步该条件，导致 469 条已入冰箱细菌每次同步都误判变更并生成 `1884` 条无效 `bacterial` Outbox。
+- `src/backend/services/biobank/sync_pipeline.py`：`_classify_strain_diff_detailed` 补查 `freezer_id`。
+- `src/backend/services/biobank/strain_sheet_normalizer.py`：`is_strain_record_changed()` 在 `freezer_id` 非空时跳过 `box_id` 差异比对。实测修复后该 469 条假更新降为 `0`。
+
+### 2.7 `v2.7.78` — 云数据库「队列与冲突」分库展示与已推流水口径澄清
+- `src/web-next/src/components/settings/cloud_db/CloudDbConflictsTab.vue`、`cloudDbPanel.css`、`src/resources/locales/{zh_CN,en_US}/shell.json`：四个队列统计卡下方展示 `细菌 X · 病毒 Y` 分库明细，并将 `pushed` 文案明确为「近期已推流水（保留近 7 天，自动裁剪，非云端记录总数）」。
+
+### 2.8 `v2.7.79` — 历史重复无日期配型键自动升级与云端双库干净重推验证
+- `src/backend/services/biobank/sync_pipeline.py`：`_is_assay_row_changed()` 在新行含 `::date=`/`::row=` 且与旧行 `external_row_key` 不同时返回 `True`，确保历史遗留同键多日期记录自动升级为唯一键。
+- 云端双业务库（`bacterial` 与 `viral`，未触碰 `auth`）执行幂等迁移、清空业务表、清理本地旧 Outbox/冲突/基线并全量重推后核验：
+  - `bacterial`：全量推送 `2185` 行（`24.58s`），7 张有效业务表 `local == cloud == ver_base` 全部 100% 一致（含 `bacterial_samples=537`、`sample_slot_occupancies=1611`）。
+  - `viral`：全量推送 `3990` 行（`24.89s`）+ 补齐 5 条老键升级，全部 7 张有效业务表 `local == cloud == ver_base` 100% 一致（含 `viral_samples=108`、`phage_host_assays=3717`、`matching_plates=0`、`matching_plate_wells=0`）。
+  - 最终队列状态：`pending=0`、`conflict=0`、`failed=0`、`open_conflicts=0`，近期已推流水自动裁剪至每库 `2000` 条。
+
 ---
 
 ## 3. 验证记录
 
-- 定向离线测试：`pytest tests/test_cloud_db_*.py tests/test_biobank_online_sync_and_scheduler.py tests/test_biobank_matching_online_sync.py tests/test_biobank_matching_online_plate_sync.py tests/test_biobank_matching_plates.py tests/test_repo_hygiene.py -m offline -q` 全绿通过。
+- 后端定向离线测试：`pytest tests/test_cloud_db_*.py tests/test_biobank_online_sync_and_scheduler.py tests/test_biobank_matching_online_sync.py tests/test_biobank_matching_online_plate_sync.py tests/test_biobank_matching_plates.py tests/test_repo_hygiene.py -m offline -q` 全绿通过。
+- 前端定向验证：`vitest run CloudDbPanel.test.ts`（16 passed）、`vue-tsc --noEmit` 与 `npm run build` 0 错误通过。
 - 静态检查：`ruff check` 与 `pyright` 全部 0 错误 0 警告。
