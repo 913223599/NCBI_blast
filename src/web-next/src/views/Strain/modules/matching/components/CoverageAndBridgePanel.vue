@@ -188,6 +188,27 @@ const BRIDGE_TABLE_COLLAPSE_LIMIT = 30
 const showAllBridgePhages = ref(false)
 const showAllBridgeHosts = ref(false)
 
+/** 宿主菌测序清单随上方已选种属同步过滤 */
+const scopedBridgeHosts = computed(() => {
+  if (selectedSpeciesList.value.length === 0) {
+    return props.hosts
+  }
+  const selectedSet = new Set(selectedSpeciesList.value)
+  return props.hosts.filter((host) => selectedSet.has((host.species || '').trim()))
+})
+
+const sequencedHostSummary = computed(() => {
+  if (selectedSpeciesList.value.length === 0 && props.genomicBridge?.summary) {
+    return {
+      sequenced: props.genomicBridge.summary.sequenced_hosts ?? 0,
+      total: props.genomicBridge.summary.total_hosts ?? props.hosts.length,
+    }
+  }
+  const list = scopedBridgeHosts.value
+  const sequenced = list.filter((item) => item.readinessLevel !== 'unsequenced').length
+  return { sequenced, total: list.length }
+})
+
 const visibleBridgePhages = computed(() =>
   showAllBridgePhages.value || props.phages.length <= BRIDGE_TABLE_COLLAPSE_LIMIT
     ? props.phages
@@ -195,9 +216,9 @@ const visibleBridgePhages = computed(() =>
 )
 
 const visibleBridgeHosts = computed(() =>
-  showAllBridgeHosts.value || props.hosts.length <= BRIDGE_TABLE_COLLAPSE_LIMIT
-    ? props.hosts
-    : props.hosts.slice(0, BRIDGE_TABLE_COLLAPSE_LIMIT)
+  showAllBridgeHosts.value || scopedBridgeHosts.value.length <= BRIDGE_TABLE_COLLAPSE_LIMIT
+    ? scopedBridgeHosts.value
+    : scopedBridgeHosts.value.slice(0, BRIDGE_TABLE_COLLAPSE_LIMIT)
 )
 
 watch(
@@ -570,7 +591,8 @@ function selectCoverageSpecies(species: string): void {
             <p class="section-sub">
               已测序噬菌体 {{ genomicBridge?.summary?.sequenced_phages ?? 0 }}/{{ genomicBridge?.summary?.total_phages ?? 0 }}
               |
-              已测序宿主 {{ genomicBridge?.summary?.sequenced_hosts ?? 0 }}/{{ genomicBridge?.summary?.total_hosts ?? 0 }} |
+              已测序宿主 {{ sequencedHostSummary.sequenced }}/{{ sequencedHostSummary.total }}
+              <template v-if="selectedSpeciesList.length > 0">（当前种属范围）</template> |
               双端已测序配对 {{ genomicBridge?.summary?.both_sequenced_pairs ?? 0 }} 对
             </p>
           </div>
@@ -655,7 +677,16 @@ function selectCoverageSpecies(species: string): void {
           <!-- 宿主测序清单 -->
           <div class="bridge-col">
             <div class="bridge-col-header">
-              <h5 class="sub-title">宿主菌测序清单 ({{ hosts.length }})</h5>
+              <div class="bridge-col-title-group">
+                <h5 class="sub-title">宿主菌测序清单 ({{ scopedBridgeHosts.length }})</h5>
+                <span
+                  v-if="selectedSpeciesList.length > 0"
+                  class="scope-filter-badge"
+                  data-testid="bridge-hosts-scope-tag"
+                >
+                  已按所选 {{ selectedSpeciesList.length }} 个种属筛选
+                </span>
+              </div>
               <div data-testid="bridge-host-send-menu">
                 <SendToMenu :artifact="selectedHostArtifact || fallbackArtifact" :targets="SAMPLE_WORKFLOW_TARGETS"
                   :disabled="!selectedHostArtifact" compact label="发送选中宿主" />
@@ -673,6 +704,9 @@ function selectCoverageSpecies(species: string): void {
                   </tr>
                 </thead>
                 <tbody>
+                  <tr v-if="visibleBridgeHosts.length === 0">
+                    <td colspan="5" class="empty-table-cell">当前所选种属下暂无宿主测序记录</td>
+                  </tr>
                   <tr v-for="host in visibleBridgeHosts" :key="host.sampleId">
                     <td>
                       <input type="checkbox" :data-testid="`bridge-host-check-${host.sampleId}`"
@@ -698,15 +732,15 @@ function selectCoverageSpecies(species: string): void {
                 </tbody>
               </table>
             </div>
-            <div v-if="hosts.length > BRIDGE_TABLE_COLLAPSE_LIMIT" class="bridge-table-foot">
-              <span>当前显示 {{ visibleBridgeHosts.length }} / {{ hosts.length }} 株</span>
+            <div v-if="scopedBridgeHosts.length > BRIDGE_TABLE_COLLAPSE_LIMIT" class="bridge-table-foot">
+              <span>当前显示 {{ visibleBridgeHosts.length }} / {{ scopedBridgeHosts.length }} 株</span>
               <button
                 type="button"
                 class="inline-link-btn"
                 data-testid="toggle-bridge-hosts-btn"
                 @click="showAllBridgeHosts = !showAllBridgeHosts"
               >
-                {{ showAllBridgeHosts ? '收起至前 30 株' : `展开全部 ${hosts.length} 株` }}
+                {{ showAllBridgeHosts ? '收起至前 30 株' : `展开全部 ${scopedBridgeHosts.length} 株` }}
               </button>
             </div>
           </div>
@@ -1077,5 +1111,28 @@ function selectCoverageSpecies(species: string): void {
   justify-content: space-between;
   font-size: 0.76rem;
   color: #64748b;
+}
+
+.bridge-col-title-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.scope-filter-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1d4ed8;
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.empty-table-cell {
+  text-align: center !important;
+  color: #64748b;
+  padding: 16px 10px !important;
 }
 </style>

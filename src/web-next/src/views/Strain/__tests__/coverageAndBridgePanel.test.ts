@@ -233,4 +233,72 @@ describe('CoverageAndBridgePanel 整理收纳与按需展开', () => {
     expect(chipsContainer.text()).not.toContain('测试物种_12')
     expect(wrapper.find('[data-testid="toggle-species-pills-btn"]').exists()).toBe(false)
   })
+
+  it('覆盖度页下方宿主菌测序清单联动上方已选种属筛选并标注范围', async () => {
+    const report = buildCoverageReport()
+    const mixedHosts: NormalizedGenomicSample[] = [
+      ...Array.from({ length: 3 }, (_, i) => ({
+        sampleId: `h_t1_${i}`,
+        name: `HJBV000${i + 1}`,
+        role: 'host' as const,
+        species: '测试物种_1',
+        isLinked: true,
+        sequenceCount: 1,
+        hasWgs: true,
+        seqLen: 5000000,
+        gcContent: 45,
+        readinessLevel: 'full' as const,
+        phageMorphotype: null,
+        phageLifestyle: null,
+        checkvCompleteness: null,
+        defenseCount: 3,
+      })),
+      ...Array.from({ length: 2 }, (_, i) => ({
+        sampleId: `h_t9_${i}`,
+        name: `SMBS000${i + 1}`,
+        role: 'host' as const,
+        species: '测试物种_9',
+        isLinked: true,
+        sequenceCount: 0,
+        hasWgs: false,
+        seqLen: null,
+        gcContent: null,
+        readinessLevel: 'unsequenced' as const,
+        phageMorphotype: null,
+        phageLifestyle: null,
+        checkvCompleteness: null,
+        defenseCount: null,
+      })),
+    ]
+
+    const wrapper = mount(CoverageAndBridgePanel, {
+      props: {
+        coverageReport: report,
+        genomicBridge: null,
+        phages: buildNormalizedSamples(2, 'phage'),
+        hosts: mixedHosts,
+        selectedPhageIds: [],
+        selectedHostIds: [],
+        selectedPhageArtifact: null,
+        selectedHostArtifact: null,
+        availableSpecies: [],
+        hasAssayData: true,
+        loading: false,
+      },
+    })
+
+    // 未选种属时展示全部 5 株宿主
+    expect(wrapper.findAll('[data-testid="bridge-hosts-table"] tbody tr')).toHaveLength(5)
+    expect(wrapper.find('[data-testid="bridge-hosts-scope-tag"]').exists()).toBe(false)
+
+    // 勾选 HJBV 属（测试物种_1 ~ 测试物种_8），下方仅保留 3 株 HJBV 宿主，隐藏 SMBS 宿主
+    await wrapper.get('[data-testid="coverage-species-select"]').trigger('click')
+    await wrapper.get('[data-testid="coverage-species-select-genus-HJBV"]').setValue(true)
+
+    expect(wrapper.find('[data-testid="bridge-hosts-scope-tag"]').exists()).toBe(true)
+    const hostTableText = wrapper.get('[data-testid="bridge-hosts-table"]').text()
+    expect(wrapper.findAll('[data-testid="bridge-hosts-table"] tbody tr')).toHaveLength(3)
+    expect(hostTableText).toContain('HJBV0001')
+    expect(hostTableText).not.toContain('SMBS0001')
+  })
 })
