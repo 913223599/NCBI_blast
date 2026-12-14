@@ -18,7 +18,7 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from src.backend.strain_db import StrainDBManager
 
@@ -1227,11 +1227,33 @@ class BiobankSyncPipeline:
         finally:
             seq_conn.close()
 
+    @staticmethod
+    def _fetch_full_records_by_ids(
+        conn: sqlite3.Connection,
+        record_ids: Sequence[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """按 ID 批量读取 records 全列字典，分片规避 SQLite 占位符数量上限。"""
+        unique_ids = [rid for rid in dict.fromkeys(str(x).strip() for x in record_ids) if rid]
+        if not unique_ids:
+            return {}
+        result: Dict[str, Dict[str, Any]] = {}
+        chunk_size = 400
+        for idx in range(0, len(unique_ids), chunk_size):
+            batch = unique_ids[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(f"SELECT * FROM records WHERE id IN ({placeholders})", batch).fetchall()
+            for rec in rows:
+                row_dict = dict(rec)
+                result[str(row_dict["id"])] = row_dict
+        return result
+
     def _prune_empty_remote_shell_records_with_conn(
         self,
         conn: sqlite3.Connection,
         connector_id: str,
         seen_record_ids: Optional[set[str]] = None,
+        *,
+        touched_cloud_targets: Optional[set[str]] = None,
     ) -> int:
         """安全清理归属指定连接器且零引用的远端空壳预留行。"""
         candidates = self._collect_empty_shell_candidates(conn, connector_id, seen_record_ids or set())
@@ -1280,7 +1302,14 @@ class BiobankSyncPipeline:
         if not deletable_ids:
             return 0
 
+        old_deleted_map = self._fetch_full_records_by_ids(conn, deletable_ids)
         conn.executemany("DELETE FROM records WHERE id = ?", [(rid,) for rid in deletable_ids])
+        if old_deleted_map:
+            from src.backend.services.cloud_db import write_hooks
+
+            targets = write_hooks.record_samples_delete_in_tx(conn, list(old_deleted_map.values()))
+            if touched_cloud_targets is not None:
+                touched_cloud_targets.update(targets)
         logger.info("已安全清理连接器 %s 的远端空壳预留行: %d 条", connector_id, len(deletable_ids))
         return len(deletable_ids)
 
@@ -1292,13 +1321,19 @@ class BiobankSyncPipeline:
         """安全删除归属指定连接器、无任何外部引用且满足空壳判定的存量预留记录。"""
         conn = self._connect()
         try:
+            touched_targets: set[str] = set()
             deleted = self._prune_empty_remote_shell_records_with_conn(
                 conn,
                 connector_id,
                 seen_record_ids=seen_record_ids,
+                touched_cloud_targets=touched_targets,
             )
             if deleted > 0:
                 conn.commit()
+                if touched_targets:
+                    from src.backend.services.cloud_db import write_hooks
+
+                    write_hooks.emit_after_commit(sorted(touched_targets))
             return deleted
         finally:
             conn.close()
@@ -1408,11 +1443,13 @@ class BiobankSyncPipeline:
         now: str,
         normalized_count: int,
         delete_missing_mode: str,
+        touched_cloud_targets: Optional[set[str]] = None,
     ) -> Tuple[int, int, int, List[str], bool]:
         pruned_empty = self._prune_empty_remote_shell_records_with_conn(
             conn,
             connector_id,
             seen_record_ids=seen_record_ids,
+            touched_cloud_targets=touched_cloud_targets,
         )
         plan = self._plan_missing_remote_actions_from_sets(
             conn,
@@ -1430,11 +1467,23 @@ class BiobankSyncPipeline:
         protected = plan["protected"]
         deleted_count = 0
         if deletable:
-            conn.executemany("DELETE FROM records WHERE id = ?", [(str(r["id"]),) for r in deletable])
+            deletable_ids = [str(r["id"]) for r in deletable]
+            old_deleted_map = self._fetch_full_records_by_ids(conn, deletable_ids)
+            conn.executemany("DELETE FROM records WHERE id = ?", [(rid,) for rid in deletable_ids])
             deleted_count = len(deletable)
+            if old_deleted_map:
+                from src.backend.services.cloud_db import write_hooks
+
+                targets = write_hooks.record_samples_delete_in_tx(conn, list(old_deleted_map.values()))
+                if touched_cloud_targets is not None:
+                    touched_cloud_targets.update(targets)
 
         missing_marked = 0
         protected_codes: List[str] = []
+        marked_ids: List[str] = []
+        old_marked_map: Dict[str, Dict[str, Any]] = {}
+        if protected:
+            old_marked_map = self._fetch_full_records_by_ids(conn, [str(r["id"]) for r in protected])
         for rec in protected:
             rid = str(rec["id"])
             code_label = str(rec["sample_code"] or rec["name"] or rid).strip()
@@ -1451,7 +1500,19 @@ class BiobankSyncPipeline:
                     "UPDATE records SET metadata = ? WHERE id = ?",
                     (json.dumps(loaded, ensure_ascii=False), rid),
                 )
+                marked_ids.append(rid)
                 missing_marked += 1
+        if marked_ids:
+            from src.backend.services.cloud_db import write_hooks
+
+            new_marked_map = self._fetch_full_records_by_ids(conn, marked_ids)
+            targets = write_hooks.record_samples_upsert_in_tx(
+                conn,
+                old_rows_by_id={rid: old_marked_map[rid] for rid in marked_ids if rid in old_marked_map},
+                new_rows=[new_marked_map[rid] for rid in marked_ids if rid in new_marked_map],
+            )
+            if touched_cloud_targets is not None:
+                touched_cloud_targets.update(targets)
         return deleted_count, missing_marked, pruned_empty, protected_codes, False
 
     def _plan_missing_remote_actions_from_sets(
@@ -1544,11 +1605,22 @@ class BiobankSyncPipeline:
         skip_unchanged_rows: bool = False,
         mark_missing_for_connector: bool = False,
         delete_missing_mode: str = "prune_unreferenced",
+        touched_cloud_targets: Optional[set[str]] = None,
     ) -> Tuple[int, int, int, int, int, int, int, List[str], bool]:
         inserted = updated = conflict = skipped = 0
         seen_record_ids: set[str] = set()
         seen_codes_upper: set[str] = set()
         meta_map = existing_meta_by_id or {}
+        candidate_update_ids = [
+            matched_id
+            for status, matched_id, _row in diff_items
+            if status == "conflict"
+            and strategy == "overwrite_remote"
+            and matched_id
+            and not (skip_unchanged_rows and changed_ids is not None and matched_id not in changed_ids)
+        ]
+        old_rows_by_id = self._fetch_full_records_by_ids(conn, candidate_update_ids)
+        upserted_record_ids: List[str] = []
 
         for status, matched_id, row in diff_items:
             if row.get("sample_code"):
@@ -1637,6 +1709,7 @@ class BiobankSyncPipeline:
                             matched_id,
                         ),
                     )
+                    upserted_record_ids.append(matched_id)
                     updated += 1
                     continue
 
@@ -1688,7 +1761,21 @@ class BiobankSyncPipeline:
                     now,
                 ),
             )
+            upserted_record_ids.append(new_id)
             inserted += 1
+
+        if upserted_record_ids:
+            from src.backend.services.cloud_db import write_hooks
+
+            new_rows_map = self._fetch_full_records_by_ids(conn, upserted_record_ids)
+            ordered_new_rows = [new_rows_map[rid] for rid in dict.fromkeys(upserted_record_ids) if rid in new_rows_map]
+            targets = write_hooks.record_samples_upsert_in_tx(
+                conn,
+                old_rows_by_id=old_rows_by_id,
+                new_rows=ordered_new_rows,
+            )
+            if touched_cloud_targets is not None:
+                touched_cloud_targets.update(targets)
 
         deleted_count = missing_marked = pruned_empty = 0
         protected_missing_codes: List[str] = []
@@ -1709,6 +1796,7 @@ class BiobankSyncPipeline:
                 now=now,
                 normalized_count=len(diff_items),
                 delete_missing_mode=delete_missing_mode,
+                touched_cloud_targets=touched_cloud_targets,
             )
 
         return (
@@ -2035,11 +2123,26 @@ class BiobankSyncPipeline:
                 if len(diff_items) == 0:
                     guard_triggered = True
                 else:
+                    placeholders = ",".join("?" for _ in missing_ids)
+                    old_assays = conn.execute(
+                        f"SELECT id, external_row_key, od_curve_json FROM phage_host_assays WHERE id IN ({placeholders})",
+                        missing_ids,
+                    ).fetchall()
                     conn.executemany(
                         "DELETE FROM phage_host_assays WHERE id = ?",
                         [(aid,) for aid in missing_ids],
                     )
                     deleted_count = len(missing_ids)
+                    if old_assays:
+                        from src.backend.services.cloud_db import write_hooks
+
+                        for old_a in old_assays:
+                            write_hooks.record_assay_delete_in_tx(
+                                conn,
+                                str(old_a["id"]),
+                                old_a["external_row_key"],
+                                has_od_curve=bool(str(old_a["od_curve_json"] or "").strip()),
+                            )
 
         return inserted, updated, conflict, skipped, deleted_count, guard_triggered
 
@@ -2119,6 +2222,7 @@ class BiobankSyncPipeline:
             deleted_count = 0
             protected_missing_codes: List[str] = []
             deletion_guard_triggered = False
+            touched_cloud_targets: set[str] = set()
             if resolved_target == "strain_records":
                 diff_items, diff_counts, changed_ids, existing_meta = self._classify_strain_diff_detailed(
                     conn, normalized
@@ -2145,6 +2249,7 @@ class BiobankSyncPipeline:
                     skip_unchanged_rows=skip_unchanged_rows,
                     mark_missing_for_connector=True,
                     delete_missing_mode=delete_missing_mode,
+                    touched_cloud_targets=touched_cloud_targets,
                 )
                 if deleted_count > 0 or pruned_empty > 0:
                     freezers_rows = load_freezers_rows(conn)
@@ -2251,10 +2356,12 @@ class BiobankSyncPipeline:
                     (finished_at, finished_at, fingerprint, finished_at, now, connector_id),
                 )
             conn.commit()
-            if resolved_target != "strain_records" and (inserted > 0 or updated > 0):
+            if resolved_target != "strain_records" and (inserted > 0 or updated > 0 or deleted_count > 0):
+                touched_cloud_targets.add("viral")
+            if touched_cloud_targets:
                 from src.backend.services.cloud_db import write_hooks
 
-                write_hooks.emit_after_commit(["viral"])
+                write_hooks.emit_after_commit(sorted(touched_cloud_targets))
             return self.get_sync_run(run_id)
         except Exception as exc:
             finished_at = datetime.now(timezone.utc).isoformat()

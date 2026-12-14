@@ -756,3 +756,93 @@ def test_matching_plates_and_wells_outbox_mapper_and_applier(tmp_path: Path) -> 
         assert s_conn.execute("SELECT COUNT(*) FROM matching_plate_wells").fetchone()[0] == 2
         assert s_conn.execute("SELECT plate_id, well_label FROM phage_host_assays").fetchone() == (plate_id, "A1")
 
+
+def test_online_strain_sync_enqueues_outbox_and_emits_after_commit(tmp_path: Path) -> None:
+    """验证菌株/噬菌体入库表在线同步的新增、更新与缺失删除均写入 Outbox 并广播目标库。"""
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.services.cloud_db import write_hooks
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path)
+
+    csv_path = tmp_path / "phage_and_strain_sheet.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                "编号,种名,菌株来源,保存位置,入库时间",
+                "SMPS0101,Vibrio phage vB_VspP_101,海水,SMPS-AA-01~03,2026-12-14",
+                "SMBS0101,Vibrio parahaemolyticus,沉积物,SMBS-AA-01~03,2026-12-14",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins"),
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    connector = pipeline.create_connector(
+        {
+            "plugin_id": "local_file_sync",
+            "name": "入库表同步钩子测试",
+            "target_type": "strain_records",
+            "config": {"path": str(csv_path)},
+        }
+    )
+
+    emitted: List[str] = []
+    write_hooks.register_local_write_listener(emitted.append)
+    try:
+        # 1. 首次新增：噬菌体入 viral_samples，细菌入 bacterial_samples
+        run1 = pipeline.commit_sync(connector["id"])
+        assert run1["inserted_count"] == 2
+        assert "viral" in emitted
+        assert "bacterial" in emitted
+
+        viral_events = _read_outbox_rows(db_path, db_target="viral", table_name="viral_samples")
+        bact_events = _read_outbox_rows(db_path, db_target="bacterial", table_name="bacterial_samples")
+        assert any(e["operation"] == "upsert" and e["payload"].get("sample_code") == "SMPS0101" for e in viral_events)
+        assert any(e["operation"] == "upsert" and e["payload"].get("sample_code") == "SMBS0101" for e in bact_events)
+
+        # 2. 更新噬菌体来源 + 远端移除细菌记录（触发 delete 墓碑）
+        emitted.clear()
+        csv_path.write_text(
+            "\n".join(
+                [
+                    "编号,种名,菌株来源,保存位置,入库时间",
+                    "SMPS0101,Vibrio phage vB_VspP_101,近岸海水复核,SMPS-AA-04~06,2026-12-14",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        run2 = pipeline.commit_sync(connector["id"], conflict_strategy="overwrite_remote")
+        assert run2["updated_count"] == 1
+        assert "viral" in emitted
+        assert "bacterial" in emitted
+
+        viral_after = _read_outbox_rows(db_path, db_target="viral", table_name="viral_samples")
+        assert viral_after[-1]["operation"] == "upsert"
+        assert viral_after[-1]["payload"].get("sample_code") == "SMPS0101"
+        assert viral_after[-1]["payload"].get("source") == "近岸海水复核"
+
+        viral_slots = _read_outbox_rows(db_path, db_target="viral", table_name="sample_slot_occupancies")
+        assert any(
+            e["operation"] == "delete" and e["payload"].get("box_id") == "SMPS-AA" and e["payload"].get("slot_number") == 1
+            for e in viral_slots
+        )
+        assert any(
+            e["operation"] == "upsert" and e["payload"].get("box_id") == "SMPS-AA" and e["payload"].get("slot_number") == 4
+            for e in viral_slots
+        )
+
+        bact_after = _read_outbox_rows(db_path, db_target="bacterial", table_name="bacterial_samples")
+        assert bact_after[-1]["operation"] == "delete"
+        assert bact_after[-1]["payload"].get("sample_code") == "SMBS0101"
+    finally:
+        write_hooks.unregister_local_write_listener(emitted.append)
+
+
