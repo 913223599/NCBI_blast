@@ -1307,4 +1307,21 @@ describe('CloudDbPanel 4-Tab 模块化云端数据库设置面板', () => {
     expect(mockConfirm).toHaveBeenCalledTimes(1)
     expect(mockToggleAuthEnabled).toHaveBeenCalledWith(true)
   })
+
+  it('连接与表结构卡片支持单卡收起与展开，紧凑展示核心连接参数', async () => {
+    mockGetCloudDbConfigs.mockResolvedValue(createMockProfiles())
+    const CloudDbPanel = (await import('../CloudDbPanel.vue')).default
+    const wrapper = mount(CloudDbPanel)
+    await flushPromises()
+
+    const viralCard = wrapper.find('[data-testid="cloud-db-card-viral"]')
+    expect(viralCard.exists()).toBe(true)
+    expect(viralCard.classes()).not.toContain('is-collapsed')
+
+    await wrapper.find('[data-testid="toggle-card-viral"]').trigger('click')
+    expect(viralCard.classes()).toContain('is-collapsed')
+
+    await wrapper.find('[data-testid="toggle-card-viral"]').trigger('click')
+    expect(viralCard.classes()).not.toContain('is-collapsed')
+  })
 })

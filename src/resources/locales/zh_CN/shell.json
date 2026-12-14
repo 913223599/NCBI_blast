@@ -303,6 +303,8 @@
   "cloud_db.use_suggested_db_btn": "填入建议库名 {suggested}",
   "cloud_db.toggle_advanced_show": "展开超时与连接池参数",
   "cloud_db.toggle_advanced_hide": "收起高级参数",
+  "cloud_db.collapse_card": "收起",
+  "cloud_db.expand_card": "展开",
   "cloud_db.field.connect_timeout": "建连超时 (秒)",
   "cloud_db.field.read_timeout": "读取超时 (秒)",
   "cloud_db.field.write_timeout": "写入超时 (秒)",

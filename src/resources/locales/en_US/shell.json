@@ -293,6 +293,8 @@
   "cloud_db.use_suggested_db_btn": "Use {suggested}",
   "cloud_db.toggle_advanced_show": "Show Timeout & Pool Settings",
   "cloud_db.toggle_advanced_hide": "Hide Advanced Settings",
+  "cloud_db.collapse_card": "Collapse",
+  "cloud_db.expand_card": "Expand",
   "cloud_db.field.connect_timeout": "Connect Timeout (sec)",
   "cloud_db.field.read_timeout": "Read Timeout (sec)",
   "cloud_db.field.write_timeout": "Write Timeout (sec)",

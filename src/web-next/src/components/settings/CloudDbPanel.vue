@@ -88,34 +88,25 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="panel">
-    <header class="panel-header">
-      <div class="cloud-header-row">
-        <div>
-          <h2>{{ t('cloud_db.title') }}</h2>
-          <p class="desc">{{ t('cloud_db.subtitle') }}</p>
-        </div>
-      </div>
-      <div class="cloud-scope-banner">
-        {{ t('cloud_db.scope_notice') }}
-      </div>
-    </header>
-
-    <div class="cloud-meta-strip">
-      <div class="cloud-driver-pill">
-        <span class="p-status-dot" :class="{ active: connections.driverAvailable.value }"></span>
-        <span>
-          {{
-            connections.driverAvailable.value
-              ? t('cloud_db.driver_ready', { driver: connections.driverName.value })
-              : t('cloud_db.driver_missing', { driver: connections.driverName.value })
-          }}
+  <div class="panel cloud-db-panel">
+    <header class="cloud-compact-header">
+      <div class="cloud-header-left">
+        <h2 class="cloud-main-title">{{ t('cloud_db.title') }}</h2>
+        <span class="cloud-driver-pill" :class="{ ready: connections.driverAvailable.value }">
+          <span class="p-status-dot" :class="{ active: connections.driverAvailable.value }"></span>
+          <span>
+            {{
+              connections.driverAvailable.value
+                ? t('cloud_db.driver_ready', { driver: connections.driverName.value })
+                : t('cloud_db.driver_missing', { driver: connections.driverName.value })
+            }}
+          </span>
         </span>
       </div>
-      <span class="cloud-secret-hint">
+      <span class="cloud-secret-hint" :title="t('cloud_db.subtitle')">
         {{ t('cloud_db.secret_isolation_hint', { path: connections.secretStoreRel.value }) }}
       </span>
-    </div>
+    </header>
 
     <div v-if="connections.loading.value && connections.profiles.value.length === 0" class="cloud-loading-box">
       <div class="spinner"></div>

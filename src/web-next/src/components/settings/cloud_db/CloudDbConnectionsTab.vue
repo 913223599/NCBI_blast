@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { reactive } from 'vue'
 import type { CloudDbProvider } from '../../../bridge/domains/cloudDb'
 import { useI18n } from '../../../locales'
 import {
@@ -16,6 +17,12 @@ const props = defineProps<{
 
 const { drafts, passwordInputs } = props.ctx
 const { t } = useI18n()
+
+const collapsedCards = reactive<Record<string, boolean>>({})
+
+function toggleCardCollapse(profileId: string): void {
+  collapsedCards[profileId] = !collapsedCards[profileId]
+}
 </script>
 
 <template>
@@ -163,14 +170,15 @@ const { t } = useI18n()
     <section
       v-for="profile in ctx.profiles.value"
       :key="profile.profile_id"
-      class="p-card"
+      class="p-card cloud-profile-card"
+      :class="{ 'is-collapsed': Boolean(collapsedCards[profile.profile_id]) }"
       :data-testid="`cloud-db-card-${profile.profile_id}`"
     >
       <div class="cloud-card-head">
         <div class="cloud-card-title-group">
           <h3 class="cloud-card-title">{{ profile.display_name }}</h3>
           <span class="cloud-pill cloud-pill-code">{{ profile.profile_id }}</span>
-          <span class="cloud-pill cloud-pill-code">{{ profile.suggested_database }}</span>
+          <span class="cloud-pill cloud-pill-code">{{ ctx.drafts[profile.profile_id]?.database || profile.suggested_database }}</span>
           <span v-if="profile.profile_id === 'auth'" class="cloud-pill cloud-pill-info">
             {{ t('cloud_db.auth_slot_badge') }}
           </span>
@@ -189,160 +197,171 @@ const { t } = useI18n()
           </span>
         </div>
 
-        <label v-if="ctx.drafts[profile.profile_id]" class="cloud-enable-toggle">
-          <input
-            v-model="drafts[profile.profile_id]!.enabled"
-            type="checkbox"
-            data-field="enabled"
-          />
-          <span>{{ t('cloud_db.enabled_label') }}</span>
-        </label>
-      </div>
-
-      <div v-if="ctx.isUnconfiguredProfile(profile)" class="cloud-empty-watermark">
-        {{ t('cloud_db.empty_notice') }}
-      </div>
-
-      <div v-if="ctx.drafts[profile.profile_id]" class="cloud-form-grid">
-        <div class="cloud-form-field">
-          <label :for="`cloud-${profile.profile_id}-provider`">{{ t('cloud_db.field.provider') }}</label>
-          <select
-            :id="`cloud-${profile.profile_id}-provider`"
-            :value="ctx.drafts[profile.profile_id]!.provider"
-            class="p-input"
-            data-field="provider"
-            @change="
-              ctx.handleProviderChange(
-                profile.profile_id,
-                ($event.target as HTMLSelectElement).value as CloudDbProvider
-              )
-            "
-          >
-            <option value="tidb_cloud">{{ t('cloud_db.provider.tidb_cloud') }}</option>
-            <option value="mysql">{{ t('cloud_db.provider.mysql') }}</option>
-          </select>
-        </div>
-
-        <div class="cloud-form-field">
-          <label :for="`cloud-${profile.profile_id}-ssl-mode`">{{ t('cloud_db.field.ssl_mode') }}</label>
-          <select
-            :id="`cloud-${profile.profile_id}-ssl-mode`"
-            v-model="drafts[profile.profile_id]!.ssl_mode"
-            class="p-input"
-            data-field="ssl_mode"
-          >
-            <option value="verify_identity">{{ t('cloud_db.ssl.verify_identity') }}</option>
-            <option value="verify_ca">{{ t('cloud_db.ssl.verify_ca') }}</option>
-            <option value="tls_no_verify">{{ t('cloud_db.ssl.tls_no_verify') }}</option>
-            <option value="disabled">{{ t('cloud_db.ssl.disabled') }}</option>
-          </select>
-        </div>
-
-        <div class="cloud-form-field">
-          <label :for="`cloud-${profile.profile_id}-host`">{{ t('cloud_db.field.host') }}</label>
-          <input
-            :id="`cloud-${profile.profile_id}-host`"
-            v-model="drafts[profile.profile_id]!.host"
-            type="text"
-            class="p-input"
-            data-field="host"
-            spellcheck="false"
-            autocapitalize="off"
-            :placeholder="t('cloud_db.placeholder.host')"
-          />
-        </div>
-
-        <div class="cloud-form-field">
-          <label :for="`cloud-${profile.profile_id}-port`">{{ t('cloud_db.field.port') }}</label>
-          <input
-            :id="`cloud-${profile.profile_id}-port`"
-            v-model.number="drafts[profile.profile_id]!.port"
-            type="number"
-            min="1"
-            max="65535"
-            class="p-input"
-            data-field="port"
-          />
-        </div>
-
-        <div class="cloud-form-field">
-          <label :for="`cloud-${profile.profile_id}-database`">{{ t('cloud_db.field.database') }}</label>
-          <input
-            :id="`cloud-${profile.profile_id}-database`"
-            v-model="drafts[profile.profile_id]!.database"
-            type="text"
-            class="p-input"
-            data-field="database"
-            spellcheck="false"
-            autocapitalize="off"
-            :placeholder="t('cloud_db.placeholder.database', { suggested: profile.suggested_database })"
-          />
-        </div>
-
-        <div class="cloud-form-field">
-          <label :for="`cloud-${profile.profile_id}-username`">{{ t('cloud_db.field.username') }}</label>
-          <input
-            :id="`cloud-${profile.profile_id}-username`"
-            v-model="drafts[profile.profile_id]!.username"
-            type="text"
-            class="p-input"
-            data-field="username"
-            autocomplete="off"
-            spellcheck="false"
-            autocapitalize="off"
-            :placeholder="t('cloud_db.placeholder.username')"
-          />
-        </div>
-
-        <div class="cloud-form-field cloud-form-field-full">
-          <label :for="`cloud-${profile.profile_id}-password`">
-            <span>{{ t('cloud_db.field.password') }}</span>
-            <span class="cloud-secret-status" :class="{ empty: !profile.has_password }">
-              {{
-                profile.has_password
-                  ? t('cloud_db.password_saved_badge', { masked: profile.password_masked })
-                  : t('cloud_db.password_empty_badge')
-              }}
-            </span>
-          </label>
-          <div class="cloud-password-row">
+        <div class="cloud-card-head-right">
+          <label v-if="ctx.drafts[profile.profile_id]" class="cloud-enable-toggle">
             <input
-              :id="`cloud-${profile.profile_id}-password`"
-              v-model="passwordInputs[profile.profile_id]"
-              :type="ctx.showPasswords[profile.profile_id] ? 'text' : 'password'"
-              class="p-input"
-              data-field="password"
-              autocomplete="new-password"
-              :placeholder="
-                profile.has_password
-                  ? t('cloud_db.placeholder.password_keep')
-                  : t('cloud_db.placeholder.password_new')
-              "
+              v-model="drafts[profile.profile_id]!.enabled"
+              type="checkbox"
+              data-field="enabled"
             />
-            <button
-              type="button"
-              class="p-btn p-btn-outline cloud-btn-sm"
-              @click="ctx.togglePasswordVisible(profile.profile_id)"
+            <span>{{ t('cloud_db.enabled_label') }}</span>
+          </label>
+          <button
+            type="button"
+            class="p-btn p-btn-outline cloud-btn-xs"
+            :data-testid="`toggle-card-${profile.profile_id}`"
+            @click="toggleCardCollapse(profile.profile_id)"
+          >
+            {{ collapsedCards[profile.profile_id] ? t('cloud_db.expand_card') : t('cloud_db.collapse_card') }}
+          </button>
+        </div>
+      </div>
+
+      <div v-show="!collapsedCards[profile.profile_id]" class="cloud-card-body">
+        <div v-if="ctx.isUnconfiguredProfile(profile)" class="cloud-empty-watermark">
+          {{ t('cloud_db.empty_notice') }}
+        </div>
+
+        <div v-if="ctx.drafts[profile.profile_id]" class="cloud-form-grid cloud-form-grid-dense">
+          <div class="cloud-form-field cloud-span-4">
+            <label :for="`cloud-${profile.profile_id}-provider`">{{ t('cloud_db.field.provider') }}</label>
+            <select
+              :id="`cloud-${profile.profile_id}-provider`"
+              :value="ctx.drafts[profile.profile_id]!.provider"
+              class="p-input"
+              data-field="provider"
+              @change="
+                ctx.handleProviderChange(
+                  profile.profile_id,
+                  ($event.target as HTMLSelectElement).value as CloudDbProvider
+                )
+              "
             >
-              {{
-                ctx.showPasswords[profile.profile_id]
-                  ? t('cloud_db.hide_password')
-                  : t('cloud_db.show_password')
-              }}
-            </button>
-            <button
-              v-if="profile.has_password"
-              type="button"
-              class="p-btn p-btn-outline cloud-btn-sm"
-              :data-testid="`clear-secret-btn-${profile.profile_id}`"
-              :disabled="Boolean(ctx.clearingIds[profile.profile_id])"
-              @click="ctx.clearSecret(profile)"
+              <option value="tidb_cloud">{{ t('cloud_db.provider.tidb_cloud') }}</option>
+              <option value="mysql">{{ t('cloud_db.provider.mysql') }}</option>
+            </select>
+          </div>
+
+          <div class="cloud-form-field cloud-span-4">
+            <label :for="`cloud-${profile.profile_id}-ssl-mode`">{{ t('cloud_db.field.ssl_mode') }}</label>
+            <select
+              :id="`cloud-${profile.profile_id}-ssl-mode`"
+              v-model="drafts[profile.profile_id]!.ssl_mode"
+              class="p-input"
+              data-field="ssl_mode"
             >
-              {{ t('cloud_db.clear_password_btn') }}
-            </button>
+              <option value="verify_identity">{{ t('cloud_db.ssl.verify_identity') }}</option>
+              <option value="verify_ca">{{ t('cloud_db.ssl.verify_ca') }}</option>
+              <option value="tls_no_verify">{{ t('cloud_db.ssl.tls_no_verify') }}</option>
+              <option value="disabled">{{ t('cloud_db.ssl.disabled') }}</option>
+            </select>
+          </div>
+
+          <div class="cloud-form-field cloud-span-4">
+            <label :for="`cloud-${profile.profile_id}-database`">{{ t('cloud_db.field.database') }}</label>
+            <input
+              :id="`cloud-${profile.profile_id}-database`"
+              v-model="drafts[profile.profile_id]!.database"
+              type="text"
+              class="p-input"
+              data-field="database"
+              spellcheck="false"
+              autocapitalize="off"
+              :placeholder="t('cloud_db.placeholder.database', { suggested: profile.suggested_database })"
+            />
+          </div>
+
+          <div class="cloud-form-field cloud-span-5">
+            <label :for="`cloud-${profile.profile_id}-host`">{{ t('cloud_db.field.host') }}</label>
+            <input
+              :id="`cloud-${profile.profile_id}-host`"
+              v-model="drafts[profile.profile_id]!.host"
+              type="text"
+              class="p-input"
+              data-field="host"
+              spellcheck="false"
+              autocapitalize="off"
+              :placeholder="t('cloud_db.placeholder.host')"
+            />
+          </div>
+
+          <div class="cloud-form-field cloud-span-2">
+            <label :for="`cloud-${profile.profile_id}-port`">{{ t('cloud_db.field.port') }}</label>
+            <input
+              :id="`cloud-${profile.profile_id}-port`"
+              v-model.number="drafts[profile.profile_id]!.port"
+              type="number"
+              min="1"
+              max="65535"
+              class="p-input"
+              data-field="port"
+            />
+          </div>
+
+          <div class="cloud-form-field cloud-span-5">
+            <label :for="`cloud-${profile.profile_id}-username`">{{ t('cloud_db.field.username') }}</label>
+            <input
+              :id="`cloud-${profile.profile_id}-username`"
+              v-model="drafts[profile.profile_id]!.username"
+              type="text"
+              class="p-input"
+              data-field="username"
+              autocomplete="off"
+              spellcheck="false"
+              autocapitalize="off"
+              :placeholder="t('cloud_db.placeholder.username')"
+            />
+          </div>
+
+          <div class="cloud-form-field cloud-span-12">
+            <label :for="`cloud-${profile.profile_id}-password`">
+              <span>{{ t('cloud_db.field.password') }}</span>
+              <span class="cloud-secret-status" :class="{ empty: !profile.has_password }">
+                {{
+                  profile.has_password
+                    ? t('cloud_db.password_saved_badge', { masked: profile.password_masked })
+                    : t('cloud_db.password_empty_badge')
+                }}
+              </span>
+            </label>
+            <div class="cloud-password-row">
+              <input
+                :id="`cloud-${profile.profile_id}-password`"
+                v-model="passwordInputs[profile.profile_id]"
+                :type="ctx.showPasswords[profile.profile_id] ? 'text' : 'password'"
+                class="p-input"
+                data-field="password"
+                autocomplete="new-password"
+                :placeholder="
+                  profile.has_password
+                    ? t('cloud_db.placeholder.password_keep')
+                    : t('cloud_db.placeholder.password_new')
+                "
+              />
+              <button
+                type="button"
+                class="p-btn p-btn-outline cloud-btn-sm"
+                @click="ctx.togglePasswordVisible(profile.profile_id)"
+              >
+                {{
+                  ctx.showPasswords[profile.profile_id]
+                    ? t('cloud_db.hide_password')
+                    : t('cloud_db.show_password')
+                }}
+              </button>
+              <button
+                v-if="profile.has_password"
+                type="button"
+                class="p-btn p-btn-outline cloud-btn-sm"
+                :data-testid="`clear-secret-btn-${profile.profile_id}`"
+                :disabled="Boolean(ctx.clearingIds[profile.profile_id])"
+                @click="ctx.clearSecret(profile)"
+              >
+                {{ t('cloud_db.clear_password_btn') }}
+              </button>
+            </div>
           </div>
         </div>
-      </div>
 
       <div v-if="ctx.isSysDatabaseSelected(profile.profile_id)" class="cloud-sys-warning">
         <span>{{ t('cloud_db.sys_warning', { suggested: profile.suggested_database }) }}</span>
@@ -864,6 +883,7 @@ const { t } = useI18n()
             {{ ctx.migrateStates[profile.profile_id]!.error }}
           </div>
         </div>
+      </div>
       </div>
     </section>
   </div>
