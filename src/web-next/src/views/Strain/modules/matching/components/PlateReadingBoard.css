@@ -417,6 +417,46 @@
   line-height: 1.2;
 }
 
+.well-flags {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  display: inline-flex;
+  gap: 1px;
+  pointer-events: none;
+}
+
+.well-flag,
+.flag-dot,
+.table-flag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  font-weight: 700;
+  line-height: 1.15;
+  color: #ffffff;
+}
+
+.well-flag {
+  font-size: 0.46rem;
+  min-width: 11px;
+  padding: 0 2px;
+  border: 1px solid #ffffff;
+}
+
+.flag-h {
+  background: #0e7490;
+  color: #ffffff;
+  border-color: #0e7490;
+}
+
+.flag-t {
+  background: #d97706;
+  color: #ffffff;
+  border-color: #d97706;
+}
+
 .board-well.voided {
   opacity: 0.5;
   border-style: dashed;
@@ -516,6 +556,85 @@
 
 .palette-btn.grade-pm {
   background: #ffedd5;
+}
+
+.flag-palette {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.flag-brush-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: #334155;
+  cursor: pointer;
+}
+
+.flag-brush-btn small {
+  font-size: 0.62rem;
+  color: #64748b;
+  font-weight: 600;
+}
+
+.flag-dot {
+  font-size: 0.58rem;
+  min-width: 14px;
+  padding: 0 3px;
+}
+
+.flag-brush-h.active {
+  border-color: #0e7490;
+  background: #ecfeff;
+  box-shadow: 0 0 0 2px #a5f3fc;
+}
+
+.flag-brush-t.active {
+  border-color: #d97706;
+  background: #fffbeb;
+  box-shadow: 0 0 0 2px #fde68a;
+}
+
+.table-flag {
+  font-size: 0.5rem;
+  padding: 0 2px;
+  margin-left: 2px;
+  vertical-align: middle;
+}
+
+.ref-flag-title {
+  margin-top: 6px;
+}
+
+.ref-flag-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.timepoint-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.72rem;
+  color: #475569;
+  font-weight: 600;
+}
+
+.timepoint-select {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 6px;
+  font-size: 0.72rem;
 }
 
 .keyboard-hint {
@@ -618,7 +737,7 @@
 
 .well-table-row {
   display: grid;
-  grid-template-columns: 34px minmax(0, 1fr) 22px 26px;
+  grid-template-columns: 34px minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 4px;
   font-size: 0.68rem;

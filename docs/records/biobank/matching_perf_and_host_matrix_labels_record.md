@@ -1,7 +1,7 @@
-# 配型谱按需加载/渲染性能优化与宿主谱热图大矩阵分值修复留档（v2.7.38 – v2.7.54）
+# 配型谱性能优化、双进化树、表型相似度推测与板读数 H/T 升级留档（v2.7.38 – v2.7.56）
 
 - **日期**：2026-12-14
-- **版本范围**：`v2.7.38` – `v2.7.54`（按每项问题递增 `0.0.1`）
+- **版本范围**：`v2.7.38` – `v2.7.56`（按每项问题递增 `0.0.1`）
 - **关联模块**：
   - `src/figure_studio/renderers/host_matrix_renderer.py`
   - `src/web-next/src/views/Strain/modules/matching/composables/useMatchingWorkspace.ts`
@@ -90,10 +90,23 @@
 ### 2.16 `v2.7.54` — 表型相似推测面板去冗余与高密度重构
 - `PhenotypeSimilarityPanel.vue`：移除卡片与明细表重复提示文案列；顶栏压缩为单行控件+单行摘要；纯同种分组在组头单次标物种（仅跨种成员各自标物种）；共同靶标默认折叠前 4 株可展开；改为「按分组为主（组内配对按需展开）+ 全部配对切换」，配对表新增差异列（仅A / 仅B）。
 
+### 2.17 `v2.7.55` — 板读数 `H`/`T` 标记与读板时点全链路存储及腾讯文档/TiDB 双端同步
+- `matching_store.py` & `matching_plates.py`：`get_plate_assay_index` 改为返回完整测定字段；`submit_readings` 将 `has_halo`、`is_turbid`、`read_timepoint` 结构化合并入 `condition_json`（不伪造 `halo_diameter_mm`，阴性自动清理 `H`/`T`，未传 `notes` 或数值字段时保留库内原值）。
+- `matching_analytics.py`：`cell_meta` 补齐透出 `has_halo`、`is_turbid`、`plaque_diameter_mm`、`halo_diameter_mm`、`has_od_curve`。
+- `matching_sheet_sync.py` & `sync_pipeline.py`：在腾讯文档明细表末尾新增独立两列 `表型标记`（第 18 列，`H` / `T` / `H,T`）与 `读板时点`（第 19 列），绝不污染第 16 列 `备注`；拉取端支持独立列双向解析与旧版 17 列无损兼容（保留本地 `condition_json`）；同步补齐 `sync_pipeline` 普通更新与插入的 TiDB Outbox 写钩子与 `emit_after_commit`。
+
+### 2.18 `v2.7.56` — 前端板读数 `H`/`T` 标记、读板时点、判读口径与矩阵微角标联动
+- `biobankMatching.ts` & `MatchingMatrixGrid.vue`：补齐 `has_halo`/`is_turbid`/`read_timepoint` 类型契约；矩阵单元格 `H` 角标同步支持 `has_halo`，新增琥珀色 `T` 微角标与悬停提示。
+- `PlateReadingBoard.vue` & `PlateReadingBoard.css`：
+  - 键盘流支持 `H`/`T` 快捷键（当前焦点阳性切当前孔，刚打完阳性分自动跳格后紧按 `H`/`T` 自动回溯标给刚打完的阳性孔，不跳格；改回 `-` 自动清空 `H`/`T`）；
+  - 鼠标流在 6 颗等级笔刷下方新增互斥标记笔刷 `H 有晕环` / `T 中心混浊`，点位右上角及孔位对照表同步展示微角标；
+  - 提交区上方新增板级「读板时点」下拉（`未标注 / 18–24h / 48h 复看`，`localStorage` 记忆上次选择，优先回显板内既有记录）；
+  - 更新「判读参照」面板口径（`±` 提示排查自外裂解并稀释复点，新增 `H`/`T` 形态标记说明与挑菌诱导验证提示）。
+
 ---
 
 ## 3. 验证记录
 
-- 后端定向单测：`pytest tests/figure_studio/test_figure_studio_renderers.py tests/test_repo_hygiene.py -q` 通过。
-- 前端定向单测：`npx vitest run src/views/Strain/__tests__/matchingModule.test.ts src/views/Strain/__tests__/matchingMatrixGrid.test.ts src/views/Strain/__tests__/coverageAndBridgePanel.test.ts src/__tests__/vueSfcCompile.test.ts` 全部通过。
-- 前端静态检查与构建：`npm run lint`、`npx vue-tsc -b --noEmit`、`npm run build` 全部通过。
+- 后端定向单测：`pytest tests/test_biobank_matching_plates.py tests/test_biobank_matching_online_sync.py tests/test_biobank_matching_online_plate_sync.py tests/test_biobank_matching_analytics.py tests/test_cloud_db_outbox_and_mapper.py tests/test_cloud_db_write_hooks_and_allocation.py tests/test_repo_hygiene.py -q` 通过；`ruff` 与 `pyright` 0 错。
+- 前端定向单测：`npx vitest run src/views/Strain/__tests__/matchingPlateReading.test.ts src/views/Strain/__tests__/matchingMatrixGrid.test.ts src/views/Strain/__tests__/matchingModule.test.ts` 全部通过。
+- 前端静态检查与构建：`npm run lint`、`vue-tsc -b`、`npm run build` 全部通过。

@@ -167,4 +167,21 @@ describe('MatchingMatrixGrid 行列按需窗口渲染', () => {
     expect(table.get('[data-testid="inline-row-tree-svg"]').attributes('data-leaf-count')).toBe('50')
     expect(table.get('[data-testid="inline-col-tree-svg"]').attributes('data-leaf-count')).toBe('35')
   })
+
+  it('单元格根据 cell_meta.has_halo 与 is_turbid 渲染 H/T 微角标并在悬停提示中展示', () => {
+    const matrix = buildLargeMatrix(2, 2)
+    matrix.cell_meta[0]![0] = {
+      ...matrix.cell_meta[0]![0]!,
+      halo_diameter_mm: null,
+      has_halo: true,
+      is_turbid: true,
+    }
+    const wrapper = mountGrid(matrix)
+    const cell = wrapper.get('[data-testid="matrix-cell-0-0"]')
+    expect(cell.find('.micro-badge.halo').exists()).toBe(true)
+    expect(cell.find('.micro-badge.turbid').exists()).toBe(true)
+    const title = cell.attributes('title') || ''
+    expect(title).toContain('有晕环')
+    expect(title).toContain('中心混浊')
+  })
 })

@@ -457,4 +457,78 @@ describe('PlateReadingBoard', () => {
     expect(mockGetMatchingPlate).toHaveBeenLastCalledWith('plate_3')
     wrapper.unmount()
   })
+
+  it('支持键盘 H/T 自动回溯标给刚赋阳性分的孔、标记笔刷、阴性自动清空与读板时点提交', async () => {
+    window.localStorage.removeItem('biobank_plate_read_timepoint')
+    mockGetMatchingPlate.mockResolvedValue({
+      success: true,
+      item: {
+        ...PLATE_SUMMARY,
+        layout: { shape: 'square', capacity: 4, points: [], warnings: [] },
+        wells: WELLS,
+        assays: [
+          {
+            ...EXISTING_ASSAY,
+            condition: { has_halo: true, is_turbid: false, read_timepoint: '24h' },
+          },
+        ],
+        read_count: 1,
+      },
+    })
+    const wrapper = await mountBoard()
+
+    // 1. 回显既有 H 标记与读板时点
+    expect(wrapper.get('[data-testid="board-well-A1"]').find('[data-testid="well-flag-H-A1"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="board-well-A1"]').find('[data-testid="well-flag-T-A1"]').exists()).toBe(false)
+    const tpSelect = wrapper.get('[data-testid="read-timepoint-select"]')
+    expect((tpSelect.element as HTMLSelectElement).value).toBe('24h')
+
+    // 2. 键盘流：当前焦点 A2（首个未读），按 4 赋 +++ 并自动跳到 B1，紧按 h 与 t 应自动回溯打给 A2
+    const board = wrapper.get('[data-testid="plate-board"]')
+    await board.trigger('keydown', { key: '4' })
+    expect(wrapper.get('[data-testid="board-well-A2"]').text()).toContain('+++')
+    expect(wrapper.get('[data-testid="board-well-B1"]').classes()).toContain('active')
+
+    await board.trigger('keydown', { key: 'h' })
+    await board.trigger('keydown', { key: 't' })
+    expect(wrapper.get('[data-testid="board-well-A2"]').find('[data-testid="well-flag-H-A2"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="board-well-A2"]').find('[data-testid="well-flag-T-A2"]').exists()).toBe(true)
+    // 焦点保持在 B1 不乱跳
+    expect(wrapper.get('[data-testid="board-well-B1"]').classes()).toContain('active')
+
+    // 3. 鼠标标记笔刷：选中 T 笔刷点 A1（阳性）切换出 T，点 B1（未读阴性）不应标出 T
+    await wrapper.get('[data-testid="flag-brush-T"]').trigger('click')
+    await wrapper.get('[data-testid="board-well-A1"]').trigger('click')
+    expect(wrapper.get('[data-testid="board-well-A1"]').find('[data-testid="well-flag-T-A1"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="board-well-B1"]').trigger('click')
+    expect(wrapper.get('[data-testid="board-well-B1"]').find('[data-testid="well-flag-T-B1"]').exists()).toBe(false)
+
+    // 4. 将 A2 改回阴性 '-' 时自动清除 A2 的 H/T
+    await wrapper.get('[data-testid="palette--"]').trigger('click')
+    await wrapper.get('[data-testid="board-well-A2"]').trigger('click')
+    expect(wrapper.get('[data-testid="board-well-A2"]').find('[data-testid="well-flag-H-A2"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="board-well-A2"]').find('[data-testid="well-flag-T-A2"]').exists()).toBe(false)
+
+    // 5. 切换读板时点为 48h 并提交，校验 payload
+    await tpSelect.setValue('48h')
+    await wrapper.get('[data-testid="submit-plate-readings-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockSubmitMatchingPlateReadings).toHaveBeenCalledTimes(1)
+    const [, readings] = mockSubmitMatchingPlateReadings.mock.calls[0]
+    const a1Payload = readings.find((r: { well_label: string }) => r.well_label === 'A1')
+    const a2Payload = readings.find((r: { well_label: string }) => r.well_label === 'A2')
+    expect(a1Payload.has_halo).toBe(true)
+    expect(a1Payload.is_turbid).toBe(true)
+    expect(a1Payload.read_timepoint).toBe('48h')
+    expect(a2Payload.has_halo).toBe(false)
+    expect(a2Payload.is_turbid).toBe(false)
+
+    // 6. 判读参照包含自外裂解复点与 H/T 口径说明
+    await wrapper.get('[data-testid="toggle-reference-panel"]').trigger('click')
+    const refPanel = wrapper.get('[data-testid="reference-panel"]')
+    expect(refPanel.text()).toContain('稀释复点')
+    expect(refPanel.text()).toContain('H')
+    expect(refPanel.text()).toContain('T')
+    wrapper.unmount()
+  })
 })

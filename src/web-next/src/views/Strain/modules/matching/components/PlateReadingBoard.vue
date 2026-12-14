@@ -47,10 +47,43 @@ const emit = defineEmits<{
 const appStore = useAppStore()
 const confirmDialog = useConfirmDialog()
 
+const TIMEPOINT_STORAGE_KEY = 'biobank_plate_read_timepoint'
+
+const READ_TIMEPOINT_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: '', label: '未标注' },
+  { value: '24h', label: '18–24h' },
+  { value: '48h', label: '48h 复看' },
+]
+
+function loadSavedTimepoint(): string {
+  try {
+    return window.localStorage.getItem(TIMEPOINT_STORAGE_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+function persistTimepoint(val: string): void {
+  try {
+    if (val) {
+      window.localStorage.setItem(TIMEPOINT_STORAGE_KEY, val)
+    } else {
+      window.localStorage.removeItem(TIMEPOINT_STORAGE_KEY)
+    }
+  } catch {
+    // 忽略隐私模式或受限环境下的存储异常
+  }
+}
+
 const plates = ref<MatchingPlateSummary[]>([])
 const selectedPlateId = ref<string | null>(null)
 const plate = ref<MatchingPlateDetail | null>(null)
 const grades = ref<Record<string, SpotGrade>>({})
+/** 单点位可选表型标记（仅阳性孔生效）：H=有晕环，T=中心混浊(疑似温和) */
+const haloFlags = ref<Record<string, boolean>>({})
+const turbidFlags = ref<Record<string, boolean>>({})
+/** 最近一次被赋阳性分的点位，用于键盘自动跳格后紧按 H/T 回溯标记 */
+const lastGradedLabel = ref<string | null>(null)
 /** 本板已有读数的原始等级，用于覆盖前提示冲突 */
 const originalGrades = ref<Record<string, SpotGrade>>({})
 const dirty = ref<Set<string>>(new Set())
@@ -59,6 +92,8 @@ const unsavedLabels = ref<Set<string>>(new Set())
 const activePos = ref(0)
 const brushGrade = ref<SpotGrade>('-')
 const brushArmed = ref(false)
+const activeFlagBrush = ref<'' | 'H' | 'T'>('')
+const readTimepoint = ref<string>(loadSavedTimepoint())
 const loading = ref(false)
 const saving = ref(false)
 const statusFilter = ref<'all' | 'designed' | 'read'>('all')
@@ -152,7 +187,7 @@ const assignedLabels = computed(() =>
     .map((w) => w.well_label)
 )
 
-/** 孔位对照表：按点位顺序展示孔位 → 噬菌体 → 当前等级 */
+/** 孔位对照表：按点位顺序展示孔位 → 噬菌体 → 当前等级与 H/T 标记 */
 const wellTable = computed(() =>
   [...(plate.value?.wells || [])]
     .sort((a, b) => a.well_index - b.well_index)
@@ -161,6 +196,8 @@ const wellTable = computed(() =>
       phage: well.phage_name,
       status: well.well_status || 'normal',
       grade: grades.value[well.well_label] || '-',
+      hasHalo: Boolean(haloFlags.value[well.well_label]),
+      isTurbid: Boolean(turbidFlags.value[well.well_label]),
       touched: dirty.value.has(well.well_label),
     }))
 )
@@ -170,8 +207,13 @@ const GRADE_REFERENCE: ReadonlyArray<{ grade: SpotGrade; title: string; detail: 
   { grade: '+++', title: '强裂解', detail: '透明区大，仅边缘残留薄菌苔' },
   { grade: '++', title: '中等裂解', detail: '明显透亮斑，菌苔仍较完整' },
   { grade: '+', title: '弱裂解', detail: '稀疏噬斑或轻度透亮' },
-  { grade: '±', title: '临界', detail: '仅个别噬斑/极弱透亮，建议复点确认' },
+  { grade: '±', title: '临界', detail: '极弱透亮或个别噬斑，注意排除自外裂解，建议稀释复点' },
   { grade: '-', title: '无裂解', detail: '与对照一致，菌苔完整' },
+]
+
+const PHENOTYPE_FLAG_REFERENCE: ReadonlyArray<{ code: 'H' | 'T'; title: string; detail: string }> = [
+  { code: 'H', title: '有晕环 (Halo)', detail: '透明斑外圈存在半透明扩展环（常见于解聚酶活性，48h 更易观察）' },
+  { code: 'T', title: '中心混浊 (Turbid)', detail: '斑中心出现耐受菌回长或雾状混浊，疑似温和倾向，需挑菌诱导验证溶原' },
 ]
 
 function shortPhage(well: { phageName: string | null }): string {
@@ -347,9 +389,68 @@ function isActive(index: number): boolean {
   return activeRawIndex.value === index
 }
 
+const flagSummary = computed(() => {
+  let halo = 0
+  let turbid = 0
+  for (const label of assignedLabels.value) {
+    if (haloFlags.value[label]) halo += 1
+    if (turbidFlags.value[label]) turbid += 1
+  }
+  return { halo, turbid }
+})
+
+function hasHalo(label: string): boolean {
+  return Boolean(haloFlags.value[label])
+}
+
+function isTurbid(label: string): boolean {
+  return Boolean(turbidFlags.value[label])
+}
+
+function wellTooltip(label: string): string {
+  const well = wellByLabel.value.get(label)
+  const parts = [`${label} · ${well?.phageName || '空孔（未指派噬菌体）'}`]
+  if (well?.status === 'void') parts.push('已标记异常')
+  if (haloFlags.value[label]) parts.push('H 有晕环')
+  if (turbidFlags.value[label]) parts.push('T 中心混浊')
+  return parts.join(' · ')
+}
+
 function setGrade(label: string, grade: SpotGrade): void {
   if (!wellByLabel.value.get(label)?.phageId) return
   grades.value = { ...grades.value, [label]: grade }
+  if (grade === '-') {
+    if (haloFlags.value[label]) {
+      haloFlags.value = { ...haloFlags.value, [label]: false }
+    }
+    if (turbidFlags.value[label]) {
+      turbidFlags.value = { ...turbidFlags.value, [label]: false }
+    }
+    if (lastGradedLabel.value === label) {
+      lastGradedLabel.value = null
+    }
+  } else {
+    lastGradedLabel.value = label
+  }
+  const next = new Set(dirty.value)
+  next.add(label)
+  dirty.value = next
+  const nextUnsaved = new Set(unsavedLabels.value)
+  nextUnsaved.add(label)
+  unsavedLabels.value = nextUnsaved
+}
+
+function toggleWellFlag(label: string, flag: 'H' | 'T'): void {
+  if (!wellByLabel.value.get(label)?.phageId) return
+  if (gradeOf(label) === '-') {
+    appStore.showNotification('仅阳性裂解孔可标记 H（晕环）或 T（中心混浊）', 'info')
+    return
+  }
+  if (flag === 'H') {
+    haloFlags.value = { ...haloFlags.value, [label]: !haloFlags.value[label] }
+  } else {
+    turbidFlags.value = { ...turbidFlags.value, [label]: !turbidFlags.value[label] }
+  }
   const next = new Set(dirty.value)
   next.add(label)
   dirty.value = next
@@ -359,6 +460,10 @@ function setGrade(label: string, grade: SpotGrade): void {
 }
 
 function applyBrush(label: string): void {
+  if (activeFlagBrush.value) {
+    toggleWellFlag(label, activeFlagBrush.value)
+    return
+  }
   if (!brushArmed.value) return
   setGrade(label, brushGrade.value)
 }
@@ -366,6 +471,22 @@ function applyBrush(label: string): void {
 function selectBrushGrade(grade: SpotGrade): void {
   brushGrade.value = grade
   brushArmed.value = true
+  activeFlagBrush.value = ''
+}
+
+function selectFlagBrush(flag: 'H' | 'T'): void {
+  if (activeFlagBrush.value === flag) {
+    activeFlagBrush.value = ''
+    return
+  }
+  activeFlagBrush.value = flag
+  brushArmed.value = false
+}
+
+function onTimepointChange(event: Event): void {
+  const val = (event.target as HTMLSelectElement).value
+  readTimepoint.value = val
+  persistTimepoint(val)
 }
 
 function onWellClick(label: string, index: number): void {
@@ -398,14 +519,25 @@ function syncActiveToFirstUnread(): void {
 
 function fillAll(grade: SpotGrade): void {
   const next = { ...grades.value }
+  const nextHalo = { ...haloFlags.value }
+  const nextTurbid = { ...turbidFlags.value }
   const touched = new Set(dirty.value)
   const nextUnsaved = new Set(unsavedLabels.value)
   for (const label of assignedLabels.value) {
     next[label] = grade
+    if (grade === '-') {
+      nextHalo[label] = false
+      nextTurbid[label] = false
+    }
     touched.add(label)
     nextUnsaved.add(label)
   }
   grades.value = next
+  haloFlags.value = nextHalo
+  turbidFlags.value = nextTurbid
+  if (grade === '-') {
+    lastGradedLabel.value = null
+  }
   dirty.value = touched
   unsavedLabels.value = nextUnsaved
 }
@@ -418,10 +550,15 @@ function resetBoardDraft(): void {
 function loadGradesFromAssays(): void {
   if (!plate.value) return
   const next: Record<string, SpotGrade> = {}
+  const nextHalo: Record<string, boolean> = {}
+  const nextTurbid: Record<string, boolean> = {}
   const touched = new Set<string>()
   const originals: Record<string, SpotGrade> = {}
+  let detectedTimepoint = ''
   for (const well of plate.value.wells) {
     next[well.well_label] = '-'
+    nextHalo[well.well_label] = false
+    nextTurbid[well.well_label] = false
   }
   for (const assay of plate.value.assays) {
     if (!assay.well_label) continue
@@ -429,10 +566,22 @@ function loadGradesFromAssays(): void {
       normalizeSpotGrade(assay.spot_grade) || scoreToSpotGrade(assay.lysis_score)
     next[assay.well_label] = grade
     originals[assay.well_label] = grade
+    const cond = assay.condition && typeof assay.condition === 'object' ? assay.condition : {}
+    nextHalo[assay.well_label] = Boolean(cond.has_halo) && grade !== '-'
+    nextTurbid[assay.well_label] = Boolean(cond.is_turbid) && grade !== '-'
+    if (!detectedTimepoint && typeof cond.read_timepoint === 'string' && cond.read_timepoint.trim()) {
+      detectedTimepoint = cond.read_timepoint.trim()
+    }
     touched.add(assay.well_label)
   }
   grades.value = next
+  haloFlags.value = nextHalo
+  turbidFlags.value = nextTurbid
   originalGrades.value = originals
+  lastGradedLabel.value = null
+  if (detectedTimepoint) {
+    readTimepoint.value = detectedTimepoint
+  }
   dirty.value = touched
   unsavedLabels.value = new Set()
 }
@@ -543,6 +692,25 @@ function handleKeydown(event: KeyboardEvent): void {
     }
     return
   }
+  if (!event.ctrlKey && !event.metaKey && !event.altKey && (key === 'h' || key === 'H' || key === 't' || key === 'T')) {
+    const flag: 'H' | 'T' = key === 'h' || key === 'H' ? 'H' : 'T'
+    const rawIndex = activeRawIndex.value
+    const curLabel = rawIndex >= 0 ? displayPoints.value[rawIndex]?.label : undefined
+    // 当前焦点已是阳性则切当前孔；若刚打完阳性分自动跳到下一格，则回溯标给刚打完的阳性孔
+    let targetLabel = curLabel
+    if (
+      (!curLabel || gradeOf(curLabel) === '-') &&
+      lastGradedLabel.value &&
+      gradeOf(lastGradedLabel.value) !== '-'
+    ) {
+      targetLabel = lastGradedLabel.value
+    }
+    if (targetLabel) {
+      event.preventDefault()
+      toggleWellFlag(targetLabel, flag)
+    }
+    return
+  }
   switch (key) {
     case 'ArrowRight':
     case 'Tab':
@@ -575,12 +743,19 @@ function handleKeydown(event: KeyboardEvent): void {
 function buildPendingReadings(): PlateReadingInput[] {
   return assignedLabels.value
     .filter((label) => dirty.value.has(label))
-    .map((label) => ({
-      well_label: label,
-      spot_grade: grades.value[label] || '-',
-      assay_date: props.panel?.assay_date || undefined,
-      operator: props.panel?.operator || undefined,
-    }))
+    .map((label) => {
+      const grade = grades.value[label] || '-'
+      const isPositive = grade !== '-'
+      return {
+        well_label: label,
+        spot_grade: grade,
+        has_halo: isPositive ? Boolean(haloFlags.value[label]) : false,
+        is_turbid: isPositive ? Boolean(turbidFlags.value[label]) : false,
+        read_timepoint: readTimepoint.value || null,
+        assay_date: props.panel?.assay_date || undefined,
+        operator: props.panel?.operator || undefined,
+      }
+    })
 }
 
 /** 与已有读数不同、即将被覆盖的点位 */
@@ -849,12 +1024,26 @@ onMounted(() => {
                   },
                 ]"
                 :style="{ left: `${point.x * 100}%`, top: `${point.y * 100}%` }"
-                :title="`${point.label} · ${wellByLabel.get(point.label)?.phageName || '空孔（未指派噬菌体）'}${
-                  wellByLabel.get(point.label)?.status === 'void' ? ' · 已标记异常' : ''
-                }`"
+                :title="wellTooltip(point.label)"
                 :data-testid="`board-well-${point.label}`"
                 @click="onWellClick(point.label, idx)"
               >
+                <span v-if="hasHalo(point.label) || isTurbid(point.label)" class="well-flags">
+                  <span
+                    v-if="hasHalo(point.label)"
+                    class="well-flag flag-h"
+                    :data-testid="`well-flag-H-${point.label}`"
+                  >
+                    H
+                  </span>
+                  <span
+                    v-if="isTurbid(point.label)"
+                    class="well-flag flag-t"
+                    :data-testid="`well-flag-T-${point.label}`"
+                  >
+                    T
+                  </span>
+                </span>
                 <span class="well-grade">{{ GRADE_SHORT[gradeOf(point.label)] }}</span>
                 <span v-if="showPhage && wellByLabel.get(point.label)?.phageName" class="well-phage">
                   {{ shortPhage({ phageName: wellByLabel.get(point.label)?.phageName ?? null }) }}
@@ -898,10 +1087,35 @@ onMounted(() => {
               </button>
             </div>
 
+            <div class="flag-palette" data-testid="flag-palette">
+              <button
+                type="button"
+                class="flag-brush-btn flag-brush-h"
+                :class="{ active: activeFlagBrush === 'H' }"
+                data-testid="flag-brush-H"
+                @click="selectFlagBrush('H')"
+              >
+                <span class="flag-dot flag-h">H</span>
+                <span>有晕环</span>
+                <small v-if="flagSummary.halo > 0">{{ flagSummary.halo }}</small>
+              </button>
+              <button
+                type="button"
+                class="flag-brush-btn flag-brush-t"
+                :class="{ active: activeFlagBrush === 'T' }"
+                data-testid="flag-brush-T"
+                @click="selectFlagBrush('T')"
+              >
+                <span class="flag-dot flag-t">T</span>
+                <span>中心混浊</span>
+                <small v-if="flagSummary.turbid > 0">{{ flagSummary.turbid }}</small>
+              </button>
+            </div>
+
             <p class="keyboard-hint">
-              点选等级后点击点位即可打点；也可用键盘 <kbd>0</kbd>–<kbd>5</kbd> 给当前点位赋值并自动跳到下一个未读点位，
-              <kbd>Enter</kbd> 跳到下一未读点位（本板录完后 <kbd>Enter</kbd> 保存并进入下一板），<kbd>空格</kbd> 整板全阴，
-              <kbd>Ctrl</kbd>+<kbd>Enter</kbd> 提交。
+              点选等级或标记笔刷后点击点位；键盘 <kbd>0</kbd>–<kbd>5</kbd> 赋值并自动跳格，
+              <kbd>H</kbd>/<kbd>T</kbd> 给刚赋分或当前阳性孔标晕环/混浊，<kbd>Enter</kbd> 下一未读/下一板，
+              <kbd>空格</kbd> 全阴，<kbd>Ctrl</kbd>+<kbd>Enter</kbd> 提交。
             </p>
 
             <div class="quick-actions">
@@ -964,7 +1178,11 @@ onMounted(() => {
                   {{ row.label }}
                 </button>
                 <span class="well-table-phage">{{ row.phage || '空孔' }}</span>
-                <span class="well-table-grade">{{ row.grade }}</span>
+                <span class="well-table-grade">
+                  {{ row.grade }}
+                  <span v-if="row.hasHalo" class="table-flag flag-h">H</span>
+                  <span v-if="row.isTurbid" class="table-flag flag-t">T</span>
+                </span>
                 <span v-if="row.status === 'void'" class="well-table-void">异常</span>
               </div>
             </div>
@@ -973,6 +1191,14 @@ onMounted(() => {
               <p class="panel-title">判读参照（按菌苔透亮程度分级）</p>
               <div v-for="item in GRADE_REFERENCE" :key="item.grade" class="ref-row">
                 <span class="ref-swatch" :class="gradeClass(item.grade)">{{ GRADE_SHORT[item.grade] }}</span>
+                <div class="ref-text">
+                  <strong>{{ item.title }}</strong>
+                  <small>{{ item.detail }}</small>
+                </div>
+              </div>
+              <p class="panel-title ref-flag-title">可选形态标记（仅阳性孔）</p>
+              <div v-for="item in PHENOTYPE_FLAG_REFERENCE" :key="item.code" class="ref-flag-row">
+                <span class="ref-swatch" :class="item.code === 'H' ? 'flag-h' : 'flag-t'">{{ item.code }}</span>
                 <div class="ref-text">
                   <strong>{{ item.title }}</strong>
                   <small>{{ item.detail }}</small>
@@ -1020,6 +1246,20 @@ onMounted(() => {
                 {{ savingWells ? '保存中...' : '保存点位' }}
               </button>
             </div>
+
+            <label class="timepoint-bar">
+              <span>读板时点</span>
+              <select
+                :value="readTimepoint"
+                class="wb-select timepoint-select"
+                data-testid="read-timepoint-select"
+                @change="onTimepointChange"
+              >
+                <option v-for="opt in READ_TIMEPOINT_OPTIONS" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+            </label>
 
             <button
               type="button"

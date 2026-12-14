@@ -139,6 +139,10 @@ export interface PlateReadingInput {
   spot_grade?: string | null
   lysis_score?: number | null
   eop?: number | null
+  has_halo?: boolean
+  is_turbid?: boolean
+  read_timepoint?: string | null
+  condition?: Record<string, unknown>
   notes?: string | null
   assay_date?: string | null
   operator?: string | null
@@ -194,10 +198,12 @@ export interface MatchingMatrixCellMeta {
   lysis_score: number | null
   plaque_diameter_mm: number | null
   halo_diameter_mm: number | null
+  has_halo?: boolean
+  is_turbid?: boolean
   growth_inhibition_pct: number | null
   auc_ratio: number | null
   has_od_curve: boolean
-  source_type: string
+  source_type?: string
 }
 
 export interface MatchingMatrixResponse {

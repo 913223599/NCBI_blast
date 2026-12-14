@@ -556,7 +556,12 @@ function hasOdBadge(meta: MatchingMatrixCellMeta | undefined): boolean {
 
 function hasHaloBadge(meta: MatchingMatrixCellMeta | undefined): boolean {
   if (!meta) return false
-  return meta.halo_diameter_mm !== null && meta.halo_diameter_mm !== undefined
+  return Boolean(meta.has_halo || (meta.halo_diameter_mm !== null && meta.halo_diameter_mm !== undefined))
+}
+
+function hasTurbidBadge(meta: MatchingMatrixCellMeta | undefined): boolean {
+  if (!meta) return false
+  return Boolean(meta.is_turbid)
 }
 
 function buildCellTooltip(rIdx: number, cIdx: number): string {
@@ -573,6 +578,11 @@ function buildCellTooltip(rIdx: number, cIdx: number): string {
   if (meta.growth_inhibition_pct !== null) parts.push(`抑制率: ${meta.growth_inhibition_pct}%`)
   if (meta.halo_diameter_mm !== null && meta.halo_diameter_mm !== undefined) {
     parts.push(`晕环: ${meta.halo_diameter_mm} mm`)
+  } else if (meta.has_halo) {
+    parts.push('有晕环(H)')
+  }
+  if (meta.is_turbid) {
+    parts.push('中心混浊/疑似温和(T)')
   }
   if (meta.count > 1) parts.push(`复孔数: ${meta.count}`)
   return parts.join(' | ')
@@ -1035,6 +1045,7 @@ function onSelectAllPhagesChange(event: Event): void {
                 <span class="cell-badges">
                   <span v-if="hasOdBadge(getCellMeta(rIdx, cIdx))" class="micro-badge od">OD</span>
                   <span v-if="hasHaloBadge(getCellMeta(rIdx, cIdx))" class="micro-badge halo">H</span>
+                  <span v-if="hasTurbidBadge(getCellMeta(rIdx, cIdx))" class="micro-badge turbid">T</span>
                 </span>
               </button>
             </td>
@@ -1099,6 +1110,7 @@ function onSelectAllPhagesChange(event: Event): void {
                 <span class="cell-badges">
                   <span v-if="hasOdBadge(getCellMeta(rIdx, cIdx))" class="micro-badge od">OD</span>
                   <span v-if="hasHaloBadge(getCellMeta(rIdx, cIdx))" class="micro-badge halo">H</span>
+                  <span v-if="hasTurbidBadge(getCellMeta(rIdx, cIdx))" class="micro-badge turbid">T</span>
                 </span>
               </button>
             </td>
@@ -1548,6 +1560,11 @@ function onSelectAllPhagesChange(event: Event): void {
 
 .micro-badge.halo {
   background: rgba(14, 116, 144, 0.85);
+  color: #ffffff;
+}
+
+.micro-badge.turbid {
+  background: rgba(217, 119, 6, 0.9);
   color: #ffffff;
 }
 
