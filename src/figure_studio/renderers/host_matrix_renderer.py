@@ -34,6 +34,36 @@ _HEAT_MONO = LinearSegmentedColormap.from_list(
 )
 
 
+def _format_cell_value(value: float, *, compact: bool = False) -> str:
+    """格式化单元格分值：整数去小数点，小数（如 EOP=0.05）保留有效数字避免被四舍五入为 0。"""
+    if abs(value) < 1e-12:
+        return "0"
+    if abs(value - round(value)) < 1e-6:
+        return f"{round(value):.0f}"
+    if abs(value) >= 10:
+        return f"{value:.0f}" if compact else f"{value:.1f}"
+    if abs(value) >= 1:
+        return f"{value:.1f}"
+    return f"{value:.2g}"
+
+
+def _compute_matrix_cell_metrics(
+    fig_w: float,
+    fig_h: float,
+    mat_w_ratio: float,
+    mat_h_ratio: float,
+    nr: int,
+    nc: int,
+) -> Tuple[float, float, float]:
+    """估算热图主网格单个格子的物理尺寸 (pt)、自适应标注字号与边线宽度。"""
+    cell_w_pt = (fig_w * mat_w_ratio / max(1, nc)) * 72.0
+    cell_h_pt = (fig_h * mat_h_ratio / max(1, nr)) * 72.0
+    cell_pt = min(cell_w_pt, cell_h_pt)
+    val_fsize = max(2.6, min(7.2, cell_pt * 0.44))
+    edge_lw = max(0.25, min(0.9, cell_pt * 0.04))
+    return cell_pt, val_fsize, edge_lw
+
+
 def _draw_dual_tree_heatmap(
     row_labels: List[str],
     col_labels: List[str],
@@ -56,14 +86,19 @@ def _draw_dual_tree_heatmap(
         col_labels = [col_labels[i] for i in c_ord]
         mat = mat[:, c_ord]
 
-    fig_w = max(9.6, min(16.0, 4.2 + nc * 0.42))
-    fig_h = max(7.2, min(14.0, 4.0 + nr * 0.36))
+    # 大矩阵随行列规模适度放大画布（对齐 VIRIDIC 自适应策略），保证 100+ 列时单元格仍可清晰标注分值
+    max_w = 16.0 if nc <= 32 else min(34.0, 16.0 + (nc - 32) * 0.16)
+    max_h = 14.0 if nr <= 28 else min(28.0, 14.0 + (nr - 28) * 0.22)
+    fig_w = max(9.6, min(max_w, 4.2 + nc * 0.28))
+    fig_h = max(7.2, min(max_h, 4.0 + nr * 0.32))
     fig = plt.figure(figsize=(fig_w, fig_h), dpi=req.dpi, facecolor="white")
+    w_ratios = [1.2, 1.35, max(3.6, nc * 0.34)]
+    h_ratios = [max(3.0, nr * 0.30), 0.95, 1.05]
     gs = fig.add_gridspec(
         3,
         3,
-        width_ratios=[1.2, 1.35, max(3.6, nc * 0.34)],
-        height_ratios=[max(3.0, nr * 0.30), 0.95, 1.05],
+        width_ratios=w_ratios,
+        height_ratios=h_ratios,
         wspace=0.04,
         hspace=0.04,
     )
@@ -96,7 +131,10 @@ def _draw_dual_tree_heatmap(
     ax_rlbl.set_ylim(-0.5, nr - 0.5)
     ax_rlbl.invert_yaxis()
     ax_rlbl.axis("off")
-    rf = max(6.2, min(8.6, 150.0 / max(6, nr)))
+    mat_w_ratio = 0.92 * (w_ratios[2] / sum(w_ratios))
+    mat_h_ratio = 0.84 * (h_ratios[0] / sum(h_ratios))
+    cell_pt, val_fsize, edge_lw = _compute_matrix_cell_metrics(fig_w, fig_h, mat_w_ratio, mat_h_ratio, nr, nc)
+    rf = max(3.6, min(8.6, ((fig_h * mat_h_ratio) / max(1, nr)) * 72.0 * 0.58))
     for i, lbl in enumerate(row_labels):
         draw_text(ax_rlbl, 0.94, i, lbl, fontsize=rf, fontstyle="italic", ha="right", va="center", color="#0f172a")
         ax_rlbl.plot([0.96, 1.0], [i, i], color="#cbd5e1", linewidth=0.5, linestyle=":")
@@ -108,20 +146,32 @@ def _draw_dual_tree_heatmap(
     ax_mat.set_xlim(0, nc)
     ax_mat.set_ylim(nr, 0)
     ax_mat.axis("off")
+    show_nums = req.show_values and cell_pt >= 4.5
+    compact_nums = cell_pt < 10.0
     for i in range(nr):
         for j in range(nc):
             v = float(mat[i, j])
-            rgba = cmap(np.clip((v - vmin) / span, 0.0, 1.0))
-            ax_mat.add_patch(Rectangle((j, i), 1.0, 1.0, facecolor=rgba, edgecolor="#ffffff", linewidth=0.9))
-            if req.show_values and nr <= 16 and nc <= 18:
-                t_col = "#ffffff" if ((v - vmin) / span) >= 0.55 else "#0f172a"
-                draw_text(ax_mat, j + 0.5, i + 0.5, f"{v:.0f}", fontsize=6.2, ha="center", va="center", color=t_col)
+            norm = float(np.clip((v - vmin) / span, 0.0, 1.0))
+            rgba = cmap(norm)
+            ax_mat.add_patch(Rectangle((j, i), 1.0, 1.0, facecolor=rgba, edgecolor="#ffffff", linewidth=edge_lw))
+            if show_nums:
+                t_col = "#ffffff" if norm >= 0.52 else "#0f172a"
+                draw_text(
+                    ax_mat,
+                    j + 0.5,
+                    i + 0.5,
+                    _format_cell_value(v, compact=compact_nums),
+                    fontsize=val_fsize,
+                    ha="center",
+                    va="center",
+                    color=t_col,
+                )
 
     # 4. 列名独立空白带（位于热图与底部噬菌体树之间，彻底零碰撞）
     ax_clbl.set_xlim(0, nc)
     ax_clbl.set_ylim(0, 1)
     ax_clbl.axis("off")
-    cf = max(6.2, min(8.2, 160.0 / max(6, nc)))
+    cf = max(3.2, min(8.2, ((fig_w * mat_w_ratio) / max(1, nc)) * 72.0 * 0.58))
     for j, clbl in enumerate(col_labels):
         ax_clbl.plot([j + 0.5, j + 0.5], [0.95, 1.0], color="#cbd5e1", linewidth=0.5, linestyle=":")
         draw_text(ax_clbl, j + 0.5, 0.90, clbl, fontsize=cf, rotation=90, ha="center", va="top", color="#0f172a", fontweight="bold")
@@ -178,12 +228,21 @@ def _draw_sparse_specificity(
         g: pal.taxon_colors[i % len(pal.taxon_colors)] for i, g in enumerate(uniq_groups)
     }
 
-    fig_w = max(9.6, min(16.0, 3.6 + nc * 0.34))
-    fig_h = max(5.6, min(12.5, 2.4 + nr * 0.30))
+    max_w = 16.0 if nc <= 32 else min(34.0, 16.0 + (nc - 32) * 0.16)
+    max_h = 12.5 if nr <= 28 else min(26.0, 12.5 + (nr - 28) * 0.22)
+    fig_w = max(9.6, min(max_w, 3.6 + nc * 0.28))
+    fig_h = max(5.6, min(max_h, 2.4 + nr * 0.28))
     fig = plt.figure(figsize=(fig_w, fig_h), dpi=req.dpi, facecolor="white")
-    gs = fig.add_gridspec(1, 2, width_ratios=[4.2, 1.15], wspace=0.04)
+    w_ratios = [4.2, 1.15]
+    gs = fig.add_gridspec(1, 2, width_ratios=w_ratios, wspace=0.04)
     ax = fig.add_subplot(gs[0, 0])
     ax_leg = fig.add_subplot(gs[0, 1])
+
+    mat_w_ratio = 0.82 * (w_ratios[0] / sum(w_ratios))
+    mat_h_ratio = 0.72
+    cell_pt, val_fsize, edge_lw = _compute_matrix_cell_metrics(fig_w, fig_h, mat_w_ratio, mat_h_ratio, nr, nc)
+    show_nums = req.show_values and cell_pt >= 4.5
+    compact_nums = cell_pt < 10.0
 
     ax.set_xlim(0, nc)
     ax.set_ylim(nr, 0)
@@ -197,12 +256,23 @@ def _draw_sparse_specificity(
             else:
                 fc = "#f8fafc"
                 alpha = 1.0
-            ax.add_patch(Rectangle((j, i), 1.0, 1.0, facecolor=fc, alpha=alpha, edgecolor="#e2e8f0", linewidth=0.45))
+            ax.add_patch(Rectangle((j, i), 1.0, 1.0, facecolor=fc, alpha=alpha, edgecolor="#e2e8f0", linewidth=edge_lw))
+            if show_nums and v > 0:
+                draw_text(
+                    ax,
+                    j + 0.5,
+                    i + 0.5,
+                    _format_cell_value(v, compact=compact_nums),
+                    fontsize=val_fsize,
+                    ha="center",
+                    va="center",
+                    color="#ffffff",
+                )
 
     ax.set_yticks(np.arange(nr) + 0.5)
-    ax.set_yticklabels(row_labels, fontsize=max(6.0, min(8.2, 150.0 / max(6, nr))), color="#0f172a")
+    ax.set_yticklabels(row_labels, fontsize=max(3.6, min(8.2, ((fig_h * mat_h_ratio) / max(1, nr)) * 72.0 * 0.58)), color="#0f172a")
     ax.set_xticks(np.arange(nc) + 0.5)
-    ax.set_xticklabels(col_labels, rotation=90, fontsize=max(5.8, min(8.0, 160.0 / max(6, nc))), color="#0f172a")
+    ax.set_xticklabels(col_labels, rotation=90, fontsize=max(3.2, min(8.0, ((fig_w * mat_w_ratio) / max(1, nc)) * 72.0 * 0.58)), color="#0f172a")
     ax.tick_params(length=0)
     for sp in ax.spines.values():
         sp.set_edgecolor("#cbd5e1")

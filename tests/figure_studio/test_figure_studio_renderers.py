@@ -298,6 +298,75 @@ def test_host_matrix_renderer_modes(tmp_path: Path) -> None:
         assert "Depo_1" in svg_txt
 
 
+def test_host_matrix_value_annotations_scale_to_large_matrices() -> None:
+    """大矩阵（含 24x60 与 20x142 真实配型规模）启用 show_values 时仍须自适应绘制单元格分值，且小数不被抹零。"""
+    import matplotlib.pyplot as plt
+    import matplotlib.text as mtext
+    import numpy as np
+
+    from src.figure_studio.renderers.host_matrix_renderer import (
+        _draw_dual_tree_heatmap,
+        _draw_sparse_specificity,
+    )
+
+    nr, nc = 24, 60
+    rows = [f"Phage_{i:02d}" for i in range(nr)]
+    cols = [f"Host_{j:03d}" for j in range(nc)]
+    mat = np.zeros((nr, nc), dtype=float)
+    for i in range(nr):
+        mat[i, i % nc] = 4.0
+        mat[i, (i + 1) % nc] = 0.05  # 验证小数 EOP 不会被格式化为 "0"
+
+    req = HostMatrixRenderRequest(
+        mode="dual_tree_heatmap",
+        row_labels=rows,
+        col_labels=cols,
+        values=mat.tolist(),
+        col_groups=["Vibrio"] * nc,
+        show_values=True,
+        cluster_rows=False,
+        cluster_cols=False,
+        formats=["png"],
+        dpi=120,
+    )
+    dual_fig = _draw_dual_tree_heatmap(list(rows), list(cols), mat.copy(), req)
+    dual_texts = [t.get_text() for t in dual_fig.findobj(mtext.Text)]
+    assert dual_texts.count("4") >= nr
+    assert dual_texts.count("0.05") >= nr
+    plt.close(dual_fig)
+
+    # 稀疏特异性矩阵同样响应 show_values
+    sparse_req = req.model_copy(update={"mode": "sparse_specificity"})
+    sparse_fig = _draw_sparse_specificity(list(rows), list(cols), mat.copy(), ["Vibrio"] * nc, sparse_req)
+    sparse_texts = [t.get_text() for t in sparse_fig.findobj(mtext.Text)]
+    assert sparse_texts.count("4") >= nr
+    assert sparse_texts.count("0.05") >= nr
+    plt.close(sparse_fig)
+
+    # 142 列宽矩阵（与用户实测配型宿主数一致）仍须绘制单元格分值
+    wide_nr, wide_nc = 20, 142
+    wide_mat = np.zeros((wide_nr, wide_nc), dtype=float)
+    for i in range(wide_nr):
+        wide_mat[i, i * 5 % wide_nc] = 5.0
+    wide_req = HostMatrixRenderRequest(
+        mode="dual_tree_heatmap",
+        row_labels=[f"HJPV{i:04d}" for i in range(wide_nr)],
+        col_labels=[f"HJBV{j:04d}" for j in range(wide_nc)],
+        values=wide_mat.tolist(),
+        show_values=True,
+        cluster_rows=False,
+        cluster_cols=False,
+        formats=["png"],
+        dpi=120,
+    )
+    wide_fig = _draw_dual_tree_heatmap(
+        list(wide_req.row_labels), list(wide_req.col_labels), wide_mat.copy(), wide_req
+    )
+    wide_texts = [t.get_text() for t in wide_fig.findobj(mtext.Text)]
+    assert wide_texts.count("5") >= wide_nr
+    plt.close(wide_fig)
+
+
 def test_viridic_truncate_items_keeps_matrix_aligned() -> None:
     from src.figure_studio import data_bridge
 
