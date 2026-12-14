@@ -884,7 +884,7 @@ class BiobankSyncPipeline:
         for rec in conn.execute(
             """
             SELECT id, name, accession, species, strain, sample_type, sequence_type, sequence,
-                   source, host, collection_date, country, box_id, position, sample_code,
+                   source, host, collection_date, country, freezer_id, box_id, position, sample_code,
                    code_source, code_category, code_genus, code_serial, metadata
             FROM records
             """

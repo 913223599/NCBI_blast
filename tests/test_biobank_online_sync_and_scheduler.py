@@ -1196,3 +1196,68 @@ def test_remote_field_clear_notes_single_sheet_delete_guard_and_cache_invalidate
         strains_route.invalidate_cache()
 
 
+def test_strain_sync_skips_unchanged_rows_with_physical_freezer_box_id(tmp_path: Path) -> None:
+    """已入物理冰箱的菌株本地保留物理 box_id，二次在线同步时不得反复误判为变更并重复生成 Outbox。"""
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path)
+
+    csv_path = tmp_path / "strain_freezer.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                "编号,种名,菌株来源,保存位置,入库时间",
+                "HJBV0001,Vibrio parahaemolyticus,海水,HJBV-AA-01~03,2026-12-09",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins"),
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    connector = pipeline.create_connector(
+        {
+            "plugin_id": "local_file_sync",
+            "name": "物理冰箱菌株同步测试",
+            "target_type": "strain_records",
+            "config": {"path": str(csv_path)},
+        }
+    )
+
+    run1 = pipeline.commit_sync(connector["id"], conflict_strategy="overwrite_remote")
+    assert run1["inserted_count"] == 1
+
+    # 模拟该菌株已分配进物理冰箱，box_id 为物理盒 ID
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE records SET freezer_id = 'freezer_1', box_id = 'box_2_1_1_1' WHERE sample_code = 'HJBV0001'"
+        )
+        conn.execute("DELETE FROM sync_outbox")
+        conn.commit()
+
+    # 表格数据未变，再次同步应 0 更新、全部跳过，且不产生无意义的 bacterial Outbox
+    run2 = pipeline.commit_sync(
+        connector["id"],
+        conflict_strategy="overwrite_remote",
+        skip_unchanged_rows=True,
+    )
+    assert run2["inserted_count"] == 0
+    assert run2["updated_count"] == 0
+    assert run2["skipped_count"] == 1
+
+    with sqlite3.connect(db_path) as conn:
+        box_after = conn.execute("SELECT box_id FROM records WHERE sample_code = 'HJBV0001'").fetchone()[0]
+        pending_cnt = conn.execute("SELECT COUNT(*) FROM sync_outbox WHERE status = 'pending'").fetchone()[0]
+    assert box_after == "box_2_1_1_1"
+    assert pending_cnt == 0
+
+
+

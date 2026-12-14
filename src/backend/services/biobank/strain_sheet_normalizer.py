@@ -1049,6 +1049,7 @@ def is_strain_record_changed(existing_row: Any, incoming: Dict[str, Any]) -> boo
     )
     row_keys = set(existing_row.keys())
     has_local_seq = bool("sequence" in row_keys and str(existing_row["sequence"] or "").strip())
+    has_physical_freezer = bool("freezer_id" in row_keys and str(existing_row["freezer_id"] or "").strip())
 
     for field in scalar_fields:
         old_val = existing_row[field] if field in row_keys else None
@@ -1060,6 +1061,9 @@ def is_strain_record_changed(existing_row: Any, incoming: Dict[str, Any]) -> boo
             if field == "accession" and new_norm == "" and old_norm != "":
                 continue
             if field == "sequence_type" and new_norm == "" and has_local_seq:
+                continue
+            # 已放入物理冰箱的菌株本地保留物理 box_id，不与远端逻辑盒号触发假变更
+            if field == "box_id" and has_physical_freezer:
                 continue
             return True
 
