@@ -1,7 +1,7 @@
-# 配型谱性能优化、双进化树、表型相似度推测与板读数 H/T 升级留档（v2.7.38 – v2.7.63）
+# 配型谱性能优化、双进化树、表型相似度推测与板读数 H/T 升级留档（v2.7.38 – v2.7.64）
 
 - **日期**：2026-12-14
-- **版本范围**：`v2.7.38` – `v2.7.63`（按每项问题递增 `0.0.1`）
+- **版本范围**：`v2.7.38` – `v2.7.64`（按每项问题递增 `0.0.1`）
 - **关联模块**：
   - `src/figure_studio/renderers/host_matrix_renderer.py`
   - `src/web-next/src/views/Strain/modules/matching/composables/useMatchingWorkspace.ts`
@@ -128,6 +128,9 @@
 ### 2.24 `v2.7.63` — 全面完善中英文双语帮助中心（14 篇中英对称 + 语言热切换）
 - `src/utils/help_manager.py`、`src/backend/routes/core.py`、`settingsAndStrain.ts`、`HelpView.vue`：打通 `?lang=` 双语帮助目录与正文拉取（英文优先读 `resources/help/en/*.md`，缺失安全回退中文，保持严格路径穿越守卫），前端监听 `appStore.locale` 实时热切换并保持当前阅读主题。
 - 全面更新 `resources/help/*.md` 并新增云端数据库专题 `cloud_database_and_sync.md`（共 14 篇），补全 8 卡片菌毒种库、斑马标签打印、实验板与三轮键盘读数、内嵌轮换进化树、表型相似度推测、TiDB Cloud 双库同步、存储维护与前端构建更新等内容；同步新建 14 篇 1:1 对应的英文版 `resources/help/en/*.md` 及前后端双语单测。
+
+### 2.25 `v2.7.64` — 重构配型板读数与实验明细空任务页面
+- `PlateReadingBoard.vue`、`PlateReadingBoard.css`、`MatchingModule.vue`：修复未选面板/无实验板时右侧主卡片因 `width: fit-content` 缩成细长白柱的问题（空态改为全宽铺满）；区分「未选择面板（直接展示已有面板快捷入口 + 前往实验设计 / + 新建面板）」与「当前面板暂无实验板（一键前往实验设计生成板）」两类引导；同时区分实验明细表「筛选无匹配（一键重置筛选）」与「暂无数据」空态。
 
 ---
 

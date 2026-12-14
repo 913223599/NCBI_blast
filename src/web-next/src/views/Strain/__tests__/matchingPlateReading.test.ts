@@ -619,4 +619,39 @@ describe('PlateReadingBoard', () => {
       vi.useRealTimers()
     }
   })
+
+  it('未选面板或面板下暂无实验板时展示铺满容器的结构化空态引导，支持快捷选板与跳转设计', async () => {
+    mockListMatchingPlates.mockResolvedValue({ items: [], total: 0 })
+    const panels = [
+      { id: 'panel_1', name: '弧菌配型实验A', assay_count: 120 },
+      { id: 'panel_2', name: '沙门氏菌实验B', assay_count: 45 },
+    ]
+    // 场景 A：未选具体面板（全部配型记录）
+    const wrapper = mount(PlateReadingBoard, {
+      props: {
+        panelId: null,
+        panel: null,
+        panels: panels as never,
+      },
+    })
+    await flushPromises()
+
+    const boardPanel = wrapper.get('.board-panel')
+    expect(boardPanel.classes()).toContain('is-empty')
+    expect(wrapper.get('[data-testid="plate-reading-empty"]').text()).toContain('尚未选择配型实验面板')
+    const pickBtn = wrapper.get('[data-testid="empty-pick-panel-panel_1"]')
+    await pickBtn.trigger('click')
+    expect(wrapper.emitted('select-panel')?.[0]).toEqual(['panel_1'])
+
+    await wrapper.get('[data-testid="empty-create-panel-btn"]').trigger('click')
+    expect(wrapper.emitted('create-panel')).toHaveLength(1)
+
+    // 场景 B：已选具体面板，但尚未在实验设计中生成板
+    await wrapper.setProps({ panelId: 'panel_1', panel: panels[0] as never })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="plate-reading-empty"]').text()).toContain('当前面板暂无实验板')
+    await wrapper.get('[data-testid="empty-go-design-btn"]').trigger('click')
+    expect(wrapper.emitted('go-design')).toHaveLength(1)
+    wrapper.unmount()
+  })
 })

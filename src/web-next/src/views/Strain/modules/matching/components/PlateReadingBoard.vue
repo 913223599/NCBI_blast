@@ -37,11 +37,17 @@ const logger = createLogger('MatchingPlateReading')
 interface Props {
   panelId: string | null
   panel: MatchingPanel | null
+  panels?: MatchingPanel[]
 }
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), {
+  panels: () => [],
+})
 
 const emit = defineEmits<{
   (e: 'refresh'): void
+  (e: 'select-panel', panelId: string): void
+  (e: 'go-design'): void
+  (e: 'create-panel'): void
 }>()
 
 const appStore = useAppStore()
@@ -1074,9 +1080,68 @@ onBeforeUnmount(() => {
       </ul>
     </aside>
 
-    <section class="board-panel wb-card">
-      <div v-if="!plate" class="board-empty">
-        <p>{{ loading ? '正在加载...' : '选择左侧实验板开始读数' }}</p>
+    <section class="board-panel wb-card" :class="{ 'is-empty': !plate }">
+      <div v-if="!plate" class="board-empty" data-testid="plate-reading-empty">
+        <template v-if="loading">
+          <p class="empty-desc">正在加载实验板...</p>
+        </template>
+        <template v-else-if="!panelId">
+          <h4 class="empty-title">尚未选择配型实验面板</h4>
+          <p class="empty-desc">
+            板读数按具体实验面板下的实验板录入；请先从下方选择一个已有实验面板，或新建实验面板并生成板位。
+          </p>
+          <div v-if="props.panels.length > 0" class="empty-panel-picks">
+            <button
+              v-for="item in props.panels"
+              :key="item.id"
+              type="button"
+              class="empty-panel-chip"
+              :data-testid="`empty-pick-panel-${item.id}`"
+              @click="emit('select-panel', item.id)"
+            >
+              <strong>{{ item.name }}</strong>
+              <small v-if="typeof item.assay_count === 'number'">{{ item.assay_count }} 条测定</small>
+            </button>
+          </div>
+          <div class="empty-actions">
+            <button
+              type="button"
+              class="wb-btn-primary"
+              data-testid="empty-go-design-btn"
+              @click="emit('go-design')"
+            >
+              前往实验设计
+            </button>
+            <button
+              type="button"
+              class="wb-btn-outline"
+              data-testid="empty-create-panel-btn"
+              @click="emit('create-panel')"
+            >
+              + 新建实验面板
+            </button>
+          </div>
+        </template>
+        <template v-else-if="plates.length === 0">
+          <h4 class="empty-title">当前面板暂无实验板</h4>
+          <p class="empty-desc">
+            先在「实验设计」中勾选宿主菌与噬菌体并生成实验板，即可回到本页按三轮键盘流（0-5 → H → T）快速录数。
+          </p>
+          <div class="empty-actions">
+            <button
+              type="button"
+              class="wb-btn-primary"
+              data-testid="empty-go-design-btn"
+              @click="emit('go-design')"
+            >
+              前往实验设计生成板
+            </button>
+          </div>
+        </template>
+        <template v-else>
+          <h4 class="empty-title">选择左侧实验板开始读数</h4>
+          <p class="empty-desc">点击左侧列表中的任意实验板，即可进入三轮键盘循环与画笔读数。</p>
+        </template>
       </div>
 
       <template v-else>

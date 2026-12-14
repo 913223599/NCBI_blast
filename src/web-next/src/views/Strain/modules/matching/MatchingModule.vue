@@ -532,7 +532,11 @@ onMounted(() => {
       <PlateReadingBoard
         :panel-id="activePanelId"
         :panel="activePanel"
+        :panels="panels"
         @refresh="onExperimentGenerated"
+        @select-panel="(id) => selectPanel(id)"
+        @go-design="activeTab = 'design'"
+        @create-panel="showCreatePanelBox = true"
       />
     </section>
 
@@ -634,10 +638,25 @@ onMounted(() => {
       </div>
 
       <div v-else-if="filteredAssayRows.length === 0" class="wb-surface-muted empty-inline-box">
-        <p>{{ t('strain.matching.empty_title') }}</p>
-        <button type="button" class="wb-btn-outline" @click="openNewAssayDrawer">
-          + 录入首条测定记录
-        </button>
+        <template v-if="assayListRows.length > 0">
+          <p>当前筛选条件下没有匹配的测定记录</p>
+          <button
+            type="button"
+            class="wb-btn-outline"
+            @click="
+              assaySearchQuery = '';
+              assayOutcomeFilter = 'all'
+            "
+          >
+            重置筛选条件
+          </button>
+        </template>
+        <template v-else>
+          <p>{{ t('strain.matching.empty_title') }}</p>
+          <button type="button" class="wb-btn-outline" @click="openNewAssayDrawer">
+            + 录入首条测定记录
+          </button>
+        </template>
       </div>
 
       <template v-else>
