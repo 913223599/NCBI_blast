@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
-from src.backend.services.cloud_db import local_applier, outbox_store, pull_engine, push_engine
+from src.backend.services.cloud_db import hash_diff_engine, local_applier, outbox_store, pull_engine, push_engine
 from src.backend.services.cloud_db.schema_registry import (
     SYNC_TABLE_REGISTRY,
     get_tables_for_profile,
@@ -349,11 +349,22 @@ def run_hash_reconciliation(
     total_healed_count = 0
     missing_tables: List[str] = []
     healed_tables: List[str] = []
+    hash_pruning_enabled = False
+    buckets_scanned_total = 0
+    diff_buckets_total = 0
 
     try:
+        table_fingerprints: Optional[Dict[str, hash_diff_engine.HashFingerprint]] = None
         table_summaries: Optional[Dict[str, Tuple[int, str]]] = None
         columns_by_table: Dict[str, Set[str]] = {}
-        if connection_factory is None:
+        table_fingerprints, fp_missing, fp_cols = hash_diff_engine.probe_cloud_table_fingerprints(
+            conn_mgr, pid, table_list
+        )
+        if table_fingerprints is not None:
+            hash_pruning_enabled = True
+            missing_tables = fp_missing
+            columns_by_table = fp_cols
+        elif connection_factory is None:
             table_summaries, missing_tables, columns_by_table = pull_engine._probe_cloud_table_summaries(
                 conn_mgr, table_list
             )
@@ -385,19 +396,51 @@ def run_hash_reconciliation(
                     }
                     continue
                 pk_col = str(SYNC_TABLE_REGISTRY[(pid, table_name)]["pk_col"])
-                tbl_summary = table_summaries.get(table_name) if table_summaries is not None else None
-                if tbl_summary is not None and tbl_summary[0] == 0:
-                    cloud_meta: List[Dict[str, Any]] = []
-                else:
-                    cloud_meta = _scan_cloud_table_metadata(
-                        conn_mgr, table_name=table_name, pk_col=pk_col
-                    )
                 baselines = _load_local_entity_baselines(
                     strain_conn, db_target=pid, table_name=table_name
                 )
-                tbl_report = _compare_cloud_and_local_table(
-                    cloud_meta, baselines, pk_col=pk_col
-                )
+                if table_fingerprints is not None:
+                    cloud_fp = table_fingerprints.get(table_name, (0, 0, 0, 0, 0))
+                    diff_info = hash_diff_engine.diff_table_with_chunked_hash(
+                        conn_mgr,
+                        table_name=table_name,
+                        pk_col=pk_col,
+                        cloud_fp=cloud_fp,
+                        baselines=baselines,
+                        prod_active_ids=None,
+                    )
+                    buckets_scanned_total += int(diff_info["buckets_scanned"])
+                    diff_buckets_total += int(diff_info["diff_buckets"])
+                    miss_ids = list(diff_info["cloud_only_ids"])
+                    stale_ids = list(diff_info["version_drift_ids"])
+                    del_ids = list(diff_info["unpropagated_delete_ids"])
+                    tbl_report: Dict[str, Any] = {
+                        "cloud_active_rows": int(diff_info["cloud_active_rows"]),
+                        "cloud_deleted_rows": int(diff_info["cloud_deleted_rows"]),
+                        "local_active_rows": int(diff_info["local_active_rows"]),
+                        "max_updated_at": "",
+                        "cloud_digest": f"crc32:{cloud_fp[0]}:{cloud_fp[2]}:{cloud_fp[3]:08x}",
+                        "local_digest": f"crc32:{diff_info['local_active_rows']}:{cloud_fp[2] if diff_info['matched'] else -1}",
+                        "compare_method": str(diff_info["compare_method"]),
+                        "buckets_scanned": int(diff_info["buckets_scanned"]),
+                        "diff_buckets": int(diff_info["diff_buckets"]),
+                        "missing_local_ids": miss_ids,
+                        "stale_version_ids": stale_ids,
+                        "unpropagated_delete_ids": del_ids,
+                        "drift_count": len(miss_ids) + len(stale_ids) + len(del_ids),
+                        "healed_count": 0,
+                    }
+                else:
+                    tbl_summary = table_summaries.get(table_name) if table_summaries is not None else None
+                    if tbl_summary is not None and tbl_summary[0] == 0:
+                        cloud_meta: List[Dict[str, Any]] = []
+                    else:
+                        cloud_meta = _scan_cloud_table_metadata(
+                            conn_mgr, table_name=table_name, pk_col=pk_col
+                        )
+                    tbl_report = _compare_cloud_and_local_table(
+                        cloud_meta, baselines, pk_col=pk_col
+                    )
 
                 drift_ids = sorted(
                     set(tbl_report["missing_local_ids"])
@@ -465,6 +508,9 @@ def run_hash_reconciliation(
         "total_local_rows": total_local_rows,
         "drift_count": total_drift_count,
         "healed_count": total_healed_count,
+        "hash_pruning_enabled": hash_pruning_enabled,
+        "buckets_scanned": buckets_scanned_total,
+        "diff_buckets": diff_buckets_total,
         "reconnect_count": conn_mgr.reconnect_count,
         "elapsed_sec": round(max(0.0, time.monotonic() - started_mono), 2),
         "missing_tables": missing_tables,

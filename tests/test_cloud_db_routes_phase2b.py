@@ -211,3 +211,44 @@ def test_pull_cloud_db_route_shadow_compare_progress_and_error(
     resp_err = client.post("/api/settings/cloud_databases/bacterial/pull", json={})
     assert resp_err.status_code == 200
     assert resp_err.json() == {"success": False, "ok": False, "error": "pull_network_down"}
+
+
+def test_pull_route_hash_chunked_dispatches_to_hash_diff_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """compare_mode=hash_chunked 时直接走分层哈希分块对比，不触发全量影子拉取。"""
+    from src.backend.services.cloud_db import hash_diff_engine
+
+    called: list[str] = []
+
+    def _fake_hash_compare(profile_id: str, **kwargs: Any) -> dict[str, Any]:
+        cb = kwargs.get("progress_callback")
+        if callable(cb):
+            cb({"profile_id": profile_id, "stage": "done", "percent": 100})
+        called.append(profile_id)
+        return {
+            "success": True,
+            "ok": True,
+            "profile_id": profile_id,
+            "target_mode": "shadow",
+            "compare_mode": "hash_chunked",
+            "pulled_count": 0,
+            "deleted_count": 0,
+            "hash_stats": {"skipped_rows": 3995, "diff_buckets": 0, "buckets_scanned": 0},
+            "shadow_comparison": {"matched": True, "compare_mode": "hash_chunked", "tables": {}},
+        }
+
+    monkeypatch.setattr(hash_diff_engine, "compare_cloud_with_local_by_hash", _fake_hash_compare)
+    client = _make_client()
+    resp = client.post(
+        "/api/settings/cloud_databases/viral/pull",
+        json={"target_mode": "shadow", "compare_with_local": True, "compare_mode": "hash_chunked"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["compare_mode"] == "hash_chunked"
+    assert body["pulled_count"] == 0
+    assert body["hash_stats"]["skipped_rows"] == 3995
+    assert called == ["viral"]
+

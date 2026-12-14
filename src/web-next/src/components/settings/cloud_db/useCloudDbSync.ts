@@ -606,6 +606,7 @@ export function useCloudDbSync(profilesRef: Ref<CloudDbProfile[]>) {
         page_size: options.page_size ?? 200,
         reset_cursors: options.reset_cursors ?? false,
         compare_with_local: options.compare_with_local ?? mode === 'shadow',
+        ...(options.compare_mode ? { compare_mode: options.compare_mode } : {}),
       })
       if (res) {
         lastPullResult.value = res

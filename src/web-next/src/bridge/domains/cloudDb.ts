@@ -333,15 +333,33 @@ export interface CloudDbShadowTableDiff {
   matched: boolean
   shadow_count: number
   prod_count: number
+  compare_method?: string
+  buckets_scanned?: number
+  diff_buckets?: number
+  fetched_rows?: number
   only_in_shadow?: string[]
   only_in_prod?: string[]
   mismatched_ids?: string[]
+  cloud_only_ids?: string[]
+  local_only_ids?: string[]
+  version_drift_ids?: string[]
+  unpropagated_delete_ids?: string[]
+}
+
+export interface CloudDbHashCompareStats {
+  hash_matched_tables?: string[]
+  diff_tables?: string[]
+  buckets_scanned?: number
+  diff_buckets?: number
+  fetched_rows?: number
+  skipped_rows?: number
 }
 
 export interface CloudDbShadowComparison {
   success?: boolean
   ok?: boolean
   profile_id?: CloudDbProfileId | string
+  compare_mode?: string
   matched: boolean
   tables?: Record<string, CloudDbShadowTableDiff>
 }
@@ -351,12 +369,15 @@ export interface CloudDbPullPayload {
   page_size?: number
   reset_cursors?: boolean
   compare_with_local?: boolean
+  compare_mode?: 'auto' | 'hash_chunked' | 'full_shadow'
 }
 
 export interface CloudDbPullTableBreakdownItem {
   pulled?: number
   deleted?: number
   pages?: number
+  skipped?: boolean
+  compare_method?: string
   cursor_ts?: string
   cursor_pk?: string
 }
@@ -366,10 +387,13 @@ export interface CloudDbPullResult {
   ok: boolean
   profile_id: CloudDbProfileId | string
   target_mode?: CloudDbTargetMode | string
+  compare_mode?: string
   upper_bound_ts?: string
   pulled_count?: number
   deleted_count?: number
   reconnect_count?: number
+  elapsed_sec?: number
+  hash_stats?: CloudDbHashCompareStats
   table_breakdown?: Record<string, CloudDbPullTableBreakdownItem>
   shadow_comparison?: CloudDbShadowComparison
   checked_at?: string

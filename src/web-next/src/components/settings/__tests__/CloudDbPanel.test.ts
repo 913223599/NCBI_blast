@@ -1103,6 +1103,7 @@ describe('CloudDbPanel 4-Tab 模块化云端数据库设置面板', () => {
       page_size: 200,
       reset_cursors: false,
       compare_with_local: true,
+      compare_mode: 'hash_chunked',
     })
     expect(wrapper.find('[data-testid="sync-pull-summary"]').text()).toContain('12')
 

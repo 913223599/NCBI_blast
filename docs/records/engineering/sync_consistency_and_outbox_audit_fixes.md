@@ -1,4 +1,4 @@
-# 菌毒种库在线同步与 TiDB Outbox 一致性异常修复留档（v2.7.72 – v2.7.80）
+# 菌毒种库在线同步与 TiDB Outbox 一致性异常修复留档（v2.7.72 – v2.7.82）
 
 ## 1. 现象与根因定位
 
@@ -77,6 +77,20 @@
   - `pending` / `conflict` / `failed` 按去重待同步实体计数，同一记录多次修改不再重复累加；
   - `pushed` 以 `cloud_sync_entity_versions (is_deleted = 0)` 为基准（并兼容未落版本基线的非删除 `pushed` 实体），排除已软删记录，不受 `prune_pushed_outbox` 裁剪流水影响，且永远不大于实际在库数据条目数（本机实测：细菌 `2185`、病毒 `3995`、合计 `6180`）。
 - `src/resources/locales/{zh_CN,en_US}/shell.json`：更新统计口径说明为「已推送条目 (pushed)」。
+
+### 2.10 `v2.7.81` — 云端数据库「连接与表结构」页面紧凑重构与信息密度升级
+- `src/web-next/src/components/settings/CloudDbPanel.vue`、`CloudDbConnectionsTab.vue`、`cloudDbPanel.css`：
+  - 合并冗长顶栏并移除过时的 Phase 1 提示横幅，将标题、驱动状态徽章与密钥隔离路径收敛为单行紧凑顶栏；
+  - 连接配置表单改用 12 栅格紧凑 3 行排布（引擎/TLS/库名、主机/端口/用户名、密码内联），缩小控件高度与留白，并支持单卡一键收起/展开；
+  - 逐表对比列表升级为响应式多列紧凑网格。
+
+### 2.11 `v2.7.82` — 拉取对比升级为 L1/L2/L3 分层哈希对比与分块按需拉取
+- 新增 `src/backend/services/cloud_db/hash_diff_engine.py`：
+  - **L1 表级聚合哈希**：单条 `UNION ALL` SQL 在 TiDB 侧计算全部同步表的 `(active_cnt, deleted_cnt, active_ver_sum, active_xor_crc, deleted_xor_crc)`（`BIT_XOR(CRC32(CONCAT(pk, '|', sync_version)))` 实测与 Python `zlib.crc32` 逐位 100% 一致），一致表 0 行拉取直接跳过；
+  - **L2 分块哈希定位**：仅对不一致大表按 `MOD(CRC32(pk), N)`（~200 行/桶，上限 64 桶）单 SQL 分块聚合定位差异分块；
+  - **L3 按需分块拉取**：仅拉取差异分块轻量元数据并按差异主键 `IN (...)` 拉回真正不一致的完整行。
+- 接入 `reconciler.py`（哈希对账自愈同步接入 L1/L2 剪枝）、`routes/settings.py`（`compare_mode="hash_chunked"`）及 `CloudDbSyncTab.vue`（按钮升级为「哈希对比拉取」，展示跳过一致行、差异分块、耗时与差异置顶紧凑表）。
+- 实机验证：双库一致时 `bacterial`（2185 行）拉取 `0` 行耗时 `4.44s`，`viral`（3995 行）拉取 `0` 行耗时 `3.18s`，大幅节省 TiDB Serverless RU 与下行流量。
 
 ---
 

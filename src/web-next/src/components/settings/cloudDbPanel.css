@@ -449,6 +449,10 @@
   flex-wrap: wrap;
 }
 
+.cloud-explain-item.is-empty-table {
+  opacity: 0.62;
+}
+
 .cloud-audit-label,
 .cloud-explain-name {
   font-weight: 600;

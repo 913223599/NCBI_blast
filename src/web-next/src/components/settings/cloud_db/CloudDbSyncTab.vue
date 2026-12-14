@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import type { CloudDbProfileId } from '../../../bridge/domains/cloudDb'
+import { computed } from 'vue'
+import type { CloudDbProfileId, CloudDbShadowTableDiff } from '../../../bridge/domains/cloudDb'
 import { useI18n } from '../../../locales'
 import { normalizePushBreakdown, type useCloudDbSync } from './useCloudDbSync'
 
@@ -14,6 +15,20 @@ const syncTargets: Array<{ id: CloudDbProfileId; titleKey: string }> = [
   { id: 'bacterial', titleKey: 'cloud_db.sync_target_bacterial' },
   { id: 'viral', titleKey: 'cloud_db.sync_target_viral' },
 ]
+
+const sortedShadowComparisonRows = computed<Array<{ tableName: string; diff: CloudDbShadowTableDiff }>>(() => {
+  const tables = props.ctx.lastPullResult.value?.shadow_comparison?.tables
+  if (!tables) return []
+  return Object.entries(tables)
+    .map(([tableName, diff]) => ({ tableName, diff }))
+    .sort((a, b) => {
+      if (a.diff.matched !== b.diff.matched) return a.diff.matched ? 1 : -1
+      const aEmpty = (a.diff.shadow_count ?? 0) === 0 && (a.diff.prod_count ?? 0) === 0
+      const bEmpty = (b.diff.shadow_count ?? 0) === 0 && (b.diff.prod_count ?? 0) === 0
+      if (aEmpty !== bEmpty) return aEmpty ? 1 : -1
+      return a.tableName.localeCompare(b.tableName)
+    })
+})
 </script>
 
 <template>
@@ -157,7 +172,7 @@ const syncTargets: Array<{ id: CloudDbProfileId; titleKey: string }> = [
               class="p-btn p-btn-outline cloud-btn-sm"
               :data-testid="`sync-pull-shadow-${target.id}`"
               :disabled="Boolean(ctx.pullingIds[target.id])"
-              @click="ctx.pullToLocal(target.id, { target_mode: 'shadow', compare_with_local: true })"
+              @click="ctx.pullToLocal(target.id, { target_mode: 'shadow', compare_with_local: true, compare_mode: 'hash_chunked' })"
             >
               {{ ctx.pullingIds[target.id] ? t('cloud_db.pulling_btn') : t('cloud_db.pull_shadow_btn') }}
             </button>
@@ -377,6 +392,12 @@ const syncTargets: Array<{ id: CloudDbProfileId; titleKey: string }> = [
             <span class="cloud-pill cloud-pill-code">{{ ctx.lastPullResult.value.profile_id }}</span>
             <span class="cloud-pill cloud-pill-code">{{ ctx.lastPullResult.value.target_mode || 'shadow' }}</span>
             <span
+              v-if="ctx.lastPullResult.value.compare_mode === 'hash_chunked'"
+              class="cloud-pill cloud-pill-info"
+            >
+              {{ t('cloud_db.pull_mode_hash_chunked') }}
+            </span>
+            <span
               v-if="ctx.lastPullResult.value.shadow_comparison"
               class="cloud-pill"
               :class="ctx.lastPullResult.value.shadow_comparison.matched ? 'cloud-pill-ok' : 'cloud-pill-warn'"
@@ -398,9 +419,24 @@ const syncTargets: Array<{ id: CloudDbProfileId; titleKey: string }> = [
             <span class="cloud-diag-label">{{ t('cloud_db.pull_metric_pulled') }}</span>
             <span class="cloud-diag-value">{{ ctx.lastPullResult.value.pulled_count ?? 0 }}</span>
           </div>
+          <div v-if="ctx.lastPullResult.value.hash_stats" class="cloud-diag-item">
+            <span class="cloud-diag-label">{{ t('cloud_db.pull_metric_skipped_rows') }}</span>
+            <span class="cloud-diag-value">{{ ctx.lastPullResult.value.hash_stats.skipped_rows ?? 0 }}</span>
+          </div>
+          <div v-if="ctx.lastPullResult.value.hash_stats" class="cloud-diag-item">
+            <span class="cloud-diag-label">{{ t('cloud_db.pull_metric_diff_buckets') }}</span>
+            <span class="cloud-diag-value">
+              {{ ctx.lastPullResult.value.hash_stats.diff_buckets ?? 0 }} /
+              {{ ctx.lastPullResult.value.hash_stats.buckets_scanned ?? 0 }}
+            </span>
+          </div>
           <div class="cloud-diag-item">
             <span class="cloud-diag-label">{{ t('cloud_db.pull_metric_deleted') }}</span>
             <span class="cloud-diag-value">{{ ctx.lastPullResult.value.deleted_count ?? 0 }}</span>
+          </div>
+          <div v-if="ctx.lastPullResult.value.elapsed_sec != null" class="cloud-diag-item">
+            <span class="cloud-diag-label">{{ t('cloud_db.pull_metric_elapsed') }}</span>
+            <span class="cloud-diag-value">{{ Number(ctx.lastPullResult.value.elapsed_sec).toFixed(2) }}s</span>
           </div>
           <div class="cloud-diag-item">
             <span class="cloud-diag-label">{{ t('cloud_db.sync_metric_reconnect') }}</span>
@@ -408,21 +444,22 @@ const syncTargets: Array<{ id: CloudDbProfileId; titleKey: string }> = [
           </div>
         </div>
 
-        <div v-if="ctx.lastPullResult.value.shadow_comparison?.tables" class="cloud-explain-box">
+        <div v-if="sortedShadowComparisonRows.length > 0" class="cloud-explain-box">
           <div class="cloud-explain-title">{{ t('cloud_db.pull_shadow_table_diff_title') }}</div>
           <ul class="cloud-explain-list">
             <li
-              v-for="(diff, tblName) in ctx.lastPullResult.value.shadow_comparison.tables"
-              :key="`pull-diff-${tblName}`"
+              v-for="item in sortedShadowComparisonRows"
+              :key="`pull-diff-${item.tableName}`"
               class="cloud-explain-item"
+              :class="{ 'is-empty-table': item.diff.shadow_count === 0 && item.diff.prod_count === 0 && item.diff.matched }"
             >
-              <span class="cloud-explain-name">{{ tblName }}</span>
+              <span class="cloud-explain-name">{{ item.tableName }}</span>
               <span class="cloud-explain-badges">
                 <span class="cloud-pill cloud-pill-code">
-                  shadow: {{ diff.shadow_count }} / prod: {{ diff.prod_count }}
+                  {{ item.diff.shadow_count }} / {{ item.diff.prod_count }}
                 </span>
-                <span class="cloud-pill" :class="diff.matched ? 'cloud-pill-ok' : 'cloud-pill-warn'">
-                  {{ diff.matched ? t('cloud_db.audit_item_ok') : t('cloud_db.pull_shadow_diff') }}
+                <span class="cloud-pill" :class="item.diff.matched ? 'cloud-pill-ok' : 'cloud-pill-warn'">
+                  {{ item.diff.matched ? t('cloud_db.audit_item_ok') : t('cloud_db.pull_shadow_diff') }}
                 </span>
               </span>
             </li>
