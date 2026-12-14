@@ -78,9 +78,7 @@ const props = withDefaults(defineProps<Props>(), {
 const emit = defineEmits<{
   (e: 'update:metric', value: MatchingMetric): void
   (e: 'update:aggregation', value: MatchingAggregation): void
-  (e: 'update:clusterRows', value: boolean): void
-  (e: 'update:clusterCols', value: boolean): void
-  (e: 'toggle-dual-tree', value: boolean): void
+  (e: 'set-cluster-mode', payload: { rows: boolean; cols: boolean }): void
   (e: 'update:transposed', value: boolean): void
   (e: 'update:hostSpeciesFilter', value: string): void
   (e: 'toggle-phage', phageId: string): void
@@ -135,7 +133,38 @@ const measuredColCenters = ref<number[]>([])
 const measuredColSpan = ref<number>(0)
 let axisResizeObserver: ResizeObserver | null = null
 
-const isDualTreeActive = computed(() => props.clusterRows && props.clusterCols)
+type ClusterTreeMode = 'none' | 'both' | 'rows' | 'cols'
+
+const CLUSTER_MODE_LABELS: Record<ClusterTreeMode, string> = {
+  none: '聚类树：关闭',
+  both: '聚类树：双进化树',
+  rows: '聚类树：仅行树',
+  cols: '聚类树：仅列树',
+}
+
+const currentClusterMode = computed<ClusterTreeMode>(() => {
+  if (props.clusterRows && props.clusterCols) return 'both'
+  if (props.clusterRows) return 'rows'
+  if (props.clusterCols) return 'cols'
+  return 'none'
+})
+
+const availableClusterModes = computed<ClusterTreeMode[]>(() => {
+  const canRows = rowCount.value >= 2
+  const canCols = colCount.value >= 2
+  const modes: ClusterTreeMode[] = ['none']
+  if (canRows && canCols) modes.push('both')
+  if (canRows) modes.push('rows')
+  if (canCols) modes.push('cols')
+  return modes
+})
+
+const nextClusterMode = computed<ClusterTreeMode>(() => {
+  const modes = availableClusterModes.value
+  const idx = modes.indexOf(currentClusterMode.value)
+  return modes[(idx + 1) % modes.length] ?? 'none'
+})
+
 const activeRowNewick = computed(() => (props.clusterRows ? (props.matrixData?.row_newick ?? null) : null))
 const activeColNewick = computed(() => (props.clusterCols ? (props.matrixData?.col_newick ?? null) : null))
 const hasComputedTree = computed(() => Boolean(activeRowNewick.value || activeColNewick.value))
@@ -370,8 +399,12 @@ onBeforeUnmount(() => {
   axisResizeObserver = null
 })
 
-function handleToggleDualTree(): void {
-  emit('toggle-dual-tree', !isDualTreeActive.value)
+function handleCycleClusterMode(): void {
+  const target = nextClusterMode.value
+  emit('set-cluster-mode', {
+    rows: target === 'both' || target === 'rows',
+    cols: target === 'both' || target === 'cols',
+  })
 }
 
 function downloadNewick(content: string | null, filename: string): void {
@@ -602,16 +635,6 @@ function onSpeciesChange(values: string[]): void {
   emit('update:hostSpeciesFilter', encodeSpeciesFilter(values))
 }
 
-function onClusterRowsChange(event: Event): void {
-  const target = event.target as HTMLInputElement
-  emit('update:clusterRows', target.checked)
-}
-
-function onClusterColsChange(event: Event): void {
-  const target = event.target as HTMLInputElement
-  emit('update:clusterCols', target.checked)
-}
-
 function onSelectAllPhagesChange(event: Event): void {
   const target = event.target as HTMLInputElement
   emit('toggle-all-phages', target.checked)
@@ -661,49 +684,16 @@ function onSelectAllPhagesChange(event: Event): void {
         />
       </label>
 
-      <label class="control-check">
-        <input
-          type="checkbox"
-          data-testid="cluster-rows-checkbox"
-          :checked="clusterRows"
-          @change="onClusterRowsChange"
-        />
-        <span>行聚类 (UPGMA)</span>
-        <span
-          v-if="clusterRows && matrixData?.row_newick"
-          class="cluster-applied"
-          data-testid="row-cluster-applied"
-        >
-          已聚类
-        </span>
-      </label>
-
-      <label class="control-check">
-        <input
-          type="checkbox"
-          data-testid="cluster-cols-checkbox"
-          :checked="clusterCols"
-          @change="onClusterColsChange"
-        />
-        <span>列聚类 (UPGMA)</span>
-        <span
-          v-if="clusterCols && matrixData?.col_newick"
-          class="cluster-applied"
-          data-testid="col-cluster-applied"
-        >
-          已聚类
-        </span>
-      </label>
-
       <button
         type="button"
         class="wb-btn-outline dual-tree-trigger-btn"
-        :class="{ active: isDualTreeActive }"
-        data-testid="dual-tree-btn"
-        :disabled="loading || rowCount < 2 || colCount < 2"
-        @click="handleToggleDualTree"
+        :class="{ active: currentClusterMode !== 'none' }"
+        data-testid="cluster-tree-cycle-btn"
+        :disabled="loading || availableClusterModes.length <= 1"
+        :title="`点击切换至：${CLUSTER_MODE_LABELS[nextClusterMode]}（UPGMA）`"
+        @click="handleCycleClusterMode"
       >
-        {{ isDualTreeActive ? '关闭双进化树' : '双进化树 (UPGMA)' }}
+        {{ CLUSTER_MODE_LABELS[currentClusterMode] }}
       </button>
 
       <div v-if="hasComputedTree" class="nwk-export-inline">

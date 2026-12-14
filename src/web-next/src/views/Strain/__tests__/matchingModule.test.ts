@@ -488,15 +488,28 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
       })
     )
 
-    await wrapper.find('[data-testid="cluster-rows-checkbox"]').setValue(true)
+    // 单按钮点击轮换聚类树：关闭 -> 双进化树 -> 仅行树
+    const cycleBtn = wrapper.find('[data-testid="cluster-tree-cycle-btn"]')
+    expect(cycleBtn.text()).toContain('关闭')
+    await cycleBtn.trigger('click')
     await flushPromises()
     expect(mockGetMatchingMatrix).toHaveBeenLastCalledWith(
       expect.objectContaining({
         cluster_rows: true,
+        cluster_cols: true,
       })
     )
-    expect(wrapper.find('[data-testid="row-cluster-applied"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="col-cluster-applied"]').exists()).toBe(false)
+    expect(cycleBtn.text()).toContain('双进化树')
+
+    await cycleBtn.trigger('click')
+    await flushPromises()
+    expect(mockGetMatchingMatrix).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        cluster_rows: true,
+        cluster_cols: false,
+      })
+    )
+    expect(cycleBtn.text()).toContain('仅行树')
 
     // 行列转置切换
     await wrapper.find('[data-testid="transpose-btn"]').trigger('click')

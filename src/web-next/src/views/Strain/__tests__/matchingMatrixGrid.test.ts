@@ -141,13 +141,33 @@ describe('MatchingMatrixGrid 行列按需窗口渲染', () => {
       },
     })
 
-    // 点击「双进化树 (UPGMA)」按钮应触发 toggle-dual-tree(true)
-    await wrapper.get('[data-testid="dual-tree-btn"]').trigger('click')
-    expect(wrapper.emitted('toggle-dual-tree')?.[0]).toEqual([true])
+    // 点击单按钮轮换聚类树：关闭 -> 双进化树 -> 仅行树 -> 仅列树 -> 关闭
+    const cycleBtn = wrapper.get('[data-testid="cluster-tree-cycle-btn"]')
+    expect(cycleBtn.text()).toContain('关闭')
+    await cycleBtn.trigger('click')
+    expect(wrapper.emitted('set-cluster-mode')?.[0]).toEqual([{ rows: true, cols: true }])
 
     // 模拟后端返回双聚类后的状态：不再展示独立上方树卡片，而是直接嵌在矩阵表内部行列中
     await wrapper.setProps({ clusterRows: true, clusterCols: true })
+    expect(cycleBtn.text()).toContain('双进化树')
     expect(wrapper.find('[data-testid="matching-dual-tree-panel"]').exists()).toBe(false)
+
+    // 再次点击轮换到仅行树 -> 仅列树 -> 关闭
+    await cycleBtn.trigger('click')
+    expect(wrapper.emitted('set-cluster-mode')?.[1]).toEqual([{ rows: true, cols: false }])
+    await wrapper.setProps({ clusterRows: true, clusterCols: false })
+    expect(cycleBtn.text()).toContain('仅行树')
+
+    await cycleBtn.trigger('click')
+    expect(wrapper.emitted('set-cluster-mode')?.[2]).toEqual([{ rows: false, cols: true }])
+    await wrapper.setProps({ clusterRows: false, clusterCols: true })
+    expect(cycleBtn.text()).toContain('仅列树')
+
+    await cycleBtn.trigger('click')
+    expect(wrapper.emitted('set-cluster-mode')?.[3]).toEqual([{ rows: false, cols: false }])
+
+    // 恢复双树后检查对齐与转置
+    await wrapper.setProps({ clusterRows: true, clusterCols: true })
 
     const table = wrapper.get('[data-testid="matching-matrix-table"]')
     const rowTreeSvg = table.get('[data-testid="inline-row-tree-svg"]')

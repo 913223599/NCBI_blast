@@ -67,9 +67,7 @@ const {
   setMetric,
   setAggregation,
   setHostSpeciesFilter,
-  setClusterRows,
-  setClusterCols,
-  setDualClustering,
+  setClusterMode,
   setTransposed,
   togglePhageSelection,
   toggleSelectAllPhages,
@@ -607,9 +605,7 @@ onMounted(() => {
         @update:metric="setMetric"
         @update:aggregation="setAggregation"
         @update:host-species-filter="setHostSpeciesFilter"
-        @update:cluster-rows="setClusterRows"
-        @update:cluster-cols="setClusterCols"
-        @toggle-dual-tree="setDualClustering"
+        @set-cluster-mode="({ rows, cols }) => setClusterMode(rows, cols)"
         @update:transposed="setTransposed"
         @toggle-phage="togglePhageSelection"
         @toggle-all-phages="toggleSelectAllPhages"
