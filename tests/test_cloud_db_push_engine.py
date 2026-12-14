@@ -648,8 +648,11 @@ def _install_mock_deps(
         "record_conflict",
         "save_last_push_summary",
         "enqueue_local_snapshot",
+        "requeue_failed_outbox",
+        "count_pending_outbox",
     ):
-        setattr(outbox_mod, attr, getattr(outbox, attr))
+        if hasattr(outbox, attr):
+            setattr(outbox_mod, attr, getattr(outbox, attr))
 
     mapper_mod = types.ModuleType("src.backend.services.cloud_db.row_mapper")
     for attr in (
@@ -1905,3 +1908,115 @@ def test_encode_wire_param_compresses_large_json_and_text() -> None:
     expr_txt, packed_txt = _encode_wire_param("sequence_text", large_seq, allow_compress=True)
     assert "UNCOMPRESS(%s)" in expr_txt and "AS JSON" not in expr_txt
     assert zlib.decompress(packed_txt[4:]).decode("utf-8") == large_seq
+
+
+class _DrainingFakeOutboxStore(_FakeOutboxStore):
+    """在 mark_outbox_items 时同步剔除已处理条目，模拟真实 SQLite Outbox 状态迁移。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._done_change_ids: set[str] = set()
+
+    def fold_pending_outbox(
+        self, db_target: str, *, limit: int = 1000, db_path: Any = None
+    ) -> List[Dict[str, Any]]:
+        rows = [
+            copy.deepcopy(x)
+            for x in self.items_by_target.get(db_target, [])
+            if not set(x.get("change_ids", [])).issubset(self._done_change_ids)
+        ]
+        return rows[:limit]
+
+    def mark_outbox_items(
+        self,
+        change_ids: List[str],
+        status: str,
+        *,
+        error_code: str = "",
+        error_message: str = "",
+        db_path: Any = None,
+    ) -> int:
+        if status in ("pushed", "conflict", "failed"):
+            self._done_change_ids.update(change_ids)
+        return super().mark_outbox_items(
+            change_ids, status, error_code=error_code, error_message=error_message, db_path=db_path
+        )
+
+    def count_pending_outbox(self, db_target: str, *, db_path: Any = None) -> int:
+        return sum(
+            1
+            for x in self.items_by_target.get(db_target, [])
+            if not set(x.get("change_ids", [])).issubset(self._done_change_ids)
+        )
+
+
+def test_push_engine_drains_multiple_rounds_beyond_round_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """超过单轮折叠上限时，push_outbox_to_cloud 应自动循环排空全部待推送队列。"""
+    from src.backend.services.cloud_db.push_engine import push_outbox_to_cloud
+
+    db = _InMemoryTiDB("viral")
+    outbox = _DrainingFakeOutboxStore()
+    outbox.items_by_target["viral"] = [
+        _outbox_item(
+            "viral",
+            "viral_samples",
+            f"v-{i:03d}",
+            {"id": f"v-{i:03d}", "sample_code": f"SMPS{i:04d}", "name": f"Phage-{i}"},
+        )
+        for i in range(1, 8)
+    ]
+    _install_mock_deps(monkeypatch, outbox, _FakeRowMapper())
+
+    progress_events: List[Dict[str, Any]] = []
+    res = push_outbox_to_cloud(
+        "viral",
+        dry_run=False,
+        round_limit=3,
+        max_rounds=10,
+        connection_factory=db.connection_factory,
+        progress_callback=progress_events.append,
+    )
+    assert res["ok"] is True
+    assert res["status"] == "success"
+    assert res["pushed_count"] == 7
+    assert res["remaining_pending_count"] == 0
+    assert res["rounds_executed"] == 3
+    assert len(db.tables["viral_samples"]) == 7
+    assert progress_events[-1]["stage"] == "done"
+    assert progress_events[-1]["pushed_count"] == 7
+
+
+def test_push_engine_reports_partial_when_max_rounds_hit_with_remaining(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """达到最大轮次上限且仍有剩余 pending 时，应返回 partial 并暴露 remaining_pending_count。"""
+    from src.backend.services.cloud_db.push_engine import push_outbox_to_cloud
+
+    db = _InMemoryTiDB("viral")
+    outbox = _DrainingFakeOutboxStore()
+    outbox.items_by_target["viral"] = [
+        _outbox_item(
+            "viral",
+            "viral_samples",
+            f"v-{i:03d}",
+            {"id": f"v-{i:03d}", "sample_code": f"SMPS{i:04d}", "name": f"Phage-{i}"},
+        )
+        for i in range(1, 8)
+    ]
+    _install_mock_deps(monkeypatch, outbox, _FakeRowMapper())
+
+    res = push_outbox_to_cloud(
+        "viral",
+        dry_run=False,
+        round_limit=2,
+        max_rounds=2,
+        connection_factory=db.connection_factory,
+    )
+    assert res["ok"] is True
+    assert res["status"] == "partial"
+    assert res["pushed_count"] == 4
+    assert res["rounds_executed"] == 2
+    assert res["remaining_pending_count"] == 3
+

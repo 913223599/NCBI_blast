@@ -2009,9 +2009,14 @@ def _execute_all_tables(
     conflicts_out: List[Dict[str, Any]],
     progress_callback: Optional[Callable[[Dict[str, Any]], None]],
     started_mono: float,
+    processed_offset: int = 0,
+    base_pushed: int = 0,
+    base_conflict: int = 0,
+    base_failed: int = 0,
 ) -> Tuple[Dict[str, int], Dict[str, Dict[str, int]]]:
+    round_planned = sum(len(items) for items in items_by_table.values())
     totals = {
-        "planned": total_rows,
+        "planned": round_planned,
         "pushed": 0,
         "idempotent": 0,
         "conflict": 0,
@@ -2019,7 +2024,7 @@ def _execute_all_tables(
         "degraded": 0,
     }
     table_breakdown: Dict[str, Dict[str, int]] = {}
-    processed_rows = 0
+    processed_rows = processed_offset
 
     for table_name in _PUSH_ORDER_BY_PROFILE[pid]:
         table_items = items_by_table.get(table_name)
@@ -2044,9 +2049,9 @@ def _execute_all_tables(
             current_table=table_name,
             processed_rows=processed_rows,
             total_rows=total_rows,
-            pushed_count=totals["pushed"],
-            conflict_count=totals["conflict"],
-            failed_count=totals["failed"],
+            pushed_count=base_pushed + totals["pushed"],
+            conflict_count=base_conflict + totals["conflict"],
+            failed_count=base_failed + totals["failed"],
             started_monotonic=started_mono,
         )
 
@@ -2089,15 +2094,31 @@ def _execute_all_tables(
                 current_table=table_name,
                 processed_rows=processed_rows,
                 total_rows=total_rows,
-                pushed_count=totals["pushed"],
-                conflict_count=totals["conflict"],
-                failed_count=totals["failed"],
+                pushed_count=base_pushed + totals["pushed"],
+                conflict_count=base_conflict + totals["conflict"],
+                failed_count=base_failed + totals["failed"],
                 started_monotonic=started_mono,
             )
 
         table_breakdown[table_name] = tbl_stats
 
     return totals, table_breakdown
+
+
+def _safe_count_pending_outbox(outbox_store: Any, pid: str, eff_outbox_db: Any) -> int:
+    fn: Optional[Callable[..., Any]] = getattr(outbox_store, "count_pending_outbox", None)
+    if fn is None or not callable(fn):
+        return 0
+    try:
+        raw = fn(pid, db_path=eff_outbox_db)
+        if isinstance(raw, bool):
+            return int(raw)
+        if isinstance(raw, (int, float, str)):
+            return max(0, int(raw))
+        return 0
+    except Exception as exc:
+        logger.debug("统计剩余 pending Outbox 条数失败 (%s): %s", pid, exc)
+        return 0
 
 
 def push_outbox_to_cloud(
@@ -2109,6 +2130,8 @@ def push_outbox_to_cloud(
     batch_size: int = 200,
     max_batches_per_conn: int = 200,
     max_conn_seconds: int = 180,
+    round_limit: int = 5000,
+    max_rounds: int = 20,
     strain_db_path: Optional[Union[str, Path]] = None,
     sequences_db_path: Optional[Union[str, Path]] = None,
     outbox_db_path: Optional[Union[str, Path]] = None,
@@ -2184,7 +2207,9 @@ def push_outbox_to_cloud(
             db_path=eff_outbox_db,
         )
 
-    folded_items = outbox_store.fold_pending_outbox(pid, limit=5000, db_path=eff_outbox_db)
+    eff_round_limit = max(1, int(round_limit))
+    eff_max_rounds = max(1, int(max_rounds))
+    folded_items = outbox_store.fold_pending_outbox(pid, limit=eff_round_limit, db_path=eff_outbox_db)
     if not folded_items:
         _emit_progress(
             progress_callback,
@@ -2207,6 +2232,8 @@ def push_outbox_to_cloud(
             "failed_count": 0,
             "degraded_sequences": 0,
             "reconnect_count": 0,
+            "rounds_executed": 0,
+            "remaining_pending_count": 0,
             "elapsed_sec": round(max(0.0, time.monotonic() - started_mono), 2),
             "table_breakdown": {},
             "conflicts": [],
@@ -2258,34 +2285,104 @@ def push_outbox_to_cloud(
         connection_factory=connection_factory,
     )
 
-    items_by_table: Dict[str, List[Dict[str, Any]]] = {}
-    for item in folded_items:
-        tbl = str(item.get("table_name") or "")
-        if (pid, tbl) in SYNC_TABLE_REGISTRY:
-            items_by_table.setdefault(tbl, []).append(item)
-
-    total_rows = len(folded_items)
+    totals: Dict[str, int] = {
+        "planned": 0,
+        "pushed": 0,
+        "idempotent": 0,
+        "conflict": 0,
+        "failed": 0,
+        "degraded": 0,
+    }
+    table_breakdown: Dict[str, Dict[str, int]] = {}
     conflicts_out: List[Dict[str, Any]] = []
+    initial_pending_est = max(
+        len(folded_items),
+        _safe_count_pending_outbox(outbox_store, pid, eff_outbox_db),
+    )
+    total_rows = initial_pending_est
+    processed_rows_acc = 0
+    rounds_executed = 0
+    remaining_pending_count = 0
+    prev_round_sig: Optional[Tuple[str, ...]] = None
 
     try:
-        totals, table_breakdown = _execute_all_tables(
-            conn_mgr,
-            items_by_table,
-            pid=pid,
-            batch_size=batch_size,
-            total_rows=total_rows,
-            row_mapper=row_mapper,
-            outbox_store=outbox_store,
-            eff_outbox_db=eff_outbox_db,
-            conflicts_out=conflicts_out,
-            progress_callback=progress_callback,
-            started_mono=started_mono,
-        )
+        current_items: List[Dict[str, Any]] = list(folded_items)
+        for _round_idx in range(eff_max_rounds):
+            if not current_items:
+                break
+            round_sig = tuple(
+                cid
+                for item in current_items
+                for cid in (item.get("change_ids") or [str(item.get("entity_id") or "")])
+            )
+            if prev_round_sig is not None and round_sig == prev_round_sig:
+                break
+            prev_round_sig = round_sig
+
+            items_by_table: Dict[str, List[Dict[str, Any]]] = {}
+            for item in current_items:
+                tbl = str(item.get("table_name") or "")
+                if (pid, tbl) in SYNC_TABLE_REGISTRY:
+                    items_by_table.setdefault(tbl, []).append(item)
+
+            round_count = sum(len(v) for v in items_by_table.values())
+            if round_count == 0:
+                break
+
+            total_rows = max(total_rows, processed_rows_acc + round_count)
+            round_totals, round_breakdown = _execute_all_tables(
+                conn_mgr,
+                items_by_table,
+                pid=pid,
+                batch_size=batch_size,
+                total_rows=total_rows,
+                row_mapper=row_mapper,
+                outbox_store=outbox_store,
+                eff_outbox_db=eff_outbox_db,
+                conflicts_out=conflicts_out,
+                progress_callback=progress_callback,
+                started_mono=started_mono,
+                processed_offset=processed_rows_acc,
+                base_pushed=totals["pushed"],
+                base_conflict=totals["conflict"],
+                base_failed=totals["failed"],
+            )
+            rounds_executed += 1
+            processed_rows_acc += round_count
+            for key in totals:
+                totals[key] += round_totals.get(key, 0)
+            for tbl, t_stats in round_breakdown.items():
+                acc = table_breakdown.setdefault(
+                    tbl,
+                    {
+                        "planned": 0,
+                        "pushed": 0,
+                        "idempotent": 0,
+                        "conflict": 0,
+                        "failed": 0,
+                        "degraded": 0,
+                    },
+                )
+                for key in acc:
+                    acc[key] += t_stats.get(key, 0)
+
+            # 若本轮未满单轮折叠上限或零推进，无需再拉下一轮
+            if len(current_items) < eff_round_limit:
+                break
+            if round_totals["pushed"] == 0 and round_totals["conflict"] == 0:
+                break
+            if rounds_executed >= eff_max_rounds:
+                break
+            current_items = outbox_store.fold_pending_outbox(
+                pid, limit=eff_round_limit, db_path=eff_outbox_db
+            )
+
+        remaining_pending_count = _safe_count_pending_outbox(outbox_store, pid, eff_outbox_db)
 
         run_status = "success"
         if totals["failed"] > 0 and totals["pushed"] == 0:
             run_status = "failed"
-        elif totals["conflict"] > 0 or totals["failed"] > 0:
+        elif totals["conflict"] > 0 or totals["failed"] > 0 or remaining_pending_count > 0:
             run_status = "partial"
 
         summary_payload: Dict[str, Any] = {
@@ -2298,6 +2395,8 @@ def push_outbox_to_cloud(
             "failed_count": totals["failed"],
             "degraded_sequences": totals["degraded"],
             "reconnect_count": conn_mgr.reconnect_count,
+            "rounds_executed": rounds_executed,
+            "remaining_pending_count": remaining_pending_count,
             "table_breakdown": table_breakdown,
         }
         if conn_mgr.conn is not None:
@@ -2319,8 +2418,8 @@ def push_outbox_to_cloud(
         profile_id=pid,
         dry_run=False,
         stage="done",
-        processed_rows=total_rows,
-        total_rows=total_rows,
+        processed_rows=processed_rows_acc,
+        total_rows=max(total_rows, processed_rows_acc),
         pushed_count=totals["pushed"],
         conflict_count=totals["conflict"],
         failed_count=totals["failed"],
@@ -2341,6 +2440,8 @@ def push_outbox_to_cloud(
         "failed_count": totals["failed"],
         "degraded_sequences": totals["degraded"],
         "reconnect_count": conn_mgr.reconnect_count,
+        "rounds_executed": rounds_executed,
+        "remaining_pending_count": remaining_pending_count,
         "elapsed_sec": round(max(0.0, time.monotonic() - started_mono), 2),
         "table_breakdown": table_breakdown,
         "conflicts": conflicts_out,

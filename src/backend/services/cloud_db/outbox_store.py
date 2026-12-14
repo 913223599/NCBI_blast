@@ -567,6 +567,29 @@ def fold_pending_outbox(
     return [grouped[k] for k in ordered_keys[:max_items]]
 
 
+def count_pending_outbox(
+    db_target: str,
+    *,
+    db_path: Optional[Union[str, Path]] = None,
+) -> int:
+    """统计指定目标库当前仍处于 pending 状态的唯一实体变更数。"""
+    target = _validate_target(db_target)
+    with closing(_open_conn(db_path)) as conn:
+        _create_tables_on_conn(conn)
+        row = conn.execute(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT 1
+                FROM sync_outbox
+                WHERE db_target = ? AND status = 'pending'
+                GROUP BY table_name, entity_id
+            )
+            """,
+            (target,),
+        ).fetchone()
+    return int(row[0] or 0) if row is not None else 0
+
+
 def mark_outbox_items(
     change_ids: Sequence[str],
     status: str,
