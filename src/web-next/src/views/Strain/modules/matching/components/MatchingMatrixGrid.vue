@@ -3,7 +3,7 @@
  * MatchingMatrixGrid - 二维菌株-噬菌体配型谱热图矩阵组件
  * 支持 6 项指标切换、复孔聚合策略、宿主物种过滤、UPGMA 行/列聚类、行列转置及基因组就绪提示。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type {
   MatchingAggregation,
   MatchingMatrixCellMeta,
@@ -12,12 +12,18 @@ import type {
 } from '../../../../../bridge/domains/biobankMatching'
 import type { NormalizedGenomicSample } from '../composables/useMatchingWorkspace'
 import SpeciesGenusFilter from '../../../../../components/strain/SpeciesGenusFilter.vue'
-import MatchingDualTreePanel from './MatchingDualTreePanel.vue'
 import {
   buildSpeciesGroups,
   decodeSpeciesFilter,
   encodeSpeciesFilter,
 } from '../../../../../utils/hostSpeciesGroups'
+import {
+  layoutAlignedTree,
+  parseNewick,
+  pruneNewickToLeaves,
+  type NewickNode,
+  type TreeLayoutResult,
+} from '../../../../../utils/newickTree'
 
 type MatrixDensity = 'ultra' | 'compact' | 'comfortable'
 const MATRIX_DENSITY_STORAGE_KEY = 'biobank_matching_matrix_density'
@@ -114,25 +120,32 @@ const COL_WINDOW_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
   { value: 0, label: '全部列' },
 ]
 
+const INLINE_ROW_TREE_WIDTH = 92
+const INLINE_COL_TREE_HEIGHT = 76
+
 const scrollAreaRef = ref<HTMLElement | null>(null)
+const tableRef = ref<HTMLTableElement | null>(null)
 const rowPage = ref(1)
 const colPage = ref(1)
 const rowWindowSize = ref<number>(DEFAULT_ROW_WINDOW)
 const colWindowSize = ref<number>(DEFAULT_COL_WINDOW)
-const showDualTreePanel = ref<boolean>(true)
-const focusedRowIdx = ref<number | null>(null)
-const focusedColIdx = ref<number | null>(null)
+const measuredRowCenters = ref<number[]>([])
+const measuredRowSpan = ref<number>(0)
+const measuredColCenters = ref<number[]>([])
+const measuredColSpan = ref<number>(0)
+let axisResizeObserver: ResizeObserver | null = null
 
 const isDualTreeActive = computed(() => props.clusterRows && props.clusterCols)
 const activeRowNewick = computed(() => (props.clusterRows ? (props.matrixData?.row_newick ?? null) : null))
 const activeColNewick = computed(() => (props.clusterCols ? (props.matrixData?.col_newick ?? null) : null))
 const hasComputedTree = computed(() => Boolean(activeRowNewick.value || activeColNewick.value))
-const activeRowLabel = computed(() =>
-  focusedRowIdx.value !== null ? (props.matrixData?.row_labels[focusedRowIdx.value] ?? null) : null
-)
-const activeColLabel = computed(() =>
-  focusedColIdx.value !== null ? (props.matrixData?.col_labels[focusedColIdx.value] ?? null) : null
-)
+
+/** 当前显示视角下的左侧行树与顶部列树 Newick（转置时自动互换） */
+const displayRowNewick = computed(() => (props.transposed ? activeColNewick.value : activeRowNewick.value))
+const displayColNewick = computed(() => (props.transposed ? activeRowNewick.value : activeColNewick.value))
+
+const parsedRowTree = computed<NewickNode | null>(() => parseNewick(displayRowNewick.value))
+const parsedColTree = computed<NewickNode | null>(() => parseNewick(displayColNewick.value))
 
 const displayRowTotal = computed(() => (props.transposed ? colCount.value : rowCount.value))
 const displayColTotal = computed(() => (props.transposed ? rowCount.value : colCount.value))
@@ -193,59 +206,186 @@ const isShowingAllCells = computed(
     (!needsColPaging.value || colWindowSize.value === 0)
 )
 
+const visibleDisplayRowLabels = computed<string[]>(() => {
+  const matrix = props.matrixData
+  if (!matrix) return []
+  return visibleDisplayRowIndices.value.map((idx) =>
+    props.transposed ? (matrix.col_labels[idx] ?? '') : (matrix.row_labels[idx] ?? '')
+  )
+})
+
+const visibleDisplayColLabels = computed<string[]>(() => {
+  const matrix = props.matrixData
+  if (!matrix) return []
+  return visibleDisplayColIndices.value.map((idx) =>
+    props.transposed ? (matrix.row_labels[idx] ?? '') : (matrix.col_labels[idx] ?? '')
+  )
+})
+
+const inlineRowTreeRoot = computed<NewickNode | null>(() => {
+  const root = parsedRowTree.value
+  const labels = visibleDisplayRowLabels.value
+  if (!root || labels.length < 2) return null
+  return pruneNewickToLeaves(root, new Set(labels))
+})
+
+const inlineColTreeRoot = computed<NewickNode | null>(() => {
+  const root = parsedColTree.value
+  const labels = visibleDisplayColLabels.value
+  if (!root || labels.length < 2) return null
+  return pruneNewickToLeaves(root, new Set(labels))
+})
+
+const hasInlineRowTree = computed(() => Boolean(inlineRowTreeRoot.value))
+const hasInlineColTree = computed(() => Boolean(inlineColTreeRoot.value))
+
+function fallbackCellStep(): { rowH: number; colW: number } {
+  if (density.value === 'ultra') return { rowH: 25, colW: 27 }
+  if (density.value === 'comfortable') return { rowH: 35, colW: 67 }
+  return { rowH: 29, colW: 35 }
+}
+
+const inlineRowTreeLayout = computed<TreeLayoutResult | null>(() => {
+  const root = inlineRowTreeRoot.value
+  const labels = visibleDisplayRowLabels.value
+  if (!root || labels.length < 2) return null
+  const { rowH } = fallbackCellStep()
+  const useMeasured = measuredRowCenters.value.length === labels.length && measuredRowSpan.value > 0
+  const centersMap = new Map<string, number>()
+  labels.forEach((lbl, idx) => {
+    const center = useMeasured ? measuredRowCenters.value[idx]! : rowH * (idx + 0.5)
+    centersMap.set(lbl, center)
+  })
+  const spanSize = useMeasured ? measuredRowSpan.value : rowH * labels.length
+  return layoutAlignedTree(root, {
+    orientation: 'left',
+    leafCentersByName: centersMap,
+    spanSize,
+    depthSize: INLINE_ROW_TREE_WIDTH,
+    depthStartPad: 8,
+    depthEndPad: 2,
+  })
+})
+
+const inlineColTreeLayout = computed<TreeLayoutResult | null>(() => {
+  const root = inlineColTreeRoot.value
+  const labels = visibleDisplayColLabels.value
+  if (!root || labels.length < 2) return null
+  const { colW } = fallbackCellStep()
+  const useMeasured = measuredColCenters.value.length === labels.length && measuredColSpan.value > 0
+  const centersMap = new Map<string, number>()
+  labels.forEach((lbl, idx) => {
+    const center = useMeasured ? measuredColCenters.value[idx]! : colW * (idx + 0.5)
+    centersMap.set(lbl, center)
+  })
+  const spanSize = useMeasured ? measuredColSpan.value : colW * labels.length
+  return layoutAlignedTree(root, {
+    orientation: 'top',
+    leafCentersByName: centersMap,
+    spanSize,
+    depthSize: INLINE_COL_TREE_HEIGHT,
+    depthStartPad: 8,
+    depthEndPad: 2,
+  })
+})
+
+function measureTableAxes(): void {
+  const table = tableRef.value
+  if (!table) return
+  const tbody = table.querySelector('tbody')
+  if (tbody) {
+    const tbodyRect = tbody.getBoundingClientRect()
+    const rows = Array.from(tbody.querySelectorAll(':scope > tr'))
+    if (tbodyRect.height > 0 && rows.length > 0) {
+      measuredRowSpan.value = tbodyRect.height
+      measuredRowCenters.value = rows.map((tr) => {
+        const rect = tr.getBoundingClientRect()
+        return rect.top - tbodyRect.top + rect.height / 2
+      })
+    } else {
+      measuredRowSpan.value = 0
+      measuredRowCenters.value = []
+    }
+  }
+  const colHeaders = Array.from(table.querySelectorAll('thead tr.header-labels-row th.host-col-header'))
+  if (colHeaders.length > 0) {
+    const firstRect = colHeaders[0]!.getBoundingClientRect()
+    const lastRect = colHeaders[colHeaders.length - 1]!.getBoundingClientRect()
+    const totalW = lastRect.right - firstRect.left
+    if (totalW > 0) {
+      measuredColSpan.value = totalW
+      measuredColCenters.value = colHeaders.map((th) => {
+        const rect = th.getBoundingClientRect()
+        return rect.left - firstRect.left + rect.width / 2
+      })
+    } else {
+      measuredColSpan.value = 0
+      measuredColCenters.value = []
+    }
+  }
+}
+
 watch(
   () => [rowCount.value, colCount.value, props.transposed],
   () => {
     rowPage.value = 1
     colPage.value = 1
-    focusedRowIdx.value = null
-    focusedColIdx.value = null
   }
 )
 
 watch(
-  () => [props.clusterRows, props.clusterCols],
-  ([r, c]) => {
-    if (r || c) {
-      showDualTreePanel.value = true
-    }
-  }
+  [
+    () => props.matrixData,
+    () => props.transposed,
+    () => props.clusterRows,
+    () => props.clusterCols,
+    visibleDisplayRowIndices,
+    visibleDisplayColIndices,
+    density,
+  ],
+  () => {
+    void nextTick(() => {
+      measureTableAxes()
+    })
+  },
+  { immediate: true }
 )
 
+onMounted(() => {
+  void nextTick(() => {
+    measureTableAxes()
+    if (typeof ResizeObserver !== 'undefined' && tableRef.value) {
+      axisResizeObserver = new ResizeObserver(() => {
+        measureTableAxes()
+      })
+      axisResizeObserver.observe(tableRef.value)
+    }
+  })
+})
+
+onBeforeUnmount(() => {
+  axisResizeObserver?.disconnect()
+  axisResizeObserver = null
+})
+
 function handleToggleDualTree(): void {
-  const next = !isDualTreeActive.value
-  if (next) {
-    showDualTreePanel.value = true
-  }
-  emit('toggle-dual-tree', next)
+  emit('toggle-dual-tree', !isDualTreeActive.value)
 }
 
-function jumpToRowByLabel(label: string): void {
-  const labels = props.matrixData?.row_labels ?? []
-  const idx = labels.indexOf(label)
-  if (idx < 0) return
-  focusedRowIdx.value = idx
-  if (!props.transposed) {
-    if (rowWindowSize.value > 0) {
-      rowPage.value = Math.floor(idx / rowWindowSize.value) + 1
-    }
-  } else if (colWindowSize.value > 0) {
-    colPage.value = Math.floor(idx / colWindowSize.value) + 1
-  }
-}
-
-function jumpToColByLabel(label: string): void {
-  const labels = props.matrixData?.col_labels ?? []
-  const idx = labels.indexOf(label)
-  if (idx < 0) return
-  focusedColIdx.value = idx
-  if (!props.transposed) {
-    if (colWindowSize.value > 0) {
-      colPage.value = Math.floor(idx / colWindowSize.value) + 1
-    }
-  } else if (rowWindowSize.value > 0) {
-    rowPage.value = Math.floor(idx / rowWindowSize.value) + 1
-  }
+function downloadNewick(content: string | null, filename: string): void {
+  if (!content) return
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.style.display = 'none'
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  setTimeout(() => {
+    URL.revokeObjectURL(url)
+  }, 1000)
 }
 
 watch(rowWindowSize, () => {
@@ -554,15 +694,26 @@ function onSelectAllPhagesChange(event: Event): void {
         {{ isDualTreeActive ? '关闭双进化树' : '双进化树 (UPGMA)' }}
       </button>
 
-      <button
-        v-if="hasComputedTree && !showDualTreePanel"
-        type="button"
-        class="wb-btn-outline"
-        data-testid="dual-tree-expand-btn"
-        @click="showDualTreePanel = true"
-      >
-        展开树图
-      </button>
+      <div v-if="hasComputedTree" class="nwk-export-inline">
+        <button
+          v-if="activeRowNewick"
+          type="button"
+          class="inline-nwk-link"
+          data-testid="export-row-nwk-btn"
+          @click="downloadNewick(activeRowNewick, 'phage_row_upgma.nwk')"
+        >
+          行树.nwk
+        </button>
+        <button
+          v-if="activeColNewick"
+          type="button"
+          class="inline-nwk-link"
+          data-testid="export-col-nwk-btn"
+          @click="downloadNewick(activeColNewick, 'host_col_upgma.nwk')"
+        >
+          列树.nwk
+        </button>
+      </div>
 
       <button
         type="button"
@@ -602,19 +753,6 @@ function onSelectAllPhagesChange(event: Event): void {
         </span>
       </div>
     </div>
-
-    <!-- 即时双进化树（UPGMA 聚类）面板 -->
-    <MatchingDualTreePanel
-      v-if="hasComputedTree && showDualTreePanel"
-      :row-newick="activeRowNewick"
-      :col-newick="activeColNewick"
-      :active-row-label="activeRowLabel"
-      :active-col-label="activeColLabel"
-      :loading="loading"
-      @select-row="jumpToRowByLabel"
-      @select-col="jumpToColByLabel"
-      @close="showDualTreePanel = false"
-    />
 
     <!-- 大矩阵按需视窗分页栏 -->
     <div
@@ -701,22 +839,48 @@ function onSelectAllPhagesChange(event: Event): void {
       </div>
     </div>
 
-    <!-- 矩阵表主体 -->
+    <!-- 矩阵表主体（双进化树直接嵌于左侧行与顶部列） -->
     <div
       v-if="matrixData && rowCount > 0 && colCount > 0"
       ref="scrollAreaRef"
       class="matrix-scroll-area"
     >
       <table
+        ref="tableRef"
         class="matching-matrix-table"
-        :class="`density-${density}`"
+        :class="[`density-${density}`, { 'has-row-tree': hasInlineRowTree }]"
         data-testid="matching-matrix-table"
         :data-density="density"
         :data-header-orientation="density === 'comfortable' ? 'horizontal' : 'vertical'"
         :data-transposed="String(transposed)"
       >
         <thead v-if="!transposed">
-          <tr>
+          <tr v-if="hasInlineColTree && inlineColTreeLayout" class="inline-col-tree-row">
+            <th :colspan="hasInlineRowTree ? 2 : 1" class="tree-corner-spacer">
+              <span class="tree-corner-label">UPGMA 聚类树</span>
+            </th>
+            <th :colspan="visibleDisplayColIndices.length" class="inline-col-tree-cell">
+              <svg
+                class="inline-tree-svg col-tree-svg"
+                data-testid="inline-col-tree-svg"
+                :width="inlineColTreeLayout.width"
+                :height="inlineColTreeLayout.height"
+                :data-leaf-count="inlineColTreeLayout.leaves.length"
+              >
+                <line
+                  v-for="(seg, idx) in inlineColTreeLayout.segments"
+                  :key="`c-seg-${idx}`"
+                  :x1="seg.x1"
+                  :y1="seg.y1"
+                  :x2="seg.x2"
+                  :y2="seg.y2"
+                  class="inline-tree-line"
+                />
+              </svg>
+            </th>
+          </tr>
+          <tr class="header-labels-row">
+            <th v-if="hasInlineRowTree" class="row-tree-head-cell">行聚类树</th>
             <th class="corner-cell">
               <label class="corner-check">
                 <input
@@ -732,7 +896,6 @@ function onSelectAllPhagesChange(event: Event): void {
               v-for="cIdx in visibleDisplayColIndices"
               :key="`${matrixData.col_ids[cIdx]}-${cIdx}`"
               class="host-col-header"
-              :class="{ 'focused-axis': focusedColIdx === cIdx }"
               :title="getReadinessTooltip(matrixData.col_ids[cIdx] || '')"
             >
               <div class="col-header-stack">
@@ -754,7 +917,32 @@ function onSelectAllPhagesChange(event: Event): void {
         </thead>
 
         <thead v-else>
-          <tr>
+          <tr v-if="hasInlineColTree && inlineColTreeLayout" class="inline-col-tree-row">
+            <th :colspan="hasInlineRowTree ? 2 : 1" class="tree-corner-spacer">
+              <span class="tree-corner-label">UPGMA 聚类树</span>
+            </th>
+            <th :colspan="visibleDisplayColIndices.length" class="inline-col-tree-cell">
+              <svg
+                class="inline-tree-svg col-tree-svg"
+                data-testid="inline-col-tree-svg"
+                :width="inlineColTreeLayout.width"
+                :height="inlineColTreeLayout.height"
+                :data-leaf-count="inlineColTreeLayout.leaves.length"
+              >
+                <line
+                  v-for="(seg, idx) in inlineColTreeLayout.segments"
+                  :key="`tc-seg-${idx}`"
+                  :x1="seg.x1"
+                  :y1="seg.y1"
+                  :x2="seg.x2"
+                  :y2="seg.y2"
+                  class="inline-tree-line"
+                />
+              </svg>
+            </th>
+          </tr>
+          <tr class="header-labels-row">
+            <th v-if="hasInlineRowTree" class="row-tree-head-cell">行聚类树</th>
             <th class="corner-cell">宿主菌 \ 噬菌体</th>
             <th
               v-for="rIdx in visibleDisplayColIndices"
@@ -785,11 +973,33 @@ function onSelectAllPhagesChange(event: Event): void {
 
         <tbody v-if="!transposed">
           <tr
-            v-for="rIdx in visibleDisplayRowIndices"
+            v-for="(rIdx, rPos) in visibleDisplayRowIndices"
             :key="`${matrixData.row_ids[rIdx]}-${rIdx}`"
-            :class="{ 'focused-row': focusedRowIdx === rIdx }"
           >
-            <th class="phage-row-header" :class="{ 'focused-axis': focusedRowIdx === rIdx }">
+            <td
+              v-if="hasInlineRowTree && rPos === 0 && inlineRowTreeLayout"
+              :rowspan="visibleDisplayRowIndices.length"
+              class="inline-row-tree-cell"
+            >
+              <svg
+                class="inline-tree-svg row-tree-svg"
+                data-testid="inline-row-tree-svg"
+                :width="inlineRowTreeLayout.width"
+                :height="inlineRowTreeLayout.height"
+                :data-leaf-count="inlineRowTreeLayout.leaves.length"
+              >
+                <line
+                  v-for="(seg, idx) in inlineRowTreeLayout.segments"
+                  :key="`r-seg-${idx}`"
+                  :x1="seg.x1"
+                  :y1="seg.y1"
+                  :x2="seg.x2"
+                  :y2="seg.y2"
+                  class="inline-tree-line"
+                />
+              </svg>
+            </td>
+            <th class="phage-row-header">
               <div class="row-header-inner">
                 <input
                   type="checkbox"
@@ -831,9 +1041,32 @@ function onSelectAllPhagesChange(event: Event): void {
 
         <tbody v-else>
           <tr
-            v-for="cIdx in visibleDisplayRowIndices"
+            v-for="(cIdx, rPos) in visibleDisplayRowIndices"
             :key="`${matrixData.col_ids[cIdx]}-${cIdx}`"
           >
+            <td
+              v-if="hasInlineRowTree && rPos === 0 && inlineRowTreeLayout"
+              :rowspan="visibleDisplayRowIndices.length"
+              class="inline-row-tree-cell"
+            >
+              <svg
+                class="inline-tree-svg row-tree-svg"
+                data-testid="inline-row-tree-svg"
+                :width="inlineRowTreeLayout.width"
+                :height="inlineRowTreeLayout.height"
+                :data-leaf-count="inlineRowTreeLayout.leaves.length"
+              >
+                <line
+                  v-for="(seg, idx) in inlineRowTreeLayout.segments"
+                  :key="`tr-seg-${idx}`"
+                  :x1="seg.x1"
+                  :y1="seg.y1"
+                  :x2="seg.x2"
+                  :y2="seg.y2"
+                  class="inline-tree-line"
+                />
+              </svg>
+            </td>
             <th class="phage-row-header">
               <div class="row-header-inner">
                 <span
@@ -928,13 +1161,24 @@ function onSelectAllPhagesChange(event: Event): void {
   font-weight: 600;
 }
 
-.focused-axis {
-  background: #fef3c7 !important;
-  box-shadow: inset 0 0 0 1px #f59e0b;
+.nwk-export-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
-.focused-row .matrix-cell-td {
-  background: rgba(254, 243, 199, 0.35);
+.inline-nwk-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: #2563eb;
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.inline-nwk-link:hover {
+  text-decoration: underline;
 }
 
 .density-switcher {
@@ -1060,10 +1304,6 @@ function onSelectAllPhagesChange(event: Event): void {
   background: #ffffff;
 }
 
-.matching-matrix-table tbody tr {
-  contain: layout style;
-}
-
 .matching-matrix-table {
   width: max-content;
   min-width: 0;
@@ -1074,7 +1314,8 @@ function onSelectAllPhagesChange(event: Event): void {
 
 .corner-cell,
 .host-col-header,
-.phage-row-header {
+.phage-row-header,
+.row-tree-head-cell {
   background: #f8fafc;
   border-bottom: 1px solid #e2e8f0;
   border-right: 1px solid #e2e8f0;
@@ -1082,10 +1323,75 @@ function onSelectAllPhagesChange(event: Event): void {
   vertical-align: middle;
 }
 
-.matching-matrix-table thead th {
+.matching-matrix-table thead tr.header-labels-row th {
   position: sticky;
   top: 0;
   z-index: 3;
+}
+
+.row-tree-head-cell {
+  position: sticky;
+  top: 0;
+  left: 0;
+  z-index: 6 !important;
+  width: 92px;
+  min-width: 92px;
+  max-width: 92px;
+  text-align: center;
+  color: #64748b;
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.inline-col-tree-row .tree-corner-spacer {
+  position: sticky;
+  left: 0;
+  z-index: 4;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+  border-right: 1px solid #e2e8f0;
+  text-align: center;
+  vertical-align: middle;
+}
+
+.tree-corner-label {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: #64748b;
+}
+
+.inline-col-tree-cell {
+  padding: 0;
+  background: #ffffff;
+  border-bottom: 1px solid #e2e8f0;
+  vertical-align: bottom;
+  line-height: 0;
+}
+
+.inline-row-tree-cell {
+  padding: 0;
+  position: sticky;
+  left: 0;
+  z-index: 3;
+  width: 92px;
+  min-width: 92px;
+  max-width: 92px;
+  background: #ffffff;
+  border-right: 1px solid #e2e8f0;
+  border-bottom: 1px solid #e2e8f0;
+  vertical-align: top;
+  line-height: 0;
+}
+
+.inline-tree-svg {
+  display: block;
+}
+
+.inline-tree-line {
+  stroke: #334155;
+  stroke-width: 1.15;
+  fill: none;
+  shape-rendering: crispEdges;
 }
 
 .corner-cell {
@@ -1095,6 +1401,11 @@ function onSelectAllPhagesChange(event: Event): void {
   z-index: 5 !important;
   color: #334155;
   font-weight: 700;
+}
+
+.matching-matrix-table.has-row-tree .corner-cell,
+.matching-matrix-table.has-row-tree .phage-row-header {
+  left: 92px;
 }
 
 .corner-check {

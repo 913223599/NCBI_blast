@@ -1,7 +1,7 @@
-# 配型谱按需加载/渲染性能优化与宿主谱热图大矩阵分值修复留档（v2.7.38 – v2.7.48）
+# 配型谱按需加载/渲染性能优化与宿主谱热图大矩阵分值修复留档（v2.7.38 – v2.7.49）
 
 - **日期**：2026-12-14
-- **版本范围**：`v2.7.38` – `v2.7.48`（按每项问题递增 `0.0.1`）
+- **版本范围**：`v2.7.38` – `v2.7.49`（按每项问题递增 `0.0.1`）
 - **关联模块**：
   - `src/figure_studio/renderers/host_matrix_renderer.py`
   - `src/web-next/src/views/Strain/modules/matching/composables/useMatchingWorkspace.ts`
@@ -72,6 +72,10 @@
 ### 2.11 `v2.7.48` — 配型面板说明与默认方法/指标全链路展示及行内编辑
 - `useMatchingWorkspace.ts` 新增 `updateActivePanelDescription`，切换面板时同步面板默认指标，发送 Figure Studio 工作流总线时附带 `panelDescription`。
 - `MatchingModule.vue` 选中具体面板时在顶栏展示测定方法、默认指标与面板说明，并支持行内编辑保存（含 IME 回车守卫）；`HostMatrixTool.vue` 接收工作流工件时一并展示面板说明。
+
+### 2.12 `v2.7.49` — 双进化树直嵌配型数据表行列精准对齐
+- `newickTree.ts` 新增 `pruneNewickToLeaves`（标准诱导子树剪枝，保持原拓扑与累计分枝长）与 `layoutAlignedTree`（按数据表实测每行/每列中心坐标精准对齐绘制左侧行树与顶部列树）。
+- `MatchingMatrixGrid.vue` 移除上方独立树卡片（删除 `MatchingDualTreePanel.vue`），将行进化树直接嵌于表格最左侧 `rowspan` 吸顶列、列进化树直接嵌于表头列上方，并兼容按需视窗分页、全展开与行列转置自动互换。
 
 ---
 

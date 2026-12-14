@@ -118,10 +118,12 @@ describe('MatchingMatrixGrid 行列按需窗口渲染', () => {
     expect(wrapper.get('[data-testid="matrix-viewport-bar"]').text()).toContain('1-40 / 45')
   })
 
-  it('支持一键计算双进化树、直接绘制行/列 SVG 进化树并点击叶节点联动跳转视窗页高亮', async () => {
+  it('支持一键计算双进化树，并直接将行/列进化树嵌入数据表行列而非单独展示', async () => {
     const matrix = buildLargeMatrix(35, 50)
-    matrix.row_newick = '((HJPV0001:0.2,HJPV0033:0.2):0.4,HJPV0002:0.6);'
-    matrix.col_newick = '((HJBV0001:0.3,HJBV0045:0.3):0.5,HJBV0002:0.8);'
+    const rowLeaves = matrix.row_labels.map((lbl) => `${lbl}:0.2`).join(',')
+    const colLeaves = matrix.col_labels.map((lbl) => `${lbl}:0.3`).join(',')
+    matrix.row_newick = `(${rowLeaves});`
+    matrix.col_newick = `(${colLeaves});`
 
     const wrapper = mount(MatchingMatrixGrid, {
       props: {
@@ -143,26 +145,26 @@ describe('MatchingMatrixGrid 行列按需窗口渲染', () => {
     await wrapper.get('[data-testid="dual-tree-btn"]').trigger('click')
     expect(wrapper.emitted('toggle-dual-tree')?.[0]).toEqual([true])
 
-    // 模拟后端返回双聚类后的状态：应直接展示双进化树面板及左右两棵 SVG 树
+    // 模拟后端返回双聚类后的状态：不再展示独立上方树卡片，而是直接嵌在矩阵表内部行列中
     await wrapper.setProps({ clusterRows: true, clusterCols: true })
-    expect(wrapper.find('[data-testid="matching-dual-tree-panel"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="row-dendrogram-svg"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="col-dendrogram-svg"]').exists()).toBe(true)
-
-    // 点击位于第 2 行页（索引 32）的噬菌体叶节点 HJPV0033，自动切换行页并高亮该行
-    await wrapper.get('[data-testid="row-tree-leaf-HJPV0033"]').trigger('click')
-    expect(wrapper.get('[data-testid="matrix-viewport-bar"]').text()).toContain('31-35 / 35')
-    expect(wrapper.find('[data-testid="matrix-cell-32-0"]').exists()).toBe(true)
-
-    // 点击位于第 2 列页（索引 44）的宿主菌叶节点 HJBV0045，自动切换列页
-    await wrapper.get('[data-testid="col-tree-leaf-HJBV0045"]').trigger('click')
-    expect(wrapper.get('[data-testid="matrix-viewport-bar"]').text()).toContain('41-50 / 50')
-    expect(wrapper.find('[data-testid="matrix-cell-32-44"]').exists()).toBe(true)
-
-    // 支持收起和重新展开树图
-    await wrapper.get('[data-testid="dual-tree-close-btn"]').trigger('click')
     expect(wrapper.find('[data-testid="matching-dual-tree-panel"]').exists()).toBe(false)
-    await wrapper.get('[data-testid="dual-tree-expand-btn"]').trigger('click')
-    expect(wrapper.find('[data-testid="matching-dual-tree-panel"]').exists()).toBe(true)
+
+    const table = wrapper.get('[data-testid="matching-matrix-table"]')
+    const rowTreeSvg = table.get('[data-testid="inline-row-tree-svg"]')
+    const colTreeSvg = table.get('[data-testid="inline-col-tree-svg"]')
+
+    // 分页模式下（30行 x 40列）内嵌诱导子树叶数应与当前可见行列数严格对齐
+    expect(rowTreeSvg.attributes('data-leaf-count')).toBe('30')
+    expect(colTreeSvg.attributes('data-leaf-count')).toBe('40')
+
+    // 展开全部单元格后，内嵌双树自动对齐完整 35 行 x 50 列
+    await wrapper.get('[data-testid="matrix-show-all-btn"]').trigger('click')
+    expect(table.get('[data-testid="inline-row-tree-svg"]').attributes('data-leaf-count')).toBe('35')
+    expect(table.get('[data-testid="inline-col-tree-svg"]').attributes('data-leaf-count')).toBe('50')
+
+    // 转置模式下，左右行树与顶部列树自动互换（50 行 x 35 列）
+    await wrapper.setProps({ transposed: true })
+    expect(table.get('[data-testid="inline-row-tree-svg"]').attributes('data-leaf-count')).toBe('50')
+    expect(table.get('[data-testid="inline-col-tree-svg"]').attributes('data-leaf-count')).toBe('35')
   })
 })
