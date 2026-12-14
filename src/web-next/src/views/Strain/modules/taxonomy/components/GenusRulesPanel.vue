@@ -1,17 +1,23 @@
 <script setup lang="ts">
 /**
- * GenusRulesPanel - 实验室细菌属码、一株三管盒位与空缺编号实时规则看板
+ * GenusRulesPanel - 实验室细菌与噬菌体属码、一株三管盒位与空缺编号实时规则看板
  */
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { getBridge } from '../../../../../bridge'
 import type { GenusRuleItem } from '../../../../../bridge/domains/biobankPreservation'
 import { useAppStore } from '../../../../../stores/app'
+
+type GenusCategoryTab = 'bacteria' | 'phage'
+
+const PHAGE_CODE_PATTERN = /^[A-Z]{2}P[A-Z]$/
 
 const appStore = useAppStore()
 const rules = ref<GenusRuleItem[]>([])
 const loading = ref(false)
 const syncing = ref(false)
 const saving = ref(false)
+const activeCategory = ref<GenusCategoryTab>('bacteria')
+const filterKeyword = ref('')
 
 const form = reactive({
   genus_code: '',
@@ -21,6 +27,37 @@ const form = reactive({
   notes: '',
   sync_to_remote: true,
 })
+
+function isPhageCode(code: string): boolean {
+  return PHAGE_CODE_PATTERN.test(code.trim().toUpperCase())
+}
+
+function isPhageRule(rule: GenusRuleItem): boolean {
+  if (typeof rule.is_phage === 'boolean') return rule.is_phage
+  if (typeof rule.category === 'string' && rule.category.trim()) {
+    return rule.category.trim().toUpperCase() === 'P'
+  }
+  return isPhageCode(rule.genus_code)
+}
+
+const bacteriaRules = computed(() => rules.value.filter((rule) => !isPhageRule(rule)))
+const phageRules = computed(() => rules.value.filter((rule) => isPhageRule(rule)))
+
+const visibleRules = computed(() => {
+  const source = activeCategory.value === 'phage' ? phageRules.value : bacteriaRules.value
+  const kw = filterKeyword.value.trim().toLowerCase()
+  if (!kw) return source
+  return source.filter((rule) => {
+    return (
+      rule.genus_code.toLowerCase().includes(kw) ||
+      rule.genus_cn.toLowerCase().includes(kw) ||
+      (rule.genus_latin || '').toLowerCase().includes(kw) ||
+      (rule.sheet_name || '').toLowerCase().includes(kw)
+    )
+  })
+})
+
+const isPhageTab = computed(() => activeCategory.value === 'phage')
 
 async function loadRules(): Promise<void> {
   const bridge = getBridge()
@@ -43,9 +80,11 @@ async function handleSuggestCode(): Promise<void> {
     appStore.showNotification('请先输入中文属名与拉丁属名', 'warning')
     return
   }
+  const category: 'B' | 'P' = isPhageTab.value ? 'P' : 'B'
   const res = await bridge.suggestGenusCode({
     genus_cn: form.genus_cn.trim(),
     genus_latin: form.genus_latin.trim(),
+    category,
   })
   if (res?.suggested_code) {
     form.genus_code = res.suggested_code
@@ -62,6 +101,7 @@ async function handleSaveRule(): Promise<void> {
     return
   }
   const code = form.genus_code.trim().toUpperCase()
+  const savedIsPhage = isPhageCode(code)
   saving.value = true
   try {
     const res = await bridge.upsertGenusRule({
@@ -82,6 +122,7 @@ async function handleSaveRule(): Promise<void> {
     form.genus_latin = ''
     form.sheet_name = ''
     form.notes = ''
+    activeCategory.value = savedIsPhage ? 'phage' : 'bacteria'
     await loadRules()
     if (remoteSheetRes && !remoteSheetRes.ok) {
       appStore.showNotification(
@@ -90,7 +131,9 @@ async function handleSaveRule(): Promise<void> {
       )
     } else if (remoteSheetRes?.created) {
       appStore.showNotification(
-        `已保存属码 ${code} 并在远程新建 20 列属分表并登记编码汇总`,
+        savedIsPhage
+          ? `已保存属码 ${code} 并在远程新建噬菌体属分表并登记编码汇总`
+          : `已保存属码 ${code} 并在远程新建 20 列属分表并登记编码汇总`,
         'success'
       )
     } else if (remoteSheetRes?.already_exists) {
@@ -136,9 +179,13 @@ onMounted(() => {
   <div class="genus-rules-panel" data-testid="genus-rules-panel">
     <div class="rules-header">
       <div>
-        <h3>实验室菌株属码与冻存盒排布规范</h3>
-        <p>
-          4 位属码公式：<code>[中文前2字首字母] + B + [拉丁首字母]</code>（杂菌固定 <code>ZJ</code>）·
+        <h3>实验室菌株与噬菌体属码规范</h3>
+        <p v-if="!isPhageTab">
+          4 位细菌属码公式：<code>[中文前2字首字母] + B + [拉丁首字母]</code>（杂菌固定 <code>ZJ</code>）·
+          一株三管（<code>33 株 / 盒</code>）· 算号优先填补中间空缺流水号，无空缺再向后顺延。
+        </p>
+        <p v-else>
+          4 位噬菌体属码公式：<code>[宿主中文前2字首字母] + P + [宿主拉丁首字母]</code> ·
           一株三管（<code>33 株 / 盒</code>）· 算号优先填补中间空缺流水号，无空缺再向后顺延。
         </p>
       </div>
@@ -158,22 +205,73 @@ onMounted(() => {
       </div>
     </div>
 
-    <div class="flags-legend">
-      <span>来源标识约定：</span>
-      <span class="wb-chip"><code>-</code> 自采常规</span>
-      <span class="wb-chip"><code>B</code> 购买/标准</span>
-      <span class="wb-chip"><code>G</code> 外部赠送</span>
-      <span class="wb-chip"><code>P</code> 产品分离</span>
-      <span class="wb-chip"><code>T</code> 特殊/原始保菌管</span>
+    <div class="category-bar">
+      <div class="category-tabs" role="tablist" aria-label="属码类别切换">
+        <button
+          type="button"
+          role="tab"
+          class="category-tab"
+          :class="{ active: activeCategory === 'bacteria' }"
+          :aria-selected="activeCategory === 'bacteria'"
+          data-testid="genus-tab-bacteria"
+          @click="activeCategory = 'bacteria'"
+        >
+          <span>细菌属码 (B)</span>
+          <span class="tab-badge">{{ bacteriaRules.length }}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="category-tab"
+          :class="{ active: activeCategory === 'phage' }"
+          :aria-selected="activeCategory === 'phage'"
+          data-testid="genus-tab-phage"
+          @click="activeCategory = 'phage'"
+        >
+          <span>噬菌体属码 (P)</span>
+          <span class="tab-badge">{{ phageRules.length }}</span>
+        </button>
+      </div>
+
+      <div class="category-bar-right">
+        <div class="flags-legend">
+          <span>来源标识：</span>
+          <span class="wb-chip"><code>-</code> 自采</span>
+          <span class="wb-chip"><code>B</code> 购买/标准</span>
+          <span class="wb-chip"><code>G</code> 赠送</span>
+          <span class="wb-chip"><code>P</code> 产品分离</span>
+          <span class="wb-chip"><code>T</code> 特殊/原管</span>
+        </div>
+        <input
+          v-model="filterKeyword"
+          type="text"
+          class="wb-input filter-in"
+          :placeholder="isPhageTab ? '筛选噬菌体属码/宿主属...' : '筛选细菌属码/属名...'"
+          data-testid="genus-filter-input"
+        />
+      </div>
     </div>
 
     <div class="add-rule-row">
-      <input v-model="form.genus_cn" class="wb-input" placeholder="中文属名（如 摩根菌属）" />
-      <input v-model="form.genus_latin" class="wb-input" placeholder="拉丁属名（如 Morganella）" />
+      <input
+        v-model="form.genus_cn"
+        class="wb-input"
+        :placeholder="isPhageTab ? '宿主中文属名（如 摩根菌属）' : '中文属名（如 摩根菌属）'"
+      />
+      <input
+        v-model="form.genus_latin"
+        class="wb-input"
+        :placeholder="isPhageTab ? '宿主拉丁属名（如 Morganella）' : '拉丁属名（如 Morganella）'"
+      />
       <button type="button" class="wb-btn-outline" data-testid="suggest-genus-btn" @click="handleSuggestCode">
-        公式推算
+        {{ isPhageTab ? '推算噬菌体属码' : '公式推算' }}
       </button>
-      <input v-model="form.genus_code" class="wb-input code-in" placeholder="4位属码" data-testid="rule-code-input" />
+      <input
+        v-model="form.genus_code"
+        class="wb-input code-in"
+        :placeholder="isPhageTab ? '4位噬菌体属码' : '4位细菌属码'"
+        data-testid="rule-code-input"
+      />
       <input v-model="form.sheet_name" class="wb-input code-in" placeholder="对应分表" />
       <button type="button" class="wb-btn-primary" :disabled="saving" data-testid="save-genus-rule-btn" @click="handleSaveRule">
         保存/登记属码
@@ -184,7 +282,13 @@ onMounted(() => {
           type="checkbox"
           data-testid="rule-sync-remote-checkbox"
         />
-        <span>同时在远程新建 20 列属分表并登记编码汇总</span>
+        <span>
+          {{
+            isPhageTab
+              ? '同时在远程噬菌体入库表新建属分表并登记编码汇总'
+              : '同时在远程细菌入库表新建 20 列属分表并登记编码汇总'
+          }}
+        </span>
       </label>
     </div>
 
@@ -193,8 +297,8 @@ onMounted(() => {
         <thead>
           <tr>
             <th>属码</th>
-            <th>中文名称</th>
-            <th>拉丁属名</th>
+            <th>{{ isPhageTab ? '宿主中文属名' : '中文名称' }}</th>
+            <th>{{ isPhageTab ? '宿主拉丁属名' : '拉丁属名' }}</th>
             <th>分表</th>
             <th>在库 / 盒数</th>
             <th>中间空缺可补</th>
@@ -203,7 +307,7 @@ onMounted(() => {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="r in rules" :key="r.genus_code">
+          <tr v-for="r in visibleRules" :key="r.genus_code">
             <td class="mono-bold">{{ r.genus_code }}</td>
             <td>{{ r.genus_cn }}</td>
             <td class="latin">{{ r.genus_latin || '-' }}</td>
@@ -217,6 +321,11 @@ onMounted(() => {
             </td>
             <td class="mono">{{ r.next_sample_code }}</td>
             <td class="mono">{{ r.next_position }}</td>
+          </tr>
+          <tr v-if="visibleRules.length === 0">
+            <td colspan="8" class="empty-row">
+              {{ filterKeyword.trim() ? '未匹配到符合条件的属码规则' : (isPhageTab ? '暂无噬菌体属码规则' : '暂无细菌属码规则') }}
+            </td>
           </tr>
         </tbody>
       </table>
@@ -260,13 +369,86 @@ onMounted(() => {
   gap: 8px;
 }
 
+.category-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.category-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  background: #f1f5f9;
+  border-radius: 8px;
+}
+
+.category-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #475569;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+}
+
+.category-tab:hover {
+  color: #0f172a;
+}
+
+.category-tab.active {
+  background: #ffffff;
+  color: #1d4ed8;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #334155;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.category-tab.active .tab-badge {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.category-bar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
 .flags-legend {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  font-size: 0.78rem;
+  gap: 6px;
+  font-size: 0.76rem;
   color: #475569;
+}
+
+.filter-in {
+  width: 200px;
+  min-width: 160px;
 }
 
 .add-rule-row {
@@ -329,6 +511,12 @@ onMounted(() => {
   background: #f8fafc;
   color: #475569;
   font-weight: 600;
+}
+
+.empty-row {
+  text-align: center;
+  color: #94a3b8;
+  padding: 28px 12px;
 }
 
 .mono,

@@ -132,10 +132,19 @@
 ### 2.25 `v2.7.64` — 重构配型板读数与实验明细空任务页面
 - `PlateReadingBoard.vue`、`PlateReadingBoard.css`、`MatchingModule.vue`：修复未选面板/无实验板时右侧主卡片因 `width: fit-content` 缩成细长白柱的问题（空态改为全宽铺满）；区分「未选择面板（直接展示已有面板快捷入口 + 前往实验设计 / + 新建面板）」与「当前面板暂无实验板（一键前往实验设计生成板）」两类引导；同时区分实验明细表「筛选无匹配（一键重置筛选）」与「暂无数据」空态。
 
+### 2.26 `v2.7.65` — BLAST 结果表超长查询序列换行与两行截断省略
+- `BlastResultsTable.vue`：为查询序列列增设定宽容器 `.query-title-clamp`（`overflow-wrap: anywhere`、`word-break: break-all`、`-webkit-line-clamp: 2`、`text-overflow: ellipsis`），超长无空格文件名先自动换行、超两行省略截断，悬停 `title` 保留完整文件名；同步对 `NCBI` 与「操作」列及按钮添加 `white-space: nowrap` 与横向按钮组，避免右侧操作按钮被挤成竖排。
+
+### 2.27 `v2.7.66` — 修复进入 BLAST 分析页后延迟自动弹出「分析历史」侧栏
+- `BlastView.vue`：侧栏初始改为默认收起（`isSidebarOpen = ref(false)`），移除 `refreshTaskList` 异步回调中强行执行 `activeSideTool = 'history'; isSidebarOpen = true` 的历史遗留代码，仅在后台静默加载最新历史任务结果，不再延迟弹出遮挡表格或顶掉用户已选面板；同时收紧 `watch(() => blast.activeTaskId)` 避免内部选中任务触发二次重复拉取。
+
+### 2.28 `v2.7.67` — 属码与保藏规则页分离细菌属码与噬菌体属码
+- `GenusRulesPanel.vue`：新增「细菌属码 (B)」与「噬菌体属码 (P)」双标签切换栏（带各自规则计数徽标）与轻量过滤框，严格按分类隔离展示两类属码（优先读后端 `is_phage`/`category`，兜底识别 4 位第 3 位为 `P` 的噬菌体属码，`ZJ` 归细菌），不再混排；顶部公式提示、远程建表文案与「公式推算」按当前标签自动透传 `category: 'B' | 'P'`，保存新属码后自动切至对应分类标签。
+
 ---
 
 ## 3. 验证记录
 
 - 后端定向单测：`pytest tests/test_biobank_matching_plates.py tests/test_biobank_matching_online_sync.py tests/test_biobank_matching_online_plate_sync.py tests/test_biobank_matching_analytics.py tests/test_cloud_db_outbox_and_mapper.py tests/test_cloud_db_write_hooks_and_allocation.py tests/test_repo_hygiene.py -q` 通过；`ruff` 与 `pyright` 0 错。
-- 前端定向单测：`npx vitest run src/views/Strain/__tests__/matchingPlateReading.test.ts src/views/Strain/__tests__/matchingMatrixGrid.test.ts src/views/Strain/__tests__/matchingModule.test.ts` 全部通过。
+- 前端定向单测：`npx vitest run src/components/blast/__tests__/blastResultsTable.test.ts src/views/__tests__/blastViewSidebar.test.ts src/views/Strain/__tests__/genusRulesPanel.test.ts src/views/Strain/__tests__/preservationWorkbench.test.ts src/views/Strain/__tests__/strainHubRouting.test.ts` 全部通过。
 - 前端静态检查与构建：`npm run lint`、`vue-tsc -b`、`npm run build` 全部通过。
