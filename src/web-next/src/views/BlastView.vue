@@ -44,7 +44,7 @@ const {
 
 /* -------- 布局状态 -------- */
 const activeSideTool = ref<'input' | 'params' | 'history'>('input')
-const isSidebarOpen = ref(true)
+const isSidebarOpen = ref(false)
 const openDropdown = ref<string | null>(null)
 const editingTaskId = ref<string | null>(null)
 const editName = ref('')
@@ -249,8 +249,6 @@ function refreshTaskList(autoSelectTargetId?: string) {
             const found = blast.tasks.find(t => t.taskId === targetId)
             if (found) {
               blast.setActiveTask(targetId)
-              activeSideTool.value = 'history'
-              isSidebarOpen.value = true
               fetchTaskResults(targetId)
 
               if (['running', 'pending'].includes(found.status)) {
@@ -282,7 +280,9 @@ function refreshTaskList(autoSelectTargetId?: string) {
 }
 
 watch(() => blast.activeTaskId, (newId) => {
-  if (newId) {
+  if (!newId) return
+  const existsInTasks = blast.tasks.some(t => t.taskId === newId)
+  if (!existsInTasks) {
     refreshTaskList(newId)
   }
 })
