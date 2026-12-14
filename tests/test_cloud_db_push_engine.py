@@ -2020,3 +2020,95 @@ def test_push_engine_reports_partial_when_max_rounds_hit_with_remaining(
     assert res["rounds_executed"] == 2
     assert res["remaining_pending_count"] == 3
 
+
+def test_push_updates_entity_versions_preventing_self_version_conflict(tmp_path: Path) -> None:
+    """单机连续三次修改并推送同一记录时，推送引擎必须回写 cloud_sync_entity_versions，避免第 3 次自撞 version_conflict。"""
+    import sqlite3
+
+    from src.backend.services.cloud_db import outbox_store, write_hooks
+    from src.backend.services.cloud_db.push_engine import push_outbox_to_cloud
+
+    db_path = tmp_path / "strain.db"
+    seq_path = tmp_path / "sequences.db"
+    outbox_store.ensure_outbox_schema(db_path)
+    outbox_store.set_sync_enabled(True, db_path=db_path)
+
+    cloud_db = _InMemoryTiDB("viral")
+    assay_base = {
+        "id": "assay_local_1",
+        "phage_sample_id": "p1",
+        "phage_name": "SMPS0001",
+        "host_strain_id": "h1",
+        "host_name": "SMBS0001",
+        "host_species": "Vibrio",
+        "assay_type": "spot",
+        "lysis_score": 2,
+        "spot_grade": "+",
+        "external_row_key": "conn1::SMPS0001::SMBS0001",
+        "assay_date": "2026-12-14",
+    }
+
+    for step, (score, grade) in enumerate([(2, "+"), (3, "++"), (4, "+++")], start=1):
+        row = dict(assay_base, lysis_score=score, spot_grade=grade)
+        with sqlite3.connect(db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            write_hooks.record_assay_upsert_in_tx(conn, row)
+            conn.commit()
+
+        res = push_outbox_to_cloud(
+            "viral",
+            dry_run=False,
+            strain_db_path=db_path,
+            sequences_db_path=seq_path,
+            outbox_db_path=db_path,
+            connection_factory=cloud_db.connection_factory,
+        )
+        assert res["ok"] is True, f"第 {step} 次推送失败: {res}"
+        assert res["conflict_count"] == 0, f"第 {step} 次推送出现自冲突: {res}"
+        assert res["pushed_count"] == 1
+
+    # 验证云端与本地版本基线均同步推进至 3
+    cloud_rows = list(cloud_db.tables["phage_host_assays"].values())
+    assert len(cloud_rows) == 1
+    assert cloud_rows[0]["sync_version"] == 3
+    assert cloud_rows[0]["lysis_score"] == 4
+    with sqlite3.connect(db_path) as conn:
+        ver = outbox_store.get_entity_remote_version(
+            conn, "viral", "phage_host_assays", str(cloud_rows[0]["id"])
+        )
+    assert ver == 3
+
+
+def test_prune_pushed_outbox_keeps_recent_rows_bounded(tmp_path: Path) -> None:
+    """prune_pushed_outbox 仅裁剪超额旧已推流水，绝不误删 pending/conflict/failed 记录。"""
+    import sqlite3
+
+    from src.backend.services.cloud_db import outbox_store
+
+    db_path = tmp_path / "strain.db"
+    outbox_store.ensure_outbox_schema(db_path)
+    for i in range(10):
+        cid = outbox_store.enqueue_outbox_event(
+            "viral",
+            "viral_samples",
+            f"v-{i}",
+            "upsert",
+            payload={"id": f"v-{i}"},
+            db_path=db_path,
+        )
+        if i < 8:
+            outbox_store.mark_outbox_items([cid], "pushed", db_path=db_path)
+
+    pruned = outbox_store.prune_pushed_outbox("viral", retain_days=365, max_keep=3, db_path=db_path)
+    assert pruned == 5
+    with sqlite3.connect(db_path) as conn:
+        pushed_left = conn.execute(
+            "SELECT COUNT(*) FROM sync_outbox WHERE db_target = 'viral' AND status = 'pushed'"
+        ).fetchone()[0]
+        pending_left = conn.execute(
+            "SELECT COUNT(*) FROM sync_outbox WHERE db_target = 'viral' AND status = 'pending'"
+        ).fetchone()[0]
+    assert pushed_left == 3
+    assert pending_left == 2
+
+

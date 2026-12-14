@@ -17,7 +17,7 @@ import logging
 import sqlite3
 import uuid
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -588,6 +588,48 @@ def count_pending_outbox(
             (target,),
         ).fetchone()
     return int(row[0] or 0) if row is not None else 0
+
+
+def prune_pushed_outbox(
+    db_target: str,
+    *,
+    retain_days: int = 7,
+    max_keep: int = 2000,
+    db_path: Optional[Union[str, Path]] = None,
+) -> int:
+    """清理指定目标库过期或超量的历史已推送 (pushed) 流水，避免 sync_outbox 无限累加。"""
+    target = _validate_target(db_target)
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(0, int(retain_days)))).strftime(
+        "%Y-%m-%dT%H:%M:%S.%fZ"
+    )
+    keep_limit = max(0, int(max_keep))
+    removed = 0
+    with closing(_open_conn(db_path)) as conn:
+        _create_tables_on_conn(conn)
+        cur_old = conn.execute(
+            """
+            DELETE FROM sync_outbox
+            WHERE db_target = ? AND status = 'pushed' AND updated_at < ?
+            """,
+            (target, cutoff),
+        )
+        removed += int(cur_old.rowcount or 0)
+        cur_excess = conn.execute(
+            """
+            DELETE FROM sync_outbox
+            WHERE db_target = ? AND status = 'pushed'
+              AND rowid NOT IN (
+                  SELECT rowid FROM sync_outbox
+                  WHERE db_target = ? AND status = 'pushed'
+                  ORDER BY updated_at DESC, rowid DESC
+                  LIMIT ?
+              )
+            """,
+            (target, target, keep_limit),
+        )
+        removed += int(cur_excess.rowcount or 0)
+        conn.commit()
+    return removed
 
 
 def mark_outbox_items(
@@ -1257,6 +1299,28 @@ def upsert_entity_versions_in_tx(
     )
 
 
+def upsert_entity_versions_batch(
+    db_target: str,
+    table_name: str,
+    entries: Sequence[Dict[str, Any]],
+    *,
+    db_path: Optional[Union[str, Path]] = None,
+) -> int:
+    """在独立本地事务中批量刷新推送成功后的云端实体 sync_version 基线。"""
+    if not entries:
+        return 0
+    target = _validate_target(db_target)
+    with closing(_open_conn(db_path)) as conn:
+        upsert_entity_versions_in_tx(
+            conn,
+            db_target=target,
+            table_name=table_name,
+            entries=entries,
+        )
+        conn.commit()
+    return len(entries)
+
+
 def update_entity_hashes_in_tx(
     conn: sqlite3.Connection,
     *,
@@ -1671,4 +1735,4 @@ def get_entity_remote_version(
     ).fetchone()
     if row is None:
         return 1
-    return max(1, int(row["remote_sync_version"] or 1))
+    return max(1, int(row[0] or 1))

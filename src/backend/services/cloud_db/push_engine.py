@@ -1387,6 +1387,7 @@ def _prepare_batch_items(
                 "entity_id": entity_id,
                 "pk_val": str(norm_row.get(pk_col) or entity_id),
                 "change_ids": change_ids,
+                "payload_hash": str(raw_item.get("payload_hash") or ""),
                 "norm_row": norm_row,
                 "is_delete": is_delete,
                 "expected_ver": expected_ver,
@@ -1671,7 +1672,7 @@ def _run_batch_sql_phase(
     table_name: str,
     pk_col: str,
     allow_compress: bool = False,
-) -> Tuple[List[str], int, int, List[Tuple[Dict[str, Any], Dict[str, Any]]]]:
+) -> Tuple[List[str], int, int, List[Tuple[Dict[str, Any], Dict[str, Any]]], List[Dict[str, Any]]]:
     remote_by_pk, remote_by_sec = _prefetch_batch_remote_rows(
         cursor, profile_id, table_name, pk_col, prepared
     )
@@ -1766,13 +1767,41 @@ def _run_batch_sql_phase(
         idempotent_count += p_idem
         conflicts.extend(p_cnfs)
 
-    return pushed_ids, pushed_count, idempotent_count, conflicts
+    pushed_id_set = set(pushed_ids)
+    conflict_entity_ids = {str(item["entity_id"]) for item, _ in conflicts}
+    now_iso = _utc_now_str()
+    synced_versions: List[Dict[str, Any]] = []
+    for item in prepared:
+        eid = str(item["entity_id"])
+        if eid in conflict_entity_ids:
+            continue
+        if not any(cid in pushed_id_set for cid in item["change_ids"]):
+            continue
+        remote_row = remote_by_pk.get(item["pk_val"])
+        if remote_row is not None:
+            remote_ver = max(1, int(remote_row.get("sync_version") or item["expected_ver"] or 1))
+            is_del = remote_row.get("deleted_at") is not None
+        else:
+            remote_ver = max(1, int(item["expected_ver"] or 1))
+            is_del = bool(item["is_delete"])
+        synced_versions.append(
+            {
+                "entity_id": eid,
+                "remote_sync_version": remote_ver,
+                "remote_updated_at": now_iso,
+                "payload_hash": str(item.get("payload_hash") or ""),
+                "is_deleted": is_del,
+            }
+        )
+
+    return pushed_ids, pushed_count, idempotent_count, conflicts, synced_versions
 
 
 def _persist_batch_results(
     *,
     pushed_ids: Sequence[str],
     conflicts: Sequence[Tuple[Dict[str, Any], Dict[str, Any]]],
+    synced_versions: Sequence[Dict[str, Any]],
     profile_id: str,
     table_name: str,
     outbox_store: Any,
@@ -1781,6 +1810,23 @@ def _persist_batch_results(
 ) -> None:
     if pushed_ids:
         outbox_store.mark_outbox_items(list(pushed_ids), "pushed", db_path=outbox_db_path)
+    if synced_versions:
+        upsert_fn = getattr(outbox_store, "upsert_entity_versions_batch", None)
+        if callable(upsert_fn):
+            try:
+                upsert_fn(
+                    profile_id,
+                    table_name,
+                    list(synced_versions),
+                    db_path=outbox_db_path,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "回写本地实体 sync_version 基线失败 (%s.%s): %s",
+                    profile_id,
+                    table_name,
+                    exc,
+                )
     for item, cnf in conflicts:
         _record_conflict_and_collect(
             outbox_store=outbox_store,
@@ -1822,7 +1868,7 @@ def _execute_table_batch(
             conn = conn_mgr.acquire_for_batch()
             allow_compress = conn_mgr.connection_factory is None
             with conn.cursor() as cursor:
-                pushed_ids, batch_pushed, batch_idem, batch_cnfs = _run_batch_sql_phase(
+                pushed_ids, batch_pushed, batch_idem, batch_cnfs, synced_versions = _run_batch_sql_phase(
                     cursor,
                     prepared,
                     profile_id=profile_id,
@@ -1856,6 +1902,7 @@ def _execute_table_batch(
         _persist_batch_results(
             pushed_ids=pushed_ids,
             conflicts=batch_cnfs,
+            synced_versions=synced_versions,
             profile_id=profile_id,
             table_name=table_name,
             outbox_store=outbox_store,
@@ -2121,6 +2168,40 @@ def _safe_count_pending_outbox(outbox_store: Any, pid: str, eff_outbox_db: Any) 
         return 0
 
 
+def _safe_prune_pushed_outbox(outbox_store: Any, pid: str, eff_outbox_db: Any) -> None:
+    prune_fn: Optional[Callable[..., Any]] = getattr(outbox_store, "prune_pushed_outbox", None)
+    if prune_fn is None or not callable(prune_fn):
+        return
+    try:
+        prune_fn(pid, db_path=eff_outbox_db)
+    except Exception as exc:
+        logger.debug("推送后自动裁剪已推流水失败 (%s): %s", pid, exc)
+
+
+def _merge_round_totals(
+    totals: Dict[str, int],
+    table_breakdown: Dict[str, Dict[str, int]],
+    round_totals: Dict[str, int],
+    round_breakdown: Dict[str, Dict[str, int]],
+) -> None:
+    for key in totals:
+        totals[key] += round_totals.get(key, 0)
+    for tbl, t_stats in round_breakdown.items():
+        acc = table_breakdown.setdefault(
+            tbl,
+            {
+                "planned": 0,
+                "pushed": 0,
+                "idempotent": 0,
+                "conflict": 0,
+                "failed": 0,
+                "degraded": 0,
+            },
+        )
+        for key in acc:
+            acc[key] += t_stats.get(key, 0)
+
+
 def push_outbox_to_cloud(
     profile_id: str,
     *,
@@ -2349,22 +2430,7 @@ def push_outbox_to_cloud(
             )
             rounds_executed += 1
             processed_rows_acc += round_count
-            for key in totals:
-                totals[key] += round_totals.get(key, 0)
-            for tbl, t_stats in round_breakdown.items():
-                acc = table_breakdown.setdefault(
-                    tbl,
-                    {
-                        "planned": 0,
-                        "pushed": 0,
-                        "idempotent": 0,
-                        "conflict": 0,
-                        "failed": 0,
-                        "degraded": 0,
-                    },
-                )
-                for key in acc:
-                    acc[key] += t_stats.get(key, 0)
+            _merge_round_totals(totals, table_breakdown, round_totals, round_breakdown)
 
             # 若本轮未满单轮折叠上限或零推进，无需再拉下一轮
             if len(current_items) < eff_round_limit:
@@ -2378,6 +2444,8 @@ def push_outbox_to_cloud(
             )
 
         remaining_pending_count = _safe_count_pending_outbox(outbox_store, pid, eff_outbox_db)
+        if totals["pushed"] > 0:
+            _safe_prune_pushed_outbox(outbox_store, pid, eff_outbox_db)
 
         run_status = "success"
         if totals["failed"] > 0 and totals["pushed"] == 0:
