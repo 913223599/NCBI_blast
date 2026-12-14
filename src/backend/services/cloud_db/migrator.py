@@ -492,6 +492,17 @@ def apply_migrations(
             pre_state = _collect_schema_state(conn, cur, pid, database)
             planned_tables = list(pre_state["missing_tables"])
             planned_statements = [table_map[name].ddl for name in planned_tables]
+            planned_alter_statements: List[str] = []
+            if pre_state["schema_exists"]:
+                existing_tables_set, existing_cols_map, _ = _fetch_existing_schema_objects(cur, database)
+                for spec in tables:
+                    if spec.name in existing_tables_set and spec.column_migrations:
+                        present = existing_cols_map.get(spec.name, set())
+                        for col_name, col_def in spec.column_migrations:
+                            if col_name not in present:
+                                stmt = f"ALTER TABLE `{spec.name}` ADD COLUMN `{col_name}` {col_def}"
+                                planned_alter_statements.append(stmt)
+                                planned_statements.append(stmt)
 
             if dry_run:
                 return {
@@ -523,6 +534,8 @@ def apply_migrations(
             for table_name in planned_tables:
                 cur.execute(table_map[table_name].ddl)
                 applied_tables.append(table_name)
+            for alter_stmt in planned_alter_statements:
+                cur.execute(alter_stmt)
 
             migration_recorded = _record_migration_if_needed(
                 cur, f"{effective['username']}@migrator", pid

@@ -1773,6 +1773,13 @@ class BiobankSyncPipeline:
                                 matched_id,
                             ),
                         )
+                        updated_row = conn.execute(
+                            "SELECT * FROM phage_host_assays WHERE id = ?", (matched_id,)
+                        ).fetchone()
+                        if updated_row is not None:
+                            from src.backend.services.cloud_db import write_hooks
+
+                            write_hooks.record_assay_upsert_in_tx(conn, dict(updated_row))
                         updated += 1
                         continue
                     conn.execute(

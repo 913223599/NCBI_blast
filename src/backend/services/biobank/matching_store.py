@@ -450,12 +450,42 @@ class MatchingStore:
                 targets.extend(write_hooks.record_assay_upsert_in_tx(conn, dict(row)))
         return targets
 
+    @staticmethod
+    def _emit_plates_and_wells_upsert_in_tx(
+        conn: sqlite3.Connection,
+        plate_ids: Sequence[str],
+    ) -> List[str]:
+        cleaned = [str(pid).strip() for pid in plate_ids if str(pid or "").strip()]
+        if not cleaned:
+            return []
+        from src.backend.services.cloud_db import write_hooks
+
+        targets: List[str] = []
+        placeholders = ", ".join(["?"] * len(cleaned))
+        for row in conn.execute(
+            f"SELECT * FROM matching_plates WHERE id IN ({placeholders})", tuple(cleaned)
+        ).fetchall():
+            targets.extend(write_hooks.record_plate_upsert_in_tx(conn, dict(row)))
+        for wrow in conn.execute(
+            f"SELECT * FROM matching_plate_wells WHERE plate_id IN ({placeholders})", tuple(cleaned)
+        ).fetchall():
+            targets.extend(write_hooks.record_plate_well_upsert_in_tx(conn, dict(wrow)))
+        return targets
+
     def delete_panel(self, panel_id: str, *, cascade_assays: bool = False) -> bool:
         """删除配型谱面板；默认保留测定并将 panel_id 置空，cascade_assays=True 时级联删除。"""
         now = datetime.now().isoformat()
         with closing(self._connect()) as conn:
             affected_assays = conn.execute(
                 "SELECT id, external_row_key, od_curve_json FROM phage_host_assays WHERE panel_id = ?",
+                (panel_id,),
+            ).fetchall()
+            affected_plates = conn.execute(
+                "SELECT id FROM matching_plates WHERE panel_id = ?",
+                (panel_id,),
+            ).fetchall()
+            affected_wells = conn.execute(
+                "SELECT id FROM matching_plate_wells WHERE plate_id IN (SELECT id FROM matching_plates WHERE panel_id = ?)",
                 (panel_id,),
             ).fetchall()
             if cascade_assays:
@@ -480,6 +510,10 @@ class MatchingStore:
             from src.backend.services.cloud_db import write_hooks
 
             targets: List[str] = []
+            for wrow in affected_wells:
+                targets.extend(write_hooks.record_plate_well_delete_in_tx(conn, str(wrow["id"])))
+            for prow in affected_plates:
+                targets.extend(write_hooks.record_plate_delete_in_tx(conn, str(prow["id"])))
             if cascade_assays:
                 for row in affected_assays:
                     targets.extend(
@@ -604,6 +638,7 @@ class MatchingStore:
         """幂等写入板与点位：已存在的未读未锁定板按新设计同步重建，可选清理超出范围的未读旧板。"""
         now = datetime.now().isoformat()
         saved_ids: List[str] = []
+        targets_outbox: List[str] = []
         with closing(self._connect()) as conn:
             def _insert_wells(target_plate_id: str, wells: Sequence[Mapping[str, Any]]) -> None:
                 for well in wells:
@@ -702,9 +737,16 @@ class MatchingStore:
                             assay_count = 0
                         locked = int(existing["layout_locked"] or 0) != 0
                         if assay_count == 0 and not locked:
+                            old_well_rows = conn.execute(
+                                "SELECT id FROM matching_plate_wells WHERE plate_id = ?", (existing_id,)
+                            ).fetchall()
                             conn.execute(
                                 "DELETE FROM matching_plate_wells WHERE plate_id = ?", (existing_id,)
                             )
+                            from src.backend.services.cloud_db import write_hooks
+
+                            for ow in old_well_rows:
+                                targets_outbox.extend(write_hooks.record_plate_well_delete_in_tx(conn, str(ow["id"])))
                             conn.execute(
                                 """
                                 UPDATE matching_plates
@@ -750,6 +792,10 @@ class MatchingStore:
                 ]
                 if stale_ids:
                     placeholders = ", ".join(["?"] * len(stale_ids))
+                    stale_well_rows = conn.execute(
+                        f"SELECT id FROM matching_plate_wells WHERE plate_id IN ({placeholders})",
+                        tuple(stale_ids),
+                    ).fetchall()
                     conn.execute(
                         f"DELETE FROM matching_plate_wells WHERE plate_id IN ({placeholders})",
                         tuple(stale_ids),
@@ -758,18 +804,30 @@ class MatchingStore:
                         f"DELETE FROM matching_plates WHERE id IN ({placeholders})",
                         tuple(stale_ids),
                     )
+                    from src.backend.services.cloud_db import write_hooks
+
+                    for wrow in stale_well_rows:
+                        targets_outbox.extend(write_hooks.record_plate_well_delete_in_tx(conn, str(wrow["id"])))
+                    for spid in stale_ids:
+                        targets_outbox.extend(write_hooks.record_plate_delete_in_tx(conn, spid))
+            targets_outbox.extend(self._emit_plates_and_wells_upsert_in_tx(conn, saved_ids))
             conn.commit()
+        if targets_outbox:
+            from src.backend.services.cloud_db import write_hooks
+
+            write_hooks.emit_after_commit(targets_outbox)
         return saved_ids
 
     def replace_well_bindings(self, plate_id: str, wells: Sequence[Mapping[str, Any]]) -> bool:
         """全量覆盖某板的点位绑定（用于交换、重排与手工指派）；改绑噬菌体时解绑旧孔位测定防错位。"""
         now = datetime.now().isoformat()
+        targets: List[str] = []
         with closing(self._connect()) as conn:
             exists = conn.execute("SELECT id FROM matching_plates WHERE id = ?", (plate_id,)).fetchone()
             if exists is None:
                 return False
             prev_rows = conn.execute(
-                "SELECT well_label, phage_sample_id FROM matching_plate_wells WHERE plate_id = ?",
+                "SELECT id, well_label, phage_sample_id FROM matching_plate_wells WHERE plate_id = ?",
                 (plate_id,),
             ).fetchall()
             prev_phage_by_label = {
@@ -786,8 +844,16 @@ class MatchingStore:
                 for label, prev_pid in prev_phage_by_label.items()
                 if prev_pid and next_phage_by_label.get(label, "") != prev_pid
             ]
+            unbound_assay_ids: List[str] = []
             if changed_labels:
                 placeholders = ", ".join(["?"] * len(changed_labels))
+                unbound_assay_ids = [
+                    str(r["id"])
+                    for r in conn.execute(
+                        f"SELECT id FROM phage_host_assays WHERE plate_id = ? AND well_label IN ({placeholders})",
+                        (plate_id, *changed_labels),
+                    ).fetchall()
+                ]
                 conn.execute(
                     f"""
                     UPDATE phage_host_assays
@@ -797,6 +863,10 @@ class MatchingStore:
                     (now, plate_id, *changed_labels),
                 )
             conn.execute("DELETE FROM matching_plate_wells WHERE plate_id = ?", (plate_id,))
+            from src.backend.services.cloud_db import write_hooks
+
+            for prow in prev_rows:
+                targets.extend(write_hooks.record_plate_well_delete_in_tx(conn, str(prow["id"])))
             for well in wells:
                 conn.execute(
                     """
@@ -828,12 +898,20 @@ class MatchingStore:
                 "UPDATE matching_plates SET layout_locked = 1, updated_at = ? WHERE id = ?",
                 (now, plate_id),
             )
+            targets.extend(self._emit_plates_and_wells_upsert_in_tx(conn, [plate_id]))
+            if unbound_assay_ids:
+                targets.extend(self._emit_assays_upsert_in_tx(conn, unbound_assay_ids))
             conn.commit()
+        if targets:
+            from src.backend.services.cloud_db import write_hooks
+
+            write_hooks.emit_after_commit(targets)
         return True
 
     def set_plate_status(self, plate_id: str, status: str, notes: Optional[str] = None) -> bool:
         """更新板状态（designed / spotted / read / void），写入对应时间戳并同步实验面板状态。"""
         now = datetime.now().isoformat()
+        targets: List[str] = []
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT panel_id FROM matching_plates WHERE id = ?", (plate_id,)).fetchone()
             if row is None:
@@ -852,6 +930,11 @@ class MatchingStore:
                 f"UPDATE matching_plates SET status = ?, notes = COALESCE(?, notes){extra_set}, updated_at = ? WHERE id = ?",
                 tuple(params),
             )
+            from src.backend.services.cloud_db import write_hooks
+
+            plate_row = conn.execute("SELECT * FROM matching_plates WHERE id = ?", (plate_id,)).fetchone()
+            if plate_row is not None:
+                targets.extend(write_hooks.record_plate_upsert_in_tx(conn, dict(plate_row)))
             if panel_id:
                 active_statuses = [
                     str(r["status"] or "")
@@ -871,8 +954,16 @@ class MatchingStore:
                         "UPDATE matching_panels SET status = ?, updated_at = ? WHERE id = ?",
                         (panel_status, now, panel_id),
                     )
+                    panel_row = conn.execute("SELECT * FROM matching_panels WHERE id = ?", (panel_id,)).fetchone()
+                    if panel_row is not None:
+                        targets.extend(write_hooks.record_panel_upsert_in_tx(conn, dict(panel_row)))
             conn.commit()
-            return cursor.rowcount > 0
+            updated = cursor.rowcount > 0
+        if targets:
+            from src.backend.services.cloud_db import write_hooks
+
+            write_hooks.emit_after_commit(targets)
+        return updated
 
     def get_plate_assay_index(self, plate_id: str) -> Dict[str, Dict[str, Any]]:
         """返回 {well_label: {"id", "phage_sample_id", "replicate_index"}}，用于整板读数幂等定位。"""

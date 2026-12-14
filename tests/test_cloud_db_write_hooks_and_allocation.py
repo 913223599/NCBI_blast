@@ -695,3 +695,64 @@ def test_matching_non_cascade_delete_lysis_and_strain_subtables(tmp_path: Path) 
     auto_id = created_res["records"][0]["id"]
     viral_samples = _read_outbox_rows(db_path, db_target="viral", table_name="viral_samples")
     assert any(r["entity_id"] == auto_id and r["operation"] == "upsert" for r in viral_samples)
+
+
+def test_matching_plates_and_wells_outbox_mapper_and_applier(tmp_path: Path) -> None:
+    from src.backend.services.biobank.matching_plates import generate_plates, submit_readings
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.services.cloud_db import local_applier, row_mapper
+
+    db_path = tmp_path / "strain.db"
+    store = MatchingStore(db_path=db_path)
+    panel = store.upsert_panel({"name": "云同步配型实验"})
+    gen = generate_plates(
+        store,
+        panel["id"],
+        {
+            "hosts": [{"id": "h1", "name": "HJBV0001", "species": "Vibrio"}],
+            "phages": [{"id": "p1", "name": "HJPV0001"}],
+            "layout": {
+                "shape": "square",
+                "points": [
+                    {"label": "A1", "index": 0, "row": 0, "col": 0, "x": 0.25, "y": 0.25},
+                    {"label": "A2", "index": 1, "row": 0, "col": 1, "x": 0.75, "y": 0.25},
+                ],
+            },
+            "experiment_code": "E1214",
+        },
+    )
+    plate_id = gen["plates"][0]["id"]
+    submit_readings(store, plate_id, [{"well_label": "A1", "spot_grade": "CL"}])
+
+    plate_events = _read_outbox_rows(db_path, db_target="viral", table_name="matching_plates")
+    well_events = _read_outbox_rows(db_path, db_target="viral", table_name="matching_plate_wells")
+    assay_events = _read_outbox_rows(db_path, db_target="viral", table_name="phage_host_assays")
+    assert any(e["entity_id"] == plate_id and e["payload"]["status"] == "read" for e in plate_events)
+    assert len(well_events) >= 2
+    assert any(e["payload"].get("plate_id") == plate_id and e["payload"].get("well_label") == "A1" for e in assay_events)
+
+    # 验证 row_mapper 提取与 local_applier 拉取落地闭环
+    extracted = row_mapper.extract_local_rows_for_target(
+        "viral", strain_db_path=db_path, sequences_db_path=tmp_path / "seq.db"
+    )
+    assert len(extracted["matching_plates"]) == 1
+    assert len(extracted["matching_plate_wells"]) == 2
+    assert extracted["matching_panels"][0]["experiment_code"] == "E1214"
+    assert extracted["phage_host_assays"][0]["plate_id"] == plate_id
+
+    replica_db = tmp_path / "replica.db"
+    replica_seq = tmp_path / "replica_seq.db"
+    local_applier.ensure_local_biobank_schema(strain_db_path=replica_db, sequences_db_path=replica_seq)
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(replica_db)) as s_conn, closing(sqlite3.connect(replica_seq)) as q_conn:
+        for tbl in ("matching_panels", "matching_plates", "matching_plate_wells", "phage_host_assays"):
+            local_applier.apply_pulled_page_in_tx(
+                s_conn, q_conn, db_target="viral", table_name=tbl, rows=extracted[tbl]
+            )
+        s_conn.commit()
+        assert s_conn.execute("SELECT COUNT(*) FROM matching_plates").fetchone()[0] == 1
+        assert s_conn.execute("SELECT COUNT(*) FROM matching_plate_wells").fetchone()[0] == 2
+        assert s_conn.execute("SELECT plate_id, well_label FROM phage_host_assays").fetchone() == (plate_id, "A1")
+

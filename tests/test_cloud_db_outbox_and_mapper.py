@@ -943,7 +943,7 @@ def test_extract_local_rows_for_bacterial_and_viral(tmp_path: Path) -> None:
     )
     assert len(bac_rows["biobank_attachments"]) == 1
 
-    # Viral 库 13 张同步表
+    # Viral 库 15 张同步表（含 matching_plates / matching_plate_wells）
     vir_rows = extract_local_rows_for_target(
         "viral",
         strain_db_path=strain_db,
@@ -953,7 +953,7 @@ def test_extract_local_rows_for_bacterial_and_viral(tmp_path: Path) -> None:
         spec.name for spec in get_tables_for_profile("viral") if spec.sync_enabled
     }
     assert set(vir_rows.keys()) == expected_vir_tables
-    assert len(expected_vir_tables) == 13
+    assert len(expected_vir_tables) == 15
 
     assert {r["genus_code"] for r in vir_rows["viral_genus_rules"]} == {"SMPS"}
     assert [r["sample_code"] for r in vir_rows["viral_samples"]] == ["SMPS0001"]

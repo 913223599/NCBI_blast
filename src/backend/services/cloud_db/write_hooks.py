@@ -480,6 +480,8 @@ def record_assay_upsert_in_tx(
         payload: Dict[str, Any] = {
             "id": assay_id,
             "panel_id": assay_row.get("panel_id"),
+            "plate_id": assay_row.get("plate_id"),
+            "well_label": assay_row.get("well_label"),
             "phage_sample_id": phage_sid,
             "phage_code": sample_codes.get(phage_sid, ""),
             "phage_name": assay_row.get("phage_name") or "",
@@ -626,6 +628,16 @@ def record_panel_upsert_in_tx(
             "connector_id": panel_row.get("connector_id"),
             "last_synced_at": panel_row.get("last_synced_at"),
             "is_local_archived": 1 if is_archived is None else int(is_archived),
+            "experiment_code": panel_row.get("experiment_code"),
+            "dish_shape": panel_row.get("dish_shape") or "square",
+            "plate_capacity": int(panel_row.get("plate_capacity") or 36),
+            "layout_json": _serialize_optional_json(panel_row.get("layout_json")),
+            "fill_order": panel_row.get("fill_order") or "row",
+            "axis": panel_row.get("axis") or "host_per_plate",
+            "replicate_count": int(panel_row.get("replicate_count") or 1),
+            "status": panel_row.get("status") or "draft",
+            "operator": panel_row.get("operator"),
+            "assay_date": panel_row.get("assay_date"),
             "sync_version": base_ver,
             "created_at": created_at,
             "updated_at": updated_at,
@@ -666,6 +678,148 @@ def record_panel_delete_in_tx(conn: sqlite3.Connection, panel_id: str) -> List[s
         return ["viral"]
     except Exception as exc:
         logger.warning("写入 matching_panels delete Outbox 钩子失败 (已忽略): %s", exc)
+        return []
+
+
+def record_plate_upsert_in_tx(
+    conn: sqlite3.Connection,
+    plate_row: Mapping[str, Any],
+) -> List[str]:
+    """在同事务内写入 matching_plates upsert 事件。"""
+    try:
+        plate_id = str(plate_row.get("id") or "").strip()
+        if not plate_id:
+            return []
+        now = _utc_now_iso()
+        created_at = str(plate_row.get("created_at") or now)
+        updated_at = str(plate_row.get("updated_at") or created_at)
+        base_ver = _safe_get_remote_version(conn, "viral", "matching_plates", plate_id)
+        payload = {
+            "id": plate_id,
+            "panel_id": str(plate_row.get("panel_id") or ""),
+            "plate_no": str(plate_row.get("plate_no") or ""),
+            "host_strain_id": plate_row.get("host_strain_id"),
+            "host_name": str(plate_row.get("host_name") or ""),
+            "host_species": plate_row.get("host_species"),
+            "block_index": int(plate_row.get("block_index") or 1),
+            "replicate_index": int(plate_row.get("replicate_index") or 1),
+            "capacity": int(plate_row.get("capacity") or 36),
+            "layout_json": _serialize_optional_json(plate_row.get("layout_json")),
+            "orientation_json": _serialize_optional_json(plate_row.get("orientation_json")),
+            "status": str(plate_row.get("status") or "designed"),
+            "spotted_at": plate_row.get("spotted_at"),
+            "read_at": plate_row.get("read_at"),
+            "notes": plate_row.get("notes"),
+            "layout_locked": int(plate_row.get("layout_locked") or 0),
+            "sync_version": base_ver,
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "deleted_at": None,
+        }
+        outbox_store.enqueue_outbox_event(
+            "viral",
+            "matching_plates",
+            plate_id,
+            "upsert",
+            base_sync_version=base_ver,
+            payload=payload,
+            conn=conn,
+        )
+        return ["viral"]
+    except Exception as exc:
+        logger.warning("写入 matching_plates upsert Outbox 钩子失败 (已忽略): %s", exc)
+        return []
+
+
+def record_plate_delete_in_tx(conn: sqlite3.Connection, plate_id: str) -> List[str]:
+    """在同事务内写入 matching_plates 软删墓碑。"""
+    try:
+        pid = str(plate_id or "").strip()
+        if not pid:
+            return []
+        now = _utc_now_iso()
+        base_ver = _safe_get_remote_version(conn, "viral", "matching_plates", pid)
+        outbox_store.enqueue_outbox_event(
+            "viral",
+            "matching_plates",
+            pid,
+            "delete",
+            base_sync_version=base_ver,
+            payload={"id": pid, "deleted_at": now, "updated_at": now},
+            conn=conn,
+        )
+        return ["viral"]
+    except Exception as exc:
+        logger.warning("写入 matching_plates delete Outbox 钩子失败 (已忽略): %s", exc)
+        return []
+
+
+def record_plate_well_upsert_in_tx(
+    conn: sqlite3.Connection,
+    well_row: Mapping[str, Any],
+) -> List[str]:
+    """在同事务内写入 matching_plate_wells upsert 事件。"""
+    try:
+        well_id = str(well_row.get("id") or "").strip()
+        if not well_id:
+            return []
+        now = _utc_now_iso()
+        created_at = str(well_row.get("created_at") or now)
+        updated_at = str(well_row.get("updated_at") or created_at)
+        base_ver = _safe_get_remote_version(conn, "viral", "matching_plate_wells", well_id)
+        payload = {
+            "id": well_id,
+            "plate_id": str(well_row.get("plate_id") or ""),
+            "well_label": str(well_row.get("well_label") or ""),
+            "well_index": int(well_row.get("well_index") or 0),
+            "row": well_row.get("row"),
+            "col": well_row.get("col"),
+            "pos_x": float(well_row.get("pos_x") or 0.0),
+            "pos_y": float(well_row.get("pos_y") or 0.0),
+            "phage_sample_id": well_row.get("phage_sample_id"),
+            "phage_name": well_row.get("phage_name"),
+            "well_status": str(well_row.get("well_status") or "normal"),
+            "notes": well_row.get("notes"),
+            "sync_version": base_ver,
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "deleted_at": None,
+        }
+        outbox_store.enqueue_outbox_event(
+            "viral",
+            "matching_plate_wells",
+            well_id,
+            "upsert",
+            base_sync_version=base_ver,
+            payload=payload,
+            conn=conn,
+        )
+        return ["viral"]
+    except Exception as exc:
+        logger.warning("写入 matching_plate_wells upsert Outbox 钩子失败 (已忽略): %s", exc)
+        return []
+
+
+def record_plate_well_delete_in_tx(conn: sqlite3.Connection, well_id: str) -> List[str]:
+    """在同事务内写入 matching_plate_wells 软删墓碑。"""
+    try:
+        wid = str(well_id or "").strip()
+        if not wid:
+            return []
+        now = _utc_now_iso()
+        base_ver = _safe_get_remote_version(conn, "viral", "matching_plate_wells", wid)
+        outbox_store.enqueue_outbox_event(
+            "viral",
+            "matching_plate_wells",
+            wid,
+            "delete",
+            base_sync_version=base_ver,
+            payload={"id": wid, "deleted_at": now, "updated_at": now},
+            conn=conn,
+        )
+        return ["viral"]
+    except Exception as exc:
+        logger.warning("写入 matching_plate_wells delete Outbox 钩子失败 (已忽略): %s", exc)
         return []
 
 

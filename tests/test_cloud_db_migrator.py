@@ -268,7 +268,7 @@ def test_schema_registry_contracts_and_metadata():
     assert re.fullmatch(r"[0-9a-f]{64}", SCHEMA_CHECKSUM) is not None
 
     assert len(BACTERIAL_TABLES) == 12
-    assert len(VIRAL_TABLES) == 15
+    assert len(VIRAL_TABLES) == 17
     assert get_tables_for_profile("bacterial") == BACTERIAL_TABLES
     assert get_tables_for_profile("VIRAL") == VIRAL_TABLES
 
@@ -377,7 +377,7 @@ def test_apply_migrations_dry_run_is_readonly(tmp_path: Path, monkeypatch: pytes
     ("profile_id", "expected_count", "expected_sample_uk", "expected_slot_uk"),
     [
         ("bacterial", 12, "uk_bs_active_sample_code", "uk_bsso_active_slot"),
-        ("viral", 15, "uk_vs_active_sample_code", "uk_vsso_active_slot"),
+        ("viral", 17, "uk_vs_active_sample_code", "uk_vsso_active_slot"),
     ],
 )
 def test_apply_migrations_t12_idempotent_and_explain_checks(
@@ -447,7 +447,7 @@ def test_engine_gate_rejects_non_tidb_unless_allowed(tmp_path: Path, monkeypatch
 
     allowed = apply_migrations("viral", allow_non_tidb=True, config_service=svc)
     assert allowed["ok"] is True
-    assert len(allowed["applied_tables"]) == 15
+    assert len(allowed["applied_tables"]) == 17
 
 
 def test_driver_missing_graceful_degradation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

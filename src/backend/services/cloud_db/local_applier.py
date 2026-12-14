@@ -191,6 +191,8 @@ def _init_strain_tables(conn: sqlite3.Connection) -> None:
         ("external_row_key", "TEXT"),
         ("synced_at", "TEXT"),
         ("is_verified", "INTEGER DEFAULT 1"),
+        ("plate_id", "TEXT"),
+        ("well_label", "TEXT"),
     ):
         _ensure_column(conn, "phage_host_assays", col_name, col_def)
 
@@ -208,6 +210,64 @@ def _init_strain_tables(conn: sqlite3.Connection) -> None:
             is_local_archived INTEGER DEFAULT 1,
             created_at TEXT,
             updated_at TEXT
+        )
+        """
+    )
+    for col_name, col_def in (
+        ("experiment_code", "TEXT"),
+        ("dish_shape", "TEXT DEFAULT 'square'"),
+        ("plate_capacity", "INTEGER DEFAULT 36"),
+        ("layout_json", "TEXT"),
+        ("fill_order", "TEXT DEFAULT 'row'"),
+        ("axis", "TEXT DEFAULT 'host_per_plate'"),
+        ("replicate_count", "INTEGER DEFAULT 1"),
+        ("status", "TEXT DEFAULT 'draft'"),
+        ("operator", "TEXT"),
+        ("assay_date", "TEXT"),
+    ):
+        _ensure_column(conn, "matching_panels", col_name, col_def)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS matching_plates (
+            id TEXT PRIMARY KEY,
+            panel_id TEXT NOT NULL,
+            plate_no TEXT NOT NULL,
+            host_strain_id TEXT,
+            host_name TEXT NOT NULL,
+            host_species TEXT,
+            block_index INTEGER NOT NULL DEFAULT 1,
+            replicate_index INTEGER NOT NULL DEFAULT 1,
+            capacity INTEGER NOT NULL DEFAULT 36,
+            layout_json TEXT,
+            orientation_json TEXT,
+            status TEXT NOT NULL DEFAULT 'designed',
+            spotted_at TEXT,
+            read_at TEXT,
+            notes TEXT,
+            layout_locked INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT,
+            updated_at TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS matching_plate_wells (
+            id TEXT PRIMARY KEY,
+            plate_id TEXT NOT NULL,
+            well_label TEXT NOT NULL,
+            well_index INTEGER NOT NULL,
+            row INTEGER,
+            col INTEGER,
+            pos_x REAL NOT NULL DEFAULT 0,
+            pos_y REAL NOT NULL DEFAULT 0,
+            phage_sample_id TEXT,
+            phage_name TEXT,
+            well_status TEXT NOT NULL DEFAULT 'normal',
+            notes TEXT,
+            created_at TEXT,
+            updated_at TEXT,
+            UNIQUE(plate_id, well_label)
         )
         """
     )
@@ -709,9 +769,11 @@ def _apply_matching_panel_row(
         INSERT OR REPLACE INTO matching_panels (
             id, name, description, assay_method, default_metric,
             default_conditions_json, connector_id, last_synced_at,
-            is_local_archived, created_at, updated_at
+            is_local_archived, created_at, updated_at,
+            experiment_code, dish_shape, plate_capacity, layout_json,
+            fill_order, axis, replicate_count, status, operator, assay_date
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             pid,
@@ -723,6 +785,91 @@ def _apply_matching_panel_row(
             row.get("connector_id"),
             _ts_text(row.get("last_synced_at")) if row.get("last_synced_at") else None,
             row_mapper._to_int_flag(row.get("is_local_archived"), 1),
+            _ts_text(row.get("created_at")),
+            _ts_text(row.get("updated_at")),
+            row.get("experiment_code"),
+            str(row.get("dish_shape") or "square"),
+            int(row.get("plate_capacity") or 36),
+            _json_str_or_none(row.get("layout_json")),
+            str(row.get("fill_order") or "row"),
+            str(row.get("axis") or "host_per_plate"),
+            int(row.get("replicate_count") or 1),
+            str(row.get("status") or "draft"),
+            row.get("operator"),
+            row.get("assay_date"),
+        ),
+    )
+
+
+def _apply_matching_plate_row(
+    s_conn: sqlite3.Connection, _q_conn: sqlite3.Connection, _target: str, row: Dict[str, Any], deleted: bool
+) -> None:
+    plate_id = str(row["id"])
+    if deleted:
+        s_conn.execute("DELETE FROM matching_plate_wells WHERE plate_id = ?", (plate_id,))
+        s_conn.execute("DELETE FROM matching_plates WHERE id = ?", (plate_id,))
+        return
+    s_conn.execute(
+        """
+        INSERT OR REPLACE INTO matching_plates (
+            id, panel_id, plate_no, host_strain_id, host_name, host_species,
+            block_index, replicate_index, capacity, layout_json, orientation_json,
+            status, spotted_at, read_at, notes, layout_locked, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            plate_id,
+            str(row.get("panel_id") or ""),
+            str(row.get("plate_no") or ""),
+            row.get("host_strain_id"),
+            str(row.get("host_name") or ""),
+            row.get("host_species"),
+            int(row.get("block_index") or 1),
+            int(row.get("replicate_index") or 1),
+            int(row.get("capacity") or 36),
+            _json_str_or_none(row.get("layout_json")),
+            _json_str_or_none(row.get("orientation_json")),
+            str(row.get("status") or "designed"),
+            _ts_text(row.get("spotted_at")) if row.get("spotted_at") else None,
+            _ts_text(row.get("read_at")) if row.get("read_at") else None,
+            row.get("notes"),
+            row_mapper._to_int_flag(row.get("layout_locked"), 0),
+            _ts_text(row.get("created_at")),
+            _ts_text(row.get("updated_at")),
+        ),
+    )
+
+
+def _apply_matching_plate_well_row(
+    s_conn: sqlite3.Connection, _q_conn: sqlite3.Connection, _target: str, row: Dict[str, Any], deleted: bool
+) -> None:
+    well_id = str(row["id"])
+    if deleted:
+        s_conn.execute("DELETE FROM matching_plate_wells WHERE id = ?", (well_id,))
+        return
+    s_conn.execute(
+        """
+        INSERT OR REPLACE INTO matching_plate_wells (
+            id, plate_id, well_label, well_index, row, col,
+            pos_x, pos_y, phage_sample_id, phage_name,
+            well_status, notes, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            well_id,
+            str(row.get("plate_id") or ""),
+            str(row.get("well_label") or ""),
+            int(row.get("well_index") or 0),
+            row.get("row"),
+            row.get("col"),
+            float(row.get("pos_x") or 0.0),
+            float(row.get("pos_y") or 0.0),
+            row.get("phage_sample_id"),
+            row.get("phage_name"),
+            str(row.get("well_status") or "normal"),
+            row.get("notes"),
             _ts_text(row.get("created_at")),
             _ts_text(row.get("updated_at")),
         ),
@@ -755,9 +902,10 @@ def _apply_phage_assay_row(
             halo_diameter_mm, moi, assay_date, operator, notes,
             created_at, updated_at, panel_id, phage_name, condition_json,
             replicate_index, growth_inhibition_pct, auc_ratio, od_curve_json,
-            source_type, source_connector_id, external_row_key, synced_at, is_verified
+            source_type, source_connector_id, external_row_key, synced_at, is_verified,
+            plate_id, well_label
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             aid,
@@ -789,6 +937,8 @@ def _apply_phage_assay_row(
             row.get("external_row_key"),
             _ts_text(row.get("synced_at")) if row.get("synced_at") else None,
             row_mapper._to_int_flag(row.get("is_verified"), 1),
+            row.get("plate_id"),
+            row.get("well_label"),
         ),
     )
 
@@ -992,6 +1142,8 @@ _TABLE_APPLIERS: Dict[str, _RowApplier] = {
     "bacterial_sample_batches": _apply_sample_batch_row,
     "viral_sample_batches": _apply_sample_batch_row,
     "matching_panels": _apply_matching_panel_row,
+    "matching_plates": _apply_matching_plate_row,
+    "matching_plate_wells": _apply_matching_plate_well_row,
     "phage_host_assays": _apply_phage_assay_row,
     "phage_assay_curves": _apply_assay_curve_row,
     "preservation_batches": _apply_preservation_batch_row,

@@ -64,6 +64,8 @@ _PUSH_ORDER_BY_PROFILE: Dict[str, Tuple[str, ...]] = {
         "viral_sequences",
         "viral_sample_batches",
         "matching_panels",
+        "matching_plates",
+        "matching_plate_wells",
         "phage_host_assays",
         "phage_assay_curves",
         "preservation_batches",

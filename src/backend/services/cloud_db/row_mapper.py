@@ -1071,7 +1071,13 @@ def _extract_viral_matching(
     conn: sqlite3.Connection,
     tables: Set[str],
     sample_codes: Dict[str, str],
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+) -> Tuple[
+    List[Dict[str, Any]],
+    List[Dict[str, Any]],
+    List[Dict[str, Any]],
+    List[Dict[str, Any]],
+    List[Dict[str, Any]],
+]:
     panels: List[Dict[str, Any]] = []
     if "matching_panels" in tables:
         for raw in conn.execute("SELECT * FROM matching_panels").fetchall():
@@ -1087,6 +1093,70 @@ def _extract_viral_matching(
                     "connector_id": r.get("connector_id"),
                     "last_synced_at": r.get("last_synced_at"),
                     "is_local_archived": _to_int_flag(r.get("is_local_archived"), 1),
+                    "experiment_code": r.get("experiment_code"),
+                    "dish_shape": r.get("dish_shape") or "square",
+                    "plate_capacity": int(r.get("plate_capacity") or 36),
+                    "layout_json": _to_json_str(r.get("layout_json")),
+                    "fill_order": r.get("fill_order") or "row",
+                    "axis": r.get("axis") or "host_per_plate",
+                    "replicate_count": int(r.get("replicate_count") or 1),
+                    "status": r.get("status") or "draft",
+                    "operator": r.get("operator"),
+                    "assay_date": r.get("assay_date"),
+                    "sync_version": 1,
+                    "created_at": r.get("created_at") or "",
+                    "updated_at": r.get("updated_at") or r.get("created_at") or "",
+                    "deleted_at": None,
+                }
+            )
+
+    plates: List[Dict[str, Any]] = []
+    if "matching_plates" in tables:
+        for raw in conn.execute("SELECT * FROM matching_plates").fetchall():
+            r = _row_dict(raw)
+            plates.append(
+                {
+                    "id": r["id"],
+                    "panel_id": r.get("panel_id") or "",
+                    "plate_no": r.get("plate_no") or "",
+                    "host_strain_id": r.get("host_strain_id"),
+                    "host_name": r.get("host_name") or "",
+                    "host_species": r.get("host_species"),
+                    "block_index": int(r.get("block_index") or 1),
+                    "replicate_index": int(r.get("replicate_index") or 1),
+                    "capacity": int(r.get("capacity") or 36),
+                    "layout_json": _to_json_str(r.get("layout_json")),
+                    "orientation_json": _to_json_str(r.get("orientation_json")),
+                    "status": r.get("status") or "designed",
+                    "spotted_at": r.get("spotted_at"),
+                    "read_at": r.get("read_at"),
+                    "notes": r.get("notes"),
+                    "layout_locked": _to_int_flag(r.get("layout_locked"), 0),
+                    "sync_version": 1,
+                    "created_at": r.get("created_at") or "",
+                    "updated_at": r.get("updated_at") or r.get("created_at") or "",
+                    "deleted_at": None,
+                }
+            )
+
+    wells: List[Dict[str, Any]] = []
+    if "matching_plate_wells" in tables:
+        for raw in conn.execute("SELECT * FROM matching_plate_wells").fetchall():
+            r = _row_dict(raw)
+            wells.append(
+                {
+                    "id": r["id"],
+                    "plate_id": r.get("plate_id") or "",
+                    "well_label": r.get("well_label") or "",
+                    "well_index": int(r.get("well_index") or 0),
+                    "row": r.get("row"),
+                    "col": r.get("col"),
+                    "pos_x": float(r.get("pos_x") or 0.0),
+                    "pos_y": float(r.get("pos_y") or 0.0),
+                    "phage_sample_id": r.get("phage_sample_id"),
+                    "phage_name": r.get("phage_name"),
+                    "well_status": r.get("well_status") or "normal",
+                    "notes": r.get("notes"),
                     "sync_version": 1,
                     "created_at": r.get("created_at") or "",
                     "updated_at": r.get("updated_at") or r.get("created_at") or "",
@@ -1110,6 +1180,8 @@ def _extract_viral_matching(
                 {
                     "id": assay_id,
                     "panel_id": r.get("panel_id"),
+                    "plate_id": r.get("plate_id"),
+                    "well_label": r.get("well_label"),
                     "phage_sample_id": phage_sid,
                     "phage_code": sample_codes.get(phage_sid, ""),
                     "phage_name": r.get("phage_name") or "",
@@ -1162,7 +1234,7 @@ def _extract_viral_matching(
                 except json.JSONDecodeError as exc:
                     logger.debug("跳过无效 od_curve_json (assay=%s): %s", assay_id, exc)
 
-    return panels, assays, curves
+    return panels, plates, wells, assays, curves
 
 
 def _extract_sequences(
@@ -1275,8 +1347,10 @@ def extract_local_rows_for_target(
             result["viral_samples"] = samples_out
             result["viral_sequences"] = seq_rows
             result["viral_sample_batches"] = sample_batches
-            panels, assays, curves = _extract_viral_matching(strain_conn, tables, sample_codes)
+            panels, plates, wells, assays, curves = _extract_viral_matching(strain_conn, tables, sample_codes)
             result["matching_panels"] = panels
+            result["matching_plates"] = plates
+            result["matching_plate_wells"] = wells
             result["phage_host_assays"] = assays
             result["phage_assay_curves"] = curves
 
