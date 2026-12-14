@@ -12,6 +12,7 @@ import type {
 } from '../../../../../bridge/domains/biobankMatching'
 import type { NormalizedGenomicSample } from '../composables/useMatchingWorkspace'
 import SpeciesGenusFilter from '../../../../../components/strain/SpeciesGenusFilter.vue'
+import MatchingDualTreePanel from './MatchingDualTreePanel.vue'
 import {
   buildSpeciesGroups,
   decodeSpeciesFilter,
@@ -73,6 +74,7 @@ const emit = defineEmits<{
   (e: 'update:aggregation', value: MatchingAggregation): void
   (e: 'update:clusterRows', value: boolean): void
   (e: 'update:clusterCols', value: boolean): void
+  (e: 'toggle-dual-tree', value: boolean): void
   (e: 'update:transposed', value: boolean): void
   (e: 'update:hostSpeciesFilter', value: string): void
   (e: 'toggle-phage', phageId: string): void
@@ -117,6 +119,20 @@ const rowPage = ref(1)
 const colPage = ref(1)
 const rowWindowSize = ref<number>(DEFAULT_ROW_WINDOW)
 const colWindowSize = ref<number>(DEFAULT_COL_WINDOW)
+const showDualTreePanel = ref<boolean>(true)
+const focusedRowIdx = ref<number | null>(null)
+const focusedColIdx = ref<number | null>(null)
+
+const isDualTreeActive = computed(() => props.clusterRows && props.clusterCols)
+const activeRowNewick = computed(() => (props.clusterRows ? (props.matrixData?.row_newick ?? null) : null))
+const activeColNewick = computed(() => (props.clusterCols ? (props.matrixData?.col_newick ?? null) : null))
+const hasComputedTree = computed(() => Boolean(activeRowNewick.value || activeColNewick.value))
+const activeRowLabel = computed(() =>
+  focusedRowIdx.value !== null ? (props.matrixData?.row_labels[focusedRowIdx.value] ?? null) : null
+)
+const activeColLabel = computed(() =>
+  focusedColIdx.value !== null ? (props.matrixData?.col_labels[focusedColIdx.value] ?? null) : null
+)
 
 const displayRowTotal = computed(() => (props.transposed ? colCount.value : rowCount.value))
 const displayColTotal = computed(() => (props.transposed ? rowCount.value : colCount.value))
@@ -182,8 +198,55 @@ watch(
   () => {
     rowPage.value = 1
     colPage.value = 1
+    focusedRowIdx.value = null
+    focusedColIdx.value = null
   }
 )
+
+watch(
+  () => [props.clusterRows, props.clusterCols],
+  ([r, c]) => {
+    if (r || c) {
+      showDualTreePanel.value = true
+    }
+  }
+)
+
+function handleToggleDualTree(): void {
+  const next = !isDualTreeActive.value
+  if (next) {
+    showDualTreePanel.value = true
+  }
+  emit('toggle-dual-tree', next)
+}
+
+function jumpToRowByLabel(label: string): void {
+  const labels = props.matrixData?.row_labels ?? []
+  const idx = labels.indexOf(label)
+  if (idx < 0) return
+  focusedRowIdx.value = idx
+  if (!props.transposed) {
+    if (rowWindowSize.value > 0) {
+      rowPage.value = Math.floor(idx / rowWindowSize.value) + 1
+    }
+  } else if (colWindowSize.value > 0) {
+    colPage.value = Math.floor(idx / colWindowSize.value) + 1
+  }
+}
+
+function jumpToColByLabel(label: string): void {
+  const labels = props.matrixData?.col_labels ?? []
+  const idx = labels.indexOf(label)
+  if (idx < 0) return
+  focusedColIdx.value = idx
+  if (!props.transposed) {
+    if (colWindowSize.value > 0) {
+      colPage.value = Math.floor(idx / colWindowSize.value) + 1
+    }
+  } else if (rowWindowSize.value > 0) {
+    rowPage.value = Math.floor(idx / rowWindowSize.value) + 1
+  }
+}
 
 watch(rowWindowSize, () => {
   rowPage.value = 1
@@ -482,6 +545,27 @@ function onSelectAllPhagesChange(event: Event): void {
 
       <button
         type="button"
+        class="wb-btn-outline dual-tree-trigger-btn"
+        :class="{ active: isDualTreeActive }"
+        data-testid="dual-tree-btn"
+        :disabled="loading || rowCount < 2 || colCount < 2"
+        @click="handleToggleDualTree"
+      >
+        {{ isDualTreeActive ? '关闭双进化树' : '双进化树 (UPGMA)' }}
+      </button>
+
+      <button
+        v-if="hasComputedTree && !showDualTreePanel"
+        type="button"
+        class="wb-btn-outline"
+        data-testid="dual-tree-expand-btn"
+        @click="showDualTreePanel = true"
+      >
+        展开树图
+      </button>
+
+      <button
+        type="button"
         class="wb-btn-outline"
         data-testid="transpose-btn"
         @click="emit('update:transposed', !transposed)"
@@ -518,6 +602,19 @@ function onSelectAllPhagesChange(event: Event): void {
         </span>
       </div>
     </div>
+
+    <!-- 即时双进化树（UPGMA 聚类）面板 -->
+    <MatchingDualTreePanel
+      v-if="hasComputedTree && showDualTreePanel"
+      :row-newick="activeRowNewick"
+      :col-newick="activeColNewick"
+      :active-row-label="activeRowLabel"
+      :active-col-label="activeColLabel"
+      :loading="loading"
+      @select-row="jumpToRowByLabel"
+      @select-col="jumpToColByLabel"
+      @close="showDualTreePanel = false"
+    />
 
     <!-- 大矩阵按需视窗分页栏 -->
     <div
@@ -635,6 +732,7 @@ function onSelectAllPhagesChange(event: Event): void {
               v-for="cIdx in visibleDisplayColIndices"
               :key="`${matrixData.col_ids[cIdx]}-${cIdx}`"
               class="host-col-header"
+              :class="{ 'focused-axis': focusedColIdx === cIdx }"
               :title="getReadinessTooltip(matrixData.col_ids[cIdx] || '')"
             >
               <div class="col-header-stack">
@@ -689,8 +787,9 @@ function onSelectAllPhagesChange(event: Event): void {
           <tr
             v-for="rIdx in visibleDisplayRowIndices"
             :key="`${matrixData.row_ids[rIdx]}-${rIdx}`"
+            :class="{ 'focused-row': focusedRowIdx === rIdx }"
           >
-            <th class="phage-row-header">
+            <th class="phage-row-header" :class="{ 'focused-axis': focusedRowIdx === rIdx }">
               <div class="row-header-inner">
                 <input
                   type="checkbox"
@@ -820,6 +919,22 @@ function onSelectAllPhagesChange(event: Event): void {
   color: #166534;
   font-size: 0.66rem;
   font-weight: 700;
+}
+
+.dual-tree-trigger-btn.active {
+  border-color: #2563eb;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.focused-axis {
+  background: #fef3c7 !important;
+  box-shadow: inset 0 0 0 1px #f59e0b;
+}
+
+.focused-row .matrix-cell-td {
+  background: rgba(254, 243, 199, 0.35);
 }
 
 .density-switcher {

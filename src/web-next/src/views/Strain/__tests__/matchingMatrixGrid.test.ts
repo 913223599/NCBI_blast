@@ -1,6 +1,6 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import type { MatchingMatrixResponse } from '../../../../bridge/domains/biobankMatching'
+import type { MatchingMatrixResponse } from '../../../bridge/domains/biobankMatching'
 import MatchingMatrixGrid from '../modules/matching/components/MatchingMatrixGrid.vue'
 
 function buildLargeMatrix(rowCount: number, colCount: number): MatchingMatrixResponse {
@@ -116,5 +116,53 @@ describe('MatchingMatrixGrid 行列按需窗口渲染', () => {
     expect(wrapper.findAll('[data-testid="matching-matrix-table"] tbody td')).toHaveLength(30 * 40)
     expect(wrapper.get('[data-testid="matrix-viewport-bar"]').text()).toContain('1-30 / 95')
     expect(wrapper.get('[data-testid="matrix-viewport-bar"]').text()).toContain('1-40 / 45')
+  })
+
+  it('支持一键计算双进化树、直接绘制行/列 SVG 进化树并点击叶节点联动跳转视窗页高亮', async () => {
+    const matrix = buildLargeMatrix(35, 50)
+    matrix.row_newick = '((HJPV0001:0.2,HJPV0033:0.2):0.4,HJPV0002:0.6);'
+    matrix.col_newick = '((HJBV0001:0.3,HJBV0045:0.3):0.5,HJBV0002:0.8);'
+
+    const wrapper = mount(MatchingMatrixGrid, {
+      props: {
+        matrixData: matrix,
+        metric: 'lysis_score',
+        aggregation: 'mean',
+        clusterRows: false,
+        clusterCols: false,
+        transposed: false,
+        hostSpeciesFilter: '',
+        availableSpecies: matrix.available_species ?? [],
+        selectedPhageIds: [],
+        readinessById: {},
+        loading: false,
+      },
+    })
+
+    // 点击「双进化树 (UPGMA)」按钮应触发 toggle-dual-tree(true)
+    await wrapper.get('[data-testid="dual-tree-btn"]').trigger('click')
+    expect(wrapper.emitted('toggle-dual-tree')?.[0]).toEqual([true])
+
+    // 模拟后端返回双聚类后的状态：应直接展示双进化树面板及左右两棵 SVG 树
+    await wrapper.setProps({ clusterRows: true, clusterCols: true })
+    expect(wrapper.find('[data-testid="matching-dual-tree-panel"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="row-dendrogram-svg"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="col-dendrogram-svg"]').exists()).toBe(true)
+
+    // 点击位于第 2 行页（索引 32）的噬菌体叶节点 HJPV0033，自动切换行页并高亮该行
+    await wrapper.get('[data-testid="row-tree-leaf-HJPV0033"]').trigger('click')
+    expect(wrapper.get('[data-testid="matrix-viewport-bar"]').text()).toContain('31-35 / 35')
+    expect(wrapper.find('[data-testid="matrix-cell-32-0"]').exists()).toBe(true)
+
+    // 点击位于第 2 列页（索引 44）的宿主菌叶节点 HJBV0045，自动切换列页
+    await wrapper.get('[data-testid="col-tree-leaf-HJBV0045"]').trigger('click')
+    expect(wrapper.get('[data-testid="matrix-viewport-bar"]').text()).toContain('41-50 / 50')
+    expect(wrapper.find('[data-testid="matrix-cell-32-44"]').exists()).toBe(true)
+
+    // 支持收起和重新展开树图
+    await wrapper.get('[data-testid="dual-tree-close-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="matching-dual-tree-panel"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="dual-tree-expand-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="matching-dual-tree-panel"]').exists()).toBe(true)
   })
 })

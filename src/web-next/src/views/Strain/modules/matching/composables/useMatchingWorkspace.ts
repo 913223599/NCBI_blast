@@ -740,6 +740,12 @@ export function useMatchingWorkspace() {
     await refreshMatrixOnly()
   }
 
+  async function setDualClustering(enabled: boolean): Promise<void> {
+    clusterRows.value = enabled
+    clusterCols.value = enabled
+    await refreshMatrixOnly()
+  }
+
   function setTransposed(enabled: boolean): void {
     transposed.value = enabled
   }
@@ -1170,6 +1176,7 @@ export function useMatchingWorkspace() {
     setHostSpeciesFilter,
     setClusterRows,
     setClusterCols,
+    setDualClustering,
     setTransposed,
     togglePhageSelection,
     toggleSelectAllPhages,

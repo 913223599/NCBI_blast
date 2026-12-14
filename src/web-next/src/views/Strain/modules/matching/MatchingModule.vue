@@ -68,6 +68,7 @@ const {
   setHostSpeciesFilter,
   setClusterRows,
   setClusterCols,
+  setDualClustering,
   setTransposed,
   togglePhageSelection,
   toggleSelectAllPhages,
@@ -499,6 +500,7 @@ onMounted(() => {
         @update:host-species-filter="setHostSpeciesFilter"
         @update:cluster-rows="setClusterRows"
         @update:cluster-cols="setClusterCols"
+        @toggle-dual-tree="setDualClustering"
         @update:transposed="setTransposed"
         @toggle-phage="togglePhageSelection"
         @toggle-all-phages="toggleSelectAllPhages"
