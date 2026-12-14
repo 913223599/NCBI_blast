@@ -262,6 +262,8 @@ export interface AlignedTreeOptions {
   depthStartPad?: number
   /** 深度方向终点内边距（叶端贴边留白） */
   depthEndPad?: number
+  /** 内部节点距叶端的最小叶茎留白（防止零距离同簇压死在贴边线上粘成粗横杠） */
+  minLeafStem?: number
 }
 
 /**
@@ -274,6 +276,7 @@ export function layoutAlignedTree(
   const { orientation, leafCentersByName, spanSize, depthSize } = options
   const depthStartPad = options.depthStartPad ?? 8
   const depthEndPad = options.depthEndPad ?? 2
+  const minLeafStem = options.minLeafStem ?? 6
 
   let maxRawDepth = 0
   let maxTopoDepth = 0
@@ -288,28 +291,21 @@ export function layoutAlignedTree(
 
   const usedBranchLengths = maxRawDepth > 1e-9
   const maxDepth = usedBranchLengths ? maxRawDepth : Math.max(1, maxTopoDepth)
-  const usableDepth = Math.max(16, depthSize - depthStartPad - depthEndPad)
+  const leafEnd = depthSize - depthEndPad
+  const maxInternalDepthPos = Math.max(depthStartPad + 8, leafEnd - minLeafStem)
+  const usableInternalDepth = Math.max(8, maxInternalDepthPos - depthStartPad)
 
   const leaves: TreeLeafLayout[] = []
   const segments: TreeSegment[] = []
 
   function place(node: NewickNode, rawDepth: number, topoDepth: number): { dPos: number; sPos: number } {
     const depth = usedBranchLengths ? rawDepth : topoDepth
-    const dPos = depthStartPad + (depth / maxDepth) * usableDepth
+    const ratio = Math.max(0, Math.min(1, depth / maxDepth))
 
     if (node.children.length === 0) {
       const leafIndex = leaves.length
       const fallbackStep = spanSize / Math.max(1, leafCentersByName.size)
       const sPos = leafCentersByName.get(node.name) ?? fallbackStep * (leafIndex + 0.5)
-      // 末端延伸至叶贴边线，保证不同枝长仍与表格行/列边缘衔接紧密
-      const leafEnd = depthSize - depthEndPad
-      if (leafEnd > dPos + 0.5) {
-        if (orientation === 'left') {
-          segments.push({ x1: dPos, y1: sPos, x2: leafEnd, y2: sPos, kind: 'branch' })
-        } else {
-          segments.push({ x1: sPos, y1: dPos, x2: sPos, y2: leafEnd, kind: 'branch' })
-        }
-      }
       leaves.push({
         name: node.name,
         x: orientation === 'left' ? leafEnd : sPos,
@@ -317,9 +313,10 @@ export function layoutAlignedTree(
         depth,
         leafIndex,
       })
-      return { dPos, sPos }
+      return { dPos: leafEnd, sPos }
     }
 
+    const dPos = depthStartPad + ratio * usableInternalDepth
     const childPoints = node.children.map((child) =>
       place(child, rawDepth + Math.max(0, child.length), topoDepth + 1)
     )

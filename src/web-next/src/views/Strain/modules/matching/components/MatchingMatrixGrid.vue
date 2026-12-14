@@ -120,8 +120,8 @@ const COL_WINDOW_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
   { value: 0, label: '全部列' },
 ]
 
-const INLINE_ROW_TREE_WIDTH = 92
-const INLINE_COL_TREE_HEIGHT = 76
+const INLINE_ROW_TREE_WIDTH = 78
+const INLINE_COL_TREE_HEIGHT = 62
 
 const scrollAreaRef = ref<HTMLElement | null>(null)
 const tableRef = ref<HTMLTableElement | null>(null)
@@ -264,6 +264,7 @@ const inlineRowTreeLayout = computed<TreeLayoutResult | null>(() => {
     depthSize: INLINE_ROW_TREE_WIDTH,
     depthStartPad: 8,
     depthEndPad: 2,
+    minLeafStem: 7,
   })
 })
 
@@ -284,8 +285,9 @@ const inlineColTreeLayout = computed<TreeLayoutResult | null>(() => {
     leafCentersByName: centersMap,
     spanSize,
     depthSize: INLINE_COL_TREE_HEIGHT,
-    depthStartPad: 8,
+    depthStartPad: 6,
     depthEndPad: 2,
+    minLeafStem: 7,
   })
 })
 
@@ -856,31 +858,31 @@ function onSelectAllPhagesChange(event: Event): void {
       >
         <thead v-if="!transposed">
           <tr v-if="hasInlineColTree && inlineColTreeLayout" class="inline-col-tree-row">
-            <th :colspan="hasInlineRowTree ? 2 : 1" class="tree-corner-spacer">
-              <span class="tree-corner-label">UPGMA 聚类树</span>
-            </th>
+            <th :colspan="hasInlineRowTree ? 2 : 1" class="tree-corner-spacer" aria-hidden="true"></th>
             <th :colspan="visibleDisplayColIndices.length" class="inline-col-tree-cell">
-              <svg
-                class="inline-tree-svg col-tree-svg"
-                data-testid="inline-col-tree-svg"
-                :width="inlineColTreeLayout.width"
-                :height="inlineColTreeLayout.height"
-                :data-leaf-count="inlineColTreeLayout.leaves.length"
-              >
-                <line
-                  v-for="(seg, idx) in inlineColTreeLayout.segments"
-                  :key="`c-seg-${idx}`"
-                  :x1="seg.x1"
-                  :y1="seg.y1"
-                  :x2="seg.x2"
-                  :y2="seg.y2"
-                  class="inline-tree-line"
-                />
-              </svg>
+              <div class="inline-col-tree-stage">
+                <svg
+                  class="inline-tree-svg col-tree-svg"
+                  data-testid="inline-col-tree-svg"
+                  :width="inlineColTreeLayout.width"
+                  :height="inlineColTreeLayout.height"
+                  :data-leaf-count="inlineColTreeLayout.leaves.length"
+                >
+                  <line
+                    v-for="(seg, idx) in inlineColTreeLayout.segments"
+                    :key="`c-seg-${idx}`"
+                    :x1="seg.x1"
+                    :y1="seg.y1"
+                    :x2="seg.x2"
+                    :y2="seg.y2"
+                    class="inline-tree-line"
+                  />
+                </svg>
+              </div>
             </th>
           </tr>
           <tr class="header-labels-row">
-            <th v-if="hasInlineRowTree" class="row-tree-head-cell">行聚类树</th>
+            <th v-if="hasInlineRowTree" class="row-tree-head-cell" aria-hidden="true"></th>
             <th class="corner-cell">
               <label class="corner-check">
                 <input
@@ -918,31 +920,31 @@ function onSelectAllPhagesChange(event: Event): void {
 
         <thead v-else>
           <tr v-if="hasInlineColTree && inlineColTreeLayout" class="inline-col-tree-row">
-            <th :colspan="hasInlineRowTree ? 2 : 1" class="tree-corner-spacer">
-              <span class="tree-corner-label">UPGMA 聚类树</span>
-            </th>
+            <th :colspan="hasInlineRowTree ? 2 : 1" class="tree-corner-spacer" aria-hidden="true"></th>
             <th :colspan="visibleDisplayColIndices.length" class="inline-col-tree-cell">
-              <svg
-                class="inline-tree-svg col-tree-svg"
-                data-testid="inline-col-tree-svg"
-                :width="inlineColTreeLayout.width"
-                :height="inlineColTreeLayout.height"
-                :data-leaf-count="inlineColTreeLayout.leaves.length"
-              >
-                <line
-                  v-for="(seg, idx) in inlineColTreeLayout.segments"
-                  :key="`tc-seg-${idx}`"
-                  :x1="seg.x1"
-                  :y1="seg.y1"
-                  :x2="seg.x2"
-                  :y2="seg.y2"
-                  class="inline-tree-line"
-                />
-              </svg>
+              <div class="inline-col-tree-stage">
+                <svg
+                  class="inline-tree-svg col-tree-svg"
+                  data-testid="inline-col-tree-svg"
+                  :width="inlineColTreeLayout.width"
+                  :height="inlineColTreeLayout.height"
+                  :data-leaf-count="inlineColTreeLayout.leaves.length"
+                >
+                  <line
+                    v-for="(seg, idx) in inlineColTreeLayout.segments"
+                    :key="`tc-seg-${idx}`"
+                    :x1="seg.x1"
+                    :y1="seg.y1"
+                    :x2="seg.x2"
+                    :y2="seg.y2"
+                    class="inline-tree-line"
+                  />
+                </svg>
+              </div>
             </th>
           </tr>
           <tr class="header-labels-row">
-            <th v-if="hasInlineRowTree" class="row-tree-head-cell">行聚类树</th>
+            <th v-if="hasInlineRowTree" class="row-tree-head-cell" aria-hidden="true"></th>
             <th class="corner-cell">宿主菌 \ 噬菌体</th>
             <th
               v-for="rIdx in visibleDisplayColIndices"
@@ -1334,38 +1336,42 @@ function onSelectAllPhagesChange(event: Event): void {
   top: 0;
   left: 0;
   z-index: 6 !important;
-  width: 92px;
-  min-width: 92px;
-  max-width: 92px;
-  text-align: center;
-  color: #64748b;
-  font-size: 0.7rem;
-  font-weight: 600;
+  width: 78px;
+  min-width: 78px;
+  max-width: 78px;
+  background: #ffffff;
+  border-right: none;
+  border-bottom: 1px solid #f1f5f9;
 }
 
 .inline-col-tree-row .tree-corner-spacer {
   position: sticky;
   left: 0;
   z-index: 4;
-  background: #f8fafc;
-  border-bottom: 1px solid #e2e8f0;
-  border-right: 1px solid #e2e8f0;
-  text-align: center;
-  vertical-align: middle;
-}
-
-.tree-corner-label {
-  font-size: 0.7rem;
-  font-weight: 600;
-  color: #64748b;
+  background: #ffffff;
+  border: none;
 }
 
 .inline-col-tree-cell {
   padding: 0;
   background: #ffffff;
-  border-bottom: 1px solid #e2e8f0;
+  border: none;
   vertical-align: bottom;
   line-height: 0;
+}
+
+.inline-col-tree-stage {
+  position: relative;
+  height: 62px;
+  width: 100%;
+  overflow: visible;
+}
+
+.inline-col-tree-stage .col-tree-svg {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  pointer-events: none;
 }
 
 .inline-row-tree-cell {
@@ -1373,14 +1379,20 @@ function onSelectAllPhagesChange(event: Event): void {
   position: sticky;
   left: 0;
   z-index: 3;
-  width: 92px;
-  min-width: 92px;
-  max-width: 92px;
+  width: 78px;
+  min-width: 78px;
+  max-width: 78px;
   background: #ffffff;
-  border-right: 1px solid #e2e8f0;
-  border-bottom: 1px solid #e2e8f0;
+  border: none;
   vertical-align: top;
   line-height: 0;
+}
+
+.inline-row-tree-cell .row-tree-svg {
+  position: absolute;
+  top: 0;
+  right: 0;
+  pointer-events: none;
 }
 
 .inline-tree-svg {
@@ -1388,10 +1400,12 @@ function onSelectAllPhagesChange(event: Event): void {
 }
 
 .inline-tree-line {
-  stroke: #334155;
-  stroke-width: 1.15;
+  stroke: #64748b;
+  stroke-opacity: 0.78;
+  stroke-width: 1.1;
+  stroke-linecap: round;
+  stroke-linejoin: round;
   fill: none;
-  shape-rendering: crispEdges;
 }
 
 .corner-cell {
@@ -1405,7 +1419,8 @@ function onSelectAllPhagesChange(event: Event): void {
 
 .matching-matrix-table.has-row-tree .corner-cell,
 .matching-matrix-table.has-row-tree .phage-row-header {
-  left: 92px;
+  left: 78px;
+  border-left: 1px solid #f1f5f9;
 }
 
 .corner-check {

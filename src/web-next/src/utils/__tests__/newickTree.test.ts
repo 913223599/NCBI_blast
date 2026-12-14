@@ -56,7 +56,7 @@ describe('newickTree Newick 解析、剪枝与对齐布局', () => {
     expect(rowLayout.leaves.map((l) => l.y)).toEqual([15, 45, 75])
     expect(rowLayout.segments.length).toBeGreaterThanOrEqual(4)
 
-    // 顶部列树：按指定列中心 x=[20, 60, 100] 对齐
+    // 顶部列树：按指定列中心 x=[20, 60, 100] 对齐，且零距离同簇保留最小叶茎不压死底边
     const colLayout = layoutAlignedTree(pruned!, {
       orientation: 'top',
       leafCentersByName: new Map([
@@ -66,9 +66,26 @@ describe('newickTree Newick 解析、剪枝与对齐布局', () => {
       ]),
       spanSize: 120,
       depthSize: 72,
+      minLeafStem: 7,
     })
     expect(colLayout.leaves.map((l) => l.name)).toEqual(['A', 'C', 'E'])
     expect(colLayout.leaves.map((l) => l.x)).toEqual([20, 60, 100])
     expect(colLayout.segments.length).toBeGreaterThanOrEqual(4)
+
+    const zeroCluster = parseNewick('((Z1:0,Z2:0):0.8,Z3:0.8);')!
+    const zLayout = layoutAlignedTree(zeroCluster, {
+      orientation: 'top',
+      leafCentersByName: new Map([
+        ['Z1', 15],
+        ['Z2', 45],
+        ['Z3', 75],
+      ]),
+      spanSize: 90,
+      depthSize: 62,
+      depthEndPad: 2,
+      minLeafStem: 7,
+    })
+    const spines = zLayout.segments.filter((seg) => seg.kind === 'spine')
+    expect(Math.max(...spines.map((seg) => seg.y1))).toBeLessThanOrEqual(62 - 2 - 7 + 0.1)
   })
 })
