@@ -12,7 +12,11 @@ import type {
 } from '../../../../../bridge/domains/biobankMatching'
 import type { NormalizedGenomicSample } from '../composables/useMatchingWorkspace'
 import SpeciesGenusFilter from '../../../../../components/strain/SpeciesGenusFilter.vue'
-import { buildSpeciesGroups } from '../../../../../utils/hostSpeciesGroups'
+import {
+  buildSpeciesGroups,
+  decodeSpeciesFilter,
+  encodeSpeciesFilter,
+} from '../../../../../utils/hostSpeciesGroups'
 
 type MatrixDensity = 'ultra' | 'compact' | 'comfortable'
 const MATRIX_DENSITY_STORAGE_KEY = 'biobank_matching_matrix_density'
@@ -95,12 +99,7 @@ const AGGREGATION_OPTIONS: Array<{ value: MatchingAggregation; label: string }> 
 const rowCount = computed(() => props.matrixData?.row_ids.length ?? 0)
 const colCount = computed(() => props.matrixData?.col_ids.length ?? 0)
 
-const selectedSpecies = computed(() =>
-  props.hostSpeciesFilter
-    .split(',')
-    .map((item) => item.trim())
-    .filter(Boolean)
-)
+const selectedSpecies = computed(() => decodeSpeciesFilter(props.hostSpeciesFilter))
 const speciesGroups = computed(() =>
   buildSpeciesGroups(
     props.matrixData?.available_species ?? props.availableSpecies,
@@ -251,7 +250,7 @@ function onAggregationChange(event: Event): void {
 }
 
 function onSpeciesChange(values: string[]): void {
-  emit('update:hostSpeciesFilter', values.join(','))
+  emit('update:hostSpeciesFilter', encodeSpeciesFilter(values))
 }
 
 function onClusterRowsChange(event: Event): void {

@@ -165,3 +165,56 @@ def test_row_clustering_reorders_on_distinct_profiles(tmp_path: Path) -> None:
     # 行重排后数值跟随标签对齐：P2 的整行应全为 5/5 在后两列
     p2_idx = clustered["row_labels"].index("P2")
     assert clustered["values"][p2_idx] == [0, 0, 5, 5]
+
+
+def test_species_genus_uses_standard_code_majority_and_ignores_free_text_prefix(tmp_path: Path) -> None:
+    """外源自由命名不应被截取前 2-6 字母冒充属码，同物种应按有效标准属码众数归类。"""
+    from src.backend.services.biobank.matching_analytics import build_matching_matrix, compute_coverage_and_set_cover
+    from src.backend.services.biobank.matching_store import MatchingStore
+
+    store = MatchingStore(db_path=tmp_path / "strain.db")
+    store.upsert_assays_batch(
+        [
+            {"phage_sample_id": "p1", "phage_name": "P1", "host_name": "Vibrio-01", "host_species": "副溶血弧菌", "lysis_score": 3},
+            {"phage_sample_id": "p1", "phage_name": "P1", "host_name": "HJBV0001", "host_species": "副溶血弧菌", "lysis_score": 4},
+            {"phage_sample_id": "p1", "phage_name": "P1", "host_name": "HJBV0002", "host_species": "副溶血弧菌", "lysis_score": 5},
+            {"phage_sample_id": "p1", "phage_name": "P1", "host_name": "Ecoli-K12", "host_species": "大肠杆菌", "lysis_score": 2},
+        ]
+    )
+
+    matrix = build_matching_matrix(store)
+    assert matrix["species_genera"]["副溶血弧菌"] == "HJBV"
+    assert matrix["species_genera"]["大肠杆菌"] == "其他"
+
+    cov = compute_coverage_and_set_cover(store)
+    assert cov["species_genera"]["副溶血弧菌"] == "HJBV"
+    assert cov["species_genera"]["大肠杆菌"] == "其他"
+
+
+def test_species_filter_handles_species_names_containing_commas(tmp_path: Path) -> None:
+    """包含英文逗号的物种名在单选与 JSON 数组多选下均应精确命中。"""
+    import json
+
+    from src.backend.services.biobank.matching_analytics import build_matching_matrix, compute_coverage_and_set_cover
+    from src.backend.services.biobank.matching_store import MatchingStore
+
+    store = MatchingStore(db_path=tmp_path / "strain.db")
+    sp_comma = "Vibrio sp., strain X"
+    store.upsert_assays_batch(
+        [
+            {"phage_sample_id": "p1", "phage_name": "P1", "host_name": "HJBV0001", "host_species": sp_comma, "lysis_score": 5},
+            {"phage_sample_id": "p1", "phage_name": "P1", "host_name": "SMBS0001", "host_species": "沙门氏菌", "lysis_score": 4},
+            {"phage_sample_id": "p1", "phage_name": "P1", "host_name": "QDBA0001", "host_species": "嗜水气单胞菌", "lysis_score": 3},
+        ]
+    )
+
+    single = build_matching_matrix(store, host_species=sp_comma)
+    assert single["col_labels"] == ["HJBV0001"]
+
+    multi_json = json.dumps([sp_comma, "沙门氏菌"], ensure_ascii=False)
+    multi = build_matching_matrix(store, host_species=multi_json)
+    assert set(multi["col_labels"]) == {"HJBV0001", "SMBS0001"}
+
+    cov = compute_coverage_and_set_cover(store, host_species=multi_json)
+    assert cov["total_hosts"] == 2
+

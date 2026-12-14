@@ -56,3 +56,33 @@ export function selectedGenusCodes(groups: SpeciesGroup[], selected: string[]): 
     .filter((group) => group.species.length > 0 && group.species.every((item) => selectedSet.has(item.name)))
     .map((group) => group.code)
 }
+
+/** 编码多物种筛选值：若任意物种名含英文逗号则使用 JSON 数组，防止逗号拆分误伤。 */
+export function encodeSpeciesFilter(values: string[]): string {
+  const cleaned = values.map((item) => item.trim()).filter(Boolean)
+  if (cleaned.length === 0) return ''
+  if (cleaned.some((item) => item.includes(','))) {
+    return JSON.stringify(cleaned)
+  }
+  return cleaned.join(',')
+}
+
+/** 解码多物种筛选值（兼容 JSON 数组与逗号分隔）。 */
+export function decodeSpeciesFilter(raw: string | null | undefined): string[] {
+  const text = (raw || '').trim()
+  if (!text) return []
+  if (text.startsWith('[') && text.endsWith(']')) {
+    try {
+      const parsed: unknown = JSON.parse(text)
+      if (Array.isArray(parsed)) {
+        return parsed.map((item) => String(item || '').trim()).filter(Boolean)
+      }
+    } catch {
+      // 回落逗号分隔
+    }
+  }
+  return text
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+}

@@ -11,7 +11,7 @@ import type {
 } from '../../../../bridge/domains/biobankMatching'
 import StatisticsPanel from '../../../../components/strain/StatisticsPanel.vue'
 import SpeciesGenusFilter from '../../../../components/strain/SpeciesGenusFilter.vue'
-import { buildSpeciesGroups } from '../../../../utils/hostSpeciesGroups'
+import { buildSpeciesGroups, encodeSpeciesFilter } from '../../../../utils/hostSpeciesGroups'
 
 const emit = defineEmits<{
   (e: 'open-matching'): void
@@ -76,7 +76,7 @@ async function loadMatchingOverview(): Promise<void> {
 
   try {
     const bridge = getBridge()
-    const speciesFilter = selectedSpecies.value.join(',')
+    const speciesFilter = encodeSpeciesFilter(selectedSpecies.value)
     const coverageCall =
       typeof bridge.getMatchingCoverage === 'function'
         ? (speciesFilter

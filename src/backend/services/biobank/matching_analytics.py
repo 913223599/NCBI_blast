@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import math
 import re
 import statistics
-from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Set, Tuple
+from collections import Counter
+from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -377,8 +379,10 @@ def build_matching_matrix(
 
     raw_assays = store.list_assays(panel_id=panel_id, limit=50000)
     pid_filter = {p.strip() for p in (phage_ids or []) if p and p.strip()}
-    species_targets = {item.lower() for item in _split_species_filters(host_species)}
-    include_unlabeled = any(item == "未标注种属" for item in _split_species_filters(host_species))
+    known_species = {str(a.get("host_species") or "").strip() for a in raw_assays if str(a.get("host_species") or "").strip()}
+    parsed_species = _split_species_filters(host_species, known_species=known_species)
+    species_targets = {item.lower() for item in parsed_species}
+    include_unlabeled = any(item == "未标注种属" for item in parsed_species)
     species_genera = _species_genus_mapping(raw_assays)
     species_host_counts: Dict[str, int] = {}
     host_species_of: Dict[str, str] = {}
@@ -579,18 +583,40 @@ def _normalize_species_label(raw: Any) -> str:
     return text if text else "未标注种属"
 
 
-def _split_species_filters(host_species: Optional[str]) -> List[str]:
-    """支持逗号分隔的多物种过滤（前端属/种多选后按种名拼接）。"""
+_STD_STRAIN_GENUS_RE = re.compile(r"^(?:[BGPT]-)?([A-Z]{2}[BP][A-Z]|ZJ)\d{3,}$")
+
+
+def _split_species_filters(
+    host_species: Optional[Union[str, Sequence[str]]],
+    *,
+    known_species: Optional[Set[str]] = None,
+) -> List[str]:
+    """解析宿主种属过滤条件：优先支持 JSON 数组或序列，其次完整物种名直匹配，最后兼容逗号分隔。"""
     if not host_species:
         return []
-    parts = [str(item).strip() for item in str(host_species).split(",")]
+    if not isinstance(host_species, str):
+        return [str(item).strip() for item in host_species if str(item or "").strip()]
+    text = host_species.strip()
+    if not text:
+        return []
+    if text.startswith("[") and text.endswith("]"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return [str(item).strip() for item in parsed if str(item or "").strip()]
+        except json.JSONDecodeError:
+            pass
+    if known_species and any(sp.lower() == text.lower() for sp in known_species):
+        return [text]
+    parts = [str(item).strip() for item in text.split(",")]
     return [item for item in parts if item]
 
 
 def _genus_of_host_name(name: Any) -> str:
-    """从宿主编号前缀推导属码（SMBS0001 → SMBS），无编号时归入「其他」。"""
-    match = re.match(r"^([A-Za-z]{2,6})", str(name or "").strip())
-    return match.group(1).upper() if match else "其他"
+    """仅从符合实验室标准编码规则的编号提取属码（如 HJBV0001 / B-QDBA0001 / ZJ0001），自由名称归入「其他」。"""
+    cleaned = str(name or "").strip().upper()
+    match = _STD_STRAIN_GENUS_RE.match(cleaned)
+    return match.group(1) if match else "其他"
 
 
 def _natural_sort_key(value: Any) -> List[Tuple[int, Any]]:
@@ -604,22 +630,34 @@ def _natural_sort_key(value: Any) -> List[Tuple[int, Any]]:
     return key
 
 
+def _resolve_majority_genus(assays: Sequence[Mapping[str, Any]]) -> str:
+    """按有效标准属码的最高频众数归类物种，避免单条外源命名覆盖整个物种。"""
+    counter: Counter[str] = Counter()
+    for assay in assays:
+        code = _genus_of_host_name(assay.get("host_name"))
+        if code != "其他":
+            counter[code] += 1
+    if not counter:
+        return "其他"
+    return sorted(counter.items(), key=lambda item: (-item[1], item[0]))[0][0]
+
+
 def _species_genus_mapping(assays: Sequence[Mapping[str, Any]]) -> Dict[str, str]:
-    """物种 → 属码映射，取该物种下第一条宿主编号前缀。"""
-    mapping: Dict[str, str] = {}
+    """物种 → 属码映射（按有效标准编号众数归类）。"""
+    by_species: Dict[str, List[Mapping[str, Any]]] = {}
     for assay in assays:
         species = _normalize_species_label(assay.get("host_species"))
-        if species not in mapping:
-            mapping[species] = _genus_of_host_name(assay.get("host_name"))
-    return mapping
+        by_species.setdefault(species, []).append(assay)
+    return {species: _resolve_majority_genus(rows) for species, rows in by_species.items()}
 
 
 def filter_assays_by_host_species(
     assays: Sequence[Dict[str, Any]],
-    host_species: Optional[str],
+    host_species: Optional[Union[str, Sequence[str]]],
 ) -> Tuple[Optional[str], List[Dict[str, Any]]]:
-    """按宿主物种（含“未标注种属”）过滤配型测定列表；支持逗号分隔的多选；空过滤词原样返回。"""
-    targets = _split_species_filters(host_species)
+    """按宿主物种（含“未标注种属”）过滤配型测定列表；支持 JSON 数组与逗号分隔；空过滤词原样返回。"""
+    known = {str(a.get("host_species") or "").strip() for a in assays if str(a.get("host_species") or "").strip()}
+    targets = _split_species_filters(host_species, known_species=known)
     cleaned = ",".join(targets) if targets else None
     if cleaned is None:
         return None, list(assays)
@@ -678,11 +716,10 @@ def _build_species_breakdown(
         total_h = len(hosts)
         total_a = len(sp_assays)
         cov_cnt = len(covered_hosts)
-        genus_hint = next((a.get("host_name") for a in sp_assays if a.get("host_name")), None)
         breakdown.append(
             {
                 "species": sp_label,
-                "genus_code": _genus_of_host_name(genus_hint),
+                "genus_code": _resolve_majority_genus(sp_assays),
                 "total_phages": len(phages),
                 "total_hosts": total_h,
                 "covered_hosts_count": cov_cnt,

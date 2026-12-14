@@ -10,7 +10,11 @@ import type {
 } from '../../../../../bridge/domains/biobankMatching'
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
 import SpeciesGenusFilter from '../../../../../components/strain/SpeciesGenusFilter.vue'
-import { buildSpeciesGroups } from '../../../../../utils/hostSpeciesGroups'
+import {
+  buildSpeciesGroups,
+  decodeSpeciesFilter,
+  encodeSpeciesFilter,
+} from '../../../../../utils/hostSpeciesGroups'
 import type { ArtifactInput, WorkflowTargetModule } from '../../../../../stores/workflowBus'
 import type { NormalizedGenomicSample } from '../composables/useMatchingWorkspace'
 
@@ -43,12 +47,7 @@ const emit = defineEmits<{
 }>()
 
 const selectedSpecies = ref<string>('')
-const selectedSpeciesList = computed(() =>
-  selectedSpecies.value
-    .split(',')
-    .map((item) => item.trim())
-    .filter(Boolean)
-)
+const selectedSpeciesList = computed(() => decodeSpeciesFilter(selectedSpecies.value))
 const minLysisScore = ref<number>(2)
 const minEop = ref<number>(0.01)
 
@@ -70,7 +69,7 @@ const speciesGroups = computed(() =>
 )
 
 function onSpeciesMultiChange(values: string[]): void {
-  selectedSpecies.value = values.join(',')
+  selectedSpecies.value = encodeSpeciesFilter(values)
   recalculateCoverage()
 }
 
@@ -136,7 +135,7 @@ function selectCoverageSpecies(species: string): void {
   const next = new Set(selectedSpeciesList.value)
   if (next.has(species)) next.delete(species)
   else next.add(species)
-  selectedSpecies.value = [...next].join(',')
+  selectedSpecies.value = encodeSpeciesFilter([...next])
   recalculateCoverage()
 }
 </script>
