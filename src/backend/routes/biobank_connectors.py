@@ -26,6 +26,7 @@ from ..services.biobank.matching_sheet_sync import (
     MATCHING_DETAIL_SHEET_NAME,
     MATCHING_MATRIX_SHEET_NAME,
     build_matching_workbook_xlsx_bytes,
+    ensure_remote_matching_columns,
     push_matching_to_remote,
 )
 from ..services.biobank.sync_pipeline import BiobankSyncPipeline
@@ -837,6 +838,17 @@ async def push_matching_to_connector(
                 {"target_type": "matching_assays", "exclude_client_id": x_client_id}
             )
         return res
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/connectors/{connector_id}/ensure-matching-columns")
+async def ensure_connector_matching_columns(connector_id: str) -> Dict[str, Any]:
+    """为远端所有配型明细工作表无损预先构造缺失的表头列（表型标记、读板时点），不动已有业务行。"""
+    pipeline = _get_sync_pipeline()
+    try:
+        return await run_in_threadpool(ensure_remote_matching_columns, pipeline, connector_id)
     except Exception as exc:
         _raise_mapped_http(exc)
     return {}

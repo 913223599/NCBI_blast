@@ -1,7 +1,7 @@
-# 配型谱性能优化、双进化树、表型相似度推测与板读数 H/T 升级留档（v2.7.38 – v2.7.56）
+# 配型谱性能优化、双进化树、表型相似度推测与板读数 H/T 升级留档（v2.7.38 – v2.7.59）
 
 - **日期**：2026-12-14
-- **版本范围**：`v2.7.38` – `v2.7.56`（按每项问题递增 `0.0.1`）
+- **版本范围**：`v2.7.38` – `v2.7.59`（按每项问题递增 `0.0.1`）
 - **关联模块**：
   - `src/figure_studio/renderers/host_matrix_renderer.py`
   - `src/web-next/src/views/Strain/modules/matching/composables/useMatchingWorkspace.ts`
@@ -102,6 +102,18 @@
   - 鼠标流在 6 颗等级笔刷下方新增互斥标记笔刷 `H 有晕环` / `T 中心混浊`，点位右上角及孔位对照表同步展示微角标；
   - 提交区上方新增板级「读板时点」下拉（`未标注 / 18–24h / 48h 复看`，`localStorage` 记忆上次选择，优先回显板内既有记录）；
   - 更新「判读参照」面板口径（`±` 提示排查自外裂解并稀释复点，新增 `H`/`T` 形态标记说明与挑菌诱导验证提示）。
+
+### 2.19 `v2.7.57` — 清零 Pyrefly 静态空值下标与冗余类型转换告警
+- 清理 `test_biobank_matching_plates.py`、`matching_analytics.py`、`matching_sheet_sync.py`、`matching_store.py` 共 35 条 Pyrefly 诊断（2 条空值下标错误 + 33 条冗余类型转换告警）。
+
+### 2.20 `v2.7.58` — 修复配型谱与手动拉取全量更新问题并统一 17/19 列指纹
+- `sync_pipeline.py`：新增 `_classify_assay_diff_detailed` 收集真正变动的测定 ID，升级 `_is_assay_row_changed` 核对物种/实体补绑定与 `condition_patch`；`_apply_matching_assays` 补齐 `skip_unchanged_rows` 逻辑，未变化行跳过 `UPDATE` 且不再灌入 TiDB Outbox 队列。
+- `biobank_connectors.py`：`SyncCommitRequest` 默认开启 `skip_unchanged_rows=True`，使手动同步与自动定时同步统一按增量执行。
+- `strain_sheet_normalizer.py`：`compute_normalized_fingerprint` 剥离空 `condition_patch`，保证旧版 17 列与新版 19 列空表型表的指纹等价，杜绝升级后误触发全量同步或推送假冲突。
+
+### 2.21 `v2.7.59` — 远端配型明细表无损预先构造扩展列（表型标记 / 读板时点）
+- `matching_sheet_sync.py`：新增 `ensure_remote_matching_columns`（兼容腾讯文档扫码直连与本地工作簿），自动识别所有配型明细表，按需扩容并仅在第 1 行写入缺失的 `表型标记`、`读板时点` 表头单元格，不碰业务数据行与备注列且多次执行幂等。
+- `biobank_connectors.py`、`biobankConnectors.ts`、`MatchingOnlineSyncBar.vue`：暴露 `POST /api/biobank/connectors/{connector_id}/ensure-matching-columns` 并在配型在线同步条新增「补齐远端新列」一键按钮。
 
 ---
 

@@ -1326,3 +1326,120 @@ def test_matching_pull_sync_skips_unchanged_rows_and_17_vs_19_col_fingerprint_st
     assert run3["skipped_count"] == 2
 
 
+def test_ensure_remote_matching_columns_adds_missing_headers_without_touching_data_rows(
+    tmp_path: Path,
+) -> None:
+    """为远端旧版 17 列配型明细表预先构造「表型标记」「读板时点」表头列，不改业务数据行且幂等。"""
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.matching_sheet_sync import (
+        MATCHING_DETAIL_HEADERS,
+        ensure_remote_matching_columns,
+    )
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+
+    db_path = tmp_path / "ensure_cols.db"
+    MatchingStore(db_path=db_path)
+    secret_store = BiobankSecretStore(tmp_path / ".secrets_cols.json")
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins_cols")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        plugin_manager=plugin_mgr,
+        secret_store=secret_store,
+        snapshots_dir=tmp_path / "snaps_cols",
+    )
+    conn = pipeline.create_connector(
+        {
+            "name": "腾讯文档-补列测试",
+            "plugin_id": "tencent_docs_browser",
+            "target_type": "matching_assays",
+            "config": {"doc_url": "https://docs.qq.com/sheet/cols_demo"},
+        }
+    )
+
+    def _grid_to_cells(grid: List[List[str]]) -> Dict[Tuple[int, int], Any]:
+        cells: Dict[Tuple[int, int], Any] = {}
+        for r_idx, row in enumerate(grid):
+            for c_idx, val in enumerate(row):
+                if val != "":
+                    cells[(r_idx, c_idx)] = val
+        return cells
+
+    fake_db = _FakeMatchingSheetDB(
+        initial_sheets={
+            "s1": {
+                "sheet_id": "s1",
+                "title": "HJBV-明细",
+                "index": 0,
+                "row_count": 100,
+                "col_count": 17,
+                "cells": _grid_to_cells(
+                    [
+                        list(MATCHING_DETAIL_HEADERS[:17]),
+                        ["HJPV0001", "", "HJBV0001", "", "溶藻弧菌", "spot", "+++", "4", "", "", "", "", "1", "2026-12-14", "Op", "既有备注勿动", ""],
+                    ]
+                ),
+            },
+            "s2": {
+                "sheet_id": "s2",
+                "title": "SMBS-明细",
+                "index": 1,
+                "row_count": 100,
+                "col_count": 20,
+                "cells": _grid_to_cells(
+                    [
+                        list(MATCHING_DETAIL_HEADERS),
+                        ["SMPS0001", "", "SMBS0001", "", "沙门氏菌", "spot", "++", "3", "", "", "", "", "1", "2026-12-14", "Op", "已有19列", "", "H", "24h"],
+                    ]
+                ),
+            },
+            "s3": {
+                "sheet_id": "s3",
+                "title": "HJBV-矩阵",
+                "index": 2,
+                "row_count": 100,
+                "col_count": 10,
+                "cells": _grid_to_cells(
+                    [
+                        ["噬菌体 \\ 宿主菌", "HJBV0001"],
+                        ["HJPV0001", "4"],
+                    ]
+                ),
+            },
+        }
+    )
+    hjbv_sheet = fake_db.sheets["s1"]
+
+    res1 = ensure_remote_matching_columns(
+        pipeline,
+        conn["id"],
+        session_factory=lambda cfg, **kwargs: fake_db,
+    )
+    assert res1["ok"] is True
+    assert res1["checked_sheets"] == 2
+    assert len(res1["updated_sheets"]) == 1
+    assert res1["updated_sheets"][0]["sheet_name"] == "HJBV-明细"
+    assert res1["updated_sheets"][0]["added_columns"] == ["表型标记", "读板时点"]
+    assert res1["skipped_sheets"] == ["SMBS-明细"]
+    assert res1["added_cells"] == 2
+    # 验证只写入了 2 个表头单元格，未改动第 2 行原有数据与备注，且矩阵表未受影响
+    assert hjbv_sheet["cells"][(0, 17)] == "表型标记"
+    assert hjbv_sheet["cells"][(0, 18)] == "读板时点"
+    assert hjbv_sheet["cells"][(1, 15)] == "既有备注勿动"
+    assert hjbv_sheet["col_count"] >= 19
+    assert fake_db.batch_write_calls == [("HJBV-明细", 2)]
+
+    # 再次执行幂等：不再写入任何单元格
+    res2 = ensure_remote_matching_columns(
+        pipeline,
+        conn["id"],
+        session_factory=lambda cfg, **kwargs: fake_db,
+    )
+    assert res2["ok"] is True
+    assert res2["updated_sheets"] == []
+    assert res2["added_cells"] == 0
+    assert set(res2["skipped_sheets"]) == {"HJBV-明细", "SMBS-明细"}
+
+
+

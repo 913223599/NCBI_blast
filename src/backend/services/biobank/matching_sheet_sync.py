@@ -1610,3 +1610,214 @@ def push_matching_to_remote(
             len(removed_sheets),
         ),
     }
+
+
+MATCHING_EXTRA_COLUMN_SPECS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("表型标记", ("表型标记", "phenotype_flags", "形态标记", "晕环/混浊")),
+    ("读板时点", ("读板时点", "read_timepoint", "培养时长", "观测时点")),
+)
+
+
+def _compute_missing_extra_columns(headers: Sequence[str]) -> Tuple[List[str], int]:
+    """根据已有第 1 行表头计算缺失的独立扩展列及安全起始列下标（不覆盖自定义尾列）。"""
+    trimmed = [str(h or "").strip() for h in headers]
+    last_nonempty = -1
+    existing_lower: set[str] = set()
+    for idx, text in enumerate(trimmed):
+        if text:
+            last_nonempty = idx
+            existing_lower.add(text.lower())
+
+    missing: List[str] = []
+    for canonical, aliases in MATCHING_EXTRA_COLUMN_SPECS:
+        if any(alias.lower() in existing_lower for alias in aliases):
+            continue
+        missing.append(canonical)
+    start_col = max(last_nonempty + 1, 17) if last_nonempty >= 0 else 17
+    return missing, start_col
+
+
+def _ensure_local_workbook_matching_columns(
+    connector_id: str,
+    config: Mapping[str, Any],
+) -> Dict[str, Any]:
+    file_path_str = str(config.get("file_path") or "").strip()
+    if not file_path_str:
+        raise ValueError("本地文件同步连接器缺少 file_path 配置")
+    target_path = Path(file_path_str)
+    if not target_path.exists():
+        raise FileNotFoundError(f"本地同步工作簿不存在: {target_path}")
+
+    import openpyxl
+
+    wb = openpyxl.load_workbook(target_path)
+    checked_sheets = 0
+    updated_sheets: List[Dict[str, Any]] = []
+    skipped_sheets: List[str] = []
+    total_added = 0
+
+    for ws in wb.worksheets:
+        title = str(ws.title or "").strip()
+        if not _is_candidate_remote_detail_sheet(title):
+            continue
+        first_row = [
+            "" if cell is None else str(cell).strip()
+            for cell in next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ())
+        ]
+        if not first_row or not is_matching_detail_sheet(title, first_row):
+            continue
+        checked_sheets += 1
+        missing, start_col = _compute_missing_extra_columns(first_row)
+        if not missing:
+            skipped_sheets.append(title)
+            continue
+        for offset, col_name in enumerate(missing):
+            ws.cell(row=1, column=start_col + offset + 1, value=col_name)
+        updated_sheets.append(
+            {
+                "sheet_name": title,
+                "added_columns": missing,
+                "start_col": start_col + 1,
+            }
+        )
+        total_added += len(missing)
+
+    if total_added > 0:
+        wb.save(target_path)
+
+    msg = (
+        f"已为本地工作簿 {len(updated_sheets)} 张配型明细表补齐表头列（新增 {total_added} 列）。"
+        if total_added > 0
+        else f"已核验 {checked_sheets} 张配型明细表，均已具备「表型标记」与「读板时点」列，无需重复构造。"
+    )
+    return {
+        "ok": True,
+        "connector_id": connector_id,
+        "checked_sheets": checked_sheets,
+        "updated_sheets": updated_sheets,
+        "skipped_sheets": skipped_sheets,
+        "added_cells": total_added,
+        "message": msg,
+    }
+
+
+def ensure_remote_matching_columns(
+    pipeline: Any,
+    connector_id: str,
+    *,
+    session_factory: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """为远端所有配型明细工作表无损预先构造缺失的新列（表型标记、读板时点），仅写第 1 行表头、不动数据行。"""
+    connector = pipeline.get_connector(connector_id)
+    plugin_id = str(connector.get("plugin_id") or "")
+    config = dict(connector.get("config") or {})
+
+    if plugin_id == "local_file_sync":
+        return _ensure_local_workbook_matching_columns(connector_id, config)
+
+    if plugin_id != "tencent_docs_browser":
+        raise NotImplementedError(
+            f"连接器类型 {plugin_id} 暂不支持远端构造列，请使用「腾讯文档扫码直连」或「本地文件同步」。"
+        )
+
+    browser_conn = TencentDocsBrowserConnector()
+    if session_factory is None:
+        status = browser_conn.get_login_status(config)
+        if not status.get("logged_in"):
+            return {
+                "ok": False,
+                "error_code": "login_required",
+                "connector_id": connector_id,
+                "message": "尚未完成腾讯文档扫码登录或会话已过期，请先扫码登录。",
+            }
+
+    ctx_cm = (
+        session_factory(config, allowed_sheet_names=None, browser_connector=browser_conn)
+        if session_factory is not None
+        else TencentDocsSheetDBSession(
+            config,
+            allowed_sheet_names=None,
+            browser_connector=browser_conn,
+            headless=True,
+        )
+    )
+
+    checked_sheets = 0
+    updated_sheets: List[Dict[str, Any]] = []
+    skipped_sheets: List[str] = []
+    total_added = 0
+
+    with (ctx_cm if hasattr(ctx_cm, "__enter__") else nullcontext(ctx_cm)) as db:
+        sheets_meta = list(db.list_sheets_live())
+        for meta in sheets_meta:
+            title = str(meta.get("title") or "").strip()
+            if not _is_candidate_remote_detail_sheet(title):
+                continue
+            live = db.read_sheet_live(title, max_rows=2, max_cols=40)
+            headers = [str(h or "").strip() for h in (live.get("headers") or [])]
+            if not headers or not is_matching_detail_sheet(title, headers):
+                continue
+            checked_sheets += 1
+            missing, start_col = _compute_missing_extra_columns(headers)
+            if not missing:
+                skipped_sheets.append(title)
+                continue
+
+            required_cols = start_col + len(missing)
+            cur_col_cap = int(meta.get("col_count") or 0)
+            if cur_col_cap > 0 and required_cols > cur_col_cap and hasattr(db, "insert_cols"):
+                ins_res = db.insert_cols(
+                    title,
+                    cur_col_cap - 1,
+                    required_cols - cur_col_cap + 2,
+                    position="after",
+                )
+                if not ins_res.ok:
+                    raise RuntimeError(ins_res.error or f"工作表「{title}」扩展列数失败")
+
+            updates = [
+                CellUpdate(row=0, col=start_col + offset, value=col_name)
+                for offset, col_name in enumerate(missing)
+            ]
+            w_res = db.batch_set_cells(title, updates)
+            if not w_res.ok:
+                raise RuntimeError(w_res.error or f"工作表「{title}」写入扩展表头失败")
+
+            updated_sheets.append(
+                {
+                    "sheet_name": title,
+                    "added_columns": missing,
+                    "start_col": start_col + 1,
+                }
+            )
+            total_added += len(missing)
+
+        if total_added > 0 and hasattr(db, "wait_until_saved"):
+            db.wait_until_saved(timeout_sec=15.0)
+
+    if total_added > 0 and hasattr(browser_conn, "invalidate_cached_export"):
+        try:
+            browser_conn.invalidate_cached_export(config)
+        except Exception as exc:
+            logger.debug("补列后失效浏览器导出缓存忽略: %s", exc)
+
+    if total_added > 0:
+        detail_desc = "、".join(
+            f"{item['sheet_name']}（+{','.join(item['added_columns'])}）"
+            for item in updated_sheets[:6]
+        )
+        if len(updated_sheets) > 6:
+            detail_desc += f" 等 {len(updated_sheets)} 张表"
+        message = f"已为远端 {len(updated_sheets)} 张配型明细表预先构造新列（不动业务数据）：{detail_desc}。"
+    else:
+        message = f"已核验远端 {checked_sheets} 张配型明细表，均已具备「表型标记」与「读板时点」列。"
+
+    return {
+        "ok": True,
+        "connector_id": connector_id,
+        "checked_sheets": checked_sheets,
+        "updated_sheets": updated_sheets,
+        "skipped_sheets": skipped_sheets,
+        "added_cells": total_added,
+        "message": message,
+    }
