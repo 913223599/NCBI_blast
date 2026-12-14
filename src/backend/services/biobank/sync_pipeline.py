@@ -814,7 +814,19 @@ class BiobankSyncPipeline:
         ambiguous_panel_ids: set[Tuple[str, str, str, int]] = set()
         ambiguous_panel_names: set[Tuple[str, str, str, int]] = set()
         ambiguous_ids_global: set[Tuple[str, str, int]] = set()
-        for rec in conn.execute("SELECT * FROM phage_host_assays").fetchall():
+        active_assays = conn.execute(
+            """
+            SELECT a.* FROM phage_host_assays a
+            WHERE a.plate_id IS NULL OR (
+                a.plate_id NOT IN (SELECT id FROM matching_plates WHERE status = 'void')
+                AND NOT EXISTS (
+                    SELECT 1 FROM matching_plate_wells w
+                    WHERE w.plate_id = a.plate_id AND w.well_label = a.well_label AND w.well_status = 'void'
+                )
+            )
+            """
+        ).fetchall()
+        for rec in active_assays:
             if rec["external_row_key"]:
                 existing_by_ext[str(rec["external_row_key"])] = rec
             rec_panel = str(rec["panel_id"] or "")

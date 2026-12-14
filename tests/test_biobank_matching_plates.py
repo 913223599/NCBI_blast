@@ -675,3 +675,110 @@ def test_legacy_plate_table_unique_constraint_is_migrated(tmp_path: Path) -> Non
     table_sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='matching_plates'").fetchone()[0]
     assert "UNIQUE(panel_id, host_name" not in " ".join(table_sql.split())
     conn.close()
+
+
+def test_delete_panel_cascades_plates_and_wells_and_clears_plate_ref(tmp_path: Path) -> None:
+    import sqlite3
+
+    from src.backend.services.biobank.matching_plates import generate_plates, submit_readings
+    from src.backend.services.biobank.matching_store import MatchingStore
+
+    db_path = tmp_path / "cascade.db"
+    store = MatchingStore(db_path=db_path)
+    panel = store.upsert_panel({"name": "待删实验"})
+    gen = generate_plates(
+        store,
+        panel["id"],
+        {"hosts": _hosts(["H1"]), "phages": _phages(["P1"]), "layout": _square_layout(4)},
+    )
+    plate_id = gen["plates"][0]["id"]
+    submit_readings(store, plate_id, [{"well_label": "A1", "spot_grade": "++"}])
+
+    assert store.delete_panel(panel["id"], cascade_assays=False) is True
+    assert store.list_plates(panel["id"]) == []
+    conn = sqlite3.connect(db_path)
+    assert conn.execute("SELECT COUNT(*) FROM matching_plates WHERE panel_id=?", (panel["id"],)).fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM matching_plate_wells WHERE plate_id=?", (plate_id,)).fetchone()[0] == 0
+    # 保留的测定应解绑 plate_id / well_label，防止幽灵关联
+    row = conn.execute("SELECT panel_id, plate_id, well_label FROM phage_host_assays").fetchone()
+    assert row == (None, None, None)
+    conn.close()
+
+
+def test_void_well_and_void_plate_excluded_from_assays_and_panel_counts(tmp_path: Path) -> None:
+    from src.backend.services.biobank.matching_plates import (
+        generate_plates,
+        set_plate_void,
+        submit_readings,
+        update_wells,
+    )
+    from src.backend.services.biobank.matching_store import MatchingStore
+
+    store = MatchingStore(db_path=tmp_path / "void_wells.db")
+    panel = store.upsert_panel({"name": "异常孔排除实验"})
+    gen = generate_plates(
+        store,
+        panel["id"],
+        {"hosts": _hosts(["H1"]), "phages": _phages(["P1", "P2"]), "layout": _square_layout(4)},
+    )
+    plate_id = gen["plates"][0]["id"]
+    submit_readings(
+        store,
+        plate_id,
+        [
+            {"well_label": "A1", "spot_grade": "CL"},
+            {"well_label": "A2", "spot_grade": "++"},
+        ],
+    )
+    assert len(store.list_assays(panel_id=panel["id"])) == 2
+    assert (store.get_panel(panel["id"]) or {}).get("assay_count") == 2
+
+    # 标记 A1 点位为异常作废，已录读数应立即排除出 list_assays 与 panel assay_count
+    plate_detail = store.get_plate(plate_id)
+    assert plate_detail is not None
+    updated_wells = [
+        {**w, "well_status": "void" if w["well_label"] == "A1" else "normal"}
+        for w in plate_detail["wells"]
+    ]
+    update_wells(store, plate_id, updated_wells)
+    active = store.list_assays(panel_id=panel["id"])
+    assert [a["well_label"] for a in active] == ["A2"]
+    assert (store.get_panel(panel["id"]) or {}).get("assay_count") == 1
+    assert any(p["id"] == panel["id"] and p["assay_count"] == 1 for p in store.list_panels())
+
+    # 整板作废后计数为 0
+    set_plate_void(store, plate_id, notes="污染")
+    assert store.list_assays(panel_id=panel["id"]) == []
+    assert (store.get_panel(panel["id"]) or {}).get("assay_count") == 0
+
+
+def test_update_wells_unbinds_stale_assay_when_phage_reassigned(tmp_path: Path) -> None:
+    from src.backend.services.biobank.matching_plates import generate_plates, submit_readings, update_wells
+    from src.backend.services.biobank.matching_store import MatchingStore
+
+    store = MatchingStore(db_path=tmp_path / "rebind.db")
+    panel = store.upsert_panel({"name": "换绑防错位实验"})
+    gen = generate_plates(
+        store,
+        panel["id"],
+        {"hosts": _hosts(["H1"]), "phages": _phages(["P1", "P2"]), "layout": _square_layout(4)},
+    )
+    plate_id = gen["plates"][0]["id"]
+    submit_readings(store, plate_id, [{"well_label": "A1", "spot_grade": "CL"}])
+
+    plate_detail = store.get_plate(plate_id)
+    assert plate_detail is not None
+    # 将 A1 改绑为 p1 (P2)
+    wells_swapped = []
+    for w in plate_detail["wells"]:
+        if w["well_label"] == "A1":
+            wells_swapped.append({**w, "phage_sample_id": "p1", "phage_name": "P2"})
+        elif w["well_label"] == "A2":
+            wells_swapped.append({**w, "phage_sample_id": "p0", "phage_name": "P1"})
+        else:
+            wells_swapped.append(w)
+    update_wells(store, plate_id, wells_swapped)
+
+    # 原 A1 (p0) 的读数应解绑 plate_id/well_label，避免张冠李戴
+    assert store.get_plate_assay_index(plate_id) == {}
+

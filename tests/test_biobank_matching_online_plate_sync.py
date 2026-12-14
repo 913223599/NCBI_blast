@@ -209,3 +209,39 @@ def test_ambiguous_duplicate_rows_are_skipped_not_inserted(tmp_path: Path) -> No
     conn.commit()
     assert (inserted, skipped) == (0, 1)
     assert len(MatchingStore(db_path=db_path).list_assays(panel_id=panel_id)) == 2
+
+
+def test_online_sync_ignores_void_plate_assays_during_diff(tmp_path: Path) -> None:
+    """作废板中的历史读数不参与在线回流去重比对，避免作废重做后触发 ambiguous_duplicate。"""
+    from src.backend.services.biobank.matching_plates import set_plate_void
+    from src.backend.services.biobank.matching_store import MatchingStore
+
+    pipeline, db_path = _build_pipeline(tmp_path)
+    panel_id, plate_id, assays = _seed_plate_experiment(
+        db_path, "作废重做实验", "HJBV0001", ["HJV0001"], "++"
+    )
+    store = MatchingStore(db_path=db_path)
+    set_plate_void(store, plate_id, notes="重做前旧板")
+    # 新录一条有效测定
+    store.upsert_assays_batch(
+        [
+            {
+                "phage_sample_id": assays[0]["phage_sample_id"],
+                "phage_name": "HJV0001",
+                "host_strain_id": assays[0]["host_strain_id"],
+                "host_name": "HJBV0001",
+                "spot_grade": "+",
+                "replicate_index": 1,
+            }
+        ],
+        default_panel_id=panel_id,
+    )
+
+    conn = pipeline._connect()
+    rows = [_pull_row("作废重做实验", "HJBV0001", "HJV0001", grade="CL", score=5)]
+    items, counts = pipeline._classify_assay_diff(conn, rows, panel_id)
+    assert counts["ambiguous_duplicate"] == 0
+    assert counts["conflict"] == 1
+    assert items[0][0] == "conflict"
+    conn.close()
+

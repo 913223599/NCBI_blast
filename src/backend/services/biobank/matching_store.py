@@ -250,18 +250,27 @@ class MatchingStore:
             result["assay_count"] = int(assay_count)
         return result
 
+    _ACTIVE_ASSAY_SQL = (
+        "(a.plate_id IS NULL OR ("
+        "a.plate_id NOT IN (SELECT id FROM matching_plates WHERE status = 'void') "
+        "AND NOT EXISTS ("
+        "SELECT 1 FROM matching_plate_wells w "
+        "WHERE w.plate_id = a.plate_id AND w.well_label = a.well_label AND w.well_status = 'void'"
+        ")))"
+    )
+
     def list_panels(self) -> List[Dict[str, Any]]:
-        """列出全部配型谱面板及各自测定条目计数。"""
+        """列出全部配型谱面板及各自有效测定条目计数（排除作废板与作废点位）。"""
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT p.*, COALESCE(c.cnt, 0) AS assay_count
                 FROM matching_panels p
                 LEFT JOIN (
-                    SELECT panel_id, COUNT(*) AS cnt
-                    FROM phage_host_assays
-                    WHERE panel_id IS NOT NULL
-                    GROUP BY panel_id
+                    SELECT a.panel_id, COUNT(*) AS cnt
+                    FROM phage_host_assays a
+                    WHERE a.panel_id IS NOT NULL AND {self._ACTIVE_ASSAY_SQL}
+                    GROUP BY a.panel_id
                 ) c ON p.id = c.panel_id
                 ORDER BY p.updated_at DESC, p.created_at DESC
                 """
@@ -269,12 +278,13 @@ class MatchingStore:
             return [self._row_to_panel(r, assay_count=r["assay_count"]) for r in rows]
 
     def get_panel(self, panel_id: str) -> Optional[Dict[str, Any]]:
-        """按 ID 查询单个配型谱面板。"""
+        """按 ID 查询单个配型谱面板（测定计数排除作废板与作废点位）。"""
         with closing(self._connect()) as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT p.*, (
-                    SELECT COUNT(*) FROM phage_host_assays a WHERE a.panel_id = p.id
+                    SELECT COUNT(*) FROM phage_host_assays a
+                    WHERE a.panel_id = p.id AND {self._ACTIVE_ASSAY_SQL}
                 ) AS assay_count
                 FROM matching_panels p
                 WHERE p.id = ?
@@ -452,9 +462,18 @@ class MatchingStore:
                 conn.execute("DELETE FROM phage_host_assays WHERE panel_id = ?", (panel_id,))
             else:
                 conn.execute(
-                    "UPDATE phage_host_assays SET panel_id = NULL, updated_at = ? WHERE panel_id = ?",
+                    """
+                    UPDATE phage_host_assays
+                    SET panel_id = NULL, plate_id = NULL, well_label = NULL, updated_at = ?
+                    WHERE panel_id = ?
+                    """,
                     (now, panel_id),
                 )
+            conn.execute(
+                "DELETE FROM matching_plate_wells WHERE plate_id IN (SELECT id FROM matching_plates WHERE panel_id = ?)",
+                (panel_id,),
+            )
+            conn.execute("DELETE FROM matching_plates WHERE panel_id = ?", (panel_id,))
             cursor = conn.execute("DELETE FROM matching_panels WHERE id = ?", (panel_id,))
             deleted = cursor.rowcount > 0
 
@@ -700,12 +719,40 @@ class MatchingStore:
         return saved_ids
 
     def replace_well_bindings(self, plate_id: str, wells: Sequence[Mapping[str, Any]]) -> bool:
-        """全量覆盖某板的点位绑定（用于交换、重排与手工指派）。"""
+        """全量覆盖某板的点位绑定（用于交换、重排与手工指派）；改绑噬菌体时解绑旧孔位测定防错位。"""
         now = datetime.now().isoformat()
         with closing(self._connect()) as conn:
             exists = conn.execute("SELECT id FROM matching_plates WHERE id = ?", (plate_id,)).fetchone()
             if exists is None:
                 return False
+            prev_rows = conn.execute(
+                "SELECT well_label, phage_sample_id FROM matching_plate_wells WHERE plate_id = ?",
+                (plate_id,),
+            ).fetchall()
+            prev_phage_by_label = {
+                str(r["well_label"]): str(r["phage_sample_id"] or "").strip() for r in prev_rows
+            }
+            next_phage_by_label = {
+                str(_pick(w, "well_label", "wellLabel", default="") or "").strip(): str(
+                    _pick(w, "phage_sample_id", "phageSampleId", default="") or ""
+                ).strip()
+                for w in wells
+            }
+            changed_labels = [
+                label
+                for label, prev_pid in prev_phage_by_label.items()
+                if prev_pid and next_phage_by_label.get(label, "") != prev_pid
+            ]
+            if changed_labels:
+                placeholders = ", ".join(["?"] * len(changed_labels))
+                conn.execute(
+                    f"""
+                    UPDATE phage_host_assays
+                    SET plate_id = NULL, well_label = NULL, updated_at = ?
+                    WHERE plate_id = ? AND well_label IN ({placeholders})
+                    """,
+                    (now, plate_id, *changed_labels),
+                )
             conn.execute("DELETE FROM matching_plate_wells WHERE plate_id = ?", (plate_id,))
             for well in wells:
                 conn.execute(
@@ -831,11 +878,11 @@ class MatchingStore:
         clauses: List[str] = []
         params: List[Any] = []
         filters = (
-            ("panel_id = ?", panel_id),
-            ("phage_sample_id = ?", phage_sample_id),
-            ("host_strain_id = ?", host_strain_id),
-            ("host_name = ?", host_name),
-            ("source_type = ?", source_type),
+            ("a.panel_id = ?", panel_id),
+            ("a.phage_sample_id = ?", phage_sample_id),
+            ("a.host_strain_id = ?", host_strain_id),
+            ("a.host_name = ?", host_name),
+            ("a.source_type = ?", source_type),
         )
         for sql_frag, val in filters:
             if val is not None and str(val).strip() != "":
@@ -843,16 +890,14 @@ class MatchingStore:
                 params.append(str(val).strip())
 
         if not include_void_plates:
-            clauses.append(
-                "(plate_id IS NULL OR plate_id NOT IN (SELECT id FROM matching_plates WHERE status = 'void'))"
-            )
+            clauses.append(self._ACTIVE_ASSAY_SQL)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, int(limit)))
 
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                f"SELECT * FROM phage_host_assays {where_sql} ORDER BY updated_at DESC, created_at DESC LIMIT ?",
+                f"SELECT a.* FROM phage_host_assays a {where_sql} ORDER BY a.updated_at DESC, a.created_at DESC LIMIT ?",
                 tuple(params),
             ).fetchall()
             return [self._row_to_assay(r) for r in rows]
