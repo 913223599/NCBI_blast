@@ -247,7 +247,7 @@ DEFAULT_DATABASE_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     "ictv_vmr": {
         "name": "ICTV VMR (国际病毒分类标准表)",
-        "url": "local_script_only",
+        "url": "https://ictv.global/vmr/current",
         "version": "MSL39",
         "local_folder": "ictv_vmr",
         "db_type": "table",

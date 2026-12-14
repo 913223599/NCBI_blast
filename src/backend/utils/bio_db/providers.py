@@ -190,13 +190,15 @@ class BioDatabase:
         cancel_event: Optional[threading.Event],
     ) -> Path:
         """按 URL 后缀自动选择 tar 解压、gzip 解压或直链文件下载。"""
-        url_path = urllib.parse.urlparse(urls[0]).path.lower()
-        name_from_url = Path(url_path).name or default_filename
-        if url_path.endswith((".tar.gz", ".tgz")):
+        url_path = urllib.parse.urlparse(urls[0]).path
+        raw_name = Path(url_path).name
+        name_from_url = raw_name if (raw_name and Path(raw_name).suffix) else default_filename
+        lower_path = url_path.lower()
+        if lower_path.endswith((".tar.gz", ".tgz")):
             return await self._download_and_extract_tar(urls, name_from_url, progress_cb, cancel_event, tar_mode="r:gz")
-        if url_path.endswith(".tar.bz2"):
+        if lower_path.endswith(".tar.bz2"):
             return await self._download_and_extract_tar(urls, name_from_url, progress_cb, cancel_event, tar_mode="r:bz2")
-        if url_path.endswith(".tar"):
+        if lower_path.endswith(".tar"):
             return await self._download_and_extract_tar(urls, name_from_url, progress_cb, cancel_event, tar_mode="r:")
 
         target_file = self.base_dir / name_from_url
@@ -231,8 +233,9 @@ class BioDatabase:
         except Exception as e:
             logger.error("持久化更新版本号失败: %s", e)
 
-    def _get_dir_info(self) -> Tuple[float, str]:
-        cache_key = str(self.base_dir)
+    def _get_dir_info(self, target_dir: Optional[Path] = None) -> Tuple[float, str]:
+        scan_dir = target_dir if target_dir is not None else self.base_dir
+        cache_key = str(scan_dir)
         cached = BioDatabase._dir_info_cache.get(cache_key)
         now = time.time()
         if cached and (now - cached[2]) < BioDatabase._DIR_INFO_TTL:
@@ -241,15 +244,22 @@ class BioDatabase:
         total_size = 0
         latest_mtime = 0.0
         try:
-            if self.base_dir.exists():
-                for f in self.base_dir.rglob("*"):
-                    if f.is_file():
-                        st = f.stat()
+            if scan_dir.is_dir():
+                for root, _dirs, files in os.walk(scan_dir, followlinks=False):
+                    for fname in files:
+                        fpath = os.path.join(root, fname)
+                        try:
+                            if os.path.islink(fpath):
+                                continue
+                            st = os.stat(fpath)
+                        except OSError:
+                            # 容错跳过 WSL 符号链接 (WinError 1920) 或失效断链，不中断整库统计
+                            continue
                         total_size += st.st_size
                         if st.st_mtime > latest_mtime:
                             latest_mtime = st.st_mtime
-        except Exception as exc:
-            logger.debug("扫描生物数据库目录统计元数据失败: %s", exc)
+        except OSError as exc:
+            logger.debug("扫描生物数据库目录统计元数据失败 (%s): %s", scan_dir, exc)
 
         size_mb = round(total_size / (1024 * 1024), 2)
         mtime_str = datetime.fromtimestamp(latest_mtime).strftime("%Y-%m-%d %H:%M:%S") if latest_mtime > 0 else "未知"
@@ -872,6 +882,13 @@ class CheckVDatabase(BioDatabase):
         located = self._locate_db_dir()
         is_installed = located is not None
         status = super().get_status()
+        if located is not None:
+            size_mb, mtime_str = self._get_dir_info(located)
+            status["size_mb"] = size_mb
+            status["last_modified"] = mtime_str
+            ver_match = re.search(r"(v\d+(?:\.\d+)*)", located.name, re.IGNORECASE)
+            if ver_match:
+                status["version"] = ver_match.group(1)
         status.update({"installed": is_installed, "path": str(located) if located is not None else None})
         return status
 
@@ -905,24 +922,56 @@ class CheckVDatabase(BioDatabase):
 class IctvVmrDatabase(BioDatabase):
     """ICTV VMR (Virus Metadata Resource) 国际病毒分类标准库。"""
 
+    _DEFAULT_CURRENT_URL: ClassVar[str] = "https://ictv.global/vmr/current"
+
+    def _effective_urls(self) -> List[str]:
+        if self._has_remote_url():
+            return self._get_download_urls()
+        return [self._DEFAULT_CURRENT_URL]
+
     def _find_vmr_file(self) -> Optional[Path]:
         if not self.base_dir.is_dir():
             return None
-        candidates = [
-            p
-            for p in sorted(self.base_dir.iterdir())
-            if p.is_file()
-            and not p.name.startswith("._")
-            and p.suffix.lower() in {".xlsx", ".tsv", ".csv"}
-            and ("vmr" in p.name.lower() or p.suffix.lower() in {".xlsx", ".tsv"})
-        ]
-        return candidates[0] if candidates else None
+        search_dirs: List[Path] = [self.base_dir]
+        try:
+            search_dirs.extend(
+                sorted(sub for sub in self.base_dir.iterdir() if sub.is_dir() and not sub.name.startswith("."))
+            )
+        except OSError:
+            pass
+        candidates: List[Path] = []
+        for directory in search_dirs:
+            try:
+                entries = list(directory.iterdir())
+            except OSError:
+                continue
+            for p in entries:
+                if p.name.startswith("._") or p.name.startswith("~$"):
+                    continue
+                try:
+                    if not p.is_file():
+                        continue
+                except OSError:
+                    continue
+                suffix = p.suffix.lower()
+                if suffix not in {".xlsx", ".xls", ".tsv", ".csv"}:
+                    continue
+                lower_name = p.name.lower()
+                if "vmr" in lower_name or "ictv" in lower_name or suffix in {".xlsx", ".xls", ".tsv"}:
+                    candidates.append(p)
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (item.stat().st_mtime, item.name), reverse=True)
+        return candidates[0]
 
     def get_status(self) -> Dict[str, Any]:
         vmr_file = self._find_vmr_file()
         is_installed = vmr_file is not None
         status = super().get_status()
-        status.update({"installed": is_installed, "path": str(self.base_dir) if is_installed else None})
+        eff_urls = self._effective_urls()
+        if not self._has_remote_url() and eff_urls:
+            status["url"] = eff_urls[0]
+        status.update({"installed": is_installed, "path": str(vmr_file.parent) if vmr_file is not None else None})
         if vmr_file is not None:
             m = re.search(r"(MSL\d+)", vmr_file.name, re.IGNORECASE)
             if m:
@@ -936,16 +985,12 @@ class IctvVmrDatabase(BioDatabase):
     ) -> bool:
         self.last_error = None
         try:
-            if not self._has_remote_url():
-                self.last_error = (
-                    "ICTV VMR 分类标准库当前为本地受控模式 (local_script_only)："
-                    "请从 ICTV 官网获取最新 VMR_MSL*.xlsx 或导出 vmr.tsv 放入 database/ictv_vmr 目录，"
-                    "或在 database/registry.json 中配置有效远程直链。"
-                )
-                return False
-            urls = self._get_download_urls()
-            await self._download_remote_payload(urls, "ictv_vmr.xlsx", progress_cb, cancel_event)
+            urls = self._effective_urls()
+            downloaded = await self._download_remote_payload(urls, "ictv_vmr.xlsx", progress_cb, cancel_event)
             self.invalidate_dir_info_cache()
+            m = re.search(r"(MSL\d+)", downloaded.name, re.IGNORECASE)
+            if m:
+                self._update_registry_version(m.group(1).upper())
             return True
         except DownloadCancelledError:
             raise

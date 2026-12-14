@@ -695,3 +695,94 @@ def test_taxonomy_provider_multi_source_download_and_cancel(tmp_path: Path) -> N
     assert st["building"] is False
     assert st["status"] == "cancelled"
     assert "已取消" in st["progress"]
+
+
+def test_checkv_get_status_tolerates_broken_wsl_symlink_and_reports_size(tmp_path: Path) -> None:
+    """目录含 Windows 无法 stat 的 WSL 符号链接时，CheckV 仍须准确统计其余文件大小与时间。"""
+    import os
+    from src.backend.utils.bio_db.providers import CheckVDatabase
+
+    db_dir = tmp_path / "checkv_db" / "checkv-db-v1.5"
+    (db_dir / "hmm_db").mkdir(parents=True)
+    (db_dir / "genome_db").mkdir(parents=True)
+    payload_file = db_dir / "genome_db" / "checkv_reps.fna"
+    payload_file.write_bytes(b"A" * (2 * 1024 * 1024))
+    bad_entry = db_dir / "checkv-db-v1.5"
+    bad_entry.write_bytes(b"")
+
+    real_stat = os.stat
+
+    def _flaky_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(path) == bad_entry:
+            raise OSError(1920, "系统无法访问此文件")
+        return real_stat(path, *args, **kwargs)
+
+    db = CheckVDatabase(
+        "checkv",
+        {"name": "CheckV DB", "version": "v1.5", "local_folder": "checkv_db", "url": "https://example.org/checkv.tar.gz"},
+    )
+    db.base_dir = tmp_path / "checkv_db"
+    db.invalidate_dir_info_cache()
+
+    with patch("os.stat", side_effect=_flaky_stat):
+        status = db.get_status()
+
+    assert status["installed"] is True
+    assert status["size_mb"] >= 2.0
+    assert status["last_modified"] != "未知"
+    assert status["version"] == "v1.5"
+    assert status["path"] is not None and "checkv-db-v1.5" in str(status["path"])
+
+
+def test_ictv_vmr_finds_nested_files_and_supports_official_current_redirect(tmp_path: Path) -> None:
+    """ICTV VMR 应兼容子目录/ICTV 命名并过滤临时文件，旧 local_script_only 配置可自动走官方直链。"""
+    from src.backend.utils.bio_db.providers import IctvVmrDatabase
+
+    vmr_dir = tmp_path / "ictv_vmr"
+    vmr_dir.mkdir(parents=True)
+    # 忽略临时锁文件与 macOS AppleDouble 文件
+    (vmr_dir / "~$VMR_MSL40.xlsx").write_bytes(b"lock")
+    (vmr_dir / "._VMR_MSL40.xlsx").write_bytes(b"apple")
+
+    db = IctvVmrDatabase(
+        "ictv_vmr",
+        {"name": "ICTV VMR", "version": "MSL39", "local_folder": "ictv_vmr", "url": "local_script_only"},
+    )
+    db.base_dir = vmr_dir
+    db.invalidate_dir_info_cache()
+
+    st_empty = db.get_status()
+    assert st_empty["installed"] is False
+    assert st_empty["url"] == "https://ictv.global/vmr/current"
+
+    # 模拟一键部署：下载 /vmr/current 无后缀路径时必须按 default_filename 落盘为 .xlsx
+    seen_targets: List[Path] = []
+
+    def _fake_download_mirrors(urls: List[str], dest: Path, *_args: Any, **_kwargs: Any) -> Path:
+        assert urls == ["https://ictv.global/vmr/current"]
+        seen_targets.append(Path(dest))
+        Path(dest).write_bytes(b"PK\x03\x04fake-xlsx-content")
+        return Path(dest)
+
+    with patch("src.backend.utils.bio_db.providers.stream_download_with_mirrors", side_effect=_fake_download_mirrors):
+        ok = asyncio.run(db.update_database())
+
+    assert ok is True
+    assert seen_targets and seen_targets[0].suffix == ".xlsx"
+    st_after = db.get_status()
+    assert st_after["installed"] is True
+    assert st_after["size_mb"] >= 0.0
+    assert st_after["last_modified"] != "未知"
+
+    # 同时验证子目录中官方 MSL40 文件名提取
+    for existing in list(vmr_dir.iterdir()):
+        if existing.is_file():
+            existing.unlink()
+    nested = vmr_dir / "release"
+    nested.mkdir()
+    (nested / "VMR_MSL40.v1.xlsx").write_bytes(b"PK\x03\x04msl40")
+    db.invalidate_dir_info_cache()
+    st_nested = db.get_status()
+    assert st_nested["installed"] is True
+    assert st_nested["version"] == "MSL40"
+
