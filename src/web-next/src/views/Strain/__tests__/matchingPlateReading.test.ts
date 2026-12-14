@@ -360,4 +360,101 @@ describe('PlateReadingBoard', () => {
     expect(wrapper.get('[data-testid="board-well-A2"]').text()).toContain('-')
     expect(wrapper.get('[data-testid="board-well-A2"]').classes()).not.toContain('touched')
   })
+
+  it('正面视图按后端 well_index 自定义顺序导航，键盘连续录数不再强行按行列序', async () => {
+    mockGetMatchingPlate.mockResolvedValue({
+      success: true,
+      item: {
+        id: 'plate_custom_order',
+        panel_id: 'panel_1',
+        plate_no: 'E1209-H01-01',
+        host_strain_id: 'h1',
+        host_name: 'HJBV0001',
+        host_species: 'Vibrio',
+        block_index: 1,
+        replicate_index: 1,
+        capacity: 4,
+        layout: { shape: 'square', capacity: 4, points: [] },
+        orientation: null,
+        status: 'designed',
+        spotted_at: null,
+        read_at: null,
+        notes: null,
+        well_count: 3,
+        assigned_count: 3,
+        read_count: 0,
+        created_at: '',
+        updated_at: '',
+        wells: [
+          { id: 'w1', plate_id: 'plate_custom_order', well_label: 'A1', well_index: 2, row: 0, col: 0, pos_x: 0.2, pos_y: 0.2, phage_sample_id: 'p1', phage_name: 'P1', well_status: 'normal', notes: null },
+          { id: 'w2', plate_id: 'plate_custom_order', well_label: 'B1', well_index: 0, row: 1, col: 0, pos_x: 0.2, pos_y: 0.8, phage_sample_id: 'p2', phage_name: 'P2', well_status: 'normal', notes: null },
+          { id: 'w3', plate_id: 'plate_custom_order', well_label: 'A2', well_index: 1, row: 0, col: 1, pos_x: 0.8, pos_y: 0.2, phage_sample_id: 'p3', phage_name: 'P3', well_status: 'normal', notes: null },
+        ],
+        assays: [],
+      },
+    })
+    const wrapper = await mountBoard()
+    // 首个焦点应是 well_index=0 的 B1
+    expect(wrapper.get('[data-testid="board-well-B1"]').classes()).toContain('active')
+    const board = wrapper.get('[data-testid="plate-board"]')
+    await board.trigger('keydown', { key: '5' })
+    // 录完 B1 后按 well_index=1 应跳到 A2，而不是 A1
+    expect(wrapper.get('[data-testid="board-well-A2"]').classes()).toContain('active')
+    await board.trigger('keydown', { key: '3' })
+    expect(wrapper.get('[data-testid="board-well-A1"]').classes()).toContain('active')
+    wrapper.unmount()
+  })
+
+  it('未读筛选与下一板切换均排除已作废板，且已读板无修改按回车不重复提交', async () => {
+    mockListMatchingPlates.mockResolvedValue({
+      items: [
+        { id: 'plate_1', panel_id: 'panel_1', plate_no: 'E1209-H01-01', host_strain_id: 'h1', host_name: 'H1', host_species: null, block_index: 1, replicate_index: 1, capacity: 4, layout: null, orientation: null, status: 'read', spotted_at: null, read_at: null, notes: null, well_count: 1, assigned_count: 1, read_count: 1, created_at: '', updated_at: '' },
+        { id: 'plate_void', panel_id: 'panel_1', plate_no: 'E1209-H02-01', host_strain_id: 'h2', host_name: 'H2', host_species: null, block_index: 1, replicate_index: 1, capacity: 4, layout: null, orientation: null, status: 'void', spotted_at: null, read_at: null, notes: null, well_count: 1, assigned_count: 1, read_count: 0, created_at: '', updated_at: '' },
+        { id: 'plate_3', panel_id: 'panel_1', plate_no: 'E1209-H03-01', host_strain_id: 'h3', host_name: 'H3', host_species: null, block_index: 1, replicate_index: 1, capacity: 4, layout: null, orientation: null, status: 'designed', spotted_at: null, read_at: null, notes: null, well_count: 1, assigned_count: 1, read_count: 0, created_at: '', updated_at: '' },
+      ],
+      total: 3,
+    })
+    mockGetMatchingPlate.mockImplementation(async (id: string) => ({
+      success: true,
+      item: {
+        id,
+        panel_id: 'panel_1',
+        plate_no: id,
+        host_strain_id: 'h1',
+        host_name: 'H1',
+        host_species: null,
+        block_index: 1,
+        replicate_index: 1,
+        capacity: 4,
+        layout: { shape: 'square', capacity: 4, points: [] },
+        orientation: null,
+        status: id === 'plate_1' ? 'read' : 'designed',
+        spotted_at: null,
+        read_at: null,
+        notes: null,
+        well_count: 1,
+        assigned_count: 1,
+        read_count: id === 'plate_1' ? 1 : 0,
+        created_at: '',
+        updated_at: '',
+        wells: [{ id: 'w1', plate_id: id, well_label: 'A1', well_index: 0, row: 0, col: 0, pos_x: 0.5, pos_y: 0.5, phage_sample_id: 'p1', phage_name: 'P1', well_status: 'normal', notes: null }],
+        assays: id === 'plate_1' ? [{ id: 'a1', panel_id: 'panel_1', plate_id: 'plate_1', well_label: 'A1', phage_sample_id: 'p1', phage_name: 'P1', host_strain_id: 'h1', host_name: 'H1', host_species: null, assay_type: 'spot', lysis_score: 4, spot_grade: '+++', eop: null, moi: null, replicate_index: 1, assay_date: null, operator: null, notes: null, source_type: 'manual', created_at: '', updated_at: '' }] : [],
+      },
+    }))
+    const wrapper = await mountBoard()
+
+    // 点「未读」筛选：不应包含 plate_void
+    const unreadBtn = wrapper.findAll('.filter-tabs button').find((b) => b.text().trim() === '未读')
+    expect(unreadBtn).toBeTruthy()
+    await unreadBtn!.trigger('click')
+    expect(wrapper.find('[data-testid="plate-item-E1209-H02-01"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="plate-item-E1209-H03-01"]').exists()).toBe(true)
+
+    // 已读板未做任何修改，直接按 Enter 切换下一板：不应重复提交，且应跳过 plate_void 直接进 plate_3
+    await wrapper.get('[data-testid="plate-board"]').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(mockSubmitMatchingPlateReadings).not.toHaveBeenCalled()
+    expect(mockGetMatchingPlate).toHaveBeenLastCalledWith('plate_3')
+    wrapper.unmount()
+  })
 })

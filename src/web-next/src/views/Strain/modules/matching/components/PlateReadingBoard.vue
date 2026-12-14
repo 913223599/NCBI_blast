@@ -54,6 +54,8 @@ const grades = ref<Record<string, SpotGrade>>({})
 /** 本板已有读数的原始等级，用于覆盖前提示冲突 */
 const originalGrades = ref<Record<string, SpotGrade>>({})
 const dirty = ref<Set<string>>(new Set())
+/** 本次会话中尚未提交到后端的本地修改点位 */
+const unsavedLabels = ref<Set<string>>(new Set())
 const activePos = ref(0)
 const brushGrade = ref<SpotGrade>('-')
 const brushArmed = ref(false)
@@ -102,7 +104,7 @@ function gradeClass(grade: SpotGrade): string {
 const filteredPlates = computed(() => {
   if (statusFilter.value === 'all') return plates.value
   if (statusFilter.value === 'read') return plates.value.filter((p) => p.status === 'read')
-  return plates.value.filter((p) => p.status !== 'read')
+  return plates.value.filter((p) => p.status !== 'read' && p.status !== 'void')
 })
 
 const platePoints = computed<PlatePoint[]>(() =>
@@ -287,15 +289,21 @@ const gradeStats = computed(() => {
   return stats
 })
 
-/** 只把已指派噬菌体、且未标记异常的点位纳入录入序列 */
-const navigableOrder = computed(() =>
-  displayOrder.value.filter((idx) => {
+/** 只把已指派噬菌体、且未标记异常的点位纳入录入序列：正面视图遵守 well_index，旋转/镜像时跟随视觉序 */
+const navigableOrder = computed(() => {
+  const baseOrder = isDefaultView.value
+    ? displayPoints.value
+        .map((point, idx) => ({ idx, order: point.index }))
+        .sort((a, b) => a.order - b.order || a.idx - b.idx)
+        .map((item) => item.idx)
+    : displayOrder.value
+  return baseOrder.filter((idx) => {
     const label = displayPoints.value[idx]?.label
     if (!label) return false
     const well = wellByLabel.value.get(label)
     return Boolean(well?.phageId) && (well?.status || 'normal') !== 'void'
   })
-)
+})
 
 const activeRawIndex = computed(() => navigableOrder.value[activePos.value] ?? -1)
 
@@ -308,8 +316,10 @@ const nextPlate = computed<MatchingPlateSummary | null>(() => {
   const idx = list.findIndex((item) => item.id === selectedPlateId.value)
   const ordered = idx >= 0 ? [...list.slice(idx + 1), ...list.slice(0, idx)] : [...list]
   return (
-    ordered.find((item) => item.id !== selectedPlateId.value && item.status !== 'read') ||
-    ordered.find((item) => item.id !== selectedPlateId.value) ||
+    ordered.find(
+      (item) => item.id !== selectedPlateId.value && item.status !== 'read' && item.status !== 'void'
+    ) ||
+    ordered.find((item) => item.id !== selectedPlateId.value && item.status !== 'void') ||
     null
   )
 })
@@ -343,6 +353,9 @@ function setGrade(label: string, grade: SpotGrade): void {
   const next = new Set(dirty.value)
   next.add(label)
   dirty.value = next
+  const nextUnsaved = new Set(unsavedLabels.value)
+  nextUnsaved.add(label)
+  unsavedLabels.value = nextUnsaved
 }
 
 function applyBrush(label: string): void {
@@ -386,12 +399,15 @@ function syncActiveToFirstUnread(): void {
 function fillAll(grade: SpotGrade): void {
   const next = { ...grades.value }
   const touched = new Set(dirty.value)
+  const nextUnsaved = new Set(unsavedLabels.value)
   for (const label of assignedLabels.value) {
     next[label] = grade
     touched.add(label)
+    nextUnsaved.add(label)
   }
   grades.value = next
   dirty.value = touched
+  unsavedLabels.value = nextUnsaved
 }
 
 function resetBoardDraft(): void {
@@ -418,6 +434,7 @@ function loadGradesFromAssays(): void {
   grades.value = next
   originalGrades.value = originals
   dirty.value = touched
+  unsavedLabels.value = new Set()
 }
 
 async function loadPlates(): Promise<void> {
@@ -475,8 +492,8 @@ async function goNextPlate(): Promise<void> {
     appStore.showNotification('已经是最后一块实验板了', 'info')
     return
   }
-  // 本板还有未提交的改动时先保存，再进入下一板，避免「填完按回车，读数丢了」
-  const hasPending = assignedLabels.value.some((label) => dirty.value.has(label))
+  // 本板还有未提交的本地改动时先保存，再进入下一板，避免「填完按回车，读数丢了」与已读板重复 POST
+  const hasPending = assignedLabels.value.some((label) => unsavedLabels.value.has(label))
   if (hasPending) {
     const saved = await submitReadings()
     if (!saved) return
