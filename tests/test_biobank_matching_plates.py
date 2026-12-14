@@ -20,8 +20,8 @@ pytestmark = pytest.mark.offline
 
 def _square_layout(count: int, rows: Optional[int] = None, cols: Optional[int] = None) -> Dict[str, Any]:
     """生成方皿布局（与前端 plateLayout.generateSquareLayout 同构）。"""
-    side_cols = cols or int(math.ceil(math.sqrt(count)))
-    side_rows = rows or int(math.ceil(count / side_cols))
+    side_cols = cols or math.ceil(math.sqrt(count))
+    side_rows = rows or math.ceil(count / side_cols)
     points: List[Dict[str, Any]] = []
     for row in range(side_rows):
         for col in range(side_cols):
@@ -897,7 +897,9 @@ def test_plate_readings_persist_halo_turbid_timepoint_and_expose_in_matrix(tmp_p
             },
         ],
     )
-    assays = {a["well_label"]: a for a in store.get_plate(plate_id)["assays"]}
+    plate_after = store.get_plate(plate_id)
+    assert plate_after is not None
+    assays = {a["well_label"]: a for a in plate_after["assays"]}
     assert assays["A1"]["condition"]["has_halo"] is True
     assert assays["A1"]["condition"]["is_turbid"] is True
     assert assays["A1"]["condition"]["read_timepoint"] == "48h"
@@ -908,7 +910,9 @@ def test_plate_readings_persist_halo_turbid_timepoint_and_expose_in_matrix(tmp_p
 
     # 仅改等级再提交时，不应把旧备注抹空
     submit_readings(store, plate_id, [{"well_label": "A1", "spot_grade": "CL", "has_halo": True, "is_turbid": False}])
-    re_a1 = {a["well_label"]: a for a in store.get_plate(plate_id)["assays"]}["A1"]
+    plate_re = store.get_plate(plate_id)
+    assert plate_re is not None
+    re_a1 = {a["well_label"]: a for a in plate_re["assays"]}["A1"]
     assert re_a1["notes"] == "人工原始备注"
     assert re_a1["condition"]["has_halo"] is True
     assert re_a1["condition"].get("is_turbid") is False

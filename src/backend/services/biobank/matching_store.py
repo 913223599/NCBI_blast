@@ -247,7 +247,7 @@ class MatchingStore:
             "updated_at": row["updated_at"],
         }
         if assay_count is not None:
-            result["assay_count"] = int(assay_count)
+            result["assay_count"] = assay_count
         return result
 
     _ACTIVE_ASSAY_SQL = (
@@ -433,7 +433,7 @@ class MatchingStore:
 
     @staticmethod
     def _emit_assays_upsert_in_tx(conn: sqlite3.Connection, assay_ids: Sequence[str]) -> List[str]:
-        cleaned = [str(aid).strip() for aid in assay_ids if str(aid or "").strip()]
+        cleaned = [aid.strip() for aid in assay_ids if aid and aid.strip()]
         if not cleaned:
             return []
         from src.backend.services.cloud_db import write_hooks
@@ -455,7 +455,7 @@ class MatchingStore:
         conn: sqlite3.Connection,
         plate_ids: Sequence[str],
     ) -> List[str]:
-        cleaned = [str(pid).strip() for pid in plate_ids if str(pid or "").strip()]
+        cleaned = [pid.strip() for pid in plate_ids if pid and pid.strip()]
         if not cleaned:
             return []
         from src.backend.services.cloud_db import write_hooks
@@ -1047,15 +1047,15 @@ class MatchingStore:
             ("a.source_type = ?", source_type),
         )
         for sql_frag, val in filters:
-            if val is not None and str(val).strip() != "":
+            if val is not None and val.strip() != "":
                 clauses.append(sql_frag)
-                params.append(str(val).strip())
+                params.append(val.strip())
 
         if not include_void_plates:
             clauses.append(self._ACTIVE_ASSAY_SQL)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(max(1, int(limit)))
+        params.append(max(1, limit))
 
         with closing(self._connect()) as conn:
             rows = conn.execute(
@@ -1311,7 +1311,7 @@ class MatchingStore:
 
     def get_record_names_by_ids(self, record_ids: Sequence[str]) -> Dict[str, str]:
         """批量查询 records 表中的展示名称。"""
-        cleaned = sorted({str(rid).strip() for rid in record_ids if rid and str(rid).strip()})
+        cleaned = sorted({rid.strip() for rid in record_ids if rid and rid.strip()})
         if not cleaned:
             return {}
         out: Dict[str, str] = {}
@@ -1600,7 +1600,7 @@ class MatchingStore:
     @staticmethod
     def _fetch_record_rows(conn: sqlite3.Connection, record_ids: Sequence[str]) -> Dict[str, sqlite3.Row]:
         """批量读取 records 展示字段，供裂解关联补全对端名称与物种。"""
-        cleaned = sorted({str(rid).strip() for rid in record_ids if rid and str(rid).strip()})
+        cleaned = sorted({rid.strip() for rid in record_ids if rid and rid.strip()})
         out: Dict[str, sqlite3.Row] = {}
         for idx in range(0, len(cleaned), 500):
             chunk = cleaned[idx : idx + 500]
@@ -1692,7 +1692,7 @@ class MatchingStore:
 
     def list_lysis_links(self, record_id: str) -> Dict[str, Any]:
         """查询某记录的双向裂解关联：它裂解了哪些菌株 / 被哪些噬菌体裂解。"""
-        rid = str(record_id or "").strip()
+        rid = (record_id or "").strip()
         if not rid:
             raise ValueError("缺少记录 ID (record_id)")
 
@@ -2060,7 +2060,7 @@ class MatchingStore:
 
     def delete_lysis_link(self, assay_id: str) -> bool:
         """解除一条裂解关联；同一 phage+host 对的复孔测定一并清理。"""
-        aid = str(assay_id or "").strip()
+        aid = (assay_id or "").strip()
         if not aid:
             return False
 
@@ -2128,14 +2128,14 @@ class MatchingStore:
         for row in rows:
             if panel_scope and row["panel_id"] != panel_scope:
                 continue
-            if str(sample_type or "").strip().lower() == "phage":
+            if (sample_type or "").strip().lower() == "phage":
                 pid = str(row["phage_sample_id"] or "").strip()
                 p_name = str(row["phage_name"] or "").strip().lower()
                 is_unlinked = (not pid) or pid.startswith("ext:") or (pid not in valid_ids)
                 matches_target = (
                     p_name == norm_name
                     or pid == f"ext:{name}"
-                    or (explicit_ext_id and pid == str(explicit_ext_id))
+                    or (explicit_ext_id and pid == explicit_ext_id)
                     or pid.lower() == norm_name
                 )
                 if is_unlinked and matches_target:

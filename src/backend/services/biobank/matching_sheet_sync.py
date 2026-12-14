@@ -274,7 +274,7 @@ def _load_genus_classification_index(db_path: Path | str) -> Dict[str, Any]:
 
 
 def _sanitize_excel_sheet_prefix(text: str) -> str:
-    cleaned = _EXCEL_INVALID_SHEET_CHARS_RE.sub("", str(text or "")).strip()
+    cleaned = _EXCEL_INVALID_SHEET_CHARS_RE.sub("", text or "").strip()
     max_prefix = 31 - len(MATCHING_DETAIL_SUFFIX)
     return cleaned[:max_prefix].strip()
 
@@ -282,7 +282,7 @@ def _sanitize_excel_sheet_prefix(text: str) -> str:
 def format_species_sheet_names(sheet_prefix: str) -> Tuple[str, str]:
     """生成不超过 Excel 31 字符限制的 `<前缀>-明细` 与 `<前缀>-矩阵` 名称。"""
     max_prefix = 31 - max(len(MATCHING_DETAIL_SUFFIX), len(MATCHING_MATRIX_SUFFIX))
-    prefix = _EXCEL_INVALID_SHEET_CHARS_RE.sub("", str(sheet_prefix or "")).strip()[:max_prefix].strip()
+    prefix = _EXCEL_INVALID_SHEET_CHARS_RE.sub("", sheet_prefix or "").strip()[:max_prefix].strip()
     if not prefix:
         prefix = "未分类"
     return f"{prefix}{MATCHING_DETAIL_SUFFIX}", f"{prefix}{MATCHING_MATRIX_SUFFIX}"
@@ -650,7 +650,7 @@ def build_matching_export_tables(
         scope=scope,
     )
     return {
-        "split_by_species": bool(split_by_species),
+        "split_by_species": split_by_species,
         "detail_headers": list(MATCHING_DETAIL_HEADERS),
         "detail_rows": detail_rows,
         "normalized_rows": normalized_rows,
@@ -804,8 +804,8 @@ def _ensure_remote_sheet(
 
     create_res = db.create_sheet(
         sheet_name,
-        row_count=max(100, int(min_rows)),
-        col_count=max(20, int(min_cols)),
+        row_count=max(100, min_rows),
+        col_count=max(20, min_cols),
     )
     if not create_res.ok:
         raise RuntimeError(create_res.error or f"在远端文档创建工作表「{sheet_name}」失败")
@@ -863,7 +863,7 @@ def _sync_sheet_grid_diff(
     for r_idx, row in enumerate(grid):
         old_row = old_grid[r_idx] if r_idx < len(old_grid) else []
         for c_idx, val in enumerate(row):
-            new_text = "" if val is None else str(val)
+            new_text = "" if val is None else val
             old_raw = old_row[c_idx] if c_idx < len(old_row) else ""
             old_text = "" if old_raw is None else str(old_raw)
             if new_text != old_text:
@@ -1033,7 +1033,7 @@ def _build_allowed_matching_sheets(
 
 
 def _is_candidate_remote_detail_sheet(title: str) -> bool:
-    clean = str(title or "").strip()
+    clean = (title or "").strip()
     if not clean:
         return False
     if is_summary_sheet_title(clean) or is_matching_matrix_sheet_title(clean):
@@ -1575,7 +1575,7 @@ def push_matching_to_remote(
         "conflict": False,
         "connector_id": connector_id,
         "run_id": run_id,
-        "split_by_species": bool(split_by_species),
+        "split_by_species": split_by_species,
         "detail_sheet_name": effective_sheet_id,
         "matrix_sheet_name": matrix_names[0] if matrix_names else None,
         "detail_sheet_names": detail_names,
@@ -1599,7 +1599,7 @@ def push_matching_to_remote(
         "matrix_updated_cells": matrix_stats["updated_cells"],
         "skipped_unchanged_cells": skipped_unchanged,
         "cleared_ranges": cleared_ranges,
-        "force_overwritten": bool(force_overwrite),
+        "force_overwritten": force_overwrite,
         "fingerprint": fingerprint,
         "message": _build_remote_push_summary_message(
             int(tables["assay_count"]),

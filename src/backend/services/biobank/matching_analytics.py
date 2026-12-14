@@ -64,7 +64,7 @@ def normalize_spot_grade_and_score(
     lysis_score: Any = None,
 ) -> Tuple[Optional[str], int]:
     """规范化点滴法等级并推导裂解分；显式传入有效 lysis_score 时优先保留。"""
-    cleaned_grade = str(spot_grade).strip() if spot_grade is not None and str(spot_grade).strip() else None
+    cleaned_grade = spot_grade.strip() if spot_grade is not None and spot_grade.strip() else None
     if cleaned_grade is not None and cleaned_grade.upper() == "CL":
         cleaned_grade = "CL"
 
@@ -483,7 +483,7 @@ def build_matching_matrix(
         col_groups = [item[2] for item in columns]
     row_labels = [pid_to_label[pid] for pid in row_ids]
     row_index = {pid: idx for idx, pid in enumerate(row_ids)}
-    col_index = {str(label).strip(): idx for idx, label in enumerate(col_labels)}
+    col_index = {label.strip(): idx for idx, label in enumerate(col_labels)}
 
     buckets: List[List[List[Dict[str, Any]]]] = [[[] for _ in col_labels] for _ in row_ids]
     for assay in filtered:
@@ -746,7 +746,7 @@ def _split_species_filters(
     if not host_species:
         return []
     if not isinstance(host_species, str):
-        return [str(item).strip() for item in host_species if str(item or "").strip()]
+        return [item.strip() for item in host_species if item and item.strip()]
     text = host_species.strip()
     if not text:
         return []
@@ -759,7 +759,7 @@ def _split_species_filters(
             pass
     if known_species and any(sp.lower() == text.lower() for sp in known_species):
         return [text]
-    parts = [str(item).strip() for item in text.split(",")]
+    parts = [item.strip() for item in text.split(",")]
     return [item for item in parts if item]
 
 
