@@ -1442,4 +1442,131 @@ def test_ensure_remote_matching_columns_adds_missing_headers_without_touching_da
     assert set(res2["skipped_sheets"]) == {"HJBV-明细", "SMBS-明细"}
 
 
+def test_online_matching_sync_keeps_distinct_dates_as_separate_assays_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    """同一对(噬菌体, 宿主菌)不同测定日期与同日复测均分开存为独立测定记录，二次同步严格零更新。"""
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    db_mgr = StrainDBManager(db_path)
+    db_mgr.save_records_batch(
+        [
+            {"id": "rec_p4", "name": "Phage 4", "sampleCode": "SMPS0004", "sampleType": "Phage"},
+            {"id": "rec_p2", "name": "Phage 2", "sampleCode": "SMPS0002", "sampleType": "Phage"},
+            {
+                "id": "rec_h8",
+                "name": "Host 8",
+                "sampleCode": "SMBS0008",
+                "sampleType": "Bacteria",
+                "species": "Vibrio",
+            },
+            {
+                "id": "rec_h9",
+                "name": "Host 9",
+                "sampleCode": "SMBS0009",
+                "sampleType": "Bacteria",
+                "species": "Vibrio",
+            },
+        ]
+    )
+
+    csv_path = tmp_path / "matching_multi_date.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                "噬菌体编号,宿主菌编号,宿主物种,点斑分级,裂解评分,复孔序,测定日期,备注",
+                "SMPS0004,SMBS0008,Vibrio,++,3,1,2026-12-07,首轮测定",
+                "SMPS0004,SMBS0008,Vibrio,-,0,1,2026-12-10,次轮复测阴性",
+                "SMPS0004,SMBS0008,Vibrio,+,1,1,2026-12-10,次轮同日二次复测",
+                "SMPS0002,SMBS0009,Vibrio,+++,4,1,2026-12-07,单日对照",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins"),
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    conn_cfg = pipeline.create_connector(
+        {
+            "plugin_id": "local_file_sync",
+            "name": "多日期配型表",
+            "target_type": "matching_assays",
+            "config": {"path": str(csv_path)},
+        }
+    )
+
+    # 1. 首次同步：4 行全部独立建档，互不覆盖
+    run1 = pipeline.commit_sync(conn_cfg["id"], conflict_strategy="overwrite_remote")
+    assert run1["inserted_count"] == 4
+    assert run1["updated_count"] == 0
+
+    store = MatchingStore(db_path=db_path)
+    assays1 = store.list_assays()
+    assert len(assays1) == 4
+    pair4_8 = [a for a in assays1 if a["phage_sample_id"] == "rec_p4" and a["host_strain_id"] == "rec_h8"]
+    assert len(pair4_8) == 3
+    assert sorted((a["assay_date"], a["lysis_score"], a["notes"]) for a in pair4_8) == [
+        ("2026-12-07", 3, "首轮测定"),
+        ("2026-12-10", 0, "次轮复测阴性"),
+        ("2026-12-10", 1, "次轮同日二次复测"),
+    ]
+    single_row = [a for a in assays1 if a["phage_sample_id"] == "rec_p2"][0]
+    # 单日期记录保持原有兼容键，不触发老数据迁移
+    assert single_row["external_row_key"] == f"{conn_cfg['id']}::SMPS0002::SMBS0009"
+
+    # 2. 二次同步：严格幂等，0 新增 0 更新 4 跳过
+    run2 = pipeline.commit_sync(
+        conn_cfg["id"],
+        conflict_strategy="overwrite_remote",
+        skip_unchanged_rows=True,
+    )
+    assert run2["inserted_count"] == 0
+    assert run2["updated_count"] == 0
+    assert run2["skipped_count"] == 4
+
+    # 3. 为单日期对照追加新日期记录：旧记录 0 更新，新日期独立新增 1 条
+    csv_path.write_text(
+        "\n".join(
+            [
+                "噬菌体编号,宿主菌编号,宿主物种,点斑分级,裂解评分,复孔序,测定日期,备注",
+                "SMPS0004,SMBS0008,Vibrio,++,3,1,2026-12-07,首轮测定",
+                "SMPS0004,SMBS0008,Vibrio,-,0,1,2026-12-10,次轮复测阴性",
+                "SMPS0004,SMBS0008,Vibrio,+,1,1,2026-12-10,次轮同日二次复测",
+                "SMPS0002,SMBS0009,Vibrio,+++,4,1,2026-12-07,单日对照",
+                "SMPS0002,SMBS0009,Vibrio,++,3,1,2026-12-12,二次复测",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    run3 = pipeline.commit_sync(
+        conn_cfg["id"],
+        conflict_strategy="overwrite_remote",
+        skip_unchanged_rows=True,
+    )
+    assert run3["inserted_count"] == 1
+    assert run3["updated_count"] == 0
+    assert run3["skipped_count"] == 4
+    assert len(store.list_assays()) == 5
+
+    # 4. 第四次同步：5 条全部跳过
+    run4 = pipeline.commit_sync(
+        conn_cfg["id"],
+        conflict_strategy="overwrite_remote",
+        skip_unchanged_rows=True,
+    )
+    assert run4["inserted_count"] == 0
+    assert run4["updated_count"] == 0
+    assert run4["skipped_count"] == 5
+
+
+
 

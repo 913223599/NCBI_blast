@@ -14,6 +14,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import re
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -227,6 +228,79 @@ def _supports_kwarg(fn: Any, kwarg_name: str) -> bool:
     return False
 
 
+_ASSAY_DATE_PREFIX_RE = re.compile(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})")
+
+
+def _normalize_assay_date_key(raw_date: Any) -> str:
+    """将测定日期归一化为 YYYY-MM-DD 键；无法解析但非空时保留去空白原文。"""
+    text = str(raw_date or "").strip()
+    if not text:
+        return ""
+    match = _ASSAY_DATE_PREFIX_RE.match(text)
+    if match:
+        year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            return f"{year:04d}-{month:02d}-{day:02d}"
+    return text
+
+
+def _assign_dated_external_row_keys(normalized: List[Dict[str, Any]]) -> None:
+    """为同一 (scope, phage, host, rep) 的多日期或同日多条测定分配稳定唯一键。
+
+    兼容策略：
+    - 仅出现 1 次的组合保持原基础键（零冗余更新存量单日期老记录）；
+    - 出现多次时按 (标准化日期, 原行序) 排序：最早一条沿用基础兼容键，
+      后续不同日期附加 `::date=YYYY-MM-DD`，同日多条依次追加 `#2`/`#3`。
+    """
+    groups: Dict[str, List[int]] = {}
+    for idx, row in enumerate(normalized):
+        raw_key = str(row.get("external_row_key") or "").strip()
+        if not raw_key:
+            continue
+        base_key = raw_key.split("::date=", 1)[0].split("::row=", 1)[0]
+        groups.setdefault(base_key, []).append(idx)
+
+    for base_key, indices in groups.items():
+        if len(indices) <= 1:
+            normalized[indices[0]]["external_row_key"] = base_key
+            continue
+
+        ordered = sorted(
+            indices,
+            key=lambda i: (
+                _normalize_assay_date_key(normalized[i].get("assay_date")) or "9999-99-99",
+                i,
+            ),
+        )
+        used_keys: set[str] = set()
+        date_counts: Dict[str, int] = {}
+        for pos, row_idx in enumerate(ordered):
+            norm_date = _normalize_assay_date_key(normalized[row_idx].get("assay_date"))
+            seq_in_date = date_counts.get(norm_date, 0) + 1
+            date_counts[norm_date] = seq_in_date
+
+            if pos == 0:
+                candidate = base_key
+            elif norm_date:
+                candidate = (
+                    f"{base_key}::date={norm_date}"
+                    if seq_in_date == 1
+                    else f"{base_key}::date={norm_date}#{seq_in_date}"
+                )
+            else:
+                candidate = f"{base_key}::row={pos + 1}"
+
+            while candidate in used_keys:
+                seq_in_date += 1
+                candidate = (
+                    f"{base_key}::date={norm_date}#{seq_in_date}"
+                    if norm_date
+                    else f"{base_key}::row={pos + 1}#{seq_in_date}"
+                )
+            used_keys.add(candidate)
+            normalized[row_idx]["external_row_key"] = candidate
+
+
 def _normalize_assay_long_rows(
     dataset: TabularDataset,
     mapping: Optional[Dict[str, Any]],
@@ -312,6 +386,7 @@ def _normalize_assay_long_rows(
                 "external_row_key": ext_key,
             }
         )
+    _assign_dated_external_row_keys(normalized)
     return normalized
 
 
@@ -904,27 +979,20 @@ class BiobankSyncPipeline:
         items, counts, _changed_ids = self._classify_assay_diff_detailed(conn, rows, panel_id)
         return items, counts
 
-    def _classify_assay_diff_detailed(
-        self,
-        conn: sqlite3.Connection,
-        rows: List[Dict[str, Any]],
-        panel_id: Optional[str],
-    ) -> Tuple[List[Tuple[str, Optional[str], Dict[str, Any]]], Dict[str, int], set[str]]:
-        """比对在线表行与本地测定：优先按 external_row_key，其次按「面板 + 噬菌体 + 宿主 + 复孔」，
-        返回差异清单、计数摘要及真正存在字段变动的测定 ID 集合。"""
-        sample_lookup, species_by_id = self._lookup_sample_ids_and_species(conn)
-        panel_lookup: Dict[str, str] = {}
-        for panel_row in conn.execute("SELECT id, name FROM matching_panels").fetchall():
-            if panel_row["name"]:
-                panel_lookup[str(panel_row["name"]).strip()] = str(panel_row["id"])
+    @staticmethod
+    def _build_assay_match_indexes(conn: sqlite3.Connection) -> Dict[str, Any]:
+        """构建有效测定记录的 external_row_key / 面板 / 全局（含按日期细分）匹配索引。"""
+        by_ext: Dict[str, List[sqlite3.Row]] = {}
+        by_panel_ids: Dict[Tuple[str, str, str, int], sqlite3.Row] = {}
+        by_panel_names: Dict[Tuple[str, str, str, int], sqlite3.Row] = {}
+        by_ids_global: Dict[Tuple[str, str, int], sqlite3.Row] = {}
+        by_panel_ids_dated: Dict[Tuple[str, str, str, int, str], List[sqlite3.Row]] = {}
+        by_panel_names_dated: Dict[Tuple[str, str, str, int, str], List[sqlite3.Row]] = {}
+        by_ids_global_dated: Dict[Tuple[str, str, int, str], List[sqlite3.Row]] = {}
+        ambig_panel_ids: set[Tuple[str, str, str, int]] = set()
+        ambig_panel_names: set[Tuple[str, str, str, int]] = set()
+        ambig_ids_global: set[Tuple[str, str, int]] = set()
 
-        existing_by_ext: Dict[str, sqlite3.Row] = {}
-        existing_by_panel_ids: Dict[Tuple[str, str, str, int], sqlite3.Row] = {}
-        existing_by_panel_names: Dict[Tuple[str, str, str, int], sqlite3.Row] = {}
-        existing_by_ids_global: Dict[Tuple[str, str, int], sqlite3.Row] = {}
-        ambiguous_panel_ids: set[Tuple[str, str, str, int]] = set()
-        ambiguous_panel_names: set[Tuple[str, str, str, int]] = set()
-        ambiguous_ids_global: set[Tuple[str, str, int]] = set()
         active_assays = conn.execute(
             """
             SELECT a.* FROM phage_host_assays a
@@ -939,33 +1007,160 @@ class BiobankSyncPipeline:
         ).fetchall()
         for rec in active_assays:
             if rec["external_row_key"]:
-                existing_by_ext[str(rec["external_row_key"])] = rec
+                by_ext.setdefault(str(rec["external_row_key"]), []).append(rec)
             rec_panel = str(rec["panel_id"] or "")
             rep = int(rec["replicate_index"] or 1)
+            rec_date = _normalize_assay_date_key(rec["assay_date"])
             pid_raw = str(rec["phage_sample_id"] or "").strip().lower()
             hid_raw = str(rec["host_strain_id"] or "").strip().lower()
             p_name = str(rec["phage_name"] or "").strip().lower() or pid_raw
             h_name = str(rec["host_name"] or "").strip().lower()
             if pid_raw and hid_raw:
                 global_key = (pid_raw, hid_raw, rep)
-                if global_key in existing_by_ids_global:
-                    ambiguous_ids_global.add(global_key)
+                if global_key in by_ids_global:
+                    ambig_ids_global.add(global_key)
                 else:
-                    existing_by_ids_global[global_key] = rec
-            for index, ambiguous, phage_key, host_key in (
-                (existing_by_panel_ids, ambiguous_panel_ids, pid_raw, hid_raw),
-                (existing_by_panel_names, ambiguous_panel_names, p_name, h_name),
+                    by_ids_global[global_key] = rec
+                if rec_date:
+                    by_ids_global_dated.setdefault((pid_raw, hid_raw, rep, rec_date), []).append(rec)
+            for idx_map, ambig_set, dated_map, pk, hk in (
+                (by_panel_ids, ambig_panel_ids, by_panel_ids_dated, pid_raw, hid_raw),
+                (by_panel_names, ambig_panel_names, by_panel_names_dated, p_name, h_name),
             ):
-                if not phage_key or not host_key:
+                if not pk or not hk:
                     continue
-                pair_key = (rec_panel, phage_key, host_key, rep)
-                if pair_key in index:
-                    ambiguous.add(pair_key)
+                pair_key = (rec_panel, pk, hk, rep)
+                if pair_key in idx_map:
+                    ambig_set.add(pair_key)
                 else:
-                    index[pair_key] = rec
+                    idx_map[pair_key] = rec
+                if rec_date:
+                    dated_map.setdefault((rec_panel, pk, hk, rep, rec_date), []).append(rec)
 
+        return {
+            "by_ext": by_ext,
+            "by_panel_ids": by_panel_ids,
+            "by_panel_names": by_panel_names,
+            "by_ids_global": by_ids_global,
+            "by_panel_ids_dated": by_panel_ids_dated,
+            "by_panel_names_dated": by_panel_names_dated,
+            "by_ids_global_dated": by_ids_global_dated,
+            "ambig_panel_ids": ambig_panel_ids,
+            "ambig_panel_names": ambig_panel_names,
+            "ambig_ids_global": ambig_ids_global,
+        }
+
+    @staticmethod
+    def _pick_unclaimed_row(
+        candidates: Sequence[sqlite3.Row],
+        claimed_ids: set[str],
+        row_date: str,
+    ) -> Optional[sqlite3.Row]:
+        unclaimed = [c for c in candidates if str(c["id"]) not in claimed_ids]
+        if not unclaimed:
+            return None
+        if row_date:
+            same_date = [c for c in unclaimed if _normalize_assay_date_key(c["assay_date"]) == row_date]
+            if same_date:
+                return same_date[0]
+        return unclaimed[0]
+
+    @classmethod
+    def _resolve_matched_assay_row(
+        cls,
+        row: Dict[str, Any],
+        *,
+        indexes: Dict[str, Any],
+        claimed_local_ids: set[str],
+        resolved_pid: str,
+        resolved_hid: str,
+        row_panel: str,
+    ) -> Tuple[Optional[sqlite3.Row], bool]:
+        """解析单条远端测定行对应的本地记录，返回 (matched_row, is_ambiguous)。"""
+        ext_key = str(row.get("external_row_key") or "")
+        row_date = _normalize_assay_date_key(row.get("assay_date"))
+        is_multi_dated_key = "::date=" in ext_key or "::row=" in ext_key
+
+        ext_hit = cls._pick_unclaimed_row(indexes["by_ext"].get(ext_key, ()), claimed_local_ids, row_date)
+        if ext_hit is not None:
+            return ext_hit, False
+
+        rep_idx = int(row.get("replicate_index") or 1)
+        pid_low = resolved_pid.lower()
+        hid_low = resolved_hid.lower()
+        p_name = str(row.get("phage_name") or "").strip().lower()
+        h_name = str(row.get("host_name") or "").strip().lower()
+
+        # 多日期/同日复测衍生键（::date= / ::row=）只按同日期精确索引认领未占位记录，绝不跨日期覆盖老记录
+        if is_multi_dated_key:
+            if not row_date:
+                return None, False
+            if row_panel:
+                for dated_map, pk, hk in (
+                    (indexes["by_panel_ids_dated"], pid_low, hid_low),
+                    (indexes["by_panel_names_dated"], p_name, h_name),
+                ):
+                    if not pk or not hk:
+                        continue
+                    hit = cls._pick_unclaimed_row(
+                        dated_map.get((row_panel, pk, hk, rep_idx, row_date), ()),
+                        claimed_local_ids,
+                        row_date,
+                    )
+                    if hit is not None:
+                        return hit, False
+            elif pid_low and hid_low:
+                hit = cls._pick_unclaimed_row(
+                    indexes["by_ids_global_dated"].get((pid_low, hid_low, rep_idx, row_date), ()),
+                    claimed_local_ids,
+                    row_date,
+                )
+                if hit is not None:
+                    return hit, False
+            return None, False
+
+        if row_panel:
+            for idx_map, ambig_set, pk, hk in (
+                (indexes["by_panel_ids"], indexes["ambig_panel_ids"], pid_low, hid_low),
+                (indexes["by_panel_names"], indexes["ambig_panel_names"], p_name, h_name),
+            ):
+                if not pk or not hk:
+                    continue
+                pair_key = (row_panel, pk, hk, rep_idx)
+                if pair_key in ambig_set:
+                    return None, True
+                candidate = idx_map.get(pair_key)
+                if candidate is not None and str(candidate["id"]) not in claimed_local_ids:
+                    return candidate, False
+            return None, False
+
+        if pid_low and hid_low:
+            ids_key = (pid_low, hid_low, rep_idx)
+            if ids_key in indexes["ambig_ids_global"]:
+                return None, True
+            candidate = indexes["by_ids_global"].get(ids_key)
+            if candidate is not None and str(candidate["id"]) not in claimed_local_ids:
+                return candidate, False
+        return None, False
+
+    def _classify_assay_diff_detailed(
+        self,
+        conn: sqlite3.Connection,
+        rows: List[Dict[str, Any]],
+        panel_id: Optional[str],
+    ) -> Tuple[List[Tuple[str, Optional[str], Dict[str, Any]]], Dict[str, int], set[str]]:
+        """比对在线表行与本地测定：优先按 external_row_key，其次按「面板 + 噬菌体 + 宿主 + 复孔」，
+        返回差异清单、计数摘要及真正存在字段变动的测定 ID 集合。"""
+        sample_lookup, species_by_id = self._lookup_sample_ids_and_species(conn)
+        panel_lookup: Dict[str, str] = {}
+        for panel_row in conn.execute("SELECT id, name FROM matching_panels").fetchall():
+            if panel_row["name"]:
+                panel_lookup[str(panel_row["name"]).strip()] = str(panel_row["id"])
+
+        indexes = self._build_assay_match_indexes(conn)
         items: List[Tuple[str, Optional[str], Dict[str, Any]]] = []
         changed_ids: set[str] = set()
+        claimed_local_ids: set[str] = set()
         counts = {
             "new": 0,
             "update": 0,
@@ -976,7 +1171,6 @@ class BiobankSyncPipeline:
             "ambiguous_duplicate": 0,
         }
         for row in rows:
-            ext_key = str(row.get("external_row_key") or "")
             p_code = str(row.get("phage_code") or "").strip().lower()
             p_name = str(row.get("phage_name") or "").strip().lower()
             h_code = str(row.get("host_code") or "").strip().lower()
@@ -984,37 +1178,16 @@ class BiobankSyncPipeline:
             resolved_pid = sample_lookup.get(p_code) or sample_lookup.get(p_name) or ""
             resolved_hid = sample_lookup.get(h_code) or sample_lookup.get(h_name) or ""
             resolved_species = species_by_id.get(resolved_hid) if resolved_hid else None
+            row_panel = str(panel_id or "").strip() or panel_lookup.get(str(row.get("panel_name") or "").strip(), "")
 
-            matched_row = existing_by_ext.get(ext_key)
-            ambiguous = False
-            if matched_row is None:
-                rep_idx = int(row.get("replicate_index") or 1)
-                row_panel = str(panel_id or "").strip()
-                if not row_panel:
-                    row_panel = panel_lookup.get(str(row.get("panel_name") or "").strip(), "")
-                # 面板内匹配：实体 ID 优先、名称兜底，不跨实验
-                ids_key = (resolved_pid.lower(), resolved_hid.lower(), rep_idx)
-                if row_panel:
-                    for index, ambiguous_set, phage_key, host_key in (
-                        (existing_by_panel_ids, ambiguous_panel_ids, resolved_pid.lower(), resolved_hid.lower()),
-                        (existing_by_panel_names, ambiguous_panel_names, p_name, h_name),
-                    ):
-                        if not phage_key or not host_key:
-                            continue
-                        pair_key = (row_panel, phage_key, host_key, rep_idx)
-                        if pair_key in ambiguous_set:
-                            ambiguous = True
-                            break
-                        candidate = index.get(pair_key)
-                        if candidate is not None:
-                            matched_row = candidate
-                            break
-                elif ids_key[0] and ids_key[1]:
-                    # 未指定实验时只能用实体 ID 强匹配，避免按名称跨实验误覆盖
-                    if ids_key in ambiguous_ids_global:
-                        ambiguous = True
-                    else:
-                        matched_row = existing_by_ids_global.get(ids_key)
+            matched_row, ambiguous = self._resolve_matched_assay_row(
+                row,
+                indexes=indexes,
+                claimed_local_ids=claimed_local_ids,
+                resolved_pid=resolved_pid,
+                resolved_hid=resolved_hid,
+                row_panel=row_panel,
+            )
             if ambiguous:
                 counts["ambiguous_duplicate"] += 1
                 counts["skip"] += 1
@@ -1022,6 +1195,7 @@ class BiobankSyncPipeline:
                 continue
             if matched_row is not None:
                 matched_id = str(matched_row["id"])
+                claimed_local_ids.add(matched_id)
                 counts["conflict"] += 1
                 if self._is_assay_row_changed(
                     matched_row,

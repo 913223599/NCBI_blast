@@ -346,7 +346,7 @@ def _assay_sort_key(
     item: Mapping[str, Any],
     rec_map: Mapping[str, Mapping[str, str]],
     token_map: Mapping[str, Mapping[str, str]],
-) -> Tuple[str, str, int, str]:
+) -> Tuple[str, str, str, int, str]:
     p_info = _resolve_record_info(
         str(item.get("phage_sample_id") or "").strip(),
         item.get("phage_name"),
@@ -361,7 +361,13 @@ def _assay_sort_key(
     )
     p_tok = p_info.get("sample_code") or str(item.get("phage_name") or item.get("phage_sample_id") or "")
     h_tok = h_info.get("sample_code") or str(item.get("host_name") or "")
-    return (p_tok, h_tok, int(item.get("replicate_index") or 1), str(item.get("id") or ""))
+    return (
+        p_tok,
+        h_tok,
+        str(item.get("assay_date") or "").strip(),
+        int(item.get("replicate_index") or 1),
+        str(item.get("id") or ""),
+    )
 
 
 def _format_single_detail_row(
@@ -1052,7 +1058,7 @@ def _collect_remote_detail_snapshots(
     candidate_max_cols: int,
 ) -> Tuple[Dict[str, Dict[str, Any]], List[str], List[Dict[str, Any]]]:
     """读取远端所有配型明细表并归一化合并，返回 (prefetched_lives, 明细表名列表, merged_normalized)。"""
-    from .sync_pipeline import _normalize_assay_long_rows
+    from .sync_pipeline import _assign_dated_external_row_keys, _normalize_assay_long_rows
 
     prefetched: Dict[str, Dict[str, Any]] = {}
     detail_titles: List[str] = []
@@ -1076,6 +1082,7 @@ def _collect_remote_detail_snapshots(
         dataset = TabularDataset(headers=headers, rows=rows, source_label=title)
         merged_normalized.extend(_normalize_assay_long_rows(dataset, col_mapping, connector_id, panel_id))
 
+    _assign_dated_external_row_keys(merged_normalized)
     return prefetched, detail_titles, merged_normalized
 
 
