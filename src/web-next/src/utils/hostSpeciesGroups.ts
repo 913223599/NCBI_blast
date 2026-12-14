@@ -22,6 +22,16 @@ export function buildSpeciesGroups(
 ): SpeciesGroup[] {
   const genusMap = genera ?? {}
   const countMap = counts ?? {}
+  const fallbackGenusMap = new Map<string, string>()
+  const fallbackCountMap = new Map<string, number>()
+  for (const item of fallback ?? []) {
+    const name = (item.species || '').trim()
+    if (!name) continue
+    if (item.genus_code) fallbackGenusMap.set(name, item.genus_code)
+    if (typeof item.total_hosts === 'number' && Number.isFinite(item.total_hosts)) {
+      fallbackCountMap.set(name, item.total_hosts)
+    }
+  }
   const byCode = new Map<string, SpeciesGroup>()
   const seen = new Set<string>()
 
@@ -36,10 +46,20 @@ export function buildSpeciesGroups(
   }
 
   for (const label of labels) {
-    add(label, genusMap[label] || '其他', Number(countMap[label] ?? 0))
+    const rawCount = countMap[label]
+    const resolvedCount =
+      rawCount !== undefined && Number.isFinite(Number(rawCount))
+        ? Number(rawCount)
+        : (fallbackCountMap.get(label) ?? 0)
+    const resolvedGenus = genusMap[label] || fallbackGenusMap.get(label) || '其他'
+    add(label, resolvedGenus, resolvedCount)
   }
   for (const item of fallback ?? []) {
-    add(item.species, item.genus_code || '其他', Number(item.total_hosts ?? 0))
+    add(
+      item.species,
+      item.genus_code || genusMap[item.species] || '其他',
+      Number(item.total_hosts ?? countMap[item.species] ?? 0)
+    )
   }
 
   const groups = [...byCode.values()]

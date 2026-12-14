@@ -64,21 +64,26 @@ const speciesBreakdown = computed(() => props.coverageReport?.species_breakdown 
 const SPECIES_PILL_COLLAPSE_LIMIT = 8
 const showAllSpeciesPills = ref(false)
 
-const visibleSpeciesBreakdown = computed(() => {
+/** 已选属/种时仅展示筛选范围内的种属，不混入无关资源 */
+const scopedSpeciesBreakdown = computed(() => {
   const list = speciesBreakdown.value
+  if (selectedSpeciesList.value.length === 0) {
+    return list
+  }
+  const selectedSet = new Set(selectedSpeciesList.value)
+  return list.filter((item) => selectedSet.has(item.species))
+})
+
+const visibleSpeciesBreakdown = computed(() => {
+  const list = scopedSpeciesBreakdown.value
   if (showAllSpeciesPills.value || list.length <= SPECIES_PILL_COLLAPSE_LIMIT) {
     return list
   }
-  const head = list.slice(0, SPECIES_PILL_COLLAPSE_LIMIT)
-  const headSet = new Set(head.map((item) => item.species))
-  const selectedExtra = list.filter(
-    (item) => !headSet.has(item.species) && selectedSpeciesList.value.includes(item.species)
-  )
-  return [...head, ...selectedExtra]
+  return list.slice(0, SPECIES_PILL_COLLAPSE_LIMIT)
 })
 
 const hiddenSpeciesPillCount = computed(() =>
-  Math.max(0, speciesBreakdown.value.length - visibleSpeciesBreakdown.value.length)
+  Math.max(0, scopedSpeciesBreakdown.value.length - visibleSpeciesBreakdown.value.length)
 )
 
 const REFRACTORY_AUTO_EXPAND_MAX = 6
@@ -360,9 +365,18 @@ function selectCoverageSpecies(species: string): void {
         <!-- 宿主种属分类速览 -->
         <div v-if="speciesBreakdown.length > 1" class="sub-block" data-testid="coverage-species-chips">
           <div class="sub-header-row">
-            <h5 class="sub-title">按宿主种属切换试算 ({{ speciesBreakdown.length }})</h5>
+            <h5 class="sub-title">
+              按宿主种属切换试算
+              <span class="sub-title-meta">
+                {{
+                  selectedSpeciesList.length > 0
+                    ? `(当前范围 ${scopedSpeciesBreakdown.length} / 共 ${speciesBreakdown.length} 种)`
+                    : `(${speciesBreakdown.length})`
+                }}
+              </span>
+            </h5>
             <button
-              v-if="speciesBreakdown.length > SPECIES_PILL_COLLAPSE_LIMIT"
+              v-if="hiddenSpeciesPillCount > 0 || (showAllSpeciesPills && scopedSpeciesBreakdown.length > SPECIES_PILL_COLLAPSE_LIMIT)"
               type="button"
               class="inline-link-btn"
               data-testid="toggle-species-pills-btn"
@@ -378,7 +392,7 @@ function selectCoverageSpecies(species: string): void {
               :class="{ active: !selectedSpecies }"
               @click="selectCoverageSpecies('')"
             >
-              全部种属
+              {{ selectedSpeciesList.length > 0 ? '重置为全部种属' : '全部种属' }}
             </button>
             <button
               v-for="item in visibleSpeciesBreakdown"

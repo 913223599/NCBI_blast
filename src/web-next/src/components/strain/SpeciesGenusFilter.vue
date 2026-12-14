@@ -30,9 +30,22 @@ const expanded = ref<Set<string>>(new Set())
 
 const selectedSet = computed(() => new Set(props.modelValue))
 
+const selectedHostCount = computed(() => {
+  let sum = 0
+  for (const group of props.groups) {
+    for (const item of group.species) {
+      if (selectedSet.value.has(item.name)) {
+        sum += item.count
+      }
+    }
+  }
+  return sum
+})
+
 const summary = computed(() => {
   if (props.modelValue.length === 0) return `${props.placeholder}（${props.total}）`
-  return `已选 ${props.modelValue.length} 种（${props.total}）`
+  const count = selectedHostCount.value > 0 ? selectedHostCount.value : props.total
+  return `已选 ${props.modelValue.length} 种（${count}）`
 })
 
 function groupState(group: SpeciesGroup): 'all' | 'partial' | 'none' {

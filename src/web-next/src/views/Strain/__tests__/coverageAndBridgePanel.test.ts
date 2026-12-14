@@ -1,7 +1,8 @@
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it } from 'vitest'
-import type { CoverageReportResponse } from '../../../../bridge/domains/biobankMatching'
+import type { CoverageReportResponse } from '../../../bridge/domains/biobankMatching'
+import { buildSpeciesGroups } from '../../../utils/hostSpeciesGroups'
 import CoverageAndBridgePanel from '../modules/matching/components/CoverageAndBridgePanel.vue'
 import type { NormalizedGenomicSample } from '../modules/matching/composables/useMatchingWorkspace'
 
@@ -35,14 +36,16 @@ function buildCoverageReport(): CoverageReportResponse {
 
   const speciesBreakdown = Array.from({ length: 12 }, (_, i) => ({
     species: `测试物种_${i + 1}`,
+    genus_code: i < 8 ? 'HJBV' : 'SMBS',
+    total_phages: 25,
     total_hosts: 10,
-    covered_hosts: 5,
+    covered_hosts_count: 5,
     coverage_pct: 50,
     total_assays: 100,
     positive_assays: 20,
     positive_rate_pct: 20,
-    refractory_count: 5,
   }))
+  const speciesGenera = Object.fromEntries(speciesBreakdown.map((item) => [item.species, item.genus_code]))
 
   const newlyCovered15 = Array.from({ length: 15 }, (_, i) => `HJBV${String(100 + i).padStart(4, '0')}`)
 
@@ -56,6 +59,7 @@ function buildCoverageReport(): CoverageReportResponse {
     positive_assays: 380,
     refractory_hosts: refractoryHosts,
     available_species: speciesBreakdown.map((s) => s.species),
+    species_genera: speciesGenera,
     species_breakdown: speciesBreakdown,
     recommended_set: [
       {
@@ -174,5 +178,55 @@ describe('CoverageAndBridgePanel 整理收纳与按需展开', () => {
     expect(wrapper.findAll('[data-testid="bridge-hosts-table"] tbody tr')).toHaveLength(30)
     await wrapper.get('[data-testid="toggle-bridge-hosts-btn"]').trigger('click')
     expect(wrapper.findAll('[data-testid="bridge-hosts-table"] tbody tr')).toHaveLength(45)
+  })
+
+  it('勾选属后种属筛选计数不为0，按宿主种属切换试算仅展示已选种属且不出现展开0个按钮', async () => {
+    const report = buildCoverageReport()
+    // 1. 验证 buildSpeciesGroups 在未传 counts 时正确使用 fallback.total_hosts
+    const groups = buildSpeciesGroups(
+      report.available_species ?? [],
+      report.species_genera,
+      undefined,
+      report.species_breakdown
+    )
+    expect(groups.find((g) => g.code === 'HJBV')?.count).toBe(80)
+    expect(groups.find((g) => g.code === 'SMBS')?.count).toBe(40)
+
+    const wrapper = mount(CoverageAndBridgePanel, {
+      props: {
+        coverageReport: report,
+        genomicBridge: null,
+        phages: buildNormalizedSamples(4, 'phage'),
+        hosts: buildNormalizedSamples(10, 'host'),
+        selectedPhageIds: [],
+        selectedHostIds: [],
+        selectedPhageArtifact: null,
+        selectedHostArtifact: null,
+        availableSpecies: [],
+        hasAssayData: true,
+        loading: false,
+      },
+    })
+
+    // 触发器应展示总宿主数 120 而非 0
+    const trigger = wrapper.get('[data-testid="coverage-species-select"]')
+    expect(trigger.text()).toContain('120')
+
+    // 勾选 HJBV 属（包含 测试物种_1 ~ 测试物种_8，共 80 株宿主）
+    await trigger.trigger('click')
+    expect(wrapper.get('[data-testid="coverage-species-select-panel"]').text()).toContain('HJBV')
+    expect(wrapper.get('[data-testid="coverage-species-select-panel"]').text()).toContain('80')
+    await wrapper.get('[data-testid="coverage-species-select-genus-HJBV"]').setValue(true)
+
+    // 下拉触发器应显示已选 8 种（80）
+    expect(trigger.text()).toContain('已选 8 种（80）')
+
+    // 下方「按宿主种属切换试算」不应再展示无关的 SMBS 物种（测试物种_9 ~ 12），也不应显示「展开其余 0 个种属」
+    const chipsContainer = wrapper.get('[data-testid="coverage-species-chips"]')
+    expect(chipsContainer.text()).toContain('测试物种_1')
+    expect(chipsContainer.text()).toContain('测试物种_8')
+    expect(chipsContainer.text()).not.toContain('测试物种_9')
+    expect(chipsContainer.text()).not.toContain('测试物种_12')
+    expect(wrapper.find('[data-testid="toggle-species-pills-btn"]').exists()).toBe(false)
   })
 })
