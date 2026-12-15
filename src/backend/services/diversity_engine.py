@@ -18,6 +18,7 @@ import time
 import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
+from src.core.path_guard import resolve_safe_child
 from typing import Any, Dict, List, Optional, Tuple
 
 from ...core.resource_guard import get_safe_cpu_budget, get_total_logical_cores
@@ -100,11 +101,21 @@ class DiversityEngine:
 
         return None
 
+    def _resolve_task_dir(self, task_id: str) -> Optional[Path]:
+        try:
+            return resolve_safe_child(self.results_root, task_id)
+        except ValueError as exc:
+            logger.warning("[DiversityEngine] 拒绝非法 task_id (%r): %s", task_id, exc)
+            return None
+
     def get_task_status(self, task_id: str) -> Dict[str, Any]:
+        safe_dir = self._resolve_task_dir(task_id)
+        if safe_dir is None:
+            return {"task_id": task_id, "status": "not_found"}
         with self._lock:
             t = self.tasks.get(task_id)
             if not t:
-                summary_file = self.results_root / task_id / "summary_report.json"
+                summary_file = safe_dir / "summary_report.json"
                 if summary_file.exists():
                     try:
                         with open(summary_file, "r", encoding="utf-8") as f:
@@ -128,7 +139,10 @@ class DiversityEngine:
             return dict(t)
 
     def get_task_results(self, task_id: str) -> Optional[Dict[str, Any]]:
-        summary_file = self.results_root / task_id / "summary_report.json"
+        safe_dir = self._resolve_task_dir(task_id)
+        if safe_dir is None:
+            return None
+        summary_file = safe_dir / "summary_report.json"
         if summary_file.exists():
             try:
                 with open(summary_file, "r", encoding="utf-8") as f:
@@ -209,14 +223,16 @@ class DiversityEngine:
 
     def delete_task(self, task_id: str) -> bool:
         """删除指定的多样性分析任务及其所有 Checkpoint 文件"""
+        safe_dir = self._resolve_task_dir(task_id)
+        if safe_dir is None:
+            return False
         with self._lock:
             if task_id in self.tasks:
                 del self.tasks[task_id]
 
-        task_dir = self.results_root / task_id
-        if task_dir.exists():
+        if safe_dir.exists():
             try:
-                shutil.rmtree(task_dir)
+                shutil.rmtree(safe_dir)
                 logger.info(f"[DiversityEngine] 任务 {task_id} 及其目录已物理删除")
                 return True
             except Exception as e:
@@ -551,7 +567,7 @@ class DiversityEngine:
         env = os.environ.copy()
         env["OMP_DYNAMIC"] = "FALSE"
         env["OMP_WAIT_POLICY"] = "PASSIVE"
-        creationflags = 0x00008000 if os.name == "nt" else 0  # ABOVE_NORMAL_PRIORITY_CLASS
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
         logger.info(
             f"[DiversityEngine] 启动 Chunk {c_id} ({ct['reads_count']} Reads, "

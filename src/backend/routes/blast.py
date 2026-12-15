@@ -7,12 +7,13 @@ import zipfile
 import shutil
 import re
 from pathlib import Path
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from typing import Optional, List, Any
 from Bio.Blast import NCBIXML
 from Bio import SeqIO
 from ...core.blast_utils import parse_blast_csv, select_consensus_hit
+from ...core.path_guard import resolve_allowed_read_file, resolve_safe_child
 
 # 获取项目根目录 (相对于 src/backend/routes/)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
@@ -63,6 +64,7 @@ async def run_blast_job(req: BlastJobRequest):
         task_id = get_blast_manager().create_task(params)
         return {"status": "started", "task_id": task_id}
     except Exception as exc:
+        logger.warning("进化树批量发起 BLAST 比对失败: %s", exc)
         return {"status": "error", "error": str(exc)}
 
 @router.post("/api/blast/stop/{task_id}")
@@ -130,9 +132,28 @@ async def rename_task(task_id: str, req: RenameRequest):
     get_blast_manager().rename_task(task_id, req.new_name)
     return {"status": "renamed"}
 
+def _allowed_blast_read_roots() -> List[Path]:
+    return [
+        PROJECT_ROOT / "results",
+        PROJECT_ROOT / "data",
+        PROJECT_ROOT / "storage",
+        PROJECT_ROOT / "temp",
+    ]
+
+
 @router.get("/api/blast/detailed/{csv_path:path}")
 async def get_detailed_results(csv_path: str):
-    return parse_blast_csv(csv_path, limit=None)
+    try:
+        safe_csv = resolve_allowed_read_file(
+            csv_path,
+            _allowed_blast_read_roots(),
+            project_root=PROJECT_ROOT,
+            allowed_exts=(".csv", ".tsv", ".txt"),
+        )
+    except ValueError as exc:
+        logger.warning("拦截非法 BLAST 详情路径请求 (%r): %s", csv_path, exc)
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return parse_blast_csv(str(safe_csv), limit=None)
 
 # ─── 测序文件高级预处理 ───────────────────────────────
 
@@ -182,6 +203,7 @@ async def process_blast_files(req: ProcessBlastFilesRequest):
                 
         return {"success": True, "paths": [v[1] for v in final_map.values()]}
     except Exception as exc:
+        logger.warning("预处理 BLAST 上传文件失败: %s", exc)
         return {"success": False, "error": str(exc)}
 
 # ─── 数据库管理 ───────────────────────────────────────
@@ -226,9 +248,16 @@ async def batch_blast_from_tree(req: TreeBatchBlastRequest):
     from ...blast.manager import get_blast_manager
     try:
         results_dir = PROJECT_ROOT / "results" / "tree_results"
-        full_path = results_dir / req.source_rel_path
+        try:
+            full_path = resolve_safe_child(results_dir, req.source_rel_path, allow_nested=True)
+        except ValueError as exc:
+            logger.warning("拦截非法进化树批量比对路径 (%r): %s", req.source_rel_path, exc)
+            return {"status": "error", "error": f"非法的源文件路径: {exc}"}
         if not full_path.exists():
-            matches = list(results_dir.rglob(Path(req.source_rel_path).name))
+            safe_name = Path(req.source_rel_path).name
+            if not safe_name or safe_name in (".", ".."):
+                return {"status": "error", "error": "找不到源文件"}
+            matches = list(results_dir.rglob(safe_name))
             if not matches:
                 return {"status": "error", "error": "找不到源文件"}
             full_path = matches[0]
@@ -249,6 +278,7 @@ async def batch_blast_from_tree(req: TreeBatchBlastRequest):
         task_id = get_blast_manager().create_task({"query": "\n".join(queries), "program": "auto", "database": "nt", "task_name": f"Identify_{len(queries)}_Seqs_From_Tree"})
         return {"status": "started", "task_id": task_id}
     except Exception as exc:
+        logger.warning("进化树批量发起 BLAST 比对失败: %s", exc)
         return {"status": "error", "error": str(exc)}
 
 # ─── 可视化 ───────────────────────────────────────────
@@ -410,7 +440,18 @@ def _build_visualization_hits(record, sort_mode: Optional[str]) -> list:
 
 @router.post("/api/blast/visualization/data")
 async def get_visualization_data(req: VisDataRequest):
-    xml_path_obj = Path(req.xml_path) if req.xml_path else None
+    xml_path_obj: Optional[Path] = None
+    if req.xml_path:
+        try:
+            xml_path_obj = resolve_allowed_read_file(
+                req.xml_path,
+                _allowed_blast_read_roots(),
+                project_root=PROJECT_ROOT,
+                allowed_exts=(".xml", ".txt"),
+            )
+        except ValueError as exc:
+            logger.warning("拦截非法 BLAST 可视化路径 (%r): %s", req.xml_path, exc)
+            return {"error": str(exc)}
     try:
         target_record = _resolve_visualization_record(xml_path_obj, req.query_id)
         if not target_record:

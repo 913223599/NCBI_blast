@@ -179,36 +179,14 @@ class ViridicAniCalculator:
             except Exception as _exc:
                 logger.debug("ViridicAniCalculator 日志回调执行失败: %s", _exc)
 
-    def compute_matrix_from_fastas(
+    def _write_combined_ani_fasta(
         self,
+        labels: List[str],
         genome_fastas: Dict[str, Path],
-        work_dir: Path,
-        engine: AniEngineType = "viridic_blastn",
-        threads: int = 0,
-        batch_size: int = 16,
-    ) -> Tuple[List[str], List[List[float]], List[List[float]], Dict[Tuple[str, str], Tuple[float, float, float, float]], str, str]:
-        """
-        计算任意 N 条完整噬菌体基因组的两两 wgANI 与 AF 矩阵。
-        支持分片落盘 + Checkpoint 断点恢复。
-        返回: (labels, wgani_matrix, af_matrix, pair_details, actual_engine_ver, cmd_preview)
-        """
-        labels = list(genome_fastas.keys())
-        n = len(labels)
-        if n == 0:
-            return [], [], [], {}, "", ""
-
-        work_dir.mkdir(parents=True, exist_ok=True)
-        shards_dir = work_dir / "ani_shards"
-        shards_dir.mkdir(parents=True, exist_ok=True)
-        ckpt_path = work_dir / "ani_checkpoint.json"
-
-        # 建立纯 ASCII 短 ID 映射供外部 blastn/skani/fastANI 安全使用，规避中文/特殊字符路径或 header 干扰
-        sid_to_ascii: Dict[str, str] = {sid: f"G{idx + 1:05d}" for idx, sid in enumerate(labels)}
-        ascii_to_sid: Dict[str, str] = {v: k for k, v in sid_to_ascii.items()}
-
-        # 收集序列长度并写入合并 FASTA 供 blastn / skani 使用
+        sid_to_ascii: Dict[str, str],
+        combined_fasta: Path,
+    ) -> Dict[str, int]:
         lengths: Dict[str, int] = {}
-        combined_fasta = work_dir / "ani_combined_genomes.fasta"
         with open(combined_fasta, "w", encoding="utf-8", newline="\n") as out_fh:
             for sid in labels:
                 fpath = genome_fastas[sid]
@@ -223,32 +201,12 @@ class ViridicAniCalculator:
                 out_fh.write(f">{sid_to_ascii[sid]}\n")
                 for pos in range(0, len(merged_seq), 80):
                     out_fh.write(merged_seq[pos : pos + 80] + "\n")
+        return lengths
 
-        safe_threads = get_safe_cpu_budget(threads)
-
-        # 如果选择 skani 且可用，走极速 skani triangle + af
-        if engine == "skani" and self.registry.get("skani").available:
-            return self._run_skani_matrix(
-                labels, lengths, genome_fastas, work_dir, safe_threads
-            )
-
-        # 如果选择 fastani 且可用，且基因组数量适合，走官方 fastANI
-        if engine == "fastani" and self.registry.get("fastani").available:
-            return self._run_fastani_matrix(
-                labels, lengths, genome_fastas, work_dir, safe_threads
-            )
-
-        # 默认主科学路线：VIRIDIC-BLASTn (分片建库查询 + 严格公式计算)
-        blastn_desc = self.registry.get("blastn")
-        if not blastn_desc.available:
-            raise ToolUnavailableError("blastn", f"BLASTn 不可用: {blastn_desc.notes}")
-
+    def _build_ani_blast_db(self, blastn_desc, combined_fasta: Path, blast_db: Path) -> None:
         from src.assembly.env.wsl_manager import WSLManager
 
-        blast_db = work_dir / "ani_blastdb" / "phages"
         blast_db.parent.mkdir(parents=True, exist_ok=True)
-
-        # 调用 makeblastdb 构建库
         if blastn_desc.runtime == "wsl":
             makeblastdb_bin = str(PurePosixPath(blastn_desc.path).with_name("makeblastdb"))
             mk_cmd = [
@@ -276,16 +234,147 @@ class ViridicAniCalculator:
         if mk_res.returncode != 0:
             raise PhyloError("makeblastdb 构建 ANI 参考库失败", detail=mk_res.stderr[-800:])
 
-        # 读取已有分片 checkpoint
-        completed_batches: set[int] = set()
-        if ckpt_path.is_file():
-            try:
-                ckpt_data = json.loads(ckpt_path.read_text(encoding="utf-8"))
-                completed_batches = set(ckpt_data.get("completed_batches", []))
-            except Exception:
-                completed_batches = set()
+    def _load_ani_checkpoint(self, ckpt_path: Path) -> set[int]:
+        if not ckpt_path.is_file():
+            return set()
+        try:
+            ckpt_data = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            return set(ckpt_data.get("completed_batches", []))
+        except Exception:
+            return set()
 
-        # 按 batch_size 分片执行 blastn（支持断点续算与强杀取消）
+    def _run_ani_blast_shard(
+        self,
+        blastn_desc,
+        combined_fasta: Path,
+        blast_db: Path,
+        batch_ids: List[str],
+        sid_to_ascii: Dict[str, str],
+        shards_dir: Path,
+        b_idx: int,
+        total_batches: int,
+        safe_threads: int,
+        total_genomes: int,
+        shard_tsv: Path,
+    ) -> str:
+        from src.assembly.env.wsl_manager import WSLManager
+
+        query_slice_fa = shards_dir / f"query_batch_{b_idx}.fasta"
+        batch_set = {sid_to_ascii[sid] for sid in batch_ids}
+        with open(query_slice_fa, "w", encoding="utf-8", newline="\n") as qfh:
+            for rec in iter_fasta_records(combined_fasta):
+                if rec.id in batch_set:
+                    qfh.write(f">{rec.id}\n{str(rec.seq)}\n")
+
+        is_wsl = blastn_desc.runtime == "wsl"
+        q_arg = WSLManager.to_wsl_path(str(query_slice_fa.resolve())) if is_wsl else str(query_slice_fa.resolve())
+        db_arg = WSLManager.to_wsl_path(str(blast_db.resolve())) if is_wsl else str(blast_db.resolve())
+        out_arg = WSLManager.to_wsl_path(str(shard_tsv.resolve())) if is_wsl else str(shard_tsv.resolve())
+        cmd = [
+            blastn_desc.path,
+            "-query",
+            q_arg,
+            "-db",
+            db_arg,
+            "-word_size",
+            "7",
+            "-reward",
+            "2",
+            "-penalty",
+            "-3",
+            "-gapopen",
+            "5",
+            "-gapextend",
+            "2",
+            "-dust",
+            "no",
+            "-soft_masking",
+            "false",
+            "-evalue",
+            "1e-3",
+            "-num_threads",
+            str(safe_threads),
+            "-max_target_seqs",
+            str(max(500, total_genomes * 4)),
+            "-outfmt",
+            "6 qseqid sseqid qstart qend sstart send nident length",
+            "-out",
+            out_arg,
+        ]
+        res = self.runner.run_wsl(cmd) if is_wsl else self.runner.run_native(cmd)
+        if res.returncode != 0:
+            raise PhyloError(
+                f"BLASTn VIRIDIC 分片 {b_idx + 1}/{total_batches} 执行失败",
+                detail=res.stderr[-800:],
+            )
+        return " ".join(cmd)
+
+    @staticmethod
+    def _parse_ani_shard_tsv(
+        shard_tsv: Path,
+        ascii_to_sid: Dict[str, str],
+        hsp_map: Dict[Tuple[str, str], List[HspSegment]],
+    ) -> None:
+        if not shard_tsv.is_file():
+            return
+        with open(shard_tsv, "r", encoding="utf-8", errors="replace") as sfh:
+            for line in sfh:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) < 8:
+                    continue
+                qid = ascii_to_sid.get(parts[0], parts[0])
+                sid = ascii_to_sid.get(parts[1], parts[1])
+                try:
+                    qs, qe = int(parts[2]), int(parts[3])
+                    nident, alen = int(parts[6]), int(parts[7])
+                except ValueError:
+                    continue
+                hsp_map.setdefault((qid, sid), []).append(
+                    HspSegment(q_start=qs, q_end=qe, nident=nident, align_len=alen)
+                )
+
+    def compute_matrix_from_fastas(
+        self,
+        genome_fastas: Dict[str, Path],
+        work_dir: Path,
+        engine: AniEngineType = "viridic_blastn",
+        threads: int = 0,
+        batch_size: int = 16,
+    ) -> Tuple[List[str], List[List[float]], List[List[float]], Dict[Tuple[str, str], Tuple[float, float, float, float]], str, str]:
+        """
+        计算任意 N 条完整噬菌体基因组的两两 wgANI 与 AF 矩阵。
+        支持分片落盘 + Checkpoint 断点恢复。
+        返回: (labels, wgani_matrix, af_matrix, pair_details, actual_engine_ver, cmd_preview)
+        """
+        labels = list(genome_fastas.keys())
+        n = len(labels)
+        if n == 0:
+            return [], [], [], {}, "", ""
+
+        work_dir.mkdir(parents=True, exist_ok=True)
+        shards_dir = work_dir / "ani_shards"
+        shards_dir.mkdir(parents=True, exist_ok=True)
+        ckpt_path = work_dir / "ani_checkpoint.json"
+
+        sid_to_ascii: Dict[str, str] = {sid: f"G{idx + 1:05d}" for idx, sid in enumerate(labels)}
+        ascii_to_sid: Dict[str, str] = {v: k for k, v in sid_to_ascii.items()}
+        combined_fasta = work_dir / "ani_combined_genomes.fasta"
+        lengths = self._write_combined_ani_fasta(labels, genome_fastas, sid_to_ascii, combined_fasta)
+        safe_threads = get_safe_cpu_budget(threads)
+
+        if engine == "skani" and self.registry.get("skani").available:
+            return self._run_skani_matrix(labels, lengths, genome_fastas, work_dir, safe_threads)
+        if engine == "fastani" and self.registry.get("fastani").available:
+            return self._run_fastani_matrix(labels, lengths, genome_fastas, work_dir, safe_threads)
+
+        blastn_desc = self.registry.get("blastn")
+        if not blastn_desc.available:
+            raise ToolUnavailableError("blastn", f"BLASTn 不可用: {blastn_desc.notes}")
+
+        blast_db = work_dir / "ani_blastdb" / "phages"
+        self._build_ani_blast_db(blastn_desc, combined_fasta, blast_db)
+
+        completed_batches = self._load_ani_checkpoint(ckpt_path)
         total_batches = (n + batch_size - 1) // batch_size
         cmd_preview = ""
         hsp_map: Dict[Tuple[str, str], List[HspSegment]] = {}
@@ -296,118 +385,30 @@ class ViridicAniCalculator:
 
             shard_tsv = shards_dir / f"blast_batch_{b_idx}.tsv"
             batch_ids = labels[b_idx * batch_size : (b_idx + 1) * batch_size]
-
             if b_idx not in completed_batches or not shard_tsv.is_file():
-                query_slice_fa = shards_dir / f"query_batch_{b_idx}.fasta"
-                batch_set = {sid_to_ascii[sid] for sid in batch_ids}
-                with open(query_slice_fa, "w", encoding="utf-8", newline="\n") as qfh:
-                    for rec in iter_fasta_records(combined_fasta):
-                        if rec.id in batch_set:
-                            qfh.write(f">{rec.id}\n{str(rec.seq)}\n")
-
-                if blastn_desc.runtime == "wsl":
-                    cmd = [
-                        blastn_desc.path,
-                        "-query",
-                        WSLManager.to_wsl_path(str(query_slice_fa.resolve())),
-                        "-db",
-                        WSLManager.to_wsl_path(str(blast_db.resolve())),
-                        "-word_size",
-                        "7",
-                        "-reward",
-                        "2",
-                        "-penalty",
-                        "-3",
-                        "-gapopen",
-                        "5",
-                        "-gapextend",
-                        "2",
-                        "-dust",
-                        "no",
-                        "-soft_masking",
-                        "false",
-                        "-evalue",
-                        "1e-3",
-                        "-num_threads",
-                        str(safe_threads),
-                        "-max_target_seqs",
-                        str(max(500, n * 4)),
-                        "-outfmt",
-                        "6 qseqid sseqid qstart qend sstart send nident length",
-                        "-out",
-                        WSLManager.to_wsl_path(str(shard_tsv.resolve())),
-                    ]
-                    if not cmd_preview:
-                        cmd_preview = " ".join(cmd)
-                    res = self.runner.run_wsl(cmd)
-                else:
-                    cmd = [
-                        blastn_desc.path,
-                        "-query",
-                        str(query_slice_fa.resolve()),
-                        "-db",
-                        str(blast_db.resolve()),
-                        "-word_size",
-                        "7",
-                        "-reward",
-                        "2",
-                        "-penalty",
-                        "-3",
-                        "-gapopen",
-                        "5",
-                        "-gapextend",
-                        "2",
-                        "-dust",
-                        "no",
-                        "-soft_masking",
-                        "false",
-                        "-evalue",
-                        "1e-3",
-                        "-num_threads",
-                        str(safe_threads),
-                        "-max_target_seqs",
-                        str(max(500, n * 4)),
-                        "-outfmt",
-                        "6 qseqid sseqid qstart qend sstart send nident length",
-                        "-out",
-                        str(shard_tsv.resolve()),
-                    ]
-                    if not cmd_preview:
-                        cmd_preview = " ".join(cmd)
-                    res = self.runner.run_native(cmd)
-
-                if res.returncode != 0:
-                    raise PhyloError(
-                        f"BLASTn VIRIDIC 分片 {b_idx + 1}/{total_batches} 执行失败",
-                        detail=res.stderr[-800:],
-                    )
+                shard_cmd = self._run_ani_blast_shard(
+                    blastn_desc,
+                    combined_fasta,
+                    blast_db,
+                    batch_ids,
+                    sid_to_ascii,
+                    shards_dir,
+                    b_idx,
+                    total_batches,
+                    safe_threads,
+                    n,
+                    shard_tsv,
+                )
+                if not cmd_preview:
+                    cmd_preview = shard_cmd
                 completed_batches.add(b_idx)
                 ckpt_path.write_text(
                     json.dumps({"completed_batches": sorted(completed_batches)}, ensure_ascii=False),
                     encoding="utf-8",
                 )
+            self._parse_ani_shard_tsv(shard_tsv, ascii_to_sid, hsp_map)
 
-            # 流式解析当前分片并即时归并 HSP
-            if shard_tsv.is_file():
-                with open(shard_tsv, "r", encoding="utf-8", errors="replace") as sfh:
-                    for line in sfh:
-                        parts = line.rstrip("\n").split("\t")
-                        if len(parts) < 8:
-                            continue
-                        qid = ascii_to_sid.get(parts[0], parts[0])
-                        sid = ascii_to_sid.get(parts[1], parts[1])
-                        try:
-                            qs, qe = int(parts[2]), int(parts[3])
-                            nident, alen = int(parts[6]), int(parts[7])
-                        except ValueError:
-                            continue
-                        hsp_map.setdefault((qid, sid), []).append(
-                            HspSegment(q_start=qs, q_end=qe, nident=nident, align_len=alen)
-                        )
-
-        return self._assemble_matrix(
-            labels, lengths, hsp_map, blastn_desc.version, cmd_preview
-        )
+        return self._assemble_matrix(labels, lengths, hsp_map, blastn_desc.version, cmd_preview)
 
     def _assemble_matrix(
         self,

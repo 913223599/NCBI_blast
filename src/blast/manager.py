@@ -686,13 +686,18 @@ class BlastManager:
 
     def delete_task(self, task_id: str):
         """Delete a specific task with protection. Returns (success, failed_path)"""
+        from src.core.path_guard import resolve_safe_child
+
         with self._lock:
-            # Check if task exists (even if only in store)
-            task_dir = self.results_dir / task_id
-            
+            try:
+                task_dir = resolve_safe_child(self.results_dir, str(task_id))
+            except ValueError as exc:
+                self.logger.warning("Refused to delete invalid task_id (%r): %s", task_id, exc)
+                return (False, str(task_id))
+
             if task_id in self.tasks:
                 task = self.tasks[task_id]
-                if task.status == "running" and task.engine:
+                if task.status in ("running", "paused") and task.engine:
                     task.engine.cancel()
                     time.sleep(0.3) # Wait for process release
             
@@ -775,6 +780,15 @@ class BlastManager:
             # Check if already running or queued
             if task.status in [TaskStatus.RUNNING, TaskStatus.PENDING]:
                 self.logger.warning(f"Task {task_id} is already in active queue (Status: {task.status})")
+                return True
+
+            # 若任务处于 PAUSED 且原 BlastEngine 线程仍阻塞在 pause 条件变量上，直接唤醒原引擎而非重提交，
+            # 防止原 worker 永久泄漏并与新 worker 并发写同一任务目录。
+            if task.status == TaskStatus.PAUSED and task.engine is not None:
+                task.transition_to(TaskStatus.RUNNING)
+                self.store.save_task(task)
+                task.engine.resume()
+                self.logger.info(f"Task {task_id} resumed in-place via active engine.")
                 return True
             
             # LOCK PARAMETERS: Reload from physical params.json to ensure 100% consistency

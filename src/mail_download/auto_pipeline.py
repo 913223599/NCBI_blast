@@ -22,6 +22,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -138,8 +139,8 @@ async def _annotate(batch_dir: Path, fasta: Path) -> dict:
     # 把 input fasta 也复制进产物目录，便于归档
     try:
         shutil.copy2(fasta, out_dir / "input_sequence.fasta")
-    except OSError:
-        pass
+    except OSError as exc:
+        _log("debug", f"拷贝输入 FASTA 到输出目录跳过: {exc}")
     return {"task_id": task_id, "out_dir": out_dir, "files": files}
 
 
@@ -150,19 +151,32 @@ def _build_report(out_dir: Path, task_id: str, sample_name: str, extra_notes: li
         return None
     _emit(f"[报告] 开始构建 Word 报告: {task_id}")
     report_path = out_dir / f"{task_id}_注释报告.docx"
+    cfg = load_config(require_imap_auth=False)
+    prefix = (cfg.report_no_prefix or "ANNO").strip()
+    report_no = f"{prefix}-{datetime.now().strftime('%Y%m%d')}-{task_id[-8:]}"
+    company_name = (cfg.report_company or os.environ.get("BIOSTATION_REPORT_COMPANY", "") or "").strip()
     cmd = [
         sys.executable, "-X", "utf8", str(REPORT_SCRIPT),
         "--data", str(out_dir),
         "--out", str(report_path),
         "--task-id", task_id,
         "--sample-name", sample_name,
-        "--report-no", "YSSW-ANNO-2026-XXX（待定）",
-        "--company", "元昇生物（武汉）有限公司",
+        "--report-no", report_no,
     ]
+    if company_name:
+        cmd += ["--company", company_name]
     for note in extra_notes:
         cmd += ["--extra-notes", note]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                          timeout=1800, cwd=str(PROJECT_ROOT))
+    win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8",
+            timeout=1800, cwd=str(PROJECT_ROOT), creationflags=win_flags,
+        )
+    except subprocess.TimeoutExpired:
+        _emit(f"[错误] 报告生成超时: {task_id}")
+        _log("error", f"报告生成超时 (1800s): {task_id}")
+        return None
     if proc.returncode != 0:
         _emit(f"[错误] 报告生成失败: {task_id}")
         _log("error", f"报告生成失败: {proc.stderr[-800:]}")
@@ -179,14 +193,18 @@ def _build_report(out_dir: Path, task_id: str, sample_name: str, extra_notes: li
         try:
             apply_cmd = [sys.executable, "-X", "utf8", str(DOCX_CITATIONS), "apply",
                          str(report_path), "--spec", str(CITATIONS_SPEC), "--in-place"]
-            r = subprocess.run(apply_cmd, capture_output=True, text=True, encoding="utf-8",
-                               timeout=600, cwd=str(DOCX_CITATIONS.parent.parent))
+            r = subprocess.run(
+                apply_cmd, capture_output=True, text=True, encoding="utf-8",
+                timeout=600, cwd=str(DOCX_CITATIONS.parent.parent), creationflags=win_flags,
+            )
             if r.returncode != 0:
                 _log("error", f"引用注入失败: {r.stderr[-400:]}")
             else:
-                val = subprocess.run([sys.executable, "-X", "utf8", str(DOCX_CITATIONS), "validate",
-                                      str(report_path)], capture_output=True, text=True,
-                                     encoding="utf-8", timeout=300, cwd=str(DOCX_CITATIONS.parent.parent))
+                val = subprocess.run(
+                    [sys.executable, "-X", "utf8", str(DOCX_CITATIONS), "validate", str(report_path)],
+                    capture_output=True, text=True, encoding="utf-8",
+                    timeout=300, cwd=str(DOCX_CITATIONS.parent.parent), creationflags=win_flags,
+                )
                 if val.returncode != 0:
                     _log("error", f"引用校验未通过: {val.stderr[-400:]}")
                 else:

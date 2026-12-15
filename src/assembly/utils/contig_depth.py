@@ -281,13 +281,11 @@ def _canonical_kmer(kmer: str) -> str:
     return kmer if kmer <= rc else rc
 
 
-def _estimate_depths_kmer(
-    records: List[Tuple[str, str]],
+def _collect_candidate_read_files(
     r1: Optional[Path],
     r2: Optional[Path],
     long_reads: Optional[Path],
-    fastp_total_bases: int = 0,
-) -> Tuple[Dict[str, float], str]:
+) -> List[Path]:
     candidate_files: List[Path] = []
     seen_abs = set()
     for p in (r1, r2, long_reads):
@@ -296,14 +294,15 @@ def _estimate_depths_kmer(
             if ap not in seen_abs:
                 seen_abs.add(ap)
                 candidate_files.append(p)
+    return candidate_files
 
-    if not candidate_files or not records:
-        return {}, "none"
 
-    k = 21
+def _index_contig_kmers(
+    records: List[Tuple[str, str]],
+    k: int = 21,
+) -> Tuple[Dict[str, List[str]], Dict[str, int]]:
     contig_kmers: Dict[str, List[str]] = {}
     target_kmers: Dict[str, int] = {}
-
     for name, seq in records:
         seq_len = len(seq)
         if seq_len < k:
@@ -318,62 +317,87 @@ def _estimate_depths_kmer(
                 km_list.append(ckm)
                 target_kmers[ckm] = 0
         contig_kmers[name] = km_list
+    return contig_kmers, target_kmers
 
+
+def _sample_fastq_kmer_hits(
+    fpath: Path,
+    target_kmers: Dict[str, int],
+    k: int,
+    read_cap: int,
+    base_cap: int,
+    fastp_total_bases: int,
+) -> Tuple[int, float]:
+    is_gz = fpath.name.lower().endswith(".gz")
+    opener = gzip.open if is_gz else open
+    file_reads = 0
+    file_bases = 0
+    file_bytes_read = 0
+    hit_cap = False
+    file_size = fpath.stat().st_size
+
+    try:
+        with opener(fpath, "rt", encoding="utf-8", errors="ignore") as f:
+            for idx, line in enumerate(f):
+                if not is_gz:
+                    file_bytes_read += len(line.encode("utf-8", errors="ignore"))
+                if idx % 4 != 1:
+                    continue
+                seq_up = line.strip().upper()
+                rlen = len(seq_up)
+                if rlen < k:
+                    continue
+                file_reads += 1
+                file_bases += rlen
+                r_stride = 7 if rlen > 500 else 1
+                for pos in range(0, rlen - k + 1, r_stride):
+                    km = seq_up[pos : pos + k]
+                    if "N" in km:
+                        continue
+                    ckm = _canonical_kmer(km)
+                    if ckm in target_kmers:
+                        target_kmers[ckm] += r_stride
+                if file_reads >= read_cap or file_bases >= base_cap:
+                    hit_cap = True
+                    break
+    except Exception as _exc:
+        logger.debug("读取测序文件统计深度时跳过异常文件: %s", _exc)
+        return 0, 0.0
+
+    if fastp_total_bases <= 0 and hit_cap and not is_gz and file_bytes_read > 0 and file_size > file_bytes_read:
+        est_bases = file_bases * (file_size / float(file_bytes_read))
+    else:
+        est_bases = float(file_bases)
+    return file_bases, est_bases
+
+
+def _estimate_depths_kmer(
+    records: List[Tuple[str, str]],
+    r1: Optional[Path],
+    r2: Optional[Path],
+    long_reads: Optional[Path],
+    fastp_total_bases: int = 0,
+) -> Tuple[Dict[str, float], str]:
+    candidate_files = _collect_candidate_read_files(r1, r2, long_reads)
+    if not candidate_files or not records:
+        return {}, "none"
+
+    k = 21
+    contig_kmers, target_kmers = _index_contig_kmers(records, k=k)
     if not target_kmers:
         return {}, "none"
 
-    max_reads_cap = 200000
-    max_bases_cap = 30000000
-    per_file_read_cap = max(1, max_reads_cap // len(candidate_files))
-    per_file_base_cap = max(1, max_bases_cap // len(candidate_files))
+    per_file_read_cap = max(1, 200000 // len(candidate_files))
+    per_file_base_cap = max(1, 30000000 // len(candidate_files))
 
     total_sampled_bases = 0
     estimated_total_bases = 0.0
-    hit_cap = False
-
     for fpath in candidate_files:
-        is_gz = fpath.name.lower().endswith(".gz")
-        opener = gzip.open if is_gz else open
-        file_reads = 0
-        file_bases = 0
-        file_bytes_read = 0
-        file_size = fpath.stat().st_size
-
-        try:
-            with opener(fpath, "rt", encoding="utf-8", errors="ignore") as f:
-                for idx, line in enumerate(f):
-                    if not is_gz:
-                        file_bytes_read += len(line.encode("utf-8", errors="ignore"))
-                    if idx % 4 != 1:
-                        continue
-                    seq_up = line.strip().upper()
-                    rlen = len(seq_up)
-                    if rlen < k:
-                        continue
-                    file_reads += 1
-                    file_bases += rlen
-                    total_sampled_bases += rlen
-
-                    r_stride = 7 if rlen > 500 else 1
-                    for pos in range(0, rlen - k + 1, r_stride):
-                        km = seq_up[pos : pos + k]
-                        if "N" in km:
-                            continue
-                        ckm = _canonical_kmer(km)
-                        if ckm in target_kmers:
-                            target_kmers[ckm] += r_stride
-
-                    if file_reads >= per_file_read_cap or file_bases >= per_file_base_cap:
-                        hit_cap = True
-                        break
-        except Exception as _exc:
-            logger.debug("读取测序文件统计深度时跳过异常文件: %s", _exc)
-            continue
-
-        if fastp_total_bases <= 0 and hit_cap and not is_gz and file_bytes_read > 0 and file_size > file_bytes_read:
-            estimated_total_bases += file_bases * (file_size / float(file_bytes_read))
-        else:
-            estimated_total_bases += file_bases
+        sampled, est = _sample_fastq_kmer_hits(
+            fpath, target_kmers, k, per_file_read_cap, per_file_base_cap, fastp_total_bases
+        )
+        total_sampled_bases += sampled
+        estimated_total_bases += est
 
     if total_sampled_bases <= 0:
         return {}, "none"
@@ -383,10 +407,7 @@ def _estimate_depths_kmer(
     weighted_hit_sum = 0.0
     for name, seq in records:
         kms = contig_kmers.get(name, [])
-        if not kms:
-            raw_hits[name] = 0.0
-            continue
-        avg_hit = sum(target_kmers[km] for km in kms) / float(len(kms))
+        avg_hit = (sum(target_kmers[km] for km in kms) / float(len(kms))) if kms else 0.0
         raw_hits[name] = avg_hit
         weighted_hit_sum += avg_hit * len(seq)
 
@@ -394,10 +415,7 @@ def _estimate_depths_kmer(
         return {}, "none"
 
     scale_factor = effective_total_bases / weighted_hit_sum
-    depths = {
-        name: round(raw_hits[name] * scale_factor, 1)
-        for name, _ in records
-    }
+    depths = {name: round(raw_hits[name] * scale_factor, 1) for name, _ in records}
     return depths, "kmer_estimated"
 
 

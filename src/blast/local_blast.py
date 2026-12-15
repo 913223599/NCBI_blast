@@ -3,6 +3,7 @@
 使用本地数据库进行BLAST搜索，大幅提高查询速度
 """
 
+import logging
 import os
 import shutil
 import subprocess
@@ -13,6 +14,8 @@ from ..core.resource_guard import get_total_logical_cores
 from Bio.Blast import NCBIXML
 from ..workbench.models.tool_config import ToolConfig
 from ..core.compat import get_short_path_name
+
+logger = logging.getLogger(__name__)
 
 
 def compute_local_blast_resource_plan(
@@ -144,25 +147,38 @@ class LocalBlastExecutor:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
         try:
-            print(
-                f"[LocalBLAST] 执行本地多核比对 (并发上限: {max_concurrent}, "
-                f"线程: {num_threads}, CWD: {short_db_dir}): {cmd_preview}"
+            logger.info(
+                "[LocalBLAST] 执行本地多核比对 (并发上限: %s, 线程: %s, CWD: %s): %s",
+                max_concurrent,
+                num_threads,
+                short_db_dir,
+                cmd_preview,
             )
-            
+
             with _local_blast_semaphore:
-                subprocess.run(
+                proc = subprocess.Popen(
                     blast_cmd,
                     cwd=short_db_dir,
                     shell=False,
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    check=True,
                     env=env,
                     creationflags=creationflags,
-                    timeout=3600,
                 )
+                try:
+                    _stdout, stderr = proc.communicate(timeout=3600)
+                except subprocess.TimeoutExpired as exc:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        proc.kill()
+                    raise RuntimeError("本地 BLAST 执行超时 (3600s) 已终止子进程") from exc
+                if proc.returncode != 0:
+                    raise subprocess.CalledProcessError(proc.returncode, blast_cmd, output=_stdout, stderr=stderr)
             
             if not Path(output_file).exists():
                 raise RuntimeError(f"BLAST执行看似成功但未生成输出文件: {output_file}")
@@ -184,7 +200,7 @@ class LocalBlastExecutor:
                 blast_records = list(NCBIXML.parse(result_handle))
 
                 if not blast_records:
-                    print(f"警告: {result_file} 中未发现BLAST记录")
+                    logger.warning("BLAST 结果文件 %s 中未发现比对记录", result_file)
                     return None
 
                 # 目前逻辑只处理单条序列的搜索结果

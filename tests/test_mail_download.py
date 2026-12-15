@@ -285,9 +285,11 @@ class TestCli(unittest.TestCase):
             self.assertEqual(rc, 0)
             p = PROJECT_ROOT / "mail_config.example.json"
             self.assertTrue(p.exists())
-            data = json.loads(p.read_text(encoding="utf-8"))
-            self.assertEqual(data["account"], "913223599@qq.com")
-            p.unlink()
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                self.assertEqual(data["account"], "user@example.com")
+            finally:
+                p.unlink(missing_ok=True)
 
     def test_missing_auth_code_error(self):
         """未设置授权码且配置存在 → 报错而非崩溃"""

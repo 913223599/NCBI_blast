@@ -3,15 +3,24 @@
 16S 扩增子混样多样性多工作表 Excel 导出构建器
 100% 还原界面显示内容，并丰富下游生信与科研作图数据
 """
+from __future__ import annotations
+
 import logging
 from pathlib import Path
-from typing import Dict, Any, List, Optional
-import pandas as pd
-import openpyxl
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-from openpyxl.utils import get_column_letter
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 logger = logging.getLogger("api_server")
+
+
+def _require_pandas():
+    try:
+        import pandas as pd
+        return pd
+    except ImportError as exc:
+        raise RuntimeError("导出多工作表 Excel 依赖 pandas，请先安装依赖包后再试。") from exc
 
 
 def _is_noise_taxon(taxon: str) -> bool:
@@ -87,7 +96,7 @@ def _build_overview_df(
             "点位检出覆盖率 (%)": f"{cov_pct}%",
             "群落优势级别": dom_status,
         })
-    return pd.DataFrame(rows)
+    return _require_pandas().DataFrame(rows)
 
 
 def _build_details_df(samples: List[Dict[str, Any]], trans_map: Dict[str, str]) -> pd.DataFrame:
@@ -120,7 +129,7 @@ def _build_details_df(samples: List[Dict[str, Any]], trans_map: Dict[str, str]) 
                 "rrnDB 校正后占比 (%)": round(d_norm, 2),
                 "群落地位": d_status,
             })
-    return pd.DataFrame(rows)
+    return _require_pandas().DataFrame(rows)
 
 
 def _build_group_details_df(
@@ -172,7 +181,7 @@ def _build_group_details_df(
                 "rrnDB 校正后占比 (%)": round(norm_v, 2),
                 "群落地位": st,
             })
-    return pd.DataFrame(rows)
+    return _require_pandas().DataFrame(rows)
 
 
 def _build_alpha_df(samples: List[Dict[str, Any]], trans_map: Dict[str, str]) -> pd.DataFrame:
@@ -199,7 +208,7 @@ def _build_alpha_df(samples: List[Dict[str, Any]], trans_map: Dict[str, str]) ->
             "Chao1 丰富度指数": a.get("chao1", 0.0),
             "Pielou 物种均匀度 (Evenness)": a.get("evenness", 0.0),
         })
-    return pd.DataFrame(rows)
+    return _require_pandas().DataFrame(rows)
 
 
 def _build_matrix_df(
@@ -224,7 +233,7 @@ def _build_matrix_df(
             val = d_map.get(tn, 0.0 if value_key == "norm_pct" else 0)
             row[s_name] = round(val, 2) if value_key == "norm_pct" else val
         rows.append(row)
-    return pd.DataFrame(rows)
+    return _require_pandas().DataFrame(rows)
 
 
 def _build_group_map_df(custom_groups: Optional[List[Dict[str, Any]]]) -> pd.DataFrame:
@@ -238,7 +247,7 @@ def _build_group_map_df(custom_groups: Optional[List[Dict[str, Any]]]) -> pd.Dat
             "包含点位数量": len(matched),
             "包含的具体采样点位列表": ", ".join(matched),
         })
-    return pd.DataFrame(rows)
+    return _require_pandas().DataFrame(rows)
 
 
 def build_rich_diversity_excel(
@@ -271,7 +280,13 @@ def build_rich_diversity_excel(
         {"分析项目": "操纵子异质性诊断", "设定参数/数据库版本": "跨位点突变共识算法已启用", "生物学说明": "精确区分单菌株操纵子多拷贝多态性与真实多物种共存"},
         {"分析项目": "生物分类学翻译", "设定参数/数据库版本": "NCBI Taxonomy + 物种专业词典", "生物学说明": "全自动拉丁学名至中文规范译名对照"},
     ]
+    pd = _require_pandas()
     df_meta = pd.DataFrame(meta_rows)
+
+    try:
+        import openpyxl  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError("导出多工作表 Excel 依赖 openpyxl，请先安装依赖包后再试。") from exc
 
     with pd.ExcelWriter(str(excel_path), engine="openpyxl") as writer:
         df_overview.to_excel(writer, sheet_name="物种检出排行榜与总览", index=False)
@@ -294,6 +309,10 @@ def _beautify_excel_workbook(excel_path: Path):
     对生成的 Excel 各工作表应用专业科研配色、自适应列宽与对齐
     """
     try:
+        import openpyxl
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        from openpyxl.utils import get_column_letter
+
         wb = openpyxl.load_workbook(str(excel_path))
         header_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
         header_font = Font(name="Microsoft YaHei", size=10, bold=True, color="FFFFFF")

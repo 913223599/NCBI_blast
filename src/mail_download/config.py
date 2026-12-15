@@ -18,10 +18,10 @@ DEFAULT_ATTACHMENT_EXTS = [".fasta", ".fa", ".fna", ".fas", ".fsa", ".seq", ".tx
 
 @dataclass
 class MailConfig:
-    # IMAP 连接
+    # IMAP 连接（默认留空，由用户本地 mail_config.json 配置，严禁硬编码真实个人邮箱）
     imap_server: str = "imap.qq.com"
     imap_port: int = 993
-    account: str = "913223599@qq.com"
+    account: str = ""
     auth_code_env: str = "YS_MAIL_AUTH_CODE"
     # 附件筛选（白名单为空表示不限发件人）
     sender_whitelist: List[str] = field(default_factory=list)
@@ -39,11 +39,14 @@ class MailConfig:
     # SMTP 回传（结果打包发回）
     smtp_server: str = "smtp.163.com"
     smtp_port: int = 465
-    smtp_account: str = "yssw_service@163.com"
+    smtp_account: str = ""
     smtp_auth_code_env: str = "YS_MAIL_SMTP_AUTH_CODE"
-    smtp_display_name: str = "元昇生物注释服务"
-    reply_to: str = "yssw_service@163.com"  # 结果回传默认收件人
+    smtp_display_name: str = "NCBI Bio-Station 注释服务"
+    reply_to: str = ""  # 结果回传默认收件人
     send_dir: str = "results/email_sends"
+    # 自动报告元数据（按需在 mail_config.json 配置）
+    report_company: str = ""
+    report_no_prefix: str = "ANNO"
 
     # 授权码密钥文件（相对路径基于配置文件所在目录；已加入 .gitignore，不入库）
     auth_code_file: str = ".mail_auth"
@@ -129,9 +132,9 @@ def dump_example(path: Optional[Path] = None) -> Path:
     example = {
         "imap_server": "imap.qq.com",
         "imap_port": 993,
-        "account": "913223599@qq.com",
+        "account": "user@example.com",
         "auth_code_env": "YS_MAIL_AUTH_CODE",
-        "sender_whitelist": ["填写发件人邮箱，如 yssw_service@163.com"],
+        "sender_whitelist": ["填写发件人邮箱，如 sender@example.com"],
         "subject_keywords": ["拼接"],
         "attachment_exts": [".fasta", ".fa", ".fna", ".fas", ".fsa", ".seq", ".txt"],
         "max_attach_size_mb": 200,
@@ -141,11 +144,13 @@ def dump_example(path: Optional[Path] = None) -> Path:
         "on_download_cmd": None,
         "smtp_server": "smtp.163.com",
         "smtp_port": 465,
-        "smtp_account": "yssw_service@163.com",
+        "smtp_account": "service@example.com",
         "smtp_auth_code_env": "YS_MAIL_SMTP_AUTH_CODE",
-        "smtp_display_name": "元昇生物注释服务",
-        "reply_to": "yssw_service@163.com",
+        "smtp_display_name": "NCBI Bio-Station 注释服务",
+        "reply_to": "service@example.com",
         "send_dir": "results/email_sends",
+        "report_company": "",
+        "report_no_prefix": "ANNO",
     }
     target.write_text(json.dumps(example, ensure_ascii=False, indent=2), encoding="utf-8")
     return target

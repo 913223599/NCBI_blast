@@ -4,9 +4,15 @@
 """
 
 import glob
+import logging
 import os
 import shutil
 import subprocess
+from pathlib import Path
+
+from src.core.path_guard import resolve_safe_child
+
+logger = logging.getLogger(__name__)
 
 
 class DatabaseManager:
@@ -48,8 +54,11 @@ class DatabaseManager:
         if not out_name:
             out_name = title.replace(" ", "_")
 
-        # 确保输出目录存在
-        out_path = os.path.join(self.db_root, out_name)
+        try:
+            out_path_obj = resolve_safe_child(Path(self.db_root), str(out_name))
+        except ValueError as exc:
+            return False, f"非法的数据库输出名称: {exc}"
+        out_path = str(out_path_obj)
         
         # 构建命令
         cmd = [
@@ -70,6 +79,7 @@ class DatabaseManager:
                 errors="replace",
                 check=True,
                 timeout=1800,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             return True, f"数据库创建成功: {out_name}"
         except subprocess.CalledProcessError as e:
@@ -124,9 +134,12 @@ class DatabaseManager:
         return files
 
     def delete_database(self, db_name):
-        """删除指定的数据库"""
-        # 查找数据库文件
-        db_path = os.path.join(self.db_root, db_name)
+        """删除指定的数据库（严格限制在 db_root 目录内）"""
+        try:
+            db_path = str(resolve_safe_child(Path(self.db_root), str(db_name)))
+        except ValueError as exc:
+            logger.warning("拒绝删除非法数据库名 (%r): %s", db_name, exc)
+            return False
         
         # 尝试删除所有相关文件
         deleted_files = []
@@ -140,6 +153,6 @@ class DatabaseManager:
                     os.remove(f)
                     deleted_files.append(f)
                 except Exception as e:
-                    print(f"删除文件失败 {f}: {e}")
+                    logger.warning("删除数据库文件失败 %s: %s", f, e)
                     
         return len(deleted_files) > 0

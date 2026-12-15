@@ -450,11 +450,16 @@ class BaseAsyncTaskQueue(UnifiedTaskQueueBase):
                 continue
 
             if self.is_paused:
-                # 竞态保护：若取出期间恰好被挂起，回塞等待恢复后再派发
-                await self.queue.put((task_id, req, context))
-                self.queue.task_done()
-                await asyncio.sleep(0.01)
-                continue
+                # 若取出期间恰好被挂起，原地等待恢复而不回塞队尾，保持与 queued_ids 的严格 FIFO 一致
+                while self.is_paused:
+                    await asyncio.sleep(0.05)
+                if task_id in self.cancelled_ids:
+                    if task_id in self.queued_ids:
+                        self.queued_ids.remove(task_id)
+                    self.cancelled_ids.discard(task_id)
+                    self.queue.task_done()
+                    await self._broadcast_snapshot()
+                    continue
 
             if task_id in self.queued_ids:
                 self.queued_ids.remove(task_id)
@@ -682,7 +687,9 @@ class BasePausableSerialQueue(UnifiedTaskQueueBase):
             return
 
         self._is_running = True
-        exclude_ids = [self._current_task_id] if self._current_task_id else []
+        exclude_ids = list(self._queued_ids)
+        if self._current_task_id and self._current_task_id not in exclude_ids:
+            exclude_ids.append(self._current_task_id)
         self._reconcile_interrupted_db(self._get_db(), exclude_task_ids=exclude_ids)
 
         self._worker_task = asyncio.create_task(self._worker_loop())
@@ -794,6 +801,7 @@ class BasePausableSerialQueue(UnifiedTaskQueueBase):
                     self._logger.warning("%s 取消回调异常 (%s): %s", self.engine_label, task_id, cancel_exc)
                 raise
             except Exception as exc:
+                self._logger.exception("%s 队列任务执行异常 (%s): %s", self.engine_label, task_id, exc)
                 try:
                     await self._on_dispatch_error(task_id, exc)
                 except Exception as err_exc:

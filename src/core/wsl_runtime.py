@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from typing import Optional, Tuple
 
+from .compat import win_no_window_flags
+
 logger = logging.getLogger("core.wsl_runtime")
 
 _DISTRO_CACHE_TTL = 60.0
@@ -31,7 +33,12 @@ def reset_wsl_distro_cache() -> None:
 def wsl_is_available() -> bool:
     """轻量同步检查系统是否支持并安装了 WSL（不主动拉起休眠 VM）。"""
     try:
-        res = subprocess.run(["wsl", "--list", "--quiet"], capture_output=True, timeout=5)
+        res = subprocess.run(
+            ["wsl", "--list", "--quiet"],
+            capture_output=True,
+            timeout=5,
+            creationflags=win_no_window_flags(),
+        )
         return res.returncode == 0
     except Exception as exc:
         logger.debug("探测 WSL 可用性失败: %s", exc)
@@ -49,7 +56,12 @@ def wsl_get_best_distro(force_refresh: bool = False) -> str:
 
     selected = "Ubuntu"
     try:
-        res = subprocess.run(["wsl", "--list", "--quiet"], capture_output=True, timeout=3)
+        res = subprocess.run(
+            ["wsl", "--list", "--quiet"],
+            capture_output=True,
+            timeout=3,
+            creationflags=win_no_window_flags(),
+        )
         if res.returncode == 0 and res.stdout:
             output = ""
             for enc in ("utf-16le", "utf-16", "utf-8"):
@@ -76,8 +88,13 @@ def wsl_get_best_distro(force_refresh: bool = False) -> str:
 
 
 def to_wsl_path(windows_path: str) -> str:
-    """将 Windows 绝对/相对路径转换为 WSL `/mnt/<drive>/...` 路径。"""
-    path = Path(windows_path).resolve()
+    """将 Windows 绝对/相对路径转换为 WSL `/mnt/<drive>/...` 路径（已为 POSIX 路径时直接返回）。"""
+    raw = str(windows_path or "").strip()
+    if raw.startswith("/"):
+        return raw
+    path = Path(raw).resolve()
     drive = path.drive.replace(":", "").lower()
+    if not drive:
+        return path.as_posix()
     relative = str(path.relative_to(path.anchor)).replace("\\", "/")
     return f"/mnt/{drive}/{relative}"

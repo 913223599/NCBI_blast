@@ -4,6 +4,7 @@ import shutil
 import logging
 from pathlib import Path
 from datetime import datetime, timedelta
+from .path_guard import resolve_safe_child
 
 logger = logging.getLogger("api_server")
 
@@ -18,15 +19,16 @@ class AssemblyStorage:
 
     @classmethod
     def get_task_dir(cls, task_id: str) -> Path:
-        """获取并创建任务专属目录"""
-        task_dir = cls.BASE_DIR / task_id
+        """获取并创建任务专属目录（强制校验 task_id 防路径穿越）"""
+        task_dir = resolve_safe_child(cls.BASE_DIR, task_id)
         task_dir.mkdir(parents=True, exist_ok=True)
         return task_dir
 
     @classmethod
     def get_results_path(cls, task_id: str, filename: str) -> str:
         """获取任务结果文件的完整路径"""
-        return str((cls.get_task_dir(task_id) / filename).resolve())
+        task_dir = cls.get_task_dir(task_id)
+        return str(resolve_safe_child(task_dir, filename, allow_nested=True))
 
     @classmethod
     def cleanup_old_tasks(cls, days: int = 7):

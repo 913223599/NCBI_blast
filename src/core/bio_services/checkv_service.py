@@ -229,14 +229,24 @@ def run_checkv_quality(
         )
 
     distro = wsl_get_best_distro() or "Ubuntu"
-    check_bin = subprocess.run(
-        ["wsl", "-d", distro, "bash", "-lc", "which checkv"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=15,
-    )
+    win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        check_bin = subprocess.run(
+            ["wsl", "-d", distro, "bash", "-lc", "which checkv"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=win_flags,
+        )
+    except Exception as exc:
+        logger.warning("探测 WSL checkv 可用性异常: %s", exc)
+        return CheckVRunResult(
+            status="unavailable",
+            available=False,
+            reason=f"探测 WSL checkv 异常: {exc}",
+        )
     if check_bin.returncode != 0 or not check_bin.stdout.strip():
         return CheckVRunResult(
             status="unavailable",
@@ -251,9 +261,9 @@ def run_checkv_quality(
     db_wsl = shlex.quote(to_wsl_path(str(db_dir)))
 
     cmd = (
-        f"set -e; mkdir -p {stage}; cp {src_wsl} {stage}/input.fna; "
+        f"set -e; trap 'rm -rf {stage}' EXIT; mkdir -p {stage}; cp {src_wsl} {stage}/input.fna; "
         f"checkv end_to_end {stage}/input.fna {stage}/out -d {db_wsl} -t {n_threads} --remove_tmp; "
-        f"cp -r {stage}/out/. {dst_wsl}/; rm -rf {stage}"
+        f"cp -r {stage}/out/. {dst_wsl}/"
     )
 
     t0 = time.perf_counter()
@@ -265,6 +275,7 @@ def run_checkv_quality(
             encoding="utf-8",
             errors="replace",
             timeout=timeout_sec,
+            creationflags=win_flags,
         )
     except Exception as exc:
         logger.warning("WSL CheckV 运行异常: %s", exc)

@@ -84,6 +84,7 @@ def run_blast_cli(
             errors="replace",
             timeout=timeout,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if native_res.returncode == 0:
             return native_res
@@ -114,6 +115,7 @@ def run_blast_cli(
                     errors="replace",
                     timeout=timeout,
                     check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if wsl_res.returncode == 0:
                     return wsl_res

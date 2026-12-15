@@ -5,8 +5,16 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import subprocess
 
 logger = logging.getLogger("compat")
+
+
+def win_no_window_flags(extra: int = 0) -> int:
+    """Windows 下返回 CREATE_NO_WINDOW（可按位或附加标志），非 Windows 返回 0。"""
+    if os.name != "nt":
+        return 0
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)) | int(extra)
 
 
 def get_short_path_name(long_name: str) -> str:

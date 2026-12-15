@@ -8,13 +8,11 @@ import asyncio
 import json
 import logging
 import shutil
-import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Any, Dict
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 
 from ...assembly.manager import AssemblyManager
@@ -166,13 +164,14 @@ async def get_assembly_status(task_id: str):
 @router.get("/result/{task_id}")
 async def get_assembly_result(task_id: str):
     """获取组装结果指标与产物路径 (Manifest 与 FASTA 深度融合版)"""
-    task_dir = AssemblyStorage.get_task_dir(task_id)
+    clean_id = _validate_clean_task_id(task_id)
+    task_dir = AssemblyStorage.get_task_dir(clean_id)
     if not task_dir.exists():
         return BioResponse.fail("Task directory not found")
 
-    task = assembly_db.get_task(task_id) or {}
+    task = assembly_db.get_task(clean_id) or {}
     payload = await build_assembly_result_payload(
-        task_id,
+        clean_id,
         task,
         task_dir,
         assembly_db_obj=assembly_db,
@@ -184,13 +183,14 @@ async def get_assembly_result(task_id: str):
 @router.get("/download/{task_id}")
 async def download_assembly_fasta(task_id: str):
     """一键下载组装产物 FASTA"""
-    task_dir = AssemblyStorage.get_task_dir(task_id)
-    asm_fasta = find_assembly_fasta(task_id, task_dir)
+    clean_id = _validate_clean_task_id(task_id)
+    task_dir = AssemblyStorage.get_task_dir(clean_id)
+    asm_fasta = find_assembly_fasta(clean_id, task_dir)
     if not asm_fasta or not asm_fasta.exists():
         raise HTTPException(status_code=404, detail="Assembly FASTA file not found")
 
-    task = assembly_db.get_task(task_id) or {}
-    safe_name = (task.get("name") or task_id).replace(" ", "_")
+    task = assembly_db.get_task(clean_id) or {}
+    safe_name = (task.get("name") or clean_id).replace(" ", "_").replace('"', "").replace("\r", "").replace("\n", "")
     return FileResponse(
         path=str(asm_fasta),
         filename=f"{safe_name}_assembly.fasta",
@@ -219,8 +219,9 @@ async def download_standardized_phage_fasta(task_id: str):
 @router.get("/download/{task_id}/contig/{contig_name}")
 async def download_single_contig(task_id: str, contig_name: str):
     """单独下载指定 Contig 的 FASTA 文件 (流式切片提取)"""
-    task_dir = AssemblyStorage.get_task_dir(task_id)
-    asm_fasta = find_assembly_fasta(task_id, task_dir)
+    clean_id = _validate_clean_task_id(task_id)
+    task_dir = AssemblyStorage.get_task_dir(clean_id)
+    asm_fasta = find_assembly_fasta(clean_id, task_dir)
     if not asm_fasta or not asm_fasta.exists():
         raise HTTPException(status_code=404, detail="Assembly FASTA file not found")
 
@@ -230,9 +231,9 @@ async def download_single_contig(task_id: str, contig_name: str):
         raise HTTPException(status_code=404, detail=f"Contig '{clean_target}' not found")
 
     clean_target, fasta_content = extracted
-    task = assembly_db.get_task(task_id) or {}
-    safe_task_name = (task.get("name") or task_id).replace(" ", "_")
-    safe_contig_name = clean_target.replace("/", "_").replace("\\", "_")
+    task = assembly_db.get_task(clean_id) or {}
+    safe_task_name = (task.get("name") or clean_id).replace(" ", "_").replace('"', "").replace("\r", "").replace("\n", "")
+    safe_contig_name = clean_target.replace("/", "_").replace("\\", "_").replace('"', "").replace("\r", "").replace("\n", "")
     download_filename = f"{safe_task_name}_{safe_contig_name}.fasta"
     return Response(
         content=fasta_content.encode("utf-8"),
@@ -243,7 +244,7 @@ async def download_single_contig(task_id: str, contig_name: str):
 
 def _validate_clean_task_id(task_id: str) -> str:
     clean_id = (task_id or "").strip()
-    if not clean_id or any(sep in clean_id for sep in ("/", "\\", "..")):
+    if not clean_id or clean_id in (".", "..") or any(sep in clean_id for sep in ("/", "\\", "..", "\x00", ":")):
         raise HTTPException(status_code=400, detail=f"非法的任务 ID: {task_id}")
     return clean_id
 
@@ -279,8 +280,11 @@ async def get_assembly_report(task_id: str):
 
 
 @router.post("/open-folder/{task_id}")
-async def open_task_folder(task_id: str):
-    """在系统资源管理器中高亮定位组装产物所在目录"""
+async def open_task_folder(task_id: str, request: Request):
+    """在系统资源管理器中高亮定位组装产物所在目录（仅允许本机回环客户端）"""
+    from ..services.local_desktop_service import ensure_loopback_request, open_local_folder_safe
+
+    ensure_loopback_request(request, action_label="打开组装产物目录")
     clean_id = _validate_clean_task_id(task_id)
 
     task_dir = AssemblyStorage.get_task_dir(clean_id).resolve()
@@ -295,17 +299,10 @@ async def open_task_folder(task_id: str):
 
     asm_fasta = target_dir / "assembly.fasta"
     try:
-        if sys.platform == "win32":
-            if asm_fasta.exists():
-                subprocess.Popen(["explorer.exe", f"/select,{asm_fasta.resolve()}"])
-            else:
-                subprocess.Popen(["explorer.exe", str(target_dir.resolve())])
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", str(target_dir.resolve())])
-        else:
-            subprocess.Popen(["xdg-open", str(target_dir.resolve())])
+        open_local_folder_safe(target_dir, select_file=asm_fasta if asm_fasta.exists() else None)
         return BioResponse.ok({"message": "已打开产物目录", "path": str(target_dir)})
     except Exception as e:
+        logger.warning("打开组装产物目录失败 (%s): %s", target_dir, e)
         return BioResponse.fail(f"打开目录失败: {e}")
 
 
@@ -328,13 +325,14 @@ async def stop_assembly_task(task_id: str):
 @router.delete("/tasks/{task_id}")
 async def delete_assembly_task(task_id: str):
     """删除拼接任务记录与物理文件"""
-    assembly_queue.mark_cancelled(task_id)
-    assembly_queue.remove_task_from_queue(task_id)
-    assembly_db.delete_task(task_id)
-    task_dir = AssemblyStorage.get_task_dir(task_id)
+    clean_id = _validate_clean_task_id(task_id)
+    assembly_queue.mark_cancelled(clean_id)
+    assembly_queue.remove_task_from_queue(clean_id)
+    assembly_db.delete_task(clean_id)
+    task_dir = AssemblyStorage.get_task_dir(clean_id)
     if task_dir.exists():
         shutil.rmtree(task_dir, ignore_errors=True)
-    return BioResponse.ok(f"Task {task_id} and its files have been removed.")
+    return BioResponse.ok(f"Task {clean_id} and its files have been removed.")
 
 
 @router.post("/queue/pause")
