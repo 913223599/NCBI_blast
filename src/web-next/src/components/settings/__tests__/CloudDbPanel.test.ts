@@ -595,7 +595,7 @@ describe('CloudDbPanel 4-Tab 模块化云端数据库设置面板', () => {
     const syncPanel = wrapper.find('[data-testid="cloud-sync-panel"]')
     expect(syncPanel.exists()).toBe(true)
     expect(syncPanel.text()).toContain('dev-lab-workstation-01')
-    expect(syncPanel.text()).toContain('已关闭（仅允许影子预演）')
+    expect(syncPanel.text()).toContain('已关闭（仅允许预览与对比）')
     expect(syncPanel.find('[data-testid="sync-toggle-btn"]').exists()).toBe(true)
     expect(syncPanel.find('[data-testid="sync-dry-run-bacterial"]').exists()).toBe(true)
     expect(syncPanel.find('[data-testid="sync-push-bacterial"]').exists()).toBe(true)
@@ -1111,7 +1111,7 @@ describe('CloudDbPanel 4-Tab 模块化云端数据库设置面板', () => {
       reset_cursors: false,
     })
     expect(wrapper.find('[data-testid="sync-pull-summary"]').text()).toContain('12')
-    expect(wrapper.find('[data-testid="sync-pull-summary"]').text()).toContain('L0 水位')
+    expect(wrapper.find('[data-testid="sync-pull-summary"]').text()).toContain('快速校验一致')
 
     // 哈希对账
     await wrapper.find('[data-testid="sync-reconcile-bacterial"]').trigger('click')
@@ -1127,6 +1127,89 @@ describe('CloudDbPanel 4-Tab 模块化云端数据库设置面板', () => {
     await flushPromises()
     expect(mockPreflightCloudDbMerge).toHaveBeenCalledWith('bacterial')
     expect(wrapper.find('[data-testid="sync-preflight-summary"]').text()).toContain('EC-26-0001')
+  })
+
+  it('云库同步卡片主操作区仅保留上传与正式拉取，诊断工具默认折叠并在发现差异时提供快捷修复', async () => {
+    mockGetCloudDbConfigs.mockResolvedValue(createMockProfiles())
+    mockPullCloudDbToLocal
+      .mockResolvedValueOnce({
+        success: true,
+        ok: true,
+        profile_id: 'bacterial',
+        target_mode: 'production',
+        upper_bound_ts: '2026-12-15 10:30:00.000',
+        pulled_count: 5,
+        deleted_count: 1,
+        reconnect_count: 0,
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        ok: true,
+        profile_id: 'bacterial',
+        target_mode: 'shadow',
+        compare_mode: 'three_tier_indexed',
+        upper_bound_ts: '2026-12-15 10:31:00.000',
+        pulled_count: 2,
+        deleted_count: 0,
+        reconnect_count: 0,
+        shadow_comparison: {
+          matched: false,
+          compare_mode: 'three_tier_indexed',
+          tables: {
+            freezers: {
+              matched: false,
+              shadow_count: 3,
+              prod_count: 1,
+              compare_method: 'pk_range_diff',
+            },
+          },
+        },
+      })
+    mockReconcileCloudDbHashes.mockResolvedValue({
+      success: true,
+      ok: true,
+      profile_id: 'bacterial',
+      target_mode: 'production',
+      total_cloud_rows: 3,
+      total_local_rows: 1,
+      drift_count: 2,
+      healed_count: 2,
+      checked_at: '2026-12-15T10:32:00Z',
+    })
+
+    const CloudDbPanel = (await import('../CloudDbPanel.vue')).default
+    const wrapper = mount(CloudDbPanel)
+    await flushPromises()
+    await wrapper.find('[data-testid="cloud-db-tab-sync"]').trigger('click')
+
+    // 1. 原生 details 诊断工具区默认折叠
+    const detailsEl = wrapper.find('[data-testid="sync-tools-details-bacterial"]')
+    expect(detailsEl.exists()).toBe(true)
+    expect((detailsEl.element as HTMLDetailsElement).open).toBe(false)
+
+    // 2. 主操作区「从云端拉取」触发确认后拉取到正式库
+    const pullProdBtn = wrapper.find('[data-testid="sync-pull-prod-bacterial"]')
+    expect(pullProdBtn.exists()).toBe(true)
+    await pullProdBtn.trigger('click')
+    await flushPromises()
+    expect(mockConfirm).toHaveBeenCalledTimes(1)
+    expect(mockPullCloudDbToLocal).toHaveBeenNthCalledWith(1, 'bacterial', {
+      target_mode: 'production',
+      page_size: 200,
+      reset_cursors: false,
+    })
+
+    // 3. 只读对比发现差异后，差异摘要卡直接渲染快捷「从云端补拉修复」按钮
+    await wrapper.find('[data-testid="sync-pull-shadow-bacterial"]').trigger('click')
+    await flushPromises()
+    const healBtn = wrapper.find('[data-testid="sync-diff-heal-btn"]')
+    expect(healBtn.exists()).toBe(true)
+    await healBtn.trigger('click')
+    await flushPromises()
+    expect(mockReconcileCloudDbHashes).toHaveBeenCalledWith('bacterial', {
+      target_mode: 'shadow',
+      auto_heal: true,
+    })
   })
 
   it('Phase 2C Tab 3 展示拉取游标并支持人工冲突处置与唯一键强覆禁用守卫', async () => {

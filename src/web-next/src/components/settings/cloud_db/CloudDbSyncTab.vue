@@ -44,6 +44,23 @@ function formatCompareMethodLabel(method?: string): string {
       return ''
   }
 }
+
+function formatPullTargetModeLabel(mode?: string): string {
+  return mode === 'production'
+    ? t('cloud_db.pull_mode_production')
+    : t('cloud_db.pull_mode_readonly')
+}
+
+function resolvePullProfileId(raw?: string): CloudDbProfileId | null {
+  if (raw === 'bacterial' || raw === 'viral') return raw
+  return null
+}
+
+function handleHealLastPullDiff(): void {
+  const pid = resolvePullProfileId(props.ctx.lastPullResult.value?.profile_id)
+  if (!pid) return
+  void props.ctx.reconcileHashes(pid)
+}
 </script>
 
 <template>
@@ -162,54 +179,91 @@ function formatCompareMethodLabel(method?: string): string {
 
       <div class="cloud-sync-targets">
         <div v-for="target in syncTargets" :key="target.id" class="cloud-sync-target-card">
-          <div class="cloud-sync-target-title">{{ t(target.titleKey) }}</div>
-          <div class="cloud-sync-target-actions">
-            <button
-              type="button"
-              class="p-btn p-btn-outline cloud-btn-sm"
-              :data-testid="`sync-dry-run-${target.id}`"
-              :disabled="Boolean(ctx.pushingIds[target.id])"
-              @click="ctx.pushOutbox(target.id, true)"
-            >
-              {{ ctx.pushingIds[target.id] ? t('cloud_db.sync_pushing_btn') : t('cloud_db.sync_dry_run_btn') }}
-            </button>
-            <button
-              type="button"
-              class="p-btn p-btn-primary cloud-btn-sm"
-              :data-testid="`sync-push-${target.id}`"
-              :disabled="!ctx.syncStatus.value?.sync_enabled || ctx.readOnlyMode.value || Boolean(ctx.pushingIds[target.id])"
-              @click="ctx.pushOutbox(target.id, false)"
-            >
-              {{ ctx.pushingIds[target.id] ? t('cloud_db.sync_pushing_btn') : t('cloud_db.sync_push_btn') }}
-            </button>
-            <button
-              type="button"
-              class="p-btn p-btn-outline cloud-btn-sm"
-              :data-testid="`sync-pull-shadow-${target.id}`"
-              :disabled="Boolean(ctx.pullingIds[target.id])"
-              @click="ctx.pullToLocal(target.id, { target_mode: 'shadow' })"
-            >
-              {{ ctx.pullingIds[target.id] ? t('cloud_db.pulling_btn') : t('cloud_db.pull_shadow_btn') }}
-            </button>
-            <button
-              type="button"
-              class="p-btn p-btn-outline cloud-btn-sm"
-              :data-testid="`sync-reconcile-${target.id}`"
-              :disabled="Boolean(ctx.reconcilingIds[target.id])"
-              @click="ctx.reconcileHashes(target.id)"
-            >
-              {{ ctx.reconcilingIds[target.id] ? t('cloud_db.reconciling_btn') : t('cloud_db.reconcile_btn') }}
-            </button>
-            <button
-              type="button"
-              class="p-btn p-btn-outline cloud-btn-sm"
-              :data-testid="`sync-preflight-${target.id}`"
-              :disabled="Boolean(ctx.preflightingIds[target.id])"
-              @click="ctx.preflightMerge(target.id)"
-            >
-              {{ ctx.preflightingIds[target.id] ? t('cloud_db.preflighting_btn') : t('cloud_db.preflight_btn') }}
-            </button>
+          <div class="cloud-sync-target-head">
+            <div class="cloud-sync-target-title">{{ t(target.titleKey) }}</div>
+            <div class="cloud-sync-primary-actions">
+              <button
+                type="button"
+                class="p-btn p-btn-primary cloud-btn-sm"
+                :data-testid="`sync-push-${target.id}`"
+                :disabled="!ctx.syncStatus.value?.sync_enabled || ctx.readOnlyMode.value || Boolean(ctx.pushingIds[target.id])"
+                @click="ctx.pushOutbox(target.id, false)"
+              >
+                {{ ctx.pushingIds[target.id] ? t('cloud_db.sync_pushing_btn') : t('cloud_db.sync_push_btn') }}
+              </button>
+              <button
+                type="button"
+                class="p-btn p-btn-outline cloud-btn-sm"
+                :data-testid="`sync-pull-prod-${target.id}`"
+                :disabled="Boolean(ctx.pullingIds[target.id])"
+                @click="ctx.pullToLocal(target.id, { target_mode: 'production' })"
+              >
+                {{ ctx.pullingIds[target.id] ? t('cloud_db.pull_prod_running_btn') : t('cloud_db.pull_prod_btn') }}
+              </button>
+            </div>
           </div>
+
+          <details
+            class="cloud-sync-tools-details"
+            :data-testid="`sync-tools-details-${target.id}`"
+          >
+            <summary class="cloud-sync-tools-summary">
+              {{ t('cloud_db.sync_tools_summary') }}
+            </summary>
+            <div class="cloud-sync-tools-list">
+              <div class="cloud-sync-tool-row">
+                <button
+                  type="button"
+                  class="p-btn p-btn-outline cloud-btn-xs"
+                  :data-testid="`sync-pull-shadow-${target.id}`"
+                  :disabled="Boolean(ctx.pullingIds[target.id])"
+                  @click="ctx.pullToLocal(target.id, { target_mode: 'shadow' })"
+                >
+                  {{ ctx.pullingIds[target.id] ? t('cloud_db.pulling_btn') : t('cloud_db.pull_shadow_btn') }}
+                </button>
+                <span class="cloud-sync-tool-desc">{{ t('cloud_db.sync_tool_diff_desc') }}</span>
+              </div>
+
+              <div class="cloud-sync-tool-row">
+                <button
+                  type="button"
+                  class="p-btn p-btn-outline cloud-btn-xs"
+                  :data-testid="`sync-dry-run-${target.id}`"
+                  :disabled="Boolean(ctx.pushingIds[target.id])"
+                  @click="ctx.pushOutbox(target.id, true)"
+                >
+                  {{ ctx.pushingIds[target.id] ? t('cloud_db.sync_pushing_btn') : t('cloud_db.sync_dry_run_btn') }}
+                </button>
+                <span class="cloud-sync-tool-desc">{{ t('cloud_db.sync_tool_preview_desc') }}</span>
+              </div>
+
+              <div class="cloud-sync-tool-row">
+                <button
+                  type="button"
+                  class="p-btn p-btn-outline cloud-btn-xs"
+                  :data-testid="`sync-reconcile-${target.id}`"
+                  :disabled="Boolean(ctx.reconcilingIds[target.id])"
+                  @click="ctx.reconcileHashes(target.id)"
+                >
+                  {{ ctx.reconcilingIds[target.id] ? t('cloud_db.reconciling_btn') : t('cloud_db.reconcile_btn') }}
+                </button>
+                <span class="cloud-sync-tool-desc">{{ t('cloud_db.sync_tool_reconcile_desc') }}</span>
+              </div>
+
+              <div class="cloud-sync-tool-row">
+                <button
+                  type="button"
+                  class="p-btn p-btn-outline cloud-btn-xs"
+                  :data-testid="`sync-preflight-${target.id}`"
+                  :disabled="Boolean(ctx.preflightingIds[target.id])"
+                  @click="ctx.preflightMerge(target.id)"
+                >
+                  {{ ctx.preflightingIds[target.id] ? t('cloud_db.preflighting_btn') : t('cloud_db.preflight_btn') }}
+                </button>
+                <span class="cloud-sync-tool-desc">{{ t('cloud_db.sync_tool_preflight_desc') }}</span>
+              </div>
+            </div>
+          </details>
         </div>
       </div>
 
@@ -405,7 +459,9 @@ function formatCompareMethodLabel(method?: string): string {
           <div class="cloud-diag-title">
             <span>{{ t('cloud_db.pull_summary_title') }}</span>
             <span class="cloud-pill cloud-pill-code">{{ ctx.lastPullResult.value.profile_id }}</span>
-            <span class="cloud-pill cloud-pill-code">{{ ctx.lastPullResult.value.target_mode || 'shadow' }}</span>
+            <span class="cloud-pill cloud-pill-code">
+              {{ formatPullTargetModeLabel(ctx.lastPullResult.value.target_mode) }}
+            </span>
             <span
               v-if="ctx.lastPullResult.value.compare_mode === 'three_tier_indexed'"
               class="cloud-pill cloud-pill-info"
@@ -424,9 +480,29 @@ function formatCompareMethodLabel(method?: string): string {
               }}
             </span>
           </div>
-          <span v-if="ctx.lastPullResult.value.upper_bound_ts" class="cloud-diag-time">
-            {{ ctx.lastPullResult.value.upper_bound_ts }}
-          </span>
+          <div class="cloud-diag-header-right">
+            <button
+              v-if="
+                ctx.lastPullResult.value.shadow_comparison &&
+                !ctx.lastPullResult.value.shadow_comparison.matched &&
+                resolvePullProfileId(ctx.lastPullResult.value.profile_id)
+              "
+              type="button"
+              class="p-btn p-btn-primary cloud-btn-xs"
+              data-testid="sync-diff-heal-btn"
+              :disabled="Boolean(ctx.reconcilingIds[ctx.lastPullResult.value.profile_id])"
+              @click="handleHealLastPullDiff()"
+            >
+              {{
+                ctx.reconcilingIds[ctx.lastPullResult.value.profile_id]
+                  ? t('cloud_db.reconciling_btn')
+                  : t('cloud_db.sync_diff_heal_btn')
+              }}
+            </button>
+            <span v-if="ctx.lastPullResult.value.upper_bound_ts" class="cloud-diag-time">
+              {{ ctx.lastPullResult.value.upper_bound_ts }}
+            </span>
+          </div>
         </div>
 
         <div class="cloud-sync-metrics">

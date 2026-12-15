@@ -623,7 +623,7 @@ export function useCloudDbSync(profilesRef: Ref<CloudDbProfile[]>) {
           elapsed_sec: pullProgress.value?.elapsed_sec ?? 0,
         }
         appStore.showNotification(
-          t('cloud_db.pull_done_msg', {
+          t(mode === 'production' ? 'cloud_db.pull_prod_done_msg' : 'cloud_db.pull_shadow_done_msg', {
             name: targetName,
             pulled: res.pulled_count ?? 0,
             deleted: res.deleted_count ?? 0,
