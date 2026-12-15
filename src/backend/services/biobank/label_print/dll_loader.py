@@ -96,9 +96,10 @@ def _register_dll_dir(candidate_dir: Path) -> bool:
     if not candidate_dir.is_dir():
         return False
     dir_str = str(candidate_dir.resolve())
-    if hasattr(os, "add_dll_directory"):
+    add_dll_dir = getattr(os, "add_dll_directory", None)
+    if callable(add_dll_dir):
         try:
-            cookie = os.add_dll_directory(dir_str)
+            cookie = add_dll_dir(dir_str)
             _dll_directory_cookies.append(cookie)
         except OSError as exc:
             logger.debug("注册 DLL 搜索路径失败 (%s): %s", dir_str, exc)

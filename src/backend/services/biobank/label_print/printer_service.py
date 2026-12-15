@@ -39,11 +39,23 @@ class _DocInfo1W(ctypes.Structure):
     )
 
 
-def _load_winspool() -> Optional[ctypes.WinDLL]:
+def _get_win_last_error() -> int:
+    fn: Any = getattr(ctypes, "get_last_error", None)
+    if callable(fn):
+        code = fn()
+        if isinstance(code, int):
+            return code
+    return 0
+
+
+def _load_winspool() -> Optional[Any]:
     if sys.platform != "win32":
         return None
+    win_dll_cls = getattr(ctypes, "WinDLL", None)
+    if win_dll_cls is None:
+        return None
     try:
-        winspool = ctypes.WinDLL("winspool.drv", use_last_error=True)  # type: ignore[attr-defined]
+        winspool = win_dll_cls("winspool.drv", use_last_error=True)
         winspool.EnumPrintersW.argtypes = [
             wintypes.DWORD,
             wintypes.LPWSTR,
@@ -100,7 +112,7 @@ def _load_winspool() -> Optional[ctypes.WinDLL]:
         return None
 
 
-def _get_default_printer_name(winspool: ctypes.WinDLL) -> str:
+def _get_default_printer_name(winspool: Any) -> str:
     buf_len = wintypes.DWORD(0)
     winspool.GetDefaultPrinterW(None, ctypes.byref(buf_len))
     if buf_len.value <= 0:
@@ -111,7 +123,7 @@ def _get_default_printer_name(winspool: ctypes.WinDLL) -> str:
     return ""
 
 
-def _enum_windows_printers(winspool: ctypes.WinDLL) -> List[Dict[str, Any]]:
+def _enum_windows_printers(winspool: Any) -> List[Dict[str, Any]]:
     flags = _PRINTER_ENUM_LOCAL | _PRINTER_ENUM_CONNECTIONS
     needed = wintypes.DWORD(0)
     returned = wintypes.DWORD(0)
@@ -212,7 +224,7 @@ class PrinterService:
         page_started = False
         try:
             if not winspool.OpenPrinterW(target_name, ctypes.byref(h_printer), None):
-                err_code = ctypes.get_last_error()
+                err_code = _get_win_last_error()
                 return {
                     "success": False,
                     "simulated": False,
@@ -224,7 +236,7 @@ class PrinterService:
             doc_info = _DocInfo1W(pDocName=doc_name, pOutputFile=None, pDatatype="RAW")
             job_id = int(winspool.StartDocPrinterW(h_printer, 1, ctypes.byref(doc_info)))
             if job_id <= 0:
-                err_code = ctypes.get_last_error()
+                err_code = _get_win_last_error()
                 return {
                     "success": False,
                     "simulated": False,
@@ -234,7 +246,7 @@ class PrinterService:
             doc_started = True
 
             if not winspool.StartPagePrinter(h_printer):
-                err_code = ctypes.get_last_error()
+                err_code = _get_win_last_error()
                 return {
                     "success": False,
                     "simulated": False,
@@ -246,7 +258,7 @@ class PrinterService:
             written = wintypes.DWORD(0)
             buf = ctypes.create_string_buffer(raw_bytes, len(raw_bytes))
             if not winspool.WritePrinter(h_printer, buf, len(raw_bytes), ctypes.byref(written)):
-                err_code = ctypes.get_last_error()
+                err_code = _get_win_last_error()
                 return {
                     "success": False,
                     "simulated": False,
