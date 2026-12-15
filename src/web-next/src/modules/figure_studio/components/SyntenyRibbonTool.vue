@@ -321,30 +321,6 @@ onActivated(() => {
 </template>
 
 <style scoped>
-.tool-layout { display: flex; flex: 1; min-height: 0; height: 100%; overflow: hidden; }
-.tool-sidebar { width: 340px; min-width: 340px; background: #fff; border-right: 1px solid #e2e8f0; padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
-.sec-head { display: flex; justify-content: space-between; align-items: center; }
-.sec-head h3 { margin: 0; font-size: 14px; color: #0f172a; }
-.btn-link { background: none; border: none; color: #2563eb; font-size: 11px; font-weight: 700; cursor: pointer; }
-.sec-desc { margin: 0; font-size: 11px; color: #64748b; line-height: 1.5; }
-.form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.field { display: flex; flex-direction: column; gap: 4px; }
-.field label { font-size: 11px; font-weight: 600; color: #475569; }
-.check-list { max-height: 190px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px; display: flex; flex-direction: column; gap: 5px; background: #f8fafc; }
-.check-item { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #0f172a; cursor: pointer; }
-.check-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.check-meta { font-size: 10px; color: #64748b; flex-shrink: 0; }
-.empty-mini { font-size: 11px; color: #64748b; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 6px; padding: 8px; }
-.neo-select, .neo-input { width: 100%; border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px 8px; font-size: 12px; background: #fff; box-sizing: border-box; }
-.chk { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #334155; cursor: pointer; }
-.btn-primary { margin-top: 4px; width: 100%; padding: 9px; border: none; border-radius: 8px; background: #0f766e; color: #fff; font-size: 12px; font-weight: 700; cursor: pointer; }
-.btn-primary:hover:not(:disabled) { background: #115e59; }
-.btn-primary:disabled { opacity: 0.6; cursor: not-allowed; }
-.track-order-list { list-style: none; margin: 0; padding: 4px; border: 1px solid #e2e8f0; border-radius: 6px; background: #f8fafc; display: flex; flex-direction: column; gap: 4px; max-height: 140px; overflow-y: auto; }
-.track-order-item { display: flex; align-items: center; gap: 6px; padding: 4px 6px; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 5px; font-size: 11px; cursor: grab; }
-.track-drag-handle { color: #94a3b8; font-weight: 700; user-select: none; }
-.track-item-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #0f172a; font-weight: 600; }
-.track-item-btns { display: inline-flex; gap: 3px; flex-shrink: 0; }
-.track-move-btn { border: 1px solid #cbd5e1; background: #f8fafc; color: #334155; border-radius: 4px; font-size: 10px; padding: 1px 5px; cursor: pointer; }
-.track-move-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+@import '../styles/studioToolCommon.css';
+.check-list { max-height: 190px; gap: 5px; }
 </style>
