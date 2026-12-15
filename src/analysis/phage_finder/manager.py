@@ -54,6 +54,24 @@ UnifiedPhageModel: Any = None
 logger = logging.getLogger("PhageDiscoveryManager")
 
 
+STREAMING_BP_THRESHOLD: int = 10_000_000
+
+
+def should_use_streaming_scan(total_bp: int, has_source_fasta: bool) -> bool:
+    """大体积输入（>10 Mbp）且具备源 FASTA 时自动启用分片落盘与断点续跑模式，防内存 OOM。"""
+    return bool(has_source_fasta and total_bp > STREAMING_BP_THRESHOLD)
+
+
+def _write_streaming_target_fasta(target_seqs: Dict[str, str], target_path: Path) -> Path:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(target_path, "w", encoding="utf-8") as fh:
+        for cid, seq in target_seqs.items():
+            fh.write(f">{cid}\n")
+            for idx in range(0, len(seq), 80):
+                fh.write(seq[idx : idx + 80] + "\n")
+    return target_path
+
+
 class PhageDiscoveryManager:
     """单例管理前噬菌体发现工作台全生命周期。"""
 
@@ -393,20 +411,45 @@ class PhageDiscoveryManager:
                         prefer_unified=True,
                     )
                     upm = unified_model_cls(dna_scanner=scanner, judge_bundle=judge_bundle)
-                    emit_progress(
-                        38,
-                        f"正在执行 Unified 分化按需扫描与 200bp 精细边界切割 ({total_bp:,} bp)...",
-                        (
-                            f"[STEP 3/5] 启动 {model_disp} 扫描解码 (seed={seed_thr:.2f}, extend={ext_thr:.2f}, "
-                            f"sub={sub_thr:.2f}, plateau=({plateau_min_w}, {plateau_sec_thr}))"
-                        ),
+                    staged_fa_raw = context.get("staged_fasta_path")
+                    staged_fa = Path(str(staged_fa_raw)) if staged_fa_raw else None
+                    use_streaming = should_use_streaming_scan(
+                        total_bp,
+                        has_source_fasta=bool(staged_fa and staged_fa.is_file() and hasattr(upm, "scan_fasta_streaming")),
                     )
-                    unified_res = upm.scan_sequences(
-                        target_seqs,
-                        collect_profiles=True,
-                        profile_flank_bp=2000,
-                        collect_score_tracks=True,
-                    )
+                    if use_streaming:
+                        stream_fa = (
+                            staged_fa
+                            if (staged_fa is not None and not req.selected_contigs and source_format == "fasta")
+                            else _write_streaming_target_fasta(target_seqs, out_dir / "streaming_input.fasta")
+                        )
+                        emit_progress(
+                            38,
+                            f"检测到超大基因组 ({total_bp:,} bp)，启用流式分片与断点保护扫描...",
+                            f"[STEP 3/5] 路由至 scan_fasta_streaming (chunk={STREAMING_BP_THRESHOLD:,} bp, resume=True)",
+                        )
+                        unified_res = upm.scan_fasta_streaming(
+                            stream_fa,
+                            out_dir=out_dir / "streaming_ckpt",
+                            chunk_max_bp=STREAMING_BP_THRESHOLD,
+                            resume=True,
+                            export_outputs=False,
+                        )
+                    else:
+                        emit_progress(
+                            38,
+                            f"正在执行 Unified 分化按需扫描与 200bp 精细边界切割 ({total_bp:,} bp)...",
+                            (
+                                f"[STEP 3/5] 启动 {model_disp} 扫描解码 (seed={seed_thr:.2f}, extend={ext_thr:.2f}, "
+                                f"sub={sub_thr:.2f}, plateau=({plateau_min_w}, {plateau_sec_thr}))"
+                            ),
+                        )
+                        unified_res = upm.scan_sequences(
+                            target_seqs,
+                            collect_profiles=True,
+                            profile_flank_bp=2000,
+                            collect_score_tracks=True,
+                        )
                     unified_suppressed = list(unified_res.suppressed_candidates)
                     unified_routing_stats = dict(unified_res.routing_stats)
 

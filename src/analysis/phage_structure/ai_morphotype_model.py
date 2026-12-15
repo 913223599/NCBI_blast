@@ -16,11 +16,12 @@ import gc
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
-import torch
-import torch.nn as nn
+
+if TYPE_CHECKING:
+    from ._fine_role_mlp import FineRoleOrfMLP as FineRoleOrfMLP
 
 from ...workbench.models.tool_config import ToolConfig
 from .portable_ai_runtime import (
@@ -105,7 +106,7 @@ FUSION_META_V2_DIM: int = 8 + len(FINE_ROLE_CHANNELS) + STRUCT_TOTAL_DIM + 1  # 
 
 _AI_PREDICTOR_CACHE: Dict[str, Dict[str, Any]] = {}
 _JUDGE_RUNTIME_CACHE: Dict[str, Any] = {}
-_FINE_MLP_CACHE: Dict[Tuple[int, str], nn.Module] = {}
+_FINE_MLP_CACHE: Dict[Tuple[int, str], Any] = {}
 
 
 def get_ai_model_paths(
@@ -174,6 +175,8 @@ def release_ai_judge_memory() -> None:
     _FINE_MLP_CACHE.clear()
     gc.collect()
     try:
+        import torch
+
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             if hasattr(torch.cuda, "ipc_collect"):
@@ -188,6 +191,7 @@ def load_unified_judge_seq_model(
     project_root: Optional[Path] = None,
 ) -> Tuple[Any, str, str]:
     """加载并缓存冻结的 UnifiedJudge V4.3 主序列+操纵子注意力网络。"""
+    import torch
     from ...phage_discovery.inference.judge_region_refiner import resolve_unified_version_tag
     from ...phage_discovery.student.orf_functional_judge import build_orf_functional_judge
 
@@ -229,28 +233,11 @@ def load_unified_judge_seq_model(
     return model, version_tag, eff_dev
 
 
-class FineRoleOrfMLP(nn.Module):
-    """基于 UnifiedJudge V4.3 逐 ORF 1207 维语义嵌入的 9 通道细粒度结构角色解码器。"""
-
-    def __init__(
-        self,
-        in_dim: int = ORF_EMBED_DIM,
-        num_roles: int = len(FINE_ROLE_CHANNELS),
-    ) -> None:
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.LayerNorm(in_dim),
-            nn.Linear(in_dim, 256),
-            nn.GELU(),
-            nn.Dropout(0.25),
-            nn.Linear(256, 128),
-            nn.GELU(),
-            nn.Dropout(0.20),
-            nn.Linear(128, num_roles),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+def __getattr__(name: str) -> Any:
+    if name == "FineRoleOrfMLP":
+        from ._fine_role_mlp import FineRoleOrfMLP
+        return FineRoleOrfMLP
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def encode_fine_role_targets(proteins: Sequence[StructureProteinItem]) -> np.ndarray:
@@ -273,6 +260,9 @@ def predict_fine_role_probs(
     """基于纯 CPU state_dict 重建 FineRoleOrfMLP 并批量输出逐 ORF 9 通道细粒度概率。"""
     if orf_embed.shape[0] == 0:
         return np.zeros((0, len(FINE_ROLE_CHANNELS)), dtype=np.float32)
+
+    import torch
+    from ._fine_role_mlp import FineRoleOrfMLP
 
     cache_key = (id(state_dict), device)
     model = _FINE_MLP_CACHE.get(cache_key)
@@ -352,6 +342,8 @@ def extract_unified_judge_orf_and_genome_features(
     acc_func = np.zeros((m, NUM_JUDGE_CLASSES), dtype=np.float64)
     acc_intact = np.zeros((m, NUM_JUDGE_CLASSES), dtype=np.float64)
     acc_weight = np.zeros(m, dtype=np.float64)
+
+    import torch
 
     center = 0.5 * (CTX_WIN_ORFS - 1)
     half_span = max(1.0, 0.5 * CTX_WIN_ORFS)

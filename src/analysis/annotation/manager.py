@@ -262,8 +262,65 @@ class AnnotationManager:
                     t["position"] = 1
         return tasks
 
+    @staticmethod
+    def _load_sidecar_json(path: Path, desc: str) -> Any:
+        if not path.exists():
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as exc:
+            logger.warning("读取 %s 失败 (%s): %s", desc, path.name, exc)
+            return None
+
+    @staticmethod
+    def _refresh_cds_summary(
+        summary: Dict[str, Any],
+        features: List[Dict[str, Any]],
+        primary_checkv: Any,
+    ) -> None:
+        ann_cnt = 0
+        hypo_cnt = 0
+        cat_dist: Dict[str, int] = {}
+        engine_contrib: Dict[str, int] = {}
+        for feat in features:
+            if feat.get("feature_type") != "CDS":
+                continue
+            if AnnotationFuser.is_unannotated(feat.get("product")):
+                hypo_cnt += 1
+            else:
+                ann_cnt += 1
+            cat = feat.get("category") or "Other Functional"
+            cat_dist[cat] = cat_dist.get(cat, 0) + 1
+            eng = feat.get("source_engine") or "Pharokka"
+            engine_contrib[eng] = engine_contrib.get(eng, 0) + 1
+        summary["annotated_count"] = ann_cnt
+        summary["hypothetical_count"] = hypo_cnt
+        summary["category_distribution"] = cat_dist
+        summary["engine_contributions"] = engine_contrib
+        if isinstance(primary_checkv, dict):
+            summary.setdefault("checkv_quality", primary_checkv.get("checkv_quality"))
+            summary.setdefault("checkv_completeness", primary_checkv.get("completeness"))
+            summary.setdefault("checkv_contamination", primary_checkv.get("contamination"))
+
+    @staticmethod
+    def _load_gbk_preview(task_work_dir: Path, task_id: str) -> str:
+        gbk_file = task_work_dir / f"{task_id}.gbk"
+        if not gbk_file.exists():
+            gbk_candidates = list(task_work_dir.glob("*.gbk")) + list(task_work_dir.glob("*/*.gbk"))
+            if gbk_candidates:
+                gbk_file = gbk_candidates[0]
+        if not gbk_file.exists() or gbk_file.stat().st_size >= 50 * 1024 * 1024:
+            return ""
+        try:
+            with open(gbk_file, "r", encoding="utf-8", errors="ignore") as f:
+                return f.read()
+        except Exception as exc:
+            logger.error("Failed to read GBK file (%s): %s", gbk_file, exc)
+            return ""
+
     def get_task_result(self, task_id: str) -> Optional[Dict[str, Any]]:
-        """获取指定任务的详细结果数据"""
+        """获取指定任务的详细结果数据（仅在任务已为 completed 时回填摘要，严禁只读查询篡改状态）"""
         task = annotation_db.get_task(task_id)
         if not task:
             return None
@@ -271,10 +328,7 @@ class AnnotationManager:
         # 性能优化：若任务处于排队或等待状态，无需扫描磁盘，直接返回状态
         if task.get("status") in ("queued", "pending"):
             waiting_ids = annotation_queue.get_waiting_ids()
-            if task_id in waiting_ids:
-                task["position"] = waiting_ids.index(task_id) + 1
-            else:
-                task["position"] = 1
+            task["position"] = waiting_ids.index(task_id) + 1 if task_id in waiting_ids else 1
             task["features"] = []
             task["feature_count"] = 0
             task["gbk_content"] = ""
@@ -282,110 +336,47 @@ class AnnotationManager:
             return task
 
         task_work_dir = self.results_dir / task_id
-        features_json_file = task_work_dir / "features.json"
-        
-        features = []
-        if features_json_file.exists():
-            try:
-                with open(features_json_file, "r", encoding="utf-8") as f:
-                    features = json.load(f)
-            except Exception as e:
-                logger.error(f"Failed to read features.json for {task_id}: {e}")
+        loaded_features = self._load_sidecar_json(task_work_dir / "features.json", "features.json")
+        features = loaded_features if isinstance(loaded_features, list) else []
 
-        # 合并生物安全审计证据与 Anti-CRISPR 功能注释
-        safety_audit = task.get("safety_audit")
-        if not safety_audit:
-            audit_json_file = task_work_dir / "safety_audit.json"
-            if audit_json_file.exists():
-                try:
-                    with open(audit_json_file, "r", encoding="utf-8") as f:
-                        safety_audit = json.load(f)
-                        task["safety_audit"] = safety_audit
-                except Exception as _exc:
-                    logger.warning("读取生物安全审计结果 safety_audit.json 失败: %s", _exc)
+        safety_audit = task.get("safety_audit") or self._load_sidecar_json(
+            task_work_dir / "safety_audit.json", "生物安全审计结果"
+        )
+        if safety_audit:
+            task["safety_audit"] = safety_audit
 
-        # 读取并透传 CheckV 完整性与污染评估结果，防止回写 DB 时冲刷丢失
-        checkv_data = task.get("checkv")
-        if not checkv_data:
-            checkv_json_file = task_work_dir / "checkv_result.json"
-            if checkv_json_file.exists():
-                try:
-                    with open(checkv_json_file, "r", encoding="utf-8") as f:
-                        checkv_data = json.load(f)
-                        task["checkv"] = checkv_data
-                except Exception as _exc:
-                    logger.warning("读取 CheckV 结果 checkv_result.json 失败: %s", _exc)
+        checkv_data = task.get("checkv") or self._load_sidecar_json(
+            task_work_dir / "checkv_result.json", "CheckV 评估结果"
+        )
+        if checkv_data:
+            task["checkv"] = checkv_data
 
         primary_checkv = checkv_data.get("primary") if isinstance(checkv_data, dict) else None
-        checkv_quality = None
-        if isinstance(task.get("summary"), dict):
-            checkv_quality = task["summary"].get("checkv_quality")
+        summary = task.get("summary")
+        checkv_quality = summary.get("checkv_quality") if isinstance(summary, dict) else None
         if not checkv_quality and isinstance(primary_checkv, dict):
             checkv_quality = primary_checkv.get("checkv_quality")
         task["checkv_quality"] = checkv_quality
 
-        if features and "summary" in task and isinstance(task["summary"], dict):
-            ann_cnt = sum(1 for f in features if f.get("feature_type") == "CDS" and not AnnotationFuser.is_unannotated(f.get("product")))
-            hypo_cnt = sum(1 for f in features if f.get("feature_type") == "CDS" and AnnotationFuser.is_unannotated(f.get("product")))
-            task["summary"]["annotated_count"] = ann_cnt
-            task["summary"]["hypothetical_count"] = hypo_cnt
-            
-            cat_dist = {}
-            engine_contrib = {}
-            for f in features:
-                if f.get("feature_type") == "CDS":
-                    c = f.get("category") or "Other Functional"
-                    cat_dist[c] = cat_dist.get(c, 0) + 1
-                    eng = f.get("source_engine") or "Pharokka"
-                    engine_contrib[eng] = engine_contrib.get(eng, 0) + 1
-            task["summary"]["category_distribution"] = cat_dist
-            task["summary"]["engine_contributions"] = engine_contrib
-            if isinstance(primary_checkv, dict):
-                task["summary"].setdefault("checkv_quality", primary_checkv.get("checkv_quality"))
-                task["summary"].setdefault("checkv_completeness", primary_checkv.get("completeness"))
-                task["summary"].setdefault("checkv_contamination", primary_checkv.get("contamination"))
-
-            # 同步持久化回写数据库
-            try:
-                annotation_db.mark_completed(
-                    task_id=task_id,
-                    summary=task["summary"],
-                    files=task.get("files") or {},
-                    safety_audit=safety_audit,
-                    checkv=checkv_data,
-                )
-            except Exception as _exc:
-                logger.warning("回填注释结果摘要至 DB 失败: %s", _exc)
-
-        # 读取 GBK 文本摘要或完整内容
-        gbk_file = task_work_dir / f"{task_id}.gbk"
-        if not gbk_file.exists():
-            # 查找任意 .gbk
-            gbk_candidates = list(task_work_dir.glob("*.gbk")) + list(task_work_dir.glob("*/*.gbk"))
-            if gbk_candidates:
-                gbk_file = gbk_candidates[0]
-
-        gbk_content = ""
-        if gbk_file.exists() and gbk_file.stat().st_size < 50 * 1024 * 1024:  # 小于 50MB 可直接载入内存传递
-            try:
-                with open(gbk_file, "r", encoding="utf-8", errors="ignore") as f:
-                    gbk_content = f.read()
-            except Exception as e:
-                logger.error(f"Failed to read GBK file: {e}")
+        if features and isinstance(summary, dict):
+            self._refresh_cds_summary(summary, features, primary_checkv)
+            # 严格守卫：仅当任务状态本身为 completed 时才允许刷新持久化摘要，防止 running/failed/cancelled 被误改写
+            if task.get("status") == "completed":
+                try:
+                    annotation_db.mark_completed(
+                        task_id=task_id,
+                        summary=summary,
+                        files=task.get("files") or {},
+                        safety_audit=safety_audit,
+                        checkv=checkv_data,
+                    )
+                except Exception as exc:
+                    logger.warning("回填注释结果摘要至 DB 失败: %s", exc)
 
         task["features"] = features
         task["feature_count"] = len(features)
-        task["gbk_content"] = gbk_content
+        task["gbk_content"] = self._load_gbk_preview(task_work_dir, task_id)
         task["work_dir"] = str(task_work_dir.resolve())
-
-        # 计算排队位置
-        if task.get("status") in ("queued", "pending"):
-            waiting_ids = annotation_queue.get_waiting_ids()
-            if task_id in waiting_ids:
-                task["position"] = waiting_ids.index(task_id) + 1
-            else:
-                task["position"] = 1
-
         return task
 
     def _rebuild_ffn_if_needed(self, task_work_dir: Path) -> Optional[Path]:

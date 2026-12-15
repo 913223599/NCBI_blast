@@ -381,15 +381,23 @@ class UnifiedPhageModel:
         *,
         stage1_2_subdir: str = "stage1_2",
         workers: int = 16,
-        device: str = "cuda",
+        device: Optional[str] = None,
         active_experts: Sequence[str] = ALL_UNIFIED_EXPERTS,
         prefer_unified_judge: bool = True,
     ) -> "UnifiedPhageModel":
+        resolved_device = device
+        if resolved_device is None:
+            try:
+                import torch
+
+                resolved_device = "cuda" if torch.cuda.is_available() else "cpu"
+            except Exception:
+                resolved_device = "cpu"
         root = Path(models_v4_root).resolve()
-        dna_scanner = GenomeScanner.from_model_dir(root / stage1_2_subdir, workers=workers, device=device)
+        dna_scanner = GenomeScanner.from_model_dir(root / stage1_2_subdir, workers=workers, device=resolved_device)
         need_protein = bool(set(active_experts) - {"boundary"})
         bundle = (
-            load_judge_ensemble_bundle(root, device=device, prefer_unified=prefer_unified_judge)
+            load_judge_ensemble_bundle(root, device=resolved_device, prefer_unified=prefer_unified_judge)
             if need_protein
             else None
         )

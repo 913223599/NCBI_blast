@@ -13,11 +13,12 @@ Stage 1.2 噬菌体功能基因分区（9 大客观功能模块）三源合一�
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
-import torch
-from torch import nn
+
+if TYPE_CHECKING:
+    from .multitask_loss import HomoscedasticMultiTaskLoss as HomoscedasticMultiTaskLoss
 
 FUNCTIONAL_PARTITION_NAMES: Tuple[str, ...] = (
     "head_packaging",
@@ -408,6 +409,73 @@ def _interval_iou(s1: float, e1: float, s2: float, e2: float) -> float:
     return inter / union
 
 
+def _filter_window_candidate_orfs(
+    cand_orfs: List[Tuple[int, int, int, Dict[str, Any]]],
+    win_s: float,
+    win_e: float,
+) -> List[Tuple[float, float, float, float, int, Dict[str, Any]]]:
+    win_cands: List[Tuple[float, float, float, float, int, Dict[str, Any]]] = []
+    for os_bp, oe_bp, ostr, oinfo in cand_orfs:
+        if oe_bp <= win_s or os_bp >= win_e:
+            continue
+        clip_s = max(win_s, float(os_bp))
+        clip_e = min(win_e, float(oe_bp))
+        if clip_e > clip_s:
+            win_cands.append((float(os_bp), float(oe_bp), clip_s, clip_e, ostr, oinfo))
+    return win_cands
+
+
+def _match_orf_token_to_annotation(
+    token_row: np.ndarray,
+    win_s: float,
+    win_e: float,
+    win_len: float,
+    win_cands: List[Tuple[float, float, float, float, int, Dict[str, Any]]],
+    iou_threshold: float,
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    if abs(float(token_row[6])) > 1e-7 or abs(float(token_row[7])) > 1e-7:
+        rel_s, rel_e = float(token_row[6]), float(token_row[7])
+        tok_strand = 1 if float(token_row[1]) >= 0.0 else -1
+    else:
+        rel_s, rel_e = float(token_row[0]), float(token_row[1])
+        tok_strand = 1 if float(token_row[3]) >= 0.0 else -1
+
+    tok_s = win_s + rel_s * win_len
+    tok_e = win_s + rel_e * win_len
+    if tok_e <= tok_s:
+        return False, None
+
+    tok_cs, tok_ce = max(win_s, tok_s), min(win_e, tok_e)
+    best_iou = 0.0
+    best_info: Optional[Dict[str, Any]] = None
+    for raw_s, raw_e, cs, ce, cstrand, cinfo in win_cands:
+        if cstrand != 0 and cstrand != tok_strand:
+            continue
+        iou_raw = _interval_iou(tok_s, tok_e, raw_s, raw_e)
+        iou_clip = _interval_iou(tok_cs, tok_ce, cs, ce) if tok_ce > tok_cs else 0.0
+        iou = max(iou_raw, iou_clip)
+        if iou > best_iou:
+            best_iou = iou
+            best_info = cinfo
+
+    if best_info is not None and best_iou >= iou_threshold:
+        return True, best_info
+    return True, None
+
+
+def _is_contradictory_negative_window(
+    cid: str,
+    label: int,
+    func_row: np.ndarray,
+    structural_cnt: int,
+    non_clean_contig_prefixes: Tuple[str, ...],
+) -> bool:
+    if label != 0 or any(cid.startswith(pfx) for pfx in non_clean_contig_prefixes):
+        return False
+    core_struct_modules = int(np.sum(func_row[:4] > 0.5))
+    return core_struct_modules >= 2 or (structural_cnt >= 2 and int(np.sum(func_row[:8] > 0.5)) >= 2)
+
+
 def build_window_and_orf_functional_targets(
     contig_ids: np.ndarray,
     starts: np.ndarray,
@@ -435,116 +503,63 @@ def build_window_and_orf_functional_targets(
     sem_targets = np.zeros((n_win, 4), dtype=np.float32)
     adv_host_counts = np.zeros(n_win, dtype=np.int32)
     clean_labels = labels.astype(np.int8, copy=True)
+    zero_sem = np.zeros(4, dtype=np.float32)
 
     for i in range(n_win):
         cid = str(contig_ids[i])
-        win_s = float(starts[i])
-        win_e = float(ends[i])
+        win_s, win_e = float(starts[i]), float(ends[i])
         win_len = max(1.0, win_e - win_s)
         cnt = min(max_orfs, max(0, int(orf_counts[i])))
-        cand_orfs = contig_annotated_orfs.get(cid, [])
+        win_cands = _filter_window_candidate_orfs(contig_annotated_orfs.get(cid, []), win_s, win_e)
 
-        # 预先筛选与当前窗口有交集的候选注释 ORF（保留原始坐标与裁剪坐标以兼容跨窗边界基因）
-        win_cands: List[Tuple[float, float, float, float, int, Dict[str, Any]]] = []
-        for os_bp, oe_bp, ostr, oinfo in cand_orfs:
-            if oe_bp <= win_s or os_bp >= win_e:
-                continue
-            clip_s = max(win_s, float(os_bp))
-            clip_e = min(win_e, float(oe_bp))
-            if clip_e > clip_s:
-                win_cands.append((float(os_bp), float(oe_bp), clip_s, clip_e, ostr, oinfo))
-
-        phage_ortholog_cnt = 0
         structural_cnt = 0
         has_unknown_phage_orf = False
 
-        # 1. 逐个 ORF Token 槽位按 IoU >= iou_threshold 进行坐标与链方向对齐
         for k in range(cnt):
-            # 标准 expert_c_orf Token 格式：col 6 = rel_start, col 7 = rel_end, col 1 = strand
-            if abs(float(orf_tokens[i, k, 6])) > 1e-7 or abs(float(orf_tokens[i, k, 7])) > 1e-7:
-                rel_s = float(orf_tokens[i, k, 6])
-                rel_e = float(orf_tokens[i, k, 7])
-                tok_strand = 1 if float(orf_tokens[i, k, 1]) >= 0.0 else -1
-            else:
-                rel_s = float(orf_tokens[i, k, 0])
-                rel_e = float(orf_tokens[i, k, 1])
-                tok_strand = 1 if float(orf_tokens[i, k, 3]) >= 0.0 else -1
-            tok_s = win_s + rel_s * win_len
-            tok_e = win_s + rel_e * win_len
-            if tok_e <= tok_s:
+            valid_tok, best_info = _match_orf_token_to_annotation(
+                orf_tokens[i, k], win_s, win_e, win_len, win_cands, iou_threshold
+            )
+            if not valid_tok:
                 continue
-            tok_cs = max(win_s, tok_s)
-            tok_ce = min(win_e, tok_e)
-
-            best_iou = 0.0
-            best_info: Optional[Dict[str, Any]] = None
-            for raw_s, raw_e, cs, ce, cstrand, cinfo in win_cands:
-                if cstrand != 0 and cstrand != tok_strand:
-                    continue
-                iou_raw = _interval_iou(tok_s, tok_e, raw_s, raw_e)
-                iou_clip = _interval_iou(tok_cs, tok_ce, cs, ce) if tok_ce > tok_cs else 0.0
-                iou = max(iou_raw, iou_clip)
-                if iou > best_iou:
-                    best_iou = iou
-                    best_info = cinfo
-
             orf_phage_valid[i, k] = 1.0
-            if best_info is not None and best_iou >= iou_threshold:
-                is_ph = bool(best_info.get("is_phage_ortholog", False))
-                is_kn = bool(best_info.get("is_func_known", True))
-                fvec = np.asarray(best_info["func_vec"], dtype=np.float32)
-                svec = np.asarray(best_info.get("sem4_vec", np.zeros(4, dtype=np.float32)), dtype=np.float32)
-
-                orf_phage_targets[i, k] = 1.0 if is_ph else 0.0
-                orf_func_targets[i, k] = fvec
-                func_targets[i] = np.maximum(func_targets[i], fvec)
-                sem_targets[i] = np.maximum(sem_targets[i], svec)
-
-                if is_ph:
-                    phage_ortholog_cnt += 1
-                    if np.any(fvec[:4] > 0.5):
-                        structural_cnt += 1
-
-                if is_ph and not is_kn:
-                    # 关键机制：对 unknown function 噬菌体同源蛋白豁免 P0..P8 负梯度惩罚
-                    orf_func_valid[i, k] = 0.0
-                    has_unknown_phage_orf = True
-                else:
-                    orf_func_valid[i, k] = 1.0
-                if bool(best_info.get("adversarial_host_flag", False)):
-                    adv_host_counts[i] += 1
-            else:
-                # 未命中任何已知噬菌体或特殊功能注释的普通背景 ORF
+            if best_info is None:
                 orf_phage_targets[i, k] = 0.0
                 orf_func_valid[i, k] = 1.0
+                continue
 
-        # 2. 补充汇总窗口内可能未被 Top-36 Token 捕获但实质落入窗口的注释 ORF
+            is_ph = bool(best_info.get("is_phage_ortholog", False))
+            is_kn = bool(best_info.get("is_func_known", True))
+            fvec = np.asarray(best_info["func_vec"], dtype=np.float32)
+            svec = np.asarray(best_info.get("sem4_vec", zero_sem), dtype=np.float32)
+
+            orf_phage_targets[i, k] = 1.0 if is_ph else 0.0
+            orf_func_targets[i, k] = fvec
+            func_targets[i] = np.maximum(func_targets[i], fvec)
+            sem_targets[i] = np.maximum(sem_targets[i], svec)
+            if is_ph and np.any(fvec[:4] > 0.5):
+                structural_cnt += 1
+            if is_ph and not is_kn:
+                orf_func_valid[i, k] = 0.0
+                has_unknown_phage_orf = True
+            else:
+                orf_func_valid[i, k] = 1.0
+            if bool(best_info.get("adversarial_host_flag", False)):
+                adv_host_counts[i] += 1
+
         for _, _, cs, ce, _, cinfo in win_cands:
             if (ce - cs) >= 120.0:
-                fvec = np.asarray(cinfo["func_vec"], dtype=np.float32)
-                svec = np.asarray(cinfo.get("sem4_vec", np.zeros(4, dtype=np.float32)), dtype=np.float32)
-                func_targets[i] = np.maximum(func_targets[i], fvec)
-                sem_targets[i] = np.maximum(sem_targets[i], svec)
+                func_targets[i] = np.maximum(func_targets[i], np.asarray(cinfo["func_vec"], dtype=np.float32))
+                sem_targets[i] = np.maximum(sem_targets[i], np.asarray(cinfo.get("sem4_vec", zero_sem), dtype=np.float32))
                 if bool(cinfo.get("is_phage_ortholog", False)) and not bool(cinfo.get("is_func_known", True)):
                     has_unknown_phage_orf = True
 
-        # 若窗口内含未知功能噬菌体蛋白，对窗口级未显式激活的 P0..P7 维度豁免负向梯度惩罚
         if has_unknown_phage_orf:
-            for d in range(8):
-                if func_targets[i, d] < 0.5:
-                    func_valid_mask[i, d] = 0.0
+            func_valid_mask[i, :8] = np.where(func_targets[i, :8] < 0.5, 0.0, func_valid_mask[i, :8])
 
-        # 3. 严格多模块核心结构矛盾负样本清洗：
-        # 仅当看似负样本窗口出现 >=2 个不同病毒体核心结构/裂解模块 (P0..P3) 或 >=2 个独立结构 ORF 共生时才视为漏标原噬菌体；
-        # 绝不因通用细菌 P5(复制)/P6(调控)/P7(辅助防御)/P8(转座子) 或 phrog_unknown 误清洗正常细菌背景负样本
-        if clean_contradictory_negatives and int(labels[i]) == 0:
-            if not any(cid.startswith(pfx) for pfx in non_clean_contig_prefixes):
-                core_struct_modules = int(np.sum(func_targets[i, :4] > 0.5))
-                if (
-                    core_struct_modules >= 2
-                    or (structural_cnt >= 2 and int(np.sum(func_targets[i, :8] > 0.5)) >= 2)
-                ):
-                    clean_labels[i] = -1
+        if clean_contradictory_negatives and _is_contradictory_negative_window(
+            cid, int(labels[i]), func_targets[i], structural_cnt, non_clean_contig_prefixes
+        ):
+            clean_labels[i] = -1
 
     return {
         "func_targets": func_targets,
@@ -840,39 +855,8 @@ def deduplicate_sequences_kmer(
     return kept
 
 
-class HomoscedasticMultiTaskLoss(nn.Module):
-    """
-    Kendall et al. (CVPR 2018) 同方差任务不确定性自动加权损失函数：
-    L_total = sum_i (0.5 * exp(-s_i) * L_i + 0.5 * s_i)，其中 s_i = log(sigma_i^2) 为可学习对数方差。
-    """
-
-    def __init__(
-        self,
-        num_tasks: int,
-        init_log_vars: Optional[Sequence[float]] = None,
-        min_log_var: float = -4.0,
-        max_log_var: float = 4.0,
-    ) -> None:
-        super().__init__()
-        if num_tasks < 1:
-            raise ValueError("num_tasks must be >= 1")
-        self.num_tasks = num_tasks
-        self.min_log_var = min_log_var
-        self.max_log_var = max_log_var
-        if init_log_vars is not None:
-            init_t = torch.tensor(list(init_log_vars), dtype=torch.float32)
-            if init_t.numel() != self.num_tasks:
-                raise ValueError("init_log_vars length must match num_tasks")
-        else:
-            init_t = torch.zeros(self.num_tasks, dtype=torch.float32)
-        self.log_vars = nn.Parameter(init_t)
-
-    def forward(self, losses: Sequence[torch.Tensor]) -> torch.Tensor:
-        if len(losses) != self.num_tasks:
-            raise ValueError(f"Expected {self.num_tasks} task losses, got {len(losses)}")
-        total = torch.zeros((), dtype=losses[0].dtype, device=losses[0].device)
-        for i, task_loss in enumerate(losses):
-            s_i = torch.clamp(self.log_vars[i], min=self.min_log_var, max=self.max_log_var)
-            precision = torch.exp(-s_i)
-            total = total + 0.5 * precision * task_loss + 0.5 * s_i
-        return total
+def __getattr__(name: str) -> Any:
+    if name == "HomoscedasticMultiTaskLoss":
+        from .multitask_loss import HomoscedasticMultiTaskLoss
+        return HomoscedasticMultiTaskLoss
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -5,6 +5,7 @@ HostMatrixRenderer - 双进化树联动宿主裂解谱热图 & 对角化稀疏�
 - Quinones-Olvera et al., Nature Communications (2024) 10.1038/s41467-024-47416-z Fig. 4c（双树联动热图）
 - DepoCatalog, Nature Communications (2026) 10.1038/s41467-026-73570-7 Fig. 2（对角化血清型×解聚酶/噬菌体稀疏矩阵）
 """
+import logging
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -13,7 +14,6 @@ import numpy as np
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.figure import Figure
 from matplotlib.patches import Patch, Rectangle
-from scipy.cluster.hierarchy import dendrogram, leaves_list, linkage
 
 from ..models import HostMatrixRenderRequest
 from ..palette import (
@@ -23,6 +23,17 @@ from ..palette import (
     get_journal_palette,
     save_publication_figure,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _try_import_scipy_hierarchy():
+    try:
+        from scipy.cluster.hierarchy import dendrogram, leaves_list, linkage
+        return dendrogram, leaves_list, linkage
+    except ImportError:
+        logger.warning("未安装 scipy，HostMatrixRenderer 将降级跳过层次聚类与树状图绘制")
+        return None, None, None
 
 _HEAT_CMAP = LinearSegmentedColormap.from_list(
     "host_lvt",
@@ -74,14 +85,16 @@ def _draw_dual_tree_heatmap(
     pal = get_journal_palette(req.palette)
     cmap = _HEAT_MONO if req.palette == "monochrome" else _HEAT_CMAP
 
-    r_link = linkage(mat, method="average") if (req.cluster_rows and nr >= 2) else None
-    if r_link is not None:
+    dendrogram, leaves_list, linkage = _try_import_scipy_hierarchy()
+
+    r_link = linkage(mat, method="average") if (linkage is not None and req.cluster_rows and nr >= 2) else None
+    if r_link is not None and leaves_list is not None:
         r_ord = list(leaves_list(r_link))
         row_labels = [row_labels[i] for i in r_ord]
         mat = mat[r_ord, :]
 
-    c_link = linkage(mat.T, method="average") if (req.cluster_cols and nc >= 2) else None
-    if c_link is not None:
+    c_link = linkage(mat.T, method="average") if (linkage is not None and req.cluster_cols and nc >= 2) else None
+    if c_link is not None and leaves_list is not None:
         c_ord = list(leaves_list(c_link))
         col_labels = [col_labels[i] for i in c_ord]
         mat = mat[:, c_ord]
@@ -119,7 +132,7 @@ def _draw_dual_tree_heatmap(
 
     # 1. 左侧宿主树
     ax_rtree.axis("off")
-    if r_link is not None:
+    if r_link is not None and dendrogram is not None:
         dendrogram(r_link, orientation="left", ax=ax_rtree, no_labels=True, color_threshold=0.0, above_threshold_color=pal.backbone_color)
         ax_rtree.set_ylim(0, nr * 10)
         ax_rtree.invert_yaxis()
@@ -179,7 +192,7 @@ def _draw_dual_tree_heatmap(
 
     # 5. 底部噬菌体聚类树（完整保留 scipy bottom 反转方向）
     ax_ctree.axis("off")
-    if c_link is not None:
+    if c_link is not None and dendrogram is not None:
         dendrogram(c_link, orientation="bottom", ax=ax_ctree, no_labels=True, color_threshold=0.0, above_threshold_color=pal.backbone_color)
         ax_ctree.set_xlim(0, nc * 10)
         for col_obj in ax_ctree.collections:
