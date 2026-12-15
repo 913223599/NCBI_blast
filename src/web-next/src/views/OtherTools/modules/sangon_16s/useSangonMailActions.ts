@@ -11,9 +11,24 @@ import type {
   ScannedMailItem,
 } from '../../sangonTypes'
 import { postJson } from '../../api'
-import { normalizeOrderKeyFrontend } from './sangonHelpers'
+import { extractErrorMessage, normalizeOrderKeyFrontend } from './sangonHelpers'
 
 const API = '/api/other_tools/sangon_16s'
+
+const MAIL_CREDENTIAL_ERROR_PATTERNS = [
+  '未配置收件邮箱',
+  '未配置发件邮箱',
+  '缺少邮箱授权码',
+  '未找到邮箱授权码',
+  '缺少发件授权码',
+  '邮箱 IMAP 登录失败',
+  '收件邮箱账号格式无效',
+  '邮箱 IMAP 授权码包含非法换行符',
+]
+
+function isMailCredentialError(msg: string): boolean {
+  return MAIL_CREDENTIAL_ERROR_PATTERNS.some((pattern) => msg.includes(pattern))
+}
 
 interface IgnoreOrdersResponse {
   ignored_orders?: Record<string, IgnoredOrderRule>
@@ -86,6 +101,7 @@ export interface SangonMailActionsContext {
   setInfo: (msg: string) => void
   setError: (err: unknown) => void
   loadOverview: () => Promise<void>
+  onMailConfigRequired?: (hint: string, afterSaveAction: 'scan_mail' | null) => void
 }
 
 export function useSangonMailActions(ctx: SangonMailActionsContext) {
@@ -244,6 +260,10 @@ export function useSangonMailActions(ctx: SangonMailActionsContext) {
       )
     } catch (err: unknown) {
       ctx.setError(err)
+      const msg = extractErrorMessage(err)
+      if (isMailCredentialError(msg) && ctx.onMailConfigRequired) {
+        ctx.onMailConfigRequired(msg, null)
+      }
     } finally {
       ctx.sendingMail.value = false
     }
@@ -300,6 +320,10 @@ export function useSangonMailActions(ctx: SangonMailActionsContext) {
       }
     } catch (err: unknown) {
       ctx.setError(err)
+      const msg = extractErrorMessage(err)
+      if (isMailCredentialError(msg) && ctx.onMailConfigRequired) {
+        ctx.onMailConfigRequired(msg, 'scan_mail')
+      }
     } finally {
       ctx.scanningMail.value = false
     }

@@ -26,19 +26,21 @@ SANGON_CSV_HEADERS: List[str] = [
 class MailConfigUpdateRequest(BaseModel):
     imap_server: str = "imap.qq.com"
     imap_port: int = 993
-    account: str = "913223599@qq.com"
-    sender_whitelist: List[str] = ["yssw_service@163.com"]
-    subject_keywords: List[str] = []
-    attachment_exts: List[str] = [".fasta", ".fa", ".fna", ".fas", ".fsa", ".seq", ".txt"]
+    account: str = ""
+    sender_whitelist: List[str] = Field(default_factory=list)
+    subject_keywords: List[str] = Field(default_factory=list)
+    attachment_exts: List[str] = Field(
+        default_factory=lambda: [".fasta", ".fa", ".fna", ".fas", ".fsa", ".seq", ".txt"]
+    )
     max_attach_size_mb: int = 200
     since_days: int = 7
     download_dir: str = "results/email_downloads"
     mark_seen: bool = False
     smtp_server: str = "smtp.qq.com"
     smtp_port: int = 465
-    smtp_account: str = "913223599@qq.com"
+    smtp_account: str = ""
     smtp_display_name: str = "元昇生物注释服务"
-    reply_to: str = "yssw_service@163.com"
+    reply_to: str = ""
     send_dir: str = "results/email_sends"
     migrate: bool = True
 

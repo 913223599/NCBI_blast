@@ -18,6 +18,7 @@ import PopoverMenu from '../components/PopoverMenu.vue'
 import SangonMailRecords from '../components/SangonMailRecords.vue'
 import SangonIgnoreModal from '../components/SangonIgnoreModal.vue'
 import SangonAccountModal from '../components/SangonAccountModal.vue'
+import SangonMailConfigModal from '../components/SangonMailConfigModal.vue'
 import MailComposeModal from '../components/MailComposeModal.vue'
 import { useSangonPipeline } from './sangon_16s/useSangonPipeline'
 
@@ -30,7 +31,7 @@ const {
   orderFilter, orderPage, orderPageSize, checkedOrderNames, selectedOrder, resultHeaders,
   resultRows, searchKeyword, resultPage, resultPageSize, forceReblast, scannedMails,
   hasScannedMails, scanningMail, mailFilter, mailSummary, busy, actionMessage, errorMessage,
-  showCleanup, cleanupTargetOrders, showAuthModal, imapMasked, imapReady, imapFile, imapKeyInput,
+  showCleanup, cleanupTargetOrders, showAuthModal, mailConfigForm, mailAuthInfo, mailConfigHint, mailConfigSubmitLabel,
   sangonAuth, browserEnv, repairingBrowser, showSangonAuthModal, sangonAuthHint, autoConfirmFee,
   autoBlastAfterDownload, showSendModal, loadingSendDraft, sendingMail, sendOrderTarget, sendDraft,
   runtime, showLogs, cleanupOptions, activeOrders, ignoredOrders, ignoredOrdersCount,
@@ -51,7 +52,7 @@ const {
   handleImportDownloads, handleClaimSingleOrder, handleClaimSingleCandidate, handleIgnoreOrders,
   handleToggleMailIgnore, handleSaveIgnoreKeywords, openSendResultModal, resetSangonSendDraft,
   confirmSendResultMail, handleCheckNewOrders, handleInitOrderFromMail, handleRunPipeline,
-  openCleanupModal, confirmCleanup, openAuthEditor, saveImapAuth, openSangonAuthEditor,
+  openCleanupModal, confirmCleanup, openAuthEditor, closeAuthEditor, saveMailConfig, openSangonAuthEditor,
   closeSangonAuthEditor, handleSaveSangonAuth, handleClearSangonPassword,
   handleToggleAutoConfirmFee, handleRepairBrowser, handleAutoDownloadOrders,
 } = useSangonPipeline(mailRecordsRef)
@@ -325,7 +326,9 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
               <button type="button" class="menu-item" @click="close(); openSangonAuthEditor()">
                 无头浏览器自检与修复 ({{ browserEnvShortLabel }})...
               </button>
-              <button type="button" class="menu-item" @click="close(); openAuthEditor()">邮箱 Key 配置</button>
+              <button type="button" class="menu-item" @click="close(); openAuthEditor()">
+                {{ mailAccount ? `邮箱配置 (${mailAccount})` : '邮箱配置 (未配置)...' }}
+              </button>
               <button type="button" class="menu-item" @click="close(); showIgnoreModal = true">
                 跳过与忽略规则{{ ignoredOrdersCount > 0 ? ` (${ignoredOrdersCount})` : '...' }}
               </button>
@@ -865,26 +868,17 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
       />
     </div>
 
-    <!-- 邮箱 Key 弹窗 -->
-    <div v-if="showAuthModal" class="modal-backdrop" @click.self="showAuthModal = false">
-      <div class="modal-card">
-        <div class="modal-header">
-          <h3>邮箱 Key（IMAP 授权码）</h3>
-          <button type="button" class="close-btn" @click="showAuthModal = false">&times;</button>
-        </div>
-        <div class="modal-body">
-          <div class="auth-row">
-            <span>当前状态: {{ imapReady ? `已配置 (${imapMasked})` : '未配置' }}</span>
-          </div>
-          <input v-model="imapKeyInput" type="password" autocomplete="new-password" placeholder="输入新的邮箱授权码，留空不修改" class="key-input" />
-          <div v-if="imapFile" class="auth-file">保存位置: {{ imapFile }}</div>
-        </div>
-        <div class="modal-footer">
-          <button type="button" class="btn-outline" @click="showAuthModal = false">取消</button>
-          <button type="button" class="btn-primary" :disabled="busy" @click="saveImapAuth">保存</button>
-        </div>
-      </div>
-    </div>
+    <!-- 原地邮箱配置弹窗 -->
+    <SangonMailConfigModal
+      :visible="showAuthModal"
+      :config="mailConfigForm"
+      :auth="mailAuthInfo"
+      :busy="busy"
+      :hint-text="mailConfigHint"
+      :submit-label="mailConfigSubmitLabel"
+      @close="closeAuthEditor"
+      @save="saveMailConfig"
+    />
 
     <!-- 发送 16S 结果邮件弹窗 -->
     <MailComposeModal

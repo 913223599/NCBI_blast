@@ -71,12 +71,12 @@ class MailSender:
         smtp_account = str(getattr(self.cfg, "smtp_account", "") or "").strip()
         if not smtp_account:
             raise RuntimeError(
-                "未配置发件邮箱账号：请前往「邮件注释回传 → 邮箱配置」填写发件账号并保存，或在 mail_config.json 中填写 smtp_account。"
+                "未配置发件邮箱账号：请在当前页面的「邮箱配置」中填写发件账号并保存，或在 mail_config.json 中填写 smtp_account。"
             )
         auth = str(self.cfg.smtp_auth_code or "").strip()
         if not auth:
             raise RuntimeError(
-                f"缺少发件授权码：请前往「邮件注释回传 → 邮箱配置」填写 SMTP 授权码，或设置环境变量 {self.cfg.smtp_auth_code_env} 后重试。"
+                f"缺少发件授权码：请在当前页面的「邮箱配置」中填写 SMTP 授权码，或设置环境变量 {self.cfg.smtp_auth_code_env} 后重试。"
             )
         timeout = getattr(self.cfg, "socket_timeout", 60)
         context = ssl.create_default_context()

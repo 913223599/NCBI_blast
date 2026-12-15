@@ -156,14 +156,14 @@ class MailFetcher:
         account = str(getattr(self.cfg, "account", "") or "").strip()
         if not account:
             raise RuntimeError(
-                "未配置收件邮箱账号：请前往「邮件注释回传 → 邮箱配置」填写收件账号并保存，或在 mail_config.json 中填写 account。"
+                "未配置收件邮箱账号：请在当前页面的「邮箱配置」中填写收件账号并保存，或在 mail_config.json 中填写 account。"
             )
         if any(ch in account for ch in ("\r", "\n", " ", "\t")):
             raise RuntimeError("收件邮箱账号格式无效（含空格或换行），请检查邮箱配置后重试。")
         auth = str(self.cfg.auth_code or "").strip()
         if not auth:
             raise RuntimeError(
-                f"缺少邮箱授权码：请前往「邮件注释回传 → 邮箱配置」填写 IMAP 授权码，或设置环境变量 {self.cfg.auth_code_env} 后重试。"
+                f"缺少邮箱授权码：请在当前页面的「邮箱配置」中填写 IMAP 授权码，或设置环境变量 {self.cfg.auth_code_env} 后重试。"
             )
         if any(ch in auth for ch in ("\r", "\n")):
             raise RuntimeError("邮箱 IMAP 授权码包含非法换行符，请重新粘贴保存后重试。")

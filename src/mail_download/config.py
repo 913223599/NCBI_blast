@@ -123,12 +123,12 @@ def load_config(config_path: Optional[str] = None, require_imap_auth: bool = Tru
     cfg.config_dir = str(path.resolve().parent)
     if require_imap_auth and not str(cfg.account or "").strip():
         raise RuntimeError(
-            "未配置收件邮箱账号：请前往「邮件注释回传 → 邮箱配置」填写收件账号并保存，或在 mail_config.json 中填写 account。"
+            "未配置收件邮箱账号：请在当前页面的「邮箱配置」中填写收件账号并保存，或在 mail_config.json 中填写 account。"
         )
     if require_imap_auth and cfg.auth_code is None:
         raise RuntimeError(
-            f"未找到邮箱授权码：请在界面中填写授权码（写入 {cfg.auth_code_file}），"
-            f"或设置环境变量 {cfg.auth_code_env}（QQ 邮箱 IMAP 授权码）。"
+            f"未找到邮箱授权码：请在当前页面的「邮箱配置」中填写 IMAP 授权码（写入 {cfg.auth_code_file}），"
+            f"或设置环境变量 {cfg.auth_code_env}。"
         )
     return cfg
 

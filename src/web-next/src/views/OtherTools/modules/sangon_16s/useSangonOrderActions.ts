@@ -3,6 +3,11 @@
  */
 import type { ComputedRef, Ref } from 'vue'
 import type {
+  SangonMailAuthSnapshot,
+  SangonMailConfigSnapshot,
+  SangonMailConfigSubmitPayload,
+} from '../../components/SangonMailConfigModal.vue'
+import type {
   BrowserEnvStatus,
   DownloadCandidateItem,
   OrderFilterKey,
@@ -43,12 +48,32 @@ interface CleanupResponse {
   freed_mb?: number
 }
 
+export interface MailPipelineRawConfig {
+  imap_server?: string
+  imap_port?: number
+  account?: string
+  sender_whitelist?: string[]
+  subject_keywords?: string[]
+  attachment_exts?: string[]
+  max_attach_size_mb?: number
+  since_days?: number
+  download_dir?: string
+  mark_seen?: boolean
+  smtp_server?: string
+  smtp_port?: number
+  smtp_account?: string
+  smtp_display_name?: string
+  reply_to?: string
+  send_dir?: string
+}
+
 interface MailOverviewAuthResponse {
-  auth?: {
-    imap_ready?: boolean
-    imap_masked?: string
-    imap_file?: string
-  }
+  config?: MailPipelineRawConfig
+  auth?: Partial<SangonMailAuthSnapshot>
+}
+
+interface MailConfigSaveResponse {
+  config?: MailPipelineRawConfig
 }
 
 interface SangonAuthResponse {
@@ -78,10 +103,14 @@ export interface SangonOrderActionsContext {
   showCleanup: Ref<boolean>
   cleanupTargetOrders: Ref<string[]>
   showAuthModal: Ref<boolean>
-  imapMasked: Ref<string>
-  imapReady: Ref<boolean>
-  imapFile: Ref<string>
-  imapKeyInput: Ref<string>
+  mailAccount: Ref<string>
+  mailDisplayName: Ref<string>
+  mailReplyTo: Ref<string>
+  mailRawConfig: Ref<MailPipelineRawConfig>
+  mailConfigForm: Ref<SangonMailConfigSnapshot>
+  mailAuthInfo: Ref<SangonMailAuthSnapshot>
+  mailConfigHint: Ref<string>
+  pendingMailAction: Ref<'scan_mail' | null>
   recentCreatedDirs: Ref<string[]>
   runtime: Ref<SangonRuntimeState>
   trackingRun: Ref<boolean>
@@ -93,6 +122,7 @@ export interface SangonOrderActionsContext {
   selectOrderAndLoadResults: (order: SangonOrderItem) => Promise<void>
   scheduleFollowUpRefresh: () => void
   clearFollowUpTimer: () => void
+  onMailConfigSavedScan?: () => Promise<void>
 }
 
 export function useSangonOrderActions(ctx: SangonOrderActionsContext) {
@@ -232,38 +262,104 @@ export function useSangonOrderActions(ctx: SangonOrderActionsContext) {
     }
   }
 
-  async function openAuthEditor(): Promise<void> {
-    ctx.imapKeyInput.value = ''
+  function applyMailOverviewSnapshot(data: MailOverviewAuthResponse): void {
+    const cfg = data.config
+    if (cfg) {
+      ctx.mailRawConfig.value = { ...cfg }
+      ctx.mailConfigForm.value = {
+        imap_server: cfg.imap_server || 'imap.qq.com',
+        imap_port: Number(cfg.imap_port) || 993,
+        account: cfg.account || '',
+        smtp_server: cfg.smtp_server || 'smtp.qq.com',
+        smtp_port: Number(cfg.smtp_port) || 465,
+        smtp_account: cfg.smtp_account || '',
+        smtp_display_name: cfg.smtp_display_name || '元昇生物注释服务',
+        reply_to: cfg.reply_to || '',
+      }
+      ctx.mailAccount.value = cfg.account || cfg.smtp_account || ''
+      if (cfg.smtp_display_name) ctx.mailDisplayName.value = cfg.smtp_display_name
+      ctx.mailReplyTo.value = cfg.reply_to || ''
+    }
+    if (data.auth) {
+      ctx.mailAuthInfo.value = {
+        imap_ready: Boolean(data.auth.imap_ready),
+        imap_masked: data.auth.imap_masked || '',
+        imap_file: data.auth.imap_file || '',
+        smtp_ready: Boolean(data.auth.smtp_ready),
+        smtp_masked: data.auth.smtp_masked || '',
+        smtp_file: data.auth.smtp_file || '',
+        smtp_separate: Boolean(data.auth.smtp_separate),
+      }
+    }
+  }
+
+  async function openAuthEditor(hint = '', afterSaveAction: 'scan_mail' | null = null): Promise<void> {
+    ctx.mailConfigHint.value = hint
+    ctx.pendingMailAction.value = afterSaveAction
     try {
       const data = await getJson<MailOverviewAuthResponse>(`${MAIL_API}/overview`)
-      ctx.imapReady.value = Boolean(data.auth?.imap_ready)
-      ctx.imapMasked.value = data.auth?.imap_masked || ''
-      ctx.imapFile.value = data.auth?.imap_file || ''
+      applyMailOverviewSnapshot(data)
     } catch {
-      // ignore
+      // 拉取概览失败时仍允许用户使用当前表单原地填写配置
     }
     ctx.showAuthModal.value = true
   }
 
-  async function saveImapAuth(): Promise<void> {
-    if (!ctx.imapKeyInput.value.trim()) {
-      ctx.showAuthModal.value = false
-      return
-    }
+  function closeAuthEditor(): void {
+    ctx.showAuthModal.value = false
+    ctx.mailConfigHint.value = ''
+    ctx.pendingMailAction.value = null
+  }
+
+  async function saveMailConfig(payload: SangonMailConfigSubmitPayload): Promise<void> {
     ctx.busy.value = true
+    let shouldTriggerScan = false
     try {
-      const data = await postJson<MailOverviewAuthResponse>(`${MAIL_API}/auth`, {
-        imap_auth_code: ctx.imapKeyInput.value.trim(),
-        smtp_auth_code: null,
-      })
-      ctx.imapReady.value = Boolean(data.auth?.imap_ready)
-      ctx.imapMasked.value = data.auth?.imap_masked || ''
+      const existing = ctx.mailRawConfig.value || {}
+      // 保留原有邮件流水线的目录、白名单与过滤配置，仅覆盖本弹窗编辑的邮箱核心字段且不触发目录迁移
+      const configBody = {
+        imap_server: payload.imap_server,
+        imap_port: payload.imap_port,
+        account: payload.account,
+        sender_whitelist: existing.sender_whitelist ?? [],
+        subject_keywords: existing.subject_keywords ?? [],
+        attachment_exts: existing.attachment_exts ?? ['.fasta', '.fa', '.fna', '.fas', '.fsa', '.seq', '.txt'],
+        max_attach_size_mb: existing.max_attach_size_mb ?? 200,
+        since_days: existing.since_days ?? 7,
+        download_dir: existing.download_dir || 'results/email_downloads',
+        mark_seen: Boolean(existing.mark_seen ?? false),
+        smtp_server: payload.smtp_server,
+        smtp_port: payload.smtp_port,
+        smtp_account: payload.smtp_account,
+        smtp_display_name: payload.smtp_display_name,
+        reply_to: payload.reply_to,
+        send_dir: existing.send_dir || 'results/email_sends',
+        migrate: false,
+      }
+      const cfgResp = await postJson<MailConfigSaveResponse>(`${MAIL_API}/config`, configBody)
+      applyMailOverviewSnapshot({ config: cfgResp.config || configBody })
+
+      if (payload.imap_auth_code !== null || payload.smtp_auth_code !== null) {
+        const authResp = await postJson<MailOverviewAuthResponse>(`${MAIL_API}/auth`, {
+          imap_auth_code: payload.imap_auth_code,
+          smtp_auth_code: payload.smtp_auth_code,
+        })
+        applyMailOverviewSnapshot(authResp)
+      }
+
+      shouldTriggerScan = ctx.pendingMailAction.value === 'scan_mail'
       ctx.showAuthModal.value = false
-      ctx.setInfo('邮箱 Key 已更新')
+      ctx.mailConfigHint.value = ''
+      ctx.pendingMailAction.value = null
+      ctx.setInfo(`邮箱配置已保存（${payload.account}）`)
     } catch (err: unknown) {
       ctx.setError(err)
     } finally {
       ctx.busy.value = false
+    }
+
+    if (shouldTriggerScan && ctx.onMailConfigSavedScan) {
+      await ctx.onMailConfigSavedScan()
     }
   }
 
@@ -446,7 +542,8 @@ export function useSangonOrderActions(ctx: SangonOrderActionsContext) {
     openCleanupModal,
     confirmCleanup,
     openAuthEditor,
-    saveImapAuth,
+    closeAuthEditor,
+    saveMailConfig,
     openSangonAuthEditor,
     closeSangonAuthEditor,
     handleAutoDownloadOrders,

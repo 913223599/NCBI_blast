@@ -12,6 +12,10 @@ import { createLogger } from '../../../../utils/logger'
 import type { MailDraftPayload } from '../../components/MailComposeModal.vue'
 import type { CleanupOption } from '../../components/CleanupDialog.vue'
 import type {
+  SangonMailAuthSnapshot,
+  SangonMailConfigSnapshot,
+} from '../../components/SangonMailConfigModal.vue'
+import type {
   BrowserEnvStatus,
   DownloadCandidateItem,
   IgnoredOrderRule,
@@ -38,7 +42,7 @@ import {
 } from './sangonHelpers'
 import { hasOrderDownloadChannelImpl, isOrderDownloadableImpl } from './useSangonPipelineShared'
 import { useSangonMailActions } from './useSangonMailActions'
-import { useSangonOrderActions } from './useSangonOrderActions'
+import { useSangonOrderActions, type MailPipelineRawConfig } from './useSangonOrderActions'
 
 export { isProcessingStatus, normalizeOrderKeyFrontend, statusLabel }
 
@@ -69,12 +73,8 @@ interface OverviewResponse {
 }
 
 interface MailOverviewConfigResponse {
-  config?: {
-    account?: string
-    smtp_account?: string
-    smtp_display_name?: string
-    reply_to?: string
-  }
+  config?: MailPipelineRawConfig
+  auth?: Partial<SangonMailAuthSnapshot>
 }
 
 export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } | null>) {
@@ -152,10 +152,32 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
   const cleanupTargetOrders = ref<string[]>([])
 
   const showAuthModal = ref(false)
-  const imapMasked = ref('')
-  const imapReady = ref(false)
-  const imapFile = ref('')
-  const imapKeyInput = ref('')
+  const mailConfigLoaded = ref(false)
+  const mailRawConfig = ref<MailPipelineRawConfig>({})
+  const mailConfigForm = ref<SangonMailConfigSnapshot>({
+    imap_server: 'imap.qq.com',
+    imap_port: 993,
+    account: '',
+    smtp_server: 'smtp.qq.com',
+    smtp_port: 465,
+    smtp_account: '',
+    smtp_display_name: '元昇生物注释服务',
+    reply_to: '',
+  })
+  const mailAuthInfo = ref<SangonMailAuthSnapshot>({
+    imap_ready: false,
+    imap_masked: '',
+    imap_file: '',
+    smtp_ready: false,
+    smtp_masked: '',
+    smtp_file: '',
+    smtp_separate: false,
+  })
+  const mailConfigHint = ref('')
+  const pendingMailAction = ref<'scan_mail' | null>(null)
+  const mailConfigSubmitLabel = computed(() =>
+    pendingMailAction.value === 'scan_mail' ? '保存并重新检查新订单' : '保存配置'
+  )
 
   const sangonAuth = ref<SangonAuthMeta>({
     account: '',
@@ -631,12 +653,38 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
         }
       }
 
-      if (!mailAccount.value) {
+      if (!mailConfigLoaded.value || !mailAccount.value) {
         try {
           const mailMeta = await getJson<MailOverviewConfigResponse>(`${MAIL_API}/overview`)
-          mailAccount.value = mailMeta.config?.account || mailMeta.config?.smtp_account || ''
-          if (mailMeta.config?.smtp_display_name) mailDisplayName.value = mailMeta.config.smtp_display_name
-          mailReplyTo.value = mailMeta.config?.reply_to || ''
+          const cfg = mailMeta.config
+          if (cfg) {
+            mailRawConfig.value = { ...cfg }
+            mailConfigForm.value = {
+              imap_server: cfg.imap_server || 'imap.qq.com',
+              imap_port: Number(cfg.imap_port) || 993,
+              account: cfg.account || '',
+              smtp_server: cfg.smtp_server || 'smtp.qq.com',
+              smtp_port: Number(cfg.smtp_port) || 465,
+              smtp_account: cfg.smtp_account || '',
+              smtp_display_name: cfg.smtp_display_name || '元昇生物注释服务',
+              reply_to: cfg.reply_to || '',
+            }
+            mailAccount.value = cfg.account || cfg.smtp_account || ''
+            if (cfg.smtp_display_name) mailDisplayName.value = cfg.smtp_display_name
+            mailReplyTo.value = cfg.reply_to || ''
+          }
+          if (mailMeta.auth) {
+            mailAuthInfo.value = {
+              imap_ready: Boolean(mailMeta.auth.imap_ready),
+              imap_masked: mailMeta.auth.imap_masked || '',
+              imap_file: mailMeta.auth.imap_file || '',
+              smtp_ready: Boolean(mailMeta.auth.smtp_ready),
+              smtp_masked: mailMeta.auth.smtp_masked || '',
+              smtp_file: mailMeta.auth.smtp_file || '',
+              smtp_separate: Boolean(mailMeta.auth.smtp_separate),
+            }
+          }
+          mailConfigLoaded.value = true
         } catch {
           // 忽略邮件配置加载异常
         }
@@ -704,6 +752,9 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     setInfo,
     setError,
     loadOverview,
+    onMailConfigRequired: (hint, afterSaveAction) => {
+      void orderActions.openAuthEditor(hint, afterSaveAction)
+    },
   })
 
   const orderActions = useSangonOrderActions({
@@ -729,10 +780,14 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     showCleanup,
     cleanupTargetOrders,
     showAuthModal,
-    imapMasked,
-    imapReady,
-    imapFile,
-    imapKeyInput,
+    mailAccount,
+    mailDisplayName,
+    mailReplyTo,
+    mailRawConfig,
+    mailConfigForm,
+    mailAuthInfo,
+    mailConfigHint,
+    pendingMailAction,
     recentCreatedDirs,
     runtime,
     trackingRun,
@@ -744,6 +799,7 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     selectOrderAndLoadResults,
     scheduleFollowUpRefresh,
     clearFollowUpTimer,
+    onMailConfigSavedScan: () => mailActions.handleCheckNewOrders(),
   })
 
   let pollInFlight = false
@@ -1089,10 +1145,10 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     showCleanup,
     cleanupTargetOrders,
     showAuthModal,
-    imapMasked,
-    imapReady,
-    imapFile,
-    imapKeyInput,
+    mailConfigForm,
+    mailAuthInfo,
+    mailConfigHint,
+    mailConfigSubmitLabel,
     sangonAuth,
     browserEnv,
     repairingBrowser,

@@ -457,6 +457,32 @@ class TestImapAndSmtpCredentialValidation(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertIn("邮箱", str(ctx.exception.detail))
 
+    def test_mail_config_update_schema_has_no_hardcoded_personal_emails(self):
+        from src.backend.services.other_tools.schemas import MailConfigUpdateRequest
+
+        req = MailConfigUpdateRequest()
+        self.assertEqual(req.account, "")
+        self.assertEqual(req.smtp_account, "")
+        self.assertEqual(req.reply_to, "")
+        self.assertEqual(req.sender_whitelist, [])
+
+    def test_missing_mail_account_error_guides_current_page_not_other_module(self):
+        from unittest.mock import patch
+        from src.mail_download.sender import MailSender
+
+        with patch.dict("os.environ", {"TEST_IMAP_AUTH_ONLY": "secret123", "TEST_SMTP_AUTH_ONLY": "secret456"}):
+            fetcher = MailFetcher(MailConfig(account="", auth_code_file="", auth_code_env="TEST_IMAP_AUTH_ONLY"))
+            with self.assertRaises(RuntimeError) as f_ctx:
+                fetcher._connect()
+            self.assertNotIn("邮件注释回传", str(f_ctx.exception))
+            self.assertIn("邮箱配置", str(f_ctx.exception))
+
+            sender = MailSender(MailConfig(smtp_account="", smtp_auth_code_file="", smtp_auth_code_env="TEST_SMTP_AUTH_ONLY"))
+            with self.assertRaises(RuntimeError) as s_ctx:
+                sender._connect()
+            self.assertNotIn("邮件注释回传", str(s_ctx.exception))
+            self.assertIn("邮箱配置", str(s_ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
