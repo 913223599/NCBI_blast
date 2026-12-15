@@ -1588,5 +1588,56 @@ def test_online_matching_sync_keeps_distinct_dates_as_separate_assays_and_is_ide
     assert upgraded["external_row_key"] == f"{conn_cfg['id']}::SMPS0002::SMBS0009::date=2026-12-12"
 
 
+def test_sync_sheet_grid_diff_raises_remote_write_error_mapped_to_http_502() -> None:
+    """远端工作表批量写入彻底失败时须抛出带工作表上下文的 RemoteSheetWriteError，并在路由层映射为 HTTP 502。"""
+    from fastapi import HTTPException
+    from src.backend.routes.biobank_connectors import _raise_mapped_http
+    from src.backend.services.biobank.matching_sheet_sync import _sync_sheet_grid_diff
+    from src.backend.services.biobank.tencent_docs_sheet_db import (
+        RemoteSheetWriteError,
+        SheetMutationResult,
+    )
+
+    class _FailingWriteDB(_FakeMatchingSheetDB):
+        def batch_set_cells(self, sheet_name: str, updates: List[Any]) -> Any:
+            del updates
+            return SheetMutationResult(
+                ok=False,
+                operation="batch_set_cells",
+                sheet_name=sheet_name,
+                error="Page.evaluate: 4571026763",
+            )
+
+    fake_db = _FailingWriteDB(
+        {
+            "s1": {
+                "sheet_id": "s1",
+                "title": "SMBS-矩阵",
+                "index": 0,
+                "row_count": 50,
+                "col_count": 20,
+                "cells": {},
+            }
+        }
+    )
+    with pytest.raises(RemoteSheetWriteError) as exc_info:
+        _sync_sheet_grid_diff(
+            fake_db,
+            "SMBS-矩阵",
+            ["噬菌体 \\ 宿主菌", "SMBS0001"],
+            [["SMPS0001", "CL"]],
+            freeze_rows=1,
+            freeze_cols=1,
+        )
+    assert "SMBS-矩阵" in str(exc_info.value)
+    assert "4571026763" in str(exc_info.value)
+
+    with pytest.raises(HTTPException) as http_exc:
+        _raise_mapped_http(exc_info.value)
+    assert http_exc.value.status_code == 502
+    assert "SMBS-矩阵" in str(http_exc.value.detail)
+
+
+
 
 

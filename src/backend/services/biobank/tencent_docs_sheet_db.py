@@ -36,8 +36,13 @@ _SHEET_TYPE_GRID = 1
 _SHEET_ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
 _DEFAULT_MUTATION_TIMEOUT_MS = 25000
 _DEFAULT_READ_SCAN_LIMIT = 10000
+_DEFAULT_BATCH_CELL_LIMIT = 200
 _TRAILING_EMPTY_STOP_ROWS = 150
 _UNSET = object()
+
+
+class RemoteSheetWriteError(RuntimeError):
+    """远端在线表格引擎拒绝写入或同步失败时抛出的业务异常。"""
 _NAV_CONTEXT_ERROR_MARKERS = (
     "execution context was destroyed",
     "most likely because of a navigation",
@@ -140,6 +145,24 @@ def _col_index_to_a1(col_idx: int) -> str:
 
 def _cell_to_a1(row: int, col: int) -> str:
     return f"{_col_index_to_a1(col)}{int(row) + 1}"
+
+
+def _normalize_cell_write_value(value: Any) -> Any:
+    """将清空单元格的空字符串规范化为 None (JS null)，避免引擎拒收空串。"""
+    return None if value == "" else value
+
+
+def _format_single_cell_write_error(sheet_name: str, update: CellUpdate, raw_error: str) -> str:
+    """将单格写入失败（含腾讯文档数字错误码）整理为带表名与 A1 坐标的诊断提示。"""
+    a1 = _cell_to_a1(update.row, update.col)
+    preview = repr(update.value)
+    if len(preview) > 40:
+        preview = preview[:37] + "..."
+    return (
+        f"远端工作表「{sheet_name}」单元格 {a1} 写入被拒绝"
+        f"（值={preview}，原始错误: {raw_error}）；"
+        "请检查该工作表是否存在保护锁定、合并单元格冲突或当前扫码账号编辑权限受限。"
+    )
 
 
 def _extract_cell_raw_and_formatted(cell_data: Any) -> Tuple[Any, str]:
@@ -447,37 +470,63 @@ class TencentDocsSheetDBSession:
             self._ensure_behavior_api_ready(page, required_api, timeout_sec=12.0)
         eval_js = _wrap_async_js_with_timeout(js, timeout_ms) if self._injected_page is None else js
         t0 = time.perf_counter()
-        try:
-            res = page.evaluate(eval_js, arg)
-            self._mutation_dispatched_at = time.monotonic()
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            if isinstance(res, dict) and res.get("ok") is False:
+        max_nav_tries = 3
+        for attempt in range(max_nav_tries):
+            try:
+                res = page.evaluate(eval_js, arg)
+                self._mutation_dispatched_at = time.monotonic()
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                if isinstance(res, dict) and res.get("ok") is False:
+                    return SheetMutationResult(
+                        ok=False,
+                        operation=operation,
+                        sheet_name=sheet_name,
+                        elapsed_ms=round(elapsed_ms, 2),
+                        error=str(res.get("error") or "远端执行返回失败"),
+                        details=dict(res),
+                    )
+                details = dict(res) if isinstance(res, dict) else {"raw": res}
+                return SheetMutationResult(
+                    ok=True,
+                    operation=operation,
+                    sheet_name=sheet_name,
+                    elapsed_ms=round(elapsed_ms, 2),
+                    verified=True,
+                    details=details,
+                )
+            except Exception as exc:
+                if _is_navigation_context_error(exc) and attempt + 1 < max_nav_tries:
+                    logger.warning(
+                        "腾讯文档写操作 %s (%s) 遇到页面导航上下文重建，等待恢复后重试 (%d/%d): %s",
+                        operation,
+                        sheet_name,
+                        attempt + 1,
+                        max_nav_tries - 1,
+                        exc,
+                    )
+                    self._wait_page_dom_quietly(page)
+                    if self._injected_page is None:
+                        self._wait_spreadsheet_app_ready_on_enter(page, 15000)
+                        if required_api:
+                            self._ensure_behavior_api_ready(page, required_api, timeout_sec=12.0)
+                        time.sleep(0.35)
+                    continue
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 return SheetMutationResult(
                     ok=False,
                     operation=operation,
                     sheet_name=sheet_name,
                     elapsed_ms=round(elapsed_ms, 2),
-                    error=str(res.get("error") or "远端执行返回失败"),
-                    details=dict(res),
+                    error=str(exc),
                 )
-            details = dict(res) if isinstance(res, dict) else {"raw": res}
-            return SheetMutationResult(
-                ok=True,
-                operation=operation,
-                sheet_name=sheet_name,
-                elapsed_ms=round(elapsed_ms, 2),
-                verified=True,
-                details=details,
-            )
-        except Exception as exc:
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            return SheetMutationResult(
-                ok=False,
-                operation=operation,
-                sheet_name=sheet_name,
-                elapsed_ms=round(elapsed_ms, 2),
-                error=str(exc),
-            )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return SheetMutationResult(
+            ok=False,
+            operation=operation,
+            sheet_name=sheet_name,
+            elapsed_ms=round(elapsed_ms, 2),
+            error="远端写操作因页面上下文重建重试超限",
+        )
 
     # ─── 工作表级 DDL (Create / Rename / Copy / Delete / Color) ────────
 
@@ -1103,13 +1152,143 @@ class TencentDocsSheetDBSession:
 
     # ─── 单元格 & 行记录级 CRUD ────────────────────────────────────────
 
+    def _dispatch_range_values(
+        self,
+        sheet_name: str,
+        sheet_id: str,
+        chunk: Sequence[CellUpdate],
+    ) -> SheetMutationResult:
+        payload_items = [
+            {
+                "rowIndex": u.row,
+                "colIndex": u.col,
+                "userEnterValue": _normalize_cell_write_value(u.value),
+            }
+            for u in chunk
+        ]
+        js = """async ({sheetId, rangeValues}) => {
+            const api = window.SpreadsheetApp?.behaviorApi?.cellApi;
+            await api.setRangeValue({sheetId, rangeValues});
+            return {ok: true, updated_cells: rangeValues.length};
+        }"""
+        return self._run_mutation(
+            "batch_set_cells",
+            sheet_name,
+            js,
+            {"sheetId": sheet_id, "rangeValues": payload_items},
+            required_api="cellApi",
+        )
+
+    def _write_cell_chunk_adaptive(
+        self,
+        sheet_name: str,
+        sheet_id: str,
+        chunk: Sequence[CellUpdate],
+        *,
+        activated_once: bool = False,
+    ) -> SheetMutationResult:
+        """下发单元格分片；遇远端引擎异常（如数字错误码/大包拒绝）自动激活页签重试并二分拆批降级。"""
+        res = self._dispatch_range_values(sheet_name, sheet_id, chunk)
+        if res.ok:
+            return res
+
+        # JS 侧显式返回 {ok: false, error: ...} 属于确定性业务/断网失败，快速返回以保障上层事务回滚
+        if res.details.get("ok") is False:
+            return res
+
+        # 真实页面首次失败时先激活目标页签并短暂退避重试，兼容非活跃页签或瞬态协同限流
+        if not activated_once and self._injected_page is None:
+            logger.warning(
+                "腾讯文档写入工作表「%s」批次(%d格)失败，尝试激活页签并重试: %s",
+                sheet_name,
+                len(chunk),
+                res.error,
+            )
+            try:
+                self.ensure_sheet_loaded(sheet_name, activate=True)
+            except Exception as act_exc:
+                logger.debug("激活工作表「%s」失败忽略: %s", sheet_name, act_exc)
+            time.sleep(0.25)
+            retry_res = self._dispatch_range_values(sheet_name, sheet_id, chunk)
+            if retry_res.ok or retry_res.details.get("ok") is False:
+                return retry_res
+            res = retry_res
+
+        if len(chunk) > 1:
+            mid = len(chunk) // 2
+            logger.warning(
+                "腾讯文档写入工作表「%s」批次(%d格)被拒绝，自动对半拆批(%d + %d)重试: %s",
+                sheet_name,
+                len(chunk),
+                mid,
+                len(chunk) - mid,
+                res.error,
+            )
+            left = self._write_cell_chunk_adaptive(
+                sheet_name,
+                sheet_id,
+                chunk[:mid],
+                activated_once=True,
+            )
+            if not left.ok:
+                return left
+            if self._injected_page is None:
+                time.sleep(0.06)
+            right = self._write_cell_chunk_adaptive(
+                sheet_name,
+                sheet_id,
+                chunk[mid:],
+                activated_once=True,
+            )
+            if not right.ok:
+                return right
+            return SheetMutationResult(
+                ok=True,
+                operation="batch_set_cells",
+                sheet_name=sheet_name,
+                elapsed_ms=round(left.elapsed_ms + right.elapsed_ms, 2),
+                verified=True,
+                details={"updated_cells": len(chunk), "split_recovered": True},
+            )
+
+        only = chunk[0]
+        # 若字符串以公式前缀符号（+ / - / =）开头被表格引擎拒绝，加前导单引号按纯文本回退写入
+        if (
+            isinstance(only.value, str)
+            and only.value
+            and only.value[0] in ("+", "-", "=")
+        ):
+            text_update = CellUpdate(row=only.row, col=only.col, value=f"'{only.value}")
+            quoted_res = self._dispatch_range_values(sheet_name, sheet_id, [text_update])
+            if quoted_res.ok:
+                return quoted_res
+
+        raw_err = str(res.error or "远端拒绝写入")
+        return SheetMutationResult(
+            ok=False,
+            operation="batch_set_cells",
+            sheet_name=sheet_name,
+            elapsed_ms=round(res.elapsed_ms, 2),
+            error=_format_single_cell_write_error(sheet_name, only, raw_err),
+            details={
+                "failed_cell": _cell_to_a1(only.row, only.col),
+                "row": only.row,
+                "col": only.col,
+                "raw_error": raw_err,
+            },
+        )
+
     def batch_set_cells(self, sheet_name: str, updates: List[CellUpdate]) -> SheetMutationResult:
         self._assert_sheet_writable(sheet_name)
         if not updates:
             return SheetMutationResult(ok=True, operation="batch_set_cells", sheet_name=sheet_name, verified=True)
+        if self._injected_page is None:
+            self.ensure_sheet_loaded(sheet_name, activate=False)
         meta = self._get_sheet_meta(sheet_name)
         row_count = int(meta.get("row_count") or 0)
+        col_count = int(meta.get("col_count") or 0)
         max_target_row = max(int(u.row) for u in updates)
+        max_target_col = max(int(u.col) for u in updates)
         if row_count > 0 and max_target_row >= row_count:
             expand_res = self.insert_rows(
                 sheet_name,
@@ -1125,21 +1304,43 @@ class TencentDocsSheetDBSession:
                     error=f"自动扩行失败: {expand_res.error}",
                     details={"expand_result": expand_res.model_dump()},
                 )
-        payload_items = [
-            {"rowIndex": u.row, "colIndex": u.col, "userEnterValue": u.value}
-            for u in updates
-        ]
-        js = """async ({sheetId, rangeValues}) => {
-            const api = window.SpreadsheetApp?.behaviorApi?.cellApi;
-            await api.setRangeValue({sheetId, rangeValues});
-            return {ok: true, updated_cells: rangeValues.length};
-        }"""
-        return self._run_mutation(
-            "batch_set_cells",
-            sheet_name,
-            js,
-            {"sheetId": meta["sheet_id"], "rangeValues": payload_items},
-            required_api="cellApi",
+        if col_count > 0 and max_target_col >= col_count:
+            expand_col_res = self.insert_cols(
+                sheet_name,
+                col_count - 1,
+                max_target_col - col_count + 8,
+                position="after",
+            )
+            if not expand_col_res.ok:
+                return SheetMutationResult(
+                    ok=False,
+                    operation="batch_set_cells",
+                    sheet_name=sheet_name,
+                    error=f"自动扩列失败: {expand_col_res.error}",
+                    details={"expand_col_result": expand_col_res.model_dump()},
+                )
+
+        sheet_id = str(meta["sheet_id"])
+        total_elapsed = 0.0
+        split_recovered = False
+        for start in range(0, len(updates), _DEFAULT_BATCH_CELL_LIMIT):
+            chunk = updates[start : start + _DEFAULT_BATCH_CELL_LIMIT]
+            chunk_res = self._write_cell_chunk_adaptive(sheet_name, sheet_id, chunk)
+            total_elapsed += chunk_res.elapsed_ms
+            if not chunk_res.ok:
+                return chunk_res
+            if chunk_res.details.get("split_recovered"):
+                split_recovered = True
+            if self._injected_page is None and start + _DEFAULT_BATCH_CELL_LIMIT < len(updates):
+                time.sleep(0.05)
+
+        return SheetMutationResult(
+            ok=True,
+            operation="batch_set_cells",
+            sheet_name=sheet_name,
+            elapsed_ms=round(total_elapsed, 2),
+            verified=True,
+            details={"updated_cells": len(updates), "split_recovered": split_recovered},
         )
 
     def set_cell(self, sheet_name: str, row: int, col: int, value: Any) -> SheetMutationResult:

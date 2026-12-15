@@ -30,6 +30,7 @@ from ..services.biobank.matching_sheet_sync import (
 )
 from ..services.biobank.sync_pipeline import BiobankSyncPipeline
 from ..services.biobank.sync_scheduler import BiobankSyncScheduler, get_biobank_sync_scheduler
+from ..services.biobank.tencent_docs_sheet_db import RemoteSheetWriteError
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/biobank", tags=["Biobank Connectors & Plugins"])
@@ -83,6 +84,9 @@ def _raise_mapped_http(exc: Exception) -> None:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if isinstance(exc, NotImplementedError):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if isinstance(exc, RemoteSheetWriteError):
+        logger.warning("远端在线表格写入被拒绝: %s", exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     logger.exception("Biobank 连接器路由异常: %s", exc)
     raise HTTPException(status_code=500, detail=str(exc)) from exc
 

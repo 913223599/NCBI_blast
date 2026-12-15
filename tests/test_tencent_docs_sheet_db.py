@@ -3505,6 +3505,231 @@ def test_ensure_behavior_api_ready_raises_clear_permission_error_when_readonly(
             db._ensure_behavior_api_ready(page, "cellApi", timeout_sec=1.0)
 
 
+def test_batch_set_cells_auto_expands_cols_when_target_exceeds_col_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """矩阵等宽表写入超过当前 col_count 时，batch_set_cells 须自动触发 insert_cols 扩列后写入成功。"""
+    fake_page = _FakeExtendedWriterPage(
+        {
+            "s_mat": {
+                "sheet_id": "s_mat",
+                "title": "SMBS-矩阵",
+                "index": 0,
+                "row_count": 50,
+                "col_count": 20,
+                "cells": {(0, 0): "噬菌体 \\ 宿主菌"},
+            }
+        }
+    )
+    with TencentDocsSheetDBSession(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        allowed_sheet_names={"SMBS-矩阵"},
+        page=fake_page,
+    ) as db:
+        orig_insert_cols = db.insert_cols
+        col_calls: List[tuple[Any, ...]] = []
+
+        def _spy_insert_cols(sheet_name: str, col_index: int, count: int = 1, *, position: str = "before") -> Any:
+            col_calls.append((sheet_name, col_index, count, position))
+            return orig_insert_cols(sheet_name, col_index, count, position=position)
+
+        monkeypatch.setattr(db, "insert_cols", _spy_insert_cols)
+        res = db.batch_set_cells("SMBS-矩阵", [CellUpdate(row=1, col=28, value="CL")])
+        assert res.ok is True
+        assert fake_page.sheets["s_mat"]["col_count"] > 28
+        assert fake_page.sheets["s_mat"]["cells"][(1, 28)] == "CL"
+        assert len(col_calls) == 1
+        assert col_calls[0][0] == "SMBS-矩阵"
+        assert col_calls[0][1] == 19
+        assert col_calls[0][3] == "after"
+
+
+def test_batch_set_cells_recovers_from_numeric_engine_error_by_chunk_split() -> None:
+    """当远端引擎对单批过大写入抛出数字码（如 Page.evaluate: 4571026763）时，自动拆批降级并全量落盘。"""
+
+    class _ChunkLimitedPage(_FakeExtendedWriterPage):
+        def __init__(self, sheets: Dict[str, Dict[str, Any]], max_batch: int = 40) -> None:
+            super().__init__(sheets)
+            self.max_batch = max_batch
+            self.rejected_sizes: List[int] = []
+
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            if "api.setRangeValue" in js and isinstance(arg, dict) and "rangeValues" in arg:
+                n = len(arg["rangeValues"])
+                if n > self.max_batch:
+                    self.rejected_sizes.append(n)
+                    raise RuntimeError("Page.evaluate: 4571026763")
+            return super().evaluate(js, arg)
+
+    fake_page = _ChunkLimitedPage(
+        {
+            "s_mat": {
+                "sheet_id": "s_mat",
+                "title": "SMBS-矩阵",
+                "index": 0,
+                "row_count": 200,
+                "col_count": 40,
+                "cells": {},
+            }
+        },
+        max_batch=40,
+    )
+    updates = [CellUpdate(row=i // 10, col=i % 10, value=f"V{i}") for i in range(120)]
+    with TencentDocsSheetDBSession(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        allowed_sheet_names={"SMBS-矩阵"},
+        page=fake_page,
+    ) as db:
+        res = db.batch_set_cells("SMBS-矩阵", updates)
+        assert res.ok is True
+        assert fake_page.rejected_sizes  # 确实触发过 4571026763 拒绝并自动拆批自愈
+        assert len(fake_page.sheets["s_mat"]["cells"]) == 120
+        assert fake_page.sheets["s_mat"]["cells"][(11, 9)] == "V119"
+
+
+def test_batch_set_cells_bisects_and_reports_exact_cell_on_persistent_rejection() -> None:
+    """当特定单元格永久被远端拒绝（4571026763）时，须二分定位并输出含表名、A1 坐标与错误码的诊断信息。"""
+
+    class _PoisonCellPage(_FakeExtendedWriterPage):
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            if "api.setRangeValue" in js and isinstance(arg, dict) and "rangeValues" in arg:
+                for item in arg["rangeValues"]:
+                    if int(item["rowIndex"]) == 2 and int(item["colIndex"]) == 3:
+                        raise RuntimeError("Page.evaluate: 4571026763")
+            if "api.setSingleValue" in js and isinstance(arg, dict):
+                if int(arg["rowIndex"]) == 2 and int(arg["colIndex"]) == 3:
+                    raise RuntimeError("Page.evaluate: 4571026763")
+            return super().evaluate(js, arg)
+
+    fake_page = _PoisonCellPage(
+        {
+            "s_mat": {
+                "sheet_id": "s_mat",
+                "title": "SMBS-矩阵",
+                "index": 0,
+                "row_count": 50,
+                "col_count": 20,
+                "cells": {},
+            }
+        }
+    )
+    updates = [
+        CellUpdate(row=1, col=1, value="CL"),
+        CellUpdate(row=2, col=2, value="SCL"),
+        CellUpdate(row=2, col=3, value="+++"),
+        CellUpdate(row=2, col=4, value="NL"),
+    ]
+    with TencentDocsSheetDBSession(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        allowed_sheet_names={"SMBS-矩阵"},
+        page=fake_page,
+    ) as db:
+        res = db.batch_set_cells("SMBS-矩阵", updates)
+        assert res.ok is False
+        err = str(res.error or "")
+        assert "SMBS-矩阵" in err
+        assert "D3" in err
+        assert "4571026763" in err
+
+
+def test_batch_set_cells_normalizes_empty_string_to_null_and_retries_nav_context() -> None:
+    """空串清空值须转为 None (JS null)，且遇页面导航上下文销毁须自动重试恢复。"""
+
+    class _FlakyNavPage(_FakeExtendedWriterPage):
+        def __init__(self, sheets: Dict[str, Dict[str, Any]]) -> None:
+            super().__init__(sheets)
+            self.nav_failed_once = False
+            self.seen_range_values: List[Any] = []
+
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            if "api.setRangeValue" in js and isinstance(arg, dict) and "rangeValues" in arg:
+                if not self.nav_failed_once:
+                    self.nav_failed_once = True
+                    raise RuntimeError(
+                        "Page.evaluate: Execution context was destroyed, most likely because of a navigation"
+                    )
+                self.seen_range_values.extend(arg["rangeValues"])
+            return super().evaluate(js, arg)
+
+    fake_page = _FlakyNavPage(
+        {
+            "s_mat": {
+                "sheet_id": "s_mat",
+                "title": "SMBS-矩阵",
+                "index": 0,
+                "row_count": 50,
+                "col_count": 20,
+                "cells": {(1, 1): "OLD"},
+            }
+        }
+    )
+    with TencentDocsSheetDBSession(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        allowed_sheet_names={"SMBS-矩阵"},
+        page=fake_page,
+    ) as db:
+        res = db.batch_set_cells(
+            "SMBS-矩阵",
+            [CellUpdate(row=1, col=1, value=""), CellUpdate(row=1, col=2, value="CL")],
+        )
+        assert res.ok is True
+        assert fake_page.nav_failed_once is True
+        by_coord = {(it["rowIndex"], it["colIndex"]): it["userEnterValue"] for it in fake_page.seen_range_values}
+        assert by_coord[(1, 1)] is None
+        assert by_coord[(1, 2)] == "CL"
+        assert (1, 1) not in fake_page.sheets["s_mat"]["cells"]
+        assert fake_page.sheets["s_mat"]["cells"][(1, 2)] == "CL"
+
+
+def test_batch_set_cells_quotes_formula_like_grade_text_on_engine_rejection() -> None:
+    """当 +/-/= 开头文本（如旧点滴等级 +++ 或 -）被远端公式引擎拒绝（4571026763）时，自动加前导单引号纯文本回退成功。"""
+
+    class _FormulaRejectingPage(_FakeExtendedWriterPage):
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            if "api.setRangeValue" in js and isinstance(arg, dict) and "rangeValues" in arg:
+                for item in arg["rangeValues"]:
+                    val = item.get("userEnterValue")
+                    if isinstance(val, str) and val and val[0] in ("+", "-", "="):
+                        raise RuntimeError("Page.evaluate: 4571026763")
+            if "api.setSingleValue" in js and isinstance(arg, dict):
+                val = arg.get("userEnterValue")
+                if isinstance(val, str) and val and val[0] in ("+", "-", "="):
+                    raise RuntimeError("Page.evaluate: 4571026763")
+            return super().evaluate(js, arg)
+
+    fake_page = _FormulaRejectingPage(
+        {
+            "s_mat": {
+                "sheet_id": "s_mat",
+                "title": "SMBS-矩阵",
+                "index": 0,
+                "row_count": 50,
+                "col_count": 20,
+                "cells": {},
+            }
+        }
+    )
+    with TencentDocsSheetDBSession(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        allowed_sheet_names={"SMBS-矩阵"},
+        page=fake_page,
+    ) as db:
+        res = db.batch_set_cells(
+            "SMBS-矩阵",
+            [
+                CellUpdate(row=1, col=1, value="CL"),
+                CellUpdate(row=1, col=2, value="+++"),
+                CellUpdate(row=1, col=3, value="-"),
+            ],
+        )
+        assert res.ok is True
+        assert fake_page.sheets["s_mat"]["cells"][(1, 1)] == "CL"
+        assert fake_page.sheets["s_mat"]["cells"][(1, 2)] == "'+++"
+        assert fake_page.sheets["s_mat"]["cells"][(1, 3)] == "'-"
+
+
+
+
 
 
 

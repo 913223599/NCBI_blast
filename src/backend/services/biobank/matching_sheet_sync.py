@@ -30,9 +30,11 @@ from .strain_sheet_normalizer import (
     is_matching_matrix_sheet_title,
     is_summary_sheet_title,
 )
-from .tencent_docs_sheet_db import CellUpdate, TencentDocsSheetDBSession
+from .tencent_docs_sheet_db import CellUpdate, RemoteSheetWriteError, TencentDocsSheetDBSession
 
 logger = logging.getLogger(__name__)
+
+_SYNC_CELL_BATCH_SIZE = 200
 
 MATCHING_DETAIL_SHEET_NAME = "配型明细"
 MATCHING_MATRIX_SHEET_NAME = "配型矩阵"
@@ -840,27 +842,33 @@ def _sync_sheet_grid_diff(
     )
     prev_rows = int(live.get("non_empty_rows") or 0)
     prev_cols = int(live.get("non_empty_cols") or 0)
-    sheet_col_cap = max(prev_cols, len(headers))
+    target_col_width = max((len(r) for r in grid), default=len(headers))
+    sheet_col_cap = max(prev_cols, target_col_width)
 
     meta_list = [s for s in db.list_sheets_live() if s.get("title") == sheet_name]
     if meta_list:
         cur_col_cap = int(meta_list[0].get("col_count") or 0)
-        if cur_col_cap > 0 and len(headers) > cur_col_cap and hasattr(db, "insert_cols"):
-            ins_res = db.insert_cols(sheet_name, cur_col_cap - 1, len(headers) - cur_col_cap + 4, position="after")
+        if cur_col_cap > 0 and target_col_width > cur_col_cap and hasattr(db, "insert_cols"):
+            ins_res = db.insert_cols(
+                sheet_name,
+                cur_col_cap - 1,
+                target_col_width - cur_col_cap + 8,
+                position="after",
+            )
             if not ins_res.ok:
-                raise RuntimeError(ins_res.error or f"工作表「{sheet_name}」扩展列数失败")
+                raise RemoteSheetWriteError(ins_res.error or f"工作表「{sheet_name}」扩展列数失败")
 
     cleared_ranges = 0
     if prev_rows > len(grid):
         clr = db.clear_range(sheet_name, len(grid), prev_rows - 1, 0, max(0, sheet_col_cap - 1))
         if not clr.ok:
-            raise RuntimeError(clr.error or f"清理工作表「{sheet_name}」旧尾行失败")
+            raise RemoteSheetWriteError(clr.error or f"清理工作表「{sheet_name}」旧尾行失败")
         cleared_ranges += 1
 
     if prev_cols > len(headers) and rows:
         clr_cols = db.clear_range(sheet_name, 0, len(grid) - 1, len(headers), prev_cols - 1)
         if not clr_cols.ok:
-            raise RuntimeError(clr_cols.error or f"清理工作表「{sheet_name}」旧多余列失败")
+            raise RemoteSheetWriteError(clr_cols.error or f"清理工作表「{sheet_name}」旧多余列失败")
         cleared_ranges += 1
 
     old_grid = live.get("formatted_grid") or live.get("raw_grid") or []
@@ -877,11 +885,25 @@ def _sync_sheet_grid_diff(
             else:
                 skipped_unchanged += 1
 
-    for start in range(0, len(diff_updates), 800):
-        batch = diff_updates[start : start + 800]
+    for start in range(0, len(diff_updates), _SYNC_CELL_BATCH_SIZE):
+        batch = diff_updates[start : start + _SYNC_CELL_BATCH_SIZE]
         res = db.batch_set_cells(sheet_name, batch)
         if not res.ok:
-            raise RuntimeError(res.error or f"写入远端工作表「{sheet_name}」失败")
+            raw_err = str(res.error or "").strip()
+            msg = (
+                raw_err
+                if sheet_name in raw_err
+                else (f"写入远端工作表「{sheet_name}」失败: {raw_err}" if raw_err else f"写入远端工作表「{sheet_name}」失败")
+            )
+            logger.error(
+                "配型同步写入远端工作表失败: sheet=%s, batch=%d..%d/%d, error=%s",
+                sheet_name,
+                start,
+                start + len(batch),
+                len(diff_updates),
+                msg,
+            )
+            raise RemoteSheetWriteError(msg)
 
     if (diff_updates or cleared_ranges > 0 or prev_rows == 0) and hasattr(db, "set_freeze"):
         db.set_freeze(sheet_name, row_count=freeze_rows, col_count=freeze_cols)
