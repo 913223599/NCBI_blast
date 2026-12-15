@@ -2,6 +2,7 @@ import { computed, ref } from 'vue'
 import { apiPost } from '../../../../../bridge/electron-bridge'
 import { useAppStore } from '../../../../../stores/app'
 import { createLogger } from '../../../../../utils/logger'
+import { copyTextToClipboard } from '../../../../../utils/clipboard'
 import type { AnnotationTaskItem } from '../types'
 
 const logger = createLogger('AnnotationResults')
@@ -108,10 +109,10 @@ export function useAnnotationResults(
     expandedRowId.value = expandedRowId.value === id ? null : id
   }
 
-  function copyText(text?: string | null): void {
+  async function copyText(text?: string | null): Promise<void> {
     if (!text) return
-    navigator.clipboard.writeText(text)
-    appStore.showNotification('序列内容已复制到剪贴板', 'success')
+    const ok = await copyTextToClipboard(text)
+    appStore.showNotification(ok ? '序列内容已复制到剪贴板' : '复制失败，请检查剪贴板权限', ok ? 'success' : 'error')
   }
 
   function handleOpenInViewer(): void {

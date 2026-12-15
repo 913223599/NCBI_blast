@@ -671,6 +671,7 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
   }
 
   function scheduleFollowUpRefresh(): void {
+    clearFollowUpTimer()
     followUpTimer = setTimeout(() => {
       void loadOverview()
     }, 450)
@@ -745,10 +746,17 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     clearFollowUpTimer,
   })
 
+  let pollInFlight = false
   onMounted(() => {
     void loadOverview()
     pollTimer = setInterval(() => {
-      if (runtime.value?.running || trackingRun.value) void loadOverview()
+      if (pollInFlight) return
+      if (runtime.value?.running || trackingRun.value) {
+        pollInFlight = true
+        void loadOverview().finally(() => {
+          pollInFlight = false
+        })
+      }
     }, 1200)
   })
 

@@ -79,7 +79,7 @@ const isRelaunching = ref(false)
 async function loadStatus() {
   isLoadingInfo.value = true
   try {
-    const res = await apiGet('/api/settings/update/status')
+    const res = await apiGet<GitInfo>('/api/settings/update/status')
     currentInfo.value = res
     conflictFiles.value = Array.isArray(res?.conflict_files) ? res.conflict_files : []
   } catch (err) {
@@ -96,7 +96,14 @@ async function handleCheckUpdate() {
   checkResult.value.error = null
 
   try {
-    const res = await apiGet('/api/settings/update/check')
+    const res = await apiGet<{
+      has_update?: boolean
+      behind_count?: number
+      remote_head?: string
+      commits?: CommitItem[]
+      current_info?: GitInfo
+      error?: string
+    }>('/api/settings/update/check')
     if (res && !res.error) {
       checkResult.value = {
         checked: true,
@@ -143,7 +150,13 @@ async function handlePullUpdate(resolveConflicts = false) {
   pullSuccess.value = false
 
   try {
-    const res = await apiPost('/api/settings/update/pull', {
+    const res = await apiPost<{
+      success?: boolean
+      message?: string
+      logs?: string[]
+      conflict_files?: string[]
+      has_conflicts?: boolean
+    }>('/api/settings/update/pull', {
       auto_stash: autoStash.value,
       resolve_conflicts: resolveConflicts
     })

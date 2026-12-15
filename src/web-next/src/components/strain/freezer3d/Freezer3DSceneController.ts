@@ -152,6 +152,10 @@ export class Freezer3DSceneController {
   private boundOnPointerLeave: () => void
   private boundOnWheel: (ev: WheelEvent) => void
   private boundOnDblClick: () => void
+  private boundOnContextLost: (ev: Event) => void
+  private boundOnContextRestored: () => void
+  private keyLight: THREE.DirectionalLight | null = null
+  private contextLost = false
 
   constructor(
     container: HTMLElement,
@@ -248,6 +252,20 @@ export class Freezer3DSceneController {
     this.boundOnPointerLeave = this.handlePointerLeave.bind(this)
     this.boundOnWheel = this.handleWheel.bind(this)
     this.boundOnDblClick = this.handleDoubleClick.bind(this)
+    this.boundOnContextLost = (ev: Event) => {
+      ev.preventDefault()
+      this.contextLost = true
+      this.stopRaf()
+      log.warn('检测到 WebGL 上下文丢失，已暂停 3D 渲染循环等待恢复')
+    }
+    this.boundOnContextRestored = () => {
+      this.contextLost = false
+      if (!this.disposed && !this.paused) {
+        log.info('WebGL 上下文已恢复，重新唤醒 3D 渲染')
+        this.resize()
+        this.wakeUp()
+      }
+    }
 
     this.setupAfterRendererInit()
   }
@@ -260,6 +278,8 @@ export class Freezer3DSceneController {
     dom.addEventListener('pointerleave', this.boundOnPointerLeave)
     dom.addEventListener('wheel', this.boundOnWheel, { passive: false })
     dom.addEventListener('dblclick', this.boundOnDblClick)
+    dom.addEventListener('webglcontextlost', this.boundOnContextLost, false)
+    dom.addEventListener('webglcontextrestored', this.boundOnContextRestored, false)
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
@@ -355,6 +375,7 @@ export class Freezer3DSceneController {
     keyLight.shadow.camera.bottom = -0.4
     keyLight.shadow.bias = -0.0005
     keyLight.shadow.normalBias = 0.015
+    this.keyLight = keyLight
     this.scene.add(keyLight)
 
     const fillLight = new THREE.DirectionalLight('#e0f2fe', 0.68)
@@ -589,9 +610,10 @@ export class Freezer3DSceneController {
   }
 
   resize(): void {
-    if (this.disposed) return
-    const width = Math.max(1, this.container.clientWidth)
-    const height = Math.max(1, this.container.clientHeight)
+    if (this.disposed || this.paused || this.contextLost) return
+    const width = this.container.clientWidth
+    const height = this.container.clientHeight
+    if (width <= 0 || height <= 0) return
     this.camera.aspect = width / height
     this.camera.updateProjectionMatrix()
     this.renderer.setSize(width, height)
@@ -632,6 +654,8 @@ export class Freezer3DSceneController {
     dom.removeEventListener('pointerleave', this.boundOnPointerLeave)
     dom.removeEventListener('wheel', this.boundOnWheel)
     dom.removeEventListener('dblclick', this.boundOnDblClick)
+    dom.removeEventListener('webglcontextlost', this.boundOnContextLost)
+    dom.removeEventListener('webglcontextrestored', this.boundOnContextRestored)
 
     for (const rig of this.freezerRigs) {
       this.releaseFreezerWithCacheCleanup(rig)
@@ -642,12 +666,22 @@ export class Freezer3DSceneController {
 
     disposeBag(this.freezerBag)
     disposeBag(this.staticBag)
+    if (this.keyLight) {
+      this.keyLight.shadow.map?.dispose()
+      this.keyLight.dispose()
+      this.keyLight = null
+    }
     if (this.envRenderTarget) {
       this.envRenderTarget.dispose()
       this.envRenderTarget = null
     }
     this.scene.environment = null
     this.renderer.dispose()
+    try {
+      this.renderer.forceContextLoss()
+    } catch {
+      // 某些无头测试环境或已丢失上下文时忽略
+    }
     if (dom.parentElement === this.container) {
       this.container.removeChild(dom)
     }

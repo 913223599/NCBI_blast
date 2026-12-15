@@ -8,6 +8,7 @@ import SendToMenu from '../../../components/common/SendToMenu.vue';
 import { useI18n } from '../../../locales';
 import type { ArtifactInput, WorkflowTargetModule } from '../../../stores/workflowBus';
 import { downloadFileFromUrl, downloadFileFromText } from '../../../utils/fileDownloader';
+import { copyTextToClipboard } from '../../../utils/clipboard';
 import type { AssemblyResultData, AssemblyStats, AssemblyTaskItem, ContigDetailItem } from '../types';
 
 const { t } = useI18n();
@@ -101,19 +102,20 @@ function formatKb(bp?: number): string {
   return `${bp} bp`;
 }
 
-function copyFastaPath() {
+async function copyFastaPath() {
   const p = props.result?.fasta_path;
   if (p) {
-    navigator.clipboard.writeText(p);
+    await copyTextToClipboard(p);
   }
 }
 
 // 复制单个 Contig 序列
-function copyContig(c: ContigDetailItem) {
+async function copyContig(c: ContigDetailItem) {
   const fastaText = c.sequence 
     ? `>${c.header || c.name}\n${c.sequence}\n`
     : `>${c.name} length=${c.length} gc=${c.gc_percent}%\n`;
-  navigator.clipboard.writeText(fastaText);
+  const ok = await copyTextToClipboard(fastaText);
+  if (!ok) return;
   copiedName.value = c.name;
   setTimeout(() => {
     if (copiedName.value === c.name) {

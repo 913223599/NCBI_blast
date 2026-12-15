@@ -1,8 +1,7 @@
 /**
  * HTTP REST 客户端与会话配置底座
- * 统一封装 client_id、API/WebSocket 基址自适应推导及 JSON 请求错误处理。
+ * 统一封装 client_id、API/WebSocket 基址自适应推导、外部 AbortSignal 及 JSON 请求错误处理。
  */
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import { createLogger } from '../utils/logger'
 
 const bridgeLog = createLogger('ElectronBridge')
@@ -33,24 +32,83 @@ if (typeof window !== 'undefined') {
 export interface ApiRequestOptions {
   timeoutMs?: number
   headers?: Record<string, string>
+  signal?: AbortSignal
 }
 
-export async function apiGet<T = any>(endpoint: string, options?: ApiRequestOptions): Promise<T> {
+function createAbortContext(options?: ApiRequestOptions): {
+  signal: AbortSignal | undefined
+  cleanup: () => void
+  timedOut: () => boolean
+} {
   const timeoutMs = options?.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : 0
-  const controller = timeoutMs > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null
-  const timer =
-    controller !== null
-      ? setTimeout(() => {
-          controller.abort()
-        }, timeoutMs)
-      : null
+  const externalSignal = options?.signal
+  if (timeoutMs <= 0) {
+    return { signal: externalSignal, cleanup: () => {}, timedOut: () => false }
+  }
+  if (typeof AbortController === 'undefined') {
+    return { signal: externalSignal, cleanup: () => {}, timedOut: () => false }
+  }
+  const controller = new AbortController()
+  let didTimeout = false
+  const onExternalAbort = () => controller.abort()
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort()
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
+  const timer = setTimeout(() => {
+    didTimeout = true
+    controller.abort()
+  }, timeoutMs)
+
+  return {
+    signal: controller.signal,
+    timedOut: () => didTimeout,
+    cleanup: () => {
+      clearTimeout(timer)
+      externalSignal?.removeEventListener('abort', onExternalAbort)
+    },
+  }
+}
+
+async function extractHttpErrorDetail(response: Response): Promise<string> {
+  try {
+    const ct = response.headers?.get?.('content-type') || ''
+    if (ct.includes('application/json')) {
+      const errJson = (await response.json()) as Record<string, unknown>
+      return String(errJson?.detail || errJson?.error || errJson?.message || '').trim()
+    }
+    if (typeof response.text === 'function') {
+      return (await response.text()).trim()
+    }
+  } catch {
+    return ''
+  }
+  return ''
+}
+
+export async function apiGet<T = Record<string, unknown>>(
+  endpoint: string,
+  options?: ApiRequestOptions
+): Promise<T> {
+  const timeoutMs = options?.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : 0
+  const abortCtx = createAbortContext(options)
 
   try {
     const response = await fetch(`${API_BASE}${endpoint}`, {
       headers: options?.headers ? { ...options.headers } : undefined,
-      signal: controller ? controller.signal : undefined,
+      signal: abortCtx.signal,
     })
-    if (!response.ok) return { success: false, error: `HTTP ${response.status}`, status: response.status } as T
+    if (!response.ok) {
+      const detail = await extractHttpErrorDetail(response)
+      return {
+        success: false,
+        error: detail ? `HTTP ${response.status}: ${detail}` : `HTTP ${response.status}`,
+        status: response.status,
+      } as T
+    }
 
     const contentType = response.headers.get('content-type')
     if (contentType && contentType.includes('application/json')) {
@@ -62,33 +120,28 @@ export async function apiGet<T = any>(endpoint: string, options?: ApiRequestOpti
       const timeoutSec = Math.round(timeoutMs / 1000)
       return {
         success: false,
-        error: `请求超时（超过 ${timeoutSec} 秒），请稍后刷新重试。`,
+        aborted: !abortCtx.timedOut(),
+        error: abortCtx.timedOut()
+          ? `请求超时（超过 ${timeoutSec} 秒），请稍后刷新重试。`
+          : '请求已取消。',
       } as T
     }
     bridgeLog.error(`GET ${endpoint} 失败:`, err)
     return { success: false, error: String(err) } as T
   } finally {
-    if (timer !== null) {
-      clearTimeout(timer)
-    }
+    abortCtx.cleanup()
   }
 }
 
 export type ApiPostOptions = ApiRequestOptions
 
-export async function apiPost<T = any>(
+export async function apiPost<T = Record<string, unknown>>(
   endpoint: string,
   body?: unknown,
   options?: ApiPostOptions
 ): Promise<T> {
   const timeoutMs = options?.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : 0
-  const controller = timeoutMs > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null
-  const timer =
-    controller !== null
-      ? setTimeout(() => {
-          controller.abort()
-        }, timeoutMs)
-      : null
+  const abortCtx = createAbortContext(options)
 
   try {
     const response = await fetch(`${API_BASE}${endpoint}`, {
@@ -99,7 +152,7 @@ export async function apiPost<T = any>(
         ...(options?.headers ?? {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: controller ? controller.signal : undefined,
+      signal: abortCtx.signal,
     })
 
     const contentType = response.headers.get('content-type')
@@ -108,8 +161,12 @@ export async function apiPost<T = any>(
     }
 
     if (!response.ok) {
-      const errorText = await response.text().catch(() => 'Unknown Error')
-      return { success: false, error: `HTTP ${response.status}: ${errorText}`, status: response.status } as T
+      const errorText = await extractHttpErrorDetail(response)
+      return {
+        success: false,
+        error: errorText ? `HTTP ${response.status}: ${errorText}` : `HTTP ${response.status}`,
+        status: response.status,
+      } as T
     }
 
     return { success: true, text: await response.text() } as T
@@ -118,37 +175,36 @@ export async function apiPost<T = any>(
       const timeoutSec = Math.round(timeoutMs / 1000)
       return {
         success: false,
-        error: `请求超时（超过 ${timeoutSec} 秒），远端文档可能正在处理大批量写入，请稍后刷新核对。`,
+        aborted: !abortCtx.timedOut(),
+        error: abortCtx.timedOut()
+          ? `请求超时（超过 ${timeoutSec} 秒），请稍后刷新核对操作结果。`
+          : '请求已取消。',
       } as T
     }
     bridgeLog.error(`POST ${endpoint} 失败:`, err)
     return { success: false, error: String(err) } as T
   } finally {
-    if (timer !== null) {
-      clearTimeout(timer)
-    }
+    abortCtx.cleanup()
   }
 }
 
-export async function apiDelete<T = any>(endpoint: string): Promise<T> {
+export async function apiDelete<T = Record<string, unknown>>(
+  endpoint: string,
+  options?: ApiRequestOptions
+): Promise<T> {
+  const timeoutMs = options?.timeoutMs && options.timeoutMs > 0 ? options.timeoutMs : 0
+  const abortCtx = createAbortContext(options)
   try {
     const response = await fetch(`${API_BASE}${endpoint}`, {
       method: 'DELETE',
-      headers: { 'X-Client-ID': MY_CLIENT_ID },
+      headers: {
+        'X-Client-ID': MY_CLIENT_ID,
+        ...(options?.headers ?? {}),
+      },
+      signal: abortCtx.signal,
     })
     if (!response.ok) {
-      let detail = ''
-      try {
-        const ct = response.headers.get('content-type') || ''
-        if (ct.includes('application/json')) {
-          const errJson = await response.json()
-          detail = String(errJson?.detail || errJson?.error || errJson?.message || '')
-        } else {
-          detail = (await response.text()).trim()
-        }
-      } catch {
-        detail = ''
-      }
+      const detail = await extractHttpErrorDetail(response)
       return {
         success: false,
         error: detail ? `HTTP ${response.status}: ${detail}` : `HTTP ${response.status}`,
@@ -161,7 +217,19 @@ export async function apiDelete<T = any>(endpoint: string): Promise<T> {
     }
     return { success: true } as T
   } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      const timeoutSec = Math.round(timeoutMs / 1000)
+      return {
+        success: false,
+        aborted: !abortCtx.timedOut(),
+        error: abortCtx.timedOut()
+          ? `删除请求超时（超过 ${timeoutSec} 秒），请稍后刷新核对。`
+          : '请求已取消。',
+      } as T
+    }
     bridgeLog.error(`DELETE ${endpoint} 失败:`, err)
     return { success: false, error: String(err) } as T
+  } finally {
+    abortCtx.cleanup()
   }
 }

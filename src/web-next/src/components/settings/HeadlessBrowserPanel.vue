@@ -51,12 +51,14 @@ async function loadBrowserEnv(probe = false): Promise<void> {
   loading.value = true
   lastError.value = ''
   try {
-    const res = await apiGet(`/api/settings/browser_env?probe=${probe ? 'true' : 'false'}`)
+    const res = await apiGet<BrowserEnvStatus & { success?: boolean; error?: string }>(
+      `/api/settings/browser_env?probe=${probe ? 'true' : 'false'}`
+    )
     if (res && res.success === false && res.error) {
-      lastError.value = res.error
+      lastError.value = String(res.error)
       return
     }
-    statusData.value = res as BrowserEnvStatus
+    statusData.value = res
     syncInputsFromReport(statusData.value)
   } catch (err: unknown) {
     lastError.value = err instanceof Error ? err.message : String(err)
@@ -69,7 +71,7 @@ async function handleRepair(probeLaunch = true): Promise<void> {
   repairing.value = true
   lastError.value = ''
   try {
-    const res = await apiPost('/api/settings/browser_env/repair', {
+    const res = await apiPost<BrowserEnvStatus & { success?: boolean; error?: string }>('/api/settings/browser_env/repair', {
       enabled: enabledInput.value,
       headless: headlessInput.value,
       use_system_browser_fallback: fallbackInput.value,
@@ -77,11 +79,11 @@ async function handleRepair(probeLaunch = true): Promise<void> {
       probe_launch: probeLaunch
     })
     if (res && res.success === false && res.error) {
-      lastError.value = res.error
+      lastError.value = String(res.error)
       appStore.showNotification(`无头浏览器自修复失败: ${res.error}`, 'error')
       return
     }
-    statusData.value = res as BrowserEnvStatus
+    statusData.value = res
     syncInputsFromReport(statusData.value)
     if (statusData.value.ready) {
       appStore.showNotification('无头浏览器检查与自修复通过', 'success')

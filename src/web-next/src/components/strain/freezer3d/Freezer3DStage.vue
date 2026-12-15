@@ -1462,7 +1462,7 @@ function handleStageKeyDown(ev: KeyboardEvent): void {
     if (
       strain.activeRecord ||
       (typeof document !== 'undefined' &&
-        document.querySelector('.dialog-overlay, .shortcuts-help'))
+        document.querySelector('.dialog-overlay, .shortcuts-help, dialog[open]'))
     ) {
       return
     }

@@ -4,6 +4,7 @@
  */
 import { ref, watch, nextTick } from 'vue';
 import { useAppStore } from '../../../../../stores/app';
+import { copyTextToClipboard } from '../../../../../utils/clipboard';
 
 const appStore = useAppStore();
 
@@ -30,10 +31,10 @@ watch(() => props.logs.length, () => {
   });
 });
 
-function copyLogs() {
+async function copyLogs() {
   const text = props.logs.join('\n');
-  navigator.clipboard.writeText(text);
-  appStore.showNotification('控制台日志已复制到剪贴板', 'success');
+  const ok = await copyTextToClipboard(text);
+  appStore.showNotification(ok ? '控制台日志已复制到剪贴板' : '复制失败，请检查剪贴板权限', ok ? 'success' : 'error');
 }
 </script>
 

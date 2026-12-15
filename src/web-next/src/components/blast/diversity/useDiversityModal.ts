@@ -107,6 +107,27 @@ export interface DiversityResultsPayload {
   [key: string]: unknown
 }
 
+interface DiversityTaskStatusPayload {
+  task_id?: string
+  status?: string
+  progress?: number
+  current_step?: string
+  current_sample?: string
+  processed_reads?: number
+  total_reads?: number
+  processed_samples?: number
+  total_samples?: number
+  error?: string
+  detail?: string
+}
+
+interface DiversityMutationResp {
+  status?: string
+  task_id?: string
+  detail?: string
+  error?: string
+}
+
 interface TopBarDraftItem {
   taxon: string
   pct: number
@@ -165,6 +186,7 @@ export function useDiversityModal(props: DiversityModalProps, emit: DiversityMod
   const totalSamples = ref<number>(0)
   const results = ref<DiversityResultsPayload | null>(null)
   let pollTimer: ReturnType<typeof setInterval> | null = null
+  let pollInFlight = false
 
   const topTaxaCount = ref<number>(15)
   const translations = ref<Record<string, string>>({})
@@ -191,6 +213,7 @@ export function useDiversityModal(props: DiversityModalProps, emit: DiversityMod
       clearInterval(pollTimer)
       pollTimer = null
     }
+    pollInFlight = false
   }
 
   async function translateAllTaxa() {
@@ -201,7 +224,9 @@ export function useDiversityModal(props: DiversityModalProps, emit: DiversityMod
     isTranslating.value = true
     appStore.showNotification(`正在翻译 ${taxaList.length} 个物种名称...`, 'info')
     try {
-      const res = await apiPost('/api/diversity/translate', { taxa: taxaList })
+      const res = await apiPost<{ translations?: Record<string, string> }>('/api/diversity/translate', {
+        taxa: taxaList,
+      })
       if (res && res.translations) {
         translations.value = { ...translations.value, ...res.translations }
         appStore.showNotification('物种词条翻译完成', 'success')
@@ -269,7 +294,9 @@ export function useDiversityModal(props: DiversityModalProps, emit: DiversityMod
 
   async function fetchResults() {
     try {
-      const res = await apiGet(`/api/diversity/results/${taskId.value}`)
+      const res = await apiGet<DiversityResultsPayload & { error?: string; detail?: string }>(
+        `/api/diversity/results/${taskId.value}`
+      )
       if (res && res.samples && Array.isArray(res.samples)) {
         results.value = res
         isRunning.value = false
@@ -292,9 +319,12 @@ export function useDiversityModal(props: DiversityModalProps, emit: DiversityMod
   function startPolling() {
     stopPolling()
     pollTimer = setInterval(async () => {
-      if (!taskId.value) return
+      if (!taskId.value || pollInFlight) return
+      pollInFlight = true
       try {
-        const statusRes = await apiGet(`/api/diversity/status/${taskId.value}`)
+        const statusRes = await apiGet<DiversityTaskStatusPayload>(
+          `/api/diversity/status/${taskId.value}`
+        )
         if (statusRes) {
           progress.value = statusRes.progress || 0
           currentStep.value = statusRes.current_step || ''
@@ -310,11 +340,13 @@ export function useDiversityModal(props: DiversityModalProps, emit: DiversityMod
           } else if (statusRes.status === 'error') {
             stopPolling()
             isRunning.value = false
-            appStore.showNotification(`分析失败: ${statusRes.error}`, 'error')
+            appStore.showNotification(`分析失败: ${statusRes.error || '未知错误'}`, 'error')
           }
         }
       } catch (e) {
         logger.error('Polling status error:', e)
+      } finally {
+        pollInFlight = false
       }
     }, 1000)
   }
@@ -322,7 +354,7 @@ export function useDiversityModal(props: DiversityModalProps, emit: DiversityMod
   async function fetchHistoryTasks() {
     isLoadingHistory.value = true
     try {
-      const res = await apiGet('/api/diversity/tasks')
+      const res = await apiGet<DiversityHistoryTask[]>('/api/diversity/tasks')
       if (Array.isArray(res)) historyTasks.value = res
     } catch (e) {
       logger.error('Fetch history tasks error:', e)
@@ -334,7 +366,9 @@ export function useDiversityModal(props: DiversityModalProps, emit: DiversityMod
   async function syncLatestTaskOrResume() {
     if (taskId.value) {
       try {
-        const statusRes = await apiGet(`/api/diversity/status/${taskId.value}`)
+        const statusRes = await apiGet<DiversityTaskStatusPayload>(
+          `/api/diversity/status/${taskId.value}`
+        )
         if (statusRes && statusRes.status !== 'not_found') {
           progress.value = statusRes.progress || 0
           currentStep.value = statusRes.current_step || ''
@@ -360,7 +394,7 @@ export function useDiversityModal(props: DiversityModalProps, emit: DiversityMod
     }
 
     try {
-      const latest = await apiGet('/api/diversity/latest_task')
+      const latest = await apiGet<DiversityTaskStatusPayload>('/api/diversity/latest_task')
       if (latest && latest.task_id && latest.status !== 'none' && latest.status !== 'not_found') {
         taskId.value = latest.task_id
         progress.value = latest.progress || 0
@@ -421,7 +455,7 @@ export function useDiversityModal(props: DiversityModalProps, emit: DiversityMod
     })
     if (!ok) return
     try {
-      const res = await apiDelete(`/api/diversity/task/${task.task_id}`)
+      const res = await apiDelete<DiversityMutationResp>(`/api/diversity/task/${task.task_id}`)
       if (res && res.status === 'deleted') {
         appStore.showNotification('历史任务已成功删除', 'success')
         if (taskId.value === task.task_id) {
@@ -446,7 +480,7 @@ export function useDiversityModal(props: DiversityModalProps, emit: DiversityMod
     })
     if (!ok) return
     try {
-      const res = await apiDelete('/api/diversity/tasks/clear')
+      const res = await apiDelete<DiversityMutationResp>('/api/diversity/tasks/clear')
       if (res && res.status === 'cleared') {
         appStore.showNotification('已清空全部历史分析数据', 'success')
         results.value = null
@@ -475,7 +509,9 @@ export function useDiversityModal(props: DiversityModalProps, emit: DiversityMod
     if (!filePath) return
     isDetecting.value = true
     try {
-      const res = await apiPost('/api/diversity/detect_package', { file_path: filePath })
+      const res = await apiPost<DetectedAmpliconPackage>('/api/diversity/detect_package', {
+        file_path: filePath,
+      })
       detectedPackage.value = res && res.is_amplicon_package ? res : null
     } catch (e) {
       logger.error('Detect package failed:', e)
@@ -501,7 +537,9 @@ export function useDiversityModal(props: DiversityModalProps, emit: DiversityMod
     currentStep.value = '正在初始化分析任务...'
     results.value = null
     try {
-      const res = await apiPost('/api/diversity/run', { input_path: currentFilePath.value })
+      const res = await apiPost<DiversityMutationResp>('/api/diversity/run', {
+        input_path: currentFilePath.value,
+      })
       if (res && res.task_id) {
         taskId.value = String(res.task_id)
         startPolling()

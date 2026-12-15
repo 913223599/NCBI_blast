@@ -3,12 +3,22 @@
  */
 import { API_BASE, apiDelete, apiGet, apiPost } from '../httpClient'
 import { createLogger } from '../../utils/logger'
-import type { PhageCapabilities } from '../../views/Analysis/modules/phage_discovery/types'
 import type {
+  PhageCapabilities,
+  PhageContigOverlayData,
+  PhageScanResultPayload,
+  PhageTaskRecord,
+} from '../../views/Analysis/modules/phage_discovery/types'
+import type {
+  PhageStructureResult,
   StructureCapabilities,
   StructureInspectResponse,
   StructureLinkedSources,
+  StructureQueueSnapshot,
+  StructureSourceMode,
 } from '../../views/Analysis/modules/phage_structure/types'
+import type { PanGenomicsAnalysisResult } from '../../views/Analysis/modules/pan_genomics/types'
+import type { BatchAnalysisResponse } from '../../views/Analysis/modules/sanger_trace/types'
 
 const log = createLogger('Bridge:Analysis')
 
@@ -82,7 +92,10 @@ export const analysisDomain = {
     default_model_dir?: string
     blast_db?: string
   }) {
-    return await apiPost('/api/analysis/phage_discovery/config', payload)
+    return await apiPost<{ capabilities?: PhageCapabilities }>(
+      '/api/analysis/phage_discovery/config',
+      payload
+    )
   },
 
   async inspect_phage_discovery_fasta(payload: {
@@ -93,7 +106,13 @@ export const analysisDomain = {
   },
 
   async run_phage_discovery_task(payload: AnalysisRequestPayload) {
-    return await apiPost('/api/analysis/phage_discovery/run', payload)
+    return await apiPost<{
+      task_id?: string
+      queue_position?: number
+      is_busy?: boolean
+      model?: { model_id?: string; version?: string }
+      device?: string
+    }>('/api/analysis/phage_discovery/run', payload)
   },
 
   async get_phage_discovery_queue_status() {
@@ -113,18 +132,27 @@ export const analysisDomain = {
   },
 
   async get_phage_discovery_result(taskId: string) {
-    return await apiGet(`/api/analysis/phage_discovery/${encodeURIComponent(taskId)}/result`)
+    return await apiGet<{
+      task?: PhageTaskRecord
+      result?: PhageScanResultPayload | null
+    }>(`/api/analysis/phage_discovery/${encodeURIComponent(taskId)}/result`)
   },
 
   async get_phage_discovery_region_gbk(taskId: string, regionIndex: number) {
-    return await apiGet(
-      `/api/analysis/phage_discovery/${encodeURIComponent(taskId)}/region/${regionIndex}/gbk`
-    )
+    return await apiGet<{
+      gbk_text?: string
+      region?: {
+        region_id?: string
+        contig_id?: string
+        start_1based?: number
+        end_1based?: number
+      }
+    }>(`/api/analysis/phage_discovery/${encodeURIComponent(taskId)}/region/${regionIndex}/gbk`)
   },
 
   async get_phage_discovery_overlay(taskId: string, contigId?: string) {
     const query = contigId ? `?contig_id=${encodeURIComponent(contigId)}` : ''
-    return await apiGet(
+    return await apiGet<PhageContigOverlayData>(
       `/api/analysis/phage_discovery/${encodeURIComponent(taskId)}/overlay${query}`
     )
   },
@@ -178,11 +206,29 @@ export const analysisDomain = {
   },
 
   async run_phage_structure_task(payload: AnalysisRequestPayload) {
-    return await apiPost('/api/analysis/phage_structure/run', payload)
+    return await apiPost<{
+      task_id: string
+      task_name?: string
+      is_busy?: boolean
+      queue_position?: number
+    }>('/api/analysis/phage_structure/run', payload)
   },
 
   async run_phage_structure_batch(payload: AnalysisRequestPayload) {
-    return await apiPost('/api/analysis/phage_structure/batch', payload)
+    return await apiPost<{
+      success?: boolean
+      error?: string
+      detail?: string
+      batch_count?: number
+      queue?: StructureQueueSnapshot
+      tasks?: Array<{
+        task_id: string
+        task_name: string
+        source_mode?: StructureSourceMode
+        is_busy?: boolean
+        queue_position?: number
+      }>
+    }>('/api/analysis/phage_structure/batch', payload)
   },
 
   async upload_files_batch(files: File[]): Promise<UploadedBatchFileItem[]> {
@@ -220,11 +266,15 @@ export const analysisDomain = {
   },
 
   async get_phage_structure_result(taskId: string) {
-    return await apiGet(`/api/analysis/phage_structure/${encodeURIComponent(taskId)}/result`)
+    return await apiGet<PhageStructureResult>(
+      `/api/analysis/phage_structure/${encodeURIComponent(taskId)}/result`
+    )
   },
 
   async get_phage_structure_gbk(taskId: string) {
-    return await apiGet(`/api/analysis/phage_structure/${encodeURIComponent(taskId)}/gbk`)
+    return await apiGet<{ gbkText: string; taskName: string }>(
+      `/api/analysis/phage_structure/${encodeURIComponent(taskId)}/gbk`
+    )
   },
 
   async cancel_phage_structure_task(taskId: string) {
@@ -251,7 +301,11 @@ export const analysisDomain = {
   },
 
   async run_pan_genomics(params: AnalysisRequestPayload) {
-    return await apiPost('/api/analysis/pan_genomics/run', params)
+    return await apiPost<{
+      success?: boolean
+      data?: PanGenomicsAnalysisResult
+      message?: string
+    }>('/api/analysis/pan_genomics/run', params)
   },
 
   async get_pan_genomics_result(taskId: string) {
@@ -267,14 +321,19 @@ export const analysisDomain = {
   },
 
   async analyze_sanger_traces(filePaths: string[], trimThreshold: number = 20) {
-    return await apiPost('/api/sanger/trace/analyze_path', {
+    return await apiPost<BatchAnalysisResponse>('/api/sanger/trace/analyze_path', {
       file_paths: filePaths,
       trim_threshold: trimThreshold,
     })
   },
 
   async export_sanger_fasta(samples: readonly AnalysisRequestPayload[], mode: string = 'alleles') {
-    return await apiPost('/api/sanger/trace/export_fasta', {
+    return await apiPost<{
+      success?: boolean
+      fasta_text?: string
+      count?: number
+      error?: string
+    }>('/api/sanger/trace/export_fasta', {
       samples,
       mode,
     })
@@ -293,6 +352,11 @@ export const analysisDomain = {
     gap_open?: number
     gap_extend?: number
   }) {
-    return await apiPost('/api/sanger/trace/send_to_blast', payload)
+    return await apiPost<{
+      status?: string
+      task_id?: string
+      sequence_count?: number
+      error?: string
+    }>('/api/sanger/trace/send_to_blast', payload)
   },
 }

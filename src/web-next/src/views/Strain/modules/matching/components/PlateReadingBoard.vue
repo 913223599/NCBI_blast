@@ -671,7 +671,11 @@ function loadGradesFromAssays(): void {
   unsavedLabels.value = new Set()
 }
 
+let platesListSeq = 0
+let plateDetailSeq = 0
+
 async function loadPlates(): Promise<void> {
+  const seq = ++platesListSeq
   if (!props.panelId) {
     plates.value = []
     plate.value = null
@@ -680,6 +684,7 @@ async function loadPlates(): Promise<void> {
   loading.value = true
   try {
     const res = await getBridge().listMatchingPlates(props.panelId)
+    if (seq !== platesListSeq) return
     plates.value = Array.isArray(res?.items) ? res.items : []
     const stillExists = plates.value.some((p) => p.id === selectedPlateId.value)
     if (!stillExists) {
@@ -691,16 +696,21 @@ async function loadPlates(): Promise<void> {
       plate.value = null
     }
   } catch (err) {
+    if (seq !== platesListSeq) return
     logger.error('加载实验板列表失败', err)
     appStore.showNotification('加载实验板列表失败', 'error')
   } finally {
-    loading.value = false
+    if (seq === platesListSeq) {
+      loading.value = false
+    }
   }
 }
 
 async function loadPlate(plateId: string): Promise<void> {
+  const seq = ++plateDetailSeq
   try {
     const res = await getBridge().getMatchingPlate(plateId)
+    if (seq !== plateDetailSeq) return
     if (res?.success === false || !res?.item) {
       plate.value = null
       appStore.showNotification(res?.error || '加载实验板失败', 'error')
@@ -712,6 +722,7 @@ async function loadPlate(plateId: string): Promise<void> {
     loadGradesFromAssays()
     syncActiveToFirstUnread()
   } catch (err) {
+    if (seq !== plateDetailSeq) return
     logger.error('加载实验板详情失败', err)
     appStore.showNotification('加载实验板详情失败', 'error')
   }

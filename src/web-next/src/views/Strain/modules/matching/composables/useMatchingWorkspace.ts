@@ -416,8 +416,13 @@ export function useMatchingWorkspace() {
     }
   })
 
+  let matrixReqSeq = 0
+  let coverageReqSeq = 0
+
   async function refreshMatrixOnly(): Promise<void> {
     const bridge = getBridge()
+    const epoch = workspaceEpoch
+    const seq = ++matrixReqSeq
     try {
       const res = await bridge.getMatchingMatrix({
         panel_id: activePanelId.value,
@@ -427,12 +432,14 @@ export function useMatchingWorkspace() {
         cluster_rows: clusterRows.value,
         cluster_cols: clusterCols.value,
       })
+      if (epoch !== workspaceEpoch || seq !== matrixReqSeq) return
       if (res && res.success !== false) {
         matrixData.value = res
       } else if (res?.error) {
         notify(`加载配型矩阵失败: ${res.error}`, 'error')
       }
     } catch (err) {
+      if (epoch !== workspaceEpoch || seq !== matrixReqSeq) return
       logger.error('刷新配型矩阵异常', err)
       notify('加载配型矩阵时发生异常', 'error')
     }
@@ -446,6 +453,7 @@ export function useMatchingWorkspace() {
     const bridge = getBridge()
     const cleanSpecies = hostSpecies.trim()
     const epoch = workspaceEpoch
+    const seq = ++coverageReqSeq
     coverageLoading.value = true
     try {
       const res = await bridge.getMatchingCoverage({
@@ -454,15 +462,16 @@ export function useMatchingWorkspace() {
         min_lysis_score: minLysisScore,
         min_eop: minEop,
       })
-      if (epoch !== workspaceEpoch) return
+      if (epoch !== workspaceEpoch || seq !== coverageReqSeq) return
       if (res && res.success !== false) {
         coverageReport.value = res
         loadedTabs.add('bridge')
       }
     } catch (err) {
+      if (epoch !== workspaceEpoch || seq !== coverageReqSeq) return
       logger.error('刷新覆盖度统计异常', err)
     } finally {
-      if (epoch === workspaceEpoch) {
+      if (epoch === workspaceEpoch && seq === coverageReqSeq) {
         coverageLoading.value = false
       }
     }

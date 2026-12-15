@@ -708,7 +708,7 @@ export const settingsAndStrainDomain = {
   },
 
   async stop_assembly_task(taskId: string) {
-    return await apiPost<Record<string, unknown>>(`/api/assembly/${taskId}/stop`)
+    return await apiPost<Record<string, unknown>>(`/api/assembly/stop/${encodeURIComponent(taskId)}`)
   },
 
   async get_assembly_queue() {

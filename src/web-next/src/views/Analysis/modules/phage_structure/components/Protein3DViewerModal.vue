@@ -148,6 +148,15 @@ function disposeViewer(): void {
     viewerInstance = null
   }
   if (canvasHostRef.value) {
+    const canvases = canvasHostRef.value.querySelectorAll('canvas')
+    for (const c of canvases) {
+      try {
+        const gl = c.getContext('webgl2') || c.getContext('webgl')
+        gl?.getExtension('WEBGL_lose_context')?.loseContext()
+      } catch {
+        // 忽略上下文释放异常
+      }
+    }
     canvasHostRef.value.replaceChildren()
   }
 }
@@ -426,10 +435,14 @@ watch([renderStyle, colorScheme, showSurface, isSpinning], () => {
   }
 })
 
+let modalLoadSeq = 0
+
 watch(
   () => props.open,
   async (isOpen) => {
+    const seq = ++modalLoadSeq
     await nextTick()
+    if (seq !== modalLoadSeq) return
     const dialog = dialogRef.value
     if (!dialog) return
     if (isOpen) {
@@ -437,6 +450,7 @@ watch(
       highlightRangeInput.value = props.context?.defaultResidueRange || ''
       safeShowModal(dialog)
       await loadTaskStructureList()
+      if (seq !== modalLoadSeq || !props.open) return
       if (selectedTaskFile.value) {
         await handleLoadTaskFile()
       }

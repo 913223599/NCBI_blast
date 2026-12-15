@@ -18,6 +18,7 @@ import type { StrainDeleteResult } from '../../../bridge/domains/settingsAndStra
 import { createLogger } from '../../../utils/logger'
 import { spotGradeToScore, type SpotGrade } from '../../../utils/lysisGrading'
 import { formatTiterScientific } from '../../../utils/titerFormat'
+import { copyTextToClipboard } from '../../../utils/clipboard'
 
 const logger = createLogger('SampleDetail')
 
@@ -568,34 +569,47 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
   }
 
   async function loadAssociatedGenes(): Promise<void> {
+    const targetId = props.record.id
     try {
-      associatedSequences.value = await sequenceStore.loadSequencesBySample(props.record.id)
+      const seqs = await sequenceStore.loadSequencesBySample(targetId)
+      if (props.record.id !== targetId) return
+      associatedSequences.value = seqs
     } catch (err) {
+      if (props.record.id !== targetId) return
       logger.warn('加载关联基因序列失败:', err)
     }
   }
 
   async function loadRecordDetail(): Promise<StrainRecordDetail | null> {
+    const targetId = props.record.id
     try {
-      const detail = await strain.fetchRecordDetail(props.record.id)
+      const detail = await strain.fetchRecordDetail(targetId)
+      if (props.record.id !== targetId) return null
       if (detail) {
         detailRecord.value = detail
       }
       return detail
     } catch (err) {
+      if (props.record.id !== targetId) return null
       logger.warn('加载样本完整详情失败:', err)
       return null
     }
   }
 
   async function loadAssays(): Promise<void> {
+    const targetId = props.record.id
     assaysLoading.value = true
     try {
-      hostAssays.value = await strain.loadHostAssays({ phage_sample_id: props.record.id })
+      const list = await strain.loadHostAssays({ phage_sample_id: targetId })
+      if (props.record.id !== targetId) return
+      hostAssays.value = list
     } catch (err) {
+      if (props.record.id !== targetId) return
       logger.warn('加载宿主裂解谱失败:', err)
     } finally {
-      assaysLoading.value = false
+      if (props.record.id === targetId) {
+        assaysLoading.value = false
+      }
     }
   }
 
@@ -899,9 +913,9 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     }
   }
 
-  function copySeq(text: string): void {
-    navigator.clipboard.writeText(text)
-    appStore.showNotification('序列已复制到剪贴板', 'success')
+  async function copySeq(text: string): Promise<void> {
+    const ok = await copyTextToClipboard(text)
+    appStore.showNotification(ok ? '序列已复制到剪贴板' : '复制失败，请检查剪贴板权限', ok ? 'success' : 'error')
   }
 
   async function loadAllDetailAssets(): Promise<void> {

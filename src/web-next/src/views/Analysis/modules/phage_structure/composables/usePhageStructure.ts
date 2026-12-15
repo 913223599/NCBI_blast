@@ -315,6 +315,9 @@ export function usePhageStructure() {
         throw new Error(res?.error || res?.detail || '批量入队失败，未创建有效任务')
       }
       const first = res.tasks[0]
+      if (!first) {
+        throw new Error('批量入队失败，未返回首个有效任务')
+      }
       const snap = res.queue as StructureQueueSnapshot | undefined
       if (snap) {
         wb.syncQueueSnapshot(snap)

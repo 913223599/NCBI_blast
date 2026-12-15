@@ -318,7 +318,7 @@ export function usePhageDiscovery() {
         min_region_bp: form.min_region_bp,
       }
       const res = await bridge.run_phage_discovery_task(payload)
-      const taskId: string = res?.task_id
+      const taskId: string = String(res?.task_id || '')
       if (taskId) {
         const queuePos = Number(res?.queue_position || 1)
         const busy = Boolean(res?.is_busy || wb.isEngineBusy.value || queuePos > 1)

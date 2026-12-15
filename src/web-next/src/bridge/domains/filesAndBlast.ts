@@ -143,7 +143,10 @@ export const filesAndBlastDomain = {
   },
 
   async process_blast_files(paths: string[]) {
-    return await apiPost('/api/blast/process_files', { paths })
+    return await apiPost<{ success?: boolean; paths?: string[]; error?: string }>(
+      '/api/blast/process_files',
+      { paths }
+    )
   },
 
   async run_blast_job(paramsJson: string, callback?: (res: string) => void) {
@@ -215,18 +218,20 @@ export const filesAndBlastDomain = {
     outName: string | null,
     callback?: (success: boolean, message: string) => void
   ) {
-    const result = await apiPost('/api/blast/database/make', {
+    const result = await apiPost<{ success?: boolean; message?: string }>('/api/blast/database/make', {
       input_file: inputFile,
       db_type: dbType,
       title,
       out_name: outName,
     })
-    callback?.(result.success, result.message)
+    callback?.(Boolean(result.success), String(result.message ?? ''))
   },
 
   async delete_database(name: string, callback?: (success: boolean) => void) {
-    const result = await apiDelete(`/api/blast/database/${encodeURIComponent(name)}`)
-    callback?.(result.success)
+    const result = await apiDelete<{ success?: boolean }>(
+      `/api/blast/database/${encodeURIComponent(name)}`
+    )
+    callback?.(Boolean(result.success))
   },
 
   async get_alignment_visualization_data(
@@ -252,7 +257,7 @@ export const filesAndBlastDomain = {
   },
 
   async translate_text(text: string, category: string, callback?: (res: string) => void) {
-    const result = await apiPost('/api/translate/single', { text, category })
+    const result = await apiPost<{ translated?: string }>('/api/translate/single', { text, category })
     callback?.(result.translated || text)
   },
 
@@ -278,18 +283,22 @@ export const filesAndBlastDomain = {
   },
 
   async save_dictionary_term(english: string, chinese: string, category: string, callback?: (res: boolean) => void) {
-    const result = await apiPost('/api/dictionary/save', { english, chinese, category })
-    callback?.(result.success)
+    const result = await apiPost<{ success?: boolean }>('/api/dictionary/save', { english, chinese, category })
+    callback?.(Boolean(result.success))
   },
 
   async delete_dictionary_term(english: string, callback?: (res: boolean) => void) {
-    const result = await apiDelete(`/api/dictionary/term?english=${encodeURIComponent(english)}`)
-    callback?.(result.success)
+    const result = await apiDelete<{ success?: boolean }>(
+      `/api/dictionary/term?english=${encodeURIComponent(english)}`
+    )
+    callback?.(Boolean(result.success))
   },
 
   async verify_dictionary_term(english: string, callback?: (res: boolean) => void) {
-    const result = await apiPost(`/api/dictionary/verify?english=${encodeURIComponent(english)}`)
-    callback?.(result.success)
+    const result = await apiPost<{ success?: boolean }>(
+      `/api/dictionary/verify?english=${encodeURIComponent(english)}`
+    )
+    callback?.(Boolean(result.success))
   },
 
   async get_all_dictionary_terms(

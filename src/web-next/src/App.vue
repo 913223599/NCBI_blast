@@ -95,7 +95,8 @@ onMounted(async () => {
       return
     }
 
-    onEvent((type: string, data: unknown) => {
+    cleanupAppBridgeEvent?.()
+    cleanupAppBridgeEvent = onEvent((type: string, data: unknown) => {
       if (type === 'single_result_update') {
         try {
           const resultObj = typeof data === 'string' ? JSON.parse(data) : data
@@ -150,6 +151,7 @@ function preventDefaultDrag(e: DragEvent) {
 }
 
 let cleanupCloseConfirm: (() => void) | null = null
+let cleanupAppBridgeEvent: (() => void) | null = null
 
 onMounted(() => {
   window.addEventListener('dragover', preventDefaultDrag, false)
@@ -162,6 +164,8 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener('dragover', preventDefaultDrag, false)
   window.removeEventListener('drop', preventDefaultDrag, false)
+  cleanupAppBridgeEvent?.()
+  cleanupAppBridgeEvent = null
   cleanupCloseConfirm?.()
   cleanupCloseConfirm = null
   taskCenterStore.dispose()

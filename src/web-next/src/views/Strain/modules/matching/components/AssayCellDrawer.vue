@@ -98,7 +98,10 @@ function syncOdRowsFromDraft(source: EditingCellDraft): void {
     .join('\n')
 }
 
+let attachReqSeq = 0
+
 async function loadAttachments(assayId: string | undefined): Promise<void> {
+  const seq = ++attachReqSeq
   if (!assayId) {
     attachments.value = []
     return
@@ -109,12 +112,16 @@ async function loadAttachments(assayId: string | undefined): Promise<void> {
       entity_type: 'assay',
       entity_id: assayId,
     })
+    if (seq !== attachReqSeq) return
     attachments.value = Array.isArray(res?.items) ? res.items : []
   } catch (err) {
+    if (seq !== attachReqSeq) return
     logger.error('加载测定附件列表失败', err)
     attachments.value = []
   } finally {
-    attachmentsLoading.value = false
+    if (seq === attachReqSeq) {
+      attachmentsLoading.value = false
+    }
   }
 }
 

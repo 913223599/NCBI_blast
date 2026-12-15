@@ -4,6 +4,7 @@
  */
 import { ref, computed } from 'vue';
 import { getBridge } from '../../../bridge';
+import { useAppStore } from '../../../stores/app';
 import { useI18n } from '../../../locales';
 import type { AssemblyRunParams } from '../types';
 import {
@@ -15,6 +16,7 @@ import {
 } from '../utils/sampleInference';
 import { createLogger } from '../../../utils/logger'
 const logger = createLogger('AssemblySetup')
+const appStore = useAppStore()
 
 const { t } = useI18n();
 
@@ -117,7 +119,7 @@ async function handleFileSelect(e: Event) {
 }
 
 // 统一解析 File 对象的物理路径 (优先 Electron 真实路径，次选自动上传)
-async function resolveFileItem(file: File): Promise<{ name: string; path: string; size: number }> {
+async function resolveFileItem(file: File): Promise<{ name: string; path: string; size: number } | null> {
   const name = file.name;
   const size = file.size;
 
@@ -134,11 +136,13 @@ async function resolveFileItem(file: File): Promise<{ name: string; path: string
     if (res && res.success && res.path) {
       return { name, path: res.path, size };
     }
+    appStore.showNotification(`上传文件 "${name}" 失败，请重试`, 'error');
   } catch (err) {
     logger.error('上传测序文件失败:', err);
+    appStore.showNotification(`上传文件 "${name}" 失败`, 'error');
   }
 
-  return { name, path: localPath || name, size };
+  return null;
 }
 
 // 处理物理路径列表 (来自 Electron 原生文件选择对话框)
@@ -156,8 +160,12 @@ function processPathList(paths: string[]) {
 async function processIncomingFiles(files: File[]) {
   if (!files || files.length === 0) return;
 
-  const resolvedItems = await Promise.all(files.map(f => resolveFileItem(f)));
-  assignFileSlots(resolvedItems);
+  const resolvedItems = (await Promise.all(files.map(f => resolveFileItem(f)))).filter(
+    (item): item is { name: string; path: string; size: number } => item !== null
+  );
+  if (resolvedItems.length > 0) {
+    assignFileSlots(resolvedItems);
+  }
 }
 
 // 分配槽位与推断

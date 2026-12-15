@@ -236,10 +236,10 @@ async function inspectCurrentFasta(overridePayload?: {
   isInspecting.value = true
   try {
     const bridge = getBridge()
-    const res: FastaInspectResult = await bridge.inspect_annotation_fasta({
+    const res = (await bridge.inspect_annotation_fasta({
       fasta_path: targetPath,
       fasta_content: targetContent,
-    })
+    })) as unknown as FastaInspectResult
     if (res && res.success && res.contigs) {
       inspectedContigs.value = res.contigs
       inspectTotalLength.value = res.total_length

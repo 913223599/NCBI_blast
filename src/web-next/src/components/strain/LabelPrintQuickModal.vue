@@ -20,6 +20,7 @@ import { isPhageType, pickDefaultLabelTemplateId } from '../../stores/strain/sam
 import { safeCloseDialog, safeShowModal } from '../../utils/dialogHelper'
 import { shouldSubmitOnEnter } from '../../utils/ime'
 import { formatTiterScientific } from '../../utils/titerFormat'
+import { createLogger } from '../../utils/logger'
 import {
   BUILTIN_MEDIA_SPECS,
   computeLabelSpecDots,
@@ -42,6 +43,8 @@ import {
 
 const strainStore = useStrainStore()
 const appStore = useAppStore()
+const logger = createLogger('LabelPrintQuickModal')
+let initSeq = 0
 let router: ReturnType<typeof useRouter> | undefined
 try {
   router = useRouter()
@@ -274,6 +277,7 @@ function renderPreviewCanvases(): void {
 }
 
 async function initModalData(): Promise<void> {
+  const seq = ++initSeq
   loadingInit.value = true
   lastResultMsg.value = null
   currentPage.value = 0
@@ -296,6 +300,7 @@ async function initModalData(): Promise<void> {
       getBridge().listLabelTemplates(),
       enrichMissingLatinNames(rawEffectiveRecords.value),
     ])
+    if (seq !== initSeq) return
     if (Array.isArray(printerRes?.printers)) {
       printers.value = printerRes.printers
       if (!selectedPrinter.value || !printers.value.some((p) => p.name === selectedPrinter.value)) {
@@ -312,10 +317,19 @@ async function initModalData(): Promise<void> {
         selectedTemplateId.value = templates.value[0]!.id
       }
     }
+  } catch (err) {
+    if (seq !== initSeq) return
+    logger.error('初始化标签打印弹窗数据失败:', err)
+    appStore.showNotification(
+      `加载打印机或模板列表失败: ${err instanceof Error ? err.message : String(err)}`,
+      'error'
+    )
   } finally {
-    loadingInit.value = false
-    await nextTick()
-    renderPreviewCanvases()
+    if (seq === initSeq) {
+      loadingInit.value = false
+      await nextTick()
+      renderPreviewCanvases()
+    }
   }
 }
 
@@ -454,6 +468,12 @@ async function applyQuickPassage(onlyMissing: boolean): Promise<void> {
         : `已将 ${normalized} 应用至当前标签预览`,
       'success'
     )
+  } catch (err) {
+    logger.error('批量补填传代代数失败:', err)
+    appStore.showNotification(
+      `补填传代代数回写失败: ${err instanceof Error ? err.message : String(err)}`,
+      'error'
+    )
   } finally {
     savingPassage.value = false
   }
@@ -494,6 +514,12 @@ async function handleRowFieldChange(
       itemUpdates: { [vialId]: { [backendField]: cleanVal } },
       targetRecords: [rec],
     })
+  } catch (err) {
+    logger.error('单行标签字段回写失败:', err)
+    appStore.showNotification(
+      `标签字段回写失败: ${err instanceof Error ? err.message : String(err)}`,
+      'error'
+    )
   } finally {
     savingPassage.value = false
   }
@@ -526,11 +552,19 @@ function handleTemplateChanged(): void {
 
 async function handlePrintTestPage(): Promise<void> {
   if (!selectedPrinter.value) return
-  const res = await getBridge().printLabelTestPage(selectedPrinter.value, computedSpec.value)
-  if (res?.status === 'success') {
-    appStore.showNotification(res.result?.message || '校准测试页已发送', 'success')
-  } else {
-    appStore.showNotification(res?.result?.message || res?.error || '测试页发送失败', 'error')
+  try {
+    const res = await getBridge().printLabelTestPage(selectedPrinter.value, computedSpec.value)
+    if (res?.status === 'success') {
+      appStore.showNotification(res.result?.message || '校准测试页已发送', 'success')
+    } else {
+      appStore.showNotification(res?.result?.message || res?.error || '测试页发送失败', 'error')
+    }
+  } catch (err) {
+    logger.error('发送校准测试页失败:', err)
+    appStore.showNotification(
+      `发送校准测试页失败: ${err instanceof Error ? err.message : String(err)}`,
+      'error'
+    )
   }
 }
 
@@ -580,6 +614,11 @@ async function handleConfirmPrint(): Promise<void> {
       lastResultMsg.value = { ok: false, text: errMsg }
       appStore.showNotification(errMsg, 'error')
     }
+  } catch (err) {
+    logger.error('批量标签打印下发异常:', err)
+    const errMsg = `打印任务下发异常: ${err instanceof Error ? err.message : String(err)}`
+    lastResultMsg.value = { ok: false, text: errMsg }
+    appStore.showNotification(errMsg, 'error')
   } finally {
     printing.value = false
   }

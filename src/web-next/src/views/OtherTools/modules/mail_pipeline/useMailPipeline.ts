@@ -746,10 +746,17 @@ export function useMailPipeline() {
     }
   }
 
+  let pollInFlight = false
   onMounted(() => {
     void loadOverview()
     pollTimer = setInterval(() => {
-      if (runtime.value?.running || trackingRun.value) void loadOverview()
+      if (pollInFlight) return
+      if (runtime.value?.running || trackingRun.value) {
+        pollInFlight = true
+        void loadOverview().finally(() => {
+          pollInFlight = false
+        })
+      }
     }, 2500)
   })
 

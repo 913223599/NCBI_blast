@@ -268,6 +268,9 @@ export function useRecordsActions(state: StrainState) {
       }
       if (result.success) {
         filteredRecords.value = result.records || []
+      } else {
+        searchFilters.value.keyword = category
+        applyFilters()
       }
     } catch (e) {
       logger.error('Taxonomy search failed', e)

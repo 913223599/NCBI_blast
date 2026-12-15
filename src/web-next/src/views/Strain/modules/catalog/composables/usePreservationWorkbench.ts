@@ -584,10 +584,13 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     }
   }
 
+  let planRequestSeq = 0
+
   async function runPlan(
     explicitInputs?: PreservationDraftInput[],
     forceRemoteRefresh?: boolean
   ): Promise<void> {
+    const reqSeq = ++planRequestSeq
     const inputs = explicitInputs ?? _toDraftInputsFromPlanned()
     if (inputs.length === 0) {
       plannedItems.value = []
@@ -607,6 +610,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
         items: inputs,
         physical_bindings: manualPhysicalBindings.value,
       })
+      if (reqSeq !== planRequestSeq) return
       if (res?.error) {
         appStore.showNotification(`编号预检失败: ${res.error}`, 'error')
         return
@@ -640,9 +644,12 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
         manualPhysicalBindings.value = pruned
       }
     } catch (err) {
+      if (reqSeq !== planRequestSeq) return
       appStore.showNotification(`编号预检异常: ${String(err)}`, 'error')
     } finally {
-      loadingPlan.value = false
+      if (reqSeq === planRequestSeq) {
+        loadingPlan.value = false
+      }
     }
   }
 

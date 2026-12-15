@@ -68,7 +68,14 @@ export function connectWebSocket(): void {
     clearTimeout(wsReconnectTimer)
     wsReconnectTimer = null
   }
-  if (wsConnection?.readyState === WebSocket.OPEN) return
+  const connectingState = typeof WebSocket.CONNECTING === 'number' ? WebSocket.CONNECTING : 0
+  const openState = typeof WebSocket.OPEN === 'number' ? WebSocket.OPEN : 1
+  if (
+    wsConnection !== null &&
+    (wsConnection.readyState === openState || wsConnection.readyState === connectingState)
+  ) {
+    return
+  }
 
   wsLog.debug('正在连接 WebSocket...')
   wsConnection = new WebSocket(WS_URL)

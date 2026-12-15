@@ -115,7 +115,15 @@ const filteredResults = computed(() => dictResults.value)
 
 const { list, containerProps, wrapperProps } = useVirtualList(filteredResults, { itemHeight: 52 })
 
+let dictLoadSeq = 0
+
+function csvEscapeCell(value: unknown): string {
+  const str = String(value ?? '')
+  return `"${str.replace(/"/g, '""')}"`
+}
+
 function loadDictionary() {
+  const reqSeq = ++dictLoadSeq
   loadingDict.value = true
   getBridge().get_dictionary_page(
     currentPage.value,
@@ -124,6 +132,7 @@ function loadDictionary() {
     selectedCategory.value,
     proofreadMode.value,
     (resStr: string) => {
+      if (reqSeq !== dictLoadSeq) return
       loadingDict.value = false
       try {
         const data = JSON.parse(resStr)
@@ -138,11 +147,13 @@ function loadDictionary() {
       } catch {
         dictResults.value = []
         totalCount.value = 0
+        appStore.showNotification('加载词典分页数据解析失败', 'error')
       }
     }
   )
 
   getBridge().get_dictionary_stats((res: Record<string, unknown>) => {
+    if (reqSeq !== dictLoadSeq) return
     if (res && typeof res.total === 'number') {
       realTotal.value = res.total
       realPending.value = typeof res.pending === 'number' ? res.pending : 0
@@ -227,10 +238,15 @@ function exportDictionaryCSV() {
           return
         }
 
-        let csvContent = "\ufeffEnglish,Chinese,Category,Source\n"
-          ; (terms as DictionaryTermItem[]).forEach((t) => {
-            csvContent += `"${t.english}","${t.chinese}","${t.category}","${t.source || ''}"\n`
-          })
+        let csvContent = '\ufeffEnglish,Chinese,Category,Source\n'
+        ;(terms as DictionaryTermItem[]).forEach((t) => {
+          csvContent += [
+            csvEscapeCell(t.english),
+            csvEscapeCell(t.chinese),
+            csvEscapeCell(t.category),
+            csvEscapeCell(t.source || ''),
+          ].join(',') + '\n'
+        })
 
         const filename = `BioDict_${selectedCategory.value}_${new Date().toISOString().slice(0, 10)}.csv`
         getBridge().save_file(csvContent, filename, (ok: boolean) => {
@@ -304,6 +320,10 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  if (searchTimer) {
+    clearTimeout(searchTimer)
+    searchTimer = null
+  }
   if (eventCleanup) eventCleanup()
 })
 </script>

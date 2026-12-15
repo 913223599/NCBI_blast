@@ -18,6 +18,7 @@ import {
   shouldHandleWheelZoom,
 } from '../../../../utils/genomeTrackKernel'
 import { extractFeatureSequence, translateDNA } from './utils/sequence'
+import { copyTextToClipboard } from '../../../../utils/clipboard'
 import { createLogger } from '../../../../utils/logger'
 const logger = createLogger('useGenomeViewer')
 
@@ -378,7 +379,7 @@ export function useGenomeViewer(props: GenomeViewerProps) {
     reader.readAsText(file)
   }
 
-  function copySequence() {
+  async function copySequence() {
     if (!selectedFeature.value) return
     const seq = extractFeatureSequence(
       rawSequence.value,
@@ -386,12 +387,12 @@ export function useGenomeViewer(props: GenomeViewerProps) {
       selectedFeature.value.end,
       selectedFeature.value.strand
     )
-    navigator.clipboard.writeText(seq)
+    const ok = await copyTextToClipboard(seq)
     const label = selectedFeature.value.type === 'prophage_region' ? '前噬菌体区段核酸序列' : '核酸 CDS 序列'
-    showToast(`${label}已成功复制到剪贴板`)
+    showToast(ok ? `${label}已成功复制到剪贴板` : '复制失败，请检查剪贴板权限')
   }
 
-  function copyTranslation() {
+  async function copyTranslation() {
     if (!selectedFeature.value) return
     let trans = selectedFeature.value.translation
     if (!trans && rawSequence.value) {
@@ -403,8 +404,8 @@ export function useGenomeViewer(props: GenomeViewerProps) {
       )
       trans = translateDNA(dna)
     }
-    navigator.clipboard.writeText(trans || '')
-    showToast('蛋白质多肽翻译序列已成功复制到剪贴板')
+    const ok = await copyTextToClipboard(trans || '')
+    showToast(ok ? '蛋白质多肽翻译序列已成功复制到剪贴板' : '复制失败，请检查剪贴板权限')
   }
 
   function exportImage(format: 'png' | 'svg') {
@@ -429,7 +430,10 @@ export function useGenomeViewer(props: GenomeViewerProps) {
       if (artifact.sourceModule === 'phage_structure' && artifact.sourceTaskId) {
         const bridge = getBridge()
         if (typeof bridge.get_phage_structure_gbk === 'function') {
-          const res = await bridge.get_phage_structure_gbk(artifact.sourceTaskId)
+          const res = (await bridge.get_phage_structure_gbk(artifact.sourceTaskId)) as {
+            gbkText?: string
+            taskName?: string
+          }
           if (res?.gbkText) {
             loadSequenceData(res.gbkText, artifact.label || res.taskName || 'Phage_Structure.gbk')
             showToast(`已载入结构预测图谱: ${artifact.label || res.taskName}`)

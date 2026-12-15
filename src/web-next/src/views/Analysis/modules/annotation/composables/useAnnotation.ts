@@ -220,7 +220,7 @@ export function useAnnotation() {
       const bridge = getBridge()
       const res = (await bridge.run_annotation_task(
         params as unknown as Record<string, unknown>
-      )) as AnnotationSubmitResp | null
+      )) as unknown as AnnotationSubmitResp | null
       if (!res || !res.success) {
         throw new Error(res?.detail || res?.error || res?.message || '提交失败')
       }
