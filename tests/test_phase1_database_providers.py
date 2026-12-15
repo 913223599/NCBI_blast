@@ -250,6 +250,11 @@ def test_ictv_vmr_database_status_and_update(
     tsv_path.write_text("Taxon\tRealm\n", encoding="utf-8")
     assert provider.get_status()["installed"] is True
 
+    monkeypatch.setattr(
+        provider,
+        "_download_remote_payload",
+        AsyncMock(side_effect=RuntimeError("ICTV VMR 离线环境不可达 (local_script_only)")),
+    )
     assert asyncio.run(provider.update_database()) is False
     assert provider.last_error
     assert "local_script_only" in provider.last_error or "ICTV" in provider.last_error

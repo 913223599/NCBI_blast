@@ -1130,7 +1130,101 @@ def record_sequence_delete(
                 conn=conn,
             )
             conn.commit()
-            return [target]
+        return [target]
     except Exception as exc:
         logger.warning("写入序列 delete Outbox 钩子失败 (已忽略): %s", exc)
+        return []
+
+
+def _resolve_attachment_target(
+    conn: sqlite3.Connection,
+    entity_type: str,
+    entity_id: str,
+) -> Optional[str]:
+    etype = str(entity_type or "").strip().lower()
+    if etype in ("panel", "assay"):
+        return "viral"
+    if etype == "sample":
+        sample_targets, _, _, _ = _fetch_sample_lookup_maps(conn)
+        return sample_targets.get(str(entity_id or "").strip())
+    return None
+
+
+def record_attachment_upsert_in_tx(
+    conn: sqlite3.Connection,
+    attachment_row: Mapping[str, Any],
+) -> List[str]:
+    """在本地业务事务内将 biobank_attachments 新增/更新事件写入 sync_outbox。"""
+    try:
+        att_id = str(attachment_row.get("id") or "").strip()
+        etype = str(attachment_row.get("entity_type") or "").strip().lower()
+        eid = str(attachment_row.get("entity_id") or "").strip()
+        if not att_id or not etype or not eid:
+            return []
+        target = _resolve_attachment_target(conn, etype, eid)
+        if target is None:
+            return []
+        now = _utc_now_iso()
+        created_at = str(attachment_row.get("created_at") or now)
+        base_ver = _safe_get_remote_version(conn, target, "biobank_attachments", att_id)
+        payload = {
+            "id": att_id,
+            "entity_type": etype,
+            "entity_id": eid,
+            "file_name": str(attachment_row.get("file_name") or ""),
+            "file_ext": str(attachment_row.get("file_ext") or ""),
+            "mime_type": str(attachment_row.get("mime_type") or ""),
+            "size_bytes": int(attachment_row.get("size_bytes") or 0),
+            "sha256": str(attachment_row.get("sha256") or ""),
+            "relative_path": row_mapper._sanitize_rel_path(attachment_row.get("relative_path")),
+            "storage_uri": row_mapper.sanitize_storage_uri(str(attachment_row.get("storage_uri") or "")),
+            "notes": attachment_row.get("notes"),
+            "sync_version": base_ver,
+            "created_at": created_at,
+            "updated_at": created_at,
+            "deleted_at": None,
+        }
+        outbox_store.enqueue_outbox_event(
+            target,
+            "biobank_attachments",
+            att_id,
+            "upsert",
+            base_sync_version=base_ver,
+            payload=payload,
+            conn=conn,
+        )
+        return [target]
+    except Exception as exc:
+        logger.warning("写入 biobank_attachments upsert Outbox 钩子失败 (已忽略): %s", exc)
+        return []
+
+
+def record_attachment_delete_in_tx(
+    conn: sqlite3.Connection,
+    attachment_row: Mapping[str, Any],
+) -> List[str]:
+    """在本地业务事务内将 biobank_attachments 软删墓碑写入 sync_outbox。"""
+    try:
+        att_id = str(attachment_row.get("id") or "").strip()
+        etype = str(attachment_row.get("entity_type") or "").strip().lower()
+        eid = str(attachment_row.get("entity_id") or "").strip()
+        if not att_id:
+            return []
+        target = _resolve_attachment_target(conn, etype, eid)
+        if target is None:
+            return []
+        now = _utc_now_iso()
+        base_ver = _safe_get_remote_version(conn, target, "biobank_attachments", att_id)
+        outbox_store.enqueue_outbox_event(
+            target,
+            "biobank_attachments",
+            att_id,
+            "delete",
+            base_sync_version=base_ver,
+            payload={"id": att_id, "deleted_at": now, "updated_at": now},
+            conn=conn,
+        )
+        return [target]
+    except Exception as exc:
+        logger.warning("写入 biobank_attachments delete Outbox 钩子失败 (已忽略): %s", exc)
         return []

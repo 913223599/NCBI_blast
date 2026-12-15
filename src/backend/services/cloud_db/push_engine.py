@@ -20,6 +20,7 @@ import re
 import ssl
 import struct
 import sys
+import threading
 import time
 import zlib
 from decimal import Decimal
@@ -38,6 +39,19 @@ from src.backend.services.cloud_db_config_service import (
 )
 
 logger = logging.getLogger(__name__)
+
+# 按 profile_id 维度的跨入口推送互斥锁（避免后台调度器与手动路由并发消费同一 Outbox 制造假冲突）
+_PROFILE_PUSH_LOCKS: Dict[str, threading.Lock] = {}
+_PROFILE_PUSH_LOCKS_GUARD = threading.Lock()
+
+
+def _get_profile_push_lock(profile_id: str) -> threading.Lock:
+    with _PROFILE_PUSH_LOCKS_GUARD:
+        lock = _PROFILE_PUSH_LOCKS.get(profile_id)
+        if lock is None:
+            lock = threading.Lock()
+            _PROFILE_PUSH_LOCKS[profile_id] = lock
+        return lock
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _COLUMN_DEF_RE = re.compile(r"^\s*`([A-Za-z0-9_]+)`\s+(.+)$")
@@ -2220,7 +2234,7 @@ def push_outbox_to_cloud(
     connection_factory: Optional[Callable[[], Any]] = None,
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
-    """将本地 Outbox 折叠变更增量推送至云端 TiDB（支持 dry_run 绝对只读预演与实时进度回调）。"""
+    """将本地 Outbox 折叠变更增量推送至云端 TiDB（支持 dry_run 绝对只读预演、只读守卫与跨入口互斥锁）。"""
     pid = str(profile_id or "").strip().lower()
     get_tables_for_profile(pid)
     started_mono = time.monotonic()
@@ -2267,6 +2281,69 @@ def push_outbox_to_cloud(
             "error_code": "sync_disabled",
             "error": "云端同步总开关当前处于关闭状态，请先开启同步开关后再执行正式推送。",
         }
+
+    if hasattr(outbox_store, "get_read_only_mode") and outbox_store.get_read_only_mode(db_path=eff_outbox_db):
+        return {
+            "success": False,
+            "ok": False,
+            "profile_id": pid,
+            "dry_run": False,
+            "error_code": "read_only_mode",
+            "error": "当前处于只读保护模式，已阻断云端推送。",
+        }
+
+    profile_lock = _get_profile_push_lock(pid)
+    if not profile_lock.acquire(blocking=False):
+        return {
+            "success": False,
+            "ok": False,
+            "profile_id": pid,
+            "dry_run": False,
+            "error_code": "sync_in_progress",
+            "error": f"{pid} 正在执行云端同步推送，请勿重复并发触发。",
+        }
+    try:
+        return _push_outbox_to_cloud_locked(
+            pid=pid,
+            started_mono=started_mono,
+            outbox_store=outbox_store,
+            eff_strain_db=eff_strain_db,
+            eff_seq_db=eff_seq_db,
+            eff_outbox_db=eff_outbox_db,
+            bootstrap_snapshot=bootstrap_snapshot,
+            retry_failed=retry_failed,
+            batch_size=batch_size,
+            max_batches_per_conn=max_batches_per_conn,
+            max_conn_seconds=max_conn_seconds,
+            round_limit=round_limit,
+            max_rounds=max_rounds,
+            config_service=config_service,
+            connection_factory=connection_factory,
+            progress_callback=progress_callback,
+        )
+    finally:
+        profile_lock.release()
+
+
+def _push_outbox_to_cloud_locked(
+    *,
+    pid: str,
+    started_mono: float,
+    outbox_store: Any,
+    eff_strain_db: Any,
+    eff_seq_db: Any,
+    eff_outbox_db: Any,
+    bootstrap_snapshot: bool,
+    retry_failed: bool,
+    batch_size: int,
+    max_batches_per_conn: int,
+    max_conn_seconds: int,
+    round_limit: int,
+    max_rounds: int,
+    config_service: Optional[CloudDbConfigService],
+    connection_factory: Optional[Callable[[], Any]],
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]],
+) -> Dict[str, Any]:
 
     _emit_progress(
         progress_callback,

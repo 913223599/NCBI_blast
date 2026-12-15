@@ -35,6 +35,7 @@ async def translate_single(req: TranslateRequest):
         result = translator.translate_text(req.text, category=req.category)
         return {"original": req.text, "translated": result}
     except Exception as exc:
+        logger.warning("单条翻译失败 (%s): %s", req.text[:60], exc)
         return {"original": req.text, "translated": req.text, "error": str(exc)}
 
 @router.post("/api/translate/batch")
@@ -65,6 +66,7 @@ async def translate_batch(req: BatchTranslateRequest):
         logger.info(f"批量翻译任务已启动: 序列数={len(req.texts)}, 类别={req.category}")
         return {"status": "started", "count": len(req.texts)}
     except Exception as exc:
+        logger.warning("启动批量翻译任务失败: %s", exc)
         return {"status": "error", "error": str(exc)}
 
 # ─── 词典管理 ─────────────────────────────────────────
@@ -144,6 +146,7 @@ async def save_term(req: DictTermRequest):
             await broadcaster.broadcast("data_updated", {"module": "dictionary"})
         return {"success": success}
     except Exception as exc:
+        logger.warning("保存词典词条失败 (%s): %s", req.english, exc)
         return {"success": False, "error": str(exc)}
 
 @router.delete("/api/dictionary/term")
@@ -157,6 +160,7 @@ async def delete_term(english: str = ""):
             await broadcaster.broadcast("data_updated", {"module": "dictionary"})
         return {"success": success}
     except Exception as exc:
+        logger.warning("删除词典词条失败 (%s): %s", english, exc)
         return {"success": False, "error": str(exc)}
 
 @router.post("/api/dictionary/verify")
@@ -170,6 +174,7 @@ async def verify_term(english: str = ""):
             await broadcaster.broadcast("data_updated", {"module": "dictionary"})
         return {"success": success}
     except Exception as exc:
+        logger.warning("审校词典词条失败 (%s): %s", english, exc)
         return {"success": False, "error": str(exc)}
 
 @router.post("/api/taxonomy/audit")

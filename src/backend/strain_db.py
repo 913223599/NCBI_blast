@@ -51,28 +51,34 @@ class StrainDBManager:
         self._local = threading.local()
         self._conn_lock = threading.Lock()
         self._tracked_conns: List[sqlite3.Connection] = []
+        self._conn_generation: int = 0
         self._init_db()
 
     def _get_connection(self) -> sqlite3.Connection:
-        """获取当前线程的数据库连接(带缓存)。"""
+        """获取当前线程的数据库连接(带缓存与跨线程关闭代际自愈)。"""
         conn: Optional[sqlite3.Connection] = getattr(self._local, "conn", None)
-        if conn is None:
+        local_gen: int = getattr(self._local, "generation", -1)
+        if conn is None or local_gen != self._conn_generation:
             conn = sqlite3.connect(self.db_path)
             conn.row_factory = sqlite3.Row
-            # 开启高并发读写模式
+            # 开启高并发读写模式与锁等待超时
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
             self._local.conn = conn
+            self._local.generation = self._conn_generation
             with self._conn_lock:
                 self._tracked_conns.append(conn)
         return conn
 
     def _close_connection(self) -> None:
-        """关闭当前线程缓存连接及所有受管连接。"""
+        """关闭当前线程缓存连接及所有受管连接，并推进代际号通知其他线程安全重建。"""
         with self._conn_lock:
+            self._conn_generation += 1
             conns = list(self._tracked_conns)
             self._tracked_conns.clear()
         self._local.conn = None
+        self._local.generation = -1
         for conn in conns:
             try:
                 conn.close()

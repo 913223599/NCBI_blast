@@ -16,7 +16,7 @@ import subprocess
 import logging
 import time
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 logger = logging.getLogger("api_server.updater")
 
@@ -178,6 +178,7 @@ def run_git_cmd(args: List[str], cwd: Optional[Path] = None, timeout: int = 30) 
         errors="replace",
         timeout=timeout,
         env=env,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
 _GIT_QUICK_CMD_TIMEOUT = 15
@@ -504,6 +505,157 @@ def check_remote_update(project_root: Optional[Path] = None, timeout: int = 35) 
             "current_info": info
         }
 
+def _pull_error_resp(
+    message: str,
+    logs: List[str],
+    *,
+    has_conflicts: bool = False,
+    conflict_files: Optional[List[str]] = None,
+    backup_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    resp: Dict[str, Any] = {
+        "success": False,
+        "message": message,
+        "logs": logs,
+        "need_restart": False,
+        "has_conflicts": has_conflicts,
+        "conflict_files": conflict_files or [],
+    }
+    if backup_dir is not None:
+        resp["backup_dir"] = str(backup_dir)
+    return resp
+
+
+def _prepare_conflicts_for_pull(
+    project_root: Path,
+    info: Dict[str, Any],
+    resolve_conflicts: bool,
+    logs: List[str],
+) -> Tuple[Dict[str, Any], Optional[Path], Optional[Dict[str, Any]]]:
+    if not info.get("has_conflicts"):
+        return info, None, None
+
+    conflict_files: List[str] = list(info.get("conflict_files") or [])
+    in_prog = info.get("in_progress_op")
+    if not resolve_conflicts:
+        logs.append(
+            f"[警告] 检测到仓库存在未解决的冲突状态 (in_progress={in_prog or 'none'}, 冲突文件={len(conflict_files)} 个):"
+        )
+        for cf in conflict_files:
+            logs.append(f"  - {cf}")
+        logs.append("请点击“备份冲突文件并清理后更新”，将先备份上述冲突文件并重置索引再拉取更新。")
+        return (
+            info,
+            None,
+            _pull_error_resp(
+                "检测到未合并冲突文件，请先清理冲突后再更新",
+                logs,
+                has_conflicts=True,
+                conflict_files=conflict_files,
+            ),
+        )
+
+    logs.append("[步骤 0/4] 检测到未合并冲突，正在执行备份并安全清理冲突现场...")
+    backup_dir = _backup_and_reset_conflicts(project_root, conflict_files, logs)
+    refreshed = get_git_info(project_root)
+    if refreshed.get("has_conflicts"):
+        rem = list(refreshed.get("conflict_files") or [])
+        logs.append("[错误] 自动清理冲突后仍有未合并文件，请检查仓库文件权限或磁盘占用。")
+        return (
+            refreshed,
+            backup_dir,
+            _pull_error_resp(
+                "冲突清理未完全成功，请检查文件占用后重试",
+                logs,
+                has_conflicts=True,
+                conflict_files=rem,
+                backup_dir=backup_dir,
+            ),
+        )
+    logs.append("冲突现场清理完成，继续执行更新流程。")
+    return refreshed, backup_dir, None
+
+
+def _stash_workspace_before_pull(
+    project_root: Path,
+    info: Dict[str, Any],
+    auto_stash: bool,
+    logs: List[str],
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    if not info.get("has_uncommitted_changes"):
+        logs.append("[步骤 1/4] 本地工作区整洁，准备拉取远程更新...")
+        return False, None
+
+    if not auto_stash:
+        return False, _pull_error_resp(
+            "本地工作区存在未提交修改，请先提交或开启暂存保护后再更新",
+            ["本地工作区存在修改，操作已取消。"],
+        )
+
+    logs.append("[步骤 1/4] 检测到工作区有本地修改，正在自动暂存 (git stash)...")
+    stash_before = _get_stash_top_ref(project_root)
+    stash_res = run_git_cmd(["stash", "push", "-m", "auto-stash-before-update"], cwd=project_root, timeout=15)
+    stash_out = ((stash_res.stdout or "") + "\n" + (stash_res.stderr or "")).strip()
+    if stash_res.returncode != 0:
+        logs.append("[错误] 自动暂存失败，已终止更新以防止破坏工作区: " + stash_out)
+        rem_conflicts = _get_unmerged_files(project_root)
+        return False, _pull_error_resp(
+            "自动暂存本地修改失败，请先处理工作区状态或使用冲突自愈",
+            logs,
+            has_conflicts=bool(rem_conflicts or _detect_in_progress_op(project_root)),
+            conflict_files=rem_conflicts,
+        )
+
+    stash_after = _get_stash_top_ref(project_root)
+    if "No local changes to save" in stash_out or stash_after == stash_before:
+        logs.append("工作区仅含未追踪文件，无需新建 stash。")
+        return False, None
+    logs.append("已成功暂存本地工作区修改。")
+    return True, None
+
+
+def _recover_failed_pull(project_root: Path, stashed: bool, logs: List[str]) -> Dict[str, Any]:
+    logs.append("[错误] git pull --rebase 发生冲突或网络错误，正在清理未完成变基状态...")
+    _abort_in_progress_op(project_root, logs)
+    if _get_unmerged_files(project_root):
+        run_git_cmd(["reset", "--merge"], cwd=project_root, timeout=15)
+
+    if stashed:
+        logs.append("正在尝试恢复已暂存的修改 (git stash pop)...")
+        pop_err_res = run_git_cmd(["stash", "pop"], cwd=project_root, timeout=15)
+        if pop_err_res.returncode != 0:
+            if _get_unmerged_files(project_root):
+                run_git_cmd(["reset", "--merge"], cwd=project_root, timeout=15)
+            logs.append("恢复暂存时存在冲突，已还原工作区并完整保留暂存 (git stash list 可查看)。")
+
+    return _pull_error_resp(
+        "拉取远程代码失败，已自动回退半途变基状态，请检查网络或本地提交冲突",
+        logs,
+    )
+
+
+def _restore_stashed_changes(project_root: Path, stashed: bool, logs: List[str]) -> None:
+    if not stashed:
+        logs.append("[步骤 3/4] 验证代码一致性完成。")
+        return
+
+    logs.append("[步骤 3/4] 正在恢复本地暂存修改 (git stash pop)...")
+    pop_res = run_git_cmd(["stash", "pop"], cwd=project_root, timeout=15)
+    if pop_res.returncode == 0:
+        logs.append("本地暂存修改恢复成功。")
+        return
+
+    pop_err = ((pop_res.stdout or "") + "\n" + (pop_res.stderr or "")).strip()
+    pop_conflicts = _get_unmerged_files(project_root)
+    if pop_conflicts:
+        logs.append("[告警] 本地暂存修改与新版代码发生冲突，已自动重置冲突以免仓库卡死，原修改仍保留在 git stash 中:")
+        for cf in pop_conflicts:
+            logs.append(f"  - {cf}")
+        run_git_cmd(["reset", "--merge"], cwd=project_root, timeout=15)
+    else:
+        logs.append("恢复暂存时发生告警，请在 Git 中手动检查 stash: " + pop_err)
+
+
 def pull_remote_update(
     project_root: Optional[Path] = None,
     auto_stash: bool = True,
@@ -516,150 +668,32 @@ def pull_remote_update(
 
     info = get_git_info(project_root)
     if not info.get("is_git_repo"):
-        return {
-            "success": False,
-            "message": info.get("error", "非有效 Git 仓库"),
-            "logs": [],
-            "need_restart": False,
-            "has_conflicts": False,
-            "conflict_files": [],
-        }
+        return _pull_error_resp(info.get("error", "非有效 Git 仓库"), [])
 
     branch = info.get("branch") or "master"
     logs: List[str] = []
-    stashed = False
-    backup_dir: Optional[Path] = None
 
     try:
-        # 0. 前置未合并冲突 / 半途 rebase 检测与自愈清理
-        if info.get("has_conflicts"):
-            conflict_files: List[str] = list(info.get("conflict_files") or [])
-            in_prog = info.get("in_progress_op")
-            if not resolve_conflicts:
-                logs.append(
-                    f"[警告] 检测到仓库存在未解决的冲突状态 (in_progress={in_prog or 'none'}, 冲突文件={len(conflict_files)} 个):"
-                )
-                for cf in conflict_files:
-                    logs.append(f"  - {cf}")
-                logs.append("请点击“备份冲突文件并清理后更新”，将先备份上述冲突文件并重置索引再拉取更新。")
-                return {
-                    "success": False,
-                    "message": "检测到未合并冲突文件，请先清理冲突后再更新",
-                    "logs": logs,
-                    "need_restart": False,
-                    "has_conflicts": True,
-                    "conflict_files": conflict_files,
-                }
+        info, backup_dir, err_resp = _prepare_conflicts_for_pull(project_root, info, resolve_conflicts, logs)
+        if err_resp is not None:
+            return err_resp
 
-            logs.append("[步骤 0/4] 检测到未合并冲突，正在执行备份并安全清理冲突现场...")
-            backup_dir = _backup_and_reset_conflicts(project_root, conflict_files, logs)
-            info = get_git_info(project_root)
-            if info.get("has_conflicts"):
-                rem = list(info.get("conflict_files") or [])
-                logs.append("[错误] 自动清理冲突后仍有未合并文件，请检查仓库文件权限或磁盘占用。")
-                return {
-                    "success": False,
-                    "message": "冲突清理未完全成功，请检查文件占用后重试",
-                    "logs": logs,
-                    "need_restart": False,
-                    "has_conflicts": True,
-                    "conflict_files": rem,
-                    "backup_dir": str(backup_dir) if backup_dir else None,
-                }
-            logs.append("冲突现场清理完成，继续执行更新流程。")
+        stashed, stash_err = _stash_workspace_before_pull(project_root, info, auto_stash, logs)
+        if stash_err is not None:
+            return stash_err
 
-        # 1. 检测本地工作区是否包含未提交改动
-        if info.get("has_uncommitted_changes"):
-            if auto_stash:
-                logs.append("[步骤 1/4] 检测到工作区有本地修改，正在自动暂存 (git stash)...")
-                stash_before = _get_stash_top_ref(project_root)
-                stash_res = run_git_cmd(["stash", "push", "-m", "auto-stash-before-update"], cwd=project_root, timeout=15)
-                stash_out = ((stash_res.stdout or "") + "\n" + (stash_res.stderr or "")).strip()
-                if stash_res.returncode != 0:
-                    logs.append("[错误] 自动暂存失败，已终止更新以防止破坏工作区: " + stash_out)
-                    rem_conflicts = _get_unmerged_files(project_root)
-                    return {
-                        "success": False,
-                        "message": "自动暂存本地修改失败，请先处理工作区状态或使用冲突自愈",
-                        "logs": logs,
-                        "need_restart": False,
-                        "has_conflicts": bool(rem_conflicts or _detect_in_progress_op(project_root)),
-                        "conflict_files": rem_conflicts,
-                    }
-                stash_after = _get_stash_top_ref(project_root)
-                if "No local changes to save" in stash_out or stash_after == stash_before:
-                    stashed = False
-                    logs.append("工作区仅含未追踪文件，无需新建 stash。")
-                else:
-                    stashed = True
-                    logs.append("已成功暂存本地工作区修改。")
-            else:
-                return {
-                    "success": False,
-                    "message": "本地工作区存在未提交修改，请先提交或开启暂存保护后再更新",
-                    "logs": ["本地工作区存在修改，操作已取消。"],
-                    "need_restart": False,
-                    "has_conflicts": False,
-                    "conflict_files": [],
-                }
-        else:
-            logs.append("[步骤 1/4] 本地工作区整洁，准备拉取远程更新...")
-
-        # 2. 执行拉取更新 (git pull --rebase origin <branch>)
         logs.append(f"[步骤 2/4] 正在从 origin/{branch} 拉取更新代码...")
         pull_res = run_git_cmd(["pull", "--rebase", "origin", branch], cwd=project_root, timeout=timeout)
-
-        pull_output = pull_res.stdout.strip()
-        if pull_res.stderr.strip():
-            pull_output = (pull_output + "\n" + pull_res.stderr.strip()).strip()
+        pull_output = "\n".join(part for part in (pull_res.stdout.strip(), pull_res.stderr.strip()) if part)
         if pull_output:
             logs.append(pull_output)
-
         if pull_res.returncode != 0:
-            logs.append("[错误] git pull --rebase 发生冲突或网络错误，正在清理未完成变基状态...")
-            _abort_in_progress_op(project_root, logs)
-            if _get_unmerged_files(project_root):
-                run_git_cmd(["reset", "--merge"], cwd=project_root, timeout=15)
+            return _recover_failed_pull(project_root, stashed, logs)
 
-            if stashed:
-                logs.append("正在尝试恢复已暂存的修改 (git stash pop)...")
-                pop_err_res = run_git_cmd(["stash", "pop"], cwd=project_root, timeout=15)
-                if pop_err_res.returncode != 0:
-                    if _get_unmerged_files(project_root):
-                        run_git_cmd(["reset", "--merge"], cwd=project_root, timeout=15)
-                    logs.append("恢复暂存时存在冲突，已还原工作区并完整保留暂存 (git stash list 可查看)。")
-            return {
-                "success": False,
-                "message": "拉取远程代码失败，已自动回退半途变基状态，请检查网络或本地提交冲突",
-                "logs": logs,
-                "need_restart": False,
-                "has_conflicts": False,
-                "conflict_files": [],
-            }
+        _restore_stashed_changes(project_root, stashed, logs)
 
-        # 3. 如果之前暂存过，尝试恢复暂存；若 pop 冲突则自动回退至干净更新态以免卡死仓库
-        if stashed:
-            logs.append("[步骤 3/4] 正在恢复本地暂存修改 (git stash pop)...")
-            pop_res = run_git_cmd(["stash", "pop"], cwd=project_root, timeout=15)
-            if pop_res.returncode == 0:
-                logs.append("本地暂存修改恢复成功。")
-            else:
-                pop_err = ((pop_res.stdout or "") + "\n" + (pop_res.stderr or "")).strip()
-                pop_conflicts = _get_unmerged_files(project_root)
-                if pop_conflicts:
-                    logs.append("[告警] 本地暂存修改与新版代码发生冲突，已自动重置冲突以免仓库卡死，原修改仍保留在 git stash 中:")
-                    for cf in pop_conflicts:
-                        logs.append(f"  - {cf}")
-                    run_git_cmd(["reset", "--merge"], cwd=project_root, timeout=15)
-                else:
-                    logs.append("恢复暂存时发生告警，请在 Git 中手动检查 stash: " + pop_err)
-        else:
-            logs.append("[步骤 3/4] 验证代码一致性完成。")
-
-        # 4. 获取最新提交哈希
         latest_info = get_git_info(project_root)
         logs.append(f"[步骤 4/4] 更新完成！当前版本已推进至 Commit: {latest_info.get('commit_hash')}")
-
         resp: Dict[str, Any] = {
             "success": True,
             "message": "代码拉取成功，请重启应用以使新功能生效！",
@@ -672,28 +706,13 @@ def pull_remote_update(
         if backup_dir is not None:
             resp["backup_dir"] = str(backup_dir)
         return resp
-
     except subprocess.TimeoutExpired:
         logs.append(f"[错误] 拉取更新超时 ({timeout}秒)，请检查网络连接")
-        return {
-            "success": False,
-            "message": "拉取更新操作超时",
-            "logs": logs,
-            "need_restart": False,
-            "has_conflicts": False,
-            "conflict_files": [],
-        }
+        return _pull_error_resp("拉取更新操作超时", logs)
     except Exception as exc:
         logger.error("拉取更新异常: %s", exc)
         logs.append(f"[异常] {exc}")
-        return {
-            "success": False,
-            "message": str(exc),
-            "logs": logs,
-            "need_restart": False,
-            "has_conflicts": False,
-            "conflict_files": [],
-        }
+        return _pull_error_resp(str(exc), logs)
 
 
 def _parse_porcelain_status(porcelain_text: str) -> List[Dict[str, str]]:

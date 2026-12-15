@@ -199,8 +199,11 @@ class StorageDatabaseSyncer:
     ) -> int:
         from ..db_paths import resolve_default_db_path
 
-        strain_db = resolve_default_db_path()
-        if not strain_db.is_file():
+        if self.project_root == DEFAULT_PROJECT_ROOT.resolve():
+            strain_db = resolve_default_db_path()
+            if not strain_db.is_file():
+                strain_db = self.project_root / "database" / "strain.db"
+        else:
             strain_db = self.project_root / "database" / "strain.db"
         if not strain_db.is_file():
             return 0

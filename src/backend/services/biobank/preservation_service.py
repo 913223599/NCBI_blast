@@ -264,12 +264,19 @@ def _update_record_passage_in_tx(
     existing_label = _parse_existing_passage_from_row(rec_row["metadata"], rec_row["code_passage"])
     if only_missing and existing_label:
         return False
+    old_full = conn.execute("SELECT * FROM records WHERE id = ?", (rec_row["id"],)).fetchone()
+    old_map = {str(rec_row["id"]): dict(old_full)} if old_full is not None else {}
     meta_obj = dict(_parse_record_meta_dict(rec_row["metadata"]))
     meta_obj["passageNumber"] = passage_label
     conn.execute(
         "UPDATE records SET code_passage = ?, metadata = ? WHERE id = ?",
         (code_passage, json.dumps(meta_obj, ensure_ascii=False), rec_row["id"]),
     )
+    new_full = conn.execute("SELECT * FROM records WHERE id = ?", (rec_row["id"],)).fetchone()
+    if new_full is not None:
+        from ..cloud_db import write_hooks
+
+        write_hooks.record_samples_upsert_in_tx(conn, old_rows_by_id=old_map, new_rows=[dict(new_full)])
     return True
 
 
@@ -621,6 +628,8 @@ def _apply_label_info_to_record_in_tx(
 
     if not changed:
         return False
+    old_full = conn.execute("SELECT * FROM records WHERE id = ?", (rec_row["id"],)).fetchone()
+    old_map = {str(rec_row["id"]): dict(old_full)} if old_full is not None else {}
     conn.execute(
         "UPDATE records SET species = ?, strain = ?, host = ?, collection_date = ?, code_passage = ?, metadata = ? WHERE id = ?",
         (
@@ -633,6 +642,11 @@ def _apply_label_info_to_record_in_tx(
             rec_row["id"],
         ),
     )
+    new_full = conn.execute("SELECT * FROM records WHERE id = ?", (rec_row["id"],)).fetchone()
+    if new_full is not None:
+        from ..cloud_db import write_hooks
+
+        write_hooks.record_samples_upsert_in_tx(conn, old_rows_by_id=old_map, new_rows=[dict(new_full)])
     return True
 
 
@@ -1776,6 +1790,23 @@ class PreservationService:
         # 历史标签仅保留最近 5 条，超出部分按最旧优先覆盖删除
         self._prune_preservation_batches_with_conn(conn)
         tour_stops = apply_physical_bindings_in_tx(conn, freezers, entries_with_bindings)
+        inserted_ids = [str(entry["record_id"]) for entry in committed_items if entry.get("record_id")]
+        if inserted_ids:
+            from ..cloud_db import write_hooks
+
+            placeholders = ",".join("?" for _ in inserted_ids)
+            inserted_rows = [
+                dict(row)
+                for row in conn.execute(
+                    f"SELECT * FROM records WHERE id IN ({placeholders})",
+                    tuple(inserted_ids),
+                ).fetchall()
+            ]
+            write_hooks.record_samples_upsert_in_tx(
+                conn,
+                old_rows_by_id={},
+                new_rows=inserted_rows,
+            )
         return committed_items, tour_stops
 
     def _prune_preservation_batches_with_conn(
@@ -1841,6 +1872,18 @@ class PreservationService:
                 remote_error_message=remote_error_message,
             )
             conn.commit()
+            from ..cloud_db import write_hooks
+
+            touched_targets: set[str] = set()
+            for entry in committed_items:
+                sample_t = str(entry.get("sample_type") or "").strip().lower()
+                gcode = str(entry.get("genus_code") or "").strip().upper()
+                is_phage = sample_t in {"phage", "bacteriophage", "噬菌体"} or is_phage_genus_code(gcode)
+                touched_targets.add("viral" if is_phage else "bacterial")
+            if tour_stops:
+                touched_targets.update(["bacterial", "viral"])
+            if touched_targets:
+                write_hooks.emit_after_commit(touched_targets)
             return committed_items, tour_stops
         except Exception:
             conn.rollback()
@@ -2114,11 +2157,18 @@ class PreservationService:
             meta_obj = {}
         if not isinstance(meta_obj, dict):
             meta_obj = {}
+        old_full = conn.execute("SELECT * FROM records WHERE id = ?", (rec_row["id"],)).fetchone()
+        old_map = {str(rec_row["id"]): dict(old_full)} if old_full is not None else {}
         meta_obj["remoteExcelRow"] = int(excel_row)
         conn.execute(
             "UPDATE records SET metadata = ? WHERE id = ?",
             (json.dumps(meta_obj, ensure_ascii=False), rec_row["id"]),
         )
+        new_full = conn.execute("SELECT * FROM records WHERE id = ?", (rec_row["id"],)).fetchone()
+        if new_full is not None:
+            from ..cloud_db import write_hooks
+
+            write_hooks.record_samples_upsert_in_tx(conn, old_rows_by_id=old_map, new_rows=[dict(new_full)])
 
     def _apply_remote_write_outcome(
         self,
@@ -2957,6 +3007,7 @@ class PreservationService:
                     col_updates["position"] = val
                 elif hdr in {"原编号（其他来源需填）", "噬菌体原始编号"}:
                     col_updates["strain"] = val
+            old_map = {str(row["id"]): dict(row)}
             conn.execute(
                 """
                 UPDATE records
@@ -2974,7 +3025,21 @@ class PreservationService:
                     row["id"],
                 ),
             )
+            new_row = conn.execute("SELECT * FROM records WHERE id = ?", (row["id"],)).fetchone()
+            touched_targets: List[str] = []
+            if new_row is not None:
+                from ..cloud_db import write_hooks
+
+                touched_targets = write_hooks.record_samples_upsert_in_tx(
+                    conn,
+                    old_rows_by_id=old_map,
+                    new_rows=[dict(new_row)],
+                )
             conn.commit()
+            if touched_targets:
+                from ..cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(touched_targets)
         finally:
             conn.close()
 

@@ -49,4 +49,4 @@
 ## 使用约定
 
 - 禁止将临时调试截图（`*.png`）、明文账号密码或个人绝对路径提交至本目录；
-- 所有 Python 脚本必须显式使用 `encoding="utf-8"` 读写文本文件与子进程输出，并在并发计算时通过 `src.utils.resource_guard` 保留系统核心。
+- 所有 Python 脚本必须显式使用 `encoding="utf-8"` 读写文本文件与子进程输出，并在并发计算时通过 `src.core.resource_guard` 保留系统核心。

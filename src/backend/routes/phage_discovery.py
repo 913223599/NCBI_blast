@@ -2,12 +2,11 @@
 """
 前噬菌体与噬菌体智能发现工作台路由 (Student V4.2)
 """
-import subprocess
-import sys
+import logging
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
 from ...analysis.phage_finder import (
@@ -17,6 +16,7 @@ from ...analysis.phage_finder import (
     get_phage_discovery_manager,
 )
 
+logger = logging.getLogger("api_server")
 router = APIRouter(prefix="/analysis/phage_discovery", tags=["PhageDiscovery"])
 
 _DOWNLOAD_MEDIA_TYPES = {
@@ -216,7 +216,10 @@ async def delete_phage_discovery_task(task_id: str):
 
 
 @router.post("/{task_id}/open-folder")
-async def open_phage_discovery_folder(task_id: str):
+async def open_phage_discovery_folder(task_id: str, request: Request):
+    from ..services.local_desktop_service import ensure_loopback_request, open_local_folder_safe
+
+    ensure_loopback_request(request, action_label="打开噬菌体扫描产物目录")
     mgr = get_phage_discovery_manager()
     try:
         folder_path = mgr.resolve_task_file(task_id, "folder")
@@ -224,13 +227,9 @@ async def open_phage_discovery_folder(task_id: str):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     try:
-        if sys.platform == "win32":
-            subprocess.Popen(["explorer", str(folder_path)])
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", str(folder_path)])
-        else:
-            subprocess.Popen(["xdg-open", str(folder_path)])
+        open_local_folder_safe(folder_path)
     except Exception as exc:
+        logger.warning("打开噬菌体扫描目录失败 (%s): %s", folder_path, exc)
         raise HTTPException(status_code=500, detail=f"打开目录失败: {exc}") from exc
 
     return {"status": "opened", "path": str(folder_path)}

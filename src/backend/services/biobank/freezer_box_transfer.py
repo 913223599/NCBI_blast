@@ -528,6 +528,8 @@ def commit_move_boxes(
         msg = "; ".join(preview.get("warnings") or []) or "挪盒方案存在冲突，无法执行"
         raise ValueError(msg)
 
+    from ..cloud_db import write_hooks
+
     normalized_mode = str(preview["mode"])
     freezers = load_freezers_rows(conn)
     entries, freezer_by_id = _index_box_entries(freezers)
@@ -535,6 +537,21 @@ def commit_move_boxes(
     moved_summary: List[Dict[str, Any]] = []
     tour_stops: List[Dict[str, Any]] = []
     updated_record_count = 0
+    touched_targets: set[str] = set()
+    affected_record_ids: List[str] = []
+    old_rows_by_id: Dict[str, Dict[str, Any]] = {}
+
+    def _capture_old_records(snap: Dict[str, Any]) -> None:
+        rids = [str(r["record_id"]) for r in (snap.get("records") or []) if r.get("record_id")]
+        missing = [rid for rid in rids if rid not in old_rows_by_id]
+        if missing:
+            placeholders = ",".join("?" for _ in missing)
+            for row in conn.execute(f"SELECT * FROM records WHERE id IN ({placeholders})", tuple(missing)).fetchall():
+                d = dict(row)
+                old_rows_by_id[str(d["id"])] = d
+        for rid in rids:
+            if rid not in affected_record_ids:
+                affected_record_ids.append(rid)
 
     try:
         items = preview["items"]
@@ -544,6 +561,8 @@ def commit_move_boxes(
             tgt_entry = entries[_box_ref_key(pair["target"])]
             src_snap = _collect_slot_snapshot(conn, src_entry)
             tgt_snap = _collect_slot_snapshot(conn, tgt_entry)
+            _capture_old_records(src_snap)
+            _capture_old_records(tgt_snap)
 
             stop_a = _apply_snapshot_to_target(conn, src_snap, tgt_entry)
             stop_b = _apply_snapshot_to_target(conn, tgt_snap, src_entry)
@@ -567,7 +586,9 @@ def commit_move_boxes(
             for pair in items:
                 src_entry = entries[_box_ref_key(pair["source"])]
                 tgt_entry = entries[_box_ref_key(pair["target"])]
-                snapshots.append((pair, src_entry, tgt_entry, _collect_slot_snapshot(conn, src_entry)))
+                snap = _collect_slot_snapshot(conn, src_entry)
+                _capture_old_records(snap)
+                snapshots.append((pair, src_entry, tgt_entry, snap))
 
             # 第二阶段：腾空所有源槽位并还原空盒默认名
             for pair, src_entry, _tgt_entry, _snap in snapshots:
@@ -598,6 +619,23 @@ def commit_move_boxes(
                     }
                 )
 
+        if affected_record_ids:
+            placeholders = ",".join("?" for _ in affected_record_ids)
+            new_rows = [
+                dict(row)
+                for row in conn.execute(
+                    f"SELECT * FROM records WHERE id IN ({placeholders})",
+                    tuple(affected_record_ids),
+                ).fetchall()
+            ]
+            touched_targets.update(
+                write_hooks.record_samples_upsert_in_tx(
+                    conn,
+                    old_rows_by_id=old_rows_by_id,
+                    new_rows=new_rows,
+                )
+            )
+
         now_iso = _utc_now_iso()
         for fid in sorted(dirty_freezer_ids):
             freezer = freezer_by_id.get(fid)
@@ -608,11 +646,15 @@ def commit_move_boxes(
                 "UPDATE freezers SET structure = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(freezer.get("shelves") or [], ensure_ascii=False), now_iso, fid),
             )
+            touched_targets.update(write_hooks.record_freezer_upsert_in_tx(conn, freezer))
 
         conn.commit()
     except Exception:
         conn.rollback()
         raise
+
+    if touched_targets:
+        write_hooks.emit_after_commit(touched_targets)
 
     return {
         "ok": True,

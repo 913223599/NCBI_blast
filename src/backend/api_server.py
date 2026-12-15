@@ -571,12 +571,24 @@ class UnhandledExceptionJsonMiddleware:
         except Exception as exc:
             if response_started:
                 raise
+            import uuid
+
+            from .services.local_desktop_service import is_loopback_host
+
+            trace_id = uuid.uuid4().hex[:10]
             method = scope.get("method", "")
             path = scope.get("path", "")
-            logger.exception(f"未捕获接口异常 [{method} {path}]: {exc}")
+            client_info = scope.get("client")
+            client_host = client_info[0] if isinstance(client_info, (list, tuple)) and client_info else ""
+            logger.exception("未捕获接口异常 [trace=%s %s %s host=%s]: %s", trace_id, method, path, client_host, exc)
+            detail = (
+                f"服务器内部错误: {exc}"
+                if is_loopback_host(client_host)
+                else f"服务器内部错误，请联系本机管理员排查 (trace_id={trace_id})"
+            )
             resp = JSONResponse(
                 status_code=500,
-                content={"detail": f"服务器内部错误: {exc}"},
+                content={"detail": detail, "trace_id": trace_id},
             )
             await resp(scope, receive, send)
 

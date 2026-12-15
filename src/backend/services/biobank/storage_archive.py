@@ -183,6 +183,9 @@ class BiobankArchiveService:
         rel_path = target_path.relative_to(base_resolved).as_posix()
         now = datetime.now().isoformat()
 
+        from ..cloud_db import write_hooks
+
+        touched_targets: List[str] = []
         with closing(self._connect()) as conn:
             conn.execute(
                 """
@@ -206,9 +209,13 @@ class BiobankArchiveService:
                     now,
                 ),
             )
-            conn.commit()
             row = conn.execute("SELECT * FROM biobank_attachments WHERE id = ?", (att_id,)).fetchone()
+            if row is not None:
+                touched_targets = write_hooks.record_attachment_upsert_in_tx(conn, dict(row))
+            conn.commit()
 
+        if touched_targets:
+            write_hooks.emit_after_commit(touched_targets)
         if row is None:
             raise RuntimeError(f"保存附件索引失败: {att_id}")
         return self._row_to_attachment(row)
@@ -254,13 +261,20 @@ class BiobankArchiveService:
 
     def delete_attachment(self, attachment_id: str) -> bool:
         """删除附件数据库索引并安全清理磁盘文件（文件缺失时记录日志但不崩溃）。"""
+        from ..cloud_db import write_hooks
+
+        touched_targets: List[str] = []
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT * FROM biobank_attachments WHERE id = ?", (attachment_id,)).fetchone()
             if row is None:
                 return False
-            rel_path = str(row["relative_path"] or "")
+            row_dict = dict(row)
+            rel_path = str(row_dict.get("relative_path") or "")
             conn.execute("DELETE FROM biobank_attachments WHERE id = ?", (attachment_id,))
+            touched_targets = write_hooks.record_attachment_delete_in_tx(conn, row_dict)
             conn.commit()
+        if touched_targets:
+            write_hooks.emit_after_commit(touched_targets)
 
         if rel_path:
             base_resolved = self.base_dir.resolve()

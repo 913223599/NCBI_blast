@@ -4,11 +4,10 @@
 """
 from __future__ import annotations
 
-import subprocess
-import sys
+import logging
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -24,6 +23,7 @@ from ...analysis.phage_structure.structure_3d_service import (
     read_task_structure_file,
 )
 
+logger = logging.getLogger("api_server")
 router = APIRouter(prefix="/analysis/phage_structure", tags=["PhageStructure"])
 
 _MEDIA_MAP = {
@@ -193,18 +193,17 @@ async def delete_structure_task(task_id: str):
 
 
 @router.post("/{task_id}/open-folder")
-async def open_structure_folder(task_id: str):
+async def open_structure_folder(task_id: str, request: Request):
+    from ..services.local_desktop_service import ensure_loopback_request, open_local_folder_safe
+
+    ensure_loopback_request(request, action_label="打开噬菌体结构产物目录")
     try:
         folder: Path = get_phage_structure_manager().resolve_task_file(task_id, "folder")
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     try:
-        if sys.platform == "win32":
-            subprocess.Popen(["explorer", str(folder)])
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", str(folder)])
-        else:
-            subprocess.Popen(["xdg-open", str(folder)])
+        open_local_folder_safe(folder)
     except Exception as exc:
+        logger.warning("打开噬菌体结构目录失败 (%s): %s", folder, exc)
         raise HTTPException(status_code=500, detail=f"打开目录失败: {exc}") from exc
     return {"status": "opened", "path": str(folder)}

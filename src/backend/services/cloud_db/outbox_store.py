@@ -14,12 +14,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import sqlite3
+import threading
 import uuid
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from src.backend.services.cloud_db.row_mapper import (
     extract_local_rows_for_target,
@@ -169,16 +171,53 @@ def _create_tables_on_conn(conn: sqlite3.Connection) -> None:
     )
 
 
+_INITIALIZED_SCHEMA_KEYS: Set[Tuple[str, int]] = set()
+_INITIALIZED_SCHEMA_LOCK = threading.Lock()
+
+
+def _resolve_conn_schema_cache_key(conn: sqlite3.Connection) -> Optional[Tuple[str, int]]:
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+        main_file = ""
+        for row in rows:
+            if str(row[1]) == "main":
+                main_file = str(row[2] or "").strip()
+                break
+        if not main_file or main_file == ":memory:":
+            return None
+        resolved = str(Path(main_file).resolve())
+        stat = os.stat(resolved)
+        return (resolved, int(getattr(stat, "st_ino", 0)))
+    except Exception:
+        return None
+
+
 def ensure_outbox_schema(
     conn_or_path: Optional[Union[sqlite3.Connection, str, Path]] = None,
 ) -> None:
-    """幂等创建 sync_outbox、cloud_sync_state 与 cloud_sync_conflicts 表结构。"""
+    """幂等创建 sync_outbox、cloud_sync_state 与 cloud_sync_conflicts 表结构（按文件 inode 进程级缓存跳过重复 DDL）。"""
     if isinstance(conn_or_path, sqlite3.Connection):
+        cache_key = _resolve_conn_schema_cache_key(conn_or_path)
+        if cache_key is not None:
+            with _INITIALIZED_SCHEMA_LOCK:
+                if cache_key in _INITIALIZED_SCHEMA_KEYS:
+                    return
         _create_tables_on_conn(conn_or_path)
+        if cache_key is not None:
+            with _INITIALIZED_SCHEMA_LOCK:
+                _INITIALIZED_SCHEMA_KEYS.add(cache_key)
         return
     with closing(_open_conn(conn_or_path)) as conn:
+        cache_key = _resolve_conn_schema_cache_key(conn)
+        if cache_key is not None:
+            with _INITIALIZED_SCHEMA_LOCK:
+                if cache_key in _INITIALIZED_SCHEMA_KEYS:
+                    return
         _create_tables_on_conn(conn)
         conn.commit()
+        if cache_key is not None:
+            with _INITIALIZED_SCHEMA_LOCK:
+                _INITIALIZED_SCHEMA_KEYS.add(cache_key)
 
 
 def _get_or_create_device_id(conn: sqlite3.Connection) -> str:

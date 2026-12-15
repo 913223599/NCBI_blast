@@ -38,6 +38,7 @@ async def save_api_key(service: str, req: ApiKeyRequest):
         await broadcaster.broadcast("data_updated", {"module": "config"})
         return {"success": True}
     except Exception as exc:
+        logger.warning("保存 API Key 失败 (%s): %s", service, exc)
         return {"success": False, "error": str(exc)}
 
 # ─── AI 模型配置 ──────────────────────────────────────
@@ -60,6 +61,7 @@ async def save_ai_model(req: ModelRequest):
         await broadcaster.broadcast("data_updated", {"module": "config"})
         return {"success": True}
     except Exception as exc:
+        logger.warning("保存 AI 模型配置失败: %s", exc)
         return {"success": False, "error": str(exc)}
 
 @router.get("/api/settings/ai_models")
@@ -78,6 +80,7 @@ async def add_ai_model(req: AddModelRequest):
         await broadcaster.broadcast("data_updated", {"module": "config"})
         return {"success": True}
     except Exception as exc:
+        logger.warning("新增 AI 模型配置失败 (%s): %s", req.key, exc)
         return {"success": False, "error": str(exc)}
 
 @router.delete("/api/settings/ai_models/{key}")
@@ -88,6 +91,7 @@ async def delete_ai_model(key: str):
         await broadcaster.broadcast("data_updated", {"module": "config"})
         return {"success": True}
     except Exception as exc:
+        logger.warning("删除 AI 模型配置失败 (%s): %s", key, exc)
         return {"success": False, "error": str(exc)}
 
 # ─── UI 与语言 ────────────────────────────────────────
@@ -141,6 +145,7 @@ async def save_lan_share(req: LanShareRequest):
         await broadcaster.broadcast("data_updated", {"module": "network"})
         return {"success": True}
     except Exception as exc:
+        logger.warning("保存局域网共享开关失败: %s", exc)
         return {"success": False, "error": str(exc)}
 
 # ─── 软件更新管理 ────────────────────────────────────
@@ -287,6 +292,7 @@ async def save_cloud_database(profile_id: str, req: CloudDbSaveRequest):
         await broadcaster.broadcast("data_updated", {"module": "cloud_db_config"})
         return res
     except Exception as exc:
+        logger.warning("保存云端数据库配置失败 (profile=%s): %s", profile_id, exc)
         return {"success": False, "error": str(exc)}
 
 
@@ -304,6 +310,7 @@ async def test_cloud_database(profile_id: str, req: Optional[CloudDbTestRequest]
             payload,
         )
     except Exception as exc:
+        logger.warning("测试云端数据库连接失败 (profile=%s): %s", profile_id, exc)
         return {"success": False, "ok": False, "error": str(exc)}
 
 
@@ -321,6 +328,7 @@ async def delete_cloud_database_secret(profile_id: str):
         await broadcaster.broadcast("data_updated", {"module": "cloud_db_config"})
         return res
     except Exception as exc:
+        logger.warning("清除云端数据库密码失败 (profile=%s): %s", profile_id, exc)
         return {"success": False, "error": str(exc)}
 
 
@@ -346,6 +354,7 @@ async def inspect_cloud_database_schema(profile_id: str):
     try:
         return await run_in_threadpool(cloud_migrator.inspect_schema, profile_id)
     except Exception as exc:
+        logger.warning("检查云端数据库表结构失败 (profile=%s): %s", profile_id, exc)
         return {"success": False, "ok": False, "error": str(exc)}
 
 
@@ -370,6 +379,7 @@ async def migrate_cloud_database_schema(
             await broadcaster.broadcast("data_updated", {"module": "cloud_db_schema"})
         return res
     except Exception as exc:
+        logger.warning("执行云端数据库迁移失败 (profile=%s): %s", profile_id, exc)
         return {"success": False, "ok": False, "error": str(exc)}
 
 
@@ -391,6 +401,7 @@ async def audit_cloud_database_consistency(
             viral_db=params.viral_db,
         )
     except Exception as exc:
+        logger.warning("执行云端数据库跨库巡检失败 (profile=%s): %s", profile_id, exc)
         return {"success": False, "ok": False, "error": str(exc)}
 
 
@@ -530,6 +541,9 @@ async def pull_cloud_db_to_local(
             and res.get("success")
             and res.get("ok", True)
         ):
+            from .strains import invalidate_cache as invalidate_strain_cache
+
+            invalidate_strain_cache()
             await broadcaster.broadcast("data_updated", {"module": "cloud_db_sync"})
         return res
     except Exception as exc:
@@ -644,6 +658,7 @@ async def get_cloud_db_scheduler_status():
         res.setdefault("ok", True)
         return res
     except Exception as exc:
+        logger.warning("查询云端同步调度器状态失败: %s", exc)
         return {"success": False, "ok": False, "error": str(exc)}
 
 
@@ -689,6 +704,7 @@ async def reconcile_tencent_sheet(req: CloudDbTencentReconcileRequest):
             compare_fields=tuple(req.compare_fields),
         )
     except Exception as exc:
+        logger.warning("腾讯文档对账执行失败: %s", exc)
         return {"success": False, "ok": False, "error": str(exc)}
 
 
@@ -706,6 +722,7 @@ async def validate_tencent_writeback(req: CloudDbTencentWritebackRequest):
             header_aliases=req.header_aliases,
         )
     except Exception as exc:
+        logger.warning("腾讯文档回写校验失败: %s", exc)
         return {"success": False, "ok": False, "error": str(exc)}
 
 
@@ -721,6 +738,7 @@ async def aggregate_tencent_phage_matrix(req: CloudDbTencentMatrixRequest):
             req.assays,
         )
     except Exception as exc:
+        logger.warning("聚合噬菌体-宿主裂解矩阵失败: %s", exc)
         return {"success": False, "ok": False, "error": str(exc)}
 
 

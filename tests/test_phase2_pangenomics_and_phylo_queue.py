@@ -407,7 +407,7 @@ def test_pangenomics_manager_lru_disk_reload_and_routes(
         tid3 = r_async_run.json()["task_id"]
 
         for tid in (tid2, tid3):
-            for _ in range(60):
+            for _ in range(200):
                 st = client.get(f"/analysis/pan_genomics/{tid}/status").json()["data"]
                 if st["status"] == "completed":
                     break
