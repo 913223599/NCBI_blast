@@ -376,5 +376,87 @@ class TestCrossRunDedup(unittest.TestCase):
             self.assertEqual(second["skipped_processed"], 1)
 
 
+class TestImapAndSmtpCredentialValidation(unittest.TestCase):
+    """回归：空邮箱账号、非法换行与 IMAP LOGIN BAD 错误须前置拦截并返回清晰提示（不发空 LOGIN 导致 500）。"""
+
+    def test_fetcher_rejects_empty_account_before_connecting(self):
+        from unittest.mock import patch
+
+        with patch.dict("os.environ", {"TEST_IMAP_AUTH_ONLY": "secret123"}):
+            cfg = MailConfig(account="", auth_code_file="", auth_code_env="TEST_IMAP_AUTH_ONLY")
+            fetcher = MailFetcher(cfg)
+            with patch("src.mail_download.fetcher.imaplib.IMAP4_SSL") as mock_ssl:
+                with self.assertRaises(RuntimeError) as ctx:
+                    fetcher._connect()
+                mock_ssl.assert_not_called()
+            self.assertIn("未配置收件邮箱账号", str(ctx.exception))
+
+    def test_fetcher_translates_imap_login_bad_error_and_closes_socket(self):
+        import imaplib
+        from unittest.mock import MagicMock, patch
+
+        fake_conn = MagicMock()
+        fake_conn.login.side_effect = imaplib.IMAP4.error(
+            "LOGIN command error: BAD [b'[CLIENTBUG] Login parameters. Check syntax']"
+        )
+        with patch.dict("os.environ", {"TEST_IMAP_AUTH_CODE": "  code-with-space \n"}):
+            cfg = MailConfig(
+                account=" user@example.com ",
+                auth_code_file="",
+                auth_code_env="TEST_IMAP_AUTH_CODE",
+            )
+            fetcher = MailFetcher(cfg)
+            with patch("src.mail_download.fetcher.imaplib.IMAP4_SSL", return_value=fake_conn):
+                with self.assertRaises(RuntimeError) as ctx:
+                    fetcher._connect()
+        fake_conn.login.assert_called_once_with("user@example.com", "code-with-space")
+        fake_conn.logout.assert_called_once()
+        self.assertIn("邮箱 IMAP 登录失败", str(ctx.exception))
+
+    def test_sender_rejects_empty_smtp_account_before_connecting(self):
+        from unittest.mock import patch
+        from src.mail_download.sender import MailSender
+
+        with patch.dict("os.environ", {"TEST_SMTP_AUTH_ONLY": "secret456"}):
+            cfg = MailConfig(
+                smtp_account="",
+                smtp_auth_code_file="",
+                smtp_auth_code_env="TEST_SMTP_AUTH_ONLY",
+            )
+            sender = MailSender(cfg)
+            with patch("src.mail_download.sender.smtplib.SMTP_SSL") as mock_smtp:
+                with self.assertRaises(RuntimeError) as ctx:
+                    sender._connect()
+                mock_smtp.assert_not_called()
+            self.assertIn("未配置发件邮箱账号", str(ctx.exception))
+
+    def test_sangon_scan_mail_route_returns_400_on_imap_error(self):
+        import asyncio
+        import imaplib
+        from unittest.mock import patch
+        from fastapi import HTTPException
+        from src.backend.routes.other_tools_modules import sangon_16s_routes
+
+        fake_ot = type(
+            "FakeOT",
+            (),
+            {
+                "MAIL_CONFIG_PATH": PROJECT_ROOT / "mail_config.json",
+                "_sangon_root_or_default": staticmethod(lambda _r=None: PROJECT_ROOT),
+                "load_config": staticmethod(lambda *_a, **_kw: MailConfig(account="user@example.com")),
+                "scan_sangon_mails": staticmethod(
+                    lambda *_a, **_kw: (_ for _ in ()).throw(
+                        imaplib.IMAP4.error("LOGIN command error: BAD [b'[CLIENTBUG] Login parameters']")
+                    )
+                ),
+            },
+        )()
+        with patch.object(sangon_16s_routes, "_ot", return_value=fake_ot):
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(sangon_16s_routes.scan_sangon_notification_mails(req=None))
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("邮箱", str(ctx.exception.detail))
+
+
 if __name__ == "__main__":
     unittest.main()

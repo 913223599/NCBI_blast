@@ -5,6 +5,7 @@
 确保现有 API 契约与测试 monkeypatch 完全兼容。
 """
 import asyncio
+import imaplib
 import re
 from datetime import datetime
 from pathlib import Path
@@ -207,6 +208,11 @@ async def scan_sangon_notification_mails(
         return {"status": "success", **(await asyncio.to_thread(_do_scan))}
     except RuntimeError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    except imaplib.IMAP4.error as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"邮箱 IMAP 登录或查询失败：请核对收件邮箱账号与 IMAP 授权码。服务器返回: {e}",
+        ) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"扫描生工邮件失败: {e}") from e
 

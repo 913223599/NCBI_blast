@@ -153,14 +153,32 @@ class MailFetcher:
     def _connect(self) -> Any:
         if self._conn_factory is not None:
             return self._conn_factory()
-        auth = self.cfg.auth_code
+        account = str(getattr(self.cfg, "account", "") or "").strip()
+        if not account:
+            raise RuntimeError(
+                "未配置收件邮箱账号：请前往「邮件注释回传 → 邮箱配置」填写收件账号并保存，或在 mail_config.json 中填写 account。"
+            )
+        if any(ch in account for ch in ("\r", "\n", " ", "\t")):
+            raise RuntimeError("收件邮箱账号格式无效（含空格或换行），请检查邮箱配置后重试。")
+        auth = str(self.cfg.auth_code or "").strip()
         if not auth:
             raise RuntimeError(
-                f"缺少授权码：请设置环境变量 {self.cfg.auth_code_env} 后重试"
+                f"缺少邮箱授权码：请前往「邮件注释回传 → 邮箱配置」填写 IMAP 授权码，或设置环境变量 {self.cfg.auth_code_env} 后重试。"
             )
+        if any(ch in auth for ch in ("\r", "\n")):
+            raise RuntimeError("邮箱 IMAP 授权码包含非法换行符，请重新粘贴保存后重试。")
         timeout = getattr(self.cfg, "socket_timeout", 60)
         conn = imaplib.IMAP4_SSL(self.cfg.imap_server, self.cfg.imap_port, timeout=timeout)
-        conn.login(self.cfg.account, auth)
+        try:
+            conn.login(account, auth)
+        except imaplib.IMAP4.error as exc:
+            try:
+                conn.logout()
+            except Exception as logout_exc:
+                logger.debug("IMAP 登录失败后关闭连接异常: %s", logout_exc)
+            raise RuntimeError(
+                f"邮箱 IMAP 登录失败（账号: {account}）：请核对收件邮箱账号与 IMAP 授权码是否正确且未过期。服务器返回: {exc}"
+            ) from exc
         return conn
 
     # ---- 主流程 ----

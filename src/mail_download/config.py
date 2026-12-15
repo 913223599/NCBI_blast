@@ -76,15 +76,18 @@ class MailConfig:
     @property
     def auth_code(self) -> Optional[str]:
         """IMAP 授权码：密钥文件优先（界面可编辑），其次环境变量。"""
-        return self._read_secret_file(self.auth_code_file) or os.environ.get(self.auth_code_env) or None
+        val = self._read_secret_file(self.auth_code_file) or os.environ.get(self.auth_code_env) or ""
+        cleaned = val.strip()
+        return cleaned or None
 
     @property
     def smtp_auth_code(self) -> Optional[str]:
         """SMTP 授权码：独立密钥文件 > 环境变量 > 与收件账号相同时复用 IMAP 授权码。"""
-        code = self._read_secret_file(self.smtp_auth_code_file) or os.environ.get(self.smtp_auth_code_env)
+        raw = self._read_secret_file(self.smtp_auth_code_file) or os.environ.get(self.smtp_auth_code_env) or ""
+        code = raw.strip()
         if code:
             return code
-        if self.smtp_account and self.smtp_account == self.account:
+        if self.smtp_account and self.smtp_account.strip() == self.account.strip():
             return self.auth_code
         return None
 
@@ -118,6 +121,10 @@ def load_config(config_path: Optional[str] = None, require_imap_auth: bool = Tru
         data = json.load(f)
     cfg = MailConfig.from_dict(data)
     cfg.config_dir = str(path.resolve().parent)
+    if require_imap_auth and not str(cfg.account or "").strip():
+        raise RuntimeError(
+            "未配置收件邮箱账号：请前往「邮件注释回传 → 邮箱配置」填写收件账号并保存，或在 mail_config.json 中填写 account。"
+        )
     if require_imap_auth and cfg.auth_code is None:
         raise RuntimeError(
             f"未找到邮箱授权码：请在界面中填写授权码（写入 {cfg.auth_code_file}），"
