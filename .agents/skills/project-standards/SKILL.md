@@ -20,6 +20,7 @@ description: >-
 - **模板与 A11y（`phase3UiAndA11y.test.ts` + `test_repo_hygiene.py`）**：非提交 `<button>` 显式 `type="button"`；原生 `<dialog>` 禁加 `role="dialog"` 或 `aria-modal`；禁原生 `alert`/`confirm`/`prompt`，统一用 `useConfirmDialog()`；回车提交须经 `shouldSubmitOnEnter(event)`（`src/utils/ime.ts`）过滤 IME 组字态。
 - **TS/JS 与兼容性**：生产代码禁 `any`、裸 `console.*`（改用 `createLogger()`）及原生 `Object.groupBy` / `Map.groupBy`（兼容 Node 20）。
 - **多语言与版本匹配**：`zh_CN` / `en_US` JSON 键名 1:1 对称；`three` 与 `@types/three` 主次版本一致；`electron-shell/main.js` 禁现旧名 `NCBI BLAST Pro`。
+- **文案去黑话与注释精炼**：界面文案与提示直白准确，禁止暴露研发阶段代号或内部实现黑话，低频维护操作收纳至折叠区并配简短说明；代码注释简明精确、直指意图与约束。
 - **可编辑表格交互复用**：批量录入表格复用 `src/utils/tableKeyboardNav.ts`（方向键/回车切格，放行 `<select>` 上下原生选择、文本格内光标移动与 IME/修饰键）及 `src/utils/originalCodePaste.ts`（Excel 多行粘贴与 UTF-8-BOM 导出）。
 
 ## 3. 分层定向验证规范（提交前必读）
