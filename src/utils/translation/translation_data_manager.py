@@ -2,6 +2,7 @@ import csv
 import logging
 import os
 import re
+from contextlib import closing
 import sqlite3
 import threading
 import sys
@@ -96,6 +97,8 @@ class TranslationDataManager:
         
         self._lock = threading.Lock()
         self._cache: Dict[str, dict] = {}
+        self._cache_max_size = 50000
+        self._closed = False
         
         # 1. 启动时的冷热备份恢复检查
         self._startup_recovery()
@@ -116,24 +119,34 @@ class TranslationDataManager:
         if not path.exists():
             return False
         try:
-            conn = sqlite3.connect(path)
-            cursor = conn.cursor()
-            cursor.execute("PRAGMA integrity_check;")
-            result = cursor.fetchone()[0]
-            conn.close()
-            return result == "ok"
-        except Exception:
+            with closing(sqlite3.connect(path)) as conn:
+                cursor = conn.cursor()
+                cursor.execute("PRAGMA integrity_check;")
+                result = cursor.fetchone()[0]
+                return result == "ok"
+        except Exception as exc:
+            logging.debug(f"检查词典库完整性失败 ({path}): {exc}")
             return False
 
     def _sync_files(self, src: Path, dst: Path):
-        """物理同步数据库文件"""
+        """使用 SQLite 在线备份 API 安全同步数据库文件（兼容 WAL 模式并原子替换）"""
+        if not src.exists():
+            return
+        tmp_dst = dst.with_suffix(f"{dst.suffix}.tmp")
         try:
-            import shutil
-            if src.exists():
-                shutil.copy2(src, dst)
-                logging.info(f"数据库同步成功: {src.name} -> {dst.name}")
+            with closing(sqlite3.connect(src)) as src_conn:
+                with closing(sqlite3.connect(tmp_dst)) as dst_conn:
+                    src_conn.backup(dst_conn)
+                    dst_conn.commit()
+            os.replace(tmp_dst, dst)
+            logging.info(f"数据库同步成功: {src.name} -> {dst.name}")
         except Exception as e:
             logging.error(f"同步数据库失败: {e}")
+            try:
+                if tmp_dst.exists():
+                    tmp_dst.unlink()
+            except OSError as cleanup_err:
+                logging.debug(f"清理临时备份文件失败 ({tmp_dst}): {cleanup_err}")
 
     def _startup_recovery(self):
         """
@@ -184,87 +197,109 @@ class TranslationDataManager:
     def _get_count_direct(self, path: Path) -> int:
         """直接从指定路径获取行数，不使用实例连接"""
         try:
-            conn = sqlite3.connect(path)
-            cursor = conn.cursor()
-            cursor.execute('SELECT COUNT(*) FROM translations')
-            count = cursor.fetchone()[0]
-            conn.close()
-            return count
-        except Exception:
+            with closing(sqlite3.connect(path)) as conn:
+                cursor = conn.cursor()
+                cursor.execute('SELECT COUNT(*) FROM translations')
+                return cursor.fetchone()[0]
+        except Exception as exc:
+            logging.debug(f"直接读取词典库条目数失败 ({path}): {exc}")
             return 0
+
+    def close(self) -> None:
+        """显式关闭持久连接并清理资源（可重入）"""
+        with self._lock:
+            if getattr(self, "_closed", False):
+                return
+            self._closed = True
+            conn = getattr(self, "_conn", None)
+            if conn is not None:
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except Exception as exc:
+                    logging.debug(f"关闭前 WAL checkpoint 跳过: {exc}")
+                try:
+                    conn.close()
+                except Exception as exc:
+                    logging.debug(f"关闭词典库持久连接异常: {exc}")
 
     def prepare_shutdown(self):
         """
         [冷热备份策略] 应用退出前的同步钩子
-        将最新的热库 A 同步到备份库 B
+        先执行 WAL checkpoint 再通过 SQLite backup API 将最新热库 A 安全同步到冷备库 B
         """
         logging.info("执行应用关闭同步逻辑 (A -> B)...")
-        self._sync_files(self.db_path, self.backup_path)
+        with self._lock:
+            conn = getattr(self, "_conn", None)
+            if conn is not None and not getattr(self, "_closed", False):
+                try:
+                    conn.commit()
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except Exception as exc:
+                    logging.warning(f"退出前 WAL checkpoint 异常: {exc}")
+            self._sync_files(self.db_path, self.backup_path)
 
     def _init_db(self):
         """初始化 SQLite 数据库表结构并启用 WAL 模式"""
         with self._lock:
             try:
-                conn = sqlite3.connect(self.db_path)
-                cursor = conn.cursor()
-                # 开启 WAL 模式与正常同步级别，提升并发读写性能与抗锁能力
-                try:
-                    cursor.execute('PRAGMA journal_mode=WAL;')
-                    cursor.execute('PRAGMA synchronous=NORMAL;')
-                except sqlite3.OperationalError as pragma_err:
-                    logging.warning(f"跳过 WAL 模式设置（可能为只读连接）: {pragma_err}")
-
-                # english 为规范化后的原文，作为主键
-                cursor.execute('''
-                    CREATE TABLE IF NOT EXISTS translations (
-                        english TEXT PRIMARY KEY,
-                        chinese TEXT NOT NULL,
-                        category TEXT,
-                        source TEXT,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                ''')
-                # 创建索引优化分类查询与中英文大小写检索
-                for idx_sql in (
-                    'CREATE INDEX IF NOT EXISTS idx_category ON translations(category)',
-                    'CREATE INDEX IF NOT EXISTS idx_english_nocase ON translations(english COLLATE NOCASE)',
-                    'CREATE INDEX IF NOT EXISTS idx_chinese_nocase ON translations(chinese COLLATE NOCASE)',
-                ):
+                with closing(sqlite3.connect(self.db_path)) as conn:
+                    cursor = conn.cursor()
+                    # 开启 WAL 模式与正常同步级别，提升并发读写性能与抗锁能力
                     try:
-                        cursor.execute(idx_sql)
-                    except sqlite3.OperationalError as idx_err:
-                        logging.warning(f"跳过索引创建 ({idx_sql}): {idx_err}")
-                conn.commit()
-                conn.close()
+                        cursor.execute('PRAGMA journal_mode=WAL;')
+                        cursor.execute('PRAGMA synchronous=NORMAL;')
+                    except sqlite3.OperationalError as pragma_err:
+                        logging.warning(f"跳过 WAL 模式设置（可能为只读连接）: {pragma_err}")
+
+                    # english 为规范化后的原文，作为主键
+                    cursor.execute('''
+                        CREATE TABLE IF NOT EXISTS translations (
+                            english TEXT PRIMARY KEY,
+                            chinese TEXT NOT NULL,
+                            category TEXT,
+                            source TEXT,
+                            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        )
+                    ''')
+                    # 创建索引优化分类查询与中英文大小写检索
+                    for idx_sql in (
+                        'CREATE INDEX IF NOT EXISTS idx_category ON translations(category)',
+                        'CREATE INDEX IF NOT EXISTS idx_english_nocase ON translations(english COLLATE NOCASE)',
+                        'CREATE INDEX IF NOT EXISTS idx_chinese_nocase ON translations(chinese COLLATE NOCASE)',
+                    ):
+                        try:
+                            cursor.execute(idx_sql)
+                        except sqlite3.OperationalError as idx_err:
+                            logging.warning(f"跳过索引创建 ({idx_sql}): {idx_err}")
+                    conn.commit()
             except Exception as e:
                 logging.error(f"初始化翻译数据库失败: {e}")
 
     def _insert_if_not_exists(self, english: str, chinese: str, category: str, source: str) -> bool:
         """[内部方法] 插入数据（如果不存在）"""
         try:
-            conn = sqlite3.connect(self.db_path)
-            cursor = conn.cursor()
-            cursor.execute('''
-                INSERT OR IGNORE INTO translations (english, chinese, category, source)
-                VALUES (?, ?, ?, ?)
-            ''', (english, chinese, category, source))
-            changed = conn.total_changes > 0
-            conn.commit()
-            conn.close()
-            return changed
-        except Exception:
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    INSERT OR IGNORE INTO translations (english, chinese, category, source)
+                    VALUES (?, ?, ?, ?)
+                ''', (english, chinese, category, source))
+                changed = cursor.rowcount > 0
+                conn.commit()
+                return changed
+        except Exception as exc:
+            logging.debug(f"插入词典默认条目失败 ({english}): {exc}")
             return False
 
     def _get_count(self) -> int:
         """获取总行数"""
         try:
-            conn = sqlite3.connect(self.db_path)
-            cursor = conn.cursor()
-            cursor.execute('SELECT COUNT(*) FROM translations')
-            count = cursor.fetchone()[0]
-            conn.close()
-            return count
-        except Exception:
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                cursor = conn.cursor()
+                cursor.execute('SELECT COUNT(*) FROM translations')
+                return cursor.fetchone()[0]
+        except Exception as exc:
+            logging.debug(f"读取词典总行数失败: {exc}")
             return 0
 
     def get_translation(self, english_text: str, category: Optional[str] = None) -> Optional[str]:
@@ -276,11 +311,12 @@ class TranslationDataManager:
         if not english_text:
             return None
 
-        # 1. 尝试内存缓存
-        if english_text in self._cache:
-            data = self._cache[english_text]
-            if not category or data['category'] == category:
-                return data['chinese']
+        # 1. 尝试内存缓存（加锁防止并发读写竞态）
+        with self._lock:
+            if english_text in self._cache:
+                data = self._cache[english_text]
+                if not category or data['category'] == category:
+                    return data['chinese']
 
         # 2. 查询数据库
         try:
@@ -333,11 +369,14 @@ class TranslationDataManager:
             try:
                 cursor = self._conn.cursor()
                 
-                # 如果中文名为空，且条目不存在，则拦截
+                # 如果中文名为空，且条目不存在，则拦截；存在则保留其原中文用于缓存一致性
+                existing_chinese = None
                 if not chinese:
-                   cursor.execute('SELECT chinese FROM translations WHERE english = ?', (english,))
-                   if not cursor.fetchone():
-                       return False
+                    cursor.execute('SELECT chinese FROM translations WHERE english = ?', (english,))
+                    existing_row = cursor.fetchone()
+                    if not existing_row:
+                        return False
+                    existing_chinese = existing_row['chinese']
                 
                 # 执行插入或更新
                 cursor.execute('''
@@ -350,8 +389,16 @@ class TranslationDataManager:
                         created_at = CURRENT_TIMESTAMP
                 ''', (english, chinese, category, source))
                 self._conn.commit()
-                # 同步更新内存缓存
-                self._cache[english] = {'chinese': chinese, 'category': category}
+                # 同步更新内存缓存（空中文更新分类时不覆盖已有译文，且控制缓存上限）
+                effective_chinese = chinese if chinese else (
+                    existing_chinese
+                    if existing_chinese is not None
+                    else self._cache.get(english, {}).get('chinese', '')
+                )
+                effective_category = category or self._cache.get(english, {}).get('category', 'other')
+                if len(self._cache) >= self._cache_max_size and english not in self._cache:
+                    self._cache.pop(next(iter(self._cache)))
+                self._cache[english] = {'chinese': effective_chinese, 'category': effective_category}
                 return True
             except Exception as e:
                 logging.error(f"保存翻译到 SQL 失败: {e}")
@@ -843,7 +890,7 @@ class TranslationDataManager:
             with self._lock:
                 cursor = self._conn.cursor()
                 cursor.execute('DELETE FROM translations WHERE english = ?', (english,))
-                success = self._conn.total_changes > 0
+                success = cursor.rowcount > 0
                 self._conn.commit()
                 if english in self._cache:
                     del self._cache[english]
@@ -860,7 +907,7 @@ class TranslationDataManager:
             with self._lock:
                 cursor = self._conn.cursor()
                 cursor.execute("UPDATE translations SET source = 'verified' WHERE english = ?", (english,))
-                success = self._conn.total_changes > 0
+                success = cursor.rowcount > 0
                 self._conn.commit()
                 return success
         except Exception as e:

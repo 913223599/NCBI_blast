@@ -8,15 +8,41 @@
  */
 
 const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
-const { spawn, execFile } = require('child_process');
+const { spawn, execFile, execFileSync } = require('child_process');
 const path = require('path');
 const http = require('http');
 const fs = require('fs');
+const {
+    normalizeResolvedPath,
+    isSensitiveFile,
+    isAllowedExternalUrl,
+    isSafeReadPath: checkSafeReadPath,
+    isSafeWritePath: checkSafeWritePath,
+    classifyOpenPathAction,
+    resolveMainLogFile,
+} = require('./security_utils');
 
-// ─── 启动日志落盘 (electron-shell/dev.log) ─────────────
+// ─── 启动日志落盘（开发态写 electron-shell/dev.log，打包态写用户可写日志目录） ───
 // Windows 下 electron.exe 是 GUI 子系统进程，快速退出或崩溃时控制台输出容易丢失，
-// 因此主进程日志同时写入文件，便于事后定位“闪一下就没了”的问题。
-const LOG_FILE = path.join(__dirname, 'dev.log');
+// 因此主进程日志同时写入文件，且打包态必须避开只读 app.asar。
+function initMainLogFile() {
+    const isPackaged = Boolean(app && app.isPackaged);
+    let logsDir = '';
+    let userDataDir = '';
+    if (isPackaged && app && typeof app.getPath === 'function') {
+        try { logsDir = app.getPath('logs') || ''; } catch { logsDir = ''; }
+        try { userDataDir = app.getPath('userData') || ''; } catch { userDataDir = ''; }
+    }
+    const target = resolveMainLogFile({ isPackaged, dirName: __dirname, logsDir, userDataDir });
+    try {
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+    } catch (err) {
+        process.stderr.write(`[Electron] 创建日志目录失败: ${err && err.message ? err.message : err}\n`);
+    }
+    return target;
+}
+
+const LOG_FILE = initMainLogFile();
 const LOG_MAX_BYTES = 2 * 1024 * 1024;
 
 function rotateLogIfNeeded() {
@@ -261,6 +287,7 @@ let closeConfirmFallbackTimer = null;
 let nativeCloseDialogActive = false;
 let preflightWarnings = [];
 let pythonStderrTail = [];
+let tencentDocsAuthCleared = false;
 
 function clearCloseConfirmTimer() {
     if (closeConfirmFallbackTimer) {
@@ -270,8 +297,10 @@ function clearCloseConfirmTimer() {
 }
 
 function clearTencentDocsAuthOnExit() {
+    if (tencentDocsAuthCleared) return;
+    tencentDocsAuthCleared = true;
     const devRoot = path.resolve(__dirname, '..');
-    const roots = Array.from(new Set([PROJECT_ROOT, devRoot].filter(Boolean)));
+    const roots = Array.from(new Set([DATA_DIR, PROJECT_ROOT, devRoot].filter(Boolean)));
     const fileRelTargets = [
         ['export_cache.xlsx'],
         ['export_cache_meta.json'],
@@ -392,25 +421,18 @@ const ALLOWED_DEV_ORIGINS = new Set([
     `http://localhost:${API_PORT}`,
     `http://127.0.0.1:${API_PORT}`,
 ]);
+const ALLOWED_PROD_ORIGINS = new Set([
+    `http://localhost:${API_PORT}`,
+    `http://127.0.0.1:${API_PORT}`,
+]);
 const approvedReadPaths = new Set();
 const approvedWritePaths = new Set();
-const SENSITIVE_BASENAMES = new Set([
-    '.mail_auth',
-    '.mail_smtp_auth',
-    '.sangon_auth',
-    '.env',
-    'config.json',
-    'mail_config.json',
-    'sangon_16s_config.json',
-    '.biobank_secrets.json',
-    '.cloud_db_secrets.json',
-]);
-const ALLOWED_WRITE_SUBDIRS = ['results', 'reports', 'data', 'temp'];
+const MAX_BINARY_WRITE_BYTES = 100 * 1024 * 1024;
 
 function validateSender(frame) {
     if (!frame) return false;
     const origin = frame.origin || '';
-    if (ALLOWED_DEV_ORIGINS.has(origin)) return true;
+    if (IS_DEV ? ALLOWED_DEV_ORIGINS.has(origin) : ALLOWED_PROD_ORIGINS.has(origin)) return true;
     const url = frame.url || '';
     if (!IS_DEV && url.startsWith('file://')) {
         const normalizedUrl = decodeURIComponent(url).replace(/\\/g, '/').toLowerCase();
@@ -419,7 +441,8 @@ function validateSender(frame) {
             distRoots.push(path.join(process.resourcesPath, 'web-next-dist'));
         }
         for (const rootDir of distRoots) {
-            const expectedPrefix = `file:///${rootDir.replace(/\\/g, '/').toLowerCase()}`;
+            const rawPrefix = `file:///${rootDir.replace(/\\/g, '/').toLowerCase()}`;
+            const expectedPrefix = rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`;
             if (normalizedUrl.startsWith(expectedPrefix)) return true;
         }
     }
@@ -427,51 +450,20 @@ function validateSender(frame) {
     return false;
 }
 
-function isAllowedExternalUrl(rawUrl) {
-    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
-    try {
-        const parsed = new URL(rawUrl);
-        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-    } catch {
-        return false;
-    }
-}
-
-function normalizeResolvedPath(targetPath) {
-    if (typeof targetPath !== 'string' || !targetPath.trim() || targetPath.includes('\0')) {
-        return null;
-    }
-    return path.resolve(targetPath);
-}
-
-function isInsideDir(targetPath, baseDir) {
-    const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
-    return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
-function isSensitiveFile(resolvedPath) {
-    const base = path.basename(resolvedPath).toLowerCase();
-    if (SENSITIVE_BASENAMES.has(base)) return true;
-    const lowered = resolvedPath.toLowerCase();
-    return lowered.includes(`${path.sep}.ssh${path.sep}`) || lowered.includes(`${path.sep}.git${path.sep}`);
-}
-
 function isSafeReadPath(targetPath) {
-    const resolved = normalizeResolvedPath(targetPath);
-    if (!resolved || isSensitiveFile(resolved)) return false;
-    if (approvedReadPaths.has(resolved.toLowerCase())) return true;
-    // 允许工作区内非敏感文件与用户主动拖入的普通数据文件（排除敏感凭证与系统关键目录）
-    if (isInsideDir(resolved, PROJECT_ROOT)) return true;
-    const winDir = (process.env.SystemRoot || 'C:\\Windows').toLowerCase();
-    if (resolved.toLowerCase().startsWith(winDir)) return false;
-    return true;
+    return checkSafeReadPath(targetPath, {
+        projectRoot: PROJECT_ROOT,
+        dataDir: DATA_DIR,
+        approvedReadPaths,
+    });
 }
 
 function isSafeWritePath(targetPath) {
-    const resolved = normalizeResolvedPath(targetPath);
-    if (!resolved || isSensitiveFile(resolved)) return false;
-    if (approvedWritePaths.has(resolved.toLowerCase())) return true;
-    return ALLOWED_WRITE_SUBDIRS.some((sub) => isInsideDir(resolved, path.join(PROJECT_ROOT, sub)));
+    return checkSafeWritePath(targetPath, {
+        projectRoot: PROJECT_ROOT,
+        dataDir: DATA_DIR,
+        approvedWritePaths,
+    });
 }
 
 // ─── Python Sidecar 管理 ──────────────────────────
@@ -776,22 +768,27 @@ function stopPythonSidecar() {
             console.warn(`[Electron] 发送 SIGTERM 停止 Sidecar (PID=${targetPid}) 失败:`, err && err.message ? err.message : err);
         }
 
-        // 不再无差别执行全机 wsl --terminate（避免误杀用户本机其他 WSL 环境），
-        // 交由 Python lifespan 优雅清理本项目关联资源，并在超时后仅强制终止自身子进程树。
-        setTimeout(() => {
-            if (targetProc && !targetProc.killed && targetPid) {
-                try {
-                    if (process.platform === 'win32') {
-                        const { execSync } = require('child_process');
-                        execSync(`taskkill /T /F /PID ${targetPid}`, { stdio: 'ignore' });
-                    } else {
+        // 不再依赖会被 app.quit()/app.exit() 截断的异步 setTimeout，
+        // 同步清理自身 Sidecar 子进程树，避免退出后残留孤儿进程占用端口或锁死数据库。
+        if (targetPid) {
+            try {
+                if (process.platform === 'win32') {
+                    execFileSync('taskkill', ['/T', '/F', '/PID', String(targetPid)], {
+                        stdio: 'ignore',
+                        windowsHide: true,
+                        timeout: 5000,
+                    });
+                } else {
+                    try {
+                        process.kill(-targetPid, 'SIGKILL');
+                    } catch {
                         targetProc.kill('SIGKILL');
                     }
-                } catch (err) {
-                    console.debug(`[Electron] 兜底终止 Sidecar (PID=${targetPid}) 状态:`, err && err.message ? err.message : err);
                 }
+            } catch (err) {
+                console.warn(`[Electron] 清理 Sidecar 进程树 (PID=${targetPid}) 结束:`, err && err.message ? err.message : err);
             }
-        }, 1500);
+        }
     }
 }
 
@@ -836,7 +833,7 @@ function createWindow() {
             ].join('; ')
             : [
                 "default-src 'self'",
-                "script-src 'self' 'unsafe-inline'",
+                "script-src 'self'",
                 "style-src 'self' 'unsafe-inline'",
                 `connect-src 'self' http://127.0.0.1:${API_PORT} ws://127.0.0.1:${API_PORT} http://localhost:${API_PORT} ws://localhost:${API_PORT}`,
                 `img-src 'self' data: blob: http://127.0.0.1:${API_PORT} http://localhost:${API_PORT}`,
@@ -1034,7 +1031,16 @@ ipcMain.handle('shell:openPath', async (event, dirPath) => {
     if (!validateSender(event.senderFrame)) return 'unauthorized';
     const resolved = normalizeResolvedPath(dirPath);
     if (!resolved || isSensitiveFile(resolved)) return 'forbidden';
-    return shell.openPath(resolved);
+    const action = classifyOpenPathAction(resolved);
+    if (action === 'open_dir') {
+        return shell.openPath(resolved);
+    }
+    if (action === 'show_in_folder') {
+        shell.showItemInFolder(resolved);
+        return '';
+    }
+    console.warn(`[Electron:Security] 拦截不安全 openPath 请求: ${resolved}`);
+    return 'forbidden';
 });
 
 ipcMain.handle('fs:readFile', async (event, filePath) => {
@@ -1072,8 +1078,16 @@ ipcMain.handle('fs:writeBinaryFile', async (event, filePath, base64Data) => {
         console.warn(`[Electron:Security] 拦截未授权二进制写入请求: ${String(filePath)}`);
         return false;
     }
+    if (typeof base64Data !== 'string') {
+        console.warn('[Electron:Security] 拦截非字符串二进制写入载荷');
+        return false;
+    }
     try {
         const buffer = Buffer.from(base64Data, 'base64');
+        if (buffer.length > MAX_BINARY_WRITE_BYTES) {
+            console.warn(`[Electron:Security] 拦截超限二进制写入 (${buffer.length} bytes)`);
+            return false;
+        }
         await fs.promises.writeFile(path.resolve(filePath), buffer);
         return true;
     } catch (err) {

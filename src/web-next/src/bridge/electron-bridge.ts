@@ -22,6 +22,7 @@ const electronBridge = {
   recall_event: bridgeSignals.recall_event,
   blast_event: bridgeSignals.blast_event,
   sync_event: bridgeSignals.sync_event,
+  phylo_event: bridgeSignals.phylo_event,
   ...filesAndBlastDomain,
   ...settingsAndStrainDomain,
   ...analysisDomain,
@@ -45,15 +46,25 @@ async function initBridge(): Promise<typeof electronBridge> {
 
     let apiStarted = false
     let attempts = 0
-    while (attempts < 15 && !apiStarted) {
+    const MAX_ATTEMPTS = 15
+    while (attempts < MAX_ATTEMPTS && !apiStarted) {
+      const controller = new AbortController()
+      const probeTimer = setTimeout(() => controller.abort(), 2000)
       try {
-        const res = await fetch(`${API_BASE}/`)
+        const res = await fetch(`${API_BASE}/`, { signal: controller.signal })
         if (res.ok) {
           apiStarted = true
           bridgeLog.debug('API Server 已就绪')
+          break
         }
+        bridgeLog.debug(`API Server 探测返回非 2xx (HTTP ${res.status})，等待重试`)
       } catch {
-        attempts++
+        // 连接尚未就绪或探测超时，进入统一退避重试
+      } finally {
+        clearTimeout(probeTimer)
+      }
+      attempts++
+      if (attempts < MAX_ATTEMPTS) {
         await new Promise((r) => setTimeout(r, 800))
       }
     }

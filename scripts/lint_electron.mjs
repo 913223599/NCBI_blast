@@ -10,6 +10,7 @@ const eslintBin = path.join(projectRoot, 'src', 'web-next', 'node_modules', 'esl
 const targets = [
   'electron-shell/main.js',
   'electron-shell/preload.js',
+  'electron-shell/security_utils.js',
   'electron-shell/dev-runner.js',
   'electron-shell/electron-builder.config.js',
 ]

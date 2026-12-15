@@ -33,6 +33,7 @@ module.exports = {
   files: [
     'main.js',
     'preload.js',
+    'security_utils.js',
     'package.json',
     'assets/icon.ico',
     'assets/icon.png',
