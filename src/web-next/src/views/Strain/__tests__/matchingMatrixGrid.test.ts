@@ -204,4 +204,14 @@ describe('MatchingMatrixGrid 行列按需窗口渲染', () => {
     expect(title).toContain('有晕环')
     expect(title).toContain('中心混浊')
   })
+
+  it('稀疏空单元格 cell_meta 为 null 时渲染空白未测定状态而不报错', () => {
+    const matrix = buildLargeMatrix(2, 2)
+    matrix.values[0]![1] = null
+    matrix.cell_meta[0]![1] = null
+    const wrapper = mountGrid(matrix)
+    const emptyCell = wrapper.get('[data-testid="matrix-cell-0-1"]')
+    expect(emptyCell.find('.micro-badge').exists()).toBe(false)
+    expect(emptyCell.attributes('title')).toContain('尚未测定')
+  })
 })

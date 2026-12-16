@@ -30,6 +30,7 @@ _PHAGE_HOST_ASSAYS_EXTRA_COLUMNS: Tuple[Tuple[str, str], ...] = (
     ("is_verified", "INTEGER DEFAULT 1"),
     ("plate_id", "TEXT"),
     ("well_label", "TEXT"),
+    ("cloud_sync_id", "TEXT"),
 )
 
 _MATCHING_PANELS_EXTRA_COLUMNS: Tuple[Tuple[str, str], ...] = (
@@ -410,6 +411,99 @@ def _ensure_matching_plate_schema(cursor: sqlite3.Cursor) -> None:
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_pha_plate_well ON phage_host_assays(plate_id, well_label)"
     )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_pha_cloud_sync_id ON phage_host_assays(cloud_sync_id)"
+    )
+    _ensure_plate_well_unique_index(cursor)
+    _ensure_matching_profiles_and_curves_schema(cursor)
+
+
+def _ensure_plate_well_unique_index(cursor: sqlite3.Cursor) -> None:
+    """为非空实验板点位创建部分唯一索引；升级前如发现历史重复绑定则保留最新一条并解绑旧副本。"""
+    dup_groups = cursor.execute(
+        """
+        SELECT plate_id, well_label
+        FROM phage_host_assays
+        WHERE plate_id IS NOT NULL AND well_label IS NOT NULL
+        GROUP BY plate_id, well_label
+        HAVING COUNT(*) > 1
+        """
+    ).fetchall()
+    for grp in dup_groups:
+        rows = cursor.execute(
+            """
+            SELECT id FROM phage_host_assays
+            WHERE plate_id = ? AND well_label = ?
+            ORDER BY updated_at DESC, created_at DESC, id DESC
+            """,
+            (grp[0], grp[1]),
+        ).fetchall()
+        stale_ids = [str(r[0]) for r in rows[1:]]
+        if stale_ids:
+            logger.warning(
+                "Biobank Schema Migration: 发现重复板点位绑定 (%s, %s)，保留最新记录并解绑 %d 条旧副本",
+                grp[0],
+                grp[1],
+                len(stale_ids),
+            )
+            placeholders = ", ".join("?" for _ in stale_ids)
+            cursor.execute(
+                f"UPDATE phage_host_assays SET plate_id = NULL, well_label = NULL WHERE id IN ({placeholders})",
+                tuple(stale_ids),
+            )
+    cursor.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_pha_plate_well_nonnull
+        ON phage_host_assays(plate_id, well_label)
+        WHERE plate_id IS NOT NULL AND well_label IS NOT NULL
+        """
+    )
+
+
+def _ensure_matching_profiles_and_curves_schema(cursor: sqlite3.Cursor) -> None:
+    """创建本地独立 OD600 生长曲线表与配对物化共识画像表。"""
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS phage_assay_curves (
+            assay_id TEXT PRIMARY KEY,
+            od_curve_json TEXT,
+            auc_ratio REAL,
+            growth_inhibition_pct REAL,
+            created_at TEXT,
+            updated_at TEXT
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS phage_host_profiles (
+            phage_key TEXT NOT NULL,
+            host_key TEXT NOT NULL,
+            phage_sample_id TEXT,
+            phage_name TEXT,
+            host_strain_id TEXT,
+            host_name TEXT,
+            host_species TEXT,
+            spot_grade TEXT,
+            lysis_score INTEGER,
+            eop REAL,
+            is_positive INTEGER NOT NULL DEFAULT 0,
+            has_halo INTEGER NOT NULL DEFAULT 0,
+            is_turbid INTEGER NOT NULL DEFAULT 0,
+            has_conflict INTEGER NOT NULL DEFAULT 0,
+            assay_count INTEGER NOT NULL DEFAULT 1,
+            latest_assay_id TEXT,
+            latest_assay_date TEXT,
+            latest_panel_id TEXT,
+            max_lysis_score INTEGER,
+            updated_at TEXT,
+            PRIMARY KEY (phage_key, host_key)
+        )
+        """
+    )
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_php_phage ON phage_host_profiles(phage_key)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_php_host ON phage_host_profiles(host_key)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_php_latest_assay ON phage_host_profiles(latest_assay_id)")
 
 
 def cascade_delete_biobank_attachments(cursor: sqlite3.Cursor, record_ids: Iterable[str]) -> None:

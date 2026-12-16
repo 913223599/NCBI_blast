@@ -457,17 +457,55 @@ def _has_valid_od_curve(raw_curve: Any) -> Optional[str]:
     return text
 
 
+def _anchor_assay_cloud_sync_id_in_tx(
+    conn: sqlite3.Connection,
+    local_id: str,
+    cloud_id: str,
+) -> None:
+    if not local_id or not cloud_id:
+        return
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(phage_host_assays)").fetchall()}
+    if "cloud_sync_id" in cols:
+        conn.execute(
+            """
+            UPDATE phage_host_assays
+            SET cloud_sync_id = ?
+            WHERE id = ? AND (cloud_sync_id IS NULL OR TRIM(cloud_sync_id) = '')
+            """,
+            (cloud_id, local_id),
+        )
+
+
+def _lookup_split_od_curve_json(conn: sqlite3.Connection, local_id: str) -> Optional[str]:
+    if not local_id:
+        return None
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='phage_assay_curves'"
+    ).fetchone()
+    if has_table is None:
+        return None
+    row = conn.execute(
+        "SELECT od_curve_json FROM phage_assay_curves WHERE assay_id = ?",
+        (local_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return _has_valid_od_curve(row[0])
+
+
 def record_assay_upsert_in_tx(
     conn: sqlite3.Connection,
     assay_row: Mapping[str, Any],
 ) -> List[str]:
-    """在同事务内写入 phage_host_assays 及关联 phage_assay_curves upsert 事件。"""
+    """在同事务内写入 phage_host_assays 及关联 phage_assay_curves upsert 事件，并锚定不可变 cloud_sync_id。"""
     try:
         ext_key = str(assay_row.get("external_row_key") or "").strip()
         raw_id = str(assay_row.get("id") or "").strip()
-        assay_id = row_mapper.make_assay_id(ext_key) if ext_key else raw_id
+        assay_id = row_mapper.resolve_assay_cloud_id(assay_row)
         if not assay_id:
             return []
+        if raw_id and not str(assay_row.get("cloud_sync_id") or "").strip():
+            _anchor_assay_cloud_sync_id_in_tx(conn, raw_id, assay_id)
 
         _, sample_codes, _, _ = _fetch_sample_lookup_maps(conn)
         phage_sid = str(assay_row.get("phage_sample_id") or "")
@@ -525,6 +563,8 @@ def record_assay_upsert_in_tx(
         )
 
         od_curve_str = _has_valid_od_curve(assay_row.get("od_curve_json"))
+        if od_curve_str is None and raw_id:
+            od_curve_str = _lookup_split_od_curve_json(conn, raw_id)
         if od_curve_str is not None:
             curve_ver = _safe_get_remote_version(conn, "viral", "phage_assay_curves", assay_id)
             outbox_store.enqueue_outbox_event(
@@ -554,12 +594,14 @@ def record_assay_delete_in_tx(
     assay_id: str,
     external_row_key: Optional[str] = None,
     *,
+    cloud_sync_id: Optional[str] = None,
     has_od_curve: bool = False,
 ) -> List[str]:
     """在同事务内写入 phage_host_assays（及关联 OD 曲线）软删墓碑。"""
     try:
+        anchored = str(cloud_sync_id or "").strip()
         ext_key = str(external_row_key or "").strip()
-        norm_id = row_mapper.make_assay_id(ext_key) if ext_key else str(assay_id or "").strip()
+        norm_id = anchored or (row_mapper.make_assay_id(ext_key) if ext_key else str(assay_id or "").strip())
         if not norm_id:
             return []
         now = _utc_now_iso()
@@ -575,6 +617,8 @@ def record_assay_delete_in_tx(
         )
 
         should_delete_curve = bool(has_od_curve)
+        if not should_delete_curve:
+            should_delete_curve = _lookup_split_od_curve_json(conn, str(assay_id or "").strip()) is not None
         if not should_delete_curve:
             outbox_store.ensure_outbox_schema(conn)
             ver_row = conn.execute(

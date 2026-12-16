@@ -65,37 +65,48 @@ async function loadMatchingConnectors(): Promise<void> {
 
 function formatSheetLabel(sheetId?: string | null): string {
   const clean = String(sheetId || '').trim()
-  if (!clean || clean === '__all_matching_sheets__') return '全部分属明细'
+  if (!clean || clean === '__all_matching_sheets__') return '全部分属配型矩阵'
   return clean
 }
 
-function downloadWorkbook(includeData: boolean): void {
+function downloadWorkbook(
+  includeData: boolean,
+  exportMode: 'compact_matrix' | 'archive_full' = 'compact_matrix'
+): void {
   const bridge = getBridge() as unknown as Record<string, unknown>
   let url = ''
   if (typeof bridge.getMatchingOnlineTemplateUrl === 'function') {
-    url = (bridge.getMatchingOnlineTemplateUrl as (p?: string | null, inc?: boolean) => string)(
-      props.panelId,
-      includeData
-    )
+    url = (
+      bridge.getMatchingOnlineTemplateUrl as (
+        p?: string | null,
+        inc?: boolean,
+        mode?: 'compact_matrix' | 'archive_full'
+      ) => string
+    )(props.panelId, includeData, exportMode)
   } else {
     const sp = new URLSearchParams()
     if (props.panelId) sp.set('panel_id', props.panelId)
     sp.set('include_data', String(includeData))
+    sp.set('export_mode', exportMode)
     url = `/api/biobank/matching/online-template/download?${sp.toString()}`
   }
   const link = document.createElement('a')
   link.href = url
-  link.download = includeData ? 'phage_host_matching_sync_workbook.xlsx' : 'phage_host_matching_template.xlsx'
+  link.download = !includeData
+    ? 'phage_host_matching_template.xlsx'
+    : exportMode === 'archive_full'
+      ? 'phage_host_matching_archive_full.xlsx'
+      : 'phage_host_matching_sync_workbook.xlsx'
   link.style.display = 'none'
   document.body.appendChild(link)
   link.click()
   document.body.removeChild(link)
-  appStore.showNotification(
-    includeData
-      ? '已触发导出按种属分表（<属码>-明细 + <属码>-矩阵）的 Excel，可在腾讯文档直接导入建表。'
-      : '已触发下载空白配型模板 (.xlsx)。',
-    'success'
-  )
+  const msg = !includeData
+    ? '已触发下载空白配型模板 (.xlsx)。'
+    : exportMode === 'archive_full'
+      ? '已触发导出完整历史明细归档（含全部 19 列与阴性测定记录）。'
+      : '已触发导出按种属分表（<属码>-矩阵 + <属码>-汇总）的 Excel，可在腾讯文档直接导入建表。'
+  appStore.showNotification(msg, 'success')
 }
 
 async function handlePushToRemote(forceOverwrite = false): Promise<void> {
@@ -130,7 +141,7 @@ async function handlePushToRemote(forceOverwrite = false): Promise<void> {
         title: otherPanel ? '远端还有其它实验的数据' : '检测到远端在线表格有新改动',
         message: otherPanel
           ? `${res?.message || '远端存在其它实验的数据。'}\n\n继续推送会用当前实验的数据覆盖整张表，是否继续？`
-          : `${res?.message || '远端「配型明细」存在本地尚未拉取的变更。'} 建议先取消并点「从在线表格拉取同步」合并；若确认本地为准，可强制覆盖远端。`,
+          : `${res?.message || '远端在线表格存在本地尚未拉取的变更。'} 建议先取消并点「从在线表格拉取同步」合并；若确认本地为准，可强制覆盖远端。`,
         confirmText: otherPanel ? '覆盖其它实验并推送' : '仍以本地覆盖远端',
         cancelText: otherPanel ? '取消' : '取消（先去拉取同步）',
         danger: true,
@@ -146,7 +157,7 @@ async function handlePushToRemote(forceOverwrite = false): Promise<void> {
       appStore.showNotification(`推送配型在线表失败: ${res?.message || res?.error || '未知错误'}`, 'error')
       return
     }
-    appStore.showNotification(res.message || '已推送配型明细与二维矩阵至在线表格', 'success')
+    appStore.showNotification(res.message || '已推送配型矩阵与结果汇总至在线表格', 'success')
     await loadMatchingConnectors()
   } finally {
     if (!forceOverwrite) {
@@ -267,7 +278,7 @@ onMounted(() => {
       <div class="onboarding-text">
         <strong>快速在腾讯文档新建在线配型表：</strong>
         <span>
-          1. 先导出按种属分表的配型工作簿（含各属明细与专属二维矩阵，如 SMBS-明细 + SMBS-矩阵）；2. 上传/导入腾讯文档生成在线表后，点击「新建配型连接器」绑定链接；3. 之后可一键互推/拉取。
+          1. 先导出按种属分表的配型工作簿（主表为二维配型矩阵如 SMBS-矩阵，支持改格后双向回拉；次表为当前有效结果汇总 SMBS-汇总）；2. 导入腾讯文档后新建连接器绑定链接；3. 完整 19 列历史实验明细可按需导出归档。
         </span>
       </div>
       <div class="sync-actions">
@@ -275,9 +286,18 @@ onMounted(() => {
           type="button"
           class="wb-btn-outline"
           data-testid="download-matching-xlsx-btn"
-          @click="downloadWorkbook(true)"
+          @click="downloadWorkbook(true, 'compact_matrix')"
         >
           下载配型表格 (.xlsx)
+        </button>
+        <button
+          type="button"
+          class="wb-btn-outline"
+          data-testid="download-matching-archive-btn"
+          title="导出包含 19 列全部原始测定的历史归档工作簿"
+          @click="downloadWorkbook(true, 'archive_full')"
+        >
+          完整历史归档 (.xlsx)
         </button>
         <button
           type="button"
@@ -324,7 +344,7 @@ onMounted(() => {
           :disabled="pushing || pulling"
           @click="handlePushToRemote()"
         >
-          {{ pushing ? '推送中...' : '推送到在线表格（明细+矩阵）' }}
+          {{ pushing ? '推送中...' : '推送到在线表格（矩阵+汇总）' }}
         </button>
         <button
           type="button"
@@ -339,9 +359,18 @@ onMounted(() => {
           type="button"
           class="wb-btn-outline"
           data-testid="download-matching-xlsx-btn"
-          @click="downloadWorkbook(true)"
+          @click="downloadWorkbook(true, 'compact_matrix')"
         >
           导出 (.xlsx)
+        </button>
+        <button
+          type="button"
+          class="wb-btn-outline"
+          data-testid="download-matching-archive-btn"
+          title="导出包含 19 列全部原始测定的历史归档工作簿"
+          @click="downloadWorkbook(true, 'archive_full')"
+        >
+          完整历史归档
         </button>
       </div>
     </div>

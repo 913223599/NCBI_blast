@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .connectors.base import TabularDataset
 from .connectors.tencent_docs_browser import TencentDocsBrowserConnector
+from .matching_analytics import normalize_assay_date, resolve_pair_consensus
 from .matching_store import MatchingStore
 from .strain_sheet_normalizer import (
     ALL_MATCHING_SHEETS_ID,
@@ -27,7 +28,9 @@ from .strain_sheet_normalizer import (
     BUILTIN_PHAGE_GENUS_RULES,
     compute_normalized_fingerprint,
     is_matching_detail_sheet,
+    is_matching_matrix_grid,
     is_matching_matrix_sheet_title,
+    is_matching_summary_sheet_title,
     is_summary_sheet_title,
 )
 from .tencent_docs_sheet_db import CellUpdate, RemoteSheetWriteError, TencentDocsSheetDBSession
@@ -38,8 +41,39 @@ _SYNC_CELL_BATCH_SIZE = 200
 
 MATCHING_DETAIL_SHEET_NAME = "配型明细"
 MATCHING_MATRIX_SHEET_NAME = "配型矩阵"
+MATCHING_SUMMARY_SHEET_NAME = "配型汇总"
 MATCHING_DETAIL_SUFFIX = "-明细"
 MATCHING_MATRIX_SUFFIX = "-矩阵"
+MATCHING_SUMMARY_SUFFIX = "-汇总"
+
+EXPORT_MODE_COMPACT_MATRIX = "compact_matrix"
+EXPORT_MODE_ARCHIVE_FULL = "archive_full"
+
+MATCHING_SUMMARY_HEADERS: Tuple[str, ...] = (
+    "噬菌体编号",
+    "宿主菌编号",
+    "测定方法",
+    "点滴等级",
+    "裂解评分",
+    "表型标记",
+    "测定次数",
+    "复测提示",
+    "最近测定日期",
+    "扩展指标与备注",
+)
+
+MATCHING_SUMMARY_EXAMPLE_ROW: Tuple[str, ...] = (
+    "示例：SMPS0001",
+    "SMBS0001",
+    "spot",
+    "CL",
+    "5",
+    "",
+    "1",
+    "",
+    "2026-12-07",
+    "此示例行仅作格式参考",
+)
 
 _EXCEL_INVALID_SHEET_CHARS_RE = re.compile(r"[\\/*?:\[\]]+")
 _BACTERIA_CODE_PREFIX_RE = re.compile(r"^([A-Z]{2}B[A-Z]|ZJ)")
@@ -283,11 +317,20 @@ def _sanitize_excel_sheet_prefix(text: str) -> str:
 
 def format_species_sheet_names(sheet_prefix: str) -> Tuple[str, str]:
     """生成不超过 Excel 31 字符限制的 `<前缀>-明细` 与 `<前缀>-矩阵` 名称。"""
-    max_prefix = 31 - max(len(MATCHING_DETAIL_SUFFIX), len(MATCHING_MATRIX_SUFFIX))
+    max_prefix = 31 - max(len(MATCHING_DETAIL_SUFFIX), len(MATCHING_MATRIX_SUFFIX), len(MATCHING_SUMMARY_SUFFIX))
     prefix = _EXCEL_INVALID_SHEET_CHARS_RE.sub("", sheet_prefix or "").strip()[:max_prefix].strip()
     if not prefix:
         prefix = "未分类"
     return f"{prefix}{MATCHING_DETAIL_SUFFIX}", f"{prefix}{MATCHING_MATRIX_SUFFIX}"
+
+
+def format_species_summary_sheet_name(sheet_prefix: str) -> str:
+    """生成不超过 Excel 31 字符限制的 `<前缀>-汇总` 工作表名。"""
+    max_prefix = 31 - max(len(MATCHING_DETAIL_SUFFIX), len(MATCHING_MATRIX_SUFFIX), len(MATCHING_SUMMARY_SUFFIX))
+    prefix = _EXCEL_INVALID_SHEET_CHARS_RE.sub("", sheet_prefix or "").strip()[:max_prefix].strip()
+    if not prefix:
+        prefix = "未分类"
+    return f"{prefix}{MATCHING_SUMMARY_SUFFIX}"
 
 
 def resolve_assay_genus_group(
@@ -462,30 +505,30 @@ def _build_detail_rows_and_normalized(
 
 def _build_matrix_sheet_grid(
     assays: Sequence[Mapping[str, Any]],
-    rec_map: Mapping[str, Mapping[str, str]],
-    token_map: Mapping[str, Mapping[str, str]],
+    rec_map: Optional[Mapping[str, Mapping[str, str]]] = None,
+    token_map: Optional[Mapping[str, Mapping[str, str]]] = None,
 ) -> Tuple[List[str], List[List[str]]]:
-    """根据测定数据构造直观的 `噬菌体 × 宿主菌` 二维矩阵表。"""
+    """根据测定数据构造直观的 `噬菌体 × 宿主菌` 二维矩阵表（按统一最新共识口径输出）。"""
     if not assays:
         return ["噬菌体 \\ 宿主菌", "示例：SMBS0001"], [["示例：SMPS0001", "CL"]]
 
+    resolved_rec_map = rec_map or {}
+    resolved_token_map = token_map or {}
     phage_labels: Dict[str, str] = {}
     host_labels: Dict[str, str] = {}
-    cell_best: Dict[Tuple[str, str], Mapping[str, Any]] = {}
+    cell_buckets: Dict[Tuple[str, str], List[Mapping[str, Any]]] = {}
 
     for assay in assays:
         pid = str(assay.get("phage_sample_id") or "").strip()
         hid = str(assay.get("host_strain_id") or "").strip()
-        p_rec = _resolve_record_info(pid, assay.get("phage_name"), rec_map, token_map)
-        h_rec = _resolve_record_info(hid, assay.get("host_name"), rec_map, token_map)
+        p_rec = _resolve_record_info(pid, assay.get("phage_name"), resolved_rec_map, resolved_token_map)
+        h_rec = _resolve_record_info(hid, assay.get("host_name"), resolved_rec_map, resolved_token_map)
         p_key = p_rec.get("sample_code") or str(assay.get("phage_name") or pid)
         h_key = h_rec.get("sample_code") or str(assay.get("host_name") or hid)
         phage_labels[p_key] = p_key
         host_labels[h_key] = h_key
         pair = (p_key, h_key)
-        prev = cell_best.get(pair)
-        if prev is None or int(assay.get("lysis_score") or 0) >= int(prev.get("lysis_score") or 0):
-            cell_best[pair] = assay
+        cell_buckets.setdefault(pair, []).append(assay)
 
     sorted_phages = sorted(phage_labels.keys())
     sorted_hosts = sorted(host_labels.keys())
@@ -494,20 +537,116 @@ def _build_matrix_sheet_grid(
     for p_key in sorted_phages:
         row_vals = [p_key]
         for h_key in sorted_hosts:
-            cell = cell_best.get((p_key, h_key))
-            if cell is None:
+            cell_assays = cell_buckets.get((p_key, h_key))
+            if not cell_assays:
                 row_vals.append("")
                 continue
-            grade = str(cell.get("spot_grade") or "").strip()
-            score = cell.get("lysis_score")
-            if grade:
-                row_vals.append(grade)
-            elif score is not None:
-                row_vals.append(_fmt_num(score))
-            else:
-                row_vals.append("")
+            consensus = resolve_pair_consensus(cell_assays)
+            row_vals.append(str(consensus["compact_grade"] or ""))
         matrix_rows.append(row_vals)
     return matrix_headers, matrix_rows
+
+
+def _collect_pair_extension_notes(pair_assays: Sequence[Mapping[str, Any]], latest_row: Optional[Mapping[str, Any]]) -> str:
+    """抽取配对组中的扩展指标（EOP/噬斑/晕环/MOI/生长抑制）与备注，紧凑展示于汇总表。"""
+    ref_list = [latest_row, *reversed(pair_assays)] if latest_row is not None else list(reversed(pair_assays))
+    metrics_parts: List[str] = []
+    metric_specs = (
+        ("eop", "EOP", ""),
+        ("plaque_diameter_mm", "噬斑", "mm"),
+        ("halo_diameter_mm", "晕环", "mm"),
+        ("moi", "MOI", ""),
+        ("growth_inhibition_pct", "抑制率", "%"),
+        ("auc_ratio", "AUC比", ""),
+    )
+    for col, label, unit in metric_specs:
+        for row in ref_list:
+            val = row.get(col)
+            if val is not None and val != "":
+                metrics_parts.append(f"{label}={_fmt_num(val)}{unit}")
+                break
+
+    if any(str(r.get("od_curve_json") or "").strip() for r in pair_assays):
+        metrics_parts.append("含OD曲线")
+
+    seen_notes: set[str] = set()
+    note_texts: List[str] = []
+    for row in reversed(pair_assays):
+        note = str(row.get("notes") or "").strip()
+        if note and note not in seen_notes:
+            seen_notes.add(note)
+            note_texts.append(note)
+
+    all_parts = [*metrics_parts, *note_texts]
+    return "; ".join(all_parts)
+
+
+def _build_summary_rows(
+    assays: Sequence[Mapping[str, Any]],
+    rec_map: Mapping[str, Mapping[str, str]],
+    token_map: Mapping[str, Mapping[str, str]],
+    *,
+    include_negatives: bool = False,
+) -> List[List[str]]:
+    """按 (噬菌体, 宿主) 汇总当前有效配型共识；默认过滤无扩展指标与冲突的纯阴性 `- / 0` 记录。"""
+    if not assays:
+        return []
+
+    buckets: Dict[Tuple[str, str], List[Mapping[str, Any]]] = {}
+    for assay in assays:
+        pid = str(assay.get("phage_sample_id") or "").strip()
+        hid = str(assay.get("host_strain_id") or "").strip()
+        p_rec = _resolve_record_info(pid, assay.get("phage_name"), rec_map, token_map)
+        h_rec = _resolve_record_info(hid, assay.get("host_name"), rec_map, token_map)
+        p_key = p_rec.get("sample_code") or str(assay.get("phage_name") or (pid[4:] if pid.startswith("ext:") else pid))
+        h_key = h_rec.get("sample_code") or str(assay.get("host_name") or hid)
+        if not p_key or not h_key:
+            continue
+        buckets.setdefault((p_key, h_key), []).append(assay)
+
+    summary_rows: List[List[str]] = []
+    for (p_key, h_key) in sorted(buckets.keys()):
+        pair_assays = buckets[(p_key, h_key)]
+        consensus = resolve_pair_consensus(pair_assays)
+        latest = consensus.get("latest_row")
+        ext_summary = _collect_pair_extension_notes(pair_assays, latest)
+
+        if (
+            not include_negatives
+            and not consensus["is_positive"]
+            and not consensus["has_halo"]
+            and not consensus["is_turbid"]
+            and not ext_summary
+            and not consensus["has_conflict"]
+        ):
+            continue
+
+        flags_parts: List[str] = []
+        if consensus["has_halo"]:
+            flags_parts.append("H")
+        if consensus["is_turbid"]:
+            flags_parts.append("T")
+        conflict_tip = (
+            f"复测变化(最高{_fmt_num(consensus['max_lysis_score'])})"
+            if consensus["has_conflict"]
+            else ""
+        )
+        assay_type = str((latest or {}).get("assay_type") or "spot").strip() or "spot"
+        summary_rows.append(
+            [
+                p_key,
+                h_key,
+                assay_type,
+                str(consensus["spot_grade"] or ""),
+                _fmt_num(consensus["lysis_score"]),
+                ",".join(flags_parts),
+                str(consensus["assay_count"]),
+                conflict_tip,
+                str(consensus["latest_assay_date"] or ""),
+                ext_summary,
+            ]
+        )
+    return summary_rows
 
 
 def _build_species_groups(
@@ -519,26 +658,38 @@ def _build_species_groups(
     *,
     split_by_species: bool,
     scope: str,
+    export_mode: str = EXPORT_MODE_COMPACT_MATRIX,
+    include_negatives: bool = False,
     detail_sheet_name: str = MATCHING_DETAIL_SHEET_NAME,
     matrix_sheet_name: str = MATCHING_MATRIX_SHEET_NAME,
+    summary_sheet_name: str = MATCHING_SUMMARY_SHEET_NAME,
 ) -> List[Dict[str, Any]]:
+    include_full_detail = export_mode == EXPORT_MODE_ARCHIVE_FULL
     if not split_by_species:
-        detail_rows, _ = _build_detail_rows_and_normalized(
-            assays, rec_map, token_map, panel_map, scope=scope
+        detail_rows = (
+            _build_detail_rows_and_normalized(assays, rec_map, token_map, panel_map, scope=scope)[0]
+            if include_full_detail
+            else []
         )
         m_headers, m_rows = _build_matrix_sheet_grid(assays, rec_map, token_map)
+        s_rows = _build_summary_rows(assays, rec_map, token_map, include_negatives=include_negatives)
         return [
             {
                 "group_code": "ALL",
                 "group_label": "全库配型",
-                "sheet_prefix": detail_sheet_name,
+                "sheet_prefix": matrix_sheet_name if export_mode == EXPORT_MODE_COMPACT_MATRIX else detail_sheet_name,
+                "export_mode": export_mode,
                 "detail_sheet_name": detail_sheet_name,
                 "matrix_sheet_name": matrix_sheet_name,
+                "summary_sheet_name": summary_sheet_name,
                 "detail_headers": list(MATCHING_DETAIL_HEADERS),
                 "detail_rows": detail_rows,
                 "matrix_headers": m_headers,
                 "matrix_rows": m_rows,
+                "summary_headers": list(MATCHING_SUMMARY_HEADERS),
+                "summary_rows": s_rows,
                 "assay_count": len(assays),
+                "summary_count": len(s_rows),
                 "matrix_phages": max(0, len(m_rows)) if assays else 0,
                 "matrix_hosts": max(0, len(m_headers) - 1) if assays else 0,
             }
@@ -547,18 +698,24 @@ def _build_species_groups(
     if not assays:
         m_headers, m_rows = _build_matrix_sheet_grid([], rec_map, token_map)
         d_title, m_title = format_species_sheet_names("SMBS")
+        s_title = format_species_summary_sheet_name("SMBS")
         return [
             {
                 "group_code": "SMBS",
                 "group_label": "沙门氏菌",
                 "sheet_prefix": "SMBS",
+                "export_mode": export_mode,
                 "detail_sheet_name": d_title,
                 "matrix_sheet_name": m_title,
+                "summary_sheet_name": s_title,
                 "detail_headers": list(MATCHING_DETAIL_HEADERS),
                 "detail_rows": [],
                 "matrix_headers": m_headers,
                 "matrix_rows": m_rows,
+                "summary_headers": list(MATCHING_SUMMARY_HEADERS),
+                "summary_rows": [],
                 "assay_count": 0,
+                "summary_count": 0,
                 "matrix_phages": 0,
                 "matrix_hosts": 0,
             }
@@ -592,33 +749,42 @@ def _build_species_groups(
         bucket = buckets[g_code]
         g_assays: List[Mapping[str, Any]] = bucket["assays"]
         d_title, m_title = format_species_sheet_names(bucket["sheet_prefix"])
+        s_title = format_species_summary_sheet_name(bucket["sheet_prefix"])
         if d_title in used_detail_titles:
             suffix_idx = 2
             while True:
                 cand_prefix = f"{bucket['sheet_prefix'][:18]}_{suffix_idx}"
                 d_title, m_title = format_species_sheet_names(cand_prefix)
+                s_title = format_species_summary_sheet_name(cand_prefix)
                 if d_title not in used_detail_titles:
                     break
                 suffix_idx += 1
         used_detail_titles.add(d_title)
 
-        g_detail_rows = [
-            _format_single_detail_row(item, rec_map, token_map, panel_map)
-            for item in g_assays
-        ]
+        g_detail_rows = (
+            [_format_single_detail_row(item, rec_map, token_map, panel_map) for item in g_assays]
+            if include_full_detail
+            else []
+        )
         m_headers, m_rows = _build_matrix_sheet_grid(g_assays, rec_map, token_map)
+        s_rows = _build_summary_rows(g_assays, rec_map, token_map, include_negatives=include_negatives)
         groups.append(
             {
                 "group_code": g_code,
                 "group_label": bucket["group_label"],
                 "sheet_prefix": bucket["sheet_prefix"],
+                "export_mode": export_mode,
                 "detail_sheet_name": d_title,
                 "matrix_sheet_name": m_title,
+                "summary_sheet_name": s_title,
                 "detail_headers": list(MATCHING_DETAIL_HEADERS),
                 "detail_rows": g_detail_rows,
                 "matrix_headers": m_headers,
                 "matrix_rows": m_rows,
+                "summary_headers": list(MATCHING_SUMMARY_HEADERS),
+                "summary_rows": s_rows,
                 "assay_count": len(g_assays),
+                "summary_count": len(s_rows),
                 "matrix_phages": len(m_rows),
                 "matrix_hosts": max(0, len(m_headers) - 1),
             }
@@ -633,10 +799,16 @@ def build_matching_export_tables(
     include_existing_data: bool = True,
     scope: str = "matching_remote",
     split_by_species: bool = True,
+    export_mode: str = EXPORT_MODE_COMPACT_MATRIX,
+    include_negatives: bool = False,
 ) -> Dict[str, Any]:
-    """生成用于模板下载与远程推送的配型数据集（默认按种属分离明细与矩阵，兼容单表模式）。"""
+    """生成配型导出工作表；默认采用「矩阵主导 + 紧凑汇总 (compact_matrix)」，可选「archive_full」全量历史明细。"""
+    clean_mode = (export_mode or EXPORT_MODE_COMPACT_MATRIX).strip().lower()
+    if clean_mode not in {EXPORT_MODE_COMPACT_MATRIX, EXPORT_MODE_ARCHIVE_FULL}:
+        raise ValueError(f"不支持的配型导出模式: {export_mode}")
+
     store = MatchingStore(db_path=db_path)
-    assays = store.list_assays(panel_id=panel_id, limit=50000) if include_existing_data else []
+    assays = store.list_assays(panel_id=panel_id, limit=None) if include_existing_data else []
     rec_map, token_map, panel_map = _fetch_records_and_panels_lookup(db_path)
     genus_index = _load_genus_classification_index(db_path)
 
@@ -656,17 +828,54 @@ def build_matching_export_tables(
         genus_index,
         split_by_species=split_by_species,
         scope=scope,
+        export_mode=clean_mode,
+        include_negatives=include_negatives,
     )
+
+    from .sync_pipeline import _normalize_matching_matrix_datasets
+
+    matrix_normalized_rows, _sheet_counts, _unparsed = (
+        _normalize_matching_matrix_datasets(
+            [
+                {
+                    "title": str(g["matrix_sheet_name"]),
+                    "headers": list(g["matrix_headers"]),
+                    "rows": list(g["matrix_rows"]),
+                }
+                for g in groups
+            ],
+            None,
+            scope,
+            panel_id,
+        )
+        if assays
+        else ([], {}, 0)
+    )
+    summary_rows_all: List[List[str]] = []
+    for grp in groups:
+        summary_rows_all.extend(grp["summary_rows"])
+
+    detail_fp = compute_normalized_fingerprint(normalized_rows, target_type="matching_assays")
+    matrix_fp = compute_normalized_fingerprint(matrix_normalized_rows, target_type="matching_assays")
+
     return {
+        "export_mode": clean_mode,
+        "include_existing_data": include_existing_data,
         "split_by_species": split_by_species,
         "detail_headers": list(MATCHING_DETAIL_HEADERS),
         "detail_rows": detail_rows,
+        "summary_headers": list(MATCHING_SUMMARY_HEADERS),
+        "summary_rows": summary_rows_all,
         "normalized_rows": normalized_rows,
+        "matrix_normalized_rows": matrix_normalized_rows,
+        "detail_fingerprint": detail_fp,
+        "matrix_fingerprint": matrix_fp,
         "matrix_headers": matrix_headers,
         "matrix_rows": matrix_rows,
         "groups": groups,
         "genus_index": genus_index,
         "assay_count": len(assays),
+        "summary_count": len(summary_rows_all),
         "matrix_phages": max(0, len(matrix_rows)) if assays else 0,
         "matrix_hosts": max(0, len(matrix_headers) - 1) if assays else 0,
     }
@@ -692,14 +901,47 @@ def _write_matching_group_to_workbook(
     *,
     is_first: bool,
     get_column_letter: Any,
+    include_existing_data: bool = True,
 ) -> None:
-    d_title = str(group["detail_sheet_name"])
-    if is_first and wb.active is not None:
-        ws_detail = wb.active
-        ws_detail.title = d_title
-    else:
-        ws_detail = wb.create_sheet(title=d_title)
+    export_mode = str(group.get("export_mode") or EXPORT_MODE_COMPACT_MATRIX)
 
+    def _get_or_create_sheet(title: str, *, take_active: bool) -> Any:
+        if take_active and wb.active is not None:
+            sheet = wb.active
+            sheet.title = title
+            return sheet
+        return wb.create_sheet(title=title)
+
+    if export_mode == EXPORT_MODE_COMPACT_MATRIX:
+        ws_matrix = _get_or_create_sheet(str(group["matrix_sheet_name"]), take_active=is_first)
+        matrix_headers = list(group["matrix_headers"])
+        ws_matrix.append(matrix_headers)
+        _apply_xlsx_header_style(ws_matrix, matrix_headers, freeze_cell="B2")
+        for m_row in group["matrix_rows"]:
+            ws_matrix.append(m_row)
+        for col_idx, header in enumerate(matrix_headers, start=1):
+            col_letter = get_column_letter(col_idx)
+            ws_matrix.column_dimensions[col_letter].width = (
+                18 if col_idx == 1 else max(11, min(18, len(str(header)) + 3))
+            )
+
+        ws_summary = wb.create_sheet(title=str(group["summary_sheet_name"]))
+        summary_headers = list(group["summary_headers"])
+        summary_rows = list(group["summary_rows"])
+        ws_summary.append(summary_headers)
+        _apply_xlsx_header_style(ws_summary, summary_headers, freeze_cell="A2")
+        if not summary_rows and not include_existing_data:
+            ws_summary.append(list(MATCHING_SUMMARY_EXAMPLE_ROW))
+        else:
+            for row in summary_rows:
+                ws_summary.append(row)
+        for col_idx, header in enumerate(summary_headers, start=1):
+            col_letter = get_column_letter(col_idx)
+            ws_summary.column_dimensions[col_letter].width = max(12, min(32, len(header) * 2 + 4))
+        return
+
+    d_title = str(group["detail_sheet_name"])
+    ws_detail = _get_or_create_sheet(d_title, take_active=is_first)
     detail_headers = list(group["detail_headers"])
     detail_rows = list(group["detail_rows"])
     ws_detail.append(detail_headers)
@@ -732,8 +974,10 @@ def build_matching_workbook_xlsx_bytes(
     panel_id: Optional[str] = None,
     include_existing_data: bool = True,
     split_by_species: bool = True,
+    export_mode: str = EXPORT_MODE_COMPACT_MATRIX,
+    include_negatives: bool = False,
 ) -> bytes:
-    """生成包含明细与矩阵工作表的标准 `.xlsx` 字节流（默认按种属分表）。"""
+    """生成配型工作簿 `.xlsx` 字节流（默认矩阵主导+紧凑汇总，传 export_mode='archive_full' 导出全量明细归档）。"""
     try:
         import openpyxl  # type: ignore[import-untyped]
         from openpyxl.utils import get_column_letter  # type: ignore[import-untyped]
@@ -745,6 +989,8 @@ def build_matching_workbook_xlsx_bytes(
         panel_id=panel_id,
         include_existing_data=include_existing_data,
         split_by_species=split_by_species,
+        export_mode=export_mode,
+        include_negatives=include_negatives,
     )
 
     wb = openpyxl.Workbook()
@@ -754,6 +1000,7 @@ def build_matching_workbook_xlsx_bytes(
             group,
             is_first=(idx == 0),
             get_column_letter=get_column_letter,
+            include_existing_data=include_existing_data,
         )
 
     buf = io.BytesIO()
@@ -800,15 +1047,16 @@ def _ensure_remote_sheet(
     if sheet_name in titles:
         return
 
-    if reuse_empty_default and len(sheets) == 1:
-        sole_title = str(sheets[0].get("title") or "").strip()
-        if sole_title.lower() in _EMPTY_DEFAULT_SHEET_TITLES:
-            live = db.read_sheet_live(sole_title, max_rows=5, max_cols=10)
-            if int(live.get("non_empty_rows") or 0) == 0:
-                ren_res = db.rename_sheet(sole_title, sheet_name)
-                if not ren_res.ok:
-                    raise RuntimeError(ren_res.error or f"重命名默认工作表为「{sheet_name}」失败")
-                return
+    if reuse_empty_default:
+        for sheet_meta in sheets:
+            sole_title = str(sheet_meta.get("title") or "").strip()
+            if sole_title.lower() in _EMPTY_DEFAULT_SHEET_TITLES:
+                live = db.read_sheet_live(sole_title, max_rows=5, max_cols=10)
+                if int(live.get("non_empty_rows") or 0) == 0:
+                    ren_res = db.rename_sheet(sole_title, sheet_name)
+                    if not ren_res.ok:
+                        raise RuntimeError(ren_res.error or f"重命名默认工作表为「{sheet_name}」失败")
+                    return
 
     create_res = db.create_sheet(
         sheet_name,
@@ -817,6 +1065,22 @@ def _ensure_remote_sheet(
     )
     if not create_res.ok:
         raise RuntimeError(create_res.error or f"在远端文档创建工作表「{sheet_name}」失败")
+
+
+_SUMMARY_DATE_RE = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?|T\d{1,2}:\d{2}(?::\d{2})?)?$")
+
+
+def _cell_display_values_equal(new_text: Any, old_text: str) -> bool:
+    """比较新旧单元格值，避免因腾讯文档自动把 YYYY-MM-DD 转为 YYYY/MM/DD 造成整列日期反复重写。"""
+    new_str = "" if new_text is None else str(new_text)
+    if new_str == old_text:
+        return True
+    if _SUMMARY_DATE_RE.fullmatch(new_str.strip()) and _SUMMARY_DATE_RE.fullmatch(old_text.strip()):
+        norm_new = normalize_assay_date(new_str)
+        norm_old = normalize_assay_date(old_text)
+        if norm_new and norm_old and norm_new == norm_old:
+            return True
+    return False
 
 
 def _sync_sheet_grid_diff(
@@ -842,8 +1106,9 @@ def _sync_sheet_grid_diff(
     )
     prev_rows = int(live.get("non_empty_rows") or 0)
     prev_cols = int(live.get("non_empty_cols") or 0)
+    used_cols = max(prev_cols, int(live.get("used_cols") or 0))
     target_col_width = max((len(r) for r in grid), default=len(headers))
-    sheet_col_cap = max(prev_cols, target_col_width)
+    sheet_col_cap = max(used_cols, target_col_width)
 
     meta_list = [s for s in db.list_sheets_live() if s.get("title") == sheet_name]
     if meta_list:
@@ -865,10 +1130,17 @@ def _sync_sheet_grid_diff(
             raise RemoteSheetWriteError(clr.error or f"清理工作表「{sheet_name}」旧尾行失败")
         cleared_ranges += 1
 
-    if prev_cols > len(headers) and rows:
-        clr_cols = db.clear_range(sheet_name, 0, len(grid) - 1, len(headers), prev_cols - 1)
+    if prev_cols > len(headers) and grid:
+        max_row_clear = max(prev_rows, len(grid)) - 1
+        clr_cols = db.clear_range(sheet_name, 0, max_row_clear, len(headers), prev_cols - 1)
         if not clr_cols.ok:
             raise RemoteSheetWriteError(clr_cols.error or f"清理工作表「{sheet_name}」旧多余列失败")
+        cleared_ranges += 1
+
+    if used_cols > len(headers) and grid and hasattr(db, "delete_cols"):
+        del_cols = db.delete_cols(sheet_name, len(headers), used_cols - len(headers))
+        if not del_cols.ok:
+            raise RemoteSheetWriteError(del_cols.error or f"移除工作表「{sheet_name}」多余尾部列失败")
         cleared_ranges += 1
 
     old_grid = live.get("formatted_grid") or live.get("raw_grid") or []
@@ -880,7 +1152,7 @@ def _sync_sheet_grid_diff(
             new_text = "" if val is None else val
             old_raw = old_row[c_idx] if c_idx < len(old_row) else ""
             old_text = "" if old_raw is None else str(old_raw)
-            if new_text != old_text:
+            if not _cell_display_values_equal(new_text, old_text):
                 diff_updates.append(CellUpdate(row=r_idx, col=c_idx, value=new_text))
             else:
                 skipped_unchanged += 1
@@ -927,51 +1199,97 @@ def _record_push_audit_and_connector_state(
 ) -> str:
     now_iso = datetime.now(timezone.utc).isoformat()
     run_id = f"run_{uuid.uuid4().hex[:12]}"
+    export_mode = str(tables.get("export_mode") or EXPORT_MODE_COMPACT_MATRIX)
     conn_row = pipeline.get_connector(connector_id)
     mapping_profile = dict(conn_row.get("mapping_profile") or {})
-    mapping_profile["layout_mode"] = "long_table"
-    mapping_profile["sheet_id"] = effective_sheet_id
-    if panel_id is not None:
-        mapping_profile["panel_id"] = panel_id
+    is_scoped = bool(panel_id and str(panel_id).strip())
+    has_global_scope = str(mapping_profile.get("scope_mode") or "").strip() == "global"
+    if is_scoped:
+        panel_fps = dict(mapping_profile.get("panel_fingerprints") or {})
+        panel_fps[str(panel_id).strip()] = fingerprint
+        mapping_profile["panel_fingerprints"] = panel_fps
+        scoped_pid = str(panel_id).strip()
+        mapping_profile["last_pushed_panel_id"] = scoped_pid
+        panel_info = MatchingStore(db_path=pipeline.db_path).get_panel(scoped_pid)
+        mapping_profile["last_pushed_panel_name"] = str((panel_info or {}).get("name") or scoped_pid).strip()
+        if not has_global_scope:
+            mapping_profile["layout_mode"] = (
+                "wide_matrix" if export_mode == EXPORT_MODE_COMPACT_MATRIX else "long_table"
+            )
+            mapping_profile["sheet_id"] = effective_sheet_id
+            mapping_profile["panel_id"] = scoped_pid
+    else:
+        mapping_profile["scope_mode"] = "global"
+        mapping_profile["layout_mode"] = (
+            "wide_matrix" if export_mode == EXPORT_MODE_COMPACT_MATRIX else "long_table"
+        )
+        mapping_profile["sheet_id"] = effective_sheet_id
+        mapping_profile.pop("last_pushed_panel_id", None)
+        mapping_profile.pop("last_pushed_panel_name", None)
 
     groups_summary = [
         {
             "group_code": g["group_code"],
             "group_label": g["group_label"],
+            "export_mode": export_mode,
             "detail_sheet_name": g["detail_sheet_name"],
             "matrix_sheet_name": g["matrix_sheet_name"],
+            "summary_sheet_name": g["summary_sheet_name"],
             "assay_count": g["assay_count"],
+            "summary_count": g["summary_count"],
+            "matrix_phages": g["matrix_phages"],
+            "matrix_hosts": g["matrix_hosts"],
         }
         for g in tables.get("groups", [])
     ]
     sheet_counts = {
-        str(g["detail_sheet_name"]): int(g["assay_count"])
+        str(g["matrix_sheet_name"] if export_mode == EXPORT_MODE_COMPACT_MATRIX else g["detail_sheet_name"]): int(
+            g["assay_count"]
+        )
         for g in tables.get("groups", [])
     }
     summary = {
         "direction": "push_remote",
+        "export_mode": export_mode,
         "split_by_species": bool(tables.get("split_by_species")),
         "detail_sheet_name": effective_sheet_id,
         "detail_sheet_names": [g["detail_sheet_name"] for g in tables.get("groups", [])],
         "matrix_sheet_names": [g["matrix_sheet_name"] for g in tables.get("groups", [])],
+        "summary_sheet_names": [g["summary_sheet_name"] for g in tables.get("groups", [])],
         "groups": groups_summary,
         "sheet_counts": sheet_counts,
         "removed_legacy_sheets": list(removed_legacy_sheets or []),
         "pushed_assay_count": tables["assay_count"],
+        "summary_count": tables.get("summary_count", 0),
         "matrix_phages": tables["matrix_phages"],
         "matrix_hosts": tables["matrix_hosts"],
         "fingerprint": fingerprint,
     }
+    snap_headers = (
+        tables["summary_headers"]
+        if export_mode == EXPORT_MODE_COMPACT_MATRIX
+        else tables["detail_headers"]
+    )
+    snap_rows = (
+        tables["summary_rows"]
+        if export_mode == EXPORT_MODE_COMPACT_MATRIX
+        else tables["detail_rows"]
+    )
+    snap_norm = (
+        tables.get("matrix_normalized_rows", tables["normalized_rows"])
+        if export_mode == EXPORT_MODE_COMPACT_MATRIX
+        else tables["normalized_rows"]
+    )
     dataset = TabularDataset(
-        headers=tables["detail_headers"],
-        rows=tables["detail_rows"],
+        headers=snap_headers,
+        rows=snap_rows,
         source_label=effective_sheet_id,
     )
     snap_rel_path = pipeline._write_snapshot(  # noqa: SLF001
         connector_id,
         run_id,
         dataset,
-        tables["normalized_rows"],
+        snap_norm,
         summary,
     )
 
@@ -990,7 +1308,7 @@ def _record_push_audit_and_connector_state(
                 run_id,
                 connector_id,
                 panel_id,
-                len(tables["detail_rows"]),
+                len(snap_rows),
                 tables["assay_count"],
                 snap_rel_path,
                 json.dumps(summary, ensure_ascii=False),
@@ -998,33 +1316,55 @@ def _record_push_audit_and_connector_state(
                 now_iso,
             ),
         )
-        db_conn.execute(
-            """
-            UPDATE biobank_connectors
-            SET target_type = 'matching_assays',
-                mapping_profile_json = ?,
-                auto_sync_sheet_id = ?,
-                last_sync_status = 'completed',
-                last_sync_at = ?,
-                last_checked_at = ?,
-                last_fingerprint = ?,
-                last_change_status = 'synced',
-                last_changed_at = ?,
-                last_error = NULL,
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                json.dumps(mapping_profile, ensure_ascii=False),
-                effective_sheet_id,
-                now_iso,
-                now_iso,
-                fingerprint,
-                now_iso,
-                datetime.now().isoformat(),
-                connector_id,
-            ),
-        )
+        if is_scoped and has_global_scope:
+            # 局部面板推送到已有全库基线的连接器时，只刷新同步时间戳与面板指纹，不动全库基线指针
+            db_conn.execute(
+                """
+                UPDATE biobank_connectors
+                SET mapping_profile_json = ?,
+                    last_sync_status = 'completed',
+                    last_sync_at = ?,
+                    last_checked_at = ?,
+                    last_error = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(mapping_profile, ensure_ascii=False),
+                    now_iso,
+                    now_iso,
+                    datetime.now().isoformat(),
+                    connector_id,
+                ),
+            )
+        else:
+            db_conn.execute(
+                """
+                UPDATE biobank_connectors
+                SET target_type = 'matching_assays',
+                    mapping_profile_json = ?,
+                    auto_sync_sheet_id = ?,
+                    last_sync_status = 'completed',
+                    last_sync_at = ?,
+                    last_checked_at = ?,
+                    last_fingerprint = ?,
+                    last_change_status = 'synced',
+                    last_changed_at = ?,
+                    last_error = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(mapping_profile, ensure_ascii=False),
+                    effective_sheet_id,
+                    now_iso,
+                    now_iso,
+                    fingerprint,
+                    now_iso,
+                    datetime.now().isoformat(),
+                    connector_id,
+                ),
+            )
         db_conn.commit()
     finally:
         db_conn.close()
@@ -1036,12 +1376,16 @@ def _build_allowed_matching_sheets(
     clean_detail: str,
     clean_matrix: str,
     genus_index: Mapping[str, Any],
+    *,
+    clean_summary: str = MATCHING_SUMMARY_SHEET_NAME,
 ) -> set[str]:
     allowed: set[str] = {
         clean_detail,
         clean_matrix,
+        clean_summary,
         MATCHING_DETAIL_SHEET_NAME,
         MATCHING_MATRIX_SHEET_NAME,
+        MATCHING_SUMMARY_SHEET_NAME,
         "Sheet1",
         "sheet1",
         "工作表1",
@@ -1050,13 +1394,17 @@ def _build_allowed_matching_sheets(
     for group in tables.get("groups", []):
         allowed.add(str(group["detail_sheet_name"]))
         allowed.add(str(group["matrix_sheet_name"]))
+        allowed.add(str(group["summary_sheet_name"]))
     for prefix, _label in genus_index["bacteria_code_to_meta"].values():
         d_name, m_name = format_species_sheet_names(prefix)
+        s_name = format_species_summary_sheet_name(prefix)
         allowed.add(d_name)
         allowed.add(m_name)
+        allowed.add(s_name)
     d_un, m_un = format_species_sheet_names("未分类")
     allowed.add(d_un)
     allowed.add(m_un)
+    allowed.add(format_species_summary_sheet_name("未分类"))
     return allowed
 
 
@@ -1064,12 +1412,21 @@ def _is_candidate_remote_detail_sheet(title: str) -> bool:
     clean = (title or "").strip()
     if not clean:
         return False
-    if is_summary_sheet_title(clean) or is_matching_matrix_sheet_title(clean):
+    if is_summary_sheet_title(clean) or is_matching_summary_sheet_title(clean) or is_matching_matrix_sheet_title(clean):
         return False
     return clean.lower() not in _EMPTY_DEFAULT_SHEET_TITLES
 
 
-def _collect_remote_detail_snapshots(
+def _is_candidate_remote_matching_sheet(title: str) -> bool:
+    clean = (title or "").strip()
+    if not clean:
+        return False
+    if clean.lower() in _EMPTY_DEFAULT_SHEET_TITLES or is_summary_sheet_title(clean):
+        return False
+    return True
+
+
+def _collect_remote_snapshots(
     db: Any,
     connector_id: str,
     connector: Mapping[str, Any],
@@ -1078,34 +1435,56 @@ def _collect_remote_detail_snapshots(
     existing_titles: Sequence[str],
     candidate_max_rows: int,
     candidate_max_cols: int,
-) -> Tuple[Dict[str, Dict[str, Any]], List[str], List[Dict[str, Any]]]:
-    """读取远端所有配型明细表并归一化合并，返回 (prefetched_lives, 明细表名列表, merged_normalized)。"""
-    from .sync_pipeline import _assign_dated_external_row_keys, _normalize_assay_long_rows
+) -> Tuple[Dict[str, Dict[str, Any]], List[str], List[Dict[str, Any]], List[str], List[Dict[str, Any]]]:
+    """统一单次预读远端工作表快照，分别提取明细表组与矩阵表组规范化行供冲突校验及差量写入复用。"""
+    from .sync_pipeline import (
+        _assign_dated_external_row_keys,
+        _normalize_assay_long_rows,
+        _normalize_matching_matrix_datasets,
+    )
 
     prefetched: Dict[str, Dict[str, Any]] = {}
     detail_titles: List[str] = []
-    merged_normalized: List[Dict[str, Any]] = []
+    detail_normalized: List[Dict[str, Any]] = []
+    matrix_titles: List[str] = []
+    matrix_sheets_info: List[Dict[str, Any]] = []
+
     mapping_profile = dict(connector.get("mapping_profile") or {})
     col_mapping = mapping_profile.get("columns") if isinstance(mapping_profile.get("columns"), dict) else None
 
     for title in existing_titles:
-        if not _is_candidate_remote_detail_sheet(title):
+        if not _is_candidate_remote_matching_sheet(title):
             continue
         live = db.read_sheet_live(title, max_rows=candidate_max_rows, max_cols=candidate_max_cols)
         prefetched[title] = live
         headers = [str(h or "") for h in (live.get("headers") or [])]
-        if not is_matching_detail_sheet(title, headers):
-            continue
         fmt_grid = live.get("formatted_grid") or live.get("raw_grid") or []
         rows = [list(r) for r in fmt_grid[1:]] if len(fmt_grid) > 1 else []
-        detail_titles.append(title)
-        if not rows:
+        if is_matching_summary_sheet_title(title):
             continue
-        dataset = TabularDataset(headers=headers, rows=rows, source_label=title)
-        merged_normalized.extend(_normalize_assay_long_rows(dataset, col_mapping, connector_id, panel_id))
+        if is_matching_matrix_grid(title, headers):
+            matrix_titles.append(title)
+            if rows:
+                matrix_sheets_info.append({"title": title, "headers": headers, "rows": rows})
+            continue
+        if is_matching_detail_sheet(title, headers):
+            detail_titles.append(title)
+            if rows:
+                dataset = TabularDataset(headers=headers, rows=rows, source_label=title)
+                detail_normalized.extend(_normalize_assay_long_rows(dataset, col_mapping, connector_id, panel_id))
 
-    _assign_dated_external_row_keys(merged_normalized)
-    return prefetched, detail_titles, merged_normalized
+    _assign_dated_external_row_keys(detail_normalized)
+    matrix_normalized, _counts, _unparsed = (
+        _normalize_matching_matrix_datasets(
+            matrix_sheets_info,
+            col_mapping,
+            panel_id or connector_id,
+            panel_id,
+        )
+        if matrix_sheets_info
+        else ([], {}, 0)
+    )
+    return prefetched, detail_titles, detail_normalized, matrix_titles, matrix_normalized
 
 
 def _check_remote_conflict_multi(
@@ -1114,14 +1493,13 @@ def _check_remote_conflict_multi(
     connector: Mapping[str, Any],
     *,
     panel_id: Optional[str],
-    local_fingerprint: str,
-    local_row_count: int,
+    tables: Mapping[str, Any],
     existing_titles: Sequence[str],
     max_rows: int,
     max_cols: int,
     local_panel_name: str = "",
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
-    prefetched, detail_titles, merged_normalized = _collect_remote_detail_snapshots(
+    prefetched, detail_titles, detail_normalized, matrix_titles, matrix_normalized = _collect_remote_snapshots(
         db,
         connector_id,
         connector,
@@ -1130,20 +1508,38 @@ def _check_remote_conflict_multi(
         candidate_max_rows=max_rows,
         candidate_max_cols=max_cols,
     )
-    remote_count = len(merged_normalized)
+    local_row_count = int(tables.get("assay_count") or 0)
+    has_summary_sheets = any(is_matching_summary_sheet_title(t) for t in existing_titles)
+    use_matrix_baseline = bool(matrix_titles) and (has_summary_sheets or not detail_titles)
+    active_normalized = matrix_normalized if use_matrix_baseline else detail_normalized
+    active_titles = matrix_titles if use_matrix_baseline else detail_titles
+    local_fingerprint = str(
+        tables.get("matrix_fingerprint")
+        if use_matrix_baseline
+        else tables.get("detail_fingerprint") or ""
+    )
+
+    remote_count = len(active_normalized)
     if remote_count == 0:
         return None, prefetched
 
-    sheet_label = "、".join(detail_titles) if detail_titles else MATCHING_DETAIL_SHEET_NAME
-
-    # 远端表里混入了其它实验的数据：本次推送按当前实验整表重写，会把这些行覆盖掉，必须先提示
+    sheet_label = "、".join(active_titles) if active_titles else MATCHING_MATRIX_SHEET_NAME
     target_panel = (local_panel_name or "").strip()
-    if target_panel:
+    mapping_profile = dict(connector.get("mapping_profile") or {})
+    scoped_panel = str(panel_id or "").strip()
+
+    if scoped_panel:
         other_panels: Dict[str, int] = {}
-        for row in merged_normalized:
-            ref_panel = str(row.get("panel_name") or "").strip()
-            if ref_panel and ref_panel != target_panel:
-                other_panels[ref_panel] = other_panels.get(ref_panel, 0) + 1
+        if detail_normalized and target_panel:
+            for row in detail_normalized:
+                ref_panel = str(row.get("panel_name") or "").strip()
+                if ref_panel and ref_panel != target_panel:
+                    other_panels[ref_panel] = other_panels.get(ref_panel, 0) + 1
+        last_pushed_panel = str(mapping_profile.get("last_pushed_panel_id") or "").strip()
+        if not other_panels and last_pushed_panel and last_pushed_panel != scoped_panel:
+            last_panel_label = str(mapping_profile.get("last_pushed_panel_name") or "").strip() or f"面板:{last_pushed_panel}"
+            other_panels[last_panel_label] = remote_count
+
         if other_panels:
             other_count = sum(other_panels.values())
             names = "、".join(list(other_panels.keys())[:5])
@@ -1156,21 +1552,29 @@ def _check_remote_conflict_multi(
                     "conflict_scope": "other_panel",
                     "connector_id": connector_id,
                     "detail_sheet_name": sheet_label,
-                    "detail_sheet_names": detail_titles,
+                    "detail_sheet_names": active_titles,
                     "remote_row_count": remote_count,
                     "local_row_count": local_row_count,
                     "other_panel_count": other_count,
                     "other_panel_names": list(other_panels.keys())[:20],
                     "message": (
                         f"远端「{sheet_label}」中还有其它实验的数据（{other_count} 条，涉及：{names}）。"
-                        f"本次推送会用「{target_panel}」的数据重写整张表并覆盖这些行，请先确认。"
+                        f"本次推送会用「{target_panel or scoped_panel}」的数据重写整张表并覆盖这些行，请先确认。"
                     ),
                 },
                 prefetched,
             )
 
-    remote_fp = compute_normalized_fingerprint(merged_normalized, target_type="matching_assays")
-    baseline_fp = str(connector.get("last_fingerprint") or "").strip()
+    remote_fp = compute_normalized_fingerprint(active_normalized, target_type="matching_assays")
+    if scoped_panel:
+        panel_fps = mapping_profile.get("panel_fingerprints")
+        baseline_fp = (
+            str(panel_fps.get(scoped_panel) or "").strip()
+            if isinstance(panel_fps, Mapping)
+            else ""
+        )
+    else:
+        baseline_fp = str(connector.get("last_fingerprint") or "").strip()
     if remote_fp != local_fingerprint and (not baseline_fp or remote_fp != baseline_fp):
         return (
             {
@@ -1181,7 +1585,7 @@ def _check_remote_conflict_multi(
                 "conflict_scope": "remote_newer",
                 "connector_id": connector_id,
                 "detail_sheet_name": sheet_label,
-                "detail_sheet_names": detail_titles,
+                "detail_sheet_names": active_titles,
                 "remote_row_count": remote_count,
                 "local_row_count": local_row_count,
                 "remote_fingerprint": remote_fp,
@@ -1206,11 +1610,11 @@ def _is_stale_managed_sheet(
 ) -> bool:
     if title in target_titles:
         return False
-    if title in {MATCHING_DETAIL_SHEET_NAME, MATCHING_MATRIX_SHEET_NAME}:
+    if title in {MATCHING_DETAIL_SHEET_NAME, MATCHING_MATRIX_SHEET_NAME, MATCHING_SUMMARY_SHEET_NAME}:
         return True
     if title not in allowed_titles:
         return False
-    if title.endswith(MATCHING_MATRIX_SUFFIX):
+    if title.endswith(MATCHING_MATRIX_SUFFIX) or title.endswith(MATCHING_SUMMARY_SUFFIX):
         return True
     if title.endswith(MATCHING_DETAIL_SUFFIX):
         live = prefetched.get(title)
@@ -1273,6 +1677,8 @@ def _push_local_workbook(
     effective_sheet_id: str,
     split_by_species: bool,
     sync_matrix_sheet: bool,
+    export_mode: str,
+    include_negatives: bool,
     tables: Dict[str, Any],
     fingerprint: str,
 ) -> Dict[str, Any]:
@@ -1288,6 +1694,8 @@ def _push_local_workbook(
         panel_id=panel_id,
         include_existing_data=True,
         split_by_species=split_by_species,
+        export_mode=export_mode,
+        include_negatives=include_negatives,
     )
     target.write_bytes(xlsx_bytes)
     run_id = _record_push_audit_and_connector_state(
@@ -1298,34 +1706,53 @@ def _push_local_workbook(
         tables=tables,
         fingerprint=fingerprint,
     )
-    detail_names = [str(g["detail_sheet_name"]) for g in tables["groups"]]
-    matrix_names = [str(g["matrix_sheet_name"]) for g in tables["groups"]] if sync_matrix_sheet else []
-    total_cells = sum(len(row) for row in tables["detail_rows"]) + len(tables["detail_headers"]) * max(
-        1, len(tables["groups"])
+    detail_names = (
+        [str(g["detail_sheet_name"]) for g in tables["groups"]]
+        if export_mode == EXPORT_MODE_ARCHIVE_FULL
+        else []
     )
+    summary_names = [str(g["summary_sheet_name"]) for g in tables["groups"]]
+    matrix_names = [str(g["matrix_sheet_name"]) for g in tables["groups"]] if sync_matrix_sheet else []
+    if export_mode == EXPORT_MODE_COMPACT_MATRIX:
+        total_cells = sum(
+            sum(len(r) for r in g["matrix_rows"])
+            + len(g["matrix_headers"])
+            + sum(len(r) for r in g["summary_rows"])
+            + len(g["summary_headers"])
+            for g in tables["groups"]
+        )
+    else:
+        total_cells = sum(len(row) for row in tables["detail_rows"]) + len(tables["detail_headers"]) * max(
+            1, len(tables["groups"])
+        )
     return {
         "ok": True,
         "verified": True,
         "conflict": False,
         "connector_id": connector_id,
         "run_id": run_id,
+        "export_mode": export_mode,
         "split_by_species": split_by_species,
         "detail_sheet_name": effective_sheet_id,
         "matrix_sheet_name": matrix_names[0] if matrix_names else None,
-        "detail_sheet_names": detail_names,
+        "detail_sheet_names": detail_names or summary_names,
+        "summary_sheet_names": summary_names,
         "matrix_sheet_names": matrix_names,
         "sheet_groups": [
             {
                 "group_code": g["group_code"],
                 "group_label": g["group_label"],
                 "detail_sheet_name": g["detail_sheet_name"],
+                "summary_sheet_name": g["summary_sheet_name"],
                 "matrix_sheet_name": g["matrix_sheet_name"] if sync_matrix_sheet else None,
                 "assay_count": g["assay_count"],
+                "summary_count": g["summary_count"],
             }
             for g in tables["groups"]
         ],
         "removed_legacy_sheets": [],
         "pushed_assay_count": tables["assay_count"],
+        "summary_count": tables.get("summary_count", 0),
         "matrix_phages": tables["matrix_phages"],
         "matrix_hosts": tables["matrix_hosts"],
         "updated_cells": total_cells,
@@ -1360,6 +1787,93 @@ def _build_remote_push_summary_message(
     return f"已同步 {assay_count} 条配型{group_hint}：增量写入 {updated_cells} 格，{'、'.join(extra_parts)}。"
 
 
+def _sync_single_remote_sheet(
+    db: Any,
+    sheet_name: str,
+    headers: List[str],
+    rows: List[List[str]],
+    *,
+    prefetched: Mapping[str, Dict[str, Any]],
+    freeze_cols: int,
+    min_rows_pad: int,
+    min_cols_pad: int,
+    reuse_empty_default: bool,
+) -> Tuple[Dict[str, int], bool]:
+    existed_before = sheet_name in prefetched
+    _ensure_remote_sheet(
+        db,
+        sheet_name,
+        min_rows=len(rows) + min_rows_pad,
+        min_cols=len(headers) + min_cols_pad,
+        reuse_empty_default=reuse_empty_default and not existed_before,
+    )
+    stats = _sync_sheet_grid_diff(
+        db,
+        sheet_name,
+        headers,
+        rows,
+        freeze_rows=1,
+        freeze_cols=freeze_cols,
+        prefetched_live=prefetched.get(sheet_name),
+    )
+    mutated = stats["updated_cells"] > 0 or stats["cleared_ranges"] > 0 or not existed_before
+    return stats, mutated
+
+
+def _verify_pushed_groups(
+    db: Any,
+    groups: Sequence[Mapping[str, Any]],
+    *,
+    prefetched: Mapping[str, Dict[str, Any]],
+    changed_sheets: set[str],
+    export_mode: str,
+    sync_matrix_sheet: bool,
+    removed_legacy_sheets: Sequence[str] = (),
+) -> bool:
+    if removed_legacy_sheets:
+        live_titles = {str(s.get("title") or "").strip() for s in db.list_sheets_live()}
+        for old_title in removed_legacy_sheets:
+            if old_title in live_titles:
+                old_live = db.read_sheet_live(old_title, max_rows=5, max_cols=10)
+                if int(old_live.get("non_empty_rows") or 0) > 0:
+                    return False
+
+    targets_to_verify: List[Tuple[str, List[str], List[List[str]]]] = []
+    for group in groups:
+        if export_mode == EXPORT_MODE_COMPACT_MATRIX:
+            if sync_matrix_sheet:
+                targets_to_verify.append(
+                    (str(group["matrix_sheet_name"]), list(group["matrix_headers"]), list(group["matrix_rows"]))
+                )
+            targets_to_verify.append(
+                (str(group["summary_sheet_name"]), list(group["summary_headers"]), list(group["summary_rows"]))
+            )
+        else:
+            targets_to_verify.append(
+                (str(group["detail_sheet_name"]), list(group["detail_headers"]), list(group["detail_rows"]))
+            )
+
+    for sheet_title, expected_headers, expected_rows in targets_to_verify:
+        live_back = (
+            prefetched[sheet_title]
+            if sheet_title not in changed_sheets and sheet_title in prefetched
+            else db.read_sheet_live(
+                sheet_title,
+                max_rows=max(20, len(expected_rows) + 5),
+                max_cols=max(40, len(expected_headers) + 10),
+            )
+        )
+        ok_sheet = (
+            list(live_back.get("headers") or [])[: len(expected_headers)] == expected_headers
+            and int(live_back.get("non_empty_rows") or 0) == len(expected_rows) + 1
+            and int(live_back.get("non_empty_cols") or 0) <= len(expected_headers)
+            and int(live_back.get("used_cols") or 0) <= len(expected_headers)
+        )
+        if not ok_sheet:
+            return False
+    return True
+
+
 def _sync_remote_groups_and_verify(
     db: Any,
     *,
@@ -1367,67 +1881,104 @@ def _sync_remote_groups_and_verify(
     prefetched: Mapping[str, Dict[str, Any]],
     sync_matrix_sheet: bool,
     split_by_species: bool,
+    export_mode: str = EXPORT_MODE_COMPACT_MATRIX,
+    allow_stale_cleanup: bool = True,
     allowed_titles: set[str],
     verify_after_write: bool,
 ) -> Tuple[Dict[str, int], Dict[str, int], List[str], bool]:
     detail_totals = {"updated_cells": 0, "skipped_unchanged_cells": 0, "cleared_ranges": 0}
     matrix_totals = {"updated_cells": 0, "skipped_unchanged_cells": 0, "cleared_ranges": 0}
-    changed_detail_sheets: set[str] = set()
+    changed_sheets: set[str] = set()
     target_titles: set[str] = set()
 
+    if hasattr(db, "mark_pre_mutation_state"):
+        db.mark_pre_mutation_state()
+
     for idx, group in enumerate(groups):
-        d_title = str(group["detail_sheet_name"])
         m_title = str(group["matrix_sheet_name"])
+        m_headers = list(group["matrix_headers"])
+        m_rows = list(group["matrix_rows"])
+
+        if export_mode == EXPORT_MODE_COMPACT_MATRIX:
+            if sync_matrix_sheet:
+                target_titles.add(m_title)
+                m_stats, m_mut = _sync_single_remote_sheet(
+                    db,
+                    m_title,
+                    m_headers,
+                    m_rows,
+                    prefetched=prefetched,
+                    freeze_cols=1,
+                    min_rows_pad=30,
+                    min_cols_pad=8,
+                    reuse_empty_default=(idx == 0),
+                )
+                for k in matrix_totals:
+                    matrix_totals[k] += m_stats[k]
+                if m_mut:
+                    changed_sheets.add(m_title)
+
+            s_title = str(group["summary_sheet_name"])
+            s_headers = list(group["summary_headers"])
+            s_rows = list(group["summary_rows"])
+            target_titles.add(s_title)
+            s_stats, s_mut = _sync_single_remote_sheet(
+                db,
+                s_title,
+                s_headers,
+                s_rows,
+                prefetched=prefetched,
+                freeze_cols=0,
+                min_rows_pad=40,
+                min_cols_pad=4,
+                reuse_empty_default=(idx == 0 and not sync_matrix_sheet),
+            )
+            for k in detail_totals:
+                detail_totals[k] += s_stats[k]
+            if s_mut:
+                changed_sheets.add(s_title)
+            continue
+
+        d_title = str(group["detail_sheet_name"])
         d_headers = list(group["detail_headers"])
         d_rows = list(group["detail_rows"])
         target_titles.add(d_title)
-
-        existed_before = d_title in prefetched
-        _ensure_remote_sheet(
-            db,
-            d_title,
-            min_rows=len(d_rows) + 60,
-            min_cols=len(d_headers) + 4,
-            reuse_empty_default=(idx == 0 and not existed_before),
-        )
-        d_stats = _sync_sheet_grid_diff(
+        d_stats, d_mut = _sync_single_remote_sheet(
             db,
             d_title,
             d_headers,
             d_rows,
-            freeze_rows=1,
+            prefetched=prefetched,
             freeze_cols=0,
-            prefetched_live=prefetched.get(d_title),
+            min_rows_pad=60,
+            min_cols_pad=4,
+            reuse_empty_default=(idx == 0),
         )
         for k in detail_totals:
             detail_totals[k] += d_stats[k]
-        if d_stats["updated_cells"] > 0 or d_stats["cleared_ranges"] > 0 or not existed_before:
-            changed_detail_sheets.add(d_title)
+        if d_mut:
+            changed_sheets.add(d_title)
 
         if sync_matrix_sheet:
             target_titles.add(m_title)
-            m_headers = list(group["matrix_headers"])
-            m_rows = list(group["matrix_rows"])
-            _ensure_remote_sheet(
-                db,
-                m_title,
-                min_rows=len(m_rows) + 30,
-                min_cols=len(m_headers) + 8,
-                reuse_empty_default=False,
-            )
-            m_stats = _sync_sheet_grid_diff(
+            m_stats, m_mut = _sync_single_remote_sheet(
                 db,
                 m_title,
                 m_headers,
                 m_rows,
-                freeze_rows=1,
+                prefetched=prefetched,
                 freeze_cols=1,
+                min_rows_pad=30,
+                min_cols_pad=8,
+                reuse_empty_default=False,
             )
             for k in matrix_totals:
                 matrix_totals[k] += m_stats[k]
+            if m_mut:
+                changed_sheets.add(m_title)
 
     removed_sheets: List[str] = []
-    if split_by_species:
+    if split_by_species and allow_stale_cleanup:
         removed_sheets = _cleanup_stale_matching_sheets(
             db,
             target_titles=target_titles,
@@ -1447,24 +1998,15 @@ def _sync_remote_groups_and_verify(
 
     verified = False
     if verify_after_write:
-        all_ok = True
-        for group in groups:
-            d_title = str(group["detail_sheet_name"])
-            d_headers = list(group["detail_headers"])
-            d_rows = list(group["detail_rows"])
-            live_back = (
-                prefetched[d_title]
-                if d_title not in changed_detail_sheets and d_title in prefetched
-                else db.read_sheet_live(d_title, max_rows=max(20, len(d_rows) + 5))
-            )
-            ok_sheet = (
-                list(live_back.get("headers") or [])[: len(d_headers)] == d_headers
-                and int(live_back.get("non_empty_rows") or 0) == len(d_rows) + 1
-            )
-            if not ok_sheet:
-                all_ok = False
-                break
-        verified = all_ok
+        verified = _verify_pushed_groups(
+            db,
+            groups,
+            prefetched=prefetched,
+            changed_sheets=changed_sheets,
+            export_mode=export_mode,
+            sync_matrix_sheet=sync_matrix_sheet,
+            removed_legacy_sheets=removed_sheets,
+        )
 
     return detail_totals, matrix_totals, removed_sheets, verified
 
@@ -1476,18 +2018,26 @@ def push_matching_to_remote(
     panel_id: Optional[str] = None,
     detail_sheet_name: str = MATCHING_DETAIL_SHEET_NAME,
     matrix_sheet_name: str = MATCHING_MATRIX_SHEET_NAME,
+    summary_sheet_name: str = MATCHING_SUMMARY_SHEET_NAME,
     sync_matrix_sheet: bool = True,
     verify_after_write: bool = True,
     force_overwrite: bool = False,
     split_by_species: bool = True,
+    export_mode: str = EXPORT_MODE_COMPACT_MATRIX,
+    include_negatives: bool = False,
     session_factory: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
-    """推送本地配型工作簿至远端（默认按种属分离明细与矩阵；先跨全表校对指纹，再单元格级增量写入）。"""
+    """推送本地配型工作簿至远端；默认矩阵主导+紧凑汇总模式（compact_matrix），支持局部实验与全量归档。"""
+    clean_mode = (export_mode or EXPORT_MODE_COMPACT_MATRIX).strip().lower()
+    if clean_mode not in {EXPORT_MODE_COMPACT_MATRIX, EXPORT_MODE_ARCHIVE_FULL}:
+        raise ValueError(f"不支持的配型推送模式: {export_mode}")
+
     connector = pipeline.get_connector(connector_id)
     plugin_id = str(connector.get("plugin_id") or "")
     config = dict(connector.get("config") or {})
     clean_detail = detail_sheet_name.strip() or MATCHING_DETAIL_SHEET_NAME
     clean_matrix = matrix_sheet_name.strip() or MATCHING_MATRIX_SHEET_NAME
+    clean_summary = summary_sheet_name.strip() or MATCHING_SUMMARY_SHEET_NAME
 
     tables = build_matching_export_tables(
         pipeline.db_path,
@@ -1495,13 +2045,21 @@ def push_matching_to_remote(
         include_existing_data=True,
         scope=panel_id or connector_id,
         split_by_species=split_by_species,
+        export_mode=clean_mode,
+        include_negatives=include_negatives,
     )
     if not split_by_species and tables["groups"]:
         tables["groups"][0]["detail_sheet_name"] = clean_detail
         tables["groups"][0]["matrix_sheet_name"] = clean_matrix
+        tables["groups"][0]["summary_sheet_name"] = clean_summary
 
-    effective_sheet_id = ALL_MATCHING_SHEETS_ID if split_by_species else clean_detail
-    fingerprint = compute_normalized_fingerprint(tables["normalized_rows"], target_type="matching_assays")
+    primary_single = clean_matrix if clean_mode == EXPORT_MODE_COMPACT_MATRIX else clean_detail
+    effective_sheet_id = ALL_MATCHING_SHEETS_ID if split_by_species else primary_single
+    fingerprint = str(
+        tables["matrix_fingerprint"]
+        if clean_mode == EXPORT_MODE_COMPACT_MATRIX
+        else tables["detail_fingerprint"]
+    )
 
     if plugin_id == "local_file_sync":
         return _push_local_workbook(
@@ -1512,6 +2070,8 @@ def push_matching_to_remote(
             effective_sheet_id=effective_sheet_id,
             split_by_species=split_by_species,
             sync_matrix_sheet=sync_matrix_sheet,
+            export_mode=clean_mode,
+            include_negatives=include_negatives,
             tables=tables,
             fingerprint=fingerprint,
         )
@@ -1531,7 +2091,13 @@ def push_matching_to_remote(
                 "message": "尚未完成腾讯文档扫码登录或会话已过期，请先扫码登录。",
             }
 
-    allowed = _build_allowed_matching_sheets(tables, clean_detail, clean_matrix, tables["genus_index"])
+    allowed = _build_allowed_matching_sheets(
+        tables,
+        clean_detail,
+        clean_matrix,
+        tables["genus_index"],
+        clean_summary=clean_summary,
+    )
     ctx_cm = (
         session_factory(config, allowed_sheet_names=allowed, browser_connector=browser_conn)
         if session_factory is not None
@@ -1546,7 +2112,7 @@ def push_matching_to_remote(
     with (ctx_cm if hasattr(ctx_cm, "__enter__") else nullcontext(ctx_cm)) as db:
         existing_titles = [str(s.get("title") or "").strip() for s in db.list_sheets_live()]
         max_rows = max(len(tables["detail_rows"]) + 200, 1000)
-        max_cols = max(40, len(tables["detail_headers"]) + 10)
+        max_cols = max(40, tables["matrix_hosts"] + 10, len(tables["detail_headers"]) + 10)
         prefetched: Dict[str, Dict[str, Any]] = {}
         if not force_overwrite:
             local_panel_name = ""
@@ -1558,8 +2124,7 @@ def push_matching_to_remote(
                 connector_id,
                 connector,
                 panel_id=panel_id,
-                local_fingerprint=fingerprint,
-                local_row_count=int(tables["assay_count"]),
+                tables=tables,
                 existing_titles=existing_titles,
                 max_rows=max_rows,
                 max_cols=max_cols,
@@ -1568,12 +2133,19 @@ def push_matching_to_remote(
             if conflict_res is not None:
                 return conflict_res
 
+        connector_profile = dict(connector.get("mapping_profile") or {})
+        allow_cleanup = not (
+            bool(panel_id and str(panel_id).strip())
+            and str(connector_profile.get("scope_mode") or "").strip() == "global"
+        )
         detail_stats, matrix_stats, removed_sheets, verified = _sync_remote_groups_and_verify(
             db,
             groups=tables["groups"],
             prefetched=prefetched,
             sync_matrix_sheet=sync_matrix_sheet,
             split_by_species=split_by_species,
+            export_mode=clean_mode,
+            allow_stale_cleanup=allow_cleanup,
             allowed_titles=allowed,
             verify_after_write=verify_after_write,
         )
@@ -1596,7 +2168,12 @@ def push_matching_to_remote(
     updated_cells = detail_stats["updated_cells"] + matrix_stats["updated_cells"]
     skipped_unchanged = detail_stats["skipped_unchanged_cells"] + matrix_stats["skipped_unchanged_cells"]
     cleared_ranges = detail_stats["cleared_ranges"] + matrix_stats["cleared_ranges"]
-    detail_names = [str(g["detail_sheet_name"]) for g in tables["groups"]]
+    detail_names = (
+        [str(g["detail_sheet_name"]) for g in tables["groups"]]
+        if clean_mode == EXPORT_MODE_ARCHIVE_FULL
+        else []
+    )
+    summary_names = [str(g["summary_sheet_name"]) for g in tables["groups"]]
     matrix_names = [str(g["matrix_sheet_name"]) for g in tables["groups"]] if sync_matrix_sheet else []
     return {
         "ok": True,
@@ -1604,23 +2181,28 @@ def push_matching_to_remote(
         "conflict": False,
         "connector_id": connector_id,
         "run_id": run_id,
+        "export_mode": clean_mode,
         "split_by_species": split_by_species,
         "detail_sheet_name": effective_sheet_id,
         "matrix_sheet_name": matrix_names[0] if matrix_names else None,
-        "detail_sheet_names": detail_names,
+        "detail_sheet_names": detail_names or summary_names,
+        "summary_sheet_names": summary_names,
         "matrix_sheet_names": matrix_names,
         "sheet_groups": [
             {
                 "group_code": g["group_code"],
                 "group_label": g["group_label"],
                 "detail_sheet_name": g["detail_sheet_name"],
+                "summary_sheet_name": g["summary_sheet_name"],
                 "matrix_sheet_name": g["matrix_sheet_name"] if sync_matrix_sheet else None,
                 "assay_count": g["assay_count"],
+                "summary_count": g["summary_count"],
             }
             for g in tables["groups"]
         ],
         "removed_legacy_sheets": removed_sheets,
         "pushed_assay_count": tables["assay_count"],
+        "summary_count": tables.get("summary_count", 0),
         "matrix_phages": tables["matrix_phages"],
         "matrix_hosts": tables["matrix_hosts"],
         "updated_cells": updated_cells,
@@ -1670,9 +2252,9 @@ def _ensure_local_workbook_matching_columns(
     connector_id: str,
     config: Mapping[str, Any],
 ) -> Dict[str, Any]:
-    file_path_str = str(config.get("file_path") or "").strip()
+    file_path_str = str(config.get("path") or config.get("file_path") or "").strip()
     if not file_path_str:
-        raise ValueError("本地文件同步连接器缺少 file_path 配置")
+        raise ValueError("本地文件同步连接器缺少 path 配置")
     target_path = Path(file_path_str)
     if not target_path.exists():
         raise FileNotFoundError(f"本地同步工作簿不存在: {target_path}")
@@ -1726,6 +2308,7 @@ def _ensure_local_workbook_matching_columns(
         "updated_sheets": updated_sheets,
         "skipped_sheets": skipped_sheets,
         "added_cells": total_added,
+        "total_added_columns": total_added,
         "message": msg,
     }
 
@@ -1848,5 +2431,6 @@ def ensure_remote_matching_columns(
         "updated_sheets": updated_sheets,
         "skipped_sheets": skipped_sheets,
         "added_cells": total_added,
+        "total_added_columns": total_added,
         "message": message,
     }

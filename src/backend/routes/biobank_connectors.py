@@ -204,6 +204,8 @@ class PushMatchingRequest(BaseModel):
     verify_after_write: bool = True
     force_overwrite: bool = False
     split_by_species: bool = True
+    export_mode: str = "compact_matrix"
+    include_negatives: bool = False
 
 
 # ─── 插件市场与生命周期端点 ───────────────────────────────────
@@ -790,8 +792,10 @@ async def download_matching_online_template(
     panel_id: Optional[str] = Query(None),
     include_data: bool = Query(True),
     split_by_species: bool = Query(True),
+    export_mode: str = Query("compact_matrix"),
+    include_negatives: bool = Query(False),
 ) -> Response:
-    """导出含种属分离「<属码>-明细 + <属码>-矩阵」工作表的标准 .xlsx，用于新建在线配型表格。"""
+    """导出标准化配型在线工作簿 `.xlsx`（默认矩阵主导+紧凑汇总，支持 `archive_full` 全量历史明细归档）。"""
     pipeline = _get_sync_pipeline()
     try:
         xlsx_bytes = await run_in_threadpool(
@@ -800,8 +804,14 @@ async def download_matching_online_template(
             panel_id=panel_id,
             include_existing_data=include_data,
             split_by_species=split_by_species,
+            export_mode=export_mode,
+            include_negatives=include_negatives,
         )
-        suffix = "template" if not include_data else "sync_workbook"
+        suffix = (
+            "template"
+            if not include_data
+            else ("archive_full" if export_mode == "archive_full" else "sync_workbook")
+        )
         return Response(
             content=xlsx_bytes,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -820,7 +830,7 @@ async def push_matching_to_connector(
     req: Optional[PushMatchingRequest] = None,
     x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
 ) -> Dict[str, Any]:
-    """将本地配型测定工作簿（默认按种属分表）推送至远端共享表格。"""
+    """将本地配型测定工作簿（默认矩阵主导+紧凑汇总）推送至远端共享表格。"""
     pipeline = _get_sync_pipeline()
     payload = req or PushMatchingRequest()
     try:
@@ -835,6 +845,8 @@ async def push_matching_to_connector(
             verify_after_write=payload.verify_after_write,
             force_overwrite=payload.force_overwrite,
             split_by_species=payload.split_by_species,
+            export_mode=payload.export_mode,
+            include_negatives=payload.include_negatives,
         )
         if res.get("ok"):
             await notify_biobank_sync_updated(

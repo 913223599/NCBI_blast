@@ -182,8 +182,21 @@ def _init_strain_tables(conn: sqlite3.Connection) -> None:
         ("is_verified", "INTEGER DEFAULT 1"),
         ("plate_id", "TEXT"),
         ("well_label", "TEXT"),
+        ("cloud_sync_id", "TEXT"),
     ):
         _ensure_column(conn, "phage_host_assays", col_name, col_def)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS phage_assay_curves (
+            assay_id TEXT PRIMARY KEY,
+            od_curve_json TEXT,
+            auc_ratio REAL,
+            growth_inhibition_pct REAL,
+            created_at TEXT,
+            updated_at TEXT
+        )
+        """
+    )
 
     conn.execute(
         """
@@ -892,9 +905,9 @@ def _apply_phage_assay_row(
             created_at, updated_at, panel_id, phage_name, condition_json,
             replicate_index, growth_inhibition_pct, auc_ratio, od_curve_json,
             source_type, source_connector_id, external_row_key, synced_at, is_verified,
-            plate_id, well_label
+            plate_id, well_label, cloud_sync_id
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             aid,
@@ -928,6 +941,7 @@ def _apply_phage_assay_row(
             row_mapper._to_int_flag(row.get("is_verified"), 1),
             row.get("plate_id"),
             row.get("well_label"),
+            aid,
         ),
     )
 
@@ -936,8 +950,14 @@ def _apply_assay_curve_row(
     s_conn: sqlite3.Connection, _q_conn: sqlite3.Connection, _target: str, row: Dict[str, Any], deleted: bool
 ) -> None:
     aid = str(row["assay_id"])
+    has_split_curves = (
+        s_conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='phage_assay_curves'").fetchone()
+        is not None
+    )
     if deleted:
         s_conn.execute("DELETE FROM cloud_assay_curves_mirror WHERE assay_id = ?", (aid,))
+        if has_split_curves:
+            s_conn.execute("DELETE FROM phage_assay_curves WHERE assay_id = ?", (aid,))
         s_conn.execute("UPDATE phage_host_assays SET od_curve_json = NULL WHERE id = ?", (aid,))
         return
     curve_json = str(row.get("od_curve_json") or "")
@@ -956,6 +976,21 @@ def _apply_assay_curve_row(
             _ts_text(row.get("updated_at")),
         ),
     )
+    if has_split_curves:
+        s_conn.execute(
+            """
+            INSERT OR REPLACE INTO phage_assay_curves (
+                assay_id, od_curve_json, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                aid,
+                curve_json,
+                _ts_text(row.get("created_at")),
+                _ts_text(row.get("updated_at")),
+            ),
+        )
     s_conn.execute("UPDATE phage_host_assays SET od_curve_json = ? WHERE id = ?", (curve_json, aid))
 
 

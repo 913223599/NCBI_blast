@@ -31,6 +31,17 @@ SPOT_GRADE_TO_SCORE: Dict[str, int] = {
     "-": 0,
 }
 
+SCORE_TO_SPOT_GRADE: Dict[int, str] = {
+    5: "CL",
+    4: "+++",
+    3: "++",
+    2: "+",
+    1: "±",
+    0: "-",
+}
+
+_ASSAY_DATE_PREFIX_RE = re.compile(r"^\s*(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T\s].*)?$")
+
 ALLOWED_MATRIX_METRICS: Tuple[str, ...] = (
     "lysis_score",
     "eop",
@@ -53,7 +64,7 @@ class AssayStoreProtocol(Protocol):
         host_strain_id: Optional[str] = None,
         host_name: Optional[str] = None,
         source_type: Optional[str] = None,
-        limit: int = 5000,
+        limit: Optional[int] = None,
     ) -> List[Dict[str, Any]]: ...
 
     def get_record_names_by_ids(self, record_ids: Sequence[str]) -> Dict[str, str]: ...
@@ -77,6 +88,137 @@ def normalize_spot_grade_and_score(
             return cleaned_grade, SPOT_GRADE_TO_SCORE[lookup_key]
 
     return cleaned_grade, 0
+
+
+def normalize_assay_date(raw_date: Any) -> Optional[str]:
+    """规范化测定日期为 YYYY-MM-DD（剥离 00:00:00 等冗余时分秒后缀）。"""
+    text = str(raw_date or "").strip()
+    if not text:
+        return None
+    match = _ASSAY_DATE_PREFIX_RE.match(text)
+    if match:
+        year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            return f"{year:04d}-{month:02d}-{day:02d}"
+    return text
+
+
+def extract_assay_flags(assay: Mapping[str, Any]) -> Tuple[bool, bool]:
+    """提取单条测定记录的晕环 (H) 与浑浊斑 (T) 表型标记。"""
+    cond = _extract_condition_dict(assay)
+    has_halo = assay.get("halo_diameter_mm") is not None or bool(cond.get("has_halo"))
+    is_turbid = bool(cond.get("is_turbid"))
+    return has_halo, is_turbid
+
+
+def format_compact_grade(
+    spot_grade: Any,
+    lysis_score: Any = None,
+    *,
+    has_halo: bool = False,
+    is_turbid: bool = False,
+) -> str:
+    """将等级/评分与表型微标记压缩为矩阵单元格文本，如 `++(H,T)` 或 `-`。"""
+    cleaned_grade = str(spot_grade or "").strip()
+    if cleaned_grade.upper() == "CL":
+        cleaned_grade = "CL"
+    if not cleaned_grade:
+        if lysis_score is None or lysis_score == "":
+            return ""
+        try:
+            num = float(lysis_score)
+        except (TypeError, ValueError):
+            return ""
+        rounded = int(round(num))
+        if abs(num - rounded) < 1e-6 and rounded in SCORE_TO_SPOT_GRADE:
+            cleaned_grade = SCORE_TO_SPOT_GRADE[rounded]
+        else:
+            cleaned_grade = f"{num:g}"
+
+    if cleaned_grade == "-":
+        return "-"
+
+    flags: List[str] = []
+    if has_halo:
+        flags.append("H")
+    if is_turbid:
+        flags.append("T")
+    return f"{cleaned_grade}({','.join(flags)})" if flags else cleaned_grade
+
+
+_COMPACT_FLAGS_RE = re.compile(r"^(.*?)\(([^()]+)\)\s*$")
+
+
+def parse_compact_grade(raw_val: Any) -> Optional[Dict[str, Any]]:
+    """解析矩阵紧凑单元格文本（如 `++(H,T)` / `CL` / `-` / 数字评分），空白或非结果跳过。"""
+    text = "" if raw_val is None else str(raw_val).strip()
+    if not text or text.upper() in {"NA", "N/A", "NULL", "NONE"}:
+        return None
+
+    has_halo = False
+    is_turbid = False
+    core = text
+    match = _COMPACT_FLAGS_RE.match(text)
+    if match:
+        core = match.group(1).strip()
+        raw_flags = match.group(2)
+        tokens = {
+            tok.strip().upper()
+            for tok in re.split(r"[,;/|\s]+", raw_flags)
+            if tok.strip()
+        }
+        has_halo = any(t in {"H", "HALO", "晕环"} for t in tokens)
+        is_turbid = any(t in {"T", "TURBID", "混浊", "浑浊"} for t in tokens)
+
+    if not core:
+        return None
+
+    upper_core = core.upper()
+    if upper_core in SPOT_GRADE_TO_SCORE:
+        canonical = "CL" if upper_core == "CL" else core
+        score = SPOT_GRADE_TO_SCORE[upper_core]
+        if canonical == "-":
+            has_halo = False
+            is_turbid = False
+        return {
+            "spot_grade": canonical,
+            "lysis_score": score,
+            "eop": None,
+            "has_halo": has_halo,
+            "is_turbid": is_turbid,
+        }
+
+    try:
+        num = float(core)
+    except ValueError:
+        return None
+
+    if ("." in core and not core.endswith(".0")) or num > 5.0 or (0.0 < num < 1.0):
+        score = (
+            5
+            if num >= 1.0
+            else (4 if num >= 0.5 else (3 if num >= 0.1 else (2 if num >= 0.01 else (1 if num > 0 else 0))))
+        )
+        return {
+            "spot_grade": None,
+            "lysis_score": score,
+            "eop": num,
+            "has_halo": has_halo,
+            "is_turbid": is_turbid,
+        }
+
+    int_score = max(0, min(5, int(round(num))))
+    grade = SCORE_TO_SPOT_GRADE.get(int_score)
+    if grade == "-":
+        has_halo = False
+        is_turbid = False
+    return {
+        "spot_grade": grade,
+        "lysis_score": int_score,
+        "eop": None,
+        "has_halo": has_halo,
+        "is_turbid": is_turbid,
+    }
 
 
 def _extract_xy_series(
@@ -278,25 +420,12 @@ def _extract_condition_dict(assay: Mapping[str, Any]) -> Dict[str, Any]:
     return {}
 
 
-def _build_cell_meta(cell_assays: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+def _build_cell_meta(cell_assays: Sequence[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    """构造稀疏配型单元格元数据；空白未测格返回 None，降低大矩阵 JSON 体积。"""
     if not cell_assays:
-        return {
-            "count": 0,
-            "assay_ids": [],
-            "spot_grade": None,
-            "lysis_score": None,
-            "eop": None,
-            "plaque_diameter_mm": None,
-            "halo_diameter_mm": None,
-            "growth_inhibition_pct": None,
-            "auc_ratio": None,
-            "moi": None,
-            "has_od_curve": False,
-            "has_halo": False,
-            "is_turbid": False,
-            "is_verified": False,
-        }
-    latest = cell_assays[-1]
+        return None
+    consensus = resolve_pair_consensus(cell_assays)
+    latest = consensus.get("latest_row") or cell_assays[-1]
     conds = [_extract_condition_dict(a) for a in cell_assays]
     has_halo = any(
         a.get("halo_diameter_mm") is not None or bool(c.get("has_halo"))
@@ -313,9 +442,9 @@ def _build_cell_meta(cell_assays: Sequence[Mapping[str, Any]]) -> Dict[str, Any]
     return {
         "count": len(cell_assays),
         "assay_ids": [str(a["id"]) for a in cell_assays],
-        "spot_grade": latest.get("spot_grade"),
-        "lysis_score": latest.get("lysis_score"),
-        "eop": latest.get("eop"),
+        "spot_grade": consensus.get("spot_grade"),
+        "lysis_score": consensus.get("lysis_score"),
+        "eop": consensus.get("eop"),
         "plaque_diameter_mm": latest.get("plaque_diameter_mm"),
         "halo_diameter_mm": latest.get("halo_diameter_mm"),
         "growth_inhibition_pct": latest.get("growth_inhibition_pct"),
@@ -324,6 +453,8 @@ def _build_cell_meta(cell_assays: Sequence[Mapping[str, Any]]) -> Dict[str, Any]
         "has_od_curve": has_od_curve,
         "has_halo": has_halo,
         "is_turbid": is_turbid,
+        "has_conflict": bool(consensus.get("has_conflict")),
+        "latest_assay_date": consensus.get("latest_assay_date"),
         "is_verified": all(bool(a.get("is_verified", 1)) for a in cell_assays),
     }
 
@@ -335,7 +466,7 @@ def _apply_upgma_reordering(
     col_labels: List[str],
     col_groups: List[str],
     values: List[List[Any]],
-    cell_meta: List[List[Dict[str, Any]]],
+    cell_meta: List[List[Optional[Dict[str, Any]]]],
     *,
     cluster_rows: bool,
     cluster_cols: bool,
@@ -415,7 +546,7 @@ def build_matching_matrix(
     if aggregation not in ALLOWED_AGGREGATIONS:
         raise ValueError(f"不支持的复孔聚合策略: {aggregation}")
 
-    raw_assays = store.list_assays(panel_id=panel_id, limit=50000)
+    raw_assays = store.list_assays(panel_id=panel_id, limit=None)
     pid_filter = {p.strip() for p in (phage_ids or []) if p and p.strip()}
     known_species = {str(a.get("host_species") or "").strip() for a in raw_assays if str(a.get("host_species") or "").strip()}
     parsed_species = _split_species_filters(host_species, known_species=known_species)
@@ -492,10 +623,10 @@ def build_matching_matrix(
         buckets[r_idx][c_idx].append(assay)
 
     values: List[List[Any]] = []
-    cell_meta: List[List[Dict[str, Any]]] = []
+    cell_meta: List[List[Optional[Dict[str, Any]]]] = []
     for r_idx in range(len(row_ids)):
         row_vals: List[Any] = []
-        row_meta: List[Dict[str, Any]] = []
+        row_meta: List[Optional[Dict[str, Any]]] = []
         for c_idx in range(len(col_labels)):
             cell_assays = buckets[r_idx][c_idx]
             nums = [float(a[metric]) for a in cell_assays if a.get(metric) is not None]
@@ -534,6 +665,144 @@ def build_matching_matrix(
         "available_species": available_species,
         "species_genera": species_genera,
         "species_host_counts": species_host_counts,
+    }
+
+
+def _pair_row_sort_key(assay: Mapping[str, Any]) -> Tuple[int, str, str, str, str]:
+    verified = 1 if bool(assay.get("is_verified", 1)) else 0
+    norm_date = normalize_assay_date(assay.get("assay_date")) or ""
+    updated = str(assay.get("updated_at") or "")
+    created = str(assay.get("created_at") or "")
+    aid = str(assay.get("id") or "")
+    return (verified, norm_date, updated, created, aid)
+
+
+def _select_latest_batch_rows(ordered_rows: Sequence[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+    """从按核验与时间升序排列的配对记录中提取最新批次的同批复孔（同批重复孔位保留最新）。"""
+    latest = ordered_rows[-1]
+    latest_verified = 1 if bool(latest.get("is_verified", 1)) else 0
+    latest_date = normalize_assay_date(latest.get("assay_date")) or ""
+    latest_panel = str(latest.get("panel_id") or "").strip()
+    latest_plate = str(latest.get("plate_id") or "").strip()
+
+    same_batch: List[Mapping[str, Any]] = []
+    for row in ordered_rows:
+        row_verified = 1 if bool(row.get("is_verified", 1)) else 0
+        row_date = normalize_assay_date(row.get("assay_date")) or ""
+        row_panel = str(row.get("panel_id") or "").strip()
+        row_plate = str(row.get("plate_id") or "").strip()
+        if row_verified != latest_verified or row_date != latest_date or row_panel != latest_panel:
+            continue
+        if latest_plate and row_plate and row_plate != latest_plate:
+            continue
+        same_batch.append(row)
+
+    # 同批次同复孔/同孔位存在先后覆盖写入时仅留最后一条；不同复孔序号或不同点位全部保留参与均值计算
+    dedup_slots: Dict[Tuple[int, str], Mapping[str, Any]] = {}
+    for row in same_batch:
+        rep_raw = row.get("replicate_index")
+        try:
+            rep = int(rep_raw) if rep_raw is not None else 1
+        except (TypeError, ValueError):
+            rep = 1
+        well = str(row.get("well_label") or "").strip()
+        dedup_slots[(rep, well)] = row
+    return list(dedup_slots.values())
+
+
+def _pair_has_conflict(pair_assays: Sequence[Mapping[str, Any]]) -> bool:
+    if len(pair_assays) <= 1:
+        return False
+    grades: Set[str] = set()
+    polarities: Set[bool] = set()
+    for row in pair_assays:
+        grade, score = normalize_spot_grade_and_score(row.get("spot_grade"), row.get("lysis_score"))
+        eop_val = row.get("eop")
+        is_pos = score > 0 or (eop_val is not None and float(eop_val) > 0.0)
+        polarities.add(is_pos)
+        grades.add(grade if grade else f"score:{score}")
+    return len(polarities) > 1 or len(grades) > 1
+
+
+def resolve_pair_consensus(pair_assays: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """统一配对共识聚合入口：取最新已核验批次结论，并附带测定次数与复测分歧标记。"""
+    if not pair_assays:
+        return {
+            "latest_row": None,
+            "latest_batch_rows": [],
+            "spot_grade": None,
+            "lysis_score": None,
+            "eop": None,
+            "is_positive": False,
+            "assay_count": 0,
+            "has_conflict": False,
+            "has_halo": False,
+            "is_turbid": False,
+            "compact_grade": "",
+            "latest_assay_date": None,
+            "max_lysis_score": None,
+        }
+
+    ordered = sorted(pair_assays, key=_pair_row_sort_key)
+    latest_row = ordered[-1]
+    latest_batch = _select_latest_batch_rows(ordered)
+    mean_score, mean_eop = _aggregate_cell_metrics(latest_batch)
+
+    raw_grades = [str(r.get("spot_grade") or "").strip() for r in latest_batch if str(r.get("spot_grade") or "").strip()]
+    unique_grades = {("CL" if g.upper() == "CL" else g) for g in raw_grades}
+    if len(latest_batch) == 1:
+        spot_grade, lysis_score_val = normalize_spot_grade_and_score(
+            latest_row.get("spot_grade"), latest_row.get("lysis_score")
+        )
+        lysis_score: Any = lysis_score_val if latest_row.get("lysis_score") is not None or spot_grade is not None else None
+        eop_val: Optional[float] = float(latest_row["eop"]) if latest_row.get("eop") is not None else None
+    else:
+        if mean_score is not None:
+            rounded_score = int(round(mean_score))
+            lysis_score = int(mean_score) if abs(mean_score - rounded_score) < 1e-6 else round(mean_score, 4)
+        else:
+            rounded_score = 0
+            lysis_score = None
+        if len(unique_grades) == 1:
+            spot_grade = next(iter(unique_grades))
+        elif mean_score is not None:
+            spot_grade = SCORE_TO_SPOT_GRADE.get(rounded_score, latest_row.get("spot_grade"))
+        else:
+            spot_grade = latest_row.get("spot_grade")
+        eop_val = round(mean_eop, 6) if mean_eop is not None else None
+
+    flags = [extract_assay_flags(row) for row in latest_batch]
+    has_halo = any(flag[0] for flag in flags)
+    is_turbid = any(flag[1] for flag in flags)
+    is_positive = (
+        (mean_score is not None and mean_score > 0.0)
+        or (mean_eop is not None and mean_eop > 0.0)
+    )
+
+    all_scores: List[int] = []
+    for row in ordered:
+        _, row_score = normalize_spot_grade_and_score(row.get("spot_grade"), row.get("lysis_score"))
+        all_scores.append(row_score)
+
+    return {
+        "latest_row": latest_row,
+        "latest_batch_rows": latest_batch,
+        "spot_grade": spot_grade,
+        "lysis_score": lysis_score,
+        "eop": eop_val,
+        "is_positive": is_positive,
+        "assay_count": len(ordered),
+        "has_conflict": _pair_has_conflict(ordered),
+        "has_halo": has_halo,
+        "is_turbid": is_turbid,
+        "compact_grade": format_compact_grade(
+            spot_grade,
+            lysis_score,
+            has_halo=has_halo,
+            is_turbid=is_turbid,
+        ),
+        "latest_assay_date": normalize_assay_date(latest_row.get("assay_date")),
+        "max_lysis_score": max(all_scores) if all_scores else None,
     }
 
 
@@ -861,7 +1130,8 @@ def _build_species_breakdown(
                 pos_assays += 1
 
         for (_pid, h_name), cell_assays in pair_map.items():
-            if h_name and _is_cell_positive(cell_assays, min_lysis_score=min_lysis_score, min_eop=min_eop):
+            consensus_rows = resolve_pair_consensus(cell_assays)["latest_batch_rows"]
+            if h_name and _is_cell_positive(consensus_rows, min_lysis_score=min_lysis_score, min_eop=min_eop):
                 covered_hosts.add(h_name)
 
         total_h = len(hosts)
@@ -894,7 +1164,7 @@ def compute_coverage_and_set_cover(
     min_eop: float = 0.01,
 ) -> Dict[str, Any]:
     """基于真实配型测定计算噬菌体覆盖度、难治宿主清单与贪心集合覆盖鸡尾酒推荐。"""
-    all_assays = store.list_assays(panel_id=panel_id, limit=50000)
+    all_assays = store.list_assays(panel_id=panel_id, limit=None)
     available_species, species_breakdown = _build_species_breakdown(
         all_assays,
         min_lysis_score=min_lysis_score,
@@ -960,13 +1230,14 @@ def compute_coverage_and_set_cover(
     for (pid, h_name), cell_assays in pair_buckets.items():
         phage_tested[pid].add(h_name)
         host_tested[h_name].add(pid)
-        mean_cell_score, mean_cell_eop = _aggregate_cell_metrics(cell_assays)
+        consensus_rows = resolve_pair_consensus(cell_assays)["latest_batch_rows"]
+        mean_cell_score, mean_cell_eop = _aggregate_cell_metrics(consensus_rows)
         if mean_cell_score is not None:
             phage_scores[pid].append(mean_cell_score)
             pair_score_map[(pid, h_name)] = mean_cell_score
         if mean_cell_eop is not None:
             phage_eops[pid].append(mean_cell_eop)
-        if _is_cell_positive(cell_assays, min_lysis_score=min_lysis_score, min_eop=min_eop):
+        if _is_cell_positive(consensus_rows, min_lysis_score=min_lysis_score, min_eop=min_eop):
             phage_covered[pid].add(h_name)
             host_covering[h_name].add(pid)
 

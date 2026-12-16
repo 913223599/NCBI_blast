@@ -387,7 +387,7 @@ export function useConnectorsWorkspace() {
       if (!forceOverwrite && (res.error_code === 'remote_conflict' || res.conflict)) {
         const ok = await confirmDialog.confirm({
           title: '检测到远端在线表格有新改动',
-          message: `${res.message || '远端「配型明细」存在本地尚未拉取的变更。'} 建议先取消并点「立即检查并同步」合并；若确认本地为准，可强制覆盖远端。`,
+          message: `${res.message || '远端在线表格存在本地尚未拉取的变更。'} 建议先取消并点「立即检查并同步」合并；若确认本地为准，可强制覆盖远端。`,
           confirmText: '仍以本地覆盖远端',
           cancelText: '取消（先去拉取同步）',
           danger: true,
@@ -405,7 +405,7 @@ export function useConnectorsWorkspace() {
         return
       }
       await Promise.all([loadConnectors(), loadSyncRuns()])
-      appStore.showNotification(res.message || '已将配型明细与矩阵推送至在线表格', 'success')
+      appStore.showNotification(res.message || '已将配型矩阵与汇总推送至在线表格', 'success')
     } finally {
       pushingConnectorId.value = ''
     }

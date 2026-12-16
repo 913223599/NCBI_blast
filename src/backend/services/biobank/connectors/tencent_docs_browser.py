@@ -1512,23 +1512,36 @@ class TencentDocsBrowserConnector(TencentDocsRemoteLoginMixin, BaseDocConnector)
         from ..strain_sheet_normalizer import (
             ALL_MATCHING_SHEETS_ID,
             ALL_STRAIN_SHEETS_ID,
+            detect_matching_workbook_mode,
             is_matching_detail_sheet,
+            is_matching_matrix_grid,
             is_strain_inventory_sheet,
         )
 
         force_refresh = bool(kwargs.get("force_refresh", False))
         sheets = self._export_sheets_with_browser(config, force_refresh=force_refresh)
         metas = [meta for meta, _ in sheets]
-        matching_sheets = [meta for meta, ds in sheets if is_matching_detail_sheet(meta.title, ds.headers)]
+        matching_mode = detect_matching_workbook_mode(sheets)
+        matching_detail_sheets = [meta for meta, ds in sheets if is_matching_detail_sheet(meta.title, ds.headers)]
+        matching_matrix_sheets = [meta for meta, ds in sheets if is_matching_matrix_grid(meta.title, ds.headers)]
         strain_sheets = [meta for meta, ds in sheets if is_strain_inventory_sheet(meta.title, ds.headers)]
         aggregates: List[SheetMeta] = []
-        if len(sheets) > 1 and matching_sheets:
+        if len(sheets) > 1 and matching_mode == "matrix_workbook" and matching_matrix_sheets:
             aggregates.append(
                 SheetMeta(
                     sheet_id=ALL_MATCHING_SHEETS_ID,
-                    title=f"全部分属配型明细合并 (自动跳过矩阵页，共 {len(matching_sheets)} 表)",
-                    row_count=sum(m.row_count for m in matching_sheets),
-                    col_count=max((m.col_count for m in matching_sheets), default=0),
+                    title=f"全部分属配型矩阵合并 (共 {len(matching_matrix_sheets)} 表)",
+                    row_count=sum(m.row_count for m in matching_matrix_sheets),
+                    col_count=max((m.col_count for m in matching_matrix_sheets), default=0),
+                )
+            )
+        elif len(sheets) > 1 and matching_detail_sheets:
+            aggregates.append(
+                SheetMeta(
+                    sheet_id=ALL_MATCHING_SHEETS_ID,
+                    title=f"全部分属配型明细合并 (自动跳过矩阵页，共 {len(matching_detail_sheets)} 表)",
+                    row_count=sum(m.row_count for m in matching_detail_sheets),
+                    col_count=max((m.col_count for m in matching_detail_sheets), default=0),
                 )
             )
         if len(sheets) > 1 and strain_sheets:
@@ -1555,8 +1568,10 @@ class TencentDocsBrowserConnector(TencentDocsRemoteLoginMixin, BaseDocConnector)
         from ..strain_sheet_normalizer import (
             ALL_MATCHING_SHEETS_ID,
             ALL_STRAIN_SHEETS_ID,
+            detect_matching_workbook_mode,
+            extract_matching_workbook_dataset,
             is_matching_detail_sheet,
-            merge_matching_workbook_sheets,
+            is_matching_matrix_grid,
             merge_strain_workbook_sheets,
         )
 
@@ -1567,7 +1582,7 @@ class TencentDocsBrowserConnector(TencentDocsRemoteLoginMixin, BaseDocConnector)
         if sheet_id == ALL_MATCHING_SHEETS_ID:
             target_url = _resolve_target_doc_url(config)
             normalized_url = str(parse_online_doc_url(target_url)["normalized_url"])
-            return merge_matching_workbook_sheets(sheets, source_url=normalized_url)
+            return extract_matching_workbook_dataset(sheets, source_url=normalized_url)
         if sheet_id == ALL_STRAIN_SHEETS_ID:
             target_url = _resolve_target_doc_url(config)
             normalized_url = str(parse_online_doc_url(target_url)["normalized_url"])
@@ -1575,11 +1590,17 @@ class TencentDocsBrowserConnector(TencentDocsRemoteLoginMixin, BaseDocConnector)
         if sheet_id and sheet_id != "default":
             for meta, ds in sheets:
                 if meta.sheet_id == sheet_id or meta.title == sheet_id:
+                    if is_matching_matrix_grid(meta.title, ds.headers):
+                        ds.raw_payload = {
+                            "matching_pull_kind": "matrix_workbook",
+                            "sheets": [{"title": meta.title, "headers": list(ds.headers), "rows": [list(r) for r in ds.rows]}],
+                        }
                     return ds
-            if sheet_id == "配型明细" and any(
-                is_matching_detail_sheet(meta.title, ds.headers) for meta, ds in sheets
+            if sheet_id in {"配型明细", "配型矩阵"} and (
+                detect_matching_workbook_mode(sheets) != "unknown"
+                or any(is_matching_detail_sheet(meta.title, ds.headers) for meta, ds in sheets)
             ):
                 target_url = _resolve_target_doc_url(config)
                 normalized_url = str(parse_online_doc_url(target_url)["normalized_url"])
-                return merge_matching_workbook_sheets(sheets, source_url=normalized_url)
+                return extract_matching_workbook_dataset(sheets, source_url=normalized_url)
         return sheets[0][1]

@@ -19,7 +19,7 @@ import sqlite3
 import uuid
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from src.backend.services.cloud_db.schema_registry import (
     SYNC_TABLE_REGISTRY,
@@ -139,6 +139,17 @@ def make_assay_id(external_row_key: str) -> str:
     """按 external_row_key 生成确定性 UUIDv5。"""
     key = f"assay:{str(external_row_key).strip()}"
     return str(uuid.uuid5(_CLOUD_DB_NAMESPACE, key))
+
+
+def resolve_assay_cloud_id(row: Mapping[str, Any]) -> str:
+    """优先返回已锚定的不可变 cloud_sync_id；否则按 external_row_key / id 推导兼容主键。"""
+    anchored = str(row.get("cloud_sync_id") or "").strip()
+    if anchored:
+        return anchored
+    ext_key = str(row.get("external_row_key") or "").strip()
+    if ext_key:
+        return make_assay_id(ext_key)
+    return str(row.get("id") or "").strip()
 
 
 def make_analysis_link_id(sample_id: str, module: str, task_id: str) -> str:
@@ -1178,11 +1189,19 @@ def _extract_viral_matching(
 
     assays: List[Dict[str, Any]] = []
     curves: List[Dict[str, Any]] = []
+    split_curves_by_local_id: Dict[str, str] = {}
+    if "phage_assay_curves" in tables:
+        for crow in conn.execute("SELECT assay_id, od_curve_json FROM phage_assay_curves").fetchall():
+            local_aid = str(crow["assay_id"] or "").strip()
+            curve_txt = crow["od_curve_json"]
+            if local_aid and isinstance(curve_txt, str) and curve_txt.strip():
+                split_curves_by_local_id[local_aid] = curve_txt
+
     if "phage_host_assays" in tables:
         for raw in conn.execute("SELECT * FROM phage_host_assays").fetchall():
             r = _row_dict(raw)
             ext_key = str(r.get("external_row_key") or "").strip()
-            assay_id = make_assay_id(ext_key) if ext_key else str(r["id"])
+            assay_id = resolve_assay_cloud_id(r)
             phage_sid = str(r.get("phage_sample_id") or "")
             host_sid = r.get("host_strain_id")
             created_at = r.get("created_at") or ""
@@ -1228,7 +1247,7 @@ def _extract_viral_matching(
                 }
             )
 
-            raw_curve = r.get("od_curve_json")
+            raw_curve = split_curves_by_local_id.get(str(r.get("id") or "").strip()) or r.get("od_curve_json")
             if isinstance(raw_curve, str) and raw_curve.strip():
                 try:
                     parsed = json.loads(raw_curve)

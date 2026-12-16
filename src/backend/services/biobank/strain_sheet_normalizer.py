@@ -343,14 +343,45 @@ def is_summary_sheet_title(title: str) -> bool:
     return title.strip().lower() in SUMMARY_SHEET_TITLES
 
 
+def is_matching_summary_sheet_title(title: str) -> bool:
+    """判定工作表标题是否为配型谱紧凑汇总视图页（如 `SMBS-汇总`、`配型汇总`）。"""
+    clean = str(title or "").strip().lower()
+    if not clean:
+        return False
+    return (
+        clean in {"配型汇总", "配型结果汇总", "配型摘要"}
+        or clean.endswith("-汇总")
+        or clean.endswith("_汇总")
+        or clean.endswith("汇总")
+    )
+
+
 def is_matching_matrix_sheet_title(title: str) -> bool:
-    """判定工作表标题是否为配型二维矩阵展示页（不作为明细导入）。"""
+    """判定工作表标题是否为配型二维矩阵展示页。"""
     clean = str(title or "").strip().lower()
     if not clean:
         return False
     if clean == "配型矩阵" or clean.endswith("-矩阵") or clean.endswith("_矩阵") or clean.endswith("矩阵"):
         return True
     return "matrix" in clean
+
+
+def is_matching_matrix_grid(title: str, headers: Sequence[str]) -> bool:
+    """校验工作表是否满足「噬菌体 x 宿主菌」二维配型矩阵网格结构。"""
+    clean_title = str(title or "").strip()
+    lower_title = clean_title.lower()
+    if not clean_title or is_summary_sheet_title(clean_title) or is_matching_summary_sheet_title(clean_title):
+        return False
+    if any(lower_title.startswith(prefix) for prefix in _TEST_OR_AUX_SHEET_PREFIXES):
+        return False
+    if not is_matching_matrix_sheet_title(clean_title):
+        return False
+    if len(headers) < 2:
+        return False
+    norm_headers = {str(h or "").strip().lower() for h in headers if str(h or "").strip()}
+    if "测定方法" in norm_headers or "点滴等级" in norm_headers or "裂解评分" in norm_headers:
+        return False
+    return any(str(h or "").strip() for h in headers[1:])
 
 
 _MATCHING_PHAGE_HEADER_KEYS = frozenset(
@@ -365,7 +396,7 @@ def is_matching_detail_sheet(title: str, headers: Sequence[str]) -> bool:
     """识别工作簿内属于配型明细长表的工作表，过滤汇总页、二维矩阵页及无关辅助页。"""
     clean_title = str(title or "").strip()
     lower_title = clean_title.lower()
-    if not clean_title or is_summary_sheet_title(clean_title):
+    if not clean_title or is_summary_sheet_title(clean_title) or is_matching_summary_sheet_title(clean_title):
         return False
     if any(lower_title.startswith(prefix) for prefix in _TEST_OR_AUX_SHEET_PREFIXES):
         return False
@@ -702,6 +733,70 @@ def merge_matching_workbook_sheets(
         source_label=f"merged:{len(included)}_matching_sheets",
         source_url=source_url,
     )
+
+
+def detect_matching_workbook_mode(
+    sheets: Sequence[Tuple[SheetMeta, TabularDataset]],
+) -> str:
+    """识别配型工作簿为新方案「matrix_workbook」还是旧双表「detail_workbook」。"""
+    has_matrix = any(is_matching_matrix_grid(meta.title, ds.headers) for meta, ds in sheets)
+    has_detail = any(is_matching_detail_sheet(meta.title, ds.headers) for meta, ds in sheets)
+    has_matching_summary = any(is_matching_summary_sheet_title(meta.title) for meta, _ds in sheets)
+    if has_matrix and (has_matching_summary or not has_detail):
+        return "matrix_workbook"
+    if has_detail:
+        return "detail_workbook"
+    if has_matrix:
+        return "matrix_workbook"
+    return "unknown"
+
+
+def merge_matching_matrix_workbook_sheets(
+    sheets: Sequence[Tuple[SheetMeta, TabularDataset]],
+    *,
+    source_url: Optional[str] = None,
+) -> TabularDataset:
+    """采集工作簿内全部有效配型矩阵页，附带多矩阵原始清单供双向矩阵规范化解析。"""
+    included = [
+        (meta, ds)
+        for meta, ds in sheets
+        if is_matching_matrix_grid(meta.title, ds.headers)
+    ]
+    if not included:
+        return TabularDataset(
+            headers=[],
+            rows=[],
+            source_label="merged:0_matching_matrices",
+            source_url=source_url,
+            raw_payload={"matching_pull_kind": "matrix_workbook", "sheets": []},
+        )
+    first_meta, first_ds = included[0]
+    sheet_entries = [
+        {
+            "title": meta.title,
+            "headers": list(ds.headers),
+            "rows": [list(r) for r in ds.rows],
+        }
+        for meta, ds in included
+    ]
+    return TabularDataset(
+        headers=list(first_ds.headers),
+        rows=[list(r) for r in first_ds.rows],
+        source_label=f"merged:{len(included)}_matching_matrices:{first_meta.title}",
+        source_url=source_url,
+        raw_payload={"matching_pull_kind": "matrix_workbook", "sheets": sheet_entries},
+    )
+
+
+def extract_matching_workbook_dataset(
+    sheets: List[Tuple[SheetMeta, TabularDataset]],
+    *,
+    source_url: Optional[str] = None,
+) -> TabularDataset:
+    """按工作簿架构自动择优提取全库拉取数据集：矩阵主导工作簿优先走双向矩阵，否则兼容明细长表。"""
+    if detect_matching_workbook_mode(sheets) == "matrix_workbook":
+        return merge_matching_matrix_workbook_sheets(sheets, source_url=source_url)
+    return merge_matching_workbook_sheets(sheets, source_url=source_url)
 
 
 def merge_strain_workbook_sheets(

@@ -578,21 +578,21 @@ function formatCellValue(value: number | null): string {
   return value.toFixed(2)
 }
 
-function getCellMeta(rIdx: number, cIdx: number): MatchingMatrixCellMeta | undefined {
+function getCellMeta(rIdx: number, cIdx: number): MatchingMatrixCellMeta | null | undefined {
   return props.matrixData?.cell_meta?.[rIdx]?.[cIdx]
 }
 
-function hasOdBadge(meta: MatchingMatrixCellMeta | undefined): boolean {
+function hasOdBadge(meta: MatchingMatrixCellMeta | null | undefined): boolean {
   if (!meta) return false
   return Boolean(meta.has_od_curve || meta.auc_ratio !== null || meta.growth_inhibition_pct !== null)
 }
 
-function hasHaloBadge(meta: MatchingMatrixCellMeta | undefined): boolean {
+function hasHaloBadge(meta: MatchingMatrixCellMeta | null | undefined): boolean {
   if (!meta) return false
   return Boolean(meta.has_halo || (meta.halo_diameter_mm !== null && meta.halo_diameter_mm !== undefined))
 }
 
-function hasTurbidBadge(meta: MatchingMatrixCellMeta | undefined): boolean {
+function hasTurbidBadge(meta: MatchingMatrixCellMeta | null | undefined): boolean {
   if (!meta) return false
   return Boolean(meta.is_turbid)
 }
@@ -616,6 +616,9 @@ function buildCellTooltip(rIdx: number, cIdx: number): string {
   }
   if (meta.is_turbid) {
     parts.push('中心混浊/疑似温和(T)')
+  }
+  if (meta.has_conflict) {
+    parts.push('存在复孔读数分歧')
   }
   if (meta.count > 1) parts.push(`复孔数: ${meta.count}`)
   return parts.join(' | ')

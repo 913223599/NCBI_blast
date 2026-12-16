@@ -14,7 +14,6 @@ from __future__ import annotations
 import inspect
 import json
 import logging
-import re
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -26,7 +25,7 @@ from src.backend.strain_db import StrainDBManager
 from .connectors.base import TabularDataset
 from .connectors.plugin_manager import ConnectorPluginManager
 from .freezer_binding import load_freezers_rows, reconcile_freezer_occupancy
-from .matching_analytics import SPOT_GRADE_TO_SCORE
+from .matching_analytics import SPOT_GRADE_TO_SCORE, parse_compact_grade, resolve_pair_consensus
 from .schema import ensure_biobank_schema
 from .secret_store import BiobankSecretStore
 from .strain_sheet_normalizer import (
@@ -35,6 +34,7 @@ from .strain_sheet_normalizer import (
     SOURCE_SHEET_COLUMN,
     compute_normalized_fingerprint,
     is_empty_shell_strain_record,
+    is_matching_matrix_grid,
     is_strain_record_changed,
     merge_strain_metadata,
     normalize_strain_rows_detailed,
@@ -228,20 +228,11 @@ def _supports_kwarg(fn: Any, kwarg_name: str) -> bool:
     return False
 
 
-_ASSAY_DATE_PREFIX_RE = re.compile(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})")
-
-
 def _normalize_assay_date_key(raw_date: Any) -> str:
     """将测定日期归一化为 YYYY-MM-DD 键；无法解析但非空时保留去空白原文。"""
-    text = str(raw_date or "").strip()
-    if not text:
-        return ""
-    match = _ASSAY_DATE_PREFIX_RE.match(text)
-    if match:
-        year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
-        if 1 <= month <= 12 and 1 <= day <= 31:
-            return f"{year:04d}-{month:02d}-{day:02d}"
-    return text
+    from .matching_analytics import normalize_assay_date
+
+    return normalize_assay_date(raw_date) or ""
 
 
 def _assign_dated_external_row_keys(normalized: List[Dict[str, Any]]) -> None:
@@ -390,56 +381,74 @@ def _normalize_assay_long_rows(
     return normalized
 
 
-def _normalize_assay_wide_matrix(
-    dataset: TabularDataset,
+def _extract_single_matrix_rows(
+    title: str,
+    headers: Sequence[Any],
+    rows: Sequence[Sequence[Any]],
+    *,
     mapping: Optional[Dict[str, Any]],
     connector_id: str,
     panel_id: Optional[str],
-) -> List[Dict[str, Any]]:
-    if not dataset.headers:
-        return []
+) -> Tuple[List[Dict[str, Any]], int]:
+    """将单张二维矩阵工作表展开为标准化配型测定行（自动跳过空白未测格与示例占位行列）。"""
+    clean_headers = ["" if h is None else str(h).strip() for h in headers]
+    if len(clean_headers) < 2:
+        return [], 0
 
     user_map = mapping or {}
     phage_col_spec = user_map.get("phage_col")
     phage_col_idx = 0
-    if isinstance(phage_col_spec, int) and 0 <= phage_col_spec < len(dataset.headers):
+    if isinstance(phage_col_spec, int) and 0 <= phage_col_spec < len(clean_headers):
         phage_col_idx = phage_col_spec
     elif isinstance(phage_col_spec, str) and phage_col_spec.strip():
-        lower_map = {h.strip().lower(): i for i, h in enumerate(dataset.headers)}
+        lower_map = {h.lower(): i for i, h in enumerate(clean_headers)}
         phage_col_idx = lower_map.get(phage_col_spec.strip().lower(), 0)
 
     selected_hosts = user_map.get("host_cols")
+    allowed_set = (
+        {str(h).strip() for h in selected_hosts if str(h).strip()}
+        if isinstance(selected_hosts, list) and selected_hosts
+        else None
+    )
     host_col_indices: List[int] = []
-    if isinstance(selected_hosts, list) and selected_hosts:
-        allowed_set = {str(h).strip() for h in selected_hosts if str(h).strip()}
-        for idx, header in enumerate(dataset.headers):
-            if idx != phage_col_idx and header.strip() in allowed_set:
-                host_col_indices.append(idx)
-    else:
-        host_col_indices = [
-            idx
-            for idx, header in enumerate(dataset.headers)
-            if idx != phage_col_idx and header.strip()
-        ]
+    for idx, header in enumerate(clean_headers):
+        if idx == phage_col_idx or not header or header.startswith("示例"):
+            continue
+        if allowed_set is not None and header not in allowed_set:
+            continue
+        host_col_indices.append(idx)
 
     metric_mode = str(user_map.get("metric_mode") or "auto")
     assay_type = str(user_map.get("assay_type") or "spot")
     scope = panel_id or connector_id
-    normalized: List[Dict[str, Any]] = []
+    out: List[Dict[str, Any]] = []
+    skipped_unparsed = 0
 
-    for raw_row in dataset.rows:
-        phage_name = _cell(raw_row, phage_col_idx)
-        if not phage_name:
+    for raw_row in rows:
+        row_list = list(raw_row)
+        phage_name = _cell(row_list, phage_col_idx)
+        if not phage_name or phage_name.startswith("示例"):
             continue
         for c_idx in host_col_indices:
-            host_name = dataset.headers[c_idx].strip()
-            raw_val = raw_row[c_idx] if c_idx < len(raw_row) else None
-            parsed = _parse_assay_cell(raw_val, metric_mode=metric_mode)
+            host_name = clean_headers[c_idx]
+            raw_val = row_list[c_idx] if c_idx < len(row_list) else None
+            text_val = "" if raw_val is None else str(raw_val).strip()
+            if not text_val:
+                continue
+            parsed = parse_compact_grade(text_val)
+            if parsed is None:
+                if metric_mode == "eop":
+                    parsed = _parse_assay_cell(text_val, metric_mode="eop")
+                else:
+                    skipped_unparsed += 1
+                    continue
             if parsed is None:
                 continue
-            normalized.append(
+            out.append(
                 {
+                    "phage_code": phage_name,
                     "phage_name": phage_name,
+                    "host_code": host_name,
                     "host_name": host_name,
                     "host_species": None,
                     "assay_type": assay_type,
@@ -449,13 +458,65 @@ def _normalize_assay_wide_matrix(
                     "plaque_diameter_mm": None,
                     "halo_diameter_mm": None,
                     "moi": None,
+                    "replicate_index": 1,
                     "assay_date": None,
                     "operator": None,
                     "notes": None,
+                    "condition_patch": {
+                        "has_halo": bool(parsed.get("has_halo")),
+                        "is_turbid": bool(parsed.get("is_turbid")),
+                    },
                     "external_row_key": f"{scope}::{phage_name}::{host_name}",
+                    "source_sheet": title,
+                    "_from_matrix": True,
                 }
             )
-    return normalized
+    return out, skipped_unparsed
+
+
+def _normalize_matching_matrix_datasets(
+    sheets_info: Sequence[Mapping[str, Any]],
+    mapping: Optional[Dict[str, Any]],
+    connector_id: str,
+    panel_id: Optional[str],
+) -> Tuple[List[Dict[str, Any]], Dict[str, int], int]:
+    """合并多张分属配型矩阵表为去重后的测定列表，返回 (normalized_rows, sheet_counts, skipped_unparsed)。"""
+    dedup_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    sheet_counts: Dict[str, int] = {}
+    total_unparsed = 0
+    for sh in sheets_info:
+        title = str(sh.get("title") or "配型矩阵").strip() or "配型矩阵"
+        headers = sh.get("headers") or []
+        rows = sh.get("rows") or []
+        part, unparsed = _extract_single_matrix_rows(
+            title,
+            headers,
+            rows,
+            mapping=mapping,
+            connector_id=connector_id,
+            panel_id=panel_id,
+        )
+        total_unparsed += unparsed
+        sheet_counts[title] = len(part)
+        for item in part:
+            pair_key = (str(item["phage_name"]).strip().lower(), str(item["host_name"]).strip().lower())
+            dedup_map[pair_key] = item
+    return list(dedup_map.values()), sheet_counts, total_unparsed
+
+
+def _normalize_assay_wide_matrix(
+    dataset: TabularDataset,
+    mapping: Optional[Dict[str, Any]],
+    connector_id: str,
+    panel_id: Optional[str],
+) -> List[Dict[str, Any]]:
+    rows, _counts, _skipped = _normalize_matching_matrix_datasets(
+        [{"title": dataset.source_label or "配型矩阵", "headers": dataset.headers, "rows": dataset.rows}],
+        mapping,
+        connector_id,
+        panel_id,
+    )
+    return rows
 
 
 class BiobankSyncPipeline:
@@ -848,9 +909,40 @@ class BiobankSyncPipeline:
                 merged_mapping,
                 genus_name_map=genus_name_map,
             )
-        elif layout_mode == "wide_matrix":
-            normalized = _normalize_assay_wide_matrix(dataset, merged_mapping, connector_id, panel_id)
+        elif (
+            isinstance(dataset.raw_payload, dict)
+            and dataset.raw_payload.get("matching_pull_kind") == "matrix_workbook"
+        ):
+            matrix_sheets = dataset.raw_payload.get("sheets") or []
+            normalized, sheet_counts, skipped_unparsed = _normalize_matching_matrix_datasets(
+                matrix_sheets,
+                merged_mapping,
+                connector_id,
+                panel_id,
+            )
+            clean_stats["layout_detected"] = "matrix_workbook"
+            clean_stats["sheet_counts"] = sheet_counts
+            clean_stats["skipped_blank_rows"] = skipped_unparsed
+        elif layout_mode == "wide_matrix" or is_matching_matrix_grid(
+            dataset.source_label or "", dataset.headers
+        ):
+            normalized, sheet_counts, skipped_unparsed = _normalize_matching_matrix_datasets(
+                [
+                    {
+                        "title": dataset.source_label or "配型矩阵",
+                        "headers": dataset.headers,
+                        "rows": dataset.rows,
+                    }
+                ],
+                merged_mapping,
+                connector_id,
+                panel_id,
+            )
+            clean_stats["layout_detected"] = "matrix_workbook"
+            clean_stats["sheet_counts"] = sheet_counts
+            clean_stats["skipped_blank_rows"] = skipped_unparsed
         else:
+            clean_stats["layout_detected"] = "long_table"
             normalized = _normalize_assay_long_rows(dataset, merged_mapping, connector_id, panel_id)
             if SOURCE_SHEET_COLUMN in dataset.headers:
                 sheet_idx = dataset.headers.index(SOURCE_SHEET_COLUMN)
@@ -993,6 +1085,8 @@ class BiobankSyncPipeline:
         by_panel_ids_dated: Dict[Tuple[str, str, str, int, str], List[sqlite3.Row]] = {}
         by_panel_names_dated: Dict[Tuple[str, str, str, int, str], List[sqlite3.Row]] = {}
         by_ids_global_dated: Dict[Tuple[str, str, int, str], List[sqlite3.Row]] = {}
+        by_pair_ids: Dict[Tuple[str, str], List[sqlite3.Row]] = {}
+        by_pair_names: Dict[Tuple[str, str], List[sqlite3.Row]] = {}
         ambig_panel_ids: set[Tuple[str, str, str, int]] = set()
         ambig_panel_names: set[Tuple[str, str, str, int]] = set()
         ambig_ids_global: set[Tuple[str, str, int]] = set()
@@ -1020,6 +1114,7 @@ class BiobankSyncPipeline:
             p_name = str(rec["phage_name"] or "").strip().lower() or pid_raw
             h_name = str(rec["host_name"] or "").strip().lower()
             if pid_raw and hid_raw:
+                by_pair_ids.setdefault((pid_raw, hid_raw), []).append(rec)
                 global_key = (pid_raw, hid_raw, rep)
                 if global_key in by_ids_global:
                     ambig_ids_global.add(global_key)
@@ -1027,6 +1122,8 @@ class BiobankSyncPipeline:
                     by_ids_global[global_key] = rec
                 if rec_date:
                     by_ids_global_dated.setdefault((pid_raw, hid_raw, rep, rec_date), []).append(rec)
+            if p_name and h_name:
+                by_pair_names.setdefault((p_name, h_name), []).append(rec)
             for idx_map, ambig_set, dated_map, pk, hk in (
                 (by_panel_ids, ambig_panel_ids, by_panel_ids_dated, pid_raw, hid_raw),
                 (by_panel_names, ambig_panel_names, by_panel_names_dated, p_name, h_name),
@@ -1049,10 +1146,82 @@ class BiobankSyncPipeline:
             "by_panel_ids_dated": by_panel_ids_dated,
             "by_panel_names_dated": by_panel_names_dated,
             "by_ids_global_dated": by_ids_global_dated,
+            "by_pair_ids": by_pair_ids,
+            "by_pair_names": by_pair_names,
             "ambig_panel_ids": ambig_panel_ids,
             "ambig_panel_names": ambig_panel_names,
             "ambig_ids_global": ambig_ids_global,
         }
+
+    @staticmethod
+    def _resolve_matrix_consensus_target(
+        row: Dict[str, Any],
+        *,
+        indexes: Dict[str, Any],
+        claimed_local_ids: set[str],
+        resolved_pid: str,
+        resolved_hid: str,
+        row_panel: str,
+    ) -> Tuple[Optional[sqlite3.Row], Optional[Dict[str, Any]]]:
+        """矩阵拉取定位本地配对共识主记录（优先限面板，其次全局 id / 名称桶）。"""
+        pid_low = resolved_pid.lower()
+        hid_low = resolved_hid.lower()
+        p_name = str(row.get("phage_name") or "").strip().lower()
+        h_name = str(row.get("host_name") or "").strip().lower()
+
+        candidates: List[sqlite3.Row] = []
+        if pid_low and hid_low:
+            candidates = list(indexes["by_pair_ids"].get((pid_low, hid_low), ()))
+        if not candidates and p_name and h_name:
+            candidates = list(indexes["by_pair_names"].get((p_name, h_name), ()))
+        if not candidates:
+            ext_key = str(row.get("external_row_key") or "")
+            candidates = list(indexes["by_ext"].get(ext_key, ()))
+        if row_panel:
+            panel_filtered = [c for c in candidates if str(c["panel_id"] or "") == row_panel]
+            if panel_filtered:
+                candidates = panel_filtered
+        unclaimed = [c for c in candidates if str(c["id"]) not in claimed_local_ids]
+        if not unclaimed:
+            return None, None
+        consensus = resolve_pair_consensus([dict(c) for c in unclaimed])
+        latest = consensus.get("latest_row")
+        latest_id = str(latest["id"]) if latest is not None else str(unclaimed[0]["id"])
+        matched = next((c for c in unclaimed if str(c["id"]) == latest_id), unclaimed[0])
+        return matched, consensus
+
+    @staticmethod
+    def _is_matrix_pair_changed(
+        consensus: Mapping[str, Any],
+        existing: sqlite3.Row,
+        incoming: Dict[str, Any],
+        *,
+        resolved_phage_id: Optional[str],
+        resolved_host_id: Optional[str],
+    ) -> bool:
+        if resolved_phage_id and str(existing["phage_sample_id"] or "").strip() != resolved_phage_id:
+            return True
+        if resolved_host_id and not str(existing["host_strain_id"] or "").strip():
+            return True
+        old_grade = str(consensus.get("spot_grade") or "").strip()
+        new_grade = str(incoming.get("spot_grade") or "").strip()
+        if old_grade != new_grade:
+            return True
+        old_score = consensus.get("lysis_score")
+        new_score = incoming.get("lysis_score")
+        if int(round(float(old_score or 0))) != int(round(float(new_score or 0))):
+            return True
+        patch = incoming.get("condition_patch")
+        if isinstance(patch, Mapping):
+            if "has_halo" in patch and bool(consensus.get("has_halo")) != bool(patch["has_halo"]):
+                return True
+            if "is_turbid" in patch and bool(consensus.get("is_turbid")) != bool(patch["is_turbid"]):
+                return True
+        if incoming.get("eop") is not None:
+            old_eop = consensus.get("eop")
+            if old_eop is None or abs(float(old_eop) - float(incoming["eop"])) > 1e-9:
+                return True
+        return False
 
     @staticmethod
     def _pick_unclaimed_row(
@@ -1183,6 +1352,36 @@ class BiobankSyncPipeline:
             resolved_hid = sample_lookup.get(h_code) or sample_lookup.get(h_name) or ""
             resolved_species = species_by_id.get(resolved_hid) if resolved_hid else None
             row_panel = str(panel_id or "").strip() or panel_lookup.get(str(row.get("panel_name") or "").strip(), "")
+
+            if row.get("_from_matrix"):
+                matched_row, consensus = self._resolve_matrix_consensus_target(
+                    row,
+                    indexes=indexes,
+                    claimed_local_ids=claimed_local_ids,
+                    resolved_pid=resolved_pid,
+                    resolved_hid=resolved_hid,
+                    row_panel=row_panel,
+                )
+                if matched_row is not None and consensus is not None:
+                    matched_id = str(matched_row["id"])
+                    claimed_local_ids.add(matched_id)
+                    counts["conflict"] += 1
+                    if self._is_matrix_pair_changed(
+                        consensus,
+                        matched_row,
+                        row,
+                        resolved_phage_id=resolved_pid or None,
+                        resolved_host_id=resolved_hid or None,
+                    ):
+                        changed_ids.add(matched_id)
+                        counts["field_changed"] += 1
+                    else:
+                        counts["unchanged"] += 1
+                    items.append(("conflict", matched_id, row))
+                else:
+                    counts["new"] += 1
+                    items.append(("new", None, row))
+                continue
 
             matched_row, ambiguous = self._resolve_matched_assay_row(
                 row,
@@ -2096,6 +2295,7 @@ class BiobankSyncPipeline:
 
         inserted = updated = conflict = skipped = 0
         seen_assay_ids: set[str] = set()
+        affected_pairs: List[Tuple[str, str]] = []
 
         for status, matched_id, row in diff_items:
             phage_code = str(row.get("phage_code") or "").strip()
@@ -2128,7 +2328,11 @@ class BiobankSyncPipeline:
                     # 板录入的测定（plate_id 非空）只同步读数，不改变其来源与板/点位溯源，
                     # 否则该行会被当作连接器数据，后续远端删除时可能被误清理。
                     plate_row = conn.execute(
-                        "SELECT plate_id, condition_json FROM phage_host_assays WHERE id = ?",
+                        """
+                        SELECT plate_id, condition_json, phage_sample_id, host_name,
+                               cloud_sync_id, external_row_key
+                        FROM phage_host_assays WHERE id = ?
+                        """,
                         (matched_id,),
                     ).fetchone()
                     is_plate_linked = bool(plate_row and plate_row["plate_id"])
@@ -2136,6 +2340,42 @@ class BiobankSyncPipeline:
                         plate_row["condition_json"] if plate_row else None,
                         row.get("condition_patch"),
                     )
+                    if plate_row and not str(plate_row["cloud_sync_id"] or "").strip():
+                        from src.backend.services.cloud_db import row_mapper
+
+                        prev_ext = str(plate_row["external_row_key"] or "").strip()
+                        anchor_id = row_mapper.make_assay_id(prev_ext) if prev_ext else str(matched_id)
+                        conn.execute(
+                            "UPDATE phage_host_assays SET cloud_sync_id = ? WHERE id = ? AND (cloud_sync_id IS NULL OR TRIM(cloud_sync_id) = '')",
+                            (anchor_id, matched_id),
+                        )
+                    if row.get("_from_matrix"):
+                        conn.execute(
+                            """
+                            UPDATE phage_host_assays
+                            SET phage_sample_id = COALESCE(NULLIF(?, ''), phage_sample_id),
+                                host_strain_id = COALESCE(?, host_strain_id),
+                                host_species = COALESCE(NULLIF(?, ''), host_species),
+                                spot_grade = ?, lysis_score = ?, eop = COALESCE(?, eop),
+                                condition_json = ?, synced_at = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                phage_sample_id,
+                                host_strain_id,
+                                resolved_species,
+                                row["spot_grade"],
+                                row["lysis_score"],
+                                row["eop"],
+                                merged_cond_json,
+                                now,
+                                now,
+                                matched_id,
+                            ),
+                        )
+                        self._record_sync_assay_upsert(conn, matched_id, plate_row, affected_pairs)
+                        updated += 1
+                        continue
                     if is_plate_linked:
                         conn.execute(
                             """
@@ -2171,13 +2411,7 @@ class BiobankSyncPipeline:
                                 matched_id,
                             ),
                         )
-                        updated_row = conn.execute(
-                            "SELECT * FROM phage_host_assays WHERE id = ?", (matched_id,)
-                        ).fetchone()
-                        if updated_row is not None:
-                            from src.backend.services.cloud_db import write_hooks
-
-                            write_hooks.record_assay_upsert_in_tx(conn, dict(updated_row))
+                        self._record_sync_assay_upsert(conn, matched_id, plate_row, affected_pairs)
                         updated += 1
                         continue
                     conn.execute(
@@ -2218,13 +2452,7 @@ class BiobankSyncPipeline:
                             matched_id,
                         ),
                     )
-                    updated_row = conn.execute(
-                        "SELECT * FROM phage_host_assays WHERE id = ?", (matched_id,)
-                    ).fetchone()
-                    if updated_row is not None:
-                        from src.backend.services.cloud_db import write_hooks
-
-                        write_hooks.record_assay_upsert_in_tx(conn, dict(updated_row))
+                    self._record_sync_assay_upsert(conn, matched_id, plate_row, affected_pairs)
                     updated += 1
                     continue
 
@@ -2239,6 +2467,12 @@ class BiobankSyncPipeline:
                 ext_key = f"{ext_key}::append::{assay_id[-6:]}"
 
             initial_cond_json = _merge_assay_condition_json(None, row.get("condition_patch"))
+            effective_assay_date = row.get("assay_date")
+            if row.get("_from_matrix") and not effective_assay_date:
+                effective_assay_date = now[:10]
+            from src.backend.services.cloud_db import row_mapper, write_hooks
+
+            cloud_sync_id_val = row_mapper.make_assay_id(str(ext_key)) if ext_key else assay_id
             conn.execute(
                 """
                 INSERT INTO phage_host_assays (
@@ -2246,9 +2480,9 @@ class BiobankSyncPipeline:
                     assay_type, lysis_score, eop, spot_grade, plaque_diameter_mm,
                     halo_diameter_mm, moi, replicate_index, assay_date, operator, notes,
                     condition_json, panel_id, phage_name, source_type, source_connector_id,
-                    external_row_key, synced_at, created_at, updated_at
+                    external_row_key, cloud_sync_id, synced_at, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     assay_id,
@@ -2264,7 +2498,7 @@ class BiobankSyncPipeline:
                     row["halo_diameter_mm"],
                     row["moi"],
                     int(row.get("replicate_index") or 1),
-                    row["assay_date"],
+                    effective_assay_date,
                     row["operator"],
                     row["notes"],
                     initial_cond_json,
@@ -2273,6 +2507,7 @@ class BiobankSyncPipeline:
                     "connector",
                     connector_id,
                     ext_key,
+                    cloud_sync_id_val,
                     now,
                     now,
                     now,
@@ -2282,47 +2517,104 @@ class BiobankSyncPipeline:
                 "SELECT * FROM phage_host_assays WHERE id = ?", (assay_id,)
             ).fetchone()
             if inserted_row is not None:
-                from src.backend.services.cloud_db import write_hooks
-
                 write_hooks.record_assay_upsert_in_tx(conn, dict(inserted_row))
+            affected_pairs.append((phage_sample_id, host_name))
             inserted += 1
 
         deleted_count = 0
         guard_triggered = False
         if mark_missing_for_connector and delete_missing_mode != "mark_only":
-            missing_ids = self._collect_scoped_missing_assay_ids(
+            deleted_count, guard_triggered = self._prune_scoped_missing_assays(
                 conn,
                 connector_id=connector_id,
                 panel_id=panel_id,
                 sheet_id=sheet_id,
                 seen_assay_ids=seen_assay_ids,
+                diff_item_count=len(diff_items),
+                affected_pairs=affected_pairs,
             )
-            if missing_ids:
-                if len(diff_items) == 0:
-                    guard_triggered = True
-                else:
-                    placeholders = ",".join("?" for _ in missing_ids)
-                    old_assays = conn.execute(
-                        f"SELECT id, external_row_key, od_curve_json FROM phage_host_assays WHERE id IN ({placeholders})",
-                        missing_ids,
-                    ).fetchall()
-                    conn.executemany(
-                        "DELETE FROM phage_host_assays WHERE id = ?",
-                        [(aid,) for aid in missing_ids],
-                    )
-                    deleted_count = len(missing_ids)
-                    if old_assays:
-                        from src.backend.services.cloud_db import write_hooks
 
-                        for old_a in old_assays:
-                            write_hooks.record_assay_delete_in_tx(
-                                conn,
-                                str(old_a["id"]),
-                                old_a["external_row_key"],
-                                has_od_curve=bool(str(old_a["od_curve_json"] or "").strip()),
-                            )
+        if affected_pairs:
+            from src.backend.services.biobank.matching_store import MatchingStore
+
+            MatchingStore._refresh_profiles_for_pairs_in_tx(conn, affected_pairs)
 
         return inserted, updated, conflict, skipped, deleted_count, guard_triggered
+
+    @staticmethod
+    def _record_sync_assay_upsert(
+        conn: sqlite3.Connection,
+        assay_id: str,
+        prev_row: Optional[sqlite3.Row],
+        affected_pairs: List[Tuple[str, str]],
+    ) -> None:
+        updated_row = conn.execute(
+            "SELECT * FROM phage_host_assays WHERE id = ?",
+            (assay_id,),
+        ).fetchone()
+        if updated_row is None:
+            return
+        from src.backend.services.cloud_db import write_hooks
+
+        write_hooks.record_assay_upsert_in_tx(conn, dict(updated_row))
+        if prev_row is not None:
+            affected_pairs.append((str(prev_row["phage_sample_id"] or ""), str(prev_row["host_name"] or "")))
+        affected_pairs.append((str(updated_row["phage_sample_id"] or ""), str(updated_row["host_name"] or "")))
+
+    def _prune_scoped_missing_assays(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        connector_id: str,
+        panel_id: Optional[str],
+        sheet_id: Optional[str],
+        seen_assay_ids: set[str],
+        diff_item_count: int,
+        affected_pairs: List[Tuple[str, str]],
+    ) -> Tuple[int, bool]:
+        missing_ids = self._collect_scoped_missing_assay_ids(
+            conn,
+            connector_id=connector_id,
+            panel_id=panel_id,
+            sheet_id=sheet_id,
+            seen_assay_ids=seen_assay_ids,
+        )
+        if not missing_ids:
+            return 0, False
+        if diff_item_count == 0:
+            return 0, True
+        placeholders = ",".join("?" for _ in missing_ids)
+        old_assays = conn.execute(
+            f"""
+            SELECT a.id, a.phage_sample_id, a.host_name, a.external_row_key, a.cloud_sync_id,
+                   COALESCE(c.od_curve_json, a.od_curve_json) AS effective_od_curve_json
+            FROM phage_host_assays a
+            LEFT JOIN phage_assay_curves c ON c.assay_id = a.id
+            WHERE a.id IN ({placeholders})
+            """,
+            missing_ids,
+        ).fetchall()
+        conn.executemany(
+            "DELETE FROM phage_assay_curves WHERE assay_id = ?",
+            [(aid,) for aid in missing_ids],
+        )
+        conn.executemany(
+            "DELETE FROM phage_host_assays WHERE id = ?",
+            [(aid,) for aid in missing_ids],
+        )
+        if old_assays:
+            from src.backend.services.cloud_db import write_hooks
+
+            for old_a in old_assays:
+                affected_pairs.append((str(old_a["phage_sample_id"] or ""), str(old_a["host_name"] or "")))
+                write_hooks.record_assay_delete_in_tx(
+                    conn,
+                    str(old_a["id"]),
+                    old_a["external_row_key"],
+                    cloud_sync_id=old_a["cloud_sync_id"],
+                    has_od_curve=bool(str(old_a["effective_od_curve_json"] or "").strip()),
+                )
+        return len(missing_ids), False
 
     def _write_snapshot(
         self,
@@ -2434,6 +2726,7 @@ class BiobankSyncPipeline:
                     if freezers_rows:
                         reconcile_freezer_occupancy(conn, freezers_rows)
             else:
+                is_matrix_pull = clean_stats.get("layout_detected") == "matrix_workbook"
                 diff_items, diff_counts, changed_assay_ids = self._classify_assay_diff_detailed(
                     conn, normalized, panel_id
                 )
@@ -2454,7 +2747,7 @@ class BiobankSyncPipeline:
                     sheet_id=sheet_id,
                     changed_ids=changed_assay_ids,
                     skip_unchanged_rows=skip_unchanged_rows,
-                    mark_missing_for_connector=True,
+                    mark_missing_for_connector=not is_matrix_pull,
                     delete_missing_mode=delete_missing_mode,
                 )
                 if panel_id:

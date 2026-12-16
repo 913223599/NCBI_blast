@@ -920,8 +920,11 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
     await flushPromises()
 
     const selectEl = wrapper.find('[data-testid="matching-connector-select"]')
-    expect(selectEl.text()).toContain('全部分属明细')
+    expect(selectEl.text()).toContain('全部分属配型')
     expect(selectEl.text()).not.toContain('__all_matching_sheets__')
+
+    const archiveBtn = wrapper.find('[data-testid="download-matching-archive-btn"]')
+    expect(archiveBtn.exists()).toBe(true)
 
     const pushBtn = wrapper.find('[data-testid="push-matching-remote-btn"]')
     expect(pushBtn.exists()).toBe(true)

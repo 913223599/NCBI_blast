@@ -200,6 +200,8 @@ export interface MatchingMatrixCellMeta {
   halo_diameter_mm: number | null
   has_halo?: boolean
   is_turbid?: boolean
+  has_conflict?: boolean
+  latest_assay_date?: string | null
   growth_inhibition_pct: number | null
   auc_ratio: number | null
   has_od_curve: boolean
@@ -218,7 +220,7 @@ export interface MatchingMatrixResponse {
   col_ids: string[]
   col_groups: string[]
   values: Array<Array<number | null>>
-  cell_meta: MatchingMatrixCellMeta[][]
+  cell_meta: Array<Array<MatchingMatrixCellMeta | null>>
   matrix_csv: string
   row_newick: string | null
   col_newick: string | null

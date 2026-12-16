@@ -1034,6 +1034,150 @@ class TencentDocsSheetDBSession:
         settled = bool(fmt) and "formulaCalcData" not in fmt and (expected is None or fmt == str(expected).strip())
         return {**latest, "settled": settled}
 
+    def _probe_unloaded_wide_cols(
+        self,
+        page: Any,
+        sheet_name: str,
+        probe_cols: Sequence[int],
+    ) -> List[int]:
+        if not probe_cols:
+            return []
+        res = self._eval_readonly(
+            page,
+            """({sheetName, probeCols}) => {
+                /* needs_wide_load */
+                const sh = window.SpreadsheetApp?.workbook?.worksheetManager?.getSheetBySheetName?.(sheetName);
+                if (!sh) return [];
+                const missing = [];
+                for (const col of probeCols) {
+                    if (sh.getCellDataAtPosition(0, col) == null && sh.getCellDataAtPosition(1, col) == null) {
+                        missing.push(col);
+                    }
+                }
+                return missing;
+            }""",
+            {"sheetName": sheet_name, "probeCols": [int(c) for c in probe_cols]},
+        )
+        return [int(c) for c in res] if isinstance(res, list) else []
+
+    def _ensure_wide_columns_loaded(
+        self,
+        page: Any,
+        sheet_name: str,
+        *,
+        actual_cols: int,
+        max_cols: int,
+    ) -> bool:
+        """腾讯文档宽表按横向分片懒加载；探测并唤醒超出 32 列视口的未加载分片。"""
+        target_cols = min(int(actual_cols), int(max_cols))
+        if target_cols <= 32:
+            return False
+        probe_cols = list(range(32, target_cols, 32))
+        missing_cols = self._probe_unloaded_wide_cols(page, sheet_name, probe_cols)
+        if not missing_cols:
+            return False
+
+        self.ensure_sheet_loaded(sheet_name, activate=True)
+        name_box = page.locator("input.bar-label").first
+        tried: set[int] = set()
+        # 优先尝试跳转到末尾分片与缺失分片中心位置触发数据拉取
+        while missing_cols:
+            candidate = missing_cols[-1] if missing_cols[-1] not in tried else min(target_cols - 1, missing_cols[0] + 15)
+            if candidate in tried:
+                break
+            tried.add(candidate)
+            a1_ref = f"{_col_index_to_a1(candidate)}1"
+            try:
+                name_box.click(timeout=3000)
+                name_box.fill(a1_ref)
+                name_box.press("Enter")
+            except Exception as exc:
+                logger.debug("宽表列跳转 %s (%s) 忽略异常: %s", sheet_name, a1_ref, exc)
+                break
+            probe_target = min(candidate, missing_cols[-1])
+            deadline = time.monotonic() + (1.6 if len(tried) == 1 else 0.9)
+            while time.monotonic() < deadline:
+                if probe_target not in self._probe_unloaded_wide_cols(page, sheet_name, [probe_target]):
+                    break
+                time.sleep(0.15)
+            missing_cols = [c for c in self._probe_unloaded_wide_cols(page, sheet_name, probe_cols) if c not in tried]
+        return True
+
+    def _probe_unloaded_tall_rows(
+        self,
+        page: Any,
+        sheet_name: str,
+        probe_rows: Sequence[int],
+    ) -> List[int]:
+        if not probe_rows:
+            return []
+        res = self._eval_readonly(
+            page,
+            """({sheetName, probeRows}) => {
+                /* needs_tall_load */
+                const sh = window.SpreadsheetApp?.workbook?.worksheetManager?.getSheetBySheetName?.(sheetName);
+                if (!sh) return [];
+                const missing = [];
+                for (const row of probeRows) {
+                    if (sh.getCellDataAtPosition(row, 0) == null && sh.getCellDataAtPosition(row, 1) == null) {
+                        missing.push(row);
+                    }
+                }
+                return missing;
+            }""",
+            {"sheetName": sheet_name, "probeRows": [int(r) for r in probe_rows]},
+        )
+        return [int(r) for r in res] if isinstance(res, list) else []
+
+    def _ensure_tall_rows_loaded(
+        self,
+        page: Any,
+        sheet_name: str,
+        *,
+        actual_rows: int,
+        max_rows: Optional[int],
+    ) -> bool:
+        """腾讯文档长表按纵向 256 行分片懒加载；探测并唤醒超出首屏 256 行的真实数据分片。"""
+        scan_cap = _DEFAULT_READ_SCAN_LIMIT if max_rows is None else max(0, int(max_rows))
+        target_rows = min(int(actual_rows), scan_cap)
+        if target_rows <= 256:
+            return False
+        probe_rows = list(range(256, target_rows, 256))
+        missing_rows = self._probe_unloaded_tall_rows(page, sheet_name, probe_rows)
+        if not missing_rows:
+            return False
+
+        self.ensure_sheet_loaded(sheet_name, activate=True)
+        name_box = page.locator("input.bar-label").first
+        tried: set[int] = set()
+        for row_idx in probe_rows:
+            if row_idx not in missing_rows or row_idx in tried:
+                continue
+            tried.add(row_idx)
+            jump_row = min(target_rows, row_idx + 170)
+            a1_ref = f"A{jump_row}"
+            try:
+                name_box.click(timeout=3000)
+                name_box.fill(a1_ref)
+                name_box.press("Enter")
+            except Exception as exc:
+                logger.debug("长表行跳转 %s (%s) 忽略异常: %s", sheet_name, a1_ref, exc)
+                break
+            loaded = False
+            deadline = time.monotonic() + (1.5 if len(tried) == 1 else 0.9)
+            while time.monotonic() < deadline:
+                if row_idx not in self._probe_unloaded_tall_rows(page, sheet_name, [row_idx]):
+                    loaded = True
+                    break
+                time.sleep(0.15)
+            # 若目标分片边界行唤醒后依然为空，说明有效数据已在该分片前终止，避免继续向下空跳
+            if not loaded:
+                break
+            missing_rows = [r for r in self._probe_unloaded_tall_rows(page, sheet_name, probe_rows) if r not in tried]
+            if not missing_rows:
+                break
+        return True
+
     def read_sheet_live(
         self,
         sheet_name: str,
@@ -1047,6 +1191,24 @@ class TencentDocsSheetDBSession:
         page = self._require_page()
         if wait_stable and self._injected_page is None:
             self._wait_sheet_data_stable(page, sheet_name, timeout_sec=4.0)
+        if self._injected_page is None:
+            meta = self._get_sheet_meta(sheet_name)
+            actual_rows = int(meta.get("row_count") or 0)
+            actual_cols = int(meta.get("col_count") or 0)
+            if int(max_cols) > 32 and actual_cols > 32:
+                self._ensure_wide_columns_loaded(
+                    page,
+                    sheet_name,
+                    actual_cols=actual_cols,
+                    max_cols=int(max_cols),
+                )
+            if actual_rows > 256:
+                self._ensure_tall_rows_loaded(
+                    page,
+                    sheet_name,
+                    actual_rows=actual_rows,
+                    max_rows=max_rows,
+                )
         js = """({sheetName, maxRows, maxCols, defaultLimit, emptyStopRows}) => {
             const wm = window.SpreadsheetApp?.workbook?.worksheetManager;
             const sh = wm?.getSheetBySheetName?.(sheetName);
@@ -1059,6 +1221,7 @@ class TencentDocsSheetDBSession:
             const fmtGrid = [];
             let maxNonEmptyRow = -1;
             let maxNonEmptyCol = -1;
+            let maxUsedCol = -1;
             let consecutiveEmptyRows = 0;
             let earlyStopped = false;
             for (let r = 0; r < scanRows; r++) {
@@ -1067,6 +1230,9 @@ class TencentDocsSheetDBSession:
                 let rowHasVal = false;
                 for (let c = 0; c < totalC; c++) {
                     const cell = sh.getCellDataAtPosition(r, c);
+                    if (r === 0 && cell && typeof cell === 'object' && c > maxUsedCol) {
+                        maxUsedCol = c;
+                    }
                     let rv = cell && cell.value !== undefined && cell.value !== null ? cell.value : '';
                     if (rv && typeof rv === 'object' && 'formulaResult' in rv) {
                         const fr = rv.formulaResult || {};
@@ -1111,6 +1277,7 @@ class TencentDocsSheetDBSession:
                 scan_rows: scanRows,
                 early_stopped: earlyStopped,
                 truncated: (!earlyStopped) && (actualRows > scanRows),
+                used_cols: Math.max(maxNonEmptyCol + 1, maxUsedCol + 1),
                 raw_grid: trimmedRaw,
                 formatted_grid: trimmedFmt,
             };
@@ -1144,6 +1311,7 @@ class TencentDocsSheetDBSession:
             "sheet_col_count": int(res.get("col_count") or 0),
             "non_empty_rows": len(raw_grid),
             "non_empty_cols": len(headers),
+            "used_cols": max(len(headers), int(res.get("used_cols") or 0)),
             "truncated": truncated,
             "headers": headers,
             "raw_grid": raw_grid,
@@ -1845,5 +2013,19 @@ class TencentDocsSheetDBSession:
                         "transitioned": bool(saw_saving or tip_changed),
                         "status_text": last_tip,
                     }
+            elif not last_tip and time.monotonic() >= settle_min_at:
+                # 现代版腾讯文档静态状态条不含可见保存文本时，等待网络静默落盘避免提前关闭拦截请求
+                wait_load = getattr(page, "wait_for_load_state", None)
+                if callable(wait_load):
+                    try:
+                        wait_load("networkidle", timeout=5000)
+                    except Exception as exc:
+                        logger.debug("等待保存期网络静默忽略异常: %s", exc)
+                return {
+                    "saved": True,
+                    "transitioned": False,
+                    "status_text": "",
+                    "network_settled": True,
+                }
             time.sleep(0.25)
         return {"saved": False, "network_error": False, "status_text": last_tip}

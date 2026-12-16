@@ -17,7 +17,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .matching_analytics import compute_od_curve_metrics, normalize_spot_grade_and_score
+from .matching_analytics import (
+    compute_od_curve_metrics,
+    normalize_assay_date,
+    normalize_spot_grade_and_score,
+    resolve_pair_consensus,
+)
 from .schema import ensure_biobank_schema
 
 logger = logging.getLogger(__name__)
@@ -92,6 +97,63 @@ def _deserialize_json_field(raw: Optional[str], *, context: str) -> Any:
     except Exception as exc:
         logger.debug("解析 %s JSON 失败: %s", context, exc)
         return None
+
+
+def _normalize_json_text(raw: Any) -> str:
+    """将 JSON 字符串或对象规范化为稳定排序文本，用于等价对比。"""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return ""
+        try:
+            parsed = json.loads(stripped)
+            return json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            return stripped
+    return json.dumps(raw, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _layout_comparable_signature(raw_layout: Any) -> str:
+    """将面板/板布局归一化为稳定比较签名（忽略仅 placeholder/capacity 补全差异）。"""
+    parsed = (
+        _deserialize_json_field(raw_layout, context="layout.sig")
+        if isinstance(raw_layout, str)
+        else raw_layout
+    )
+    if not isinstance(parsed, Mapping):
+        return ""
+    raw_points = parsed.get("points")
+    points_sig: List[Tuple[Any, ...]] = []
+    if isinstance(raw_points, Sequence) and not isinstance(raw_points, (str, bytes)):
+        for pt in raw_points:
+            if not isinstance(pt, Mapping):
+                continue
+            points_sig.append(
+                (
+                    str(pt.get("label") or "").strip(),
+                    int(pt.get("index") or 0),
+                    pt.get("row"),
+                    pt.get("col"),
+                    round(float(pt.get("x") or 0.0), 6),
+                    round(float(pt.get("y") or 0.0), 6),
+                    bool(pt.get("placeholder", False)),
+                )
+            )
+    payload = {
+        "shape": str(parsed.get("shape") or "square").strip().lower(),
+        "points": points_sig,
+    }
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _resolve_assay_pair_key(row: Mapping[str, Any]) -> Tuple[str, str]:
+    pid = str(row.get("phage_sample_id") or "").strip()
+    pname = str(row.get("phage_name") or "").strip()
+    phage_key = pid or (f"ext:{pname}" if pname else "")
+    host_key = str(row.get("host_name") or "").strip()
+    return phage_key, host_key
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[4]
@@ -431,6 +493,151 @@ class MatchingStore:
             raise RuntimeError(f"保存配型谱面板失败: {panel_id}")
         return saved
 
+    @classmethod
+    def _refresh_profiles_for_pairs_in_tx(
+        cls,
+        conn: sqlite3.Connection,
+        pairs: Optional[Sequence[Tuple[str, str]]] = None,
+    ) -> int:
+        """在当前事务内增量刷新受影响配对的物化共识画像表；pairs=None 时全量重建。"""
+        now = datetime.now().isoformat()
+        if pairs is None:
+            conn.execute("DELETE FROM phage_host_profiles")
+            active_rows = conn.execute(
+                f"SELECT a.* FROM phage_host_assays a WHERE {cls._ACTIVE_ASSAY_SQL}"
+            ).fetchall()
+            buckets: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+            for row in active_rows:
+                row_d = dict(row)
+                pair = _resolve_assay_pair_key(row_d)
+                if pair[0] and pair[1]:
+                    buckets.setdefault(pair, []).append(row_d)
+        else:
+            unique_pairs = sorted({(p.strip(), h.strip()) for p, h in pairs if p and p.strip() and h and h.strip()})
+            if not unique_pairs:
+                return 0
+            buckets = {}
+            for p_key, h_key in unique_pairs:
+                conn.execute(
+                    "DELETE FROM phage_host_profiles WHERE phage_key = ? AND host_key = ?",
+                    (p_key, h_key),
+                )
+                matched_rows = conn.execute(
+                    f"""
+                    SELECT a.* FROM phage_host_assays a
+                    WHERE a.phage_sample_id = ? AND TRIM(a.host_name) = ? AND {cls._ACTIVE_ASSAY_SQL}
+                    """,
+                    (p_key, h_key),
+                ).fetchall()
+                if matched_rows:
+                    buckets[(p_key, h_key)] = [dict(r) for r in matched_rows]
+
+        written = 0
+        for (p_key, h_key), pair_rows in buckets.items():
+            consensus = resolve_pair_consensus(pair_rows)
+            latest = consensus.get("latest_row") or pair_rows[-1]
+            score_val = consensus.get("lysis_score")
+            int_score = int(round(float(score_val))) if score_val is not None else None
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO phage_host_profiles (
+                    phage_key, host_key, phage_sample_id, phage_name,
+                    host_strain_id, host_name, host_species, spot_grade, lysis_score, eop,
+                    is_positive, has_halo, is_turbid, has_conflict, assay_count,
+                    latest_assay_id, latest_assay_date, latest_panel_id, max_lysis_score, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    p_key,
+                    h_key,
+                    latest.get("phage_sample_id"),
+                    latest.get("phage_name"),
+                    latest.get("host_strain_id"),
+                    latest.get("host_name"),
+                    latest.get("host_species"),
+                    consensus.get("spot_grade"),
+                    int_score,
+                    consensus.get("eop"),
+                    1 if consensus.get("is_positive") else 0,
+                    1 if consensus.get("has_halo") else 0,
+                    1 if consensus.get("is_turbid") else 0,
+                    1 if consensus.get("has_conflict") else 0,
+                    int(consensus.get("assay_count") or len(pair_rows)),
+                    latest.get("id"),
+                    consensus.get("latest_assay_date"),
+                    latest.get("panel_id"),
+                    consensus.get("max_lysis_score"),
+                    now,
+                ),
+            )
+            written += 1
+        return written
+
+    def rebuild_profiles(self) -> Dict[str, int]:
+        """幂等全量重建 phage_host_profiles 物化共识表。"""
+        with closing(self._connect()) as conn:
+            count = self._refresh_profiles_for_pairs_in_tx(conn, None)
+            conn.commit()
+        return {"profile_count": count}
+
+    def list_host_profiles(
+        self,
+        *,
+        phage_sample_id: Optional[str] = None,
+        host_name: Optional[str] = None,
+        only_positive: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """读取物化共识画像表（兼容存量库懒重建）；支持按噬菌体、宿主及阳性筛选。"""
+        with closing(self._connect()) as conn:
+            prof_cnt = conn.execute("SELECT COUNT(*) FROM phage_host_profiles").fetchone()[0]
+            if prof_cnt == 0:
+                assay_cnt = conn.execute("SELECT COUNT(*) FROM phage_host_assays").fetchone()[0]
+                if assay_cnt > 0:
+                    self._refresh_profiles_for_pairs_in_tx(conn, None)
+                    conn.commit()
+
+            clauses: List[str] = []
+            params: List[Any] = []
+            if phage_sample_id and phage_sample_id.strip():
+                clauses.append("phage_key = ?")
+                params.append(phage_sample_id.strip())
+            if host_name and host_name.strip():
+                clauses.append("host_key = ?")
+                params.append(host_name.strip())
+            if only_positive:
+                clauses.append("is_positive = 1")
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = conn.execute(
+                f"SELECT * FROM phage_host_profiles {where_sql} ORDER BY phage_key ASC, host_key ASC",
+                tuple(params),
+            ).fetchall()
+        return [
+            {
+                "phage_key": r["phage_key"],
+                "host_key": r["host_key"],
+                "phage_sample_id": r["phage_sample_id"],
+                "phage_name": r["phage_name"],
+                "host_strain_id": r["host_strain_id"],
+                "host_name": r["host_name"],
+                "host_species": r["host_species"],
+                "spot_grade": r["spot_grade"],
+                "lysis_score": r["lysis_score"],
+                "eop": r["eop"],
+                "is_positive": bool(r["is_positive"]),
+                "has_halo": bool(r["has_halo"]),
+                "is_turbid": bool(r["is_turbid"]),
+                "has_conflict": bool(r["has_conflict"]),
+                "assay_count": int(r["assay_count"] or 0),
+                "latest_assay_id": r["latest_assay_id"],
+                "latest_assay_date": r["latest_assay_date"],
+                "latest_panel_id": r["latest_panel_id"],
+                "max_lysis_score": r["max_lysis_score"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
+
     @staticmethod
     def _emit_assays_upsert_in_tx(conn: sqlite3.Connection, assay_ids: Sequence[str]) -> List[str]:
         cleaned = [aid.strip() for aid in assay_ids if aid and aid.strip()]
@@ -477,9 +684,21 @@ class MatchingStore:
         now = datetime.now().isoformat()
         with closing(self._connect()) as conn:
             affected_assays = conn.execute(
-                "SELECT id, external_row_key, od_curve_json FROM phage_host_assays WHERE panel_id = ?",
+                "SELECT id, phage_sample_id, phage_name, host_name, external_row_key, cloud_sync_id, od_curve_json FROM phage_host_assays WHERE panel_id = ?",
                 (panel_id,),
             ).fetchall()
+            affected_pairs = [_resolve_assay_pair_key(dict(r)) for r in affected_assays]
+            affected_assay_ids = [str(r["id"]) for r in affected_assays]
+            curve_assay_ids: set[str] = set()
+            if cascade_assays and affected_assay_ids:
+                placeholders = ", ".join("?" for _ in affected_assay_ids)
+                curve_assay_ids = {
+                    str(cr[0])
+                    for cr in conn.execute(
+                        f"SELECT assay_id FROM phage_assay_curves WHERE assay_id IN ({placeholders})",
+                        tuple(affected_assay_ids),
+                    ).fetchall()
+                }
             affected_plates = conn.execute(
                 "SELECT id FROM matching_plates WHERE panel_id = ?",
                 (panel_id,),
@@ -516,13 +735,22 @@ class MatchingStore:
                 targets.extend(write_hooks.record_plate_delete_in_tx(conn, str(prow["id"])))
             if cascade_assays:
                 for row in affected_assays:
+                    aid_str = str(row["id"])
                     targets.extend(
                         write_hooks.record_assay_delete_in_tx(
                             conn,
-                            str(row["id"]),
+                            aid_str,
                             external_row_key=row["external_row_key"],
-                            has_od_curve=bool(str(row["od_curve_json"] or "").strip()),
+                            cloud_sync_id=row["cloud_sync_id"],
+                            has_od_curve=bool(str(row["od_curve_json"] or "").strip())
+                            or (aid_str in curve_assay_ids),
                         )
+                    )
+                if affected_assay_ids:
+                    placeholders = ", ".join("?" for _ in affected_assay_ids)
+                    conn.execute(
+                        f"DELETE FROM phage_assay_curves WHERE assay_id IN ({placeholders})",
+                        tuple(affected_assay_ids),
                     )
             else:
                 targets.extend(
@@ -532,6 +760,8 @@ class MatchingStore:
                 )
             if deleted:
                 targets.extend(write_hooks.record_panel_delete_in_tx(conn, panel_id))
+            if affected_pairs:
+                self._refresh_profiles_for_pairs_in_tx(conn, affected_pairs)
 
             conn.commit()
         if targets:
@@ -700,7 +930,14 @@ class MatchingStore:
     # ─── 配型实验板与点位 (matching_plates / matching_plate_wells) ────
 
     @staticmethod
-    def _row_to_plate(row: sqlite3.Row) -> Dict[str, Any]:
+    def _row_to_plate(row: sqlite3.Row, *, panel_layout_json: Optional[str] = None) -> Dict[str, Any]:
+        keys = row.keys()
+        raw_layout = row["layout_json"]
+        if not raw_layout:
+            if panel_layout_json:
+                raw_layout = panel_layout_json
+            elif "panel_layout_json" in keys and row["panel_layout_json"]:
+                raw_layout = row["panel_layout_json"]
         return {
             "id": row["id"],
             "panel_id": row["panel_id"],
@@ -711,7 +948,7 @@ class MatchingStore:
             "block_index": int(row["block_index"] or 1),
             "replicate_index": int(row["replicate_index"] or 1),
             "capacity": int(row["capacity"] or 0),
-            "layout": _deserialize_json_field(row["layout_json"], context="plate.layout"),
+            "layout": _deserialize_json_field(raw_layout, context="plate.layout"),
             "orientation": _deserialize_json_field(row["orientation_json"], context="plate.orientation"),
             "status": row["status"] or "designed",
             "spotted_at": row["spotted_at"],
@@ -744,12 +981,13 @@ class MatchingStore:
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 """
-                SELECT p.*,
+                SELECT p.*, pnl.layout_json AS panel_layout_json,
                     (SELECT COUNT(*) FROM matching_plate_wells w WHERE w.plate_id = p.id) AS well_count,
                     (SELECT COUNT(*) FROM matching_plate_wells w
                         WHERE w.plate_id = p.id AND w.phage_sample_id IS NOT NULL) AS assigned_count,
                     (SELECT COUNT(*) FROM phage_host_assays a WHERE a.plate_id = p.id) AS read_count
                 FROM matching_plates p
+                LEFT JOIN matching_panels pnl ON pnl.id = p.panel_id
                 WHERE p.panel_id = ?
                 ORDER BY p.block_index ASC, p.replicate_index ASC, p.plate_no ASC
                 """,
@@ -765,9 +1003,17 @@ class MatchingStore:
             return out
 
     def get_plate(self, plate_id: str) -> Optional[Dict[str, Any]]:
-        """查询单板详情（含点位指派与已存读数）。"""
+        """查询单板详情（含点位指派与已存读数；板级未覆写布局时回退面板布局）。"""
         with closing(self._connect()) as conn:
-            row = conn.execute("SELECT * FROM matching_plates WHERE id = ?", (plate_id,)).fetchone()
+            row = conn.execute(
+                """
+                SELECT p.*, pnl.layout_json AS panel_layout_json
+                FROM matching_plates p
+                LEFT JOIN matching_panels pnl ON pnl.id = p.panel_id
+                WHERE p.id = ?
+                """,
+                (plate_id,),
+            ).fetchone()
             if row is None:
                 return None
             plate = self._row_to_plate(row)
@@ -776,7 +1022,13 @@ class MatchingStore:
                 (plate_id,),
             ).fetchall()
             assays = conn.execute(
-                "SELECT * FROM phage_host_assays WHERE plate_id = ? ORDER BY well_label ASC",
+                """
+                SELECT a.*, c.od_curve_json AS split_od_curve_json
+                FROM phage_host_assays a
+                LEFT JOIN phage_assay_curves c ON c.assay_id = a.id
+                WHERE a.plate_id = ?
+                ORDER BY a.well_label ASC
+                """,
                 (plate_id,),
             ).fetchall()
             plate["wells"] = [self._row_to_well(w) for w in wells]
@@ -826,6 +1078,21 @@ class MatchingStore:
                         ),
                     )
 
+            panel_layout_sig_cache: Dict[str, str] = {}
+
+            def _resolve_plate_layout_json(pid: str, raw_layout: Any) -> Optional[str]:
+                if raw_layout is None:
+                    return None
+                if pid not in panel_layout_sig_cache:
+                    prow = conn.execute("SELECT layout_json FROM matching_panels WHERE id = ?", (pid,)).fetchone()
+                    panel_layout_sig_cache[pid] = (
+                        _layout_comparable_signature(prow["layout_json"]) if prow is not None else ""
+                    )
+                panel_sig = panel_layout_sig_cache[pid]
+                if panel_sig and _layout_comparable_signature(raw_layout) == panel_sig:
+                    return None
+                return _serialize_json_field(raw_layout)
+
             for spec in plates:
                 panel_id = str(_pick(spec, "panel_id", "panelId", default="") or "").strip()
                 host_name = str(_pick(spec, "host_name", "hostName", default="") or "").strip()
@@ -834,6 +1101,7 @@ class MatchingStore:
                 block_index = _to_int_or_default(_pick(spec, "block_index", "blockIndex"), 1)
                 replicate_index = _to_int_or_default(_pick(spec, "replicate_index", "replicateIndex"), 1)
                 plate_id = str(_pick(spec, "id", default="") or "").strip() or f"plate_{uuid.uuid4().hex[:12]}"
+                effective_layout_json = _resolve_plate_layout_json(panel_id, _pick(spec, "layout"))
                 cursor = conn.execute(
                     """
                     INSERT OR IGNORE INTO matching_plates (
@@ -853,7 +1121,7 @@ class MatchingStore:
                         block_index,
                         replicate_index,
                         _to_int_or_default(_pick(spec, "capacity"), 0),
-                        _serialize_json_field(_pick(spec, "layout")),
+                        effective_layout_json,
                         _serialize_json_field(_pick(spec, "orientation")),
                         str(_pick(spec, "status", default="designed") or "designed"),
                         _pick(spec, "notes"),
@@ -916,7 +1184,7 @@ class MatchingStore:
                                     host_name,
                                     _pick(spec, "host_species", "hostSpecies"),
                                     _to_int_or_default(_pick(spec, "capacity"), 0),
-                                    _serialize_json_field(_pick(spec, "layout")),
+                                    effective_layout_json,
                                     now,
                                     existing_id,
                                 ),
@@ -976,30 +1244,49 @@ class MatchingStore:
         return saved_ids
 
     def replace_well_bindings(self, plate_id: str, wells: Sequence[Mapping[str, Any]]) -> bool:
-        """全量覆盖某板的点位绑定（用于交换、重排与手工指派）；改绑噬菌体时解绑旧孔位测定防错位。"""
+        """按 well_label 原位增量更新点位绑定，仅对实际变更/增删点位写入 Outbox；改绑噬菌体时解绑旧孔位测定防错位。"""
         now = datetime.now().isoformat()
         targets: List[str] = []
         with closing(self._connect()) as conn:
-            exists = conn.execute("SELECT id FROM matching_plates WHERE id = ?", (plate_id,)).fetchone()
+            exists = conn.execute("SELECT id, layout_locked FROM matching_plates WHERE id = ?", (plate_id,)).fetchone()
             if exists is None:
                 return False
             prev_rows = conn.execute(
-                "SELECT id, well_label, phage_sample_id FROM matching_plate_wells WHERE plate_id = ?",
+                "SELECT * FROM matching_plate_wells WHERE plate_id = ?",
                 (plate_id,),
             ).fetchall()
-            prev_phage_by_label = {
-                str(r["well_label"]): str(r["phage_sample_id"] or "").strip() for r in prev_rows
-            }
-            next_phage_by_label = {
-                str(_pick(w, "well_label", "wellLabel", default="") or "").strip(): str(
-                    _pick(w, "phage_sample_id", "phageSampleId", default="") or ""
-                ).strip()
-                for w in wells
-            }
+            prev_by_label = {str(r["well_label"]): r for r in prev_rows}
+
+            incoming_specs: List[Tuple[str, int, Any, Any, float, float, Any, Any, str, Any]] = []
+            next_phage_by_label: Dict[str, str] = {}
+            next_labels: set[str] = set()
+            for well in wells:
+                w_label = str(_pick(well, "well_label", "wellLabel", default="") or "").strip()
+                if not w_label:
+                    continue
+                next_labels.add(w_label)
+                p_sid = _pick(well, "phage_sample_id", "phageSampleId")
+                next_phage_by_label[w_label] = str(p_sid or "").strip()
+                incoming_specs.append(
+                    (
+                        w_label,
+                        _to_int_or_default(_pick(well, "well_index", "wellIndex"), 0),
+                        _pick(well, "row"),
+                        _pick(well, "col"),
+                        float(_pick(well, "pos_x", "posX", default=0.0) or 0.0),
+                        float(_pick(well, "pos_y", "posY", default=0.0) or 0.0),
+                        p_sid,
+                        _pick(well, "phage_name", "phageName"),
+                        str(_pick(well, "well_status", "wellStatus", default="normal") or "normal"),
+                        _pick(well, "notes"),
+                    )
+                )
+
             changed_labels = [
                 label
-                for label, prev_pid in prev_phage_by_label.items()
-                if prev_pid and next_phage_by_label.get(label, "") != prev_pid
+                for label, prow in prev_by_label.items()
+                if str(prow["phage_sample_id"] or "").strip()
+                and next_phage_by_label.get(label, "") != str(prow["phage_sample_id"] or "").strip()
             ]
             unbound_assay_ids: List[str] = []
             if changed_labels:
@@ -1019,43 +1306,89 @@ class MatchingStore:
                     """,
                     (now, plate_id, *changed_labels),
                 )
-            conn.execute("DELETE FROM matching_plate_wells WHERE plate_id = ?", (plate_id,))
+
             from src.backend.services.cloud_db import write_hooks
 
-            for prow in prev_rows:
-                targets.extend(write_hooks.record_plate_well_delete_in_tx(conn, str(prow["id"])))
-            for well in wells:
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO matching_plate_wells (
-                        id, plate_id, well_label, well_index, row, col,
-                        pos_x, pos_y, phage_sample_id, phage_name,
-                        well_status, notes, created_at, updated_at
+            removed_rows = [prow for label, prow in prev_by_label.items() if label not in next_labels]
+            if removed_rows:
+                rem_ids = [str(r["id"]) for r in removed_rows]
+                placeholders = ", ".join(["?"] * len(rem_ids))
+                conn.execute(f"DELETE FROM matching_plate_wells WHERE id IN ({placeholders})", tuple(rem_ids))
+                for rrow in removed_rows:
+                    targets.extend(write_hooks.record_plate_well_delete_in_tx(conn, str(rrow["id"])))
+
+            touched_well_ids: List[str] = []
+            for spec_tuple in incoming_specs:
+                w_label, w_idx, w_row, w_col, pos_x, pos_y, p_sid, p_name, w_status, w_notes = spec_tuple
+                old_row = prev_by_label.get(w_label)
+                if old_row is None:
+                    wid = f"well_{uuid.uuid4().hex[:12]}"
+                    conn.execute(
+                        """
+                        INSERT INTO matching_plate_wells (
+                            id, plate_id, well_label, well_index, row, col,
+                            pos_x, pos_y, phage_sample_id, phage_name,
+                            well_status, notes, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (wid, plate_id, w_label, w_idx, w_row, w_col, pos_x, pos_y, p_sid, p_name, w_status, w_notes, now, now),
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        f"well_{uuid.uuid4().hex[:12]}",
-                        plate_id,
-                        str(_pick(well, "well_label", "wellLabel", default="") or "").strip(),
-                        _to_int_or_default(_pick(well, "well_index", "wellIndex"), 0),
-                        _pick(well, "row"),
-                        _pick(well, "col"),
-                        float(_pick(well, "pos_x", "posX", default=0.0) or 0.0),
-                        float(_pick(well, "pos_y", "posY", default=0.0) or 0.0),
-                        _pick(well, "phage_sample_id", "phageSampleId"),
-                        _pick(well, "phage_name", "phageName"),
-                        str(_pick(well, "well_status", "wellStatus", default="normal") or "normal"),
-                        _pick(well, "notes"),
-                        now,
-                        now,
-                    ),
+                    touched_well_ids.append(wid)
+                    continue
+
+                old_keys = old_row.keys()
+                old_sig = (
+                    int(old_row["well_index"] or 0),
+                    old_row["row"],
+                    old_row["col"],
+                    round(float(old_row["pos_x"] or 0.0), 6),
+                    round(float(old_row["pos_y"] or 0.0), 6),
+                    str(old_row["phage_sample_id"] or "").strip(),
+                    str(old_row["phage_name"] or "").strip(),
+                    str((old_row["well_status"] if "well_status" in old_keys else None) or "normal"),
+                    str((old_row["notes"] if "notes" in old_keys else None) or ""),
                 )
+                new_sig = (
+                    w_idx,
+                    w_row,
+                    w_col,
+                    round(pos_x, 6),
+                    round(pos_y, 6),
+                    str(p_sid or "").strip(),
+                    str(p_name or "").strip(),
+                    w_status,
+                    str(w_notes or ""),
+                )
+                if old_sig != new_sig:
+                    wid = str(old_row["id"])
+                    conn.execute(
+                        """
+                        UPDATE matching_plate_wells
+                        SET well_index = ?, row = ?, col = ?, pos_x = ?, pos_y = ?,
+                            phage_sample_id = ?, phage_name = ?, well_status = ?, notes = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (w_idx, w_row, w_col, pos_x, pos_y, p_sid, p_name, w_status, w_notes, now, wid),
+                    )
+                    touched_well_ids.append(wid)
+
             conn.execute(
                 "UPDATE matching_plates SET layout_locked = 1, updated_at = ? WHERE id = ?",
                 (now, plate_id),
             )
-            targets.extend(self._emit_plates_and_wells_upsert_in_tx(conn, [plate_id]))
+            plate_row = conn.execute("SELECT * FROM matching_plates WHERE id = ?", (plate_id,)).fetchone()
+            if plate_row is not None and (
+                int(exists["layout_locked"] or 0) == 0 or bool(removed_rows) or bool(touched_well_ids)
+            ):
+                targets.extend(write_hooks.record_plate_upsert_in_tx(conn, dict(plate_row)))
+            if touched_well_ids:
+                placeholders = ", ".join(["?"] * len(touched_well_ids))
+                for wrow in conn.execute(
+                    f"SELECT * FROM matching_plate_wells WHERE id IN ({placeholders})",
+                    tuple(touched_well_ids),
+                ).fetchall():
+                    targets.extend(write_hooks.record_plate_well_upsert_in_tx(conn, dict(wrow)))
             if unbound_assay_ids:
                 targets.extend(self._emit_assays_upsert_in_tx(conn, unbound_assay_ids))
             conn.commit()
@@ -1116,17 +1449,86 @@ class MatchingStore:
                         targets.extend(write_hooks.record_panel_upsert_in_tx(conn, dict(panel_row)))
             conn.commit()
             updated = cursor.rowcount > 0
+            affected_pairs = [
+                _resolve_assay_pair_key(dict(ar))
+                for ar in conn.execute(
+                    "SELECT phage_sample_id, phage_name, host_name FROM phage_host_assays WHERE plate_id = ?",
+                    (plate_id,),
+                ).fetchall()
+            ]
+            if affected_pairs:
+                self._refresh_profiles_for_pairs_in_tx(conn, affected_pairs)
+                conn.commit()
         if targets:
             from src.backend.services.cloud_db import write_hooks
 
             write_hooks.emit_after_commit(targets)
         return updated
 
+    @staticmethod
+    def _assay_curve_select_sql() -> str:
+        """联读分表曲线与主表遗留字段的统一测定查询投影。"""
+        return (
+            "SELECT a.*, COALESCE(c.od_curve_json, a.od_curve_json) AS effective_od_curve_json "
+            "FROM phage_host_assays a "
+            "LEFT JOIN phage_assay_curves c ON c.assay_id = a.id"
+        )
+
+    @staticmethod
+    def _upsert_assay_row_with_split_curve(
+        cursor: sqlite3.Cursor,
+        *,
+        assay_id: str,
+        params: Tuple[Any, ...],
+        now: str,
+    ) -> None:
+        """将测定主体写入主表（主表 od_curve_json 置空），并将生长曲线落入 phage_assay_curves 分表。"""
+        effective_od_str = params[23]
+        main_params = params[:23] + (None,) + params[24:]
+        cursor.execute(
+            """
+            INSERT OR REPLACE INTO phage_host_assays (
+                id, phage_sample_id, host_strain_id, host_name, host_species,
+                assay_type, lysis_score, eop, spot_grade, plaque_diameter_mm,
+                halo_diameter_mm, moi, assay_date, operator, notes,
+                created_at, updated_at,
+                panel_id, phage_name, condition_json, replicate_index,
+                growth_inhibition_pct, auc_ratio, od_curve_json,
+                source_type, source_connector_id, external_row_key,
+                synced_at, is_verified, plate_id, well_label, cloud_sync_id
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            main_params,
+        )
+        if effective_od_str:
+            cursor.execute(
+                """
+                INSERT INTO phage_assay_curves (
+                    assay_id, od_curve_json, auc_ratio, growth_inhibition_pct, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(assay_id) DO UPDATE SET
+                    od_curve_json = excluded.od_curve_json,
+                    auc_ratio = excluded.auc_ratio,
+                    growth_inhibition_pct = excluded.growth_inhibition_pct,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    assay_id,
+                    effective_od_str,
+                    params[22],
+                    params[21],
+                    params[15] or now,
+                    now,
+                ),
+            )
+
     def get_plate_assay_index(self, plate_id: str) -> Dict[str, Dict[str, Any]]:
         """返回 {well_label: 完整测定字典}，用于整板读数幂等定位并保留原有备注与条件字段。"""
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT * FROM phage_host_assays WHERE plate_id = ?",
+                f"{self._assay_curve_select_sql()} WHERE a.plate_id = ?",
                 (plate_id,),
             ).fetchall()
             return {
@@ -1139,8 +1541,9 @@ class MatchingStore:
 
     @staticmethod
     def _row_to_assay(row: sqlite3.Row) -> Dict[str, Any]:
+        keys = row.keys()
         cond_raw = row["condition_json"]
-        od_raw = row["od_curve_json"]
+        od_raw = row["effective_od_curve_json"] if "effective_od_curve_json" in keys else row["od_curve_json"]
         return {
             "id": row["id"],
             "panel_id": row["panel_id"],
@@ -1169,10 +1572,11 @@ class MatchingStore:
             "source_type": row["source_type"] or "manual",
             "source_connector_id": row["source_connector_id"],
             "external_row_key": row["external_row_key"],
+            "cloud_sync_id": row["cloud_sync_id"] if "cloud_sync_id" in keys else None,
             "synced_at": row["synced_at"],
             "is_verified": bool(row["is_verified"]) if row["is_verified"] is not None else True,
-            "plate_id": row["plate_id"] if "plate_id" in row.keys() else None,
-            "well_label": row["well_label"] if "well_label" in row.keys() else None,
+            "plate_id": row["plate_id"] if "plate_id" in keys else None,
+            "well_label": row["well_label"] if "well_label" in keys else None,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -1180,7 +1584,10 @@ class MatchingStore:
     def get_assay(self, assay_id: str) -> Optional[Dict[str, Any]]:
         """按 ID 查询单条测定记录。"""
         with closing(self._connect()) as conn:
-            row = conn.execute("SELECT * FROM phage_host_assays WHERE id = ?", (assay_id,)).fetchone()
+            row = conn.execute(
+                f"{self._assay_curve_select_sql()} WHERE a.id = ?",
+                (assay_id,),
+            ).fetchone()
             return self._row_to_assay(row) if row else None
 
     def list_assays(
@@ -1190,10 +1597,10 @@ class MatchingStore:
         host_strain_id: Optional[str] = None,
         host_name: Optional[str] = None,
         source_type: Optional[str] = None,
-        limit: int = 5000,
+        limit: Optional[int] = None,
         include_void_plates: bool = False,
     ) -> List[Dict[str, Any]]:
-        """按多维度条件过滤查询宿主谱测定列表；默认排除已作废实验板的读数。"""
+        """按多维度条件过滤查询宿主谱测定列表；默认不限条数（仅正整数传参启用 LIMIT），自动排除作废实验板读数。"""
         clauses: List[str] = []
         params: List[Any] = []
         filters = (
@@ -1212,11 +1619,14 @@ class MatchingStore:
             clauses.append(self._ACTIVE_ASSAY_SQL)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(max(1, limit))
+        limit_sql = ""
+        if limit is not None and int(limit) > 0:
+            limit_sql = " LIMIT ?"
+            params.append(int(limit))
 
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                f"SELECT a.* FROM phage_host_assays a {where_sql} ORDER BY a.updated_at DESC, a.created_at DESC LIMIT ?",
+                f"{self._assay_curve_select_sql()} {where_sql} ORDER BY a.updated_at DESC, a.created_at DESC{limit_sql}",
                 tuple(params),
             ).fetchall()
             return [self._row_to_assay(r) for r in rows]
@@ -1228,10 +1638,12 @@ class MatchingStore:
         connector_id: Optional[str],
         external_row_key: Optional[str],
         panel_id: Optional[str],
+        plate_id: Optional[str] = None,
+        well_label: Optional[str] = None,
     ) -> Optional[sqlite3.Row]:
         if explicit_id:
             row = cursor.execute(
-                "SELECT id, created_at, plate_id, well_label FROM phage_host_assays WHERE id = ?",
+                "SELECT * FROM phage_host_assays WHERE id = ?",
                 (explicit_id,),
             ).fetchone()
             if row:
@@ -1240,7 +1652,7 @@ class MatchingStore:
             if panel_id:
                 row = cursor.execute(
                     """
-                    SELECT id, created_at, plate_id, well_label FROM phage_host_assays
+                    SELECT * FROM phage_host_assays
                     WHERE source_connector_id = ? AND external_row_key = ? AND panel_id = ?
                     """,
                     (connector_id, external_row_key, panel_id),
@@ -1248,12 +1660,105 @@ class MatchingStore:
             else:
                 row = cursor.execute(
                     """
-                    SELECT id, created_at, plate_id, well_label FROM phage_host_assays
+                    SELECT * FROM phage_host_assays
                     WHERE source_connector_id = ? AND external_row_key = ?
                     """,
                     (connector_id, external_row_key),
                 ).fetchone()
             if row:
+                return row
+        if plate_id and well_label:
+            row = cursor.execute(
+                """
+                SELECT * FROM phage_host_assays
+                WHERE plate_id = ? AND well_label = ?
+                """,
+                (plate_id, well_label),
+            ).fetchone()
+            if row:
+                return row
+        return None
+
+    @staticmethod
+    def _find_exact_duplicate_assay(
+        cursor: sqlite3.Cursor,
+        *,
+        phage_sample_id: str,
+        host_name: str,
+        assay_type: str,
+        assay_date: Optional[str],
+        replicate_index: int,
+        spot_grade: Optional[str],
+        lysis_score: int,
+        eop: Optional[float],
+        plaque_diameter_mm: Optional[float],
+        halo_diameter_mm: Optional[float],
+        moi: Optional[float],
+        panel_id: Optional[str],
+        plate_id: Optional[str],
+        well_label: Optional[str],
+        notes: Optional[str],
+        operator: Optional[str],
+        condition_json: Optional[str],
+        od_curve_json: Optional[str],
+    ) -> Optional[sqlite3.Row]:
+        """当重复写入完全等价的测定记录（即使日期后缀不同）时命中既有活跃记录，防止产生副本。"""
+        candidates = cursor.execute(
+            """
+            SELECT a.*, COALESCE(c.od_curve_json, a.od_curve_json) AS effective_od_curve_json
+            FROM phage_host_assays a
+            LEFT JOIN phage_assay_curves c ON c.assay_id = a.id
+            WHERE a.phage_sample_id = ? AND LOWER(TRIM(a.host_name)) = LOWER(?)
+            ORDER BY a.updated_at DESC, a.created_at DESC
+            """,
+            (phage_sample_id, host_name),
+        ).fetchall()
+        if not candidates:
+            return None
+
+        target_sig = (
+            assay_type.strip().lower(),
+            normalize_assay_date(assay_date) or "",
+            replicate_index,
+            spot_grade or "",
+            lysis_score,
+            eop,
+            plaque_diameter_mm,
+            halo_diameter_mm,
+            moi,
+            str(panel_id or "").strip(),
+            str(plate_id or "").strip(),
+            str(well_label or "").strip(),
+            str(notes or "").strip(),
+            str(operator or "").strip(),
+            _normalize_json_text(condition_json),
+            _normalize_json_text(od_curve_json),
+        )
+        for row in candidates:
+            row_grade, row_score = normalize_spot_grade_and_score(row["spot_grade"], row["lysis_score"])
+            row_sig = (
+                str(row["assay_type"] or "spot").strip().lower(),
+                normalize_assay_date(row["assay_date"]) or "",
+                int(row["replicate_index"]) if row["replicate_index"] is not None else 1,
+                row_grade or "",
+                row_score,
+                _to_float_or_none(row["eop"]),
+                _to_float_or_none(row["plaque_diameter_mm"]),
+                _to_float_or_none(row["halo_diameter_mm"]),
+                _to_float_or_none(row["moi"]),
+                str(row["panel_id"] or "").strip(),
+                str(row["plate_id"] or "").strip(),
+                str(row["well_label"] or "").strip(),
+                str(row["notes"] or "").strip(),
+                str(row["operator"] or "").strip(),
+                _normalize_json_text(row["condition_json"]),
+                _normalize_json_text(
+                    row["effective_od_curve_json"]
+                    if "effective_od_curve_json" in row.keys()
+                    else row["od_curve_json"]
+                ),
+            )
+            if row_sig == target_sig:
                 return row
         return None
 
@@ -1267,6 +1772,7 @@ class MatchingStore:
         inserted_count = 0
         updated_count = 0
         saved_ids: List[str] = []
+        affected_pairs: List[Tuple[str, str]] = []
         skipped: List[Dict[str, Any]] = []
 
         with closing(self._connect()) as conn:
@@ -1277,27 +1783,19 @@ class MatchingStore:
                     skipped.append({"index": idx, "reason": "缺少有效的噬菌体或宿主名称"})
                     continue
                 is_update, assay_id, params = prepared
-                cursor.execute(
-                    """
-                    INSERT OR REPLACE INTO phage_host_assays (
-                        id, phage_sample_id, host_strain_id, host_name, host_species,
-                        assay_type, lysis_score, eop, spot_grade, plaque_diameter_mm,
-                        halo_diameter_mm, moi, assay_date, operator, notes,
-                        created_at, updated_at,
-                        panel_id, phage_name, condition_json, replicate_index,
-                        growth_inhibition_pct, auc_ratio, od_curve_json,
-                        source_type, source_connector_id, external_row_key,
-                        synced_at, is_verified, plate_id, well_label
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    params,
+                self._upsert_assay_row_with_split_curve(
+                    cursor,
+                    assay_id=assay_id,
+                    params=params,
+                    now=now,
                 )
                 saved_ids.append(assay_id)
+                affected_pairs.append((str(params[1] or ""), str(params[3] or "")))
                 if is_update:
                     updated_count += 1
                 else:
                     inserted_count += 1
+            self._refresh_profiles_for_pairs_in_tx(conn, affected_pairs)
             targets = self._emit_assays_upsert_in_tx(conn, saved_ids)
             conn.commit()
             if targets:
@@ -1307,7 +1805,10 @@ class MatchingStore:
 
             saved_items: List[Dict[str, Any]] = []
             for aid in saved_ids:
-                row = conn.execute("SELECT * FROM phage_host_assays WHERE id = ?", (aid,)).fetchone()
+                row = conn.execute(
+                    f"{self._assay_curve_select_sql()} WHERE a.id = ?",
+                    (aid,),
+                ).fetchone()
                 if row:
                     saved_items.append(self._row_to_assay(row))
 
@@ -1346,7 +1847,65 @@ class MatchingStore:
         external_key = _pick(item, "external_row_key", "externalRowKey")
         explicit_id = str(_pick(item, "id", default="") or "").strip()
 
-        existing = self._find_existing_assay(cursor, explicit_id, connector_id, external_key, panel_id)
+        raw_grade = _pick(item, "spot_grade", "spotGrade")
+        raw_score = _pick(item, "lysis_score", "lysisScore")
+        spot_grade, lysis_score = normalize_spot_grade_and_score(raw_grade, raw_score)
+
+        assay_type_val = str(_pick(item, "assay_type", "assayType", default="spot") or "spot")
+        norm_assay_date = normalize_assay_date(_pick(item, "assay_date", "assayDate"))
+        eop_val = _to_float_or_none(_pick(item, "eop"))
+        plaque_val = _to_float_or_none(_pick(item, "plaque_diameter_mm", "plaqueDiameterMm"))
+        halo_val = _to_float_or_none(_pick(item, "halo_diameter_mm", "haloDiameterMm"))
+        moi_val = _to_float_or_none(_pick(item, "moi"))
+        rep_val = _to_int_or_default(_pick(item, "replicate_index", "replicateIndex"), 1)
+        notes_val = _pick(item, "notes")
+        operator_val = _pick(item, "operator")
+
+        raw_cond = _pick(item, "condition", "condition_json", "conditionJson")
+        raw_od = _pick(item, "od_curve", "odCurve", "od_curve_json", "odCurveJson")
+        cond_str = _serialize_json_field(raw_cond)
+        od_str = _serialize_json_field(raw_od)
+        is_verified = 1 if bool(_pick(item, "is_verified", "isVerified", default=True)) else 0
+
+        raw_plate_id = _pick(item, "plate_id", "plateId")
+        raw_well_label = _pick(item, "well_label", "wellLabel")
+        plate_id_val = str(raw_plate_id).strip() if raw_plate_id is not None and str(raw_plate_id).strip() else None
+        well_label_val = (
+            str(raw_well_label).strip() if raw_well_label is not None and str(raw_well_label).strip() else None
+        )
+
+        existing = self._find_existing_assay(
+            cursor,
+            explicit_id,
+            connector_id,
+            external_key,
+            panel_id,
+            plate_id=plate_id_val,
+            well_label=well_label_val,
+        )
+        if existing is None and not explicit_id and not (connector_id and external_key):
+            existing = self._find_exact_duplicate_assay(
+                cursor,
+                phage_sample_id=raw_phage_id,
+                host_name=host_name,
+                assay_type=assay_type_val,
+                assay_date=norm_assay_date,
+                replicate_index=rep_val,
+                spot_grade=spot_grade,
+                lysis_score=lysis_score,
+                eop=eop_val,
+                plaque_diameter_mm=plaque_val,
+                halo_diameter_mm=halo_val,
+                moi=moi_val,
+                panel_id=panel_id,
+                plate_id=plate_id_val,
+                well_label=well_label_val,
+                notes=notes_val,
+                operator=operator_val,
+                condition_json=cond_str,
+                od_curve_json=od_str,
+            )
+
         if existing is not None:
             assay_id = str(existing["id"])
             created_at = existing["created_at"]
@@ -1356,21 +1915,7 @@ class MatchingStore:
             created_at = _pick(item, "created_at", "createdAt", default=now)
             is_update = False
 
-        raw_grade = _pick(item, "spot_grade", "spotGrade")
-        raw_score = _pick(item, "lysis_score", "lysisScore")
-        spot_grade, lysis_score = normalize_spot_grade_and_score(raw_grade, raw_score)
-
-        raw_cond = _pick(item, "condition", "condition_json", "conditionJson")
-        raw_od = _pick(item, "od_curve", "odCurve", "od_curve_json", "odCurveJson")
-        is_verified = 1 if bool(_pick(item, "is_verified", "isVerified", default=True)) else 0
-
         # 板/点位溯源与扩展条件：本次提交未携带时沿用旧值，避免其它写入路径抹掉已有信息
-        raw_plate_id = _pick(item, "plate_id", "plateId")
-        raw_well_label = _pick(item, "well_label", "wellLabel")
-        plate_id_val = str(raw_plate_id).strip() if raw_plate_id is not None and str(raw_plate_id).strip() else None
-        well_label_val = (
-            str(raw_well_label).strip() if raw_well_label is not None and str(raw_well_label).strip() else None
-        )
         if existing is not None:
             existing_keys = existing.keys()
             if plate_id_val is None and "plate_id" in existing_keys:
@@ -1378,9 +1923,37 @@ class MatchingStore:
             if well_label_val is None and "well_label" in existing_keys:
                 well_label_val = existing["well_label"]
             if raw_cond is None and "condition_json" in existing_keys:
-                raw_cond = existing["condition_json"]
-            if raw_od is None and "od_curve_json" in existing_keys:
-                raw_od = existing["od_curve_json"]
+                cond_str = existing["condition_json"]
+            if raw_od is None:
+                curve_row = cursor.execute(
+                    "SELECT od_curve_json FROM phage_assay_curves WHERE assay_id = ?",
+                    (assay_id,),
+                ).fetchone()
+                if curve_row and curve_row["od_curve_json"]:
+                    od_str = curve_row["od_curve_json"]
+                elif "od_curve_json" in existing_keys:
+                    od_str = existing["od_curve_json"]
+
+        existing_cloud_id = (
+            str(existing["cloud_sync_id"] or "").strip()
+            if (existing is not None and "cloud_sync_id" in existing.keys())
+            else ""
+        )
+        if existing_cloud_id:
+            cloud_sync_id_val = existing_cloud_id
+        else:
+            prev_ext_key = (
+                str(existing["external_row_key"] or "").strip()
+                if (existing is not None and "external_row_key" in existing.keys())
+                else ""
+            )
+            anchor_ext = prev_ext_key or str(external_key or "").strip()
+            if anchor_ext:
+                from src.backend.services.cloud_db import row_mapper
+
+                cloud_sync_id_val = row_mapper.make_assay_id(anchor_ext)
+            else:
+                cloud_sync_id_val = assay_id
 
         params = (
             assay_id,
@@ -1388,25 +1961,25 @@ class MatchingStore:
             _pick(item, "host_strain_id", "hostStrainId"),
             host_name,
             _pick(item, "host_species", "hostSpecies"),
-            str(_pick(item, "assay_type", "assayType", default="spot") or "spot"),
+            assay_type_val,
             lysis_score,
-            _to_float_or_none(_pick(item, "eop")),
+            eop_val,
             spot_grade,
-            _to_float_or_none(_pick(item, "plaque_diameter_mm", "plaqueDiameterMm")),
-            _to_float_or_none(_pick(item, "halo_diameter_mm", "haloDiameterMm")),
-            _to_float_or_none(_pick(item, "moi")),
-            _pick(item, "assay_date", "assayDate"),
-            _pick(item, "operator"),
-            _pick(item, "notes"),
+            plaque_val,
+            halo_val,
+            moi_val,
+            norm_assay_date,
+            operator_val,
+            notes_val,
             created_at,
             now,
             panel_id,
             raw_phage_name or None,
-            _serialize_json_field(raw_cond),
-            _to_int_or_default(_pick(item, "replicate_index", "replicateIndex"), 1),
+            cond_str,
+            rep_val,
             _to_float_or_none(_pick(item, "growth_inhibition_pct", "growthInhibitionPct")),
             _to_float_or_none(_pick(item, "auc_ratio", "aucRatio")),
-            _serialize_json_field(raw_od),
+            od_str,
             str(_pick(item, "source_type", "sourceType", default="manual") or "manual"),
             connector_id,
             external_key,
@@ -1414,6 +1987,7 @@ class MatchingStore:
             is_verified,
             plate_id_val,
             well_label_val,
+            cloud_sync_id_val,
         )
         return is_update, assay_id, params
 
@@ -1423,7 +1997,7 @@ class MatchingStore:
         points: Sequence[Mapping[str, Any]],
         control_points: Optional[Sequence[Mapping[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """计算 OD600 生长曲线 AUC 与抑制率并回写测定记录。"""
+        """计算 OD600 生长曲线 AUC 与抑制率并回写测定记录与分表。"""
         existing = self.get_assay(assay_id)
         if existing is None:
             raise LookupError(f"测定记录不存在: {assay_id}")
@@ -1434,22 +2008,47 @@ class MatchingStore:
             "control": list(control_points) if control_points is not None else None,
             "metrics": metrics,
         }
+        payload_json = json.dumps(payload, ensure_ascii=False)
         now = datetime.now().isoformat()
 
         with closing(self._connect()) as conn:
             conn.execute(
                 """
+                INSERT INTO phage_assay_curves (
+                    assay_id, od_curve_json, auc_ratio, growth_inhibition_pct, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(assay_id) DO UPDATE SET
+                    od_curve_json = excluded.od_curve_json,
+                    auc_ratio = excluded.auc_ratio,
+                    growth_inhibition_pct = excluded.growth_inhibition_pct,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    assay_id,
+                    payload_json,
+                    metrics["auc_ratio"],
+                    metrics["growth_inhibition_pct"],
+                    existing.get("created_at") or now,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
                 UPDATE phage_host_assays
-                SET od_curve_json = ?, auc_ratio = ?, growth_inhibition_pct = ?, updated_at = ?
+                SET od_curve_json = NULL, auc_ratio = ?, growth_inhibition_pct = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
-                    json.dumps(payload, ensure_ascii=False),
                     metrics["auc_ratio"],
                     metrics["growth_inhibition_pct"],
                     now,
                     assay_id,
                 ),
+            )
+            self._refresh_profiles_for_pairs_in_tx(
+                conn,
+                [(str(existing.get("phage_sample_id") or ""), str(existing.get("host_name") or ""))],
             )
             targets = self._emit_assays_upsert_in_tx(conn, [assay_id])
             conn.commit()
@@ -1465,6 +2064,227 @@ class MatchingStore:
         return updated
 
     # ─── 实体自动绑定与一键逻辑入库 ────────────────────────────
+
+    @staticmethod
+    def _exact_dedup_key(row: sqlite3.Row) -> Tuple[Any, ...]:
+        """构建历史测定行等价去重指纹（忽略 id/时间戳/外部连接器行键，保留核心实验参数）。"""
+        pid = str(row["phage_sample_id"] or "").strip()
+        p_name = str(row["phage_name"] or "").strip().lower()
+        phage_ident = pid if (pid and not pid.startswith("ext:")) else f"name:{p_name or pid.lower()}"
+        hid = str(row["host_strain_id"] or "").strip()
+        h_name = str(row["host_name"] or "").strip().lower()
+        host_ident = hid if (hid and not hid.startswith("ext:")) else f"name:{h_name or hid.lower()}"
+        grade, score = normalize_spot_grade_and_score(row["spot_grade"], row["lysis_score"])
+        return (
+            phage_ident,
+            host_ident,
+            str(row["assay_type"] or "spot").strip().lower(),
+            normalize_assay_date(row["assay_date"]) or "",
+            int(row["replicate_index"]) if row["replicate_index"] is not None else 1,
+            grade or "",
+            score,
+            _to_float_or_none(row["eop"]),
+            _to_float_or_none(row["plaque_diameter_mm"]),
+            _to_float_or_none(row["halo_diameter_mm"]),
+            _to_float_or_none(row["moi"]),
+            _to_float_or_none(row["growth_inhibition_pct"]),
+            _to_float_or_none(row["auc_ratio"]),
+            str(row["notes"] or "").strip(),
+            str(row["operator"] or "").strip(),
+            _normalize_json_text(row["condition_json"]),
+            _normalize_json_text(
+                row["effective_od_curve_json"]
+                if "effective_od_curve_json" in row.keys()
+                else row["od_curve_json"]
+            ),
+        )
+
+    @staticmethod
+    def _dedup_winner_rank(row: sqlite3.Row) -> Tuple[Any, ...]:
+        """选择去重保留主记录的确定性权重：实验板/孔位与关联完备者优先。"""
+        keys = row.keys()
+        has_plate = 1 if ("plate_id" in keys and str(row["plate_id"] or "").strip()) else 0
+        has_well = 1 if ("well_label" in keys and str(row["well_label"] or "").strip()) else 0
+        has_panel = 1 if str(row["panel_id"] or "").strip() else 0
+        od_raw = row["effective_od_curve_json"] if "effective_od_curve_json" in keys else row["od_curve_json"]
+        has_curve = 1 if str(od_raw or "").strip() else 0
+        pid = str(row["phage_sample_id"] or "").strip()
+        hid = str(row["host_strain_id"] or "").strip()
+        linked_score = (1 if pid and not pid.startswith("ext:") else 0) + (
+            1 if hid and not hid.startswith("ext:") else 0
+        )
+        is_ver = 1 if bool(row["is_verified"] if row["is_verified"] is not None else 1) else 0
+        return (
+            1 if (has_plate and has_well) else 0,
+            has_plate,
+            has_panel,
+            has_curve,
+            linked_score,
+            is_ver,
+            str(row["updated_at"] or ""),
+            str(row["created_at"] or ""),
+            str(row["id"] or ""),
+        )
+
+    @staticmethod
+    def _rows_scope_compatible(winner: sqlite3.Row, cand: sqlite3.Row) -> bool:
+        """避免将明确属于不同面板或不同实验板/点位的独立测定误合并。"""
+        w_panel = str(winner["panel_id"] or "").strip()
+        c_panel = str(cand["panel_id"] or "").strip()
+        if w_panel and c_panel and w_panel != c_panel:
+            return False
+        w_keys = winner.keys()
+        c_keys = cand.keys()
+        w_plate = str(winner["plate_id"] or "").strip() if "plate_id" in w_keys else ""
+        c_plate = str(cand["plate_id"] or "").strip() if "plate_id" in c_keys else ""
+        w_well = str(winner["well_label"] or "").strip() if "well_label" in w_keys else ""
+        c_well = str(cand["well_label"] or "").strip() if "well_label" in c_keys else ""
+        if w_plate and c_plate and (w_plate != c_plate or (w_well and c_well and w_well != c_well)):
+            return False
+        return True
+
+    @staticmethod
+    def _anchor_missing_assay_cloud_sync_ids_in_tx(
+        conn: sqlite3.Connection,
+        rows: Sequence[sqlite3.Row],
+        excluded_ids: set[str],
+    ) -> int:
+        """为尚未写入 cloud_sync_id 的存量测定原位补齐持久云端主键锚定。"""
+        from src.backend.services.cloud_db import row_mapper
+
+        updates: List[Tuple[str, str]] = []
+        for row in rows:
+            aid = str(row["id"] or "").strip()
+            if not aid or aid in excluded_ids:
+                continue
+            keys = row.keys()
+            current_cid = str(row["cloud_sync_id"] or "").strip() if "cloud_sync_id" in keys else ""
+            if current_cid:
+                continue
+            anchor_id = row_mapper.resolve_assay_cloud_id(dict(row))
+            if anchor_id:
+                updates.append((anchor_id, aid))
+        if updates:
+            conn.executemany(
+                "UPDATE phage_host_assays SET cloud_sync_id = ? WHERE id = ? AND (cloud_sync_id IS NULL OR TRIM(cloud_sync_id) = '')",
+                updates,
+            )
+        return len(updates)
+
+    def deduplicate_exact_assays(self, *, dry_run: bool = False) -> Dict[str, Any]:
+        """安全清理等价重复测定记录，保留最优主记录并向云端同步 Outbox 写入删除墓碑。"""
+        now = datetime.now().isoformat()
+        with closing(self._connect()) as conn:
+            rows = conn.execute(self._assay_curve_select_sql()).fetchall()
+            buckets: Dict[Tuple[Any, ...], List[sqlite3.Row]] = {}
+            for row in rows:
+                buckets.setdefault(self._exact_dedup_key(row), []).append(row)
+
+            kept_ids: List[str] = []
+            deleted_rows: List[sqlite3.Row] = []
+            date_fix_ids: List[str] = []
+            group_count = 0
+
+            for bucket in buckets.values():
+                if len(bucket) <= 1:
+                    continue
+                ordered = sorted(bucket, key=self._dedup_winner_rank, reverse=True)
+                winner = ordered[0]
+                dups = [r for r in ordered[1:] if self._rows_scope_compatible(winner, r)]
+                if not dups:
+                    continue
+                group_count += 1
+                kept_ids.append(str(winner["id"]))
+                deleted_rows.extend(dups)
+
+            deleted_ids = [str(r["id"]) for r in deleted_rows]
+            deleted_id_set = set(deleted_ids)
+            if dry_run:
+                pending_anchor_count = sum(
+                    1
+                    for r in rows
+                    if str(r["id"]) not in deleted_id_set
+                    and ("cloud_sync_id" not in r.keys() or not str(r["cloud_sync_id"] or "").strip())
+                )
+                return {
+                    "dry_run": True,
+                    "scanned_count": len(rows),
+                    "duplicate_groups": group_count,
+                    "deleted_count": len(deleted_ids),
+                    "anchored_cloud_id_count": pending_anchor_count,
+                    "kept_ids": kept_ids,
+                    "deleted_ids": deleted_ids,
+                }
+
+            targets: List[str] = []
+            affected_pairs: List[Tuple[str, str]] = []
+            if deleted_ids:
+                for idx in range(0, len(deleted_ids), 400):
+                    chunk = deleted_ids[idx : idx + 400]
+                    placeholders = ", ".join(["?"] * len(chunk))
+                    conn.execute(f"DELETE FROM phage_assay_curves WHERE assay_id IN ({placeholders})", tuple(chunk))
+                    conn.execute(f"DELETE FROM phage_host_assays WHERE id IN ({placeholders})", tuple(chunk))
+
+                from src.backend.services.cloud_db import write_hooks
+
+                for old_row in deleted_rows:
+                    o_keys = old_row.keys()
+                    affected_pairs.append(
+                        (str(old_row["phage_sample_id"] or ""), str(old_row["host_name"] or ""))
+                    )
+                    old_od_raw = (
+                        old_row["effective_od_curve_json"]
+                        if "effective_od_curve_json" in o_keys
+                        else old_row["od_curve_json"]
+                    )
+                    targets.extend(
+                        write_hooks.record_assay_delete_in_tx(
+                            conn,
+                            str(old_row["id"]),
+                            external_row_key=old_row["external_row_key"],
+                            cloud_sync_id=old_row["cloud_sync_id"] if "cloud_sync_id" in o_keys else None,
+                            has_od_curve=bool(str(old_od_raw or "").strip()),
+                        )
+                    )
+
+            for row in rows:
+                aid = str(row["id"])
+                if aid in set(deleted_ids):
+                    continue
+                raw_date = row["assay_date"]
+                norm_date = normalize_assay_date(raw_date)
+                if raw_date is not None and str(raw_date).strip() != str(norm_date or ""):
+                    conn.execute(
+                        "UPDATE phage_host_assays SET assay_date = ?, updated_at = ? WHERE id = ?",
+                        (norm_date, now, aid),
+                    )
+                    date_fix_ids.append(aid)
+                    affected_pairs.append(
+                        (str(row["phage_sample_id"] or ""), str(row["host_name"] or ""))
+                    )
+
+            if affected_pairs:
+                self._refresh_profiles_for_pairs_in_tx(conn, affected_pairs)
+            anchored_count = self._anchor_missing_assay_cloud_sync_ids_in_tx(conn, rows, deleted_id_set)
+            if date_fix_ids:
+                targets.extend(self._emit_assays_upsert_in_tx(conn, date_fix_ids))
+            conn.commit()
+
+        if targets:
+            from src.backend.services.cloud_db import write_hooks
+
+            write_hooks.emit_after_commit(targets)
+
+        return {
+            "dry_run": False,
+            "scanned_count": len(rows),
+            "duplicate_groups": group_count,
+            "deleted_count": len(deleted_ids),
+            "normalized_date_count": len(date_fix_ids),
+            "anchored_cloud_id_count": anchored_count,
+            "kept_ids": kept_ids,
+            "deleted_ids": deleted_ids,
+        }
 
     def get_record_names_by_ids(self, record_ids: Sequence[str]) -> Dict[str, str]:
         """批量查询 records 表中的展示名称。"""
@@ -1541,26 +2361,31 @@ class MatchingStore:
             auto_linked_count = 0
             unresolved_phages_map: Dict[str, Dict[str, Any]] = {}
             unresolved_hosts_map: Dict[str, Dict[str, Any]] = {}
+            refreshed_pairs: List[Tuple[str, str]] = []
             now = datetime.now().isoformat()
 
             for row in assay_rows:
                 assay_id = str(row["id"])
                 pid = str(row["phage_sample_id"] or "").strip()
                 p_name = str(row["phage_name"] or "").strip()
+                h_name = str(row["host_name"] or "").strip()
+                effective_pid = pid
                 if not pid or pid.startswith("ext:") or pid not in valid_record_ids:
                     p_candidates = [p_name, pid[4:] if pid.startswith("ext:") else pid]
                     matched, reason = self._match_unique_record(
                         p_candidates, indices, preferred_sample_type="phage"
                     )
                     if matched is not None:
+                        effective_pid = str(matched["id"])
                         conn.execute(
                             """
                             UPDATE phage_host_assays
                             SET phage_sample_id = ?, phage_name = COALESCE(NULLIF(phage_name, ''), ?), updated_at = ?
                             WHERE id = ?
                             """,
-                            (str(matched["id"]), str(matched["name"]), now, assay_id),
+                            (effective_pid, str(matched["name"]), now, assay_id),
                         )
+                        refreshed_pairs.extend([(pid, h_name), (effective_pid, h_name)])
                         auto_linked_count += 1
                     else:
                         u_key = p_name or pid
@@ -1580,7 +2405,6 @@ class MatchingStore:
                         entry["assay_count"] += 1
 
                 hid = str(row["host_strain_id"] or "").strip()
-                h_name = str(row["host_name"] or "").strip()
                 if not hid or hid.startswith("ext:") or hid not in valid_record_ids:
                     matched_h, reason_h = self._match_unique_record(
                         [h_name, hid[4:] if hid.startswith("ext:") else hid],
@@ -1598,6 +2422,7 @@ class MatchingStore:
                             """,
                             (str(matched_h["id"]), matched_h["species"], now, assay_id),
                         )
+                        refreshed_pairs.append((effective_pid, h_name))
                         auto_linked_count += 1
                     else:
                         entry_h = unresolved_hosts_map.setdefault(
@@ -1614,6 +2439,8 @@ class MatchingStore:
                         entry_h["assay_ids"].append(assay_id)
                         entry_h["assay_count"] += 1
 
+            if refreshed_pairs:
+                self._refresh_profiles_for_pairs_in_tx(conn, refreshed_pairs)
             conn.commit()
 
         return {
@@ -1723,6 +2550,7 @@ class MatchingStore:
                     )
                 )
             if backfilled_assay_ids:
+                self._refresh_profiles_for_pairs_in_tx(conn, None)
                 targets.extend(self._emit_assays_upsert_in_tx(conn, backfilled_assay_ids))
 
             conn.commit()
@@ -1832,20 +2660,33 @@ class MatchingStore:
         direction: str,
         records: Mapping[str, sqlite3.Row],
     ) -> List[Dict[str, Any]]:
-        """同一对端存在复孔/多面板测定时聚合为一条关联，保留最新一条可编辑。"""
-        grouped: Dict[str, Dict[str, Any]] = {}
+        """同一对端存在复孔/多面板测定时采用统一共识口径聚合为一条关联。"""
+        buckets: Dict[str, List[sqlite3.Row]] = {}
         for row in rows:
-            item = MatchingStore._lysis_link_item(row, direction=direction, records=records)
-            key = item["partner_id"] or f"name:{str(item['partner_name']).strip().lower()}"
-            current = grouped.get(key)
-            if current is None:
-                item["assay_count"] = 1
-                item["assay_ids"] = [item["assay_id"]]
-                grouped[key] = item
-            else:
-                current["assay_count"] += 1
-                current["assay_ids"].append(item["assay_id"])
-        return list(grouped.values())
+            pid = str(row["host_strain_id"] or "").strip() if direction == "as_phage" else str(row["phage_sample_id"] or "").strip()
+            pname = str(row["host_name"] or "").strip() if direction == "as_phage" else str(row["phage_name"] or "").strip()
+            key = pid or f"name:{pname.lower()}"
+            buckets.setdefault(key, []).append(row)
+
+        grouped: List[Dict[str, Any]] = []
+        for bucket_rows in buckets.values():
+            consensus = resolve_pair_consensus([dict(r) for r in bucket_rows])
+            rep_row = consensus["latest_row"]
+            rep_id = str(rep_row["id"]) if rep_row is not None else str(bucket_rows[0]["id"])
+            matched_row = next((r for r in bucket_rows if str(r["id"]) == rep_id), bucket_rows[0])
+            item = MatchingStore._lysis_link_item(matched_row, direction=direction, records=records)
+            item["spot_grade"] = consensus["spot_grade"]
+            item["lysis_score"] = consensus["lysis_score"]
+            item["eop"] = consensus["eop"]
+            item["is_lytic"] = consensus["is_positive"]
+            item["has_halo"] = consensus["has_halo"]
+            item["is_turbid"] = consensus["is_turbid"]
+            item["compact_grade"] = consensus["compact_grade"]
+            item["has_conflict"] = consensus["has_conflict"]
+            item["assay_count"] = len(bucket_rows)
+            item["assay_ids"] = [str(r["id"]) for r in bucket_rows]
+            grouped.append(item)
+        return grouped
 
     def list_lysis_links(self, record_id: str) -> Dict[str, Any]:
         """查询某记录的双向裂解关联：它裂解了哪些菌株 / 被哪些噬菌体裂解。"""
@@ -1855,10 +2696,11 @@ class MatchingStore:
 
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                """
-                SELECT * FROM phage_host_assays
-                WHERE phage_sample_id = ? OR host_strain_id = ?
-                ORDER BY updated_at DESC, created_at DESC
+                f"""
+                SELECT a.* FROM phage_host_assays a
+                WHERE (a.phage_sample_id = ? OR a.host_strain_id = ?)
+                  AND {self._ACTIVE_ASSAY_SQL}
+                ORDER BY a.updated_at DESC, a.created_at DESC
                 """,
                 (rid, rid),
             ).fetchall()
@@ -1894,19 +2736,17 @@ class MatchingStore:
         }
 
     def get_lysis_link_summary(self) -> Dict[str, Any]:
-        """按记录统计具备实际裂解能力的关联数量（排除 0 分无裂解测定），与 _group_lysis_rows 同口径。"""
+        """按记录统计具备实际裂解能力的关联数量（与 resolve_pair_consensus 及 _group_lysis_rows 同口径）。"""
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                """
-                SELECT phage_sample_id, host_strain_id, host_name, lysis_score, eop, spot_grade
-                FROM phage_host_assays
-                ORDER BY updated_at DESC, created_at DESC
+                f"""
+                SELECT a.* FROM phage_host_assays a
+                WHERE {self._ACTIVE_ASSAY_SQL}
+                ORDER BY a.updated_at DESC, a.created_at DESC
                 """
             ).fetchall()
 
-        seen_pairs: set[Tuple[str, str]] = set()
-        phage_hosts: Dict[str, set[str]] = {}
-        host_phages: Dict[str, set[str]] = {}
+        pair_buckets: Dict[Tuple[str, str, Optional[str]], List[Dict[str, Any]]] = {}
         for row in rows:
             pid = str(row["phage_sample_id"] or "").strip()
             hid = str(row["host_strain_id"] or "").strip()
@@ -1916,15 +2756,18 @@ class MatchingStore:
             host_key = hid if hid else (f"name:{h_name.lower()}" if h_name else "")
             if not host_key:
                 continue
-            pair = (pid, host_key)
-            if pair in seen_pairs:
-                continue
-            seen_pairs.add(pair)
-            if not is_assay_lytic(row["lysis_score"], row["eop"], row["spot_grade"]):
+            valid_hid = hid if (hid and not hid.startswith("ext:")) else None
+            pair_buckets.setdefault((pid, host_key, valid_hid), []).append(dict(row))
+
+        phage_hosts: Dict[str, set[str]] = {}
+        host_phages: Dict[str, set[str]] = {}
+        for (pid, host_key, valid_hid), pair_rows in pair_buckets.items():
+            consensus = resolve_pair_consensus(pair_rows)
+            if not consensus["is_positive"]:
                 continue
             phage_hosts.setdefault(pid, set()).add(host_key)
-            if hid and not hid.startswith("ext:"):
-                host_phages.setdefault(hid, set()).add(pid)
+            if valid_hid:
+                host_phages.setdefault(valid_hid, set()).add(pid)
 
         as_phage = {pid: len(hosts) for pid, hosts in phage_hosts.items() if hosts}
         as_host = {hid: len(phages) for hid, phages in host_phages.items() if phages}
@@ -2171,21 +3014,11 @@ class MatchingStore:
                     skipped.append({"index": idx, "record_id": target_id, "reason": "缺少有效的噬菌体或宿主名称"})
                     continue
                 _, assay_id, params = prepared
-                cursor.execute(
-                    """
-                    INSERT OR REPLACE INTO phage_host_assays (
-                        id, phage_sample_id, host_strain_id, host_name, host_species,
-                        assay_type, lysis_score, eop, spot_grade, plaque_diameter_mm,
-                        halo_diameter_mm, moi, assay_date, operator, notes,
-                        created_at, updated_at,
-                        panel_id, phage_name, condition_json, replicate_index,
-                        growth_inhibition_pct, auc_ratio, od_curve_json,
-                        source_type, source_connector_id, external_row_key,
-                        synced_at, is_verified, plate_id, well_label
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    params,
+                self._upsert_assay_row_with_split_curve(
+                    cursor,
+                    assay_id=assay_id,
+                    params=params,
+                    now=now,
                 )
                 saved_ids.append(assay_id)
                 if prior is not None:
@@ -2193,6 +3026,12 @@ class MatchingStore:
                 else:
                     created_count += 1
 
+            affected_pairs = [(p, h) for p, h in ((_row["phage_sample_id"], _row["host_name"]) for _row in cursor.execute(
+                f"SELECT phage_sample_id, host_name FROM phage_host_assays WHERE id IN ({', '.join(['?'] * len(saved_ids))})",
+                tuple(saved_ids),
+            ).fetchall())] if saved_ids else []
+            if affected_pairs:
+                self._refresh_profiles_for_pairs_in_tx(conn, affected_pairs)
             targets = self._emit_assays_upsert_in_tx(conn, saved_ids)
             conn.commit()
             if targets:
@@ -2201,7 +3040,10 @@ class MatchingStore:
                 write_hooks.emit_after_commit(targets)
             saved_items: List[Dict[str, Any]] = []
             for aid in saved_ids:
-                row = cursor.execute("SELECT * FROM phage_host_assays WHERE id = ?", (aid,)).fetchone()
+                row = cursor.execute(
+                    f"{self._assay_curve_select_sql()} WHERE a.id = ?",
+                    (aid,),
+                ).fetchone()
                 if row:
                     saved_items.append(self._row_to_assay(row))
 
@@ -2231,33 +3073,51 @@ class MatchingStore:
             host_id = str(row["host_strain_id"] or "").strip()
             if phage_id and host_id:
                 old_assays = conn.execute(
-                    "SELECT id, external_row_key, od_curve_json FROM phage_host_assays WHERE phage_sample_id = ? AND host_strain_id = ?",
+                    f"{self._assay_curve_select_sql()} WHERE a.phage_sample_id = ? AND a.host_strain_id = ?",
                     (phage_id, host_id),
                 ).fetchall()
+                del_ids = [str(r["id"]) for r in old_assays]
+                if del_ids:
+                    ph = ", ".join(["?"] * len(del_ids))
+                    conn.execute(f"DELETE FROM phage_assay_curves WHERE assay_id IN ({ph})", tuple(del_ids))
                 cursor = conn.execute(
                     "DELETE FROM phage_host_assays WHERE phage_sample_id = ? AND host_strain_id = ?",
                     (phage_id, host_id),
                 )
             else:
                 old_assays = conn.execute(
-                    "SELECT id, external_row_key, od_curve_json FROM phage_host_assays WHERE id = ?",
+                    f"{self._assay_curve_select_sql()} WHERE a.id = ?",
                     (aid,),
                 ).fetchall()
+                conn.execute("DELETE FROM phage_assay_curves WHERE assay_id = ?", (aid,))
                 cursor = conn.execute("DELETE FROM phage_host_assays WHERE id = ?", (aid,))
             deleted = cursor.rowcount > 0
             targets: List[str] = []
             if deleted:
                 from src.backend.services.cloud_db import write_hooks
 
+                affected_pairs: List[Tuple[str, str]] = []
                 for old_assay in old_assays:
+                    o_keys = old_assay.keys()
+                    affected_pairs.append(
+                        (str(old_assay["phage_sample_id"] or ""), str(old_assay["host_name"] or ""))
+                    )
+                    old_od_raw = (
+                        old_assay["effective_od_curve_json"]
+                        if "effective_od_curve_json" in o_keys
+                        else old_assay["od_curve_json"]
+                    )
                     targets.extend(
                         write_hooks.record_assay_delete_in_tx(
                             conn,
                             str(old_assay["id"]),
                             external_row_key=old_assay["external_row_key"],
-                            has_od_curve=bool(str(old_assay["od_curve_json"] or "").strip()),
+                            cloud_sync_id=old_assay["cloud_sync_id"] if "cloud_sync_id" in o_keys else None,
+                            has_od_curve=bool(str(old_od_raw or "").strip()),
                         )
                     )
+                if affected_pairs:
+                    self._refresh_profiles_for_pairs_in_tx(conn, affected_pairs)
             conn.commit()
         if targets:
             from src.backend.services.cloud_db import write_hooks

@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 68 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 70 份子文档）。
 
 ## 目录结构
 
@@ -36,6 +36,7 @@ docs/
 
 - [plans/biobank_matching_upgrade_plan.md](plans/biobank_matching_upgrade_plan.md) — 菌毒种库 6 卡片重构、配型谱与在线文档插件体系实施计划
 - [plans/matching_plate_phase2_plan.md](plans/matching_plate_phase2_plan.md) — 配型谱「实验-板-点位」阶段 2/3 实施计划（工作单、点位编辑、矩阵按实验过滤）
+- [plans/matching_storage_and_sync_refactor_plan.md](plans/matching_storage_and_sync_refactor_plan.md) — 配型谱数据存储分层与在线文档矩阵主导同步重构计划（方案 1）
 - [plans/phage_platform_upgrade_plan.md](plans/phage_platform_upgrade_plan.md) — 噬菌体研究能力补齐、架构消重与交互重做 5 阶段实施计划
 - [plans/phage_structure_optimization_plan.md](plans/phage_structure_optimization_plan.md) — 噬菌体结构与尾型预测优化阶段计划
 
@@ -57,6 +58,7 @@ docs/
 - [records/biobank/matching_experiment_plate_record.md](records/biobank/matching_experiment_plate_record.md) — 配型谱「实验-板-点位」录入模型阶段 1（实验设计、整板读数、作废语义）研发留档
 - [records/biobank/remote_login_qr_record.md](records/biobank/remote_login_qr_record.md) — 局域网远程扫码登录：headless 截取二维码回传页面展示（共享会话）留档
 - [records/biobank/matching_perf_and_host_matrix_labels_record.md](records/biobank/matching_perf_and_host_matrix_labels_record.md) — 配型谱性能优化、内嵌双进化树、表型相似度推测、板读数升级、双语帮助中心与 BLAST/属码体验修复留档（v2.7.38 – v2.7.67）
+- [records/biobank/matching_storage_and_sync_refactor_record.md](records/biobank/matching_storage_and_sync_refactor_record.md) — 配型谱分层物化存储（画像/曲线拆表、稀疏矩阵、布局去重、持久主键锚定）与在线文档矩阵主导双向同步重构留档
 
 ### 3.2 噬菌体平台与生信流水线 (`records/phage_and_bio/`)
 

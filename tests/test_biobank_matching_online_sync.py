@@ -267,16 +267,35 @@ def test_matching_template_xlsx_generation_with_data_and_empty_mode(tmp_path: Pa
 
     xlsx_bytes = build_matching_workbook_xlsx_bytes(db_path, panel_id=panel_id, include_existing_data=True)
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
-    assert wb.sheetnames == ["SMBS-明细", "SMBS-矩阵"]
-    detail_ws = wb["SMBS-明细"]
+    assert wb.sheetnames == ["SMBS-矩阵", "SMBS-汇总"]
+    summary_ws = wb["SMBS-汇总"]
+    assert summary_ws.max_row == 3  # 1 表头 + 2 条阳性记录
+
+    # 完整归档模式（archive_full）仍保留 19 列全量历史明细表
+    archive_bytes = build_matching_workbook_xlsx_bytes(
+        db_path, panel_id=panel_id, include_existing_data=True, export_mode="archive_full"
+    )
+    wb_archive = openpyxl.load_workbook(io.BytesIO(archive_bytes), data_only=True)
+    assert wb_archive.sheetnames == ["SMBS-明细", "SMBS-矩阵"]
+    detail_ws = wb_archive["SMBS-明细"]
     assert [cell.value for cell in detail_ws[1]] == list(MATCHING_DETAIL_HEADERS)
     assert detail_ws.cell(row=2, column=1).value == "SMPS0001"
     assert detail_ws.cell(row=2, column=2).value == "HP001"
     assert detail_ws.cell(row=2, column=7).value == "CL"
 
     # 向后兼容 split_by_species=False 单工作表导出模式
-    legacy_bytes = build_matching_workbook_xlsx_bytes(
+    legacy_compact_bytes = build_matching_workbook_xlsx_bytes(
         db_path, panel_id=panel_id, include_existing_data=True, split_by_species=False
+    )
+    wb_legacy_compact = openpyxl.load_workbook(io.BytesIO(legacy_compact_bytes), data_only=True)
+    assert wb_legacy_compact.sheetnames == ["配型矩阵", "配型汇总"]
+
+    legacy_bytes = build_matching_workbook_xlsx_bytes(
+        db_path,
+        panel_id=panel_id,
+        include_existing_data=True,
+        split_by_species=False,
+        export_mode="archive_full",
     )
     wb_legacy = openpyxl.load_workbook(io.BytesIO(legacy_bytes), data_only=True)
     assert wb_legacy.sheetnames == [MATCHING_DETAIL_SHEET_NAME, MATCHING_MATRIX_SHEET_NAME]
@@ -293,8 +312,8 @@ def test_matching_template_xlsx_generation_with_data_and_empty_mode(tmp_path: Pa
 
     empty_bytes = build_matching_workbook_xlsx_bytes(db_path, include_existing_data=False)
     wb_empty = openpyxl.load_workbook(io.BytesIO(empty_bytes), data_only=True)
-    assert wb_empty.sheetnames == ["SMBS-明细", "SMBS-矩阵"]
-    empty_ws = wb_empty["SMBS-明细"]
+    assert wb_empty.sheetnames == ["SMBS-矩阵", "SMBS-汇总"]
+    empty_ws = wb_empty["SMBS-汇总"]
     assert str(empty_ws.cell(row=2, column=1).value).startswith("示例：")
 
 
@@ -341,6 +360,7 @@ def test_push_matching_to_remote_initializes_sheets_clears_tail_and_syncs_finger
     res = push_matching_to_remote(
         pipeline,
         conn["id"],
+        export_mode="archive_full",
         session_factory=fake_session_factory,
     )
     assert res["ok"] is True
@@ -374,7 +394,9 @@ def test_push_matching_to_remote_initializes_sheets_clears_tail_and_syncs_finger
     # 模拟旧表存在多余尾行：向第 5 行写入垃圾数据，重新推送 2 行数据应触发 clear_range 清尾
     detail_sh = next(s for s in fake_db.sheets.values() if s["title"] == "SMBS-明细")
     detail_sh["cells"][(5, 0)] = "STALE_ROW"
-    res2 = push_matching_to_remote(pipeline, conn["id"], session_factory=fake_session_factory)
+    res2 = push_matching_to_remote(
+        pipeline, conn["id"], export_mode="archive_full", session_factory=fake_session_factory
+    )
     assert res2["ok"] is True
     assert any(c[0] == "SMBS-明细" and c[1] == 3 and c[2] == 5 for c in fake_db.clear_calls)
     assert (5, 0) not in detail_sh["cells"]
@@ -590,10 +612,10 @@ def test_push_matching_diff_cell_writes_and_remote_conflict_guard(tmp_path: Path
     assert res3["matrix_updated_cells"] == 0
     assert res3["updated_cells"] == 1
 
-    # 4. 模拟同事直接改动远端在线表第 1 行点滴等级，且本地也改了一处 -> 必须触发冲突拦截
-    detail_sh = next(s for s in fake_db.sheets.values() if s["title"] == "SMBS-明细")
-    detail_sh["cells"][(1, 6)] = "++"
-    detail_sh["cells"][(1, 7)] = "3"
+    # 4. 模拟同事直接改动远端在线矩阵表单元格，且本地也改了一处 -> 必须触发冲突拦截
+    matrix_sh = next(s for s in fake_db.sheets.values() if s["title"] == "SMBS-矩阵")
+    orig_matrix_val = matrix_sh["cells"][(1, 1)]
+    matrix_sh["cells"][(1, 1)] = "+"
     store.upsert_assays_batch(
         [
             {
@@ -619,7 +641,7 @@ def test_push_matching_diff_cell_writes_and_remote_conflict_guard(tmp_path: Path
     assert conflict_res["conflict"] is True
     assert conflict_res["error_code"] == "remote_conflict"
     assert len(fake_db.batch_write_calls) == writes_before_conflict
-    assert detail_sh["cells"][(1, 6)] == "++"
+    assert matrix_sh["cells"][(1, 1)] == "+"
 
     # 5. 用户确认强制覆盖后，携带 force_overwrite=True 成功写入
     forced_res = push_matching_to_remote(
@@ -632,7 +654,7 @@ def test_push_matching_diff_cell_writes_and_remote_conflict_guard(tmp_path: Path
     assert forced_res["ok"] is True
     assert forced_res["verified"] is True
     assert forced_res["force_overwritten"] is True
-    assert detail_sh["cells"][(1, 6)] == "CL"
+    assert matrix_sh["cells"][(1, 1)] == orig_matrix_val
 
     # 6. 首次接入（last_fingerprint 为空）但远端已有与本地不同的数据时，同样保护拦截
     conn_new = pipeline.create_connector(
@@ -643,8 +665,7 @@ def test_push_matching_diff_cell_writes_and_remote_conflict_guard(tmp_path: Path
             "config": {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0002", "profile_name": "default"},
         }
     )
-    detail_sh["cells"][(1, 6)] = "+"
-    detail_sh["cells"][(1, 7)] = "2"
+    matrix_sh["cells"][(1, 1)] = "+"
     guard_res = push_matching_to_remote(
         pipeline,
         conn_new["id"],
@@ -772,11 +793,11 @@ def test_matching_multi_species_split_xlsx_and_isolated_matrices(tmp_path: Path)
     xlsx_bytes = build_matching_workbook_xlsx_bytes(db_path, panel_id=panel_id, include_existing_data=True)
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
     for g in tables["groups"]:
-        assert g["detail_sheet_name"] in wb.sheetnames
         assert g["matrix_sheet_name"] in wb.sheetnames
-        d_idx = wb.sheetnames.index(g["detail_sheet_name"])
+        assert g["summary_sheet_name"] in wb.sheetnames
         m_idx = wb.sheetnames.index(g["matrix_sheet_name"])
-        assert m_idx == d_idx + 1
+        s_idx = wb.sheetnames.index(g["summary_sheet_name"])
+        assert s_idx == m_idx + 1
 
 
 def test_push_matching_multi_species_migrates_legacy_sheets_and_roundtrips_fingerprint(
@@ -869,18 +890,18 @@ def test_push_matching_multi_species_migrates_legacy_sheets_and_roundtrips_finge
     res = push_matching_to_remote(pipeline, conn["id"], panel_id=panel_id, session_factory=fake_session_factory)
     assert res["ok"] is True
     assert res["verified"] is True
-    assert set(res["detail_sheet_names"]) == {"HJBV-明细", "SMBS-明细"}
+    assert set(res["summary_sheet_names"]) == {"HJBV-汇总", "SMBS-汇总"}
     assert set(res["matrix_sheet_names"]) == {"HJBV-矩阵", "SMBS-矩阵"}
     assert set(res["removed_legacy_sheets"]) == {MATCHING_DETAIL_SHEET_NAME, MATCHING_MATRIX_SHEET_NAME}
     titles = [s["title"] for s in fake_db.list_sheets_live()]
     assert MATCHING_DETAIL_SHEET_NAME not in titles
     assert MATCHING_MATRIX_SHEET_NAME not in titles
-    assert titles == ["HJBV-明细", "HJBV-矩阵", "SMBS-明细", "SMBS-矩阵"]
+    assert titles == ["HJBV-矩阵", "HJBV-汇总", "SMBS-矩阵", "SMBS-汇总"]
 
     updated_conn = pipeline.get_connector(conn["id"])
     assert updated_conn["auto_sync_sheet_id"] == ALL_MATCHING_SHEETS_ID
 
-    # 调度器全量合并拉取（自动跳过 *-矩阵）：指纹应 100% 匹配并报告 unchanged
+    # 调度器全量矩阵拉取（自动跳过 *-汇总）：指纹应 100% 匹配并报告 unchanged
     monkeypatch.setattr(
         TencentDocsBrowserConnector,
         "_export_sheets_with_browser",
@@ -891,21 +912,20 @@ def test_push_matching_multi_species_migrates_legacy_sheets_and_roundtrips_finge
     assert check_res["status"] == "unchanged"
     assert check_res["changed"] is False
 
-    # 远端修改 HJBV-明细 后再推送 -> 必须触发跨分表 remote_conflict 拦截；确认强制覆盖后仅增量修复该格
-    hjbv_sh = next(s for s in fake_db.sheets.values() if s["title"] == "HJBV-明细")
-    hjbv_sh["cells"][(1, 6)] = "+"
-    hjbv_sh["cells"][(1, 7)] = "2"
+    # 远端修改 HJBV-矩阵 后再推送 -> 必须触发跨分表 remote_conflict 拦截；确认强制覆盖后仅增量修复该格
+    hjbv_sh = next(s for s in fake_db.sheets.values() if s["title"] == "HJBV-矩阵")
+    hjbv_sh["cells"][(1, 1)] = "+"
     blocked = push_matching_to_remote(pipeline, conn["id"], panel_id=panel_id, session_factory=fake_session_factory)
     assert blocked["ok"] is False
     assert blocked["conflict"] is True
     assert blocked["error_code"] == "remote_conflict"
-    assert "HJBV-明细" in str(blocked["message"])
+    assert "HJBV-矩阵" in str(blocked["message"])
 
     forced = push_matching_to_remote(
         pipeline, conn["id"], panel_id=panel_id, force_overwrite=True, session_factory=fake_session_factory
     )
     assert forced["ok"] is True
-    assert hjbv_sh["cells"][(1, 6)] == "+++"
+    assert hjbv_sh["cells"][(1, 1)] == "+++"
 
 
 def test_matching_single_species_pull_prunes_only_target_group_and_empty_group_cleanup(
@@ -948,9 +968,13 @@ def test_matching_single_species_pull_prunes_only_target_group_and_empty_group_c
         default_panel_id=panel_id,
     )
 
-    # 1. local_file_sync 识别分属配型 .xlsx 为 __all_matching_sheets__ 而非 __all_strain_sheets__
+    # 1. local_file_sync 识别归档模式分属配型 .xlsx 为 __all_matching_sheets__ 而非 __all_strain_sheets__
     xlsx_path = tmp_path / "split_matching.xlsx"
-    xlsx_path.write_bytes(build_matching_workbook_xlsx_bytes(db_path, panel_id=panel_id, include_existing_data=True))
+    xlsx_path.write_bytes(
+        build_matching_workbook_xlsx_bytes(
+            db_path, panel_id=panel_id, include_existing_data=True, export_mode="archive_full"
+        )
+    )
     local_conn = LocalFileSyncConnector()
     local_sheets = local_conn.list_sheets({"path": str(xlsx_path)}, {})
     assert local_sheets[0].sheet_id == ALL_MATCHING_SHEETS_ID
@@ -982,7 +1006,13 @@ def test_matching_single_species_pull_prunes_only_target_group_and_empty_group_c
         del args, kwargs
         yield fake_db
 
-    push_matching_to_remote(pipeline, conn["id"], panel_id=panel_id, session_factory=fake_session_factory)
+    push_matching_to_remote(
+        pipeline,
+        conn["id"],
+        panel_id=panel_id,
+        export_mode="archive_full",
+        session_factory=fake_session_factory,
+    )
     monkeypatch.setattr(
         TencentDocsBrowserConnector,
         "_export_sheets_with_browser",
@@ -1020,6 +1050,7 @@ def test_matching_single_species_pull_prunes_only_target_group_and_empty_group_c
         pipeline,
         conn["id"],
         panel_id=panel_id,
+        export_mode="archive_full",
         force_overwrite=True,
         session_factory=fake_session_factory,
     )

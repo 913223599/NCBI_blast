@@ -207,7 +207,10 @@ class LocalFileSyncConnector(BaseDocConnector):
             from ..strain_sheet_normalizer import (
                 ALL_MATCHING_SHEETS_ID,
                 ALL_STRAIN_SHEETS_ID,
+                detect_matching_workbook_mode,
                 is_matching_detail_sheet,
+                is_matching_matrix_grid,
+                is_matching_summary_sheet_title,
                 is_strain_inventory_sheet,
                 is_summary_sheet_title,
             )
@@ -223,16 +226,27 @@ class LocalFileSyncConnector(BaseDocConnector):
                 )
                 for meta, _ in sheets
             ]
-            matching_sheets = [meta for meta, ds in sheets if is_matching_detail_sheet(meta.title, ds.headers)]
+            matching_mode = detect_matching_workbook_mode(sheets)
+            matching_detail_sheets = [meta for meta, ds in sheets if is_matching_detail_sheet(meta.title, ds.headers)]
+            matching_matrix_sheets = [meta for meta, ds in sheets if is_matching_matrix_grid(meta.title, ds.headers)]
             strain_sheets = [meta for meta, ds in sheets if is_strain_inventory_sheet(meta.title, ds.headers)]
             aggregates: List[SheetMeta] = []
-            if len(sheets) > 1 and matching_sheets:
+            if len(sheets) > 1 and matching_mode == "matrix_workbook" and matching_matrix_sheets:
                 aggregates.append(
                     SheetMeta(
                         sheet_id=ALL_MATCHING_SHEETS_ID,
-                        title=f"全部分属配型明细合并 (自动跳过矩阵页，共 {len(matching_sheets)} 表)",
-                        row_count=sum(m.row_count for m in matching_sheets),
-                        col_count=max((m.col_count for m in matching_sheets), default=0),
+                        title=f"全部分属配型矩阵合并 (共 {len(matching_matrix_sheets)} 表)",
+                        row_count=sum(m.row_count for m in matching_matrix_sheets),
+                        col_count=max((m.col_count for m in matching_matrix_sheets), default=0),
+                    )
+                )
+            elif len(sheets) > 1 and matching_detail_sheets:
+                aggregates.append(
+                    SheetMeta(
+                        sheet_id=ALL_MATCHING_SHEETS_ID,
+                        title=f"全部分属配型明细合并 (自动跳过矩阵页，共 {len(matching_detail_sheets)} 表)",
+                        row_count=sum(m.row_count for m in matching_detail_sheets),
+                        col_count=max((m.col_count for m in matching_detail_sheets), default=0),
                     )
                 )
             if len(sheets) > 1 and strain_sheets:
@@ -244,8 +258,14 @@ class LocalFileSyncConnector(BaseDocConnector):
                         col_count=max((m.col_count for m in strain_sheets), default=0),
                     )
                 )
-            elif len(sheets) > 1 and not matching_sheets:
-                non_summary = [meta for meta, ds in sheets if not is_summary_sheet_title(meta.title) and ds.headers]
+            elif len(sheets) > 1 and matching_mode == "unknown" and not matching_detail_sheets:
+                non_summary = [
+                    meta
+                    for meta, ds in sheets
+                    if not is_summary_sheet_title(meta.title)
+                    and not is_matching_summary_sheet_title(meta.title)
+                    and ds.headers
+                ]
                 if non_summary:
                     aggregates.append(
                         SheetMeta(
@@ -322,8 +342,10 @@ class LocalFileSyncConnector(BaseDocConnector):
             from ..strain_sheet_normalizer import (
                 ALL_MATCHING_SHEETS_ID,
                 ALL_STRAIN_SHEETS_ID,
+                detect_matching_workbook_mode,
+                extract_matching_workbook_dataset,
                 is_matching_detail_sheet,
-                merge_matching_workbook_sheets,
+                is_matching_matrix_grid,
                 merge_strain_workbook_sheets,
             )
             from .tencent_docs_browser import parse_xlsx_workbook_sheets
@@ -332,7 +354,7 @@ class LocalFileSyncConnector(BaseDocConnector):
             if not sheets:
                 return TabularDataset(headers=[], rows=[], source_label=file_path.name, source_url=None)
             if sheet_name == ALL_MATCHING_SHEETS_ID:
-                merged = merge_matching_workbook_sheets(sheets, source_url=None)
+                merged = extract_matching_workbook_dataset(sheets, source_url=None)
                 merged.source_label = f"{file_path.name}:{merged.source_label}"
                 return merged
             if sheet_name == ALL_STRAIN_SHEETS_ID:
@@ -343,11 +365,17 @@ class LocalFileSyncConnector(BaseDocConnector):
                 for meta, ds in sheets:
                     if meta.title == sheet_name or meta.sheet_id == sheet_name:
                         ds.source_label = f"{file_path.name}:{meta.title}"
+                        if is_matching_matrix_grid(meta.title, ds.headers):
+                            ds.raw_payload = {
+                                "matching_pull_kind": "matrix_workbook",
+                                "sheets": [{"title": meta.title, "headers": list(ds.headers), "rows": [list(r) for r in ds.rows]}],
+                            }
                         return ds
-                if sheet_name == "配型明细" and any(
-                    is_matching_detail_sheet(meta.title, ds.headers) for meta, ds in sheets
+                if sheet_name in {"配型明细", "配型矩阵"} and (
+                    detect_matching_workbook_mode(sheets) != "unknown"
+                    or any(is_matching_detail_sheet(meta.title, ds.headers) for meta, ds in sheets)
                 ):
-                    merged = merge_matching_workbook_sheets(sheets, source_url=None)
+                    merged = extract_matching_workbook_dataset(sheets, source_url=None)
                     merged.source_label = f"{file_path.name}:{merged.source_label}"
                     return merged
             first_meta, first_ds = sheets[0]

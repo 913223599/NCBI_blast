@@ -714,3 +714,23 @@ def test_cli_help_and_verify_mode(tmp_path: Path) -> None:
     bad_payload = json.loads(bad_proc.stdout)
     assert bad_payload["ok"] is False
     assert bad_payload["error_code"] == "checksum_mismatch"
+
+
+def test_verify_backup_archive_handles_split_utf8_across_chunk_boundary(tmp_path: Path) -> None:
+    import gzip
+    import hashlib
+    from src.backend.services.cloud_db import backup_and_audit
+
+    # 在 65536 字节块边界（65534 字节处）放置 3 字节汉字，制造跨块 UTF-8 拆分场景
+    payload_bytes = (b"a" * 65534) + "菌".encode("utf-8") + (b"b" * 100)
+    archive_path = tmp_path / "split_utf8.sql.gz"
+    with gzip.open(archive_path, "wb") as gz_fh:
+        gz_fh.write(payload_bytes)
+    sha_hex = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    (tmp_path / f"{archive_path.name}.sha256").write_text(
+        f"{sha_hex}  {archive_path.name}\n", encoding="utf-8"
+    )
+
+    res = backup_and_audit.verify_backup_archive(archive_path)
+    assert res["ok"] is True, res
+    assert res["uncompressed_bytes"] == len(payload_bytes)

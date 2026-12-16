@@ -246,8 +246,10 @@ export interface PushMatchingSheetGroup {
   group_code: string
   group_label: string
   detail_sheet_name: string
+  summary_sheet_name?: string
   matrix_sheet_name: string | null
   assay_count: number
+  summary_count?: number
 }
 
 export interface PushMatchingResult {
@@ -257,14 +259,17 @@ export interface PushMatchingResult {
   error_code?: string
   connector_id?: string
   run_id?: string
+  export_mode?: 'compact_matrix' | 'archive_full' | string
   split_by_species?: boolean
   detail_sheet_name?: string
   matrix_sheet_name?: string | null
   detail_sheet_names?: string[]
+  summary_sheet_names?: string[]
   matrix_sheet_names?: string[]
   sheet_groups?: PushMatchingSheetGroup[]
   removed_legacy_sheets?: string[]
   pushed_assay_count?: number
+  summary_count?: number
   matrix_phages?: number
   matrix_hosts?: number
   remote_row_count?: number
@@ -596,6 +601,8 @@ export const biobankConnectorsDomain = {
       verify_after_write?: boolean
       force_overwrite?: boolean
       split_by_species?: boolean
+      export_mode?: 'compact_matrix' | 'archive_full'
+      include_negatives?: boolean
     }
   ): Promise<PushMatchingResult> {
     return await apiPost<PushMatchingResult>(
@@ -604,10 +611,15 @@ export const biobankConnectorsDomain = {
     )
   },
 
-  getMatchingOnlineTemplateUrl(panelId?: string | null, includeData = true): string {
+  getMatchingOnlineTemplateUrl(
+    panelId?: string | null,
+    includeData = true,
+    exportMode: 'compact_matrix' | 'archive_full' = 'compact_matrix'
+  ): string {
     const sp = new URLSearchParams()
     if (panelId) sp.set('panel_id', panelId)
     sp.set('include_data', String(includeData))
+    sp.set('export_mode', exportMode)
     return `${API_BASE}/api/biobank/matching/online-template/download?${sp.toString()}`
   },
 }

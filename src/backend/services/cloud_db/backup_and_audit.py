@@ -10,6 +10,7 @@ TiDB Cloud 单集群双库（biobank_bacterial / biobank_viral）纯 Python 逻�
 
 from __future__ import annotations
 
+import codecs
 import datetime
 import gzip
 import hashlib
@@ -468,14 +469,16 @@ def export_databases_snapshot(
 
 def _stream_verify_gzip_utf8(archive_path: Path) -> Tuple[int, Optional[str]]:
     uncompressed_bytes = 0
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
     try:
         with gzip.open(archive_path, "rb") as gz_fh:
             while True:
                 chunk = gz_fh.read(_HASH_CHUNK_SIZE)
                 if not chunk:
                     break
-                chunk.decode("utf-8")
+                decoder.decode(chunk, final=False)
                 uncompressed_bytes += len(chunk)
+        decoder.decode(b"", final=True)
     except (gzip.BadGzipFile, EOFError, OSError, UnicodeDecodeError) as exc:
         return 0, f"{type(exc).__name__}: {exc}"
     return uncompressed_bytes, None
