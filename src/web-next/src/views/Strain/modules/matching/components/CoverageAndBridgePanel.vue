@@ -12,14 +12,16 @@ import type {
 type RefractoryHostEntry = CoverageReportResponse['refractory_hosts'][number]
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
 import SpeciesGenusFilter from '../../../../../components/strain/SpeciesGenusFilter.vue'
+import GapPredictionPanel from './GapPredictionPanel.vue'
 import PhenotypeSimilarityPanel from './PhenotypeSimilarityPanel.vue'
+import SentinelPanelDesigner from './SentinelPanelDesigner.vue'
 import {
   buildSpeciesGroups,
   decodeSpeciesFilter,
   encodeSpeciesFilter,
 } from '../../../../../utils/hostSpeciesGroups'
 import type { ArtifactInput, WorkflowTargetModule } from '../../../../../stores/workflowBus'
-import type { NormalizedGenomicSample } from '../composables/useMatchingWorkspace'
+import type { ExperimentDesignSeed, NormalizedGenomicSample } from '../composables/useMatchingWorkspace'
 
 interface Props {
   panelId?: string | null
@@ -44,7 +46,7 @@ const props = withDefaults(defineProps<Props>(), {
   availableSpecies: () => [],
 })
 
-const activeSubView = ref<'coverage' | 'similarity'>('coverage')
+const activeSubView = ref<'coverage' | 'similarity' | 'sentinel' | 'gaps'>('coverage')
 
 const emit = defineEmits<{
   (e: 'refresh-coverage', params: { minLysisScore: number; minEop: number; hostSpecies: string }): void
@@ -53,6 +55,8 @@ const emit = defineEmits<{
   (e: 'toggle-host', sampleId: string): void
   (e: 'send-to-studio'): void
   (e: 'go-connectors'): void
+  (e: 'send-to-design', seed: Omit<ExperimentDesignSeed, 'nonce'>): void
+  (e: 'bridge-linked'): void
 }>()
 
 const selectedSpecies = ref<string>('')
@@ -334,21 +338,8 @@ function selectCoverageSpecies(species: string): void {
 
 <template>
   <div class="coverage-bridge-panel" data-testid="coverage-bridge-panel">
-    <!-- 空态提示 -->
-    <div v-if="!hasAssayData" class="wb-card empty-bridge-card">
-      <h4 class="section-heading">暂无可用于统计的配型测定数据</h4>
-      <p class="empty-desc">
-        请在二维矩阵录入点滴/EOP/OD600 数据，或前往在线文档与数据插件导入测定表后，再进行覆盖度与测序数据关联分析。
-      </p>
-      <div>
-        <button type="button" class="wb-btn-outline" @click="emit('go-connectors')">
-          前往在线文档与数据插件
-        </button>
-      </div>
-    </div>
-
-    <template v-else>
-      <!-- 二级子视图切换：覆盖度与鸡尾酒 / 表型相似推测（按需加载） -->
+    <!-- 顶部子页签 + 4 页签共用属别与判定标准条 -->
+    <div class="bridge-top-bar">
       <div class="bridge-subview-bar" role="tablist" data-testid="bridge-subview-tabs">
         <button
           type="button"
@@ -372,8 +363,79 @@ function selectCoverageSpecies(species: string): void {
         >
           表型相似推测
         </button>
+        <button
+          type="button"
+          role="tab"
+          class="subview-tab-btn"
+          :class="{ active: activeSubView === 'sentinel' }"
+          :aria-selected="activeSubView === 'sentinel'"
+          data-testid="subview-tab-sentinel"
+          @click="activeSubView = 'sentinel'"
+        >
+          代表筛选组合
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="subview-tab-btn"
+          :class="{ active: activeSubView === 'gaps' }"
+          :aria-selected="activeSubView === 'gaps'"
+          data-testid="subview-tab-gaps"
+          @click="activeSubView = 'gaps'"
+        >
+          侵染预测与补测
+        </button>
       </div>
 
+      <div v-if="hasAssayData" class="threshold-bar shared-scope-bar">
+        <label class="threshold-field">
+          <span>筛选属别 / 物种</span>
+          <SpeciesGenusFilter
+            :groups="speciesGroups"
+            :model-value="selectedSpeciesList"
+            :total="speciesGroups.reduce((sum, group) => sum + group.count, 0)"
+            align="right"
+            testid="coverage-species-select"
+            @update:model-value="onSpeciesMultiChange"
+          />
+        </label>
+        <label class="threshold-field">
+          <span>最低裂解分</span>
+          <input v-model.number="minLysisScore" type="number" min="0" max="5" step="1" class="wb-input num-sm" />
+        </label>
+        <label class="threshold-field">
+          <span>最低 EOP</span>
+          <input v-model.number="minEop" type="number" min="0" step="0.01" class="wb-input num-sm" />
+        </label>
+        <button type="button" class="wb-btn-outline" :disabled="loading" @click="recalculateCoverage">
+          应用范围
+        </button>
+      </div>
+    </div>
+
+    <SentinelPanelDesigner
+      v-if="activeSubView === 'sentinel'"
+      :panel-id="panelId"
+      :host-species="selectedSpecies"
+      :min-lysis-score="minLysisScore"
+      :min-eop="minEop"
+      :has-assay-data="hasAssayData"
+      @send-to-design="(seed) => emit('send-to-design', seed)"
+    />
+
+    <div v-else-if="!hasAssayData" class="wb-card empty-bridge-card">
+      <h4 class="section-heading">暂无可用于统计的配型测定数据</h4>
+      <p class="empty-desc">
+        请在二维矩阵录入点滴/EOP/OD600 数据，或前往在线文档与数据插件导入测定表；对未测新菌群可直接切至「代表筛选组合」从未配型菌株中挑选首轮代表株。
+      </p>
+      <div>
+        <button type="button" class="wb-btn-outline" @click="emit('go-connectors')">
+          前往在线文档与数据插件
+        </button>
+      </div>
+    </div>
+
+    <template v-else>
       <PhenotypeSimilarityPanel
         v-if="activeSubView === 'similarity'"
         :panel-id="panelId"
@@ -383,37 +445,23 @@ function selectCoverageSpecies(species: string): void {
         :readiness-by-id="readinessById"
       />
 
+      <GapPredictionPanel
+        v-else-if="activeSubView === 'gaps'"
+        :panel-id="panelId"
+        :host-species="selectedSpecies"
+        :min-lysis-score="minLysisScore"
+        :min-eop="minEop"
+        @send-to-design="(seed) => emit('send-to-design', seed)"
+        @bridge-linked="emit('bridge-linked')"
+      />
+
       <template v-else>
       <!-- 1. 宿主覆盖度与鸡尾酒推荐 -->
       <section class="wb-card">
         <div class="section-header-row">
           <div>
             <h4 class="section-heading">宿主覆盖度与鸡尾酒推荐方案</h4>
-            <p class="section-sub">按阳性阈值计算宿主覆盖率，推荐最少噬菌体组合。</p>
-          </div>
-          <div class="threshold-bar">
-            <label class="threshold-field">
-              <span>宿主种属</span>
-              <SpeciesGenusFilter
-                :groups="speciesGroups"
-                :model-value="selectedSpeciesList"
-                :total="speciesGroups.reduce((sum, group) => sum + group.count, 0)"
-                align="right"
-                testid="coverage-species-select"
-                @update:model-value="onSpeciesMultiChange"
-              />
-            </label>
-            <label class="threshold-field">
-              <span>最低裂解分</span>
-              <input v-model.number="minLysisScore" type="number" min="0" max="5" step="1" class="wb-input num-sm" />
-            </label>
-            <label class="threshold-field">
-              <span>最低 EOP</span>
-              <input v-model.number="minEop" type="number" min="0" step="0.01" class="wb-input num-sm" />
-            </label>
-            <button type="button" class="wb-btn-outline" :disabled="loading" @click="recalculateCoverage">
-              重新试算
-            </button>
+            <p class="section-sub">按顶部设定的属别与阳性阈值统计宿主覆盖率，推荐最少噬菌体组合。</p>
           </div>
         </div>
 
@@ -835,6 +883,21 @@ function selectCoverageSpecies(species: string): void {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.bridge-top-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.shared-scope-bar {
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
 }
 
 .bridge-subview-bar {

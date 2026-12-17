@@ -1,0 +1,477 @@
+# -*- coding: utf-8 -*-
+"""
+表型协同、少孔指纹推断与多证据侵染能力预测引擎 (`infection_predictor`):
+- `infer_target_from_panel_readings`: 基于少量代表探针实测结果实时匹配最邻近表型簇与预测未测靶标命中概率；
+- `predict_matrix_gap_candidates`: 基于跨批次共测骨干桥梁，对配型矩阵未测定空白格预测高潜阳性候补（可导出补测清单）；
+- 预留可选基因组（RBP/尾丝同源、生活史与防御/抗防卫）证据融合修正。
+"""
+from __future__ import annotations
+
+import logging
+import math
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+from .matching_analytics import (
+    AssayStoreProtocol,
+    _natural_sort_key,
+    filter_assays_by_host_species,
+    normalize_spot_grade_and_score,
+)
+from .sentinel_panel_designer import (
+    _assign_target_clusters,
+    _build_bipartite_context,
+    _load_records_meta_map,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _parse_reading_score(raw: Any) -> Optional[float]:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        return 4.0 if raw else 0.0
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return max(0.0, min(5.0, val)) if math.isfinite(val) else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    _, sc = normalize_spot_grade_and_score(text, None)
+    return float(sc)
+
+
+def _match_probe_id(
+    key: str,
+    probe_map: Mapping[str, Mapping[str, Any]],
+    probe_name_to_id: Mapping[str, str],
+) -> Optional[str]:
+    clean = str(key or "").strip()
+    if not clean:
+        return None
+    if clean in probe_map:
+        return clean
+    return probe_name_to_id.get(clean.upper())
+
+
+def infer_target_from_panel_readings(
+    store: AssayStoreProtocol,
+    *,
+    probe_readings: Mapping[str, Any],
+    target_role: str = "phage",
+    panel_id: Optional[str] = None,
+    host_species: Optional[str] = None,
+    min_lysis_score: int = 2,
+    min_eop: float = 0.01,
+    min_similarity: float = 0.85,
+    top_neighbors_k: int = 5,
+) -> Dict[str, Any]:
+    """根据少数探针上的点滴读数实时匹配相似库存靶标，并推断未测靶标上的预期裂解能力。"""
+    clean_role = (target_role or "phage").strip().lower()
+    if clean_role not in ("phage", "host"):
+        raise ValueError(f"不支持的目标视角: {target_role}")
+
+    all_assays = store.list_assays(panel_id=panel_id, limit=50000)
+    cleaned_species, assays = filter_assays_by_host_species(all_assays, host_species)
+    db_path = Path(getattr(store, "db_path", "")) if getattr(store, "db_path", None) else Path("")
+    records_by_id, records_by_code = _load_records_meta_map(db_path)
+
+    empty_res: Dict[str, Any] = {
+        "target_role": clean_role,
+        "host_species": cleaned_species,
+        "valid_probes_count": 0,
+        "matched_neighbors": [],
+        "matched_clusters": [],
+        "predicted_targets": [],
+    }
+    if not assays:
+        return empty_res
+
+    ctx = _build_bipartite_context(
+        assays,
+        store,
+        target_role=clean_role,
+        min_lysis_score=min_lysis_score,
+        min_eop=min_eop,
+        records_by_id=records_by_id,
+        records_by_code=records_by_code,
+    )
+    target_map: Dict[str, Dict[str, Any]] = ctx["targets"]
+    probe_map: Dict[str, Dict[str, Any]] = ctx["probes"]
+    scores: Dict[Tuple[str, str], float] = ctx["scores"]
+
+    probe_name_to_id = {pr["name"].upper(): pid for pid, pr in probe_map.items()}
+    parsed_readings: Dict[str, float] = {}
+    for raw_k, raw_v in probe_readings.items():
+        pid = _match_probe_id(raw_k, probe_map, probe_name_to_id)
+        sc = _parse_reading_score(raw_v)
+        if pid and sc is not None:
+            parsed_readings[pid] = sc
+
+    if not parsed_readings:
+        return empty_res
+
+    target_to_cluster, clusters_meta = _assign_target_clusters(
+        store,
+        target_map,
+        target_role=clean_role,
+        panel_id=panel_id,
+        host_species=cleaned_species,
+        min_lysis_score=min_lysis_score,
+        min_eop=min_eop,
+        min_similarity=min_similarity,
+        min_shared_positives=1,
+    )
+    cluster_info_by_id = {c["cluster_id"]: c for c in clusters_meta}
+
+    # 计算样本向量与库存每个靶标在已提交探针上的综合匹配度（阴阳一致率 0.65 + 强弱余弦/差值相似 0.35）
+    input_pos = {pid for pid, sc in parsed_readings.items() if sc >= float(min_lysis_score)}
+    neighbor_rows: List[Dict[str, Any]] = []
+    for tid, t_entry in target_map.items():
+        if not t_entry["positives"]:
+            continue
+        shared = set(parsed_readings.keys()) & t_entry["tested"]
+        if not shared:
+            continue
+        agree = 0
+        sq_diff = 0.0
+        for pid in shared:
+            in_sc = parsed_readings[pid]
+            tr_sc = scores.get((tid, pid), 0.0)
+            in_p = in_sc >= float(min_lysis_score)
+            tr_p = tr_sc > 0.0
+            if in_p == tr_p:
+                agree += 1
+            sq_diff += ((in_sc - tr_sc) / 5.0) ** 2
+        agree_rate = agree / len(shared)
+        intensity_sim = max(0.0, 1.0 - math.sqrt(sq_diff / len(shared)))
+        # Jaccard 阳性重合辅助打破全阴高一致的平局
+        tr_pos = t_entry["positives"] & shared
+        jacc_bonus = (len(input_pos & tr_pos) / len(input_pos | tr_pos)) if (input_pos | tr_pos) else 0.0
+        sim_score = 0.55 * agree_rate + 0.30 * intensity_sim + 0.15 * jacc_bonus
+        cid = target_to_cluster.get(tid, "")
+        neighbor_rows.append(
+            {
+                "target_id": tid,
+                "target_name": t_entry["name"],
+                "cluster_id": cid,
+                "cluster_label": cluster_info_by_id.get(cid, {}).get("label", ""),
+                "similarity_pct": round(sim_score * 100.0, 1),
+                "agree_count": agree,
+                "shared_tested_count": len(shared),
+                "known_positive_count": len(t_entry["positives"]),
+                "_sim_raw": sim_score,
+            }
+        )
+
+    neighbor_rows.sort(
+        key=lambda item: (-item["_sim_raw"], -item["shared_tested_count"], _natural_sort_key(item["target_name"]))
+    )
+    top_neighbors = neighbor_rows[: max(1, int(top_neighbors_k))]
+    confident_neighbors = [nb for nb in top_neighbors if nb["_sim_raw"] >= 0.65] or top_neighbors[:2]
+
+    # 按表型簇汇总归属概率
+    cluster_votes: Dict[str, List[float]] = {}
+    for nb in neighbor_rows[:10]:
+        if nb["cluster_id"] and nb["_sim_raw"] >= 0.60:
+            cluster_votes.setdefault(nb["cluster_id"], []).append(nb["_sim_raw"])
+    matched_clusters = [
+        {
+            "cluster_id": cid,
+            "label": cluster_info_by_id.get(cid, {}).get("label", cid),
+            "match_score_pct": round((sum(vals) / len(vals)) * 100.0, 1),
+            "supporting_members": len(vals),
+            "hint": cluster_info_by_id.get(cid, {}).get("hint", ""),
+        }
+        for cid, vals in cluster_votes.items()
+    ]
+    matched_clusters.sort(key=lambda c: (-c["match_score_pct"], -c["supporting_members"]))
+
+    # 对所有非输入探针推算预期裂解概率及参考得分
+    in_probe_set = set(parsed_readings.keys())
+    predicted_targets: List[Dict[str, Any]] = []
+    for pid in sorted(probe_map.keys(), key=lambda k: _natural_sort_key(probe_map[k]["name"])):
+        if pid in in_probe_set:
+            continue
+        weighted_pos = 0.0
+        weighted_score = 0.0
+        weight_sum = 0.0
+        support_pos = 0
+        support_total = 0
+        for nb in confident_neighbors:
+            tid = nb["target_id"]
+            if pid not in target_map[tid]["tested"]:
+                continue
+            w = max(0.05, nb["_sim_raw"])
+            sc = scores.get((tid, pid), 0.0)
+            is_p = sc > 0.0
+            support_total += 1
+            if is_p:
+                support_pos += 1
+            weighted_pos += w * (1.0 if is_p else 0.0)
+            weighted_score += w * sc
+            weight_sum += w
+
+        if support_total == 0 or weight_sum <= 0.0:
+            continue
+        prob = weighted_pos / weight_sum
+        est_sc = weighted_score / weight_sum
+        conf = "high" if (support_total >= 2 and abs(prob - 0.5) >= 0.30) else ("medium" if support_total >= 1 else "low")
+        predicted_targets.append(
+            {
+                "target_id": pid,
+                "target_name": probe_map[pid]["name"],
+                "species": probe_map[pid]["species"],
+                "predicted_positive": prob >= 0.50,
+                "predicted_probability": round(prob, 3),
+                "estimated_lysis_score": round(est_sc, 2),
+                "supporting_positive_neighbors": support_pos,
+                "supporting_tested_neighbors": support_total,
+                "confidence": conf,
+            }
+        )
+
+    predicted_targets.sort(
+        key=lambda item: (-item["predicted_probability"], -item["estimated_lysis_score"], _natural_sort_key(item["target_name"]))
+    )
+
+    for row in top_neighbors:
+        row.pop("_sim_raw", None)
+
+    return {
+        "target_role": clean_role,
+        "host_species": cleaned_species,
+        "valid_probes_count": len(parsed_readings),
+        "matched_neighbors": top_neighbors,
+        "matched_clusters": matched_clusters[:5],
+        "predicted_targets": predicted_targets,
+    }
+
+
+def _compute_phage_pairwise_sims(
+    phage_ids: Sequence[str],
+    phage_map: Mapping[str, Dict[str, Any]],
+    scores: Mapping[Tuple[str, str], float],
+    *,
+    min_shared_tested: int,
+    min_similarity: float,
+) -> Dict[str, List[Tuple[str, float]]]:
+    """在共测宿主骨干上计算每株噬菌体与其他噬菌体的可信表型相似邻居。"""
+    neighbors: Dict[str, List[Tuple[str, float]]] = {}
+    n = len(phage_ids)
+    for i in range(n):
+        pa = phage_ids[i]
+        ta = phage_map[pa]["tested"]
+        if not phage_map[pa]["positives"]:
+            continue
+        for j in range(i + 1, n):
+            pb = phage_ids[j]
+            tb = phage_map[pb]["tested"]
+            if not phage_map[pb]["positives"]:
+                continue
+            shared = ta & tb
+            if len(shared) < min_shared_tested:
+                continue
+            pos_a = phage_map[pa]["positives"] & shared
+            pos_b = phage_map[pb]["positives"] & shared
+            union_pos = pos_a | pos_b
+            if not union_pos:
+                continue
+            jaccard = len(pos_a & pos_b) / len(union_pos)
+            # 强度余弦相似度
+            dot = sum(scores.get((pa, h), 0.0) * scores.get((pb, h), 0.0) for h in union_pos)
+            na = math.sqrt(sum(scores.get((pa, h), 0.0) ** 2 for h in union_pos))
+            nb = math.sqrt(sum(scores.get((pb, h), 0.0) ** 2 for h in union_pos))
+            cos = (dot / (na * nb)) if (na > 1e-12 and nb > 1e-12) else 0.0
+            sim = 0.6 * jaccard + 0.4 * cos
+            if sim >= min_similarity - 1e-9:
+                neighbors.setdefault(pa, []).append((pb, sim))
+                neighbors.setdefault(pb, []).append((pa, sim))
+    for pid in neighbors:
+        neighbors[pid].sort(key=lambda pair: (-pair[1], _natural_sort_key(phage_map[pair[0]]["name"])))
+    return neighbors
+
+
+def _host_genus_prefix(host_name: str, host_species: str) -> str:
+    upper = host_name.strip().upper()
+    for pref in ("HJBV", "SMBS", "QDBA", "FLCA"):
+        if upper.startswith(pref):
+            return pref
+    if "弧菌" in host_species:
+        return "HJBV"
+    if "沙门" in host_species:
+        return "SMBS"
+    if "气单胞" in host_species:
+        return "QDBA"
+    return upper[:4]
+
+
+def _phage_genus_compatible(phage_name: str, host_genus: str, phage_tested_hosts: Set[str], host_map: Mapping[str, Dict[str, Any]]) -> bool:
+    """只在同一菌群子域或该噬菌体已有该属实测覆盖时才执行空白格协同推断，防止跨属盲目预测。"""
+    p_upper = phage_name.strip().upper()
+    if p_upper.startswith("HJPV") and host_genus == "SMBS":
+        return False
+    if p_upper.startswith("SMPS") and host_genus == "HJBV":
+        return False
+    for hid in phage_tested_hosts:
+        h_info = host_map.get(hid, {})
+        if _host_genus_prefix(str(h_info.get("name", "")), str(h_info.get("species", ""))) == host_genus:
+            return True
+    return False
+
+
+def predict_matrix_gap_candidates(
+    store: AssayStoreProtocol,
+    *,
+    panel_id: Optional[str] = None,
+    host_species: Optional[str] = None,
+    min_lysis_score: int = 2,
+    min_eop: float = 0.01,
+    min_similarity: float = 0.80,
+    min_support_neighbors: int = 2,
+    min_shared_tested: int = 3,
+    limit: int = 80,
+    include_genomic_prior: bool = True,
+) -> Dict[str, Any]:
+    """扫描配型矩阵未测定空白格，通过跨批共享骨干邻居协同推断高潜阳性候选配对。"""
+    all_assays = store.list_assays(panel_id=panel_id, limit=50000)
+    cleaned_species, assays = filter_assays_by_host_species(all_assays, host_species)
+    db_path = Path(getattr(store, "db_path", "")) if getattr(store, "db_path", None) else Path("")
+    records_by_id, records_by_code = _load_records_meta_map(db_path)
+
+    if not assays:
+        return {
+            "panel_id": panel_id,
+            "host_species": cleaned_species,
+            "total_untested_pairs": 0,
+            "eligible_compatible_gaps": 0,
+            "predicted_positive_count": 0,
+            "candidates": [],
+        }
+
+    ctx = _build_bipartite_context(
+        assays,
+        store,
+        target_role="phage",
+        min_lysis_score=min_lysis_score,
+        min_eop=min_eop,
+        records_by_id=records_by_id,
+        records_by_code=records_by_code,
+    )
+    phage_map: Dict[str, Dict[str, Any]] = ctx["targets"]
+    host_map: Dict[str, Dict[str, Any]] = ctx["probes"]
+    scores: Dict[Tuple[str, str], float] = ctx["scores"]
+
+    phage_ids = sorted(phage_map.keys(), key=lambda k: _natural_sort_key(phage_map[k]["name"]))
+    host_ids = sorted(host_map.keys(), key=lambda k: _natural_sort_key(host_map[k]["name"]))
+    sim_neighbors = _compute_phage_pairwise_sims(
+        phage_ids,
+        phage_map,
+        scores,
+        min_shared_tested=max(1, int(min_shared_tested)),
+        min_similarity=max(0.50, min(0.99, float(min_similarity))),
+    )
+
+    untested_total = 0
+    compatible_gaps = 0
+    candidates: List[Dict[str, Any]] = []
+
+    for pid in phage_ids:
+        p_info = phage_map[pid]
+        p_neighbors = sim_neighbors.get(pid, [])
+        p_rec = records_by_id.get(pid) or records_by_code.get(p_info["name"].upper()) or {}
+        p_meta = p_rec.get("metadata") or {}
+        opt_host = str(p_meta.get("optimalHostCode") or p_meta.get("initialHostCode") or "").strip().upper()
+
+        for hid in host_ids:
+            if hid in p_info["tested"]:
+                continue
+            untested_total += 1
+            h_info = host_map[hid]
+            h_genus = _host_genus_prefix(h_info["name"], h_info["species"])
+            if not _phage_genus_compatible(p_info["name"], h_genus, p_info["tested"], host_map):
+                continue
+            compatible_gaps += 1
+
+            pos_weights = 0.0
+            total_weights = 0.0
+            pos_neighbors: List[Tuple[str, float, float]] = []
+            tested_neighbors_cnt = 0
+
+            for nb_pid, sim_val in p_neighbors:
+                if hid not in phage_map[nb_pid]["tested"]:
+                    continue
+                tested_neighbors_cnt += 1
+                nb_sc = scores.get((nb_pid, hid), 0.0)
+                total_weights += sim_val
+                if nb_sc > 0.0:
+                    pos_weights += sim_val
+                    pos_neighbors.append((phage_map[nb_pid]["name"], sim_val, nb_sc))
+
+            if len(pos_neighbors) < max(1, int(min_support_neighbors)) or total_weights <= 0.0:
+                continue
+
+            prob = pos_weights / total_weights
+            if prob < 0.50:
+                continue
+
+            est_score = sum(s * sc for _, s, sc in pos_neighbors) / max(1e-9, sum(s for _, s, _ in pos_neighbors))
+            evidence: List[str] = [
+                f"{len(pos_neighbors)}/{tested_neighbors_cnt} 株相似噬菌体可裂解（均分 {est_score:.1f}）"
+            ]
+            prior_boost = 0.0
+            h_rec = records_by_id.get(hid) or records_by_code.get(h_info["name"].upper()) or {}
+            h_meta = h_rec.get("metadata") or {}
+            if opt_host and opt_host == h_info["name"].upper():
+                prior_boost += 0.12
+                evidence.append("登记为原分离/扩增宿主")
+            if h_meta.get("commercialProductLysisTest"):
+                evidence.append("台账有商业制剂敏感记录")
+            if h_info["positives"]:
+                evidence.append(f"已有 {len(h_info['positives'])} 株噬菌体可裂解")
+            else:
+                evidence.append("难治菌潜在突破")
+
+            if include_genomic_prior and p_info["is_sequenced"] and h_info["is_sequenced"]:
+                prior_boost += 0.05
+                evidence.append("双边已测序")
+
+            final_prob = min(0.99, prob + prior_boost)
+            candidates.append(
+                {
+                    "phage_sample_id": pid,
+                    "phage_name": p_info["name"],
+                    "host_strain_id": None if hid.startswith("ext:") else hid,
+                    "host_name": h_info["name"],
+                    "host_species": h_info["species"],
+                    "host_is_refractory": len(h_info["positives"]) == 0,
+                    "predicted_positive": True,
+                    "predicted_probability": round(final_prob, 3),
+                    "estimated_lysis_score": round(est_score, 2),
+                    "supporting_positives": len(pos_neighbors),
+                    "supporting_tested": tested_neighbors_cnt,
+                    "top_supporting_phages": [name for name, _, _ in pos_neighbors[:3]],
+                    "evidence": evidence,
+                }
+            )
+
+    candidates.sort(
+        key=lambda item: (
+            -item["predicted_probability"],
+            -item["supporting_positives"],
+            -item["estimated_lysis_score"],
+            _natural_sort_key(item["phage_name"]),
+            _natural_sort_key(item["host_name"]),
+        )
+    )
+
+    cap = max(1, min(300, int(limit)))
+    return {
+        "panel_id": panel_id,
+        "host_species": cleaned_species,
+        "total_untested_pairs": untested_total,
+        "eligible_compatible_gaps": compatible_gaps,
+        "predicted_positive_count": len(candidates),
+        "candidates": candidates[:cap],
+    }

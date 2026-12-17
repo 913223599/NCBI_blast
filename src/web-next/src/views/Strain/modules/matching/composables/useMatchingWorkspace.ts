@@ -30,6 +30,15 @@ const logger = createLogger('BiobankMatching')
 
 export type MatchingTabKey = 'design' | 'reading' | 'matrix' | 'assays' | 'bridge'
 
+export interface ExperimentDesignSeed {
+  hostIds: string[]
+  hostNames: string[]
+  phageIds: string[]
+  phageNames: string[]
+  suggestedTitle: string
+  nonce: number
+}
+
 export interface EditingCellDraft {
   id?: string
   panel_id: string | null
@@ -233,6 +242,7 @@ export function useMatchingWorkspace() {
   /** 打开抽屉时的原始读数，用于保存前提示「将覆盖旧值」 */
   const editingBaseline = ref<{ spot_grade: string; lysis_score: number; eop: number | null } | null>(null)
   const activeTab = ref<MatchingTabKey>('matrix')
+  const designPrefillSeed = ref<ExperimentDesignSeed | null>(null)
   const resolveModalOpen = ref<boolean>(false)
   const resolveResult = ref<ResolveEntitiesResponse | null>(null)
 
@@ -1164,6 +1174,18 @@ export function useMatchingWorkspace() {
     }
   }
 
+  function sendToExperimentDesign(seed: Omit<ExperimentDesignSeed, 'nonce'>): void {
+    designPrefillSeed.value = {
+      ...seed,
+      nonce: Date.now() + Math.floor(Math.random() * 1000),
+    }
+    activeTab.value = 'design'
+  }
+
+  function clearDesignPrefillSeed(): void {
+    designPrefillSeed.value = null
+  }
+
   function sendMatrixToFigureStudio(): void {
     const matrix = matrixData.value
     if (!matrix || !matrix.matrix_csv) {
@@ -1222,6 +1244,7 @@ export function useMatchingWorkspace() {
     selectedHostArtifact,
     editingCell,
     activeTab,
+    designPrefillSeed,
     resolveModalOpen,
     resolveResult,
     hasAssayData,
@@ -1254,6 +1277,8 @@ export function useMatchingWorkspace() {
     runResolveEntities,
     autoCreateResolvedEntities,
     downloadWetDryDataset,
+    sendToExperimentDesign,
+    clearDesignPrefillSeed,
     sendMatrixToFigureStudio,
   }
 }

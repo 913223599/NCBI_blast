@@ -53,6 +53,8 @@
   "strain.matching.tab_matrix": "2D Matching Matrix",
   "strain.matching.tab_assays": "Assay Details & Curves",
   "strain.matching.tab_bridge": "Coverage & Genomic Links",
+  "strain.matching.subview_sentinel": "Representative Panel",
+  "strain.matching.subview_gaps": "Infection Prediction & Gaps",
   "strain.matching.empty_title": "No Matching Assay Data in This Panel",
   "strain.matching.empty_desc": "Add spot/EOP/OD600 assays manually or sync wet-lab tables via Online Docs & Data Plugins.",
   "strain.connectors.tab_sources": "Connectors & Sync",

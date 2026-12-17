@@ -53,6 +53,8 @@
   "strain.matching.tab_matrix": "二维配型矩阵",
   "strain.matching.tab_assays": "实验明细与曲线",
   "strain.matching.tab_bridge": "覆盖度与基因组关联",
+  "strain.matching.subview_sentinel": "代表筛选组合",
+  "strain.matching.subview_gaps": "侵染预测与补测",
   "strain.matching.empty_title": "当前面板暂无配型测定数据",
   "strain.matching.empty_desc": "请点击“新增测定”录入点滴/EOP/OD600 数据，或前往“在线文档与数据插件”同步湿实验表格。",
   "strain.connectors.tab_sources": "数据连接器与同步",

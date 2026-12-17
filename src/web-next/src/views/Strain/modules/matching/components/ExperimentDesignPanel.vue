@@ -9,6 +9,7 @@ import MatchingPlateOrderDialog from './PlateOrderDialog.vue'
 import GenusFilterSelect from './GenusFilterSelect.vue'
 import { getBridge } from '../../../../../bridge'
 import type { MatchingPanel } from '../../../../../bridge/domains/biobankMatching'
+import type { ExperimentDesignSeed } from '../composables/useMatchingWorkspace'
 import { useAppStore } from '../../../../../stores/app'
 import { useConfirmDialog } from '../../../../../composables/useConfirmDialog'
 import { useStrainStore } from '../../../../../stores/strain'
@@ -31,13 +32,17 @@ const logger = createLogger('MatchingExperimentDesign')
 interface Props {
   panelId: string | null
   panel: MatchingPanel | null
+  prefillSeed?: ExperimentDesignSeed | null
 }
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), {
+  prefillSeed: null,
+})
 
 const emit = defineEmits<{
   (e: 'generated', plateCount: number): void
   (e: 'go-reading'): void
   (e: 'select-panel', panelId: string): void
+  (e: 'consumed-seed'): void
 }>()
 
 const appStore = useAppStore()
@@ -72,6 +77,8 @@ const orderDialogOpen = ref(false)
 const replicateCount = ref(1)
 const generating = ref(false)
 const generatedSummary = ref('')
+const activePendingSeed = ref<ExperimentDesignSeed | null>(null)
+let preserveSeedAcrossCreate = false
 
 const hostListRef = ref<HTMLElement | null>(null)
 const phageListRef = ref<HTMLElement | null>(null)
@@ -372,12 +379,17 @@ function resetFromPanel(): void {
   assayDate.value = panel?.assay_date || new Date().toISOString().slice(0, 10)
   operator.value = panel?.operator || ''
   const scope = (panel?.layout as { scope?: { hosts?: Array<{ id?: string; sample_id?: string }>; phages?: Array<{ id?: string; sample_id?: string }> } } | null)?.scope
-  selectedHostIds.value = (scope?.hosts || [])
+  const scopeHostIds = (scope?.hosts || [])
     .map((h) => h.id || h.sample_id || '')
     .filter(Boolean)
-  selectedPhageIds.value = (scope?.phages || [])
+  const scopePhageIds = (scope?.phages || [])
     .map((p) => p.id || p.sample_id || '')
     .filter(Boolean)
+  if (!preserveSeedAcrossCreate || scopeHostIds.length > 0 || scopePhageIds.length > 0) {
+    selectedHostIds.value = scopeHostIds
+    selectedPhageIds.value = scopePhageIds
+  }
+  preserveSeedAcrossCreate = false
   if (panel?.dish_shape === 'round' || panel?.dish_shape === 'square') {
     dishShape.value = panel.dish_shape
   }
@@ -623,6 +635,9 @@ async function createExperiment(): Promise<void> {
     }
     appStore.showNotification(`已创建配型实验「${res.item.name}」`, 'success')
     newExperimentName.value = ''
+    if (selectedHostIds.value.length > 0 || selectedPhageIds.value.length > 0) {
+      preserveSeedAcrossCreate = true
+    }
     emit('select-panel', res.item.id)
   } catch (err) {
     logger.error('创建实验异常', err)
@@ -695,12 +710,79 @@ async function handleGenerate(): Promise<void> {
   }
 }
 
+function matchRecordIdsFromSeed(
+  pool: RecordLike[],
+  ids: string[],
+  names: string[]
+): string[] {
+  const idSet = new Set(ids.filter((x) => x && !x.startsWith('ext:')))
+  const nameSet = new Set(names.map((n) => n.trim().toUpperCase()).filter(Boolean))
+  return pool
+    .filter((rec) => {
+      if (idSet.has(rec.id)) return true
+      const lbl = recordLabel(rec).toUpperCase()
+      const sc = String(rec.sampleCode || '').trim().toUpperCase()
+      const nm = String(rec.name || '').trim().toUpperCase()
+      return nameSet.has(lbl) || nameSet.has(sc) || nameSet.has(nm)
+    })
+    .map((r) => r.id)
+}
+
+function tryApplyPrefillSeed(): void {
+  const seed = activePendingSeed.value
+  if (!seed) return
+  if (allHosts.value.length === 0 && allPhages.value.length === 0) return
+
+  const matchedHosts = matchRecordIdsFromSeed(allHosts.value as RecordLike[], seed.hostIds, seed.hostNames)
+  const matchedPhages = matchRecordIdsFromSeed(allPhages.value as RecordLike[], seed.phageIds, seed.phageNames)
+  if (matchedHosts.length > 0) {
+    selectedHostIds.value = matchedHosts
+  }
+  if (matchedPhages.length > 0) {
+    selectedPhageIds.value = matchedPhages
+  }
+  if (!props.panelId && seed.suggestedTitle && !newExperimentName.value.trim()) {
+    newExperimentName.value = seed.suggestedTitle
+  }
+  if (matchedHosts.length > 0 || matchedPhages.length > 0) {
+    appStore.showNotification(
+      `已预填 ${matchedHosts.length} 株宿主与 ${matchedPhages.length} 株噬菌体至实验范围`,
+      'success'
+    )
+    activePendingSeed.value = null
+    emit('consumed-seed')
+  }
+}
+
 onMounted(() => {
   resetFromPanel()
+  if (props.prefillSeed) {
+    activePendingSeed.value = props.prefillSeed
+  }
   if (!strainStore.isInitialized) {
     void strainStore.initFromDatabase?.(true)
   }
+  tryApplyPrefillSeed()
 })
+
+watch(
+  () => props.prefillSeed?.nonce,
+  () => {
+    if (props.prefillSeed) {
+      activePendingSeed.value = props.prefillSeed
+      tryApplyPrefillSeed()
+    }
+  }
+)
+
+watch(
+  () => allHosts.value.length + allPhages.value.length,
+  () => {
+    if (activePendingSeed.value) {
+      tryApplyPrefillSeed()
+    }
+  }
+)
 
 watch(
   () => props.panel?.id,

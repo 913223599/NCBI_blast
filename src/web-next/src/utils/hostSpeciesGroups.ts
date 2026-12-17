@@ -106,3 +106,39 @@ export function decodeSpeciesFilter(raw: string | null | undefined): string[] {
     .map((item) => item.trim())
     .filter(Boolean)
 }
+
+export interface RecordSpeciesLike {
+  name?: string
+  sampleCode?: string
+  species?: string
+  codeGenus?: string
+}
+
+/** 提取样本属码（优先取 codeGenus，否则匹配样本编号字母前缀）。 */
+export function extractRecordGenusCode(record: RecordSpeciesLike): string {
+  if (record.codeGenus && String(record.codeGenus).trim()) {
+    return String(record.codeGenus).trim().toUpperCase()
+  }
+  const code = (record.sampleCode || record.name || '').trim().toUpperCase()
+  const match = code.match(/^([A-Z]{2,6})/)
+  return match?.[1] ?? '其他'
+}
+
+/** 从全库台账记录汇总属码 -> 物种计数分组（供冷启动选盘与实验范围复用）。 */
+export function buildRecordSpeciesGroups(records: RecordSpeciesLike[]): SpeciesGroup[] {
+  const map = new Map<string, SpeciesGroup>()
+  for (const record of records) {
+    const code = extractRecordGenusCode(record)
+    const entry = map.get(code) ?? { code, count: 0, species: [] }
+    entry.count += 1
+    const speciesName = (record.species || '').trim() || '未标注物种'
+    const existing = entry.species.find((item) => item.name === speciesName)
+    if (existing) existing.count += 1
+    else entry.species.push({ name: speciesName, count: 1 })
+    map.set(code, entry)
+  }
+  for (const group of map.values()) {
+    group.species.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+  }
+  return [...map.values()].sort((a, b) => a.code.localeCompare(b.code))
+}

@@ -53,6 +53,7 @@ const {
   selectedHostArtifact,
   editingCell,
   activeTab,
+  designPrefillSeed,
   resolveModalOpen,
   resolveResult,
   hasAssayData,
@@ -81,6 +82,8 @@ const {
   runResolveEntities,
   autoCreateResolvedEntities,
   downloadWetDryDataset,
+  sendToExperimentDesign,
+  clearDesignPrefillSeed,
   sendMatrixToFigureStudio,
 } = useMatchingWorkspace()
 
@@ -521,9 +524,11 @@ onMounted(() => {
       <ExperimentDesignPanel
         :panel-id="activePanelId"
         :panel="activePanel"
+        :prefill-seed="designPrefillSeed"
         @generated="onExperimentGenerated"
         @go-reading="activeTab = 'reading'"
         @select-panel="(id) => selectPanel(id)"
+        @consumed-seed="clearDesignPrefillSeed"
       />
     </section>
 
@@ -770,6 +775,8 @@ onMounted(() => {
         @toggle-host="toggleHostSelection"
         @send-to-studio="sendMatrixToFigureStudio"
         @go-connectors="goToConnectors"
+        @send-to-design="sendToExperimentDesign"
+        @bridge-linked="refreshWorkspaceData"
       />
     </section>
 

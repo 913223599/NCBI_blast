@@ -16,12 +16,20 @@ from pydantic import BaseModel, Field
 
 from ...core.broadcaster import broadcaster
 from ..services.biobank.genomic_bridge import BiobankGenomicBridge
+from ..services.biobank.infection_predictor import (
+    infer_target_from_panel_readings,
+    predict_matrix_gap_candidates,
+)
 from ..services.biobank.matching_analytics import (
     build_matching_matrix,
     compute_coverage_and_set_cover,
 )
 from ..services.biobank.matching_similarity import compute_phenotype_similarity
 from ..services.biobank.matching_store import MatchingStore
+from ..services.biobank.sentinel_panel_designer import (
+    design_cold_start_panel,
+    design_sentinel_panel,
+)
 from ..services.biobank.matching_plates import (
     generate_plates,
     preview_plan,
@@ -76,6 +84,57 @@ class PlateReadingsRequest(BaseModel):
 
 class PlateVoidRequest(BaseModel):
     notes: Optional[str] = None
+
+
+class SentinelPanelRequest(BaseModel):
+    target_role: str = "phage"
+    mode: str = "hybrid"
+    panel_id: Optional[str] = None
+    host_species: Optional[str] = None
+    max_panel_size: int = Field(default=8, ge=1, le=30)
+    min_lysis_score: int = Field(default=2, ge=0, le=5)
+    min_eop: float = Field(default=0.01, ge=0.0)
+    min_similarity: float = Field(default=0.90, ge=0.5, le=1.0)
+    min_shared_positives: int = Field(default=2, ge=1, le=20)
+    anchor_only: bool = True
+    redundancy: int = Field(default=1, ge=1, le=3)
+    prefer_sequenced: bool = False
+    locked_probe_ids: List[str] = Field(default_factory=list)
+    compute_loo: bool = True
+
+
+class ColdStartPanelRequest(BaseModel):
+    genus_filter: Optional[str] = None
+    species_filter: List[str] = Field(default_factory=list)
+    max_panel_size: int = Field(default=12, ge=1, le=40)
+    prefer_sequenced: bool = False
+
+
+class SentinelInferRequest(BaseModel):
+    probe_readings: Dict[str, Any] = Field(default_factory=dict)
+    target_role: str = "phage"
+    panel_id: Optional[str] = None
+    host_species: Optional[str] = None
+    min_lysis_score: int = Field(default=2, ge=0, le=5)
+    min_eop: float = Field(default=0.01, ge=0.0)
+    min_similarity: float = Field(default=0.85, ge=0.5, le=1.0)
+    top_neighbors_k: int = Field(default=5, ge=1, le=20)
+
+
+class GapPredictRequest(BaseModel):
+    panel_id: Optional[str] = None
+    host_species: Optional[str] = None
+    min_lysis_score: int = Field(default=2, ge=0, le=5)
+    min_eop: float = Field(default=0.01, ge=0.0)
+    min_similarity: float = Field(default=0.80, ge=0.5, le=1.0)
+    min_support_neighbors: int = Field(default=2, ge=1, le=20)
+    min_shared_tested: int = Field(default=3, ge=1, le=20)
+    limit: int = Field(default=80, ge=1, le=300)
+    include_genomic_prior: bool = True
+
+
+class BridgeApplyLinksRequest(BaseModel):
+    links: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 def _unwrap_payload(req: Dict[str, Any]) -> Dict[str, Any]:
@@ -510,6 +569,111 @@ async def export_wet_dry_table(
         media_type=media_type,
         headers={"Content-Disposition": f'attachment; filename="wet_dry_dataset.{clean_fmt}"'},
     )
+
+
+# ─── 反向筛选组盘、指纹推断与空白格协同预测 ──────────────────────────────
+
+
+@router.post("/matching/sentinel-panel")
+async def create_sentinel_panel(req: SentinelPanelRequest) -> Dict[str, Any]:
+    """根据已有配型矩阵计算反向筛选代表组合（支持分批骨干、同簇平替与 LOO 盲测）。"""
+    try:
+        return await run_in_threadpool(
+            lambda: design_sentinel_panel(
+                get_matching_store(),
+                target_role=req.target_role,
+                mode=req.mode,
+                panel_id=req.panel_id,
+                host_species=req.host_species,
+                max_panel_size=req.max_panel_size,
+                min_lysis_score=req.min_lysis_score,
+                min_eop=req.min_eop,
+                min_similarity=req.min_similarity,
+                min_shared_positives=req.min_shared_positives,
+                anchor_only=req.anchor_only,
+                redundancy=req.redundancy,
+                prefer_sequenced=req.prefer_sequenced,
+                locked_probe_ids=req.locked_probe_ids,
+                compute_loo=req.compute_loo,
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/matching/sentinel-cold-start")
+async def create_cold_start_panel(req: ColdStartPanelRequest) -> Dict[str, Any]:
+    """面向尚无配型数据的新菌群执行冷启动表型多样性选盘。"""
+    try:
+        return await run_in_threadpool(
+            lambda: design_cold_start_panel(
+                get_matching_store(),
+                genus_filter=req.genus_filter,
+                species_filter=req.species_filter,
+                max_panel_size=req.max_panel_size,
+                prefer_sequenced=req.prefer_sequenced,
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/matching/sentinel-infer")
+async def infer_from_sentinel_readings(req: SentinelInferRequest) -> Dict[str, Any]:
+    """依据少量代表探针实测点滴读数反推表型相似簇及未测宿主预测结果。"""
+    try:
+        return await run_in_threadpool(
+            lambda: infer_target_from_panel_readings(
+                get_matching_store(),
+                probe_readings=req.probe_readings,
+                target_role=req.target_role,
+                panel_id=req.panel_id,
+                host_species=req.host_species,
+                min_lysis_score=req.min_lysis_score,
+                min_eop=req.min_eop,
+                min_similarity=req.min_similarity,
+                top_neighbors_k=req.top_neighbors_k,
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/matching/predict-gaps")
+async def predict_matching_gaps(req: GapPredictRequest) -> Dict[str, Any]:
+    """预测配型矩阵中未测空白格的高潜阳性候选对（可导出为补测实验板）。"""
+    return await run_in_threadpool(
+        lambda: predict_matrix_gap_candidates(
+            get_matching_store(),
+            panel_id=req.panel_id,
+            host_species=req.host_species,
+            min_lysis_score=req.min_lysis_score,
+            min_eop=req.min_eop,
+            min_similarity=req.min_similarity,
+            min_support_neighbors=req.min_support_neighbors,
+            min_shared_tested=req.min_shared_tested,
+            limit=req.limit,
+            include_genomic_prior=req.include_genomic_prior,
+        )
+    )
+
+
+@router.get("/matching/bridge-candidates")
+async def get_genomic_link_candidates() -> Dict[str, Any]:
+    """嗅探尚未关联至菌毒种台账的已完成基因组注释与结构分析任务候选。"""
+    return await run_in_threadpool(lambda: get_genomic_bridge().scan_link_candidates())
+
+
+@router.post("/matching/bridge-links")
+async def apply_genomic_link_candidates(
+    req: BridgeApplyLinksRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    """批量写入经确认的样本与基因组任务关联记录。"""
+    res = await run_in_threadpool(lambda: get_genomic_bridge().apply_link_candidates(req.links))
+    if res.get("linked_count", 0) > 0:
+        await broadcaster.broadcast("data_updated", {"module": "biobank_matching"}, exclude_id=x_client_id)
+    return {"success": True, **res}
 
 
 # ─── 本地实验资料附件归档 ───────────────────────────────────

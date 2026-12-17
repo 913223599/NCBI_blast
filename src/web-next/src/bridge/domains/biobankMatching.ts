@@ -519,6 +519,225 @@ export interface PhenotypeSimilarityResponse {
   total_pairs: number
 }
 
+export type SentinelDesignMode = 'hybrid' | 'coverage_bait' | 'discriminating_typing'
+export type SentinelProbeRoleTag =
+  | 'enrichment_bait'
+  | 'diagnostic_indicator'
+  | 'orthogonal_confirmation'
+  | 'backup_redundancy'
+  | 'locked_seed'
+
+export interface SentinelProbeAlternative {
+  entity_id: string
+  name: string
+  species: string
+  similarity_pct: number
+  is_sequenced: boolean
+}
+
+export interface SentinelProbeEntry {
+  step: number
+  entity_id: string
+  name: string
+  species: string
+  role: SentinelProbeRoleTag | string
+  is_locked: boolean
+  is_sequenced: boolean
+  anchor_coverage_pct: number
+  total_captured_count: number
+  newly_captured_count: number
+  newly_captured_names: string[]
+  cumulative_covered_count: number
+  cumulative_capture_pct: number
+  cumulative_group_count: number
+  backup_alternatives: SentinelProbeAlternative[]
+  meta?: Record<string, unknown>
+}
+
+export interface SentinelClusterBarcode {
+  cluster_id: string
+  label: string
+  member_count: number
+  member_names_preview: string[]
+  barcode: string
+  cells: string[]
+  hint: string
+}
+
+export interface SentinelBlindSpotEntry {
+  entity_id: string
+  name: string
+  species: string
+  tested_count: number
+}
+
+export interface SentinelLooValidation {
+  evaluated_targets: number
+  evaluated_cells: number
+  tp?: number
+  fp?: number
+  fn?: number
+  tn?: number
+  accuracy_pct: number
+  precision_pct: number
+  recall_pct: number
+  f1_pct: number
+}
+
+export interface SentinelSizeCurvePoint {
+  panel_size: number
+  capture_pct: number
+  accuracy_pct: number
+  precision_pct: number
+  recall_pct: number
+}
+
+export interface SentinelPanelResponse {
+  success?: boolean
+  error?: string
+  panel_id: string | null
+  target_role: PhenotypeSimilarityEntityType
+  mode: SentinelDesignMode
+  host_species?: string | null
+  anchor_only_applied: boolean
+  warnings: string[]
+  summary: {
+    selected_count: number
+    capturable_targets_total: number
+    covered_targets_count: number
+    capture_rate_pct: number
+    distinct_fingerprint_groups: number
+    blind_spot_count: number
+    unresponsive_probes_count?: number
+    anchor_probes_available: number
+  }
+  panel_probes: SentinelProbeEntry[]
+  cluster_barcodes: SentinelClusterBarcode[]
+  blind_spot_targets: SentinelBlindSpotEntry[]
+  unresponsive_probes: SentinelBlindSpotEntry[]
+  loo_validation: SentinelLooValidation
+  size_curve: SentinelSizeCurvePoint[]
+}
+
+export interface ColdStartSampleEntry {
+  entity_id: string
+  sample_code: string
+  name: string
+  species: string
+  source: string
+  country: string
+  selective_plate: string
+  commercial_lysis: string
+  is_sequenced: boolean
+  selection_reason: string
+}
+
+export interface ColdStartPanelResponse {
+  success?: boolean
+  error?: string
+  genus_filter: string | null
+  total_candidates: number
+  selected_samples: ColdStartSampleEntry[]
+  coverage_summary: {
+    species_covered: number
+    total_species: number
+    plate_morphs_covered: number
+    regions_covered: number
+    known_host_anchors_used: number
+  }
+}
+
+export interface SentinelInferNeighbor {
+  target_id: string
+  target_name: string
+  cluster_id: string
+  cluster_label: string
+  similarity_pct: number
+  agree_count: number
+  shared_tested_count: number
+  known_positive_count: number
+}
+
+export interface SentinelInferClusterMatch {
+  cluster_id: string
+  label: string
+  match_score_pct: number
+  supporting_members: number
+  hint: string
+}
+
+export interface SentinelPredictedTarget {
+  target_id: string
+  target_name: string
+  species: string
+  predicted_positive: boolean
+  predicted_probability: number
+  estimated_lysis_score: number
+  supporting_positive_neighbors: number
+  supporting_tested_neighbors: number
+  confidence: 'high' | 'medium' | 'low' | string
+}
+
+export interface SentinelInferResponse {
+  success?: boolean
+  error?: string
+  target_role: PhenotypeSimilarityEntityType
+  host_species?: string | null
+  valid_probes_count: number
+  matched_neighbors: SentinelInferNeighbor[]
+  matched_clusters: SentinelInferClusterMatch[]
+  predicted_targets: SentinelInferTargetRow[]
+}
+
+export type SentinelInferTargetRow = SentinelPredictedTarget
+
+export interface GapPredictCandidate {
+  phage_sample_id: string
+  phage_name: string
+  host_strain_id: string | null
+  host_name: string
+  host_species: string
+  host_is_refractory: boolean
+  predicted_positive: boolean
+  predicted_probability: number
+  estimated_lysis_score: number
+  supporting_positives: number
+  supporting_tested: number
+  top_supporting_phages: string[]
+  evidence: string[]
+}
+
+export interface GapPredictResponse {
+  success?: boolean
+  error?: string
+  panel_id: string | null
+  host_species?: string | null
+  total_untested_pairs: number
+  eligible_compatible_gaps: number
+  predicted_positive_count: number
+  candidates: GapPredictCandidate[]
+}
+
+export interface GenomicLinkCandidate {
+  sample_id: string
+  sample_code: string
+  sample_name: string
+  sample_type: string
+  module: 'annotation' | 'phage_structure' | string
+  task_id: string
+  task_name: string
+  matched_token: string
+  summary: Record<string, unknown>
+}
+
+export interface GenomicLinkCandidatesResponse {
+  success?: boolean
+  error?: string
+  candidates: GenomicLinkCandidate[]
+  total_candidates: number
+  existing_links: number
+}
+
 export interface SampleGenomicReadiness {
   sample_id: string
   name: string
@@ -824,6 +1043,71 @@ export const biobankMatchingDomain = {
   ): Promise<PanelGenomicBridgeResponse> {
     const q = buildQuery({ panel_id: panelId, host_species: hostSpecies })
     return await apiGet<PanelGenomicBridgeResponse>(`/api/biobank/matching/genomic-bridge${q}`)
+  },
+
+  async createSentinelPanel(payload: {
+    target_role?: PhenotypeSimilarityEntityType
+    mode?: SentinelDesignMode
+    panel_id?: string | null
+    host_species?: string | null
+    max_panel_size?: number
+    min_lysis_score?: number
+    min_eop?: number
+    min_similarity?: number
+    min_shared_positives?: number
+    anchor_only?: boolean
+    redundancy?: number
+    prefer_sequenced?: boolean
+    locked_probe_ids?: string[]
+    compute_loo?: boolean
+  }): Promise<SentinelPanelResponse> {
+    return await apiPost<SentinelPanelResponse>('/api/biobank/matching/sentinel-panel', payload)
+  },
+
+  async createColdStartPanel(payload: {
+    genus_filter?: string | null
+    species_filter?: string[]
+    max_panel_size?: number
+    prefer_sequenced?: boolean
+  }): Promise<ColdStartPanelResponse> {
+    return await apiPost<ColdStartPanelResponse>('/api/biobank/matching/sentinel-cold-start', payload)
+  },
+
+  async inferFromSentinelReadings(payload: {
+    probe_readings: Record<string, string | number>
+    target_role?: PhenotypeSimilarityEntityType
+    panel_id?: string | null
+    host_species?: string | null
+    min_lysis_score?: number
+    min_eop?: number
+    min_similarity?: number
+    top_neighbors_k?: number
+  }): Promise<SentinelInferResponse> {
+    return await apiPost<SentinelInferResponse>('/api/biobank/matching/sentinel-infer', payload)
+  },
+
+  async predictMatchingGaps(payload: {
+    panel_id?: string | null
+    host_species?: string | null
+    min_lysis_score?: number
+    min_eop?: number
+    min_similarity?: number
+    min_support_neighbors?: number
+    min_shared_tested?: number
+    limit?: number
+    include_genomic_prior?: boolean
+  }): Promise<GapPredictResponse> {
+    return await apiPost<GapPredictResponse>('/api/biobank/matching/predict-gaps', payload)
+  },
+
+  async getGenomicLinkCandidates(): Promise<GenomicLinkCandidatesResponse> {
+    return await apiGet<GenomicLinkCandidatesResponse>('/api/biobank/matching/bridge-candidates')
+  },
+
+  async applyGenomicLinkCandidates(
+    links: GenomicLinkCandidate[]
+  ): Promise<{ success?: boolean; linked_count?: number; skipped_count?: number; error?: string }> {
+    return await apiPost('/api/biobank/matching/bridge-links', { links })
   },
 
   async exportWetDryDataset(params?: {
