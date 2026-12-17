@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { getActivePinia } from 'pinia'
+import TaskSampleLinkBadge from '../../../../../components/bio/TaskSampleLinkBadge.vue'
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
 import { useAppStore } from '../../../../../stores/app'
+import type { SampleAnalysisLink } from '../../../../../stores/strain/types'
 import type { ArtifactInput } from '../../../../../stores/workflowBus'
 import { useI18n } from '../../../../../locales'
 import type { ContigStructureResult, PhageStructureResult, StructureProteinItem, StructureTaskHistoryItem } from '../types'
@@ -308,17 +311,28 @@ const evidenceTier = computed<EvidenceTierInfo>(() => {
   }
 })
 
+const hasActivePinia = Boolean(getActivePinia())
+const linkedSampleId = ref<string>('')
+
+function onSampleLinksChanged(links: SampleAnalysisLink[]): void {
+  linkedSampleId.value = links[0]?.sample_id || ''
+}
+
 const sendToArtifact = computed<ArtifactInput>(() => {
   const res = props.result
   const contig = activeContig.value
   const gbkPath = res?.files?.gbk
+  const sampleId =
+    linkedSampleId.value ||
+    (props.task as StructureTaskHistoryItem & { sample_id?: string }).sample_id ||
+    undefined
   if (gbkPath) {
     return {
       kind: 'gbk',
       label: res?.task_name || contig?.contig_id || 'Phage_Structure.gbk',
       sourceModule: 'phage_structure',
-      sourceTaskId: res?.task_id,
-      sampleId: contig?.contig_id,
+      sourceTaskId: res?.task_id || props.task.task_id,
+      sampleId,
       filePath: gbkPath,
       gbkPath,
       metadata: {
@@ -336,8 +350,8 @@ const sendToArtifact = computed<ArtifactInput>(() => {
     kind: 'fasta',
     label: res?.task_name || contig?.contig_id || 'Phage_Structure.faa',
     sourceModule: 'phage_structure',
-    sourceTaskId: res?.task_id,
-    sampleId: contig?.contig_id,
+    sourceTaskId: res?.task_id || props.task.task_id,
+    sampleId,
     filePath: res?.files?.fasta || res?.files?.faa,
     fastaPath: res?.files?.fasta || res?.files?.faa,
     sequenceText: seqText || undefined,
@@ -391,12 +405,22 @@ const sendToArtifact = computed<ArtifactInput>(() => {
             {{ evidenceTier.tier }} · {{ evidenceTier.label }}
           </span>
           <span class="time-chip">耗时 {{ result.elapsed_sec }} s</span>
+          <TaskSampleLinkBadge
+            v-if="hasActivePinia && (result.task_id || task.task_id)"
+            module="phage_structure"
+            :task-id="result.task_id || task.task_id"
+            :task-name="result.task_name || task.task_name || task.task_id"
+            sample-type-hint="PHAGE"
+            :result-path="result.files?.json || result.files?.gbk || ''"
+            :summary="(result.summary as Record<string, unknown> | undefined) || null"
+            @links-changed="onSampleLinksChanged"
+          />
         </div>
 
         <div class="tb-actions">
           <SendToMenu
             :artifact="sendToArtifact"
-            :targets="['viewer', 'studio_genome_map', 'studio_synteny']"
+            :targets="['matching_predict', 'viewer', 'studio_genome_map', 'studio_synteny']"
             compact
           />
           <button

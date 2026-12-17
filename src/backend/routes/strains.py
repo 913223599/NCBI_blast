@@ -634,6 +634,27 @@ async def delete_host_assay(
     return {"success": deleted, "id": assay_id}
 
 
+@router.get("/api/strain/linkable-tasks")
+async def list_linkable_analysis_tasks(
+    module: Optional[str] = None,
+    sample_id: Optional[str] = None,
+    query: Optional[str] = None,
+    limit: int = 200,
+):
+    """列出全项目可关联的已完成生信分析任务（支持按样本编号匹配度置顶推荐）。"""
+    from ...backend.services.biobank.genomic_bridge import BiobankGenomicBridge
+
+    items = await run_in_threadpool(
+        lambda: BiobankGenomicBridge().list_linkable_tasks(
+            limit=max(1, min(500, int(limit))),
+            module=module,
+            sample_id=sample_id,
+            query=query,
+        )
+    )
+    return {"items": items, "total": len(items)}
+
+
 @router.get("/api/strain/links")
 async def list_analysis_links(
     sample_id: Optional[str] = None,
@@ -651,6 +672,20 @@ async def list_analysis_links(
     return {"items": items, "total": len(items)}
 
 
+def _refresh_genomic_feature_for_link(sample_id: Optional[str], module: Optional[str]) -> None:
+    """关联注释或结构分析任务后，在路由层轻量增量刷新该单株尾丝与防御特征缓存。"""
+    sid = str(sample_id or "").strip()
+    mod = str(module or "").strip().lower()
+    if not sid or mod not in {"annotation", "phage_structure"}:
+        return
+    try:
+        from ...backend.services.biobank.genomic_features import GenomicFeatureService
+
+        GenomicFeatureService().refresh_sample_feature(sid)
+    except Exception as exc:
+        logger.debug("刷新样本 %s 基因组特征缓存失败（已忽略）: %s", sid, exc)
+
+
 @router.post("/api/strain/links")
 async def upsert_analysis_link(
     req: Dict[str, Any],
@@ -662,8 +697,14 @@ async def upsert_analysis_link(
     saved = await run_in_threadpool(get_strain_db_manager().upsert_analysis_link, payload)
     if saved is None:
         raise HTTPException(status_code=400, detail="保存分析联动失败：请提供 sample_id、module 与 task_id")
+    await run_in_threadpool(
+        _refresh_genomic_feature_for_link,
+        saved.get("sample_id"),
+        saved.get("module"),
+    )
     if x_client_id:
         await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
+        await broadcaster.broadcast("data_updated", {"module": "biobank_matching"}, exclude_id=x_client_id)
     return {"success": True, "item": saved}
 
 
@@ -674,9 +715,18 @@ async def delete_analysis_link(
 ):
     from ...backend.strain_db import get_strain_db_manager
 
-    deleted = await run_in_threadpool(get_strain_db_manager().delete_analysis_link, link_id)
+    def _delete_and_refresh() -> bool:
+        mgr = get_strain_db_manager()
+        existing = next((it for it in mgr.list_analysis_links() if str(it.get("id")) == str(link_id)), None)
+        deleted_ok = mgr.delete_analysis_link(link_id)
+        if deleted_ok and existing:
+            _refresh_genomic_feature_for_link(existing.get("sample_id"), existing.get("module"))
+        return deleted_ok
+
+    deleted = await run_in_threadpool(_delete_and_refresh)
     if deleted and x_client_id:
         await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
+        await broadcaster.broadcast("data_updated", {"module": "biobank_matching"}, exclude_id=x_client_id)
     return {"success": deleted, "id": link_id}
 
 

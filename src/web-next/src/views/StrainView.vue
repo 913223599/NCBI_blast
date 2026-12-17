@@ -223,14 +223,18 @@ function handleQuickEntrySaved(): void {
   }
 }
 
-function consumeWorkflowAndDrafts(): void {
+async function consumeWorkflowAndDrafts(): Promise<void> {
   const artifact = workflowBus.consume('strain')
   if (artifact) {
     if (artifact.kind === 'host_matrix') {
       switchToTool('matching')
     } else {
-      switchToTool('catalog')
+      const targetSampleType = typeof artifact.metadata?.sampleType === 'string' ? artifact.metadata.sampleType : ''
+      switchToTool(targetSampleType.toLowerCase() === 'phage' ? 'phage_catalog' : 'catalog')
       if (artifact.sampleId) {
+        if (strain.records.length === 0 && !strain.isInitialized && typeof strain.initFromDatabase === 'function') {
+          await strain.initFromDatabase(true)
+        }
         const matched = strain.records.find((r) => r.id === artifact.sampleId)
         if (matched) {
           strain.setActiveRecord(matched)
@@ -289,7 +293,7 @@ watch(
   () => workflowBus.pendingByTarget.strain,
   (pending) => {
     if (pending) {
-      consumeWorkflowAndDrafts()
+      void consumeWorkflowAndDrafts()
     }
   }
 )
@@ -305,11 +309,11 @@ watch(
 )
 
 onMounted(() => {
-  consumeWorkflowAndDrafts()
+  void consumeWorkflowAndDrafts()
 })
 
 onActivated(() => {
-  consumeWorkflowAndDrafts()
+  void consumeWorkflowAndDrafts()
 })
 </script>
 

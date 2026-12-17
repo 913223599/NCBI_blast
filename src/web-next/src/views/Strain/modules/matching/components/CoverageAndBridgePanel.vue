@@ -11,8 +11,10 @@ import type {
 
 type RefractoryHostEntry = CoverageReportResponse['refractory_hosts'][number]
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
+import BatchLinkTasksModal from '../../../../../components/strain/BatchLinkTasksModal.vue'
 import SpeciesGenusFilter from '../../../../../components/strain/SpeciesGenusFilter.vue'
 import GapPredictionPanel from './GapPredictionPanel.vue'
+import type { IncomingPredictTaskSeed } from './NewPhageHostPredictor.vue'
 import PhenotypeSimilarityPanel from './PhenotypeSimilarityPanel.vue'
 import SentinelPanelDesigner from './SentinelPanelDesigner.vue'
 import {
@@ -37,6 +39,7 @@ interface Props {
   availableSpecies?: string[]
   hasAssayData: boolean
   loading?: boolean
+  incomingPredictTask?: IncomingPredictTaskSeed | null
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -44,9 +47,21 @@ const props = withDefaults(defineProps<Props>(), {
   readinessById: () => ({}),
   loading: false,
   availableSpecies: () => [],
+  incomingPredictTask: null,
 })
 
 const activeSubView = ref<'coverage' | 'similarity' | 'sentinel' | 'gaps'>('coverage')
+const showBatchLinkModal = ref<boolean>(false)
+
+watch(
+  () => props.incomingPredictTask?.nonce,
+  () => {
+    if (props.incomingPredictTask && props.incomingPredictTask.taskId) {
+      activeSubView.value = 'gaps'
+    }
+  },
+  { immediate: true }
+)
 
 const emit = defineEmits<{
   (e: 'refresh-coverage', params: { minLysisScore: number; minEop: number; hostSpecies: string }): void
@@ -499,6 +514,7 @@ function selectCoverageSpecies(species: string): void {
         :min-lysis-score="appliedMinLysisScore"
         :min-eop="appliedMinEop"
         :scope-revision="scopeRevision"
+        :incoming-predict-task="incomingPredictTask"
         @send-to-design="(seed) => emit('send-to-design', seed)"
         @bridge-linked="emit('bridge-linked')"
       />
@@ -772,6 +788,14 @@ function selectCoverageSpecies(species: string): void {
             </p>
           </div>
           <div class="export-actions">
+            <button
+              type="button"
+              class="wb-btn-outline"
+              data-testid="bridge-open-link-modal-btn"
+              @click="showBatchLinkModal = true"
+            >
+              关联生信任务
+            </button>
             <button type="button" class="wb-btn-outline" data-testid="export-json-btn"
               @click="emit('download-wet-dry', 'json')">
               下载 JSON 宽表
@@ -923,6 +947,13 @@ function selectCoverageSpecies(species: string): void {
       </section>
       </template>
     </template>
+
+    <BatchLinkTasksModal
+      v-if="showBatchLinkModal"
+      :open="showBatchLinkModal"
+      @close="showBatchLinkModal = false"
+      @linked="emit('bridge-linked')"
+    />
   </div>
 </template>
 

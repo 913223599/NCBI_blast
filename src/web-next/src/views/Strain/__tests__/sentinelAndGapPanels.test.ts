@@ -8,8 +8,14 @@ const {
   mockCreateColdStartPanel,
   mockInferFromSentinelReadings,
   mockPredictMatchingGaps,
+  mockPredictNewPhageHostRange,
   mockGetGenomicLinkCandidates,
   mockApplyGenomicLinkCandidates,
+  mockBindManualGenomicLink,
+  mockListLinkableAnalysisTasks,
+  mockSaveAnalysisLink,
+  mockGetGenomicFeaturesStatus,
+  mockSyncGenomicFeatures,
   mockCreateMatchingPanel,
   mockGetMatchingSimilarity,
 } = vi.hoisted(() => ({
@@ -17,8 +23,14 @@ const {
   mockCreateColdStartPanel: vi.fn(),
   mockInferFromSentinelReadings: vi.fn(),
   mockPredictMatchingGaps: vi.fn(),
+  mockPredictNewPhageHostRange: vi.fn(),
   mockGetGenomicLinkCandidates: vi.fn(),
   mockApplyGenomicLinkCandidates: vi.fn(),
+  mockBindManualGenomicLink: vi.fn(),
+  mockListLinkableAnalysisTasks: vi.fn(),
+  mockSaveAnalysisLink: vi.fn(),
+  mockGetGenomicFeaturesStatus: vi.fn(),
+  mockSyncGenomicFeatures: vi.fn(),
   mockCreateMatchingPanel: vi.fn(),
   mockGetMatchingSimilarity: vi.fn(),
 }))
@@ -64,8 +76,14 @@ vi.mock('../../../bridge', () => ({
     createColdStartPanel: mockCreateColdStartPanel,
     inferFromSentinelReadings: mockInferFromSentinelReadings,
     predictMatchingGaps: mockPredictMatchingGaps,
+    predictNewPhageHostRange: mockPredictNewPhageHostRange,
     getGenomicLinkCandidates: mockGetGenomicLinkCandidates,
     applyGenomicLinkCandidates: mockApplyGenomicLinkCandidates,
+    bindManualGenomicLink: mockBindManualGenomicLink,
+    listLinkableAnalysisTasks: mockListLinkableAnalysisTasks,
+    saveAnalysisLink: mockSaveAnalysisLink,
+    getGenomicFeaturesStatus: mockGetGenomicFeaturesStatus,
+    syncGenomicFeatures: mockSyncGenomicFeatures,
     createMatchingPanel: mockCreateMatchingPanel,
     getMatchingSimilarity: mockGetMatchingSimilarity,
     listMatchingPlates: vi.fn().mockResolvedValue({ items: [] }),
@@ -226,6 +244,9 @@ describe('反向筛选组盘、指纹推断、空白格预测与实验板联动'
       total_untested_pairs: 7734,
       eligible_compatible_gaps: 3322,
       predicted_positive_count: 1,
+      genomic_fusion_active: true,
+      phages_with_rbp: 2,
+      hosts_with_defense: 1,
       candidates: [
         {
           phage_sample_id: 'p4',
@@ -235,14 +256,109 @@ describe('反向筛选组盘、指纹推断、空白格预测与实验板联动'
           host_species: '溶藻弧菌',
           host_is_refractory: true,
           predicted_positive: true,
-          predicted_probability: 0.95,
+          predicted_probability: 0.86,
           estimated_lysis_score: 4.0,
           supporting_positives: 3,
           supporting_tested: 3,
           top_supporting_phages: ['HJPV0001'],
-          evidence: ['3/3 个同表型相似噬菌体可裂解该宿主 (均值 4.0)'],
+          evidence: ['3/3 株相似噬菌体可裂解（平均相似 92%，预估 4.0 分）', '已抵消防御：CRISPR-Cas'],
+          genomic_evidence: {
+            evidence_mode: 'phenotype_and_rbp',
+            rbp_similarity_pct: 91.5,
+            rbp_c_term_matched: true,
+            rbp_n_term_only: false,
+            rbp_reference_phages: ['HJPV0001'],
+            host_defense_scanned: true,
+            countered_defenses: ['CRISPR-Cas'],
+            uncountered_defenses: [],
+            is_temperate: false,
+            defense_modifier: 0.05,
+          },
         },
       ],
+    })
+
+    mockGetGenomicFeaturesStatus.mockResolvedValue({
+      success: true,
+      engine: 'blastp',
+      total_cached_samples: 3,
+      phages_with_rbp: 2,
+      hosts_with_defense: 1,
+      homology_pairs_cached: 1,
+      available_tasks: [
+        {
+          module: 'annotation',
+          task_id: 'ANNO_STANDALONE',
+          task_name: 'WildPhage_X9_Anno',
+          sample_type: 'PHAGE',
+          updated_at: '2026-12-17T01:00:00',
+          linked_sample_ids: [],
+          summary: {},
+        },
+      ],
+    })
+    mockSyncGenomicFeatures.mockResolvedValue({
+      success: true,
+      extracted_count: 2,
+      reused_cached: 1,
+      phages_with_rbp: 2,
+      hosts_with_defense: 1,
+      engine: 'blastp',
+      computed_pairs: 1,
+      homology_pairs_cached: 1,
+    })
+    mockBindManualGenomicLink.mockResolvedValue({
+      success: true,
+      linked: true,
+      sample_id: 'p4',
+      sample_code: 'HJPV0004',
+      module: 'annotation',
+      task_id: 'ANNO_STANDALONE',
+      task_name: 'WildPhage_X9_Anno',
+    })
+    mockPredictNewPhageHostRange.mockResolvedValue({
+      success: true,
+      query_name: 'WildPhage_X9_Anno',
+      phage_sample_id: null,
+      task_id: 'ANNO_STANDALONE',
+      task_module: 'annotation',
+      host_species: null,
+      engine: 'blastp',
+      rbp_count: 1,
+      rbp_proteins: [{ locus_tag: 'ST_CDS_01', product: 'tail spike', role: 'TAIL_FIBER_RBP', length_aa: 300, source: 'annotation' }],
+      phage_lifestyle: 'Lytic',
+      phage_anti_defenses: ['Ocr_T7 (RM)'],
+      matched_reference_phages: [
+        { phage_sample_id: 'p1', phage_name: 'HJPV0001', rbp_similarity_pct: 94.0, best_pident: 95.0, c_term_matched: true, n_term_only: false, known_positive_hosts: 4 },
+      ],
+      predicted_hosts: [
+        {
+          host_strain_id: 'h1',
+          host_name: 'HJBV0021',
+          host_species: '溶藻弧菌',
+          host_is_refractory: false,
+          predicted_positive: true,
+          predicted_probability: 0.82,
+          estimated_lysis_score: 4.0,
+          supporting_positives: 1,
+          supporting_tested: 1,
+          top_supporting_phages: ['HJPV0001'],
+          evidence: ['1/1 株尾丝同源参考株可裂解', '已抵消防御：RM'],
+          genomic_evidence: {
+            evidence_mode: 'rbp_only',
+            rbp_similarity_pct: 94.0,
+            rbp_c_term_matched: true,
+            rbp_n_term_only: false,
+            rbp_reference_phages: ['HJPV0001'],
+            host_defense_scanned: true,
+            countered_defenses: ['RM'],
+            uncountered_defenses: [],
+            is_temperate: false,
+            defense_modifier: 0.05,
+          },
+        },
+      ],
+      warnings: [],
     })
 
     mockGetGenomicLinkCandidates.mockResolvedValue({
@@ -263,6 +379,22 @@ describe('反向筛选组盘、指纹推断、空白格预测与实验板联动'
       existing_links: 0,
     })
     mockApplyGenomicLinkCandidates.mockResolvedValue({ success: true, linked_count: 1 })
+    mockListLinkableAnalysisTasks.mockResolvedValue({
+      items: [
+        {
+          module: 'annotation',
+          task_id: 'ANNO_STANDALONE',
+          task_name: 'WildPhage_X9_Anno',
+          sample_type: 'PHAGE',
+          updated_at: '2026-12-17T01:00:00',
+          linked_sample_ids: [],
+          linked_samples: [],
+          summary: {},
+        },
+      ],
+      total: 1,
+    })
+    mockSaveAnalysisLink.mockResolvedValue({ success: true })
     mockCreateMatchingPanel.mockResolvedValue({
       success: true,
       item: { id: 'new_exp_1', name: '反向代表筛选 (2株宿主)', assay_method: 'spot' },
@@ -417,9 +549,18 @@ describe('反向筛选组盘、指纹推断、空白格预测与实验板联动'
 
     expect(mockPredictMatchingGaps).toHaveBeenCalledTimes(1)
     expect(mockGetGenomicLinkCandidates).toHaveBeenCalledTimes(1)
-    expect(wrapper.get('[data-testid="gap-candidates-list"]').text()).toContain('含难治菌候选')
-    expect(wrapper.get('[data-testid="gap-candidates-list"]').text()).toContain('HJPV0004')
-    expect(wrapper.get('[data-testid="gap-candidates-list"]').text()).toContain('HJBV0021')
+    expect(mockGetGenomicFeaturesStatus).toHaveBeenCalledTimes(1)
+    const listText = wrapper.get('[data-testid="gap-candidates-list"]').text()
+    expect(listText).toContain('含难治菌候选')
+    expect(listText).toContain('HJPV0004')
+    expect(listText).toContain('HJBV0021')
+    expect(listText).toContain('尾丝 91.5%')
+    expect(listText).toContain('抵消 CRISPR-Cas')
+
+    // 取消勾选融合开关应以 use_genomic_fusion=false 重算
+    await wrapper.get('[data-testid="gap-fusion-toggle"]').setValue(false)
+    await flushPromises()
+    expect(mockPredictMatchingGaps).toHaveBeenLastCalledWith(expect.objectContaining({ use_genomic_fusion: false }))
 
     // 验证按宿主汇总切换
     await wrapper.get('[data-testid="gap-group-host"]').trigger('click')
@@ -440,14 +581,19 @@ describe('反向筛选组盘、指纹推断、空白格预测与实验板联动'
     await flushPromises()
     expect(mockPredictMatchingGaps).toHaveBeenLastCalledWith(expect.objectContaining({ min_similarity: 1 }))
 
-    // 底部基因任务关联默认折叠，展开后确认关联
-    expect(wrapper.find('[data-testid="bridge-apply-links-btn"]').exists()).toBe(false)
-    await wrapper.get('[data-testid="bridge-toggle-btn"]').trigger('click')
+    // 底部极简状态条可拉起统一批量关联弹窗（批量采纳自动匹配）并支持一键同步特征
+    expect(wrapper.find('[data-testid="batch-link-tasks-modal"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="bridge-open-batch-btn"]').trigger('click')
     await flushPromises()
-    await wrapper.get('[data-testid="bridge-apply-links-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="batch-link-tasks-modal"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="batch-apply-auto-btn"]').trigger('click')
     await flushPromises()
     expect(mockApplyGenomicLinkCandidates).toHaveBeenCalledTimes(1)
     expect(wrapper.emitted('bridge-linked')).toBeTruthy()
+
+    await wrapper.get('[data-testid="genomic-sync-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockSyncGenomicFeatures).toHaveBeenCalledTimes(1)
 
     await wrapper.get('[data-testid="gap-send-design-btn"]').trigger('click')
     const emitted = wrapper.emitted('send-to-design')
@@ -455,6 +601,21 @@ describe('反向筛选组盘、指纹推断、空白格预测与实验板联动'
       hostIds: ['h1'],
       phageIds: ['p4'],
     })
+
+    // 切至「新测序噬菌体预测」，选择独立注释任务预测宿主谱并导入实验设计
+    await wrapper.get('[data-testid="gap-mode-new-phage"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="new-phage-task-select"]').setValue('annotation::ANNO_STANDALONE')
+    await wrapper.get('[data-testid="new-phage-predict-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockPredictNewPhageHostRange).toHaveBeenCalledWith(
+      expect.objectContaining({ task_id: 'ANNO_STANDALONE', task_module: 'annotation' })
+    )
+    expect(wrapper.get('[data-testid="new-phage-hosts-list"]').text()).toContain('HJBV0021')
+    expect(wrapper.get('[data-testid="new-phage-hosts-list"]').text()).toContain('抵消 RM')
+    await wrapper.get('[data-testid="new-phage-send-design-btn"]').trigger('click')
+    const emittedAfter = wrapper.emitted('send-to-design')
+    expect(emittedAfter?.length).toBeGreaterThanOrEqual(2)
   })
 
   it('ExperimentDesignPanel 接收 prefillSeed 自动预选宿主且创建新实验时保留预填范围', async () => {

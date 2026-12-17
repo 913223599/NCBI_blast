@@ -21,6 +21,7 @@ const mockBridge = vi.hoisted(() => ({
   deleteHostAssay: vi.fn(),
   getHostAssayMatrix: vi.fn(),
   listAnalysisLinks: vi.fn(),
+  listLinkableAnalysisTasks: vi.fn(),
   saveAnalysisLink: vi.fn(),
   deleteAnalysisLink: vi.fn(),
   listSampleBatches: vi.fn(),
@@ -68,6 +69,33 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
     setActivePinia(createPinia())
     vi.clearAllMocks()
 
+    mockBridge.listLinkableAnalysisTasks.mockResolvedValue({
+      items: [
+        {
+          module: 'phage_structure',
+          task_id: 'ps_t4_01',
+          task_name: 'Phage_T4_Structure',
+          sample_type: 'PHAGE',
+          updated_at: '2026-12-17T10:00:00',
+          linked_sample_ids: [],
+          linked_samples: [],
+          recommended: true,
+          summary: {},
+        },
+      ],
+      total: 1,
+    })
+    mockBridge.saveAnalysisLink.mockResolvedValue({
+      success: true,
+      item: {
+        id: 'link-2',
+        sample_id: 'phage-1',
+        module: 'phage_structure',
+        task_id: 'ps_t4_01',
+        task_name: 'Phage_T4_Structure',
+        status: 'completed',
+      },
+    })
     mockBridge.getStrainRecord.mockResolvedValue({
       id: 'phage-1',
       name: 'Phage_T4',
@@ -395,10 +423,28 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
       })
     )
 
-    // 3. 关联生信分析 Tab：展示并跳转
+    // 3. 关联生信分析 Tab：展示中文模块、支持直接绑定已有任务与一键跳转预测宿主谱
     await wrapper.find('[data-testid="tab-links"]').trigger('click')
+    await flushPromises()
     expect(wrapper.findAll('[data-testid="link-row"]')).toHaveLength(1)
     expect(wrapper.text()).toContain('T4 Functional Annotation')
+    expect(wrapper.text()).toContain('全基因组注释')
+    expect(mockBridge.listLinkableAnalysisTasks).toHaveBeenCalledWith(
+      expect.objectContaining({ sample_id: 'phage-1' })
+    )
+
+    // 选择推荐的已有结构分析任务并直接绑定
+    await wrapper.find('[data-testid="detail-bind-existing-task-bar"] .select-trigger').trigger('click')
+    await wrapper.find('[data-testid="detail-bind-existing-task-bar"] .option-item').trigger('click')
+    await wrapper.find('[data-testid="detail-bind-task-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockBridge.saveAnalysisLink).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sample_id: 'phage-1',
+        module: 'phage_structure',
+        task_id: 'ps_t4_01',
+      })
+    )
 
     // 4. 顶部发起分析（即使初始 record.sequence 为空，也通过 getStrainRecord 拉取完整序列后 dispatchTo）
     await wrapper.find('[data-testid="dispatch-phage-structure"]').trigger('click')

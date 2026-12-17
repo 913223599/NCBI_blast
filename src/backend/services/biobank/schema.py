@@ -504,6 +504,52 @@ def _ensure_matching_profiles_and_curves_schema(cursor: sqlite3.Cursor) -> None:
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_php_phage ON phage_host_profiles(phage_key)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_php_host ON phage_host_profiles(host_key)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_php_latest_assay ON phage_host_profiles(latest_assay_id)")
+    _ensure_genomic_feature_cache_schema(cursor)
+
+
+def _ensure_genomic_feature_cache_schema(cursor: sqlite3.Cursor) -> None:
+    """幂等创建样本基因组特征（RBP 尾丝蛋白与防御/抗防御）及 RBP 同源比对增量缓存表。"""
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS biobank_sample_genomic_features (
+            sample_id TEXT PRIMARY KEY,
+            sample_type TEXT NOT NULL DEFAULT '',
+            source_signature TEXT NOT NULL DEFAULT '',
+            annotation_task_id TEXT,
+            structure_task_id TEXT,
+            lifestyle TEXT,
+            defense_scan_status TEXT NOT NULL DEFAULT 'unavailable',
+            rbp_proteins_json TEXT NOT NULL DEFAULT '[]',
+            defense_systems_json TEXT NOT NULL DEFAULT '[]',
+            anti_defense_json TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS biobank_rbp_homology_cache (
+            phage_a_id TEXT NOT NULL,
+            phage_b_id TEXT NOT NULL,
+            engine TEXT NOT NULL,
+            signature_pair TEXT NOT NULL,
+            rbp_score REAL NOT NULL DEFAULT 0.0,
+            best_pident REAL NOT NULL DEFAULT 0.0,
+            c_term_cov REAL NOT NULL DEFAULT 0.0,
+            c_term_matched INTEGER NOT NULL DEFAULT 0,
+            n_term_only INTEGER NOT NULL DEFAULT 0,
+            matched_pairs_json TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT,
+            PRIMARY KEY (phage_a_id, phage_b_id, engine)
+        )
+        """
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_rbp_cache_a ON biobank_rbp_homology_cache(phage_a_id)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_rbp_cache_b ON biobank_rbp_homology_cache(phage_b_id)"
+    )
 
 
 def cascade_delete_biobank_attachments(cursor: sqlite3.Cursor, record_ids: Iterable[str]) -> None:

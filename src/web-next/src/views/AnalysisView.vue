@@ -205,22 +205,24 @@ function handleOpenAnnotationFromPhage(payload: { fastaText: string; taskName: s
   navigateToolRoute('annotation')
 }
 
-function handleOpenStructureFromAnnotation(payload: { taskId: string; taskName: string }) {
+function handleOpenStructureFromAnnotation(payload: { taskId: string; taskName: string; sampleId?: string }) {
   structureInitialPayload.value = {
     sourceMode: 'annotation',
     taskId: payload.taskId,
     taskName: payload.taskName,
+    sampleId: payload.sampleId,
   }
   activeTool.value = 'phage_structure'
   navigateToolRoute('phage_structure')
 }
 
-function handleOpenStructureFromPhage(payload: { taskId: string; taskName: string; regionIndex?: number }) {
+function handleOpenStructureFromPhage(payload: { taskId: string; taskName: string; regionIndex?: number; sampleId?: string }) {
   structureInitialPayload.value = {
     sourceMode: 'phage_discovery',
     taskId: payload.taskId,
     taskName: payload.taskName,
     regionIndex: payload.regionIndex,
+    sampleId: payload.sampleId,
   }
   activeTool.value = 'phage_structure'
   navigateToolRoute('phage_structure')

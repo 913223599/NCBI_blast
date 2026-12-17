@@ -6,6 +6,7 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import BatchImportDialog from '../../../../components/strain/BatchImportDialog.vue'
+import BatchLinkTasksModal from '../../../../components/strain/BatchLinkTasksModal.vue'
 import SampleEntryDialog from '../../../../components/strain/SampleEntryDialog.vue'
 import StrainImportPanel from '../../../../components/strain/StrainImportPanel.vue'
 import StrainListContainer from '../../../../components/strain/list/StrainListContainer.vue'
@@ -36,6 +37,7 @@ try {
 
 const showQuickEntry = ref(false)
 const showBatchImport = ref(false)
+const showBatchLinkTasks = ref(false)
 const showImportDrawer = ref(Boolean(strain.importText.trim()))
 const ledgerMode = ref<LedgerMode>(props.initialMode)
 
@@ -222,6 +224,15 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
         >
           NCBI 拉取入库
         </button>
+
+        <button
+          type="button"
+          class="wb-btn-outline"
+          data-testid="catalog-link-tasks-btn"
+          @click="showBatchLinkTasks = true"
+        >
+          关联生信任务
+        </button>
       </div>
 
       <div class="toolbar-actions-right">
@@ -292,6 +303,12 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
       :default-sample-type="activeDefaultSampleType"
       @close="showBatchImport = false"
       @imported="handleBatchImported"
+    />
+
+    <BatchLinkTasksModal
+      v-if="showBatchLinkTasks"
+      :open="showBatchLinkTasks"
+      @close="showBatchLinkTasks = false"
     />
   </div>
 </template>

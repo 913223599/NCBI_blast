@@ -12,6 +12,9 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from .defense_compatibility import evaluate_defense_compatibility
+from .genomic_bridge import BiobankGenomicBridge
+from .genomic_features import GenomicFeatureService
 from .matching_analytics import (
     AssayStoreProtocol,
     _aggregate_cell_metrics,
@@ -20,6 +23,7 @@ from .matching_analytics import (
     normalize_spot_grade_and_score,
     resolve_pair_consensus,
 )
+from .rbp_homology import RbpHomologyService
 from .sentinel_panel_designer import (
     _assign_target_clusters,
     _build_bipartite_context,
@@ -360,6 +364,185 @@ def _phage_genus_compatible(phage_name: str, host_genus: str, phage_tested_hosts
     return False
 
 
+def _load_genomic_fusion_context(
+    db_path: Path,
+    min_rbp_similarity: float,
+) -> Dict[str, Any]:
+    """从 strain.db 读取已缓存的基因组特征与 RBP 同源邻居图（无缓存时零开销返回空态）。"""
+    empty: Dict[str, Any] = {
+        "features": {},
+        "rbp_neighbors": {},
+        "phages_with_rbp": 0,
+        "hosts_with_defense": 0,
+    }
+    if not db_path.is_file():
+        return empty
+
+    bridge = BiobankGenomicBridge(strain_db_path=db_path)
+    feat_svc = GenomicFeatureService(bridge=bridge)
+    feats = feat_svc.get_all_cached_features()
+    if not feats:
+        return empty
+
+    rbp_svc = RbpHomologyService(feature_service=feat_svc, prefer_blast=False)
+    cached_pairs = rbp_svc.get_all_cached_pairs()
+    rbp_neighbors: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
+    cutoff = max(0.30, min(1.0, float(min_rbp_similarity)))
+    for (pa, pb), info in cached_pairs.items():
+        if float(info.get("rbp_score") or 0.0) >= cutoff - 1e-9:
+            rbp_neighbors.setdefault(pa, []).append((pb, info))
+            rbp_neighbors.setdefault(pb, []).append((pa, info))
+    for pid in rbp_neighbors:
+        rbp_neighbors[pid].sort(key=lambda item: -float(item[1].get("rbp_score") or 0.0))
+
+    phages_with_rbp = sum(1 for f in feats.values() if f.get("rbp_proteins"))
+    hosts_with_defense = sum(
+        1
+        for f in feats.values()
+        if f.get("defense_systems") or (f.get("defense_scan_status") == "completed" and f.get("sample_type", "").lower() != "phage")
+    )
+    return {
+        "features": feats,
+        "rbp_neighbors": rbp_neighbors,
+        "phages_with_rbp": phages_with_rbp,
+        "hosts_with_defense": hosts_with_defense,
+    }
+
+
+def _evaluate_rbp_neighbor_signal(
+    pid: str,
+    hid: str,
+    rbp_neighbors: Mapping[str, Sequence[Tuple[str, Dict[str, Any]]]],
+    phage_map: Mapping[str, Dict[str, Any]],
+    scores: Mapping[Tuple[str, str], float],
+    raw_scores: Mapping[Tuple[str, str], float],
+) -> Optional[Dict[str, Any]]:
+    """计算单个未测空位 (pid, hid) 来自 RBP 尾丝同源参考噬菌体的贝叶斯支持信号。"""
+    nbs = rbp_neighbors.get(pid)
+    if not nbs:
+        return None
+    pos_w = 0.0
+    tot_w = 0.0
+    raw_w = 0.0
+    pos_refs: List[Tuple[str, float, float, bool, bool]] = []
+    tested_cnt = 0
+    for nb_pid, rbp_info in nbs:
+        if nb_pid not in phage_map or hid not in phage_map[nb_pid]["tested"]:
+            continue
+        tested_cnt += 1
+        r_score = float(rbp_info.get("rbp_score") or 0.0)
+        tot_w += r_score
+        nb_pos_sc = scores.get((nb_pid, hid), 0.0)
+        nb_raw_sc = raw_scores.get((nb_pid, hid), nb_pos_sc)
+        raw_w += r_score * nb_raw_sc
+        if nb_pos_sc > 0.0:
+            pos_w += r_score
+            pos_refs.append(
+                (
+                    phage_map[nb_pid]["name"],
+                    r_score,
+                    nb_raw_sc,
+                    bool(rbp_info.get("c_term_matched")),
+                    bool(rbp_info.get("n_term_only")),
+                )
+            )
+    if not pos_refs or tot_w <= 0.0:
+        return None
+    avg_rbp = tot_w / tested_cnt
+    bayes = (pos_w + 1.0 * 0.20) / (tot_w + 1.0)
+    prob_rbp = bayes * (0.25 + 0.75 * avg_rbp)
+    pos_refs.sort(key=lambda x: -x[1])
+    top = pos_refs[0]
+    return {
+        "prob_rbp": prob_rbp,
+        "est_score": raw_w / tot_w,
+        "supporting_positives": len(pos_refs),
+        "supporting_tested": tested_cnt,
+        "best_rbp_pct": round(top[1] * 100.0, 1),
+        "c_term_matched": any(item[3] for item in pos_refs),
+        "n_term_only": all(item[4] for item in pos_refs) and not any(item[3] for item in pos_refs),
+        "ref_phages": [item[0] for item in pos_refs[:3]],
+    }
+
+
+def _fuse_genomic_signals_for_pair(
+    pid: str,
+    hid: str,
+    *,
+    prob_pheno: Optional[float],
+    rbp_sig: Optional[Dict[str, Any]],
+    features_map: Mapping[str, Mapping[str, Any]],
+    use_genomic_fusion: bool,
+) -> Tuple[float, Dict[str, Any], List[str]]:
+    """融合表型概率、RBP 尾丝同源概率与宿主防御/噬菌体抗防御对抗修正。"""
+    if not use_genomic_fusion:
+        return (
+            float(prob_pheno or 0.0),
+            {
+                "evidence_mode": "phenotype_only",
+                "rbp_similarity_pct": None,
+                "rbp_c_term_matched": None,
+                "rbp_n_term_only": False,
+                "rbp_reference_phages": [],
+                "host_defense_scanned": False,
+                "countered_defenses": [],
+                "uncountered_defenses": [],
+                "is_temperate": False,
+                "defense_modifier": 0.0,
+            },
+            [],
+        )
+
+    if prob_pheno is not None and rbp_sig is not None:
+        base_prob = 0.65 * prob_pheno + 0.35 * float(rbp_sig["prob_rbp"])
+        ev_mode = "phenotype_and_rbp"
+    elif prob_pheno is not None:
+        base_prob = prob_pheno
+        ev_mode = "phenotype_with_defense"
+    elif rbp_sig is not None:
+        base_prob = float(rbp_sig["prob_rbp"])
+        ev_mode = "rbp_only"
+    else:
+        base_prob = 0.0
+        ev_mode = "none"
+
+    p_feat = features_map.get(pid) or {}
+    h_feat = features_map.get(hid) or {}
+    def_eval = evaluate_defense_compatibility(
+        host_defenses=h_feat.get("defense_systems") or [],
+        phage_anti_defenses=p_feat.get("anti_defense_factors") or [],
+        phage_lifestyle=str(p_feat.get("lifestyle") or ""),
+        host_defense_scanned=str(h_feat.get("defense_scan_status") or "") == "completed",
+    )
+
+    if ev_mode == "phenotype_with_defense" and not def_eval["host_defense_scanned"] and not def_eval["is_temperate"]:
+        ev_mode = "phenotype_only"
+
+    extra_ev: List[str] = []
+    if rbp_sig is not None:
+        tag = "C端受体域保守" if rbp_sig["c_term_matched"] else ("仅N端保守" if rbp_sig["n_term_only"] else "序列同源")
+        extra_ev.append(
+            f"尾丝 RBP 最高 {rbp_sig['best_rbp_pct']:.0f}% 同源（{tag}，参考 {'、'.join(rbp_sig['ref_phages'])}）"
+        )
+    extra_ev.extend(def_eval["evidence_tags"])
+
+    adjusted = max(0.05, min(0.98, base_prob + float(def_eval["net_modifier"])))
+    bundle = {
+        "evidence_mode": ev_mode,
+        "base_probability": round(base_prob, 3),
+        "rbp_similarity_pct": rbp_sig["best_rbp_pct"] if rbp_sig else None,
+        "rbp_c_term_matched": rbp_sig["c_term_matched"] if rbp_sig else None,
+        "rbp_n_term_only": bool(rbp_sig["n_term_only"]) if rbp_sig else False,
+        "rbp_reference_phages": rbp_sig["ref_phages"] if rbp_sig else [],
+        "host_defense_scanned": def_eval["host_defense_scanned"],
+        "countered_defenses": def_eval["countered_defenses"],
+        "uncountered_defenses": def_eval["uncountered_defenses"],
+        "is_temperate": def_eval["is_temperate"],
+        "defense_modifier": def_eval["net_modifier"],
+    }
+    return adjusted, bundle, extra_ev
+
+
 def predict_matrix_gap_candidates(
     store: AssayStoreProtocol,
     *,
@@ -372,8 +555,10 @@ def predict_matrix_gap_candidates(
     min_shared_tested: int = 3,
     limit: int = 80,
     include_genomic_prior: bool = True,
+    use_genomic_fusion: bool = True,
+    min_rbp_similarity: float = 0.65,
 ) -> Dict[str, Any]:
-    """扫描配型矩阵未测定空白格，通过跨批共享骨干邻居协同推断高潜阳性候选配对。"""
+    """扫描配型矩阵未测定空白格，融合表型相似邻居、RBP 尾丝蛋白同源与宿主防御对抗推断高潜阳性配对。"""
     all_assays = store.list_assays(panel_id=panel_id, limit=50000)
     cleaned_species, assays = filter_assays_by_host_species(all_assays, host_species)
     db_path = Path(getattr(store, "db_path", "")) if getattr(store, "db_path", None) else Path("")
@@ -386,6 +571,9 @@ def predict_matrix_gap_candidates(
             "total_untested_pairs": 0,
             "eligible_compatible_gaps": 0,
             "predicted_positive_count": 0,
+            "genomic_fusion_active": False,
+            "phages_with_rbp": 0,
+            "hosts_with_defense": 0,
             "candidates": [],
         }
 
@@ -413,6 +601,14 @@ def predict_matrix_gap_candidates(
         min_similarity=max(0.50, min(1.0, float(min_similarity))),
         min_shared_positives=2,
     )
+
+    genomic_ctx = (
+        _load_genomic_fusion_context(db_path, min_rbp_similarity)
+        if use_genomic_fusion
+        else {"features": {}, "rbp_neighbors": {}, "phages_with_rbp": 0, "hosts_with_defense": 0}
+    )
+    genomic_active = bool(use_genomic_fusion and (genomic_ctx["phages_with_rbp"] > 0 or genomic_ctx["hosts_with_defense"] > 0))
+    req_support = max(1, int(min_support_neighbors))
 
     untested_total = 0
     compatible_gaps = 0
@@ -453,24 +649,48 @@ def predict_matrix_gap_candidates(
                     pos_weights += sim_val
                     pos_neighbors.append((phage_map[nb_pid]["name"], sim_val, nb_raw_sc))
 
-            if len(pos_neighbors) < max(1, int(min_support_neighbors)) or total_weights <= 0.0:
+            prob_pheno: Optional[float] = None
+            avg_neighbor_sim = 0.0
+            if len(pos_neighbors) >= req_support and total_weights > 0.0:
+                avg_neighbor_sim = total_weights / tested_neighbors_cnt
+                bayesian_pos = (pos_weights + 1.0 * 0.20) / (total_weights + 1.0)
+                prob_pheno = bayesian_pos * (0.25 + 0.75 * avg_neighbor_sim)
+
+            rbp_sig = (
+                _evaluate_rbp_neighbor_signal(pid, hid, genomic_ctx["rbp_neighbors"], phage_map, scores, raw_scores)
+                if genomic_active
+                else None
+            )
+            if rbp_sig is not None and rbp_sig["supporting_positives"] < req_support and prob_pheno is None:
+                rbp_sig = None
+
+            if prob_pheno is None and rbp_sig is None:
                 continue
 
-            # 贝叶斯先验收缩 + 平均邻居相似度传递折减，防止少量或低相似全阳邻居虚高卡死在 99%
-            avg_neighbor_sim = total_weights / tested_neighbors_cnt
-            prior_alpha = 1.5
-            prior_rate = 0.15
-            bayesian_pos = (pos_weights + prior_alpha * prior_rate) / (total_weights + prior_alpha)
-            transfer_factor = 0.25 + 0.75 * avg_neighbor_sim
-            prob = bayesian_pos * transfer_factor
-            if prob < 0.50:
+            fused_prob, genomic_bundle, genomic_ev = _fuse_genomic_signals_for_pair(
+                pid,
+                hid,
+                prob_pheno=prob_pheno,
+                rbp_sig=rbp_sig,
+                features_map=genomic_ctx["features"],
+                use_genomic_fusion=genomic_active,
+            )
+            base_prob_check = float(genomic_bundle.get("base_probability") or (prob_pheno or 0.0))
+            if base_prob_check < 0.50:
                 continue
 
-            est_score = weighted_raw_score / total_weights
-            evidence: List[str] = [
-                f"{len(pos_neighbors)}/{tested_neighbors_cnt} 株相似噬菌体可裂解（平均相似 {avg_neighbor_sim * 100:.0f}%，预估 {est_score:.1f} 分）"
-            ]
             prior_boost = 0.0
+            evidence: List[str] = []
+            if prob_pheno is not None:
+                est_score = weighted_raw_score / total_weights
+                evidence.append(
+                    f"{len(pos_neighbors)}/{tested_neighbors_cnt} 株相似噬菌体可裂解（平均相似 {avg_neighbor_sim * 100:.0f}%，预估 {est_score:.1f} 分）"
+                )
+            else:
+                assert rbp_sig is not None
+                est_score = float(rbp_sig["est_score"])
+            evidence.extend(genomic_ev)
+
             if opt_host and opt_host == h_info["name"].upper():
                 prior_boost += 0.10
                 evidence.append("登记为原分离/扩增宿主")
@@ -479,11 +699,18 @@ def predict_matrix_gap_candidates(
             else:
                 evidence.append("难治菌潜在突破")
 
-            if include_genomic_prior and p_info["is_sequenced"] and h_info["is_sequenced"]:
+            if include_genomic_prior and not genomic_active and p_info["is_sequenced"] and h_info["is_sequenced"]:
                 prior_boost += 0.03
                 evidence.append("双边已测序")
 
-            final_prob = min(0.98, prob + prior_boost)
+            final_prob = max(0.05, min(0.98, fused_prob + prior_boost))
+            if final_prob < 0.22:
+                continue
+
+            sup_pos = len(pos_neighbors) if prob_pheno is not None else int(rbp_sig["supporting_positives"] if rbp_sig else 0)
+            sup_tested = tested_neighbors_cnt if prob_pheno is not None else int(rbp_sig["supporting_tested"] if rbp_sig else 0)
+            top_refs = [name for name, _, _ in pos_neighbors[:3]] if pos_neighbors else (rbp_sig["ref_phages"] if rbp_sig else [])
+
             candidates.append(
                 {
                     "phage_sample_id": pid,
@@ -492,13 +719,14 @@ def predict_matrix_gap_candidates(
                     "host_name": h_info["name"],
                     "host_species": h_info["species"],
                     "host_is_refractory": len(h_info["positives"]) == 0,
-                    "predicted_positive": True,
+                    "predicted_positive": final_prob >= 0.50,
                     "predicted_probability": round(final_prob, 3),
                     "estimated_lysis_score": round(est_score, 2),
-                    "supporting_positives": len(pos_neighbors),
-                    "supporting_tested": tested_neighbors_cnt,
-                    "top_supporting_phages": [name for name, _, _ in pos_neighbors[:3]],
+                    "supporting_positives": sup_pos,
+                    "supporting_tested": sup_tested,
+                    "top_supporting_phages": top_refs,
                     "evidence": evidence,
+                    "genomic_evidence": genomic_bundle,
                 }
             )
 
@@ -519,5 +747,225 @@ def predict_matrix_gap_candidates(
         "total_untested_pairs": untested_total,
         "eligible_compatible_gaps": compatible_gaps,
         "predicted_positive_count": len(candidates),
+        "genomic_fusion_active": genomic_active,
+        "phages_with_rbp": genomic_ctx["phages_with_rbp"],
+        "hosts_with_defense": genomic_ctx["hosts_with_defense"],
         "candidates": candidates[:cap],
     }
+
+
+def predict_host_range_for_genomic_phage(
+    store: AssayStoreProtocol,
+    *,
+    bridge: Optional[BiobankGenomicBridge] = None,
+    phage_sample_id: Optional[str] = None,
+    task_id: Optional[str] = None,
+    task_module: str = "annotation",
+    panel_id: Optional[str] = None,
+    host_species: Optional[str] = None,
+    min_lysis_score: int = 2,
+    min_eop: float = 0.01,
+    min_rbp_similarity: float = 0.55,
+    limit: int = 80,
+    prefer_blast: bool = True,
+) -> Dict[str, Any]:
+    """针对零湿实验的新测序噬菌体（库内样本或任意已完成注释/结构任务），基于 RBP 尾丝同源与宿主防御预测可裂解宿主谱。"""
+    db_path = Path(getattr(store, "db_path", "")) if getattr(store, "db_path", None) else Path("")
+    eff_bridge = bridge or BiobankGenomicBridge(strain_db_path=db_path)
+    feat_svc = GenomicFeatureService(bridge=eff_bridge)
+    records_by_id, records_by_code = _load_records_meta_map(db_path)
+
+    query_feat: Optional[Dict[str, Any]] = None
+    query_name = ""
+    exclude_sid: Optional[str] = None
+
+    if phage_sample_id:
+        exclude_sid = str(phage_sample_id).strip()
+        query_feat = feat_svc.get_sample_feature(exclude_sid)
+        if query_feat is None:
+            feat_svc.sync_all_linked_features()
+            query_feat = feat_svc.get_sample_feature(exclude_sid)
+        rec = records_by_id.get(exclude_sid) or {}
+        query_name = str(rec.get("sample_code") or rec.get("name") or exclude_sid)
+    elif task_id:
+        query_feat = feat_svc.extract_standalone_task_feature(task_id=str(task_id).strip(), task_module=task_module)
+        query_name = str(query_feat.get("task_name") or task_id)
+    else:
+        raise ValueError("必须指定 phage_sample_id 或 task_id 之一")
+
+    if not query_feat:
+        raise LookupError(f"目标样本尚未关联注释或结构分析任务: {phage_sample_id or task_id}")
+
+    query_rbps = query_feat.get("rbp_proteins") or []
+    all_assays = store.list_assays(panel_id=panel_id, limit=50000)
+    cleaned_species, assays = filter_assays_by_host_species(all_assays, host_species)
+    all_cached_feats = feat_svc.get_all_cached_features()
+    rbp_svc = RbpHomologyService(feature_service=feat_svc, prefer_blast=prefer_blast)
+
+    base_resp: Dict[str, Any] = {
+        "query_name": query_name,
+        "phage_sample_id": exclude_sid,
+        "task_id": task_id,
+        "task_module": task_module if task_id else None,
+        "host_species": cleaned_species,
+        "engine": rbp_svc.detect_engine()[0],
+        "rbp_count": len(query_rbps),
+        "rbp_proteins": [
+            {
+                "locus_tag": r["locus_tag"],
+                "product": r["product"],
+                "role": r["role"],
+                "length_aa": r["length_aa"],
+                "source": r["source"],
+            }
+            for r in query_rbps
+        ],
+        "phage_lifestyle": query_feat.get("lifestyle") or "",
+        "phage_anti_defenses": [
+            f"{a.get('raw_name') or a.get('label')} ({a.get('target_family')})"
+            for a in (query_feat.get("anti_defense_factors") or [])
+        ],
+        "matched_reference_phages": [],
+        "predicted_hosts": [],
+        "warnings": [],
+    }
+    if not query_rbps:
+        base_resp["warnings"].append("未在该任务/样本产物中识别到 >=60aa 的尾丝/受体结合蛋白(RBP)，请先运行噬菌体结构分析或检查注释产物。")
+        return base_resp
+    if not assays:
+        base_resp["warnings"].append("当前范围内暂无库存配型参考数据，无法外推宿主谱。")
+        return base_resp
+
+    ctx = _build_bipartite_context(
+        assays,
+        store,
+        target_role="phage",
+        min_lysis_score=min_lysis_score,
+        min_eop=min_eop,
+        records_by_id=records_by_id,
+        records_by_code=records_by_code,
+    )
+    phage_map: Dict[str, Dict[str, Any]] = ctx["targets"]
+    host_map: Dict[str, Dict[str, Any]] = ctx["probes"]
+    scores: Dict[Tuple[str, str], float] = ctx["scores"]
+    raw_scores = _build_continuous_raw_scores(assays, records_by_id, records_by_code)
+
+    ref_phage_feats = {pid: f for pid, f in all_cached_feats.items() if pid in phage_map and f.get("rbp_proteins")}
+    if not ref_phage_feats:
+        base_resp["warnings"].append("配型库内尚无已关联基因组并提取尾丝蛋白的参考噬菌体，请先在底部关联至少 1 株已有配型谱的噬菌体并同步特征。")
+        return base_resp
+
+    engine, rbp_hits = rbp_svc.compare_query_against_library(
+        query_rbps,
+        ref_phage_feats,
+        exclude_sample_id=exclude_sid,
+    )
+    base_resp["engine"] = engine
+
+    sim_cutoff = max(0.30, min(1.0, float(min_rbp_similarity)))
+    matched_refs: List[Tuple[str, Dict[str, Any]]] = [
+        (rid, info) for rid, info in rbp_hits.items() if float(info["rbp_score"]) >= sim_cutoff - 1e-9
+    ]
+    matched_refs.sort(key=lambda item: (-float(item[1]["rbp_score"]), _natural_sort_key(phage_map[item[0]]["name"])))
+
+    base_resp["matched_reference_phages"] = [
+        {
+            "phage_sample_id": rid,
+            "phage_name": phage_map[rid]["name"],
+            "rbp_similarity_pct": round(float(info["rbp_score"]) * 100.0, 1),
+            "best_pident": info["best_pident"],
+            "c_term_matched": info["c_term_matched"],
+            "n_term_only": info["n_term_only"],
+            "known_positive_hosts": len(phage_map[rid]["positives"]),
+        }
+        for rid, info in matched_refs[:12]
+    ]
+    if not matched_refs:
+        base_resp["warnings"].append(f"未在库内参考噬菌体中找到 RBP 相似度 >= {int(sim_cutoff * 100)}% 的同源尾丝，可适当调低 RBP 相似度阈值。")
+        return base_resp
+
+    predicted_hosts: List[Dict[str, Any]] = []
+    for hid, h_info in host_map.items():
+        pos_w = 0.0
+        tot_w = 0.0
+        raw_w = 0.0
+        pos_refs: List[Tuple[str, float, float, bool, bool]] = []
+        tested_cnt = 0
+        for rid, info in matched_refs:
+            if hid not in phage_map[rid]["tested"]:
+                continue
+            tested_cnt += 1
+            rs = float(info["rbp_score"])
+            tot_w += rs
+            nb_pos = scores.get((rid, hid), 0.0)
+            nb_raw = raw_scores.get((rid, hid), nb_pos)
+            raw_w += rs * nb_raw
+            if nb_pos > 0.0:
+                pos_w += rs
+                pos_refs.append((phage_map[rid]["name"], rs, nb_raw, bool(info["c_term_matched"]), bool(info["n_term_only"])))
+        if not pos_refs or tot_w <= 0.0:
+            continue
+
+        avg_rbp = tot_w / tested_cnt
+        bayes = (pos_w + 1.0 * 0.15) / (tot_w + 1.0)
+        base_prob = bayes * (0.25 + 0.75 * avg_rbp)
+
+        h_feat = all_cached_feats.get(hid) or {}
+        def_eval = evaluate_defense_compatibility(
+            host_defenses=h_feat.get("defense_systems") or [],
+            phage_anti_defenses=query_feat.get("anti_defense_factors") or [],
+            phage_lifestyle=str(query_feat.get("lifestyle") or ""),
+            host_defense_scanned=str(h_feat.get("defense_scan_status") or "") == "completed",
+        )
+        final_prob = max(0.05, min(0.98, base_prob + float(def_eval["net_modifier"])))
+        est_score = raw_w / tot_w
+
+        pos_refs.sort(key=lambda x: -x[1])
+        top = pos_refs[0]
+        c_matched = any(x[3] for x in pos_refs)
+        n_only = all(x[4] for x in pos_refs) and not c_matched
+        rbp_tag = "C端受体域保守" if c_matched else ("仅N端保守" if n_only else "序列同源")
+        ev = [
+            f"{len(pos_refs)}/{tested_cnt} 株尾丝同源参考株可裂解（最高 RBP {top[1] * 100:.0f}% · {rbp_tag}）",
+            *def_eval["evidence_tags"],
+        ]
+
+        predicted_hosts.append(
+            {
+                "host_strain_id": None if hid.startswith("ext:") else hid,
+                "host_name": h_info["name"],
+                "host_species": h_info["species"],
+                "host_is_refractory": len(h_info["positives"]) == 0,
+                "predicted_positive": final_prob >= 0.50,
+                "predicted_probability": round(final_prob, 3),
+                "estimated_lysis_score": round(est_score, 2),
+                "supporting_positives": len(pos_refs),
+                "supporting_tested": tested_cnt,
+                "top_supporting_phages": [x[0] for x in pos_refs[:3]],
+                "evidence": ev,
+                "genomic_evidence": {
+                    "evidence_mode": "rbp_only",
+                    "rbp_similarity_pct": round(top[1] * 100.0, 1),
+                    "rbp_c_term_matched": c_matched,
+                    "rbp_n_term_only": n_only,
+                    "rbp_reference_phages": [x[0] for x in pos_refs[:3]],
+                    "host_defense_scanned": def_eval["host_defense_scanned"],
+                    "countered_defenses": def_eval["countered_defenses"],
+                    "uncountered_defenses": def_eval["uncountered_defenses"],
+                    "is_temperate": def_eval["is_temperate"],
+                    "defense_modifier": def_eval["net_modifier"],
+                },
+            }
+        )
+
+    predicted_hosts.sort(
+        key=lambda item: (
+            -item["predicted_probability"],
+            -item["supporting_positives"],
+            -item["estimated_lysis_score"],
+            _natural_sort_key(item["host_name"]),
+        )
+    )
+    cap = max(1, min(300, int(limit)))
+    base_resp["predicted_hosts"] = predicted_hosts[:cap]
+    return base_resp

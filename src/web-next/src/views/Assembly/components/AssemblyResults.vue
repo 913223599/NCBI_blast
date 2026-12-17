@@ -5,6 +5,8 @@
 import { ref, computed } from 'vue';
 import { getActivePinia } from 'pinia';
 import SendToMenu from '../../../components/common/SendToMenu.vue';
+import TaskSampleLinkBadge from '../../../components/bio/TaskSampleLinkBadge.vue';
+import type { SampleAnalysisLink } from '../../../stores/strain/types';
 import { useI18n } from '../../../locales';
 import type { ArtifactInput, WorkflowTargetModule } from '../../../stores/workflowBus';
 import { downloadFileFromUrl, downloadFileFromText } from '../../../utils/fileDownloader';
@@ -182,6 +184,12 @@ const assemblySendTargets: WorkflowTargetModule[] = [
   'studio_synteny',
 ];
 
+const linkedSampleId = ref<string>('');
+
+function onSampleLinksChanged(links: SampleAnalysisLink[]): void {
+  linkedSampleId.value = links[0]?.sample_id || '';
+}
+
 const assemblyFastaArtifact = computed<ArtifactInput>(() => {
   const fastaPath =
     (props.result?.standardized_fasta_exists && props.result?.standardized_fasta_path) ||
@@ -199,7 +207,7 @@ const assemblyFastaArtifact = computed<ArtifactInput>(() => {
     label: `${taskName}.fasta`,
     sourceModule: 'assembly',
     sourceTaskId: props.task.id || props.result?.task_id,
-    sampleId: props.task.sample_id || undefined,
+    sampleId: linkedSampleId.value || props.task.sample_id || undefined,
     filePath: fastaPath,
     fastaPath,
     sequenceText: fallbackSeq || undefined,
@@ -237,6 +245,16 @@ const canSendAssemblyFasta = computed(() =>
               </svg>
               {{ t('assembly.results.circular') }}
             </span>
+            <TaskSampleLinkBadge
+              v-if="hasActivePinia && (task.id || result?.task_id)"
+              module="assembly"
+              :task-id="task.id || result?.task_id || ''"
+              :task-name="task.name || task.id || ''"
+              :sample-type-hint="task.sample_type || ''"
+              :result-path="result?.fasta_path || ''"
+              :summary="(result?.stats as Record<string, unknown> | undefined) || null"
+              @links-changed="onSampleLinksChanged"
+            />
           </div>
           <div class="meta-line">
             <span>{{ t('assembly.results.platform') }}: <b>{{ task.tech || 'NGS' }}</b></span>

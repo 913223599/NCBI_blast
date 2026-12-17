@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { getActivePinia } from 'pinia'
+import TaskSampleLinkBadge from '../../../../../components/bio/TaskSampleLinkBadge.vue'
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
+import type { SampleAnalysisLink } from '../../../../../stores/strain/types'
 import type { ArtifactInput, WorkflowTargetModule } from '../../../../../stores/workflowBus'
 import type { AnnotationTaskItem } from '../types'
 import { useAnnotationResults } from '../composables/useAnnotationResults'
@@ -14,7 +16,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'open-in-viewer', gbkText: string, taskName: string): void
-  (e: 'open-structure'): void
+  (e: 'open-structure', sampleId?: string): void
   (e: 'download', fileType: string): void
 }>()
 
@@ -90,6 +92,19 @@ function formatCoverage(val?: number | null): string {
 type AnnotationSendFormat = 'gbk' | 'gff3' | 'fasta'
 const sendFormat = ref<AnnotationSendFormat>('gbk')
 const isBacteriaSample = computed(() => props.task.sample_type === 'BACTERIA')
+const linkedSampleId = ref<string>('')
+
+function onSampleLinksChanged(links: SampleAnalysisLink[]): void {
+  linkedSampleId.value = links[0]?.sample_id || ''
+}
+
+const resolvedSampleId = computed<string | undefined>(() => {
+  return (
+    linkedSampleId.value ||
+    (props.task as AnnotationTaskItem & { sample_id?: string }).sample_id ||
+    undefined
+  )
+})
 
 const sendTargets = computed<WorkflowTargetModule[]>(() => {
   const sharedTargets: WorkflowTargetModule[] = [
@@ -99,7 +114,7 @@ const sendTargets = computed<WorkflowTargetModule[]>(() => {
     'studio_synteny',
     'studio_gene_network',
   ]
-  return isBacteriaSample.value ? sharedTargets : ['phage_structure', ...sharedTargets]
+  return isBacteriaSample.value ? sharedTargets : ['phage_structure', 'matching_predict', ...sharedTargets]
 })
 
 const sendArtifact = computed<ArtifactInput>(() => {
@@ -108,7 +123,7 @@ const sendArtifact = computed<ArtifactInput>(() => {
   const gff3Path = files.gff || files.gff3 || undefined
   const fastaPath = files.ffn || files.fasta || files.fna || files.faa || undefined
   const taskName = props.task.task_name || props.task.task_id
-  const sampleId = (props.task as AnnotationTaskItem & { sample_id?: string }).sample_id || undefined
+  const sampleId = resolvedSampleId.value
 
   const resolvedPath =
     sendFormat.value === 'gbk'
@@ -173,6 +188,16 @@ const sendArtifact = computed<ArtifactInput>(() => {
           CheckV: {{ checkvQuality }}<template v-if="checkvCompleteness !== undefined && checkvCompleteness !== null"> ({{ formatCoverage(checkvCompleteness) }} 完整度)</template><template v-if="checkvContamination !== undefined && checkvContamination !== null"> | 污染 {{ formatCoverage(checkvContamination) }}</template>
         </span>
         <span class="wb-chip warn" v-if="isDegraded">已降级运行</span>
+        <TaskSampleLinkBadge
+          v-if="hasActivePinia && task.task_id"
+          module="annotation"
+          :task-id="task.task_id"
+          :task-name="task.task_name || task.task_id"
+          :sample-type-hint="task.sample_type || ''"
+          :result-path="task.files?.gbk || task.files?.gff || ''"
+          :summary="(task.summary as Record<string, unknown> | undefined) || null"
+          @links-changed="onSampleLinksChanged"
+        />
       </div>
 
       <div class="action-right">
@@ -189,7 +214,7 @@ const sendArtifact = computed<ArtifactInput>(() => {
           v-if="task.sample_type !== 'BACTERIA'"
           type="button"
           class="structure-btn"
-          @click="emit('open-structure')"
+          @click="emit('open-structure', resolvedSampleId)"
           title="基于当前注释预测噬菌体尾部形态与卷尺蛋白 (TMP) 分子标尺"
         >
           尾部形态与结构预测

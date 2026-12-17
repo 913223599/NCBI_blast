@@ -436,12 +436,20 @@ describe('Phase 3 W3.2 全链路跨模块双向流转接线与样本分析关联
     await phageAnnoWrapper.find('[data-testid="anno-send-fmt-gff3"]').trigger('click')
     await phageAnnoWrapper.find('[data-testid="annotation-send-to-menu"] button.send-to-trigger').trigger('click')
     const phageItems = phageAnnoWrapper.findAll('[data-testid="annotation-send-to-menu"] button.send-to-item')
-    expect(phageItems).toHaveLength(6)
+    expect(phageItems).toHaveLength(7)
     await phageItems[0]!.trigger('click')
     const annoArtifact = bus.consume('phage_structure')
     expect(annoArtifact?.kind).toBe('gff3')
     expect(annoArtifact?.gbkPath).toBe('data/annotation/anno_PHAGE_01/genome.gbk')
     expect(annoArtifact?.sampleId).toBe('SAMPLE_PHAGE_02')
+
+    // 噬菌体注释结果支持一键流转至「配型谱 · 预测宿主谱」
+    await phageAnnoWrapper.find('[data-testid="annotation-send-to-menu"] button.send-to-trigger').trigger('click')
+    const phageItemsAgain = phageAnnoWrapper.findAll('[data-testid="annotation-send-to-menu"] button.send-to-item')
+    await phageItemsAgain[1]!.trigger('click')
+    const predictArtifact = bus.consume('matching_predict')
+    expect(predictArtifact?.sourceModule).toBe('annotation')
+    expect(predictArtifact?.sourceTaskId).toBe('anno_PHAGE_01')
 
     // 1.3 PhageDiscoveryResults 保留 open-structure 透传，支持区段/整株 FASTA 切换分发
     const { task: pdTask, result: pdResult } = makePhageDiscoveryTaskAndResult()

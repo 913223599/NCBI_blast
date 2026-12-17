@@ -7,6 +7,9 @@
 from __future__ import annotations
 
 import math
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -151,6 +154,44 @@ def _extract_upgma_clusters(tree_dict: Mapping[str, Any], max_height: float) -> 
     return clusters
 
 
+def _load_cached_rbp_pair_map(store: AssayStoreProtocol) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """从 strain.db 轻量读取已缓存的噬菌体 RBP 同源相似度映射（无缓存表或空表零开销返回空）。"""
+    raw_path = getattr(store, "db_path", None)
+    if not raw_path:
+        return {}
+    db_path = Path(raw_path)
+    if not db_path.is_file():
+        return {}
+    out: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    try:
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='biobank_rbp_homology_cache'"
+            ).fetchone()
+            if not has_tbl:
+                return {}
+            rows = conn.execute(
+                """
+                SELECT phage_a_id, phage_b_id, rbp_score, c_term_matched, n_term_only
+                FROM biobank_rbp_homology_cache
+                ORDER BY CASE WHEN engine = 'blastp' THEN 0 ELSE 1 END, updated_at DESC
+                """
+            ).fetchall()
+            for r in rows:
+                a, b = str(r["phage_a_id"]), str(r["phage_b_id"])
+                key = (a, b) if a <= b else (b, a)
+                if key not in out:
+                    out[key] = {
+                        "rbp_homology_pct": round(float(r["rbp_score"] or 0.0) * 100.0, 1),
+                        "rbp_c_term_matched": bool(r["c_term_matched"]),
+                        "rbp_n_term_only": bool(r["n_term_only"]),
+                    }
+    except Exception:
+        return {}
+    return out
+
+
 def compute_phenotype_similarity(
     store: AssayStoreProtocol,
     *,
@@ -211,6 +252,7 @@ def compute_phenotype_similarity(
     np.fill_diagonal(dist_matrix, 0.0)
     pair_metrics: Dict[Tuple[int, int], Tuple[float, float, float]] = {}
     pairs_out: List[Dict[str, Any]] = []
+    rbp_cache_map = _load_cached_rbp_pair_map(store) if clean_entity == "phage" else {}
 
     for i in range(n):
         prof_a = evaluated[i]
@@ -252,6 +294,12 @@ def compute_phenotype_similarity(
                 else:
                     hint = "敏感谱高度一致，可能共享表面受体"
 
+                rbp_key = (
+                    (prof_a["id"], prof_b["id"])
+                    if prof_a["id"] <= prof_b["id"]
+                    else (prof_b["id"], prof_a["id"])
+                )
+                rbp_meta = rbp_cache_map.get(rbp_key) if clean_entity == "phage" else None
                 pairs_out.append(
                     {
                         "entity_a_id": prof_a["id"],
@@ -270,6 +318,9 @@ def compute_phenotype_similarity(
                         "shared_targets_preview": shared_sorted[:MAX_SHARED_TARGETS_PREVIEW],
                         "cross_species": cross_species,
                         "hint": hint,
+                        "rbp_homology_pct": rbp_meta["rbp_homology_pct"] if rbp_meta else None,
+                        "rbp_c_term_matched": rbp_meta["rbp_c_term_matched"] if rbp_meta else None,
+                        "rbp_n_term_only": rbp_meta["rbp_n_term_only"] if rbp_meta else None,
                     }
                 )
 

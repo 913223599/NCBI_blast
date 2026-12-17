@@ -84,6 +84,7 @@ class BiobankGenomicBridge:
         annotation_db_path: Optional[str | Path] = None,
         phage_discovery_db_path: Optional[str | Path] = None,
         phage_structure_db_path: Optional[str | Path] = None,
+        assembly_db_path: Optional[str | Path] = None,
     ) -> None:
         from ...db_paths import resolve_db_path, resolve_default_db_path
 
@@ -101,6 +102,11 @@ class BiobankGenomicBridge:
             Path(phage_structure_db_path)
             if phage_structure_db_path is not None
             else resolve_db_path("phage_structure.db", migrate_legacy=False)
+        )
+        self.assembly_db_path = (
+            Path(assembly_db_path)
+            if assembly_db_path is not None
+            else resolve_db_path("assembly.db", migrate_legacy=False)
         )
 
     @staticmethod
@@ -616,42 +622,32 @@ class BiobankGenomicBridge:
         candidates: List[Dict[str, Any]] = []
         seen_cand: set[Tuple[str, str, str]] = set()
 
-        task_sources = (
-            ("annotation", self.annotation_db_path, "annotation_tasks"),
-            ("phage_structure", self.phage_structure_db_path, "phage_structure_tasks"),
-        )
-        for mod, db_path, table_name in task_sources:
-            t_rows = self._query_existing_db(
-                db_path,
-                table_name,
-                f"SELECT task_id, task_name, status, summary_json FROM {table_name} WHERE status = 'completed'",
-                [],
+        for task in self._collect_completed_tasks(module_filter=None, per_module_limit=500):
+            mod = str(task["module"])
+            tid = str(task["task_id"])
+            tname = str(task["task_name"] or "").strip()
+            t_upper = tname.upper()
+            matched_tok = next((tok for tok in ordered_tokens if self._token_in_task_name(tok, t_upper)), None)
+            if not matched_tok:
+                continue
+            sample = token_to_sample[matched_tok]
+            key = (sample["id"], mod, tid)
+            if key in existing_pairs or key in seen_cand:
+                continue
+            seen_cand.add(key)
+            candidates.append(
+                {
+                    "sample_id": sample["id"],
+                    "sample_code": sample["sample_code"],
+                    "sample_name": sample["name"],
+                    "sample_type": sample["sample_type"],
+                    "module": mod,
+                    "task_id": tid,
+                    "task_name": tname,
+                    "matched_token": matched_tok,
+                    "summary": task.get("summary") or {},
+                }
             )
-            for row in t_rows:
-                tid = str(row["task_id"])
-                tname = str(row["task_name"] or "").strip()
-                t_upper = tname.upper()
-                matched_tok = next((tok for tok in ordered_tokens if self._token_in_task_name(tok, t_upper)), None)
-                if not matched_tok:
-                    continue
-                sample = token_to_sample[matched_tok]
-                key = (sample["id"], mod, tid)
-                if key in existing_pairs or key in seen_cand:
-                    continue
-                seen_cand.add(key)
-                candidates.append(
-                    {
-                        "sample_id": sample["id"],
-                        "sample_code": sample["sample_code"],
-                        "sample_name": sample["name"],
-                        "sample_type": sample["sample_type"],
-                        "module": mod,
-                        "task_id": tid,
-                        "task_name": tname,
-                        "matched_token": matched_tok,
-                        "summary": _safe_json_loads(row["summary_json"]),
-                    }
-                )
 
         return {
             "candidates": candidates,
@@ -673,47 +669,297 @@ class BiobankGenomicBridge:
         right_ok = end == len(task_name_upper) or not task_name_upper[end].isalnum()
         return left_ok and right_ok
 
-    def apply_link_candidates(self, links: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
-        """将确认的样本-任务关联批量幂等写入 sample_analysis_links。"""
+    def _collect_completed_tasks(
+        self,
+        *,
+        module_filter: Optional[str],
+        per_module_limit: int,
+    ) -> List[Dict[str, Any]]:
+        """从 annotation / phage_structure / phage_discovery / assembly 统一汇集已完成任务（兼容精简表结构）。"""
+        clean_mod = (module_filter or "").strip().lower() or None
+        lim = max(1, int(per_module_limit))
+        items: List[Dict[str, Any]] = []
+
+        def _row_val(row: sqlite3.Row, col: str, default: Any = None) -> Any:
+            return row[col] if col in row.keys() else default
+
+        sources: Tuple[Tuple[str, Path, str, str, str, str, str], ...] = (
+            ("annotation", self.annotation_db_path, "annotation_tasks", "task_id", "task_name", "sample_type", "summary_json"),
+            ("phage_structure", self.phage_structure_db_path, "phage_structure_tasks", "task_id", "task_name", "", "summary_json"),
+            ("phage_discovery", self.phage_discovery_db_path, "phage_scan_tasks", "task_id", "task_name", "", "summary_json"),
+            ("assembly", self.assembly_db_path, "assembly_tasks", "id", "name", "sample_type", "results"),
+        )
+        default_types = {"phage_structure": "PHAGE", "phage_discovery": "BACTERIA"}
+
+        for mod, db_path, tbl, id_col, name_col, type_col, sum_col in sources:
+            if clean_mod not in (None, mod):
+                continue
+            rows = self._query_existing_db(db_path, tbl, f"SELECT * FROM {tbl} WHERE status = 'completed'", [])
+            mod_items: List[Dict[str, Any]] = []
+            for row in rows:
+                tid = str(_row_val(row, id_col, "") or "").strip()
+                if not tid:
+                    continue
+                stype = str(_row_val(row, type_col, "") or "").strip() if type_col else default_types.get(mod, "")
+                mod_items.append(
+                    {
+                        "module": mod,
+                        "task_id": tid,
+                        "task_name": str(_row_val(row, name_col, "") or tid),
+                        "sample_type": stype,
+                        "updated_at": _row_val(row, "updated_at") or _row_val(row, "created_at"),
+                        "summary": _safe_json_loads(_row_val(row, sum_col)),
+                    }
+                )
+            mod_items.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
+            items.extend(mod_items[:lim])
+
+        return items
+
+    def _extract_sample_tokens(self, sample_id: str) -> List[str]:
+        rows = self._query_existing_db(
+            self.strain_db_path,
+            "records",
+            "SELECT id, name, sample_code, strain, accession, metadata FROM records WHERE id = ?",
+            [sample_id],
+        )
+        if not rows:
+            return []
+        row = rows[0]
+        meta = _safe_json_loads(row["metadata"])
+        raw_tokens = [
+            str(row["sample_code"] or "").strip(),
+            str(row["strain"] or "").strip(),
+            str(meta.get("originalCode") or "").strip(),
+            str(meta.get("phageOriginalCode") or "").strip(),
+            str(row["name"] or "").strip(),
+            str(row["accession"] or "").strip(),
+        ]
+        seen: set[str] = set()
+        tokens: List[str] = []
+        for tok in raw_tokens:
+            up = tok.upper()
+            if len(up) >= 2 and not up.startswith("EXT:") and up not in seen:
+                seen.add(up)
+                tokens.append(up)
+        return tokens
+
+    def _score_task_for_sample(self, task_name: str, sample_tokens: Sequence[str]) -> int:
+        if not sample_tokens or not task_name:
+            return 0
+        t_up = task_name.upper()
+        best = 0
+        for tok in sample_tokens:
+            if t_up == tok:
+                best = max(best, 100 + len(tok))
+            elif self._token_in_task_name(tok, t_up):
+                best = max(best, 70 + len(tok))
+            elif len(tok) >= 3 and tok in t_up:
+                best = max(best, 35 + len(tok))
+        return best
+
+    def apply_link_candidates(
+        self,
+        links: Sequence[Mapping[str, Any]],
+        *,
+        refresh_features: bool = False,
+    ) -> Dict[str, Any]:
+        """将确认的样本-任务关联批量幂等写入 sample_analysis_links（统一经 StrainDBManager 触发云同步）。"""
         if not links or not self.strain_db_path.is_file():
             return {"linked_count": 0, "skipped_count": len(links)}
 
-        from datetime import datetime, timezone
+        from ...strain_db import StrainDBManager
 
-        now_iso = datetime.now(timezone.utc).isoformat()
+        mgr = StrainDBManager(str(self.strain_db_path))
         linked = 0
         skipped = 0
-        with closing(sqlite3.connect(self.strain_db_path)) as conn:
-            has_sal = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sample_analysis_links'"
-            ).fetchone()
-            if not has_sal:
-                return {"linked_count": 0, "skipped_count": len(links)}
-
-            for item in links:
-                sid = str(item.get("sample_id") or "").strip()
-                mod = str(item.get("module") or "").strip()
-                tid = str(item.get("task_id") or "").strip()
-                tname = str(item.get("task_name") or "").strip()
-                if not (sid and mod and tid):
-                    skipped += 1
-                    continue
-                summary = item.get("summary")
-                summary_str = json.dumps(summary, ensure_ascii=False) if isinstance(summary, dict) else "{}"
-                row_id = f"{sid}:{mod}:{tid}"
-                conn.execute(
-                    """
-                    INSERT INTO sample_analysis_links
-                        (id, sample_id, module, task_id, task_name, status, summary_json, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 'completed', ?, ?, ?)
-                    ON CONFLICT(sample_id, module, task_id) DO UPDATE SET
-                        task_name = excluded.task_name,
-                        summary_json = excluded.summary_json,
-                        updated_at = excluded.updated_at
-                    """,
-                    (row_id, sid, mod, tid, tname, summary_str, now_iso, now_iso),
-                )
+        touched_feature_samples: set[str] = set()
+        for item in links:
+            sid = str(item.get("sample_id") or "").strip()
+            mod = str(item.get("module") or "").strip().lower()
+            tid = str(item.get("task_id") or "").strip()
+            tname = str(item.get("task_name") or "").strip()
+            if not (sid and mod and tid):
+                skipped += 1
+                continue
+            saved = mgr.upsert_analysis_link(
+                {
+                    "sample_id": sid,
+                    "module": mod,
+                    "task_id": tid,
+                    "task_name": tname or tid,
+                    "status": str(item.get("status") or "completed"),
+                    "summary": item.get("summary") if isinstance(item.get("summary"), dict) else {},
+                    "result_path": str(item.get("result_path") or ""),
+                }
+            )
+            if saved is not None:
                 linked += 1
-            conn.commit()
+                if mod in {"annotation", "phage_structure"}:
+                    touched_feature_samples.add(sid)
+            else:
+                skipped += 1
+
+        if refresh_features and touched_feature_samples:
+            try:
+                from .genomic_features import GenomicFeatureService
+
+                feat_svc = GenomicFeatureService(bridge=self)
+                for sid in touched_feature_samples:
+                    feat_svc.refresh_sample_feature(sid)
+            except Exception as exc:
+                logger.debug("批量关联后增量刷新单样本基因组特征失败（已忽略）: %s", exc)
         return {"linked_count": linked, "skipped_count": skipped}
+
+    def list_linkable_tasks(
+        self,
+        limit: int = 200,
+        *,
+        module: Optional[str] = None,
+        sample_id: Optional[str] = None,
+        query: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """列出各生信模块已完成任务、当前样本关联详情，并在指定 sample_id 时按编号匹配度置顶推荐。"""
+        linked_by_task: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        if self.strain_db_path.is_file():
+            link_rows = self._query_existing_db(
+                self.strain_db_path,
+                "sample_analysis_links",
+                """
+                SELECT
+                    l.sample_id, l.module, l.task_id,
+                    r.sample_code, r.name, r.sample_type, r.species, r.strain, r.metadata
+                FROM sample_analysis_links l
+                LEFT JOIN records r ON r.id = l.sample_id
+                """,
+                [],
+            )
+            for row in link_rows:
+                meta = _safe_json_loads(row["metadata"])
+                orig = str(row["strain"] or meta.get("originalCode") or meta.get("phageOriginalCode") or "").strip()
+                linked_by_task.setdefault((str(row["module"]), str(row["task_id"])), []).append(
+                    {
+                        "sample_id": str(row["sample_id"]),
+                        "sample_code": str(row["sample_code"] or row["name"] or row["sample_id"]),
+                        "name": str(row["name"] or row["sample_code"] or row["sample_id"]),
+                        "sample_type": str(row["sample_type"] or ""),
+                        "species": str(row["species"] or ""),
+                        "original_code": orig,
+                    }
+                )
+
+        clean_query = (query or "").strip().lower()
+        sample_tokens = self._extract_sample_tokens(sample_id.strip()) if sample_id and sample_id.strip() else []
+        raw_items = self._collect_completed_tasks(module_filter=module, per_module_limit=max(200, int(limit)))
+
+        enriched: List[Dict[str, Any]] = []
+        for task in raw_items:
+            mod = str(task["module"])
+            tid = str(task["task_id"])
+            tname = str(task["task_name"])
+            linked_samples = linked_by_task.get((mod, tid), [])
+            if clean_query:
+                hay = " ".join(
+                    [
+                        tname,
+                        tid,
+                        mod,
+                        str(task.get("sample_type") or ""),
+                        *[f"{s['sample_code']} {s['name']} {s['original_code']}" for s in linked_samples],
+                    ]
+                ).lower()
+                if clean_query not in hay:
+                    continue
+
+            score = self._score_task_for_sample(tname, sample_tokens) if sample_tokens else 0
+            enriched.append(
+                {
+                    **task,
+                    "linked_sample_ids": [s["sample_id"] for s in linked_samples],
+                    "linked_samples": linked_samples,
+                    "match_score": score,
+                    "recommended": score >= 70,
+                }
+            )
+
+        if sample_tokens:
+            enriched.sort(
+                key=lambda x: (-int(x["match_score"]), str(x.get("updated_at") or "")),
+                reverse=False,
+            )
+            # 保持同分内按 updated_at 降序
+            enriched.sort(
+                key=lambda x: (int(x["match_score"]), str(x.get("updated_at") or "")),
+                reverse=True,
+            )
+        else:
+            enriched.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
+
+        return enriched[: max(1, int(limit))]
+
+    def bind_manual_link(
+        self,
+        *,
+        sample_id: str,
+        module: str,
+        task_id: str,
+        refresh_features: bool = False,
+    ) -> Dict[str, Any]:
+        """手动将指定库内样本绑定至已完成的基因组注释、结构分析、前噬菌体或组装任务。"""
+        clean_sid = str(sample_id or "").strip()
+        clean_mod = str(module or "").strip().lower()
+        clean_tid = str(task_id or "").strip()
+        supported_sources = {
+            "annotation": (self.annotation_db_path, "annotation_tasks", "task_id", "task_name", "summary_json"),
+            "phage_structure": (self.phage_structure_db_path, "phage_structure_tasks", "task_id", "task_name", "summary_json"),
+            "phage_discovery": (self.phage_discovery_db_path, "phage_scan_tasks", "task_id", "task_name", "summary_json"),
+            "assembly": (self.assembly_db_path, "assembly_tasks", "id", "name", "results"),
+        }
+        if clean_mod not in supported_sources:
+            raise ValueError(
+                f"不支持的任务模块: {module}，仅支持 annotation / phage_structure / phage_discovery / assembly"
+            )
+        if not clean_sid or not clean_tid:
+            raise ValueError("sample_id 与 task_id 均不能为空")
+
+        rec_rows = self._query_existing_db(
+            self.strain_db_path,
+            "records",
+            "SELECT id, name, sample_code FROM records WHERE id = ?",
+            [clean_sid],
+        )
+        if not rec_rows:
+            raise LookupError(f"未找到库内样本: {clean_sid}")
+
+        db_path, tbl_name, id_col, name_col, sum_col = supported_sources[clean_mod]
+        task_rows = self._query_existing_db(
+            db_path,
+            tbl_name,
+            f"SELECT {id_col} AS task_id, {name_col} AS task_name, status, {sum_col} AS summary_json FROM {tbl_name} WHERE {id_col} = ?",
+            [clean_tid],
+        )
+        if not task_rows:
+            raise LookupError(f"未找到分析任务: {clean_mod}/{clean_tid}")
+
+        trow = task_rows[0]
+        res = self.apply_link_candidates(
+            [
+                {
+                    "sample_id": clean_sid,
+                    "module": clean_mod,
+                    "task_id": clean_tid,
+                    "task_name": str(trow["task_name"] or clean_tid),
+                    "summary": _safe_json_loads(trow["summary_json"]),
+                }
+            ],
+            refresh_features=refresh_features,
+        )
+        return {
+            "linked": res["linked_count"] > 0,
+            "sample_id": clean_sid,
+            "sample_code": str(rec_rows[0]["sample_code"] or rec_rows[0]["name"] or clean_sid),
+            "module": clean_mod,
+            "task_id": clean_tid,
+            "task_name": str(trow["task_name"] or clean_tid),
+        }
 

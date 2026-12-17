@@ -14,7 +14,11 @@ import { useAppStore } from '../../../stores/app'
 import { useSequenceStore } from '../../../stores/sequence'
 import { useWorkflowBusStore, type WorkflowTargetModule } from '../../../stores/workflowBus'
 import { useConfirmDialog } from '../../../composables/useConfirmDialog'
+import { getBridge } from '../../../bridge'
+import type { LinkableGenomicTask } from '../../../bridge/domains/biobankMatching'
 import type { StrainDeleteResult } from '../../../bridge/domains/settingsAndStrain'
+import type { SampleOption } from '../../common/SearchableSampleSelect.vue'
+import { formatAnalysisModuleLabel, formatAnalysisModuleShortLabel } from '../../../utils/analysisLinkLabels'
 import { createLogger } from '../../../utils/logger'
 import { spotGradeToScore, type SpotGrade } from '../../../utils/lysisGrading'
 import { formatTiterScientific } from '../../../utils/titerFormat'
@@ -194,6 +198,27 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
 
   const analysisLinks = ref<SampleAnalysisLink[]>([])
   const linksLoading = ref(false)
+  const linkableTasks = ref<LinkableGenomicTask[]>([])
+  const linkableTasksLoading = ref(false)
+  const selectedLinkTaskKey = ref('')
+  const bindingExistingTask = ref(false)
+
+  const linkedTaskKeySet = computed(
+    () => new Set(analysisLinks.value.map((l) => `${l.module}::${l.task_id}`))
+  )
+
+  const linkableTaskOptions = computed<SampleOption[]>(() =>
+    linkableTasks.value
+      .filter((t) => !linkedTaskKeySet.value.has(`${t.module}::${t.task_id}`))
+      .map((t) => ({
+        id: `${t.module}::${t.task_id}`,
+        name: t.task_name || t.task_id,
+        type: formatAnalysisModuleShortLabel(t.module),
+        countLabel: t.recommended ? '推荐匹配' : undefined,
+        subtitle: t.linked_sample_ids.length > 0 ? `已关联 ${t.linked_sample_ids.length} 株` : undefined,
+        raw: t,
+      }))
+  )
 
   const newGene = reactive({
     seqType: '16S',
@@ -783,6 +808,70 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     }
   }
 
+  async function loadLinkableTasks(): Promise<void> {
+    const bridge = getBridge()
+    if (typeof bridge.listLinkableAnalysisTasks !== 'function') return
+    linkableTasksLoading.value = true
+    try {
+      const res = await bridge.listLinkableAnalysisTasks({
+        sample_id: props.record.id,
+        limit: 200,
+      })
+      linkableTasks.value = Array.isArray(res?.items) ? res.items : []
+    } catch (err) {
+      logger.debug('加载可绑定生信分析任务失败:', err)
+    } finally {
+      linkableTasksLoading.value = false
+    }
+  }
+
+  async function handleBindExistingTask(): Promise<void> {
+    if (!selectedLinkTaskKey.value || bindingExistingTask.value) return
+    const [mod, tid] = selectedLinkTaskKey.value.split('::')
+    if (!mod || !tid) return
+    const matched = linkableTasks.value.find((t) => t.module === mod && t.task_id === tid)
+    bindingExistingTask.value = true
+    try {
+      const saved = await strain.saveAnalysisLink({
+        sample_id: props.record.id,
+        module: mod,
+        task_id: tid,
+        task_name: matched?.task_name || tid,
+        status: 'completed',
+        summary: matched?.summary || {},
+      })
+      if (saved) {
+        selectedLinkTaskKey.value = ''
+        appStore.showNotification(`已关联${formatAnalysisModuleLabel(mod)}任务`, 'success')
+        await Promise.all([loadLinks(), loadLinkableTasks()])
+      } else {
+        appStore.showNotification('关联分析任务失败，请重试', 'error')
+      }
+    } catch (err) {
+      logger.error('手动关联分析任务失败:', err)
+      appStore.showNotification('关联分析任务失败，请重试', 'error')
+    } finally {
+      bindingExistingTask.value = false
+    }
+  }
+
+  function openPredictHostRangeFromLink(link: SampleAnalysisLink): void {
+    workflowBus.dispatchTo('matching_predict', {
+      kind: 'sample_ids',
+      label: link.task_name || props.record.sampleCode || props.record.name,
+      sourceModule: link.module,
+      sourceTaskId: link.task_id,
+      sampleId: props.record.id,
+      sampleIds: [props.record.id],
+      metadata: {
+        taskModule: link.module,
+        taskId: link.task_id,
+        taskName: link.task_name || link.task_id,
+      },
+    })
+    emit('close')
+  }
+
   async function handleDeleteLink(linkId: string): Promise<void> {
     const ok = await confirmDialog.confirm({
       title: '解除分析关联',
@@ -794,7 +883,7 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     const deleted = await strain.deleteAnalysisLink(linkId)
     if (deleted) {
       appStore.showNotification('分析关联已移除', 'success')
-      await loadLinks()
+      await Promise.all([loadLinks(), loadLinkableTasks()])
     } else {
       appStore.showNotification('移除分析关联失败', 'error')
     }
@@ -929,11 +1018,19 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     ])
   }
 
+  watch(activeTab, (tab) => {
+    if (tab === 'links' && linkableTasks.value.length === 0) {
+      void loadLinkableTasks()
+    }
+  })
+
   watch(
     () => props.record.id,
     () => {
       activeTab.value = 'overview'
       detailRecord.value = null
+      selectedLinkTaskKey.value = ''
+      linkableTasks.value = []
       newBatch.titer_unit = defaultTiterUnitForType(props.record.sampleType)
       void loadAllDetailAssets()
     }
@@ -978,6 +1075,10 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     newBatch,
     analysisLinks,
     linksLoading,
+    linkableTaskOptions,
+    linkableTasksLoading,
+    selectedLinkTaskKey,
+    bindingExistingTask,
     showAddGeneForm,
     newGene,
     editForm,
@@ -1009,9 +1110,13 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     handleSaveBatch,
     handleDeleteBatch,
     loadLinks,
+    loadLinkableTasks,
+    handleBindExistingTask,
     handleDeleteLink,
     handleDispatchAnalysis,
     openAnalysisLinkResult,
+    openPredictHostRangeFromLink,
     formatLinkSummary,
+    formatAnalysisModuleLabel,
   }
 }

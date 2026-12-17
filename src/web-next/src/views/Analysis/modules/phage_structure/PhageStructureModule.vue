@@ -75,6 +75,7 @@ const totalQueueCount = computed(
 )
 
 const pendingSampleId = ref<string>('')
+const pendingTargetTaskId = ref<string>('')
 const taskSampleMap = new Map<string, string>()
 
 function getWorkflowBusSafe() {
@@ -86,10 +87,34 @@ function handleIncomingHandoffPreview(pending: ArtifactRef): void {
   if (sid) {
     pendingSampleId.value = sid
   }
+  if (pending.sourceModule === 'strain' && pending.metadata?.linkId && pending.sourceTaskId) {
+    const bus = getWorkflowBusSafe()
+    bus?.consume('phage_structure')
+    const found = historyList.value.find((t) => t.task_id === pending.sourceTaskId)
+    if (found) {
+      pendingTargetTaskId.value = ''
+      void selectTask(found)
+    } else {
+      pendingTargetTaskId.value = pending.sourceTaskId
+    }
+    return
+  }
   if (currentTask.value !== null) {
     startNewTask()
   }
 }
+
+watch(
+  () => historyList.value,
+  (list) => {
+    if (!pendingTargetTaskId.value) return
+    const found = list.find((t) => t.task_id === pendingTargetTaskId.value)
+    if (found) {
+      pendingTargetTaskId.value = ''
+      void selectTask(found)
+    }
+  }
+)
 
 watch(
   () => getWorkflowBusSafe()?.pendingByTarget.phage_structure,
@@ -181,6 +206,9 @@ watch(
   () => props.initialPayload,
   (val) => {
     if (val && val.taskId) {
+      if (val.sampleId) {
+        pendingSampleId.value = val.sampleId
+      }
       startNewTask()
       void loadLinkedSources()
     }

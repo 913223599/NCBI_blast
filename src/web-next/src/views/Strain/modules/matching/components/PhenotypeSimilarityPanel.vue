@@ -191,6 +191,17 @@ const filteredPairs = computed(() => {
   )
 })
 
+const hasAnyRbpHomology = computed(() =>
+  entityType.value === 'phage' &&
+  (report.value?.pairs ?? []).some((p) => p.rbp_homology_pct !== null && p.rbp_homology_pct !== undefined)
+)
+
+function formatRbpCell(pair: PhenotypeSimilarityPair): string {
+  if (pair.rbp_homology_pct === null || pair.rbp_homology_pct === undefined) return '-'
+  if (pair.rbp_n_term_only) return `仅N端 ${pair.rbp_homology_pct}%`
+  return `${pair.rbp_homology_pct}%`
+}
+
 const pairTotalPages = computed(() =>
   Math.max(1, Math.ceil(filteredPairs.value.length / PAIR_PAGE_SIZE))
 )
@@ -372,6 +383,7 @@ onMounted(() => {
                   <th>强度一致</th>
                   <th>共阳 / 共测</th>
                   <th>差异 (仅A / 仅B)</th>
+                  <th v-if="hasAnyRbpHomology">尾丝同源</th>
                 </tr>
               </thead>
               <tbody>
@@ -383,6 +395,7 @@ onMounted(() => {
                   <td>{{ pair.cosine_pct }}%</td>
                   <td>{{ pair.shared_positives }} / {{ pair.shared_tested }}</td>
                   <td>{{ pair.only_a_positives }} / {{ pair.only_b_positives }}</td>
+                  <td v-if="hasAnyRbpHomology">{{ formatRbpCell(pair) }}</td>
                 </tr>
               </tbody>
             </table>
@@ -414,6 +427,7 @@ onMounted(() => {
                 <th>强度一致</th>
                 <th>共阳 / 共测</th>
                 <th>差异 (仅A / 仅B)</th>
+                <th v-if="hasAnyRbpHomology">尾丝同源</th>
                 <th>共同靶标</th>
               </tr>
             </thead>
@@ -433,6 +447,7 @@ onMounted(() => {
                 <td>{{ pair.cosine_pct }}%</td>
                 <td>{{ pair.shared_positives }} / {{ pair.shared_tested }}</td>
                 <td>{{ pair.only_a_positives }} / {{ pair.only_b_positives }}</td>
+                <td v-if="hasAnyRbpHomology">{{ formatRbpCell(pair) }}</td>
                 <td class="targets-cell" :title="pair.shared_targets_preview.join('、')">
                   <template v-if="expandedPairKeys.includes(pairRowKey(pair))">
                     <span>{{ pair.shared_targets_preview.join('、') }}</span>

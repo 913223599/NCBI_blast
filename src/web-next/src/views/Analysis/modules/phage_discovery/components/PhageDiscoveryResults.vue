@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { getActivePinia } from 'pinia'
+import TaskSampleLinkBadge from '../../../../../components/bio/TaskSampleLinkBadge.vue'
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
+import type { SampleAnalysisLink } from '../../../../../stores/strain/types'
 import type { ArtifactInput, WorkflowTargetModule } from '../../../../../stores/workflowBus'
 import type {
   PhageContigOverlayData,
@@ -97,6 +99,11 @@ function resolveRegionAttSite(r: PhageRegionItem) {
 
 const sendScope = ref<'region' | 'genome'>('region')
 const phageSendTargets: WorkflowTargetModule[] = ['annotation', 'phage_structure', 'studio_genome_map']
+const linkedSampleId = ref<string>('')
+
+function onSampleLinksChanged(links: SampleAnalysisLink[]): void {
+  linkedSampleId.value = links[0]?.sample_id || ''
+}
 
 watch(
   activeRegion,
@@ -111,7 +118,10 @@ watch(
 const phageSendArtifact = computed<ArtifactInput>(() => {
   const files = props.result?.files || props.task.files || {}
   const baseName = props.task.task_name || props.task.task_id
-  const sampleId = (props.task as PhageTaskRecord & { sample_id?: string }).sample_id || undefined
+  const sampleId =
+    linkedSampleId.value ||
+    (props.task as PhageTaskRecord & { sample_id?: string }).sample_id ||
+    undefined
   const reg = activeRegion.value
 
   if (sendScope.value === 'region' && reg) {
@@ -174,6 +184,16 @@ const phageSendArtifact = computed<ArtifactInput>(() => {
           }}</span>
           <span class="dev-badge">{{ String(summary.device_used || task.device || 'cpu').toUpperCase() }}</span>
           <span v-if="summary.apply_protein_gate" class="gate-badge">BLASTp 门控验证</span>
+          <TaskSampleLinkBadge
+            v-if="hasActivePinia && task.task_id"
+            module="phage_discovery"
+            :task-id="task.task_id"
+            :task-name="task.task_name || task.task_id"
+            sample-type-hint="BACTERIA"
+            :result-path="task.result_path || ''"
+            :summary="(summary as Record<string, unknown>) || null"
+            @links-changed="onSampleLinksChanged"
+          />
         </div>
 
         <div class="top-actions">

@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 72 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 73 份子文档）。
 
 ## 目录结构
 
@@ -60,6 +60,7 @@ docs/
 - [records/biobank/matching_perf_and_host_matrix_labels_record.md](records/biobank/matching_perf_and_host_matrix_labels_record.md) — 配型谱性能优化、内嵌双进化树、表型相似度推测、板读数升级、双语帮助中心与 BLAST/属码体验修复留档（v2.7.38 – v2.7.67）
 - [records/biobank/matching_storage_and_sync_refactor_record.md](records/biobank/matching_storage_and_sync_refactor_record.md) — 配型谱分层物化存储（画像/曲线拆表、稀疏矩阵、布局去重、持久主键锚定）与在线文档矩阵主导双向同步重构留档
 - [records/biobank/sentinel_panel_and_prediction_record.md](records/biobank/sentinel_panel_and_prediction_record.md) — 反向筛选代表组合、冷启动选盘与跨批空白格预测留档
+- [records/biobank/rbp_defense_fusion_record.md](records/biobank/rbp_defense_fusion_record.md) — RBP 尾丝蛋白同源比对、宿主防御/抗防御对抗融合预测与零点板新测序噬菌体宿主谱预判研发留档
 
 ### 3.2 噬菌体平台与生信流水线 (`records/phage_and_bio/`)
 

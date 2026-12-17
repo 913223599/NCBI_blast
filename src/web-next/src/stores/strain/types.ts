@@ -252,6 +252,11 @@ export interface SampleAnalysisLink {
   result_path?: string | null
   created_at?: string | null
   updated_at?: string | null
+  sample_code?: string | null
+  sample_name?: string | null
+  sample_type?: string | null
+  species?: string | null
+  original_code?: string | null
 }
 
 /** 样本传代与效价批次记录 (sample_batches) */

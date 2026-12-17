@@ -4,12 +4,13 @@
  * 集成配型面板管理、二维配型矩阵、实验明细与 OD600 曲线编辑、覆盖度试算、
  * 干湿基因组联动与 Figure Studio / Pan-Genomics 跨模块流转。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, onMounted, ref, watch } from 'vue'
+import { getActivePinia } from 'pinia'
 import { useRouter } from 'vue-router'
 import type { MatchingMetric } from '../../../../bridge/domains/biobankMatching'
 import SendToMenu from '../../../../components/common/SendToMenu.vue'
 import { useI18n } from '../../../../locales'
-import type { WorkflowTargetModule } from '../../../../stores/workflowBus'
+import { useWorkflowBusStore, type WorkflowTargetModule } from '../../../../stores/workflowBus'
 import { shouldSubmitOnEnter } from '../../../../utils/ime'
 import AssayCellDrawer from './components/AssayCellDrawer.vue'
 import CoverageAndBridgePanel from './components/CoverageAndBridgePanel.vue'
@@ -17,6 +18,7 @@ import EntityResolveModal from './components/EntityResolveModal.vue'
 import ExperimentDesignPanel from './components/ExperimentDesignPanel.vue'
 import MatchingMatrixGrid from './components/MatchingMatrixGrid.vue'
 import MatchingOnlineSyncBar from './components/MatchingOnlineSyncBar.vue'
+import type { IncomingPredictTaskSeed } from './components/NewPhageHostPredictor.vue'
 import PlateReadingBoard from './components/PlateReadingBoard.vue'
 import { useMatchingWorkspace } from './composables/useMatchingWorkspace'
 
@@ -253,8 +255,60 @@ function onExperimentGenerated(): void {
   void reloadPanels().then(() => refreshWorkspaceData())
 }
 
+const incomingPredictTask = ref<IncomingPredictTaskSeed | null>(null)
+let predictHandoffSeq = 0
+
+function getWorkflowBusSafe() {
+  return getActivePinia() ? useWorkflowBusStore() : null
+}
+
+function consumeMatchingPredictHandoff(): void {
+  const bus = getWorkflowBusSafe()
+  if (!bus) return
+  const artifact = bus.consume('matching_predict')
+  if (!artifact) return
+  const rawMod =
+    (typeof artifact.metadata?.taskModule === 'string' && artifact.metadata.taskModule) ||
+    artifact.sourceModule ||
+    'annotation'
+  const mod: 'annotation' | 'phage_structure' =
+    rawMod === 'phage_structure' ? 'phage_structure' : 'annotation'
+  const tid =
+    (typeof artifact.metadata?.taskId === 'string' && artifact.metadata.taskId) ||
+    artifact.sourceTaskId ||
+    ''
+  if (!tid) return
+  const tname =
+    (typeof artifact.metadata?.taskName === 'string' && artifact.metadata.taskName) ||
+    artifact.label ||
+    tid
+  predictHandoffSeq += 1
+  activeTab.value = 'bridge'
+  incomingPredictTask.value = {
+    module: mod,
+    taskId: tid,
+    taskName: tname,
+    nonce: predictHandoffSeq,
+  }
+}
+
+watch(
+  () => getWorkflowBusSafe()?.pendingByTarget.matching_predict,
+  (pending) => {
+    if (pending) {
+      consumeMatchingPredictHandoff()
+    }
+  },
+  { immediate: true }
+)
+
 onMounted(() => {
   void initWorkspace()
+  consumeMatchingPredictHandoff()
+})
+
+onActivated(() => {
+  consumeMatchingPredictHandoff()
 })
 </script>
 
@@ -769,6 +823,7 @@ onMounted(() => {
         :available-species="availableSpecies"
         :has-assay-data="hasAssayData"
         :loading="loading || coverageLoading"
+        :incoming-predict-task="incomingPredictTask"
         @refresh-coverage="(p) => refreshCoverageOnly(p.minLysisScore, p.minEop, p.hostSpecies)"
         @download-wet-dry="downloadWetDryDataset"
         @toggle-phage="togglePhageSelection"

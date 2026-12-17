@@ -16,8 +16,10 @@ from pydantic import BaseModel, Field
 
 from ...core.broadcaster import broadcaster
 from ..services.biobank.genomic_bridge import BiobankGenomicBridge
+from ..services.biobank.genomic_features import GenomicFeatureService
 from ..services.biobank.infection_predictor import (
     infer_target_from_panel_readings,
+    predict_host_range_for_genomic_phage,
     predict_matrix_gap_candidates,
 )
 from ..services.biobank.matching_analytics import (
@@ -26,6 +28,7 @@ from ..services.biobank.matching_analytics import (
 )
 from ..services.biobank.matching_similarity import compute_phenotype_similarity
 from ..services.biobank.matching_store import MatchingStore
+from ..services.biobank.rbp_homology import RbpHomologyService
 from ..services.biobank.sentinel_panel_designer import (
     design_cold_start_panel,
     design_sentinel_panel,
@@ -131,10 +134,36 @@ class GapPredictRequest(BaseModel):
     min_shared_tested: int = Field(default=3, ge=1, le=20)
     limit: int = Field(default=80, ge=1, le=300)
     include_genomic_prior: bool = True
+    use_genomic_fusion: bool = True
+    min_rbp_similarity: float = Field(default=0.65, ge=0.3, le=1.0)
 
 
 class BridgeApplyLinksRequest(BaseModel):
     links: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class ManualBridgeLinkRequest(BaseModel):
+    sample_id: str
+    module: str = "annotation"
+    task_id: str
+
+
+class GenomicFeatureSyncRequest(BaseModel):
+    force_refresh: bool = False
+    prefer_blast: bool = True
+
+
+class PredictNewPhageRequest(BaseModel):
+    phage_sample_id: Optional[str] = None
+    task_id: Optional[str] = None
+    task_module: str = "annotation"
+    panel_id: Optional[str] = None
+    host_species: Optional[str] = None
+    min_lysis_score: int = Field(default=2, ge=0, le=5)
+    min_eop: float = Field(default=0.01, ge=0.0)
+    min_rbp_similarity: float = Field(default=0.55, ge=0.3, le=1.0)
+    limit: int = Field(default=80, ge=1, le=300)
+    prefer_blast: bool = True
 
 
 def _unwrap_payload(req: Dict[str, Any]) -> Dict[str, Any]:
@@ -641,7 +670,7 @@ async def infer_from_sentinel_readings(req: SentinelInferRequest) -> Dict[str, A
 
 @router.post("/matching/predict-gaps")
 async def predict_matching_gaps(req: GapPredictRequest) -> Dict[str, Any]:
-    """预测配型矩阵中未测空白格的高潜阳性候选对（可导出为补测实验板）。"""
+    """预测配型矩阵中未测空白格的高潜阳性候选对（支持融合 RBP 尾丝同源与宿主防御/抗防御）。"""
     return await run_in_threadpool(
         lambda: predict_matrix_gap_candidates(
             get_matching_store(),
@@ -654,8 +683,36 @@ async def predict_matching_gaps(req: GapPredictRequest) -> Dict[str, Any]:
             min_shared_tested=req.min_shared_tested,
             limit=req.limit,
             include_genomic_prior=req.include_genomic_prior,
+            use_genomic_fusion=req.use_genomic_fusion,
+            min_rbp_similarity=req.min_rbp_similarity,
         )
     )
+
+
+@router.post("/matching/predict-new-phage")
+async def predict_new_phage_host_range(req: PredictNewPhageRequest) -> Dict[str, Any]:
+    """针对零点板新测序噬菌体样本或独立已完成注释/结构任务，基于 RBP 尾丝同源与宿主防御预测可裂解宿主谱。"""
+    try:
+        return await run_in_threadpool(
+            lambda: predict_host_range_for_genomic_phage(
+                get_matching_store(),
+                bridge=get_genomic_bridge(),
+                phage_sample_id=req.phage_sample_id,
+                task_id=req.task_id,
+                task_module=req.task_module,
+                panel_id=req.panel_id,
+                host_species=req.host_species,
+                min_lysis_score=req.min_lysis_score,
+                min_eop=req.min_eop,
+                min_rbp_similarity=req.min_rbp_similarity,
+                limit=req.limit,
+                prefer_blast=req.prefer_blast,
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/matching/bridge-candidates")
@@ -669,11 +726,95 @@ async def apply_genomic_link_candidates(
     req: BridgeApplyLinksRequest,
     x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
 ) -> Dict[str, Any]:
-    """批量写入经确认的样本与基因组任务关联记录。"""
-    res = await run_in_threadpool(lambda: get_genomic_bridge().apply_link_candidates(req.links))
+    """批量写入经确认的样本与基因组任务关联记录，并同步刷新受影响样本的尾丝/防御特征缓存。"""
+    res = await run_in_threadpool(
+        lambda: get_genomic_bridge().apply_link_candidates(req.links, refresh_features=True)
+    )
     if res.get("linked_count", 0) > 0:
+        await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
         await broadcaster.broadcast("data_updated", {"module": "biobank_matching"}, exclude_id=x_client_id)
     return {"success": True, **res}
+
+
+@router.post("/matching/bridge-links/manual")
+async def bind_manual_genomic_link(
+    req: ManualBridgeLinkRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    """手动将库内指定样本绑定至已完成的基因组注释、结构分析、前噬菌体或组装任务。"""
+    try:
+        res = await run_in_threadpool(
+            lambda: get_genomic_bridge().bind_manual_link(
+                sample_id=req.sample_id,
+                module=req.module,
+                task_id=req.task_id,
+                refresh_features=True,
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if res.get("linked"):
+        await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
+        await broadcaster.broadcast("data_updated", {"module": "biobank_matching"}, exclude_id=x_client_id)
+    return {"success": True, **res}
+
+
+@router.get("/matching/genomic-features/status")
+async def get_genomic_features_status() -> Dict[str, Any]:
+    """查询已提取的 RBP 尾丝蛋白与防御系统缓存统计及可绑定的已完成分析任务清单。"""
+    def _build() -> Dict[str, Any]:
+        bridge = get_genomic_bridge()
+        feat_svc = GenomicFeatureService(bridge=bridge)
+        rbp_svc = RbpHomologyService(feature_service=feat_svc)
+        all_feats = feat_svc.get_all_cached_features()
+        phages_with_rbp = sum(1 for f in all_feats.values() if f.get("rbp_proteins"))
+        hosts_with_defense = sum(
+            1
+            for f in all_feats.values()
+            if f.get("defense_systems") or (f.get("defense_scan_status") == "completed" and f.get("sample_type", "").lower() != "phage")
+        )
+        engine, _, _ = rbp_svc.detect_engine()
+        return {
+            "success": True,
+            "engine": engine,
+            "total_cached_samples": len(all_feats),
+            "phages_with_rbp": phages_with_rbp,
+            "hosts_with_defense": hosts_with_defense,
+            "homology_pairs_cached": len(rbp_svc.get_all_cached_pairs()),
+            "available_tasks": bridge.list_linkable_tasks(limit=200),
+        }
+
+    return await run_in_threadpool(_build)
+
+
+@router.post("/matching/genomic-features/sync")
+async def sync_genomic_features_and_rbp(
+    req: Optional[GenomicFeatureSyncRequest] = None,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    """增量提取已关联样本的 RBP 尾丝蛋白与防御/抗防御特征，并更新 RBP 同源比对缓存。"""
+    force_refresh = bool(req.force_refresh) if req else False
+    prefer_blast = bool(req.prefer_blast) if req else True
+
+    def _run() -> Dict[str, Any]:
+        bridge = get_genomic_bridge()
+        feat_svc = GenomicFeatureService(bridge=bridge)
+        feat_res = feat_svc.sync_all_linked_features(force_refresh=force_refresh)
+        rbp_svc = RbpHomologyService(feature_service=feat_svc, prefer_blast=prefer_blast)
+        rbp_res = rbp_svc.sync_pairwise_homology(force_refresh=force_refresh)
+        return {
+            "success": True,
+            **feat_res,
+            "engine": rbp_res["engine"],
+            "computed_pairs": rbp_res["computed_pairs"],
+            "homology_pairs_cached": rbp_res["homology_pairs_cached"],
+        }
+
+    result = await run_in_threadpool(_run)
+    await broadcaster.broadcast("data_updated", {"module": "biobank_matching"}, exclude_id=x_client_id)
+    return result
 
 
 # ─── 本地实验资料附件归档 ───────────────────────────────────

@@ -33,7 +33,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'open-viewer', payload: { gbkText: string; taskName: string }): void;
-  (e: 'open-structure', payload: { taskId: string; taskName: string }): void;
+  (e: 'open-structure', payload: { taskId: string; taskName: string; sampleId?: string }): void;
 }>();
 
 const {
@@ -251,11 +251,17 @@ function onOpenViewer(gbkText: string, taskName: string) {
   emit('open-viewer', { gbkText, taskName });
 }
 
-function onOpenStructure() {
+function onOpenStructure(sampleId?: string) {
   if (!currentTask.value) return;
+  const resolvedSid =
+    sampleId ||
+    (currentTask.value as AnnotationTaskItem & { sample_id?: string }).sample_id ||
+    taskSampleMap.get(currentTask.value.task_id) ||
+    undefined;
   emit('open-structure', {
     taskId: currentTask.value.task_id,
     taskName: currentTask.value.task_name || currentTask.value.task_id,
+    sampleId: resolvedSid,
   });
 }
 
@@ -343,7 +349,7 @@ function onStartNew() {
         :key="currentTask.task_id"
         :task="currentTask"
         @open-in-viewer="(gbk, name) => onOpenViewer(gbk, name)"
-        @open-structure="onOpenStructure"
+        @open-structure="(sid) => onOpenStructure(sid)"
         @download="(type) => downloadFile(currentTask!.task_id, type)"
       />
     </template>

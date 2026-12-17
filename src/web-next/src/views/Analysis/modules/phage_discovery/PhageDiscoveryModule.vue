@@ -19,7 +19,7 @@ const logger = createLogger('PhageDiscoveryModule')
 const emit = defineEmits<{
   (e: 'open-viewer', payload: { gbkText: string; taskName: string }): void
   (e: 'open-annotation', payload: { fastaText: string; taskName: string; sampleType?: string }): void
-  (e: 'open-structure', payload: { taskId: string; taskName: string; regionIndex?: number }): void
+  (e: 'open-structure', payload: { taskId: string; taskName: string; regionIndex?: number; sampleId?: string }): void
 }>()
 
 const {
@@ -74,6 +74,7 @@ const isOverlayLoading = ref<boolean>(false)
 const overlayCache = new Map<string, PhageContigOverlayData>()
 let activeOverlayRequestKey = ''
 const pendingSampleId = ref<string>('')
+const pendingTargetTaskId = ref<string>('')
 const taskSampleMap = new Map<string, string>()
 
 function getWorkflowBusSafe() {
@@ -85,10 +86,34 @@ function handleIncomingHandoffPreview(pending: ArtifactRef): void {
   if (sid) {
     pendingSampleId.value = sid
   }
+  if (pending.sourceModule === 'strain' && pending.metadata?.linkId && pending.sourceTaskId) {
+    const bus = getWorkflowBusSafe()
+    bus?.consume('phage_discovery')
+    const found = historyList.value.find((t) => t.task_id === pending.sourceTaskId)
+    if (found) {
+      pendingTargetTaskId.value = ''
+      void selectTask(found)
+    } else {
+      pendingTargetTaskId.value = pending.sourceTaskId
+    }
+    return
+  }
   if (currentTask.value !== null) {
     startNewTask()
   }
 }
+
+watch(
+  () => historyList.value,
+  (list) => {
+    if (!pendingTargetTaskId.value) return
+    const found = list.find((t) => t.task_id === pendingTargetTaskId.value)
+    if (found) {
+      pendingTargetTaskId.value = ''
+      void selectTask(found)
+    }
+  }
+)
 
 watch(
   () => getWorkflowBusSafe()?.pendingByTarget.phage_discovery,

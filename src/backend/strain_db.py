@@ -1230,7 +1230,8 @@ class StrainDBManager:
                 self.logger.debug("解析 analysis link summary_json 失败 (id=%s): %s", row["id"], exc)
                 parsed_summary = raw_summary
 
-        return {
+        keys = set(row.keys())
+        item: Dict[str, Any] = {
             "id": row["id"],
             "sample_id": row["sample_id"],
             "module": row["module"],
@@ -1243,6 +1244,24 @@ class StrainDBManager:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
+        if "rec_sample_code" in keys:
+            rec_meta_raw = row["rec_metadata"] if "rec_metadata" in keys else None
+            orig_code = str(row["rec_strain"] or "").strip() if "rec_strain" in keys else ""
+            if not orig_code and rec_meta_raw:
+                try:
+                    parsed_meta = json.loads(rec_meta_raw) if isinstance(rec_meta_raw, str) else rec_meta_raw
+                    if isinstance(parsed_meta, dict):
+                        orig_code = str(
+                            parsed_meta.get("originalCode") or parsed_meta.get("phageOriginalCode") or ""
+                        ).strip()
+                except Exception as exc:
+                    self.logger.debug("解析样本 metadata 失败: %s", exc)
+            item["sample_code"] = str(row["rec_sample_code"] or row["rec_name"] or "").strip()
+            item["sample_name"] = str(row["rec_name"] or "").strip()
+            item["sample_type"] = str(row["rec_sample_type"] or "").strip()
+            item["species"] = str(row["rec_species"] or "").strip()
+            item["original_code"] = orig_code
+        return item
 
     def list_analysis_links(
         self,
@@ -1250,24 +1269,37 @@ class StrainDBManager:
         module: Optional[str] = None,
         task_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """查询样本关联的分析任务记录。"""
+        """查询样本关联的分析任务记录，附带样本标准编号与物种摘要。"""
         try:
             conn = self._get_connection()
             cursor = conn.cursor()
             clauses: List[str] = []
             params: List[Any] = []
             if sample_id:
-                clauses.append("sample_id = ?")
+                clauses.append("l.sample_id = ?")
                 params.append(sample_id)
             if module:
-                clauses.append("module = ?")
+                clauses.append("l.module = ?")
                 params.append(module)
             if task_id:
-                clauses.append("task_id = ?")
+                clauses.append("l.task_id = ?")
                 params.append(task_id)
             where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             cursor.execute(
-                f"SELECT * FROM sample_analysis_links {where_sql} ORDER BY updated_at DESC, created_at DESC",
+                f"""
+                SELECT
+                    l.*,
+                    r.sample_code AS rec_sample_code,
+                    r.name AS rec_name,
+                    r.sample_type AS rec_sample_type,
+                    r.species AS rec_species,
+                    r.strain AS rec_strain,
+                    r.metadata AS rec_metadata
+                FROM sample_analysis_links l
+                LEFT JOIN records r ON r.id = l.sample_id
+                {where_sql}
+                ORDER BY l.updated_at DESC, l.created_at DESC
+                """,
                 tuple(params),
             )
             return [self._row_to_analysis_link(row) for row in cursor.fetchall()]

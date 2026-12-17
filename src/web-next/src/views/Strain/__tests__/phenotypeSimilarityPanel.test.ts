@@ -207,4 +207,53 @@ describe('PhenotypeSimilarityPanel 湿实验表型相似度与受体推测', () 
     expect(mockGetMatchingSimilarity).toHaveBeenCalledTimes(1)
     expect(wrapper.find('[data-testid="phenotype-similarity-panel"]').exists()).toBe(true)
   })
+
+  it('当噬菌体相似配对具备尾丝同源缓存时，自动展示尾丝同源列进行表型-序列双验证', async () => {
+    mockGetMatchingSimilarity.mockResolvedValueOnce({
+      panel_id: 'panel_01',
+      entity_type: 'phage',
+      host_species: null,
+      min_lysis_score: 2,
+      min_eop: 0.01,
+      min_similarity: 0.9,
+      min_shared_positives: 2,
+      total_entities: 4,
+      evaluated_entities: 2,
+      excluded_low_positive_count: 2,
+      clusters: [],
+      pairs: [
+        {
+          entity_a_id: 'p1',
+          entity_a_name: 'HJPV0001',
+          entity_a_species: '',
+          entity_b_id: 'p2',
+          entity_b_name: 'HJPV0002',
+          entity_b_species: '',
+          similarity_pct: 96.5,
+          jaccard_pct: 95.0,
+          cosine_pct: 98.8,
+          shared_positives: 10,
+          only_a_positives: 0,
+          only_b_positives: 1,
+          shared_tested: 20,
+          shared_targets_preview: ['HJBV0001', 'HJBV0002'],
+          cross_species: false,
+          hint: '谱型高度一致，可能共享尾丝/结合受体',
+          rbp_homology_pct: 92.4,
+          rbp_c_term_matched: true,
+          rbp_n_term_only: false,
+        },
+      ],
+      total_pairs: 1,
+    })
+
+    const wrapper = mount(PhenotypeSimilarityPanel, {
+      props: { panelId: 'panel_01', minLysisScore: 2, minEop: 0.01 },
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="sim-view-pairs"]').trigger('click')
+    const table = wrapper.get('[data-testid="sim-pairs-table"]')
+    expect(table.text()).toContain('尾丝同源')
+    expect(table.text()).toContain('92.4%')
+  })
 })

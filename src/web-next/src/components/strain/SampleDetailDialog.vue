@@ -454,16 +454,40 @@
 
         <!-- Tab 4: 关联生信分析 -->
         <div v-else-if="!isEditing && activeTab === 'links'" class="asset-tab-panel" data-testid="panel-links">
+          <div class="link-bind-bar" data-testid="detail-bind-existing-task-bar">
+            <div class="link-bind-select">
+              <SearchableSampleSelect
+                v-model="selectedLinkTaskKey"
+                :options="linkableTaskOptions"
+                :loading="linkableTasksLoading"
+                :show-import-option="false"
+                :show-category-tabs="false"
+                placeholder="关联已完成的注释 / 结构 / 前噬菌体 / 组装任务..."
+                search-placeholder="搜索任务名或模块..."
+                count-unit="个可关联任务"
+              />
+            </div>
+            <button
+              type="button"
+              class="btn-save bind-task-btn"
+              :disabled="!selectedLinkTaskKey || bindingExistingTask"
+              data-testid="detail-bind-task-btn"
+              @click="handleBindExistingTask"
+            >
+              {{ bindingExistingTask ? '关联中...' : '关联已有任务' }}
+            </button>
+          </div>
+
           <div class="asset-list">
             <div v-if="linksLoading" class="gene-empty">正在加载关联生信分析记录...</div>
             <div v-else-if="analysisLinks.length === 0" class="gene-empty">
-              暂无关联生信分析任务，可通过顶部「发起分析」创建。
+              暂无关联生信分析任务，可在上方直接关联已有任务，或通过顶部「发起分析」创建。
             </div>
             <div v-for="link in analysisLinks" :key="link.id" class="asset-item" data-testid="link-row">
               <div class="asset-item-main">
                 <div class="asset-item-title">
                   <span class="gene-name">{{ link.task_name || link.task_id }}</span>
-                  <span class="asset-chip">{{ link.module }}</span>
+                  <span class="asset-chip">{{ formatAnalysisModuleLabel(link.module) }}</span>
                   <span class="asset-chip status">{{ link.status }}</span>
                 </div>
                 <div class="asset-item-sub">
@@ -471,6 +495,15 @@
                 </div>
               </div>
               <div class="gene-actions">
+                <button
+                  v-if="isPhageRecord && (link.module === 'annotation' || link.module === 'phage_structure')"
+                  type="button"
+                  class="wb-btn-link"
+                  data-testid="link-predict-host-btn"
+                  @click="openPredictHostRangeFromLink(link)"
+                >
+                  预测宿主谱
+                </button>
                 <button type="button" class="wb-btn-link" data-testid="link-open-btn"
                   @click="openAnalysisLinkResult(link)">
                   查看结果
@@ -614,6 +647,7 @@ import { isBacteriaType, isPhageType, pickDefaultLabelTemplateId } from '../../s
 import { SPOT_GRADE_OPTIONS, isLyticAssay, normalizeSpotGrade, scoreToSpotGrade } from '../../utils/lysisGrading'
 import { strainRecordsToLabelRecords } from '../../views/Strain/modules/labelPrint/engine/recordMapper'
 import AppIcon, { resolveSampleTypeIcon } from '../common/AppIcon.vue'
+import SearchableSampleSelect from '../common/SearchableSampleSelect.vue'
 import BaseMetadataForm from './forms/BaseMetadataForm.vue'
 import MicrobeForm from './forms/MicrobeForm.vue'
 import GeneticForm from './forms/GeneticForm.vue'
@@ -666,6 +700,10 @@ const {
   newBatch,
   analysisLinks,
   linksLoading,
+  linkableTaskOptions,
+  linkableTasksLoading,
+  selectedLinkTaskKey,
+  bindingExistingTask,
   showAddGeneForm,
   newGene,
   editForm,
@@ -691,10 +729,13 @@ const {
   handleDeleteLysisLink,
   handleSaveBatch,
   handleDeleteBatch,
+  handleBindExistingTask,
   handleDeleteLink,
   handleDispatchAnalysis,
   openAnalysisLinkResult,
+  openPredictHostRangeFromLink,
   formatLinkSummary,
+  formatAnalysisModuleLabel,
 } = useSampleDetail(props, emit)
 
 function handlePrintLabel(): void {
@@ -1417,5 +1458,27 @@ const nonLyticLinkCount = computed(() => {
 .lysis-notes {
   font-size: 0.72rem;
   color: #94a3b8;
+}
+
+.link-bind-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+
+.link-bind-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.bind-task-btn {
+  height: 36px;
+  padding: 0 14px;
+  flex-shrink: 0;
 }
 </style>

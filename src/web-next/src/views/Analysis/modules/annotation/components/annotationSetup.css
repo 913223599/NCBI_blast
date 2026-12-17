@@ -270,6 +270,10 @@
   margin-bottom: 16px;
 }
 
+.form-group-wide {
+  grid-column: 1 / -1;
+}
+
 .form-group {
   display: flex;
   flex-direction: column;

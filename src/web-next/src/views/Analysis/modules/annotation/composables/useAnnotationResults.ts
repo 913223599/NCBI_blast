@@ -13,7 +13,7 @@ export interface AnnotationResultsProps {
 
 export interface AnnotationResultsEmits {
   (e: 'open-in-viewer', gbkText: string, taskName: string): void
-  (e: 'open-structure'): void
+  (e: 'open-structure', sampleId?: string): void
   (e: 'download', fileType: string): void
 }
 

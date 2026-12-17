@@ -385,4 +385,5 @@ export interface StructureInitialPayload {
   taskId: string
   taskName: string
   regionIndex?: number
+  sampleId?: string
 }

@@ -1,20 +1,23 @@
 <script setup lang="ts">
 /**
- * GapPredictionPanel - 侵染预测与补测建议（按噬菌体/按宿主聚合的高密度分组视图）
- * 直接利用已入库的配型记录（包括刚测完代表株入库的新样本），自动推算每株尚未测定但高度可能裂解的配对，
- * 避免平铺重复文字刷屏，支持按单株或勾选批量推送至实验板补测；基因组任务关联收纳于底部折叠条。
+ * GapPredictionPanel - 侵染预测与补测工作台
+ * 支持两视角：
+ * 1. 库内空白补测：按噬菌体/宿主汇总，自动融合表型相似、RBP 尾丝蛋白同源与宿主防御/抗防御对抗证据；
+ * 2. 新测序噬菌体预测：零点板直接选择已完成注释或结构分析任务预测宿主谱；
+ * 底部折叠条统一管理自动嗅探、手动绑定与尾丝/防御特征同步。
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { getBridge } from '../../../../../bridge'
 import type {
   GapPredictCandidate,
   GapPredictResponse,
-  GenomicLinkCandidate,
+  GenomicFeatureStatusResponse,
   GenomicLinkCandidatesResponse,
 } from '../../../../../bridge/domains/biobankMatching'
-import { useAppStore } from '../../../../../stores/app'
 import { createLogger } from '../../../../../utils/logger'
 import type { ExperimentDesignSeed } from '../composables/useMatchingWorkspace'
+import GenomicFeatureBridgeBar from './GenomicFeatureBridgeBar.vue'
+import NewPhageHostPredictor, { type IncomingPredictTaskSeed } from './NewPhageHostPredictor.vue'
 
 const logger = createLogger('GapPredictionPanel')
 
@@ -24,6 +27,7 @@ interface Props {
   minLysisScore?: number
   minEop?: number
   scopeRevision?: number
+  incomingPredictTask?: IncomingPredictTaskSeed | null
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -32,6 +36,7 @@ const props = withDefaults(defineProps<Props>(), {
   minLysisScore: 2,
   minEop: 0.01,
   scopeRevision: 0,
+  incomingPredictTask: null,
 })
 
 const emit = defineEmits<{
@@ -39,13 +44,15 @@ const emit = defineEmits<{
   (e: 'bridge-linked'): void
 }>()
 
-const appStore = useAppStore()
-
+type PredictSubMode = 'matrix_gaps' | 'new_phage'
 type GroupByMode = 'phage' | 'host'
+
+const subMode = ref<PredictSubMode>('matrix_gaps')
 const groupBy = ref<GroupByMode>('phage')
 const minSimilarityPct = ref<number>(80)
 const minSupportNeighbors = ref<number>(2)
 const onlyRefractory = ref<boolean>(false)
+const useGenomicFusion = ref<boolean>(true)
 const searchQuery = ref<string>('')
 
 const loadingGaps = ref<boolean>(false)
@@ -56,12 +63,10 @@ const expandedEvidenceKeys = ref<string[]>([])
 const expandedPillGroupKeys = ref<string[]>([])
 const GROUP_PILL_COLLAPSE_LIMIT = 12
 
-// 底部折叠基因任务关联
-const showBridgeLinks = ref<boolean>(false)
+// 底部关联与基因组特征就绪状态
 const loadingLinks = ref<boolean>(false)
-const applyingLinks = ref<boolean>(false)
 const linkReport = ref<GenomicLinkCandidatesResponse | null>(null)
-const selectedTaskKeys = ref<string[]>([])
+const featureStatus = ref<GenomicFeatureStatusResponse | null>(null)
 
 interface GroupedPrediction {
   key: string
@@ -70,11 +75,7 @@ interface GroupedPrediction {
   items: GapPredictCandidate[]
   maxProbPct: number
   hasRefractory: boolean
-  summaryBasis: string
-}
-
-function taskKey(item: GenomicLinkCandidate): string {
-  return `${item.sample_id}::${item.module}::${item.task_id}`
+  hasGenomicSignal: boolean
 }
 
 const filteredCandidates = computed<GapPredictCandidate[]>(() => {
@@ -107,6 +108,12 @@ const groupedCards = computed<GroupedPrediction[]>(() => {
     const first = items[0]!
     const maxProb = Math.max(...items.map((it) => it.predicted_probability))
     const hasRefractory = items.some((it) => it.host_is_refractory)
+    const hasGenomicSignal = items.some((it) => {
+      const ge = it.genomic_evidence
+      return Boolean(
+        ge && (ge.rbp_similarity_pct !== null || ge.countered_defenses.length > 0 || ge.uncountered_defenses.length > 0)
+      )
+    })
     const refPhages = Array.from(new Set(items.flatMap((it) => it.top_supporting_phages))).slice(0, 3)
 
     if (groupBy.value === 'phage') {
@@ -114,12 +121,12 @@ const groupedCards = computed<GroupedPrediction[]>(() => {
         key,
         primaryName: first.phage_name,
         primarySubtitle: refPhages.length
-          ? `与 ${refPhages.join('、')} 等相似株裂解谱高度一致`
+          ? `参考相似株：${refPhages.join('、')}`
           : `预测可裂解 ${items.length} 株未测宿主`,
         items,
         maxProbPct: Math.round(maxProb * 100),
         hasRefractory,
-        summaryBasis: `${first.supporting_positives}/${first.supporting_tested} 株相似参考支持`,
+        hasGenomicSignal,
       })
     } else {
       out.push({
@@ -129,7 +136,7 @@ const groupedCards = computed<GroupedPrediction[]>(() => {
         items,
         maxProbPct: Math.round(maxProb * 100),
         hasRefractory,
-        summaryBasis: `推算 ${items.length} 株未测噬菌体可能有效`,
+        hasGenomicSignal,
       })
     }
   }
@@ -157,6 +164,7 @@ async function loadGapPredictions(): Promise<void> {
       min_eop: props.minEop,
       min_similarity: Number((clampedPct / 100).toFixed(4)),
       min_support_neighbors: clampedSupport,
+      use_genomic_fusion: useGenomicFusion.value,
       limit: 160,
     })
     if (res && res.success !== false) {
@@ -175,40 +183,30 @@ async function loadGapPredictions(): Promise<void> {
   }
 }
 
-async function scanBridgeCandidates(): Promise<void> {
+async function refreshGenomicContext(): Promise<void> {
   loadingLinks.value = true
   try {
-    const res = await getBridge().getGenomicLinkCandidates()
-    if (res && res.success !== false) {
-      linkReport.value = res
-      selectedTaskKeys.value = res.candidates.map(taskKey)
+    const bridge = getBridge()
+    const [linksRes, statusRes] = await Promise.all([
+      bridge.getGenomicLinkCandidates(),
+      bridge.getGenomicFeaturesStatus?.().catch(() => null),
+    ])
+    if (linksRes && linksRes.success !== false) {
+      linkReport.value = linksRes
+    }
+    if (statusRes && statusRes.success !== false) {
+      featureStatus.value = statusRes
     }
   } catch (err) {
-    logger.error('查找待关联基因分析任务失败', err)
+    logger.error('读取基因组关联与特征状态失败', err)
   } finally {
     loadingLinks.value = false
   }
 }
 
-async function applySelectedLinks(): Promise<void> {
-  const list = (linkReport.value?.candidates || []).filter((c) => selectedTaskKeys.value.includes(taskKey(c)))
-  if (list.length === 0) return
-  applyingLinks.value = true
-  try {
-    const res = await getBridge().applyGenomicLinkCandidates(list)
-    if (res && res.success !== false) {
-      appStore.showNotification(`已关联 ${res.linked_count ?? list.length} 条基因组分析任务`, 'success')
-      await scanBridgeCandidates()
-      emit('bridge-linked')
-    } else {
-      appStore.showNotification(res?.error || '写入任务关联失败', 'error')
-    }
-  } catch (err) {
-    logger.error('写入任务关联异常', err)
-    appStore.showNotification('写入任务关联时发生异常', 'error')
-  } finally {
-    applyingLinks.value = false
-  }
+async function handleBridgeRefreshAll(): Promise<void> {
+  await refreshGenomicContext()
+  await loadGapPredictions()
 }
 
 function toggleGroupSelection(key: string): void {
@@ -230,19 +228,10 @@ function togglePillExpand(key: string): void {
 }
 
 function visibleGroupItems(group: GroupedPrediction): GapPredictCandidate[] {
-  if (
-    group.items.length <= GROUP_PILL_COLLAPSE_LIMIT ||
-    expandedPillGroupKeys.value.includes(group.key)
-  ) {
+  if (group.items.length <= GROUP_PILL_COLLAPSE_LIMIT || expandedPillGroupKeys.value.includes(group.key)) {
     return group.items
   }
   return group.items.slice(0, GROUP_PILL_COLLAPSE_LIMIT)
-}
-
-function toggleTask(key: string): void {
-  selectedTaskKeys.value = selectedTaskKeys.value.includes(key)
-    ? selectedTaskKeys.value.filter((k) => k !== key)
-    : [...selectedTaskKeys.value, key]
 }
 
 function emitPairsToDesign(items: GapPredictCandidate[], titlePrefix: string): void {
@@ -286,49 +275,95 @@ watch(groupBy, () => {
   expandedPillGroupKeys.value = []
 })
 
+watch(
+  () => props.incomingPredictTask?.nonce,
+  () => {
+    if (props.incomingPredictTask && props.incomingPredictTask.taskId) {
+      subMode.value = 'new_phage'
+    }
+  },
+  { immediate: true }
+)
+
 onMounted(() => {
   void loadGapPredictions()
-  void scanBridgeCandidates()
+  void refreshGenomicContext()
 })
 </script>
 
 <template>
   <section class="wb-card gap-panel" data-testid="gap-prediction-panel">
-    <!-- 紧凑单行工具栏（同「表型相似推测」风格） -->
+    <!-- 紧凑单行工具栏 -->
     <div class="gp-toolbar">
       <div class="gp-toolbar-left">
-        <div class="seg-group" role="tablist" aria-label="预测汇总视角">
+        <div class="seg-group" role="tablist" aria-label="预测模式">
           <button
             type="button"
             role="tab"
             class="seg-btn"
-            :class="{ active: groupBy === 'phage' }"
-            :aria-selected="groupBy === 'phage'"
-            data-testid="gap-group-phage"
-            @click="groupBy = 'phage'"
+            :class="{ active: subMode === 'matrix_gaps' }"
+            :aria-selected="subMode === 'matrix_gaps'"
+            data-testid="gap-mode-matrix"
+            @click="subMode = 'matrix_gaps'"
           >
-            按噬菌体汇总 ({{ distinctPhageCount }})
+            库内空白补测
           </button>
           <button
             type="button"
             role="tab"
             class="seg-btn"
-            :class="{ active: groupBy === 'host' }"
-            :aria-selected="groupBy === 'host'"
-            data-testid="gap-group-host"
-            @click="groupBy = 'host'"
+            :class="{ active: subMode === 'new_phage' }"
+            :aria-selected="subMode === 'new_phage'"
+            data-testid="gap-mode-new-phage"
+            @click="subMode = 'new_phage'"
           >
-            按宿主汇总 ({{ distinctHostCount }})
+            新测序噬菌体预测
           </button>
         </div>
 
-        <label class="gp-check">
-          <input v-model="onlyRefractory" type="checkbox" />
-          <span>仅看难治菌潜在突破</span>
-        </label>
+        <template v-if="subMode === 'matrix_gaps'">
+          <div class="seg-group" role="tablist" aria-label="预测汇总视角">
+            <button
+              type="button"
+              role="tab"
+              class="seg-btn"
+              :class="{ active: groupBy === 'phage' }"
+              :aria-selected="groupBy === 'phage'"
+              data-testid="gap-group-phage"
+              @click="groupBy = 'phage'"
+            >
+              按噬菌体 ({{ distinctPhageCount }})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="seg-btn"
+              :class="{ active: groupBy === 'host' }"
+              :aria-selected="groupBy === 'host'"
+              data-testid="gap-group-host"
+              @click="groupBy = 'host'"
+            >
+              按宿主 ({{ distinctHostCount }})
+            </button>
+          </div>
+
+          <label class="gp-check">
+            <input
+              v-model="useGenomicFusion"
+              type="checkbox"
+              data-testid="gap-fusion-toggle"
+              @change="loadGapPredictions"
+            />
+            <span>融合尾丝与防御</span>
+          </label>
+          <label class="gp-check">
+            <input v-model="onlyRefractory" type="checkbox" />
+            <span>仅难治菌突破</span>
+          </label>
+        </template>
       </div>
 
-      <div class="gp-toolbar-right">
+      <div v-if="subMode === 'matrix_gaps'" class="gp-toolbar-right">
         <input v-model="searchQuery" class="wb-input search-xs" placeholder="检索编号或物种..." />
         <label class="gp-field">
           <span>相似 ≥</span>
@@ -382,152 +417,126 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- 单行直白摘要 -->
-    <div v-if="gapReport" class="summary-strip">
-      <span>
-        根据已录入的配型数据（包括代表株初筛刚入库的新样本），在当前范围
-        <strong>{{ gapReport.eligible_compatible_gaps }}</strong> 个未测空位中推算出
-        <strong>{{ filteredCandidates.length }}</strong> 组高概率可能有效配对（涉及
-        {{ distinctPhageCount }} 株噬菌体、{{ distinctHostCount }} 株宿主）。
-      </span>
-    </div>
-
-    <div v-if="errorGaps" class="error-banner">{{ errorGaps }}</div>
-
-    <!-- 主区域：按噬菌体/按宿主聚合卡片（告别重复流水账表格） -->
-    <div v-if="groupedCards.length > 0" class="group-list" data-testid="gap-candidates-list">
-      <article v-for="(grp, idx) in groupedCards" :key="grp.key" class="group-card">
-        <div class="group-head">
-          <div class="group-title-left">
-            <input
-              type="checkbox"
-              :checked="selectedGroupKeys.includes(grp.key)"
-              :aria-label="`选择 ${grp.primaryName}`"
-              @change="toggleGroupSelection(grp.key)"
-            />
-            <span class="group-rank">#{{ idx + 1 }}</span>
-            <strong class="group-name">{{ grp.primaryName }}</strong>
-            <span class="wb-chip success mini-chip">最高 {{ grp.maxProbPct }}%</span>
-            <span v-if="grp.hasRefractory" class="wb-chip danger mini-chip">含难治菌候选</span>
-            <span class="group-sub">{{ grp.primarySubtitle }}</span>
-          </div>
-          <div class="group-actions">
-            <button type="button" class="inline-link-btn" @click="toggleEvidence(grp.key)">
-              {{ expandedEvidenceKeys.includes(grp.key) ? '收起依据' : `查看依据 (${grp.items.length})` }}
-            </button>
-            <button type="button" class="mini-action-btn" @click="pushSingleGroupToDesign(grp)">
-              安排补测
-            </button>
-          </div>
-        </div>
-
-        <!-- 紧凑预测目标胶囊 -->
-        <div class="target-chips">
-          <span
-            v-for="item in visibleGroupItems(grp)"
-            :key="`${item.phage_sample_id}::${item.host_name}`"
-            class="target-pill"
-            :class="{ refractory: item.host_is_refractory }"
-          >
-            <strong>{{ groupBy === 'phage' ? item.host_name : item.phage_name }}</strong>
-            <span v-if="groupBy === 'phage' && item.host_species" class="pill-sp">{{ item.host_species }}</span>
-            <span class="pill-score">{{ Math.round(item.predicted_probability * 100) }}% · 预估 {{ item.estimated_lysis_score.toFixed(1) }} 分</span>
-          </span>
-          <button
-            v-if="grp.items.length > GROUP_PILL_COLLAPSE_LIMIT"
-            type="button"
-            class="inline-link-btn"
-            @click="togglePillExpand(grp.key)"
-          >
-            {{
-              expandedPillGroupKeys.includes(grp.key)
-                ? '收起'
-                : `展开其余 ${grp.items.length - GROUP_PILL_COLLAPSE_LIMIT} 株`
-            }}
-          </button>
-        </div>
-
-        <!-- 按需展开的简明依据 -->
-        <div v-if="expandedEvidenceKeys.includes(grp.key)" class="evidence-detail">
-          <div
-            v-for="item in grp.items"
-            :key="`ev-${item.phage_sample_id}::${item.host_name}`"
-            class="ev-row"
-          >
-            <strong>{{ groupBy === 'phage' ? item.host_name : item.phage_name }}：</strong>
-            <span>{{ item.evidence.join('；') }}</span>
-            <span v-if="item.top_supporting_phages.length" class="muted-text">
-              （参考：{{ item.top_supporting_phages.join('、') }}）
-            </span>
-          </div>
-        </div>
-      </article>
-    </div>
-    <div v-else-if="!loadingGaps" class="empty-msg">
-      当前筛选条件下暂无符合要求的高概率预测配对，可调低相似度阈值或更改顶部属别范围。
-    </div>
-
-    <!-- 底部折叠条：已完成基因分析任务自动关联 -->
-    <div class="fold-bar" data-testid="bridge-sniffer-section">
-      <div class="fold-head">
+    <!-- 视角 1：库内空白补测（表型 + RBP 尾丝 + 宿主防御融合） -->
+    <template v-if="subMode === 'matrix_gaps'">
+      <div v-if="gapReport" class="summary-strip">
         <span>
-          <strong>基因注释与结构任务关联</strong>
-          <template v-if="linkReport">
-            — 已绑定 {{ linkReport.existing_links }} 条
-            <span v-if="linkReport.candidates.length > 0" class="wb-chip info mini-chip">
-              发现 {{ linkReport.candidates.length }} 个待关联任务
-            </span>
-            <span v-else class="muted-text">（暂无新的待关联编码任务）</span>
+          在当前范围 <strong>{{ gapReport.eligible_compatible_gaps }}</strong> 个未测空位中推算出
+          <strong>{{ filteredCandidates.length }}</strong> 组候选配对（{{ distinctPhageCount }} 株噬菌体、{{ distinctHostCount }} 株宿主）
+          <template v-if="gapReport.genomic_fusion_active">
+            · <strong>已融合基因组证据</strong>（尾丝噬菌体 {{ gapReport.phages_with_rbp ?? 0 }} 株、防御宿主 {{ gapReport.hosts_with_defense ?? 0 }} 株）
+          </template>
+          <template v-else-if="useGenomicFusion">
+            · 当前仅基于湿实验表型推算（在底部关联注释任务并同步后自动启用尾丝与防御融合）
           </template>
         </span>
-        <div class="fold-btns">
-          <button
-            type="button"
-            class="inline-link-btn"
-            :disabled="loadingLinks"
-            data-testid="bridge-scan-btn"
-            @click="scanBridgeCandidates"
-          >
-            {{ loadingLinks ? '检查中...' : '重新检查' }}
-          </button>
-          <button
-            v-if="linkReport && linkReport.candidates.length > 0"
-            type="button"
-            class="inline-link-btn"
-            data-testid="bridge-toggle-btn"
-            @click="showBridgeLinks = !showBridgeLinks"
-          >
-            {{ showBridgeLinks ? '收起' : '查看并关联' }}
-          </button>
-        </div>
       </div>
 
-      <div v-if="showBridgeLinks && linkReport && linkReport.candidates.length > 0" class="fold-body">
-        <div class="link-rows">
-          <label v-for="cand in linkReport.candidates" :key="taskKey(cand)" class="link-row">
-            <input
-              type="checkbox"
-              :checked="selectedTaskKeys.includes(taskKey(cand))"
-              @change="toggleTask(taskKey(cand))"
-            />
-            <strong>{{ cand.sample_code }}</strong>
-            <span>←</span>
-            <span>{{ cand.module === 'phage_structure' ? '结构分析' : '基因注释' }}：{{ cand.task_name }}</span>
-          </label>
-        </div>
-        <div>
-          <button
-            type="button"
-            class="wb-btn-primary compact-btn"
-            :disabled="applyingLinks || selectedTaskKeys.length === 0"
-            data-testid="bridge-apply-links-btn"
-            @click="applySelectedLinks"
-          >
-            {{ applyingLinks ? '关联中...' : `确认写入关联 (${selectedTaskKeys.length})` }}
-          </button>
-        </div>
+      <div v-if="errorGaps" class="error-banner">{{ errorGaps }}</div>
+
+      <div v-if="groupedCards.length > 0" class="group-list" data-testid="gap-candidates-list">
+        <article v-for="(grp, idx) in groupedCards" :key="grp.key" class="group-card">
+          <div class="group-head">
+            <div class="group-title-left">
+              <input
+                type="checkbox"
+                :checked="selectedGroupKeys.includes(grp.key)"
+                :aria-label="`选择 ${grp.primaryName}`"
+                @change="toggleGroupSelection(grp.key)"
+              />
+              <span class="group-rank">#{{ idx + 1 }}</span>
+              <strong class="group-name">{{ grp.primaryName }}</strong>
+              <span class="wb-chip success mini-chip">最高 {{ grp.maxProbPct }}%</span>
+              <span v-if="grp.hasRefractory" class="wb-chip danger mini-chip">含难治菌候选</span>
+              <span v-if="grp.hasGenomicSignal" class="wb-chip info mini-chip">含尾丝/防御证据</span>
+              <span class="group-sub">{{ grp.primarySubtitle }}</span>
+            </div>
+            <div class="group-actions">
+              <button type="button" class="inline-link-btn" @click="toggleEvidence(grp.key)">
+                {{ expandedEvidenceKeys.includes(grp.key) ? '收起依据' : `查看依据 (${grp.items.length})` }}
+              </button>
+              <button type="button" class="mini-action-btn" @click="pushSingleGroupToDesign(grp)">
+                安排补测
+              </button>
+            </div>
+          </div>
+
+          <div class="target-chips">
+            <span
+              v-for="item in visibleGroupItems(grp)"
+              :key="`${item.phage_sample_id}::${item.host_name}`"
+              class="target-pill"
+              :class="{ refractory: item.host_is_refractory }"
+            >
+              <strong>{{ groupBy === 'phage' ? item.host_name : item.phage_name }}</strong>
+              <span v-if="groupBy === 'phage' && item.host_species" class="pill-sp">{{ item.host_species }}</span>
+              <span class="pill-score">
+                {{ Math.round(item.predicted_probability * 100) }}% · 预估 {{ item.estimated_lysis_score.toFixed(1) }} 分
+              </span>
+              <span v-if="item.genomic_evidence?.rbp_similarity_pct !== null && item.genomic_evidence?.rbp_similarity_pct !== undefined" class="pill-rbp">
+                {{ item.genomic_evidence.rbp_n_term_only ? '仅N端' : '尾丝' }} {{ item.genomic_evidence.rbp_similarity_pct }}%
+              </span>
+              <span v-if="item.genomic_evidence?.countered_defenses?.length" class="pill-def-ok">
+                抵消 {{ item.genomic_evidence.countered_defenses[0] }}
+              </span>
+              <span v-if="item.genomic_evidence?.uncountered_defenses?.length" class="pill-def-warn">
+                含防御 {{ item.genomic_evidence.uncountered_defenses.length }}套
+              </span>
+            </span>
+            <button
+              v-if="grp.items.length > GROUP_PILL_COLLAPSE_LIMIT"
+              type="button"
+              class="inline-link-btn"
+              @click="togglePillExpand(grp.key)"
+            >
+              {{
+                expandedPillGroupKeys.includes(grp.key)
+                  ? '收起'
+                  : `展开其余 ${grp.items.length - GROUP_PILL_COLLAPSE_LIMIT} 株`
+              }}
+            </button>
+          </div>
+
+          <div v-if="expandedEvidenceKeys.includes(grp.key)" class="evidence-detail">
+            <div
+              v-for="item in grp.items"
+              :key="`ev-${item.phage_sample_id}::${item.host_name}`"
+              class="ev-row"
+            >
+              <strong>{{ groupBy === 'phage' ? item.host_name : item.phage_name }}：</strong>
+              <span>{{ item.evidence.join('；') }}</span>
+              <span v-if="item.top_supporting_phages.length" class="muted-text">
+                （参考：{{ item.top_supporting_phages.join('、') }}）
+              </span>
+            </div>
+          </div>
+        </article>
       </div>
-    </div>
+      <div v-else-if="!loadingGaps" class="empty-msg">
+        当前筛选条件下暂无符合要求的高概率预测配对，可调低相似度阈值或更改顶部属别范围。
+      </div>
+    </template>
+
+    <!-- 视角 2：零点板新测序噬菌体宿主谱预测 -->
+    <NewPhageHostPredictor
+      v-else
+      :panel-id="panelId"
+      :host-species="hostSpecies"
+      :min-lysis-score="minLysisScore"
+      :min-eop="minEop"
+      :available-tasks="featureStatus?.available_tasks ?? []"
+      :incoming-task="incomingPredictTask"
+      @send-to-design="(seed) => emit('send-to-design', seed)"
+    />
+
+    <!-- 底部折叠条：基因组任务关联（自动 + 手动）与尾丝/防御特征同步 -->
+    <GenomicFeatureBridgeBar
+      :link-report="linkReport"
+      :feature-status="featureStatus"
+      :loading-links="loadingLinks"
+      @refresh-all="handleBridgeRefreshAll"
+      @bridge-linked="emit('bridge-linked')"
+    />
   </section>
 </template>
 
@@ -564,12 +573,12 @@ onMounted(() => {
 }
 
 .seg-btn {
-  padding: 5px 11px;
+  padding: 5px 10px;
   border: none;
   border-radius: 5px;
   background: transparent;
   color: #475569;
-  font-size: 0.78rem;
+  font-size: 0.77rem;
   font-weight: 600;
   cursor: pointer;
 }
@@ -584,14 +593,14 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 0.77rem;
+  font-size: 0.76rem;
   color: #475569;
 }
 
 .search-xs {
-  width: 140px;
+  width: 136px;
   padding: 4px 8px;
-  font-size: 0.77rem;
+  font-size: 0.76rem;
 }
 
 .num-xs {
@@ -601,7 +610,7 @@ onMounted(() => {
 
 .compact-btn {
   padding: 5px 10px;
-  font-size: 0.78rem;
+  font-size: 0.77rem;
 }
 
 .summary-strip {
@@ -709,6 +718,33 @@ onMounted(() => {
   font-size: 0.72rem;
 }
 
+.pill-rbp {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.pill-def-ok {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: #dcfce7;
+  color: #166534;
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.pill-def-warn {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: #fef3c7;
+  color: #92400e;
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
 .evidence-detail {
   padding-top: 8px;
   border-top: 1px dashed #e2e8f0;
@@ -757,45 +793,5 @@ onMounted(() => {
   text-align: center;
   color: #64748b;
   font-size: 0.8rem;
-}
-
-.fold-bar {
-  padding: 8px 10px;
-  border-radius: 6px;
-  border: 1px solid #e2e8f0;
-  background: #f8fafc;
-  font-size: 0.76rem;
-  color: #334155;
-}
-
-.fold-head,
-.fold-btns {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.fold-body {
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px dashed #cbd5e1;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.link-rows {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.link-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 0.76rem;
 }
 </style>

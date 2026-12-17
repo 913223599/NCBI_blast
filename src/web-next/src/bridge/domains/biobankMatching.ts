@@ -499,6 +499,9 @@ export interface PhenotypeSimilarityPair {
   shared_targets_preview: string[]
   cross_species: boolean
   hint: string
+  rbp_homology_pct?: number | null
+  rbp_c_term_matched?: boolean | null
+  rbp_n_term_only?: boolean | null
 }
 
 export interface PhenotypeSimilarityResponse {
@@ -697,6 +700,20 @@ export interface SentinelInferResponse {
 
 export type SentinelInferTargetRow = SentinelPredictedTarget
 
+export interface GenomicEvidenceBundle {
+  evidence_mode: 'phenotype_only' | 'phenotype_with_defense' | 'phenotype_and_rbp' | 'rbp_only' | 'none' | string
+  base_probability?: number
+  rbp_similarity_pct: number | null
+  rbp_c_term_matched: boolean | null
+  rbp_n_term_only: boolean
+  rbp_reference_phages: string[]
+  host_defense_scanned: boolean
+  countered_defenses: string[]
+  uncountered_defenses: string[]
+  is_temperate: boolean
+  defense_modifier: number
+}
+
 export interface GapPredictCandidate {
   phage_sample_id: string
   phage_name: string
@@ -711,6 +728,7 @@ export interface GapPredictCandidate {
   supporting_tested: number
   top_supporting_phages: string[]
   evidence: string[]
+  genomic_evidence?: GenomicEvidenceBundle
 }
 
 export interface GapPredictResponse {
@@ -721,7 +739,105 @@ export interface GapPredictResponse {
   total_untested_pairs: number
   eligible_compatible_gaps: number
   predicted_positive_count: number
+  genomic_fusion_active?: boolean
+  phages_with_rbp?: number
+  hosts_with_defense?: number
   candidates: GapPredictCandidate[]
+}
+
+export interface LinkedSampleBrief {
+  sample_id: string
+  sample_code: string
+  name: string
+  sample_type: string
+  species: string
+  original_code?: string
+}
+
+export interface LinkableGenomicTask {
+  module: 'annotation' | 'phage_structure' | 'phage_discovery' | 'assembly' | string
+  task_id: string
+  task_name: string
+  sample_type: string
+  updated_at: string | null
+  linked_sample_ids: string[]
+  linked_samples?: LinkedSampleBrief[]
+  match_score?: number
+  recommended?: boolean
+  summary: Record<string, unknown>
+}
+
+export interface GenomicFeatureStatusResponse {
+  success?: boolean
+  error?: string
+  engine: string
+  total_cached_samples: number
+  phages_with_rbp: number
+  hosts_with_defense: number
+  homology_pairs_cached: number
+  available_tasks: LinkableGenomicTask[]
+}
+
+export interface GenomicFeatureSyncResponse {
+  success?: boolean
+  error?: string
+  extracted_count: number
+  reused_cached: number
+  total_cached_samples?: number
+  phages_with_rbp: number
+  hosts_with_defense: number
+  engine: string
+  computed_pairs: number
+  homology_pairs_cached: number
+}
+
+export interface NewPhageReferenceHit {
+  phage_sample_id: string
+  phage_name: string
+  rbp_similarity_pct: number
+  best_pident: number
+  c_term_matched: boolean
+  n_term_only: boolean
+  known_positive_hosts: number
+}
+
+export interface NewPhagePredictedHost {
+  host_strain_id: string | null
+  host_name: string
+  host_species: string
+  host_is_refractory: boolean
+  predicted_positive: boolean
+  predicted_probability: number
+  estimated_lysis_score: number
+  supporting_positives: number
+  supporting_tested: number
+  top_supporting_phages: string[]
+  evidence: string[]
+  genomic_evidence: GenomicEvidenceBundle
+}
+
+export interface PredictNewPhageResponse {
+  success?: boolean
+  error?: string
+  query_name: string
+  phage_sample_id: string | null
+  task_id: string | null
+  task_module: string | null
+  host_species: string | null
+  engine: string
+  rbp_count: number
+  rbp_proteins: Array<{
+    locus_tag: string
+    product: string
+    role: string
+    length_aa: number
+    source: string
+  }>
+  phage_lifestyle: string
+  phage_anti_defenses: string[]
+  matched_reference_phages: NewPhageReferenceHit[]
+  predicted_hosts: NewPhagePredictedHost[]
+  warnings: string[]
 }
 
 export interface GenomicLinkCandidate {
@@ -1102,8 +1218,25 @@ export const biobankMatchingDomain = {
     min_shared_tested?: number
     limit?: number
     include_genomic_prior?: boolean
+    use_genomic_fusion?: boolean
+    min_rbp_similarity?: number
   }): Promise<GapPredictResponse> {
     return await apiPost<GapPredictResponse>('/api/biobank/matching/predict-gaps', payload)
+  },
+
+  async predictNewPhageHostRange(payload: {
+    phage_sample_id?: string | null
+    task_id?: string | null
+    task_module?: 'annotation' | 'phage_structure'
+    panel_id?: string | null
+    host_species?: string | null
+    min_lysis_score?: number
+    min_eop?: number
+    min_rbp_similarity?: number
+    limit?: number
+    prefer_blast?: boolean
+  }): Promise<PredictNewPhageResponse> {
+    return await apiPost<PredictNewPhageResponse>('/api/biobank/matching/predict-new-phage', payload)
   },
 
   async getGenomicLinkCandidates(): Promise<GenomicLinkCandidatesResponse> {
@@ -1114,6 +1247,34 @@ export const biobankMatchingDomain = {
     links: GenomicLinkCandidate[]
   ): Promise<{ success?: boolean; linked_count?: number; skipped_count?: number; error?: string }> {
     return await apiPost('/api/biobank/matching/bridge-links', { links })
+  },
+
+  async bindManualGenomicLink(payload: {
+    sample_id: string
+    module: 'annotation' | 'phage_structure'
+    task_id: string
+  }): Promise<{
+    success?: boolean
+    linked?: boolean
+    sample_id?: string
+    sample_code?: string
+    module?: string
+    task_id?: string
+    task_name?: string
+    error?: string
+  }> {
+    return await apiPost('/api/biobank/matching/bridge-links/manual', payload)
+  },
+
+  async getGenomicFeaturesStatus(): Promise<GenomicFeatureStatusResponse> {
+    return await apiGet<GenomicFeatureStatusResponse>('/api/biobank/matching/genomic-features/status')
+  },
+
+  async syncGenomicFeatures(payload?: {
+    force_refresh?: boolean
+    prefer_blast?: boolean
+  }): Promise<GenomicFeatureSyncResponse> {
+    return await apiPost<GenomicFeatureSyncResponse>('/api/biobank/matching/genomic-features/sync', payload || {})
   },
 
   async exportWetDryDataset(params?: {

@@ -3,6 +3,7 @@
  */
 import { API_BASE, apiDelete, apiGet, apiPost, getClientId } from '../httpClient'
 import { createLogger } from '../../utils/logger'
+import type { LinkableGenomicTask } from './biobankMatching'
 import type {
   HostAssayMatrixData,
   HostAssayRecord,
@@ -753,6 +754,23 @@ export const settingsAndStrainDomain = {
     }
     const query = search.toString()
     return await apiGet<HostAssayMatrixResponse>(`/api/strain/assays/matrix${query ? `?${query}` : ''}`)
+  },
+
+  async listLinkableAnalysisTasks(params?: {
+    module?: string
+    sample_id?: string
+    query?: string
+    limit?: number
+  }): Promise<StrainListResponse<LinkableGenomicTask>> {
+    const search = new URLSearchParams()
+    if (params?.module) search.set('module', params.module)
+    if (params?.sample_id) search.set('sample_id', params.sample_id)
+    if (params?.query) search.set('query', params.query)
+    if (params?.limit) search.set('limit', String(params.limit))
+    const query = search.toString()
+    return await apiGet<StrainListResponse<LinkableGenomicTask>>(
+      `/api/strain/linkable-tasks${query ? `?${query}` : ''}`
+    )
   },
 
   async listAnalysisLinks(params?: ListAnalysisLinksParams): Promise<StrainListResponse<SampleAnalysisLink>> {

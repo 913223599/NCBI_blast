@@ -8,9 +8,11 @@ import { getActivePinia } from 'pinia'
 import { getBridge } from '../../../../../bridge'
 import { apiGet } from '../../../../../bridge/electron-bridge'
 import UnifiedBioInput from '../../../../../components/bio/UnifiedBioInput.vue'
-import type { SampleOption } from '../../../../../components/common/SearchableSampleSelect.vue'
+import SearchableSampleSelect, { type SampleOption } from '../../../../../components/common/SearchableSampleSelect.vue'
 import { useAppStore } from '../../../../../stores/app'
+import { useStrainStore } from '../../../../../stores/strain'
 import { useWorkflowBusStore, type ArtifactRef } from '../../../../../stores/workflowBus'
+import { resolveRecordOriginalCode } from '../../../../../utils/analysisLinkLabels'
 import { createLogger } from '../../../../../utils/logger'
 import type { AnnotationRunParams, ContigMetaItem, FastaInspectResult } from '../types'
 import {
@@ -88,6 +90,27 @@ const showAdvanced = ref<boolean>(false)
 function getWorkflowBusSafe() {
   return getActivePinia() ? useWorkflowBusStore() : null
 }
+
+function getStrainStoreSafe() {
+  return getActivePinia() ? useStrainStore() : null
+}
+
+const biobankSampleOptions = computed<SampleOption[]>(() => {
+  const store = getStrainStoreSafe()
+  if (!store) return []
+  return [...(store.records || [])]
+    .filter((r) => r.sampleType === 'Phage' || r.sampleType === 'Bacteria')
+    .sort((a, b) => (a.sampleCode || a.name).localeCompare(b.sampleCode || b.name))
+    .map((rec) => {
+      const orig = resolveRecordOriginalCode(rec)
+      return {
+        id: rec.id,
+        name: `${rec.sampleCode || rec.name}${orig ? ` (${orig})` : ''}`,
+        type: rec.sampleType === 'Phage' ? 'PHAGE' : 'BACTERIA',
+        subtitle: rec.species || undefined,
+      }
+    })
+})
 
 function resolveSampleType(raw: unknown): AnnotationRunParams['sample_type'] | undefined {
   const upper = typeof raw === 'string' ? raw.trim().toUpperCase() : ''
@@ -369,6 +392,10 @@ function resetFormAfterSubmit(): void {
 
 onMounted(() => {
   void fetchAssemblyHistory()
+  const strainStore = getStrainStoreSafe()
+  if (strainStore && !strainStore.isInitialized && typeof strainStore.initFromDatabase === 'function') {
+    void strainStore.initFromDatabase(true)
+  }
 })
 </script>
 
@@ -458,6 +485,18 @@ onMounted(() => {
       <div class="form-group">
         <label>位点前缀 (Locus Prefix)</label>
         <input type="text" v-model="form.prefix" placeholder="如 ANNO / BUCT551" class="text-input" />
+      </div>
+
+      <div v-if="biobankSampleOptions.length > 0" class="form-group form-group-wide">
+        <label>关联菌毒种库样本（可选，完成后自动挂接档案与尾丝/防御特征）</label>
+        <SearchableSampleSelect
+          v-model="selectedSampleId"
+          :options="biobankSampleOptions"
+          :show-import-option="false"
+          placeholder="可选：绑定库内标准编号或原始编号..."
+          search-placeholder="搜索编号 / 原编号 / 物种..."
+          count-unit="株样本"
+        />
       </div>
     </div>
 
