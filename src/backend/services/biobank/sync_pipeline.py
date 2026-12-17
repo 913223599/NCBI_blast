@@ -14,6 +14,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import re
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -381,6 +382,9 @@ def _normalize_assay_long_rows(
     return normalized
 
 
+_SYNTHETIC_EMPTY_HEADER_RE = re.compile(r"^Col_\d+$")
+
+
 def _extract_single_matrix_rows(
     title: str,
     headers: Sequence[Any],
@@ -412,7 +416,12 @@ def _extract_single_matrix_rows(
     )
     host_col_indices: List[int] = []
     for idx, header in enumerate(clean_headers):
-        if idx == phage_col_idx or not header or header.startswith("示例"):
+        if (
+            idx == phage_col_idx
+            or not header
+            or header.startswith("示例")
+            or _SYNTHETIC_EMPTY_HEADER_RE.match(header)
+        ):
             continue
         if allowed_set is not None and header not in allowed_set:
             continue
@@ -1170,10 +1179,25 @@ class BiobankSyncPipeline:
         h_name = str(row.get("host_name") or "").strip().lower()
 
         candidates: List[sqlite3.Row] = []
+        seen_candidate_ids: set[str] = set()
         if pid_low and hid_low:
-            candidates = list(indexes["by_pair_ids"].get((pid_low, hid_low), ()))
-        if not candidates and p_name and h_name:
-            candidates = list(indexes["by_pair_names"].get((p_name, h_name), ()))
+            for rec in indexes["by_pair_ids"].get((pid_low, hid_low), ()):
+                rid = str(rec["id"])
+                if rid not in seen_candidate_ids:
+                    seen_candidate_ids.add(rid)
+                    candidates.append(rec)
+        if p_name and h_name:
+            for rec in indexes["by_pair_names"].get((p_name, h_name), ()):
+                rid = str(rec["id"])
+                if rid in seen_candidate_ids:
+                    continue
+                rec_pid = str(rec["phage_sample_id"] or "").strip().lower()
+                rec_hid = str(rec["host_strain_id"] or "").strip().lower()
+                pid_compat = not pid_low or not rec_pid or rec_pid.startswith("ext:") or rec_pid == pid_low
+                hid_compat = not hid_low or not rec_hid or rec_hid == hid_low
+                if pid_compat and hid_compat:
+                    seen_candidate_ids.add(rid)
+                    candidates.append(rec)
         if not candidates:
             ext_key = str(row.get("external_row_key") or "")
             candidates = list(indexes["by_ext"].get(ext_key, ()))

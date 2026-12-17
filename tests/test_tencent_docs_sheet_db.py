@@ -3728,6 +3728,138 @@ def test_batch_set_cells_quotes_formula_like_grade_text_on_engine_rejection() ->
         assert fake_page.sheets["s_mat"]["cells"][(1, 3)] == "'-"
 
 
+def test_batch_set_cells_quotes_formula_chunk_without_bisect_avalanche() -> None:
+    """整批含 + / - 配型符号遭远端公式引擎拒绝时，须直接批级加单引号重试，严禁递归二分至逐格单点写入。"""
+
+    class _CountingFormulaPage(_FakeExtendedWriterPage):
+        def __init__(self, sheets: Dict[str, Dict[str, Any]]) -> None:
+            super().__init__(sheets)
+            self.range_rpc_calls = 0
+            self.single_rpc_calls = 0
+
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            if "api.setRangeValue" in js and isinstance(arg, dict) and "rangeValues" in arg:
+                self.range_rpc_calls += 1
+                for item in arg["rangeValues"]:
+                    val = item.get("userEnterValue")
+                    if isinstance(val, str) and val and val[0] in ("+", "-", "="):
+                        raise RuntimeError("Page.evaluate: 4571026763")
+            if "api.setSingleValue" in js and isinstance(arg, dict):
+                self.single_rpc_calls += 1
+                val = arg.get("userEnterValue")
+                if isinstance(val, str) and val and val[0] in ("+", "-", "="):
+                    raise RuntimeError("Page.evaluate: 4571026763")
+            return super().evaluate(js, arg)
+
+    fake_page = _CountingFormulaPage(
+        {
+            "s_mat": {
+                "sheet_id": "s_mat",
+                "title": "SMBS-矩阵",
+                "index": 0,
+                "row_count": 300,
+                "col_count": 40,
+                "cells": {},
+            }
+        }
+    )
+    grades = ["+", "++", "+++", "-", "CL", "+++(H)"]
+    updates = [
+        CellUpdate(row=1 + idx // 20, col=1 + idx % 20, value=grades[idx % len(grades)])
+        for idx in range(200)
+    ]
+    with TencentDocsSheetDBSession(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        allowed_sheet_names={"SMBS-矩阵"},
+        page=fake_page,
+    ) as db:
+        res = db.batch_set_cells("SMBS-矩阵", updates)
+        assert res.ok is True
+        assert fake_page.single_rpc_calls == 0
+        # 200 格批：首次拒绝 + 批级加单引号一次重试即成功（<= 2 次 RPC），绝不二分爆炸
+        assert fake_page.range_rpc_calls <= 2
+        assert fake_page.sheets["s_mat"]["cells"][(1, 1)] == "'+"
+        assert fake_page.sheets["s_mat"]["cells"][(1, 4)] == "'-"
+
+
+def test_read_sheet_live_strips_quote_prefix_and_resilient_tall_wide_lazy_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """read_sheet_live 须与 read_cell_live 统一剥离公式转义前缀单引号；长表中间空分片不可阻断后续分片懒加载。"""
+    import time as time_mod
+
+    monkeypatch.setattr(time_mod, "sleep", lambda _s: None)
+    fake_page = _FakeExtendedWriterPage(
+        {
+            "s_mat": {
+                "sheet_id": "s_mat",
+                "title": "SMBS-矩阵",
+                "index": 0,
+                "row_count": 50,
+                "col_count": 20,
+                "cells": {
+                    (0, 0): "噬菌体 \\ 宿主菌",
+                    (0, 1): "SMBS0001",
+                    (1, 0): "SMPS0001",
+                    (1, 1): "'+++",
+                    (1, 2): "'-",
+                },
+            }
+        }
+    )
+    with TencentDocsSheetDBSession(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        allowed_sheet_names={"SMBS-矩阵"},
+        page=fake_page,
+    ) as db:
+        live = db.read_sheet_live("SMBS-矩阵")
+        assert live["formatted_grid"][1][1] == "+++"
+        assert live["formatted_grid"][1][2] == "-"
+        assert live["raw_grid"][1][1] == "'+++"
+
+    class _GapTallLocator:
+        def __init__(self, page: Any) -> None:
+            self._page = page
+            self.first = self
+
+        def click(self, timeout: int = 3000) -> None:
+            del timeout
+
+        def fill(self, ref: str) -> None:
+            self._page.jumps.append(ref)
+            if ref.startswith("A") and ref[1:].isdigit():
+                row_num = int(ref[1:])
+                # 第 256 分片（A257~）故意全空，但第 512 分片（A513~）跳入后唤醒
+                if row_num >= 512:
+                    self._page.loaded_blocks.add(512)
+
+        def press(self, key: str) -> None:
+            del key
+
+    class _GapTallPage:
+        def __init__(self) -> None:
+            self.jumps: List[str] = []
+            self.loaded_blocks: set[int] = set()
+
+        def locator(self, selector: str) -> _GapTallLocator:
+            assert selector == "input.bar-label"
+            return _GapTallLocator(self)
+
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            if "needs_tall_load" in js or "probeRows" in js:
+                rows = list((arg or {}).get("probeRows") or [])
+                return [r for r in rows if r not in self.loaded_blocks]
+            return {"found": True, "sheet_id": "s_tall", "is_active": True, "initialized": True}
+
+    gap_page = _GapTallPage()
+    sess = object.__new__(TencentDocsSheetDBSession)
+    sess._injected_page = None
+    sess._page = gap_page
+    sess._ensure_tall_rows_loaded(gap_page, "HJBV-汇总", actual_rows=900, max_rows=900)
+    assert 512 in gap_page.loaded_blocks
+
+
+
 
 
 

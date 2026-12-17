@@ -1367,4 +1367,44 @@ describe('W2-C 在线文档与数据插件子工作台', () => {
     const sheetSelect = wrapper.find('[data-testid="sync-sheet-select"]').element as HTMLSelectElement
     expect(sheetSelect.value).toBe('__all_matching_sheets__')
   })
+
+  it('pushMatchingToConnector 当 verified=false 时绝不弹出成功通知并提示核验失败', async () => {
+    const conn: BiobankConnectorRecord = {
+      id: 'conn_matching_unverified',
+      plugin_id: 'tencent_docs_browser',
+      name: '腾讯文档-配型校验失败',
+      target_type: 'matching_assays',
+      enabled: true,
+      config: { doc_url: 'https://docs.qq.com/sheet/DMatchingUnverified01' },
+      masked_secrets: {},
+      mapping_profile: {},
+      last_sync_status: 'idle',
+      last_sync_at: null,
+      last_error: null,
+      auto_sync_enabled: false,
+      auto_sync_interval_min: 360,
+      auto_sync_sheet_id: '__all_matching_sheets__',
+      created_at: '2026-12-07T00:00:00Z',
+      updated_at: '2026-12-07T00:00:00Z',
+    }
+    mockBridge.listBiobankConnectors.mockResolvedValue({ connectors: [conn] })
+    mockBridge.pushMatchingToConnector.mockResolvedValueOnce({
+      ok: true,
+      verified: false,
+      message: '部分单元格未能回读确认落盘',
+    })
+
+    const wrapper = mount(ConnectorsModule)
+    await flushPromises()
+
+    await wrapper.find(`[data-testid="connector-push-matching-${conn.id}"]`).trigger('click')
+    await flushPromises()
+
+    expect(mockShowNotification).toHaveBeenCalled()
+    expect(mockShowNotification).not.toHaveBeenCalledWith(expect.any(String), 'success')
+    expect(mockShowNotification).toHaveBeenCalledWith(
+      expect.stringContaining('核验'),
+      'warning'
+    )
+  })
 })

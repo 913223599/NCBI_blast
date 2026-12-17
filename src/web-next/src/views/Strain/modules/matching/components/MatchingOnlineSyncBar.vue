@@ -121,6 +121,7 @@ async function handlePushToRemote(forceOverwrite = false): Promise<void> {
       payload: { panel_id?: string | null; sync_matrix_sheet?: boolean; force_overwrite?: boolean }
     ) => Promise<{
       ok?: boolean
+      verified?: boolean
       conflict?: boolean
       error_code?: string
       error?: string
@@ -155,6 +156,14 @@ async function handlePushToRemote(forceOverwrite = false): Promise<void> {
     }
     if (!res || res.ok === false || res.error) {
       appStore.showNotification(`推送配型在线表失败: ${res?.message || res?.error || '未知错误'}`, 'error')
+      return
+    }
+    if (res.verified === false) {
+      appStore.showNotification(
+        `推送已提交但远端核验未通过：${res.message || '请确认在线表是否完整落盘后重新推送'}`,
+        'warning'
+      )
+      await loadMatchingConnectors()
       return
     }
     appStore.showNotification(res.message || '已推送配型矩阵与结果汇总至在线表格', 'success')

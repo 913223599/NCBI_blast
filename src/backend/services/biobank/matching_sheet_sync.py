@@ -1068,12 +1068,68 @@ def _ensure_remote_sheet(
 
 
 _SUMMARY_DATE_RE = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?|T\d{1,2}:\d{2}(?::\d{2})?)?$")
+_MAX_DYNAMIC_READ_ROWS = 25000
+_MAX_DYNAMIC_READ_COLS = 2000
+
+
+def _strip_leading_formula_quote(text: str) -> str:
+    if len(text) >= 2 and text[0] == "'" and text[1] in ("+", "-", "="):
+        return text[1:]
+    return text
+
+
+def _compute_live_read_bounds(
+    sheet_meta: Optional[Mapping[str, Any]],
+    *,
+    target_rows: int,
+    target_cols: int,
+) -> Tuple[int, int]:
+    """结合目标尺寸与远端真实 sheet row_count/col_count 计算读取范围，防止旧尾列/深行被默认值截断。"""
+    meta_rows = int((sheet_meta or {}).get("row_count") or 0)
+    meta_cols = int((sheet_meta or {}).get("col_count") or 0)
+    req_rows = min(
+        _MAX_DYNAMIC_READ_ROWS,
+        max(1000, int(target_rows) + 200, meta_rows + 20),
+    )
+    req_cols = min(
+        _MAX_DYNAMIC_READ_COLS,
+        max(40, int(target_cols) + 10, meta_cols + 4),
+    )
+    return req_rows, req_cols
+
+
+def _read_sheet_live_complete(
+    db: Any,
+    sheet_name: str,
+    *,
+    target_rows: int,
+    target_cols: int,
+    sheet_meta: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """读取远端工作表完整网格；若回报 truncated 且实际行数仍在安全阈值内，按真实行数放大重读一次。"""
+    req_rows, req_cols = _compute_live_read_bounds(
+        sheet_meta,
+        target_rows=target_rows,
+        target_cols=target_cols,
+    )
+    live = db.read_sheet_live(sheet_name, max_rows=req_rows, max_cols=req_cols)
+    actual_rows = int(live.get("sheet_row_count") or 0)
+    actual_cols = int(live.get("sheet_col_count") or 0)
+    need_expand_rows = bool(live.get("truncated")) and actual_rows > req_rows and req_rows < _MAX_DYNAMIC_READ_ROWS
+    need_expand_cols = actual_cols > req_cols and req_cols < _MAX_DYNAMIC_READ_COLS
+    if need_expand_rows or need_expand_cols:
+        next_rows = min(_MAX_DYNAMIC_READ_ROWS, max(req_rows, actual_rows + 50))
+        next_cols = min(_MAX_DYNAMIC_READ_COLS, max(req_cols, actual_cols + 4))
+        live = db.read_sheet_live(sheet_name, max_rows=next_rows, max_cols=next_cols)
+    return live
 
 
 def _cell_display_values_equal(new_text: Any, old_text: str) -> bool:
-    """比较新旧单元格值，避免因腾讯文档自动把 YYYY-MM-DD 转为 YYYY/MM/DD 造成整列日期反复重写。"""
+    """比较新旧单元格值，兼容腾讯文档日期斜杠改写及纯文本前导单引号转义符。"""
     new_str = "" if new_text is None else str(new_text)
     if new_str == old_text:
+        return True
+    if _strip_leading_formula_quote(new_str) == _strip_leading_formula_quote(old_text):
         return True
     if _SUMMARY_DATE_RE.fullmatch(new_str.strip()) and _SUMMARY_DATE_RE.fullmatch(old_text.strip()):
         norm_new = normalize_assay_date(new_str)
@@ -1095,23 +1151,26 @@ def _sync_sheet_grid_diff(
 ) -> Dict[str, int]:
     """逐格比对远端工作表与目标网格，仅下发变更单元格并清理旧多余尾行/列。"""
     grid = [headers, *rows]
+    meta_list = [s for s in db.list_sheets_live() if s.get("title") == sheet_name]
+    sheet_meta = meta_list[0] if meta_list else None
+    target_col_width = max((len(r) for r in grid), default=len(headers))
     live = (
         prefetched_live
         if prefetched_live is not None
-        else db.read_sheet_live(
+        else _read_sheet_live_complete(
+            db,
             sheet_name,
-            max_rows=max(len(grid) + 200, 1000),
-            max_cols=max(40, len(headers) + 10),
+            target_rows=len(grid),
+            target_cols=target_col_width,
+            sheet_meta=sheet_meta,
         )
     )
     prev_rows = int(live.get("non_empty_rows") or 0)
     prev_cols = int(live.get("non_empty_cols") or 0)
     used_cols = max(prev_cols, int(live.get("used_cols") or 0))
-    target_col_width = max((len(r) for r in grid), default=len(headers))
     sheet_col_cap = max(used_cols, target_col_width)
 
-    meta_list = [s for s in db.list_sheets_live() if s.get("title") == sheet_name]
-    if meta_list:
+    if sheet_meta:
         cur_col_cap = int(meta_list[0].get("col_count") or 0)
         if cur_col_cap > 0 and target_col_width > cur_col_cap and hasattr(db, "insert_cols"):
             ins_res = db.insert_cols(
@@ -1224,6 +1283,7 @@ def _record_push_audit_and_connector_state(
             "wide_matrix" if export_mode == EXPORT_MODE_COMPACT_MATRIX else "long_table"
         )
         mapping_profile["sheet_id"] = effective_sheet_id
+        mapping_profile.pop("panel_id", None)
         mapping_profile.pop("last_pushed_panel_id", None)
         mapping_profile.pop("last_pushed_panel_name", None)
 
@@ -1371,6 +1431,63 @@ def _record_push_audit_and_connector_state(
     return run_id
 
 
+def _record_push_failure_audit(
+    pipeline: Any,
+    *,
+    connector_id: str,
+    panel_id: Optional[str],
+    effective_sheet_id: str,
+    tables: Mapping[str, Any],
+    error_message: str,
+    error_code: str,
+) -> str:
+    """推送后置保存确认或回读核验失败时记录 failed 审计并保留原指纹，绝不将残缺远端标记为完成。"""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    run_id = f"run_{uuid.uuid4().hex[:12]}"
+    summary = {
+        "direction": "push_remote",
+        "export_mode": str(tables.get("export_mode") or EXPORT_MODE_COMPACT_MATRIX),
+        "detail_sheet_name": effective_sheet_id,
+        "error_code": error_code,
+        "error": error_message,
+        "pushed_assay_count": int(tables.get("assay_count") or 0),
+    }
+    db_conn = pipeline._connect()  # noqa: SLF001
+    try:
+        db_conn.execute(
+            """
+            INSERT INTO biobank_sync_runs (
+                id, connector_id, target_type, panel_id, status,
+                total_rows, inserted_count, updated_count, conflict_count, skipped_count,
+                snapshot_rel_path, diff_summary_json, error_message, started_at, finished_at
+            )
+            VALUES (?, ?, 'matching_assays', ?, 'failed', ?, 0, 0, 0, 0, NULL, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                connector_id,
+                panel_id,
+                int(tables.get("assay_count") or 0),
+                json.dumps(summary, ensure_ascii=False),
+                error_message,
+                now_iso,
+                now_iso,
+            ),
+        )
+        db_conn.execute(
+            """
+            UPDATE biobank_connectors
+            SET last_error = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (error_message, datetime.now().isoformat(), connector_id),
+        )
+        db_conn.commit()
+    finally:
+        db_conn.close()
+    return run_id
+
+
 def _build_allowed_matching_sheets(
     tables: Mapping[str, Any],
     clean_detail: str,
@@ -1435,6 +1552,7 @@ def _collect_remote_snapshots(
     existing_titles: Sequence[str],
     candidate_max_rows: int,
     candidate_max_cols: int,
+    sheet_meta_by_title: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], List[str], List[Dict[str, Any]], List[str], List[Dict[str, Any]]]:
     """统一单次预读远端工作表快照，分别提取明细表组与矩阵表组规范化行供冲突校验及差量写入复用。"""
     from .sync_pipeline import (
@@ -1455,7 +1573,13 @@ def _collect_remote_snapshots(
     for title in existing_titles:
         if not _is_candidate_remote_matching_sheet(title):
             continue
-        live = db.read_sheet_live(title, max_rows=candidate_max_rows, max_cols=candidate_max_cols)
+        live = _read_sheet_live_complete(
+            db,
+            title,
+            target_rows=candidate_max_rows,
+            target_cols=candidate_max_cols,
+            sheet_meta=(sheet_meta_by_title or {}).get(title),
+        )
         prefetched[title] = live
         headers = [str(h or "") for h in (live.get("headers") or [])]
         fmt_grid = live.get("formatted_grid") or live.get("raw_grid") or []
@@ -1498,6 +1622,7 @@ def _check_remote_conflict_multi(
     max_rows: int,
     max_cols: int,
     local_panel_name: str = "",
+    sheet_meta_by_title: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
     prefetched, detail_titles, detail_normalized, matrix_titles, matrix_normalized = _collect_remote_snapshots(
         db,
@@ -1507,6 +1632,7 @@ def _check_remote_conflict_multi(
         existing_titles=existing_titles,
         candidate_max_rows=max_rows,
         candidate_max_cols=max_cols,
+        sheet_meta_by_title=sheet_meta_by_title,
     )
     local_row_count = int(tables.get("assay_count") or 0)
     has_summary_sheets = any(is_matching_summary_sheet_title(t) for t in existing_titles)
@@ -1820,6 +1946,69 @@ def _sync_single_remote_sheet(
     return stats, mutated
 
 
+def _verify_single_sheet_content(
+    sheet_title: str,
+    live_back: Mapping[str, Any],
+    expected_headers: Sequence[str],
+    expected_rows: Sequence[Sequence[str]],
+) -> bool:
+    """对写后回读的工作表执行截断防护、行列边界及逐格显示值比对，防止虚假通过。"""
+    if bool(live_back.get("truncated")):
+        logger.warning("配型远端回读校验失败：工作表「%s」读取被截断。", sheet_title)
+        return False
+    actual_headers = list(live_back.get("headers") or [])
+    if actual_headers[: len(expected_headers)] != list(expected_headers):
+        logger.warning("配型远端回读校验失败：工作表「%s」首行表头不一致。", sheet_title)
+        return False
+    if any(str(cell or "").strip() != "" for cell in actual_headers[len(expected_headers) :]):
+        logger.warning("配型远端回读校验失败：工作表「%s」表头存在多余尾列。", sheet_title)
+        return False
+    if int(live_back.get("non_empty_rows") or 0) != len(expected_rows) + 1:
+        logger.warning(
+            "配型远端回读校验失败：工作表「%s」有效行数不符 (actual=%s, expected=%d)。",
+            sheet_title,
+            live_back.get("non_empty_rows"),
+            len(expected_rows) + 1,
+        )
+        return False
+    if int(live_back.get("non_empty_cols") or 0) > len(expected_headers) or int(
+        live_back.get("used_cols") or 0
+    ) > len(expected_headers):
+        logger.warning("配型远端回读校验失败：工作表「%s」超出预期列宽，疑似尾列未清理。", sheet_title)
+        return False
+
+    actual_grid = live_back.get("formatted_grid") or live_back.get("raw_grid") or []
+    expected_grid = [list(expected_headers), *[list(r) for r in expected_rows]]
+    if len(actual_grid) < len(expected_grid):
+        logger.warning("配型远端回读校验失败：工作表「%s」回读网格行数不足。", sheet_title)
+        return False
+
+    for r_idx, exp_row in enumerate(expected_grid):
+        act_row = actual_grid[r_idx]
+        for c_idx, exp_val in enumerate(exp_row):
+            act_raw = act_row[c_idx] if c_idx < len(act_row) else ""
+            act_text = "" if act_raw is None else str(act_raw)
+            if not _cell_display_values_equal(exp_val, act_text):
+                logger.warning(
+                    "配型远端回读校验失败：工作表「%s」第 %d 行第 %d 列内容不匹配 (expected=%r, actual=%r)。",
+                    sheet_title,
+                    r_idx + 1,
+                    c_idx + 1,
+                    exp_val,
+                    act_text,
+                )
+                return False
+        if any(str(cell or "").strip() != "" for cell in act_row[len(exp_row) :]):
+            logger.warning("配型远端回读校验失败：工作表「%s」第 %d 行右侧存在残留单元格。", sheet_title, r_idx + 1)
+            return False
+
+    for tail_idx in range(len(expected_grid), len(actual_grid)):
+        if any(str(cell or "").strip() != "" for cell in actual_grid[tail_idx]):
+            logger.warning("配型远端回读校验失败：工作表「%s」第 %d 行存在未清理尾行。", sheet_title, tail_idx + 1)
+            return False
+    return True
+
+
 def _verify_pushed_groups(
     db: Any,
     groups: Sequence[Mapping[str, Any]],
@@ -1829,12 +2018,32 @@ def _verify_pushed_groups(
     export_mode: str,
     sync_matrix_sheet: bool,
     removed_legacy_sheets: Sequence[str] = (),
+    sheet_meta_by_title: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> bool:
+    live_sheets = list(db.list_sheets_live())
+    live_meta_map = {
+        str(s.get("title") or "").strip(): s
+        for s in live_sheets
+        if str(s.get("title") or "").strip()
+    }
+    if sheet_meta_by_title:
+        for title, meta in sheet_meta_by_title.items():
+            if title in live_meta_map:
+                merged = dict(meta)
+                merged.update(live_meta_map[title])
+                live_meta_map[title] = merged
+
     if removed_legacy_sheets:
-        live_titles = {str(s.get("title") or "").strip() for s in db.list_sheets_live()}
+        live_titles = set(live_meta_map.keys())
         for old_title in removed_legacy_sheets:
             if old_title in live_titles:
-                old_live = db.read_sheet_live(old_title, max_rows=5, max_cols=10)
+                old_live = _read_sheet_live_complete(
+                    db,
+                    old_title,
+                    target_rows=5,
+                    target_cols=10,
+                    sheet_meta=live_meta_map.get(old_title),
+                )
                 if int(old_live.get("non_empty_rows") or 0) > 0:
                     return False
 
@@ -1857,19 +2066,15 @@ def _verify_pushed_groups(
         live_back = (
             prefetched[sheet_title]
             if sheet_title not in changed_sheets and sheet_title in prefetched
-            else db.read_sheet_live(
+            else _read_sheet_live_complete(
+                db,
                 sheet_title,
-                max_rows=max(20, len(expected_rows) + 5),
-                max_cols=max(40, len(expected_headers) + 10),
+                target_rows=len(expected_rows) + 5,
+                target_cols=len(expected_headers) + 10,
+                sheet_meta=live_meta_map.get(sheet_title),
             )
         )
-        ok_sheet = (
-            list(live_back.get("headers") or [])[: len(expected_headers)] == expected_headers
-            and int(live_back.get("non_empty_rows") or 0) == len(expected_rows) + 1
-            and int(live_back.get("non_empty_cols") or 0) <= len(expected_headers)
-            and int(live_back.get("used_cols") or 0) <= len(expected_headers)
-        )
-        if not ok_sheet:
+        if not _verify_single_sheet_content(sheet_title, live_back, expected_headers, expected_rows):
             return False
     return True
 
@@ -1885,6 +2090,8 @@ def _sync_remote_groups_and_verify(
     allow_stale_cleanup: bool = True,
     allowed_titles: set[str],
     verify_after_write: bool,
+    sheet_meta_by_title: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    out_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, int], Dict[str, int], List[str], bool]:
     detail_totals = {"updated_cells": 0, "skipped_unchanged_cells": 0, "cleared_ranges": 0}
     matrix_totals = {"updated_cells": 0, "skipped_unchanged_cells": 0, "cleared_ranges": 0}
@@ -1993,11 +2200,22 @@ def _sync_remote_groups_and_verify(
         + matrix_totals["cleared_ranges"]
         + len(removed_sheets)
     )
+    save_error = ""
     if total_mutated > 0 and hasattr(db, "wait_until_saved"):
-        db.wait_until_saved(timeout_sec=15.0)
+        save_timeout = max(20.0, min(120.0, 15.0 + float(total_mutated) / 400.0))
+        save_res = db.wait_until_saved(timeout_sec=save_timeout)
+        if isinstance(save_res, Mapping) and (
+            save_res.get("network_error") or save_res.get("saved") is False
+        ):
+            tip = str(save_res.get("status_text") or "").strip()
+            save_error = f"在线表格保存状态未确认落盘（{tip}）" if tip else "在线表格保存状态超时或网络断开，未能确认落盘"
+            logger.error("配型推送保存确认失败: mutated=%d, detail=%s", total_mutated, save_res)
+
+    if out_meta is not None and save_error:
+        out_meta["save_error"] = save_error
 
     verified = False
-    if verify_after_write:
+    if verify_after_write and not save_error:
         verified = _verify_pushed_groups(
             db,
             groups,
@@ -2006,6 +2224,7 @@ def _sync_remote_groups_and_verify(
             export_mode=export_mode,
             sync_matrix_sheet=sync_matrix_sheet,
             removed_legacy_sheets=removed_sheets,
+            sheet_meta_by_title=sheet_meta_by_title,
         )
 
     return detail_totals, matrix_totals, removed_sheets, verified
@@ -2109,10 +2328,22 @@ def push_matching_to_remote(
         )
     )
 
+    sync_meta: Dict[str, Any] = {}
     with (ctx_cm if hasattr(ctx_cm, "__enter__") else nullcontext(ctx_cm)) as db:
-        existing_titles = [str(s.get("title") or "").strip() for s in db.list_sheets_live()]
-        max_rows = max(len(tables["detail_rows"]) + 200, 1000)
-        max_cols = max(40, tables["matrix_hosts"] + 10, len(tables["detail_headers"]) + 10)
+        existing_sheets = list(db.list_sheets_live())
+        existing_titles = [str(s.get("title") or "").strip() for s in existing_sheets]
+        sheet_meta_by_title = {
+            str(s.get("title") or "").strip(): s
+            for s in existing_sheets
+            if str(s.get("title") or "").strip()
+        }
+        remote_max_rows = max((int(s.get("row_count") or 0) for s in existing_sheets), default=0)
+        remote_max_cols = max((int(s.get("col_count") or 0) for s in existing_sheets), default=0)
+        max_rows = min(_MAX_DYNAMIC_READ_ROWS, max(len(tables["detail_rows"]) + 200, remote_max_rows + 20, 1000))
+        max_cols = min(
+            _MAX_DYNAMIC_READ_COLS,
+            max(40, tables["matrix_hosts"] + 10, len(tables["detail_headers"]) + 10, remote_max_cols + 4),
+        )
         prefetched: Dict[str, Dict[str, Any]] = {}
         if not force_overwrite:
             local_panel_name = ""
@@ -2129,6 +2360,7 @@ def push_matching_to_remote(
                 max_rows=max_rows,
                 max_cols=max_cols,
                 local_panel_name=local_panel_name,
+                sheet_meta_by_title=sheet_meta_by_title,
             )
             if conflict_res is not None:
                 return conflict_res
@@ -2148,6 +2380,8 @@ def push_matching_to_remote(
             allow_stale_cleanup=allow_cleanup,
             allowed_titles=allowed,
             verify_after_write=verify_after_write,
+            sheet_meta_by_title=sheet_meta_by_title,
+            out_meta=sync_meta,
         )
 
     if hasattr(browser_conn, "invalidate_cached_export"):
@@ -2156,15 +2390,6 @@ def push_matching_to_remote(
         except Exception as exc:
             logger.debug("失效浏览器导出缓存忽略: %s", exc)
 
-    run_id = _record_push_audit_and_connector_state(
-        pipeline,
-        connector_id=connector_id,
-        panel_id=panel_id,
-        effective_sheet_id=effective_sheet_id,
-        tables=tables,
-        fingerprint=fingerprint,
-        removed_legacy_sheets=removed_sheets,
-    )
     updated_cells = detail_stats["updated_cells"] + matrix_stats["updated_cells"]
     skipped_unchanged = detail_stats["skipped_unchanged_cells"] + matrix_stats["skipped_unchanged_cells"]
     cleared_ranges = detail_stats["cleared_ranges"] + matrix_stats["cleared_ranges"]
@@ -2175,6 +2400,73 @@ def push_matching_to_remote(
     )
     summary_names = [str(g["summary_sheet_name"]) for g in tables["groups"]]
     matrix_names = [str(g["matrix_sheet_name"]) for g in tables["groups"]] if sync_matrix_sheet else []
+
+    save_error = str(sync_meta.get("save_error") or "").strip()
+    if save_error or (verify_after_write and not verified):
+        err_code = "save_not_confirmed" if save_error else "verify_failed"
+        fail_msg = (
+            save_error
+            or "远端写入后回读内容与本地配型矩阵不一致（可能存在未保存、懒加载截断或尾列残留），已阻止写入完成指纹，请重试推送。"
+        )
+        fail_run_id = _record_push_failure_audit(
+            pipeline,
+            connector_id=connector_id,
+            panel_id=panel_id,
+            effective_sheet_id=effective_sheet_id,
+            tables=tables,
+            error_message=fail_msg,
+            error_code=err_code,
+        )
+        return {
+            "ok": False,
+            "verified": False,
+            "conflict": False,
+            "error_code": err_code,
+            "connector_id": connector_id,
+            "run_id": fail_run_id,
+            "export_mode": clean_mode,
+            "split_by_species": split_by_species,
+            "detail_sheet_name": effective_sheet_id,
+            "matrix_sheet_name": matrix_names[0] if matrix_names else None,
+            "detail_sheet_names": detail_names or summary_names,
+            "summary_sheet_names": summary_names,
+            "matrix_sheet_names": matrix_names,
+            "sheet_groups": [
+                {
+                    "group_code": g["group_code"],
+                    "group_label": g["group_label"],
+                    "detail_sheet_name": g["detail_sheet_name"],
+                    "summary_sheet_name": g["summary_sheet_name"],
+                    "matrix_sheet_name": g["matrix_sheet_name"] if sync_matrix_sheet else None,
+                    "assay_count": g["assay_count"],
+                    "summary_count": g["summary_count"],
+                }
+                for g in tables["groups"]
+            ],
+            "removed_legacy_sheets": removed_sheets,
+            "pushed_assay_count": tables["assay_count"],
+            "summary_count": tables.get("summary_count", 0),
+            "matrix_phages": tables["matrix_phages"],
+            "matrix_hosts": tables["matrix_hosts"],
+            "updated_cells": updated_cells,
+            "detail_updated_cells": detail_stats["updated_cells"],
+            "matrix_updated_cells": matrix_stats["updated_cells"],
+            "skipped_unchanged_cells": skipped_unchanged,
+            "cleared_ranges": cleared_ranges,
+            "force_overwritten": force_overwrite,
+            "fingerprint": fingerprint,
+            "message": fail_msg,
+        }
+
+    run_id = _record_push_audit_and_connector_state(
+        pipeline,
+        connector_id=connector_id,
+        panel_id=panel_id,
+        effective_sheet_id=effective_sheet_id,
+        tables=tables,
+        fingerprint=fingerprint,
+        removed_legacy_sheets=removed_sheets,
+    )
     return {
         "ok": True,
         "verified": verified,

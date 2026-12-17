@@ -1048,9 +1048,17 @@ class TencentDocsSheetDBSession:
                 /* needs_wide_load */
                 const sh = window.SpreadsheetApp?.workbook?.worksheetManager?.getSheetBySheetName?.(sheetName);
                 if (!sh) return [];
+                const sampleRows = [0, 1, 2, 5, 10];
                 const missing = [];
                 for (const col of probeCols) {
-                    if (sh.getCellDataAtPosition(0, col) == null && sh.getCellDataAtPosition(1, col) == null) {
+                    let hasAny = false;
+                    for (const row of sampleRows) {
+                        if (sh.getCellDataAtPosition(row, col) != null) {
+                            hasAny = true;
+                            break;
+                        }
+                    }
+                    if (!hasAny) {
                         missing.push(col);
                     }
                 }
@@ -1079,14 +1087,22 @@ class TencentDocsSheetDBSession:
 
         self.ensure_sheet_loaded(sheet_name, activate=True)
         name_box = page.locator("input.bar-label").first
-        tried: set[int] = set()
-        # 优先尝试跳转到末尾分片与缺失分片中心位置触发数据拉取
-        while missing_cols:
-            candidate = missing_cols[-1] if missing_cols[-1] not in tried else min(target_cols - 1, missing_cols[0] + 15)
-            if candidate in tried:
+        tried_chunks: set[int] = set()
+        attempts = 0
+        max_attempts = max(len(probe_cols) + 1, 8)
+        # 优先尝试末尾分片一次唤醒整体视口，再按剩余未加载分片依次跳转
+        while missing_cols and attempts < max_attempts:
+            chunk_start = (
+                missing_cols[-1]
+                if attempts == 0 and missing_cols[-1] not in tried_chunks
+                else next((c for c in missing_cols if c not in tried_chunks), None)
+            )
+            if chunk_start is None:
                 break
-            tried.add(candidate)
-            a1_ref = f"{_col_index_to_a1(candidate)}1"
+            tried_chunks.add(chunk_start)
+            attempts += 1
+            jump_col = chunk_start if attempts == 1 else min(target_cols - 1, chunk_start + 15)
+            a1_ref = f"{_col_index_to_a1(jump_col)}1"
             try:
                 name_box.click(timeout=3000)
                 name_box.fill(a1_ref)
@@ -1094,13 +1110,12 @@ class TencentDocsSheetDBSession:
             except Exception as exc:
                 logger.debug("宽表列跳转 %s (%s) 忽略异常: %s", sheet_name, a1_ref, exc)
                 break
-            probe_target = min(candidate, missing_cols[-1])
-            deadline = time.monotonic() + (1.6 if len(tried) == 1 else 0.9)
+            deadline = time.monotonic() + (1.6 if attempts == 1 else 0.9)
             while time.monotonic() < deadline:
-                if probe_target not in self._probe_unloaded_wide_cols(page, sheet_name, [probe_target]):
+                if chunk_start not in self._probe_unloaded_wide_cols(page, sheet_name, [chunk_start]):
                     break
                 time.sleep(0.15)
-            missing_cols = [c for c in self._probe_unloaded_wide_cols(page, sheet_name, probe_cols) if c not in tried]
+            missing_cols = [c for c in self._probe_unloaded_wide_cols(page, sheet_name, probe_cols) if c not in tried_chunks]
         return True
 
     def _probe_unloaded_tall_rows(
@@ -1117,9 +1132,17 @@ class TencentDocsSheetDBSession:
                 /* needs_tall_load */
                 const sh = window.SpreadsheetApp?.workbook?.worksheetManager?.getSheetBySheetName?.(sheetName);
                 if (!sh) return [];
+                const sampleCols = [0, 1, 2, 3, 4];
                 const missing = [];
                 for (const row of probeRows) {
-                    if (sh.getCellDataAtPosition(row, 0) == null && sh.getCellDataAtPosition(row, 1) == null) {
+                    let hasAny = false;
+                    for (const col of sampleCols) {
+                        if (sh.getCellDataAtPosition(row, col) != null) {
+                            hasAny = true;
+                            break;
+                        }
+                    }
+                    if (!hasAny) {
                         missing.push(row);
                     }
                 }
@@ -1150,8 +1173,10 @@ class TencentDocsSheetDBSession:
         self.ensure_sheet_loaded(sheet_name, activate=True)
         name_box = page.locator("input.bar-label").first
         tried: set[int] = set()
+        empty_streak = 0
         for row_idx in probe_rows:
             if row_idx not in missing_rows or row_idx in tried:
+                empty_streak = 0
                 continue
             tried.add(row_idx)
             jump_row = min(target_rows, row_idx + 170)
@@ -1170,9 +1195,13 @@ class TencentDocsSheetDBSession:
                     loaded = True
                     break
                 time.sleep(0.15)
-            # 若目标分片边界行唤醒后依然为空，说明有效数据已在该分片前终止，避免继续向下空跳
+            # 容忍局部空段，仅在连续 3 个分片(768行)唤醒后均全空时判定数据已彻底结束
             if not loaded:
-                break
+                empty_streak += 1
+                if empty_streak >= 3:
+                    break
+            else:
+                empty_streak = 0
             missing_rows = [r for r in self._probe_unloaded_tall_rows(page, sheet_name, probe_rows) if r not in tried]
             if not missing_rows:
                 break
@@ -1247,6 +1276,14 @@ class TencentDocsSheetDBSession:
                     } else if (rv !== '') {
                         fv = String(rv);
                     }
+                    if (
+                        fv.length >= 2 &&
+                        fv[0] === "'" &&
+                        (fv[1] === '+' || fv[1] === '-' || fv[1] === '=') &&
+                        String(rv) === fv
+                    ) {
+                        fv = fv.slice(1);
+                    }
                     rawRow.push(rv);
                     fmtRow.push(fv);
                     if (rv !== '' || fv !== '') {
@@ -1302,7 +1339,17 @@ class TencentDocsSheetDBSession:
         else:
             scan_limit = _DEFAULT_READ_SCAN_LIMIT if max_rows is None else max(0, int(max_rows))
             truncated = bool(actual_rows > scan_limit and len(raw_grid) >= scan_limit)
-        fmt_grid = list(res.get("formatted_grid") or [])
+        raw_fmt_grid = list(res.get("formatted_grid") or [])
+        fmt_grid = [
+            [
+                self._strip_display_formula_quote(
+                    raw_grid[r_i][c_i] if r_i < len(raw_grid) and c_i < len(raw_grid[r_i]) else None,
+                    cell_val,
+                )
+                for c_i, cell_val in enumerate(fmt_row)
+            ]
+            for r_i, fmt_row in enumerate(raw_fmt_grid)
+        ]
         headers = [str(c) for c in fmt_grid[0]] if fmt_grid else []
         return {
             "sheet_id": str(res.get("sheet_id") or ""),
@@ -1317,6 +1364,17 @@ class TencentDocsSheetDBSession:
             "raw_grid": raw_grid,
             "formatted_grid": fmt_grid,
         }
+
+    @staticmethod
+    def _strip_display_formula_quote(raw_val: Any, fmt_val: Any) -> Any:
+        """统一剥离公式前缀纯文本转义用前导单引号（仅当 raw/fmt 一致时），与 read_cell_live 语义对齐。"""
+        if not isinstance(fmt_val, str):
+            return fmt_val
+        if len(fmt_val) >= 2 and fmt_val[0] == "'" and fmt_val[1] in ("+", "-", "="):
+            raw_text = "" if raw_val is None else str(raw_val)
+            if raw_text == fmt_val or raw_text == "":
+                return fmt_val[1:]
+        return fmt_val
 
     # ─── 单元格 & 行记录级 CRUD ────────────────────────────────────────
 
@@ -1347,6 +1405,20 @@ class TencentDocsSheetDBSession:
             required_api="cellApi",
         )
 
+    @staticmethod
+    def _build_formula_prefixed_text_chunk(chunk: Sequence[CellUpdate]) -> Optional[List[CellUpdate]]:
+        """对以 + / - / = 开头的字符串统一附加前导单引号按纯文本重写，消除逐格二分雪崩。"""
+        has_formula_prefix = False
+        rewritten: List[CellUpdate] = []
+        for item in chunk:
+            val = item.value
+            if isinstance(val, str) and val and val[0] in ("+", "-", "="):
+                has_formula_prefix = True
+                rewritten.append(CellUpdate(row=item.row, col=item.col, value=f"'{val}"))
+            else:
+                rewritten.append(item)
+        return rewritten if has_formula_prefix else None
+
     def _write_cell_chunk_adaptive(
         self,
         sheet_name: str,
@@ -1354,8 +1426,9 @@ class TencentDocsSheetDBSession:
         chunk: Sequence[CellUpdate],
         *,
         activated_once: bool = False,
+        quoted_retried: bool = False,
     ) -> SheetMutationResult:
-        """下发单元格分片；遇远端引擎异常（如数字错误码/大包拒绝）自动激活页签重试并二分拆批降级。"""
+        """下发单元格分片；遇远端引擎异常（公式符拦截/大包拒绝）先整批转义纯文本重试，必要时二分拆批降级。"""
         res = self._dispatch_range_values(sheet_name, sheet_id, chunk)
         if res.ok:
             return res
@@ -1382,6 +1455,23 @@ class TencentDocsSheetDBSession:
                 return retry_res
             res = retry_res
 
+        if len(chunk) > 1 and not quoted_retried:
+            quoted_chunk = self._build_formula_prefixed_text_chunk(chunk)
+            if quoted_chunk is not None:
+                quoted_res = self._dispatch_range_values(sheet_name, sheet_id, quoted_chunk)
+                if quoted_res.ok:
+                    return SheetMutationResult(
+                        ok=True,
+                        operation="batch_set_cells",
+                        sheet_name=sheet_name,
+                        elapsed_ms=round(quoted_res.elapsed_ms, 2),
+                        verified=True,
+                        details={"updated_cells": len(chunk), "quoted_formula_prefix": True},
+                    )
+                if quoted_res.details.get("ok") is False:
+                    return quoted_res
+                quoted_retried = True
+
         if len(chunk) > 1:
             mid = len(chunk) // 2
             logger.warning(
@@ -1397,6 +1487,7 @@ class TencentDocsSheetDBSession:
                 sheet_id,
                 chunk[:mid],
                 activated_once=True,
+                quoted_retried=False,
             )
             if not left.ok:
                 return left
@@ -1407,6 +1498,7 @@ class TencentDocsSheetDBSession:
                 sheet_id,
                 chunk[mid:],
                 activated_once=True,
+                quoted_retried=False,
             )
             if not right.ok:
                 return right
@@ -2018,7 +2110,7 @@ class TencentDocsSheetDBSession:
                 wait_load = getattr(page, "wait_for_load_state", None)
                 if callable(wait_load):
                     try:
-                        wait_load("networkidle", timeout=5000)
+                        wait_load("networkidle", timeout=8000)
                     except Exception as exc:
                         logger.debug("等待保存期网络静默忽略异常: %s", exc)
                 return {

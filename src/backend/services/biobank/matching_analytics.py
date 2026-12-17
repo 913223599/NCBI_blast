@@ -149,9 +149,22 @@ def format_compact_grade(
 _COMPACT_FLAGS_RE = re.compile(r"^(.*?)\(([^()]+)\)\s*$")
 
 
+_FULLWIDTH_GRADE_TRANS = str.maketrans(
+    {
+        "＋": "+",
+        "－": "-",
+        "—": "-",
+        "–": "-",
+        "（": "(",
+        "）": ")",
+        "，": ",",
+    }
+)
+
+
 def parse_compact_grade(raw_val: Any) -> Optional[Dict[str, Any]]:
-    """解析矩阵紧凑单元格文本（如 `++(H,T)` / `CL` / `-` / 数字评分），空白或非结果跳过。"""
-    text = "" if raw_val is None else str(raw_val).strip()
+    """解析矩阵紧凑单元格文本（如 `++(H,T)` / `CL` / `-` / 数字评分），兼容全角符号，空白或非结果跳过。"""
+    text = ("" if raw_val is None else str(raw_val).strip()).translate(_FULLWIDTH_GRADE_TRANS)
     if not text or text.upper() in {"NA", "N/A", "NULL", "NONE"}:
         return None
 

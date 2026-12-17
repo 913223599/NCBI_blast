@@ -653,6 +653,10 @@ def parse_xlsx_workbook_sheets_indexed(
         results: List[Tuple[SheetMeta, TabularDataset, List[int]]] = []
         for idx, sheet_name in enumerate(wb.sheetnames):
             ws = wb[sheet_name]
+            # 腾讯文档等在线表格导出的 .xlsx 常写入偏小的 <dimension> 元数据，read_only 下不重置会静默截断右侧列与底行
+            reset_dim = getattr(ws, "reset_dimensions", None)
+            if callable(reset_dim):
+                reset_dim()
             raw_rows: List[List[Any]] = []
             row_nums: List[int] = []
             for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):

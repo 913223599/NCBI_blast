@@ -660,10 +660,295 @@ def test_tencent_sheet_db_tall_rows_lazy_load_trigger() -> None:
                 return [] if self.tall_loaded else [r for r in rows if r >= 256]
             return {"found": True, "sheet_id": "s2", "is_active": True, "initialized": True}
 
-    session = object.__new__(TencentDocsSheetDBSession)
-    session._injected_page = None
+    sess = object.__new__(TencentDocsSheetDBSession)
+    sess._injected_page = None
     fake_page = _FakeTallPage()
-    session._page = fake_page
-    session._ensure_tall_rows_loaded(fake_page, "HJBV-汇总", actual_rows=469, max_rows=500)
+    session_page = fake_page
+    sess._page = session_page
+    sess._ensure_tall_rows_loaded(session_page, "HJBV-汇总", actual_rows=469, max_rows=500)
     assert len(fake_page.jumps) >= 1
     assert fake_page.tall_loaded is True
+
+
+def test_push_matching_rejects_unverified_or_unsaved_write_and_clears_panel_id(
+    tmp_path: Path,
+) -> None:
+    """保存失败或回读格内容校验不通过时，禁止返回 ok=True 或写入指纹，并在全局推送后清除旧 panel_id。"""
+    from src.backend.services.biobank.matching_sheet_sync import (
+        MATCHING_SUMMARY_HEADERS,
+        push_matching_to_remote,
+    )
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+
+    db_path = tmp_path / "strain.db"
+    pipeline = BiobankSyncPipeline(db_path=db_path, snapshots_dir=tmp_path / "snaps")
+    store = MatchingStore(db_path=db_path)
+    store.upsert_assays_batch(
+        [
+            {
+                "phage_sample_id": "p1",
+                "phage_name": "SMPS0001",
+                "host_strain_id": "h1",
+                "host_name": "SMBS0001",
+                "host_species": "肠道沙门氏菌",
+                "spot_grade": "CL",
+                "lysis_score": 5,
+                "assay_date": "2026-10-15",
+            }
+        ]
+    )
+    conn = pipeline.create_connector(
+        {
+            "id": "conn_fail_guard",
+            "plugin_id": "tencent_docs_browser",
+            "name": "验证未落盘拦截",
+            "target_type": "matching_assays",
+            "config": {"doc_url": "https://docs.qq.com/sheet/DExampleFail01"},
+            "mapping_profile": {"panel_id": "legacy_panel_x", "scope_mode": "panel"},
+        }
+    )
+
+    # 1. 内容静默写入损坏：表格行数与表头一致，但目标格实质变成了错误值/空值 -> _verify_pushed_groups 须逐格检出
+    class _SilentDropMatrixDB(_FakeRemoteMatrixSession):
+        def batch_set_cells(self, sheet_name: str, updates: List[Any], allow_overwrite: bool = True) -> Any:
+            res = super().batch_set_cells(sheet_name, updates, allow_overwrite=allow_overwrite)
+            if sheet_name == "SMBS-矩阵":
+                grid = self.sheets[sheet_name]["grid"]
+                if len(grid) > 1 and len(grid[1]) > 1:
+                    # 表行数、列数、表头均保持一致，但真实配型格掉成了 "-"
+                    grid[1][1] = "-"
+            return res
+
+    bad_content_db = _SilentDropMatrixDB(
+        [
+            {
+                "title": "SMBS-矩阵",
+                "grid": [["噬菌体 \\ 宿主菌", "SMBS0001"], ["SMPS0001", "+"]],
+            },
+            {
+                "title": "SMBS-汇总",
+                "grid": [
+                    list(MATCHING_SUMMARY_HEADERS),
+                    ["SMPS0001", "SMBS0001", "spot", "CL", "5", "", "1", "", "2026-10-15", ""],
+                ],
+            },
+        ]
+    )
+    res_bad_cell = push_matching_to_remote(
+        pipeline,
+        conn["id"],
+        force_overwrite=True,
+        session_factory=lambda *a, **k: bad_content_db,
+    )
+    assert res_bad_cell["ok"] is False
+    assert res_bad_cell["verified"] is False
+    assert pipeline.get_connector(conn["id"]).get("last_fingerprint") is None
+
+    # 2. wait_until_saved 明确报断网失败 -> 绝不能返回成功或更新指纹
+    class _SaveFailedDB(_FakeRemoteMatrixSession):
+        def wait_until_saved(self, timeout_sec: float = 15.0) -> Dict[str, Any]:
+            del timeout_sec
+            return {"saved": False, "network_error": True, "status_text": "保存失败，网络断开"}
+
+    save_fail_db = _SaveFailedDB(
+        [
+            {"title": "SMBS-矩阵", "grid": [["噬菌体 \\ 宿主菌", "SMBS0001"], ["SMPS0001", "+"]]},
+            {"title": "SMBS-汇总", "grid": [list(MATCHING_SUMMARY_HEADERS)]},
+        ]
+    )
+    res_save_fail = push_matching_to_remote(
+        pipeline,
+        conn["id"],
+        force_overwrite=True,
+        session_factory=lambda *a, **k: save_fail_db,
+    )
+    assert res_save_fail["ok"] is False
+    assert res_save_fail["verified"] is False
+    assert pipeline.get_connector(conn["id"]).get("last_fingerprint") is None
+
+    # 3. 修复完成后执行全库推送 -> verified=True 且必须清掉残留 mapping_profile["panel_id"]
+    healthy_db = _FakeRemoteMatrixSession([])
+    res_ok = push_matching_to_remote(
+        pipeline,
+        conn["id"],
+        force_overwrite=True,
+        session_factory=lambda *a, **k: healthy_db,
+    )
+    assert res_ok["ok"] is True
+    assert res_ok["verified"] is True
+    after_conn = pipeline.get_connector(conn["id"])
+    assert "panel_id" not in (after_conn.get("mapping_profile") or {})
+
+
+def test_push_matching_reads_and_clears_stale_tail_cols_beyond_40(tmp_path: Path) -> None:
+    """远端矩阵若存在超过 40 列的旧宿主尾列，读取与清理上限须对齐远端 col_count 而不被默认 40 列截断。"""
+    from src.backend.services.biobank.matching_sheet_sync import (
+        MATCHING_SUMMARY_HEADERS,
+        push_matching_to_remote,
+    )
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+
+    db_path = tmp_path / "strain.db"
+    pipeline = BiobankSyncPipeline(db_path=db_path, snapshots_dir=tmp_path / "snaps")
+    store = MatchingStore(db_path=db_path)
+    store.upsert_assays_batch(
+        [
+            {
+                "phage_sample_id": "p1",
+                "phage_name": "SMPS0001",
+                "host_strain_id": "h1",
+                "host_name": "SMBS0001",
+                "host_species": "肠道沙门氏菌",
+                "spot_grade": "+++",
+                "lysis_score": 4,
+                "assay_date": "2026-10-15",
+            }
+        ]
+    )
+    conn = pipeline.create_connector(
+        {
+            "id": "conn_wide_tail",
+            "plugin_id": "tencent_docs_browser",
+            "name": "宽尾列清理",
+            "target_type": "matching_assays",
+            "config": {"doc_url": "https://docs.qq.com/sheet/DExampleWideTail01"},
+        }
+    )
+
+    class _BoundedReadMatrixDB(_FakeRemoteMatrixSession):
+        def read_sheet_live(
+            self,
+            sheet_name: str,
+            *,
+            max_rows: Any = None,
+            max_cols: int = 40,
+            wait_stable: bool = False,
+        ) -> Dict[str, Any]:
+            del wait_stable
+            res = super().read_sheet_live(
+                sheet_name, max_rows=max_rows, max_cols=max_cols
+            )
+            # 模拟真实 read_sheet_live 按 max_cols 截断输出
+            cap = int(max_cols)
+            res["headers"] = list(res["headers"])[:cap]
+            res["formatted_grid"] = [list(r)[:cap] for r in res["formatted_grid"]]
+            res["raw_grid"] = [list(r)[:cap] for r in res["raw_grid"]]
+            res["non_empty_cols"] = min(int(res["non_empty_cols"]), cap)
+            res["used_cols"] = res["non_empty_cols"]
+            return res
+
+    # 远端矩阵第 45 列（索引 44）还有旧宿主尾列 SMBS0045
+    wide_headers = ["噬菌体 \\ 宿主菌", "SMBS0001"] + [f"SMBS9{i:03d}" for i in range(43)]
+    wide_row = ["SMPS0001", "'+++"] + ["+"] * 43
+    fake_db = _BoundedReadMatrixDB(
+        [
+            {"title": "SMBS-矩阵", "grid": [wide_headers, wide_row]},
+            {
+                "title": "SMBS-汇总",
+                "grid": [
+                    list(MATCHING_SUMMARY_HEADERS),
+                    ["SMPS0001", "SMBS0001", "spot", "+++", "4", "", "1", "", "2026-10-15", ""],
+                ],
+            },
+        ]
+    )
+    fake_db.sheets["SMBS-矩阵"]["col_count"] = 60
+
+    res = push_matching_to_remote(
+        pipeline,
+        conn["id"],
+        force_overwrite=True,
+        session_factory=lambda *a, **k: fake_db,
+    )
+    assert res["ok"] is True
+    assert res["verified"] is True
+    # 必须清掉了第 44 列以前的 43 个僵尸尾列，而未被 40 列上限漏掉
+    assert any(c[0] == "SMBS-矩阵" and c[3] == 2 and c[4] >= 44 for c in fake_db.clear_calls)
+    # 远端 `'+++` 等价于本地 `+++`，不能重复覆盖写格
+    matrix_writes = [cnt for name, cnt in fake_db.write_calls if name == "SMBS-矩阵"]
+    assert sum(matrix_writes) == 0
+
+
+def test_matrix_pull_ignores_col_placeholder_parses_fullwidth_grades_and_merges_unlinked_pair(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """矩阵拉取须跳过 Col_xx 空白合成列、兼容全角加减号，并在本地存在未关联宿主行时合并全部共识候选。"""
+    from src.backend.services.biobank.connectors.base import SheetMeta, TabularDataset
+    from src.backend.services.biobank.connectors.tencent_docs_browser import TencentDocsBrowserConnector
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path=db_path).save_records_batch(
+        [
+            {"id": "rec_p1", "sampleCode": "SMPS0001", "sampleType": "Phage", "name": "SMPS0001"},
+            {"id": "rec_h1", "sampleCode": "SMBS0001", "sampleType": "Bacteria", "name": "SMBS0001"},
+            {"id": "rec_h2", "sampleCode": "SMBS0002", "sampleType": "Bacteria", "name": "SMBS0002"},
+        ]
+    )
+
+    store = MatchingStore(db_path=db_path)
+    # 先写入一条已绑定 host_strain_id 的旧记录，及一条同配对但缺失 host_strain_id 的较新共识记录
+    store.upsert_assays_batch(
+        [
+            {
+                "phage_sample_id": "rec_p1",
+                "phage_name": "SMPS0001",
+                "host_strain_id": "rec_h1",
+                "host_name": "SMBS0001",
+                "spot_grade": "+",
+                "lysis_score": 2,
+                "assay_date": "2026-10-01",
+            },
+            {
+                "phage_sample_id": "rec_p1",
+                "phage_name": "SMPS0001",
+                "host_strain_id": None,
+                "host_name": "SMBS0001",
+                "spot_grade": "++",
+                "lysis_score": 3,
+                "assay_date": "2026-10-10",
+            },
+        ]
+    )
+
+    pipeline = BiobankSyncPipeline(db_path=db_path, snapshots_dir=tmp_path / "snaps")
+    conn = pipeline.create_connector(
+        {
+            "plugin_id": "tencent_docs_browser",
+            "name": "矩阵容错拉取",
+            "target_type": "matching_assays",
+            "config": {"doc_url": "https://docs.qq.com/sheet/DExampleMatrixPull01"},
+        }
+    )
+
+    # 矩阵含全角符号 ＋＋ / －，且右侧第 4 列为无表头空列产生的 Col_4 杂值
+    headers = ["噬菌体 \\ 宿主菌", "SMBS0001", "SMBS0002", "Col_4"]
+    rows = [["SMPS0001", "＋＋", "－", "+"]]
+    monkeypatch.setattr(
+        TencentDocsBrowserConnector,
+        "_export_sheets_with_browser",
+        lambda self, cfg, force_refresh=False: [
+            (
+                SheetMeta(sheet_id="SMBS-矩阵", title="SMBS-矩阵", row_count=2, col_count=4),
+                TabularDataset(headers=headers, rows=rows, source_label="SMBS-矩阵"),
+            )
+        ],
+    )
+
+    commit_res = pipeline.commit_sync(conn["id"], sheet_id="__all_matching_sheets__", skip_unchanged_rows=True)
+    # SMBS0001 已是 ++ (最新日期 2026-10-10 合并后共识匹配，不应因缺 host_strain_id 误判成旧 + 或重复插入)
+    # Col_4 绝不可当成宿主菌入库！仅新增 SMBS0002（全角 － -> "-"）
+    assays = store.list_assays()
+    hosts = {a["host_name"] for a in assays}
+    assert "Col_4" not in hosts
+    assert hosts == {"SMBS0001", "SMBS0002"}
+    h2_row = next(a for a in assays if a["host_name"] == "SMBS0002")
+    assert h2_row["spot_grade"] == "-"
+    assert h2_row["lysis_score"] == 0
+    assert commit_res["inserted_count"] == 1
+

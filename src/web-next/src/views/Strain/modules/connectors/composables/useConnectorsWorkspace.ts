@@ -405,6 +405,13 @@ export function useConnectorsWorkspace() {
         return
       }
       await Promise.all([loadConnectors(), loadSyncRuns()])
+      if (res.verified === false) {
+        appStore.showNotification(
+          `推送已完成写入但远端核验未通过：${res.message || '请检查在线表保存状态后重新推送'}`,
+          'warning'
+        )
+        return
+      }
       appStore.showNotification(res.message || '已将配型矩阵与汇总推送至在线表格', 'success')
     } finally {
       pushingConnectorId.value = ''

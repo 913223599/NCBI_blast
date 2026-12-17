@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 70 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 71 份子文档）。
 
 ## 目录结构
 
@@ -109,6 +109,7 @@ docs/
 - [troubleshooting/remote_log_diagnostics_and_fixes_record.md](troubleshooting/remote_log_diagnostics_and_fixes_record.md) — 远端运行日志诊断与批量修复记录
 - [troubleshooting/system_monitor_metrics_fix_record.md](troubleshooting/system_monitor_metrics_fix_record.md) — 系统硬件监控指标采集修复记录
 - [troubleshooting/electron_renderer_sandbox_low_integrity_fix.md](troubleshooting/electron_renderer_sandbox_low_integrity_fix.md) — Electron 35 渲染进程沙盒崩溃（0x80000003）与端口探测误报排查修复记录
+- [troubleshooting/matching_tencent_docs_sync_fix_record.md](troubleshooting/matching_tencent_docs_sync_fix_record.md) — 腾讯文档配型谱推送核验、拉取截断与双机差异诊断修复记录
 
 ## 5. 历史专项归档 (`archive/`)
 

@@ -1252,3 +1252,96 @@ def test_merge_mixed_bacteria_and_phage_sheets_preserves_sample_types_and_column
     assert p2["metadata"]["growthTemp"] == "30"
 
 
+def test_parse_xlsx_ignores_stale_xml_dimension_truncation(tmp_path: Path) -> None:
+    """即使腾讯文档导出的 .xlsx <dimension> 标签小于真实列/行范围，解析器仍须完整读取超出列与行。"""
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    from src.backend.services.biobank.connectors.tencent_docs_browser import (
+        parse_xlsx_workbook_sheets_indexed,
+    )
+
+    headers = [
+        "噬菌体编号",
+        "宿主菌编号",
+        "测定方法",
+        "点滴等级",
+        "裂解评分",
+        "表型标记",
+        "测定次数",
+        "复测提示",
+        "最近测定日期",
+        "扩展指标与备注",
+    ]
+    data_row = ["SMPS0001", "SMBS0001", "spot", "CL", "5", "", "1", "", "2026-12-17", "第10列真实数据"]
+
+    def _col_ref(idx: int) -> str:
+        res = ""
+        n = idx + 1
+        while n > 0:
+            n, rem = divmod(n - 1, 26)
+            res = chr(65 + rem) + res
+        return res
+
+    rows_xml: list[str] = []
+    for r_idx, row in enumerate((headers, data_row), start=1):
+        cells = "".join(
+            f'<c r="{_col_ref(c_idx)}{r_idx}" t="inlineStr"><is><t>{escape(val)}</t></is></c>'
+            for c_idx, val in enumerate(row)
+            if val != ""
+        )
+        rows_xml.append(f'<row r="{r_idx}">{cells}</row>')
+
+    # 故意写出偏小的 <dimension ref="I2"/>（仅 9 列），模拟腾讯文档实际导出截断 Bug
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<dimension ref="I2"/>'
+        f'<sheetData>{"".join(rows_xml)}</sheetData>'
+        "</worksheet>"
+    )
+    xlsx_path = tmp_path / "stale_dimension.xlsx"
+    with zipfile.ZipFile(xlsx_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            "</Types>",
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="SMBS-汇总" sheetId="1" r:id="rId1"/></sheets>'
+            "</workbook>",
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+
+    parsed = parse_xlsx_workbook_sheets_indexed(xlsx_path)
+    assert len(parsed) == 1
+    meta, dataset, _ = parsed[0]
+    assert meta.col_count == 10
+    assert dataset.headers[-1] == "扩展指标与备注"
+    assert dataset.rows[0][-1] == "第10列真实数据"
+
+
+

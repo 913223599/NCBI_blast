@@ -1048,4 +1048,41 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
     const pending = workflowBus.peek('studio_host_matrix')
     expect(pending?.metadata?.panelDescription).toBe('补充 2026Q4 临床复测备注')
   })
+
+  it('11. 在线同步条当推送返回 verified=false 时绝不弹出绿色成功提示', async () => {
+    const { useAppStore } = await import('../../../stores/app')
+    setupPopulatedMocks()
+    mockListBiobankConnectors.mockResolvedValue({
+      connectors: [
+        {
+          id: 'conn_match_unverified',
+          name: '腾讯文档配型谱',
+          plugin_id: 'tencent_docs_browser',
+          target_type: 'matching_assays',
+          enabled: true,
+          auto_sync_sheet_id: '__all_matching_sheets__',
+          last_sync_at: '2026-12-07T06:00:00Z',
+        },
+      ],
+    })
+    mockPushMatchingToConnector.mockResolvedValueOnce({
+      ok: true,
+      verified: false,
+      message: '回读未通过核验',
+    })
+
+    const wrapper = mount(MatchingModule)
+    await flushPromises()
+    const appStore = useAppStore()
+    const notifySpy = vi.spyOn(appStore, 'showNotification')
+
+    await wrapper.find('[data-testid="toggle-online-sync-btn"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="push-matching-remote-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(notifySpy).toHaveBeenCalled()
+    expect(notifySpy).not.toHaveBeenCalledWith(expect.any(String), 'success')
+    expect(notifySpy).toHaveBeenCalledWith(expect.stringContaining('核验'), 'warning')
+  })
 })
