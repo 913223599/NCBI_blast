@@ -81,7 +81,7 @@ class GenomeMapRenderRequest(BaseModel):
     use_demo: bool = False
     gc_window: int = Field(default=0, ge=0, le=5000)
     show_labels: bool = True
-    max_labels: int = Field(default=28, ge=6, le=60)
+    max_labels: int = Field(default=28, ge=6, le=120)
     show_gc_content: bool = True
     show_gc_skew: bool = True
     palette: StudioPaletteType = "nature"

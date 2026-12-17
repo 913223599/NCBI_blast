@@ -177,17 +177,19 @@ def _draw_circular_map(genome: ParsedGenomeInput, req: GenomeMapRenderRequest) -
     if req.show_labels:
         picks = _select_key_labels(genome.features, g_len, req.max_labels)
         raw_degs = [bp_to_deg(mid) for mid, _, _ in picks]
-        # 按 360 度圆周角度排斥避让（逆时针顺序）
+        # 按 360 度圆周角度排斥避让（高密度标注时自适应收窄最小角距，避免越过一整圈错位挤压）
+        min_deg_gap = min(7.5, 340.0 / max(1, len(picks)))
         degs_ordered = list(raw_degs)
         for _ in range(32):
             for idx in range(len(degs_ordered) - 1):
                 diff = degs_ordered[idx] - degs_ordered[idx + 1]
-                if diff < 7.5:
-                    shift = (7.5 - diff) * 0.5
+                if diff < min_deg_gap:
+                    shift = (min_deg_gap - diff) * 0.5
                     degs_ordered[idx] += shift
                     degs_ordered[idx + 1] -= shift
         r_anchor = r_plus + w_cds + 0.01
         r_label = r_plus + w_cds + 0.14
+        label_fontsize = 5.2 if len(picks) > 60 else (5.8 if len(picks) > 40 else 6.4)
         for (mid, lbl_txt, lbl_col), d_out in zip(picks, degs_ordered, strict=True):
             a_true = math.radians(bp_to_deg(mid))
             a_out = math.radians(d_out)
@@ -207,7 +209,7 @@ def _draw_circular_map(genome: ParsedGenomeInput, req: GenomeMapRenderRequest) -
                 (r_label + 0.02) * math.cos(a_out),
                 (r_label + 0.02) * math.sin(a_out),
                 lbl_txt,
-                fontsize=6.4,
+                fontsize=label_fontsize,
                 color=lbl_col if lbl_col != "#eeca3b" else "#854d0e",
                 fontweight="bold",
                 rotation=rot,

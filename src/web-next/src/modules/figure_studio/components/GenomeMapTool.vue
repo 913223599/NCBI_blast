@@ -7,6 +7,11 @@ import { useWorkflowBusStore } from '../../../stores/workflowBus'
 import { createLogger } from '../../../utils/logger'
 import { studioApi } from '../api/studioApi'
 import type { StudioAnnotationSourceItem, StudioPaletteType, StudioRenderResponse } from '../types/studio'
+import {
+  GENOME_MAP_MAX_LABELS_MAX,
+  GENOME_MAP_MAX_LABELS_MIN,
+  validateMaxLabelsInput,
+} from '../utils/genomeMapValidation'
 import StudioPreviewStage from './StudioPreviewStage.vue'
 
 interface GenomeTrackEntry {
@@ -259,6 +264,17 @@ function handleGbkUpload(ev: Event): void {
 async function handleRender(forceDemo = false): Promise<void> {
   if (loading.value) return
   if (!forceDemo && !hasValidInput.value) return
+  const maxLabelsCheck = validateMaxLabelsInput(maxLabels.value)
+  if (!maxLabelsCheck.valid) {
+    appStore.showNotification(
+      t('studio.genome.max_labels_range_error', {
+        min: GENOME_MAP_MAX_LABELS_MIN,
+        max: GENOME_MAP_MAX_LABELS_MAX,
+      }),
+      'warning'
+    )
+    return
+  }
   loading.value = true
   try {
     renderResult.value = await studioApi.renderGenomeMap({
@@ -269,7 +285,7 @@ async function handleRender(forceDemo = false): Promise<void> {
       use_demo: forceDemo,
       gc_window: 0,
       show_labels: showLabels.value,
-      max_labels: maxLabels.value,
+      max_labels: maxLabelsCheck.value,
       show_gc_content: showGcContent.value,
       show_gc_skew: showGcSkew.value,
       palette: palette.value,
@@ -398,7 +414,14 @@ onActivated(() => {
       <div class="form-row">
         <div class="field">
           <label>{{ t('studio.genome.max_labels') }}</label>
-          <input type="number" v-model.number="maxLabels" min="6" max="60" class="neo-input" />
+          <input
+            type="number"
+            v-model.number="maxLabels"
+            :min="GENOME_MAP_MAX_LABELS_MIN"
+            :max="GENOME_MAP_MAX_LABELS_MAX"
+            step="1"
+            class="neo-input"
+          />
         </div>
         <div class="field">
           <label>{{ t('studio.common.dpi') }}</label>

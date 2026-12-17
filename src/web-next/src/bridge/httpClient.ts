@@ -73,12 +73,60 @@ function createAbortContext(options?: ApiRequestOptions): {
   }
 }
 
+const VALIDATION_LOC_PREFIXES = new Set(['body', 'query', 'path', 'header', 'cookie'])
+
+function formatValidationEntry(entry: unknown): string {
+  if (typeof entry === 'string') return entry.trim()
+  if (!entry || typeof entry !== 'object') return String(entry ?? '').trim()
+
+  const record = entry as Record<string, unknown>
+  const locArr = Array.isArray(record.loc)
+    ? record.loc.map((part) => String(part ?? '')).filter((part) => part && !VALIDATION_LOC_PREFIXES.has(part))
+    : []
+  const fieldPath = locArr.join('.')
+  const msg = formatHttpErrorDetail(record.msg ?? record.message ?? record.detail ?? record.error)
+
+  if (fieldPath && msg) return `${fieldPath}: ${msg}`
+  if (msg) return msg
+  try {
+    return JSON.stringify(record)
+  } catch {
+    return ''
+  }
+}
+
+export function formatHttpErrorDetail(raw: unknown): string {
+  if (raw === null || raw === undefined) return ''
+  if (typeof raw === 'string') return raw.trim()
+  if (Array.isArray(raw)) {
+    const formatted = raw.slice(0, 3).map(formatValidationEntry).filter(Boolean)
+    if (raw.length > 3 && formatted.length > 0) {
+      formatted.push(`等 ${raw.length} 项校验错误`)
+    }
+    return formatted.join('; ')
+  }
+  if (typeof raw === 'object') {
+    const record = raw as Record<string, unknown>
+    const nested = record.detail ?? record.message ?? record.msg ?? record.error
+    if (nested !== undefined && nested !== raw) {
+      const text = formatHttpErrorDetail(nested)
+      if (text) return text
+    }
+    try {
+      return JSON.stringify(record)
+    } catch {
+      return ''
+    }
+  }
+  return String(raw).trim()
+}
+
 async function extractHttpErrorDetail(response: Response): Promise<string> {
   try {
     const ct = response.headers?.get?.('content-type') || ''
     if (ct.includes('application/json')) {
       const errJson = (await response.json()) as Record<string, unknown>
-      return String(errJson?.detail || errJson?.error || errJson?.message || '').trim()
+      return formatHttpErrorDetail(errJson?.detail ?? errJson?.error ?? errJson?.message)
     }
     if (typeof response.text === 'function') {
       return (await response.text()).trim()

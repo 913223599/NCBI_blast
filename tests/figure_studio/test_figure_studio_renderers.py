@@ -536,3 +536,70 @@ def test_figure_studio_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     r_hist = client.get("/api/figure-studio/history")
     assert r_hist.status_code == 200
     assert any(item["render_id"] == render_id for item in r_hist.json()["items"])
+
+
+def test_genome_map_high_max_labels_and_validation_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.backend.routes.figure_studio import router
+    from src.figure_studio import data_bridge
+
+    monkeypatch.setattr(data_bridge, "get_studio_root_dir", lambda: tmp_path / "figure_studio")
+    app = FastAPI()
+    app.include_router(router)
+    client = TestClient(app)
+
+    # 构造含 100 个关键功能蛋白的密集噬菌体 GenBank 输入，验证 max_labels=99 正常出图
+    seq = ("ATGAAATTTGGGCCCAAATTTGGGCCC" * 2400)[:64800]  # 64,800 bp
+    cds_blocks = []
+    for idx in range(100):
+        st = 100 + idx * 600
+        en = st + 450
+        cds_blocks.append(
+            f"     CDS             {st}..{en}\n"
+            f'                     /locus_tag="PHG_{idx + 1:03d}"\n'
+            f'                     /product="tail fiber protein {idx + 1}"'
+        )
+    origin_lines = [
+        f"{pos + 1:>9} {seq[pos : pos + 60]}"
+        for pos in range(0, len(seq), 60)
+    ]
+    gbk_text = "\n".join(
+        [
+            f"LOCUS       Dense_Phage_99        {len(seq)} bp    DNA     circular PHG 01-DEC-2026",
+            "FEATURES             Location/Qualifiers",
+            *cds_blocks,
+            "ORIGIN",
+            *origin_lines,
+            "//",
+        ]
+    )
+
+    r_ok = client.post(
+        "/api/figure-studio/render/genome-map",
+        json={
+            "mode": "circular",
+            "gbk_content": gbk_text,
+            "max_labels": 99,
+            "formats": ["svg", "png"],
+            "dpi": 120,
+        },
+    )
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert len(body["figures"]) == 2
+
+    # 超过 120 或低于 6 仍须被 FastAPI/Pydantic 拦截返回 422
+    for invalid_val in (5, 121):
+        r_bad = client.post(
+            "/api/figure-studio/render/genome-map",
+            json={
+                "mode": "circular",
+                "use_demo": True,
+                "max_labels": invalid_val,
+                "formats": ["svg"],
+                "dpi": 120,
+            },
+        )
+        assert r_bad.status_code == 422
+
