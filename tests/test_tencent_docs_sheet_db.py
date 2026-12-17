@@ -3846,6 +3846,10 @@ def test_read_sheet_live_strips_quote_prefix_and_resilient_tall_wide_lazy_load(
             return _GapTallLocator(self)
 
         def evaluate(self, js: str, arg: Any = None) -> Any:
+            if "__probeBehaviorApi" in js:
+                return {"ready": True, "has_app": True, "has_workbook": True, "has_behavior_api": True}
+            if ".tab-bar-item-title" in js:
+                return False
             if "needs_tall_load" in js or "probeRows" in js:
                 rows = list((arg or {}).get("probeRows") or [])
                 return [r for r in rows if r not in self.loaded_blocks]
@@ -3857,6 +3861,247 @@ def test_read_sheet_live_strips_quote_prefix_and_resilient_tall_wide_lazy_load(
     sess._page = gap_page
     sess._ensure_tall_rows_loaded(gap_page, "HJBV-汇总", actual_rows=900, max_rows=900)
     assert 512 in gap_page.loaded_blocks
+
+
+def test_wait_until_saved_waits_for_ws_quiet_and_beforeunload_on_silent_ui(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """现代企业版状态栏无可见保存文字时，若仍有 WebSocket OT 帧活跃或 beforeunload 脏标记，wait_until_saved 绝不可 1.2s 提前返回 saved=True。"""
+    import time as time_mod
+
+    clock = [100.0]
+    monkeypatch.setattr(time_mod, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time_mod, "sleep", lambda s: clock.__setitem__(0, clock[0] + float(s)))
+
+    class _FakeWS:
+        def __init__(self) -> None:
+            self.handlers: Dict[str, List[Any]] = {}
+
+        def on(self, event: str, fn: Any) -> None:
+            self.handlers.setdefault(event, []).append(fn)
+
+        def emit_sent(self) -> None:
+            for fn in self.handlers.get("framesent", []):
+                fn(b'{"op":"set"}')
+
+    class _SilentEnterprisePage:
+        def __init__(self) -> None:
+            self.handlers: Dict[str, List[Any]] = {}
+            self.ws = _FakeWS()
+            self.poll_count = 0
+            self.networkidle_calls = 0
+
+        def on(self, event: str, fn: Any) -> None:
+            self.handlers.setdefault(event, []).append(fn)
+
+        def emit_ws(self) -> None:
+            for fn in self.handlers.get("websocket", []):
+                fn(self.ws)
+
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            del arg
+            if "onbeforeunload" in js or "__probeDirtyBeforeUnload" in js:
+                # 前 5 轮仍有未保存变更提示，第 6 轮起清空
+                return "存在未保存的更改" if self.poll_count < 5 else None
+            # 模拟页面无可见 #status-tips-content 文案
+            return ""
+
+        def wait_for_load_state(self, state: str, timeout: int = 5000) -> None:
+            del state, timeout
+            self.networkidle_calls += 1
+
+    fake_page = _SilentEnterprisePage()
+    sess = TencentDocsSheetDBSession({"doc_url": "https://docs.qq.com/sheet/DExampleSilent01"})
+    sess._page = fake_page
+    sess._attach_network_monitors(fake_page)
+    fake_page.emit_ws()
+
+    # 假设写入结束时间在 100.0，但在 102.0s 之前仍有 WebSocket OT 发送帧，且前 5 次轮询 beforeunload 返回脏提示
+    sess._mutation_dispatched_at = 100.0
+    clock[0] = 102.0  # 已经超过旧逻辑 1.2s 的 settle_min_at
+
+    orig_read_tip = sess._read_status_tip_fast
+
+    def _stepped_read_tip(page: Any) -> str:
+        fake_page.poll_count += 1
+        if fake_page.poll_count <= 3:
+            fake_page.ws.emit_sent()
+        return orig_read_tip(page)
+
+    monkeypatch.setattr(sess, "_read_status_tip_fast", _stepped_read_tip)
+
+    res = sess.wait_until_saved(timeout_sec=15.0)
+    assert res["saved"] is True
+    assert fake_page.poll_count >= 5
+    # 自最后一次 WS 发包之后必须再静默等待至少 1.8s 以上才可确认
+    assert clock[0] >= 104.0
+
+
+def test_lazy_load_fallback_to_js_scroll_and_batch_set_activates_target_sheet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """当名称框 input.bar-label 失效时须降级至 JS 选区/滚动接口继续加载宽/长分片；写操作前在真实页签须切为激活状态。"""
+    import time as time_mod
+
+    monkeypatch.setattr(time_mod, "sleep", lambda _s: None)
+
+    class _NoBarLabelPage(_FakeExtendedWriterPage):
+        def __init__(self, sheets: Dict[str, Dict[str, Any]]) -> None:
+            super().__init__(sheets)
+            self.active_sheet_id = "s_1"
+            self.activated_ids: List[str] = []
+            self.js_scrolled_to: list[tuple[int, int]] = []
+            self.tall_loaded = False
+
+        def locator(self, selector: str) -> Any:
+            del selector
+
+            class _FailingLoc:
+                first = None
+
+                def __init__(self) -> None:
+                    self.first = self
+
+                def click(self, timeout: int = 3000) -> None:
+                    del timeout
+                    raise TimeoutError("input.bar-label not found")
+
+            return _FailingLoc()
+
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            if "__probeBehaviorApi" in js:
+                return {"ready": True, "has_app": True, "has_workbook": True, "has_behavior_api": True}
+            if ".tab-bar-item-title" in js:
+                return False
+            if "needs_tall_load" in js or "probeRows" in js:
+                rows = list((arg or {}).get("probeRows") or [])
+                return [] if self.tall_loaded else [r for r in rows if r >= 256]
+            if "__scrollToLazyCell" in js and isinstance(arg, dict):
+                self.js_scrolled_to.append((int(arg.get("row", 0)), int(arg.get("col", 0))))
+                if int(arg.get("row", 0)) >= 256:
+                    self.tall_loaded = True
+                return True
+            if "getIsInitialized" in js and isinstance(arg, dict):
+                target = next((s for s in self.sheets.values() if s["title"] == arg.get("sheetName")), None)
+                if not target:
+                    return {"found": False}
+                return {
+                    "found": True,
+                    "sheet_id": target["sheet_id"],
+                    "is_active": self.active_sheet_id == target["sheet_id"],
+                    "initialized": True,
+                }
+            if "setActiveSheet" in js and isinstance(arg, dict) and arg.get("sheetId"):
+                self.active_sheet_id = str(arg["sheetId"])
+                self.activated_ids.append(self.active_sheet_id)
+                return True
+            return super().evaluate(js, arg)
+
+    fake_page = _NoBarLabelPage(
+        {
+            "s_1": {"sheet_id": "s_1", "title": "HJBV-矩阵", "index": 0, "row_count": 100, "col_count": 40, "cells": {}},
+            "s_2": {"sheet_id": "s_2", "title": "HJBV-汇总", "index": 1, "row_count": 600, "col_count": 15, "cells": {}},
+        }
+    )
+    sess = TencentDocsSheetDBSession(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleFallback01"},
+        allowed_sheet_names={"HJBV-矩阵", "HJBV-汇总"},
+    )
+    sess._injected_page = None
+    sess._page = fake_page
+
+    # 1. 名称框不存在时仍能通过 JS 滚动降级加载 >256 行分片
+    sess._ensure_tall_rows_loaded(fake_page, "HJBV-汇总", actual_rows=600, max_rows=600)
+    assert fake_page.tall_loaded is True
+    assert fake_page.js_scrolled_to
+
+    # 2. 对非当前激活页签 HJBV-汇总 执行 batch_set_cells 时，必须先将该页签激活为当前工作表
+    fake_page.active_sheet_id = "s_1"
+    res = sess.batch_set_cells("HJBV-汇总", [CellUpdate(row=1, col=0, value="SMPS0001")])
+    assert res.ok is True
+    assert fake_page.active_sheet_id == "s_2"
+    assert "s_2" in fake_page.activated_ids
+
+
+def test_clear_range_large_fallback_chunks_by_200_and_incomplete_lazy_load_marks_truncated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """无 GridRangeCtor 时大范围 clear_range 须分批清零而不一次打爆 setRangeValue；懒加载跳转完全失效须标记 truncated=True。"""
+    import time as time_mod
+
+    monkeypatch.setattr(time_mod, "sleep", lambda _s: None)
+
+    class _ClearFallbackPage(_FakeExtendedWriterPage):
+        def __init__(self, sheets: Dict[str, Dict[str, Any]]) -> None:
+            super().__init__(sheets)
+            self.range_batch_sizes: list[int] = []
+
+        def locator(self, selector: str) -> Any:
+            del selector
+
+            class _DeadLoc:
+                first = None
+
+                def __init__(self) -> None:
+                    self.first = self
+
+                def click(self, timeout: int = 3000) -> None:
+                    del timeout
+                    raise TimeoutError("no bar")
+
+            return _DeadLoc()
+
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            if "__probeBehaviorApi" in js:
+                return {"ready": True, "has_app": True, "has_workbook": True, "has_behavior_api": True}
+            if ".tab-bar-item-title" in js:
+                return False
+            if "getIsInitialized" in js and isinstance(arg, dict):
+                target = next((s for s in self.sheets.values() if s["title"] == arg.get("sheetName")), None)
+                return {"found": True, "sheet_id": target["sheet_id"], "is_active": True, "initialized": True} if target else {"found": False}
+            if "largeFallbackChunk" in js:
+                return {"ok": True, "needs_chunked_clear": True}
+            if "api.setRangeValue" in js and isinstance(arg, dict) and "rangeValues" in arg:
+                self.range_batch_sizes.append(len(arg["rangeValues"]))
+            if "needs_tall_load" in js:
+                return [256]
+            if "__scrollToLazyCell" in js:
+                return False
+            return super().evaluate(js, arg)
+
+    fake_page = _ClearFallbackPage(
+        {
+            "s_big": {
+                "sheet_id": "s_big",
+                "title": "HJBV-汇总",
+                "index": 0,
+                "row_count": 800,
+                "col_count": 20,
+                "cells": {(r, c): f"V{r}_{c}" for r in range(30) for c in range(10)},
+            }
+        }
+    )
+    sess = TencentDocsSheetDBSession(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleClearChunk01"},
+        allowed_sheet_names={"HJBV-汇总"},
+    )
+    sess._injected_page = None
+    sess._page = fake_page
+
+    # 1. 清除 30*10=300 格，无 GridRangeCtor 时必须切分成 <= 200 格分批执行
+    clr_res = sess.clear_range("HJBV-汇总", 0, 29, 0, 9)
+    assert clr_res.ok is True
+    assert clr_res.details.get("method") == "chunked_batch_null"
+    assert len(fake_page.range_batch_sizes) == 2
+    assert max(fake_page.range_batch_sizes) <= 200
+    assert len(fake_page.sheets["s_big"]["cells"]) == 0
+
+    # 2. 懒加载跳转彻底失败时 read_sheet_live 绝不可返回 truncated=False
+    fake_page.sheets["s_big"]["cells"] = {(0, 0): "H1", (1, 0): "V1"}
+    live = sess.read_sheet_live("HJBV-汇总", max_rows=800, max_cols=20)
+    assert live["truncated"] is True
+
+
 
 
 

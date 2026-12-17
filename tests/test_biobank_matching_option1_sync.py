@@ -958,3 +958,131 @@ def test_matrix_pull_ignores_col_placeholder_parses_fullwidth_grades_and_merges_
     assert h2_row["lysis_score"] == 0
     assert commit_res["inserted_count"] == 1
 
+
+def test_push_matching_catches_in_memory_only_drop_after_reload_verification(tmp_path: Path) -> None:
+    """即使同一页面内假装写完且内存回读匹配，但服务端刷新重载后发现实存缺失，必须拦截并报 verified=False 且不写指纹。"""
+    from src.backend.services.biobank.matching_sheet_sync import (
+        MATCHING_SUMMARY_HEADERS,
+        push_matching_to_remote,
+    )
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+
+    db_path = tmp_path / "strain.db"
+    pipeline = BiobankSyncPipeline(db_path=db_path, snapshots_dir=tmp_path / "snaps")
+    store = MatchingStore(db_path=db_path)
+    store.upsert_assays_batch(
+        [
+            {
+                "phage_sample_id": "p1",
+                "phage_name": "SMPS0001",
+                "host_strain_id": "h1",
+                "host_name": "SMBS0001",
+                "host_species": "肠道沙门氏菌",
+                "spot_grade": "CL",
+                "lysis_score": 5,
+                "assay_date": "2026-10-15",
+            },
+            {
+                "phage_sample_id": "p2",
+                "phage_name": "SMPS0002",
+                "host_strain_id": "h1",
+                "host_name": "SMBS0001",
+                "host_species": "肠道沙门氏菌",
+                "spot_grade": "+++",
+                "lysis_score": 4,
+                "assay_date": "2026-10-16",
+            },
+        ]
+    )
+    conn = pipeline.create_connector(
+        {
+            "id": "conn_reload_catch",
+            "plugin_id": "tencent_docs_browser",
+            "name": "模拟服务端OT丢包捕获",
+            "target_type": "matching_assays",
+            "config": {"doc_url": "https://docs.qq.com/sheet/DExampleReloadCatch01"},
+        }
+    )
+
+    class _ServerDroppingSession(_FakeRemoteMatrixSession):
+        def __init__(self, initial_sheets: List[Dict[str, Any]]) -> None:
+            super().__init__(initial_sheets)
+            self.reloaded = False
+
+        def reload_for_server_verification(self) -> bool:
+            self.reloaded = True
+            # 模拟页面本地内存明明写上了 2 行汇总，但刷新重载服务端后发现第 2 行汇总没落盘（被早关砍掉）
+            summary_grid = self.sheets["SMBS-汇总"]["grid"]
+            if len(summary_grid) > 2:
+                self.sheets["SMBS-汇总"]["grid"] = summary_grid[:2]
+            return True
+
+    fake_db = _ServerDroppingSession(
+        [
+            {"title": "SMBS-矩阵", "grid": [["噬菌体 \\ 宿主菌", "SMBS0001"], ["SMPS0001", "CL"]]},
+            {"title": "SMBS-汇总", "grid": [list(MATCHING_SUMMARY_HEADERS)]},
+        ]
+    )
+    res = push_matching_to_remote(
+        pipeline,
+        conn["id"],
+        force_overwrite=True,
+        session_factory=lambda *a, **k: fake_db,
+    )
+    assert fake_db.reloaded is True
+    assert res["ok"] is False
+    assert res["verified"] is False
+    assert res["error_code"] == "verify_failed"
+    assert pipeline.get_connector(conn["id"]).get("last_fingerprint") is None
+
+
+def test_push_matching_aborts_if_reload_for_verification_detects_unsaved_guard(tmp_path: Path) -> None:
+    """重载检测触发未保存守卫（reload_for_server_verification 返回 False）时，绝不覆盖指纹。"""
+    from src.backend.services.biobank.matching_sheet_sync import push_matching_to_remote
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+
+    db_path = tmp_path / "strain.db"
+    pipeline = BiobankSyncPipeline(db_path=db_path, snapshots_dir=tmp_path / "snaps")
+    MatchingStore(db_path=db_path).upsert_assays_batch(
+        [
+            {
+                "phage_sample_id": "p1",
+                "phage_name": "SMPS0001",
+                "host_strain_id": "h1",
+                "host_name": "SMBS0001",
+                "host_species": "肠道沙门氏菌",
+                "spot_grade": "CL",
+                "lysis_score": 5,
+                "assay_date": "2026-10-15",
+            }
+        ]
+    )
+    conn = pipeline.create_connector(
+        {
+            "id": "conn_unsaved_guard",
+            "plugin_id": "tencent_docs_browser",
+            "name": "模拟离开提示未保存",
+            "target_type": "matching_assays",
+            "config": {"doc_url": "https://docs.qq.com/sheet/DExampleUnsavedGuard01"},
+        }
+    )
+
+    class _UnsavedReloadSession(_FakeRemoteMatrixSession):
+        def reload_for_server_verification(self) -> bool:
+            return False
+
+    fake_db = _UnsavedReloadSession([])
+    res = push_matching_to_remote(
+        pipeline,
+        conn["id"],
+        force_overwrite=True,
+        session_factory=lambda *a, **k: fake_db,
+    )
+    assert res["ok"] is False
+    assert res["verified"] is False
+    assert res["error_code"] == "save_not_confirmed"
+    assert pipeline.get_connector(conn["id"]).get("last_fingerprint") is None
+
+

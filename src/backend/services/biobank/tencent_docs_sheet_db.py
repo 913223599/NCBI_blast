@@ -216,6 +216,52 @@ class TencentDocsSheetDBSession:
         self._profile_lock: Any = None
         self._pre_mutation_tip: Optional[str] = None
         self._mutation_dispatched_at: Optional[float] = None
+        self._net_monitor_attached: bool = False
+        self._inflight_requests: int = 0
+        self._last_net_activity_ts: float = 0.0
+        self._last_ws_activity_ts: float = 0.0
+        self._ws_frames_sent: int = 0
+        self._lazy_load_incomplete_sheets: Set[str] = set()
+
+    def _attach_network_monitors(self, page: Any) -> None:
+        """监听 Playwright HTTP 与 WebSocket 帧活动，避免在企业版 OT 后台写盘未完成前提前关停浏览器。"""
+        if page is None or not callable(getattr(page, "on", None)):
+            return
+        if getattr(self, "_net_monitor_attached", False):
+            return
+        self._net_monitor_attached = True
+
+        def _on_request(_req: Any) -> None:
+            self._inflight_requests = max(0, int(getattr(self, "_inflight_requests", 0))) + 1
+            self._last_net_activity_ts = time.monotonic()
+
+        def _on_request_done(_req: Any) -> None:
+            self._inflight_requests = max(0, int(getattr(self, "_inflight_requests", 0)) - 1)
+            self._last_net_activity_ts = time.monotonic()
+
+        def _on_ws_frame_sent(_payload: Any = None) -> None:
+            self._ws_frames_sent = int(getattr(self, "_ws_frames_sent", 0)) + 1
+            self._last_ws_activity_ts = time.monotonic()
+
+        def _on_ws_frame_recv(_payload: Any = None) -> None:
+            self._last_ws_activity_ts = time.monotonic()
+
+        def _on_websocket(ws: Any) -> None:
+            self._last_ws_activity_ts = time.monotonic()
+            if callable(getattr(ws, "on", None)):
+                try:
+                    ws.on("framesent", _on_ws_frame_sent)
+                    ws.on("framereceived", _on_ws_frame_recv)
+                except Exception as exc:
+                    logger.debug("挂接 WebSocket 帧监听器忽略异常: %s", exc)
+
+        try:
+            page.on("request", _on_request)
+            page.on("requestfinished", _on_request_done)
+            page.on("requestfailed", _on_request_done)
+            page.on("websocket", _on_websocket)
+        except Exception as exc:
+            logger.debug("挂接页面网络监控器忽略异常: %s", exc)
 
     def __enter__(self) -> "TencentDocsSheetDBSession":
         if self._page is not None:
@@ -253,6 +299,7 @@ class TencentDocsSheetDBSession:
             page = self._context.pages[0] if self._context.pages else self._context.new_page()
             if hasattr(page, "set_default_timeout"):
                 page.set_default_timeout(20000)
+            self._attach_network_monitors(page)
             page.goto(target_url, wait_until="domcontentloaded", timeout=self.timeout_sec * 1000)
             ready_timeout_ms = max(35000, int(self.timeout_sec * 1000))
             self._wait_spreadsheet_app_ready_on_enter(page, ready_timeout_ms)
@@ -1068,6 +1115,81 @@ class TencentDocsSheetDBSession:
         )
         return [int(c) for c in res] if isinstance(res, list) else []
 
+    def _jump_to_cell_for_lazy_load(
+        self,
+        page: Any,
+        sheet_name: str,
+        row_idx: int,
+        col_idx: int,
+    ) -> bool:
+        """通过名称框或页内视图滚动接口跳转至目标行列以触发懒加载分片（支持企业版多形态 DOM 兜底）。"""
+        a1_ref = f"{_col_index_to_a1(max(0, int(col_idx)))}{max(1, int(row_idx) + 1)}"
+        selectors = (
+            "input.bar-label",
+            "[class*='bar-label'] input",
+            "[class*='name-box'] input",
+            "[data-testid*='name-box'] input",
+            "input[aria-label*='名称']",
+        )
+        for selector in selectors:
+            try:
+                loc = page.locator(selector).first
+                loc.click(timeout=2500)
+                loc.fill(a1_ref)
+                loc.press("Enter")
+                return True
+            except Exception as exc:
+                logger.debug("候选名称框 %s 跳转未命中 (%s): %s", selector, a1_ref, exc)
+                continue
+
+        # 名称框均不可用时，降级调用 SpreadsheetApp 视图滚动 / 选区接口唤醒懒加载分片
+        try:
+            scrolled = self._eval_readonly(
+                page,
+                """({sheetName, row, col}) => {
+                    /* __scrollToLazyCell */
+                    const app = window.SpreadsheetApp;
+                    const wm = app?.workbook?.worksheetManager;
+                    const sh = wm?.getSheetBySheetName?.(sheetName);
+                    if (!sh) return false;
+                    const sheetId = String(sh.getSheetId());
+                    let moved = false;
+                    try {
+                        if (typeof sh.scrollTo === 'function') {
+                            sh.scrollTo(row, col);
+                            moved = true;
+                        }
+                    } catch (_e1) {}
+                    try {
+                        const view = app?.view;
+                        if (view && typeof view.scrollToCell === 'function') {
+                            view.scrollToCell(row, col);
+                            moved = true;
+                        } else if (view && typeof view.scrollTo === 'function') {
+                            view.scrollTo({rowIndex: row, colIndex: col, sheetId});
+                            moved = true;
+                        }
+                    } catch (_e2) {}
+                    try {
+                        const selApi = app?.behaviorApi?.selectionApi;
+                        if (selApi && typeof selApi.select === 'function') {
+                            selApi.select({sheetId, rowIndex: row, colIndex: col});
+                            moved = true;
+                        }
+                    } catch (_e3) {}
+                    return moved;
+                }""",
+                {"sheetName": sheet_name, "row": max(0, int(row_idx)), "col": max(0, int(col_idx))},
+            )
+            if scrolled:
+                return True
+        except Exception as exc:
+            logger.warning("懒加载跳转降级脚本失败 (%s %s): %s", sheet_name, a1_ref, exc)
+            return False
+
+        logger.warning("腾讯文档工作表「%s」无法定位名称框或滚动接口跳转至 %s，分片可能未完全加载。", sheet_name, a1_ref)
+        return False
+
     def _ensure_wide_columns_loaded(
         self,
         page: Any,
@@ -1086,11 +1208,9 @@ class TencentDocsSheetDBSession:
             return False
 
         self.ensure_sheet_loaded(sheet_name, activate=True)
-        name_box = page.locator("input.bar-label").first
         tried_chunks: set[int] = set()
         attempts = 0
         max_attempts = max(len(probe_cols) + 1, 8)
-        # 优先尝试末尾分片一次唤醒整体视口，再按剩余未加载分片依次跳转
         while missing_cols and attempts < max_attempts:
             chunk_start = (
                 missing_cols[-1]
@@ -1102,13 +1222,10 @@ class TencentDocsSheetDBSession:
             tried_chunks.add(chunk_start)
             attempts += 1
             jump_col = chunk_start if attempts == 1 else min(target_cols - 1, chunk_start + 15)
-            a1_ref = f"{_col_index_to_a1(jump_col)}1"
-            try:
-                name_box.click(timeout=3000)
-                name_box.fill(a1_ref)
-                name_box.press("Enter")
-            except Exception as exc:
-                logger.debug("宽表列跳转 %s (%s) 忽略异常: %s", sheet_name, a1_ref, exc)
+            if not self._jump_to_cell_for_lazy_load(page, sheet_name, 0, jump_col):
+                incomplete_set = getattr(self, "_lazy_load_incomplete_sheets", None)
+                if isinstance(incomplete_set, set):
+                    incomplete_set.add(sheet_name)
                 break
             deadline = time.monotonic() + (1.6 if attempts == 1 else 0.9)
             while time.monotonic() < deadline:
@@ -1171,7 +1288,6 @@ class TencentDocsSheetDBSession:
             return False
 
         self.ensure_sheet_loaded(sheet_name, activate=True)
-        name_box = page.locator("input.bar-label").first
         tried: set[int] = set()
         empty_streak = 0
         for row_idx in probe_rows:
@@ -1179,14 +1295,11 @@ class TencentDocsSheetDBSession:
                 empty_streak = 0
                 continue
             tried.add(row_idx)
-            jump_row = min(target_rows, row_idx + 170)
-            a1_ref = f"A{jump_row}"
-            try:
-                name_box.click(timeout=3000)
-                name_box.fill(a1_ref)
-                name_box.press("Enter")
-            except Exception as exc:
-                logger.debug("长表行跳转 %s (%s) 忽略异常: %s", sheet_name, a1_ref, exc)
+            jump_row = min(target_rows - 1, row_idx + 170)
+            if not self._jump_to_cell_for_lazy_load(page, sheet_name, jump_row, 0):
+                incomplete_set = getattr(self, "_lazy_load_incomplete_sheets", None)
+                if isinstance(incomplete_set, set):
+                    incomplete_set.add(sheet_name)
                 break
             loaded = False
             deadline = time.monotonic() + (1.5 if len(tried) == 1 else 0.9)
@@ -1221,6 +1334,9 @@ class TencentDocsSheetDBSession:
         if wait_stable and self._injected_page is None:
             self._wait_sheet_data_stable(page, sheet_name, timeout_sec=4.0)
         if self._injected_page is None:
+            incomplete_set = getattr(self, "_lazy_load_incomplete_sheets", None)
+            if isinstance(incomplete_set, set):
+                incomplete_set.discard(sheet_name)
             meta = self._get_sheet_meta(sheet_name)
             actual_rows = int(meta.get("row_count") or 0)
             actual_cols = int(meta.get("col_count") or 0)
@@ -1339,6 +1455,8 @@ class TencentDocsSheetDBSession:
         else:
             scan_limit = _DEFAULT_READ_SCAN_LIMIT if max_rows is None else max(0, int(max_rows))
             truncated = bool(actual_rows > scan_limit and len(raw_grid) >= scan_limit)
+        if not truncated and sheet_name in getattr(self, "_lazy_load_incomplete_sheets", ()):
+            truncated = True
         raw_fmt_grid = list(res.get("formatted_grid") or [])
         fmt_grid = [
             [
@@ -1538,12 +1656,15 @@ class TencentDocsSheetDBSession:
             },
         )
 
-    def batch_set_cells(self, sheet_name: str, updates: List[CellUpdate]) -> SheetMutationResult:
+    def _prepare_sheet_for_write(self, sheet_name: str) -> None:
         self._assert_sheet_writable(sheet_name)
+        if self._injected_page is None:
+            self.ensure_sheet_loaded(sheet_name, activate=True)
+
+    def batch_set_cells(self, sheet_name: str, updates: List[CellUpdate]) -> SheetMutationResult:
+        self._prepare_sheet_for_write(sheet_name)
         if not updates:
             return SheetMutationResult(ok=True, operation="batch_set_cells", sheet_name=sheet_name, verified=True)
-        if self._injected_page is None:
-            self.ensure_sheet_loaded(sheet_name, activate=False)
         meta = self._get_sheet_meta(sheet_name)
         row_count = int(meta.get("row_count") or 0)
         col_count = int(meta.get("col_count") or 0)
@@ -1592,7 +1713,7 @@ class TencentDocsSheetDBSession:
             if chunk_res.details.get("split_recovered"):
                 split_recovered = True
             if self._injected_page is None and start + _DEFAULT_BATCH_CELL_LIMIT < len(updates):
-                time.sleep(0.05)
+                time.sleep(0.08)
 
         return SheetMutationResult(
             ok=True,
@@ -1676,9 +1797,10 @@ class TencentDocsSheetDBSession:
         start_col: int,
         end_col: int,
     ) -> SheetMutationResult:
-        self._assert_sheet_writable(sheet_name)
+        self._prepare_sheet_for_write(sheet_name)
         meta = self._get_sheet_meta(sheet_name)
-        js = """async ({sheetId, startRow, endRow, startCol, endCol}) => {
+        total_cells = max(0, (int(end_row) - int(start_row) + 1) * (int(end_col) - int(start_col) + 1))
+        js = """async ({sheetId, startRow, endRow, startCol, endCol, largeFallbackChunk}) => {
             const app = window.SpreadsheetApp;
             const api = app?.behaviorApi?.cellApi;
             const ranges = app?.view?.getSelectionRanges?.() || [];
@@ -1687,6 +1809,9 @@ class TencentDocsSheetDBSession:
                 const gr = new GridRangeCtor(sheetId, startRow, endRow, startCol, endCol);
                 await api.clearContent({gridRanges: [gr]});
                 return {ok: true, method: 'clearContent'};
+            }
+            if (largeFallbackChunk) {
+                return {ok: true, needs_chunked_clear: true};
             }
             const rangeValues = [];
             for (let r = startRow; r <= endRow; r++) {
@@ -1697,7 +1822,7 @@ class TencentDocsSheetDBSession:
             await api.setRangeValue({sheetId, rangeValues});
             return {ok: true, method: 'setRangeValue_null', cleared_cells: rangeValues.length};
         }"""
-        return self._run_mutation(
+        res = self._run_mutation(
             "clear_range",
             sheet_name,
             js,
@@ -1707,9 +1832,21 @@ class TencentDocsSheetDBSession:
                 "endRow": int(end_row),
                 "startCol": int(start_col),
                 "endCol": int(end_col),
+                "largeFallbackChunk": total_cells > _DEFAULT_BATCH_CELL_LIMIT,
             },
             required_api="cellApi",
         )
+        if res.ok and res.details.get("needs_chunked_clear"):
+            clear_updates = [
+                CellUpdate(row=r, col=c, value="")
+                for r in range(int(start_row), int(end_row) + 1)
+                for c in range(int(start_col), int(end_col) + 1)
+            ]
+            chunked_res = self.batch_set_cells(sheet_name, clear_updates)
+            chunked_res.operation = "clear_range"
+            chunked_res.details["method"] = "chunked_batch_null"
+            return chunked_res
+        return res
 
     def append_rows(self, sheet_name: str, rows: List[List[Any]]) -> SheetMutationResult:
         self._assert_sheet_writable(sheet_name)
@@ -1832,7 +1969,7 @@ class TencentDocsSheetDBSession:
         position: str = "before",
         direction: Optional[str] = None,
     ) -> SheetMutationResult:
-        self._assert_sheet_writable(sheet_name)
+        self._prepare_sheet_for_write(sheet_name)
         meta = self._get_sheet_meta(sheet_name)
         effective_pos = direction if direction is not None else position
         direction_code = _DIRECTION_AFTER if effective_pos == "after" else _DIRECTION_BEFORE
@@ -1850,7 +1987,7 @@ class TencentDocsSheetDBSession:
         )
 
     def delete_rows(self, sheet_name: str, row_index: int, count: int = 1) -> SheetMutationResult:
-        self._assert_sheet_writable(sheet_name)
+        self._prepare_sheet_for_write(sheet_name)
         meta = self._get_sheet_meta(sheet_name)
         js = """async ({sheetId, index, count}) => {
             const api = window.SpreadsheetApp?.behaviorApi?.dimensionApi;
@@ -1873,7 +2010,7 @@ class TencentDocsSheetDBSession:
         *,
         position: str = "before",
     ) -> SheetMutationResult:
-        self._assert_sheet_writable(sheet_name)
+        self._prepare_sheet_for_write(sheet_name)
         meta = self._get_sheet_meta(sheet_name)
         direction = _DIRECTION_AFTER if position == "after" else _DIRECTION_BEFORE
         js = """async ({sheetId, direction, index, count}) => {
@@ -1890,7 +2027,7 @@ class TencentDocsSheetDBSession:
         )
 
     def delete_cols(self, sheet_name: str, col_index: int, count: int = 1) -> SheetMutationResult:
-        self._assert_sheet_writable(sheet_name)
+        self._prepare_sheet_for_write(sheet_name)
         meta = self._get_sheet_meta(sheet_name)
         js = """async ({sheetId, index, count}) => {
             const api = window.SpreadsheetApp?.behaviorApi?.dimensionApi;
@@ -1906,7 +2043,7 @@ class TencentDocsSheetDBSession:
         )
 
     def set_freeze(self, sheet_name: str, row_count: int = 1, col_count: int = 0) -> SheetMutationResult:
-        self._assert_sheet_writable(sheet_name)
+        self._prepare_sheet_for_write(sheet_name)
         meta = self._get_sheet_meta(sheet_name)
         js = """async ({sheetId, rowCount, colCount}) => {
             const app = window.SpreadsheetApp;
@@ -2043,11 +2180,36 @@ class TencentDocsSheetDBSession:
         )
 
     def _read_status_tip_fast(self, page: Any) -> str:
-        """非阻塞毫秒级读取保存状态条文本，避免 locator.inner_text() 30s 默认超时卡死。"""
+        """非阻塞毫秒级读取保存状态条文本，兼容旧版 #status-tips-content 与企业版多态保存状态选择器。"""
         if self._injected_page is None:
             try:
                 raw = page.evaluate(
-                    "() => { const el = document.querySelector('#status-tips-content'); return el ? (el.innerText || el.textContent || '') : ''; }"
+                    """() => {
+                        const selectors = [
+                            '#status-tips-content',
+                            '[class*="status-tip"]',
+                            '[class*="save-status"]',
+                            '[class*="sync-status"]',
+                            '[class*="doc-status"]',
+                            '[data-testid*="save-status"]',
+                            '[data-testid*="status"]',
+                        ];
+                        for (const sel of selectors) {
+                            const els = document.querySelectorAll(sel);
+                            for (const el of els) {
+                                const txt = (el.innerText || el.textContent || '').trim();
+                                if (txt) return txt;
+                            }
+                        }
+                        const ariaEls = document.querySelectorAll('[aria-label*="保存"], [title*="保存"]');
+                        for (const el of ariaEls) {
+                            const cand = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+                            if (cand && cand.length <= 40 && /(正在保存|保存中|已保存|保存失败|离线|网络)/.test(cand)) {
+                                return cand;
+                            }
+                        }
+                        return '';
+                    }"""
                 )
                 return str(raw or "").strip()
             except Exception as exc:
@@ -2061,6 +2223,40 @@ class TencentDocsSheetDBSession:
         except Exception as exc:
             logger.debug("读取测试桩保存提示失败: %s", exc)
         return ""
+
+    def _probe_beforeunload_dirty(self, page: Any) -> bool:
+        """只读探测页面是否挂载了返回未保存拦截提示的 onbeforeunload 状态。"""
+        try:
+            dirty = page.evaluate(
+                """() => {
+                    /* __probeDirtyBeforeUnload */
+                    if (typeof window.onbeforeunload !== 'function') return false;
+                    try {
+                        const ev = new Event('beforeunload', {cancelable: true});
+                        const ret = window.onbeforeunload(ev);
+                        return Boolean((typeof ret === 'string' && ret.length > 0) || ev.defaultPrevented);
+                    } catch (_err) {
+                        return false;
+                    }
+                }"""
+            )
+            return bool(dirty)
+        except Exception:
+            return False
+
+    def _is_network_and_ws_settled(self, now: float, *, min_ws_quiet_sec: float = 2.0, min_net_quiet_sec: float = 1.5) -> bool:
+        """确认页面监控器捕获的 HTTP 保存请求已清空且 WebSocket 双向 OT 帧静默足够时间。"""
+        if not getattr(self, "_net_monitor_attached", False):
+            return True
+        if int(getattr(self, "_inflight_requests", 0)) > 0:
+            return False
+        last_ws = float(getattr(self, "_last_ws_activity_ts", 0.0) or 0.0)
+        if last_ws > 0.0 and (now - last_ws) < min_ws_quiet_sec:
+            return False
+        last_net = float(getattr(self, "_last_net_activity_ts", 0.0) or 0.0)
+        if last_net > 0.0 and (now - last_net) < min_net_quiet_sec:
+            return False
+        return True
 
     def mark_pre_mutation_state(self) -> None:
         """写入前记录当前页面保存提示文本，防止 wait_until_saved 被旧 '已保存' 文案误导。"""
@@ -2080,11 +2276,13 @@ class TencentDocsSheetDBSession:
                 "status_text": last_tip,
             }
 
+        has_net_monitor = bool(getattr(self, "_net_monitor_attached", False))
+        base_settle_wait = 2.5 if has_net_monitor else 1.2
         deadline = time.monotonic() + max(0.5, float(timeout_sec))
-        settle_min_at = (self._mutation_dispatched_at or time.monotonic()) + 1.2
         last_tip = ""
         saw_saving = False
         while time.monotonic() < deadline:
+            now = time.monotonic()
             last_tip = self._read_status_tip_fast(page)
             kind = _classify_save_tip(last_tip)
             if kind == "error":
@@ -2095,29 +2293,89 @@ class TencentDocsSheetDBSession:
                 }
             if kind == "saving":
                 saw_saving = True
-            elif kind == "saved":
+                time.sleep(0.25)
+                continue
+            settle_min_at = (self._mutation_dispatched_at or now) + base_settle_wait
+            if kind == "saved":
                 tip_changed = (
                     self._pre_mutation_tip is not None and last_tip != self._pre_mutation_tip
                 )
-                if saw_saving or tip_changed or time.monotonic() >= settle_min_at:
+                ready_by_tip = bool(saw_saving or tip_changed or now >= settle_min_at)
+                if ready_by_tip and (
+                    not has_net_monitor
+                    or (
+                        not self._probe_beforeunload_dirty(page)
+                        and self._is_network_and_ws_settled(now, min_ws_quiet_sec=0.8, min_net_quiet_sec=0.6)
+                    )
+                ):
                     return {
                         "saved": True,
                         "transitioned": bool(saw_saving or tip_changed),
                         "status_text": last_tip,
                     }
-            elif not last_tip and time.monotonic() >= settle_min_at:
-                # 现代版腾讯文档静态状态条不含可见保存文本时，等待网络静默落盘避免提前关闭拦截请求
-                wait_load = getattr(page, "wait_for_load_state", None)
-                if callable(wait_load):
-                    try:
-                        wait_load("networkidle", timeout=8000)
-                    except Exception as exc:
-                        logger.debug("等待保存期网络静默忽略异常: %s", exc)
-                return {
-                    "saved": True,
-                    "transitioned": False,
-                    "status_text": "",
-                    "network_settled": True,
-                }
+            elif not last_tip and now >= settle_min_at:
+                dirty_pending = has_net_monitor and self._probe_beforeunload_dirty(page)
+                net_settled = self._is_network_and_ws_settled(now, min_ws_quiet_sec=2.0, min_net_quiet_sec=1.5)
+                if not dirty_pending and net_settled:
+                    wait_load = getattr(page, "wait_for_load_state", None)
+                    if callable(wait_load):
+                        try:
+                            wait_load("networkidle", timeout=8000)
+                        except Exception as exc:
+                            logger.debug("等待保存期网络静默忽略异常: %s", exc)
+                    return {
+                        "saved": True,
+                        "transitioned": False,
+                        "status_text": "",
+                        "network_settled": True,
+                    }
             time.sleep(0.25)
-        return {"saved": False, "network_error": False, "status_text": last_tip}
+        return {"saved": False, "network_error": False, "status_text": last_tip or "等待远端协同保存静默超时"}
+
+    def reload_for_server_verification(self, timeout_ms: int = 35000) -> bool:
+        """重新加载页面以丢弃未落盘的本地内存模型，确保后续读回校验真正反映远端服务端持久化状态。"""
+        if self._injected_page is not None:
+            return True
+        page = self._require_page()
+        reload_fn = getattr(page, "reload", None)
+        if not callable(reload_fn):
+            return True
+        if self._probe_beforeunload_dirty(page):
+            logger.warning("重载前探测到页面存在未保存标记，拦截重载以防丢弃待同步修改。")
+            return False
+
+        dialog_triggered = False
+
+        def _on_dialog(dialog: Any) -> None:
+            nonlocal dialog_triggered
+            dialog_triggered = True
+            try:
+                dismiss = getattr(dialog, "dismiss", None)
+                if callable(dismiss):
+                    dismiss()
+            except Exception as exc:
+                logger.debug("关闭未保存离开弹窗忽略异常: %s", exc)
+
+        has_events = callable(getattr(page, "on", None)) and callable(getattr(page, "remove_listener", None))
+        if has_events:
+            page.on("dialog", _on_dialog)
+        try:
+            reload_fn(wait_until="domcontentloaded", timeout=timeout_ms)
+            if dialog_triggered:
+                logger.warning("重载远端文档时触发浏览器未保存离开提示，判定服务端尚未收齐全部更改。")
+                return False
+            self._wait_spreadsheet_app_ready_on_enter(page, timeout_ms)
+            time.sleep(0.4)
+            if _is_login_gate_url(str(getattr(page, "url", "") or "")):
+                logger.warning("重载校验时跳转到登录门禁页，无法确认落盘状态。")
+                return False
+            return True
+        except Exception as exc:
+            logger.warning("重载腾讯文档页面进行服务端落盘核验失败: %s", exc)
+            return False
+        finally:
+            if has_events:
+                try:
+                    page.remove_listener("dialog", _on_dialog)
+                except Exception as exc:
+                    logger.debug("移除弹窗监听器忽略异常: %s", exc)

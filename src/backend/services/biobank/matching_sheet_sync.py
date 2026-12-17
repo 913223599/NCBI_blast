@@ -37,7 +37,7 @@ from .tencent_docs_sheet_db import CellUpdate, RemoteSheetWriteError, TencentDoc
 
 logger = logging.getLogger(__name__)
 
-_SYNC_CELL_BATCH_SIZE = 200
+_SYNC_CELL_BATCH_SIZE = 1000
 
 MATCHING_DETAIL_SHEET_NAME = "配型明细"
 MATCHING_MATRIX_SHEET_NAME = "配型矩阵"
@@ -1165,6 +1165,11 @@ def _sync_sheet_grid_diff(
             sheet_meta=sheet_meta,
         )
     )
+    if bool(live.get("truncated")):
+        raise RemoteSheetWriteError(
+            f"远端工作表「{sheet_name}」读取被截断（行={live.get('non_empty_rows')}/{live.get('sheet_row_count')}），"
+            "已中止差异推送以防漏覆盖或重复写入。"
+        )
     prev_rows = int(live.get("non_empty_rows") or 0)
     prev_cols = int(live.get("non_empty_cols") or 0)
     used_cols = max(prev_cols, int(live.get("used_cols") or 0))
@@ -1580,6 +1585,11 @@ def _collect_remote_snapshots(
             target_cols=candidate_max_cols,
             sheet_meta=(sheet_meta_by_title or {}).get(title),
         )
+        if bool(live.get("truncated")):
+            raise RemoteSheetWriteError(
+                f"预检远端工作表「{title}」时读取被截断（已读 {live.get('non_empty_rows')}/{live.get('sheet_row_count')} 行），"
+                "为防冲突误判与不完整覆写已中止操作，请确认表格懒加载稳定后重试。"
+            )
         prefetched[title] = live
         headers = [str(h or "") for h in (live.get("headers") or [])]
         fmt_grid = live.get("formatted_grid") or live.get("raw_grid") or []
@@ -2200,16 +2210,34 @@ def _sync_remote_groups_and_verify(
         + matrix_totals["cleared_ranges"]
         + len(removed_sheets)
     )
+    logger.info(
+        "配型远端差量下发完成: target_sheets=%s, detail_updated=%d, matrix_updated=%d, cleared=%d, skipped_unchanged=%d",
+        sorted(target_titles),
+        detail_totals["updated_cells"],
+        matrix_totals["updated_cells"],
+        detail_totals["cleared_ranges"] + matrix_totals["cleared_ranges"],
+        detail_totals["skipped_unchanged_cells"] + matrix_totals["skipped_unchanged_cells"],
+    )
     save_error = ""
     if total_mutated > 0 and hasattr(db, "wait_until_saved"):
-        save_timeout = max(20.0, min(120.0, 15.0 + float(total_mutated) / 400.0))
+        save_timeout = max(25.0, min(180.0, 20.0 + float(total_mutated) / 250.0))
         save_res = db.wait_until_saved(timeout_sec=save_timeout)
+        logger.info("配型推送等待远端保存结果: mutated=%d, save_res=%s", total_mutated, save_res)
         if isinstance(save_res, Mapping) and (
             save_res.get("network_error") or save_res.get("saved") is False
         ):
             tip = str(save_res.get("status_text") or "").strip()
             save_error = f"在线表格保存状态未确认落盘（{tip}）" if tip else "在线表格保存状态超时或网络断开，未能确认落盘"
             logger.error("配型推送保存确认失败: mutated=%d, detail=%s", total_mutated, save_res)
+
+    verify_changed_sheets = set(changed_sheets)
+    if verify_after_write and total_mutated > 0 and not save_error and hasattr(db, "reload_for_server_verification"):
+        reload_ok = bool(db.reload_for_server_verification())
+        if not reload_ok:
+            save_error = "页面重载核验时检测到未落盘修改或重连异常，已拦截写入完成指纹，请重试推送。"
+            logger.error("配型推送重载核验失败，疑似云端协同保存未收齐: mutated=%d", total_mutated)
+        else:
+            verify_changed_sheets = set(changed_sheets) | target_titles
 
     if out_meta is not None and save_error:
         out_meta["save_error"] = save_error
@@ -2220,7 +2248,7 @@ def _sync_remote_groups_and_verify(
             db,
             groups,
             prefetched=prefetched,
-            changed_sheets=changed_sheets,
+            changed_sheets=verify_changed_sheets,
             export_mode=export_mode,
             sync_matrix_sheet=sync_matrix_sheet,
             removed_legacy_sheets=removed_sheets,

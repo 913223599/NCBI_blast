@@ -37,3 +37,18 @@
 - `.\.venv\Scripts\pyright.exe -p pyrightconfig.ci.json`：`0 errors, 0 warnings, 0 informations`
 - 后端定向单元测试（`test_biobank_matching_online_sync.py`、`test_biobank_matching_option1_sync.py`、`test_tencent_docs_sheet_db.py`、`test_biobank_connectors_and_plugins.py`、`test_biobank_online_sync_and_scheduler.py`）：`97 passed in 30.22s`
 - 前端 `eslint`、`npm run build`（`vue-tsc -b && vite build`）及定向 `vitest`（`connectorsModule.test.ts`、`matchingModule.test.ts` 共 27 条）全部通过。
+
+---
+
+## 4. 实机日志深度定位与二次加固（企业版保存静默 + 重载服务端核验）
+
+1. **现场实机现象复盘**：
+   - 在提交 25 块新实验板（新增千余条配型记录）后连续触发 3 次 `POST /push-matching`，均在 19-30 秒内返回 HTTP 200 且无任何错误日志，但腾讯文档在线表依然未完整落盘。
+2. **根因确认**：
+   - **企业版静默状态栏 + 伪内存校验**：企业版 `saas.docs.qq.com` 顶部无 `#status-tips-content` 文本；`wait_until_saved()` 等待 `networkidle`（忽略 WebSocket 长连接与前端防抖 OT 队列）后在 1.2 秒后提前退出；紧接着 `_verify_pushed_groups()` 读取同一浏览器标签未发出/未落盘的本地 `SpreadsheetApp` 内存模型误判为 `verified=True`，随即关闭浏览器强杀未完结 WebSocket 帧，且 `_collect_remote_snapshots` 跳过 `-汇总` 表导致多次连点均无冲突告警地重复丢包。
+   - **后台非激活页签写盘与单一名称框跳转脆弱**：`batch_set_cells` / `clear_range` / 行列 DDL 操作未提前切激活目标页签（`activate=True`）；`clear_range` 后备路径未分片；`_jump_to_cell_for_lazy_load` 单靠 `input.bar-label` 失败时静默 `break` 且未标记 `truncated`。
+3. **本轮加固实现**（[tencent_docs_sheet_db.py](../../src/backend/services/biobank/tencent_docs_sheet_db.py)、[matching_sheet_sync.py](../../src/backend/services/biobank/matching_sheet_sync.py)）：
+   - **HTTP + WebSocket 帧静默追踪与 `beforeunload` 脏检查**：在 `page.goto` 前通过 `_attach_network_monitors()` 监听全量请求与 WebSocket 收发帧；扩展多选择器保存提示扫描；在无提示状态下强制确认 `beforeunload` 无未保存钩子、在途请求归零、WebSocket 静默 `>= 2.0s` 且最后写盘后至少等待 `2.5s`。
+   - **写前激活目标页签与懒加载多路降级**：`batch_set_cells`、`clear_range` 及行列结构 DDL 执行前一律 `activate=True`；`clear_range` 大区域回退自动按 200 格分片清零；抽取 `_jump_to_cell_for_lazy_load()` 依次尝试多套名称框选择器及 JS 视图滚动/选区接口（`sh.scrollTo` / `view.scrollToCell` / `selectionApi.select`），彻底失败时标记 `_lazy_load_incomplete_sheets` 并置 `truncated=True` 拦截半读差异推写。
+   - **服务端重载强校验**：新增 `reload_for_server_verification()`，当存在实际远端写入时在 `wait_until_saved()` 结束后触发浏览器整页重载（同步拦截 `beforeunload` 弹窗）并重新从服务端拉回全量工作表逐格比对，彻底消灭页内内存假阳校验。
+   - **可观测日志增强**：`_sync_remote_groups_and_verify()` 输出目标表列表、写入/清理/跳过计数与保存确认态 `INFO` 摘要日志。
