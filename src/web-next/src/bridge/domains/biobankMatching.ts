@@ -373,20 +373,24 @@ export interface LysisLinkContext {
 }
 
 export interface PhageCoverageStat {
-  phage_id: string
+  phage_id?: string
+  phage_sample_id?: string
   phage_name: string
   covered_hosts_count: number
   tested_hosts_count: number
+  total_hosts?: number
   coverage_rate: number
+  coverage_pct?: number
   mean_lysis_score: number | null
   mean_eop: number | null
-  covered_hosts: string[]
+  covered_hosts?: string[]
 }
 
 export interface HostCoverageStat {
-  host_key: string
+  host_key?: string
+  host_strain_id?: string | null
   host_name: string
-  host_species: string
+  host_species: string | null
   covering_phages_count: number
   tested_phages_count: number
   is_refractory: boolean
@@ -776,6 +780,80 @@ export interface GenomicFeatureStatusResponse {
   hosts_with_defense: number
   homology_pairs_cached: number
   available_tasks: LinkableGenomicTask[]
+}
+
+export interface CustomCoverageRequest {
+  phage_ids: string[]
+  host_names?: string[] | null
+  panel_id?: string | null
+  host_species?: string | null
+  min_lysis_score?: number
+  min_eop?: number
+}
+
+export interface CustomCoveragePhageContribution {
+  phage_sample_id: string
+  phage_name: string
+  covered_hosts_count: number
+  tested_hosts_count: number
+  coverage_pct: number
+  unique_hosts_count: number
+  unique_hosts: string[]
+  mean_positive_score: number | null
+}
+
+export interface CustomCoverageHostHit {
+  phage_sample_id: string
+  phage_name: string
+  spot_grade: string
+  lysis_score: number | null
+  eop: number | null
+}
+
+export interface CustomCoverageHostDetail {
+  host_name: string
+  host_strain_id: string | null
+  host_species: string
+  status: 'covered_multi' | 'covered_single' | 'refractory_tested' | 'untested' | string
+  covering_phages_count: number
+  tested_phages_count: number
+  untested_phages_count: number
+  best_lysis_score: number | null
+  covering_phages: CustomCoverageHostHit[]
+}
+
+export interface CustomCoverageUntestedPair {
+  phage_sample_id: string
+  phage_name: string
+  host_strain_id: string | null
+  host_name: string
+  host_species: string
+}
+
+export interface CustomCoverageResponse {
+  success?: boolean
+  error?: string
+  panel_id: string | null
+  host_species?: string | null
+  min_lysis_score: number
+  min_eop: number
+  summary: {
+    selected_phages_count: number
+    target_hosts_count: number
+    tested_hosts_count: number
+    covered_hosts_count: number
+    coverage_pct: number
+    tested_coverage_pct: number
+    multi_hit_hosts_count: number
+    multi_hit_pct: number
+    single_hit_hosts_count: number
+    refractory_hosts_count: number
+    untested_hosts_count: number
+    mean_best_lysis_score: number | null
+  }
+  phage_contributions: CustomCoveragePhageContribution[]
+  host_details: CustomCoverageHostDetail[]
+  untested_pairs: CustomCoverageUntestedPair[]
 }
 
 export interface GenomicFeatureSyncResponse {
@@ -1268,6 +1346,10 @@ export const biobankMatchingDomain = {
 
   async getGenomicFeaturesStatus(): Promise<GenomicFeatureStatusResponse> {
     return await apiGet<GenomicFeatureStatusResponse>('/api/biobank/matching/genomic-features/status')
+  },
+
+  async evaluateCustomCoverage(payload: CustomCoverageRequest): Promise<CustomCoverageResponse> {
+    return await apiPost<CustomCoverageResponse>('/api/biobank/matching/custom-coverage', payload)
   },
 
   async syncGenomicFeatures(payload?: {

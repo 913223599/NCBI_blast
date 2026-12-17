@@ -31,7 +31,9 @@
   - `src/web-next/src/components/strain/SampleDetailDialog.vue`（「关联生信分析」Tab）：升级为可搜索绑定已有注释/结构/前噬菌体/组装任务（按编号/原编号自动置顶推荐），支持噬菌体一键跳转「预测宿主谱」，并修复 `PhageStructureModule` / `PhageDiscoveryModule` 历史结果直达定位；
   - `src/web-next/src/components/strain/BatchLinkTasksModal.vue`：统一批量关联弹窗，可从菌株/噬菌体台账工具栏、配型谱「干湿基因组联动」头部及侵染预测极简状态条拉起；
   - 后端统一收口至 `StrainDBManager.upsert_analysis_link`（保持 TiDB Cloud Outbox 同步），绑定/解绑注释或结构任务后在路由层自动增量刷新该单株的 RBP 尾丝与防御特征缓存。
-- `src/web-next/src/views/Strain/modules/matching/components/GapPredictionPanel.vue`、`NewPhageHostPredictor.vue`、`GenomicFeatureBridgeBar.vue`：提供「库内空白补测 / 新测序噬菌体预测」切换、「融合尾丝与防御」开关、胶囊内尾丝/防御微标签，支持接收 `matching_predict` 流转自动预选任务预测；底部栏瘦身为极简状态提示条。
+- `src/web-next/src/views/Strain/modules/matching/components/GapPredictionPanel.vue`、`NewPhageHostPredictor.vue`、`GenomicFeatureBridgeBar.vue`：移除相似度/支持数/尾丝阈值等繁杂手工调参项，默认以最大合理召回口径自动推算并按高（`>=75%`）/中（`55%~74%`）/低（`<55%`）概率分档标色展示，支持按概率档位快筛、接收 `matching_predict` 流转自动预测及极简底部状态条。
+- `src/web-next/src/views/Strain/modules/matching/components/SentinelPanelDesigner.vue`：修复全阴性难治宿主因继承纵向 Flex 排成单列的问题，升级为按物种分组的多列紧凑卡片网格。
+- `src/web-next/src/views/Strain/modules/matching/components/CustomCoverageSimulator.vue` + `POST /api/biobank/matching/custom-coverage`：新增独立「自定义组合测算」子页签（不与覆盖度与鸡尾酒混堆），支持手动勾选噬菌体组合与目标宿主子集，实时核算组合覆盖率、双重保险覆盖率（≥2 株有效）、单株独家贡献/可平替性、漏网全阴与未测空白位点，并支持一键导入空白位点补测。
 - `src/web-next/src/views/Strain/modules/matching/components/PhenotypeSimilarityPanel.vue`：有 RBP 缓存数据时按需展示「尾丝同源」验证列。
 
 ## 3. 实库产物验算与质量门禁

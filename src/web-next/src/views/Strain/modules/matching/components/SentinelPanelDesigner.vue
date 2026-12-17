@@ -124,6 +124,19 @@ const blindOrUnresponsiveList = computed(() => {
   return rep.target_role === 'phage' ? rep.unresponsive_probes : rep.blind_spot_targets
 })
 
+const groupedBlindSpots = computed<Array<{ species: string; items: Array<{ entity_id: string; name: string; species: string }> }>>(() => {
+  const buckets = new Map<string, Array<{ entity_id: string; name: string; species: string }>>()
+  for (const item of blindOrUnresponsiveList.value) {
+    const sp = (item.species || '').trim() || '未标注物种'
+    const list = buckets.get(sp)
+    if (list) list.push(item)
+    else buckets.set(sp, [item])
+  }
+  return Array.from(buckets.entries())
+    .map(([species, items]) => ({ species, items }))
+    .sort((a, b) => b.items.length - a.items.length || a.species.localeCompare(b.species))
+})
+
 async function runMatrixDesign(): Promise<void> {
   if (viewMode.value === 'cold_start') return
   const targetRole: PhenotypeSimilarityEntityType = viewMode.value
@@ -637,10 +650,20 @@ onMounted(() => {
                 {{ showBlindSpots ? '收起' : '查看名单' }}
               </button>
             </div>
-            <div v-if="showBlindSpots" class="fold-body chips-row">
-              <span v-for="b in blindOrUnresponsiveList.slice(0, 60)" :key="b.entity_id" class="wb-chip danger">
-                {{ b.name }}{{ b.species ? ` (${b.species})` : '' }}
-              </span>
+            <div v-if="showBlindSpots" class="fold-body" data-testid="sentinel-blind-spots-grid">
+              <div class="blind-species-grid">
+                <div v-for="grp in groupedBlindSpots" :key="grp.species" class="blind-species-card">
+                  <div class="blind-sp-head">
+                    <strong>{{ grp.species }}</strong>
+                    <span class="wb-chip danger mini-chip">{{ grp.items.length }} 株</span>
+                  </div>
+                  <div class="blind-sp-chips">
+                    <span v-for="b in grp.items" :key="b.entity_id" class="blind-code-tag">
+                      {{ b.name }}
+                    </span>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -1096,9 +1119,57 @@ onMounted(() => {
 .scratch-actions,
 .chips-row {
   display: flex;
+  flex-direction: row;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-start;
   gap: 6px;
+}
+
+.blind-species-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.blind-species-card {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid #fecaca;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.blind-sp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 0.76rem;
+  color: #7f1d1d;
+}
+
+.blind-sp-chips {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 4px;
+}
+
+.blind-code-tag {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 0.72rem;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 .infer-output {

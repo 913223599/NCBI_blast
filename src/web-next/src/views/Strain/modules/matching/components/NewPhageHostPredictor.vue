@@ -43,7 +43,6 @@ const emit = defineEmits<{
 }>()
 
 const selectedTaskKey = ref<string>('')
-const minRbpPct = ref<number>(55)
 const loading = ref<boolean>(false)
 const errorText = ref<string>('')
 const report = ref<PredictNewPhageResponse | null>(null)
@@ -88,11 +87,6 @@ async function runPrediction(): Promise<void> {
   const [mod, tid] = selectedTaskKey.value.split('::')
   if (!mod || !tid || (mod !== 'annotation' && mod !== 'phage_structure')) return
 
-  const cleanPct = Number.isFinite(Number(minRbpPct.value))
-    ? Math.max(30, Math.min(100, Math.round(Number(minRbpPct.value))))
-    : 55
-  minRbpPct.value = cleanPct
-
   loading.value = true
   errorText.value = ''
   try {
@@ -103,8 +97,8 @@ async function runPrediction(): Promise<void> {
       host_species: props.hostSpecies?.trim() || undefined,
       min_lysis_score: props.minLysisScore,
       min_eop: props.minEop,
-      min_rbp_similarity: Number((cleanPct / 100).toFixed(4)),
-      limit: 60,
+      min_rbp_similarity: 0.40,
+      limit: 80,
     })
     if (res && res.success !== false) {
       report.value = res
@@ -140,24 +134,13 @@ function sendTopHostsToDesign(): void {
         v-model="selectedTaskKey"
         class="wb-select task-select"
         data-testid="new-phage-task-select"
+        @change="runPrediction"
       >
-        <option value="">选择已完成注释或结构分析的噬菌体任务...</option>
+        <option value="">选择已完成注释或结构分析的噬菌体任务（选定即自动预测）...</option>
         <option v-for="t in phageTasks" :key="`${t.module}::${t.task_id}`" :value="`${t.module}::${t.task_id}`">
           [{{ t.module === 'phage_structure' ? '结构' : '注释' }}] {{ t.task_name }}
         </option>
       </select>
-      <label class="np-field">
-        <span>尾丝相似 ≥</span>
-        <input
-          v-model.number="minRbpPct"
-          type="number"
-          min="30"
-          max="100"
-          step="5"
-          class="wb-input num-xs"
-        />
-        <span>%</span>
-      </label>
       <button
         type="button"
         class="wb-btn-primary compact-btn"
@@ -165,7 +148,7 @@ function sendTopHostsToDesign(): void {
         data-testid="new-phage-predict-btn"
         @click="runPrediction"
       >
-        {{ loading ? '比对预测中...' : '预测宿主谱' }}
+        {{ loading ? '比对预测中...' : '重新预测' }}
       </button>
       <button
         v-if="report && report.predicted_hosts.length > 0"

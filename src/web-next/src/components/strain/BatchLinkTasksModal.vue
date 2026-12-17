@@ -13,7 +13,8 @@ import type {
 } from '../../bridge/domains/biobankMatching'
 import { useAppStore } from '../../stores/app'
 import { useStrainStore, type StrainRecord } from '../../stores/strain'
-import SearchableSampleSelect, { type SampleOption } from '../common/SearchableSampleSelect.vue'
+import SearchableSampleSelect from '../common/SearchableSampleSelect.vue'
+import type { SampleOption } from '../common/SearchableSampleSelect.vue'
 import {
   formatAnalysisModuleLabel,
   resolveRecordOriginalCode,

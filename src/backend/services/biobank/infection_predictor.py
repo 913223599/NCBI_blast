@@ -550,13 +550,13 @@ def predict_matrix_gap_candidates(
     host_species: Optional[str] = None,
     min_lysis_score: int = 2,
     min_eop: float = 0.01,
-    min_similarity: float = 0.80,
-    min_support_neighbors: int = 2,
+    min_similarity: float = 0.50,
+    min_support_neighbors: int = 1,
     min_shared_tested: int = 3,
-    limit: int = 80,
+    limit: int = 200,
     include_genomic_prior: bool = True,
     use_genomic_fusion: bool = True,
-    min_rbp_similarity: float = 0.65,
+    min_rbp_similarity: float = 0.45,
 ) -> Dict[str, Any]:
     """扫描配型矩阵未测定空白格，融合表型相似邻居、RBP 尾丝蛋白同源与宿主防御对抗推断高潜阳性配对。"""
     all_assays = store.list_assays(panel_id=panel_id, limit=50000)
@@ -676,7 +676,7 @@ def predict_matrix_gap_candidates(
                 use_genomic_fusion=genomic_active,
             )
             base_prob_check = float(genomic_bundle.get("base_probability") or (prob_pheno or 0.0))
-            if base_prob_check < 0.50:
+            if base_prob_check < 0.25:
                 continue
 
             prior_boost = 0.0
@@ -765,7 +765,7 @@ def predict_host_range_for_genomic_phage(
     host_species: Optional[str] = None,
     min_lysis_score: int = 2,
     min_eop: float = 0.01,
-    min_rbp_similarity: float = 0.55,
+    min_rbp_similarity: float = 0.40,
     limit: int = 80,
     prefer_blast: bool = True,
 ) -> Dict[str, Any]:

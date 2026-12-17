@@ -537,7 +537,7 @@ class MatchingStore:
             consensus = resolve_pair_consensus(pair_rows)
             latest = consensus.get("latest_row") or pair_rows[-1]
             score_val = consensus.get("lysis_score")
-            int_score = int(round(float(score_val))) if score_val is not None else None
+            int_score = round(float(score_val)) if score_val is not None else None
             conn.execute(
                 """
                 INSERT OR REPLACE INTO phage_host_profiles (
@@ -819,7 +819,7 @@ class MatchingStore:
                 """,
                 (table_name, *batch),
             )
-            deleted += int(cur.rowcount or 0)
+            deleted += cur.rowcount if cur.rowcount > 0 else 0
         return deleted
 
     def purge_orphan_plates_and_wells(self, *, emit_cloud_deletes: bool = True) -> Dict[str, int]:
@@ -872,7 +872,7 @@ class MatchingStore:
                     """,
                     (now, *batch),
                 )
-                detached_assays += int(cur.rowcount or 0)
+                detached_assays += cur.rowcount if cur.rowcount > 0 else 0
 
             for idx in range(0, len(orphan_well_ids), 400):
                 batch = orphan_well_ids[idx : idx + 400]
@@ -1620,9 +1620,9 @@ class MatchingStore:
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         limit_sql = ""
-        if limit is not None and int(limit) > 0:
+        if limit is not None and limit > 0:
             limit_sql = " LIMIT ?"
-            params.append(int(limit))
+            params.append(limit)
 
         with closing(self._connect()) as conn:
             rows = conn.execute(
@@ -1726,11 +1726,11 @@ class MatchingStore:
             plaque_diameter_mm,
             halo_diameter_mm,
             moi,
-            str(panel_id or "").strip(),
-            str(plate_id or "").strip(),
-            str(well_label or "").strip(),
-            str(notes or "").strip(),
-            str(operator or "").strip(),
+            (panel_id or "").strip(),
+            (plate_id or "").strip(),
+            (well_label or "").strip(),
+            (notes or "").strip(),
+            (operator or "").strip(),
             _normalize_json_text(condition_json),
             _normalize_json_text(od_curve_json),
         )
@@ -2253,7 +2253,7 @@ class MatchingStore:
                     continue
                 raw_date = row["assay_date"]
                 norm_date = normalize_assay_date(raw_date)
-                if raw_date is not None and str(raw_date).strip() != str(norm_date or ""):
+                if raw_date is not None and str(raw_date).strip() != (norm_date or ""):
                     conn.execute(
                         "UPDATE phage_host_assays SET assay_date = ?, updated_at = ? WHERE id = ?",
                         (norm_date, now, aid),

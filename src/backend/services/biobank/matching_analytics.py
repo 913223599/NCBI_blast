@@ -1340,3 +1340,250 @@ def compute_coverage_and_set_cover(
         "refractory_hosts": refractory_hosts,
         "recommended_set": recommended_set,
     }
+
+
+def _build_custom_coverage_empty(
+    *,
+    panel_id: Optional[str],
+    cleaned_species: Optional[str],
+    min_lysis_score: int,
+    min_eop: float,
+    selected_phages_count: int,
+) -> Dict[str, Any]:
+    return {
+        "panel_id": panel_id,
+        "host_species": cleaned_species,
+        "min_lysis_score": min_lysis_score,
+        "min_eop": min_eop,
+        "summary": {
+            "selected_phages_count": selected_phages_count,
+            "target_hosts_count": 0,
+            "tested_hosts_count": 0,
+            "covered_hosts_count": 0,
+            "coverage_pct": 0.0,
+            "tested_coverage_pct": 0.0,
+            "multi_hit_hosts_count": 0,
+            "multi_hit_pct": 0.0,
+            "single_hit_hosts_count": 0,
+            "refractory_hosts_count": 0,
+            "untested_hosts_count": 0,
+            "mean_best_lysis_score": None,
+        },
+        "phage_contributions": [],
+        "host_details": [],
+        "untested_pairs": [],
+    }
+
+
+def evaluate_custom_cocktail_coverage(
+    store: AssayStoreProtocol,
+    *,
+    phage_ids: Sequence[str],
+    host_names: Optional[Sequence[str]] = None,
+    panel_id: Optional[str] = None,
+    host_species: Optional[str] = None,
+    min_lysis_score: int = 2,
+    min_eop: float = 0.01,
+) -> Dict[str, Any]:
+    """针对用户手动勾选的噬菌体组合与目标宿主范围，测算真实覆盖率、多株协同双保险率、单株独家贡献与未测空白。"""
+    selected_pids: List[str] = []
+    seen_pid: Set[str] = set()
+    for raw_pid in phage_ids:
+        clean = str(raw_pid or "").strip()
+        if clean and clean not in seen_pid:
+            seen_pid.add(clean)
+            selected_pids.append(clean)
+
+    all_assays = store.list_assays(panel_id=panel_id, limit=None)
+    cleaned_species, assays = filter_assays_by_host_species(all_assays, host_species)
+    if not assays or not selected_pids:
+        return _build_custom_coverage_empty(
+            panel_id=panel_id,
+            cleaned_species=cleaned_species,
+            min_lysis_score=min_lysis_score,
+            min_eop=min_eop,
+            selected_phages_count=len(selected_pids),
+        )
+
+    _, pid_to_label = _resolve_phage_labels(assays, store)
+    extra_missing = [pid for pid in selected_pids if pid not in pid_to_label]
+    if extra_missing:
+        extra_names = store.get_record_names_by_ids(extra_missing)
+        for pid in extra_missing:
+            pid_to_label[pid] = extra_names.get(pid) or pid
+
+    host_meta: Dict[str, Dict[str, Optional[str]]] = {}
+    pair_buckets: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for assay in assays:
+        pid = str(assay["phage_sample_id"])
+        h_name = str(assay["host_name"]).strip()
+        if not h_name:
+            continue
+        if h_name not in host_meta:
+            host_meta[h_name] = {
+                "host_strain_id": assay.get("host_strain_id"),
+                "host_species": assay.get("host_species"),
+            }
+        elif assay.get("host_strain_id") and not host_meta[h_name].get("host_strain_id"):
+            host_meta[h_name]["host_strain_id"] = assay.get("host_strain_id")
+        if pid in seen_pid:
+            pair_buckets.setdefault((pid, h_name), []).append(assay)
+
+    if host_names:
+        explicit_hosts: List[str] = []
+        seen_h: Set[str] = set()
+        for raw_h in host_names:
+            ch = str(raw_h or "").strip()
+            if ch and ch not in seen_h:
+                seen_h.add(ch)
+                explicit_hosts.append(ch)
+        target_hosts = explicit_hosts
+    else:
+        target_hosts = sorted(host_meta.keys())
+
+    if not target_hosts:
+        return _build_custom_coverage_empty(
+            panel_id=panel_id,
+            cleaned_species=cleaned_species,
+            min_lysis_score=min_lysis_score,
+            min_eop=min_eop,
+            selected_phages_count=len(selected_pids),
+        )
+
+    phage_covered: Dict[str, Set[str]] = {pid: set() for pid in selected_pids}
+    phage_tested: Dict[str, Set[str]] = {pid: set() for pid in selected_pids}
+    phage_pos_scores: Dict[str, List[float]] = {pid: [] for pid in selected_pids}
+    host_details: List[Dict[str, Any]] = []
+    untested_pairs: List[Dict[str, Any]] = []
+    best_scores_for_covered: List[float] = []
+
+    for h_name in target_hosts:
+        meta = host_meta.get(h_name) or {}
+        hits: List[Dict[str, Any]] = []
+        tested_cnt = 0
+        untested_cnt = 0
+        for pid in selected_pids:
+            cell_rows = pair_buckets.get((pid, h_name))
+            if not cell_rows:
+                untested_cnt += 1
+                untested_pairs.append(
+                    {
+                        "phage_sample_id": pid,
+                        "phage_name": pid_to_label.get(pid, pid),
+                        "host_strain_id": meta.get("host_strain_id"),
+                        "host_name": h_name,
+                        "host_species": meta.get("host_species") or "",
+                    }
+                )
+                continue
+            tested_cnt += 1
+            phage_tested[pid].add(h_name)
+            consensus = resolve_pair_consensus(cell_rows)
+            latest_rows = consensus["latest_batch_rows"]
+            mean_sc, mean_eop = _aggregate_cell_metrics(latest_rows)
+            if _is_cell_positive(latest_rows, min_lysis_score=min_lysis_score, min_eop=min_eop):
+                phage_covered[pid].add(h_name)
+                if mean_sc is not None:
+                    phage_pos_scores[pid].append(mean_sc)
+                hits.append(
+                    {
+                        "phage_sample_id": pid,
+                        "phage_name": pid_to_label.get(pid, pid),
+                        "spot_grade": consensus.get("spot_grade") or "",
+                        "lysis_score": round(mean_sc, 2) if mean_sc is not None else None,
+                        "eop": round(mean_eop, 4) if mean_eop is not None else None,
+                    }
+                )
+
+        hits.sort(
+            key=lambda it: (
+                -(float(it["lysis_score"]) if it["lysis_score"] is not None else -1.0),
+                str(it["phage_name"]),
+            )
+        )
+        if len(hits) >= 2:
+            status = "covered_multi"
+        elif len(hits) == 1:
+            status = "covered_single"
+        elif tested_cnt > 0:
+            status = "refractory_tested"
+        else:
+            status = "untested"
+
+        best_sc = hits[0]["lysis_score"] if hits else None
+        if best_sc is not None:
+            best_scores_for_covered.append(float(best_sc))
+
+        host_details.append(
+            {
+                "host_name": h_name,
+                "host_strain_id": meta.get("host_strain_id"),
+                "host_species": meta.get("host_species") or "",
+                "status": status,
+                "covering_phages_count": len(hits),
+                "tested_phages_count": tested_cnt,
+                "untested_phages_count": untested_cnt,
+                "best_lysis_score": best_sc,
+                "covering_phages": hits,
+            }
+        )
+
+    host_covering_map = {h["host_name"]: {p["phage_sample_id"] for p in h["covering_phages"]} for h in host_details}
+    total_target = len(target_hosts)
+    phage_contributions: List[Dict[str, Any]] = []
+    for pid in selected_pids:
+        cov_hosts = sorted(phage_covered[pid])
+        unique_hosts = [h for h in cov_hosts if len(host_covering_map.get(h, set())) == 1]
+        pos_sc = phage_pos_scores[pid]
+        phage_contributions.append(
+            {
+                "phage_sample_id": pid,
+                "phage_name": pid_to_label.get(pid, pid),
+                "covered_hosts_count": len(cov_hosts),
+                "tested_hosts_count": len(phage_tested[pid]),
+                "coverage_pct": round((len(cov_hosts) / total_target) * 100.0, 2) if total_target else 0.0,
+                "unique_hosts_count": len(unique_hosts),
+                "unique_hosts": unique_hosts,
+                "mean_positive_score": round(sum(pos_sc) / len(pos_sc), 2) if pos_sc else None,
+            }
+        )
+
+    phage_contributions.sort(
+        key=lambda item: (-int(item["unique_hosts_count"]), -int(item["covered_hosts_count"]), str(item["phage_name"]))
+    )
+
+    status_rank = {"refractory_tested": 0, "untested": 1, "covered_single": 2, "covered_multi": 3}
+    host_details.sort(key=lambda item: (status_rank.get(str(item["status"]), 9), str(item["host_species"]), str(item["host_name"])))
+
+    covered_cnt = sum(1 for h in host_details if h["status"] in {"covered_single", "covered_multi"})
+    multi_cnt = sum(1 for h in host_details if h["status"] == "covered_multi")
+    single_cnt = sum(1 for h in host_details if h["status"] == "covered_single")
+    refractory_cnt = sum(1 for h in host_details if h["status"] == "refractory_tested")
+    untested_cnt = sum(1 for h in host_details if h["status"] == "untested")
+    tested_hosts_cnt = total_target - untested_cnt
+
+    return {
+        "panel_id": panel_id,
+        "host_species": cleaned_species,
+        "min_lysis_score": min_lysis_score,
+        "min_eop": min_eop,
+        "summary": {
+            "selected_phages_count": len(selected_pids),
+            "target_hosts_count": total_target,
+            "tested_hosts_count": tested_hosts_cnt,
+            "covered_hosts_count": covered_cnt,
+            "coverage_pct": round((covered_cnt / total_target) * 100.0, 2) if total_target else 0.0,
+            "tested_coverage_pct": round((covered_cnt / tested_hosts_cnt) * 100.0, 2) if tested_hosts_cnt else 0.0,
+            "multi_hit_hosts_count": multi_cnt,
+            "multi_hit_pct": round((multi_cnt / total_target) * 100.0, 2) if total_target else 0.0,
+            "single_hit_hosts_count": single_cnt,
+            "refractory_hosts_count": refractory_cnt,
+            "untested_hosts_count": untested_cnt,
+            "mean_best_lysis_score": round(sum(best_scores_for_covered) / len(best_scores_for_covered), 2)
+            if best_scores_for_covered
+            else None,
+        },
+        "phage_contributions": phage_contributions,
+        "host_details": host_details,
+        "untested_pairs": untested_pairs[:500],
+    }

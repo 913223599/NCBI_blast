@@ -13,6 +13,7 @@ type RefractoryHostEntry = CoverageReportResponse['refractory_hosts'][number]
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
 import BatchLinkTasksModal from '../../../../../components/strain/BatchLinkTasksModal.vue'
 import SpeciesGenusFilter from '../../../../../components/strain/SpeciesGenusFilter.vue'
+import CustomCoverageSimulator from './CustomCoverageSimulator.vue'
 import GapPredictionPanel from './GapPredictionPanel.vue'
 import type { IncomingPredictTaskSeed } from './NewPhageHostPredictor.vue'
 import PhenotypeSimilarityPanel from './PhenotypeSimilarityPanel.vue'
@@ -50,7 +51,7 @@ const props = withDefaults(defineProps<Props>(), {
   incomingPredictTask: null,
 })
 
-const activeSubView = ref<'coverage' | 'similarity' | 'sentinel' | 'gaps'>('coverage')
+const activeSubView = ref<'coverage' | 'custom_coverage' | 'similarity' | 'sentinel' | 'gaps'>('coverage')
 const showBatchLinkModal = ref<boolean>(false)
 
 watch(
@@ -393,6 +394,17 @@ function selectCoverageSpecies(species: string): void {
           type="button"
           role="tab"
           class="subview-tab-btn"
+          :class="{ active: activeSubView === 'custom_coverage' }"
+          :aria-selected="activeSubView === 'custom_coverage'"
+          data-testid="subview-tab-custom"
+          @click="activeSubView = 'custom_coverage'"
+        >
+          自定义组合测算
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="subview-tab-btn"
           :class="{ active: activeSubView === 'similarity' }"
           :aria-selected="activeSubView === 'similarity'"
           data-testid="subview-tab-similarity"
@@ -497,8 +509,19 @@ function selectCoverageSpecies(species: string): void {
     </div>
 
     <template v-else>
+      <CustomCoverageSimulator
+        v-if="activeSubView === 'custom_coverage'"
+        :panel-id="panelId"
+        :host-species="selectedSpecies"
+        :min-lysis-score="appliedMinLysisScore"
+        :min-eop="appliedMinEop"
+        :scope-revision="scopeRevision"
+        :coverage-report="coverageReport"
+        @send-to-design="(seed) => emit('send-to-design', seed)"
+      />
+
       <PhenotypeSimilarityPanel
-        v-if="activeSubView === 'similarity'"
+        v-else-if="activeSubView === 'similarity'"
         :panel-id="panelId"
         :host-species="selectedSpecies"
         :min-lysis-score="appliedMinLysisScore"

@@ -17,7 +17,8 @@ import type {
 import { createLogger } from '../../../../../utils/logger'
 import type { ExperimentDesignSeed } from '../composables/useMatchingWorkspace'
 import GenomicFeatureBridgeBar from './GenomicFeatureBridgeBar.vue'
-import NewPhageHostPredictor, { type IncomingPredictTaskSeed } from './NewPhageHostPredictor.vue'
+import NewPhageHostPredictor from './NewPhageHostPredictor.vue'
+import type { IncomingPredictTaskSeed } from './NewPhageHostPredictor.vue'
 
 const logger = createLogger('GapPredictionPanel')
 
@@ -46,13 +47,12 @@ const emit = defineEmits<{
 
 type PredictSubMode = 'matrix_gaps' | 'new_phage'
 type GroupByMode = 'phage' | 'host'
+type ProbTierFilter = 'all' | 'high' | 'medium_plus'
 
 const subMode = ref<PredictSubMode>('matrix_gaps')
 const groupBy = ref<GroupByMode>('phage')
-const minSimilarityPct = ref<number>(80)
-const minSupportNeighbors = ref<number>(2)
+const probTier = ref<ProbTierFilter>('all')
 const onlyRefractory = ref<boolean>(false)
-const useGenomicFusion = ref<boolean>(true)
 const searchQuery = ref<string>('')
 
 const loadingGaps = ref<boolean>(false)
@@ -78,7 +78,13 @@ interface GroupedPrediction {
   hasGenomicSignal: boolean
 }
 
-const filteredCandidates = computed<GapPredictCandidate[]>(() => {
+function resolveProbTier(prob: number): 'high' | 'medium' | 'low' {
+  if (prob >= 0.75) return 'high'
+  if (prob >= 0.55) return 'medium'
+  return 'low'
+}
+
+const allBaseCandidates = computed<GapPredictCandidate[]>(() => {
   const list = gapReport.value?.candidates ?? []
   const q = searchQuery.value.trim().toLowerCase()
   return list.filter((c) => {
@@ -90,6 +96,27 @@ const filteredCandidates = computed<GapPredictCandidate[]>(() => {
         (c.host_species || '').toLowerCase().includes(q)
       if (!hit) return false
     }
+    return true
+  })
+})
+
+const tierCounts = computed(() => {
+  let high = 0
+  let medium = 0
+  let low = 0
+  for (const c of allBaseCandidates.value) {
+    const t = resolveProbTier(c.predicted_probability)
+    if (t === 'high') high += 1
+    else if (t === 'medium') medium += 1
+    else low += 1
+  }
+  return { total: allBaseCandidates.value.length, high, medium, low, mediumPlus: high + medium }
+})
+
+const filteredCandidates = computed<GapPredictCandidate[]>(() => {
+  return allBaseCandidates.value.filter((c) => {
+    if (probTier.value === 'high') return c.predicted_probability >= 0.75
+    if (probTier.value === 'medium_plus') return c.predicted_probability >= 0.55
     return true
   })
 })
@@ -151,21 +178,17 @@ async function loadGapPredictions(): Promise<void> {
   loadingGaps.value = true
   errorGaps.value = ''
   try {
-    const rawPct = Number(minSimilarityPct.value)
-    const clampedPct = Number.isFinite(rawPct) ? Math.max(50, Math.min(100, rawPct)) : 80
-    minSimilarityPct.value = clampedPct
-    const rawSupport = Number(minSupportNeighbors.value)
-    const clampedSupport = Number.isFinite(rawSupport) ? Math.max(1, Math.min(20, Math.round(rawSupport))) : 2
-    minSupportNeighbors.value = clampedSupport
+    // 自动按最大合理范围推算并给出诚实概率分档，无需手动调参
     const res = await getBridge().predictMatchingGaps({
       panel_id: props.panelId,
       host_species: props.hostSpecies?.trim() || undefined,
       min_lysis_score: props.minLysisScore,
       min_eop: props.minEop,
-      min_similarity: Number((clampedPct / 100).toFixed(4)),
-      min_support_neighbors: clampedSupport,
-      use_genomic_fusion: useGenomicFusion.value,
-      limit: 160,
+      min_similarity: 0.50,
+      min_support_neighbors: 1,
+      min_rbp_similarity: 0.45,
+      use_genomic_fusion: true,
+      limit: 200,
     })
     if (res && res.success !== false) {
       gapReport.value = res
@@ -347,15 +370,39 @@ onMounted(() => {
             </button>
           </div>
 
-          <label class="gp-check">
-            <input
-              v-model="useGenomicFusion"
-              type="checkbox"
-              data-testid="gap-fusion-toggle"
-              @change="loadGapPredictions"
-            />
-            <span>融合尾丝与防御</span>
-          </label>
+          <div class="seg-group" role="tablist" aria-label="概率档位筛选">
+            <button
+              type="button"
+              role="tab"
+              class="seg-btn"
+              :class="{ active: probTier === 'all' }"
+              data-testid="gap-tier-all"
+              @click="probTier = 'all'"
+            >
+              全部 ({{ tierCounts.total }})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="seg-btn"
+              :class="{ active: probTier === 'high' }"
+              data-testid="gap-tier-high"
+              @click="probTier = 'high'"
+            >
+              高可能 ≥75% ({{ tierCounts.high }})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="seg-btn"
+              :class="{ active: probTier === 'medium_plus' }"
+              data-testid="gap-tier-medium"
+              @click="probTier = 'medium_plus'"
+            >
+              中高 ≥55% ({{ tierCounts.mediumPlus }})
+            </button>
+          </div>
+
           <label class="gp-check">
             <input v-model="onlyRefractory" type="checkbox" />
             <span>仅难治菌突破</span>
@@ -365,42 +412,6 @@ onMounted(() => {
 
       <div v-if="subMode === 'matrix_gaps'" class="gp-toolbar-right">
         <input v-model="searchQuery" class="wb-input search-xs" placeholder="检索编号或物种..." />
-        <label class="gp-field">
-          <span>相似 ≥</span>
-          <input
-            v-model.number="minSimilarityPct"
-            type="number"
-            min="50"
-            max="100"
-            step="5"
-            class="wb-input num-xs"
-            data-testid="gap-similarity-input"
-            @change="loadGapPredictions"
-          />
-          <span>%</span>
-        </label>
-        <label class="gp-field">
-          <span>支持 ≥</span>
-          <input
-            v-model.number="minSupportNeighbors"
-            type="number"
-            min="1"
-            max="20"
-            class="wb-input num-xs"
-            data-testid="gap-support-input"
-            @change="loadGapPredictions"
-          />
-          <span>株</span>
-        </label>
-        <button
-          type="button"
-          class="wb-btn-outline compact-btn"
-          :disabled="loadingGaps"
-          data-testid="gap-refresh-btn"
-          @click="loadGapPredictions"
-        >
-          {{ loadingGaps ? '计算中...' : '刷新' }}
-        </button>
         <button
           type="button"
           class="wb-btn-primary compact-btn"
@@ -417,17 +428,18 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- 视角 1：库内空白补测（表型 + RBP 尾丝 + 宿主防御融合） -->
+    <!-- 视角 1：库内空白补测（自动算尽最大可能并标出概率） -->
     <template v-if="subMode === 'matrix_gaps'">
       <div v-if="gapReport" class="summary-strip">
         <span>
-          在当前范围 <strong>{{ gapReport.eligible_compatible_gaps }}</strong> 个未测空位中推算出
-          <strong>{{ filteredCandidates.length }}</strong> 组候选配对（{{ distinctPhageCount }} 株噬菌体、{{ distinctHostCount }} 株宿主）
+          在 <strong>{{ gapReport.eligible_compatible_gaps }}</strong> 个未测空位中自动推算出
+          <strong>{{ tierCounts.total }}</strong> 组潜在配对
+          （高可能 ≥75%：<strong>{{ tierCounts.high }}</strong> · 中等 55~74%：<strong>{{ tierCounts.medium }}</strong> · 较低 &lt;55%：<strong>{{ tierCounts.low }}</strong>）
           <template v-if="gapReport.genomic_fusion_active">
-            · <strong>已融合基因组证据</strong>（尾丝噬菌体 {{ gapReport.phages_with_rbp ?? 0 }} 株、防御宿主 {{ gapReport.hosts_with_defense ?? 0 }} 株）
+            · 已自动融合尾丝与防御特征（噬菌体 {{ gapReport.phages_with_rbp ?? 0 }} 株、宿主 {{ gapReport.hosts_with_defense ?? 0 }} 株）
           </template>
-          <template v-else-if="useGenomicFusion">
-            · 当前仅基于湿实验表型推算（在底部关联注释任务并同步后自动启用尾丝与防御融合）
+          <template v-else>
+            · 当前按湿实验表型自动推算（关联注释/结构任务后将自动融合尾丝与防御特征）
           </template>
         </span>
       </div>
@@ -446,7 +458,12 @@ onMounted(() => {
               />
               <span class="group-rank">#{{ idx + 1 }}</span>
               <strong class="group-name">{{ grp.primaryName }}</strong>
-              <span class="wb-chip success mini-chip">最高 {{ grp.maxProbPct }}%</span>
+              <span
+                class="wb-chip mini-chip"
+                :class="grp.maxProbPct >= 75 ? 'success' : grp.maxProbPct >= 55 ? 'info' : 'warn'"
+              >
+                最高 {{ grp.maxProbPct }}%
+              </span>
               <span v-if="grp.hasRefractory" class="wb-chip danger mini-chip">含难治菌候选</span>
               <span v-if="grp.hasGenomicSignal" class="wb-chip info mini-chip">含尾丝/防御证据</span>
               <span class="group-sub">{{ grp.primarySubtitle }}</span>
@@ -466,11 +483,14 @@ onMounted(() => {
               v-for="item in visibleGroupItems(grp)"
               :key="`${item.phage_sample_id}::${item.host_name}`"
               class="target-pill"
-              :class="{ refractory: item.host_is_refractory }"
+              :class="[
+                `prob-${resolveProbTier(item.predicted_probability)}`,
+                { refractory: item.host_is_refractory },
+              ]"
             >
               <strong>{{ groupBy === 'phage' ? item.host_name : item.phage_name }}</strong>
               <span v-if="groupBy === 'phage' && item.host_species" class="pill-sp">{{ item.host_species }}</span>
-              <span class="pill-score">
+              <span class="pill-score" :class="`score-${resolveProbTier(item.predicted_probability)}`">
                 {{ Math.round(item.predicted_probability * 100) }}% · 预估 {{ item.estimated_lysis_score.toFixed(1) }} 分
               </span>
               <span v-if="item.genomic_evidence?.rbp_similarity_pct !== null && item.genomic_evidence?.rbp_similarity_pct !== undefined" class="pill-rbp">
@@ -513,7 +533,7 @@ onMounted(() => {
         </article>
       </div>
       <div v-else-if="!loadingGaps" class="empty-msg">
-        当前筛选条件下暂无符合要求的高概率预测配对，可调低相似度阈值或更改顶部属别范围。
+        当前范围内暂无足够相似参考株可推算未测空位，可更改顶部属别范围或切至「新测序噬菌体预测」。
       </div>
     </template>
 
@@ -716,6 +736,29 @@ onMounted(() => {
   color: #15803d;
   font-weight: 600;
   font-size: 0.72rem;
+}
+
+.pill-score.score-medium {
+  color: #1d4ed8;
+}
+
+.pill-score.score-low {
+  color: #b45309;
+}
+
+.target-pill.prob-high {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+}
+
+.target-pill.prob-medium {
+  border-color: #bfdbfe;
+  background: #eff6ff;
+}
+
+.target-pill.prob-low {
+  border-color: #fde68a;
+  background: #fffbeb;
 }
 
 .pill-rbp {

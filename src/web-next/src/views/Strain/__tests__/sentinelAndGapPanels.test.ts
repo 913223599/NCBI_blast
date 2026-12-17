@@ -557,10 +557,23 @@ describe('反向筛选组盘、指纹推断、空白格预测与实验板联动'
     expect(listText).toContain('尾丝 91.5%')
     expect(listText).toContain('抵消 CRISPR-Cas')
 
-    // 取消勾选融合开关应以 use_genomic_fusion=false 重算
-    await wrapper.get('[data-testid="gap-fusion-toggle"]').setValue(false)
+    // 侵染预测免手工调参：不再展示相似度/支持数/融合开关，自动按全量自动口径调用
+    expect(wrapper.find('[data-testid="gap-similarity-input"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="gap-support-input"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="gap-fusion-toggle"]').exists()).toBe(false)
+    expect(mockPredictMatchingGaps).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        min_similarity: 0.5,
+        min_support_neighbors: 1,
+        use_genomic_fusion: true,
+      })
+    )
+
+    // 支持按概率分档快捷筛选（高可能 >=75%）
+    await wrapper.get('[data-testid="gap-tier-high"]').trigger('click')
     await flushPromises()
-    expect(mockPredictMatchingGaps).toHaveBeenLastCalledWith(expect.objectContaining({ use_genomic_fusion: false }))
+    expect(wrapper.get('[data-testid="gap-candidates-list"]').text()).toContain('HJPV0004')
+    await wrapper.get('[data-testid="gap-tier-all"]').trigger('click')
 
     // 验证按宿主汇总切换
     await wrapper.get('[data-testid="gap-group-host"]').trigger('click')
@@ -575,11 +588,6 @@ describe('反向筛选组盘、指纹推断、空白格预测与实验板联动'
     await wrapper.get('[data-testid="apply-shared-scope-btn"]').trigger('click')
     await flushPromises()
     expect(mockPredictMatchingGaps).toHaveBeenLastCalledWith(expect.objectContaining({ min_lysis_score: 3 }))
-
-    // 验证预测相似度支持调整至 100% 并自动重算
-    await wrapper.get('[data-testid="gap-similarity-input"]').setValue('100')
-    await flushPromises()
-    expect(mockPredictMatchingGaps).toHaveBeenLastCalledWith(expect.objectContaining({ min_similarity: 1 }))
 
     // 底部极简状态条可拉起统一批量关联弹窗（批量采纳自动匹配）并支持一键同步特征
     expect(wrapper.find('[data-testid="batch-link-tasks-modal"]').exists()).toBe(false)

@@ -25,6 +25,7 @@ from ..services.biobank.infection_predictor import (
 from ..services.biobank.matching_analytics import (
     build_matching_matrix,
     compute_coverage_and_set_cover,
+    evaluate_custom_cocktail_coverage,
 )
 from ..services.biobank.matching_similarity import compute_phenotype_similarity
 from ..services.biobank.matching_store import MatchingStore
@@ -129,13 +130,22 @@ class GapPredictRequest(BaseModel):
     host_species: Optional[str] = None
     min_lysis_score: int = Field(default=2, ge=0, le=5)
     min_eop: float = Field(default=0.01, ge=0.0)
-    min_similarity: float = Field(default=0.80, ge=0.5, le=1.0)
-    min_support_neighbors: int = Field(default=2, ge=1, le=20)
+    min_similarity: float = Field(default=0.50, ge=0.5, le=1.0)
+    min_support_neighbors: int = Field(default=1, ge=1, le=20)
     min_shared_tested: int = Field(default=3, ge=1, le=20)
-    limit: int = Field(default=80, ge=1, le=300)
+    limit: int = Field(default=200, ge=1, le=300)
     include_genomic_prior: bool = True
     use_genomic_fusion: bool = True
-    min_rbp_similarity: float = Field(default=0.65, ge=0.3, le=1.0)
+    min_rbp_similarity: float = Field(default=0.45, ge=0.3, le=1.0)
+
+
+class CustomCoverageRequest(BaseModel):
+    phage_ids: List[str] = Field(default_factory=list)
+    host_names: Optional[List[str]] = None
+    panel_id: Optional[str] = None
+    host_species: Optional[str] = None
+    min_lysis_score: int = Field(default=2, ge=0, le=5)
+    min_eop: float = Field(default=0.01, ge=0.0)
 
 
 class BridgeApplyLinksRequest(BaseModel):
@@ -161,7 +171,7 @@ class PredictNewPhageRequest(BaseModel):
     host_species: Optional[str] = None
     min_lysis_score: int = Field(default=2, ge=0, le=5)
     min_eop: float = Field(default=0.01, ge=0.0)
-    min_rbp_similarity: float = Field(default=0.55, ge=0.3, le=1.0)
+    min_rbp_similarity: float = Field(default=0.40, ge=0.3, le=1.0)
     limit: int = Field(default=80, ge=1, le=300)
     prefer_blast: bool = True
 
@@ -666,6 +676,22 @@ async def infer_from_sentinel_readings(req: SentinelInferRequest) -> Dict[str, A
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/matching/custom-coverage")
+async def evaluate_custom_matching_coverage(req: CustomCoverageRequest) -> Dict[str, Any]:
+    """针对用户手动选择的噬菌体组合与目标宿主范围，实时测算覆盖率、双重保险率与单株独家贡献。"""
+    return await run_in_threadpool(
+        lambda: evaluate_custom_cocktail_coverage(
+            get_matching_store(),
+            phage_ids=req.phage_ids,
+            host_names=req.host_names,
+            panel_id=req.panel_id,
+            host_species=req.host_species,
+            min_lysis_score=req.min_lysis_score,
+            min_eop=req.min_eop,
+        )
+    )
 
 
 @router.post("/matching/predict-gaps")
