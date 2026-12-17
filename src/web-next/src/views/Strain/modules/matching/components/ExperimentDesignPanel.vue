@@ -6,7 +6,7 @@
  */
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import MatchingPlateOrderDialog from './PlateOrderDialog.vue'
-import GenusFilterSelect from './GenusFilterSelect.vue'
+import StrainPhageRangePicker from './StrainPhageRangePicker.vue'
 import { getBridge } from '../../../../../bridge'
 import type { MatchingPanel } from '../../../../../bridge/domains/biobankMatching'
 import type { ExperimentDesignSeed } from '../composables/useMatchingWorkspace'
@@ -15,6 +15,8 @@ import { useConfirmDialog } from '../../../../../composables/useConfirmDialog'
 import { useStrainStore } from '../../../../../stores/strain'
 import { createLogger } from '../../../../../utils/logger'
 import { shouldSubmitOnEnter } from '../../../../../utils/ime'
+import { compareRecordCode, recordLabel } from '../utils/rangePicker'
+import type { RangePickerRecord } from '../utils/rangePicker'
 import {
   buildRowCounts,
   estimatePlates,
@@ -54,14 +56,6 @@ const assayDate = ref('')
 const operator = ref('')
 const newExperimentName = ref('')
 const creating = ref(false)
-const hostKeyword = ref('')
-const phageKeyword = ref('')
-const hostGenusSel = ref<string[]>([])
-const hostSpeciesSel = ref<string[]>([])
-const phageGenusSel = ref<string[]>([])
-const phageSpeciesSel = ref<string[]>([])
-const hostRange = ref('')
-const phageRange = ref('')
 const selectedHostIds = ref<string[]>([])
 const selectedPhageIds = ref<string[]>([])
 const dishShape = ref<DishShape>('square')
@@ -80,112 +74,14 @@ const generatedSummary = ref('')
 const activePendingSeed = ref<ExperimentDesignSeed | null>(null)
 let preserveSeedAcrossCreate = false
 
-const hostListRef = ref<HTMLElement | null>(null)
-const phageListRef = ref<HTMLElement | null>(null)
-// 拖拽框选结束后浏览器仍会派发 click，用该标记抑制一次误触切换
-let suppressNextClick = false
-const dragState = ref<{
-  kind: 'host' | 'phage'
-  startX: number
-  startY: number
-  currentX: number
-  currentY: number
-  /** 起点样本当时是否已选中：已选中则本次拖拽按「取消选择」处理 */
-  deselecting: boolean
-} | null>(null)
-
-function compareRecordCode(a: RecordLike, b: RecordLike): number {
-  const codeA = String(a.sampleCode || a.name || '').trim()
-  const codeB = String(b.sampleCode || b.name || '').trim()
-  return codeA.localeCompare(codeB, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' })
-}
-
 const allHosts = computed(() =>
   strainStore.records.filter((r) => r.sampleType === 'Bacteria').sort(compareRecordCode)
 )
 const allPhages = computed(() =>
   strainStore.records.filter((r) => r.sampleType === 'Phage').sort(compareRecordCode)
 )
-
-interface RecordLike {
-  id: string
-  name: string
-  sampleCode?: string
-  species: string
-  strain?: string
-  accession?: string
-}
-
-function filterRecords(records: RecordLike[], keyword: string): RecordLike[] {
-  const q = keyword.trim().toLowerCase()
-  if (!q) return records
-  return records.filter((r) =>
-    [r.name, r.sampleCode, r.species, r.strain, r.accession]
-      .filter(Boolean)
-      .some((v) => String(v).toLowerCase().includes(q))
-  )
-}
-
-const hostCandidates = computed(() =>
-  filterRecords(allHosts.value as RecordLike[], hostKeyword.value).filter((record) =>
-    matchesGenusFilter(record, hostGenusSel.value, hostSpeciesSel.value)
-  )
-)
-const phageCandidates = computed(() =>
-  filterRecords(allPhages.value as RecordLike[], phageKeyword.value).filter((record) =>
-    matchesGenusFilter(record, phageGenusSel.value, phageSpeciesSel.value)
-  )
-)
-
-/** 属/种筛选：选属=整属，选种=仅该种；都为空=全部 */
-function matchesGenusFilter(record: RecordLike, genera: string[], speciesNames: string[]): boolean {
-  if (genera.length === 0 && speciesNames.length === 0) return true
-  if (genera.includes(genusOf(record))) return true
-  return Boolean(record.species && speciesNames.includes(record.species))
-}
-
-/** 属码：优先用台账 codeGenus，其次取编号前缀（SMPS0001 → SMPS、HJBV0001 → HJBV） */
-function genusOf(record: RecordLike): string {
-  const codeGenus = (record as { codeGenus?: string }).codeGenus
-  if (codeGenus && String(codeGenus).trim()) return String(codeGenus).trim().toUpperCase()
-  const code = (record.sampleCode || record.name || '').toUpperCase()
-  const match = code.match(/^([A-Z]{2,6})/)
-  return match?.[1] ?? '其他'
-}
-
-interface GenusSpeciesCount {
-  name: string
-  count: number
-}
-
-interface GenusGroup {
-  code: string
-  count: number
-  species: GenusSpeciesCount[]
-}
-
-function buildGenusGroups(records: RecordLike[]): GenusGroup[] {
-  const map = new Map<string, GenusGroup>()
-  for (const record of records) {
-    const code = genusOf(record)
-    const entry = map.get(code) ?? { code, count: 0, species: [] }
-    entry.count += 1
-    const speciesName = (record.species || '').trim()
-    if (speciesName) {
-      const existing = entry.species.find((item) => item.name === speciesName)
-      if (existing) existing.count += 1
-      else entry.species.push({ name: speciesName, count: 1 })
-    }
-    map.set(code, entry)
-  }
-  for (const group of map.values()) {
-    group.species.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
-  }
-  return [...map.values()].sort((a, b) => a.code.localeCompare(b.code))
-}
-
-const hostGenusOptions = computed(() => buildGenusGroups(allHosts.value as RecordLike[]))
-const phageGenusOptions = computed(() => buildGenusGroups(allPhages.value as RecordLike[]))
+const hostPickerRecords = computed<RangePickerRecord[]>(() => allHosts.value as RangePickerRecord[])
+const phagePickerRecords = computed<RangePickerRecord[]>(() => allPhages.value as RangePickerRecord[])
 
 const layout = computed<PlateLayout>(() => {
   const base = generateRowLayout(dishShape.value, rowCounts.value)
@@ -353,19 +249,6 @@ watch(
   }
 )
 
-const marqueeStyle = computed(() => {
-  const drag = dragState.value
-  if (!drag) return {}
-  const left = Math.min(drag.startX, drag.currentX)
-  const top = Math.min(drag.startY, drag.currentY)
-  return {
-    left: `${left}px`,
-    top: `${top}px`,
-    width: `${Math.abs(drag.currentX - drag.startX)}px`,
-    height: `${Math.abs(drag.currentY - drag.startY)}px`,
-  }
-})
-
 function defaultCode(): string {
   const now = new Date()
   const mmdd = `${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`
@@ -417,10 +300,6 @@ function resetFromPanel(): void {
   })
 }
 
-function toggleSelection(list: string[], id: string): string[] {
-  return list.includes(id) ? list.filter((item) => item !== id) : [...list, id]
-}
-
 function onShapeChange(shape: DishShape): void {
   dishShape.value = shape
   pointOrder.value = null
@@ -428,199 +307,10 @@ function onShapeChange(shape: DishShape): void {
   applyRowCounts(buildRowCounts(PLATE_PRESETS[shape][0]?.capacity ?? 24))
 }
 
-function recordLabel(record: { name: string; sampleCode?: string }): string {
-  return record.sampleCode || record.name
-}
-
-function setListSelection(kind: 'host' | 'phage', ids: string[]): void {
-  if (kind === 'host') selectedHostIds.value = ids
-  else selectedPhageIds.value = ids
-}
-
-function selectAll(kind: 'host' | 'phage'): void {
-  const ids = (kind === 'host' ? hostCandidates.value : phageCandidates.value).map((r) => r.id)
-  setListSelection(kind, ids)
-}
-
-function clearSelection(kind: 'host' | 'phage'): void {
-  setListSelection(kind, [])
-}
-
-function compareCode(a: string, b: string): number {
-  const ma = a.match(/^(.*?)(\d+)$/)
-  const mb = b.match(/^(.*?)(\d+)$/)
-  if (ma && mb && (ma[1] ?? '').toUpperCase() === (mb[1] ?? '').toUpperCase()) {
-    return Number(ma[2] ?? 0) - Number(mb[2] ?? 0)
-  }
-  return a.localeCompare(b)
-}
-
-/** 解析编号区间：优先用 `~`/`～`/`至`/`到` 分隔，其次用 `-`；第二段可只写数字（如 HJBV0001-10）。 */
-function parseCodeRange(text: string): { start: string; end: string } | null {
-  const cleaned = text.trim()
-  if (!cleaned) return null
-  const explicitSep = /\s*(?:~|～|至|到)\s*/.test(cleaned)
-  const parts = explicitSep
-    ? cleaned.split(/\s*(?:~|～|至|到)\s*/).filter(Boolean)
-    : cleaned.split(/\s*-\s*/).filter(Boolean)
-  const first = parts[0]
-  if (!first) return null
-  if (parts.length === 1) return { start: first.toUpperCase(), end: first.toUpperCase() }
-  if (parts.length !== 2) return null
-  const second = parts[1]
-  if (!second) return null
-  const firstMatch = first.match(/^(.*?)(\d+)$/)
-  const secondDigits = second.match(/^(\d+)$/)
-  const start = first.toUpperCase()
-  let end = second.toUpperCase()
-  if (firstMatch && secondDigits && firstMatch[1] !== undefined && firstMatch[2] !== undefined && secondDigits[1] !== undefined) {
-    end = `${firstMatch[1]}${secondDigits[1].padStart(firstMatch[2].length, '0')}`.toUpperCase()
-  }
-  return { start, end }
-}
-
-function applyCodeRange(kind: 'host' | 'phage'): void {
-  const raw = kind === 'host' ? hostRange.value : phageRange.value
-  const parsed = parseCodeRange(raw)
-  if (!parsed) {
-    appStore.showNotification('编号区间格式示例：HJBV0001-HJBV0010', 'warning')
-    return
-  }
-  const pool = (kind === 'host' ? allHosts.value : allPhages.value) as RecordLike[]
-  const hits = pool.filter((record) => {
-    const code = recordLabel(record).toUpperCase()
-    return compareCode(code, parsed.start) >= 0 && compareCode(code, parsed.end) <= 0
-  })
-  setListSelection(kind, hits.map((r) => r.id))
-  if (kind === 'host') hostRange.value = ''
-  else phageRange.value = ''
-  appStore.showNotification(
-    hits.length ? `已按编号区间选中 ${hits.length} 个${kind === 'host' ? '宿主' : '噬菌体'}` : '区间内没有匹配编号',
-    hits.length ? 'success' : 'info'
-  )
-}
-
-function listEl(kind: 'host' | 'phage'): HTMLElement | null {
-  return kind === 'host' ? hostListRef.value : phageListRef.value
-}
-
-function selectGenus(kind: 'host' | 'phage'): void {
-  const genera = kind === 'host' ? hostGenusSel.value : phageGenusSel.value
-  const speciesNames = kind === 'host' ? hostSpeciesSel.value : phageSpeciesSel.value
-  const pool = (kind === 'host' ? allHosts.value : allPhages.value) as RecordLike[]
-  if (genera.length === 0 && speciesNames.length === 0) {
-    setListSelection(kind, pool.map((record) => record.id))
-    appStore.showNotification(`已选中全部 ${pool.length} 个样本`, 'success')
-    return
-  }
-  const ids = pool.filter((record) => matchesGenusFilter(record, genera, speciesNames)).map((record) => record.id)
-  const hint = [
-    genera.length ? `${genera.join('/')} 属` : '',
-    speciesNames.length ? `${speciesNames.join('/')} 种` : '',
-  ]
-    .filter(Boolean)
-    .join(' + ')
-  setListSelection(kind, ids)
-  appStore.showNotification(`已选中 ${hint} 的 ${ids.length} 个样本`, 'success')
-}
-
-function onItemClick(kind: 'host' | 'phage', id: string): void {
-  if (suppressNextClick) {
-    suppressNextClick = false
-    return
-  }
-  if (kind === 'host') selectedHostIds.value = toggleSelection(selectedHostIds.value, id)
-  else selectedPhageIds.value = toggleSelection(selectedPhageIds.value, id)
-}
-
-function onListPointerDown(kind: 'host' | 'phage', event: PointerEvent): void {
-  if (event.button !== 0) return
-  const target = event.target as HTMLElement
-  if (target.closest('input, button, textarea, a')) return
-  const container = listEl(kind)
-  if (!container) return
-  suppressNextClick = false
-  const origin = target.closest<HTMLElement>('[data-record-id]')
-  const originId = origin?.dataset.recordId
-  const current = kind === 'host' ? selectedHostIds.value : selectedPhageIds.value
-  const rect = container.getBoundingClientRect()
-  const x = event.clientX - rect.left
-  const y = event.clientY - rect.top
-  dragState.value = {
-    kind,
-    startX: x,
-    startY: y,
-    currentX: x,
-    currentY: y,
-    deselecting: Boolean(originId && current.includes(originId)),
-  }
-  if (typeof container.setPointerCapture === 'function') {
-    try {
-      container.setPointerCapture(event.pointerId)
-    } catch {
-      // 指针捕获在部分环境（如测试）不可用，忽略即可
-    }
-  }
-}
-
-function onListPointerMove(event: PointerEvent): void {
-  const drag = dragState.value
-  if (!drag) return
-  const container = listEl(drag.kind)
-  if (!container) return
-  const rect = container.getBoundingClientRect()
-  dragState.value = {
-    ...drag,
-    currentX: event.clientX - rect.left,
-    currentY: event.clientY - rect.top,
-  }
-}
-
-function onListPointerUp(event: PointerEvent): void {
-  void event
-  const drag = dragState.value
-  dragState.value = null
-  if (!drag) return
-  const container = listEl(drag.kind)
-  if (!container) return
-  const rect = container.getBoundingClientRect()
-  const left = Math.min(drag.startX, drag.currentX) + rect.left
-  const right = Math.max(drag.startX, drag.currentX) + rect.left
-  const top = Math.min(drag.startY, drag.currentY) + rect.top
-  const bottom = Math.max(drag.startY, drag.currentY) + rect.top
-  // 位移太小视作普通点击，交给复选框处理
-  if (right - left < 4 && bottom - top < 4) return
-  suppressNextClick = true
-
-  const hits: string[] = []
-  container.querySelectorAll<HTMLElement>('[data-record-id]').forEach((node) => {
-    const itemRect = node.getBoundingClientRect()
-    const intersects =
-      itemRect.left < right && itemRect.right > left && itemRect.top < bottom && itemRect.bottom > top
-    if (intersects) {
-      const id = node.dataset.recordId
-      if (id) hits.push(id)
-    }
-  })
-  if (hits.length === 0) return
-  const current = drag.kind === 'host' ? selectedHostIds.value : selectedPhageIds.value
-  const hitSet = new Set(hits)
-  const next = drag.deselecting
-    ? current.filter((id) => !hitSet.has(id))
-    : Array.from(new Set([...current, ...hits]))
-  setListSelection(drag.kind, next)
-}
-
 function onEnterCreateExperiment(event: KeyboardEvent): void {
   if (!shouldSubmitOnEnter(event)) return
   event.preventDefault()
   void createExperiment()
-}
-
-function onEnterApplyRange(kind: 'host' | 'phage', event: KeyboardEvent): void {
-  if (!shouldSubmitOnEnter(event)) return
-  event.preventDefault()
-  applyCodeRange(kind)
 }
 
 async function createExperiment(): Promise<void> {
@@ -711,7 +401,7 @@ async function handleGenerate(): Promise<void> {
 }
 
 function matchRecordIdsFromSeed(
-  pool: RecordLike[],
+  pool: RangePickerRecord[],
   ids: string[],
   names: string[]
 ): string[] {
@@ -733,8 +423,8 @@ function tryApplyPrefillSeed(): void {
   if (!seed) return
   if (allHosts.value.length === 0 && allPhages.value.length === 0) return
 
-  const matchedHosts = matchRecordIdsFromSeed(allHosts.value as RecordLike[], seed.hostIds, seed.hostNames)
-  const matchedPhages = matchRecordIdsFromSeed(allPhages.value as RecordLike[], seed.phageIds, seed.phageNames)
+  const matchedHosts = matchRecordIdsFromSeed(hostPickerRecords.value, seed.hostIds, seed.hostNames)
+  const matchedPhages = matchRecordIdsFromSeed(phagePickerRecords.value, seed.phageIds, seed.phageNames)
   if (matchedHosts.length > 0) {
     selectedHostIds.value = matchedHosts
   }
@@ -821,147 +511,13 @@ watch(
           <span class="step-hint">一板一宿主；支持编号区间与拖拽框选</span>
         </header>
 
-        <div class="scope-grid">
-          <div class="scope-column">
-            <div class="scope-toolbar">
-              <strong>宿主菌</strong>
-              <span class="scope-count">{{ selectedHostIds.length }}/{{ allHosts.length }}</span>
-              <span class="scope-actions">
-                <button type="button" class="mini-btn" @click="selectAll('host')">全选筛选</button>
-                <button type="button" class="mini-btn" @click="clearSelection('host')">清空</button>
-              </span>
-            </div>
-            <div class="genus-row">
-              <GenusFilterSelect
-                v-model="hostGenusSel"
-                v-model:species-value="hostSpeciesSel"
-                :genera="hostGenusOptions"
-                :total="allHosts.length"
-                testid="host-genus-select"
-              />
-              <button
-                type="button"
-                class="mini-btn"
-                data-testid="select-host-genus-btn"
-                @click="selectGenus('host')"
-              >
-                整属选中
-              </button>
-            </div>
-            <div class="range-row">
-              <input
-                v-model="hostRange"
-                class="wb-input range-input"
-                data-testid="host-range-input"
-                placeholder="编号区间：HJBV0001-HJBV0012 回车选中"
-                @keydown.enter="onEnterApplyRange('host', $event)"
-              />
-              <button type="button" class="mini-btn" @click="applyCodeRange('host')">应用</button>
-            </div>
-            <input v-model="hostKeyword" class="wb-input" placeholder="按编号 / 名称 / 物种检索" />
-            <div
-              ref="hostListRef"
-              class="list-shell"
-              @pointerdown="onListPointerDown('host', $event)"
-              @pointermove="onListPointerMove($event)"
-              @pointerup="onListPointerUp($event)"
-              @pointercancel="dragState = null"
-            >
-              <ul class="record-list" data-testid="host-candidate-list">
-                <li
-                  v-for="record in hostCandidates"
-                  :key="record.id"
-                  :data-record-id="record.id"
-                  class="record-item"
-                  :class="{ selected: selectedHostIds.includes(record.id) }"
-                  @click="onItemClick('host', record.id)"
-                >
-                  <input
-                    type="checkbox"
-                    :checked="selectedHostIds.includes(record.id)"
-                    @click.stop
-                    @change="selectedHostIds = toggleSelection(selectedHostIds, record.id)"
-                  />
-                  <span class="record-code">{{ recordLabel(record) }}</span>
-                  <span class="record-genus">{{ genusOf(record) }}</span>
-                  <span class="record-species">{{ record.species }}</span>
-                </li>
-                <li v-if="hostCandidates.length === 0" class="record-empty">没有匹配的宿主菌株</li>
-              </ul>
-              <div v-if="dragState?.kind === 'host'" class="list-marquee" :style="marqueeStyle" />
-            </div>
-          </div>
-
-          <div class="scope-column">
-            <div class="scope-toolbar">
-              <strong>噬菌体</strong>
-              <span class="scope-count">{{ selectedPhageIds.length }}/{{ allPhages.length }}</span>
-              <span class="scope-actions">
-                <button type="button" class="mini-btn" @click="selectAll('phage')">全选筛选</button>
-                <button type="button" class="mini-btn" @click="clearSelection('phage')">清空</button>
-              </span>
-            </div>
-            <div class="genus-row">
-              <GenusFilterSelect
-                v-model="phageGenusSel"
-                v-model:species-value="phageSpeciesSel"
-                :genera="phageGenusOptions"
-                :total="allPhages.length"
-                testid="phage-genus-select"
-              />
-              <button
-                type="button"
-                class="mini-btn"
-                data-testid="select-phage-genus-btn"
-                @click="selectGenus('phage')"
-              >
-                整属选中
-              </button>
-            </div>
-            <div class="range-row">
-              <input
-                v-model="phageRange"
-                class="wb-input range-input"
-                data-testid="phage-range-input"
-                placeholder="编号区间：HJV0001-HJV0030 回车选中"
-                @keydown.enter="onEnterApplyRange('phage', $event)"
-              />
-              <button type="button" class="mini-btn" @click="applyCodeRange('phage')">应用</button>
-            </div>
-            <input v-model="phageKeyword" class="wb-input" placeholder="按编号 / 名称 / 物种检索" />
-            <div
-              ref="phageListRef"
-              class="list-shell"
-              @pointerdown="onListPointerDown('phage', $event)"
-              @pointermove="onListPointerMove($event)"
-              @pointerup="onListPointerUp($event)"
-              @pointercancel="dragState = null"
-            >
-              <ul class="record-list" data-testid="phage-candidate-list">
-                <li
-                  v-for="record in phageCandidates"
-                  :key="record.id"
-                  :data-record-id="record.id"
-                  class="record-item"
-                  :class="{ selected: selectedPhageIds.includes(record.id) }"
-                  @click="onItemClick('phage', record.id)"
-                >
-                  <input
-                    type="checkbox"
-                    :checked="selectedPhageIds.includes(record.id)"
-                    @click.stop
-                    @change="selectedPhageIds = toggleSelection(selectedPhageIds, record.id)"
-                  />
-                  <span class="record-code">{{ recordLabel(record) }}</span>
-                  <span class="record-genus">{{ genusOf(record) }}</span>
-                  <span class="record-species">{{ record.species }}</span>
-                </li>
-                <li v-if="phageCandidates.length === 0" class="record-empty">没有匹配的噬菌体</li>
-              </ul>
-              <div v-if="dragState?.kind === 'phage'" class="list-marquee" :style="marqueeStyle" />
-            </div>
-          </div>
-        </div>
+        <StrainPhageRangePicker
+          v-model:selected-host-ids="selectedHostIds"
+          v-model:selected-phage-ids="selectedPhageIds"
+          :hosts="hostPickerRecords"
+          :phages="phagePickerRecords"
+          :auto-sort="false"
+        />
       </section>
 
       <!-- 右栏：实验信息 / 板型 / 预演 -->

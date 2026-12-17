@@ -17,7 +17,60 @@ vi.mock('../../../bridge', () => ({
 
 import CoverageAndBridgePanel from '../modules/matching/components/CoverageAndBridgePanel.vue'
 
-describe('自定义噬菌体/宿主组合覆盖率测算独立页签', () => {
+function buildCoverageReport() {
+  return {
+    panel_id: 'panel_01',
+    min_lysis_score: 2,
+    min_eop: 0.01,
+    total_phages: 2,
+    total_hosts: 3,
+    total_assays: 4,
+    positive_assays: 3,
+    covered_hosts_count: 2,
+    coverage_pct: 66.7,
+    available_species: ['溶藻弧菌', '沙门氏菌'],
+    species_breakdown: [],
+    phage_stats: [
+      {
+        phage_sample_id: 'p2',
+        phage_name: 'HJPV0002',
+        covered_hosts_count: 1,
+        tested_hosts_count: 2,
+        total_hosts: 3,
+        coverage_rate: 0.333,
+        coverage_pct: 33.3,
+        mean_lysis_score: 3.0,
+        mean_eop: null,
+      },
+      {
+        phage_sample_id: 'p1',
+        phage_name: 'HJPV0001',
+        covered_hosts_count: 2,
+        tested_hosts_count: 2,
+        total_hosts: 3,
+        coverage_rate: 0.667,
+        coverage_pct: 66.7,
+        mean_lysis_score: 4.0,
+        mean_eop: null,
+      },
+    ],
+    host_stats: [
+      { host_name: 'SMBS0001', host_strain_id: 'h3', host_species: '沙门氏菌', covering_phages_count: 0, tested_phages_count: 0, is_refractory: true },
+      { host_name: 'HJBV0002', host_strain_id: 'h2', host_species: '溶藻弧菌', covering_phages_count: 1, tested_phages_count: 2, is_refractory: false },
+      { host_name: 'HJBV0001', host_strain_id: 'h1', host_species: '溶藻弧菌', covering_phages_count: 2, tested_phages_count: 2, is_refractory: false },
+    ],
+    refractory_hosts: [],
+    recommended_set: {
+      steps: [],
+      phage_ids: ['p1', 'p2'],
+      total_covered: 2,
+      total_hosts: 3,
+      coverage_pct: 66.7,
+    },
+  }
+}
+
+describe('自定义噬菌体/宿主组合覆盖率测算独立页签（复用实验设计选株器）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
@@ -110,60 +163,11 @@ describe('自定义噬菌体/宿主组合覆盖率测算独立页签', () => {
     })
   })
 
-  it('可在独立页签手动挑选噬菌体与宿主测算覆盖率、独家贡献，并将空白位点导入实验设计', async () => {
+  async function mountCustomTab() {
     const wrapper = mount(CoverageAndBridgePanel, {
       props: {
         panelId: 'panel_01',
-        coverageReport: {
-          panel_id: 'panel_01',
-          min_lysis_score: 2,
-          min_eop: 0.01,
-          total_phages: 2,
-          total_hosts: 3,
-          total_assays: 4,
-          positive_assays: 3,
-          covered_hosts_count: 2,
-          coverage_pct: 66.7,
-          available_species: ['溶藻弧菌', '沙门氏菌'],
-          species_breakdown: [],
-          phage_stats: [
-            {
-              phage_sample_id: 'p1',
-              phage_name: 'HJPV0001',
-              covered_hosts_count: 2,
-              tested_hosts_count: 2,
-              total_hosts: 3,
-              coverage_rate: 0.667,
-              coverage_pct: 66.7,
-              mean_lysis_score: 4.0,
-              mean_eop: null,
-            },
-            {
-              phage_sample_id: 'p2',
-              phage_name: 'HJPV0002',
-              covered_hosts_count: 1,
-              tested_hosts_count: 2,
-              total_hosts: 3,
-              coverage_rate: 0.333,
-              coverage_pct: 33.3,
-              mean_lysis_score: 3.0,
-              mean_eop: null,
-            },
-          ],
-          host_stats: [
-            { host_name: 'HJBV0001', host_strain_id: 'h1', host_species: '溶藻弧菌', covering_phages_count: 2, tested_phages_count: 2, is_refractory: false },
-            { host_name: 'HJBV0002', host_strain_id: 'h2', host_species: '溶藻弧菌', covering_phages_count: 1, tested_phages_count: 2, is_refractory: false },
-            { host_name: 'SMBS0001', host_strain_id: 'h3', host_species: '沙门氏菌', covering_phages_count: 0, tested_phages_count: 0, is_refractory: true },
-          ],
-          refractory_hosts: [],
-          recommended_set: {
-            steps: [],
-            phage_ids: ['p1', 'p2'],
-            total_covered: 2,
-            total_hosts: 3,
-            coverage_pct: 66.7,
-          },
-        },
+        coverageReport: buildCoverageReport(),
         genomicBridge: null,
         phages: [],
         hosts: [],
@@ -178,15 +182,31 @@ describe('自定义噬菌体/宿主组合覆盖率测算独立页签', () => {
       },
     })
     await flushPromises()
-
-    // 切到独立「自定义组合测算」子页签
     await wrapper.get('[data-testid="subview-tab-custom"]').trigger('click')
     await flushPromises()
+    return wrapper
+  }
+
+  it('复用实验设计选株器：按编号自然排序，支持编号区间、勾选与整属选中测算覆盖率并导入补测', async () => {
+    const wrapper = await mountCustomTab()
     expect(wrapper.find('[data-testid="custom-coverage-simulator"]').exists()).toBe(true)
 
-    // 手动勾选 p1 与 p2
-    await wrapper.get('[data-testid="custom-phage-check-p1"]').setValue(true)
-    await wrapper.get('[data-testid="custom-phage-check-p2"]').setValue(true)
+    // 验证自然排序（与实验设计选株器一致）
+    const hostCodes = wrapper
+      .get('[data-testid="host-candidate-list"]')
+      .findAll('.record-code')
+      .map((n) => n.text())
+    const phageCodes = wrapper
+      .get('[data-testid="phage-candidate-list"]')
+      .findAll('.record-code')
+      .map((n) => n.text())
+    expect(hostCodes).toEqual(['HJBV0001', 'HJBV0002', 'SMBS0001'])
+    expect(phageCodes).toEqual(['HJPV0001', 'HJPV0002'])
+
+    // 通过编号区间快速选中噬菌体 HJPV0001-0002（不选宿主时默认测算当前范围全部宿主）
+    const phageRange = wrapper.get('[data-testid="phage-range-input"]')
+    await phageRange.setValue('HJPV0001-0002')
+    await phageRange.trigger('keydown', { key: 'Enter' })
     await flushPromises()
 
     expect(mockEvaluateCustomCoverage).toHaveBeenLastCalledWith(
@@ -200,11 +220,13 @@ describe('自定义噬菌体/宿主组合覆盖率测算独立页签', () => {
     expect(wrapper.get('[data-testid="custom-phage-contrib-table"]').text()).toContain('独家 1 株')
     expect(wrapper.get('[data-testid="custom-phage-contrib-table"]').text()).toContain('可被组内其余噬菌体平替')
 
-    // 切至手动挑选宿主，仅勾 HJBV0001 与 HJBV0002
-    await wrapper.get('[data-testid="custom-host-mode-manual"]').trigger('click')
-    await wrapper.get('[data-testid="custom-host-check-HJBV0001"]').setValue(true)
-    await wrapper.get('[data-testid="custom-host-check-HJBV0002"]').setValue(true)
+    // 使用属筛选「整属选中」HJBV 属宿主，自动切为仅测算所选宿主子集
+    await wrapper.get('[data-testid="host-genus-select"]').trigger('click')
+    const panel = wrapper.get('[data-testid="host-genus-select-panel"]')
+    await panel.get('[data-testid="host-genus-select-option-HJBV"]').setValue(true)
+    await wrapper.get('[data-testid="select-host-genus-btn"]').trigger('click')
     await flushPromises()
+
     expect(mockEvaluateCustomCoverage).toHaveBeenLastCalledWith(
       expect.objectContaining({
         phage_ids: ['p1', 'p2'],
@@ -219,5 +241,27 @@ describe('自定义噬菌体/宿主组合覆盖率测算独立页签', () => {
       phageIds: ['p1', 'p2'],
       hostNames: ['SMBS0001'],
     })
+  })
+
+  it('支持「带入推荐鸡尾酒」与「仅难治菌」快捷操作', async () => {
+    const wrapper = await mountCustomTab()
+
+    await wrapper.get('[data-testid="custom-apply-recommended-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockEvaluateCustomCoverage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        phage_ids: ['p1', 'p2'],
+        host_names: null,
+      })
+    )
+
+    await wrapper.get('[data-testid="custom-select-refractory-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockEvaluateCustomCoverage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        phage_ids: ['p1', 'p2'],
+        host_names: ['SMBS0001'],
+      })
+    )
   })
 })

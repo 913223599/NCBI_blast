@@ -5,6 +5,7 @@
  * 单株独家贡献/可平替性、漏网全阴与未测空白宿主，并支持将空白位点一键导入实验设计补测。
  */
 import { computed, ref, watch } from 'vue'
+import StrainPhageRangePicker from './StrainPhageRangePicker.vue'
 import { getBridge } from '../../../../../bridge'
 import type {
   CoverageReportResponse,
@@ -14,6 +15,7 @@ import type {
 } from '../../../../../bridge/domains/biobankMatching'
 import { createLogger } from '../../../../../utils/logger'
 import type { ExperimentDesignSeed } from '../composables/useMatchingWorkspace'
+import type { RangePickerRecord } from '../utils/rangePicker'
 
 const logger = createLogger('CustomCoverageSimulator')
 
@@ -39,11 +41,8 @@ const emit = defineEmits<{
 }>()
 
 const selectedPhageIds = ref<string[]>([])
-const hostScopeMode = ref<'all_in_scope' | 'manual'>('all_in_scope')
 const selectedHostNames = ref<string[]>([])
 
-const phageSearch = ref<string>('')
-const hostSearch = ref<string>('')
 const detailStatusFilter = ref<'all' | 'refractory_tested' | 'untested' | 'covered_single' | 'covered_multi'>('all')
 const detailSearch = ref<string>('')
 
@@ -56,13 +55,39 @@ function resolvePhageId(p: PhageCoverageStat): string {
   return (p.phage_sample_id || p.phage_id || '').trim()
 }
 
-function resolvePhageCovPct(p: PhageCoverageStat): number {
-  if (typeof p.coverage_pct === 'number') return p.coverage_pct
-  return Math.round((p.coverage_rate || 0) * 1000) / 10
-}
-
 const availablePhages = computed(() => props.coverageReport?.phage_stats ?? [])
 const availableHosts = computed(() => props.coverageReport?.host_stats ?? [])
+
+const refractoryHostNames = computed(() =>
+  availableHosts.value.filter((h) => h.is_refractory).map((h) => h.host_name)
+)
+
+const hostPickerRecords = computed<RangePickerRecord[]>(() =>
+  availableHosts.value.map((h) => ({
+    id: h.host_name,
+    name: h.host_name,
+    sampleCode: h.host_name,
+    species: h.host_species || '',
+    tagText: h.is_refractory ? '难治' : undefined,
+    tagTone: 'danger',
+  }))
+)
+
+const phagePickerRecords = computed<RangePickerRecord[]>(() =>
+  availablePhages.value.map((p) => ({
+    id: resolvePhageId(p),
+    name: p.phage_name,
+    sampleCode: p.phage_name,
+    species: '',
+    metaText: `覆${p.covered_hosts_count}株`,
+  }))
+)
+
+const hostCountHint = computed(() =>
+  selectedHostNames.value.length === 0
+    ? `未勾选默认测全部 ${availableHosts.value.length} 株`
+    : `仅测已选 ${selectedHostNames.value.length} 株`
+)
 
 const recommendedPhageIds = computed<string[]>(() => {
   const rec = props.coverageReport?.recommended_set
@@ -75,39 +100,6 @@ const recommendedPhageIds = computed<string[]>(() => {
   }
   return (rec.steps || []).map((s) => s.phage_sample_id || s.phage_id || '').filter((id): id is string => Boolean(id))
 })
-
-const filteredPhageOptions = computed(() => {
-  const q = phageSearch.value.trim().toLowerCase()
-  if (!q) return availablePhages.value
-  return availablePhages.value.filter(
-    (p) => p.phage_name.toLowerCase().includes(q) || resolvePhageId(p).toLowerCase().includes(q)
-  )
-})
-
-const filteredHostOptions = computed(() => {
-  const q = hostSearch.value.trim().toLowerCase()
-  if (!q) return availableHosts.value
-  return availableHosts.value.filter(
-    (h) =>
-      h.host_name.toLowerCase().includes(q) ||
-      (h.host_species || '').toLowerCase().includes(q)
-  )
-})
-
-const hostSpeciesGroups = computed(() => {
-  const counts = new Map<string, number>()
-  for (const h of availableHosts.value) {
-    const sp = (h.host_species || '').trim() || '未标注物种'
-    counts.set(sp, (counts.get(sp) || 0) + 1)
-  }
-  return Array.from(counts.entries())
-    .map(([species, count]) => ({ species, count }))
-    .sort((a, b) => b.count - a.count || a.species.localeCompare(b.species))
-})
-
-const effectiveTargetHostsCount = computed(() =>
-  hostScopeMode.value === 'manual' ? selectedHostNames.value.length : availableHosts.value.length
-)
 
 const filteredHostDetails = computed<CustomCoverageHostDetail[]>(() => {
   const list = result.value?.host_details ?? []
@@ -131,12 +123,6 @@ function togglePhage(pid: string): void {
     : [...selectedPhageIds.value, pid]
 }
 
-function toggleHost(hostName: string): void {
-  selectedHostNames.value = selectedHostNames.value.includes(hostName)
-    ? selectedHostNames.value.filter((h) => h !== hostName)
-    : [...selectedHostNames.value, hostName]
-}
-
 function applyRecommendedCocktail(): void {
   if (recommendedPhageIds.value.length > 0) {
     selectedPhageIds.value = [...recommendedPhageIds.value]
@@ -152,34 +138,13 @@ function clearPhages(): void {
   selectedPhageIds.value = []
 }
 
-function selectHostsBySpecies(species: string): void {
-  const matches = availableHosts.value
-    .filter((h) => ((h.host_species || '').trim() || '未标注物种') === species)
-    .map((h) => h.host_name)
-  const merged = new Set([...selectedHostNames.value, ...matches])
-  selectedHostNames.value = Array.from(merged)
-}
-
-function selectAllHosts(): void {
-  selectedHostNames.value = availableHosts.value.map((h) => h.host_name)
-}
-
 function selectRefractoryHostsOnly(): void {
-  selectedHostNames.value = availableHosts.value.filter((h) => h.is_refractory).map((h) => h.host_name)
-}
-
-function clearHosts(): void {
-  selectedHostNames.value = []
+  selectedHostNames.value = [...refractoryHostNames.value]
 }
 
 async function runSimulation(): Promise<void> {
   const pids = selectedPhageIds.value
   if (pids.length === 0) {
-    result.value = null
-    errorText.value = ''
-    return
-  }
-  if (hostScopeMode.value === 'manual' && selectedHostNames.value.length === 0) {
     result.value = null
     errorText.value = ''
     return
@@ -191,7 +156,7 @@ async function runSimulation(): Promise<void> {
   try {
     const res = await getBridge().evaluateCustomCoverage({
       phage_ids: pids,
-      host_names: hostScopeMode.value === 'manual' ? selectedHostNames.value : null,
+      host_names: selectedHostNames.value.length > 0 ? selectedHostNames.value : null,
       panel_id: props.panelId,
       host_species: props.hostSpecies?.trim() || undefined,
       min_lysis_score: props.minLysisScore,
@@ -264,7 +229,7 @@ watch(
 )
 
 watch(
-  [selectedPhageIds, hostScopeMode, selectedHostNames],
+  [selectedPhageIds, selectedHostNames],
   () => {
     void runSimulation()
   },
@@ -280,7 +245,7 @@ watch(
         <div>
           <h4 class="section-heading">自定义噬菌体 / 宿主组合覆盖率测算</h4>
           <p class="section-sub">
-            自由勾选手头拟复配的噬菌体与目标测试宿主，实时核算真实覆盖率、多株双重保险率与单株不可替代贡献。
+            复用实验设计选株器，支持属/种筛选、编号区间与鼠标拖拽框选；右侧勾选噬菌体后立即测算，左侧宿主不勾选时默认测算当前范围全部宿主。
           </p>
         </div>
         <div class="picker-quick-actions">
@@ -305,140 +270,39 @@ watch(
         </div>
       </div>
 
-      <div class="picker-grid">
-        <!-- 左列：勾选噬菌体 -->
-        <div class="picker-col">
-          <div class="col-head">
-            <strong>1. 勾选噬菌体组合（已选 {{ selectedPhageIds.length }} / {{ availablePhages.length }} 株）</strong>
-            <input
-              v-model="phageSearch"
-              type="text"
-              class="wb-input search-xs"
-              placeholder="搜索噬菌体编号..."
-              data-testid="custom-phage-search"
-            />
-          </div>
-          <div class="check-scroll-list" data-testid="custom-phage-list">
-            <div v-if="filteredPhageOptions.length === 0" class="empty-mini">当前范围无可勾选噬菌体</div>
-            <label
-              v-for="p in filteredPhageOptions"
-              :key="resolvePhageId(p)"
-              class="check-item"
-              :class="{ checked: selectedPhageIds.includes(resolvePhageId(p)) }"
-            >
-              <input
-                type="checkbox"
-                :checked="selectedPhageIds.includes(resolvePhageId(p))"
-                :data-testid="`custom-phage-check-${resolvePhageId(p)}`"
-                @change="togglePhage(resolvePhageId(p))"
-              />
-              <span class="item-code">{{ p.phage_name }}</span>
-              <span class="item-meta">覆盖 {{ p.covered_hosts_count }} 株 ({{ resolvePhageCovPct(p) }}%)</span>
-              <span v-if="p.mean_lysis_score !== null && p.mean_lysis_score !== undefined" class="item-score">
-                均分 {{ Number(p.mean_lysis_score).toFixed(1) }}
-              </span>
-            </label>
-          </div>
-        </div>
-
-        <!-- 右列：选择目标宿主范围 -->
-        <div class="picker-col">
-          <div class="col-head">
-            <strong>2. 目标宿主范围（当前 {{ effectiveTargetHostsCount }} 株）</strong>
-            <div class="seg-group" role="tablist" aria-label="目标宿主选择模式">
-              <button
-                type="button"
-                role="tab"
-                class="seg-btn"
-                :class="{ active: hostScopeMode === 'all_in_scope' }"
-                data-testid="custom-host-mode-all"
-                @click="hostScopeMode = 'all_in_scope'"
-              >
-                当前范围全部 ({{ availableHosts.length }})
-              </button>
-              <button
-                type="button"
-                role="tab"
-                class="seg-btn"
-                :class="{ active: hostScopeMode === 'manual' }"
-                data-testid="custom-host-mode-manual"
-                @click="hostScopeMode = 'manual'"
-              >
-                手动挑选宿主 ({{ selectedHostNames.length }})
-              </button>
-            </div>
-          </div>
-
-          <div v-if="hostScopeMode === 'all_in_scope'" class="all-scope-box">
-            <p class="scope-tip">
-              已自动纳入顶部筛选范围内的全部 <strong>{{ availableHosts.length }}</strong> 株宿主
-              （共 {{ hostSpeciesGroups.length }} 个物种）。如需仅针对某几株临床/养殖目标菌株测算，可切至右侧「手动挑选宿主」。
-            </p>
-            <div class="species-tags">
-              <span v-for="sp in hostSpeciesGroups" :key="sp.species" class="wb-chip">
-                {{ sp.species }} · {{ sp.count }} 株
-              </span>
-            </div>
-          </div>
-
-          <template v-else>
-            <div class="host-manual-tools">
-              <input
-                v-model="hostSearch"
-                type="text"
-                class="wb-input search-xs"
-                placeholder="搜索宿主编号或物种..."
-                data-testid="custom-host-search"
-              />
-              <button type="button" class="inline-link-btn" @click="selectAllHosts">全选</button>
-              <button type="button" class="inline-link-btn" @click="selectRefractoryHostsOnly">仅难治菌</button>
-              <button type="button" class="inline-link-btn" @click="clearHosts">清空</button>
-            </div>
-            <div v-if="hostSpeciesGroups.length > 1" class="species-quick-row">
-              <span class="muted-label">按物种快加：</span>
-              <button
-                v-for="sp in hostSpeciesGroups.slice(0, 8)"
-                :key="sp.species"
-                type="button"
-                class="sp-add-btn"
-                @click="selectHostsBySpecies(sp.species)"
-              >
-                + {{ sp.species }} ({{ sp.count }})
-              </button>
-            </div>
-            <div class="check-scroll-list compact-scroll" data-testid="custom-host-list">
-              <div v-if="filteredHostOptions.length === 0" class="empty-mini">无匹配宿主</div>
-              <label
-                v-for="h in filteredHostOptions"
-                :key="h.host_name"
-                class="check-item"
-                :class="{ checked: selectedHostNames.includes(h.host_name) }"
-              >
-                <input
-                  type="checkbox"
-                  :checked="selectedHostNames.includes(h.host_name)"
-                  :data-testid="`custom-host-check-${h.host_name}`"
-                  @change="toggleHost(h.host_name)"
-                />
-                <span class="item-code">{{ h.host_name }}</span>
-                <span class="item-meta">{{ h.host_species || '未标注物种' }}</span>
-                <span v-if="h.is_refractory" class="wb-chip danger mini-chip">全库难治</span>
-              </label>
-            </div>
-          </template>
-        </div>
-      </div>
+      <StrainPhageRangePicker
+        v-model:selected-host-ids="selectedHostNames"
+        v-model:selected-phage-ids="selectedPhageIds"
+        :hosts="hostPickerRecords"
+        :phages="phagePickerRecords"
+        host-title="目标宿主"
+        phage-title="拟复配噬菌体"
+        :host-count-hint="hostCountHint"
+        host-range-placeholder="编号区间：HJBV0001-HJBV0012 回车选中"
+        phage-range-placeholder="编号区间：HJPV0001-HJPV0030 回车选中"
+        host-empty-text="当前范围无匹配宿主"
+        phage-empty-text="当前范围无匹配噬菌体"
+        list-max-height="260px"
+      >
+        <template #host-extra-actions>
+          <button
+            v-if="refractoryHostNames.length > 0"
+            type="button"
+            class="picker-mini-btn"
+            data-testid="custom-select-refractory-btn"
+            @click="selectRefractoryHostsOnly"
+          >
+            仅难治菌 ({{ refractoryHostNames.length }})
+          </button>
+        </template>
+      </StrainPhageRangePicker>
     </section>
 
     <!-- 2. 实时测算报告区 -->
     <div v-if="errorText" class="error-banner">{{ errorText }}</div>
 
     <section v-if="selectedPhageIds.length === 0" class="wb-card empty-sim-card">
-      <p>请在上方左侧勾选至少 1 株噬菌体（或点击「带入推荐鸡尾酒」作为起点），实时测算该组合的覆盖表现。</p>
-    </section>
-
-    <section v-else-if="hostScopeMode === 'manual' && selectedHostNames.length === 0" class="wb-card empty-sim-card">
-      <p>请在上方右侧勾选目标宿主，或切回「当前范围全部」。</p>
+      <p>请在上方右侧勾选至少 1 株噬菌体（或点击「带入推荐鸡尾酒」作为起点），实时测算该组合的覆盖表现。</p>
     </section>
 
     <template v-else-if="result">
@@ -686,131 +550,20 @@ watch(
   gap: 8px;
 }
 
-.picker-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-  gap: 12px;
-}
-
-.picker-col {
-  padding: 10px 12px;
-  border-radius: 8px;
-  border: 1px solid #e2e8f0;
-  background: #f8fafc;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.col-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 0.8rem;
-  color: #1e293b;
-}
-
-.check-scroll-list {
-  max-height: 230px;
-  overflow-y: auto;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
-  gap: 5px;
-  padding-right: 2px;
-}
-
-.compact-scroll {
-  max-height: 175px;
-}
-
-.check-item {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 8px;
-  border-radius: 6px;
-  border: 1px solid #e2e8f0;
-  background: #ffffff;
-  font-size: 0.76rem;
+.picker-mini-btn {
+  border: 1px solid #fecaca;
+  background: #fff5f5;
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: 0.7rem;
+  color: #b91c1c;
   cursor: pointer;
-}
-
-.check-item.checked {
-  border-color: #93c5fd;
-  background: #eff6ff;
-}
-
-.item-code {
-  font-weight: 700;
-  color: #0f172a;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-
-.item-meta {
-  color: #64748b;
-  font-size: 0.72rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.item-score {
-  margin-left: auto;
-  font-size: 0.71rem;
-  font-weight: 600;
-  color: #047857;
-  flex-shrink: 0;
-}
-
-.all-scope-box {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 6px 2px;
-}
-
-.scope-tip {
-  margin: 0;
-  font-size: 0.77rem;
-  color: #475569;
-  line-height: 1.5;
-}
-
-.species-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-
-.host-manual-tools {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.species-quick-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-}
-
-.sp-add-btn {
-  padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid #cbd5e1;
-  background: #ffffff;
-  color: #334155;
-  font-size: 0.71rem;
-  cursor: pointer;
-}
-
-.sp-add-btn:hover {
-  border-color: #2563eb;
-  color: #1d4ed8;
+.picker-mini-btn:hover {
+  border-color: #f87171;
+  background: #fee2e2;
 }
 
 .seg-group {
