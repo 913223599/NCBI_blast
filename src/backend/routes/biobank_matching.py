@@ -91,7 +91,7 @@ class SentinelPanelRequest(BaseModel):
     mode: str = "hybrid"
     panel_id: Optional[str] = None
     host_species: Optional[str] = None
-    max_panel_size: int = Field(default=8, ge=1, le=30)
+    max_panel_size: Optional[int] = Field(default=None, ge=1, le=30)
     min_lysis_score: int = Field(default=2, ge=0, le=5)
     min_eop: float = Field(default=0.01, ge=0.0)
     min_similarity: float = Field(default=0.90, ge=0.5, le=1.0)
@@ -106,7 +106,7 @@ class SentinelPanelRequest(BaseModel):
 class ColdStartPanelRequest(BaseModel):
     genus_filter: Optional[str] = None
     species_filter: List[str] = Field(default_factory=list)
-    max_panel_size: int = Field(default=12, ge=1, le=40)
+    max_panel_size: Optional[int] = Field(default=None, ge=1, le=40)
     prefer_sequenced: bool = False
 
 

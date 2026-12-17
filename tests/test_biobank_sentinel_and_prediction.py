@@ -227,6 +227,17 @@ def test_predict_matrix_gap_candidates_cross_batch(tmp_path: Path) -> None:
     assert hit["predicted_positive"] is True
     assert hit["supporting_positives"] >= 2
     assert len(hit["evidence"]) >= 1
+    # 贝叶斯平滑后仅 2 株邻居支持不应虚高卡死在 0.99，且证据中不得含商业制剂噪音
+    assert hit["predicted_probability"] < 0.95
+    assert all("商业制剂" not in ev for ev in hit["evidence"])
+
+    # min_similarity=1.0 应允许合法传入，且 min_lysis_score 提高时候选数保持单调不增
+    gaps_100 = predict_matrix_gap_candidates(store, min_similarity=1.0, min_support_neighbors=2)
+    assert gaps_100["predicted_positive_count"] <= gaps["predicted_positive_count"]
+    gaps_m3 = predict_matrix_gap_candidates(store, min_lysis_score=3, min_similarity=0.75, min_support_neighbors=2)
+    gaps_m4 = predict_matrix_gap_candidates(store, min_lysis_score=4, min_similarity=0.75, min_support_neighbors=2)
+    gaps_m5 = predict_matrix_gap_candidates(store, min_lysis_score=5, min_similarity=0.75, min_support_neighbors=2)
+    assert gaps_m5["predicted_positive_count"] <= gaps_m4["predicted_positive_count"] <= gaps_m3["predicted_positive_count"] <= gaps["predicted_positive_count"]
 
 
 def test_cold_start_panel_selection_on_unassayed_genus(tmp_path: Path) -> None:
@@ -267,10 +278,56 @@ def test_cold_start_panel_selection_on_unassayed_genus(tmp_path: Path) -> None:
     picked_codes = [p["sample_code"] for p in cold["selected_samples"]]
     # b2 (QDBA0002) 被噬菌体 QDPA0001 标记为已知扩增/分离宿主，应优先锁定入选
     assert "QDBA0002" in picked_codes
-    # b3 (嗜水气单胞菌 + RS-黄-粘液 + 湖北鲫鱼) 与 b4 (TCBS + 山东对虾) 表型生态跨度大，应优先被选以最大化多样性
+    # b3 (嗜水气单胞菌) 与 b5 (温和气单胞菌) 等覆盖全部 3 个物种，且不依赖商业制剂字段
     assert len(picked_codes) == 3
-    assert "QDBA0003" in picked_codes or "QDBA0004" in picked_codes
-    assert cold["coverage_summary"]["species_covered"] >= 2
+    assert cold["coverage_summary"]["species_covered"] == 3
+
+    # 自动计算最合适默认数量（不传 max_panel_size）应返回 auto_sized=True 且覆盖全部物种
+    auto_cold = design_cold_start_panel(store, genus_filter="QDBA", max_panel_size=None)
+    assert auto_cold["auto_sized"] is True
+    assert auto_cold["recommended_panel_size"] == len(auto_cold["selected_samples"])
+    assert auto_cold["coverage_summary"]["species_covered"] == 3
+
+
+def test_sentinel_auto_size_and_gap_monotonicity_under_batch_shift(tmp_path: Path) -> None:
+    """验证矩阵自动推荐最佳株数，以及跨批存在边缘弱斑 (+=2) 时提高裂解门槛不会反常暴增预测数。"""
+    from src.backend.services.biobank.infection_predictor import predict_matrix_gap_candidates
+    from src.backend.services.biobank.matching_store import MatchingStore
+    from src.backend.services.biobank.sentinel_panel_designer import design_sentinel_panel
+
+    db_path = tmp_path / "shift.db"
+    store = _seed_sparse_two_batch_matrix(db_path)
+
+    # 矩阵自动株数模式
+    auto_panel = design_sentinel_panel(store, target_role="phage", max_panel_size=None, compute_loo=True)
+    assert auto_panel["summary"]["auto_sized"] is True
+    assert auto_panel["summary"]["recommended_panel_size"] == len(auto_panel["panel_probes"])
+    assert auto_panel["summary"]["recommended_panel_size"] >= 2
+
+    # 构造新批多出边缘弱斑 (score=2) 且核心强斑低 1 档 (score=3 vs 4) 的场景
+    shift_store = MatchingStore(db_path=tmp_path / "batch_shift.db")
+    rows = []
+    # 老批 P1/P2 测了 H1..H8 + H_TARGET（强裂解 H1..H4=4, H_TARGET=4，其余 0）
+    for pid in ("p1", "p2"):
+        for h_idx in range(1, 9):
+            rows.append({"phage_sample_id": pid, "phage_name": pid.upper(), "host_name": f"HJBV000{h_idx}", "host_species": "溶藻弧菌", "lysis_score": 4 if h_idx <= 4 else 0})
+        rows.append({"phage_sample_id": pid, "phage_name": pid.upper(), "host_name": "HJBV0090", "host_species": "溶藻弧菌", "lysis_score": 4})
+    # 新批 P_NEW 仅测 H1..H8（核心 H1..H4 打 3 分，边缘 H5..H7 多了弱斑 2 分，未测 HJBV0090）
+    for h_idx in range(1, 9):
+        sc = 3 if h_idx <= 4 else (2 if h_idx <= 7 else 0)
+        rows.append({"phage_sample_id": "p_new", "phage_name": "P_NEW", "host_name": f"HJBV000{h_idx}", "host_species": "溶藻弧菌", "lysis_score": sc})
+    # 额外加一株仅共阳 1 株的噪声噬菌体 P_NOISE（只裂解 H1=4 和 H_TARGET=4），不应被判为高相似邻居
+    for h_idx in range(1, 9):
+        rows.append({"phage_sample_id": "p_noise", "phage_name": "P_NOISE", "host_name": f"HJBV000{h_idx}", "host_species": "溶藻弧菌", "lysis_score": 4 if h_idx == 1 else 0})
+    rows.append({"phage_sample_id": "p_noise", "phage_name": "P_NOISE", "host_name": "HJBV0090", "host_species": "溶藻弧菌", "lysis_score": 4})
+    shift_store.upsert_assays_batch(rows)
+
+    g2 = predict_matrix_gap_candidates(shift_store, min_lysis_score=2, min_similarity=0.75, min_support_neighbors=2)
+    g3 = predict_matrix_gap_candidates(shift_store, min_lysis_score=3, min_similarity=0.75, min_support_neighbors=2)
+    g4 = predict_matrix_gap_candidates(shift_store, min_lysis_score=4, min_similarity=0.75, min_support_neighbors=2)
+    # 门槛越严，候选数应保持单调不增，且 mls=2 就应识别出 P_NEW -> HJBV0090（不被 3 个弱斑打断）
+    assert any(c["phage_sample_id"] == "p_new" and c["host_name"] == "HJBV0090" for c in g2["candidates"])
+    assert g4["predicted_positive_count"] <= g3["predicted_positive_count"] <= g2["predicted_positive_count"]
 
 
 def test_genomic_bridge_link_scanner_and_api_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

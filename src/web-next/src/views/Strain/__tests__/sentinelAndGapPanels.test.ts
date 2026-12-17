@@ -96,6 +96,9 @@ describe('反向筛选组盘、指纹推断、空白格预测与实验板联动'
       warnings: [],
       summary: {
         selected_count: 2,
+        recommended_panel_size: 2,
+        auto_sized: true,
+        auto_size_reason: '自动推荐 2 株',
         capturable_targets_total: 68,
         covered_targets_count: 58,
         capture_rate_pct: 85.3,
@@ -191,6 +194,9 @@ describe('反向筛选组盘、指纹推断、空白格预测与实验板联动'
     mockCreateColdStartPanel.mockResolvedValue({
       genus_filter: 'QDBA',
       total_candidates: 165,
+      recommended_panel_size: 1,
+      auto_sized: true,
+      auto_size_reason: '自动推荐 1 株',
       selected_samples: [
         {
           entity_id: 'qb1',
@@ -270,12 +276,22 @@ describe('反向筛选组盘、指纹推断、空白格预测与实验板联动'
     await flushPromises()
 
     expect(mockCreateSentinelPanel).toHaveBeenCalledTimes(1)
+    // 首次进入自动按算法计算最合适株数（传 max_panel_size: null）
+    expect(mockCreateSentinelPanel).toHaveBeenCalledWith(expect.objectContaining({ max_panel_size: null }))
     expect(wrapper.text()).toContain('挑出 2 株代表宿主')
     expect(wrapper.text()).toContain('HJBV0021')
     expect(wrapper.text()).toContain('94.6%')
     expect(wrapper.text()).toContain('HJBV0020(99%)')
     // 临时模拟试算默认折叠，不占用首屏
     expect(wrapper.find('[data-testid="sentinel-infer-btn"]').exists()).toBe(false)
+
+    // 手动修改株数切为自定义并出现「恢复自动」按钮，点恢复自动再传 null
+    await wrapper.get('[data-testid="sentinel-size-input"]').setValue('5')
+    await flushPromises()
+    expect(mockCreateSentinelPanel).toHaveBeenLastCalledWith(expect.objectContaining({ max_panel_size: 5 }))
+    await wrapper.get('[data-testid="sentinel-auto-size-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockCreateSentinelPanel).toHaveBeenLastCalledWith(expect.objectContaining({ max_panel_size: null }))
 
     // 切换至「挑代表噬菌体 -> 分型宿主」，验证摘要和表头动态改为噬菌体/宿主名词
     mockCreateSentinelPanel.mockResolvedValueOnce({
@@ -359,17 +375,19 @@ describe('反向筛选组盘、指纹推断、空白格预测与实验板联动'
       hostNames: ['HJBV0021', 'HJBV0005'],
     })
 
-    // 切换至「未配型新菌群初筛」，验证全库属别选择器可选中 QDBA 后运行
+    // 切换至「未配型新菌群初筛」，验证选中 QDBA 自动以 max_panel_size: null 运行且不再展示商业制剂列
     await wrapper.get('[data-testid="sentinel-mode-cold-start"]').trigger('click')
     await wrapper.get('[data-testid="cold-start-species-select"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="cold-start-species-select-panel"]').text()).toContain('QDBA')
     await wrapper.get('[data-testid="cold-start-species-select-genus-QDBA"]').setValue(true)
-    await wrapper.get('[data-testid="cold-start-run-btn"]').trigger('click')
     await flushPromises()
     expect(mockCreateColdStartPanel).toHaveBeenCalledTimes(1)
-    expect(mockCreateColdStartPanel).toHaveBeenLastCalledWith(expect.objectContaining({ genus_filter: 'QDBA' }))
+    expect(mockCreateColdStartPanel).toHaveBeenLastCalledWith(
+      expect.objectContaining({ genus_filter: 'QDBA', max_panel_size: null })
+    )
     expect(wrapper.text()).toContain('QDBA0001')
+    expect(wrapper.text()).not.toContain('商业制剂')
   })
 
   it('CoverageAndBridgePanel 可切至侵染预测与补测并按分组展示、切换汇总视角与展开关联', async () => {
@@ -410,8 +428,17 @@ describe('反向筛选组盘、指纹推断、空白格预测与实验板联动'
     await wrapper.get('[data-testid="gap-group-phage"]').trigger('click')
     await flushPromises()
 
-    // 验证顶部共享属别选择条在当前标签页依然可见
+    // 验证顶部共享属别选择条在当前标签页依然可见，且修改最低裂解分并应用后同步重算预测
     expect(wrapper.find('[data-testid="coverage-species-select"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="shared-min-lysis-input"]').setValue('3')
+    await wrapper.get('[data-testid="apply-shared-scope-btn"]').trigger('click')
+    await flushPromises()
+    expect(mockPredictMatchingGaps).toHaveBeenLastCalledWith(expect.objectContaining({ min_lysis_score: 3 }))
+
+    // 验证预测相似度支持调整至 100% 并自动重算
+    await wrapper.get('[data-testid="gap-similarity-input"]').setValue('100')
+    await flushPromises()
+    expect(mockPredictMatchingGaps).toHaveBeenLastCalledWith(expect.objectContaining({ min_similarity: 1 }))
 
     // 底部基因任务关联默认折叠，展开后确认关联
     expect(wrapper.find('[data-testid="bridge-apply-links-btn"]').exists()).toBe(false)

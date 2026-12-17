@@ -23,6 +23,7 @@ interface Props {
   hostSpecies?: string
   minLysisScore?: number
   minEop?: number
+  scopeRevision?: number
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -30,6 +31,7 @@ const props = withDefaults(defineProps<Props>(), {
   hostSpecies: '',
   minLysisScore: 2,
   minEop: 0.01,
+  scopeRevision: 0,
 })
 
 const emit = defineEmits<{
@@ -142,14 +144,19 @@ async function loadGapPredictions(): Promise<void> {
   loadingGaps.value = true
   errorGaps.value = ''
   try {
-    const clampedPct = Math.max(50, Math.min(99, Number(minSimilarityPct.value) || 80))
+    const rawPct = Number(minSimilarityPct.value)
+    const clampedPct = Number.isFinite(rawPct) ? Math.max(50, Math.min(100, rawPct)) : 80
+    minSimilarityPct.value = clampedPct
+    const rawSupport = Number(minSupportNeighbors.value)
+    const clampedSupport = Number.isFinite(rawSupport) ? Math.max(1, Math.min(20, Math.round(rawSupport))) : 2
+    minSupportNeighbors.value = clampedSupport
     const res = await getBridge().predictMatchingGaps({
       panel_id: props.panelId,
       host_species: props.hostSpecies?.trim() || undefined,
       min_lysis_score: props.minLysisScore,
       min_eop: props.minEop,
-      min_similarity: Number((clampedPct / 100).toFixed(2)),
-      min_support_neighbors: Math.max(1, Math.min(10, Number(minSupportNeighbors.value) || 2)),
+      min_similarity: Number((clampedPct / 100).toFixed(4)),
+      min_support_neighbors: clampedSupport,
       limit: 160,
     })
     if (res && res.success !== false) {
@@ -267,7 +274,7 @@ function pushSingleGroupToDesign(group: GroupedPrediction): void {
 }
 
 watch(
-  () => [props.panelId, props.hostSpecies, props.minLysisScore, props.minEop],
+  () => [props.panelId, props.hostSpecies, props.minLysisScore, props.minEop, props.scopeRevision],
   () => {
     void loadGapPredictions()
   }
@@ -325,12 +332,29 @@ onMounted(() => {
         <input v-model="searchQuery" class="wb-input search-xs" placeholder="检索编号或物种..." />
         <label class="gp-field">
           <span>相似 ≥</span>
-          <input v-model.number="minSimilarityPct" type="number" min="50" max="99" step="5" class="wb-input num-xs" />
+          <input
+            v-model.number="minSimilarityPct"
+            type="number"
+            min="50"
+            max="100"
+            step="5"
+            class="wb-input num-xs"
+            data-testid="gap-similarity-input"
+            @change="loadGapPredictions"
+          />
           <span>%</span>
         </label>
         <label class="gp-field">
           <span>支持 ≥</span>
-          <input v-model.number="minSupportNeighbors" type="number" min="1" max="10" class="wb-input num-xs" />
+          <input
+            v-model.number="minSupportNeighbors"
+            type="number"
+            min="1"
+            max="20"
+            class="wb-input num-xs"
+            data-testid="gap-support-input"
+            @change="loadGapPredictions"
+          />
           <span>株</span>
         </label>
         <button

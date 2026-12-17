@@ -57,8 +57,14 @@ class _FakeRemoteMatrixSession:
             for sh in self.sheets.values()
         ]
 
-    def read_sheet_live(self, sheet_name: str, max_rows: int = 200, max_cols: int = 30) -> Dict[str, Any]:
-        del max_rows, max_cols
+    def read_sheet_live(
+        self,
+        sheet_name: str,
+        max_rows: Any = 200,
+        max_cols: int = 30,
+        wait_stable: bool = False,
+    ) -> Dict[str, Any]:
+        del max_rows, max_cols, wait_stable
         self.read_calls.append(sheet_name)
         sh = self.sheets[sheet_name]
         grid = sh["grid"]
@@ -128,8 +134,9 @@ class _FakeRemoteMatrixSession:
             grid[u.row][u.col] = u.value
         return type("Res", (), {"ok": True, "error": None})()
 
-    def wait_until_saved(self, timeout_sec: float = 15.0) -> None:
+    def wait_until_saved(self, timeout_sec: float = 15.0) -> Dict[str, Any]:
         del timeout_sec
+        return {"saved": True}
 
 
 def test_option1_compact_matrix_primary_and_summary_filters_plain_negatives(tmp_path: Path) -> None:
@@ -821,7 +828,6 @@ def test_push_matching_reads_and_clears_stale_tail_cols_beyond_40(tmp_path: Path
         def read_sheet_live(
             self,
             sheet_name: str,
-            *,
             max_rows: Any = None,
             max_cols: int = 40,
             wait_stable: bool = False,

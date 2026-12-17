@@ -142,3 +142,39 @@ def test_similarity_api_route(tmp_path: Path, monkeypatch) -> None:
 
     bad = client.get("/api/biobank/matching/similarity", params={"entity_type": "invalid"})
     assert bad.status_code == 400
+
+
+def test_similarity_uses_latest_batch_consensus_and_penalizes_intensity_scale_gap(tmp_path: Path) -> None:
+    """跨批复测须以最新批次共识为准，且弱斑 [2,2,2] 与强斑 [4,4,4] 不得误判为 100% 强度一致。"""
+    from src.backend.services.biobank.matching_similarity import compute_phenotype_similarity
+    from src.backend.services.biobank.matching_store import MatchingStore
+
+    store = MatchingStore(db_path=tmp_path / "scale.db")
+    rows = []
+    # P_STRONG 对 H1..H3 全 4 分；P_WEAK 对 H1..H3 全 2 分；
+    # P_OLD_OVERRIDE 在旧日期为 0 分，在最新日期复测为 4 分（应按最新批次共识与 P_STRONG 达 100%）
+    for idx in range(1, 4):
+        h_name = f"HJBV000{idx}"
+        rows.extend(
+            [
+                {"phage_sample_id": "p_strong", "phage_name": "P_STRONG", "host_name": h_name, "host_species": "溶藻弧菌", "lysis_score": 4, "assay_date": "2026-12-10"},
+                {"phage_sample_id": "p_weak", "phage_name": "P_WEAK", "host_name": h_name, "host_species": "溶藻弧菌", "lysis_score": 2, "assay_date": "2026-12-10"},
+                {"phage_sample_id": "p_retest", "phage_name": "P_RETEST", "host_name": h_name, "host_species": "溶藻弧菌", "lysis_score": 0, "assay_date": "2026-11-01"},
+                {"phage_sample_id": "p_retest", "phage_name": "P_RETEST", "host_name": h_name, "host_species": "溶藻弧菌", "lysis_score": 4, "assay_date": "2026-12-15"},
+            ]
+        )
+    store.upsert_assays_batch(rows)
+
+    res = compute_phenotype_similarity(store, entity_type="phage", min_lysis_score=2, min_similarity=0.50)
+    pair_by_ids = {
+        frozenset((p["entity_a_id"], p["entity_b_id"])): p
+        for p in res["pairs"]
+    }
+    p_strong_retest = pair_by_ids[frozenset(("p_strong", "p_retest"))]
+    assert p_strong_retest["similarity_pct"] == 100.0
+
+    p_strong_weak = pair_by_ids[frozenset(("p_strong", "p_weak"))]
+    # 谱重合 100%，但裂解等级 2 vs 4 差距显著，强度一致率不得为 100%
+    assert p_strong_weak["jaccard_pct"] == 100.0
+    assert p_strong_weak["cosine_pct"] < 85.0
+    assert p_strong_weak["similarity_pct"] < 95.0

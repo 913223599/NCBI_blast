@@ -14,9 +14,11 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .matching_analytics import (
     AssayStoreProtocol,
+    _aggregate_cell_metrics,
     _natural_sort_key,
     filter_assays_by_host_species,
     normalize_spot_grade_and_score,
+    resolve_pair_consensus,
 )
 from .sentinel_panel_designer import (
     _assign_target_clusters,
@@ -249,42 +251,79 @@ def infer_target_from_panel_readings(
     }
 
 
+def _build_continuous_raw_scores(
+    assays: Sequence[Mapping[str, Any]],
+    records_by_id: Mapping[str, Mapping[str, Any]],
+    records_by_code: Mapping[str, Mapping[str, Any]],
+) -> Dict[Tuple[str, str], float]:
+    """按最新批次共识提取每对 (phage_id, host_id) 的连续原始裂解强度（0..5，不被阈值清零）。"""
+    buckets: Dict[Tuple[str, str], List[Mapping[str, Any]]] = {}
+    host_id_by_name: Dict[str, str] = {}
+    for a in assays:
+        pid = str(a["phage_sample_id"])
+        h_name = str(a["host_name"]).strip()
+        if not h_name:
+            continue
+        h_sid = str(a.get("host_strain_id") or "").strip()
+        if h_name not in host_id_by_name or (h_sid and host_id_by_name[h_name].startswith("ext:")):
+            rec = records_by_id.get(h_sid) or records_by_code.get(h_name.upper()) or {}
+            host_id_by_name[h_name] = h_sid or str(rec.get("id") or f"ext:{h_name}")
+        buckets.setdefault((pid, h_name), []).append(a)
+
+    raw_scores: Dict[Tuple[str, str], float] = {}
+    for (pid, h_name), cell_assays in buckets.items():
+        cons = resolve_pair_consensus(cell_assays)["latest_batch_rows"]
+        ms, me = _aggregate_cell_metrics(cons)
+        if ms is not None and ms > 0.0:
+            val = float(ms)
+        elif me is not None and me > 0.0:
+            val = max(0.2, min(5.0, math.log10(max(1e-6, float(me))) + 6.0))
+        else:
+            val = 0.0
+        raw_scores[(pid, host_id_by_name[h_name])] = val
+    return raw_scores
+
+
 def _compute_phage_pairwise_sims(
     phage_ids: Sequence[str],
     phage_map: Mapping[str, Dict[str, Any]],
-    scores: Mapping[Tuple[str, str], float],
+    raw_scores: Mapping[Tuple[str, str], float],
     *,
     min_shared_tested: int,
     min_similarity: float,
+    min_shared_positives: int = 2,
 ) -> Dict[str, List[Tuple[str, float]]]:
-    """在共测宿主骨干上计算每株噬菌体与其他噬菌体的可信表型相似邻居。"""
+    """在共测宿主骨干上基于连续裂解谱 Dice-Cosine 计算相似邻居（抗批间弱斑波动且强制共阳数 >= 2）。"""
     neighbors: Dict[str, List[Tuple[str, float]]] = {}
     n = len(phage_ids)
+    req_shared_pos = max(1, int(min_shared_positives))
     for i in range(n):
         pa = phage_ids[i]
         ta = phage_map[pa]["tested"]
-        if not phage_map[pa]["positives"]:
+        if not ta:
             continue
         for j in range(i + 1, n):
             pb = phage_ids[j]
             tb = phage_map[pb]["tested"]
-            if not phage_map[pb]["positives"]:
-                continue
             shared = ta & tb
             if len(shared) < min_shared_tested:
                 continue
-            pos_a = phage_map[pa]["positives"] & shared
-            pos_b = phage_map[pb]["positives"] & shared
-            union_pos = pos_a | pos_b
-            if not union_pos:
+            dot = 0.0
+            na2 = 0.0
+            nb2 = 0.0
+            shared_sig = 0
+            for h in shared:
+                va = raw_scores.get((pa, h), 0.0)
+                vb = raw_scores.get((pb, h), 0.0)
+                dot += va * vb
+                na2 += va * va
+                nb2 += vb * vb
+                if va >= 2.0 and vb >= 2.0:
+                    shared_sig += 1
+            denom = na2 + nb2
+            if shared_sig < req_shared_pos or na2 <= 1e-12 or nb2 <= 1e-12 or denom <= 1e-12:
                 continue
-            jaccard = len(pos_a & pos_b) / len(union_pos)
-            # 强度余弦相似度
-            dot = sum(scores.get((pa, h), 0.0) * scores.get((pb, h), 0.0) for h in union_pos)
-            na = math.sqrt(sum(scores.get((pa, h), 0.0) ** 2 for h in union_pos))
-            nb = math.sqrt(sum(scores.get((pb, h), 0.0) ** 2 for h in union_pos))
-            cos = (dot / (na * nb)) if (na > 1e-12 and nb > 1e-12) else 0.0
-            sim = 0.6 * jaccard + 0.4 * cos
+            sim = max(0.0, min(1.0, (2.0 * dot) / denom))
             if sim >= min_similarity - 1e-9:
                 neighbors.setdefault(pa, []).append((pb, sim))
                 neighbors.setdefault(pb, []).append((pa, sim))
@@ -362,15 +401,17 @@ def predict_matrix_gap_candidates(
     phage_map: Dict[str, Dict[str, Any]] = ctx["targets"]
     host_map: Dict[str, Dict[str, Any]] = ctx["probes"]
     scores: Dict[Tuple[str, str], float] = ctx["scores"]
+    raw_scores = _build_continuous_raw_scores(assays, records_by_id, records_by_code)
 
     phage_ids = sorted(phage_map.keys(), key=lambda k: _natural_sort_key(phage_map[k]["name"]))
     host_ids = sorted(host_map.keys(), key=lambda k: _natural_sort_key(host_map[k]["name"]))
     sim_neighbors = _compute_phage_pairwise_sims(
         phage_ids,
         phage_map,
-        scores,
+        raw_scores,
         min_shared_tested=max(1, int(min_shared_tested)),
-        min_similarity=max(0.50, min(0.99, float(min_similarity))),
+        min_similarity=max(0.50, min(1.0, float(min_similarity))),
+        min_shared_positives=2,
     )
 
     untested_total = 0
@@ -396,6 +437,7 @@ def predict_matrix_gap_candidates(
 
             pos_weights = 0.0
             total_weights = 0.0
+            weighted_raw_score = 0.0
             pos_neighbors: List[Tuple[str, float, float]] = []
             tested_neighbors_cnt = 0
 
@@ -403,41 +445,45 @@ def predict_matrix_gap_candidates(
                 if hid not in phage_map[nb_pid]["tested"]:
                     continue
                 tested_neighbors_cnt += 1
-                nb_sc = scores.get((nb_pid, hid), 0.0)
+                nb_pos_sc = scores.get((nb_pid, hid), 0.0)
+                nb_raw_sc = raw_scores.get((nb_pid, hid), nb_pos_sc)
                 total_weights += sim_val
-                if nb_sc > 0.0:
+                weighted_raw_score += sim_val * nb_raw_sc
+                if nb_pos_sc > 0.0:
                     pos_weights += sim_val
-                    pos_neighbors.append((phage_map[nb_pid]["name"], sim_val, nb_sc))
+                    pos_neighbors.append((phage_map[nb_pid]["name"], sim_val, nb_raw_sc))
 
             if len(pos_neighbors) < max(1, int(min_support_neighbors)) or total_weights <= 0.0:
                 continue
 
-            prob = pos_weights / total_weights
+            # 贝叶斯先验收缩 + 平均邻居相似度传递折减，防止少量或低相似全阳邻居虚高卡死在 99%
+            avg_neighbor_sim = total_weights / tested_neighbors_cnt
+            prior_alpha = 1.5
+            prior_rate = 0.15
+            bayesian_pos = (pos_weights + prior_alpha * prior_rate) / (total_weights + prior_alpha)
+            transfer_factor = 0.25 + 0.75 * avg_neighbor_sim
+            prob = bayesian_pos * transfer_factor
             if prob < 0.50:
                 continue
 
-            est_score = sum(s * sc for _, s, sc in pos_neighbors) / max(1e-9, sum(s for _, s, _ in pos_neighbors))
+            est_score = weighted_raw_score / total_weights
             evidence: List[str] = [
-                f"{len(pos_neighbors)}/{tested_neighbors_cnt} 株相似噬菌体可裂解（均分 {est_score:.1f}）"
+                f"{len(pos_neighbors)}/{tested_neighbors_cnt} 株相似噬菌体可裂解（平均相似 {avg_neighbor_sim * 100:.0f}%，预估 {est_score:.1f} 分）"
             ]
             prior_boost = 0.0
-            h_rec = records_by_id.get(hid) or records_by_code.get(h_info["name"].upper()) or {}
-            h_meta = h_rec.get("metadata") or {}
             if opt_host and opt_host == h_info["name"].upper():
-                prior_boost += 0.12
+                prior_boost += 0.10
                 evidence.append("登记为原分离/扩增宿主")
-            if h_meta.get("commercialProductLysisTest"):
-                evidence.append("台账有商业制剂敏感记录")
             if h_info["positives"]:
                 evidence.append(f"已有 {len(h_info['positives'])} 株噬菌体可裂解")
             else:
                 evidence.append("难治菌潜在突破")
 
             if include_genomic_prior and p_info["is_sequenced"] and h_info["is_sequenced"]:
-                prior_boost += 0.05
+                prior_boost += 0.03
                 evidence.append("双边已测序")
 
-            final_prob = min(0.99, prob + prior_boost)
+            final_prob = min(0.98, prob + prior_boost)
             candidates.append(
                 {
                     "phage_sample_id": pid,

@@ -23,6 +23,7 @@ interface Props {
   hostSpecies?: string
   minLysisScore?: number
   minEop?: number
+  scopeRevision?: number
   readinessById?: Record<string, NormalizedGenomicSample>
 }
 
@@ -31,6 +32,7 @@ const props = withDefaults(defineProps<Props>(), {
   hostSpecies: '',
   minLysisScore: 2,
   minEop: 0.01,
+  scopeRevision: 0,
   readinessById: () => ({}),
 })
 
@@ -204,7 +206,7 @@ watch(pairSearch, () => {
 })
 
 watch(
-  () => [props.panelId, props.hostSpecies, props.minLysisScore, props.minEop],
+  () => [props.panelId, props.hostSpecies, props.minLysisScore, props.minEop, props.scopeRevision],
   () => {
     void loadSimilarity()
   }
@@ -246,15 +248,31 @@ onMounted(() => {
       <div class="sim-toolbar-right">
         <label class="sim-field">
           <span>相似度 ≥</span>
-          <input v-model.number="minSimilarityPct" type="number" min="50" max="100" step="5" class="wb-input num-xs"
-            data-testid="sim-threshold-input" />
+          <input
+            v-model.number="minSimilarityPct"
+            type="number"
+            min="50"
+            max="100"
+            step="5"
+            class="wb-input num-xs"
+            data-testid="sim-threshold-input"
+            @change="loadSimilarity"
+          />
           <span>%</span>
         </label>
 
         <label class="sim-field">
           <span>共阳 ≥</span>
-          <input v-model.number="minSharedPositives" type="number" min="1" max="20" step="1" class="wb-input num-xs"
-            data-testid="sim-shared-input" />
+          <input
+            v-model.number="minSharedPositives"
+            type="number"
+            min="1"
+            max="20"
+            step="1"
+            class="wb-input num-xs"
+            data-testid="sim-shared-input"
+            @change="loadSimilarity"
+          />
           <span>株</span>
         </label>
 

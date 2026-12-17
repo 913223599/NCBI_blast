@@ -63,6 +63,9 @@ const selectedSpecies = ref<string>('')
 const selectedSpeciesList = computed(() => decodeSpeciesFilter(selectedSpecies.value))
 const minLysisScore = ref<number>(2)
 const minEop = ref<number>(0.01)
+const appliedMinLysisScore = ref<number>(2)
+const appliedMinEop = ref<number>(0.01)
+const scopeRevision = ref<number>(0)
 
 const speciesOptions = computed(() => {
   const fromReport = props.coverageReport?.available_species
@@ -314,10 +317,29 @@ function formatReadinessLabel(level: 'full' | 'sequence_only' | 'unsequenced'): 
   return '未测序'
 }
 
+function normalizeMinLysisScore(raw: unknown): number {
+  const num = Number(raw)
+  if (!Number.isFinite(num)) return 2
+  return Math.max(0, Math.min(5, Math.round(num)))
+}
+
+function normalizeMinEop(raw: unknown): number {
+  const num = Number(raw)
+  if (!Number.isFinite(num) || num < 0) return 0.01
+  return num
+}
+
 function recalculateCoverage(): void {
+  const cleanScore = normalizeMinLysisScore(minLysisScore.value)
+  const cleanEop = normalizeMinEop(minEop.value)
+  minLysisScore.value = cleanScore
+  minEop.value = cleanEop
+  appliedMinLysisScore.value = cleanScore
+  appliedMinEop.value = cleanEop
+  scopeRevision.value += 1
   emit('refresh-coverage', {
-    minLysisScore: Number.isFinite(minLysisScore.value) ? minLysisScore.value : 2,
-    minEop: Number.isFinite(minEop.value) ? minEop.value : 0.01,
+    minLysisScore: cleanScore,
+    minEop: cleanEop,
     hostSpecies: selectedSpecies.value,
   })
 }
@@ -401,13 +423,36 @@ function selectCoverageSpecies(species: string): void {
         </label>
         <label class="threshold-field">
           <span>最低裂解分</span>
-          <input v-model.number="minLysisScore" type="number" min="0" max="5" step="1" class="wb-input num-sm" />
+          <input
+            v-model.number="minLysisScore"
+            type="number"
+            min="0"
+            max="5"
+            step="1"
+            class="wb-input num-sm"
+            data-testid="shared-min-lysis-input"
+            @change="recalculateCoverage"
+          />
         </label>
         <label class="threshold-field">
           <span>最低 EOP</span>
-          <input v-model.number="minEop" type="number" min="0" step="0.01" class="wb-input num-sm" />
+          <input
+            v-model.number="minEop"
+            type="number"
+            min="0"
+            step="0.01"
+            class="wb-input num-sm"
+            data-testid="shared-min-eop-input"
+            @change="recalculateCoverage"
+          />
         </label>
-        <button type="button" class="wb-btn-outline" :disabled="loading" @click="recalculateCoverage">
+        <button
+          type="button"
+          class="wb-btn-outline"
+          data-testid="apply-shared-scope-btn"
+          :disabled="loading"
+          @click="recalculateCoverage"
+        >
           应用范围
         </button>
       </div>
@@ -417,8 +462,9 @@ function selectCoverageSpecies(species: string): void {
       v-if="activeSubView === 'sentinel'"
       :panel-id="panelId"
       :host-species="selectedSpecies"
-      :min-lysis-score="minLysisScore"
-      :min-eop="minEop"
+      :min-lysis-score="appliedMinLysisScore"
+      :min-eop="appliedMinEop"
+      :scope-revision="scopeRevision"
       :has-assay-data="hasAssayData"
       @send-to-design="(seed) => emit('send-to-design', seed)"
     />
@@ -440,8 +486,9 @@ function selectCoverageSpecies(species: string): void {
         v-if="activeSubView === 'similarity'"
         :panel-id="panelId"
         :host-species="selectedSpecies"
-        :min-lysis-score="minLysisScore"
-        :min-eop="minEop"
+        :min-lysis-score="appliedMinLysisScore"
+        :min-eop="appliedMinEop"
+        :scope-revision="scopeRevision"
         :readiness-by-id="readinessById"
       />
 
@@ -449,8 +496,9 @@ function selectCoverageSpecies(species: string): void {
         v-else-if="activeSubView === 'gaps'"
         :panel-id="panelId"
         :host-species="selectedSpecies"
-        :min-lysis-score="minLysisScore"
-        :min-eop="minEop"
+        :min-lysis-score="appliedMinLysisScore"
+        :min-eop="appliedMinEop"
+        :scope-revision="scopeRevision"
         @send-to-design="(seed) => emit('send-to-design', seed)"
         @bridge-linked="emit('bridge-linked')"
       />

@@ -9,26 +9,28 @@
 
 ### 后端引擎与接口
 - **反向组盘与冷启动算法**（`src/backend/services/biobank/sentinel_panel_designer.py`）：
-  - `design_sentinel_panel`：支持 `phage` / `host` 双向视角与 `hybrid` / `coverage_bait` / `discriminating_typing` 三策略，结合表型簇加权 Set Cover（通用捕捞诱饵）、NA 感知条件分桶信息增益（高信息指纹探针）、互斥靶标正交确认探针及同簇平替备份（支持双株冗余与人工锁定）。
-  - 针对跨批稀疏场景内置 `anchor_only` 跨批骨干约束，并将全阴无响应宿主独立列入 `unresponsive_probes` / `blind_spot_targets`；同步输出实时 LOO（Leave-One-Out）留一盲测指标与不同规模收益曲线。
-  - `design_cold_start_panel`：面向无配型测定菌群，优先锚定台账已知噬菌体分离/最佳扩增宿主，再以 Gower 混合多样性距离（物种、选择性菌落特征、制剂敏感与地区来源）贪心挑选最大差异初筛盘。
-- **指纹反推与跨批空白格协同预测**（`src/backend/services/biobank/infection_predictor.py`）：
-  - `infer_target_from_panel_readings`：根据少孔点滴实测读数实时归并相似表型簇，并输出未测宿主的预测裂解概率、估计分值及置信度。
-  - `predict_matrix_gap_candidates`：基于共测骨干相似邻居协同推算同菌群未交叉空白格（含原难治宿主潜在突破）并附加可核查证据链。
+  - `design_sentinel_panel`：支持 `phage` / `host` 双向视角与 `hybrid` / `coverage_bait` / `discriminating_typing` 三策略，支持 `max_panel_size=None` 按「捕获率 + 留一盲测 F1 − 点板边际成本」自动计算最合适默认株数；结合跨批骨干约束、同簇平替与实时 LOO 曲线。
+  - `design_cold_start_panel`：面向无配型测定菌群，已移除商业制剂记录干扰；采用「物种优先每物种优选 1 株代表（避免同种重复已知扩增宿主挤占名额）+ Gower 菌落/生态多样性补齐至边际饱和」，默认自动计算最合适株数。
+- **表型相似度、指纹反推与跨批空白格协同预测**（`src/backend/services/biobank/matching_similarity.py`、`src/backend/services/biobank/infection_predictor.py`）：
+  - `matching_similarity` 统一接入 `resolve_pair_consensus` 最新批次共识，采用量纲敏感的连续 Dice-Cosine 强度一致率（`2*a·b/(||a||^2+||b||^2)`），避免弱斑与强斑等比缩放虚高为 100%。
+  - `predict_matrix_gap_candidates` 基于连续裂解谱 Dice-Cosine（保留完整 0~5 分量并强制 `min_shared_positives >= 2`）稳定建邻，目标阳性按 `min_lysis_score`/`min_eop` 严格判定以保证阈值单调性；采用「贝叶斯先验收缩 + 邻居平均相似度折减」消除满屏 99% 虚假概率，预估分按全部测试邻居加权计算，放开相似度上限至 `100%` 并去除商业制剂证据。
 - **基因组任务自动嗅探**（`src/backend/services/biobank/genomic_bridge.py`）：
   - 严谨校验 `isSequenced` 字符串语义（不再把 `'否'` 计为已测序），新增 `scan_link_candidates` / `apply_link_candidates` 批量嗅探并挂载已完成注释/结构分析任务至 `sample_analysis_links`。
 - **REST 路由**（`src/backend/routes/biobank_matching.py`）：
-  - 新增 `/api/biobank/matching/sentinel-panel`、`/sentinel-cold-start`、`/sentinel-infer`、`/predict-gaps`、`/bridge-candidates`、`/bridge-links`。
+  - `/api/biobank/matching/sentinel-panel` 与 `/sentinel-cold-start` 的 `max_panel_size` 支持为空自动选株；提供 `/sentinel-infer`、`/predict-gaps`、`/bridge-candidates`、`/bridge-links`。
 
 ### 前端工作台与实验板闭环
-- `src/web-next/src/bridge/domains/biobankMatching.ts`：补齐强类型接口及 REST 调用。
-- `src/web-next/src/views/Strain/modules/matching/components/SentinelPanelDesigner.vue`：采用与「表型相似推测」一致的高密度单卡片布局，顶栏提供三模式切换（挑代表宿主筛噬菌体 / 挑代表噬菌体分型宿主 / 未配型新菌群初筛）及一键导入实验设计；单行摘要与株数快捷切换紧贴代表清单；视角名词随模式动态切换；低频进阶项、全阴性难治宿主与不入库临时草稿试算均收纳于底部折叠条。
-- `src/web-next/src/views/Strain/modules/matching/components/GapPredictionPanel.vue`：采用按噬菌体 / 按宿主聚合的高密度分组卡片视图，默认以紧凑胶囊呈现每个未测高概率目标（超 12 株可折叠展开）并按需展开简明依据，支持单组或批量勾选推送至实验设计；已完成基因注释/结构分析任务关联收纳于底部折叠条。
-- `src/web-next/src/views/Strain/modules/matching/composables/useMatchingWorkspace.ts` & `ExperimentDesignPanel.vue`：支持将推荐代表盘、冷启动样本、推算阳性宿主或勾选漏测对一键导入实验设计范围，并在创建新实验时无损保留预填范围。
-- `src/web-next/src/views/Strain/modules/matching/components/CoverageAndBridgePanel.vue`：将「筛选属别 / 物种」与裂解/EOP 判定阈值提升至全部四个子页签共享的顶部条（切换任何页签均随时可调），并在二级导航扩展「代表筛选组合」与「侵染预测与补测」子页签。
-- 双语包（`src/resources/locales/{zh_CN,en_US}/strain.json`）：对称新增 `strain.matching.subview_sentinel` 与 `strain.matching.subview_gaps`。
+- `src/web-next/src/bridge/domains/biobankMatching.ts`：补齐自动株数与强类型接口及 REST 调用。
+- `src/web-next/src/views/Strain/modules/matching/components/SentinelPanelDesigner.vue`：高密度单卡片布局，矩阵模式与未配型新菌群初筛均默认由算法自动计算最合适株数（支持手改与一键恢复自动），新菌群初筛移除商业制剂列且选属即算；低频进阶项、全阴性难治宿主与不入库临时草稿试算均收纳于折叠区。
+- `src/web-next/src/views/Strain/modules/matching/components/GapPredictionPanel.vue` & `PhenotypeSimilarityPanel.vue`：按噬菌体 / 按宿主聚合的高密度分组视图，支持 `50% ~ 100%` 相似度阈值及输入变更即时重算。
+- `src/web-next/src/views/Strain/modules/matching/components/CoverageAndBridgePanel.vue`：顶部共享属别与 `最低裂解分 / 最低 EOP` 区分草稿与已生效阈值，经合法值归一化后随 `@change` / `应用范围` 同步刷新全部 4 个子页签。
+- `src/web-next/src/views/Strain/modules/matching/composables/useMatchingWorkspace.ts` & `ExperimentDesignPanel.vue`：一键导入实验设计并在新建实验时无损保留预填范围。
+- 双语包（`src/resources/locales/{zh_CN,en_US}/strain.json`）：对称维护 `strain.matching.subview_sentinel` 与 `strain.matching.subview_gaps`。
 
 ## 3. 验证情况
-- **后端**：`pytest tests/test_biobank_sentinel_and_prediction.py tests/test_biobank_matching_analytics.py tests/test_biobank_matching_and_archive.py tests/test_repo_hygiene.py tests/test_core_layer_and_task_db.py tests/test_static_safety_guards.py -q`（55 passed）；`ruff check` 与 `C901 <= 25`、`pyright -p pyrightconfig.ci.json`（0 errors）。
+- **后端**：`pytest tests/test_biobank_matching_similarity.py tests/test_biobank_sentinel_and_prediction.py tests/test_biobank_matching_analytics.py tests/test_biobank_matching_and_archive.py tests/test_repo_hygiene.py tests/test_core_layer_and_task_db.py tests/test_static_safety_guards.py -q`（61 passed）；`ruff check` 与 `C901 <= 25`、`pyright -p pyrightconfig.ci.json`（0 errors）。
 - **前端**：`vitest run`（`src/views/Strain/__tests__/`, `hostSpeciesGroups.test.ts`, `phase3UiAndA11y.test.ts`, `vueSfcCompile.test.ts` 共 16 文件 135 条用例全通过）；`npm run lint` 与 `npm run build`（`vue-tsc -b && vite build`）全部通过。
-- **实库烟雾测试**：在当前弧菌 68 株活性噬菌体上，8 株代表宿主盘实现 94.1% 捕获、拆出 31 个精细指纹组，LOO 留一盲测准确率 94.6%（精确率 84.8% / 召回率 86.3%）。
+- **实库烟雾测试**：
+  - 矩阵自动选株：全库推荐 12 株（检出 95.6% / 反推准 95.1%）、弧菌推荐 10 株（检出 95.6% / 准 96.1%）、沙门氏菌推荐 8 株（检出 100.0% / 准 96.7%）。
+  - 未配型新菌群自动初筛：`HJBV` 13 株（9/9 物种）、`SMBS` 4 株（2/2 物种）、`QDBA` 15 株（11/11 物种、5 地区）。
+  - 侵染预测阈值单调性（`相似度 >= 80%`, `支持 >= 2`）：`最低裂解分 = 1/2/3/4` 依次产出 `144 / 138 / 114 / 57` 组，预测概率分布 `52% ~ 87%`。

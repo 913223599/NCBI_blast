@@ -31,6 +31,7 @@ interface Props {
   hostSpecies?: string
   minLysisScore?: number
   minEop?: number
+  scopeRevision?: number
   hasAssayData?: boolean
 }
 
@@ -39,6 +40,7 @@ const props = withDefaults(defineProps<Props>(), {
   hostSpecies: '',
   minLysisScore: 2,
   minEop: 0.01,
+  scopeRevision: 0,
   hasAssayData: true,
 })
 
@@ -50,8 +52,9 @@ const strainStore = useStrainStore()
 type PanelViewMode = 'phage' | 'host' | 'cold_start'
 const viewMode = ref<PanelViewMode>(props.hasAssayData ? 'phage' : 'cold_start')
 
-// 矩阵挑选参数
+// 矩阵挑选参数（默认由算法自动计算最合适株数）
 const strategyMode = ref<SentinelDesignMode>('hybrid')
+const useAutoMatrixSize = ref<boolean>(true)
 const maxPanelSize = ref<number>(8)
 const anchorOnly = ref<boolean>(true)
 const redundancy = ref<number>(1)
@@ -70,9 +73,10 @@ const probeReadings = ref<Record<string, string>>({})
 const inferring = ref<boolean>(false)
 const inferReport = ref<SentinelInferResponse | null>(null)
 
-// 未配型新菌群参数
+// 未配型新菌群参数（默认自动计算最佳覆盖株数）
 const coldSelectedSpecies = ref<string[]>([])
-const coldPanelSize = ref<number>(12)
+const useAutoColdSize = ref<boolean>(true)
+const coldPanelSize = ref<number>(10)
 const coldPreferSequenced = ref<boolean>(false)
 const loadingCold = ref<boolean>(false)
 const errorCold = ref<string>('')
@@ -127,12 +131,15 @@ async function runMatrixDesign(): Promise<void> {
   loadingMatrix.value = true
   errorMatrix.value = ''
   try {
+    const manualSize = Number.isFinite(Number(maxPanelSize.value))
+      ? Math.max(1, Math.min(30, Math.round(Number(maxPanelSize.value))))
+      : 8
     const res = await getBridge().createSentinelPanel({
       target_role: targetRole,
       mode: strategyMode.value,
       panel_id: props.panelId,
       host_species: props.hostSpecies?.trim() || undefined,
-      max_panel_size: Math.max(1, Math.min(30, Number(maxPanelSize.value) || 8)),
+      max_panel_size: useAutoMatrixSize.value ? null : manualSize,
       min_lysis_score: props.minLysisScore,
       min_eop: props.minEop,
       anchor_only: anchorOnly.value,
@@ -144,6 +151,9 @@ async function runMatrixDesign(): Promise<void> {
     if (seq !== reqSeq) return
     if (res && res.success !== false) {
       matrixReport.value = res
+      if (useAutoMatrixSize.value && res.summary.selected_count > 0) {
+        maxPanelSize.value = res.summary.selected_count
+      }
       inferReport.value = null
       const nextMap: Record<string, string> = {}
       for (const p of res.panel_probes) {
@@ -162,6 +172,19 @@ async function runMatrixDesign(): Promise<void> {
   }
 }
 
+function applyManualMatrixSize(nextSize?: number): void {
+  if (typeof nextSize === 'number' && Number.isFinite(nextSize)) {
+    maxPanelSize.value = Math.max(1, Math.min(30, Math.round(nextSize)))
+  }
+  useAutoMatrixSize.value = false
+  void runMatrixDesign()
+}
+
+function restoreAutoMatrixSize(): void {
+  useAutoMatrixSize.value = true
+  void runMatrixDesign()
+}
+
 async function runColdStartDesign(): Promise<void> {
   loadingCold.value = true
   errorCold.value = ''
@@ -173,15 +196,21 @@ async function runColdStartDesign(): Promise<void> {
       coldSpeciesGroups.value
         .filter((g) => fullGenera.includes(g.code))
         .every((g) => g.species.every((sp) => coldSelectedSpecies.value.includes(sp.name)))
+    const manualColdSize = Number.isFinite(Number(coldPanelSize.value))
+      ? Math.max(1, Math.min(40, Math.round(Number(coldPanelSize.value))))
+      : 10
 
     const res = await getBridge().createColdStartPanel({
       genus_filter: isAllSelectedGeneraOnly && fullGenera.length > 0 ? fullGenera.join(',') : undefined,
       species_filter: !isAllSelectedGeneraOnly ? cleanSpecies : undefined,
-      max_panel_size: Math.max(1, Math.min(40, Number(coldPanelSize.value) || 12)),
+      max_panel_size: useAutoColdSize.value ? null : manualColdSize,
       prefer_sequenced: coldPreferSequenced.value,
     })
     if (res && res.success !== false) {
       coldReport.value = res
+      if (useAutoColdSize.value && res.selected_samples.length > 0) {
+        coldPanelSize.value = res.selected_samples.length
+      }
     } else {
       errorCold.value = res?.error || '挑选代表菌株失败'
     }
@@ -191,6 +220,24 @@ async function runColdStartDesign(): Promise<void> {
   } finally {
     loadingCold.value = false
   }
+}
+
+function onColdSpeciesChange(values: string[]): void {
+  coldSelectedSpecies.value = values
+  useAutoColdSize.value = true
+  if (values.length > 0) {
+    void runColdStartDesign()
+  }
+}
+
+function applyManualColdSize(): void {
+  useAutoColdSize.value = false
+  void runColdStartDesign()
+}
+
+function restoreAutoColdSize(): void {
+  useAutoColdSize.value = true
+  void runColdStartDesign()
 }
 
 async function runInferFromReadings(): Promise<void> {
@@ -228,10 +275,12 @@ function switchViewMode(next: PanelViewMode): void {
   lockedProbeIds.value = []
   inferReport.value = null
   if (next === 'cold_start') {
+    useAutoColdSize.value = true
     if (!strainStore.isInitialized) {
       void strainStore.initFromDatabase?.(true)
     }
   } else if (props.hasAssayData) {
+    useAutoMatrixSize.value = true
     void runMatrixDesign()
   }
 }
@@ -289,9 +338,10 @@ function pushColdStartToDesign(): void {
 }
 
 watch(
-  () => [props.panelId, props.hostSpecies, props.minLysisScore, props.minEop],
+  () => [props.panelId, props.hostSpecies, props.minLysisScore, props.minEop, props.scopeRevision],
   () => {
     if (viewMode.value !== 'cold_start' && props.hasAssayData) {
+      useAutoMatrixSize.value = true
       void runMatrixDesign()
     }
   }
@@ -352,18 +402,32 @@ onMounted(() => {
       <!-- 矩阵模式右侧操作 -->
       <div v-if="viewMode !== 'cold_start'" class="sp-toolbar-right">
         <label class="sp-field">
-          <span>挑</span>
+          <span>{{ useAutoMatrixSize ? '自动推荐' : '自定义' }}</span>
           <input
             v-model.number="maxPanelSize"
             type="number"
             min="2"
             max="30"
             class="wb-input num-xs"
-            @change="runMatrixDesign"
+            data-testid="sentinel-size-input"
+            @change="applyManualMatrixSize()"
           />
           <span>株</span>
         </label>
-        <select v-model="strategyMode" class="wb-select select-sm" @change="runMatrixDesign">
+        <button
+          v-if="!useAutoMatrixSize"
+          type="button"
+          class="inline-link-btn"
+          data-testid="sentinel-auto-size-btn"
+          @click="restoreAutoMatrixSize"
+        >
+          恢复自动
+        </button>
+        <select
+          v-model="strategyMode"
+          class="wb-select select-sm"
+          @change="useAutoMatrixSize = true; runMatrixDesign()"
+        >
           <option value="hybrid">兼顾覆盖与区分</option>
           <option value="coverage_bait">优先抓全</option>
           <option value="discriminating_typing">优先分型</option>
@@ -403,13 +467,30 @@ onMounted(() => {
           :total="coldTotalCount"
           placeholder="选择细菌属别 / 物种"
           testid="cold-start-species-select"
-          @update:model-value="(v) => (coldSelectedSpecies = v)"
+          @update:model-value="onColdSpeciesChange"
         />
         <label class="sp-field">
-          <span>挑</span>
-          <input v-model.number="coldPanelSize" type="number" min="2" max="40" class="wb-input num-xs" />
+          <span>{{ useAutoColdSize ? '自动推荐' : '自定义' }}</span>
+          <input
+            v-model.number="coldPanelSize"
+            type="number"
+            min="2"
+            max="40"
+            class="wb-input num-xs"
+            data-testid="cold-start-size-input"
+            @change="applyManualColdSize"
+          />
           <span>株</span>
         </label>
+        <button
+          v-if="!useAutoColdSize"
+          type="button"
+          class="inline-link-btn"
+          data-testid="cold-start-auto-size-btn"
+          @click="restoreAutoColdSize"
+        >
+          恢复自动
+        </button>
         <button
           type="button"
           class="wb-btn-outline compact-btn"
@@ -479,9 +560,11 @@ onMounted(() => {
               type="button"
               class="size-chip"
               :class="{ active: maxPanelSize === pt.panel_size }"
-              @click="maxPanelSize = pt.panel_size; runMatrixDesign()"
+              @click="applyManualMatrixSize(pt.panel_size)"
             >
-              {{ pt.panel_size }}株 · 检出{{ pt.capture_pct }}% · 准{{ pt.accuracy_pct }}%
+              {{ pt.panel_size }}株{{
+                matrixReport.summary.recommended_panel_size === pt.panel_size ? '(推荐)' : ''
+              }} · 检出{{ pt.capture_pct }}% · 准{{ pt.accuracy_pct }}%
             </button>
           </div>
         </div>
@@ -641,7 +724,7 @@ onMounted(() => {
     <template v-else>
       <div class="summary-strip">
         <div class="summary-text">
-          针对尚未做过配型的新属菌群（如气单胞菌等），根据台账里的物种、菌落平板形态、地区来源和已知扩增宿主挑选不重样的首轮代表株。
+          针对尚未做过配型的新属菌群，优先覆盖全部物种并结合菌落形态、地区来源和已知扩增宿主自动精选首轮代表株。
           <template v-if="coldReport">
             当前共 <strong>{{ coldReport.total_candidates }}</strong> 株候选，
             已选 <strong>{{ coldReport.selected_samples.length }}</strong> 株
@@ -650,7 +733,7 @@ onMounted(() => {
           </template>
         </div>
         <label class="adv-check">
-          <input v-model="coldPreferSequenced" type="checkbox" />
+          <input v-model="coldPreferSequenced" type="checkbox" @change="runColdStartDesign" />
           <span>优先选已测序株</span>
         </label>
       </div>
@@ -658,13 +741,13 @@ onMounted(() => {
       <div v-if="errorCold" class="error-banner">{{ errorCold }}</div>
 
       <div v-if="coldReport && coldReport.selected_samples.length > 0" class="table-wrap">
-        <table class="clean-table">
+        <table class="clean-table" data-testid="cold-start-table">
           <thead>
             <tr>
               <th>菌株编号</th>
               <th>物种</th>
               <th>分离来源 / 地区</th>
-              <th>菌落平板 / 商业制剂记录</th>
+              <th>菌落形态</th>
               <th>挑选依据</th>
             </tr>
           </thead>
@@ -673,14 +756,14 @@ onMounted(() => {
               <td><strong>{{ s.sample_code }}</strong></td>
               <td>{{ s.species || '-' }}</td>
               <td>{{ [s.source, s.country].filter(Boolean).join(' · ') || '-' }}</td>
-              <td>{{ [s.selective_plate, s.commercial_lysis].filter(Boolean).join(' | ') || '-' }}</td>
+              <td>{{ s.selective_plate || '-' }}</td>
               <td>{{ s.selection_reason }}</td>
             </tr>
           </tbody>
         </table>
       </div>
       <div v-else-if="!loadingCold" class="empty-msg">
-        请在右上角选择目标细菌属别/物种并点击「生成代表株」。
+        请在右上角选择目标细菌属别/物种，系统会自动生成最合适数量的首轮代表株。
       </div>
     </template>
   </section>

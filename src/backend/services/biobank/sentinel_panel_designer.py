@@ -633,6 +633,150 @@ def _evaluate_loo_panel(
     }
 
 
+def _select_probe_sequence(
+    clean_mode: str,
+    candidate_probes: Sequence[str],
+    probe_map: Mapping[str, Dict[str, Any]],
+    scores: Mapping[Tuple[str, str], float],
+    capturable_set: Set[str],
+    target_to_cluster: Mapping[str, str],
+    strong_cutoff: float,
+    prefer_sequenced: bool,
+    locked_clean: Sequence[str],
+    target_size: int,
+    *,
+    redundancy: int,
+    allowed_alt_set: Optional[Set[str]],
+) -> List[Tuple[str, str, Dict[str, Any]]]:
+    """按所选策略依次编排代表株序列，并按需附加防染菌同簇平替备份。"""
+    ordered_picks: List[Tuple[str, str, Dict[str, Any]]] = [(pid, "locked_seed", {"locked": True}) for pid in locked_clean]
+    selected_ids = [pid for pid, _, _ in ordered_picks]
+
+    if clean_mode == "coverage_bait":
+        rem = max(0, target_size - len(ordered_picks))
+        ordered_picks.extend(
+            _pick_enrichment_baits(
+                candidate_probes, probe_map, capturable_set, target_to_cluster, prefer_sequenced, selected_ids, rem
+            )
+        )
+    elif clean_mode == "discriminating_typing":
+        rem = max(0, target_size - len(ordered_picks))
+        ordered_picks.extend(
+            _pick_discriminating_probes(
+                candidate_probes, probe_map, scores, capturable_set, strong_cutoff, prefer_sequenced, selected_ids, rem
+            )
+        )
+        if len(ordered_picks) < target_size:
+            selected_ids = [pid for pid, _, _ in ordered_picks]
+            ordered_picks.extend(
+                _pick_orthogonal_confirmers(
+                    candidate_probes, probe_map, capturable_set, prefer_sequenced, selected_ids, target_size - len(ordered_picks)
+                )
+            )
+    else:
+        bait_quota = min(2 if target_size >= 4 else 1, max(0, target_size - len(ordered_picks)))
+        ordered_picks.extend(
+            _pick_enrichment_baits(
+                candidate_probes, probe_map, capturable_set, target_to_cluster, prefer_sequenced, selected_ids, bait_quota
+            )
+        )
+        selected_ids = [pid for pid, _, _ in ordered_picks]
+        disc_quota = max(0, target_size - len(ordered_picks))
+        ordered_picks.extend(
+            _pick_discriminating_probes(
+                candidate_probes, probe_map, scores, capturable_set, strong_cutoff, prefer_sequenced, selected_ids, disc_quota
+            )
+        )
+        if len(ordered_picks) < target_size:
+            selected_ids = [pid for pid, _, _ in ordered_picks]
+            ordered_picks.extend(
+                _pick_orthogonal_confirmers(
+                    candidate_probes, probe_map, capturable_set, prefer_sequenced, selected_ids, target_size - len(ordered_picks)
+                )
+            )
+        if len(ordered_picks) < target_size:
+            selected_ids = [pid for pid, _, _ in ordered_picks]
+            ordered_picks.extend(
+                _pick_enrichment_baits(
+                    candidate_probes, probe_map, capturable_set, target_to_cluster, prefer_sequenced, selected_ids, target_size - len(ordered_picks)
+                )
+            )
+
+    final_ids = [pid for pid, _, _ in ordered_picks[:target_size]]
+    used_set = set(final_ids)
+    if redundancy >= 2 and len(final_ids) < target_size:
+        for base_pid in list(final_ids):
+            if len(ordered_picks) >= target_size:
+                break
+            alts = _find_probe_alternatives(base_pid, probe_map, used_set, capturable_set, allowed_ids=allowed_alt_set)
+            if alts:
+                alt_id = alts[0]["entity_id"]
+                used_set.add(alt_id)
+                ordered_picks.append((alt_id, "backup_redundancy", {"backup_for": probe_map[base_pid]["name"]}))
+
+    return ordered_picks[:target_size]
+
+
+def _compute_size_curve(
+    probe_ids: Sequence[str],
+    probe_map: Mapping[str, Dict[str, Any]],
+    capturable_ids: Sequence[str],
+    capturable_set: Set[str],
+    target_map: Mapping[str, Dict[str, Any]],
+    scores: Mapping[Tuple[str, str], float],
+) -> List[Dict[str, Any]]:
+    """计算关键代表株规模下的覆盖率与留一盲测指标拐点曲线。"""
+    n = len(probe_ids)
+    if n < 2:
+        return []
+    checkpoints = sorted({k for k in (2, 3, 4, 5, 6, 8, 10, 12, 15, n) if 1 <= k <= n})
+    curve: List[Dict[str, Any]] = []
+    all_tids = list(target_map.keys())
+    all_pids = list(probe_map.keys())
+    for k in checkpoints:
+        sub_ids = list(probe_ids[:k])
+        sub_cov: Set[str] = set()
+        for spid in sub_ids:
+            sub_cov |= probe_map[spid]["positives"] & capturable_set
+        sub_loo = _evaluate_loo_panel(sub_ids, capturable_ids, all_tids, all_pids, target_map, scores)
+        curve.append(
+            {
+                "panel_size": k,
+                "capture_pct": round((len(sub_cov) / len(capturable_set)) * 100.0, 1) if capturable_set else 0.0,
+                "accuracy_pct": sub_loo["accuracy_pct"],
+                "precision_pct": sub_loo["precision_pct"],
+                "recall_pct": sub_loo["recall_pct"],
+            }
+        )
+    return curve
+
+
+def _pick_recommended_panel_size(
+    size_curve: Sequence[Mapping[str, Any]],
+    min_required: int,
+    fallback_size: int,
+) -> Tuple[int, str]:
+    """根据覆盖率、留一反推 F1 与点板边际成本自动挑选最优代表株数量。"""
+    eligible = [pt for pt in size_curve if int(pt["panel_size"]) >= max(1, min_required)]
+    if not eligible:
+        sz = max(1, min_required, fallback_size)
+        return sz, f"按当前可用样本自动选取 {sz} 株"
+
+    def _f1(pt: Mapping[str, Any]) -> float:
+        pr = float(pt.get("precision_pct", 0.0))
+        rc = float(pt.get("recall_pct", 0.0))
+        return (2.0 * pr * rc / (pr + rc)) if (pr + rc) > 0.0 else 0.0
+
+    def _utility(pt: Mapping[str, Any]) -> Tuple[float, int]:
+        score = 0.55 * float(pt.get("capture_pct", 0.0)) + 0.45 * _f1(pt) - 0.9 * int(pt["panel_size"])
+        return score, -int(pt["panel_size"])
+
+    best = max(eligible, key=_utility)
+    rec_size = int(best["panel_size"])
+    reason = f"自动推荐 {rec_size} 株（检出 {best['capture_pct']}%，反推准 {best['accuracy_pct']}%，再增加收益趋平）"
+    return rec_size, reason
+
+
 def design_sentinel_panel(
     store: AssayStoreProtocol,
     *,
@@ -640,7 +784,7 @@ def design_sentinel_panel(
     mode: str = "hybrid",
     panel_id: Optional[str] = None,
     host_species: Optional[str] = None,
-    max_panel_size: int = 8,
+    max_panel_size: Optional[int] = None,
     min_lysis_score: int = 2,
     min_eop: float = 0.01,
     min_similarity: float = 0.90,
@@ -651,7 +795,7 @@ def design_sentinel_panel(
     locked_probe_ids: Optional[Sequence[str]] = None,
     compute_loo: bool = True,
 ) -> Dict[str, Any]:
-    """根据配型矩阵设计反向筛选组合（挑少量宿主筛分噬菌体，或挑噬菌体分型宿主）。"""
+    """根据配型矩阵设计反向筛选组合（支持自动计算最合适株数或按指定上限挑选）。"""
     clean_role = (target_role or "phage").strip().lower()
     if clean_role not in ALLOWED_TARGET_ROLES:
         raise ValueError(f"不支持的目标视角: {target_role}，仅支持 phage / host")
@@ -659,7 +803,12 @@ def design_sentinel_panel(
     if clean_mode not in ALLOWED_DESIGN_MODES:
         raise ValueError(f"不支持的组盘策略: {mode}")
 
-    target_size = max(1, min(30, int(max_panel_size)))
+    auto_sized = max_panel_size is None or int(max_panel_size) <= 0
+    explicit_size = (
+        max(1, min(30, int(max_panel_size)))
+        if (max_panel_size is not None and int(max_panel_size) > 0)
+        else 15
+    )
     all_assays = store.list_assays(panel_id=panel_id, limit=50000)
     cleaned_species, assays = filter_assays_by_host_species(all_assays, host_species)
     db_path = Path(getattr(store, "db_path", "")) if getattr(store, "db_path", None) else Path("")
@@ -674,11 +823,15 @@ def design_sentinel_panel(
         "warnings": [],
         "summary": {
             "selected_count": 0,
+            "recommended_panel_size": 0,
+            "auto_sized": auto_sized,
+            "auto_size_reason": "",
             "capturable_targets_total": 0,
             "covered_targets_count": 0,
             "capture_rate_pct": 0.0,
             "distinct_fingerprint_groups": 0,
             "blind_spot_count": 0,
+            "unresponsive_probes_count": 0,
             "anchor_probes_available": 0,
         },
         "panel_probes": [],
@@ -744,7 +897,6 @@ def design_sentinel_panel(
         if not (probe_map[pid]["positives"] & capturable_set)
     ]
 
-    # 筛选有阳性能力的候选探针，区分“跨批共享骨干(Anchor)”与“局部探针”
     active_probes = sorted(
         [pid for pid, pr in probe_map.items() if pr["positives"] & capturable_set],
         key=lambda pid: _natural_sort_key(probe_map[pid]["name"]),
@@ -760,70 +912,39 @@ def design_sentinel_panel(
     candidate_probes = anchor_probes if anchor_applied else active_probes
 
     locked_clean = [pid for pid in (locked_probe_ids or []) if pid in probe_map]
-    ordered_picks: List[Tuple[str, str, Dict[str, Any]]] = [(pid, "locked_seed", {"locked": True}) for pid in locked_clean]
-    selected_ids = [pid for pid, _, _ in ordered_picks]
-
-    if clean_mode == "coverage_bait":
-        rem = max(0, target_size - len(ordered_picks))
-        baits = _pick_enrichment_baits(
-            candidate_probes, probe_map, capturable_set, target_to_cluster, prefer_sequenced, selected_ids, rem
-        )
-        ordered_picks.extend(baits)
-    elif clean_mode == "discriminating_typing":
-        rem = max(0, target_size - len(ordered_picks))
-        discs = _pick_discriminating_probes(
-            candidate_probes, probe_map, scores, capturable_set, strong_cutoff, prefer_sequenced, selected_ids, rem
-        )
-        ordered_picks.extend(discs)
-        if len(ordered_picks) < target_size:
-            selected_ids = [pid for pid, _, _ in ordered_picks]
-            ordered_picks.extend(
-                _pick_orthogonal_confirmers(
-                    candidate_probes, probe_map, capturable_set, prefer_sequenced, selected_ids, target_size - len(ordered_picks)
-                )
-            )
-    else:
-        # hybrid: 先配 1~2 株广谱富集诱饵保底捕获，再配高信息区分探针与正交簇确认探针
-        bait_quota = min(2 if target_size >= 4 else 1, max(0, target_size - len(ordered_picks)))
-        baits = _pick_enrichment_baits(
-            candidate_probes, probe_map, capturable_set, target_to_cluster, prefer_sequenced, selected_ids, bait_quota
-        )
-        ordered_picks.extend(baits)
-        selected_ids = [pid for pid, _, _ in ordered_picks]
-        disc_quota = max(0, target_size - len(ordered_picks))
-        discs = _pick_discriminating_probes(
-            candidate_probes, probe_map, scores, capturable_set, strong_cutoff, prefer_sequenced, selected_ids, disc_quota
-        )
-        ordered_picks.extend(discs)
-        if len(ordered_picks) < target_size:
-            selected_ids = [pid for pid, _, _ in ordered_picks]
-            ordered_picks.extend(
-                _pick_orthogonal_confirmers(
-                    candidate_probes, probe_map, capturable_set, prefer_sequenced, selected_ids, target_size - len(ordered_picks)
-                )
-            )
-        if len(ordered_picks) < target_size:
-            selected_ids = [pid for pid, _, _ in ordered_picks]
-            extra_baits = _pick_enrichment_baits(
-                candidate_probes, probe_map, capturable_set, target_to_cluster, prefer_sequenced, selected_ids, target_size - len(ordered_picks)
-            )
-            ordered_picks.extend(extra_baits)
-
-    # 若要求双倍抗染菌冗余且尚未满上限，补充同簇平替备份株
     allowed_alt_set = set(candidate_probes) if anchor_applied else None
-    final_ids = [pid for pid, _, _ in ordered_picks[:target_size]]
-    used_set = set(final_ids)
-    if redundancy >= 2 and len(final_ids) < target_size:
-        for base_pid in list(final_ids):
-            if len(ordered_picks) >= target_size:
-                break
-            alts = _find_probe_alternatives(base_pid, probe_map, used_set, capturable_set, allowed_ids=allowed_alt_set)
-            if alts:
-                alt_id = alts[0]["entity_id"]
-                used_set.add(alt_id)
-                ordered_picks.append((alt_id, "backup_redundancy", {"backup_for": probe_map[base_pid]["name"]}))
+    search_limit = min(15, max(len(locked_clean), len(candidate_probes))) if auto_sized else explicit_size
+    search_limit = max(1, search_limit)
 
-    final_picks = ordered_picks[:target_size]
+    ordered_picks = _select_probe_sequence(
+        clean_mode,
+        candidate_probes,
+        probe_map,
+        scores,
+        capturable_set,
+        target_to_cluster,
+        strong_cutoff,
+        prefer_sequenced,
+        locked_clean,
+        search_limit,
+        redundancy=redundancy,
+        allowed_alt_set=allowed_alt_set,
+    )
+
+    candidate_ids = [pid for pid, _, _ in ordered_picks]
+    full_curve = (
+        _compute_size_curve(candidate_ids, probe_map, capturable_ids, capturable_set, target_map, scores)
+        if (compute_loo or auto_sized) and len(candidate_ids) >= 2
+        else []
+    )
+    recommended_size, auto_reason = _pick_recommended_panel_size(
+        full_curve,
+        min_required=max(1, len(locked_clean)),
+        fallback_size=len(ordered_picks),
+    )
+
+    effective_size = recommended_size if auto_sized else min(explicit_size, len(ordered_picks))
+    final_picks = ordered_picks[:effective_size]
     final_probe_ids = [pid for pid, _, _ in final_picks]
     final_probe_set = set(final_probe_ids)
 
@@ -860,7 +981,6 @@ def design_sentinel_panel(
             }
         )
 
-    # 簇级反应指纹条形码（供对照快速判簇）
     cluster_barcodes: List[Dict[str, Any]] = []
     for cl in clusters_meta:
         m_ids = [tid for tid in cl["member_ids"] if tid in capturable_set]
@@ -898,25 +1018,6 @@ def design_sentinel_panel(
         else {"evaluated_targets": 0, "evaluated_cells": 0, "accuracy_pct": 0.0, "precision_pct": 0.0, "recall_pct": 0.0, "f1_pct": 0.0}
     )
 
-    size_curve: List[Dict[str, Any]] = []
-    if compute_loo and len(final_probe_ids) >= 2:
-        checkpoints = sorted({k for k in (2, 3, 5, 8, 10, len(final_probe_ids)) if 1 <= k <= len(final_probe_ids)})
-        for k in checkpoints:
-            sub_ids = final_probe_ids[:k]
-            sub_cov: Set[str] = set()
-            for spid in sub_ids:
-                sub_cov |= (probe_map[spid]["positives"] & capturable_set)
-            sub_loo = _evaluate_loo_panel(sub_ids, capturable_ids, list(target_map.keys()), list(probe_map.keys()), target_map, scores)
-            size_curve.append(
-                {
-                    "panel_size": k,
-                    "capture_pct": round((len(sub_cov) / len(capturable_set)) * 100.0, 1) if capturable_set else 0.0,
-                    "accuracy_pct": sub_loo["accuracy_pct"],
-                    "precision_pct": sub_loo["precision_pct"],
-                    "recall_pct": sub_loo["recall_pct"],
-                }
-            )
-
     return {
         "panel_id": panel_id,
         "target_role": clean_role,
@@ -926,6 +1027,9 @@ def design_sentinel_panel(
         "warnings": warnings,
         "summary": {
             "selected_count": len(panel_probes_out),
+            "recommended_panel_size": recommended_size,
+            "auto_sized": auto_sized,
+            "auto_size_reason": auto_reason,
             "capturable_targets_total": len(capturable_set),
             "covered_targets_count": len(cum_covered),
             "capture_rate_pct": round((len(cum_covered) / len(capturable_set)) * 100.0, 1) if capturable_set else 0.0,
@@ -939,7 +1043,7 @@ def design_sentinel_panel(
         "blind_spot_targets": blind_spot_targets,
         "unresponsive_probes": unresponsive_probes,
         "loo_validation": loo_res,
-        "size_curve": size_curve,
+        "size_curve": full_curve if compute_loo else [],
     }
 
 
@@ -947,8 +1051,6 @@ def _extract_cold_start_features(rec: Mapping[str, Any]) -> Dict[str, Any]:
     meta = rec.get("metadata") or {}
     plate = str(meta.get("selectivePlate1") or "").strip()
     plate_tokens = {tok.strip() for tok in plate.replace("，", "-").replace(",", "-").split("-") if tok.strip()}
-    lysis_text = str(meta.get("commercialProductLysisTest") or "").strip()
-    lysis_tokens = {tok.strip() for tok in lysis_text.replace("，", ",").split(",") if tok.strip()}
     origin = str(meta.get("rawOrigin") or rec.get("source") or "").strip()
     country = str(rec.get("country") or "").strip()
     species = str(rec.get("species") or "").strip() or "未标注"
@@ -956,8 +1058,6 @@ def _extract_cold_start_features(rec: Mapping[str, Any]) -> Dict[str, Any]:
         "species": species,
         "plate_raw": plate,
         "plate_tokens": plate_tokens,
-        "lysis_raw": lysis_text,
-        "lysis_tokens": lysis_tokens,
         "origin": origin,
         "country": country,
     }
@@ -965,8 +1065,7 @@ def _extract_cold_start_features(rec: Mapping[str, Any]) -> Dict[str, Any]:
 
 def _gower_distance(feat_a: Mapping[str, Any], feat_b: Mapping[str, Any]) -> float:
     """混合生态/菌落表型 Gower 综合差异度 (0=完全一致, 1=最大差异)。"""
-    dists: List[float] = []
-    dists.append(0.0 if feat_a["species"] == feat_b["species"] else 1.0)
+    dists: List[float] = [0.0 if feat_a["species"] == feat_b["species"] else 1.0]
 
     def _jaccard_dist(sa: Set[str], sb: Set[str]) -> Optional[float]:
         if not sa and not sb:
@@ -977,16 +1076,28 @@ def _gower_distance(feat_a: Mapping[str, Any], feat_b: Mapping[str, Any]) -> flo
     p_d = _jaccard_dist(feat_a["plate_tokens"], feat_b["plate_tokens"])
     if p_d is not None:
         dists.append(p_d)
-    l_d = _jaccard_dist(feat_a["lysis_tokens"], feat_b["lysis_tokens"])
-    if l_d is not None:
-        dists.append(l_d)
-
     if feat_a["origin"] or feat_b["origin"]:
         dists.append(0.0 if feat_a["origin"] == feat_b["origin"] else 1.0)
     if feat_a["country"] or feat_b["country"]:
         dists.append(0.0 if feat_a["country"] == feat_b["country"] else 0.8)
 
     return sum(dists) / len(dists) if dists else 0.0
+
+
+def _matched_phages_for_bacteria(
+    item: Mapping[str, Any],
+    known_phage_hosts: Mapping[str, Set[str]],
+) -> Set[str]:
+    meta = item.get("metadata") or {}
+    lookup_codes = {
+        str(item["sample_code"]).upper(),
+        str(item.get("strain") or "").strip().upper(),
+        str(meta.get("originalCode") or "").strip().upper(),
+    } - {""}
+    matched: Set[str] = set()
+    for lc in lookup_codes:
+        matched |= known_phage_hosts.get(lc, set())
+    return matched
 
 
 def _collect_cold_start_pool(
@@ -1025,40 +1136,151 @@ def _cold_start_candidate_score(
     item: Mapping[str, Any],
     selected: Sequence[Tuple[Dict[str, Any], str]],
     covered_species: Set[str],
-    covered_plates: Set[str],
-    covered_origins: Set[str],
+    covered_sp_plates: Set[Tuple[str, str]],
+    covered_sp_origins: Set[Tuple[str, str]],
+    covered_countries: Set[str],
+    matched_phages: Set[str],
     prefer_sequenced: bool,
-) -> float:
+) -> Tuple[float, float, bool]:
     feat = item["features"]
+    sp = feat["species"]
     min_dist = min((_gower_distance(feat, sel[0]["features"]) for sel in selected), default=1.0)
     bonus = 0.0
-    if feat["species"] not in covered_species:
-        bonus += 0.45
-    if feat["plate_raw"] and feat["plate_raw"] not in covered_plates:
+    has_new_dim = False
+    if sp not in covered_species:
+        bonus += 0.60
+        has_new_dim = True
+    if feat["plate_raw"] and (sp, feat["plate_raw"]) not in covered_sp_plates:
         bonus += 0.35
-    if feat["origin"] and feat["origin"] not in covered_origins:
+        has_new_dim = True
+    if feat["origin"] and (sp, feat["origin"]) not in covered_sp_origins:
+        bonus += 0.30
+        has_new_dim = True
+    if feat["country"] and feat["country"] not in covered_countries:
         bonus += 0.25
-    if feat["lysis_raw"]:
+        has_new_dim = True
+    if matched_phages:
         bonus += 0.15
     if prefer_sequenced and item["is_sequenced"]:
         bonus += 0.20
-    return min_dist + bonus
+    return min_dist + bonus, min_dist, has_new_dim
 
 
 def _describe_cold_start_pick(
     feat: Mapping[str, Any],
     covered_species: Set[str],
-    covered_plates: Set[str],
-    covered_origins: Set[str],
+    covered_sp_plates: Set[Tuple[str, str]],
+    covered_sp_origins: Set[Tuple[str, str]],
+    covered_countries: Set[str],
+    matched_phages: Set[str],
 ) -> str:
+    sp = feat["species"]
     parts: List[str] = []
-    if feat["species"] not in covered_species:
-        parts.append(f"新增物种:{feat['species']}")
-    if feat["plate_raw"] and feat["plate_raw"] not in covered_plates:
-        parts.append("新菌落形态特征")
-    if feat["origin"] and feat["origin"] not in covered_origins:
-        parts.append(f"新生态来源:{feat['origin']}")
-    return " · ".join(parts) if parts else "最大化多维表型差异代表"
+    if sp not in covered_species:
+        parts.append(f"物种代表:{sp}")
+    if matched_phages:
+        parts.append(f"已知扩增宿主({', '.join(sorted(matched_phages)[:3])})")
+    if feat["plate_raw"] and (sp, feat["plate_raw"]) not in covered_sp_plates:
+        parts.append("新菌落形态")
+    if feat["origin"] and (sp, feat["origin"]) not in covered_sp_origins:
+        parts.append(f"新来源:{feat['origin']}")
+    elif feat["country"] and feat["country"] not in covered_countries:
+        parts.append(f"新地区:{feat['country']}")
+    return " · ".join(parts) if parts else "表型差异补充代表"
+
+
+def _select_cold_start_samples(
+    bacteria_pool: Sequence[Dict[str, Any]],
+    known_phage_hosts: Mapping[str, Set[str]],
+    *,
+    auto_sized: bool,
+    target_limit: int,
+    prefer_sequenced: bool,
+) -> List[Tuple[Dict[str, Any], str]]:
+    """物种优先选种（每物种先选 1 株代表，防同种重复扩增宿主挤占名额）+ Gower 多样性补齐至上限或饱和。"""
+    phages_by_id = {item["id"]: _matched_phages_for_bacteria(item, known_phage_hosts) for item in bacteria_pool}
+    by_species: Dict[str, List[Dict[str, Any]]] = {}
+    for item in bacteria_pool:
+        by_species.setdefault(item["features"]["species"], []).append(item)
+
+    selected: List[Tuple[Dict[str, Any], str]] = []
+    selected_ids: Set[str] = set()
+    covered_species: Set[str] = set()
+    covered_sp_plates: Set[Tuple[str, str]] = set()
+    covered_sp_origins: Set[Tuple[str, str]] = set()
+    covered_countries: Set[str] = set()
+
+    # 第一轮：按候选规模降序为每个物种优先选出 1 株代表（优先关联噬菌体多、已测序、信息完整者）
+    species_order = sorted(by_species.keys(), key=lambda sp: (-len(by_species[sp]), sp))
+    for sp in species_order:
+        if len(selected) >= target_limit:
+            break
+        best_seed = max(
+            by_species[sp],
+            key=lambda it: (
+                1 if phages_by_id[it["id"]] else 0,
+                len(phages_by_id[it["id"]]),
+                1 if (prefer_sequenced and it["is_sequenced"]) else 0,
+                1 if it["features"]["plate_raw"] else 0,
+                1 if it["features"]["country"] else 0,
+                1 if it["features"]["origin"] else 0,
+            ),
+        )
+        f_seed = best_seed["features"]
+        reason = _describe_cold_start_pick(
+            f_seed, covered_species, covered_sp_plates, covered_sp_origins, covered_countries, phages_by_id[best_seed["id"]]
+        )
+        selected.append((best_seed, reason))
+        selected_ids.add(best_seed["id"])
+        covered_species.add(sp)
+        if f_seed["plate_raw"]:
+            covered_sp_plates.add((sp, f_seed["plate_raw"]))
+        if f_seed["origin"]:
+            covered_sp_origins.add((sp, f_seed["origin"]))
+        if f_seed["country"]:
+            covered_countries.add(f_seed["country"])
+
+    # 第二轮：按多维 Gower 差异度补充新菌落形态、新生态来源、新地区或更多代表株
+    while len(selected) < target_limit and len(selected) < len(bacteria_pool):
+        cands = [item for item in bacteria_pool if item["id"] not in selected_ids]
+        if not cands:
+            break
+        scored = [
+            (
+                _cold_start_candidate_score(
+                    item,
+                    selected,
+                    covered_species,
+                    covered_sp_plates,
+                    covered_sp_origins,
+                    covered_countries,
+                    phages_by_id[item["id"]],
+                    prefer_sequenced,
+                ),
+                item,
+            )
+            for item in cands
+        ]
+        (best_total, best_dist, has_new_dim), best_item = max(scored, key=lambda pair: pair[0][0])
+        _ = best_total
+        if auto_sized and not has_new_dim and best_dist < 0.35:
+            break
+        f_best = best_item["features"]
+        sp = f_best["species"]
+        reason = _describe_cold_start_pick(
+            f_best, covered_species, covered_sp_plates, covered_sp_origins, covered_countries, phages_by_id[best_item["id"]]
+        )
+        selected.append((best_item, reason))
+        selected_ids.add(best_item["id"])
+        covered_species.add(sp)
+        if f_best["plate_raw"]:
+            covered_sp_plates.add((sp, f_best["plate_raw"]))
+        if f_best["origin"]:
+            covered_sp_origins.add((sp, f_best["origin"]))
+        if f_best["country"]:
+            covered_countries.add(f_best["country"])
+
+    return selected
 
 
 def design_cold_start_panel(
@@ -1066,67 +1288,56 @@ def design_cold_start_panel(
     *,
     genus_filter: Optional[str] = None,
     species_filter: Optional[Sequence[str]] = None,
-    max_panel_size: int = 12,
+    max_panel_size: Optional[int] = None,
     prefer_sequenced: bool = False,
 ) -> Dict[str, Any]:
-    """面向尚无配型测定或新增菌群的冷启动代表筛选盘（基于表型与已知扩增宿主锚定 + 多样性选点）。"""
+    """面向尚无配型测定或新增菌群的初筛代表盘（物种优先去重 + 多维差异自动推荐最合适株数）。"""
     db_path = Path(getattr(store, "db_path", "")) if getattr(store, "db_path", None) else Path("")
     records_by_id, _ = _load_records_meta_map(db_path)
 
     clean_genus = (genus_filter or "").strip().upper()
     clean_species = {s.strip() for s in (species_filter or []) if s and s.strip()}
-    target_size = max(1, min(40, int(max_panel_size)))
+    auto_sized = max_panel_size is None or int(max_panel_size) <= 0
     bacteria_pool, known_phage_hosts = _collect_cold_start_pool(records_by_id, clean_genus, clean_species)
 
     if not bacteria_pool:
         return {
             "genus_filter": clean_genus or None,
             "total_candidates": 0,
+            "recommended_panel_size": 0,
+            "auto_sized": auto_sized,
+            "auto_size_reason": "",
             "selected_samples": [],
             "coverage_summary": {"species_covered": 0, "total_species": 0, "plate_morphs_covered": 0, "regions_covered": 0, "known_host_anchors_used": 0},
         }
 
-    selected: List[Tuple[Dict[str, Any], str]] = []
-    selected_ids: Set[str] = set()
-    for item in bacteria_pool:
-        if len(selected) >= target_size:
-            break
-        meta = item.get("metadata") or {}
-        lookup_codes = {
-            item["sample_code"].upper(),
-            str(item.get("strain") or "").strip().upper(),
-            str(meta.get("originalCode") or "").strip().upper(),
-        } - {""}
-        matched_phages: Set[str] = set()
-        for lc in lookup_codes:
-            matched_phages |= known_phage_hosts.get(lc, set())
-        if matched_phages:
-            selected.append((item, f"已知噬菌体分离/扩增宿主 ({', '.join(sorted(matched_phages)[:3])})"))
-            selected_ids.add(item["id"])
+    all_species = {b["features"]["species"] for b in bacteria_pool}
+    auto_cap = min(20, max(len(all_species), min(len(bacteria_pool), max(6, len(all_species) + 4))))
+    target_limit = (
+        max(1, min(40, int(max_panel_size)))
+        if (max_panel_size is not None and int(max_panel_size) > 0)
+        else auto_cap
+    )
 
-    covered_species = {s[0]["features"]["species"] for s in selected}
-    covered_plates = {s[0]["features"]["plate_raw"] for s in selected if s[0]["features"]["plate_raw"]}
-    covered_origins = {s[0]["features"]["origin"] for s in selected if s[0]["features"]["origin"]}
-
-    while len(selected) < target_size and len(selected) < len(bacteria_pool):
-        cands = [item for item in bacteria_pool if item["id"] not in selected_ids]
-        if not cands:
-            break
-        best_item = max(
-            cands,
-            key=lambda item: _cold_start_candidate_score(
-                item, selected, covered_species, covered_plates, covered_origins, prefer_sequenced
-            ),
+    selected = _select_cold_start_samples(
+        bacteria_pool,
+        known_phage_hosts,
+        auto_sized=auto_sized,
+        target_limit=target_limit,
+        prefer_sequenced=prefer_sequenced,
+    )
+    auto_selected = (
+        selected
+        if auto_sized
+        else _select_cold_start_samples(
+            bacteria_pool,
+            known_phage_hosts,
+            auto_sized=True,
+            target_limit=auto_cap,
+            prefer_sequenced=prefer_sequenced,
         )
-        f_best = best_item["features"]
-        reason = _describe_cold_start_pick(f_best, covered_species, covered_plates, covered_origins)
-        selected.append((best_item, reason))
-        selected_ids.add(best_item["id"])
-        covered_species.add(f_best["species"])
-        if f_best["plate_raw"]:
-            covered_plates.add(f_best["plate_raw"])
-        if f_best["origin"]:
-            covered_origins.add(f_best["origin"])
+    )
+    recommended_size = len(auto_selected)
 
     out_samples = [
         {
@@ -1137,25 +1348,31 @@ def design_cold_start_panel(
             "source": item["features"]["origin"],
             "country": item["country"],
             "selective_plate": item["features"]["plate_raw"],
-            "commercial_lysis": item["features"]["lysis_raw"],
+            "commercial_lysis": "",
             "is_sequenced": item["is_sequenced"],
             "selection_reason": reason,
         }
         for item, reason in selected
     ]
 
-    all_species = {b["features"]["species"] for b in bacteria_pool}
+    covered_species = {s["species"] or "未标注" for s in out_samples}
+    covered_plates = {s["selective_plate"] for s in out_samples if s["selective_plate"]}
     all_regions = {s["country"] for s in out_samples if s["country"]}
+    reason_text = f"自动推荐 {recommended_size} 株（已覆盖 {len(covered_species)}/{len(all_species)} 个物种、{len(all_regions)} 个地区与主要表型差异）"
+
     return {
         "genus_filter": clean_genus or None,
         "total_candidates": len(bacteria_pool),
+        "recommended_panel_size": recommended_size,
+        "auto_sized": auto_sized,
+        "auto_size_reason": reason_text,
         "selected_samples": out_samples,
         "coverage_summary": {
             "species_covered": len(covered_species),
             "total_species": len(all_species),
             "plate_morphs_covered": len(covered_plates),
             "regions_covered": len(all_regions),
-            "known_host_anchors_used": sum(1 for _, r in selected if "已知噬菌体" in r),
+            "known_host_anchors_used": sum(1 for _, r in selected if "已知扩增宿主" in r),
         },
     }
 

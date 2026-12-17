@@ -603,6 +603,9 @@ export interface SentinelPanelResponse {
   warnings: string[]
   summary: {
     selected_count: number
+    recommended_panel_size?: number
+    auto_sized?: boolean
+    auto_size_reason?: string
     capturable_targets_total: number
     covered_targets_count: number
     capture_rate_pct: number
@@ -637,6 +640,9 @@ export interface ColdStartPanelResponse {
   error?: string
   genus_filter: string | null
   total_candidates: number
+  recommended_panel_size?: number
+  auto_sized?: boolean
+  auto_size_reason?: string
   selected_samples: ColdStartSampleEntry[]
   coverage_summary: {
     species_covered: number
@@ -1050,7 +1056,7 @@ export const biobankMatchingDomain = {
     mode?: SentinelDesignMode
     panel_id?: string | null
     host_species?: string | null
-    max_panel_size?: number
+    max_panel_size?: number | null
     min_lysis_score?: number
     min_eop?: number
     min_similarity?: number
@@ -1067,7 +1073,7 @@ export const biobankMatchingDomain = {
   async createColdStartPanel(payload: {
     genus_filter?: string | null
     species_filter?: string[]
-    max_panel_size?: number
+    max_panel_size?: number | null
     prefer_sequenced?: boolean
   }): Promise<ColdStartPanelResponse> {
     return await apiPost<ColdStartPanelResponse>('/api/biobank/matching/sentinel-cold-start', payload)

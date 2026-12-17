@@ -19,6 +19,7 @@ from .matching_analytics import (
     _natural_sort_key,
     _resolve_phage_labels,
     filter_assays_by_host_species,
+    resolve_pair_consensus,
 )
 
 ALLOWED_ENTITY_TYPES: Tuple[str, ...] = ("phage", "host")
@@ -66,8 +67,9 @@ def _collect_entity_profiles(
     profiles: Dict[str, Dict[str, Any]] = {}
 
     for (pid, h_name), cell_assays in pair_buckets.items():
-        mean_score, mean_eop = _aggregate_cell_metrics(cell_assays)
-        is_pos = _is_cell_positive(cell_assays, min_lysis_score=min_lysis_score, min_eop=min_eop)
+        consensus_rows = resolve_pair_consensus(cell_assays)["latest_batch_rows"]
+        mean_score, mean_eop = _aggregate_cell_metrics(consensus_rows)
+        is_pos = _is_cell_positive(consensus_rows, min_lysis_score=min_lysis_score, min_eop=min_eop)
         intensity = _effective_intensity(mean_score, mean_eop) if is_pos else 0.0
 
         if entity_type == "phage":
@@ -102,6 +104,7 @@ def _collect_entity_profiles(
 
 
 def _cosine_on_keys(vec_a: Mapping[str, float], vec_b: Mapping[str, float], keys: Set[str]) -> float:
+    """计算量纲敏感的连续 Dice-Cosine 强度一致率（2*a·b / (||a||^2 + ||b||^2)），防止弱斑与强斑等比缩放虚高为 100%。"""
     dot = 0.0
     norm_a = 0.0
     norm_b = 0.0
@@ -111,9 +114,10 @@ def _cosine_on_keys(vec_a: Mapping[str, float], vec_b: Mapping[str, float], keys
         dot += va * vb
         norm_a += va * va
         norm_b += vb * vb
-    if norm_a <= 1e-12 or norm_b <= 1e-12:
+    denom = norm_a + norm_b
+    if norm_a <= 1e-12 or norm_b <= 1e-12 or denom <= 1e-12:
         return 0.0
-    return max(0.0, min(1.0, dot / (math.sqrt(norm_a) * math.sqrt(norm_b))))
+    return max(0.0, min(1.0, (2.0 * dot) / denom))
 
 
 def _extract_upgma_clusters(tree_dict: Mapping[str, Any], max_height: float) -> List[List[str]]:
