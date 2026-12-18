@@ -140,6 +140,7 @@ export interface PreservationDraftItem {
   optimal_host_code?: string
   growth_temp?: string
   max_titer?: string
+  storage_titer?: string
   optimal_medium?: string
   lifestyle?: string
   has_depolymerase_halo?: string

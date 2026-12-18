@@ -88,6 +88,12 @@ const SPECIAL_METADATA_FIELDS: Record<string, string> = {
   initialhostcode: 'initialHostCode',
   optimalhostcode: 'optimalHostCode',
   maxtiter: 'maxTiter',
+  storagetiter: 'storageTiter',
+  stocktiter: 'storageTiter',
+  入库效价: 'storageTiter',
+  登记效价: 'storageTiter',
+  最高扩增效价: 'maxTiter',
+  最高效价: 'maxTiter',
   optimalmedium: 'optimalMedium',
   hasdepolymerasehalo: 'hasDepolymeraseHalo',
   isbaseformula: 'isBaseFormula',
@@ -128,7 +134,8 @@ export function detectSampleTypeFromHeaders(rawHeaders: string[]): string | null
     headers.has('latentperiod') ||
     headers.has('phageoriginalcode') ||
     headers.has('optimalhostcode') ||
-    headers.has('maxtiter')
+    headers.has('maxtiter') ||
+    headers.has('storagetiter')
   ) {
     return 'Phage'
   }
@@ -202,8 +209,8 @@ export function normalizeImportRowToDraftFields(recordData: RawImportRow): {
     if (resolvedHost) {
       metadata.hostStrain = resolvedHost
     }
-    if (!metadata.titer && (metadata.maxTiter || metadata.potency)) {
-      metadata.titer = metadata.maxTiter || metadata.potency || ''
+    if (!metadata.storageTiter && (metadata.titer || metadata.potency)) {
+      metadata.storageTiter = metadata.titer || metadata.potency || ''
     }
     metadata.titerUnit = metadata.titerUnit || 'PFU/mL'
   }

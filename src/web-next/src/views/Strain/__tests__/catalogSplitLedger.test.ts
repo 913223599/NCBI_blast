@@ -302,4 +302,85 @@ describe('菌株与噬菌体分离式台账及多端导入适配测试', () => {
 
     wrapper.unmount()
   })
+
+  it('4. 噬菌体台账独立展示最高效价与入库效价，且仅有初始宿主时不串填最适宿主菌', async () => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes,
+    })
+    await router.push('/strain/catalog')
+    await router.isReady()
+
+    const strain = useStrainStore()
+    strain.records = [
+      {
+        id: 'phg-qdpa-1',
+        name: 'QDPA0001',
+        accession: '',
+        species: '',
+        strain: 'QP04',
+        sampleType: 'Phage',
+        sequenceType: 'DNA',
+        source: '',
+        host: 'QB27',
+        country: '',
+        collectionDate: '2026-06-29',
+        sampleCode: 'QDPA0001',
+        boxId: '',
+        position: '',
+        metadata: {
+          phageOriginalCode: 'QP04',
+          initialHostCode: 'QB27',
+          hostStrain: 'QB27',
+          maxTiter: '3.4e11',
+          storageTiter: '1.2e11',
+        },
+        addedAt: '2026-06-29T10:00:00Z',
+      },
+    ]
+    strain.applyFilters()
+
+    const wrapper = mount(CatalogModule, {
+      props: { initialMode: 'phage' },
+      global: {
+        plugins: [router],
+        stubs: {
+          SampleEntryDialog: true,
+          BatchImportDialog: true,
+          StrainImportPanel: true,
+          AppIcon: true,
+        },
+      },
+    })
+    await flushPromises()
+    await wrapper.find('[data-testid="ledger-tab-phage"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('最高效价')
+    expect(wrapper.text()).toContain('入库效价')
+    expect(wrapper.text()).toContain('3.4E+11')
+    expect(wrapper.text()).toContain('1.2E+11')
+
+    // 仅有初始宿主 QB27、无 optimalHostCode 时，最适宿主菌列应显示 '-' 而非重复显示 QB27
+    const headers = wrapper.findAll('thead th').map((th) => th.text().trim())
+    const cells = wrapper.findAll('tbody tr:first-child td').map((td) => td.text().trim())
+    const optHostIdx = headers.findIndex((h) => h.includes('最适宿主菌'))
+    const initHostIdx = headers.findIndex((h) => h.includes('初始宿主菌'))
+    const maxTiterIdx = headers.findIndex((h) => h.includes('最高效价'))
+    const storageTiterIdx = headers.findIndex((h) => h.includes('入库效价'))
+    expect(optHostIdx).toBeGreaterThan(-1)
+    expect(initHostIdx).toBeGreaterThan(-1)
+    expect(maxTiterIdx).toBeGreaterThan(-1)
+    expect(storageTiterIdx).toBe(maxTiterIdx + 1)
+    expect(cells[optHostIdx]).toBe('-')
+    expect(cells[initHostIdx]).toBe('QB27')
+    expect(cells[maxTiterIdx]).toBe('3.4E+11')
+    expect(cells[storageTiterIdx]).toBe('1.2E+11')
+
+    // 标签打印优先取入库效价 1.2E+11
+    await wrapper.find('[data-testid="print-sample-btn-phg-qdpa-1"]').trigger('click')
+    expect(strain.labelPrintContext?.records[0]?.titer).toBe('1.2E+11')
+
+    wrapper.unmount()
+  })
 })

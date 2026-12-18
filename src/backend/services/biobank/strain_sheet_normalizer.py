@@ -111,6 +111,7 @@ _EXTENDED_META_ALIASES: Dict[str, Tuple[str, ...]] = {
     "virulenceGenes": ("virulencegenes", "毒力基因"),
     "growthTemp": ("growthtemp", "最适培养温度", "最适扩增温度", "培养温度"),
     "maxTiter": ("maxtiter", "最高扩增效价", "最高效价"),
+    "storageTiter": ("storagetiter", "入库效价", "登记效价", "保藏效价", "stocktiter", "entrytiter"),
     "optimalMedium": ("optimalmedium", "最适培养基条件", "最适培养基"),
     "lifestyle": ("lifestyle", "生活习性"),
     "selectivePlate1": ("selectiveplate1", "选择性平板1菌落特征"),
@@ -150,6 +151,7 @@ _REMOTE_MANAGED_META_KEYS = frozenset(
         "virulenceGenes",
         "growthTemp",
         "maxTiter",
+        "storageTiter",
         "optimalMedium",
         "lifestyle",
         "selectivePlate1",
@@ -315,6 +317,7 @@ _STRAIN_BIZ_HEADER_KEYS = frozenset(
         "初始宿主菌编号",
         "最适宿主菌编号",
         "最高扩增效价",
+        "入库效价",
         "生活习性",
         "入库时间",
         "标识",
@@ -328,6 +331,7 @@ _PHAGE_SIGNATURE_HEADERS = frozenset(
         "初始宿主菌编号",
         "最适宿主菌编号",
         "最高扩增效价",
+        "入库效价",
         "最适培养基条件",
         "生活习性",
         "是否有解聚环",
@@ -829,15 +833,18 @@ def _extract_origin_and_host_semantics(
     raw_origin: str,
     raw_host_sample: str,
     raw_country_col: str,
+    *,
+    fallback_host_to_source: bool = True,
 ) -> Tuple[Optional[str], Optional[str], Optional[str], Dict[str, str]]:
     """
     将远端 `菌株来源` 与 `宿主样本` 精准拆解为 `country` / `source` / `host`，
     同时保留原始值 (`rawOrigin`, `hostSample`, `sourceChannel`) 供审计与双向写回。
+    噬菌体行应传 `fallback_host_to_source=False`，防止宿主菌编号污染毒株来源。
     """
     meta_extra: Dict[str, str] = {}
     if raw_origin:
         meta_extra["rawOrigin"] = raw_origin
-    if raw_host_sample:
+    if raw_host_sample and fallback_host_to_source:
         meta_extra["hostSample"] = raw_host_sample
 
     country_val = raw_country_col
@@ -862,7 +869,7 @@ def _extract_origin_and_host_semantics(
                 source_parts.append(raw_host_sample)
         else:
             host_val = raw_host_sample
-            if not source_parts:
+            if fallback_host_to_source and not source_parts:
                 source_parts.append(raw_host_sample)
 
     source_out = " / ".join(source_parts) if source_parts else None
@@ -1005,6 +1012,7 @@ def normalize_strain_rows_detailed(
             raw_origin,
             raw_host_sample,
             raw_country_col,
+            fallback_host_to_source=(sample_type != "Phage"),
         )
 
         code_fields = _parse_code_fields(sample_code, sample_type, source_flag)

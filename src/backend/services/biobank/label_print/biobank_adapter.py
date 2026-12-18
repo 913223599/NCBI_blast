@@ -350,7 +350,9 @@ def preservation_payload_to_label_records(
         initial_host = str(job.get("initial_host_code") or "").strip()
         optimal_host = str(job.get("optimal_host_code") or "").strip()
         host_val = str(job.get("host") or optimal_host or initial_host or "").strip()
-        titer_val = format_titer_scientific(job.get("max_titer") or job.get("titer") or "")
+        titer_val = format_titer_scientific(
+            job.get("storage_titer") or job.get("max_titer") or job.get("titer") or ""
+        )
         storage_medium = str(job.get("storage_medium") or "").strip()
         lifestyle = str(job.get("lifestyle") or "").strip()
 
@@ -505,7 +507,9 @@ def strain_records_to_label_records(
             or initial_host
             or ""
         ).strip()
-        titer_val = format_titer_scientific(meta.get("maxTiter") or meta.get("titer") or meta.get("potency") or "")
+        titer_val = format_titer_scientific(
+            meta.get("storageTiter") or meta.get("maxTiter") or meta.get("titer") or meta.get("potency") or ""
+        )
         storage_medium = str(meta.get("storageMedium") or "").strip()
         lifestyle = str(meta.get("lifestyle") or "").strip()
 

@@ -192,7 +192,8 @@ export function useRecordsActions(state: StrainState) {
           String(meta.optimalHostCode || '').toLowerCase().includes(kw) ||
           String(meta.optimalMedium || '').toLowerCase().includes(kw) ||
           String(meta.lifestyle || '').toLowerCase().includes(kw) ||
-          String(meta.maxTiter || '').toLowerCase().includes(kw)
+          String(meta.maxTiter || '').toLowerCase().includes(kw) ||
+          String(meta.storageTiter || '').toLowerCase().includes(kw)
         if (!matchKeyword) return false
       }
       if (species) {

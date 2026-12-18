@@ -1,14 +1,14 @@
 <template>
   <div class="metadata-form-grid">
     <div class="form-group">
-      <label>噬菌体效价</label>
+      <label>入库效价</label>
       <div class="input-with-unit">
         <input
           data-testid="phage-titer-input"
           :value="displayTiter"
           @input="handleTiterInput(($event.target as HTMLInputElement).value)"
           class="text-input"
-          placeholder="如：1x10^12"
+          placeholder="如：1x10^11"
         />
         <span class="unit">PFU/mL</span>
       </div>
@@ -296,7 +296,11 @@ const props = defineProps<{
 const emit = defineEmits(['update:modelValue'])
 
 const displayTiter = computed(() => {
-  return readFormText(props.modelValue, 'titer') || readFormText(props.modelValue, 'potency')
+  return (
+    readFormText(props.modelValue, 'storageTiter') ||
+    readFormText(props.modelValue, 'titer') ||
+    readFormText(props.modelValue, 'potency')
+  )
 })
 
 const normalizedLifestyle = computed(() => {
@@ -312,7 +316,12 @@ function updateField(key: string, value: StrainMetadataFieldValue) {
 }
 
 function handleTiterInput(val: string) {
-  const next: StrainMetadataFormModel = { ...props.modelValue, titer: val, titerUnit: 'PFU/mL' }
+  const next: StrainMetadataFormModel = {
+    ...props.modelValue,
+    storageTiter: val,
+    titer: val,
+    titerUnit: 'PFU/mL',
+  }
   if ('potency' in next) {
     delete next.potency
   }
@@ -326,6 +335,7 @@ function syncNormalizedLegacyFields(): void {
   const mappedMorph = normalizeMorphologyValue(rawMorph)
   const rawPotency = readFormText(props.modelValue, 'potency')
   const rawTiter = readFormText(props.modelValue, 'titer')
+  const rawStorageTiter = readFormText(props.modelValue, 'storageTiter')
 
   const next: StrainMetadataFormModel = { ...props.modelValue }
   let changed = false
@@ -336,6 +346,11 @@ function syncNormalizedLegacyFields(): void {
   }
   if (rawMorph && mappedMorph !== rawMorph) {
     next.morphology = mappedMorph
+    changed = true
+  }
+  if (!rawStorageTiter && (rawTiter || rawPotency)) {
+    next.storageTiter = rawTiter || rawPotency
+    next.titerUnit = 'PFU/mL'
     changed = true
   }
   if (!rawTiter && rawPotency) {

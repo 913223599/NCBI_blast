@@ -63,6 +63,7 @@
   "metadata.initialHostCode": "初始宿主菌编号",
   "metadata.optimalHostCode": "最适宿主菌编号",
   "metadata.maxTiter": "最高扩增效价",
+  "metadata.storageTiter": "入库效价",
   "metadata.optimalMedium": "最适培养基条件",
   "metadata.hasDepolymeraseHalo": "是否有解聚环",
   "metadata.isBaseFormula": "是否为基础方",

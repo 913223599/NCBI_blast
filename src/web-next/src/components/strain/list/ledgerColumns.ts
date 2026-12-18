@@ -16,6 +16,7 @@ export interface LedgerColumnVisibility {
   host: boolean
   initialHostCode: boolean
   maxTiter: boolean
+  storageTiter: boolean
   lifestyle: boolean
   phageFeatures: boolean
   collectionDate: boolean
@@ -44,6 +45,7 @@ export function createColumnVisibilityForMode(mode: LedgerMode): LedgerColumnVis
       host: true,
       initialHostCode: true,
       maxTiter: true,
+      storageTiter: true,
       lifestyle: true,
       phageFeatures: true,
       collectionDate: true,
@@ -66,6 +68,7 @@ export function createColumnVisibilityForMode(mode: LedgerMode): LedgerColumnVis
       host: true,
       initialHostCode: false,
       maxTiter: false,
+      storageTiter: false,
       lifestyle: false,
       phageFeatures: false,
       collectionDate: true,
@@ -87,6 +90,7 @@ export function createColumnVisibilityForMode(mode: LedgerMode): LedgerColumnVis
     host: true,
     initialHostCode: false,
     maxTiter: false,
+    storageTiter: false,
     lifestyle: false,
     phageFeatures: false,
     collectionDate: true,
@@ -108,6 +112,7 @@ export function getColumnOptionsForMode(mode: LedgerMode): LedgerColumnOption[] 
       { key: 'host', label: '最适宿主菌' },
       { key: 'initialHostCode', label: '初始宿主菌' },
       { key: 'maxTiter', label: '最高效价' },
+      { key: 'storageTiter', label: '入库效价' },
       { key: 'lifestyle', label: '生活史' },
       { key: 'phageFeatures', label: '解聚环 / 基础方' },
       { key: 'source', label: '毒株来源' },
@@ -155,7 +160,13 @@ export function getPhageOriginalCode(record: StrainRecord): string {
 }
 
 export function getPhageOptimalHost(record: StrainRecord): string {
-  return getMetaText(record, 'optimalHostCode', 'hostStrain') || record.host || ''
+  const optimal = getMetaText(record, 'optimalHostCode')
+  if (optimal) return optimal
+  const initial = getMetaText(record, 'initialHostCode')
+  const fallback = getMetaText(record, 'hostStrain') || String(record.host || '').trim()
+  // 仅有初始宿主菌编号且通用宿主字段与其一致时，不在「最适宿主菌」列重复显示
+  if (initial && fallback === initial) return ''
+  return fallback
 }
 
 export function getPhageInitialHost(record: StrainRecord): string {
@@ -163,7 +174,11 @@ export function getPhageInitialHost(record: StrainRecord): string {
 }
 
 export function getPhageMaxTiter(record: StrainRecord): string {
-  return formatTiterScientific(getMetaText(record, 'maxTiter', 'titer', 'potency'))
+  return formatTiterScientific(getMetaText(record, 'maxTiter'))
+}
+
+export function getPhageStorageTiter(record: StrainRecord): string {
+  return formatTiterScientific(getMetaText(record, 'storageTiter', 'titer', 'potency'))
 }
 
 export function getPhageLifestyle(record: StrainRecord): string {

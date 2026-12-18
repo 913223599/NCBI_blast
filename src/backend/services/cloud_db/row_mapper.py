@@ -722,6 +722,7 @@ def _map_sample_row(
                 "host_strain_code": resolved_host_code,
                 "host_strain_id": resolved_host_id,
                 "max_titer": str(meta.get("maxTiter") or ""),
+                "storage_titer": str(meta.get("storageTiter") or meta.get("titer") or ""),
                 "optimal_medium": str(meta.get("optimalMedium") or ""),
                 "lifestyle": str(meta.get("lifestyle") or ""),
                 "has_depolymerase_halo": str(meta.get("hasDepolymeraseHalo") or ""),

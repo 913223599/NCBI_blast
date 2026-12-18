@@ -109,7 +109,12 @@ _UPDATE_FIELD_TO_HEADER: Dict[str, str] = {
     "最高扩增效价": "最高扩增效价",
     "max_titer": "最高扩增效价",
     "maxTiter": "最高扩增效价",
-    "titer": "最高扩增效价",
+    "入库效价": "入库效价",
+    "登记效价": "入库效价",
+    "storage_titer": "入库效价",
+    "storageTiter": "入库效价",
+    "stock_titer": "入库效价",
+    "titer": "入库效价",
     "最适培养基条件": "最适培养基条件",
     "optimal_medium": "最适培养基条件",
     "optimalMedium": "最适培养基条件",
@@ -2158,4 +2163,145 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
             "failed": failed,
             "verified": len(failed) == 0,
             "verify_channel": "export_verify",
+        }
+
+    @staticmethod
+    def _migrate_single_phage_sheet_storage_titer(
+        db: TencentDocsSheetDBSession,
+        sheet_name: str,
+        *,
+        copy_from_max_titer: bool = True,
+    ) -> Dict[str, Any]:
+        """在单个噬菌体分表的「最高扩增效价」右侧幂等插入「入库效价」列，并按需复制原列非空值。"""
+        live = db.read_sheet_live(sheet_name, max_rows=2000)
+        headers = [str(h or "").strip() for h in (live.get("headers") or [])]
+        if any(h == "入库效价" for h in headers):
+            return {"status": "skipped", "reason": "already_exists", "sheet": sheet_name}
+
+        max_col = _find_header_index(headers, ("最高扩增效价", "最高效价"))
+        if max_col is None:
+            return {"status": "skipped", "reason": "missing_max_titer_header", "sheet": sheet_name}
+
+        insert_col = max_col + 1
+        fmt_grid = list(live.get("formatted_grid") or [])
+
+        # 先在最高扩增效价右侧插入 1 列
+        ins_res = db.insert_cols(sheet_name, insert_col, count=1)
+        if not ins_res.ok:
+            return {
+                "status": "failed",
+                "reason": ins_res.error or f"在分表「{sheet_name}」插入列失败",
+                "sheet": sheet_name,
+            }
+
+        updates: List[CellUpdate] = [CellUpdate(row=0, col=insert_col, value="入库效价")]
+        copied_rows = 0
+        if copy_from_max_titer:
+            row_count = len(fmt_grid)
+            for r_idx in range(1, row_count):
+                fmt_val = (
+                    fmt_grid[r_idx][max_col]
+                    if r_idx < len(fmt_grid) and max_col < len(fmt_grid[r_idx])
+                    else ""
+                )
+                fmt_text = "" if fmt_val is None else str(fmt_val).strip()
+                if fmt_text:
+                    # 始终写入科学计数法展示文本（如 3.40E+11），避免 12 位长整数被腾讯文档强转为纯文本 '@'
+                    updates.append(CellUpdate(row=r_idx, col=insert_col, value=fmt_text))
+                    copied_rows += 1
+
+        write_res = db.batch_set_cells(sheet_name, updates)
+        if not write_res.ok:
+            return {
+                "status": "failed",
+                "reason": write_res.error or f"写入分表「{sheet_name}」入库效价列失败",
+                "sheet": sheet_name,
+            }
+        return {
+            "status": "migrated",
+            "sheet": sheet_name,
+            "inserted_col_index": insert_col,
+            "copied_rows": copied_rows,
+        }
+
+    def insert_phage_storage_titer_column(
+        self,
+        config: Dict[str, Any],
+        secrets: Dict[str, str],
+        *,
+        target_sheets: Optional[Sequence[str]] = None,
+        copy_from_max_titer: bool = True,
+    ) -> Dict[str, Any]:
+        """批量在远端噬菌体入库表的业务分表中插入「入库效价」列（位于「最高扩增效价」右侧）并可选复制原值。"""
+        del secrets
+        login_err = self._check_login_if_live(config)
+        if login_err:
+            return {"ok": False, "error_code": "login_required", "message": login_err}
+
+        migrated_sheets: List[str] = []
+        skipped_sheets: List[str] = []
+        failed_sheets: List[Dict[str, str]] = []
+        details: Dict[str, Any] = {}
+
+        scoped_set = (
+            {str(s).strip() for s in target_sheets if str(s).strip()}
+            if target_sheets is not None
+            else None
+        )
+        try:
+            with self._open_session(config, scoped_sheets=scoped_set) as db:
+                all_meta = db.list_sheets_live()
+                candidate_titles = [
+                    str(s.get("title") or "").strip()
+                    for s in all_meta
+                    if str(s.get("title") or "").strip()
+                ]
+                if scoped_set is not None:
+                    work_sheets = [t for t in candidate_titles if t in scoped_set]
+                else:
+                    work_sheets = [t for t in candidate_titles if t != "编码汇总"]
+
+                if hasattr(db, "mark_pre_mutation_state"):
+                    db.mark_pre_mutation_state()
+
+                for sheet_name in work_sheets:
+                    outcome = self._migrate_single_phage_sheet_storage_titer(
+                        db,
+                        sheet_name,
+                        copy_from_max_titer=copy_from_max_titer,
+                    )
+                    details[sheet_name] = outcome
+                    st = outcome.get("status")
+                    if st == "migrated":
+                        migrated_sheets.append(sheet_name)
+                    elif st == "skipped":
+                        skipped_sheets.append(sheet_name)
+                    else:
+                        failed_sheets.append(
+                            {"sheet": sheet_name, "reason": str(outcome.get("reason") or "未知错误")}
+                        )
+
+                if migrated_sheets:
+                    save_state = db.wait_until_saved(timeout_sec=15.0)
+                    details["save_state"] = save_state
+        except Exception as exc:
+            logger.error("远端插入入库效价列异常: %s", exc)
+            return {
+                "ok": False,
+                "error_code": "write_failed",
+                "message": f"远端插入入库效价列失败: {exc}",
+                "migrated_sheets": migrated_sheets,
+                "skipped_sheets": skipped_sheets,
+                "failed_sheets": failed_sheets,
+                "details": details,
+            }
+
+        if migrated_sheets:
+            self._invalidate_cache_quietly(config)
+        return {
+            "ok": len(failed_sheets) == 0,
+            "migrated_sheets": migrated_sheets,
+            "skipped_sheets": skipped_sheets,
+            "failed_sheets": failed_sheets,
+            "details": details,
         }

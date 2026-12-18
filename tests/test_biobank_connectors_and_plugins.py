@@ -1129,8 +1129,84 @@ def test_phage_workbook_merge_and_normalize_18_cols() -> None:
     assert q1["collection_date"] == "2026-06-29"
     assert q1["strain"] == "QP04"
     assert q1["host"] == "QB27"
+    assert q1["source"] is None
+    assert "optimalHostCode" not in q1["metadata"]
+    assert q1["metadata"]["initialHostCode"] == "QB27"
     assert q1["metadata"]["genusName"] == "气单胞菌属"
     assert is_empty_shell_strain_record(q1) is False
+
+
+def test_phage_storage_titer_column_and_no_host_polluting_source() -> None:
+    """校验 19 列噬菌体表独立解析最高扩增效价与入库效价，且空毒株来源不得被初始宿主菌污染。"""
+    from src.backend.services.biobank.connectors.base import TabularDataset
+    from src.backend.services.biobank.preservation_allocator import (
+        STANDARD_PHAGE_PRESERVATION_HEADERS,
+        build_standard_row_values,
+    )
+    from src.backend.services.biobank.strain_sheet_normalizer import normalize_strain_rows_detailed
+
+    assert len(STANDARD_PHAGE_PRESERVATION_HEADERS) == 19
+    max_idx = STANDARD_PHAGE_PRESERVATION_HEADERS.index("最高扩增效价")
+    storage_idx = STANDARD_PHAGE_PRESERVATION_HEADERS.index("入库效价")
+    assert storage_idx == max_idx + 1
+
+    ds = TabularDataset(
+        headers=list(STANDARD_PHAGE_PRESERVATION_HEADERS),
+        rows=[
+            [
+                "QDPA0001",
+                "P",
+                "QDPA-AA-01~03",
+                "2026-06-29",
+                "维氏气单胞菌噬菌体",
+                "",  # 毒株来源留空
+                "QP04",
+                "QB27",  # 初始宿主菌编号
+                "",  # 最适宿主菌编号留空
+                "28",
+                "3.40E+11",  # 最高扩增效价
+                "1.20E+11",  # 入库效价
+                "TSB",
+                "烈性",
+                "是",
+                "否",
+                "是",
+                "否",
+                "QP04",
+            ],
+        ],
+        source_label="QDPA",
+    )
+    normalized, _stats = normalize_strain_rows_detailed(ds)
+    assert len(normalized) == 1
+    row = normalized[0]
+    assert row["sample_type"] == "Phage"
+    assert row["source"] is None
+    assert row["host"] == "QB27"
+    assert row["metadata"]["initialHostCode"] == "QB27"
+    assert "optimalHostCode" not in row["metadata"]
+    assert row["metadata"]["maxTiter"] == "3.40E+11"
+    assert row["metadata"]["storageTiter"] == "1.20E+11"
+
+    # 反向构建 19 列写回行：最高扩增效价与入库效价独立落列，不互相混淆
+    built = build_standard_row_values(
+        {
+            "sample_code": "QDPA0001",
+            "sample_type": "Phage",
+            "genus_code": "QDPA",
+            "source_flag": "P",
+            "position": "QDPA-AA-01~03",
+            "storage_date": "2026-06-29",
+            "species_cn": "维氏气单胞菌噬菌体",
+            "phage_original_code": "QP04",
+            "initial_host_code": "QB27",
+            "max_titer": "3.40E+11",
+            "storage_titer": "1.20E+11",
+        }
+    )
+    assert built[max_idx] == "3.40E+11"
+    assert built[storage_idx] == "1.20E+11"
+    assert built[STANDARD_PHAGE_PRESERVATION_HEADERS.index("最适宿主菌编号")] == ""
 
 
 def test_merge_mixed_bacteria_and_phage_sheets_preserves_sample_types_and_columns() -> None:

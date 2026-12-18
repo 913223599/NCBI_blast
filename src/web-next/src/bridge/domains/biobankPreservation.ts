@@ -44,6 +44,7 @@ export interface PreservationDraftInput {
   initial_host_code?: string
   optimal_host_code?: string
   max_titer?: string
+  storage_titer?: string
   optimal_medium?: string
   lifestyle?: string
   has_depolymerase_halo?: string
@@ -304,6 +305,7 @@ export interface LabelPrintJob {
   initial_host_code?: string
   optimal_host_code?: string
   max_titer?: string
+  storage_titer?: string
   lifestyle?: string
   storage_medium?: string
   optimal_medium?: string
@@ -396,6 +398,7 @@ export interface LabelInfoPatchFields {
   optimal_host_code?: string
   initial_host_code?: string
   max_titer?: string
+  storage_titer?: string
 }
 
 export interface BatchPassageUpdateResponse {

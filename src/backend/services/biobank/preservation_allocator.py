@@ -53,6 +53,7 @@ STANDARD_PHAGE_PRESERVATION_HEADERS: Tuple[str, ...] = (
     "最适宿主菌编号",
     "最适扩增温度",
     "最高扩增效价",
+    "入库效价",
     "最适培养基条件",
     "生活习性",
     "是否验证",
@@ -1165,14 +1166,15 @@ def build_standard_row_values(
         or is_phage_genus_code(str(item.get("genus_code") or item.get("sample_code") or "")[:4])
     )
     if is_phage_item:
-        optimal_host_val = optimal_host_explicit or host_val or initial_host_explicit or host_sample_val
-        initial_host_val = initial_host_explicit or optimal_host_val
-        host_col = optimal_host_val or host_col
+        optimal_host_val = optimal_host_explicit or host_val
+        initial_host_val = initial_host_explicit or optimal_host_val or host_sample_val
+        host_col = optimal_host_val or initial_host_val or host_col
     else:
         initial_host_val = initial_host_explicit or host_col
         optimal_host_val = optimal_host_explicit or host_col
     growth_temp_val = _meta_val(item, meta, "growth_temp", "growthTemp")
-    max_titer_val = _meta_val(item, meta, "max_titer", "maxTiter") or _meta_val(item, meta, "titer", "titer")
+    max_titer_val = _meta_val(item, meta, "max_titer", "maxTiter")
+    storage_titer_val = _meta_val(item, meta, "storage_titer", "storageTiter") or _meta_val(item, meta, "titer", "titer")
     optimal_medium_val = _meta_val(item, meta, "optimal_medium", "optimalMedium")
     lifestyle_val = _meta_val(item, meta, "lifestyle", "lifestyle")
 
@@ -1192,6 +1194,7 @@ def build_standard_row_values(
         "最适培养温度": growth_temp_val,
         "最适扩增温度": growth_temp_val,
         "最高扩增效价": max_titer_val,
+        "入库效价": storage_titer_val,
         "最适培养基条件": optimal_medium_val,
         "生活习性": lifestyle_val,
         "选择性平板1菌落特征": _meta_val(item, meta, "selective_plate1", "selectivePlate1"),
@@ -1280,7 +1283,8 @@ def build_label_print_payload(
         phage_orig = _meta_val(item, meta, "phage_original_code", "phageOriginalCode")
         initial_host = _meta_val(item, meta, "initial_host_code", "initialHostCode")
         optimal_host = _meta_val(item, meta, "optimal_host_code", "optimalHostCode")
-        max_titer = _meta_val(item, meta, "max_titer", "maxTiter") or _meta_val(item, meta, "titer", "titer")
+        max_titer = _meta_val(item, meta, "max_titer", "maxTiter")
+        storage_titer = _meta_val(item, meta, "storage_titer", "storageTiter") or _meta_val(item, meta, "titer", "titer")
         lifestyle = _meta_val(item, meta, "lifestyle", "lifestyle")
         storage_medium = _meta_val(item, meta, "storage_medium", "storageMedium")
         optimal_medium = _meta_val(item, meta, "optimal_medium", "optimalMedium")
@@ -1313,6 +1317,7 @@ def build_label_print_payload(
                 "initial_host_code": initial_host,
                 "optimal_host_code": optimal_host,
                 "max_titer": max_titer,
+                "storage_titer": storage_titer,
                 "lifestyle": lifestyle,
                 "storage_medium": storage_medium,
                 "optimal_medium": optimal_medium,

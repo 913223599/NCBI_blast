@@ -35,6 +35,7 @@
           <th v-if="visibility.host" class="col-host">{{ isPhageMode ? '最适宿主菌' : '宿主' }}</th>
           <th v-if="visibility.initialHostCode" class="col-host">初始宿主菌</th>
           <th v-if="visibility.maxTiter" class="col-titer">最高效价</th>
+          <th v-if="visibility.storageTiter" class="col-titer">入库效价</th>
           <th v-if="visibility.lifestyle" class="col-lifestyle">生活史</th>
           <th v-if="visibility.phageFeatures" class="col-features">解聚环 / 基础方</th>
           <th v-if="visibility.collectionDate" class="col-date sortable" @click="emit('sort', 'collectionDate')">
@@ -115,6 +116,7 @@
             <td v-if="visibility.host" class="col-host">{{ getDisplayHost(group.representative) || '-' }}</td>
             <td v-if="visibility.initialHostCode" class="col-host">{{ getPhageInitialHost(group.representative) || '-' }}</td>
             <td v-if="visibility.maxTiter" class="col-titer">{{ getPhageMaxTiter(group.representative) || '-' }}</td>
+            <td v-if="visibility.storageTiter" class="col-titer">{{ getPhageStorageTiter(group.representative) || '-' }}</td>
             <td v-if="visibility.lifestyle" class="col-lifestyle">{{ getPhageLifestyle(group.representative) || '-' }}</td>
             <td v-if="visibility.phageFeatures" class="col-features">
               <template v-if="getPhageFeatureTags(group.representative).length > 0">
@@ -244,6 +246,7 @@
               <td v-if="visibility.host" class="col-host">{{ getDisplayHost(duplicate) || '-' }}</td>
               <td v-if="visibility.initialHostCode" class="col-host">{{ getPhageInitialHost(duplicate) || '-' }}</td>
               <td v-if="visibility.maxTiter" class="col-titer">{{ getPhageMaxTiter(duplicate) || '-' }}</td>
+              <td v-if="visibility.storageTiter" class="col-titer">{{ getPhageStorageTiter(duplicate) || '-' }}</td>
               <td v-if="visibility.lifestyle" class="col-lifestyle">{{ getPhageLifestyle(duplicate) || '-' }}</td>
               <td v-if="visibility.phageFeatures" class="col-features">
                 <template v-if="getPhageFeatureTags(duplicate).length > 0">
@@ -354,6 +357,7 @@ import {
   getPhageMaxTiter,
   getPhageOptimalHost,
   getPhageOriginalCode,
+  getPhageStorageTiter,
   type LedgerMode,
 } from './ledgerColumns'
 

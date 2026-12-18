@@ -369,7 +369,7 @@ const LABEL_FIELD_TO_BACKEND: Record<EditableLabelField, keyof LabelInfoPatchFie
   latin_name: 'species_latin',
   original_code: 'original_code',
   host: 'host',
-  titer: 'max_titer',
+  titer: 'storage_titer',
   passage: 'passage',
   date: 'storage_date',
 }

@@ -2234,7 +2234,7 @@ def test_lifecycle_cleanup_clears_all_tencent_docs_browser_sessions(
 
 
 def test_ensure_genus_sheet_creates_phage_18_col_template() -> None:
-    """校验为噬菌体属码新建远端分表时采用 18 列标准噬菌体表头且示例行位置在第 3 列。"""
+    """校验为噬菌体属码新建远端分表时采用 19 列标准噬菌体表头（含入库效价）且示例行位置在第 3 列。"""
     from src.backend.services.biobank.preservation_allocator import STANDARD_PHAGE_PRESERVATION_HEADERS
     from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
 
@@ -2268,7 +2268,9 @@ def test_ensure_genus_sheet_creates_phage_18_col_template() -> None:
     )
     assert res["ok"] is True
     assert res["created"] is True
-    assert res["header_count"] == len(STANDARD_PHAGE_PRESERVATION_HEADERS) == 18
+    assert res["header_count"] == len(STANDARD_PHAGE_PRESERVATION_HEADERS) == 19
+    assert STANDARD_PHAGE_PRESERVATION_HEADERS[10] == "最高扩增效价"
+    assert STANDARD_PHAGE_PRESERVATION_HEADERS[11] == "入库效价"
     created_sh = next(s for s in fake_page.sheets.values() if s["title"] == "BioStation_XSPN_Sandbox")
     for c_idx, expected_hdr in enumerate(STANDARD_PHAGE_PRESERVATION_HEADERS):
         assert created_sh["cells"][(0, c_idx)] == expected_hdr
@@ -2300,7 +2302,7 @@ def test_update_strain_fields_remote_supports_phage_sheet_columns() -> None:
                 "title": "BioStation_HJPV_Sandbox",
                 "index": 0,
                 "row_count": 50,
-                "col_count": 18,
+                "col_count": len(headers_18),
                 "cells": cells,
             }
         }
@@ -2316,10 +2318,11 @@ def test_update_strain_fields_remote_supports_phage_sheet_columns() -> None:
             del config, force_refresh
             sh_cells = fake_page.sheets["s_sbx"]["cells"]
             max_r = max(r for r, _ in sh_cells)
-            rows = [[str(sh_cells.get((r, c), "")) for c in range(18)] for r in range(1, max_r + 1)]
+            col_cnt = len(headers_18)
+            rows = [[str(sh_cells.get((r, c), "")) for c in range(col_cnt)] for r in range(1, max_r + 1)]
             return [
                 (
-                    SheetMeta(sheet_id="s_sbx", title="BioStation_HJPV_Sandbox", row_count=max_r + 1, col_count=18),
+                    SheetMeta(sheet_id="s_sbx", title="BioStation_HJPV_Sandbox", row_count=max_r + 1, col_count=col_cnt),
                     TabularDataset(headers=headers_18, rows=rows, source_label="sbx"),
                 )
             ]
@@ -2343,6 +2346,7 @@ def test_update_strain_fields_remote_supports_phage_sheet_columns() -> None:
             "source": "湖北省武汉市",
             "growthTemp": "37",
             "maxTiter": "2.0e11",
+            "storageTiter": "1.5e11",
             "hasDepolymeraseHalo": "是",
             "isBaseFormula": "否",
         },
@@ -2353,8 +2357,112 @@ def test_update_strain_fields_remote_supports_phage_sheet_columns() -> None:
     assert fake_page.sheets["s_sbx"]["cells"][(2, 5)] == "湖北省武汉市"
     assert fake_page.sheets["s_sbx"]["cells"][(2, 9)] == "37"
     assert fake_page.sheets["s_sbx"]["cells"][(2, 10)] == "2.0e11"
-    assert fake_page.sheets["s_sbx"]["cells"][(2, 15)] == "是"
-    assert fake_page.sheets["s_sbx"]["cells"][(2, 16)] == "否"
+    assert fake_page.sheets["s_sbx"]["cells"][(2, 11)] == "1.5e11"
+    assert fake_page.sheets["s_sbx"]["cells"][(2, 16)] == "是"
+    assert fake_page.sheets["s_sbx"]["cells"][(2, 17)] == "否"
+
+
+def test_insert_phage_storage_titer_column_migrates_and_is_idempotent() -> None:
+    """校验在既有 18 列噬菌体分表最高扩增效价右侧插入入库效价列并复制原值，且重跑幂等。"""
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+
+    old_headers_18 = [
+        "编号",
+        "标识",
+        "保存位置",
+        "入库时间",
+        "种名",
+        "毒株来源",
+        "噬菌体原始编号",
+        "初始宿主菌编号",
+        "最适宿主菌编号",
+        "最适扩增温度",
+        "最高扩增效价",
+        "最适培养基条件",
+        "生活习性",
+        "是否验证",
+        "是否测序",
+        "是否有解聚环",
+        "是否为基础方",
+        "原编号（其他来源需填）",
+    ]
+    cells: Dict[tuple[int, int], Any] = {(0, idx): h for idx, h in enumerate(old_headers_18)}
+    cells.update(
+        {
+            (1, 0): "示例：QDPA0000",
+            (1, 10): "8.5E+11",
+            (1, 11): "2XLBS+0.1mol CaCl",
+            (2, 0): "QDPA0001",
+            (2, 6): "QP04",
+            (2, 7): "QB27",
+            (2, 10): "3.40E+11",
+            (2, 11): "TSB",
+            (3, 0): "QDPA0007",
+            (3, 6): "QP59-1",
+            (3, 7): "QB183",
+            (3, 10): "",
+        }
+    )
+    fake_page = _FakeExtendedWriterPage(
+        {
+            "s_sum": {
+                "sheet_id": "s_sum",
+                "title": "编码汇总",
+                "index": 0,
+                "row_count": 20,
+                "col_count": 4,
+                "cells": {(0, 0): "名称", (0, 1): "噬菌体"},
+            },
+            "s_qdpa": {
+                "sheet_id": "s_qdpa",
+                "title": "QDPA",
+                "index": 1,
+                "row_count": 50,
+                "col_count": 18,
+                "cells": cells,
+            },
+        }
+    )
+    writer = TencentDocsBrowserWriter(
+        allowed_sheet_names={"QDPA"},
+        session_factory=lambda cfg, **kw: TencentDocsSheetDBSession(
+            cfg,
+            allowed_sheet_names=kw.get("allowed_sheet_names"),
+            page=fake_page,
+        ),
+    )
+    res1 = writer.insert_phage_storage_titer_column(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        target_sheets=["QDPA"],
+        copy_from_max_titer=True,
+    )
+    assert res1["ok"] is True
+    assert res1["migrated_sheets"] == ["QDPA"]
+    sh_cells = fake_page.sheets["s_qdpa"]["cells"]
+    assert sh_cells[(0, 10)] == "最高扩增效价"
+    assert sh_cells[(0, 11)] == "入库效价"
+    assert sh_cells[(0, 12)] == "最适培养基条件"
+    assert sh_cells[(1, 10)] == "8.5E+11"
+    assert sh_cells[(1, 11)] == "8.5E+11"
+    assert sh_cells[(1, 12)] == "2XLBS+0.1mol CaCl"
+    assert sh_cells[(2, 10)] == "3.40E+11"
+    assert sh_cells[(2, 11)] == "3.40E+11"
+    assert sh_cells[(2, 12)] == "TSB"
+    assert sh_cells.get((3, 11), "") == ""
+
+    # 幂等重跑：已存在入库效价列，不得再次插列
+    res2 = writer.insert_phage_storage_titer_column(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        target_sheets=["QDPA"],
+        copy_from_max_titer=True,
+    )
+    assert res2["ok"] is True
+    assert res2["migrated_sheets"] == []
+    assert res2["skipped_sheets"] == ["QDPA"]
+    assert fake_page.sheets["s_qdpa"]["cells"][(0, 11)] == "入库效价"
+    assert fake_page.sheets["s_qdpa"]["cells"][(0, 12)] == "最适培养基条件"
 
 
 def test_clear_strain_rows_remote_preserves_location_col_on_phage_18_cols() -> None:
@@ -2385,7 +2493,7 @@ def test_clear_strain_rows_remote_preserves_location_col_on_phage_18_cols() -> N
                 "title": "BioStation_HJPV_Sandbox",
                 "index": 0,
                 "row_count": 50,
-                "col_count": 18,
+                "col_count": len(headers_18),
                 "cells": cells,
             }
         }
@@ -2401,10 +2509,11 @@ def test_clear_strain_rows_remote_preserves_location_col_on_phage_18_cols() -> N
             del config, force_refresh
             sh_cells = fake_page.sheets["s_sbx"]["cells"]
             max_r = max(r for r, _ in sh_cells)
-            rows = [[str(sh_cells.get((r, c), "")) for c in range(18)] for r in range(1, max_r + 1)]
+            col_cnt = len(headers_18)
+            rows = [[str(sh_cells.get((r, c), "")) for c in range(col_cnt)] for r in range(1, max_r + 1)]
             return [
                 (
-                    SheetMeta(sheet_id="s_sbx", title="BioStation_HJPV_Sandbox", row_count=max_r + 1, col_count=18),
+                    SheetMeta(sheet_id="s_sbx", title="BioStation_HJPV_Sandbox", row_count=max_r + 1, col_count=col_cnt),
                     TabularDataset(headers=headers_18, rows=rows, source_label="sbx"),
                 )
             ]

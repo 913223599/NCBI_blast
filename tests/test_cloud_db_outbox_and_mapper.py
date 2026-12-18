@@ -1570,4 +1570,38 @@ def test_get_sync_status_counts_unique_active_entities_never_exceeding_actual_da
     assert status_after["by_target"]["viral"]["pending"] == 1
 
 
+def test_viral_sample_storage_titer_roundtrip_mapper_and_applier() -> None:
+    """校验云库 viral_samples 的 storage_titer 与 max_titer 双向映射独立无损。"""
+    from src.backend.services.cloud_db import local_applier, row_mapper
+
+    rec = {
+        "id": "vir-titer-1",
+        "sample_code": "QDPA0001",
+        "name": "QDPA0001",
+        "sample_type": "Phage",
+        "code_category": "P",
+        "code_genus": "QDPA",
+        "code_serial": 1,
+        "added_at": "2026-12-18T00:00:00Z",
+    }
+    meta = {
+        "phageOriginalCode": "QP04",
+        "initialHostCode": "QB27",
+        "maxTiter": "3.40E+11",
+        "storageTiter": "1.20E+11",
+        "growthTemp": "28",
+        "optimalMedium": "TSB",
+    }
+    cloud_row = row_mapper._map_sample_row("viral", rec, meta, "QDPA-AA", [1, 2, 3])
+    assert cloud_row["max_titer"] == "3.40E+11"
+    assert cloud_row["storage_titer"] == "1.20E+11"
+
+    # 模拟云端直接修改了结构化列 storage_titer 与 max_titer（extra_meta_json 仍是旧值）
+    cloud_row["storage_titer"] = "2.50E+11"
+    cloud_row["max_titer"] = "5.00E+11"
+    synced_meta = json.loads(local_applier._sync_sample_meta("viral", cloud_row))
+    assert synced_meta["storageTiter"] == "2.50E+11"
+    assert synced_meta["maxTiter"] == "5.00E+11"
+
+
 

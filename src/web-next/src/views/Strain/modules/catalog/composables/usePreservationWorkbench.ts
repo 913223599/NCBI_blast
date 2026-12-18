@@ -145,6 +145,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       host: string
       initial_host_code: string
       max_titer: string
+      storage_titer: string
     }
     rows: Array<{
       sample_code: string
@@ -157,6 +158,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       host: string
       initial_host_code: string
       max_titer: string
+      storage_titer: string
       position: string
     }>
   }>({
@@ -172,6 +174,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       host: '',
       initial_host_code: '',
       max_titer: '',
+      storage_titer: '',
     },
     rows: [],
   })
@@ -376,6 +379,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     initial_host_code: '',
     optimal_host_code: '',
     max_titer: '',
+    storage_titer: '',
     growth_temp: '',
     optimal_medium: '',
     // 录入时默认不录入生活史/解聚环/基础方/是否测序（均留空），禁止静默预设
@@ -531,6 +535,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
         initial_host_code: initHost,
         optimal_host_code: optHost,
         max_titer: item.max_titer,
+        storage_titer: item.storage_titer,
         optimal_medium: item.optimal_medium,
         lifestyle: item.lifestyle,
         has_depolymerase_halo: item.has_depolymerase_halo,
@@ -694,6 +699,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
           initial_host_code: resolvedInitHost,
           optimal_host_code: resolvedOptHost,
           max_titer: q.max_titer || '',
+          storage_titer: q.storage_titer || '',
           optimal_medium: q.optimal_medium || batchDefaults.optimal_medium,
           lifestyle: q.lifestyle || '',
           has_depolymerase_halo: q.has_depolymerase_halo || '',
@@ -833,6 +839,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       initial_host_code: resolvedInitHost,
       optimal_host_code: entityType === 'Phage' ? resolvedHost : undefined,
       max_titer: entityType === 'Phage' ? manualForm.max_titer.trim() : undefined,
+      storage_titer: entityType === 'Phage' ? manualForm.storage_titer.trim() : undefined,
       optimal_medium: entityType === 'Phage' ? (manualForm.optimal_medium.trim() || batchDefaults.optimal_medium) : undefined,
       lifestyle: entityType === 'Phage' ? (manualForm.lifestyle || batchDefaults.lifestyle) : undefined,
       has_depolymerase_halo: entityType === 'Phage' ? (manualForm.has_depolymerase_halo || batchDefaults.has_depolymerase_halo) : undefined,
@@ -864,6 +871,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     manualForm.optimal_host_code = ''
     manualForm.initial_host_code = ''
     manualForm.max_titer = ''
+    manualForm.storage_titer = ''
     manualForm.passage = ''
     manualForm.is_sequenced = ''
     await runPlan(nextInputs, false)
@@ -1534,6 +1542,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
       host: '',
       initial_host_code: '',
       max_titer: '',
+      storage_titer: '',
     }
     batchInfoEditor.rows = []
     try {
@@ -1556,7 +1565,8 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
           original_code: String(it.original_code || meta.phageOriginalCode || meta.originalCode || '').trim(),
           host: String(it.optimal_host_code || meta.optimalHostCode || it.host || meta.initialHostCode || '').trim(),
           initial_host_code: String(it.initial_host_code || meta.initialHostCode || '').trim(),
-          max_titer: String(it.max_titer || meta.maxTiter || meta.titer || '').trim(),
+          max_titer: String(it.max_titer || meta.maxTiter || '').trim(),
+          storage_titer: String(it.storage_titer || meta.storageTiter || meta.titer || '').trim(),
           position: String(it.position || '').trim(),
         }
       })
@@ -1584,7 +1594,8 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
     const bulkHost = batchInfoEditor.bulk.host.trim()
     const bulkInitialHost = batchInfoEditor.bulk.initial_host_code.trim()
     const bulkTiter = batchInfoEditor.bulk.max_titer.trim()
-    if (!normPassage && !bulkDate && !bulkLatin && !bulkHost && !bulkInitialHost && !bulkTiter) {
+    const bulkStorageTiter = batchInfoEditor.bulk.storage_titer.trim()
+    if (!normPassage && !bulkDate && !bulkLatin && !bulkHost && !bulkInitialHost && !bulkTiter && !bulkStorageTiter) {
       appStore.showNotification('请先在上方填写至少一项要批量应用的字段', 'warning')
       return
     }
@@ -1598,6 +1609,9 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
           row.initial_host_code = bulkInitialHost
         }
         if (bulkTiter && (!onlyMissing || !row.max_titer.trim())) row.max_titer = bulkTiter
+        if (bulkStorageTiter && (!onlyMissing || !row.storage_titer.trim())) {
+          row.storage_titer = bulkStorageTiter
+        }
       }
     })
   }
@@ -1624,6 +1638,7 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
         patch.initial_host_code = row.initial_host_code.trim()
       }
       if (row.max_titer.trim()) patch.max_titer = row.max_titer.trim()
+      if (row.storage_titer.trim()) patch.storage_titer = row.storage_titer.trim()
       if (Object.keys(patch).length > 0) {
         itemUpdates[code] = patch
       }

@@ -714,6 +714,13 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                 data-testid="manual-max-titer"
                 @keydown.enter="handleManualEnter"
               />
+              <input
+                v-model="manualForm.storage_titer"
+                class="wb-input compact-in small-in"
+                placeholder="入库效价 (如 1e10)"
+                data-testid="manual-storage-titer"
+                @keydown.enter="handleManualEnter"
+              />
             </template>
             <select
               v-model="manualForm.is_sequenced"
@@ -984,6 +991,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                     <th>扩增温度</th>
                     <th>最适培养基</th>
                     <th>最高效价</th>
+                    <th>入库效价</th>
                     <th>生活史 / 性状</th>
                   </template>
                   <template v-else>
@@ -1167,6 +1175,14 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                         class="wb-input mini-in"
                         placeholder="如 2e10"
                         :data-testid="`plan-max-titer-${idx}`"
+                      />
+                    </td>
+                    <td>
+                      <input
+                        v-model="item.storage_titer"
+                        class="wb-input mini-in"
+                        placeholder="如 1e10"
+                        :data-testid="`plan-storage-titer-${idx}`"
                       />
                     </td>
                     <td>
@@ -1656,9 +1672,16 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                 <input
                   v-model="batchInfoEditor.bulk.max_titer"
                   class="wb-input compact-in small-in"
-                  placeholder="效价（如 2e10）"
-                  aria-label="批次批量效价"
+                  placeholder="最高效价（如 2e10）"
+                  aria-label="批次批量最高效价"
                   data-testid="batch-info-bulk-titer"
+                />
+                <input
+                  v-model="batchInfoEditor.bulk.storage_titer"
+                  class="wb-input compact-in small-in"
+                  placeholder="入库效价（如 1e10）"
+                  aria-label="批次批量入库效价"
+                  data-testid="batch-info-bulk-storage-titer"
                 />
               </template>
               <button
@@ -1693,7 +1716,8 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                     <template v-if="batchInfoEditor.hasPhage">
                       <th>最适宿主菌</th>
                       <th>初始宿主菌</th>
-                      <th>效价</th>
+                      <th>最高效价</th>
+                      <th>入库效价</th>
                     </template>
                   </tr>
                 </thead>
@@ -1768,9 +1792,18 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                         <input
                           v-model="row.max_titer"
                           class="wb-input mini-in"
-                          :class="{ 'input-info-missing': row.sample_type === 'Phage' && !row.max_titer.trim() }"
-                          placeholder="效价"
+                          :class="{ 'input-info-missing': row.sample_type === 'Phage' && !row.max_titer.trim() && !row.storage_titer.trim() }"
+                          placeholder="最高效价"
                           :data-testid="`batch-info-row-titer-${rIdx}`"
+                        />
+                      </td>
+                      <td>
+                        <input
+                          v-model="row.storage_titer"
+                          class="wb-input mini-in"
+                          :class="{ 'input-info-missing': row.sample_type === 'Phage' && !row.storage_titer.trim() && !row.max_titer.trim() }"
+                          placeholder="入库效价"
+                          :data-testid="`batch-info-row-storage-titer-${rIdx}`"
                         />
                       </td>
                     </template>

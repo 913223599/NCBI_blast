@@ -68,6 +68,7 @@ const TYPE_SPECIFIC_KEYS: Record<string, string[]> = {
     'optimalHostCode',
     'growthTemp',
     'maxTiter',
+    'storageTiter',
     'optimalMedium',
     'lifestyle',
     'hasDepolymeraseHalo',
@@ -121,13 +122,14 @@ const METADATA_UNITS: Record<string, string | Record<string, string>> = {
   potency: { Virus: 'PFU/mL', Phage: 'PFU/mL' },
   titer: { Virus: 'TCID50/mL', Phage: 'PFU/mL' },
   maxTiter: 'PFU/mL',
+  storageTiter: 'PFU/mL',
   latentPeriod: 'min',
   burstSize: 'PFU/cell',
   passageNumber: '代',
 }
 
 /** 效价类字段统一以科学计数法展示 */
-const TITER_METADATA_KEYS = new Set(['titer', 'potency', 'maxTiter'])
+const TITER_METADATA_KEYS = new Set(['titer', 'potency', 'maxTiter', 'storageTiter'])
 
 const LEGACY_MORPHOLOGY_MAP: Record<string, string> = {
   myoviridae: 'Myovirus',
@@ -283,11 +285,12 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     const merged = [...new Set([...baseKeys, ...specificKeys, ...actualKeys])]
     const hiddenKeys = new Set(['titerUnit', 'remoteSync', 'storageDate', 'originalCode'])
     if (isPhageType(normalizedType)) {
+      const hasStorage = Boolean(cur.metadata?.storageTiter)
       return merged.filter(
         (k) =>
           !hiddenKeys.has(k) &&
-          (k !== 'potency' || !cur.metadata?.titer) &&
-          (k !== 'titer' || Boolean(cur.metadata?.titer) || !cur.metadata?.maxTiter),
+          (k !== 'potency' || (!hasStorage && !cur.metadata?.titer)) &&
+          (k !== 'titer' || (!hasStorage && Boolean(cur.metadata?.titer))),
       )
     }
     return merged.filter((k) => !hiddenKeys.has(k))
@@ -310,10 +313,10 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
 
   function formatMetadataValue(key: string, val: unknown): string {
     const cur = effectiveRecord.value
-    if (key === 'titer' && (val === undefined || val === null || val === '')) {
-      const legacyPotency = cur.metadata?.maxTiter ?? cur.metadata?.potency
-      if (legacyPotency !== undefined && legacyPotency !== null && legacyPotency !== '') {
-        return formatMetadataValue(key, legacyPotency)
+    if (key === 'storageTiter' && (val === undefined || val === null || val === '')) {
+      const legacyTiter = cur.metadata?.titer ?? cur.metadata?.potency
+      if (legacyTiter !== undefined && legacyTiter !== null && legacyTiter !== '') {
+        return formatMetadataValue(key, legacyTiter)
       }
     }
     if (val === undefined || val === null || val === '') return '-'

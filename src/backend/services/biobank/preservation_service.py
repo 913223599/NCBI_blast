@@ -327,7 +327,9 @@ _LABEL_INFO_FIELD_ALIASES: Dict[str, str] = {
     "initialHostCode": "initial_host_code",
     "max_titer": "max_titer",
     "maxTiter": "max_titer",
-    "titer": "max_titer",
+    "storage_titer": "storage_titer",
+    "storageTiter": "storage_titer",
+    "titer": "storage_titer",
 }
 
 
@@ -393,7 +395,7 @@ def _inspect_batch_item_missing_label_fields(item_row: sqlite3.Row) -> List[str]
         host_val = str(
             item_row["host"] or meta_obj.get("optimalHostCode") or meta_obj.get("initialHostCode") or ""
         ).strip()
-        titer_val = str(meta_obj.get("maxTiter") or meta_obj.get("titer") or "").strip()
+        titer_val = str(meta_obj.get("storageTiter") or meta_obj.get("maxTiter") or meta_obj.get("titer") or "").strip()
         if not orig_val:
             missing.append("原编号")
         if not host_val:
@@ -432,7 +434,9 @@ def _resolve_batch_item_field_value(item_row: sqlite3.Row, meta_obj: Dict[str, A
     if key == "initial_host_code":
         return str(meta_obj.get("initialHostCode") or "").strip()
     if key == "max_titer":
-        return str(meta_obj.get("maxTiter") or meta_obj.get("titer") or "").strip()
+        return str(meta_obj.get("maxTiter") or "").strip()
+    if key == "storage_titer":
+        return str(meta_obj.get("storageTiter") or meta_obj.get("titer") or "").strip()
     return ""
 
 
@@ -522,8 +526,11 @@ def _apply_label_info_to_batch_item_in_tx(
         if not host:
             host = val
         changed = True
-    if (val := _pick_patch_val(meta_obj.get("maxTiter") or meta_obj.get("titer"), patch, "max_titer", only_missing)) is not None:
+    if (val := _pick_patch_val(meta_obj.get("maxTiter"), patch, "max_titer", only_missing)) is not None:
         meta_obj["maxTiter"] = val
+        changed = True
+    if (val := _pick_patch_val(meta_obj.get("storageTiter") or meta_obj.get("titer"), patch, "storage_titer", only_missing)) is not None:
+        meta_obj["storageTiter"] = val
         changed = True
 
     if not changed:
@@ -622,8 +629,11 @@ def _apply_label_info_to_record_in_tx(
         if not host_val:
             host_val = val
         changed = True
-    if (val := _pick_patch_val(meta_obj.get("maxTiter") or meta_obj.get("titer"), patch, "max_titer", only_missing)) is not None:
+    if (val := _pick_patch_val(meta_obj.get("maxTiter"), patch, "max_titer", only_missing)) is not None:
         meta_obj["maxTiter"] = val
+        changed = True
+    if (val := _pick_patch_val(meta_obj.get("storageTiter") or meta_obj.get("titer"), patch, "storage_titer", only_missing)) is not None:
+        meta_obj["storageTiter"] = val
         changed = True
 
     if not changed:
@@ -675,6 +685,7 @@ def _normalize_row_metadata_for_db(item: Dict[str, Any]) -> Dict[str, Any]:
         ("virulenceGenes", "virulence_genes"),
         ("growthTemp", "growth_temp"),
         ("maxTiter", "max_titer"),
+        ("storageTiter", "storage_titer"),
         ("optimalMedium", "optimal_medium"),
         ("lifestyle", "lifestyle"),
         ("hasDepolymeraseHalo", "has_depolymerase_halo"),
@@ -2967,6 +2978,7 @@ class PreservationService:
             "初始宿主菌编号": "initialHostCode",
             "最适宿主菌编号": "optimalHostCode",
             "最高扩增效价": "maxTiter",
+            "入库效价": "storageTiter",
             "最适培养基条件": "optimalMedium",
             "生活习性": "lifestyle",
             "是否有解聚环": "hasDepolymeraseHalo",

@@ -63,6 +63,7 @@
   "metadata.initialHostCode": "Initial Host Code",
   "metadata.optimalHostCode": "Optimal Host Code",
   "metadata.maxTiter": "Max Amplification Titer",
+  "metadata.storageTiter": "Storage Titer",
   "metadata.optimalMedium": "Optimal Medium",
   "metadata.hasDepolymeraseHalo": "Depolymerase Halo",
   "metadata.isBaseFormula": "Base Formula",

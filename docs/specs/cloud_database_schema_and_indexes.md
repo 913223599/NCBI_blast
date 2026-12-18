@@ -83,7 +83,7 @@ flowchart LR
 | 兜底扩展 | 未映射元数据 | `records.metadata` 其余字段 | `extra_meta_json` | `JSON` | 保留长尾键（须参与整行字节数检查） |
 | 垂直拆表 | 16S/Marker/WGS | `records.sequence` + `sequences.db:sequences` | `bacterial_sequences` 表 | 独立子表 | `<= 2 MiB` 存正文；WGS 等超限大序列 `sequence_text=NULL` 仅存元数据与 `storage_uri` |
 
-### 2.2 噬菌体入库与台账字段映射（腾讯文档 18 列 + 四宿主字段语义厘清）
+### 2.2 噬菌体入库与台账字段映射（腾讯文档 19 列 + 四宿主字段语义厘清）
 
 - **四个宿主关联字段的明确语义边界**：
   1. `initial_host_code`：第 8 列「初始宿主菌编号」，分离纯化阶段使用的原始宿主标识（历史文本留痕）。
@@ -105,13 +105,14 @@ flowchart LR
 | 跨库正式宿主关联 | 当前宿主菌实体 | `records.host` / `meta.hostStrainId` / `meta.hostStrainCode` | `host` / `host_strain_code` / `host_strain_id` | `VARCHAR(128)` / `VARCHAR(64)` | `host_strain_code` + `host_strain_id` 与细菌库精准对齐 |
 | 10 | `最适扩增温度` | `meta.growthTemp` | `growth_temp` | `VARCHAR(64)` | 扩增温度 |
 | 11 | `最高扩增效价` | `meta.maxTiter` | `max_titer` | `VARCHAR(64)` | 兼容 `PFU/mL` 字符串与科学计数显示 |
-| 12 | `最适培养基条件` | `meta.optimalMedium` | `optimal_medium` | `VARCHAR(255)` | 培养基配方与条件 |
-| 13 | `生活习性` | `meta.lifestyle` | `lifestyle` | `VARCHAR(64)` | 如 `裂解性 (Lytic)` / `温和性 (Temperate)` |
-| 14 | `是否验证` | `meta.isVerified` | `is_verified_flag` | `VARCHAR(32)` | 验证标志 |
-| 15 | `是否测序` | `meta.isSequenced` | `is_sequenced_flag` | `VARCHAR(32)` | 测序标志 |
-| 16 | `是否有解聚环` | `meta.hasDepolymeraseHalo` | `has_depolymerase_halo` | `VARCHAR(32)` | 解聚酶环表型 |
-| 17 | `是否为基础方` | `meta.isBaseFormula` | `is_base_formula` | `VARCHAR(32)` | 鸡尾酒基础方标记 |
-| 18 | `原编号（其他来源需填）` | `meta.originalCode` | `original_code` | `VARCHAR(128)` | 外部引入或赠送原号 |
+| 12 | `入库效价` | `meta.storageTiter` | `storage_titer` | `VARCHAR(64)` | 入库/保藏时实测效价（与最高扩增效价独立记录） |
+| 13 | `最适培养基条件` | `meta.optimalMedium` | `optimal_medium` | `VARCHAR(255)` | 培养基配方与条件 |
+| 14 | `生活习性` | `meta.lifestyle` | `lifestyle` | `VARCHAR(64)` | 如 `裂解性 (Lytic)` / `温和性 (Temperate)` |
+| 15 | `是否验证` | `meta.isVerified` | `is_verified_flag` | `VARCHAR(32)` | 验证标志 |
+| 16 | `是否测序` | `meta.isSequenced` | `is_sequenced_flag` | `VARCHAR(32)` | 测序标志 |
+| 17 | `是否有解聚环` | `meta.hasDepolymeraseHalo` | `has_depolymerase_halo` | `VARCHAR(32)` | 解聚酶环表型 |
+| 18 | `是否为基础方` | `meta.isBaseFormula` | `is_base_formula` | `VARCHAR(32)` | 鸡尾酒基础方标记 |
+| 19 | `原编号（其他来源需填）` | `meta.originalCode` | `original_code` | `VARCHAR(128)` | 外部引入或赠送原号 |
 | 本地/标签必填 | 传代代数 | `records.code_passage` / `meta.passageNumber` | `code_passage` / `passage_label` | `INT` + `VARCHAR(32)` | 标签打印必填项 |
 | 远端稳定对账 | 共享表记录身份 | `meta.remoteRecordId` / `meta.sourceSheet` / `meta.remoteSheet` / `meta.remoteExcelRow` | `remote_record_id` / `source_sheet` / `remote_sheet` / `remote_excel_row` / `remote_sync_json` | 字符 + 整型 + JSON | `remote_excel_row` 仅作位置缓存 |
 | 垂直拆表 | 基因组/Marker 序列 | `records.sequence` + `sequences.db:sequences` | `viral_sequences` 表 | 独立子表 | `<= 2 MiB` 常规噬菌体基因组入云；超大序列仅存元数据与 `storage_uri` |
@@ -560,12 +561,13 @@ CREATE TABLE IF NOT EXISTS `viral_samples` (
   `physical_box_id` VARCHAR(64) NULL DEFAULT NULL,
   `growth_temp` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '第10列 最适扩增温度',
   `max_titer` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '第11列 最高扩增效价',
-  `optimal_medium` VARCHAR(255) NOT NULL DEFAULT '' COMMENT '第12列 最适培养基条件',
-  `lifestyle` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '第13列 生活习性',
-  `is_verified_flag` VARCHAR(32) NOT NULL DEFAULT '' COMMENT '第14列 是否验证',
-  `is_sequenced_flag` VARCHAR(32) NOT NULL DEFAULT '' COMMENT '第15列 是否测序',
-  `has_depolymerase_halo` VARCHAR(32) NOT NULL DEFAULT '' COMMENT '第16列 是否有解聚环',
-  `is_base_formula` VARCHAR(32) NOT NULL DEFAULT '' COMMENT '第17列 是否为基础方',
+  `storage_titer` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '第12列 入库效价',
+  `optimal_medium` VARCHAR(255) NOT NULL DEFAULT '' COMMENT '第13列 最适培养基条件',
+  `lifestyle` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '第14列 生活习性',
+  `is_verified_flag` VARCHAR(32) NOT NULL DEFAULT '' COMMENT '第15列 是否验证',
+  `is_sequenced_flag` VARCHAR(32) NOT NULL DEFAULT '' COMMENT '第16列 是否测序',
+  `has_depolymerase_halo` VARCHAR(32) NOT NULL DEFAULT '' COMMENT '第17列 是否有解聚环',
+  `is_base_formula` VARCHAR(32) NOT NULL DEFAULT '' COMMENT '第18列 是否为基础方',
   `notes` TEXT NULL,
   `remote_record_id` VARCHAR(128) NOT NULL DEFAULT '' COMMENT '腾讯文档稳定记录身份（优先行记录ID，缺省配合 sample_code 对账；row 仅作缓存）',
   `source_sheet` VARCHAR(64) NOT NULL DEFAULT '',

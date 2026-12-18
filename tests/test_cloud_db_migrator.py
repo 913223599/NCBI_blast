@@ -291,9 +291,11 @@ def test_schema_registry_contracts_and_metadata():
         for idx in spec.required_indexes:
             assert idx in parsed_idx, f"{spec.name} 缺少定义索引 {idx}"
 
-    # viral_samples 含 host_strain_code 与 idx_vs_host_code
+    # viral_samples 含 host_strain_code、storage_titer 与 idx_vs_host_code
     vs_ddl = viral_map["viral_samples"].ddl
     assert "`host_strain_code`" in vs_ddl
+    assert "`storage_titer`" in vs_ddl
+    assert any(col == "storage_titer" for col, _ in viral_map["viral_samples"].column_migrations)
     assert "idx_vs_host_code" in vs_ddl
 
     # 双主表含 remote_record_id 与 idx_*_remote_rec

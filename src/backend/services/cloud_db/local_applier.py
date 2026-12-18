@@ -578,6 +578,13 @@ def _sync_sample_meta(target: str, row: Dict[str, Any]) -> str:
             ("phage_original_code", "phageOriginalCode"),
             ("initial_host_code", "initialHostCode"),
             ("optimal_host_code", "optimalHostCode"),
+            ("growth_temp", "growthTemp"),
+            ("max_titer", "maxTiter"),
+            ("storage_titer", "storageTiter"),
+            ("optimal_medium", "optimalMedium"),
+            ("lifestyle", "lifestyle"),
+            ("has_depolymerase_halo", "hasDepolymeraseHalo"),
+            ("is_base_formula", "isBaseFormula"),
         ):
             raw_v = row.get(cloud_col)
             if raw_v not in (None, ""):
