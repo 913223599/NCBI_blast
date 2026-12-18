@@ -8,13 +8,13 @@
  * 4. 内置 ContigSelector 多 Contig 筛选与单条序列摘要条
  */
 import { onUnmounted, ref, watch } from 'vue'
-import { getBridge } from '../../bridge'
+import { useLocalFileTransfer } from '../../composables/useLocalFileTransfer'
 import { useAppStore } from '../../stores/app'
 import { createLogger } from '../../utils/logger'
 import SearchableSampleSelect, { type SampleOption } from '../common/SearchableSampleSelect.vue'
 import ContigSelector, { type BioContigMetaItem } from './ContigSelector.vue'
 
-export type BioInputMode = 'upload' | 'paste' | 'assembly'
+export type BioInputMode = 'upload' | 'paste' | 'assembly' | 'directory'
 
 const logger = createLogger('UnifiedBioInput')
 
@@ -28,6 +28,8 @@ const props = withDefaults(
     uploadLabel?: string
     pasteLabel?: string
     assemblyLabel?: string
+    showDirectoryMode?: boolean
+    directoryLabel?: string
     accept?: string
     electronFileType?: string | string[]
     uploadTip?: string
@@ -63,6 +65,8 @@ const props = withDefaults(
     uploadLabel: '本地文件上传',
     pasteLabel: '粘贴 FASTA 序列',
     assemblyLabel: '从组装历史选择',
+    showDirectoryMode: false,
+    directoryLabel: '导入目录 (含子目录)',
     accept: '.fasta,.fa,.fna,.fsa,.seq,.txt',
     electronFileType: 'fasta',
     uploadTip: '拖拽 FASTA 序列文件至此处，或点击选择文件',
@@ -104,6 +108,7 @@ const emit = defineEmits<{
 }>()
 
 const appStore = useAppStore()
+const { openNativeFileDialog, resolveNativeFilePath, resolveSingleFilePath } = useLocalFileTransfer()
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const isDragging = ref<boolean>(false)
 const isUploading = ref<boolean>(false)
@@ -158,9 +163,8 @@ function applyResolvedPath(filePath: string, explicitName?: string): void {
 }
 
 async function handleUploadClick(): Promise<void> {
-  const bridge = getBridge()
   if (typeof window !== 'undefined' && window.electronAPI) {
-    const paths = await bridge.request_file_load(props.electronFileType, false)
+    const paths = await openNativeFileDialog(props.electronFileType, false)
     if (paths && paths.length > 0 && paths[0]) {
       applyResolvedPath(paths[0])
     }
@@ -170,12 +174,10 @@ async function handleUploadClick(): Promise<void> {
 }
 
 async function processFile(file: File): Promise<void> {
-  const bridge = getBridge()
   const baseName = file.name
   internalFileName.value = baseName
 
-  const localPath =
-    bridge.get_path_for_file?.(file) || (file as File & { path?: string }).path || ''
+  const localPath = resolveNativeFilePath(file)
   if (localPath) {
     applyResolvedPath(localPath, baseName)
     return
@@ -184,15 +186,9 @@ async function processFile(file: File): Promise<void> {
   isUploading.value = true
   emit('uploading-change', true)
   try {
-    const res = (await bridge.upload_file(file)) as {
-      success?: boolean
-      path?: string
-      file_path?: string
-      error?: string
-    } | null
-    const resolved = res?.path || res?.file_path || ''
-    if (resolved && res?.success !== false) {
-      applyResolvedPath(resolved, baseName)
+    const res = await resolveSingleFilePath(file)
+    if (res.path) {
+      applyResolvedPath(res.path, baseName)
     } else if (props.fallbackToTextOnUploadFail) {
       const text = await file.text()
       emit('update:mode', 'paste')
@@ -200,7 +196,7 @@ async function processFile(file: File): Promise<void> {
       emit('update:fastaContent', text)
       emit('inspect', { fasta_content: text })
     } else {
-      throw new Error(res?.error || '服务器暂存文件失败')
+      throw new Error(res.error || '服务器暂存文件失败')
     }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err)
@@ -306,6 +302,20 @@ defineExpose({
           </svg>
           <span>{{ props.assemblyLabel }}</span>
         </button>
+
+        <button
+          v-if="props.showDirectoryMode"
+          type="button"
+          class="wb-tab-btn soft"
+          :class="{ active: props.mode === 'directory' }"
+          data-testid="bio-input-tab-directory"
+          @click="switchMode('directory')"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+          </svg>
+          <span>{{ props.directoryLabel }}</span>
+        </button>
       </div>
 
       <slot name="tabs-extra" />
@@ -374,7 +384,12 @@ defineExpose({
         ></textarea>
       </div>
 
-      <!-- 2.3 历史组装 / 注释产物导入 -->
+      <!-- 2.3 批量目录导入插槽 -->
+      <div v-else-if="props.mode === 'directory'">
+        <slot name="directory-panel" />
+      </div>
+
+      <!-- 2.4 历史组装 / 注释产物导入 -->
       <div v-else class="wb-surface-muted assembly-zone">
         <div v-if="props.isHistoryLoading" class="zone-msg">{{ props.historyLoadingText }}</div>
         <div v-else-if="props.historyOptions.length === 0" class="zone-msg">
@@ -399,28 +414,30 @@ defineExpose({
       </div>
     </div>
 
-    <!-- 3. 序列预检加载与多 Contig 筛选器 -->
-    <div v-if="props.isInspecting" class="inspect-loading-banner">
-      <div class="mini-spin"></div>
-      <span>{{ props.inspectLoadingText }}</span>
-    </div>
+    <!-- 3. 序列预检加载与多 Contig 筛选器（目录批量模式不显示单文件 Contig 条） -->
+    <template v-if="props.mode !== 'directory'">
+      <div v-if="props.isInspecting" class="inspect-loading-banner">
+        <div class="mini-spin"></div>
+        <span>{{ props.inspectLoadingText }}</span>
+      </div>
 
-    <ContigSelector
-      v-else-if="props.showContigSelector && props.inspectedContigs.length > 1"
-      :contigs="props.inspectedContigs"
-      :total-length="props.inspectTotalLength"
-      :overall-gc="props.inspectGc"
-      @update:selection="(ids) => emit('update:selectedContigs', ids)"
-    />
+      <ContigSelector
+        v-else-if="props.showContigSelector && props.inspectedContigs.length > 1"
+        :contigs="props.inspectedContigs"
+        :total-length="props.inspectTotalLength"
+        :overall-gc="props.inspectGc"
+        @update:selection="(ids) => emit('update:selectedContigs', ids)"
+      />
 
-    <div
-      v-else-if="props.showSingleContigBar && props.inspectedContigs.length === 1 && props.inspectedContigs[0]"
-      class="single-contig-bar"
-    >
-      已解析单条序列: <strong>{{ props.inspectedContigs[0].id }}</strong>
-      <span>长度 {{ props.inspectedContigs[0].length_bp.toLocaleString() }} bp</span>
-      <span>GC {{ props.inspectedContigs[0].gc_content }}%</span>
-    </div>
+      <div
+        v-else-if="props.showSingleContigBar && props.inspectedContigs.length === 1 && props.inspectedContigs[0]"
+        class="single-contig-bar"
+      >
+        已解析单条序列: <strong>{{ props.inspectedContigs[0].id }}</strong>
+        <span>长度 {{ props.inspectedContigs[0].length_bp.toLocaleString() }} bp</span>
+        <span>GC {{ props.inspectedContigs[0].gc_content }}%</span>
+      </div>
+    </template>
   </div>
 </template>
 

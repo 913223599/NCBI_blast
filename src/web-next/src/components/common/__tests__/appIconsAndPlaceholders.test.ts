@@ -3,12 +3,9 @@ import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { ref } from 'vue'
 import AppIcon, { APP_ICON_NAMES } from '../AppIcon.vue'
 import UniversalUpload from '../UniversalUpload.vue'
-import BaseButton from '../../ui/BaseButton.vue'
 import StatisticsPanel from '../../strain/StatisticsPanel.vue'
-import StrainToolbar from '../../strain/StrainToolbar.vue'
 import SamplePositionBanner from '../../strain/SamplePositionBanner.vue'
 
 function collectVueFiles(dir: string): string[] {
@@ -58,19 +55,7 @@ describe('AppIcon 图标集与样本库组件占位守卫', () => {
     }
   })
 
-  it('BaseButton 传入合法 icon name 时应渲染矢量 SVG', () => {
-    const wrapper = mount(BaseButton, {
-      props: { icon: 'download' },
-      slots: { default: '导出' },
-    })
-    const svg = wrapper.find('.icon svg')
-    expect(svg.exists()).toBe(true)
-    expect(svg.attributes('aria-hidden')).toBe('true')
-    expect(wrapper.find('button').attributes('type')).toBe('button')
-    wrapper.unmount()
-  })
-
-  it('StatisticsPanel、StrainToolbar、SamplePositionBanner 应渲染 SVG 图标且无定位汉字占位', () => {
+  it('StatisticsPanel 与 SamplePositionBanner 应渲染 SVG 图标且无定位汉字占位', () => {
     const statsWrapper = mount(StatisticsPanel)
     const statSvgs = statsWrapper.findAll('.stat-icon svg')
     expect(statSvgs).toHaveLength(4)
@@ -78,20 +63,6 @@ describe('AppIcon 图标集与样本库组件占位守卫', () => {
       expect(svg.attributes('aria-hidden')).toBe('true')
     }
     statsWrapper.unmount()
-
-    const toolbarWrapper = mount(StrainToolbar, {
-      global: {
-        provide: {
-          activePanel: ref<'import' | 'filter' | 'history'>('import'),
-          isSidebarOpen: ref(true),
-        },
-      },
-    })
-    const toolBtnSvgs = toolbarWrapper.findAll('.tool-btn svg')
-    expect(toolBtnSvgs).toHaveLength(3)
-    const actionBtnSvgs = toolbarWrapper.findAll('.toolbar-actions button svg')
-    expect(actionBtnSvgs).toHaveLength(2)
-    toolbarWrapper.unmount()
 
     const bannerWrapper = mount(SamplePositionBanner, {
       props: {

@@ -6,6 +6,7 @@ import { createLogger } from '../../utils/logger'
 import type {
   PhageCapabilities,
   PhageContigOverlayData,
+  PhageDirectoryScanResponse,
   PhageScanResultPayload,
   PhageTaskRecord,
 } from '../../views/Analysis/modules/phage_discovery/types'
@@ -105,6 +106,17 @@ export const analysisDomain = {
     return await apiPost('/api/analysis/phage_discovery/inspect', payload)
   },
 
+  async scan_phage_discovery_directory(payload: {
+    directory_path: string
+    recursive?: boolean
+    max_files?: number
+  }): Promise<PhageDirectoryScanResponse> {
+    return await apiPost<PhageDirectoryScanResponse>(
+      '/api/analysis/phage_discovery/scan-directory',
+      payload
+    )
+  },
+
   async run_phage_discovery_task(payload: AnalysisRequestPayload) {
     return await apiPost<{
       task_id?: string
@@ -113,6 +125,24 @@ export const analysisDomain = {
       model?: { model_id?: string; version?: string }
       device?: string
     }>('/api/analysis/phage_discovery/run', payload)
+  },
+
+  async run_phage_discovery_batch(payload: AnalysisRequestPayload) {
+    return await apiPost<{
+      submitted_count: number
+      failed_count: number
+      tasks: Array<{
+        task_id: string
+        task_name: string
+        fasta_path: string
+        queue_position?: number
+        is_busy?: boolean
+        model?: { model_id?: string; version?: string }
+        device?: string
+      }>
+      errors: Array<{ fasta_path: string; error: string }>
+      message?: string
+    }>('/api/analysis/phage_discovery/run-batch', payload)
   },
 
   async get_phage_discovery_queue_status() {

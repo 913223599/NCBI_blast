@@ -25,6 +25,7 @@ except ImportError:
 
 from ...phage_discovery.inference.protein_gate import RegionGateResult
 from ..annotation.fuser import AnnotationFuser
+from .directory_scanner import scan_directory_genome_files as scan_directory_genome_files
 from .model_registry import PROJECT_ROOT, _normalize_storage_path, _resolve_user_path
 
 if TYPE_CHECKING:

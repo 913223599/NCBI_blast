@@ -11,6 +11,8 @@ from fastapi.responses import FileResponse
 
 from ...analysis.phage_finder import (
     PhageConfigPathRequest,
+    PhageScanBatchRunRequest,
+    PhageScanDirectoryRequest,
     PhageScanInspectRequest,
     PhageScanRunRequest,
     get_phage_discovery_manager,
@@ -60,6 +62,24 @@ async def inspect_phage_discovery_input(req: PhageScanInspectRequest):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.post("/scan-directory")
+async def scan_phage_discovery_directory(req: PhageScanDirectoryRequest):
+    """递归扫描本地目录及子目录中的 FASTA / GenBank 基因组文件。"""
+    mgr = get_phage_discovery_manager()
+    try:
+        return mgr.scan_directory(
+            directory_path=req.directory_path,
+            recursive=req.recursive,
+            max_files=req.max_files,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"扫描目录失败: {exc}") from exc
+
+
 @router.post("/run")
 async def run_phage_discovery_task(req: PhageScanRunRequest):
     """提交异步 V4.2 前噬菌体发现扫描任务。"""
@@ -72,6 +92,20 @@ async def run_phage_discovery_task(req: PhageScanRunRequest):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"任务提交失败: {exc}") from exc
+
+
+@router.post("/run-batch")
+async def run_phage_discovery_batch_tasks(req: PhageScanBatchRunRequest):
+    """批量提交多个基因组文件至前噬菌体异步扫描队列。"""
+    mgr = get_phage_discovery_manager()
+    try:
+        return await mgr.submit_batch_tasks(req)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"批量任务提交失败: {exc}") from exc
 
 
 @router.get("/queue/status")

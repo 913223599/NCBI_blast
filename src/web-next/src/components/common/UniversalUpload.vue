@@ -4,7 +4,7 @@
  * 核心逻辑：屏蔽 Electron 和 Web 环境差异，统一输出后端可访问的文件路径
  */
 import { computed, ref } from 'vue'
-import { getBridge } from '../../bridge'
+import { useLocalFileTransfer } from '../../composables/useLocalFileTransfer'
 import { useAppStore } from '../../stores/app'
 import AppIcon, { isAppIconName, type AppIconName } from './AppIcon.vue'
 
@@ -40,6 +40,7 @@ const emit = defineEmits<{
 }>()
 
 const appStore = useAppStore()
+const { openNativeFileDialog, resolveBatchFilePaths } = useLocalFileTransfer()
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const isDragging = ref(false)
 
@@ -49,30 +50,24 @@ const isProcessing = ref(false)
  * 核心处理逻辑：将 File 对象数组转化为后端路径数组
  */
 async function processFiles(files: File[]) {
-  if (isProcessing.value) return;
-  
-  const bridge = getBridge()
+  if (isProcessing.value) return
+
   const processedPaths: string[] = []
-  
   isProcessing.value = true
   appStore.showNotification(`正在处理 ${files.length} 个文件...`, 'info')
 
   try {
-    for (const f of files) {
-      // 1. 尝试获取本地物理路径 (Electron)
-      const localPath = bridge.get_path_for_file(f)
-      if (localPath) {
-        processedPaths.push(localPath)
+    const resolvedList = await resolveBatchFilePaths(files)
+    for (const item of resolvedList) {
+      if (item.paths && item.paths.length > 0) {
+        processedPaths.push(...item.paths)
+      } else if (item.path) {
+        processedPaths.push(item.path)
       } else {
-        // 2. 网页端：执行流式上传
-        const res = await bridge.upload_file(f)
-        if (res.success && (res.path || res.paths)) {
-          // 兼容单文件 path 或多文件 paths
-          if (res.path) processedPaths.push(res.path)
-          if (res.paths) processedPaths.push(...res.paths)
-        } else {
-          appStore.showNotification(`上传失败: ${f.name} - ${res.error || '未授权或后端无响应'}`, 'error')
-        }
+        appStore.showNotification(
+          `上传失败: ${item.file.name} - ${item.error || '未授权或后端无响应'}`,
+          'error'
+        )
       }
     }
 
@@ -90,19 +85,14 @@ async function processFiles(files: File[]) {
  * 点击触发：区分 Electron 和 Web
  */
 async function handleClick() {
-  const bridge = getBridge()
-  const isElectron = !!window.electronAPI
-  
-  if (isElectron) {
-    // Electron 环境使用原生对话框，并处理返回的路径
-    const paths = await bridge.request_file_load(props.type, props.multiple)
+  if (typeof window !== 'undefined' && window.electronAPI) {
+    const paths = await openNativeFileDialog(props.type, props.multiple)
     if (paths && paths.length > 0) {
       emit('success', paths)
     }
-  } else {
-    // 网页环境触发隐藏的 Input
-    fileInputRef.value?.click()
+    return
   }
+  fileInputRef.value?.click()
 }
 
 function onFileChange(e: Event) {

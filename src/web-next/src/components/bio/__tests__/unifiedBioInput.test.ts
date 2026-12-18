@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import UnifiedBioInput from '../UnifiedBioInput.vue'
+import BatchDirectoryPicker, { type BatchDirectoryFileItem } from '../BatchDirectoryPicker.vue'
 import SearchableSampleSelect, { type SampleOption } from '../../common/SearchableSampleSelect.vue'
 import ContigSelector, { type BioContigMetaItem } from '../ContigSelector.vue'
 
@@ -147,5 +148,47 @@ describe('UnifiedBioInput & SearchableSampleSelect & ContigSelector', () => {
 
     const latest = wrapper.emitted('update:selectedContigs')
     expect(latest?.[latest.length - 1]).toEqual([['c1']])
+  })
+
+  it('BatchDirectoryPicker 支持关键词筛选、子目录统计与文件勾选', async () => {
+    const files: BatchDirectoryFileItem[] = [
+      {
+        path: 'E:\\data\\BC01\\a.fasta',
+        relative_path: 'BC01/a.fasta',
+        name: 'a.fasta',
+        parent_dir: 'BC01',
+        size_bytes: 2048,
+        format: 'fasta',
+      },
+      {
+        path: 'E:\\data\\BC02\\b.gbk',
+        relative_path: 'BC02/b.gbk',
+        name: 'b.gbk',
+        parent_dir: 'BC02',
+        size_bytes: 4096,
+        format: 'genbank',
+      },
+    ]
+
+    const wrapper = mount(BatchDirectoryPicker, {
+      props: {
+        directoryPath: 'E:\\data',
+        recursive: true,
+        isScanning: false,
+        truncated: false,
+        scanError: '',
+        files,
+        selectedPaths: ['E:\\data\\BC01\\a.fasta', 'E:\\data\\BC02\\b.gbk'],
+      },
+    })
+
+    expect(wrapper.text()).toContain('BC01/a.fasta')
+    expect(wrapper.text()).toContain('BC02/b.gbk')
+    expect(wrapper.text()).toContain('分布于 2 个子目录')
+
+    const checkboxes = wrapper.findAll('[data-testid="phage-dir-file-checkbox"]')
+    expect(checkboxes).toHaveLength(2)
+    await checkboxes[0]!.setValue(false)
+    expect(wrapper.emitted('update:selectedPaths')?.[0]).toEqual([['E:\\data\\BC02\\b.gbk']])
   })
 })

@@ -10,7 +10,7 @@
 import { computed, onActivated, onMounted, ref, watch } from 'vue'
 import { getBridge } from '../../../../bridge'
 import { downloadFileFromUrl } from '../../../../utils/fileDownloader'
-import BatchSampleSelector, { type BatchSampleItem } from '../../../../components/common/BatchSampleSelector.vue'
+import BatchSampleSelector, { type BatchSampleItem } from './components/BatchSampleSelector.vue'
 import SendToMenu from '../../../../components/common/SendToMenu.vue'
 import { useAppStore } from '../../../../stores/app'
 import { useWorkflowBusStore, type ArtifactInput } from '../../../../stores/workflowBus'

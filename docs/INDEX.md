@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 73 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 74 份子文档）。
 
 ## 目录结构
 
@@ -92,6 +92,7 @@ docs/
 - [records/engineering/post_v2_7_25_audit_and_fixes_record.md](records/engineering/post_v2_7_25_audit_and_fixes_record.md) — v2.7.25 之后 22 个提交全栈安全、数据一致性、云同步与规范整改留档（v2.7.26 – v2.7.37）
 - [records/engineering/local_db_recognition_and_tidb_perf_record.md](records/engineering/local_db_recognition_and_tidb_perf_record.md) — 本地数据库（CheckV/ICTV VMR）识别修复与 TiDB 云数据库读写提速留档（v2.7.68 – v2.7.71）
 - [records/engineering/sync_consistency_and_outbox_audit_fixes.md](records/engineering/sync_consistency_and_outbox_audit_fixes.md) — 菌毒种库在线同步与 TiDB Outbox 一致性异常修复留档（v2.7.72 – v2.7.84）
+- [records/engineering/checkv_directory_batch_and_component_audit_record.md](records/engineering/checkv_directory_batch_and_component_audit_record.md) — CheckV 含空格路径软链接修复、前噬菌体目录递归批量扫描与前端通用组件复用治理留档（v2.7.106）
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 

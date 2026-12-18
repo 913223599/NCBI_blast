@@ -7,7 +7,12 @@ import { recordSampleAnalysisLink } from '../../../../utils/analysisLinkRecorder
 import { createLogger } from '../../../../utils/logger'
 import { notifyUser } from '../../../../utils/notify'
 import { usePhageDiscovery } from './composables/usePhageDiscovery'
-import type { PhageContigOverlayData, PhageScanForm, PhageTaskRecord } from './types'
+import type {
+  PhageBatchSubmitPayload,
+  PhageContigOverlayData,
+  PhageScanForm,
+  PhageTaskRecord,
+} from './types'
 import PhageDiscoveryHistory from './components/PhageDiscoveryHistory.vue'
 import PhageDiscoveryProgress from './components/PhageDiscoveryProgress.vue'
 import PhageDiscoveryQueueCard from './components/PhageDiscoveryQueueCard.vue'
@@ -43,6 +48,7 @@ const {
   inspectInput,
   saveCustomConfig,
   submitTask,
+  submitBatchTasks,
   selectTask,
   startNewTask,
   cancelTask,
@@ -178,6 +184,11 @@ async function handleSubmitTask(form: PhageScanForm & { sample_id?: string }): P
     taskSampleMap.set(currentTask.value.task_id, sid)
     pendingSampleId.value = ''
   }
+}
+
+async function handleSubmitBatchTasks(payload: PhageBatchSubmitPayload): Promise<void> {
+  pendingSampleId.value = ''
+  await submitBatchTasks(payload)
 }
 
 function handleStartNewTask(): void {
@@ -336,6 +347,7 @@ function handleOpenStructure(regionIndex?: number): void {
         :inspected-contigs="inspectedContigs"
         :inspect-total-bp="inspectTotalBp"
         @submit="handleSubmitTask"
+        @submit-batch="handleSubmitBatchTasks"
         @inspect="inspectInput"
         @save-config="saveCustomConfig"
         @refresh-capabilities="loadCapabilities"

@@ -43,6 +43,23 @@ const regions = computed(() => props.result?.regions || [])
 const contigs = computed(() => props.result?.contigs || [])
 const rejected = computed(() => props.result?.rejected_candidates || [])
 const summary = computed(() => props.result?.summary || props.task.summary || {})
+const checkvSummary = computed(() => summary.value.checkv || null)
+
+const checkvTopBadgeText = computed(() => {
+  const cv = checkvSummary.value
+  if (!cv) return ''
+  if (cv.available) {
+    const primary = cv.primary
+    if (primary?.checkv_quality) {
+      const compText = primary.completeness != null ? ` (${primary.completeness}%)` : ''
+      const countText =
+        (cv.evaluated_count ?? 0) > 1 ? ` · ${cv.matched_count ?? 0}/${cv.evaluated_count}` : ''
+      return `CheckV ${primary.checkv_quality}${compText}${countText}`
+    }
+    return `CheckV 已评估 (${cv.matched_count ?? 0}/${cv.evaluated_count ?? regions.value.length})`
+  }
+  return cv.status === 'failed' ? 'CheckV 评估失败' : 'CheckV 未运行'
+})
 
 const filteredRegions = computed(() => {
   const kw = searchKeyword.value.trim().toLowerCase()
@@ -184,6 +201,15 @@ const phageSendArtifact = computed<ArtifactInput>(() => {
           }}</span>
           <span class="dev-badge">{{ String(summary.device_used || task.device || 'cpu').toUpperCase() }}</span>
           <span v-if="summary.apply_protein_gate" class="gate-badge">BLASTp 门控验证</span>
+          <span
+            v-if="checkvSummary"
+            class="checkv-top-badge"
+            :class="{ failed: !checkvSummary.available }"
+            :title="checkvSummary.reason || ''"
+            data-testid="phage-checkv-top-badge"
+          >
+            {{ checkvTopBadgeText }}
+          </span>
           <TaskSampleLinkBadge
             v-if="hasActivePinia && task.task_id"
             module="phage_discovery"
@@ -248,6 +274,16 @@ const phageSendArtifact = computed<ArtifactInput>(() => {
           <button type="button" class="action-btn" @click="emit('download', 'gbk')">GBK</button>
           <button type="button" class="action-btn" @click="emit('open-folder')">打开目录</button>
         </div>
+      </div>
+
+      <!-- CheckV 异常/跳过提示横幅（避免勾选后静默无结果） -->
+      <div
+        v-if="checkvSummary && !checkvSummary.available"
+        class="checkv-status-banner"
+        data-testid="phage-checkv-status-banner"
+      >
+        <strong>{{ checkvSummary.status === 'failed' ? 'CheckV 质量评估失败：' : 'CheckV 质量评估已跳过：' }}</strong>
+        <span>{{ checkvSummary.reason || '未生成有效质量评估结果' }}</span>
       </div>
 
       <!-- 2. KPI 指标网格 -->
@@ -482,6 +518,33 @@ const phageSendArtifact = computed<ArtifactInput>(() => {
   font-weight: 700;
   padding: 2px 7px;
   border-radius: 4px;
+}
+
+.checkv-top-badge {
+  background: #f0fdfa;
+  color: #0f766e;
+  border: 1px solid #99f6e4;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 4px;
+}
+
+.checkv-top-badge.failed {
+  background: #fef2f2;
+  color: #b91c1c;
+  border-color: #fecaca;
+}
+
+.checkv-status-banner {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  border-radius: 10px;
+  padding: 10px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+  word-break: break-word;
 }
 
 .top-actions {

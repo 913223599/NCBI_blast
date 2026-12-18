@@ -763,4 +763,62 @@ def test_checkv_teacher_uses_core_runtime_and_locate_checkv_db(
     assert res["returncode"] == 0
     assert captured["argv"][:4] == ["wsl", "-d", "Ubuntu-22.04", "bash"]
     assert "checkv-db-v1.5" in captured["argv"][5]
+    assert "-d /tmp/checkv_stage_" in captured["argv"][5]
+    assert "/db -t " in captured["argv"][5]
     assert Path(res["log"]).is_file()
+
+
+def test_run_checkv_quality_symlinks_spaced_db_dir_to_spaceless_stage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from src.core.bio_services import checkv_service
+
+    spaced_root = tmp_path / "NCBI blast"
+    in_fa = spaced_root / "prophages.fasta"
+    in_fa.parent.mkdir(parents=True)
+    in_fa.write_text(f">Phage_001\n{_synth_dna(400)}\n", encoding="utf-8")
+
+    db_dir = spaced_root / "database" / "checkv_db" / "checkv-db-v1.5"
+    (db_dir / "hmm_db").mkdir(parents=True)
+    out_dir = spaced_root / "checkv_res"
+
+    monkeypatch.setattr(checkv_service, "locate_checkv_db", lambda db_root=None: db_dir)
+    monkeypatch.setattr(checkv_service, "wsl_is_available", lambda: True)
+    monkeypatch.setattr(checkv_service, "wsl_get_best_distro", lambda: "Ubuntu-22.04")
+    monkeypatch.setattr(
+        checkv_service,
+        "to_wsl_path",
+        lambda p: f"/mnt/f/NCBI blast/{Path(p).relative_to(spaced_root).as_posix()}",
+    )
+
+    captured_cmds: List[str] = []
+
+    def _fake_run(argv: List[str], **_kw: Any) -> MagicMock:
+        cmd_str = argv[-1]
+        captured_cmds.append(cmd_str)
+        if cmd_str == "which checkv":
+            return MagicMock(returncode=0, stdout="/usr/local/bin/checkv\n", stderr="")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "quality_summary.tsv").write_text(
+            "\n".join([
+                "contig_id\tcontig_length\tprovirus\tgene_count\tviral_genes\thost_genes\tcheckv_quality\tmiuvig_quality\tcompleteness\tcompleteness_method\tcontamination\tkmer_freq\twarnings",
+                "Phage_001\t51703\tNo\t70\t65\t0\tHigh-quality\tHigh-quality\t98.5\tAAI-based\t0.0\t1.0\t",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        return MagicMock(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(checkv_service.subprocess, "run", _fake_run)
+    res = checkv_service.run_checkv_quality(in_fa, out_dir, threads=4, use_cache=False)
+
+    assert res.status == "ok"
+    assert res.available is True
+    assert res.primary is not None
+    assert res.primary.checkv_quality == "High-quality"
+    assert len(captured_cmds) == 2
+    run_cmd = captured_cmds[1]
+    assert "ln -s '/mnt/f/NCBI blast/database/checkv_db/checkv-db-v1.5'" in run_cmd
+    assert "-d /tmp/checkv_stage_" in run_cmd
+    assert "/db -t " in run_cmd
+    assert "-d '/mnt/f/NCBI blast/" not in run_cmd
+

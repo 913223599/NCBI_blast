@@ -1,6 +1,7 @@
 import { computed, onActivated, reactive, ref, watch } from 'vue'
 import { getActivePinia } from 'pinia'
 import { getBridge } from '../../../../../bridge/electron-bridge'
+import { useLocalFileTransfer, type FileTransferBridge } from '../../../../../composables/useLocalFileTransfer'
 import { useWorkflowBusStore, type ArtifactRef } from '../../../../../stores/workflowBus'
 import type {
   StructureBatchQueuedEntry,
@@ -381,8 +382,9 @@ export function useStructureSetup(props: StructureSetupProps, emit: StructureSet
   async function triggerFileSelect(append: boolean = false): Promise<void> {
     uploadNotice.value = ''
     appendFileMode.value = append
+    const { openNativeFileDialog } = useLocalFileTransfer(bridge as unknown as FileTransferBridge)
     if (window.electronAPI) {
-      const paths = await bridge.request_file_load('phage', true)
+      const paths = await openNativeFileDialog('phage', true)
       if (paths && paths.length > 0) {
         addPathsToQueue(paths, append)
       }
@@ -413,51 +415,29 @@ export function useStructureSetup(props: StructureSetupProps, emit: StructureSet
     }
     if (!validFiles.length) return
 
+    const { resolveBatchFilePaths } = useLocalFileTransfer(bridge as unknown as FileTransferBridge)
     const resolvedEntries: StructureBatchQueuedEntry[] = []
-    const needHttpUpload: File[] = []
-    for (const file of validFiles) {
-      const nativePath = bridge.get_path_for_file(file)
-      if (nativePath) {
-        resolvedEntries.push(buildEntryFromPath(nativePath, file.name))
-      } else {
-        needHttpUpload.push(file)
-      }
-    }
-
-    if (needHttpUpload.length > 0) {
-      isUploading.value = true
-      try {
-        const uploadResults =
-          needHttpUpload.length === 1
-            ? [await bridge.upload_file(needHttpUpload[0]!)]
-            : await bridge.upload_files_batch(needHttpUpload)
-
-        for (let i = 0; i < needHttpUpload.length; i += 1) {
-          const file = needHttpUpload[i]!
-          const res = uploadResults[i]
-          const uploadedPath =
-            typeof res?.path === 'string'
-              ? res.path
-              : typeof res?.file_path === 'string'
-                ? res.file_path
-                : ''
-          if (uploadedPath) {
-            resolvedEntries.push(buildEntryFromPath(uploadedPath, file.name))
-          } else {
-            const text = await file.text()
-            resolvedEntries.push({
-              id: `${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`,
-              file_name: file.name,
-              task_name: deriveStructureTaskName(file.name),
-              source_mode: 'paste',
-              fasta_content: text,
-              format_label: detectSequenceFormatLabel(file.name),
-            })
-          }
+    isUploading.value = true
+    try {
+      const batchResults = await resolveBatchFilePaths(validFiles, { useBatchEndpoint: true })
+      for (let i = 0; i < batchResults.length; i += 1) {
+        const entry = batchResults[i]!
+        if (entry.path) {
+          resolvedEntries.push(buildEntryFromPath(entry.path, entry.file.name))
+        } else {
+          const text = await entry.file.text()
+          resolvedEntries.push({
+            id: `${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`,
+            file_name: entry.file.name,
+            task_name: deriveStructureTaskName(entry.file.name),
+            source_mode: 'paste',
+            fasta_content: text,
+            format_label: detectSequenceFormatLabel(entry.file.name),
+          })
         }
-      } finally {
-        isUploading.value = false
       }
+    } finally {
+      isUploading.value = false
     }
 
     if (resolvedEntries.length > 0) {

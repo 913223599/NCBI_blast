@@ -260,9 +260,12 @@ def run_checkv_quality(
     dst_wsl = shlex.quote(to_wsl_path(str(out_root)))
     db_wsl = shlex.quote(to_wsl_path(str(db_dir)))
 
+    # CheckV 内部以 shell=True 拼接 hmmsearch/prodigal-gv 命令且未加引号，
+    # 通过无空格符号链接挂载数据库目录，避免 Windows 路径含空格时子任务全败。
     cmd = (
-        f"set -e; trap 'rm -rf {stage}' EXIT; mkdir -p {stage}; cp {src_wsl} {stage}/input.fna; "
-        f"checkv end_to_end {stage}/input.fna {stage}/out -d {db_wsl} -t {n_threads} --remove_tmp; "
+        f"set -e; trap 'rm -rf {stage}' EXIT; mkdir -p {stage}; "
+        f"ln -s {db_wsl} {stage}/db; cp {src_wsl} {stage}/input.fna; "
+        f"checkv end_to_end {stage}/input.fna {stage}/out -d {stage}/db -t {n_threads} --remove_tmp; "
         f"cp -r {stage}/out/. {dst_wsl}/"
     )
 

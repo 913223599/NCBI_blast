@@ -1,6 +1,12 @@
 <script setup lang="ts">
+import BatchDirectoryPicker from '../../../../../components/bio/BatchDirectoryPicker.vue'
 import UnifiedBioInput from '../../../../../components/bio/UnifiedBioInput.vue'
-import type { PhageCapabilities, PhageContigInspectItem, PhageScanForm } from '../types'
+import type {
+  PhageBatchSubmitPayload,
+  PhageCapabilities,
+  PhageContigInspectItem,
+  PhageScanForm,
+} from '../types'
 import { usePhageDiscoverySetup } from '../composables/usePhageDiscoverySetup'
 
 const props = defineProps<{
@@ -15,6 +21,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'submit', form: PhageScanForm): void
+  (e: 'submit-batch', payload: PhageBatchSubmitPayload): void
   (e: 'inspect', payload: { fasta_path?: string; fasta_content?: string }): void
   (e: 'save-config', payload: { default_model_dir?: string; blast_db?: string }): void
   (e: 'refresh-capabilities'): void
@@ -23,6 +30,14 @@ const emit = defineEmits<{
 const {
   inputMode,
   isUploading,
+  directoryPath,
+  directoryRecursive,
+  isScanningDirectory,
+  directoryTruncated,
+  directoryScanError,
+  directoryFiles,
+  selectedDirectoryPaths,
+  batchTaskNamePrefix,
   assemblyHistoryOptions,
   isAssemblyLoading,
   selectedAssemblyTask,
@@ -39,6 +54,8 @@ const {
   overallGcPercent,
   selectorContigs,
   switchMode,
+  scanDirectory,
+  browseBatchDirectory,
   onAssemblyTaskSelected,
   onFileResolved,
   loadDemoSequence,
@@ -82,6 +99,8 @@ const {
       upload-label="本地基因组文件"
       paste-label="直接粘贴 FASTA / GBK"
       assembly-label="从组装拼接历史导入"
+      :show-directory-mode="true"
+      directory-label="导入目录 (含子目录)"
       upload-tip="拖拽细菌全基因组或拼接 Contigs 至此，或点击浏览文件"
       upload-sub-tip="支持 .fasta / .fa / .fna / .fasta.gz / .gbk / .gbff 格式"
       paste-tip="粘贴完整 FASTA 或 GenBank 核酸序列文本"
@@ -107,7 +126,24 @@ const {
       @file-resolved="onFileResolved"
       @history-selected="onAssemblyTaskSelected"
       @uploading-change="(v) => (isUploading = v)"
-    />
+    >
+      <template #directory-panel>
+        <BatchDirectoryPicker
+          v-model:directory-path="directoryPath"
+          v-model:recursive="directoryRecursive"
+          v-model:selected-paths="selectedDirectoryPaths"
+          :is-scanning="isScanningDirectory"
+          :truncated="directoryTruncated"
+          :scan-error="directoryScanError"
+          :files="directoryFiles"
+          empty-tip="点击「浏览目录」或直接拖入包含多个细菌/噬菌体序列的文件夹，即可一键批量扫描所有子目录文件。"
+          no-files-tip="当前目录下未发现支持的基因组文件（.fasta / .fa / .fna / .gbk / .gbff / .gz）。"
+          scanning-tip="正在扫描目录及子目录中的基因组序列文件..."
+          @browse="browseBatchDirectory"
+          @scan="scanDirectory"
+        />
+      </template>
+    </UnifiedBioInput>
 
     <div class="engine-status-card" :class="{ missing: !activeV42Model }">
       <div class="engine-head">
@@ -186,8 +222,15 @@ const {
 
     <div class="params-grid">
       <div class="form-group">
-        <label>扫描任务名称</label>
-        <input v-model="form.task_name" type="text" class="wb-input full-w" placeholder="输入样本或菌株标识" />
+        <label>{{ inputMode === 'directory' ? '批量任务名称前缀（可选）' : '扫描任务名称' }}</label>
+        <input
+          v-if="inputMode === 'directory'"
+          v-model="batchTaskNamePrefix"
+          type="text"
+          class="wb-input full-w"
+          placeholder="留空则按各文件名自动命名（重名自动加子目录前缀）"
+        />
+        <input v-else v-model="form.task_name" type="text" class="wb-input full-w" placeholder="输入样本或菌株标识" />
       </div>
       <div class="form-group">
         <label>推理硬件设备</label>
@@ -274,14 +317,17 @@ const {
         type="button"
         class="wb-btn-primary submit-btn"
         :class="{ 'is-busy-mode': isQueueBusy }"
-        :disabled="isUploading || isInspecting || isSubmitting"
+        :disabled="isUploading || isInspecting || isScanningDirectory || isSubmitting"
         @click="onSubmit"
       >
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
-          <polygon v-if="!isQueueBusy" points="5 3 19 12 5 21 5 3" />
+          <polygon v-if="!isQueueBusy && inputMode !== 'directory'" points="5 3 19 12 5 21 5 3" />
           <path v-else d="M12 5v14M5 12h14" />
         </svg>
         <span v-if="isSubmitting">正在排队提交...</span>
+        <span v-else-if="inputMode === 'directory'">
+          批量加入扫描队列 ({{ selectedDirectoryPaths.length }} 个文件)
+        </span>
         <span v-else-if="isQueueBusy">加入扫描队列</span>
         <span v-else>启动前噬菌体全基因组扫描</span>
       </button>

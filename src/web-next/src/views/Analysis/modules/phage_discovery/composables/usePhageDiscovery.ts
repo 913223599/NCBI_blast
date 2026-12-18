@@ -6,7 +6,9 @@ import { ref, type Ref } from 'vue'
 import { getBridge, onEvent } from '../../../../../bridge/electron-bridge'
 import { useTaskQueueWorkbench } from '../../../../../composables/useTaskQueueWorkbench'
 import { createLogger } from '../../../../../utils/logger'
+import { notifyUser } from '../../../../../utils/notify'
 import type {
+  PhageBatchSubmitPayload,
   PhageCapabilities,
   PhageContigInspectItem,
   PhageContigOverlayData,
@@ -360,6 +362,87 @@ export function usePhageDiscovery() {
     }
   }
 
+  async function submitBatchTasks(batch: PhageBatchSubmitPayload): Promise<void> {
+    errorMsg.value = ''
+    wb.isSubmitting.value = true
+    wb.clearLogs()
+    try {
+      const form = batch.form
+      const payload = {
+        files: batch.files,
+        task_name_prefix: batch.task_name_prefix || null,
+        model_id: form.model_id || capabilities.value?.models?.[0]?.model_id || 'stage1_2',
+        custom_model_dir: form.custom_model_dir.trim() || null,
+        device: form.device,
+        workers: form.workers > 0 ? form.workers : null,
+        apply_protein_gate: form.apply_protein_gate,
+        blast_db: form.blast_db.trim() || null,
+        enable_checkv: Boolean(form.enable_checkv),
+        seed_threshold: form.seed_threshold,
+        extend_threshold: form.extend_threshold,
+        sub_threshold: form.sub_threshold,
+        merge_gap_bp: form.merge_gap_bp,
+        min_region_bp: form.min_region_bp,
+      }
+      const res = await bridge.run_phage_discovery_batch(payload)
+      const created = Array.isArray(res?.tasks) ? res.tasks : []
+      if (created.length > 0) {
+        const activeModel =
+          (capabilities.value?.models || []).find((m) => m.model_id === payload.model_id) ||
+          capabilities.value?.models?.[0]
+        const nowIso = new Date().toISOString().slice(0, 19).replace('T', ' ')
+        const placeholders: PhageTaskRecord[] = created.map((item, idx) => {
+          const queuePos = Number(item.queue_position || idx + 1)
+          return {
+            task_id: item.task_id,
+            task_name: item.task_name,
+            model_id: item.model?.model_id || activeModel?.model_id || 'unified',
+            model_version: item.model?.version || activeModel?.version || 'Unified V4',
+            device: item.device || form.device,
+            apply_protein_gate: form.apply_protein_gate,
+            status: 'queued',
+            progress: 0,
+            queue_position: queuePos,
+            current_step: queuePos > 1 ? `排队等待中 (#${queuePos})` : '已加入扫描调度队列...',
+            created_at: nowIso,
+            updated_at: nowIso,
+            summary: {},
+            files: {},
+            result_path: '',
+          }
+        })
+        const createdIds = new Set(placeholders.map((p) => p.task_id))
+        wb.historyTasks.value = [
+          ...placeholders,
+          ...wb.historyTasks.value.filter((t) => !createdIds.has(t.task_id)),
+        ]
+        const first = placeholders[0]
+        if (first) {
+          wb.currentTask.value = first
+          wb.activeTaskId.value = first.task_id
+          wb.resultData.value = null
+          wb.appendLog({
+            time: formatNowTime(),
+            line: `[QUEUE] 已批量提交 ${placeholders.length} 个扫描任务，当前聚焦首个任务 ${first.task_name}`,
+            level: 'info',
+          })
+        }
+        const failCnt = Number(res?.failed_count || 0)
+        notifyUser(
+          failCnt > 0
+            ? `已批量加入 ${placeholders.length} 个任务，${failCnt} 个文件提交失败`
+            : `已批量加入 ${placeholders.length} 个扫描任务至异步队列`,
+          failCnt > 0 ? 'warning' : 'success'
+        )
+        await wb.fetchHistory()
+      }
+    } catch (err) {
+      errorMsg.value = `批量提交扫描任务失败: ${String(err)}`
+    } finally {
+      wb.isSubmitting.value = false
+    }
+  }
+
   async function cancelTask(taskId: string): Promise<void> {
     errorMsg.value = ''
     try {
@@ -538,6 +621,7 @@ export function usePhageDiscovery() {
     inspectInput,
     saveCustomConfig,
     submitTask,
+    submitBatchTasks,
     selectTask,
     startNewTask,
     cancelTask,

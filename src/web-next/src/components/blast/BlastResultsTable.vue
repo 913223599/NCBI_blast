@@ -12,7 +12,7 @@ import {
   parseOriginalCodesFromClipboard,
 } from '../../utils/originalCodePaste'
 import { handleTableCellArrowNavigation } from '../../utils/tableKeyboardNav'
-import TranslateSplicer from '../common/TranslateSplicer.vue'
+import TranslateSplicer from './TranslateSplicer.vue'
 
 defineProps<{
   isTranslating: boolean

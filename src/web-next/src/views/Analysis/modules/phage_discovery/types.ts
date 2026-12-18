@@ -292,6 +292,36 @@ export interface PhageLogItem {
   level: string
 }
 
+export interface PhageDirectoryFileItem {
+  path: string
+  relative_path: string
+  name: string
+  parent_dir: string
+  size_bytes: number
+  format: 'fasta' | 'genbank'
+  suggested_task_name: string
+}
+
+export interface PhageDirectoryScanResponse {
+  directory_path: string
+  recursive: boolean
+  total_files: number
+  truncated: boolean
+  max_files?: number
+  files: PhageDirectoryFileItem[]
+}
+
+export interface PhageBatchSubmitFile {
+  fasta_path: string
+  task_name: string
+}
+
+export interface PhageBatchSubmitPayload {
+  files: PhageBatchSubmitFile[]
+  task_name_prefix?: string
+  form: PhageScanForm
+}
+
 export interface PhageScanForm {
   task_name: string
   model_id?: string

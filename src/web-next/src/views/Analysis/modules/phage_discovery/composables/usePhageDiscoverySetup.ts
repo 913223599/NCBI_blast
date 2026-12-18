@@ -9,7 +9,13 @@ import type { SampleOption } from '../../../../../components/common/SearchableSa
 import { useWorkflowBusStore, type ArtifactRef } from '../../../../../stores/workflowBus'
 import { createLogger } from '../../../../../utils/logger'
 import { notifyUser } from '../../../../../utils/notify'
-import type { PhageCapabilities, PhageContigInspectItem, PhageScanForm } from '../types'
+import type {
+  PhageBatchSubmitPayload,
+  PhageCapabilities,
+  PhageContigInspectItem,
+  PhageDirectoryFileItem,
+  PhageScanForm,
+} from '../types'
 import { formatPhageModelBadge } from '../utils'
 
 const logger = createLogger('PhageDiscoverySetup')
@@ -39,6 +45,7 @@ export interface PhageDiscoverySetupProps {
 
 export interface PhageDiscoverySetupEmits {
   (e: 'submit', form: PhageScanForm & { sample_id?: string }): void
+  (e: 'submit-batch', payload: PhageBatchSubmitPayload): void
   (e: 'inspect', payload: { fasta_path?: string; fasta_content?: string }): void
   (e: 'save-config', payload: { default_model_dir?: string; blast_db?: string }): void
   (e: 'refresh-capabilities'): void
@@ -50,8 +57,18 @@ export function usePhageDiscoverySetup(
 ) {
   const bridge = getBridge()
 
-  const inputMode = ref<'upload' | 'paste' | 'assembly'>('upload')
+  const inputMode = ref<'upload' | 'paste' | 'assembly' | 'directory'>('upload')
   const isUploading = ref<boolean>(false)
+
+  // 批量目录导入状态
+  const directoryPath = ref<string>('')
+  const directoryRecursive = ref<boolean>(true)
+  const isScanningDirectory = ref<boolean>(false)
+  const directoryTruncated = ref<boolean>(false)
+  const directoryScanError = ref<string>('')
+  const directoryFiles = ref<PhageDirectoryFileItem[]>([])
+  const selectedDirectoryPaths = ref<string[]>([])
+  const batchTaskNamePrefix = ref<string>('')
 
   const assemblyHistory = ref<AssemblyHistorySummary[]>([])
   const isAssemblyLoading = ref<boolean>(false)
@@ -229,10 +246,49 @@ export function usePhageDiscoverySetup(
     }
   }
 
-  function switchMode(mode: 'upload' | 'paste' | 'assembly'): void {
+  function switchMode(mode: 'upload' | 'paste' | 'assembly' | 'directory'): void {
     inputMode.value = mode
     if (mode === 'assembly' && assemblyHistory.value.length === 0) {
       void loadAssemblyHistory()
+    }
+  }
+
+  async function scanDirectory(explicitPath?: string): Promise<void> {
+    const targetDir = (explicitPath ?? directoryPath.value).trim()
+    if (!targetDir) {
+      directoryFiles.value = []
+      selectedDirectoryPaths.value = []
+      directoryTruncated.value = false
+      directoryScanError.value = ''
+      return
+    }
+    isScanningDirectory.value = true
+    directoryScanError.value = ''
+    try {
+      const res = await bridge.scan_phage_discovery_directory({
+        directory_path: targetDir,
+        recursive: directoryRecursive.value,
+      })
+      directoryPath.value = res.directory_path || targetDir
+      directoryFiles.value = Array.isArray(res.files) ? res.files : []
+      directoryTruncated.value = Boolean(res.truncated)
+      selectedDirectoryPaths.value = directoryFiles.value.map((f) => f.path)
+    } catch (err) {
+      logger.warn('扫描目录失败:', err)
+      directoryFiles.value = []
+      selectedDirectoryPaths.value = []
+      directoryTruncated.value = false
+      directoryScanError.value = err instanceof Error ? err.message : String(err)
+    } finally {
+      isScanningDirectory.value = false
+    }
+  }
+
+  async function browseBatchDirectory(): Promise<void> {
+    const picked = await bridge.request_directory_select('选择待扫描的基因组目录（支持递归子目录）')
+    if (picked) {
+      directoryPath.value = picked
+      await scanDirectory(picked)
     }
   }
 
@@ -391,13 +447,32 @@ export function usePhageDiscoverySetup(
   }
 
   function onSubmit(): void {
-    if (!form.fasta_path && !form.fasta_content.trim()) {
-      notifyUser('请先选择或粘贴待扫描的基因组序列', 'warning')
-      return
-    }
     if (!activeV42Model.value && !form.custom_model_dir.trim()) {
       notifyUser('未检测到本地前噬菌体识别模型权重，请先配置模型目录', 'error')
       showPathConfig.value = true
+      return
+    }
+    if (inputMode.value === 'directory') {
+      const selectedSet = new Set(selectedDirectoryPaths.value)
+      const chosenFiles = directoryFiles.value
+        .filter((f) => selectedSet.has(f.path))
+        .map((f) => ({
+          fasta_path: f.path,
+          task_name: f.suggested_task_name,
+        }))
+      if (chosenFiles.length === 0) {
+        notifyUser('请先扫描目录并至少勾选 1 个待扫描文件', 'warning')
+        return
+      }
+      emit('submit-batch', {
+        files: chosenFiles,
+        task_name_prefix: batchTaskNamePrefix.value.trim() || undefined,
+        form: { ...form },
+      })
+      return
+    }
+    if (!form.fasta_path && !form.fasta_content.trim()) {
+      notifyUser('请先选择或粘贴待扫描的基因组序列', 'warning')
       return
     }
     emit('submit', {
@@ -416,6 +491,14 @@ export function usePhageDiscoverySetup(
   return {
     inputMode,
     isUploading,
+    directoryPath,
+    directoryRecursive,
+    isScanningDirectory,
+    directoryTruncated,
+    directoryScanError,
+    directoryFiles,
+    selectedDirectoryPaths,
+    batchTaskNamePrefix,
     assemblyHistory,
     assemblyHistoryOptions,
     isAssemblyLoading,
@@ -433,6 +516,8 @@ export function usePhageDiscoverySetup(
     overallGcPercent,
     selectorContigs,
     switchMode,
+    scanDirectory,
+    browseBatchDirectory,
     onAssemblyTaskSelected,
     onFileResolved,
     loadDemoSequence,

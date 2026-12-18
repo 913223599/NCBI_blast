@@ -31,6 +31,7 @@ from .exporter import (
     inspect_sequences,
     load_sequences_with_annotations,
     load_sequences_with_meta,
+    scan_directory_genome_files,
 )
 from .model_registry import (
     PROJECT_ROOT,
@@ -43,7 +44,7 @@ from .model_registry import (
     save_phage_discovery_config,
 )
 from .queue import phage_discovery_queue, release_gpu_memory
-from .types import PhageScanRunRequest
+from .types import PhageScanBatchRunRequest, PhageScanRunRequest
 
 # 为测试 monkeypatch 预留模块级占位符；实际运行按需懒加载，避免 FastAPI 启动时强依赖 PyTorch
 GenomeScanner: Any = None
@@ -126,6 +127,100 @@ class PhageDiscoveryManager:
             fasta_content=fasta_content,
             project_root=self.project_root,
         )
+
+    def scan_directory(
+        self,
+        directory_path: str,
+        *,
+        recursive: bool = True,
+        max_files: int = 500,
+    ) -> Dict[str, Any]:
+        return scan_directory_genome_files(
+            directory_path=directory_path,
+            recursive=recursive,
+            max_files=max_files,
+            project_root=self.project_root,
+        )
+
+    async def submit_batch_tasks(self, req: PhageScanBatchRunRequest) -> Dict[str, Any]:
+        """将目录扫描得到的多个基因组文件依次提交至异步扫描队列。"""
+        if not req.files:
+            raise ValueError("批量提交的文件清单不能为空")
+
+        # 提前一次性校验模型与蛋白门控依赖，避免逐条重复失败
+        resolve_model_dir(
+            model_id=req.model_id,
+            custom_model_dir=req.custom_model_dir,
+            project_root=self.project_root,
+        )
+        if req.apply_protein_gate:
+            gate_resources = resolve_protein_gate_resources(
+                custom_blast_db=req.blast_db,
+                project_root=self.project_root,
+            )
+            if not gate_resources.get("ready"):
+                raise ValueError(
+                    "已勾选 BLASTp 标志蛋白门控，但未检测到可用的 blastp 可执行文件或噬菌体蛋白参考库。"
+                    "请配置蛋白库路径或关闭蛋白门控后重跑。"
+                )
+
+        prefix = str(req.task_name_prefix or "").strip()
+        seen_paths: set[str] = set()
+        submitted_tasks: List[Dict[str, Any]] = []
+        errors: List[Dict[str, str]] = []
+
+        for item in req.files:
+            raw_path = str(item.fasta_path or "").strip()
+            if not raw_path:
+                continue
+            resolved = _resolve_user_path(raw_path, self.project_root)
+            dedup_key = str(resolved).lower() if resolved is not None else raw_path.lower()
+            if dedup_key in seen_paths:
+                continue
+            seen_paths.add(dedup_key)
+
+            if resolved is None or not resolved.is_file():
+                errors.append({"fasta_path": raw_path, "error": f"文件不存在: {raw_path}"})
+                continue
+
+            base_name = str(item.task_name or "").strip() or f"{resolved.stem}_PhageScan"
+            task_name = f"{prefix}_{base_name}" if prefix else base_name
+            single_req = PhageScanRunRequest(
+                task_name=task_name,
+                fasta_path=str(resolved),
+                model_id=req.model_id,
+                custom_model_dir=req.custom_model_dir,
+                device=req.device,
+                workers=req.workers,
+                apply_protein_gate=req.apply_protein_gate,
+                blast_db=req.blast_db,
+                enable_checkv=req.enable_checkv,
+                seed_threshold=req.seed_threshold,
+                extend_threshold=req.extend_threshold,
+                sub_threshold=req.sub_threshold,
+                plateau_min_windows=req.plateau_min_windows,
+                plateau_second_threshold=req.plateau_second_threshold,
+                merge_gap_bp=req.merge_gap_bp,
+                min_region_bp=req.min_region_bp,
+                metadata={**dict(req.metadata), "batch_source": True},
+            )
+            try:
+                res = await self.submit_task(single_req)
+                submitted_tasks.append({**res, "task_name": task_name, "fasta_path": str(resolved)})
+            except Exception as exc:
+                logger.warning("批量提交文件失败 (%s): %s", resolved, exc)
+                errors.append({"fasta_path": str(resolved), "error": str(exc)})
+
+        if not submitted_tasks and errors:
+            raise ValueError(f"所有文件均提交失败: {errors[0]['error']}")
+
+        return {
+            "submitted_count": len(submitted_tasks),
+            "failed_count": len(errors),
+            "tasks": submitted_tasks,
+            "errors": errors,
+            "message": f"已批量加入扫描队列 ({len(submitted_tasks)} 个任务)",
+        }
 
     async def submit_task(self, req: PhageScanRunRequest) -> Dict[str, Any]:
         if not req.fasta_path and not (req.fasta_content and req.fasta_content.strip()):

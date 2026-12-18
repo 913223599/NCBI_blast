@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import ContigSelector from '../../annotation/components/ContigSelector.vue'
+import ContigSelector from '../../../../../components/bio/ContigSelector.vue'
 import type {
   StructureBatchRunPayload,
   StructureCapabilities,

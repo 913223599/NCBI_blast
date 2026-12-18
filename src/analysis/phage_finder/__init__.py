@@ -15,13 +15,23 @@ from .model_registry import (
     resolve_model_dir,
     resolve_protein_gate_resources,
 )
-from .types import PhageConfigPathRequest, PhageScanInspectRequest, PhageScanRunRequest
+from .types import (
+    PhageBatchFileItem,
+    PhageConfigPathRequest,
+    PhageScanBatchRunRequest,
+    PhageScanDirectoryRequest,
+    PhageScanInspectRequest,
+    PhageScanRunRequest,
+)
 
 if TYPE_CHECKING:
     from .manager import PhageDiscoveryManager, get_phage_discovery_manager
 
 __all__ = [
     "PhageDiscoveryManager",
+    "PhageBatchFileItem",
+    "PhageScanBatchRunRequest",
+    "PhageScanDirectoryRequest",
     "PhageScanInspectRequest",
     "PhageScanRunRequest",
     "PhageConfigPathRequest",

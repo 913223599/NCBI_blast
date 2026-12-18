@@ -561,6 +561,75 @@ describe('PhageDiscoveryResults 与 PhageOverlayMap 回归测试', () => {
     expect(uniResults.text()).toContain('85.0%')
     expect(uniResults.text()).toContain('head_packaging')
   })
+
+  it('CheckV 成功时在顶部与明细表展示质量结果，失败时展示原因告警横幅', () => {
+    const { task, result } = createTaskAndResult()
+    result.summary.checkv = {
+      status: 'ok',
+      available: true,
+      evaluated_count: 1,
+      matched_count: 1,
+      high_quality_count: 1,
+      primary: {
+        contig_id: 'Phage_001',
+        checkv_quality: 'High-quality',
+        completeness: 98.5,
+        contamination: 0,
+      },
+    }
+    result.regions[0].checkv = {
+      contig_id: 'Phage_001',
+      checkv_quality: 'High-quality',
+      completeness: 98.5,
+      contamination: 0,
+    }
+
+    const okWrapper = mount(PhageDiscoveryResults, {
+      props: {
+        task,
+        result,
+        isLoading: false,
+        overlayData: null,
+        isOverlayLoading: false,
+      },
+    })
+
+    const topBadge = okWrapper.find('[data-testid="phage-checkv-top-badge"]')
+    expect(topBadge.exists()).toBe(true)
+    expect(topBadge.text()).toContain('CheckV')
+    expect(topBadge.text()).toContain('High-quality')
+    expect(topBadge.text()).toContain('98.5%')
+    expect(okWrapper.find('[data-testid="region-checkv-badge"]').text()).toContain('High-quality')
+    expect(okWrapper.find('[data-testid="phage-checkv-status-banner"]').exists()).toBe(false)
+
+    const { task: failTask, result: failResult } = createTaskAndResult()
+    failResult.summary.checkv = {
+      status: 'failed',
+      available: false,
+      reason: 'CheckV 未生成有效 quality_summary.tsv: Error: 80 hmmsearch tasks failed.',
+      evaluated_count: 0,
+      matched_count: 0,
+      high_quality_count: 0,
+      primary: null,
+    }
+
+    const failWrapper = mount(PhageDiscoveryResults, {
+      props: {
+        task: failTask,
+        result: failResult,
+        isLoading: false,
+        overlayData: null,
+        isOverlayLoading: false,
+      },
+    })
+
+    const failBadge = failWrapper.find('[data-testid="phage-checkv-top-badge"]')
+    expect(failBadge.exists()).toBe(true)
+    expect(failBadge.text()).toContain('CheckV')
+    const failBanner = failWrapper.find('[data-testid="phage-checkv-status-banner"]')
+    expect(failBanner.exists()).toBe(true)
+    expect(failBanner.text()).toContain('80 hmmsearch tasks failed')
+  })
 })
 
 

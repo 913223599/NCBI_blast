@@ -52,15 +52,17 @@ def run_checkv_end_to_end(
 
     out_root = Path(out_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
-    # CheckV 内部以未加引号的 shell 命令调用 prodigal-gv，路径含空格会失败；
-    # 因此在 WSL 无空格临时目录中运行，结束后将结果拷回目标目录并清理临时目录。
+    # CheckV 内部以未加引号的 shell 命令调用 prodigal-gv/hmmsearch，输入与数据库路径含空格会失败；
+    # 在 WSL 无空格临时目录中建立数据库软链接并运行，结束后自动清理临时目录。
     stage = f"/tmp/checkv_stage_{os.getpid()}_{int(time.time())}"
     src_q = shlex.quote(to_wsl_path(input_fasta))
     dst_q = shlex.quote(to_wsl_path(out_root))
+    db_q = shlex.quote(db)
     cmd = (
-        f"set -e; mkdir -p {stage}; cp {src_q} {stage}/input.fna; "
-        f"checkv end_to_end {stage}/input.fna {stage}/out -d {shlex.quote(db)} -t {n_threads} --remove_tmp; "
-        f"cp -r {stage}/out/. {dst_q}/; rm -rf {stage}"
+        f"set -e; trap 'rm -rf {stage}' EXIT; mkdir -p {stage}; "
+        f"ln -s {db_q} {stage}/db; cp {src_q} {stage}/input.fna; "
+        f"checkv end_to_end {stage}/input.fna {stage}/out -d {stage}/db -t {n_threads} --remove_tmp; "
+        f"cp -r {stage}/out/. {dst_q}/"
     )
     distro = wsl_get_best_distro() or "Ubuntu"
     t0 = time.perf_counter()
