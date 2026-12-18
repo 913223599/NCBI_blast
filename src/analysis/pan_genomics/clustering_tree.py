@@ -77,28 +77,42 @@ def upgma_hierarchical_clustering(
 
 
 def analyze_receptor_orthology(
-    tail_matrix: Dict[str, Dict[str, float]],
+    tail_matrix: Dict[str, Dict[str, Optional[float]]],
     ani_matrix: Union[Dict[str, Dict[str, float]], Dict[str, Dict[str, Optional[float]]]],
     sample_names: Dict[str, str]
 ) -> Dict[str, Any]:
     """
-    分析受体结合蛋白两两相似度与分子靶点正交分类
+    分析受体结合蛋白两两相似度与分子靶点正交分类。
+
+    当任一菌株未检出可比对受体蛋白（tail_score 为 None）时，归入 unassessed_pairs，
+    绝不将其伪造为 0% 正交互补靶点。
     """
     sample_ids = list(sample_names.keys())
     orthogonal_pairs = []
     divergent_pairs = []
     overlapping_pairs = []
+    unassessed_pairs = []
 
     for i, s1 in enumerate(sample_ids):
         for j, s2 in enumerate(sample_ids):
             if i >= j:
                 continue
 
-            tail_score = tail_matrix.get(s1, {}).get(s2, 0.0)
+            tail_score = tail_matrix.get(s1, {}).get(s2)
             ani_score = ani_matrix.get(s1, {}).get(s2, 0.0)
             pair_name = f"{sample_names[s1]} & {sample_names[s2]}"
 
-            if tail_score >= 75.0:
+            if tail_score is None:
+                unassessed_pairs.append({
+                    "sample1": s1,
+                    "sample2": s2,
+                    "pair": pair_name,
+                    "tail_identity": None,
+                    "ani": ani_score,
+                    "type": "待确认 (Unassessed)",
+                    "desc": "至少一方未检出明确受体结合蛋白 (RBP)，暂不判定受体正交性。"
+                })
+            elif tail_score >= 75.0:
                 overlapping_pairs.append({
                     "sample1": s1,
                     "sample2": s2,
@@ -133,5 +147,6 @@ def analyze_receptor_orthology(
         "orthogonal_pairs": orthogonal_pairs,
         "divergent_pairs": divergent_pairs,
         "overlapping_pairs": overlapping_pairs,
+        "unassessed_pairs": unassessed_pairs,
         "total_evaluated_pairs": len(sample_ids) * (len(sample_ids) - 1) // 2
     }

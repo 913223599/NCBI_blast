@@ -38,7 +38,7 @@ export interface PanGenomicsChordProps {
   sampleNames: Record<string, string>
   visibleSampleIds: string[]
   aniMatrix?: Record<string, Record<string, number | null>>
-  tailMatrix?: Record<string, Record<string, number>>
+  tailMatrix?: Record<string, Record<string, number | null>>
   lifestyles?: Record<string, unknown>[]
   selectedPair?: [string, string] | null
 }

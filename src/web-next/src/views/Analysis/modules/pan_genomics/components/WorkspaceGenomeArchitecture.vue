@@ -42,7 +42,7 @@ const props = defineProps<{
   clusters: OrthologCluster[]
   tailProteins?: PanGenomicsProteinEntry[]
   lysisProteins?: PanGenomicsProteinEntry[]
-  lysisMatrix?: Record<string, Record<string, number>>
+  lysisMatrix?: Record<string, Record<string, number | null>>
   sampleNames: Record<string, string>
   selectedPair: [string, string] | null
 }>()

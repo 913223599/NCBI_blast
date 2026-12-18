@@ -190,3 +190,128 @@ def test_deep_safety_auditor_offline_scans_and_error_tolerance(
     res3 = auditor_no_bin.run_safety_audit(query_faa, work_dir)
     assert res3["safety_passed"] is True
     assert auditor_no_bin.diagnostics["blastp"] == "missing"
+
+
+@pytest.mark.offline
+def test_finalize_marks_completed_before_broadcasting_100(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """阶段 7 必须先原子落库 completed+完整 summary，再广播 progress=100，防止 list_history 抢写空摘要。"""
+    import src.analysis.annotation.pipeline as pipeline_mod
+    from Bio.Seq import Seq
+    from Bio.SeqRecord import SeqRecord
+    from src.analysis.annotation.builtin_annotator import BuiltinAnnotator
+    from src.analysis.annotation.types import FeatureItem
+
+    events: list[str] = []
+
+    def _rec_completed(**kwargs: Any) -> None:
+        assert kwargs["summary"].get("total_length") == 600
+        assert kwargs["summary"].get("cds_count") == 1
+        events.append("mark_completed")
+
+    monkeypatch.setattr(pipeline_mod.annotation_db, "mark_completed", _rec_completed)
+    monkeypatch.setattr(pipeline_mod.annotation_db, "update_progress", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline_mod.broadcaster, "broadcast_sync", lambda *a, **kw: None)
+
+    pipe = pipeline_mod.AnnotationPipeline("ANNO_ORDER_TEST", tmp_path)
+    orig_bp = pipe._broadcast_progress
+
+    def _spy_bp(pct: int, msg: str, err: Any = None) -> None:
+        if pct >= 100:
+            events.append("broadcast_100")
+        orig_bp(pct, msg, err)
+
+    monkeypatch.setattr(pipe, "_broadcast_progress", _spy_bp)
+
+    rec = SeqRecord(Seq("ATGC" * 150), id="contig_1", description="")
+    feat = FeatureItem(
+        id="C1",
+        locus_tag="ANNO_0001",
+        feature_type="CDS",
+        start=1,
+        end=300,
+        strand="+",
+        length_bp=300,
+        product="major capsid protein",
+        source_engine="Pharokka",
+    )
+    helper = BuiltinAnnotator(prefix="ANNO")
+    pipe._finalize_and_persist(
+        records=[rec],
+        records_len_dict={"contig_1": 600},
+        full_seq=str(rec.seq),
+        features=[feat],
+        annotator_helper=helper,
+        safety_audit_res=None,
+    )
+
+    assert events.index("mark_completed") < events.index("broadcast_100")
+
+
+@pytest.mark.offline
+def test_manager_recovers_summary_from_disk_and_guards_active_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """当 DB summary 被竞态清空或残缺时，get_task_result 须从磁盘 summary.json 自愈补全，且 list_history 不抢写活跃任务。"""
+    import json
+    import src.analysis.annotation.manager as manager_mod
+
+    task_id = "ANNO_RECOVER_1"
+    work_dir = tmp_path / task_id
+    work_dir.mkdir(parents=True, exist_ok=True)
+    disk_summary = {
+        "total_length": 60689,
+        "num_contigs": 1,
+        "gc_content": 61.41,
+        "cds_count": 87,
+        "total_features": 87,
+        "annotated_count": 40,
+        "hypothetical_count": 47,
+        "rbp_count": 4,
+        "coding_density_pct": 97.42,
+        "avg_gene_length": 679.6,
+    }
+    (work_dir / "summary.json").write_text(json.dumps(disk_summary), encoding="utf-8")
+    (work_dir / "features.json").write_text(
+        json.dumps([
+            {"id": "1", "locus_tag": "A1", "feature_type": "CDS", "start": 1, "end": 300, "strand": "+", "length_bp": 300, "product": "tail protein", "is_rbp": True},
+            {"id": "2", "locus_tag": "A2", "feature_type": "CDS", "start": 301, "end": 600, "strand": "+", "length_bp": 300, "product": "hypothetical protein", "is_rbp": False},
+        ]),
+        encoding="utf-8",
+    )
+
+    # 1. list_history 遇到正在执行的活跃任务（progress=100, status=running）不得抢写 completed
+    saved_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(manager_mod.annotation_db, "mark_completed", lambda **kw: saved_calls.append(kw))
+    monkeypatch.setattr(manager_mod.annotation_queue, "get_waiting_ids", lambda: [])
+    monkeypatch.setattr(manager_mod.annotation_queue, "_current_task_id", task_id, raising=False)
+    monkeypatch.setattr(
+        manager_mod.annotation_db,
+        "list_tasks",
+        lambda limit=200: [{"task_id": task_id, "status": "running", "progress": 100, "summary": {}}],
+    )
+
+    mgr = manager_mod.AnnotationManager()
+    mgr.results_dir = tmp_path
+    hist = mgr.list_history()
+    assert hist[0]["status"] == "running"
+    assert saved_calls == []
+
+    # 2. get_task_result 遇到残缺 summary（缺少 total_length / gc_content / cds_count）自动从磁盘 summary.json 自愈
+    monkeypatch.setattr(
+        manager_mod.annotation_db,
+        "get_task",
+        lambda tid: {
+            "task_id": tid,
+            "status": "completed",
+            "summary": {"annotated_count": 1, "hypothetical_count": 1},
+            "files": {},
+        },
+    )
+    res = mgr.get_task_result(task_id)
+    assert res is not None
+    assert res["summary"]["total_length"] == 60689
+    assert res["summary"]["gc_content"] == pytest.approx(61.41)
+    assert res["summary"]["coding_density_pct"] == pytest.approx(97.42)
+    assert res["summary"]["avg_gene_length"] == pytest.approx(679.6)
+    assert res["summary"]["cds_count"] == 2
+    assert res["summary"]["rbp_count"] == 1
+    assert saved_calls and saved_calls[-1]["summary"]["total_length"] == 60689
+

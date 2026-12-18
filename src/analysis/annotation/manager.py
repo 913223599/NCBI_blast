@@ -241,14 +241,27 @@ class AnnotationManager:
         """获取注释历史列表并自动纠正完成态任务与权威排队位次"""
         tasks = annotation_db.list_tasks(limit=limit)
         waiting_ids = annotation_queue.get_waiting_ids()
-        
+        active_task_id = getattr(annotation_queue, "_current_task_id", None)
+
         for t in tasks:
             if t.get("status") == "running" and t.get("progress", 0) >= 100:
+                # 正在活跃收尾的任务交由 pipeline._finalize_and_persist 落库，严禁轮询抢写空摘要
+                if t.get("task_id") == active_task_id:
+                    continue
+                disk_summary = self._load_sidecar_json(
+                    self.results_dir / str(t["task_id"]) / "summary.json", "summary.json"
+                )
+                merged_summary = dict(disk_summary) if isinstance(disk_summary, dict) else {}
+                if isinstance(t.get("summary"), dict):
+                    for k, v in t["summary"].items():
+                        if v not in (None, "", {}, []) or k not in merged_summary:
+                            merged_summary[k] = v
                 t["status"] = "completed"
+                t["summary"] = merged_summary
                 try:
                     annotation_db.mark_completed(
                         task_id=t["task_id"],
-                        summary=t.get("summary") or {},
+                        summary=merged_summary,
                         files=t.get("files") or {},
                         safety_audit=t.get("safety_audit"),
                         checkv=t.get("checkv"),
@@ -281,11 +294,16 @@ class AnnotationManager:
     ) -> None:
         ann_cnt = 0
         hypo_cnt = 0
+        cds_cnt = 0
+        rbp_cnt = 0
         cat_dist: Dict[str, int] = {}
         engine_contrib: Dict[str, int] = {}
         for feat in features:
             if feat.get("feature_type") != "CDS":
                 continue
+            cds_cnt += 1
+            if feat.get("is_rbp"):
+                rbp_cnt += 1
             if AnnotationFuser.is_unannotated(feat.get("product")):
                 hypo_cnt += 1
             else:
@@ -294,8 +312,11 @@ class AnnotationManager:
             cat_dist[cat] = cat_dist.get(cat, 0) + 1
             eng = feat.get("source_engine") or "Pharokka"
             engine_contrib[eng] = engine_contrib.get(eng, 0) + 1
+        summary["cds_count"] = cds_cnt
+        summary["total_features"] = len(features)
         summary["annotated_count"] = ann_cnt
         summary["hypothetical_count"] = hypo_cnt
+        summary["rbp_count"] = rbp_cnt
         summary["category_distribution"] = cat_dist
         summary["engine_contributions"] = engine_contrib
         if isinstance(primary_checkv, dict):
@@ -353,7 +374,19 @@ class AnnotationManager:
 
         primary_checkv = checkv_data.get("primary") if isinstance(checkv_data, dict) else None
         summary = task.get("summary")
-        checkv_quality = summary.get("checkv_quality") if isinstance(summary, dict) else None
+        if not isinstance(summary, dict):
+            summary = {}
+            task["summary"] = summary
+
+        # 若 DB 摘要缺失核心基因组指标（例如历史竞态覆盖导致归零），自动从磁盘 summary.json 自愈补全
+        if not summary.get("total_length") or not summary.get("cds_count"):
+            disk_summary = self._load_sidecar_json(task_work_dir / "summary.json", "summary.json")
+            if isinstance(disk_summary, dict):
+                for key, val in disk_summary.items():
+                    if key not in summary or summary.get(key) in (None, "", 0, 0.0, {}, []):
+                        summary[key] = val
+
+        checkv_quality = summary.get("checkv_quality")
         if not checkv_quality and isinstance(primary_checkv, dict):
             checkv_quality = primary_checkv.get("checkv_quality")
         task["checkv_quality"] = checkv_quality

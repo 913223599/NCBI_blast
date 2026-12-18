@@ -20,8 +20,8 @@ import {
 const props = defineProps<{
   lifestyles: PhageLifestyleEntry[]
   armsRaceMatrix?: Record<string, ArmsRaceEntry>
-  tailMatrix?: Record<string, Record<string, number>>
-  lysisMatrix?: Record<string, Record<string, number>>
+  tailMatrix?: Record<string, Record<string, number | null>>
+  lysisMatrix?: Record<string, Record<string, number | null>>
   aniMatrix?: Record<string, Record<string, number | null>>
   clusters?: OrthologCluster[]
   amgGenes?: Array<Record<string, unknown>>
@@ -67,11 +67,15 @@ const pairwiseComparison = computed(() => {
     uniqueCount = union - shared
   }
 
-  // 3. 宿主受体特异性 (Tail Identity)
-  const tailIdent = props.tailMatrix?.[s1]?.[s2] ?? 0
+  // 3. 宿主受体特异性 (Tail Identity) — 显式区分未检出 (null) 与真实低相似度
+  const tailRaw = props.tailMatrix?.[s1]?.[s2]
+  const hasTailScore = typeof tailRaw === 'number' && Number.isFinite(tailRaw)
+  const tailIdent = hasTailScore ? tailRaw : 0
 
   // 4. 裂解系统相似度 (Lysis Identity)
-  const lysisIdent = props.lysisMatrix?.[s1]?.[s2] ?? 100
+  const lysisRaw = props.lysisMatrix?.[s1]?.[s2]
+  const hasLysisScore = typeof lysisRaw === 'number' && Number.isFinite(lysisRaw)
+  const lysisIdent = hasLysisScore ? lysisRaw : 0
 
   // 5. 安全性判定（联合生活史、AMR 与 VFDB）
   const life1 = props.lifestyles?.find(l => l.sample_id === s1)
@@ -99,7 +103,14 @@ const pairwiseComparison = computed(() => {
   let verdictClass = 'verdict-blue'
   let interpretation = '两株噬菌体在基因组距离与功能基因家族上均存在一定分化。'
 
-  if (ani >= 85 && tailIdent < 50) {
+  if (!hasTailScore) {
+    verdict = ani >= 95
+      ? '高度近缘骨架（受体蛋白待确认）'
+      : '受体信息不足（未检出可比对 RBP）'
+    verdictTag = '受体待确认'
+    verdictClass = 'verdict-blue'
+    interpretation = `两株噬菌体全基因组 ANI 为 ${ani.toFixed(1)}%，但至少一方未检出明确受体结合蛋白 (RBP)，暂不判定受体正交性。${bothSafe ? '' : `存在安全提示：${pairRiskSummary}。`}`
+  } else if (ani >= 85 && tailIdent < 50) {
     verdict = bothSafe
       ? '近缘骨架 / 受体正交互补组合 (Genome-conserved / Receptor-divergent)'
       : '受体正交互补组合（含生物安全警示，需改造或复核）'
@@ -122,7 +133,12 @@ const pairwiseComparison = computed(() => {
   let actions: Array<{ categoryLabel: string; text: string; type: 'green' | 'yellow' | 'blue' }> = []
   const confidence = 'High (高置信度)'
 
-  if (ani >= 95 && tailIdent >= 90) {
+  if (!hasTailScore) {
+    actions = [
+      { categoryLabel: '补充鉴定', text: '建议对两株样本执行尾部形态与结构预测，补充定位受体结合蛋白后再评估鸡尾酒互补性', type: 'blue' },
+      { categoryLabel: '表型验证', text: '开展两株样本的体外交叉裂解谱实验确认宿主谱差异', type: 'yellow' }
+    ]
+  } else if (ani >= 95 && tailIdent >= 90) {
     actions = [
       { categoryLabel: '优先建议', text: `优先选择安全评估更优的代表株 [${safeStatus1 === 'safe' ? name1 : name2}] 进行表型验证`, type: 'green' },
       { categoryLabel: '归档监控', text: `另一同源株可作备份，初期无需重复体外实验`, type: 'yellow' },
@@ -153,8 +169,10 @@ const pairwiseComparison = computed(() => {
     s1, s2, name1, name2,
     ani: ani.toFixed(1),
     jaccard: jaccard.toFixed(1),
-    tailIdent: tailIdent.toFixed(1),
-    lysisIdent: lysisIdent.toFixed(1),
+    tailIdent: hasTailScore ? `${tailIdent.toFixed(1)}%` : '未检出 (-)',
+    tailBarPct: hasTailScore ? tailIdent.toFixed(1) : '0',
+    lysisIdent: hasLysisScore ? `${lysisIdent.toFixed(1)}%` : '未检出 (-)',
+    lysisBarPct: hasLysisScore ? lysisIdent.toFixed(1) : '0',
     sharedCount,
     uniqueCount,
     bothSafe,
@@ -308,10 +326,10 @@ const pairwiseComparison = computed(() => {
             <div class="evidence-bar-row">
               <div class="bar-lbl-col">
                 <span class="bar-name">3. 尾部受体结合结构域 (Tail Identity)</span>
-                <span class="bar-num">{{ pairwiseComparison.tailIdent }}%</span>
+                <span class="bar-num">{{ pairwiseComparison.tailIdent }}</span>
               </div>
               <div class="progress-track">
-                <div class="progress-fill bg-amber" :style="{ width: pairwiseComparison.tailIdent + '%' }"></div>
+                <div class="progress-fill bg-amber" :style="{ width: pairwiseComparison.tailBarPct + '%' }"></div>
               </div>
             </div>
 
@@ -319,10 +337,10 @@ const pairwiseComparison = computed(() => {
             <div class="evidence-bar-row">
               <div class="bar-lbl-col">
                 <span class="bar-name">4. 内溶素裂解系统 (Lysis Identity)</span>
-                <span class="bar-num">{{ pairwiseComparison.lysisIdent }}%</span>
+                <span class="bar-num">{{ pairwiseComparison.lysisIdent }}</span>
               </div>
               <div class="progress-track">
-                <div class="progress-fill bg-emerald" :style="{ width: pairwiseComparison.lysisIdent + '%' }"></div>
+                <div class="progress-fill bg-emerald" :style="{ width: pairwiseComparison.lysisBarPct + '%' }"></div>
               </div>
             </div>
           </div>

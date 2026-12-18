@@ -95,15 +95,35 @@ class FunctionalAssigner:
                 parts = line.strip().split("\t")
                 if len(parts) < 7:
                     continue
-                qid, tid, pident, _length, evalue, bitscore, stitle = parts[:7]
+                qid, tid, pident, align_len, evalue, bitscore, stitle = parts[:7]
                 try:
                     pident_val = float(pident)
                 except ValueError:
                     pident_val = 0.0
+                try:
+                    align_val = int(float(align_len))
+                except ValueError:
+                    align_val = 0
+                qlen_val = 0
+                slen_val = 0
+                qcov_val = -1.0
+                if len(parts) >= 10:
+                    try:
+                        qlen_val = int(float(parts[7]))
+                        slen_val = int(float(parts[8]))
+                        qcov_val = float(parts[9])
+                    except ValueError:
+                        qlen_val, slen_val, qcov_val = 0, 0, -1.0
+                scov_val = round(min(100.0, (align_val / slen_val) * 100.0), 1) if (align_val > 0 and slen_val > 0) else -1.0
                 if pident_val >= identity_threshold:
                     hit_item = {
                         "target_id": tid,
                         "identity": pident_val,
+                        "align_len": align_val,
+                        "qlen": qlen_val,
+                        "slen": slen_val,
+                        "qcov": qcov_val,
+                        "scov": scov_val,
                         "evalue": evalue,
                         "bitscore": bitscore,
                         "stitle": stitle,
@@ -138,6 +158,11 @@ class FunctionalAssigner:
                         "target_id": ctid,
                         "asset_id": rbp_meta.get("asset_id", ""),
                         "identity": cand["identity"],
+                        "align_len": cand.get("align_len", 0),
+                        "qlen": cand.get("qlen", 0),
+                        "slen": cand.get("slen", 0),
+                        "qcov": cand.get("qcov", -1.0),
+                        "scov": cand.get("scov", -1.0),
                         "evalue": cand["evalue"],
                         "plddt_mean": rbp_meta.get("plddt_mean", 0.0),
                         "source": rbp_meta.get("source") or "PhaRBP",
@@ -226,6 +251,11 @@ class FunctionalAssigner:
                 "target_id": tid,
                 "asset_id": rbp_meta.get("asset_id", ""),
                 "identity": hit["identity"],
+                "align_len": hit.get("align_len", 0),
+                "qlen": hit.get("qlen", 0),
+                "slen": hit.get("slen", 0),
+                "qcov": hit.get("qcov", -1.0),
+                "scov": hit.get("scov", -1.0),
                 "evalue": hit["evalue"],
                 "plddt_mean": rbp_meta.get("plddt_mean", 0.0),
                 "source": rbp_meta.get("source") or "PhaRBP",
@@ -447,11 +477,12 @@ class FunctionalAssigner:
         short_query = get_short_path_name(str(query_faa.resolve()))
         short_out = get_short_path_name(str(out_tsv.resolve()))
         max_targets = 5 if tool_name == "blastp" else 1
+        outfmt = "6 qseqid sseqid pident length evalue bitscore stitle qlen slen qcovhsp"
         args = [
             "-query", short_query,
             "-db", target_db_name,
             "-out", short_out,
-            "-outfmt", "6 qseqid sseqid pident length evalue bitscore stitle",
+            "-outfmt", outfmt,
             "-evalue", str(evalue_threshold),
             "-max_target_seqs", str(max_targets),
             "-num_threads", str(threads),
@@ -463,7 +494,7 @@ class FunctionalAssigner:
             f"cd {shlex.quote(wsl_db)} && {tool_name} "
             f"-query {shlex.quote(wsl_q)} -db {shlex.quote(target_db_name)} "
             f"-out {shlex.quote(wsl_out)} "
-            f"-outfmt '6 qseqid sseqid pident length evalue bitscore stitle' "
+            f"-outfmt {shlex.quote(outfmt)} "
             f"-evalue {float(evalue_threshold)} -max_target_seqs {max_targets} -num_threads {int(threads)}"
         )
 

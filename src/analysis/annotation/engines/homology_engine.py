@@ -11,6 +11,7 @@ from .base import BaseAnnotationEngine
 from ..types import FeatureItem, AnnotationRunRequest
 from ..functional_assigner import FunctionalAssigner
 from ..fuser import AnnotationFuser
+from ....core.bio_services.rbp_classifier import classify_rbp_candidate
 
 logger = logging.getLogger("analysis.annotation.engines.homology")
 
@@ -92,37 +93,64 @@ class HomologyEngine(BaseAnnotationEngine):
                 or hits_map.get(feat.locus_tag)
                 or (hits_map.get(feat.protein_id) if feat.protein_id else None)
             )
-            if not hit:
-                continue
+            feat_len_aa = int(feat.protein_length_aa or len(feat.translation or "") or (feat.length_bp // 3))
+            rbp_match = hit.get("rbp_match") if isinstance(hit, dict) else None
+            rbp_cls = classify_rbp_candidate(
+                feat.product,
+                length_aa=feat_len_aa,
+                pharbp_hit=rbp_match if isinstance(rbp_match, dict) else None,
+            )
 
-            # 无论该 CDS 此前是否已有功能名称，只要 BLASTP 同源命中 PhaRBP 回标蛋白即附加候选 RBP 标记
-            rbp_match = hit.get("rbp_match")
-            if isinstance(rbp_match, dict):
+            # 1. 先执行常规功能补全（若原本未注释且通过 RBP 门控，也允许用 PhaRBP 描述救活）
+            if isinstance(hit, dict):
+                cand_product = hit.get("product")
+                if cand_product == "Putative receptor-binding protein (PhaRBP)" and not rbp_cls.is_rbp:
+                    cand_product = None
+                if cand_product:
+                    source_name = hit.get("source_db") or "PhageScope"
+                    method_desc = "RPS-BLAST" if "CDD" in source_name or "Pfam" in source_name else "BLASTP"
+                    cand_data = {
+                        "product": cand_product,
+                        "gene_name": hit.get("gene_name"),
+                        "evidence": f"{method_desc} to {hit.get('target_id', 'Reference')} (Identity: {hit.get('identity', 100)}%, E-value: {hit.get('evalue', '1e-5')})",
+                    }
+                    if AnnotationFuser.complement_single_feature(feat, cand_data, engine_name=source_name):
+                        updated_count += 1
+                        # 功能名称更新后重新过一遍统一 RBP 判别门控（如救活成 endolysin 则自动拦截）
+                        rbp_cls = classify_rbp_candidate(
+                            feat.product,
+                            length_aa=feat_len_aa,
+                            pharbp_hit=rbp_match if isinstance(rbp_match, dict) else None,
+                        )
+
+            # 2. 按精修双源门控挂载 RBP 标签（排除内溶素/标尺/颈部假阳性，补齐 baseplate spike 等强证据）
+            if rbp_cls.is_rbp:
                 feat.is_rbp = True
-                feat.rbp_info = dict(rbp_match)
-                if "PhaRBP" not in feat.evidence_sources:
-                    feat.evidence_sources.append("PhaRBP")
-                rbp_note = (
-                    f"[PhaRBP] 同源命中参考 RBP {rbp_match.get('target_id', '')} "
-                    f"(相似度 {rbp_match.get('identity', 0)}%, E={rbp_match.get('evalue', '')}, "
-                    f"编号 {rbp_match.get('asset_id', '')}, pLDDT={rbp_match.get('plddt_mean', 0):.1f})"
+                info_payload: Dict[str, Any] = dict(rbp_match) if isinstance(rbp_match, dict) else {}
+                info_payload.update(
+                    {
+                        "confidence_tier": rbp_cls.confidence_tier,
+                        "role": rbp_cls.role,
+                        "role_weight": rbp_cls.role_weight,
+                        "evidence_source": rbp_cls.evidence_source,
+                    }
                 )
-                if not feat.notes:
-                    feat.notes = rbp_note
-                elif "[PhaRBP]" not in feat.notes:
-                    feat.notes = f"{feat.notes}; {rbp_note}"
+                feat.rbp_info = info_payload
+                if isinstance(rbp_match, dict) and "PhaRBP" not in feat.evidence_sources:
+                    feat.evidence_sources.append("PhaRBP")
+                    rbp_note = (
+                        f"[PhaRBP] 同源命中参考 RBP {rbp_match.get('target_id', '')} "
+                        f"(相似度 {rbp_match.get('identity', 0)}%, E={rbp_match.get('evalue', '')}, "
+                        f"编号 {rbp_match.get('asset_id', '')}, pLDDT={rbp_match.get('plddt_mean', 0):.1f})"
+                    )
+                    if not feat.notes:
+                        feat.notes = rbp_note
+                    elif "[PhaRBP]" not in feat.notes:
+                        feat.notes = f"{feat.notes}; {rbp_note}"
                 rbp_tagged_count += 1
-
-            source_name = hit.get("source_db") or "PhageScope"
-            method_desc = "RPS-BLAST" if "CDD" in source_name or "Pfam" in source_name else "BLASTP"
-            cand_data = {
-                "product": hit.get("product"),
-                "gene_name": hit.get("gene_name"),
-                "evidence": f"{method_desc} to {hit.get('target_id', 'Reference')} (Identity: {hit.get('identity', 100)}%, E-value: {hit.get('evalue', '1e-5')})"
-            }
-
-            if AnnotationFuser.complement_single_feature(feat, cand_data, engine_name=source_name):
-                updated_count += 1
+            else:
+                feat.is_rbp = False
+                feat.rbp_info = None
 
         self.diagnostics["rbp_tagged"] = rbp_tagged_count
         if on_progress:

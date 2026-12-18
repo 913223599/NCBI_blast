@@ -136,7 +136,7 @@ class PanGenomicsResult(BaseModel):
     
     # 2. 宿主识别与尾部模块 (含层次聚类与鸡尾酒配方)
     tail_proteins: List[TailProteinItem]
-    tail_identity_matrix: Dict[str, Dict[str, float]]
+    tail_identity_matrix: Dict[str, Dict[str, Optional[float]]]
     tail_clustering: Optional[Dict[str, Any]] = None
     host_range_prediction: Dict[str, Any]
     
@@ -146,7 +146,7 @@ class PanGenomicsResult(BaseModel):
     
     # 4. 裂解系统 (含各样本真实物理构型与层次聚类)
     lysis_proteins: List[LysisProteinItem]
-    lysis_identity_matrix: Dict[str, Dict[str, float]]
+    lysis_identity_matrix: Dict[str, Dict[str, Optional[float]]]
     lysis_clustering: Optional[Dict[str, Any]] = None
     
     # 5. 代谢重塑与 tRNA

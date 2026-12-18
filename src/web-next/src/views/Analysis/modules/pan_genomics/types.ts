@@ -115,8 +115,8 @@ export interface PanGenomicsAnalysisResult {
   ani_taxonomy_matrix?: Record<string, Record<string, string>>
   ani_metric_type?: string
   ani_clustering?: HierarchicalClusteringResult | null
-  tail_identity_matrix?: Record<string, Record<string, number>>
-  lysis_identity_matrix?: Record<string, Record<string, number>>
+  tail_identity_matrix?: Record<string, Record<string, number | null>>
+  lysis_identity_matrix?: Record<string, Record<string, number | null>>
   clusters: OrthologCluster[]
   lifestyles: PhageLifestyleEntry[]
   arms_race_matrix?: Record<string, ArmsRaceEntry>

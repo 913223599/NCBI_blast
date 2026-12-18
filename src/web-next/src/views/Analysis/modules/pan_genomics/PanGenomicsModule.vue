@@ -58,7 +58,9 @@ const pairSummary = computed(() => {
   const name2 = analysisResult.value.sample_names?.[s2] || s2
 
   const ani = analysisResult.value.ani_matrix?.[s1]?.[s2] ?? 0
-  const tailSim = analysisResult.value.tail_identity_matrix?.[s1]?.[s2] ?? 0
+  const tailRaw = analysisResult.value.tail_identity_matrix?.[s1]?.[s2]
+  const hasTailScore = typeof tailRaw === 'number' && Number.isFinite(tailRaw)
+  const tailSim = hasTailScore ? tailRaw : 0
   const tailDiff = 100 - tailSim
 
   // 1. 全基因组宏观分化
@@ -82,10 +84,13 @@ const pairSummary = computed(() => {
     else functionDivergence = `功能保守 (${jaccard.toFixed(0)}%)`
   }
 
-  // 3. 宿主受体识别分化
+  // 3. 宿主受体识别分化（未检出可比对 RBP 时明确标待确认，绝不伪报 0% 正交）
   let receptorDivergence = '完全一致'
   let receptorClass = ''
-  if (tailDiff >= 50) {
+  if (!hasTailScore) {
+    receptorDivergence = '待确认 (未检出可比对 RBP)'
+    receptorClass = ''
+  } else if (tailDiff >= 50) {
     receptorDivergence = '正交 / 显著分化'
     receptorClass = 'c-amber'
   } else if (tailDiff >= 20) {
@@ -111,7 +116,7 @@ const pairSummary = computed(() => {
     functionDivergence,
     receptorDivergence,
     receptorClass,
-    tailIdent: tailSim.toFixed(0),
+    tailIdent: hasTailScore ? `${tailSim.toFixed(0)}%` : '未检出',
     safetyStatus
   }
 })
@@ -465,7 +470,7 @@ onActivated(() => {
         <div class="context-metrics">
           <span class="c-metric"><strong>全基因组相似度:</strong> {{ pairSummary.genomeDivergence }} (ANI {{ pairSummary.ani }}%)</span>
           <span class="c-metric"><strong>同源基因谱:</strong> {{ pairSummary.functionDivergence }}</span>
-          <span class="c-metric" :class="pairSummary.receptorClass"><strong>受体识别区:</strong> {{ pairSummary.receptorDivergence }} (尾丝相似度 {{ pairSummary.tailIdent }}%)</span>
+          <span class="c-metric" :class="pairSummary.receptorClass"><strong>受体识别区:</strong> {{ pairSummary.receptorDivergence }} (尾丝相似度 {{ pairSummary.tailIdent }})</span>
           <span class="c-metric c-green"><strong>安全性:</strong> {{ pairSummary.safetyStatus }}</span>
         </div>
       </div>

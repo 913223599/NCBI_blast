@@ -73,6 +73,20 @@ const checkvQuality = computed(() => props.task.summary?.checkv_quality || props
 const checkvCompleteness = computed(() => props.task.summary?.checkv_completeness)
 const checkvContamination = computed(() => props.task.summary?.checkv_contamination)
 
+const effectiveCdsTotal = computed(() => {
+  const s = props.task.summary
+  if (!s) return 0
+  if (s.cds_count && s.cds_count > 0) return s.cds_count
+  return (s.annotated_count || 0) + (s.hypothetical_count || 0)
+})
+
+const annotationCoveragePct = computed(() => {
+  const total = effectiveCdsTotal.value
+  if (total <= 0) return 0
+  const annotated = props.task.summary?.annotated_count || 0
+  return Math.min(100, Math.round((annotated / total) * 100))
+})
+
 const antiDefenseList = computed(() => props.task.safety_audit?.anti_defense_systems || [])
 const hostDefenseList = computed(() => props.task.safety_audit?.host_defense_hits || [])
 const borderlineList = computed(() => props.task.safety_audit?.borderline_hits || [])
@@ -314,7 +328,7 @@ const sendArtifact = computed<ArtifactInput>(() => {
         <div class="kpi-label">功能注释覆盖度</div>
         <div class="kpi-value">
           <span class="anno-stat-val">{{ task.summary.annotated_count || 0 }}</span>
-          <span class="unit">/ {{ task.summary.cds_count || 0 }} ({{ Math.round(((task.summary.annotated_count || 0) / Math.max(1, task.summary.cds_count || 1)) * 100) }}%)</span>
+          <span class="unit">/ {{ effectiveCdsTotal }} ({{ annotationCoveragePct }}%)</span>
         </div>
         <div class="kpi-sub">假定/未知蛋白: {{ task.summary.hypothetical_count || 0 }} 个</div>
       </div>

@@ -41,8 +41,8 @@ export interface PopulationLandscapeProps {
   aniMetricType?: string
   aniClustering?: HierarchicalClusteringResult | null
   sampleNames: Record<string, string>
-  tailMatrix?: Record<string, Record<string, number>>
-  lysisMatrix?: Record<string, Record<string, number>>
+  tailMatrix?: Record<string, Record<string, number | null>>
+  lysisMatrix?: Record<string, Record<string, number | null>>
   clusters?: OrthologCluster[]
   lifestyles?: PhageLifestyleEntry[]
   armsRaceMatrix?: Record<string, ArmsRaceEntry>

@@ -605,17 +605,18 @@ class AnnotationPipeline:
         files["features_json"] = str(features_file.resolve())
 
         degraded_suffix = " [已降级运行，请检查 WSL/引擎状态]" if is_degraded else ""
-        self._broadcast_progress(
-            100,
-            f"注释全部完成 (总特征数: {len(features)}, 已知功能: {comprehensive_summary.annotated_count}, "
-            f"未知: {comprehensive_summary.hypothetical_count}){degraded_suffix}",
-        )
+        # 严格先原子落库 completed + 完整 summary，再广播 progress=100，彻底避免轮询抢写空摘要
         annotation_db.mark_completed(
             task_id=self.task_id,
             summary=summary_dict,
             files=files,
             safety_audit=safety_audit_res,
             checkv=checkv_res_dict,
+        )
+        self._broadcast_progress(
+            100,
+            f"注释全部完成 (总特征数: {len(features)}, 已知功能: {comprehensive_summary.annotated_count}, "
+            f"未知: {comprehensive_summary.hypothetical_count}){degraded_suffix}",
         )
         final_res = {
             "task_id": self.task_id,
@@ -769,11 +770,32 @@ class AnnotationPipeline:
             if cancelled := self._check_cancelled("任务已被用户取消"):
                 return cancelled
 
-            # 阶段 5: 全量重算功能分类大类
-            self._broadcast_progress(89, "【阶段 5/5】正在重新梳理并归纳基因功能大类分类...")
+            # 阶段 5: 全量重算功能分类大类，并对全量 CDS 复核统一 RBP 判别（覆盖 Phold 阶段新注释结果）
+            self._broadcast_progress(89, "【阶段 5/5】正在重新梳理并归纳基因功能大类与 RBP 受体蛋白标记...")
+            from ...core.bio_services.rbp_classifier import classify_rbp_candidate
+
             for feat in features:
                 if feat.feature_type == "CDS" or not feat.category:
                     feat.category = AnnotationFuser.infer_category(feat.product, feat.notes)
+                if feat.feature_type == "CDS":
+                    existing_rbp = feat.rbp_info if isinstance(feat.rbp_info, dict) and feat.rbp_info.get("target_id") else None
+                    feat_len_aa = int(feat.protein_length_aa or len(feat.translation or "") or (feat.length_bp // 3))
+                    rbp_cls = classify_rbp_candidate(feat.product, length_aa=feat_len_aa, pharbp_hit=existing_rbp)
+                    if rbp_cls.is_rbp:
+                        feat.is_rbp = True
+                        payload = dict(existing_rbp) if existing_rbp else {}
+                        payload.update(
+                            {
+                                "confidence_tier": rbp_cls.confidence_tier,
+                                "role": rbp_cls.role,
+                                "role_weight": rbp_cls.role_weight,
+                                "evidence_source": rbp_cls.evidence_source,
+                            }
+                        )
+                        feat.rbp_info = payload
+                    else:
+                        feat.is_rbp = False
+                        feat.rbp_info = None
 
             if cancelled := self._check_cancelled("任务已被用户取消"):
                 return cancelled

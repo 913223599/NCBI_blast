@@ -158,7 +158,8 @@ class ParallelOrthologClusterer:
             if abs(len1 - len2) / max(len1, len2) > max_len_diff_ratio:
                 continue
             min_kmers = min(len(kmers_list[i]), len(kmers_list[j]))
-            if min_kmers > 0 and (shared_cnt / min_kmers) < (ident_thresh * 0.3):
+            kmer_floor = max(0.02, (ident_thresh ** 3) * 0.5)
+            if min_kmers > 0 and (shared_cnt / min_kmers) < kmer_floor:
                 continue
             candidate_pairs.append((i, j))
         return candidate_pairs

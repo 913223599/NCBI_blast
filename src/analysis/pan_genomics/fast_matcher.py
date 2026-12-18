@@ -60,17 +60,33 @@ def get_kmers(seq: str, k: int = 3) -> Set[int]:
 
 
 @functools.lru_cache(maxsize=32768)
-def _cached_align_score(seq1: str, seq2: str) -> float:
-    """带 LRU 记忆化缓存的 C 扩展全局对齐得分"""
+def _cached_align_identity(seq1: str, seq2: str) -> float:
+    """
+    带 LRU 记忆化缓存的 C 扩展全局对齐精确一致性 (0.0 ~ 1.0)。
+
+    通过 PairwiseAligner.align(seq1, seq2)[0] 的对齐坐标块统计真实匹配残基数
+    `identities / max(len(seq1), len(seq2))`，避免 gap open/extend 罚分把带连续插入缺失
+    （如尾丝结构域长短差异）的真实同源蛋白相似度人为压低。
+    """
     aligner = get_thread_aligner()
+    max_len = max(len(seq1), len(seq2))
+    if max_len == 0:
+        return 0.0
     try:
-        score = aligner.score(seq1, seq2)
-        return float(score)
+        alignment = next(iter(aligner.align(seq1, seq2)), None)
+        if alignment is None:
+            return 0.0
+        identities = 0
+        blocks_a, blocks_b = alignment.aligned
+        for (a_start, a_end), (b_start, b_end) in zip(blocks_a, blocks_b):
+            seg_a = seq1[a_start:a_end]
+            seg_b = seq2[b_start:b_end]
+            identities += sum(1 for ca, cb in zip(seg_a, seg_b) if ca == cb)
+        return max(0.0, min(1.0, identities / max_len))
     except Exception:
-        # 兜底：快速逐字符比对
         min_l = min(len(seq1), len(seq2))
         matches = sum(1 for a, b in zip(seq1[:min_l], seq2[:min_l]) if a == b)
-        return float(matches)
+        return max(0.0, min(1.0, matches / max_len))
 
 
 def fast_seq_identity(
@@ -115,26 +131,23 @@ def fast_seq_identity(
         min_kmers = min(len(kmers1), len(kmers2))
         if min_kmers > 0:
             kmer_ratio = intersection_cnt / min_kmers
-            # 若共有 3-mer 的比例低于 阈值 * 0.35，理论上无法达到目标同源度
-            kmer_cutoff = max(0.04, ident_thresh * 0.35)
+            # 理论 3-mer 共有期望约 p^3（如 p=0.5 时为 0.125），取 0.5*p^3 作为保守剪枝下界防误杀
+            kmer_cutoff = max(0.02, (ident_thresh ** 3) * 0.5)
             if kmer_ratio < kmer_cutoff:
                 return 0.0
 
-    # 3. 短序列或等长序列直接比对
+    # 3. 等长无移位快速通过捷径（仅做早通过，不做早淘汰，避免 N/C 端 1aa 移位被误杀）
     if len1 == len2:
         matches = sum(1 for a, b in zip(seq1, seq2) if a == b)
         ratio = matches / len1
-        if ratio >= ident_thresh:
+        if ratio >= max(0.9, ident_thresh):
             return ratio
-        if ratio < ident_thresh * 0.7:
-            # 差异过大直接退出
-            return 0.0
 
     if max_len <= 15:
         matches = sum(1 for a, b in zip(seq1, seq2) if a == b)
-        return matches / max_len
+        ratio = matches / max_len
+        return ratio if ratio >= ident_thresh else 0.0
 
-    # 4. 使用 C 扩展 PairwiseAligner 计算全局对齐得分
-    score = _cached_align_score(seq1, seq2)
-    identity = max(0.0, min(1.0, score / max_len))
+    # 4. 使用 C 扩展 PairwiseAligner 计算无 gap 罚分失真的精确序列一致性
+    identity = _cached_align_identity(seq1, seq2)
     return identity if identity >= ident_thresh else 0.0

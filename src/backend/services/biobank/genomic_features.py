@@ -235,33 +235,83 @@ def _extract_rbps_from_annotation(
     anno_row: Mapping[str, Any],
     seq_lookup: Mapping[str, Tuple[str, str]],
 ) -> List[Dict[str, Any]]:
-    """当无结构分析产物时，从注释产物的 ANNO.tsv / ANNO.faa 提取候选 RBP 蛋白。"""
+    """
+    当无结构分析产物时，从注释产物提取候选 RBP 蛋白。
+
+    优先融合 `features.json` 中经过统一门控的 `is_rbp` 标记（含 PhaRBP 专库同源命中），
+    再补充 `ANNO.tsv` 文本关键词提取，并按 locus_tag 去重。
+    """
     if not seq_lookup:
         return []
+    from src.core.bio_services.rbp_classifier import classify_rbp_candidate
+
     files = _safe_json_loads(anno_row.get("files_json"))
     tsv_p = _resolve_existing_path(files.get("tsv"))
     tsv_products = _parse_anno_tsv_products(tsv_p) if tsv_p else {}
 
-    picked: List[Dict[str, Any]] = []
+    picked_map: Dict[str, Dict[str, Any]] = {}
+
+    # 1. 优先吸收 features.json 中已通过精修门控的 is_rbp 蛋白（含 PhaRBP 发现的泛称 tail protein）
+    features_p = _resolve_existing_path(files.get("features_json"))
+    if features_p is not None:
+        try:
+            raw_feats = json.loads(features_p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw_feats = []
+        if isinstance(raw_feats, list):
+            for feat in raw_feats:
+                if not isinstance(feat, dict) or feat.get("feature_type", "CDS") != "CDS":
+                    continue
+                locus = str(feat.get("locus_tag") or feat.get("id") or "").strip()
+                if not locus:
+                    continue
+                seq_aa = str(feat.get("translation") or "").strip()
+                if not seq_aa and locus in seq_lookup:
+                    seq_aa = seq_lookup[locus][1]
+                if len(seq_aa) < MIN_RBP_AA_LENGTH:
+                    continue
+                product = str(feat.get("product") or tsv_products.get(locus) or "").strip()
+                rbp_info = feat.get("rbp_info") if isinstance(feat.get("rbp_info"), dict) else None
+                pharbp_hit = rbp_info if (rbp_info and (rbp_info.get("target_id") or rbp_info.get("asset_id"))) else None
+                cls_res = classify_rbp_candidate(product, length_aa=len(seq_aa), pharbp_hit=pharbp_hit)
+                if not cls_res.is_rbp and not (feat.get("is_rbp") and not cls_res.reason.startswith("命中非 RBP")):
+                    continue
+                is_pharbp = bool(pharbp_hit) or cls_res.evidence_source in ("pharbp_homology", "pharbp_plus_text")
+                picked_map[locus] = {
+                    "locus_tag": locus,
+                    "product": product or "Putative receptor-binding protein",
+                    "role": cls_res.role or "RBP",
+                    "role_weight": max(0.85, float(cls_res.role_weight or 0.85)),
+                    "length_aa": len(seq_aa),
+                    "seq_sha256": hashlib.sha256(seq_aa.encode("utf-8")).hexdigest()[:16],
+                    "seq_aa": seq_aa,
+                    "source": "annotation_pharbp" if is_pharbp else "annotation",
+                }
+
+    # 2. 补充从 ANNO.tsv / ANNO.faa 文本关键词提取（兼容历史无 features.json 记录）
     for locus, (header_desc, seq_aa) in seq_lookup.items():
-        if len(seq_aa) < MIN_RBP_AA_LENGTH:
+        if locus in picked_map or len(seq_aa) < MIN_RBP_AA_LENGTH:
             continue
         product = tsv_products.get(locus) or header_desc
-        role, weight = _classify_rbp_from_text(product)
+        cls_res = classify_rbp_candidate(product, length_aa=len(seq_aa), pharbp_hit=None)
+        if cls_res.is_rbp:
+            role, weight = cls_res.role, cls_res.role_weight
+        else:
+            role, weight = _classify_rbp_from_text(product)
         if not role or weight <= 0.0:
             continue
-        picked.append(
-            {
-                "locus_tag": locus,
-                "product": product,
-                "role": role,
-                "role_weight": weight,
-                "length_aa": len(seq_aa),
-                "seq_sha256": hashlib.sha256(seq_aa.encode("utf-8")).hexdigest()[:16],
-                "seq_aa": seq_aa,
-                "source": "annotation",
-            }
-        )
+        picked_map[locus] = {
+            "locus_tag": locus,
+            "product": product,
+            "role": role,
+            "role_weight": weight,
+            "length_aa": len(seq_aa),
+            "seq_sha256": hashlib.sha256(seq_aa.encode("utf-8")).hexdigest()[:16],
+            "seq_aa": seq_aa,
+            "source": "annotation",
+        }
+
+    picked = list(picked_map.values())
     picked.sort(key=lambda x: (-float(x["role_weight"]), -int(x["length_aa"]), str(x["locus_tag"])))
     return picked[:12]
 

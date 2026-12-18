@@ -322,7 +322,9 @@ class PanGenomicsEngine:
                 # 注释字段可能为 None，统一归一化为空串，避免下游 .lower() 崩溃
                 "notes": f.get("notes") or "",
                 "evidence": f.get("evidence") or "",
-                "evidence_sources": f.get("evidence_sources", [])
+                "evidence_sources": f.get("evidence_sources", []),
+                "is_rbp": bool(f.get("is_rbp", False)),
+                "rbp_info": f.get("rbp_info"),
             })
 
         return {
@@ -419,26 +421,49 @@ class PanGenomicsEngine:
         self,
         sample_data: Dict[str, Dict[str, Any]],
         max_workers: Optional[int] = None
-    ) -> Tuple[List[TailProteinItem], Dict[str, Dict[str, float]]]:
-        """提取并对比尾部受体识别模块 (Tail fiber / Tail spike / RBP)"""
+    ) -> Tuple[List[TailProteinItem], Dict[str, Dict[str, Optional[float]]]]:
+        """
+        提取并对比尾部受体识别模块 (Tail fiber / Tail spike / RBP)。
+
+        算法升级：
+        1. 统一接入 `core.bio_services.rbp_classifier` 判别器与注释 `is_rbp` 标签，
+           使被 PhaRBP 识别的泛称 `tail protein` 纳入受体比对，同时拦截内溶素/标尺/颈部假阳性；
+        2. 采用对称双向最佳匹配均值 (Symmetrical Best-Hit Mean) 计算受体相似度，避免多尾丝中单一保守蛋白掩盖分化；
+        3. 若任一样本未检出任何有效受体蛋白，返回 None 而非伪造 0.0%（避免误报正交鸡尾酒）。
+        """
+        from ...core.bio_services.rbp_classifier import classify_rbp_candidate
+
         tail_list: List[TailProteinItem] = []
-        tail_keywords = [
-            ("Tail Fiber", [r"\btail\s*fib(?:er|re)\b", r"\btailfiber\b", r"\bfib(?:er|re)\s+protein\b"]),
-            ("Tail Spike", [r"\btail\s*spike\b", r"\btailspike\b", r"\bspike\s+protein\b", r"\bbaseplate\s+spike\b", r"\bendosialidase\b", r"\bsialidase\b", r"\bpectate\s+lyase\b", r"\bdepolymerase\b"]),
-            ("RBP", [r"\breceptor[- ]binding\b", r"\brbp\b", r"\badsorption\s+protein\b", r"\bhost\s+range\b", r"\bhost\s+specificity\b", r"\badhesin\b"]),
+        structural_tail_keywords = [
             ("Major Tail", [r"\b(?:major|minor|distal)\s+tail\b", r"\btail\s+tube\b", r"\btail\s+sheath\b", r"\btail\s+protein\b"]),
-            ("Tape Measure", [r"\btape\s+measure\b", r"\btail\s+length\b"])
+            ("Tape Measure", [r"\btape\s+measure\b", r"\btail\s+length\b"]),
         ]
 
         for sid, sinfo in sample_data.items():
             sname = sinfo["sample_name"]
             for f in sinfo["features"]:
-                prod = f["product"].lower()
-                matched_type = None
-                for t_name, pats in tail_keywords:
-                    if any(re.search(p, prod) for p in pats):
-                        matched_type = t_name
-                        break
+                if f.get("feature_type", "CDS") != "CDS":
+                    continue
+                prod = str(f.get("product") or "")
+                seq = str(f.get("translation") or "")
+                len_aa = int(f.get("length_aa") or len(seq))
+
+                # 优先采用统一 RBP 判别器（综合注释 is_rbp/rbp_info 与强 RBP 文本，并受非 RBP 黑名单保护）
+                rbp_info = f.get("rbp_info") if isinstance(f.get("rbp_info"), dict) else None
+                pharbp_hit = rbp_info if (rbp_info and rbp_info.get("target_id")) else None
+                rbp_cls = classify_rbp_candidate(prod, length_aa=len_aa, pharbp_hit=pharbp_hit)
+
+                matched_type: Optional[str] = None
+                if rbp_cls.is_rbp:
+                    matched_type = rbp_cls.role
+                elif f.get("is_rbp") and not rbp_cls.reason.startswith("命中非 RBP"):
+                    matched_type = "RBP"
+                else:
+                    low_prod = prod.lower()
+                    for t_name, pats in structural_tail_keywords:
+                        if any(re.search(p, low_prod) for p in pats):
+                            matched_type = t_name
+                            break
 
                 if matched_type:
                     tail_list.append(TailProteinItem(
@@ -446,42 +471,56 @@ class PanGenomicsEngine:
                         sample_name=sname,
                         gene_id=f.get("id") or f.get("locus_tag") or "GENE",
                         locus_tag=f.get("locus_tag") or f.get("id") or "GENE",
-                        product=f.get("product", "Tail Protein"),
+                        product=prod or "Tail Protein",
                         tail_type=matched_type,
-                        length_aa=f.get("length_aa") or len(f.get("translation", "")),
-                        sequence=f.get("translation", "")
+                        length_aa=len_aa,
+                        sequence=seq,
                     ))
 
-        # 预先提取各尾部蛋白整型 K-mer
         tail_kmers: Dict[int, Set[int]] = {id(t): get_kmers(t.sequence, 3) for t in tail_list}
 
         sample_ids = list(sample_data.keys())
-        identity_matrix: Dict[str, Dict[str, float]] = {s1: {s2: 0.0 for s2 in sample_ids} for s1 in sample_ids}
+        identity_matrix: Dict[str, Dict[str, Optional[float]]] = {s1: {s2: None for s2 in sample_ids} for s1 in sample_ids}
         for s in sample_ids:
             identity_matrix[s][s] = 100.0
 
         pairs = [(sample_ids[i], sample_ids[j]) for i in range(len(sample_ids)) for j in range(i + 1, len(sample_ids))]
 
-        def compute_pair_tail(s1: str, s2: str) -> Tuple[str, str, float]:
-            t_s1 = [t for t in tail_list if t.sample_id == s1 and t.tail_type in ["Tail Fiber", "Tail Spike", "RBP"]]
-            t_s2 = [t for t in tail_list if t.sample_id == s2 and t.tail_type in ["Tail Fiber", "Tail Spike", "RBP"]]
-            if not t_s1 or not t_s2:
-                return s1, s2, 0.0
-
-            best_ident = 0.0
-            for p1 in t_s1:
+        def _best_match_avg(src_list: List[TailProteinItem], dst_list: List[TailProteinItem]) -> float:
+            scores: List[float] = []
+            for p1 in src_list:
+                if not p1.sequence:
+                    continue
                 km1 = tail_kmers.get(id(p1))
-                for p2 in t_s2:
-                    current_cutoff = best_ident / 100.0
+                best = 0.0
+                for p2 in dst_list:
+                    if not p2.sequence:
+                        continue
                     km2 = tail_kmers.get(id(p2))
-                    id_val = fast_seq_identity(p1.sequence, p2.sequence, ident_thresh=current_cutoff, cov_thresh=0.3, kmers1=km1, kmers2=km2) * 100.0
-                    if id_val > best_ident:
-                        best_ident = id_val
-                    if best_ident >= 99.9:
+                    val = fast_seq_identity(
+                        p1.sequence, p2.sequence,
+                        ident_thresh=max(0.0, best / 100.0),
+                        cov_thresh=0.3,
+                        kmers1=km1,
+                        kmers2=km2,
+                    ) * 100.0
+                    if val > best:
+                        best = val
+                    if best >= 99.9:
                         break
-                if best_ident >= 99.9:
-                    break
-            return s1, s2, round(best_ident, 2)
+                scores.append(best)
+            return sum(scores) / len(scores) if scores else 0.0
+
+        def compute_pair_tail(s1: str, s2: str) -> Tuple[str, str, Optional[float]]:
+            t_s1 = [t for t in tail_list if t.sample_id == s1 and t.tail_type in ("Tail Fiber", "Tail Spike", "RBP") and t.sequence]
+            t_s2 = [t for t in tail_list if t.sample_id == s2 and t.tail_type in ("Tail Fiber", "Tail Spike", "RBP") and t.sequence]
+            if not t_s1 or not t_s2:
+                return s1, s2, None
+
+            # 对称双向最佳匹配均值：兼顾双侧多条受体蛋白，避免单一保守尾丝掩盖主受体分化
+            sim_12 = _best_match_avg(t_s1, t_s2)
+            sim_21 = _best_match_avg(t_s2, t_s1)
+            return s1, s2, round((sim_12 + sim_21) / 2.0, 2)
 
         workers = max_workers or self._get_max_workers()
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
@@ -560,7 +599,7 @@ class PanGenomicsEngine:
         self,
         sample_data: Dict[str, Dict[str, Any]],
         max_workers: Optional[int] = None
-    ) -> Tuple[List[LysisProteinItem], Dict[str, Dict[str, float]]]:
+    ) -> Tuple[List[LysisProteinItem], Dict[str, Dict[str, Optional[float]]]]:
         """提取并对比裂解盒 (Endolysin / Holin / Spanin)"""
         lysis_list: List[LysisProteinItem] = []
         lysis_keywords = [
@@ -602,17 +641,21 @@ class PanGenomicsEngine:
         lysis_kmers: Dict[int, Set[int]] = {id(ly): get_kmers(ly.sequence, 3) for ly in lysis_list}
 
         sample_ids = list(sample_data.keys())
-        identity_matrix: Dict[str, Dict[str, float]] = {s1: {s2: 0.0 for s2 in sample_ids} for s1 in sample_ids}
+        identity_matrix: Dict[str, Dict[str, Optional[float]]] = {s1: {s2: None for s2 in sample_ids} for s1 in sample_ids}
         for s in sample_ids:
             identity_matrix[s][s] = 100.0
 
         pairs = [(sample_ids[i], sample_ids[j]) for i in range(len(sample_ids)) for j in range(i + 1, len(sample_ids))]
 
-        def compute_pair_lysis(s1: str, s2: str) -> Tuple[str, str, float]:
-            ly_s1 = [ly for ly in lysis_list if ly.sample_id == s1 and ly.lysis_role == "Endolysin"]
-            ly_s2 = [ly for ly in lysis_list if ly.sample_id == s2 and ly.lysis_role == "Endolysin"]
+        def compute_pair_lysis(s1: str, s2: str) -> Tuple[str, str, Optional[float]]:
+            ly_s1 = [ly for ly in lysis_list if ly.sample_id == s1 and ly.lysis_role == "Endolysin" and ly.sequence]
+            ly_s2 = [ly for ly in lysis_list if ly.sample_id == s2 and ly.lysis_role == "Endolysin" and ly.sequence]
             if not ly_s1 or not ly_s2:
-                return s1, s2, 0.0
+                # 缺失 Endolysin 时回退全裂解盒蛋白（Holin/Spanin），仍无则返回 None 而非伪造 0%
+                ly_s1 = [ly for ly in lysis_list if ly.sample_id == s1 and ly.sequence]
+                ly_s2 = [ly for ly in lysis_list if ly.sample_id == s2 and ly.sequence]
+            if not ly_s1 or not ly_s2:
+                return s1, s2, None
 
             best_ident = 0.0
             for p1 in ly_s1:
@@ -766,7 +809,7 @@ class PanGenomicsEngine:
         lifestyles: List[LifestyleItem],
         host_range_prediction: Dict[str, Any],
         arms_race_matrix: Dict[str, Dict[str, Any]],
-        lysis_matrix: Dict[str, Dict[str, float]],
+        lysis_matrix: Dict[str, Dict[str, Optional[float]]],
         sample_names: Dict[str, str]
     ) -> Dict[str, Any]:
         """多样本比较基因组学规则评估报告"""
