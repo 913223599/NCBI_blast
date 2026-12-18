@@ -62,6 +62,21 @@ export interface BlastHit {
     rawSequence?: string
     /** 序列状态: pending, success, no_hits */
     status?: string
+    /** 本地 PhageScope 2.1 噬菌体分类/宿主/vOTU 富化信息（仅命中本地噬菌体库时存在） */
+    phagescopeIctv?: {
+        ictv_id?: string
+        taxonomy?: string
+        family?: string
+        subfamily?: string
+        genus?: string
+        species?: string
+    } | null
+    phagescopeHost?: string
+    phagescopeVotu?: {
+        votu_id?: string
+        votu_size?: number
+        is_representative?: boolean
+    } | null
 }
 
 export const useBlastStore = defineStore('blast', () => {

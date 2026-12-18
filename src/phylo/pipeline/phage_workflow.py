@@ -54,6 +54,22 @@ from .postprocess import compute_tree_metrics, extract_leaf_names, reroot_midpoi
 logger = logging.getLogger("phylo.phage_workflow")
 
 
+def _get_phagescope_index() -> Optional[Any]:
+    """懒加载本地 PhageScope 2.1 SQLite 索引（无库或旧版无索引时静默返回 None）。"""
+    try:
+        from src.core.bio_services.phagescope_index import PhageScopeIndex
+        from src.workbench.models.tool_config import ToolConfig
+
+        ps_dir = ToolConfig.get_db_dir("phagescope")
+        if not ps_dir:
+            return None
+        idx = PhageScopeIndex(Path(ps_dir))
+        return idx if idx.has_sqlite() else None
+    except Exception as exc:
+        logger.debug("跳过加载 PhageScope 离线索引: %s", exc)
+        return None
+
+
 def _select_publication_layouts(leaf_count: int) -> Tuple[str, ...]:
     """根据真实叶节点数决定自动离线渲染的发表级布局组合。"""
     if leaf_count > 60:
@@ -323,6 +339,53 @@ class PhageTaxonomyWorkflow:
         return ani_result
 
     @staticmethod
+    def _enrich_candidates_from_phagescope(candidates: List[ReferenceCandidate]) -> int:
+        """用本地 PhageScope 2.1 SQLite 为缺失分类/宿主的候选参考噬菌体补齐 ICTV MSL41 元数据。"""
+        idx = _get_phagescope_index()
+        if idx is None or not candidates:
+            return 0
+
+        target_accs = {c.accession for c in candidates if c.role != "query" and c.accession}
+        if not target_accs:
+            return 0
+
+        try:
+            phage_map: Dict[str, Dict[str, Any]] = idx.lookup_phages(target_accs)
+        except Exception as exc:
+            logger.debug("PhageScope 离线分类补全查询失败: %s", exc)
+            return 0
+
+        filled = 0
+        for c in candidates:
+            if c.role == "query":
+                continue
+            meta = phage_map.get(c.accession)
+            if not meta:
+                continue
+            changed = False
+            if not c.genus and meta.get("genus"):
+                c.genus = str(meta["genus"])
+                changed = True
+            if not c.family and meta.get("family"):
+                c.family = str(meta["family"])
+                changed = True
+            if not c.order and meta.get("order"):
+                c.order = str(meta["order"])
+                changed = True
+            if not c.host and meta.get("host"):
+                c.host = str(meta["host"])
+                changed = True
+            if not c.genome_length and meta.get("length"):
+                c.genome_length = int(meta["length"])
+                changed = True
+            if not c.is_ictv_classified and (meta.get("ictv_id") or meta.get("genus") or meta.get("family")):
+                c.is_ictv_classified = True
+                changed = True
+            if changed:
+                filled += 1
+        return filled
+
+    @staticmethod
     def _stage2_curate_and_dereplicate(
         cfg: PhyloJobConfig,
         norm_queries: List[Tuple[str, str]],
@@ -355,6 +418,10 @@ class PhageTaxonomyWorkflow:
                 c.genus = c.genus or h.genus
                 c.family = c.family or h.family
                 c.host = c.host or h.host
+
+        ps_filled = PhageTaxonomyWorkflow._enrich_candidates_from_phagescope(candidates)
+        if ps_filled > 0:
+            log_fn(f"[PhageScope] 离线补全 {ps_filled} 株候选参考的 ICTV 分类与宿主元数据")
 
         ref_dir = job_dir / "step2_references"
         set_runner(curator)

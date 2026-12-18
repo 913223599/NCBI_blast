@@ -22,6 +22,7 @@ class HomologyEngine(BaseAnnotationEngine):
     def __init__(self):
         super().__init__(name="PhageScope Homology")
         self.diagnostics: Dict[str, Any] = {}
+        self.closest_phages: List[Dict[str, Any]] = []
         self.unavailable_reason: Optional[str] = None
 
     async def is_available(self) -> bool:
@@ -75,9 +76,22 @@ class HomologyEngine(BaseAnnotationEngine):
             on_progress=on_progress
         )
 
-        # 保存各数据库连接/命中诊断，便于在流水线摘要与界面中定位"库未连接"问题
+        # 保存各数据库连接/命中诊断与近缘参考噬菌体 (ICTV MSL41 + vOTU)
         self.diagnostics = dict(assigner.diagnostics)
         self.diagnostics["hits_map"] = len(hits_map)
+        total_cds = sum(1 for f in features if f.feature_type == "CDS")
+        self.closest_phages = []
+        for cp in assigner.last_closest_phages:
+            item = dict(cp)
+            if total_cds > 0:
+                item["total_cds"] = total_cds
+                new_shared_pct = round(min(100.0, (int(item.get("shared_cds") or 0) / total_cds) * 100.0), 1)
+                item["shared_pct"] = new_shared_pct
+                if int(item.get("ref_annotated_cds") or 0) <= 0:
+                    item["ref_shared_pct"] = new_shared_pct
+                    mean_id = float(item.get("mean_identity") or 0.0)
+                    item["match_tier"] = "close" if (mean_id >= 60.0 and new_shared_pct >= 25.0) else "distant"
+            self.closest_phages.append(item)
 
         if not hits_map:
             return 0

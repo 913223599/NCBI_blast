@@ -49,6 +49,13 @@ const isAllSelected = computed(
   () => blast.results.length > 0 && selectedRowKeys.value.size === blast.results.length
 )
 
+function formatBlastPhageIctv(hit: BlastHit): string {
+  const ictv = hit.phagescopeIctv
+  if (!ictv) return ''
+  const parts = [ictv.family, ictv.genus, ictv.species].filter((v): v is string => Boolean(v && v.trim()))
+  return parts.length > 0 ? parts.join(' / ') : (ictv.taxonomy || '')
+}
+
 function toggleSelectAllHits(event: Event): void {
   const checked = (event.target as HTMLInputElement).checked
   if (checked) {
@@ -393,6 +400,18 @@ function openNcbi(accession: string): void {
               </div>
               <div class="st">{{ h.genusStrain }}</div>
               <div class="gs">{{ h.geneSource }}</div>
+              <div
+                v-if="h.phagescopeIctv || h.phagescopeHost || h.phagescopeVotu?.votu_id"
+                class="ps-phage-meta"
+                @click.stop
+              >
+                <span class="ps-meta-tag">PhageScope</span>
+                <span v-if="formatBlastPhageIctv(h)" class="ps-meta-item">{{ formatBlastPhageIctv(h) }}</span>
+                <span v-if="h.phagescopeHost" class="ps-meta-item">宿主: {{ h.phagescopeHost }}</span>
+                <span v-if="h.phagescopeVotu?.votu_id" class="ps-meta-item mono">
+                  {{ h.phagescopeVotu.votu_id }}<template v-if="h.phagescopeVotu.votu_size"> ({{ h.phagescopeVotu.votu_size }}株)</template>
+                </span>
+              </div>
               <button v-if="h.csvFile" type="button" class="view-all-link"
                 @click.stop="emit('viewAllHits', h.csvFile, h.queryTitle)">
                 {{ t('blast.res.view_all') }} ({{ h.csvFile ? '更多' : '0' }}) →
@@ -610,6 +629,34 @@ td {
 .detail-cell-neo .gs {
   font-size: 0.75rem;
   color: #64748b;
+}
+
+.ps-phage-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 5px;
+  font-size: 0.72rem;
+  color: #334155;
+}
+
+.ps-meta-tag {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-weight: 700;
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+}
+
+.ps-meta-item {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
 }
 
 .view-all-link {

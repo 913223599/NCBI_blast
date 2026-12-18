@@ -5,7 +5,7 @@ import TaskSampleLinkBadge from '../../../../../components/bio/TaskSampleLinkBad
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
 import type { SampleAnalysisLink } from '../../../../../stores/strain/types'
 import type { ArtifactInput, WorkflowTargetModule } from '../../../../../stores/workflowBus'
-import type { AnnotationTaskItem } from '../types'
+import type { AnnotationTaskItem, ClosestPhageHit } from '../types'
 import { useAnnotationResults } from '../composables/useAnnotationResults'
 
 const hasActivePinia = Boolean(getActivePinia())
@@ -72,6 +72,46 @@ const lifestyleBadgeLabel = computed(() => {
 const checkvQuality = computed(() => props.task.summary?.checkv_quality || props.task.checkv_quality || null)
 const checkvCompleteness = computed(() => props.task.summary?.checkv_completeness)
 const checkvContamination = computed(() => props.task.summary?.checkv_contamination)
+const closestPhages = computed<ClosestPhageHit[]>(() => props.task.summary?.closest_phages || [])
+const showAllClosestPhages = ref(false)
+const displayedClosestPhages = computed<ClosestPhageHit[]>(() =>
+  showAllClosestPhages.value ? closestPhages.value : closestPhages.value.slice(0, 1)
+)
+
+function formatPhageTaxonomy(hit: ClosestPhageHit): string {
+  const levels = [hit.family, hit.subfamily, hit.genus, hit.species].filter((v): v is string => Boolean(v && v.trim()))
+  if (levels.length > 0) return levels.join(' / ')
+  return hit.taxonomy || '暂未分配标准分类'
+}
+
+function resolvePhageMatchTier(hit: ClosestPhageHit): 'close' | 'distant' {
+  if (hit.match_tier === 'close' || hit.match_tier === 'distant') {
+    return hit.match_tier
+  }
+  const refPct =
+    hit.ref_shared_pct !== undefined && hit.ref_shared_pct !== null
+      ? hit.ref_shared_pct
+      : hit.shared_pct
+  return hit.mean_identity >= 60 && refPct >= 25 ? 'close' : 'distant'
+}
+
+const hasClosePhageMatch = computed(() =>
+  closestPhages.value.some((hit) => resolvePhageMatchTier(hit) === 'close')
+)
+
+function normalizeLifestyleTag(raw?: string | null): 'lytic' | 'temperate' | null {
+  const s = (raw || '').trim().toLowerCase()
+  if (!s) return null
+  if (s === 'lytic' || s === 'virulent') return 'lytic'
+  if (s === 'temperate' || s === 'lysogenic') return 'temperate'
+  return null
+}
+
+function isLifestyleConflicting(hit: ClosestPhageHit): boolean {
+  const measured = normalizeLifestyleTag(lifestyleValue.value)
+  const dbPredicted = normalizeLifestyleTag(hit.lifestyle)
+  return Boolean(measured && dbPredicted && measured !== dbPredicted)
+}
 
 const effectiveCdsTotal = computed(() => {
   const s = props.task.summary
@@ -356,6 +396,67 @@ const sendArtifact = computed<ArtifactInput>(() => {
           <span class="eng-name">{{ eng }}</span>
           <span class="eng-cnt">{{ cnt }} 个</span>
         </span>
+      </div>
+    </div>
+
+    <div class="wb-card closest-phage-card" :class="{ 'is-distant-only': !hasClosePhageMatch }" v-if="closestPhages.length > 0">
+      <div class="closest-phage-header">
+        <div class="closest-phage-title">
+          <span>{{ hasClosePhageMatch ? '近缘参考噬菌体与 ICTV 分类（PhageScope）' : '远缘弱同源蛋白线索（PhageScope）' }}</span>
+          <span class="wb-chip" :class="hasClosePhageMatch ? 'info' : 'warn'">
+            {{ hasClosePhageMatch ? `匹配参考 ${closestPhages.length} 株` : '未命中高相似近亲' }}
+          </span>
+        </div>
+        <button
+          v-if="closestPhages.length > 1"
+          type="button"
+          class="wb-btn-outline"
+          @click="showAllClosestPhages = !showAllClosestPhages"
+        >
+          {{ showAllClosestPhages ? '仅看首条' : `展开前 ${closestPhages.length} 株` }}
+        </button>
+      </div>
+      <div class="closest-distant-notice" v-if="!hasClosePhageMatch">
+        本地 PhageScope 未命中高相似近亲（以下仅为远缘蛋白线索，不代表同属或相同宿主，建议用在线 NCBI BLAST 核验）。
+      </div>
+      <div class="closest-phage-list">
+        <div
+          class="closest-phage-row"
+          :class="{ 'is-distant': resolvePhageMatchTier(hit) === 'distant' }"
+          v-for="(hit, idx) in displayedClosestPhages"
+          :key="hit.phage_id"
+        >
+          <div class="closest-phage-main">
+            <span class="closest-rank" :class="{ distant: resolvePhageMatchTier(hit) === 'distant' }">#{{ idx + 1 }}</span>
+            <span class="closest-acc">{{ hit.phage_id }}</span>
+            <span class="wb-chip warn" v-if="resolvePhageMatchTier(hit) === 'distant'">远缘弱同源</span>
+            <span class="wb-chip" v-if="hit.ref_annotated_cds && hit.ref_annotated_cds > 0">
+              共享 {{ hit.shared_cds }} 个注释蛋白（占参考已注释 {{ hit.ref_shared_pct ?? hit.shared_pct }}% · 占本株 {{ hit.total_cds }} CDS {{ hit.shared_pct }}%）
+            </span>
+            <span class="wb-chip" v-else>
+              共享 {{ hit.shared_cds }} / {{ hit.total_cds }} CDS ({{ hit.shared_pct }}%)
+            </span>
+            <span class="wb-chip info">均值一致性 {{ hit.mean_identity }}%</span>
+            <span class="wb-chip" v-if="hit.votu_id">
+              {{ hit.votu_id }}<template v-if="hit.votu_size"> · 同簇 {{ hit.votu_size }} 株</template><template v-if="hit.is_representative"> · 代表株</template>
+            </span>
+          </div>
+          <div class="closest-phage-meta">
+            <span class="closest-meta-item"><strong>ICTV 分类:</strong> {{ formatPhageTaxonomy(hit) }}</span>
+            <span class="closest-meta-item" v-if="hit.host"><strong>参考宿主:</strong> {{ hit.host }}</span>
+            <span class="closest-meta-item" v-if="hit.lifestyle">
+              <strong>库内预测生活史 (PhaTYP):</strong> {{ hit.lifestyle }}
+              <span
+                v-if="isLifestyleConflicting(hit)"
+                class="lifestyle-conflict-note"
+                title="该字段为 PhageScope 数据库基于机器学习（PhaTYP）的批量预测结果，请以顶部基于本基因组溶原标志基因的实检结论为准。"
+              >
+                与本株实检不同，以顶部实检为准
+              </span>
+            </span>
+            <span class="closest-meta-item" v-if="hit.phage_source"><strong>来源库:</strong> {{ hit.phage_source }}</span>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -774,4 +875,19 @@ const sendArtifact = computed<ArtifactInput>(() => {
 .rbp-pill { display: inline-block; margin-right: 6px; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 800; background: #f3e8ff; color: #7e22ce; border: 1px solid #d8b4fe; vertical-align: middle; }
 .rbp-filter-btn { padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 700; border: 1px solid #d8b4fe; background: #faf5ff; color: #7e22ce; cursor: pointer; transition: all 0.15s ease; }
 .rbp-filter-btn.active { background: #7e22ce; color: #ffffff; border-color: #7e22ce; }
+.closest-phage-card { display: flex; flex-direction: column; gap: 10px; }
+.closest-phage-card.is-distant-only { border-color: #fde68a; background: #fffdf5; }
+.closest-phage-header { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.closest-phage-title { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; color: #1e293b; }
+.closest-distant-notice { font-size: 12px; color: #92400e; background: #fffbeb; border: 1px solid #fde68a; border-radius: 6px; padding: 7px 10px; line-height: 1.5; }
+.closest-phage-list { display: flex; flex-direction: column; gap: 8px; }
+.closest-phage-row { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; }
+.closest-phage-row.is-distant { background: #ffffff; border-style: dashed; border-color: #cbd5e1; }
+.closest-phage-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.closest-rank { font-size: 11px; font-weight: 800; color: #2563eb; background: #eff6ff; border: 1px solid #bfdbfe; padding: 1px 6px; border-radius: 4px; }
+.closest-rank.distant { color: #b45309; background: #fffbeb; border-color: #fde68a; }
+.closest-acc { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; font-weight: 700; color: #0f172a; }
+.closest-phage-meta { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: #475569; align-items: center; }
+.closest-meta-item strong { color: #334155; font-weight: 600; }
+.lifestyle-conflict-note { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 4px; font-size: 11px; font-weight: 600; background: #fffbeb; color: #b45309; border: 1px solid #fde68a; }
 </style>

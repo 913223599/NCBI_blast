@@ -114,6 +114,7 @@ class AnnotationSummary(BaseModel):
     checkv_quality: Optional[str] = None
     checkv_completeness: Optional[float] = None
     checkv_contamination: Optional[float] = None
+    closest_phages: List[Dict[str, Any]] = Field(default_factory=list)
     degraded: bool = False
     degradation_reasons: List[str] = Field(default_factory=list)
     pipeline_diagnostics: List[Dict[str, Any]] = Field(default_factory=list)

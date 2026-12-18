@@ -90,15 +90,37 @@ async def get_task_status(task_id: str):
     from ...blast.manager import get_blast_manager
     return get_blast_manager().get_task_status(task_id) or {}
 
+def _get_optional_phagescope_index() -> Optional[Any]:
+    """按需返回本地 PhageScope 2.1 SQLite 索引，无库或旧库时静默返回 None。"""
+    try:
+        from ...core.bio_services.phagescope_index import PhageScopeIndex
+        from ...workbench.models.tool_config import ToolConfig
+
+        ps_dir = ToolConfig.get_db_dir("phagescope")
+        if not ps_dir:
+            return None
+        idx = PhageScopeIndex(Path(ps_dir))
+        return idx if idx.has_sqlite() else None
+    except Exception as exc:
+        logger.debug("跳过 BLAST PhageScope 索引加载: %s", exc)
+        return None
+
+
 @router.get("/api/blast/results/{task_id}")
 async def get_task_results(task_id: str):
     from ...blast.manager import get_blast_manager
     results = get_blast_manager().get_task_results(task_id)
+    ps_idx = _get_optional_phagescope_index()
     for res in results:
         if 'csv_file' in res and os.path.exists(res['csv_file']):
             top_hits = parse_blast_csv(res['csv_file'], limit=50)
             best_hit = select_consensus_hit(top_hits)
             if best_hit:
+                if ps_idx is not None:
+                    try:
+                        best_hit = ps_idx.enrich_blast_hit(best_hit)
+                    except Exception as exc:
+                        logger.debug("BLAST 命中补充 PhageScope 分类失败: %s", exc)
                 res['data'] = [best_hit]
                 if res.get('status') == 'pending':
                     res['status'] = 'completed'

@@ -33,6 +33,20 @@ interface RawBlastHit {
   consensusList?: Array<{ name: string; pct: number }>
   xml_file?: string
   raw_sequence?: string
+  phagescope_ictv?: {
+    ictv_id?: string
+    taxonomy?: string
+    family?: string
+    subfamily?: string
+    genus?: string
+    species?: string
+  } | null
+  phagescope_host?: string
+  phagescope_votu?: {
+    votu_id?: string
+    votu_size?: number
+    is_representative?: boolean
+  } | null
 }
 
 interface RawBlastTaskResult {
@@ -136,7 +150,7 @@ export function useBlastResultHandler() {
       genusStrain: [bestHit.genus, bestHit.strain].filter(Boolean).join(' · ') || '',
       geneSource: bestHit.gene_source || bestHit.gene_type || '',
       seqType: bestHit.seq_type || '',
-      host: bestHit.host || '',
+      host: bestHit.host || bestHit.phagescope_host || '',
       alignLen: bestHit.align_len || '',
       identity: parseFloat(String(bestHit.similarity ?? '')) || 0,
       evalue: String(bestHit.evalue || 'N/A'),
@@ -148,6 +162,9 @@ export function useBlastResultHandler() {
       xmlFile: xmlFile || bestHit.xml_file || '',
       rawSequence: rawSequence || bestHit.raw_sequence || '',
       status: 'success',
+      phagescopeIctv: bestHit.phagescope_ictv || null,
+      phagescopeHost: bestHit.phagescope_host || '',
+      phagescopeVotu: bestHit.phagescope_votu || null,
     }
 
     return hit

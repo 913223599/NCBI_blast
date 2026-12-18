@@ -63,6 +63,7 @@ class AnnotationPipeline:
         self.diagnostics: List[Dict[str, Any]] = []
         self.degradation_reasons: List[str] = []
         self._actual_primary_engine: str = "builtin"
+        self._closest_phages: List[Dict[str, Any]] = []
 
     def cancel(self) -> None:
         self._is_cancelled = True
@@ -260,6 +261,8 @@ class AnnotationPipeline:
                 on_progress=stage2_progress,
             )
             db_diag = homo_eng.diagnostics or {}
+            if homo_eng.closest_phages:
+                self._closest_phages = list(homo_eng.closest_phages)
             db_summary = self._format_homology_db_summary(db_diag)
             rbp_tagged = int(db_diag.get("rbp_tagged") or 0)
             rbp_msg = f"，标注 {rbp_tagged} 个候选 RBP" if rbp_tagged > 0 else ""
@@ -591,6 +594,7 @@ class AnnotationPipeline:
             summary_dict["checkv_completeness"] = primary_cv.get("completeness")
             summary_dict["checkv_contamination"] = primary_cv.get("contamination")
 
+        summary_dict["closest_phages"] = list(getattr(self, "_closest_phages", []) or [])
         summary_dict["degraded"] = is_degraded
         summary_dict["degradation_reasons"] = list(self.degradation_reasons)
         summary_dict["pipeline_diagnostics"] = self.diagnostics

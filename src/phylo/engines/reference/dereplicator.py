@@ -8,7 +8,7 @@ import logging
 import shutil
 import threading
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ...core.fasta_io import iter_fasta_records
 from ...models.errors import PhyloCancelledError
@@ -18,6 +18,22 @@ from ....core.resource_guard import get_safe_cpu_budget
 from ...runtime.tool_registry import get_tool_registry
 
 logger = logging.getLogger("phylo.dereplicator")
+
+
+def _get_phagescope_index() -> Optional[Any]:
+    """懒加载本地 PhageScope 2.1 SQLite 索引（无库或旧版无索引时静默返回 None）。"""
+    try:
+        from src.core.bio_services.phagescope_index import PhageScopeIndex
+        from src.workbench.models.tool_config import ToolConfig
+
+        ps_dir = ToolConfig.get_db_dir("phagescope")
+        if not ps_dir:
+            return None
+        idx = PhageScopeIndex(Path(ps_dir))
+        return idx if idx.has_sqlite() else None
+    except Exception as exc:
+        logger.debug("跳过加载 PhageScope vOTU 索引: %s", exc)
+        return None
 
 
 class PhageDereplicator:
@@ -87,13 +103,49 @@ class PhageDereplicator:
                 seen_genus_rep.add(c.genus)
                 protected.add(acc)
 
+        initial_count = len(genome_paths)
         unprotected = [acc for acc in genome_paths if acc not in protected]
         if len(unprotected) < 3:
             return dict(genome_paths), {
-                "before": len(genome_paths),
-                "after": len(genome_paths),
+                "before": initial_count,
+                "after": initial_count,
                 "removed": 0,
                 "tool": "skipped (<=2 unprotected refs)",
+            }
+
+        # MIUViG vOTU 定义为 95% ANI 物种簇：仅在 pa_threshold <= 0.95 时执行毫秒级物种代表株前置去重
+        votu_removed = 0
+        if pa_threshold <= 0.95:
+            genome_paths, votu_removed = self._pre_dereplicate_by_votu(
+                genome_paths=genome_paths,
+                protected=protected,
+                cand_map=cand_map,
+            )
+            if votu_removed > 0:
+                self._log(
+                    f"[Derep] PhageScope vOTU 物种簇预去重: {initial_count} -> {len(genome_paths)} 条 "
+                    f"(移除 {votu_removed} 株同物种冗余)"
+                )
+                unprotected = [acc for acc in genome_paths if acc not in protected]
+                if len(unprotected) < 3:
+                    return dict(genome_paths), {
+                        "before": initial_count,
+                        "after": len(genome_paths),
+                        "removed": votu_removed,
+                        "tool": "vOTU pre-derep",
+                    }
+
+        def _merge_votu_stats(
+            kept_map: Dict[str, Path], stats: Dict[str, str | int]
+        ) -> Tuple[Dict[str, Path], Dict[str, str | int]]:
+            if votu_removed <= 0:
+                return kept_map, stats
+            after_cnt = int(stats.get("after", len(kept_map)))
+            return kept_map, {
+                "before": initial_count,
+                "after": after_cnt,
+                "removed": max(0, initial_count - after_cnt),
+                "tool": f"vOTU pre-derep + {stats.get('tool', 'derep')}",
             }
 
         # 优先调用官方 WSL dRep CLI
@@ -111,10 +163,10 @@ class PhageDereplicator:
                 threads,
             )
             if res is not None:
-                return res
+                return _merge_votu_stats(res[0], res[1])
 
         # 回退至基于 ANI 矩阵的连通分量去冗余（严格等效 -pa 0.90 主聚类）
-        return self._fallback_ani_cluster(
+        fb_kept, fb_stats = self._fallback_ani_cluster(
             genome_paths,
             protected,
             cand_map,
@@ -122,6 +174,68 @@ class PhageDereplicator:
             min_length,
             ani_matrix,
         )
+        return _merge_votu_stats(fb_kept, fb_stats)
+
+    def _pre_dereplicate_by_votu(
+        self,
+        genome_paths: Dict[str, Path],
+        protected: Set[str],
+        cand_map: Dict[str, ReferenceCandidate],
+    ) -> Tuple[Dict[str, Path], int]:
+        """利用 PhageScope 2.1 的 MIUViG vOTU 表对同物种参考株做前置代表保留，减少后续 dRep/ANI 计算开销。"""
+        idx = _get_phagescope_index()
+        if idx is None or not genome_paths:
+            return dict(genome_paths), 0
+
+        try:
+            votu_map: Dict[str, Dict[str, Any]] = idx.lookup_votu(set(genome_paths.keys()))
+        except Exception as exc:
+            logger.debug("PhageScope vOTU 查询失败，跳过预去重: %s", exc)
+            return dict(genome_paths), 0
+
+        if not votu_map:
+            return dict(genome_paths), 0
+
+        ordered_accs = list(genome_paths.keys())
+        pos_index = {acc: i for i, acc in enumerate(ordered_accs)}
+        clusters: Dict[str, List[str]] = {}
+        for acc in ordered_accs:
+            vmeta = votu_map.get(acc)
+            vid = str(vmeta.get("votu_id") or "").strip() if vmeta else ""
+            if vid:
+                clusters.setdefault(vid, []).append(acc)
+
+        drop_set: Set[str] = set()
+        for members in clusters.values():
+            if len(members) <= 1:
+                continue
+            prot_members = [m for m in members if m in protected]
+            if prot_members:
+                # 同物种簇内已包含查询株/外群/ICTV 属代表，其余非保护成员直接去重
+                for m in members:
+                    if m not in protected:
+                        drop_set.add(m)
+                continue
+
+            # 无受保护成员时，优先保留 vOTU 官方代表株 -> ICTV 已分类株 -> 基因组更长者 -> 靠前顺序
+            def _rank_key(acc: str) -> Tuple[int, int, int, int]:
+                vmeta = votu_map.get(acc) or {}
+                cand = cand_map.get(acc)
+                is_rep = 1 if vmeta.get("is_representative") else 0
+                is_ictv = 1 if (cand and cand.is_ictv_classified) else 0
+                length = int((cand.genome_length if cand else 0) or vmeta.get("length") or 0)
+                return (is_rep, is_ictv, length, -pos_index.get(acc, 0))
+
+            best_acc = max(members, key=_rank_key)
+            for m in members:
+                if m != best_acc:
+                    drop_set.add(m)
+
+        if not drop_set:
+            return dict(genome_paths), 0
+
+        kept = {acc: path for acc, path in genome_paths.items() if acc not in drop_set}
+        return kept, len(drop_set)
 
     def _try_run_drep(
         self,

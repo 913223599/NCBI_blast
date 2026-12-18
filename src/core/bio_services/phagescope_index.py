@@ -18,10 +18,11 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger("core.bio_services.phagescope_index")
 
@@ -799,6 +800,14 @@ class PhageScopeIndex:
         self.sqlite_path = self.phagescope_dir / PHAGESCOPE_SQLITE_NAME
         self.last_backend: str = "none"
 
+    def has_sqlite(self) -> bool:
+        """检查本地 PhageScope SQLite 索引文件是否存在且 schema 版本有效。"""
+        conn = self._open_readonly_sqlite()
+        if conn is None:
+            return False
+        conn.close()
+        return True
+
     def _open_readonly_sqlite(self) -> Optional[sqlite3.Connection]:
         if not self.sqlite_path.exists():
             return None
@@ -826,12 +835,13 @@ class PhageScopeIndex:
                 for batch in _chunked(clean_ids):
                     placeholders = ",".join("?" for _ in batch)
                     rows = conn.execute(
-                        f"SELECT protein_id, product, classification, gene_name, phage_source "
+                        f"SELECT protein_id, phage_id, product, classification, gene_name, phage_source "
                         f"FROM proteins WHERE protein_id IN ({placeholders})",
                         batch,
                     ).fetchall()
-                    for pid, prod, cls_name, gene, source in rows:
+                    for pid, phage_id, prod, cls_name, gene, source in rows:
                         results[str(pid)] = {
+                            "phage_id": str(phage_id) if phage_id else None,
                             "product": str(prod),
                             "category": str(cls_name or "general"),
                             "gene": str(gene) if gene else None,
@@ -946,6 +956,25 @@ class PhageScopeIndex:
                     for r in rows:
                         record = dict(zip(keys, r))
                         results[str(record["phage_id"])] = record
+
+                # 对未精确命中的无版本号 accession (如 NC_049953)，补查常见版本号后缀 (.1/.2/.3)
+                missing_versionless = [pid for pid in clean_ids if pid not in results and "." not in pid]
+                if missing_versionless:
+                    cand_to_orig: Dict[str, str] = {}
+                    for orig in missing_versionless:
+                        for ver in (".1", ".2", ".3"):
+                            cand_to_orig[f"{orig}{ver}"] = orig
+                    for batch in _chunked(sorted(cand_to_orig.keys())):
+                        placeholders = ",".join("?" for _ in batch)
+                        rows = conn.execute(
+                            f"SELECT {cols} FROM phages WHERE phage_id IN ({placeholders})",
+                            batch,
+                        ).fetchall()
+                        for r in rows:
+                            record = dict(zip(keys, r))
+                            orig_key = cand_to_orig.get(str(record["phage_id"]))
+                            if orig_key and orig_key not in results:
+                                results[orig_key] = record
                 self.last_backend = "sqlite"
                 return results
             except sqlite3.Error as exc:
@@ -1029,6 +1058,36 @@ class PhageScopeIndex:
                         "subcluster": str(subc),
                         "cluster": str(clus),
                     }
+
+            missing_versionless = [acc for acc in clean_ids if acc not in results and "." not in acc]
+            if missing_versionless:
+                cand_to_orig: Dict[str, str] = {}
+                for orig in missing_versionless:
+                    for ver in (".1", ".2", ".3"):
+                        cand_to_orig[f"{orig}{ver}"] = orig
+                for batch in _chunked(sorted(cand_to_orig.keys())):
+                    placeholders = ",".join("?" for _ in batch)
+                    rows = conn.execute(
+                        f"SELECT accession, votu_id, phage_id, dataset, length, checkv_quality, "
+                        f"votu_size, is_representative, subcluster, cluster "
+                        f"FROM votu_members WHERE accession IN ({placeholders})",
+                        batch,
+                    ).fetchall()
+                    for acc, votu_id, pid, ds, length, qual, sz, is_rep, subc, clus in rows:
+                        orig_key = cand_to_orig.get(str(acc))
+                        if orig_key and orig_key not in results:
+                            results[orig_key] = {
+                                "accession": str(acc),
+                                "votu_id": str(votu_id),
+                                "phage_id": str(pid),
+                                "dataset": str(ds),
+                                "length": int(length),
+                                "checkv_quality": str(qual),
+                                "votu_size": int(sz),
+                                "is_representative": bool(is_rep),
+                                "subcluster": str(subc),
+                                "cluster": str(clus),
+                            }
             self.last_backend = "sqlite"
             return results
         except sqlite3.Error as exc:
@@ -1036,6 +1095,210 @@ class PhageScopeIndex:
             return {}
         finally:
             conn.close()
+
+    def lookup_protein_phage_ids(self, protein_ids: Set[str]) -> Dict[str, str]:
+        """批量将参考蛋白 ID 映射到所属参考噬菌体 ID（含 TemPhD 命名兜底）。"""
+        clean_ids = sorted({str(pid).strip() for pid in protein_ids if pid and str(pid).strip()})
+        if not clean_ids:
+            return {}
+        mapping: Dict[str, str] = {}
+        conn = self._open_readonly_sqlite()
+        if conn is not None:
+            try:
+                for batch in _chunked(clean_ids):
+                    placeholders = ",".join("?" for _ in batch)
+                    rows = conn.execute(
+                        f"SELECT protein_id, phage_id FROM proteins "
+                        f"WHERE protein_id IN ({placeholders}) AND phage_id != ''",
+                        batch,
+                    ).fetchall()
+                    for pid, phid in rows:
+                        mapping[str(pid)] = str(phid)
+            except sqlite3.Error as exc:
+                logger.debug("查询参考蛋白所属噬菌体 ID 失败: %s", exc)
+            finally:
+                conn.close()
+        # 对未收录于 annotated_protein 的 TemPhD 蛋白 (TemPhD_cluster_<N>_<ORF>) 兜底解析噬菌体 ID
+        temphd_re = re.compile(r"^(TemPhD_cluster_\d+)_\d+$")
+        for pid in clean_ids:
+            if pid not in mapping:
+                m = temphd_re.match(pid)
+                if m:
+                    mapping[pid] = m.group(1)
+        return mapping
+
+    def count_phage_annotated_proteins(self, phage_ids: Set[str]) -> Dict[str, int]:
+        """按 phage_id 批量统计 proteins 表中的已注释参考蛋白总数（走 idx_proteins_phage_id 毫秒级索引）。"""
+        clean_ids = sorted({str(pid).strip() for pid in phage_ids if pid and str(pid).strip()})
+        if not clean_ids:
+            return {}
+        conn = self._open_readonly_sqlite()
+        if conn is None:
+            return {}
+        try:
+            counts: Dict[str, int] = {}
+            for batch in _chunked(clean_ids):
+                placeholders = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"SELECT phage_id, COUNT(*) FROM proteins "
+                    f"WHERE phage_id IN ({placeholders}) GROUP BY phage_id",
+                    batch,
+                ).fetchall()
+                for phid, cnt in rows:
+                    counts[str(phid)] = int(cnt or 0)
+            return counts
+        except sqlite3.Error as exc:
+            logger.debug("统计参考噬菌体已注释蛋白总数失败: %s", exc)
+            return {}
+        finally:
+            conn.close()
+
+    def infer_closest_phages(
+        self,
+        hits_by_query: Mapping[str, Mapping[str, Any]],
+        *,
+        total_cds: int = 0,
+        top_k: int = 3,
+    ) -> List[Dict[str, Any]]:
+        """
+        基于注释阶段 BLASTP 命中，零额外比对耗时聚合 Top-K 近缘参考噬菌体，
+        并联合补齐 50 列 ICTV MSL41 分类、参考宿主、生活史与 MIUViG vOTU 物种簇信息。
+        """
+        if not hits_by_query:
+            return []
+
+        all_tids: Set[str] = set()
+        for hit in hits_by_query.values():
+            raw_alt = hit.get("alt_hits")
+            cands: List[Mapping[str, Any]] = raw_alt if isinstance(raw_alt, list) else [hit]
+            for c in cands:
+                tid = str(c.get("target_id") or "").strip()
+                if tid:
+                    all_tids.add(tid)
+        if not all_tids:
+            return []
+
+        prot_to_phage = self.lookup_protein_phage_ids(all_tids)
+        if not prot_to_phage:
+            return []
+
+        # 每个 (phage_id, qid) 仅保留最高一致性，避免单基因多片段重复计入共享 CDS 数
+        phage_cds_ident: Dict[str, Dict[str, float]] = {}
+        for qid, hit in hits_by_query.items():
+            raw_alt = hit.get("alt_hits")
+            cands_q: List[Mapping[str, Any]] = raw_alt if isinstance(raw_alt, list) else [hit]
+            for c in cands_q:
+                tid = str(c.get("target_id") or "").strip()
+                phid = prot_to_phage.get(tid)
+                if not phid:
+                    continue
+                ident_val = _safe_float(c.get("identity"), 0.0)
+                bucket = phage_cds_ident.setdefault(phid, {})
+                if qid not in bucket or ident_val > bucket[qid]:
+                    bucket[qid] = ident_val
+
+        if not phage_cds_ident:
+            return []
+
+        # 按共享蛋白数 × 均值一致性（即 sum(identities)，类似蛋白层面 AF*AAI）降序排序，
+        # 既兼顾共享基因覆盖度，也避免低一致性远缘蛋白压过高一致性近亲株
+        ranked = sorted(
+            phage_cds_ident.items(),
+            key=lambda kv: (sum(kv[1].values()), len(kv[1])),
+            reverse=True,
+        )[: max(1, int(top_k))]
+
+        top_phage_ids = {phid for phid, _ in ranked}
+        phage_meta_map = self.lookup_phages(top_phage_ids)
+        votu_map = self.lookup_votu(top_phage_ids)
+        ref_prot_counts = self.count_phage_annotated_proteins(top_phage_ids)
+        denom = max(1, int(total_cds) if total_cds > 0 else len(hits_by_query))
+
+        out: List[Dict[str, Any]] = []
+        for phid, cds_scores in ranked:
+            shared = len(cds_scores)
+            mean_id = round(sum(cds_scores.values()) / max(1, shared), 2)
+            shared_pct = round(min(100.0, (shared / denom) * 100.0), 1)
+            ref_annotated_cds = int(ref_prot_counts.get(phid) or 0)
+            ref_shared_pct = (
+                round(min(100.0, (shared / ref_annotated_cds) * 100.0), 1)
+                if ref_annotated_cds > 0
+                else shared_pct
+            )
+            # 方案 A 相关性分档：均值一致性 >= 60% 且参考已注释蛋白覆盖 >= 25% 视为近缘参考，否则标为远缘弱同源线索
+            match_tier = "close" if (mean_id >= 60.0 and ref_shared_pct >= 25.0) else "distant"
+            pmeta = phage_meta_map.get(phid) or {}
+            vmeta = votu_map.get(phid) or {}
+            out.append(
+                {
+                    "phage_id": phid,
+                    "shared_cds": shared,
+                    "total_cds": denom,
+                    "shared_pct": shared_pct,
+                    "ref_annotated_cds": ref_annotated_cds,
+                    "ref_shared_pct": ref_shared_pct,
+                    "match_tier": match_tier,
+                    "mean_identity": mean_id,
+                    "phage_source": pmeta.get("phage_source", ""),
+                    "length": int(pmeta.get("length") or 0),
+                    "taxonomy": pmeta.get("taxonomy", ""),
+                    "ictv_id": pmeta.get("ictv_id", ""),
+                    "realm": pmeta.get("realm", ""),
+                    "family": pmeta.get("family", ""),
+                    "subfamily": pmeta.get("subfamily", ""),
+                    "genus": pmeta.get("genus", ""),
+                    "species": pmeta.get("species", ""),
+                    "host": pmeta.get("host", ""),
+                    "lifestyle": pmeta.get("lifestyle", ""),
+                    "completeness": pmeta.get("completeness", ""),
+                    "votu_id": vmeta.get("votu_id", ""),
+                    "votu_size": int(vmeta.get("votu_size") or 0),
+                    "is_representative": bool(vmeta.get("is_representative", False)),
+                }
+            )
+        return out
+
+    def enrich_blast_hit(self, hit: Dict[str, Any]) -> Dict[str, Any]:
+        """为常规 BLAST 命中条目补充噬菌体 ICTV 分类、参考宿主与 vOTU 信息（非噬菌体命中原样透传）。"""
+        if not isinstance(hit, dict):
+            return hit
+        raw_acc = str(
+            hit.get("acc") or hit.get("accession") or hit.get("subject_id") or hit.get("sseqid") or ""
+        ).strip()
+        if not raw_acc:
+            return hit
+        # 提取类似 ref|NC_049953.1| 中的标准 accession
+        acc = raw_acc.split("|")[1] if "|" in raw_acc and len(raw_acc.split("|")) >= 2 else raw_acc
+        acc = acc.strip()
+        if not acc:
+            return hit
+
+        pmeta = self.lookup_phages({acc}).get(acc)
+        vmeta = self.lookup_votu({acc}).get(acc)
+        if not pmeta and not vmeta:
+            return hit
+
+        enriched = dict(hit)
+        if pmeta:
+            enriched["phagescope_ictv"] = {
+                "ictv_id": pmeta.get("ictv_id", ""),
+                "taxonomy": pmeta.get("taxonomy", ""),
+                "family": pmeta.get("family", ""),
+                "subfamily": pmeta.get("subfamily", ""),
+                "genus": pmeta.get("genus", ""),
+                "species": pmeta.get("species", ""),
+            }
+            if pmeta.get("host"):
+                enriched["phagescope_host"] = pmeta["host"]
+            if pmeta.get("lifestyle"):
+                enriched["phagescope_lifestyle"] = pmeta["lifestyle"]
+        if vmeta:
+            enriched["phagescope_votu"] = {
+                "votu_id": vmeta.get("votu_id", ""),
+                "votu_size": vmeta.get("votu_size", 0),
+                "is_representative": vmeta.get("is_representative", False),
+            }
+        return enriched
 
     def lookup_rbp_by_protein_ids(self, target_ids: Set[str]) -> Dict[str, Dict[str, Any]]:
         """按参考蛋白 ID 批量查询已通过 MD5 回标的 PhaRBP 标签（旧库无此表时安全返回空字典）。"""

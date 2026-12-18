@@ -34,6 +34,7 @@ class FunctionalAssigner:
         self._protein_meta_cache: Optional[Dict[str, Dict[str, str]]] = None
         # 本轮运行的诊断信息（供流水线/界面显示"哪个库连上了、命中多少"）
         self.diagnostics: Dict[str, Any] = {}
+        self.last_closest_phages: list[Dict[str, Any]] = []
 
     def _resolve_bin(self, tool_name: str) -> Optional[str]:
         """解析 BLAST+/RPS-BLAST 可执行文件（配置 -> 内置 -> NCBI 安装目录 -> PATH）"""
@@ -429,8 +430,17 @@ class FunctionalAssigner:
         metadata_map = self._load_metadata_for_ids(target_ids)
         self.diagnostics["phagescope"]["metadata_matched"] = len(metadata_map)
 
-        rbp_map = PhageScopeIndex(self.phagescope_dir).lookup_rbp_by_protein_ids(target_ids)
+        ps_idx = PhageScopeIndex(self.phagescope_dir)
+        rbp_map = ps_idx.lookup_rbp_by_protein_ids(target_ids)
         self.diagnostics["phagescope"]["rbp_matched"] = len(rbp_map)
+
+        # 零额外比对耗时聚合 Top-3 近缘参考噬菌体 (ICTV MSL41 分类 + 参考宿主 + vOTU)
+        try:
+            self.last_closest_phages = ps_idx.infer_closest_phages(hits_map, top_k=3)
+            self.diagnostics["phagescope"]["closest_phages"] = len(self.last_closest_phages)
+        except Exception as exc:
+            logger.debug("聚合近缘参考噬菌体信息跳过: %s", exc)
+            self.last_closest_phages = []
 
         functional_results = self._assemble_phagescope_results(hits_map, metadata_map, rbp_map=rbp_map)
         self.diagnostics.setdefault("phagescope", {})["assigned"] = len(functional_results)

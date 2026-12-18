@@ -49,3 +49,44 @@ PhageScope 2.1 官网公开下载清单包含 325 个文件（全量 91.86 GiB�
   - 实测全表查询耗时：100 条蛋白（50 RefSeq + 50 TemPhD）**0.82 ms**、ICTV MSL41 噬菌体查询 **0.50 ms**、vOTU 查询 **0.44 ms**、安全标记查询 **0.36 ms**；
   - 端到端原生 Windows `blastp`（454 万蛋白库）+ `FunctionalAssigner` SQLite 回填实测 **3.5 秒**一次通过，`inspect_phagescope_status()` 与 `PhageScopeDatabase.get_status()` 均返回 `installed=True`、`needs_upgrade=False`、`version="v2.1（6库+高速索引）"`；
   - 抗突变 PhaRBP 端到端真机实测：对 `NP_040590.1` 人工制造 15 个点突变（相似度 92.19%，直接 MD5 查表为 0 命中），经真实 `HomologyEngine` + `phagescope_rbp` 微型专库扫描，精准检出 `is_rbp=True`、`target_id=NP_040590.1`、`asset_id=PHARP:13712a37...`、`pLDDT=87.38`。
+
+---
+
+## 6. 全量索引表业务联动盘活（`phages` 50 列 ICTV + `votu_members` 132 万物种簇）
+
+将此前已建索引但未接入上层业务的两张核心表全面接通，并保持无库 / 旧版库 100% 静默向后兼容：
+
+1. **底层查询门面扩展**（`src/core/bio_services/phagescope_index.py`）：
+   - `PhageScopeIndex.has_sqlite()`：只读校验 SQLite 文件存在且 schema 版本满足要求；
+   - `lookup_phages()` / `lookup_votu()`：支持无版本号 NCBI accession（如 `NC_052986`）自动回查 `.1/.2/.3` 主键并映射回原始 key；
+   - `lookup_protein_phage_ids()` & `infer_closest_phages()`：零额外 BLASTP 耗时，按蛋白层面加权一致当量（`sum(identity)`，类比 `AF × AAI`）聚合 Top-3 近缘参考噬菌体，并联合 ICTV MSL41 分类、参考宿主、生活史与 MIUViG `vOTU` 物种簇；
+   - `enrich_blast_hit()`：解析 `ref|NC_...|` 等标准 accession，命中本地噬菌体库时补充 `phagescope_ictv`、`phagescope_host`、`phagescope_lifestyle`、`phagescope_votu`，非噬菌体命中原样透传。
+2. **全基因组注释页透出**（`src/analysis/annotation/{types.py,functional_assigner.py,engines/homology_engine.py,pipeline.py}` 与 `src/web-next/src/views/Analysis/modules/annotation/{types.ts,components/AnnotationResults.vue}`）：
+   - `AnnotationSummary.closest_phages` 持久化写入 `summary.json`；
+   - 注释结果页新增「近缘参考噬菌体与 ICTV 分类（PhageScope）」卡片，默认展示 Top-1 共享 CDS 占比、均值一致性、ICTV 分类、参考宿主、生活史与 `vOTU` 规模，多条时支持一键展开前 3 株。
+3. **系统发育树离线分类与 vOTU 前置去重**（`src/phylo/pipeline/phage_workflow.py`、`src/phylo/engines/reference/dereplicator.py`）：
+   - Stage 2 候选参考株自动通过 `PhageTaxonomyWorkflow._enrich_candidates_from_phagescope()` 补齐缺失的 `genus/family/order/host/genome_length` 与 `is_ictv_classified`；
+   - `PhageDereplicator` 在 `pa_threshold <= 0.95` 时执行毫秒级 MIUViG `vOTU` 物种代表株前置去重（硬保护 `query`/`outgroup`/ICTV 属代表，同簇优先保留 `is_representative=True` 株），再交由 `dRep` / `ANI` 回退器收尾。
+4. **常规 BLAST 检索结果富化**（`src/backend/routes/blast.py`）：
+   - `GET /api/blast/results/{task_id}` 自动为命中的本地 PhageScope 噬菌体条目补充 ICTV 分类、参考宿主、生活史与 `vOTU` 簇元数据。
+5. **实测与门禁验证**：
+   - 新增 `tests/test_phagescope_full_utilization.py`（4 项单测含无 mock 的 `ToolConfig` 解析回归）；
+   - 本机实库验证：`BC12_contig_3` 仅耗时 `3.1 ms` 聚出 Top-1 `NC_052986.1`（33/87 CDS, 均值一致性 95.39%, 宿主 `Aeromonas`, `vOTU_0153051`）；系统发育离线 ICTV 补全耗时 `1.0 ms`、`vOTU_0079113` 前置去重 `4 -> 3` 耗时 `1.8 ms`；BLAST 命中富化耗时 `0.9 ms`；
+   - 门禁通过：`ruff check`、`npx pyright -p pyrightconfig.ci.json`、改动全文件 `pyright`、71 项 offline `pytest`、前端 `npm run lint` 与 `npm run build` 全部 0 错通过。
+
+---
+
+## 7. 实测反馈精修：近缘分档（方案 A）、覆盖口径校正、PhaTYP 冲突提示与 BLAST 前端透出
+
+针对实机注释 `BC01-contigs4`（2025 年 GenBank 新株 `PV834959.1`，PhageScope 2.1 未收录）与 `BC01_contig_5`（`NC_052986.1` 同种极近亲，PhageScope 机器预测为 `temperate` 而本基因组实检无溶原核心基因）暴露出的 4 项细节问题完成精修：
+
+1. **相关性分档与弱同源提示（方案 A）**：
+   - `PhageScopeIndex.infer_closest_phages()` 新增 `match_tier`（`mean_identity >= 60%` 且 `ref_shared_pct >= 25%` 判为 `close`，否则判为 `distant`）；
+   - `AnnotationResults.vue` 保留全部 Top-3 线索不隐藏，但在全为 `distant` 时自动切换标题为「远缘弱同源蛋白线索（PhageScope）」并显示黄色提示条，提醒本地未命中高相似近亲、不代表同属或相同宿主、建议用在线 NCBI BLAST 核验（兼容历史旧 `summary.json` 实时推导）。
+2. **修正共享蛋白覆盖率展示口径**：
+   - `PhageScopeIndex.count_phage_annotated_proteins()` 走 `idx_proteins_phage_id`（`1.6 ms`）查出参考株已注释蛋白总数 `ref_annotated_cds`，透出 `ref_shared_pct`；`BC01_contig_5` 命中 `NC_052986.1` 从易误解的 `36.4%` 补全为 `共享 32 个注释蛋白（占参考已注释 94.1% · 占本株 88 CDS 36.4%）`。
+3. **消除生活史冲突误导**：
+   - 前端卡片将库内字段明确标注为 `库内预测生活史 (PhaTYP)`，当与顶部基于本基因组溶原标志基因的实检结果冲突时，自动标注「与本株实检不同，以顶部实检为准」。
+4. **修复 BLAST `acc` 键识别并打通前端渲染**：
+   - `enrich_blast_hit()` 优先读取 `select_consensus_hit()` 输出的 `acc` 键；
+   - `stores/blast.ts`、`useBlastResultHandler.ts` 与 `BlastResultsTable.vue` 接入 `phagescopeIctv` / `phagescopeHost` / `phagescopeVotu`，命中噬菌体时在结果表「详情」列自动渲染分类、宿主与 `vOTU` 标签（非噬菌体命中零干扰）。

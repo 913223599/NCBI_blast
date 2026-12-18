@@ -82,6 +82,32 @@ export interface FeatureItem {
   notes?: string | null;
 }
 
+export interface ClosestPhageHit {
+  phage_id: string;
+  shared_cds: number;
+  total_cds: number;
+  shared_pct: number;
+  ref_annotated_cds?: number;
+  ref_shared_pct?: number;
+  match_tier?: 'close' | 'distant';
+  mean_identity: number;
+  phage_source?: string;
+  length?: number;
+  taxonomy?: string;
+  ictv_id?: string;
+  realm?: string;
+  family?: string;
+  subfamily?: string;
+  genus?: string;
+  species?: string;
+  host?: string;
+  lifestyle?: string;
+  completeness?: string;
+  votu_id?: string;
+  votu_size?: number;
+  is_representative?: boolean;
+}
+
 export interface AnnotationSummary {
   total_length: number;
   num_contigs: number;
@@ -113,6 +139,7 @@ export interface AnnotationSummary {
   degraded?: boolean;
   degradation_reasons?: string[];
   pipeline_diagnostics?: Array<{ stage: string; status: string; detail: string }>;
+  closest_phages?: ClosestPhageHit[];
 }
 
 export interface SafetyHitItem {
