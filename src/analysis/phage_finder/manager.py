@@ -12,13 +12,15 @@ import json
 import logging
 import secrets
 import shutil
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from starlette.concurrency import run_in_threadpool
 
+from ...core.bio_runtime.gpu_lease import acquire_gpu_owner, register_gpu_owner, release_gpu_owner
 from ...core.bio_services.checkv_service import run_checkv_quality
 from ...core.broadcaster import broadcaster
 from ...phage_discovery.inference.protein_gate import evaluate_regions_with_protein_gate
@@ -83,6 +85,138 @@ class PhageDiscoveryManager:
         self.db = phage_discovery_db
         self.queue = phage_discovery_queue
         self.queue.set_executor(self.execute_pipeline_task)
+        self._model_cache_lock = threading.RLock()
+        self._cached_model_key: Optional[Tuple[Any, ...]] = None
+        self._cached_scanner: Any = None
+        self._cached_judge_bundle: Optional[Dict[str, Any]] = None
+        register_gpu_owner("phage_discovery", self.release_cached_models)
+
+    def release_cached_models(self) -> None:
+        """卸载队列保活缓存的 DNA 底座与 UnifiedJudge 模型并释放显存。"""
+        with self._model_cache_lock:
+            had_cache = (
+                self._cached_scanner is not None
+                or self._cached_judge_bundle is not None
+                or self._cached_model_key is not None
+            )
+            self._cached_scanner = None
+            self._cached_judge_bundle = None
+            self._cached_model_key = None
+        if had_cache:
+            logger.info("已卸载前噬菌体扫描常驻模型权重并回收 GPU 显存")
+            release_gpu_memory()
+
+    def _has_queued_followup(self) -> bool:
+        try:
+            if getattr(self.queue, "is_paused", False):
+                return False
+            snap = self.queue.get_queue_snapshot()
+            return int(snap.get("queued_count") or 0) > 0
+        except Exception:
+            return False
+
+    def _acquire_runtime_models(
+        self,
+        *,
+        model_info: Dict[str, Any],
+        resolved_dev: str,
+        workers: int,
+        blast_db_path: Optional[Path],
+        blastp_bin: str,
+        seed_thr: float,
+        ext_thr: float,
+        sub_thr: float,
+        merge_gap: int,
+        min_len: int,
+        plateau_min_w: int,
+        plateau_sec_thr: Optional[float],
+    ) -> Tuple[Any, Optional[Dict[str, Any]], bool]:
+        """按队列保活策略加载或复用显存中的 DNA 底座与 UnifiedJudge 权重。"""
+        if resolved_dev == "cuda":
+            acquire_gpu_owner("phage_discovery")
+
+        use_unified = bool(model_info.get("has_unified_judge"))
+        uni_root_raw = str(model_info.get("unified_models_root") or "").strip()
+        uni_root = (
+            Path(uni_root_raw)
+            if uni_root_raw
+            else (Path(str(model_info["unified_judge_dir"])).parent if use_unified else None)
+        )
+        # 仅在真实模型类未被单测 monkeypatch 时启用常驻缓存，避免干扰隔离单测
+        can_cache = GenomeScanner is None and load_judge_ensemble_bundle is None
+        cache_key = (
+            str(model_info["path"]),
+            str(uni_root) if uni_root is not None else "",
+            resolved_dev,
+            str(blast_db_path) if blast_db_path is not None else "",
+            blastp_bin,
+        )
+
+        if can_cache:
+            with self._model_cache_lock:
+                if (
+                    self._cached_model_key == cache_key
+                    and self._cached_scanner is not None
+                    and (not use_unified or self._cached_judge_bundle is not None)
+                ):
+                    scanner = self._cached_scanner
+                    # 刷新本次任务解码阈值与并发参数
+                    for attr, val in (
+                        ("workers", workers),
+                        ("seed_threshold", seed_thr),
+                        ("extend_threshold", ext_thr),
+                        ("sub_threshold", sub_thr),
+                        ("merge_gap_bp", merge_gap),
+                        ("min_region_bp", min_len),
+                        ("plateau_min_windows", plateau_min_w),
+                        ("plateau_second_threshold", plateau_sec_thr),
+                    ):
+                        if hasattr(scanner, attr):
+                            setattr(scanner, attr, val)
+                    return scanner, self._cached_judge_bundle, True
+
+        scanner_cls = GenomeScanner
+        if scanner_cls is None:
+            from ...phage_discovery.inference.scanner import GenomeScanner as _RealGenomeScanner
+
+            scanner_cls = _RealGenomeScanner
+
+        scanner = scanner_cls.from_model_dir(
+            Path(str(model_info["path"])),
+            blast_db=blast_db_path,
+            blastp_bin=blastp_bin,
+            workers=workers,
+            device=resolved_dev,
+            seed_threshold=seed_thr,
+            extend_threshold=ext_thr,
+            sub_threshold=sub_thr,
+            merge_gap_bp=merge_gap,
+            min_region_bp=min_len,
+            plateau_min_windows=plateau_min_w,
+            plateau_second_threshold=plateau_sec_thr,
+        )
+
+        judge_bundle: Optional[Dict[str, Any]] = None
+        if use_unified and uni_root is not None:
+            load_bundle_fn = load_judge_ensemble_bundle
+            if load_bundle_fn is None:
+                from ...phage_discovery.inference.judge_region_refiner import (
+                    load_judge_ensemble_bundle as _real_load_judge_ensemble_bundle,
+                )
+
+                load_bundle_fn = _real_load_judge_ensemble_bundle
+            judge_bundle = load_bundle_fn(
+                uni_root,
+                device=resolved_dev,
+                prefer_unified=True,
+            )
+
+        if can_cache:
+            with self._model_cache_lock:
+                self._cached_model_key = cache_key
+                self._cached_scanner = scanner
+                self._cached_judge_bundle = judge_bundle
+        return scanner, judge_bundle, False
 
     async def initialize_queue_worker(self) -> None:
         await self.queue.start()
@@ -447,26 +581,26 @@ class PhageDiscoveryManager:
             judge_bundle: Optional[Dict[str, Any]] = None
             upm: Any = None
             try:
-                scanner_cls = GenomeScanner
-                if scanner_cls is None:
-                    from ...phage_discovery.inference.scanner import GenomeScanner as _RealGenomeScanner
-
-                    scanner_cls = _RealGenomeScanner
-
-                scanner = scanner_cls.from_model_dir(
-                    Path(str(model_info["path"])),
-                    blast_db=blast_db_path,
-                    blastp_bin=blastp_bin,
+                scanner, judge_bundle, reused_cached = self._acquire_runtime_models(
+                    model_info=model_info,
+                    resolved_dev=resolved_dev,
                     workers=workers,
-                    device=resolved_dev,
-                    seed_threshold=seed_thr,
-                    extend_threshold=ext_thr,
-                    sub_threshold=sub_thr,
-                    merge_gap_bp=merge_gap,
-                    min_region_bp=min_len,
-                    plateau_min_windows=plateau_min_w,
-                    plateau_second_threshold=plateau_sec_thr,
+                    blast_db_path=blast_db_path,
+                    blastp_bin=blastp_bin,
+                    seed_thr=seed_thr,
+                    ext_thr=ext_thr,
+                    sub_thr=sub_thr,
+                    merge_gap=merge_gap,
+                    min_len=min_len,
+                    plateau_min_w=plateau_min_w,
+                    plateau_sec_thr=plateau_sec_thr,
                 )
+                if reused_cached:
+                    emit_progress(
+                        28,
+                        f"已复用显存常驻 {model_disp} 权重，直接启动扫描...",
+                        f"[INFO] 队列保活命中：跳过模型冷加载 ({model_disp})",
+                    )
 
                 if self.queue.is_cancelled(task_id):
                     raise InterruptedError("任务已被用户中止")
@@ -476,14 +610,6 @@ class PhageDiscoveryManager:
                 unified_routing_stats: Optional[Dict[str, Any]] = None
 
                 if use_unified:
-                    load_bundle_fn = load_judge_ensemble_bundle
-                    if load_bundle_fn is None:
-                        from ...phage_discovery.inference.judge_region_refiner import (
-                            load_judge_ensemble_bundle as _real_load_judge_ensemble_bundle,
-                        )
-
-                        load_bundle_fn = _real_load_judge_ensemble_bundle
-
                     scan_result_cls = ScanResult
                     if scan_result_cls is None:
                         from ...phage_discovery.inference.scanner import ScanResult as _RealScanResult
@@ -498,13 +624,6 @@ class PhageDiscoveryManager:
 
                         unified_model_cls = _RealUnifiedPhageModel
 
-                    uni_root_raw = str(model_info.get("unified_models_root") or "").strip()
-                    uni_root = Path(uni_root_raw) if uni_root_raw else Path(str(model_info["unified_judge_dir"])).parent
-                    judge_bundle = load_bundle_fn(
-                        uni_root,
-                        device=resolved_dev,
-                        prefer_unified=True,
-                    )
                     upm = unified_model_cls(dna_scanner=scanner, judge_bundle=judge_bundle)
                     staged_fa_raw = context.get("staged_fasta_path")
                     staged_fa = Path(str(staged_fa_raw)) if staged_fa_raw else None
@@ -646,20 +765,30 @@ class PhageDiscoveryManager:
                 self._run_checkv_for_export(out_dir, req, exported, workers, emit_progress)
 
                 elapsed = round(time.perf_counter() - t0, 2)
+                keep_warm = self._has_queued_followup()
                 emit_progress(
                     96,
-                    "结果文件已全部落盘，正在释放显存并刷新工作台视图...",
+                    (
+                        "结果文件已全部落盘，队列仍有待测任务，保留显存权重加速下一项..."
+                        if keep_warm
+                        else "结果文件已全部落盘，正在释放显存并刷新工作台视图..."
+                    ),
                     f"[STEP 5/5] 全部产物已保存至 {exported['files'].get('folder', '')} (总耗时 {elapsed}s)",
                 )
                 return exported
             finally:
                 if upm is not None:
                     del upm
-                if judge_bundle is not None:
-                    del judge_bundle
-                if scanner is not None:
-                    del scanner
-                release_gpu_memory()
+                if self._has_queued_followup():
+                    # 队列仍有排队任务：仅清 PyTorch 中间缓存，保留权重加速下一个文件
+                    release_gpu_memory()
+                else:
+                    if judge_bundle is not None:
+                        del judge_bundle
+                    if scanner is not None:
+                        del scanner
+                    release_gpu_owner("phage_discovery")
+                    release_gpu_memory()
 
         try:
             exported = await run_in_threadpool(run_blocking)

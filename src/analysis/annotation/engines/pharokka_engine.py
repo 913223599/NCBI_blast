@@ -6,8 +6,9 @@ Pharokka 噬菌体专用全特征注释引擎 (PharokkaEngine)
 import asyncio
 import logging
 import shlex
+import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Callable
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from Bio import SeqIO
 
 from .base import BaseAnnotationEngine
@@ -16,6 +17,9 @@ from ..builtin_annotator import BuiltinAnnotator
 from ....core.bio_db_markers import PHAROKKA_DB_MARKERS, find_missing_markers
 
 logger = logging.getLogger("analysis.annotation.engines.pharokka")
+
+_PHAROKKA_AVAIL_TTL_SEC = 300.0
+_pharokka_avail_cache: Dict[str, Any] = {"ts": 0.0, "ok": False, "db_key": ""}
 
 
 def _build_pharokka_cmd(
@@ -57,6 +61,17 @@ class PharokkaEngine(BaseAnnotationEngine):
         from ....workbench.models.tool_config import ToolConfig
 
         db_dir = ToolConfig.get_db_dir("pharokka_db", required_files=PHAROKKA_DB_MARKERS)
+        now = time.monotonic()
+        db_key = str(db_dir)
+        if (
+            _pharokka_avail_cache.get("ok")
+            and _pharokka_avail_cache.get("db_key") == db_key
+            and (now - float(_pharokka_avail_cache.get("ts") or 0.0)) < _PHAROKKA_AVAIL_TTL_SEC
+            and db_dir.exists()
+        ):
+            self.unavailable_reason = None
+            return True
+
         if not (db_dir.exists() and any(db_dir.iterdir())):
             self.unavailable_reason = f"Pharokka 数据库未就绪: {db_dir}"
             logger.warning(self.unavailable_reason)
@@ -82,6 +97,8 @@ class PharokkaEngine(BaseAnnotationEngine):
         if not available:
             self.unavailable_reason = "WSL 中未安装 pharokka.py，请先运行 scripts/setup_pharokka.sh"
             logger.warning(self.unavailable_reason)
+        else:
+            _pharokka_avail_cache.update({"ts": time.monotonic(), "ok": True, "db_key": db_key})
         return available
 
     async def run(

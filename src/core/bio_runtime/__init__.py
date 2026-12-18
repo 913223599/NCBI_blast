@@ -7,6 +7,7 @@ NCBI Bio-Station 公共生信运行时底座 (src.core.bio_runtime)
 """
 from __future__ import annotations
 
+from . import gpu_lease
 from .blast_runner import prepare_short_db_target, run_blast_cli
 from .category_classifier import (
     CATEGORY_RULES,
@@ -98,6 +99,7 @@ __all__ = [
     "clean_product_text",
     "clear_core_phrog_catalog_cache",
     "get_core_phrog_catalog",
+    "gpu_lease",
     "infer_category",
     "is_generic_hypothetical",
     "is_unannotated",

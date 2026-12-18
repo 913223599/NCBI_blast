@@ -16,6 +16,7 @@ from ...core.broadcaster import broadcaster
 from ...core.serial_queue import BasePausableSerialQueue
 from ...core.task_db import release_gpu_memory
 from .db import annotation_db
+from .engines.phold_worker_client import release_phold_gpu_worker
 
 logger = logging.getLogger("analysis.annotation.queue")
 
@@ -111,6 +112,16 @@ class AnnotationQueue(BasePausableSerialQueue):
 
     async def _after_dispatch(self, task_id: str) -> None:
         logger.info("[QUEUE] Task %s lifecycle finished.", task_id)
+        if self.get_queue_size() == 0 or self._paused:
+            release_phold_gpu_worker("queue_empty" if self.get_queue_size() == 0 else "queue_paused")
+
+    def pause(self) -> None:
+        super().pause()
+        release_phold_gpu_worker("queue_paused")
+
+    async def stop_workers(self) -> None:
+        await super().stop_workers()
+        release_phold_gpu_worker("worker_stopped")
 
     def remove_task_from_queue(self, task_id: str) -> bool:
         """从等待队列或数据库残留排队状态中移除指定任务并通知前端。"""

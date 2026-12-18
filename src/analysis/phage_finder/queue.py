@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Optional
 
+from ...core.bio_runtime.gpu_lease import release_gpu_owner
 from ...core.broadcaster import broadcaster
 from ...core.serial_queue import BaseAsyncTaskQueue
 from ...core.task_db import release_gpu_memory
@@ -50,6 +51,10 @@ class PhageDiscoveryQueue(BaseAsyncTaskQueue):
             {"task_id": task_id, "progress": 2, "message": "正在调度计算引擎启动扫描...", "status": "running"},
         )
         await self._broadcast_snapshot()
+
+    def pause(self) -> None:
+        super().pause()
+        release_gpu_owner("phage_discovery")
 
 
 phage_discovery_queue = PhageDiscoveryQueue(max_workers=1)
