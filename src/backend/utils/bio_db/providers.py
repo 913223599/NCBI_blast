@@ -26,6 +26,7 @@ from ....core.bio_db_markers import (
     find_missing_markers,
 )
 from ....core.bio_services.checkv_service import locate_checkv_db
+from ....core.bio_services.phagescope_index import PHAGESCOPE_RELEASE, inspect_phagescope_status
 from ....core.http_guard import validate_http_url
 from ....utils.archive_guard import TarReadMode, safe_extract_tar
 from ....workbench.models.tool_config import ToolConfig
@@ -436,12 +437,23 @@ class Ncbi16SDatabase(BioDatabase):
 
 
 class PhageScopeDatabase(BioDatabase):
-    """PhageScope 噬菌体高精度注释库专用管理器。"""
+    """PhageScope 2.1 噬菌体高精度注释库专用管理器（含旧版升级探测与增量补全）。"""
 
     def get_status(self) -> Dict[str, Any]:
-        is_indexed = (self.base_dir / "phagescope_proteins.psq").exists()
+        ps_info = inspect_phagescope_status(self.base_dir)
+        is_indexed = bool(ps_info["installed"])
         status = super().get_status()
-        status.update({"installed": is_indexed, "path": str(self.base_dir) if is_indexed else None})
+        status.update(
+            {
+                "installed": is_indexed,
+                "path": str(self.base_dir) if is_indexed else None,
+                "version": ps_info["display_version"] if is_indexed else status.get("version", f"v{PHAGESCOPE_RELEASE}"),
+                "needs_upgrade": bool(ps_info["needs_upgrade"]),
+                "upgrade_hint": ps_info["upgrade_hint"],
+                "missing_components": ps_info["missing_components"],
+                "schema_version": ps_info["schema_version"],
+            }
+        )
         return status
 
     async def update_database(
@@ -455,18 +467,18 @@ class PhageScopeDatabase(BioDatabase):
             if not script_path.exists():
                 raise FileNotFoundError(f"缺少 PhageScope 部署脚本: {script_path}")
 
-            self._emit_progress(progress_cb, 10, "正在启动 PhageScope 在线同步脚本...")
+            self._emit_progress(progress_cb, 8, "正在启动 PhageScope 2.1 增量同步与索引构建...")
             rc, tail = await run_subprocess_with_progress(
                 [sys.executable, str(script_path)],
                 cwd=str(ToolConfig.PROJECT_ROOT),
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
-                start_pct=12,
+                start_pct=10,
                 end_pct=96,
-                stage_label="同步 PhageScope 库",
+                stage_label="同步 PhageScope 2.1 库",
             )
             if rc == 0:
-                self._update_registry_version(f"v1.0-{datetime.now().strftime('%Y-%m')}")
+                self._update_registry_version(f"v{PHAGESCOPE_RELEASE}-{datetime.now().strftime('%Y-%m')}")
                 self.invalidate_dir_info_cache()
                 return True
             self.last_error = tail.strip() or f"脚本退出码异常: {rc}"

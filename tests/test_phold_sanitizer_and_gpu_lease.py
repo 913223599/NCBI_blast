@@ -217,3 +217,213 @@ def test_annotation_queue_keeps_phold_warm_while_queued_and_releases_when_empty(
     assert "paused" in release_calls[1]
     q.resume()
     q._queue = []
+
+
+def test_annotation_queue_keepalive_predicate_states() -> None:
+    from src.analysis.annotation.queue import AnnotationQueue
+
+    q = AnnotationQueue()
+    old_queue = q._queue
+    old_current = q._current_task_id
+    old_paused = q._paused
+    try:
+        q._queue = []
+        q._current_task_id = None
+        q._paused = False
+        assert q.is_active_for_gpu_keepalive() is False
+
+        q._current_task_id = "ANNO_RUNNING"
+        assert q.is_active_for_gpu_keepalive() is True
+
+        q._current_task_id = None
+        q._queue = [{"task_id": "ANNO_WAITING"}]
+        assert q.is_active_for_gpu_keepalive() is True
+
+        q._paused = True
+        assert q.is_active_for_gpu_keepalive() is False
+    finally:
+        q._queue = old_queue
+        q._current_task_id = old_current
+        q._paused = old_paused
+
+
+def _make_fake_resident_worker_script(path: Path) -> Path:
+    """构造可跨平台直接由本机 Python 运行的轻量级常驻 Worker 桩脚本，模拟 stdin/stdout JSONL 与空闲超时。"""
+    script = """\
+import json
+import sys
+import threading
+import queue
+
+MARKER = "__PHOLD_WORKER_JSON__:"
+idle_sec = float(sys.argv[1])
+q: queue.Queue = queue.Queue()
+
+def _reader():
+    for line in sys.stdin:
+        q.put(line)
+    q.put(None)
+
+threading.Thread(target=_reader, daemon=True).start()
+
+def emit(obj):
+    sys.stdout.write(MARKER + json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+emit({"event": "ready", "device": "MockGPU", "use_cpu": False, "load_sec": 0.01})
+ping_count = 0
+
+while True:
+    try:
+        line = q.get(timeout=idle_sec)
+    except queue.Empty:
+        sys.stderr.write(f"[phold_worker] idle timeout reached ({idle_sec}s)\\n")
+        sys.stderr.flush()
+        break
+    if line is None:
+        break
+    raw = line.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    cmd = req.get("cmd")
+    if cmd == "ping":
+        ping_count += 1
+        emit({"ok": True, "event": "pong", "ping_count": ping_count})
+    elif cmd == "shutdown":
+        emit({"ok": True, "event": "bye"})
+        break
+    elif cmd == "predict":
+        emit({"ok": True, "elapsed_sec": 0.01, "ping_count": ping_count})
+"""
+    path.write_text(script, encoding="utf-8")
+    return path
+
+
+def test_phold_worker_keepalive_prevents_idle_timeout_while_queue_active(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import sys
+    import time
+
+    from src.analysis.annotation.engines import phold_worker_client as pwc
+
+    fake_script = _make_fake_resident_worker_script(tmp_path / "fake_worker.py")
+    queue_active = {"value": True}
+
+    client = pwc.PholdGpuWorkerClient(
+        idle_timeout_sec=0.35,
+        keepalive_interval_sec=0.1,
+    )
+    client.set_keepalive_predicate(lambda: queue_active["value"])
+
+    real_popen = subprocess.Popen
+
+    def _mock_popen(cmd, **kwargs):
+        idle_arg = cmd[-1]
+        return real_popen([sys.executable, "-u", str(fake_script), str(idle_arg)], **kwargs)
+
+    monkeypatch.setattr(pwc.subprocess, "Popen", _mock_popen)
+    monkeypatch.setattr(client, "_resolve_wsl_phold_python", lambda _distro: sys.executable)
+    monkeypatch.setattr(pwc, "to_wsl_path", lambda p: str(p))
+    monkeypatch.setattr(pwc, "acquire_gpu_owner", lambda _owner: None)
+
+    try:
+        ok1, _msg1, reused1 = client.predict(
+            distro="Ubuntu",
+            wsl_db="/db/phold",
+            wsl_input_gbk="/tmp/a.gbk",
+            wsl_pred_dir="/tmp/pred1",
+            threads=4,
+        )
+        assert ok1 is True
+        assert reused1 is False
+
+        # 睡眠超过 0.35s 的 Worker 空闲超时阈值，验证队列活跃期间 ping 保活阻止了 Worker 退出
+        time.sleep(0.65)
+        assert client.is_alive() is True
+
+        ok2, _msg2, reused2 = client.predict(
+            distro="Ubuntu",
+            wsl_db="/db/phold",
+            wsl_input_gbk="/tmp/b.gbk",
+            wsl_pred_dir="/tmp/pred2",
+            threads=4,
+        )
+        assert ok2 is True
+        assert reused2 is True
+
+        # 队列不再活跃时，停止发送 ping，Worker 应在兜底空闲超时后自动退出释放显存
+        queue_active["value"] = False
+        deadline = time.monotonic() + 1.5
+        while client.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert client.is_alive() is False
+    finally:
+        client.shutdown("test_cleanup")
+
+
+def test_phold_worker_dead_process_logs_premature_exit_instead_of_config_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import subprocess
+    import sys
+    import time
+
+    from src.analysis.annotation.engines import phold_worker_client as pwc
+
+    fake_script = _make_fake_resident_worker_script(tmp_path / "fake_worker_dead.py")
+    client = pwc.PholdGpuWorkerClient(
+        idle_timeout_sec=0.15,
+        keepalive_interval_sec=0.05,
+    )
+    client.set_keepalive_predicate(lambda: False)
+
+    real_popen = subprocess.Popen
+
+    def _mock_popen(cmd, **kwargs):
+        idle_arg = cmd[-1]
+        return real_popen([sys.executable, "-u", str(fake_script), str(idle_arg)], **kwargs)
+
+    monkeypatch.setattr(pwc.subprocess, "Popen", _mock_popen)
+    monkeypatch.setattr(client, "_resolve_wsl_phold_python", lambda _distro: sys.executable)
+    monkeypatch.setattr(pwc, "to_wsl_path", lambda p: str(p))
+    monkeypatch.setattr(pwc, "acquire_gpu_owner", lambda _owner: None)
+
+    try:
+        ok1, _, reused1 = client.predict(
+            distro="Ubuntu",
+            wsl_db="/db/phold",
+            wsl_input_gbk="/tmp/a.gbk",
+            wsl_pred_dir="/tmp/pred1",
+            threads=4,
+        )
+        assert ok1 is True and reused1 is False
+
+        # 等待短超时触发 Worker 自然退出
+        deadline = time.monotonic() + 1.2
+        while client.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert client.is_alive() is False
+
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="analysis.annotation.engines.phold_worker"):
+            ok2, _, reused2 = client.predict(
+                distro="Ubuntu",
+                wsl_db="/db/phold",
+                wsl_input_gbk="/tmp/b.gbk",
+                wsl_pred_dir="/tmp/pred2",
+                threads=4,
+            )
+
+        assert ok2 is True and reused2 is False
+        logs_text = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "提前退出" in logs_text
+        assert "restart_for_config" not in logs_text
+    finally:
+        client.shutdown("test_cleanup")

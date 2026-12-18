@@ -24,6 +24,9 @@ export interface BioDatabaseItem {
   installed: boolean
   path?: string
   url?: string
+  needs_upgrade?: boolean
+  upgrade_hint?: string
+  missing_components?: string[]
   update_state?: DbUpdateProgress | null
 }
 
@@ -51,6 +54,8 @@ export interface UnifiedDbCardItem {
   progress: number
   message: string
   updateStatus: string
+  needsUpgrade?: boolean
+  upgradeHint?: string
 }
 
 export function parseTaxonomyProgress(progressText?: string, building?: boolean): number {
@@ -332,6 +337,8 @@ export function useDatabasePanel() {
         progress: upd?.progress || 0,
         message: upd?.message || '',
         updateStatus: upd?.status || '',
+        needsUpgrade: Boolean(db.needs_upgrade),
+        upgradeHint: db.upgrade_hint || '',
       })
     }
 
@@ -385,7 +392,15 @@ export function useDatabasePanel() {
     if (db.type === 'tax') {
       await triggerTaxUpdate()
     } else {
-      if (db.installed) {
+      if (db.installed && db.needsUpgrade) {
+        const ok = await confirmDialog.confirm({
+          title: '确认增量升级数据库',
+          message: `${db.upgradeHint || `【${db.name}】检测到新版本结构可补全。`}\n\n升级过程会自动跳过本地已有一致的参考包，仅补齐新增文件并重建高速索引；升级完成前原有数据库仍可正常使用。`,
+          confirmText: '开始升级',
+          danger: false,
+        })
+        if (!ok) return
+      } else if (db.installed) {
         const ok = await confirmDialog.confirm({
           title: '确认覆盖更新数据库',
           message: `【${db.name}】当前已完整就绪。\n\n系统暂未检测到必须的远端版本变更。强制更新将重新下载并构建庞大的数据库文件（可能耗时较长），是否确定要继续覆盖更新？`,

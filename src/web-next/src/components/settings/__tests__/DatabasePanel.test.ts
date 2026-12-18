@@ -174,4 +174,51 @@ describe('DatabasePanel 数据库更新状态与异常交互测试', () => {
     expect(wrapper.text()).toContain('构建中...')
     expect(wrapper.text()).toContain('已下载 180.0 MB / 188.0 MB (2.1 MB/s) (68%)')
   })
+
+  it('旧版数据库检测到待升级结构时应展示兼容提示条与非危险的增量升级确认框', async () => {
+    mockTaxonomyStatus.mockResolvedValue({ ready: true, building: false })
+    mockGetAllDbStatus.mockResolvedValue({
+      success: true,
+      data: [
+        {
+          db_id: 'phagescope',
+          name: 'PhageScope 2.1 (权威噬菌体蛋白与元数据)',
+          version: '旧版兼容（3/6库）',
+          category: '噬菌体注释与分析',
+          size_mb: 973,
+          last_modified: '2026-08-17 18:14:00',
+          installed: true,
+          needs_upgrade: true,
+          upgrade_hint: '检测到本地仍为旧版数据结构，当前已自动兼容运行；缺少：高速 SQLite 元数据索引。',
+          url: 'https://phagescope.deepomics.org',
+          update_state: null,
+        },
+      ],
+    })
+    mockTriggerDbUpdate.mockResolvedValue({
+      success: true,
+      state: { db_id: 'phagescope', status: 'updating', progress: 10, message: '同步中' },
+    })
+
+    const DatabasePanel = (await import('../DatabasePanel.vue')).default
+    const wrapper = mount(DatabasePanel)
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('兼容运行（建议升级）')
+    expect(wrapper.find('.db-upgrade-row').text()).toContain('旧版数据结构')
+
+    const upgradeBtn = wrapper.findAll('button').find((b) => b.text().trim() === '增量升级')
+    expect(upgradeBtn).toBeTruthy()
+    await upgradeBtn!.trigger('click')
+    await flushPromises()
+
+    expect(mockConfirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: '确认增量升级数据库',
+        confirmText: '开始升级',
+        danger: false,
+      })
+    )
+    expect(mockTriggerDbUpdate).toHaveBeenCalledWith('phagescope')
+  })
 })

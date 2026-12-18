@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 权威同源数据库多核打捞引擎 (HomologyEngine)
-利用 PhageScope 105万权威参考蛋白库 (RefSeq, GenBank, PhagesDB) 执行 BLASTP 深度同源推断与功能赋予
+利用 PhageScope 权威参考蛋白库执行 BLASTP 深度同源推断与功能赋予
 """
 import logging
 from pathlib import Path
@@ -64,7 +64,7 @@ class HomologyEngine(BaseAnnotationEngine):
             return 0
 
         if on_progress:
-            on_progress(10, f"正在比对权威同源数据库 (PhageScope 105万参考蛋白库，待打捞 {unannotated_count} 个基因)...", None)
+            on_progress(10, f"正在比对权威同源数据库 (PhageScope 参考蛋白库，待打捞 {unannotated_count} 个基因)...", None)
 
         assigner = FunctionalAssigner()
         hits_map = assigner.run_blastp_annotation(

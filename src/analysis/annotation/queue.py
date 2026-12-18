@@ -16,7 +16,10 @@ from ...core.broadcaster import broadcaster
 from ...core.serial_queue import BasePausableSerialQueue
 from ...core.task_db import release_gpu_memory
 from .db import annotation_db
-from .engines.phold_worker_client import release_phold_gpu_worker
+from .engines.phold_worker_client import (
+    register_phold_keepalive_predicate,
+    release_phold_gpu_worker,
+)
 
 logger = logging.getLogger("analysis.annotation.queue")
 
@@ -115,6 +118,12 @@ class AnnotationQueue(BasePausableSerialQueue):
         if self.get_queue_size() == 0 or self._paused:
             release_phold_gpu_worker("queue_empty" if self.get_queue_size() == 0 else "queue_paused")
 
+    def is_active_for_gpu_keepalive(self) -> bool:
+        """队列存在运行中或等待中任务且未暂停时返回 True，供常驻 GPU Worker 维持心跳保活。"""
+        if self._paused:
+            return False
+        return bool(self._current_task_id) or self.get_queue_size() > 0
+
     def pause(self) -> None:
         super().pause()
         release_phold_gpu_worker("queue_paused")
@@ -207,4 +216,5 @@ class AnnotationQueue(BasePausableSerialQueue):
 
 # 全局单例
 annotation_queue = AnnotationQueue()
+register_phold_keepalive_predicate(annotation_queue.is_active_for_gpu_keepalive)
 __all__ = ["AnnotationQueue", "annotation_queue", "release_gpu_memory"]

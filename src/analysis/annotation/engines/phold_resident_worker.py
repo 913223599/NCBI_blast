@@ -31,7 +31,7 @@ def main() -> None:
 
     model_dir = Path(sys.argv[1])
     threads = max(1, int(sys.argv[2]))
-    idle_timeout = max(15, int(sys.argv[3]))
+    idle_timeout = max(15.0, float(sys.argv[3]))
 
     # 本脚本仅由 WSL 内 phold 专属 Python 解释器执行，经 importlib 加载 WSL 端 phold 模块
     torch: Any = importlib.import_module("torch")
@@ -82,6 +82,11 @@ def main() -> None:
     while True:
         ready, _, _ = select.select([sys.stdin], [], [], idle_timeout)
         if not ready:
+            sys.stderr.write(
+                f"[phold_worker] idle timeout reached ({idle_timeout:g}s without ping/predict), "
+                "releasing GPU memory and exiting\n"
+            )
+            sys.stderr.flush()
             break
         line = sys.stdin.readline()
         if not line:

@@ -4,7 +4,6 @@
 利用本地权威数据库 (PhageScope, RefSeq, GenBank, PhagesDB, PHROGs, VFDB, CARD)
 通过 BLASTP 多核并发比对与专家元数据映射，将预测 CDS 从 hypothetical protein 深度赋予真实功能
 """
-import csv
 import logging
 import shlex
 import subprocess
@@ -13,6 +12,7 @@ from typing import Any, Callable, Dict, Optional, Set, Tuple
 
 from ...core.bio_runtime.blast_runner import prepare_short_db_target, run_blast_cli
 from ...core.bio_runtime.wsl_paths import to_wsl_path
+from ...core.bio_services.phagescope_index import PhageScopeIndex, inspect_phagescope_status
 from ...core.compat import get_short_path_name
 from ...workbench.models.tool_config import ToolConfig
 from .fuser import AnnotationFuser
@@ -44,38 +44,21 @@ class FunctionalAssigner:
         return None
 
     def _load_metadata_for_ids(self, target_ids: Set[str]) -> Dict[str, Dict[str, Optional[str]]]:
-        """从元数据 TSV 表中快速按需检索 Target Protein_ID 的真实功能描述"""
+        """按需检索 Target Protein_ID 的真实功能描述（优先 SQLite 索引，旧库无索引时自动降级扫描 TSV）。"""
         if not target_ids:
             return {}
-
+        ps_index = PhageScopeIndex(self.phagescope_dir)
+        raw_results = ps_index.lookup_proteins(target_ids)
+        self.diagnostics.setdefault("phagescope", {})["index_backend"] = ps_index.last_backend
         results: Dict[str, Dict[str, Optional[str]]] = {}
-        tsv_files = [
-            self.meta_protein_dir / "refseq_phage_annotated_protein_meta_data.tsv",
-            self.meta_protein_dir / "genbank_phage_annotated_protein_meta_data.tsv",
-            self.meta_protein_dir / "phagesdb_phage_annotated_protein_meta_data.tsv"
-        ]
-
-        for tsv_path in tsv_files:
-            if not tsv_path.exists():
-                continue
-            try:
-                with open(tsv_path, "r", encoding="utf-8", errors="ignore") as f:
-                    reader = csv.DictReader(f, delimiter="\t")
-                    for row in reader:
-                        pid = row.get("Protein_ID")
-                        if pid and pid in target_ids and pid not in results:
-                            prod = row.get("Product", "").strip()
-                            if prod and not AnnotationFuser.is_unannotated(prod):
-                                results[pid] = {
-                                    "product": prod,
-                                    "category": row.get("Protein_classification", "general").strip(),
-                                    "gene": row.get("Gene_name", "").strip() or None
-                                }
-                                if len(results) == len(target_ids):
-                                    break
-            except Exception as e:
-                logger.warning(f"Error reading metadata from {tsv_path}: {e}")
-
+        for pid, meta in raw_results.items():
+            prod = (meta.get("product") or "").strip()
+            if prod and not AnnotationFuser.is_unannotated(prod):
+                results[pid] = {
+                    "product": prod,
+                    "category": (meta.get("category") or "general").strip(),
+                    "gene": (meta.get("gene") or "").strip() or None,
+                }
         return results
 
     def _clean_product_name(self, raw_prod: Optional[str]) -> str:
@@ -278,16 +261,24 @@ class FunctionalAssigner:
             on_progress(10, "正在构建 BLASTP 同源检索任务 (多核并行)...", None)
 
         out_tsv = work_dir / "blastp_functional_hits.tsv"
-        phagescope_ready = self.phagescope_dir.exists() and any(self.phagescope_dir.glob("phagescope_proteins.p*"))
-        self.diagnostics["phagescope"] = {"path": str(self.phagescope_dir), "ready": phagescope_ready}
+        ps_status = inspect_phagescope_status(self.phagescope_dir)
+        phagescope_ready = ps_status["installed"]
+        self.diagnostics["phagescope"] = {
+            "path": str(self.phagescope_dir),
+            "ready": phagescope_ready,
+            "release": ps_status["release"],
+            "needs_upgrade": ps_status["needs_upgrade"],
+        }
         if not phagescope_ready:
             logger.error(
                 f"PhageScope 数据库索引不可用 (期望目录: {self.phagescope_dir}，"
                 f"需要 phagescope_proteins.p* 索引文件)，跳过同源打捞"
             )
         else:
+            if ps_status["needs_upgrade"]:
+                logger.info("PhageScope 当前以旧版兼容模式运行，可在设置 -> 数据库管理中一键增量升级至 2.1")
             if on_progress:
-                on_progress(35, "正在比对 105 万条 PhageScope 权威噬菌体蛋白库...", None)
+                on_progress(35, "正在比对 PhageScope 权威噬菌体蛋白库...", None)
             ok = self._run_blastp_query(query_faa, self.phagescope_dir, "phagescope_proteins", out_tsv, threads, evalue_threshold)
             self.diagnostics["phagescope"]["blastp_ok"] = ok
 

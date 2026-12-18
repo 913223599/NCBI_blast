@@ -38,7 +38,8 @@ mail_config.json
 *.duckdb
 *.parquet
 translations*.db
-database/
+database/*
+!database/fetch_phagescope.py
 results/*.db
 results/*.db-wal
 results/*.db-shm

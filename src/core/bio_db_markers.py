@@ -166,9 +166,9 @@ DEFAULT_DATABASE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "category": "16S/18S 参考数据库",
     },
     "phagescope": {
-        "name": "PhageScope (High Quality Proteins)",
+        "name": "PhageScope 2.1 (权威噬菌体蛋白与元数据)",
         "url": "https://phagescope.deepomics.org",
-        "version": "v1.0",
+        "version": "v2.1",
         "local_folder": "phagescope",
         "db_type": "prot",
         "category": "噬菌体注释与分析",

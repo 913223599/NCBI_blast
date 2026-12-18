@@ -55,8 +55,19 @@ const {
               <div class="meta-item"><label>更新时间</label><span>{{ db.last_modified }}</span></div>
               <div class="meta-item">
                 <label>当前状态</label>
-                <span class="db-status-label" :class="db.installed ? 'status-ok' : 'status-err'">
-                  {{ db.building ? '构建中...' : db.installed ? '完整就绪' : '尚未部署' }}
+                <span
+                  class="db-status-label"
+                  :class="db.installed ? (db.needsUpgrade ? 'status-warn' : 'status-ok') : 'status-err'"
+                >
+                  {{
+                    db.building
+                      ? '构建中...'
+                      : db.installed
+                        ? db.needsUpgrade
+                          ? '兼容运行（建议升级）'
+                          : '完整就绪'
+                        : '尚未部署'
+                  }}
                 </span>
               </div>
             </div>
@@ -79,7 +90,7 @@ const {
                 :disabled="db.building"
                 @click="triggerUpdate(db)"
               >
-                {{ db.installed ? '检查更新' : '一键部署' }}
+                {{ db.installed ? (db.needsUpgrade ? '增量升级' : '检查更新') : '一键部署' }}
               </button>
             </div>
           </div>
@@ -95,6 +106,11 @@ const {
           <!-- Error Feedback Row -->
           <div v-else-if="db.updateStatus === 'error' && db.message" class="db-error-row">
             <span>{{ db.message }}</span>
+          </div>
+
+          <!-- Upgrade Hint Row -->
+          <div v-else-if="db.installed && db.needsUpgrade && db.upgradeHint" class="db-upgrade-row">
+            <span>{{ db.upgradeHint }}</span>
           </div>
         </div>
       </div>

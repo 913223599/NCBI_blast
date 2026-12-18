@@ -12,6 +12,7 @@ from typing import Dict, Any, Optional
 from ...core.bio_runtime.blast_runner import prepare_short_db_target, run_blast_cli
 from ...core.bio_services import defense_scanner as _defense_scanner_mod
 from ...core.bio_services.defense_scanner import scan_defense_and_antidefense
+from ...core.bio_services.phagescope_index import PhageScopeIndex, inspect_phagescope_status
 from ...core.compat import get_short_path_name
 from ...workbench.models.tool_config import ToolConfig
 
@@ -116,6 +117,8 @@ class DeepSafetyAuditor:
             blastp_bin, query_faa, self.phagescope_dir, "phagescope_proteins", ps_out, threads, max_targets=5, evalue="1e-10"
         ):
             return
+        parsed_hits = []
+        target_ids = set()
         with open(ps_out, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
                 cols = line.strip().split("\t")
@@ -130,23 +133,39 @@ class DeepSafetyAuditor:
                     logger.debug("PhageScope 安全审计跳过异常行 (%s): %s", line.strip()[:60], exc)
                     continue
 
-                hit_item = {
-                    "cds_id": cds_id,
-                    "target_id": target_id,
-                    "identity": ident_val,
-                    "align_len": align_val,
-                    "evalue": evalue,
-                    "bitscore": score_val,
-                }
-                for index_map, hit_pool, desc_key in (
-                    (amr_index, amr_hits, "description"),
-                    (vf_index, vf_hits, "description"),
-                    (acr_index, acr_hits, "source"),
-                ):
-                    if target_id in index_map and (cds_id not in hit_pool or score_val > hit_pool[cds_id]["bitscore"]):
-                        item = dict(hit_item)
-                        item[desc_key] = index_map[target_id]
-                        hit_pool[cds_id] = item
+                target_ids.add(target_id)
+                parsed_hits.append(
+                    {
+                        "cds_id": cds_id,
+                        "target_id": target_id,
+                        "identity": ident_val,
+                        "align_len": align_val,
+                        "evalue": evalue,
+                        "bitscore": score_val,
+                    }
+                )
+
+        if target_ids and not (amr_index or vf_index or acr_index):
+            ps_index = PhageScopeIndex(self.phagescope_dir)
+            queried = ps_index.lookup_safety_for_ids(target_ids)
+            amr_index = queried["amr"]
+            vf_index = queried["vf"]
+            acr_index = queried["acr"]
+            self.diagnostics["phagescope_safety_backend"] = ps_index.last_backend
+
+        for hit_item in parsed_hits:
+            cds_id = hit_item["cds_id"]
+            target_id = hit_item["target_id"]
+            score_val = hit_item["bitscore"]
+            for index_map, hit_pool, desc_key in (
+                (amr_index, amr_hits, "description"),
+                (vf_index, vf_hits, "description"),
+                (acr_index, acr_hits, "source"),
+            ):
+                if target_id in index_map and (cds_id not in hit_pool or score_val > hit_pool[cds_id]["bitscore"]):
+                    item = dict(hit_item)
+                    item[desc_key] = index_map[target_id]
+                    hit_pool[cds_id] = item
 
     def _scan_direct_blastp_db(
         self,
@@ -321,16 +340,29 @@ class DeepSafetyAuditor:
         if not query_faa.exists() or query_faa.stat().st_size == 0:
             return audit_result
 
-        amr_index = self._load_meta_table(self.meta_dir / "amr", "Protein_id", "Aligned_Protein_in_CARD")
-        vf_index = self._load_meta_table(self.meta_dir / "virulent_factor", "Protein_id", "Aligned_Protein_in_VFDB")
-        acr_index = self._load_meta_table(self.meta_dir / "anti_crispr", "Protein_ID", "Source")
+        ps_status = inspect_phagescope_status(self.phagescope_dir)
+        if ps_status["sqlite_ready"]:
+            # 2.1 SQLite 索引就绪时跳过启动全量 TSV 读入，在 BLASTP 命中后按 target_ids 毫秒级精确查询
+            amr_index: Dict[str, str] = {}
+            vf_index: Dict[str, str] = {}
+            acr_index: Dict[str, str] = {}
+            logger.info(
+                "PhageScope 安全审计已启用 SQLite 按需索引 (库内 AMR=%s, VF=%s, Acr=%s)",
+                ps_status.get("amr_rows", 0),
+                ps_status.get("vf_rows", 0),
+                ps_status.get("acr_rows", 0),
+            )
+        else:
+            amr_index = self._load_meta_table(self.meta_dir / "amr", "Protein_id", "Aligned_Protein_in_CARD")
+            vf_index = self._load_meta_table(self.meta_dir / "virulent_factor", "Protein_id", "Aligned_Protein_in_VFDB")
+            acr_index = self._load_meta_table(self.meta_dir / "anti_crispr", "Protein_ID", "Source")
 
-        logger.info(
-            "Loaded Safety Metadata: %s AMR entries, %s VF entries, %s Acr entries",
-            len(amr_index),
-            len(vf_index),
-            len(acr_index),
-        )
+            logger.info(
+                "Loaded Safety Metadata (TSV fallback): %s AMR entries, %s VF entries, %s Acr entries",
+                len(amr_index),
+                len(vf_index),
+                len(acr_index),
+            )
 
         amr_hits: Dict[str, dict] = {}
         vf_hits: Dict[str, dict] = {}

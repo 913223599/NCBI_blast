@@ -545,7 +545,7 @@ onMounted(() => {
             </label>
             <label class="checkbox-label" title="使用 PhageScope 参考蛋白库进行多核 BLASTP 比对">
               <input type="checkbox" v-model="form.enable_homology" />
-              <span>PhageScope 参考蛋白库同源比对 (105万条)</span>
+              <span>PhageScope 权威参考蛋白库同源比对</span>
             </label>
             <label class="checkbox-label" title="基于 ESMFold 与 Foldseek 识别远缘结构同源蛋白">
               <input type="checkbox" v-model="form.enable_phold" />

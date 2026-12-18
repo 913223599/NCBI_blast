@@ -249,7 +249,7 @@ class AnnotationPipeline:
             return features, files
 
         stage2_progress = self._make_stage_progress(40, 58, "【阶段 2/5: 同源打捞】")
-        self._broadcast_progress(40, "【阶段 2/5】流经 PhageScope 105万条权威蛋白库进行同源打捞...")
+        self._broadcast_progress(40, "【阶段 2/5】流经 PhageScope 权威蛋白库进行同源打捞...")
         homo_eng = HomologyEngine()
         try:
             updated_cnt = homo_eng.complement_features(
