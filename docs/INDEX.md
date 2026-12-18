@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 77 份子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 78 份文档，含发布清单与 77 份分类子文档）。
 
 ## 目录结构
 
@@ -73,7 +73,7 @@ docs/
 - [records/phage_and_bio/figstudio_viridic_item_count_record.md](records/phage_and_bio/figstudio_viridic_item_count_record.md) — 科研绘图工坊 VIRIDIC 出图数据条目数可选与 ANI 精算矩阵上限参数化留档
 - [records/phage_and_bio/phylo_tree_prune_record.md](records/phage_and_bio/phylo_tree_prune_record.md) — 交互式进化树条目/支系剔除修剪、树快照撤销与导出联动留档
 - [records/phage_and_bio/phold_colon_fix_and_gpu_residency_record.md](records/phage_and_bio/phold_colon_fix_and_gpu_residency_record.md) — Phold 冒号崩溃修复、WSL 常驻 ProstT5 显存复用与跨模块 GPU 租约留档（v2.7.107）
-- [records/phage_and_bio/phagescope_v21_index_and_upgrade_record.md](records/phage_and_bio/phagescope_v21_index_and_upgrade_record.md) — PhageScope 2.1 高价值数据整合、SQLite 索引加速与旧版平滑升级留档
+- [records/phage_and_bio/phagescope_v21_index_and_upgrade_record.md](records/phage_and_bio/phagescope_v21_index_and_upgrade_record.md) — PhageScope 2.1 高价值数据整合、SQLite 索引加速与旧版平滑升级留档（v2.7.108 – v2.7.109）
 - [records/phage_and_bio/rbp_classifier_and_pangenomics_algo_record.md](records/phage_and_bio/rbp_classifier_and_pangenomics_algo_record.md) — RBP 统一判别器精修、泛基因组比较算法审计修复与跨模块联动留档（v2.7.110）
 
 ### 3.3 工程治理与通用文档 (`records/engineering/`)
