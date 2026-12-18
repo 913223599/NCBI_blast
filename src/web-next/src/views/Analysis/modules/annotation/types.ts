@@ -40,6 +40,16 @@ export interface AnnotationRunParams {
   enable_dnaapler?: boolean;
 }
 
+export interface FeatureRbpInfo {
+  target_id?: string;
+  asset_id?: string;
+  identity?: number;
+  evalue?: string;
+  plddt_mean?: number;
+  source?: string;
+  method?: string;
+}
+
 export interface FeatureItem {
   id: string;
   locus_tag: string;
@@ -67,6 +77,8 @@ export interface FeatureItem {
   extra_qualifiers?: Record<string, string[]>;
   source_engine?: string | null;
   evidence_sources?: string[];
+  is_rbp?: boolean;
+  rbp_info?: FeatureRbpInfo | null;
   notes?: string | null;
 }
 
@@ -83,6 +95,7 @@ export interface AnnotationSummary {
   total_features: number;
   annotated_count?: number;
   hypothetical_count?: number;
+  rbp_count?: number;
   coding_density_pct: number;
   avg_gene_length: number;
   engine_contributions?: Record<string, number>;

@@ -26,6 +26,8 @@ const {
   selectedStrandFilter,
   selectedCategoryFilter,
   selectedEngineFilter,
+  onlyRbpFilter,
+  rbpCount,
   currentPage,
   pageSize,
   expandedRowId,
@@ -514,6 +516,16 @@ const sendArtifact = computed<ArtifactInput>(() => {
               <option value="-">负链 (-)</option>
             </select>
           </div>
+
+          <button
+            v-if="rbpCount > 0"
+            type="button"
+            class="rbp-filter-btn"
+            :class="{ active: onlyRbpFilter }"
+            @click="onlyRbpFilter = !onlyRbpFilter; currentPage = 1"
+          >
+            候选 RBP ({{ rbpCount }})
+          </button>
         </div>
 
         <div class="table-counts">显示 {{ filteredFeatures.length }} / {{ task.features?.length || 0 }} 个特征</div>
@@ -559,7 +571,16 @@ const sendArtifact = computed<ArtifactInput>(() => {
                   </template>
                   <template v-else>-</template>
                 </td>
-                <td class="cell-product" :title="feat.product">{{ feat.product }}</td>
+                <td class="cell-product" :title="feat.product">
+                  <span
+                    v-if="feat.is_rbp"
+                    class="rbp-pill"
+                    :title="`候选受体结合蛋白 (PhaRBP): 匹配 ${feat.rbp_info?.target_id || '-'} | 相似度 ${feat.rbp_info?.identity ?? '-'}% | pLDDT ${feat.rbp_info?.plddt_mean ?? '-'}`"
+                  >
+                    RBP
+                  </span>
+                  <span>{{ feat.product }}</span>
+                </td>
                 <td>
                   <span class="engine-badge" v-if="feat.source_engine">{{ feat.source_engine }}</span>
                   <span v-else class="text-muted">-</span>
@@ -574,9 +595,16 @@ const sendArtifact = computed<ArtifactInput>(() => {
               <tr v-if="expandedRowId === (feat.id || String(idx))" class="expand-detail-row">
                 <td colspan="11">
                   <div class="expand-content">
-                    <div class="evidence-box" v-if="feat.notes || feat.evidence_sources?.length || feat.ec_number">
+                    <div class="evidence-box" v-if="feat.notes || feat.evidence_sources?.length || feat.ec_number || feat.is_rbp">
                       <div class="ev-header">注释属性与证据:</div>
                       <div class="ev-items">
+                        <div class="ev-row" v-if="feat.is_rbp && feat.rbp_info">
+                          <span class="ev-label">候选 RBP (PhaRBP):</span>
+                          <span class="ev-val">
+                            同源匹配参考蛋白 <strong>{{ feat.rbp_info.target_id || '-' }}</strong>
+                            （相似度 {{ feat.rbp_info.identity ?? '-' }}%，E={{ feat.rbp_info.evalue || '-' }}，编号 {{ feat.rbp_info.asset_id || '-' }}，结构置信度 pLDDT={{ feat.rbp_info.plddt_mean ?? '-' }}）
+                          </span>
+                        </div>
                         <div class="ev-row" v-if="feat.phrog">
                           <span class="ev-label">PHROG 编号:</span>
                           <span class="ev-val">PHROG #{{ feat.phrog }} <span v-if="feat.function" class="text-muted">({{ feat.function }})</span></span>
@@ -729,4 +757,7 @@ const sendArtifact = computed<ArtifactInput>(() => {
 .fmt-pill-btn.active { background: #2563eb; color: #ffffff; }
 .borderline-hits-panel { margin-top: 10px; padding: 10px 12px; background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; }
 .borderline-hint-note { font-size: 11px; color: #92400e; margin-bottom: 8px; }
+.rbp-pill { display: inline-block; margin-right: 6px; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 800; background: #f3e8ff; color: #7e22ce; border: 1px solid #d8b4fe; vertical-align: middle; }
+.rbp-filter-btn { padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 700; border: 1px solid #d8b4fe; background: #faf5ff; color: #7e22ce; cursor: pointer; transition: all 0.15s ease; }
+.rbp-filter-btn.active { background: #7e22ce; color: #ffffff; border-color: #7e22ce; }
 </style>

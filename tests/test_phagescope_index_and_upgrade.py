@@ -350,3 +350,118 @@ def test_functional_assigner_and_provider_upgrade_status(tmp_path: Path) -> None
         assert st_v21["installed"] is True
         assert st_v21["needs_upgrade"] is False
         assert st_v21["version"].startswith("v2.1")
+
+
+@pytest.mark.offline
+def test_rbp_offline_md5_backfill_and_homology_annotation_tagging(tmp_path: Path) -> None:
+    """离线 MD5 回标 rbp_proteins 后，HomologyEngine 须零额外比对耗时为已注释与假定 CDS 打上 RBP 标记。"""
+    from src.analysis.annotation.engines.homology_engine import HomologyEngine
+    from src.analysis.annotation.functional_assigner import FunctionalAssigner
+    from src.analysis.annotation.fuser import AnnotationFuser
+    from src.analysis.annotation.types import FeatureItem
+    from src.core.bio_services.phagescope_index import PhageScopeIndex, build_phagescope_sqlite_index
+
+    sample_rbp_seq = _write_v21_phagescope_dir(tmp_path)
+    faa_dir = tmp_path / "protein_fasta"
+    faa_dir.mkdir(parents=True, exist_ok=True)
+    (faa_dir / "phagescope_proteins.faa").write_text(
+        f">PROT_RefSeq_1\n{sample_rbp_seq}\n"
+        f">PROT_RefSeq_2\n{sample_rbp_seq}\n"
+        ">PROT_OTHER_1\nMAAAAAAAAAAAAAAA\n",
+        encoding="utf-8",
+    )
+
+    summary = build_phagescope_sqlite_index(tmp_path)
+    assert summary["rbp_protein_rows"] == 2
+
+    idx = PhageScopeIndex(tmp_path)
+    rbp_map = idx.lookup_rbp_by_protein_ids({"PROT_RefSeq_1", "PROT_RefSeq_2", "PROT_OTHER_1"})
+    assert set(rbp_map.keys()) == {"PROT_RefSeq_1", "PROT_RefSeq_2"}
+    assert rbp_map["PROT_RefSeq_1"]["asset_id"] == "PHARP:0001"
+    assert rbp_map["PROT_RefSeq_1"]["plddt_mean"] == pytest.approx(92.45, rel=1e-3)
+
+    # 模拟 3 条新测序噬菌体 CDS（允许存在突变，仅靠 BLASTP 同源命中参考蛋白）
+    features = [
+        FeatureItem(
+            id="CDS_1",
+            locus_tag="PHAGE_0001",
+            feature_type="CDS",
+            start=1,
+            end=300,
+            strand="+",
+            length_bp=300,
+            product="tail fiber protein",
+            source_engine="Pharokka",
+        ),
+        FeatureItem(
+            id="CDS_2",
+            locus_tag="PHAGE_0002",
+            feature_type="CDS",
+            start=301,
+            end=600,
+            strand="+",
+            length_bp=300,
+            product="hypothetical protein",
+            source_engine="Pharokka",
+        ),
+        FeatureItem(
+            id="CDS_3",
+            locus_tag="PHAGE_0003",
+            feature_type="CDS",
+            start=601,
+            end=900,
+            strand="+",
+            length_bp=300,
+            product="hypothetical protein",
+            source_engine="Pharokka",
+        ),
+    ]
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    query_faa = work_dir / "query.faa"
+    query_faa.write_text(">CDS_1\nMKTAY\n>CDS_2\nMKTAY\n>CDS_3\nMAAAA\n", encoding="utf-8")
+
+    # 模拟 BLASTP 输出：CDS_1 命中 PROT_RefSeq_1 (78.5%)，CDS_2 命中原本是 hypothetical 的 PROT_RefSeq_2 (62.0%)，CDS_3 命中普通蛋白
+    def _fake_blastp(self_assigner, qfaa, db_dir, db_name, out_tsv, threads, evalue):
+        Path(out_tsv).write_text(
+            "CDS_1\tPROT_RefSeq_1\t78.5\t90\t1e-35\t145.0\tPROT_RefSeq_1\n"
+            "CDS_2\tPROT_RefSeq_2\t62.0\t88\t1e-22\t110.0\tPROT_RefSeq_2\n"
+            "CDS_3\tPROT_OTHER_1\t95.0\t16\t1e-6\t42.0\tPROT_OTHER_1\n",
+            encoding="utf-8",
+        )
+        return True
+
+    assigner = FunctionalAssigner(root_dir=tmp_path)
+    assigner.phagescope_dir = tmp_path
+    assigner.meta_protein_dir = tmp_path / "metadata" / "annotated_protein"
+
+    with (
+        patch("src.analysis.annotation.engines.homology_engine.FunctionalAssigner", return_value=assigner),
+        patch.object(FunctionalAssigner, "_run_blastp_query", autospec=True, side_effect=_fake_blastp),
+        patch.object(FunctionalAssigner, "_cascade_swissprot_annotation", return_value=None),
+        patch.object(FunctionalAssigner, "_cascade_cdd_annotation", return_value=None),
+    ):
+        homo = HomologyEngine()
+        updated_cnt = homo.complement_features(features, query_faa, work_dir, threads=4)
+
+    # CDS_2 被 PhaRBP 救活，CDS_1 保留原有 tail fiber protein 但挂上 RBP 标签
+    assert updated_cnt >= 1
+    assert features[0].product == "tail fiber protein"
+    assert features[0].is_rbp is True
+    assert features[0].rbp_info is not None
+    assert features[0].rbp_info["asset_id"] == "PHARP:0001"
+    assert features[0].rbp_info["identity"] == pytest.approx(78.5)
+    assert "PhaRBP" in features[0].evidence_sources
+
+    assert features[1].is_rbp is True
+    assert "receptor-binding protein" in features[1].product.lower()
+    assert features[1].rbp_info is not None
+    assert features[1].rbp_info["target_id"] == "PROT_RefSeq_2"
+
+    assert features[2].is_rbp is False
+    assert features[2].rbp_info is None
+
+    anno_summary = AnnotationFuser.generate_summary({"C1": 1000}, "ATGC" * 250, features)
+    assert anno_summary.rbp_count == 2
+

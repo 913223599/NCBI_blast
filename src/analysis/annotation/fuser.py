@@ -240,6 +240,7 @@ class AnnotationFuser:
             total_features=len(features),
             annotated_count=annotated_cnt,
             hypothetical_count=hypothetical_cnt,
+            rbp_count=sum(1 for f in features if getattr(f, "is_rbp", False)),
             coding_density_pct=coding_density,
             avg_gene_length=avg_len,
             engine_contributions=engine_contrib,

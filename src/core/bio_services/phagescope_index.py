@@ -197,6 +197,16 @@ def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
             mapped_protein_count INTEGER NOT NULL DEFAULT 0,
             in_phagescope TEXT NOT NULL DEFAULT ''
         );
+
+        CREATE TABLE IF NOT EXISTS rbp_proteins (
+            protein_id TEXT PRIMARY KEY,
+            asset_id TEXT NOT NULL,
+            seq_md5 TEXT NOT NULL,
+            seq_len INTEGER NOT NULL DEFAULT 0,
+            plddt_mean REAL NOT NULL DEFAULT 0.0,
+            source TEXT NOT NULL DEFAULT 'PhaRP',
+            method TEXT NOT NULL DEFAULT ''
+        );
         """
     )
 
@@ -214,6 +224,7 @@ def _create_sqlite_indexes(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_safety_protein_id ON safety_markers(protein_id);
         CREATE INDEX IF NOT EXISTS idx_votu_id ON votu_members(votu_id);
         CREATE INDEX IF NOT EXISTS idx_rbp_seq_md5 ON rbp_manifest(seq_md5);
+        CREATE INDEX IF NOT EXISTS idx_rbp_proteins_asset ON rbp_proteins(asset_id);
         """
     )
 
@@ -466,6 +477,93 @@ def _ingest_rbp(conn: sqlite3.Connection, meta_dir: Path) -> int:
     return int(conn.execute("SELECT COUNT(*) FROM rbp_manifest").fetchone()[0])
 
 
+def _backfill_rbp_proteins(conn: sqlite3.Connection, phagescope_dir: Path) -> int:
+    """
+    通过氨基酸序列 MD5 指纹，将 `rbp_manifest` 回标到本地蛋白 FASTA，建立 `protein_id -> PhaRBP` 映射。
+
+    这样新测序噬菌体跑 BLASTP 比对参考蛋白时（容许序列突变），只要命中已回标的参考蛋白，
+    即可零额外比对耗时地识别候选受体结合蛋白（RBP）。
+    """
+    faa_path = phagescope_dir / "protein_fasta" / "phagescope_proteins.faa"
+    if not faa_path.exists() or faa_path.stat().st_size == 0:
+        return 0
+
+    # 同一 seq_md5 若有多条预测结构，保留 pLDDT 最高的代表条目
+    md5_map: Dict[str, Tuple[str, int, float, str, str]] = {}
+    rows = conn.execute(
+        "SELECT seq_md5, asset_id, seq_len, plddt_mean, source, method "
+        "FROM rbp_manifest WHERE seq_md5 != '' ORDER BY plddt_mean DESC"
+    ).fetchall()
+    for seq_md5, asset_id, seq_len, plddt_mean, source, method in rows:
+        key = str(seq_md5).lower()
+        if key not in md5_map:
+            md5_map[key] = (str(asset_id), int(seq_len or 0), float(plddt_mean or 0.0), str(source or "PhaRP"), str(method or ""))
+
+    if not md5_map:
+        return 0
+
+    batch: List[Tuple[str, str, str, int, float, str, str]] = []
+    cur_id: Optional[str] = None
+    seq_chunks: List[str] = []
+    seen_md5_for_faa: Set[str] = set()
+    rbp_faa_path = phagescope_dir / "protein_fasta" / "phagescope_rbp.faa"
+    rbp_faa_tmp = rbp_faa_path.with_suffix(".faa.tmp")
+    rbp_faa_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(rbp_faa_tmp, "w", encoding="utf-8", newline="\n") as rbp_out:
+        def _flush_seq(pid: Optional[str], chunks: List[str]) -> None:
+            if not pid or not chunks:
+                return
+            cleaned = "".join(chunks).upper().rstrip("*")
+            if not cleaned:
+                return
+            digest = hashlib.md5(cleaned.encode("utf-8")).hexdigest()
+            hit = md5_map.get(digest)
+            if hit is not None:
+                asset_id, seq_len, plddt_mean, source, method = hit
+                batch.append((pid, asset_id, digest, seq_len or len(cleaned), plddt_mean, source, method))
+                # 按 seq_md5 去重写出唯一代表序列，供微型 phagescope_rbp BLASTP 专库使用（~6 MB）
+                if digest not in seen_md5_for_faa:
+                    seen_md5_for_faa.add(digest)
+                    rbp_out.write(f">{pid} {asset_id} plddt={plddt_mean:.2f}\n{cleaned}\n")
+
+        with open(faa_path, "r", encoding="utf-8", errors="ignore") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith(">"):
+                    _flush_seq(cur_id, seq_chunks)
+                    if len(batch) >= 10000:
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO rbp_proteins "
+                            "(protein_id, asset_id, seq_md5, seq_len, plddt_mean, source, method) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            batch,
+                        )
+                        batch.clear()
+                    header = line[1:].strip()
+                    cur_id = header.split()[0] if header else None
+                    seq_chunks = []
+                elif cur_id is not None:
+                    seq_chunks.append(line)
+        _flush_seq(cur_id, seq_chunks)
+
+    if seen_md5_for_faa:
+        os.replace(rbp_faa_tmp, rbp_faa_path)
+    elif rbp_faa_tmp.exists():
+        rbp_faa_tmp.unlink(missing_ok=True)
+
+    if batch:
+        conn.executemany(
+            "INSERT OR REPLACE INTO rbp_proteins "
+            "(protein_id, asset_id, seq_md5, seq_len, plddt_mean, source, method) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            batch,
+        )
+    return int(conn.execute("SELECT COUNT(*) FROM rbp_proteins").fetchone()[0])
+
+
 def _ordered_tsv_files(directory: Path) -> List[Path]:
     """按权威数据集优先级排列目录下的 TSV 文件（RefSeq 最高，其次 GenBank / PhagesDB / EMBL / DDBJ / TemPhD）。"""
     priority = {ds.lower(): idx for idx, ds in enumerate(CORE_DATASETS)}
@@ -525,6 +623,9 @@ def build_phagescope_sqlite_index(
         _emit("正在导入 PhaRBP 受体结合蛋白清单...")
         rbp_rows = _ingest_rbp(conn, meta_dir)
 
+        _emit("正在通过序列 MD5 回标参考蛋白 PhaRBP 标签...")
+        rbp_protein_rows = _backfill_rbp_proteins(conn, base)
+
         _emit("正在构建 SQLite 二级查询索引...")
         _create_sqlite_indexes(conn)
 
@@ -544,6 +645,7 @@ def build_phagescope_sqlite_index(
             "acr_rows": str(safety_counts["acr"]),
             "votu_rows": str(votu_rows),
             "rbp_rows": str(rbp_rows),
+            "rbp_protein_rows": str(rbp_protein_rows),
         }
         conn.executemany(
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
@@ -576,11 +678,12 @@ def build_phagescope_sqlite_index(
         "acr_rows": safety_counts["acr"],
         "votu_rows": votu_rows,
         "rbp_rows": rbp_rows,
+        "rbp_protein_rows": rbp_protein_rows,
         "built_at": built_at,
     }
     _emit(
         f"PhageScope SQLite 索引构建完成: 有效蛋白 {annotated_protein_rows:,} 条, "
-        f"噬菌体 {phage_rows:,} 条, vOTU {votu_rows:,} 条, PhaRBP {rbp_rows:,} 条"
+        f"噬菌体 {phage_rows:,} 条, vOTU {votu_rows:,} 条, PhaRBP {rbp_rows:,} 条 (回标参考蛋白 {rbp_protein_rows:,} 条)"
     )
     return summary
 
@@ -681,6 +784,7 @@ def inspect_phagescope_status(phagescope_dir: Path) -> Dict[str, Any]:
         "acr_rows": _safe_int(sqlite_meta.get("acr_rows")) if sqlite_meta else 0,
         "votu_rows": _safe_int(sqlite_meta.get("votu_rows")) if sqlite_meta else 0,
         "rbp_rows": _safe_int(sqlite_meta.get("rbp_rows")) if sqlite_meta else 0,
+        "rbp_protein_rows": _safe_int(sqlite_meta.get("rbp_protein_rows")) if sqlite_meta else 0,
     }
 
 
@@ -929,6 +1033,41 @@ class PhageScopeIndex:
             return results
         except sqlite3.Error as exc:
             logger.warning("查询 vOTU 映射失败: %s", exc)
+            return {}
+        finally:
+            conn.close()
+
+    def lookup_rbp_by_protein_ids(self, target_ids: Set[str]) -> Dict[str, Dict[str, Any]]:
+        """按参考蛋白 ID 批量查询已通过 MD5 回标的 PhaRBP 标签（旧库无此表时安全返回空字典）。"""
+        clean_ids = sorted({str(pid).strip() for pid in target_ids if pid and str(pid).strip()})
+        if not clean_ids:
+            return {}
+        conn = self._open_readonly_sqlite()
+        if conn is None:
+            return {}
+        try:
+            results: Dict[str, Dict[str, Any]] = {}
+            for batch in _chunked(clean_ids):
+                placeholders = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"SELECT protein_id, asset_id, seq_md5, seq_len, plddt_mean, source, method "
+                    f"FROM rbp_proteins WHERE protein_id IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                for pid, asset_id, seq_md5, seq_len, plddt_mean, source, method in rows:
+                    results[str(pid)] = {
+                        "target_id": str(pid),
+                        "asset_id": str(asset_id),
+                        "seq_md5": str(seq_md5),
+                        "seq_len": int(seq_len or 0),
+                        "plddt_mean": float(plddt_mean or 0.0),
+                        "source": str(source or "PhaRP"),
+                        "method": str(method or ""),
+                    }
+            self.last_backend = "sqlite"
+            return results
+        except sqlite3.Error as exc:
+            logger.debug("查询 PhaRBP 参考蛋白映射跳过（可能为旧版索引结构）: %s", exc)
             return {}
         finally:
             conn.close()

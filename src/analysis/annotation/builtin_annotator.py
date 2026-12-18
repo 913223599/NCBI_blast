@@ -693,6 +693,7 @@ class BuiltinAnnotator:
             crispr_count=sum(1 for f in all_features if f.feature_type == "CRISPR"),
             other_count=len(all_features) - cds_cnt,
             total_features=len(all_features),
+            rbp_count=sum(1 for f in all_features if getattr(f, "is_rbp", False)),
             coding_density_pct=density,
             avg_gene_length=avg_len,
         )

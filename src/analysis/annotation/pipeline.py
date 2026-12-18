@@ -261,14 +261,16 @@ class AnnotationPipeline:
             )
             db_diag = homo_eng.diagnostics or {}
             db_summary = self._format_homology_db_summary(db_diag)
-            if updated_cnt > 0:
+            rbp_tagged = int(db_diag.get("rbp_tagged") or 0)
+            rbp_msg = f"，标注 {rbp_tagged} 个候选 RBP" if rbp_tagged > 0 else ""
+            if updated_cnt > 0 or rbp_tagged > 0:
                 _, features, files = annotator_helper.export_features_to_files(
                     records=records, all_features=features, output_dir=self.work_dir
                 )
                 self._record_stage(
                     "阶段2 同源打捞",
                     "ok",
-                    f"新增补全 {updated_cnt} 个未注释基因功能（同源库命中明细：{db_summary}）",
+                    f"新增补全 {updated_cnt} 个未注释基因功能{rbp_msg}（同源库命中明细：{db_summary}）",
                     databases=db_diag,
                 )
             else:

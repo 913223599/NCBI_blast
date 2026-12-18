@@ -101,13 +101,19 @@ class FunctionalAssigner:
                 except ValueError:
                     pident_val = 0.0
                 if pident_val >= identity_threshold:
-                    hits_map[qid] = {
+                    hit_item = {
                         "target_id": tid,
                         "identity": pident_val,
                         "evalue": evalue,
                         "bitscore": bitscore,
                         "stitle": stitle,
                     }
+                    # Top-1 命中保留为主功能注释参考；其余 Top-K 命中挂载至 alt_hits 供 PhaRBP 二次核验
+                    if qid not in hits_map:
+                        hit_item["alt_hits"] = [dict(hit_item)]
+                        hits_map[qid] = hit_item
+                    else:
+                        hits_map[qid].setdefault("alt_hits", []).append(hit_item)
                     target_ids.add(tid)
         return hits_map, target_ids
 
@@ -115,13 +121,33 @@ class FunctionalAssigner:
         self,
         hits_map: Dict[str, Dict[str, Any]],
         metadata_map: Dict[str, Dict[str, Any]],
+        rbp_map: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Dict[str, Any]]:
         functional_results: Dict[str, Dict[str, Any]] = {}
+        rbp_lookup = rbp_map or {}
         for qid, hit in hits_map.items():
             tid = hit["target_id"]
+            rbp_match: Optional[Dict[str, Any]] = None
+            # 依次检索 Top-1..Top-5 显著同源命中，避免 Top-1 为未收录代表集的近缘同源体而漏检 PhaRBP
+            candidates = hit.get("alt_hits") or [hit]
+            for cand in candidates:
+                ctid = cand["target_id"]
+                rbp_meta = rbp_lookup.get(ctid)
+                if rbp_meta is not None:
+                    rbp_match = {
+                        "target_id": ctid,
+                        "asset_id": rbp_meta.get("asset_id", ""),
+                        "identity": cand["identity"],
+                        "evalue": cand["evalue"],
+                        "plddt_mean": rbp_meta.get("plddt_mean", 0.0),
+                        "source": rbp_meta.get("source") or "PhaRBP",
+                        "method": rbp_meta.get("method", ""),
+                    }
+                    break
+
             if tid in metadata_map:
                 meta = metadata_map[tid]
-                functional_results[qid] = {
+                entry: Dict[str, Any] = {
                     "product": self._clean_product_name(meta.get("product", "")),
                     "category": meta.get("category", "general"),
                     "gene_name": meta.get("gene"),
@@ -130,12 +156,16 @@ class FunctionalAssigner:
                     "target_id": tid,
                     "source_db": "PhageScope",
                 }
+                if rbp_match is not None:
+                    entry["rbp_match"] = rbp_match
+                functional_results[qid] = entry
                 continue
+
             stitle = hit.get("stitle", "")
             if stitle and not stitle.startswith(tid):
                 cleaned_prod = self._clean_product_name(stitle)
                 if not AnnotationFuser.is_unannotated(cleaned_prod):
-                    functional_results[qid] = {
+                    entry = {
                         "product": cleaned_prod,
                         "category": "general",
                         "gene_name": None,
@@ -144,7 +174,84 @@ class FunctionalAssigner:
                         "target_id": tid,
                         "source_db": "PhageScope",
                     }
+                    if rbp_match is not None:
+                        entry["rbp_match"] = rbp_match
+                    functional_results[qid] = entry
+                    continue
+
+            # 参考蛋白本身未标明具体功能但已通过 MD5 回标为 PhaRBP：直接赋予候选 RBP 描述
+            if rbp_match is not None:
+                functional_results[qid] = {
+                    "product": "Putative receptor-binding protein (PhaRBP)",
+                    "category": "tail",
+                    "gene_name": None,
+                    "evalue": hit["evalue"],
+                    "identity": hit["identity"],
+                    "target_id": tid,
+                    "source_db": "PhageScope",
+                    "rbp_match": rbp_match,
+                }
         return functional_results
+
+    def _augment_with_pharbp_db(
+        self,
+        query_faa: Path,
+        work_dir: Path,
+        functional_results: Dict[str, Dict[str, Any]],
+        threads: int,
+        evalue_threshold: float = 1e-10,
+        identity_threshold: float = 35.0,
+    ) -> None:
+        """
+        对去重 PhaRBP 微型专库 (`phagescope_rbp`, ~1.4 万条代表蛋白) 执行亚秒级 BLASTP 补充扫描。
+
+        仅当专库索引存在时运行；旧库无该索引时静默跳过，保持向后兼容。
+        """
+        rbp_db_ready = self.phagescope_dir.exists() and any(self.phagescope_dir.glob("phagescope_rbp.p*"))
+        if not rbp_db_ready:
+            return
+        rbp_out = work_dir / "blastp_pharbp_hits.tsv"
+        ok = self._run_blastp_query(query_faa, self.phagescope_dir, "phagescope_rbp", rbp_out, threads, evalue_threshold)
+        if not ok:
+            return
+        rbp_hits_map, rbp_tids = self._parse_blastp_hits(rbp_out, identity_threshold)
+        if not rbp_hits_map:
+            return
+        rbp_meta_map = PhageScopeIndex(self.phagescope_dir).lookup_rbp_by_protein_ids(rbp_tids)
+        added = 0
+        for qid, hit in rbp_hits_map.items():
+            tid = hit["target_id"]
+            rbp_meta = rbp_meta_map.get(tid) or {}
+            rbp_match = {
+                "target_id": tid,
+                "asset_id": rbp_meta.get("asset_id", ""),
+                "identity": hit["identity"],
+                "evalue": hit["evalue"],
+                "plddt_mean": rbp_meta.get("plddt_mean", 0.0),
+                "source": rbp_meta.get("source") or "PhaRBP",
+                "method": rbp_meta.get("method", ""),
+            }
+            if qid in functional_results:
+                if not functional_results[qid].get("rbp_match"):
+                    functional_results[qid]["rbp_match"] = rbp_match
+                    added += 1
+            else:
+                functional_results[qid] = {
+                    "product": "Putative receptor-binding protein (PhaRBP)",
+                    "category": "tail",
+                    "gene_name": None,
+                    "evalue": hit["evalue"],
+                    "identity": hit["identity"],
+                    "target_id": tid,
+                    "source_db": "PhageScope",
+                    "rbp_match": rbp_match,
+                }
+                added += 1
+        self.diagnostics.setdefault("phagescope", {})["rbp_dedicated_hits"] = len(rbp_hits_map)
+        self.diagnostics["phagescope"]["rbp_matched"] = max(
+            int(self.diagnostics["phagescope"].get("rbp_matched") or 0),
+            added,
+        )
 
     def _cascade_swissprot_annotation(
         self,
@@ -292,8 +399,17 @@ class FunctionalAssigner:
         metadata_map = self._load_metadata_for_ids(target_ids)
         self.diagnostics["phagescope"]["metadata_matched"] = len(metadata_map)
 
-        functional_results = self._assemble_phagescope_results(hits_map, metadata_map)
+        rbp_map = PhageScopeIndex(self.phagescope_dir).lookup_rbp_by_protein_ids(target_ids)
+        self.diagnostics["phagescope"]["rbp_matched"] = len(rbp_map)
+
+        functional_results = self._assemble_phagescope_results(hits_map, metadata_map, rbp_map=rbp_map)
         self.diagnostics.setdefault("phagescope", {})["assigned"] = len(functional_results)
+
+        # 若本地具备去重 PhaRBP 微型专库 (phagescope_rbp, ~10MB)，顺手执行一次亚秒级专属扫描，
+        # 避免 454 万全库中大量近缘拷贝挤出 Top-5 导致真实 RBP 漏检
+        self._augment_with_pharbp_db(
+            query_faa, work_dir, functional_results, threads, evalue_threshold=min(evalue_threshold, 1e-10)
+        )
 
         self._cascade_swissprot_annotation(
             query_faa, work_dir, functional_results, threads, evalue_threshold, identity_threshold, on_progress
@@ -330,13 +446,14 @@ class FunctionalAssigner:
         short_db_dir, target_db_name = prepare_short_db_target(db_dir / db_name)
         short_query = get_short_path_name(str(query_faa.resolve()))
         short_out = get_short_path_name(str(out_tsv.resolve()))
+        max_targets = 5 if tool_name == "blastp" else 1
         args = [
             "-query", short_query,
             "-db", target_db_name,
             "-out", short_out,
             "-outfmt", "6 qseqid sseqid pident length evalue bitscore stitle",
             "-evalue", str(evalue_threshold),
-            "-max_target_seqs", "1",
+            "-max_target_seqs", str(max_targets),
             "-num_threads", str(threads),
         ]
         wsl_q = to_wsl_path(query_faa)
@@ -347,7 +464,7 @@ class FunctionalAssigner:
             f"-query {shlex.quote(wsl_q)} -db {shlex.quote(target_db_name)} "
             f"-out {shlex.quote(wsl_out)} "
             f"-outfmt '6 qseqid sseqid pident length evalue bitscore stitle' "
-            f"-evalue {float(evalue_threshold)} -max_target_seqs 1 -num_threads {int(threads)}"
+            f"-evalue {float(evalue_threshold)} -max_target_seqs {max_targets} -num_threads {int(threads)}"
         )
 
         try:

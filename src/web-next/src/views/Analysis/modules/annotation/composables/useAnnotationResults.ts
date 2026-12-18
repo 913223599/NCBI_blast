@@ -28,6 +28,7 @@ export function useAnnotationResults(
   const selectedStrandFilter = ref<string>('ALL')
   const selectedCategoryFilter = ref<string>('ALL')
   const selectedEngineFilter = ref<string>('ALL')
+  const onlyRbpFilter = ref<boolean>(false)
   const currentPage = ref<number>(1)
   const pageSize = ref<number>(20)
   const expandedRowId = ref<string | null>(null)
@@ -74,6 +75,11 @@ export function useAnnotationResults(
     return Array.from(engs)
   })
 
+  const rbpCount = computed(() => {
+    const tagged = (props.task.features || []).filter((f) => Boolean(f.is_rbp)).length
+    return tagged > 0 ? tagged : Number(props.task.summary?.rbp_count || 0)
+  })
+
   const filteredFeatures = computed(() => {
     const list = props.task.features || []
     const q = searchQuery.value.trim().toLowerCase()
@@ -83,6 +89,7 @@ export function useAnnotationResults(
       if (selectedStrandFilter.value !== 'ALL' && item.strand !== selectedStrandFilter.value) return false
       if (selectedCategoryFilter.value !== 'ALL' && item.category !== selectedCategoryFilter.value) return false
       if (selectedEngineFilter.value !== 'ALL' && item.source_engine !== selectedEngineFilter.value) return false
+      if (onlyRbpFilter.value && !item.is_rbp) return false
       if (q) {
         return (
           Boolean(item.locus_tag?.toLowerCase().includes(q)) ||
@@ -91,7 +98,10 @@ export function useAnnotationResults(
           Boolean(item.category?.toLowerCase().includes(q)) ||
           Boolean(item.source_engine?.toLowerCase().includes(q)) ||
           Boolean(item.phrog && (`phrog ${item.phrog}`.toLowerCase().includes(q) || item.phrog.toLowerCase().includes(q))) ||
-          Boolean(item.function?.toLowerCase().includes(q))
+          Boolean(item.function?.toLowerCase().includes(q)) ||
+          Boolean(item.is_rbp && ('rbp'.includes(q) || 'pharbp'.includes(q))) ||
+          Boolean(item.rbp_info?.asset_id?.toLowerCase().includes(q)) ||
+          Boolean(item.rbp_info?.target_id?.toLowerCase().includes(q))
         )
       }
       return true
@@ -157,6 +167,8 @@ export function useAnnotationResults(
     selectedStrandFilter,
     selectedCategoryFilter,
     selectedEngineFilter,
+    onlyRbpFilter,
+    rbpCount,
     currentPage,
     pageSize,
     expandedRowId,

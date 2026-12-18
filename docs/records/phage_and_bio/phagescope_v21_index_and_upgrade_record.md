@@ -30,6 +30,13 @@ PhageScope 2.1 官网公开下载清单包含 325 个文件（全量 91.86 GiB�
 - [src/backend/utils/bio_db/providers.py](../../../src/backend/utils/bio_db/providers.py) 与 [src/core/bio_db_markers.py](../../../src/core/bio_db_markers.py)：`PhageScopeDatabase.get_status()` 透出 `needs_upgrade`、`upgrade_hint`、`missing_components`、`schema_version` 与真实版本标签。
 - [src/web-next/src/components/settings/DatabasePanel.vue](../../../src/web-next/src/components/settings/DatabasePanel.vue) 及 `useDatabasePanel.ts` / `databasePanel.css`：老库展示「兼容运行（建议升级）」、琥珀色升级提示条与非危险的「增量升级」确认交互。
 
+### 2.4 PhaRBP 离线 MD5 提纯与全链路抗突变 RBP 检出（v2.7.109）
+- **离线回标与微型专库**：`build_phagescope_sqlite_index()` 流式扫描 `phagescope_proteins.faa` 计算每条蛋白序列 MD5，与 `rbp_manifest` 精准对账，将 **46,572 条参考蛋白**写入 SQLite `rbp_proteins` 表，并按 `seq_md5` 去重导出 **14,287 条唯一代表蛋白**至 `protein_fasta/phagescope_rbp.faa`；`fetch_phagescope.py` 自动用 **0.32 秒**在独立临时子目录构建微型 BLAST+ v5 专库 `phagescope_rbp`（规避 454 万全库近缘拷贝稀释 Top-5 导致的漏检）。
+- **注释流水线与前端透出**：
+  - `FunctionalAssigner` 在全库 BLASTP（升至 Top-5）后自动对 `phagescope_rbp` 执行亚秒级专属扫描，对新测序噬菌体蛋白容许序列突变；旧库无该索引时静默跳过保持兼容。
+  - `FeatureItem` 新增 `is_rbp` / `rbp_info`，`AnnotationSummary` 新增 `rbp_count`；`HomologyEngine` 无论 CDS 此前是否已被 Pharokka 注释均自动挂载 PhaRBP 标记（未注释基因同时补全为 `Putative receptor-binding protein (PhaRBP)`）。
+  - 前端 [AnnotationResults.vue](../../../src/web-next/src/views/Analysis/modules/annotation/components/AnnotationResults.vue) 新增 `RBP` 徽章、顶部「候选 RBP (N)」一键筛选按钮及展开行 PhaRBP 证据详情（参考蛋白、相似度、E-value、PhaRBP 编号与 pLDDT）。
+
 ## 3. 验证结果
 
 - **后端单测**：`tests/test_phagescope_index_and_upgrade.py`、`tests/test_annotation_pipeline_stages.py`、`tests/test_phase1_annotation_safety_lifestyle.py`、`tests/test_static_safety_guards.py`、`tests/test_core_layer_and_task_db.py`、`tests/test_repo_hygiene.py` 全绿通过。
@@ -40,4 +47,5 @@ PhageScope 2.1 官网公开下载清单包含 325 个文件（全量 91.86 GiB�
   - `makeblastdb`（BLAST+ v5）建库耗时 **93.4 秒**，产出 8 个正式索引文件（总索引体积 1.40 GiB）；
   - `phagescope_meta.sqlite` 建库耗时 **31 秒**（体积 **863.75 MB**），入库 **3,286,851 条有效蛋白注释**、**77,745 条 ICTV MSL41 噬菌体元数据**、**1,687 AMR / 22,275 VF / 185,554 Acr 安全标记**、**1,327,916 条 vOTU 映射**与 **55,622 条 PhaRBP 清单**；
   - 实测全表查询耗时：100 条蛋白（50 RefSeq + 50 TemPhD）**0.82 ms**、ICTV MSL41 噬菌体查询 **0.50 ms**、vOTU 查询 **0.44 ms**、安全标记查询 **0.36 ms**；
-  - 端到端原生 Windows `blastp`（454 万蛋白库）+ `FunctionalAssigner` SQLite 回填实测 **3.5 秒**一次通过，`inspect_phagescope_status()` 与 `PhageScopeDatabase.get_status()` 均返回 `installed=True`、`needs_upgrade=False`、`version="v2.1（6库+高速索引）"`。
+  - 端到端原生 Windows `blastp`（454 万蛋白库）+ `FunctionalAssigner` SQLite 回填实测 **3.5 秒**一次通过，`inspect_phagescope_status()` 与 `PhageScopeDatabase.get_status()` 均返回 `installed=True`、`needs_upgrade=False`、`version="v2.1（6库+高速索引）"`；
+  - 抗突变 PhaRBP 端到端真机实测：对 `NP_040590.1` 人工制造 15 个点突变（相似度 92.19%，直接 MD5 查表为 0 命中），经真实 `HomologyEngine` + `phagescope_rbp` 微型专库扫描，精准检出 `is_rbp=True`、`target_id=NP_040590.1`、`asset_id=PHARP:13712a37...`、`pLDDT=87.38`。

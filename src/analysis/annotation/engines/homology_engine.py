@@ -82,6 +82,7 @@ class HomologyEngine(BaseAnnotationEngine):
             return 0
 
         updated_count = 0
+        rbp_tagged_count = 0
         for feat in features:
             if feat.feature_type != "CDS":
                 continue
@@ -94,6 +95,24 @@ class HomologyEngine(BaseAnnotationEngine):
             if not hit:
                 continue
 
+            # 无论该 CDS 此前是否已有功能名称，只要 BLASTP 同源命中 PhaRBP 回标蛋白即附加候选 RBP 标记
+            rbp_match = hit.get("rbp_match")
+            if isinstance(rbp_match, dict):
+                feat.is_rbp = True
+                feat.rbp_info = dict(rbp_match)
+                if "PhaRBP" not in feat.evidence_sources:
+                    feat.evidence_sources.append("PhaRBP")
+                rbp_note = (
+                    f"[PhaRBP] 同源命中参考 RBP {rbp_match.get('target_id', '')} "
+                    f"(相似度 {rbp_match.get('identity', 0)}%, E={rbp_match.get('evalue', '')}, "
+                    f"编号 {rbp_match.get('asset_id', '')}, pLDDT={rbp_match.get('plddt_mean', 0):.1f})"
+                )
+                if not feat.notes:
+                    feat.notes = rbp_note
+                elif "[PhaRBP]" not in feat.notes:
+                    feat.notes = f"{feat.notes}; {rbp_note}"
+                rbp_tagged_count += 1
+
             source_name = hit.get("source_db") or "PhageScope"
             method_desc = "RPS-BLAST" if "CDD" in source_name or "Pfam" in source_name else "BLASTP"
             cand_data = {
@@ -105,7 +124,9 @@ class HomologyEngine(BaseAnnotationEngine):
             if AnnotationFuser.complement_single_feature(feat, cand_data, engine_name=source_name):
                 updated_count += 1
 
+        self.diagnostics["rbp_tagged"] = rbp_tagged_count
         if on_progress:
-            on_progress(100, f"权威同源库成功赋予并更新 {updated_count} 个基因的生物学功能 (剩余 {unannotated_count - updated_count} 个待补充)...", None)
+            rbp_suffix = f"，检出 {rbp_tagged_count} 个候选 PhaRBP" if rbp_tagged_count > 0 else ""
+            on_progress(100, f"权威同源库成功赋予并更新 {updated_count} 个基因的生物学功能{rbp_suffix}...", None)
 
         return updated_count

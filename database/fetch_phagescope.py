@@ -409,16 +409,25 @@ class PhageScopeUpdater:
                 stats["optional_missing"] += 1
         return stats
 
-    def _build_makeblastdb_command(self, staging_dir: Path) -> Tuple[List[str], Optional[str]]:
+    def _build_makeblastdb_command(
+        self,
+        staging_dir: Path,
+        *,
+        in_fasta: Optional[Path] = None,
+        db_name: Optional[str] = None,
+        title: str = "PhageScope 2.1 Curated Proteins",
+    ) -> Tuple[List[str], Optional[str]]:
         """
         优先构造本机 makeblastdb 参数列表，缺失时回退 WSL 安全参数列表。
 
         BLAST+ v5 的 .pjs/.pdb 内部会记录 `-out` 前缀名，因此必须在独立临时子目录中使用
-        最终正式库名 `phagescope_proteins` 建库，成功后整批移回正式目录，禁止改前缀重命名。
+        最终正式库名建库，成功后整批移回正式目录，禁止改前缀重命名。
         """
+        target_in = in_fasta or self.target_fasta
+        target_name = db_name or self.db_name
         native_bin = ToolConfig.resolve_bio_tool("makeblastdb")
         if native_bin is not None:
-            rel_in = os.path.relpath(self.target_fasta.resolve(), staging_dir.resolve())
+            rel_in = os.path.relpath(target_in.resolve(), staging_dir.resolve())
             cmd = [
                 get_short_path_name(str(native_bin)),
                 "-in",
@@ -426,9 +435,9 @@ class PhageScopeUpdater:
                 "-dbtype",
                 "prot",
                 "-title",
-                "PhageScope 2.1 Curated Proteins",
+                title,
                 "-out",
-                self.db_name,
+                target_name,
             ]
             return cmd, get_short_path_name(str(staging_dir.resolve()))
 
@@ -437,8 +446,8 @@ class PhageScopeUpdater:
 
         distro = WSLManager.get_best_distro()
         WSLManager.ensure_project_link()
-        wsl_fasta = WSLManager.to_wsl_path(str(self.target_fasta))
-        wsl_out = WSLManager.to_wsl_path(str(staging_dir / self.db_name))
+        wsl_fasta = WSLManager.to_wsl_path(str(target_in))
+        wsl_out = WSLManager.to_wsl_path(str(staging_dir / target_name))
         cmd = [
             "wsl",
             "-d",
@@ -449,23 +458,29 @@ class PhageScopeUpdater:
             "-dbtype",
             "prot",
             "-title",
-            "PhageScope 2.1 Curated Proteins",
+            title,
             "-out",
             wsl_out,
         ]
         return cmd, None
 
-    async def build_blastdb(self) -> bool:
-        """在独立临时子目录用正式库名构建 BLAST+ v5 索引，成功后再整批替换正式索引，防损旧库且保持内部名称一致。"""
-        staging_dir = self.db_dir / "_staging_blastdb"
+    async def _build_single_blastdb(
+        self,
+        in_fasta: Path,
+        db_name: str,
+        title: str,
+        staging_folder_name: str,
+    ) -> bool:
+        """在独立临时子目录用正式库名构建 BLAST+ v5 索引，成功后再整批移回正式目录。"""
+        staging_dir = self.db_dir / staging_folder_name
         if staging_dir.exists():
             for leftover in staging_dir.glob("*"):
                 if leftover.is_file():
                     leftover.unlink(missing_ok=True)
         staging_dir.mkdir(parents=True, exist_ok=True)
 
-        logger.info("开始构建 PhageScope 2.1 BLAST 蛋白索引...")
-        cmd, cwd = self._build_makeblastdb_command(staging_dir)
+        logger.info("开始构建 BLAST 蛋白索引: %s", db_name)
+        cmd, cwd = self._build_makeblastdb_command(staging_dir, in_fasta=in_fasta, db_name=db_name, title=title)
         logger.info("执行建库命令: %s", " ".join(cmd))
         proc = await asyncio.create_subprocess_exec(*cmd, cwd=cwd)
         await proc.communicate()
@@ -478,29 +493,49 @@ class PhageScopeUpdater:
                 staging_dir.rmdir()
             except OSError:
                 pass
-            logger.error("PhageScope BLAST 索引构建失败，退出码: %s（原索引未受影响）", proc.returncode)
+            logger.error("BLAST 索引 %s 构建失败，退出码: %s（原索引未受影响）", db_name, proc.returncode)
             return False
 
-        staged_files = list(staging_dir.glob(f"{self.db_name}.*"))
+        staged_files = list(staging_dir.glob(f"{db_name}.*"))
         if not staged_files:
-            logger.error("makeblastdb 返回 0 但未找到生成的索引文件")
+            logger.error("makeblastdb 返回 0 但未找到生成的索引文件: %s", db_name)
             return False
 
-        # 先清理旧索引中不再存在的分片后缀，再逐个原子替换新分片
         new_names = {f.name for f in staged_files}
-        for old_file in self.db_dir.glob(f"{self.db_name}.*"):
+        for old_file in self.db_dir.glob(f"{db_name}.*"):
             if old_file.name not in new_names:
                 old_file.unlink(missing_ok=True)
         for staged in staged_files:
-            target = self.db_dir / staged.name
-            os.replace(staged, target)
+            os.replace(staged, self.db_dir / staged.name)
         try:
             staging_dir.rmdir()
         except OSError:
             pass
 
-        logger.info("PhageScope 2.1 BLAST 蛋白索引原子切换完成 (%d 个索引文件)", len(staged_files))
+        logger.info("BLAST 蛋白索引 %s 原子切换完成 (%d 个索引文件)", db_name, len(staged_files))
         return True
+
+    async def build_blastdb(self) -> bool:
+        """构建主蛋白库 `phagescope_proteins` BLAST+ v5 索引。"""
+        return await self._build_single_blastdb(
+            self.target_fasta,
+            self.db_name,
+            "PhageScope 2.1 Curated Proteins",
+            "_staging_blastdb",
+        )
+
+    async def build_rbp_blastdb(self) -> bool:
+        """构建去重 PhaRBP 候选蛋白微型专库 `phagescope_rbp`（仅 ~10 MB，用于抗突变高精度 RBP 检出）。"""
+        rbp_faa = self.db_dir / "protein_fasta" / "phagescope_rbp.faa"
+        if not rbp_faa.exists() or rbp_faa.stat().st_size == 0:
+            logger.info("未生成 phagescope_rbp.faa，跳过 PhaRBP 微型专库构建")
+            return True
+        return await self._build_single_blastdb(
+            rbp_faa,
+            "phagescope_rbp",
+            "PhageScope 2.1 PhaRBP Curated Receptors",
+            "_staging_rbp_blastdb",
+        )
 
     def _cleanup_broken_legacy_entry(self) -> None:
         """安全清理历史残留的悬空目录项 database/phagescope/phagescope（兼容 WinError 1920）。"""
@@ -530,6 +565,8 @@ class PhageScopeUpdater:
         if rebuild_index_only:
             logger.info("仅执行本地 SQLite 元数据索引重建...")
             build_phagescope_sqlite_index(self.db_dir)
+            if not skip_blastdb:
+                await self.build_rbp_blastdb()
             return True
 
         if offline_build:
@@ -557,6 +594,8 @@ class PhageScopeUpdater:
                 return False
 
         build_phagescope_sqlite_index(self.db_dir)
+        if not skip_blastdb:
+            await self.build_rbp_blastdb()
         return True
 
 

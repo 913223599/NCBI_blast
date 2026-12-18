@@ -80,6 +80,8 @@ class FeatureItem(BaseModel):
     extra_qualifiers: Dict[str, List[str]] = Field(default_factory=dict)  # 其他保留的原生 GenBank qualifier
     source_engine: Optional[str] = None  # 首次提供/更新该特征的引擎
     evidence_sources: List[str] = Field(default_factory=list)  # 证据链来源列表
+    is_rbp: bool = False  # 是否经 PhaRBP 参考库同源匹配判定为候选受体结合蛋白
+    rbp_info: Optional[Dict[str, Any]] = None  # PhaRBP 同源匹配明细 (target_id/asset_id/identity/evalue/plddt_mean)
     notes: Optional[str] = None
 
 
@@ -97,6 +99,7 @@ class AnnotationSummary(BaseModel):
     total_features: int = 0
     annotated_count: int = 0
     hypothetical_count: int = 0
+    rbp_count: int = 0
     coding_density_pct: float = 0.0
     avg_gene_length: float = 0.0
     engine_contributions: Dict[str, int] = Field(default_factory=dict)
