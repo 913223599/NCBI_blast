@@ -78,6 +78,7 @@ docs/
 - [records/phage_and_bio/phold_colon_fix_and_gpu_residency_record.md](records/phage_and_bio/phold_colon_fix_and_gpu_residency_record.md) — Phold 冒号崩溃修复、WSL 常驻 ProstT5 显存复用与跨模块 GPU 租约留档（v2.7.107）
 - [records/phage_and_bio/phagescope_v21_index_and_upgrade_record.md](records/phage_and_bio/phagescope_v21_index_and_upgrade_record.md) — PhageScope 2.1 高价值数据整合、SQLite 索引加速、旧版平滑升级与全量表业务联动留档（v2.7.108 – v2.7.111）
 - [records/phage_and_bio/rbp_classifier_and_pangenomics_algo_record.md](records/phage_and_bio/rbp_classifier_and_pangenomics_algo_record.md) — RBP 统一判别器精修、泛基因组比较算法审计修复与跨模块联动留档（v2.7.110）
+- [records/phage_and_bio/phylo_workbench_refactor_record.md](records/phage_and_bio/phylo_workbench_refactor_record.md) — 系统发育树构建与多环出图模块全栈重构留档（单一样式源、真联动与工作台拆解）
 
 ### 3.3 工程治理与通用文档 (`records/engineering/`)
 

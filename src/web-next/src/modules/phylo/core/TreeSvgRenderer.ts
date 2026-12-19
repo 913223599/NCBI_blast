@@ -13,10 +13,20 @@ import {
   splitTaxonomicLabelSegments,
   type JournalThemeConfig,
 } from './JournalTheme'
-import type { TreeVisualSettings } from '../types/phylo'
+import type { TreeFontFamily, TreeVisualSettings } from '../types/phylo'
 
 export const SVG_NS = 'http://www.w3.org/2000/svg'
 export const FONT_STACK = 'Arial, Helvetica, "Microsoft YaHei", sans-serif'
+
+export function resolveFontStack(fontFamily?: TreeFontFamily): string {
+  if (fontFamily === 'serif') {
+    return '"Times New Roman", Georgia, "SimSun", serif'
+  }
+  if (fontFamily === 'monospace') {
+    return 'Consolas, "Courier New", monospace'
+  }
+  return FONT_STACK
+}
 
 export interface WorldBox {
   minX: number
@@ -128,7 +138,7 @@ export function createSvgCladesGroup(
         bTxt.setAttribute('x', (bx + 6).toFixed(1))
         bTxt.setAttribute('y', ((yTop + yBot) * 0.5).toFixed(1))
         bTxt.setAttribute('dominant-baseline', 'middle')
-        bTxt.setAttribute('font-family', FONT_STACK)
+        bTxt.setAttribute('font-family', resolveFontStack(settings.fontFamily))
         bTxt.setAttribute('font-size', `${Math.max(10, settings.fontSize - 1)}`)
         bTxt.setAttribute('font-weight', '700')
         if (isFormalTaxonName(cl.taxonName)) bTxt.setAttribute('font-style', 'italic')
@@ -255,13 +265,14 @@ function appendMetadataHeaders(
   if (settings.layout === 'rect' && settings.showMetadataStrips && model.hasNodeMetadata && bounds?.labelEndX) {
     const stripX = bounds.labelEndX + 8
     const headerY = -12
+    const fontStack = resolveFontStack(settings.fontFamily)
     const addHeader = (x: number, text: string, color: string) => {
       const h = document.createElementNS(SVG_NS, 'text')
       h.setAttribute('x', x.toFixed(1))
       h.setAttribute('y', headerY.toFixed(1))
       h.setAttribute('font-size', '10')
       h.setAttribute('font-weight', '700')
-      h.setAttribute('font-family', FONT_STACK)
+      h.setAttribute('font-family', fontStack)
       h.setAttribute('fill', color)
       h.textContent = text
       frag.appendChild(h)
@@ -278,6 +289,7 @@ function appendMetadataHeaders(
   }
 
   if (settings.layout === 'circular' && settings.showMetadataStrips && model.hasNodeMetadata) {
+    const fontStack = resolveFontStack(settings.fontFamily)
     const addRingTag = (rMid: number, text: string, color: string) => {
       const t = document.createElementNS(SVG_NS, 'text')
       t.setAttribute('x', rMid.toFixed(1))
@@ -285,7 +297,7 @@ function appendMetadataHeaders(
       t.setAttribute('text-anchor', 'middle')
       t.setAttribute('font-size', '9')
       t.setAttribute('font-weight', '700')
-      t.setAttribute('font-family', FONT_STACK)
+      t.setAttribute('font-family', fontStack)
       t.setAttribute('fill', color)
       t.textContent = text
       frag.appendChild(t)
@@ -334,7 +346,7 @@ function appendRectMetadataStrips(
   gTxt.setAttribute('y', node.y.toFixed(2))
   gTxt.setAttribute('dominant-baseline', 'middle')
   gTxt.setAttribute('font-size', `${Math.max(9, settings.fontSize - 2)}`)
-  gTxt.setAttribute('font-family', FONT_STACK)
+  gTxt.setAttribute('font-family', resolveFontStack(settings.fontFamily))
   if (isFormalTaxonName(genusStr)) gTxt.setAttribute('font-style', 'italic')
   gTxt.setAttribute('fill', '#475569')
   frag.appendChild(gTxt)
@@ -382,7 +394,7 @@ function appendRectMetadataStrips(
     kbTxt.setAttribute('y', node.y.toFixed(2))
     kbTxt.setAttribute('dominant-baseline', 'middle')
     kbTxt.setAttribute('font-size', `${Math.max(8, settings.fontSize - 3)}`)
-    kbTxt.setAttribute('font-family', FONT_STACK)
+    kbTxt.setAttribute('font-family', resolveFontStack(settings.fontFamily))
     kbTxt.setAttribute('fill', '#64748b')
     frag.appendChild(kbTxt)
   }
@@ -405,6 +417,7 @@ export function createSvgNodesGroup(opts: SvgNodesRenderOptions): SVGGElement {
   group.setAttribute('class', 'phylo-nodes')
   if (!model.root) return group
 
+  const fontStack = resolveFontStack(settings.fontFamily)
   const query = (settings.searchQuery || '').trim().toLowerCase()
   const frag = document.createDocumentFragment()
   const inViewport = (x: number, y: number): boolean =>
@@ -466,12 +479,16 @@ export function createSvgNodesGroup(opts: SvgNodesRenderOptions): SVGGElement {
         const isRad = settings.layout === 'circular' || settings.layout === 'unrooted'
         if (!isRad || node.radius > 16 || ufVal >= 95) {
           const supTxt = document.createElementNS(SVG_NS, 'text')
-          supTxt.setAttribute('x', (isRad ? node.x : node.x - 6).toFixed(2))
-          supTxt.setAttribute('y', (node.y - (isRad ? 6 : 5)).toFixed(2))
+          supTxt.setAttribute('x', (isRad ? node.x : node.x - 7).toFixed(2))
+          supTxt.setAttribute('y', (node.y - (isRad ? 7 : 7)).toFixed(2))
           supTxt.setAttribute('text-anchor', isRad ? 'middle' : 'end')
           supTxt.setAttribute('font-size', `${Math.max(isRad ? 7 : 8, settings.fontSize - (isRad ? 4 : 3))}`)
-          supTxt.setAttribute('font-family', FONT_STACK)
+          supTxt.setAttribute('font-family', fontStack)
           supTxt.setAttribute('fill', isStrongUf ? '#0f172a' : '#475569')
+          supTxt.style.paintOrder = 'stroke'
+          supTxt.style.stroke = '#ffffff'
+          supTxt.style.strokeWidth = '2.6px'
+          supTxt.style.strokeLinejoin = 'round'
           if (isStrongUf) supTxt.setAttribute('font-weight', '700')
           supTxt.textContent = node.supportLabel || String(Math.round(ufVal))
           frag.appendChild(supTxt)
@@ -516,7 +533,7 @@ export function createSvgNodesGroup(opts: SvgNodesRenderOptions): SVGGElement {
         const rawLabel = node.collapsed ? `[折叠支系: ${node.leafCount} 条]` : displayText
         appendStyledLabelText(label, rawLabel, Boolean(settings.italicizeTaxa) && !node.collapsed, role === 'outgroup')
         label.setAttribute('font-size', `${settings.fontSize}`)
-        label.setAttribute('font-family', FONT_STACK)
+        label.setAttribute('font-family', fontStack)
         label.setAttribute('fill', isMatch ? '#dc2626' : labelFill)
         if (isMatch || role === 'query') label.setAttribute('font-weight', '700')
 

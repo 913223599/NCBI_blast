@@ -70,7 +70,7 @@ function formatModelLabel(model: string): string {
   <div class="phylo-panel">
     <div class="panel-header">
       <h3 class="panel-title">
-        {{ isPhageMode ? '第 3-5 步：标志基因、比对与建树' : '分析管线配置' }}
+        {{ isPhageMode ? '标志基因、比对与建树参数' : '分析管线配置' }}
       </h3>
       <button type="button" class="btn-link" @click="store.refreshCapabilities(true)">重检工具</button>
     </div>
@@ -94,7 +94,7 @@ function formatModelLabel(model: string): string {
     <!-- 噬菌体分类流程配置 -->
     <template v-if="isPhageMode">
       <div class="form-group">
-        <label>第 3 步：标志基因路径</label>
+        <label>标志基因路径</label>
         <select v-model="store.config.marker_mode" class="neo-select">
           <option value="terl">大末端酶亚基 TerL (55 PHROGs HMM 提取)</option>
           <option value="proteome">全基因组蛋白质组树 (DIAMOND S_G，目/科级)</option>
@@ -104,7 +104,7 @@ function formatModelLabel(model: string): string {
       <template v-if="store.config.marker_mode === 'terl'">
         <div class="form-row">
           <div class="form-group">
-            <label>第 4 步：MAFFT 算法</label>
+            <label>MAFFT 算法</label>
             <select v-model="store.config.msa_strategy" class="neo-select">
               <option value="linsi">L-INS-i (高精度首选)</option>
               <option value="einsi">E-INS-i (结构差异/长插入)</option>
@@ -125,7 +125,7 @@ function formatModelLabel(model: string): string {
 
         <div class="form-row">
           <div class="form-group">
-            <label>第 5 步：构树引擎</label>
+            <label>构树引擎</label>
             <select v-model="store.config.engine" class="neo-select">
               <option
                 v-for="eng in availableEngines"

@@ -634,6 +634,7 @@ def _draw_circular_on_axes(
     if req.journal_width == "single_col":
         base_font *= 0.86
     label_font = max(4.6, min(8.0, base_font))
+    label_font = max(4.2, min(11.5, label_font * float(req.font_scale)))
 
     if macro_mode:
         ring_start_r = tip_r + 0.025
@@ -685,7 +686,7 @@ def _draw_circular_on_axes(
             zorder=10,
         )
 
-    if req.use_branch_lengths and max_depth > 0:
+    if req.show_scale_bar and req.use_branch_lengths and max_depth > 0:
         sb_val, sb_text = compute_nice_scale_bar(max_depth)
         sb_len = (sb_val / max_depth) * tree_span_r
         sb_x = x_min + 0.06

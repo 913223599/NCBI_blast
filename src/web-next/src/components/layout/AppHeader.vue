@@ -277,7 +277,7 @@ onUnmounted(() => {
         {{ t('header.home') }}
       </button>
       <span v-if="currentPath !== '/'" class="crumb-sep" aria-hidden="true">/</span>
-      <template v-if="currentPath !== '/' && stageLabel">
+      <template v-if="currentPath !== '/' && stageLabel && stageLabel !== displayPageTitle">
         <span class="crumb-stage">{{ stageLabel }}</span>
         <span class="crumb-sep" aria-hidden="true">/</span>
       </template>

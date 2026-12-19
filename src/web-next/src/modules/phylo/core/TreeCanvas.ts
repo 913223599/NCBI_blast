@@ -255,7 +255,7 @@ export class PhyloTreeCanvas {
 
   private updateScaleBar(): void {
     if (!this.scaleBarEl || !this.scaleBarLineEl || !this.scaleBarTextEl || !this.bounds || !this.settings) return
-    if (!this.settings.useBranchLengths) {
+    if (!this.settings.showScaleBar || !this.settings.useBranchLengths) {
       this.scaleBarEl.style.display = 'none'
       return
     }

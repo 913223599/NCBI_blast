@@ -28,6 +28,7 @@ import PanGenomicsModule from '../Analysis/modules/pan_genomics/PanGenomicsModul
 import SampleFilterPopover from '../Analysis/modules/pan_genomics/components/subcomponents/SampleFilterPopover.vue'
 import PhyloWorkbench from '../../modules/phylo/components/PhyloWorkbench.vue'
 import PublicationFigurePreview from '../../modules/phylo/components/PublicationFigurePreview.vue'
+import VisualStylePanel from '../../modules/phylo/components/VisualStylePanel.vue'
 import StudioPreviewStage from '../../modules/figure_studio/components/StudioPreviewStage.vue'
 import GenomeMapTool from '../../modules/figure_studio/components/GenomeMapTool.vue'
 import SyntenyRibbonTool from '../../modules/figure_studio/components/SyntenyRibbonTool.vue'
@@ -469,29 +470,86 @@ describe('Phase 3 Wave 3C W3.4 五大工作台精修与联动测试', () => {
     expect(wbWrapper.find('[data-testid="phylo-step-btn-review"]').classes()).toContain('active')
     expect(wbWrapper.find('.send-to-menu').exists()).toBe(true)
 
-    // 4 步 Stepper 均可切换
+    // 4 步 Stepper 均可切换，且全程保持右侧画布双栏铺满
     await wbWrapper.find('[data-testid="phylo-step-btn-input"]').trigger('click')
     expect(wbWrapper.find('[data-testid="phylo-step-btn-input"]').classes()).toContain('active')
+    expect(wbWrapper.find('.wb-canvas').exists()).toBe(true)
     await wbWrapper.find('[data-testid="phylo-step-btn-strategy"]').trigger('click')
     expect(wbWrapper.find('[data-testid="phylo-step-btn-strategy"]').classes()).toContain('active')
+    expect(wbWrapper.find('.wb-canvas').exists()).toBe(true)
     await wbWrapper.find('[data-testid="phylo-step-btn-execute"]').trigger('click')
     expect(wbWrapper.find('[data-testid="phylo-step-btn-execute"]').classes()).toContain('active')
+    expect(wbWrapper.find('.wb-canvas').exists()).toBe(true)
     await wbWrapper.find('[data-testid="phylo-step-btn-review"]').trigger('click')
+    expect(wbWrapper.find('.wb-canvas').exists()).toBe(true)
 
-    // 统一样式联动到 store.visual 与 PublicationFigurePreview
+    // 侧栏支持收起与展开以最大化画布面积
+    const toggleBtn = wbWrapper.find('[data-testid="phylo-toggle-sidebar-btn"]')
+    expect(toggleBtn.exists()).toBe(true)
+    expect(toggleBtn.text()).toBe('收起栏')
+    await toggleBtn.trigger('click')
+    expect(toggleBtn.text()).toBe('展开栏')
+    expect(wbWrapper.find('.wb-sidebar').isVisible()).toBe(false)
+    await wbWrapper.find('[data-testid="phylo-toggle-sidebar-btn"]').trigger('click')
+    expect(wbWrapper.find('[data-testid="phylo-toggle-sidebar-btn"]').text()).toBe('收起栏')
+    expect(wbWrapper.find('.wb-sidebar').attributes('style') || '').not.toContain('display: none')
+
+    // 单一样式事实源联动：VisualStylePanel -> store.visual -> buildPublicationRequest & stale banner
+    const styleWrapper = mount(VisualStylePanel)
+    phyloStore.currentJob = {
+      job_id: 'job_pub_test',
+      title: 'Pub Test',
+      status: 'completed',
+      resolved_track: 'phage_taxonomy',
+      config: phyloStore.config,
+      profile: null,
+      stages: [],
+      progress: 100,
+      current_stage: 'done',
+      message: '',
+      error: null,
+      created_at: 0,
+      started_at: 0,
+      finished_at: 0,
+      elapsed_sec: 1,
+      newick: phyloStore.rawNewick,
+      metrics: null,
+      job_dir: '',
+      artifacts: {
+        publication_figures: [
+          {
+            filename: 'publication_circular.png',
+            format: 'png',
+            layout: 'circular',
+            size_bytes: 2048,
+            download_url: '/api/phylo/jobs/job_pub_test/export/figure/publication_circular.png',
+          },
+        ],
+      },
+    }
+    phyloStore.markPublicationRendered(phyloStore.rawNewick)
+
     const pubWrapper = mount(PublicationFigurePreview)
-    await wbWrapper.find('[data-testid="wb-style-theme-select"]').setValue('lancet')
-    await wbWrapper.find('[data-testid="wb-style-font-select"]').setValue('serif')
-    await wbWrapper.find('[data-testid="wb-style-fontsize-input"]').setValue('17')
+    expect(pubWrapper.find('[data-testid="pub-stale-banner"]').exists()).toBe(false)
+    expect(pubWrapper.find('[data-testid="pub-scale-bar"]').exists()).toBe(false)
+    expect(pubWrapper.find('[data-testid="pub-unified-style-bar"]').exists()).toBe(false)
+
+    await styleWrapper.find('[data-testid="phylo-style-theme-select"]').setValue('lancet')
+    await styleWrapper.find('[data-testid="phylo-style-font-select"]').setValue('serif')
+    await styleWrapper.find('[data-testid="phylo-style-fontsize-input"]').setValue('17')
     await nextTick()
 
     expect(phyloStore.visual.journalTheme).toBe('lancet')
+    expect(phyloStore.visual.fontFamily).toBe('serif')
     expect(phyloStore.visual.fontSize).toBe(17)
-    expect((pubWrapper.find('[data-testid="pub-style-theme-select"]').element as HTMLSelectElement).value).toBe('lancet')
-    expect((pubWrapper.find('[data-testid="pub-style-font-select"]').element as HTMLSelectElement).value).toBe('serif')
-    expect(pubWrapper.find('.pub-preview-wrap').classes()).toContain('theme-lancet')
+    const pubReq = phyloStore.buildPublicationRequest()
+    expect(pubReq.palette).toBe('lancet')
+    expect(pubReq.font_family).toBe('serif')
+    expect(pubReq.font_scale).toBeCloseTo(17 / 13, 2)
+    expect(pubWrapper.find('[data-testid="pub-stale-banner"]').exists()).toBe(true)
 
     wbWrapper.unmount()
+    styleWrapper.unmount()
     pubWrapper.unmount()
   })
 

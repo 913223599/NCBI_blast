@@ -310,6 +310,7 @@ export type LayoutMode = 'rect' | 'circular' | 'unrooted'
 export type SortMode = 'original' | 'ladder-right' | 'ladder-left' | 'taxonomic' | 'distance'
 export type LabelFormatType = 'name_acc' | 'name' | 'accession'
 export type JournalPaletteType = 'nature' | 'lancet' | 'okabe_ito' | 'monochrome'
+export type TreeFontFamily = 'sans-serif' | 'serif' | 'monospace'
 export type JournalWidthPresetType = 'auto' | 'single_col' | 'double_col'
 export type LabelDensityType = 'auto' | 'all' | 'smart_query'
 export type CladeShadingModeType = 'query_clade' | 'all_clades' | 'none'
@@ -322,6 +323,8 @@ export interface TreeVisualSettings {
   showSupport: boolean
   supportThreshold: number
   fontSize: number
+  fontFamily: TreeFontFamily
+  showScaleBar: boolean
   rowSpacing: number
   sortMode: SortMode
   searchQuery: string
@@ -340,6 +343,26 @@ export type PublicationSupportStyle = 'dots' | 'text' | 'both' | 'none'
 export type ItolExportFormatType = 'pdf' | 'svg' | 'png' | 'eps'
 export type ItolDisplayModeType = 'rectangular' | 'circular' | 'unrooted'
 
+export interface PublicationStyleOptions {
+  layout: PublicationLayoutType
+  formats: PublicationFormatType[]
+  dpi: number
+  support_style: PublicationSupportStyle
+  journal_width: JournalWidthPresetType
+  label_density: LabelDensityType
+  clade_shading_mode: CladeShadingModeType
+  show_genus_strip: boolean
+  show_host_strip: boolean
+  show_genome_length: boolean
+  show_gc_bar: boolean
+  show_query_star: boolean
+  top_genera_limit: number
+  subtree_max_leaves: number
+  show_figure_title: boolean
+  ladderize: boolean
+  title: string
+}
+
 export interface PublicationFigureRequest {
   layout: PublicationLayoutType
   formats: PublicationFormatType[]
@@ -354,6 +377,9 @@ export interface PublicationFigureRequest {
   clade_shading_mode?: CladeShadingModeType
   show_query_star?: boolean
   palette?: JournalPaletteType
+  font_family?: TreeFontFamily
+  font_scale?: number
+  show_scale_bar?: boolean
   journal_width?: JournalWidthPresetType
   label_density?: LabelDensityType
   top_genera_limit?: number

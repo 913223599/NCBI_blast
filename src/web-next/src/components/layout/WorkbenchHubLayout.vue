@@ -20,6 +20,7 @@ const props = withDefaults(
     backLabel?: string
     accent?: 'blue' | 'teal'
     gridMinWidth?: string
+    lockWorkspaceHeight?: boolean
   }>(),
   {
     activeTitle: '',
@@ -28,6 +29,7 @@ const props = withDefaults(
     backLabel: '',
     accent: 'blue',
     gridMinWidth: '300px',
+    lockWorkspaceHeight: false,
   }
 )
 
@@ -83,7 +85,7 @@ const emit = defineEmits<{
         <slot name="grid" />
       </div>
 
-      <div v-else class="tool-workspace">
+      <div v-else class="tool-workspace" :class="{ 'is-locked': lockWorkspaceHeight }">
         <slot name="workspace" />
       </div>
     </div>
@@ -109,8 +111,8 @@ const emit = defineEmits<{
 }
 
 .hub-header.compact {
-  padding: 8px 20px;
-  min-height: 44px;
+  padding: 5px 14px;
+  min-height: 38px;
   background: #f8fafc;
 }
 
@@ -204,8 +206,8 @@ const emit = defineEmits<{
   flex: 1;
   min-height: 0;
   display: grid;
-  gap: 16px;
-  padding: 30px 40px;
+  gap: 14px;
+  padding: 16px 20px;
   overflow-y: auto;
   align-content: start;
 }
@@ -217,5 +219,9 @@ const emit = defineEmits<{
   flex-direction: column;
   padding: 0;
   overflow-y: auto;
+}
+
+.tool-workspace.is-locked {
+  overflow: hidden;
 }
 </style>

@@ -346,6 +346,7 @@ PublicationLayoutType = Literal["circular", "half_circular", "rectangular", "com
 PublicationFormatType = Literal["pdf", "svg", "png"]
 PublicationSupportStyle = Literal["dots", "text", "both", "none"]
 PublicationPaletteType = Literal["nature", "lancet", "okabe_ito", "monochrome"]
+PublicationFontFamilyType = Literal["sans-serif", "serif", "monospace"]
 JournalWidthPresetType = Literal["auto", "single_col", "double_col"]
 LabelDensityType = Literal["auto", "all", "smart_query"]
 CladeShadingModeType = Literal["query_clade", "all_clades", "none"]
@@ -369,6 +370,9 @@ class PublicationFigureRequest(BaseModel):
     clade_shading_mode: CladeShadingModeType = "query_clade"
     show_query_star: bool = True
     palette: PublicationPaletteType = "nature"
+    font_family: PublicationFontFamilyType = "sans-serif"
+    font_scale: float = Field(default=1.0, ge=0.65, le=1.6)
+    show_scale_bar: bool = True
     journal_width: JournalWidthPresetType = "auto"
     label_density: LabelDensityType = "auto"
     top_genera_limit: int = Field(default=10, ge=4, le=20)

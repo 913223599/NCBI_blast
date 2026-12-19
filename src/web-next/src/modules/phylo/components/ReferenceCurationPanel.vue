@@ -50,7 +50,7 @@ function onRoleChange(acc: string, ev: Event) {
 <template>
   <div class="phylo-panel">
     <div class="panel-header">
-      <h3 class="panel-title">第 2 步：参考序列集与外群</h3>
+      <h3 class="panel-title">参考序列集与外群</h3>
       <button
         type="button"
         class="btn-link"
@@ -167,7 +167,7 @@ function onRoleChange(acc: string, ev: Event) {
     />
 
     <div v-if="filteredCandidates.length === 0" class="empty-box">
-      请先执行第 1 步「ANI 快速预筛」或点击右上角「自动生成推荐集」。
+      请先执行「ANI 近邻预筛」或点击右上角「自动生成推荐集」。
     </div>
 
     <div v-else class="ref-list">
@@ -232,7 +232,7 @@ function onRoleChange(acc: string, ev: Event) {
       :disabled="selectedList.length === 0"
       @click="emit('next-step')"
     >
-      确认参考集 ({{ selectedList.length }} 株)，前往第 3-5 步建树
+      确认参考集 ({{ selectedList.length }} 株)，前往比对与建树参数
     </button>
   </div>
 </template>

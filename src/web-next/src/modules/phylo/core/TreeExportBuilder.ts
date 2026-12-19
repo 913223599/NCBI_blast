@@ -8,7 +8,7 @@ import {
   createSvgCladesGroup,
   createSvgEdgesGroup,
   createSvgNodesGroup,
-  FONT_STACK,
+  resolveFontStack,
   SVG_NS,
 } from './TreeSvgRenderer'
 import type { TreeVisualSettings } from '../types/phylo'
@@ -59,8 +59,9 @@ export function buildPhyloExportSvg(
     })
   )
 
+  const fontStack = resolveFontStack(settings.fontFamily)
   const footerY = vy + vh - 18
-  if (settings.useBranchLengths) {
+  if (settings.showScaleBar && settings.useBranchLengths) {
     const barPx = 84
     const distPerPx = bounds.scaleUnitsPerPx
     const unitVal = computeNiceScaleValue(barPx * distPerPx)
@@ -91,7 +92,7 @@ export function buildPhyloExportSvg(
     txt.setAttribute('x', sx.toFixed(1))
     txt.setAttribute('y', (footerY - 7).toFixed(1))
     txt.setAttribute('font-size', '10')
-    txt.setAttribute('font-family', FONT_STACK)
+    txt.setAttribute('font-family', fontStack)
     txt.setAttribute('fill', '#334155')
     txt.textContent = `${unitVal} substitutions/site`
     exportSvg.appendChild(txt)
@@ -105,7 +106,7 @@ export function buildPhyloExportSvg(
       t.setAttribute('y', footerY.toFixed(1))
       t.setAttribute('dominant-baseline', 'middle')
       t.setAttribute('font-size', '10')
-      t.setAttribute('font-family', FONT_STACK)
+      t.setAttribute('font-family', fontStack)
       t.setAttribute('fill', '#475569')
       t.textContent = labelStr
       exportSvg.appendChild(t)

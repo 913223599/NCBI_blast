@@ -2,11 +2,16 @@
 import { usePhyloStore } from '../stores/usePhyloStore'
 import type { PhyloJobRecord } from '../types/phylo'
 
+const emit = defineEmits<{
+  (e: 'opened-job'): void
+}>()
+
 const store = usePhyloStore()
 
 function selectJob(job: PhyloJobRecord) {
   if (job.newick) {
     store.loadNewickIntoViewer(job.newick, job)
+    emit('opened-job')
   }
 }
 

@@ -36,14 +36,13 @@ function cellColor(val: number): string {
 
 <template>
   <div class="phylo-panel">
-    <h3 class="panel-title">第 0-1 步：交付边界与 ANI 预判</h3>
+    <h3 class="panel-title">鉴定范围与 ANI 近邻预筛</h3>
     <p class="hint-text">
       原则：ANI/wgANI 负责“定性（种 >=95% / 属 >=70%）”，进化树负责“拓扑定位与自洽检验”。
     </p>
 
-    <!-- 第 0 步：交付边界设定 -->
     <div class="card-box">
-      <div class="sub-title">第 0 步：明确交付边界</div>
+      <div class="sub-title">鉴定范围设定</div>
       <div class="form-row">
         <div class="form-group">
           <label>判定层级</label>
@@ -120,7 +119,7 @@ function cellColor(val: number): string {
           class="neo-input"
         />
         <span class="hint-text">
-          默认 16（1 条查询 + 15 条 Mash 近邻）。调大后第 1 步会下载并精算更多近邻，矩阵条目会同步到科研绘图工坊 VIRIDIC 出图；条目越多，wgANI 精算耗时约按平方增长。
+          默认 16（1 条查询 + 15 条 Mash 近邻）。调大后会下载并精算更多近邻，矩阵条目同步至科研绘图工坊 VIRIDIC 出图；条目越多，精算耗时约按平方增长。
         </span>
       </div>
 
@@ -153,10 +152,10 @@ function cellColor(val: number): string {
       :disabled="store.isScreeningAni || !store.profile || store.profile.sequence_count < 1"
       @click="store.runPhageAniScreen()"
     >
-      {{ store.isScreeningAni ? '正在扫描 INPHARED 与计算 wgANI...' : '运行第 1 步：ANI 快速预筛' }}
+      {{ store.isScreeningAni ? '正在扫描 INPHARED 与计算 wgANI...' : '运行 ANI 近邻预筛' }}
     </button>
 
-    <!-- 第 1 步预判结果 -->
+    <!-- 预判结果 -->
     <template v-if="store.aniResult">
       <div
         class="summary-card"
@@ -242,7 +241,7 @@ function cellColor(val: number): string {
       </div>
 
       <button type="button" class="btn-next" @click="emit('next-step')">
-        进入第 2 步：核对参考集与外群 ({{ store.referenceCandidates.length }} 条)
+        核对参考集与外群 ({{ store.referenceCandidates.length }} 条)
       </button>
     </template>
   </div>

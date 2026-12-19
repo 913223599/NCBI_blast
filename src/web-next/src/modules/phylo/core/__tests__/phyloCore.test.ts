@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { formatNodeDisplayLabel, PhyloTreeModel } from '../TreeModel'
 import { PhyloTreeLayout } from '../TreeLayout'
+import { createSvgNodesGroup, resolveFontStack } from '../TreeSvgRenderer'
+import { buildPhyloExportSvg } from '../TreeExportBuilder'
 import {
   buildStarPolygonPoints,
   buildTopGenusColorMap,
@@ -21,6 +23,8 @@ const DEFAULT_VISUAL: TreeVisualSettings = {
   showSupport: true,
   supportThreshold: 50,
   fontSize: 13,
+  fontFamily: 'sans-serif',
+  showScaleBar: true,
   rowSpacing: 24,
   sortMode: 'original',
   searchQuery: '',
@@ -245,5 +249,63 @@ describe('PhyloCore TreeModel & Layout', () => {
       new Map<string, string>()
     )
     expect(filteredClades.length).toBe(0)
+  })
+
+  it('scales rectangular width smoothly for small trees and expands for large trees', () => {
+    const smallModel = new PhyloTreeModel()
+    smallModel.parse('((A:0.05,B:0.08)92:0.04,(C:0.06,D:0.07)88:0.03);')
+    const smallBounds = PhyloTreeLayout.compute(smallModel, { ...DEFAULT_VISUAL, rowSpacing: 24 })
+    expect(smallBounds.tipAlignX).toBeLessThan(420)
+    expect(smallBounds.tipAlignX).toBeGreaterThanOrEqual(240)
+    // 少样本应自动拉大行距（>=34），避免缩成细扁横杠
+    const leafYs = smallModel.leaves.map((l) => l.y)
+    expect(Math.abs(leafYs[1]! - leafYs[0]!)).toBeGreaterThanOrEqual(34)
+
+    const leaves26 = Array.from({ length: 26 }, (_, i) => `T${i}:0.05`).join(',')
+    const largeModel = new PhyloTreeModel()
+    largeModel.parse(`(${leaves26});`)
+    const largeBounds = PhyloTreeLayout.compute(largeModel, { ...DEFAULT_VISUAL, rowSpacing: 24 })
+    expect(largeBounds.tipAlignX).toBe(720)
+  })
+
+  it('resolves font stacks and respects showScaleBar in exported SVG', () => {
+    expect(resolveFontStack('sans-serif')).toContain('Arial')
+    expect(resolveFontStack('serif')).toContain('Times New Roman')
+    expect(resolveFontStack('monospace')).toContain('Consolas')
+
+    const model = new PhyloTreeModel()
+    model.parse('((A:0.05,B:0.08)92:0.04,(C:0.06,D:0.07)88:0.03);')
+    const serifSettings: TreeVisualSettings = {
+      ...DEFAULT_VISUAL,
+      fontFamily: 'serif',
+      showScaleBar: false,
+    }
+    const bounds = PhyloTreeLayout.compute(model, serifSettings)
+    const nodesGroup = createSvgNodesGroup({
+      model,
+      settings: serifSettings,
+      bounds,
+      theme: JOURNAL_THEMES.nature,
+      cullBox: null,
+      interactive: false,
+      transformScale: 1,
+      onBindClick: () => {},
+    })
+    const firstText = nodesGroup.querySelector('text')
+    expect(firstText?.getAttribute('font-family')).toContain('Times New Roman')
+
+    const svgNoBar = buildPhyloExportSvg(model, serifSettings, bounds, JOURNAL_THEMES.nature, 1)
+    expect(svgNoBar).not.toBeNull()
+    expect(svgNoBar!.textContent || '').not.toContain('substitutions/site')
+
+    const svgWithBar = buildPhyloExportSvg(
+      model,
+      { ...serifSettings, showScaleBar: true },
+      bounds,
+      JOURNAL_THEMES.nature,
+      1
+    )
+    expect(svgWithBar).not.toBeNull()
+    expect(svgWithBar!.textContent || '').toContain('substitutions/site')
   })
 })

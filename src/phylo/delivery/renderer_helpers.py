@@ -28,17 +28,21 @@ _OTHER_TAXON_COLOR = "#CBD5E1"
 _UNCLASSIFIED_LIGHT_COLOR = "#E2E8F0"
 
 
-def _configure_matplotlib_fonts() -> None:
-    latin = resolve_latin_font()
-    plt.rcParams["font.sans-serif"] = [
-        latin,
-        "Arial",
-        "Helvetica",
-        "DejaVu Sans",
-        "Microsoft YaHei",
-        "SimHei",
-        "Noto Sans CJK SC",
-    ]
+def _configure_matplotlib_fonts(font_family: str = "sans-serif") -> None:
+    eff_family = (font_family or "sans-serif").strip().lower()
+    if eff_family not in ("sans-serif", "serif", "monospace"):
+        eff_family = "sans-serif"
+    latin = resolve_latin_font(eff_family)
+    cjk_fallbacks = ["Microsoft YaHei", "SimHei", "Noto Sans CJK SC"]
+    if eff_family == "serif":
+        plt.rcParams["font.serif"] = [latin, "Times New Roman", "Georgia", "DejaVu Serif", *cjk_fallbacks]
+        plt.rcParams["font.family"] = "serif"
+    elif eff_family == "monospace":
+        plt.rcParams["font.monospace"] = [latin, "Consolas", "Courier New", "DejaVu Sans Mono", *cjk_fallbacks]
+        plt.rcParams["font.family"] = "monospace"
+    else:
+        plt.rcParams["font.sans-serif"] = [latin, "Arial", "Helvetica", "DejaVu Sans", *cjk_fallbacks]
+        plt.rcParams["font.family"] = "sans-serif"
     plt.rcParams["axes.unicode_minus"] = False
     plt.rcParams["svg.fonttype"] = "none"
     plt.rcParams["pdf.fonttype"] = 42

@@ -452,6 +452,7 @@ def _draw_rectangular_on_axes(
     label_font = 6.2 if dense_mode else max(6.4, min(8.2, 240.0 / max(24, n_leaves)))
     if req.journal_width == "single_col":
         label_font = max(5.2, label_font * 0.88)
+    label_font = max(4.8, min(12.5, label_font * float(req.font_scale)))
 
     if req.show_clade_shading and clades:
         _draw_clade_shading(
@@ -484,7 +485,7 @@ def _draw_rectangular_on_axes(
             fontsize=13.5, fontweight="bold", color="#0f172a", ha="left", va="top", zorder=10,
         )
 
-    if req.use_branch_lengths and max_depth > 0:
+    if req.show_scale_bar and req.use_branch_lengths and max_depth > 0:
         sb_val, sb_text = compute_nice_scale_bar(max_depth)
         ax_tree.plot([0.0, sb_val], [-0.68, -0.68], color="#0f172a", linewidth=1.2 * lw_scale)
         ax_tree.plot([0.0, 0.0], [-0.80, -0.56], color="#0f172a", linewidth=0.95 * lw_scale)

@@ -22,8 +22,9 @@ vi.mock('../../bridge', () => ({
   onEvent: () => () => {},
 }))
 
+const mockRouterPush = vi.fn()
 vi.mock('vue-router', () => ({
-  useRouter: () => ({ push: vi.fn() }),
+  useRouter: () => ({ push: mockRouterPush }),
   useRoute: () => ({ path: '/' }),
 }))
 
@@ -44,6 +45,10 @@ describe('Phase 1 UI 显性 Bug 守护测试', () => {
     for (const card of cards) {
       expect(card.find('.card-icon svg').exists()).toBe(true)
     }
+
+    mockRouterPush.mockClear()
+    await cards[3]!.trigger('click')
+    expect(mockRouterPush).toHaveBeenCalledWith('/studio')
   })
 
   it('HelpView 应正确异步加载目录与内容并安全过滤危险脚本标签', async () => {

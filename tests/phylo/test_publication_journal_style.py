@@ -567,5 +567,78 @@ def test_half_circular_semicircle_layout(tmp_path: Path) -> None:
     assert "Query_Alpha" in svg_txt
 
 
+def test_font_family_resolution_and_context() -> None:
+    """校验字体族（sans-serif / serif / monospace）解析与上下文自动恢复。"""
+    from src.phylo.delivery.publication_palettes import (
+        get_render_font_family,
+        reset_render_font_family,
+        set_render_font_family,
+    )
+
+    assert get_render_font_family() == "sans-serif"
+    sans_font = resolve_latin_font("sans-serif")
+    serif_font = resolve_latin_font("serif")
+    mono_font = resolve_latin_font("monospace")
+    assert sans_font
+    assert serif_font
+    assert mono_font
+    assert pick_font_family("Escherichia phage T5", "serif") == serif_font
+    assert pick_font_family("测试中文株", "serif") == resolve_cjk_font()
+
+    token = set_render_font_family("monospace")
+    try:
+        assert get_render_font_family() == "monospace"
+        assert resolve_latin_font() == mono_font
+        assert pick_font_family("AY587007") == mono_font
+    finally:
+        reset_render_font_family(token)
+    assert get_render_font_family() == "sans-serif"
+
+
+def test_publication_request_font_scale_and_scale_bar_toggle(tmp_path: Path) -> None:
+    """校验 PublicationFigureRequest 的 font_family / font_scale / show_scale_bar 真联动。"""
+    for layout in ("rectangular", "circular"):
+        # 关闭标尺时不应出现 substitutions/site
+        out_no_bar = tmp_path / f"{layout}_no_bar"
+        paths_no_bar = PublicationTreeRenderer.render(
+            newick=_SLOW_EVOLUTION_NEWICK,
+            node_metadata=_JOURNAL_META,
+            out_dir=out_no_bar,
+            request=PublicationFigureRequest(
+                layout=layout,
+                formats=["svg"],
+                font_family="serif",
+                font_scale=1.25,
+                show_scale_bar=False,
+            ),
+            file_prefix=f"{layout}_nobar",
+        )
+        assert len(paths_no_bar) == 1
+        svg_no_bar = paths_no_bar[0].read_text(encoding="utf-8")
+        assert "<svg" in svg_no_bar.lower()
+        assert "substitutions/site" not in svg_no_bar
+
+        # 开启标尺时应正常绘制 substitutions/site 且 PNG 非空
+        out_with_bar = tmp_path / f"{layout}_with_bar"
+        paths_with_bar = PublicationTreeRenderer.render(
+            newick=_SLOW_EVOLUTION_NEWICK,
+            node_metadata=_JOURNAL_META,
+            out_dir=out_with_bar,
+            request=PublicationFigureRequest(
+                layout=layout,
+                formats=["svg", "png"],
+                dpi=150,
+                font_family="serif",
+                font_scale=1.25,
+                show_scale_bar=True,
+            ),
+            file_prefix=f"{layout}_bar",
+        )
+        by_ext = {p.suffix.lower(): p for p in paths_with_bar}
+        assert "substitutions/site" in by_ext[".svg"].read_text(encoding="utf-8")
+        assert by_ext[".png"].read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+
 
 

@@ -32,8 +32,14 @@ export class PhyloTreeLayout {
     settings: TreeVisualSettings
   ): LayoutBounds {
     const root = model.root!
-    const widthTarget = 720
-    const rowStep = Math.max(12, settings.rowSpacing)
+    const leafCount = Math.max(1, model.leaves.length)
+    const rowStep =
+      leafCount <= 8
+        ? Math.max(settings.rowSpacing, 34)
+        : leafCount <= 16
+          ? Math.max(settings.rowSpacing, 28)
+          : Math.max(12, settings.rowSpacing)
+    const widthTarget = Math.round(Math.min(720, Math.max(240, leafCount * rowStep * 1.45)))
     const maxVal = settings.useBranchLengths ? Math.max(1e-6, model.maxHeight) : Math.max(1, model.maxDepth)
     const xScale = widthTarget / maxVal
 
@@ -86,8 +92,8 @@ export class PhyloTreeLayout {
     return {
       minX: -20,
       maxX: labelEndX + stripExtra,
-      minY: -26,
-      maxY: Math.max(120, (leafRow - 1) * rowStep + 48),
+      minY: -28,
+      maxY: Math.max(120, (leafRow - 1) * rowStep + 52),
       scaleUnitsPerPx: maxVal / widthTarget,
       labelEndX,
       tipAlignX: widthTarget,

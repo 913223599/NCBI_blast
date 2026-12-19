@@ -6,15 +6,22 @@
 from __future__ import annotations
 
 from collections import Counter
+import contextvars
 from dataclasses import dataclass
 import math
 import re
-from typing import Any, Dict, Iterable, List, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import matplotlib.font_manager as fm
 
 _LATIN_FONT_CANDIDATES = ("Arial", "Helvetica", "Liberation Sans", "DejaVu Sans")
+_SERIF_FONT_CANDIDATES = ("Times New Roman", "Georgia", "Liberation Serif", "DejaVu Serif")
+_MONO_FONT_CANDIDATES = ("Consolas", "Courier New", "Liberation Mono", "DejaVu Sans Mono")
 _CJK_FONT_CANDIDATES = ("Microsoft YaHei", "SimHei", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "DejaVu Sans")
+
+_RENDER_FONT_FAMILY: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "phylo_render_font_family", default="sans-serif"
+)
 
 _CJK_CHAR_RE = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff\ufe30-\ufe4f\u3000-\u303f\uff00-\uffef]")
 _COUNT_SUFFIX_RE = re.compile(r"\s*\(\d+\)\s*$")
@@ -183,13 +190,41 @@ def get_available_font_names() -> set[str]:
     return {entry.name for entry in fm.fontManager.ttflist}
 
 
-def resolve_latin_font() -> str:
-    """优先解析西文无衬线标准字体（Arial -> Helvetica -> DejaVu Sans）。"""
+def get_render_font_family() -> str:
+    """获取当前渲染上下文的字体族设置。"""
+    return _RENDER_FONT_FAMILY.get()
+
+
+def set_render_font_family(font_family: str) -> contextvars.Token[str]:
+    """设置当前渲染上下文的字体族，返回用于恢复的 Token。"""
+    normalized = (font_family or "sans-serif").strip().lower()
+    if normalized not in ("sans-serif", "serif", "monospace"):
+        normalized = "sans-serif"
+    return _RENDER_FONT_FAMILY.set(normalized)
+
+
+def reset_render_font_family(token: contextvars.Token[str]) -> None:
+    """恢复渲染上下文中的字体族。"""
+    _RENDER_FONT_FAMILY.reset(token)
+
+
+def resolve_latin_font(font_family: Optional[str] = None) -> str:
+    """按字体族解析西文标准字体，缺省读取当前渲染上下文并回退 DejaVu Sans。"""
+    eff_family = (font_family or _RENDER_FONT_FAMILY.get() or "sans-serif").strip().lower()
+    if eff_family == "serif":
+        candidates = _SERIF_FONT_CANDIDATES
+        fallback = "DejaVu Serif"
+    elif eff_family == "monospace":
+        candidates = _MONO_FONT_CANDIDATES
+        fallback = "DejaVu Sans Mono"
+    else:
+        candidates = _LATIN_FONT_CANDIDATES
+        fallback = "DejaVu Sans"
     available = get_available_font_names()
-    for candidate in _LATIN_FONT_CANDIDATES:
+    for candidate in candidates:
         if candidate in available:
             return candidate
-    return "DejaVu Sans"
+    return fallback if fallback in available else "DejaVu Sans"
 
 
 def resolve_cjk_font() -> str:
@@ -201,11 +236,11 @@ def resolve_cjk_font() -> str:
     return "DejaVu Sans"
 
 
-def pick_font_family(text: str) -> str:
-    """依据文本内容路由字体：含 CJK 字符使用中文字体，纯西文/数字使用 Arial。"""
+def pick_font_family(text: str, font_family: Optional[str] = None) -> str:
+    """依据文本内容路由字体：含 CJK 字符使用中文字体，纯西文/数字按字体族选择。"""
     if text and _CJK_CHAR_RE.search(text):
         return resolve_cjk_font()
-    return resolve_latin_font()
+    return resolve_latin_font(font_family)
 
 
 def is_formal_taxon_name(label: str) -> bool:

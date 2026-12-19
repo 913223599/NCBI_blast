@@ -22,6 +22,8 @@ from .publication_palettes import (
     build_top_taxon_palette,
     choose_macro_taxon_rank,
     get_journal_palette,
+    reset_render_font_family,
+    set_render_font_family,
 )
 from .rectangular_layout import _draw_rectangular_on_axes, _render_composite, _render_rectangular
 from .renderer_helpers import (
@@ -88,110 +90,112 @@ class PublicationTreeRenderer:
     ) -> List[Path]:
         from ..pipeline.postprocess import parse_newick
 
-        _configure_matplotlib_fonts()
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        root = parse_newick(newick)
-        if request.ladderize:
-            _ladderize(root, ascending=True)
-        leaves = _collect_leaves(root)
-        if not leaves:
-            raise ValueError("Newick 中未包含任何有效叶子节点，无法绘制出版级图件。")
-
-        palette = get_journal_palette(request.palette)
-        meta = enrich_node_metadata(node_metadata, [lf.name for lf in leaves])
-        display_labels = {
-            lf.name: format_leaf_label(lf.name, meta.get(lf.name), request.label_format)
-            for lf in leaves
-        }
-        macro_rank = choose_macro_taxon_rank(leaves, meta)
-        taxon_colors, other_taxa, other_count, unclassified_count = build_top_taxon_palette(
-            leaves, meta, palette, top_k=request.top_genera_limit, rank_field=macro_rank
-        )
-        leaf_phylum, phylum_colors = _build_host_phylum_map(leaves, meta, palette)
-        eff_clade_mode = _resolve_effective_clade_mode(request)
-        raw_clades = (
-            detect_monophyletic_clades(root, leaves, meta, taxon_colors, rank_field=macro_rank)
-            if eff_clade_mode != "none"
-            else []
-        )
-        clades = _filter_clades_for_mode(raw_clades, root, leaves, meta, palette, eff_clade_mode)
-
-        if request.layout == "composite":
-            fig = _render_composite(
-                root,
-                leaves,
-                meta,
-                display_labels,
-                taxon_colors,
-                other_taxa,
-                other_count,
-                unclassified_count,
-                macro_rank,
-                leaf_phylum,
-                phylum_colors,
-                clades,
-                palette,
-                request,
-                subtitle,
-            )
-        elif request.layout == "circular":
-            fig = _render_circular(
-                root,
-                leaves,
-                meta,
-                display_labels,
-                taxon_colors,
-                other_taxa,
-                other_count,
-                unclassified_count,
-                macro_rank,
-                leaf_phylum,
-                phylum_colors,
-                clades,
-                palette,
-                request,
-                subtitle,
-            )
-        elif request.layout == "half_circular":
-            fig = _render_half_circular(
-                root,
-                leaves,
-                meta,
-                display_labels,
-                taxon_colors,
-                other_taxa,
-                other_count,
-                unclassified_count,
-                macro_rank,
-                leaf_phylum,
-                phylum_colors,
-                clades,
-                palette,
-                request,
-                subtitle,
-            )
-        else:
-            fig = _render_rectangular(
-                root,
-                leaves,
-                meta,
-                display_labels,
-                taxon_colors,
-                other_taxa,
-                other_count,
-                unclassified_count,
-                macro_rank,
-                leaf_phylum,
-                phylum_colors,
-                clades,
-                palette,
-                request,
-                subtitle,
-            )
-
-        generated: List[Path] = []
+        font_token = set_render_font_family(request.font_family)
+        fig = None
         try:
+            _configure_matplotlib_fonts(request.font_family)
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            root = parse_newick(newick)
+            if request.ladderize:
+                _ladderize(root, ascending=True)
+            leaves = _collect_leaves(root)
+            if not leaves:
+                raise ValueError("Newick 中未包含任何有效叶子节点，无法绘制出版级图件。")
+
+            palette = get_journal_palette(request.palette)
+            meta = enrich_node_metadata(node_metadata, [lf.name for lf in leaves])
+            display_labels = {
+                lf.name: format_leaf_label(lf.name, meta.get(lf.name), request.label_format)
+                for lf in leaves
+            }
+            macro_rank = choose_macro_taxon_rank(leaves, meta)
+            taxon_colors, other_taxa, other_count, unclassified_count = build_top_taxon_palette(
+                leaves, meta, palette, top_k=request.top_genera_limit, rank_field=macro_rank
+            )
+            leaf_phylum, phylum_colors = _build_host_phylum_map(leaves, meta, palette)
+            eff_clade_mode = _resolve_effective_clade_mode(request)
+            raw_clades = (
+                detect_monophyletic_clades(root, leaves, meta, taxon_colors, rank_field=macro_rank)
+                if eff_clade_mode != "none"
+                else []
+            )
+            clades = _filter_clades_for_mode(raw_clades, root, leaves, meta, palette, eff_clade_mode)
+
+            if request.layout == "composite":
+                fig = _render_composite(
+                    root,
+                    leaves,
+                    meta,
+                    display_labels,
+                    taxon_colors,
+                    other_taxa,
+                    other_count,
+                    unclassified_count,
+                    macro_rank,
+                    leaf_phylum,
+                    phylum_colors,
+                    clades,
+                    palette,
+                    request,
+                    subtitle,
+                )
+            elif request.layout == "circular":
+                fig = _render_circular(
+                    root,
+                    leaves,
+                    meta,
+                    display_labels,
+                    taxon_colors,
+                    other_taxa,
+                    other_count,
+                    unclassified_count,
+                    macro_rank,
+                    leaf_phylum,
+                    phylum_colors,
+                    clades,
+                    palette,
+                    request,
+                    subtitle,
+                )
+            elif request.layout == "half_circular":
+                fig = _render_half_circular(
+                    root,
+                    leaves,
+                    meta,
+                    display_labels,
+                    taxon_colors,
+                    other_taxa,
+                    other_count,
+                    unclassified_count,
+                    macro_rank,
+                    leaf_phylum,
+                    phylum_colors,
+                    clades,
+                    palette,
+                    request,
+                    subtitle,
+                )
+            else:
+                fig = _render_rectangular(
+                    root,
+                    leaves,
+                    meta,
+                    display_labels,
+                    taxon_colors,
+                    other_taxa,
+                    other_count,
+                    unclassified_count,
+                    macro_rank,
+                    leaf_phylum,
+                    phylum_colors,
+                    clades,
+                    palette,
+                    request,
+                    subtitle,
+                )
+
+            generated: List[Path] = []
             w_in, h_in = fig.get_size_inches()
             max_side_in = max(float(w_in), float(h_in), 1.0)
             for fmt in dict.fromkeys(request.formats):
@@ -203,7 +207,8 @@ class PublicationTreeRenderer:
                     save_kw["dpi"] = safe_dpi
                 fig.savefig(fpath, format=fmt, **save_kw)
                 generated.append(fpath)
+            return generated
         finally:
-            plt.close(fig)
-
-        return generated
+            if fig is not None:
+                plt.close(fig)
+            reset_render_font_family(font_token)

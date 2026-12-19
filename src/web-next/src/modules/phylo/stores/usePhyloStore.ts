@@ -4,20 +4,20 @@ import { useAppStore } from '../../../stores/app'
 import { phyloApi } from '../api/phyloApi'
 import { groupPublicationFiguresByLayout } from '../core/FigurePreviewHelper'
 import { PhyloTreeModel } from '../core/TreeModel'
+import { applyPhyloSocketEvent, mergeNodeMetadata, readPrunedLeafNames } from './phyloJobEvents'
+import { createPhyloStyleState } from './phyloStyleState'
+import { createPhyloTreeOps } from './phyloTreeOps'
 import type {
   AniScreenResult,
   CapabilitiesResponse,
   DeliveryScopeConfig,
   ItolPullResponse,
-  NodeMetadata,
   PhyloJobConfig,
   PhyloJobRecord,
   PhyloQueueJobItem,
   PublicationFigureItem,
   ReferenceCandidate,
   SequenceProfile,
-  StageState,
-  TreeVisualSettings,
   WorkbenchMode,
   WorkspaceFileItem,
 } from '../types/phylo'
@@ -28,6 +28,7 @@ function errMsg(e: unknown): string {
 
 export const usePhyloStore = defineStore('phylo', () => {
   const appStore = useAppStore()
+  const styleState = createPhyloStyleState()
 
   // 工作台模式：噬菌体分类流程 vs 通用系统发育树
   const workbenchMode = ref<WorkbenchMode>('phage_taxonomy')
@@ -41,7 +42,7 @@ export const usePhyloStore = defineStore('phylo', () => {
   const profile = ref<SequenceProfile | null>(null)
   const isImporting = ref(false)
 
-  // 第 0-2 步：噬菌体交付边界、ANI 预判与参考集策展
+  // 噬菌体分类边界、ANI 预判与参考集策展
   const phageScope = reactive<DeliveryScopeConfig>({
     target_rank: 'genus',
     sampling_mode: 'focused',
@@ -112,30 +113,10 @@ export const usePhyloStore = defineStore('phylo', () => {
   const treeRevision = ref(0)
   const prunedLeafNames = ref<string[]>([])
 
-  // 主视口预览模式：交互式拓扑树 vs 出图预览
+  // 主视口预览模式：交互式拓扑树 vs 发表级图件预览
   const viewportMode = ref<'interactive' | 'publication'>('interactive')
   const previewFigureFilename = ref<string | null>(null)
   const figurePreviewVersion = ref<number>(Date.now())
-
-  const visual = reactive<TreeVisualSettings>({
-    layout: 'rect',
-    useBranchLengths: true,
-    showLabels: true,
-    labelFormat: 'name_acc',
-    showSupport: true,
-    supportThreshold: 80,
-    fontSize: 13,
-    rowSpacing: 26,
-    sortMode: 'original',
-    searchQuery: '',
-    showMetadataStrips: true,
-    highlightStrongUfboot: true,
-    journalTheme: 'nature',
-    alignTipLabels: true,
-    showCladeShading: true,
-    italicizeTaxa: true,
-    smartLabelCull: true,
-  })
 
   let unsubscribeEvents: (() => void) | null = null
   const terminatedJobIds = new Set<string>()
@@ -146,17 +127,14 @@ export const usePhyloStore = defineStore('phylo', () => {
     return profile.value?.recommended_track || 'gene'
   })
 
-  const isRunning = computed(() => {
-    return (
+  const isRunning = computed(
+    () =>
       activeJob.value !== null &&
       (activeJob.value.status === 'running' || activeJob.value.status === 'pending')
-    )
-  })
+  )
 
   const hasTree = computed(() => Boolean(rawNewick.value && treeModel.value.root))
-
   const prunedCount = computed(() => prunedLeafNames.value.length)
-
   const hasPrunedLeaves = computed(() => prunedCount.value > 0)
 
   const availablePublicationFigures = computed<PublicationFigureItem[]>(() => {
@@ -171,6 +149,10 @@ export const usePhyloStore = defineStore('phylo', () => {
 
   const hasGeneratedFigures = computed(
     () => availablePublicationFigures.value.length > 0 || availableItolExports.value.length > 0
+  )
+
+  const isPublicationStale = computed(() =>
+    styleState.isPublicationStale(rawNewick.value, availablePublicationFigures.value.length > 0)
   )
 
   function refreshFigurePreviewVersion(): void {
@@ -233,51 +215,19 @@ export const usePhyloStore = defineStore('phylo', () => {
       config.msa = 'none'
       config.engine = 'bionj'
       config.model = 'jc69'
+      return
+    }
+    config.track = 'auto'
+    config.msa = prof.recommended_msa
+    const eng = prof.recommended_engine
+    config.engine = capabilities.value?.engines[eng]?.available ? eng : 'bionj'
+    if (prof.mol_type === 'protein') {
+      config.model =
+        config.engine === 'iqtree' ? 'JTT+G' : config.engine === 'fasttree' ? 'jtt' : 'poisson'
     } else {
-      config.track = 'auto'
-      config.msa = prof.recommended_msa
-      const eng = prof.recommended_engine
-      if (capabilities.value?.engines[eng]?.available) {
-        config.engine = eng
-      } else {
-        config.engine = 'bionj'
-      }
-      if (prof.mol_type === 'protein') {
-        config.model =
-          config.engine === 'iqtree' ? 'JTT+G' : config.engine === 'fasttree' ? 'jtt' : 'poisson'
-      } else {
-        config.model =
-          config.engine === 'iqtree' ? 'MFP' : config.engine === 'fasttree' ? 'gtr' : 'jc69'
-      }
+      config.model =
+        config.engine === 'iqtree' ? 'MFP' : config.engine === 'fasttree' ? 'gtr' : 'jc69'
     }
-  }
-
-  function mergeNodeMetadata(
-    prevMap?: Record<string, NodeMetadata>,
-    nextMap?: Record<string, NodeMetadata>
-  ): Record<string, NodeMetadata> | undefined {
-    if (!prevMap && !nextMap) return undefined
-    const merged: Record<string, NodeMetadata> = {}
-    for (const [k, v] of Object.entries(prevMap || {})) {
-      merged[k] = { ...v }
-    }
-    for (const [k, v] of Object.entries(nextMap || {})) {
-      const cur = merged[k] || {}
-      merged[k] = {
-        ...cur,
-        ...v,
-        description: v.description || cur.description,
-        genus: v.genus || cur.genus,
-        family: v.family || cur.family,
-        host: v.host || cur.host,
-      }
-    }
-    return merged
-  }
-
-  function readPrunedLeafNames(job: PhyloJobRecord | null): string[] {
-    const raw = job?.artifacts?.pruned_leaf_names
-    return Array.isArray(raw) ? raw.filter((name): name is string => typeof name === 'string') : []
   }
 
   function loadNewickIntoViewer(
@@ -296,6 +246,7 @@ export const usePhyloStore = defineStore('phylo', () => {
     if (nextJobId !== prevJobId) {
       viewportMode.value = 'interactive'
       previewFigureFilename.value = null
+      styleState.resetRenderSignature()
     }
     const prevSameJobMeta =
       job && currentJob.value?.job_id === job.job_id ? currentJob.value.node_metadata : undefined
@@ -306,9 +257,9 @@ export const usePhyloStore = defineStore('phylo', () => {
     if (effectiveMeta) {
       model.applyNodeMetadata(effectiveMeta)
     }
-    model.applyJournalTheme(visual.journalTheme)
-    if (visual.sortMode !== 'original') {
-      model.applySorting(visual.sortMode)
+    model.applyJournalTheme(styleState.visual.journalTheme)
+    if (styleState.visual.sortMode !== 'original') {
+      model.applySorting(styleState.visual.sortMode)
     }
     treeModel.value = markRaw(model)
     rawNewick.value = newick
@@ -327,7 +278,7 @@ export const usePhyloStore = defineStore('phylo', () => {
 
   function applyLocalSort(): void {
     if (!treeModel.value.root) return
-    treeModel.value.applySorting(visual.sortMode)
+    treeModel.value.applySorting(styleState.visual.sortMode)
     treeRevision.value++
   }
 
@@ -341,114 +292,79 @@ export const usePhyloStore = defineStore('phylo', () => {
     treeRevision.value++
   }
 
-  async function rerootMidpoint(): Promise<void> {
-    if (!treeModel.value.root) return
-    if (currentJob.value) {
-      try {
-        const updated = await phyloApi.rerootJob(currentJob.value.job_id, 'midpoint')
-        if (updated.newick) {
-          loadNewickIntoViewer(updated.newick, updated, true)
-          await refreshHistory()
-          appStore.showNotification('已完成中点定根', 'success')
-          return
-        }
-      } catch (e: unknown) {
-        appStore.showNotification(`后端重定根失败，已切换前端本地计算: ${errMsg(e)}`, 'warning')
-      }
-    }
-    treeModel.value.rerootMidpoint()
-    rawNewick.value = treeModel.value.toNewick()
-    treeRevision.value++
-  }
-
-  async function rerootOutgroup(nodeName: string): Promise<void> {
-    if (!treeModel.value.root || !nodeName) return
-    if (currentJob.value) {
-      try {
-        const updated = await phyloApi.rerootJob(currentJob.value.job_id, 'outgroup', nodeName)
-        if (updated.newick) {
-          loadNewickIntoViewer(updated.newick, updated, true)
-          await refreshHistory()
-          appStore.showNotification(`已将 [${nodeName}] 设为外群重定根`, 'success')
-          return
-        }
-      } catch (e: unknown) {
-        appStore.showNotification(`外群定根失败: ${errMsg(e)}`, 'error')
-        return
-      }
-    }
-    const target = Array.from(treeModel.value.nodesById.values()).find(
-      (n) => n.isLeaf && n.name === nodeName
-    )
-    if (target) {
-      treeModel.value.rerootOutgroup(target.id)
-      rawNewick.value = treeModel.value.toNewick()
-      treeRevision.value++
-    }
-  }
-
-  async function pruneNode(nodeId: string): Promise<void> {
-    const node = treeModel.value.nodesById.get(nodeId)
-    if (!node) return
-    const names = treeModel.value.leafNamesUnder(nodeId)
-    if (names.length === 0) return
-    if (treeModel.value.allLeafNames().length - names.length < 2) {
-      appStore.showNotification('至少需要保留 2 个条目，无法继续剔除', 'warning')
-      return
-    }
-
-    if (currentJob.value) {
-      try {
-        const updated = await phyloApi.pruneJob(currentJob.value.job_id, names)
-        if (updated.newick) {
-          loadNewickIntoViewer(updated.newick, updated, true)
-          await refreshHistory()
-          appStore.showNotification(
-            `已剔除 ${names.length} 个条目，历史出版图件与 iTOL 导出需重新生成`,
-            'success'
-          )
-          return
-        }
-      } catch (e: unknown) {
-        appStore.showNotification(`后端修剪失败，已切换前端本地修剪: ${errMsg(e)}`, 'warning')
-      }
-    }
-
-    const removed = treeModel.value.pruneLeaves(names)
-    if (removed.length === 0) return
-    prunedLeafNames.value = Array.from(new Set([...prunedLeafNames.value, ...removed]))
-    rawNewick.value = treeModel.value.toNewick()
-    treeRevision.value++
-    appStore.showNotification(`已在前端本地剔除 ${removed.length} 个条目（未写入任务记录）`, 'warning')
-  }
-
-  async function restorePrunedTree(): Promise<void> {
-    if (currentJob.value && prunedLeafNames.value.length > 0) {
-      try {
-        const updated = await phyloApi.pruneJob(currentJob.value.job_id, [], true)
-        if (updated.newick) {
-          loadNewickIntoViewer(updated.newick, updated, true)
-          await refreshHistory()
-          appStore.showNotification('已还原修剪前的完整进化树', 'success')
-          return
-        }
-      } catch (e: unknown) {
-        if (!originalNewick.value) {
-          appStore.showNotification(`撤销修剪失败: ${errMsg(e)}`, 'error')
-          return
-        }
-        appStore.showNotification(`后端撤销修剪失败，已还原到加载时的原始树: ${errMsg(e)}`, 'warning')
-      }
-    }
-    if (originalNewick.value) {
-      loadNewickIntoViewer(originalNewick.value, currentJob.value)
-      appStore.showNotification('已还原原始进化树', 'info')
-    }
-  }
-
   function resetTopology(): void {
     if (originalNewick.value) {
       loadNewickIntoViewer(originalNewick.value, currentJob.value)
+    }
+  }
+
+  async function refreshHistory(): Promise<void> {
+    try {
+      historyJobs.value = await phyloApi.listJobs(50)
+    } catch {
+      // 忽略首次连接抖动
+    }
+  }
+
+  async function refreshQueueStatus(): Promise<void> {
+    try {
+      const snap = await phyloApi.getQueueStatus()
+      queuedJobs.value = Array.isArray(snap.queued_jobs) ? snap.queued_jobs : []
+    } catch {
+      // 忽略首次连接抖动
+    }
+  }
+
+  const treeOps = createPhyloTreeOps({
+    currentJob,
+    rawNewick,
+    originalNewick,
+    treeModel,
+    treeRevision,
+    prunedLeafNames,
+    loadNewickIntoViewer,
+    refreshHistory,
+    notify: (msg, type) => appStore.showNotification(msg, type),
+  })
+
+  async function renderPublicationWithCurrentStyle(
+    openPreviewAfter = true
+  ): Promise<PublicationFigureItem[] | null> {
+    if (!currentJob.value) {
+      appStore.showNotification('请先选中或完成一个分析任务', 'warning')
+      return null
+    }
+    if (!rawNewick.value) {
+      appStore.showNotification('当前任务暂无可用进化树', 'warning')
+      return null
+    }
+    styleState.isRenderingPublication.value = true
+    try {
+      const req = styleState.buildPublicationRequest()
+      const res = await phyloApi.renderPublicationFigure(currentJob.value.job_id, req)
+      const latest = await phyloApi.getJob(currentJob.value.job_id)
+      currentJob.value = latest
+      styleState.markPublicationRendered(latest.newick || rawNewick.value)
+      await refreshHistory()
+      if (openPreviewAfter) {
+        const preferred =
+          res.figures.find((f) => f.format === 'png') ||
+          res.figures.find((f) => f.format === 'svg') ||
+          res.figures[0]
+        openFigurePreview(preferred?.filename ?? null, true)
+      } else {
+        refreshFigurePreviewVersion()
+      }
+      appStore.showNotification(
+        `已按当前样式生成 ${res.figures.length} 个高清图件`,
+        'success'
+      )
+      return res.figures
+    } catch (e: unknown) {
+      appStore.showNotification(`生成高清图件失败: ${errMsg(e)}`, 'error')
+      return null
+    } finally {
+      styleState.isRenderingPublication.value = false
     }
   }
 
@@ -539,7 +455,6 @@ export const usePhyloStore = defineStore('phylo', () => {
     }
   }
 
-  // ─── 第 1 & 2 步交互操作 ─────────────────────────────────────
   async function runPhageAniScreen(): Promise<void> {
     if (!profile.value || profile.value.sequence_count < 1) {
       appStore.showNotification('请先导入至少 1 条噬菌体基因组 FASTA', 'error')
@@ -612,28 +527,7 @@ export const usePhyloStore = defineStore('phylo', () => {
 
   function selectOnlyIctvReps(): void {
     for (const item of referenceCandidates.value) {
-      if (item.role === 'query' || item.role === 'outgroup' || item.role === 'ictv_rep') {
-        item.selected = true
-      } else {
-        item.selected = false
-      }
-    }
-  }
-
-  async function refreshHistory(): Promise<void> {
-    try {
-      historyJobs.value = await phyloApi.listJobs(50)
-    } catch {
-      // 忽略首次连接抖动
-    }
-  }
-
-  async function refreshQueueStatus(): Promise<void> {
-    try {
-      const snap = await phyloApi.getQueueStatus()
-      queuedJobs.value = Array.isArray(snap.queued_jobs) ? snap.queued_jobs : []
-    } catch {
-      // 忽略首次连接抖动
+      item.selected = item.role === 'query' || item.role === 'outgroup' || item.role === 'ictv_rep'
     }
   }
 
@@ -740,7 +634,7 @@ export const usePhyloStore = defineStore('phylo', () => {
         precomputed_ani_result: aniResult.value || null,
       }
       const job = await phyloApi.submitJob(payload)
-      applySubmittedJob(job, '已启动噬菌体分类完整流程')
+      applySubmittedJob(job, '已启动噬菌体分类分析任务')
     } catch (e: unknown) {
       appStore.showNotification(`启动失败: ${errMsg(e)}`, 'error')
     } finally {
@@ -786,6 +680,7 @@ export const usePhyloStore = defineStore('phylo', () => {
         treeRevision.value++
         viewportMode.value = 'interactive'
         previewFigureFilename.value = null
+        styleState.resetRenderSignature()
       }
       appStore.showNotification('已删除任务记录与归档文件', 'info')
     } catch (e: unknown) {
@@ -798,7 +693,6 @@ export const usePhyloStore = defineStore('phylo', () => {
     if (job.resolved_track === 'phage_taxonomy') {
       workbenchMode.value = 'phage_taxonomy'
       if (job.config.phage_scope) Object.assign(phageScope, job.config.phage_scope)
-      // 兼容旧任务配置：历史存档可能不含 ani_matrix_max，回退默认 16 条
       if (!Number.isFinite(phageScope.ani_matrix_max) || phageScope.ani_matrix_max < 2) {
         phageScope.ani_matrix_max = 16
       }
@@ -813,115 +707,21 @@ export const usePhyloStore = defineStore('phylo', () => {
   }
 
   function handlePhyloEvent(eventType: string, data: Record<string, unknown>): void {
-    if (!data) return
-    if (eventType === 'phylo_queue_update') {
-      queuedJobs.value = Array.isArray(data.queued_jobs)
-        ? (data.queued_jobs as PhyloQueueJobItem[])
-        : []
-      return
-    }
-    const jid = typeof data.job_id === 'string' ? data.job_id : ''
-    if (eventType === 'phylo_log') {
-      if (activeJob.value && activeJob.value.job_id === jid && data.line) {
-        liveLogs.value.push(String(data.line))
-        if (liveLogs.value.length > 500) liveLogs.value.shift()
-      }
-      return
-    }
-    if (eventType === 'phylo_eta') {
-      if (activeJob.value && activeJob.value.job_id === jid) {
-        const rawEta = data.eta_seconds
-        activeJob.value = {
-          ...activeJob.value,
-          eta_seconds: typeof rawEta === 'number' ? rawEta : null,
-          eta_updated_at:
-            typeof data.eta_updated_at === 'number'
-              ? data.eta_updated_at
-              : activeJob.value.eta_updated_at ?? null,
-          substage_label: String(data.substage_label || ''),
-          rate_text: String(data.rate_text || ''),
-        }
-      }
-      return
-    }
-    if (eventType === 'phylo_stage') {
-      if (jid && queuedJobs.value.some((q) => q.job_id === jid)) {
-        queuedJobs.value = queuedJobs.value.filter((q) => q.job_id !== jid)
-      }
-      if (activeJob.value && activeJob.value.job_id === jid) {
-        const hasEta = 'eta_seconds' in data
-        activeJob.value = {
-          ...activeJob.value,
-          status: 'running',
-          current_stage: String(data.stage || activeJob.value.current_stage),
-          progress: Number(data.progress ?? activeJob.value.progress),
-          message: String(data.message || ''),
-          elapsed_sec: Number(data.elapsed_sec ?? activeJob.value.elapsed_sec),
-          eta_seconds: hasEta
-            ? typeof data.eta_seconds === 'number'
-              ? data.eta_seconds
-              : null
-            : activeJob.value.eta_seconds ?? null,
-          eta_updated_at:
-            typeof data.eta_updated_at === 'number'
-              ? data.eta_updated_at
-              : activeJob.value.eta_updated_at ?? null,
-          substage_label:
-            'substage_label' in data
-              ? String(data.substage_label || '')
-              : activeJob.value.substage_label || '',
-          rate_text:
-            'rate_text' in data ? String(data.rate_text || '') : activeJob.value.rate_text || '',
-          stages: (data.stages as StageState[]) || activeJob.value.stages,
-        }
-      }
-      return
-    }
-    if (eventType === 'phylo_finished') {
-      if (jid) {
-        terminatedJobIds.add(jid)
-        queuedJobs.value = queuedJobs.value.filter((q) => q.job_id !== jid)
-      }
-      void refreshHistory()
-      void refreshQueueStatus()
-      if (!activeJob.value || activeJob.value.job_id !== jid) return
-      const rec = data.record as PhyloJobRecord
-      activeJob.value = null
-      isCancelling.value = false
-      if (rec?.newick) {
-        loadNewickIntoViewer(rec.newick, rec)
-      }
-      appStore.showNotification(
-        `进化树构建完成 (${rec?.metrics?.leaf_count || 0} 叶节点, 耗时 ${rec?.elapsed_sec || 0}s)`,
-        'success'
-      )
-      return
-    }
-    if (eventType === 'phylo_cancelled') {
-      if (jid) {
-        terminatedJobIds.add(jid)
-        queuedJobs.value = queuedJobs.value.filter((q) => q.job_id !== jid)
-      }
-      void refreshHistory()
-      void refreshQueueStatus()
-      if (!activeJob.value || activeJob.value.job_id !== jid) return
-      activeJob.value = null
-      isCancelling.value = false
-      appStore.showNotification('进化树分析任务已终止，相关进程已清理', 'warning')
-      return
-    }
-    if (eventType === 'phylo_error') {
-      if (jid) {
-        terminatedJobIds.add(jid)
-        queuedJobs.value = queuedJobs.value.filter((q) => q.job_id !== jid)
-      }
-      void refreshHistory()
-      void refreshQueueStatus()
-      if (!activeJob.value || activeJob.value.job_id !== jid) return
-      activeJob.value = null
-      isCancelling.value = false
-      appStore.showNotification(`分析失败: ${String(data.error || '未知错误')}`, 'error')
-    }
+    applyPhyloSocketEvent(
+      {
+        activeJob,
+        queuedJobs,
+        liveLogs,
+        isCancelling,
+        terminatedJobIds,
+        refreshHistory,
+        refreshQueueStatus,
+        loadNewickIntoViewer: (nwk, job) => loadNewickIntoViewer(nwk, job),
+        notify: (msg, type) => appStore.showNotification(msg, type),
+      },
+      eventType,
+      data
+    )
   }
 
   async function init(): Promise<void> {
@@ -983,7 +783,13 @@ export const usePhyloStore = defineStore('phylo', () => {
     prunedLeafNames,
     prunedCount,
     hasPrunedLeaves,
-    visual,
+    visual: styleState.visual,
+    publicationConfig: styleState.publicationConfig,
+    isRenderingPublication: styleState.isRenderingPublication,
+    isPublicationStale,
+    buildPublicationRequest: styleState.buildPublicationRequest,
+    markPublicationRendered: styleState.markPublicationRendered,
+    renderPublicationWithCurrentStyle,
     viewportMode,
     previewFigureFilename,
     figurePreviewVersion,
@@ -1020,10 +826,10 @@ export const usePhyloStore = defineStore('phylo', () => {
     applyLocalSort,
     toggleNodeCollapse,
     colorClade,
-    rerootMidpoint,
-    rerootOutgroup,
-    pruneNode,
-    restorePrunedTree,
+    rerootMidpoint: treeOps.rerootMidpoint,
+    rerootOutgroup: treeOps.rerootOutgroup,
+    pruneNode: treeOps.pruneNode,
+    restorePrunedTree: treeOps.restorePrunedTree,
     resetTopology,
   }
 })

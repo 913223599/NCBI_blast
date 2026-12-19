@@ -356,6 +356,14 @@ describe('Phase 3 Wave 3B 嵌套路由、科研阶段导航、枢纽收敛与任
     expect(headerW.find('.crumb-stage').text()).toBe('基因组与注释')
     expect(headerW.find('.page-title').text()).toContain('全基因组结构与功能注释')
 
+    // 当 stage 与 title 同名时（如 /studio），不应重复渲染面包屑阶段
+    await router.push('/studio')
+    await flushPromises()
+    expect(headerW.find('.crumb-stage').exists()).toBe(false)
+    expect(headerW.find('.page-title').text()).toContain('科研绘图工坊')
+    await router.push('/genome/annotation')
+    await flushPromises()
+
     const tcBtn = headerW.find('button.task-center-btn')
     expect(tcBtn.exists()).toBe(true)
     expect(tcBtn.find('.task-count-badge').text()).toBe('2')

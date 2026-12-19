@@ -203,7 +203,8 @@ function handleBackToHub(): void {
     :stat-value="tools.length"
     :back-label="t('studio.hub.back_label')"
     accent="teal"
-    grid-min-width="310px"
+    grid-min-width="290px"
+    :lock-workspace-height="true"
     @back="handleBackToHub"
   >
     <template #header-extra>
@@ -300,11 +301,11 @@ function handleBackToHub(): void {
 <style scoped>
 .citations-btn { background: #f0fdfa; border: 1px solid #99f6e4; color: #0f766e; padding: 6px 12px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; }
 .citations-btn:hover { background: #ccfbf1; }
-.tool-card { width: 100%; text-align: left; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 18px; cursor: pointer; transition: all 0.2s ease; display: flex; align-items: flex-start; gap: 15px; }
+.tool-card { width: 100%; text-align: left; background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 16px; cursor: pointer; transition: all 0.2s ease; display: flex; align-items: flex-start; gap: 12px; }
 .tool-card:hover { border-color: #0f766e; background: #f0fdfa; box-shadow: 0 4px 14px rgba(15, 118, 110, 0.1); transform: translateY(-2px); }
-.tool-icon-mini { width: 44px; height: 44px; background: #f8fafc; border-radius: 10px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; border: 1px solid #e2e8f0; }
+.tool-icon-mini { width: 40px; height: 40px; background: #f8fafc; border-radius: 9px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; border: 1px solid #e2e8f0; }
 .tool-body { flex: 1; min-width: 0; }
-.tool-title-row h3 { margin: 0 0 4px; font-size: 15px; color: #1e293b; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tool-journal-badge { display: inline-block; font-size: 10px; font-weight: 600; color: #0f766e; background: #ccfbf1; padding: 1px 7px; border-radius: 999px; margin-bottom: 6px; }
-.tool-desc { margin: 0; color: #64748b; font-size: 12px; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.tool-title-row h3 { margin: 0 0 3px; font-size: 14px; color: #1e293b; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tool-journal-badge { display: inline-block; font-size: 10px; font-weight: 600; color: #0f766e; background: #ccfbf1; padding: 1px 6px; border-radius: 999px; margin-bottom: 5px; }
+.tool-desc { margin: 0; color: #64748b; font-size: 12px; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 </style>
