@@ -30,6 +30,7 @@ from .freezer_binding import (
 logger = logging.getLogger(__name__)
 
 BoxKey = Tuple[str, str, str, str, str]
+UNPLACED_PREFIX = "__unplaced__"
 
 
 def _box_ref_key(ref: Dict[str, Any]) -> BoxKey:
@@ -40,6 +41,182 @@ def _box_ref_key(ref: Dict[str, Any]) -> BoxKey:
         str(ref.get("drawer_id") or "").strip(),
         str(ref.get("box_id") or "").strip(),
     )
+
+
+def _is_unplaced_source_ref(ref: Dict[str, Any]) -> bool:
+    return not str(ref.get("freezer_id") or "").strip() and bool(
+        str(ref.get("logical_box_code") or "").strip()
+    )
+
+
+def _extract_unplaced_box_code(ref: Dict[str, Any]) -> str:
+    return str(ref.get("logical_box_code") or "").strip().upper()
+
+
+def _source_ref_key(ref: Dict[str, Any]) -> BoxKey:
+    if _is_unplaced_source_ref(ref):
+        return (UNPLACED_PREFIX, "", "", "", _extract_unplaced_box_code(ref))
+    return _box_ref_key(ref)
+
+
+def _query_unplaced_logical_box_records(
+    conn: sqlite3.Connection,
+    logical_box_code: str,
+) -> List[Dict[str, Any]]:
+    """查询尚未绑定物理冰箱、但具备指定逻辑盒号与有效孔位的记录。"""
+    target_code = str(logical_box_code or "").strip().upper()
+    if not target_code:
+        return []
+    rows = conn.execute(
+        """
+        SELECT id, name, species, sample_code, box_id, position, metadata
+        FROM records
+        WHERE TRIM(COALESCE(freezer_id, '')) = ''
+        ORDER BY COALESCE(code_serial, 999999) ASC, sample_code ASC, rowid ASC
+        """
+    ).fetchall()
+    matched: List[Dict[str, Any]] = []
+    for row in rows:
+        meta = _parse_record_meta_dict(row["metadata"])
+        logical_name = extract_logical_box_code(row["position"], row["box_id"], meta).upper()
+        if logical_name != target_code:
+            continue
+        tube_slots = parse_tube_slot_labels(row["position"], meta)
+        if not tube_slots:
+            continue
+        matched.append(
+            {
+                "record_id": str(row["id"]),
+                "sample_code": str(row["sample_code"] or row["name"] or ""),
+                "species": str(row["species"] or ""),
+                "position": str(row["position"] or ""),
+                "metadata": meta,
+                "tube_slots": tube_slots,
+            }
+        )
+    return matched
+
+
+def _collect_unplaced_logical_snapshot(
+    conn: sqlite3.Connection,
+    logical_box_code: str,
+    tgt_entry: Dict[str, Any],
+) -> Dict[str, Any]:
+    tgt_box = tgt_entry["box"]
+    return {
+        "box_name": str(logical_box_code or "").strip().upper(),
+        "rows": int(tgt_box.get("rows") or 10),
+        "cols": int(tgt_box.get("cols") or 10),
+        "positions": _clone_cleared_positions(tgt_box),
+        "records": _query_unplaced_logical_box_records(conn, logical_box_code),
+    }
+
+
+def _validate_unplaced_target_slots(
+    src_records: Sequence[Dict[str, Any]],
+    tgt_box: Dict[str, Any],
+    logical_code: str,
+) -> Optional[str]:
+    valid_labels = {
+        normalize_slot_label(str(pos.get("label") or ""))
+        for pos in (tgt_box.get("positions") or [])
+        if isinstance(pos, dict)
+    }
+    valid_labels.discard("")
+    seen_slots: set[str] = set()
+    for rec in src_records:
+        for sl in rec["tube_slots"]:
+            norm = normalize_slot_label(sl)
+            if not norm:
+                continue
+            if valid_labels and norm not in valid_labels:
+                return f"新增盒 {logical_code} 的孔位 {norm} 不在目标物理盒规格内"
+            if norm in seen_slots:
+                return f"新增盒 {logical_code} 内存在重复孔位 {norm}"
+            seen_slots.add(norm)
+    return None
+
+
+def _evaluate_unplaced_move_item(
+    conn: sqlite3.Connection,
+    src_ref: Dict[str, Any],
+    tgt_ref: Dict[str, Any],
+    entries: Dict[BoxKey, Dict[str, Any]],
+    physical_source_keys_in_batch: set[BoxKey],
+    mode: str,
+    dup_source: bool,
+    dup_target: bool,
+) -> Dict[str, Any]:
+    logical_code = _extract_unplaced_box_code(src_ref)
+    tgt_key = _box_ref_key(tgt_ref)
+    tgt_entry = entries.get(tgt_key)
+    source_payload: Dict[str, Any] = {
+        "freezer_id": "",
+        "shelf_id": "",
+        "cabinet_id": "",
+        "drawer_id": "",
+        "box_id": "",
+        "logical_box_code": logical_code,
+    }
+    if tgt_entry is None:
+        return {
+            "source": source_payload,
+            "target": {
+                "freezer_id": tgt_key[0],
+                "shelf_id": tgt_key[1],
+                "cabinet_id": tgt_key[2],
+                "drawer_id": tgt_key[3],
+                "box_id": tgt_key[4],
+            },
+            "source_box_name": logical_code,
+            "target_box_name": "",
+            "source_path": "新增待分配（未入冰箱）",
+            "target_path": "/".join(tgt_key),
+            "record_count": 0,
+            "tube_count": 0,
+            "target_occupied_count": 0,
+            "source_reset_name": "",
+            "conflict": True,
+            "conflict_reason": f"未找到指定的目标冻存盒: {'/'.join(tgt_key)}",
+            "is_unplaced_new": True,
+        }
+
+    src_records = _query_unplaced_logical_box_records(conn, logical_code)
+    tube_count = sum(len(rec["tube_slots"]) for rec in src_records)
+    tgt_occupied = int(tgt_entry["occupied_count"])
+    if tgt_occupied == 0:
+        tgt_records = _query_box_records(conn, tgt_entry)
+        tgt_occupied = sum(max(1, len(rec["tube_slots"])) for rec in tgt_records)
+
+    conflict_reason: Optional[str] = None
+    if mode == "swap":
+        conflict_reason = f"新增待分配冻存盒 {logical_code} 尚未入冰箱，不支持互换位置，请放入空槽位"
+    elif dup_source:
+        conflict_reason = f"同一批次内重复选择新增冻存盒 {logical_code}"
+    elif dup_target:
+        conflict_reason = f"同一批次内多个冻存盒指向同一个目标槽位 {tgt_entry['box_name']}"
+    elif not src_records:
+        conflict_reason = f"未找到待分配的新增冻存盒 {logical_code} 或缺少有效孔位"
+    elif tgt_occupied > 0 and tgt_key not in physical_source_keys_in_batch:
+        conflict_reason = f"目标槽位 {tgt_entry['box_name']} 已占用 {tgt_occupied} 个孔位，请选择空槽位"
+    else:
+        conflict_reason = _validate_unplaced_target_slots(src_records, tgt_entry["box"], logical_code)
+
+    return {
+        "source": source_payload,
+        "target": _ref_dict_from_entry(tgt_entry),
+        "source_box_name": logical_code,
+        "target_box_name": str(tgt_entry["box_name"]),
+        "source_path": "新增待分配（未入冰箱）",
+        "target_path": str(tgt_entry["path_display"]),
+        "record_count": len(src_records),
+        "tube_count": tube_count,
+        "target_occupied_count": tgt_occupied,
+        "source_reset_name": "",
+        "conflict": bool(conflict_reason),
+        "conflict_reason": conflict_reason,
+        "is_unplaced_new": True,
+    }
 
 
 def _index_to_box_code(idx: int) -> str:
@@ -357,13 +534,16 @@ def preview_move_boxes(
 
     source_counts: Dict[BoxKey, int] = {}
     target_counts: Dict[BoxKey, int] = {}
+    physical_source_keys_in_batch: set[BoxKey] = set()
     for pair in move_list:
-        src_k = _box_ref_key(pair.get("source") or {})
+        src_ref = pair.get("source") or {}
+        src_k = _source_ref_key(src_ref)
         tgt_k = _box_ref_key(pair.get("target") or {})
         source_counts[src_k] = source_counts.get(src_k, 0) + 1
         target_counts[tgt_k] = target_counts.get(tgt_k, 0) + 1
+        if not _is_unplaced_source_ref(src_ref):
+            physical_source_keys_in_batch.add(src_k)
 
-    source_keys_in_batch = set(source_counts.keys())
     assigned_reset_names: set[str] = set()
     items: List[Dict[str, Any]] = []
     warnings: List[str] = []
@@ -371,20 +551,32 @@ def preview_move_boxes(
     for pair in move_list:
         src_ref = pair.get("source") or {}
         tgt_ref = pair.get("target") or {}
-        src_k = _box_ref_key(src_ref)
+        src_k = _source_ref_key(src_ref)
         tgt_k = _box_ref_key(tgt_ref)
-        item = _evaluate_move_item(
-            conn,
-            src_ref,
-            tgt_ref,
-            entries,
-            source_keys_in_batch,
-            normalized_mode,
-            len(move_list),
-            assigned_reset_names,
-            dup_source=source_counts.get(src_k, 0) > 1,
-            dup_target=target_counts.get(tgt_k, 0) > 1,
-        )
+        if _is_unplaced_source_ref(src_ref):
+            item = _evaluate_unplaced_move_item(
+                conn,
+                src_ref,
+                tgt_ref,
+                entries,
+                physical_source_keys_in_batch,
+                normalized_mode,
+                dup_source=source_counts.get(src_k, 0) > 1,
+                dup_target=target_counts.get(tgt_k, 0) > 1,
+            )
+        else:
+            item = _evaluate_move_item(
+                conn,
+                src_ref,
+                tgt_ref,
+                entries,
+                physical_source_keys_in_batch,
+                normalized_mode,
+                len(move_list),
+                assigned_reset_names,
+                dup_source=source_counts.get(src_k, 0) > 1,
+                dup_target=target_counts.get(tgt_k, 0) > 1,
+            )
         items.append(item)
         if item["conflict"] and item["conflict_reason"]:
             warnings.append(str(item["conflict_reason"]))
@@ -396,6 +588,7 @@ def preview_move_boxes(
         and len(items) == 1
         and items[0]["conflict"]
         and int(items[0]["target_occupied_count"]) > 0
+        and not _is_unplaced_source_ref(items[0]["source"])
     ):
         src_k = _box_ref_key(items[0]["source"])
         tgt_k = _box_ref_key(items[0]["target"])
@@ -455,8 +648,12 @@ def _apply_snapshot_to_target(
     for rec in records:
         meta = dict(rec["metadata"])
         meta["physicalBoxId"] = tgt_bid
+        meta.pop("pendingPhysicalPlacement", None)
+        meta.pop("pending_physical_placement", None)
         if not meta.get("boxCode") and snapshot["box_name"]:
             meta["boxCode"] = snapshot["box_name"]
+        if rec["tube_slots"] and not meta.get("tubeSlots"):
+            meta["tubeSlots"] = list(rec["tube_slots"])
         conn.execute(
             """
             UPDATE records
@@ -582,16 +779,24 @@ def commit_move_boxes(
             )
         else:
             # 第一阶段：收集所有源盒快照，避免链式挪盒时互相覆写
-            snapshots: List[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]] = []
+            snapshots: List[Tuple[Dict[str, Any], Optional[Dict[str, Any]], Dict[str, Any], Dict[str, Any]]] = []
             for pair in items:
-                src_entry = entries[_box_ref_key(pair["source"])]
                 tgt_entry = entries[_box_ref_key(pair["target"])]
-                snap = _collect_slot_snapshot(conn, src_entry)
-                _capture_old_records(snap)
-                snapshots.append((pair, src_entry, tgt_entry, snap))
+                if _is_unplaced_source_ref(pair["source"]):
+                    logical_code = _extract_unplaced_box_code(pair["source"])
+                    snap = _collect_unplaced_logical_snapshot(conn, logical_code, tgt_entry)
+                    _capture_old_records(snap)
+                    snapshots.append((pair, None, tgt_entry, snap))
+                else:
+                    src_entry = entries[_box_ref_key(pair["source"])]
+                    snap = _collect_slot_snapshot(conn, src_entry)
+                    _capture_old_records(snap)
+                    snapshots.append((pair, src_entry, tgt_entry, snap))
 
-            # 第二阶段：腾空所有源槽位并还原空盒默认名
+            # 第二阶段：腾空所有物理源槽位并还原空盒默认名（新增逻辑盒无物理源槽）
             for pair, src_entry, _tgt_entry, _snap in snapshots:
+                if src_entry is None:
+                    continue
                 src_box = src_entry["box"]
                 src_box["positions"] = _clone_cleared_positions(src_box)
                 if pair.get("source_reset_name"):

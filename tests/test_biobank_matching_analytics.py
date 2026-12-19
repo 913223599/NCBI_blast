@@ -265,10 +265,11 @@ def test_set_cover_replicate_mean_redundancy_pruning_and_tie_break(tmp_path: Pat
 
     _add("p_early", "P_EARLY", ["HJBV0001", "HJBV0002", "HJBV0003"], 3)
     _add("p_a", "P_A", ["HJBV0001", "HJBV0004"], 5)
-    _add("p_a_alt", "P_A_ALT", ["HJBV0001", "HJBV0004"], 4)  # 同效替代株（均分略低）
+    _add("p_a_alt", "P_A_ALT", ["HJBV0001", "HJBV0004"], 4)  # 低分株不得替代 5 分最优株
+    _add("p_a_same", "P_A_SAME", ["HJBV0001", "HJBV0004"], 5)  # 同为 5 分的无损平替株
     _add("p_b", "P_B", ["HJBV0002", "HJBV0005"], 5)
     _add("p_c", "P_C", ["HJBV0003", "HJBV0006"], 5)
-    # 额外给 P_A 塞入大量 0 分宿主，验证平局比较优先新增宿主均分（5 > 4）而不被全库 0 分稀释
+    # 额外给 P_A 塞入大量 0 分宿主，验证平局比较优先新增宿主均分而不被全库 0 分稀释
     _add("p_a", "P_A", ["HJBV0010", "HJBV0011", "HJBV0012", "HJBV0013"], 0)
     # 加一株不同属宿主，验证跨属提示
     _add("p_c", "P_C", ["SMBS0001"], 0, species="沙门氏菌")
@@ -277,14 +278,151 @@ def test_set_cover_replicate_mean_redundancy_pruning_and_tie_break(tmp_path: Pat
     cov2 = compute_coverage_and_set_cover(store2, min_lysis_score=2)
     rec = cov2["recommended_set"]
     chosen = set(rec["phage_ids"])
-    assert "p_early" not in chosen  # 冗余株被回剪
-    assert chosen == {"p_a", "p_b", "p_c"}
+    assert "p_early" not in chosen  # 低分冗余株不会入选
+    assert "p_a_alt" not in chosen
+    assert chosen == {"p_a", "p_b", "p_c"} or chosen == {"p_a_same", "p_b", "p_c"}
     assert rec["total_covered"] == 6
     assert cov2["cross_genus_warning"] is True
 
-    # P_A 应因新增宿主均分 5 > 4 击败 P_A_ALT，且 P_A_ALT 作为替代株出现在 alternatives 中
-    step_a = next(s for s in rec["steps"] if s["phage_sample_id"] == "p_a")
+    # 5 分平替株出现在 alternatives 中，4 分低分株不得作为无损平替
+    step_a = next(s for s in rec["steps"] if s["phage_sample_id"] in {"p_a", "p_a_same"})
     assert step_a["gain_mean_lysis_score"] == 5.0
-    assert any(alt["phage_sample_id"] == "p_a_alt" for alt in step_a["alternatives"])
+    alt_ids = {alt["phage_sample_id"] for alt in step_a["alternatives"]}
+    assert "p_a_alt" not in alt_ids
+    assert ("p_a_same" in alt_ids) or ("p_a" in alt_ids)
+
+
+def test_best_effect_set_cover_maximizes_breadth_and_best_score_dropping_score_one(tmp_path: Path) -> None:
+    """最佳效果全覆盖 (≥2分)：仅看点滴裂解分、舍弃 1 分及以下、不设株数上限且每株宿主均命中全库最高分。"""
+    from src.backend.services.biobank.matching_analytics import compute_coverage_and_set_cover
+    from src.backend.services.biobank.matching_store import MatchingStore
+
+    store = MatchingStore(db_path=tmp_path / "strain.db")
+    records: list[dict[str, object]] = []
+
+    def _add(pid: str, pname: str, host: str, score: int, species: str = "溶藻弧菌") -> None:
+        records.append(
+            {
+                "phage_sample_id": pid,
+                "phage_name": pname,
+                "host_name": host,
+                "host_species": species,
+                "lysis_score": score,
+            }
+        )
+
+    # P_WIDE: 宽谱但都是 2 分（加 1 分和 0 分）
+    _add("p_wide", "P_WIDE", "H1", 2)
+    _add("p_wide", "P_WIDE", "H2", 2)
+    _add("p_wide", "P_WIDE", "H3", 2)
+    _add("p_wide", "P_WIDE", "H4", 1)
+    _add("p_wide", "P_WIDE", "H5", 0)
+
+    # P_STRONG_1 与同效无损平替 P_STRONG_1_ALT: H1/H2 均为 4 分
+    _add("p_s1", "P_STRONG_1", "H1", 4)
+    _add("p_s1", "P_STRONG_1", "H2", 4)
+    _add("p_s1_alt", "P_STRONG_1_ALT", "H1", 4)
+    _add("p_s1_alt", "P_STRONG_1_ALT", "H2", 4)
+
+    # P_STRONG_2: 对 H2 仅 3 分（未达全库最高 4 分），对 H3 达 5 分
+    _add("p_s2", "P_STRONG_2", "H2", 3)
+    _add("p_s2", "P_STRONG_2", "H3", 5)
+
+    # P_ONLY_TWO: 对 H6 最高仅 2 分，仅在 >=2 档纳入
+    _add("p_two", "P_ONLY_TWO", "H6", 2)
+
+    # P_ONLY_THREE: 对 H8 最高恰好 3 分，在 >=2 与 >=3 档纳入，在 >=4 档剔除
+    _add("p_three", "P_ONLY_THREE", "H8", 3)
+
+    # P_ONLY_EOP: 对 H7 仅 EOP 无点滴分，按“只看点滴裂解分”应排除
+    records.append(
+        {
+            "phage_sample_id": "p_eop",
+            "phage_name": "P_ONLY_EOP",
+            "host_name": "H7",
+            "host_species": "溶藻弧菌",
+            "assay_type": "eop",
+            "spot_grade": "",
+            "lysis_score": 0,
+            "eop": 0.5,
+        }
+    )
+
+    store.upsert_assays_batch(records)
+
+    # recommended_set 始终等于对应底线的最优效果最大覆盖组合（不再提供最简覆盖）
+    cov_t3 = compute_coverage_and_set_cover(store, min_lysis_score=3, min_eop=0.01)
+    best_sets = cov_t3["best_effect_sets"]
+    assert set(best_sets.keys()) == {"2", "3", "4"}
+    assert cov_t3["best_effect_set"] == best_sets["2"]
+    assert cov_t3["recommended_set"] == best_sets["3"]
+
+    best_2 = best_sets["2"]
+    assert best_2["min_score_floor"] == 2
+    assert best_2["metric"] == "lysis_score"
+    assert best_2["total_covered"] == 5
+    assert best_2["refractory_hosts_count"] == 3
+    assert best_2["score_tier_counts"] == {"5": 1, "4": 2, "3": 1, "2": 1}
+    assert best_2["mean_best_lysis_score"] == 3.6
+
+    chosen_2 = set(best_2["phage_ids"])
+    assert "p_wide" not in chosen_2
+    assert "p_eop" not in chosen_2
+    assert "p_s2" in chosen_2
+    assert "p_two" in chosen_2
+    assert "p_three" in chosen_2
+    assert ("p_s1" in chosen_2) or ("p_s1_alt" in chosen_2)
+
+    # 核对每株命中宿主的最高分与平替株（P_WIDE 未达 4 分不得进入平替）
+    covered_scores = {
+        entry["host_name"]: entry["best_score"]
+        for step in best_2["steps"]
+        for entry in step["newly_covered_host_scores"]
+    }
+    assert covered_scores == {"H1": 4, "H2": 4, "H3": 5, "H6": 2, "H8": 3}
+    step_s1 = next(s for s in best_2["steps"] if s["phage_sample_id"] in {"p_s1", "p_s1_alt"})
+    assert step_s1["score_breakdown"] == {"5": 0, "4": 2, "3": 0, "2": 0}
+    alt_ids = {alt["phage_sample_id"] for alt in step_s1["alternatives"]}
+    assert "p_wide" not in alt_ids
+    assert ("p_s1_alt" in alt_ids) or ("p_s1" in alt_ids)
+
+    # >=3 档剔除最高仅 2 分的 H6 与 P_ONLY_TWO
+    best_3 = best_sets["3"]
+    assert best_3["min_score_floor"] == 3
+    assert best_3["total_covered"] == 4
+    assert best_3["refractory_hosts_count"] == 4
+    assert best_3["score_tier_counts"] == {"5": 1, "4": 2, "3": 1, "2": 0}
+    assert "p_two" not in set(best_3["phage_ids"])
+    assert "p_three" in set(best_3["phage_ids"])
+
+    # >=4 档进一步剔除最高 3 分的 H8 与 P_ONLY_THREE
+    best_4 = best_sets["4"]
+    assert best_4["min_score_floor"] == 4
+    assert best_4["total_covered"] == 3
+    assert best_4["refractory_hosts_count"] == 5
+    assert best_4["score_tier_counts"] == {"5": 1, "4": 2, "3": 0, "2": 0}
+    assert "p_two" not in set(best_4["phage_ids"])
+    assert "p_three" not in set(best_4["phage_ids"])
+
+    # min_lysis_score=2 时 recommended_set 同样直接是最优效果组合（不会选低分宽谱 P_WIDE）
+    cov_t2 = compute_coverage_and_set_cover(store, min_lysis_score=2, min_eop=0.01)
+    assert cov_t2["recommended_set"] == cov_t2["best_effect_sets"]["2"]
+    assert "p_wide" not in set(cov_t2["recommended_set"]["phage_ids"])
+
+    # 空库或仅 1 分数据时三档均返回空步骤且 mean_best_lysis_score 为 None
+    store_one = MatchingStore(db_path=tmp_path / "strain_one.db")
+    store_one.upsert_assays_batch(
+        [{"phage_sample_id": "p1", "phage_name": "P1", "host_name": "H1", "host_species": "溶藻弧菌", "lysis_score": 1}]
+    )
+    cov_one = compute_coverage_and_set_cover(store_one, min_lysis_score=2)
+    assert set(cov_one["best_effect_sets"].keys()) == {"2", "3", "4"}
+    for floor_key in ("2", "3", "4"):
+        entry = cov_one["best_effect_sets"][floor_key]
+        assert entry["min_score_floor"] == int(floor_key)
+        assert entry["steps"] == []
+        assert entry["total_covered"] == 0
+        assert entry["refractory_hosts_count"] == 1
+        assert entry["mean_best_lysis_score"] is None
+
 
 

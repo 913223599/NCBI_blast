@@ -401,36 +401,28 @@ def _find_matching_box_in_cabinet(
     return None
 
 
-def _find_auto_genus_box(
+def _is_genus_claimed_in_freezers(
     all_cabinets: Sequence[Dict[str, Any]],
     genus_code: str,
-    batch_claimed_boxes: set[Tuple[str, str]],
     planned_cabinet_names: Dict[Tuple[str, str], str],
     planned_box_names: Dict[Tuple[str, str], str],
-) -> Optional[Dict[str, Any]]:
+) -> bool:
+    """判定某属码是否已在任意物理冰箱中存在（同名属码架或 `<属码>-` 前缀物理盒）。"""
     if not genus_code:
-        return None
+        return False
     upper_genus = genus_code.upper()
-    exact_cabs: List[Dict[str, Any]] = []
-    prefix_cabs: List[Dict[str, Any]] = []
     for cab_entry in all_cabinets:
         cab_key = (cab_entry["freezer_id"], cab_entry["cabinet_id"])
         cab_name = planned_cabinet_names.get(cab_key, str(cab_entry["cabinet"].get("name") or "")).strip().upper()
         if cab_name == upper_genus:
-            exact_cabs.append(cab_entry)
-            continue
+            return True
         has_prefix_box = any(
             planned_box_names.get(b["box_key"], str(b["box"].get("name") or "")).strip().upper().startswith(f"{upper_genus}-")
             for b in _iter_box_entries_in_cabinet(cab_entry)
         )
         if has_prefix_box:
-            prefix_cabs.append(cab_entry)
-
-    for cab_entry in (*exact_cabs, *prefix_cabs):
-        for box_entry in _iter_box_entries_in_cabinet(cab_entry):
-            if _is_box_empty(box_entry["box"], box_entry["box_key"], batch_claimed_boxes):
-                return box_entry
-    return None
+            return True
+    return False
 
 
 def _read_manual_param(manual: Dict[str, Any], snake_key: str, camel_key: str) -> Any:
@@ -450,11 +442,14 @@ def _build_unassigned_binding(
     conflict_reason: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], List[List[str]]]:
     all_slots = [slot for it in group_items for slot in it["tube_slots"]]
-    path_text = (
-        conflict_reason
-        if conflict_reason
-        else ("仅逻辑入库（已跳过物理冰箱）" if match_mode == "logical_only" else "未匹配物理冰箱（仅逻辑入库）")
-    )
+    if conflict_reason:
+        path_text = conflict_reason
+    elif match_mode == "logical_only":
+        path_text = "仅逻辑入库（已跳过物理冰箱）"
+    elif match_mode == "pending_placement":
+        path_text = "新增冻存盒（入库后进入挪盒整理待手动分配）"
+    else:
+        path_text = "未匹配物理冰箱（仅逻辑入库）"
     binding = {
         "logical_box_code": logical_box_code,
         "genus_code": genus_code,
@@ -663,7 +658,7 @@ def _resolve_single_group(
             rename_cabinet_to_genus=rename_cab,
         )
 
-    # 默认 auto 模式：1) 精确同名盒 -> 2) 属码架顺延空盒 -> 3) 未命中
+    # 默认 auto 模式：1) 精确同名已有物理盒 -> 2) 已申领属新增盒进入挪盒待分配 -> 3) 未申领属未匹配
     upper_box = logical_box_code.upper()
     if upper_box:
         for box_entry in all_boxes:
@@ -684,26 +679,13 @@ def _resolve_single_group(
                     batch_claimed_slots,
                 )
 
-    auto_box = _find_auto_genus_box(
+    if _is_genus_claimed_in_freezers(
         all_cabinets,
         genus_code,
-        batch_claimed_boxes,
         planned_cabinet_names,
         planned_box_names,
-    )
-    if auto_box is not None:
-        return _finalize_matched_binding(
-            logical_box_code,
-            genus_code,
-            "rack_auto_slot",
-            auto_box,
-            group_items,
-            all_box_names,
-            planned_box_names,
-            planned_cabinet_names,
-            batch_claimed_boxes,
-            batch_claimed_slots,
-        )
+    ):
+        return _build_unassigned_binding(logical_box_code, genus_code, "pending_placement", group_items)
 
     return _build_unassigned_binding(logical_box_code, genus_code, "unassigned", group_items)
 
@@ -1055,6 +1037,32 @@ def _parse_record_meta_dict(raw_meta: Any) -> Dict[str, Any]:
     return {}
 
 
+def _format_skipped_slots_warning(
+    target_genus: str,
+    skipped_codes: Sequence[str],
+    has_claimable: bool,
+) -> str:
+    """生成缺少保存位置/孔位记录的直白提示文案。"""
+    count = len(skipped_codes)
+    if count <= 0:
+        return ""
+    if count == 1:
+        sample_hint = skipped_codes[0]
+    elif count <= 3:
+        sample_hint = "、".join(skipped_codes)
+    else:
+        sample_hint = f"{skipped_codes[0]} ~ {skipped_codes[-1]}"
+    if has_claimable:
+        return (
+            f"已自动跳过 {count} 株尚未登记保存位置/孔位的记录"
+            f"（{sample_hint}），其余已编号孔位记录可直接认领，跳过项待补录保存位置后再行认领。"
+        )
+    return (
+        f"属码 {target_genus} 的 {count} 株未绑定记录均尚未登记保存位置/孔位"
+        f"（{sample_hint}），请先在入库表或台账补录保存位置后再认领。"
+    )
+
+
 def preview_claim_legacy_records(
     conn: sqlite3.Connection,
     freezer_id: str,
@@ -1091,18 +1099,26 @@ def preview_claim_legacy_records(
     ).fetchall()
 
     groups: Dict[str, List[Dict[str, Any]]] = {}
+    skipped_sample_codes: List[str] = []
+    claimable_record_count = 0
     for rec in rows:
         meta = _parse_record_meta_dict(rec["metadata"])
+        sample_label = str(rec["sample_code"] or rec["name"] or rec["id"] or "").strip()
+        tube_slots = parse_tube_slot_labels(rec["position"], meta)
+        # 尚未登记保存位置/孔位的存量记录不强行分配伪盒，也不阻断同属码内已有合法孔位记录的认领
+        if not tube_slots:
+            skipped_sample_codes.append(sample_label)
+            continue
         logical_box = extract_logical_box_code(rec["position"], rec["box_id"], meta)
         if not logical_box:
             logical_box = target_genus
         elif "-" not in logical_box and re.match(r"^[A-Z]{2,3}$", logical_box):
             logical_box = f"{target_genus}-{logical_box}"
-        tube_slots = parse_tube_slot_labels(rec["position"], meta)
+        claimable_record_count += 1
         groups.setdefault(logical_box, []).append(
             {
                 "record_id": str(rec["id"]),
-                "sample_code": str(rec["sample_code"] or rec["name"] or ""),
+                "sample_code": sample_label,
                 "species": str(rec["species"] or ""),
                 "position": str(rec["position"] or ""),
                 "logical_box_code": logical_box,
@@ -1190,8 +1206,16 @@ def preview_claim_legacy_records(
 
     if not rows:
         warnings.append(f"未找到属码为 {target_genus} 且尚未绑定物理冰箱的存量记录")
+    elif skipped_sample_codes:
+        warnings.append(
+            _format_skipped_slots_warning(
+                target_genus,
+                skipped_sample_codes,
+                has_claimable=(claimable_record_count > 0),
+            )
+        )
 
-    can_commit = bool(rows) and not any(m["physical_conflict"] for m in box_mappings)
+    can_commit = bool(claimable_record_count > 0) and not any(m["physical_conflict"] for m in box_mappings)
     return {
         "freezer_id": str(freezer.get("id") or ""),
         "freezer_name": str(freezer.get("name") or ""),
@@ -1203,7 +1227,10 @@ def preview_claim_legacy_records(
         "rename_cabinet": rename_cabinet,
         "will_rename_cabinet": will_rename_cabinet,
         "target_cabinet_name": target_cabinet_name,
-        "matched_record_count": len(rows),
+        "matched_record_count": claimable_record_count,
+        "total_unbound_count": len(rows),
+        "skipped_without_slots_count": len(skipped_sample_codes),
+        "skipped_sample_codes": skipped_sample_codes[:50],
         "matched_box_count": len(box_mappings),
         "can_commit": can_commit,
         "warnings": warnings,
@@ -1298,5 +1325,6 @@ def commit_claim_legacy_records(
         "ok": True,
         "claimed_count": claimed_count,
         "updated_box_count": len(tour_stops),
+        "skipped_without_slots_count": int(preview.get("skipped_without_slots_count") or 0),
         "physical_tour_stops": tour_stops,
     }

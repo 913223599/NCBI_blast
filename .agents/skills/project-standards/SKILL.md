@@ -33,6 +33,10 @@ git ls-files config.json mail_config.json .idea   # 须无输出
 node scripts/sync_version.mjs --check             # 若改版本号先用 --set / --bump 同步
 ```
 
+### Git 提交说明规范
+- 每次 `git commit` 除标题行（建议含版本号）外，必须在提交说明正文中按步骤或功能模块分条写明具体改动内容、受影响模块及核心行为变化，禁止只写单行泛泛标题。
+- 推荐使用 UTF-8 文件配合 `git commit -F <msg-file>` 或多段 `-m` 提交，确保提交记录清晰可追溯且无 Emoji。
+
 ### 按改动影响面定向校验对照表
 先通过 `git diff --name-only` 确认本次变更范围，按命中的类别组合执行对应项（未命中类别跳过）：
 

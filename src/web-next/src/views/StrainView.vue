@@ -359,6 +359,7 @@ onActivated(() => {
           :title="tool.title"
           :description="tool.description"
           :status="tool.status"
+          :badge="tool.id === 'storage' && strain.pendingUnplacedBoxCount > 0 ? `待放 ${strain.pendingUnplacedBoxCount} 盒` : ''"
           accent="blue"
           :data-testid="`strain-hub-card-${tool.id}`"
           @select="selectTool(tool)"

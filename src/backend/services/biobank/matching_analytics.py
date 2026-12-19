@@ -52,6 +52,8 @@ ALLOWED_MATRIX_METRICS: Tuple[str, ...] = (
 )
 
 ALLOWED_AGGREGATIONS: Tuple[str, ...] = ("mean", "max", "median", "latest")
+BEST_EFFECT_MIN_LYSIS_SCORE: float = 2.0
+BEST_EFFECT_SCORE_FLOORS: Tuple[int, ...] = (2, 3, 4)
 
 
 class AssayStoreProtocol(Protocol):
@@ -1011,6 +1013,98 @@ def _run_greedy_set_cover(
     }
 
 
+def _empty_best_effect_set(total_hosts: int = 0, min_score_floor: int = 2) -> Dict[str, Any]:
+    return {
+        "min_score_floor": int(min_score_floor),
+        "metric": "lysis_score",
+        "steps": [],
+        "phage_ids": [],
+        "total_covered": 0,
+        "total_hosts": total_hosts,
+        "coverage_pct": 0.0,
+        "refractory_hosts_count": total_hosts,
+        "mean_best_lysis_score": None,
+        "score_tier_counts": {"5": 0, "4": 0, "3": 0, "2": 0},
+    }
+
+
+def _score_to_tier_key(score: float) -> str:
+    return str(max(2, min(5, int(round(score)))))
+
+
+def _compute_best_effect_set_cover(
+    row_ids: Sequence[str],
+    pair_score_map: Mapping[Tuple[str, str], float],
+    phage_meta_map: Dict[str, Dict[str, Any]],
+    host_name_map: Dict[str, str],
+    total_hosts: int,
+    *,
+    min_score_floor: float = BEST_EFFECT_MIN_LYSIS_SCORE,
+) -> Dict[str, Any]:
+    """仅按点滴裂解分（舍弃 <min_score_floor）求解不限株数、每株可覆盖宿主均达全库最高分的最佳组合。"""
+    valid_pairs: Dict[Tuple[str, str], float] = {
+        (pid, host): float(score)
+        for (pid, host), score in pair_score_map.items()
+        if score >= min_score_floor
+    }
+    host_max: Dict[str, float] = {}
+    for (_pid, host), score in valid_pairs.items():
+        prev = host_max.get(host)
+        if prev is None or score > prev:
+            host_max[host] = score
+
+    if not host_max:
+        return _empty_best_effect_set(total_hosts, int(min_score_floor))
+
+    best_phage_covered: Dict[str, Set[str]] = {pid: set() for pid in row_ids}
+    for (pid, host), score in valid_pairs.items():
+        if pid in best_phage_covered and score >= host_max[host] - 1e-6:
+            best_phage_covered[pid].add(host)
+
+    result = _run_greedy_set_cover(
+        best_phage_covered,
+        phage_meta_map,
+        host_name_map,
+        total_hosts,
+        pair_score_map=pair_score_map,
+    )
+
+    score_tier_counts: Dict[str, int] = {"5": 0, "4": 0, "3": 0, "2": 0}
+    for step in result["steps"]:
+        step_breakdown: Dict[str, int] = {"5": 0, "4": 0, "3": 0, "2": 0}
+        host_score_entries: List[Dict[str, Any]] = []
+        for host in step["newly_covered_hosts"]:
+            best_sc = host_max.get(host, 0.0)
+            tier = _score_to_tier_key(best_sc)
+            step_breakdown[tier] += 1
+            score_tier_counts[tier] += 1
+            host_score_entries.append(
+                {
+                    "host_name": host,
+                    "best_score": round(best_sc, 2),
+                    "spot_grade": SCORE_TO_SPOT_GRADE.get(int(tier), ""),
+                }
+            )
+        host_score_entries.sort(key=lambda item: (-float(item["best_score"]), _natural_sort_key(item["host_name"])))
+        step["newly_covered_host_scores"] = host_score_entries
+        step["newly_covered_hosts"] = [item["host_name"] for item in host_score_entries]
+        step["score_breakdown"] = step_breakdown
+
+    mean_best = round(sum(host_max.values()) / len(host_max), 2)
+    return {
+        "min_score_floor": int(min_score_floor),
+        "metric": "lysis_score",
+        "steps": result["steps"],
+        "phage_ids": result["phage_ids"],
+        "total_covered": result["total_covered"],
+        "total_hosts": total_hosts,
+        "coverage_pct": result["coverage_pct"],
+        "refractory_hosts_count": max(0, total_hosts - len(host_max)),
+        "mean_best_lysis_score": mean_best,
+        "score_tier_counts": score_tier_counts,
+    }
+
+
 def _normalize_species_label(raw: Any) -> str:
     text = str(raw or "").strip()
     return text if text else "未标注种属"
@@ -1205,13 +1299,9 @@ def compute_coverage_and_set_cover(
             "phage_stats": [],
             "host_stats": [],
             "refractory_hosts": [],
-            "recommended_set": {
-                "steps": [],
-                "phage_ids": [],
-                "total_covered": 0,
-                "total_hosts": 0,
-                "coverage_pct": 0.0,
-            },
+            "recommended_set": _empty_best_effect_set(0, max(2, int(min_lysis_score))),
+            "best_effect_set": _empty_best_effect_set(0, 2),
+            "best_effect_sets": {str(f): _empty_best_effect_set(0, f) for f in BEST_EFFECT_SCORE_FLOORS},
         }
 
     row_ids, pid_to_label = _resolve_phage_labels(assays, store)
@@ -1303,13 +1393,30 @@ def compute_coverage_and_set_cover(
             refractory_hosts.append(h_stat)
 
     host_name_map = {h: h for h in all_hosts}
-    recommended_set = _run_greedy_set_cover(
-        phage_covered,
-        phage_meta_map,
-        host_name_map,
-        total_hosts,
-        pair_score_map=pair_score_map,
-    )
+    best_effect_sets = {
+        str(floor): _compute_best_effect_set_cover(
+            row_ids,
+            pair_score_map,
+            phage_meta_map,
+            host_name_map,
+            total_hosts,
+            min_score_floor=float(floor),
+        )
+        for floor in BEST_EFFECT_SCORE_FLOORS
+    }
+    best_effect_set = best_effect_sets["2"]
+    effective_floor = max(2, int(min_lysis_score))
+    if effective_floor in BEST_EFFECT_SCORE_FLOORS:
+        recommended_set = best_effect_sets[str(effective_floor)]
+    else:
+        recommended_set = _compute_best_effect_set_cover(
+            row_ids,
+            pair_score_map,
+            phage_meta_map,
+            host_name_map,
+            total_hosts,
+            min_score_floor=float(effective_floor),
+        )
     covered_hosts_count = sum(1 for h in all_hosts if host_covering[h])
     positive_assays = sum(
         1
@@ -1339,6 +1446,8 @@ def compute_coverage_and_set_cover(
         "host_stats": host_stats,
         "refractory_hosts": refractory_hosts,
         "recommended_set": recommended_set,
+        "best_effect_set": best_effect_set,
+        "best_effect_sets": best_effect_sets,
     }
 
 

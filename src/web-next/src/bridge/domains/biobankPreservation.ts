@@ -199,6 +199,9 @@ export interface ClaimLegacyPreviewResponse {
   will_rename_cabinet: boolean
   target_cabinet_name: string
   matched_record_count: number
+  total_unbound_count?: number
+  skipped_without_slots_count?: number
+  skipped_sample_codes?: string[]
   matched_box_count: number
   can_commit: boolean
   box_mappings: ClaimLegacyPreviewBoxMapping[]
@@ -211,6 +214,7 @@ export interface ClaimLegacyCommitResponse {
   ok: boolean
   claimed_count: number
   updated_box_count: number
+  skipped_without_slots_count?: number
   physical_tour_stops: PreservationTourStop[]
   success?: boolean
   error?: string
@@ -680,6 +684,7 @@ export interface BoxLocationRef {
   cabinet_id: string
   drawer_id: string
   box_id: string
+  logical_box_code?: string
 }
 
 export interface BoxMovePair {
@@ -700,6 +705,7 @@ export interface BoxMovePreviewItem {
   source_reset_name: string
   conflict: boolean
   conflict_reason: string | null
+  is_unplaced_new?: boolean
 }
 
 export interface BoxMovePreviewResponse {

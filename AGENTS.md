@@ -14,6 +14,7 @@
 5. **敏感数据**：禁将 `config.json`、`mail_config.json`、真实企业文档 URL/File ID 或个人邮箱写入示例、测试或提交历史。
 6. **按影响面定向验证**：日常开发提交与推送 Git 仅针对本次改动及直接关联模组执行静态检查、定向单测与对应端构建，不对未涉及模组执行全量回归（详见 [project-standards](.agents/skills/project-standards/SKILL.md)）；仅在改动公共底座（`src/core/`、全局配置/依赖）或正式打包发版前执行全量 `npm run verify`。
 7. **文案去黑话与注释精炼**：界面文案、按钮与提示面向用户直白表达，禁止暴露阶段代号（如 Phase 2A）或工程黑话（如 shadow、Dry-Run、L0 水位），低频维护工具收纳至折叠区并配一句话说明；代码注释简明精确，直指意图与边界约束。
+8. **Git 提交分步留痕**：每次 `git commit` 须在提交说明正文按功能模块或执行步骤分条写明具体改动内容（含行为变化与关键影响面），禁止仅写单行泛泛标题。
 
 ## 3. `docs/` 目录规范
 - 根目录仅留 [docs/INDEX.md](docs/INDEX.md) 与 [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md)（`docs/INDEX.md` 与 `docs/archive/label_display_mode_fix_report.md` 不可移动）；新文档归入 `specs/`、`plans/`、`records/{biobank,phage_and_bio,engineering}/`、`troubleshooting/`、`archive/` 并更新索引。

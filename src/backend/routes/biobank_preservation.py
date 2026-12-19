@@ -135,11 +135,12 @@ class ClaimLegacyRequest(BaseModel):
 
 
 class BoxSlotRef(BaseModel):
-    freezer_id: str
-    shelf_id: str
-    cabinet_id: str
-    drawer_id: str
-    box_id: str
+    freezer_id: str = ""
+    shelf_id: str = ""
+    cabinet_id: str = ""
+    drawer_id: str = ""
+    box_id: str = ""
+    logical_box_code: Optional[str] = None
 
 
 class BoxMovePairRequest(BaseModel):

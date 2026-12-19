@@ -170,6 +170,8 @@
         :active-staged-box="activeStagedBox"
         :planned-moves="plannedMoves"
         :committing="committingRelocate"
+        :can-commit="canCommitRelocate"
+        :can-return-all="canReturnAll"
         :can-operate-current-drawer="
           Boolean(
             sceneState.stage === 'drawer_pulled' &&
@@ -882,6 +884,8 @@ const {
   activeStagedBox,
   plannedMoves,
   committingRelocate,
+  canCommitRelocate,
+  canReturnAll,
   relocateOverlay,
   enterRelocateMode,
   exitRelocateMode,
@@ -898,6 +902,7 @@ const {
 } = useFreezer3DRelocate({
   getFreezers: () => activeFreezers.value,
   getRecords: () => activeRecords.value,
+  getPendingUnplacedBoxes: () => (demoMode.value ? [] : strain.pendingUnplacedBoxes),
   isDemoMode: () => demoMode.value,
   onCommitted: () => {
     syncSceneData()

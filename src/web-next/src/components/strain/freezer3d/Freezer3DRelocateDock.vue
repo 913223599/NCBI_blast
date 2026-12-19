@@ -15,6 +15,8 @@ defineProps<{
   activeStagedBox: StagedRelocateBox | null
   plannedMoves: PlannedRelocateMove[]
   committing: boolean
+  canCommit: boolean
+  canReturnAll: boolean
   canOperateCurrentDrawer: boolean
   currentDrawerName?: string
 }>()
@@ -82,7 +84,10 @@ const collapsed = ref(false)
 
     <template v-if="!collapsed">
       <div class="dock-guide-bar" data-testid="relocate-guide-bar">
-        <template v-if="activeStagedBox">
+        <template v-if="activeStagedBox && activeStagedBox.kind === 'unplaced_new'">
+          当前手持新增冻存盒 <strong>{{ activeStagedBox.boxName }}</strong>：请打开抽屉并点击任意空槽位放入。
+        </template>
+        <template v-else-if="activeStagedBox">
           当前手持 <strong>{{ activeStagedBox.boxName }}</strong>：请在 3D 抽屉中点击任意空槽位放入（支持切换架/层/冰箱）。
         </template>
         <template v-else-if="plannedMoves.length > 0">
@@ -122,17 +127,34 @@ const collapsed = ref(false)
             v-for="item in stagingBoxes"
             :key="item.sourceKey"
             class="staged-card"
-            :class="{ 'is-active': activeStagedKey === item.sourceKey }"
-            :data-testid="`relocate-staged-card-${item.ref.box_id}`"
+            :class="{
+              'is-active': activeStagedKey === item.sourceKey,
+              'is-unplaced-new': item.kind === 'unplaced_new',
+            }"
+            :data-testid="
+              item.kind === 'unplaced_new'
+                ? `relocate-staged-card-unplaced-${item.boxName}`
+                : `relocate-staged-card-${item.ref.box_id}`
+            "
             @click="emit('selectStaged', item.sourceKey)"
           >
-            <div class="staged-main">
+            <div class="staged-main" :class="{ 'no-return-btn': item.kind === 'unplaced_new' }">
               <span class="staged-code">{{ item.boxName }}</span>
-              <span class="staged-meta">{{ item.occupiedCount }}/{{ item.totalCount }} 孔</span>
+              <span v-if="item.kind === 'unplaced_new'" class="new-pending-tag">新增待放</span>
+              <span class="staged-meta">
+                {{
+                  item.kind === 'unplaced_new'
+                    ? `${item.sampleCount ?? 0} 株 · ${item.occupiedCount} 管`
+                    : `${item.occupiedCount}/${item.totalCount} 孔`
+                }}
+              </span>
               <span v-if="activeStagedKey === item.sourceKey" class="holding-tag">当前手持</span>
             </div>
-            <div class="staged-sub" :title="item.originPath">原位：{{ item.originPath }}</div>
+            <div class="staged-sub" :title="item.originPath">
+              {{ item.kind === 'unplaced_new' ? item.originPath : `原位：${item.originPath}` }}
+            </div>
             <button
+              v-if="item.kind === 'physical'"
               type="button"
               class="dock-mini-btn staged-return-btn"
               :data-testid="`relocate-return-btn-${item.ref.box_id}`"
@@ -153,7 +175,11 @@ const collapsed = ref(false)
             v-for="move in plannedMoves"
             :key="move.sourceKey"
             class="planned-row"
-            :data-testid="`relocate-planned-row-${move.source.ref.box_id}`"
+            :data-testid="
+              move.source.kind === 'unplaced_new'
+                ? `relocate-planned-row-unplaced-${move.source.boxName}`
+                : `relocate-planned-row-${move.source.ref.box_id}`
+            "
           >
             <div class="planned-main">
               <span class="staged-code">{{ move.source.boxName }}</span>
@@ -163,7 +189,11 @@ const collapsed = ref(false)
             <button
               type="button"
               class="dock-mini-btn"
-              :data-testid="`relocate-unplace-btn-${move.source.ref.box_id}`"
+              :data-testid="
+                move.source.kind === 'unplaced_new'
+                  ? `relocate-unplace-btn-unplaced-${move.source.boxName}`
+                  : `relocate-unplace-btn-${move.source.ref.box_id}`
+              "
               @click="emit('unplaceMove', move.sourceKey)"
             >
               撤回
@@ -176,7 +206,7 @@ const collapsed = ref(false)
         <button
           type="button"
           class="dock-mini-btn"
-          :disabled="stagingBoxes.length === 0 && plannedMoves.length === 0"
+          :disabled="!canReturnAll"
           data-testid="relocate-return-all-btn"
           @click="emit('returnAll')"
         >
@@ -185,7 +215,7 @@ const collapsed = ref(false)
         <button
           type="button"
           class="dock-commit-btn"
-          :disabled="committing || stagingBoxes.length > 0 || plannedMoves.length === 0"
+          :disabled="!canCommit"
           data-testid="relocate-commit-btn"
           @click="emit('commit')"
         >
@@ -359,6 +389,11 @@ const collapsed = ref(false)
   gap: 2px;
 }
 
+.staged-card.is-unplaced-new {
+  border-color: #fdba74;
+  background: #fff7ed;
+}
+
 .staged-card.is-active {
   border-color: #2563eb;
   background: #eff6ff;
@@ -369,6 +404,20 @@ const collapsed = ref(false)
   align-items: center;
   gap: 6px;
   padding-right: 68px;
+}
+
+.staged-main.no-return-btn {
+  padding-right: 0;
+  flex-wrap: wrap;
+}
+
+.new-pending-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #ea580c;
+  color: #ffffff;
+  font-size: 0.64rem;
+  font-weight: 700;
 }
 
 .staged-code {

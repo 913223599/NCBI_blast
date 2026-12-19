@@ -2615,4 +2615,179 @@ describe('3D 超低温冰箱数字孪生与交互测试套件', () => {
       getContextSpy.mockRestore()
     }
   })
+
+  it('35. Freezer3DStage 进入挪盒模式自动载入已申领属新增待放盒，支持分批放置提交且不标记旧槽腾空', async () => {
+    vi.resetModules()
+    const setRelocateOverlaySpy = vi.fn()
+    let capturedCallbacks: Record<string, (...args: unknown[]) => void> = {}
+    const commitMoveMock = vi.fn().mockResolvedValue({
+      ok: true,
+      mode: 'move',
+      moved_box_count: 1,
+      updated_record_count: 1,
+      affected_freezer_ids: ['demo_f1'],
+      moved_summary: [],
+      physical_tour_stops: [],
+    })
+
+    vi.doMock('../Freezer3DSceneController', () => {
+      class MockFreezer3DSceneController {
+        static isWebGLSupported(): boolean {
+          return true
+        }
+        constructor(_container: HTMLElement, callbacks: Record<string, (...args: unknown[]) => void>) {
+          capturedCallbacks = callbacks
+        }
+        setReducedMotion(): void {}
+        setPaused(): void {}
+        setRightPanelCollapsed(): void {}
+        setRelocateOverlay(overlay: unknown): void {
+          setRelocateOverlaySpy(overlay)
+        }
+        setFreezers(): void {}
+        setState(): void {}
+        triggerBatchDropIn(): void {}
+        resetCamera(): void {}
+        resize(): void {}
+        dispose(): void {}
+      }
+      return {
+        Freezer3DSceneController: MockFreezer3DSceneController,
+        OUTER_DOOR_OPEN_ANGLE: -2.04,
+        INNER_DOOR_OPEN_ANGLE: -1.58,
+      }
+    })
+
+    vi.doMock('../../../../bridge', async () => {
+      const actual = await vi.importActual<typeof import('../../../../bridge')>('../../../../bridge')
+      return {
+        ...actual,
+        getBridge: () => ({
+          db_load_all: vi.fn((cb?: (res: Record<string, unknown>) => void) => {
+            cb?.({ freezers: [], records: [], total_count: 0 })
+            return Promise.resolve()
+          }),
+          commitMoveFreezerBoxes: commitMoveMock,
+        }),
+      }
+    })
+
+    try {
+      const [{ default: MockedFreezer3DStage }, { useStrainStore: useMockedStrainStore }] = await Promise.all([
+        import('../Freezer3DStage.vue'),
+        import('../../../../stores/strain'),
+      ])
+
+      setActivePinia(createPinia())
+      const strain = useMockedStrainStore()
+      const { freezers, records } = createDemoFreezers()
+      const f1 = freezers[0]!
+      const s1 = f1.shelves[0]!
+      const c1 = s1.cabinets[0]!
+      c1.name = 'HJBV'
+      const d1 = c1.drawers[0]!
+      const emptyBox = d1.boxes.find((bx) => !bx.positions.some((p) => p.occupied))!
+      expect(emptyBox).toBeDefined()
+
+      strain.freezers = [f1]
+      strain.records = [
+        ...records,
+        {
+          id: 'unplaced-za',
+          name: 'HJBV0201',
+          sampleCode: 'HJBV0201',
+          accession: '',
+          species: 'Vibrio',
+          strain: '',
+          sampleType: 'Bacteria',
+          sequenceType: 'DNA',
+          source: '',
+          host: '',
+          country: '',
+          collectionDate: '2026-12-01',
+          metadata: { boxCode: 'HJBV-ZA', tubeSlots: ['01', '02', '03'], pendingPhysicalPlacement: true },
+          freezerId: '',
+          shelfId: '',
+          cabinetId: '',
+          drawerId: '',
+          boxId: 'HJBV-ZA',
+          position: 'HJBV-ZA-01~03',
+          addedAt: '2026-12-01T00:00:00Z',
+        },
+        {
+          id: 'unplaced-zb',
+          name: 'HJBV0234',
+          sampleCode: 'HJBV0234',
+          accession: '',
+          species: 'Vibrio',
+          strain: '',
+          sampleType: 'Bacteria',
+          sequenceType: 'DNA',
+          source: '',
+          host: '',
+          country: '',
+          collectionDate: '2026-12-01',
+          metadata: { boxCode: 'HJBV-ZB', tubeSlots: ['01', '02', '03'], pendingPhysicalPlacement: true },
+          freezerId: '',
+          shelfId: '',
+          cabinetId: '',
+          drawerId: '',
+          boxId: 'HJBV-ZB',
+          position: 'HJBV-ZB-01~03',
+          addedAt: '2026-12-01T00:00:00Z',
+        },
+      ]
+      strain.setActiveFreezer(f1.id)
+
+      const wrapper = mount(MockedFreezer3DStage)
+      await flushPromises()
+
+      const exposed = wrapper.vm as unknown as { toggleRelocateMode: () => void }
+      exposed.toggleRelocateMode()
+      await flushPromises()
+
+      // 自动载入 2 个新增待放盒，不计入 vacatedSourceKeys，且无「放回原位」按钮
+      expect(wrapper.find('[data-testid="relocate-staging-count"]').text()).toContain('2')
+      expect(wrapper.find('[data-testid="relocate-staged-card-unplaced-HJBV-ZA"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="relocate-staged-card-unplaced-HJBV-ZB"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="relocate-return-btn-HJBV-ZA"]').exists()).toBe(false)
+      const overlayInitial = setRelocateOverlaySpy.mock.calls.at(-1)?.[0] as {
+        vacatedSourceKeys: Set<string>
+      }
+      expect(overlayInitial.vacatedSourceKeys.size).toBe(0)
+
+      // 放置第 1 个新增盒到空槽位，暂存区仍保留另一盒，此时保存按钮应允许提交
+      capturedCallbacks.onRelocateClickBox?.({
+        freezerId: f1.id,
+        shelfId: s1.id,
+        cabinetId: c1.id,
+        drawerId: d1.id,
+        boxId: emptyBox.id,
+      })
+      await flushPromises()
+
+      expect(wrapper.find('[data-testid="relocate-staging-count"]').text()).toContain('1')
+      expect(wrapper.find('[data-testid="relocate-planned-count"]').text()).toContain('1')
+      const commitBtn = wrapper.find('[data-testid="relocate-commit-btn"]')
+      expect(commitBtn.attributes('disabled')).toBeUndefined()
+
+      await commitBtn.trigger('click')
+      await flushPromises()
+
+      expect(commitMoveMock).toHaveBeenCalledWith({
+        mode: 'move',
+        moves: [
+          expect.objectContaining({
+            source: expect.objectContaining({ logical_box_code: expect.stringMatching(/^HJBV-Z[AB]$/), freezer_id: '' }),
+            target: expect.objectContaining({ freezer_id: f1.id, box_id: emptyBox.id }),
+          }),
+        ],
+      })
+      wrapper.unmount()
+    } finally {
+      vi.doUnmock('../Freezer3DSceneController')
+      vi.doUnmock('../../../../bridge')
+      vi.resetModules()
+    }
+  })
 })

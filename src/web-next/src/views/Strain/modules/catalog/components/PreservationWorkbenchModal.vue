@@ -199,11 +199,23 @@ function resolveBindingSpec(binding: PhysicalBoxBinding): ManualPhysicalBindingS
 function formatBindingModeLabel(matchMode: string): string {
   const normalized = String(matchMode || '').toLowerCase()
   if (normalized === 'logical_only') return '仅逻辑入库'
-  if (normalized === 'rack' || normalized === 'auto_rack') return '绑定冻存架'
-  if (normalized === 'box' || normalized === 'auto_box') return '指定冻存盒'
-  if (normalized === 'unmatched') return '未匹配物理位'
+  if (normalized === 'pending_placement') return '新增待挪盒分配'
+  if (normalized === 'rack' || normalized === 'auto_rack' || normalized === 'manual_rack') return '绑定冻存架'
+  if (normalized === 'box' || normalized === 'auto_box' || normalized === 'manual_box') return '指定冻存盒'
+  if (normalized === 'unmatched' || normalized === 'unassigned') return '未匹配物理位'
   return '自动匹配'
 }
+
+const pendingPlacementBoxCodes = computed<string[]>(() => {
+  const codes = new Set<string>()
+  for (const item of lastCommitResult.value?.items ?? []) {
+    if (String(item.physical_binding?.match_mode || '').toLowerCase() === 'pending_placement') {
+      const boxCode = String(item.physical_binding?.logical_box_code || item.box_id || '').trim().toUpperCase()
+      if (boxCode) codes.add(boxCode)
+    }
+  }
+  return Array.from(codes)
+})
 
 function getFreezerShelves(freezerId?: string | null): FreezerBindingShelfOption[] {
   if (!freezerId) return []
@@ -829,7 +841,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
                     <span class="wb-chip info">{{ binding.item_count }} 株 / {{ binding.tube_count }} 管</span>
                     <span
                       class="wb-chip"
-                      :class="binding.physical_conflict ? 'warn' : (binding.match_mode === 'logical_only' || binding.match_mode === 'unmatched' ? 'info' : 'ok')"
+                      :class="binding.physical_conflict ? 'warn' : (binding.match_mode === 'pending_placement' ? 'warn' : (binding.match_mode === 'logical_only' || binding.match_mode === 'unmatched' || binding.match_mode === 'unassigned' ? 'info' : 'ok'))"
                     >
                       {{ formatBindingModeLabel(binding.match_mode) }}
                     </span>
@@ -1397,6 +1409,14 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             <p v-if="lastCommitResult.remote_result?.message" class="remote-msg">
               远端回执：{{ lastCommitResult.remote_result.message }}
             </p>
+
+            <div
+              v-if="pendingPlacementBoxCodes.length > 0"
+              class="pending-placement-result-hint"
+              data-testid="pending-placement-result-hint"
+            >
+              新增冻存盒 <strong>{{ pendingPlacementBoxCodes.join('、') }}</strong> 已入库并加入「挪盒整理」待分配队列，请前往「冰箱与冻存盒位」手动放入空槽位。
+            </div>
 
             <div
               v-if="lastCommitResult.physical_tour_stops && lastCommitResult.physical_tour_stops.length > 0"
@@ -2168,6 +2188,16 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
   margin: 0;
   font-size: 0.8rem;
   color: #475569;
+}
+
+.pending-placement-result-hint {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid #fdba74;
+  background: #fff7ed;
+  color: #9a3412;
+  font-size: 0.8rem;
+  line-height: 1.5;
 }
 
 .tsv-fallback-box {

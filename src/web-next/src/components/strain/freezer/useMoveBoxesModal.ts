@@ -27,6 +27,7 @@ const logger = createLogger('MoveBoxesModal')
 
 export interface FlattenedPhysicalBox {
   key: string
+  kind: 'physical' | 'unplaced_new'
   ref: BoxLocationRef
   freezerName: string
   shelfName: string
@@ -40,6 +41,10 @@ export interface FlattenedPhysicalBox {
 }
 
 export function boxRefKey(ref: BoxLocationRef): string {
+  const logicalCode = String(ref.logical_box_code || '').trim().toUpperCase()
+  if (!String(ref.freezer_id || '').trim() && logicalCode) {
+    return `unplaced::${logicalCode}`
+  }
   return [
     ref.freezer_id.trim(),
     ref.shelf_id.trim(),
@@ -100,6 +105,7 @@ export function useMoveBoxesModal(options: {
     return map
   })
 
+  // 物理槽位集合（仅用于目标空槽查找与物理源列表）
   const flattenedBoxes = computed<FlattenedPhysicalBox[]>(() => {
     const list: FlattenedPhysicalBox[] = []
     for (const freezer of strain.freezers) {
@@ -125,6 +131,7 @@ export function useMoveBoxesModal(options: {
               }
               list.push({
                 key: boxRefKey(boxRef),
+                kind: 'physical',
                 ref: boxRef,
                 freezerName: freezer.name,
                 shelfName: shelf.name,
@@ -144,9 +151,44 @@ export function useMoveBoxesModal(options: {
     return list
   })
 
+  // 已申领属下待手动分配的新增逻辑盒（置顶展示，不可作为目标槽位）
+  const pendingUnplacedSourceBoxes = computed<FlattenedPhysicalBox[]>(() => {
+    return strain.pendingUnplacedBoxes.map((item) => {
+      const boxRef: BoxLocationRef = {
+        freezer_id: '',
+        shelf_id: '',
+        cabinet_id: '',
+        drawer_id: '',
+        box_id: '',
+        logical_box_code: item.logicalBoxCode,
+      }
+      return {
+        key: boxRefKey(boxRef),
+        kind: 'unplaced_new',
+        ref: boxRef,
+        freezerName: '待手动分配',
+        shelfName: '',
+        cabinetName: item.genusCode || '',
+        drawerName: '',
+        boxName: item.logicalBoxCode,
+        occupiedCount: item.tubeCount,
+        totalCount: Math.max(100, item.tubeCount),
+        sampleCount: item.sampleCount,
+        pathDisplay: '待手动分配（未入冰箱）',
+      }
+    })
+  })
+
+  const pendingUnplacedCount = computed(() => pendingUnplacedSourceBoxes.value.length)
+
+  const allSourceBoxes = computed<FlattenedPhysicalBox[]>(() => [
+    ...pendingUnplacedSourceBoxes.value,
+    ...flattenedBoxes.value,
+  ])
+
   const boxEntryByKey = computed<Map<string, FlattenedPhysicalBox>>(() => {
     const map = new Map<string, FlattenedPhysicalBox>()
-    for (const item of flattenedBoxes.value) {
+    for (const item of allSourceBoxes.value) {
       map.set(item.key, item)
     }
     return map
@@ -173,7 +215,15 @@ export function useMoveBoxesModal(options: {
   const filteredSourceBoxes = computed<FlattenedPhysicalBox[]>(() => {
     const kw = filterKeyword.value.trim().toLowerCase()
     const selectedSet = new Set(selectedSourceKeys.value)
-    return flattenedBoxes.value.filter((item) => {
+    return allSourceBoxes.value.filter((item) => {
+      if (item.kind === 'unplaced_new') {
+        if (filterFreezerId.value || filterCabinetId.value) return selectedSet.has(item.key)
+        if (kw) {
+          const hay = `${item.boxName} ${item.cabinetName} 待手动分配 新增`.toLowerCase()
+          return hay.includes(kw)
+        }
+        return true
+      }
       if (filterFreezerId.value && item.ref.freezer_id !== filterFreezerId.value) return false
       if (filterCabinetId.value && item.ref.cabinet_id !== filterCabinetId.value) return false
       if (
@@ -191,6 +241,10 @@ export function useMoveBoxesModal(options: {
       return true
     })
   })
+
+  const hasUnplacedInSelection = computed(() =>
+    selectedSourceEntries.value.some((entry) => entry.kind === 'unplaced_new'),
+  )
 
   const selectedSourceEntries = computed<FlattenedPhysicalBox[]>(() => {
     const list: FlattenedPhysicalBox[] = []
@@ -375,7 +429,7 @@ export function useMoveBoxesModal(options: {
       }
     } else {
       const entry = boxEntryByKey.value.get(srcKey)
-      if (entry) {
+      if (entry && entry.kind === 'physical') {
         targetBySourceKey.value = {
           ...targetBySourceKey.value,
           [srcKey]: { ...entry.ref },
@@ -456,6 +510,17 @@ export function useMoveBoxesModal(options: {
       ensureTargetInitializedForSource(k)
     }
     void runPreview()
+  }
+
+  function selectAllPendingUnplacedSources(): void {
+    const keys = pendingUnplacedSourceBoxes.value.map((b) => b.key)
+    if (keys.length === 0) return
+    filterFreezerId.value = ''
+    filterCabinetId.value = ''
+    selectedSourceKeys.value = keys
+    sourceAnchorKey.value = keys[keys.length - 1] ?? null
+    moveMode.value = 'move'
+    autoAssignTargets(true)
   }
 
   function clearSelectedSources(): void {
@@ -626,10 +691,16 @@ export function useMoveBoxesModal(options: {
   }
 
   function switchToSwapMode(): void {
-    if (selectedSourceKeys.value.length !== 1) return
+    if (selectedSourceKeys.value.length !== 1 || hasUnplacedInSelection.value) return
     moveMode.value = moveMode.value === 'swap' ? 'move' : 'swap'
     void runPreview()
   }
+
+  watch(hasUnplacedInSelection, (hasUnplaced) => {
+    if (hasUnplaced && moveMode.value === 'swap') {
+      moveMode.value = 'move'
+    }
+  })
 
   const previewItemBySourceKey = computed<Record<string, BoxMovePreviewItem>>(() => {
     const map: Record<string, BoxMovePreviewItem> = {}
@@ -762,6 +833,8 @@ export function useMoveBoxesModal(options: {
     commitResult,
     previewError,
     sourceCabinetOptions,
+    pendingUnplacedCount,
+    hasUnplacedInSelection,
     filteredSourceBoxes,
     selectedSourceEntries,
     batchTargetShelves,
@@ -776,6 +849,7 @@ export function useMoveBoxesModal(options: {
     isSameBoxRef,
     toggleSourceSelection,
     selectAllFilteredSources,
+    selectAllPendingUnplacedSources,
     invertFilteredSources,
     clearSelectedSources,
     handleBatchFreezerChange,

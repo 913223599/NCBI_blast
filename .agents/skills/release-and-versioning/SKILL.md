@@ -28,6 +28,7 @@ node scripts/sync_version.mjs --check                  # 校验版本一致性
 # 仅在新增或调整 Python 第三方依赖时执行：
 .\.venv\Scripts\python.exe src\utils\verify_and_install_deps.py --preflight-json
 ```
+- **提交说明分步留痕**：提交前编写 UTF-8 提交说明（标题含版本号，正文按功能点/步骤分条列出具体改动内容与影响面），通过 `git commit -F` 或多 `-m` 段落提交，禁止单行省略正文。
 
 ### 正式发版与打包前（全栈门禁）
 仅在改动公共底座（`src/core/`、全局配置/依赖）或准备执行桌面端安装包打包前跑全量门禁：

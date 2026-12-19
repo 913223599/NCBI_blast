@@ -45,6 +45,8 @@ const {
   commitResult,
   previewError,
   sourceCabinetOptions,
+  pendingUnplacedCount,
+  hasUnplacedInSelection,
   filteredSourceBoxes,
   selectedSourceEntries,
   batchTargetShelves,
@@ -59,6 +61,7 @@ const {
   isSameBoxRef,
   toggleSourceSelection,
   selectAllFilteredSources,
+  selectAllPendingUnplacedSources,
   invertFilteredSources,
   clearSelectedSources,
   handleBatchFreezerChange,
@@ -246,6 +249,18 @@ onActivated(() => {
               </label>
             </div>
 
+            <div v-if="pendingUnplacedCount > 0" class="pending-unplaced-banner" data-testid="move-pending-unplaced-banner">
+              <span>检测到 <strong>{{ pendingUnplacedCount }}</strong> 个已申领属新增冻存盒待手动放入冰箱空槽位。</span>
+              <button
+                type="button"
+                class="btn-mini is-accent"
+                data-testid="move-select-pending-unplaced-btn"
+                @click="selectAllPendingUnplacedSources"
+              >
+                一键勾选待放新盒 ({{ pendingUnplacedCount }})
+              </button>
+            </div>
+
             <div class="source-list-wrap" data-testid="move-source-list">
               <div
                 v-for="item in filteredSourceBoxes"
@@ -253,21 +268,41 @@ onActivated(() => {
                 class="source-box-row"
                 :class="{
                   'is-selected': selectedSourceKeys.includes(item.key),
-                  'is-empty': item.occupiedCount === 0 && item.sampleCount === 0,
+                  'is-empty': item.kind === 'physical' && item.occupiedCount === 0 && item.sampleCount === 0,
+                  'is-unplaced-new': item.kind === 'unplaced_new',
                 }"
-                :data-testid="`move-source-row-${item.ref.box_id}`"
+                :data-testid="
+                  item.kind === 'unplaced_new'
+                    ? `move-source-row-unplaced-${item.boxName}`
+                    : `move-source-row-${item.ref.box_id}`
+                "
                 @click="toggleSourceSelection(item.key, $event)"
               >
                 <input
                   type="checkbox"
                   :checked="selectedSourceKeys.includes(item.key)"
-                  :data-testid="`move-source-check-${item.ref.box_id}`"
+                  :data-testid="
+                    item.kind === 'unplaced_new'
+                      ? `move-source-check-unplaced-${item.boxName}`
+                      : `move-source-check-${item.ref.box_id}`
+                  "
                   @click.stop="toggleSourceSelection(item.key, $event)"
                 />
                 <span class="box-code-pill">{{ item.boxName }}</span>
-                <span class="box-path-text">{{ item.freezerName }} / {{ item.shelfName }} / {{ item.cabinetName }} / {{ item.drawerName }}</span>
+                <span v-if="item.kind === 'unplaced_new'" class="unplaced-new-pill">新增待放</span>
+                <span class="box-path-text">
+                  {{
+                    item.kind === 'unplaced_new'
+                      ? item.pathDisplay
+                      : `${item.freezerName} / ${item.shelfName} / ${item.cabinetName} / ${item.drawerName}`
+                  }}
+                </span>
                 <span class="box-stats-pill">
-                  {{ item.sampleCount }} 株 · {{ item.occupiedCount }}/{{ item.totalCount }} 孔
+                  {{
+                    item.kind === 'unplaced_new'
+                      ? `${item.sampleCount} 株 · ${item.occupiedCount} 管`
+                      : `${item.sampleCount} 株 · ${item.occupiedCount}/${item.totalCount} 孔`
+                  }}
                 </span>
               </div>
 
@@ -287,7 +322,7 @@ onActivated(() => {
               </div>
               <div class="quick-actions-row">
                 <button
-                  v-if="selectedSourceKeys.length === 1 && (previewResult?.can_swap || moveMode === 'swap')"
+                  v-if="selectedSourceKeys.length === 1 && !hasUnplacedInSelection && (previewResult?.can_swap || moveMode === 'swap')"
                   type="button"
                   class="btn-mini"
                   :class="{ 'is-active': moveMode === 'swap' }"
@@ -392,9 +427,16 @@ onActivated(() => {
                     <td>
                       <div class="src-cell-main">
                         <strong class="mono">{{ src.boxName }}</strong>
+                        <span v-if="src.kind === 'unplaced_new'" class="unplaced-new-pill">新增待放</span>
                         <span class="src-cell-meta">{{ src.sampleCount }} 株 · {{ src.occupiedCount }} 管</span>
                       </div>
-                      <div class="src-cell-sub">{{ src.freezerName }} · {{ src.cabinetName }} · {{ src.drawerName }}</div>
+                      <div class="src-cell-sub">
+                        {{
+                          src.kind === 'unplaced_new'
+                            ? src.pathDisplay
+                            : `${src.freezerName} · ${src.cabinetName} · ${src.drawerName}`
+                        }}
+                      </div>
                     </td>
 
                     <template v-if="targetBySourceKey[src.key]">
@@ -488,6 +530,9 @@ onActivated(() => {
                         </span>
                         <span v-else-if="moveMode === 'swap'" class="status-tag swap">
                           与 {{ previewItemBySourceKey[src.key]!.target_box_name }} 互换
+                        </span>
+                        <span v-else-if="src.kind === 'unplaced_new'" class="status-tag ok">
+                          就绪（写入目标空槽）
                         </span>
                         <span v-else class="status-tag ok">
                           就绪（原槽复原为 {{ previewItemBySourceKey[src.key]!.source_reset_name || '空槽' }}）
@@ -727,6 +772,45 @@ onActivated(() => {
   background: #d97706;
   border-color: #d97706;
   color: #ffffff;
+}
+
+.btn-mini.is-accent {
+  background: #ea580c;
+  border-color: #ea580c;
+  color: #ffffff;
+}
+
+.btn-mini.is-accent:hover:not(:disabled) {
+  background: #c2410c;
+  border-color: #c2410c;
+  color: #ffffff;
+}
+
+.pending-unplaced-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid #fdba74;
+  background: #fff7ed;
+  color: #9a3412;
+  font-size: 0.78rem;
+}
+
+.unplaced-new-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #ea580c;
+  color: #ffffff;
+  font-size: 0.68rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.source-box-row.is-unplaced-new {
+  background: #fffaf5;
 }
 
 .btn-auto-assign {

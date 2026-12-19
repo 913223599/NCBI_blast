@@ -434,6 +434,30 @@ export interface SpeciesCoverageStat {
   positive_rate_pct: number
 }
 
+export interface BestEffectHostScore {
+  host_name: string
+  best_score: number
+  spot_grade: string
+}
+
+export interface BestEffectStep extends SetCoverStep {
+  newly_covered_host_scores?: BestEffectHostScore[]
+  score_breakdown?: Record<string, number>
+}
+
+export interface BestEffectSetReport {
+  min_score_floor: number
+  metric: string
+  steps: BestEffectStep[]
+  phage_ids: string[]
+  total_covered: number
+  total_hosts: number
+  coverage_pct: number
+  refractory_hosts_count: number
+  mean_best_lysis_score: number | null
+  score_tier_counts: Record<string, number>
+}
+
 export interface CoverageReportResponse {
   success?: boolean
   error?: string
@@ -460,6 +484,8 @@ export interface CoverageReportResponse {
     total_hosts?: number
     coverage_pct?: number
   }
+  best_effect_set?: BestEffectSetReport
+  best_effect_sets?: Record<string, BestEffectSetReport>
   total_covered?: number
   coverage_pct: number
 }

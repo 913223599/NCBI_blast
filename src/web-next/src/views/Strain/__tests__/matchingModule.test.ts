@@ -319,6 +319,169 @@ function setupPopulatedMocks(): void {
         cumulative_coverage_pct: 66.7,
       },
     ],
+    best_effect_set: {
+      min_score_floor: 2,
+      metric: 'lysis_score',
+      steps: [
+        {
+          step: 1,
+          phage_sample_id: 'smp_phage_1',
+          phage_name: 'Phage_Alpha',
+          newly_covered_hosts: ['KP-101'],
+          newly_covered_count: 1,
+          gain_mean_lysis_score: 4,
+          newly_covered_host_scores: [
+            { host_name: 'KP-101', best_score: 4, spot_grade: '+++' },
+          ],
+          score_breakdown: { '5': 0, '4': 1, '3': 0, '2': 0 },
+          cumulative_covered: 1,
+          total_hosts: 3,
+          cumulative_coverage_pct: 33.33,
+        },
+        {
+          step: 2,
+          phage_sample_id: 'smp_phage_2',
+          phage_name: 'Phage_Beta',
+          newly_covered_hosts: ['KP-102'],
+          newly_covered_count: 1,
+          gain_mean_lysis_score: 3,
+          newly_covered_host_scores: [
+            { host_name: 'KP-102', best_score: 3, spot_grade: '++' },
+          ],
+          score_breakdown: { '5': 0, '4': 0, '3': 1, '2': 0 },
+          cumulative_covered: 2,
+          total_hosts: 3,
+          cumulative_coverage_pct: 66.67,
+        },
+      ],
+      phage_ids: ['smp_phage_1', 'smp_phage_2'],
+      total_covered: 2,
+      total_hosts: 3,
+      coverage_pct: 66.67,
+      refractory_hosts_count: 1,
+      mean_best_lysis_score: 3.5,
+      score_tier_counts: { '5': 0, '4': 1, '3': 1, '2': 0 },
+      upgraded_host_count: 1,
+    },
+    best_effect_sets: {
+      '2': {
+        min_score_floor: 2,
+        metric: 'lysis_score',
+        steps: [
+          {
+            step: 1,
+            phage_sample_id: 'smp_phage_1',
+            phage_name: 'Phage_Alpha',
+            newly_covered_hosts: ['KP-101'],
+            newly_covered_count: 1,
+            gain_mean_lysis_score: 4,
+            newly_covered_host_scores: [
+              { host_name: 'KP-101', best_score: 4, spot_grade: '+++' },
+            ],
+            score_breakdown: { '5': 0, '4': 1, '3': 0, '2': 0 },
+            cumulative_covered: 1,
+            total_hosts: 3,
+            cumulative_coverage_pct: 33.33,
+          },
+          {
+            step: 2,
+            phage_sample_id: 'smp_phage_2',
+            phage_name: 'Phage_Beta',
+            newly_covered_hosts: ['KP-102'],
+            newly_covered_count: 1,
+            gain_mean_lysis_score: 3,
+            newly_covered_host_scores: [
+              { host_name: 'KP-102', best_score: 3, spot_grade: '++' },
+            ],
+            score_breakdown: { '5': 0, '4': 0, '3': 1, '2': 0 },
+            cumulative_covered: 2,
+            total_hosts: 3,
+            cumulative_coverage_pct: 66.67,
+          },
+        ],
+        phage_ids: ['smp_phage_1', 'smp_phage_2'],
+        total_covered: 2,
+        total_hosts: 3,
+        coverage_pct: 66.67,
+        refractory_hosts_count: 1,
+        mean_best_lysis_score: 3.5,
+        score_tier_counts: { '5': 0, '4': 1, '3': 1, '2': 0 },
+        upgraded_host_count: 1,
+      },
+      '3': {
+        min_score_floor: 3,
+        metric: 'lysis_score',
+        steps: [
+          {
+            step: 1,
+            phage_sample_id: 'smp_phage_1',
+            phage_name: 'Phage_Alpha',
+            newly_covered_hosts: ['KP-101'],
+            newly_covered_count: 1,
+            gain_mean_lysis_score: 4,
+            newly_covered_host_scores: [
+              { host_name: 'KP-101', best_score: 4, spot_grade: '+++' },
+            ],
+            score_breakdown: { '5': 0, '4': 1, '3': 0, '2': 0 },
+            cumulative_covered: 1,
+            total_hosts: 3,
+            cumulative_coverage_pct: 33.33,
+          },
+          {
+            step: 2,
+            phage_sample_id: 'smp_phage_2',
+            phage_name: 'Phage_Beta',
+            newly_covered_hosts: ['KP-102'],
+            newly_covered_count: 1,
+            gain_mean_lysis_score: 3,
+            newly_covered_host_scores: [
+              { host_name: 'KP-102', best_score: 3, spot_grade: '++' },
+            ],
+            score_breakdown: { '5': 0, '4': 0, '3': 1, '2': 0 },
+            cumulative_covered: 2,
+            total_hosts: 3,
+            cumulative_coverage_pct: 66.67,
+          },
+        ],
+        phage_ids: ['smp_phage_1', 'smp_phage_2'],
+        total_covered: 2,
+        total_hosts: 3,
+        coverage_pct: 66.67,
+        refractory_hosts_count: 1,
+        mean_best_lysis_score: 3.5,
+        score_tier_counts: { '5': 0, '4': 1, '3': 1, '2': 0 },
+        upgraded_host_count: 1,
+      },
+      '4': {
+        min_score_floor: 4,
+        metric: 'lysis_score',
+        steps: [
+          {
+            step: 1,
+            phage_sample_id: 'smp_phage_1',
+            phage_name: 'Phage_Alpha',
+            newly_covered_hosts: ['KP-101'],
+            newly_covered_count: 1,
+            gain_mean_lysis_score: 4,
+            newly_covered_host_scores: [
+              { host_name: 'KP-101', best_score: 4, spot_grade: '+++' },
+            ],
+            score_breakdown: { '5': 0, '4': 1, '3': 0, '2': 0 },
+            cumulative_covered: 1,
+            total_hosts: 3,
+            cumulative_coverage_pct: 33.33,
+          },
+        ],
+        phage_ids: ['smp_phage_1'],
+        total_covered: 1,
+        total_hosts: 3,
+        coverage_pct: 33.33,
+        refractory_hosts_count: 2,
+        mean_best_lysis_score: 4.0,
+        score_tier_counts: { '5': 0, '4': 1, '3': 0, '2': 0 },
+        upgraded_host_count: 0,
+      },
+    },
     total_covered: 2,
     coverage_pct: 66.7,
   })
@@ -1084,5 +1247,66 @@ describe('MatchingModule 菌株-噬菌体配型谱工作台', () => {
     expect(notifySpy).toHaveBeenCalled()
     expect(notifySpy).not.toHaveBeenCalledWith(expect.any(String), 'success')
     expect(notifySpy).toHaveBeenCalledWith(expect.stringContaining('核验'), 'warning')
+  })
+
+  it('12. 覆盖度与鸡尾酒页签始终默认展示最优最大覆盖推荐，支持切换 ≥2/≥3/≥4 分底线并复制全量清单', async () => {
+    setupPopulatedMocks()
+    const writeTextSpy = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextSpy },
+      configurable: true,
+    })
+
+    const wrapper = mount(MatchingModule)
+    await flushPromises()
+
+    await wrapper.get('[data-testid="tab-btn-bridge"]').trigger('click')
+    await flushPromises()
+
+    // 已彻底移除无意义的最简模式切换按钮，默认直接展示最优推荐摘要条与分值
+    expect(wrapper.find('[data-testid="recommend-mode-threshold-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="recommend-mode-best-btn"]').exists()).toBe(false)
+
+    const summaryBar = wrapper.get('[data-testid="best-effect-summary-bar"]')
+    expect(summaryBar.text()).toContain('2 / 3')
+    expect(summaryBar.text()).toContain('3.50')
+    expect(summaryBar.text()).not.toContain('较当前阈值方案')
+    expect(wrapper.text()).toContain('KP-101(4分)')
+    expect(wrapper.text()).toContain('KP-102(3分)')
+
+    const copyBtn = wrapper.get('[data-testid="copy-best-effect-list-btn"]')
+    expect(copyBtn.attributes('type')).toBe('button')
+    await copyBtn.trigger('click')
+    await flushPromises()
+    expect(writeTextSpy).toHaveBeenCalledTimes(1)
+    expect(writeTextSpy.mock.calls[0]?.[0]).toContain('Phage_Alpha')
+    expect(writeTextSpy.mock.calls[0]?.[0]).toContain('Phage_Beta')
+
+    // 切换至 >=4 分底线，同步更新覆盖数、难治门槛、分档芯片与复制内容
+    const floor4Btn = wrapper.get('[data-testid="best-floor-btn-4"]')
+    const floor3Btn = wrapper.get('[data-testid="best-floor-btn-3"]')
+    const floor2Btn = wrapper.get('[data-testid="best-floor-btn-2"]')
+    expect(floor2Btn.attributes('type')).toBe('button')
+    expect(floor3Btn.attributes('type')).toBe('button')
+    expect(floor4Btn.attributes('type')).toBe('button')
+
+    await floor4Btn.trigger('click')
+    await flushPromises()
+    const summary4 = wrapper.get('[data-testid="best-effect-summary-bar"]')
+    expect(summary4.text()).toContain('1 / 3')
+    expect(summary4.text()).toContain('最高<4分')
+    expect(summary4.text()).not.toContain('+(2分)')
+    expect(summary4.text()).not.toContain('++(3分)')
+    expect(wrapper.text()).not.toContain('KP-102(3分)')
+
+    await copyBtn.trigger('click')
+    await flushPromises()
+    expect(writeTextSpy.mock.calls[1]?.[0]).toContain('Phage_Alpha')
+    expect(writeTextSpy.mock.calls[1]?.[0]).not.toContain('Phage_Beta')
+
+    await floor3Btn.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="best-effect-summary-bar"]').text()).toContain('2 / 3')
+    expect(wrapper.get('[data-testid="best-effect-summary-bar"]').text()).toContain('最高<3分')
   })
 })

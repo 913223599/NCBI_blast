@@ -7,6 +7,7 @@ import { getBridge } from '../../../bridge'
 import type { BoxLocationRef, BoxMovePair } from '../../../bridge/domains/biobankPreservation'
 import { useAppStore } from '../../../stores/app'
 import { useStrainStore } from '../../../stores/strain'
+import type { PendingUnplacedBox } from '../../../stores/strain/unplacedBoxes'
 import type {
   Freezer,
   FreezerBox,
@@ -26,6 +27,7 @@ const logger = createLogger('Freezer3DRelocate')
 
 export interface StagedRelocateBox {
   sourceKey: string
+  kind: 'physical' | 'unplaced_new'
   ref: BoxLocationRef
   boxName: string
   freezerName: string
@@ -34,6 +36,7 @@ export interface StagedRelocateBox {
   drawerName: string
   occupiedCount: number
   totalCount: number
+  sampleCount?: number
   originPath: string
 }
 
@@ -47,12 +50,17 @@ export interface PlannedRelocateMove {
 }
 
 export function buildRelocateSlotKey(ref: BoxLocationRef): string {
+  const logicalCode = String(ref.logical_box_code || '').trim().toUpperCase()
+  if (!String(ref.freezer_id || '').trim() && logicalCode) {
+    return `unplaced::${logicalCode}`
+  }
   return `${ref.freezer_id}|${ref.shelf_id}|${ref.cabinet_id}|${ref.drawer_id}|${ref.box_id}`
 }
 
 export function useFreezer3DRelocate(options: {
   getFreezers: () => Freezer[]
   getRecords: () => StrainRecord[]
+  getPendingUnplacedBoxes?: () => PendingUnplacedBox[]
   isDemoMode: () => boolean
   onCommitted: () => void
 }) {
@@ -111,12 +119,12 @@ export function useFreezer3DRelocate(options: {
 
     const vacatedSourceKeys = new Set<string>()
     for (const box of stagingBoxes.value) {
-      if (!stagedTargetMap.has(box.sourceKey)) {
+      if (box.kind === 'physical' && !stagedTargetMap.has(box.sourceKey)) {
         vacatedSourceKeys.add(box.sourceKey)
       }
     }
     for (const move of plannedMoves.value) {
-      if (!stagedTargetMap.has(move.sourceKey)) {
+      if (move.source.kind === 'physical' && !stagedTargetMap.has(move.sourceKey)) {
         vacatedSourceKeys.add(move.sourceKey)
       }
     }
@@ -127,6 +135,20 @@ export function useFreezer3DRelocate(options: {
       stagedTargetMap,
     }
   })
+
+  const hasPendingPhysicalStaged = computed(() =>
+    stagingBoxes.value.some((b) => b.kind === 'physical'),
+  )
+
+  const canCommitRelocate = computed(
+    () => !committingRelocate.value && plannedMoves.value.length > 0 && !hasPendingPhysicalStaged.value,
+  )
+
+  const canReturnAll = computed(
+    () =>
+      stagingBoxes.value.some((b) => b.kind === 'physical') ||
+      plannedMoves.value.length > 0,
+  )
 
   function findSlotContext(ref: BoxLocationRef): {
     freezer: Freezer
@@ -172,6 +194,7 @@ export function useFreezer3DRelocate(options: {
     if (!ctx) return null
     return {
       sourceKey: buildRelocateSlotKey(ref),
+      kind: 'physical',
       ref: { ...ref },
       boxName: ctx.box.name,
       freezerName: ctx.freezer.name,
@@ -181,6 +204,32 @@ export function useFreezer3DRelocate(options: {
       occupiedCount: ctx.occupiedCount,
       totalCount: ctx.totalCount,
       originPath: ctx.path,
+    }
+  }
+
+  function toUnplacedStagedItem(box: PendingUnplacedBox): StagedRelocateBox {
+    const logicalCode = box.logicalBoxCode.trim().toUpperCase()
+    const ref: BoxLocationRef = {
+      freezer_id: '',
+      shelf_id: '',
+      cabinet_id: '',
+      drawer_id: '',
+      box_id: '',
+      logical_box_code: logicalCode,
+    }
+    return {
+      sourceKey: buildRelocateSlotKey(ref),
+      kind: 'unplaced_new',
+      ref,
+      boxName: logicalCode,
+      freezerName: '',
+      shelfName: '',
+      cabinetName: '',
+      drawerName: '',
+      occupiedCount: box.tubeCount,
+      totalCount: Math.max(100, box.tubeCount),
+      sampleCount: box.sampleCount,
+      originPath: '待手动分配（未入冰箱）',
     }
   }
 
@@ -231,13 +280,38 @@ export function useFreezer3DRelocate(options: {
       return
     }
     relocateMode.value = true
+
+    const pendingNewItems = (options.getPendingUnplacedBoxes?.() ?? []).map(toUnplacedStagedItem)
+    const nextStaging = [...stagingBoxes.value]
+    const existingKeys = new Set([
+      ...nextStaging.map((b) => b.sourceKey),
+      ...plannedMoves.value.map((m) => m.sourceKey),
+    ])
+    let loadedNewCount = 0
+    for (const item of pendingNewItems) {
+      if (existingKeys.has(item.sourceKey)) continue
+      nextStaging.unshift(item)
+      existingKeys.add(item.sourceKey)
+      loadedNewCount += 1
+    }
+    if (loadedNewCount > 0) {
+      stagingBoxes.value = nextStaging
+      if (!activeStagedKey.value) {
+        activeStagedKey.value = stagingBoxes.value[0]?.sourceKey ?? null
+      }
+    }
+
     let added = 0
     for (const ref of initialBoxes) {
       if (takeBoxToStaging(ref, true)) {
         added += 1
       }
     }
-    if (added > 0) {
+    if (loadedNewCount > 0 && added > 0) {
+      appStore.showNotification(`已开启 3D 挪盒模式：载入 ${loadedNewCount} 个新增待放盒及 ${added} 个已选盒`, 'info')
+    } else if (loadedNewCount > 0) {
+      appStore.showNotification(`已载入 ${loadedNewCount} 个新增待分配冻存盒，请拉开抽屉点击空槽位放入`, 'info')
+    } else if (added > 0) {
       appStore.showNotification(`已开启 3D 挪盒模式并将 ${added} 盒放入暂存区`, 'info')
     } else if (stagingBoxes.value.length === 0 && plannedMoves.value.length === 0) {
       appStore.showNotification('已开启 3D 挪盒模式：抽出抽屉后点击实体盒即可收入暂存区，再点击空槽位放入', 'info')
@@ -259,7 +333,7 @@ export function useFreezer3DRelocate(options: {
 
   function returnStagedBoxToOrigin(sourceKey: string): void {
     const target = stagingBoxes.value.find((b) => b.sourceKey === sourceKey)
-    if (!target) return
+    if (!target || target.kind === 'unplaced_new') return
     stagingBoxes.value = stagingBoxes.value.filter((b) => b.sourceKey !== sourceKey)
     if (activeStagedKey.value === sourceKey) {
       activeStagedKey.value = stagingBoxes.value[0]?.sourceKey ?? null
@@ -272,17 +346,39 @@ export function useFreezer3DRelocate(options: {
     if (!target) return
     plannedMoves.value = plannedMoves.value.filter((m) => m.sourceKey !== sourceKey)
     if (!stagingBoxes.value.some((b) => b.sourceKey === sourceKey)) {
-      stagingBoxes.value = [...stagingBoxes.value, target.source]
+      stagingBoxes.value =
+        target.source.kind === 'unplaced_new'
+          ? [target.source, ...stagingBoxes.value]
+          : [...stagingBoxes.value, target.source]
     }
     activeStagedKey.value = sourceKey
     appStore.showNotification(`已将 ${target.source.boxName} 从 ${target.targetPath} 撤回暂存区`, 'info')
   }
 
   function returnAllToOrigin(): void {
-    stagingBoxes.value = []
-    activeStagedKey.value = null
+    const retainedNew: StagedRelocateBox[] = []
+    const seen = new Set<string>()
+    for (const box of stagingBoxes.value) {
+      if (box.kind === 'unplaced_new' && !seen.has(box.sourceKey)) {
+        retainedNew.push(box)
+        seen.add(box.sourceKey)
+      }
+    }
+    for (const move of plannedMoves.value) {
+      if (move.source.kind === 'unplaced_new' && !seen.has(move.sourceKey)) {
+        retainedNew.push(move.source)
+        seen.add(move.sourceKey)
+      }
+    }
+    stagingBoxes.value = retainedNew
     plannedMoves.value = []
-    appStore.showNotification('已全部清空并放回原位', 'info')
+    activeStagedKey.value = retainedNew[0]?.sourceKey ?? null
+    appStore.showNotification(
+      retainedNew.length > 0
+        ? '已将实体盒放回原位，新增待分配盒保留在暂存区'
+        : '已全部清空并放回原位',
+      'info',
+    )
   }
 
   function placeStagedBoxIntoSlot(staged: StagedRelocateBox, targetRef: BoxLocationRef): boolean {
@@ -431,9 +527,10 @@ export function useFreezer3DRelocate(options: {
 
   async function commitRelocateMoves(): Promise<boolean> {
     if (committingRelocate.value) return false
-    if (stagingBoxes.value.length > 0) {
+    const pendingPhysicalCount = stagingBoxes.value.filter((b) => b.kind === 'physical').length
+    if (pendingPhysicalCount > 0) {
       appStore.showNotification(
-        `暂存区还有 ${stagingBoxes.value.length} 盒未放入新位置（请先放置好或点「放回原位」）`,
+        `暂存区还有 ${pendingPhysicalCount} 个已取出实体盒未放入新位置（请先放置好或点「放回原位」）`,
         'warning',
       )
       return false
@@ -491,6 +588,9 @@ export function useFreezer3DRelocate(options: {
     const isEmptyNow = isVacated || (hover.occupiedCount ?? 0) === 0
     if (isEmptyNow) {
       if (activeStagedBox.value) {
+        if (activeStagedBox.value.kind === 'unplaced_new') {
+          return `空槽位 · 点击将新增盒「${activeStagedBox.value.boxName}」放入此空槽`
+        }
         if (activeStagedBox.value.sourceKey === key) {
           return `原槽位 · 点击放回 ${activeStagedBox.value.boxName}`
         }
@@ -508,6 +608,9 @@ export function useFreezer3DRelocate(options: {
     activeStagedBox,
     plannedMoves,
     committingRelocate,
+    hasPendingPhysicalStaged,
+    canCommitRelocate,
+    canReturnAll,
     relocateOverlay,
     enterRelocateMode,
     exitRelocateMode,

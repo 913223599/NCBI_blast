@@ -1619,6 +1619,10 @@ class PreservationService:
             if is_physically_bound:
                 meta_dict["physicalBoxId"] = db_box_id
                 meta_dict["tubeSlots"] = tube_slots
+            elif str(item_binding.get("match_mode") or "").strip().lower() == "pending_placement":
+                if tube_slots:
+                    meta_dict["tubeSlots"] = tube_slots
+                meta_dict["pendingPhysicalPlacement"] = True
             if code in remote_row_map:
                 meta_dict["remoteExcelRow"] = remote_row_map[code]
 

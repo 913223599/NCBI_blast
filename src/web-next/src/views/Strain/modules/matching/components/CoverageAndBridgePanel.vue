@@ -5,9 +5,11 @@
  */
 import { computed, ref, watch } from 'vue'
 import type {
+  BestEffectStep,
   CoverageReportResponse,
   PanelGenomicBridgeResponse,
 } from '../../../../../bridge/domains/biobankMatching'
+import { copyTextToClipboard } from '../../../../../utils/clipboard'
 
 type RefractoryHostEntry = CoverageReportResponse['refractory_hosts'][number]
 import SendToMenu from '../../../../../components/common/SendToMenu.vue'
@@ -193,7 +195,65 @@ function toggleAllRefractoryGroups(): void {
 }
 
 const STEP_HOST_PREVIEW_LIMIT = 8
+const BEST_EFFECT_FLOOR_OPTIONS: ReadonlyArray<{ value: 2 | 3 | 4; label: string }> = [
+  { value: 2, label: '≥2分 (+)' },
+  { value: 3, label: '≥3分 (++)' },
+  { value: 4, label: '≥4分 (+++)' },
+]
+const SCORE_TIER_META: ReadonlyArray<{ tier: string; label: string }> = [
+  { tier: '5', label: 'CL(5分)' },
+  { tier: '4', label: '+++(4分)' },
+  { tier: '3', label: '++(3分)' },
+  { tier: '2', label: '+(2分)' },
+]
+const recommendFloor = ref<2 | 3 | 4>(2)
 const expandedStepNumbers = ref<number[]>([])
+const copiedBestEffect = ref(false)
+let copyHintTimer: ReturnType<typeof setTimeout> | null = null
+
+const bestEffectSet = computed(() => {
+  const byFloor = props.coverageReport?.best_effect_sets?.[String(recommendFloor.value)]
+  if (byFloor) return byFloor
+  return props.coverageReport?.best_effect_set ?? null
+})
+
+const activeRecommendSteps = computed<BestEffectStep[]>(() => {
+  if (bestEffectSet.value) {
+    return bestEffectSet.value.steps
+  }
+  return recommendedSteps.value as BestEffectStep[]
+})
+
+const bestEffectTierSummary = computed(() => {
+  const counts = bestEffectSet.value?.score_tier_counts ?? {}
+  return SCORE_TIER_META
+    .filter((item) => Number(item.tier) >= recommendFloor.value)
+    .map((item) => ({
+      ...item,
+      count: counts[item.tier] ?? 0,
+    }))
+})
+
+function switchBestEffectFloor(floor: 2 | 3 | 4): void {
+  if (recommendFloor.value === floor) return
+  recommendFloor.value = floor
+  expandedStepNumbers.value = []
+}
+
+function formatScoreValue(score: number): string {
+  const rounded = Math.round(score)
+  return Math.abs(score - rounded) < 1e-6 ? `${rounded}分` : `${score.toFixed(1)}分`
+}
+
+function formatStepScoreBreakdown(
+  breakdown?: Record<string, number>,
+): Array<{ tier: string; label: string; count: number }> {
+  if (!breakdown) return []
+  return SCORE_TIER_META.map((item) => ({
+    ...item,
+    count: breakdown[item.tier] ?? 0,
+  })).filter((item) => item.count > 0)
+}
 
 function isStepHostsExpanded(stepNumber: number): boolean {
   return expandedStepNumbers.value.includes(stepNumber)
@@ -212,6 +272,53 @@ function formatStepHostsText(hosts: string[], stepNumber: number): string {
     return hosts.join(', ')
   }
   return `${hosts.slice(0, STEP_HOST_PREVIEW_LIMIT).join(', ')} ...（共 ${hosts.length} 株）`
+}
+
+function formatBestStepHostsText(step: BestEffectStep): string {
+  const scored = step.newly_covered_host_scores ?? []
+  if (scored.length === 0) {
+    return formatStepHostsText(step.newly_covered_hosts, step.step)
+  }
+  const labels = scored.map((entry) => `${entry.host_name}(${formatScoreValue(entry.best_score)})`)
+  if (labels.length <= STEP_HOST_PREVIEW_LIMIT || isStepHostsExpanded(step.step)) {
+    return labels.join(', ')
+  }
+  return `${labels.slice(0, STEP_HOST_PREVIEW_LIMIT).join(', ')} ...（共 ${labels.length} 株）`
+}
+
+async function copyBestEffectChecklist(): Promise<void> {
+  const steps = bestEffectSet.value?.steps ?? []
+  if (steps.length === 0) return
+  const header = '步骤\t推荐噬菌体\t本步新增数\t本步均分\t累计覆盖数\t累计覆盖率\t本步最佳命中宿主(分值)'
+  const lines = steps.map((step) => {
+    const scored = step.newly_covered_host_scores ?? []
+    const hostText =
+      scored.length > 0
+        ? scored.map((entry) => `${entry.host_name}(${formatScoreValue(entry.best_score)})`).join(', ')
+        : step.newly_covered_hosts.join(', ')
+    const meanText =
+      step.gain_mean_lysis_score !== null && step.gain_mean_lysis_score !== undefined
+        ? step.gain_mean_lysis_score.toFixed(2)
+        : '-'
+    return [
+      `#${step.step}`,
+      step.phage_name,
+      String(step.newly_covered_count ?? step.newly_covered_hosts.length),
+      meanText,
+      String(step.cumulative_covered),
+      `${step.cumulative_coverage_pct.toFixed(1)}%`,
+      hostText,
+    ].join('\t')
+  })
+  const ok = await copyTextToClipboard([header, ...lines].join('\n'))
+  if (ok) {
+    copiedBestEffect.value = true
+    if (copyHintTimer !== null) clearTimeout(copyHintTimer)
+    copyHintTimer = setTimeout(() => {
+      copiedBestEffect.value = false
+      copyHintTimer = null
+    }, 2000)
+  }
 }
 
 const BRIDGE_TABLE_COLLAPSE_LIMIT = 30
@@ -352,6 +459,8 @@ function recalculateCoverage(): void {
   minEop.value = cleanEop
   appliedMinLysisScore.value = cleanScore
   appliedMinEop.value = cleanEop
+  const alignedFloor = Math.min(4, Math.max(2, cleanScore)) as 2 | 3 | 4
+  recommendFloor.value = alignedFloor
   scopeRevision.value += 1
   emit('refresh-coverage', {
     minLysisScore: cleanScore,
@@ -548,7 +657,7 @@ function selectCoverageSpecies(species: string): void {
         <div class="section-header-row">
           <div>
             <h4 class="section-heading">宿主覆盖度与鸡尾酒推荐方案</h4>
-            <p class="section-sub">按顶部设定的属别与阳性阈值统计宿主覆盖率，推荐最少噬菌体组合。</p>
+            <p class="section-sub">按顶部设定的属别与阳性阈值统计宿主覆盖率，始终按最优效果算法推荐最大覆盖噬菌体组合（每株达标宿主均命中全库最高分）。</p>
           </div>
         </div>
 
@@ -716,10 +825,25 @@ function selectCoverageSpecies(species: string): void {
           </div>
         </div>
 
-        <!-- 贪心集合覆盖步骤表 -->
+        <!-- 推荐噬菌体组合（始终采用最优效果最大覆盖算法，支持 ≥2/≥3/≥4 分底线切换） -->
         <div class="sub-block">
-          <div class="sub-header-row">
-            <h5 class="sub-title">推荐噬菌体组合</h5>
+          <div class="sub-header-row recommend-header-row">
+            <div class="recommend-title-group">
+              <h5 class="sub-title">推荐噬菌体组合（最优最大覆盖）</h5>
+              <div class="best-floor-switch" role="group" aria-label="最优推荐最低分底线">
+                <button
+                  v-for="opt in BEST_EFFECT_FLOOR_OPTIONS"
+                  :key="opt.value"
+                  type="button"
+                  class="floor-switch-btn"
+                  :class="{ active: recommendFloor === opt.value }"
+                  :data-testid="`best-floor-btn-${opt.value}`"
+                  @click="switchBestEffectFloor(opt.value)"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+            </div>
             <span
               v-if="coverageReport?.cross_genus_warning && selectedSpeciesList.length === 0"
               class="cross-genus-hint"
@@ -728,8 +852,58 @@ function selectCoverageSpecies(species: string): void {
               当前为跨属合并试算，设计单病原鸡尾酒请先筛选目标种属
             </span>
           </div>
-          <div v-if="recommendedSteps.length === 0" class="wb-surface-muted empty-inline">
-            暂无可覆盖目标宿主的候选噬菌体组合。
+
+          <div
+            v-if="bestEffectSet"
+            class="best-effect-summary-bar"
+            data-testid="best-effect-summary-bar"
+          >
+            <div class="best-summary-main">
+              <div class="best-summary-stats">
+                <span>
+                  覆盖 <strong>{{ bestEffectSet.total_covered }} / {{ bestEffectSet.total_hosts }}</strong> 株
+                  （{{ bestEffectSet.coverage_pct.toFixed(1) }}%）
+                </span>
+                <span>·</span>
+                <span>全量 <strong>{{ bestEffectSet.steps.length }}</strong> 株噬菌体</span>
+                <span>·</span>
+                <span>
+                  均分 <strong>{{ bestEffectSet.mean_best_lysis_score !== null && bestEffectSet.mean_best_lysis_score !== undefined ? bestEffectSet.mean_best_lysis_score.toFixed(2) : '-' }}</strong>
+                </span>
+                <span>·</span>
+                <span>难治(最高&lt;{{ recommendFloor }}分) <strong>{{ bestEffectSet.refractory_hosts_count }}</strong> 株</span>
+              </div>
+              <div class="best-tier-row">
+                <span
+                  v-for="tierItem in bestEffectTierSummary"
+                  :key="tierItem.tier"
+                  class="best-tier-chip"
+                  :class="`tier-${tierItem.tier}`"
+                >
+                  {{ tierItem.label }} {{ tierItem.count }} 株
+                </span>
+                <span class="best-rule-note">
+                  仅按点滴裂解分计算（舍弃 &lt;{{ recommendFloor }} 分，不设株数上限），每株可覆盖宿主均命中全库最高分
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="wb-btn-outline compact-tool-btn"
+              data-testid="copy-best-effect-list-btn"
+              :disabled="bestEffectSet.steps.length === 0"
+              @click="copyBestEffectChecklist"
+            >
+              {{ copiedBestEffect ? '已复制清单' : '复制全量清单' }}
+            </button>
+          </div>
+
+          <div v-if="activeRecommendSteps.length === 0" class="wb-surface-muted empty-inline">
+            {{
+              bestEffectSet
+                ? `当前范围内暂无点滴裂解分 ≥ ${recommendFloor} 分的可覆盖宿主。`
+                : '暂无可覆盖目标宿主的候选噬菌体组合。'
+            }}
           </div>
           <div v-else class="table-wrap">
             <table class="data-table">
@@ -737,14 +911,14 @@ function selectCoverageSpecies(species: string): void {
                 <tr>
                   <th>步骤</th>
                   <th>推荐噬菌体</th>
-                  <th>本步新增覆盖宿主</th>
-                  <th>新增均分</th>
+                  <th>本步最佳命中宿主（全库最高分）</th>
+                  <th>本步均分</th>
                   <th>累计覆盖宿主数</th>
                   <th>累计覆盖率</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="step in recommendedSteps" :key="step.step">
+                <tr v-for="step in activeRecommendSteps" :key="step.step">
                   <td>#{{ step.step }}</td>
                   <td>
                     <div class="step-phage-cell">
@@ -766,7 +940,22 @@ function selectCoverageSpecies(species: string): void {
                     </div>
                   </td>
                   <td class="step-hosts-cell">
-                    <span>{{ formatStepHostsText(step.newly_covered_hosts, step.step) }}</span>
+                    <div
+                      v-if="formatStepScoreBreakdown(step.score_breakdown).length > 0"
+                      class="step-tier-badges"
+                    >
+                      <span
+                        v-for="seg in formatStepScoreBreakdown(step.score_breakdown)"
+                        :key="seg.tier"
+                        class="best-tier-chip is-compact"
+                        :class="`tier-${seg.tier}`"
+                      >
+                        {{ seg.label }} ×{{ seg.count }}
+                      </span>
+                    </div>
+                    <span>
+                      {{ formatBestStepHostsText(step) }}
+                    </span>
                     <button
                       v-if="step.newly_covered_hosts.length > STEP_HOST_PREVIEW_LIMIT"
                       type="button"
@@ -1389,6 +1578,132 @@ function selectCoverageSpecies(species: string): void {
 .step-sim-hint {
   font-size: 0.71rem;
   color: #b45309;
+}
+
+.recommend-header-row {
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.recommend-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.best-effect-summary-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #bfdbfe;
+  background: #f8fbff;
+}
+
+.best-summary-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.best-summary-stats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 0.8rem;
+  color: #1e293b;
+}
+
+.best-tier-row,
+.step-tier-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.step-tier-badges {
+  margin-bottom: 4px;
+}
+
+.best-tier-chip {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+
+.best-tier-chip.is-compact {
+  padding: 0 6px;
+  font-size: 0.68rem;
+}
+
+.best-tier-chip.tier-5 {
+  background: #dcfce7;
+  border-color: #86efac;
+  color: #166534;
+}
+
+.best-tier-chip.tier-4 {
+  background: #dbeafe;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.best-tier-chip.tier-3 {
+  background: #fef3c7;
+  border-color: #fcd34d;
+  color: #92400e;
+}
+
+.best-tier-chip.tier-2 {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #475569;
+}
+
+.best-rule-note {
+  font-size: 0.72rem;
+  color: #64748b;
+}
+
+.best-floor-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  background: #e2e8f0;
+  gap: 2px;
+  margin-right: 4px;
+}
+
+.floor-switch-btn {
+  padding: 2px 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: #475569;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.floor-switch-btn:hover {
+  color: #0f172a;
+}
+
+.floor-switch-btn.active {
+  background: #1d4ed8;
+  color: #ffffff;
 }
 
 .bridge-table-scroll {

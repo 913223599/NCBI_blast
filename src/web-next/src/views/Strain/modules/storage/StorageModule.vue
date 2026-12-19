@@ -294,12 +294,24 @@ onUnmounted(() => {
           </button>
           <button
             type="button"
-            class="toolbar-compact-btn"
+            class="toolbar-compact-btn move-boxes-entry-btn"
             :class="viewMode === '3d' && is3DRelocateActive ? 'wb-btn-primary' : 'wb-btn-outline'"
             data-testid="storage-move-boxes-btn"
+            :title="
+              strain.pendingUnplacedBoxCount > 0
+                ? `有 ${strain.pendingUnplacedBoxCount} 个新增冻存盒待手动分配至冰箱空槽位`
+                : '挪盒整理'
+            "
             @click="toggleMoveBoxesEntry"
           >
-            {{ viewMode === '3d' && is3DRelocateActive ? '退出挪盒' : '挪盒整理' }}
+            <span>{{ viewMode === '3d' && is3DRelocateActive ? '退出挪盒' : '挪盒整理' }}</span>
+            <span
+              v-if="strain.pendingUnplacedBoxCount > 0"
+              class="relocate-count-badge"
+              data-testid="storage-move-boxes-badge"
+            >
+              {{ strain.pendingUnplacedBoxCount > 99 ? '99+' : strain.pendingUnplacedBoxCount }}
+            </span>
           </button>
           <span class="freezer-summary-chip">
             在库冰箱 {{ strain.freezers.length }} 台 · 当前：{{ strain.activeFreezer?.name || '未选择' }}
@@ -423,6 +435,27 @@ onUnmounted(() => {
 .toolbar-compact-btn {
   padding: 6px 12px;
   font-size: 0.8rem;
+}
+
+.move-boxes-entry-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.relocate-count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #ea580c;
+  color: #ffffff;
+  font-size: 0.7rem;
+  font-weight: 700;
+  line-height: 1;
 }
 
 .freezer-summary-chip {

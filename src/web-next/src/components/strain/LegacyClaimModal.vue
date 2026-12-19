@@ -249,8 +249,11 @@ async function handleCommitClaim(): Promise<void> {
     strain.refreshFreezerOccupancy(false)
     commitResult.value = res
     builtTourStops.value = res.physical_tour_stops ?? []
+    const skippedCnt = Number(res.skipped_without_slots_count || 0)
     appStore.showNotification(
-      `存量菌株认领完成：已绑定 ${res.claimed_count} 条记录`,
+      skippedCnt > 0
+        ? `存量菌株认领完成：已绑定 ${res.claimed_count} 条记录（另有 ${skippedCnt} 条未登记保存位置已跳过）`
+        : `存量菌株认领完成：已绑定 ${res.claimed_count} 条记录`,
       'success'
     )
   } catch (err) {
@@ -474,12 +477,15 @@ onActivated(() => {
             <div class="preview-summary">
               <div>
                 <strong>预计认领株数：{{ previewResult.matched_record_count }} 株</strong>
+                <span v-if="(previewResult.skipped_without_slots_count || 0) > 0" class="preview-cab-info">
+                  （已跳过 {{ previewResult.skipped_without_slots_count }} 株未登记保存位置）
+                </span>
                 <span v-if="previewResult.target_cabinet_name" class="preview-cab-info">
                   · 目标冻存架：{{ previewResult.cabinet_name }} -> {{ previewResult.target_cabinet_name }}
                 </span>
               </div>
               <span v-if="hasBlockingConflict" class="conflict-badge">
-                {{ previewResult.matched_record_count === 0 ? '暂无待认领记录' : '存在孔位冲突' }}
+                {{ previewResult.matched_record_count === 0 ? '暂无可绑定记录' : '存在孔位冲突' }}
               </span>
             </div>
 
@@ -532,7 +538,9 @@ onActivated(() => {
               <div>
                 <strong>存量菌株绑定成功：已绑定 {{ commitResult.claimed_count }} 条菌株记录</strong>
                 <p class="success-sub">
-                  已更新 {{ commitResult.updated_box_count }} 个冻存盒并刷新本地冰箱拓扑占用。
+                  已更新 {{ commitResult.updated_box_count }} 个冻存盒并刷新本地冰箱拓扑占用<template
+                    v-if="(commitResult.skipped_without_slots_count || 0) > 0"
+                  >，另有 {{ commitResult.skipped_without_slots_count }} 株未登记保存位置记录保持未绑定</template>。
                 </p>
               </div>
               <button

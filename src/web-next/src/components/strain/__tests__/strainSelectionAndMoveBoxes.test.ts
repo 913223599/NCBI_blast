@@ -652,4 +652,182 @@ describe('台账勾选冲突修复、全站快捷多选与冻存盒挪盒联动�
       ),
     ).toBe(true)
   })
+
+  it('9. MoveBoxesModal 置顶展示已申领属新增待放盒，支持一键勾选并提交 logical_box_code 落位', async () => {
+    const strain = useStrainStore()
+    strain.freezers = buildTestFreezers()
+    strain.records = [
+      ...buildTestRecords(),
+      {
+        id: 'rec-new-ac',
+        name: 'HJBV0067',
+        sampleCode: 'HJBV0067',
+        accession: '',
+        species: 'Vibrio parahaemolyticus',
+        strain: 'S-NEW',
+        sampleType: 'Bacteria',
+        sequenceType: 'DNA',
+        source: '海水',
+        host: '',
+        country: '中国',
+        collectionDate: '2026-12-01',
+        metadata: { boxCode: 'HJBV-AC', tubeSlots: ['01', '02', '03'], pendingPhysicalPlacement: true },
+        freezerId: '',
+        shelfId: '',
+        cabinetId: '',
+        drawerId: '',
+        boxId: 'HJBV-AC',
+        position: 'HJBV-AC-01~03',
+        addedAt: '2026-12-01T00:00:00Z',
+      },
+    ]
+
+    mockBridge.previewMoveFreezerBoxes.mockResolvedValue({
+      mode: 'move',
+      can_commit: true,
+      can_swap: false,
+      warnings: [],
+      total_moved_boxes: 1,
+      total_affected_records: 1,
+      total_affected_tubes: 3,
+      items: [
+        {
+          source: { freezer_id: '', shelf_id: '', cabinet_id: '', drawer_id: '', box_id: '', logical_box_code: 'HJBV-AC' },
+          target: { freezer_id: 'frz_1', shelf_id: 'shf_1', cabinet_id: 'cab_1', drawer_id: 'drw_1', box_id: 'box_empty_1' },
+          source_box_name: 'HJBV-AC',
+          target_box_name: 'AC',
+          source_path: '新增待分配（未入冰箱）',
+          target_path: 'A1 主力冰箱 / 第1层 / HJBV / 抽屉-01 / AC',
+          record_count: 1,
+          tube_count: 3,
+          target_occupied_count: 0,
+          source_reset_name: '',
+          conflict: false,
+          conflict_reason: null,
+          is_unplaced_new: true,
+        },
+      ],
+    })
+    mockBridge.commitMoveFreezerBoxes.mockResolvedValue({
+      ok: true,
+      mode: 'move',
+      moved_box_count: 1,
+      updated_record_count: 1,
+      affected_freezer_ids: ['frz_1'],
+      moved_summary: [],
+      physical_tour_stops: [],
+    })
+
+    const wrapper = mount(MoveBoxesModal, {
+      props: { open: true, initialBoxes: [], initialFreezerId: 'frz_1' },
+    })
+    await flushPromises()
+
+    // 未申领属 QDBA-AA / SMBS-AA 不应出现在待放新盒提示里
+    const selectPendingBtn = wrapper.find('[data-testid="move-select-pending-unplaced-btn"]')
+    expect(selectPendingBtn.exists()).toBe(true)
+    expect(selectPendingBtn.text()).toContain('1')
+    expect(wrapper.find('[data-testid="move-source-row-unplaced-HJBV-AC"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="move-source-row-unplaced-QDBA-AA"]').exists()).toBe(false)
+
+    // 源列表中新增待放盒置顶
+    const rows = wrapper.findAll('.source-box-row')
+    expect(rows[0]?.attributes('data-testid')).toBe('move-source-row-unplaced-HJBV-AC')
+
+    await selectPendingBtn.trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.previewMoveFreezerBoxes).toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="move-toggle-swap-btn"]').exists()).toBe(false)
+
+    await wrapper.find('[data-testid="move-confirm-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(mockBridge.commitMoveFreezerBoxes).toHaveBeenCalledWith({
+      mode: 'move',
+      moves: [
+        expect.objectContaining({
+          source: expect.objectContaining({ freezer_id: '', logical_box_code: 'HJBV-AC' }),
+          target: expect.objectContaining({ freezer_id: 'frz_1', box_id: 'box_empty_1' }),
+        }),
+      ],
+    })
+    wrapper.unmount()
+  })
+
+  it('10. StorageModule 挪盒整理按钮显示已申领属新增待放盒数量角标', async () => {
+    const { default: StorageModule } = await import('../../../views/Strain/modules/storage/StorageModule.vue')
+    const strain = useStrainStore()
+    strain.freezers = buildTestFreezers()
+    strain.records = [
+      ...buildTestRecords(),
+      {
+        id: 'rec-new-ac',
+        name: 'HJBV0067',
+        sampleCode: 'HJBV0067',
+        accession: '',
+        species: 'Vibrio parahaemolyticus',
+        strain: '',
+        sampleType: 'Bacteria',
+        sequenceType: 'DNA',
+        source: '',
+        host: '',
+        country: '',
+        collectionDate: '2026-12-01',
+        metadata: { boxCode: 'HJBV-AC', tubeSlots: ['01', '02', '03'] },
+        freezerId: '',
+        shelfId: '',
+        cabinetId: '',
+        drawerId: '',
+        boxId: 'HJBV-AC',
+        position: 'HJBV-AC-01~03',
+        addedAt: '2026-12-01T00:00:00Z',
+      },
+      {
+        id: 'rec-new-ad',
+        name: 'HJBV0100',
+        sampleCode: 'HJBV0100',
+        accession: '',
+        species: 'Vibrio parahaemolyticus',
+        strain: '',
+        sampleType: 'Bacteria',
+        sequenceType: 'DNA',
+        source: '',
+        host: '',
+        country: '',
+        collectionDate: '2026-12-01',
+        metadata: { boxCode: 'HJBV-AD', tubeSlots: ['01', '02', '03'] },
+        freezerId: '',
+        shelfId: '',
+        cabinetId: '',
+        drawerId: '',
+        boxId: 'HJBV-AD',
+        position: 'HJBV-AD-01~03',
+        addedAt: '2026-12-01T00:00:00Z',
+      },
+    ]
+
+    const wrapper = mount(StorageModule, {
+      global: {
+        stubs: {
+          Freezer3DStage: true,
+          FreezerDetailPanel: true,
+          StrainSidebar: true,
+          AddFreezerDialog: true,
+          LegacyClaimModal: true,
+          MoveBoxesModal: true,
+          KeyboardShortcutsHelp: true,
+        },
+      },
+    })
+    await flushPromises()
+
+    const badge = wrapper.find('[data-testid="storage-move-boxes-badge"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text().trim()).toBe('2')
+    const moveBtn = wrapper.find('[data-testid="storage-move-boxes-btn"]')
+    expect(moveBtn.attributes('type')).toBe('button')
+    expect(moveBtn.attributes('title')).toContain('2')
+    wrapper.unmount()
+  })
 })

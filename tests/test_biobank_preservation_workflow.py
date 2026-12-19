@@ -963,11 +963,11 @@ def test_freezer_binding_slot_parsing_and_plan_matching_conflicts(tmp_path: Path
     )
     svc = PreservationService(db_path=db_path, pipeline=pipeline, sequence_db=SequenceDBManager(tmp_path / "seq.db"))
 
-    # 1) exact_box + rack_auto_slot + logical_only
+    # 1) exact_box + pending_placement（已申领属新增盒默认不占空位）+ logical_only
     plan = svc.plan_preservation(
         [
             {"species_cn": "副溶血弧菌", "species_latin": "Vibrio parahaemolyticus"},  # HJBV0002 -> HJBV-AA-04~06 (exact_box)
-            {"species_cn": "副溶血弧菌", "species_latin": "Vibrio parahaemolyticus"},  # HJBV0034 -> HJBV-AB-01~03 (rack_auto_slot)
+            {"species_cn": "副溶血弧菌", "species_latin": "Vibrio parahaemolyticus"},  # HJBV0034 -> HJBV-AB-01~03 (pending_placement)
             {"species_cn": "肠道沙门氏菌", "species_latin": "Salmonella enterica"},  # SMBS0001 -> SMBS-AA-01~03 (logical_only)
         ],
         refresh_remote=False,
@@ -980,15 +980,38 @@ def test_freezer_binding_slot_parsing_and_plan_matching_conflicts(tmp_path: Path
     assert by_box["HJBV-AA"]["physical_conflict"] is False
     assert by_box["HJBV-AA"]["tube_count"] == 3
 
-    assert by_box["HJBV-AB"]["match_mode"] == "rack_auto_slot"
-    assert by_box["HJBV-AB"]["physical_box_id"] == "pbox_empty_1"
-    assert by_box["HJBV-AB"]["will_rename_box"] is True
-    assert by_box["HJBV-AB"]["target_box_name"] == "HJBV-AB"
+    assert by_box["HJBV-AB"]["match_mode"] == "pending_placement"
+    assert by_box["HJBV-AB"]["freezer_id"] is None
+    assert by_box["HJBV-AB"]["physical_box_id"] is None
+    assert by_box["HJBV-AB"]["will_rename_box"] is False
     assert by_box["HJBV-AB"]["physical_conflict"] is False
 
     assert by_box["SMBS-AA"]["match_mode"] == "logical_only"
     assert by_box["SMBS-AA"]["freezer_id"] is None
     assert plan["items"][2]["physical_binding"]["match_mode"] == "logical_only"
+
+    # 1b) 手工显式选择冻存架 (mode="rack") 仍可正常命中架内空物理盒
+    manual_plan = svc.plan_preservation(
+        [
+            {"species_cn": "副溶血弧菌", "species_latin": "Vibrio parahaemolyticus"},  # HJBV0002 -> exact_box
+            {"species_cn": "副溶血弧菌", "species_latin": "Vibrio parahaemolyticus"},  # HJBV0034 -> manual_rack
+        ],
+        refresh_remote=False,
+        physical_bindings={
+            "HJBV-AB": {
+                "mode": "rack",
+                "freezer_id": "frz_1",
+                "shelf_id": "shf_1",
+                "cabinet_id": "cab_hjbv",
+            }
+        },
+    )
+    manual_by_box = {b["logical_box_code"]: b for b in manual_plan["box_bindings"]}
+    assert manual_by_box["HJBV-AB"]["match_mode"] == "manual_rack"
+    assert manual_by_box["HJBV-AB"]["physical_box_id"] == "pbox_empty_1"
+    assert manual_by_box["HJBV-AB"]["will_rename_box"] is True
+    assert manual_by_box["HJBV-AB"]["target_box_name"] == "HJBV-AB"
+    assert manual_by_box["HJBV-AB"]["physical_conflict"] is False
 
     # 2) 已占用物理孔位冲突拦截：将 HJBV0002 强行绑定到已有 01~03 占用的 pbox_hjbv_aa 但手工指定占满 01~03 的条目
     conflict_plan = svc.plan_preservation(
@@ -1035,7 +1058,7 @@ def test_preservation_commit_joint_freezer_persistence_and_tour_stops(tmp_path: 
     StrainDBManager(db_path).cleanup()
     _seed_test_freezer(db_path)
 
-    # 先占满 HJBV 1..33，使得下一个算号直接落入 HJBV-AB (rack_auto_slot -> pbox_empty_1)
+    # 先占满 HJBV 1..33，使得下一个算号直接落入 HJBV-AB（显式指定 rack 仍可绑定到 pbox_empty_1）
     conn = sqlite3.connect(db_path)
     for serial in range(1, 34):
         start = ((serial - 1) % 33) * 3 + 1
@@ -1055,6 +1078,15 @@ def test_preservation_commit_joint_freezer_persistence_and_tour_stops(tmp_path: 
     )
     svc = PreservationService(db_path=db_path, pipeline=pipeline, sequence_db=SequenceDBManager(tmp_path / "seq.db"))
 
+    manual_bindings = {
+        "HJBV-AB": {
+            "mode": "rack",
+            "freezer_id": "frz_1",
+            "shelf_id": "shf_1",
+            "cabinet_id": "cab_hjbv",
+        },
+        "SMBS-AA": {"mode": "logical_only"},
+    }
     plan = svc.plan_preservation(
         [
             {
@@ -1077,14 +1109,14 @@ def test_preservation_commit_joint_freezer_persistence_and_tour_stops(tmp_path: 
             },
         ],
         refresh_remote=False,
-        physical_bindings={"SMBS-AA": {"mode": "logical_only"}},
+        physical_bindings=manual_bindings,
     )
     commit_res = svc.commit_preservation(
         {
             "source_module": "manual",
             "sync_to_remote": False,
             "items": plan["items"],
-            "physical_bindings": {"SMBS-AA": {"mode": "logical_only"}},
+            "physical_bindings": manual_bindings,
         }
     )
 
@@ -1127,6 +1159,223 @@ def test_preservation_commit_joint_freezer_persistence_and_tour_stops(tmp_path: 
         assert slot_map[slot_lbl]["occupied"] is True
         assert slot_map[slot_lbl]["sampleId"] == rec_hjbv["id"]
     assert slot_map["04"]["occupied"] is False
+    sql.close()
+
+
+def test_commit_preservation_leaves_new_box_pending_and_manual_move_places_it(tmp_path: Path) -> None:
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.freezer_box_transfer import commit_move_boxes, preview_move_boxes
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path).cleanup()
+    _seed_test_freezer(db_path)
+
+    # 占满 HJBV-AA（留出 serial=2 补空位，再新增一条落入新盒 HJBV-AB）
+    conn = sqlite3.connect(db_path)
+    for serial in range(1, 34):
+        if serial == 2:
+            continue
+        start = ((serial - 1) % 33) * 3 + 1
+        conn.execute(
+            "INSERT INTO records (id, name, species, sample_type, freezer_id, shelf_id, cabinet_id, drawer_id, box_id, position, sample_code, code_genus, code_serial) "
+            "VALUES (?, ?, ?, 'Bacteria', 'frz_1', 'shf_1', 'cab_hjbv', 'drw_1', 'pbox_hjbv_aa', ?, ?, 'HJBV', ?)",
+            (f"r_{serial}", f"HJBV{serial:04d}", "Vibrio", f"HJBV-AA-{start:02d}~{start + 2:02d}", f"HJBV{serial:04d}", serial),
+        )
+    conn.commit()
+    conn.close()
+
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins"),
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    svc = PreservationService(db_path=db_path, pipeline=pipeline, sequence_db=SequenceDBManager(tmp_path / "seq.db"))
+
+    plan = svc.plan_preservation(
+        [
+            {
+                "original_code": "PENDING-01",
+                "species_cn": "副溶血弧菌",
+                "species_latin": "Vibrio parahaemolyticus",
+                "country": "山东省青岛市",
+                "source": "海水",
+                "host": "对虾",
+                "passage": "P1",
+            },
+            {
+                "original_code": "PENDING-02",
+                "species_cn": "副溶血弧菌",
+                "species_latin": "Vibrio parahaemolyticus",
+                "country": "山东省青岛市",
+                "source": "海水",
+                "host": "海参",
+                "passage": "P1",
+            },
+        ],
+        refresh_remote=False,
+    )
+    commit_res = svc.commit_preservation(
+        {
+            "source_module": "manual",
+            "sync_to_remote": False,
+            "items": plan["items"],
+        }
+    )
+
+    # 1) 已有物理盒 HJBV-AA 续填并生成 tour_stop，新盒 HJBV-AB 不自动占用 pbox_empty_1
+    stops = commit_res["physical_tour_stops"]
+    assert len(stops) == 1
+    assert stops[0]["box_id"] == "pbox_hjbv_aa"
+
+    sql = sqlite3.connect(db_path)
+    sql.row_factory = sqlite3.Row
+    rec_new = sql.execute("SELECT * FROM records WHERE sample_code='HJBV0034'").fetchone()
+    assert rec_new is not None
+    assert rec_new["freezer_id"] is None
+    assert rec_new["box_id"] == "HJBV-AB"
+    meta_new = json.loads(rec_new["metadata"])
+    assert meta_new["pendingPhysicalPlacement"] is True
+    assert meta_new["tubeSlots"] == ["01", "02", "03"]
+
+    frz_row = sql.execute("SELECT structure FROM freezers WHERE id='frz_1'").fetchone()
+    shelves = json.loads(frz_row["structure"])
+    empty_slot = shelves[0]["cabinets"][0]["drawers"][0]["boxes"][1]
+    assert empty_slot["id"] == "pbox_empty_1"
+    assert empty_slot["name"] == "AB"
+    assert all(not p["occupied"] for p in empty_slot["positions"])
+
+    # 2) 新增逻辑盒禁止 swap 互换模式
+    swap_prev = preview_move_boxes(
+        sql,
+        [
+            {
+                "source": {"logical_box_code": "HJBV-AB"},
+                "target": {
+                    "freezer_id": "frz_1",
+                    "shelf_id": "shf_1",
+                    "cabinet_id": "cab_hjbv",
+                    "drawer_id": "drw_1",
+                    "box_id": "pbox_empty_1",
+                },
+            }
+        ],
+        mode="swap",
+    )
+    assert swap_prev["can_commit"] is False
+    assert any("互换" in w for w in swap_prev["warnings"])
+
+    # 3) 单独放置 HJBV-AB 至 pbox_empty_1
+    place_prev = preview_move_boxes(
+        sql,
+        [
+            {
+                "source": {"logical_box_code": "HJBV-AB"},
+                "target": {
+                    "freezer_id": "frz_1",
+                    "shelf_id": "shf_1",
+                    "cabinet_id": "cab_hjbv",
+                    "drawer_id": "drw_1",
+                    "box_id": "pbox_empty_1",
+                },
+            }
+        ],
+        mode="move",
+    )
+    assert place_prev["can_commit"] is True
+    assert place_prev["items"][0]["is_unplaced_new"] is True
+    assert place_prev["items"][0]["record_count"] == 1
+    assert place_prev["items"][0]["tube_count"] == 3
+
+    place_res = commit_move_boxes(
+        sql,
+        [
+            {
+                "source": {"logical_box_code": "HJBV-AB"},
+                "target": {
+                    "freezer_id": "frz_1",
+                    "shelf_id": "shf_1",
+                    "cabinet_id": "cab_hjbv",
+                    "drawer_id": "drw_1",
+                    "box_id": "pbox_empty_1",
+                },
+            }
+        ],
+        mode="move",
+    )
+    assert place_res["ok"] is True
+    assert place_res["moved_box_count"] == 1
+    assert place_res["updated_record_count"] == 1
+    assert place_res["physical_tour_stops"][0]["box_id"] == "pbox_empty_1"
+    assert place_res["physical_tour_stops"][0]["box_name"] == "HJBV-AB"
+
+    rec_after = sql.execute("SELECT * FROM records WHERE sample_code='HJBV0034'").fetchone()
+    assert rec_after["freezer_id"] == "frz_1"
+    assert rec_after["box_id"] == "pbox_empty_1"
+    meta_after = json.loads(rec_after["metadata"])
+    assert meta_after["physicalBoxId"] == "pbox_empty_1"
+    assert "pendingPhysicalPlacement" not in meta_after
+
+    frz_after = json.loads(sql.execute("SELECT structure FROM freezers WHERE id='frz_1'").fetchone()["structure"])
+    placed_box = frz_after[0]["cabinets"][0]["drawers"][0]["boxes"][1]
+    assert placed_box["name"] == "HJBV-AB"
+    slot_map = {p["label"]: p for p in placed_box["positions"]}
+    for slot_lbl in ("01", "02", "03"):
+        assert slot_map[slot_lbl]["occupied"] is True
+        assert slot_map[slot_lbl]["sampleId"] == rec_after["id"]
+    assert slot_map["04"]["occupied"] is False
+
+    # 4) 同事务链式：把 pbox_empty_1 (HJBV-AB) 挪到 cab_legacy 首个空盒，同时把新盒 HJBV-AC 放进刚腾空的 pbox_empty_1
+    legacy_first_box = frz_after[0]["cabinets"][1]["drawers"][0]["boxes"][0]
+    sql.execute(
+        "INSERT INTO records (id, name, species, sample_type, box_id, position, sample_code, code_genus, code_serial, metadata) "
+        "VALUES ('rec_hjbv_ac', 'HJBV0067', 'Vibrio', 'Bacteria', 'HJBV-AC', 'HJBV-AC-01~03', 'HJBV0067', 'HJBV', 67, "
+        "'{\"boxCode\": \"HJBV-AC\", \"tubeSlots\": [\"01\", \"02\", \"03\"], \"pendingPhysicalPlacement\": true}')"
+    )
+    sql.commit()
+
+    chain_moves = [
+        {
+            "source": {
+                "freezer_id": "frz_1",
+                "shelf_id": "shf_1",
+                "cabinet_id": "cab_hjbv",
+                "drawer_id": "drw_1",
+                "box_id": "pbox_empty_1",
+            },
+            "target": {
+                "freezer_id": "frz_1",
+                "shelf_id": "shf_1",
+                "cabinet_id": "cab_legacy",
+                "drawer_id": frz_after[0]["cabinets"][1]["drawers"][0]["id"],
+                "box_id": legacy_first_box["id"],
+            },
+        },
+        {
+            "source": {"logical_box_code": "HJBV-AC"},
+            "target": {
+                "freezer_id": "frz_1",
+                "shelf_id": "shf_1",
+                "cabinet_id": "cab_hjbv",
+                "drawer_id": "drw_1",
+                "box_id": "pbox_empty_1",
+            },
+        },
+    ]
+    chain_prev = preview_move_boxes(sql, chain_moves, mode="move")
+    assert chain_prev["can_commit"] is True
+    chain_res = commit_move_boxes(sql, chain_moves, mode="move")
+    assert chain_res["ok"] is True
+    assert chain_res["moved_box_count"] == 2
+    rec_ac = sql.execute("SELECT * FROM records WHERE id='rec_hjbv_ac'").fetchone()
+    assert rec_ac["freezer_id"] == "frz_1"
+    assert rec_ac["box_id"] == "pbox_empty_1"
+    assert "pendingPhysicalPlacement" not in json.loads(rec_ac["metadata"])
     sql.close()
 
 
@@ -1671,6 +1920,66 @@ def test_claim_legacy_defaults_rename_cabinet_to_false(tmp_path: Path) -> None:
     shelves = json.loads(row["structure"])
     cab = shelves[0]["cabinets"][1]
     assert cab["name"] == "F1-L1-R2"
+    conn.close()
+
+
+def test_claim_legacy_skips_records_without_slots_and_binds_valid_boxes(tmp_path: Path) -> None:
+    """混合存在无保存位置记录与合法孔位记录时，跳过无孔位记录不占物理盒并放行其余合法记录认领。"""
+    from src.backend.services.biobank.freezer_binding import (
+        commit_claim_legacy_records,
+        preview_claim_legacy_records,
+    )
+    from src.backend.strain_db import StrainDBManager
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path).cleanup()
+    _seed_test_freezer(db_path)
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    # HJPV 混合场景：2 株无保存位置/孔位 + 2 株已有完整盒号与孔位
+    conn.execute(
+        """
+        INSERT INTO records (id, name, species, sample_type, box_id, position, sample_code, code_genus, code_serial, metadata)
+        VALUES
+          ('hjpv_1', 'HJPV0001', '', 'Phage', NULL, NULL, 'HJPV0001', 'HJPV', 1, '{"genusCode": "HJPV"}'),
+          ('hjpv_2', 'HJPV0002', '', 'Phage', '', '', 'HJPV0002', 'HJPV', 2, '{"genusCode": "HJPV"}'),
+          ('hjpv_31', 'HJPV0031', '', 'Phage', 'HJPV-AA', 'HJPV-AA-91~93', 'HJPV0031', 'HJPV', 31, '{"genusCode": "HJPV", "boxCode": "AA"}'),
+          ('hjpv_34', 'HJPV0034', '', 'Phage', 'HJPV-AB', 'HJPV-AB-01~03', 'HJPV0034', 'HJPV', 34, '{"genusCode": "HJPV", "boxCode": "AB"}'),
+          ('qdpa_1', 'QDPA0001', '', 'Phage', NULL, NULL, 'QDPA0001', 'QDPA', 1, '{"genusCode": "QDPA"}')
+        """
+    )
+    conn.commit()
+
+    # 1. HJPV 预览：跳过 2 株无孔位，不占用伪盒 "HJPV"，只映射 HJPV-AA 与 HJPV-AB，且 can_commit=True
+    preview = preview_claim_legacy_records(conn, "frz_1", "shf_1", "cab_legacy", genus_code="HJPV")
+    assert preview["can_commit"] is True
+    assert preview["matched_record_count"] == 2
+    assert preview["matched_box_count"] == 2
+    assert preview["skipped_without_slots_count"] == 2
+    assert preview["skipped_sample_codes"] == ["HJPV0001", "HJPV0002"]
+    assert [m["logical_box_code"] for m in preview["box_mappings"]] == ["HJPV-AA", "HJPV-AB"]
+    assert all(not m["physical_conflict"] for m in preview["box_mappings"])
+    assert any("尚未登记保存位置" in w for w in preview["warnings"])
+
+    # 2. HJPV 提交：仅绑定合法的 2 株，无孔位的 2 株维持未绑定
+    committed = commit_claim_legacy_records(conn, "frz_1", "shf_1", "cab_legacy", genus_code="HJPV")
+    assert committed["ok"] is True
+    assert committed["claimed_count"] == 2
+    assert committed["updated_box_count"] == 2
+    assert committed["skipped_without_slots_count"] == 2
+    assert conn.execute("SELECT freezer_id FROM records WHERE id='hjpv_1'").fetchone()["freezer_id"] is None
+    assert conn.execute("SELECT freezer_id FROM records WHERE id='hjpv_31'").fetchone()["freezer_id"] == "frz_1"
+    assert conn.execute("SELECT freezer_id FROM records WHERE id='hjpv_34'").fetchone()["freezer_id"] == "frz_1"
+
+    # 3. QDPA 全部无孔位：不占用任何物理盒，can_commit=False，给出明确提示
+    qdpa_prev = preview_claim_legacy_records(conn, "frz_1", "shf_1", "cab_legacy", genus_code="QDPA")
+    assert qdpa_prev["can_commit"] is False
+    assert qdpa_prev["matched_record_count"] == 0
+    assert qdpa_prev["matched_box_count"] == 0
+    assert qdpa_prev["skipped_without_slots_count"] == 1
+    assert qdpa_prev["box_mappings"] == []
+    assert any("尚未登记保存位置" in w for w in qdpa_prev["warnings"])
     conn.close()
 
 

@@ -5,6 +5,7 @@ import { useSyncActions } from './actions-sync'
 import { useRecordsActions } from './actions-records'
 import { useFreezerActions } from './actions-freezer'
 import { useImportActions } from './actions-import'
+import { computePendingUnplacedBoxes, type PendingUnplacedBox } from './unplacedBoxes'
 import type {
   Freezer,
   FreezerBox,
@@ -47,6 +48,7 @@ export type {
   SearchFilters,
   StrainRecord,
   StrainRecordDetail,
+  PendingUnplacedBox,
 }
 
 export const useStrainStore = defineStore('strain', () => {
@@ -105,6 +107,12 @@ export const useStrainStore = defineStore('strain', () => {
     const set = new Set(s.records.value.map(r => r.country).filter(Boolean))
     return Array.from(set).sort()
   })
+
+  const pendingUnplacedBoxes = computed<PendingUnplacedBox[]>(() => {
+    return computePendingUnplacedBoxes(s.records.value, s.freezers.value)
+  })
+
+  const pendingUnplacedBoxCount = computed(() => pendingUnplacedBoxes.value.length)
 
   // 5. 定义主 Store 暴露的额外逻辑
   function setActiveRecord(record: StrainRecord | null) {
@@ -297,6 +305,8 @@ export const useStrainStore = defineStore('strain', () => {
     totalRecords,
     uniqueSpecies,
     uniqueCountries,
+    pendingUnplacedBoxes,
+    pendingUnplacedBoxCount,
     setActiveRecord,
     setActiveFreezer,
     setSearchFilter,
