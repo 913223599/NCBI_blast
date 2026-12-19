@@ -185,7 +185,6 @@ describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
           AnalyticsModule: { template: '<div data-testid="stub-analytics-module" />' },
           TaxonomyModule: { template: '<div data-testid="stub-taxonomy-module" />' },
           LabelPrintModule: { template: '<div data-testid="stub-label-print-module" />' },
-          SampleEntryDialog: true,
           SampleDetailDialog: true,
           LabelPrintQuickModal: true,
         },
@@ -209,15 +208,17 @@ describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
       expect(card.attributes('type')).toBe('button')
     }
 
-    // 首页保留快速入库按钮
-    expect(wrapper.find('[data-testid="quick-entry-btn"]').exists()).toBe(true)
+    // 首页保留批量保藏工作台入口，不再渲染旧快速入库按钮
+    expect(wrapper.find('[data-testid="open-preservation-workbench-btn"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="quick-entry-btn"]').exists()).toBe(false)
 
-    // 点击卡片跳转到 /strain/catalog（菌株台账保留快速入库按钮）
+    // 点击卡片跳转到 /strain/catalog（台账页内已有 + 保藏入库，顶栏不再重复渲染）
     await wrapper.find('[data-testid="strain-hub-card-catalog"]').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/strain/catalog')
     expect(wrapper.find('[data-testid="stub-catalog-module"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="quick-entry-btn"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="open-preservation-workbench-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="quick-entry-btn"]').exists()).toBe(false)
 
     // 返回并点击噬菌体台账卡片跳转到 /strain/phage-catalog
     await wrapper.find('button.back-btn').trigger('click')
@@ -226,7 +227,7 @@ describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/strain/phage-catalog')
     expect(wrapper.find('[data-testid="stub-catalog-module"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="quick-entry-btn"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="open-preservation-workbench-btn"]').exists()).toBe(false)
 
     // 返回中心视图
     await wrapper.find('button.back-btn').trigger('click')
@@ -234,17 +235,17 @@ describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
     expect(router.currentRoute.value.path).toBe('/strain')
     expect(wrapper.find('[data-testid="strain-hub-card-storage"]').exists()).toBe(true)
 
-    // 直接路由直达 /strain/matching：不渲染无关的快速入库按钮
+    // 直接路由直达 /strain/matching：不渲染无关的入库按钮
     await router.push('/strain/matching')
     await flushPromises()
     expect(wrapper.find('[data-testid="stub-matching-module"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="quick-entry-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="open-preservation-workbench-btn"]').exists()).toBe(false)
 
-    // ?tool=analytics 查询参数兼容：同样隐藏快速入库按钮
+    // ?tool=analytics 查询参数兼容：同样隐藏入库按钮
     await router.push('/strain?tool=analytics')
     await flushPromises()
     expect(wrapper.find('[data-testid="stub-analytics-module"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="quick-entry-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="open-preservation-workbench-btn"]').exists()).toBe(false)
 
     wrapper.unmount()
   })
@@ -276,7 +277,10 @@ describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
           TaxonomyModule: true,
           LabelPrintModule: true,
           LabelPrintQuickModal: true,
-          SampleEntryDialog: { template: '<div data-testid="stub-entry-dialog" />' },
+          PreservationWorkbenchModal: {
+            props: ['open'],
+            template: '<div v-if="open" data-testid="stub-preservation-workbench" />',
+          },
           SampleDetailDialog: {
             props: ['record'],
             emits: ['close', 'deleted'],
@@ -313,10 +317,14 @@ describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
     expect(strain.activeRecord).toBeNull()
     expect(wrapper.find('[data-testid="stub-detail-dialog"]').exists()).toBe(false)
 
-    // pendingBlastDraft 应自动打开快速入库弹窗
+    // pendingBlastDraft 应自动转换为保藏草稿并打开批量保藏工作台
     strain.setPendingBlastDraft({ species: 'Escherichia coli', accession: 'NC_000913' })
     await flushPromises()
-    expect(wrapper.find('[data-testid="stub-entry-dialog"]').exists()).toBe(true)
+    expect(strain.pendingBlastDraft).toBeNull()
+    expect(strain.preservationWorkbenchOpen).toBe(true)
+    expect(strain.preservationQueue).toHaveLength(1)
+    expect(strain.preservationQueue[0]?.source_module).toBe('blast')
+    expect(wrapper.find('[data-testid="stub-preservation-workbench"]').exists()).toBe(true)
 
     wrapper.unmount()
   })
@@ -339,7 +347,6 @@ describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
     const wrapper = mount(FreezerDetailPanel, {
       global: {
         stubs: {
-          SampleEntryDialog: true,
           EditFreezerDialog: true,
           SampleDetailDialog: { template: '<div data-testid="duplicate-detail-dialog" />' },
         },
@@ -390,18 +397,18 @@ describe('W2-A StrainView 6 卡片工作台与 4 个子模块测试', () => {
     expect(storageW.find('[data-testid="stub-add-freezer"]').exists()).toBe(false)
     storageW.unmount()
 
-    // 4.2 CatalogModule 快捷导入切换与导出禁用态
+    // 4.2 CatalogModule 快捷导入下拉菜单切换
     const catalogW = mount(CatalogModule, {
       global: {
         stubs: {
           StrainListContainer: true,
           BatchImportDialog: { template: '<div data-testid="stub-batch-import" />' },
-          SampleEntryDialog: { template: '<div data-testid="stub-catalog-entry" />' },
           StrainImportPanel: { template: '<div data-testid="stub-import-panel" />' },
         },
       },
     })
     expect(catalogW.find('[data-testid="stub-import-panel"]').exists()).toBe(false)
+    await catalogW.find('[data-testid="catalog-import-menu-btn"]').trigger('click')
     await catalogW.find('[data-testid="catalog-toggle-import-btn"]').trigger('click')
     expect(catalogW.find('[data-testid="stub-import-panel"]').exists()).toBe(true)
     catalogW.unmount()

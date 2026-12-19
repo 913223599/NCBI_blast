@@ -132,7 +132,17 @@
             </td>
             <td v-if="visibility.collectionDate" class="col-date">{{ group.representative.collectionDate || '-' }}</td>
             <td v-if="visibility.location" class="col-location" :title="getLocationString(group.representative)">
-              {{ getLocationString(group.representative) }}
+              <button
+                v-if="group.representative.freezerId && group.representative.boxId"
+                type="button"
+                class="loc-link-btn"
+                @click.stop="emit('locateSample', group.representative)"
+              >
+                {{ getShortLocation(group.representative) }}
+              </button>
+              <span v-else :class="{ 'cell-empty': getShortLocation(group.representative) === '-' }">
+                {{ getShortLocation(group.representative) }}
+              </span>
             </td>
             <td v-if="visibility.lysisLink" class="col-lysis">
               <button
@@ -262,7 +272,17 @@
               </td>
               <td v-if="visibility.collectionDate" class="col-date">{{ duplicate.collectionDate || '-' }}</td>
               <td v-if="visibility.location" class="col-location" :title="getLocationString(duplicate)">
-                {{ getLocationString(duplicate) }}
+                <button
+                  v-if="duplicate.freezerId && duplicate.boxId"
+                  type="button"
+                  class="loc-link-btn"
+                  @click.stop="emit('locateSample', duplicate)"
+                >
+                  {{ getShortLocation(duplicate) }}
+                </button>
+                <span v-else :class="{ 'cell-empty': getShortLocation(duplicate) === '-' }">
+                  {{ getShortLocation(duplicate) }}
+                </span>
               </td>
               <td v-if="visibility.lysisLink" class="col-lysis">
                 <button
@@ -351,6 +371,7 @@ import { useStrainStore } from '../../../stores/strain'
 import type { LysisLinkSummary, StrainRecord } from '../../../stores/strain'
 import { getSampleTypeLabel as resolveSampleTypeLabel, isPhageType, normalizeSampleType } from '../../../stores/strain/sampleTypeUtils'
 import {
+  formatShortLocation,
   getPhageFeatureTags,
   getPhageInitialHost,
   getPhageLifestyle,
@@ -539,6 +560,10 @@ function getLocationString(record: StrainRecord) {
   if (record.position) return record.position
   return '-'
 }
+
+function getShortLocation(record: StrainRecord): string {
+  return formatShortLocation(record)
+}
 </script>
 
 <style scoped>
@@ -551,9 +576,9 @@ function getLocationString(record: StrainRecord) {
 
 .strain-table {
   width: 100%;
-  min-width: 1200px;
+  min-width: 980px;
   border-collapse: collapse;
-  font-size: 0.82rem;
+  font-size: 0.79rem;
   table-layout: fixed;
 }
 
@@ -561,13 +586,13 @@ function getLocationString(record: StrainRecord) {
   background: #f8fafc;
   position: sticky;
   top: 0;
-  z-index: 20;
+  z-index: 25;
 }
 
 .strain-table th {
-  padding: 10px 12px;
+  padding: 8px 9px;
   text-align: left;
-  font-weight: 800;
+  font-weight: 700;
   color: #475569;
   border-bottom: 2px solid #e2e8f0;
   white-space: nowrap;
@@ -610,32 +635,107 @@ function getLocationString(record: StrainRecord) {
 }
 
 .strain-table td {
-  padding: 8px 12px;
+  padding: 6px 9px;
   color: #1e293b;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  background: inherit;
+}
+
+/* 冻结首列（勾选 + 编号）与尾列（操作），确保宽表横滚时核心定位与操作不丢失 */
+.strain-table th.col-checkbox,
+.strain-table td.col-checkbox {
+  position: sticky;
+  left: 0;
+  z-index: 12;
+  background: #ffffff;
+}
+.strain-table thead th.col-checkbox {
+  z-index: 30;
+  background: #f8fafc;
+}
+.strain-table th.col-sample-code,
+.strain-table td.col-sample-code {
+  position: sticky;
+  left: 38px;
+  z-index: 12;
+  background: #ffffff;
+  box-shadow: 2px 0 6px -4px rgba(15, 23, 42, 0.14);
+}
+.strain-table thead th.col-sample-code {
+  z-index: 30;
+  background: #f8fafc;
+}
+.strain-table th.col-actions,
+.strain-table td.col-actions {
+  position: sticky;
+  right: 0;
+  z-index: 12;
+  background: #ffffff;
+  box-shadow: -2px 0 6px -4px rgba(15, 23, 42, 0.14);
+}
+.strain-table thead th.col-actions {
+  z-index: 30;
+  background: #f8fafc;
+}
+.table-row.selected td.col-checkbox,
+.table-row.selected td.col-sample-code,
+.table-row.selected td.col-actions {
+  background: #eff6ff;
+}
+.table-row.active td.col-checkbox,
+.table-row.active td.col-sample-code,
+.table-row.active td.col-actions {
+  background: #dbeafe;
+}
+.table-row:hover td.col-checkbox,
+.table-row:hover td.col-sample-code,
+.table-row:hover td.col-actions {
+  background: #f8fafc;
+}
+
+.loc-link-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: #0369a1;
+  font-size: 0.78rem;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.loc-link-btn:hover {
+  text-decoration: underline;
+  color: #0284c7;
+}
+.cell-empty {
+  color: #cbd5e1;
 }
 
 /* 列宽定义 */
-.col-checkbox { width: 45px; text-align: center; }
-.col-sample-code { width: 135px; }
-.col-accession { width: 130px; }
-.col-name { width: 160px; }
-.col-species { width: 150px; }
-.col-strain { width: 120px; }
-.col-sample-type { width: 85px; }
-.col-type { width: 85px; }
-.col-source { width: 140px; }
-.col-host { width: 110px; }
-.col-country { width: 100px; }
-.col-date { width: 105px; }
-.col-location { width: 160px; }
-.col-lysis { width: 108px; text-align: center; }
-.col-titer { width: 110px; }
-.col-lifestyle { width: 90px; }
-.col-features { width: 150px; }
-.col-actions { width: 132px; text-align: center; }
+.col-checkbox { width: 38px; text-align: center; }
+.col-sample-code { width: 118px; }
+.col-accession { width: 116px; }
+.col-name { width: 140px; }
+.col-species { width: 132px; }
+.col-strain { width: 104px; }
+.col-sample-type { width: 78px; }
+.col-type { width: 78px; }
+.col-source { width: 110px; }
+.col-host { width: 96px; }
+.col-country { width: 96px; }
+.col-date { width: 96px; }
+.col-location { width: 136px; }
+.col-lysis { width: 96px; text-align: center; }
+.col-titer { width: 92px; }
+.col-lifestyle { width: 76px; }
+.col-features { width: 120px; }
+.col-actions { width: 128px; text-align: center; }
 
 .species-badge {
   display: inline-block;

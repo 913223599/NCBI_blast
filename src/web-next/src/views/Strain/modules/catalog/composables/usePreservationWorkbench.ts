@@ -125,6 +125,26 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
   })
   const remoteCommitError = ref<RemoteCommitErrorState | null>(null)
   const freezerOptions = ref<FreezerBindingOption[]>([])
+  let lastFreezerOptionsSig = ''
+
+  function computeFreezerOptionsSignature(options: FreezerBindingOption[]): string {
+    return options
+      .map((f) => {
+        const shelfSig = (f.shelves ?? [])
+          .map((s) =>
+            (s.cabinets ?? [])
+              .map((c) =>
+                (c.drawers ?? [])
+                  .map((d) => `${d.id}:${(d.boxes ?? []).map((b) => `${b.id}:${b.name}`).join(',')}`)
+                  .join('|')
+              )
+              .join(';')
+          )
+          .join('/')
+        return `${f.id}:${f.name}[${shelfSig}]`
+      })
+      .join('||')
+  }
   const boxBindings = ref<PhysicalBoxBinding[]>([])
   const manualPhysicalBindings = ref<Record<string, ManualPhysicalBindingSpec>>({})
   const lastCommitResult = ref<PreservationCommitResponse | null>(null)
@@ -634,7 +654,11 @@ export function usePreservationWorkbench(openGetter: () => boolean) {
         : []
       serverFormatValidation.value = res.format_validation ?? { ok: true, errors: [], warnings: [] }
       if (Array.isArray(res.freezer_options)) {
-        freezerOptions.value = res.freezer_options
+        const nextSig = computeFreezerOptionsSignature(res.freezer_options)
+        if (nextSig !== lastFreezerOptionsSig) {
+          lastFreezerOptionsSig = nextSig
+          freezerOptions.value = res.freezer_options
+        }
       }
       const nextBindings = Array.isArray(res.box_bindings) ? res.box_bindings : []
       boxBindings.value = nextBindings

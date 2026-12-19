@@ -26,13 +26,18 @@ from src.backend.strain_db import StrainDBManager
 
 from .connectors.tencent_docs_browser import (
     TencentDocsBrowserConnector,
+    _export_cache_paths,
+    _resolve_target_doc_url,
+    _sanitize_profile_name,
     parse_xlsx_workbook_sheets_indexed,
 )
+from .connectors.url_parser import parse_online_doc_url
 from .freezer_binding import (
     apply_physical_bindings_in_tx,
     commit_claim_legacy_records,
     extract_logical_box_code,
     load_freezers_rows,
+    normalize_slot_label,
     parse_tube_slot_labels,
     preview_claim_legacy_records,
     reconcile_freezer_occupancy,
@@ -71,8 +76,51 @@ logger = logging.getLogger(__name__)
 
 _GENUS_CODE_PATTERN = re.compile(r"^([A-Z]{4}|ZJ)$")
 _LOCAL_COMMIT_LOCK = threading.RLock()
+_PLAN_CACHE_LOCK = threading.Lock()
+_PLAN_SHEET_CACHE: Dict[Tuple[str, int, int], Tuple[List[Tuple[Any, Any, List[int]]], List[str], Dict[str, Dict[str, int]]]] = {}
+_PLAN_SHEET_CACHE_MAX = 8
+_GENUS_RESOLVER_CACHE: Dict[Tuple[str, str], Dict[str, Any]] = {}
+_GENUS_RESOLVER_CACHE_MAX = 1024
 # 历史保藏批次最多保留最近 5 条，新批次落盘后最旧批次连同明细被覆盖删除
 MAX_PRESERVATION_BATCHES = 5
+
+
+def _clear_preservation_plan_caches() -> None:
+    """清空算号预检的进程内工作簿与属名解析缓存。"""
+    with _PLAN_CACHE_LOCK:
+        _PLAN_SHEET_CACHE.clear()
+        _GENUS_RESOLVER_CACHE.clear()
+
+
+def _resolve_local_cached_xlsx_path(connector: Optional[Dict[str, Any]]) -> Optional[Tuple[str, Path]]:
+    """定位连接器对应的本地缓存 xlsx 路径，供 mtime/size 命中缓存跳过重复解压。"""
+    if connector is None:
+        return None
+    plugin_id = str(connector.get("plugin_id") or "")
+    cfg = dict(connector.get("config") or {})
+    if plugin_id == "local_file_sync":
+        raw_p = str(cfg.get("path") or "").strip()
+        if not raw_p:
+            return None
+        cand = Path(raw_p).expanduser().resolve()
+        if cand.is_file() and cand.suffix.lower() == ".xlsx":
+            return (f"local:{cand}", cand)
+        return None
+    if plugin_id == "tencent_docs_browser":
+        try:
+            target_url = _resolve_target_doc_url(cfg)
+            normalized_url = str(parse_online_doc_url(target_url)["normalized_url"])
+        except Exception:
+            return None
+        profile_dir = TencentDocsBrowserConnector().get_profile_dir(_sanitize_profile_name(cfg.get("profile_name")))
+        hashed_cache, hashed_meta = _export_cache_paths(profile_dir, normalized_url)
+        if hashed_meta.is_file() and hashed_cache.is_file():
+            return (f"tdoc:{normalized_url}:{hashed_cache}", hashed_cache)
+        legacy_cache = profile_dir / "export_cache.xlsx"
+        legacy_meta = profile_dir / "export_cache_meta.json"
+        if legacy_meta.is_file() and legacy_cache.is_file():
+            return (f"tdoc:{normalized_url}:{legacy_cache}", legacy_cache)
+    return None
 
 
 def _extract_written_row_map(
@@ -893,8 +941,18 @@ class PreservationService:
             resolver = getattr(mgr, "resolve_genus_names", None)
             if callable(resolver):
                 def _wrapped_resolver(sp_cn: str, sp_latin: str) -> Dict[str, Any]:
-                    res = resolver(sp_cn, sp_latin)
-                    return res if isinstance(res, dict) else {}
+                    cache_key = (str(sp_cn or "").strip(), str(sp_latin or "").strip())
+                    with _PLAN_CACHE_LOCK:
+                        cached = _GENUS_RESOLVER_CACHE.get(cache_key)
+                    if cached is not None:
+                        return cached
+                    res = resolver(cache_key[0], cache_key[1])
+                    norm_res = res if isinstance(res, dict) else {}
+                    with _PLAN_CACHE_LOCK:
+                        if len(_GENUS_RESOLVER_CACHE) >= _GENUS_RESOLVER_CACHE_MAX:
+                            _GENUS_RESOLVER_CACHE.clear()
+                        _GENUS_RESOLVER_CACHE[cache_key] = norm_res
+                    return norm_res
 
                 return _wrapped_resolver
         except Exception as exc:
@@ -1343,6 +1401,161 @@ class PreservationService:
             logger.warning("保藏算号前刷新远端在线表失败，将按本地最新缓存算号: %s", exc)
             return False, str(exc)
 
+    def _collect_records_snapshot(
+        self,
+        conn: sqlite3.Connection,
+    ) -> Tuple[
+        Dict[str, set[int]],
+        Dict[str, Dict[int, set[int]]],
+        set[str],
+        Dict[str, set[str]],
+        Dict[str, Dict[str, Any]],
+    ]:
+        """单次全表读取 records，同时产出流水号、盒孔占用、非标属、盒集合与物理核验占用表。"""
+        used_map: Dict[str, set[int]] = {}
+        occupied: Dict[str, Dict[int, set[int]]] = {}
+        nonstandard: set[str] = set()
+        box_sets: Dict[str, set[str]] = {}
+        record_slots: Dict[str, Dict[str, Any]] = {}
+
+        rows = conn.execute(
+            """
+            SELECT id, code_genus, code_serial, sample_code, freezer_id, box_id, position, metadata
+            FROM records
+            """
+        ).fetchall()
+        for rec in rows:
+            rec_id = str(rec["id"] or "").strip()
+            genus = str(rec["code_genus"] or "").strip().upper()
+            serial = rec["code_serial"]
+            if (not genus or serial is None) and rec["sample_code"]:
+                m = re.match(r"^([A-Z]{4}|ZJ)(\d{3,6})$", str(rec["sample_code"]).strip().upper())
+                if m:
+                    genus = m.group(1)
+                    serial = int(m.group(2))
+            box_txt = str(rec["box_id"] or "").strip()
+            pos_txt = str(rec["position"] or "").strip()
+            freezer_txt = str(rec["freezer_id"] or "").strip()
+            if genus and serial is not None:
+                used_map.setdefault(genus, set()).add(int(serial))
+            if genus and box_txt:
+                box_sets.setdefault(genus, set()).add(box_txt)
+
+            meta_obj = _parse_record_meta_dict(rec["metadata"])
+            slots = parse_tube_slot_labels(pos_txt, meta_obj)
+            logical_box = extract_logical_box_code(pos_txt, box_txt, meta_obj) if (slots or box_txt or pos_txt) else ""
+
+            if rec_id:
+                record_slots[rec_id] = {
+                    "freezer_id": freezer_txt,
+                    "raw_box_id": box_txt,
+                    "box_code": logical_box.upper() if logical_box else "",
+                    "tube_slots": {normalize_slot_label(s) for s in slots if normalize_slot_label(s)},
+                }
+
+            if not genus:
+                continue
+            if slots:
+                box_suffix = logical_box.split("-")[-1] if "-" in logical_box else logical_box
+                b_idx = box_code_to_index(box_suffix)
+                s_nums = [int(s) for s in slots if str(s).isdigit()]
+                if s_nums:
+                    occupied.setdefault(genus, {}).setdefault(b_idx, set()).update(s_nums)
+                    if len(s_nums) != DEFAULT_TUBE_COUNT or (
+                        serial is not None
+                        and serial_to_box_location(genus, int(serial))["position"] != pos_txt.upper()
+                    ):
+                        nonstandard.add(genus)
+                    continue
+            if serial is not None:
+                std = serial_to_box_location(genus, int(serial))
+                b_idx = box_code_to_index(std["box_code"])
+                s_nums = [int(s) for s in std["tube_slots"] if str(s).isdigit()]
+                occupied.setdefault(genus, {}).setdefault(b_idx, set()).update(s_nums)
+
+        return used_map, occupied, nonstandard, box_sets, record_slots
+
+    def _build_genus_rules_with_stats(
+        self,
+        conn: sqlite3.Connection,
+        used_map: Dict[str, set[int]],
+        box_sets: Dict[str, set[str]],
+    ) -> List[Dict[str, Any]]:
+        rule_rows = conn.execute(
+            """
+            SELECT genus_code, genus_cn, genus_latin, sheet_name, is_builtin, notes, created_at, updated_at
+            FROM biobank_genus_rules
+            ORDER BY is_builtin DESC, genus_code ASC
+            """
+        ).fetchall()
+        results: List[Dict[str, Any]] = []
+        for row in rule_rows:
+            code = str(row["genus_code"]).strip().upper()
+            serials = used_map.get(code, set())
+            max_serial = max(serials) if serials else 0
+            gaps = [num for num in range(1, max_serial + 1) if num not in serials]
+            next_serial = gaps[0] if gaps else (max_serial + 1)
+            next_slot = serial_to_box_location(code, next_serial)
+            is_phage_rule = is_phage_genus_code(code)
+            results.append(
+                {
+                    "genus_code": code,
+                    "genus_cn": row["genus_cn"],
+                    "genus_latin": row["genus_latin"],
+                    "sheet_name": row["sheet_name"],
+                    "is_builtin": bool(row["is_builtin"]),
+                    "is_phage": is_phage_rule,
+                    "category": "P" if is_phage_rule else "B",
+                    "notes": row["notes"] or "",
+                    "record_count": len(serials),
+                    "box_count": len(box_sets.get(code, set())),
+                    "gap_count": len(gaps),
+                    "gap_serials_preview": gaps[:10],
+                    "next_serial": next_serial,
+                    "next_sample_code": next_slot["sample_code"],
+                    "next_position": next_slot["position"],
+                    "next_box_code": next_slot["box_code"],
+                }
+            )
+        return results
+
+    def _load_connector_sheets_and_locator(
+        self,
+        connector: Optional[Dict[str, Any]],
+    ) -> Tuple[List[Tuple[Any, Any, List[int]]], List[str], Dict[str, Dict[str, int]]]:
+        """按 (path, mtime_ns, size) 缓存已解析的工作簿表与保存位置索引，避免逐条加株重复解压 xlsx。"""
+        if connector is None:
+            return [], [], {}
+        located = _resolve_local_cached_xlsx_path(connector)
+        if located is not None:
+            cache_id, xlsx_path = located
+            try:
+                st = xlsx_path.stat()
+                cache_key = (cache_id, int(st.st_mtime_ns), int(st.st_size))
+                with _PLAN_CACHE_LOCK:
+                    hit = _PLAN_SHEET_CACHE.get(cache_key)
+                if hit is not None:
+                    return hit
+                plugin_id = str(connector.get("plugin_id") or "")
+                cfg = dict(connector.get("config") or {})
+                if plugin_id == "tencent_docs_browser":
+                    sheets = TencentDocsBrowserConnector().read_cached_export_indexed(cfg, ignore_ttl=True)
+                else:
+                    sheets = parse_xlsx_workbook_sheets_indexed(xlsx_path)
+                names = [str(meta.title).strip() for meta, _ds, _rows in sheets if str(meta.title).strip()]
+                locator = self._build_row_locator_from_sheets(sheets)
+                entry = (sheets, names, locator)
+                with _PLAN_CACHE_LOCK:
+                    if len(_PLAN_SHEET_CACHE) >= _PLAN_SHEET_CACHE_MAX:
+                        _PLAN_SHEET_CACHE.clear()
+                    _PLAN_SHEET_CACHE[cache_key] = entry
+                return entry
+            except Exception as exc:
+                logger.debug("缓存解析连接器工作簿失败，回退常规读取: %s", exc)
+        sheets = self._load_connector_cached_sheets(connector)
+        names = [str(meta.title).strip() for meta, _ds, _rows in sheets if str(meta.title).strip()]
+        return sheets, names, self._build_row_locator_from_sheets(sheets)
+
     def plan_preservation(
         self,
         items: Sequence[Dict[str, Any]],
@@ -1358,21 +1571,23 @@ class PreservationService:
         remote_warning: Optional[str] = None
         if connector is not None and refresh_remote:
             remote_refreshed, remote_warning = self._refresh_from_remote_before_plan(connector["id"])
+            if remote_refreshed:
+                _clear_preservation_plan_caches()
 
-        rules = self.list_genus_rules_with_stats()
         conn = self._connect()
         try:
-            used_map = self._existing_serials_by_genus(conn)
-            occupied_slots_map, nonstandard_genera = self._existing_occupied_slots_by_genus(conn)
+            used_map, occupied_slots_map, nonstandard_genera, box_sets, record_slots = (
+                self._collect_records_snapshot(conn)
+            )
+            rules = self._build_genus_rules_with_stats(conn, used_map, box_sets)
             freezers = load_freezers_rows(conn)
-            # 先按 records 事实源清理陈旧孔位占用，避免已删除记录残留标记误报冲突
-            if reconcile_freezer_occupancy(conn, freezers)["cleared"]:
+            # 先按本次已读取的 records 快照清理陈旧孔位占用，避免重复全表扫描
+            if reconcile_freezer_occupancy(conn, freezers, record_slots=record_slots)["cleared"]:
                 conn.commit()
         finally:
             conn.close()
 
-        cached_sheets = self._load_connector_cached_sheets(connector)
-        row_locator = self._build_row_locator_from_sheets(cached_sheets)
+        _cached_sheets, known_sheet_names, row_locator = self._load_connector_sheets_and_locator(connector)
         planned_items = allocate_slots_gap_first(
             used_map,
             items,
@@ -1387,9 +1602,6 @@ class PreservationService:
             planned_items,
             manual_bindings=physical_bindings,
         )
-        known_sheet_names = [
-            str(meta.title).strip() for meta, _ds, _rows in cached_sheets if str(meta.title).strip()
-        ]
         known_sheet_set = set(known_sheet_names)
         rule_by_code = {str(r["genus_code"]).upper(): r for r in rules}
 

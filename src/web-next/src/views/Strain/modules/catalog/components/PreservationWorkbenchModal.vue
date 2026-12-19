@@ -551,19 +551,19 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             <input v-model="batchDefaults.storage_date" type="date" class="wb-input compact-in" />
             <input
               v-model="batchDefaults.country"
-              class="wb-input compact-in"
-              :placeholder="isPhageMode ? '地址来源/地区（如 湖北省武汉市/广东湛江）' : '采集地区（必填，如 山东青岛/浙江舟山）'"
+              class="wb-input compact-in field-wide-in"
+              :placeholder="isPhageMode ? '地址来源/地区（如 湖北省武汉市）' : '采集地区（必填，如 山东青岛）'"
               data-testid="batch-default-country"
             />
             <input
               v-model="batchDefaults.source"
-              class="wb-input compact-in"
-              :placeholder="isPhageMode ? '毒株来源/基质（如 养殖海水/对虾肝胰腺）' : '分离来源（必填，如 对虾肝胰腺/养殖水）'"
+              class="wb-input compact-in field-wide-in"
+              :placeholder="isPhageMode ? '毒株来源/基质（如 养殖海水）' : '分离来源（必填，如 对虾肝胰腺）'"
               data-testid="batch-default-source"
             />
             <input
               v-model="batchDefaults.host"
-              class="wb-input compact-in"
+              class="wb-input compact-in field-wide-in"
               :placeholder="isPhageMode ? '最适宿主菌编号（必填，如 HJBV0008）' : '宿主样本（必填，如 凡纳滨对虾）'"
               data-testid="batch-default-host"
             />
@@ -608,7 +608,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             </select>
             <input
               v-model="batchDefaults.passage"
-              class="wb-input compact-in small-in"
+              class="wb-input compact-in passage-in"
               placeholder="传代代数（必填，如 P1）"
               aria-label="统一传代代数"
               data-testid="batch-default-passage"
@@ -747,7 +747,7 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
             </select>
             <input
               v-model="manualForm.passage"
-              class="wb-input compact-in small-in"
+              class="wb-input compact-in passage-in"
               placeholder="传代代数（必填，如 P1）"
               aria-label="手工追加传代代数"
               data-testid="manual-passage"
@@ -1998,8 +1998,19 @@ function handleBindingRenameCabinetChange(binding: PhysicalBoxBinding, checked: 
   flex: 1;
 }
 
+.field-wide-in {
+  min-width: 196px;
+  flex: 1 1 210px;
+}
+
+.passage-in {
+  min-width: 162px;
+  flex: 0 1 172px;
+}
+
 .small-in {
-  max-width: 110px;
+  min-width: 112px;
+  max-width: 136px;
 }
 
 .compact-sel {

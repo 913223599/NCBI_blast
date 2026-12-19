@@ -143,7 +143,6 @@ describe('菌株与噬菌体分离式台账及多端导入适配测试', () => {
       global: {
         plugins: [router],
         stubs: {
-          SampleEntryDialog: true,
           BatchImportDialog: true,
           StrainImportPanel: true,
           AppIcon: true,
@@ -345,7 +344,6 @@ describe('菌株与噬菌体分离式台账及多端导入适配测试', () => {
       global: {
         plugins: [router],
         stubs: {
-          SampleEntryDialog: true,
           BatchImportDialog: true,
           StrainImportPanel: true,
           AppIcon: true,

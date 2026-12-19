@@ -1,18 +1,16 @@
 <script setup lang="ts">
 /**
- * CatalogModule - 菌株与噬菌体分离式台账及入库工作区
- * 支持按「菌株台账 / 噬菌体台账 / 全部样本」分栏检索管理，并直连五大入库与标签打印链路。
+ * CatalogModule - 菌株与噬菌体分离式台账及保藏入库工作区
+ * 统一收敛为「分类切换 + 即时检索 + 保藏入库 + 导入下拉 + 关联生信任务」单行工具栏。
  */
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import BatchImportDialog from '../../../../components/strain/BatchImportDialog.vue'
 import BatchLinkTasksModal from '../../../../components/strain/BatchLinkTasksModal.vue'
-import SampleEntryDialog from '../../../../components/strain/SampleEntryDialog.vue'
 import StrainImportPanel from '../../../../components/strain/StrainImportPanel.vue'
 import StrainListContainer from '../../../../components/strain/list/StrainListContainer.vue'
 import type { LedgerMode } from '../../../../components/strain/list/ledgerColumns'
 import { useI18n } from '../../../../locales'
-import { useAppStore } from '../../../../stores/app'
 import { useStrainStore } from '../../../../stores/strain'
 import { isBacteriaType, isPhageType } from '../../../../stores/strain/sampleTypeUtils'
 
@@ -27,7 +25,6 @@ const props = withDefaults(
 
 const { t } = useI18n()
 const strain = useStrainStore()
-const appStore = useAppStore()
 let route: ReturnType<typeof useRoute> | undefined
 try {
   route = useRoute()
@@ -35,9 +32,9 @@ try {
   route = undefined
 }
 
-const showQuickEntry = ref(false)
 const showBatchImport = ref(false)
 const showBatchLinkTasks = ref(false)
+const showImportMenu = ref(false)
 const showImportDrawer = ref(Boolean(strain.importText.trim()))
 const ledgerMode = ref<LedgerMode>(props.initialMode)
 
@@ -85,8 +82,6 @@ const ledgerCounts = computed(() => {
 })
 
 function switchLedgerMode(mode: LedgerMode): void {
-  // 仅切换工作台内部的台账视图：分类页处于工作台内嵌卡片与独立台账页中，
-  // 此处不得发起路由跳转，否则会把「全部/其他样本」等分类点击变成离开当前工作台。
   ledgerMode.value = mode
 }
 
@@ -96,51 +91,22 @@ watch(
     if (val.trim()) {
       showImportDrawer.value = true
     }
-  }
+  },
 )
-
-function handleQuickEntrySaved(): void {
-  showQuickEntry.value = false
-  strain.refreshFreezerOccupancy(false)
-}
 
 function handleBatchImported(): void {
   strain.refreshFreezerOccupancy(false)
 }
 
-function openQuickImportMode(mode: 'text' | 'ncbi'): void {
-  strain.switchInputMode(mode)
-  showImportDrawer.value = true
+function openBatchImportDialog(): void {
+  showImportMenu.value = false
+  showBatchImport.value = true
 }
 
-function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
-  if (strain.selectedCount === 0) return
-  const content = strain.exportSelected(format)
-  if (!content) {
-    appStore.showNotification(
-      format === 'fasta' ? '所选记录不包含可导出的序列' : '当前无可导出内容',
-      'warning'
-    )
-    return
-  }
-
-  const mimeMap: Record<'csv' | 'fasta' | 'json', string> = {
-    csv: 'text/csv;charset=utf-8;',
-    fasta: 'text/plain;charset=utf-8;',
-    json: 'application/json;charset=utf-8;',
-  }
-  const blob = new Blob([content], { type: mimeMap[format] })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.setAttribute('href', url)
-  const prefix = isPhageView.value ? 'Phage_Export' : 'Strain_Export'
-  link.setAttribute('download', `${prefix}_${Date.now()}.${format}`)
-  link.style.visibility = 'hidden'
-  document.body.appendChild(link)
-  link.click()
-  document.body.removeChild(link)
-  URL.revokeObjectURL(url)
-  appStore.showNotification(`已导出 ${strain.selectedCount} 条记录 (${format.toUpperCase()})`, 'success')
+function openQuickImportMode(mode: 'text' | 'ncbi'): void {
+  showImportMenu.value = false
+  strain.switchInputMode(mode)
+  showImportDrawer.value = true
 }
 </script>
 
@@ -148,7 +114,12 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
   <div class="catalog-module">
     <div class="catalog-toolbar">
       <div class="toolbar-actions-left">
-        <div class="ledger-mode-tabs" data-testid="catalog-ledger-tabs" role="tablist" aria-label="台账分类切换">
+        <div
+          class="ledger-mode-tabs"
+          data-testid="catalog-ledger-tabs"
+          role="tablist"
+          aria-label="台账分类切换"
+        >
           <button
             type="button"
             class="ledger-tab-btn"
@@ -178,91 +149,69 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
           </button>
         </div>
 
+        <input
+          v-model="strain.searchFilters.keyword"
+          type="search"
+          class="toolbar-search"
+          data-testid="catalog-inline-search"
+          :placeholder="isPhageView ? '搜索噬菌体编号 / 原编号 / 宿主...' : '搜索菌株编号 / 物种 / 原编号 / 来源...'"
+        />
+      </div>
+
+      <div class="toolbar-actions-right">
         <button
           type="button"
           class="wb-btn-primary toolbar-compact-btn"
           data-testid="catalog-open-preservation-btn"
           @click="strain.openPreservationWorkbench({ sampleType: activeDefaultSampleType })"
         >
-          {{ isPhageView ? '+ 噬菌体批量保藏' : '+ 批量保藏' }}{{ strain.preservationQueue.length > 0 ? ` (${strain.preservationQueue.length})` : '' }}
+          {{ isPhageView ? '+ 噬菌体保藏入库' : '+ 保藏入库' }}{{ strain.preservationQueue.length > 0 ? ` (${strain.preservationQueue.length})` : '' }}
         </button>
+
+        <div class="import-menu-wrap" @mouseleave="showImportMenu = false">
+          <button
+            type="button"
+            class="wb-btn-outline toolbar-compact-btn"
+            data-testid="catalog-import-menu-btn"
+            @click="showImportMenu = !showImportMenu"
+          >
+            导入 ▾
+          </button>
+          <div v-if="showImportMenu" class="import-dropdown">
+            <button
+              type="button"
+              class="import-opt"
+              data-testid="catalog-batch-import-btn"
+              @click="openBatchImportDialog"
+            >
+              Excel / CSV 批量导入
+            </button>
+            <button
+              type="button"
+              class="import-opt"
+              data-testid="catalog-toggle-import-btn"
+              @click="openQuickImportMode('text')"
+            >
+              文本粘贴快捷导入
+            </button>
+            <button
+              type="button"
+              class="import-opt"
+              data-testid="catalog-ncbi-import-btn"
+              @click="openQuickImportMode('ncbi')"
+            >
+              NCBI 拉取入库
+            </button>
+          </div>
+        </div>
 
         <button
           type="button"
           class="wb-btn-outline toolbar-compact-btn"
-          data-testid="catalog-quick-entry-btn"
-          @click="showQuickEntry = true"
-        >
-          {{ isPhageView ? '+ 噬菌体快速入库' : t('strain.hub.quick_entry') }}
-        </button>
-
-        <button
-          type="button"
-          class="wb-btn-outline"
-          data-testid="catalog-batch-import-btn"
-          @click="showBatchImport = true"
-        >
-          {{ isPhageView ? '噬菌体批量导入' : t('strain.toolbar.batch_import') }}
-        </button>
-
-        <button
-          type="button"
-          class="wb-btn-outline"
-          :class="{ active: showImportDrawer && strain.inputMode === 'text' }"
-          data-testid="catalog-toggle-import-btn"
-          @click="showImportDrawer = !showImportDrawer"
-        >
-          {{ showImportDrawer ? '收起快捷导入' : '文本 / NCBI 快捷导入' }}
-        </button>
-
-        <button
-          v-if="!showImportDrawer"
-          type="button"
-          class="wb-btn-outline"
-          data-testid="catalog-ncbi-import-btn"
-          @click="openQuickImportMode('ncbi')"
-        >
-          NCBI 拉取入库
-        </button>
-
-        <button
-          type="button"
-          class="wb-btn-outline"
           data-testid="catalog-link-tasks-btn"
           @click="showBatchLinkTasks = true"
         >
           关联生信任务
-        </button>
-      </div>
-
-      <div class="toolbar-actions-right">
-        <span class="export-label">导出已选 ({{ strain.selectedCount }})：</span>
-        <button
-          type="button"
-          class="wb-btn-outline"
-          data-testid="catalog-export-csv-btn"
-          :disabled="strain.selectedCount === 0"
-          @click="handleExportFormat('csv')"
-        >
-          CSV
-        </button>
-        <button
-          type="button"
-          class="wb-btn-outline"
-          data-testid="catalog-export-fasta-btn"
-          :disabled="strain.selectedCount === 0"
-          @click="handleExportFormat('fasta')"
-        >
-          FASTA
-        </button>
-        <button
-          type="button"
-          class="wb-btn-outline"
-          data-testid="catalog-export-json-btn"
-          :disabled="strain.selectedCount === 0"
-          @click="handleExportFormat('json')"
-        >
-          JSON
         </button>
       </div>
     </div>
@@ -274,10 +223,10 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
 
       <aside v-if="showImportDrawer" class="catalog-import-drawer wb-card">
         <div class="drawer-header">
-          <span class="drawer-title">序列文本 / NCBI 快捷入库</span>
+          <span class="drawer-title">序列文本 / NCBI 快捷导入</span>
           <button
             type="button"
-            class="wb-btn-outline"
+            class="wb-btn-outline toolbar-compact-btn"
             data-testid="catalog-close-import-btn"
             @click="showImportDrawer = false"
           >
@@ -289,14 +238,6 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
         </div>
       </aside>
     </div>
-
-    <SampleEntryDialog
-      v-if="showQuickEntry"
-      :logical-mode="true"
-      :default-sample-type="activeDefaultSampleType"
-      @close="showQuickEntry = false"
-      @saved="handleQuickEntrySaved"
-    />
 
     <BatchImportDialog
       v-if="showBatchImport"
@@ -328,8 +269,8 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
-  padding: 10px 20px;
+  gap: 8px;
+  padding: 8px 16px;
   background: #ffffff;
   border-bottom: 1px solid #e2e8f0;
   flex-shrink: 0;
@@ -343,41 +284,84 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
   gap: 8px;
 }
 
-.toolbar-compact-btn {
-  padding: 6px 12px;
-  font-size: 0.8rem;
-}
-
-.export-label {
+.toolbar-search {
+  width: 240px;
+  max-width: 40vw;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
   font-size: 0.78rem;
-  color: #64748b;
-  font-weight: 600;
+  color: #0f172a;
+  background: #f8fafc;
 }
 
-.wb-btn-outline.active {
-  background: #eff6ff;
+.toolbar-search:focus {
+  outline: none;
   border-color: #2563eb;
-  color: #2563eb;
+  background: #ffffff;
+}
+
+.toolbar-compact-btn {
+  padding: 5px 11px;
+  font-size: 0.78rem;
+}
+
+.import-menu-wrap {
+  position: relative;
+}
+
+.import-dropdown {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  min-width: 168px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.12);
+  padding: 4px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.import-opt {
+  text-align: left;
+  border: none;
+  background: transparent;
+  padding: 6px 10px;
+  border-radius: 5px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #334155;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.import-opt:hover {
+  background: #eff6ff;
+  color: #1d4ed8;
 }
 
 .ledger-mode-tabs {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 3px;
+  padding: 2px;
   background: #f1f5f9;
   border: 1px solid #e2e8f0;
   border-radius: 8px;
-  margin-right: 6px;
 }
 
 .ledger-tab-btn {
-  padding: 5px 12px;
+  padding: 4px 11px;
   border: none;
   border-radius: 6px;
   background: transparent;
   color: #475569;
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -402,8 +386,8 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
   flex: 1;
   min-height: 0;
   display: flex;
-  gap: 16px;
-  padding: 16px 20px;
+  gap: 12px;
+  padding: 10px 14px;
   overflow: hidden;
 }
 
@@ -416,11 +400,11 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
 }
 
 .catalog-import-drawer {
-  width: 370px;
+  width: 360px;
   flex-shrink: 0;
   min-height: 0;
   overflow-y: auto;
-  padding: 14px;
+  padding: 12px;
 }
 
 .drawer-header {
@@ -428,12 +412,12 @@ function handleExportFormat(format: 'csv' | 'fasta' | 'json'): void {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-bottom: 10px;
+  padding-bottom: 8px;
   border-bottom: 1px solid #e2e8f0;
 }
 
 .drawer-title {
-  font-size: 0.86rem;
+  font-size: 0.84rem;
   font-weight: 700;
   color: #1e293b;
 }

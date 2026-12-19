@@ -37,18 +37,18 @@ export function createColumnVisibilityForMode(mode: LedgerMode): LedgerColumnVis
   if (mode === 'phage') {
     return {
       sampleCode: true,
-      species: true,
+      species: false,
       strain: true,
       sampleType: false,
-      country: true,
-      source: true,
+      country: false,
+      source: false,
       host: true,
       initialHostCode: true,
       maxTiter: true,
       storageTiter: true,
       lifestyle: true,
       phageFeatures: true,
-      collectionDate: true,
+      collectionDate: false,
       location: true,
       lysisLink: true,
       accession: false,
@@ -196,4 +196,34 @@ export function getPhageFeatureTags(record: StrainRecord): string[] {
     tags.push('基础方')
   }
   return tags
+}
+
+/**
+ * 格式化台账短显保存位置：优先展示「盒号 · 孔位」，完整冰箱/层级/抽屉路径放在 tooltip。
+ */
+export function formatShortLocation(record: Pick<StrainRecord, 'position' | 'boxId'>): string {
+  const pos = String(record.position || '').trim()
+  const box = String(record.boxId || '').trim()
+  // 标准位置如 HJBV-AA-01~03 已含盒号与孔位，拆成易读的「HJBV-AA · 01~03」
+  const stdMatch = /^([A-Z]{4}|ZJ)-([A-Z]{2,3})-(\d{2}(?:~\d{2})?)$/i.exec(pos)
+  if (stdMatch) {
+    return `${stdMatch[1]!.toUpperCase()}-${stdMatch[2]!.toUpperCase()} · ${stdMatch[3]}`
+  }
+  const shortBox = box.length > 16 ? box.split(/[/\\|]/).pop()?.trim() || box : box
+  if (pos.includes('/') || pos.includes('\\')) {
+    const parts = pos.split(/[/\\]/).map((s) => s.trim()).filter(Boolean)
+    const slot = parts[parts.length - 1] || ''
+    const boxFromPath = parts.length >= 2 ? parts[parts.length - 2] || '' : ''
+    const displayBox = shortBox || boxFromPath
+    if (displayBox && slot && displayBox !== slot) {
+      return `${displayBox} · ${slot}`
+    }
+    return slot || displayBox || '-'
+  }
+  if (shortBox && pos) {
+    return `${shortBox} · ${pos}`
+  }
+  if (pos) return pos
+  if (box) return box.length > 18 ? box.split(/[/\\|]/).pop()?.trim() || box : box
+  return '-'
 }

@@ -700,19 +700,6 @@
       </div>
     </template>
 
-    <!-- 单孔入库对话框 -->
-    <SampleEntryDialog
-      v-if="showEntryDialog && entryPosition"
-      :key="`${entryPosition.boxId}_${entryPosition.position}`"
-      :freezer-id="entryPosition.freezerId"
-      :shelf-id="entryPosition.shelfId"
-      :cabinet-id="entryPosition.cabinetId"
-      :drawer-id="entryPosition.drawerId"
-      :box-id="entryPosition.boxId"
-      :position="entryPosition.position"
-      @close="showEntryDialog = false"
-      @saved="handleSampleSaved"
-    />
   </div>
 </template>
 
@@ -749,7 +736,6 @@ import type {
   StrainRecord,
 } from '../../../stores/strain/types'
 import AppIcon from '../../common/AppIcon.vue'
-import SampleEntryDialog from '../SampleEntryDialog.vue'
 import Freezer3DRelocateDock from './Freezer3DRelocateDock.vue'
 import { useFreezer3DRelocate } from './useFreezer3DRelocate'
 import {
@@ -760,7 +746,6 @@ import {
 import { Freezer3DSceneController } from './Freezer3DSceneController'
 import type {
   Freezer3DAction,
-  Freezer3DEmptySlotPayload,
   Freezer3DHoverInfo,
   Freezer3DState,
 } from './types'
@@ -802,8 +787,6 @@ const demoBundle = ref<{ freezers: Freezer[]; records: StrainRecord[] } | null>(
 
 const canvasHostRef = ref<HTMLElement | null>(null)
 const hoverInfo = ref<Freezer3DHoverInfo | null>(null)
-const showEntryDialog = ref(false)
-const entryPosition = ref<Freezer3DEmptySlotPayload | null>(null)
 const userPaused = ref(false)
 const prefersReducedMotion = ref(false)
 const quickRailCollapsed = ref(false)
@@ -1154,11 +1137,6 @@ function handleSwitchTo2DFromBox(): void {
   })
 }
 
-function handleSampleSaved(): void {
-  strain.refreshFreezerOccupancy(false)
-  syncSceneData()
-}
-
 function locateSample(target: LocateSampleTarget): void {
   if (!target.freezerId || !target.boxId) return
 
@@ -1362,13 +1340,13 @@ function ensureControllerReady(): void {
             }
             strain.setActiveRecord(sample)
           },
-          onClickEmptySlot: (payload) => {
+          onClickEmptySlot: () => {
             if (demoMode.value) {
               appStore.showNotification('演示预览模式仅限浏览交互，无法录入样本', 'info')
               return
             }
-            entryPosition.value = payload
-            showEntryDialog.value = true
+            appStore.showNotification('请通过「批量保藏工作台」统一录入样本并分配盒位', 'info')
+            strain.openPreservationWorkbench()
           },
           onHoverChange: (info) => {
             hoverInfo.value = info
@@ -1460,10 +1438,6 @@ function handleStageKeyDown(ev: KeyboardEvent): void {
   }
 
   if (ev.key === 'Escape') {
-    if (showEntryDialog.value) {
-      showEntryDialog.value = false
-      return
-    }
     if (
       strain.activeRecord ||
       (typeof document !== 'undefined' &&

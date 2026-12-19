@@ -1,8 +1,8 @@
 <script setup lang="ts">
 /**
  * StrainView - 菌毒种与配型资产工作台入口
- * 采用 6 卡片枢纽架构整合：保藏拓扑、台账入库、菌株-噬菌体配型谱、
- * 在线文档插件、在库统计看板与实验室属码与保藏规则，并统一挂载全局详情与快速入库弹窗。
+ * 采用 8 卡片枢纽架构整合：保藏拓扑、台账入库、菌株-噬菌体配型谱、
+ * 在线文档插件、在库统计看板、实验室属码与保藏规则及标签打印，并统一挂载全局详情与批量保藏工作台。
  */
 import { computed, defineAsyncComponent, defineComponent, h, onActivated, onMounted, ref, watch } from 'vue'
 import type { Component } from 'vue'
@@ -12,13 +12,16 @@ import AsyncModuleLoading from '../components/common/AsyncModuleLoading.vue'
 import WorkbenchHubCard from '../components/layout/WorkbenchHubCard.vue'
 import WorkbenchHubLayout from '../components/layout/WorkbenchHubLayout.vue'
 import SampleDetailDialog from '../components/strain/SampleDetailDialog.vue'
-import SampleEntryDialog from '../components/strain/SampleEntryDialog.vue'
 import LysisLinkDialog from '../components/strain/LysisLinkDialog.vue'
 import LabelPrintQuickModal from '../components/strain/LabelPrintQuickModal.vue'
 import PreservationWorkbenchModal from './Strain/modules/catalog/components/PreservationWorkbenchModal.vue'
 import { useI18n } from '../locales'
 import { useAppStore } from '../stores/app'
-import { useStrainStore } from '../stores/strain'
+import {
+  useStrainStore,
+  type PendingBlastDraft,
+  type PreservationDraftItem,
+} from '../stores/strain'
 import { useWorkflowBusStore } from '../stores/workflowBus'
 import { createLogger } from '../utils/logger'
 
@@ -151,7 +154,6 @@ const tools = computed<StrainToolItem[]>(() => [
 ])
 
 const activeTool = ref<StrainToolId | null>(null)
-const showQuickEntry = ref(false)
 const showSampleDetail = ref(false)
 
 const selectedSample = computed(() => strain.activeRecord)
@@ -159,11 +161,7 @@ const currentToolTitle = computed(
   () => tools.value.find((item) => item.id === activeTool.value)?.title ?? ''
 )
 const showHeaderQuickEntry = computed(
-  () =>
-    !activeTool.value ||
-    activeTool.value === 'storage' ||
-    activeTool.value === 'catalog' ||
-    activeTool.value === 'phage_catalog',
+  () => !activeTool.value || activeTool.value === 'storage',
 )
 const defaultEntrySampleType = computed<'Bacteria' | 'Phage'>(() =>
   activeTool.value === 'phage_catalog' ? 'Phage' : 'Bacteria',
@@ -216,11 +214,44 @@ function handleSampleDeleted(): void {
   strain.refreshFreezerOccupancy(false)
 }
 
-function handleQuickEntrySaved(): void {
-  showQuickEntry.value = false
-  if (activeTool.value === 'storage') {
-    strain.refreshFreezerOccupancy(false)
+function convertBlastDraftToPreservation(draft: PendingBlastDraft): PreservationDraftItem {
+  const meta = (draft.metadata && typeof draft.metadata === 'object' ? draft.metadata : {}) as Record<string, unknown>
+  const rawSampleType = String(meta.sampleType ?? meta.sample_type ?? '').trim().toLowerCase()
+  const speciesText = String(draft.species || '').trim()
+  const isPhage = rawSampleType === 'phage' || /phage|噬菌体/i.test(speciesText)
+  const sampleType: 'Bacteria' | 'Phage' = isPhage ? 'Phage' : 'Bacteria'
+  const origCode = String(draft.strain || meta.original_code || meta.originalCode || '').trim()
+  const speciesLatin = speciesText
+  const accession = String(draft.accession || meta.accession || '').trim()
+  const country = String(meta.country || '').trim()
+  const source = String(meta.source || '').trim()
+  const host = String(meta.host || '').trim()
+
+  return {
+    source_module: 'blast',
+    sample_type: sampleType,
+    original_code: origCode || undefined,
+    phage_original_code: isPhage && origCode ? origCode : undefined,
+    species: speciesText || undefined,
+    species_latin: speciesLatin || undefined,
+    accession: accession || undefined,
+    country: country || undefined,
+    source: source || undefined,
+    host: host || undefined,
+    sequence: typeof draft.sequence === 'string' && draft.sequence.trim() ? draft.sequence.trim() : undefined,
+    identity: typeof meta.identity === 'number' || typeof meta.identity === 'string' ? meta.identity : undefined,
+    evalue: typeof meta.evalue === 'string' && meta.evalue.trim() ? meta.evalue.trim() : undefined,
+    passage: typeof meta.passage === 'string' && meta.passage.trim() ? meta.passage.trim() : undefined,
   }
+}
+
+function forwardBlastDraftToPreservation(): void {
+  const draft = strain.consumePendingBlastDraft()
+  if (!draft) return
+  const item = convertBlastDraftToPreservation(draft)
+  strain.enqueuePreservationDrafts([item])
+  strain.openPreservationWorkbench({ sampleType: item.sample_type })
+  appStore.showNotification('已将 BLAST 比对草稿加入批量保藏工作台，请补全必填项后编号入库', 'info')
 }
 
 async function consumeWorkflowAndDrafts(): Promise<void> {
@@ -252,7 +283,7 @@ async function consumeWorkflowAndDrafts(): Promise<void> {
   }
 
   if (strain.pendingBlastDraft) {
-    showQuickEntry.value = true
+    forwardBlastDraftToPreservation()
   }
 }
 
@@ -302,7 +333,7 @@ watch(
   () => strain.pendingBlastDraft,
   (draft) => {
     if (draft) {
-      showQuickEntry.value = true
+      forwardBlastDraftToPreservation()
     }
   },
   { immediate: true }
@@ -340,15 +371,6 @@ onActivated(() => {
           @click="strain.openPreservationWorkbench({ sampleType: defaultEntrySampleType })"
         >
           批量保藏工作台{{ strain.preservationQueue.length > 0 ? ` (${strain.preservationQueue.length})` : '' }}
-        </button>
-        <button
-          v-if="showHeaderQuickEntry"
-          type="button"
-          class="toolbar-btn"
-          data-testid="quick-entry-btn"
-          @click="showQuickEntry = true"
-        >
-          {{ t('strain.hub.quick_entry') }}
         </button>
       </template>
 
@@ -529,16 +551,7 @@ onActivated(() => {
       </template>
     </WorkbenchHubLayout>
 
-    <!-- 逻辑快速入库对话框（默认不挂载，按需懒挂载） -->
-    <SampleEntryDialog
-      v-if="showQuickEntry"
-      :logical-mode="true"
-      :default-sample-type="defaultEntrySampleType"
-      @close="showQuickEntry = false"
-      @saved="handleQuickEntrySaved"
-    />
-
-    <!-- 新规则批量保藏工作台（内置算号、盒子排布、预留打印载荷与远端写回） -->
+    <!-- 批量保藏工作台（内置算号、盒子排布、预留打印载荷与远端写回） -->
     <PreservationWorkbenchModal
       :open="strain.preservationWorkbenchOpen"
       @close="strain.closePreservationWorkbench()"

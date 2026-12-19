@@ -243,7 +243,7 @@ onMounted(() => {
 
 <template>
   <div v-if="open" class="wb-dialog-overlay" data-testid="batch-link-tasks-modal" @click.self="emit('close')">
-    <div class="wb-dialog-card batch-link-card">
+    <div class="wb-dialog-content batch-link-card">
       <div class="wb-dialog-header">
         <div>
           <h3 class="modal-title">关联生信分析任务</h3>

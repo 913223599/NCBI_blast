@@ -44,7 +44,8 @@ vi.mock('../../../composables/useConfirmDialog', () => ({
 }))
 
 import PhageForm from '../forms/PhageForm.vue'
-import SampleEntryDialog from '../SampleEntryDialog.vue'
+import BatchLinkTasksModal from '../BatchLinkTasksModal.vue'
+import { formatShortLocation } from '../list/ledgerColumns'
 import StrainImportPanel from '../StrainImportPanel.vue'
 import SampleDetailDialog from '../SampleDetailDialog.vue'
 import StrainListContainer from '../list/StrainListContainer.vue'
@@ -217,61 +218,29 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
     expect(updates[updates.length - 1]?.morphology).toBe('Siphovirus')
   })
 
-  it('SampleEntryDialog 应支持无物理库位逻辑快速入库、隐藏 Phage 重复宿主并直填样本编号与物种名', async () => {
-    const strain = useStrainStore()
-
-    const wrapper = mount(SampleEntryDialog, {
-      props: {
-        logicalMode: true,
-      },
-    })
-
-    await wrapper.find('[data-testid="entry-sample-type-select"]').setValue('Phage')
-    await wrapper.find('[data-testid="entry-sample-code-input"]').setValue('PHAGE-2026-01')
-    await wrapper.find('[data-testid="entry-species-input"]').setValue('Escherichia phage T4')
-    await flushPromises()
-
-    // Phage 类型应隐藏通用区重复 host 输入，仅保留 PhageForm 中的唯一宿主输入
-    expect(wrapper.find('[data-testid="common-host-input"]').exists()).toBe(false)
-    const phageHostInput = wrapper.find('[data-testid="phage-host-input"]')
-    expect(phageHostInput.exists()).toBe(true)
-    await phageHostInput.setValue('E. coli C600')
-    await wrapper.find('[data-testid="phage-titer-input"]').setValue('2e11')
-    await wrapper.find('[data-testid="entry-name-input"]').setValue('Phage-Quick-01')
-
-    await wrapper.find('button.btn-confirm').trigger('click')
-    await flushPromises()
-
-    expect(strain.records.length).toBe(1)
-    const saved = strain.records[0]!
-    expect(saved.name).toBe('Phage-Quick-01')
-    expect(saved.sampleType).toBe('Phage')
-    expect(saved.sampleCode).toBe('PHAGE-2026-01')
-    expect(saved.species).toBe('Escherichia phage T4')
-    expect(saved.freezerId).toBe('')
-    expect(saved.position).toBe('')
-    expect(saved.host).toBe('E. coli C600')
-    expect(saved.metadata.hostStrain).toBe('E. coli C600')
-    expect(saved.metadata.titerUnit).toBe('PFU/mL')
-  })
-
-  it('SampleEntryDialog 以 defaultSampleType 预置类型时应正常初始化模板与编码类别（防常量暂时性死区）', async () => {
-    const strain = useStrainStore()
-
-    // CatalogModule 以 default-sample-type="Phage" 打开弹窗，setup 顶层即会解析编码类别
-    const wrapper = mount(SampleEntryDialog, {
-      props: { logicalMode: true, defaultSampleType: 'Phage' },
+  it('BatchLinkTasksModal 使用 .wb-dialog-content 避免透明花屏，且 formatShortLocation 正确缩短标准盒位', async () => {
+    const wrapper = mount(BatchLinkTasksModal, {
+      props: { open: true },
+      global: { stubs: { AppIcon: true } },
     })
     await flushPromises()
+    expect(wrapper.find('.wb-dialog-content').exists()).toBe(true)
+    expect(wrapper.find('.wb-dialog-card').exists()).toBe(false)
+    wrapper.unmount()
 
-    expect(wrapper.find('[data-testid="entry-sample-type-select"]').exists()).toBe(true)
-    await wrapper.find('[data-testid="entry-name-input"]').setValue('Phage-Preset-01')
-    await wrapper.find('button.btn-confirm').trigger('click')
-    await flushPromises()
-
-    expect(strain.records.length).toBe(1)
-    expect(strain.records[0]!.sampleType).toBe('Phage')
-    expect(strain.records[0]!.codeCategory).toBe('P')
+    expect(
+      formatShortLocation({
+        position: 'HJBV-AA-01~03',
+        boxId: 'HJBV-AA',
+      }),
+    ).toBe('HJBV-AA · 01~03')
+    expect(
+      formatShortLocation({
+        position: 'A1 / 第1层 / 架1 / 抽屉1 / HJBV-AB / 04',
+        boxId: 'HJBV-AB',
+      }),
+    ).toBe('HJBV-AB · 04')
+    expect(formatShortLocation({ position: '', boxId: '' })).toBe('-')
   })
 
   it('useBatchImport 类型嗅探优先识别 Phage 且补全列映射，ImportTemplateManager 消除 Phage 重复宿主列', async () => {
@@ -493,7 +462,8 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
     expect(wrapper.find('[data-testid="strain-import-summary"]').text()).toContain('2 条实测')
   })
 
-  it('StrainView 应懒挂载无物理库位快速入库弹窗且默认不渲染', async () => {
+  it('StrainView 应移除旧快速入库按钮并将 BLAST 草稿统一送入批量保藏工作台', async () => {
+    const strain = useStrainStore()
     const wrapper = mount(StrainView, {
       global: {
         stubs: {
@@ -504,20 +474,35 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
           AddFreezerDialog: true,
           BatchImportDialog: true,
           SampleDetailDialog: true,
-          SampleEntryDialog: { template: '<div data-testid="stub-quick-entry-dialog" />' },
+          PreservationWorkbenchModal: {
+            props: ['open'],
+            template: '<div v-if="open" data-testid="stub-preservation-workbench" />',
+          },
           KeyboardShortcutsHelp: true,
         },
       },
     })
 
-    expect(wrapper.find('[data-testid="stub-quick-entry-dialog"]').exists()).toBe(false)
-    const quickBtn = wrapper.find('[data-testid="quick-entry-btn"]')
-    expect(quickBtn.exists()).toBe(true)
-    expect(quickBtn.attributes('type')).toBe('button')
+    expect(wrapper.find('[data-testid="quick-entry-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="stub-preservation-workbench"]').exists()).toBe(false)
+    const wbBtn = wrapper.find('[data-testid="open-preservation-workbench-btn"]')
+    expect(wbBtn.exists()).toBe(true)
+    expect(wbBtn.attributes('type')).toBe('button')
 
-    await quickBtn.trigger('click')
+    strain.setPendingBlastDraft({
+      species: 'Vibrio alginolyticus',
+      strain: 'BLAST-RAW-01',
+      accession: 'NC_000001',
+      metadata: { sampleType: 'Bacteria', country: '山东青岛' },
+    })
     await flushPromises()
-    expect(wrapper.find('[data-testid="stub-quick-entry-dialog"]').exists()).toBe(true)
+
+    expect(strain.pendingBlastDraft).toBeNull()
+    expect(strain.preservationWorkbenchOpen).toBe(true)
+    expect(strain.preservationQueue).toHaveLength(1)
+    expect(strain.preservationQueue[0]?.source_module).toBe('blast')
+    expect(strain.preservationQueue[0]?.original_code).toBe('BLAST-RAW-01')
+    expect(wrapper.find('[data-testid="stub-preservation-workbench"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -596,7 +581,7 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
     expect(sidebarWrapper.text()).toContain('细菌')
   })
 
-  it('SampleDetailDialog 与 SampleEntryDialog 应补齐原编号/采集地区/来源且严格隔离 sampleCode 与 accession', async () => {
+  it('SampleDetailDialog 应补齐原编号/采集地区/来源且严格隔离 sampleCode 与 accession', async () => {
     const strain = useStrainStore()
     const detailRecord = {
       id: 'bac-1',
@@ -644,30 +629,8 @@ describe('Phase 3 W3.3 样本资产库前端升级与 HostMatrixTool 联动验�
         }),
       ])
     )
-
-    strain.records = []
-    const entryWrapper = mount(SampleEntryDialog, {
-      props: { logicalMode: true },
-    })
-    await entryWrapper.find('[data-testid="entry-sample-type-select"]').setValue('Bacteria')
-    await entryWrapper.find('[data-testid="entry-sample-code-input"]').setValue('HJBV0017')
-    await entryWrapper.find('[data-testid="entry-species-input"]').setValue('Escherichia coli')
-    await flushPromises()
-    await entryWrapper.find('[data-testid="entry-name-input"]').setValue('E. coli isolate')
-    await entryWrapper.find('[data-testid="entry-original-code-input"]').setValue('LAB-RAW-01')
-    await entryWrapper.find('[data-testid="entry-country-input"]').setValue('广东湛江')
-    await entryWrapper.find('[data-testid="entry-source-input"]').setValue('海泥')
-    await entryWrapper.find('button.btn-confirm').trigger('click')
-    await flushPromises()
-
-    const saved = strain.records[0]!
-    expect(saved.sampleCode).toBe('HJBV0017')
-    expect(saved.accession).toBe('')
-    expect(saved.sampleType).toBe('Bacteria')
-    expect(saved.species).toBe('Escherichia coli')
-    expect(saved.strain).toBe('LAB-RAW-01')
-    expect(saved.country).toBe('广东湛江')
-    expect(saved.source).toBe('海泥')
+    expect(detailWrapper.find('[data-testid="detail-sample-code"]').text()).toBe('HJBV0016')
+    expect(detailRecord.accession).toBe('')
   })
 
   it('TopologyScanner.getGenus 与 resolveStandardSourceMapping 应避免粗糙字符串切分', () => {

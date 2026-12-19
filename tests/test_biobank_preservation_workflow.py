@@ -3242,3 +3242,79 @@ def test_phage_host_fields_not_polluted_by_stale_host_or_metadata(tmp_path: Path
         assert m2_after.get("optimalHostCode") == "SMBS0020"
         assert m2_after.get("initialHostCode") == "SMBS0018"
 
+
+def test_plan_preservation_caches_xlsx_and_reuses_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """连续调用 plan_preservation(refresh_remote=False) 时应复用 xlsx 解析缓存与属名解析缓存。"""
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank import preservation_service as ps_mod
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    xlsx_path = tmp_path / "cached_strains.xlsx"
+    _build_minimal_xlsx(
+        xlsx_path,
+        [
+            ("HJBV", [_STANDARD_19_HEADERS, ["HJBV0001", "-", "溶藻弧菌", "HJBV-AA-01~03", "2026-09-01"]]),
+        ],
+    )
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path).cleanup()
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins"),
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    svc = PreservationService(db_path=db_path, pipeline=pipeline, sequence_db=SequenceDBManager(tmp_path / "seq.db"))
+    connector = svc.pipeline.create_connector(
+        {
+            "name": "本地缓存表",
+            "plugin_id": "local_file_sync",
+            "target_type": "strain_records",
+            "enabled": True,
+            "config": {"path": str(xlsx_path)},
+        }
+    )
+
+    parse_calls = 0
+    real_parser = ps_mod.parse_xlsx_workbook_sheets_indexed
+
+    def _counting_parser(path: Path, *args: Any, **kwargs: Any) -> Any:
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_parser(path, *args, **kwargs)
+
+    monkeypatch.setattr(ps_mod, "parse_xlsx_workbook_sheets_indexed", _counting_parser)
+    # 清理模块缓存，确保本测试从冷启动计数
+    ps_mod._clear_preservation_plan_caches()
+
+    drafts: List[Dict[str, Any]] = []
+    for i in range(1, 6):
+        drafts.append(
+            {
+                "sample_type": "Bacteria",
+                "original_code": f"T-{i}",
+                "species_cn": "溶藻弧菌",
+                "species_latin": "Vibrio alginolyticus",
+                "country": "山东青岛",
+                "source": "海水",
+                "host": "对虾",
+                "passage": "P1",
+                "tube_count": 3,
+            }
+        )
+        res = svc.plan_preservation(
+            drafts,
+            connector_id=connector["id"],
+            refresh_remote=False,
+        )
+        assert len(res["items"]) == i
+
+    # 同一 xlsx 文件未变动时，连续 5 次算号仅应解析 1 次
+    assert parse_calls == 1
+    assert len({it["sample_code"] for it in res["items"]}) == 5
+
+

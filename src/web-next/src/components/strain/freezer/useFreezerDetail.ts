@@ -97,10 +97,8 @@ export function useFreezerDetail() {
   const activeBoxId = ref<string>('')
 
   // 对话框与悬停状态
-  const showEntryDialog = ref(false)
   const showEditDialog = ref(false)
   const hoveredSample = ref<StrainRecord | null>(null)
-  const entryPosition = ref<EntryPositionPayload | null>(null)
 
   // 拖拽多选状态
   const isSelecting = ref(false)
@@ -376,7 +374,7 @@ export function useFreezerDetail() {
     }
   }
 
-  function handlePositionLeftClick(position: FreezerBoxPosition, box: FreezerBox) {
+  function handlePositionLeftClick(position: FreezerBoxPosition, _box: FreezerBox) {
     if (selectedIndices.value.size > 1) return
 
     if (position?.sampleId) {
@@ -389,15 +387,8 @@ export function useFreezerDetail() {
 
     if (!strain.activeFreezer || !selectedShelf.value || !selectedCabinet.value || !selectedDrawer.value) return
     selectedIndices.value.clear()
-    entryPosition.value = {
-      freezerId: strain.activeFreezer.id,
-      shelfId: selectedShelf.value.id,
-      cabinetId: selectedCabinet.value.id,
-      drawerId: selectedDrawer.value.id,
-      boxId: box.id,
-      position: position.label,
-    }
-    showEntryDialog.value = true
+    appStore.showNotification('请通过「批量保藏工作台」统一录入样本并分配盒位', 'info')
+    strain.openPreservationWorkbench()
   }
 
   function handlePositionMouseDown(idx: number, pos: FreezerBoxPosition) {
@@ -462,16 +453,8 @@ export function useFreezerDetail() {
         .filter((lbl): lbl is string => Boolean(lbl))
 
       if (positions.length === 0) return
-      entryPosition.value = {
-        freezerId: strain.activeFreezer.id,
-        shelfId: selectedShelf.value.id,
-        cabinetId: selectedCabinet.value.id,
-        drawerId: selectedDrawer.value.id,
-        boxId: activeBox.value.id,
-        position: positions[0]!,
-        selectedPositions: positions,
-      }
-      showEntryDialog.value = true
+      appStore.showNotification('请通过「批量保藏工作台」统一录入样本并分配盒位', 'info')
+      strain.openPreservationWorkbench()
     }
   }
 
@@ -580,10 +563,6 @@ export function useFreezerDetail() {
     }
 
     strain.freezers = [...strain.freezers]
-  }
-
-  function handleSampleSaved() {
-    updateBoxOccupancy()
   }
 
   function editFreezer() {
@@ -696,10 +675,8 @@ export function useFreezerDetail() {
     selectedCabinet,
     selectedDrawer,
     activeBoxId,
-    showEntryDialog,
     showEditDialog,
     hoveredSample,
-    entryPosition,
     isSelecting,
     selectedIndices,
     totalPositions,
@@ -728,7 +705,6 @@ export function useFreezerDetail() {
     handleGlobalMouseUp,
     clearSelection,
     getSampleByPosition,
-    handleSampleSaved,
     editFreezer,
     handleFreezerUpdated,
     addShelf,

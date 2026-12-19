@@ -16,7 +16,7 @@
       @selectSameBox="handleSelectSameBox"
       @clearSelection="handleClearSelection"
       @deleteSelected="handleDeleteSelected"
-      @exportSelected="handleExportSelected"
+      @exportFormat="handleExportFormat"
       @printSelected="handlePrintSelected"
       @toggleSearch="showAdvancedSearch = !showAdvancedSearch"
     />
@@ -404,23 +404,35 @@ async function handleDeleteSelected() {
   }
 }
 
-function handleExportSelected() {
+function handleExportFormat(format: 'csv' | 'fasta' | 'json') {
   const count = strainStore.selectedCount
   if (count === 0) return
-  
-  const content = strainStore.exportSelected('csv')
-  const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' })
+
+  const content = strainStore.exportSelected(format)
+  if (!content) {
+    appStore.showNotification(
+      format === 'fasta' ? '所选记录不包含可导出的序列' : '当前无可导出内容',
+      'warning',
+    )
+    return
+  }
+  const mimeMap: Record<'csv' | 'fasta' | 'json', string> = {
+    csv: 'text/csv;charset=utf-8;',
+    fasta: 'text/plain;charset=utf-8;',
+    json: 'application/json;charset=utf-8;',
+  }
+  const blob = new Blob([content], { type: mimeMap[format] })
   const link = document.createElement('a')
   const url = URL.createObjectURL(blob)
-  
+  const prefix = props.ledgerMode === 'phage' ? 'Phage_Export' : 'Strain_Export'
   link.setAttribute('href', url)
-  link.setAttribute('download', `Strain_Export_${new Date().getTime()}.csv`)
+  link.setAttribute('download', `${prefix}_${Date.now()}.${format}`)
   link.style.visibility = 'hidden'
   document.body.appendChild(link)
   link.click()
   document.body.removeChild(link)
-  
-  appStore.showNotification(`已成功导出 ${count} 条记录`, 'success')
+  URL.revokeObjectURL(url)
+  appStore.showNotification(`已导出 ${count} 条记录 (${format.toUpperCase()})`, 'success')
 }
 
 function handlePrintSelected() {

@@ -64,6 +64,7 @@ docs/
 - [records/biobank/phage_storage_titer_and_host_origin_fix.md](records/biobank/phage_storage_titer_and_host_origin_fix.md) — 噬菌体入库效价独立列（19 列）、TiDB 云库增量迁移及宿主来源串填修复留档
 - [records/biobank/new_box_manual_relocate_queue.md](records/biobank/new_box_manual_relocate_queue.md) — 申领后新增冻存盒进入挪盒整理待手动分配与角标提示留档
 - [records/biobank/matching_best_effect_full_coverage.md](records/biobank/matching_best_effect_full_coverage.md) — 配型谱「最佳效果全覆盖 (≥2分)」鸡尾酒推荐方案留档
+- [records/biobank/catalog_ux_and_preservation_perf_record.md](records/biobank/catalog_ux_and_preservation_perf_record.md) — 台账交互优化、关联弹窗修复、旧入库弹窗移除与保藏算号性能修复记录
 
 ### 3.2 噬菌体平台与生信流水线 (`records/phage_and_bio/`)
 

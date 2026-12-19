@@ -424,21 +424,6 @@
       </div>
     </div>
 
-    <!-- 样本录入对话框 -->
-    <SampleEntryDialog
-      v-if="showEntryDialog && entryPosition"
-      :key="`${entryPosition.boxId}_${entryPosition.position}`"
-      :freezer-id="entryPosition.freezerId"
-      :shelf-id="entryPosition.shelfId"
-      :cabinet-id="entryPosition.cabinetId"
-      :drawer-id="entryPosition.drawerId"
-      :box-id="entryPosition.boxId"
-      :position="entryPosition.position"
-      :selected-positions="entryPosition.selectedPositions"
-      @close="showEntryDialog = false"
-      @saved="handleSampleSaved"
-    />
-
     <!-- 编辑冰箱对话框 -->
     <EditFreezerDialog
       v-if="showEditDialog && strain.activeFreezer"
@@ -454,7 +439,6 @@
 import type { BoxLocationRef } from '../../bridge/domains/biobankPreservation'
 import type { FreezerBox } from '../../stores/strain/types'
 import AppIcon from '../common/AppIcon.vue'
-import SampleEntryDialog from './SampleEntryDialog.vue'
 import EditFreezerDialog from './EditFreezerDialog.vue'
 import { useFreezerDetail } from './freezer/useFreezerDetail'
 
@@ -464,14 +448,14 @@ const emit = defineEmits<{
 
 const {
   t, strain, currentLevel, selectedShelf, selectedCabinet, selectedDrawer, activeBoxId,
-  showEntryDialog, showEditDialog, hoveredSample, entryPosition,
+  showEditDialog, hoveredSample,
   selectedIndices, totalPositions, activeBox,
   getTotalCabinets, getTotalDrawers, getCabinetStats, getDrawerCount,
   getShelfUsage, getCabinetUsage, getDrawerUsage, getBoxUsage, getBoxUsedCount,
   getSteppedUsage, getUsageLevel, selectShelf, selectCabinet, selectDrawer,
   getFilteredMetadata, translateMetadataKey, navigateToLevel,
   handlePositionLeftClick, handlePositionMouseDown, handlePositionMouseEnter,
-  handleGlobalMouseUp, clearSelection, handleSampleSaved,
+  handleGlobalMouseUp, clearSelection,
   editFreezer, handleFreezerUpdated, addShelf, focusLocation,
   editingCabinetId, editingCabinetName, startCabinetRename, saveCabinetRename, cancelCabinetRename,
   editingBoxId, editingBoxName, startBoxRename, saveBoxRename, cancelBoxRename,

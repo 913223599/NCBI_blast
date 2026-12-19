@@ -1,17 +1,8 @@
 <template>
   <div class="table-toolbar">
     <div class="toolbar-left">
-      <label class="select-all-checkbox">
-        <input
-          type="checkbox"
-          :checked="isAllSelected"
-          @change="toggleSelectAll"
-        />
-        <span>全选当前</span>
-      </label>
-      <div class="divider"></div>
       <span class="record-stats">
-        已选 <strong class="highlight">{{ selectedCount }}</strong> / 共 {{ totalCount }} 条
+        已选 <strong class="highlight">{{ selectedCount }}</strong> / {{ totalCount }} 条
       </span>
       <div class="divider"></div>
       <div class="quick-select-group" role="group" aria-label="快捷多选">
@@ -61,48 +52,81 @@
           清空
         </button>
       </div>
-      <span class="selection-tip">支持 Shift 连选 / Ctrl 多选</span>
     </div>
 
     <div class="toolbar-right">
       <div class="action-group">
-        <button type="button" 
-          class="btn-action danger" 
+        <button
+          type="button"
+          class="btn-action danger"
           data-testid="strain-batch-delete-btn"
-          @click="emit('deleteSelected')" 
           :disabled="selectedCount === 0 || busy"
+          @click="emit('deleteSelected')"
         >
           <span v-if="busy" class="btn-spinner" aria-hidden="true"></span>
-          <span v-else class="icon"><AppIcon name="trash" :size="15" /></span>
+          <span v-else class="icon"><AppIcon name="trash" :size="14" /></span>
           <span>{{ busy ? '删除中...' : '批量删除' }}</span>
         </button>
-        <button type="button" 
-          class="btn-action primary" 
+        <button
+          type="button"
+          class="btn-action primary"
           data-testid="strain-print-selected-btn"
-          @click="emit('printSelected')" 
           :disabled="selectedCount === 0 || busy"
+          @click="emit('printSelected')"
         >
           <span>打印标签</span>
         </button>
-        <button type="button" 
-          class="btn-action primary" 
-          @click="emit('exportSelected')" 
-          :disabled="selectedCount === 0 || busy"
-        >
-          <span class="icon"><AppIcon name="download" :size="15" /></span>
-          <span>导出选中</span>
-        </button>
+
+        <div class="export-menu-wrap" @mouseleave="exportMenuOpen = false">
+          <button
+            type="button"
+            class="btn-action primary"
+            data-testid="strain-export-menu-btn"
+            :disabled="selectedCount === 0 || busy"
+            @click="exportMenuOpen = !exportMenuOpen"
+          >
+            <span class="icon"><AppIcon name="download" :size="14" /></span>
+            <span>导出 ▾</span>
+          </button>
+          <div v-if="exportMenuOpen && selectedCount > 0" class="export-dropdown">
+            <button
+              type="button"
+              class="export-opt"
+              data-testid="catalog-export-csv-btn"
+              @click="pickExport('csv')"
+            >
+              导出 CSV
+            </button>
+            <button
+              type="button"
+              class="export-opt"
+              data-testid="catalog-export-fasta-btn"
+              @click="pickExport('fasta')"
+            >
+              导出 FASTA
+            </button>
+            <button
+              type="button"
+              class="export-opt"
+              data-testid="catalog-export-json-btn"
+              @click="pickExport('json')"
+            >
+              导出 JSON
+            </button>
+          </div>
+        </div>
       </div>
-      
+
       <div class="divider"></div>
-      
-      <button type="button" 
-        class="btn-action filter-toggle" 
+
+      <button
+        type="button"
+        class="btn-action filter-toggle"
         :class="{ active: showAdvancedSearch }"
         @click="emit('toggleSearch')"
       >
-        <span class="icon"><AppIcon name="filter" :size="15" /></span>
-        <span>高级筛选</span>
+        <span class="icon"><AppIcon name="filter" :size="14" /></span>
+        <span>列与筛选</span>
         <span v-if="activeFilterCount > 0" class="filter-count">{{ activeFilterCount }}</span>
       </button>
     </div>
@@ -110,6 +134,7 @@
 </template>
 
 <script setup lang="ts">
+import { ref } from 'vue'
 import AppIcon from '../../common/AppIcon.vue'
 
 defineProps<{
@@ -131,13 +156,19 @@ const emit = defineEmits([
   'clearSelection',
   'deleteSelected',
   'exportSelected',
+  'exportFormat',
   'printSelected',
   'toggleSearch',
 ])
 
-function toggleSelectAll(event: Event) {
-  const checked = (event.target as HTMLInputElement).checked
-  emit('toggleSelectAll', checked)
+const exportMenuOpen = ref(false)
+
+function pickExport(fmt: 'csv' | 'fasta' | 'json'): void {
+  exportMenuOpen.value = false
+  emit('exportFormat', fmt)
+  if (fmt === 'csv') {
+    emit('exportSelected')
+  }
 }
 </script>
 
@@ -146,26 +177,30 @@ function toggleSelectAll(event: Event) {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 12px 20px;
+  padding: 7px 14px;
   background: #f8fafc;
   border-bottom: 1px solid #e2e8f0;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
-.toolbar-left, .toolbar-right {
+.toolbar-left,
+.toolbar-right {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .divider {
   width: 1px;
-  height: 20px;
-  background: #e2e8f0;
+  height: 16px;
+  background: #cbd5e1;
 }
 
 .btn-spinner {
-  width: 13px;
-  height: 13px;
+  width: 12px;
+  height: 12px;
   border: 2px solid rgba(239, 68, 68, 0.35);
   border-top-color: #dc2626;
   border-radius: 50%;
@@ -174,30 +209,13 @@ function toggleSelectAll(event: Event) {
 }
 
 @keyframes toolbar-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-.select-all-checkbox {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  font-size: 0.85rem;
-  color: #475569;
-  font-weight: 600;
-}
-
-.select-all-checkbox input {
-  width: 16px;
-  height: 16px;
-  cursor: pointer;
+  to { transform: rotate(360deg); }
 }
 
 .record-stats {
-  font-size: 0.85rem;
+  font-size: 0.78rem;
   color: #64748b;
+  white-space: nowrap;
 }
 
 .highlight {
@@ -207,30 +225,25 @@ function toggleSelectAll(event: Event) {
 .quick-select-group {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  gap: 5px;
 }
 
 .btn-quick {
-  padding: 4px 10px;
-  border-radius: 6px;
+  padding: 3px 8px;
   border: 1px solid #cbd5e1;
+  border-radius: 5px;
   background: #ffffff;
   color: #334155;
-  font-size: 0.76rem;
+  font-size: 0.74rem;
   font-weight: 600;
   cursor: pointer;
-  transition: all 0.15s ease;
+  white-space: nowrap;
 }
 
 .btn-quick:hover:not(:disabled) {
+  border-color: #2563eb;
+  color: #2563eb;
   background: #eff6ff;
-  border-color: #93c5fd;
-  color: #1d4ed8;
-}
-
-.btn-quick.subtle {
-  color: #64748b;
 }
 
 .btn-quick:disabled {
@@ -238,108 +251,111 @@ function toggleSelectAll(event: Event) {
   cursor: not-allowed;
 }
 
-.selection-tip {
-  font-size: 0.74rem;
-  color: #94a3b8;
-  white-space: nowrap;
+.btn-quick.subtle {
+  color: #64748b;
+  background: #f1f5f9;
 }
 
 .action-group {
-  display: flex;
-  gap: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .btn-action {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 14px;
-  border-radius: 8px;
-  font-size: 0.82rem;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 0.2s;
-  border: 1px solid transparent;
-}
-
-.btn-action .icon {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
+  gap: 5px;
+  padding: 4px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #334155;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
 }
 
 .btn-action:disabled {
-  opacity: 0.5;
+  opacity: 0.45;
   cursor: not-allowed;
-  filter: grayscale(1);
 }
 
 .btn-action.danger {
-  background: white;
+  color: #b91c1c;
   border-color: #fecaca;
-  color: #dc2626;
 }
 
 .btn-action.danger:hover:not(:disabled) {
   background: #fef2f2;
-  border-color: #dc2626;
-}
-
-.btn-action.primary {
-  background: white;
-  border-color: #dbeafe;
-  color: #2563eb;
 }
 
 .btn-action.primary:hover:not(:disabled) {
-  background: #eff6ff;
   border-color: #2563eb;
-}
-
-.filter-toggle {
-  background: white;
-  border: 1px solid #e2e8f0;
-  color: #64748b;
-  position: relative;
-}
-
-.filter-toggle.active {
+  color: #1d4ed8;
   background: #eff6ff;
+}
+
+.btn-action.filter-toggle.active {
   border-color: #2563eb;
   color: #2563eb;
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.1);
+  background: #eff6ff;
 }
 
 .filter-count {
-  background: #2563eb;
-  color: white;
-  font-size: 0.65rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   min-width: 16px;
   height: 16px;
-  border-radius: 8px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   padding: 0 4px;
-  margin-left: 2px;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 0.68rem;
+  font-weight: 700;
 }
 
-.btn-icon-only {
-  width: 36px;
-  height: 36px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: white;
-  border: 1px solid #e2e8f0;
+.export-menu-wrap {
+  position: relative;
+}
+
+.export-dropdown {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  min-width: 120px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
   border-radius: 8px;
-  cursor: pointer;
-  font-size: 1rem;
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.12);
+  padding: 4px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
-.btn-icon-only:hover {
-  background: #f1f5f9;
-  border-color: #cbd5e1;
+.export-opt {
+  text-align: left;
+  border: none;
+  background: transparent;
+  padding: 6px 10px;
+  border-radius: 5px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #334155;
+  cursor: pointer;
+}
+
+.export-opt:hover {
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.icon {
+  display: inline-flex;
+  align-items: center;
 }
 </style>
