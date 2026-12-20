@@ -6,6 +6,8 @@ export interface StudioFigureFile {
   format: string
   size_bytes: number
   download_url: string
+  width?: number | null
+  height?: number | null
 }
 
 export interface StudioRenderResponse {

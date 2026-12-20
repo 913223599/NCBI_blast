@@ -357,6 +357,56 @@ def create_render_dir(tool_id: str) -> Tuple[str, Path]:
     return render_id, out_dir
 
 
+def _read_png_dimensions(path: Path) -> Tuple[Optional[int], Optional[int]]:
+    """安全读取 PNG 原图真实像素尺寸；缺失 Pillow 或损坏文件时优雅返回 (None, None)。"""
+    if path.suffix.lower() != ".png":
+        return None, None
+    try:
+        from PIL import Image
+
+        with Image.open(path) as img:
+            w, h = img.size
+            return int(w), int(h)
+    except Exception as exc:
+        logger.debug("读取 PNG 尺寸失败 (%s): %s", path.name, exc)
+        return None, None
+
+
+def render_preview_png_bytes(target: Path, max_dim: int) -> bytes:
+    """
+    为浏览器预览生成等比降采样 PNG 并落盘缓存至同级 `_previews/` 目录。
+    原图文件始终保持无损不变；若原图最大边已不超过 max_dim 或缺少 Pillow 则直接返回原图字节。
+    """
+    if target.suffix.lower() != ".png" or max_dim <= 0:
+        return target.read_bytes()
+    safe_max = max(64, min(4096, int(max_dim)))
+    preview_dir = (target.parent / "_previews").resolve()
+    if preview_dir.parent != target.parent.resolve():
+        return target.read_bytes()
+    stat = target.stat()
+    cache_path = (preview_dir / f"{target.stem}_{safe_max}_{stat.st_mtime_ns}_{stat.st_size}.png").resolve()
+    if cache_path.is_file() and cache_path.parent == preview_dir:
+        return cache_path.read_bytes()
+    try:
+        from PIL import Image
+
+        with Image.open(target) as img:
+            w, h = img.size
+            if max(w, h) <= safe_max:
+                return target.read_bytes()
+            scale = safe_max / float(max(w, h))
+            new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+            resized = img.resize(new_size, resample=Image.Resampling.LANCZOS)
+            preview_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = cache_path.with_suffix(".tmp.png")
+            resized.save(tmp_path, format="PNG", optimize=True)
+            tmp_path.replace(cache_path)
+            return cache_path.read_bytes()
+    except Exception as exc:
+        logger.warning("生成预览降采样图失败 (%s, max_dim=%s)，回退原图: %s", target.name, safe_max, exc)
+        return target.read_bytes()
+
+
 def build_figure_files_and_save_meta(
     render_id: str,
     tool_id: str,
@@ -368,12 +418,15 @@ def build_figure_files_and_save_meta(
     created_at = time.time()
     figs: List[StudioFigureFile] = []
     for p in paths:
+        w, h = _read_png_dimensions(p)
         figs.append(
             StudioFigureFile(
                 filename=p.name,
                 format=p.suffix.lstrip(".").lower(),
                 size_bytes=p.stat().st_size,
                 download_url=f"/api/figure-studio/files/{render_id}/{p.name}",
+                width=w,
+                height=h,
             )
         )
     payload = {

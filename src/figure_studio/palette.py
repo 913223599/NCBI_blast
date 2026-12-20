@@ -11,7 +11,9 @@ import matplotlib
 import matplotlib.text as mtext
 
 matplotlib.use("Agg")
+import matplotlib.colors as mcolors  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.colors import LinearSegmentedColormap  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
 
 from ..phylo.delivery.publication_palettes import (  # noqa: E402
@@ -168,6 +170,62 @@ def ensure_figure_text_fonts(fig: Figure) -> int:
     return rebound
 
 
+_CONTINUOUS_COLOR_STOPS: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    "host": {
+        "nature": ("#f8f6ed", "#e8c4c4", "#b86b91", "#6d326d", "#2c113a"),
+        "lancet": ("#f8fafc", "#cfe0f5", "#6096cc", "#1d5796", "#0b2545"),
+        "okabe_ito": ("#fefce8", "#fde68a", "#56b4e9", "#0072b2", "#003f5c"),
+        "monochrome": ("#f8fafc", "#cbd5e1", "#64748b", "#0f172a"),
+    },
+    "viridic_sim": {
+        "nature": ("#ffffff", "#f5eef8", "#bae6fd", "#38bdf8", "#0284c7", "#065f46"),
+        "lancet": ("#ffffff", "#fef2f2", "#fecaca", "#f87171", "#dc2626", "#7f1d1d"),
+        "okabe_ito": ("#ffffff", "#fef9c3", "#fde047", "#56b4e9", "#0072b2", "#1e3a8a"),
+        "monochrome": ("#ffffff", "#e2e8f0", "#94a3b8", "#475569", "#0f172a"),
+    },
+    "viridic_tri": {
+        "nature": ("#f8fafc", "#dcfce7", "#86efac", "#22c55e", "#15803d"),
+        "lancet": ("#f8fafc", "#dbeafe", "#93c5fd", "#2563eb", "#1e3a8a"),
+        "okabe_ito": ("#f8fafc", "#ffedd5", "#fdba74", "#e69f00", "#9a3412"),
+        "monochrome": ("#f8fafc", "#cbd5e1", "#64748b", "#0f172a"),
+    },
+    "diversity": {
+        "nature": ("#2b6cb0", "#7fb3d5", "#fef3c7", "#f97316", "#b91c1c"),
+        "lancet": ("#00468b", "#6f99ad", "#f8fafc", "#ed0000", "#7f1d1d"),
+        "okabe_ito": ("#0072b2", "#56b4e9", "#f0e442", "#e69f00", "#d55e00"),
+        "monochrome": ("#e2e8f0", "#94a3b8", "#475569", "#0f172a"),
+    },
+}
+
+
+def get_continuous_colormap(palette_name: str, variant: str = "host") -> LinearSegmentedColormap:
+    """按预制色板与图型返回可显著区分的连续渐变色图，未知名称回退 nature。"""
+    norm_pal = (palette_name or "nature").strip().lower()
+    variant_map = _CONTINUOUS_COLOR_STOPS.get(variant, _CONTINUOUS_COLOR_STOPS["host"])
+    stops = variant_map.get(norm_pal, variant_map["nature"])
+    return LinearSegmentedColormap.from_list(f"studio_{variant}_{norm_pal}", list(stops))
+
+
+def resolve_phrog_color(category: str, palette_name: str = "nature") -> str:
+    """按预制色板解析 PHROGs 功能色标：nature 保持经典色系，其余色板映射至对应期刊主色或灰阶。"""
+    norm_pal = (palette_name or "nature").strip().lower()
+    base = PHROG_CATEGORY_COLORS.get(category, "#94a3b8")
+    if norm_pal == "nature":
+        return base
+    if norm_pal == "monochrome":
+        r, g, b = mcolors.to_rgb(base)
+        lum = max(0.12, min(0.86, 0.299 * r + 0.587 * g + 0.114 * b))
+        return mcolors.to_hex((lum, lum, lum))
+    if category in ("unknown function", "tRNA"):
+        return base
+    pal = get_journal_palette(norm_pal)
+    ordered_cats = [k for k, _ in PHROG_LEGEND_ORDER if k not in ("unknown function", "tRNA")]
+    if category in ordered_cats:
+        idx = ordered_cats.index(category)
+        return pal.taxon_colors[idx % len(pal.taxon_colors)]
+    return pal.taxon_colors[-1]
+
+
 def save_publication_figure(
     fig: Figure,
     out_dir: Path,
@@ -192,7 +250,8 @@ def save_publication_figure(
                 "facecolor": "white",
             }
             if fmt == "png":
-                safe_dpi = min(dpi, max(96, int(11500 / max_side_in)))
+                # 限制 PNG 最大边长不超过 7200 px，低于常见 GPU/Electron 8192 纹理上限；PDF/SVG 矢量格式不受影响
+                safe_dpi = min(dpi, max(96, int(7200 / max_side_in)))
                 save_kw["dpi"] = safe_dpi
             fig.savefig(fpath, format=fmt, **save_kw)
             generated.append(fpath)
@@ -209,8 +268,10 @@ __all__ = [
     "draw_suptitle",
     "draw_text",
     "ensure_figure_text_fonts",
+    "get_continuous_colormap",
     "get_journal_palette",
     "normalize_phrog_category",
     "pick_font_family",
+    "resolve_phrog_color",
     "save_publication_figure",
 ]

@@ -14,6 +14,8 @@ class StudioFigureFile(BaseModel):
     format: str
     size_bytes: int
     download_url: str
+    width: Optional[int] = None
+    height: Optional[int] = None
 
 
 class StudioRenderResponse(BaseModel):

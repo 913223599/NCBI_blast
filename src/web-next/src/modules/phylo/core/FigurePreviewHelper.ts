@@ -3,6 +3,7 @@ import type { PublicationFigureItem } from '../types/phylo'
 export interface FigureUrlOptions {
   inline?: boolean
   cacheBust?: number | string
+  maxDim?: number
 }
 
 export interface PublicationLayoutGroup {
@@ -53,6 +54,9 @@ export function buildFigureUrlQuery(options?: FigureUrlOptions): string {
   }
   if (options.cacheBust !== undefined && options.cacheBust !== null && options.cacheBust !== '') {
     params.push(`v=${encodeURIComponent(String(options.cacheBust))}`)
+  }
+  if (typeof options.maxDim === 'number' && Number.isFinite(options.maxDim) && options.maxDim > 0) {
+    params.push(`max_dim=${Math.round(options.maxDim)}`)
   }
   return params.length ? `?${params.join('&')}` : ''
 }

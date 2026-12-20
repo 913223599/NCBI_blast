@@ -255,6 +255,8 @@ onMounted(() => {
           <label>{{ t('studio.common.palette') }}</label>
           <select v-model="palette" class="neo-select">
             <option value="nature">{{ t('studio.common.palette_nature_byr') }}</option>
+            <option value="lancet">{{ t('studio.common.palette_lancet') }}</option>
+            <option value="okabe_ito">{{ t('studio.common.palette_okabe') }}</option>
             <option value="monochrome">{{ t('studio.common.palette_mono_gray') }}</option>
           </select>
         </div>

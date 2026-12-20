@@ -17,18 +17,17 @@ from matplotlib.patches import Rectangle
 from ...core.bio_runtime.ictv_thresholds import ICTV_SPECIES_ANI_THRESHOLD
 from ...core.bio_runtime.upgma import upgma_cluster_from_distance
 from ..models import ViridicRenderRequest
-from ..palette import apply_journal_rcparams, draw_suptitle, draw_text, get_journal_palette, save_publication_figure
+from ..palette import (
+    apply_journal_rcparams,
+    draw_suptitle,
+    draw_text,
+    get_continuous_colormap,
+    get_journal_palette,
+    save_publication_figure,
+)
 import logging
 logger = logging.getLogger(__name__)
 
-_SIM_CMAP_NATURE = LinearSegmentedColormap.from_list(
-    "viridic_sim",
-    ["#ffffff", "#f5eef8", "#bae6fd", "#38bdf8", "#0284c7", "#065f46"],
-)
-_SIM_CMAP_MONO = LinearSegmentedColormap.from_list(
-    "viridic_mono",
-    ["#ffffff", "#e2e8f0", "#94a3b8", "#475569", "#0f172a"],
-)
 _AF_CMAP = LinearSegmentedColormap.from_list("viridic_af", ["#fff7ed", "#fed7aa", "#fb923c", "#c2410c"])
 _LEN_CMAP = LinearSegmentedColormap.from_list("viridic_len", ["#111827", "#6b7280", "#d1d5db", "#f9fafb"])
 
@@ -98,7 +97,7 @@ def _draw_viridic_dual(
     req: ViridicRenderRequest,
 ) -> Figure:
     n = len(labels)
-    sim_cmap = _SIM_CMAP_MONO if req.palette == "monochrome" else _SIM_CMAP_NATURE
+    sim_cmap = get_continuous_colormap(req.palette, "viridic_sim")
     cell_px = max(0.36, min(0.55, 8.8 / max(4, n)))
     # 条目较多时适度放大画布，保证单元格内仍能容纳数值标注（最大 20 英寸）
     max_side = 14.5 if n <= 32 else min(20.0, 14.5 + (n - 32) * 0.30)
@@ -326,10 +325,7 @@ def _draw_tree_triangle(
 ) -> Figure:
     n = len(labels)
     pal = get_journal_palette(req.palette)
-    tri_cmap = LinearSegmentedColormap.from_list(
-        "tri_ani",
-        ["#f8fafc", "#dcfce7", "#86efac", "#22c55e", "#15803d"] if req.palette != "monochrome" else ["#f8fafc", "#cbd5e1", "#64748b", "#0f172a"],
-    )
+    tri_cmap = get_continuous_colormap(req.palette, "viridic_tri")
     h_fig = max(5.8, min(14.0, 2.2 + n * 0.42))
     w_fig = max(9.4, h_fig * 1.45)
     fig = plt.figure(figsize=(w_fig, h_fig), dpi=req.dpi, facecolor="white")

@@ -83,12 +83,40 @@ const isImage = computed(() => (activeFile.value ? isImagePreviewFormat(activeFi
 const isPdf = computed(() => (activeFile.value ? isPdfPreviewFormat(activeFile.value.format) : false))
 const isDemoResult = computed(() => Boolean(displayedResult.value?.metadata?.is_demo))
 
+const PREVIEW_MAX_DIM = 2400
+const COMPARE_MAX_DIM = 1600
+const THUMB_MAX_DIM = 160
+
 const previewUrl = computed(() => {
   if (!displayedResult.value || !activeFile.value) return ''
+  const isPng = activeFile.value.format.toLowerCase() === 'png'
   return studioApi.getFileUrl(displayedResult.value.render_id, activeFile.value.filename, {
     inline: true,
     cacheBust: version.value,
+    maxDim: isPng ? PREVIEW_MAX_DIM : undefined,
   })
+})
+
+const compareCurrentUrl = computed(() => {
+  if (!displayedResult.value || !activeFile.value) return ''
+  const isPng = activeFile.value.format.toLowerCase() === 'png'
+  return studioApi.getFileUrl(displayedResult.value.render_id, activeFile.value.filename, {
+    inline: true,
+    cacheBust: version.value,
+    maxDim: isPng ? COMPARE_MAX_DIM : undefined,
+  })
+})
+
+const displayResolution = computed(() => {
+  const fw = activeFile.value?.width
+  const fh = activeFile.value?.height
+  if (typeof fw === 'number' && fw > 0 && typeof fh === 'number' && fh > 0) {
+    return `${fw} x ${fh} px`
+  }
+  if (naturalW.value > 0 && naturalH.value > 0) {
+    return `${naturalW.value} x ${naturalH.value} px`
+  }
+  return ''
 })
 
 const imgStyle = computed<CSSProperties>(() => {
@@ -230,7 +258,10 @@ function recordSnapshot(res: StudioRenderResponse): void {
     toolId: res.tool_id,
     createdAt: res.created_at || Date.now(),
     isDemo: Boolean(res.metadata?.is_demo),
-    thumbUrl: studioApi.getFileUrl(res.render_id, preview.filename, { inline: true }),
+    thumbUrl: studioApi.getFileUrl(res.render_id, preview.filename, {
+      inline: true,
+      maxDim: preview.format.toLowerCase() === 'png' ? THUMB_MAX_DIM : undefined,
+    }),
     result: res,
   }
   const deduped = snapshotHistory.value.filter((item) => item.renderId !== res.render_id)
@@ -372,7 +403,7 @@ onUnmounted(() => {
             <span class="compare-badge">{{ activeFile.format.toUpperCase() }}</span>
           </div>
           <div class="compare-img-box">
-            <img :src="previewUrl" :alt="activeFile.filename" class="compare-img" />
+            <img :src="compareCurrentUrl" :alt="activeFile.filename" class="compare-img" />
           </div>
         </div>
         <div class="compare-pane">
@@ -478,9 +509,9 @@ onUnmounted(() => {
         <span>{{ activeFile.format.toUpperCase() }}</span>
         <span class="meta-sep">|</span>
         <span>{{ formatFileSize(activeFile.size_bytes) }}</span>
-        <template v-if="naturalW > 0 && naturalH > 0">
+        <template v-if="displayResolution">
           <span class="meta-sep">|</span>
-          <span>{{ naturalW }} x {{ naturalH }} px</span>
+          <span>{{ displayResolution }}</span>
         </template>
       </div>
       <div class="meta-hint">{{ t('studio.stage.hint') }}</div>
@@ -489,7 +520,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.studio-stage-wrap { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #e2e8f0; }
+.studio-stage-wrap { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #e2e8f0; isolation: isolate; contain: layout paint; }
 .stage-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 14px; background: #fff; border-bottom: 1px solid #cbd5e1; flex-wrap: wrap; }
 .tb-left, .tb-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .tb-title-muted { font-size: 12px; font-weight: 700; color: #475569; }
@@ -503,11 +534,11 @@ onUnmounted(() => {
 .tb-btn.dl-btn:hover { border-color: #0f766e; background: #ccfbf1; color: #115e59; }
 .tb-sep { width: 1px; height: 16px; background: #cbd5e1; margin: 0 2px; }
 .zoom-readout { min-width: 44px; text-align: center; font-size: 11px; font-weight: 700; color: #334155; font-variant-numeric: tabular-nums; }
-.preview-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; background-color: #e2e8f0; background-image: radial-gradient(#cbd5e1 1px, transparent 1px); background-size: 16px 16px; user-select: none; }
+.preview-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; isolation: isolate; contain: layout paint; background-color: #e2e8f0; background-image: radial-gradient(#cbd5e1 1px, transparent 1px); background-size: 16px 16px; user-select: none; }
 .preview-stage.is-image { cursor: grab; }
 .preview-stage.is-image.dragging { cursor: grabbing; }
 .demo-watermark { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 20; background: rgba(217, 119, 6, 0.94); color: #ffffff; padding: 6px 14px; border-radius: 6px; font-size: 12px; font-weight: 700; box-shadow: 0 4px 12px rgba(15, 23, 42, 0.18); pointer-events: none; white-space: nowrap; }
-.preview-img { position: absolute; top: 0; left: 0; display: block; max-width: none; max-height: none; background: #fff; box-shadow: 0 10px 30px rgba(15, 23, 42, 0.16); border-radius: 2px; will-change: transform; }
+.preview-img { position: absolute; top: 0; left: 0; display: block; max-width: none; max-height: none; background: #fff; box-shadow: 0 10px 30px rgba(15, 23, 42, 0.16); border-radius: 2px; }
 .pdf-frame { width: 100%; height: 100%; border: none; background: #fff; }
 .stage-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: auto; }
 .overlay-card { background: rgba(255, 255, 255, 0.96); border: 1px solid #cbd5e1; border-radius: 10px; padding: 20px 26px; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.1); display: flex; flex-direction: column; align-items: center; gap: 10px; font-size: 13px; color: #334155; }

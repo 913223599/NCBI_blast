@@ -16,12 +16,13 @@ from matplotlib.patches import Circle, Patch, Polygon, Rectangle, Wedge
 
 from ..models import GenomeFeatureItem, GenomeMapRenderRequest, ParsedGenomeInput
 from ..palette import (
-    PHROG_CATEGORY_COLORS,
     PHROG_LEGEND_ORDER,
     apply_journal_rcparams,
     draw_suptitle,
     draw_text,
+    get_journal_palette,
     normalize_phrog_category,
+    resolve_phrog_color,
     save_publication_figure,
 )
 
@@ -55,7 +56,12 @@ def _compute_gc_tracks(sequence: str, genome_len: int, window: int = 0) -> Tuple
     return np.array(centers, dtype=float), np.array(gcs, dtype=float), np.array(skews, dtype=float)
 
 
-def _select_key_labels(features: List[GenomeFeatureItem], genome_len: int, max_labels: int) -> List[Tuple[int, str, str]]:
+def _select_key_labels(
+    features: List[GenomeFeatureItem],
+    genome_len: int,
+    max_labels: int,
+    palette_name: str = "nature",
+) -> List[Tuple[int, str, str]]:
     """筛选有代表性的功能蛋白用于标注，过滤 hypothetical 并控制密度防重叠。"""
     picked: List[Tuple[int, str, str]] = []
     priority_kw = (
@@ -86,7 +92,7 @@ def _select_key_labels(features: List[GenomeFeatureItem], genome_len: int, max_l
         mid = int((f.start + f.end) * 0.5)
         cat = normalize_phrog_category(f.category, f.function, prod, f.feature_type)
         short = prod if len(prod) <= 32 else (prod[:29] + "...")
-        ranked.append((score, mid, short, PHROG_CATEGORY_COLORS.get(cat, "#334155")))
+        ranked.append((score, mid, short, resolve_phrog_color(cat, palette_name)))
 
     ranked.sort(key=lambda x: (-x[0], x[1]))
     chosen_mids: List[int] = []
@@ -104,8 +110,12 @@ def _select_key_labels(features: List[GenomeFeatureItem], genome_len: int, max_l
 
 def _draw_circular_map(genome: ParsedGenomeInput, req: GenomeMapRenderRequest) -> Figure:
     g_len = max(1, genome.length)
+    pal = get_journal_palette(req.palette)
     pos, gc_vals, skew_vals = _compute_gc_tracks(genome.sequence, g_len, req.gc_window)
     mean_gc = float(np.mean(gc_vals)) if len(gc_vals) else 50.0
+    skew_pos_color = pal.gc_bar_color if req.palette != "nature" else "#16a34a"
+    skew_neg_color = pal.size_bar_color if req.palette != "nature" else "#7c3aed"
+    gc_hi_color = pal.taxon_colors[0] if req.palette != "nature" else "#1e293b"
 
     fig = plt.figure(figsize=(12.2, 8.8), dpi=req.dpi, facecolor="white")
     gs = fig.add_gridspec(1, 2, width_ratios=[3.6, 1.25], wspace=0.04)
@@ -143,7 +153,7 @@ def _draw_circular_map(genome: ParsedGenomeInput, req: GenomeMapRenderRequest) -
         r_vals = r_gc_mid + dev
         pts_all = list(zip(np.maximum(r_gc_mid, r_vals) * np.cos(angs), np.maximum(r_gc_mid, r_vals) * np.sin(angs), strict=True))
         pts_base = list(zip(r_gc_mid * np.cos(angs[::-1]), r_gc_mid * np.sin(angs[::-1]), strict=True))
-        ax.add_patch(Polygon(pts_all + pts_base, closed=True, facecolor="#1e293b", edgecolor="none", alpha=0.82))
+        ax.add_patch(Polygon(pts_all + pts_base, closed=True, facecolor=gc_hi_color, edgecolor="none", alpha=0.82))
         pts_low = list(zip(np.minimum(r_gc_mid, r_vals) * np.cos(angs), np.minimum(r_gc_mid, r_vals) * np.sin(angs), strict=True))
         ax.add_patch(Polygon(pts_low + pts_base, closed=True, facecolor="#94a3b8", edgecolor="none", alpha=0.65))
 
@@ -157,14 +167,14 @@ def _draw_circular_map(genome: ParsedGenomeInput, req: GenomeMapRenderRequest) -
         pts_base = list(zip(r_sk_mid * np.cos(angs[::-1]), r_sk_mid * np.sin(angs[::-1]), strict=True))
         r_pos = np.maximum(r_sk_mid, r_sk_mid + dev_sk)
         r_neg = np.minimum(r_sk_mid, r_sk_mid + dev_sk)
-        ax.add_patch(Polygon(list(zip(r_pos * np.cos(angs), r_pos * np.sin(angs), strict=True)) + pts_base, closed=True, facecolor="#16a34a", edgecolor="none", alpha=0.85))
-        ax.add_patch(Polygon(list(zip(r_neg * np.cos(angs), r_neg * np.sin(angs), strict=True)) + pts_base, closed=True, facecolor="#7c3aed", edgecolor="none", alpha=0.85))
+        ax.add_patch(Polygon(list(zip(r_pos * np.cos(angs), r_pos * np.sin(angs), strict=True)) + pts_base, closed=True, facecolor=skew_pos_color, edgecolor="none", alpha=0.85))
+        ax.add_patch(Polygon(list(zip(r_neg * np.cos(angs), r_neg * np.sin(angs), strict=True)) + pts_base, closed=True, facecolor=skew_neg_color, edgecolor="none", alpha=0.85))
 
     # 4. 正链 (+) 与负链 (-) CDS 弧形色带
     r_plus, r_minus, w_cds = 0.92, 0.855, 0.046
     for f in genome.features:
         cat = normalize_phrog_category(f.category, f.function, f.product, f.feature_type)
-        col = PHROG_CATEGORY_COLORS.get(cat, "#94a3b8")
+        col = resolve_phrog_color(cat, req.palette)
         d1 = bp_to_deg(f.end)
         d2 = bp_to_deg(f.start)
         if d2 - d1 < 0.35:
@@ -175,7 +185,7 @@ def _draw_circular_map(genome: ParsedGenomeInput, req: GenomeMapRenderRequest) -
     # 5. 径向无碰撞关键基因标注
     max_r = r_plus + w_cds + 0.03
     if req.show_labels:
-        picks = _select_key_labels(genome.features, g_len, req.max_labels)
+        picks = _select_key_labels(genome.features, g_len, req.max_labels, req.palette)
         raw_degs = [bp_to_deg(mid) for mid, _, _ in picks]
         # 按 360 度圆周角度排斥避让（高密度标注时自适应收窄最小角距，避免越过一整圈错位挤压）
         min_deg_gap = min(7.5, 340.0 / max(1, len(picks)))
@@ -225,12 +235,12 @@ def _draw_circular_map(genome: ParsedGenomeInput, req: GenomeMapRenderRequest) -
 
     # 6. 右侧 PHROGs + GC 图例栏
     ax_leg.axis("off")
-    handles = [Patch(facecolor=PHROG_CATEGORY_COLORS[k], edgecolor="none", label=lbl) for k, lbl in PHROG_LEGEND_ORDER]
+    handles = [Patch(facecolor=resolve_phrog_color(k, req.palette), edgecolor="none", label=lbl) for k, lbl in PHROG_LEGEND_ORDER]
     if req.show_gc_skew:
-        handles.append(Patch(facecolor="#16a34a", edgecolor="none", label="GC Skew (+)"))
-        handles.append(Patch(facecolor="#7c3aed", edgecolor="none", label="GC Skew (-)"))
+        handles.append(Patch(facecolor=skew_pos_color, edgecolor="none", label="GC Skew (+)"))
+        handles.append(Patch(facecolor=skew_neg_color, edgecolor="none", label="GC Skew (-)"))
     if req.show_gc_content:
-        handles.append(Patch(facecolor="#1e293b", edgecolor="none", label="GC Content above mean"))
+        handles.append(Patch(facecolor=gc_hi_color, edgecolor="none", label="GC Content above mean"))
     leg = ax_leg.legend(handles=handles, loc="center left", frameon=False, fontsize=7.6, handlelength=1.25, labelspacing=0.55)
     for t in leg.get_texts():
         t.set_color("#1e293b")
@@ -241,8 +251,13 @@ def _draw_circular_map(genome: ParsedGenomeInput, req: GenomeMapRenderRequest) -
 
 def _draw_linear_multitrack(genome: ParsedGenomeInput, req: GenomeMapRenderRequest) -> Figure:
     g_len = max(1, genome.length)
+    pal = get_journal_palette(req.palette)
     pos, gc_vals, skew_vals = _compute_gc_tracks(genome.sequence, g_len, req.gc_window)
     mean_gc = float(np.mean(gc_vals)) if len(gc_vals) else 50.0
+    skew_pos_color = pal.gc_bar_color if req.palette != "nature" else "#16a34a"
+    skew_neg_color = pal.size_bar_color if req.palette != "nature" else "#9333ea"
+    gc_hi_color = pal.taxon_colors[0] if req.palette != "nature" else "#f59e0b"
+    gc_lo_color = pal.taxon_colors[2 % len(pal.taxon_colors)] if req.palette != "nature" else "#fde047"
 
     rows = [1.85]
     row_names = ["cds"]
@@ -268,7 +283,7 @@ def _draw_linear_multitrack(genome: ParsedGenomeInput, req: GenomeMapRenderReque
 
     for f in genome.features:
         cat = normalize_phrog_category(f.category, f.function, f.product, f.feature_type)
-        col = PHROG_CATEGORY_COLORS.get(cat, "#94a3b8")
+        col = resolve_phrog_color(cat, req.palette)
         st, en = float(f.start), float(f.end)
         head = min((en - st) * 0.35, g_len * 0.008)
         y_mid, h = (0.18, 0.28)
@@ -287,7 +302,7 @@ def _draw_linear_multitrack(genome: ParsedGenomeInput, req: GenomeMapRenderReque
         draw_text(ax_cds, xp, -0.22, f"{int(xp):,}", fontsize=6.8, ha="center", va="top", color="#334155")
 
     if req.show_labels:
-        picks = _select_key_labels(genome.features, g_len, min(req.max_labels, 26))
+        picks = _select_key_labels(genome.features, g_len, min(req.max_labels, 26), req.palette)
         lane_last_x = [-1e9] * 5
         min_x_gap = g_len * 0.115
         for mid, txt, col in picks:
@@ -319,9 +334,9 @@ def _draw_linear_multitrack(genome: ParsedGenomeInput, req: GenomeMapRenderReque
         ax_g = ax_map["gc"]
         ax_g.set_xlim(-g_len * 0.01, g_len * 1.01)
         ax_g.axhline(mean_gc, color="#64748b", linewidth=0.65, linestyle="--")
-        ax_g.fill_between(pos, mean_gc, gc_vals, where=(gc_vals >= mean_gc).tolist(), color="#f59e0b", alpha=0.78, interpolate=True)
-        ax_g.fill_between(pos, mean_gc, gc_vals, where=(gc_vals < mean_gc).tolist(), color="#fde047", alpha=0.72, interpolate=True)
-        ax_g.plot(pos, gc_vals, color="#b45309", linewidth=0.55)
+        ax_g.fill_between(pos, mean_gc, gc_vals, where=(gc_vals >= mean_gc).tolist(), color=gc_hi_color, alpha=0.78, interpolate=True)
+        ax_g.fill_between(pos, mean_gc, gc_vals, where=(gc_vals < mean_gc).tolist(), color=gc_lo_color, alpha=0.72, interpolate=True)
+        ax_g.plot(pos, gc_vals, color=pal.backbone_color if req.palette != "nature" else "#b45309", linewidth=0.55)
         ax_g.set_ylabel("GC (%)", fontsize=7.5, fontweight="bold", color="#0f172a")
         ax_g.tick_params(axis="x", labelbottom=False, length=0)
         ax_g.tick_params(axis="y", labelsize=6.6, colors="#334155")
@@ -334,8 +349,8 @@ def _draw_linear_multitrack(genome: ParsedGenomeInput, req: GenomeMapRenderReque
         ax_s = ax_map["skew"]
         ax_s.set_xlim(-g_len * 0.01, g_len * 1.01)
         ax_s.axhline(0.0, color="#64748b", linewidth=0.65, linestyle="--")
-        ax_s.fill_between(pos, 0.0, skew_vals, where=(skew_vals >= 0).tolist(), color="#16a34a", alpha=0.72, interpolate=True)
-        ax_s.fill_between(pos, 0.0, skew_vals, where=(skew_vals < 0).tolist(), color="#9333ea", alpha=0.68, interpolate=True)
+        ax_s.fill_between(pos, 0.0, skew_vals, where=(skew_vals >= 0).tolist(), color=skew_pos_color, alpha=0.72, interpolate=True)
+        ax_s.fill_between(pos, 0.0, skew_vals, where=(skew_vals < 0).tolist(), color=skew_neg_color, alpha=0.68, interpolate=True)
         ax_s.set_ylabel("GC skew", fontsize=7.5, fontweight="bold", color="#0f172a")
         ax_s.tick_params(axis="x", labelbottom=False, length=0)
         ax_s.tick_params(axis="y", labelsize=6.6, colors="#334155")
@@ -345,7 +360,7 @@ def _draw_linear_multitrack(genome: ParsedGenomeInput, req: GenomeMapRenderReque
     # 4. 底部紧凑图例
     ax_lg = ax_map["legend"]
     ax_lg.axis("off")
-    handles = [Patch(facecolor=PHROG_CATEGORY_COLORS[k], edgecolor="none", label=lbl) for k, lbl in PHROG_LEGEND_ORDER]
+    handles = [Patch(facecolor=resolve_phrog_color(k, req.palette), edgecolor="none", label=lbl) for k, lbl in PHROG_LEGEND_ORDER]
     ax_lg.legend(handles=handles, loc="center", ncol=6, frameon=False, fontsize=7.2, columnspacing=1.0, handlelength=1.1)
 
     title_str = req.title or f"{genome.name} ({g_len:,} bp)"

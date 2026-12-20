@@ -4,9 +4,9 @@ Figure Studio 科研绘图工坊 FastAPI REST 路由。
 提供跨模块数据检索、六大顶刊图型渲染、历史记录管理与安全内联预览接口。
 """
 import logging
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 
@@ -47,7 +47,12 @@ async def get_studio_history(limit: int = 30):
 
 
 @router.get("/files/{render_id}/{filename}")
-async def get_studio_file(render_id: str, filename: str, inline: bool = False):
+async def get_studio_file(
+    render_id: str,
+    filename: str,
+    inline: bool = False,
+    max_dim: Optional[int] = Query(default=None, ge=64, le=4096),
+):
     target = data_bridge.resolve_render_file(render_id, filename)
     if target is None:
         raise HTTPException(status_code=404, detail=f"未找到图件文件: {filename}")
@@ -59,8 +64,12 @@ async def get_studio_file(render_id: str, filename: str, inline: bool = False):
     }
     media_type = mime_map.get(target.suffix.lower(), "application/octet-stream")
     disposition = "inline" if inline else "attachment"
+    if max_dim is not None and target.suffix.lower() == ".png":
+        content = await run_in_threadpool(data_bridge.render_preview_png_bytes, target, max_dim)
+    else:
+        content = target.read_bytes()
     return Response(
-        content=target.read_bytes(),
+        content=content,
         media_type=media_type,
         headers={
             "Content-Disposition": f'{disposition}; filename="{target.name}"',

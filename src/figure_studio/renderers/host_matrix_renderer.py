@@ -11,7 +11,6 @@ from typing import Dict, List, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.figure import Figure
 from matplotlib.patches import Patch, Rectangle
 
@@ -20,6 +19,7 @@ from ..palette import (
     apply_journal_rcparams,
     draw_suptitle,
     draw_text,
+    get_continuous_colormap,
     get_journal_palette,
     save_publication_figure,
 )
@@ -34,16 +34,6 @@ def _try_import_scipy_hierarchy():
     except ImportError:
         logger.warning("未安装 scipy，HostMatrixRenderer 将降级跳过层次聚类与树状图绘制")
         return None, None, None
-
-_HEAT_CMAP = LinearSegmentedColormap.from_list(
-    "host_lvt",
-    ["#f8f6ed", "#e8c4c4", "#b86b91", "#6d326d", "#2c113a"],
-)
-_HEAT_MONO = LinearSegmentedColormap.from_list(
-    "host_mono",
-    ["#f8fafc", "#cbd5e1", "#64748b", "#0f172a"],
-)
-
 
 def _format_cell_value(value: float, *, compact: bool = False) -> str:
     """格式化单元格分值：整数去小数点，小数（如 EOP=0.05）保留有效数字避免被四舍五入为 0。"""
@@ -83,7 +73,7 @@ def _draw_dual_tree_heatmap(
 ) -> Figure:
     nr, nc = mat.shape
     pal = get_journal_palette(req.palette)
-    cmap = _HEAT_MONO if req.palette == "monochrome" else _HEAT_CMAP
+    cmap = get_continuous_colormap(req.palette, "host")
 
     dendrogram, leaves_list, linkage = _try_import_scipy_hierarchy()
 
@@ -123,12 +113,13 @@ def _draw_dual_tree_heatmap(
     ax_corner2 = fig.add_subplot(gs[1, 1])
     ax_clbl = fig.add_subplot(gs[1, 2])
     ax_corner3 = fig.add_subplot(gs[2, 0])
-    ax_cbar = fig.add_subplot(gs[2, 1])
+    ax_corner4 = fig.add_subplot(gs[2, 1])
     ax_ctree = fig.add_subplot(gs[2, 2])
 
     ax_corner1.axis("off")
     ax_corner2.axis("off")
     ax_corner3.axis("off")
+    ax_corner4.axis("off")
 
     # 1. 左侧宿主树
     ax_rtree.axis("off")
@@ -198,20 +189,25 @@ def _draw_dual_tree_heatmap(
         for col_obj in ax_ctree.collections:
             col_obj.set_linewidth(1.0)
 
-    # 5. 左下渐变 Colorbar
+    # 6. 左下独立渐变 Colorbar（垂直分离于底部聚类树，避免大矩阵下被压缩为点状或文字溢出）
+    cbar_w = min(0.24, max(0.11, 3.2 / fig_w))
+    cbar_h = min(0.055, max(0.036, 0.9 / fig_h))
+    cbar_fs = max(7.2, min(14.0, fig_w * 0.42))
+    ax_cbar = fig.add_axes((0.035, 0.015, cbar_w, cbar_h))
     ax_cbar.axis("off")
     ax_cbar.set_xlim(0, 1)
     ax_cbar.set_ylim(0, 1)
-    draw_text(ax_cbar, 0.08, 0.55, "Inhibition / Activity Score", fontsize=7.6, fontweight="bold", color="#0f172a")
+    draw_text(ax_cbar, 0.0, 0.72, "Inhibition / Activity Score", fontsize=cbar_fs, fontweight="bold", ha="left", va="bottom", color="#0f172a")
     for k in range(36):
-        ax_cbar.add_patch(Rectangle((0.08 + (k / 36) * 0.84, 0.36), 0.84 / 35, 0.12, facecolor=cmap((k + 0.5) / 36), edgecolor="none"))
-    ax_cbar.add_patch(Rectangle((0.08, 0.36), 0.84, 0.12, facecolor="none", edgecolor="#64748b", linewidth=0.5))
-    draw_text(ax_cbar, 0.08, 0.31, f"{vmin:.0f}", fontsize=6.8, ha="left", va="top", color="#334155")
-    draw_text(ax_cbar, 0.92, 0.31, f"{vmax:.0f}", fontsize=6.8, ha="right", va="top", color="#334155")
+        ax_cbar.add_patch(Rectangle(((k / 36) * 0.92, 0.36), 0.92 / 35, 0.24, facecolor=cmap((k + 0.5) / 36), edgecolor="none"))
+    ax_cbar.add_patch(Rectangle((0.0, 0.36), 0.92, 0.24, facecolor="none", edgecolor="#64748b", linewidth=0.6))
+    draw_text(ax_cbar, 0.0, 0.26, _format_cell_value(vmin), fontsize=cbar_fs * 0.88, ha="left", va="top", color="#334155")
+    draw_text(ax_cbar, 0.92, 0.26, _format_cell_value(vmax), fontsize=cbar_fs * 0.88, ha="right", va="top", color="#334155")
 
     if req.title:
-        fig.suptitle(req.title, fontsize=10.6, fontweight="bold", color="#0f172a", y=0.975)
-    fig.subplots_adjust(left=0.04, right=0.98, top=0.91, bottom=0.06)
+        title_fs = max(11.0, min(28.0, fig_w * 0.85))
+        draw_suptitle(fig, req.title, fontsize=title_fs, fontweight="bold", color="#0f172a", y=0.985)
+    fig.subplots_adjust(left=0.04, right=0.98, top=0.945, bottom=0.085)
     return fig
 
 

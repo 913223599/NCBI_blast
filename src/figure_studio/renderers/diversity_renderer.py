@@ -11,21 +11,11 @@ from typing import Dict, List, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 from Bio.Align import PairwiseAligner
-from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.patches import Polygon, Rectangle
 
 from ...core.resource_guard import get_safe_cpu_budget
 from ..models import DiversityRenderRequest, GenomeFeatureItem, ParsedGenomeInput
-from ..palette import apply_journal_rcparams, draw_text, save_publication_figure
-
-_PI_CMAP_NATURE = LinearSegmentedColormap.from_list(
-    "pi_div",
-    ["#2b6cb0", "#7fb3d5", "#fef3c7", "#f97316", "#b91c1c"],
-)
-_PI_CMAP_MONO = LinearSegmentedColormap.from_list(
-    "pi_mono",
-    ["#e2e8f0", "#94a3b8", "#475569", "#0f172a"],
-)
+from ..palette import apply_journal_rcparams, draw_text, get_continuous_colormap, save_publication_figure
 
 
 def _compute_window_pi_aligned(seqs: List[str], win: int, step: int) -> Tuple[np.ndarray, np.ndarray]:
@@ -139,7 +129,7 @@ class DiversityWindowRenderer:
         valid_pi = pi_vals[np.isfinite(pi_vals)] if len(pi_vals) else np.array([], dtype=float)
         max_pi = max(0.05, float(np.max(valid_pi)) * 1.15) if len(valid_pi) else 0.2
         pi_scale_max = max(0.05, float(np.percentile(valid_pi, 96)) * 1.1) if len(valid_pi) else 0.2
-        cmap = _PI_CMAP_MONO if req.palette == "monochrome" else _PI_CMAP_NATURE
+        cmap = get_continuous_colormap(req.palette, "diversity")
 
         show_table = bool(req.show_gene_table and ref_genome.features)
         fig_h = 6.4 if show_table else 4.2

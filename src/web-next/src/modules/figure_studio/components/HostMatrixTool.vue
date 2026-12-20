@@ -7,6 +7,7 @@ import { getBridge } from '../../../bridge'
 import { createLogger } from '../../../utils/logger'
 import { studioApi } from '../api/studioApi'
 import type { StudioPaletteType, StudioRenderResponse } from '../types/studio'
+import { summarizeMatrixOrientation, transposeMatrixCsv } from '../utils/matrixCsv'
 import StudioPreviewStage from './StudioPreviewStage.vue'
 
 const log = createLogger('HostMatrixTool')
@@ -17,6 +18,7 @@ const workflowBus = useWorkflowBusStore()
 const mode = ref<'dual_tree_heatmap' | 'sparse_specificity'>('dual_tree_heatmap')
 const matrixCsv = ref<string>('')
 const colGroups = ref<string[]>([])
+const stashedColGroups = ref<string[]>([])
 const assayMetric = ref<'lysis_score' | 'eop'>('lysis_score')
 const importingStrain = ref<boolean>(false)
 const importSummary = ref<string>('')
@@ -31,6 +33,55 @@ const loading = ref<boolean>(false)
 const renderResult = ref<StudioRenderResponse | null>(null)
 
 const hasValidInput = computed(() => Boolean(matrixCsv.value.trim()))
+const matrixOrientation = computed(() => summarizeMatrixOrientation(matrixCsv.value))
+const orientationHintText = computed(() => {
+  const info = matrixOrientation.value
+  if (!info) return ''
+  if (info.orientation === 'phage_rows') {
+    return t('studio.host.axis_phage_rows', { rows: info.rowCount, cols: info.colCount })
+  }
+  if (info.orientation === 'host_rows') {
+    return t('studio.host.axis_host_rows', { rows: info.rowCount, cols: info.colCount })
+  }
+  return t('studio.host.axis_generic', { rows: info.rowCount, cols: info.colCount })
+})
+const clusterRowsLabel = computed(() => {
+  const info = matrixOrientation.value
+  if (!info || info.orientation === 'generic') return t('studio.host.chk_rows')
+  const lbl = info.orientation === 'phage_rows' ? t('studio.host.axis_phage') : t('studio.host.axis_host')
+  return t('studio.host.chk_rows_typed', { label: lbl })
+})
+const clusterColsLabel = computed(() => {
+  const info = matrixOrientation.value
+  if (!info || info.orientation === 'generic') return t('studio.host.chk_cols')
+  const lbl = info.orientation === 'phage_rows' ? t('studio.host.axis_host') : t('studio.host.axis_phage')
+  return t('studio.host.chk_cols_typed', { label: lbl })
+})
+
+function handleTransposeMatrix(): void {
+  const res = transposeMatrixCsv(matrixCsv.value)
+  if (!res) {
+    appStore.showNotification('当前矩阵至少需包含表头和 1 行数据才可转置', 'info')
+    return
+  }
+  matrixCsv.value = res.csv
+  // 聚类勾选态随数据轴向同步互换，保证用户原本选中的对象不变
+  const prevRows = clusterRows.value
+  clusterRows.value = clusterCols.value
+  clusterCols.value = prevRows
+  // 暂存/恢复 colGroups，避免宿主物种分组错配到噬菌体列
+  if (colGroups.value.length > 0) {
+    stashedColGroups.value = colGroups.value
+    colGroups.value = []
+  } else if (stashedColGroups.value.length === res.colCount) {
+    colGroups.value = stashedColGroups.value
+    stashedColGroups.value = []
+  }
+  appStore.showNotification(
+    t('studio.host.notify_transposed', { rows: res.rowCount, cols: res.colCount }),
+    'info'
+  )
+}
 
 function consumeWorkflowMatrix(): void {
   try {
@@ -39,9 +90,8 @@ function consumeWorkflowMatrix(): void {
     if (typeof artifact.matrixCsv === 'string' && artifact.matrixCsv.trim()) {
       matrixCsv.value = artifact.matrixCsv.trim()
       const metaGroups = artifact.metadata?.colGroups
-      if (Array.isArray(metaGroups)) {
-        colGroups.value = metaGroups.map((item) => String(item))
-      }
+      colGroups.value = Array.isArray(metaGroups) ? metaGroups.map((item) => String(item)) : []
+      stashedColGroups.value = []
       const panelDesc =
         typeof artifact.metadata?.panelDescription === 'string'
           ? artifact.metadata.panelDescription.trim()
@@ -75,6 +125,7 @@ function handleCsvUpload(ev: Event): void {
   reader.onload = () => {
     matrixCsv.value = String(reader.result || '')
     colGroups.value = []
+    stashedColGroups.value = []
     importSummary.value = ''
     appStore.showNotification(t('studio.host.notify_loaded', { name: file.name }), 'info')
   }
@@ -101,6 +152,7 @@ async function handleImportFromStrainDb(): Promise<void> {
     }
     matrixCsv.value = res.matrix_csv.trim()
     colGroups.value = Array.isArray(res.col_groups) ? res.col_groups : []
+    stashedColGroups.value = []
     importSummary.value = `已导入 ${res.row_labels?.length || 0} 株噬菌体 x ${res.col_labels?.length || 0} 株宿主（${res.assay_count || 0} 条实测）`
     appStore.showNotification(`已从样本库导入实测宿主谱（${res.assay_count || 0} 条测定）`, 'success')
   } catch (err) {
@@ -183,12 +235,30 @@ async function handleRender(forceDemo = false): Promise<void> {
       </div>
 
       <div class="field">
-        <label>{{ t('studio.host.csv_label') }}</label>
+        <div class="csv-label-row">
+          <label>{{ t('studio.host.csv_label') }}</label>
+          <button
+            type="button"
+            class="btn-transpose"
+            data-testid="transpose-matrix-btn"
+            :disabled="!matrixOrientation"
+            @click="handleTransposeMatrix"
+          >
+            {{ t('studio.host.btn_transpose') }}
+          </button>
+        </div>
+        <div
+          v-if="orientationHintText"
+          class="orientation-hint"
+          data-testid="matrix-orientation-hint"
+        >
+          {{ orientationHintText }}
+        </div>
         <textarea
           v-model="matrixCsv"
           rows="7"
           class="neo-textarea"
-          placeholder="Host_or_Serotype,Phage_1,Phage_2&#10;E. coli K12,92,88"
+          placeholder="Phage_or_Host,Col_1,Col_2&#10;Sample_A,3,0"
         ></textarea>
         <div v-if="!hasValidInput" class="empty-mini">
           请粘贴宿主谱交互矩阵 CSV 或上传数据文件；如需体验排版效果，可点击右上角“{{ t('studio.common.load_demo') }}”。
@@ -225,12 +295,12 @@ async function handleRender(forceDemo = false): Promise<void> {
       </div>
 
       <label class="chk">
-        <input type="checkbox" v-model="clusterRows" />
-        <span>{{ t('studio.host.chk_rows') }}</span>
+        <input type="checkbox" v-model="clusterRows" data-testid="cluster-rows-checkbox" />
+        <span>{{ clusterRowsLabel }}</span>
       </label>
       <label class="chk">
-        <input type="checkbox" v-model="clusterCols" />
-        <span>{{ t('studio.host.chk_cols') }}</span>
+        <input type="checkbox" v-model="clusterCols" data-testid="cluster-cols-checkbox" />
+        <span>{{ clusterColsLabel }}</span>
       </label>
       <label class="chk">
         <input type="checkbox" v-model="showValues" />
@@ -258,6 +328,11 @@ async function handleRender(forceDemo = false): Promise<void> {
 <style scoped>
 @import '../styles/studioToolCommon.css';
 .strain-import-box { display: flex; flex-direction: column; gap: 6px; padding: 8px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; }
+.csv-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.btn-transpose { padding: 2px 8px; border: 1px solid #cbd5e1; border-radius: 5px; background: #f8fafc; color: #334155; font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.btn-transpose:hover:not(:disabled) { border-color: #0f766e; color: #0f766e; background: #f0fdfa; }
+.btn-transpose:disabled { opacity: 0.45; cursor: not-allowed; }
+.orientation-hint { font-size: 11px; color: #0f766e; background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 5px; padding: 3px 7px; font-weight: 600; }
 .strain-import-row { display: flex; gap: 6px; align-items: center; }
 .metric-select { flex: 0 0 118px; }
 .btn-import-strain { flex: 1; padding: 6px 8px; border: 1px solid #0f766e; border-radius: 6px; background: #f0fdfa; color: #0f766e; font-size: 11px; font-weight: 700; cursor: pointer; white-space: nowrap; }

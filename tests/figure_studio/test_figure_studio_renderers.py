@@ -537,6 +537,133 @@ def test_figure_studio_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert r_hist.status_code == 200
     assert any(item["render_id"] == render_id for item in r_hist.json()["items"])
 
+    # 验证 PNG figure 元数据携带原图真实像素尺寸，且 max_dim 降采样预览可用并缓存
+    png_meta = next(f for f in body["figures"] if f["format"] == "png")
+    assert png_meta.get("width", 0) > 0 and png_meta.get("height", 0) > 0
+
+    import io
+    from PIL import Image
+
+    r_thumb = client.get(f"/api/figure-studio/files/{render_id}/{png_name}?inline=1&max_dim=160")
+    assert r_thumb.status_code == 200
+    assert r_thumb.headers.get("content-disposition", "").startswith("inline;")
+    thumb_img = Image.open(io.BytesIO(r_thumb.content))
+    assert max(thumb_img.size) <= 160
+
+    # 原图下载不受 max_dim 缓存影响，仍返回完整像素尺寸
+    orig_img = Image.open(io.BytesIO(r_dl.content))
+    assert orig_img.size == (png_meta["width"], png_meta["height"])
+
+
+def test_png_export_caps_max_side_and_host_matrix_large_layout(tmp_path: Path) -> None:
+    """超大矩阵 PNG 边长须受限于 GPU 安全纹理阈值，标题与左下角 Colorbar 须保持清晰可读。"""
+    import matplotlib.text as mtext
+    from PIL import Image
+
+    from src.figure_studio.renderers.host_matrix_renderer import _draw_dual_tree_heatmap
+
+    nr, nc = 65, 95
+    rows = [f"HJPV{i:04d}" for i in range(1, nr + 1)]
+    cols = [f"HJBV{j:04d}" for j in range(1, nc + 1)]
+    vals = [[float((i + j) % 5) if (i * 7 + j * 3) % 11 == 0 else 0.0 for j in range(nc)] for i in range(nr)]
+    req = HostMatrixRenderRequest(
+        mode="dual_tree_heatmap",
+        row_labels=rows,
+        col_labels=cols,
+        values=vals,
+        cluster_rows=True,
+        cluster_cols=True,
+        show_values=False,
+        title="Large Host Matrix Title",
+        formats=["png"],
+        dpi=300,
+    )
+    import numpy as np
+
+    fig = _draw_dual_tree_heatmap(rows, cols, np.array(vals, dtype=float), req)
+    suptitle = next((t for t in fig.findobj(mtext.Text) if t.get_text() == "Large Host Matrix Title"), None)
+    assert suptitle is not None
+    # 大画布下标题字号应按画布宽度放大，不得停留在 10.6pt 缩成不可见点
+    assert suptitle.get_fontsize() >= 18.0
+    import matplotlib.pyplot as plt
+
+    plt.close(fig)
+
+    paths = HostMatrixRenderer.render(out_dir=tmp_path / "large_hm", req=req)
+    png_path = next(p for p in paths if p.suffix.lower() == ".png")
+    with Image.open(png_path) as im:
+        assert max(im.size) <= 7200, f"PNG 最大边长超出 GPU 纹理安全上限: {im.size}"
+
+
+def test_all_continuous_palettes_produce_distinct_colors(tmp_path: Path) -> None:
+    """确保 nature / lancet / okabe_ito / monochrome 四套预制色板在各热图渲染器中均产生可区分的真实颜色。"""
+    from src.figure_studio.palette import get_continuous_colormap
+
+    palettes = ("nature", "lancet", "okabe_ito", "monochrome")
+    for variant in ("host", "viridic_sim", "viridic_tri", "diversity"):
+        samples = [
+            tuple(round(float(c), 4) for c in get_continuous_colormap(pal_name, variant)(0.85))
+            for pal_name in palettes
+        ]
+        assert len(set(samples)) == len(palettes), f"{variant} 色板存在重复色阶: {dict(zip(palettes, samples, strict=True))}"
+
+    # 端到端校验 HostMatrixRenderer 双树热图 SVG 在 4 套色板下输出内容各不相同
+    svg_hashes: set[str] = set()
+    for pal_name in palettes:
+        paths = HostMatrixRenderer.render(
+            out_dir=tmp_path / f"hm_{pal_name}",
+            req=HostMatrixRenderRequest(
+                mode="dual_tree_heatmap",
+                row_labels=["P1", "P2"],
+                col_labels=["H1", "H2"],
+                values=[[0.0, 4.0], [3.0, 1.0]],
+                palette=pal_name,  # type: ignore[arg-type]
+                formats=["svg"],
+                dpi=120,
+            ),
+        )
+        svg_hashes.add(paths[0].read_text(encoding="utf-8"))
+    assert len(svg_hashes) == len(palettes)
+
+    # 端到端校验 ViridicHeatmapRenderer 两种版式在 4 套色板下颜色各不相同
+    for mode in ("viridic_dual", "tree_triangle"):
+        vir_hashes: set[str] = set()
+        for pal_name in palettes:
+            paths = ViridicHeatmapRenderer.render(
+                out_dir=tmp_path / f"vir_{mode}_{pal_name}",
+                req=ViridicRenderRequest(
+                    mode=mode,  # type: ignore[arg-type]
+                    labels=["Q1", "R1", "R2"],
+                    wgani_matrix=[[100, 90, 60], [90, 100, 62], [60, 62, 100]],
+                    af_matrix=[[100, 88, 55], [88, 100, 58], [55, 58, 100]],
+                    genome_lengths=[100000, 102000, 98000],
+                    palette=pal_name,  # type: ignore[arg-type]
+                    formats=["svg"],
+                    dpi=120,
+                ),
+            )
+            vir_hashes.add(paths[0].read_text(encoding="utf-8"))
+        assert len(vir_hashes) == len(palettes), f"VIRIDIC {mode} 切换色板未产生视觉变化"
+
+    # 端到端校验 GenomeMapRenderer 在 4 套色板下颜色各不相同
+    genome = _make_sample_genomes()[0]
+    gmap_hashes: set[str] = set()
+    for pal_name in palettes:
+        paths = GenomeMapRenderer.render(
+            genome=genome,
+            out_dir=tmp_path / f"gm_{pal_name}",
+            req=GenomeMapRenderRequest(
+                mode="circular",
+                palette=pal_name,  # type: ignore[arg-type]
+                formats=["svg"],
+                dpi=120,
+            ),
+        )
+        gmap_hashes.add(paths[0].read_text(encoding="utf-8"))
+    assert len(gmap_hashes) == len(palettes), "GenomeMapRenderer 切换色板未产生视觉变化"
+
+
+
 
 def test_genome_map_high_max_labels_and_validation_bounds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
