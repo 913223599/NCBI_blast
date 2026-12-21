@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { useDatabasePanel } from './useDatabasePanel'
 
+const emit = defineEmits<{
+  (e: 'navigate-panel', panelId: string): void
+}>()
+
 const {
   loadingBioDbs,
   taxStatus,
@@ -21,9 +25,18 @@ const {
           <h2>生物分析数据库管理</h2>
           <p class="desc">集中管理各个分析流水线所需的数据库版本与状态。</p>
         </div>
-        <button type="button" class="p-btn p-btn-outline refresh-all-btn" @click="refreshAll">
-          全局刷新
-        </button>
+        <div style="display: flex; gap: 8px">
+          <button
+            type="button"
+            class="p-btn p-btn-outline refresh-all-btn"
+            @click="emit('navigate-panel', 'db-backup')"
+          >
+            备份与恢复
+          </button>
+          <button type="button" class="p-btn p-btn-outline refresh-all-btn" @click="refreshAll">
+            全局刷新
+          </button>
+        </div>
       </div>
     </header>
 

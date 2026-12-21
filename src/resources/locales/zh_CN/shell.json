@@ -182,6 +182,7 @@
   "settings.panel.ai_translation": "AI & 翻译",
   "settings.panel.local_db": "本地数据库",
   "settings.panel.cloud_db": "云端数据库",
+  "settings.panel.db_backup": "备份与恢复",
   "settings.panel.storage": "存储空间",
   "settings.panel.system_params": "系统参数",
   "settings.panel.user_interface": "界面显示",

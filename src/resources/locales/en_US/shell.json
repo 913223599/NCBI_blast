@@ -175,6 +175,7 @@
   "settings.panel.ai_translation": "AI & Translation",
   "settings.panel.local_db": "Local Databases",
   "settings.panel.cloud_db": "Cloud Databases",
+  "settings.panel.db_backup": "Backup & Restore",
   "settings.panel.storage": "Storage",
   "settings.panel.system_params": "System Parameters",
   "settings.panel.user_interface": "User Interface",

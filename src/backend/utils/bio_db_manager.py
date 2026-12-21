@@ -131,6 +131,17 @@ class BioDbManager:
             results.append(status)
         return results
 
+    def reload_registry(self) -> List[str]:
+        """重新合并注册表并刷新数据库实例（恢复参考库后热加载用）。"""
+        ToolConfig.sync_registry()
+        registry = ToolConfig.get_remote_registry()
+        for db_id, config in registry.items():
+            existing = self.dbs.get(db_id)
+            existing_cfg = getattr(existing, "config", None) if existing is not None else None
+            if existing is None or existing_cfg != config:
+                self.dbs[db_id] = create_database_provider(db_id, config)
+        return sorted(self.dbs.keys())
+
 
 bio_db_manager = BioDbManager()
 

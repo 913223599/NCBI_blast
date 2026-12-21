@@ -101,6 +101,7 @@ docs/
 - [records/engineering/local_db_recognition_and_tidb_perf_record.md](records/engineering/local_db_recognition_and_tidb_perf_record.md) — 本地数据库（CheckV/ICTV VMR）识别修复与 TiDB 云数据库读写提速留档（v2.7.68 – v2.7.71）
 - [records/engineering/sync_consistency_and_outbox_audit_fixes.md](records/engineering/sync_consistency_and_outbox_audit_fixes.md) — 菌毒种库在线同步与 TiDB Outbox 一致性异常修复留档（v2.7.72 – v2.7.84）
 - [records/engineering/checkv_directory_batch_and_component_audit_record.md](records/engineering/checkv_directory_batch_and_component_audit_record.md) — CheckV 含空格路径软链接修复、前噬菌体目录递归批量扫描与前端通用组件复用治理留档（v2.7.106）
+- [records/engineering/db_backup_and_restore_implementation.md](records/engineering/db_backup_and_restore_implementation.md) — 统一本地数据库导出备份与恢复功能实现记录（单/多库、目录包与 .biobak.zip、自动留底回滚与设置面板）
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 

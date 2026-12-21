@@ -334,6 +334,12 @@ def _init_headless_browser_on_startup(bg_tasks: set[asyncio.Task]) -> None:
 
 async def _shutdown_runtime_services(bg_tasks: set[asyncio.Task]) -> None:
     try:
+        from .services.db_backup import get_db_backup_manager
+        get_db_backup_manager().cancel_all_active_jobs()
+    except Exception as exc:
+        logger.debug("关闭时中止数据库备份/恢复任务失败: %s", exc)
+
+    try:
         from .services.biobank.sync_scheduler import get_biobank_sync_scheduler
         await get_biobank_sync_scheduler().stop()
     except Exception as exc:
@@ -612,7 +618,7 @@ async def api_health():
     return {"status": "ok", "service": "ncbi-bio-station"}
 
 # 动态载入分散在各路由模块的接口
-from .routes import blast, strains, dictionary, phylo, figure_studio, settings, storage, core, common, taxonomy, biobank_matching, biobank_connectors, biobank_preservation, biobank_label_print, auth  # noqa: E402
+from .routes import blast, strains, dictionary, phylo, figure_studio, settings, storage, db_backup, core, common, taxonomy, biobank_matching, biobank_connectors, biobank_preservation, biobank_label_print, auth  # noqa: E402
 
 app.include_router(common.router)
 app.include_router(auth.router)
@@ -627,6 +633,7 @@ app.include_router(phylo.router)
 app.include_router(figure_studio.router)
 app.include_router(settings.router)
 app.include_router(storage.router)
+app.include_router(db_backup.router)
 app.include_router(taxonomy.router)
 app.include_router(core.router)
 

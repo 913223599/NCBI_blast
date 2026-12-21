@@ -222,6 +222,22 @@ class TranslationDataManager:
                 except Exception as exc:
                     logging.debug(f"关闭词典库持久连接异常: {exc}")
 
+    def reopen_after_external_replace(self) -> None:
+        """外部恢复覆盖 translations.db 后，安全关闭旧连接、清空缓存并同步冷备库。"""
+        with self._lock:
+            conn = getattr(self, "_conn", None)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception as exc:
+                    logging.debug(f"重开前关闭旧词典库连接跳过: {exc}")
+            self._cache.clear()
+            self._closed = False
+            self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            if self._check_integrity(self.db_path):
+                self._sync_files(self.db_path, self.backup_path)
+
     def prepare_shutdown(self):
         """
         [冷热备份策略] 应用退出前的同步钩子
@@ -926,4 +942,10 @@ def get_translation_data_manager() -> TranslationDataManager:
     with _manager_lock:
         if _global_data_manager is None:
             _global_data_manager = TranslationDataManager()
+        return _global_data_manager
+
+
+def get_loaded_translation_data_manager() -> Optional[TranslationDataManager]:
+    """仅返回已初始化的翻译数据管理器实例，不触发懒加载。"""
+    with _manager_lock:
         return _global_data_manager
