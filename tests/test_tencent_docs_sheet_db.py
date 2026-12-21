@@ -1182,7 +1182,7 @@ def test_update_strain_fields_remote_rechecks_row_by_key_and_updates_delta_only(
 def test_plan_detects_missing_remote_sheets_and_format_errors_and_creates_remote_sheet(
     tmp_path: Path,
 ) -> None:
-    import openpyxl  # type: ignore[import-untyped]
+    openpyxl = pytest.importorskip("openpyxl")
 
     from src.backend.sequence_db import SequenceDBManager
     from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager

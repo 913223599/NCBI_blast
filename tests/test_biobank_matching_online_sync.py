@@ -931,6 +931,7 @@ def test_push_matching_multi_species_migrates_legacy_sheets_and_roundtrips_finge
 def test_matching_single_species_pull_prunes_only_target_group_and_empty_group_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    pytest.importorskip("openpyxl")
     from src.backend.services.biobank.connectors.local_file_sync import LocalFileSyncConnector
     from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
     from src.backend.services.biobank.connectors.tencent_docs_browser import TencentDocsBrowserConnector

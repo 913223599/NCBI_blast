@@ -6,7 +6,6 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import openpyxl
 import pytest
 
 pytestmark = pytest.mark.offline
@@ -233,6 +232,10 @@ def test_option1_compact_matrix_primary_and_summary_filters_plain_negatives(tmp_
     assert ("SMPS0002", "SMBS0001") in pairs_in_summary
 
     # 验证 xlsx 默认（compact_matrix）工作表顺序：矩阵在首位，汇总在次位
+    try:
+        import openpyxl  # type: ignore[import-untyped]
+    except ImportError:
+        return
     xlsx_compact = build_matching_workbook_xlsx_bytes(db_path)
     wb_compact = openpyxl.load_workbook(io.BytesIO(xlsx_compact))
     assert wb_compact.sheetnames == ["SMBS-矩阵", "SMBS-汇总"]
@@ -350,6 +353,7 @@ def test_option1_matrix_first_remote_push_cache_and_panel_scope_isolation(tmp_pa
 
 
 def test_option1_bidirectional_matrix_pull_updates_plate_preserving_provenance(tmp_path: Path) -> None:
+    openpyxl = pytest.importorskip("openpyxl")
     from src.backend.services.biobank.matching_plates import generate_plates, submit_readings
     from src.backend.services.biobank.matching_store import MatchingStore
     from src.backend.services.biobank.strain_sheet_normalizer import ALL_MATCHING_SHEETS_ID
@@ -453,11 +457,11 @@ def test_option1_bidirectional_matrix_pull_updates_plate_preserving_provenance(t
 
 
 def test_local_file_columns_upgrade_reads_path_key_and_list_assays_no_truncation(tmp_path: Path) -> None:
+    openpyxl = pytest.importorskip("openpyxl")
     from src.backend.services.biobank.matching_sheet_sync import (
         MATCHING_DETAIL_HEADERS,
         ensure_remote_matching_columns,
     )
-    from src.backend.services.biobank.matching_store import MatchingStore
     from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
 
     db_path = tmp_path / "strain.db"
@@ -487,8 +491,12 @@ def test_local_file_columns_upgrade_reads_path_key_and_list_assays_no_truncation
     reloaded = openpyxl.load_workbook(xlsx_path)
     assert [c.value for c in reloaded["SMBS-明细"][1]][-2:] == ["表型标记", "读板时点"]
 
+
+def test_list_assays_no_5000_row_truncation(tmp_path: Path) -> None:
+    from src.backend.services.biobank.matching_store import MatchingStore
+
     # 验证 list_assays() 默认不再静默截断 > 5000 条（测试插入 5005 条不同组合）
-    store = MatchingStore(db_path=db_path)
+    store = MatchingStore(db_path=tmp_path / "strain.db")
     batch = [
         {
             "phage_sample_id": "p_bulk",

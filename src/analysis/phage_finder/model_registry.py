@@ -180,7 +180,7 @@ def _inspect_v4_2_dir(
     priority: int,
 ) -> Optional[Dict[str, Any]]:
     """校验目录是否为完整 Stage 1.2 / V4.2 模型权重包并返回标定默认值与评估摘要。"""
-    from ...phage_discovery.inference.scanner import resolve_model_dir_files
+    from ...phage_discovery.inference.model_files import resolve_model_dir_files
 
     root = model_dir.resolve()
     v4_pt, v4_meta, rep_path = resolve_model_dir_files(root)

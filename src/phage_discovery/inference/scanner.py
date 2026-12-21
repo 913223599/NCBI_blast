@@ -43,6 +43,7 @@ from ..student.subbin_refiner import (
     predict_subbin_probs_with_refiner,
     project_orf_to_25bins,
 )
+from .model_files import _first_existing_file, resolve_model_dir_files
 from .protein_gate import ProteinGateConfig, evaluate_regions_with_protein_gate
 from .types import ScanResult
 
@@ -371,24 +372,6 @@ def _extract_contig_worker(args: Tuple[Any, ...]) -> Dict[str, Any]:
                 judge_orfs.append((int(s0), int(e0), int(strand), aa_clean))
         res["judge_orfs"] = judge_orfs
     return res
-
-
-def _first_existing_file(root: Path, names: Sequence[str]) -> Optional[Path]:
-    """按候选顺序返回目录中首个存在的文件路径。"""
-    for name in names:
-        cand = root / name
-        if cand.exists():
-            return cand
-    return None
-
-
-def resolve_model_dir_files(model_dir: Path) -> Tuple[Optional[Path], Optional[Path], Optional[Path]]:
-    """统一解析模型目录中的权重、元信息与评估报告路径（优先识别 Stage 1.2，兼容 V4 命名）。"""
-    root = Path(model_dir).resolve()
-    weights = _first_existing_file(root, ("stage1_2.pt", "student_v4.pt"))
-    meta = _first_existing_file(root, ("stage1_2_meta.json", "student_v4_meta.json"))
-    report = _first_existing_file(root, ("stage1_2_report.json", "student_v4_report.json", "student_report.json"))
-    return weights, meta, report
 
 
 class GenomeScanner:

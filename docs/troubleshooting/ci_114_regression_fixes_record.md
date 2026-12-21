@@ -30,3 +30,29 @@ GitHub Actions CI #114 两个 Job 均在测试步骤失败：
 - 前端（`src/web-next`）：
   - `npm run test -- --run` → `86 passed (86)` / `495 passed (495)`
   - `npm run lint`、`npm run lint:electron`、`npm run build`（含 `vue-tsc -b` + `vite build`）→ 全部通过（`built in 34.68s`）。
+
+## 补充修复：CI #115 极简离线依赖兼容性（无 `openpyxl` / `torch`）
+
+### 现象与定位
+- CI #115 中，前端 Job `Frontend Vitest, TypeCheck & Build` 已全部通过；
+- 后端 `Core hygiene, security & offline regression suites` 以 `exit code 2` 在 pytest collection 阶段中断；
+- 通过本地 `sys.meta_path` 包装器屏蔽 CI 极简环境未安装的可选包（`openpyxl`、`pymysql`、`playwright`、`pandas`、`torch`、`pyrodigal`、`cryptography`、`sklearn`、`cv2`、`qrcode`、`barcode`、`pylibdmtx`）扫描全部 `offline` 测试，精准定位 6 处问题（未修改 `.github/workflows/ci.yml`）：
+
+### 改动明细
+1. **生产代码解耦零 `torch` 导入**：
+   - 新增 [model_files.py](file:///f:/NCBI%20blast/src/phage_discovery/inference/model_files.py)：仅使用标准库，承载 `_first_existing_file()` 与 `resolve_model_dir_files()`。
+   - 更新 [scanner.py](file:///f:/NCBI%20blast/src/phage_discovery/inference/scanner.py)：删除本地重复定义，在顶部改为从 `.model_files` 导入并保持对外导出。
+   - 更新 [model_registry.py](file:///f:/NCBI%20blast/src/analysis/phage_finder/model_registry.py)：`_inspect_v4_2_dir()` 改为从 `...phage_discovery.inference.model_files` 导入 `resolve_model_dir_files`，避免 `test_phage_discovery_directory_batch.py::test_manager_submit_batch_tasks_and_routes` 间接触发 `import torch`。
+2. **修复测试收集与运行期 `openpyxl` 硬依赖**：
+   - [test_biobank_matching_option1_sync.py](file:///f:/NCBI%20blast/tests/test_biobank_matching_option1_sync.py)：移除顶层 `import openpyxl`；分层载荷用例保留前置核心断言并仅在缺失 `openpyxl` 时提前跳过末尾工作簿校验；矩阵拉取用例使用 `pytest.importorskip("openpyxl")`；将 5005 条防截断断言拆出为独立用例 `test_list_assays_no_5000_row_truncation`。
+   - [test_biobank_connectors_and_plugins.py](file:///f:/NCBI%20blast/tests/test_biobank_connectors_and_plugins.py)：无 `openpyxl` 分支中保留坏字节 `zipfile.BadZipFile` 校验，并用纯标准库 `zipfile` 构造最小合法 `.xlsx` 真实覆盖 XML 降级解析路径。
+   - [test_biobank_label_print.py](file:///f:/NCBI%20blast/tests/test_biobank_label_print.py)：将模板 Excel 导出与回读拆分为独立用例 `test_template_manager_sample_excel_export_and_parse` 并使用 `pytest.importorskip("openpyxl")`，保留模板 CRUD/宏/路径穿越测试在极简环境常跑。
+   - [test_tencent_docs_sheet_db.py](file:///f:/NCBI%20blast/tests/test_tencent_docs_sheet_db.py)：`test_plan_detects_missing_remote_sheets_and_format_errors_and_creates_remote_sheet` 改用 `pytest.importorskip("openpyxl")`。
+   - [test_biobank_matching_online_sync.py](file:///f:/NCBI%20blast/tests/test_biobank_matching_online_sync.py)：`test_matching_single_species_pull_prunes_only_target_group_and_empty_group_cleanup` 补充 `pytest.importorskip("openpyxl")`。
+
+### 验证结果
+- 模拟 CI 极简依赖全量收集：`868 tests collected in 2.36s`（0 collection errors）。
+- 模拟 CI 极简依赖定向测试（9 文件，含 `test_repo_hygiene`、`test_core_layer_and_task_db`、`test_offline_lazy_imports_and_state_guards` 与全部改动文件）：`132 passed, 9 skipped in 42.03s`（0 failed）。
+- 完整本地环境回归测试（6 个修改测试文件）：`111 passed in 35.48s`（0 skipped, 0 failed）。
+- `ruff check`（全部 8 个改动/新增 Python 文件）：`All checks passed!`。
+- `pyright -p pyrightconfig.ci.json` 与定向 `pyright src/phage_discovery/inference/model_files.py src/analysis/phage_finder/model_registry.py` → 均 `0 errors, 0 warnings, 0 informations`。

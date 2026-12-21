@@ -180,8 +180,58 @@ def test_local_file_sync_connector_csv_tsv_json_dir_and_xlsx(tmp_path: Path) -> 
         import openpyxl  # type: ignore[import-untyped]
     except ImportError:
         xlsx_file.write_bytes(b"placeholder")
-        with pytest.raises(RuntimeError, match="openpyxl"):
+        with pytest.raises(zipfile.BadZipFile):
             conn.fetch_sheet({"path": str(xlsx_file)}, {})
+        # 无 openpyxl 时应通过纯 stdlib XML 降级解析合法 .xlsx 工作簿
+        with zipfile.ZipFile(xlsx_file, "w") as zf:
+            zf.writestr(
+                "xl/workbook.xml",
+                (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                    '<sheets><sheet name="HostRange" sheetId="1" r:id="rId1"/></sheets>'
+                    "</workbook>"
+                ),
+            )
+            zf.writestr(
+                "xl/_rels/workbook.xml.rels",
+                (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+                    "</Relationships>"
+                ),
+            )
+            zf.writestr(
+                "xl/sharedStrings.xml",
+                (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="4" uniqueCount="4">'
+                    "<si><t>Phage</t></si>"
+                    "<si><t>HostA</t></si>"
+                    "<si><t>P1</t></si>"
+                    "<si><t>+++</t></si>"
+                    "</sst>"
+                ),
+            )
+            zf.writestr(
+                "xl/worksheets/sheet1.xml",
+                (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    "<sheetData>"
+                    '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>'
+                    '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>'
+                    "</sheetData>"
+                    "</worksheet>"
+                ),
+            )
+        xlsx_sheets = conn.list_sheets({"path": str(xlsx_file)}, {})
+        assert any(s.sheet_id == "HostRange" for s in xlsx_sheets)
+        ds_xlsx = conn.fetch_sheet({"path": str(xlsx_file)}, {}, sheet_id="HostRange")
+        assert ds_xlsx.headers == ["Phage", "HostA"]
+        assert ds_xlsx.rows == [["P1", "+++"]]
     else:
         wb = openpyxl.Workbook()
         ws = wb.active

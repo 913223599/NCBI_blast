@@ -272,10 +272,12 @@ def test_template_manager_crud_macros_and_path_traversal(tmp_path: Path):
     assert TemplateManager.delete_custom_template("cryovial_2ml_dm", custom_dir=custom_dir) is False
     assert TemplateManager.delete_custom_template("custom_bio_01", custom_dir=custom_dir) is True
 
-    from openpyxl import load_workbook
 
+def test_template_manager_sample_excel_export_and_parse(tmp_path: Path):
+    openpyxl = pytest.importorskip("openpyxl")
+    custom_dir = tmp_path / "templates"
     xls_bytes = TemplateManager.generate_sample_excel_bytes("cryovial_2ml_dm", custom_dir=custom_dir)
-    wb = load_workbook(io.BytesIO(xls_bytes), read_only=True, data_only=True)
+    wb = openpyxl.load_workbook(io.BytesIO(xls_bytes), read_only=True, data_only=True)
     try:
         ws = wb.active
         assert ws is not None
