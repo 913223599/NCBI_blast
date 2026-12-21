@@ -395,8 +395,9 @@ def build_db_catalog(
             continue
         seen_folders.add(local_folder.replace("\\", "/").lower())
         ref_dir = _resolve_ref_dir(proj, local_folder)
-        exists = ref_dir.is_dir()
-        size_bytes, file_count, mtime = compute_dir_stats(ref_dir, force_refresh=force_refresh) if exists else (0, 0, 0.0)
+        has_dir = ref_dir.is_dir()
+        size_bytes, file_count, mtime = compute_dir_stats(ref_dir, force_refresh=force_refresh) if has_dir else (0, 0, 0.0)
+        exists = has_dir and file_count > 0
         locked, lock_reason = _probe_reference_lock(db_id, is_default_ws)
         items.append(
             DbCatalogItem(
@@ -423,8 +424,9 @@ def build_db_catalog(
         if local_folder.lower() in seen_folders:
             continue
         ref_dir = _resolve_ref_dir(proj, local_folder)
-        exists = ref_dir.is_dir()
-        size_bytes, file_count, mtime = compute_dir_stats(ref_dir, force_refresh=force_refresh) if exists else (0, 0, 0.0)
+        has_dir = ref_dir.is_dir()
+        size_bytes, file_count, mtime = compute_dir_stats(ref_dir, force_refresh=force_refresh) if has_dir else (0, 0, 0.0)
+        exists = has_dir and file_count > 0
         locked, lock_reason = _probe_reference_lock(db_id, is_default_ws)
         items.append(
             DbCatalogItem(

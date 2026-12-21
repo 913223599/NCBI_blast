@@ -528,3 +528,141 @@ def test_inspect_backup_source_handles_missing_manifest(tmp_path: Path) -> None:
     empty_dir.mkdir()
     with pytest.raises(ValueError, match="manifest.json"):
         inspect_backup_source(empty_dir, {})
+
+
+def test_open_dir_rejects_empty_path() -> None:
+    from src.backend.routes.db_backup import router
+
+    app = FastAPI()
+    app.include_router(router)
+    local_client = TestClient(app, client=("127.0.0.1", 50000))
+    assert local_client.post("/api/db-backup/open-dir", json={"target_path": ""}).status_code == 400
+    assert local_client.post("/api/db-backup/open-dir", json={"target_path": "   "}).status_code == 400
+
+
+def test_empty_reference_dir_marked_not_exists(tmp_path: Path) -> None:
+    project_root, data_root = _build_mock_workspace(tmp_path)
+    empty_ref = project_root / "database" / "inphared"
+    empty_ref.mkdir(parents=True, exist_ok=True)
+    reg_path = project_root / "database" / "registry.json"
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    reg["remotes"]["inphared"] = {
+        "name": "INPHARED",
+        "url": "local_script_only",
+        "version": "v1",
+        "local_folder": "inphared",
+        "db_type": "mash",
+        "category": "噬菌体注释与分析",
+    }
+    reg_path.write_text(json.dumps(reg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 也验证内置扩展参考库空目录（如 rrndb 清空）同样视为未部署
+    for child in (project_root / "database" / "rrndb").iterdir():
+        child.unlink()
+
+    items = build_db_catalog(project_root=project_root, data_root=data_root, force_refresh=True)
+    by_id = {it.db_id: it for it in items}
+    assert by_id["inphared"].exists is False
+    assert by_id["inphared"].file_count == 0
+    assert by_id["rrndb"].exists is False
+    assert by_id["rrndb"].file_count == 0
+
+
+def test_multi_restore_failure_preserves_pre_restore_path_and_unique_dirs(tmp_path: Path) -> None:
+    from datetime import datetime as real_datetime
+    from src.backend.services.db_backup import manager as mgr_mod
+
+    project_root, data_root = _build_mock_workspace(tmp_path)
+    mgr = DbBackupManager(project_root=project_root, data_root=data_root)
+    export_dest = tmp_path / "exports"
+    export_dest.mkdir()
+    exp_job = mgr.wait_job(
+        mgr.start_export(["strain", "sequences"], str(export_dest), "directory", include_companion_assets=False)["job_id"],
+        timeout=20.0,
+    )
+    assert exp_job["status"] == "success"
+    backup_path = exp_job["output_path"]
+
+    # 第 1 个库正常恢复并留底，第 2 个库抛出异常
+    real_restore_sqlite = mgr_mod.restore_sqlite_entry
+    call_count = {"n": 0}
+
+    def _fail_second(**kwargs: object) -> dict[str, object]:
+        call_count["n"] += 1
+        if call_count["n"] == 2:
+            raise RuntimeError("boom second db")
+        return real_restore_sqlite(**kwargs)  # type: ignore[arg-type]
+
+    class _FrozenDT:
+        @staticmethod
+        def now() -> real_datetime:
+            return real_datetime(2026, 12, 21, 12, 0, 0)
+
+    with patch.object(mgr_mod, "datetime", _FrozenDT), patch.object(mgr_mod, "restore_sqlite_entry", side_effect=_fail_second):
+        r1 = mgr.wait_job(mgr.start_restore(backup_path, ["strain", "sequences"], include_companion_assets=False)["job_id"], timeout=20.0)
+    assert r1["status"] == "error"
+    assert r1["pre_restore_path"]
+    assert (Path(r1["pre_restore_path"]) / "manifest.json").is_file()
+    assert "strain" in r1["broadcast_modules"]
+    assert "1 个数据库" in r1["message"]
+
+    # 同秒再次恢复应生成独立留底目录，不覆盖前一次
+    with patch.object(mgr_mod, "datetime", _FrozenDT):
+        r2 = mgr.wait_job(mgr.start_restore(backup_path, ["strain"], include_companion_assets=False)["job_id"], timeout=20.0)
+    assert r2["status"] == "success"
+    assert r2["pre_restore_path"] != r1["pre_restore_path"]
+    assert (Path(r1["pre_restore_path"]) / "manifest.json").is_file()
+    assert (Path(r2["pre_restore_path"]) / "manifest.json").is_file()
+
+
+def test_zip_reference_markers_and_manifest_size_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.backend.services.db_backup import manifest as manifest_mod
+
+    project_root, data_root = _build_mock_workspace(tmp_path)
+    mgr = DbBackupManager(project_root=project_root, data_root=data_root)
+
+    # 构造缺失标记文件 VERSION_1_8_0 的参考库压缩包
+    bad_zip = tmp_path / "missing_marker.biobak.zip"
+    file_list = [{"rel_path": "phrog_annot_v4.tsv", "size": len(b"phrog\tannot\n")}]
+    manifest = {
+        "format": "ncbi-bio-station-db-backup",
+        "version": 1,
+        "backup_id": "bak_marker",
+        "created_at": "2026-12-21T10:00:00Z",
+        "entries": [
+            {
+                "db_id": "pharokka",
+                "name": "Pharokka DB",
+                "kind": "reference",
+                "group": "reference",
+                "payload_rel_path": "reference/pharokka",
+                "file_manifest_rel_path": "reference/pharokka.files.json",
+                "size_bytes": len(b"phrog\tannot\n"),
+                "file_count": 1,
+                "markers": ["VERSION_1_8_0"],
+            }
+        ],
+    }
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("manifest.json", json.dumps(manifest))
+        zf.writestr("reference/pharokka.files.json", json.dumps(file_list))
+        zf.writestr("reference/pharokka/phrog_annot_v4.tsv", b"phrog\tannot\n")
+
+    preview = inspect_backup_source(bad_zip, {})
+    assert preview["valid"] is False
+    assert any("VERSION_1_8_0" in msg for msg in preview["entries"][0]["issues"])
+
+    # 验证 manifest.json 大小限制在 inspect 与 list_local_backups 中均生效
+    bak_dir = data_root / "storage" / "db_backups"
+    bak_dir.mkdir(parents=True, exist_ok=True)
+    oversized_zip = bak_dir / "oversized.biobak.zip"
+    with zipfile.ZipFile(oversized_zip, "w") as zf:
+        zf.writestr("manifest.json", json.dumps(manifest))
+
+    from src.backend.services.db_backup import manager as mgr_mod
+
+    monkeypatch.setattr(manifest_mod, "MAX_MANIFEST_JSON_BYTES", 32)
+    monkeypatch.setattr(mgr_mod, "MAX_MANIFEST_JSON_BYTES", 32)
+    with pytest.raises(ValueError, match="manifest.json"):
+        inspect_backup_source(oversized_zip, {})
+    assert mgr.list_local_backups() == []

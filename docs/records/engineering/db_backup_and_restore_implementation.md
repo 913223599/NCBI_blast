@@ -39,3 +39,11 @@
   - `npm run lint`：0 errors。
   - `npm run build`（`vue-tsc -b && vite build`）：构建成功。
 - 仓库基线核查：`git ls-files config.json mail_config.json .idea` 无输出；`node scripts/sync_version.mjs --check` 通过。
+
+## 5. v2.7.120 提交后巡检修复（5 项）
+1. `src/backend/routes/db_backup.py`：`/api/db-backup/open-dir` 对空/纯空白 `target_path` 直接返回 HTTP `400`。
+2. `src/backend/services/db_backup/catalog.py`：参考库目录仅在 `is_dir()` 且 `file_count > 0` 时标记 `exists=True`，避免空目录（如 `ictv_vmr`、`inphared`、`rdp`）误报就绪。
+3. `src/backend/services/db_backup/manager.py`：`pre_restore_*` 目录同秒碰撞时追加短随机后缀；多库恢复中途失败或取消时回写 `pre_restore_path` 与已恢复模块的 `broadcast_modules` 并提示已完成库数量。
+4. `src/web-next/src/components/settings/db_backup/useDbBackupPanel.ts`：新增 `applyStartedJob()` 防止 WS 终态先于 HTTP 响应返回时被滞后的 `running` 快照覆盖。
+5. `src/backend/services/db_backup/manifest.py` 与 `manager.py`：补充 ZIP 参考库 `markers` 必检标记文件校验，并限制读取 `manifest.json` 上限为 `MAX_MANIFEST_JSON_BYTES`（8 MiB）。
+- 回归验证：`tests/test_db_backup_and_restore.py` 13/13 passed；`DbBackupPanel.test.ts` + `DatabasePanel.test.ts` 8/8 passed；`npm run lint` 与 `npm run build` 通过；`ruff check` 0 errors；`pyrightconfig.ci.json` 0 errors。

@@ -30,6 +30,7 @@ from .manifest import (
     BACKUP_FORMAT_VERSION,
     BACKUP_ZIP_SUFFIX,
     BackupCancelledError,
+    MAX_MANIFEST_JSON_BYTES,
     MAX_ZIP_EXPORT_BYTES,
     check_cancelled,
     inspect_backup_source,
@@ -521,8 +522,14 @@ class DbBackupManager:
         def _run() -> None:
             extract_dir: Optional[Path] = None
             backup_root = src
-            pre_restore_dir = self._backup_root() / f"pre_restore_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            pre_base = self._backup_root() / f"pre_restore_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            pre_restore_dir = (
+                self._backup_root() / f"{pre_base.name}_{uuid.uuid4().hex[:4]}"
+                if pre_base.exists()
+                else pre_base
+            )
             broadcast_modules: set[str] = set()
+            restored_count = 0
             completed_bytes = 0
             try:
                 if package_mode == "zip":
@@ -562,6 +569,7 @@ class DbBackupManager:
                             cancel_event=cancel_event,
                         )
                         broadcast_modules.update(result.get("broadcast_modules") or [])
+                        restored_count += 1
                         completed_bytes += int(raw_entry.get("size_bytes") or 0)
                         pct = min(98, max(5, int((completed_bytes / max(1, total_bytes)) * 96)))
                         self._update_job(job_id, processed_bytes=completed_bytes, progress=pct)
@@ -584,6 +592,7 @@ class DbBackupManager:
                             reload_registry_cb=self._reload_bio_registry_if_default,
                         )
                         broadcast_modules.add("database")
+                        restored_count += 1
                         completed_bytes += int(raw_entry.get("size_bytes") or 0)
 
                 pre_path_str = str(pre_restore_dir) if (pre_restore_dir / "manifest.json").is_file() else ""
@@ -598,10 +607,39 @@ class DbBackupManager:
                     current_db="",
                 )
             except BackupCancelledError:
-                self._finish_job(job_id, "cancelled", "恢复任务已取消", progress=0, current_db="")
+                pre_path_str = str(pre_restore_dir) if (pre_restore_dir / "manifest.json").is_file() else ""
+                partial_hint = (
+                    f"（已恢复前 {restored_count} 个数据库，可通过留底副本回滚）"
+                    if restored_count > 0
+                    else ""
+                )
+                self._finish_job(
+                    job_id,
+                    "cancelled",
+                    f"恢复任务已取消{partial_hint}",
+                    progress=0,
+                    pre_restore_path=pre_path_str,
+                    broadcast_modules=sorted(broadcast_modules),
+                    current_db="",
+                )
             except Exception as exc:
                 logger.exception("数据库恢复任务失败 [%s]: %s", job_id, exc)
-                self._finish_job(job_id, "error", f"恢复失败: {exc}", progress=0, error=str(exc), current_db="")
+                pre_path_str = str(pre_restore_dir) if (pre_restore_dir / "manifest.json").is_file() else ""
+                partial_hint = (
+                    f"（此前已恢复 {restored_count} 个数据库，可通过留底副本回滚）"
+                    if restored_count > 0
+                    else ""
+                )
+                self._finish_job(
+                    job_id,
+                    "error",
+                    f"恢复失败: {exc}{partial_hint}",
+                    progress=0,
+                    error=str(exc),
+                    pre_restore_path=pre_path_str,
+                    broadcast_modules=sorted(broadcast_modules),
+                    current_db="",
+                )
             finally:
                 if extract_dir is not None and extract_dir.exists():
                     shutil.rmtree(extract_dir, ignore_errors=True)
@@ -621,14 +659,20 @@ class DbBackupManager:
                 continue
             try:
                 if entry.is_dir() and (entry / "manifest.json").is_file():
-                    manifest = json.loads((entry / "manifest.json").read_text(encoding="utf-8"))
+                    manifest_file = entry / "manifest.json"
+                    if manifest_file.stat().st_size > MAX_MANIFEST_JSON_BYTES:
+                        continue
+                    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
                     if manifest.get("format") != BACKUP_FORMAT_ID:
                         continue
                     size_bytes, _, _ = compute_dir_stats(entry)
                     pkg_mode = "directory"
                 elif entry.is_file() and entry.name.endswith(BACKUP_ZIP_SUFFIX):
                     with zipfile.ZipFile(entry, "r") as zf:
-                        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                        manifest_info = zf.getinfo("manifest.json")
+                        if manifest_info.file_size > MAX_MANIFEST_JSON_BYTES:
+                            continue
+                        manifest = json.loads(zf.read(manifest_info).decode("utf-8"))
                     if manifest.get("format") != BACKUP_FORMAT_ID:
                         continue
                     size_bytes = entry.stat().st_size

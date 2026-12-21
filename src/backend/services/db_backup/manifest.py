@@ -23,6 +23,7 @@ QUICK_HASH_THRESHOLD_BYTES = 16 * 1024 * 1024  # 16 MiB
 QUICK_HASH_SLICE_BYTES = 1024 * 1024  # 1 MiB
 MAX_ZIP_EXPORT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 MAX_ZIP_STREAM_VERIFY_BYTES = 512 * 1024 * 1024  # 512 MiB
+MAX_MANIFEST_JSON_BYTES = 8 * 1024 * 1024  # 8 MiB
 SQLITE_MAGIC = b"SQLite format 3\x00"
 
 
@@ -289,6 +290,10 @@ def _verify_zip_entry(zf: zipfile.ZipFile, member_map: Dict[str, zipfile.ZipInfo
         issues.append(f"压缩包缺失 {missing_count} 个参考库文件")
     if mismatch_count:
         issues.append(f"压缩包有 {mismatch_count} 个文件大小不一致")
+    for marker in entry.get("markers") or []:
+        marker_rel = prefix + str(marker).replace("\\", "/").lstrip("/")
+        if marker_rel not in member_map:
+            issues.append(f"压缩包缺少必检标记文件: {marker}")
     return not issues, issues
 
 
@@ -342,6 +347,8 @@ def inspect_backup_source(
         manifest_path = src / "manifest.json"
         if not manifest_path.is_file():
             raise ValueError("该文件夹不是有效的备份包（缺少 manifest.json）")
+        if manifest_path.stat().st_size > MAX_MANIFEST_JSON_BYTES:
+            raise ValueError("备份清单 manifest.json 超过安全大小上限")
         manifest = _validate_manifest_header(json.loads(manifest_path.read_text(encoding="utf-8")))
         preview_entries: List[Dict[str, Any]] = []
         for raw in manifest["entries"]:
@@ -357,9 +364,12 @@ def inspect_backup_source(
     elif src.is_file() and src.suffix.lower() == ".zip":
         with zipfile.ZipFile(src, "r") as zf:
             member_map = _validate_zip_members(zf)
-            if "manifest.json" not in member_map:
+            manifest_info = member_map.get("manifest.json")
+            if manifest_info is None:
                 raise ValueError("该压缩包缺少 manifest.json，不是有效的数据库备份包")
-            manifest = _validate_manifest_header(json.loads(zf.read("manifest.json").decode("utf-8")))
+            if manifest_info.file_size > MAX_MANIFEST_JSON_BYTES:
+                raise ValueError("压缩包内的 manifest.json 超过安全大小上限")
+            manifest = _validate_manifest_header(json.loads(zf.read(manifest_info).decode("utf-8")))
             preview_entries = []
             for raw in manifest["entries"]:
                 if not isinstance(raw, dict):

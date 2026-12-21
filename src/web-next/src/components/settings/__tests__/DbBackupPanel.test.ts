@@ -330,4 +330,41 @@ describe('DbBackupPanel 数据库备份与恢复面板', () => {
     await flushPromises()
     expect(mockDeleteBackup).toHaveBeenCalledWith(sampleHistory[0].path)
   })
+
+  it('WS 终态早于 HTTP 响应返回时不会被滞后的 running 快照覆盖', async () => {
+    mockStartExport.mockImplementation(async () => {
+      registeredEventCb?.('db_backup_event', {
+        job_id: 'fast_1',
+        kind: 'export',
+        status: 'success',
+        progress: 100,
+        message: '导出完成，共备份 1 个数据库',
+        processed_bytes: 52 * 1024 ** 2,
+        total_bytes: 52 * 1024 ** 2,
+        output_path: 'F:\\NCBI blast\\storage\\db_backups\\fast_1',
+      })
+      return {
+        success: true,
+        job_id: 'fast_1',
+        job: {
+          job_id: 'fast_1',
+          kind: 'export',
+          status: 'running',
+          progress: 5,
+          message: '正在准备任务...',
+        },
+      }
+    })
+
+    const DbBackupPanel = (await import('../DbBackupPanel.vue')).default
+    const wrapper = mount(DbBackupPanel)
+    await flushPromises()
+
+    await wrapper.find('[data-testid="quick-export-strain"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('已完成')
+    expect(wrapper.text()).toContain('导出完成，共备份 1 个数据库')
+    expect(wrapper.find('[data-testid="cancel-backup-job"]').exists()).toBe(false)
+  })
 })

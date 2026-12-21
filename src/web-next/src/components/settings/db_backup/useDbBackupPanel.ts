@@ -142,13 +142,23 @@ export function useDbBackupPanel() {
     }
   }
 
+  function applyStartedJob(job: DbBackupJobSnapshot) {
+    const existing = currentJob.value
+    if (existing && existing.job_id === job.job_id && existing.status !== 'running') {
+      return
+    }
+    currentJob.value = { ...job }
+    ensurePolling()
+  }
+
   function handleJobUpdate(nextJob: DbBackupJobSnapshot) {
     const prevStatus = currentJob.value?.status
+    const awaitingStart = submittingExport.value || submittingRestore.value
     currentJob.value = { ...nextJob }
     if (nextJob.status !== 'running') {
       cancelling.value = false
       stopPolling()
-      if (prevStatus === 'running') {
+      if (prevStatus === 'running' || awaitingStart) {
         if (nextJob.status === 'success') {
           appStore.showNotification(nextJob.message || '操作已完成', 'success')
           void loadHistory()
@@ -286,9 +296,10 @@ export function useDbBackupPanel() {
         note: exportNote.value.trim(),
       })
       if (res?.job) {
-        currentJob.value = res.job
-        ensurePolling()
-        appStore.showNotification('已启动数据库导出任务', 'info')
+        applyStartedJob(res.job)
+        if (currentJob.value?.status === 'running') {
+          appStore.showNotification('已启动数据库导出任务', 'info')
+        }
       }
     } catch (err) {
       appStore.showNotification(err instanceof Error ? err.message : '启动导出失败', 'error')
@@ -407,9 +418,10 @@ export function useDbBackupPanel() {
         rewrite_abs_paths: rewriteAbsPaths.value,
       })
       if (res?.job) {
-        currentJob.value = res.job
-        ensurePolling()
-        appStore.showNotification('已启动数据库恢复任务', 'info')
+        applyStartedJob(res.job)
+        if (currentJob.value?.status === 'running') {
+          appStore.showNotification('已启动数据库恢复任务', 'info')
+        }
       }
     } catch (err) {
       appStore.showNotification(err instanceof Error ? err.message : '启动恢复失败', 'error')

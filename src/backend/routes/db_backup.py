@@ -175,7 +175,10 @@ async def download_backup_archive(job_id: str, request: Request):
 @router.post("/open-dir")
 async def open_backup_directory(req: DbOpenDirRequest, request: Request):
     ensure_loopback_request(request, action_label="打开本地备份目录")
-    target = Path(req.target_path or "").expanduser()
+    raw_target = (req.target_path or "").strip()
+    if not raw_target:
+        raise HTTPException(status_code=400, detail="请提供有效的目录或文件路径")
+    target = Path(raw_target).expanduser()
     try:
         if target.is_file():
             open_local_folder_safe(target.parent, select_file=target)
