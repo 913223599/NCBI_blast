@@ -41,7 +41,7 @@ class TestPanGenomicsEngine(unittest.TestCase):
                     "sample_name": "Phage_Alpha",
                     "features": [
                         {"id": "A1", "locus_tag": "A_001", "feature_type": "CDS", "product": "major capsid protein", "category": "Structural", "translation": "MKLLVAGSTAL", "start": 1, "end": 300, "strand": "+"},
-                        {"id": "A2", "locus_tag": "A_002", "feature_type": "CDS", "product": "tail fiber protein", "category": "Structural", "translation": "MAASTTFIBERAAAA", "start": 301, "end": 900, "strand": "+"},
+                        {"id": "A2", "locus_tag": "A_002", "feature_type": "CDS", "product": "tail fiber protein", "category": "Structural", "translation": "MAASTTFIBERAAAAGVKLNPDQTAYVSLRGQNVTVEWKPAGTSFGDLIYRVNGQTWTSTQAVAGNLSVTGGTYAVTVRNAGTPSTFRLVSDGQTVTSANPAVTGNLTVTGGTYAVTVRNAG", "start": 301, "end": 900, "strand": "+"},
                         {"id": "A3", "locus_tag": "A_003", "feature_type": "CDS", "product": "endolysin", "category": "Lysis", "translation": "MKKLYSISENAAAA", "start": 901, "end": 1500, "strand": "+"},
                         {"id": "A4", "locus_tag": "A_004", "feature_type": "CDS", "product": "anti-CRISPR protein AcrIF1", "category": "Defense & Host Interaction", "translation": "MACRIFAAA", "start": 1501, "end": 1800, "strand": "+"},
                         {"id": "A5", "locus_tag": "A_005", "feature_type": "tRNA", "product": "tRNA-Arg(AGA)", "category": "Other Functional", "start": 1801, "end": 1875, "strand": "+"}
@@ -58,7 +58,7 @@ class TestPanGenomicsEngine(unittest.TestCase):
                     "sample_name": "Phage_Beta",
                     "features": [
                         {"id": "B1", "locus_tag": "B_001", "feature_type": "CDS", "product": "major capsid protein", "category": "Structural", "translation": "MKLLVAGSTAL", "start": 1, "end": 300, "strand": "+"},
-                        {"id": "B2", "locus_tag": "B_002", "feature_type": "CDS", "product": "tail fiber protein", "category": "Structural", "translation": "MAASTTFIBERBBBB", "start": 301, "end": 900, "strand": "+"},
+                        {"id": "B2", "locus_tag": "B_002", "feature_type": "CDS", "product": "tail fiber protein", "category": "Structural", "translation": "MAASTTFIBERBBBBGVKLNPDQTAYVSLRGQNVTVEWKPAGTSFGDLIYRVNGQTWTSTQAVAGNLSVTGGTYAVTVRNAGTPSTFRLVSDGQTVTSANPAVTGNLTVTGGTYAVTVRNAG", "start": 301, "end": 900, "strand": "+"},
                         {"id": "B3", "locus_tag": "B_003", "feature_type": "CDS", "product": "endolysin", "category": "Lysis", "translation": "MKKLYSISENBBBB", "start": 901, "end": 1500, "strand": "+"},
                         {"id": "B4", "locus_tag": "B_004", "feature_type": "CDS", "product": "tyrosine integrase", "category": "Replication & Repair", "translation": "MINTEGRASEBBB", "start": 1501, "end": 2200, "strand": "+"}
                     ],
@@ -70,7 +70,7 @@ class TestPanGenomicsEngine(unittest.TestCase):
                     "sample_name": "Phage_Gamma",
                     "features": [
                         {"id": "C1", "locus_tag": "C_001", "feature_type": "CDS", "product": "major capsid protein", "category": "Structural", "translation": "MKLLVAGSTAL", "start": 1, "end": 300, "strand": "+"},
-                        {"id": "C2", "locus_tag": "C_002", "feature_type": "CDS", "product": "tail spike protein", "category": "Structural", "translation": "MSPIKECCCC", "start": 301, "end": 900, "strand": "+"},
+                        {"id": "C2", "locus_tag": "C_002", "feature_type": "CDS", "product": "tail spike protein", "category": "Structural", "translation": "MSPIKECCCCYWDFRHKLMNPQSTVWEIRFGHKDYLNMQCPARTVEWLYHNGKQDPSFRTIVMCWAKLDNQEGHPYRTKSLMDFWCVHQENAGPTKRSYDLWMVHCFKQIGPNERATSMDVWKL", "start": 301, "end": 900, "strand": "+"},
                         {"id": "C3", "locus_tag": "C_003", "feature_type": "CDS", "product": "ribonucleotide reductase", "category": "Metabolism & AMG", "translation": "MNRDAACCCC", "start": 901, "end": 1800, "strand": "+"}
                     ],
                     "safety_audit": None

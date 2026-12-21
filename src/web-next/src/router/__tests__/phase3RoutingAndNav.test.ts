@@ -141,7 +141,7 @@ describe('Phase 3 Wave 3B 嵌套路由、科研阶段导航、枢纽收敛与任
     await router.push('/analysis?tool=phage_discovery')
     expect(router.currentRoute.value.path).toBe('/analysis')
     expect(router.currentRoute.value.query.tool).toBe('phage_discovery')
-  })
+  }, 15000)
 
   it('2. 三个 Hub 视图应双向同步路由与 activeTool、激活态展示瘦身操作栏且支持无路由回退', async () => {
     const router = createRouter({
@@ -399,10 +399,11 @@ describe('Phase 3 Wave 3B 嵌套路由、科研阶段导航、枢纽收敛与任
     await clearBtn!.trigger('click')
     expect(drawerW.findAll('.task-card')).toHaveLength(1)
 
-    // 一键跳转对应工作台并关闭抽屉
+    // 一键跳转对应工作台并关闭抽屉（目标路由为懒加载，并发测试下等待跳转完成）
     await drawerW.find('button.task-goto-btn').trigger('click')
-    await flushPromises()
-    expect(router.currentRoute.value.path).toBe('/sequence/blast')
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.path).toBe('/sequence/blast')
+    }, { timeout: 10000 })
     expect(taskCenter.drawerOpen).toBe(false)
 
     // CommandPaletteDialog 聚合 15 个二级子工具与活跃任务
@@ -425,5 +426,5 @@ describe('Phase 3 Wave 3B 嵌套路由、科研阶段导航、枢纽收敛与任
     headerW.unmount()
     drawerW.unmount()
     paletteW.unmount()
-  })
+  }, 15000)
 })

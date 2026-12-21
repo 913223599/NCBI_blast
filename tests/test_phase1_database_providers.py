@@ -448,8 +448,12 @@ def test_fetch_phagescope_url_guard_and_exec_command(tmp_path: Path) -> None:
 
     fake_bin = tmp_path / "makeblastdb.exe"
     fake_bin.write_text("stub", encoding="utf-8")
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    fake_faa = tmp_path / "phagescope_all.faa"
+    fake_faa.write_text(">P1\nMKLLVAGSTAL\n", encoding="utf-8")
     with patch.object(ToolConfig, "resolve_bio_tool", return_value=fake_bin):
-        cmd, cwd = updater._build_makeblastdb_command()
+        cmd, cwd = updater._build_makeblastdb_command(staging_dir, in_fasta=fake_faa)
         assert Path(cmd[0]).resolve() == fake_bin.resolve()
         assert "-dbtype" in cmd and "prot" in cmd
         assert cwd is not None
@@ -460,17 +464,27 @@ def test_fetch_phagescope_url_guard_and_exec_command(tmp_path: Path) -> None:
         patch.object(fp.WSLManager, "get_best_distro", return_value="Debian"),
         patch.object(fp.WSLManager, "ensure_project_link"),
     ):
-        cmd_wsl, cwd_wsl = updater._build_makeblastdb_command()
+        cmd_wsl, cwd_wsl = updater._build_makeblastdb_command(staging_dir, in_fasta=fake_faa)
         assert cmd_wsl[:4] == ["wsl", "-d", "Debian", "makeblastdb"]
         assert cwd_wsl is None
 
     fake_proc = AsyncMock()
     fake_proc.communicate = AsyncMock(return_value=(b"", b""))
     fake_proc.returncode = 0
+
+    async def _fake_exec(*cmd: str, cwd: str | None = None, **kwargs: Any) -> AsyncMock:
+        if cwd:
+            Path(cwd, f"{updater.db_name}.pin").write_bytes(b"idx")
+        return fake_proc
+
+    updater.db_dir = tmp_path / "db"
+    updater.db_dir.mkdir(parents=True, exist_ok=True)
+    updater.target_fasta = fake_faa
     with (
         patch.object(ToolConfig, "resolve_bio_tool", return_value=fake_bin),
-        patch("asyncio.create_subprocess_exec", return_value=fake_proc) as mock_exec,
+        patch("asyncio.create_subprocess_exec", side_effect=_fake_exec) as mock_exec,
     ):
         assert asyncio.run(updater.build_blastdb()) is True
         mock_exec.assert_called_once()
+        assert (updater.db_dir / f"{updater.db_name}.pin").is_file()
 

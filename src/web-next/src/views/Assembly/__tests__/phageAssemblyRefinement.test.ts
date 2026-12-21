@@ -16,9 +16,15 @@ vi.mock('../../../locales', () => ({
 }))
 
 vi.mock('../../../bridge', () => ({
+  API_BASE: 'http://127.0.0.1:8765',
+  apiGet: vi.fn().mockResolvedValue({}),
+  apiPost: vi.fn().mockResolvedValue({}),
+  getClientId: () => 'test-client-asm-w41',
+  onEvent: () => () => {},
   getBridge: () => ({
     request_file_load: vi.fn().mockResolvedValue([]),
     upload_file: vi.fn().mockResolvedValue({ success: true, path: 'tmp/host.fasta' }),
+    listAnalysisLinks: vi.fn().mockResolvedValue({ success: true, links: [] }),
   }),
 }))
 

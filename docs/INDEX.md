@@ -122,6 +122,7 @@ docs/
 - [troubleshooting/electron_renderer_sandbox_low_integrity_fix.md](troubleshooting/electron_renderer_sandbox_low_integrity_fix.md) — Electron 35 渲染进程沙盒崩溃（0x80000003）与端口探测误报排查修复记录
 - [troubleshooting/matching_tencent_docs_sync_fix_record.md](troubleshooting/matching_tencent_docs_sync_fix_record.md) — 腾讯文档配型谱推送核验、拉取截断与双机差异诊断修复记录
 - [troubleshooting/studio_large_png_compositor_fix_record.md](troubleshooting/studio_large_png_compositor_fix_record.md) — 科研绘图工坊超大图渲染异常与合成层崩溃修复记录
+- [troubleshooting/ci_114_regression_fixes_record.md](troubleshooting/ci_114_regression_fixes_record.md) — CI #114 前后端回归测试失败排查与修复记录
 
 ## 5. 历史专项归档 (`archive/`)
 

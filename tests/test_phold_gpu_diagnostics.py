@@ -100,7 +100,26 @@ def test_format_gpu_probe_notice_variants() -> None:
 
 def test_complement_from_gbk_gpu_probe_cleanup_and_log_detection(tmp_path: Path) -> None:
     gbk_path = tmp_path / "in.gbk"
-    gbk_path.write_text("LOCUS       c1 100 bp DNA linear\n//\n", encoding="utf-8")
+    seq_nt = ("atg" + "gct" * 28 + "taa")
+    aa_seq = "M" + "A" * 28
+    gbk_path.write_text(
+        "\n".join(
+            [
+                f"LOCUS       c1                       {len(seq_nt)} bp    DNA     linear   PHG 01-JAN-2026",
+                "FEATURES             Location/Qualifiers",
+                "     CDS             1..90",
+                '                     /locus_tag="CDS_1"',
+                '                     /product="hypothetical protein"',
+                f'                     /translation="{aa_seq}"',
+                "ORIGIN",
+                f"        1 {seq_nt[:60]}",
+                f"       61 {seq_nt[60:]}",
+                "//",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
     work_dir = tmp_path / "work"
     work_dir.mkdir()
 
@@ -178,10 +197,15 @@ def test_complement_from_gbk_gpu_probe_cleanup_and_log_detection(tmp_path: Path)
         ),
         patch("src.assembly.env.wsl_manager.WSLManager.to_wsl_path", side_effect=lambda p: p),
         patch("src.workbench.models.tool_config.ToolConfig.get_db_dir", return_value=tmp_path),
+        patch(
+            "src.analysis.annotation.engines.phold_engine.predict_with_resident_worker",
+            return_value=(False, "test skip warm worker", False),
+        ),
+        patch("src.analysis.annotation.engines.phold_engine.release_phold_gpu_worker"),
     ):
-        updated = asyncio.run(engine.complement_from_gbk(features, gbk_path, work_dir, 4, on_progress=on_progress))
+        with pytest.raises(RuntimeError, match="Phold 执行失败且未产出 phold.gbk"):
+            asyncio.run(engine.complement_from_gbk(features, gbk_path, work_dir, 4, on_progress=on_progress))
 
-    assert updated == 0
     assert events == ["cleanup", "run_command", "cleanup"]
     assert any("fix_phold_gpu_wsl.ps1" in m for _, m, _ in progress_msgs)
     assert any("Using device: cuda:0" in m for _, m, _ in progress_msgs)

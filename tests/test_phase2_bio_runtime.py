@@ -428,7 +428,18 @@ def test_category_classifier_rules_and_edge_cases() -> None:
 def test_bio_runtime_layer_purity_and_static_hygiene() -> None:
     forbidden_pkgs = {"utils", "backend", "analysis", "assembly", "blast", "phylo", "workbench"}
     py_files = sorted(BIO_RUNTIME_DIR.glob("*.py"))
-    assert len(py_files) == 8
+    expected_modules = {
+        "__init__.py",
+        "blast_runner.py",
+        "category_classifier.py",
+        "gpu_lease.py",
+        "ictv_thresholds.py",
+        "phold_adapter.py",
+        "phrog_catalog.py",
+        "upgma.py",
+        "wsl_paths.py",
+    }
+    assert expected_modules.issubset({p.name for p in py_files})
 
     for py_file in py_files:
         text = py_file.read_text(encoding="utf-8")

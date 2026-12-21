@@ -48,7 +48,9 @@ def _make_sample_features(sample_id: str, sample_name: str, extra_gene: str) -> 
                 "feature_type": "CDS",
                 "product": "tail fiber protein",
                 "category": "Tail & Host Interaction",
-                "translation": f"MAASTTFIBER{sample_id}AAAA",
+                "translation": (
+                    f"MAASTTFIBER{sample_id}AAAAGVKLNPDQTAYVSLRGQNVTVEWKPAGTSFGDLIYRVNGQTWTSTQAVAGNLSVTGGTYAVTVRNAGTPSTFRLVSDGQTVTSANPAVTGNLTVTGGTYAVTVRNAG"
+                ),
                 "start": 301,
                 "end": 900,
                 "strand": "+",

@@ -339,7 +339,7 @@ describe('CloudDbPanel 4-Tab 模块化云端数据库设置面板', () => {
 
     expect(typeof registeredEventCb).toBe('function')
     wrapper.unmount()
-  })
+  }, 15000)
 
   it('保存时留空密码不清除已存密钥，测试连接展示诊断结果并支持二次确认清空密码', async () => {
     mockGetCloudDbConfigs.mockResolvedValue(createMockProfiles())
