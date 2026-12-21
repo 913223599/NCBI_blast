@@ -54,6 +54,9 @@ npm run verify
 # 1. 构建前端生产静态包
 npm run build
 
+# 1.5 构建内置 NGCS C++20 短读长核心（默认跨机兼容 x86-64-v2，输出至 tools/runtime/ngcs/ 并随 extraResources 打包）
+npm run build:ngcs
+
 # 2. 使用 electron-builder（自动读取 version.json）打包 Windows 安装包与便携版
 cd electron-shell
 npx electron-builder --config electron-builder.config.js --dir   # 仅验证目录装配

@@ -82,6 +82,7 @@ def heal_auxiliary_binaries(project_root: Path):
     """自愈附属二进制计算工具（sra-tools DLL、FastTree、muscle、mafft、iqtree、mb、vendor/ete4）"""
     try:
         from src.utils.bio_tools_healer import (
+            heal_ngcs_native_engine,
             heal_phylogeny_and_alignment_binaries,
             heal_sra_tools_dlls,
             heal_vendor_ete4_binding,
@@ -104,6 +105,12 @@ def heal_auxiliary_binaries(project_root: Path):
             print(f"[自愈] {act}")
         for warn in bio_res.get("warnings", []):
             print(f"[警告] {warn}")
+
+        ngcs_res = heal_ngcs_native_engine(project_root, auto_build=True)
+        for act in ngcs_res.get("actions", []):
+            print(f"[自愈] {act}")
+        for warn in ngcs_res.get("warnings", []):
+            print(f"[提示] {warn}")
     except Exception as exc:
         print(f"[警告] 附属生信工具自愈检查异常: {exc}")
 
@@ -432,7 +439,7 @@ def main(argv: Optional[list[str]] = None):
             print("       原因: 该包在 Windows 上无预编译 wheel，或当前源暂未匹配对应 ABI。")
             print("       说明: 程序未直接调用该包，环境自愈继续执行，不影响启动。")
             if "edlib" in still_missing:
-                print("       影响: NGCS 组装引擎会退化为近似兜底比对, consensus/polishing 结果不可信。")
+                print("       影响: NGCS 将自动回退至 Biopython PairwiseAligner 计算真实编辑距离（精度保持，但比对速度略慢）。")
             print("       如需启用本地编译安装: https://visualstudio.microsoft.com/visual-cpp-build-tools/")
         else:
             print("[信息] 可选依赖已全部补齐成功。")

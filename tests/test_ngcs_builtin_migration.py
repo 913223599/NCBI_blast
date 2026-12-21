@@ -399,3 +399,253 @@ def test_p1_pipeline_and_bidirected_importable_without_removed_modules() -> None
                     if any(mod_name in alias.name for mod_name in removed):
                         bad_refs.append(f"{py_file.relative_to(ngcs_root)}:{node.lineno} -> {alias.name}")
     assert not bad_refs, f"检测到对已剔除模块的残留引用: {bad_refs}"
+
+
+# ---------------------------------------------------------------------------
+# 4. 跨版本平滑升级兼容性回归
+# ---------------------------------------------------------------------------
+
+def test_build_ngcs_native_defaults_to_portable_arch_and_supports_native_win_static(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    repo_root = str(path_resolver.PROJECT_ROOT)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
+    from scripts import build_ngcs_native as bnn
+
+    portable_flags = bnn._build_compile_flags(
+        opt_flag="-O3",
+        native_arch=False,
+        native_win=False,
+        use_static=False,
+        arch_machine="x86_64",
+    )
+    assert "-march=x86-64-v2" in portable_flags
+    assert "-mtune=generic" in portable_flags
+    assert "-march=native" not in portable_flags
+
+    native_flags = bnn._build_compile_flags(
+        opt_flag="-O3",
+        native_arch=True,
+        native_win=False,
+        use_static=False,
+        arch_machine="x86_64",
+    )
+    assert "-march=native" in native_flags
+
+    arm_flags = bnn._build_compile_flags(
+        opt_flag="-O3",
+        native_arch=False,
+        native_win=False,
+        use_static=False,
+        arch_machine="aarch64",
+    )
+    assert "-march=x86-64-v2" not in arm_flags
+
+    static_flags = bnn._build_compile_flags(
+        opt_flag="-O3",
+        native_arch=False,
+        native_win=True,
+        use_static=True,
+        arch_machine="AMD64",
+    )
+    assert "-static" in static_flags
+    assert "-static-libgcc" in static_flags
+    assert "-static-libstdc++" in static_flags
+
+    src_file = tmp_path / "ngcs_unitig_engine.cpp"
+    src_file.write_text("int main() { return 0; }\n", encoding="utf-8")
+    out_file = tmp_path / "out" / "ngcs_cxx_engine.exe"
+    recorded_cmds: List[List[str]] = []
+
+    def _fake_compile_run(cmd: List[str], **_kwargs: object) -> SimpleNamespace:
+        recorded_cmds.append(list(cmd))
+        if len(recorded_cmds) == 1:
+            return SimpleNamespace(returncode=1, stdout="", stderr="cannot find -lz static")
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(b"MZ")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(bnn.subprocess, "run", _fake_compile_run)
+    bnn._compile_target(
+        ["g++"],
+        use_wsl=False,
+        src_file=src_file,
+        out_file=out_file,
+        opt_flag="-O3",
+        native_arch=False,
+        native_win=True,
+        use_static=True,
+    )
+    assert len(recorded_cmds) == 2
+    assert "-static" in recorded_cmds[0]
+    assert "-static" not in recorded_cmds[1]
+    assert "-static-libgcc" not in recorded_cmds[1]
+    assert "-static-libstdc++" not in recorded_cmds[1]
+
+
+def test_heal_ngcs_native_engine_up_to_date_readonly_and_autobuild(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import os
+    from types import SimpleNamespace
+
+    from src.utils import bio_tools_healer as bth
+
+    # 场景 A：无源码目录
+    empty_root = tmp_path / "empty"
+    empty_root.mkdir()
+    res_empty = bth.heal_ngcs_native_engine(empty_root, auto_build=True)
+    assert res_empty["present"] is False
+    assert res_empty["ready"] is False
+
+    # 准备源码与构建脚本
+    proj = tmp_path / "proj"
+    native_dir = proj / "src" / "assembly" / "ngcs" / "native"
+    native_dir.mkdir(parents=True)
+    for fname in ("ngcs_unitig_engine.cpp", "compact_kmer_v2.hpp", "compact_dbg_v2.hpp"):
+        (native_dir / fname).write_text("// src\n", encoding="utf-8")
+    scripts_dir = proj / "scripts"
+    scripts_dir.mkdir(parents=True)
+    build_script = scripts_dir / "build_ngcs_native.py"
+    build_script.write_text("# stub\n", encoding="utf-8")
+
+    runtime_dir = proj / "tools" / "runtime" / "ngcs"
+    runtime_dir.mkdir(parents=True)
+    bin_name = "ngcs_cxx_engine.exe" if os.name == "nt" else "ngcs_cxx_engine"
+    bin_path = runtime_dir / bin_name
+
+    # 场景 B：产物存在且不旧于源码 -> 零子进程开销
+    bin_path.write_bytes(b"MZstub" if os.name == "nt" else b"\x7fELFstub")
+    future_ts = max((native_dir / f).stat().st_mtime for f in ("ngcs_unitig_engine.cpp", "compact_kmer_v2.hpp", "compact_dbg_v2.hpp")) + 10.0
+    os.utime(bin_path, (future_ts, future_ts))
+
+    def _fail_if_called(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("产物已是最新时不应触发 subprocess.run")
+
+    monkeypatch.setattr(bth.subprocess, "run", _fail_if_called)
+    res_ok = bth.heal_ngcs_native_engine(proj, auto_build=True)
+    assert res_ok["present"] is True
+    assert res_ok["ready"] is True
+    assert res_ok["actions"] == []
+
+    # 场景 C：二进制缺失且 auto_build=False -> 只读告警
+    bin_path.unlink()
+    res_ro = bth.heal_ngcs_native_engine(proj, auto_build=False)
+    assert res_ro["present"] is True
+    assert res_ro["ready"] is False
+    assert any("build_ngcs_native.py" in w for w in res_ro["warnings"])
+
+    # 场景 D：二进制缺失且 auto_build=True -> 触发构建成功
+    calls: List[Tuple[List[str], Dict[str, object]]] = []
+
+    def _fake_build_ok(cmd: List[str], **kwargs: object) -> SimpleNamespace:
+        calls.append((list(cmd), dict(kwargs)))
+        bin_path.write_bytes(b"MZbuilt" if os.name == "nt" else b"\x7fELFbuilt")
+        ts = max((native_dir / f).stat().st_mtime for f in ("ngcs_unitig_engine.cpp", "compact_kmer_v2.hpp", "compact_dbg_v2.hpp")) + 20.0
+        os.utime(bin_path, (ts, ts))
+        return SimpleNamespace(returncode=0, stdout="[BUILD OK]\n", stderr="")
+
+    monkeypatch.setattr(bth.subprocess, "run", _fake_build_ok)
+    res_built = bth.heal_ngcs_native_engine(proj, auto_build=True, timeout=90)
+    assert res_built["present"] is True
+    assert res_built["ready"] is True
+    assert len(res_built["actions"]) >= 1
+    assert len(calls) == 1
+    assert calls[0][1].get("timeout") == 90
+    assert calls[0][1].get("encoding") == "utf-8"
+
+    # 场景 E：二进制缺失且 auto_build=True -> 构建失败仅告警不抛异常
+    bin_path.unlink()
+
+    def _fake_build_fail(_cmd: List[str], **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(returncode=1, stdout="", stderr="g++ not found")
+
+    monkeypatch.setattr(bth.subprocess, "run", _fake_build_fail)
+    res_fail = bth.heal_ngcs_native_engine(proj, auto_build=True)
+    assert res_fail["present"] is True
+    assert res_fail["ready"] is False
+    assert any("Python" in w for w in res_fail["warnings"])
+
+
+def test_wsl_probe_and_setup_scripts_include_racon_and_zlib(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from src.assembly.env.dependency_manager import DependencyManager
+    from src.assembly.env.wsl_manager import WSLManager
+    from src.utils import bio_tools_healer as bth
+
+    probed_cmds: List[str] = []
+
+    def _fake_run(cmd: List[str], **_kwargs: object) -> SimpleNamespace:
+        if cmd[:3] == ["wsl", "-l", "-q"]:
+            return SimpleNamespace(returncode=0, stdout="Ubuntu\r\n".encode("utf-16-le"))
+        probed_cmds.append(" ".join(cmd))
+        return SimpleNamespace(returncode=0, stdout="minimap2=1\nracon=1\nfastp=1\n")
+
+    monkeypatch.setattr(bth.shutil, "which", lambda name: "C:\\Windows\\System32\\wsl.exe" if name == "wsl" else None)
+    monkeypatch.setattr(bth.subprocess, "run", _fake_run)
+    cap = bth.inspect_wsl_and_gpu_capabilities()
+    assert cap["wsl_available"] is True
+    assert any("racon" in c and "minimap2" in c for c in probed_cmds)
+    assert cap["wsl_tools"].get("racon") is True
+
+    monkeypatch.setattr(WSLManager, "is_available", classmethod(lambda _cls: False))
+    dm = DependencyManager()
+    assert "racon" in dm.tools
+
+    setup_sh = (path_resolver.PROJECT_ROOT / "scripts" / "setup_assembly_env.sh").read_text(encoding="utf-8")
+    assert "zlib1g-dev" in setup_sh
+    assert "racon" in setup_sh
+    tools_line = next((line for line in setup_sh.splitlines() if line.strip().startswith("TOOLS=(")), "")
+    assert "racon" in tools_line
+
+
+def test_assembler_step_logs_engine_source_builtin_vs_external(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from src.assembly.core.base import PipelineContext
+
+    ctx = PipelineContext("task_log_src", tmp_path, {})
+    step = AssemblerStep(ctx)
+
+    # 1. 内置入口 + 原生核心存在
+    fake_bin = tmp_path / "ngcs_cxx_engine"
+    fake_bin.write_bytes(b"stub")
+    with patch("src.assembly.steps.assembler.resolve_ngcs_native_binary", return_value=fake_bin):
+        with caplog.at_level(logging.INFO, logger="Assembly.AssemblerStep"):
+            caplog.clear()
+            step._log_ngcs_engine_source(path_resolver.BUILTIN_NGCS_CLI)
+    assert any("项目内置" in r.message and r.levelno == logging.INFO for r in caplog.records)
+    assert any("已就绪" in r.message for r in caplog.records)
+
+    # 2. 内置入口 + 原生核心缺失
+    with patch("src.assembly.steps.assembler.resolve_ngcs_native_binary", return_value=None):
+        with caplog.at_level(logging.INFO, logger="Assembly.AssemblerStep"):
+            caplog.clear()
+            step._log_ngcs_engine_source(path_resolver.BUILTIN_NGCS_CLI)
+    assert any("build_ngcs_native.py" in r.message for r in caplog.records)
+
+    # 3. 外部覆写路径 -> WARNING
+    ext_cli = tmp_path / "external_ngcs" / "ngcs" / "cli.py"
+    ext_cli.parent.mkdir(parents=True)
+    ext_cli.write_text("# ext\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="Assembly.AssemblerStep"):
+        caplog.clear()
+        step._log_ngcs_engine_source(ext_cli)
+    assert any(
+        r.levelno == logging.WARNING and "外部覆写路径" in r.message and "NGCS_ROOT" in r.message
+        for r in caplog.records
+    )
+

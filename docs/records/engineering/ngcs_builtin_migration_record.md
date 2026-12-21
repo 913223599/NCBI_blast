@@ -59,3 +59,12 @@
 | Hybrid | 45.57s（基准 48.76s） | 2 | 100.000% | 1.000 | 1,000,000 | 0 | 0.00 | 0.00 | 0.00 | 2/2 |
 
 注：首次混合并发验收期间（与 `pytest -m offline` 并行抢占 CPU），SR 子进程曾偶发回退至纯 Python 引擎（耗时 224.05s、8 contigs、NGA50 186,195、Misasm 0）；空载独立复测（含默认 QC、`--no-qc` 及直调 `ngcs_cxx_engine` 三次）均稳定命中 `NGCSSrAssembler_NativeCXX20_v2_BidirectedUnitig`，核心指标与原外置优化基准完全一致。
+
+## 5. 跨版本平滑升级兼容性补全
+
+针对老用户从旧版本更新至 `v2.7.122+` 时的 4 项缺口完成补全：
+
+1. **启动自愈自动构建 C++20 短读长核心**：在 `src/utils/bio_tools_healer.py` 新增 `heal_ngcs_native_engine()`（通过子进程调用 `scripts/build_ngcs_native.py`，禁 `src/` 反向导入 `scripts/`），接入 `src/utils/verify_and_install_deps.py`（自动按需构建、失败仅提示不阻塞启动）与 `src/utils/environment_checker.py`（只读状态诊断）；同步修正缺失 `edlib` 的旧告警文案。
+2. **WSL 生信工具链补齐 `racon` 与 `zlib1g-dev`**：更新 `scripts/setup_assembly_env.sh`（`SYSTEM_DEPS` 补充 `zlib1g-dev`，新增 `racon` 幂等安装与 `TOOLS` 汇总）、`src/assembly/env/dependency_manager.py`（`self.tools` 与 apt 兜底补充 `racon` / `zlib1g-dev`，顺带复用 `WSLManager.get_best_distro()` 与 `win_no_window_flags()`）及 `bio_tools_healer.inspect_wsl_and_gpu_capabilities()` 探测清单。
+3. **跨机兼容编译与静态链接选项**：`scripts/build_ngcs_native.py` 默认改为 `-march=x86-64-v2 -mtune=generic`（可选 `--native-arch` 启用 `-march=native`）；`--native-win` 默认尝试静态链接单文件 `.exe`（失败自动回退动态链接，亦可通过 `--no-static` 关闭）；根目录 `package.json` 新增 `build:ngcs` 脚本并同步 `docs/RELEASE_CHECKLIST.md`。
+4. **引擎来源与核心状态显式日志**：`AssemblerStep._log_ngcs_engine_source()` 在启动组装时明确打印项目内置路径及 C++20 核心状态；若命中 `NGCS_ROOT` / `NGCS_CLI_PATH` / `config.json` 外部覆写路径则输出 WARNING 并提示切换方法。

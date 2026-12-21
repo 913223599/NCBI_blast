@@ -57,7 +57,7 @@ export DEBIAN_FRONTEND=noninteractive
 # ─── 1. 系统级依赖 ───────────────────────────────────────
 echo "─── [1/8] 系统级依赖 ───"
 SYSTEM_DEPS=(
-    python3-pip cmake g++ libomp-dev
+    python3-pip cmake g++ libomp-dev zlib1g-dev
     mummer hmmer prodigal aragorn mash
     samtools minimap2 bwa seqtk
     libgl1 libfontconfig1
@@ -101,6 +101,17 @@ if ! check_cmd fastp; then
         pip3 install fastp --break-system-packages 2>/dev/null || true
     }
     check_cmd fastp || fail "fastp 安装失败，请手动安装"
+fi
+
+# racon (NGCS ONT 与 Hybrid 一致性抛光/补洞核心依赖)
+if ! check_cmd racon; then
+    warn "正在安装 racon..."
+    apt-get install -y -qq racon 2>/dev/null || {
+        if command -v conda &>/dev/null; then
+            conda install -y -c bioconda racon 2>/dev/null || true
+        fi
+    }
+    check_cmd racon || warn "racon 安装失败（NGCS ONT 抛光与 Hybrid 长间隙补洞将降级跳过）"
 fi
 
 
@@ -330,7 +341,7 @@ echo "════════════════════════�
 echo "  环境部署完成 — 工具状态汇总"
 echo "═══════════════════════════════════════════════════════════"
 
-TOOLS=(fastp minimap2 samtools bwa seqtk kraken2 pharokka.py phold polypolish checkv prokka phispy datasets)
+TOOLS=(fastp minimap2 racon samtools bwa seqtk kraken2 pharokka.py phold polypolish checkv prokka phispy datasets)
 VIBRANT_OK=false
 if command -v VIBRANT_run.py &>/dev/null || command -v vibrant &>/dev/null; then
     VIBRANT_OK=true

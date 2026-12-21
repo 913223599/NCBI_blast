@@ -1,10 +1,11 @@
 {
   "name": "ncbi-blast-root",
-  "version": "2.7.122",
+  "version": "2.7.123",
   "private": true,
   "scripts": {
     "dev": "npm run dev --prefix src/web-next",
     "build": "npm run build --prefix src/web-next",
+    "build:ngcs": "python scripts/build_ngcs_native.py",
     "preview": "npm run preview --prefix src/web-next",
     "test": "npm run test --prefix src/web-next -- --run",
     "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify_all.ps1",

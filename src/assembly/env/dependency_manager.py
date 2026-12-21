@@ -5,6 +5,7 @@ import logging
 import asyncio
 from typing import Dict
 
+from ...core.compat import win_no_window_flags
 from .conda_resolver import CondaResolver
 
 from .wsl_manager import WSLManager
@@ -17,7 +18,7 @@ class DependencyManager:
     """
     def __init__(self):
         self.logger = logging.getLogger("Assembly.Env")
-        self.tools = ["fastp", "unicycler", "flye", "prokka", "minimap2", "samtools", "datasets", "bwa", "polypolish", "checkv", "seqtk", "spades", "flash", "gapfiller", "phispy", "kraken2"]
+        self.tools = ["fastp", "unicycler", "flye", "prokka", "minimap2", "racon", "samtools", "datasets", "bwa", "polypolish", "checkv", "seqtk", "spades", "flash", "gapfiller", "phispy", "kraken2"]
         self.is_wsl = WSLManager.is_available()
 
     def check_tool_installed(self, tool_name: str) -> bool:
@@ -27,9 +28,17 @@ class DependencyManager:
         
         if self.is_wsl:
             try:
-                #  核心修复：显式使用 -u root 检查，防止普通用户 PATH 缺失导致误判
-                cmd = ["wsl", "-d", "Ubuntu", "-u", "root", "which", tool_name]
-                res = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='ignore', timeout=5)
+                # 显式使用 -u root 检查，防止普通用户 PATH 缺失导致误判
+                distro = WSLManager.get_best_distro()
+                cmd = ["wsl", "-d", distro, "-u", "root", "which", tool_name]
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="ignore",
+                    timeout=5,
+                    creationflags=win_no_window_flags(),
+                )
                 return res.returncode == 0
             except Exception as exc:
                 self.logger.debug("探测 WSL 工具 %s 可用性失败: %s", tool_name, exc)
@@ -104,7 +113,7 @@ class DependencyManager:
                 self.logger.warning("WSL 中未找到 Conda，尝试使用 Ubuntu 包管理器 Apt...")
                 #  增强：unset 代理防止网络死循环，并添加 --fix-missing
                 #  增强：使用 bash 执行复合指令 (update && install)
-                apt_cmd = "apt-get update --fix-missing && apt-get install -y --fix-missing fastp prokka unicycler minimap2 samtools flash"
+                apt_cmd = "apt-get update --fix-missing && apt-get install -y --fix-missing fastp prokka unicycler minimap2 racon zlib1g-dev samtools flash"
                 full_apt_cmd = ["wsl", "-d", "Ubuntu", "-u", "root", "bash", "-c", apt_cmd]
                 
                 process = await asyncio.create_subprocess_exec(

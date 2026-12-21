@@ -531,7 +531,7 @@ def inspect_wsl_and_gpu_capabilities() -> Dict[str, Any]:
             if wsl_distros:
                 wsl_available = True
                 target_distro = "Ubuntu" if "Ubuntu" in wsl_distros else wsl_distros[0]
-                probe_list = ["mafft", "fastp", "unicycler", "minimap2", "samtools", "pharokka.py", "phold"]
+                probe_list = ["mafft", "fastp", "unicycler", "minimap2", "racon", "samtools", "pharokka.py", "phold"]
                 shell_cmd = " ; ".join(
                     f"echo {name}=$(which {name} >/dev/null 2>&1 && echo 1 || echo 0)"
                     for name in probe_list
@@ -577,5 +577,148 @@ def inspect_wsl_and_gpu_capabilities() -> Dict[str, Any]:
         "torch_installed": torch_installed,
         "cuda_available": cuda_available,
         "gpu_name": gpu_name,
+    }
+
+
+def _is_elf_binary(path: Path) -> bool:
+    """通过 ELF 魔数判断二进制文件是否为 Linux ELF 产物。"""
+    try:
+        with path.open("rb") as fh:
+            return fh.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def _find_up_to_date_ngcs_binary(project_root: Path, sources: tuple[Path, ...]) -> Optional[Path]:
+    """定位不旧于源码且在当前平台可执行的 NGCS C++20 短读长核心二进制。"""
+    runtime_dir = project_root / "tools" / "runtime" / "ngcs"
+    names = ("ngcs_cxx_engine.exe", "ngcs_cxx_engine") if os.name == "nt" else ("ngcs_cxx_engine",)
+    latest_src_mtime = max(src.stat().st_mtime for src in sources)
+    for fname in names:
+        cand = runtime_dir / fname
+        try:
+            if not cand.is_file() or cand.stat().st_size <= 0:
+                continue
+            if cand.stat().st_mtime < latest_src_mtime:
+                continue
+            if os.name == "nt" and (cand.suffix.lower() != ".exe" or _is_elf_binary(cand)):
+                from ..core.wsl_runtime import wsl_is_available
+
+                if not wsl_is_available():
+                    continue
+            return cand.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def heal_ngcs_native_engine(
+    project_root: Path,
+    *,
+    auto_build: bool = True,
+    timeout: int = 180,
+) -> Dict[str, Any]:
+    """检测内置 NGCS C++20 短读长核心是否就绪；缺失或过期时按需调用构建脚本（失败仅告警不阻塞启动）。"""
+    native_dir = project_root / "src" / "assembly" / "ngcs" / "native"
+    sources = (
+        native_dir / "ngcs_unitig_engine.cpp",
+        native_dir / "compact_kmer_v2.hpp",
+        native_dir / "compact_dbg_v2.hpp",
+    )
+    if not all(src.is_file() for src in sources):
+        return {
+            "present": False,
+            "ready": False,
+            "binary_path": "",
+            "actions": [],
+            "warnings": [],
+        }
+
+    existing = _find_up_to_date_ngcs_binary(project_root, sources)
+    if existing is not None:
+        return {
+            "present": True,
+            "ready": True,
+            "binary_path": str(existing),
+            "actions": [],
+            "warnings": [],
+        }
+
+    actions: List[str] = []
+    warnings: List[str] = []
+    if not auto_build:
+        warnings.append(
+            "未检测到最新的 NGCS C++20 短读长核心（将自动回退内置 Python 引擎；可运行 python scripts/build_ngcs_native.py 启用加速）"
+        )
+        return {
+            "present": True,
+            "ready": False,
+            "binary_path": "",
+            "actions": actions,
+            "warnings": warnings,
+        }
+
+    build_script = project_root / "scripts" / "build_ngcs_native.py"
+    if not build_script.is_file():
+        warnings.append(
+            "未找到 scripts/build_ngcs_native.py，跳过 NGCS C++20 短读长核心构建（短读长将自动回退内置 Python 引擎）"
+        )
+        return {
+            "present": True,
+            "ready": False,
+            "binary_path": "",
+            "actions": actions,
+            "warnings": warnings,
+        }
+
+    win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        res = subprocess.run(
+            [sys.executable, str(build_script)],
+            cwd=str(project_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=win_flags,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        warnings.append(
+            f"自动构建 NGCS C++20 短读长核心异常（不阻塞启动，短读长将回退内置 Python 引擎；"
+            f"可稍后手动运行 python scripts/build_ngcs_native.py）: {exc}"
+        )
+        return {
+            "present": True,
+            "ready": False,
+            "binary_path": "",
+            "actions": actions,
+            "warnings": warnings,
+        }
+
+    if res.returncode == 0:
+        rebuilt = _find_up_to_date_ngcs_binary(project_root, sources)
+        if rebuilt is not None:
+            actions.append(f"已自动构建内置 NGCS C++20 短读长核心: {rebuilt}")
+            return {
+                "present": True,
+                "ready": True,
+                "binary_path": str(rebuilt),
+                "actions": actions,
+                "warnings": warnings,
+            }
+
+    raw_detail = (res.stderr or res.stdout or f"rc={res.returncode}").strip()
+    summary = raw_detail.splitlines()[-1][:200] if raw_detail else f"rc={res.returncode}"
+    warnings.append(
+        f"未完成 NGCS C++20 短读长核心自动构建（不阻塞启动，短读长将回退内置 Python 引擎；"
+        f"可手动运行 python scripts/build_ngcs_native.py）: {summary}"
+    )
+    return {
+        "present": True,
+        "ready": False,
+        "binary_path": "",
+        "actions": actions,
+        "warnings": warnings,
     }
 

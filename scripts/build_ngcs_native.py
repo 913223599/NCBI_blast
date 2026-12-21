@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -77,6 +78,28 @@ def _fmt_path(p: Path, *, use_wsl: bool) -> str:
     return to_wsl_path(str(p)) if use_wsl else str(p.resolve())
 
 
+def _build_compile_flags(
+    *,
+    opt_flag: str,
+    native_arch: bool,
+    native_win: bool,
+    use_static: bool,
+    arch_machine: Optional[str] = None,
+) -> List[str]:
+    """组装跨机兼容或本机特化的 C++20 编译与链接参数。"""
+    flags = ["-std=c++20", opt_flag]
+    if native_arch:
+        flags.append("-march=native")
+    else:
+        machine = (arch_machine if arch_machine is not None else platform.machine() or "").lower()
+        if not machine or machine in ("x86_64", "amd64", "x64"):
+            flags.extend(["-march=x86-64-v2", "-mtune=generic"])
+    flags.extend(["-Wall", "-Wextra", "-fopenmp"])
+    if native_win and use_static:
+        flags.extend(["-static", "-static-libgcc", "-static-libstdc++"])
+    return flags
+
+
 def _compile_target(
     cxx_prefix: List[str],
     *,
@@ -84,16 +107,21 @@ def _compile_target(
     src_file: Path,
     out_file: Path,
     opt_flag: str,
+    native_arch: bool = False,
+    native_win: bool = False,
+    use_static: bool = False,
+    timeout: int = 180,
 ) -> None:
     out_file.parent.mkdir(parents=True, exist_ok=True)
+    flags = _build_compile_flags(
+        opt_flag=opt_flag,
+        native_arch=native_arch,
+        native_win=native_win,
+        use_static=use_static,
+    )
     cmd = [
         *cxx_prefix,
-        "-std=c++20",
-        opt_flag,
-        "-march=native",
-        "-Wall",
-        "-Wextra",
-        "-fopenmp",
+        *flags,
         _fmt_path(src_file, use_wsl=use_wsl),
         "-lz",
         "-o",
@@ -105,14 +133,29 @@ def _compile_target(
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=timeout,
         creationflags=win_no_window_flags(),
     )
+    if res.returncode != 0 and native_win and use_static:
+        print("[WARN] 静态链接失败，自动回退常规动态链接重试...", file=sys.stderr)
+        _compile_target(
+            cxx_prefix,
+            use_wsl=use_wsl,
+            src_file=src_file,
+            out_file=out_file,
+            opt_flag=opt_flag,
+            native_arch=native_arch,
+            native_win=native_win,
+            use_static=False,
+            timeout=timeout,
+        )
+        return
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or "").strip()
         raise RuntimeError(f"编译 {src_file.name} 失败 (rc={res.returncode}):\n{detail}")
 
 
-def _run_cpp_tests(test_bin: Path, *, use_wsl: bool) -> None:
+def _run_cpp_tests(test_bin: Path, *, use_wsl: bool, timeout: int = 120) -> None:
     if use_wsl:
         cmd = ["wsl", "-d", wsl_get_best_distro(), _fmt_path(test_bin, use_wsl=True)]
     else:
@@ -123,6 +166,7 @@ def _run_cpp_tests(test_bin: Path, *, use_wsl: bool) -> None:
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=timeout,
         creationflags=win_no_window_flags(),
     )
     if res.stdout:
@@ -139,11 +183,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--test", action="store_true", help="同步编译并运行 test_unitig_engine.cpp")
     parser.add_argument("--force", action="store_true", help="强制重新编译")
     parser.add_argument("--native-win", action="store_true", help="在 Windows 下使用原生 g++/clang++ 编译 .exe")
+    parser.add_argument("--native-arch", action="store_true", help="使用 -march=native 针对本机微架构特化（默认跨机兼容 x86-64-v2）")
+    parser.add_argument("--no-static", action="store_true", help="在 --native-win 模式下禁用静态链接单文件 .exe")
     args = parser.parse_args(argv)
 
     suffix = ".exe" if (os.name == "nt" and args.native_win) else ""
     main_bin = OUT_DIR / f"ngcs_cxx_engine{suffix}"
     test_bin = OUT_DIR / f"test_unitig_engine{suffix}"
+    use_static = bool(args.native_win and not args.no_static)
+    arch_label = "native" if args.native_arch else "portable x86-64-v2"
 
     if args.check:
         ok = _is_up_to_date(main_bin, (SRC_MAIN, *HEADERS))
@@ -155,16 +203,34 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     cxx_prefix, use_wsl = _detect_compiler(native_win=args.native_win)
     if args.force or not _is_up_to_date(main_bin, (SRC_MAIN, *HEADERS)):
-        print(f"[BUILD] 正在编译 {SRC_MAIN.name} -> {main_bin} (WSL={use_wsl})")
-        _compile_target(cxx_prefix, use_wsl=use_wsl, src_file=SRC_MAIN, out_file=main_bin, opt_flag="-O3")
+        print(f"[BUILD] 正在编译 {SRC_MAIN.name} -> {main_bin} (WSL={use_wsl}, arch={arch_label})")
+        _compile_target(
+            cxx_prefix,
+            use_wsl=use_wsl,
+            src_file=SRC_MAIN,
+            out_file=main_bin,
+            opt_flag="-O3",
+            native_arch=args.native_arch,
+            native_win=args.native_win,
+            use_static=use_static,
+        )
         print(f"[BUILD OK] {main_bin} ({main_bin.stat().st_size} bytes)")
     else:
         print(f"[SKIP] 主引擎产物已是最新: {main_bin}")
 
     if args.test:
         if args.force or not _is_up_to_date(test_bin, (SRC_TEST, *HEADERS)):
-            print(f"[BUILD] 正在编译 {SRC_TEST.name} -> {test_bin} (WSL={use_wsl})")
-            _compile_target(cxx_prefix, use_wsl=use_wsl, src_file=SRC_TEST, out_file=test_bin, opt_flag="-O2")
+            print(f"[BUILD] 正在编译 {SRC_TEST.name} -> {test_bin} (WSL={use_wsl}, arch={arch_label})")
+            _compile_target(
+                cxx_prefix,
+                use_wsl=use_wsl,
+                src_file=SRC_TEST,
+                out_file=test_bin,
+                opt_flag="-O2",
+                native_arch=args.native_arch,
+                native_win=args.native_win,
+                use_static=use_static,
+            )
         print("[TEST] 运行 C++20 单元测试...")
         _run_cpp_tests(test_bin, use_wsl=use_wsl)
 

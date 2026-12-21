@@ -220,6 +220,7 @@ class EnvironmentChecker:
         try:
             from .bio_tools_healer import (
                 detect_and_persist_blast_and_git,
+                heal_ngcs_native_engine,
                 heal_phylogeny_and_alignment_binaries,
                 heal_sra_tools_dlls,
                 heal_vendor_ete4_binding,
@@ -242,6 +243,12 @@ class EnvironmentChecker:
                 self.checks.append("进化树与比对二进制工具就绪 (FastTree, muscle, mafft, iqtree, mb)")
             else:
                 self.warnings.append(f"部分外部生信工具缺失: {', '.join(bio_res.get('missing', []))}")
+
+            ngcs_res = heal_ngcs_native_engine(project_root, auto_build=False)
+            if ngcs_res.get("ready"):
+                self.checks.append("内置 NGCS C++20 短读长核心已就绪")
+            elif ngcs_res.get("present"):
+                self.warnings.extend(ngcs_res.get("warnings", []))
 
             tool_res = detect_and_persist_blast_and_git(project_root, persist=False)
             if tool_res.get("git_ready"):

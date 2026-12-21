@@ -19,7 +19,13 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from ...core.resource_guard import get_safe_cpu_budget
 from ..core.base import BaseAssemblyStep
 from ..utils.file_handler import AssemblyFileHandler
-from ..utils.path_resolver import is_builtin_ngcs_cli, resolve_ngcs_cli, resolve_ngcs_root, resolve_safe_work_dir
+from ..utils.path_resolver import (
+    is_builtin_ngcs_cli,
+    resolve_ngcs_cli,
+    resolve_ngcs_native_binary,
+    resolve_ngcs_root,
+    resolve_safe_work_dir,
+)
 
 logger = logging.getLogger("Assembly.AssemblerStep")
 
@@ -119,6 +125,25 @@ class AssemblerStep(BaseAssemblyStep):
         """动态解析 NGCS CLI 入口路径"""
         custom_path = self.context.config.get("params", {}).get("ngcs_cli_path") or self.context.config.get("ngcs_cli_path")
         return resolve_ngcs_cli(custom_path)
+
+    def _log_ngcs_engine_source(self, ngcs_cli: Path) -> None:
+        """记录当前调度的 NGCS 引擎来源（内置/外部覆写）及 C++20 核心就绪状态。"""
+        if is_builtin_ngcs_cli(ngcs_cli):
+            self.logger.info("NGCS 引擎来源: 项目内置 (%s)", ngcs_cli)
+            native_bin = resolve_ngcs_native_binary("ngcs_cxx_engine")
+            if native_bin is not None:
+                self.logger.info("NGCS C++20 短读长核心已就绪: %s", native_bin)
+            else:
+                self.logger.info(
+                    "未检测到 NGCS C++20 短读长核心，短读长将自动回退内置 Python 引擎"
+                    "（如需 C++20 加速可运行: python scripts/build_ngcs_native.py）"
+                )
+        else:
+            self.logger.warning(
+                "NGCS 引擎来源: 外部覆写路径 (%s)；如需切换至最新版内置 NGCS 引擎，"
+                "请移除环境变量 NGCS_ROOT/NGCS_CLI_PATH 或 config.json 中的 ngcs_root/ngcs_cli_path 配置",
+                ngcs_cli,
+            )
 
     async def _prepare_safe_input(self, src_path_str: str, file_tag: str, safe_work_dir: Path) -> str:
         """将 ZIP 压缩包或含中文/空格的路径隔离中转到纯 ASCII 安全工作区。"""
@@ -338,6 +363,8 @@ class AssemblerStep(BaseAssemblyStep):
             if self.on_progress:
                 self.on_progress(0, err_msg)
             return False
+
+        self._log_ngcs_engine_source(ngcs_cli)
 
         r1_raw = self.context.get("unmerged_r1") or self.context.get("clean_r1") or self.context.get("r1")
         r2_raw = self.context.get("unmerged_r2") or self.context.get("clean_r2") or self.context.get("r2")
