@@ -4,10 +4,13 @@ test_ortho_ani.py - 国际标准全基因组 OrthoANI 与正交 OrthoAAI 自动�
 遵循 ICTV 噬菌体分类规范与 OrthoANIu (Lee et al., 2016) 算法金标准
 """
 
-import sys
-import unittest
 import random
+import subprocess
+import sys
+import tempfile
+import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 # 添加项目根目录到导入路径
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -102,6 +105,17 @@ class TestOrthoANI(unittest.TestCase):
         self.assertIsNotNone(res['ani'])
         self.assertGreater(res['ani'], 95.0)
         self.assertEqual(res['rbh_count'], 2)  # 2 个正交 BBH 命中
+
+    def test_is_runnable_blastn_returns_false_on_timeout(self):
+        """测试 6: blastn -version 探测超时时应安全返回 False，避免击穿构造与降级逻辑"""
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "blastn.exe"
+            fake_bin.write_bytes(b"stub")
+            with patch(
+                "src.analysis.pan_genomics.ani_calculator.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd=[str(fake_bin), "-version"], timeout=10),
+            ):
+                self.assertFalse(OrthoANICalculator._is_runnable_blastn(str(fake_bin)))
 
 
 if __name__ == '__main__':

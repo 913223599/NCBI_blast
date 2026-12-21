@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -96,6 +97,7 @@ def test_resolve_wsl_db_dir_cache_validation_and_fallback(
         (win_db / m).write_text("ok", encoding="utf-8")
     fp = compute_db_marker_fingerprint(win_db, PHOLD_DB_MARKERS)
     assert len(fp) == 16
+    expected_fallback = WSLManager.to_wsl_path(str(win_db))
 
     async def _run() -> None:
         # 1) ext4 完整且指纹匹配 -> 命中 wsl_ext4_cache
@@ -113,7 +115,11 @@ def test_resolve_wsl_db_dir_cache_validation_and_fallback(
             with patch.object(WSLManager, "run_wsl_bash_b64", new=AsyncMock(return_value=stale_proc)):
                 path2, mode2 = await WSLManager.resolve_wsl_db_dir("phold_db", win_db, required_files=PHOLD_DB_MARKERS)
                 assert mode2 == "drvfs"
-                assert path2.startswith("/mnt/") or path2.startswith("/ncbi_blast_link")
+                assert path2 == expected_fallback
+                assert path2.endswith("/phold_db")
+                assert not path2.startswith("/opt/ncbi_db/")
+                if os.name == "nt":
+                    assert path2.startswith("/mnt/") or path2.startswith("/ncbi_blast_link")
         assert "指纹不一致" in caplog.text
 
         # 3) 缺少标记文件 -> 回退 drvfs

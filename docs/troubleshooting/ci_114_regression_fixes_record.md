@@ -56,3 +56,29 @@ GitHub Actions CI #114 两个 Job 均在测试步骤失败：
 - 完整本地环境回归测试（6 个修改测试文件）：`111 passed in 35.48s`（0 skipped, 0 failed）。
 - `ruff check`（全部 8 个改动/新增 Python 文件）：`All checks passed!`。
 - `pyright -p pyrightconfig.ci.json` 与定向 `pyright src/phage_discovery/inference/model_files.py src/analysis/phage_finder/model_registry.py` → 均 `0 errors, 0 warnings, 0 informations`。
+
+## 补充修复：CI #116 Linux 路径回退断言与 blastn 探测超时守卫
+
+### 现象
+- GitHub Actions CI #116 中，前端 Job 全绿，后端 `Core hygiene, security & offline regression suites` 实测 `1 failed, 853 passed, 14 skipped, 31 warnings in 327.50s`（`exit code 1`）。
+- 唯一失败用例：`tests/test_wsl_resilience_and_annotation_guard.py::test_resolve_wsl_db_dir_cache_validation_and_fallback`（第 116 行）。
+- 另在本地排查时发现 `OrthoANICalculator._is_runnable_blastn()` 未捕获 `subprocess.TimeoutExpired`，且 Windows 下缺少 `CREATE_NO_WINDOW`。
+
+### 根因与改动明细
+1. [test_wsl_resilience_and_annotation_guard.py](file:///f:/NCBI%20blast/tests/test_wsl_resilience_and_annotation_guard.py)：
+   - `WSLManager.resolve_wsl_db_dir()` 回退时调用 `WSLManager.to_wsl_path(str(win_db_dir))`；在 `ubuntu-latest` 下 `tmp_path` 为 POSIX 路径 `/tmp/pytest-of-runner/...`，`to_wsl_path()` 按契约原样返回该 POSIX 路径，导致硬编码 `startswith("/mnt/") or startswith("/ncbi_blast_link")` 的断言失败。
+   - 改为先计算 `expected_fallback = WSLManager.to_wsl_path(str(win_db))`，统一校验 `mode2 == "drvfs"`、`path2 == expected_fallback`、`path2.endswith("/phold_db")` 且 `not path2.startswith("/opt/ncbi_db/")`，并在 `os.name == "nt"` 时继续严格校验 `/mnt/` 或 `/ncbi_blast_link` 前缀。
+2. [ani_calculator.py](file:///f:/NCBI%20blast/src/analysis/pan_genomics/ani_calculator.py)：
+   - `OrthoANICalculator._is_runnable_blastn()` 补充 `creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)`。
+   - 将 `except OSError:` 扩展为 `except (OSError, subprocess.TimeoutExpired) as exc:`，记录告警日志并返回 `False`，避免 `blastn -version` 卡死时击穿构造与降级路径。
+3. [test_ortho_ani.py](file:///f:/NCBI%20blast/tests/test_ortho_ani.py)：
+   - 新增 `test_is_runnable_blastn_returns_false_on_timeout` 回归测试，先验证修复前稳定抛出 `subprocess.TimeoutExpired` 失败，再确认修复后安全返回 `False`。
+
+### 验证结果
+- 修复前复现：`& '.venv/Scripts/python.exe' -m pytest tests/test_ortho_ani.py -k test_is_runnable_blastn_returns_false_on_timeout -q` → `1 failed, 5 deselected in 11.38s`（抛出 `subprocess.TimeoutExpired`）。
+- 修复后定向回归：`tests/test_wsl_resilience_and_annotation_guard.py`、`tests/test_ortho_ani.py`、`tests/test_phase2_pangenomics_and_phylo_queue.py`、`tests/test_repo_hygiene.py` → `39 passed in 53.36s`。
+- POSIX 路径回退核验：`WSLManager.to_wsl_path('/tmp/pytest-of-runner/phold_db')` 返回原 POSIX 路径；模拟 `PurePosixPath('/tmp/pytest-of-runner/pytest-0/phold_db')` 指纹不一致回退返回 `('/tmp/pytest-of-runner/pytest-0/phold_db', 'drvfs')`（`MOCK_POSIX_FALLBACK_OK`）。
+- 静态与类型门禁：
+  - 系统 `ruff check`（`tests/test_wsl_resilience_and_annotation_guard.py`、`tests/test_ortho_ani.py`、`src/analysis/pan_genomics/ani_calculator.py`）→ `All checks passed!`（注：本机 `.venv/Scripts/ruff.exe` 未安装，已使用系统 `ruff` 执行）。
+  - `pyright -p pyrightconfig.ci.json` → `0 errors, 0 warnings, 0 informations`。
+  - `pyright src/analysis/pan_genomics/ani_calculator.py` → `0 errors, 0 warnings, 0 informations`。

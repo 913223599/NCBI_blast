@@ -94,9 +94,11 @@ class OrthoANICalculator:
                 errors="replace",
                 timeout=10,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             return proc.returncode == 0
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("探测 blastn 可用性失败 (%s): %s", binary_path, exc)
             return False
 
     @staticmethod
