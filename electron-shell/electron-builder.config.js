@@ -18,6 +18,45 @@ if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(appVersion)) {
   throw new Error(`version.json 缺少有效的语义化版本号: ${JSON.stringify(versionMeta.version)}`)
 }
 
+const extraResources = [
+  {
+    from: '../version.json',
+    to: 'version.json',
+  },
+  {
+    from: '../src/web-next/dist',
+    to: 'web-next-dist',
+  },
+  {
+    from: '../src/resources',
+    to: 'src/resources',
+  },
+  {
+    from: '../resources/help',
+    to: 'resources/help',
+  },
+  {
+    from: '../mail_config.default.json',
+    to: 'mail_config.default.json',
+  },
+  {
+    from: '../requirements.txt',
+    to: 'requirements.txt',
+  },
+  {
+    from: '../requirements-optional.txt',
+    to: 'requirements-optional.txt',
+  },
+]
+
+const ngcsNativeDir = path.join(repoRoot, 'tools', 'runtime', 'ngcs')
+if (fs.existsSync(ngcsNativeDir)) {
+  extraResources.push({
+    from: '../tools/runtime/ngcs',
+    to: 'tools/runtime/ngcs',
+  })
+}
+
 /** @type {import('electron-builder').Configuration} */
 module.exports = {
   appId: 'org.ncbi.biostation.desktop',
@@ -40,36 +79,7 @@ module.exports = {
     '!**/*.log*',
     '!**/*.old',
   ],
-  extraResources: [
-    {
-      from: '../version.json',
-      to: 'version.json',
-    },
-    {
-      from: '../src/web-next/dist',
-      to: 'web-next-dist',
-    },
-    {
-      from: '../src/resources',
-      to: 'src/resources',
-    },
-    {
-      from: '../resources/help',
-      to: 'resources/help',
-    },
-    {
-      from: '../mail_config.default.json',
-      to: 'mail_config.default.json',
-    },
-    {
-      from: '../requirements.txt',
-      to: 'requirements.txt',
-    },
-    {
-      from: '../requirements-optional.txt',
-      to: 'requirements-optional.txt',
-    },
-  ],
+  extraResources,
   asar: true,
   win: {
     icon: 'assets/icon.ico',

@@ -16,6 +16,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+BUILTIN_NGCS_DIR = PROJECT_ROOT / "src" / "assembly" / "ngcs"
+BUILTIN_NGCS_CLI = BUILTIN_NGCS_DIR / "cli.py"
+NGCS_NATIVE_RUNTIME_DIR = PROJECT_ROOT / "tools" / "runtime" / "ngcs"
 
 
 def _is_ascii_no_space(p: Path) -> bool:
@@ -102,51 +105,80 @@ def _load_ngcs_config_entries(config_path: Optional[Path] = None) -> tuple[List[
     return root_candidates, cli_candidates
 
 
+def _is_valid_ngcs_root(cand: Path) -> bool:
+    """判断候选目录是否为合法的外部或内置 NGCS 根目录。"""
+    try:
+        resolved = cand.resolve()
+        if resolved == BUILTIN_NGCS_DIR.resolve() and (resolved / "cli.py").is_file():
+            return True
+        if (cand / "ngcs" / "cli.py").is_file():
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def is_builtin_ngcs_cli(cli_path: Path) -> bool:
+    """判断给定 CLI 入口是否指向项目内置 src/assembly/ngcs/cli.py。"""
+    try:
+        return cli_path.resolve() == BUILTIN_NGCS_CLI.resolve()
+    except OSError:
+        return False
+
+
 def resolve_ngcs_root(custom_path: Optional[str] = None) -> Path:
-    """动态解析 NGCS 引擎根目录"""
-    candidates: List[Path] = []
+    """动态解析 NGCS 引擎根目录（显式覆写 > 环境变量 > config.json > 项目内置 > 外置兜底）。"""
+    explicit_candidates: List[Path] = []
 
     if custom_path:
         cp = Path(custom_path)
-        candidates.append(cp if cp.is_dir() else cp.parent.parent)
+        if cp.is_dir():
+            explicit_candidates.append(cp)
+        else:
+            # 兼容内置 src/assembly/ngcs/cli.py 与外置 <root>/ngcs/cli.py
+            explicit_candidates.append(cp.parent if cp.parent.name == "ngcs" else cp.parent.parent)
+            explicit_candidates.append(cp.parent.parent)
 
     env_root = os.environ.get("NGCS_ROOT")
     if env_root:
-        candidates.append(Path(env_root))
+        explicit_candidates.append(Path(env_root))
 
     env_cli = os.environ.get("NGCS_CLI_PATH")
     if env_cli:
-        candidates.append(Path(env_cli).resolve().parent.parent)
+        ep = Path(env_cli).resolve()
+        explicit_candidates.append(ep.parent.parent)
+        explicit_candidates.append(ep.parent)
 
     cfg_roots, _ = _load_ngcs_config_entries()
-    candidates.extend(cfg_roots)
+    explicit_candidates.extend(cfg_roots)
 
-    # 相对路径优先：项目内 vendor/NGCS、tools/NGCS、NGCS 及同级目录 ../NGCS
-    candidates.extend([
+    for cand in explicit_candidates:
+        if _is_valid_ngcs_root(cand):
+            return cand.resolve()
+
+    if BUILTIN_NGCS_CLI.is_file():
+        return BUILTIN_NGCS_DIR.resolve()
+
+    fallback_candidates: List[Path] = [
         PROJECT_ROOT / "vendor" / "NGCS",
         PROJECT_ROOT / "tools" / "NGCS",
         PROJECT_ROOT / "NGCS",
         PROJECT_ROOT.parent / "NGCS",
-    ])
-
-    # 动态探测系统已挂载盘符根目录下的 NGCS
+    ]
     for drv in _list_system_drives():
         cand = Path(f"{drv}/NGCS")
-        if cand not in candidates:
-            candidates.append(cand)
+        if cand not in fallback_candidates:
+            fallback_candidates.append(cand)
 
-    for cand in candidates:
-        try:
-            if (cand / "ngcs" / "cli.py").exists():
-                return cand.resolve()
-        except OSError:
-            continue
+    for cand in fallback_candidates:
+        if _is_valid_ngcs_root(cand):
+            return cand.resolve()
 
-    return (PROJECT_ROOT.parent / "NGCS").resolve()
+    return BUILTIN_NGCS_DIR.resolve()
 
 
 def resolve_ngcs_cli(custom_cli_path: Optional[str] = None) -> Path:
-    """动态解析 NGCS CLI 脚本路径"""
+    """动态解析 NGCS CLI 脚本路径（显式覆写 > 环境变量 > config.json > 项目内置 > 外置兜底）。"""
     if custom_cli_path and Path(custom_cli_path).is_file():
         return Path(custom_cli_path).resolve()
 
@@ -154,7 +186,7 @@ def resolve_ngcs_cli(custom_cli_path: Optional[str] = None) -> Path:
     if env_cli and Path(env_cli).is_file():
         return Path(env_cli).resolve()
 
-    _, cfg_clis = _load_ngcs_config_entries()
+    cfg_roots, cfg_clis = _load_ngcs_config_entries()
     for cli_cand in cfg_clis:
         try:
             if cli_cand.is_file():
@@ -162,8 +194,59 @@ def resolve_ngcs_cli(custom_cli_path: Optional[str] = None) -> Path:
         except OSError:
             continue
 
+    env_root = os.environ.get("NGCS_ROOT")
+    if env_root:
+        ep = Path(env_root)
+        if (ep / "ngcs" / "cli.py").is_file():
+            return (ep / "ngcs" / "cli.py").resolve()
+        if (ep / "cli.py").is_file():
+            return (ep / "cli.py").resolve()
+
+    for root_cand in cfg_roots:
+        try:
+            if (root_cand / "ngcs" / "cli.py").is_file():
+                return (root_cand / "ngcs" / "cli.py").resolve()
+            if (root_cand / "cli.py").is_file():
+                return (root_cand / "cli.py").resolve()
+        except OSError:
+            continue
+
+    if BUILTIN_NGCS_CLI.is_file():
+        return BUILTIN_NGCS_CLI.resolve()
+
     root = resolve_ngcs_root(custom_cli_path)
-    return root / "ngcs" / "cli.py"
+    if (root / "ngcs" / "cli.py").is_file():
+        return (root / "ngcs" / "cli.py").resolve()
+    return root / "cli.py"
+
+
+def resolve_ngcs_native_binary(binary_name: str = "ngcs_cxx_engine") -> Optional[Path]:
+    """按优先级解析 NGCS C++20 原生二进制路径（环境变量 > runtime > 打包资源 > 内置 bin > 显式 NGCS_ROOT）。"""
+    env_bin = os.environ.get("NGCS_NATIVE_BIN", "").strip()
+    if env_bin:
+        ep = Path(env_bin)
+        if ep.is_file():
+            return ep.resolve()
+
+    candidate_dirs: List[Path] = [
+        NGCS_NATIVE_RUNTIME_DIR,
+        PROJECT_ROOT / "resources" / "tools" / "runtime" / "ngcs",
+        BUILTIN_NGCS_DIR / "bin",
+    ]
+    env_root = os.environ.get("NGCS_ROOT", "").strip()
+    if env_root:
+        candidate_dirs.append(Path(env_root) / "bin")
+
+    names: List[str] = [f"{binary_name}.exe", binary_name] if os.name == "nt" else [binary_name]
+    for base_dir in candidate_dirs:
+        for fname in names:
+            cand = base_dir / fname
+            try:
+                if cand.is_file():
+                    return cand.resolve()
+            except OSError:
+                continue
+    return None
 
 
 def resolve_safe_work_dir(task_id: str, create: bool = True) -> Path:

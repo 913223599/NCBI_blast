@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from ...core.resource_guard import get_safe_cpu_budget
 from ..core.base import BaseAssemblyStep
 from ..utils.file_handler import AssemblyFileHandler
-from ..utils.path_resolver import resolve_ngcs_cli, resolve_ngcs_root, resolve_safe_work_dir
+from ..utils.path_resolver import is_builtin_ngcs_cli, resolve_ngcs_cli, resolve_ngcs_root, resolve_safe_work_dir
 
 logger = logging.getLogger("Assembly.AssemblerStep")
 
@@ -34,23 +34,23 @@ _LONG_READ_BANNER_KEYS: Tuple[str, ...] = (
 
 # 表驱动进度遥测规则：(任意命中关键词元组, 进度百分比, 中文阶段描述)
 _HYBRID_PROGRESS_RULES: Tuple[Tuple[Tuple[str, ...], int, str], ...] = (
-    (("[NGCS PRODUCTION HYBRID ENGINE]", "[Phase 00a]", "Fastp Quality Control"), 20, "二代短读长质控与接头过滤 (fastp)..."),
-    (("Short-Read High-Fidelity Unitig Assembly", "[Phase 00b]", "Residual Eulerian"), 35, "二代短读长 0-Indel Unitig 图构建..."),
-    (("[Phase 01]", "[Phase 02]", "De Bruijn"), 50, "欧拉残差流图化简与 Unitig 提取..."),
-    (("Long-Read Physical Bridging", "[Phase 02] Ingested", "minimap2"), 70, "三代长读长跨越与重复区桥接..."),
-    (("Synthesizing Chromosome Scaffolds", "[Phase 03]", "Circular closure"), 88, "骨架合成与环化闭环 (Loop Closure)..."),
+    (("[NGCS PRODUCTION HYBRID ENGINE]", "NGCS Hybrid Engine v4", "[Phase 00a]", "Fastp Quality Control"), 20, "二代短读长质控与接头过滤 (fastp)..."),
+    (("Short-Read High-Fidelity Unitig Assembly", "NGCS COMPACT UNITIG", "[Phase 00b]", "Residual Eulerian"), 35, "二代短读长 0-Indel Unitig 图构建..."),
+    (("[Phase 01]", "[Phase 02]", "De Bruijn"), 50, "紧凑 Unitig 图化简与提取..."),
+    (("Long-Read Physical Bridging", "Iterative Repeat Promotion", "[Phase 02] Ingested", "minimap2"), 70, "三代长读长跨越与重复区桥接..."),
+    (("Synthesizing Chromosome Scaffolds", "Zero-N", "[Phase 03]", "Circular closure"), 88, "骨架合成与环化闭环 (Loop Closure)..."),
     (("Hybrid Assembly complete", "[SUCCESS]"), 98, "混合组装完成，生成组装报告与指标..."),
 )
 
 _LONG_READ_PROGRESS_RULES: Tuple[Tuple[Tuple[str, ...], int, str], ...] = (
     (("[Phase 01]",), 20, "长读长数据质控与载入..."),
-    (("[Phase 02]", "Constructing Hardware-Accelerated Overlap Graph"), 35, "长读长重叠图构建中..."),
+    (("[Phase 02]", "Constructing Hardware-Accelerated Overlap Graph", "DirectedStringGraph"), 35, "长读长有向弦图构建中..."),
     (("Graph Built:",), 45, "重叠图构建完成，开始拓扑聚类..."),
     (("[Phase 03]", "Disentangling Independent Molecular"), 55, "基因组子图聚类与流形分离..."),
     (("Solving Graph Laplacian", "Solving contiguous genomic backbones"), 65, "重叠图谱分析与骨架排序..."),
     (("[Phase 04]", "Executing Disjoint-Circular Scaffolding", "Scaffolding Complete:"), 80, "重叠群支架连接与分相解离..."),
     (("[Phase 05]", "Unified Post-Processing"), 88, "图化简、发卡解离与环化闭环 (AssemblyPostProcessor)..."),
-    (("[Phase 06]", "Consensus Polishing", "SIMD-POA Consensus Engine"), 94, "一致性序列校正 (SIMD-POA)..."),
+    (("[Phase 06]", "Consensus Polishing", "polish_contigs_targeted", "SIMD-POA Consensus Engine"), 94, "按染色体定向一致性校正..."),
     (("Post-Polish Manifold Deduplication", "Restored"), 97, "校正后序列去冗余与产物整理..."),
     (("Assembly complete", "[SUCCESS]"), 98, "组装完成，生成组装报告与指标..."),
 )
@@ -58,10 +58,10 @@ _LONG_READ_PROGRESS_RULES: Tuple[Tuple[Tuple[str, ...], int, str], ...] = (
 _SHORT_READ_PROGRESS_RULES: Tuple[Tuple[Tuple[str, ...], int, str], ...] = (
     (("[Phase 00a]", "Fastp Quality Control"), 10, "测序数据质控与接头修剪 (Fastp)..."),
     (("[Phase 00c]", "BayesHammer"), 18, "SPAdes BayesHammer 读段纠错中..."),
-    (("[Phase 00b]", "Residual Eulerian"), 25, "K-mer 频数统计与图分解..."),
+    (("[Phase 00b]", "NGCS COMPACT UNITIG", "Residual Eulerian"), 25, "K-mer 频数统计与紧凑图构建..."),
     (("[Phase 01]",), 35, "读长流式载入与构建..."),
-    (("[Phase 02]",), 50, "De Bruijn 图构建与欧拉路径求解..."),
-    (("[Phase 03]", "Dovetail Merging"), 65, "重叠群延伸与空隙填充..."),
+    (("[Phase 02]",), 50, "Unitig 图化简与欧拉路径求解..."),
+    (("[Phase 03]", "Dovetail Merging", "Multi-Hop FR"), 65, "重叠群延伸与图内配对解缠..."),
     (("[Phase 04]",), 80, "配对末端支架构建 (PE Scaffolding)..."),
     (("Scaffolding Complete",), 90, "支架构建完成，导出重叠群..."),
     (("Assembly complete", "[SUCCESS]"), 98, "组装完成，生成组装报告与指标..."),
@@ -254,9 +254,15 @@ class AssemblerStep(BaseAssemblyStep):
         run_env = dict(os.environ)
         run_env["PYTHONIOENCODING"] = "utf-8"
         run_env["PYTHONUTF8"] = "1"
-        project_ngcs = str(resolve_ngcs_root(str(ngcs_cli)))
+        if is_builtin_ngcs_cli(ngcs_cli):
+            # 内置入口需把项目根目录置于 PYTHONPATH 首位，保证 Windows spawn 多进程子进程可导入 src.assembly.ngcs.*
+            import_root = str(ngcs_cli.resolve().parents[3])
+        else:
+            import_root = str(resolve_ngcs_root(str(ngcs_cli)))
         orig_pythonpath = os.environ.get("PYTHONPATH", "")
-        run_env["PYTHONPATH"] = f"{project_ngcs};{orig_pythonpath}" if orig_pythonpath else project_ngcs
+        run_env["PYTHONPATH"] = (
+            f"{import_root}{os.pathsep}{orig_pythonpath}" if orig_pythonpath else import_root
+        )
         return run_env
 
     def _make_progress_handler(
@@ -293,7 +299,12 @@ class AssemblerStep(BaseAssemblyStep):
             return
         out_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(safe_fasta, assembly_fasta)
-        for extra_name in ("assembly_manifest.json", "assembly_stats.json"):
+        for extra_name in (
+            "assembly_manifest.json",
+            "assembly_stats.json",
+            "repeat_resolvability.json",
+            "hybrid_assembly_manifest.json",
+        ):
             extra_src = safe_work_dir / extra_name
             if extra_src.exists():
                 shutil.copyfile(extra_src, out_dir / extra_name)
@@ -319,8 +330,8 @@ class AssemblerStep(BaseAssemblyStep):
         ngcs_cli = self._resolve_ngcs_cli()
         if not ngcs_cli.exists():
             err_msg = (
-                f"未找到 NGCS 引擎入口文件: {ngcs_cli} "
-                "(可在 config.json 中配置 ngcs_root 或设置环境变量 NGCS_ROOT 指向 NGCS 根目录)"
+                f"未找到内置 NGCS 引擎入口文件: {ngcs_cli} "
+                "(请确认 src/assembly/ngcs/cli.py 完整，或在 config.json / NGCS_ROOT 中显式指定外部路径)"
             )
             self.logger.error(err_msg)
             self.status = "failed"

@@ -21,14 +21,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-# 导入 NGCS 后处理器
-NGCS_DIR = Path("E:/NGCS").resolve()
-if str(NGCS_DIR) not in sys.path:
-    sys.path.insert(0, str(NGCS_DIR))
-
 from src.assembly.core.base import PipelineContext
+from src.assembly.ngcs.consensus.post_processor import AssemblyPostProcessor
 from src.assembly.steps.assembler import AssemblerStep
-from ngcs.consensus.post_processor import AssemblyPostProcessor
 import pytest
 
 pytestmark = pytest.mark.integration

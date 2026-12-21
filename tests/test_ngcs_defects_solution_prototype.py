@@ -21,16 +21,10 @@ for _p in (str(_TESTS_DIR), str(_PROJECT_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from src.assembly.utils.path_resolver import resolve_ngcs_root
-
-_NGCS_ROOT = str(resolve_ngcs_root())
-if _NGCS_ROOT not in sys.path:
-    sys.path.append(_NGCS_ROOT)
-
-from ngcs.utils.edlib_compat import edlib
+from src.assembly.ngcs.utils.edlib_compat import edlib
 import pytest
 
-pytestmark = pytest.mark.integration
+pytestmark = pytest.mark.offline
 
 
 def _load_dna_generator() -> Callable[..., str]:

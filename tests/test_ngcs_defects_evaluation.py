@@ -16,17 +16,10 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from src.assembly.utils.path_resolver import resolve_ngcs_root
-
-_NGCS_ROOT = str(resolve_ngcs_root())
-if _NGCS_ROOT not in sys.path:
-    sys.path.append(_NGCS_ROOT)
-
-from ngcs.consensus.post_processor import AssemblyPostProcessor
-from ngcs.spectral.circular_trimmer import trim_circular_wrap
+from src.assembly.ngcs.consensus.post_processor import AssemblyPostProcessor
 import pytest
 
-pytestmark = pytest.mark.integration
+pytestmark = pytest.mark.offline
 
 
 def generate_pseudo_random_dna(length: int, seed: int = 42) -> str:
@@ -63,16 +56,19 @@ class TestNGCSCurrentDefectsEvaluation(unittest.TestCase):
             ("contig_ghost_2", ghost_contig_2, False),
         ]
 
-        # 当前生产代码没有 coverage 过滤参数
-        curated = self.processor.stitch_chromosomes(raw_contigs)
+        coverage_map = {
+            "contig_real": 600.0,
+            "contig_ghost_1": 1.0,
+            "contig_ghost_2": 1.5,
+        }
+        curated = self.processor.stitch_chromosomes(
+            raw_contigs,
+            coverage_map=coverage_map,
+            global_depth=600.0,
+        )
 
-        print("\n--- [Defect 1 Baseline Evaluation] ---")
-        print(f"输入片段数: {len(raw_contigs)}, 当前后处理产出片段数: {len(curated)}")
-        for c in curated:
-            print(f"  产出片段: {c[0]} (Length={len(c[1])} bp, Circular={c[2]})")
-
-        # 基线断言：当前后处理完全没有覆盖度过滤能力，3 个片段全部保留
-        self.assertEqual(len(curated), 3, "基线确认：当前生产代码无法过滤高复杂度但低深度的 1x 幽灵片段")
+        # 回归断言：内置优化版后处理已支持覆盖度感知过滤，精准剔除低深度幽灵片段
+        self.assertEqual([c[0] for c in curated], ["contig_real"])
 
     def test_defect_2_dovetail_zero_tolerance_failure(self):
         """
@@ -93,16 +89,13 @@ class TestNGCSCurrentDefectsEvaluation(unittest.TestCase):
 
         seqB = overlap_noisy + suffix
 
-        # 运行当前生产代码的 find_dovetail_overlap (未传 max_error_rate)
-        ovlp_len, fused = self.processor.find_dovetail_overlap(seqA, seqB, min_ovlp=50)
+        ovlp_len, fused = self.processor.find_dovetail_overlap(
+            seqA, seqB, min_ovlp=50, max_error_rate=0.05
+        )
 
-        print("\n--- [Defect 2 Baseline Evaluation] ---")
-        print("真实物理重叠长度: 480 bp (含 3% 噪声)")
-        print(f"当前生产代码 find_dovetail_overlap 识别结果: overlap={ovlp_len}, fused_len={len(fused)}")
-
-        # 基线断言：当前默认 0 容错，导致 Dovetail 识别失败
-        self.assertEqual(ovlp_len, 0, "基线确认：当前生产代码因 0 容错缺陷，无法融合 3% 噪声的长读长重叠")
-        self.assertEqual(fused, "", "基线确认：当前生产代码无法产出融合序列")
+        # 回归断言：内置优化版支持容错 Dovetail 融合
+        self.assertGreaterEqual(ovlp_len, 450)
+        self.assertEqual(len(fused), 2080)
 
     def test_defect_3_circular_closure_missing_on_noisy_overlap(self):
         """
@@ -121,14 +114,14 @@ class TestNGCSCurrentDefectsEvaluation(unittest.TestCase):
         # 模拟组装出的线性重叠片段: DTR + Core + DTR(轻微噪声)
         concatenated_seq = dtr_true + core + dtr_noisy_str
 
-        trimmed_seq, is_circ, period = trim_circular_wrap(concatenated_seq, min_period=300, min_overhang=50)
+        trimmed_seq, is_circ, ovlp = self.processor.trim_circular_dtr_adaptive(
+            concatenated_seq, min_ovlp=150, max_error_rate=0.05
+        )
 
-        print("\n--- [Defect 3 Baseline Evaluation] ---")
-        print("原始环状序列包含首尾 DTR (600 bp 重叠)")
-        print(f"当前 trim_circular_wrap 识别结果: is_circular={is_circ}, trimmed_len={len(trimmed_seq)}, period={period}")
-
-        # 基线断言：当前代码丢失环化
-        self.assertFalse(is_circ, "基线确认：当前生产代码在轻微测序噪声下丢失环化闭合识别")
+        # 回归断言：内置优化版在 2.5% 残余噪声下仍可精准闭环并修剪冗余 DTR
+        self.assertTrue(is_circ)
+        self.assertEqual(len(trimmed_seq), 2100)
+        self.assertEqual(ovlp, 600)
 
 
 if __name__ == "__main__":
