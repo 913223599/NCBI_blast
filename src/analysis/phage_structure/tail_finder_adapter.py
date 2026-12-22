@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -54,6 +55,10 @@ def resolve_ptf_hmm_path() -> Optional[Path]:
     return None
 
 
+def _no_window_flags() -> int:
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
+
+
 def _wsl_virsorter_pfam_exists() -> bool:
     if not WSLManager.is_available():
         return False
@@ -64,10 +69,13 @@ def _wsl_virsorter_pfam_exists() -> bool:
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
+            creationflags=_no_window_flags(),
             timeout=8,
         )
         return res.returncode == 0
-    except Exception:
+    except Exception as exc:
+        logger.debug("探测 WSL VirSorter2 Pfam 库失败: %s", exc)
         return False
 
 
@@ -123,6 +131,8 @@ def ensure_ptf_hmm_db(on_progress: Optional[Callable[[str], None]] = None) -> Pa
         capture_output=True,
         text=True,
         encoding="utf-8",
+        errors="replace",
+        creationflags=_no_window_flags(),
         check=True,
         timeout=300,
     )
@@ -381,6 +391,8 @@ def run_phagetailfinder_on_contigs(
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
+            creationflags=_no_window_flags(),
             check=True,
             timeout=600,
         )

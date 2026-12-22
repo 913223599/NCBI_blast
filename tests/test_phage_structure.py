@@ -1660,3 +1660,37 @@ def test_safe_joblib_load_registers_loss_alias() -> None:
     assert bundle.get("model_version") == "morphotype_ai_v2"
     if not had_loss_before:
         assert "_loss" not in sys.modules
+
+
+def test_capability_wsl_probes_use_replace_errors_and_no_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 phage_structure 能力探测的 wsl 子进程均使用 utf-8 + errors='replace' 与无窗口标志。"""
+    import os
+    import subprocess
+    from pathlib import Path
+    from src.analysis.phage_structure import sequence_annotator as sa
+    from src.analysis.phage_structure import tail_finder_adapter as tfa
+
+    calls: list[dict] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": cmd, **kwargs})
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(sa.WSLManager, "is_available", staticmethod(lambda: True))
+    monkeypatch.setattr(sa.WSLManager, "get_best_distro", staticmethod(lambda: "Ubuntu"))
+    monkeypatch.setattr(sa.subprocess, "run", fake_run)
+    monkeypatch.setattr(sa, "check_phold_db_ready", lambda _p: (True, "ok"))
+    monkeypatch.setattr(sa.ToolConfig, "get_db_dir", staticmethod(lambda _name: Path(".")))
+    monkeypatch.setattr(tfa.WSLManager, "is_available", staticmethod(lambda: True))
+    monkeypatch.setattr(tfa.WSLManager, "get_best_distro", staticmethod(lambda: "Ubuntu"))
+    monkeypatch.setattr(tfa.subprocess, "run", fake_run)
+
+    assert sa.check_wsl_pyhmmer_ready() is True
+    assert sa.check_phold_ready() is True
+    assert tfa._wsl_virsorter_pfam_exists() is True
+    assert len(calls) == 3
+    for item in calls:
+        assert item.get("encoding") == "utf-8"
+        assert item.get("errors") == "replace"
+        if os.name == "nt":
+            assert item.get("creationflags", 0) != 0

@@ -94,6 +94,10 @@ def resolve_all_phrogs_hmm_path() -> Optional[Path]:
     return None
 
 
+def _no_window_flags() -> int:
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
+
+
 def check_wsl_pyhmmer_ready() -> bool:
     if not WSLManager.is_available():
         return False
@@ -104,10 +108,13 @@ def check_wsl_pyhmmer_ready() -> bool:
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
+            creationflags=_no_window_flags(),
             timeout=10,
         )
         return res.returncode == 0
-    except Exception:
+    except Exception as exc:
+        logger.debug("探测 WSL pyhmmer 可用性失败: %s", exc)
         return False
 
 
@@ -163,6 +170,8 @@ def ensure_structural_hmm_db(
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
+            creationflags=_no_window_flags(),
             timeout=600,
         )
     finally:
@@ -650,6 +659,8 @@ def scan_proteins_with_pyhmmer(
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
+            creationflags=_no_window_flags(),
             check=True,
             timeout=600,
         )
@@ -728,10 +739,13 @@ def check_phold_ready() -> bool:
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
+            creationflags=_no_window_flags(),
             timeout=10,
         )
         return res.returncode == 0
-    except Exception:
+    except Exception as exc:
+        logger.debug("探测 WSL phold 可用性失败: %s", exc)
         return False
 
 
@@ -824,6 +838,8 @@ def enhance_with_phold_3d(
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
+            creationflags=_no_window_flags(),
             timeout=900,
         )
         if res.returncode != 0:
