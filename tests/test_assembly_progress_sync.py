@@ -99,3 +99,40 @@ def test_find_wsl_or_native_bin_uses_replace_errors_and_no_window(monkeypatch) -
     assert captured["encoding"] == "utf-8"
     assert captured["errors"] == "replace"
     assert "creationflags" in captured
+
+
+def test_assembler_step_does_not_emit_100_before_manager_finalizes() -> None:
+    """AssemblerStep 收尾时进度不得直接报 100/'组装完成'，应留给 manager 落库终态后广播。"""
+    import inspect
+    from src.assembly.steps.assembler import AssemblerStep as StepCls
+
+    src = inspect.getsource(StepCls.execute)
+    assert 'on_progress(100, "组装完成")' not in src
+
+
+def test_persistent_queue_snapshot_excludes_terminal_current_task(monkeypatch) -> None:
+    """当 DB 已将 current_task_id 标记为终态时，队列快照不得再以 running 态对外暴露。"""
+    from src.backend.utils import persistent_queue as pq_mod
+
+    q = pq_mod.PersistentAssemblyQueue()
+    prev_current = q._current_task_id
+    prev_queue = list(q._queue or [])
+    try:
+        q._current_task_id = "ASM_DONE_1"
+        if q._queue is not None:
+            q._queue.clear()
+        monkeypatch.setattr(pq_mod.assembly_db, "get_incomplete_tasks", lambda: [])
+        monkeypatch.setattr(
+            pq_mod.assembly_db,
+            "get_task",
+            lambda tid: {"id": tid, "name": "1_asm", "status": "completed", "progress": 100.0, "last_step": "COMPLETED"},
+        )
+        snap = q.get_queue_snapshot()
+        assert snap["running_task"] is None
+        assert snap["running_tasks"] == []
+        assert snap["current_task_id"] is None
+    finally:
+        q._current_task_id = prev_current
+        if q._queue is not None:
+            q._queue[:] = prev_queue
+

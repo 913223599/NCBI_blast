@@ -75,6 +75,30 @@ function unwrapPayload(res: unknown): JsonRecord | null {
   return nested ?? obj
 }
 
+const QUEUE_SHAPE_KEYS = [
+  'running_tasks',
+  'running_task',
+  'current_task',
+  'current_task_id',
+  'running',
+  'waiting_tasks',
+  'queued',
+  'queue',
+  'running_jobs',
+  'queued_jobs',
+  'jobs',
+  'is_busy',
+  'running_count',
+  'queued_count',
+  'waiting_count',
+]
+
+function hasQueueSnapshotShape(rawPayload: unknown): boolean {
+  const snap = unwrapPayload(rawPayload)
+  if (!snap) return false
+  return QUEUE_SHAPE_KEYS.some((key) => Object.prototype.hasOwnProperty.call(snap, key))
+}
+
 function readString(obj: JsonRecord | null, keys: string[], fallback = ''): string {
   if (!obj) return fallback
   for (const key of keys) {
@@ -105,6 +129,10 @@ function normalizeStatus(raw: unknown, fallback: TaskStatus = 'queued'): TaskSta
 
 function isActiveStatus(status: TaskStatus): boolean {
   return status === 'running' || status === 'queued'
+}
+
+function isTerminalStatus(status: TaskStatus): boolean {
+  return status === 'completed' || status === 'failed' || status === 'cancelled'
 }
 
 function makeUid(engine: TaskEngine, taskId: string): string {
@@ -147,6 +175,10 @@ export const useTaskCenterStore = defineStore('taskCenter', () => {
     const meta = ENGINE_META[engine]
     const prev = remoteTasks.value[uid]
     const nextStatus = patch.status ?? prev?.status ?? 'running'
+    // 终态防回退：任务已进入终态后，拒绝迟到的 running/queued 进度事件覆写
+    if (prev && isTerminalStatus(prev.status) && isActiveStatus(nextStatus)) {
+      return
+    }
     const nextProgress =
       patch.progress !== undefined
         ? clampProgress(patch.progress)
@@ -196,6 +228,10 @@ export const useTaskCenterStore = defineStore('taskCenter', () => {
       const prev = nextMap[uid]
       const meta = ENGINE_META[engine]
       const status = entry.status
+      // 终态防回退：本地已确认终态的任务不被陈旧队列快照重新置回活跃态
+      if (prev && isTerminalStatus(prev.status) && isActiveStatus(status)) {
+        continue
+      }
       const progress =
         entry.progress !== undefined
           ? clampProgress(entry.progress)
@@ -678,31 +714,41 @@ export const useTaskCenterStore = defineStore('taskCenter', () => {
       const [asmRes, annRes, pdRes, psRes, pgRes, phyloQueueRes, phyloActiveRes] = results
 
       if (asmRes.status === 'fulfilled') {
-        reconcileEngineSnapshot('assembly', parseQueueSnapshot('assembly', asmRes.value))
+        if (hasQueueSnapshotShape(asmRes.value)) {
+          reconcileEngineSnapshot('assembly', parseQueueSnapshot('assembly', asmRes.value))
+        }
       } else {
         logger.warn('刷新拼接队列失败:', asmRes.reason)
       }
 
       if (annRes.status === 'fulfilled') {
-        reconcileEngineSnapshot('annotation', parseQueueSnapshot('annotation', annRes.value))
+        if (hasQueueSnapshotShape(annRes.value)) {
+          reconcileEngineSnapshot('annotation', parseQueueSnapshot('annotation', annRes.value))
+        }
       } else {
         logger.warn('刷新功能注释队列失败:', annRes.reason)
       }
 
       if (pdRes.status === 'fulfilled') {
-        reconcileEngineSnapshot('phage_discovery', parseQueueSnapshot('phage_discovery', pdRes.value))
+        if (hasQueueSnapshotShape(pdRes.value)) {
+          reconcileEngineSnapshot('phage_discovery', parseQueueSnapshot('phage_discovery', pdRes.value))
+        }
       } else {
         logger.warn('刷新前噬菌体扫描队列失败:', pdRes.reason)
       }
 
       if (psRes.status === 'fulfilled') {
-        reconcileEngineSnapshot('phage_structure', parseQueueSnapshot('phage_structure', psRes.value))
+        if (hasQueueSnapshotShape(psRes.value)) {
+          reconcileEngineSnapshot('phage_structure', parseQueueSnapshot('phage_structure', psRes.value))
+        }
       } else {
         logger.warn('刷新噬菌体结构队列失败:', psRes.reason)
       }
 
       if (pgRes.status === 'fulfilled') {
-        reconcileEngineSnapshot('pan_genomics', parseQueueSnapshot('pan_genomics', pgRes.value))
+        if (hasQueueSnapshotShape(pgRes.value)) {
+          reconcileEngineSnapshot('pan_genomics', parseQueueSnapshot('pan_genomics', pgRes.value))
+        }
       } else {
         logger.warn('刷新泛基因组队列失败:', pgRes.reason)
       }
@@ -715,7 +761,9 @@ export const useTaskCenterStore = defineStore('taskCenter', () => {
       if (phyloActiveRes.status === 'rejected') {
         logger.warn('刷新系统发育树活动任务失败:', phyloActiveRes.reason)
       }
-      reconcileEngineSnapshot('phylo', parsePhyloSnapshot(phyloQ, phyloA))
+      if (hasQueueSnapshotShape(phyloQ) || hasQueueSnapshotShape(phyloA)) {
+        reconcileEngineSnapshot('phylo', parsePhyloSnapshot(phyloQ, phyloA))
+      }
     } catch (err) {
       lastError.value = String(err)
       logger.warn('全局任务队列刷新异常:', err)
@@ -815,6 +863,9 @@ export const useTaskCenterStore = defineStore('taskCenter', () => {
 
   function openDrawer(): void {
     drawerOpen.value = true
+    if (!isRefreshing.value) {
+      void refreshAll()
+    }
   }
 
   function closeDrawer(): void {
@@ -823,6 +874,9 @@ export const useTaskCenterStore = defineStore('taskCenter', () => {
 
   function toggleDrawer(): void {
     drawerOpen.value = !drawerOpen.value
+    if (drawerOpen.value && !isRefreshing.value) {
+      void refreshAll()
+    }
   }
 
   const tasks = computed<GlobalTaskItem[]>(() => {

@@ -112,18 +112,24 @@ class PersistentAssemblyQueue(BasePausableSerialQueue):
         db_tasks = {t["id"]: t for t in assembly_db.get_incomplete_tasks()}
 
         running_item: Optional[Dict[str, Any]] = None
+        active_current_id: Optional[str] = self._current_task_id
         if self._current_task_id:
             meta = db_tasks.get(self._current_task_id) or assembly_db.get_task(self._current_task_id) or {}
-            running_item = {
-                "id": self._current_task_id,
-                "name": meta.get("name", self._current_task_id),
-                "status": "running",
-                "position": 0,
-                "tech": meta.get("tech"),
-                "sample_type": meta.get("sample_type"),
-                "progress": meta.get("progress", 0.0),
-                "last_step": meta.get("last_step", ""),
-            }
+            db_status = str(meta.get("status") or "").strip().lower()
+            if db_status in ("completed", "failed", "aborted", "cancelled"):
+                # 终态落库早于 _worker_loop finally 清空 current_task_id，快照阶段直接剔除防闪回
+                active_current_id = None
+            else:
+                running_item = {
+                    "id": self._current_task_id,
+                    "name": meta.get("name", self._current_task_id),
+                    "status": "running",
+                    "position": 0,
+                    "tech": meta.get("tech"),
+                    "sample_type": meta.get("sample_type"),
+                    "progress": meta.get("progress", 0.0),
+                    "last_step": meta.get("last_step", ""),
+                }
 
         waiting_items: List[Dict[str, Any]] = []
         for idx, payload in enumerate(self._queue or [], start=1):
@@ -155,12 +161,12 @@ class PersistentAssemblyQueue(BasePausableSerialQueue):
             paused=self._paused,
             max_workers=self.max_workers,
             id_key="id",
-            current_task_id=self._current_task_id,
+            current_task_id=active_current_id,
             extra={
                 "queue": queue_list,
                 "running_task": running_item,
                 "paused": self._paused,
-                "is_busy": self._current_task_id is not None or len(waiting_items) > 0 or self._paused,
+                "is_busy": active_current_id is not None or len(waiting_items) > 0 or self._paused,
             },
         )
 

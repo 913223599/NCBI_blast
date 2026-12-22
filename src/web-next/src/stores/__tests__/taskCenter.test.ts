@@ -269,4 +269,54 @@ describe('taskCenter 全局任务中心 Store 测试', () => {
     taskCenter.closeDrawer()
     expect(taskCenter.drawerOpen).toBe(false)
   })
+
+  it('终态保护：任务已完成/失败/取消后，迟到的 running 进度或陈旧队列快照不得回退状态', async () => {
+    apiGetMock.mockResolvedValue({})
+    const taskCenter = useTaskCenterStore()
+    await taskCenter.init()
+
+    emitWs('assembly_progress', { task_id: 'asm_race', progress: 60, step: 'K-mer 建图', status: 'running' })
+    emitWs('assembly_progress', { task_id: 'asm_race', progress: 100, step: '组装完成', status: 'success' })
+    expect(taskCenter.tasks.find((t) => t.uid === 'assembly:asm_race')?.status).toBe('completed')
+    expect(taskCenter.tasks.find((t) => t.uid === 'assembly:asm_race')?.canCancel).toBe(false)
+
+    // 模拟 broadcast_sync 跨线程乱序：迟到的 100% running 包
+    emitWs('assembly_progress', { task_id: 'asm_race', progress: 100, step: '组装完成', status: 'running' })
+    const afterLateProgress = taskCenter.tasks.find((t) => t.uid === 'assembly:asm_race')
+    expect(afterLateProgress?.status).toBe('completed')
+    expect(afterLateProgress?.canCancel).toBe(false)
+    expect(afterLateProgress?.progress).toBe(100)
+
+    // 模拟竞态窗口内仍包含该任务的陈旧队列快照
+    emitWs('assembly_queue_status', {
+      running_tasks: [{ id: 'asm_race', name: '1_asm', status: 'running', progress: 100, last_step: '组装完成' }],
+      waiting_tasks: [],
+    })
+    const afterStaleSnap = taskCenter.tasks.find((t) => t.uid === 'assembly:asm_race')
+    expect(afterStaleSnap?.status).toBe('completed')
+    expect(afterStaleSnap?.canCancel).toBe(false)
+    expect(taskCenter.runningCount).toBe(0)
+  })
+
+  it('打开任务中心抽屉时应自动触发一次 refreshAll 同步最新状态', async () => {
+    apiGetMock.mockResolvedValue({})
+    const taskCenter = useTaskCenterStore()
+    expect(apiGetMock).toHaveBeenCalledTimes(0)
+
+    taskCenter.openDrawer()
+    await vi.waitFor(() => expect(apiGetMock).toHaveBeenCalled())
+    await vi.waitFor(() => expect(taskCenter.isRefreshing).toBe(false))
+
+    apiGetMock.mockClear()
+    taskCenter.closeDrawer()
+    taskCenter.toggleDrawer()
+    await vi.waitFor(() => expect(apiGetMock).toHaveBeenCalled())
+    await vi.waitFor(() => expect(taskCenter.isRefreshing).toBe(false))
+
+    // 空对象 {}（缺少队列字段）不应把活跃任务误标为 completed
+    await taskCenter.init()
+    emitWs('assembly_progress', { task_id: 'asm_keep', progress: 30, step: '建图中', status: 'running' })
+    await taskCenter.refreshAll()
+    expect(taskCenter.tasks.find((t) => t.uid === 'assembly:asm_keep')?.status).toBe('running')
+  })
 })

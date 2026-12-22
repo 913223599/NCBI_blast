@@ -204,18 +204,22 @@ const isQueuePaused = computed(() =>
 
 .queue-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 12px;
   margin-top: 12px;
   width: 100%;
 }
 
 .btn-cancel,
+.btn-suspend,
 .btn-new {
-  flex: 1;
+  flex: 1 1 120px;
   height: 40px;
+  padding: 0 14px;
   border-radius: 8px;
   font-size: 0.85rem;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   transition: all 0.2s;
 }
@@ -260,5 +264,6 @@ const isQueuePaused = computed(() =>
 
 .btn-suspend:hover {
   background: #fef3c7;
+  border-color: #fbbf24;
 }
 </style>

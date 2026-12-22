@@ -267,70 +267,76 @@ void fileInputRef
         />
       </div>
 
-      <div class="adv-toggle-row">
-        <button type="button" class="wb-btn-link" @click="showAdvanced = !showAdvanced">
-          {{ showAdvanced ? '收起高级参数' : '高级参数' }}
-        </button>
-      </div>
-
-      <div v-if="showAdvanced" class="wb-surface-muted adv-grid">
-        <div class="adv-field">
-          <label>线程数</label>
-          <input v-model.number="form.threads" type="number" min="1" max="64" class="wb-input" />
+      <details
+        class="adv-panel"
+        :open="showAdvanced"
+        @toggle="showAdvanced = ($event.currentTarget as HTMLDetailsElement).open"
+      >
+        <summary class="adv-summary">
+          <span class="adv-summary-label">高级参数</span>
+          <span class="adv-summary-hint">线程数、遗传密码表、PHROG 阈值与增强引擎</span>
+        </summary>
+        <div class="adv-grid">
+          <div class="adv-field">
+            <label>线程数</label>
+            <input v-model.number="form.threads" type="number" min="1" max="64" class="wb-input" />
+          </div>
+          <div class="adv-field">
+            <label>密码表</label>
+            <select v-model.number="form.genetic_code" class="wb-select">
+              <option :value="11">Table 11（标准）</option>
+              <option :value="4">Table 4（支原体）</option>
+              <option :value="15">Table 15（重编码 TAG-&gt;Gln）</option>
+            </select>
+          </div>
+          <div class="adv-field">
+            <label>PHROG Score 下限</label>
+            <input v-model.number="form.score_cutoff" type="number" min="15" max="200" step="1" class="wb-input" />
+          </div>
+          <div class="adv-field">
+            <label>E-value 上限</label>
+            <input v-model.number="form.evalue_cutoff" type="number" step="0.0001" class="wb-input" />
+          </div>
+          <div class="adv-checks">
+            <label class="chk-row">
+              <input v-model="form.auto_select_genetic_code" type="checkbox" />
+              <span>自动评估 11 / 4 / 15 遗传密码表</span>
+            </label>
+            <label class="chk-row">
+              <input v-model="form.enable_checkv" type="checkbox" />
+              <span>启用 CheckV 完整度与宿主污染门控</span>
+            </label>
+            <label class="chk-row">
+              <input v-model="form.force_hmm_rescan" type="checkbox" />
+              <span>强制重跑 PHROG HMM</span>
+            </label>
+            <label class="chk-row" :class="{ disabled: !capabilities?.phagetailfinder_ready }">
+              <input v-model="form.enable_phagetailfinder" type="checkbox" :disabled="!capabilities?.phagetailfinder_ready" />
+              <span>PhageTailFinder 尾部识别</span>
+            </label>
+            <label v-if="form.enable_phagetailfinder && capabilities?.phagetailfinder_ready" class="chk-row">
+              <input v-model="form.ptf_accurate_mode" type="checkbox" />
+              <span>PhageTailFinder 保守模式</span>
+            </label>
+            <label class="chk-row" :class="{ disabled: !capabilities?.ai_classifier_ready }">
+              <input v-model="form.enable_ai_classifier" type="checkbox" :disabled="!capabilities?.ai_classifier_ready" />
+              <span>AI 双轨分类</span>
+            </label>
+            <label class="chk-row" :class="{ disabled: !capabilities?.phold_ready }">
+              <input v-model="form.enable_phold_enhance" type="checkbox" :disabled="!capabilities?.phold_ready" />
+              <span>Phold 3D 复核</span>
+            </label>
+          </div>
+          <div v-if="form.enable_phold_enhance && capabilities?.phold_ready" class="adv-field">
+            <label>Phold 触发</label>
+            <select v-model="form.phold_trigger_mode" class="wb-select">
+              <option value="auto">自动（按条件）</option>
+              <option value="always">全部复核</option>
+              <option value="off">不执行</option>
+            </select>
+          </div>
         </div>
-        <div class="adv-field">
-          <label>密码表</label>
-          <select v-model.number="form.genetic_code" class="wb-select">
-            <option :value="11">Table 11（标准）</option>
-            <option :value="4">Table 4（支原体）</option>
-            <option :value="15">Table 15（重编码 TAG-&gt;Gln）</option>
-          </select>
-        </div>
-        <div class="adv-field">
-          <label>PHROG Score 下限</label>
-          <input v-model.number="form.score_cutoff" type="number" min="15" max="200" step="1" class="wb-input" />
-        </div>
-        <div class="adv-field">
-          <label>E-value 上限</label>
-          <input v-model.number="form.evalue_cutoff" type="number" step="0.0001" class="wb-input" />
-        </div>
-        <label class="chk-row">
-          <input v-model="form.auto_select_genetic_code" type="checkbox" />
-          <span>自动评估 11 / 4 / 15 遗传密码表</span>
-        </label>
-        <label class="chk-row">
-          <input v-model="form.enable_checkv" type="checkbox" />
-          <span>启用 CheckV 完整度与宿主污染门控</span>
-        </label>
-        <label class="chk-row">
-          <input v-model="form.force_hmm_rescan" type="checkbox" />
-          <span>强制重跑 PHROG HMM</span>
-        </label>
-        <label class="chk-row" :class="{ disabled: !capabilities?.phagetailfinder_ready }">
-          <input v-model="form.enable_phagetailfinder" type="checkbox" :disabled="!capabilities?.phagetailfinder_ready" />
-          <span>PhageTailFinder 尾部识别</span>
-        </label>
-        <label v-if="form.enable_phagetailfinder && capabilities?.phagetailfinder_ready" class="chk-row">
-          <input v-model="form.ptf_accurate_mode" type="checkbox" />
-          <span>PhageTailFinder 保守模式</span>
-        </label>
-        <label class="chk-row" :class="{ disabled: !capabilities?.ai_classifier_ready }">
-          <input v-model="form.enable_ai_classifier" type="checkbox" :disabled="!capabilities?.ai_classifier_ready" />
-          <span>AI 双轨分类</span>
-        </label>
-        <label class="chk-row" :class="{ disabled: !capabilities?.phold_ready }">
-          <input v-model="form.enable_phold_enhance" type="checkbox" :disabled="!capabilities?.phold_ready" />
-          <span>Phold 3D 复核</span>
-        </label>
-        <div v-if="form.enable_phold_enhance && capabilities?.phold_ready" class="adv-field">
-          <label>Phold 触发</label>
-          <select v-model="form.phold_trigger_mode" class="wb-select">
-            <option value="auto">自动（按条件）</option>
-            <option value="always">全部复核</option>
-            <option value="off">不执行</option>
-          </select>
-        </div>
-      </div>
+      </details>
 
       <div class="submit-bar">
         <span v-if="isBatchSubmission" class="queue-hint batch">{{ plannedTaskCount }} 个任务待入队</span>
@@ -349,11 +355,12 @@ void fileInputRef
 </template>
 
 <style scoped>
-.setup-shell, .upload-wrap, .linked-box, .discovery-opts { display: flex; flex-direction: column; gap: 10px; }
-.engine-banner { background: linear-gradient(135deg, #f8fafc, #eff6ff); border: 1px solid #dbeafe; border-radius: 14px; padding: 10px 14px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-.eb-left h3 { margin: 0; font-size: 0.98rem; color: #0f172a; }
-.eb-chips, .sf-actions { display: flex; gap: 6px; flex-wrap: wrap; flex-shrink: 0; }
-.setup-card { border-radius: 14px; padding: 14px; gap: 10px; }
+.setup-shell, .upload-wrap, .linked-box, .discovery-opts { display: flex; flex-direction: column; gap: 12px; }
+.engine-banner { background: linear-gradient(135deg, #f8fafc, #eff6ff); border: 1px solid #dbeafe; border-radius: 14px; padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.eb-left h3 { margin: 0; font-size: 1rem; font-weight: 700; color: #0f172a; }
+.eb-chips { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.sf-actions { display: flex; gap: 6px; flex-wrap: wrap; flex-shrink: 0; }
+.setup-card { border-radius: 14px; padding: 16px 18px; gap: 14px; }
 .field-row { display: flex; align-items: center; gap: 8px; }
 .flex-1 { flex: 1; }
 .field-label { font-size: 0.84rem; font-weight: 600; color: #334155; white-space: nowrap; }
@@ -386,12 +393,26 @@ void fileInputRef
 .src-meta { margin-top: 3px; font-size: 0.76rem; color: #64748b; }
 .region-opt { display: flex; align-items: center; gap: 10px; font-size: 0.82rem; color: #334155; }
 .num-input { width: 90px; }
-.adv-toggle-row { display: flex; justify-content: flex-start; }
-.adv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px; }
-.adv-field { display: flex; flex-direction: column; gap: 4px; font-size: 0.8rem; color: #475569; }
-.chk-row { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; font-size: 0.83rem; color: #334155; cursor: pointer; }
+.adv-panel { border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff; overflow: hidden; }
+.adv-summary { list-style: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 14px; background: #f8fafc; cursor: pointer; user-select: none; color: #334155; font-size: 0.84rem; font-weight: 600; transition: background 0.15s ease; }
+.adv-summary::-webkit-details-marker { display: none; }
+.adv-summary:hover { background: #f1f5f9; }
+.adv-summary::before { content: ''; width: 0.5em; height: 0.5em; border-right: 2px solid #64748b; border-bottom: 2px solid #64748b; transform: rotate(-45deg); flex-shrink: 0; margin-right: 2px; transition: transform 0.2s ease; }
+.adv-panel[open] > .adv-summary::before { transform: rotate(45deg); }
+.adv-panel[open] > .adv-summary { border-bottom: 1px solid #e2e8f0; }
+.adv-summary-label { color: #1e293b; }
+.adv-summary-hint { font-size: 0.76rem; font-weight: 400; color: #64748b; }
+.adv-panel::details-content { interpolate-size: allow-keywords; overflow: clip; contain: layout; }
+.adv-panel:not([open])::details-content { block-size: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .adv-panel::details-content { transition: block-size, content-visibility, display; transition-duration: 0.22s; transition-timing-function: ease-in-out; transition-behavior: allow-discrete; }
+}
+.adv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px 14px; padding: 14px 16px; background: #ffffff; }
+.adv-field { display: flex; flex-direction: column; gap: 5px; font-size: 0.8rem; font-weight: 600; color: #475569; }
+.adv-checks { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px 14px; padding-top: 4px; border-top: 1px dashed #e2e8f0; }
+.chk-row { display: flex; align-items: center; gap: 8px; font-size: 0.82rem; color: #334155; cursor: pointer; }
 .chk-row.disabled { color: #94a3b8; cursor: not-allowed; }
-.submit-bar { padding-top: 8px; border-top: 1px solid #f1f5f9; }
+.submit-bar { padding-top: 12px; border-top: 1px solid #f1f5f9; }
 .queue-hint { font-size: 0.8rem; color: #64748b; }
 .queue-hint.batch { color: #1d4ed8; font-weight: 600; }
 </style>

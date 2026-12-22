@@ -468,7 +468,7 @@ class AssemblerStep(BaseAssemblyStep):
             self.context.update("assembly_stats", self._parse_assembly_stats(assembly_fasta, safe_work_dir))
             self.status = "completed"
             if self.on_progress:
-                self.on_progress(100, "组装完成")
+                self.on_progress(98, "组装核心完成，正在校验产物并统计指标...")
             return True
 
         reason = self._diagnose_failure(safe_work_dir)

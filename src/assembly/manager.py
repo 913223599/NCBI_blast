@@ -114,16 +114,18 @@ class AssemblyManager:
         assembler = AssemblerStep(ctx)
         self.active_steps[task_id] = assembler
 
-        # 单调递增保护锁：记录当前任务已报告的最大进度，防止回退
+        # 单调递增保护锁：记录当前任务已报告的最大进度，防止回退；终态后拒绝再发 running
         current_max_progress = 0.0
+        is_finalized = False
 
-        # 进度与状态广播回调 (线程安全派发，单调递增保护；中止态直接忽略)
+        # 进度与状态广播回调 (线程安全派发，单调递增保护；中止态或终态直接忽略)
         def on_step_progress(progress_val: float, desc_text: Optional[str] = None):
             nonlocal current_max_progress
-            if getattr(ctx, "is_aborted", False):
+            if is_finalized or getattr(ctx, "is_aborted", False):
                 return
             desc = desc_text or "计算中..."
-            safe_progress = max(current_max_progress, float(progress_val))
+            clamped_progress = min(99.0, float(progress_val))
+            safe_progress = max(current_max_progress, clamped_progress)
             current_max_progress = safe_progress
 
             self.logger.info(f"[{task_id}] 组装进度: {safe_progress:.1f}% - {desc}")
@@ -163,6 +165,7 @@ class AssemblyManager:
             success = await assembler.execute()
 
             if getattr(ctx, "is_aborted", False):
+                is_finalized = True
                 self.logger.warning(f"任务 {task_id} 已被用户中止")
                 assembly_db.update_task_progress(task_id, "ABORTED", 0, "aborted")
                 return {"status": "aborted", "task_id": task_id}
@@ -206,6 +209,7 @@ class AssemblyManager:
                         except Exception as cv_exc:
                             self.logger.warning(f"任务 {task_id} CheckV 评估失败（不影响组装结果）: {cv_exc}")
 
+                is_finalized = True
                 assembly_db.update_task_progress(task_id, "COMPLETED", 100, "completed")
                 assembly_db.update_task_metrics(
                     task_id,
@@ -235,6 +239,7 @@ class AssemblyManager:
                     "fasta_path": str(asm_fasta) if asm_fasta else None
                 }
             else:
+                is_finalized = True
                 err_msg = assembler.last_error or "NGCS 组装未产生有效产物"
                 self.logger.error(f"任务 {task_id} 组装失败: {err_msg}")
                 assembly_db.update_task_progress(task_id, "FAILED", 0, "failed", error=err_msg)
@@ -250,6 +255,7 @@ class AssemblyManager:
                 return {"status": "error", "message": err_msg, "task_id": task_id}
 
         except Exception as e:
+            is_finalized = True
             self.logger.error(f"任务 {task_id} 执行异常: {e}", exc_info=True)
             assembly_db.update_task_progress(task_id, "ERROR", 0, "failed", error=str(e))
             return {"status": "error", "message": str(e), "task_id": task_id}

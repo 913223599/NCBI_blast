@@ -66,7 +66,9 @@ const emit = defineEmits<{
                 <path d="M12 8v4l3 3m6-3a9 9 0 1 1-18 0 9 9 0 0 1 18 0z" />
               </svg>
             </slot>
-            <span>{{ props.sidebarTitle }}</span>
+            <span class="wb-sidebar-title-text" :title="props.sidebarTitle">{{ props.sidebarTitle }}</span>
+          </div>
+          <div class="wb-sidebar-actions">
             <span
               v-if="props.queueCount > 0"
               class="queue-counter-tag"
@@ -74,19 +76,19 @@ const emit = defineEmits<{
             >
               {{ props.queueCountText || `排队中 ${props.queueCount}` }}
             </span>
+            <button
+              type="button"
+              class="new-task-btn"
+              :title="props.newButtonTitle || undefined"
+              @click="emit('new-task')"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                <line x1="12" y1="5" x2="12" y2="19" />
+                <line x1="5" y1="12" x2="19" y2="12" />
+              </svg>
+              <span>{{ props.newButtonLabel }}</span>
+            </button>
           </div>
-          <button
-            type="button"
-            class="new-task-btn"
-            :title="props.newButtonTitle || undefined"
-            @click="emit('new-task')"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-              <line x1="12" y1="5" x2="12" y2="19" />
-              <line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
-            <span>{{ props.newButtonLabel }}</span>
-          </button>
         </div>
 
         <slot name="sidebar-extra" />
@@ -217,6 +219,7 @@ const emit = defineEmits<{
 
 .wb-shell-container.mode-sticky .wb-sidebar-top {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
@@ -266,8 +269,10 @@ const emit = defineEmits<{
 
 .wb-shell-container.mode-full .wb-sidebar-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 14px 16px;
   border-bottom: 1px solid #f1f5f9;
 }
@@ -294,13 +299,34 @@ const emit = defineEmits<{
 
 /* 共享顶部组件样式 */
 .wb-sidebar-title {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   font-weight: 700;
   color: #1e293b;
   font-size: 14px;
+  flex: 1 0 auto;
+  max-width: 100%;
   min-width: 0;
+}
+
+.wb-sidebar-title :deep(svg) {
+  flex-shrink: 0;
+}
+
+.wb-sidebar-title-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-sidebar-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
 }
 
 .queue-counter-tag {
