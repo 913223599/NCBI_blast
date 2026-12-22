@@ -612,6 +612,22 @@ def _find_up_to_date_ngcs_binary(project_root: Path, sources: tuple[Path, ...]) 
     return None
 
 
+def _collect_ngcs_native_sources(native_dir: Path) -> tuple[Path, ...]:
+    """收集 NGCS C++20 核心全部源码与头文件（排除 test_*.cpp），以入口源文件存在作为就绪前提。"""
+    entry = native_dir / "ngcs_unitig_engine.cpp"
+    if not entry.is_file():
+        return ()
+    collected: List[Path] = []
+    for pattern in ("*.hpp", "*.h", "*.cpp"):
+        for path in sorted(native_dir.glob(pattern)):
+            if not path.is_file():
+                continue
+            if path.suffix == ".cpp" and path.name.startswith("test_"):
+                continue
+            collected.append(path)
+    return tuple(collected)
+
+
 def heal_ngcs_native_engine(
     project_root: Path,
     *,
@@ -620,12 +636,8 @@ def heal_ngcs_native_engine(
 ) -> Dict[str, Any]:
     """检测内置 NGCS C++20 短读长核心是否就绪；缺失或过期时按需调用构建脚本（失败仅告警不阻塞启动）。"""
     native_dir = project_root / "src" / "assembly" / "ngcs" / "native"
-    sources = (
-        native_dir / "ngcs_unitig_engine.cpp",
-        native_dir / "compact_kmer_v2.hpp",
-        native_dir / "compact_dbg_v2.hpp",
-    )
-    if not all(src.is_file() for src in sources):
+    sources = _collect_ngcs_native_sources(native_dir)
+    if not sources:
         return {
             "present": False,
             "ready": False,
