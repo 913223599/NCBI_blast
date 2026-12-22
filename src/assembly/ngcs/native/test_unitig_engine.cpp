@@ -19,6 +19,13 @@
 //  15. Multi-round PE repeat resolution (tandem double repeat, 110 bp repeat, IK=31 votes>=2 anti-collision)
 //  16. Low-depth Mercy k-mer gap rescue & prior coverage inheritance (blocked when main_peak > 80)
 //  17. Small high-copy plasmid spike anti-hijack & depth-aware high-k skip gate
+//  18. Bloom 1x accounting, low-depth k=119 SNR anti-hijack, density normalization & meta high-depth fix
+//  19. Prior graph seam projection (bloom_test_only) & deadend-guided 1x mercy k-mer rescue
+//  20. Metagenome forked weak bridge cleanup (<100x) & safe containment dedup (237 bp 1-SNP)
+//  21. GraphSeedIndex + ReadPathStore (no 206 bp overlap blindspot, >=97.5% chimeric rejection, InsertDist)
+//  22. HaplotypeBubblePhaser across >120 continuous SNP bubbles (ANI 99%, 0 switch error)
+//  23. ExSpanderPathResolver (imperfect long repeat, inverted repeat, self-loop safety, 200x chimera guard)
+//  24. DeadEndLocalAssembler (local k=25 gap bridging) & PE + self-overlap circularization
 
 #include <algorithm>
 #include <cassert>
@@ -35,6 +42,8 @@
 #include <vector>
 
 #include "compact_dbg_v2.hpp"
+#include "read_path_index.hpp"
+#include "path_expander_phasing.hpp"
 
 using namespace ngcs_v2;
 namespace fs = std::filesystem;
@@ -887,7 +896,7 @@ void test_12_packed_pool_and_bloom_filter() {
     std::cout << "[TEST 12] 4-bit ReadPairPool lossless round-trip & Bloom Filter 1x pre-filter...\n";
     // Part A: 4-bit packed ReadPairPool round-trip & 2.4 Gbp default cap
     {
-        static_assert(ReadPairPool::DEFAULT_MAX_TOTAL_BASES == 2400000000ULL);
+        static_assert(ReadPairPool::DEFAULT_MAX_TOTAL_BASES == 4000000000ULL);
         std::string fq1 = TMP_DIR + "/t12_r1.fq";
         std::string fq2 = TMP_DIR + "/t12_r2.fq";
         std::vector<std::string> seq1s = {
@@ -1354,6 +1363,868 @@ void test_17_plasmid_spike_guard_and_high_k_skip() {
     std::cout << "  PASS (small plasmid spike ignored, high-k skip gate exact)\n";
 }
 
+void test_18_bloom_low_depth_snr_and_meta_inversion() {
+    std::cout << "[TEST 18] Bloom low-depth SNR anti-hijack, bucket-width density norm & meta inversion...\n";
+
+    // Part A: 复现 s5 k=119：Bloom 导致 bins[1]==0，真实单拷贝峰位于 c=8，2x/4x 重复峰位于 c=36
+    {
+        CoverageHistogram h;
+        // 模拟 Bloom 滤除 1x 后仅剩少量 2x 错误
+        h.add(2, 18000);
+        h.add(3, 8000);
+        for (uint32_t c = 4; c <= 20; ++c) {
+            double d = (static_cast<double>(c) - 8.0) / 3.2;
+            h.add(c, static_cast<uint64_t>(std::round(120000.0 * std::exp(-0.5 * d * d))));
+        }
+        // 远端高拷贝小重复峰 (c=36)
+        for (uint32_t c = 28; c <= 44; ++c) {
+            double d = (static_cast<double>(c) - 36.0) / 3.0;
+            h.add(c, static_cast<uint64_t>(std::round(15000.0 * std::exp(-0.5 * d * d))));
+        }
+        auto snr = estimate_spectral_snr_valley(h, "isolate", 8.5);
+        std::cout << "  s5-like main_peak=" << snr.main_peak << " min_cov=" << snr.min_cov << "\n";
+        assert(snr.main_peak >= 6 && snr.main_peak <= 12);
+        assert(snr.min_cov >= 2 && snr.min_cov <= 4);
+    }
+
+    // Part B: 桶宽密度归一化（c=600 落在 bin>=512 桶宽 32，原始计数虚高但不应劫持 c=120 宽主峰）
+    {
+        CoverageHistogram h;
+        h.add(1, 50000);
+        h.add(2, 10000);
+        h.add(3, 2000);
+        for (uint32_t c = 70; c <= 170; ++c) {
+            double d = (static_cast<double>(c) - 120.0) / 22.0;
+            h.add(c, static_cast<uint64_t>(std::round(8000.0 * std::exp(-0.5 * d * d))));
+        }
+        // 宽 32 的 bin 中总计数 40000 -> 原始高度 40000 >> 8000，但密度 40000/32 = 1250 << 8000
+        h.add(600, 40000);
+        auto snr = estimate_spectral_snr_valley(h, "isolate");
+        std::cout << "  density-norm main_peak=" << snr.main_peak << "\n";
+        assert(snr.main_peak >= 95 && snr.main_peak <= 145);
+    }
+
+    // Part C: metagenome 高深清晰单主峰（valley=7, vv < 0.02*mv）不应因 valley>4 反退回 min_cov=2
+    {
+        CoverageHistogram h_meta_hi;
+        h_meta_hi.add(1, 80000);
+        h_meta_hi.add(2, 20000);
+        h_meta_hi.add(3, 5000);
+        h_meta_hi.add(4, 1500);
+        h_meta_hi.add(5, 400);
+        h_meta_hi.add(6, 120);
+        h_meta_hi.add(7, 30);
+        for (uint32_t c = 150; c <= 250; ++c) {
+            double d = (static_cast<double>(c) - 200.0) / 20.0;
+            h_meta_hi.add(c, static_cast<uint64_t>(std::round(15000.0 * std::exp(-0.5 * d * d))));
+        }
+        auto snr_hi = estimate_spectral_snr_valley(h_meta_hi, "metagenome");
+        std::cout << "  meta-200x valley=" << snr_hi.valley << " min_cov=" << snr_hi.min_cov << "\n";
+        assert(snr_hi.min_cov == 4u);
+
+        // 双峰多物种连续谱（谷底相对较高 vv >= 0.08*mv）应保留 min_cov=2
+        CoverageHistogram h_meta_multi;
+        h_meta_multi.add(1, 50000);
+        h_meta_multi.add(2, 10000);
+        for (uint32_t c = 3; c <= 39; ++c) h_meta_multi.add(c, 2500);
+        for (uint32_t c = 40; c <= 90; ++c) {
+            double d = (static_cast<double>(c) - 65.0) / 12.0;
+            h_meta_multi.add(c, static_cast<uint64_t>(std::round(15000.0 * std::exp(-0.5 * d * d))));
+        }
+        auto snr_m = estimate_spectral_snr_valley(h_meta_multi, "metagenome");
+        assert(snr_m.min_cov == 2u);
+    }
+
+    // Part D: Bloom approx_1x_filtered 计入 build_histogram().bins[1]
+    {
+        std::mt19937_64 rng(18104);
+        std::vector<std::string> reads;
+        for (int i = 0; i < 60; ++i) reads.push_back(make_random_dna(25, rng, 0.50));
+        CanonicalKmerTable<uint64_t> tbl(25, 2, 1024);
+        tbl.ingest_batch(reads);
+        auto h = tbl.build_histogram();
+        assert(h.bins[1] >= 55);
+    }
+
+    // Part E: 15,000x 宽对数桶噬菌体主峰抗低位 55x 背景小噪声峰劫持
+    {
+        CoverageHistogram h_phage;
+        h_phage.add(1, 200000);
+        // 平滑衰减的测序错误云尾部（2..150x），模拟超高深度噬菌体真实谱形
+        for (uint32_t c = 2; c <= 150; ++c) {
+            uint64_t err_c = static_cast<uint64_t>(std::max(1.0, 20000.0 / std::pow(static_cast<double>(c), 1.6)));
+            h_phage.add(c, err_c);
+        }
+        // 在 c=55 叠加一个小背景宿主噪声尖峰（~100 k-mer）
+        h_phage.add(55, 80);
+        // 在 [13000..17000] 分布 95,000 个主噬菌体 k-mer（跨越多个宽对数桶）
+        for (uint32_t i = 0; i < 95u; ++i) {
+            uint32_t c = 13000u + (i * 4000u) / 94u;
+            h_phage.add(c, 1000u);
+        }
+        auto snr_iso = estimate_spectral_snr_valley(h_phage, "isolate");
+        auto snr_meta = estimate_spectral_snr_valley(h_phage, "metagenome");
+        std::cout << "  phage-15k iso_pk=" << snr_iso.main_peak << " iso_mc=" << snr_iso.min_cov
+                  << " meta_pk=" << snr_meta.main_peak << " meta_mc=" << snr_meta.min_cov << "\n";
+        assert(snr_iso.main_peak >= 10000);
+        assert(snr_iso.has_clear_valley);
+        assert(snr_iso.min_cov >= 50u);
+        assert(snr_meta.main_peak >= 10000);
+        assert(snr_meta.min_cov == 4u);
+    }
+
+    std::cout << "  PASS (s5-like SNR locked, density norm exact, meta 200x min_cov=4, bins[1] populated, phage-15k locked)\n";
+}
+
+void test_19_prior_edge_projection_and_1x_deadend_mercy() {
+    std::cout << "[TEST 19] Prior graph seam projection & deadend-guided 1x mercy k-mer rescue...\n";
+    // Part A: k=99 -> k=119 接缝 1x 覆盖验证投影 + metagenome 高主峰不误杀短低丰度 unitig
+    {
+        constexpr int prev_k = 99;
+        constexpr int cur_k = 119;
+        constexpr int prev_ol = prev_k - 1;
+        std::mt19937_64 rng(19101);
+        std::string full = make_random_dna(420, rng, 0.50);
+        std::string s1 = full.substr(0, 250);
+        std::string s2 = full.substr(250 - prev_ol); // 重叠 98 bp，总拼 full (420 bp)
+
+        BidirectedUnitigGraph prev_g(prev_k);
+        prev_g.nodes.push_back({0, s1, 15.0, false, true});
+        prev_g.nodes.push_back({1, s2, 15.0, false, true});
+        prev_g.out_adj.assign(4, {});
+        prev_g.add_edge({0, 0}, {1, 0});
+
+        // 构造 1 条跨越接缝的真实读段（只进 Bloom 1x，不达 count>=2）
+        std::string bridge_read = full.substr(120, 150);
+        std::string fq1 = TMP_DIR + "/t19a_r1.fq";
+        {
+            std::ofstream f1(fq1);
+            // 两侧各放 6 次让主序列稳定，接缝区仅放 1 次 bridge_read
+            for (int i = 0; i < 6; ++i) {
+                f1 << "@l" << i << "\n" << full.substr(0, 150) << "\n+\n" << std::string(150, 'I') << "\n";
+                f1 << "@r" << i << "\n" << full.substr(270, 150) << "\n+\n" << std::string(150, 'I') << "\n";
+            }
+            f1 << "@b0\n" << bridge_read << "\n+\n" << std::string(150, 'I') << "\n";
+        }
+        ReadPairPool pool = ReadPairPool::try_load(fq1, "");
+        assert(pool.loaded);
+
+        CanonicalKmerTable<uint256_kmer> tbl(cur_k, 2, 1024, 16ULL * 1024 * 1024);
+        tbl.ingest_pool(pool);
+        size_t raised = inject_prior_graph(tbl, prev_g, prev_k, 4u, 2.0, 150.0, 300, "metagenome");
+        assert(raised > 0);
+        auto unitigs = tbl.extract_compacted_unitigs(4u);
+        assert(unitigs.size() == 1);
+        assert(unitigs[0].seq == full || unitigs[0].seq == rev_comp_str(full));
+    }
+
+    // Part B: 80x 模拟基因组中 18 bp GC dropout 处仅 1 条 read 覆盖（1x，被 Bloom 丢弃）
+    {
+        constexpr int k = 55;
+        std::mt19937_64 rng(19102);
+        std::string genome = make_random_dna(380, rng, 0.50);
+        // 左侧 [0..205) 最后 solid 55-mer 起点 150; 右侧 [170..380) 首个 solid 55-mer 起点 170
+        // 中间缺口 55-mer 起点 [151..169] 共 19 个 k-mer，仅 1 条跨越 read 覆盖
+        std::string fq1 = TMP_DIR + "/t19b_r1.fq";
+        std::string noise = make_random_dna(150, rng, 0.50);
+        {
+            std::ofstream f1(fq1);
+            for (int rep = 0; rep < 40; ++rep) {
+                f1 << "@l" << rep << "\n" << genome.substr(0, 205) << "\n+\n" << std::string(205, 'I') << "\n";
+                f1 << "@r" << rep << "\n" << genome.substr(170, 210) << "\n+\n" << std::string(210, 'I') << "\n";
+            }
+            // 仅 1 条真实 1x 桥接读段
+            f1 << "@m0\n" << genome.substr(90, 180) << "\n+\n" << std::string(180, 'I') << "\n";
+            // 1 条随机 1x 错误读段
+            f1 << "@n0\n" << noise << "\n+\n" << std::string(150, 'I') << "\n";
+        }
+        ReadPairPool pool = ReadPairPool::try_load(fq1, "");
+        assert(pool.loaded);
+        CanonicalKmerTable<uint128_kmer> tbl(k, 4, 2048, 16ULL * 1024 * 1024);
+        tbl.ingest_pool(pool);
+        auto before_u = tbl.extract_compacted_unitigs(5u);
+        assert(before_u.size() >= 2);
+        tbl.clear_visited_bits();
+
+        size_t rescued = tbl.rescue_deadend_1x_mercy_kmers(fq1, "", 0, 5u, "isolate", &pool);
+        assert(rescued > 0);
+        KmerCodec<uint128_kmer> codec(k);
+        uint128_kmer nkm;
+        assert(codec.encode(noise, 10, nkm));
+        assert(tbl.get_count(codec.canonical(nkm)) == 0u);
+
+        auto after_u = tbl.extract_compacted_unitigs(5u);
+        assert(after_u.size() == 1);
+        assert(after_u[0].seq == genome || after_u[0].seq == rev_comp_str(genome));
+    }
+
+    std::cout << "  PASS (seam edge projected via bloom_test_only, 80x 1x-dropout stitched, noise=0)\n";
+}
+
+void test_20_meta_weak_bridge_and_safe_dedup() {
+    std::cout << "[TEST 20] Metagenome forked weak bridge cleanup (<100x) & safe containment dedup...\n";
+    constexpr int k = 31;
+    constexpr int ol = k - 1;
+    std::mt19937_64 rng(20101);
+
+    // Part A: ref_cov = 45.0 的分叉弱嵌合桥（c=2.0）必须被删，非分叉唯一桥（c=2.0）必须保留
+    {
+        std::string l1 = make_random_dna(150, rng, 0.50);
+        std::string l2 = make_random_dna(150, rng, 0.50);
+        std::string r1 = make_random_dna(150, rng, 0.50);
+        std::string r2 = make_random_dna(150, rng, 0.50);
+        std::string weak_fork = l1.substr(l1.size() - ol) + make_random_dna(20, rng, 0.50) + r1.substr(0, ol);
+        std::string s_u1 = make_random_dna(150, rng, 0.50);
+        std::string s_u2 = make_random_dna(150, rng, 0.50);
+        std::string weak_sole = s_u1.substr(s_u1.size() - ol) + make_random_dna(20, rng, 0.50) + s_u2.substr(0, ol);
+
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back({0, l1, 45.0, false, true});
+        g.nodes.push_back({1, l2, 45.0, false, true});
+        g.nodes.push_back({2, r1, 45.0, false, true});
+        g.nodes.push_back({3, r2, 45.0, false, true});
+        g.nodes.push_back({4, weak_fork, 2.0, false, true});
+        g.nodes.push_back({5, s_u1, 45.0, false, true});
+        g.nodes.push_back({6, s_u2, 45.0, false, true});
+        g.nodes.push_back({7, weak_sole, 2.0, false, true});
+        g.out_adj.assign(16, {});
+        // 左侧 l1 -> l2 (主), l1 -> weak_fork (弱); 右侧 r2 -> r1 (主), weak_fork -> r1 (弱)
+        g.add_edge({0, 0}, {1, 0});
+        g.add_edge({3, 0}, {2, 0});
+        g.add_edge({0, 0}, {4, 0});
+        g.add_edge({4, 0}, {2, 0});
+        // 唯一桥: s_u1 -> weak_sole -> s_u2
+        g.add_edge({5, 0}, {7, 0});
+        g.add_edge({7, 0}, {6, 0});
+
+        size_t rem = g.remove_weak_bridges("metagenome");
+        assert(rem == 1);
+        assert(!g.nodes[4].active);
+        assert(g.nodes[7].active);
+    }
+
+    // Part B: 237 bp 单 SNP 双亚株分支在主图 0.9995 去重下必须双双保留
+    {
+        std::string a = make_random_dna(237, rng, 0.50);
+        std::string b = a;
+        b[118] = mutate_base(b[118], rng);
+        std::vector<Unitig> us = {
+            {0, a, 40.0, false, true},
+            {1, b, 15.0, false, true}
+        };
+        auto kept_strict = dedup_strict_containment(us, 0.9995);
+        assert(kept_strict.size() == 2);
+        // 回归确认旧阈值 0.995 确实会误删 237 bp 单 SNP
+        auto kept_old = dedup_strict_containment(us, 0.995);
+        assert(kept_old.size() == 1);
+    }
+
+    std::cout << "  PASS (forked weak bridge removed at 45x, sole bridge preserved, 237bp 1-SNP preserved)\n";
+}
+
+void test_21_read_path_store_no_overlap_blindspot() {
+    std::cout << "[TEST 21] GraphSeedIndex + ReadPathStore (no 206bp blindspot, >=97.5% guard, InsertDist)...\n";
+    constexpr int k = 119;
+    constexpr int ol = k - 1;
+    std::mt19937_64 rng(21101);
+
+    // 构造 k=119 气泡链: B1a/B1b (237 bp) -> M1 (150 bp < 206 bp 旧索引黑洞!) -> B2a/B2b (237 bp)
+    std::string u_pre = make_random_dna(300, rng, 0.50);
+    std::string m1 = make_random_dna(150, rng, 0.50);
+    std::string u_post = make_random_dna(300, rng, 0.50);
+
+    std::string b1a = u_pre.substr(u_pre.size() - ol) + std::string(1, 'A') + m1.substr(0, ol);
+    std::string b1b = u_pre.substr(u_pre.size() - ol) + std::string(1, 'T') + m1.substr(0, ol);
+    std::string b2a = m1.substr(m1.size() - ol) + std::string(1, 'C') + u_post.substr(0, ol);
+    std::string b2b = m1.substr(m1.size() - ol) + std::string(1, 'G') + u_post.substr(0, ol);
+
+    BidirectedUnitigGraph g(k);
+    g.nodes.push_back({0, u_pre, 40.0, false, true});
+    g.nodes.push_back({1, b1a, 25.0, false, true});
+    g.nodes.push_back({2, b1b, 15.0, false, true});
+    g.nodes.push_back({3, m1, 40.0, false, true});
+    g.nodes.push_back({4, b2a, 25.0, false, true});
+    g.nodes.push_back({5, b2b, 15.0, false, true});
+    g.nodes.push_back({6, u_post, 40.0, false, true});
+    g.out_adj.assign(14, {});
+    g.add_edge({0, 0}, {1, 0}); g.add_edge({0, 0}, {2, 0});
+    g.add_edge({1, 0}, {3, 0}); g.add_edge({2, 0}, {3, 0});
+    g.add_edge({3, 0}, {4, 0}); g.add_edge({3, 0}, {5, 0});
+    g.add_edge({4, 0}, {6, 0}); g.add_edge({5, 0}, {6, 0});
+
+    // 拼接真单倍型 A 与 B
+    std::string hapA = u_pre + b1a.substr(ol) + m1.substr(ol) + b2a.substr(ol) + u_post.substr(ol);
+    // 跨越 B1a 的 SNP (pos 300) -> M1 (301..450) -> B2a 的 SNP (pos 451) 的读段 (长 180 bp)
+    size_t snp1_pos = u_pre.size();
+    std::string span_read = hapA.substr(snp1_pos - 10, 180);
+    // 仅共享前 62 bp（2个 31-mer），后 88 bp 随机的嵌合读段（一致率远低于 97.5%）
+    std::string chimera = u_pre.substr(20, 62) + make_random_dna(88, rng, 0.50);
+
+    // 另外放入一个 2000 bp 长节点与 300 对插入长度 ~420+-40 的读段校验 InsertDist
+    std::string long_u = make_random_dna(2000, rng, 0.50);
+    g.nodes.push_back({7, long_u, 40.0, false, true});
+    g.out_adj.emplace_back();
+    g.out_adj.emplace_back();
+
+    std::string fq1 = TMP_DIR + "/t21_r1.fq";
+    std::string fq2 = TMP_DIR + "/t21_r2.fq";
+    {
+        std::ofstream f1(fq1), f2(fq2);
+        std::string r_dummy = make_random_dna(150, rng, 0.50);
+        f1 << "@span/1\n" << span_read << "\n+\n" << std::string(span_read.size(), 'I') << "\n";
+        f2 << "@span/2\n" << r_dummy << "\n+\n" << std::string(r_dummy.size(), 'I') << "\n";
+        f1 << "@chi/1\n" << chimera << "\n+\n" << std::string(chimera.size(), 'I') << "\n";
+        f2 << "@chi/2\n" << r_dummy << "\n+\n" << std::string(r_dummy.size(), 'I') << "\n";
+        size_t id = 0;
+        simulate_pe_reads(long_u, false, 30.0, 150, 420.0, 40.0, 0.001, rng, f1, f2, "ins", id);
+    }
+
+    ReadPairPool pool = ReadPairPool::try_load(fq1, fq2);
+    assert(pool.loaded);
+    ReadPathStore rps;
+    rps.build(g, fq1, fq2, 0, 4, &pool);
+
+    // 校验 span_read (pair 0, r1) 精准恢复 [1, 3, 4] 完整多节点路径（含 150 bp M1 黑洞）
+    auto path0 = rps.get_path(0);
+    assert(rps.is_mapped(0));
+    assert(rps.is_unique(0));
+    bool has_b1a = false, has_m1 = false, has_b2a = false;
+    for (const auto& nd : path0) {
+        if (nd.u == 1) has_b1a = true;
+        if (nd.u == 3) has_m1 = true;
+        if (nd.u == 4) has_b2a = true;
+    }
+    assert(has_b1a && has_m1 && has_b2a);
+
+    // 校验嵌合读段 (pair 1, r1 -> slot 2) 被 >= 97.5% 一致率校验拒绝
+    assert(!rps.is_mapped(2));
+
+    // 校验 InsertDist
+    assert(rps.ins.estimated);
+    assert(rps.ins.mu >= 390.0 && rps.ins.mu <= 450.0);
+    assert(rps.ins.sigma >= 20.0 && rps.ins.sigma <= 65.0);
+    assert(rps.ins.in_range(420.0));
+    assert(!rps.ins.in_range(950.0));
+    assert(rps.ins.weight(420.0) > rps.ins.weight(540.0));
+    assert(rps.ins.weight(950.0) == 0.0f);
+
+    std::cout << "  PASS (multi-node [B1a,M1,B2a] recovered, chimera rejected, ins="
+              << rps.ins.mu << "+-" << rps.ins.sigma << ")\n";
+}
+
+void test_22_haplotype_bubble_phasing_chain() {
+    std::cout << "[TEST 22] HaplotypeBubblePhaser across >120 continuous SNP bubbles (ANI ~99%, 40x vs 18x)...\n";
+    std::mt19937_64 rng(22101);
+    std::string hap1 = make_random_dna(30000, rng, 0.50);
+    std::string hap2 = hap1;
+    // 每 180 bp 放置 1 个 SNP（约 160 个连续气泡，ANI ≈ 99.4%，间距远超 119 bp 且 < 420 bp insert）
+    for (size_t pos = 400; pos + 400 < hap1.size(); pos += 180) {
+        hap2[pos] = mutate_base(hap2[pos], rng);
+    }
+
+    std::string r1p = TMP_DIR + "/t22_r1.fq";
+    std::string r2p = TMP_DIR + "/t22_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(hap1, false, 40.0, 150, 420.0, 40.0, 0.001, rng, f1, f2, "h1", id);
+        simulate_pe_reads(hap2, false, 18.0, 150, 420.0, 40.0, 0.001, rng, f1, f2, "h2", id);
+    }
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+    assert(pool.loaded);
+
+    // TEST 22: use k=77 where hap2 (18x) has ~8.9x effective k-mer coverage (no dropout)
+    CanonicalKmerTable<uint256_kmer> tbl(77, 4, 4096, 32ULL * 1024 * 1024);
+    tbl.ingest_pool(pool);
+    auto hist = tbl.build_histogram();
+    auto snr = estimate_spectral_snr_valley(hist, "metagenome");
+    auto raw_u = tbl.extract_compacted_unitigs(snr.min_cov);
+    BidirectedUnitigGraph g(77);
+    g.build_from_unitigs(std::move(raw_u));
+    g.simplify_until_converged("metagenome", 16, false);
+    g.compact_active_nodes();
+
+    auto before_u = g.collect_active_unitigs();
+    size_t before_max = 0;
+    for (const auto& u : before_u) before_max = std::max(before_max, u.seq.size());
+
+    ReadPathStore rps;
+    rps.build(g, r1p, r2p, 0, 4, &pool);
+    size_t phased = HaplotypeBubblePhaser::phase_bubble_chains(g, rps, "metagenome");
+    g.contract_linear_paths();
+    auto after_u = g.collect_active_unitigs();
+    // 计算 N50 与精确子串检查（0 switch error）
+    std::vector<size_t> lens;
+    size_t tot = 0;
+    size_t max_l = 0;
+    for (const auto& u : after_u) {
+        if (u.seq.size() < 200) continue;
+        lens.push_back(u.seq.size());
+        tot += u.seq.size();
+        max_l = std::max(max_l, u.seq.size());
+        bool ok = is_exact_subseq_of(u.seq, hap1, false) || is_exact_subseq_of(u.seq, hap2, false);
+        assert(ok);
+    }
+    std::sort(lens.begin(), lens.end(), std::greater<size_t>());
+    size_t acc = 0, n50 = 0;
+    for (size_t l : lens) { acc += l; if (acc * 2 >= tot) { n50 = l; break; } }
+
+    auto to_recs = [](const std::vector<Unitig>& us) {
+        std::vector<FastaRec> rs;
+        for (const auto& u : us) {
+            if (u.seq.size() >= 300) rs.push_back({"", u.seq, u.seq.size(), u.cov, u.is_circular});
+        }
+        return rs;
+    };
+    auto recs = to_recs(after_u);
+    double cov1 = best_kmer_containment(hap1, recs, 25);
+    double cov2 = best_kmer_containment(hap2, recs, 25);
+
+    std::cout << "  phased_sites=" << phased << " before_max=" << before_max
+              << " after_max=" << max_l << " n50=" << n50
+              << " cov1=" << cov1 << " cov2=" << cov2 << "\n";
+    assert(phased >= 80);
+    assert(n50 >= 10000);
+    assert(cov1 >= 0.95);
+    assert(cov2 >= 0.95);
+    std::cout << "  PASS (0 switch error, both haplotypes phased to N50 >= 10 kb)\n";
+}
+
+void test_23_exspander_imperfect_inverted_tandem_and_chimera_guard() {
+    std::cout << "[TEST 23] ExSpander (imperfect repeat, inverted repeat, self-loop safety, 200x chimera guard)...\n";
+
+    // Part A: 不完全长重复 (A -> R1(240) -> {S1,S2}(60bp, 1 SNP) -> R2(240) -> B, 总长 540 bp > 480 bp insert)
+    // 每个子重复(240bp)可由 PE 跨越到中继 SNP 锚点，从而通过两步接力无损解开整个 540 bp 不完全重复
+    {
+        std::mt19937_64 rng(23101);
+        std::string A = make_random_dna(2000, rng, 0.50);
+        std::string C = make_random_dna(2000, rng, 0.50);
+        std::string B = make_random_dna(2000, rng, 0.50);
+        std::string D = make_random_dna(2000, rng, 0.50);
+        std::string R1 = make_random_dna(240, rng, 0.50);
+        std::string R2 = make_random_dna(240, rng, 0.50);
+        std::string mid_a = make_random_dna(60, rng, 0.50);
+        std::string mid_b = mid_a;
+        mid_b[30] = mutate_base(mid_b[30], rng); // 1 SNP 区分两条不完全长重复
+        std::string ref1 = A + R1 + mid_a + R2 + B;
+        std::string ref2 = C + R1 + mid_b + R2 + D;
+
+        std::string r1p = TMP_DIR + "/t23a_r1.fq";
+        std::string r2p = TMP_DIR + "/t23a_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(ref1, false, 60.0, 150, 480.0, 35.0, 0.001, rng, f1, f2, "a1", id);
+            simulate_pe_reads(ref2, false, 60.0, 150, 480.0, 35.0, 0.001, rng, f1, f2, "a2", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        constexpr int k = 99;
+        CanonicalKmerTable<uint256_kmer> tbl(k, 4, 4096, 32ULL * 1024 * 1024);
+        tbl.ingest_pool(pool);
+        auto snr = estimate_spectral_snr_valley(tbl.build_histogram(), "isolate");
+        BidirectedUnitigGraph g(k);
+        g.build_from_unitigs(tbl.extract_compacted_unitigs(snr.min_cov));
+        g.simplify_until_converged("isolate", 16, /*post_pe=*/false);
+        ReadPathStore rps;
+        rps.build(g, r1p, r2p, 0, 4, &pool);
+        RepeatReport rep = ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+        auto us = g.collect_active_unitigs();
+        for (const auto& u : us) {
+            if (u.seq.size() < 200) continue;
+            assert(is_exact_subseq_of(u.seq, ref1, false) || is_exact_subseq_of(u.seq, ref2, false));
+        }
+        bool got1 = false, got2 = false;
+        for (const auto& u : us) {
+            if (u.seq.size() >= ref1.size() - 200 && is_exact_subseq_of(u.seq, ref1, false)) got1 = true;
+            if (u.seq.size() >= ref2.size() - 200 && is_exact_subseq_of(u.seq, ref2, false)) got2 = true;
+        }
+        assert(got1 && got2);
+        (void)rep;
+    }
+
+    // Part B: 短间隔反向重复 (A -> R(220) -> B(180) -> rc(R) -> C)
+    {
+        std::mt19937_64 rng(23102);
+        std::string A = make_random_dna(1500, rng, 0.50);
+        std::string R = make_random_dna(220, rng, 0.50);
+        std::string B = make_random_dna(180, rng, 0.50);
+        std::string C = make_random_dna(1500, rng, 0.50);
+        std::string ref = A + R + B + rev_comp_str(R) + C;
+        std::string r1p = TMP_DIR + "/t23b_r1.fq";
+        std::string r2p = TMP_DIR + "/t23b_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(ref, false, 75.0, 150, 500.0, 35.0, 0.001, rng, f1, f2, "b1", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        constexpr int k = 99;
+        CanonicalKmerTable<uint256_kmer> tbl(k, 4, 4096, 32ULL * 1024 * 1024);
+        tbl.ingest_pool(pool);
+        auto snr = estimate_spectral_snr_valley(tbl.build_histogram(), "isolate");
+        BidirectedUnitigGraph g(k);
+        g.build_from_unitigs(tbl.extract_compacted_unitigs(snr.min_cov));
+        g.simplify_until_converged("isolate", 16, /*post_pe=*/false);
+        ReadPathStore rps;
+        rps.build(g, r1p, r2p, 0, 4, &pool);
+        ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+        auto us = g.collect_active_unitigs();
+        bool got_full = false;
+        for (const auto& u : us) {
+            if (u.seq.size() < 200) continue;
+            assert(is_exact_subseq_of(u.seq, ref, false));
+            if (u.seq.size() >= ref.size() - 200) got_full = true;
+        }
+        assert(got_full);
+    }
+
+    // Part C: 自环串联重复安全 (A -> R(180) -> R -> B, 不删节点且 0 Misassembly)
+    {
+        std::mt19937_64 rng(23103);
+        std::string A = make_random_dna(1500, rng, 0.50);
+        std::string R = make_random_dna(180, rng, 0.50);
+        std::string B = make_random_dna(1500, rng, 0.50);
+        std::string ref = A + R + R + B;
+        std::string r1p = TMP_DIR + "/t23c_r1.fq";
+        std::string r2p = TMP_DIR + "/t23c_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(ref, false, 75.0, 150, 500.0, 35.0, 0.001, rng, f1, f2, "c1", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        constexpr int k = 99;
+        CanonicalKmerTable<uint256_kmer> tbl(k, 4, 4096, 32ULL * 1024 * 1024);
+        tbl.ingest_pool(pool);
+        auto snr = estimate_spectral_snr_valley(tbl.build_histogram(), "isolate");
+        BidirectedUnitigGraph g(k);
+        g.build_from_unitigs(tbl.extract_compacted_unitigs(snr.min_cov));
+        g.simplify_until_converged("isolate", 16, /*post_pe=*/false);
+        ReadPathStore rps;
+        rps.build(g, r1p, r2p, 0, 4, &pool);
+        ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+        auto us = g.collect_active_unitigs();
+        assert(!us.empty());
+        for (const auto& u : us) {
+            if (u.seq.size() < 200) continue;
+            assert(is_exact_subseq_of(u.seq, ref, false));
+        }
+        std::vector<FastaRec> rs;
+        for (const auto& u : us) rs.push_back({"", u.seq, u.seq.size(), u.cov, u.is_circular});
+        assert(best_kmer_containment(ref, rs, 25) >= 0.98);
+    }
+
+    // Part D: 200x 高深度下 4 对嵌合 PE 必须被深度自适应门限拦截
+    {
+        constexpr int k = 99;
+        constexpr int ol = k - 1;
+        std::mt19937_64 rng(23104);
+        std::string in0 = make_random_dna(1000, rng, 0.50);
+        std::string in1 = make_random_dna(1000, rng, 0.50);
+        std::string rep_s = make_random_dna(400, rng, 0.50);
+        std::string out0 = rep_s.substr(rep_s.size() - ol) + make_random_dna(1000, rng, 0.50);
+        std::string out1 = rep_s.substr(rep_s.size() - ol) + make_random_dna(1000, rng, 0.50);
+        in0.replace(in0.size() - ol, ol, rep_s.substr(0, ol));
+        in1.replace(in1.size() - ol, ol, rep_s.substr(0, ol));
+        std::string chimera_pair_seq = in0 + out1.substr(ol);
+
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back({0, in0, 200.0, false, true});
+        g.nodes.push_back({1, in1, 200.0, false, true});
+        g.nodes.push_back({2, rep_s, 400.0, false, true});
+        g.nodes.push_back({3, out0, 200.0, false, true});
+        g.nodes.push_back({4, out1, 200.0, false, true});
+        g.out_adj.assign(10, {});
+        g.add_edge({0, 0}, {2, 0}); g.add_edge({1, 0}, {2, 0});
+        g.add_edge({2, 0}, {3, 0}); g.add_edge({2, 0}, {4, 0});
+
+        std::string fq1 = TMP_DIR + "/t23d_r1.fq";
+        std::string fq2 = TMP_DIR + "/t23d_r2.fq";
+        {
+            std::ofstream f1(fq1), f2(fq2);
+            std::string q(150, 'I');
+            // 仅放入 4 对错误嵌合跨接 pair (in0 -> out1)，在 200x 下必须被 min_support=10 拦截
+            for (int i = 0; i < 4; ++i) {
+                std::string s1 = in0.substr(in0.size() - 220, 150);
+                std::string s2 = rev_comp_str(out1.substr(80, 150));
+                f1 << "@ch" << i << "/1\n" << s1 << "\n+\n" << q << "\n";
+                f2 << "@ch" << i << "/2\n" << s2 << "\n+\n" << q << "\n";
+            }
+            // 放入若干长节点内正常 pair 以估计 insert_size ~ 450
+            size_t id = 0;
+            simulate_pe_reads(in0, false, 30.0, 150, 450.0, 35.0, 0.0, rng, f1, f2, "ok", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(fq1, fq2);
+        ReadPathStore rps;
+        rps.build(g, fq1, fq2, 0, 4, &pool);
+        auto rep = ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+        assert(rep.n_resolved_repeats == 0);
+        for (const auto& u : g.collect_active_unitigs()) {
+            assert(!is_exact_subseq_of(chimera_pair_seq, u.seq, false));
+        }
+    }
+
+    std::cout << "  PASS (imperfect repeat resolved, inverted repeat resolved, self-loop safe, 200x chimera blocked)\n";
+}
+
+void test_24_deadend_local_assembly_and_pe_circularization() {
+    std::cout << "[TEST 24] DeadEndLocalAssembler (local k=25 gap bridge) & PE circularization...\n";
+
+    // Part A: 40 bp 高 GC 断口（k=119 完全断开，仅 2 条覆盖读段）由 DeadEndLocalAssembler 无 N 精确缝合
+    {
+        constexpr int k = 119;
+        std::mt19937_64 rng(24101);
+        std::string left = make_random_dna(1500, rng, 0.50);
+        std::string gap = make_random_dna(40, rng, 0.85); // 极高 GC 缺口
+        std::string right = make_random_dna(1500, rng, 0.50);
+        std::string full = left + gap + right;
+
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back({0, left, 40.0, false, true});
+        g.nodes.push_back({1, right, 40.0, false, true});
+        g.out_adj.assign(4, {}); // 断开状态
+
+        std::string fq1 = TMP_DIR + "/t24a_r1.fq";
+        std::string fq2 = TMP_DIR + "/t24a_r2.fq";
+        {
+            std::ofstream f1(fq1), f2(fq2);
+            size_t id = 0;
+            simulate_pe_reads(full, false, 35.0, 150, 450.0, 35.0, 0.001, rng, f1, f2, "g1", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(fq1, fq2);
+        ReadPathStore rps;
+        rps.build(g, fq1, fq2, 0, 4, &pool);
+        size_t bridged = DeadEndLocalAssembler::bridge_dead_ends(g, rps, &pool, 4);
+        g.contract_linear_paths();
+        auto us = g.collect_active_unitigs();
+        assert(bridged >= 1);
+        assert(us.size() == 1);
+        assert(us[0].seq.find('N') == std::string::npos);
+        assert(us[0].seq == full || us[0].seq == rev_comp_str(full));
+    }
+
+    // Part B: 15 kb 环状噬菌体带 60 bp 末端重叠与外指 FR PE -> 裁去 60 bp 并置 circular=true
+    {
+        std::mt19937_64 rng(24102);
+        std::string ref = make_random_dna(15000, rng, 0.50);
+        std::string with_ov = ref + ref.substr(0, 60);
+
+        std::string fq1 = TMP_DIR + "/t24b_r1.fq";
+        std::string fq2 = TMP_DIR + "/t24b_r2.fq";
+        {
+            std::ofstream f1(fq1), f2(fq2);
+            size_t id = 0;
+            simulate_pe_reads(ref, true, 40.0, 150, 420.0, 35.0, 0.001, rng, f1, f2, "c1", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(fq1, fq2);
+        InsertDist ins;
+        std::vector<int64_t> samps;
+        for (int i = 0; i < 200; ++i) samps.push_back(420 + (i % 5 - 2) * 20);
+        ins.build_from_samples(samps);
+
+        std::vector<Unitig> us = {{0, with_ov, 20.0, false, true}};
+        size_t closed = verify_and_close_circular_contigs(us, 119, &pool, fq1, fq2, 0, 4, ins);
+        assert(closed == 1);
+        assert(us.size() == 1);
+        assert(us[0].is_circular);
+        assert(us[0].seq.size() == 15000);
+        assert(exact_circular_match(ref, us[0].seq));
+    }
+
+    std::cout << "  PASS (40bp high-GC gap bridged without N, 15kb phage trimmed 60bp & circularized)\n";
+}
+
+void test_25_exspander_single_copy_and_unbalanced_haplotype_guard() {
+    std::cout << "[TEST 25] ExSpander single-copy ownership/stitching & unbalanced dual-strain phasing guard...\n";
+
+    // Part A1: A(8kb) -> r(300bp) -> B(8kb) -> r(300bp) -> C(8kb) 兼容路径自动缝合且无重复输出
+    {
+        std::mt19937_64 rng(25101);
+        std::string A = make_random_dna(8000, rng, 0.50);
+        std::string r = make_random_dna(300, rng, 0.50);
+        std::string B = make_random_dna(8000, rng, 0.50);
+        std::string C = make_random_dna(8000, rng, 0.50);
+        std::string ref = A + r + B + r + C;
+
+        std::string r1p = TMP_DIR + "/t25a1_r1.fq";
+        std::string r2p = TMP_DIR + "/t25a1_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(ref, false, 45.0, 150, 400.0, 45.0, 0.001, rng, f1, f2, "s1", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        assert(pool.loaded);
+        constexpr int k = 99;
+        CanonicalKmerTable<uint256_kmer> tbl(k, 4, 4096, 32ULL * 1024 * 1024);
+        tbl.ingest_pool(pool);
+        auto snr = estimate_spectral_snr_valley(tbl.build_histogram(), "isolate");
+        BidirectedUnitigGraph g(k);
+        g.build_from_unitigs(tbl.extract_compacted_unitigs(snr.min_cov));
+        g.simplify_until_converged("isolate", 16, /*post_pe=*/false);
+        ReadPathStore rps;
+        rps.build(g, r1p, r2p, 0, 4, &pool);
+        ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+        auto us = g.collect_active_unitigs();
+        size_t total_bp = 0, max_bp = 0;
+        for (const auto& u : us) {
+            total_bp += u.seq.size();
+            max_bp = std::max(max_bp, u.seq.size());
+        }
+        std::cout << "  PartA1 total_bp=" << total_bp << " max_bp=" << max_bp << " n=" << us.size() << "\n";
+        assert(total_bp >= 24000u && total_bp <= 25500u);
+        assert(max_bp >= 22000u);
+    }
+
+    // Part A2: 不可解分叉 A(6kb) -> {B1(4kb), B2(4kb)}，非重复节点 A 严格仅输出 1 次
+    {
+        constexpr int k = 99;
+        constexpr size_t ol = static_cast<size_t>(k - 1);
+        std::mt19937_64 rng(25102);
+        std::string A = make_random_dna(6000, rng, 0.50);
+        std::string ov = A.substr(A.size() - ol);
+        std::string B1 = ov + make_random_dna(4000 - ol, rng, 0.50);
+        std::string B2 = ov + make_random_dna(4000 - ol, rng, 0.50);
+
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back({0, A, 40.0, false, true});
+        g.nodes.push_back({1, B1, 40.0, false, true});
+        g.nodes.push_back({2, B2, 40.0, false, true});
+        g.out_adj.assign(6, {});
+        g.add_edge({0, 0}, {1, 0});
+        g.add_edge({0, 0}, {2, 0});
+
+        std::string fq1 = TMP_DIR + "/t25a2_r1.fq";
+        std::string fq2 = TMP_DIR + "/t25a2_r2.fq";
+        {
+            std::ofstream f1(fq1), f2(fq2);
+            std::string q(150, 'I');
+            // 仅放入 1 对弱跨接 pair（不足以决出唯一分支）及若干 A 内正常 pair
+            f1 << "@w0/1\n" << A.substr(A.size() - 250, 150) << "\n+\n" << q << "\n";
+            f2 << "@w0/2\n" << rev_comp_str(B1.substr(100, 150)) << "\n+\n" << q << "\n";
+            size_t id = 0;
+            simulate_pe_reads(A, false, 20.0, 150, 400.0, 40.0, 0.0, rng, f1, f2, "a", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(fq1, fq2);
+        ReadPathStore rps;
+        rps.build(g, fq1, fq2, 0, 4, &pool);
+        ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+        auto us = g.collect_active_unitigs();
+        size_t total_bp = 0;
+        for (const auto& u : us) total_bp += u.seq.size();
+        std::cout << "  PartA2 total_bp=" << total_bp << " n=" << us.size() << "\n";
+        assert(total_bp <= 14500u);
+    }
+
+    // Part B: 30 kb 不均衡双亚株 (40x vs 15x, ANI~98.8%, 0.25% err, 0.5% chimera PE)
+    {
+        std::mt19937_64 rng(25103);
+        std::string hap1 = make_random_dna(30000, rng, 0.50);
+        std::string hap2 = hap1;
+        std::uniform_int_distribution<size_t> step_dist(160, 240);
+        size_t p = 180;
+        while (p + 180 < hap2.size()) {
+            hap2[p] = mutate_base(hap2[p], rng);
+            p += step_dist(rng);
+        }
+
+        std::string r1p = TMP_DIR + "/t25b_r1.fq";
+        std::string r2p = TMP_DIR + "/t25b_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(hap1, false, 40.0, 150, 400.0, 50.0, 0.0025, rng, f1, f2, "h1", id);
+            simulate_pe_reads(hap2, false, 15.0, 150, 400.0, 50.0, 0.0025, rng, f1, f2, "h2", id);
+            // 注入 ~0.5% 嵌合 PE
+            std::uniform_int_distribution<size_t> pos_d(0, 29800);
+            std::string q(150, 'I');
+            for (int c = 0; c < 30; ++c) {
+                const std::string& src1 = (c % 2 == 0) ? hap1 : hap2;
+                const std::string& src2 = (c % 2 == 0) ? hap2 : hap1;
+                f1 << "@ch" << c << "/1\n" << src1.substr(pos_d(rng), 150) << "\n+\n" << q << "\n";
+                f2 << "@ch" << c << "/2\n" << rev_comp_str(src2.substr(pos_d(rng), 150)) << "\n+\n" << q << "\n";
+            }
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        assert(pool.loaded);
+        constexpr int k = 77;
+        CanonicalKmerTable<uint256_kmer> tbl(k, 4, 4096, 32ULL * 1024 * 1024);
+        tbl.ingest_pool(pool);
+        auto snr = estimate_spectral_snr_valley(tbl.build_histogram(), "metagenome");
+        BidirectedUnitigGraph g(k);
+        g.build_from_unitigs(tbl.extract_compacted_unitigs(snr.min_cov));
+        g.simplify_until_converged("metagenome", 16, /*post_pe=*/false);
+        g.compact_active_nodes();
+
+        ReadPathStore rps;
+        rps.build(g, r1p, r2p, 0, 4, &pool);
+        size_t bridged = DeadEndLocalAssembler::bridge_dead_ends(g, rps, &pool, 4, "metagenome");
+        if (bridged > 0) {
+            g.contract_linear_paths();
+            rps.build(g, r1p, r2p, 0, 4, &pool);
+        }
+        size_t phased = HaplotypeBubblePhaser::phase_bubble_chains(g, rps, "metagenome");
+        if (phased > 0) {
+            g.contract_linear_paths();
+            rps.build(g, r1p, r2p, 0, 4, &pool);
+        }
+        if (g.pop_bubbles("metagenome", /*post_pe=*/true) > 0) {
+            g.contract_linear_paths();
+            rps.build(g, r1p, r2p, 0, 4, &pool);
+        }
+        ExSpanderPathResolver::resolve(g, rps, "metagenome", 4);
+
+        auto us = g.collect_active_unitigs();
+        std::sort(us.begin(), us.end(), [](const Unitig& a, const Unitig& b) {
+            return a.seq.size() > b.seq.size();
+        });
+        size_t total_bp = 0;
+        for (const auto& u : us) total_bp += u.seq.size();
+
+        auto best_mm_rate = [](const std::string& q, const std::string& ref) -> double {
+            auto check_dir = [&](const std::string& s) -> double {
+                if (s.size() < 40 || s.size() > ref.size()) return 1.0;
+                std::string anchor = s.substr(0, 31);
+                size_t hit = ref.find(anchor);
+                if (hit == std::string::npos) {
+                    anchor = s.substr(s.size() / 2, 31);
+                    size_t h2 = ref.find(anchor);
+                    if (h2 == std::string::npos || h2 < s.size() / 2) return 1.0;
+                    hit = h2 - s.size() / 2;
+                }
+                if (hit + s.size() > ref.size()) return 1.0;
+                size_t mm = 0;
+                for (size_t i = 0; i < s.size(); ++i) {
+                    if (s[i] != ref[hit + i]) mm++;
+                }
+                return static_cast<double>(mm) / static_cast<double>(s.size());
+            };
+            return std::min(check_dir(q), check_dir(rev_comp_str(q)));
+        };
+
+        int checked = 0;
+        double max_mm_rate = 0.0;
+        for (const auto& u : us) {
+            if (u.seq.size() < 2000u || checked >= 4) continue;
+            double r1 = best_mm_rate(u.seq, hap1);
+            double r2 = best_mm_rate(u.seq, hap2);
+            double best = std::min(r1, r2);
+            max_mm_rate = std::max(max_mm_rate, best);
+            std::cout << "  PartB top[" << checked << "] len=" << u.seq.size()
+                      << " mm_h1=" << (r1 * 100.0) << "% mm_h2=" << (r2 * 100.0) << "%\n";
+            assert(best < 0.002);
+            checked++;
+        }
+        std::cout << "  PartB phased=" << phased << " total_bp=" << total_bp
+                  << " checked=" << checked << " max_mm=" << (max_mm_rate * 100.0) << "%\n";
+        assert(phased >= 10u);
+        assert(total_bp <= 64000u);
+        assert(checked >= 1);
+    }
+
+    std::cout << "  PASS (single-copy ownership, stitching & zero-switch unbalanced phasing)\n";
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -1377,6 +2248,14 @@ int main(int argc, char* argv[]) {
     test_15_multiround_pe_110bp_and_ik31_guard();
     test_16_low_depth_mercy_and_prior_cov();
     test_17_plasmid_spike_guard_and_high_k_skip();
-    std::cout << "\n[ALL 18 TEST SUITES PASSED]\n";
+    test_18_bloom_low_depth_snr_and_meta_inversion();
+    test_19_prior_edge_projection_and_1x_deadend_mercy();
+    test_20_meta_weak_bridge_and_safe_dedup();
+    test_21_read_path_store_no_overlap_blindspot();
+    test_22_haplotype_bubble_phasing_chain();
+    test_23_exspander_imperfect_inverted_tandem_and_chimera_guard();
+    test_24_deadend_local_assembly_and_pe_circularization();
+    test_25_exspander_single_copy_and_unbalanced_haplotype_guard();
+    std::cout << "\n[ALL 26 TEST SUITES PASSED]\n";
     return 0;
 }

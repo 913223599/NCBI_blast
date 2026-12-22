@@ -19,6 +19,8 @@
 #include <vector>
 
 #include "compact_dbg_v2.hpp"
+#include "read_path_index.hpp"
+#include "path_expander_phasing.hpp"
 
 using namespace ngcs_v2;
 
@@ -113,10 +115,11 @@ BidirectedUnitigGraph run_single_tier(
     size_t max_pairs,
     int threads,
     const std::string& mode,
-    const std::vector<Unitig>& prior_unitigs,
+    const BidirectedUnitigGraph* prev_graph,
     int prev_k,
     double prior_min_cov,
     double mean_read_len,
+    double expected_peak,
     bool is_final_tier,
     const ReadPairPool* pool,
     TierStats& stats
@@ -129,9 +132,9 @@ BidirectedUnitigGraph run_single_tier(
         size_t bloom_bytes = 256ULL * 1024 * 1024;
         if (pool && pool->loaded) {
             bloom_bytes = std::clamp<size_t>(
-                pool->total_bases,
-                16ULL * 1024 * 1024,
-                256ULL * 1024 * 1024
+                pool->total_bases / 2u,
+                32ULL * 1024 * 1024,
+                512ULL * 1024 * 1024
             );
         }
         CanonicalKmerTable<IntType> table(k, threads, 8192, bloom_bytes);
@@ -143,18 +146,25 @@ BidirectedUnitigGraph run_single_tier(
         stats.unique_canon_kmers = table.total_entries();
 
         auto hist = table.build_histogram();
-        stats.snr = estimate_spectral_snr_valley(hist, mode);
+        stats.snr = estimate_spectral_snr_valley(hist, mode, expected_peak);
 
-        if (!prior_unitigs.empty() && prev_k > 0) {
-            stats.prior_raised_kmers = table.inject_prior_unitigs(
-                prior_unitigs, prev_k, stats.snr.min_cov, prior_min_cov, mean_read_len, stats.snr.main_peak
+        if (prev_graph != nullptr && prev_k > 0) {
+            stats.prior_raised_kmers = inject_prior_graph(
+                table, *prev_graph, prev_k, stats.snr.min_cov, prior_min_cov, mean_read_len, stats.snr.main_peak, mode
             );
         }
 
-        // Low main-peak Mercy k-mer gap rescue (strictly k >= 55 && main_peak <= 40)
-        stats.mercy_rescued_kmers = table.rescue_mercy_kmers(
-            fq1, fq2, max_pairs, stats.snr.min_cov, stats.snr, pool
-        );
+        // Low main-peak Mercy k-mer rescue + dead-end-guided 1x gap rescue (skip low k and ultra-high-depth tiers)
+        if (k >= 77 && stats.snr.main_peak < 500) {
+            if (mode != "metagenome" && mode != "meta") {
+                stats.mercy_rescued_kmers = table.rescue_mercy_kmers(
+                    fq1, fq2, max_pairs, stats.snr.min_cov, stats.snr, pool
+                );
+            }
+            stats.mercy_rescued_kmers += table.rescue_deadend_1x_mercy_kmers(
+                fq1, fq2, max_pairs, stats.snr.min_cov, mode, pool, stats.snr.main_peak
+            );
+        }
 
         raw_unitigs = table.extract_compacted_unitigs(stats.snr.min_cov);
         stats.raw_unitigs = raw_unitigs.size();
@@ -162,7 +172,8 @@ BidirectedUnitigGraph run_single_tier(
 
     BidirectedUnitigGraph graph(k);
     graph.build_from_unitigs(std::move(raw_unitigs));
-    graph.simplify_until_converged(mode, 16);
+    // Defer aggressive bubble popping until after repeat resolution
+    graph.simplify_until_converged(mode, 16, /*post_pe=*/false);
     if (is_final_tier) {
         graph.clean_short_isolated_noise(mode);
     } else if ((mode == "metagenome" || mode == "meta") && k <= 99 && stats.snr.main_peak >= 500) {
@@ -190,25 +201,26 @@ BidirectedUnitigGraph dispatch_tier(
     size_t max_pairs,
     int threads,
     const std::string& mode,
-    const std::vector<Unitig>& prior_unitigs,
+    const BidirectedUnitigGraph* prev_graph,
     int prev_k,
     double prior_min_cov,
     double mean_read_len,
+    double expected_peak,
     bool is_final_tier,
     const ReadPairPool* pool,
     TierStats& stats
 ) {
     if (k <= 32) {
         return run_single_tier<uint64_t>(
-            k, fq1, fq2, max_pairs, threads, mode, prior_unitigs, prev_k, prior_min_cov, mean_read_len, is_final_tier, pool, stats
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, stats
         );
     } else if (k <= 64) {
         return run_single_tier<uint128_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prior_unitigs, prev_k, prior_min_cov, mean_read_len, is_final_tier, pool, stats
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, stats
         );
     } else {
         return run_single_tier<uint256_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prior_unitigs, prev_k, prior_min_cov, mean_read_len, is_final_tier, pool, stats
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, stats
         );
     }
 }
@@ -317,6 +329,9 @@ void write_manifest_json(
     const std::vector<Unitig>& final_unitigs,
     int final_k,
     size_t rescued_count,
+    size_t deadend_bridges,
+    size_t phased_bubble_sites,
+    size_t pe_circularized,
     double total_sec
 ) {
     if (path.empty()) return;
@@ -363,6 +378,9 @@ void write_manifest_json(
     ofs << "  \"is_circular\": " << (n_circ > 0 ? "true" : "false") << ",\n";
     ofs << "  \"circular_contigs\": " << n_circ << ",\n";
     ofs << "  \"rescued_prior_unitigs\": " << rescued_count << ",\n";
+    ofs << "  \"deadend_bridges\": " << deadend_bridges << ",\n";
+    ofs << "  \"phased_bubble_sites\": " << phased_bubble_sites << ",\n";
+    ofs << "  \"pe_circularized\": " << pe_circularized << ",\n";
     ofs << "  \"repeat_status\": \"" << json_escape(rep.status) << "\",\n";
     ofs << "  \"duration_seconds\": " << std::fixed << std::setprecision(3) << total_sec << ",\n";
     ofs << "  \"tiers\": [\n";
@@ -445,10 +463,13 @@ int main(int argc, char** argv) {
     std::vector<Unitig> prior_to_final_unitigs;
     std::vector<Unitig> historical_long_priors;
     int prev_k = 0;
+    int prev_main_peak = 0;
     int prior_to_final_k = 0;
     double prev_min_cov = 2.0;
     double prior_to_final_min_cov = 2.0;
     int last_executed_k = ks.front();
+    bool has_prev_graph = false;
+    BidirectedUnitigGraph prev_graph(ks.front());
     BidirectedUnitigGraph final_graph(ks.back());
 
     for (size_t ti = 0; ti < ks.size(); ++ti) {
@@ -456,10 +477,13 @@ int main(int argc, char** argv) {
         // Note: Do not early-stop k=119 based on global main_peak; in multi-strain metagenomes
         // abundant strains still rely on k=119 to merge <500 bp fragments into >=500 bp contigs.
         bool is_final_tier = (ti + 1 == ks.size());
+        double expected_peak = (has_prev_graph && prev_main_peak > 0)
+            ? predict_next_tier_depth(prev_k, k, prev_main_peak, rstats.mean_len)
+            : 0.0;
         TierStats ts;
         BidirectedUnitigGraph g = dispatch_tier(
             k, fq1, fq2, max_pairs, threads, mode,
-            prev_unitigs, prev_k, prev_min_cov, rstats.mean_len, is_final_tier,
+            has_prev_graph ? &prev_graph : nullptr, prev_k, prev_min_cov, rstats.mean_len, expected_peak, is_final_tier,
             pool.loaded ? &pool : nullptr, ts
         );
         all_stats.push_back(ts);
@@ -472,6 +496,7 @@ int main(int argc, char** argv) {
         if (!is_final_tier) {
             prev_unitigs = g.collect_active_unitigs();
             prev_k = k;
+            prev_main_peak = ts.snr.main_peak;
             prev_min_cov = static_cast<double>(ts.snr.min_cov);
             // Retain high-confidence long unitigs across all prior tiers (len >= 500, cov >= 5.0)
             for (const auto& u : prev_unitigs) {
@@ -479,24 +504,84 @@ int main(int argc, char** argv) {
                     historical_long_priors.push_back(u);
                 }
             }
+            prev_graph = std::move(g);
+            has_prev_graph = true;
+        } else {
+            final_graph = std::move(g);
         }
-        final_graph = std::move(g);
     }
+    prev_graph = BidirectedUnitigGraph(1); // release prior graph memory before PE resolution
 
-    // Innovation 2: Iterative in-graph FR paired-end local repeat resolution + read threading
-    RepeatReport rep = final_graph.resolve_repeats_with_pe(
-        fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, mode
-    );
-    // Final light simplification pass after repeat unrolling
-    final_graph.contract_linear_paths();
-    final_graph.clean_short_isolated_noise(mode);
+    // NGCS v3: Full Read-to-Graph Path Store -> Local Dead-End Bridge -> Multi-Bubble Phasing -> exSPAnder
+    size_t deadend_bridges = 0;
+    size_t phased_bubble_sites = 0;
+    size_t pe_circularized = 0;
+    InsertDist final_ins;
+    RepeatReport rep;
+
+    {
+        ReadPathStore rps;
+        rps.build(final_graph, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr);
+        final_ins = rps.ins;
+
+        deadend_bridges = DeadEndLocalAssembler::bridge_dead_ends(
+            final_graph, rps, pool.loaded ? &pool : nullptr, threads, mode
+        );
+        if (deadend_bridges > 0) {
+            final_graph.contract_linear_paths();
+            rps.build(final_graph, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr);
+            final_ins = rps.ins;
+        }
+
+        phased_bubble_sites = HaplotypeBubblePhaser::phase_bubble_chains(
+            final_graph, rps, mode
+        );
+        if (phased_bubble_sites > 0) {
+            final_graph.contract_linear_paths();
+            rps.build(final_graph, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr);
+            final_ins = rps.ins;
+        }
+
+        // Pre-resolution bubble cleanup while graph adjacency is intact
+        if (final_graph.pop_bubbles(mode, /*post_pe=*/true) > 0) {
+            final_graph.contract_linear_paths();
+            rps.build(final_graph, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr);
+            final_ins = rps.ins;
+        }
+
+        rep = ExSpanderPathResolver::resolve(final_graph, rps, mode, threads);
+    } // release ReadPathStore before post-PE dedup
 
     auto final_unitigs = final_graph.collect_active_unitigs();
 
-    // Conservative cross-tier rescue of truly uncovered unique sequences (e.g., 6x commensals/phages)
+    // Post-assembly self-overlap + outward FR PE circularization verifier
+    pe_circularized = verify_and_close_circular_contigs(
+        final_unitigs, last_executed_k, pool.loaded ? &pool : nullptr, fq1, fq2, max_pairs, threads, final_ins
+    );
+
+    // Preserve 237 bp single-SNP substrain branches: only deduplicate near-exact containment on main graph
+    final_unitigs = dedup_strict_containment(std::move(final_unitigs), 0.9995);
+
+    // Conservative cross-tier rescue of truly uncovered unique sequences (relative peak guard prevents
+    // ultra-high-depth phage runs from pulling back 10x background host/noise fragments)
+    int max_main_peak = 0;
+    for (const auto& ts : all_stats) max_main_peak = std::max(max_main_peak, ts.snr.main_peak);
+    double final_mc = all_stats.empty() ? 2.0 : static_cast<double>(all_stats.back().snr.min_cov);
+    bool is_meta_mode = (mode == "metagenome" || mode == "meta");
+    double hist_min_cov = 5.0;
+    double ptf_min_cov = prior_to_final_min_cov;
+    if (max_main_peak >= 500) {
+        double rel_floor = 0.02 * static_cast<double>(max_main_peak);
+        hist_min_cov = std::max(5.0, rel_floor);
+        ptf_min_cov = std::max(prior_to_final_min_cov, rel_floor);
+    } else if (!is_meta_mode) {
+        hist_min_cov = std::max(5.0, final_mc);
+        ptf_min_cov = std::max(prior_to_final_min_cov, final_mc);
+    }
+
     size_t rescued_count = 0;
     if (!prior_to_final_unitigs.empty() && prior_to_final_k > 0) {
-        rescued_count += supplement_uncovered_prior(final_unitigs, prior_to_final_unitigs, prior_to_final_k, prior_to_final_min_cov, 150);
+        rescued_count += supplement_uncovered_prior(final_unitigs, prior_to_final_unitigs, prior_to_final_k, ptf_min_cov, 150);
     }
     if (!historical_long_priors.empty()) {
         // Prefer longer and higher-coverage historical unitigs first; deduplicated by k-mer coverage check
@@ -504,11 +589,13 @@ int main(int argc, char** argv) {
             if (a.seq.size() != b.seq.size()) return a.seq.size() > b.seq.size();
             return a.cov > b.cov;
         });
-        rescued_count += supplement_uncovered_prior(final_unitigs, historical_long_priors, 25, 5.0, 500);
+        rescued_count += supplement_uncovered_prior(final_unitigs, historical_long_priors, 25, hist_min_cov, 500);
     }
 
-    // Strict containment deduplication (>= 99.5% identity full-length only)
-    final_unitigs = dedup_strict_containment(std::move(final_unitigs), 0.995);
+    // Only apply 0.995 dedup if cross-tier rescued priors were appended
+    if (rescued_count > 0) {
+        final_unitigs = dedup_strict_containment(std::move(final_unitigs), 0.9995);
+    }
 
     // Filter ultra-short fragments unless circular
     size_t min_out_len = (mode == "metagenome" || mode == "meta") ? 150 : 120;
@@ -535,7 +622,8 @@ int main(int argc, char** argv) {
     double total_sec = std::chrono::duration<double>(t_end - t_start).count();
     write_manifest_json(
         out_manifest, fq1, fq2, out_fasta, mode, threads, max_pairs,
-        rstats, all_stats, rep, final_unitigs, final_k, rescued_count, total_sec
+        rstats, all_stats, rep, final_unitigs, final_k, rescued_count,
+        deadend_bridges, phased_bubble_sites, pe_circularized, total_sec
     );
 
     uint64_t total_bp = 0;

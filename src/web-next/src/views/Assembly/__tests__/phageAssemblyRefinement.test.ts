@@ -48,6 +48,9 @@ describe('W4.1 噬菌体组装前后处理前端组件测试', () => {
     await selects[1]?.setValue('PHAGE')
     const panel = wrapper.find('[data-testid="phage-refinement-setup"]')
     expect(panel.exists()).toBe(true)
+    expect(panel.text()).toContain('噬菌体专项前后处理')
+    expect(panel.text()).not.toContain('(W4.1)')
+    expect(panel.findAll('.ds-input')).toHaveLength(2)
 
     const hostPath = 'data/ecoli.fasta'
     const input = wrapper.find('#assembly-host-fasta-input')

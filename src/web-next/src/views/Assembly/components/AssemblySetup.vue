@@ -641,11 +641,11 @@ async function onStartAssembly() {
     <div v-if="sampleType === 'PHAGE' || sampleType === 'VIRUS' || showAdvanced" class="phage-refinement-panel"
       data-testid="phage-refinement-setup">
       <div class="phage-panel-head">
-        <strong>噬菌体专项前后处理 (W4.1)</strong>
+        <strong>噬菌体专项前后处理</strong>
         <span class="phage-panel-sub">可选宿主过滤、超高深度下采样与组装后包装/环化/起点旋转精修</span>
       </div>
       <div class="phage-panel-grid">
-        <div class="form-group">
+        <div class="form-group phage-panel-item">
           <label class="checkbox-label">
             <input v-model="enableHostFilter" type="checkbox" class="form-checkbox" />
             <span>去宿主污染过滤 (需指定宿主参考 FASTA)</span>
@@ -653,7 +653,7 @@ async function onStartAssembly() {
           <div class="host-picker-row">
             <input id="assembly-host-fasta-input" type="file" accept=".fasta,.fa,.fna" class="hidden-file-input"
               @change="handleHostFastaSelect" />
-            <button type="button" class="host-pick-btn" @click="pickHostFasta">
+            <button type="button" class="host-pick-btn" :title="hostFastaFile?.name" @click="pickHostFasta">
               {{ hostFastaFile ? `已选: ${hostFastaFile.name}` : '选择宿主 FASTA' }}
             </button>
             <button v-if="hostFastaFile" type="button" class="host-clear-btn" @click="clearHostFasta">
@@ -662,27 +662,33 @@ async function onStartAssembly() {
           </div>
         </div>
 
-        <div class="form-group">
+        <div class="form-group phage-panel-item">
           <label class="checkbox-label">
             <input v-model="enableDepthDownsample" type="checkbox" class="form-checkbox" />
             <span>超高深度自动同步下采样</span>
           </label>
           <div class="downsample-inputs">
-            <input v-model.number="targetDepth" type="number" min="50" step="50" class="form-input" title="目标深度 (x)"
-              :disabled="!enableDepthDownsample" />
-            <span class="ds-unit">x / 估长</span>
-            <input v-model.number="estimatedGenomeBp" type="number" min="5000" step="5000" class="form-input"
-              title="估算噬菌体基因组长度 (bp)" :disabled="!enableDepthDownsample" />
-            <span class="ds-unit">bp</span>
+            <label class="ds-field" title="目标深度 (x)">
+              <input v-model.number="targetDepth" type="number" min="50" step="50" class="form-input ds-input"
+                aria-label="目标深度 (x)" :disabled="!enableDepthDownsample" />
+              <span class="ds-unit">x</span>
+            </label>
+            <span class="ds-sep" aria-hidden="true">/</span>
+            <label class="ds-field ds-field-len" title="估算噬菌体基因组长度 (bp)">
+              <span class="ds-unit">估长</span>
+              <input v-model.number="estimatedGenomeBp" type="number" min="5000" step="5000" class="form-input ds-input"
+                aria-label="估算噬菌体基因组长度 (bp)" :disabled="!enableDepthDownsample" />
+              <span class="ds-unit">bp</span>
+            </label>
           </div>
         </div>
 
-        <div v-if="sampleType === 'PHAGE' || sampleType === 'VIRUS'" class="form-group checkbox-group">
+        <div v-if="sampleType === 'PHAGE' || sampleType === 'VIRUS'" class="form-group phage-panel-item">
           <label class="checkbox-label">
             <input v-model="enablePhagePostprocess" type="checkbox" class="form-checkbox" />
             <span>组装后精修 (包装推断 / 跨接环化校验 / TerL 起点旋转)</span>
           </label>
-          <span class="field-hint">产出独立标准化序列 assembly_phage_standardized.fasta，不改写原始输出</span>
+          <span class="field-hint phage-hint">产出独立标准化序列 assembly_phage_standardized.fasta，不改写原始输出</span>
         </div>
       </div>
     </div>
@@ -939,6 +945,7 @@ async function onStartAssembly() {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .form-label {
@@ -949,6 +956,9 @@ async function onStartAssembly() {
 
 .form-input,
 .form-select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   height: 38px;
   padding: 0 12px;
   border: 1px solid #cbd5e1;
@@ -1109,17 +1119,18 @@ async function onStartAssembly() {
   border: 1px solid #cbd5e1;
   border-radius: 10px;
   background: #f8fafc;
-  padding: 12px 14px;
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
+  container-type: inline-size;
 }
 
 .phage-panel-head {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 8px;
+  gap: 6px 10px;
   font-size: 0.85rem;
   color: #0f172a;
 }
@@ -1127,43 +1138,111 @@ async function onStartAssembly() {
 .phage-panel-sub {
   font-size: 0.74rem;
   color: #64748b;
+  line-height: 1.4;
 }
 
 .phage-panel-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  align-items: start;
+  gap: 14px 18px;
 }
 
-.host-picker-row,
-.downsample-inputs {
+.phage-panel-item {
+  gap: 8px;
+  min-width: 0;
+}
+
+.phage-panel-item .checkbox-label {
+  align-items: flex-start;
+  line-height: 1.4;
+}
+
+.phage-panel-item .form-checkbox {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.host-picker-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  margin-top: 6px;
+  min-width: 0;
+}
+
+.downsample-inputs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+
+.ds-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 84px;
+  min-width: 0;
+}
+
+.ds-field-len {
+  flex: 1.35 1 124px;
+}
+
+.ds-input {
+  height: 34px;
+  padding: 0 8px;
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.ds-input:disabled {
+  background: #f1f5f9;
+  color: #64748b;
+  cursor: not-allowed;
+}
+
+.ds-sep {
+  flex: 0 0 auto;
+  font-size: 0.74rem;
+  color: #94a3b8;
+}
+
+.phage-hint {
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .host-pick-btn {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   border: 1px solid #cbd5e1;
   background: #ffffff;
   color: #1e293b;
   border-radius: 6px;
-  padding: 5px 10px;
+  padding: 6px 10px;
   font-size: 0.76rem;
   cursor: pointer;
 }
 
 .host-clear-btn {
+  flex: 0 0 auto;
   border: 1px solid #fecaca;
   background: #fef2f2;
   color: #dc2626;
   border-radius: 6px;
-  padding: 5px 8px;
+  padding: 6px 8px;
   font-size: 0.74rem;
   cursor: pointer;
 }
 
 .ds-unit {
+  flex: 0 0 auto;
   font-size: 0.74rem;
   color: #64748b;
   white-space: nowrap;

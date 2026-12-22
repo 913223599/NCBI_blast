@@ -513,9 +513,9 @@ inline constexpr uint8_t BIT4_TO_2BIT_LUT[16] = {
 
 // Flat 4-bit packed read pool to eliminate millions of std::string heap allocations
 // and repeated gzip decompression across multi-k tiers.
-// Stores 2 bp per byte (lossless A/C/G/T/N/a/c/g/t/n), default cap 2.4 Gbp (~1.2 GB).
+// Stores 2 bp per byte (lossless A/C/G/T/N/a/c/g/t/n), default cap 4.0 Gbp (~2.0 GB).
 struct ReadPairPool {
-    static constexpr size_t DEFAULT_MAX_TOTAL_BASES = 2400000000ULL;
+    static constexpr size_t DEFAULT_MAX_TOTAL_BASES = 4000000000ULL;
 
     std::vector<uint8_t> data;
     std::vector<uint64_t> base_offsets; // length = num_slots + 1; if has_r2, slots are (2*i, 2*i+1)
@@ -767,7 +767,8 @@ struct SnrEstimate {
 
 inline SnrEstimate estimate_spectral_snr_valley(
     const CoverageHistogram& hist,
-    const std::string& mode
+    const std::string& mode,
+    double expected_peak = 0.0
 ) {
     constexpr size_t N = CoverageHistogram::total_bins;
     SnrEstimate est;
@@ -779,22 +780,34 @@ inline SnrEstimate estimate_spectral_snr_valley(
         return est;
     }
 
-    // Smooth across all valid bins with [0.25, 0.5, 0.25] (boundary safe)
-    std::array<double, N> sm{};
-    sm[1] = 0.75 * static_cast<double>(hist.bins[1]) + 0.25 * static_cast<double>(hist.bins[2]);
-    for (size_t b = 2; b + 1 < N; ++b) {
-        sm[b] = 0.25 * static_cast<double>(hist.bins[b - 1]) +
-                0.50 * static_cast<double>(hist.bins[b]) +
-                0.25 * static_cast<double>(hist.bins[b + 1]);
+    // Smooth coverage DENSITY (count / bucket_width) across bins with [0.25, 0.5, 0.25]
+    // so wide log-bins (>= 512) never amplify small repeat peaks over the main peak.
+    std::array<double, N> dens{};
+    for (size_t b = 1; b < N; ++b) {
+        dens[b] = static_cast<double>(hist.bins[b]) / static_cast<double>(CoverageHistogram::bucket_width(b));
     }
-    sm[N - 1] = 0.25 * static_cast<double>(hist.bins[N - 2]) + 0.75 * static_cast<double>(hist.bins[N - 1]);
+    std::array<double, N> sm{};
+    sm[1] = 0.75 * dens[1] + 0.25 * dens[2];
+    for (size_t b = 2; b + 1 < N; ++b) {
+        sm[b] = 0.25 * dens[b - 1] + 0.50 * dens[b] + 0.25 * dens[b + 1];
+    }
+    sm[N - 1] = 0.25 * dens[N - 2] + 0.75 * dens[N - 1];
 
-    // Locate first error peak near low end [1..12]
+    // Scale-invariant log-coordinate density so wide log-bins (>= 512) compare fairly with width-1 bins
+    std::array<double, N> ld{};
+    for (size_t b = 1; b < N; ++b) {
+        ld[b] = sm[b] * static_cast<double>(CoverageHistogram::bucket_rep(b));
+    }
+
+    // Restrict error peak strictly to [1..3] so low-depth single-copy peaks (e.g. s5 k=119 ~8x)
+    // are never misclassified as sequencing error peaks when Bloom filters out 1x k-mers.
     size_t err_bin = 1;
     if (sm[1] >= sm[2]) {
         err_bin = 1;
     } else {
-        for (size_t b = 2; b <= 12; ++b) {
+        for (size_t b = 2; b <= 3; ++b) {
+            double rep = static_cast<double>(CoverageHistogram::bucket_rep(b));
+            if (expected_peak > 0.0 && rep >= 0.5 * expected_peak) break;
             if (sm[b] >= sm[b - 1] && sm[b] >= sm[b + 1]) {
                 err_bin = b;
                 break;
@@ -821,54 +834,80 @@ inline SnrEstimate estimate_spectral_snr_valley(
         }
     }
 
-    // Locate main signal peak as the highest TRUE local maximum strictly right of err_bin
+    // Locate main signal peak as the highest density local maximum strictly right of err_bin
     // whose neighborhood (+/-25% coverage, at least +/-2 bins) carries >= 2% of non-error mass
     // (prevents high-copy small plasmid spikes from hijacking the main chromosomal peak).
-    size_t search_start = (found_valley_turn && valley_bin > err_bin) ? (valley_bin + 1) : (err_bin + 2);
+    size_t search_start = (found_valley_turn && valley_bin > err_bin) ? (valley_bin + 1) : (err_bin + 1);
     double non_err_total = 0.0;
     for (size_t b = search_start; b < N; ++b) {
         non_err_total += static_cast<double>(hist.bins[b]);
     }
-    size_t best_sig_bin = 0;
-    double best_sig_val = 0.0;
-    size_t best_any_bin = 0;
-    double best_any_val = 0.0;
-    for (size_t b = search_start; b < N; ++b) {
-        double v = sm[b];
-        bool is_local_max = (b + 1 < N)
-            ? (v >= sm[b - 1] && v >= sm[b + 1] && (v > sm[b - 1] || v > sm[b + 1]))
-            : (v > sm[b - 1]);
-        if (!is_local_max) continue;
-        if (v > best_any_val) {
-            best_any_val = v;
-            best_any_bin = b;
+    auto find_best_peak_in_range = [&](size_t r_start, size_t r_end, size_t& sig_bin, double& sig_val, size_t& any_bin, double& any_val) {
+        sig_bin = 0; sig_val = 0.0;
+        any_bin = 0; any_val = 0.0;
+        double range_mass = 0.0;
+        for (size_t b = r_start; b <= r_end && b < N; ++b) range_mass += static_cast<double>(hist.bins[b]);
+        double denom = (non_err_total > 0.0) ? non_err_total : range_mass;
+        for (size_t b = r_start; b <= r_end && b < N; ++b) {
+            if (b <= err_bin) continue;
+            double v = sm[b];
+            bool is_local_max = (b + 1 < N)
+                ? (v >= sm[b - 1] && v >= sm[b + 1] && (v > sm[b - 1] || v > sm[b + 1]))
+                : (v > sm[b - 1]);
+            if (!is_local_max) continue;
+            if (v > any_val) {
+                any_val = v;
+                any_bin = b;
+            }
+            if (denom > 0.0) {
+                uint32_t rep = CoverageHistogram::bucket_rep(b);
+                uint32_t lo_c = static_cast<uint32_t>(std::max(1.0, std::floor(static_cast<double>(rep) * 0.75)));
+                uint32_t hi_c = static_cast<uint32_t>(std::ceil(static_cast<double>(rep) * 1.25));
+                size_t lo_b = CoverageHistogram::bucket_of(lo_c);
+                size_t hi_b = CoverageHistogram::bucket_of(hi_c);
+                lo_b = std::min(lo_b, (b >= 2) ? (b - 2) : 0);
+                hi_b = std::max(hi_b, std::min(N - 1, b + 2));
+                lo_b = std::max(lo_b, r_start);
+                hi_b = std::min(hi_b, N - 1);
+                double mass = 0.0;
+                for (size_t j = lo_b; j <= hi_b; ++j) {
+                    mass += static_cast<double>(hist.bins[j]);
+                }
+                if (mass / denom >= 0.02 && mass > sig_val) {
+                    sig_val = mass;
+                    sig_bin = b;
+                }
+            }
         }
-        if (non_err_total > 0.0) {
-            uint32_t rep = CoverageHistogram::bucket_rep(b);
-            uint32_t lo_c = static_cast<uint32_t>(std::max(1.0, std::floor(static_cast<double>(rep) * 0.75)));
-            uint32_t hi_c = static_cast<uint32_t>(std::ceil(static_cast<double>(rep) * 1.25));
-            size_t lo_b = CoverageHistogram::bucket_of(lo_c);
-            size_t hi_b = CoverageHistogram::bucket_of(hi_c);
-            lo_b = std::min(lo_b, (b >= 2) ? (b - 2) : 0);
-            hi_b = std::max(hi_b, std::min(N - 1, b + 2));
-            lo_b = std::max(lo_b, search_start);
-            hi_b = std::min(hi_b, N - 1);
-            double mass = 0.0;
-            for (size_t j = lo_b; j <= hi_b; ++j) {
-                mass += static_cast<double>(hist.bins[j]);
-            }
-            if (mass / non_err_total >= 0.02 && v > best_sig_val) {
-                best_sig_val = v;
-                best_sig_bin = b;
-            }
+    };
+
+    size_t best_sig_bin = 0, best_any_bin = 0;
+    double best_sig_val = 0.0, best_any_val = 0.0;
+    find_best_peak_in_range(search_start, N - 1, best_sig_bin, best_sig_val, best_any_bin, best_any_val);
+
+    size_t main_bin = (best_sig_bin > 0) ? best_sig_bin : best_any_bin;
+    double main_val = (main_bin > 0) ? sm[main_bin] : 0.0;
+    est.main_peak = (main_bin > 0) ? static_cast<int>(CoverageHistogram::bucket_rep(main_bin)) : 0;
+
+    bool is_meta = (mode == "metagenome" || mode == "meta");
+    // Cross-tier expected single-copy peak guard: prevent locking onto 2x/4x repeat peaks at sparse high k
+    if (expected_peak >= 4.0 && !is_meta && static_cast<double>(est.main_peak) > 1.8 * expected_peak) {
+        size_t hi_exp_bin = CoverageHistogram::bucket_of(
+            static_cast<uint32_t>(std::max(3.0, std::ceil(1.5 * expected_peak)))
+        );
+        size_t r_sig_b = 0, r_any_b = 0;
+        double r_sig_v = 0.0, r_any_v = 0.0;
+        find_best_peak_in_range(2u, std::min(N - 1, hi_exp_bin), r_sig_b, r_sig_v, r_any_b, r_any_v);
+        if (r_sig_b > 0) {
+            main_bin = r_sig_b;
+            main_val = sm[main_bin];
+            est.main_peak = static_cast<int>(CoverageHistogram::bucket_rep(main_bin));
         }
     }
-    size_t main_bin = (best_sig_bin > 0) ? best_sig_bin : best_any_bin;
-    double main_val = (best_sig_bin > 0) ? best_sig_val : best_any_val;
-    est.main_peak = (main_bin > 0) ? static_cast<int>(CoverageHistogram::bucket_rep(main_bin)) : 0;
 
     // Refine true global minimum between err_bin and main_bin
     size_t best_v_bin = 0;
+    const bool wide_main = (main_bin > 0 && CoverageHistogram::bucket_width(main_bin) > 1u);
     if (main_bin > err_bin + 1 && main_val > 0.0) {
         best_v_bin = err_bin + 1;
         double best_vv = sm[best_v_bin];
@@ -879,37 +918,43 @@ inline SnrEstimate estimate_spectral_snr_valley(
                 best_v_bin = b;
             }
         }
-        double peak_ref = std::min(sm[err_bin], main_val);
-        if (best_vv <= 0.75 * main_val && (best_vv <= 0.85 * peak_ref || main_val >= 20.0)) {
-            if (main_val >= 0.002 * static_cast<double>(total) || hist.bins[main_bin] >= 10) {
+        double v_for_ratio = wide_main ? ld[best_v_bin] : sm[best_v_bin];
+        double m_for_ratio = wide_main ? ld[main_bin] : main_val;
+        double e_for_ratio = wide_main ? ld[err_bin] : sm[err_bin];
+        double peak_ref = std::min(e_for_ratio, m_for_ratio);
+        if (v_for_ratio <= 0.75 * m_for_ratio && (v_for_ratio <= 0.85 * peak_ref || m_for_ratio >= 20.0)) {
+            if (m_for_ratio >= 0.002 * static_cast<double>(total) || hist.bins[main_bin] >= 10) {
                 est.valley = static_cast<int>(CoverageHistogram::bucket_rep(best_v_bin));
                 est.has_clear_valley = true;
             }
         }
     }
 
-    bool is_meta = (mode == "metagenome" || mode == "meta");
     if (!is_meta) {
         if (est.has_clear_valley) {
             uint32_t upper = (est.main_peak >= 200)
                 ? std::max<uint32_t>(10u, static_cast<uint32_t>(est.main_peak) / 50u)
                 : 10u;
+            if (expected_peak >= 4.0) {
+                uint32_t exp_cap = std::max<uint32_t>(2u, static_cast<uint32_t>(std::floor(0.45 * expected_peak)));
+                upper = std::min(upper, exp_cap);
+            }
             est.min_cov = static_cast<uint32_t>(std::clamp(est.valley, 2, static_cast<int>(upper)));
         } else {
             est.min_cov = 2;
         }
     } else {
-        // Metagenome: hard floor 2..4 to block errors while preserving low-abundance species/phages
-        if (est.has_clear_valley && est.main_peak >= 25 && est.valley >= 2 && est.valley <= 4 && best_v_bin > 0 && main_bin > 0) {
-            double vv = sm[best_v_bin];
-            double mv = sm[main_bin];
-            if (vv < 0.05 * mv) {
-                est.min_cov = static_cast<uint32_t>(est.valley);
+        // Metagenome: raise to 3..4 when valley is genuinely deep (prevents high-depth valley>4 inversion back to 2)
+        if (est.has_clear_valley && est.main_peak >= 25 && best_v_bin > 0 && main_bin > 0) {
+            double v_for_ratio = wide_main ? ld[best_v_bin] : sm[best_v_bin];
+            double m_for_ratio = wide_main ? ld[main_bin] : main_val;
+            if (v_for_ratio < 0.05 * m_for_ratio) {
+                est.min_cov = std::clamp<uint32_t>(static_cast<uint32_t>(est.valley), 2u, 4u);
             } else {
-                est.min_cov = 2;
+                est.min_cov = 2u;
             }
         } else {
-            est.min_cov = 2;
+            est.min_cov = 2u;
         }
     }
     return est;
@@ -978,6 +1023,7 @@ public:
     KmerCodec<IntType> codec;
     std::array<FlatRobinHoodMap<IntType, uint32_t>, NUM_PARTS> parts;
     std::array<SpinLock, NUM_PARTS> locks;
+    std::array<std::atomic<uint64_t>, NUM_PARTS> approx_1x_filtered{};
 
     bool bloom_enabled = true;
     size_t bloom_words_per_part = 0;
@@ -1000,6 +1046,7 @@ public:
         : k(k_val), threads(std::max(1, n_threads)), codec(k_val), bloom_enabled(enable_bloom) {
         for (int i = 0; i < NUM_PARTS; ++i) {
             parts[static_cast<size_t>(i)].reserve(init_per_part);
+            approx_1x_filtered[static_cast<size_t>(i)].store(0ULL, std::memory_order_relaxed);
         }
         if (bloom_enabled) {
             size_t total_bytes = bloom_bytes_total;
@@ -1007,7 +1054,7 @@ public:
                 total_bytes = std::clamp<size_t>(
                     init_per_part * static_cast<size_t>(NUM_PARTS) * 8ULL,
                     16ULL * 1024 * 1024,
-                    256ULL * 1024 * 1024
+                    512ULL * 1024 * 1024
                 );
             } else {
                 total_bytes = std::clamp<size_t>(total_bytes, 2ULL * 1024 * 1024, 512ULL * 1024 * 1024);
@@ -1034,18 +1081,33 @@ public:
         return part_of_hash(KmerHasher<IntType>{}(canon_km));
     }
 
-    // Single-word 2-bit blocked atomic Bloom Filter test-and-set.
-    // Linearized by a single fetch_or instruction: guarantees 0 missed >=2x k-mers across threads.
+    inline uint64_t bloom_word_mask_of(uint64_t h, size_t& widx_out) const noexcept {
+        uint64_t bh = splitmix64(h ^ 0xA0761D6478BD642FULL);
+        widx_out = static_cast<size_t>(bh >> 6) & bloom_word_mask;
+        uint32_t b1 = static_cast<uint32_t>(bh & 63u);
+        uint32_t b2 = static_cast<uint32_t>(((bh >> 20) ^ (bh >> 40)) & 63u);
+        if (b2 == b1) b2 = (b2 + 17u) & 63u;
+        uint32_t b3 = static_cast<uint32_t>(((bh >> 11) ^ (bh >> 51)) & 63u);
+        while (b3 == b1 || b3 == b2) b3 = (b3 + 29u) & 63u;
+        return (1ULL << b1) | (1ULL << b2) | (1ULL << b3);
+    }
+
+    // Single-word 3-bit blocked atomic Bloom Filter test-and-set.
+    // Linearized by a single fetch_or instruction: lower false-positive rate under large metagenomes.
     inline bool bloom_seen_before(int p, uint64_t h) noexcept {
         if (!bloom_enabled) return true;
-        uint64_t bh = splitmix64(h ^ 0xA0761D6478BD642FULL);
-        size_t widx = static_cast<size_t>(bh >> 6) & bloom_word_mask;
-        uint32_t b1 = static_cast<uint32_t>(bh & 63u);
-        uint32_t b2 = static_cast<uint32_t>(((bh >> 32) ^ (bh >> 48)) & 63u);
-        if (b2 == b1) b2 = (b1 + 17u) & 63u;
-        uint64_t mask = (1ULL << b1) | (1ULL << b2);
+        size_t widx = 0;
+        uint64_t mask = bloom_word_mask_of(h, widx);
         uint64_t old = bloom_parts[static_cast<size_t>(p)][widx].fetch_or(mask, std::memory_order_relaxed);
         return (old & mask) == mask;
+    }
+
+    inline bool bloom_test_only(int p, uint64_t h) const noexcept {
+        if (!bloom_enabled) return false;
+        size_t widx = 0;
+        uint64_t mask = bloom_word_mask_of(h, widx);
+        uint64_t cur = bloom_parts[static_cast<size_t>(p)][widx].load(std::memory_order_relaxed);
+        return (cur & mask) == mask;
     }
 
     inline uint32_t get_count(const IntType& canon_km) const noexcept {
@@ -1079,6 +1141,7 @@ public:
         #pragma omp parallel num_threads(threads)
         {
             std::array<std::vector<IntType>, NUM_PARTS> local;
+            std::array<uint64_t, NUM_PARTS> local_1x{};
             for (int p = 0; p < NUM_PARTS; ++p) local[static_cast<size_t>(p)].reserve(BUCKET_FLUSH);
 
             #pragma omp for schedule(dynamic, 256)
@@ -1102,7 +1165,10 @@ public:
                         IntType ck = codec.canonical(curr);
                         uint64_t h = KmerHasher<IntType>{}(ck);
                         int p = part_of_hash(h);
-                        if (!bloom_seen_before(p, h)) continue;
+                        if (!bloom_seen_before(p, h)) {
+                            local_1x[static_cast<size_t>(p)]++;
+                            continue;
+                        }
                         auto& bkt = local[static_cast<size_t>(p)];
                         bkt.push_back(ck);
                         if (bkt.size() >= BUCKET_FLUSH) {
@@ -1113,6 +1179,9 @@ public:
                 }
             }
             for (int p = 0; p < NUM_PARTS; ++p) {
+                if (local_1x[static_cast<size_t>(p)] > 0) {
+                    approx_1x_filtered[static_cast<size_t>(p)].fetch_add(local_1x[static_cast<size_t>(p)], std::memory_order_relaxed);
+                }
                 if (!local[static_cast<size_t>(p)].empty()) {
                     flush_bucket(p, local[static_cast<size_t>(p)]);
                 }
@@ -1162,6 +1231,7 @@ public:
         #pragma omp parallel num_threads(threads)
         {
             std::array<std::vector<IntType>, NUM_PARTS> local;
+            std::array<uint64_t, NUM_PARTS> local_1x{};
             for (int p = 0; p < NUM_PARTS; ++p) local[static_cast<size_t>(p)].reserve(BUCKET_FLUSH);
 
             #pragma omp for schedule(static, 2048)
@@ -1184,7 +1254,10 @@ public:
                         IntType ck = codec.canonical(curr);
                         uint64_t h = KmerHasher<IntType>{}(ck);
                         int p = part_of_hash(h);
-                        if (!bloom_seen_before(p, h)) continue;
+                        if (!bloom_seen_before(p, h)) {
+                            local_1x[static_cast<size_t>(p)]++;
+                            continue;
+                        }
                         auto& bkt = local[static_cast<size_t>(p)];
                         bkt.push_back(ck);
                         if (bkt.size() >= BUCKET_FLUSH) {
@@ -1195,6 +1268,9 @@ public:
                 }
             }
             for (int p = 0; p < NUM_PARTS; ++p) {
+                if (local_1x[static_cast<size_t>(p)] > 0) {
+                    approx_1x_filtered[static_cast<size_t>(p)].fetch_add(local_1x[static_cast<size_t>(p)], std::memory_order_relaxed);
+                }
                 if (!local[static_cast<size_t>(p)].empty()) {
                     flush_bucket(p, local[static_cast<size_t>(p)]);
                 }
@@ -1493,7 +1569,311 @@ public:
                 global_hist.merge_from(local_hist);
             }
         }
+        if (bloom_enabled && global_hist.bins[1] == 0) {
+            uint64_t est1x = 0;
+            for (int p = 0; p < NUM_PARTS; ++p) {
+                est1x += approx_1x_filtered[static_cast<size_t>(p)].load(std::memory_order_relaxed);
+            }
+            global_hist.bins[1] = est1x;
+        }
         return global_hist;
+    }
+
+    // Dead-end-guided 1x Mercy k-mer gap rescue (k >= 31, works even when Bloom filters 1x).
+    // Only bridges pairs of solid dead-end k-mers connected by a read with consensus gap (<= min(k, 40) bp).
+    // Guards against chaining ultra-high-depth sequencing error clouds (low-cov dead ends under high main_peak).
+    size_t rescue_deadend_1x_mercy_kmers(
+        const std::string& fq1,
+        const std::string& fq2,
+        size_t max_pairs,
+        uint32_t min_cov,
+        const std::string& mode,
+        const ReadPairPool* pool = nullptr,
+        int main_peak = 0
+    ) {
+        if (k < 31 || min_cov < 2u) return 0;
+        const bool is_meta = (mode == "metagenome" || mode == "meta");
+        const size_t max_gap_len = static_cast<size_t>(std::min(k, 40));
+        const uint32_t target_cov = std::min(min_cov, COUNT_MASK);
+
+        auto is_solid_ck = [&](const IntType& ck) -> bool {
+            uint64_t h = KmerHasher<IntType>{}(ck);
+            int p = part_of_hash(h);
+            const uint32_t* ptr = parts[static_cast<size_t>(p)].find_by_hash(ck, h);
+            return ptr != nullptr && (*ptr & COUNT_MASK) >= target_cov;
+        };
+        auto is_solid_orient = [&](const IntType& km) -> bool {
+            return is_solid_ck(codec.canonical(km));
+        };
+
+        // 1. Collect solid dead-end k-mers (bit0: fwd right-dead, bit1: fwd left-dead, bit2: rc right-dead, bit3: rc left-dead)
+        FlatRobinHoodMap<IntType, uint8_t> dead_ends(4096, 0.72f);
+        auto check_right_dead = [&](const IntType& km) -> bool {
+            for (uint8_t b = 0; b < 4; ++b) {
+                if (is_solid_orient(codec.shift_left(km, b))) return false;
+            }
+            return true;
+        };
+        auto check_left_dead = [&](const IntType& km) -> bool {
+            for (uint8_t b = 0; b < 4; ++b) {
+                if (is_solid_orient(codec.shift_right(km, b))) return false;
+            }
+            return true;
+        };
+        // Parallel dead-end collection across all NUM_PARTS shards
+        std::vector<std::vector<std::pair<IntType, uint8_t>>> t_dead(static_cast<size_t>(std::max(1, threads)));
+        #pragma omp parallel num_threads(std::max(1, threads))
+        {
+            int tid = omp_get_thread_num();
+            auto& local_dead = t_dead[static_cast<size_t>(tid)];
+            #pragma omp for schedule(dynamic, 1)
+            for (int p = 0; p < NUM_PARTS; ++p) {
+                parts[static_cast<size_t>(p)].for_each([&](const IntType& ck, uint32_t raw_val) {
+                    if ((raw_val & COUNT_MASK) < target_cov) return;
+                    uint8_t mask = 0u;
+                    if (check_right_dead(ck)) mask |= 1u;
+                    if (check_left_dead(ck)) mask |= 2u;
+                    IntType rc = codec.rev_comp(ck);
+                    if (rc != ck) {
+                        if (check_right_dead(rc)) mask |= 4u;
+                        if (check_left_dead(rc)) mask |= 8u;
+                    }
+                    if (mask != 0u) local_dead.emplace_back(ck, mask);
+                });
+            }
+        }
+        size_t tot_dead = 0;
+        for (const auto& v : t_dead) tot_dead += v.size();
+        if (tot_dead == 0) return 0;
+        dead_ends.reserve(tot_dead + 64u);
+        for (auto& v : t_dead) {
+            for (const auto& kv : v) dead_ends.set(kv.first, kv.second);
+            v.clear();
+            v.shrink_to_fit();
+        }
+
+        struct DeadPairKey {
+            IntType l_km;
+            IntType r_km;
+            bool operator==(const DeadPairKey& o) const noexcept {
+                return l_km == o.l_km && r_km == o.r_km;
+            }
+        };
+        struct DeadPairHash {
+            size_t operator()(const DeadPairKey& x) const noexcept {
+                uint64_t h1 = KmerHasher<IntType>{}(x.l_km);
+                uint64_t h2 = KmerHasher<IntType>{}(x.r_km);
+                return static_cast<size_t>(splitmix64(h1 ^ splitmix64(h2 + 0x9E3779B97F4A7C15ULL)));
+            }
+        };
+        constexpr size_t MAX_CANDS_PER_THREAD = 100000u;
+        struct GapVotes {
+            std::string seq;
+            uint32_t votes = 0;
+            bool conflict = false;
+        };
+        using CandMap = std::unordered_map<DeadPairKey, GapVotes, DeadPairHash>;
+
+        auto has_right_dead = [&](const IntType& km) -> bool {
+            IntType ck = codec.canonical(km);
+            const uint8_t* m = dead_ends.find(ck);
+            if (!m) return false;
+            return (km == ck) ? ((*m & 1u) != 0u) : ((*m & 4u) != 0u);
+        };
+        auto has_left_dead = [&](const IntType& km) -> bool {
+            IntType ck = codec.canonical(km);
+            const uint8_t* m = dead_ends.find(ck);
+            if (!m) return false;
+            return (km == ck) ? ((*m & 2u) != 0u) : ((*m & 8u) != 0u);
+        };
+        auto vote_cand = [&](CandMap& cmap, const IntType& l_km, const IntType& r_km, const std::string& gap_seq) {
+            IntType r_rc = codec.rev_comp(r_km);
+            IntType l_rc = codec.rev_comp(l_km);
+            DeadPairKey key{l_km, r_km};
+            std::string gseq = gap_seq;
+            bool use_rc = false;
+            if (r_rc < l_km || (r_rc == l_km && l_rc < r_km)) {
+                use_rc = true;
+                key = DeadPairKey{r_rc, l_rc};
+            }
+            if (use_rc) gseq = rev_comp_str(gap_seq);
+            auto it = cmap.find(key);
+            if (it == cmap.end()) {
+                if (cmap.size() >= MAX_CANDS_PER_THREAD) return;
+                cmap.emplace(key, GapVotes{std::move(gseq), 1u, false});
+            } else {
+                if (it->second.seq == gseq) {
+                    it->second.votes++;
+                } else {
+                    it->second.conflict = true;
+                }
+            }
+        };
+
+        auto scan_read = [&](std::string_view sv, CandMap& local_map) {
+            const size_t L = sv.size();
+            if (L < static_cast<size_t>(k) + 3u) return;
+            struct PosKm { IntType km; uint32_t solid; size_t pos; };
+            std::vector<PosKm> seg;
+            seg.reserve(L);
+
+            auto flush = [&]() {
+                const size_t m = seg.size();
+                if (m < 5) { seg.clear(); return; }
+                size_t run = 0;
+                bool in_gap = false;
+                size_t gap_start = 0;
+                IntType l_anchor = codec.zero();
+                for (size_t i = 0; i < m; ++i) {
+                    if (seg[i].solid) {
+                        run++;
+                        if (in_gap && run >= 2) {
+                            size_t gap_end = i - run + 1;
+                            size_t gap_len = gap_end - gap_start;
+                            if (gap_len >= 1 && gap_len <= max_gap_len && has_left_dead(seg[gap_end].km)) {
+                                // gap_seq covers bases starting at seg[gap_start].pos through seg[gap_end].pos + k - 1
+                                size_t sub_pos = seg[gap_start].pos;
+                                size_t sub_len = (seg[gap_end].pos - seg[gap_start].pos) + static_cast<size_t>(k);
+                                if (sub_pos + sub_len <= L) {
+                                    vote_cand(local_map, l_anchor, seg[gap_end].km, std::string(sv.substr(sub_pos, sub_len)));
+                                }
+                            }
+                            in_gap = false;
+                        }
+                    } else {
+                        if (!in_gap && run >= 2 && has_right_dead(seg[i - 1].km)) {
+                            in_gap = true;
+                            gap_start = i;
+                            l_anchor = seg[i - 1].km;
+                        } else if (in_gap && (i - gap_start + 1 > max_gap_len || run > 0)) {
+                            in_gap = false;
+                        }
+                        run = 0;
+                    }
+                }
+                seg.clear();
+            };
+
+            IntType curr = codec.zero();
+            int valid = 0;
+            for (size_t i = 0; i < L; ++i) {
+                uint8_t b = char_to_2bit(sv[i]);
+                if (b == 0xFF) { flush(); curr = codec.zero(); valid = 0; continue; }
+                curr = codec.shift_left(curr, b);
+                valid++;
+                if (valid >= k) {
+                    seg.push_back({curr, is_solid_orient(curr) ? 1u : 0u, i + 1 - static_cast<size_t>(k)});
+                }
+            }
+            flush();
+        };
+
+        std::vector<CandMap> t_maps(static_cast<size_t>(threads));
+        if (pool && pool->loaded) {
+            const size_t nslots = pool->slot_count();
+            #pragma omp parallel num_threads(threads)
+            {
+                int tid = omp_get_thread_num();
+                auto& lm = t_maps[static_cast<size_t>(tid)];
+                std::string buf;
+                #pragma omp for schedule(static, 2048)
+                for (size_t slot = 0; slot < nslots; ++slot) {
+                    if (pool->seq_len(slot) < static_cast<size_t>(k) + 3u) continue;
+                    pool->decode_slot_into(slot, buf);
+                    scan_read(buf, lm);
+                }
+            }
+        } else {
+            FastqFileReader r1(fq1);
+            bool has_r2 = (!fq2.empty() && fq2 != "-");
+            FastqFileReader r2(has_r2 ? fq2 : "");
+            if (!r1.is_open()) return 0;
+            constexpr size_t BS = 16384;
+            std::vector<std::string> batch;
+            batch.reserve(BS);
+            std::string s1, s2;
+            size_t pairs = 0;
+            auto flush_b = [&]() {
+                int nb = static_cast<int>(batch.size());
+                if (nb == 0) return;
+                #pragma omp parallel num_threads(threads)
+                {
+                    int tid = omp_get_thread_num();
+                    auto& lm = t_maps[static_cast<size_t>(tid)];
+                    #pragma omp for schedule(dynamic, 256)
+                    for (int i = 0; i < nb; ++i) scan_read(batch[static_cast<size_t>(i)], lm);
+                }
+            };
+            while (true) {
+                if (max_pairs > 0 && pairs >= max_pairs) break;
+                bool ok1 = r1.next_seq(s1);
+                bool ok2 = has_r2 && r2.is_open() ? r2.next_seq(s2) : false;
+                if (!ok1 && !ok2) break;
+                pairs++;
+                if (ok1 && s1.size() >= static_cast<size_t>(k) + 3u) batch.push_back(std::move(s1));
+                if (ok2 && s2.size() >= static_cast<size_t>(k) + 3u) batch.push_back(std::move(s2));
+                if (batch.size() >= BS) { flush_b(); batch.clear(); }
+            }
+            if (!batch.empty()) { flush_b(); batch.clear(); }
+        }
+
+        CandMap global_cands;
+        for (auto& lm : t_maps) {
+            for (auto& kv : lm) {
+                auto it = global_cands.find(kv.first);
+                if (it == global_cands.end()) {
+                    global_cands.emplace(kv.first, std::move(kv.second));
+                } else {
+                    if (kv.second.conflict || it->second.seq != kv.second.seq) {
+                        it->second.conflict = true;
+                    } else {
+                        it->second.votes += kv.second.votes;
+                    }
+                }
+            }
+            lm.clear();
+        }
+
+        size_t rescued_kmers = 0;
+        for (const auto& kv : global_cands) {
+            if (kv.second.conflict || kv.second.seq.size() < static_cast<size_t>(k)) continue;
+            uint32_t c_l = get_count(codec.canonical(kv.first.l_km));
+            uint32_t c_r = get_count(codec.canonical(kv.first.r_km));
+            uint32_t cov_end = std::min(c_l, c_r);
+            // Under ultra-high main peak (>= 150), block chaining low-coverage error clouds (<= 5% peak)
+            if (main_peak >= 150 && static_cast<double>(cov_end) < 0.05 * static_cast<double>(main_peak) && kv.second.votes < 3u) {
+                continue;
+            }
+            // Reject extreme asymmetric error-tip-to-backbone junctions
+            uint32_t cov_max = std::max(c_l, c_r);
+            if (cov_max >= 50u && cov_end * 20u < cov_max && kv.second.votes < 3u) {
+                continue;
+            }
+            uint32_t req_votes = (cov_end >= 60u) ? 2u : ((is_meta && cov_end > 20u) ? 2u : 1u);
+            if (kv.second.votes < req_votes) continue;
+
+            IntType curr = codec.zero();
+            int valid = 0;
+            for (size_t i = 0; i < kv.second.seq.size(); ++i) {
+                uint8_t b = char_to_2bit(kv.second.seq[i]);
+                if (b == 0xFF) { curr = codec.zero(); valid = 0; continue; }
+                curr = codec.shift_left(curr, b);
+                valid++;
+                if (valid >= k) {
+                    IntType ck = codec.canonical(curr);
+                    uint64_t h = KmerHasher<IntType>{}(ck);
+                    int p = part_of_hash(h);
+                    auto& mp = parts[static_cast<size_t>(p)];
+                    uint32_t* ptr = mp.find_by_hash(ck, h);
+                    uint32_t cur_c = ptr ? (*ptr & COUNT_MASK) : 0u;
+                    if (cur_c < target_cov) {
+                        mp.raise_min(ck, target_cov);
+                        rescued_kmers++;
+                    }
+                }
+            }
+        }
+        return rescued_kmers;
     }
 
     void clear_visited_bits() {
@@ -2254,8 +2634,8 @@ public:
     // Protects 100x vs 15x substrains (ratio 0.15) and unique bridges connecting high-coverage backbones.
     size_t prune_low_local_coverage_branches(const std::string& mode) {
         bool is_meta = (mode == "metagenome" || mode == "meta");
-        double min_max_cov = is_meta ? 80.0 : 30.0;
-        double base_rel_ratio = is_meta ? 0.015 : 0.03;
+        double min_max_cov = is_meta ? 35.0 : 30.0;
+        double base_rel_ratio = is_meta ? 0.02 : 0.03;
         double high_rel_ratio = is_meta ? 0.03 : 0.04;
         size_t max_branch_len = static_cast<size_t>(std::max(3 * k, 400));
 
@@ -2347,8 +2727,9 @@ public:
 
             if (!has_sibling) continue;
             double c = nodes[u].cov;
+            double eff_tip_ratio = (!is_meta && max_sib_cov < 6.0) ? 0.30 : tip_ratio;
             bool is_err_tip = (c <= 1.5) || (c <= 2.1 && max_sib_cov >= 5.0);
-            bool is_low_ratio_tip = (max_sib_cov > 0.0 && c < tip_ratio * max_sib_cov);
+            bool is_low_ratio_tip = (max_sib_cov > 0.0 && c < eff_tip_ratio * max_sib_cov);
             if (is_err_tip || is_low_ratio_tip) {
                 deactivate_node(u);
                 clipped++;
@@ -2359,7 +2740,8 @@ public:
 
     // Batch Substrain- & Paralog-safe Bubble Popping (1-node and 2-node parallel bubbles)
     // Groups branches by target, reuses DP scratch buffers, and contracts once at end of round.
-    size_t pop_bubbles(const std::string& mode) {
+    // When post_pe=false (Pre-PE), isolate defers near-equal-depth bubbles to preserve imperfect-repeat SNP anchors.
+    size_t pop_bubbles(const std::string& mode, bool post_pe = true) {
         bool is_meta = (mode == "metagenome" || mode == "meta");
         size_t max_bubble_len = static_cast<size_t>(std::max(4 * k, 800));
         size_t popped = 0;
@@ -2498,18 +2880,36 @@ public:
 
                                 bool should_pop = false;
                                 if (!is_meta) {
-                                    // Isolate: protect near-equal depth paralog duplicates with >2 bp edits
-                                    if (ratio < 0.45 ||
-                                        (ed <= 2 && identity >= 0.985 && ratio < 0.65) ||
-                                        (max_l <= static_cast<size_t>(2 * k + 20) && ed <= 2 && identity >= 0.98 && ratio < 0.65)) {
-                                        should_pop = true;
+                                    if (!post_pe) {
+                                        // Pre-PE: only pop clear sequencing error bubbles to preserve imperfect-repeat SNP anchors
+                                        if ((ratio < 0.18 && identity >= 0.96) ||
+                                            (lo_cov <= 4.0 && ed <= 2 && identity >= 0.985)) {
+                                            should_pop = true;
+                                        }
+                                    } else {
+                                        // Post-PE: tighten identity >= 0.96 while protecting near-equal-depth paralogs
+                                        if (identity >= 0.96 && (
+                                                ratio < 0.40 ||
+                                                (ed <= 2 && identity >= 0.985 && ratio < 0.65) ||
+                                                (max_l <= static_cast<size_t>(2 * k + 20) && ed <= 2 && identity >= 0.98 && ratio < 0.65))) {
+                                            should_pop = true;
+                                        }
                                     }
                                 } else {
-                                    // Metagenome: pop ultra-low relative error SNP bubbles while strictly preserving substrains
-                                    if ((ed <= 2 && identity >= 0.98 && ratio < 0.08) ||
-                                        (ratio < 0.15 && lo_cov <= std::max(4.0, 0.02 * hi_cov)) ||
-                                        (ed <= 1 && lo_cov <= 3.5)) {
-                                        should_pop = true;
+                                    if (!post_pe) {
+                                        // Pre-PE metagenome: clean clear error bubbles while preserving >=10% true substrains
+                                        if ((ed <= 2 && identity >= 0.985 && ratio < 0.10) ||
+                                            (lo_cov <= 3.0 && ratio < 0.20 && ed <= 2) ||
+                                            (ratio < 0.04 && identity >= 0.95)) {
+                                            should_pop = true;
+                                        }
+                                    } else {
+                                        // Post-PE metagenome: preserve substrains strictly
+                                        if ((ed <= 2 && identity >= 0.98 && ratio < 0.08) ||
+                                            (ratio < 0.15 && lo_cov <= std::max(4.0, 0.02 * hi_cov)) ||
+                                            (ed <= 1 && lo_cov <= 3.5)) {
+                                            should_pop = true;
+                                        }
                                     }
                                 }
 
@@ -2547,7 +2947,8 @@ public:
     size_t remove_weak_bridges(const std::string& mode) {
         bool is_meta = (mode == "metagenome" || mode == "meta");
         size_t removed = 0;
-        size_t max_bridge_len = static_cast<size_t>(2 * k);
+        // Include both flanking (k-1) overlaps plus up to 32 bp interior chimeric linker
+        size_t max_bridge_len = static_cast<size_t>(2 * k + 32);
 
         for (uint32_t u = 0; u < static_cast<uint32_t>(nodes.size()); ++u) {
             if (!nodes[u].active || nodes[u].is_circular) continue;
@@ -2571,8 +2972,33 @@ public:
             if (!is_meta) {
                 if (ref_cov >= 15.0 && c < 0.05 * ref_cov && (c <= 4.0 || ref_cov >= 100.0)) is_weak = true;
             } else {
-                if (ref_cov >= 200.0 && c < 0.04 * ref_cov) is_weak = true;
-                else if (ref_cov >= 25.0 && c < 0.02 * ref_cov && c <= 3.0) is_weak = true;
+                // Only remove weak bridges flanked by competing higher-coverage branches on both sides
+                bool has_left_comp = false;
+                for (const auto& ln : l_ns) {
+                    if (ln.u == u || !nodes[ln.u].active || out_deg(ln) < 2) continue;
+                    for (const auto& sib : outs(ln)) {
+                        if (sib.u != u && nodes[sib.u].active && nodes[sib.u].cov >= 0.5 * l_max) {
+                            has_left_comp = true;
+                            break;
+                        }
+                    }
+                    if (has_left_comp) break;
+                }
+                bool has_right_comp = false;
+                for (const auto& rn : r_ns) {
+                    if (rn.u == u || !nodes[rn.u].active || in_deg(rn) < 2) continue;
+                    for (const auto& sib : ins(rn)) {
+                        if (sib.u != u && nodes[sib.u].active && nodes[sib.u].cov >= 0.5 * r_max) {
+                            has_right_comp = true;
+                            break;
+                        }
+                    }
+                    if (has_right_comp) break;
+                }
+                if (has_left_comp && has_right_comp) {
+                    if (ref_cov >= 150.0 && c < 0.04 * ref_cov) is_weak = true;
+                    else if (ref_cov >= 20.0 && c <= 2.5 && c < 0.08 * ref_cov) is_weak = true;
+                }
             }
             if (is_weak) {
                 deactivate_node(u);
@@ -2582,7 +3008,7 @@ public:
         return removed;
     }
 
-    size_t simplify_until_converged(const std::string& mode, int max_iters = 16) {
+    size_t simplify_until_converged(const std::string& mode, int max_iters = 16, bool post_pe = true) {
         size_t total_ops = 0;
         for (int it = 0; it < max_iters; ++it) {
             size_t ops = 0;
@@ -2590,7 +3016,7 @@ public:
             ops += prune_low_local_coverage_branches(mode);
             ops += clip_tips(mode);
             ops += remove_weak_bridges(mode);
-            ops += pop_bubbles(mode);
+            ops += pop_bubbles(mode, post_pe);
             ops += contract_linear_paths();
             total_ops += ops;
             if (ops == 0) break;
@@ -3608,6 +4034,128 @@ public:
         return res;
     }
 };
+
+// Cross-tier unitig + seam-edge graph projection verified against Bloom Filter reads.
+// Prevents inter-unitig k-mer cliff drops (e.g. k=99 -> k=119) without creating false chimeric edges.
+template <typename IntType>
+inline size_t inject_prior_graph(
+    CanonicalKmerTable<IntType>& table,
+    const BidirectedUnitigGraph& prev_graph,
+    int prev_k,
+    uint32_t min_cov,
+    double prior_min_cov,
+    double mean_read_len,
+    int cur_main_peak,
+    const std::string& mode
+) {
+    const int k = table.k;
+    const bool is_meta = (mode == "metagenome" || mode == "meta");
+    const double cov_floor_in = std::max(2.0, prior_min_cov);
+    const size_t min_unitig_len = static_cast<size_t>(std::max(prev_k + 10, k));
+    const double eff_upper = std::max(static_cast<double>(min_cov), 20.0);
+    const uint32_t max_mask = CanonicalKmerTable<IntType>::COUNT_MASK;
+    size_t raised = 0;
+
+    auto node_ok = [&](uint32_t u, bool for_seam) -> bool {
+        if (u >= prev_graph.nodes.size()) return false;
+        const auto& nd = prev_graph.nodes[u];
+        if (!nd.active || nd.cov < cov_floor_in) return false;
+        if (!for_seam && nd.seq.size() < min_unitig_len && !nd.is_circular) return false;
+        if (for_seam && nd.seq.size() < static_cast<size_t>(prev_k)) return false;
+        if (is_meta) {
+            if (!nd.is_circular && nd.seq.size() < 200u && nd.cov < 3.0) return false;
+        } else {
+            if (!nd.is_circular && nd.seq.size() < 250u && nd.cov < 4.0) return false;
+            if (!nd.is_circular && cur_main_peak >= 100 && nd.seq.size() < 400u &&
+                nd.cov < 0.03 * static_cast<double>(cur_main_peak)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto raise_seq_kmers = [&](std::string_view sv, uint32_t eff_cov, bool require_bloom_or_hit) {
+        if (sv.size() < static_cast<size_t>(k)) return;
+        IntType curr = table.codec.zero();
+        int valid = 0;
+        for (size_t i = 0; i < sv.size(); ++i) {
+            uint8_t b = char_to_2bit(sv[i]);
+            if (b == 0xFF) { curr = table.codec.zero(); valid = 0; continue; }
+            curr = table.codec.shift_left(curr, b);
+            valid++;
+            if (valid >= k) {
+                IntType ck = table.codec.canonical(curr);
+                uint64_t h = KmerHasher<IntType>{}(ck);
+                int p = CanonicalKmerTable<IntType>::part_of_hash(h);
+                auto& mp = table.parts[static_cast<size_t>(p)];
+                uint32_t* existing = mp.find_by_hash(ck, h);
+                uint32_t cur_c = existing ? (*existing & max_mask) : 0u;
+                if (cur_c < min_cov) {
+                    if (require_bloom_or_hit && cur_c == 0u && !table.bloom_test_only(p, h)) {
+                        continue;
+                    }
+                    mp.raise_min(ck, eff_cov);
+                    raised++;
+                }
+            }
+        }
+    };
+
+    // 1. Interior unitig continuity floor
+    for (uint32_t u = 0; u < static_cast<uint32_t>(prev_graph.nodes.size()); ++u) {
+        if (!node_ok(u, false)) continue;
+        const auto& nd = prev_graph.nodes[u];
+        double eff_d = nd.cov;
+        if (mean_read_len > static_cast<double>(k)) {
+            double num = std::max(1.0, mean_read_len - static_cast<double>(k) + 1.0);
+            double den = std::max(1.0, mean_read_len - static_cast<double>(prev_k) + 1.0);
+            eff_d = nd.cov * num / den;
+        }
+        uint32_t eff_cov = std::min(
+            static_cast<uint32_t>(std::clamp(std::round(eff_d), static_cast<double>(min_cov), eff_upper)),
+            max_mask
+        );
+        if (nd.is_circular && static_cast<int>(nd.seq.size()) >= k) {
+            std::string work = nd.seq;
+            work.append(nd.seq.data(), static_cast<size_t>(k - 1));
+            raise_seq_kmers(work, eff_cov, false);
+        } else {
+            raise_seq_kmers(nd.seq, eff_cov, false);
+        }
+    }
+
+    // 2. Seam edge projection across unique-sided prior edges (verified by Bloom 1x or count >= 1)
+    if (k > prev_k && prev_k >= 2) {
+        const size_t prev_ol = static_cast<size_t>(prev_k - 1);
+        const size_t need_tail = static_cast<size_t>(k - 1);
+        const size_t need_head_ext = static_cast<size_t>(k) - prev_ol;
+        std::string seam;
+        seam.reserve(need_tail + need_head_ext + 4);
+        for (uint32_t u = 0; u < static_cast<uint32_t>(prev_graph.nodes.size()); ++u) {
+            if (!node_ok(u, true)) continue;
+            for (uint8_t d = 0; d < 2; ++d) {
+                OrientNode a{u, d};
+                int oa = prev_graph.out_deg(a);
+                if (oa == 0) continue;
+                std::string sa = prev_graph.orient_seq(a);
+                size_t t_off = (sa.size() > need_tail) ? (sa.size() - need_tail) : 0u;
+                for (const auto& b : prev_graph.outs(a)) {
+                    if (!node_ok(b.u, true)) continue;
+                    // Avoid double projecting canonical reverse edge
+                    if (b.u < u || (b.u == u && b.dir < d)) continue;
+                    if (oa != 1 && prev_graph.in_deg(b) != 1) continue;
+                    std::string sb = prev_graph.orient_seq(b);
+                    if (sb.size() <= prev_ol) continue;
+                    size_t take_b = std::min(need_head_ext, sb.size() - prev_ol);
+                    seam.assign(sa.data() + t_off, sa.size() - t_off);
+                    seam.append(sb.data() + prev_ol, take_b);
+                    raise_seq_kmers(seam, std::min(min_cov, max_mask), true);
+                }
+            }
+        }
+    }
+    return raised;
+}
 
 // Strict containment deduplication (>= 99.5% identity full-length containment only)
 // Preserves 65% homologous prophages and 98.8% homologous substrains!
