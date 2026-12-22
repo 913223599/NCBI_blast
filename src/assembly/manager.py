@@ -127,7 +127,7 @@ class AssemblyManager:
             current_max_progress = safe_progress
 
             self.logger.info(f"[{task_id}] 组装进度: {safe_progress:.1f}% - {desc}")
-            assembly_db.update_task_progress(task_id, "NGCS组装", safe_progress, "running")
+            assembly_db.update_task_progress(task_id, desc, safe_progress, "running")
             # 广播到前端 WebSocket (线程安全，支持从工作线程直接广播)
             broadcaster.broadcast_sync("assembly_progress", {
                 "task_id": task_id,
@@ -157,7 +157,9 @@ class AssemblyManager:
                 pre_step.on_log = on_step_log
                 await pre_step.execute()
 
-            assembly_db.update_task_progress(task_id, "NGCS组装", 5, "running")
+            if current_max_progress < 5.0:
+                current_max_progress = 5.0
+                assembly_db.update_task_progress(task_id, "准备测序数据与组装环境...", 5, "running")
             success = await assembler.execute()
 
             if getattr(ctx, "is_aborted", False):

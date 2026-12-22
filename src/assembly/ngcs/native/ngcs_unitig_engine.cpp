@@ -445,7 +445,8 @@ int main(int argc, char** argv) {
     int threads = resolve_threads(user_threads);
     omp_set_num_threads(threads);
 
-    // Single-pass load into 4-bit packed memory pool when total bases <= 2.4 Gbp (~1.2 GB)
+    // Single-pass load into 4-bit packed memory pool when total bases <= 4.0 Gbp (~2.0 GB)
+    std::cout << "[Stage] Loading reads into memory pool...\n" << std::flush;
     ReadPairPool pool = ReadPairPool::try_load(fq1, fq2, max_pairs, ReadPairPool::DEFAULT_MAX_TOTAL_BASES);
     ReadLengthStats rstats = pool.loaded
         ? pool.compute_length_stats(20000)
@@ -457,6 +458,11 @@ int main(int argc, char** argv) {
 
     auto raw_ks = parse_k_tiers(k_spec);
     auto ks = filter_k_tiers_by_read_len(raw_ks, rstats.p90_len);
+    std::cout << "[Stage] Loaded reads: count=" << rstats.total_reads
+              << " mean_len=" << std::fixed << std::setprecision(1) << rstats.mean_len
+              << " p90_len=" << rstats.p90_len
+              << " pool=" << (pool.loaded ? "memory" : "streaming")
+              << " tiers=" << ks.size() << "\n" << std::flush;
 
     std::vector<TierStats> all_stats;
     std::vector<Unitig> prev_unitigs;
@@ -480,12 +486,21 @@ int main(int argc, char** argv) {
         double expected_peak = (has_prev_graph && prev_main_peak > 0)
             ? predict_next_tier_depth(prev_k, k, prev_main_peak, rstats.mean_len)
             : 0.0;
+        std::cout << "[Stage] K-mer tier " << (ti + 1) << "/" << ks.size()
+                  << " (k=" << k << ") start...\n" << std::flush;
         TierStats ts;
         BidirectedUnitigGraph g = dispatch_tier(
             k, fq1, fq2, max_pairs, threads, mode,
             has_prev_graph ? &prev_graph : nullptr, prev_k, prev_min_cov, rstats.mean_len, expected_peak, is_final_tier,
             pool.loaded ? &pool : nullptr, ts
         );
+        std::cout << "[Stage] K-mer tier " << (ti + 1) << "/" << ks.size()
+                  << " (k=" << k << ") done: kmers=" << ts.unique_canon_kmers
+                  << " min_cov=" << ts.snr.min_cov
+                  << " peak=" << ts.snr.main_peak
+                  << " unitigs=" << ts.simplified_unitigs
+                  << " circular=" << ts.circular_unitigs
+                  << " time=" << std::fixed << std::setprecision(2) << ts.elapsed_sec << "s\n" << std::flush;
         all_stats.push_back(ts);
         last_executed_k = k;
 
@@ -520,10 +535,12 @@ int main(int argc, char** argv) {
     RepeatReport rep;
 
     {
+        std::cout << "[Stage] Read path mapping (ReadPathStore) start...\n" << std::flush;
         ReadPathStore rps;
         rps.build(final_graph, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr);
         final_ins = rps.ins;
 
+        std::cout << "[Stage] Dead-end local gap bridging...\n" << std::flush;
         deadend_bridges = DeadEndLocalAssembler::bridge_dead_ends(
             final_graph, rps, pool.loaded ? &pool : nullptr, threads, mode
         );
@@ -533,6 +550,7 @@ int main(int argc, char** argv) {
             final_ins = rps.ins;
         }
 
+        std::cout << "[Stage] Multi-bubble haplotype phasing...\n" << std::flush;
         phased_bubble_sites = HaplotypeBubblePhaser::phase_bubble_chains(
             final_graph, rps, mode
         );
@@ -549,9 +567,11 @@ int main(int argc, char** argv) {
             final_ins = rps.ins;
         }
 
+        std::cout << "[Stage] Repeat resolution (ExSpander)...\n" << std::flush;
         rep = ExSpanderPathResolver::resolve(final_graph, rps, mode, threads);
     } // release ReadPathStore before post-PE dedup
 
+    std::cout << "[Stage] Circularization & cross-tier rescue...\n" << std::flush;
     auto final_unitigs = final_graph.collect_active_unitigs();
 
     // Post-assembly self-overlap + outward FR PE circularization verifier

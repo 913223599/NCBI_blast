@@ -9,7 +9,7 @@ from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.assembly.ngcs.graph.flow_conserved_dbg import ResidualFlowDeBruijnGraph
-from src.assembly.ngcs.runtime import build_native_engine_cmd, run_process, to_exec_path
+from src.assembly.ngcs.runtime import build_native_engine_cmd, popen_process, to_exec_path
 from src.assembly.ngcs.shortread.parallel_engine import reverse_complement
 from src.assembly.ngcs.spectral.circular_trimmer import trim_circular_wrap
 from src.assembly.ngcs.utils.cpu_manager import get_adaptive_cpu_count
@@ -228,7 +228,7 @@ class NGCSSrAssembler:
         engine: str = "native",
     ):
         self.cpu_ratio = cpu_ratio
-        raw_threads = get_adaptive_cpu_count(cpu_ratio) if threads <= 0 else int(threads)
+        raw_threads = get_adaptive_cpu_count(cpu_ratio) if threads <= 0 else threads
         self.threads = max(1, min(16, raw_threads))
         self.mode = mode if mode in ["isolate", "metagenome", "metagenome_deep", "unconstrained"] else "isolate"
         self.enable_qc = enable_qc
@@ -294,12 +294,38 @@ class NGCSSrAssembler:
             to_exec_path(out_repeat_json, use_wsl=use_wsl),
         ]
 
+        import subprocess
+        import threading
+
         t0 = time.time()
-        res = run_process(cmd, capture_output=True, text=True)
+        stderr_chunks: List[str] = []
+        proc = popen_process(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+        def _drain_stderr() -> None:
+            if proc.stderr is None:
+                return
+            for err_line in proc.stderr:
+                stderr_chunks.append(err_line)
+                if len(stderr_chunks) > 200:
+                    del stderr_chunks[:100]
+
+        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        err_thread.start()
+        if proc.stdout is not None:
+            for out_line in proc.stdout:
+                cleaned = out_line.rstrip("\r\n")
+                if cleaned and self.verbose:
+                    self._log(cleaned)
+        rc = proc.wait()
+        err_thread.join(timeout=2.0)
         elapsed = time.time() - t0
-        if res.stdout and self.verbose:
-            self._log(res.stdout.strip())
-        return res.returncode, elapsed, (res.stderr or "")[-800:]
+        return rc, elapsed, "".join(stderr_chunks)[-800:]
 
     def _run_qc_step(self, fq1: str, fq2: str, output_dir: str, max_reads: Optional[int]) -> Tuple[str, str, Dict[str, Any]]:
         if not self.enable_qc:
@@ -313,6 +339,7 @@ class NGCSSrAssembler:
         if qc_res.status != "SUCCESS":
             self._log("[Phase 00a] Fastp failed, falling back to raw reads.")
             return fq1, fq2, {}
+        self._log("[Phase 00a] Fastp QC completed.")
         return qc_res.clean_fq1, qc_res.clean_fq2, {
             "reads_before": qc_res.total_reads_before,
             "reads_after": qc_res.total_reads_after,
@@ -425,14 +452,14 @@ class NGCSSrAssembler:
         depth_source = "pe_scaffolder" if (do_scaffold and scaf_depths_list) else ("cxx_kmer_coverage" if any(d > 0 for d in scaf_depths_list) else "none")
         _write_fasta_records(
             fasta_path,
-            [(f"ngcs_scaffold_{i + 1}", seq, bool(circ), float(scaf_depths_list[i]) if i < len(scaf_depths_list) else 0.0) for i, (_n, seq, circ) in enumerate(final_results)],
+            [(f"ngcs_scaffold_{i + 1}", seq, circ, float(scaf_depths_list[i]) if i < len(scaf_depths_list) else 0.0) for i, (_n, seq, circ) in enumerate(final_results)],
         )
         if depth_source == "none" and final_results:
             d_map, depth_source = compute_contig_depths_from_reads(fasta_path=fasta_path, r1_path=active_fq1, r2_path=active_fq2, threads=self.threads)
             if d_map and any(v > 0 for v in d_map.values()):
                 scaf_depths_list = [round(float(d_map.get(f"ngcs_scaffold_{i + 1}", 0.0)), 1) for i in range(len(final_results))]
                 _write_fasta_records(
-                    fasta_path, [(f"ngcs_scaffold_{i + 1}", seq, bool(circ), float(scaf_depths_list[i])) for i, (_n, seq, circ) in enumerate(final_results)]
+                    fasta_path, [(f"ngcs_scaffold_{i + 1}", seq, circ, float(scaf_depths_list[i])) for i, (_n, seq, circ) in enumerate(final_results)]
                 )
 
         contigs_meta = [
@@ -441,7 +468,7 @@ class NGCSSrAssembler:
                 "name": f"ngcs_scaffold_{i + 1}",
                 "length": len(seq),
                 "gc": round((seq.upper().count("G") + seq.upper().count("C")) / float(max(1, len(seq))) * 100.0, 2),
-                "circular": bool(circ),
+                "circular": circ,
                 "depth": round(float(scaf_depths_list[i]) if i < len(scaf_depths_list) else 0.0, 1),
             }
             for i, (_n, seq, circ) in enumerate(final_results)
@@ -603,13 +630,24 @@ class NGCSSrAssembler:
         self._log(f"  CPU Allocation : {self.threads} threads")
         self._log(f"  K-mer Tiers    : {self.k_tiers}")
         self._log(f"  QC Preprocess  : {'Enabled (fastp)' if self.enable_qc else 'Disabled'}")
-        self._log(f"  Error Correct  : {'Enabled (SPAdes BayesHammer)' if self.enable_error_correction else 'Disabled'}")
+        native_cmd_prefix, _native_bin_path, native_use_wsl = build_native_engine_cmd("ngcs_cxx_engine")
+        has_native_bin = native_cmd_prefix is not None
+        env_ec = os.environ.get("NGCS_SR_ENABLE_BAYESHAMMER")
+        will_run_bayeshammer = self.enable_error_correction and not (
+            self.engine == "native"
+            and has_native_bin
+            and not (env_ec is not None and env_ec.strip() in ("1", "true", "True", "yes"))
+        )
+        ec_label = (
+            "Enabled (SPAdes BayesHammer)"
+            if will_run_bayeshammer
+            else ("Enabled (Built-in spectral denoise)" if (self.enable_error_correction and has_native_bin) else "Disabled")
+        )
+        self._log(f"  Error Correct  : {ec_label}")
         self._log(f"  Purge Identity : {self.min_containment_identity} | Min Contig: {self.min_contig_len} bp")
         self._log("=" * 80 + "\n")
 
         active_fq1, active_fq2, qc_result_dict = self._run_qc_step(fq1, fq2, output_dir, max_reads)
-        native_cmd_prefix, _native_bin_path, native_use_wsl = build_native_engine_cmd("ngcs_cxx_engine")
-        has_native_bin = native_cmd_prefix is not None
         active_fq1, active_fq2, ec_result_dict = self._run_ec_step(active_fq1, active_fq2, output_dir, has_native_bin)
 
         if self.engine == "native" and native_cmd_prefix is not None:
@@ -748,7 +786,7 @@ class NGCSSrAssembler:
             {
                 "id": idx + 1, "name": f"ngcs_scaffold_{idx + 1}", "length": len(seq),
                 "gc": round((seq.count("G") + seq.count("C")) / float(max(1, len(seq))) * 100.0, 2),
-                "circular": bool(is_circ),
+                "circular": is_circ,
                 "depth": round(float(d_map.get(f"ngcs_scaffold_{idx + 1}", 0.0)), 1) if d_map else 0.0,
             }
             for idx, (seq, is_circ, _period) in enumerate(final_scaffolds)

@@ -60,6 +60,8 @@ interface AssemblyRunApiResponse {
 }
 
 export function useAssembly() {
+  const lastLoggedStepByTask = new Map<string, string>()
+
   function extractAssemblyQueueState(q: AssemblyQueueStatus) {
     const runningIds = q.running_task?.id ? [q.running_task.id] : []
     const waitingMap = new Map<string, number>()
@@ -90,10 +92,16 @@ export function useAssembly() {
     },
     applyTaskHeal: (task, matched, targetState) => {
       if (targetState === 'running') {
+        const prevProg = task.progress || 0
+        const nextProg = matched.progress || 0
         task.status = 'running'
-        task.progress = Math.max(task.progress || 0, matched.progress || 0)
-        if (!task.last_step || task.last_step.includes('排队')) {
-          task.last_step = matched.last_step || '正在运行...'
+        task.progress = Math.max(prevProg, nextProg)
+        const remoteStep = matched.last_step?.trim()
+        const isGeneric = (s?: string) => !s || s === 'NGCS组装' || s === '正在运行...' || s.includes('排队')
+        if (remoteStep && (!isGeneric(remoteStep) || isGeneric(task.last_step)) && (nextProg >= prevProg || isGeneric(task.last_step))) {
+          task.last_step = remoteStep
+        } else if (!task.last_step || task.last_step.includes('排队')) {
+          task.last_step = '正在运行...'
         }
       } else {
         task.status = matched.status
@@ -193,12 +201,9 @@ export function useAssembly() {
             ctx.currentTask.value.status = (status as AssemblyTaskItem['status']) || ctx.currentTask.value.status
             if (stats) ctx.currentTask.value.results = stats
           }
-          if (step) {
-            const logEntry = `> [${new Date().toLocaleTimeString()}] ${step}`
-            const lastLog = ctx.consoleLogs.value[ctx.consoleLogs.value.length - 1]
-            if (!lastLog || !lastLog.includes(step)) {
-              ctx.appendLog(logEntry)
-            }
+          if (step && lastLoggedStepByTask.get(task_id) !== step) {
+            lastLoggedStepByTask.set(task_id, step)
+            ctx.appendLog(`[${new Date().toLocaleTimeString()}] ${step}`)
           }
           if (status === 'success' || status === 'completed') {
             ctx.isRunning.value = false

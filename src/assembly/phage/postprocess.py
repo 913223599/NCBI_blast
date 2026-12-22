@@ -216,10 +216,12 @@ def _run_minimap2_paf(
             capture_output=True,
             text=True,
             encoding="utf-8",
-            errors="ignore",
+            errors="replace",
             timeout=180,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except Exception:
+    except Exception as exc:
+        logger.debug("minimap2 执行失败，返回 None: %s", exc)
         return None
     if proc.returncode != 0:
         return None
@@ -279,7 +281,7 @@ def verify_circularity_by_reads(
     method = "kmer_builtin"
 
     safe_threads = get_safe_cpu_budget(requested=threads, reserve_cores=2)
-    use_mm2 = bool(prefer_minimap2 and _check_minimap2_available())
+    use_mm2 = prefer_minimap2 and _check_minimap2_available()
 
     if use_mm2:
         with tempfile.TemporaryDirectory(prefix="phage_circ_") as tmp_dir:
@@ -354,7 +356,7 @@ def verify_circularity_by_reads(
         + (f"，识别并待裁剪 DTR {trimmed} bp" if trimmed else "")
     )
     return {
-        "verified_circular": bool(verified),
+        "verified_circular": verified,
         "spanning_reads": spanning_reads,
         "spanning_pairs": spanning_pairs,
         "dtr_trimmed_bp": trimmed,
@@ -435,7 +437,7 @@ def infer_packaging_strategy(
     mid_cov_sum = 0
 
     safe_threads = get_safe_cpu_budget(requested=threads, reserve_cores=2)
-    use_mm2 = bool(prefer_minimap2 and _check_minimap2_available())
+    use_mm2 = prefer_minimap2 and _check_minimap2_available()
 
     if use_mm2:
         with tempfile.TemporaryDirectory(prefix="phage_pkg_") as tmp_dir:
@@ -586,11 +588,14 @@ def _find_wsl_or_native_bin(bin_name: str) -> Optional[str]:
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
                 timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if res.returncode == 0 and res.stdout.strip():
                 return f"wsl:{res.stdout.strip()}"
-        except Exception:
+        except Exception as exc:
+            logger.debug("探测 WSL 工具 %s 失败: %s", bin_name, exc)
             return None
     return None
 
@@ -615,13 +620,13 @@ def locate_terl_start(
     genes = finder.find_genes(clean_seq.encode("ascii", errors="ignore"))
     orfs: List[Dict[str, Any]] = []
     for idx, g in enumerate(genes, start=1):
-        aa = str(g.translate()).rstrip("*")
+        aa = g.translate().rstrip("*")
         if not aa:
             continue
         orfs.append({
             "id": f"orf_{idx}",
-            "start": max(0, int(g.begin) - 1),
-            "end": min(len(clean_seq), int(g.end)),
+            "start": max(0, g.begin - 1),
+            "end": min(len(clean_seq), g.end),
             "strand": "+" if g.strand == 1 else "-",
             "aa": aa,
             "aa_len": len(aa),
@@ -671,7 +676,13 @@ def locate_terl_start(
                 ]
             try:
                 proc = subprocess.run(
-                    cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=60
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if proc.returncode == 0 and tbl_path.is_file():
                     orf_map = {o["id"]: o for o in orfs}
@@ -770,7 +781,13 @@ def _run_dnaapler_cli(
             ]
         try:
             proc = subprocess.run(
-                cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=240
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=240,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             cand_fa = out_dir / "phage_reoriented.fasta"
             if proc.returncode == 0 and cand_fa.is_file() and cand_fa.stat().st_size > 0:
@@ -816,9 +833,9 @@ def reorient_genome_to_terl(
     rotated_count = 0
 
     for cid, full_header, seq in records:
-        dtr_trim = int(dtr_lengths.get(cid, 0) or 0)
+        dtr_trim = dtr_lengths.get(cid, 0) or 0
         core = seq[: len(seq) - dtr_trim] if (20 <= dtr_trim < len(seq) // 2) else seq
-        is_circ = bool(circular_flags.get(cid, False))
+        is_circ = circular_flags.get(cid, False)
 
         if not is_circ:
             out_records.append((full_header, core))

@@ -27,40 +27,40 @@ watch(() => props.logs.length, async () => {
   }
 });
 
-// 计算阶段状态 (区分混合组装、三代长读长与二代短读长，使用生信标准规范名称)
+// 计算阶段状态 (区分混合组装、三代长读长与二代短读长，使用互斥的 [start, doneAt] 区间)
 const phases = computed(() => {
   const isHybrid = props.task.tech === 'HYBRID' || props.task.config?.params?.mode === 'hybrid';
   if (isHybrid) {
     return [
-      { id: 1, name: t('assembly.progress.phase.hybrid_1'), threshold: 15 },
-      { id: 2, name: t('assembly.progress.phase.hybrid_2'), threshold: 40 },
-      { id: 3, name: t('assembly.progress.phase.hybrid_3'), threshold: 65 },
-      { id: 4, name: t('assembly.progress.phase.hybrid_4'), threshold: 85 },
-      { id: 5, name: t('assembly.progress.phase.hybrid_5'), threshold: 95 }
+      { id: 1, name: t('assembly.progress.phase.hybrid_1'), startAt: 0, doneAt: 25 },
+      { id: 2, name: t('assembly.progress.phase.hybrid_2'), startAt: 25, doneAt: 55 },
+      { id: 3, name: t('assembly.progress.phase.hybrid_3'), startAt: 55, doneAt: 75 },
+      { id: 4, name: t('assembly.progress.phase.hybrid_4'), startAt: 75, doneAt: 92 },
+      { id: 5, name: t('assembly.progress.phase.hybrid_5'), startAt: 92, doneAt: 100 }
     ];
   }
   const isLongRead = props.task.tech === 'NANOPORE' || props.task.tech === 'PACBIO_HIFI';
   if (isLongRead) {
     return [
-      { id: 1, name: t('assembly.progress.phase.long_1'), threshold: 10 },
-      { id: 2, name: t('assembly.progress.phase.long_2'), threshold: 35 },
-      { id: 3, name: t('assembly.progress.phase.long_3'), threshold: 65 },
-      { id: 4, name: t('assembly.progress.phase.long_4'), threshold: 80 },
-      { id: 5, name: t('assembly.progress.phase.long_5'), threshold: 90 }
+      { id: 1, name: t('assembly.progress.phase.long_1'), startAt: 0, doneAt: 25 },
+      { id: 2, name: t('assembly.progress.phase.long_2'), startAt: 25, doneAt: 60 },
+      { id: 3, name: t('assembly.progress.phase.long_3'), startAt: 60, doneAt: 80 },
+      { id: 4, name: t('assembly.progress.phase.long_4'), startAt: 80, doneAt: 92 },
+      { id: 5, name: t('assembly.progress.phase.long_5'), startAt: 92, doneAt: 100 }
     ];
   }
   return [
-    { id: 1, name: t('assembly.progress.phase.short_1'), threshold: 10 },
-    { id: 2, name: t('assembly.progress.phase.short_2'), threshold: 35 },
-    { id: 3, name: t('assembly.progress.phase.short_3'), threshold: 65 },
-    { id: 4, name: t('assembly.progress.phase.short_4'), threshold: 80 },
-    { id: 5, name: t('assembly.progress.phase.short_5'), threshold: 90 }
+    { id: 1, name: t('assembly.progress.phase.short_1'), startAt: 0, doneAt: 15 },
+    { id: 2, name: t('assembly.progress.phase.short_2'), startAt: 15, doneAt: 65 },
+    { id: 3, name: t('assembly.progress.phase.short_3'), startAt: 65, doneAt: 88 },
+    { id: 4, name: t('assembly.progress.phase.short_4'), startAt: 88, doneAt: 95 },
+    { id: 5, name: t('assembly.progress.phase.short_5'), startAt: 95, doneAt: 100 }
   ];
 });
 
-function getPhaseClass(threshold: number, progress: number) {
-  if (progress >= threshold) return 'is-done';
-  if (progress >= threshold - 20) return 'is-current';
+function getPhaseClass(phase: { startAt: number; doneAt: number }, progress: number) {
+  if (progress >= phase.doneAt) return 'is-done';
+  if (progress >= phase.startAt) return 'is-current';
   return 'is-pending';
 }
 </script>
@@ -99,10 +99,10 @@ function getPhaseClass(threshold: number, progress: number) {
           v-for="p in phases" 
           :key="p.id" 
           class="phase-item"
-          :class="getPhaseClass(p.threshold, task.progress || 0)"
+          :class="getPhaseClass(p, task.progress || 0)"
         >
           <div class="phase-dot">
-            <span v-if="(task.progress || 0) >= p.threshold"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></span>
+            <span v-if="(task.progress || 0) >= p.doneAt"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></span>
             <span v-else>{{ p.id }}</span>
           </div>
           <span class="phase-name">{{ p.name }}</span>

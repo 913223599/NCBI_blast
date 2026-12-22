@@ -61,17 +61,39 @@ _LONG_READ_PROGRESS_RULES: Tuple[Tuple[Tuple[str, ...], int, str], ...] = (
     (("Assembly complete", "[SUCCESS]"), 98, "组装完成，生成组装报告与指标..."),
 )
 
-_SHORT_READ_PROGRESS_RULES: Tuple[Tuple[Tuple[str, ...], int, str], ...] = (
-    (("[Phase 00a]", "Fastp Quality Control"), 10, "测序数据质控与接头修剪 (Fastp)..."),
-    (("[Phase 00c]", "BayesHammer"), 18, "SPAdes BayesHammer 读段纠错中..."),
-    (("[Phase 00b]", "NGCS COMPACT UNITIG", "Residual Eulerian"), 25, "K-mer 频数统计与紧凑图构建..."),
-    (("[Phase 01]",), 35, "读长流式载入与构建..."),
-    (("[Phase 02]",), 50, "Unitig 图化简与欧拉路径求解..."),
-    (("[Phase 03]", "Dovetail Merging", "Multi-Hop FR"), 65, "重叠群延伸与图内配对解缠..."),
-    (("[Phase 04]",), 80, "配对末端支架构建 (PE Scaffolding)..."),
-    (("Scaffolding Complete",), 90, "支架构建完成，导出重叠群..."),
-    (("Assembly complete", "[SUCCESS]"), 98, "组装完成，生成组装报告与指标..."),
+_SHORT_READ_BANNER_KEYS: Tuple[str, ...] = (
+    "Input PE",
+    "Output Dir",
+    "Assembly Mode",
+    "CPU Allocation",
+    "K-mer Tiers",
+    "QC Preprocess",
+    "Error Correct",
+    "Purge Identity",
+    "NGCS SHORT-READ ENGINE",
 )
+
+_SHORT_READ_PROGRESS_RULES: Tuple[Tuple[Tuple[str, ...], int, str], ...] = (
+    (("[Phase 00a] Executing Fastp",), 5, "测序数据质控与接头修剪 (Fastp)..."),
+    (("[Phase 00a] Fastp QC completed", "[Phase 00a] Fastp failed"), 15, "数据质控完成，进入 K-mer 建图..."),
+    (("[Phase 00c] Executing SPAdes",), 16, "SPAdes BayesHammer 读段纠错中..."),
+    (("[Phase 00b] Dispatching to Native", "[Phase 00b] Dispatching to paired-end"), 18, "启动紧凑双向图组装引擎..."),
+    (("[Stage] Loading reads",), 20, "载入双端测序读段到压缩内存池..."),
+    (("[Stage] Loaded reads",), 22, "读段载入完成，准备多阶 K-mer 建图..."),
+    (("[Stage] Read path mapping",), 66, "构建全读段图路径索引..."),
+    (("[Stage] Dead-end local",), 72, "高 GC 死端缺口局部微重拼..."),
+    (("[Stage] Multi-bubble haplotype",), 76, "多气泡单倍型解相..."),
+    (("[Stage] Repeat resolution",), 82, "配对末端与路径展开重复解析..."),
+    (("[Stage] Circularization",), 90, "末端重叠与配对闭环校验..."),
+    (("[Phase 01]",), 30, "读长流式载入与构建..."),
+    (("[Phase 02]",), 45, "Unitig 图化简与欧拉路径求解..."),
+    (("[Phase 03]", "Dovetail Merging", "Multi-Hop FR"), 94, "短碎片过滤与重叠群整理..."),
+    (("[Phase 04]",), 96, "配对末端支架构建 (PE Scaffolding)..."),
+    (("Scaffolding Complete",), 97, "支架构建完成，导出重叠群..."),
+    (("NGCS SR NATIVE V2 SUCCESS", "NGCS SR PAIRED GRAPH SUCCESS", "Assembly complete", "[SUCCESS]"), 98, "组装完成，生成组装报告与指标..."),
+)
+
+_KMER_TIER_RE = re.compile(r"\[Stage\]\s+K-mer tier\s+(\d+)/(\d+)\s+\(k=(\d+)\)\s+(start|done)")
 
 
 def _match_ngcs_progress(
@@ -92,6 +114,19 @@ def _match_ngcs_progress(
             return (75, "骨架延伸完成，提取重叠群...")
         rules = _LONG_READ_PROGRESS_RULES
     else:
+        if any(kw in line_str for kw in _SHORT_READ_BANNER_KEYS):
+            return None
+        tier_match = _KMER_TIER_RE.search(line_str)
+        if tier_match:
+            cur_idx = int(tier_match.group(1))
+            total_tiers = max(1, int(tier_match.group(2)))
+            k_val = tier_match.group(3)
+            phase_word = tier_match.group(4)
+            span_start, span_end = 24.0, 62.0
+            frac = (cur_idx - 1 + (0.9 if phase_word == "done" else 0.15)) / float(total_tiers)
+            pct = round(span_start + (span_end - span_start) * min(1.0, max(0.0, frac)))
+            action = "构建完成" if phase_word == "done" else "构建中"
+            return (pct, f"K-mer 频数统计与紧凑图{action} (k={k_val}, {cur_idx}/{total_tiers})...")
         rules = _SHORT_READ_PROGRESS_RULES
 
     for keywords, pct, desc in rules:
@@ -301,9 +336,10 @@ class AssemblerStep(BaseAssemblyStep):
         is_long_read: bool,
     ) -> Callable[[str], None]:
         step_local_max = initial_progress
+        last_step_desc = ""
 
         def ngcs_progress_handler(line: str) -> None:
-            nonlocal step_local_max
+            nonlocal step_local_max, last_step_desc
             line_str = line.strip()
             if not line_str:
                 return
@@ -313,8 +349,12 @@ class AssemblerStep(BaseAssemblyStep):
             if matched is None:
                 return
             target_progress, step_desc = matched
-            if target_progress > step_local_max:
-                step_local_max = target_progress
+            if target_progress < step_local_max:
+                return
+            if target_progress == step_local_max and step_desc == last_step_desc:
+                return
+            step_local_max = target_progress
+            last_step_desc = step_desc
             if self.on_progress:
                 self.on_progress(step_local_max, step_desc)
 

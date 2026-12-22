@@ -273,4 +273,79 @@ describe('useAssembly queue state transitions', () => {
     expect(state.isRunning.value).toBe(true)
     wrapper.unmount()
   })
+
+  it('deduplicates repeated progress step logs without double > prefix and heals generic last_step', async () => {
+    apiGetMock.mockImplementation((url: string) => {
+      if (url === '/api/assembly/history') {
+        return Promise.resolve({
+          data: [
+            {
+              id: 'Asm_Sync_1',
+              name: 'SyncTask',
+              status: 'running',
+              last_step: 'K-mer 频数统计与紧凑图构建中 (k=31, 2/6)...',
+              progress: 30,
+              created_at: 2000,
+              updated_at: 2010,
+            },
+          ],
+        })
+      }
+      if (url === '/api/assembly/queue') {
+        return Promise.resolve({
+          data: {
+            running_task: { id: 'Asm_Sync_1', name: 'SyncTask', status: 'running' },
+            waiting_count: 0,
+            waiting_tasks: [],
+            is_busy: true,
+          },
+        })
+      }
+      return Promise.resolve({ data: {} })
+    })
+
+    const { state, wrapper } = mountAssemblyComposable()
+    await flushPromises()
+
+    state.activeTaskId.value = 'Asm_Sync_1'
+    state.currentTask.value = {
+      id: 'Asm_Sync_1',
+      name: 'SyncTask',
+      sample_type: 'PHAGE',
+      tech: 'ILLUMINA',
+      status: 'running',
+      progress: 15,
+      last_step: 'NGCS组装',
+      created_at: 2000,
+      updated_at: 2001,
+    }
+
+    for (const listener of wsListeners) {
+      listener('assembly_progress', {
+        task_id: 'Asm_Sync_1',
+        step: '测序数据质控与接头修剪 (Fastp)...',
+        progress: 5,
+        status: 'running',
+      })
+      listener('assembly_log', {
+        task_id: 'Asm_Sync_1',
+        line: '[NGCS QC] Input PE 1: r1.fq.gz',
+      })
+      listener('assembly_progress', {
+        task_id: 'Asm_Sync_1',
+        step: '测序数据质控与接头修剪 (Fastp)...',
+        progress: 5,
+        status: 'running',
+      })
+    }
+
+    const qcLogs = state.consoleLogs.value.filter((l) => l.includes('测序数据质控与接头修剪 (Fastp)...'))
+    expect(qcLogs).toHaveLength(1)
+    expect(qcLogs[0]?.startsWith('> ')).toBe(false)
+
+    await state.fetchHistory()
+    expect(state.currentTask.value?.last_step).toBe('K-mer 频数统计与紧凑图构建中 (k=31, 2/6)...')
+    expect(state.currentTask.value?.progress).toBe(30)
+    wrapper.unmount()
+  })
 })
