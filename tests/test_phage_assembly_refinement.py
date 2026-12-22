@@ -439,3 +439,424 @@ def test_assembly_manager_and_routes_phage_refinement_integration(
     r_dl = client.get("/api/assembly/download/PHAGE_W41_01/standardized")
     assert r_dl.status_code == 200
     assert r_dl.text.startswith(">phage_1")
+
+
+def test_assembler_phage_default_mode_is_isolate_and_respects_explicit(tmp_path: Path) -> None:
+    """PHAGE/VIRUS 未显式指定 mode 时应默认 isolate，仅在显式/宏基因/混合模式下使用 metagenome。"""
+    from src.assembly.core.base import PipelineContext
+    from src.assembly.steps.assembler import AssemblerStep
+    from src.assembly.utils import path_resolver
+
+    def _build(sample_type: str, tech: str, params: dict[str, Any]) -> Tuple[List[str], bool, bool]:
+        ctx = PipelineContext("t_mode", tmp_path, {"tech": tech, "sample_type": sample_type})
+        step = AssemblerStep(ctx)
+        return step._build_ngcs_command(
+            path_resolver.BUILTIN_NGCS_CLI,
+            tmp_path,
+            active_r1="r1.fq.gz",
+            active_r2="r2.fq.gz" if tech != "NANOPORE" else None,
+            active_lr="lr.fq.gz" if tech == "HYBRID" else None,
+            tech=tech,
+            sample_type=sample_type,
+            threads_str="4",
+            params=params,
+        )
+
+    for st in ("PHAGE", "VIRUS"):
+        cmd_sr, is_hyb, is_lr = _build(st, "ILLUMINA", {})
+        assert not is_hyb and not is_lr
+        assert cmd_sr[cmd_sr.index("--mode") + 1] == "isolate"
+
+        cmd_lr, is_hyb_lr, is_lr_only = _build(st, "NANOPORE", {})
+        assert not is_hyb_lr and is_lr_only
+        assert cmd_lr[cmd_lr.index("--mode") + 1] == "isolate"
+
+        cmd_exp, _, _ = _build(st, "ILLUMINA", {"mode": "metagenome"})
+        assert cmd_exp[cmd_exp.index("--mode") + 1] == "metagenome"
+
+        cmd_hyb, is_hyb_m, _ = _build(st, "HYBRID", {"mode": "hybrid"})
+        assert is_hyb_m
+        assert cmd_hyb[cmd_hyb.index("--sr-mode") + 1] == "metagenome"
+
+    cmd_meta, _, _ = _build("METAGENOME", "ILLUMINA", {})
+    assert cmd_meta[cmd_meta.index("--mode") + 1] == "metagenome"
+
+
+def test_downsample_auto_estimates_genome_size_and_separates_sr_lr(tmp_path: Path) -> None:
+    """未指定 estimated_genome_bp 时应按 k-mer 抽样估算并钳位；SR 与 LR 须独立下采样互不误砍。"""
+    from src.assembly.phage.preprocess import downsample_reads_if_needed
+
+    genome = _rand_dna(30_000, seed=909)
+    # SR: 4000 pairs * 300 bp = 1,200,000 bp (对 30 kb 约 40x；为触发 SR 下采样设定 target_depth=35 或用更多读段)
+    # 为了测 default target_depth=300x 且让 30x LR 不被 SR 砍：
+    # 构造 40,000 pairs * 150 bp * 2? 更快方式：SR=5000 pairs * 1000 bp (合成读段, 总 10 Mb -> 对 30 kb 为 333x)
+    # 或者 SR 足够长/多，LR 为 30x (~900 kb)
+    sr_r1 = tmp_path / "sr_1.fq"
+    sr_r2 = tmp_path / "sr_2.fq"
+    lr_p = tmp_path / "lr.fq"
+
+    # 使用 target_depth=50.0，SR = 1500 pairs * 2 * 1000 bp = 3 Mb -> 100x (对 30kb) 触发 0.5 下采样
+    # LR = 150 reads * 6000 bp = 900 kb -> 30x (对 30kb) 不触发下采样
+    sr1_recs = [(f"sr_{i}/1", genome[(i * 17) % 28000 : ((i * 17) % 28000) + 1000]) for i in range(1500)]
+    sr2_recs = [(f"sr_{i}/2", _rev_comp(genome[(i * 19) % 28000 : ((i * 19) % 28000) + 1000])) for i in range(1500)]
+    lr_recs = [(f"lr_{i}", genome[(i * 131) % 24000 : ((i * 131) % 24000) + 6000]) for i in range(150)]
+    _write_fastq(sr_r1, sr1_recs)
+    _write_fastq(sr_r2, sr2_recs)
+    _write_fastq(lr_p, lr_recs)
+
+    res = downsample_reads_if_needed(
+        sr_r1,
+        sr_r2,
+        lr_p,
+        tmp_path / "ds_sep",
+        target_depth=50.0,
+        estimated_genome_bp=None,
+        seed=11,
+    )
+    assert res["triggered"] is True
+    assert res["genome_size_source"] == "kmer_estimated"
+    assert 20_000 <= res["estimated_genome_bp"] <= 500_000
+    assert res["sr"]["triggered"] is True
+    assert res["sr"]["keep_ratio"] < 0.7
+    assert res["lr"]["triggered"] is False
+    assert res["lr"]["keep_ratio"] == 1.0
+    assert res["long_reads"] == str(lr_p)
+    assert res["lr"]["output_reads"] == 150
+
+    # 极端场景：SR 20,000x (对 20 kb 为 400 Mb，这里用显式 estimated_genome_bp=1000 轻量验证) + LR 30x
+    sr_hi1 = tmp_path / "sr_hi_1.fq"
+    sr_hi2 = tmp_path / "sr_hi_2.fq"
+    lr_lo = tmp_path / "lr_lo.fq"
+    _write_fastq(sr_hi1, [(f"h_{i}", "A" * 1000) for i in range(1000)])  # 1 Mb
+    _write_fastq(sr_hi2, [(f"h_{i}", "T" * 1000) for i in range(1000)])  # 1 Mb -> SR 2000x on 1kb
+    _write_fastq(lr_lo, [(f"l_{i}", "G" * 1500) for i in range(20)])     # 30 kb -> LR 30x on 1kb
+    res_ext = downsample_reads_if_needed(
+        sr_hi1,
+        sr_hi2,
+        lr_lo,
+        tmp_path / "ds_ext",
+        target_depth=300.0,
+        estimated_genome_bp=1000,
+        seed=13,
+    )
+    assert res_ext["sr"]["triggered"] is True
+    assert res_ext["sr"]["estimated_depth_before"] == pytest.approx(2000.0, abs=1.0)
+    assert res_ext["sr"]["keep_ratio"] == pytest.approx(0.15, abs=0.01)
+    assert res_ext["lr"]["triggered"] is False
+    assert res_ext["lr"]["keep_ratio"] == 1.0
+    assert res_ext["long_reads"] == str(lr_lo)
+
+
+def test_dehost_minimap2_strict_coverage_and_identity_protects_prophage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """minimap2 去宿主应保护前噬菌体部分同源区，仅剔除高覆盖高一致或双端一致命中的宿主读段。"""
+    from src.assembly.phage import preprocess
+
+    host_fa = tmp_path / "host.fa"
+    host_fa.write_text(">h1\n" + ("ACGT" * 500) + "\n", encoding="utf-8")
+    r1 = tmp_path / "r1.fq"
+    r2 = tmp_path / "r2.fq"
+    _write_fastq(
+        r1,
+        [
+            ("prophage_partial/1", "A" * 150),
+            ("host_strict/1", "C" * 150),
+            ("host_paired/1", "G" * 150),
+            ("phage_lowid/1", "T" * 150),
+        ],
+    )
+    _write_fastq(
+        r2,
+        [
+            ("prophage_partial/2", "A" * 150),
+            ("host_strict/2", "C" * 150),
+            ("host_paired/2", "G" * 150),
+            ("phage_lowid/2", "T" * 150),
+        ],
+    )
+
+    monkeypatch.setattr(preprocess, "_check_minimap2_available", lambda: True)
+
+    class _FakeStdout:
+        def __init__(self, lines: List[str]) -> None:
+            self._lines = lines
+
+        def __iter__(self) -> Any:
+            return iter(self._lines)
+
+    class _FakeProc:
+        def __init__(self, lines: List[str]) -> None:
+            self.stdout = _FakeStdout(lines)
+
+        def wait(self) -> int:
+            return 0
+
+    def _paf(qname: str, qlen: int, qs: int, qe: int, nmatch: int, alnlen: int) -> str:
+        return f"{qname}\t{qlen}\t{qs}\t{qe}\t+\th1\t2000\t0\t{alnlen}\t{nmatch}\t{alnlen}\t60\n"
+
+    def _fake_popen(cmd: List[str], **_kw: Any) -> _FakeProc:
+        joined = " ".join(cmd)
+        if "r1.fq" in joined:
+            return _FakeProc([
+                # 单端仅 60% 覆盖（前噬菌体边界），不得删除
+                _paf("prophage_partial/1", 150, 0, 90, 90, 90),
+                # 单端 92% 覆盖 + 95% 一致，必须删除
+                _paf("host_strict/1", 150, 0, 138, 131, 138),
+                # 双端均 75% 覆盖 + 90% 一致，必须删除
+                _paf("host_paired/1", 150, 0, 113, 102, 113),
+                # 覆盖 90% 但一致度仅 75%，不得删除
+                _paf("phage_lowid/1", 150, 0, 135, 101, 135),
+            ])
+        return _FakeProc([
+            _paf("host_paired/2", 150, 0, 113, 102, 113),
+        ])
+
+    monkeypatch.setattr(preprocess.subprocess, "Popen", _fake_popen)
+    res = preprocess.dehost_reads(r1, r2, None, host_fa, tmp_path / "out_dh", prefer_minimap2=True)
+    assert res["method"] == "minimap2"
+    retained_ids = [x.split("/")[0] for x in _read_fastq_ids(Path(res["r1"]))]
+    assert retained_ids == ["prophage_partial", "phage_lowid"]
+    assert res["host_removed_reads"] == 2
+    assert res["retained_reads"] == 2
+
+
+def test_detect_dtr_itr_approximate_mismatch_indel_and_overhang() -> None:
+    """精确匹配未命中时，应容错检出含 <=3% 错配/indel 与 <=30bp 悬垂的近似 DTR 与 ITR。"""
+    from src.assembly.phage.postprocess import detect_dtr_itr
+
+    core = _rand_dna(3000, seed=404)
+    head_dtr = core[:120]
+    # 制造 1 个碱基替换 + 1 个碱基缺失 (2/120 = 1.67% <= 3%)，且末尾加 8bp 悬垂
+    mut_dtr = list(head_dtr)
+    mut_dtr[30] = "C" if mut_dtr[30] != "C" else "G"
+    del mut_dtr[75]
+    overhang = "TTTTAAAA"
+    seq_approx_dtr = core + "".join(mut_dtr) + overhang
+
+    res_dtr = detect_dtr_itr(seq_approx_dtr)
+    assert res_dtr["has_dtr"] is True
+    assert res_dtr["dtr_exact"] is False
+    assert 115 <= res_dtr["dtr_len"] <= 125
+    assert res_dtr["dtr_identity"] >= 0.97
+    assert res_dtr["dtr_overhang_bp"] <= 30
+
+    # 近似 ITR：头部加 6bp 悬垂，尾部放含 2 处错配的反向互补末端
+    itr_unit = _rand_dna(110, seed=405)
+    mut_itr = list(_rev_comp(itr_unit))
+    mut_itr[25] = "A" if mut_itr[25] != "A" else "T"
+    mut_itr[80] = "G" if mut_itr[80] != "G" else "C"
+    seq_approx_itr = "CCCCCC" + itr_unit + _rand_dna(2500, seed=406) + "".join(mut_itr)
+    res_itr = detect_dtr_itr(seq_approx_itr)
+    assert res_itr["has_itr"] is True
+    assert res_itr["itr_exact"] is False
+    assert 105 <= res_itr["itr_len"] <= 115
+    assert res_itr["itr_identity"] >= 0.97
+
+
+def test_verify_circularity_minimap2_splits_refs_and_dtr_unverified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """verify_circularity_by_reads 必须拆分 junction/core 双参考；有读段但无跨越支持时 DTR 不得强判闭环。"""
+    from src.assembly.phage import postprocess
+
+    core = _rand_dna(3000, seed=505)
+    dtr = core[:80]
+    contig = core + dtr
+    r1 = tmp_path / "r1.fq"
+    _write_fastq(r1, [("normal_1/1", core[500:650])])
+
+    seen_refs: List[List[str]] = []
+
+    def _fake_mm2_paf(ref_fasta: Path, _read_files: List[Path], _preset: str, _threads: int) -> List[Any]:
+        headers = [line.strip() for line in ref_fasta.read_text(encoding="utf-8").splitlines() if line.startswith(">")]
+        seen_refs.append(headers)
+        return []
+
+    monkeypatch.setattr(postprocess, "_check_minimap2_available", lambda: True)
+    monkeypatch.setattr(postprocess, "_run_minimap2_paf", _fake_mm2_paf)
+
+    circ_unv = postprocess.verify_circularity_by_reads(
+        contig, r1, None, None, dtr_len=80, prefer_minimap2=True
+    )
+    assert seen_refs == [[">junction"], [">core"]]
+    assert circ_unv["verified_circular"] is False
+    assert circ_unv["method"] == "dtr_unverified"
+
+    # 无读段输入时沿用 dtr_only
+    circ_nodata = postprocess.verify_circularity_by_reads(
+        contig, None, None, None, dtr_len=80, prefer_minimap2=False
+    )
+    assert circ_nodata["verified_circular"] is True
+    assert circ_nodata["method"] == "dtr_only"
+
+
+def test_reorient_dnaapler_filters_only_circular_and_pac_rev_peak_and_terl_scoring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """dnaapler 仅允许处理闭环 contig；pac 负链主峰须反向互补旋转；TerL 离线打分须排除非 TerL 注解。"""
+    from src.assembly.phage import postprocess
+
+    circ_seq = _rand_dna(2000, seed=601)
+    lin_seq = _rand_dna(1200, seed=602)
+    in_fa = tmp_path / "mix.fasta"
+    out_fa = tmp_path / "mix_std.fasta"
+    in_fa.write_text(f">c_circ\n{circ_seq}\n>c_lin\n{lin_seq}\n", encoding="utf-8")
+
+    captured_ids: List[str] = []
+
+    def _fake_dnaapler(src_fa: Path, dst_fa: Path, _threads: int) -> bool:
+        recs = postprocess._read_fasta(src_fa)
+        captured_ids.extend(cid for cid, _h, _s in recs)
+        # 模拟 dnaapler 旋转 100bp
+        rotated = [(h, s[100:] + s[:100]) for _cid, h, s in recs]
+        dst_fa.write_text(postprocess._format_fasta(rotated), encoding="utf-8")
+        return True
+
+    monkeypatch.setattr(postprocess, "_run_dnaapler_cli", _fake_dnaapler)
+    reor = postprocess.reorient_genome_to_terl(
+        in_fa,
+        out_fa,
+        circular_flags={"c_circ": True, "c_lin": False},
+        dtr_lengths={"c_circ": 0, "c_lin": 0},
+        prefer_dnaapler=True,
+    )
+    assert captured_ids == ["c_circ"]
+    assert reor["rotated_contigs"] == 1
+    out_recs = {cid: seq for cid, _h, seq in postprocess._read_fasta(out_fa)}
+    assert out_recs["c_lin"] == lin_seq
+    assert out_recs["c_circ"] == circ_seq[100:] + circ_seq[:100]
+
+    # pac 负链主峰反向互补旋转
+    rev_core = _rand_dna(1500, seed=603)
+    in_pac = tmp_path / "pac_rev.fasta"
+    out_pac = tmp_path / "pac_rev_std.fasta"
+    in_pac.write_text(f">c_pac\n{rev_core}\n", encoding="utf-8")
+    monkeypatch.setattr(postprocess, "locate_terl_start", lambda *_a, **_kw: None)
+    rev_peak = 900
+    reor_pac = postprocess.reorient_genome_to_terl(
+        in_pac,
+        out_pac,
+        circular_flags={"c_pac": True},
+        dtr_lengths={"c_pac": 0},
+        packaging_info={
+            "strategy": "pac",
+            "fwd_peak_pos": 120,
+            "rev_peak_pos": rev_peak,
+            "tau_fwd": 2.0,
+            "tau_rev": 16.0,
+        },
+        prefer_dnaapler=False,
+    )
+    assert reor_pac["rotated_contigs"] == 1
+    assert reor_pac["details"][0]["strand"] == "-"
+    expected_rc = _rev_comp(rev_core)
+    rc_start = (len(rev_core) - 1 - rev_peak) % len(rev_core)
+    expected_rot = expected_rc[rc_start:] + expected_rc[:rc_start]
+    pac_out_seq = postprocess._read_fasta(out_pac)[0][2]
+    assert pac_out_seq == expected_rot
+
+    # TerL 离线正则兜底打分：排除 helicase / DNA polymerase / RecA / primase，优选典型长度与 Walker A/B 间距
+    def _make_aa(total: int, wa_pos: int, wb_gap: int) -> str:
+        buf = ["L"] * total
+        buf[wa_pos : wa_pos + 8] = list("AGAAA" + "GKS")
+        wb_pos = wa_pos + 8 + wb_gap
+        buf[wb_pos : wb_pos + 6] = list("VVVIDE")
+        return "".join(buf)
+
+    orfs = [
+        {"id": "heli", "start": 0, "end": 1800, "strand": "+", "aa": _make_aa(550, 120, 120), "aa_len": 550, "annotation": "DNA helicase"},
+        {"id": "pol", "start": 1800, "end": 3600, "strand": "+", "aa": _make_aa(550, 120, 120), "aa_len": 550, "annotation": "DNA polymerase III"},
+        {"id": "reca", "start": 3600, "end": 5400, "strand": "+", "aa": _make_aa(550, 120, 120), "aa_len": 550, "annotation": "RecA recombinase"},
+        {"id": "prim", "start": 5400, "end": 7200, "strand": "+", "aa": _make_aa(550, 120, 120), "aa_len": 550, "annotation": "DNA primase"},
+        {"id": "weak_cand", "start": 7200, "end": 9600, "strand": "+", "aa": _make_aa(820, 410, 45), "aa_len": 820},
+        {"id": "best_terl", "start": 9600, "end": 11250, "strand": "-", "aa": _make_aa(550, 140, 125), "aa_len": 550},
+    ]
+    picked = postprocess._score_terl_orfs_by_motif(orfs)
+    assert picked is not None
+    assert picked["id"] == "best_terl"
+
+
+def test_assembly_manager_syncs_standardized_fasta_and_circular_stats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AssemblyManager 应在后置精修后将 standardized_fasta、is_circular 与 phage_postprocess 同步写入 stats。"""
+    from src.assembly import manager as mgr_mod
+    from src.assembly.phage import postprocess
+    from src.core.assembly_db import AssemblyDB, assembly_db
+    from src.core.assembly_storage import AssemblyStorage
+
+    asm_db_file = tmp_path / "asm_sync.db"
+    monkeypatch.setattr(AssemblyDB, "DB_PATH", asm_db_file)
+    monkeypatch.setattr(assembly_db, "DB_PATH", asm_db_file)
+    assembly_db._init_db()
+    monkeypatch.setattr(AssemblyStorage, "BASE_DIR", tmp_path / "results" / "assembly")
+
+    phage_core = _rand_dna(3500, seed=707)
+    dtr = phage_core[:80]
+    r1_p = tmp_path / "sync_R1.fq"
+    r2_p = tmp_path / "sync_R2.fq"
+    # 不含跨断点读段：后置应判 dtr_unverified -> verified_circular=False，覆盖初始错误的 is_circular=True
+    _write_fastq(r1_p, [(f"p_{i}/1", phage_core[500 + i * 20 : 620 + i * 20]) for i in range(10)])
+    _write_fastq(r2_p, [(f"p_{i}/2", _rev_comp(phage_core[700 + i * 20 : 820 + i * 20])) for i in range(10)])
+
+    async def fake_execute(self_step: Any) -> bool:
+        out_dir = self_step.get_working_dir() / "assembly_run"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fa = out_dir / "assembly.fasta"
+        fa.write_text(f">phage_sync\n{phage_core + dtr}\n", encoding="utf-8")
+        self_step.context.update("assembly_fasta", fa)
+        self_step.context.update(
+            "assembly_stats",
+            {
+                "total_length": len(phage_core) + len(dtr),
+                "contigs": 1,
+                "n50": len(phage_core) + len(dtr),
+                "gc_percent": 50.0,
+                "avg_depth": 40.0,
+                "max_contig_length": len(phage_core) + len(dtr),
+                "is_circular": True,
+            },
+        )
+        return True
+
+    checkv_seen: List[str] = []
+
+    def _fake_checkv(fa_path: Path, *_a: Any, **_kw: Any) -> Any:
+        checkv_seen.append(str(fa_path))
+        return type("CV", (), {"available": False, "primary": None})()
+
+    monkeypatch.setattr(mgr_mod.AssemblerStep, "execute", fake_execute)
+    monkeypatch.setattr(mgr_mod, "run_checkv_quality", _fake_checkv)
+    monkeypatch.setattr(postprocess, "locate_terl_start", lambda *_a, **_kw: None)
+
+    mgr = mgr_mod.AssemblyManager(tmp_path)
+    mgr.results_base = tmp_path / "results" / "assembly"
+    res = asyncio.run(
+        mgr.run_pipeline(
+            task_id="PHAGE_SYNC_01",
+            sample_type="PHAGE",
+            r1_input=str(r1_p),
+            r2_input=str(r2_p),
+            config={
+                "name": "Sync_Demo",
+                "tech": "ILLUMINA",
+                "params": {
+                    "enable_phage_postprocess": True,
+                    "prefer_minimap2": False,
+                    "prefer_dnaapler": False,
+                },
+            },
+        )
+    )
+    assert res["status"] == "success"
+    stats = res["stats"]
+    std_expected = str(mgr.results_base / "PHAGE_SYNC_01" / "assembly_phage_standardized.fasta")
+    assert stats["standardized_fasta"] == std_expected
+    assert stats["is_circular"] is False
+    assert stats["phage_postprocess"]["verified_circular"] is False
+    assert stats["phage_postprocess"]["circular_method"] == "dtr_unverified"
+    assert checkv_seen == [std_expected]
+    task_row = assembly_db.get_task("PHAGE_SYNC_01")
+    assert task_row is not None
+    assert bool(task_row["results"]["is_circular"]) is False

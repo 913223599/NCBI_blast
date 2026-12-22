@@ -3,7 +3,7 @@
 // CLI:
 //   ngcs_cxx_engine_v2 <r1.fq[.gz]> <r2.fq[.gz]> <output.fasta>
 //                      [threads] [max_pairs] [k_tiers] [mode]
-//                      [out_manifest_json] [out_repeat_json]
+//                      [out_manifest_json] [out_repeat_json] [out_gfa]
 
 #include <algorithm>
 #include <chrono>
@@ -19,8 +19,10 @@
 #include <vector>
 
 #include "compact_dbg_v2.hpp"
+#include "read_ec_merger.hpp"
 #include "read_path_index.hpp"
 #include "path_expander_phasing.hpp"
+#include "contig_polisher.hpp"
 
 using namespace ngcs_v2;
 
@@ -43,7 +45,7 @@ std::vector<int> parse_k_tiers(const std::string& spec) {
         if (tok.empty()) continue;
         try {
             int v = std::stoi(tok);
-            if (v >= 15 && v <= 127) {
+            if (v >= 15 && v <= 255) {
                 if (v % 2 == 0) v -= 1; // prefer odd k to avoid self-RC k-mers
                 if (std::find(ks.begin(), ks.end(), v) == ks.end()) {
                     ks.push_back(v);
@@ -60,11 +62,12 @@ std::vector<int> parse_k_tiers(const std::string& spec) {
     return ks;
 }
 
-std::vector<int> filter_k_tiers_by_read_len(const std::vector<int>& raw_ks, int p90_len) {
+std::vector<int> filter_k_tiers_by_read_len(const std::vector<int>& raw_ks, int p90_len, int max_merged_len = 0) {
     if (p90_len <= 0) return raw_ks;
-    int max_allowed = p90_len - 15;
+    int eff_len = std::max(p90_len, max_merged_len);
+    int max_allowed = eff_len - 15;
     if (max_allowed < 15) max_allowed = 15;
-    if (max_allowed > 127) max_allowed = 127;
+    if (max_allowed > 255) max_allowed = 255;
 
     std::vector<int> filtered;
     for (int k : raw_ks) {
@@ -73,7 +76,7 @@ std::vector<int> filter_k_tiers_by_read_len(const std::vector<int>& raw_ks, int 
     if (filtered.empty()) {
         int fallback = max_allowed;
         if (fallback % 2 == 0) fallback -= 1;
-        fallback = std::clamp(fallback, 15, 127);
+        fallback = std::clamp(fallback, 15, 255);
         filtered.push_back(fallback);
     }
     return filtered;
@@ -107,6 +110,12 @@ struct TierStats {
     double elapsed_sec = 0.0;
 };
 
+inline double kmer_cov_to_phys_depth(double kmer_cov, double mean_read_len, int final_k) noexcept {
+    if (mean_read_len <= 0.0) return kmer_cov;
+    double denom = std::max(1.0, mean_read_len - static_cast<double>(final_k) + 1.0);
+    return kmer_cov * mean_read_len / denom;
+}
+
 template <typename IntType>
 BidirectedUnitigGraph run_single_tier(
     int k,
@@ -122,6 +131,7 @@ BidirectedUnitigGraph run_single_tier(
     double expected_peak,
     bool is_final_tier,
     const ReadPairPool* pool,
+    const MergeReport* merged_pool,
     TierStats& stats
 ) {
     auto t0 = std::chrono::steady_clock::now();
@@ -148,21 +158,26 @@ BidirectedUnitigGraph run_single_tier(
         auto hist = table.build_histogram();
         stats.snr = estimate_spectral_snr_valley(hist, mode, expected_peak);
 
+        // Inject merged FR pseudo-long reads ONLY after SNR histogram estimation (avoids double-count peak skew)
+        if (k >= 77 && merged_pool != nullptr && merged_pool->size() > 0u) {
+            table.ingest_merged_pool(*merged_pool);
+        }
+
         if (prev_graph != nullptr && prev_k > 0) {
             stats.prior_raised_kmers = inject_prior_graph(
                 table, *prev_graph, prev_k, stats.snr.min_cov, prior_min_cov, mean_read_len, stats.snr.main_peak, mode
             );
         }
 
-        // Low main-peak Mercy k-mer rescue + dead-end-guided 1x gap rescue (skip low k and ultra-high-depth tiers)
-        if (k >= 77 && stats.snr.main_peak < 500) {
-            if (mode != "metagenome" && mode != "meta") {
-                stats.mercy_rescued_kmers = table.rescue_mercy_kmers(
-                    fq1, fq2, max_pairs, stats.snr.min_cov, stats.snr, pool
-                );
-            }
+        // Mercy k-mer rescue: classic mercy for low-peak non-meta; dead-end-guided 1x gap rescue with explosion guard
+        if (k >= 77 && stats.snr.main_peak < 500 && mode != "metagenome" && mode != "meta") {
+            stats.mercy_rescued_kmers = table.rescue_mercy_kmers(
+                fq1, fq2, max_pairs, stats.snr.min_cov, stats.snr, pool
+            );
+        }
+        if (k >= 77 || (k >= 55 && stats.snr.main_peak < 500 && stats.unique_canon_kmers < 8000000u)) {
             stats.mercy_rescued_kmers += table.rescue_deadend_1x_mercy_kmers(
-                fq1, fq2, max_pairs, stats.snr.min_cov, mode, pool, stats.snr.main_peak
+                fq1, fq2, max_pairs, stats.snr.min_cov, mode, pool, stats.snr.main_peak, mean_read_len, &stats.snr
             );
         }
 
@@ -176,9 +191,8 @@ BidirectedUnitigGraph run_single_tier(
     graph.simplify_until_converged(mode, 16, /*post_pe=*/false);
     if (is_final_tier) {
         graph.clean_short_isolated_noise(mode);
-    } else if ((mode == "metagenome" || mode == "meta") && k <= 99 && stats.snr.main_peak >= 500) {
-        graph.clean_high_depth_isolated_noise(stats.snr.main_peak);
     }
+    graph.clean_spectral_valley_isolated_noise(stats.snr, mode, mean_read_len);
     graph.compact_active_nodes();
 
     auto active = graph.collect_active_unitigs();
@@ -208,19 +222,24 @@ BidirectedUnitigGraph dispatch_tier(
     double expected_peak,
     bool is_final_tier,
     const ReadPairPool* pool,
+    const MergeReport* merged_pool,
     TierStats& stats
 ) {
     if (k <= 32) {
         return run_single_tier<uint64_t>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, stats
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, stats
         );
     } else if (k <= 64) {
         return run_single_tier<uint128_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, stats
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, stats
+        );
+    } else if (k <= 128) {
+        return run_single_tier<uint256_kmer>(
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, stats
         );
     } else {
-        return run_single_tier<uint256_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, stats
+        return run_single_tier<uint512_kmer>(
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, stats
         );
     }
 }
@@ -241,12 +260,6 @@ uint64_t compute_n50(const std::vector<Unitig>& unitigs) {
         if (acc * 2 >= total) return static_cast<uint64_t>(l);
     }
     return 0;
-}
-
-inline double kmer_cov_to_phys_depth(double kmer_cov, double mean_read_len, int final_k) noexcept {
-    if (mean_read_len <= 0.0) return kmer_cov;
-    double denom = std::max(1.0, mean_read_len - static_cast<double>(final_k) + 1.0);
-    return kmer_cov * mean_read_len / denom;
 }
 
 void write_fasta(
@@ -332,6 +345,9 @@ void write_manifest_json(
     size_t deadend_bridges,
     size_t phased_bubble_sites,
     size_t pe_circularized,
+    size_t ec_bases_corrected,
+    size_t pe_pairs_merged,
+    size_t snps_polished,
     double total_sec
 ) {
     if (path.empty()) return;
@@ -381,6 +397,9 @@ void write_manifest_json(
     ofs << "  \"deadend_bridges\": " << deadend_bridges << ",\n";
     ofs << "  \"phased_bubble_sites\": " << phased_bubble_sites << ",\n";
     ofs << "  \"pe_circularized\": " << pe_circularized << ",\n";
+    ofs << "  \"ec_bases_corrected\": " << ec_bases_corrected << ",\n";
+    ofs << "  \"pe_pairs_merged\": " << pe_pairs_merged << ",\n";
+    ofs << "  \"snps_polished\": " << snps_polished << ",\n";
     ofs << "  \"repeat_status\": \"" << json_escape(rep.status) << "\",\n";
     ofs << "  \"duration_seconds\": " << std::fixed << std::setprecision(3) << total_sec << ",\n";
     ofs << "  \"tiers\": [\n";
@@ -425,7 +444,7 @@ int main(int argc, char** argv) {
         std::cerr << "Usage: " << argv[0]
                   << " <r1.fq[.gz]> <r2.fq[.gz]> <output.fasta>"
                   << " [threads] [max_pairs] [k_tiers] [mode]"
-                  << " [out_manifest_json] [out_repeat_json]\n";
+                  << " [out_manifest_json] [out_repeat_json] [out_gfa]\n";
         return 1;
     }
 
@@ -441,11 +460,12 @@ int main(int argc, char** argv) {
     std::string mode = (argc > 7 && std::string(argv[7]).size() > 0) ? argv[7] : "isolate";
     std::string out_manifest = (argc > 8) ? argv[8] : "";
     std::string out_repeat = (argc > 9) ? argv[9] : "";
+    std::string out_gfa = (argc > 10) ? argv[10] : "";
 
     int threads = resolve_threads(user_threads);
     omp_set_num_threads(threads);
 
-    // Single-pass load into 4-bit packed memory pool when total bases <= 4.0 Gbp (~2.0 GB)
+    // Single-pass load into 4-bit quality-aware packed memory pool when total bases <= 4.0 Gbp (~2.0 GB)
     std::cout << "[Stage] Loading reads into memory pool...\n" << std::flush;
     ReadPairPool pool = ReadPairPool::try_load(fq1, fq2, max_pairs, ReadPairPool::DEFAULT_MAX_TOTAL_BASES);
     ReadLengthStats rstats = pool.loaded
@@ -456,8 +476,40 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // Wave 5B: Lightweight quality-aware read error correction + non-destructive FR PE overlap merging
+    size_t ec_bases_corrected = 0;
+    size_t pe_pairs_merged = 0;
+    int max_merged_len = 0;
+    MergeReport merged_pool;
+    if (pool.loaded) {
+        std::cout << "[Stage] Quality-aware read error correction...\n" << std::flush;
+        auto ec_rep = LightweightReadCorrector::correct_pool(pool, threads, 1024ULL * 1024 * 1024, mode);
+        ec_bases_corrected = ec_rep.bases_corrected;
+        std::cout << "[Stage] Read EC done: fixed_bases=" << ec_rep.bases_corrected
+                  << " fixed_reads=" << ec_rep.reads_corrected
+                  << " skipped=" << (ec_rep.skipped ? 1 : 0)
+                  << " time=" << std::fixed << std::setprecision(2) << ec_rep.elapsed_sec << "s\n" << std::flush;
+
+        if (pool.has_r2 && !fq2.empty()) {
+            std::cout << "[Stage] PE overlap read merging...\n" << std::flush;
+            merged_pool = PeOverlapMerger::merge_overlapping_pairs(pool, threads, 20, 0.015, 512ULL * 1024 * 1024);
+            pe_pairs_merged = merged_pool.pairs_merged;
+            if (merged_pool.size() > 0u) {
+                size_t sample_n = std::min<size_t>(merged_pool.size(), 10000u);
+                for (size_t i = 0; i < sample_n; ++i) {
+                    int mlen = static_cast<int>(merged_pool.base_offsets[i + 1] - merged_pool.base_offsets[i]);
+                    if (mlen > max_merged_len) max_merged_len = mlen;
+                }
+            }
+            std::cout << "[Stage] PE merge done: merged=" << merged_pool.pairs_merged
+                      << "/" << merged_pool.pairs_scanned
+                      << " skipped=" << (merged_pool.skipped ? 1 : 0)
+                      << " time=" << std::fixed << std::setprecision(2) << merged_pool.elapsed_sec << "s\n" << std::flush;
+        }
+    }
+
     auto raw_ks = parse_k_tiers(k_spec);
-    auto ks = filter_k_tiers_by_read_len(raw_ks, rstats.p90_len);
+    auto ks = filter_k_tiers_by_read_len(raw_ks, rstats.p90_len, max_merged_len > 0 ? std::min(max_merged_len, rstats.p90_len + 80) : 0);
     std::cout << "[Stage] Loaded reads: count=" << rstats.total_reads
               << " mean_len=" << std::fixed << std::setprecision(1) << rstats.mean_len
               << " p90_len=" << rstats.p90_len
@@ -492,8 +544,21 @@ int main(int argc, char** argv) {
         BidirectedUnitigGraph g = dispatch_tier(
             k, fq1, fq2, max_pairs, threads, mode,
             has_prev_graph ? &prev_graph : nullptr, prev_k, prev_min_cov, rstats.mean_len, expected_peak, is_final_tier,
-            pool.loaded ? &pool : nullptr, ts
+            pool.loaded ? &pool : nullptr,
+            (merged_pool.size() > 0u) ? &merged_pool : nullptr,
+            ts
         );
+        // Metagenome mid-tier phasing (k=77) before projecting longer haplotype priors into k=99/119
+        const bool is_meta_tier = (mode == "metagenome" || mode == "meta");
+        if (is_meta_tier && k == 77 && !is_final_tier && g.nodes.size() <= 200000u) {
+            ReadPathStore mid_rps;
+            mid_rps.build(g, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr);
+            size_t mid_phased = HaplotypeBubblePhaser::phase_at_mid_tier(g, mid_rps, mode);
+            if (mid_phased > 0u) {
+                g.contract_linear_paths();
+                std::cout << "[Stage] Mid-tier phasing (k=77): phased_sites=" << mid_phased << "\n" << std::flush;
+            }
+        }
         std::cout << "[Stage] K-mer tier " << (ti + 1) << "/" << ks.size()
                   << " (k=" << k << ") done: kmers=" << ts.unique_canon_kmers
                   << " min_cov=" << ts.snr.min_cov
@@ -526,6 +591,10 @@ int main(int argc, char** argv) {
         }
     }
     prev_graph = BidirectedUnitigGraph(1); // release prior graph memory before PE resolution
+    merged_pool.packed_bases.clear();
+    merged_pool.packed_bases.shrink_to_fit();
+    merged_pool.base_offsets.clear();
+    merged_pool.base_offsets.shrink_to_fit();
 
     // NGCS v3: Full Read-to-Graph Path Store -> Local Dead-End Bridge -> Multi-Bubble Phasing -> exSPAnder
     size_t deadend_bridges = 0;
@@ -560,11 +629,17 @@ int main(int argc, char** argv) {
             final_ins = rps.ins;
         }
 
-        // Pre-resolution bubble cleanup while graph adjacency is intact
-        if (final_graph.pop_bubbles(mode, /*post_pe=*/true) > 0) {
-            final_graph.contract_linear_paths();
+        // Post-phasing bounded superbubble cleanup (preserves >=0.55 paralog anchors & physical-depth substrains)
+        size_t sb_popped = final_graph.pop_superbubbles(mode, /*post_pe=*/true, rstats.mean_len);
+        if (sb_popped > 0u) {
+            final_graph.simplify_until_converged(mode, 8, /*post_pe=*/false);
             rps.build(final_graph, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr);
             final_ins = rps.ins;
+        }
+
+        // Export complete GFA v1 before ExSpander alters graph adjacency (for Wave 5D Hybrid threading)
+        if (!out_gfa.empty()) {
+            final_graph.write_gfa(out_gfa, rstats.mean_len);
         }
 
         std::cout << "[Stage] Repeat resolution (ExSpander)...\n" << std::flush;
@@ -582,21 +657,23 @@ int main(int argc, char** argv) {
     // Preserve 237 bp single-SNP substrain branches: only deduplicate near-exact containment on main graph
     final_unitigs = dedup_strict_containment(std::move(final_unitigs), 0.9995);
 
-    // Conservative cross-tier rescue of truly uncovered unique sequences (relative peak guard prevents
-    // ultra-high-depth phage runs from pulling back 10x background host/noise fragments)
-    int max_main_peak = 0;
-    for (const auto& ts : all_stats) max_main_peak = std::max(max_main_peak, ts.snr.main_peak);
-    double final_mc = all_stats.empty() ? 2.0 : static_cast<double>(all_stats.back().snr.min_cov);
+    // Conservative cross-tier rescue derived from measured spectral valley & min_cov (no fixed peak jump)
     bool is_meta_mode = (mode == "metagenome" || mode == "meta");
     double hist_min_cov = 5.0;
     double ptf_min_cov = prior_to_final_min_cov;
-    if (max_main_peak >= 500) {
-        double rel_floor = 0.02 * static_cast<double>(max_main_peak);
-        hist_min_cov = std::max(5.0, rel_floor);
-        ptf_min_cov = std::max(prior_to_final_min_cov, rel_floor);
-    } else if (!is_meta_mode) {
-        hist_min_cov = std::max(5.0, final_mc);
-        ptf_min_cov = std::max(prior_to_final_min_cov, final_mc);
+    if (!all_stats.empty()) {
+        const SnrEstimate& last_snr = all_stats.back().snr;
+        if (!is_meta_mode) {
+            double stat_floor = last_snr.has_clear_valley
+                ? static_cast<double>(std::max<int>(static_cast<int>(last_snr.min_cov), last_snr.valley))
+                : static_cast<double>(last_snr.min_cov);
+            hist_min_cov = std::max(5.0, stat_floor);
+            ptf_min_cov = std::max(prior_to_final_min_cov, stat_floor);
+        } else if (last_snr.has_clear_valley && last_snr.valley > 20) {
+            double meta_floor = static_cast<double>(last_snr.min_cov);
+            hist_min_cov = std::max(5.0, meta_floor);
+            ptf_min_cov = std::max(prior_to_final_min_cov, meta_floor);
+        }
     }
 
     size_t rescued_count = 0;
@@ -612,9 +689,20 @@ int main(int argc, char** argv) {
         rescued_count += supplement_uncovered_prior(final_unitigs, historical_long_priors, 25, hist_min_cov, 500);
     }
 
-    // Only apply 0.995 dedup if cross-tier rescued priors were appended
+    // Only apply 0.9995 dedup if cross-tier rescued priors were appended
     if (rescued_count > 0) {
         final_unitigs = dedup_strict_containment(std::move(final_unitigs), 0.9995);
+    }
+
+    // Wave 5B: Lightweight double-strand unique pileup SNP polishing
+    size_t snps_polished = 0;
+    if (pool.loaded && !final_unitigs.empty()) {
+        std::cout << "[Stage] Final contig pileup polishing...\n" << std::flush;
+        auto pol_rep = ContigPolisher::polish_contigs(final_unitigs, pool, threads, 25);
+        snps_polished = pol_rep.snps_corrected;
+        std::cout << "[Stage] Polishing done: snps_fixed=" << pol_rep.snps_corrected
+                  << " mapped_reads=" << pol_rep.mapped_reads
+                  << " time=" << std::fixed << std::setprecision(2) << pol_rep.elapsed_sec << "s\n" << std::flush;
     }
 
     // Filter ultra-short fragments unless circular
@@ -643,7 +731,8 @@ int main(int argc, char** argv) {
     write_manifest_json(
         out_manifest, fq1, fq2, out_fasta, mode, threads, max_pairs,
         rstats, all_stats, rep, final_unitigs, final_k, rescued_count,
-        deadend_bridges, phased_bubble_sites, pe_circularized, total_sec
+        deadend_bridges, phased_bubble_sites, pe_circularized,
+        ec_bases_corrected, pe_pairs_merged, snps_polished, total_sec
     );
 
     uint64_t total_bp = 0;

@@ -9,7 +9,7 @@ import subprocess
 import time
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 import numpy as np
 import networkx as nx
 
@@ -189,7 +189,7 @@ class BidirectedOverlapGraph:
         del M_bipartite
         
         # 4. Ultra-fast sparse projection M @ M.T
-        adj_csr = (M_filt @ M_filt.T).tocsr()
+        adj_csr = (M_filt @ M_filt.transpose()).tocsr()
         del M_filt
         
         # Remove self-loops
@@ -366,18 +366,143 @@ class DirectedStringGraphAssembler:
         is_metagenome: bool = False,
         verbose: bool = True,
     ):
-        self.min_ovlp = max(200, int(min_ovlp))
-        self.min_matches = max(40, int(min_matches))
+        self.min_ovlp = max(200, min_ovlp)
+        self.min_matches = max(40, min_matches)
         self.max_dv = float(max_dv)
-        self.max_overhang_abs = int(max_overhang_abs)
+        self.max_overhang_abs = max_overhang_abs
         self.max_overhang_ratio = float(max_overhang_ratio)
-        self.max_overhang_cap = int(max_overhang_cap)
-        self.transitive_fuzz = int(transitive_fuzz)
-        self.min_ext_len = int(min_ext_len)
-        self.min_contig_len = int(min_contig_len)
-        self.threads = max(1, min(16, int(threads)))
-        self.is_metagenome = bool(is_metagenome)
-        self.verbose = bool(verbose)
+        self.max_overhang_cap = max_overhang_cap
+        self.transitive_fuzz = transitive_fuzz
+        self.min_ext_len = min_ext_len
+        self.min_contig_len = min_contig_len
+        self.threads = max(1, min(16, threads))
+        self.is_metagenome = is_metagenome
+        self.verbose = verbose
+        self._last_dv_floor: Optional[float] = None
+        self._last_dv_mode: Optional[float] = None
+        self._last_dv_sigma_l: Optional[float] = None
+        self._last_dv_valley: Optional[float] = None
+        self._last_effective_max_dv: float = self.max_dv
+        self._last_containment_max_dv: float = self.max_dv
+
+    @staticmethod
+    def _estimate_dv_error_kernel(
+        dv_samples: Sequence[float],
+        max_dv: float = 0.25,
+    ) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+        """
+        基于自适应平滑直方图与 Left-MAD 稳健估计 Pass 1 实测误差核。
+        返回 (dv_mode, dv_sigma_l, dv_valley)；有效样本数 < 20 时返回 (None, None, None)。
+        """
+        valid = [v for v in dv_samples if 0.0 <= v <= max_dv]
+        if len(valid) < 20:
+            return (None, None, None)
+
+        arr = np.asarray(valid, dtype=np.float64)
+        p10, p90 = np.percentile(arr, [10, 90])
+        iqr_span = max(0.004, float(p90 - p10))
+        bin_w = max(0.002, min(0.01, iqr_span / 25.0))
+        upper = max(float(arr.max()) + bin_w, bin_w * 4.0)
+        n_bins = max(4, int(np.ceil(upper / bin_w)))
+        edges = np.linspace(0.0, n_bins * bin_w, n_bins + 1)
+        hist, _ = np.histogram(arr, bins=edges)
+        centers = 0.5 * (edges[:-1] + edges[1:])
+
+        kernel = np.array([0.25, 0.5, 0.25], dtype=np.float64)
+        sm = np.convolve(np.pad(hist.astype(np.float64), 1, mode="edge"), kernel, mode="valid")
+        total_mass = float(hist.sum())
+        if total_mass <= 0.0:
+            return (None, None, None)
+
+        # 定位最左侧、邻域（自身及左右各 1 桶）总质量 >= 5% 的第一局部主峰众数
+        mode_bin: Optional[int] = None
+        for i in range(n_bins):
+            left_ok = i == 0 or sm[i] >= sm[i - 1]
+            right_ok = i == n_bins - 1 or sm[i] >= sm[i + 1]
+            strict_peak = (
+                (i == 0 and sm[0] >= sm[1])
+                or (i > 0 and sm[i] > sm[i - 1])
+                or (i < n_bins - 1 and sm[i] > sm[i + 1])
+            )
+            if not (left_ok and right_ok and strict_peak):
+                continue
+            lo = max(0, i - 1)
+            hi = min(n_bins, i + 2)
+            if float(hist[lo:hi].sum()) >= 0.05 * total_mass:
+                mode_bin = i
+                break
+
+        if mode_bin is None:
+            mode_bin = int(np.argmax(sm))
+
+        dv_mode = float(centers[mode_bin])
+        mode_density = float(sm[mode_bin])
+
+        # Left-MAD：仅使用主峰左侧样本，规避右尾跨株/嵌合混叠污染
+        left = arr[arr <= dv_mode]
+        if len(left) >= 5:
+            sigma_l = 1.4826 * float(np.median(dv_mode - left))
+        else:
+            sigma_l = 1.4826 * float(np.median(np.abs(arr - np.median(arr))))
+        dv_sigma_l = max(sigma_l, 0.003)
+
+        # 双峰局部谷底探测：在 dv_mode + 2.0 * dv_sigma_l 右侧寻找显著谷底及次峰
+        dv_valley: Optional[float] = None
+        search_min = dv_mode + 2.0 * dv_sigma_l
+        v = mode_bin + 1
+        while v < n_bins - 1:
+            if centers[v] <= search_min:
+                v += 1
+                continue
+            if sm[v] <= sm[v - 1] and sm[v] <= sm[v + 1] and sm[v] <= 0.5 * mode_density:
+                # 合并连续等高平谷底，取谷底中心桶
+                run_end = v
+                while run_end + 1 < n_bins - 1 and sm[run_end + 1] == sm[v]:
+                    run_end += 1
+                is_strict_valley = (sm[v] < sm[v - 1]) or (sm[run_end] < sm[run_end + 1])
+                if is_strict_valley:
+                    right_tail = sm[run_end + 1:]
+                    if right_tail.size > 0 and float(np.max(right_tail)) >= 0.15 * mode_density:
+                        mid_bin = (v + run_end) // 2
+                        dv_valley = float(centers[mid_bin])
+                        break
+                v = run_end + 1
+            else:
+                v += 1
+
+        return (dv_mode, dv_sigma_l, dv_valley)
+
+    def _compute_effective_max_dv(
+        self,
+        dv_mode: Optional[float],
+        dv_sigma_l: Optional[float] = None,
+        dv_valley: Optional[float] = None,
+    ) -> float:
+        """依据 Pass 1 实测 Left-MAD 误差核动态收敛 Pass 2 建图 max_dv。"""
+        if dv_mode is None or dv_mode < 0.0 or dv_sigma_l is None:
+            return self.max_dv
+        if self.is_metagenome:
+            cand = dv_mode + 3.5 * dv_sigma_l
+            if dv_valley is not None and dv_valley > dv_mode + 2.0 * dv_sigma_l:
+                cand = min(cand, dv_valley)
+            return min(self.max_dv, cand)
+        return min(self.max_dv, dv_mode + 4.0 * dv_sigma_l)
+
+    def _compute_containment_max_dv(
+        self,
+        dv_mode: Optional[float],
+        dv_sigma_l: Optional[float] = None,
+        dv_valley: Optional[float] = None,
+    ) -> float:
+        """依据 Pass 1 实测 Left-MAD 误差核计算 containment 严格 dv 上限。"""
+        if dv_mode is None or dv_mode < 0.0 or dv_sigma_l is None:
+            return self.max_dv
+        if self.is_metagenome:
+            cand = dv_mode + 1.5 * dv_sigma_l
+            if dv_valley is not None and dv_valley > dv_mode + 0.5 * dv_sigma_l:
+                cand = min(cand, dv_valley)
+            return min(self.max_dv, cand)
+        return min(self.max_dv, dv_mode + 3.0 * dv_sigma_l)
 
     @staticmethod
     def _to_wsl(win_path: str) -> str:
@@ -655,14 +780,112 @@ class DirectedStringGraphAssembler:
                 removed += 1
         return removed
 
-    def _pop_bubbles(self, out_edges, in_edges, max_depth: int = 6, is_metagenome: Optional[bool] = None) -> int:
+    def _spell_bubble_arm_seq(self, nodes_p, out_edges, seq_cache) -> str:
+        """利用气泡臂的边坐标拼接气泡内部序列（排除公共锚点外延部分）。"""
+        if not seq_cache or len(nodes_p) < 2:
+            return ""
+        edges_p = []
+        for idx in range(len(nodes_p) - 1):
+            ed = out_edges.get(nodes_p[idx], {}).get(nodes_p[idx + 1])
+            if ed is None:
+                return ""
+            edges_p.append(ed)
+        return self._spell_unitig_sequence(nodes_p, edges_p, False, seq_cache)
+
+    @staticmethod
+    def _bubble_arm_support(nodes_p, out_edges) -> int:
+        """估算气泡臂独立支持度：优先取边上显式 support 计数，否则以内部独立读段数计。"""
+        internal_nodes = max(0, len(nodes_p) - 2)
+        explicit_supports = []
+        for idx in range(len(nodes_p) - 1):
+            ed = out_edges.get(nodes_p[idx], {}).get(nodes_p[idx + 1])
+            if ed is not None and "support" in ed:
+                explicit_supports.append(int(ed["support"]))
+        if explicit_supports:
+            return min(explicit_supports)
+        return internal_nodes
+
+    @staticmethod
+    def _estimate_bubble_similarity(seq_a: str, seq_b: str) -> Optional[float]:
+        """借助 edlib_compat 估算两条气泡臂的序列相似度（超长序列抽样 3 段窗口）。"""
+        if not seq_a or not seq_b:
+            return None
+        from src.assembly.ngcs.utils.edlib_compat import edlib
+
+        la, lb = len(seq_a), len(seq_b)
+        max_len = max(la, lb)
+        if max_len == 0:
+            return None
+        if max_len <= 50000:
+            aln = edlib.align(seq_a, seq_b, mode="NW", task="distance")
+            ed = aln.get("editDistance", -1) if isinstance(aln, dict) else -1
+            if isinstance(ed, int) and ed >= 0:
+                return max(0.0, 1.0 - float(ed) / float(max_len))
+            return None
+        win = 2000
+        anchors = [0.15, 0.5, 0.85]
+        sims = []
+        for frac in anchors:
+            sa = max(0, min(la - win, int(la * frac) - win // 2))
+            sb = max(0, min(lb - win, int(lb * frac) - win // 2))
+            seg_a = seq_a[sa:sa + win]
+            seg_b = seq_b[sb:sb + win]
+            aln = edlib.align(seg_a, seg_b, mode="NW", task="distance")
+            ed = aln.get("editDistance", -1) if isinstance(aln, dict) else -1
+            if isinstance(ed, int) and ed >= 0:
+                sims.append(max(0.0, 1.0 - float(ed) / float(max(len(seg_a), len(seg_b), 1))))
+        return (sum(sims) / len(sims)) if sims else None
+
+    def _should_pop_bubble_arm(
+        self,
+        use_meta: bool,
+        best_dist: int,
+        best_score: float,
+        best_dv: float,
+        best_sup: int,
+        best_seq: str,
+        d_alt: int,
+        s_alt: float,
+        dv_alt: float,
+        nodes_alt,
+        out_edges,
+        seq_cache: Optional[dict],
+    ) -> bool:
+        """判定次气泡臂是否允许塌缩；宏基因组下基于实测误差核执行单尾 z-检验保护分化亚株双臂。"""
+        if not use_meta:
+            return abs(d_alt - best_dist) <= max(600, int(max(best_dist, d_alt) * 0.12))
+        alt_sup = self._bubble_arm_support(nodes_alt, out_edges)
+        len_close = abs(d_alt - best_dist) <= max(250, int(max(best_dist, d_alt) * 0.05))
+        clearly_err = (s_alt < 0.65 * max(1.0, best_score)) or (
+            best_dv >= 0.0 and dv_alt >= 0.0 and dv_alt > best_dv + 0.05
+        )
+        mu0 = self._last_dv_mode if self._last_dv_mode is not None else 0.005
+        sig = self._last_dv_sigma_l if self._last_dv_sigma_l is not None else 0.003
+        sim: Optional[float] = None
+        if best_seq and seq_cache:
+            alt_seq = self._spell_bubble_arm_seq(nodes_alt, out_edges, seq_cache)
+            sim = self._estimate_bubble_similarity(best_seq, alt_seq)
+        if sim is not None and (1.0 - sim) > mu0 + 2.5 * sig and best_sup >= 2 and alt_sup >= 2:
+            return False
+        if not clearly_err:
+            return False
+        return len_close
+
+    def _pop_bubbles(
+        self,
+        out_edges,
+        in_edges,
+        max_depth: int = 6,
+        is_metagenome: Optional[bool] = None,
+        seq_cache: Optional[dict] = None,
+    ) -> int:
         """
-        简易对称气泡消解 (Bubble Popping):
-        检测同一分叉点 u 出发经两条长度接近的短无分支路径重新汇合至 w 的气泡，
-        保留总匹配得分更高的一条路径。对同源毒株差异较大的路径 (len_diff 显著) 保持保守。
-        在宏基因组模式下收紧塌缩条件，避免压扁等丰度近缘株。
+        对称气泡消解 (Bubble Popping):
+        检测同一分叉点 u 出发经两条长度接近的短无分支路径重新汇合至 w 的气泡。
+        宏基因组模式下结合序列相似度与独立支持度保护真实亚株/单倍型双臂：
+        相似度 <= 0.995 且双臂支持度均 >= 2 时拒绝塌缩。
         """
-        use_meta = self.is_metagenome if is_metagenome is None else bool(is_metagenome)
+        use_meta = self.is_metagenome if is_metagenome is None else is_metagenome
         removed = 0
         for _round in range(4):
             to_drop = set()
@@ -707,20 +930,14 @@ class DirectedStringGraphAssembler:
                     if len(plist) < 2:
                         continue
                     plist.sort(key=lambda x: (x[2], -x[1], x[4]), reverse=True)
-                    best_dist = plist[0][1]
-                    best_score = plist[0][2]
-                    best_dv = plist[0][3]
+                    best_dist, best_score, best_dv, best_nodes = plist[0][1], plist[0][2], plist[0][3], plist[0][4]
+                    best_sup = self._bubble_arm_support(best_nodes, out_edges)
+                    best_seq = self._spell_bubble_arm_seq(best_nodes, out_edges, seq_cache) if (use_meta and seq_cache) else ""
                     for _, d_alt, s_alt, dv_alt, nodes_alt in plist[1:]:
-                        if use_meta:
-                            # 宏基因组下仅塌缩长度高度接近且明显较弱/高错误率的测序错误分支
-                            len_close = abs(d_alt - best_dist) <= max(150, int(max(best_dist, d_alt) * 0.03))
-                            clearly_err = (s_alt < 0.65 * max(1.0, best_score)) or (
-                                best_dv >= 0.0 and dv_alt >= 0.0 and dv_alt > best_dv + 0.05
-                            )
-                            should_pop = len_close and clearly_err
-                        else:
-                            should_pop = abs(d_alt - best_dist) <= max(600, int(max(best_dist, d_alt) * 0.12))
-                        if should_pop:
+                        if self._should_pop_bubble_arm(
+                            use_meta, best_dist, best_score, best_dv, best_sup, best_seq,
+                            d_alt, s_alt, dv_alt, nodes_alt, out_edges, seq_cache,
+                        ):
                             for idx in range(len(nodes_alt) - 1):
                                 a, b = nodes_alt[idx], nodes_alt[idx + 1]
                                 if b in out_edges.get(a, {}):
@@ -913,10 +1130,19 @@ class DirectedStringGraphAssembler:
         return unitigs
 
     def _run_pass1_screen(self, mm2_cmd, use_wsl: bool, pass1_fq: str, read_lens: dict):
-        contained_by = {}
+        # 按最小 dv 优先记录候选 containment，流结束后再依据动态 dv 底噪阈值裁决
+        best_cont_by_dv = {}
+        dv_samples = []
+        max_dv_samples = 200000
         cov_intervals = defaultdict(list)
         self_palindromes = set()
         pass1_hits = 0
+
+        def _record_cont(sub_id: str, sup_id: str, sup_len: int, eff_dv: float):
+            cand = (eff_dv, -sup_len, sup_id)
+            prev = best_cont_by_dv.get(sub_id)
+            if prev is None or cand < prev:
+                best_cont_by_dv[sub_id] = cand
 
         def _handle_pass1(line: str):
             nonlocal pass1_hits
@@ -934,6 +1160,9 @@ class DirectedStringGraphAssembler:
             if aln_len < 400 or n_match < self.min_matches or (dv >= 0.0 and dv > self.max_dv):
                 return
             pass1_hits += 1
+            if dv >= 0.0 and len(dv_samples) < max_dv_samples:
+                dv_samples.append(dv)
+            eff_dv = dv if dv >= 0.0 else max(0.0, 1.0 - float(n_match) / float(max(1, aln_len)))
             if aln_len >= 600:
                 cov_intervals[q_id].append((q_st, q_en))
                 cov_intervals[t_id].append((t_st, t_en))
@@ -941,19 +1170,45 @@ class DirectedStringGraphAssembler:
             q_cov = q_st <= max_oh and (q_len - q_en) <= max_oh
             t_cov = t_st <= max_oh and (t_len - t_en) <= max_oh
             if q_cov and (not t_cov or self._is_better_read(t_len, t_id, q_len, q_id)):
-                prev = contained_by.get(q_id)
-                if prev is None or self._is_better_read(t_len, t_id, read_lens.get(prev, 0), prev):
-                    contained_by[q_id] = t_id
+                _record_cont(q_id, t_id, t_len, eff_dv)
             elif t_cov:
-                prev = contained_by.get(t_id)
-                if prev is None or self._is_better_read(q_len, q_id, read_lens.get(prev, 0), prev):
-                    contained_by[t_id] = q_id
+                _record_cont(t_id, q_id, q_len, eff_dv)
 
         self._run_ava_paf_stream(mm2_cmd, use_wsl, pass1_fq, ["-K", "200M", "-N", "60"], _handle_pass1)
+
+        dv_floor = float(np.percentile(dv_samples, 25)) if dv_samples else None
+        dv_mode, dv_sigma_l, dv_valley = self._estimate_dv_error_kernel(dv_samples, self.max_dv)
+        effective_max_dv = self._compute_effective_max_dv(dv_mode, dv_sigma_l, dv_valley)
+        cont_max_dv = self._compute_containment_max_dv(dv_mode, dv_sigma_l, dv_valley)
+        self._last_dv_floor = dv_floor
+        self._last_dv_mode = dv_mode
+        self._last_dv_sigma_l = dv_sigma_l
+        self._last_dv_valley = dv_valley
+        self._last_effective_max_dv = effective_max_dv
+        self._last_containment_max_dv = cont_max_dv
+
+        contained_by = {
+            sub_id: sup_id
+            for sub_id, (eff_dv, _neg_len, sup_id) in best_cont_by_dv.items()
+            if eff_dv <= cont_max_dv
+        }
         chimeras = self._detect_chimeras(read_lens, cov_intervals)
         return contained_by, chimeras, self_palindromes, pass1_hits
 
-    def _run_pass2_dovetails(self, mm2_cmd, use_wsl: bool, active_fq_name: str):
+    def _run_pass2_dovetails(
+        self,
+        mm2_cmd,
+        use_wsl: bool,
+        active_fq_name: str,
+        effective_max_dv: Optional[float] = None,
+        containment_max_dv: Optional[float] = None,
+    ):
+        eff_max_dv = self.max_dv if effective_max_dv is None else float(effective_max_dv)
+        cont_max_dv = (
+            self._compute_containment_max_dv(self._last_dv_mode, self._last_dv_sigma_l, self._last_dv_valley)
+            if containment_max_dv is None
+            else float(containment_max_dv)
+        )
         out_edges = defaultdict(dict)
         in_edges = defaultdict(dict)
         raw_dovetail_edges = 0
@@ -969,7 +1224,8 @@ class DirectedStringGraphAssembler:
             q_len, q_st, q_en, strand = int(parts[1]), int(parts[2]), int(parts[3]), parts[4]
             t_len, t_st, t_en, n_match, aln_len = int(parts[6]), int(parts[7]), int(parts[8]), int(parts[9]), int(parts[10])
             dv = self._parse_dv_tag(parts)
-            if aln_len < self.min_ovlp or n_match < self.min_matches or (dv >= 0.0 and dv > self.max_dv):
+            eff_dv = dv if dv >= 0.0 else max(0.0, 1.0 - float(n_match) / float(max(1, aln_len)))
+            if aln_len < self.min_ovlp or n_match < self.min_matches or (dv >= 0.0 and dv > eff_max_dv):
                 filtered_short_or_dv += 1
                 return
             ts, te, t_ori = (t_st, t_en, 0) if strand == "+" else (t_len - t_en, t_len - t_st, 1)
@@ -977,10 +1233,12 @@ class DirectedStringGraphAssembler:
             q_left, q_right = q_st, q_len - q_en
             t_left, t_right = ts, t_len - te
             if q_left <= max_oh and q_right <= max_oh and (t_left > max_oh or t_right > max_oh or self._is_better_read(t_len, t_id, q_len, q_id)):
-                pass2_cont_removed.add(q_id)
+                if eff_dv <= cont_max_dv:
+                    pass2_cont_removed.add(q_id)
                 return
             if t_left <= max_oh and t_right <= max_oh and (q_left > max_oh or q_right > max_oh or self._is_better_read(q_len, q_id, t_len, t_id)):
-                pass2_cont_removed.add(t_id)
+                if eff_dv <= cont_max_dv:
+                    pass2_cont_removed.add(t_id)
                 return
             if q_left > ts and q_right < t_right and ts <= max_oh and q_right <= max_oh:
                 if (q_left - ts) >= self.min_ext_len and (t_right - q_right) >= self.min_ext_len:
@@ -1047,7 +1305,11 @@ class DirectedStringGraphAssembler:
                     f_act.write(active_payload)
 
             out_edges, in_edges, raw_dovetail_edges, filtered_short_or_dv, pass2_cont_removed = self._run_pass2_dovetails(
-                mm2_cmd, use_wsl, active_fq_name
+                mm2_cmd,
+                use_wsl,
+                active_fq_name,
+                effective_max_dv=self._last_effective_max_dv,
+                containment_max_dv=self._last_containment_max_dv,
             )
             for cid in sorted(pass2_cont_removed):
                 for ori in (0, 1):
@@ -1062,7 +1324,7 @@ class DirectedStringGraphAssembler:
             edges_before_tr = sum(len(d) for d in out_edges.values()) // 2
             tr_removed = self._transitive_reduction(out_edges, in_edges)
             tips_removed = self._prune_tips(out_edges, in_edges, max_tip_steps=3)
-            bubbles_removed = self._pop_bubbles(out_edges, in_edges, max_depth=6)
+            bubbles_removed = self._pop_bubbles(out_edges, in_edges, max_depth=6, seq_cache=seq_cache)
             short_br_removed = self._prune_short_branch_overlaps(out_edges, in_edges)
             tr_removed += self._transitive_reduction(out_edges, in_edges)
             tips_removed += self._prune_tips(out_edges, in_edges, max_tip_steps=3)
@@ -1073,6 +1335,12 @@ class DirectedStringGraphAssembler:
             report = {
                 "engine": "directed_string_graph", "duration_seconds": round(time.time() - t0, 2),
                 "total_input_reads": len(read_lens), "pass1_hits": pass1_hits,
+                "dv_floor": round(self._last_dv_floor, 5) if self._last_dv_floor is not None else None,
+                "dv_mode": round(self._last_dv_mode, 5) if self._last_dv_mode is not None else None,
+                "dv_sigma_l": round(self._last_dv_sigma_l, 5) if self._last_dv_sigma_l is not None else None,
+                "dv_valley": round(self._last_dv_valley, 5) if self._last_dv_valley is not None else None,
+                "effective_max_dv": round(self._last_effective_max_dv, 5),
+                "containment_max_dv": round(self._last_containment_max_dv, 5),
                 "contained_reads_pass1": len(contained_by), "contained_reads_pass2": len(pass2_cont_removed),
                 "chimera_reads_filtered": len(chimeras), "self_palindrome_filtered": len(self_palindromes),
                 "active_backbone_reads": len(active_clean), "raw_dovetail_pairs": raw_dovetail_edges,

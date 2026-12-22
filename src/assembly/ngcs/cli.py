@@ -91,6 +91,17 @@ def evaluate_against_gold(contigs, gold_path: str, report_path: Optional[str] = 
         print(f"  Evaluation Report Saved: {report_path}")
     return eval_results
 
+def _pick_existing_fq(*cands: Optional[str]) -> Optional[str]:
+    """按优先级选取第一个存在的 FASTQ 路径，均不存在时回退首个非空候选。"""
+    for cand in cands:
+        if cand and cand != "-" and os.path.exists(cand):
+            return cand
+    for cand in cands:
+        if cand and cand != "-":
+            return cand
+    return None
+
+
 def main():
     import random
     import numpy as np
@@ -194,29 +205,47 @@ def main():
             )
             unitigs_fa = sr_res.get('output_fasta', os.path.join(sr_out, "assembly.fasta"))
             
-            # Phase 2: 长读长物理跨越桥接与染色体骨架合成
+            # Phase 2: 长读长物理跨越桥接、染色体骨架合成与短读抛光
             from src.assembly.ngcs.pipeline_hybrid import assemble_hybrid_from_unitigs
             final_fa = os.path.join(out_dir, "assembly.fasta")
+
+            sr_r1_pass = _pick_existing_fq(
+                sr_res.get("clean_fastq1"),
+                sr_res.get("clean_r1"),
+                sr_res.get("qc_r1"),
+                r1_val,
+            )
+            sr_r2_pass = _pick_existing_fq(
+                sr_res.get("clean_fastq2"),
+                sr_res.get("clean_r2"),
+                sr_res.get("qc_r2"),
+                r2_val,
+            )
             hybrid_res = assemble_hybrid_from_unitigs(
                 unitigs_fa=unitigs_fa,
                 ont_fq=long_val,
                 output_fasta=final_fa,
-                threads=threads if threads else 0
+                threads=threads if threads else 0,
+                sr_r1=sr_r1_pass,
+                sr_r2=sr_r2_pass,
             )
             
-            # Phase 3: 生成标准 assembly_manifest.json 与评估指标
+            # Phase 3: 生成标准 assembly_manifest.json 与评估指标（严格反映抛光后的长度与深度）
             scaffolds = hybrid_res.get("scaffolds", [])
             fasta_contigs = read_fasta_contigs(final_fa)
+            fa_len_by_name = {}
             gc_by_name = {}
             for hdr, seq in fasta_contigs:
                 c_name = hdr.split()[0]
                 seq_u = seq.upper()
+                fa_len_by_name[c_name] = len(seq_u)
                 gc_by_name[c_name] = round((seq_u.count("G") + seq_u.count("C")) / max(1, len(seq_u)) * 100.0, 2) if seq_u else 0.0
 
             contigs_meta = []
             for s in scaffolds:
                 c_name = s.get("name")
                 c_seq = s.get("sequence", "").upper()
+                c_len = fa_len_by_name.get(c_name, len(c_seq) if c_seq else int(s.get("length", 0) or 0))
                 c_gc = gc_by_name.get(
                     c_name,
                     round((c_seq.count("G") + c_seq.count("C")) / max(1, len(c_seq)) * 100.0, 2) if c_seq else 0.0,
@@ -226,7 +255,7 @@ def main():
                 contigs_meta.append({
                     "id": c_name,
                     "name": c_name,
-                    "length": s.get("length", 0),
+                    "length": c_len,
                     "circular": bool(s.get("circular", False)),
                     "depth": d_val,
                     "mean_depth": d_val,
@@ -237,7 +266,7 @@ def main():
                 })
 
             summary = compute_assembly_summary(contigs_meta)
-            total_bp = hybrid_res.get("total_length_bp", summary["total_length_bp"])
+            total_bp = summary["total_length_bp"] if contigs_meta else hybrid_res.get("total_length_bp", 0)
             dur_total = round(time.time() - t_hybrid_start, 2)
             manifest = {
                 "task_id": os.path.basename(out_dir),
@@ -247,6 +276,9 @@ def main():
                 "input_fastq1": r1_val,
                 "input_fastq2": r2_val,
                 "input_long_reads": long_val,
+                "polished_short_read_r1": sr_r1_pass or "",
+                "polished_short_read_r2": sr_r2_pass or "",
+                "polypolish_stats": hybrid_res.get("polypolish_stats", {}),
                 "output_fasta": final_fa,
                 "total_contigs": len(scaffolds),
                 "total_length_bp": total_bp,
@@ -317,10 +349,10 @@ def main():
             return
             
         # Default Long-Read Nanopore routing
-        fastq_path = getattr(args, "input", None)
+        fastq_path = getattr(args, "input", None) or getattr(args, "ont", None)
         if not fastq_path:
             for arg_item in sys.argv[2:]:
-                if not arg_item.startswith("-") and os.path.exists(arg_item):
+                if not arg_item.startswith("-") and os.path.isfile(arg_item):
                     fastq_path = arg_item
                     break
         if not fastq_path:

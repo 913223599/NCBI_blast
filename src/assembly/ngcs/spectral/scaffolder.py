@@ -233,41 +233,44 @@ class SpectralScaffolder:
         # Phase 2: Multi-Pass Greedy Global Scaffolding for Incomplete Linear Fragments
         if unresolved_fragments:
             unresolved_fragments.sort(key=lambda s: (len(s), s[:100]), reverse=True)
-            active_scaffolds = list(unresolved_fragments)
-            
-            merged_something = True
-            max_rounds = 10
-            r_count = 0
-            while merged_something and len(active_scaffolds) > 1 and r_count < max_rounds:
-                merged_something = False
-                r_count += 1
-                for i in range(len(active_scaffolds)):
-                    for j in range(i + 1, len(active_scaffolds)):
-                        s1 = active_scaffolds[i]
-                        s2 = active_scaffolds[j]
-                        L1, L2 = len(s1), len(s2)
-                        
-                        ret = self.find_bidirectional_overlap(s1, s2)
-                        if ret:
-                            pos, is_rc, merged = ret
-                            L_m = len(merged)
-                            ovlp_len = L1 + L2 - L_m
-                            ovlp_ratio = ovlp_len / max(1, min(L1, L2))
-                            
-                            # Valid Dovetail Extension:
-                            # 1. Must produce genuine length extension or substantial overlap
-                            # 2. Overlap ratio <= 0.90
-                            if ovlp_ratio <= 0.90 and L_m >= max(L1, L2) + 20:
-                                active_scaffolds.pop(j)
-                                active_scaffolds[i] = merged
-                                merged_something = True
-                                break
-                    if merged_something:
-                        break
-                        
-            for s in active_scaffolds:
-                trimmed, is_closed = self.close_circular_chromosome(s)
-                resolved_chromosomes.append((trimmed if is_closed else s, is_closed))
+            if disjoint_mode:
+                # 宏基因组/多噬菌体隔离模式：严禁跨接融合未闭环的独立单倍型/噬菌体 contig
+                for s in unresolved_fragments:
+                    resolved_chromosomes.append((s, False))
+            else:
+                active_scaffolds = list(unresolved_fragments)
+
+                merged_something = True
+                max_rounds = 10
+                r_count = 0
+                while merged_something and len(active_scaffolds) > 1 and r_count < max_rounds:
+                    merged_something = False
+                    r_count += 1
+                    for i in range(len(active_scaffolds)):
+                        for j in range(i + 1, len(active_scaffolds)):
+                            s1 = active_scaffolds[i]
+                            s2 = active_scaffolds[j]
+                            L1, L2 = len(s1), len(s2)
+
+                            ret = self.find_bidirectional_overlap(s1, s2)
+                            if ret:
+                                pos, is_rc, merged = ret
+                                L_m = len(merged)
+                                ovlp_len = L1 + L2 - L_m
+                                ovlp_ratio = ovlp_len / max(1, min(L1, L2))
+
+                                # 仅接受真实净延长且重叠占比不超过 0.90 的有效 Dovetail 融合
+                                if ovlp_ratio <= 0.90 and L_m >= max(L1, L2) + 20:
+                                    active_scaffolds.pop(j)
+                                    active_scaffolds[i] = merged
+                                    merged_something = True
+                                    break
+                        if merged_something:
+                            break
+
+                for s in active_scaffolds:
+                    trimmed, is_closed = self.close_circular_chromosome(s)
+                    resolved_chromosomes.append((trimmed if is_closed else s, is_closed))
 
         return resolved_chromosomes if resolved_chromosomes else [(major_seqs[0], False)]
 

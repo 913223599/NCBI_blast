@@ -302,12 +302,14 @@ def trim_circular_overhang(contig_seq, min_period=1000, max_period=10000000):
 def _pick_extension_candidate(
     buf, cur_node, cur_pos, subG, ordered_reads, read_pos_map, unvisited,
     read_cache, is_circular_prior, direction, k_lookahead, absorbed_reads,
+    allow_opposite_lookahead=False,
 ):
-    """按图邻居优先、谱相位前瞻窗口兜底的顺序选择最佳延伸候选读段。"""
+    """按图邻居择优、谱相位前瞻窗口兜底的顺序选择最佳延伸候选读段。"""
     n_tot = len(ordered_reads)
-    if subG is not None:
+    if subG is not None and subG.has_node(cur_node):
         nbrs = [n for n in subG.neighbors(cur_node) if n in unvisited]
         nbrs.sort(key=lambda n: (subG[cur_node][n].get("weight", 1), n), reverse=True)
+        best_nbr = None
         for cand_r in nbrs[:40]:
             cand_seq = read_cache.get(cand_r)
             if not cand_seq:
@@ -317,15 +319,28 @@ def _pick_extension_candidate(
                 unvisited.discard(cand_r)
                 absorbed_reads.append(cand_r)
             elif action == "EXTEND":
-                if err_rate <= 0.12:
+                cand = (err_rate, -ovlp, cand_r, ext, ovlp)
+                if best_nbr is None or (cand[0], cand[1]) < (best_nbr[0], best_nbr[1]):
+                    best_nbr = cand
+                if err_rate <= 0.08 and ovlp >= 500:
                     return (cand_r, ext, ovlp)
-                return (cand_r, ext, ovlp)
+        if best_nbr is not None:
+            return (best_nbr[2], best_nbr[3], best_nbr[4])
 
-    for offset in range(1, k_lookahead + 1):
-        raw_idx = cur_pos + offset if direction == 1 else cur_pos - offset
-        idx = raw_idx % n_tot if is_circular_prior else raw_idx
-        if 0 <= idx < n_tot and ordered_reads[idx] in unvisited:
+    if n_tot == 0:
+        return None
+    dirs = (direction, -direction) if allow_opposite_lookahead else (direction,)
+    seen_indices = set()
+    for d_sign in dirs:
+        for offset in range(1, k_lookahead + 1):
+            raw_idx = cur_pos + offset if d_sign == 1 else cur_pos - offset
+            idx = raw_idx % n_tot if is_circular_prior else raw_idx
+            if not (0 <= idx < n_tot) or idx in seen_indices:
+                continue
+            seen_indices.add(idx)
             cand_r = ordered_reads[idx]
+            if cand_r not in unvisited:
+                continue
             cand_seq = read_cache.get(cand_r)
             if not cand_seq:
                 continue
@@ -345,19 +360,46 @@ def _extend_direction(
     exts = []
     cur_node = seed_r
     buf = init_buf
+    frontier = [seed_r]
+    dead_backtrack = set()
+    buf_cap = 8000
     while unvisited:
         cur_pos = read_pos_map.get(cur_node, 0)
         best = _pick_extension_candidate(
             buf, cur_node, cur_pos, subG, ordered_reads, read_pos_map, unvisited,
             read_cache, is_circular_prior, direction, k_lookahead, absorbed_reads,
+            allow_opposite_lookahead=False,
         )
+        # 局部相位反转或末端短读阻断时，先尝试反相位窗口与最近锚点图邻居回溯，避免误早停
+        if not best and unvisited:
+            best = _pick_extension_candidate(
+                buf, cur_node, cur_pos, subG, ordered_reads, read_pos_map, unvisited,
+                read_cache, is_circular_prior, direction, k_lookahead, absorbed_reads,
+                allow_opposite_lookahead=True,
+            )
+        if not best and unvisited and subG is not None:
+            checked = 0
+            for anchor in reversed(frontier):
+                if anchor in dead_backtrack or anchor == cur_node:
+                    continue
+                dead_backtrack.add(anchor)
+                checked += 1
+                a_pos = read_pos_map.get(anchor, 0)
+                best = _pick_extension_candidate(
+                    buf, anchor, a_pos, subG, ordered_reads, read_pos_map, unvisited,
+                    read_cache, is_circular_prior, direction, 0, absorbed_reads,
+                    allow_opposite_lookahead=False,
+                )
+                if best or checked >= 5:
+                    break
         if not best:
             break
         cand_r, ext, _ovlp = best
         exts.append(ext)
-        buf = (buf + ext)[-4000:]
+        buf = (buf + ext)[-buf_cap:]
         unvisited.discard(cand_r)
         used_in_contig.append(cand_r)
+        frontier.append(cand_r)
         cur_node = cand_r
     return exts
 
@@ -412,13 +454,13 @@ def build_manifold_backbones(node_list, angles_dict, subG, read_store, is_circul
         absorbed_reads = []
         is_closed = False
 
-        tail_buf = seed_seq[-4000:] if len(seed_seq) > 4000 else seed_seq
+        tail_buf = seed_seq[-8000:] if len(seed_seq) > 8000 else seed_seq
         fwd_exts = _extend_direction(
             seed_r, tail_buf, subG, ordered_reads, read_pos_map, unvisited,
             read_cache, is_circular_prior, 1, k_lookahead, used_in_contig, absorbed_reads,
         )
 
-        head_buf = reverse_complement(seed_seq[:4000] if len(seed_seq) > 4000 else seed_seq)
+        head_buf = reverse_complement(seed_seq[:8000] if len(seed_seq) > 8000 else seed_seq)
         bwd_exts = _extend_direction(
             seed_r, head_buf, subG, ordered_reads, read_pos_map, unvisited,
             read_cache, is_circular_prior, -1, k_lookahead, used_in_contig, absorbed_reads,

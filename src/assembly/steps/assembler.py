@@ -262,7 +262,7 @@ class AssemblerStep(BaseAssemblyStep):
         """根据平台与参数构建 NGCS CLI 命令行参数列表。"""
         mode = params.get("mode")
         if not mode or mode not in _VALID_MODES:
-            mode = "metagenome" if sample_type in ("PHAGE", "VIRUS", "METAGENOME") else "isolate"
+            mode = "metagenome" if sample_type == "METAGENOME" else "isolate"
 
         is_hybrid = (tech == "HYBRID") or (mode == "hybrid") or (bool(active_lr) and bool(active_r1))
         is_long_read = (not is_hybrid) and (tech in ("NANOPORE", "PACBIO_HIFI") or not active_r2)

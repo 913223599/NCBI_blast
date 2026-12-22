@@ -132,7 +132,12 @@ def _find_host_read_ids_minimap2(
     preset: str,
     threads: int,
     min_host_cov: float,
-) -> Optional[Set[str]]:
+    min_host_identity: float = 0.90,
+) -> Optional[Tuple[Set[str], Set[str]]]:
+    """调用 minimap2 检索宿主命中读段，返回 (strict_ids, moderate_ids)。
+
+    strict 要求高覆盖且高一致以保护前噬菌体边界；moderate 供双端一致性交叉校验。
+    """
     if os.name == "nt":
         cmd = [
             "wsl",
@@ -157,7 +162,10 @@ def _find_host_read_ids_minimap2(
             *[str(p) for p in read_files],
         ]
 
-    host_ids: Set[str] = set()
+    mod_cov = max(0.65, min_host_cov - 0.15)
+    mod_identity = max(0.80, min_host_identity - 0.05)
+    strict_ids: Set[str] = set()
+    moderate_ids: Set[str] = set()
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -165,6 +173,7 @@ def _find_host_read_ids_minimap2(
         text=True,
         encoding="utf-8",
         errors="ignore",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert proc.stdout is not None
     for line in proc.stdout:
@@ -175,14 +184,42 @@ def _find_host_read_ids_minimap2(
             qlen = max(1, int(parts[1]))
             qstart = int(parts[2])
             qend = int(parts[3])
+            nmatch = int(parts[9])
+            alnlen = max(1, int(parts[10]))
         except ValueError:
             continue
-        if (qend - qstart) / qlen >= min_host_cov:
-            host_ids.add(_normalize_read_base_id(parts[0]))
+        cov = (qend - qstart) / qlen
+        identity = nmatch / alnlen
+        rid = _normalize_read_base_id(parts[0])
+        if cov >= min_host_cov and identity >= min_host_identity:
+            strict_ids.add(rid)
+            moderate_ids.add(rid)
+        elif cov >= mod_cov and identity >= mod_identity:
+            moderate_ids.add(rid)
     ret = proc.wait()
     if ret != 0:
         return None
-    return host_ids
+    return strict_ids, moderate_ids
+
+
+def _kmer_hit_ratio(seq: str, host_kmers: Set[str], kmer_size: int) -> float:
+    if not host_kmers or len(seq) < kmer_size:
+        return 0.0
+    upper_seq = seq.upper()
+    total_windows = len(upper_seq) - kmer_size + 1
+    step = 1 if total_windows <= 200 else max(1, total_windows // 200)
+    sampled = 0
+    hits = 0
+    for i in range(0, total_windows, step):
+        sub = upper_seq[i : i + kmer_size]
+        if "N" in sub:
+            continue
+        sampled += 1
+        if _canonical_kmer(sub) in host_kmers:
+            hits += 1
+    if sampled == 0:
+        return 0.0
+    return hits / sampled
 
 
 def _filter_paired_fastq_by_ids(
@@ -190,10 +227,12 @@ def _filter_paired_fastq_by_ids(
     r2: Path,
     out_r1: Path,
     out_r2: Path,
-    host_ids: Optional[Set[str]],
+    host_r1_hits: Optional[Tuple[Set[str], Set[str]]],
+    host_r2_hits: Optional[Tuple[Set[str], Set[str]]],
     host_kmers: Optional[Set[str]],
     kmer_size: int,
     kmer_threshold: float,
+    paired_kmer_threshold: float = 0.50,
 ) -> Tuple[int, int, int]:
     total = 0
     removed = 0
@@ -201,15 +240,21 @@ def _filter_paired_fastq_by_ids(
     with _open_fastq_writer(out_r1) as w1, _open_fastq_writer(out_r2) as w2:
         for rec1, rec2 in zip(iter_fastq_records(r1), iter_fastq_records(r2)):
             total += 1
-            if host_ids is not None:
-                is_host = (
-                    _normalize_read_base_id(rec1[0]) in host_ids
-                    or _normalize_read_base_id(rec2[0]) in host_ids
-                )
+            if host_r1_hits is not None and host_r2_hits is not None:
+                id1 = _normalize_read_base_id(rec1[0])
+                id2 = _normalize_read_base_id(rec2[0])
+                r1_strict, r1_mod = host_r1_hits
+                r2_strict, r2_mod = host_r2_hits
+                # 仅在单端高一致高覆盖命中或双端同时命中宿主时剔除，保护前噬菌体同源区
+                is_host = (id1 in r1_strict) or (id2 in r2_strict) or (id1 in r1_mod and id2 in r2_mod)
             else:
                 assert host_kmers is not None
-                is_host = _is_host_by_kmer(rec1[1], host_kmers, kmer_size, kmer_threshold) or _is_host_by_kmer(
-                    rec2[1], host_kmers, kmer_size, kmer_threshold
+                ratio1 = _kmer_hit_ratio(rec1[1], host_kmers, kmer_size)
+                ratio2 = _kmer_hit_ratio(rec2[1], host_kmers, kmer_size)
+                is_host = (
+                    ratio1 >= kmer_threshold
+                    or ratio2 >= kmer_threshold
+                    or (ratio1 >= paired_kmer_threshold and ratio2 >= paired_kmer_threshold)
                 )
             if is_host:
                 removed += 1
@@ -256,11 +301,12 @@ def dehost_reads(
     *,
     threads: int = 0,
     kmer_size: int = 21,
-    host_kmer_threshold: float = 0.35,
-    min_host_cov: float = 0.5,
+    host_kmer_threshold: float = 0.85,
+    min_host_cov: float = 0.85,
+    min_host_identity: float = 0.90,
     prefer_minimap2: bool = True,
 ) -> Dict[str, Any]:
-    """过滤比对至宿主参考基因组的污染读段（PE 保持严格成对过滤）。"""
+    """过滤比对至宿主参考基因组的污染读段（PE 保持严格成对过滤，收紧阈值保护前噬菌体同源区）。"""
     if not host_fasta.is_file() or host_fasta.stat().st_size == 0:
         raise FileNotFoundError(f"宿主参考基因组 FASTA 不存在或为空: {host_fasta}")
 
@@ -268,20 +314,31 @@ def dehost_reads(
     safe_threads = get_safe_cpu_budget(requested=threads, reserve_cores=2)
     use_mm2 = bool(prefer_minimap2 and _check_minimap2_available())
 
-    host_ids_sr: Optional[Set[str]] = None
-    host_ids_lr: Optional[Set[str]] = None
+    host_r1_hits: Optional[Tuple[Set[str], Set[str]]] = None
+    host_r2_hits: Optional[Tuple[Set[str], Set[str]]] = None
+    host_lr_hits: Optional[Tuple[Set[str], Set[str]]] = None
     host_kmers: Optional[Set[str]] = None
     method = "kmer_builtin"
 
     if use_mm2:
-        sr_inputs = [p for p in (r1, r2) if p is not None and p.is_file()]
-        if sr_inputs:
-            host_ids_sr = _find_host_read_ids_minimap2(host_fasta, sr_inputs, "sr", safe_threads, min_host_cov)
-        if long_reads is not None and long_reads.is_file():
-            host_ids_lr = _find_host_read_ids_minimap2(
-                host_fasta, [long_reads], "map-ont", safe_threads, min_host_cov
+        has_r1 = r1.is_file()
+        has_r2 = r2 is not None and r2.is_file()
+        has_lr = long_reads is not None and long_reads.is_file()
+        if has_r1:
+            host_r1_hits = _find_host_read_ids_minimap2(
+                host_fasta, [r1], "sr", safe_threads, min_host_cov, min_host_identity
             )
-        if (sr_inputs and host_ids_sr is not None) or (long_reads and host_ids_lr is not None):
+        if has_r2 and r2 is not None:
+            host_r2_hits = _find_host_read_ids_minimap2(
+                host_fasta, [r2], "sr", safe_threads, min_host_cov, min_host_identity
+            )
+        if has_lr and long_reads is not None:
+            host_lr_hits = _find_host_read_ids_minimap2(
+                host_fasta, [long_reads], "map-ont", safe_threads, min_host_cov, min_host_identity
+            )
+        sr_ok = (not has_r1 or host_r1_hits is not None) and (not has_r2 or host_r2_hits is not None)
+        lr_ok = not has_lr or host_lr_hits is not None
+        if (has_r1 or has_r2 or has_lr) and sr_ok and lr_ok:
             method = "minimap2"
         else:
             use_mm2 = False
@@ -300,7 +357,15 @@ def dehost_reads(
         dst_r1 = out_dir / f"dehosted_{r1.name}"
         dst_r2 = out_dir / f"dehosted_{r2.name}"
         t, rem, ret = _filter_paired_fastq_by_ids(
-            r1, r2, dst_r1, dst_r2, host_ids_sr, host_kmers, kmer_size, host_kmer_threshold
+            r1,
+            r2,
+            dst_r1,
+            dst_r2,
+            host_r1_hits if use_mm2 else None,
+            host_r2_hits if use_mm2 else None,
+            host_kmers,
+            kmer_size,
+            host_kmer_threshold,
         )
         total_reads += t
         removed_reads += rem
@@ -308,8 +373,9 @@ def dehost_reads(
         out_r1, out_r2 = str(dst_r1), str(dst_r2)
     elif r1.is_file():
         dst_r1 = out_dir / f"dehosted_{r1.name}"
+        r1_strict_ids = host_r1_hits[0] if (use_mm2 and host_r1_hits is not None) else None
         t, rem, ret = _filter_single_fastq_by_ids(
-            r1, dst_r1, host_ids_sr, host_kmers, kmer_size, host_kmer_threshold
+            r1, dst_r1, r1_strict_ids, host_kmers, kmer_size, host_kmer_threshold
         )
         total_reads += t
         removed_reads += rem
@@ -318,8 +384,9 @@ def dehost_reads(
 
     if long_reads is not None and long_reads.is_file():
         dst_lr = out_dir / f"dehosted_{long_reads.name}"
+        lr_strict_ids = host_lr_hits[0] if (use_mm2 and host_lr_hits is not None) else None
         t, rem, ret = _filter_single_fastq_by_ids(
-            long_reads, dst_lr, host_ids_lr, host_kmers, kmer_size, host_kmer_threshold
+            long_reads, dst_lr, lr_strict_ids, host_kmers, kmer_size, host_kmer_threshold
         )
         total_reads += t
         removed_reads += rem
@@ -327,6 +394,18 @@ def dehost_reads(
         out_lr = str(dst_lr)
 
     host_ratio = round((removed_reads / max(1, total_reads)) * 100.0, 2)
+    logger.info(
+        "去宿主过滤完成 (method=%s, min_cov=%.2f, min_id=%.2f, kmer_thr=%.2f): "
+        "输入 %d -> 剔除宿主 %d (%.2f%%), 保留 %d",
+        method,
+        min_host_cov,
+        min_host_identity,
+        host_kmer_threshold,
+        total_reads,
+        removed_reads,
+        host_ratio,
+        retained_reads,
+    )
     return {
         "enabled": True,
         "method": method,
@@ -355,6 +434,112 @@ def _count_fastq_bases(files: List[Path]) -> Tuple[int, int]:
     return reads, bases
 
 
+_BASE_TO_2BIT = {"A": 0, "C": 1, "G": 2, "T": 3}
+
+
+def _estimate_genome_size_by_kmers(
+    read_files: List[Path],
+    *,
+    max_reads: int = 200_000,
+    kmer_size: int = 21,
+    min_bp: int = 20_000,
+    max_bp: int = 500_000,
+    fallback_bp: int = 50_000,
+    max_tracked_kmers: int = 400_000,
+) -> Tuple[int, str]:
+    """基于前 20 万条读段的快速 canonical k-mer 确定性哈希抽样估算基因组大小。"""
+    valid_files = [p for p in read_files if p is not None and p.is_file()]
+    if not valid_files:
+        return fallback_bp, "fallback_default"
+
+    mask = (1 << (2 * kmer_size)) - 1
+    shift = 2 * (kmer_size - 1)
+    # 固定 1/8 哈希抽样保证不同读段重叠处采样一致且大幅控制内存
+    sample_mod = 8
+    counts: Dict[int, int] = {}
+    seen_reads = 0
+
+    for fpath in valid_files:
+        if seen_reads >= max_reads:
+            break
+        for _hdr, seq, _plus, _qual in iter_fastq_records(fpath):
+            seen_reads += 1
+            upper = seq.upper()
+            n = len(upper)
+            if n >= kmer_size:
+                fwd = 0
+                rev = 0
+                run = 0
+                for ch in upper:
+                    code = _BASE_TO_2BIT.get(ch)
+                    if code is None:
+                        fwd = 0
+                        rev = 0
+                        run = 0
+                        continue
+                    fwd = ((fwd << 2) | code) & mask
+                    rev = (rev >> 2) | ((3 - code) << shift)
+                    run += 1
+                    if run >= kmer_size:
+                        canon = fwd if fwd <= rev else rev
+                        h = ((canon * 0x9E3779B97F4A7C15) >> 32) & 0xFFFFFFFF
+                        if (h & (sample_mod - 1)) == 0:
+                            prev = counts.get(canon, 0)
+                            if prev > 0 or len(counts) < max_tracked_kmers:
+                                counts[canon] = prev + 1
+            if seen_reads >= max_reads:
+                break
+
+    if not counts:
+        return fallback_bp, "fallback_default"
+
+    solid_unique = sum(1 for c in counts.values() if c >= 2)
+    unique_count = solid_unique if solid_unique >= 50 else len(counts)
+    if unique_count < 20:
+        return fallback_bp, "fallback_default"
+
+    est_bp = int(unique_count * sample_mod)
+    clamped_bp = max(min_bp, min(max_bp, est_bp))
+    return clamped_bp, "kmer_estimated"
+
+
+def _downsample_single_stream(
+    src: Path,
+    dst: Path,
+    keep_ratio: float,
+    rng: random.Random,
+) -> Tuple[int, int]:
+    out_reads = 0
+    out_bases = 0
+    with _open_fastq_writer(dst) as wf:
+        for rec in iter_fastq_records(src):
+            if rng.random() <= keep_ratio:
+                _write_fastq_record(wf, *rec)
+                out_reads += 1
+                out_bases += len(rec[1])
+    return out_reads, out_bases
+
+
+def _downsample_paired_stream(
+    r1: Path,
+    r2: Path,
+    dst_r1: Path,
+    dst_r2: Path,
+    keep_ratio: float,
+    rng: random.Random,
+) -> Tuple[int, int]:
+    out_reads = 0
+    out_bases = 0
+    with _open_fastq_writer(dst_r1) as w1, _open_fastq_writer(dst_r2) as w2:
+        for rec1, rec2 in zip(iter_fastq_records(r1), iter_fastq_records(r2)):
+            if rng.random() <= keep_ratio:
+                _write_fastq_record(w1, *rec1)
+                _write_fastq_record(w2, *rec2)
+                out_reads += 1
+                out_bases += len(rec1[1]) + len(rec2[1])
+    return out_reads, out_bases
+
+
 def downsample_reads_if_needed(
     r1: Path,
     r2: Optional[Path],
@@ -362,92 +547,117 @@ def downsample_reads_if_needed(
     out_dir: Path,
     *,
     target_depth: float = 300.0,
-    estimated_genome_bp: int = 50_000,
+    estimated_genome_bp: Optional[int] = None,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """当测序估算深度高于 target_depth (默认 300x) 时执行流式确定性同步下采样。"""
+    """按 SR/LR 独立估算深度并在超过 target_depth (默认 300x) 时执行流式确定性同步下采样。"""
     safe_target = max(10.0, float(target_depth))
-    safe_genome_bp = max(1000, int(estimated_genome_bp)) if estimated_genome_bp != 50 else 50
-
     sr_files = [p for p in (r1, r2) if p is not None and p.is_file()]
-    in_reads, in_bases = _count_fastq_bases(sr_files)
-    lr_reads, lr_bases = _count_fastq_bases([long_reads]) if long_reads and long_reads.is_file() else (0, 0)
+    has_lr = long_reads is not None and long_reads.is_file()
 
-    total_bases = in_bases + lr_bases
-    total_reads = in_reads + lr_reads
+    if estimated_genome_bp is not None and int(estimated_genome_bp) > 0:
+        safe_genome_bp = int(estimated_genome_bp)
+        genome_size_source = "explicit"
+    else:
+        sample_inputs = sr_files + ([long_reads] if has_lr and long_reads is not None else [])
+        safe_genome_bp, genome_size_source = _estimate_genome_size_by_kmers(sample_inputs)
+
+    sr_reads, sr_bases = _count_fastq_bases(sr_files)
+    lr_reads, lr_bases = _count_fastq_bases([long_reads]) if has_lr and long_reads is not None else (0, 0)
+
+    sr_depth_before = round(sr_bases / max(1, safe_genome_bp), 2)
+    lr_depth_before = round(lr_bases / max(1, safe_genome_bp), 2)
+    total_reads = sr_reads + lr_reads
+    total_bases = sr_bases + lr_bases
     est_depth_before = round(total_bases / max(1, safe_genome_bp), 2)
 
-    if est_depth_before <= safe_target or total_reads == 0:
-        return {
-            "enabled": True,
-            "triggered": False,
-            "target_depth": safe_target,
-            "estimated_genome_bp": safe_genome_bp,
-            "estimated_depth_before": est_depth_before,
-            "estimated_depth_after": est_depth_before,
-            "keep_ratio": 1.0,
-            "input_reads": total_reads,
-            "output_reads": total_reads,
-            "r1": str(r1),
-            "r2": str(r2) if r2 else None,
-            "long_reads": str(long_reads) if long_reads else None,
-        }
+    sr_triggered = bool(sr_files and sr_bases > 0 and sr_depth_before > safe_target)
+    lr_triggered = bool(has_lr and lr_bases > 0 and lr_depth_before > safe_target)
+    sr_keep_ratio = min(1.0, safe_target / max(1e-6, sr_depth_before)) if sr_triggered else 1.0
+    lr_keep_ratio = min(1.0, safe_target / max(1e-6, lr_depth_before)) if lr_triggered else 1.0
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    keep_ratio = min(1.0, safe_target / max(1e-6, est_depth_before))
-    rng = random.Random(seed)
-
-    out_reads = 0
-    out_bases = 0
+    triggered = sr_triggered or lr_triggered
     out_r1 = str(r1)
     out_r2: Optional[str] = str(r2) if r2 else None
     out_lr: Optional[str] = str(long_reads) if long_reads else None
+    sr_out_reads, sr_out_bases = sr_reads, sr_bases
+    lr_out_reads, lr_out_bases = lr_reads, lr_bases
 
-    if r1.is_file() and r2 is not None and r2.is_file():
-        dst_r1 = out_dir / f"ds_{r1.name}"
-        dst_r2 = out_dir / f"ds_{r2.name}"
-        with _open_fastq_writer(dst_r1) as w1, _open_fastq_writer(dst_r2) as w2:
-            for rec1, rec2 in zip(iter_fastq_records(r1), iter_fastq_records(r2)):
-                if rng.random() <= keep_ratio:
-                    _write_fastq_record(w1, *rec1)
-                    _write_fastq_record(w2, *rec2)
-                    out_reads += 1
-                    out_bases += len(rec1[1]) + len(rec2[1])
-        out_r1, out_r2 = str(dst_r1), str(dst_r2)
-    elif r1.is_file():
-        dst_r1 = out_dir / f"ds_{r1.name}"
-        with _open_fastq_writer(dst_r1) as w1:
-            for rec1 in iter_fastq_records(r1):
-                if rng.random() <= keep_ratio:
-                    _write_fastq_record(w1, *rec1)
-                    out_reads += 1
-                    out_bases += len(rec1[1])
-        out_r1 = str(dst_r1)
+    if triggered:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if sr_triggered:
+            rng_sr = random.Random(seed)
+            if r1.is_file() and r2 is not None and r2.is_file():
+                dst_r1 = out_dir / f"ds_{r1.name}"
+                dst_r2 = out_dir / f"ds_{r2.name}"
+                sr_out_reads, sr_out_bases = _downsample_paired_stream(
+                    r1, r2, dst_r1, dst_r2, sr_keep_ratio, rng_sr
+                )
+                out_r1, out_r2 = str(dst_r1), str(dst_r2)
+            elif r1.is_file():
+                dst_r1 = out_dir / f"ds_{r1.name}"
+                sr_out_reads, sr_out_bases = _downsample_single_stream(
+                    r1, dst_r1, sr_keep_ratio, rng_sr
+                )
+                out_r1 = str(dst_r1)
 
-    if long_reads is not None and long_reads.is_file():
-        dst_lr = out_dir / f"ds_{long_reads.name}"
-        with _open_fastq_writer(dst_lr) as wlr:
-            for rec in iter_fastq_records(long_reads):
-                if rng.random() <= keep_ratio:
-                    _write_fastq_record(wlr, *rec)
-                    out_reads += 1
-                    out_bases += len(rec[1])
-        out_lr = str(dst_lr)
+        if lr_triggered and long_reads is not None and long_reads.is_file():
+            rng_lr = random.Random(seed + 1)
+            dst_lr = out_dir / f"ds_{long_reads.name}"
+            lr_out_reads, lr_out_bases = _downsample_single_stream(
+                long_reads, dst_lr, lr_keep_ratio, rng_lr
+            )
+            out_lr = str(dst_lr)
 
+    sr_depth_after = round(sr_out_bases / max(1, safe_genome_bp), 2)
+    lr_depth_after = round(lr_out_bases / max(1, safe_genome_bp), 2)
+    out_reads = sr_out_reads + lr_out_reads
+    out_bases = sr_out_bases + lr_out_bases
     est_depth_after = round(out_bases / max(1, safe_genome_bp), 2)
+
+    if sr_triggered and not lr_triggered:
+        overall_keep_ratio = round(sr_keep_ratio, 4)
+    elif lr_triggered and not sr_triggered:
+        overall_keep_ratio = round(lr_keep_ratio, 4)
+    elif total_bases > 0:
+        overall_keep_ratio = round(out_bases / total_bases, 4)
+    else:
+        overall_keep_ratio = 1.0
+
     return {
         "enabled": True,
-        "triggered": True,
+        "triggered": triggered,
         "target_depth": safe_target,
         "estimated_genome_bp": safe_genome_bp,
+        "genome_size_source": genome_size_source,
         "estimated_depth_before": est_depth_before,
         "estimated_depth_after": est_depth_after,
-        "keep_ratio": round(keep_ratio, 4),
+        "keep_ratio": overall_keep_ratio,
         "input_reads": total_reads,
         "output_reads": out_reads,
         "r1": out_r1,
         "r2": out_r2,
         "long_reads": out_lr,
+        "sr": {
+            "triggered": sr_triggered,
+            "reads": sr_reads,
+            "output_reads": sr_out_reads,
+            "bases": sr_bases,
+            "output_bases": sr_out_bases,
+            "estimated_depth_before": sr_depth_before,
+            "estimated_depth_after": sr_depth_after,
+            "keep_ratio": round(sr_keep_ratio, 4),
+        },
+        "lr": {
+            "triggered": lr_triggered,
+            "reads": lr_reads,
+            "output_reads": lr_out_reads,
+            "bases": lr_bases,
+            "output_bases": lr_out_bases,
+            "estimated_depth_before": lr_depth_before,
+            "estimated_depth_after": lr_depth_after,
+            "keep_ratio": round(lr_keep_ratio, 4),
+        },
     }
 
 
@@ -461,7 +671,7 @@ def run_phage_preprocess(
     host_fasta: Optional[Path] = None,
     enable_depth_downsample: bool = False,
     target_depth: float = 300.0,
-    estimated_genome_bp: int = 50_000,
+    estimated_genome_bp: Optional[int] = None,
     threads: int = 0,
     prefer_minimap2: bool = True,
 ) -> Dict[str, Any]:

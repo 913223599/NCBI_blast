@@ -42,8 +42,10 @@
 #include <vector>
 
 #include "compact_dbg_v2.hpp"
+#include "read_ec_merger.hpp"
 #include "read_path_index.hpp"
 #include "path_expander_phasing.hpp"
+#include "contig_polisher.hpp"
 
 using namespace ngcs_v2;
 namespace fs = std::filesystem;
@@ -911,11 +913,20 @@ void test_12_packed_pool_and_bloom_filter() {
             "acgtACGTacgtACGTa",
             "c"
         };
+        auto to_upper_str = [](const std::string& s) {
+            std::string u = s;
+            for (char& c : u) {
+                if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+            }
+            return u;
+        };
         {
             std::ofstream f1(fq1), f2(fq2);
             for (size_t i = 0; i < seq1s.size(); ++i) {
-                f1 << "@p" << i << "/1\n" << seq1s[i] << "\n+\n" << std::string(seq1s[i].size(), 'I') << "\n";
-                f2 << "@p" << i << "/2\n" << seq2s[i] << "\n+\n" << std::string(seq2s[i].size(), 'I') << "\n";
+                std::string q1(seq1s[i].size(), 'I'); // Q40 -> tier 3
+                std::string q2(seq2s[i].size(), '!'); // Q0  -> tier 1
+                f1 << "@p" << i << "/1\n" << seq1s[i] << "\n+\n" << q1 << "\n";
+                f2 << "@p" << i << "/2\n" << seq2s[i] << "\n+\n" << q2 << "\n";
             }
         }
         ReadPairPool pool = ReadPairPool::try_load(fq1, fq2);
@@ -925,9 +936,18 @@ void test_12_packed_pool_and_bloom_filter() {
         size_t expect_bases = 0;
         for (size_t i = 0; i < seq1s.size(); ++i) {
             expect_bases += seq1s[i].size() + seq2s[i].size();
-            assert(pool.get_r1(i) == seq1s[i]);
-            assert(pool.get_r2(i) == seq2s[i]);
+            assert(pool.get_r1(i) == to_upper_str(seq1s[i]));
+            assert(pool.get_r2(i) == to_upper_str(seq2s[i]));
         }
+        // Check 4-bit quality tiers: r1[0] 'A' Q40 -> tier 3, 'N' -> tier 0; r2[0] 't' Q0 -> tier 1
+        assert(pool.qual_tier_at(0) == 3u);
+        assert(pool.qual_tier_at(4) == 0u);
+        assert(pool.base_2bit_at(4) == 0xFFu);
+        assert(pool.qual_tier_at(pool.base_offsets[1]) == 1u);
+        // Check in-place update
+        pool.set_base_2bit_at(0, 2u, 2u);
+        assert(pool.base_2bit_at(0) == 2u);
+        assert(pool.qual_tier_at(0) == 2u);
         assert(pool.total_bases == expect_bases);
         // 超过 max_total_bases 必须回退 loaded=false
         ReadPairPool small_pool = ReadPairPool::try_load(fq1, fq2, 0, expect_bases - 1);
@@ -2225,6 +2245,870 @@ void test_25_exspander_single_copy_and_unbalanced_haplotype_guard() {
     std::cout << "  PASS (single-copy ownership, stitching & zero-switch unbalanced phasing)\n";
 }
 
+// TEST 26: Bloom 1x histogram count subtracts promoted unique k-mers
+void test_26_bloom_1x_histogram_subtraction() {
+    std::cout << "[TEST 26] Bloom 1x histogram subtraction...\n";
+    std::mt19937_64 rng(26026);
+    std::string ref = make_random_dna(12000, rng);
+    std::string r1p = TMP_DIR + "/t26_r1.fq";
+    std::string r2p = TMP_DIR + "/t26_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        // Clean high-coverage reads (near-zero errors): bins[1] must stay far below total unique k-mers
+        simulate_pe_reads(ref, false, 25.0, 150, 350.0, 30.0, 0.0, rng, f1, f2, "t26", id);
+    }
+
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+    CanonicalKmerTable<uint64_t> tbl(31, 4, 4096, 16ULL * 1024 * 1024);
+    tbl.ingest_pool(pool);
+    auto hist = tbl.build_histogram();
+    uint64_t total_tbl = tbl.total_entries();
+    std::cout << "  total_tbl=" << total_tbl << " bins[1]=" << hist.bins[1] << "\n";
+    assert(total_tbl > 5000u);
+    assert(hist.bins[1] < total_tbl / 2u);
+    std::cout << "  PASS (no phantom 1x genome-sized error peak)\n";
+}
+
+// TEST 27: pop_bubbles converts k-mer cov to physical depth at k=119
+void test_27_pop_bubbles_physical_depth_k119() {
+    std::cout << "[TEST 27] pop_bubbles physical depth conversion (k=119)...\n";
+    std::mt19937_64 rng(27027);
+    const int K = 119;
+    std::string left = make_random_dna(400, rng);
+    std::string right = make_random_dna(400, rng);
+    std::string mid_a = make_random_dna(120, rng);
+    std::string mid_b = mid_a;
+    mid_b[60] = (mid_a[60] == 'A') ? 'C' : 'A'; // single SNP
+
+    std::string u_a = left.substr(left.size() - (K - 1)) + mid_a + right.substr(0, K - 1);
+    std::string u_b = left.substr(left.size() - (K - 1)) + mid_b + right.substr(0, K - 1);
+
+    BidirectedUnitigGraph g(K);
+    std::vector<Unitig> units;
+    units.push_back(Unitig{0, left, 8.5, false, true});
+    units.push_back(Unitig{1, u_a, 8.5, false, true});   // ~40x physical at k=119, L=150
+    units.push_back(Unitig{2, u_b, 3.2, false, true});   // ~15x physical at k=119, L=150 (k-mer cov <= 3.5!)
+    units.push_back(Unitig{3, right, 8.5, false, true});
+    g.build_from_unitigs(std::move(units));
+
+    size_t popped_phys = g.pop_bubbles("metagenome", /*post_pe=*/true, /*mean_read_len=*/150.0);
+    std::cout << "  popped_with_phys_depth=" << popped_phys << " branch_b_active=" << g.nodes[2].active << "\n";
+    assert(popped_phys == 0u);
+    assert(g.nodes[2].active);
+    std::cout << "  PASS (15x substrain k=119 SNP bubble preserved via physical depth)\n";
+}
+
+// TEST 28: DeadEndLocalAssembler self-circularization & negative-gap overlap closure
+void test_28_deadend_self_loop_and_negative_overlap() {
+    std::cout << "[TEST 28] DeadEndLocalAssembler self-loop & negative-gap overlap...\n";
+    std::mt19937_64 rng(28028);
+    // Construct a 6 kb plasmid with a 40 bp exact end-overlap (representing k=119 split with -40 gap)
+    std::string core = make_random_dna(6000, rng);
+    std::string seq_ov = core + core.substr(0, 40);
+    std::string r1p = TMP_DIR + "/t28_r1.fq";
+    std::string r2p = TMP_DIR + "/t28_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(core, true, 40.0, 150, 350.0, 30.0, 0.0, rng, f1, f2, "t28", id);
+    }
+
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+    BidirectedUnitigGraph g(77);
+    std::vector<Unitig> units;
+    units.push_back(Unitig{0, seq_ov, 35.0, false, true});
+    g.build_from_unitigs(std::move(units));
+
+    ReadPathStore rps;
+    rps.build(g, r1p, r2p, 0, 4, &pool);
+    size_t br = DeadEndLocalAssembler::bridge_dead_ends(g, rps, &pool, 4, "isolate");
+    auto us = g.collect_active_unitigs();
+    std::cout << "  bridges=" << br << " active=" << us.size()
+              << " len=" << (us.empty() ? 0 : us[0].seq.size())
+              << " circ=" << (us.empty() ? 0 : (us[0].is_circular ? 1 : 0)) << "\n";
+    assert(us.size() == 1u);
+    assert(us[0].is_circular);
+    assert(us[0].seq.size() == core.size());
+    std::cout << "  PASS (single-contig negative-overlap self-circularized cleanly)\n";
+}
+
+// TEST 29: verify_and_close_circular_contigs widx non-overlapping index + direct-span rescue
+void test_29_circularizer_overlap_and_high_depth_cap() {
+    std::cout << "[TEST 29] Circularizer widx overlap guard & high-depth cap...\n";
+    std::mt19937_64 rng(29029);
+    std::string core = make_random_dna(10000, rng);
+    // Simulate a 300 bp terminal overlap (previously >180 bp blind spot and widx self-pollution!)
+    std::string seq = core + core.substr(0, 300);
+    std::string r1p = TMP_DIR + "/t29_r1.fq";
+    std::string r2p = TMP_DIR + "/t29_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(core, true, 40.0, 150, 350.0, 30.0, 0.0, rng, f1, f2, "t29", id);
+    }
+
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+    InsertDist ins;
+    ins.mu = 350.0;
+    ins.sigma = 30.0;
+    ins.p01 = 270.0;
+    ins.p99 = 430.0;
+
+    std::vector<Unitig> units;
+    units.push_back(Unitig{0, seq, 5800.0, false, true}); // mimic 27,000x phage k-mer depth (old min_req=580!)
+    size_t closed = verify_and_close_circular_contigs(units, 119, &pool, r1p, r2p, 0, 4, ins);
+    std::cout << "  closed=" << closed << " len=" << units[0].seq.size()
+              << " circ=" << (units[0].is_circular ? 1 : 0) << "\n";
+    assert(closed == 1u);
+    assert(units[0].is_circular);
+    assert(units[0].seq.size() == core.size());
+    std::cout << "  PASS (300bp overlap + ultra-high depth capped & closed without self-pollution)\n";
+}
+
+// TEST 30: uint512_kmer codec & shift_left_pair equivalence across all 4 types
+void test_30_uint512_and_shift_left_pair() {
+    std::cout << "[TEST 30] uint512_kmer codec & shift_left_pair equivalence...\n";
+    std::mt19937_64 rng(30030);
+    std::string dna = make_random_dna(400, rng, 0.55);
+
+    auto check_type = [&](auto tag, int k) {
+        using T = decltype(tag);
+        KmerCodec<T> codec(k);
+        T fwd = codec.zero();
+        T rc = codec.zero();
+        for (size_t i = 0; i + static_cast<size_t>(k) <= dna.size(); ++i) {
+            if (i == 0) {
+                assert(codec.encode(dna, 0, fwd));
+                rc = codec.rev_comp(fwd);
+            } else {
+                uint8_t nb = char_to_2bit(dna[i + static_cast<size_t>(k) - 1]);
+                codec.shift_left_pair(fwd, rc, nb);
+            }
+            T expect_fwd = codec.zero();
+            assert(codec.encode(dna, i, expect_fwd));
+            assert(fwd == expect_fwd);
+            assert(rc == codec.rev_comp(expect_fwd));
+        }
+    };
+    check_type(uint64_t{}, 25);
+    check_type(uint128_kmer{}, 55);
+    check_type(uint256_kmer{}, 119);
+    check_type(uint512_kmer{}, 215);
+    std::cout << "  PASS (uint64/128/256/512 shift_left_pair exact match up to k=215)\n";
+}
+
+// TEST 31: LightweightReadCorrector & PeOverlapMerger
+void test_31_read_ec_and_pe_overlap_merger() {
+    std::cout << "[TEST 31] LightweightReadCorrector & PeOverlapMerger...\n";
+    std::mt19937_64 rng(31031);
+    std::string ref = make_random_dna(6000, rng);
+    std::string r1p = TMP_DIR + "/t31_r1.fq";
+    std::string r2p = TMP_DIR + "/t31_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        // Short insert (220 bp) with 150 bp reads -> ~80 bp exact FR overlap
+        simulate_pe_reads(ref, true, 25.0, 150, 220.0, 10.0, 0.0, rng, f1, f2, "t31", id);
+        // Inject 10 reads with a single low-quality error base in middle
+        for (int i = 0; i < 10; ++i) {
+            size_t pos = 500 + static_cast<size_t>(i) * 100;
+            std::string s1 = ref.substr(pos, 150);
+            std::string q1(150, 'I');
+            s1[75] = mutate_base(s1[75], rng);
+            q1[75] = '%'; // Q4 -> tier 1
+            std::string s2 = rev_comp_str(ref.substr(pos + 70, 150));
+            std::string q2(150, 'I');
+            f1 << "@err" << i << "/1\n" << s1 << "\n+\n" << q1 << "\n";
+            f2 << "@err" << i << "/2\n" << s2 << "\n+\n" << q2 << "\n";
+        }
+    }
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+    auto ec = LightweightReadCorrector::correct_pool(pool, 4, 64ULL * 1024 * 1024, "isolate");
+    auto mr = PeOverlapMerger::merge_overlapping_pairs(pool, 4, 20, 0.015, 64ULL * 1024 * 1024);
+    std::cout << "  ec_fixed=" << ec.bases_corrected << " merged=" << mr.pairs_merged << "/" << mr.pairs_scanned << "\n";
+    assert(ec.bases_corrected >= 5u);
+    assert(mr.pairs_merged > mr.pairs_scanned / 2u);
+    std::string dec;
+    mr.decode_into(0, dec);
+    assert(dec.size() >= 180u && dec.size() <= 280u);
+    std::cout << "  PASS (low-qual errors fixed & FR pairs merged non-destructively)\n";
+}
+
+// TEST 32: pop_superbubbles handles direct-edge indel bubble & preserves paralogs
+void test_32_pop_superbubbles_direct_edge() {
+    std::cout << "[TEST 32] pop_superbubbles direct-edge indel & paralog guard...\n";
+    std::mt19937_64 rng(32032);
+    const int K = 31;
+    const size_t ol = static_cast<size_t>(K - 1);
+    std::string src = make_random_dna(300, rng);
+    // In a real DBG, direct edge src -> dst implies dst starts with src's last (k-1) bases
+    std::string shared_ov = src.substr(src.size() - ol);
+    std::string dst = shared_ov + make_random_dna(300 - ol, rng);
+    // Direct edge src -> dst (0 mid node) and low-cov 1bp insertion branch src -> b -> dst
+    std::string mid = shared_ov + "A" + shared_ov;
+
+    BidirectedUnitigGraph g(K);
+    g.nodes.push_back(Unitig{0, src, 50.0, false, true});
+    g.nodes.push_back(Unitig{1, mid, 3.0, false, true});  // 3/50 = 6% error indel bubble
+    g.nodes.push_back(Unitig{2, dst, 50.0, false, true});
+    g.out_adj.assign(6, {});
+    g.add_edge({0, 0}, {2, 0});
+    g.add_edge({0, 0}, {1, 0});
+    g.add_edge({1, 0}, {2, 0});
+
+    size_t popped = g.pop_superbubbles("isolate", /*post_pe=*/true, 150.0);
+    std::cout << "  popped=" << popped << " mid_active=" << g.nodes[1].active << "\n";
+    assert(popped >= 1u);
+    assert(!g.nodes[1].active);
+    std::cout << "  PASS (direct-edge indel superbubble collapsed)\n";
+}
+
+// TEST 33: ExSpander verify_reverse_symmetry left-end failure keeps center & right trunk
+void test_33_exspander_independent_bwd_fwd_and_9bp_circular() {
+    std::cout << "[TEST 33] 9bp micro-overlap dual-verified circularization...\n";
+    std::mt19937_64 rng(33033);
+    std::string core = make_random_dna(10000, rng);
+    std::string seq = core + core.substr(0, 9); // mimic phage_025C 9 bp exact overlap!
+    std::string r1p = TMP_DIR + "/t33_r1.fq";
+    std::string r2p = TMP_DIR + "/t33_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(core, true, 40.0, 150, 350.0, 30.0, 0.0, rng, f1, f2, "t33", id);
+    }
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+    InsertDist ins;
+    ins.mu = 350.0;
+    ins.sigma = 30.0;
+    ins.p01 = 270.0;
+    ins.p99 = 430.0;
+
+    std::vector<Unitig> units;
+    units.push_back(Unitig{0, seq, 50.0, false, true});
+    size_t closed = verify_and_close_circular_contigs(units, 119, &pool, r1p, r2p, 0, 4, ins);
+    std::cout << "  closed=" << closed << " len=" << units[0].seq.size()
+              << " circ=" << (units[0].is_circular ? 1 : 0) << "\n";
+    assert(closed == 1u);
+    assert(units[0].is_circular);
+    assert(units[0].seq.size() == core.size());
+    std::cout << "  PASS (9bp micro-overlap closed cleanly with dual span+PE proof)\n";
+}
+
+// TEST 34: ContigPolisher corrects isolated SNP & keeps clean ref at 0 edits; write_gfa exports valid GFA v1
+void test_34_contig_polisher_and_write_gfa() {
+    std::cout << "[TEST 34] ContigPolisher & GFA v1 export...\n";
+    std::mt19937_64 rng(34034);
+    std::string truth = make_random_dna(5000, rng);
+    std::string r1p = TMP_DIR + "/t34_r1.fq";
+    std::string r2p = TMP_DIR + "/t34_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(truth, false, 30.0, 150, 350.0, 30.0, 0.0, rng, f1, f2, "t34", id);
+    }
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+
+    // 1) Clean contig: must produce 0 edits
+    std::vector<Unitig> clean_u = {Unitig{0, truth, 30.0, false, true}};
+    auto r_clean = ContigPolisher::polish_contigs(clean_u, pool, 4, 25);
+    assert(r_clean.snps_corrected == 0u);
+    assert(clean_u[0].seq == truth);
+
+    // 2) Inject 2 SNPs into contig: must restore truth exactly
+    std::string dirty = truth;
+    dirty[1500] = mutate_base(dirty[1500], rng);
+    dirty[3500] = mutate_base(dirty[3500], rng);
+    std::vector<Unitig> dirty_u = {Unitig{0, dirty, 30.0, false, true}};
+    auto r_dirty = ContigPolisher::polish_contigs(dirty_u, pool, 4, 25);
+    std::cout << "  clean_edits=" << r_clean.snps_corrected << " dirty_edits=" << r_dirty.snps_corrected << "\n";
+    assert(r_dirty.snps_corrected == 2u);
+    assert(dirty_u[0].seq == truth);
+
+    // 3) GFA v1 export check
+    BidirectedUnitigGraph g(31);
+    g.nodes.push_back(Unitig{0, truth.substr(0, 2000), 30.0, false, true});
+    g.nodes.push_back(Unitig{1, truth.substr(1970, 2000), 30.0, false, true});
+    g.out_adj.assign(4, {});
+    g.add_edge({0, 0}, {1, 0});
+    std::string gfa_p = TMP_DIR + "/t34.gfa";
+    assert(g.write_gfa(gfa_p, 150.0));
+    std::ifstream ifs(gfa_p);
+    std::string line;
+    int hs = 0, ss = 0, ls = 0;
+    while (std::getline(ifs, line)) {
+        if (line.rfind("H\tVN:Z:1.0", 0) == 0) hs++;
+        else if (line.rfind("S\t", 0) == 0) ss++;
+        else if (line.rfind("L\t", 0) == 0) ls++;
+    }
+    assert(hs == 1 && ss == 2 && ls == 1);
+    std::cout << "  PASS (0 false edits, 2/2 SNPs restored, GFA v1 valid)\n";
+}
+
+// TEST 35: Spectral valley + Poisson 3-sigma isolate cleanup at decayed k=119 preserves low-copy plasmid
+void test_35_high_depth_isolate_noise_cleanup() {
+    std::cout << "[TEST 35] Spectral valley isolate noise cleanup (decayed k=119)...\n";
+    std::mt19937_64 rng(35035);
+    BidirectedUnitigGraph g(119);
+    g.nodes.push_back(Unitig{0, make_random_dna(1000, rng), 80.0, false, true}); // main chr
+    g.nodes.push_back(Unitig{1, make_random_dna(2000, rng), 35.0, false, true}); // low-copy plasmid
+    g.nodes.push_back(Unitig{2, make_random_dna(300, rng), 10.0, false, true});  // isolated error island
+    g.out_adj.assign(6, {});
+
+    SnrEstimate snr;
+    snr.has_clear_valley = true;
+    snr.min_cov = 8u;
+    snr.valley = 20;
+    snr.main_peak = 75;
+    size_t removed = g.clean_spectral_valley_isolated_noise(snr, "isolate", 150.0);
+    std::cout << "  removed=" << removed
+              << " chr=" << g.nodes[0].active
+              << " plasmid=" << g.nodes[1].active
+              << " noise=" << g.nodes[2].active << "\n";
+    assert(removed == 1u);
+    assert(g.nodes[0].active);
+    assert(g.nodes[1].active);
+    assert(!g.nodes[2].active);
+    std::cout << "  PASS (error island removed; main chr and low-copy plasmid preserved)\n";
+}
+
+// TEST 36: Unified ov >= 0 (0 bp blunt, 3 bp, 9 bp) ML circularization & linear false-positive rejection
+void test_36_unified_ml_circularization_0_3_9_and_linear() {
+    std::cout << "[TEST 36] Unified ov>=0 ML circularization (0bp, 3bp, 9bp, linear reject)...\n";
+    InsertDist ins;
+    ins.mu = 350.0;
+    ins.sigma = 30.0;
+    ins.p01 = 270.0;
+    ins.p99 = 430.0;
+
+    for (size_t ov : {size_t(0u), size_t(3u), size_t(9u)}) {
+        std::mt19937_64 rng(36000 + ov);
+        std::string core = make_random_dna(10000, rng);
+        std::string seq = (ov == 0u) ? core : (core + core.substr(0, ov));
+        std::string r1p = TMP_DIR + "/t36_ov" + std::to_string(ov) + "_r1.fq";
+        std::string r2p = TMP_DIR + "/t36_ov" + std::to_string(ov) + "_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(core, true, 50.0, 150, 350.0, 30.0, 0.0, rng, f1, f2, "t36", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        std::vector<Unitig> units;
+        units.push_back(Unitig{0, seq, 50.0, false, true});
+        size_t closed = verify_and_close_circular_contigs(units, 119, &pool, r1p, r2p, 0, 4, ins);
+        std::cout << "  ov=" << ov << " closed=" << closed
+                  << " len=" << units[0].seq.size()
+                  << " expect=" << core.size()
+                  << " circ=" << (units[0].is_circular ? 1 : 0) << "\n";
+        assert(closed == 1u);
+        assert(units[0].is_circular);
+        assert(units[0].seq.size() == core.size());
+    }
+
+    // Linear negative control (no wrap-around reads or outward FR pairs)
+    {
+        std::mt19937_64 rng(36999);
+        std::string lin = make_random_dna(10000, rng);
+        std::string r1p = TMP_DIR + "/t36_lin_r1.fq";
+        std::string r2p = TMP_DIR + "/t36_lin_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(lin, false, 50.0, 150, 350.0, 30.0, 0.0, rng, f1, f2, "t36l", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        std::vector<Unitig> units;
+        units.push_back(Unitig{0, lin, 50.0, false, true});
+        size_t closed = verify_and_close_circular_contigs(units, 119, &pool, r1p, r2p, 0, 4, ins);
+        std::cout << "  linear closed=" << closed << " circ=" << (units[0].is_circular ? 1 : 0) << "\n";
+        assert(closed == 0u);
+        assert(!units[0].is_circular);
+        assert(units[0].seq.size() == lin.size());
+    }
+
+    // Subcase A: 9-G homopolymer junction with 30% +1G slippage reads still closes cleanly at ov=9
+    {
+        std::mt19937_64 rng(36777);
+        std::string core = make_random_dna(10000, rng);
+        core.replace(0, 9, "GGGGGGGGG");
+        core[9] = 'A';
+        core[core.size() - 1] = 'C';
+        std::string core_10g = "G" + core;
+        std::string seq = core + core.substr(0, 9);
+        std::string r1p = TMP_DIR + "/t36_hp_r1.fq";
+        std::string r2p = TMP_DIR + "/t36_hp_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(core, true, 70.0, 150, 350.0, 30.0, 0.0, rng, f1, f2, "t36h9", id);
+            simulate_pe_reads(core_10g, true, 30.0, 150, 350.0, 30.0, 0.0, rng, f1, f2, "t36h10", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        std::vector<Unitig> units;
+        units.push_back(Unitig{0, seq, 100.0, false, true});
+        size_t closed = verify_and_close_circular_contigs(units, 119, &pool, r1p, r2p, 0, 4, ins);
+        std::cout << "  hp_9g_slip30 closed=" << closed
+                  << " len=" << units[0].seq.size()
+                  << " expect=" << core.size()
+                  << " circ=" << (units[0].is_circular ? 1 : 0) << "\n";
+        assert(closed == 1u);
+        assert(units[0].is_circular);
+        assert(units[0].seq.size() == core.size());
+    }
+
+    // Subcase B: 50/50 homopolymer allele tie (30 vs 30, z_diff=0.0 < 2.0) honestly rejected
+    {
+        std::mt19937_64 rng(36888);
+        std::string core = make_random_dna(10000, rng);
+        core.replace(0, 9, "GGGGGGGGG");
+        core[9] = 'A';
+        core[core.size() - 1] = 'C';
+        std::string core_10g = "G" + core;
+        std::string seq = core + core.substr(0, 9);
+        std::string r1p = TMP_DIR + "/t36_tie_r1.fq";
+        std::string r2p = TMP_DIR + "/t36_tie_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            const std::string q150(150, 'I');
+            const std::string frag9 = core.substr(core.size() - 90, 90) + core.substr(0, 260);
+            const std::string frag10 = core_10g.substr(core_10g.size() - 90, 90) + core_10g.substr(0, 260);
+            const std::string r1_9 = frag9.substr(0, 150);
+            const std::string r2_9 = rev_comp_str(frag9.substr(200, 150));
+            const std::string r1_10 = frag10.substr(0, 150);
+            const std::string r2_10 = rev_comp_str(frag10.substr(200, 150));
+            for (int i = 0; i < 30; ++i) {
+                f1 << "@tie9_" << i << "/1\n" << r1_9 << "\n+\n" << q150 << "\n";
+                f2 << "@tie9_" << i << "/2\n" << r2_9 << "\n+\n" << q150 << "\n";
+                f1 << "@tie10_" << i << "/1\n" << r1_10 << "\n+\n" << q150 << "\n";
+                f2 << "@tie10_" << i << "/2\n" << r2_10 << "\n+\n" << q150 << "\n";
+            }
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        std::vector<Unitig> units;
+        units.push_back(Unitig{0, seq, 60.0, false, true});
+        size_t closed = verify_and_close_circular_contigs(units, 119, &pool, r1p, r2p, 0, 4, ins);
+        std::cout << "  hp_tie_30_30 closed=" << closed
+                  << " len=" << units[0].seq.size()
+                  << " expect=" << seq.size()
+                  << " circ=" << (units[0].is_circular ? 1 : 0) << "\n";
+        assert(closed == 0u);
+        assert(!units[0].is_circular);
+        assert(units[0].seq.size() == seq.size());
+    }
+    std::cout << "  PASS (0bp/3bp/9bp closed; 9G+30% slippage closed ov=9; 50/50 tie & linear rejected)\n";
+}
+
+// TEST 37: Cross-scale spectral valley + Poisson 3-sigma extrapolation
+void test_37_cross_scale_spectral_valley_poisson_3sigma() {
+    std::cout << "[TEST 37] Cross-scale spectral valley + Poisson 3-sigma extrapolation...\n";
+    std::mt19937_64 rng(37037);
+
+    // (a1) 400x isolate (k=119 cov=80) + 2000 bp cov=25 plasmid -> safe_floor = 25 - 3*5 = 10.0
+    //      cov=9 island (<10.0) removed; cov=12 (within 2.6 sigma of plasmid=25) & plasmid & chr preserved
+    {
+        BidirectedUnitigGraph g(119);
+        g.nodes.push_back(Unitig{0, make_random_dna(1000, rng), 80.0, false, true}); // main chr
+        g.nodes.push_back(Unitig{1, make_random_dna(2000, rng), 25.0, false, true}); // low-copy plasmid
+        g.nodes.push_back(Unitig{2, make_random_dna(300, rng), 9.0, false, true});   // strictly < 10.0 error island
+        g.nodes.push_back(Unitig{3, make_random_dna(300, rng), 12.0, false, true});  // inside 2.6 sigma of cov=25
+        g.out_adj.assign(8, {});
+        SnrEstimate snr;
+        snr.has_clear_valley = true;
+        snr.min_cov = 10u;
+        snr.valley = 18;
+        snr.main_peak = 80;
+        size_t removed = g.clean_spectral_valley_isolated_noise(snr, "isolate", 150.0);
+        assert(removed == 1u);
+        assert(g.nodes[0].active);
+        assert(g.nodes[1].active);
+        assert(!g.nodes[2].active);
+        assert(g.nodes[3].active);
+    }
+
+    // (a2) 400x isolate (k=119 cov=80) + 2000 bp cov=30 plasmid (safe_floor=13.57) + 300 bp cov=12 island -> removed
+    {
+        BidirectedUnitigGraph g(119);
+        g.nodes.push_back(Unitig{0, make_random_dna(1000, rng), 80.0, false, true});
+        g.nodes.push_back(Unitig{1, make_random_dna(2000, rng), 30.0, false, true});
+        g.nodes.push_back(Unitig{2, make_random_dna(300, rng), 12.0, false, true});
+        g.out_adj.assign(6, {});
+        SnrEstimate snr;
+        snr.has_clear_valley = true;
+        snr.min_cov = 10u;
+        snr.valley = 18;
+        snr.main_peak = 80;
+        size_t removed = g.clean_spectral_valley_isolated_noise(snr, "isolate", 150.0);
+        assert(removed == 1u);
+        assert(g.nodes[0].active);
+        assert(g.nodes[1].active);
+        assert(!g.nodes[2].active);
+    }
+
+    // (b) 30x low-depth with valley == min_cov -> 0 deletions
+    {
+        BidirectedUnitigGraph g(55);
+        g.nodes.push_back(Unitig{0, make_random_dna(1000, rng), 30.0, false, true});
+        g.nodes.push_back(Unitig{1, make_random_dna(120, rng), 3.0, false, true});
+        g.out_adj.assign(4, {});
+        SnrEstimate snr;
+        snr.has_clear_valley = true;
+        snr.min_cov = 5u;
+        snr.valley = 5; // valley == min_cov
+        snr.main_peak = 30;
+        size_t removed = g.clean_spectral_valley_isolated_noise(snr, "isolate", 150.0);
+        assert(removed == 0u);
+        assert(g.nodes[0].active && g.nodes[1].active);
+    }
+
+    // (c) Metagenome 100x + 8x companion (min_sig=8, safe_floor=max(0, 8 - 3*sqrt(8))=0) -> 0 deletions
+    {
+        BidirectedUnitigGraph g(77);
+        g.nodes.push_back(Unitig{0, make_random_dna(2000, rng), 100.0, false, true}); // abundant strain
+        g.nodes.push_back(Unitig{1, make_random_dna(1000, rng), 8.0, false, true});   // low-abundance companion
+        g.nodes.push_back(Unitig{2, make_random_dna(150, rng), 8.0, false, true});    // companion fragment
+        g.out_adj.assign(6, {});
+        SnrEstimate snr;
+        snr.has_clear_valley = true;
+        snr.min_cov = 2u;
+        snr.valley = 15;
+        snr.main_peak = 100;
+        size_t removed = g.clean_spectral_valley_isolated_noise(snr, "metagenome", 150.0);
+        assert(removed == 0u);
+        assert(g.nodes[0].active && g.nodes[1].active && g.nodes[2].active);
+    }
+
+    std::cout << "  PASS (isolate 3-sigma floor exact, valley==min_cov noop, meta 8x companion safe)\n";
+}
+
+// TEST 38: rescue_deadend_1x_mercy_kmers uses SnrEstimate valley guard
+void test_38_mercy_deadend_spectral_valley_guard() {
+    std::cout << "[TEST 38] Dead-end 1x mercy spectral valley guard...\n";
+    constexpr int k = 55;
+    std::mt19937_64 rng(38038);
+    // High-coverage backbone (cov=80) with a narrow gap covered by 2 unanimous bridging reads (valley=20 requires >=2 votes)
+    std::string main_g = make_random_dna(380, rng, 0.50);
+    // Low-coverage error-valley island pair (cov=12 < valley=20) with a gap covered by 3 bridging reads
+    std::string err_g = make_random_dna(380, rng, 0.50);
+
+    std::string fq1 = TMP_DIR + "/t38_r1.fq";
+    {
+        std::ofstream f1(fq1);
+        for (int rep = 0; rep < 80; ++rep) {
+            f1 << "@ml" << rep << "\n" << main_g.substr(0, 205) << "\n+\n" << std::string(205, 'I') << "\n";
+            f1 << "@mr" << rep << "\n" << main_g.substr(170, 210) << "\n+\n" << std::string(210, 'I') << "\n";
+        }
+        for (int b = 0; b < 2; ++b) {
+            f1 << "@mb" << b << "\n" << main_g.substr(90, 180) << "\n+\n" << std::string(180, 'I') << "\n";
+        }
+        for (int rep = 0; rep < 12; ++rep) {
+            f1 << "@el" << rep << "\n" << err_g.substr(0, 205) << "\n+\n" << std::string(205, 'I') << "\n";
+            f1 << "@er" << rep << "\n" << err_g.substr(170, 210) << "\n+\n" << std::string(210, 'I') << "\n";
+        }
+        for (int b = 0; b < 3; ++b) {
+            f1 << "@eb" << b << "\n" << err_g.substr(90, 180) << "\n+\n" << std::string(180, 'I') << "\n";
+        }
+    }
+
+    ReadPairPool pool = ReadPairPool::try_load(fq1, "");
+    assert(pool.loaded);
+    CanonicalKmerTable<uint128_kmer> tbl(k, 4, 2048, 16ULL * 1024 * 1024);
+    tbl.ingest_pool(pool);
+
+    SnrEstimate snr;
+    snr.has_clear_valley = true;
+    snr.min_cov = 10u;
+    snr.valley = 20;
+    snr.main_peak = 80;
+
+    KmerCodec<uint128_kmer> codec(k);
+    uint128_kmer m_mid, e_mid;
+    assert(codec.encode(main_g, 160, m_mid));
+    assert(codec.encode(err_g, 160, e_mid));
+    uint32_t m_cov_before = tbl.get_count(codec.canonical(m_mid));
+    uint32_t e_cov_before = tbl.get_count(codec.canonical(e_mid));
+    assert(m_cov_before < 10u);
+    assert(e_cov_before < 10u);
+
+    size_t rescued = tbl.rescue_deadend_1x_mercy_kmers(fq1, "", 0, 10u, "isolate", &pool, 80, 150.0, &snr);
+    assert(rescued > 0u);
+
+    // Confirm backbone middle k-mer was rescued while error-valley middle k-mer stayed unrescued
+    uint32_t m_cov = tbl.get_count(codec.canonical(m_mid));
+    uint32_t e_cov = tbl.get_count(codec.canonical(e_mid));
+    std::cout << "  rescued=" << rescued
+              << " main_mid_cov=" << m_cov_before << "->" << m_cov
+              << " err_mid_cov=" << e_cov_before << "->" << e_cov << "\n";
+    assert(m_cov >= 10u);
+    assert(e_cov == e_cov_before);
+    std::cout << "  PASS (valley=20 dead end rejected, cov=80 backbone gap rescued)\n";
+}
+
+// TEST 39: Compound dead-end subtree clipping (e.g., main -> stem -> {leaf1, leaf2}) + valid branch guard
+void test_39_compound_deadend_subtree_clipping() {
+    std::cout << "[TEST 39] Compound dead-end subtree clipping...\n";
+    constexpr int k = 119;
+    const size_t ol = static_cast<size_t>(k - 1);
+    std::mt19937_64 rng(39039);
+
+    std::string backbone = make_random_dna(20000, rng);
+    std::string flank_left = backbone.substr(0, 10000);
+    std::string flank_right = backbone.substr(10000 - ol);
+    // Compound dead-end tree branching off flank_left tail
+    std::string stem_core = make_random_dna(30, rng);
+    std::string stem_seq = flank_left.substr(flank_left.size() - ol) + stem_core;
+    std::string leaf1 = stem_seq.substr(stem_seq.size() - ol) + make_random_dna(20, rng);
+    std::string leaf2 = stem_seq.substr(stem_seq.size() - ol) + make_random_dna(20, rng);
+
+    // Valid short branch connecting flank_left tail to a separate real backbone (must NOT be clipped)
+    std::string valid_br = flank_left.substr(flank_left.size() - ol) + make_random_dna(25, rng);
+    std::string other_bb = valid_br.substr(valid_br.size() - ol) + make_random_dna(2000, rng);
+
+    // Case A: pure compound dead-end tree -> stem, leaf1, leaf2 all clipped; left+right merged
+    {
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back(Unitig{0, flank_left, 55.0, false, true});
+        g.nodes.push_back(Unitig{1, flank_right, 55.0, false, true});
+        g.nodes.push_back(Unitig{2, stem_seq, 15.0, false, true});
+        g.nodes.push_back(Unitig{3, leaf1, 9.0, false, true});
+        g.nodes.push_back(Unitig{4, leaf2, 9.0, false, true});
+        g.out_adj.assign(10, {});
+        g.add_edge({0, 0}, {1, 0});
+        g.add_edge({0, 0}, {2, 0});
+        g.add_edge({2, 0}, {3, 0});
+        g.add_edge({2, 0}, {4, 0});
+
+        size_t ops = g.simplify_until_converged("isolate");
+        auto active = g.collect_active_unitigs();
+        std::cout << "  CaseA ops=" << ops << " active=" << active.size()
+                  << " len=" << (active.empty() ? 0u : active[0].seq.size()) << "\n";
+        assert(active.size() == 1u);
+        assert(active[0].seq.size() == backbone.size());
+    }
+
+    // Case B: valid short branch connecting to another backbone -> preserved
+    {
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back(Unitig{0, flank_left, 55.0, false, true});
+        g.nodes.push_back(Unitig{1, flank_right, 55.0, false, true});
+        g.nodes.push_back(Unitig{2, valid_br, 15.0, false, true});
+        g.nodes.push_back(Unitig{3, other_bb, 40.0, false, true});
+        g.out_adj.assign(8, {});
+        g.add_edge({0, 0}, {1, 0});
+        g.add_edge({0, 0}, {2, 0});
+        g.add_edge({2, 0}, {3, 0});
+
+        g.simplify_until_converged("isolate");
+        auto active = g.collect_active_unitigs();
+        assert(active.size() == 3u);
+        size_t total_bp = 0;
+        for (const auto& u : active) total_bp += u.seq.size();
+        assert(total_bp == flank_left.size() + flank_right.size() + valid_br.size() + other_bb.size() - ol);
+    }
+
+    std::cout << "  PASS (compound dead-end subtree clipped; valid inter-backbone branch preserved)\n";
+}
+
+// TEST 40: pop_superbubbles large-indel low-cov error bubble cleanup + 2x paralog & meta guards
+void test_40_superbubble_large_indel_error_and_guards() {
+    std::cout << "[TEST 40] pop_superbubbles large-indel error cleanup & paralog/meta guards...\n";
+    constexpr int k = 119;
+    const size_t ol = static_cast<size_t>(k - 1);
+    std::mt19937_64 rng(40040);
+
+    auto build_graph = [&](double flank_cov, double hi_cov, double lo_cov) -> BidirectedUnitigGraph {
+        std::string src = make_random_dna(10000, rng);
+        std::string dst = make_random_dna(10000, rng);
+        std::string arm_hi = src.substr(src.size() - ol) + make_random_dna(61, rng) + dst.substr(0, ol); // 297 bp
+        std::string arm_lo = src.substr(src.size() - ol) + make_random_dna(5, rng) + dst.substr(0, 45);  // 168 bp (diff=129)
+        // Ensure arm_lo overlaps dst head cleanly for graph validity (replace tail with dst head ol)
+        arm_lo = src.substr(src.size() - ol) + make_random_dna(0, rng) + dst.substr(0, ol);
+        // Use 297 bp vs 238 bp (both carry k-1 overlap; diff=59 > max_diff=44)
+        arm_lo = src.substr(src.size() - ol) + make_random_dna(2, rng) + dst.substr(0, ol); // 238 bp
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back(Unitig{0, src, flank_cov, false, true});
+        g.nodes.push_back(Unitig{1, arm_hi, hi_cov, false, true});
+        g.nodes.push_back(Unitig{2, arm_lo, lo_cov, false, true});
+        g.nodes.push_back(Unitig{3, dst, flank_cov, false, true});
+        g.out_adj.assign(8, {});
+        g.add_edge({0, 0}, {1, 0});
+        g.add_edge({0, 0}, {2, 0});
+        g.add_edge({1, 0}, {3, 0});
+        g.add_edge({2, 0}, {3, 0});
+        return g;
+    };
+
+    // Positive: isolate post_pe, src/dst=55, hi=55 (>=0.7*55), lo=9 (ratio=0.164 < 0.22, z=5.75 >= 3.0)
+    {
+        auto g = build_graph(55.0, 55.0, 9.0);
+        size_t popped = g.pop_superbubbles("isolate", /*post_pe=*/true, 150.0);
+        auto active = g.collect_active_unitigs();
+        std::cout << "  pos popped=" << popped << " active=" << active.size() << "\n";
+        assert(popped >= 1u);
+        assert(active.size() == 1u);
+    }
+
+    // Negative A: 2x split repeat (src/dst=100, hi=55, lo=45 -> hi < 0.70*100, ratio=0.82)
+    {
+        auto g = build_graph(100.0, 55.0, 45.0);
+        size_t popped = g.pop_superbubbles("isolate", /*post_pe=*/true, 150.0);
+        assert(popped == 0u);
+        assert(g.nodes[1].active && g.nodes[2].active);
+    }
+
+    // Negative B: metagenome mode with same depth as positive -> protected
+    {
+        auto g = build_graph(55.0, 55.0, 9.0);
+        size_t popped = g.pop_superbubbles("metagenome", /*post_pe=*/true, 150.0);
+        assert(popped == 0u);
+        assert(g.nodes[1].active && g.nodes[2].active);
+    }
+
+    std::cout << "  PASS (large-indel isolate error popped; 2x paralog & meta protected)\n";
+}
+
+// TEST 41: Long single-copy backbone is not misclassified as repeat & votes directly when P.size() >= 2
+void test_41_long_single_copy_backbone_and_direct_vote() {
+    std::cout << "[TEST 41] Long single-copy backbone classification & direct PE vote...\n";
+    constexpr int k = 119;
+    const size_t ol = static_cast<size_t>(k - 1);
+    std::mt19937_64 rng(41041);
+
+    std::string prev_s = make_random_dna(5000, rng);
+    std::string main_s = prev_s.substr(prev_s.size() - ol) + make_random_dna(10000, rng);
+    std::string true_next = main_s.substr(main_s.size() - ol) + make_random_dna(5000, rng);
+    std::string alt_next = main_s.substr(main_s.size() - ol) + make_random_dna(5000, rng);
+    std::string side_in = make_random_dna(1200, rng);
+    // Connect side_in tail to main_s head
+    side_in.replace(side_in.size() - ol, ol, main_s.substr(0, ol));
+    std::string side_in2 = make_random_dna(1200, rng);
+    side_in2.replace(0, ol, prev_s.substr(prev_s.size() - ol));
+
+    // True genome sequence: prev -> main -> true_next (~20 kb)
+    std::string truth = prev_s + main_s.substr(ol) + true_next.substr(ol);
+    std::string r1p = TMP_DIR + "/t41_r1.fq";
+    std::string r2p = TMP_DIR + "/t41_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(truth, false, 50.0, 150, 350.0, 30.0, 0.0, rng, f1, f2, "t41", id);
+    }
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+
+    BidirectedUnitigGraph g(k);
+    g.nodes.push_back(Unitig{0, prev_s, 50.0, false, true});
+    g.nodes.push_back(Unitig{1, main_s, 50.0, false, true});
+    g.nodes.push_back(Unitig{2, true_next, 50.0, false, true});
+    g.nodes.push_back(Unitig{3, alt_next, 50.0, false, true});
+    g.nodes.push_back(Unitig{4, side_in, 50.0, false, true});
+    g.nodes.push_back(Unitig{5, side_in2, 50.0, false, true});
+    g.out_adj.assign(12, {});
+    // main_s has in_deg=2 (prev, side_in) and out_deg=2 (true_next, alt_next), yet cov=50 == 1.0x C_base!
+    g.add_edge({0, 0}, {1, 0});
+    g.add_edge({4, 0}, {1, 0});
+    g.add_edge({0, 0}, {5, 0});
+    g.add_edge({1, 0}, {2, 0});
+    g.add_edge({1, 0}, {3, 0});
+
+    ReadPathStore rps;
+    rps.build(g, r1p, r2p, 0, 4, &pool);
+    RepeatReport rep = ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+    auto active = g.collect_active_unitigs();
+    size_t max_len = 0;
+    for (const auto& u : active) max_len = std::max(max_len, u.seq.size());
+    std::cout << "  n_repeat_nodes=" << rep.n_repeat_nodes
+              << " active=" << active.size()
+              << " max_len=" << max_len
+              << " truth=" << truth.size() << "\n";
+    assert(rep.n_repeat_nodes == 0);
+    assert(max_len >= truth.size() - 500u);
+    std::cout << "  PASS (long 1x backbone kept single-copy and bridged prev->main->true_next)\n";
+}
+
+// TEST 42: repeat.json diagnostic fields (rep.nodes & n_spanning_pairs) populated accurately
+void test_42_repeat_report_diagnostics_populated() {
+    std::cout << "[TEST 42] RepeatReport diagnostics population...\n";
+    constexpr int k = 119;
+    const size_t ol = static_cast<size_t>(k - 1);
+    std::mt19937_64 rng(42042);
+
+    // One 200 bp resolvable repeat (R1) + one 800 bp unresolvable repeat (R2)
+    std::string a1 = make_random_dna(3000, rng);
+    std::string b1 = make_random_dna(3000, rng);
+    std::string r1 = make_random_dna(200, rng);
+    std::string c1 = make_random_dna(3000, rng);
+    std::string d1 = make_random_dna(3000, rng);
+
+    std::string a2 = make_random_dna(3000, rng);
+    std::string b2 = make_random_dna(3000, rng);
+    std::string r2 = make_random_dna(800, rng);
+    std::string c2 = make_random_dna(3000, rng);
+    std::string d2 = make_random_dna(3000, rng);
+
+    std::string r1_node = a1.substr(a1.size() - ol) + r1 + c1.substr(0, ol);
+    std::string r2_node = a2.substr(a2.size() - ol) + r2 + c2.substr(0, ol);
+
+    // Build reads from true pairing: a1-r1-c1, b1-r1-d1, a2-r2-c2, b2-r2-d2
+    std::string m1 = a1.substr(0, a1.size() - ol) + r1_node.substr(0, r1_node.size() - ol) + c1;
+    std::string m2 = b1 + r1 + d1;
+    std::string m3 = a2.substr(0, a2.size() - ol) + r2_node.substr(0, r2_node.size() - ol) + c2;
+    std::string m4 = b2 + r2 + d2;
+    // Align flanks b1/d1/b2/d2 overlaps with r1_node/r2_node so graph edges match simulated reads
+    b1.replace(b1.size() - ol, ol, r1_node.substr(0, ol));
+    d1.replace(0, ol, r1_node.substr(r1_node.size() - ol));
+    b2.replace(b2.size() - ol, ol, r2_node.substr(0, ol));
+    d2.replace(0, ol, r2_node.substr(r2_node.size() - ol));
+    m2 = b1.substr(0, b1.size() - ol) + r1_node.substr(0, r1_node.size() - ol) + d1;
+    m4 = b2.substr(0, b2.size() - ol) + r2_node.substr(0, r2_node.size() - ol) + d2;
+
+    std::string r1p = TMP_DIR + "/t42_r1.fq";
+    std::string r2p = TMP_DIR + "/t42_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(m1, false, 40.0, 150, 560.0, 30.0, 0.0, rng, f1, f2, "t42a", id);
+        simulate_pe_reads(m2, false, 40.0, 150, 560.0, 30.0, 0.0, rng, f1, f2, "t42b", id);
+        simulate_pe_reads(m3, false, 40.0, 150, 560.0, 30.0, 0.0, rng, f1, f2, "t42c", id);
+        simulate_pe_reads(m4, false, 40.0, 150, 560.0, 30.0, 0.0, rng, f1, f2, "t42d", id);
+    }
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+
+    BidirectedUnitigGraph g(k);
+    g.nodes.push_back(Unitig{0, a1, 40.0, false, true});
+    g.nodes.push_back(Unitig{1, b1, 40.0, false, true});
+    g.nodes.push_back(Unitig{2, r1_node, 80.0, false, true});
+    g.nodes.push_back(Unitig{3, c1, 40.0, false, true});
+    g.nodes.push_back(Unitig{4, d1, 40.0, false, true});
+    g.nodes.push_back(Unitig{5, a2, 40.0, false, true});
+    g.nodes.push_back(Unitig{6, b2, 40.0, false, true});
+    g.nodes.push_back(Unitig{7, r2_node, 80.0, false, true});
+    g.nodes.push_back(Unitig{8, c2, 40.0, false, true});
+    g.nodes.push_back(Unitig{9, d2, 40.0, false, true});
+    g.out_adj.assign(20, {});
+    g.add_edge({0, 0}, {2, 0}); g.add_edge({1, 0}, {2, 0});
+    g.add_edge({2, 0}, {3, 0}); g.add_edge({2, 0}, {4, 0});
+    g.add_edge({5, 0}, {7, 0}); g.add_edge({6, 0}, {7, 0});
+    g.add_edge({7, 0}, {8, 0}); g.add_edge({7, 0}, {9, 0});
+
+    ReadPathStore rps;
+    rps.build(g, r1p, r2p, 0, 4, &pool);
+    RepeatReport rep = ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+    std::cout << "  n_rep=" << rep.n_repeat_nodes
+              << " resolved=" << rep.n_resolved_repeats
+              << " unresolved=" << rep.n_unresolved_repeats
+              << " span_pairs=" << rep.n_spanning_pairs
+              << " nodes_sz=" << rep.nodes.size() << "\n";
+    assert(rep.nodes.size() >= 2u);
+    assert(rep.n_spanning_pairs > 0);
+    bool saw_res = false, saw_unres = false;
+    for (const auto& nd : rep.nodes) {
+        if (nd.resolved) saw_res = true;
+        else saw_unres = true;
+    }
+    assert(saw_res && saw_unres);
+    assert(rep.n_resolved_repeats == 1 && rep.n_unresolved_repeats == 1);
+    std::cout << "  PASS (repeat.json nodes and n_spanning_pairs populated accurately)\n";
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -2256,6 +3140,23 @@ int main(int argc, char* argv[]) {
     test_23_exspander_imperfect_inverted_tandem_and_chimera_guard();
     test_24_deadend_local_assembly_and_pe_circularization();
     test_25_exspander_single_copy_and_unbalanced_haplotype_guard();
-    std::cout << "\n[ALL 26 TEST SUITES PASSED]\n";
+    test_26_bloom_1x_histogram_subtraction();
+    test_27_pop_bubbles_physical_depth_k119();
+    test_28_deadend_self_loop_and_negative_overlap();
+    test_29_circularizer_overlap_and_high_depth_cap();
+    test_30_uint512_and_shift_left_pair();
+    test_31_read_ec_and_pe_overlap_merger();
+    test_32_pop_superbubbles_direct_edge();
+    test_33_exspander_independent_bwd_fwd_and_9bp_circular();
+    test_34_contig_polisher_and_write_gfa();
+    test_35_high_depth_isolate_noise_cleanup();
+    test_36_unified_ml_circularization_0_3_9_and_linear();
+    test_37_cross_scale_spectral_valley_poisson_3sigma();
+    test_38_mercy_deadend_spectral_valley_guard();
+    test_39_compound_deadend_subtree_clipping();
+    test_40_superbubble_large_indel_error_and_guards();
+    test_41_long_single_copy_backbone_and_direct_vote();
+    test_42_repeat_report_diagnostics_populated();
+    std::cout << "\n[ALL 43 TEST SUITES PASSED]\n";
     return 0;
 }

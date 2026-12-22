@@ -49,19 +49,19 @@ class TestAssemblyPostprocAndDepth(unittest.TestCase):
 
     def test_purge_substantial_nested_contig(self):
         """
-        测试大比例局部嵌套的 Contig 剔除 (重现 contig_6 与 contig_7 缺陷):
+        测试全长共线嵌套的 Contig 剔除 (Wave 5C 收紧为 >= 90% 全长共线覆盖):
         Contig_A: 10,000 bp (主染色体)
-        Contig_B: 4,000 bp, 其中 3,200 bp (80%) 来源于 Contig_A (99.8% 相似), 另有 800 bp 悬垂
-        期望: AssemblyPostProcessor 应识别 Contig_B 为从属嵌套冗余并将其剔除，保留且仅保留 Contig_A
+        Contig_B: 4,000 bp, 其中 3,700 bp (92.5%) 来源于 Contig_A (99.8% 相似), 另有 300 bp 悬垂
+        期望: AssemblyPostProcessor 应识别 Contig_B 为全长共线冗余并将其剔除，保留且仅保留 Contig_A
         """
         post_proc = AssemblyPostProcessor(min_containment_identity=0.90, min_length=500, verbose=False)
 
         contig_a_seq = self._generate_random_seq(10000)
-        # 从 Contig A 中提取 3200 bp 作为核心重合段
-        core_segment = contig_a_seq[2000:5200]
+        # 从 Contig A 中提取 3700 bp (92.5% 全长) 作为核心重合段
+        core_segment = contig_a_seq[2000:5700]
         mutated_core = self._mutate_seq(core_segment, error_rate=0.002)
-        # 拼接 800 bp 悬垂末端
-        overhang = self._generate_random_seq(800)
+        # 拼接 300 bp 悬垂末端
+        overhang = self._generate_random_seq(300)
         contig_b_seq = mutated_core + overhang
 
         records = [
@@ -73,8 +73,22 @@ class TestAssemblyPostprocAndDepth(unittest.TestCase):
         retained_names = [r[0] for r in purged]
 
         self.assertIn("contig_A", retained_names, "主染色体 Contig_A 必须保留")
-        self.assertNotIn("contig_B", retained_names, "局部嵌套且无独立骨架信息的 Contig_B 应当被消冗剔除")
+        self.assertNotIn("contig_B", retained_names, "全长共线覆盖 >= 90% 的冗余 Contig_B 应当被消冗剔除")
         self.assertEqual(len(purged), 1, "应仅保留 1 条非冗余 Contig")
+
+    def test_preserve_80pct_partial_homolog_contig(self):
+        """
+        测试局部同源 80%（未达 90% 全长共线覆盖）的独立分子不被误吞:
+        Contig_A: 10,000 bp
+        Contig_B: 4,000 bp, 仅 3,200 bp (80%) 与 Contig_A 相似，含 800 bp 独立序列
+        期望: 两者均应保留（保护前噬菌体与亚株）
+        """
+        post_proc = AssemblyPostProcessor(min_containment_identity=0.992, min_length=500, verbose=False)
+        contig_a_seq = self._generate_random_seq(10000)
+        contig_b_seq = self._mutate_seq(contig_a_seq[2000:5200], error_rate=0.002) + self._generate_random_seq(800)
+        purged = post_proc.purge_contained_subsets([("contig_A", contig_a_seq), ("contig_B", contig_b_seq)])
+        retained_names = [r[0] for r in purged]
+        self.assertEqual(set(retained_names), {"contig_A", "contig_B"})
 
     def test_preserve_independent_contig_with_small_overlap(self):
         """

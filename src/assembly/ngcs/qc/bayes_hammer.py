@@ -42,14 +42,19 @@ def _locate_corrected_files(out_path: Path) -> Tuple[Optional[str], Optional[str
     unpaired_r: Optional[str] = None
     if not corrected_dir.exists():
         return corr_r1, corr_r2, unpaired_r
-    for f in corrected_dir.glob("*.cor.fastq.gz"):
+    for f in sorted(corrected_dir.glob("*.cor.fastq.gz")):
         fname = f.name
-        if "_1" in fname:
-            corr_r1 = str(f)
-        elif "_2" in fname:
-            corr_r2 = str(f)
-        elif "unpaired" in fname:
+        if "unpaired" in fname.lower():
             unpaired_r = str(f)
+        elif re.search(r"_1\.00\.0_0\.cor\.fastq\.gz$", fname) or re.search(r"(?:^|[_.-])(?:R1|1)\.cor\.fastq\.gz$", fname):
+            corr_r1 = str(f)
+        elif re.search(r"_2\.00\.0_0\.cor\.fastq\.gz$", fname) or re.search(r"(?:^|[_.-])(?:R2|2)\.cor\.fastq\.gz$", fname):
+            corr_r2 = str(f)
+    # 兜底：若按标准 SPAdes 命名未匹配到单端文件（-s 模式），取首个非 unpaired 文件
+    if corr_r1 is None:
+        non_unpaired = [f for f in sorted(corrected_dir.glob("*.cor.fastq.gz")) if "unpaired" not in f.name.lower()]
+        if len(non_unpaired) == 1:
+            corr_r1 = str(non_unpaired[0])
     return corr_r1, corr_r2, unpaired_r
 
 
@@ -130,22 +135,31 @@ class BayesHammerFilter:
                 wall_clock_seconds=0.0,
             )
 
+        has_r2 = bool(clean_fq2 and clean_fq2 != "-")
         if self.verbose:
             print("[*] [Phase 00c] 启动 SPAdes BayesHammer 高保真读段纠错引擎...")
             print(f"    输入 R1 : {os.path.basename(clean_fq1)}")
-            print(f"    输入 R2 : {os.path.basename(clean_fq2)}")
+            if has_r2:
+                print(f"    输入 R2 : {os.path.basename(clean_fq2)}")
             mode_label = "WSL2" if self.is_wsl else "Native"
             print(f"    并发线程: {self.threads} | 内存上限: {self.memory_gb} GB (模式: {mode_label})")
 
         cmd = [
             *self.spades_runner,
             "--only-error-correction",
-            "-1", to_exec_path(clean_fq1, use_wsl=self.is_wsl),
-            "-2", to_exec_path(clean_fq2, use_wsl=self.is_wsl),
+        ]
+        if has_r2:
+            cmd.extend([
+                "-1", to_exec_path(clean_fq1, use_wsl=self.is_wsl),
+                "-2", to_exec_path(clean_fq2, use_wsl=self.is_wsl),
+            ])
+        else:
+            cmd.extend(["-s", to_exec_path(clean_fq1, use_wsl=self.is_wsl)])
+        cmd.extend([
             "-o", to_exec_path(str(out_path), use_wsl=self.is_wsl),
             "-t", str(self.threads),
             "-m", str(self.memory_gb),
-        ]
+        ])
 
         try:
             res = run_process(
@@ -178,7 +192,7 @@ class BayesHammerFilter:
             )
 
         corr_r1, corr_r2, unpaired_r = _locate_corrected_files(out_path)
-        if not corr_r1 or not corr_r2:
+        if not corr_r1 or (has_r2 and not corr_r2):
             if self.verbose:
                 print("[!] [BayesHammer] 未在输出目录中定位到纠错完成的 FASTQ 文件，降级使用输入读段。")
             return BayesHammerResult(
@@ -187,6 +201,7 @@ class BayesHammerFilter:
                 corrected_fq2=clean_fq2,
                 wall_clock_seconds=round(time.time() - t0, 2),
             )
+        final_r2 = corr_r2 if has_r2 and corr_r2 else (clean_fq2 if not has_r2 else "")
 
         log_file = out_path / "spades.log"
         mod_bases, mod_reads, tot_reads = _parse_spades_log(log_file)
@@ -202,7 +217,7 @@ class BayesHammerFilter:
         return BayesHammerResult(
             status="SUCCESS",
             corrected_fq1=corr_r1,
-            corrected_fq2=corr_r2,
+            corrected_fq2=final_r2,
             unpaired_fq=unpaired_r,
             modified_reads=mod_reads,
             modified_bases=mod_bases,

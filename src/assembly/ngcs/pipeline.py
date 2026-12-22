@@ -7,7 +7,7 @@ import random
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import numpy as np
 
@@ -177,6 +177,113 @@ def _write_fastq_records(path: str, records: List[Tuple[str, str, str]]) -> None
             f_out.write(f"@{r_id}\n{seq}\n+\n{q_str}\n")
 
 
+def _stratified_length_sample(
+    records: Sequence[Tuple[str, str, str]],
+    limit: int,
+) -> List[Tuple[str, str, str]]:
+    """按 4 个长度桶确定性分层保底抽样，避免降序硬截断丢弃短质粒/噬菌体读段。"""
+    if limit <= 0 or len(records) <= limit:
+        return list(records)
+
+    buckets: List[List[Tuple[str, str, str]]] = [[], [], [], []]
+    for rec in records:
+        rlen = len(rec[1])
+        if rlen >= 15000:
+            buckets[0].append(rec)
+        elif rlen >= 5000:
+            buckets[1].append(rec)
+        elif rlen >= 2000:
+            buckets[2].append(rec)
+        else:
+            buckets[3].append(rec)
+
+    total = len(records)
+    quotas = [0, 0, 0, 0]
+    non_empty = [i for i, b in enumerate(buckets) if b]
+
+    # 按桶比例分配基础配额，并对非空桶设定保底（最多不超过 limit 的 10% 均分保底）
+    min_floor = max(1, min(limit // max(1, len(non_empty) * 4), 200))
+    for i in non_empty:
+        prop_q = round(len(buckets[i]) * limit / float(total))
+        quotas[i] = min(len(buckets[i]), max(min_floor, prop_q))
+
+    # 若配额总和超过 limit，优先从超出比例最多的大桶回收
+    excess = sum(quotas) - limit
+    while excess > 0:
+        reducible = [i for i in non_empty if quotas[i] > 1]
+        if not reducible:
+            break
+        # 每次从当前占比较大的桶削减
+        donor = max(reducible, key=lambda i: (quotas[i] - len(buckets[i]) * limit / float(total), quotas[i]))
+        quotas[donor] -= 1
+        excess -= 1
+
+    # 若配额总和不足 limit，按各桶剩余容量与比例缺口补齐
+    deficit = limit - sum(quotas)
+    while deficit > 0:
+        expandable = [i for i in non_empty if quotas[i] < len(buckets[i])]
+        if not expandable:
+            break
+        receiver = max(
+            expandable,
+            key=lambda i: (len(buckets[i]) * limit / float(total) - quotas[i], len(buckets[i]) - quotas[i]),
+        )
+        quotas[receiver] += 1
+        deficit -= 1
+
+    selected: List[Tuple[str, str, str]] = []
+    for bucket, quota in zip(buckets, quotas):
+        if quota <= 0:
+            continue
+        b_len = len(bucket)
+        if quota >= b_len:
+            selected.extend(bucket)
+        else:
+            # 确定性均匀步长抽样，覆盖桶内从长到短全区间
+            for j in range(quota):
+                idx = (j * b_len) // quota
+                selected.append(bucket[idx])
+
+    selected.sort(key=lambda x: (len(x[1]), x[0]), reverse=True)
+    return selected
+
+
+def _estimate_median_phred_q(fastq_path: str, max_reads: int = 200) -> Optional[float]:
+    """从 FASTQ 前 max_reads 条真实非占位质量串抽样估算中位 Phred Q。"""
+    if not fastq_path or not os.path.exists(fastq_path):
+        return None
+    read_medians: List[float] = []
+    op_fn = gzip.open if fastq_path.endswith(".gz") else open
+    try:
+        with op_fn(fastq_path, "rt", encoding="utf-8", errors="ignore") as f_in:
+            for idx, line in enumerate(f_in):
+                if idx % 4 != 3:
+                    continue
+                q_str = line.strip()
+                if not q_str:
+                    continue
+                # 忽略修剪回退时写入的全 '?' 占位质量串，避免误判为 Q30
+                if q_str[0] == "?" and q_str.count("?") == len(q_str):
+                    continue
+                step = max(1, len(q_str) // 256)
+                sampled_q = [max(0, min(60, ord(q_str[i]) - 33)) for i in range(0, len(q_str), step)]
+                if sampled_q:
+                    read_medians.append(float(np.median(sampled_q)))
+                    if len(read_medians) >= max_reads:
+                        break
+    except OSError:
+        return None
+    if not read_medians:
+        return None
+    return float(np.median(read_medians))
+
+
+def _adaptive_initial_max_dv(median_q: Optional[float], is_meta: bool) -> float:
+    """统一返回宽松 Pass 1 采样窗口，由实测 Left-MAD 误差核在全测序化学上自主收敛。"""
+    _ = (median_q, is_meta)
+    return 0.22
+
+
 def _can_safely_spawn_processes() -> bool:
     """Windows 下避免在无 __main__ 保护的动态脚本中触发递归 ProcessPoolExecutor spawn 崩溃。"""
     if not sys.platform.startswith("win"):
@@ -226,7 +333,7 @@ class NGCSAssembler:
         if threads is None:
             self.threads = get_safe_cpu_budget(reserve_cores=2, max_cap=16)
         else:
-            self.threads = max(1, min(16, int(threads)))
+            self.threads = max(1, min(16, threads))
         self.min_read_len = min_read_len
         self.max_reads = max_reads
         self.max_backbone_reads = max_backbone_reads
@@ -265,6 +372,7 @@ class NGCSAssembler:
             self.disjoint_phages_mode = (self.mode != "isolate")
 
         self.min_containment_identity: Optional[float] = min_containment_identity
+        self._last_dv_kernel: Tuple[Optional[float], Optional[float]] = (None, None)
         self.verbose = verbose
 
     def _log(self, msg: str) -> None:
@@ -422,13 +530,15 @@ class NGCSAssembler:
                     eff_bb_reads = self.max_reads
 
         backbone_records = (
-            all_records[:eff_bb_reads] if (eff_bb_reads and len(all_records) > eff_bb_reads) else all_records
+            _stratified_length_sample(all_records, eff_bb_reads)
+            if (eff_bb_reads and len(all_records) > eff_bb_reads)
+            else all_records
         )
         eff_pol_reads = self.max_polish_reads or self.max_reads
         if eff_pol_reads and len(all_records) > eff_pol_reads:
-            polish_records = all_records[:eff_pol_reads]
+            polish_records = _stratified_length_sample(all_records, eff_pol_reads)
         elif len(all_records) > 50000:
-            polish_records = all_records[:50000]
+            polish_records = _stratified_length_sample(all_records, 50000)
         else:
             polish_records = all_records
         return backbone_records, polish_records
@@ -440,15 +550,22 @@ class NGCSAssembler:
     ) -> Tuple[List[Dict[str, Any]], bool, float, float, float, float]:
         raw_scaffolds: List[Dict[str, Any]] = []
         used_string_graph = False
+        self._last_dv_kernel = (None, None)
         dur_phase2 = dur_phase3 = t_backbone_total = t_scaff_total = 0.0
 
         if len(read_ids) >= 100 and avg_read_len >= 1500.0:
             t_sg = time.time()
-            self._log("[Phase 02-04] Running PAF-Geometry Directed Bidirected String Graph Assembler...")
+            median_q = _estimate_median_phred_q(backbone_fq, max_reads=200)
+            init_max_dv = _adaptive_initial_max_dv(median_q, is_meta=is_meta)
+            q_desc = f"Q{median_q:.1f}" if median_q is not None else "unknown"
+            self._log(
+                f"[Phase 02-04] Running PAF-Geometry Directed Bidirected String Graph Assembler "
+                f"(median_qual={q_desc}, init_max_dv={init_max_dv:.3f})..."
+            )
             sg_assembler = DirectedStringGraphAssembler(
                 min_ovlp=500 if is_meta else 1000,
                 min_matches=80 if is_meta else 120,
-                max_dv=0.22,
+                max_dv=init_max_dv,
                 max_overhang_abs=250,
                 max_overhang_ratio=0.08,
                 max_overhang_cap=800,
@@ -464,6 +581,19 @@ class NGCSAssembler:
                 if sg_unitigs:
                     used_string_graph = True
                     dur_phase2 = round(time.time() - t_sg, 2)
+                    raw_mode = sg_report.get("dv_mode") if isinstance(sg_report, dict) else None
+                    raw_sigma = sg_report.get("dv_sigma_l") if isinstance(sg_report, dict) else None
+                    k_mode: Optional[float] = (
+                        float(raw_mode)
+                        if isinstance(raw_mode, (int, float)) and not isinstance(raw_mode, bool)
+                        else None
+                    )
+                    k_sigma: Optional[float] = (
+                        float(raw_sigma)
+                        if isinstance(raw_sigma, (int, float)) and not isinstance(raw_sigma, bool)
+                        else None
+                    )
+                    self._last_dv_kernel = (k_mode, k_sigma)
                     raw_scaffolds = [
                         {
                             "id": idx,
@@ -496,12 +626,31 @@ class NGCSAssembler:
     def _curate_and_polish(
         self, raw_scaffolds: List[Dict[str, Any]], used_string_graph: bool,
         is_meta: bool, total_clean_bases: int, polish_fq: str, output_dir: str,
+        dv_mode: Optional[float] = None,
+        dv_sigma_l: Optional[float] = None,
     ) -> Tuple[List[Tuple[int, str, str, bool]], Dict[str, float], AssemblyPostProcessor, float, float]:
         t_post_start = time.time()
         self._log("\n[Phase 05] Executing Post-Processing & Topological Curation...")
+        # 区分抛光前（实测误差核自适应）与抛光后（种内亚株生物学边界）去冗余阈值。
+        eff_dv_mode = self._last_dv_kernel[0] if dv_mode is None else dv_mode
+        eff_dv_sigma_l = self._last_dv_kernel[1] if dv_sigma_l is None else dv_sigma_l
+        is_meta_mode = self.mode in ("metagenome", "meta", "metagenome_deep", "unconstrained")
+        if self.min_containment_identity is not None:
+            user_id = self.min_containment_identity
+            pre_polish_id = min(user_id, 0.95)
+            post_polish_id = user_id
+        elif eff_dv_mode is not None and eff_dv_sigma_l is not None:
+            if is_meta_mode:
+                pre_polish_id = max(0.88, min(0.995, 1.0 - eff_dv_mode))
+            else:
+                pre_polish_id = max(0.85, min(0.992, 1.0 - (eff_dv_mode + 2.0 * eff_dv_sigma_l)))
+            post_polish_id = 0.995 if is_meta_mode else 0.992
+        else:
+            pre_polish_id = 0.95 if is_meta_mode else 0.90
+            post_polish_id = 0.995 if is_meta_mode else 0.992
         post_processor = AssemblyPostProcessor(
             platform="ont",
-            min_containment_identity=float(self.min_containment_identity) if self.min_containment_identity is not None else None,
+            min_containment_identity=post_polish_id,
             min_length=self.min_contig_len,
             min_coverage_ratio=0.0001 if is_meta else 0.08,
             min_absolute_coverage=1.0 if is_meta else 15.0,
@@ -519,16 +668,10 @@ class NGCSAssembler:
                     curated_tuples.append((name, seq, True))
                 else:
                     t_seq, t_c, _ = post_processor.trim_circular_dtr_adaptive(seq, min_ovlp=1000, max_error_rate=0.08)
-                    curated_tuples.append((name, t_seq if t_c else seq, bool(t_c)))
-            if self.mode in ("metagenome_deep", "unconstrained"):
-                pre_purge_id = 0.98
-            elif self.mode == "metagenome":
-                pre_purge_id = 0.95
-            else:
-                pre_purge_id = 0.90
+                    curated_tuples.append((name, t_seq if t_c else seq, t_c))
             curated_tuples = [
                 (str(r[0]), str(r[1]), bool(r[2]))
-                for r in post_processor.purge_contained_subsets(curated_tuples, min_identity=pre_purge_id)
+                for r in post_processor.purge_contained_subsets(curated_tuples, min_identity=pre_polish_id)
             ]
         else:
             tot_raw_len = sum(len(s) for _, s, _ in raw_contig_tuples)
@@ -567,15 +710,10 @@ class NGCSAssembler:
             ]
         dur_polish = round(time.time() - t_pol_start, 2)
 
-        if len(polished_results) > 1 and any(x[3] for x in polished_results):
-            if self.mode in ("metagenome_deep", "unconstrained"):
-                post_purge_id = 0.98
-            elif self.mode == "metagenome":
-                post_purge_id = 0.95
-            else:
-                post_purge_id = 0.92
+        if len(polished_results) > 1:
             purged_pol = post_processor.purge_contained_subsets(
-                [(orig_name, seq, is_c) for (_idx, orig_name, seq, is_c) in polished_results], min_identity=post_purge_id
+                [(orig_name, seq, is_c) for (_idx, orig_name, seq, is_c) in polished_results],
+                min_identity=post_polish_id,
             )
             if len(purged_pol) < len(polished_results):
                 self._log(f"           [Post-Polish Dedup] Retained {len(purged_pol)} / {len(polished_results)} contig(s).")
@@ -592,12 +730,17 @@ class NGCSAssembler:
         fallback_depth = round(total_clean_bases / tot_final_len, 1) if tot_final_len > 0 and total_clean_bases > 0 else 0.0
         contigs = []
         for (c_sub_idx, orig_name, raw_p_seq, is_closed) in polished_results:
-            polished_seq = post_processor.scrub_internal_repeat_artifacts(raw_p_seq)
+            # 仅对低复杂度极端人工伪影触发内部重复清洗，避免误截断合法基因组的真实短串联重复
+            polished_seq = (
+                post_processor.scrub_internal_repeat_artifacts(raw_p_seq)
+                if post_processor.is_low_complexity(raw_p_seq)
+                else raw_p_seq
+            )
             actual_gc = (
                 polished_seq.count("G") + polished_seq.count("C") + polished_seq.count("g") + polished_seq.count("c")
             ) / max(1, len(polished_seq)) * 100.0
             c_depth = exact_depth_map.get(orig_name, fallback_depth)
-            real_closed = bool(is_closed and (c_depth >= 5.0 or (c_depth == 0.0 and fallback_depth == 0.0)))
+            real_closed = is_closed and (c_depth >= 5.0 or (c_depth == 0.0 and fallback_depth == 0.0))
             contig_name = f"ngcs_chromosome_{c_sub_idx}" if real_closed else f"ngcs_contig_{c_sub_idx}"
             contigs.append({
                 "id": c_sub_idx,
@@ -758,7 +901,9 @@ class NGCSAssembler:
                 rs, backbone_fq, output_dir, read_ids, read_gcs, avg_read_len, is_meta
             )
             polished_results, exact_depth_map, post_processor, dur_post, dur_polish = self._curate_and_polish(
-                raw_scaffolds, used_string_graph, is_meta, total_clean_bases, polish_fq, output_dir
+                raw_scaffolds, used_string_graph, is_meta, total_clean_bases, polish_fq, output_dir,
+                dv_mode=self._last_dv_kernel[0],
+                dv_sigma_l=self._last_dv_kernel[1],
             )
             stage_timings = {
                 "Phase01_DataIngestion_s": dur_phase1,

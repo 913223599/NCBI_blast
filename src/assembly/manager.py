@@ -175,6 +175,7 @@ class AssemblyManager:
                 stats = dict(ctx.get("assembly_stats") or {})
                 self.logger.info(f"任务 {task_id} 组装成功完成! 产物: {asm_fasta} | 指标: {stats}")
 
+                post_report: Optional[Dict[str, Any]] = None
                 is_phage_or_virus = sample_type.upper() in ("PHAGE", "VIRUS")
                 if is_phage_or_virus and params.get("enable_phage_postprocess", True) and asm_fasta:
                     try:
@@ -182,10 +183,42 @@ class AssemblyManager:
                         post_step.on_progress = on_step_progress
                         post_step.on_log = on_step_log
                         await post_step.execute()
+                        raw_post_report = ctx.get("phage_postprocess_report")
+                        if isinstance(raw_post_report, dict) and not raw_post_report.get("skipped"):
+                            post_report = raw_post_report
                     except Exception as pp_exc:
                         self.logger.warning(f"任务 {task_id} 噬菌体后置精修失败（保留原始组装产物）: {pp_exc}")
 
-                checkv_input_fasta = ctx.get("standardized_fasta") or asm_fasta
+                std_fasta_path = ctx.get("standardized_fasta")
+                if std_fasta_path and Path(std_fasta_path).is_file():
+                    stats["standardized_fasta"] = str(std_fasta_path)
+
+                if post_report is not None:
+                    circ_info = post_report.get("circularity") or {}
+                    dtr_info = post_report.get("dtr_itr") or {}
+                    pkg_info = post_report.get("packaging") or {}
+                    reor_info = post_report.get("reorientation") or {}
+                    # 以噬菌体后置校验结果同步环化状态，避免 CheckV 与入库指标脱节
+                    if "verified_circular" in circ_info:
+                        stats["is_circular"] = bool(circ_info["verified_circular"])
+                    stats["phage_postprocess"] = {
+                        "primary_contig": post_report.get("primary_contig"),
+                        "primary_length_bp": post_report.get("primary_length_bp"),
+                        "core_length_bp": circ_info.get("core_length_bp"),
+                        "verified_circular": bool(circ_info.get("verified_circular", False)),
+                        "circular_method": circ_info.get("method"),
+                        "spanning_reads": int(circ_info.get("spanning_reads") or 0),
+                        "spanning_pairs": int(circ_info.get("spanning_pairs") or 0),
+                        "dtr_len": int(dtr_info.get("dtr_len") or 0),
+                        "itr_len": int(dtr_info.get("itr_len") or 0),
+                        "packaging_strategy": pkg_info.get("strategy"),
+                        "packaging_confidence": pkg_info.get("confidence"),
+                        "rotated_contigs": int(reor_info.get("rotated_contigs") or 0),
+                        "reorient_method": reor_info.get("method"),
+                        "standardized_fasta": stats.get("standardized_fasta"),
+                    }
+
+                checkv_input_fasta = stats.get("standardized_fasta") or asm_fasta
                 if (
                     is_phage_or_virus
                     and config.get("enable_checkv", True)
@@ -206,6 +239,21 @@ class AssemblyManager:
                                     encoding="utf-8",
                                 )
                                 stats["checkv"] = cv_dict["primary"]
+                                self.logger.info(
+                                    "任务 %s CheckV 评估完成 (%s): quality=%s completeness=%s contamination=%s",
+                                    task_id,
+                                    cv_res.status,
+                                    cv_res.primary.checkv_quality,
+                                    cv_res.primary.completeness,
+                                    cv_res.primary.contamination,
+                                )
+                            else:
+                                self.logger.warning(
+                                    "任务 %s CheckV 评估未产出结果 (status=%s): %s",
+                                    task_id,
+                                    cv_res.status,
+                                    cv_res.reason or "未知原因",
+                                )
                         except Exception as cv_exc:
                             self.logger.warning(f"任务 {task_id} CheckV 评估失败（不影响组装结果）: {cv_exc}")
 

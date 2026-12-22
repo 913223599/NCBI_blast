@@ -70,7 +70,7 @@ def _oriented_seq(unitig_dict: Dict[str, str], node: NodeOri) -> str:
 
 
 def _clamp_threads(threads: int, cpu_ratio: float = 0.90) -> int:
-    t = get_adaptive_cpu_count(cpu_ratio) if threads <= 0 else int(threads)
+    t = get_adaptive_cpu_count(cpu_ratio) if threads <= 0 else threads
     return max(1, min(t, MAX_THREADS))
 
 
@@ -366,25 +366,48 @@ def resolve_scaffold_circularity(
 
 
 def classify_scaffolds_by_coverage(scaffolds: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """根据测序覆盖深度与环化拓扑将组装片段进行主次分群。"""
+    """根据测序覆盖深度与环化拓扑将组装片段进行主次分群，防止超高拷贝噬菌体扭曲基线。"""
     if not scaffolds:
         return scaffolds
 
-    max_depth = max((s.get("mean_depth", 1.0) for s in scaffolds), default=1.0)
-    max_len = max((s.get("length", 0) for s in scaffolds), default=0)
+    max_depth = max((float(s.get("mean_depth", 0.0) or 0.0) for s in scaffolds), default=1.0)
+    if max_depth <= 0.0:
+        max_depth = 1.0
+    max_len = max((int(s.get("length", 0) or 0) for s in scaffolds), default=0)
+
+    # 以长度加权中位深度作为参考标尺，避免单一极端高拷贝伴随噬菌体拉高阈值误踢主染色体/亚株
+    depth_pool = sorted(
+        (float(s.get("mean_depth", 0.0) or 0.0), int(s.get("length", 0) or 0))
+        for s in scaffolds
+        if float(s.get("mean_depth", 0.0) or 0.0) > 0.0 and int(s.get("length", 0) or 0) > 0
+    )
+    ref_depth = max_depth
+    if depth_pool:
+        half_w = sum(w for _, w in depth_pool) / 2.0
+        acc = 0.0
+        for d_val, w_val in depth_pool:
+            acc += w_val
+            if acc >= half_w:
+                ref_depth = d_val
+                break
 
     for s in scaffolds:
-        depth = s.get("mean_depth", 0.0)
-        is_circ = s.get("circular", False)
-        length = s.get("length", 0)
+        depth = float(s.get("mean_depth", 0.0) or 0.0)
+        is_circ = bool(s.get("circular", False))
+        length = int(s.get("length", 0) or 0)
 
-        if is_circ and depth >= 0.05 * max_depth:
+        if is_circ and length >= 1500 and (depth >= 0.01 * max_depth or depth >= 0.15 * ref_depth or depth >= 3.0):
             s["is_primary"] = True
             s["classification"] = "Target Chromosome (Circular)"
-        elif length >= 100000 or length >= 0.5 * max_len or (depth >= 0.25 * max_depth and length >= 5000):
+        elif (
+            length >= 100000
+            or length >= 0.5 * max_len
+            or (depth >= 0.25 * max_depth and length >= 2000)
+            or (length >= 10000 and (depth >= 0.15 * ref_depth or depth >= 3.0))
+        ):
             s["is_primary"] = True
             s["classification"] = "Primary Scaffold (Linear)"
-        elif depth < 0.15 * max_depth:
+        elif depth < 0.05 * ref_depth and depth < 3.0 and length < 10000:
             s["is_primary"] = False
             s["classification"] = "Host / Minor Residual"
         else:
@@ -402,7 +425,7 @@ def select_reciprocal_bridges(
     """仅保留两端互为唯一显著胜者的有向桥接边。"""
     def clear_winner(scores: Dict[NodeOri, int]) -> Optional[Tuple[NodeOri, int]]:
         eligible = sorted(
-            ((target, int(score)) for target, score in scores.items() if score >= min_support),
+            ((target, score) for target, score in scores.items() if score >= min_support),
             key=lambda item: (-item[1], item[0]),
         )
         if not eligible:
@@ -767,7 +790,7 @@ def _consensus_short_gap(gap_seqs: List[str]) -> Optional[str]:
     if len(gap_seqs) < 3:
         return None
     lens = [len(s) for s in gap_seqs]
-    med_l = int(round(median(lens)))
+    med_l = round(median(lens))
     if med_l <= 0:
         return ""
     tol = max(2, int(med_l * 0.25))
@@ -882,7 +905,7 @@ def _select_edge_with_consensus(
         use_seqs = sub_seqs if len(sub_seqs) >= 3 else (edge_gap_seqs if len(expanded_chain) == 2 else [])
         if len(use_seqs) < 3:
             return None
-        sub_med = int(round(median(len(s) for s in use_seqs)))
+        sub_med = round(median(len(s) for s in use_seqs))
         if sub_med == 0 and abs(est_bp) <= 2:
             return ""
         if 0 < sub_med < 60:
@@ -963,7 +986,7 @@ def _select_edge_with_consensus(
     # 若逐子间隙修补仍留下未解决的 N 断口（例如高度破碎的 VNTR 微卫星），
     # 且整条大边自身有充足完整跨越长读段，才退回整段 racon 共识一次性无缝填补
     if subgap_failed and len(expanded_chain) > 2 and enable_racon and len(edge_gap_seqs) >= 3:
-        sub_med = int(round(median(len(s) for s in edge_gap_seqs)))
+        sub_med = round(median(len(s) for s in edge_gap_seqs))
         if sub_med >= 40:
             full_cons = _racon_consensus_gap(edge_gap_seqs, threads=threads)
             if full_cons:
@@ -1010,6 +1033,96 @@ def _merge_transition_edge(
         slice_map[(rc_src, rc_dst)].append((r_id, q_slice[0], q_slice[1], True))
 
 
+def _compute_component_median_depths(
+    records: List[Dict[str, Any]],
+    out_edges: Dict[NodeOri, Dict[NodeOri, int]],
+    in_edges: Dict[NodeOri, Dict[NodeOri, int]],
+    read_pair_adj: Dict[NodeOri, Set[NodeOri]],
+    read_in_adj: Dict[NodeOri, Set[NodeOri]],
+    ont_depth: Dict[str, float],
+    global_median_depth: float,
+) -> Tuple[Dict[str, float], Dict[str, int]]:
+    """按无向连通分量独立估算加权中位深度（忽略 <300bp 碎片；代表长度不足时回退全局中位数）。"""
+    rec_by_name: Dict[str, Dict[str, Any]] = {r["name"]: r for r in records}
+    undir_adj: Dict[str, Set[str]] = defaultdict(set)
+
+    def _link_pair(a_name: str, b_name: str) -> None:
+        if a_name != b_name and a_name in rec_by_name and b_name in rec_by_name:
+            undir_adj[a_name].add(b_name)
+            undir_adj[b_name].add(a_name)
+
+    for src, dsts in out_edges.items():
+        for dst in dsts:
+            _link_pair(src[0], dst[0])
+    for dst, srcs in in_edges.items():
+        for src in srcs:
+            _link_pair(src[0], dst[0])
+    for src, dsts in read_pair_adj.items():
+        for dst in dsts:
+            _link_pair(src[0], dst[0])
+    for dst, srcs in read_in_adj.items():
+        for src in srcs:
+            _link_pair(src[0], dst[0])
+
+    visited: Set[str] = set()
+    comp_median_map: Dict[str, float] = {}
+    comp_size_map: Dict[str, int] = {}
+
+    for start_name in rec_by_name:
+        if start_name in visited:
+            continue
+        comp: List[str] = []
+        stack = [start_name]
+        visited.add(start_name)
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for nb in undir_adj.get(cur, ()):
+                if nb not in visited:
+                    visited.add(nb)
+                    stack.append(nb)
+
+        # 过滤 <300bp 碎片，计算分量内部长度加权中位深度
+        pool: List[Tuple[float, int]] = []
+        long_total_len = 0
+        max_node_len = 0
+        for n in comp:
+            r = rec_by_name[n]
+            length = r["length"]
+            if length > max_node_len:
+                max_node_len = length
+            if length < 300:
+                continue
+            d = r["sr_depth"] if (r["sr_depth"] is not None and r["sr_depth"] > 0) else ont_depth.get(n, 0.0)
+            if d > 0:
+                pool.append((d, length))
+                long_total_len += length
+
+        has_enough_rep = (
+            bool(pool)
+            and (long_total_len >= 5000 or max_node_len >= 3000 or (len(pool) >= 2 and long_total_len >= 3000))
+        )
+        if has_enough_rep:
+            pool.sort(key=lambda x: x[0])
+            half_w = sum(w for _, w in pool) / 2.0
+            acc = 0.0
+            comp_med = pool[-1][0]
+            for d_val, w_val in pool:
+                acc += w_val
+                if acc >= half_w:
+                    comp_med = d_val
+                    break
+        else:
+            comp_med = global_median_depth
+
+        c_size = len(comp)
+        for n in comp:
+            comp_median_map[n] = comp_med
+            comp_size_map[n] = c_size
+
+    return comp_median_map, comp_size_map
+
+
 def _build_repeat_and_unique_sets(
     records: List[Dict[str, Any]],
     out_edges: Dict[NodeOri, Dict[NodeOri, int]],
@@ -1020,12 +1133,21 @@ def _build_repeat_and_unique_sets(
     read_in_adj: Dict[NodeOri, Set[NodeOri]],
 ) -> Tuple[Set[str], Set[str], Set[str], float]:
     """
-    自动分类节点为：
+    按连通分量独立基线深度自动分类节点为：
       - independent_circular: 短读长已确认闭环且无外部强冲突的独立质粒/噬菌体；
-      - repeat_nodes: 高拷贝深度（>=1.6x 中位深度）或拓扑分支度 >=2 的可复用重复 unitig；
+      - repeat_nodes: 相对所属分量高拷贝（>=1.75x 分量中位深度）且满足拓扑分叉或短重复特征的 unitig；
       - unique_nodes: 可作为长读长桥接锚点的唯一侧翼 unitig。
     """
     median_depth = _weighted_median_depth(records, ont_depth)
+    comp_median_map, comp_size_map = _compute_component_median_depths(
+        records=records,
+        out_edges=out_edges,
+        in_edges=in_edges,
+        read_pair_adj=read_pair_adj,
+        read_in_adj=read_in_adj,
+        ont_depth=ont_depth,
+        global_median_depth=median_depth,
+    )
     repeat_nodes: Set[str] = set()
     independent_circular: Set[str] = set()
     unique_nodes: Set[str] = set()
@@ -1035,45 +1157,53 @@ def _build_repeat_and_unique_sets(
         length = r["length"]
         sr_circ = r["sr_circular"]
         depth = r["sr_depth"] if (r["sr_depth"] is not None and r["sr_depth"] > 0) else ont_depth.get(name, 0.0)
+        base_depth = comp_median_map.get(name, median_depth)
         span_cnt = len(circular_spanning.get(name, set()))
 
-        # 独立闭环分子保护（例如 50kb plasmid1, 45kb phage_a, 60kb phage_b）
+        dbg_out_max = max(len(out_edges.get((name, "+"), {})), len(out_edges.get((name, "-"), {})))
+        dbg_in_max = max(len(in_edges.get((name, "+"), {})), len(in_edges.get((name, "-"), {})))
+        lr_out_max = max(len(read_pair_adj.get((name, "+"), set())), len(read_pair_adj.get((name, "-"), set())))
+        lr_in_max = max(len(read_in_adj.get((name, "+"), set())), len(read_in_adj.get((name, "-"), set())))
         dbg_deg = (
             len(out_edges.get((name, "+"), {}))
             + len(in_edges.get((name, "+"), {}))
             + len(out_edges.get((name, "-"), {}))
             + len(in_edges.get((name, "-"), {}))
         )
+        lr_deg = (
+            len(read_pair_adj.get((name, "+"), set()))
+            + len(read_in_adj.get((name, "+"), set()))
+            + len(read_pair_adj.get((name, "-"), set()))
+            + len(read_in_adj.get((name, "-"), set()))
+        )
+
+        # 独立闭环分子保护（例如 50kb plasmid1, 45kb phage_a, 60kb phage_b）
         if sr_circ and length >= 2000 and (dbg_deg == 0 or span_cnt >= 3):
             independent_circular.add(name)
             unique_nodes.add(name)
             continue
 
-        # 判定重复节点（允许在多条长读长路径中被多次复用）
-        # 低覆盖/稀疏比对场景（中位深度 < 5x）不单凭深度比值判重复，避免把端点唯一锚点误判为 repeat
-        high_depth = (median_depth >= 5.0 and depth >= 1.6 * median_depth) or (
-            median_depth >= 5.0 and length <= 1500 and depth >= 1.32 * median_depth
-        ) or (
-            median_depth >= 0.5
-            and depth >= 2.2 * median_depth
-            and (len(out_edges.get((name, "+"), {})) + len(in_edges.get((name, "+"), {})) >= 2)
-        )
-        dbg_branch = (
-            len(out_edges.get((name, "+"), {})) >= 2
-            or len(in_edges.get((name, "+"), {})) >= 2
-            or len(out_edges.get((name, "-"), {})) >= 2
-            or len(in_edges.get((name, "-"), {})) >= 2
-        )
-        lr_branch = (
-            len(read_pair_adj.get((name, "+"), set())) >= 2
-            or len(read_in_adj.get((name, "+"), set())) >= 2
-            or len(read_pair_adj.get((name, "-"), set())) >= 2
-            or len(read_in_adj.get((name, "-"), set())) >= 2
-        )
+        dbg_branch = (dbg_out_max >= 2) or (dbg_in_max >= 2)
+        lr_branch = (lr_out_max >= 2) or (lr_in_max >= 2)
+        both_deg_ge2 = (dbg_out_max >= 2 and dbg_in_max >= 2) or (lr_out_max >= 2 and lr_in_max >= 2)
+        is_solo_long = comp_size_map.get(name, 1) == 1 and length >= 2000 and dbg_deg == 0 and lr_deg == 0
+
+        # 基于所属分量相对拷贝数判定重复，避免独立高拷贝质粒/噬菌体被误标为宿主重复
+        high_depth = False
+        if not is_solo_long:
+            if base_depth >= 5.0 and depth >= 1.75 * base_depth:
+                if both_deg_ge2 or dbg_branch or lr_branch or length <= 1500:
+                    high_depth = True
+            elif (
+                (base_depth >= 5.0 and length <= 1500 and depth >= 1.32 * base_depth and (dbg_branch or lr_branch))
+                or (base_depth >= 0.5 and depth >= 2.2 * base_depth and dbg_deg >= 2)
+            ):
+                high_depth = True
+
         # 高深度孤立长 unitig（>=20kb 且无 dBG/LR 双向分叉）不因高深度误判为 repeat
         if high_depth and length >= 20000 and not dbg_branch and not lr_branch:
             high_depth = False
-        if high_depth or (dbg_branch and length <= 15000) or (lr_branch and length <= 12000 and depth >= 1.35 * median_depth):
+        if high_depth or (dbg_branch and length <= 15000) or (lr_branch and length <= 12000 and depth >= 1.35 * base_depth):
             repeat_nodes.add(name)
         else:
             unique_nodes.add(name)
@@ -1135,8 +1265,13 @@ def _map_and_parse_unitig_paf(
                                 (t_st <= 150 or t_en >= t_len - 150) and aln_len >= 0.45 * min(t_len, q_len) and ident >= min_ident_edge
                             )
                         )
-                    else:
+                    elif t_len >= 500:
                         ok = aln_len >= max(100, int(0.60 * t_len)) and ident >= min_ident
+                    else:
+                        # 短读极端破碎场景保留有意义的 <500bp 节点命中，支持亚株气泡串接
+                        min_aln_short = max(60, int(0.55 * t_len)) if t_len >= 60 else max(40, int(0.85 * t_len))
+                        min_ident_short = 0.75 if has_cigar else 0.55
+                        ok = t_len >= 40 and aln_len >= min_aln_short and ident >= min_ident_short
                     if ok:
                         read_bridges[parts[0]].append({
                             "q_st": q_st, "q_en": q_en, "q_len": q_len,
@@ -1272,14 +1407,27 @@ def _solve_hybrid_bridges(
         if added == 0:
             break
 
-    tier2 = select_reciprocal_bridges(transitions, min_support=2, dominance_ratio=2.0)
+    # 允许低丰度独立分子入选（支持度 >= 2 且唯一清胜 >= 2.5x），同时维持对高丰度噪声竞争边的过滤
+    tier2 = select_reciprocal_bridges(transitions, min_support=2, dominance_ratio=2.5)
     used_in_sel = set(selected_bridges.values())
     for src, dst in tier2.items():
         if src in selected_bridges or _rc_node(dst) in selected_bridges or dst in used_in_sel or _rc_node(src) in used_in_sel:
             continue
-        if sum(1 for v in transitions.get(src, {}).values() if v >= 2) == 1 and sum(1 for dm in transitions.values() if dm.get(dst, 0) >= 2) == 1:
+        out_scores = transitions.get(src, {})
+        sup = out_scores.get(dst, 0)
+        if sup < 2:
+            continue
+        other_out = [v for t, v in out_scores.items() if t != dst and v >= 2]
+        other_in = [dm.get(dst, 0) for s, dm in transitions.items() if s != src and dm.get(dst, 0) >= 2]
+        out_clear = (not other_out) or (sup >= 2.5 * max(other_out))
+        in_clear = (not other_in) or (sup >= 2.5 * max(other_in))
+        if out_clear and in_clear:
             selected_bridges[src] = dst
             used_in_sel.add(dst)
+            rc_src, rc_dst = _rc_node(dst), _rc_node(src)
+            if rc_src not in selected_bridges and rc_dst not in used_in_sel:
+                selected_bridges[rc_src] = rc_dst
+                used_in_sel.add(rc_dst)
 
     reverse_bridges = {dst: src for src, dst in selected_bridges.items()}
     return selected_bridges, reverse_bridges, transition_midpaths, transition_gaps, transition_gap_slices, transitions, promoted_repeats
@@ -1457,7 +1605,7 @@ def _build_pair_gap_slices(clean_chains) -> Dict[Tuple[NodeOri, NodeOri], List[T
                 continue
             n1, n2 = (h1["target"], h1["strand"]), (h2["target"], h2["strand"])
             st_q, en_q = int(h1["q_en"]), int(h2["q_st"])
-            if en_q >= st_q and (en_q - st_q) <= 15000:
+            if en_q >= st_q and (en_q - st_q) <= 50000:
                 if len(pair_gap_slices[(n1, n2)]) < 30:
                     pair_gap_slices[(n1, n2)].append((r_id, st_q, en_q, False))
                 rc_key = (_rc_node(n2), _rc_node(n1))
@@ -1493,6 +1641,115 @@ def _append_unreused_repeats(
         })
 
 
+def _load_hybrid_gfa(
+    gfa_path: str,
+) -> Tuple[List[Dict[str, Any]], Dict[NodeOri, Dict[NodeOri, int]], Dict[NodeOri, Dict[NodeOri, int]], int]:
+    """
+    解析标准 GFA v1 的 S 行（DP:f:、KC:i:、CL:i:）与 L 行（<ovlp>M），
+    双向对称构建拓扑边与兼容 _read_fasta_with_meta 的记录列表。
+    """
+    if not gfa_path or not os.path.exists(gfa_path):
+        return [], {}, {}, 0
+
+    records: List[Dict[str, Any]] = []
+    valid_names: Set[str] = set()
+    raw_links: List[Tuple[str, str, str, str, int]] = []
+    k_counter: Counter = Counter()
+
+    try:
+        with open(gfa_path, "r", encoding="utf-8", errors="ignore") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("S\t"):
+                    parts = line.split("\t")
+                    if len(parts) < 3:
+                        continue
+                    name = parts[1].strip()
+                    seq = parts[2].strip().upper()
+                    if not name or not seq or seq == "*":
+                        continue
+                    dp_val: Optional[float] = None
+                    kc_val: Optional[int] = None
+                    is_circ = False
+                    for tok in parts[3:]:
+                        if tok.startswith("DP:f:"):
+                            try:
+                                dp_val = float(tok[5:])
+                            except ValueError:
+                                dp_val = None
+                        elif tok.startswith("KC:i:"):
+                            try:
+                                kc_val = int(tok[5:])
+                            except ValueError:
+                                kc_val = None
+                        elif tok.startswith("CL:i:"):
+                            is_circ = tok[5:].strip() == "1"
+                    if (dp_val is None or dp_val <= 0.0) and kc_val is not None and kc_val > 0:
+                        dp_val = round(kc_val / float(max(1, len(seq))), 2)
+                    circ_tag = "true" if is_circ else "false"
+                    depth_tag = f" depth={dp_val:.2f}x" if (dp_val is not None and dp_val > 0.0) else ""
+                    records.append({
+                        "name": name,
+                        "header": f"{name} length={len(seq)} circular={circ_tag}{depth_tag}",
+                        "sequence": seq,
+                        "length": len(seq),
+                        "sr_circular": is_circ,
+                        "sr_depth": dp_val if (dp_val is not None and dp_val > 0.0) else None,
+                    })
+                    valid_names.add(name)
+                elif line.startswith("L\t"):
+                    parts = line.split("\t")
+                    if len(parts) < 6:
+                        continue
+                    u1, s1, u2, s2, cig = parts[1].strip(), parts[2].strip(), parts[3].strip(), parts[4].strip(), parts[5].strip()
+                    if s1 not in ("+", "-") or s2 not in ("+", "-"):
+                        continue
+                    m_ov = re.match(r"^(\d+)M$", cig)
+                    if not m_ov:
+                        continue
+                    ovlp = int(m_ov.group(1))
+                    raw_links.append((u1, s1, u2, s2, ovlp))
+    except OSError as exc:
+        logger.warning("读取 assembly.gfa 失败 (%s): %s", gfa_path, exc)
+        return [], {}, {}, 0
+
+    if not records:
+        return [], {}, {}, 0
+
+    out_edges: Dict[NodeOri, Dict[NodeOri, int]] = defaultdict(dict)
+    in_edges: Dict[NodeOri, Dict[NodeOri, int]] = defaultdict(dict)
+    for u1, s1, u2, s2, ovlp in raw_links:
+        if u1 not in valid_names or u2 not in valid_names:
+            continue
+        src: NodeOri = (u1, s1)
+        dst: NodeOri = (u2, s2)
+        if ovlp > out_edges[src].get(dst, -1):
+            out_edges[src][dst] = ovlp
+            in_edges[dst][src] = ovlp
+        rc_src = _rc_node(src)
+        rc_dst = _rc_node(dst)
+        if ovlp > out_edges[rc_dst].get(rc_src, -1):
+            out_edges[rc_dst][rc_src] = ovlp
+            in_edges[rc_src][rc_dst] = ovlp
+        if ovlp > 0:
+            k_counter[ovlp] += 1
+
+    dominant_k = k_counter.most_common(1)[0][0] if k_counter else 0
+    return records, out_edges, in_edges, dominant_k
+
+
+def _write_gfa_nodes_fasta(path: str, records: List[Dict[str, Any]]) -> None:
+    """将 GFA S 节点序列写出为供 minimap2 比对的临时 FASTA，确保节点 ID 严格对齐。"""
+    with open(path, "w", encoding="utf-8") as fh:
+        for r in records:
+            fh.write(f">{r['name']}\n")
+            seq = r["sequence"]
+            for i in range(0, len(seq), 80):
+                fh.write(seq[i : i + 80] + "\n")
+
+
 def _load_hybrid_unitigs(unitigs_fa: str, prefer_full_unitigs: bool):
     orig_records = _read_fasta_with_meta(unitigs_fa)
     if not orig_records:
@@ -1519,29 +1776,59 @@ def assemble_hybrid_from_unitigs(
     prefer_full_unitigs: bool = True,
 ) -> dict:
     """
-    以二代 0-Indel 高保真 Unitigs 为骨架，通过三代长读长重复单元复用穿透、
-    5'+3' 双向延伸、多 unitig 闭环与 Zero-N 共识补洞，产出高精度混合组装全基因组。
+    以二代 0-Indel 高保真 GFA 真图/Unitigs 为骨架，通过三代长读长重复单元复用穿透、
+    5'+3' 双向延伸、多 unitig 闭环、Zero-N 共识补洞及 Polypolish-lite 短读抛光，
+    产出高精度混合组装全基因组。
     """
     t0 = time.time()
     threads = _clamp_threads(threads, cpu_ratio)
     stage_timings: Dict[str, float] = {}
-    _ = (sr_r1, sr_r2)
 
-    records, orig_names, active_unitigs_fa, used_full_unitigs = _load_hybrid_unitigs(unitigs_fa, prefer_full_unitigs)
-    if not records:
-        return {"output_fasta": output_fasta, "total_contigs": 0, "total_length_bp": 0}
+    used_gfa_graph = False
+    gfa_tmp_dir = ""
+    out_edges: Dict[NodeOri, Dict[NodeOri, int]] = {}
+    in_edges: Dict[NodeOri, Dict[NodeOri, int]] = {}
+    dominant_k = 0
+    records: List[Dict[str, Any]] = []
+    orig_names: Set[str] = set()
+    active_unitigs_fa = unitigs_fa
+    used_full_unitigs = False
+
+    t_dbg = time.time()
+    if prefer_full_unitigs:
+        gfa_path = os.path.join(os.path.dirname(os.path.abspath(unitigs_fa)), "assembly.gfa")
+        if os.path.exists(gfa_path):
+            gfa_records, gfa_out, gfa_in, gfa_k = _load_hybrid_gfa(gfa_path)
+            if gfa_records and (gfa_out or gfa_in or len(gfa_records) > 0):
+                records = gfa_records
+                out_edges = gfa_out
+                in_edges = gfa_in
+                dominant_k = gfa_k
+                used_gfa_graph = True
+                used_full_unitigs = True
+                gfa_tmp_dir = tempfile.mkdtemp(prefix="ngcs_gfa_fa_")
+                active_unitigs_fa = os.path.join(gfa_tmp_dir, "gfa_nodes.fasta")
+                _write_gfa_nodes_fasta(active_unitigs_fa, records)
+
+    if not used_gfa_graph:
+        records, orig_names, active_unitigs_fa, used_full_unitigs = _load_hybrid_unitigs(unitigs_fa, prefer_full_unitigs)
+        if not records:
+            return {"output_fasta": output_fasta, "total_contigs": 0, "total_length_bp": 0}
+        unitig_dict_tmp: Dict[str, str] = {r["name"]: r["sequence"] for r in records}
+        out_edges, in_edges, dominant_k = _build_exact_overlap_graph(unitig_dict_tmp, min_k=25, max_k=150)
+    stage_timings["dbg_overlap_build_s"] = round(time.time() - t_dbg, 3)
 
     unitig_dict: Dict[str, str] = {r["name"]: r["sequence"] for r in records}
     unitig_meta: Dict[str, Dict[str, Any]] = {r["name"]: r for r in records}
     out_dir = os.path.dirname(os.path.abspath(output_fasta))
     os.makedirs(out_dir, exist_ok=True)
 
-    t_dbg = time.time()
-    out_edges, in_edges, dominant_k = _build_exact_overlap_graph(unitig_dict, min_k=25, max_k=150)
-    stage_timings["dbg_overlap_build_s"] = round(time.time() - t_dbg, 3)
-
     t_mm = time.time()
-    read_bridges, unitig_stats = _map_and_parse_unitig_paf(active_unitigs_fa, ont_fq, unitig_dict, threads)
+    try:
+        read_bridges, unitig_stats = _map_and_parse_unitig_paf(active_unitigs_fa, ont_fq, unitig_dict, threads)
+    finally:
+        if gfa_tmp_dir:
+            shutil.rmtree(gfa_tmp_dir, ignore_errors=True)
     stage_timings["minimap2_s"] = round(time.time() - t_mm, 3)
 
     t_parse = time.time()
@@ -1567,7 +1854,8 @@ def assemble_hybrid_from_unitigs(
         "direct_bridges_selected": 0, "repeat_bridges_selected": 0, "dbg_path_filled_hops": 0,
         "short_consensus_gaps_filled": 0, "racon_consensus_gaps_filled": 0, "honest_n_gaps_left": 0,
         "hairpin_reads_split": hairpin_splits_total, "promoted_repeats_count": promoted_repeats,
-        "used_full_unitigs_graph": used_full_unitigs, "dominant_dbg_overlap_k": dominant_k,
+        "used_full_unitigs_graph": used_full_unitigs, "used_gfa_graph": used_gfa_graph,
+        "dominant_dbg_overlap_k": dominant_k,
         "median_single_depth": round(median_depth, 2), "repeat_nodes_count": len(repeat_nodes),
         "unique_nodes_count": len(unique_nodes), "independent_circular_count": len(independent_circular),
     }
@@ -1639,6 +1927,32 @@ def assemble_hybrid_from_unitigs(
     for idx, s in enumerate(final_scaffolds, start=1):
         s["name"] = f"ngcs_hybrid_scaffold_{idx}"
 
+    # 短读防嵌合抛光（延迟导入 polypolish_lite，故障仅告警不中断产出）
+    polypolish_stats: Dict[str, Any] = {"status": "skipped", "reason": "no_short_reads"}
+    if sr_r1 and os.path.exists(sr_r1):
+        t_pol = time.time()
+        try:
+            from src.assembly.ngcs.shortread.polypolish_lite import polish_scaffolds_polypolish
+
+            sr_r2_use = sr_r2 if (sr_r2 and sr_r2 != "-" and os.path.exists(sr_r2)) else None
+            final_scaffolds, polypolish_stats = polish_scaffolds_polypolish(
+                scaffolds=final_scaffolds,
+                sr_r1=sr_r1,
+                sr_r2=sr_r2_use,
+                threads=threads,
+                logger_fn=logger.info,
+            )
+            for s in final_scaffolds:
+                if "sequence" in s:
+                    s["length"] = len(s["sequence"])
+        except ImportError as exc:
+            logger.warning("polypolish_lite 不可用，跳过短读抛光: %s", exc)
+            polypolish_stats = {"status": "skipped", "reason": f"import_error: {exc}"}
+        except Exception as exc:
+            logger.warning("polypolish_lite 抛光失败，保留原 scaffold: %s", exc)
+            polypolish_stats = {"status": "failed", "error": str(exc)}
+        stage_timings["polypolish_s"] = round(time.time() - t_pol, 3)
+
     _write_hybrid_fasta(output_fasta, final_scaffolds, "Contig")
     primary_fa = os.path.join(out_dir, "assembly.primary.fasta")
     primary_scaffolds = [s for s in final_scaffolds if s.get("is_primary", False)] or ([final_scaffolds[0]] if final_scaffolds else [])
@@ -1658,6 +1972,7 @@ def assemble_hybrid_from_unitigs(
         "primary_contigs": len(primary_scaffolds), "total_length_bp": sum(s["length"] for s in final_scaffolds),
         "primary_length_bp": sum(s["length"] for s in primary_scaffolds), "duration_seconds": dur,
         "stage_timings": stage_timings, "bridge_stats": bridge_stats,
+        "polypolish_stats": polypolish_stats,
         "scaffolds": [
             {
                 "name": s["name"], "length": s["length"], "circular": s["circular"],

@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 85 份文档，含发布清单与 84 份分类子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 86 份文档，含发布清单与 85 份分类子文档）。
 
 ## 目录结构
 
@@ -106,6 +106,7 @@ docs/
 - [records/engineering/ngcs_builtin_migration_record.md](records/engineering/ngcs_builtin_migration_record.md) — NGCS 拼接引擎内置化迁移与验收记录（三大引擎迁入、C++20 本地构建、规范收口与端到端 QUAST 验收）
 - [records/engineering/ngcs_realdata_optimization_report.md](records/engineering/ngcs_realdata_optimization_report.md) — NGCS 真实测序数据瓶颈重构与 8 样本验证报告（超高深度频谱修复、O(N) 图简化、内存减半、高 k/迭代 PE 重构与合成回归）
 - [records/engineering/ngcs_v3_accuracy_phasing_report.md](records/engineering/ngcs_v3_accuracy_phasing_report.md) — NGCS v3 精度、分离度与解相重构验证报告（Wave 4A/4B/4C：全读段路径池、多气泡解相、exSPAnder、宽桶谱峰修复、26 套单测与 7 真实样本验收）
+- [records/engineering/ngcs_v4_wave5_report.md](records/engineering/ngcs_v4_wave5_report.md) — NGCS v4 全线拼接算法升级与验收报告（Wave 5A–5F：读段纠错/PE合并/`uint512_kmer`/GFA v1/ONT 双链校准/Polypolish-lite/去调参统计重构/`aer_1` 解剖与通用图算法修复，43 套单测与多样本实测验收）
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 

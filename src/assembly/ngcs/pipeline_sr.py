@@ -203,6 +203,43 @@ def iterative_dovetail(seq_flow_list, min_ovlp: int = 25):
     return [x[0] for x in merged_with_flow]
 
 
+DEFAULT_K_TIERS = "21,31,55,77,99,119"
+
+
+def select_adaptive_k_tiers(fq1: str, fallback: str = DEFAULT_K_TIERS, sample_reads: int = 4000) -> str:
+    """按抽样 FASTQ p90 读长自适应推荐 k-mer 阶梯（PE100/PE150/PE250-300）。"""
+    if not fq1 or not os.path.isfile(fq1):
+        return fallback
+    lengths: List[int] = []
+    opener = gzip.open if fq1.lower().endswith(".gz") else open
+    try:
+        with opener(fq1, "rt", encoding="utf-8", errors="ignore") as fh:
+            while len(lengths) < sample_reads:
+                h = fh.readline()
+                if not h:
+                    break
+                seq = fh.readline().strip()
+                fh.readline()
+                fh.readline()
+                if seq:
+                    lengths.append(len(seq))
+    except OSError:
+        return fallback
+    if not lengths:
+        return fallback
+    lengths.sort()
+    p90 = lengths[min(len(lengths) - 1, int(len(lengths) * 0.9))]
+    if p90 >= 240:
+        return "21,31,55,77,99,127,155,185,215"
+    if p90 >= 180:
+        return "21,31,55,77,99,127,155"
+    if p90 >= 140:
+        return "21,31,55,77,99,119,127"
+    if p90 >= 95:
+        return "21,33,55,77,85"
+    return "21,33,55,67"
+
+
 class NGCSSrAssembler:
     """
     NGCS Production Short-Read Assembler.
@@ -280,6 +317,12 @@ class NGCSSrAssembler:
         has_r2 = bool(fq2 and fq2 != "-")
         max_pairs = (max(1, max_reads // 2) if has_r2 else max_reads) if (max_reads and max_reads > 0) else 0
         cxx_mode = "metagenome" if self.mode in ("metagenome", "metagenome_deep", "unconstrained") else "isolate"
+        active_k_tiers = (
+            select_adaptive_k_tiers(fq1, fallback=DEFAULT_K_TIERS)
+            if self.k_tiers == DEFAULT_K_TIERS
+            else self.k_tiers
+        )
+        out_gfa = os.path.join(os.path.dirname(os.path.abspath(out_fasta)), "assembly.gfa")
 
         cmd = [
             *cmd_prefix,
@@ -288,10 +331,11 @@ class NGCSSrAssembler:
             to_exec_path(out_fasta, use_wsl=use_wsl),
             str(self.threads),
             str(max_pairs),
-            self.k_tiers,
+            active_k_tiers,
             cxx_mode,
             to_exec_path(out_manifest_json, use_wsl=use_wsl),
             to_exec_path(out_repeat_json, use_wsl=use_wsl),
+            to_exec_path(out_gfa, use_wsl=use_wsl),
         ]
 
         import subprocess

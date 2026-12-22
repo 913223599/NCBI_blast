@@ -910,12 +910,12 @@ def test_wave1_pipeline_ont_and_bidirected_metagenome_protections(tmp_path: Path
     out_err, in_err = _mk_bubble_graph(alt_score=400.0, alt_len=1000)
     assert asm_sg._pop_bubbles(out_err, in_err, is_metagenome=True) > 0
 
-    # 2. pipeline.py 按模式设置 purge_contained_subsets 阈值，且低丰度 5x 闭环保留 circular=True
+    # 2. pipeline.py 按模式区分抛光前/抛光后 purge_contained_subsets 阈值，且低丰度 5x 闭环保留 circular=True
     for mode, expected_id in [
         ("isolate", 0.90),
         ("metagenome", 0.95),
-        ("metagenome_deep", 0.98),
-        ("unconstrained", 0.98),
+        ("metagenome_deep", 0.95),
+        ("unconstrained", 0.95),
     ]:
         asm = NGCSAssembler(mode=mode, enable_hierarchical_polish=False, verbose=False)
         captured_ids: List[float] = []

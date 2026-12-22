@@ -31,6 +31,11 @@ logger = logging.getLogger("Assembly.PhagePostprocess")
 _COMPLEMENT_TRANS = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 _WALKER_A_RE = re.compile(r"[AG].{4}GK[ST]")
 _WALKER_B_RE = re.compile(r"[VILMF]{3,5}D[DE]")
+_NON_TERL_EXCLUDE_RE = re.compile(
+    r"\b(?:helicase|dna\s*polymerase|reca|primase|rna\s*polymerase|integrase|transposase|resolvase|recombinase)\b",
+    re.IGNORECASE,
+)
+_TERL_POSITIVE_RE = re.compile(r"\b(?:terminase|terl)\b", re.IGNORECASE)
 
 
 def _rev_comp(seq: str) -> str:
@@ -72,15 +77,265 @@ def _format_fasta(records: Sequence[Tuple[str, str]]) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-def detect_dtr_itr(seq: str, min_len: int = 20, max_ratio: float = 0.25) -> Dict[str, Any]:
-    """精确扫描基因组首尾直接重复 (DTR) 与反向互补末端重复 (ITR)。"""
+def _banded_hw_edit_distance(query: str, target: str, max_ed: int) -> Tuple[int, int, int]:
+    """纯 Python 半全局 (HW) 编辑距离兜底：允许 target 首尾悬垂，超阈值早停。"""
+    m = len(query)
+    n = len(target)
+    if m == 0:
+        return 0, 0, -1
+    if n == 0:
+        return (m, 0, 0) if m <= max_ed else (-1, 0, 0)
+
+    # 简单行滚动 DP：半全局允许 target 左侧零代价跳过（dp[0][j]=0）
+    prev = [0] * (n + 1)
+    start_prev = list(range(n + 1))
+    for i in range(1, m + 1):
+        qi = query[i - 1]
+        cur = [i] + [0] * n
+        start_cur = [0] * (n + 1)
+        row_min = i
+        for j in range(1, n + 1):
+            cost = 0 if qi == target[j - 1] else 1
+            sub = prev[j - 1] + cost
+            ins = prev[j] + 1
+            dele = cur[j - 1] + 1
+            if sub <= ins and sub <= dele:
+                cur[j] = sub
+                start_cur[j] = start_prev[j - 1]
+            elif ins <= dele:
+                cur[j] = ins
+                start_cur[j] = start_prev[j]
+            else:
+                cur[j] = dele
+                start_cur[j] = start_cur[j - 1]
+            if cur[j] < row_min:
+                row_min = cur[j]
+        if row_min > max_ed:
+            return -1, 0, 0
+        prev = cur
+        start_prev = start_cur
+
+    best_ed = max_ed + 1
+    best_j = 0
+    for j in range(1, n + 1):
+        if prev[j] < best_ed:
+            best_ed = prev[j]
+            best_j = j
+    if best_ed > max_ed:
+        return -1, 0, 0
+    return best_ed, start_prev[best_j], best_j - 1
+
+
+def _align_hw_edit_distance(query: str, target: str, max_ed: int) -> Tuple[int, int, int]:
+    """优先复用 edlib_compat，缺失或异常时回退纯 Python 半全局 DP。"""
+    try:
+        from ..ngcs.utils.edlib_compat import edlib
+
+        res = edlib.align(query, target, mode="HW", task="locations", k=max_ed)
+        ed = int(res.get("editDistance", -1))
+        locs = res.get("locations")
+        if ed < 0 or not locs:
+            return -1, 0, 0
+        t_start, t_end = locs[0]
+        return ed, int(t_start), int(t_end)
+    except Exception as exc:
+        logger.debug("edlib_compat 不可用，回退纯 Python 编辑距离: %s", exc)
+        return _banded_hw_edit_distance(query, target, max_ed)
+
+
+def _longest_approx_prefix(
+    a: str,
+    b: str,
+    *,
+    min_len: int,
+    max_mismatch_rate: float = 0.03,
+) -> Tuple[int, int, int]:
+    """在带状 Levenshtein DP 下查找 a 与 b 最长近似匹配前缀，返回 (a_len, b_len, edit_dist)。"""
+    m = len(a)
+    n = len(b)
+    if m < min_len or n < min_len:
+        return 0, 0, -1
+
+    band = max(4, min(16, int(min(m, n) * max_mismatch_rate) + 3))
+    inf = band + 100
+    prev: Dict[int, int] = {j: j for j in range(min(n, band) + 1)}
+    best_a = 0
+    best_b = 0
+    best_ed = -1
+    bad_streak = 0
+
+    for i in range(1, m + 1):
+        j_lo = max(0, i - band)
+        j_hi = min(n, i + band)
+        cur: Dict[int, int] = {}
+        row_min = inf
+        row_j = j_lo
+        ai = a[i - 1]
+        for j in range(j_lo, j_hi + 1):
+            cost_sub = prev.get(j - 1, inf) + (0 if (j > 0 and ai == b[j - 1]) else 1) if j > 0 else inf
+            cost_ins = prev.get(j, inf) + 1
+            cost_del = cur.get(j - 1, inf) + 1 if j > j_lo else inf
+            val = cost_sub if (cost_sub <= cost_ins and cost_sub <= cost_del) else (
+                cost_ins if cost_ins <= cost_del else cost_del
+            )
+            cur[j] = val
+            if val < row_min:
+                row_min = val
+                row_j = j
+        prev = cur
+        allowed_here = max(1, int(max(i, row_j) * max_mismatch_rate))
+        if i >= min_len and row_min <= allowed_here:
+            best_a = i
+            best_b = row_j
+            best_ed = row_min
+            bad_streak = 0
+        else:
+            max_tol = max(4, int(i * max_mismatch_rate) + 4)
+            if row_min > max_tol:
+                bad_streak += 1
+                if bad_streak >= 8:
+                    break
+            else:
+                bad_streak = 0
+    return best_a, best_b, best_ed
+
+
+def _find_approx_terminal_repeat(
+    clean: str,
+    *,
+    is_inverted: bool,
+    min_len: int,
+    max_allowed: int,
+    max_mismatch_rate: float = 0.03,
+    max_overhang: int = 30,
+) -> Tuple[int, float, int]:
+    """检测含 <=3% 错配/indel 且末端 <=30bp 悬垂的近似 DTR/ITR，返回 (rep_len, identity, overhang_bp)。"""
+    n = len(clean)
+    if max_allowed < min_len or n < min_len * 2:
+        return 0, 0.0, 0
+
+    seed_len = min(14, max(10, min_len // 2))
+    tail_search_start = max(min_len, n - max_allowed - max_overhang)
+    head_search_end = min(n - min_len, max_allowed + max_overhang)
+    seed_offsets = tuple(off for off in (0, 12, 24, 36, 48) if off + seed_len <= max_allowed)
+    if not seed_offsets:
+        return 0, 0.0, 0
+
+    best_len = 0
+    best_id = 0.0
+    best_overhang = 0
+
+    def _eval_pair(a: str, b: str, fixed_overhang: int, *, compute_tail_oh: bool = False) -> None:
+        nonlocal best_len, best_id, best_overhang
+        if fixed_overhang > max_overhang or fixed_overhang < 0:
+            return
+        la, lb, ed = _longest_approx_prefix(
+            a, b, min_len=min_len, max_mismatch_rate=max_mismatch_rate
+        )
+        if ed < 0 or la < min_len:
+            return
+        # 用 edlib_compat (或纯 Python HW 兜底) 对命中的重复区再做一次精确编辑距离核验
+        max_ed = max(1, int(max(la, lb) * max_mismatch_rate))
+        v_ed, _ts, _te = _align_hw_edit_distance(a[:la], b[: min(len(b), lb + 2)], max_ed)
+        if v_ed >= 0:
+            ed = v_ed
+        denom = max(la, lb, 1)
+        if (ed / denom) > max_mismatch_rate:
+            return
+        total_oh = fixed_overhang + (max(0, len(b) - lb) if compute_tail_oh else 0)
+        if total_oh > max_overhang:
+            return
+        ident = round(1.0 - (ed / denom), 4)
+        if la > best_len or (la == best_len and ident > best_id):
+            best_len = la
+            best_id = ident
+            best_overhang = total_oh
+
+    # 方向 1：用头部锚点在尾部定位（覆盖无悬垂及尾端悬垂）
+    seen_t: set[int] = set()
+    for off in seed_offsets:
+        raw_seed = clean[off : off + seed_len]
+        seed = _rev_comp(raw_seed) if is_inverted else raw_seed
+        pos = clean.find(seed, tail_search_start)
+        while pos != -1:
+            if is_inverted:
+                tail_end = pos + seed_len + off
+                if tail_end <= n and tail_end not in seen_t:
+                    seen_t.add(tail_end)
+                    tail_oh = n - tail_end
+                    if tail_oh <= max_overhang:
+                        win_st = max(min_len, tail_end - max_allowed - max_overhang)
+                        _eval_pair(clean[:max_allowed], _rev_comp(clean[win_st:tail_end]), tail_oh)
+            else:
+                tail_st = pos - off
+                if tail_st >= min_len and tail_st not in seen_t:
+                    seen_t.add(tail_st)
+                    _eval_pair(clean[:max_allowed], clean[tail_st:n], 0, compute_tail_oh=True)
+            pos = clean.find(seed, pos + 1)
+
+    # 方向 2：用尾部锚点在头部定位（覆盖头端悬垂）
+    seen_h: set[int] = set()
+    for off in seed_offsets:
+        tail_slice = clean[n - off - seed_len : n - off]
+        seed = _rev_comp(tail_slice) if is_inverted else tail_slice
+        pos = clean.find(seed, 0, head_search_end)
+        while pos != -1:
+            if is_inverted:
+                head_st = pos - off
+                if 0 <= head_st <= max_overhang and head_st not in seen_h:
+                    seen_h.add(head_st)
+                    a = clean[head_st : min(n - min_len, head_st + max_allowed)]
+                    tail_st = max(head_st + min_len, n - max_allowed - max_overhang)
+                    b = _rev_comp(clean[tail_st:n])
+                    _eval_pair(a, b, head_st)
+            else:
+                head_end = pos + seed_len + off
+                if min_len <= head_end <= max_allowed + max_overhang and head_end not in seen_h:
+                    seen_h.add(head_end)
+                    a_rev = clean[0:head_end][::-1]
+                    tail_st = max(min_len, n - max_allowed - max_overhang)
+                    b_rev = clean[tail_st:n][::-1]
+                    # 反向前缀匹配得到尾锚起点的重复长度，头部悬垂即 head_end - L
+                    la, lb, ed = _longest_approx_prefix(
+                        a_rev, b_rev, min_len=min_len, max_mismatch_rate=max_mismatch_rate
+                    )
+                    if ed >= 0 and la >= min_len:
+                        head_oh = max(0, head_end - la)
+                        _eval_pair(a_rev, b_rev, head_oh)
+            pos = clean.find(seed, pos + 1, head_search_end)
+
+    return best_len, best_id, best_overhang
+
+
+def detect_dtr_itr(
+    seq: str,
+    min_len: int = 20,
+    max_ratio: float = 0.25,
+    max_mismatch_rate: float = 0.03,
+    max_overhang: int = 30,
+) -> Dict[str, Any]:
+    """扫描基因组首尾直接重复 (DTR) 与反向互补末端重复 (ITR)，精确未命中时自动容错近似检测。"""
     clean = (seq or "").strip().upper()
     n = len(clean)
     if n < min_len * 2:
-        return {"has_dtr": False, "dtr_len": 0, "has_itr": False, "itr_len": 0}
+        return {
+            "has_dtr": False,
+            "dtr_len": 0,
+            "dtr_exact": False,
+            "dtr_identity": 0.0,
+            "dtr_overhang_bp": 0,
+            "has_itr": False,
+            "itr_len": 0,
+            "itr_exact": False,
+            "itr_identity": 0.0,
+            "itr_overhang_bp": 0,
+        }
 
     max_allowed = int(n * max_ratio)
     dtr_len = 0
+    dtr_exact = False
+    dtr_identity = 0.0
+    dtr_overhang = 0
     if max_allowed >= min_len:
         seed = clean[:min_len]
         tail_start = max(min_len, n - max_allowed)
@@ -89,10 +344,25 @@ def detect_dtr_itr(seq: str, min_len: int = 20, max_ratio: float = 0.25) -> Dict
             cand_len = n - pos
             if min_len <= cand_len <= max_allowed and clean[:cand_len] == clean[pos:]:
                 dtr_len = max(dtr_len, cand_len)
+                dtr_exact = True
+                dtr_identity = 1.0
                 break
             pos = clean.find(seed, pos + 1)
 
+    if dtr_len == 0 and max_allowed >= min_len:
+        dtr_len, dtr_identity, dtr_overhang = _find_approx_terminal_repeat(
+            clean,
+            is_inverted=False,
+            min_len=min_len,
+            max_allowed=max_allowed,
+            max_mismatch_rate=max_mismatch_rate,
+            max_overhang=max_overhang,
+        )
+
     itr_len = 0
+    itr_exact = False
+    itr_identity = 0.0
+    itr_overhang = 0
     if max_allowed >= min_len:
         seed_rc = _rev_comp(clean[:min_len])
         tail_start = max(min_len, n - max_allowed)
@@ -101,14 +371,32 @@ def detect_dtr_itr(seq: str, min_len: int = 20, max_ratio: float = 0.25) -> Dict
             cand_len = n - pos
             if min_len <= cand_len <= max_allowed and _rev_comp(clean[:cand_len]) == clean[pos:]:
                 itr_len = max(itr_len, cand_len)
+                itr_exact = True
+                itr_identity = 1.0
                 break
             pos = clean.find(seed_rc, pos + 1)
+
+    if itr_len == 0 and max_allowed >= min_len:
+        itr_len, itr_identity, itr_overhang = _find_approx_terminal_repeat(
+            clean,
+            is_inverted=True,
+            min_len=min_len,
+            max_allowed=max_allowed,
+            max_mismatch_rate=max_mismatch_rate,
+            max_overhang=max_overhang,
+        )
 
     return {
         "has_dtr": dtr_len >= min_len,
         "dtr_len": dtr_len,
+        "dtr_exact": dtr_exact,
+        "dtr_identity": dtr_identity,
+        "dtr_overhang_bp": dtr_overhang,
         "has_itr": itr_len >= min_len,
         "itr_len": itr_len,
+        "itr_exact": itr_exact,
+        "itr_identity": itr_identity,
+        "itr_overhang_bp": itr_overhang,
     }
 
 
@@ -286,34 +574,39 @@ def verify_circularity_by_reads(
     if use_mm2:
         with tempfile.TemporaryDirectory(prefix="phage_circ_") as tmp_dir:
             tmp_path = Path(tmp_dir)
-            ref_fa = tmp_path / "circ_refs.fasta"
-            ref_fa.write_text(
-                f">junction\n{junction_seq}\n>core\n{core_seq}\n",
-                encoding="utf-8",
-            )
+            # 拆分为独立参考 FASTA 分别比对，避免同库 --secondary=no 导致 junction 与 core 自抢比对
+            junc_ref_fa = tmp_path / "junction_ref.fasta"
+            core_ref_fa = tmp_path / "core_ref.fasta"
+            junc_ref_fa.write_text(f">junction\n{junction_seq}\n", encoding="utf-8")
+            core_ref_fa.write_text(f">core\n{core_seq}\n", encoding="utf-8")
             sr_files = [p for p in (r1, r2) if p and p.is_file()]
-            all_alns: List[Tuple[str, int, str, int, int, str]] = []
+            junc_alns: List[Tuple[str, int, str, int, int, str]] = []
+            core_alns: List[Tuple[str, int, str, int, int, str]] = []
             mm2_ok = True
             if sr_files:
-                alns = _run_minimap2_paf(ref_fa, sr_files, "sr", safe_threads)
-                if alns is None:
+                alns_j = _run_minimap2_paf(junc_ref_fa, sr_files, "sr", safe_threads)
+                alns_c = _run_minimap2_paf(core_ref_fa, sr_files, "sr", safe_threads)
+                if alns_j is None or alns_c is None:
                     mm2_ok = False
                 else:
-                    all_alns.extend(alns)
+                    junc_alns.extend(alns_j)
+                    core_alns.extend(alns_c)
             if mm2_ok and long_reads and long_reads.is_file():
-                alns_lr = _run_minimap2_paf(ref_fa, [long_reads], "map-ont", safe_threads)
-                if alns_lr is None:
+                alns_jl = _run_minimap2_paf(junc_ref_fa, [long_reads], "map-ont", safe_threads)
+                alns_cl = _run_minimap2_paf(core_ref_fa, [long_reads], "map-ont", safe_threads)
+                if alns_jl is None or alns_cl is None:
                     mm2_ok = False
                 else:
-                    all_alns.extend(alns_lr)
+                    junc_alns.extend(alns_jl)
+                    core_alns.extend(alns_cl)
             if mm2_ok:
                 method = "minimap2"
-                per_pair_hits: Dict[str, List[Tuple[str, int, int]]] = defaultdict(list)
-                for qname, _qlen, strand, ts, te, tname in all_alns:
-                    if tname == "junction" and ts <= junction_break - overhang and te >= junction_break + overhang:
+                for _qname, _qlen, _strand, ts, te, _tname in junc_alns:
+                    if ts <= junction_break - overhang and te >= junction_break + overhang:
                         spanning_reads += 1
-                    elif tname == "core":
-                        per_pair_hits[qname].append((strand, ts, te))
+                per_pair_hits: Dict[str, List[Tuple[str, int, int]]] = defaultdict(list)
+                for qname, _qlen, strand, ts, te, _tname in core_alns:
+                    per_pair_hits[qname].append((strand, ts, te))
                 for hits in per_pair_hits.values():
                     has_tail_plus = any(s == "+" and te >= core_len - 1000 for s, _ts, te in hits)
                     has_head_minus = any(s == "-" and ts <= 1000 for s, ts, _te in hits)
@@ -345,16 +638,20 @@ def verify_circularity_by_reads(
             if has_tail_plus and has_head_minus:
                 spanning_pairs += 1
 
+    # 存在测序读段输入时，禁止在零跨断点支持下仅凭 DTR 强判环化闭环
     verified = (
         spanning_reads >= 3
         or (spanning_reads >= 1 and spanning_pairs >= 2)
-        or (trimmed >= 50 and spanning_reads >= 1)
-        or trimmed >= 50
+        or (trimmed >= 50 and (spanning_reads >= 1 or spanning_pairs >= 1))
     )
-    summary = (
-        f"跨断点直接读段 {spanning_reads} 条，双端跨越对 {spanning_pairs} 对"
-        + (f"，识别并待裁剪 DTR {trimmed} bp" if trimmed else "")
-    )
+    if trimmed >= 50 and spanning_reads == 0 and spanning_pairs == 0:
+        method = "dtr_unverified"
+        summary = f"存在测序读段但无跨断点读段或双端跨越对支持，{trimmed} bp DTR 环化未证实"
+    else:
+        summary = (
+            f"跨断点直接读段 {spanning_reads} 条，双端跨越对 {spanning_pairs} 对"
+            + (f"，识别并待裁剪 DTR {trimmed} bp" if trimmed else "")
+        )
     return {
         "verified_circular": verified,
         "spanning_reads": spanning_reads,
@@ -600,13 +897,66 @@ def _find_wsl_or_native_bin(bin_name: str) -> Optional[str]:
     return None
 
 
+def _score_terl_orfs_by_motif(orfs: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """离线正则兜底打分：排除常见非 TerL 注解，结合典型长度与 Walker A/B 间距综合评分。"""
+    best_score = -1.0
+    best_orf: Optional[Dict[str, Any]] = None
+    for orf in orfs:
+        ann = str(orf.get("annotation") or "")
+        if ann and _NON_TERL_EXCLUDE_RE.search(ann):
+            continue
+        aa_len = int(orf.get("aa_len") or len(str(orf.get("aa") or "")))
+        if not (350 <= aa_len <= 850):
+            continue
+        aa_seq = str(orf.get("aa") or "")
+        # Walker A 典型位于 N 端 ATPase 结构域
+        wa = _WALKER_A_RE.search(aa_seq[: int(aa_len * 0.55)])
+        if not wa:
+            continue
+        wb = _WALKER_B_RE.search(aa_seq[wa.end() : min(aa_len, wa.end() + 250)])
+        if not wb:
+            continue
+        wb_gap = wb.start()
+        if wb_gap < 40:
+            continue
+
+        score = 0.0
+        if 450 <= aa_len <= 680:
+            score += 2.0
+        elif 400 <= aa_len <= 750:
+            score += 1.0
+        else:
+            score += 0.5
+
+        if wa.start() <= int(aa_len * 0.45):
+            score += 2.0
+        else:
+            score += 1.0
+
+        if 70 <= wb_gap <= 180:
+            score += 3.0
+        elif 40 <= wb_gap <= 240:
+            score += 1.5
+
+        if ann and _TERL_POSITIVE_RE.search(ann):
+            score += 3.0
+
+        if score > best_score:
+            best_score = score
+            cand = dict(orf)
+            cand["score"] = round(score, 2)
+            best_orf = cand
+    return best_orf
+
+
 def locate_terl_start(
     contig_seq: str,
     *,
     project_root: Optional[Path] = None,
     threads: int = 0,
+    orf_annotations: Optional[Dict[str, str]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """通过 Pyrodigal + TerL PHROG HMM (优先) 或 Walker A/B 保守基序识别 TerL 起止位点与链向。"""
+    """通过 Pyrodigal + TerL PHROG HMM (优先) 或 Walker A/B 保守基序综合打分识别 TerL 起止位点与链向。"""
     clean_seq = (contig_seq or "").strip().upper()
     if len(clean_seq) < 1200:
         return None
@@ -623,13 +973,15 @@ def locate_terl_start(
         aa = g.translate().rstrip("*")
         if not aa:
             continue
+        oid = f"orf_{idx}"
         orfs.append({
-            "id": f"orf_{idx}",
+            "id": oid,
             "start": max(0, g.begin - 1),
             "end": min(len(clean_seq), g.end),
             "strand": "+" if g.strand == 1 else "-",
             "aa": aa,
             "aa_len": len(aa),
+            "annotation": (orf_annotations or {}).get(oid, ""),
         })
 
     if not orfs:
@@ -713,28 +1065,14 @@ def locate_terl_start(
             except Exception as exc:
                 logger.debug("hmmsearch TerL 扫描异常，回退保守基序探测: %s", exc)
 
-    # 离线基序保守兜底：典型 TerL 长度 350~850 aa，且在 N 端含 Walker A 并携带 Walker B 催化信号
-    best_motif: Optional[Tuple[int, Dict[str, Any]]] = None
-    for orf in orfs:
-        aa_len = int(orf["aa_len"])
-        if not (350 <= aa_len <= 850):
-            continue
-        aa_seq = str(orf["aa"])
-        wa = _WALKER_A_RE.search(aa_seq[: aa_len // 2])
-        if not wa:
-            continue
-        wb = _WALKER_B_RE.search(aa_seq[wa.end() : min(aa_len, wa.end() + 220)])
-        score = 2 if wb else 1
-        if score == 2 and (best_motif is None or score > best_motif[0]):
-            best_motif = (score, orf)
+    best_motif = _score_terl_orfs_by_motif(orfs)
     if best_motif is not None:
-        hit_orf = best_motif[1]
         return {
-            "start": hit_orf["start"],
-            "end": hit_orf["end"],
-            "strand": hit_orf["strand"],
+            "start": best_motif["start"],
+            "end": best_motif["end"],
+            "strand": best_motif["strand"],
             "method": "walker_motif_fallback",
-            "score": float(best_motif[0]),
+            "score": float(best_motif["score"]),
         }
     return None
 
@@ -819,14 +1157,39 @@ def reorient_genome_to_terl(
         output_fasta.write_text("", encoding="utf-8")
         return {"rotated_contigs": 0, "method": "none", "details": []}
 
-    # 若无 DTR 裁剪需求且外部 dnaapler 就绪，可优先调用官方 dnaapler
-    has_dtr_to_trim = any(v > 0 for v in dtr_lengths.values())
-    if prefer_dnaapler and not has_dtr_to_trim and _run_dnaapler_cli(input_fasta, output_fasta, threads):
-        return {
-            "rotated_contigs": sum(1 for cid, _h, _s in records if circular_flags.get(cid, False)),
-            "method": "dnaapler",
-            "details": [{"contig": cid, "status": "dnaapler_reoriented"} for cid, _h, _s in records],
-        }
+    # 严格过滤：仅将闭环 contig 送入 dnaapler，线性碎片原样保留绝不强旋
+    circular_recs = [(cid, h, s) for cid, h, s in records if circular_flags.get(cid, False)]
+    has_circ_dtr_to_trim = any((dtr_lengths.get(cid, 0) or 0) > 0 for cid, _h, _s in circular_recs)
+    if prefer_dnaapler and not has_circ_dtr_to_trim and circular_recs:
+        with tempfile.TemporaryDirectory(prefix="dnaapler_circ_") as tmp_dir:
+            tp = Path(tmp_dir)
+            circ_in = tp / "circular_only.fasta"
+            circ_out = tp / "circular_reoriented.fasta"
+            circ_in.write_text(_format_fasta([(h, s) for _cid, h, s in circular_recs]), encoding="utf-8")
+            if _run_dnaapler_cli(circ_in, circ_out, threads):
+                reor_map = {cid: (h, s) for cid, h, s in _read_fasta(circ_out)}
+                out_records: List[Tuple[str, str]] = []
+                details: List[Dict[str, Any]] = []
+                rotated_count = 0
+                for cid, full_header, seq in records:
+                    if circular_flags.get(cid, False) and cid in reor_map:
+                        nh, ns = reor_map[cid]
+                        out_records.append((nh, ns))
+                        rotated_count += 1
+                        details.append({"contig": cid, "rotated": True, "method": "dnaapler", "status": "dnaapler_reoriented"})
+                    else:
+                        dtr_trim = dtr_lengths.get(cid, 0) or 0
+                        core = seq[: len(seq) - dtr_trim] if (20 <= dtr_trim < len(seq) // 2) else seq
+                        out_records.append((full_header, core))
+                        details.append({"contig": cid, "rotated": False, "reason": "non_circular"})
+                tmp_out = output_fasta.with_name(f"{output_fasta.name}.tmp.{os.getpid()}")
+                tmp_out.write_text(_format_fasta(out_records), encoding="utf-8")
+                os.replace(tmp_out, output_fasta)
+                return {
+                    "rotated_contigs": rotated_count,
+                    "method": "dnaapler",
+                    "details": details,
+                }
 
     out_records: List[Tuple[str, str]] = []
     details: List[Dict[str, Any]] = []
@@ -868,18 +1231,43 @@ def reorient_genome_to_terl(
             })
             continue
 
-        pkg_strategy = (packaging_info or {}).get("strategy")
-        peak_pos = (packaging_info or {}).get("fwd_peak_pos")
-        if pkg_strategy in ("cos", "pac") and isinstance(peak_pos, int) and 0 < peak_pos < len(core):
-            rotated_seq = core[peak_pos:] + core[:peak_pos]
-            out_records.append((f"{full_header} reoriented=packaging_peak_{peak_pos}", rotated_seq))
+        pkg_dict = packaging_info or {}
+        pkg_strategy = pkg_dict.get("strategy")
+        fwd_peak = pkg_dict.get("fwd_peak_pos")
+        rev_peak = pkg_dict.get("rev_peak_pos")
+        tau_fwd = float(pkg_dict.get("tau_fwd") or 0.0)
+        tau_rev = float(pkg_dict.get("tau_rev") or 0.0)
+        use_rev_peak = (
+            pkg_strategy == "pac"
+            and isinstance(rev_peak, int)
+            and 0 <= rev_peak < len(core)
+            and (fwd_peak is None or tau_rev > tau_fwd)
+        )
+        if use_rev_peak:
+            rc_core = _rev_comp(core)
+            rc_start = (len(core) - 1 - int(rev_peak)) % len(core)
+            rotated_seq = rc_core[rc_start:] + rc_core[:rc_start]
+            out_records.append((f"{full_header} reoriented=packaging_rev_peak_{rev_peak}", rotated_seq))
+            rotated_count += 1
+            details.append({
+                "contig": cid,
+                "rotated": True,
+                "method": "packaging_peak",
+                "strand": "-",
+                "offset_bp": int(rev_peak),
+                "dtr_trimmed_bp": dtr_trim,
+            })
+            continue
+        if pkg_strategy in ("cos", "pac") and isinstance(fwd_peak, int) and 0 < fwd_peak < len(core):
+            rotated_seq = core[fwd_peak:] + core[:fwd_peak]
+            out_records.append((f"{full_header} reoriented=packaging_peak_{fwd_peak}", rotated_seq))
             rotated_count += 1
             details.append({
                 "contig": cid,
                 "rotated": True,
                 "method": "packaging_peak",
                 "strand": "+",
-                "offset_bp": peak_pos,
+                "offset_bp": fwd_peak,
                 "dtr_trimmed_bp": dtr_trim,
             })
             continue

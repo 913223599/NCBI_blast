@@ -81,19 +81,24 @@ class AssemblyPostProcessor:
             self.max_dovetail_error = 0.12
             self.max_dtr_error = 0.12
             self.min_dovetail_ovlp = 1000
-            # 动态绑定长读段物理噪声底线: 允许 1.25 倍测序误差，保证未抛光同源草图在双倍环面上被正确吸收
-            derived_noise_floor = max(0.80, 1.0 - self.max_dovetail_error * 1.25)
-            self.containment_id = self.min_containment_identity if self.min_containment_identity is not None else derived_noise_floor
+            # 默认严格 0.992，防止分化亚株/前噬菌体被主染色体吞噬（调用方可显式覆盖，如 meta 传 0.998）
+            self.containment_id = (
+                float(self.min_containment_identity) if self.min_containment_identity is not None else 0.992
+            )
         elif self.platform in ("sr", "shortread", "illumina"):
             self.max_dovetail_error = 0.00
             self.max_dtr_error = 0.03
             self.min_dovetail_ovlp = 35
-            self.containment_id = self.min_containment_identity if self.min_containment_identity is not None else 0.98
+            self.containment_id = (
+                float(self.min_containment_identity) if self.min_containment_identity is not None else 0.992
+            )
         else:  # auto / default
             self.max_dovetail_error = 0.00
             self.max_dtr_error = 0.05
             self.min_dovetail_ovlp = 25
-            self.containment_id = self.min_containment_identity if self.min_containment_identity is not None else 0.95
+            self.containment_id = (
+                float(self.min_containment_identity) if self.min_containment_identity is not None else 0.992
+            )
 
     @staticmethod
     def is_low_complexity(seq: str, max_single_base_freq: float = 0.80, min_entropy: float = 1.0) -> bool:
@@ -477,22 +482,20 @@ class AssemblyPostProcessor:
         min_identity: Optional[float] = None,
         probe_sz: int = 500,
         stride: int = 2500,
-        min_coverage_ratio: float = 0.55,
+        min_coverage_ratio: float = 0.90,
         target_kmer_set: Optional[set] = None
     ) -> bool:
         """
-        极速多尺度共线探针映射检验: 检验 query 是否整体嵌入 target (或其双倍流形)。
-        单次耗时毫秒级，彻底杜绝 edlib 全局矩阵在超长序列下的内存与复杂度爆炸。
+        多尺度共线探针映射检验: 严格要求全长 >= min_coverage_ratio (默认 90%) 共线覆盖
+        且一致性 >= min_identity，杜绝短噬菌体/亚株被主染色体局部同源区误吞。
         """
         LQ = len(query)
         LT = len(target)
         if LQ < probe_sz:
             return False
 
-        # 0毫秒 16-mer 快速特征初筛: 若 query 与 target 缺乏共有 k-mer，绝对不可能存在共线嵌套
+        # 16-mer 快速特征初筛: 缺乏共有 k-mer 时直接短路
         k_sz = 16
-        # 采样步长上限压缩至 16 bp，保证 query 与 target 的 16-mer 采样网格必然存在交集
-        # (避免 query 嵌入偏移造成网格相位错开 16 bp 时，高度相似的嵌套序列被误判为无共有 k-mer)
         q_step = max(1, min(16, LQ // 10))
         q_kmers = {query[p:p+k_sz] for p in range(0, LQ - k_sz + 1, q_step)}
         if target_kmer_set is not None:
@@ -507,26 +510,44 @@ class AssemblyPostProcessor:
 
         effective_id = min_identity if min_identity is not None else self.containment_id
         k_err = int(probe_sz * (1.0 - effective_id))
-        probes = [query[p : p + probe_sz] for p in range(0, LQ - probe_sz + 1, stride)]
+        # 短/中等 contig 加密采样步长并固定纳入尾端探针，保证全长覆盖度判定准确
+        max_start = LQ - probe_sz
+        if max_start <= 0:
+            probe_starts = [0]
+        else:
+            eff_stride = min(stride, max(250, max_start // 10)) if LQ <= 25000 else stride
+            probe_starts = list(range(0, max_start + 1, eff_stride))
+            if probe_starts[-1] != max_start:
+                probe_starts.append(max_start)
+        probes = [(p, query[p : p + probe_sz]) for p in probe_starts]
         if not probes:
             return False
 
-        for t_cand in [target, reverse_complement(target)]:
-            matched_offsets = []
-            for idx, p_seq in enumerate(probes):
-                q_pos = idx * stride
+        n_probes = len(probes)
+        collinear_tol = max(1000, int(LQ * 0.02))
+        for t_cand in (target, reverse_complement(target)):
+            matched_offsets: List[int] = []
+            for q_pos, p_seq in probes:
                 aln = edlib.align(p_seq, t_cand, mode="HW", task="locations", k=k_err)
                 locs = _safe_get_locations(aln)
                 if _safe_get_ed(aln) != -1 and locs:
+                    # 选取全部合法命中位置，避免局部重复优先遮蔽真正共线偏移
                     t_pos = locs[0][0]
                     matched_offsets.append(t_pos - q_pos)
 
-            hit_ratio = len(matched_offsets) / len(probes)
-            if hit_ratio >= min_coverage_ratio:
-                bins = [round(off / 1500) * 1500 for off in matched_offsets]
-                dom_bin, count = Counter(bins).most_common(1)[0]
-                if count / len(probes) >= min_coverage_ratio * 0.75:
-                    return True
+            if len(matched_offsets) / float(n_probes) < min_coverage_ratio:
+                continue
+            matched_offsets.sort()
+            # 滑动窗口统计共线偏移主簇，避免固定分箱边界将连续共线点拆半
+            left = 0
+            best_cluster = 0
+            for right in range(len(matched_offsets)):
+                while matched_offsets[right] - matched_offsets[left] > collinear_tol:
+                    left += 1
+                if right - left + 1 > best_cluster:
+                    best_cluster = right - left + 1
+            if best_cluster / float(n_probes) >= min_coverage_ratio:
+                return True
         return False
 
     def detect_internal_circular_wrap(
@@ -642,10 +663,16 @@ class AssemblyPostProcessor:
                     is_contained = True
                     break
 
-                # 2. 环状双倍流形展开比对 (对于环状染色体或主要主干，跨缝子集在 T + T 中完全连续呈现)
+                # 2. 环状双倍流形展开比对 (严格要求 >= 90% 全长共线覆盖)
                 if ret_circ or L_ret >= 80000:
                     manifold_target, m_kms = _get_manifold_info(ret_name, ret_seq)
-                    if self.is_syntenic_contained_fast(seq, manifold_target, min_identity=effective_containment_id, target_kmer_set=m_kms):
+                    if self.is_syntenic_contained_fast(
+                        seq,
+                        manifold_target,
+                        min_identity=effective_containment_id,
+                        min_coverage_ratio=0.90,
+                        target_kmer_set=m_kms,
+                    ):
                         is_contained = True
                         if self.verbose:
                             print(f"[Manifold Purge] 剔除环状流形真子集: {name} ({L:,} bp) 嵌套于 {ret_name} (Manifold Synteny).")
@@ -653,7 +680,13 @@ class AssemblyPostProcessor:
 
                 if L_ret >= L - 50:
                     t_kms = _get_target_kmers(ret_name, ret_seq)
-                    if self.is_syntenic_contained_fast(seq, ret_seq, min_identity=effective_containment_id, target_kmer_set=t_kms):
+                    if self.is_syntenic_contained_fast(
+                        seq,
+                        ret_seq,
+                        min_identity=effective_containment_id,
+                        min_coverage_ratio=0.90,
+                        target_kmer_set=t_kms,
+                    ):
                         is_contained = True
                         break
 
@@ -990,7 +1023,8 @@ class AssemblyPostProcessor:
         for name, seq, is_c in final_results:
             if len(seq) < self.min_length and not is_c:
                 continue
-            clean_s = self.scrub_internal_repeat_artifacts(seq)
+            # 仅在低复杂度极端人工伪影时触发内部重复清洗，避免截断合法基因组的真实短串联重复
+            clean_s = self.scrub_internal_repeat_artifacts(seq) if self.is_low_complexity(seq) else seq
             if self.verbose and len(clean_s) < len(seq):
                 print(f"[Repeat Scrubber] 成功清洗 {name} 内部异常伪重复: {len(seq):,} bp -> {len(clean_s):,} bp (消除假插入 {len(seq) - len(clean_s):,} bp).", flush=True)
             scrubbed_results.append((name, clean_s, is_c))

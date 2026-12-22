@@ -208,6 +208,11 @@ public:
         }
     }
 
+    inline bool is_overflow(uint64_t ck) const noexcept {
+        const uint64_t* ptr = meta.find(ck);
+        return ptr != nullptr && *ptr == OVERFLOW_CNT;
+    }
+
     inline size_t lookup(uint64_t ck, const SeedPosting*& out_ptr) const noexcept {
         const uint64_t* ptr = meta.find(ck);
         if (!ptr || *ptr == OVERFLOW_CNT) {
@@ -341,9 +346,19 @@ public:
         }
 
         struct ExtState {
-            std::vector<OrientNode> nodes;
+            std::array<OrientNode, 12> nodes{};
+            uint8_t n_nodes = 0;
             uint32_t end_off = 0;
             int mm = 0;
+        };
+
+        auto copy_ext = [](const std::array<OrientNode, 12>& src, uint8_t n, uint32_t eoff, int mm) noexcept -> ExtState {
+            ExtState st;
+            st.n_nodes = n;
+            st.end_off = eoff;
+            st.mm = mm;
+            for (uint8_t k = 0; k < n; ++k) st.nodes[k] = src[k];
+            return st;
         };
 
         auto extend_right_rec = [&](
@@ -351,22 +366,24 @@ public:
             OrientNode cur,
             size_t r_pos,
             int cur_mm,
-            std::vector<OrientNode>& cur_path,
+            std::array<OrientNode, 12>& cur_path,
+            uint8_t cur_len,
             int& visits,
-            std::vector<ExtState>& out_states,
+            std::array<ExtState, 4>& out_states,
+            uint8_t& out_cnt,
             int& best_found_mm
         ) -> void {
             if (r_pos >= L) {
                 if (cur_mm < best_found_mm) {
                     best_found_mm = cur_mm;
-                    out_states.clear();
-                    out_states.push_back({cur_path, 0u, cur_mm});
-                } else if (cur_mm == best_found_mm && out_states.size() < 4u) {
-                    out_states.push_back({cur_path, 0u, cur_mm});
+                    out_cnt = 1u;
+                    out_states[0] = copy_ext(cur_path, cur_len, 0u, cur_mm);
+                } else if (cur_mm == best_found_mm && out_cnt < 4u) {
+                    out_states[out_cnt++] = copy_ext(cur_path, cur_len, 0u, cur_mm);
                 }
                 return;
             }
-            if (++visits > 64 || cur_path.size() >= 12u) return;
+            if (++visits > 64 || cur_len >= 12u) return;
             for (const auto& nxt : g.outs(cur)) {
                 if (!g.nodes[nxt.u].active) continue;
                 const size_t Ln = g.nodes[nxt.u].seq.size();
@@ -382,20 +399,20 @@ public:
                 }
                 int tot_mm = cur_mm + add_mm;
                 if (tot_mm > best_found_mm) continue;
-                cur_path.push_back(nxt);
+                cur_path[cur_len] = nxt;
+                uint8_t next_len = static_cast<uint8_t>(cur_len + 1u);
                 if (r_pos + take >= L) {
                     uint32_t eoff = static_cast<uint32_t>(Ln - (ol + take));
                     if (tot_mm < best_found_mm) {
                         best_found_mm = tot_mm;
-                        out_states.clear();
-                        out_states.push_back({cur_path, eoff, tot_mm});
-                    } else if (tot_mm == best_found_mm && out_states.size() < 4u) {
-                        out_states.push_back({cur_path, eoff, tot_mm});
+                        out_cnt = 1u;
+                        out_states[0] = copy_ext(cur_path, next_len, eoff, tot_mm);
+                    } else if (tot_mm == best_found_mm && out_cnt < 4u) {
+                        out_states[out_cnt++] = copy_ext(cur_path, next_len, eoff, tot_mm);
                     }
                 } else {
-                    self(self, nxt, r_pos + take, tot_mm, cur_path, visits, out_states, best_found_mm);
+                    self(self, nxt, r_pos + take, tot_mm, cur_path, next_len, visits, out_states, out_cnt, best_found_mm);
                 }
-                cur_path.pop_back();
             }
         };
 
@@ -404,22 +421,24 @@ public:
             OrientNode cur,
             int64_t r_pos_end, // exclusive remaining read prefix [0..r_pos_end)
             int cur_mm,
-            std::vector<OrientNode>& rev_path,
+            std::array<OrientNode, 12>& rev_path,
+            uint8_t rev_len,
             int& visits,
-            std::vector<ExtState>& out_states,
+            std::array<ExtState, 4>& out_states,
+            uint8_t& out_cnt,
             int& best_found_mm
         ) -> void {
             if (r_pos_end <= 0) {
                 if (cur_mm < best_found_mm) {
                     best_found_mm = cur_mm;
-                    out_states.clear();
-                    out_states.push_back({rev_path, 0u, cur_mm});
-                } else if (cur_mm == best_found_mm && out_states.size() < 4u) {
-                    out_states.push_back({rev_path, 0u, cur_mm});
+                    out_cnt = 1u;
+                    out_states[0] = copy_ext(rev_path, rev_len, 0u, cur_mm);
+                } else if (cur_mm == best_found_mm && out_cnt < 4u) {
+                    out_states[out_cnt++] = copy_ext(rev_path, rev_len, 0u, cur_mm);
                 }
                 return;
             }
-            if (++visits > 64 || rev_path.size() >= 12u) return;
+            if (++visits > 64 || rev_len >= 12u) return;
             for (const auto& prv : g.ins(cur)) {
                 if (!g.nodes[prv.u].active) continue;
                 const size_t Lp = g.nodes[prv.u].seq.size();
@@ -437,56 +456,64 @@ public:
                 }
                 int tot_mm = cur_mm + add_mm;
                 if (tot_mm > best_found_mm) continue;
-                rev_path.push_back(prv);
+                rev_path[rev_len] = prv;
+                uint8_t next_len = static_cast<uint8_t>(rev_len + 1u);
                 if (r_start == 0) {
                     uint32_t soff = static_cast<uint32_t>(p_start);
                     if (tot_mm < best_found_mm) {
                         best_found_mm = tot_mm;
-                        out_states.clear();
-                        out_states.push_back({rev_path, soff, tot_mm});
-                    } else if (tot_mm == best_found_mm && out_states.size() < 4u) {
-                        out_states.push_back({rev_path, soff, tot_mm});
+                        out_cnt = 1u;
+                        out_states[0] = copy_ext(rev_path, next_len, soff, tot_mm);
+                    } else if (tot_mm == best_found_mm && out_cnt < 4u) {
+                        out_states[out_cnt++] = copy_ext(rev_path, next_len, soff, tot_mm);
                     }
                 } else {
-                    self(self, prv, static_cast<int64_t>(r_start), tot_mm, rev_path, visits, out_states, best_found_mm);
+                    self(self, prv, static_cast<int64_t>(r_start), tot_mm, rev_path, next_len, visits, out_states, out_cnt, best_found_mm);
                 }
-                rev_path.pop_back();
             }
         };
 
-        std::vector<ExtState> right_states;
+        std::array<ExtState, 4> right_states{};
+        uint8_t right_cnt = 0;
         int best_r_mm = max_mm - anchor_mm;
         if (static_cast<size_t>(seg_r_hi) >= L) {
-            right_states.push_back({{}, static_cast<uint32_t>(La - (r_start_on_anchor + static_cast<int64_t>(L))), 0});
+            right_states[0].n_nodes = 0;
+            right_states[0].end_off = static_cast<uint32_t>(La - (r_start_on_anchor + static_cast<int64_t>(L)));
+            right_states[0].mm = 0;
+            right_cnt = 1u;
             best_r_mm = 0;
         } else {
-            std::vector<OrientNode> rpath;
+            std::array<OrientNode, 12> rpath{};
             int visits = 0;
-            extend_right_rec(extend_right_rec, anchor, static_cast<size_t>(seg_r_hi), 0, rpath, visits, right_states, best_r_mm);
-            if (right_states.empty()) return 0;
+            extend_right_rec(extend_right_rec, anchor, static_cast<size_t>(seg_r_hi), 0, rpath, 0u, visits, right_states, right_cnt, best_r_mm);
+            if (right_cnt == 0u) return 0;
         }
 
-        std::vector<ExtState> left_states;
+        std::array<ExtState, 4> left_states{};
+        uint8_t left_cnt = 0;
         int best_l_mm = max_mm - anchor_mm - best_r_mm;
         if (seg_r_lo <= 0) {
-            left_states.push_back({{}, static_cast<uint32_t>(r_start_on_anchor), 0});
+            left_states[0].n_nodes = 0;
+            left_states[0].end_off = static_cast<uint32_t>(r_start_on_anchor);
+            left_states[0].mm = 0;
+            left_cnt = 1u;
             best_l_mm = 0;
         } else {
-            std::vector<OrientNode> lpath;
+            std::array<OrientNode, 12> lpath{};
             int visits = 0;
-            extend_left_rec(extend_left_rec, anchor, seg_r_lo, 0, lpath, visits, left_states, best_l_mm);
-            if (left_states.empty()) return 0;
+            extend_left_rec(extend_left_rec, anchor, seg_r_lo, 0, lpath, 0u, visits, left_states, left_cnt, best_l_mm);
+            if (left_cnt == 0u) return 0;
         }
 
         int total_mm = anchor_mm + best_l_mm + best_r_mm;
         if (total_mm > max_mm) return 0;
 
         best_path.clear();
-        for (int i = static_cast<int>(left_states[0].nodes.size()) - 1; i >= 0; --i) {
+        for (int i = static_cast<int>(left_states[0].n_nodes) - 1; i >= 0; --i) {
             best_path.push_back(left_states[0].nodes[static_cast<size_t>(i)]);
         }
         best_path.push_back(anchor);
-        for (const auto& rn : right_states[0].nodes) best_path.push_back(rn);
+        for (uint8_t i = 0; i < right_states[0].n_nodes; ++i) best_path.push_back(right_states[0].nodes[i]);
         best_start_off = left_states[0].end_off;
         best_end_off = right_states[0].end_off;
         best_mm = total_mm;
@@ -510,8 +537,8 @@ public:
         }
 
         // If phantom stripping collapsed multiple candidate states onto one canonical path, keep unique=1
-        bool uniq_l = (left_states.size() == 1u) || (left_states[0].nodes.empty());
-        bool uniq_r = (right_states.size() == 1u) || (right_states[0].nodes.empty());
+        bool uniq_l = (left_cnt == 1u) || (left_states[0].n_nodes == 0u);
+        bool uniq_r = (right_cnt == 1u) || (right_states[0].n_nodes == 0u);
         if (!uniq_l && best_path.front() == anchor) {
             // Check if left ambiguity happened only inside stripped phantom prefix
             uniq_l = true;
@@ -522,10 +549,28 @@ public:
         return (uniq_l && uniq_r) ? 1 : 2;
     }
 
-    static bool align_read(
+    struct CandAnchor {
+        uint32_t u = 0;
+        uint8_t dir = 0;
+        int64_t r_start = 0;
+        int votes = 0;
+    };
+
+    // Per-thread reusable scratch buffers to eliminate high-frequency small heap allocations
+    struct AlignScratch {
+        std::vector<CandAnchor> cands;
+        std::vector<OrientNode> cur_path;
+        AlignScratch() {
+            cands.reserve(24);
+            cur_path.reserve(12);
+        }
+    };
+
+    static bool align_read_with_scratch(
         const BidirectedUnitigGraph& g,
         const GraphSeedIndex& idx,
         std::string_view rseq,
+        AlignScratch& scratch,
         std::vector<OrientNode>& out_path,
         uint32_t& out_start_off,
         uint32_t& out_end_off,
@@ -533,19 +578,20 @@ public:
         bool& out_unique
     ) {
         out_path.clear();
+        out_start_off = 0;
+        out_end_off = 0;
+        out_mm = 0;
         out_unique = false;
         const size_t L = rseq.size();
         if (L < static_cast<size_t>(GraphSeedIndex::SK)) return false;
         const int max_mm = std::max<int>(2, static_cast<int>(L / 40u));
 
-        struct CandAnchor {
-            uint32_t u = 0;
-            uint8_t dir = 0;
-            int64_t r_start = 0;
-            int votes = 0;
-        };
-        std::vector<CandAnchor> cands;
-        cands.reserve(16);
+        auto& cands = scratch.cands;
+        cands.clear();
+        bool cands_overflow = false;
+        bool multi_copy_probe = false;
+        size_t overflow_probes = 0u;
+        size_t hit_probes = 0u;
 
         const size_t max_pos = L - static_cast<size_t>(GraphSeedIndex::SK);
         constexpr size_t N_PROBES = 10u;
@@ -557,9 +603,17 @@ public:
             uint64_t rc = idx.codec.rev_comp(km);
             uint64_t ck = (km < rc) ? km : rc;
             uint8_t r_is_rc = (km < rc) ? 0u : 1u;
+            if (idx.is_overflow(ck)) {
+                multi_copy_probe = true;
+                overflow_probes++;
+                hit_probes++;
+                return;
+            }
             const GraphSeedIndex::SeedPosting* ptr = nullptr;
             size_t cnt = idx.lookup(ck, ptr);
             if (cnt == 0) return;
+            hit_probes++;
+            if (cnt >= 2u) multi_copy_probe = true;
             for (size_t j = 0; j < cnt; ++j) {
                 const auto& sp = ptr[j];
                 bool fwd = (r_is_rc == sp.is_rc);
@@ -576,8 +630,12 @@ public:
                         break;
                     }
                 }
-                if (!merged && cands.size() < 24u) {
-                    cands.push_back({sp.u, dir, r_start, 1});
+                if (!merged) {
+                    if (cands.size() < 24u) {
+                        cands.push_back({sp.u, dir, r_start, 1});
+                    } else {
+                        cands_overflow = true;
+                    }
                 }
             }
         };
@@ -592,9 +650,10 @@ public:
         });
 
         int best_mm = max_mm + 1;
+        int best_votes = 0;
         bool have_best = false;
         bool unique_best = false;
-        std::vector<OrientNode> cur_path;
+        auto& cur_path = scratch.cur_path;
         uint32_t cur_soff = 0, cur_eoff = 0;
         int cur_mm = 0;
 
@@ -611,13 +670,18 @@ public:
             if (have_best && cur_path == out_path && cur_soff == out_start_off && cur_eoff == out_end_off) {
                 if (cur_mm < best_mm) {
                     best_mm = cur_mm;
+                    out_mm = cur_mm;
+                    best_votes = c.votes;
                     unique_best = (n_sol == 1);
+                } else if (cur_mm == best_mm && c.votes > best_votes) {
+                    best_votes = c.votes;
                 }
                 continue;
             }
             if (!have_best || cur_mm < best_mm) {
                 have_best = true;
                 best_mm = cur_mm;
+                best_votes = c.votes;
                 out_path = cur_path;
                 out_start_off = cur_soff;
                 out_end_off = cur_eoff;
@@ -627,8 +691,34 @@ public:
                 unique_best = false;
             }
         }
+        // 重复区多映射截断防御：候选溢出或未全部验证且存在多拷贝探针命中时，显式清零 FLAG_UNIQUE
+        if ((cands_overflow || try_n < cands.size()) && multi_copy_probe) {
+            unique_best = false;
+        }
+        // 高拷贝探针溢出且缺乏足够单拷贝锚点投票时，同样清零 FLAG_UNIQUE
+        if (overflow_probes > 0u && (best_votes <= 2 || overflow_probes * 2u >= hit_probes)) {
+            unique_best = false;
+        }
+        // mm==1 映射若伴随多拷贝探针且最佳锚点仅获单种子支持，降级为非唯一以保障 mm<=1 准确度
+        if (have_best && out_mm >= 1 && multi_copy_probe && best_votes < 2) {
+            unique_best = false;
+        }
         out_unique = unique_best;
         return have_best;
+    }
+
+    static bool align_read(
+        const BidirectedUnitigGraph& g,
+        const GraphSeedIndex& idx,
+        std::string_view rseq,
+        std::vector<OrientNode>& out_path,
+        uint32_t& out_start_off,
+        uint32_t& out_end_off,
+        int& out_mm,
+        bool& out_unique
+    ) {
+        AlignScratch scratch;
+        return align_read_with_scratch(g, idx, rseq, scratch, out_path, out_start_off, out_end_off, out_mm, out_unique);
     }
 
     void build(
@@ -660,12 +750,12 @@ public:
         constexpr size_t MAX_INS = 50000u;
         const size_t max_ins_per_t = std::max<size_t>(1000u, (MAX_INS + static_cast<size_t>(n_threads) - 1u) / static_cast<size_t>(n_threads));
 
-        auto map_one_slot = [&](size_t slot, std::string_view sv, ThreadOut& to, std::vector<OrientNode>& pbuf) {
+        auto map_one_slot = [&](size_t slot, std::string_view sv, ThreadOut& to, std::vector<OrientNode>& pbuf, AlignScratch& scratch) {
             if (sv.size() < static_cast<size_t>(GraphSeedIndex::SK)) return;
             uint32_t soff = 0, eoff = 0;
             int mm = 0;
             bool uniq = false;
-            if (!align_read(g, idx, sv, pbuf, soff, eoff, mm, uniq)) return;
+            if (!align_read_with_scratch(g, idx, sv, scratch, pbuf, soff, eoff, mm, uniq)) return;
             if (pbuf.empty() || pbuf.size() > 65535u) return;
 
             ReadMapping rm;
@@ -700,13 +790,25 @@ public:
         if (use_pool) {
             n_pairs = pool->pair_count();
             total_slots = pool->slot_count();
+            const size_t est_slots_per_t = std::min<size_t>(
+                200000u,
+                (total_slots / static_cast<size_t>(n_threads)) + 64u
+            );
+            for (auto& to : touts) {
+                to.recs.reserve(est_slots_per_t);
+                to.paths.reserve(est_slots_per_t + est_slots_per_t / 4u);
+                to.ins_samples.reserve(std::min<size_t>(max_ins_per_t, 4096u));
+            }
             #pragma omp parallel num_threads(n_threads)
             {
                 int tid = omp_get_thread_num();
                 auto& to = touts[static_cast<size_t>(tid)];
                 std::string b1, b2;
+                b1.reserve(256);
+                b2.reserve(256);
                 std::vector<OrientNode> pbuf;
-                pbuf.reserve(8);
+                pbuf.reserve(12);
+                AlignScratch scratch;
                 #pragma omp for schedule(static, 512)
                 for (size_t pi = 0; pi < n_pairs; ++pi) {
                     if (has_r2) {
@@ -715,18 +817,18 @@ public:
                         pool->decode_slot_into(s1_idx, b1);
                         pool->decode_slot_into(s2_idx, b2);
                         size_t prev_cnt = to.recs.size();
-                        map_one_slot(s1_idx, b1, to, pbuf);
+                        map_one_slot(s1_idx, b1, to, pbuf, scratch);
                         bool got1 = (to.recs.size() > prev_cnt);
                         size_t idx1 = to.recs.size() - 1u;
                         prev_cnt = to.recs.size();
-                        map_one_slot(s2_idx, b2, to, pbuf);
+                        map_one_slot(s2_idx, b2, to, pbuf, scratch);
                         bool got2 = (to.recs.size() > prev_cnt);
                         if (got1 && got2) {
                             sample_pair_ins(to, to.recs[idx1].second, to.recs.back().second, b1.size(), b2.size(), to.ins_samples);
                         }
                     } else {
                         pool->decode_slot_into(pi, b1);
-                        map_one_slot(pi, b1, to, pbuf);
+                        map_one_slot(pi, b1, to, pbuf, scratch);
                     }
                 }
             }
@@ -747,7 +849,8 @@ public:
                     int tid = omp_get_thread_num();
                     auto& to = touts[static_cast<size_t>(tid)];
                     std::vector<OrientNode> pbuf;
-                    pbuf.reserve(8);
+                    pbuf.reserve(12);
+                    AlignScratch scratch;
                     #pragma omp for schedule(static, 256)
                     for (int i = 0; i < nb; ++i) {
                         size_t pi = base_pair + static_cast<size_t>(i);
@@ -755,17 +858,17 @@ public:
                         if (has_r2) {
                             size_t s1_idx = pi << 1;
                             size_t prev_cnt = to.recs.size();
-                            map_one_slot(s1_idx, pr.first, to, pbuf);
+                            map_one_slot(s1_idx, pr.first, to, pbuf, scratch);
                             bool got1 = (to.recs.size() > prev_cnt);
                             size_t idx1 = to.recs.size() - 1u;
                             prev_cnt = to.recs.size();
-                            map_one_slot(s1_idx + 1u, pr.second, to, pbuf);
+                            map_one_slot(s1_idx + 1u, pr.second, to, pbuf, scratch);
                             bool got2 = (to.recs.size() > prev_cnt);
                             if (got1 && got2) {
                                 sample_pair_ins(to, to.recs[idx1].second, to.recs.back().second, pr.first.size(), pr.second.size(), to.ins_samples);
                             }
                         } else {
-                            map_one_slot(pi, pr.first, to, pbuf);
+                            map_one_slot(pi, pr.first, to, pbuf, scratch);
                         }
                     }
                 }
