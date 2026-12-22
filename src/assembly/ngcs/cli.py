@@ -112,6 +112,7 @@ def main():
     p_asm.add_argument("-o", "--outdir", default="ngcs_assembly_output", help="Output directory path")
     p_asm.add_argument("-t", "--threads", type=int, default=None, help="Number of CPU worker threads (default: auto-detected, safe core allocation)")
     p_asm.add_argument("--mode", default="isolate", choices=["isolate", "metagenome", "metagenome_deep", "unconstrained", "hybrid"], help="Assembly mode ('isolate', 'metagenome', 'metagenome_deep', 'unconstrained', 'hybrid')")
+    p_asm.add_argument("--sr-mode", choices=["isolate", "metagenome", "metagenome_deep", "unconstrained"], default=None, help="Short-read unitig assembly mode when running hybrid assembly")
     p_asm.add_argument("--sr-engine", choices=["native", "paired"], default="native", help="Short-read core: native residual-flow engine (default) or paired-end multi-k graph solver")
     p_asm.add_argument("--max-reads", type=int, default=None, help="Maximum number of reads to ingest (default: None for full throttle)")
     p_asm.add_argument("--max-backbone-reads", type=int, default=None, help="Maximum number of longest reads for backbone graph construction")
@@ -175,7 +176,8 @@ def main():
             sr_out = os.path.join(out_dir, "sr_unitigs")
             os.makedirs(sr_out, exist_ok=True)
             from src.assembly.ngcs.pipeline_sr import assemble_short_reads
-            sr_mode = "isolate" if mode == "hybrid" else mode
+            sr_mode_arg = getattr(args, "sr_mode", None)
+            sr_mode = sr_mode_arg if sr_mode_arg else ("isolate" if mode == "hybrid" else mode)
             sr_res = assemble_short_reads(
                 r1_val,
                 r2_val,

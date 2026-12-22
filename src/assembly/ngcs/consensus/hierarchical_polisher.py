@@ -2,6 +2,7 @@
 # NGCS Consensus Module: Targeted Per-Contig Multi-Pass Racon Polisher & Strand-Concordant Homopolymer Calibration
 
 import collections
+import logging
 import os
 import re
 import shutil
@@ -27,6 +28,7 @@ from src.assembly.ngcs.runtime import (
 from src.assembly.ngcs.storage import ReadStore
 from src.assembly.ngcs.utils.edlib_compat import edlib
 
+logger = logging.getLogger("Assembly.NGCS.Polisher")
 _CIGAR_OP_RE = re.compile(r"(\d+)([MIDNSHP=X])")
 
 
@@ -650,26 +652,66 @@ class HierarchicalPolisher:
         assigned_ids: Dict[str, List[str]],
         work_root: str,
         use_wsl: bool,
+        max_open_handles: int = 64,
     ) -> Dict[str, str]:
         """
         单次流式扫描原始 FASTQ，将专属读段分发写入每条 contig 独立的 FASTQ 文件，
         完整保留原始碱基质量值。
+        采用活跃句柄 LRU 池 + 分组缓冲刷盘策略，同时打开的文件句柄数严格 <= max_open_handles
+        （留 1 个槽位给输入 FASTQ 句柄，输出池上限为 max(1, max_open_handles - 1)）。
         """
         read_to_contigs: Dict[str, List[str]] = collections.defaultdict(list)
+        active_contigs: List[str] = []
         for c_name, rids in assigned_ids.items():
+            if not rids:
+                continue
+            active_contigs.append(c_name)
             for rid in rids:
                 read_to_contigs[rid].append(c_name)
 
+        if not active_contigs:
+            return {}
+
         contig_fq_paths: Dict[str, str] = {}
         local_stage = tempfile.mkdtemp(prefix="ngcs_split_")
-        try:
-            handles: Dict[str, Any] = {}
-            for c_name, rids in assigned_ids.items():
-                if not rids:
-                    continue
-                p_local = os.path.join(local_stage, f"{c_name}.fastq")
-                handles[c_name] = open(p_local, "w", encoding="utf-8")
+        out_handle_cap = max(1, int(max_open_handles) - 1)
+        open_handles: collections.OrderedDict[str, Any] = collections.OrderedDict()
+        local_files: Dict[str, str] = {
+            c_name: os.path.join(local_stage, f"c_{idx:05d}.fastq")
+            for idx, c_name in enumerate(active_contigs)
+        }
+        buffers: Dict[str, List[str]] = collections.defaultdict(list)
+        written_contigs: set[str] = set()
+        buffered_total = 0
 
+        def _get_handle(c_name: str) -> Any:
+            fh = open_handles.get(c_name)
+            if fh is not None:
+                open_handles.move_to_end(c_name)
+                return fh
+            if len(open_handles) >= out_handle_cap:
+                _old_name, old_fh = open_handles.popitem(last=False)
+                old_fh.close()
+            fh = open(local_files[c_name], "a", encoding="utf-8")
+            open_handles[c_name] = fh
+            return fh
+
+        def _flush_one(c_name: str) -> None:
+            chunks = buffers.get(c_name)
+            if not chunks:
+                return
+            fh = _get_handle(c_name)
+            fh.write("".join(chunks))
+            chunks.clear()
+            written_contigs.add(c_name)
+
+        def _flush_all() -> None:
+            nonlocal buffered_total
+            for c_name in list(buffers.keys()):
+                _flush_one(c_name)
+            buffered_total = 0
+
+        try:
             with open(fq_source_local, "r", encoding="utf-8", errors="ignore") as f_in:
                 buf: List[str] = []
                 cur_id = ""
@@ -684,13 +726,23 @@ class HierarchicalPolisher:
                         if m == 3 and cur_id in read_to_contigs:
                             rec = "".join(buf)
                             for c_name in read_to_contigs[cur_id]:
-                                handles[c_name].write(rec)
-
-            for fh in handles.values():
+                                buffers[c_name].append(rec)
+                                buffered_total += 1
+                                if len(buffers[c_name]) >= 64:
+                                    _flush_one(c_name)
+                            if buffered_total >= 4096:
+                                _flush_all()
+            _flush_all()
+            for fh in open_handles.values():
                 fh.close()
+            open_handles.clear()
 
-            for c_name in list(handles.keys()):
-                p_local = os.path.join(local_stage, f"{c_name}.fastq")
+            for c_name in active_contigs:
+                if c_name not in written_contigs:
+                    continue
+                p_local = local_files[c_name]
+                if not os.path.exists(p_local):
+                    continue
                 if use_wsl:
                     dst = f"{work_root}/reads_{c_name}.fastq"
                     copy_to_wsl(p_local, dst)
@@ -700,6 +752,12 @@ class HierarchicalPolisher:
                     shutil.copy2(p_local, dst)
                     contig_fq_paths[c_name] = dst
         finally:
+            for c_name, fh in open_handles.items():
+                try:
+                    fh.close()
+                except OSError as exc:
+                    logger.debug("关闭临时 FASTQ 句柄失败 (%s): %s", c_name, exc)
+            open_handles.clear()
             shutil.rmtree(local_stage, ignore_errors=True)
 
         return contig_fq_paths

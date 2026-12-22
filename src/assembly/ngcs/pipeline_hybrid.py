@@ -381,7 +381,7 @@ def classify_scaffolds_by_coverage(scaffolds: List[Dict[str, Any]]) -> List[Dict
         if is_circ and depth >= 0.05 * max_depth:
             s["is_primary"] = True
             s["classification"] = "Target Chromosome (Circular)"
-        elif length >= 0.5 * max_len or (depth >= 0.25 * max_depth and length >= 5000):
+        elif length >= 100000 or length >= 0.5 * max_len or (depth >= 0.25 * max_depth and length >= 5000):
             s["is_primary"] = True
             s["classification"] = "Primary Scaffold (Linear)"
         elif depth < 0.15 * max_depth:
@@ -1070,6 +1070,9 @@ def _build_repeat_and_unique_sets(
             or len(read_pair_adj.get((name, "-"), set())) >= 2
             or len(read_in_adj.get((name, "-"), set())) >= 2
         )
+        # 高深度孤立长 unitig（>=20kb 且无 dBG/LR 双向分叉）不因高深度误判为 repeat
+        if high_depth and length >= 20000 and not dbg_branch and not lr_branch:
+            high_depth = False
         if high_depth or (dbg_branch and length <= 15000) or (lr_branch and length <= 12000 and depth >= 1.35 * median_depth):
             repeat_nodes.add(name)
         else:
@@ -1201,8 +1204,15 @@ def _solve_hybrid_bridges(
                 h1, h2 = ch[pos_a], ch[pos_b]
                 u1, s1, u2, s2 = h1["target"], h1["strand"], h2["target"], h2["strand"]
                 if u1 == u2:
+                    mid_hits = ch[pos_a + 1 : pos_b]
                     if s1 == s2 and _at_oriented_end(h1, "exit") and _at_oriented_end(h2, "entry"):
                         circular_spanning_reads[u1].add(r_id)
+                        if mid_hits:
+                            _merge_transition_edge(
+                                t_reads, t_mids, t_gaps, t_slices,
+                                (u1, s1), (u2, s2), tuple((mh["target"], mh["strand"]) for mh in mid_hits),
+                                r_id, int(h2["q_st"]) - int(h1["q_en"]), (int(h1["q_en"]), int(h2["q_st"])),
+                            )
                     continue
                 mid_hits = ch[pos_a + 1 : pos_b]
                 end_ok = is_terminal_bridge(h1, h2) if not mid_hits else (_at_oriented_end(h1, "exit") and _at_oriented_end(h2, "entry"))
@@ -1279,11 +1289,16 @@ def _walk_hybrid_scaffold(
     rec, clean_chains, unitig_dict, unitig_meta, unitig_stats,
     out_edges, in_edges, transitions, selected_bridges, reverse_bridges,
     circular_spanning_reads, used_unique, independent_circular, next_step_fn,
+    unitig_strand_counts=None,
+    transition_midpaths=None,
 ):
     name = rec["name"]
     used_unique.add(name)
-    raw_pos = sum(1 for _rid, ch in clean_chains for h in ch if h["target"] == name and h["strand"] == "+")
-    raw_neg = sum(1 for _rid, ch in clean_chains for h in ch if h["target"] == name and h["strand"] == "-")
+    if unitig_strand_counts is not None:
+        raw_pos, raw_neg = unitig_strand_counts.get(name, (0, 0))
+    else:
+        raw_pos = sum(1 for _rid, ch in clean_chains for h in ch if h["target"] == name and h["strand"] == "+")
+        raw_neg = sum(1 for _rid, ch in clean_chains for h in ch if h["target"] == name and h["strand"] == "-")
     start_node: NodeOri = (name, "-" if raw_neg > raw_pos else "+")
     end_node: NodeOri = start_node
     cur_seq = _oriented_seq(unitig_dict, start_node)
@@ -1294,11 +1309,17 @@ def _walk_hybrid_scaffold(
     is_multi_circular = False
     circ_edge_support = 0
 
+    def _has_self_loop_mid(src_node: NodeOri, dst_node: NodeOri) -> bool:
+        if len(members) != 1 or transition_midpaths is None:
+            return False
+        mid_counter = transition_midpaths.get((src_node, dst_node))
+        return bool(mid_counter and any(len(mp) > 0 for mp in mid_counter))
+
     while True:
         nxt = selected_bridges.get(end_node)
         if nxt is None:
             break
-        if nxt == start_node and len(members) >= 2:
+        if nxt == start_node and (len(members) >= 2 or _has_self_loop_mid(end_node, start_node)):
             mid_seq, reused, head_trim = next_step_fn(end_node, start_node)
             circ_edge_support = transitions.get(end_node, {}).get(start_node, 0)
             cur_seq = (cur_seq + mid_seq)[:-head_trim] if head_trim > 0 and head_trim <= len(cur_seq + mid_seq) else (cur_seq + mid_seq)
@@ -1328,7 +1349,7 @@ def _walk_hybrid_scaffold(
             prev = reverse_bridges.get(start_node)
             if prev is None:
                 break
-            if prev == end_node and len(members) >= 2:
+            if prev == end_node and (len(members) >= 2 or _has_self_loop_mid(end_node, start_node)):
                 mid_seq, reused, head_trim = next_step_fn(end_node, start_node)
                 circ_edge_support = transitions.get(end_node, {}).get(start_node, 0)
                 cur_seq = (cur_seq + mid_seq)[:-head_trim] if head_trim > 0 and head_trim <= len(cur_seq + mid_seq) else (cur_seq + mid_seq)
@@ -1568,6 +1589,16 @@ def assemble_hybrid_from_unitigs(
 
     used_unique: Set[str] = set()
     final_scaffolds: List[Dict[str, Any]] = []
+    # 一次性预统计每个 unitig 的正负链命中计数，避免走链循环内 O(U*R) 扫描
+    strand_acc: Dict[str, List[int]] = defaultdict(lambda: [0, 0])
+    for _rid, ch in clean_chains:
+        for h in ch:
+            if h["strand"] == "+":
+                strand_acc[h["target"]][0] += 1
+            elif h["strand"] == "-":
+                strand_acc[h["target"]][1] += 1
+    unitig_strand_counts: Dict[str, Tuple[int, int]] = {k: (v[0], v[1]) for k, v in strand_acc.items()}
+
     for rec in sorted((unitig_meta[n] for n in unique_nodes), key=lambda r: r["length"], reverse=True):
         name = rec["name"]
         if name in used_unique:
@@ -1586,6 +1617,8 @@ def assemble_hybrid_from_unitigs(
             rec, clean_chains, unitig_dict, unitig_meta, unitig_stats, out_edges, in_edges,
             transitions, selected_bridges, reverse_bridges, circular_spanning_reads,
             used_unique, independent_circular, _next_step_with_seq,
+            unitig_strand_counts=unitig_strand_counts,
+            transition_midpaths=transition_midpaths,
         )
         sc["name"] = f"ngcs_hybrid_scaffold_{len(final_scaffolds) + 1}"
         final_scaffolds.append(sc)

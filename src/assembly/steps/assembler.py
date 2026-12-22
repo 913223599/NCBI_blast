@@ -239,6 +239,9 @@ class AssemblerStep(BaseAssemblyStep):
                 "-1", active_r1, "-2", active_r2 or active_r1, "-i", active_lr or active_r1,
                 "-o", str(safe_work_dir), "-t", threads_str, "--mode", "hybrid", "--min-len", min_len,
             ])
+            if mode in ("metagenome", "metagenome_deep", "unconstrained") or sample_type in ("PHAGE", "VIRUS", "METAGENOME"):
+                sr_mode = mode if mode in ("metagenome", "metagenome_deep", "unconstrained") else "metagenome"
+                cmd_list.extend(["--sr-mode", sr_mode])
             self.logger.info(f"NGCS 二代+三代混合组装模式: R1={active_r1}, R2={active_r2}, LR={active_lr}, threads={threads_str}")
         elif is_long_read:
             min_len = str(params.get("min_read_length") or params.get("min_len") or 1000)

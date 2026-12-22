@@ -649,3 +649,443 @@ def test_assembler_step_logs_engine_source_builtin_vs_external(
         for r in caplog.records
     )
 
+
+# ---------------------------------------------------------------------------
+# 5. Wave 1 Python 管线与脚手架缺陷修复回归测试
+# ---------------------------------------------------------------------------
+
+def test_wave1_fastp_qc_low_complexity_filter_opt_in(tmp_path: Path) -> None:
+    fq1 = tmp_path / "r1.fastq"
+    fq2 = tmp_path / "r2.fastq"
+    fq1.write_text("@r1\nACGTACGT\n+\nIIIIIIII\n", encoding="utf-8")
+    fq2.write_text("@r2\nACGTACGT\n+\nIIIIIIII\n", encoding="utf-8")
+
+    default_qc = FastpQCFilter(threads=2, verbose=False)
+    cmd_default = default_qc._build_command(
+        runner=["fastp"],
+        in1_path=str(fq1),
+        in2_path=str(fq2),
+        clean_fq1=str(tmp_path / "c1.fq.gz"),
+        clean_fq2=str(tmp_path / "c2.fq.gz"),
+        html_report=str(tmp_path / "fastp.html"),
+        json_report=str(tmp_path / "fastp.json"),
+        has_r2=True,
+        fq2=str(fq2),
+        max_reads=None,
+        use_wsl=False,
+    )
+    assert "--low_complexity_filter" not in cmd_default
+
+    enabled_qc = FastpQCFilter(threads=2, verbose=False, enable_low_complexity_filter=True)
+    cmd_enabled = enabled_qc._build_command(
+        runner=["fastp"],
+        in1_path=str(fq1),
+        in2_path=str(fq2),
+        clean_fq1=str(tmp_path / "c1.fq.gz"),
+        clean_fq2=str(tmp_path / "c2.fq.gz"),
+        html_report=str(tmp_path / "fastp.html"),
+        json_report=str(tmp_path / "fastp.json"),
+        has_r2=True,
+        fq2=str(fq2),
+        max_reads=None,
+        use_wsl=False,
+    )
+    assert "--low_complexity_filter" in cmd_enabled
+
+
+def test_wave1_pipeline_sr_parse_fasta_depth_priority_and_cov_conversion(tmp_path: Path) -> None:
+    from src.assembly.ngcs.pipeline_sr import _parse_fasta_with_meta
+
+    fa = tmp_path / "unitigs.fasta"
+    fa.write_text(
+        ">u1 length=1000 depth=120.5x cov=42.0 circular=true\n"
+        "ACGTACGTACGT\n"
+        ">u2 length=1000 cov=42.0 circular=false\n"
+        "ACGTACGTACGT\n"
+        ">u3 length=1000 cov=42.0 depth=88.2x circular=false\n"
+        "ACGTACGTACGT\n",
+        encoding="utf-8",
+    )
+
+    _contigs, circ_map, cov_map = _parse_fasta_with_meta(str(fa), read_len_mean=150.0, kmer_size=99)
+    assert circ_map["u1"] is True
+    assert circ_map["u2"] is False
+    # 无论 depth= 在 cov= 之前还是之后，均优先采用物理深度 depth=
+    assert cov_map["u1"] == pytest.approx(120.5)
+    assert cov_map["u3"] == pytest.approx(88.2)
+    # 仅含 cov= 时按 read_len_mean 与 final_k 换算为物理深度
+    expected_u2 = 42.0 * 150.0 / max(1.0, 150.0 - 99 + 1.0)
+    assert cov_map["u2"] == pytest.approx(expected_u2, rel=1e-4)
+
+
+def test_wave1_cli_and_assembler_hybrid_sr_mode_passthrough(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.assembly.core.base import PipelineContext
+    from src.assembly.ngcs import cli as ngcs_cli
+
+    # 1. AssemblerStep 在不同 sample_type 下的混合模式参数透传
+    def _build_cmd(sample_type: str, mode: str = "hybrid") -> List[str]:
+        ctx = PipelineContext("task_hyb", tmp_path, {"tech": "HYBRID", "sample_type": sample_type})
+        step = AssemblerStep(ctx)
+        cmd, is_hyb, _is_lr = step._build_ngcs_command(
+            path_resolver.BUILTIN_NGCS_CLI,
+            tmp_path,
+            active_r1="r1.fq.gz",
+            active_r2="r2.fq.gz",
+            active_lr="lr.fq.gz",
+            tech="HYBRID",
+            sample_type=sample_type,
+            threads_str="4",
+            params={"mode": mode},
+        )
+        assert is_hyb is True
+        return cmd
+
+    for st in ("PHAGE", "VIRUS", "METAGENOME"):
+        cmd = _build_cmd(st)
+        assert "--sr-mode" in cmd
+        assert cmd[cmd.index("--sr-mode") + 1] == "metagenome"
+
+    cmd_deep = _build_cmd("METAGENOME", mode="hybrid")
+    assert cmd_deep[cmd_deep.index("--sr-mode") + 1] == "metagenome"
+
+    # 细菌 isolate/hybrid 默认不强制透传 metagenome
+    cmd_bac = _build_cmd("BACTERIA", mode="hybrid")
+    assert "--sr-mode" not in cmd_bac or cmd_bac[cmd_bac.index("--sr-mode") + 1] == "isolate"
+
+    # 2. cli.py 在 hybrid 下透传 --sr-mode
+    captured_modes: List[str] = []
+
+    def _fake_sr(*_args: object, **kwargs: object) -> Dict[str, object]:
+        captured_modes.append(str(kwargs.get("mode")))
+        return {"output_fasta": str(tmp_path / "sr.fasta")}
+
+    def _fake_hyb(*_args: object, **_kwargs: object) -> Dict[str, object]:
+        return {"scaffolds": [], "total_length_bp": 0}
+
+    with (
+        patch("src.assembly.ngcs.pipeline_sr.assemble_short_reads", side_effect=_fake_sr),
+        patch("src.assembly.ngcs.pipeline_hybrid.assemble_hybrid_from_unitigs", side_effect=_fake_hyb),
+    ):
+        monkeypatch.setattr(
+            "sys.argv",
+            ["ngcs", "assemble", "-1", "r1.fq", "-2", "r2.fq", "-i", "lr.fq", "-o", str(tmp_path), "--mode", "hybrid", "--sr-mode", "metagenome", "--quiet"],
+        )
+        ngcs_cli.main()
+        monkeypatch.setattr(
+            "sys.argv",
+            ["ngcs", "assemble", "-1", "r1.fq", "-2", "r2.fq", "-i", "lr.fq", "-o", str(tmp_path), "--mode", "hybrid", "--quiet"],
+        )
+        ngcs_cli.main()
+
+    assert captured_modes == ["metagenome", "isolate"]
+
+
+def test_wave1_pipeline_hybrid_self_loop_repeat_and_classification(tmp_path: Path) -> None:
+    from src.assembly.ngcs import pipeline_hybrid
+
+    # 1. 单锚点 + 单重复闭环（U1 -> R -> U1）不能吞噬 R
+    u1_core = _make_seq(3000, seed=601)
+    r_core = _make_seq(1200, seed=602)
+    ov = 60
+    r_seq = u1_core[-ov:] + r_core + u1_core[:ov]
+    unitig_dict = {"U1": u1_core, "R": r_seq}
+    unitig_lengths = {k: len(v) for k, v in unitig_dict.items()}
+    fa = tmp_path / "self_loop_unitigs.fasta"
+    fa.write_text(
+        f">U1 length={len(u1_core)} depth=40x\n{u1_core}\n"
+        f">R length={len(r_seq)} depth=80x\n{r_seq}\n",
+        encoding="utf-8",
+    )
+    ont_fq = tmp_path / "ont.fastq"
+    ont_fq.write_text("@r\nACGT\n+\nIIII\n", encoding="utf-8")
+
+    # 构造 4 条跨越 U1 出口 -> R -> U1 入口 的长读段
+    bridges: Dict[str, List[Dict[str, object]]] = {}
+    for i in range(4):
+        bridges[f"sr{i}"] = [
+            {
+                "q_st": 0, "q_en": 1200, "q_len": 4000, "target": "U1", "strand": "+",
+                "t_len": len(u1_core), "t_st": len(u1_core) - 1200, "t_en": len(u1_core),
+                "nmatch": 1180, "aln_len": 1200, "mapq": 60,
+            },
+            {
+                "q_st": 1140, "q_en": 2460, "q_len": 4000, "target": "R", "strand": "+",
+                "t_len": len(r_seq), "t_st": 0, "t_en": len(r_seq),
+                "nmatch": 1280, "aln_len": 1320, "mapq": 30,
+            },
+            {
+                "q_st": 2400, "q_en": 3600, "q_len": 4000, "target": "U1", "strand": "+",
+                "t_len": len(u1_core), "t_st": 0, "t_en": 1200,
+                "nmatch": 1180, "aln_len": 1200, "mapq": 60,
+            },
+        ]
+    clean_chains, circ_span, read_out, read_in, _splits = pipeline_hybrid._build_clean_chains_and_adj(bridges)
+    (
+        selected, _rev, midpaths, _gaps, _slices, transitions, _promoted
+    ) = pipeline_hybrid._solve_hybrid_bridges(
+        clean_chains, {"U1"}, {"R"}, set(), circ_span, unitig_dict
+    )
+    assert (("U1", "+"), ("U1", "+")) in midpaths
+    assert midpaths[(("U1", "+"), ("U1", "+"))].get((("R", "+"),), 0) >= 4
+    assert selected.get(("U1", "+")) == ("U1", "+")
+
+    mock_stats = {
+        k: {"mapped_bases": v * 30, "read_count": 4, "length": v} for k, v in unitig_lengths.items()
+    }
+    with patch.object(pipeline_hybrid, "_map_and_parse_unitig_paf", return_value=(bridges, mock_stats)):
+        res = pipeline_hybrid.assemble_hybrid_from_unitigs(
+            str(fa), str(ont_fq), str(tmp_path / "self_loop_out.fasta"),
+            threads=2, enable_racon=False, prefer_full_unitigs=False,
+        )
+    assert res["total_contigs"] == 1
+    assert res["scaffolds"][0]["circular"] is True
+    assert res["scaffolds"][0]["length"] == len(u1_core) + len(r_core)
+
+    # 2. 高深度孤立长 unitig（>=20kb 且无分叉）不被误判为 repeat
+    records = [
+        {"name": "chr_main", "length": 50000, "sr_circular": False, "sr_depth": 40.0},
+        {"name": "isolated_long", "length": 25000, "sr_circular": False, "sr_depth": 120.0},
+        {"name": "short_rep", "length": 1200, "sr_circular": False, "sr_depth": 120.0},
+    ]
+    unique_nodes, repeat_nodes, _ind_circ, _med = pipeline_hybrid._build_repeat_and_unique_sets(
+        records=records,
+        out_edges={},
+        in_edges={},
+        ont_depth={},
+        circular_spanning={},
+        read_pair_adj={},
+        read_in_adj={},
+    )
+    assert "isolated_long" in unique_nodes
+    assert "isolated_long" not in repeat_nodes
+    assert "short_rep" in repeat_nodes
+
+    # 3. len >= 100000 的大染色体不被低相对深度踢出 is_primary
+    classified = pipeline_hybrid.classify_scaffolds_by_coverage([
+        {"name": "small_phage", "length": 40000, "mean_depth": 1000.0, "circular": True},
+        {"name": "big_chr", "length": 150000, "mean_depth": 20.0, "circular": False},
+    ])
+    big_chr = next(s for s in classified if s["name"] == "big_chr")
+    assert big_chr["is_primary"] is True
+    assert big_chr["classification"] == "Primary Scaffold (Linear)"
+
+
+def test_wave1_pipeline_ont_and_bidirected_metagenome_protections(tmp_path: Path) -> None:
+    from src.assembly.ngcs.graph.bidirected import DirectedStringGraphAssembler
+    from src.assembly.ngcs.pipeline import NGCSAssembler
+
+    # 1. DirectedStringGraphAssembler._pop_bubbles 在 metagenome 下保护近缘株气泡
+    def _mk_bubble_graph(alt_score: float, alt_len: int) -> Tuple[Dict, Dict]:
+        u = ("u", 0)
+        a = ("a", 0)
+        b = ("b", 0)
+        w = ("w", 0)
+        out_e: Dict = {
+            u: {
+                a: {"edge_len": 1000, "score": 1000.0, "dv": 0.02, "ovlp_len": 1000},
+                b: {"edge_len": alt_len, "score": alt_score, "dv": 0.02, "ovlp_len": alt_len},
+            },
+            a: {w: {"edge_len": 1000, "score": 1000.0, "dv": 0.02, "ovlp_len": 1000}},
+            b: {w: {"edge_len": alt_len, "score": alt_score, "dv": 0.02, "ovlp_len": alt_len}},
+            w: {},
+        }
+        in_e: Dict = {
+            u: {},
+            a: {u: out_e[u][a]},
+            b: {u: out_e[u][b]},
+            w: {a: out_e[a][w], b: out_e[b][w]},
+        }
+        return out_e, in_e
+
+    asm_sg = DirectedStringGraphAssembler(is_metagenome=False, verbose=False)
+    # 等丰度近缘株气泡（alt_score=950 vs 1000）：metagenome 应保留，isolate 可塌缩
+    out_meta, in_meta = _mk_bubble_graph(alt_score=950.0, alt_len=1000)
+    assert asm_sg._pop_bubbles(out_meta, in_meta, is_metagenome=True) == 0
+    assert ("b", 0) in out_meta[("u", 0)]
+
+    out_iso, in_iso = _mk_bubble_graph(alt_score=950.0, alt_len=1000)
+    assert asm_sg._pop_bubbles(out_iso, in_iso, is_metagenome=False) > 0
+
+    # 极低支持且高度相似的测序错误分支：metagenome 下仍应塌缩
+    out_err, in_err = _mk_bubble_graph(alt_score=400.0, alt_len=1000)
+    assert asm_sg._pop_bubbles(out_err, in_err, is_metagenome=True) > 0
+
+    # 2. pipeline.py 按模式设置 purge_contained_subsets 阈值，且低丰度 5x 闭环保留 circular=True
+    for mode, expected_id in [
+        ("isolate", 0.90),
+        ("metagenome", 0.95),
+        ("metagenome_deep", 0.98),
+        ("unconstrained", 0.98),
+    ]:
+        asm = NGCSAssembler(mode=mode, enable_hierarchical_polish=False, verbose=False)
+        captured_ids: List[float] = []
+        raw_scaf = [{"id": 1, "name": "u1", "sequence": "ACGT" * 200, "circular": True, "reads": ["r1"]}]
+        def _record_purge(
+            contigs: List[Tuple[str, str, bool]],
+            min_identity: float = 0.9,
+            *,
+            _sink: List[float] = captured_ids,
+        ) -> List[Tuple[str, str, bool]]:
+            _sink.append(min_identity)
+            return contigs
+
+        with patch.object(AssemblyPostProcessor, "purge_contained_subsets", side_effect=_record_purge):
+            asm._curate_and_polish(
+                raw_scaf,
+                used_string_graph=True,
+                is_meta=(mode != "isolate"),
+                total_clean_bases=5000,
+                polish_fq=str(tmp_path / "p.fq"),
+                output_dir=str(tmp_path / f"out_{mode}"),
+            )
+        assert captured_ids and captured_ids[0] == pytest.approx(expected_id)
+
+    asm_emit = NGCSAssembler(mode="metagenome", verbose=False)
+    pp = AssemblyPostProcessor(platform="ont", verbose=False)
+    out_emit = tmp_path / "emit_low_circ"
+    out_emit.mkdir()
+    res_emit = asm_emit._emit_assembly_outputs(
+        polished_results=[(1, "c1", _make_seq(1200, seed=701), True)],
+        exact_depth_map={"c1": 5.5},
+        post_processor=pp,
+        total_clean_bases=10000,
+        num_reads=10,
+        fastq_path=str(tmp_path / "in.fq"),
+        fasta_path=str(out_emit / "assembly.fasta"),
+        output_dir=str(out_emit),
+        used_string_graph=True,
+        stage_timings={},
+        t_start=0.0,
+    )
+    assert res_emit["contigs"][0]["circular"] is True
+
+
+def test_wave1_hierarchical_polisher_split_fastq_bounds_open_handles(tmp_path: Path) -> None:
+    import builtins
+
+    from src.assembly.ngcs.consensus.hierarchical_polisher import HierarchicalPolisher
+
+    n_contigs = 120
+    fq = tmp_path / "reads.fastq"
+    fq_lines: List[str] = []
+    assigned_ids: Dict[str, List[str]] = {}
+    for i in range(n_contigs):
+        rid = f"r_{i}"
+        c_name = f"ctg_{i}"
+        fq_lines.append(f"@{rid}\nACGTACGT\n+\nIIIIIIII\n")
+        assigned_ids[c_name] = [rid]
+    # 添加一条同时归属多条 contig 的读段
+    fq_lines.append("@r_shared\nGGGGCCCC\n+\nIIIIIIII\n")
+    assigned_ids["ctg_0"].append("r_shared")
+    assigned_ids["ctg_119"].append("r_shared")
+    fq.write_text("".join(fq_lines), encoding="utf-8")
+
+    work_root = tmp_path / "work"
+    work_root.mkdir()
+
+    real_open = builtins.open
+    open_now = 0
+    max_open = 0
+
+    class _TrackedFile:
+        def __init__(self, fh):
+            self._fh = fh
+            self._closed = False
+
+        def close(self) -> None:
+            nonlocal open_now
+            if not self._closed:
+                self._closed = True
+                open_now -= 1
+                self._fh.close()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+        def __iter__(self):
+            return iter(self._fh)
+
+        def __getattr__(self, name: str):
+            return getattr(self._fh, name)
+
+    def _tracked_open(file, *args, **kwargs):
+        nonlocal open_now, max_open
+        fh = real_open(file, *args, **kwargs)
+        open_now += 1
+        if open_now > max_open:
+            max_open = open_now
+        return _TrackedFile(fh)
+
+    polisher = HierarchicalPolisher(max_workers=2)
+    with patch("builtins.open", side_effect=_tracked_open):
+        out_map = polisher._split_fastq_by_assignment(str(fq), assigned_ids, str(work_root), use_wsl=False)
+
+    assert len(out_map) == n_contigs
+    assert max_open <= 64
+    assert "@r_0" in Path(out_map["ctg_0"]).read_text(encoding="utf-8")
+    assert "@r_shared" in Path(out_map["ctg_0"]).read_text(encoding="utf-8")
+    assert "@r_shared" in Path(out_map["ctg_119"]).read_text(encoding="utf-8")
+
+
+def test_wave1_profiler_and_scaffolder_pair_suffix_cycle_and_adaptive_threshold(tmp_path: Path) -> None:
+    from src.assembly.ngcs.scaffolding.adaptive_profiler import AdaptiveLibraryProfiler
+    from src.assembly.ngcs.scaffolding.zero_ambiguity_scaffolder import (
+        AdaptiveZeroAmbiguityScaffolder,
+        _build_certified_chains,
+    )
+
+    # 1. 带 /1、/2 后缀的 read ID 正确剥离配对
+    fa = tmp_path / "contigs.fasta"
+    fa.write_text(f">c1\n{_make_seq(20000, seed=801)}\n", encoding="utf-8")
+    paf1 = tmp_path / "r1.paf"
+    paf2 = tmp_path / "r2.paf"
+    paf1_lines: List[str] = []
+    paf2_lines: List[str] = []
+    for i in range(10):
+        st = 1000 + i * 200
+        paf1_lines.append(f"pair_{i}/1\t150\t0\t150\t+\tc1\t20000\t{st}\t{st + 150}\t150\t150\t60\ttp:A:P\n")
+        paf2_lines.append(f"pair_{i}/2\t150\t0\t150\t-\tc1\t20000\t{st + 200}\t{st + 350}\t150\t150\t60\ttp:A:P\n")
+    paf1.write_text("".join(paf1_lines), encoding="utf-8")
+    paf2.write_text("".join(paf2_lines), encoding="utf-8")
+
+    prof = AdaptiveLibraryProfiler(verbose=False).profile_library(str(fa), str(paf1), str(paf2))
+    assert prof["sample_pairs_used"] == 10
+    assert prof["mean_insert_size"] == pytest.approx(350.0)
+
+    r1_hits, _b1, _rl1, _c1 = AdaptiveZeroAmbiguityScaffolder._parse_paf_compact(str(paf1), {"c1"}, 20)
+    r2_hits, _b2, _rl2, _c2 = AdaptiveZeroAmbiguityScaffolder._parse_paf_compact(str(paf2), {"c1"}, 20)
+    assert set(r1_hits.keys()) == set(r2_hits.keys())
+    assert all(not k.endswith("/1") and not k.endswith("/2") for k in r1_hits)
+
+    # 2. _build_certified_chains 正确提取纯闭环链 A -> B -> A
+    cyc_links = [
+        (("A", "TAIL", "B", "HEAD", False, False), 0.0, 1.0, 50),
+        (("B", "TAIL", "A", "HEAD", False, False), 0.0, 1.0, 48),
+    ]
+    chains = _build_certified_chains(cyc_links, ["A", "B"])
+    assert len(chains) == 1
+    assert [node[0] for node in chains[0]] in (["A", "B"], ["B", "A"])
+
+    # 3. 高深度 1000x 下，3 条噪声嵌合不误否决真实连接
+    scaf = AdaptiveZeroAmbiguityScaffolder(threads=2, verbose=False)
+    geom = ("A", "TAIL", "B", "HEAD", False, False)
+    valid = scaf._filter_zero_ambiguity_links(
+        link_gaps={geom: [10.0] * 1000},
+        endpoint_candidate_partners={
+            ("A", "TAIL"): {("B", "HEAD"): 1000, ("NOISE", "HEAD"): 3},
+            ("B", "HEAD"): {("A", "TAIL"): 1000},
+        },
+        raw_dict={"A": "ACGT" * 200, "B": "TGCA" * 200},
+        min_pair_support=10,
+        min_allowed_gap=-100.0,
+        max_allowed_gap=200.0,
+        max_allowed_gap_std=100.0,
+        sigma=50.0,
+    )
+    assert len(valid) == 1
+    assert valid[0][0] == geom
+
+

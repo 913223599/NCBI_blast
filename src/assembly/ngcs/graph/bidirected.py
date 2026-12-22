@@ -655,12 +655,14 @@ class DirectedStringGraphAssembler:
                 removed += 1
         return removed
 
-    def _pop_bubbles(self, out_edges, in_edges, max_depth: int = 6) -> int:
+    def _pop_bubbles(self, out_edges, in_edges, max_depth: int = 6, is_metagenome: Optional[bool] = None) -> int:
         """
         简易对称气泡消解 (Bubble Popping):
         检测同一分叉点 u 出发经两条长度接近的短无分支路径重新汇合至 w 的气泡，
         保留总匹配得分更高的一条路径。对同源毒株差异较大的路径 (len_diff 显著) 保持保守。
+        在宏基因组模式下收紧塌缩条件，避免压扁等丰度近缘株。
         """
+        use_meta = self.is_metagenome if is_metagenome is None else bool(is_metagenome)
         removed = 0
         for _round in range(4):
             to_drop = set()
@@ -675,6 +677,7 @@ class DirectedStringGraphAssembler:
                     e0 = out_edges[u][cur]
                     dist_p = e0["edge_len"]
                     score_p = e0["score"]
+                    dvs_p = [e0["dv"]] if e0.get("dv", -1.0) >= 0 else []
                     ok = False
                     for _d in range(max_depth):
                         if len(in_edges.get(cur, {})) >= 2:
@@ -689,10 +692,13 @@ class DirectedStringGraphAssembler:
                         ed = out_edges[cur][nxt]
                         dist_p += ed["edge_len"]
                         score_p += ed["score"]
+                        if ed.get("dv", -1.0) >= 0:
+                            dvs_p.append(ed["dv"])
                         nodes_p.append(nxt)
                         cur = nxt
                     if ok:
-                        paths.append((cur, dist_p, score_p, nodes_p))
+                        avg_dv = (sum(dvs_p) / len(dvs_p)) if dvs_p else -1.0
+                        paths.append((cur, dist_p, score_p, avg_dv, nodes_p))
                 # 寻找相同终点 w 的气泡对
                 by_end = defaultdict(list)
                 for item in paths:
@@ -700,11 +706,21 @@ class DirectedStringGraphAssembler:
                 for _w, plist in sorted(by_end.items()):
                     if len(plist) < 2:
                         continue
-                    plist.sort(key=lambda x: (x[2], -x[1], x[3]), reverse=True)
+                    plist.sort(key=lambda x: (x[2], -x[1], x[4]), reverse=True)
                     best_dist = plist[0][1]
-                    for _, d_alt, _, nodes_alt in plist[1:]:
-                        if abs(d_alt - best_dist) <= max(600, int(max(best_dist, d_alt) * 0.12)):
-                            # 避免误删独立重复边：确保至少有中间节点且长度相近
+                    best_score = plist[0][2]
+                    best_dv = plist[0][3]
+                    for _, d_alt, s_alt, dv_alt, nodes_alt in plist[1:]:
+                        if use_meta:
+                            # 宏基因组下仅塌缩长度高度接近且明显较弱/高错误率的测序错误分支
+                            len_close = abs(d_alt - best_dist) <= max(150, int(max(best_dist, d_alt) * 0.03))
+                            clearly_err = (s_alt < 0.65 * max(1.0, best_score)) or (
+                                best_dv >= 0.0 and dv_alt >= 0.0 and dv_alt > best_dv + 0.05
+                            )
+                            should_pop = len_close and clearly_err
+                        else:
+                            should_pop = abs(d_alt - best_dist) <= max(600, int(max(best_dist, d_alt) * 0.12))
+                        if should_pop:
                             for idx in range(len(nodes_alt) - 1):
                                 a, b = nodes_alt[idx], nodes_alt[idx + 1]
                                 if b in out_edges.get(a, {}):

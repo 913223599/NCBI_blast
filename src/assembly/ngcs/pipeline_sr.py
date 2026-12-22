@@ -17,7 +17,11 @@ from src.assembly.ngcs.utils.depth_estimator import compute_assembly_summary, co
 from src.assembly.ngcs.utils.edlib_compat import edlib
 
 
-def _parse_fasta_with_meta(fasta_path: str) -> Tuple[List[Tuple[str, str]], Dict[str, bool], Dict[str, float]]:
+def _parse_fasta_with_meta(
+    fasta_path: str,
+    read_len_mean: float = 0.0,
+    kmer_size: int = 0,
+) -> Tuple[List[Tuple[str, str]], Dict[str, bool], Dict[str, float]]:
     contigs: List[Tuple[str, str]] = []
     circ_map: Dict[str, bool] = {}
     cov_map: Dict[str, float] = {}
@@ -31,18 +35,28 @@ def _parse_fasta_with_meta(fasta_path: str) -> Tuple[List[Tuple[str, str]], Dict
                 parts = line.strip().split()
                 c_name = parts[0][1:]
                 circ_map[c_name] = any(p == "circular=true" for p in parts[1:])
-                cov_val = 0.0
+                depth_val: Optional[float] = None
+                cov_raw: Optional[float] = None
                 for p in parts[1:]:
-                    if p.startswith("cov="):
+                    if p.startswith("depth="):
                         try:
-                            cov_val = float(p.split("=", 1)[1])
+                            depth_val = float(p.split("=", 1)[1].rstrip("x"))
                         except ValueError:
-                            cov_val = 0.0
-                    elif p.startswith("depth="):
+                            depth_val = None
+                    elif p.startswith("cov="):
                         try:
-                            cov_val = float(p.split("=", 1)[1].rstrip("x"))
+                            cov_raw = float(p.split("=", 1)[1])
                         except ValueError:
-                            cov_val = 0.0
+                            cov_raw = None
+                if depth_val is not None:
+                    cov_val = depth_val
+                elif cov_raw is not None:
+                    if read_len_mean > 0.0 and kmer_size > 0:
+                        cov_val = cov_raw * read_len_mean / max(1.0, read_len_mean - kmer_size + 1.0)
+                    else:
+                        cov_val = cov_raw
+                else:
+                    cov_val = 0.0
                 cov_map[c_name] = cov_val
                 c_seq = []
             else:
@@ -202,7 +216,7 @@ class NGCSSrAssembler:
         cpu_ratio: float = 0.90,
         mode: str = "isolate",
         enable_qc: bool = True,
-        k_tiers: str = "21,31,55,77,99",
+        k_tiers: str = "21,31,55,77,99,119",
         min_containment_identity: Optional[float] = None,
         min_contig_len: Optional[int] = None,
         verbose: bool = True,
@@ -378,7 +392,16 @@ class NGCSSrAssembler:
             except Exception as exc:
                 self._log(f"[WARN] Failed to parse C++ manifest JSON: {exc}")
 
-        raw_contigs, cxx_circ_map, cxx_cov_map = _parse_fasta_with_meta(unitigs_path)
+        read_len_mean = float(cxx_manifest_data.get("read_len_mean") or 0.0)
+        tiers = cxx_manifest_data.get("tiers") or []
+        final_k = (
+            int(tiers[-1]["k"])
+            if (isinstance(tiers, list) and tiers and isinstance(tiers[-1], dict) and tiers[-1].get("k"))
+            else 0
+        )
+        raw_contigs, cxx_circ_map, cxx_cov_map = _parse_fasta_with_meta(
+            unitigs_path, read_len_mean=read_len_mean, kmer_size=final_k
+        )
         min_len_filter = self.min_contig_len if self.min_contig_len else 500
         filtered_contigs = [c for c in raw_contigs if len(c[1]) >= min_len_filter or cxx_circ_map.get(c[0], False)] or raw_contigs
         self._log(
@@ -759,7 +782,7 @@ def assemble_short_reads(
     threads: int = 0,
     cpu_ratio: float = 0.90,
     mode: str = "isolate",
-    k_tiers: str = "21,31,55,77,99",
+    k_tiers: str = "21,31,55,77,99,119",
     max_reads: Optional[int] = None,
     enable_qc: bool = True,
     enable_error_correction: bool = False,

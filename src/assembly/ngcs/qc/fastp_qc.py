@@ -98,6 +98,7 @@ class FastpQCFilter:
         min_length: int = 60,
         max_unqualified_pct: int = 30,
         trim_poly_g: bool = True,
+        enable_low_complexity_filter: bool = False,
         threads: int = 16,
         verbose: bool = True,
     ):
@@ -105,6 +106,7 @@ class FastpQCFilter:
         self.min_length = min_length
         self.max_unqualified_pct = max_unqualified_pct
         self.trim_poly_g = trim_poly_g
+        self.enable_low_complexity_filter = enable_low_complexity_filter
         self.threads = max(1, min(16, int(threads)))
         self.verbose = verbose
 
@@ -158,10 +160,11 @@ class FastpQCFilter:
             "--qualified_quality_phred", str(self.min_quality),
             "--unqualified_percent_limit", str(self.max_unqualified_pct),
             "--length_required", str(self.min_length),
-            "--low_complexity_filter",
             "--n_base_limit", "3",
             "-z", "1",
         ]
+        if self.enable_low_complexity_filter:
+            cmd.append("--low_complexity_filter")
         if has_r2:
             cmd.extend(["-I", in2_path, "-O", to_exec_path(clean_fq2, use_wsl=use_wsl), "--detect_adapter_for_pe"])
         if self.trim_poly_g:

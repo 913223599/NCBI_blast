@@ -19,7 +19,11 @@ from typing import Any, Dict, List, Set, Tuple
 import numpy as np
 
 from src.assembly.ngcs.runtime import resolve_tool_runner, run_process, to_exec_path
-from src.assembly.ngcs.scaffolding.adaptive_profiler import AdaptiveLibraryProfiler, _load_fasta
+from src.assembly.ngcs.scaffolding.adaptive_profiler import (
+    AdaptiveLibraryProfiler,
+    _load_fasta,
+    _normalize_read_id,
+)
 from src.assembly.ngcs.scaffolding.gap_closer import LocalGapCloser
 from src.assembly.ngcs.spectral.backbone import reverse_complement
 
@@ -139,6 +143,33 @@ def _build_certified_chains(
         if len(chain) > 1:
             chains.append(chain)
 
+    # 扫描剩余未访问的纯闭环链（如 A -> B -> A 或自环），避免被拆散为孤立单节点
+    for src in certified_map:
+        c_name, _is_rc = src
+        if c_name in visited:
+            continue
+        chain = []
+        curr = src
+        cycle_nodes: Set[str] = set()
+        while curr:
+            c_curr, rc_curr = curr
+            if c_curr in visited:
+                break
+            visited.add(c_curr)
+            cycle_nodes.add(c_curr)
+            nxt_info = certified_map.get(curr)
+            if nxt_info:
+                nxt_node, gap, _supp = nxt_info
+                chain.append((c_curr, rc_curr, gap))
+                if nxt_node[0] in cycle_nodes or nxt_node[0] in visited:
+                    break
+                curr = nxt_node
+            else:
+                chain.append((c_curr, rc_curr, 0.0))
+                break
+        if chain:
+            chains.append(chain)
+
     for name in contig_names:
         if name not in visited:
             chains.append([(name, False, 0.0)])
@@ -226,7 +257,7 @@ class AdaptiveZeroAmbiguityScaffolder:
                 tname = p[5]
                 if tname not in valid_targets:
                     continue
-                qname = p[0].split()[0]
+                qname = _normalize_read_id(p[0])
                 qlen = int(p[1])
                 tst = int(p[7])
                 ten = int(p[8])
@@ -382,8 +413,10 @@ class AdaptiveZeroAmbiguityScaffolder:
             c1, end1, c2, end2, rc1, rc2 = geom
             ep1 = (c1, end1)
             ep2 = (c2, end2)
-            other_p1 = [c for p, c in endpoint_candidate_partners[ep1].items() if p != ep2 and c >= 3]
-            other_p2 = [c for p, c in endpoint_candidate_partners[ep2].items() if p != ep1 and c >= 3]
+            # 竞争伙伴阈值随最优支持度自适应放大，避免高深度下少量噪声嵌合误否决真实连接
+            comp_thresh = max(3, int(0.05 * cnt))
+            other_p1 = [c for p, c in endpoint_candidate_partners[ep1].items() if p != ep2 and c >= comp_thresh]
+            other_p2 = [c for p, c in endpoint_candidate_partners[ep2].items() if p != ep1 and c >= comp_thresh]
             if other_p1 or other_p2:
                 if self.verbose:
                     print(
@@ -419,7 +452,8 @@ class AdaptiveZeroAmbiguityScaffolder:
         min_circ_support = max(8, int(round(med_depth * 0.20)))
 
         for chain in chains:
-            scaf_name, scaf_seq, j_logs = gap_closer.assemble_chain(chain, raw_dict)
+            # 避免为局域微补洞全量预读数 GB FASTQ 造成内存溢出，此处显式传入空映射
+            scaf_name, scaf_seq, j_logs = gap_closer.assemble_chain(chain, raw_dict, junction_reads_map={})
             is_circ = False
             if len(chain) == 1:
                 orig_name = chain[0][0]

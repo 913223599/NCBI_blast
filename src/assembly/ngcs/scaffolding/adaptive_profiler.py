@@ -36,6 +36,14 @@ def _load_fasta(fasta_path: str) -> List[Tuple[str, str]]:
     return contigs
 
 
+def _normalize_read_id(raw_id: str) -> str:
+    """剥离配对读段 ID 尾部的 /1 或 /2 后缀以便 R1/R2 准确配对。"""
+    qname = raw_id.split()[0]
+    if qname.endswith("/1") or qname.endswith("/2"):
+        return qname[:-2]
+    return qname
+
+
 def _parse_paf_best_hits(paf_path: str, min_mapq: int) -> Dict[str, Dict[str, object]]:
     hits: Dict[str, Dict[str, Any]] = {}
     with open(paf_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -43,7 +51,7 @@ def _parse_paf_best_hits(paf_path: str, min_mapq: int) -> Dict[str, Dict[str, ob
             p = line.strip().split("\t")
             if len(p) < 12:
                 continue
-            qname = p[0].split()[0]
+            qname = _normalize_read_id(p[0])
             mapq = int(p[11])
             if mapq < min_mapq:
                 continue

@@ -52,7 +52,7 @@ std::vector<int> parse_k_tiers(const std::string& spec) {
         }
     }
     if (ks.empty()) {
-        ks = {21, 31, 55, 77, 99};
+        ks = {21, 31, 55, 77, 99, 119};
     }
     std::sort(ks.begin(), ks.end());
     return ks;
@@ -98,6 +98,7 @@ struct TierStats {
     size_t unique_canon_kmers = 0;
     SnrEstimate snr;
     size_t prior_raised_kmers = 0;
+    size_t mercy_rescued_kmers = 0;
     size_t raw_unitigs = 0;
     size_t simplified_unitigs = 0;
     size_t circular_unitigs = 0;
@@ -115,36 +116,59 @@ BidirectedUnitigGraph run_single_tier(
     const std::vector<Unitig>& prior_unitigs,
     int prev_k,
     double prior_min_cov,
+    double mean_read_len,
+    bool is_final_tier,
     const ReadPairPool* pool,
     TierStats& stats
 ) {
     auto t0 = std::chrono::steady_clock::now();
     stats.k = k;
 
-    CanonicalKmerTable<IntType> table(k, threads, 8192);
-    if (pool && pool->loaded) {
-        table.ingest_pool(*pool);
-    } else {
-        table.ingest_fastq_files(fq1, fq2, max_pairs);
-    }
-    stats.unique_canon_kmers = table.total_entries();
+    std::vector<Unitig> raw_unitigs;
+    {
+        size_t bloom_bytes = 256ULL * 1024 * 1024;
+        if (pool && pool->loaded) {
+            bloom_bytes = std::clamp<size_t>(
+                pool->total_bases,
+                16ULL * 1024 * 1024,
+                256ULL * 1024 * 1024
+            );
+        }
+        CanonicalKmerTable<IntType> table(k, threads, 8192, bloom_bytes);
+        if (pool && pool->loaded) {
+            table.ingest_pool(*pool);
+        } else {
+            table.ingest_fastq_files(fq1, fq2, max_pairs);
+        }
+        stats.unique_canon_kmers = table.total_entries();
 
-    auto hist = table.build_histogram();
-    stats.snr = estimate_spectral_snr_valley(hist, mode);
+        auto hist = table.build_histogram();
+        stats.snr = estimate_spectral_snr_valley(hist, mode);
 
-    if (!prior_unitigs.empty() && prev_k > 0) {
-        stats.prior_raised_kmers = table.inject_prior_unitigs(
-            prior_unitigs, prev_k, stats.snr.min_cov, prior_min_cov
+        if (!prior_unitigs.empty() && prev_k > 0) {
+            stats.prior_raised_kmers = table.inject_prior_unitigs(
+                prior_unitigs, prev_k, stats.snr.min_cov, prior_min_cov, mean_read_len, stats.snr.main_peak
+            );
+        }
+
+        // Low main-peak Mercy k-mer gap rescue (strictly k >= 55 && main_peak <= 40)
+        stats.mercy_rescued_kmers = table.rescue_mercy_kmers(
+            fq1, fq2, max_pairs, stats.snr.min_cov, stats.snr, pool
         );
-    }
 
-    auto raw_unitigs = table.extract_compacted_unitigs(stats.snr.min_cov);
-    stats.raw_unitigs = raw_unitigs.size();
+        raw_unitigs = table.extract_compacted_unitigs(stats.snr.min_cov);
+        stats.raw_unitigs = raw_unitigs.size();
+    } // destroy k-mer hash table & bloom filter before building unitig graph
 
     BidirectedUnitigGraph graph(k);
     graph.build_from_unitigs(std::move(raw_unitigs));
-    graph.simplify_until_converged(mode, 8);
-    graph.clean_short_isolated_noise(mode);
+    graph.simplify_until_converged(mode, 16);
+    if (is_final_tier) {
+        graph.clean_short_isolated_noise(mode);
+    } else if ((mode == "metagenome" || mode == "meta") && k <= 99 && stats.snr.main_peak >= 500) {
+        graph.clean_high_depth_isolated_noise(stats.snr.main_peak);
+    }
+    graph.compact_active_nodes();
 
     auto active = graph.collect_active_unitigs();
     stats.simplified_unitigs = active.size();
@@ -169,20 +193,22 @@ BidirectedUnitigGraph dispatch_tier(
     const std::vector<Unitig>& prior_unitigs,
     int prev_k,
     double prior_min_cov,
+    double mean_read_len,
+    bool is_final_tier,
     const ReadPairPool* pool,
     TierStats& stats
 ) {
     if (k <= 32) {
         return run_single_tier<uint64_t>(
-            k, fq1, fq2, max_pairs, threads, mode, prior_unitigs, prev_k, prior_min_cov, pool, stats
+            k, fq1, fq2, max_pairs, threads, mode, prior_unitigs, prev_k, prior_min_cov, mean_read_len, is_final_tier, pool, stats
         );
     } else if (k <= 64) {
         return run_single_tier<uint128_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prior_unitigs, prev_k, prior_min_cov, pool, stats
+            k, fq1, fq2, max_pairs, threads, mode, prior_unitigs, prev_k, prior_min_cov, mean_read_len, is_final_tier, pool, stats
         );
     } else {
         return run_single_tier<uint256_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prior_unitigs, prev_k, prior_min_cov, pool, stats
+            k, fq1, fq2, max_pairs, threads, mode, prior_unitigs, prev_k, prior_min_cov, mean_read_len, is_final_tier, pool, stats
         );
     }
 }
@@ -205,7 +231,18 @@ uint64_t compute_n50(const std::vector<Unitig>& unitigs) {
     return 0;
 }
 
-void write_fasta(const std::string& path, const std::vector<Unitig>& unitigs) {
+inline double kmer_cov_to_phys_depth(double kmer_cov, double mean_read_len, int final_k) noexcept {
+    if (mean_read_len <= 0.0) return kmer_cov;
+    double denom = std::max(1.0, mean_read_len - static_cast<double>(final_k) + 1.0);
+    return kmer_cov * mean_read_len / denom;
+}
+
+void write_fasta(
+    const std::string& path,
+    const std::vector<Unitig>& unitigs,
+    double mean_read_len,
+    int final_k
+) {
     std::ofstream ofs(path, std::ios::binary);
     if (!ofs.is_open()) {
         std::cerr << "[ERROR] Failed to open output FASTA: " << path << "\n";
@@ -215,10 +252,12 @@ void write_fasta(const std::string& path, const std::vector<Unitig>& unitigs) {
     for (size_t i = 0; i < unitigs.size(); ++i) {
         const auto& u = unitigs[i];
         double gc = compute_gc_percent(u.seq);
+        double phys_depth = kmer_cov_to_phys_depth(u.cov, mean_read_len, final_k);
         oss.str("");
         oss.clear();
         oss << ">ngcs_u" << (i + 1)
             << " length=" << u.seq.size()
+            << " depth=" << std::fixed << std::setprecision(2) << phys_depth
             << " cov=" << std::fixed << std::setprecision(2) << u.cov
             << " circular=" << (u.is_circular ? "true" : "false")
             << " gc=" << std::fixed << std::setprecision(2) << gc << "%\n";
@@ -276,6 +315,7 @@ void write_manifest_json(
     const std::vector<TierStats>& tstats,
     const RepeatReport& rep,
     const std::vector<Unitig>& final_unitigs,
+    int final_k,
     size_t rescued_count,
     double total_sec
 ) {
@@ -298,7 +338,8 @@ void write_manifest_json(
         weighted_cov += u.cov * static_cast<double>(u.seq.size());
         weighted_gc += compute_gc_percent(u.seq) * static_cast<double>(u.seq.size());
     }
-    double avg_cov = total_bp > 0 ? weighted_cov / static_cast<double>(total_bp) : 0.0;
+    double avg_kmer_cov = total_bp > 0 ? weighted_cov / static_cast<double>(total_bp) : 0.0;
+    double avg_phys_depth = kmer_cov_to_phys_depth(avg_kmer_cov, rstats.mean_len, final_k);
     double avg_gc = total_bp > 0 ? weighted_gc / static_cast<double>(total_bp) : 0.0;
     uint64_t n50 = compute_n50(final_unitigs);
 
@@ -316,7 +357,8 @@ void write_manifest_json(
     ofs << "  \"total_length_bp\": " << total_bp << ",\n";
     ofs << "  \"n50\": " << n50 << ",\n";
     ofs << "  \"max_contig_length\": " << max_len << ",\n";
-    ofs << "  \"avg_depth\": " << std::fixed << std::setprecision(2) << avg_cov << ",\n";
+    ofs << "  \"avg_depth\": " << std::fixed << std::setprecision(2) << avg_phys_depth << ",\n";
+    ofs << "  \"avg_kmer_depth\": " << std::fixed << std::setprecision(2) << avg_kmer_cov << ",\n";
     ofs << "  \"gc_percent\": " << std::fixed << std::setprecision(2) << avg_gc << ",\n";
     ofs << "  \"is_circular\": " << (n_circ > 0 ? "true" : "false") << ",\n";
     ofs << "  \"circular_contigs\": " << n_circ << ",\n";
@@ -335,6 +377,7 @@ void write_manifest_json(
         ofs << "      \"valley\": " << t.snr.valley << ",\n";
         ofs << "      \"has_clear_valley\": " << (t.snr.has_clear_valley ? "true" : "false") << ",\n";
         ofs << "      \"prior_raised_kmers\": " << t.prior_raised_kmers << ",\n";
+        ofs << "      \"mercy_rescued_kmers\": " << t.mercy_rescued_kmers << ",\n";
         ofs << "      \"raw_unitigs\": " << t.raw_unitigs << ",\n";
         ofs << "      \"simplified_unitigs\": " << t.simplified_unitigs << ",\n";
         ofs << "      \"circular_unitigs\": " << t.circular_unitigs << ",\n";
@@ -345,7 +388,9 @@ void write_manifest_json(
     ofs << "  \"contigs\": [\n";
     for (size_t i = 0; i < final_unitigs.size(); ++i) {
         const auto& u = final_unitigs[i];
+        double phys_depth = kmer_cov_to_phys_depth(u.cov, rstats.mean_len, final_k);
         ofs << "    {\"id\": \"ngcs_u" << (i + 1) << "\", \"length\": " << u.seq.size()
+            << ", \"depth\": " << std::fixed << std::setprecision(2) << phys_depth
             << ", \"cov\": " << std::fixed << std::setprecision(2) << u.cov
             << ", \"circular\": " << (u.is_circular ? "true" : "false")
             << ", \"gc_percent\": " << std::fixed << std::setprecision(2) << compute_gc_percent(u.seq)
@@ -374,7 +419,7 @@ int main(int argc, char** argv) {
     std::string out_fasta = argv[3];
     int user_threads = (argc > 4) ? std::stoi(argv[4]) : 0;
     size_t max_pairs = (argc > 5) ? static_cast<size_t>(std::stoull(argv[5])) : 0;
-    std::string k_spec = (argc > 6 && std::string(argv[6]).size() > 0) ? argv[6] : "21,31,55,77,99";
+    std::string k_spec = (argc > 6 && std::string(argv[6]).size() > 0) ? argv[6] : "21,31,55,77,99,119";
     std::string mode = (argc > 7 && std::string(argv[7]).size() > 0) ? argv[7] : "isolate";
     std::string out_manifest = (argc > 8) ? argv[8] : "";
     std::string out_repeat = (argc > 9) ? argv[9] : "";
@@ -382,8 +427,8 @@ int main(int argc, char** argv) {
     int threads = resolve_threads(user_threads);
     omp_set_num_threads(threads);
 
-    // Single-pass load into memory pool when total bases <= 1.2 Gbp (eliminates repeated gzip decompression)
-    ReadPairPool pool = ReadPairPool::try_load(fq1, fq2, max_pairs, 1200000000ULL);
+    // Single-pass load into 4-bit packed memory pool when total bases <= 2.4 Gbp (~1.2 GB)
+    ReadPairPool pool = ReadPairPool::try_load(fq1, fq2, max_pairs, ReadPairPool::DEFAULT_MAX_TOTAL_BASES);
     ReadLengthStats rstats = pool.loaded
         ? pool.compute_length_stats(20000)
         : estimate_read_length_stats(fq1, fq2, max_pairs, 20000);
@@ -397,30 +442,50 @@ int main(int argc, char** argv) {
 
     std::vector<TierStats> all_stats;
     std::vector<Unitig> prev_unitigs;
+    std::vector<Unitig> prior_to_final_unitigs;
+    std::vector<Unitig> historical_long_priors;
     int prev_k = 0;
+    int prior_to_final_k = 0;
     double prev_min_cov = 2.0;
+    double prior_to_final_min_cov = 2.0;
+    int last_executed_k = ks.front();
     BidirectedUnitigGraph final_graph(ks.back());
 
     for (size_t ti = 0; ti < ks.size(); ++ti) {
         int k = ks[ti];
+        // Note: Do not early-stop k=119 based on global main_peak; in multi-strain metagenomes
+        // abundant strains still rely on k=119 to merge <500 bp fragments into >=500 bp contigs.
+        bool is_final_tier = (ti + 1 == ks.size());
         TierStats ts;
         BidirectedUnitigGraph g = dispatch_tier(
             k, fq1, fq2, max_pairs, threads, mode,
-            prev_unitigs, prev_k, prev_min_cov, pool.loaded ? &pool : nullptr, ts
+            prev_unitigs, prev_k, prev_min_cov, rstats.mean_len, is_final_tier,
+            pool.loaded ? &pool : nullptr, ts
         );
         all_stats.push_back(ts);
-        if (ti + 1 < ks.size()) {
+        last_executed_k = k;
+
+        prior_to_final_unitigs = prev_unitigs;
+        prior_to_final_k = prev_k;
+        prior_to_final_min_cov = prev_min_cov;
+
+        if (!is_final_tier) {
             prev_unitigs = g.collect_active_unitigs();
             prev_k = k;
             prev_min_cov = static_cast<double>(ts.snr.min_cov);
-        } else {
-            final_graph = std::move(g);
+            // Retain high-confidence long unitigs across all prior tiers (len >= 500, cov >= 5.0)
+            for (const auto& u : prev_unitigs) {
+                if (u.active && u.seq.size() >= 500 && u.cov >= 5.0) {
+                    historical_long_priors.push_back(u);
+                }
+            }
         }
+        final_graph = std::move(g);
     }
 
-    // Innovation 2: In-graph FR paired-end local repeat resolution (1-hop + multi-hop bridge unrolling)
+    // Innovation 2: Iterative in-graph FR paired-end local repeat resolution + read threading
     RepeatReport rep = final_graph.resolve_repeats_with_pe(
-        fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr
+        fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr, mode
     );
     // Final light simplification pass after repeat unrolling
     final_graph.contract_linear_paths();
@@ -430,8 +495,16 @@ int main(int argc, char** argv) {
 
     // Conservative cross-tier rescue of truly uncovered unique sequences (e.g., 6x commensals/phages)
     size_t rescued_count = 0;
-    if (!prev_unitigs.empty() && prev_k > 0) {
-        rescued_count = supplement_uncovered_prior(final_unitigs, prev_unitigs, prev_k, prev_min_cov, 150);
+    if (!prior_to_final_unitigs.empty() && prior_to_final_k > 0) {
+        rescued_count += supplement_uncovered_prior(final_unitigs, prior_to_final_unitigs, prior_to_final_k, prior_to_final_min_cov, 150);
+    }
+    if (!historical_long_priors.empty()) {
+        // Prefer longer and higher-coverage historical unitigs first; deduplicated by k-mer coverage check
+        std::sort(historical_long_priors.begin(), historical_long_priors.end(), [](const Unitig& a, const Unitig& b) {
+            if (a.seq.size() != b.seq.size()) return a.seq.size() > b.seq.size();
+            return a.cov > b.cov;
+        });
+        rescued_count += supplement_uncovered_prior(final_unitigs, historical_long_priors, 25, 5.0, 500);
     }
 
     // Strict containment deduplication (>= 99.5% identity full-length only)
@@ -454,14 +527,15 @@ int main(int argc, char** argv) {
         return a.cov > b.cov;
     });
 
-    write_fasta(out_fasta, final_unitigs);
+    const int final_k = last_executed_k;
+    write_fasta(out_fasta, final_unitigs, rstats.mean_len, final_k);
     write_repeat_json(out_repeat, rep);
 
     auto t_end = std::chrono::steady_clock::now();
     double total_sec = std::chrono::duration<double>(t_end - t_start).count();
     write_manifest_json(
         out_manifest, fq1, fq2, out_fasta, mode, threads, max_pairs,
-        rstats, all_stats, rep, final_unitigs, rescued_count, total_sec
+        rstats, all_stats, rep, final_unitigs, final_k, rescued_count, total_sec
     );
 
     uint64_t total_bp = 0;

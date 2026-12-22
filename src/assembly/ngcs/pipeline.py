@@ -520,9 +520,15 @@ class NGCSAssembler:
                 else:
                     t_seq, t_c, _ = post_processor.trim_circular_dtr_adaptive(seq, min_ovlp=1000, max_error_rate=0.08)
                     curated_tuples.append((name, t_seq if t_c else seq, bool(t_c)))
+            if self.mode in ("metagenome_deep", "unconstrained"):
+                pre_purge_id = 0.98
+            elif self.mode == "metagenome":
+                pre_purge_id = 0.95
+            else:
+                pre_purge_id = 0.90
             curated_tuples = [
                 (str(r[0]), str(r[1]), bool(r[2]))
-                for r in post_processor.purge_contained_subsets(curated_tuples, min_identity=0.90)
+                for r in post_processor.purge_contained_subsets(curated_tuples, min_identity=pre_purge_id)
             ]
         else:
             tot_raw_len = sum(len(s) for _, s, _ in raw_contig_tuples)
@@ -562,8 +568,14 @@ class NGCSAssembler:
         dur_polish = round(time.time() - t_pol_start, 2)
 
         if len(polished_results) > 1 and any(x[3] for x in polished_results):
+            if self.mode in ("metagenome_deep", "unconstrained"):
+                post_purge_id = 0.98
+            elif self.mode == "metagenome":
+                post_purge_id = 0.95
+            else:
+                post_purge_id = 0.92
             purged_pol = post_processor.purge_contained_subsets(
-                [(orig_name, seq, is_c) for (_idx, orig_name, seq, is_c) in polished_results], min_identity=0.92
+                [(orig_name, seq, is_c) for (_idx, orig_name, seq, is_c) in polished_results], min_identity=post_purge_id
             )
             if len(purged_pol) < len(polished_results):
                 self._log(f"           [Post-Polish Dedup] Retained {len(purged_pol)} / {len(polished_results)} contig(s).")
@@ -585,7 +597,7 @@ class NGCSAssembler:
                 polished_seq.count("G") + polished_seq.count("C") + polished_seq.count("g") + polished_seq.count("c")
             ) / max(1, len(polished_seq)) * 100.0
             c_depth = exact_depth_map.get(orig_name, fallback_depth)
-            real_closed = bool(is_closed and (c_depth >= 10.0 or fallback_depth == 0.0))
+            real_closed = bool(is_closed and (c_depth >= 5.0 or (c_depth == 0.0 and fallback_depth == 0.0)))
             contig_name = f"ngcs_chromosome_{c_sub_idx}" if real_closed else f"ngcs_contig_{c_sub_idx}"
             contigs.append({
                 "id": c_sub_idx,

@@ -9,9 +9,20 @@
 //   5. 65% homologous prophage + host coexistence -> prophage preserved
 //   6. FASTQ with N bases and missing trailing newline -> correctly parsed & assembled
 //   7. High-GC (72%) sequence lossless recovery
+//   8. High-depth segmented/log histogram & dynamic SNR threshold (15,000x main peak)
+//   9. Ultra-high-depth 10 kb phage (>= 1,500x, 0.5% error) -> single circular contig in isolate & metagenome
+//  10. Bidirectional contract_linear_paths() direction rewiring & 20k-node O(N) perf (< 0.5s)
+//  11. pop_bubbles() paralog protection & batch popping 500 error bubbles (< 0.5s)
+//  12. 4-bit packed ReadPairPool lossless round-trip (ACGTNacgtn + 2.4 Gbp cap) & Bloom 1x filter
+//  13. Physical depth conversion in FASTA header & manifest JSON
+//  14. Ultra-high-depth 10 kb phage (1,500x, 0.6% error) in metagenome mode + TEST 4 substrain guard
+//  15. Multi-round PE repeat resolution (tandem double repeat, 110 bp repeat, IK=31 votes>=2 anti-collision)
+//  16. Low-depth Mercy k-mer gap rescue & prior coverage inheritance (blocked when main_peak > 80)
+//  17. Small high-copy plasmid spike anti-hijack & depth-aware high-k skip gate
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -562,6 +573,787 @@ void test_7_high_gc_72() {
     std::cout << "  PASS (GC=" << actual_gc << "%, exact 10000 bp circular recovery, 0 mismatch, 0 indel)\n";
 }
 
+double parse_header_double(const std::string& header, const std::string& key) {
+    std::string pat = key + "=";
+    size_t pos = header.find(pat);
+    assert(pos != std::string::npos);
+    size_t start = pos + pat.size();
+    size_t end = header.find_first_of(" \t\r\n", start);
+    std::string val = header.substr(start, end == std::string::npos ? std::string::npos : (end - start));
+    return std::stod(val);
+}
+
+double parse_json_double(const std::string& json, const std::string& key) {
+    std::string pat = "\"" + key + "\":";
+    size_t pos = json.find(pat);
+    assert(pos != std::string::npos);
+    size_t start = pos + pat.size();
+    while (start < json.size() && (json[start] == ' ' || json[start] == '\t')) start++;
+    size_t end = json.find_first_of(",\n\r}", start);
+    std::string val = json.substr(start, end == std::string::npos ? std::string::npos : (end - start));
+    return std::stod(val);
+}
+
+void test_8_high_depth_histogram_and_snr() {
+    std::cout << "[TEST 8] High-depth segmented/log histogram (15,000x main peak) & dynamic SNR...\n";
+    CoverageHistogram hist;
+    assert(CoverageHistogram::bucket_of(0) == 0);
+    assert(CoverageHistogram::bucket_of(1) == 1);
+    assert(CoverageHistogram::bucket_of(511) == 511);
+    assert(CoverageHistogram::bucket_rep(40) == 40);
+    assert(CoverageHistogram::bucket_rep(511) == 511);
+    size_t b15k = CoverageHistogram::bucket_of(15000);
+    assert(b15k >= 512 && b15k < CoverageHistogram::total_bins);
+    uint32_t rep15k = CoverageHistogram::bucket_rep(b15k);
+    assert(rep15k >= 14500 && rep15k <= 15500);
+
+    // 模拟 15,000x 噬菌体下连续衰减的低深度错误云 (1x..150x) 与 15,000x 主峰
+    hist.add(1, 50000);
+    hist.add(2, 12000);
+    for (uint32_t c = 3; c <= 150; ++c) {
+        uint64_t err_cnt = static_cast<uint64_t>(std::max(10.0, 6000.0 * std::exp(-static_cast<double>(c) / 30.0)));
+        hist.add(c, err_cnt);
+    }
+    // 151x..500x 谷底区域为极小值
+    hist.add(250, 2);
+    hist.add(300, 1);
+    for (uint32_t c = 12500; c <= 17500; c += 50) {
+        double d = (static_cast<double>(c) - 15000.0) / 800.0;
+        uint64_t cnt = static_cast<uint64_t>(std::round(1200.0 * std::exp(-0.5 * d * d)));
+        if (cnt > 0) hist.add(c, cnt);
+    }
+
+    auto iso_snr = estimate_spectral_snr_valley(hist, "isolate");
+    assert(iso_snr.has_clear_valley);
+    assert(iso_snr.main_peak >= 13500 && iso_snr.main_peak <= 16500);
+    assert(iso_snr.min_cov >= 150 && iso_snr.min_cov <= 320);
+
+    auto meta_snr = estimate_spectral_snr_valley(hist, "metagenome");
+    assert(meta_snr.main_peak >= 13500 && meta_snr.main_peak <= 16500);
+    assert(meta_snr.min_cov >= 2 && meta_snr.min_cov <= 4);
+
+    // 200x 细菌主峰保护低拷贝质粒: 上限仍为 10
+    CoverageHistogram bac_hist;
+    bac_hist.add(1, 20000);
+    for (uint32_t c = 2; c <= 20; ++c) {
+        uint64_t err_cnt = static_cast<uint64_t>(std::max(5.0, 5000.0 * std::exp(-static_cast<double>(c) / 4.0)));
+        bac_hist.add(c, err_cnt);
+    }
+    bac_hist.add(25, 2);
+    for (uint32_t c = 150; c <= 250; ++c) {
+        double d = (static_cast<double>(c) - 200.0) / 20.0;
+        bac_hist.add(c, static_cast<uint64_t>(std::round(2500.0 * std::exp(-0.5 * d * d))));
+    }
+    auto bac_iso = estimate_spectral_snr_valley(bac_hist, "isolate");
+    assert(bac_iso.main_peak >= 180 && bac_iso.main_peak <= 220);
+    assert(bac_iso.min_cov >= 2 && bac_iso.min_cov <= 10);
+
+    std::cout << "  PASS (15k peak=" << iso_snr.main_peak
+              << ", iso_min_cov=" << iso_snr.min_cov
+              << ", meta_min_cov=" << meta_snr.min_cov
+              << ", bac200_min_cov=" << bac_iso.min_cov << ")\n";
+}
+
+void test_9_ultra_high_depth_phage() {
+    std::cout << "[TEST 9] Ultra-high-depth 10 kb phage (1,500x, 0.5% error) isolate & metagenome...\n";
+    std::mt19937_64 rng(9009);
+    std::string ref = make_random_dna(10000, rng, 0.50);
+    std::string r1p = TMP_DIR + "/t9_r1.fq";
+    std::string r2p = TMP_DIR + "/t9_r2.fq";
+    {
+        std::ofstream r1(r1p), r2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(ref, true, 1500.0, 150, 400.0, 40.0, 0.005, rng, r1, r2, "t9", id);
+    }
+
+    for (const char* mode_c : {"isolate", "metagenome"}) {
+        std::string mode = mode_c;
+        std::string fap = TMP_DIR + "/t9_" + mode + "_out.fa";
+        std::string manp = TMP_DIR + "/t9_" + mode + "_man.json";
+        std::string repp = TMP_DIR + "/t9_" + mode + "_rep.json";
+        int rc = run_engine(r1p, r2p, fap, "31,55,77", mode, manp, repp);
+        assert(rc == 0);
+        auto recs = read_fasta(fap);
+        double rec_cov = best_kmer_containment(ref, recs, 25);
+        std::cout << "  mode=" << mode << " contigs=" << recs.size()
+                  << " circular=" << (recs.empty() ? false : recs[0].circular)
+                  << " len=" << (recs.empty() ? 0 : recs[0].length)
+                  << " rec=" << rec_cov << "\n";
+        assert(recs.size() == 1);
+        assert(recs[0].circular);
+        assert(rec_cov >= 0.99);
+        assert(exact_circular_match(ref, recs[0].seq));
+    }
+    std::cout << "  PASS (both isolate & metagenome recovered single exact 10 kb circular phage)\n";
+}
+
+void test_10_contract_direction_and_perf() {
+    std::cout << "[TEST 10] Bidirectional contract_linear_paths() direction rewiring & 20k-node perf...\n";
+    // Part A: 构造含 a -> b, b -> a 且 b -> c 的同向串联环路，且 a 以 du=1 参与合并
+    {
+        int k = 11;
+        int ol = k - 1;
+        std::mt19937_64 rng(10101);
+        std::string sa = make_random_dna(50, rng, 0.50);
+        std::string sb = sa.substr(sa.size() - ol) + make_random_dna(40, rng, 0.50);
+        std::string sc = sb.substr(sb.size() - ol) + make_random_dna(40, rng, 0.50);
+
+        BidirectedUnitigGraph g(k);
+        // 节点 0 以反向存储 (rc(sa))，因此 a = (0, 1) 正是 sa!
+        g.nodes.push_back({0, rev_comp_str(sa), 30.0, false, true});
+        g.nodes.push_back({1, sb, 30.0, false, true});
+        g.nodes.push_back({2, sc, 30.0, false, true});
+        g.out_adj.assign(6, {});
+
+        OrientNode a{0, 1};
+        OrientNode b{1, 0};
+        OrientNode c{2, 0};
+        g.add_edge(a, b);
+        g.add_edge(b, a);
+        g.add_edge(b, c);
+
+        g.contract_linear_paths();
+
+        // 严禁任何发夹边 (u, 0) -> (u, 1) 或 (u, 1) -> (u, 0)
+        for (uint32_t u = 0; u < static_cast<uint32_t>(g.nodes.size()); ++u) {
+            if (!g.nodes[u].active) continue;
+            for (uint8_t d = 0; d < 2; ++d) {
+                OrientNode src{u, d};
+                for (const auto& dst : g.outs(src)) {
+                    assert(!(dst.u == u && dst.dir != d));
+                    // 同时校验双向对偶不变量
+                    assert(g.has_edge(dst.rc(), src.rc()));
+                }
+            }
+        }
+        // 验证串联后的序列语义: 活跃节点中应包含合并后的 ab (或其反向互补) 且保留 c
+        std::string expect_ab = sa + sb.substr(static_cast<size_t>(ol));
+        std::string expect_ab_rc = rev_comp_str(expect_ab);
+        bool found_ab = false;
+        bool found_c = false;
+        for (const auto& nd : g.nodes) {
+            if (!nd.active) continue;
+            if (nd.seq == expect_ab || nd.seq == expect_ab_rc) {
+                found_ab = true;
+                OrientNode ab_n{nd.id, static_cast<uint8_t>(nd.seq == expect_ab ? 0 : 1)};
+                // ab 应存在同向自环 ab -> ab 与出边 ab -> c
+                assert(g.has_edge(ab_n, ab_n));
+                assert(!g.has_edge(ab_n, ab_n.rc()));
+            }
+            if (nd.seq == sc || nd.seq == rev_comp_str(sc)) found_c = true;
+        }
+        assert(found_ab);
+        assert(found_c);
+    }
+
+    // Part B: 20,000+ 短碎片单链线性收缩性能测试 (< 0.5s)
+    {
+        constexpr int k = 31;
+        constexpr int ol = k - 1;
+        constexpr size_t N = 20050;
+        std::mt19937_64 rng(10102);
+        std::string full = make_random_dna(N * 20 + ol, rng, 0.50);
+
+        BidirectedUnitigGraph g(k);
+        g.nodes.reserve(N);
+        g.out_adj.assign(N * 2, {});
+        for (size_t i = 0; i < N; ++i) {
+            std::string seg = full.substr(i * 20, 20 + ol);
+            g.nodes.push_back({static_cast<uint32_t>(i), std::move(seg), 40.0, false, true});
+        }
+        for (size_t i = 0; i + 1 < N; ++i) {
+            g.add_edge({static_cast<uint32_t>(i), 0}, {static_cast<uint32_t>(i + 1), 0});
+        }
+
+        auto t0 = std::chrono::steady_clock::now();
+        size_t merges = g.contract_linear_paths();
+        auto t1 = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration<double>(t1 - t0).count();
+
+        auto active = g.collect_active_unitigs();
+        assert(active.size() == 1);
+        assert(active[0].seq == full || active[0].seq == rev_comp_str(full));
+        assert(merges >= N - 1);
+        assert(elapsed < 0.5);
+        std::cout << "  PASS (no hairpin edge, duality intact, 20050-node chain contracted in "
+                  << elapsed << "s)\n";
+    }
+}
+
+void test_11_pop_bubbles_paralog_and_batch() {
+    std::cout << "[TEST 11] pop_bubbles() paralog protection & batch popping 500 error bubbles...\n";
+    constexpr int k = 31;
+    constexpr int ol = k - 1;
+
+    // Part A: isolate 下 40x vs 38x 且存在 >5 bp 差异的双拷贝旁系分支不被强行弹除
+    {
+        std::mt19937_64 rng(11101);
+        std::string src = make_random_dna(120, rng, 0.50);
+        std::string dst = make_random_dna(120, rng, 0.50);
+        std::string b1 = src.substr(src.size() - ol) + make_random_dna(120, rng, 0.50) + dst.substr(0, ol);
+        std::string b2 = b1;
+        // 制造 6 bp 错配 (差异 > 5 bp, identity ≈ 174/180 = 96.7%)
+        for (int p : {45, 60, 75, 90, 105, 120}) {
+            b2[static_cast<size_t>(p)] = mutate_base(b2[static_cast<size_t>(p)], rng);
+        }
+
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back({0, src, 78.0, false, true});
+        g.nodes.push_back({1, b1, 40.0, false, true});
+        g.nodes.push_back({2, b2, 38.0, false, true});
+        g.nodes.push_back({3, dst, 78.0, false, true});
+        g.out_adj.assign(8, {});
+        g.add_edge({0, 0}, {1, 0}); g.add_edge({1, 0}, {3, 0});
+        g.add_edge({0, 0}, {2, 0}); g.add_edge({2, 0}, {3, 0});
+
+        size_t popped = g.pop_bubbles("isolate");
+        assert(popped == 0);
+        assert(g.nodes[1].active && g.nodes[2].active);
+    }
+
+    // Part B: metagenome 下 100x vs 12x 分支因 lo_cov > max(4, 0.02*hi_cov) 不被误杀
+    {
+        std::mt19937_64 rng(11102);
+        std::string src = make_random_dna(120, rng, 0.50);
+        std::string dst = make_random_dna(120, rng, 0.50);
+        std::string b1 = src.substr(src.size() - ol) + make_random_dna(100, rng, 0.50) + dst.substr(0, ol);
+        std::string b2 = b1;
+        b2[70] = mutate_base(b2[70], rng);
+        b2[85] = mutate_base(b2[85], rng); // ed=2, ratio=0.12
+
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back({0, src, 112.0, false, true});
+        g.nodes.push_back({1, b1, 100.0, false, true});
+        g.nodes.push_back({2, b2, 12.0, false, true});
+        g.nodes.push_back({3, dst, 112.0, false, true});
+        g.out_adj.assign(8, {});
+        g.add_edge({0, 0}, {1, 0}); g.add_edge({1, 0}, {3, 0});
+        g.add_edge({0, 0}, {2, 0}); g.add_edge({2, 0}, {3, 0});
+
+        size_t popped = g.pop_bubbles("metagenome");
+        assert(popped == 0);
+        assert(g.nodes[1].active && g.nodes[2].active);
+    }
+
+    // Part C: 批量弹出 500 个真实错误气泡必须在 0.5s 内收敛
+    {
+        constexpr size_t NB = 500;
+        std::mt19937_64 rng(11103);
+        BidirectedUnitigGraph g(k);
+        g.nodes.reserve(NB * 3 + 1);
+        g.out_adj.assign((NB * 3 + 1) * 2, {});
+
+        std::string prev_anchor = make_random_dna(80, rng, 0.50);
+        g.nodes.push_back({0, prev_anchor, 80.0, false, true});
+        uint32_t prev_id = 0;
+
+        for (size_t i = 0; i < NB; ++i) {
+            std::string next_anchor = make_random_dna(80, rng, 0.50);
+            std::string mid = prev_anchor.substr(prev_anchor.size() - ol)
+                            + make_random_dna(60, rng, 0.50)
+                            + next_anchor.substr(0, ol);
+            std::string err_mid = mid;
+            err_mid[mid.size() / 2] = mutate_base(err_mid[mid.size() / 2], rng);
+
+            uint32_t hi_id = static_cast<uint32_t>(g.nodes.size());
+            g.nodes.push_back({hi_id, mid, 78.0, false, true});
+            uint32_t lo_id = static_cast<uint32_t>(g.nodes.size());
+            g.nodes.push_back({lo_id, err_mid, 2.0, false, true});
+            uint32_t nxt_id = static_cast<uint32_t>(g.nodes.size());
+            g.nodes.push_back({nxt_id, next_anchor, 80.0, false, true});
+
+            g.add_edge({prev_id, 0}, {hi_id, 0}); g.add_edge({hi_id, 0}, {nxt_id, 0});
+            g.add_edge({prev_id, 0}, {lo_id, 0}); g.add_edge({lo_id, 0}, {nxt_id, 0});
+
+            prev_anchor = next_anchor;
+            prev_id = nxt_id;
+        }
+
+        auto t0 = std::chrono::steady_clock::now();
+        size_t popped = g.pop_bubbles("isolate");
+        auto t1 = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration<double>(t1 - t0).count();
+
+        auto active = g.collect_active_unitigs();
+        assert(popped == NB);
+        assert(active.size() == 1);
+        assert(elapsed < 0.5);
+        std::cout << "  PASS (paralog & meta-100v12 preserved, 500 bubbles popped & contracted in "
+                  << elapsed << "s)\n";
+    }
+}
+
+void test_12_packed_pool_and_bloom_filter() {
+    std::cout << "[TEST 12] 4-bit ReadPairPool lossless round-trip & Bloom Filter 1x pre-filter...\n";
+    // Part A: 4-bit packed ReadPairPool round-trip & 2.4 Gbp default cap
+    {
+        static_assert(ReadPairPool::DEFAULT_MAX_TOTAL_BASES == 2400000000ULL);
+        std::string fq1 = TMP_DIR + "/t12_r1.fq";
+        std::string fq2 = TMP_DIR + "/t12_r2.fq";
+        std::vector<std::string> seq1s = {
+            "ACGTNacgtn",
+            "aAcCgGtTnNACGTACGT",
+            "g",
+            "TTTnnnCCCgggAAA"
+        };
+        std::vector<std::string> seq2s = {
+            "tgcaNACTG",
+            "NNNNN",
+            "acgtACGTacgtACGTa",
+            "c"
+        };
+        {
+            std::ofstream f1(fq1), f2(fq2);
+            for (size_t i = 0; i < seq1s.size(); ++i) {
+                f1 << "@p" << i << "/1\n" << seq1s[i] << "\n+\n" << std::string(seq1s[i].size(), 'I') << "\n";
+                f2 << "@p" << i << "/2\n" << seq2s[i] << "\n+\n" << std::string(seq2s[i].size(), 'I') << "\n";
+            }
+        }
+        ReadPairPool pool = ReadPairPool::try_load(fq1, fq2);
+        assert(pool.loaded);
+        assert(pool.has_r2);
+        assert(pool.pair_count() == seq1s.size());
+        size_t expect_bases = 0;
+        for (size_t i = 0; i < seq1s.size(); ++i) {
+            expect_bases += seq1s[i].size() + seq2s[i].size();
+            assert(pool.get_r1(i) == seq1s[i]);
+            assert(pool.get_r2(i) == seq2s[i]);
+        }
+        assert(pool.total_bases == expect_bases);
+        // 超过 max_total_bases 必须回退 loaded=false
+        ReadPairPool small_pool = ReadPairPool::try_load(fq1, fq2, 0, expect_bases - 1);
+        assert(!small_pool.loaded);
+        // 恰好等于 max_total_bases 应成功加载
+        ReadPairPool exact_pool = ReadPairPool::try_load(fq1, fq2, 0, expect_bases);
+        assert(exact_pool.loaded);
+    }
+
+    // Part B: Bloom Filter 1x 预过滤精确计数校验
+    {
+        constexpr int k = 25;
+        std::mt19937_64 rng(12102);
+        KmerCodec<uint64_t> codec(k);
+
+        std::vector<std::string> reads;
+        // 构造 200 条独立唯一 1x 错误 k-mer 读段（每条长度 k，彼此几乎不重合）
+        std::vector<uint64_t> err_cks;
+        for (int i = 0; i < 200; ++i) {
+            std::string s = make_random_dna(k, rng, 0.50);
+            uint64_t km = 0;
+            assert(codec.encode(s, 0, km));
+            err_cks.push_back(codec.canonical(km));
+            reads.push_back(std::move(s));
+        }
+
+        // 构造分别出现 2, 3, 5, 12 次的真实 k-mer
+        std::vector<std::pair<uint64_t, uint32_t>> truth;
+        for (uint32_t mult : {2u, 3u, 5u, 12u}) {
+            for (int j = 0; j < 20; ++j) {
+                std::string s = make_random_dna(k, rng, 0.50);
+                uint64_t km = 0;
+                assert(codec.encode(s, 0, km));
+                uint64_t ck = codec.canonical(km);
+                truth.emplace_back(ck, mult);
+                for (uint32_t m = 0; m < mult; ++m) reads.push_back(s);
+            }
+        }
+
+        CanonicalKmerTable<uint64_t> tbl(k, 4, 4096);
+        tbl.ingest_batch(reads);
+
+        // 出现 1 次的错误 k-mer 应当绝大多数/全部被拦截不入表
+        size_t leaked_1x = 0;
+        for (uint64_t ck : err_cks) {
+            if (tbl.get_count(ck) != 0) leaked_1x++;
+        }
+        assert(leaked_1x <= 2); // 假阳性率 <= 1%
+
+        // 出现 >= 2 次的真实 k-mer 必须零遗漏且计数精确一致
+        for (const auto& kv : truth) {
+            uint32_t got = tbl.get_count(kv.first);
+            assert(got == kv.second);
+        }
+        std::cout << "  PASS (4-bit ACGTNacgtn lossless, 2.4Gbp cap, 1x_leaked=" << leaked_1x
+                  << "/200, all >=2x exact)\n";
+    }
+}
+
+void test_13_physical_depth_conversion() {
+    std::cout << "[TEST 13] Physical depth conversion in FASTA header & manifest JSON...\n";
+    std::mt19937_64 rng(13101);
+    std::string ref = make_random_dna(10000, rng, 0.50);
+    std::string r1p = TMP_DIR + "/t13_r1.fq";
+    std::string r2p = TMP_DIR + "/t13_r2.fq";
+    std::string fap = TMP_DIR + "/t13_out.fa";
+    std::string manp = TMP_DIR + "/t13_man.json";
+    std::string repp = TMP_DIR + "/t13_rep.json";
+    {
+        std::ofstream r1(r1p), r2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(ref, true, 60.0, 150, 400.0, 35.0, 0.001, rng, r1, r2, "t13", id);
+    }
+    int rc = run_engine(r1p, r2p, fap, "31,55,77", "isolate", manp, repp);
+    assert(rc == 0);
+    auto recs = read_fasta(fap);
+    assert(recs.size() == 1);
+    double hdr_cov = parse_header_double(recs[0].header, "cov");
+    double hdr_depth = parse_header_double(recs[0].header, "depth");
+    double expect_factor = 150.0 / std::max(1.0, 150.0 - 77.0 + 1.0);
+    double expect_depth = hdr_cov * expect_factor;
+    assert(std::fabs(hdr_depth - expect_depth) <= 0.15);
+
+    std::string man = read_text_file(manp);
+    double avg_depth = parse_json_double(man, "avg_depth");
+    double avg_kmer_depth = parse_json_double(man, "avg_kmer_depth");
+    assert(std::fabs(avg_depth - avg_kmer_depth * expect_factor) <= 0.15);
+    assert(std::fabs(avg_depth - hdr_depth) <= 0.15);
+    std::cout << "  PASS (kmer_cov=" << hdr_cov << ", phys_depth=" << hdr_depth
+              << ", factor=" << expect_factor << ")\n";
+}
+
+void test_14_high_depth_phage_meta_06pct() {
+    std::cout << "[TEST 14] Ultra-high-depth 10 kb phage (1,500x, 0.6% error) metagenome + k=119...\n";
+    std::mt19937_64 rng(14101);
+    std::string ref = make_random_dna(10000, rng, 0.50);
+    std::string r1p = TMP_DIR + "/t14_r1.fq";
+    std::string r2p = TMP_DIR + "/t14_r2.fq";
+    std::string fap = TMP_DIR + "/t14_out.fa";
+    std::string manp = TMP_DIR + "/t14_man.json";
+    std::string repp = TMP_DIR + "/t14_rep.json";
+    {
+        std::ofstream r1(r1p), r2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(ref, true, 1500.0, 150, 400.0, 40.0, 0.006, rng, r1, r2, "t14", id);
+    }
+    int rc = run_engine(r1p, r2p, fap, "31,55,77,99,119", "metagenome", manp, repp);
+    assert(rc == 0);
+    auto recs = read_fasta(fap);
+    std::string man = read_text_file(manp);
+    double avg_depth = parse_json_double(man, "avg_depth");
+    std::cout << "  contigs=" << recs.size()
+              << " len=" << (recs.empty() ? 0 : recs[0].length)
+              << " circular=" << (recs.empty() ? false : recs[0].circular)
+              << " avg_depth=" << avg_depth << "\n";
+    assert(recs.size() == 1);
+    assert(recs[0].length == 10000);
+    assert(recs[0].circular);
+    assert(exact_circular_match(ref, recs[0].seq));
+    // k=119 且 0.6% 随机错误率下无错 k-mer 理论物理深度约 1500*(1-0.006)^119 ~= 733x
+    assert(avg_depth >= 600.0);
+
+    // 确认 manifest 真正执行了 k=119 阶梯
+    assert(man.find("\"k\": 119") != std::string::npos);
+
+    // 再次校验 TEST 4（98.8% 双亚株 40x vs 15x）仍严格保留两株
+    test_4_dual_substrains_98_8();
+    std::cout << "  PASS (meta 1,500x 0.6%err -> 1 exact 10000bp circle, k=119 active, TEST 4 preserved)\n";
+}
+
+void test_15_multiround_pe_110bp_and_ik31_guard() {
+    std::cout << "[TEST 15] Multi-round PE repeat resolution (tandem repeat, 110 bp repeat, IK=31 votes>=2)...\n";
+
+    // Part A: 串联双重复结构（需要多轮 Phase A + Phase B 迭代解旋，严禁倒位/发夹嵌合）
+    {
+        std::mt19937_64 rng(15101);
+        std::string a = make_random_dna(2500, rng, 0.50);
+        std::string r1 = make_random_dna(160, rng, 0.50);
+        std::string b = make_random_dna(250, rng, 0.50);
+        std::string r2 = make_random_dna(160, rng, 0.50);
+        std::string c = make_random_dna(2500, rng, 0.50);
+        std::string d = make_random_dna(250, rng, 0.50);
+        std::string ref = a + r1 + b + r2 + c + r1 + d + r2;
+        std::string r1p = TMP_DIR + "/t15a_r1.fq";
+        std::string r2p = TMP_DIR + "/t15a_r2.fq";
+        std::string fap = TMP_DIR + "/t15a_out.fa";
+        std::string manp = TMP_DIR + "/t15a_man.json";
+        std::string repp = TMP_DIR + "/t15a_rep.json";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(ref, true, 55.0, 150, 480.0, 35.0, 0.001, rng, f1, f2, "t15a", id);
+        }
+        int rc = run_engine(r1p, r2p, fap, "31,55,77,99", "isolate", manp, repp);
+        assert(rc == 0);
+        auto recs = read_fasta(fap);
+        assert(!recs.empty());
+        for (const auto& rec : recs) {
+            assert(is_exact_subseq_of(rec.seq, ref, true));
+        }
+        assert(recs.size() == 1);
+        assert(recs[0].circular);
+        assert(exact_circular_match(ref, recs[0].seq));
+    }
+
+    // Part B: 110 bp 重复区（> k=99 但 < PE150 读长），k=119 与 Read Threading 均应无损跨越
+    {
+        std::mt19937_64 rng(15102);
+        std::string a = make_random_dna(2500, rng, 0.50);
+        std::string r = make_random_dna(110, rng, 0.50);
+        std::string b = make_random_dna(2500, rng, 0.50);
+        std::string ref = a + r + b + r;
+        std::string r1p = TMP_DIR + "/t15b_r1.fq";
+        std::string r2p = TMP_DIR + "/t15b_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(ref, true, 50.0, 150, 400.0, 35.0, 0.001, rng, f1, f2, "t15b", id);
+        }
+        // 开放 k=119
+        {
+            std::string fap = TMP_DIR + "/t15b_k119.fa";
+            std::string manp = TMP_DIR + "/t15b_k119_man.json";
+            std::string repp = TMP_DIR + "/t15b_k119_rep.json";
+            int rc = run_engine(r1p, r2p, fap, "31,55,77,99,119", "isolate", manp, repp);
+            assert(rc == 0);
+            auto recs = read_fasta(fap);
+            assert(recs.size() == 1);
+            assert(recs[0].circular);
+            assert(exact_circular_match(ref, recs[0].seq));
+        }
+        // 仅到 k=99 时验证 Read Threading + PE 能无损跨越 110 bp 重复
+        {
+            std::string fap = TMP_DIR + "/t15b_k99.fa";
+            std::string manp = TMP_DIR + "/t15b_k99_man.json";
+            std::string repp = TMP_DIR + "/t15b_k99_rep.json";
+            int rc = run_engine(r1p, r2p, fap, "31,55,77,99", "isolate", manp, repp);
+            assert(rc == 0);
+            auto recs = read_fasta(fap);
+            assert(recs.size() == 1);
+            assert(recs[0].circular);
+            assert(exact_circular_match(ref, recs[0].seq));
+        }
+    }
+
+    // Part C: IK=31 + votes >= 2 防单 31-mer 错误碰撞误连成嵌合体
+    {
+        constexpr int k = 31;
+        constexpr int ol = k - 1;
+        std::mt19937_64 rng(15103);
+        std::string in0 = make_random_dna(400, rng, 0.50);
+        std::string in1 = make_random_dna(400, rng, 0.50);
+        std::string rep_seq = make_random_dna(180, rng, 0.50);
+        std::string out0 = rep_seq.substr(rep_seq.size() - ol) + make_random_dna(400, rng, 0.50);
+        std::string out1 = rep_seq.substr(rep_seq.size() - ol) + make_random_dna(400, rng, 0.50);
+        // 保证 in0/in1 的后缀与 rep_seq 前缀重叠 ol bp
+        in0.replace(in0.size() - ol, ol, rep_seq.substr(0, ol));
+        in1.replace(in1.size() - ol, ol, rep_seq.substr(0, ol));
+
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back({0, in0, 40.0, false, true});
+        g.nodes.push_back({1, in1, 40.0, false, true});
+        g.nodes.push_back({2, rep_seq, 80.0, false, true});
+        g.nodes.push_back({3, out0, 40.0, false, true});
+        g.nodes.push_back({4, out1, 40.0, false, true});
+        g.out_adj.assign(10, {});
+        g.add_edge({0, 0}, {2, 0});
+        g.add_edge({1, 0}, {2, 0});
+        g.add_edge({2, 0}, {3, 0});
+        g.add_edge({2, 0}, {4, 0});
+
+        // 制造 6 对假读段：R1 仅在末尾附近与 in0 共享恰好 1 个 31-mer，R2 仅与 out1 RC 共享恰好 1 个 31-mer
+        std::string fq1 = TMP_DIR + "/t15c_r1.fq";
+        std::string fq2 = TMP_DIR + "/t15c_r2.fq";
+        {
+            std::ofstream f1(fq1), f2(fq2);
+            std::string hit_in0 = in0.substr(in0.size() - 80, 31);
+            std::string hit_out1 = out1.substr(60, 31);
+            std::string qual(150, 'I');
+            for (int i = 0; i < 6; ++i) {
+                std::string s1 = make_random_dna(150, rng, 0.50);
+                // 确保替换前后不额外产生相邻匹配
+                s1.replace(60, 31, hit_in0);
+                std::string s2_fwd = make_random_dna(150, rng, 0.50);
+                s2_fwd.replace(60, 31, hit_out1);
+                std::string s2 = rev_comp_str(s2_fwd);
+                f1 << "@c" << i << "/1\n" << s1 << "\n+\n" << qual << "\n";
+                f2 << "@c" << i << "/2\n" << s2 << "\n+\n" << qual << "\n";
+            }
+        }
+        RepeatReport rep = g.resolve_repeats_with_pe(fq1, fq2, 0, 4, nullptr, "isolate");
+        assert(rep.n_mapped_pairs == 0);
+        assert(rep.n_spanning_pairs == 0);
+        assert(rep.n_resolved_repeats == 0);
+        assert(g.nodes[2].active);
+    }
+
+    std::cout << "  PASS (tandem repeat unrolled, 110 bp repeat spanned at k=99 & k=119, IK=31 votes>=2 blocked collisions)\n";
+}
+
+void test_16_low_depth_mercy_and_prior_cov() {
+    std::cout << "[TEST 16] Low-depth Mercy k-mer rescue (k>=55, 3-kmer anchors) & non-polluting prior floor...\n";
+    constexpr int k = 55;
+    std::mt19937_64 rng(16101);
+    KmerCodec<uint128_kmer> codec(k);
+
+    // Part A: 验证 inject_prior_unitigs 绝不篡改已 >= min_cov 的真实计数，仅安全抬升 < min_cov 缺口，
+    //         且高主峰下拦截短相对错误岛 (< 400 bp && cov < 3% * cur_main_peak)
+    {
+        std::string prior_seq = make_random_dna(300, rng, 0.50);
+        Unitig pu;
+        pu.id = 0;
+        pu.seq = prior_seq;
+        pu.cov = 40.0;
+        pu.is_circular = false;
+        pu.active = true;
+
+        CanonicalKmerTable<uint128_kmer> tbl(k, 2, 1024, 0, false);
+        // 预置一个已 >= min_cov(5) 的真实 k-mer（计数 18）与一个亚阈值缺口 k-mer（计数 2）
+        uint128_kmer km_solid, km_gap;
+        assert(codec.encode(prior_seq, 50, km_solid));
+        assert(codec.encode(prior_seq, 80, km_gap));
+        uint128_kmer ck_solid = codec.canonical(km_solid);
+        uint128_kmer ck_gap = codec.canonical(km_gap);
+        std::vector<std::string> seed_reads;
+        for (int i = 0; i < 18; ++i) seed_reads.push_back(prior_seq.substr(50, k));
+        for (int i = 0; i < 2; ++i) seed_reads.push_back(prior_seq.substr(80, k));
+        tbl.ingest_batch(seed_reads);
+        assert(tbl.get_count(ck_solid) == 18u);
+        assert(tbl.get_count(ck_gap) == 2u);
+
+        size_t raised = tbl.inject_prior_unitigs({pu}, 31, 5u, 2.0, 150.0, 0);
+        assert(raised > 0);
+        // 已 >= min_cov 的真实计数必须原样保留为 18，绝不被覆盖污染
+        assert(tbl.get_count(ck_solid) == 18u);
+        // < min_cov 缺口按折算上限 clamp(eff_cov, min_cov=5, max(5, 10)=10) 抬升至 10
+        assert(tbl.get_count(ck_gap) == 10u);
+
+        // 高主峰 cur_main_peak=2000 下短错误岛 (300 bp < 400, cov=40 < 60) 必须被拦截
+        CanonicalKmerTable<uint128_kmer> tbl_hi(k, 2, 1024, 0, false);
+        assert(tbl_hi.inject_prior_unitigs({pu}, 31, 5u, 2.0, 150.0, 2000) == 0u);
+    }
+
+    // Part B: k=55、main_peak ~ 12x, min_cov = 5 时断点仅 2x 覆盖且两侧 >= 3 连续 solid 锚定 -> 无损缝合
+    {
+        std::string genome = make_random_dna(400, rng, 0.50);
+        std::vector<std::string> reads;
+        // 左侧 [0..215)（最后 solid 55-mer 起点 160），右侧 [185..400)（首个 solid 55-mer 起点 185）
+        // 断点 55-mer 起点位于 [161..184]，gap_len = 24 <= k (55)
+        for (int rep = 0; rep < 12; ++rep) {
+            reads.push_back(genome.substr(0, 215));
+            reads.push_back(genome.substr(185, 215));
+        }
+        // 仅有 2 条完整跨越断点区域的 read（断点处 k-mer count == 2 < min_cov == 5）
+        reads.push_back(genome.substr(100, 200));
+        reads.push_back(genome.substr(100, 200));
+
+        // 添加 1 条独立 1x 噪声 read（绝不被放行）
+        std::string noise = make_random_dna(150, rng, 0.50);
+        reads.push_back(noise);
+
+        std::string fq1 = TMP_DIR + "/t16_r1.fq";
+        {
+            std::ofstream f1(fq1);
+            for (size_t i = 0; i < reads.size(); ++i) {
+                f1 << "@r" << i << "\n" << reads[i] << "\n+\n" << std::string(reads[i].size(), 'I') << "\n";
+            }
+        }
+        ReadPairPool pool = ReadPairPool::try_load(fq1, "");
+        assert(pool.loaded);
+
+        CanonicalKmerTable<uint128_kmer> tbl(k, 4, 2048);
+        tbl.ingest_pool(pool);
+
+        auto before_u = tbl.extract_compacted_unitigs(5u);
+        assert(before_u.size() >= 2);
+        tbl.clear_visited_bits();
+
+        SnrEstimate low_snr;
+        low_snr.has_clear_valley = true;
+        low_snr.main_peak = 12;
+        low_snr.min_cov = 5;
+
+        size_t rescued = tbl.rescue_mercy_kmers(fq1, "", 0, 5u, low_snr, &pool);
+        assert(rescued > 0);
+
+        uint128_kmer nkm;
+        assert(codec.encode(noise, 10, nkm));
+        assert(tbl.get_count(codec.canonical(nkm)) == 0);
+
+        auto after_u = tbl.extract_compacted_unitigs(5u);
+        assert(after_u.size() == 1);
+        assert(after_u[0].seq == genome || after_u[0].seq == rev_comp_str(genome));
+    }
+
+    // Part C: 验证两道硬闸门：k < 55（如 k=31）绝不启用；main_peak > 40（如 200）绝不启用
+    {
+        std::string genome = make_random_dna(300, rng, 0.50);
+        std::vector<std::string> reads;
+        for (int rep = 0; rep < 10; ++rep) {
+            reads.push_back(genome.substr(0, 145));
+            reads.push_back(genome.substr(155, 145));
+        }
+        reads.push_back(genome.substr(80, 150));
+        reads.push_back(genome.substr(80, 150));
+
+        std::string fq1 = TMP_DIR + "/t16c_r1.fq";
+        {
+            std::ofstream f1(fq1);
+            for (size_t i = 0; i < reads.size(); ++i) {
+                f1 << "@h" << i << "\n" << reads[i] << "\n+\n" << std::string(reads[i].size(), 'I') << "\n";
+            }
+        }
+        ReadPairPool pool = ReadPairPool::try_load(fq1, "");
+
+        // 闸门 1: k=31 即使 main_peak=12 也必须返回 0
+        CanonicalKmerTable<uint64_t> tbl_k31(31, 4, 2048);
+        tbl_k31.ingest_pool(pool);
+        SnrEstimate low_snr;
+        low_snr.has_clear_valley = true;
+        low_snr.main_peak = 12;
+        low_snr.min_cov = 5;
+        assert(tbl_k31.rescue_mercy_kmers(fq1, "", 0, 5u, low_snr, &pool) == 0);
+
+        // 闸门 2: k=55 但 main_peak=200 必须返回 0
+        CanonicalKmerTable<uint128_kmer> tbl_k55(55, 4, 2048);
+        tbl_k55.ingest_pool(pool);
+        SnrEstimate high_snr;
+        high_snr.has_clear_valley = true;
+        high_snr.main_peak = 200;
+        high_snr.min_cov = 8;
+        assert(tbl_k55.rescue_mercy_kmers(fq1, "", 0, 8u, high_snr, &pool) == 0);
+    }
+
+    std::cout << "  PASS (no overwrite of >=min_cov, gap floor capped, k<55 & main_peak>40 blocked, k=55 gap stitched)\n";
+}
+
+void test_17_plasmid_spike_guard_and_high_k_skip() {
+    std::cout << "[TEST 17] Small plasmid spike anti-hijack & depth-aware high-k skip gate...\n";
+
+    // Part A: 构造宽分布细菌主峰（占非错误质量 ~99%）与高拷贝小质粒尖峰（c=700 单对数桶，质量仅 ~1% < 2%，
+    //         但单桶高度 6,000 > 细菌主峰单桶高度 4,500，足以劫持旧算法）
+    {
+        CoverageHistogram mixed;
+        mixed.add(1, 10000);
+        mixed.add(2, 3000);
+        mixed.add(3, 1000);
+        mixed.add(4, 300);
+        for (uint32_t c = 10; c <= 200; ++c) {
+            double peak = 4500.0 * std::exp(-0.5 * std::pow((static_cast<double>(c) - 25.0) / 10.0, 2.0));
+            double broad = 4200.0 * std::exp(-0.5 * std::pow((static_cast<double>(c) - 90.0) / 55.0, 2.0));
+            mixed.add(c, static_cast<uint64_t>(std::round(std::max(peak, broad))));
+        }
+        mixed.add(700, 6000);
+        auto snr_iso = estimate_spectral_snr_valley(mixed, "isolate");
+        auto snr_meta = estimate_spectral_snr_valley(mixed, "metagenome");
+        std::cout << "  mixed iso_main_peak=" << snr_iso.main_peak
+                  << " meta_main_peak=" << snr_meta.main_peak << "\n";
+        assert(snr_iso.main_peak >= 15 && snr_iso.main_peak <= 120);
+        assert(snr_iso.main_peak < 300);
+        assert(snr_meta.main_peak >= 15 && snr_meta.main_peak <= 120);
+        assert(snr_meta.main_peak < 300);
+    }
+
+    // Part B: 深度感知高 k 早停函数 should_skip_high_k_tier 边界验证
+    {
+        assert(should_skip_high_k_tier(99, 119, 10, 150.0) == true);   // pred=6.15 < 8.0
+        assert(should_skip_high_k_tier(99, 119, 60, 150.0) == false);  // pred=36.9 >= 8.0
+        assert(should_skip_high_k_tier(77, 99, 10, 150.0) == false);   // next_k <= 99 绝不跳过
+        assert(should_skip_high_k_tier(99, 119, 13, 150.0) == false);  // pred=8.0 >= 8.0
+    }
+
+    std::cout << "  PASS (small plasmid spike ignored, high-k skip gate exact)\n";
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -575,6 +1367,16 @@ int main(int argc, char* argv[]) {
     test_5_prophage_65_identity();
     test_6_fastq_n_and_no_trailing_nl();
     test_7_high_gc_72();
-    std::cout << "\n[ALL 8 TEST SUITES PASSED]\n";
+    test_8_high_depth_histogram_and_snr();
+    test_9_ultra_high_depth_phage();
+    test_10_contract_direction_and_perf();
+    test_11_pop_bubbles_paralog_and_batch();
+    test_12_packed_pool_and_bloom_filter();
+    test_13_physical_depth_conversion();
+    test_14_high_depth_phage_meta_06pct();
+    test_15_multiround_pe_110bp_and_ik31_guard();
+    test_16_low_depth_mercy_and_prior_cov();
+    test_17_plasmid_spike_guard_and_high_k_skip();
+    std::cout << "\n[ALL 18 TEST SUITES PASSED]\n";
     return 0;
 }
