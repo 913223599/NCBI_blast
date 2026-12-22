@@ -98,6 +98,20 @@ class PanGenomicsManager:
                 return cand
         return None
 
+    @staticmethod
+    def _build_default_task_name(samples: List[Any]) -> str:
+        def _short_name(raw: Any) -> str:
+            text = str(getattr(raw, "sample_name", "") or getattr(raw, "sample_id", "") or "").strip()
+            return f"{text[:22]}..." if len(text) > 22 else text
+
+        names = [n for n in (_short_name(s) for s in samples[:2]) if n]
+        count = len(samples)
+        if count == 2 and len(names) == 2:
+            return f"{names[0]} vs {names[1]}"
+        if count >= 3 and len(names) >= 2:
+            return f"{names[0]}、{names[1]} 等 {count} 株"
+        return f"泛基因组分析_{count}株"
+
     async def _enqueue_internal(
         self,
         req: PanGenomicsRunRequest,
@@ -108,7 +122,7 @@ class PanGenomicsManager:
             raise ValueError("泛基因组分析至少需要选择 2 个样本")
 
         resolved_task_id = task_id or f"pan_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-        task_name = (req.task_name or "").strip() or f"PanGenomics_{len(req.samples)}_Samples"
+        task_name = (req.task_name or "").strip() or self._build_default_task_name(req.samples)
 
         self.db.create_task(
             task_id=resolved_task_id,
@@ -327,6 +341,17 @@ class PanGenomicsManager:
             if waiter is not None and not waiter.done():
                 waiter.set_exception(InterruptedError("泛基因组分析任务已取消"))
         return res
+
+    def rename_task(self, task_id: str, task_name: str) -> Optional[Dict[str, Any]]:
+        """校验并重命名指定泛基因组分析任务，返回最新任务状态或 None。"""
+        cleaned = (task_name or "").strip()
+        if not cleaned:
+            raise ValueError("分析名称不能为空")
+        if len(cleaned) > 120:
+            raise ValueError("分析名称不能超过 120 个字符")
+        if not self.db.rename_task(task_id, cleaned):
+            return None
+        return self.get_task_status(task_id)
 
     def delete_task(self, task_id: str) -> bool:
         """同步取消任务并彻底删除数据库记录与物理结果目录。"""

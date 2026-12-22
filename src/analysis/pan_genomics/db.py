@@ -119,6 +119,22 @@ class PanGenomicsDB(BaseTaskDB):
     def mark_cancelled(self, task_id: str) -> None:
         self._mark_cancelled_with_step(task_id, "已取消")
 
+    def rename_task(self, task_id: str, task_name: str) -> bool:
+        """更新指定泛基因组分析任务的显示名称。"""
+        now_str = self._now_str()
+        with closing(self._connect()) as conn:
+            cur = conn.execute(
+                """
+                UPDATE pan_genomics_tasks
+                SET task_name = ?,
+                    updated_at = ?
+                WHERE task_id = ?
+                """,
+                (task_name, now_str, task_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
     def list_tasks(self, limit: int = 200) -> List[Dict[str, Any]]:
         with closing(self._connect()) as conn:
             rows = conn.execute(

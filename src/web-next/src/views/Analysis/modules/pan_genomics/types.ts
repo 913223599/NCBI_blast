@@ -107,8 +107,63 @@ export interface PanGenomicsProteinEntry {
   [key: string]: unknown
 }
 
+export type PanGenomicsTaskStatus =
+  | 'queued'
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+
+export interface PanGenomicsSummary {
+  total_samples: number
+  total_genes: number
+  total_clusters: number
+  core_clusters_count: number
+  accessory_clusters_count: number
+  unique_clusters_count: number
+  core_genes_count: number
+  accessory_genes_count: number
+  unique_genes_count: number
+  heaps_law?: Record<string, unknown> | null
+}
+
+export interface PanGenomicsTaskSampleParam {
+  sample_id: string
+  sample_name: string
+  source_type?: string
+  task_id?: string | null
+  file_path?: string | null
+  file_type?: string | null
+}
+
+export interface PanGenomicsTaskParams {
+  samples?: PanGenomicsTaskSampleParam[]
+  identity_threshold?: number
+  coverage_threshold?: number
+  task_name?: string | null
+}
+
+export interface PanGenomicsHistoryItem {
+  task_id: string
+  task_name: string
+  sample_count: number
+  status: PanGenomicsTaskStatus
+  progress: number
+  current_step?: string | null
+  error_msg?: string | null
+  created_at: string
+  updated_at?: string | null
+  queue_position?: number
+  params?: PanGenomicsTaskParams
+  summary?: PanGenomicsSummary
+  result_path?: string | null
+}
+
 export interface PanGenomicsAnalysisResult {
   task_id?: string
+  created_at?: string
+  summary?: PanGenomicsSummary
   sample_names: Record<string, string>
   ani_matrix: Record<string, Record<string, number | null>>
   af_matrix?: Record<string, Record<string, number>>

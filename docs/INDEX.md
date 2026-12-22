@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 84 份文档，含发布清单与 83 份分类子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 85 份文档，含发布清单与 84 份分类子文档）。
 
 ## 目录结构
 
@@ -80,6 +80,7 @@ docs/
 - [records/phage_and_bio/phagescope_v21_index_and_upgrade_record.md](records/phage_and_bio/phagescope_v21_index_and_upgrade_record.md) — PhageScope 2.1 高价值数据整合、SQLite 索引加速、旧版平滑升级与全量表业务联动留档（v2.7.108 – v2.7.111）
 - [records/phage_and_bio/rbp_classifier_and_pangenomics_algo_record.md](records/phage_and_bio/rbp_classifier_and_pangenomics_algo_record.md) — RBP 统一判别器精修、泛基因组比较算法审计修复与跨模块联动留档（v2.7.110）
 - [records/phage_and_bio/phylo_workbench_refactor_record.md](records/phage_and_bio/phylo_workbench_refactor_record.md) — 系统发育树构建与多环出图模块全栈重构留档（单一样式源、真联动与工作台拆解）
+- [records/phage_and_bio/pangenomics_history_record.md](records/phage_and_bio/pangenomics_history_record.md) — 多样本泛基因组比较分析历史记录组件、重命名接口与持久化回看闭环留档
 
 ### 3.3 工程治理与通用文档 (`records/engineering/`)
 

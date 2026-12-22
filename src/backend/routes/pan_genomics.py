@@ -12,7 +12,7 @@ from fastapi.responses import PlainTextResponse
 
 from src.analysis.annotation.manager import get_annotation_manager
 from src.analysis.pan_genomics.manager import get_pan_genomics_manager
-from src.analysis.pan_genomics.types import PanGenomicsRunRequest
+from src.analysis.pan_genomics.types import PanGenomicsRenameRequest, PanGenomicsRunRequest
 
 logger = logging.getLogger("api.analysis.pan_genomics")
 router = APIRouter(prefix="/analysis/pan_genomics", tags=["PanGenomics"])
@@ -129,6 +129,19 @@ async def cancel_pan_genomics_task(task_id: str):
     if res.get("status") == "not_found":
         raise HTTPException(status_code=404, detail=f"未找到可取消的泛基因组任务 {task_id}")
     return {"success": True, **res}
+
+
+@router.post("/{task_id}/rename")
+async def rename_pan_genomics_task(task_id: str, req: PanGenomicsRenameRequest):
+    """重命名泛基因组历史分析任务"""
+    manager = get_pan_genomics_manager()
+    try:
+        updated = manager.rename_task(task_id, req.task_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"未找到泛基因组分析任务 {task_id}")
+    return {"success": True, "data": updated}
 
 
 @router.delete("/{task_id}")

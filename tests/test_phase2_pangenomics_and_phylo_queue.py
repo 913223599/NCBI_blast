@@ -183,8 +183,107 @@ def test_pangenomics_db_lifecycle_and_recovery(tmp_path: Path) -> None:
 
     tasks = db.list_tasks(limit=10)
     assert len(tasks) == 3
+    assert db.rename_task("pan_t2", "Renamed_Pan_2") is True
+    renamed_t2 = _require_task(db.get_task("pan_t2"))
+    assert renamed_t2["task_name"] == "Renamed_Pan_2"
+    assert db.rename_task("pan_not_exists", "NoOp") is False
     assert db.delete_task("pan_t3") is True
     assert db.get_task("pan_t3") is None
+
+
+def test_pangenomics_default_name_and_rename_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.analysis.pan_genomics.db import PanGenomicsDB
+    from src.analysis.pan_genomics.engine import PanGenomicsEngine
+    from src.analysis.pan_genomics.manager import PanGenomicsManager
+    from src.analysis.pan_genomics.queue import PanGenomicsQueue
+    from src.backend.routes import pan_genomics as pan_route
+    from src.core.broadcaster import broadcaster
+
+    db = PanGenomicsDB(db_path=tmp_path / "pan_rename.db")
+    queue = PanGenomicsQueue(max_workers=1, db=db)
+    manager = PanGenomicsManager(root_dir=tmp_path, db=db, queue=queue, cache_max_size=4)
+
+    async def _fake_broadcast(ev: str, data: Dict[str, Any]) -> None:
+        return None
+
+    monkeypatch.setattr(broadcaster, "broadcast", _fake_broadcast)
+    monkeypatch.setattr(
+        PanGenomicsEngine,
+        "_load_sample_features",
+        lambda self, s: _make_sample_features(s.sample_id, s.sample_name, f"gene_{s.sample_id}"),
+    )
+    monkeypatch.setattr(pan_route, "get_pan_genomics_manager", lambda: manager)
+
+    app = FastAPI()
+    app.include_router(pan_route.router)
+
+    with TestClient(app) as client:
+        # 2 株未指定 task_name 时自动生成可读名称
+        r2 = client.post(
+            "/analysis/pan_genomics/run",
+            json={
+                "samples": [
+                    {"sample_id": "S1", "sample_name": "Phage_Alpha", "source_type": "task"},
+                    {"sample_id": "S2", "sample_name": "Phage_Beta", "source_type": "task"},
+                ],
+                "async_mode": False,
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        tid2 = r2.json()["data"]["task_id"]
+        st2 = client.get(f"/analysis/pan_genomics/{tid2}/status").json()["data"]
+        assert "Phage_Alpha" in st2["task_name"]
+        assert "Phage_Beta" in st2["task_name"]
+
+        # 3 株未指定 task_name 时包含前两株及总数
+        r3 = client.post(
+            "/analysis/pan_genomics/run",
+            json={
+                "samples": [
+                    {"sample_id": "S1", "sample_name": "Phage_A", "source_type": "task"},
+                    {"sample_id": "S2", "sample_name": "Phage_B", "source_type": "task"},
+                    {"sample_id": "S3", "sample_name": "Phage_C", "source_type": "task"},
+                ],
+                "async_mode": False,
+            },
+        )
+        assert r3.status_code == 200, r3.text
+        tid3 = r3.json()["data"]["task_id"]
+        st3 = client.get(f"/analysis/pan_genomics/{tid3}/status").json()["data"]
+        assert "Phage_A" in st3["task_name"]
+        assert "Phage_B" in st3["task_name"]
+        assert "3" in st3["task_name"]
+
+        # 正常重命名
+        r_rename = client.post(
+            f"/analysis/pan_genomics/{tid2}/rename",
+            json={"task_name": "  气单胞菌噬菌体对比组 A  "},
+        )
+        assert r_rename.status_code == 200, r_rename.text
+        assert r_rename.json()["success"] is True
+        assert r_rename.json()["data"]["task_name"] == "气单胞菌噬菌体对比组 A"
+
+        hist = client.get("/analysis/pan_genomics/history").json()["data"]
+        matched = next((item for item in hist if item["task_id"] == tid2), None)
+        assert matched is not None
+        assert matched["task_name"] == "气单胞菌噬菌体对比组 A"
+
+        # 空白名称返回 400
+        r_blank = client.post(
+            f"/analysis/pan_genomics/{tid2}/rename",
+            json={"task_name": "   "},
+        )
+        assert r_blank.status_code == 400
+
+        # 不存在的任务返回 404
+        r_missing = client.post(
+            "/analysis/pan_genomics/pan_nonexistent/rename",
+            json={"task_name": "有效名称"},
+        )
+        assert r_missing.status_code == 404
 
 
 def test_heaps_law_100_permutations_deterministic_and_std() -> None:

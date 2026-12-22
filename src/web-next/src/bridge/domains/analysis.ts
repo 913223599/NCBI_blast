@@ -18,7 +18,10 @@ import type {
   StructureQueueSnapshot,
   StructureSourceMode,
 } from '../../views/Analysis/modules/phage_structure/types'
-import type { PanGenomicsAnalysisResult } from '../../views/Analysis/modules/pan_genomics/types'
+import type {
+  PanGenomicsAnalysisResult,
+  PanGenomicsHistoryItem,
+} from '../../views/Analysis/modules/pan_genomics/types'
 import type { BatchAnalysisResponse } from '../../views/Analysis/modules/sanger_trace/types'
 
 const log = createLogger('Bridge:Analysis')
@@ -338,8 +341,56 @@ export const analysisDomain = {
     }>('/api/analysis/pan_genomics/run', params)
   },
 
+  async get_pan_genomics_history(limit: number = 200) {
+    return await apiGet<{
+      success?: boolean
+      data?: PanGenomicsHistoryItem[]
+      error?: string
+    }>(`/api/analysis/pan_genomics/history?limit=${limit}`)
+  },
+
+  async get_pan_genomics_status(taskId: string) {
+    return await apiGet<{
+      success?: boolean
+      data?: PanGenomicsHistoryItem
+      error?: string
+    }>(`/api/analysis/pan_genomics/${encodeURIComponent(taskId)}/status`)
+  },
+
   async get_pan_genomics_result(taskId: string) {
-    return await apiGet(`/api/analysis/pan_genomics/${taskId}/result`)
+    return await apiGet<{
+      success?: boolean
+      data?: PanGenomicsAnalysisResult
+      error?: string
+      message?: string
+    }>(`/api/analysis/pan_genomics/${encodeURIComponent(taskId)}/result`)
+  },
+
+  async cancel_pan_genomics_task(taskId: string) {
+    return await apiPost<{
+      success?: boolean
+      status?: string
+      message?: string
+      error?: string
+    }>(`/api/analysis/pan_genomics/${encodeURIComponent(taskId)}/cancel`, {})
+  },
+
+  async delete_pan_genomics_task(taskId: string) {
+    return await apiDelete<{
+      success?: boolean
+      task_id?: string
+      error?: string
+    }>(`/api/analysis/pan_genomics/${encodeURIComponent(taskId)}`)
+  },
+
+  async rename_pan_genomics_task(taskId: string, taskName: string) {
+    return await apiPost<{
+      success?: boolean
+      data?: PanGenomicsHistoryItem
+      error?: string
+    }>(`/api/analysis/pan_genomics/${encodeURIComponent(taskId)}/rename`, {
+      task_name: taskName,
+    })
   },
 
   async pause_pan_genomics_queue() {

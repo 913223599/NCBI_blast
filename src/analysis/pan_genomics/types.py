@@ -26,6 +26,11 @@ class PanGenomicsRunRequest(BaseModel):
     async_mode: bool = Field(default=False, description="是否异步入队后立即返回 task_id")
 
 
+class PanGenomicsRenameRequest(BaseModel):
+    """重命名泛基因组分析任务请求"""
+    task_name: str = Field(..., min_length=1, max_length=120, description="新的分析任务名称")
+
+
 class OrthologGeneItem(BaseModel):
     """正交家族中的单基因信息"""
     sample_id: str

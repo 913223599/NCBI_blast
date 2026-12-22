@@ -10,11 +10,15 @@
 import { computed, onActivated, onMounted, ref, watch } from 'vue'
 import { getBridge } from '../../../../bridge'
 import { downloadFileFromUrl } from '../../../../utils/fileDownloader'
+import { shouldSubmitOnEnter } from '../../../../utils/ime'
 import BatchSampleSelector, { type BatchSampleItem } from './components/BatchSampleSelector.vue'
+import PanGenomicsHistoryPanel from './components/PanGenomicsHistoryPanel.vue'
 import SendToMenu from '../../../../components/common/SendToMenu.vue'
 import { useAppStore } from '../../../../stores/app'
 import { useWorkflowBusStore, type ArtifactInput } from '../../../../stores/workflowBus'
 import { recordSampleAnalysisLink } from '../../../../utils/analysisLinkRecorder'
+import { formatDisplayTime } from '../annotation/utils/historySorting'
+import { usePanGenomicsHistory } from './composables/usePanGenomicsHistory'
 
 import WorkspacePopulationLandscape from './components/WorkspacePopulationLandscape.vue'
 import WorkspaceCocktailDeRedundancy from './components/WorkspaceCocktailDeRedundancy.vue'
@@ -23,11 +27,13 @@ import WorkspaceBiologicalInterpretation from './components/WorkspaceBiologicalI
 import type {
   OrthologCluster,
   PanGenomicsAnalysisResult,
+  PanGenomicsHistoryItem,
   PanGenomicsSampleApiItem,
   PhageLifestyleEntry,
 } from './types'
 import { resolveSafetyStatus } from './utils/lifestyleDisplay'
 import { createLogger } from '../../../../utils/logger'
+
 const logger = createLogger('PanGenomicsModule')
 const appStore = useAppStore()
 const workflowBus = useWorkflowBusStore()
@@ -41,14 +47,70 @@ const isSamplePanelCollapsed = ref(false)
 const pendingBusSampleIds = ref<string[]>([])
 const trackedStrainSampleIds = ref<string[]>([])
 
+const taskNameInput = ref('')
 const identityThreshold = ref<number>(0.5)
 const activeWorkspace = ref<string>('population')
 
-// 计算分析结果
+// 计算分析结果与全局对比聚焦对
 const analysisResult = ref<PanGenomicsAnalysisResult | null>(null)
-
-// 全局持久化对比上下文状态 (Global Persistent Comparison Context)
 const selectedPair = ref<[string, string] | null>(null)
+
+function applyLoadedResult(data: PanGenomicsAnalysisResult): void {
+  analysisResult.value = data
+  const ids = Object.keys(data.sample_names || {})
+  const id0 = ids[0]
+  const id1 = ids[1]
+  selectedPair.value = id0 && id1 ? [id0, id1] : null
+  isSamplePanelCollapsed.value = true
+}
+
+const {
+  historyTasks,
+  activeTaskId,
+  activeHistoryItem,
+  latestCompletedTask,
+  isHistoryLoading,
+  isResultLoading,
+  loadingTaskId,
+  liveProgress,
+  liveStep,
+  isHistoryCollapsed,
+  setHistoryCollapsed,
+  toggleHistoryCollapsed,
+  invalidatePendingResult,
+  fetchHistory,
+  loadResultByTaskId,
+  selectHistoryTask,
+  renameHistoryTask,
+  deleteHistoryTask,
+  cancelHistoryTask,
+} = usePanGenomicsHistory({
+  onResultLoaded: (result) => {
+    applyLoadedResult(result)
+  },
+  onError: (msg) => {
+    errorMessage.value = msg
+  },
+})
+
+const activeRecordBanner = computed(() => {
+  if (!analysisResult.value) return null
+  const item = activeHistoryItem.value
+  const name = item?.task_name || analysisResult.value.task_id || '当前分析结果'
+  const createdAt = item?.created_at || analysisResult.value.created_at || ''
+  const sampleCount = item?.sample_count || Object.keys(analysisResult.value.sample_names || {}).length
+  const threshold =
+    typeof item?.params?.identity_threshold === 'number'
+      ? Math.round(item.params.identity_threshold * 100)
+      : Math.round(identityThreshold.value * 100)
+  return {
+    name,
+    createdAt,
+    sampleCount,
+    threshold,
+    historyItem: item,
+  }
+})
 
 // 选中样本对时的快捷统计计算 (严格区分 Genome / Function / Receptor 三种分化)
 const pairSummary = computed(() => {
@@ -63,12 +125,10 @@ const pairSummary = computed(() => {
   const tailSim = hasTailScore ? tailRaw : 0
   const tailDiff = 100 - tailSim
 
-  // 1. 全基因组宏观分化
   let genomeDivergence = '高度相似'
   if (ani < 70) genomeDivergence = '显著分化'
   else if (ani < 90) genomeDivergence = '中度分化'
 
-  // 2. 基因功能内容分化
   let functionDivergence = '功能高度保守'
   if (analysisResult.value.clusters?.length) {
     let shared = 0
@@ -84,7 +144,6 @@ const pairSummary = computed(() => {
     else functionDivergence = `功能保守 (${jaccard.toFixed(0)}%)`
   }
 
-  // 3. 宿主受体识别分化（未检出可比对 RBP 时明确标待确认，绝不伪报 0% 正交）
   let receptorDivergence = '完全一致'
   let receptorClass = ''
   if (!hasTailScore) {
@@ -110,14 +169,17 @@ const pairSummary = computed(() => {
   }
 
   return {
-    s1, s2, name1, name2,
+    s1,
+    s2,
+    name1,
+    name2,
     ani: ani.toFixed(1),
     genomeDivergence,
     functionDivergence,
     receptorDivergence,
     receptorClass,
     tailIdent: hasTailScore ? `${tailSim.toFixed(0)}%` : '未检出',
-    safetyStatus
+    safetyStatus,
   }
 })
 
@@ -136,10 +198,9 @@ async function loadAvailableSamples() {
         task_id: item.sample_id,
         cds_count: item.cds_count,
         annotated_count: item.annotated_count,
-        sample_type: item.sample_type || 'PHAGE'
+        sample_type: item.sample_type || 'PHAGE',
       }))
 
-      // 若存在工作流总线待预选样本，优先匹配；否则默认选中前 5 个（若存在）
       if (pendingBusSampleIds.value.length > 0) {
         applyPendingBusSelection()
       } else if (selectedSamples.value.length === 0 && availableSamples.value.length >= 2) {
@@ -157,7 +218,7 @@ async function loadAvailableSamples() {
 async function handleImportExternal() {
   try {
     const bridge = getBridge()
-    const paths = bridge.request_file_load 
+    const paths = bridge.request_file_load
       ? await bridge.request_file_load('annotation', true)
       : (await bridge.show_open_dialog?.({ fileType: 'annotation', multiple: true }))?.filePaths
 
@@ -171,7 +232,7 @@ async function handleImportExternal() {
           source_type: 'external_file',
           file_path: fp,
           file_type: ext,
-          sample_type: 'EXTERNAL'
+          sample_type: 'EXTERNAL',
         }
         availableSamples.value.unshift(newSample)
         selectedSamples.value.push(newSample)
@@ -182,6 +243,13 @@ async function handleImportExternal() {
   }
 }
 
+function handleTaskNameKeydown(event: KeyboardEvent): void {
+  if (!shouldSubmitOnEnter(event)) {
+    return
+  }
+  event.preventDefault()
+}
+
 // 提交分析
 async function handleRunPanGenomics() {
   if (selectedSamples.value.length < 2) {
@@ -189,44 +257,45 @@ async function handleRunPanGenomics() {
     return
   }
 
+  invalidatePendingResult()
   isRunning.value = true
+  liveProgress.value = 5
+  liveStep.value = '正在提交比较基因组学分析任务...'
   errorMessage.value = null
   analysisResult.value = null
   selectedPair.value = null
 
   try {
     const bridge = getBridge()
+    const customName = taskNameInput.value.trim()
     const payload = {
-      samples: selectedSamples.value.map(s => ({
+      samples: selectedSamples.value.map((s) => ({
         sample_id: s.sample_id,
         sample_name: s.sample_name,
         source_type: s.source_type,
         task_id: s.task_id,
         file_path: s.file_path,
-        file_type: s.file_type
+        file_type: s.file_type,
       })),
       identity_threshold: identityThreshold.value,
-      coverage_threshold: 0.5
+      coverage_threshold: 0.5,
+      task_name: customName || undefined,
     }
 
     const res = await bridge.run_pan_genomics(payload)
     if (res?.success && res.data) {
-      analysisResult.value = res.data
-      
-      // 默认选择前两个样本作为初始对比对
+      applyLoadedResult(res.data)
+      activeTaskId.value = res.data.task_id || ''
+      taskNameInput.value = ''
       const ids = Object.keys(res.data.sample_names || {})
-      const id0 = ids[0]
-      const id1 = ids[1]
-      if (id0 && id1) {
-        selectedPair.value = [id0, id1]
-      }
+
       if (res.data.task_id && trackedStrainSampleIds.value.length > 0) {
         for (const sid of trackedStrainSampleIds.value) {
           void recordSampleAnalysisLink({
             sampleId: sid,
             module: 'pan_genomics',
             taskId: res.data.task_id,
-            taskName: `Pan-Genomics (${ids.length || trackedStrainSampleIds.value.length})`,
+            taskName: customName || `Pan-Genomics (${ids.length || trackedStrainSampleIds.value.length})`,
             status: 'completed',
             metadata: {
               summary: {
@@ -238,34 +307,95 @@ async function handleRunPanGenomics() {
           })
         }
       }
+      await fetchHistory()
+      appStore.showNotification('比较基因组学分析完成，结果已保存至历史记录', 'success')
     } else {
       errorMessage.value = res?.message || '计算引擎未返回有效分析数据'
+      void fetchHistory()
     }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err)
     errorMessage.value = `分析计算异常: ${msg}`
+    void fetchHistory()
   } finally {
     isRunning.value = false
   }
 }
 
-// 选择样本对事件
+function handleStartNewAnalysis(): void {
+  invalidatePendingResult()
+  activeTaskId.value = ''
+  analysisResult.value = null
+  selectedPair.value = null
+  errorMessage.value = null
+  isSamplePanelCollapsed.value = false
+}
+
+function handleReuseHistoryConfig(item: PanGenomicsHistoryItem): void {
+  const params = item.params
+  if (typeof params?.identity_threshold === 'number' && Number.isFinite(params.identity_threshold)) {
+    identityThreshold.value = params.identity_threshold
+  }
+  const paramSamples = params?.samples || []
+  if (paramSamples.length > 0) {
+    const restored: BatchSampleItem[] = []
+    for (const ps of paramSamples) {
+      const existing = availableSamples.value.find(
+        (s) =>
+          s.sample_id === ps.sample_id ||
+          (ps.task_id && s.task_id === ps.task_id) ||
+          (ps.file_path && s.file_path === ps.file_path)
+      )
+      if (existing) {
+        restored.push(existing)
+      } else {
+        const synthesized: BatchSampleItem = {
+          sample_id: ps.sample_id,
+          sample_name: ps.sample_name || ps.sample_id,
+          source_type: ps.source_type || 'external_file',
+          task_id: ps.task_id ?? undefined,
+          file_path: ps.file_path ?? undefined,
+          file_type: ps.file_type ?? undefined,
+          sample_type: ps.source_type === 'external_file' ? 'EXTERNAL' : 'PHAGE',
+        }
+        availableSamples.value.unshift(synthesized)
+        restored.push(synthesized)
+      }
+    }
+    selectedSamples.value = restored
+  }
+  isSamplePanelCollapsed.value = false
+  errorMessage.value = null
+  appStore.showNotification(`已载入历史配置（${paramSamples.length} 株样本），可调整后重新分析`, 'info')
+}
+
+async function handleDeleteHistory(item: PanGenomicsHistoryItem): Promise<void> {
+  await deleteHistoryTask(item, () => {
+    analysisResult.value = null
+    selectedPair.value = null
+    isSamplePanelCollapsed.value = false
+  })
+}
+
+async function handleOpenLatestHistory(): Promise<void> {
+  if (!latestCompletedTask.value) return
+  await loadResultByTaskId(latestCompletedTask.value.task_id)
+}
+
 function handleSelectPair(pair: [string, string]) {
   selectedPair.value = pair
 }
 
-// 选择单个样本事件 (将其与现有样本或第一样本配对)
 function handleSelectSample(sampleId: string) {
   if (selectedPair.value && selectedPair.value[0]) {
     selectedPair.value = [selectedPair.value[0], sampleId]
   } else {
     const ids = Object.keys(analysisResult.value?.sample_names || {})
-    const other = ids.find(id => id !== sampleId) || ids[0] || sampleId
+    const other = ids.find((id) => id !== sampleId) || ids[0] || sampleId
     selectedPair.value = [sampleId, other]
   }
 }
 
-// 快速选择默认前两株
 function handleSelectDefaultPair() {
   const ids = Object.keys(analysisResult.value?.sample_names || {})
   if (ids.length >= 2 && ids[0] && ids[1]) {
@@ -273,7 +403,6 @@ function handleSelectDefaultPair() {
   }
 }
 
-// 轮换切换至下一对样本
 function handleCyclePair() {
   const ids = Object.keys(analysisResult.value?.sample_names || {})
   if (ids.length < 2) return
@@ -294,7 +423,6 @@ function handleCyclePair() {
   }
 }
 
-// 导出同源基因家族矩阵 CSV
 async function handleExportCsv() {
   if (!analysisResult.value?.task_id) return
   const taskId = analysisResult.value.task_id
@@ -317,6 +445,11 @@ function applyPendingBusSelection(): void {
 function consumeWorkflowPayload(): void {
   const artifact = workflowBus.consume('pan_genomics')
   if (!artifact) return
+
+  if (artifact.sourceModule === 'strain' && artifact.metadata?.linkId && artifact.sourceTaskId) {
+    void loadResultByTaskId(artifact.sourceTaskId)
+    return
+  }
 
   isSamplePanelCollapsed.value = false
   if (artifact.sampleIds && artifact.sampleIds.length > 0) {
@@ -398,144 +531,218 @@ onActivated(() => {
 </script>
 
 <template>
-  <div class="comparative-genomics-workspace">
-    <!-- 顶部样本挑选与控制台 -->
-    <div class="control-panel-card">
-      <div class="panel-top-row">
-        <div class="panel-title-area">
-          <div class="main-title">比较基因组学分析工作区 (Comparative Genomics Workspace)</div>
-          <div class="main-subtitle">
-            流程：群体聚类分群 -> 去冗余筛选 -> 基因组共线性 -> 生物学特性评估。
+  <div class="pan-workbench-layout">
+    <PanGenomicsHistoryPanel
+      v-show="!isHistoryCollapsed"
+      :tasks="historyTasks"
+      :active-task-id="activeTaskId"
+      :is-loading="isHistoryLoading"
+      :loading-task-id="loadingTaskId"
+      @select="selectHistoryTask"
+      @rename="renameHistoryTask"
+      @reuse-config="handleReuseHistoryConfig"
+      @delete="handleDeleteHistory"
+      @cancel="cancelHistoryTask"
+      @refresh="fetchHistory()"
+      @new-analysis="handleStartNewAnalysis"
+      @collapse="setHistoryCollapsed(true)"
+    />
+
+    <div class="comparative-genomics-workspace">
+      <!-- 顶部样本挑选与控制台 -->
+      <div class="control-panel-card">
+        <div class="panel-top-row">
+          <div class="panel-title-area">
+            <div class="main-title">比较基因组学分析工作区 (Comparative Genomics Workspace)</div>
+            <div class="main-subtitle">
+              流程：群体聚类分群 -> 去冗余筛选 -> 基因组共线性 -> 生物学特性评估。
+            </div>
+          </div>
+          <div class="panel-collapse-actions">
+            <button
+              type="button"
+              class="btn-toggle-sample-panel"
+              data-testid="pan-toggle-history-btn"
+              :aria-expanded="!isHistoryCollapsed"
+              @click="toggleHistoryCollapsed"
+            >
+              {{ isHistoryCollapsed ? `历史记录 (${historyTasks.length})` : '收起历史' }}
+            </button>
+            <span v-if="isSamplePanelCollapsed" class="collapsed-summary-chip">
+              已选 {{ selectedSamples.length }} 株 · 阈值 {{ Math.round(identityThreshold * 100) }}%
+            </span>
+            <button
+              type="button"
+              class="btn-toggle-sample-panel"
+              data-testid="pan-toggle-samples-btn"
+              :aria-expanded="!isSamplePanelCollapsed"
+              @click="isSamplePanelCollapsed = !isSamplePanelCollapsed"
+            >
+              {{ isSamplePanelCollapsed ? '展开样本配置' : '收起样本配置' }}
+            </button>
           </div>
         </div>
-        <div class="panel-collapse-actions">
-          <span v-if="isSamplePanelCollapsed" class="collapsed-summary-chip">
-            已选 {{ selectedSamples.length }} 株 · 阈值 {{ Math.round(identityThreshold * 100) }}%
+
+        <!-- 高通量样本选择工作台 -->
+        <div v-show="!isSamplePanelCollapsed" data-testid="pan-sample-selector-wrap">
+          <div class="task-name-row">
+            <label for="pan-task-name-input" class="task-name-label">分析名称</label>
+            <input
+              id="pan-task-name-input"
+              v-model="taskNameInput"
+              type="text"
+              maxlength="120"
+              class="task-name-input"
+              data-testid="pan-task-name-input"
+              placeholder="可选，留空自动按所选样本命名"
+              @keydown="handleTaskNameKeydown"
+            />
+          </div>
+
+          <BatchSampleSelector
+            v-model="selectedSamples"
+            :available-samples="availableSamples"
+            v-model:identity-threshold="identityThreshold"
+            :is-running="isRunning"
+            run-button-text="开始比较基因组学分析"
+            :min-selection="2"
+            @import="handleImportExternal"
+            @run="handleRunPanGenomics"
+          />
+        </div>
+
+        <!-- 报错提示 -->
+        <div class="error-banner" v-if="errorMessage">
+          {{ errorMessage }}
+        </div>
+      </div>
+
+      <!-- 当前查阅的历史记录元信息条 -->
+      <div
+        v-if="activeRecordBanner"
+        class="active-record-banner"
+        data-testid="pan-active-record-banner"
+      >
+        <div class="record-banner-left">
+          <span class="record-banner-tag">已保存结果</span>
+          <strong class="record-banner-name">{{ activeRecordBanner.name }}</strong>
+          <span class="record-banner-meta">
+            {{ activeRecordBanner.sampleCount }} 株 · 阈值 {{ activeRecordBanner.threshold }}%
+            <template v-if="activeRecordBanner.createdAt">
+              · {{ formatDisplayTime(activeRecordBanner.createdAt) }}
+            </template>
           </span>
+        </div>
+        <div class="record-banner-actions">
+          <button
+            v-if="activeRecordBanner.historyItem"
+            type="button"
+            class="btn-record-action"
+            @click="renameHistoryTask(activeRecordBanner.historyItem)"
+          >
+            重命名
+          </button>
           <button
             type="button"
-            class="btn-toggle-sample-panel"
-            data-testid="pan-toggle-samples-btn"
-            :aria-expanded="!isSamplePanelCollapsed"
-            @click="isSamplePanelCollapsed = !isSamplePanelCollapsed"
+            class="btn-record-action"
+            @click="handleStartNewAnalysis"
           >
-            {{ isSamplePanelCollapsed ? '展开样本配置' : '收起样本配置' }}
+            新建分析
           </button>
         </div>
       </div>
 
-      <!-- 高通量样本选择工作台 -->
-      <div v-show="!isSamplePanelCollapsed" data-testid="pan-sample-selector-wrap">
-        <BatchSampleSelector
-          v-model="selectedSamples"
-          :available-samples="availableSamples"
-          v-model:identity-threshold="identityThreshold"
-          :is-running="isRunning"
-          run-button-text="开始比较基因组学分析"
-          :min-selection="2"
-          @import="handleImportExternal"
-          @run="handleRunPanGenomics"
-        />
-      </div>
-
-      <!-- 报错提示 -->
-      <div class="error-banner" v-if="errorMessage">
-        {{ errorMessage }}
-      </div>
-    </div>
-
-    <!-- 全局持久化对比上下文提示条 (Persistent Comparison Context - 第二导航层) -->
-    <!-- 状态 A: 未选中样本对 -->
-    <div class="persistent-context-bar state-inactive" v-if="analysisResult && !pairSummary">
-      <div class="context-left">
-        <span class="context-tag tag-gray">未选定对比配对</span>
-        <span class="context-tip-main">
-          未选定对比样本。在下方视图（Q1 群体演化、Q2 去冗余、Q3 空间共线性、Q4 生物学评估）中点击任意样本，即可在各工作区联动对比。
-        </span>
-      </div>
-      <div class="context-right">
-        <button type="button" class="btn-quick-pair" @click="handleSelectDefaultPair">快速选择默认样本对</button>
-      </div>
-    </div>
-
-    <!-- 状态 B: 已锁定样本对 -->
-    <div class="persistent-context-bar state-active" v-else-if="analysisResult && pairSummary">
-      <div class="context-left">
-        <span class="context-tag tag-blue">当前聚焦对比</span>
-        <div class="context-pair-names">
-          <strong>{{ pairSummary.name1 }}</strong>
-          <span class="context-vs">↔</span>
-          <strong>{{ pairSummary.name2 }}</strong>
+      <!-- 全局持久化对比上下文提示条 (Persistent Comparison Context - 第二导航层) -->
+      <div class="persistent-context-bar state-inactive" v-if="analysisResult && !pairSummary">
+        <div class="context-left">
+          <span class="context-tag tag-gray">未选定对比配对</span>
+          <span class="context-tip-main">
+            未选定对比样本。在下方视图（Q1 群体演化、Q2 去冗余、Q3 空间共线性、Q4 生物学评估）中点击任意样本，即可在各工作区联动对比。
+          </span>
         </div>
-        <div class="context-metrics">
-          <span class="c-metric"><strong>全基因组相似度:</strong> {{ pairSummary.genomeDivergence }} (ANI {{ pairSummary.ani }}%)</span>
-          <span class="c-metric"><strong>同源基因谱:</strong> {{ pairSummary.functionDivergence }}</span>
-          <span class="c-metric" :class="pairSummary.receptorClass"><strong>受体识别区:</strong> {{ pairSummary.receptorDivergence }} (尾丝相似度 {{ pairSummary.tailIdent }})</span>
-          <span class="c-metric c-green"><strong>安全性:</strong> {{ pairSummary.safetyStatus }}</span>
-        </div>
-      </div>
-      <div class="context-right">
-        <button type="button" class="btn-cycle-pair" @click="handleCyclePair" title="轮换至下一对样本">切换对比对</button>
-        <button type="button" class="btn-clear-pair" @click="selectedPair = null">清除聚焦</button>
-      </div>
-    </div>
-
-    <!-- 分析结果工作区 (5 大问题驱动 Workspace) -->
-    <div class="results-workspace" v-if="analysisResult">
-      <!-- 4 大核心 Workspace 导航栏 -->
-      <div class="workspaces-nav-bar">
-        <div class="workspaces-list">
-          <button type="button" 
-            :class="['ws-tab-btn', { active: activeWorkspace === 'population' }]" 
-            @click="activeWorkspace = 'population'"
-          >
-            <span class="step-num">Q1</span>
-            <span class="ws-name">群体演化与同源矩阵 (Population)</span>
-          </button>
-          <button type="button" 
-            :class="['ws-tab-btn', { active: activeWorkspace === 'pangenome' }]" 
-            @click="activeWorkspace = 'pangenome'"
-          >
-            <span class="step-num">Q2</span>
-            <span class="ws-name">基因组去冗余与代表株优选 (De-redundancy)</span>
-          </button>
-          <button type="button" 
-            :class="['ws-tab-btn', { active: activeWorkspace === 'genome' }]" 
-            @click="activeWorkspace = 'genome'"
-          >
-            <span class="step-num">Q3</span>
-            <span class="ws-name">基因组空间共线性 (Synteny)</span>
-          </button>
-          <button type="button" 
-            :class="['ws-tab-btn', { active: activeWorkspace === 'biological' }]" 
-            @click="activeWorkspace = 'biological'"
-          >
-            <span class="step-num">Q4</span>
-            <span class="ws-name">生物学特性与综合评估 (Interpretation)</span>
-          </button>
-        </div>
-
-        <div class="nav-right-actions">
-          <SendToMenu
-            :artifact="sendToArtifact"
-            :targets="['phylo', 'studio_synteny', 'studio_gene_network']"
-            compact
-          />
-          <button type="button" class="btn-export-csv" @click="handleExportCsv">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-              <polyline points="7 10 12 15 17 10" />
-              <line x1="12" y1="15" x2="12" y2="3" />
-            </svg>
-            导出同源基因矩阵 CSV
-          </button>
+        <div class="context-right">
+          <button type="button" class="btn-quick-pair" @click="handleSelectDefaultPair">快速选择默认样本对</button>
         </div>
       </div>
 
-      <!-- Workspace 视图视口 -->
-      <div class="workspace-viewport">
-        <!-- Q1: Population Landscape -->
-        <WorkspacePopulationLandscape 
+      <div class="persistent-context-bar state-active" v-else-if="analysisResult && pairSummary">
+        <div class="context-left">
+          <span class="context-tag tag-blue">当前聚焦对比</span>
+          <div class="context-pair-names">
+            <strong>{{ pairSummary.name1 }}</strong>
+            <span class="context-vs">vs</span>
+            <strong>{{ pairSummary.name2 }}</strong>
+          </div>
+          <div class="context-metrics">
+            <span class="c-metric"><strong>全基因组相似度:</strong> {{ pairSummary.genomeDivergence }} (ANI {{ pairSummary.ani }}%)</span>
+            <span class="c-metric"><strong>同源基因谱:</strong> {{ pairSummary.functionDivergence }}</span>
+            <span class="c-metric" :class="pairSummary.receptorClass"><strong>受体识别区:</strong> {{ pairSummary.receptorDivergence }} (尾丝相似度 {{ pairSummary.tailIdent }})</span>
+            <span class="c-metric c-green"><strong>安全性:</strong> {{ pairSummary.safetyStatus }}</span>
+          </div>
+        </div>
+        <div class="context-right">
+          <button type="button" class="btn-cycle-pair" @click="handleCyclePair" title="轮换至下一对样本">切换对比对</button>
+          <button type="button" class="btn-clear-pair" @click="selectedPair = null">清除聚焦</button>
+        </div>
+      </div>
+
+      <!-- 分析结果工作区 -->
+      <div class="results-workspace" v-if="analysisResult">
+        <div class="workspaces-nav-bar">
+          <div class="workspaces-list">
+            <button
+              type="button"
+              :class="['ws-tab-btn', { active: activeWorkspace === 'population' }]"
+              @click="activeWorkspace = 'population'"
+            >
+              <span class="step-num">Q1</span>
+              <span class="ws-name">群体演化与同源矩阵 (Population)</span>
+            </button>
+            <button
+              type="button"
+              :class="['ws-tab-btn', { active: activeWorkspace === 'pangenome' }]"
+              @click="activeWorkspace = 'pangenome'"
+            >
+              <span class="step-num">Q2</span>
+              <span class="ws-name">基因组去冗余与代表株优选 (De-redundancy)</span>
+            </button>
+            <button
+              type="button"
+              :class="['ws-tab-btn', { active: activeWorkspace === 'genome' }]"
+              @click="activeWorkspace = 'genome'"
+            >
+              <span class="step-num">Q3</span>
+              <span class="ws-name">基因组空间共线性 (Synteny)</span>
+            </button>
+            <button
+              type="button"
+              :class="['ws-tab-btn', { active: activeWorkspace === 'biological' }]"
+              @click="activeWorkspace = 'biological'"
+            >
+              <span class="step-num">Q4</span>
+              <span class="ws-name">生物学特性与综合评估 (Interpretation)</span>
+            </button>
+          </div>
+
+          <div class="nav-right-actions">
+            <SendToMenu
+              :artifact="sendToArtifact"
+              :targets="['phylo', 'studio_synteny', 'studio_gene_network']"
+              compact
+            />
+            <button type="button" class="btn-export-csv" @click="handleExportCsv">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              导出同源基因矩阵 CSV
+            </button>
+          </div>
+        </div>
+
+        <div class="workspace-viewport">
+          <WorkspacePopulationLandscape
             v-if="activeWorkspace === 'population'"
             :ani-matrix="analysisResult.ani_matrix"
             :af-matrix="analysisResult.af_matrix"
@@ -551,401 +758,92 @@ onActivated(() => {
             :selected-pair="selectedPair"
             @select-pair="handleSelectPair"
             @select-sample="handleSelectSample"
-        />
+          />
 
-        <!-- Q2: Clonal De-redundancy & Cocktail Pruning -->
-        <WorkspaceCocktailDeRedundancy 
-          v-else-if="activeWorkspace === 'pangenome'"
-          :ani-matrix="analysisResult.ani_matrix"
-          :tail-matrix="analysisResult.tail_identity_matrix"
-          :lysis-matrix="analysisResult.lysis_identity_matrix"
-          :clusters="analysisResult.clusters"
-          :lifestyles="analysisResult.lifestyles"
-          :arms-race-matrix="analysisResult.arms_race_matrix"
-          :sample-names="analysisResult.sample_names"
-          :selected-pair="selectedPair"
-          @select-sample="handleSelectSample"
-          @select-pair="handleSelectPair"
-        />
+          <WorkspaceCocktailDeRedundancy
+            v-else-if="activeWorkspace === 'pangenome'"
+            :ani-matrix="analysisResult.ani_matrix"
+            :tail-matrix="analysisResult.tail_identity_matrix"
+            :lysis-matrix="analysisResult.lysis_identity_matrix"
+            :clusters="analysisResult.clusters"
+            :lifestyles="analysisResult.lifestyles"
+            :arms-race-matrix="analysisResult.arms_race_matrix"
+            :sample-names="analysisResult.sample_names"
+            :selected-pair="selectedPair"
+            @select-sample="handleSelectSample"
+            @select-pair="handleSelectPair"
+          />
 
-        <!-- Q3: Genome Architecture -->
-        <WorkspaceGenomeArchitecture 
-          v-else-if="activeWorkspace === 'genome'"
-          :clusters="analysisResult.clusters"
-          :tail-proteins="analysisResult.tail_proteins"
-          :lysis-proteins="analysisResult.lysis_proteins"
-          :lysis-matrix="analysisResult.lysis_identity_matrix"
-          :sample-names="analysisResult.sample_names"
-          :selected-pair="selectedPair"
-        />
+          <WorkspaceGenomeArchitecture
+            v-else-if="activeWorkspace === 'genome'"
+            :clusters="analysisResult.clusters"
+            :tail-proteins="analysisResult.tail_proteins"
+            :lysis-proteins="analysisResult.lysis_proteins"
+            :lysis-matrix="analysisResult.lysis_identity_matrix"
+            :sample-names="analysisResult.sample_names"
+            :selected-pair="selectedPair"
+          />
 
-        <!-- Q5: Biological Interpretation -->
-        <WorkspaceBiologicalInterpretation 
-          v-else-if="activeWorkspace === 'biological'"
-          :lifestyles="analysisResult.lifestyles"
-          :arms-race-matrix="analysisResult.arms_race_matrix"
-          :tail-matrix="analysisResult.tail_identity_matrix"
-          :lysis-matrix="analysisResult.lysis_identity_matrix"
-          :ani-matrix="analysisResult.ani_matrix"
-          :clusters="analysisResult.clusters"
-          :amg-genes="analysisResult.amg_genes"
-          :amg-pathway-distributions="analysisResult.amg_pathway_distributions"
-          :scientific-synthesis-report="analysisResult.scientific_synthesis_report"
-          :sample-names="analysisResult.sample_names"
-          :selected-pair="selectedPair"
-          @select-pair="handleSelectPair"
-          @select-sample="handleSelectSample"
-        />
+          <WorkspaceBiologicalInterpretation
+            v-else-if="activeWorkspace === 'biological'"
+            :lifestyles="analysisResult.lifestyles"
+            :arms-race-matrix="analysisResult.arms_race_matrix"
+            :tail-matrix="analysisResult.tail_identity_matrix"
+            :lysis-matrix="analysisResult.lysis_identity_matrix"
+            :ani-matrix="analysisResult.ani_matrix"
+            :clusters="analysisResult.clusters"
+            :amg-genes="analysisResult.amg_genes"
+            :amg-pathway-distributions="analysisResult.amg_pathway_distributions"
+            :scientific-synthesis-report="analysisResult.scientific_synthesis_report"
+            :sample-names="analysisResult.sample_names"
+            :selected-pair="selectedPair"
+            @select-pair="handleSelectPair"
+            @select-sample="handleSelectSample"
+          />
+        </div>
       </div>
-    </div>
 
-    <!-- 初始待运行占位提示 -->
-    <div class="init-placeholder-card" v-else-if="!isRunning">
-      <div class="ph-icon">
-        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="1.5">
-          <circle cx="12" cy="12" r="10" />
-          <line x1="2" y1="12" x2="22" y2="12" />
-          <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
-        </svg>
+      <!-- 运行中状态卡 -->
+      <div class="loading-state-card" v-else-if="isRunning">
+        <div class="pan-spinner"></div>
+        <h3>正在执行比较基因组学分析</h3>
+        <div class="pan-progress-track">
+          <div class="pan-progress-fill" :style="{ width: `${Math.max(6, liveProgress)}%` }"></div>
+        </div>
+        <p>{{ liveStep || '正在计算中，完成后将自动保存至历史记录...' }}</p>
       </div>
-      <h3>请选择 2 个及以上噬菌体样本，启动比较基因组学分析</h3>
+
+      <!-- 历史结果读取中状态卡 -->
+      <div class="loading-state-card" v-else-if="isResultLoading">
+        <div class="pan-spinner"></div>
+        <h3>正在加载已保存的分析结果...</h3>
+      </div>
+
+      <!-- 初始待运行占位提示 -->
+      <div class="init-placeholder-card" v-else>
+        <div class="ph-icon">
+          <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="1.5" aria-hidden="true">
+            <circle cx="12" cy="12" r="10" />
+            <line x1="2" y1="12" x2="22" y2="12" />
+            <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+          </svg>
+        </div>
+        <h3>请选择 2 个及以上噬菌体样本，启动比较基因组学分析</h3>
+        <p v-if="latestCompletedTask">
+          也可以直接查阅左侧历史记录，或打开最近一次保存的分析结果。
+        </p>
+        <button
+          v-if="latestCompletedTask"
+          type="button"
+          class="btn-open-latest"
+          data-testid="pan-open-latest-history-btn"
+          @click="handleOpenLatestHistory"
+        >
+          打开最近一次结果：{{ latestCompletedTask.task_name }}
+        </button>
+      </div>
     </div>
   </div>
 </template>
 
-<style scoped>
-.comparative-genomics-workspace {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-/* 控制台卡片 */
-.control-panel-card {
-  background: #ffffff;
-  border-radius: 10px;
-  border: 1px solid #e2e8f0;
-  padding: 16px 20px;
-}
-
-.panel-top-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-bottom: 10px;
-}
-
-.panel-collapse-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.collapsed-summary-chip {
-  font-size: 11px;
-  font-weight: 600;
-  color: #334155;
-  background: #f1f5f9;
-  border: 1px solid #e2e8f0;
-  padding: 3px 9px;
-  border-radius: 999px;
-}
-
-.btn-toggle-sample-panel {
-  background: #f8fafc;
-  border: 1px solid #cbd5e1;
-  color: #1e293b;
-  font-size: 11.5px;
-  font-weight: 600;
-  padding: 4px 10px;
-  border-radius: 6px;
-  cursor: pointer;
-}
-
-.btn-toggle-sample-panel:hover {
-  background: #eff6ff;
-  border-color: #93c5fd;
-  color: #1d4ed8;
-}
-
-.nav-right-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.main-title {
-  font-size: 16px;
-  font-weight: 800;
-  color: #0f172a;
-}
-
-.main-subtitle {
-  font-size: 12px;
-  color: #64748b;
-  margin-top: 4px;
-}
-
-.error-banner {
-  margin-top: 10px;
-  background: #fef2f2;
-  border: 1px solid #fecaca;
-  color: #b91c1c;
-  font-size: 12px;
-  padding: 8px 12px;
-  border-radius: 6px;
-}
-
-/* 全局持久化对比上下文提示条 (第二导航层) */
-.persistent-context-bar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 10px 16px;
-  border-radius: 8px;
-  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
-  transition: all 0.2s ease;
-}
-
-.persistent-context-bar.state-active {
-  background: #0f172a;
-  color: #ffffff;
-}
-
-.persistent-context-bar.state-inactive {
-  background: #f8fafc;
-  border: 1px dashed #cbd5e1;
-  color: #334155;
-}
-
-.context-left {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-}
-
-.context-tag {
-  font-size: 10px;
-  font-weight: 800;
-  text-transform: uppercase;
-  padding: 3px 8px;
-  border-radius: 4px;
-}
-
-.tag-blue {
-  background: #2563eb;
-  color: #ffffff;
-}
-
-.tag-gray {
-  background: #e2e8f0;
-  color: #475569;
-}
-
-.context-tip-main {
-  font-size: 12px;
-  color: #64748b;
-}
-
-.context-pair-names {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  font-weight: 700;
-}
-
-.context-vs {
-  color: #94a3b8;
-  font-size: 11px;
-}
-
-.context-metrics {
-  display: flex;
-  gap: 12px;
-  font-size: 11px;
-}
-
-.c-metric {
-  background: rgba(255, 255, 255, 0.1);
-  padding: 2px 8px;
-  border-radius: 4px;
-}
-
-.c-amber {
-  background: rgba(245, 158, 11, 0.2);
-  color: #fde68a;
-  border: 1px solid rgba(245, 158, 11, 0.4);
-}
-
-.c-green {
-  background: rgba(16, 185, 129, 0.2);
-  color: #a7f3d0;
-}
-
-.context-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.btn-quick-pair {
-  background: #ffffff;
-  border: 1px solid #cbd5e1;
-  color: #0f172a;
-  font-size: 11px;
-  font-weight: 600;
-  padding: 5px 12px;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-
-.btn-quick-pair:hover {
-  background: #f1f5f9;
-  border-color: #94a3b8;
-}
-
-.btn-cycle-pair {
-  background: rgba(255, 255, 255, 0.15);
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  color: #ffffff;
-  font-size: 11px;
-  font-weight: 600;
-  padding: 4px 10px;
-  border-radius: 4px;
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-
-.btn-cycle-pair:hover {
-  background: rgba(255, 255, 255, 0.25);
-}
-
-.btn-clear-pair {
-  background: transparent;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  color: #cbd5e1;
-  font-size: 11px;
-  font-weight: 600;
-  padding: 4px 10px;
-  border-radius: 4px;
-  cursor: pointer;
-}
-
-.btn-clear-pair:hover {
-  background: rgba(239, 68, 68, 0.2);
-  color: #fca5a5;
-  border-color: rgba(239, 68, 68, 0.4);
-}
-
-/* 结果工作区 */
-.results-workspace {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.workspaces-nav-bar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  background: #ffffff;
-  border-radius: 8px;
-  border: 1px solid #e2e8f0;
-  padding: 6px 12px;
-}
-
-.workspaces-list {
-  display: flex;
-  gap: 6px;
-}
-
-.ws-tab-btn {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  background: transparent;
-  border: none;
-  padding: 8px 12px;
-  font-size: 12px;
-  font-weight: 600;
-  color: #64748b;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-
-.step-num {
-  background: #f1f5f9;
-  color: #475569;
-  font-size: 10px;
-  font-weight: 800;
-  padding: 2px 5px;
-  border-radius: 4px;
-}
-
-.ws-tab-btn:hover {
-  color: #0f172a;
-  background: #f8fafc;
-}
-
-.ws-tab-btn.active {
-  color: #2563eb;
-  background: #eff6ff;
-}
-
-.ws-tab-btn.active .step-num {
-  background: #2563eb;
-  color: #ffffff;
-}
-
-.btn-export-csv {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  background: #f8fafc;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  padding: 5px 10px;
-  font-size: 11px;
-  font-weight: 600;
-  color: #334155;
-  cursor: pointer;
-}
-
-.btn-export-csv:hover {
-  background: #ffffff;
-  border-color: #94a3b8;
-}
-
-/* 占位卡片 */
-.init-placeholder-card {
-  background: #ffffff;
-  border: 1px dashed #cbd5e1;
-  border-radius: 10px;
-  padding: 60px 20px;
-  text-align: center;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-}
-
-.init-placeholder-card h3 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 700;
-  color: #334155;
-}
-
-.init-placeholder-card p {
-  margin: 0;
-  font-size: 12px;
-  color: #94a3b8;
-  max-width: 500px;
-}
-</style>
+<style scoped src="./panGenomicsModule.css"></style>
