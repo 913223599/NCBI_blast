@@ -18,7 +18,28 @@ class DependencyManager:
     """
     def __init__(self):
         self.logger = logging.getLogger("Assembly.Env")
-        self.tools = ["fastp", "unicycler", "flye", "prokka", "minimap2", "racon", "samtools", "datasets", "bwa", "polypolish", "checkv", "seqtk", "spades", "flash", "gapfiller", "phispy", "kraken2"]
+        self.tools = [
+            "fastp",
+            "unicycler",
+            "flye",
+            "prokka",
+            "minimap2",
+            "racon",
+            "samtools",
+            "datasets",
+            "bwa",
+            "polypolish",
+            "checkv",
+            "prodigal-gv",
+            "hmmsearch",
+            "diamond",
+            "seqtk",
+            "spades",
+            "flash",
+            "gapfiller",
+            "phispy",
+            "kraken2",
+        ]
         self.is_wsl = WSLManager.is_available()
 
     def check_tool_installed(self, tool_name: str) -> bool:
@@ -113,7 +134,7 @@ class DependencyManager:
                 self.logger.warning("WSL 中未找到 Conda，尝试使用 Ubuntu 包管理器 Apt...")
                 #  增强：unset 代理防止网络死循环，并添加 --fix-missing
                 #  增强：使用 bash 执行复合指令 (update && install)
-                apt_cmd = "apt-get update --fix-missing && apt-get install -y --fix-missing fastp prokka unicycler minimap2 racon zlib1g-dev samtools flash"
+                apt_cmd = "apt-get update --fix-missing && apt-get install -y --fix-missing fastp prokka unicycler minimap2 racon zlib1g-dev samtools flash hmmer diamond-aligner"
                 full_apt_cmd = ["wsl", "-d", "Ubuntu", "-u", "root", "bash", "-c", apt_cmd]
                 
                 process = await asyncio.create_subprocess_exec(

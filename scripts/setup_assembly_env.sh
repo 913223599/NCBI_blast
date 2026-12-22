@@ -182,6 +182,18 @@ else
     chmod +x "$(which prodigal-gv)" || true
 fi
 
+# CheckV 核心依赖: diamond (若 apt 不可用则回退官方预编译包 v2.1.8)
+if ! check_cmd diamond; then
+    warn "正在尝试补齐 diamond (CheckV 核心依赖)..."
+    apt-get install -y diamond-aligner 2>/dev/null || {
+        DIAMOND_VER="2.1.8"
+        DIAMOND_URL="https://github.com/bbuchfink/diamond/releases/download/v${DIAMOND_VER}/diamond-linux64.tar.gz"
+        curl -fsSL "$DIAMOND_URL" | tar -xz -C /usr/local/bin diamond 2>/dev/null || true
+        [ -f /usr/local/bin/diamond ] && chmod +x /usr/local/bin/diamond || true
+    }
+fi
+check_cmd diamond || warn "diamond 安装失败，请检查网络或手动安装 diamond-aligner"
+
 # ─── 5. 前噬菌体分离工具 (PhiSpy + VIBRANT + VirSorter2) ──
 echo ""
 echo "─── [5/8] 前噬菌体分离工具 (PhiSpy + VIBRANT + VirSorter2) ───"
@@ -341,7 +353,7 @@ echo "════════════════════════�
 echo "  环境部署完成 — 工具状态汇总"
 echo "═══════════════════════════════════════════════════════════"
 
-TOOLS=(fastp minimap2 racon samtools bwa seqtk kraken2 pharokka.py phold polypolish checkv prokka phispy datasets)
+TOOLS=(fastp minimap2 racon samtools bwa seqtk kraken2 pharokka.py phold polypolish checkv prodigal-gv hmmsearch diamond prokka phispy datasets)
 VIBRANT_OK=false
 if command -v VIBRANT_run.py &>/dev/null || command -v vibrant &>/dev/null; then
     VIBRANT_OK=true

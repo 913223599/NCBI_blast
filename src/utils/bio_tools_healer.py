@@ -531,7 +531,20 @@ def inspect_wsl_and_gpu_capabilities() -> Dict[str, Any]:
             if wsl_distros:
                 wsl_available = True
                 target_distro = "Ubuntu" if "Ubuntu" in wsl_distros else wsl_distros[0]
-                probe_list = ["mafft", "fastp", "unicycler", "minimap2", "racon", "samtools", "pharokka.py", "phold"]
+                probe_list = [
+                    "mafft",
+                    "fastp",
+                    "unicycler",
+                    "minimap2",
+                    "racon",
+                    "samtools",
+                    "pharokka.py",
+                    "phold",
+                    "checkv",
+                    "prodigal-gv",
+                    "hmmsearch",
+                    "diamond",
+                ]
                 shell_cmd = " ; ".join(
                     f"echo {name}=$(which {name} >/dev/null 2>&1 && echo 1 || echo 0)"
                     for name in probe_list
@@ -578,6 +591,28 @@ def inspect_wsl_and_gpu_capabilities() -> Dict[str, Any]:
         "cuda_available": cuda_available,
         "gpu_name": gpu_name,
     }
+
+
+CHECKV_WSL_TOOLCHAIN: tuple[str, ...] = ("checkv", "prodigal-gv", "hmmsearch", "diamond")
+
+
+def format_wsl_capability_notices(wsl_tools: Dict[str, bool]) -> List[str]:
+    """根据 WSL 工具探测结果生成缺失提示，并单列 CheckV 质控工具链影响与补齐入口。"""
+    if not wsl_tools:
+        return []
+    missing = [name for name, ready in wsl_tools.items() if not ready]
+    if not missing:
+        return []
+
+    notices: List[str] = [f"WSL 缺失生信工具: {', '.join(missing)}"]
+    missing_checkv = [name for name in CHECKV_WSL_TOOLCHAIN if wsl_tools.get(name) is False]
+    if missing_checkv:
+        notices.append(
+            f"CheckV 噬菌体质控工具链不完整（缺少: {', '.join(missing_checkv)}），"
+            "仅部署 CheckV 数据库无法运行质控；可在 WSL 中执行 "
+            "bash scripts/setup_assembly_env.sh --skip-db 补齐。"
+        )
+    return notices
 
 
 def _is_elf_binary(path: Path) -> bool:

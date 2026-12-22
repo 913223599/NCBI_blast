@@ -822,3 +822,96 @@ def test_run_checkv_quality_symlinks_spaced_db_dir_to_spaceless_stage(
     assert "/db -t " in run_cmd
     assert "-d '/mnt/f/NCBI blast/" not in run_cmd
 
+
+def test_locate_checkv_db_falls_back_to_legacy_when_primary_incomplete(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from src.core.bio_services import checkv_service
+
+    monkeypatch.delenv("CHECKV_DB", raising=False)
+    db_root = tmp_path / "database"
+    # 外层存在非空残缺目录（缺少 hmm_db）
+    incomplete = db_root / "checkv_db" / "partial_download"
+    incomplete.mkdir(parents=True)
+    (incomplete / "README.txt").write_text("incomplete", encoding="utf-8")
+
+    # 双层历史目录中存在完整的 checkv-db-v1.5/hmm_db
+    legacy_valid = db_root / "database" / "checkv_db" / "checkv-db-v1.5"
+    (legacy_valid / "hmm_db").mkdir(parents=True)
+
+    assert checkv_service.locate_checkv_db(db_root=db_root) == legacy_valid.resolve()
+
+    monkeypatch.setattr(checkv_service, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(
+        checkv_service,
+        "DEFAULT_DATABASE_ROOT",
+        db_root,
+        raising=False,
+    )
+    assert checkv_service.locate_checkv_db() == legacy_valid.resolve()
+
+
+def test_assembly_manager_logs_checkv_unavailable_reason(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from src.assembly.manager import AssemblyManager
+
+    r1_file = tmp_path / "reads_1.fastq"
+    r1_file.write_text("@r1\nATGC\n+\nIIII\n", encoding="utf-8")
+    asm_fasta = tmp_path / "asm_out.fasta"
+    asm_fasta.write_text(f">phage_1\n{_synth_dna(1000)}\n", encoding="utf-8")
+
+    class _FakeAssemblerStep:
+        last_error = ""
+
+        def __init__(self, ctx: Any) -> None:
+            self.context = ctx
+            self.on_progress = None
+            self.on_log = None
+
+        async def execute(self) -> bool:
+            self.context.update("assembly_fasta", str(asm_fasta))
+            self.context.update(
+                "assembly_stats",
+                {"total_length": 1000, "contigs": 1, "n50": 1000, "gc_percent": 50.0},
+            )
+            return True
+
+    mock_db = MagicMock()
+    mock_db.get_task.return_value = None
+    mock_broadcaster = MagicMock()
+    mock_broadcaster.broadcast = AsyncMock()
+    mock_broadcaster.broadcast_sync = MagicMock()
+
+    monkeypatch.setattr("src.assembly.manager.AssemblerStep", _FakeAssemblerStep)
+    monkeypatch.setattr("src.assembly.manager.assembly_db", mock_db)
+    monkeypatch.setattr("src.assembly.manager.broadcaster", mock_broadcaster)
+
+    mgr = AssemblyManager(project_root=tmp_path)
+    cv_unavail = CheckVRunResult(
+        status="unavailable",
+        available=False,
+        reason="WSL 环境中未安装 checkv CLI，已跳过 CheckV 评估",
+    )
+    with caplog.at_level(logging.INFO, logger="Assembly.Manager"):
+        with patch("src.assembly.manager.run_checkv_quality", return_value=cv_unavail):
+            res = asyncio.run(
+                mgr.run_pipeline(
+                    task_id="ASM_PHAGE_LOG",
+                    sample_type="PHAGE",
+                    r1_input=str(r1_file),
+                    config={},
+                )
+            )
+    assert res["status"] == "success"
+    assert "checkv" not in res["stats"]
+    assert any(
+        "unavailable" in rec.getMessage() and "WSL 环境中未安装 checkv CLI" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+

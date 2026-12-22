@@ -374,7 +374,10 @@ def main(argv: Optional[list[str]] = None):
     heal_auxiliary_binaries(project_root)
     detect_blast_installation(project_root)
     try:
-        from src.utils.bio_tools_healer import inspect_wsl_and_gpu_capabilities
+        from src.utils.bio_tools_healer import (
+            format_wsl_capability_notices,
+            inspect_wsl_and_gpu_capabilities,
+        )
         from src.utils.environment_checker import check_wslg_gui_compat
 
         cap = inspect_wsl_and_gpu_capabilities()
@@ -382,6 +385,8 @@ def main(argv: Optional[list[str]] = None):
             ready_cnt = sum(1 for v in cap.get("wsl_tools", {}).values() if v)
             total_cnt = len(cap.get("wsl_tools", {}))
             print(f"[信息] WSL 环境就绪 ({', '.join(cap.get('wsl_distros', []))}, 生信工具 {ready_cnt}/{total_cnt} 可用)。")
+            for notice in format_wsl_capability_notices(cap.get("wsl_tools", {})):
+                print(f"[提示] {notice}")
             wslg_warning = check_wslg_gui_compat()
             if wslg_warning:
                 print(f"[警告] {wslg_warning}")

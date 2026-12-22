@@ -22,7 +22,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ..bio_db_markers import resolve_db_dir
+from ..bio_db_markers import DEFAULT_DATABASE_ROOT, resolve_db_dir
 from ..resource_guard import get_safe_cpu_budget
 from ..wsl_runtime import to_wsl_path, wsl_get_best_distro, wsl_is_available
 
@@ -99,20 +99,28 @@ class CheckVRunResult:
 
 
 def locate_checkv_db(db_root: Optional[Path] = None) -> Optional[Path]:
-    """探测包含 hmm_db 的 CheckV 数据库目录，兼容 checkv_db 及其版本子目录。"""
+    """探测包含 hmm_db 的 CheckV 数据库目录，兼容 checkv_db 及其双层/版本子目录。"""
     candidates: List[Path] = []
     env_db = os.environ.get("CHECKV_DB", "").strip()
     if env_db:
         candidates.append(Path(env_db))
 
     if db_root is not None:
-        base_dir = Path(db_root) / "checkv_db"
-        candidates.append(base_dir)
+        base_root = Path(db_root)
+        candidates.append(base_root / "checkv_db")
+        candidates.append(base_root / "database" / "checkv_db")
     else:
-        candidates.append(resolve_db_dir("checkv_db"))
-        candidates.append(REPO_ROOT / "database" / "checkv_db")
+        candidates.append(resolve_db_dir("checkv_db", db_root=DEFAULT_DATABASE_ROOT))
+        for base_root in (DEFAULT_DATABASE_ROOT, REPO_ROOT / "database"):
+            candidates.append(base_root / "checkv_db")
+            candidates.append(base_root / "database" / "checkv_db")
 
+    seen: set[str] = set()
     for cand in candidates:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
         try:
             if not cand.is_dir():
                 continue
