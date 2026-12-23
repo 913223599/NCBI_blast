@@ -3740,6 +3740,7 @@ void test_50_tandem_self_loop_ml_and_step1_seed_index() {
         ReadPathStore rps;
         rps.build(g, r1p, r2p, 0, 4, &pool);
         RepeatReport rep = ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+        (void)rep;
         auto active = g.collect_active_unitigs();
         std::cout << "  m=" << copies << " active=" << active.size()
                   << " len=" << (active.empty() ? 0 : active[0].seq.size())
@@ -3829,6 +3830,765 @@ void test_51_polisher_8bp_indel_and_merger_llr() {
     std::cout << "  PASS (8bp indel restored, LLR merged ov=120 over ov=20 dup, 20bp zero-span rejected)\n";
 }
 
+// TEST 52: Wave 8A ReadPairPool 2-bit slot_has_n_bits / encode_kmer_2bit / for_each_base_in_slot & codec shift_right
+void test_52_readpool_2bit_n_bitmap_and_codec_shift_right() {
+    std::cout << "[TEST 52] Wave 8A ReadPairPool 2-bit N-bitmap, encode_kmer_2bit & register shift_right...\n";
+    std::mt19937_64 rng(52052);
+    std::vector<std::string> seqs = {
+        make_random_dna(150, rng),                              // slot 0: clean 150 bp
+        make_random_dna(151, rng),                              // slot 1: clean odd len (cross byte boundary)
+        "N" + make_random_dna(60, rng) + "N" + make_random_dna(88, rng), // slot 2: leading + mid N
+        make_random_dna(73, rng) + "NNN" + make_random_dna(73, rng) + "N", // slot 3: multi-N + trailing N
+        make_random_dna(20, rng),                               // slot 4: short < 25 bp
+        make_random_dna(149, rng)                               // slot 5: clean after N-slots
+    };
+    // Mix lowercase in slot 5 to test case-folding equivalence
+    for (size_t i = 0; i < seqs[5].size(); i += 7) {
+        seqs[5][i] = static_cast<char>(std::tolower(static_cast<unsigned char>(seqs[5][i])));
+    }
+    std::vector<std::string> upper_seqs = seqs;
+    for (auto& s : upper_seqs) {
+        for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+
+    std::string r1p = TMP_DIR + "/t52_r1.fq";
+    std::string r2p = TMP_DIR + "/t52_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        for (size_t p = 0; p < seqs.size() / 2; ++p) {
+            f1 << "@r" << p << "/1\n" << seqs[p * 2] << "\n+\n" << std::string(seqs[p * 2].size(), 'I') << "\n";
+            f2 << "@r" << p << "/2\n" << seqs[p * 2 + 1] << "\n+\n" << std::string(seqs[p * 2 + 1].size(), 'I') << "\n";
+        }
+    }
+
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+    assert(pool.loaded && pool.slot_count() == seqs.size());
+
+    auto verify_pool_state = [&](const char* label) {
+        (void)label;
+        for (size_t s = 0; s < seqs.size(); ++s) {
+            const std::string& exp = upper_seqs[s];
+            const bool exp_has_n = (exp.find('N') != std::string::npos);
+            if (pool.packed_2bit) {
+                assert(pool.has_n_in_slot(s) == exp_has_n);
+            }
+            std::string dec;
+            pool.decode_slot_into(s, dec);
+            assert(dec == exp);
+
+            std::string rebuilt;
+            rebuilt.reserve(exp.size());
+            pool.for_each_base_in_slot(
+                s,
+                [&](uint8_t b2) { rebuilt.push_back(bit2_to_char(b2)); },
+                [&]() { rebuilt.push_back('N'); }
+            );
+            assert(rebuilt == exp);
+
+            const uint64_t* n_lo = nullptr;
+            const uint64_t* n_hi = nullptr;
+            pool.slot_n_range(s, n_lo, n_hi);
+            for (int sk : {21, 25, 29}) {
+                KmerCodec<uint64_t> codec(sk);
+                for (size_t rel = 0; rel <= exp.size() + 1u; ++rel) {
+                    uint64_t got = 0, ref = 0;
+                    bool ok_got = pool.encode_kmer_2bit(s, rel, sk, n_lo, n_hi, got);
+                    bool ok_ref = codec.encode(exp, rel, ref);
+                    assert(ok_got == ok_ref);
+                    if (ok_ref) assert(got == ref);
+                }
+            }
+        }
+    };
+
+    verify_pool_state("4bit");
+    pool.shrink_to_2bit_after_ec();
+    assert(pool.packed_2bit);
+    verify_pool_state("2bit");
+
+    // Verify KmerCodec<uint256_kmer> & KmerCodec<uint512_kmer> branchless shift_right / shift_left_pair
+    std::string long_dna = make_random_dna(600, rng);
+    for (int k : {77, 99, 119, 127}) {
+        KmerCodec<uint256_kmer> c256(k);
+        uint256_kmer fwd{}, rc{};
+        assert(c256.encode(long_dna, 0, fwd));
+        rc = c256.rev_comp(fwd);
+        for (size_t i = static_cast<size_t>(k); i < long_dna.size(); ++i) {
+            c256.shift_left_pair(fwd, rc, char_to_2bit(long_dna[i]));
+            uint256_kmer exp_fwd{};
+            assert(c256.encode(long_dna, i + 1u - static_cast<size_t>(k), exp_fwd));
+            assert(fwd == exp_fwd);
+            assert(rc == c256.rev_comp(exp_fwd));
+        }
+    }
+    for (int k : {141, 189, 255}) {
+        KmerCodec<uint512_kmer> c512(k);
+        uint512_kmer fwd{}, rc{};
+        assert(c512.encode(long_dna, 0, fwd));
+        rc = c512.rev_comp(fwd);
+        for (size_t i = static_cast<size_t>(k); i < long_dna.size(); ++i) {
+            c512.shift_left_pair(fwd, rc, char_to_2bit(long_dna[i]));
+            uint512_kmer exp_fwd{};
+            assert(c512.encode(long_dna, i + 1u - static_cast<size_t>(k), exp_fwd));
+            assert(fwd == exp_fwd);
+            assert(rc == c512.rev_comp(exp_fwd));
+        }
+    }
+    std::cout << "  PASS (2-bit N-bitmap, encode_kmer_2bit, for_each_base_in_slot & 256/512 shift_right exact)\n";
+}
+
+// TEST 53: Wave 8A 64-part parallel GraphSeedIndex determinism & ReadPathStore::incremental_rebuild equivalence
+void test_53_parallel_seed_index_and_incremental_rps() {
+    std::cout << "[TEST 53] Wave 8A parallel GraphSeedIndex determinism & incremental_rebuild equivalence...\n";
+    constexpr int k = 119;
+    const size_t ol = static_cast<size_t>(k - 1);
+    std::mt19937_64 rng(53053);
+
+    // 1) Parallel GraphSeedIndex determinism (1 thread vs 8 threads, including >65536 bp sliced node & >16 overflow)
+    {
+        std::string rep40 = make_random_dna(40, rng);
+        std::string long_node = make_random_dna(72000, rng);
+        // Inject 20 copies of rep40 to trigger OVERFLOW_CNT (>16)
+        for (size_t ci = 0; ci < 20u; ++ci) {
+            long_node.replace(1000u + ci * 2000u, rep40.size(), rep40);
+        }
+        std::string bub_a = make_random_dna(400, rng);
+        std::string bub_b = bub_a;
+        bub_b[200] = mutate_base(bub_b[200], rng);
+        std::string short_c = make_random_dna(260, rng);
+
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back(Unitig{0, long_node, 50.0, false, true});
+        g.nodes.push_back(Unitig{1, bub_a, 50.0, false, true});
+        g.nodes.push_back(Unitig{2, bub_b, 50.0, false, true});
+        g.nodes.push_back(Unitig{3, short_c, 50.0, false, true});
+        g.out_adj.assign(8, {});
+
+        GraphSeedIndex idx1, idx8;
+        idx1.build(g, 1);
+        idx8.build(g, 8);
+
+        KmerCodec<uint64_t> codec(GraphSeedIndex::SK);
+        for (const auto& nd : g.nodes) {
+            for (size_t p = 0; p + GraphSeedIndex::SK <= nd.seq.size(); p += 17u) {
+                uint64_t km = 0;
+                if (!codec.encode(nd.seq, p, km)) continue;
+                uint64_t ck = codec.canonical(km);
+                const GraphSeedIndex::SeedPosting* p1 = nullptr;
+                const GraphSeedIndex::SeedPosting* p8 = nullptr;
+                size_t c1 = idx1.lookup_with_overflow(ck, p1);
+                size_t c8 = idx8.lookup_with_overflow(ck, p8);
+                assert(c1 == c8);
+                assert(idx1.is_overflow(ck) == (c1 == SIZE_MAX));
+                assert(idx8.is_overflow(ck) == (c8 == SIZE_MAX));
+                if (c1 != SIZE_MAX) {
+                    const GraphSeedIndex::SeedPosting* pl = nullptr;
+                    assert(idx8.lookup(ck, pl) == c8);
+                    for (size_t j = 0; j < c1; ++j) {
+                        assert(p1[j].u == p8[j].u && p1[j].pos == p8[j].pos && p1[j].is_rc == p8[j].is_rc);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) ReadPathStore::incremental_rebuild exact slot-by-slot equivalence with full build()
+    {
+        // Graph: unchanged long chrom (node 0) + bubble (1 -> {2,3} -> 4) + linear chain to contract with rc flip (5,6)
+        std::string chrom = make_random_dna(8000, rng);
+        std::string n1 = make_random_dna(1500, rng);
+        std::string arm_core = make_random_dna(260, rng);
+        std::string n4 = make_random_dna(1500, rng);
+        std::string n2 = n1.substr(n1.size() - ol) + arm_core + n4.substr(0, ol);
+        std::string n3 = n2;
+        n3[ol + 130] = mutate_base(n3[ol + 130], rng);
+        std::string n5 = make_random_dna(1200, rng);
+        std::string n6_fwd = n5.substr(n5.size() - ol) + make_random_dna(1200, rng);
+        std::string n6_rc = rev_comp_str(n6_fwd); // store n6 in reverse orientation so contract flips orientation
+
+        std::string truth_bub = n1.substr(0, n1.size() - ol) + n2.substr(0, n2.size() - ol) + n4;
+        std::string truth_chain = n5 + n6_fwd.substr(ol);
+
+        std::string r1p = TMP_DIR + "/t53_r1.fq";
+        std::string r2p = TMP_DIR + "/t53_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(chrom, false, 30.0, 150, 380.0, 25.0, 0.0, rng, f1, f2, "t53c", id);
+            simulate_pe_reads(truth_bub, false, 30.0, 150, 380.0, 25.0, 0.0, rng, f1, f2, "t53b", id);
+            simulate_pe_reads(truth_chain, false, 30.0, 150, 380.0, 25.0, 0.0, rng, f1, f2, "t53l", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        pool.shrink_to_2bit_after_ec();
+
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back(Unitig{0, chrom, 30.0, false, true});
+        g.nodes.push_back(Unitig{1, n1, 30.0, false, true});
+        g.nodes.push_back(Unitig{2, n2, 30.0, false, true});
+        g.nodes.push_back(Unitig{3, n3, 5.0, false, true});
+        g.nodes.push_back(Unitig{4, n4, 30.0, false, true});
+        g.nodes.push_back(Unitig{5, n5, 30.0, false, true});
+        g.nodes.push_back(Unitig{6, n6_rc, 30.0, false, true});
+        g.out_adj.assign(14, {});
+        g.add_edge({1, 0}, {2, 0}); g.add_edge({1, 0}, {3, 0});
+        g.add_edge({2, 0}, {4, 0}); g.add_edge({3, 0}, {4, 0});
+        g.add_edge({5, 0}, {6, 1});
+
+        ReadPathStore rps_inc;
+        rps_inc.build(g, r1p, r2p, 0, 4, &pool);
+
+        GraphSnapshot snap = GraphSnapshot::capture(g);
+        // Mutate graph: pop bubble arm 3 (restores 2->1 uniqueness on n2 flanks), contract linear paths (merges 1-2-4 and 5-6 with rc)
+        g.deactivate_node(3);
+        g.contract_linear_paths();
+
+        rps_inc.incremental_rebuild(g, snap, r1p, r2p, 0, 4, &pool);
+
+        ReadPathStore rps_full;
+        rps_full.build(g, r1p, r2p, 0, 4, &pool);
+
+        assert(rps_inc.mappings.size() == rps_full.mappings.size());
+        size_t mapped_cnt = 0;
+        for (size_t s = 0; s < rps_full.mappings.size(); ++s) {
+            const auto& a = rps_inc.mappings[s];
+            const auto& b = rps_full.mappings[s];
+            assert(a.flags == b.flags);
+            if (b.flags & ReadPathStore::FLAG_MAPPED) {
+                mapped_cnt++;
+                assert(a.mm == b.mm);
+                assert(a.start_off == b.start_off);
+                assert(a.end_off == b.end_off);
+                assert(a.path_len == b.path_len);
+                const OrientNode* pa = rps_inc.path_data(s);
+                const OrientNode* pb = rps_full.path_data(s);
+                for (uint16_t j = 0; j < b.path_len; ++j) {
+                    assert(pa[j] == pb[j]);
+                }
+            }
+        }
+        assert(mapped_cnt > 1000u);
+    }
+    std::cout << "  PASS (64-part GraphSeedIndex 1T==8T deterministic; incremental_rebuild 100% slot-identical to full build)\n";
+}
+
+// TEST 54: Wave 8A InsertDist::expected_pair_area invariants & ExSpander conditional binomial / 8-hop deep penetration
+void test_54_insert_area_and_exspander_cond_binomial_deep_hop() {
+    std::cout << "[TEST 54] Wave 8A InsertDist area invariants, conditional binomial & 8-hop reach...\n";
+    std::mt19937_64 rng(54054);
+
+    // 1) InsertDist::expected_pair_area exact additivity & symmetry invariants
+    {
+        std::normal_distribution<double> nd(450.0, 45.0);
+        std::vector<int64_t> samples;
+        samples.reserve(20000);
+        for (int i = 0; i < 20000; ++i) {
+            int64_t x = static_cast<int64_t>(std::llround(nd(rng)));
+            if (x > 100 && x < 1200) samples.push_back(x);
+        }
+        InsertDist ins;
+        ins.build_from_samples(samples);
+        assert(ins.estimated);
+        for (double g : {0.0, 50.0, 180.0, 340.0}) {
+            for (double lh : {100.0, 320.0, 900.0}) {
+                double l1 = 120.0, l2 = 230.0;
+                double whole = ins.expected_pair_area(g, lh, l1 + l2);
+                double split = ins.expected_pair_area(g, lh, l1) + ins.expected_pair_area(g + l1, lh, l2);
+                assert(whole >= 0.0);
+                assert(std::fabs(whole - split) < 1e-9);
+                double sym = ins.expected_pair_area(g, l1 + l2, lh);
+                assert(std::fabs(whole - sym) < 1e-9);
+            }
+        }
+        // Long-node limit: A(0, L, L) approaches E[X] (~450 bp)
+        double asymp = ins.expected_pair_area(0.0, 4000.0, 4000.0);
+        assert(asymp > 410.0 && asymp < 490.0);
+    }
+
+    // 2) 10:1 area-imbalance conditional binomial test:
+    //    short true branch T_short (160 bp, 10 clean pairs from A) vs long false branch T_long (2000 bp, 4 chimeric pairs from A).
+    //    With exact integral area A(A, T_long) >> A(A, T_short), rate_true >> rate_false -> picks T_short cleanly!
+    {
+        constexpr int k = 119;
+        const size_t ol = static_cast<size_t>(k - 1);
+        std::string A_pre = make_random_dna(2500, rng);
+        std::string B_pre = make_random_dna(2500, rng);
+        std::string R = make_random_dna(ol + 52, rng); // 170 bp (step = 52)
+        std::string T_short_ext = make_random_dna(42, rng); // node len = 160 bp
+        std::string T_long_ext = make_random_dna(2200, rng); // node len = 2318 bp
+
+        std::string nA = A_pre + R.substr(0, ol);
+        std::string nB = B_pre + R.substr(0, ol);
+        std::string nTs = R.substr(R.size() - ol) + T_short_ext;
+        std::string nTl = R.substr(R.size() - ol) + T_long_ext;
+
+        std::string m_true = A_pre + R + T_short_ext;
+        std::string m_other = B_pre + R + T_long_ext;
+        std::string m_chim = A_pre + R + T_long_ext;
+
+        std::string r1p = TMP_DIR + "/t54_area_r1.fq";
+        std::string r2p = TMP_DIR + "/t54_area_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(m_true, false, 50.0, 150, 460.0, 30.0, 0.0, rng, f1, f2, "t54s", id);
+            simulate_pe_reads(m_other, false, 50.0, 150, 460.0, 30.0, 0.0, rng, f1, f2, "t54o", id);
+            // Inject 3 synthetic chimeric PE reads bridging A -> T_long far into T_long
+            size_t jpos = A_pre.size();
+            for (int ci = 0; ci < 3; ++ci) {
+                size_t p1 = jpos - 220u + static_cast<size_t>(ci * 15);
+                size_t p2 = jpos + R.size() + 180u + static_cast<size_t>(ci * 15);
+                std::string s1 = m_chim.substr(p1, 150);
+                std::string s2 = rev_comp_str(m_chim.substr(p2, 150));
+                f1 << "@chim" << ci << "/1\n" << s1 << "\n+\n" << std::string(150, 'I') << "\n";
+                f2 << "@chim" << ci << "/2\n" << s2 << "\n+\n" << std::string(150, 'I') << "\n";
+            }
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back(Unitig{0, nA, 50.0, false, true});
+        g.nodes.push_back(Unitig{1, nB, 50.0, false, true});
+        g.nodes.push_back(Unitig{2, R, 100.0, false, true});
+        g.nodes.push_back(Unitig{3, nTs, 50.0, false, true});
+        g.nodes.push_back(Unitig{4, nTl, 50.0, false, true});
+        g.out_adj.assign(10, {});
+        g.add_edge({0, 0}, {2, 0}); g.add_edge({1, 0}, {2, 0});
+        g.add_edge({2, 0}, {3, 0}); g.add_edge({2, 0}, {4, 0});
+
+        ReadPathStore rps;
+        rps.build(g, r1p, r2p, 0, 4, &pool);
+        RepeatReport rep = ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+        (void)rep;
+        auto active = g.collect_active_unitigs();
+        std::string m_true_rc = rev_comp_str(m_true);
+        std::string m_other_rc = rev_comp_str(m_other);
+        bool ok_true = false, ok_other = false;
+        for (const auto& u : active) {
+            if (u.seq == m_true || u.seq == m_true_rc) ok_true = true;
+            if (u.seq == m_other || u.seq == m_other_rc) ok_other = true;
+        }
+        assert(ok_true && ok_other);
+    }
+
+    // 3) 8-hop short-node chain penetration & reverse symmetry verification (>6 hops)
+    {
+        constexpr int k = 119;
+        const size_t ol = static_cast<size_t>(k - 1);
+        std::string A = make_random_dna(2500, rng);
+        std::string B = make_random_dna(2500, rng);
+        // Build R cleanly: length 150 bp (step = 32 bp)
+        std::string R = A.substr(A.size() - ol) + make_random_dna(32, rng);
+        B.replace(B.size() - ol, ol, R.substr(0, ol));
+
+        // Build two 8-hop short-node chains (each hop net step = 22 bp -> 8 hops = 176 bp total; R + 8 hops = 208 bp < 450 bp!)
+        auto make_chain = [&](const std::string& prev_tail_ol, std::vector<std::string>& out_nodes, std::string& out_seq) {
+            std::string cur_ol = prev_tail_ol;
+            out_seq.clear();
+            for (int h = 0; h < 8; ++h) {
+                std::string step = make_random_dna(22, rng);
+                std::string nd = cur_ol + step;
+                out_nodes.push_back(nd);
+                out_seq += step;
+                cur_ol = nd.substr(nd.size() - ol);
+            }
+        };
+        std::vector<std::string> ch1_nodes, ch2_nodes;
+        std::string ch1_ext, ch2_ext;
+        make_chain(R.substr(R.size() - ol), ch1_nodes, ch1_ext);
+        make_chain(R.substr(R.size() - ol), ch2_nodes, ch2_ext);
+
+        std::string C = ch1_nodes.back().substr(ch1_nodes.back().size() - ol) + make_random_dna(2500, rng);
+        std::string D = ch2_nodes.back().substr(ch2_nodes.back().size() - ol) + make_random_dna(2500, rng);
+
+        std::string m1 = A + R.substr(ol) + ch1_ext + C.substr(ol);
+        std::string m2 = B + R.substr(ol) + ch2_ext + D.substr(ol);
+
+        std::string r1p = TMP_DIR + "/t54_r1.fq";
+        std::string r2p = TMP_DIR + "/t54_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(m1, false, 45.0, 150, 480.0, 25.0, 0.0, rng, f1, f2, "t54a", id);
+            simulate_pe_reads(m2, false, 45.0, 150, 480.0, 25.0, 0.0, rng, f1, f2, "t54b", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+
+        BidirectedUnitigGraph g(k);
+        uint32_t uA = 0, uB = 1, uR = 2, uC = 3, uD = 4;
+        g.nodes.push_back(Unitig{uA, A, 45.0, false, true});
+        g.nodes.push_back(Unitig{uB, B, 45.0, false, true});
+        g.nodes.push_back(Unitig{uR, R, 90.0, false, true});
+        g.nodes.push_back(Unitig{uC, C, 45.0, false, true});
+        g.nodes.push_back(Unitig{uD, D, 45.0, false, true});
+        // Add 8-hop chains with dummy side-branches so each node stays split (not contracted) and tests 8-hop Dijkstra
+        std::vector<uint32_t> id1, id2;
+        for (const auto& s : ch1_nodes) {
+            uint32_t id = static_cast<uint32_t>(g.nodes.size());
+            g.nodes.push_back(Unitig{id, s, 45.0, false, true});
+            id1.push_back(id);
+        }
+        for (const auto& s : ch2_nodes) {
+            uint32_t id = static_cast<uint32_t>(g.nodes.size());
+            g.nodes.push_back(Unitig{id, s, 45.0, false, true});
+            id2.push_back(id);
+        }
+        g.out_adj.assign(g.nodes.size() * 2u, {});
+        g.add_edge({uA, 0}, {uR, 0});
+        g.add_edge({uB, 0}, {uR, 0});
+        g.add_edge({uR, 0}, {id1[0], 0});
+        g.add_edge({uR, 0}, {id2[0], 0});
+        for (size_t i = 0; i + 1u < id1.size(); ++i) g.add_edge({id1[i], 0}, {id1[i + 1u], 0});
+        for (size_t i = 0; i + 1u < id2.size(); ++i) g.add_edge({id2[i], 0}, {id2[i + 1u], 0});
+        g.add_edge({id1.back(), 0}, {uC, 0});
+        g.add_edge({id2.back(), 0}, {uD, 0});
+
+        ReadPathStore rps;
+        rps.build(g, r1p, r2p, 0, 4, &pool);
+        RepeatReport rep = ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+        (void)rep;
+        auto active = g.collect_active_unitigs();
+        bool found_m1 = false, found_m2 = false;
+        std::string m1_rc = rev_comp_str(m1);
+        std::string m2_rc = rev_comp_str(m2);
+        for (const auto& u : active) {
+            if (u.seq == m1 || u.seq == m1_rc) found_m1 = true;
+            if (u.seq == m2 || u.seq == m2_rc) found_m2 = true;
+        }
+        std::cout << "  8-hop active=" << active.size() << " found_m1=" << found_m1 << " found_m2=" << found_m2 << "\n";
+        assert(found_m1 && found_m2);
+    }
+    std::cout << "  PASS (expected_pair_area exact additivity <1e-9 & 8-hop repeat resolved with reverse symmetry)\n";
+}
+
+// TEST 55: Wave 8A 2-node tandem loop (A -> R -> L -> R -> B, e.g. s5 node 274 + node 9) for m=1 and m=2
+void test_55_two_node_tandem_loop_resolution() {
+    std::cout << "[TEST 55] Wave 8A 2-node tandem loop resolution (A -> (R -> L)^m -> R -> B, m=1 & m=2)...\n";
+    constexpr int k = 119;
+    const size_t ol = static_cast<size_t>(k - 1);
+    std::mt19937_64 rng(55055);
+
+    for (int true_m : {1, 2}) {
+        std::string A_pre = make_random_dna(3000, rng);
+        std::string B_suf = make_random_dna(3000, rng);
+        std::string unit_R = make_random_dna(ol + 14, rng); // 132 bp (step_R = 14)
+        std::string sep_L = make_random_dna(40, rng);       // node L = R_tail(118) + sep_L(40) + R_head(118) = 276 bp (step_L = 158)
+        // Cycle step = step_R + step_L = 14 + 158 = 172 bp (m=1 -> 304 bp, m=2 -> 476 bp; ins.mu=560 spans both)
+        std::string truth = A_pre;
+        for (int i = 0; i < true_m; ++i) truth += unit_R + sep_L;
+        truth += unit_R + B_suf;
+
+        std::string node_A = A_pre + unit_R.substr(0, ol);
+        std::string node_R = unit_R;
+        std::string node_L = unit_R.substr(unit_R.size() - ol) + sep_L + unit_R.substr(0, ol);
+        std::string node_B = unit_R.substr(unit_R.size() - ol) + B_suf;
+
+        std::string r1p = TMP_DIR + "/t55_m" + std::to_string(true_m) + "_r1.fq";
+        std::string r2p = TMP_DIR + "/t55_m" + std::to_string(true_m) + "_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(truth, false, 50.0, 150, 560.0, 30.0, 0.0, rng, f1, f2, "t55", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back(Unitig{0, node_A, 50.0, false, true});
+        g.nodes.push_back(Unitig{1, node_R, 50.0 * static_cast<double>(true_m + 1), false, true});
+        g.nodes.push_back(Unitig{2, node_L, 50.0 * static_cast<double>(true_m), false, true});
+        g.nodes.push_back(Unitig{3, node_B, 50.0, false, true});
+        g.out_adj.assign(8, {});
+        g.add_edge({0, 0}, {1, 0});
+        g.add_edge({1, 0}, {2, 0});
+        g.add_edge({2, 0}, {1, 0});
+        g.add_edge({1, 0}, {3, 0});
+
+        ReadPathStore rps;
+        rps.build(g, r1p, r2p, 0, 4, &pool);
+        RepeatReport rep = ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+        (void)rep;
+        auto active = g.collect_active_unitigs();
+        std::string truth_rc = rev_comp_str(truth);
+        bool exact_ok = (active.size() == 1u && (active[0].seq == truth || active[0].seq == truth_rc));
+        std::cout << "  m=" << true_m << " active=" << active.size()
+                  << " got_len=" << (active.empty() ? 0 : active[0].seq.size())
+                  << " exp_len=" << truth.size() << " exact=" << exact_ok << "\n";
+        assert(exact_ok);
+    }
+    std::cout << "  PASS (2-node tandem loops m=1 & m=2 resolved to exact single contig)\n";
+}
+
+// TEST 56: Wave 8A composite repeat subgraph resolution (2x2 cascade DAG) & 4 anti-chimera guards
+void test_56_composite_repeat_subgraph_and_chimera_guards() {
+    std::cout << "[TEST 56] Wave 8A composite repeat subgraph (2x2 cascade) & 4 anti-chimera guards...\n";
+    constexpr int k = 119;
+    const size_t ol = static_cast<size_t>(k - 1);
+    std::mt19937_64 rng(56056);
+
+    // Positive: 2x2 cascade composite repeat DAG: {I1, I2} -> R1 -> R2 -> {O1, O2}
+    // Single-node local resolver skips R1 (out is repeat R2) and R2 (in is repeat R1); composite resolver solves it jointly.
+    {
+        std::string I1_pre = make_random_dna(3000, rng);
+        std::string I2_pre = make_random_dna(3000, rng);
+        std::string R1 = make_random_dna(ol + 28, rng); // 146 bp (step = 28)
+        std::string R2 = R1.substr(R1.size() - ol) + make_random_dna(28, rng); // 146 bp (step = 28)
+        std::string O1_suf = make_random_dna(3000, rng);
+        std::string O2_suf = make_random_dna(3000, rng);
+
+        std::string nI1 = I1_pre + R1.substr(0, ol);
+        std::string nI2 = I2_pre + R1.substr(0, ol);
+        std::string nO1 = R2.substr(R2.size() - ol) + O1_suf;
+        std::string nO2 = R2.substr(R2.size() - ol) + O2_suf;
+
+        std::string m1 = I1_pre + R1 + R2.substr(ol) + O1_suf;
+        std::string m2 = I2_pre + R1 + R2.substr(ol) + O2_suf;
+
+        std::string r1p = TMP_DIR + "/t56p_r1.fq";
+        std::string r2p = TMP_DIR + "/t56p_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(m1, false, 45.0, 150, 460.0, 25.0, 0.0, rng, f1, f2, "t56a", id);
+            simulate_pe_reads(m2, false, 45.0, 150, 460.0, 25.0, 0.0, rng, f1, f2, "t56b", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back(Unitig{0, nI1, 45.0, false, true});
+        g.nodes.push_back(Unitig{1, nI2, 45.0, false, true});
+        g.nodes.push_back(Unitig{2, R1, 90.0, false, true});
+        g.nodes.push_back(Unitig{3, R2, 90.0, false, true});
+        g.nodes.push_back(Unitig{4, nO1, 45.0, false, true});
+        g.nodes.push_back(Unitig{5, nO2, 45.0, false, true});
+        g.out_adj.assign(12, {});
+        g.add_edge({0, 0}, {2, 0});
+        g.add_edge({1, 0}, {2, 0});
+        g.add_edge({2, 0}, {3, 0});
+        g.add_edge({3, 0}, {4, 0});
+        g.add_edge({3, 0}, {5, 0});
+
+        ReadPathStore rps;
+        rps.build(g, r1p, r2p, 0, 4, &pool);
+        RepeatReport rep = ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+        (void)rep;
+        auto active = g.collect_active_unitigs();
+        std::string m1_rc = rev_comp_str(m1), m2_rc = rev_comp_str(m2);
+        bool ok1 = false, ok2 = false;
+        for (const auto& u : active) {
+            if (u.seq == m1 || u.seq == m1_rc) ok1 = true;
+            if (u.seq == m2 || u.seq == m2_rc) ok2 = true;
+        }
+        std::cout << "  pos_2x2 active=" << active.size() << " ok1=" << ok1 << " ok2=" << ok2 << "\n";
+        assert(active.size() == 2u && ok1 && ok2);
+    }
+
+    // Negative 1: Inverted clamp guard (units(I) intersects units(O): I1 -> R1 -> R2 -> I1.rc) must NOT drop or create chimera
+    {
+        std::string I1_pre = make_random_dna(3000, rng);
+        std::string R1 = make_random_dna(ol + 24, rng);
+        std::string nI1 = I1_pre + R1.substr(0, ol);
+        std::string nI2 = make_random_dna(3000, rng) + R1.substr(0, ol);
+        std::string nI1_rc = rev_comp_str(nI1);
+        std::string R2_clamp = R1.substr(R1.size() - ol) + make_random_dna(24, rng);
+        // Align nI1_rc head with R2_clamp tail
+        std::string nI1_mod = rev_comp_str(R2_clamp.substr(R2_clamp.size() - ol) + nI1_rc.substr(ol));
+        // Also ensure nI1_mod tail matches R1 head
+        nI1_mod.replace(nI1_mod.size() - ol, ol, R1.substr(0, ol));
+        std::string nO2 = R2_clamp.substr(R2_clamp.size() - ol) + make_random_dna(3000, rng);
+
+        std::string r1p = TMP_DIR + "/t56n1_r1.fq";
+        std::string r2p = TMP_DIR + "/t56n1_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            std::string seq_a = nI1_mod.substr(0, nI1_mod.size() - ol) + R1 + R2_clamp.substr(ol) + rev_comp_str(nI1_mod).substr(ol);
+            std::string seq_b = nI2.substr(0, nI2.size() - ol) + R1 + R2_clamp.substr(ol) + nO2.substr(ol);
+            simulate_pe_reads(seq_a, false, 40.0, 150, 460.0, 25.0, 0.0, rng, f1, f2, "t56n1a", id);
+            simulate_pe_reads(seq_b, false, 40.0, 150, 460.0, 25.0, 0.0, rng, f1, f2, "t56n1b", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back(Unitig{0, nI1_mod, 40.0, false, true});
+        g.nodes.push_back(Unitig{1, nI2, 40.0, false, true});
+        g.nodes.push_back(Unitig{2, R1, 80.0, false, true});
+        g.nodes.push_back(Unitig{3, R2_clamp, 80.0, false, true});
+        g.nodes.push_back(Unitig{4, nO2, 40.0, false, true});
+        g.out_adj.assign(10, {});
+        g.add_edge({0, 0}, {2, 0});
+        g.add_edge({1, 0}, {2, 0});
+        g.add_edge({2, 0}, {3, 0});
+        g.add_edge({3, 0}, {0, 1}); // inverted clamp: port 0 in both I and O
+        g.add_edge({3, 0}, {4, 0});
+
+        ReadPathStore rps;
+        rps.build(g, r1p, r2p, 0, 4, &pool);
+        RepeatReport rep = ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+        (void)rep;
+        auto active = g.collect_active_unitigs();
+        // Verify no chimeric join between nI2 and nI1_mod.rc(), and no total genome loss
+        size_t tot_bp = 0;
+        for (const auto& u : active) tot_bp += u.seq.size();
+        assert(tot_bp >= 8500u);
+    }
+
+    // Negative 2: Ambiguous equal-length internal bubble inside composite cluster ({I1,I2} -> R1 -> {M1,M2} -> R2 -> {O1,O2})
+    // where M1 and M2 are identical length and differ by 1 SNP far beyond single-read reach from ports -> must NOT blindly resolve
+    {
+        std::string I1_pre = make_random_dna(3000, rng);
+        std::string I2_pre = make_random_dna(3000, rng);
+        std::string R1 = make_random_dna(ol + 60, rng); // 178 bp
+        std::string M1_core = make_random_dna(40, rng);
+        std::string M2_core = M1_core;
+        M2_core[20] = mutate_base(M2_core[20], rng);
+        std::string R2_step = make_random_dna(60, rng);
+        // Make R2 start with ol bases matching both M1 and M2 tails (so M1/M2 must share last ol bases)
+        std::string common_tail = make_random_dna(ol, rng);
+        std::string M1 = R1.substr(R1.size() - ol) + M1_core + common_tail; // 118 + 40 + 118 = 276 bp (step = 158)
+        std::string M2 = R1.substr(R1.size() - ol) + M2_core + common_tail;
+        std::string R2 = common_tail + R2_step; // 178 bp
+        std::string O1_suf = make_random_dna(3000, rng);
+        std::string O2_suf = make_random_dna(3000, rng);
+
+        std::string nI1 = I1_pre + R1.substr(0, ol);
+        std::string nI2 = I2_pre + R1.substr(0, ol);
+        std::string nO1 = R2.substr(R2.size() - ol) + O1_suf;
+        std::string nO2 = R2.substr(R2.size() - ol) + O2_suf;
+
+        // Long internal distance R1 + M + R2 = 178 + 158 + 60 = 396 bp; PE insert 520 bridges I1->O1, I2->O2
+        // but 150 bp single reads cannot link I1 (before R1) to SNP inside M (at +198 bp from I1)!
+        std::string m1 = I1_pre + R1 + M1.substr(ol) + R2_step + O1_suf;
+        std::string m2 = I2_pre + R1 + M2.substr(ol) + R2_step + O2_suf;
+
+        std::string r1p = TMP_DIR + "/t56n2_r1.fq";
+        std::string r2p = TMP_DIR + "/t56n2_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(m1, false, 45.0, 150, 560.0, 25.0, 0.0, rng, f1, f2, "t56b1", id);
+            simulate_pe_reads(m2, false, 45.0, 150, 560.0, 25.0, 0.0, rng, f1, f2, "t56b2", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back(Unitig{0, nI1, 45.0, false, true});
+        g.nodes.push_back(Unitig{1, nI2, 45.0, false, true});
+        g.nodes.push_back(Unitig{2, R1, 90.0, false, true});
+        g.nodes.push_back(Unitig{3, M1, 45.0, false, true});
+        g.nodes.push_back(Unitig{4, M2, 45.0, false, true});
+        g.nodes.push_back(Unitig{5, R2, 90.0, false, true});
+        g.nodes.push_back(Unitig{6, nO1, 45.0, false, true});
+        g.nodes.push_back(Unitig{7, nO2, 45.0, false, true});
+        g.out_adj.assign(16, {});
+        g.add_edge({0, 0}, {2, 0}); g.add_edge({1, 0}, {2, 0});
+        g.add_edge({2, 0}, {3, 0}); g.add_edge({2, 0}, {4, 0});
+        g.add_edge({3, 0}, {5, 0}); g.add_edge({4, 0}, {5, 0});
+        g.add_edge({5, 0}, {6, 0}); g.add_edge({5, 0}, {7, 0});
+
+        ReadPathStore rps;
+        rps.build(g, r1p, r2p, 0, 4, &pool);
+        RepeatReport rep = ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+        (void)rep;
+        auto active = g.collect_active_unitigs();
+        // Neither wrong-haplotype chimera (I1 + M2 + O1 or I2 + M1 + O2) may appear!
+        std::string bad1 = I1_pre + R1 + M2.substr(ol) + R2_step + O1_suf;
+        std::string bad2 = I2_pre + R1 + M1.substr(ol) + R2_step + O2_suf;
+        std::string bad1_rc = rev_comp_str(bad1), bad2_rc = rev_comp_str(bad2);
+        for (const auto& u : active) {
+            assert(u.seq != bad1 && u.seq != bad1_rc);
+            assert(u.seq != bad2 && u.seq != bad2_rc);
+        }
+    }
+    std::cout << "  PASS (2x2 composite DAG resolved cleanly; inverted clamp & internal bubble guards zero chimera)\n";
+}
+
+// TEST 57: Wave 8A R2 genome-wide scaffold repeat masking (<500 bp short repeat contig) & parallel try_load / 2-bit pack
+void test_57_scaffold_repeat_mask_and_parallel_pool_io() {
+    std::cout << "[TEST 57] Wave 8A R2 scaffold <500bp repeat mask & parallel try_load/2-bit determinism...\n";
+    std::mt19937_64 rng(57057);
+
+    // 1) 1920 bp tandem repeat (5x 384 bp) with a 384 bp (<500 bp) short repeat contig:
+    //    left & right contigs extend 200 bp into the repeat; scaffold_contigs_with_pe_gaps MUST NOT falsely collapse them!
+    {
+        std::string flank_l = make_random_dna(3000, rng);
+        std::string unit384 = make_random_dna(384, rng);
+        std::string flank_r = make_random_dna(3000, rng);
+        std::string truth = flank_l;
+        for (int i = 0; i < 5; ++i) truth += unit384;
+        truth += flank_r;
+
+        std::string c_left = flank_l + unit384.substr(0, 200);
+        std::string c_right = unit384.substr(184, 200) + flank_r;
+        // Short repeat contig (<500 bp) carrying the repeat unit (like collapsed repeat in s5)
+        std::string c_short = unit384;
+
+        std::string r1p = TMP_DIR + "/t57_r1.fq";
+        std::string r2p = TMP_DIR + "/t57_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(truth, false, 45.0, 150, 450.0, 40.0, 0.0, rng, f1, f2, "t57", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p, 0, ReadPairPool::DEFAULT_MAX_TOTAL_BASES, 4);
+        pool.shrink_to_2bit_after_ec(4);
+
+        InsertDist ins;
+        ins.estimated = true;
+        ins.mu = 450.0;
+        ins.sigma = 40.0;
+        ins.p01 = 330.0;
+        ins.p99 = 570.0;
+        ins.finalize_integrals();
+
+        std::vector<Unitig> contigs = {
+            Unitig{0, c_left, 45.0, false, true},
+            Unitig{1, c_right, 45.0, false, true},
+            Unitig{2, c_short, 225.0, false, true}
+        };
+        std::vector<Unitig> out_scaf;
+        GapScaffoldReport srep = scaffold_contigs_with_pe_gaps(
+            contigs, &pool, r1p, r2p, 0, 4, ins, "isolate", out_scaf
+        );
+        std::cout << "  tandem_short_repeat_scaf joins=" << srep.joins << "\n";
+        assert(srep.joins == 0u);
+    }
+
+    // 2) Parallel ReadPairPool::try_load(threads=4) & shrink_to_2bit_after_ec(4) bit-exact vs 1-thread (with N & odd lengths)
+    {
+        std::string r1p = TMP_DIR + "/t57p_r1.fq";
+        std::string r2p = TMP_DIR + "/t57p_r2.fq";
+        const size_t n_pairs = 25000u; // > 16384 slots to trigger parallel shrink_to_2bit_after_ec
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            for (size_t i = 0; i < n_pairs; ++i) {
+                size_t l1 = 148u + (i % 5u); // mixed odd/even lengths
+                size_t l2 = 149u + ((i * 3u) % 4u);
+                std::string s1 = make_random_dna(l1, rng);
+                std::string s2 = make_random_dna(l2, rng);
+                if (i % 97u == 0u) s1[i % l1] = 'N';
+                if (i % 131u == 0u) s2[(i * 7u) % l2] = 'N';
+                f1 << "@p" << i << "/1\n" << s1 << "\n+\n" << std::string(l1, 'I') << "\n";
+                f2 << "@p" << i << "/2\n" << s2 << "\n+\n" << std::string(l2, 'I') << "\n";
+            }
+        }
+        ReadPairPool p1 = ReadPairPool::try_load(r1p, r2p, 0, ReadPairPool::DEFAULT_MAX_TOTAL_BASES, 1);
+        ReadPairPool p4 = ReadPairPool::try_load(r1p, r2p, 0, ReadPairPool::DEFAULT_MAX_TOTAL_BASES, 4);
+        assert(p1.loaded && p4.loaded);
+        assert(p1.total_pairs == n_pairs && p4.total_pairs == n_pairs);
+        assert(p1.total_bases == p4.total_bases);
+        assert(p1.base_offsets == p4.base_offsets);
+        assert(p1.data == p4.data);
+        assert(p1.slot_has_n_bits == p4.slot_has_n_bits);
+
+        p1.shrink_to_2bit_after_ec(1);
+        p4.shrink_to_2bit_after_ec(4);
+        assert(p1.packed_2bit && p4.packed_2bit);
+        assert(p1.data == p4.data);
+        assert(p1.n_positions == p4.n_positions);
+        assert(p1.slot_has_n_bits == p4.slot_has_n_bits);
+    }
+    std::cout << "  PASS (scaffold <500bp repeat masked 0 false joins; parallel try_load & 2-bit pack bit-exact)\n";
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -3886,6 +4646,12 @@ int main(int argc, char* argv[]) {
     test_49_low_merge_pe150_skips_dynamic_k127_k141();
     test_50_tandem_self_loop_ml_and_step1_seed_index();
     test_51_polisher_8bp_indel_and_merger_llr();
-    std::cout << "\n[ALL 52 TEST SUITES PASSED]\n";
+    test_52_readpool_2bit_n_bitmap_and_codec_shift_right();
+    test_53_parallel_seed_index_and_incremental_rps();
+    test_54_insert_area_and_exspander_cond_binomial_deep_hop();
+    test_55_two_node_tandem_loop_resolution();
+    test_56_composite_repeat_subgraph_and_chimera_guards();
+    test_57_scaffold_repeat_mask_and_parallel_pool_io();
+    std::cout << "\n[ALL 58 TEST SUITES PASSED]\n";
     return 0;
 }

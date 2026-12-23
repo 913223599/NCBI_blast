@@ -10,9 +10,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <omp.h>
@@ -356,6 +359,140 @@ inline bool terminal_mm_explained_by_indel(
     return false;
 }
 
+inline bool terminal_mm_explained_by_indel_2bit(
+    const uint8_t* c2,
+    size_t clen,
+    const uint8_t* q2,
+    size_t rlen,
+    size_t s0,
+    bool near_left,
+    bool near_right
+) noexcept {
+    constexpr int MAX_INDEL = 10;
+    if (rlen < 20u) return false;
+    for (int delta = -MAX_INDEL; delta <= MAX_INDEL; ++delta) {
+        if (delta == 0) continue;
+        const size_t del_len = (delta > 0) ? static_cast<size_t>(delta) : 0u;
+        const size_t ins_len = (delta < 0) ? static_cast<size_t>(-delta) : 0u;
+        if (near_right && s0 + rlen + del_len >= ins_len && (s0 + rlen + del_len - ins_len) <= clen) {
+            const size_t r_end = s0 + rlen + del_len - ins_len;
+            bool ok = true;
+            for (size_t t = 0; t < 5u; ++t) {
+                if (q2[rlen - 1u - t] != c2[r_end - 1u - t]) { ok = false; break; }
+            }
+            if (ok) return true;
+        }
+        if (near_left) {
+            const int64_t ns0 = static_cast<int64_t>(s0) + static_cast<int64_t>(ins_len) - static_cast<int64_t>(del_len);
+            if (ns0 >= 0 && static_cast<size_t>(ns0) + 5u <= clen) {
+                bool ok = true;
+                for (size_t t = 0; t < 5u; ++t) {
+                    if (q2[t] != c2[static_cast<size_t>(ns0) + t]) { ok = false; break; }
+                }
+                if (ok) return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Extract an oriented 2-bit base buffer directly from ReadPairPool (reverse complement uses b ^ 3).
+// Returns false if any N/invalid base is encountered (in 4-bit mode; 2-bit slots are pre-filtered via has_n_in_slot).
+inline bool extract_slot_2bit_oriented(
+    const ReadPairPool& pool,
+    size_t slot,
+    bool fwd,
+    std::vector<uint8_t>& q2buf
+) {
+    const uint64_t b0 = pool.base_offsets[slot];
+    const uint64_t b1 = pool.base_offsets[slot + 1u];
+    const size_t rlen = static_cast<size_t>(b1 - b0);
+    q2buf.resize(rlen);
+    const uint8_t* pdata = pool.data.data();
+    uint8_t* out = q2buf.data();
+
+    if (pool.packed_2bit) {
+        size_t i = 0u;
+        if (fwd) {
+            while (i < rlen && (((b0 + i) & 3ULL) != 0ULL)) {
+                const uint64_t bp = b0 + i;
+                const uint8_t shift = static_cast<uint8_t>((3u - (bp & 3ULL)) * 2u);
+                out[i] = static_cast<uint8_t>((pdata[static_cast<size_t>(bp >> 2)] >> shift) & 0x03u);
+                ++i;
+            }
+            while (i + 4u <= rlen) {
+                const uint8_t byte = pdata[static_cast<size_t>((b0 + i) >> 2)];
+                out[i]      = static_cast<uint8_t>((byte >> 6) & 0x03u);
+                out[i + 1u] = static_cast<uint8_t>((byte >> 4) & 0x03u);
+                out[i + 2u] = static_cast<uint8_t>((byte >> 2) & 0x03u);
+                out[i + 3u] = static_cast<uint8_t>(byte & 0x03u);
+                i += 4u;
+            }
+            while (i < rlen) {
+                const uint64_t bp = b0 + i;
+                const uint8_t shift = static_cast<uint8_t>((3u - (bp & 3ULL)) * 2u);
+                out[i] = static_cast<uint8_t>((pdata[static_cast<size_t>(bp >> 2)] >> shift) & 0x03u);
+                ++i;
+            }
+        } else {
+            while (i < rlen && (((b0 + i) & 3ULL) != 0ULL)) {
+                const uint64_t bp = b0 + i;
+                const uint8_t shift = static_cast<uint8_t>((3u - (bp & 3ULL)) * 2u);
+                out[rlen - 1u - i] = static_cast<uint8_t>(((pdata[static_cast<size_t>(bp >> 2)] >> shift) & 0x03u) ^ 0x03u);
+                ++i;
+            }
+            while (i + 4u <= rlen) {
+                const uint8_t byte = pdata[static_cast<size_t>((b0 + i) >> 2)];
+                const size_t dst = rlen - 1u - i;
+                out[dst]      = static_cast<uint8_t>(((byte >> 6) & 0x03u) ^ 0x03u);
+                out[dst - 1u] = static_cast<uint8_t>(((byte >> 4) & 0x03u) ^ 0x03u);
+                out[dst - 2u] = static_cast<uint8_t>(((byte >> 2) & 0x03u) ^ 0x03u);
+                out[dst - 3u] = static_cast<uint8_t>((byte & 0x03u) ^ 0x03u);
+                i += 4u;
+            }
+            while (i < rlen) {
+                const uint64_t bp = b0 + i;
+                const uint8_t shift = static_cast<uint8_t>((3u - (bp & 3ULL)) * 2u);
+                out[rlen - 1u - i] = static_cast<uint8_t>(((pdata[static_cast<size_t>(bp >> 2)] >> shift) & 0x03u) ^ 0x03u);
+                ++i;
+            }
+        }
+        return true;
+    }
+
+    if (fwd) {
+        for (size_t i = 0; i < rlen; ++i) {
+            const uint64_t bp = b0 + i;
+            const uint8_t byte = pdata[static_cast<size_t>(bp >> 1)];
+            const uint8_t nib = (bp & 1ULL) ? static_cast<uint8_t>(byte & 0x0Fu) : static_cast<uint8_t>(byte >> 4);
+            const uint8_t b2 = BIT4_TO_2BIT_LUT[nib];
+            if (b2 > 3u) return false;
+            out[i] = b2;
+        }
+    } else {
+        for (size_t i = 0; i < rlen; ++i) {
+            const uint64_t bp = b0 + i;
+            const uint8_t byte = pdata[static_cast<size_t>(bp >> 1)];
+            const uint8_t nib = (bp & 1ULL) ? static_cast<uint8_t>(byte & 0x0Fu) : static_cast<uint8_t>(byte >> 4);
+            const uint8_t b2 = BIT4_TO_2BIT_LUT[nib];
+            if (b2 > 3u) return false;
+            out[rlen - 1u - i] = static_cast<uint8_t>(b2 ^ 0x03u);
+        }
+    }
+    return true;
+}
+
+template <typename ValType>
+inline FlatRobinHoodMap<uint64_t, ValType> make_polisher_part(size_t) {
+    return FlatRobinHoodMap<uint64_t, ValType>(64u, 0.72f);
+}
+
+template <typename ValType, size_t... Is>
+inline std::array<FlatRobinHoodMap<uint64_t, ValType>, 64>
+make_polisher_parts_impl(std::index_sequence<Is...>) {
+    return {{make_polisher_part<ValType>(Is)...}};
+}
+
 } // namespace detail_polisher
 
 class ContigPolisher {
@@ -377,6 +514,8 @@ public:
         // 收集活跃且长度 >= 200 bp 的 contig，按总碱基 <= 64 Mbp 分批以控制内存峰值
         constexpr size_t MAX_BATCH_BASES = 64000000ULL;
         constexpr size_t MIN_CONTIG_LEN = 200u;
+        constexpr int NUM_PARTS = 64;
+        constexpr size_t CHUNK_BP = 65536u;
 
         std::vector<size_t> active_idxs;
         active_idxs.reserve(contigs.size());
@@ -410,60 +549,202 @@ public:
             }
             const size_t nb = batch.size();
 
-            // 为本批构建 25-mer 唯一位置索引（重复出现两次及以上的 k-mer 显式标记 DUP_MARK 并丢弃）
-            size_t est_kmers = std::max<size_t>(4096u, batch_bases);
-            FlatRobinHoodMap<uint64_t, UniqueSeedPos> seed_idx(est_kmers, 0.72f);
-            for (size_t bi = 0; bi < nb; ++bi) {
-                const std::string& seq = contigs[batch[bi]].seq;
-                const size_t L = seq.size();
-                if (L < static_cast<size_t>(sk)) continue;
-                uint64_t curr = 0;
-                int valid = 0;
-                for (size_t p = 0; p < L; ++p) {
-                    uint8_t b = char_to_2bit(seq[p]);
-                    if (b == 0xFF) { curr = 0; valid = 0; continue; }
-                    curr = codec.shift_left(curr, b);
-                    valid++;
-                    if (valid >= sk) {
-                        uint64_t rc = codec.rev_comp(curr);
-                        uint64_t ck = (curr < rc) ? curr : rc;
-                        uint8_t is_rc = (curr < rc) ? 0u : 1u;
-                        uint32_t start_p = static_cast<uint32_t>(p + 1u - static_cast<size_t>(sk));
-                        UniqueSeedPos* ptr = seed_idx.find(ck);
-                        if (!ptr) {
-                            seed_idx.set(ck, UniqueSeedPos{static_cast<uint32_t>(bi), start_p, is_rc});
-                        } else {
-                            ptr->local_ci = DUP_MARK;
-                        }
-                    }
-                }
-            }
-
             std::vector<size_t> base_off(nb + 1u, 0u);
             for (size_t bi = 0; bi < nb; ++bi) {
                 base_off[bi + 1u] = base_off[bi] + contigs[batch[bi]].seq.size();
             }
-            // 每位点使用 uint16_t 饱和计数（fwd/rev 各 4 槽，合计 16B/bp，内存减半）
-            std::vector<std::atomic<uint16_t>> fwd_cnt(batch_bases * 4u);
-            std::vector<std::atomic<uint16_t>> rev_cnt(batch_bases * 4u);
-            for (size_t i = 0; i < batch_bases * 4u; ++i) {
-                fwd_cnt[i].store(0u, std::memory_order_relaxed);
-                rev_cnt[i].store(0u, std::memory_order_relaxed);
+
+            // Pre-pack batch contigs into flat 2-bit array (0..3 or 0xFF for N) for fast ungapped comparison
+            std::vector<uint8_t> batch_c2bit(batch_bases, 0xFFu);
+            if (batch_bases >= 200000u && n_threads > 1) {
+                #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
+                for (size_t bi = 0; bi < nb; ++bi) {
+                    const std::string& seq = contigs[batch[bi]].seq;
+                    uint8_t* dst = batch_c2bit.data() + base_off[bi];
+                    for (size_t p = 0; p < seq.size(); ++p) {
+                        dst[p] = char_to_2bit(seq[p]);
+                    }
+                }
+            } else {
+                for (size_t bi = 0; bi < nb; ++bi) {
+                    const std::string& seq = contigs[batch[bi]].seq;
+                    uint8_t* dst = batch_c2bit.data() + base_off[bi];
+                    for (size_t p = 0; p < seq.size(); ++p) {
+                        dst[p] = char_to_2bit(seq[p]);
+                    }
+                }
+            }
+
+            // Build 64-sharded unique sk-mer index via shift_left_pair (parallelized on large batches)
+            auto seed_parts = detail_polisher::make_polisher_parts_impl<UniqueSeedPos>(
+                std::make_index_sequence<static_cast<size_t>(NUM_PARTS)>{}
+            );
+            const size_t est_per_part = std::max<size_t>(
+                64u,
+                (batch_bases / static_cast<size_t>(NUM_PARTS)) +
+                (batch_bases / (static_cast<size_t>(NUM_PARTS) * 4u)) + 64u
+            );
+
+            struct ContigSlice {
+                uint32_t bi = 0;
+                size_t p_begin = 0;
+                size_t p_end = 0;
+            };
+            std::vector<ContigSlice> slices;
+            slices.reserve(nb);
+            for (size_t bi = 0; bi < nb; ++bi) {
+                const size_t L = contigs[batch[bi]].seq.size();
+                if (L < static_cast<size_t>(sk)) continue;
+                const size_t total_p = L - static_cast<size_t>(sk) + 1u;
+                for (size_t pb = 0; pb < total_p; pb += CHUNK_BP) {
+                    const size_t pe = std::min(total_p, pb + CHUNK_BP);
+                    slices.push_back(ContigSlice{static_cast<uint32_t>(bi), pb, pe});
+                }
+            }
+
+            auto visit_contig_slice = [&](const ContigSlice& sl, auto&& fn) {
+                const uint8_t* c2 = batch_c2bit.data() + base_off[sl.bi];
+                const size_t i_end = sl.p_end + static_cast<size_t>(sk) - 1u;
+                uint64_t fwd = 0ULL;
+                uint64_t rc = 0ULL;
+                int valid = 0;
+                for (size_t i = sl.p_begin; i < i_end; ++i) {
+                    const uint8_t b = c2[i];
+                    if (b == 0xFFu) {
+                        fwd = 0ULL;
+                        rc = 0ULL;
+                        valid = 0;
+                        continue;
+                    }
+                    if (valid < sk) {
+                        fwd = codec.shift_left(fwd, b);
+                        valid++;
+                        if (valid < sk) continue;
+                        rc = codec.rev_comp(fwd);
+                    } else {
+                        codec.shift_left_pair(fwd, rc, b);
+                    }
+                    const uint64_t ck = (fwd < rc) ? fwd : rc;
+                    const uint8_t is_rc = (fwd < rc) ? 0u : 1u;
+                    const uint32_t start_p = static_cast<uint32_t>(i + 1u - static_cast<size_t>(sk));
+                    fn(ck, sl.bi, start_p, is_rc);
+                }
+            };
+
+            if (batch_bases < 200000u || n_threads <= 1) {
+                for (int p = 0; p < NUM_PARTS; ++p) {
+                    seed_parts[static_cast<size_t>(p)].reserve(est_per_part);
+                }
+                for (const auto& sl : slices) {
+                    visit_contig_slice(sl, [&](uint64_t ck, uint32_t bi, uint32_t start_p, uint8_t is_rc) {
+                        const uint64_t h = splitmix64(ck);
+                        const int part = static_cast<int>((h >> 58) & static_cast<uint64_t>(NUM_PARTS - 1));
+                        auto& mp = seed_parts[static_cast<size_t>(part)];
+                        UniqueSeedPos* ptr = mp.find_by_hash(ck, h);
+                        if (!ptr) {
+                            mp.set(ck, UniqueSeedPos{bi, start_p, is_rc});
+                        } else {
+                            ptr->local_ci = DUP_MARK;
+                        }
+                    });
+                }
+            } else {
+                #pragma omp parallel for num_threads(n_threads) schedule(static)
+                for (int p = 0; p < NUM_PARTS; ++p) {
+                    seed_parts[static_cast<size_t>(p)].reserve(est_per_part);
+                }
+                std::array<SpinLock, NUM_PARTS> part_locks;
+                const size_t n_slices = slices.size();
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    struct SeedItem {
+                        uint64_t ck;
+                        uint64_t h;
+                        UniqueSeedPos pos;
+                    };
+                    constexpr size_t FLUSH_THRESH = 256u;
+                    std::array<std::vector<SeedItem>, NUM_PARTS> tbufs;
+                    for (int p = 0; p < NUM_PARTS; ++p) {
+                        tbufs[static_cast<size_t>(p)].reserve(FLUSH_THRESH);
+                    }
+                    auto flush_part = [&](int p) {
+                        auto& vec = tbufs[static_cast<size_t>(p)];
+                        if (vec.empty()) return;
+                        SpinLockGuard guard(part_locks[static_cast<size_t>(p)]);
+                        auto& mp = seed_parts[static_cast<size_t>(p)];
+                        for (const auto& item : vec) {
+                            UniqueSeedPos* ptr = mp.find_by_hash(item.ck, item.h);
+                            if (!ptr) {
+                                mp.set(item.ck, item.pos);
+                            } else {
+                                ptr->local_ci = DUP_MARK;
+                            }
+                        }
+                        vec.clear();
+                    };
+
+                    #pragma omp for schedule(dynamic, 1)
+                    for (size_t si = 0; si < n_slices; ++si) {
+                        visit_contig_slice(slices[si], [&](uint64_t ck, uint32_t bi, uint32_t start_p, uint8_t is_rc) {
+                            const uint64_t h = splitmix64(ck);
+                            const int part = static_cast<int>((h >> 58) & static_cast<uint64_t>(NUM_PARTS - 1));
+                            auto& vec = tbufs[static_cast<size_t>(part)];
+                            vec.push_back(SeedItem{ck, h, UniqueSeedPos{bi, start_p, is_rc}});
+                            if (vec.size() >= FLUSH_THRESH) {
+                                flush_part(part);
+                            }
+                        });
+                    }
+                    for (int p = 0; p < NUM_PARTS; ++p) {
+                        flush_part(p);
+                    }
+                }
+            }
+
+            // 每位点使用 uint16_t 饱和计数（fwd/rev 各 4 槽，合计 16B/bp）。
+            // 当 batch_bases <= 1,000,000（如噬菌体 / 小质粒超高深度）时改用每线程私有非原子缓冲，
+            // 扫描后并行归约到 fwd_cnt/rev_cnt，彻底消除高深度原子写缓存行竞争。
+            const size_t total_cells = batch_bases * 4u;
+            const bool use_thread_local_cnt = (batch_bases <= 1000000ULL);
+            std::vector<std::atomic<uint16_t>> fwd_cnt(total_cells);
+            std::vector<std::atomic<uint16_t>> rev_cnt(total_cells);
+            std::vector<std::vector<uint16_t>> t_fwd;
+            std::vector<std::vector<uint16_t>> t_rev;
+            if (use_thread_local_cnt) {
+                t_fwd.resize(static_cast<size_t>(n_threads));
+                t_rev.resize(static_cast<size_t>(n_threads));
+            } else {
+                #pragma omp parallel for num_threads(n_threads) schedule(static, 4096)
+                for (size_t i = 0; i < total_cells; ++i) {
+                    fwd_cnt[i].store(0u, std::memory_order_relaxed);
+                    rev_cnt[i].store(0u, std::memory_order_relaxed);
+                }
             }
 
             std::vector<size_t> t_mapped(static_cast<size_t>(n_threads), 0u);
             std::vector<std::unordered_map<detail_polisher::IndelKey, detail_polisher::StrandVotes, detail_polisher::IndelKeyHash>> t_indels(static_cast<size_t>(n_threads));
 
-            // 并行扫描读段：无间隙唯一比对用于 SNP；双端唯一偏移差 (1..5 bp) 触发短 Indel 验证
+            // 并行扫描读段：O(1) N 过滤 + 零解码 2-bit 探针 + 2-bit 主体堆叠；仅 Indel 分支按需转字符
             #pragma omp parallel num_threads(n_threads)
             {
-                int tid = omp_get_thread_num();
+                const int tid = omp_get_thread_num();
                 std::string rbuf;
                 std::string qbuf;
+                std::vector<uint8_t> q2buf;
                 rbuf.reserve(256);
                 qbuf.reserve(256);
+                q2buf.reserve(256);
                 size_t local_mapped = 0u;
                 auto& local_indels = t_indels[static_cast<size_t>(tid)];
+
+                uint16_t* local_fwd_ptr = nullptr;
+                uint16_t* local_rev_ptr = nullptr;
+                if (use_thread_local_cnt) {
+                    t_fwd[static_cast<size_t>(tid)].assign(total_cells, 0u);
+                    t_rev[static_cast<size_t>(tid)].assign(total_cells, 0u);
+                    local_fwd_ptr = t_fwd[static_cast<size_t>(tid)].data();
+                    local_rev_ptr = t_rev[static_cast<size_t>(tid)].data();
+                }
 
                 struct SeedVote {
                     uint32_t local_ci = 0;
@@ -478,8 +759,8 @@ public:
 
                 #pragma omp for schedule(static, 1024)
                 for (size_t si = 0; si < n_slots; ++si) {
-                    pool.decode_slot_into(si, rbuf);
-                    const size_t rlen = rbuf.size();
+                    if (pool.packed_2bit && pool.has_n_in_slot(si)) continue;
+                    const size_t rlen = pool.seq_len(si);
                     if (rlen < static_cast<size_t>(sk + 8)) continue;
 
                     votes.clear();
@@ -491,25 +772,38 @@ public:
                     size_t dup_hits = 0u;
                     size_t total_probes = 0u;
 
+                    const uint64_t* n_lo = nullptr;
+                    const uint64_t* n_hi = nullptr;
+                    if (sk <= 29) {
+                        pool.slot_n_range(si, n_lo, n_hi);
+                    } else {
+                        pool.decode_slot_into(si, rbuf);
+                    }
+
                     auto probe = [&](size_t p) {
                         uint64_t km = 0;
-                        if (!codec.encode(rbuf, p, km)) return;
+                        const bool ok = (sk <= 29)
+                            ? pool.encode_kmer_2bit(si, p, sk, n_lo, n_hi, km)
+                            : codec.encode(rbuf, p, km);
+                        if (!ok) return;
                         total_probes++;
-                        uint64_t rc = codec.rev_comp(km);
-                        uint64_t ck = (km < rc) ? km : rc;
-                        uint8_t r_is_rc = (km < rc) ? 0u : 1u;
-                        const UniqueSeedPos* sp = seed_idx.find(ck);
+                        const uint64_t rc = codec.rev_comp(km);
+                        const uint64_t ck = (km < rc) ? km : rc;
+                        const uint8_t r_is_rc = (km < rc) ? 0u : 1u;
+                        const uint64_t h = splitmix64(ck);
+                        const int part = static_cast<int>((h >> 58) & static_cast<uint64_t>(NUM_PARTS - 1));
+                        const UniqueSeedPos* sp = seed_parts[static_cast<size_t>(part)].find_by_hash(ck, h);
                         if (!sp) return;
                         if (sp->local_ci == DUP_MARK) {
                             hit_dup = true;
                             dup_hits++;
                             return;
                         }
-                        bool fwd = (r_is_rc == sp->is_rc);
-                        int64_t r_start = fwd
+                        const bool fwd = (r_is_rc == sp->is_rc);
+                        const int64_t r_start = fwd
                             ? (static_cast<int64_t>(sp->pos) - static_cast<int64_t>(p))
                             : (static_cast<int64_t>(sp->pos + static_cast<uint32_t>(sk) + p) - static_cast<int64_t>(rlen));
-                        size_t orient_p = fwd ? p : (max_pos - p);
+                        const size_t orient_p = fwd ? p : (max_pos - p);
                         bool merged = false;
                         for (auto& v : votes) {
                             if (v.local_ci == sp->local_ci && v.fwd == (fwd ? 1u : 0u) && v.r_start == r_start) {
@@ -562,42 +856,47 @@ public:
                     if (competing_locus) continue;
 
                     const bool fwd = (primary.fwd != 0u);
-                    const std::string& cseq = contigs[batch[primary.local_ci]].seq;
-                    qbuf.resize(rlen);
-                    bool has_n = false;
-                    for (size_t i = 0; i < rlen; ++i) {
-                        char ch = fwd ? rbuf[i] : BidirectedUnitigGraph::comp_base_char(rbuf[rlen - 1u - i]);
-                        if (char_to_2bit(ch) > 3u) { has_n = true; break; }
-                        qbuf[i] = ch;
+                    if (!detail_polisher::extract_slot_2bit_oriented(pool, si, fwd, q2buf)) {
+                        continue;
                     }
-                    if (has_n) continue;
 
-                    // Try ungapped extension when no strong same-contig indel hint overrides it
+                    const std::string& cseq = contigs[batch[primary.local_ci]].seq;
+                    const size_t c_off = base_off[primary.local_ci];
+                    const uint8_t* c2_base = batch_c2bit.data() + c_off;
+
+                    // Try ungapped extension in 2-bit space when no strong same-contig indel hint overrides it
                     bool ungapped_ok = false;
                     bool skip_ref_pollute = false;
                     if (!has_same_contig_indel_hint &&
                         primary.r_start >= 0 &&
                         static_cast<size_t>(primary.r_start) + rlen <= cseq.size()) {
                         const size_t start_pos = static_cast<size_t>(primary.r_start);
-                        int mm = 0;
-                        bool mm_near_left = false;
-                        bool mm_near_right = false;
-                        bool mm_interior = false;
-                        for (size_t i = 0; i < rlen; ++i) {
-                            if (qbuf[i] != cseq[start_pos + i]) {
-                                if (++mm > 2) break;
-                                if (i < 5u) mm_near_left = true;
-                                else if (i + 5u >= rlen) mm_near_right = true;
-                                else mm_interior = true;
+                        const uint8_t* c2_seg = c2_base + start_pos;
+                        const uint8_t* q2 = q2buf.data();
+                        if (std::memcmp(q2, c2_seg, rlen) == 0) {
+                            ungapped_ok = true;
+                        } else {
+                            int mm = 0;
+                            bool mm_near_left = false;
+                            bool mm_near_right = false;
+                            bool mm_interior = false;
+                            for (size_t i = 0; i < rlen; ++i) {
+                                if (q2[i] != c2_seg[i]) {
+                                    if (++mm > 2) break;
+                                    if (i < 5u) mm_near_left = true;
+                                    else if (i + 5u >= rlen) mm_near_right = true;
+                                    else mm_interior = true;
+                                }
                             }
-                        }
-                        if (mm <= 2) {
-                            if (mm > 0 && !mm_interior &&
-                                detail_polisher::terminal_mm_explained_by_indel(cseq, qbuf, start_pos, mm_near_left, mm_near_right)) {
-                                // Read end clips into a real indel edge: block from polluting ref counts
-                                skip_ref_pollute = true;
-                            } else {
-                                ungapped_ok = true;
+                            if (mm <= 2) {
+                                if (mm > 0 && !mm_interior &&
+                                    detail_polisher::terminal_mm_explained_by_indel_2bit(
+                                        c2_base, cseq.size(), q2, rlen, start_pos, mm_near_left, mm_near_right)) {
+                                    // Read end clips into a real indel edge: block from polluting ref counts
+                                    skip_ref_pollute = true;
+                                } else {
+                                    ungapped_ok = true;
+                                }
                             }
                         }
                     }
@@ -606,14 +905,23 @@ public:
                         // Require >= 2 agreeing anchors for ungapped SNP reference accumulation
                         if (primary.votes < 2) continue;
                         const size_t start_pos = static_cast<size_t>(primary.r_start);
-                        const size_t c_off = base_off[primary.local_ci];
-                        auto& target = fwd ? fwd_cnt : rev_cnt;
-                        for (size_t i = 0; i < rlen; ++i) {
-                            const uint8_t r2 = char_to_2bit(qbuf[i]);
-                            if (r2 > 3u) continue;
-                            const size_t idx = (c_off + start_pos + i) * 4u + static_cast<size_t>(r2);
-                            if (target[idx].load(std::memory_order_relaxed) < 65000u) {
-                                target[idx].fetch_add(1u, std::memory_order_relaxed);
+                        const size_t base_pos = c_off + start_pos;
+                        const uint8_t* q2 = q2buf.data();
+                        if (use_thread_local_cnt) {
+                            uint16_t* target_local = fwd ? local_fwd_ptr : local_rev_ptr;
+                            for (size_t i = 0; i < rlen; ++i) {
+                                uint16_t& cell = target_local[(base_pos + i) * 4u + static_cast<size_t>(q2[i])];
+                                if (cell < std::numeric_limits<uint16_t>::max()) {
+                                    cell++;
+                                }
+                            }
+                        } else {
+                            auto& target = fwd ? fwd_cnt : rev_cnt;
+                            for (size_t i = 0; i < rlen; ++i) {
+                                const size_t idx = (base_pos + i) * 4u + static_cast<size_t>(q2[i]);
+                                if (target[idx].load(std::memory_order_relaxed) < 65000u) {
+                                    target[idx].fetch_add(1u, std::memory_order_relaxed);
+                                }
                             }
                         }
                         local_mapped++;
@@ -624,8 +932,11 @@ public:
                         continue;
                     }
 
-                    // Indel branch: at least 1 unique 25-mer anchor failed ungapped extension (mm > 2)
-                    // or carried a 1..10 bp same-contig offset hint -> locate breakpoint via LCP/LCS.
+                    // Indel branch: convert 2-bit buffer to chars on demand -> locate breakpoint via LCP/LCS.
+                    qbuf.resize(rlen);
+                    for (size_t i = 0; i < rlen; ++i) {
+                        qbuf[i] = bit2_to_char(q2buf[i]);
+                    }
                     detail_polisher::IndelCall ic = detail_polisher::find_short_indel_lcp_lcs(
                         cseq, qbuf, primary.r_start, primary.min_p, primary.max_p,
                         static_cast<size_t>(sk), hint_delta
@@ -639,6 +950,33 @@ public:
                     }
                 }
                 t_mapped[static_cast<size_t>(tid)] = local_mapped;
+            }
+
+            if (use_thread_local_cnt) {
+                std::vector<const uint16_t*> active_fwd;
+                std::vector<const uint16_t*> active_rev;
+                active_fwd.reserve(static_cast<size_t>(n_threads));
+                active_rev.reserve(static_cast<size_t>(n_threads));
+                for (int t = 0; t < n_threads; ++t) {
+                    if (t_fwd[static_cast<size_t>(t)].size() == total_cells) {
+                        active_fwd.push_back(t_fwd[static_cast<size_t>(t)].data());
+                        active_rev.push_back(t_rev[static_cast<size_t>(t)].data());
+                    }
+                }
+                const size_t n_active_t = active_fwd.size();
+                #pragma omp parallel for num_threads(n_threads) schedule(static, 4096)
+                for (size_t k = 0; k < total_cells; ++k) {
+                    uint32_t sf = 0u;
+                    uint32_t sr = 0u;
+                    for (size_t t = 0; t < n_active_t; ++t) {
+                        sf += active_fwd[t][k];
+                        sr += active_rev[t][k];
+                    }
+                    fwd_cnt[k].store(static_cast<uint16_t>(std::min<uint32_t>(sf, 65535u)), std::memory_order_relaxed);
+                    rev_cnt[k].store(static_cast<uint16_t>(std::min<uint32_t>(sr, 65535u)), std::memory_order_relaxed);
+                }
+                t_fwd.clear();
+                t_rev.clear();
             }
 
             for (size_t c : t_mapped) rep.mapped_reads += c;

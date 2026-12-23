@@ -29,6 +29,10 @@
 
 #include <omp.h>
 
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#endif
+
 #include "compact_kmer_v2.hpp"
 
 #if defined(__has_include)
@@ -48,6 +52,16 @@ int gzclose(gzFile file);
 #endif
 
 namespace ngcs_v2 {
+
+inline void prefetch_write_t1(const void* addr) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(addr, 1, 1);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char*>(addr), _MM_HINT_T1);
+#else
+    (void)addr;
+#endif
+}
 
 // Lightweight spinlock to minimize contention on shard flush
 class SpinLock {
@@ -149,15 +163,22 @@ private:
 
     // op: 0 = assign, 1 = add_saturating, 2 = raise_to_at_least, 3 = insert init_val or add_sat(delta) capped
     template <typename KArg, typename VArg>
-    bool insert_impl(KArg&& key, VArg&& val, int op, const ValType& delta = ValType{}, const ValType& cap = ValType{}) {
+    bool insert_impl_with_hash(
+        KArg&& key,
+        uint64_t h,
+        VArg&& val,
+        int op,
+        const ValType& delta = ValType{},
+        const ValType& cap = ValType{}
+    ) {
         if (static_cast<float>(num_elements_ + 1) / static_cast<float>(table_.size()) > max_load_factor_) {
             rehash(table_.size() * 2);
         }
-        uint64_t h = hasher_(key);
         size_t idx = static_cast<size_t>(h) & mask_;
         uint16_t dist = 1;
         KeyType cur_k(std::forward<KArg>(key));
         ValType cur_v(std::forward<VArg>(val));
+        bool displaced = false;
 
         while (true) {
             Slot& slot = table_[idx];
@@ -168,7 +189,7 @@ private:
                 num_elements_++;
                 return true;
             }
-            if (slot.key == cur_k) {
+            if (!displaced && slot.key == cur_k) {
                 if (op == 0) {
                     slot.val = std::move(cur_v);
                 } else if constexpr (std::is_arithmetic_v<ValType>) {
@@ -198,14 +219,25 @@ private:
                 std::swap(cur_k, slot.key);
                 std::swap(cur_v, slot.val);
                 std::swap(dist, slot.dist);
+                displaced = true;
             }
             dist++;
             idx = (idx + 1) & mask_;
             if (dist > 60000) {
                 rehash(table_.size() * 2);
-                return insert_impl(std::move(cur_k), std::move(cur_v), op, delta, cap);
+                if (displaced) {
+                    insert_move_new(std::move(cur_k), std::move(cur_v));
+                    return true;
+                }
+                return insert_impl_with_hash(std::move(cur_k), h, std::move(cur_v), op, delta, cap);
             }
         }
+    }
+
+    template <typename KArg, typename VArg>
+    bool insert_impl(KArg&& key, VArg&& val, int op, const ValType& delta = ValType{}, const ValType& cap = ValType{}) {
+        const uint64_t h = hasher_(key);
+        return insert_impl_with_hash(std::forward<KArg>(key), h, std::forward<VArg>(val), op, delta, cap);
     }
 
 public:
@@ -218,6 +250,7 @@ public:
 
     inline size_t size() const noexcept { return num_elements_; }
     inline size_t capacity() const noexcept { return table_.size(); }
+    inline size_t mask() const noexcept { return mask_; }
     inline bool empty() const noexcept { return num_elements_ == 0; }
     inline size_t slot_count() const noexcept { return table_.size(); }
     inline const Slot& slot_at(size_t idx) const noexcept { return table_[idx]; }
@@ -279,8 +312,81 @@ public:
         return insert_impl(key, delta, 1, delta, cap);
     }
 
+    inline bool add_sat_capped_with_hash(const KeyType& key, uint64_t h, const ValType& delta, const ValType& cap) {
+        return insert_impl_with_hash(key, h, delta, 1, delta, cap);
+    }
+
     inline bool add_sat_init_capped(const KeyType& key, const ValType& init_val, const ValType& delta, const ValType& cap) {
         return insert_impl(key, init_val, 3, delta, cap);
+    }
+
+    inline bool add_sat_init_capped_with_hash(
+        const KeyType& key,
+        uint64_t h,
+        const ValType& init_val,
+        const ValType& delta,
+        const ValType& cap
+    ) {
+        return insert_impl_with_hash(key, h, init_val, 3, delta, cap);
+    }
+
+    inline void upsert_seed_count_with_hash(
+        const KeyType& key,
+        uint64_t h,
+        bool keep,
+        uint32_t max_postings,
+        uint64_t count_mask,
+        uint64_t keep_flag,
+        uint64_t overflow_cnt
+    ) {
+        if constexpr (std::is_same_v<ValType, uint64_t>) {
+            if (static_cast<float>(num_elements_ + 1) / static_cast<float>(table_.size()) > max_load_factor_) {
+                rehash(table_.size() * 2);
+            }
+            const uint64_t kbit = keep ? keep_flag : 0ULL;
+            size_t idx = static_cast<size_t>(h) & mask_;
+            uint16_t dist = 1;
+            KeyType cur_k = key;
+            uint64_t cur_v = 1ULL | kbit;
+            bool displaced = false;
+            while (true) {
+                Slot& slot = table_[idx];
+                if (slot.dist == 0) {
+                    slot.key = std::move(cur_k);
+                    slot.val = cur_v;
+                    slot.dist = dist;
+                    num_elements_++;
+                    return;
+                }
+                if (!displaced && slot.key == cur_k) {
+                    uint64_t c = slot.val & count_mask;
+                    if (c == overflow_cnt) return;
+                    if (c >= static_cast<uint64_t>(max_postings)) {
+                        slot.val = overflow_cnt;
+                    } else {
+                        slot.val = (c + 1ULL) | (slot.val & keep_flag) | kbit;
+                    }
+                    return;
+                }
+                if (dist > slot.dist) {
+                    std::swap(cur_k, slot.key);
+                    std::swap(cur_v, slot.val);
+                    std::swap(dist, slot.dist);
+                    displaced = true;
+                }
+                dist++;
+                idx = (idx + 1) & mask_;
+                if (dist > 60000) {
+                    rehash(table_.size() * 2);
+                    if (displaced) {
+                        insert_move_new(std::move(cur_k), std::move(cur_v));
+                    } else {
+                        upsert_seed_count_with_hash(cur_k, h, keep, max_postings, count_mask, keep_flag, overflow_cnt);
+                    }
+                    return;
+                }
+            }
+        }
     }
 
     inline bool raise_min(const KeyType& key, const ValType& floor_val) {
@@ -425,6 +531,7 @@ public:
         is_gz_ = detect_gzip(path);
         if (is_gz_) {
             gz_ = gzopen(path.c_str(), "rb");
+            if (gz_) gzbuffer(gz_, 1u << 20);
         } else {
             fp_ = std::fopen(path.c_str(), "rb");
         }
@@ -574,15 +681,33 @@ inline constexpr uint8_t BIT4_TO_2BIT_LUT[16] = {
     0u, 1u, 2u, 3u
 };
 
+inline constexpr std::array<uint32_t, 256> make_byte_2bit_to_4char_lut() noexcept {
+    std::array<uint32_t, 256> lut{};
+    for (uint32_t byte = 0; byte < 256u; ++byte) {
+        const uint32_t c0 = static_cast<uint8_t>(BIT2_TO_CHAR_LUT[(byte >> 6) & 3u]);
+        const uint32_t c1 = static_cast<uint8_t>(BIT2_TO_CHAR_LUT[(byte >> 4) & 3u]);
+        const uint32_t c2 = static_cast<uint8_t>(BIT2_TO_CHAR_LUT[(byte >> 2) & 3u]);
+        const uint32_t c3 = static_cast<uint8_t>(BIT2_TO_CHAR_LUT[byte & 3u]);
+        if constexpr (std::endian::native == std::endian::big) {
+            lut[byte] = (c0 << 24) | (c1 << 16) | (c2 << 8) | c3;
+        } else {
+            lut[byte] = c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
+        }
+    }
+    return lut;
+}
+
 // Flat 4-bit quality-aware packed read pool to eliminate millions of std::string heap allocations
 // and repeated gzip decompression across multi-k tiers.
 // Stores 2 bp per byte (low 2 bits = ACGT, high 2 bits = Phred tier), default cap 4.0 Gbp (~2.0 GB).
 struct ReadPairPool {
     static constexpr size_t DEFAULT_MAX_TOTAL_BASES = 4000000000ULL;
+    alignas(64) static constexpr std::array<uint32_t, 256> BYTE_2BIT_TO_4CHAR_LUT = make_byte_2bit_to_4char_lut();
 
     std::vector<uint8_t> data;
     std::vector<uint64_t> base_offsets; // length = num_slots + 1; if has_r2, slots are (2*i, 2*i+1)
     std::vector<uint64_t> n_positions;  // sorted N coordinates used only after shrink_to_2bit_after_ec()
+    std::vector<uint64_t> slot_has_n_bits; // 1 bit per slot indicating presence of N bases
     size_t total_bases = 0;
     size_t total_pairs = 0;
     bool has_r2 = false;
@@ -621,6 +746,153 @@ struct ReadPairPool {
     inline bool is_n_pos_2bit(uint64_t base_pos) const noexcept {
         return !n_positions.empty() &&
                std::binary_search(n_positions.begin(), n_positions.end(), base_pos);
+    }
+
+    inline bool has_n_in_slot(size_t slot) const noexcept {
+        if (slot_has_n_bits.empty()) {
+            return !packed_2bit || !n_positions.empty();
+        }
+        const size_t wi = slot >> 6;
+        if (wi >= slot_has_n_bits.size()) return false;
+        return ((slot_has_n_bits[wi] >> (slot & 63u)) & 1ULL) != 0ULL;
+    }
+
+    inline void slot_n_range(size_t slot, const uint64_t*& n_lo, const uint64_t*& n_hi) const noexcept {
+        if (!packed_2bit || n_positions.empty() || !has_n_in_slot(slot)) {
+            n_lo = nullptr;
+            n_hi = nullptr;
+            return;
+        }
+        const uint64_t b0 = base_offsets[slot];
+        const uint64_t b1 = base_offsets[slot + 1u];
+        const uint64_t* beg = n_positions.data();
+        const uint64_t* end = beg + n_positions.size();
+        n_lo = std::lower_bound(beg, end, b0);
+        n_hi = std::lower_bound(n_lo, end, b1);
+    }
+
+    inline bool encode_kmer_2bit(
+        size_t slot,
+        size_t rel_pos,
+        int sk,
+        const uint64_t* n_lo,
+        const uint64_t* n_hi,
+        uint64_t& out_km
+    ) const noexcept {
+        if (sk <= 0 || sk > 29) return false;
+        if (slot >= slot_count()) return false;
+        const uint64_t b0 = base_offsets[slot];
+        const uint64_t b1 = base_offsets[slot + 1u];
+        const uint64_t slen = b1 - b0;
+        if (static_cast<uint64_t>(rel_pos) > slen) return false;
+        if (static_cast<uint64_t>(sk) > (slen - static_cast<uint64_t>(rel_pos))) return false;
+        const uint64_t abs_p = b0 + static_cast<uint64_t>(rel_pos);
+        if (packed_2bit) {
+            if (n_lo != nullptr && n_lo < n_hi) {
+                const uint64_t end_p = abs_p + static_cast<uint64_t>(sk);
+                const uint64_t* p = (n_hi - n_lo > 8) ? std::lower_bound(n_lo, n_hi, abs_p) : n_lo;
+                for (; p < n_hi; ++p) {
+                    if (*p >= end_p) break;
+                    if (*p >= abs_p) return false;
+                }
+            }
+            const size_t byte_idx = static_cast<size_t>(abs_p >> 2);
+            if (byte_idx + 8u <= data.size()) {
+                uint64_t w = 0ULL;
+                std::memcpy(&w, data.data() + byte_idx, sizeof(uint64_t));
+                if constexpr (std::endian::native == std::endian::little) {
+                    w = bswap64_portable(w);
+                }
+                const int shift = 64 - 2 * (static_cast<int>(abs_p & 3ULL) + sk);
+                out_km = (w >> shift) & mask_64(sk);
+                return true;
+            }
+            uint64_t km = 0ULL;
+            for (int i = 0; i < sk; ++i) {
+                const uint64_t bp = abs_p + static_cast<uint64_t>(i);
+                const uint8_t byte = data[static_cast<size_t>(bp >> 2)];
+                const uint8_t sh = static_cast<uint8_t>((3u - (bp & 3ULL)) * 2u);
+                km = (km << 2) | static_cast<uint64_t>((byte >> sh) & 0x03u);
+            }
+            out_km = km;
+            return true;
+        }
+        uint64_t km = 0ULL;
+        for (int i = 0; i < sk; ++i) {
+            const uint8_t b = base_2bit_at(abs_p + static_cast<uint64_t>(i));
+            if (b == 0xFFu) return false;
+            km = (km << 2) | static_cast<uint64_t>(b);
+        }
+        out_km = km;
+        return true;
+    }
+
+    template <typename ValidFn, typename NFn>
+    inline void for_each_base_in_slot(size_t slot, ValidFn&& cb_valid, NFn&& cb_n) const {
+        const uint64_t b0 = base_offsets[slot];
+        const uint64_t b1 = base_offsets[slot + 1u];
+        if (b0 >= b1) return;
+        if (packed_2bit) {
+            if (!has_n_in_slot(slot)) {
+                uint64_t pos = b0;
+                while (pos < b1 && (pos & 3ULL) != 0ULL) {
+                    const uint8_t byte = data[static_cast<size_t>(pos >> 2)];
+                    const uint8_t sh = static_cast<uint8_t>((3u - (pos & 3ULL)) * 2u);
+                    cb_valid(static_cast<uint8_t>((byte >> sh) & 0x03u));
+                    ++pos;
+                }
+                const uint64_t aligned_end = b1 & ~3ULL;
+                const uint8_t* ptr = data.data() + static_cast<size_t>(pos >> 2);
+                for (; pos < aligned_end; pos += 4ULL, ++ptr) {
+                    const uint8_t byte = *ptr;
+                    cb_valid(static_cast<uint8_t>((byte >> 6) & 0x03u));
+                    cb_valid(static_cast<uint8_t>((byte >> 4) & 0x03u));
+                    cb_valid(static_cast<uint8_t>((byte >> 2) & 0x03u));
+                    cb_valid(static_cast<uint8_t>(byte & 0x03u));
+                }
+                while (pos < b1) {
+                    const uint8_t byte = data[static_cast<size_t>(pos >> 2)];
+                    const uint8_t sh = static_cast<uint8_t>((3u - (pos & 3ULL)) * 2u);
+                    cb_valid(static_cast<uint8_t>((byte >> sh) & 0x03u));
+                    ++pos;
+                }
+            } else {
+                const uint64_t* n_lo = nullptr;
+                const uint64_t* n_hi = nullptr;
+                slot_n_range(slot, n_lo, n_hi);
+                const uint64_t* np = n_lo;
+                for (uint64_t pos = b0; pos < b1; ++pos) {
+                    if (np < n_hi && *np == pos) {
+                        ++np;
+                        cb_n();
+                    } else {
+                        const uint8_t byte = data[static_cast<size_t>(pos >> 2)];
+                        const uint8_t sh = static_cast<uint8_t>((3u - (pos & 3ULL)) * 2u);
+                        cb_valid(static_cast<uint8_t>((byte >> sh) & 0x03u));
+                    }
+                }
+            }
+            return;
+        }
+        uint64_t pos = b0;
+        if ((pos & 1ULL) != 0ULL && pos < b1) {
+            const uint8_t b = BIT4_TO_2BIT_LUT[data[static_cast<size_t>(pos >> 1)] & 0x0Fu];
+            if (b == 0xFFu) cb_n(); else cb_valid(b);
+            ++pos;
+        }
+        const uint64_t aligned_end = b1 & ~1ULL;
+        const uint8_t* ptr = data.data() + static_cast<size_t>(pos >> 1);
+        for (; pos < aligned_end; pos += 2ULL, ++ptr) {
+            const uint8_t byte = *ptr;
+            const uint8_t b_hi = BIT4_TO_2BIT_LUT[byte >> 4];
+            if (b_hi == 0xFFu) cb_n(); else cb_valid(b_hi);
+            const uint8_t b_lo = BIT4_TO_2BIT_LUT[byte & 0x0Fu];
+            if (b_lo == 0xFFu) cb_n(); else cb_valid(b_lo);
+        }
+        if (pos < b1) {
+            const uint8_t b = BIT4_TO_2BIT_LUT[data[static_cast<size_t>(pos >> 1)] >> 4];
+            if (b == 0xFFu) cb_n(); else cb_valid(b);
+        }
     }
 
     inline size_t pair_count() const noexcept { return total_pairs; }
@@ -697,41 +969,175 @@ struct ReadPairPool {
         const uint8_t clear_mask = static_cast<uint8_t>(~(0x0Fu << shift));
         const uint8_t set_val = static_cast<uint8_t>(nib << shift);
         atomic_update_byte(data[byte_idx], clear_mask, set_val, byte_idx);
+        if (nib == 0u && base_offsets.size() >= 2u && !slot_has_n_bits.empty()) {
+            auto it = std::upper_bound(base_offsets.begin(), base_offsets.end(), base_pos);
+            if (it != base_offsets.begin() && it != base_offsets.end()) {
+                const size_t slot = static_cast<size_t>((it - base_offsets.begin()) - 1);
+                const size_t wi = slot >> 6;
+                if (wi < slot_has_n_bits.size()) {
+                    const uint64_t bit = 1ULL << (slot & 63u);
+#if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
+                    std::atomic_ref<uint64_t>(slot_has_n_bits[wi]).fetch_or(bit, std::memory_order_relaxed);
+#elif defined(__GNUC__) || defined(__clang__)
+                    __atomic_fetch_or(&slot_has_n_bits[wi], bit, __ATOMIC_RELAXED);
+#else
+                    static std::array<SpinLock, 64> s_nbit_locks{};
+                    SpinLockGuard g(s_nbit_locks[wi & 63u]);
+                    slot_has_n_bits[wi] |= bit;
+#endif
+                }
+            }
+        }
     }
 
     // Losslessly repack 4-bit (base+qual) storage into 2-bit storage once error correction finishes.
-    // Preserves N positions in a sorted index vector; aborts if N overhead would exceed 1 bit/base.
+    // Preserves N positions in a sorted index vector and per-slot N presence bitmap; aborts if N overhead > 1 bit/base.
+    // Appends 8-byte zero sentinel tail so encode_kmer_2bit 8-byte loads never read past end.
     // Returns bytes released (0 if skipped or already 2-bit packed).
-    size_t shrink_to_2bit_after_ec() {
+    size_t shrink_to_2bit_after_ec(int threads = 1) {
         if (!loaded || packed_2bit || total_bases == 0u) return 0u;
         const size_t n_budget = total_bases / (8u * sizeof(uint64_t));
-        size_t n_count = 0u;
-        for (size_t i = 0; i < total_bases; ++i) {
-            if (base_2bit_at(static_cast<uint64_t>(i)) == 0xFFu) {
-                n_count++;
-                if (n_count > n_budget) return 0u;
-            }
-        }
         const size_t new_bytes = (total_bases + 3u) >> 2;
-        const size_t est_total = new_bytes + n_count * sizeof(uint64_t);
-        if (est_total >= data.size()) return 0u;
+        if (new_bytes >= data.size()) return 0u;
 
-        std::vector<uint8_t> packed(new_bytes, 0u);
+        const size_t nslots = slot_count();
+        std::vector<uint8_t> packed(new_bytes + 8u, 0u);
         std::vector<uint64_t> n_pos;
-        n_pos.reserve(n_count);
-        for (size_t i = 0; i < total_bases; ++i) {
-            uint8_t b2 = base_2bit_at(static_cast<uint64_t>(i));
-            if (b2 == 0xFFu) {
-                n_pos.push_back(static_cast<uint64_t>(i));
-                b2 = 0u;
+        std::vector<uint64_t> new_has_n((nslots + 63u) >> 6, 0ULL);
+
+        auto pack_slot_range = [&](
+            size_t s_beg, size_t s_end,
+            std::vector<uint64_t>& out_n,
+            std::vector<size_t>& out_n_slots,
+            bool& over_budget
+        ) {
+            for (size_t slot = s_beg; slot < s_end; ++slot) {
+                const uint64_t b0 = base_offsets[slot];
+                const uint64_t b1 = base_offsets[slot + 1u];
+                bool slot_n = false;
+                uint64_t i = b0;
+                // Prefix until 4-base aligned
+                while (i < b1 && (i & 3ULL) != 0ULL) {
+                    const uint8_t byte4 = data[static_cast<size_t>(i >> 1)];
+                    const uint8_t nib = (i & 1ULL) ? static_cast<uint8_t>(byte4 & 0x0Fu) : static_cast<uint8_t>(byte4 >> 4);
+                    uint8_t b2 = BIT4_TO_2BIT_LUT[nib];
+                    if (b2 == 0xFFu) {
+                        out_n.push_back(i);
+                        slot_n = true;
+                        b2 = 0u;
+                        if (out_n.size() > n_budget) { over_budget = true; return; }
+                    }
+                    const uint8_t shift = static_cast<uint8_t>((3u - (i & 3ULL)) * 2u);
+                    packed[static_cast<size_t>(i >> 2)] |= static_cast<uint8_t>(b2 << shift);
+                    ++i;
+                }
+                // Fast aligned body: 4 bases (2 source bytes -> 1 dest byte)
+                const uint64_t aligned_end = b1 & ~3ULL;
+                const uint8_t* src = data.data() + static_cast<size_t>(i >> 1);
+                uint8_t* dst = packed.data() + static_cast<size_t>(i >> 2);
+                for (; i < aligned_end; i += 4ULL, src += 2, ++dst) {
+                    const uint8_t s0 = src[0];
+                    const uint8_t s1 = src[1];
+                    const uint8_t n0 = static_cast<uint8_t>(s0 >> 4);
+                    const uint8_t n1 = static_cast<uint8_t>(s0 & 0x0Fu);
+                    const uint8_t n2 = static_cast<uint8_t>(s1 >> 4);
+                    const uint8_t n3 = static_cast<uint8_t>(s1 & 0x0Fu);
+                    if ((n0 & 0x0Cu) != 0u && (n1 & 0x0Cu) != 0u && (n2 & 0x0Cu) != 0u && (n3 & 0x0Cu) != 0u) {
+                        *dst = static_cast<uint8_t>(
+                            ((n0 & 0x03u) << 6) | ((n1 & 0x03u) << 4) | ((n2 & 0x03u) << 2) | (n3 & 0x03u)
+                        );
+                    } else {
+                        const uint8_t ns[4] = {n0, n1, n2, n3};
+                        uint8_t out_b = 0u;
+                        for (uint32_t j = 0; j < 4u; ++j) {
+                            uint8_t b2 = BIT4_TO_2BIT_LUT[ns[j]];
+                            if (b2 == 0xFFu) {
+                                out_n.push_back(i + j);
+                                slot_n = true;
+                                b2 = 0u;
+                                if (out_n.size() > n_budget) { over_budget = true; return; }
+                            }
+                            out_b |= static_cast<uint8_t>(b2 << ((3u - j) * 2u));
+                        }
+                        *dst = out_b;
+                    }
+                }
+                // Suffix
+                while (i < b1) {
+                    const uint8_t byte4 = data[static_cast<size_t>(i >> 1)];
+                    const uint8_t nib = (i & 1ULL) ? static_cast<uint8_t>(byte4 & 0x0Fu) : static_cast<uint8_t>(byte4 >> 4);
+                    uint8_t b2 = BIT4_TO_2BIT_LUT[nib];
+                    if (b2 == 0xFFu) {
+                        out_n.push_back(i);
+                        slot_n = true;
+                        b2 = 0u;
+                        if (out_n.size() > n_budget) { over_budget = true; return; }
+                    }
+                    const uint8_t shift = static_cast<uint8_t>((3u - (i & 3ULL)) * 2u);
+                    packed[static_cast<size_t>(i >> 2)] |= static_cast<uint8_t>(b2 << shift);
+                    ++i;
+                }
+                if (slot_n) out_n_slots.push_back(slot);
             }
-            const uint8_t shift = static_cast<uint8_t>((3u - (i & 3u)) * 2u);
-            packed[i >> 2] |= static_cast<uint8_t>((b2 & 0x03u) << shift);
+        };
+
+        const int n_threads = std::max(1, threads);
+        if (n_threads <= 1 || nslots < 16384u) {
+            std::vector<size_t> n_slots;
+            bool over = false;
+            pack_slot_range(0u, nslots, n_pos, n_slots, over);
+            if (over || n_pos.size() > n_budget || (new_bytes + n_pos.size() * sizeof(uint64_t)) >= data.size()) {
+                return 0u;
+            }
+            for (size_t sl : n_slots) new_has_n[sl >> 6] |= (1ULL << (sl & 63u));
+        } else {
+            // Partition slots on exact 4-base-aligned byte boundaries so thread output ranges never overlap.
+            std::vector<size_t> cuts;
+            cuts.reserve(static_cast<size_t>(n_threads) + 1u);
+            cuts.push_back(0u);
+            for (int t = 1; t < n_threads; ++t) {
+                size_t cand = (nslots * static_cast<size_t>(t)) / static_cast<size_t>(n_threads);
+                size_t found = nslots;
+                const size_t limit = std::min(nslots, cand + 64u);
+                for (size_t s = cand; s < limit; ++s) {
+                    if ((base_offsets[s] & 3ULL) == 0ULL) { found = s; break; }
+                }
+                if (found < nslots && found > cuts.back()) cuts.push_back(found);
+            }
+            cuts.push_back(nslots);
+
+            const size_t n_segs = cuts.size() - 1u;
+            std::vector<std::vector<uint64_t>> seg_n(n_segs);
+            std::vector<std::vector<size_t>> seg_n_slots(n_segs);
+            std::vector<uint8_t> seg_over(n_segs, 0u);
+
+            #pragma omp parallel for schedule(static, 1) num_threads(n_threads)
+            for (size_t si = 0; si < n_segs; ++si) {
+                bool over = false;
+                pack_slot_range(cuts[si], cuts[si + 1u], seg_n[si], seg_n_slots[si], over);
+                if (over) seg_over[si] = 1u;
+            }
+
+            size_t total_n = 0u;
+            for (size_t si = 0; si < n_segs; ++si) {
+                if (seg_over[si]) return 0u;
+                total_n += seg_n[si].size();
+            }
+            if (total_n > n_budget || (new_bytes + total_n * sizeof(uint64_t)) >= data.size()) {
+                return 0u;
+            }
+            n_pos.reserve(total_n);
+            for (size_t si = 0; si < n_segs; ++si) {
+                n_pos.insert(n_pos.end(), seg_n[si].begin(), seg_n[si].end());
+                for (size_t sl : seg_n_slots[si]) new_has_n[sl >> 6] |= (1ULL << (sl & 63u));
+            }
         }
+
         const size_t old_bytes = data.capacity();
         data.swap(packed);
         data.shrink_to_fit();
         n_positions.swap(n_pos);
+        slot_has_n_bits.swap(new_has_n);
         packed_2bit = true;
         const size_t kept_bytes = data.capacity() + n_positions.capacity() * sizeof(uint64_t);
         return (old_bytes > kept_bytes) ? (old_bytes - kept_bytes) : 0u;
@@ -739,11 +1145,14 @@ struct ReadPairPool {
 
     inline void append_seq(std::string_view s, std::string_view q = {}) {
         if (base_offsets.empty()) base_offsets.push_back(0ULL);
+        const size_t slot = base_offsets.size() - 1u;
         const bool has_q = (q.size() == s.size() && !q.empty());
         uint64_t pos = total_bases;
+        bool saw_n = false;
         for (size_t i = 0; i < s.size(); ++i) {
             uint8_t qtier = has_q ? qual_char_to_tier(q[i]) : 3u;
             uint8_t nib = encode_4bit_base_qual(s[i], qtier);
+            if (nib == 0u) saw_n = true;
             if ((pos & 1ULL) == 0ULL) {
                 data.push_back(static_cast<uint8_t>(nib << 4));
             } else {
@@ -753,15 +1162,68 @@ struct ReadPairPool {
         }
         total_bases = static_cast<size_t>(pos);
         base_offsets.push_back(pos);
+        const size_t wi = slot >> 6;
+        if (slot_has_n_bits.size() <= wi) {
+            slot_has_n_bits.resize(wi + 1u, 0ULL);
+        }
+        if (saw_n) {
+            slot_has_n_bits[wi] |= (1ULL << (slot & 63u));
+        }
     }
 
     void decode_slot_into(size_t slot, std::string& out) const {
-        uint64_t b0 = base_offsets[slot];
-        uint64_t b1 = base_offsets[slot + 1u];
-        size_t len = static_cast<size_t>(b1 - b0);
+        const uint64_t b0 = base_offsets[slot];
+        const uint64_t b1 = base_offsets[slot + 1u];
+        const size_t len = static_cast<size_t>(b1 - b0);
         out.resize(len);
-        for (size_t i = 0; i < len; ++i) {
-            out[i] = BIT4_TO_CHAR_LUT[nibble_at(b0 + i)];
+        if (len == 0u) return;
+        char* dst = out.data();
+        if (packed_2bit) {
+            uint64_t pos = b0;
+            size_t oi = 0u;
+            while (pos < b1 && (pos & 3ULL) != 0ULL) {
+                const uint8_t byte = data[static_cast<size_t>(pos >> 2)];
+                const uint8_t sh = static_cast<uint8_t>((3u - (pos & 3ULL)) * 2u);
+                dst[oi++] = BIT2_TO_CHAR_LUT[(byte >> sh) & 0x03u];
+                ++pos;
+            }
+            const uint64_t aligned_end = b1 & ~3ULL;
+            const uint8_t* src = data.data() + static_cast<size_t>(pos >> 2);
+            for (; pos < aligned_end; pos += 4ULL, ++src, oi += 4u) {
+                const uint32_t chars4 = BYTE_2BIT_TO_4CHAR_LUT[*src];
+                std::memcpy(dst + oi, &chars4, 4u);
+            }
+            while (pos < b1) {
+                const uint8_t byte = data[static_cast<size_t>(pos >> 2)];
+                const uint8_t sh = static_cast<uint8_t>((3u - (pos & 3ULL)) * 2u);
+                dst[oi++] = BIT2_TO_CHAR_LUT[(byte >> sh) & 0x03u];
+                ++pos;
+            }
+            if (has_n_in_slot(slot)) {
+                const uint64_t* n_lo = nullptr;
+                const uint64_t* n_hi = nullptr;
+                slot_n_range(slot, n_lo, n_hi);
+                for (const uint64_t* np = n_lo; np < n_hi; ++np) {
+                    dst[static_cast<size_t>(*np - b0)] = 'N';
+                }
+            }
+            return;
+        }
+        uint64_t pos = b0;
+        size_t oi = 0u;
+        if ((pos & 1ULL) != 0ULL && pos < b1) {
+            dst[oi++] = BIT4_TO_CHAR_LUT[data[static_cast<size_t>(pos >> 1)] & 0x0Fu];
+            ++pos;
+        }
+        const uint64_t aligned_end = b1 & ~1ULL;
+        const uint8_t* src = data.data() + static_cast<size_t>(pos >> 1);
+        for (; pos < aligned_end; pos += 2ULL, ++src, oi += 2u) {
+            const uint8_t byte = *src;
+            dst[oi] = BIT4_TO_CHAR_LUT[byte >> 4];
+            dst[oi + 1u] = BIT4_TO_CHAR_LUT[byte & 0x0Fu];
+        }
+        if (pos < b1) {
+            dst[oi] = BIT4_TO_CHAR_LUT[data[static_cast<size_t>(pos >> 1)] >> 4];
         }
     }
 
@@ -813,17 +1275,55 @@ struct ReadPairPool {
         base_offsets.shrink_to_fit();
         n_positions.clear();
         n_positions.shrink_to_fit();
+        slot_has_n_bits.clear();
+        slot_has_n_bits.shrink_to_fit();
         total_bases = 0;
         total_pairs = 0;
         loaded = false;
         packed_2bit = false;
     }
 
+    inline void append_encoded_nibs(const uint8_t* nibs, size_t len, bool saw_n) {
+        if (base_offsets.empty()) base_offsets.push_back(0ULL);
+        const size_t slot = base_offsets.size() - 1u;
+        uint64_t pos = total_bases;
+        size_t i = 0u;
+        if ((pos & 1ULL) != 0ULL && i < len) {
+            data.back() |= nibs[i++];
+            pos++;
+        }
+        const size_t pair_end = i + ((len - i) & ~size_t{1});
+        if (pair_end > i) {
+            const size_t old_sz = data.size();
+            const size_t add_bytes = (pair_end - i) >> 1;
+            data.resize(old_sz + add_bytes);
+            uint8_t* dst = data.data() + old_sz;
+            for (; i < pair_end; i += 2u, ++dst) {
+                *dst = static_cast<uint8_t>((nibs[i] << 4) | nibs[i + 1u]);
+            }
+            pos += (add_bytes << 1);
+        }
+        if (i < len) {
+            data.push_back(static_cast<uint8_t>(nibs[i] << 4));
+            pos++;
+        }
+        total_bases = static_cast<size_t>(pos);
+        base_offsets.push_back(pos);
+        const size_t need_words = (slot >> 6) + 1u;
+        if (slot_has_n_bits.size() < need_words) {
+            slot_has_n_bits.resize(need_words, 0ULL);
+        }
+        if (saw_n) {
+            slot_has_n_bits[slot >> 6] |= (1ULL << (slot & 63u));
+        }
+    }
+
     static ReadPairPool try_load(
         const std::string& fq1,
         const std::string& fq2,
         size_t max_pairs = 0,
-        size_t max_total_bases = DEFAULT_MAX_TOTAL_BASES
+        size_t max_total_bases = DEFAULT_MAX_TOTAL_BASES,
+        int threads = 1
     ) {
         ReadPairPool pool;
         pool.has_r2 = (!fq2.empty() && fq2 != "-");
@@ -834,6 +1334,96 @@ struct ReadPairPool {
         pool.base_offsets.reserve(262144);
         pool.base_offsets.push_back(0ULL);
         pool.data.reserve(std::min<size_t>(max_total_bases / 2 + 16, 16ULL * 1024 * 1024));
+
+        if (pool.has_r2 && f2.is_open() && threads >= 2) {
+            // Bounded-batch 2-thread parallel gzip decompression + 4-bit encoding (R1 & R2 concurrently).
+            constexpr size_t BATCH_READS = 65536u;
+            struct EncBatch {
+                std::vector<uint8_t> nibs;
+                std::vector<uint32_t> offs;
+                std::vector<uint8_t> has_n;
+                size_t count = 0u;
+                void clear() {
+                    nibs.clear();
+                    offs.clear();
+                    offs.push_back(0u);
+                    has_n.clear();
+                    count = 0u;
+                }
+            };
+            EncBatch b1, b2;
+            b1.nibs.reserve(BATCH_READS * 152u);
+            b2.nibs.reserve(BATCH_READS * 152u);
+            b1.offs.reserve(BATCH_READS + 1u);
+            b2.offs.reserve(BATCH_READS + 1u);
+            b1.has_n.reserve(BATCH_READS);
+            b2.has_n.reserve(BATCH_READS);
+
+            auto fill_side = [](FastqFileReader& fr, EncBatch& out, size_t limit) {
+                out.clear();
+                std::string s, q;
+                while (out.count < limit && fr.next_seq_with_qual(s, q)) {
+                    const size_t slen = s.size();
+                    const bool has_q = (q.size() == slen && !q.empty());
+                    const size_t old_sz = out.nibs.size();
+                    out.nibs.resize(old_sz + slen);
+                    uint8_t* dst = out.nibs.data() + old_sz;
+                    uint8_t saw_n = 0u;
+                    for (size_t i = 0; i < slen; ++i) {
+                        const uint8_t qt = has_q ? qual_char_to_tier(q[i]) : 3u;
+                        const uint8_t nib = encode_4bit_base_qual(s[i], qt);
+                        if (nib == 0u) saw_n = 1u;
+                        dst[i] = nib;
+                    }
+                    out.offs.push_back(static_cast<uint32_t>(out.nibs.size()));
+                    out.has_n.push_back(saw_n);
+                    out.count++;
+                }
+            };
+
+            while (true) {
+                size_t want = BATCH_READS;
+                if (max_pairs > 0u) {
+                    if (pool.total_pairs >= max_pairs) break;
+                    want = std::min(want, max_pairs - pool.total_pairs);
+                }
+                #pragma omp parallel sections num_threads(2)
+                {
+                    #pragma omp section
+                    {
+                        fill_side(f1, b1, want);
+                    }
+                    #pragma omp section
+                    {
+                        fill_side(f2, b2, want);
+                    }
+                }
+                const size_t n_batch = std::max(b1.count, b2.count);
+                if (n_batch == 0u) break;
+                for (size_t i = 0; i < n_batch; ++i) {
+                    const size_t l1 = (i < b1.count) ? static_cast<size_t>(b1.offs[i + 1u] - b1.offs[i]) : 0u;
+                    const size_t l2 = (i < b2.count) ? static_cast<size_t>(b2.offs[i + 1u] - b2.offs[i]) : 0u;
+                    if (pool.total_bases + l1 + l2 > max_total_bases) {
+                        pool.clear_storage();
+                        return pool;
+                    }
+                    if (l1 > 0u) {
+                        pool.append_encoded_nibs(b1.nibs.data() + b1.offs[i], l1, b1.has_n[i] != 0u);
+                    } else {
+                        pool.append_encoded_nibs(nullptr, 0u, false);
+                    }
+                    if (l2 > 0u) {
+                        pool.append_encoded_nibs(b2.nibs.data() + b2.offs[i], l2, b2.has_n[i] != 0u);
+                    } else {
+                        pool.append_encoded_nibs(nullptr, 0u, false);
+                    }
+                    pool.total_pairs++;
+                }
+                if (b1.count < want && b2.count < want) break;
+            }
+            pool.loaded = true;
+            return pool;
+        }
 
         std::string s1, s2, q1, q2;
         while (true) {
@@ -1268,7 +1858,7 @@ public:
         if (est_unique_hint > 0u) {
             // Add 10% headroom above measured prior tier unique k-mers to avoid a late power-of-two rehash
             size_t raw_per_part = (static_cast<size_t>(static_cast<double>(est_unique_hint) * 1.10) + static_cast<size_t>(NUM_PARTS) - 1u) / static_cast<size_t>(NUM_PARTS);
-            effective_init = std::clamp<size_t>(raw_per_part, effective_init, 262144u);
+            effective_init = std::clamp<size_t>(raw_per_part, 256u, 262144u);
         }
         #pragma omp parallel for num_threads(threads) schedule(static)
         for (int i = 0; i < NUM_PARTS; ++i) {
@@ -1284,9 +1874,9 @@ public:
                     512ULL * 1024 * 1024
                 );
             } else {
-                total_bytes = std::clamp<size_t>(total_bytes, 2ULL * 1024 * 1024, 512ULL * 1024 * 1024);
+                total_bytes = std::clamp<size_t>(total_bytes, 256ULL * 1024, 512ULL * 1024 * 1024);
             }
-            size_t bytes_per_part = std::max<size_t>(32ULL * 1024, total_bytes / static_cast<size_t>(NUM_PARTS));
+            size_t bytes_per_part = std::max<size_t>(4ULL * 1024, total_bytes / static_cast<size_t>(NUM_PARTS));
             size_t words = next_pow2_size(bytes_per_part / sizeof(uint64_t));
             if (words > (1ULL << 20)) words = (1ULL << 20); // cap 8 MB per shard (512 MB total)
             bloom_words_per_part = words;
@@ -1324,32 +1914,44 @@ public:
     }
 
     inline uint64_t bloom_word_mask_of(uint64_t h, size_t& widx_out) const noexcept {
-        uint64_t bh = splitmix64(h ^ 0xA0761D6478BD642FULL);
+        const uint64_t bh = splitmix64(h ^ 0xA0761D6478BD642FULL);
         widx_out = static_cast<size_t>(bh >> 6) & bloom_word_mask;
-        uint32_t b1 = static_cast<uint32_t>(bh & 63u);
-        uint32_t b2 = static_cast<uint32_t>(((bh >> 20) ^ (bh >> 40)) & 63u);
-        if (b2 == b1) b2 = (b2 + 17u) & 63u;
-        uint32_t b3 = static_cast<uint32_t>(((bh >> 11) ^ (bh >> 51)) & 63u);
-        while (b3 == b1 || b3 == b2) b3 = (b3 + 29u) & 63u;
+        const uint32_t b1 = static_cast<uint32_t>(bh & 63u);
+        // Branchless uniform sampling of 2 distinct non-zero offsets in [1, 63]
+        const uint32_t d1 = 1u + static_cast<uint32_t>((((bh >> 26) & 0xFFFFu) * 63u) >> 16);
+        const uint32_t d2 = 1u + static_cast<uint32_t>((((bh >> 42) & 0xFFFFu) * 62u) >> 16);
+        const uint32_t off3 = d2 + static_cast<uint32_t>(d2 >= d1);
+        const uint32_t b2 = (b1 + d1) & 63u;
+        const uint32_t b3 = (b1 + off3) & 63u;
         return (1ULL << b1) | (1ULL << b2) | (1ULL << b3);
     }
 
-    // Single-word 3-bit blocked atomic Bloom Filter test-and-set.
-    // Linearized by a single fetch_or instruction: lower false-positive rate under large metagenomes.
+    // Single-word 3-bit blocked atomic Bloom Filter test-and-test-and-set.
+    // Relaxed read fast path avoids RMW cache-line ping-pong on already-seen k-mers.
     inline bool bloom_seen_before(int p, uint64_t h) noexcept {
         if (!bloom_enabled) return true;
         size_t widx = 0;
-        uint64_t mask = bloom_word_mask_of(h, widx);
-        uint64_t old = bloom_parts[static_cast<size_t>(p)][widx].fetch_or(mask, std::memory_order_relaxed);
+        const uint64_t mask = bloom_word_mask_of(h, widx);
+        auto& cell = bloom_parts[static_cast<size_t>(p)][widx];
+        if ((cell.load(std::memory_order_relaxed) & mask) == mask) return true;
+        const uint64_t old = cell.fetch_or(mask, std::memory_order_relaxed);
         return (old & mask) == mask;
     }
 
     inline bool bloom_test_only(int p, uint64_t h) const noexcept {
         if (!bloom_enabled) return false;
         size_t widx = 0;
-        uint64_t mask = bloom_word_mask_of(h, widx);
-        uint64_t cur = bloom_parts[static_cast<size_t>(p)][widx].load(std::memory_order_relaxed);
+        const uint64_t mask = bloom_word_mask_of(h, widx);
+        const uint64_t cur = bloom_parts[static_cast<size_t>(p)][widx].load(std::memory_order_relaxed);
         return (cur & mask) == mask;
+    }
+
+    uint64_t approx_1x_filtered_total() const noexcept {
+        uint64_t s = 0ULL;
+        for (int p = 0; p < NUM_PARTS; ++p) {
+            s += approx_1x_filtered[static_cast<size_t>(p)].load(std::memory_order_relaxed);
+        }
+        return s;
     }
 
     inline uint32_t get_count(const IntType& canon_km) const noexcept {
@@ -1357,6 +1959,39 @@ public:
         int p = part_of_hash(h);
         const uint32_t* ptr = parts[static_cast<size_t>(p)].find_by_hash(canon_km, h);
         return ptr ? (*ptr & COUNT_MASK) : 0u;
+    }
+
+    struct HashedKmer {
+        IntType key;
+        uint64_t h;
+        uint32_t delta;
+    };
+
+    inline void flush_hashed_bucket(int p, const std::vector<HashedKmer>& bucket) {
+        if (bucket.empty()) return;
+        SpinLockGuard g(locks[static_cast<size_t>(p)]);
+        auto& mp = parts[static_cast<size_t>(p)];
+        const size_t n = bucket.size();
+        if (bloom_enabled) {
+            for (size_t i = 0; i < n; ++i) {
+                if (i + 4u < n) {
+                    const size_t pf_idx = static_cast<size_t>(bucket[i + 4u].h) & mp.mask();
+                    prefetch_write_t1(&mp.slot_at(pf_idx));
+                }
+                const auto& item = bucket[i];
+                const uint32_t init_v = (item.delta >= COUNT_MASK) ? COUNT_MASK : (1u + item.delta);
+                mp.add_sat_init_capped_with_hash(item.key, item.h, init_v, item.delta, COUNT_MASK);
+            }
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                if (i + 4u < n) {
+                    const size_t pf_idx = static_cast<size_t>(bucket[i + 4u].h) & mp.mask();
+                    prefetch_write_t1(&mp.slot_at(pf_idx));
+                }
+                const auto& item = bucket[i];
+                mp.add_sat_capped_with_hash(item.key, item.h, item.delta, COUNT_MASK);
+            }
+        }
     }
 
     inline void flush_bucket(int p, const std::vector<IntType>& bucket) {
@@ -1378,11 +2013,11 @@ public:
     void ingest_batch(const std::vector<std::string>& reads) {
         int n = static_cast<int>(reads.size());
         if (n == 0) return;
-        constexpr size_t BUCKET_FLUSH = 64;
+        constexpr size_t BUCKET_FLUSH = (sizeof(IntType) <= 16u) ? 512u : 256u;
 
         #pragma omp parallel num_threads(threads)
         {
-            std::array<std::vector<IntType>, NUM_PARTS> local;
+            std::array<std::vector<HashedKmer>, NUM_PARTS> local;
             std::array<uint64_t, NUM_PARTS> local_1x{};
             for (int p = 0; p < NUM_PARTS; ++p) local[static_cast<size_t>(p)].reserve(BUCKET_FLUSH);
 
@@ -1419,9 +2054,9 @@ public:
                         continue;
                     }
                     auto& bkt = local[static_cast<size_t>(p)];
-                    bkt.push_back(ck);
+                    bkt.push_back(HashedKmer{ck, h, 1u});
                     if (bkt.size() >= BUCKET_FLUSH) {
-                        flush_bucket(p, bkt);
+                        flush_hashed_bucket(p, bkt);
                         bkt.clear();
                     }
                 }
@@ -1431,7 +2066,7 @@ public:
                     approx_1x_filtered[static_cast<size_t>(p)].fetch_add(local_1x[static_cast<size_t>(p)], std::memory_order_relaxed);
                 }
                 if (!local[static_cast<size_t>(p)].empty()) {
-                    flush_bucket(p, local[static_cast<size_t>(p)]);
+                    flush_hashed_bucket(p, local[static_cast<size_t>(p)]);
                 }
             }
         }
@@ -1470,63 +2105,211 @@ public:
         return pairs;
     }
 
-    // Zero-I/O, zero-copy ingestion directly from 4-bit packed ReadPairPool
+    // Zero-I/O, zero-copy ingestion directly from packed ReadPairPool with
+    // branchless N-free fast path, direct-mapped write-combining cache, and pre-hashed shard flush.
     size_t ingest_pool(const ReadPairPool& pool) {
         const size_t nslots = pool.slot_count();
         if (!pool.loaded || nslots == 0) return 0;
-        constexpr size_t BUCKET_FLUSH = 64;
+        constexpr size_t BUCKET_FLUSH = (sizeof(IntType) <= 16u) ? 512u : 256u;
+        constexpr size_t LC_SIZE = 4096u;
+        constexpr size_t LC_MASK = LC_SIZE - 1u;
+        constexpr size_t LC_PROBE_WINDOW = 8192u;
+        struct LcSlot {
+            IntType key{};
+            uint64_t h = 0ULL;
+            uint32_t cnt = 0u;
+        };
 
         #pragma omp parallel num_threads(threads)
         {
-            std::array<std::vector<IntType>, NUM_PARTS> local;
+            std::array<std::vector<HashedKmer>, NUM_PARTS> local;
             std::array<uint64_t, NUM_PARTS> local_1x{};
             for (int p = 0; p < NUM_PARTS; ++p) local[static_cast<size_t>(p)].reserve(BUCKET_FLUSH);
+            std::vector<LcSlot> lc(LC_SIZE);
+            size_t lc_probes = 0u;
+            size_t lc_hits = 0u;
+            bool lc_active = true;
+
+            auto push_to_bucket = [&](const IntType& key, uint64_t h, uint32_t delta) {
+                const int p = part_of_hash(h);
+                auto& bkt = local[static_cast<size_t>(p)];
+                bkt.push_back(HashedKmer{key, h, delta});
+                if (bkt.size() >= BUCKET_FLUSH) {
+                    flush_hashed_bucket(p, bkt);
+                    bkt.clear();
+                }
+            };
+
+            auto flush_lc = [&]() {
+                for (auto& s : lc) {
+                    if (s.cnt > 0u) {
+                        push_to_bucket(s.key, s.h, s.cnt);
+                        s.cnt = 0u;
+                    }
+                }
+            };
+
+            auto emit_kmer = [&](const IntType& ck) {
+                const uint64_t h = KmerHasher<IntType>{}(ck);
+                const int p = part_of_hash(h);
+                if (!bloom_seen_before(p, h)) {
+                    local_1x[static_cast<size_t>(p)]++;
+                    return;
+                }
+                if (!lc_active) {
+                    push_to_bucket(ck, h, 1u);
+                    return;
+                }
+                auto& sl = lc[static_cast<size_t>(h) & LC_MASK];
+                if (sl.cnt != 0u) {
+                    if (sl.h == h && sl.key == ck) {
+                        if (sl.cnt < COUNT_MASK) {
+                            sl.cnt++;
+                        } else {
+                            push_to_bucket(sl.key, sl.h, sl.cnt);
+                            sl.cnt = 1u;
+                        }
+                        if (lc_probes < LC_PROBE_WINDOW) {
+                            lc_hits++;
+                            if (++lc_probes == LC_PROBE_WINDOW && lc_hits * 100u < LC_PROBE_WINDOW * 3u) {
+                                flush_lc();
+                                lc_active = false;
+                            }
+                        }
+                        return;
+                    }
+                    push_to_bucket(sl.key, sl.h, sl.cnt);
+                }
+                sl.key = ck;
+                sl.h = h;
+                sl.cnt = 1u;
+                if (lc_probes < LC_PROBE_WINDOW) {
+                    if (++lc_probes == LC_PROBE_WINDOW && lc_hits * 100u < LC_PROBE_WINDOW * 3u) {
+                        flush_lc();
+                        lc_active = false;
+                    }
+                }
+            };
 
             #pragma omp for schedule(static, 2048)
             for (size_t slot = 0; slot < nslots; ++slot) {
-                uint64_t b0 = pool.base_offsets[slot];
-                uint64_t b1 = pool.base_offsets[slot + 1u];
+                const uint64_t b0 = pool.base_offsets[slot];
+                const uint64_t b1 = pool.base_offsets[slot + 1u];
                 if (b1 - b0 < static_cast<uint64_t>(k)) continue;
-                IntType fwd = codec.zero();
-                IntType rc = codec.zero();
-                int valid = 0;
-                for (uint64_t i = b0; i < b1; ++i) {
-                    uint8_t b = pool.base_2bit_at(i);
-                    if (b == 0xFF) {
-                        fwd = codec.zero();
-                        rc = codec.zero();
-                        valid = 0;
-                        continue;
-                    }
-                    if (valid < k) {
-                        fwd = codec.shift_left(fwd, b);
-                        valid++;
-                        if (valid < k) continue;
-                        rc = codec.rev_comp(fwd);
+
+                if (!pool.has_n_in_slot(slot)) {
+                    const uint64_t pre_end = b0 + static_cast<uint64_t>(k - 1);
+                    IntType fwd = codec.zero();
+                    if (pool.packed_2bit) {
+                        for (uint64_t pos = b0; pos < pre_end; ++pos) {
+                            const uint8_t byte = pool.data[static_cast<size_t>(pos >> 2)];
+                            const uint8_t sh = static_cast<uint8_t>((3u - (pos & 3ULL)) * 2u);
+                            fwd = codec.shift_left(fwd, static_cast<uint8_t>((byte >> sh) & 0x03u));
+                        }
+                        {
+                            const uint8_t byte = pool.data[static_cast<size_t>(pre_end >> 2)];
+                            const uint8_t sh = static_cast<uint8_t>((3u - (pre_end & 3ULL)) * 2u);
+                            fwd = codec.shift_left(fwd, static_cast<uint8_t>((byte >> sh) & 0x03u));
+                        }
+                        IntType rc = codec.rev_comp(fwd);
+                        emit_kmer((fwd < rc) ? fwd : rc);
+
+                        uint64_t pos = pre_end + 1u;
+                        while (pos < b1 && (pos & 3ULL) != 0ULL) {
+                            const uint8_t byte = pool.data[static_cast<size_t>(pos >> 2)];
+                            const uint8_t sh = static_cast<uint8_t>((3u - (pos & 3ULL)) * 2u);
+                            codec.shift_left_pair(fwd, rc, static_cast<uint8_t>((byte >> sh) & 0x03u));
+                            emit_kmer((fwd < rc) ? fwd : rc);
+                            ++pos;
+                        }
+                        const uint64_t aligned_end = b1 & ~3ULL;
+                        const uint8_t* ptr = pool.data.data() + static_cast<size_t>(pos >> 2);
+                        for (; pos < aligned_end; pos += 4ULL, ++ptr) {
+                            const uint8_t byte = *ptr;
+                            codec.shift_left_pair(fwd, rc, static_cast<uint8_t>((byte >> 6) & 0x03u));
+                            emit_kmer((fwd < rc) ? fwd : rc);
+                            codec.shift_left_pair(fwd, rc, static_cast<uint8_t>((byte >> 4) & 0x03u));
+                            emit_kmer((fwd < rc) ? fwd : rc);
+                            codec.shift_left_pair(fwd, rc, static_cast<uint8_t>((byte >> 2) & 0x03u));
+                            emit_kmer((fwd < rc) ? fwd : rc);
+                            codec.shift_left_pair(fwd, rc, static_cast<uint8_t>(byte & 0x03u));
+                            emit_kmer((fwd < rc) ? fwd : rc);
+                        }
+                        while (pos < b1) {
+                            const uint8_t byte = pool.data[static_cast<size_t>(pos >> 2)];
+                            const uint8_t sh = static_cast<uint8_t>((3u - (pos & 3ULL)) * 2u);
+                            codec.shift_left_pair(fwd, rc, static_cast<uint8_t>((byte >> sh) & 0x03u));
+                            emit_kmer((fwd < rc) ? fwd : rc);
+                            ++pos;
+                        }
                     } else {
-                        codec.shift_left_pair(fwd, rc, b);
+                        for (uint64_t pos = b0; pos < pre_end; ++pos) {
+                            const uint8_t byte = pool.data[static_cast<size_t>(pos >> 1)];
+                            const uint8_t b = (pos & 1ULL) ? static_cast<uint8_t>(byte & 0x03u) : static_cast<uint8_t>((byte >> 4) & 0x03u);
+                            fwd = codec.shift_left(fwd, b);
+                        }
+                        {
+                            const uint8_t byte = pool.data[static_cast<size_t>(pre_end >> 1)];
+                            const uint8_t b = (pre_end & 1ULL) ? static_cast<uint8_t>(byte & 0x03u) : static_cast<uint8_t>((byte >> 4) & 0x03u);
+                            fwd = codec.shift_left(fwd, b);
+                        }
+                        IntType rc = codec.rev_comp(fwd);
+                        emit_kmer((fwd < rc) ? fwd : rc);
+
+                        uint64_t pos = pre_end + 1u;
+                        if ((pos & 1ULL) != 0ULL && pos < b1) {
+                            const uint8_t byte = pool.data[static_cast<size_t>(pos >> 1)];
+                            codec.shift_left_pair(fwd, rc, static_cast<uint8_t>(byte & 0x03u));
+                            emit_kmer((fwd < rc) ? fwd : rc);
+                            ++pos;
+                        }
+                        const uint64_t aligned_end = b1 & ~1ULL;
+                        const uint8_t* ptr = pool.data.data() + static_cast<size_t>(pos >> 1);
+                        for (; pos < aligned_end; pos += 2ULL, ++ptr) {
+                            const uint8_t byte = *ptr;
+                            codec.shift_left_pair(fwd, rc, static_cast<uint8_t>((byte >> 4) & 0x03u));
+                            emit_kmer((fwd < rc) ? fwd : rc);
+                            codec.shift_left_pair(fwd, rc, static_cast<uint8_t>(byte & 0x03u));
+                            emit_kmer((fwd < rc) ? fwd : rc);
+                        }
+                        if (pos < b1) {
+                            const uint8_t byte = pool.data[static_cast<size_t>(pos >> 1)];
+                            codec.shift_left_pair(fwd, rc, static_cast<uint8_t>((byte >> 4) & 0x03u));
+                            emit_kmer((fwd < rc) ? fwd : rc);
+                        }
                     }
-                    IntType ck = (fwd < rc) ? fwd : rc;
-                    uint64_t h = KmerHasher<IntType>{}(ck);
-                    int p = part_of_hash(h);
-                    if (!bloom_seen_before(p, h)) {
-                        local_1x[static_cast<size_t>(p)]++;
-                        continue;
-                    }
-                    auto& bkt = local[static_cast<size_t>(p)];
-                    bkt.push_back(ck);
-                    if (bkt.size() >= BUCKET_FLUSH) {
-                        flush_bucket(p, bkt);
-                        bkt.clear();
-                    }
+                } else {
+                    IntType fwd = codec.zero();
+                    IntType rc = codec.zero();
+                    int valid = 0;
+                    pool.for_each_base_in_slot(
+                        slot,
+                        [&](uint8_t b) {
+                            if (valid < k) {
+                                fwd = codec.shift_left(fwd, b);
+                                valid++;
+                                if (valid < k) return;
+                                rc = codec.rev_comp(fwd);
+                            } else {
+                                codec.shift_left_pair(fwd, rc, b);
+                            }
+                            emit_kmer((fwd < rc) ? fwd : rc);
+                        },
+                        [&]() {
+                            fwd = codec.zero();
+                            rc = codec.zero();
+                            valid = 0;
+                        }
+                    );
                 }
             }
+            if (lc_active) flush_lc();
             for (int p = 0; p < NUM_PARTS; ++p) {
                 if (local_1x[static_cast<size_t>(p)] > 0) {
                     approx_1x_filtered[static_cast<size_t>(p)].fetch_add(local_1x[static_cast<size_t>(p)], std::memory_order_relaxed);
                 }
                 if (!local[static_cast<size_t>(p)].empty()) {
-                    flush_bucket(p, local[static_cast<size_t>(p)]);
+                    flush_hashed_bucket(p, local[static_cast<size_t>(p)]);
                 }
             }
         }
@@ -1540,13 +2323,86 @@ public:
     size_t ingest_merged_pool(const MergedPoolT& mp) {
         const size_t nslots = mp.size();
         if (nslots == 0u || mp.base_offsets.size() < nslots + 1u) return 0u;
-        constexpr size_t BUCKET_FLUSH = 64;
+        constexpr size_t BUCKET_FLUSH = (sizeof(IntType) <= 16u) ? 512u : 256u;
+        constexpr size_t LC_SIZE = 4096u;
+        constexpr size_t LC_MASK = LC_SIZE - 1u;
+        constexpr size_t LC_PROBE_WINDOW = 8192u;
+        struct LcSlot {
+            IntType key{};
+            uint64_t h = 0;
+            uint32_t cnt = 0;
+        };
 
         #pragma omp parallel num_threads(threads)
         {
-            std::array<std::vector<IntType>, NUM_PARTS> local;
+            std::array<std::vector<HashedKmer>, NUM_PARTS> local;
             std::array<uint64_t, NUM_PARTS> local_1x{};
             for (int p = 0; p < NUM_PARTS; ++p) local[static_cast<size_t>(p)].reserve(BUCKET_FLUSH);
+            std::vector<LcSlot> lc(LC_SIZE);
+            size_t lc_probes = 0u;
+            size_t lc_hits = 0u;
+            bool lc_active = true;
+
+            auto push_to_bucket = [&](const IntType& key, uint64_t h, uint32_t delta) {
+                const int p = part_of_hash(h);
+                auto& bkt = local[static_cast<size_t>(p)];
+                bkt.push_back(HashedKmer{key, h, delta});
+                if (bkt.size() >= BUCKET_FLUSH) {
+                    flush_hashed_bucket(p, bkt);
+                    bkt.clear();
+                }
+            };
+
+            auto flush_lc = [&]() {
+                for (auto& s : lc) {
+                    if (s.cnt > 0u) {
+                        push_to_bucket(s.key, s.h, s.cnt);
+                        s.cnt = 0u;
+                    }
+                }
+            };
+
+            auto emit_kmer = [&](const IntType& ck) {
+                const uint64_t h = KmerHasher<IntType>{}(ck);
+                const int p = part_of_hash(h);
+                if (!bloom_seen_before(p, h)) {
+                    local_1x[static_cast<size_t>(p)]++;
+                    return;
+                }
+                if (!lc_active) {
+                    push_to_bucket(ck, h, 1u);
+                    return;
+                }
+                auto& sl = lc[static_cast<size_t>(h) & LC_MASK];
+                if (sl.cnt != 0u) {
+                    if (sl.h == h && sl.key == ck) {
+                        if (sl.cnt < COUNT_MASK) {
+                            sl.cnt++;
+                        } else {
+                            push_to_bucket(sl.key, sl.h, sl.cnt);
+                            sl.cnt = 1u;
+                        }
+                        if (lc_probes < LC_PROBE_WINDOW) {
+                            lc_hits++;
+                            if (++lc_probes == LC_PROBE_WINDOW && lc_hits * 100u < LC_PROBE_WINDOW * 3u) {
+                                flush_lc();
+                                lc_active = false;
+                            }
+                        }
+                        return;
+                    }
+                    push_to_bucket(sl.key, sl.h, sl.cnt);
+                }
+                sl.key = ck;
+                sl.h = h;
+                sl.cnt = 1u;
+                if (lc_probes < LC_PROBE_WINDOW) {
+                    if (++lc_probes == LC_PROBE_WINDOW && lc_hits * 100u < LC_PROBE_WINDOW * 3u) {
+                        flush_lc();
+                        lc_active = false;
+                    }
+                }
+            };
 
             #pragma omp for schedule(static, 2048)
             for (size_t slot = 0; slot < nslots; ++slot) {
@@ -1572,27 +2428,16 @@ public:
                     } else {
                         codec.shift_left_pair(fwd, rc, b);
                     }
-                    IntType ck = (fwd < rc) ? fwd : rc;
-                    uint64_t h = KmerHasher<IntType>{}(ck);
-                    int p = part_of_hash(h);
-                    if (!bloom_seen_before(p, h)) {
-                        local_1x[static_cast<size_t>(p)]++;
-                        continue;
-                    }
-                    auto& bkt = local[static_cast<size_t>(p)];
-                    bkt.push_back(ck);
-                    if (bkt.size() >= BUCKET_FLUSH) {
-                        flush_bucket(p, bkt);
-                        bkt.clear();
-                    }
+                    emit_kmer((fwd < rc) ? fwd : rc);
                 }
             }
+            if (lc_active) flush_lc();
             for (int p = 0; p < NUM_PARTS; ++p) {
                 if (local_1x[static_cast<size_t>(p)] > 0) {
                     approx_1x_filtered[static_cast<size_t>(p)].fetch_add(local_1x[static_cast<size_t>(p)], std::memory_order_relaxed);
                 }
                 if (!local[static_cast<size_t>(p)].empty()) {
-                    flush_bucket(p, local[static_cast<size_t>(p)]);
+                    flush_hashed_bucket(p, local[static_cast<size_t>(p)]);
                 }
             }
         }
@@ -1693,89 +2538,95 @@ public:
         const uint32_t target_cov = std::min(min_cov, COUNT_MASK);
         const size_t max_gap_len = static_cast<size_t>(k);
 
+        struct KPosInfo {
+            IntType ck;
+            int part;
+            uint32_t count;
+        };
+
+        auto flush_seg = [&](std::vector<KPosInfo>& seg, std::array<std::vector<IntType>, NUM_PARTS>& local_rescue) {
+            const size_t m = seg.size();
+            if (m < 7) {
+                seg.clear();
+                return;
+            }
+            size_t run_solid = 0;
+            bool have_left_anchor = false;
+            size_t gap_start = 0;
+            bool in_gap = false;
+            bool gap_valid = false;
+            for (size_t i = 0; i < m; ++i) {
+                if (seg[i].count >= target_cov) {
+                    run_solid++;
+                    if (in_gap && run_solid >= 3) {
+                        size_t gap_end = i - run_solid + 1;
+                        size_t gap_len = gap_end - gap_start;
+                        if (gap_valid && gap_len >= 1 && gap_len <= max_gap_len) {
+                            for (size_t g = gap_start; g < gap_end; ++g) {
+                                local_rescue[static_cast<size_t>(seg[g].part)].push_back(seg[g].ck);
+                            }
+                        }
+                        in_gap = false;
+                        gap_valid = false;
+                        have_left_anchor = true;
+                    } else if (!in_gap && run_solid >= 3) {
+                        have_left_anchor = true;
+                    }
+                } else {
+                    if (in_gap) {
+                        if (run_solid > 0) {
+                            in_gap = false;
+                            gap_valid = false;
+                            have_left_anchor = false;
+                        } else if (seg[i].count < 2u || (i - gap_start + 1) > max_gap_len) {
+                            gap_valid = false;
+                        }
+                    } else if (have_left_anchor) {
+                        in_gap = true;
+                        gap_start = i;
+                        gap_valid = (seg[i].count >= 2u);
+                    }
+                    run_solid = 0;
+                }
+            }
+            seg.clear();
+        };
+
         auto scan_read_into = [&](
             std::string_view sv,
+            std::vector<KPosInfo>& seg,
             std::array<std::vector<IntType>, NUM_PARTS>& local_rescue
         ) {
             if (sv.size() < static_cast<size_t>(k)) return;
-            struct KPosInfo {
-                IntType ck;
-                int part;
-                uint32_t count;
-            };
-            std::vector<KPosInfo> seg;
-            seg.reserve(sv.size());
-
-            auto flush_seg = [&]() {
-                const size_t m = seg.size();
-                if (m < 7) {
-                    seg.clear();
-                    return;
-                }
-                size_t run_solid = 0;
-                bool have_left_anchor = false;
-                size_t gap_start = 0;
-                bool in_gap = false;
-                bool gap_valid = false;
-                for (size_t i = 0; i < m; ++i) {
-                    if (seg[i].count >= target_cov) {
-                        run_solid++;
-                        if (in_gap && run_solid >= 3) {
-                            size_t gap_end = i - run_solid + 1;
-                            size_t gap_len = gap_end - gap_start;
-                            if (gap_valid && gap_len >= 1 && gap_len <= max_gap_len) {
-                                for (size_t g = gap_start; g < gap_end; ++g) {
-                                    local_rescue[static_cast<size_t>(seg[g].part)].push_back(seg[g].ck);
-                                }
-                            }
-                            in_gap = false;
-                            gap_valid = false;
-                            have_left_anchor = true;
-                        } else if (!in_gap && run_solid >= 3) {
-                            have_left_anchor = true;
-                        }
-                    } else {
-                        if (in_gap) {
-                            if (run_solid > 0) {
-                                in_gap = false;
-                                gap_valid = false;
-                                have_left_anchor = false;
-                            } else if (seg[i].count < 2u || (i - gap_start + 1) > max_gap_len) {
-                                gap_valid = false;
-                            }
-                        } else if (have_left_anchor) {
-                            in_gap = true;
-                            gap_start = i;
-                            gap_valid = (seg[i].count >= 2u);
-                        }
-                        run_solid = 0;
-                    }
-                }
-                seg.clear();
-            };
-
-            IntType curr = codec.zero();
+            seg.clear();
+            IntType fwd = codec.zero();
+            IntType rc = codec.zero();
             int valid = 0;
             for (size_t i = 0; i < sv.size(); ++i) {
                 uint8_t b = char_to_2bit(sv[i]);
                 if (b == 0xFF) {
-                    flush_seg();
-                    curr = codec.zero();
+                    flush_seg(seg, local_rescue);
+                    fwd = codec.zero();
+                    rc = codec.zero();
                     valid = 0;
                     continue;
                 }
-                curr = codec.shift_left(curr, b);
-                valid++;
-                if (valid >= k) {
-                    IntType ck = codec.canonical(curr);
-                    uint64_t h = KmerHasher<IntType>{}(ck);
-                    int p = part_of_hash(h);
-                    const uint32_t* ptr = parts[static_cast<size_t>(p)].find_by_hash(ck, h);
-                    uint32_t c = ptr ? (*ptr & COUNT_MASK) : 0u;
-                    seg.push_back({ck, p, c});
+                if (valid < k) {
+                    fwd = codec.shift_left(fwd, b);
+                    valid++;
+                    if (valid < k) continue;
+                    rc = codec.rev_comp(fwd);
+                } else {
+                    codec.shift_left_pair(fwd, rc, b);
                 }
+                const IntType ck = (fwd < rc) ? fwd : rc;
+                const uint64_t h = KmerHasher<IntType>{}(ck);
+                const int p = part_of_hash(h);
+                const uint32_t* ptr = parts[static_cast<size_t>(p)].find_by_hash(ck, h);
+                const uint32_t c = ptr ? (*ptr & COUNT_MASK) : 0u;
+                seg.push_back({ck, p, c});
             }
-            flush_seg();
+            flush_seg(seg, local_rescue);
         };
 
         std::array<std::vector<IntType>, NUM_PARTS> global_rescue;
@@ -1784,12 +2635,41 @@ public:
             #pragma omp parallel num_threads(threads)
             {
                 std::array<std::vector<IntType>, NUM_PARTS> local_rescue;
-                std::string buf;
+                std::vector<KPosInfo> seg;
+                seg.reserve(512);
                 #pragma omp for schedule(static, 2048)
                 for (size_t slot = 0; slot < nslots; ++slot) {
                     if (pool->seq_len(slot) < static_cast<size_t>(k)) continue;
-                    pool->decode_slot_into(slot, buf);
-                    scan_read_into(buf, local_rescue);
+                    seg.clear();
+                    IntType fwd = codec.zero();
+                    IntType rc = codec.zero();
+                    int valid = 0;
+                    pool->for_each_base_in_slot(
+                        slot,
+                        [&](uint8_t b) {
+                            if (valid < k) {
+                                fwd = codec.shift_left(fwd, b);
+                                valid++;
+                                if (valid < k) return;
+                                rc = codec.rev_comp(fwd);
+                            } else {
+                                codec.shift_left_pair(fwd, rc, b);
+                            }
+                            const IntType ck = (fwd < rc) ? fwd : rc;
+                            const uint64_t h = KmerHasher<IntType>{}(ck);
+                            const int p = part_of_hash(h);
+                            const uint32_t* ptr = parts[static_cast<size_t>(p)].find_by_hash(ck, h);
+                            const uint32_t c = ptr ? (*ptr & COUNT_MASK) : 0u;
+                            seg.push_back({ck, p, c});
+                        },
+                        [&]() {
+                            flush_seg(seg, local_rescue);
+                            fwd = codec.zero();
+                            rc = codec.zero();
+                            valid = 0;
+                        }
+                    );
+                    flush_seg(seg, local_rescue);
                 }
                 #pragma omp critical(mercy_merge)
                 {
@@ -1818,9 +2698,11 @@ public:
                 #pragma omp parallel num_threads(threads)
                 {
                     std::array<std::vector<IntType>, NUM_PARTS> local_rescue;
+                    std::vector<KPosInfo> seg;
+                    seg.reserve(512);
                     #pragma omp for schedule(dynamic, 256)
                     for (int i = 0; i < n; ++i) {
-                        scan_read_into(batch[static_cast<size_t>(i)], local_rescue);
+                        scan_read_into(batch[static_cast<size_t>(i)], seg, local_rescue);
                     }
                     #pragma omp critical(mercy_merge)
                     {
@@ -2178,11 +3060,86 @@ public:
                 int tid = omp_get_thread_num();
                 auto& lm = t_maps[static_cast<size_t>(tid)];
                 std::string buf;
+                struct PosKm { IntType km; uint32_t solid; size_t pos; };
+                std::vector<PosKm> seg;
+                seg.reserve(512);
                 #pragma omp for schedule(static, 2048)
                 for (size_t slot = 0; slot < nslots; ++slot) {
-                    if (pool->seq_len(slot) < static_cast<size_t>(k) + 3u) continue;
-                    pool->decode_slot_into(slot, buf);
-                    scan_read(buf, lm);
+                    const size_t L = pool->seq_len(slot);
+                    if (L < static_cast<size_t>(k) + 3u) continue;
+                    seg.clear();
+                    bool decoded = false;
+                    auto flush_slot = [&]() {
+                        const size_t m = seg.size();
+                        if (m < 5) { seg.clear(); return; }
+                        size_t run = 0;
+                        bool in_gap = false;
+                        size_t gap_start = 0;
+                        IntType l_anchor = codec.zero();
+                        for (size_t i = 0; i < m; ++i) {
+                            if (seg[i].solid) {
+                                run++;
+                                if (in_gap && run >= 2) {
+                                    size_t gap_end = i - run + 1;
+                                    size_t gap_len = gap_end - gap_start;
+                                    if (gap_len >= 1 && gap_len <= max_gap_len && has_left_dead(seg[gap_end].km)) {
+                                        size_t sub_pos = seg[gap_start].pos;
+                                        size_t sub_len = (seg[gap_end].pos - seg[gap_start].pos) + static_cast<size_t>(k);
+                                        if (sub_pos + sub_len <= L) {
+                                            if (!decoded) {
+                                                pool->decode_slot_into(slot, buf);
+                                                decoded = true;
+                                            }
+                                            vote_cand(lm, l_anchor, seg[gap_end].km, buf.substr(sub_pos, sub_len));
+                                        }
+                                    }
+                                    in_gap = false;
+                                }
+                            } else {
+                                if (!in_gap && run >= 2 && has_right_dead(seg[i - 1].km)) {
+                                    in_gap = true;
+                                    gap_start = i;
+                                    l_anchor = seg[i - 1].km;
+                                } else if (in_gap && (i - gap_start + 1 > max_gap_len || run > 0)) {
+                                    in_gap = false;
+                                }
+                                run = 0;
+                            }
+                        }
+                        seg.clear();
+                    };
+
+                    IntType fwd = codec.zero();
+                    IntType rc = codec.zero();
+                    int valid = 0;
+                    size_t rel_i = 0;
+                    pool->for_each_base_in_slot(
+                        slot,
+                        [&](uint8_t b) {
+                            if (valid < k) {
+                                fwd = codec.shift_left(fwd, b);
+                                valid++;
+                                if (valid >= k) {
+                                    rc = codec.rev_comp(fwd);
+                                    const IntType ck = (fwd < rc) ? fwd : rc;
+                                    seg.push_back({fwd, is_solid_ck(ck) ? 1u : 0u, rel_i + 1u - static_cast<size_t>(k)});
+                                }
+                            } else {
+                                codec.shift_left_pair(fwd, rc, b);
+                                const IntType ck = (fwd < rc) ? fwd : rc;
+                                seg.push_back({fwd, is_solid_ck(ck) ? 1u : 0u, rel_i + 1u - static_cast<size_t>(k)});
+                            }
+                            ++rel_i;
+                        },
+                        [&]() {
+                            flush_slot();
+                            fwd = codec.zero();
+                            rc = codec.zero();
+                            valid = 0;
+                            ++rel_i;
+                        }
+                    );
+                    flush_slot();
                 }
             }
         } else {
@@ -2354,22 +3311,21 @@ public:
             return parts[static_cast<size_t>(p)].find_index_by_hash(ck, h, sidx_out);
         };
 
-        auto is_solid_ck = [&](const IntType& ck) -> bool {
-            uint64_t h = KmerHasher<IntType>{}(ck);
-            int p = part_of_hash(h);
+        auto is_solid_ck_nonatomic = [&](const IntType& ck) -> bool {
+            const uint64_t h = KmerHasher<IntType>{}(ck);
+            const int p = part_of_hash(h);
             const uint32_t* ptr = parts[static_cast<size_t>(p)].find_by_hash(ck, h);
-            return ptr != nullptr && (atomic_load_u32(ptr) & COUNT_MASK) >= min_cov;
-        };
-
-        auto is_solid_orient = [&](const IntType& oriented_km) -> bool {
-            return is_solid_ck(codec.canonical(oriented_km));
+            return ptr != nullptr && (*ptr & COUNT_MASK) >= min_cov;
         };
 
         auto is_palindrome_k1 = [&](const IntType& k1) -> bool {
+            if ((k & 1) == 0) return false; // odd (k-1)-mer can never equal its reverse complement
+            if ((codec.first_base_k1(k1) ^ codec.last_base(k1)) != 3u) return false;
             return k1 == codec.rev_comp_k1(k1);
         };
 
-        // Phase 1: 64-shard parallel 8-bit degree bitmap (low 4 bits = fwd out_mask, high 4 bits = fwd in_mask)
+        // Phase 1: 64-shard parallel 8-bit degree bitmap (low 4 bits = fwd out_mask, high 4 bits = fwd in_mask).
+        // Precomputes ck_rc once per solid k-mer to eliminate 87.5% of rev_comp calls; no concurrent writes in Phase 1.
         std::array<std::vector<uint8_t>, NUM_PARTS> deg_masks;
         #pragma omp parallel for num_threads(threads) schedule(dynamic, 1)
         for (int p = 0; p < NUM_PARTS; ++p) {
@@ -2385,10 +3341,20 @@ public:
                 if (slot.dist == 0) continue;
                 if ((slot.val & COUNT_MASK) >= min_cov) {
                     const IntType& ck = slot.key;
+                    const IntType ck_rc = codec.rev_comp(ck);
                     uint8_t dm = 0u;
                     for (uint8_t b = 0; b < 4; ++b) {
-                        if (is_solid_orient(codec.shift_left(ck, b))) dm |= static_cast<uint8_t>(1u << b);
-                        if (is_solid_orient(codec.shift_right(ck, b))) dm |= static_cast<uint8_t>(1u << (4u + b));
+                        const uint8_t b_comp = static_cast<uint8_t>(b ^ 3u);
+                        const IntType r_fwd = codec.shift_left(ck, b);
+                        const IntType r_rc = codec.shift_right(ck_rc, b_comp);
+                        if (is_solid_ck_nonatomic((r_fwd < r_rc) ? r_fwd : r_rc)) {
+                            dm |= static_cast<uint8_t>(1u << b);
+                        }
+                        const IntType l_fwd = codec.shift_right(ck, b);
+                        const IntType l_rc = codec.shift_left(ck_rc, b_comp);
+                        if (is_solid_ck_nonatomic((l_fwd < l_rc) ? l_fwd : l_rc)) {
+                            dm |= static_cast<uint8_t>(1u << (4u + b));
+                        }
                     }
                     dm_vec[s] = dm;
                 }
@@ -2409,49 +3375,75 @@ public:
             return is_fwd_slot ? idx : static_cast<uint8_t>(idx ^ 3u);
         };
 
-        auto next_unique_out_dm = [&](const IntType& curr_edge, const IntType& curr_ck, uint8_t curr_dm, IntType& out_edge, IntType& out_ck, uint8_t& out_dm) -> bool {
-            IntType v = codec.suffix_k1(curr_edge);
+        auto next_unique_out_dm = [&](
+            const IntType& curr_edge,
+            const IntType& curr_rc,
+            const IntType& curr_ck,
+            uint8_t curr_dm,
+            IntType& out_edge,
+            IntType& out_rc,
+            IntType& out_ck,
+            uint8_t& out_dm,
+            uint32_t*& out_ptr
+        ) -> bool {
+            const IntType v = codec.suffix_k1(curr_edge);
             if (is_palindrome_k1(v)) return false;
-            bool is_fwd = (curr_edge == curr_ck);
-            uint8_t om = orient_out_mask(curr_dm, is_fwd);
+            const bool is_fwd = (curr_edge == curr_ck);
+            const uint8_t om = orient_out_mask(curr_dm, is_fwd);
             if (std::popcount(static_cast<unsigned>(om)) != 1) return false;
-            uint8_t b_out = single_base_from_mask(om, is_fwd);
-            IntType nxt = codec.shift_left(curr_edge, b_out);
-            if (nxt == codec.rev_comp(curr_edge)) return false;
-            IntType nck = codec.canonical(nxt);
+            const uint8_t b_out = single_base_from_mask(om, is_fwd);
+            const IntType nxt = codec.shift_left(curr_edge, b_out);
+            if (nxt == curr_rc) return false;
+            const IntType nrc = codec.shift_right(curr_rc, static_cast<uint8_t>(b_out ^ 3u));
+            const IntType nck = (nxt < nrc) ? nxt : nrc;
             int np = 0;
             size_t ns = 0;
-            const uint32_t* nptr = lookup_slot_deg(nck, np, ns);
+            uint32_t* nptr = lookup_slot_deg(nck, np, ns);
             if (!nptr || (atomic_load_u32(nptr) & COUNT_MASK) < min_cov) return false;
-            uint8_t ndm = deg_masks[static_cast<size_t>(np)][ns];
-            uint8_t nim = orient_in_mask(ndm, nxt == nck);
+            const uint8_t ndm = deg_masks[static_cast<size_t>(np)][ns];
+            const uint8_t nim = orient_in_mask(ndm, nxt == nck);
             if (std::popcount(static_cast<unsigned>(nim)) != 1) return false;
             out_edge = nxt;
+            out_rc = nrc;
             out_ck = nck;
             out_dm = ndm;
+            out_ptr = nptr;
             return true;
         };
 
-        auto prev_unique_in_dm = [&](const IntType& curr_edge, const IntType& curr_ck, uint8_t curr_dm, IntType& in_edge, IntType& in_ck, uint8_t& in_dm) -> bool {
-            IntType u = codec.prefix_k1(curr_edge);
+        auto prev_unique_in_dm = [&](
+            const IntType& curr_edge,
+            const IntType& curr_rc,
+            const IntType& curr_ck,
+            uint8_t curr_dm,
+            IntType& in_edge,
+            IntType& in_rc,
+            IntType& in_ck,
+            uint8_t& in_dm,
+            uint32_t*& in_ptr
+        ) -> bool {
+            const IntType u = codec.prefix_k1(curr_edge);
             if (is_palindrome_k1(u)) return false;
-            bool is_fwd = (curr_edge == curr_ck);
-            uint8_t im = orient_in_mask(curr_dm, is_fwd);
+            const bool is_fwd = (curr_edge == curr_ck);
+            const uint8_t im = orient_in_mask(curr_dm, is_fwd);
             if (std::popcount(static_cast<unsigned>(im)) != 1) return false;
-            uint8_t b_in = single_base_from_mask(im, is_fwd);
-            IntType prv = codec.shift_right(curr_edge, b_in);
-            if (prv == codec.rev_comp(curr_edge)) return false;
-            IntType pck = codec.canonical(prv);
+            const uint8_t b_in = single_base_from_mask(im, is_fwd);
+            const IntType prv = codec.shift_right(curr_edge, b_in);
+            if (prv == curr_rc) return false;
+            const IntType prc = codec.shift_left(curr_rc, static_cast<uint8_t>(b_in ^ 3u));
+            const IntType pck = (prv < prc) ? prv : prc;
             int pp = 0;
             size_t ps = 0;
-            const uint32_t* pptr = lookup_slot_deg(pck, pp, ps);
+            uint32_t* pptr = lookup_slot_deg(pck, pp, ps);
             if (!pptr || (atomic_load_u32(pptr) & COUNT_MASK) < min_cov) return false;
-            uint8_t pdm = deg_masks[static_cast<size_t>(pp)][ps];
-            uint8_t pom = orient_out_mask(pdm, prv == pck);
+            const uint8_t pdm = deg_masks[static_cast<size_t>(pp)][ps];
+            const uint8_t pom = orient_out_mask(pdm, prv == pck);
             if (std::popcount(static_cast<unsigned>(pom)) != 1) return false;
             in_edge = prv;
+            in_rc = prc;
             in_ck = pck;
             in_dm = pdm;
+            in_ptr = pptr;
             return true;
         };
 
@@ -2490,22 +3482,24 @@ public:
             return u;
         };
 
-        // Helper: try claiming a list of edges via atomic VISITED_BIT, truncating strictly on collision.
-        auto claim_edges = [&](const std::vector<IntType>& full_edges, bool is_cycle, std::vector<Unitig>& dst) {
+        struct WalkStep {
+            IntType edge;
+            uint32_t* ptr;
+        };
+
+        // Helper: try claiming a list of edges via cached slot pointers + atomic VISITED_BIT,
+        // truncating strictly on collision without secondary hash lookups.
+        auto claim_edges = [&](const std::vector<WalkStep>& full_edges, bool is_cycle, std::vector<Unitig>& dst) {
             std::vector<IntType> clean_edges;
             std::vector<uint32_t> clean_covs;
             clean_edges.reserve(full_edges.size());
             clean_covs.reserve(full_edges.size());
-            for (const auto& e : full_edges) {
-                IntType eck = codec.canonical(e);
-                int ep = 0;
-                size_t es = 0;
-                uint32_t* eptr = lookup_slot_deg(eck, ep, es);
-                if (!eptr) {
+            for (const auto& st : full_edges) {
+                if (!st.ptr) {
                     is_cycle = false;
                     break;
                 }
-                uint32_t old = atomic_fetch_or_u32(eptr, VISITED_BIT);
+                uint32_t old = atomic_fetch_or_u32(st.ptr, VISITED_BIT);
                 if ((old & VISITED_BIT) != 0u) {
                     if (!clean_edges.empty()) {
                         is_cycle = false;
@@ -2513,7 +3507,7 @@ public:
                     }
                     continue;
                 }
-                clean_edges.push_back(e);
+                clean_edges.push_back(st.edge);
                 clean_covs.push_back(old & COUNT_MASK);
             }
             if (clean_edges.empty()) return;
@@ -2531,7 +3525,7 @@ public:
         std::array<std::vector<Unitig>, NUM_PARTS> shard_unitigs;
         #pragma omp parallel num_threads(threads)
         {
-            std::vector<IntType> full_edges;
+            std::vector<WalkStep> full_edges;
             #pragma omp for schedule(dynamic, 1)
             for (int p = 0; p < NUM_PARTS; ++p) {
                 auto& mp = parts[static_cast<size_t>(p)];
@@ -2553,30 +3547,35 @@ public:
                     }
 
                     const IntType seed_ck = slot.key;
+                    const IntType seed_rc = codec.rev_comp(seed_ck);
                     const uint8_t seed_dm = dm_vec[s];
-                    IntType dummy_e = codec.zero(), dummy_ck = codec.zero();
+                    IntType dummy_e = codec.zero(), dummy_rc = codec.zero(), dummy_ck = codec.zero();
                     uint8_t dummy_dm = 0u;
-                    bool can_r = next_unique_out_dm(seed_ck, seed_ck, seed_dm, dummy_e, dummy_ck, dummy_dm);
-                    bool can_l = prev_unique_in_dm(seed_ck, seed_ck, seed_dm, dummy_e, dummy_ck, dummy_dm);
+                    uint32_t* dummy_ptr = nullptr;
+                    const bool can_r = next_unique_out_dm(seed_ck, seed_rc, seed_ck, seed_dm, dummy_e, dummy_rc, dummy_ck, dummy_dm, dummy_ptr);
+                    const bool can_l = prev_unique_in_dm(seed_ck, seed_rc, seed_ck, seed_dm, dummy_e, dummy_rc, dummy_ck, dummy_dm, dummy_ptr);
                     if (can_r && can_l) {
                         if (done_shard) break;
                         continue; // interior 1-in-1-out k-mer; wait for endpoint or cycle pass
                     }
 
                     // Choose orientation pointing inward from the blocked end.
-                    IntType start_e = can_r ? seed_ck : codec.rev_comp(seed_ck);
+                    const IntType start_e = can_r ? seed_ck : seed_rc;
+                    const IntType start_rc = can_r ? seed_rc : seed_ck;
                     full_edges.clear();
-                    full_edges.push_back(start_e);
+                    full_edges.push_back(WalkStep{start_e, &slot.val});
                     bool is_cycle = false;
+                    IntType curr = start_e;
+                    IntType curr_rc = start_rc;
+                    IntType curr_ck = seed_ck;
+                    uint8_t curr_dm = seed_dm;
 
                     if (can_r || can_l) {
-                        IntType curr = start_e;
-                        IntType curr_ck = seed_ck;
-                        uint8_t curr_dm = seed_dm;
                         while (true) {
-                            IntType nxt = codec.zero(), nck = codec.zero();
+                            IntType nxt = codec.zero(), nrc = codec.zero(), nck = codec.zero();
                             uint8_t ndm = 0u;
-                            if (!next_unique_out_dm(curr, curr_ck, curr_dm, nxt, nck, ndm)) break;
+                            uint32_t* nptr = nullptr;
+                            if (!next_unique_out_dm(curr, curr_rc, curr_ck, curr_dm, nxt, nrc, nck, ndm, nptr)) break;
                             if (nxt == start_e) {
                                 is_cycle = true;
                                 break;
@@ -2586,9 +3585,10 @@ public:
                                 is_cycle = true;
                                 break;
                             }
-                            if (full_edges.size() >= 2 && nck == codec.canonical(full_edges.back())) break;
-                            full_edges.push_back(nxt);
+                            if (full_edges.size() >= 2 && nck == curr_ck) break;
+                            full_edges.push_back(WalkStep{nxt, nptr});
                             curr = nxt;
+                            curr_rc = nrc;
                             curr_ck = nck;
                             curr_dm = ndm;
                             if (full_edges.size() > max_edges_guard) break;
@@ -2597,8 +3597,8 @@ public:
 
                     // Canonical endpoint ownership: avoid two threads splitting the same linear chain.
                     if (!is_cycle && full_edges.size() >= 2) {
-                        IntType f_end = full_edges.front();
-                        IntType r_end = codec.rev_comp(full_edges.back());
+                        const IntType& f_end = full_edges.front().edge;
+                        const IntType& r_end = curr_rc;
                         if (r_end < f_end) {
                             if (done_shard) break;
                             continue;
@@ -2610,67 +3610,83 @@ public:
             }
         }
 
-        // Phase 3: Residual scan for unvisited pure isolated cycles (and any symmetric edge cases)
+        // Phase 3: Parallel collection of unvisited solid nodes; skip entirely if none remain
+        std::array<std::vector<std::pair<int, size_t>>, NUM_PARTS> unvisited_per_part;
+        #pragma omp parallel for num_threads(threads) schedule(dynamic, 1)
+        for (int p = 0; p < NUM_PARTS; ++p) {
+            auto& mp = parts[static_cast<size_t>(p)];
+            const size_t live_n = mp.size();
+            if (live_n == 0u) continue;
+            const size_t nslots = mp.slot_count();
+            auto& vec = unvisited_per_part[static_cast<size_t>(p)];
+            size_t seen_live = 0u;
+            for (size_t s = 0; s < nslots; ++s) {
+                const auto& slot = mp.slot_at(s);
+                if (slot.dist == 0) continue;
+                const uint32_t raw = slot.val;
+                if ((raw & VISITED_BIT) == 0u && (raw & COUNT_MASK) >= min_cov) {
+                    vec.emplace_back(p, s);
+                }
+                if (++seen_live == live_n) break;
+            }
+        }
+
+        size_t total_unvisited = 0u;
+        for (int p = 0; p < NUM_PARTS; ++p) total_unvisited += unvisited_per_part[static_cast<size_t>(p)].size();
+
         std::vector<Unitig> residual_out;
-        {
-            std::vector<IntType> right_edges, left_edges, full_edges;
+        if (total_unvisited > 0u) {
+            std::vector<WalkStep> right_edges, left_edges, full_edges;
             for (int p = 0; p < NUM_PARTS; ++p) {
+                const auto& uvec = unvisited_per_part[static_cast<size_t>(p)];
+                if (uvec.empty()) continue;
                 auto& mp = parts[static_cast<size_t>(p)];
-                const size_t live_n = mp.size();
-                if (live_n == 0u) continue;
                 const auto& dm_vec = deg_masks[static_cast<size_t>(p)];
-                const size_t nslots = mp.slot_count();
-                size_t seen_live = 0u;
-                for (size_t s = 0; s < nslots; ++s) {
+                for (const auto& ps_item : uvec) {
+                    const size_t s = ps_item.second;
                     auto& slot = mp.slot_at(s);
-                    if (slot.dist == 0) continue;
-                    const bool done_shard = (++seen_live == live_n);
-                    uint32_t raw = slot.val;
-                    if ((raw & VISITED_BIT) != 0u || (raw & COUNT_MASK) < min_cov) {
-                        if (done_shard) break;
-                        continue;
-                    }
+                    const uint32_t raw = slot.val;
+                    if ((raw & VISITED_BIT) != 0u || (raw & COUNT_MASK) < min_cov) continue;
 
                     const IntType seed_ck = slot.key;
+                    const IntType seed_rc = codec.rev_comp(seed_ck);
                     const uint8_t seed_dm = dm_vec[s];
                     right_edges.clear();
                     left_edges.clear();
                     full_edges.clear();
                     bool is_cycle = false;
 
-                    IntType curr = seed_ck, curr_ck = seed_ck;
+                    IntType curr = seed_ck, curr_rc = seed_rc, curr_ck = seed_ck;
                     uint8_t curr_dm = seed_dm;
                     while (true) {
-                        IntType nxt = codec.zero(), nck = codec.zero();
+                        IntType nxt = codec.zero(), nrc = codec.zero(), nck = codec.zero();
                         uint8_t ndm = 0u;
-                        if (!next_unique_out_dm(curr, curr_ck, curr_dm, nxt, nck, ndm)) break;
+                        uint32_t* nptr = nullptr;
+                        if (!next_unique_out_dm(curr, curr_rc, curr_ck, curr_dm, nxt, nrc, nck, ndm, nptr)) break;
                         if (nxt == seed_ck) { is_cycle = true; break; }
                         if (nck == seed_ck) break;
-                        int np = 0; size_t ns = 0;
-                        const uint32_t* nptr = lookup_slot_deg(nck, np, ns);
-                        if (!nptr || (*nptr & VISITED_BIT) != 0u) break;
+                        if ((*nptr & VISITED_BIT) != 0u) break;
                         if (nxt == curr) { is_cycle = true; break; }
-                        if (!right_edges.empty() && nck == codec.canonical(right_edges.back())) break;
-                        right_edges.push_back(nxt);
-                        curr = nxt; curr_ck = nck; curr_dm = ndm;
+                        if (!right_edges.empty() && nck == curr_ck) break;
+                        right_edges.push_back(WalkStep{nxt, nptr});
+                        curr = nxt; curr_rc = nrc; curr_ck = nck; curr_dm = ndm;
                         if (right_edges.size() > max_edges_guard) break;
                     }
 
                     if (!is_cycle) {
-                        curr = seed_ck; curr_ck = seed_ck; curr_dm = seed_dm;
+                        curr = seed_ck; curr_rc = seed_rc; curr_ck = seed_ck; curr_dm = seed_dm;
                         while (true) {
-                            IntType prv = codec.zero(), pck = codec.zero();
+                            IntType prv = codec.zero(), prc = codec.zero(), pck = codec.zero();
                             uint8_t pdm = 0u;
-                            if (!prev_unique_in_dm(curr, curr_ck, curr_dm, prv, pck, pdm)) break;
+                            uint32_t* pptr = nullptr;
+                            if (!prev_unique_in_dm(curr, curr_rc, curr_ck, curr_dm, prv, prc, pck, pdm, pptr)) break;
                             if (prv == seed_ck) { is_cycle = true; break; }
                             if (pck == seed_ck) break;
-                            int pp = 0; size_t ps = 0;
-                            const uint32_t* pptr = lookup_slot_deg(pck, pp, ps);
-                            if (!pptr || (*pptr & VISITED_BIT) != 0u) break;
+                            if ((*pptr & VISITED_BIT) != 0u) break;
                             if (prv == curr) { is_cycle = true; break; }
-                            if (!left_edges.empty() && pck == codec.canonical(left_edges.back())) break;
-                            left_edges.push_back(prv);
-                            curr = prv; curr_ck = pck; curr_dm = pdm;
+                            if (!left_edges.empty() && pck == curr_ck) break;
+                            left_edges.push_back(WalkStep{prv, pptr});
+                            curr = prv; curr_rc = prc; curr_ck = pck; curr_dm = pdm;
                             if (left_edges.size() > max_edges_guard) break;
                         }
                     }
@@ -2679,10 +3695,9 @@ public:
                     for (int i = static_cast<int>(left_edges.size()) - 1; i >= 0; --i) {
                         full_edges.push_back(left_edges[static_cast<size_t>(i)]);
                     }
-                    full_edges.push_back(seed_ck);
+                    full_edges.push_back(WalkStep{seed_ck, &slot.val});
                     for (const auto& e : right_edges) full_edges.push_back(e);
                     claim_edges(full_edges, is_cycle, residual_out);
-                    if (done_shard) break;
                 }
             }
         }

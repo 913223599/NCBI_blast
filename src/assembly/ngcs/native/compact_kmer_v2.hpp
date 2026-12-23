@@ -368,6 +368,10 @@ public:
     inline uint8_t first_base(uint64_t km) const noexcept {
         return static_cast<uint8_t>((km >> (2 * (k - 1))) & 3ULL);
     }
+    inline uint8_t first_base_k1(uint64_t k1) const noexcept {
+        if (k < 2) return 0u;
+        return static_cast<uint8_t>((k1 >> (2 * (k - 2))) & 3ULL);
+    }
     inline uint8_t last_base(uint64_t km) const noexcept {
         return static_cast<uint8_t>(km & 3ULL);
     }
@@ -460,6 +464,12 @@ public:
         if (p < 64) return static_cast<uint8_t>((km.lo >> p) & 3ULL);
         return static_cast<uint8_t>((km.hi >> (p - 64)) & 3ULL);
     }
+    inline uint8_t first_base_k1(const uint128_kmer& k1) const noexcept {
+        if (k < 2) return 0u;
+        const int p = 2 * (k - 2);
+        if (p < 64) return static_cast<uint8_t>((k1.lo >> p) & 3ULL);
+        return static_cast<uint8_t>((k1.hi >> (p - 64)) & 3ULL);
+    }
     inline uint8_t last_base(const uint128_kmer& km) const noexcept {
         return km.low_base();
     }
@@ -512,9 +522,14 @@ public:
     int k;
     uint256_kmer mask;
     uint256_kmer mask_k1;
+    int top_bit_shift = 0;
+    std::array<uint64_t, 4> top_sel{};
 
     explicit KmerCodec(int k_len) : k(k_len), mask(mask_256(k_len)), mask_k1(mask_256(k_len - 1)) {
         if (k < 1 || k > MAX_K) throw std::invalid_argument("uint256_kmer k must be in [1, 128]");
+        const int p = 2 * (k - 1);
+        top_bit_shift = p & 63;
+        top_sel[static_cast<size_t>(p >> 6)] = ~0ULL;
     }
 
     inline uint256_kmer zero() const noexcept { return uint256_kmer{}; }
@@ -529,16 +544,12 @@ public:
     }
 
     inline uint256_kmer shift_right(const uint256_kmer& km, uint8_t prev_base) const noexcept {
+        const uint64_t ins = static_cast<uint64_t>(prev_base & 3u) << top_bit_shift;
         uint256_kmer r;
-        r.w[0] = (km.w[0] >> 2) | (km.w[1] << 62);
-        r.w[1] = (km.w[1] >> 2) | (km.w[2] << 62);
-        r.w[2] = (km.w[2] >> 2) | (km.w[3] << 62);
-        r.w[3] = (km.w[3] >> 2);
-        int p = 2 * (k - 1);
-        int wi = p >> 6;
-        int bi = p & 63;
-        r.w[wi] |= (static_cast<uint64_t>(prev_base & 3u) << bi);
-        for (int i = 0; i < 4; ++i) r.w[i] &= mask.w[i];
+        r.w[0] = (((km.w[0] >> 2) | (km.w[1] << 62)) | (ins & top_sel[0])) & mask.w[0];
+        r.w[1] = (((km.w[1] >> 2) | (km.w[2] << 62)) | (ins & top_sel[1])) & mask.w[1];
+        r.w[2] = (((km.w[2] >> 2) | (km.w[3] << 62)) | (ins & top_sel[2])) & mask.w[2];
+        r.w[3] = ((km.w[3] >> 2) | (ins & top_sel[3])) & mask.w[3];
         return r;
     }
 
@@ -568,6 +579,12 @@ public:
     inline uint8_t first_base(const uint256_kmer& km) const noexcept {
         int p = 2 * (k - 1);
         return static_cast<uint8_t>((km.w[p >> 6] >> (p & 63)) & 3ULL);
+    }
+
+    inline uint8_t first_base_k1(const uint256_kmer& k1) const noexcept {
+        if (k < 2) return 0u;
+        const int p = 2 * (k - 2);
+        return static_cast<uint8_t>((k1.w[p >> 6] >> (p & 63)) & 3ULL);
     }
 
     inline uint8_t last_base(const uint256_kmer& km) const noexcept {
@@ -624,9 +641,14 @@ public:
     int k;
     uint512_kmer mask;
     uint512_kmer mask_k1;
+    int top_bit_shift = 0;
+    std::array<uint64_t, 8> top_sel{};
 
     explicit KmerCodec(int k_len) : k(k_len), mask(mask_512(k_len)), mask_k1(mask_512(k_len - 1)) {
         if (k < 1 || k > MAX_K) throw std::invalid_argument("uint512_kmer k must be in [1, 256]");
+        const int p = 2 * (k - 1);
+        top_bit_shift = p & 63;
+        top_sel[static_cast<size_t>(p >> 6)] = ~0ULL;
     }
 
     inline uint512_kmer zero() const noexcept { return uint512_kmer{}; }
@@ -642,16 +664,16 @@ public:
     }
 
     inline uint512_kmer shift_right(const uint512_kmer& km, uint8_t prev_base) const noexcept {
+        const uint64_t ins = static_cast<uint64_t>(prev_base & 3u) << top_bit_shift;
         uint512_kmer r;
-        for (size_t i = 0; i < 7; ++i) {
-            r.w[i] = (km.w[i] >> 2) | (km.w[i + 1] << 62);
-        }
-        r.w[7] = (km.w[7] >> 2);
-        const int p = 2 * (k - 1);
-        const size_t wi = static_cast<size_t>(p >> 6);
-        const int bi = p & 63;
-        r.w[wi] |= (static_cast<uint64_t>(prev_base & 3u) << bi);
-        for (size_t i = 0; i < 8; ++i) r.w[i] &= mask.w[i];
+        r.w[0] = (((km.w[0] >> 2) | (km.w[1] << 62)) | (ins & top_sel[0])) & mask.w[0];
+        r.w[1] = (((km.w[1] >> 2) | (km.w[2] << 62)) | (ins & top_sel[1])) & mask.w[1];
+        r.w[2] = (((km.w[2] >> 2) | (km.w[3] << 62)) | (ins & top_sel[2])) & mask.w[2];
+        r.w[3] = (((km.w[3] >> 2) | (km.w[4] << 62)) | (ins & top_sel[3])) & mask.w[3];
+        r.w[4] = (((km.w[4] >> 2) | (km.w[5] << 62)) | (ins & top_sel[4])) & mask.w[4];
+        r.w[5] = (((km.w[5] >> 2) | (km.w[6] << 62)) | (ins & top_sel[5])) & mask.w[5];
+        r.w[6] = (((km.w[6] >> 2) | (km.w[7] << 62)) | (ins & top_sel[6])) & mask.w[6];
+        r.w[7] = ((km.w[7] >> 2) | (ins & top_sel[7])) & mask.w[7];
         return r;
     }
 
@@ -678,6 +700,12 @@ public:
     inline uint8_t first_base(const uint512_kmer& km) const noexcept {
         const int p = 2 * (k - 1);
         return static_cast<uint8_t>((km.w[static_cast<size_t>(p >> 6)] >> (p & 63)) & 3ULL);
+    }
+
+    inline uint8_t first_base_k1(const uint512_kmer& k1) const noexcept {
+        if (k < 2) return 0u;
+        const int p = 2 * (k - 2);
+        return static_cast<uint8_t>((k1.w[static_cast<size_t>(p >> 6)] >> (p & 63)) & 3ULL);
     }
 
     inline uint8_t last_base(const uint512_kmer& km) const noexcept {

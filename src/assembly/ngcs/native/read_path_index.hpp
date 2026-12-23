@@ -6,12 +6,18 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+
+#include <omp.h>
 
 #include "compact_dbg_v2.hpp"
 
@@ -30,13 +36,88 @@ struct InsertDist {
     double p01 = 150.0;
     double p99 = 650.0;
     std::array<float, NUM_BINS> prob{};
+    std::array<double, NUM_BINS + 1> cdf{};
+    std::array<double, NUM_BINS + 1> cdf_int{};
 
     InsertDist() noexcept {
         prob.fill(0.0f);
+        finalize_integrals();
     }
 
     inline double max_span() const noexcept {
         return static_cast<double>(NUM_BINS * bin_w);
+    }
+
+    // Precompute piecewise-constant density CDF F(x) and exact second integral G(x) = \int_0^x F(t) dt
+    void finalize_integrals() noexcept {
+        const double w = static_cast<double>(std::max(1, bin_w));
+        std::array<double, NUM_BINS> mass{};
+        double sum = 0.0;
+
+        if (estimated) {
+            for (int i = 0; i < NUM_BINS; ++i) {
+                const double v = static_cast<double>(std::max(0.0f, prob[static_cast<size_t>(i)]));
+                mass[static_cast<size_t>(i)] = v;
+                sum += v;
+            }
+        }
+        // Unestimated fallback or zero-mass empirical histogram: evaluate N(mu, sigma^2) at bin centers
+        if (!estimated || sum <= 0.0) {
+            sum = 0.0;
+            const double sig = std::max(25.0, sigma);
+            for (int i = 0; i < NUM_BINS; ++i) {
+                const double xc = (static_cast<double>(i) + 0.5) * w;
+                const double z = (xc - mu) / sig;
+                const double v = std::exp(-0.5 * z * z);
+                mass[static_cast<size_t>(i)] = v;
+                sum += v;
+            }
+            if (sum <= 0.0) {
+                const int b = std::clamp(static_cast<int>(mu / w), 0, NUM_BINS - 1);
+                mass[static_cast<size_t>(b)] = 1.0;
+                sum = 1.0;
+            }
+        }
+
+        const double inv_sum = 1.0 / sum;
+        cdf[0] = 0.0;
+        double acc = 0.0;
+        for (int i = 0; i < NUM_BINS; ++i) {
+            acc += mass[static_cast<size_t>(i)] * inv_sum;
+            cdf[static_cast<size_t>(i + 1)] = std::min(1.0, acc);
+        }
+        cdf[static_cast<size_t>(NUM_BINS)] = 1.0;
+
+        cdf_int[0] = 0.0;
+        for (int i = 0; i < NUM_BINS; ++i) {
+            cdf_int[static_cast<size_t>(i + 1)] =
+                cdf_int[static_cast<size_t>(i)] +
+                0.5 * w * (cdf[static_cast<size_t>(i)] + cdf[static_cast<size_t>(i + 1)]);
+        }
+    }
+
+    inline double eval_G(double x) const noexcept {
+        if (x <= 0.0) return 0.0;
+        const double w = static_cast<double>(std::max(1, bin_w));
+        const double x_max = static_cast<double>(NUM_BINS) * w;
+        if (x >= x_max) {
+            return cdf_int[static_cast<size_t>(NUM_BINS)] + (x - x_max);
+        }
+        const int i = std::clamp(static_cast<int>(x / w), 0, NUM_BINS - 1);
+        const double d = x - static_cast<double>(i) * w;
+        const double f_i = (cdf[static_cast<size_t>(i + 1)] - cdf[static_cast<size_t>(i)]) / w;
+        return cdf_int[static_cast<size_t>(i)] + cdf[static_cast<size_t>(i)] * d + 0.5 * f_i * d * d;
+    }
+
+    // Exact expected paired-end capture area A(g, l_h, l_t) = \int_0^{l_h} \int_0^{l_t} f(g + u + v) dv du
+    // Satisfies additivity A(g, l_h, l1+l2) = A(g, l_h, l1) + A(g+l1, l_h, l2) and symmetry A(g, l_h, l_t) = A(g, l_t, l_h).
+    inline double expected_pair_area(double g, double l_h, double l_t) const noexcept {
+        if (l_h <= 0.0 || l_t <= 0.0) return 0.0;
+        const double g0 = std::max(0.0, g);
+        return std::max(
+            0.0,
+            eval_G(g0 + l_h + l_t) - eval_G(g0 + l_h) - eval_G(g0 + l_t) + eval_G(g0)
+        );
     }
 
     void build_from_samples(std::vector<int64_t>& samples) {
@@ -48,6 +129,7 @@ struct InsertDist {
             sigma = 100.0;
             p01 = 150.0;
             p99 = 650.0;
+            finalize_integrals();
             return;
         }
         std::sort(samples.begin(), samples.end());
@@ -98,6 +180,7 @@ struct InsertDist {
             }
         }
         estimated = true;
+        finalize_integrals();
     }
 
     inline bool in_range(double d) const noexcept {
@@ -123,7 +206,7 @@ struct InsertDist {
     }
 };
 
-// Temporary compact CSR multi-value 25-mer seed index over all active graph nodes.
+// Temporary compact 64-sharded CSR multi-value 25-mer seed index over all active graph nodes.
 // Pass 1 counts true graph-wide frequency at step 1 across all active nodes so
 // short-node k-mers that also occur inside long nodes at p % 3 != 0 are never
 // misclassified as unique (cnt == 1). Only interior single-copy k-mers on long
@@ -131,6 +214,7 @@ struct InsertDist {
 class GraphSeedIndex {
 public:
     static constexpr int SK = 25;
+    static constexpr int NUM_PARTS = 64;
     static constexpr uint32_t MAX_POSTINGS = 16u;
     static constexpr uint64_t COUNT_MASK = 0x1FULL;
     static constexpr uint64_t KEEP_FLAG = 0x20ULL;
@@ -143,131 +227,403 @@ public:
         uint8_t is_rc = 0;
     };
 
+private:
+    static FlatRobinHoodMap<uint64_t, uint64_t> make_one_part(size_t) {
+        return FlatRobinHoodMap<uint64_t, uint64_t>(64u, 0.72f);
+    }
+
+    template <size_t... Is>
+    static std::array<FlatRobinHoodMap<uint64_t, uint64_t>, NUM_PARTS>
+    make_meta_parts_impl(std::index_sequence<Is...>) {
+        return {{make_one_part(Is)...}};
+    }
+
+    static inline uint64_t atomic_load_u64_relaxed(uint64_t& v) noexcept {
+#if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
+        return std::atomic_ref<uint64_t>(v).load(std::memory_order_relaxed);
+#elif defined(__GNUC__) || defined(__clang__)
+        return __atomic_load_n(&v, __ATOMIC_RELAXED);
+#else
+        return std::atomic_ref<uint64_t>(v).load(std::memory_order_relaxed);
+#endif
+    }
+
+    static inline uint64_t atomic_fetch_add_u64_relaxed(uint64_t& v, uint64_t delta) noexcept {
+#if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
+        return std::atomic_ref<uint64_t>(v).fetch_add(delta, std::memory_order_relaxed);
+#elif defined(__GNUC__) || defined(__clang__)
+        return __atomic_fetch_add(&v, delta, __ATOMIC_RELAXED);
+#else
+        return std::atomic_ref<uint64_t>(v).fetch_add(delta, std::memory_order_relaxed);
+#endif
+    }
+
+public:
     KmerCodec<uint64_t> codec{SK};
-    FlatRobinHoodMap<uint64_t, uint64_t> meta{16384, 0.72f};
-    std::vector<SeedPosting> postings;
+    std::array<FlatRobinHoodMap<uint64_t, uint64_t>, NUM_PARTS> meta_parts;
+    std::array<std::vector<SeedPosting>, NUM_PARTS> posting_parts;
 
-    void build(const BidirectedUnitigGraph& g) {
-        meta.clear();
-        postings.clear();
-        // Pass 1: count true graph-wide frequencies at step=1 while flagging whether any sampled position exists.
-        // To avoid inflating 25-mer table overhead on multi-Mb genomes, reserve moderately based on total node bases.
-        size_t est_all_seeds = 0u;
-        for (const auto& nd : g.nodes) {
-            if (!nd.active || nd.seq.size() < static_cast<size_t>(SK)) continue;
-            est_all_seeds += nd.seq.size() - static_cast<size_t>(SK) + 1u;
+    GraphSeedIndex()
+        : meta_parts(make_meta_parts_impl(std::make_index_sequence<static_cast<size_t>(NUM_PARTS)>{})) {}
+
+    static inline int part_of_hash(uint64_t h) noexcept {
+        return static_cast<int>((h >> 58) & static_cast<uint64_t>(NUM_PARTS - 1));
+    }
+
+    void build(const BidirectedUnitigGraph& g, int threads = 1) {
+        for (int p = 0; p < NUM_PARTS; ++p) {
+            meta_parts[static_cast<size_t>(p)].clear();
+            posting_parts[static_cast<size_t>(p)].clear();
         }
-        meta.reserve(std::max<size_t>(4096u, est_all_seeds + 64u));
 
-        auto visit_node_all = [&](uint32_t u, const std::string& s, auto&& fn) {
+        struct NodeSlice {
+            uint32_t u = 0;
+            size_t p_begin = 0;
+            size_t p_end = 0;
+        };
+        constexpr size_t CHUNK_BP = 65536u;
+
+        std::vector<NodeSlice> slices;
+        slices.reserve(g.nodes.size());
+        size_t est_all_seeds = 0u;
+        for (uint32_t u = 0; u < static_cast<uint32_t>(g.nodes.size()); ++u) {
+            const auto& nd = g.nodes[u];
+            if (!nd.active || nd.seq.size() < static_cast<size_t>(SK)) continue;
+            const size_t total_p = nd.seq.size() - static_cast<size_t>(SK) + 1u;
+            est_all_seeds += total_p;
+            for (size_t pb = 0; pb < total_p; pb += CHUNK_BP) {
+                const size_t pe = std::min(total_p, pb + CHUNK_BP);
+                slices.push_back(NodeSlice{u, pb, pe});
+            }
+        }
+        if (est_all_seeds == 0u) return;
+
+        const int n_threads = std::max(1, threads);
+        const size_t est_per_part = std::max<size_t>(
+            64u,
+            (est_all_seeds / static_cast<size_t>(NUM_PARTS)) +
+            (est_all_seeds / (static_cast<size_t>(NUM_PARTS) * 4u)) + 64u
+        );
+
+        auto visit_slice = [&](const NodeSlice& sl, auto&& fn) {
+            const std::string& s = g.nodes[sl.u].seq;
             const size_t L = s.size();
-            if (L < static_cast<size_t>(SK)) return;
             const size_t max_p = L - static_cast<size_t>(SK);
             const bool is_short = (L <= 500u);
-            uint64_t curr = 0;
+            const size_t i_end = sl.p_end + static_cast<size_t>(SK) - 1u;
+            uint64_t fwd = 0ULL;
+            uint64_t rc = 0ULL;
             int valid = 0;
-            for (size_t i = 0; i < L; ++i) {
-                uint8_t b = char_to_2bit(s[i]);
-                if (b == 0xFF) { curr = 0; valid = 0; continue; }
-                curr = codec.shift_left(curr, b);
-                valid++;
-                if (valid >= SK) {
-                    size_t p = i + 1 - static_cast<size_t>(SK);
-                    bool keep = is_short || p < 250u || p + 250u > max_p || ((p % 3u) == 0u);
-                    uint64_t rc = codec.rev_comp(curr);
-                    uint64_t ck = (curr < rc) ? curr : rc;
-                    uint8_t is_rc = (curr < rc) ? 0u : 1u;
-                    fn(ck, u, static_cast<uint32_t>(p), is_rc, keep);
+            for (size_t i = sl.p_begin; i < i_end; ++i) {
+                const uint8_t b = char_to_2bit(s[i]);
+                if (b == 0xFFu) {
+                    fwd = 0ULL;
+                    rc = 0ULL;
+                    valid = 0;
+                    continue;
                 }
+                if (valid < SK) {
+                    fwd = codec.shift_left(fwd, b);
+                    valid++;
+                    if (valid < SK) continue;
+                    rc = codec.rev_comp(fwd);
+                } else {
+                    codec.shift_left_pair(fwd, rc, b);
+                }
+                const size_t p = i + 1u - static_cast<size_t>(SK);
+                const bool keep = is_short || p < 250u || p + 250u > max_p || ((p % 3u) == 0u);
+                const uint64_t ck = (fwd < rc) ? fwd : rc;
+                const uint8_t is_rc = (fwd < rc) ? 0u : 1u;
+                fn(ck, sl.u, static_cast<uint32_t>(p), is_rc, keep);
             }
         };
 
-        // Pass 1: count true step-1 occurrences per canonical 25-mer (cap at MAX_POSTINGS)
-        // and track whether at least one occurrence satisfies the sampling rule.
-        for (uint32_t u = 0; u < static_cast<uint32_t>(g.nodes.size()); ++u) {
-            if (!g.nodes[u].active) continue;
-            visit_node_all(u, g.nodes[u].seq, [&](uint64_t ck, uint32_t, uint32_t, uint8_t, bool keep) {
-                uint64_t* ptr = meta.find(ck);
-                if (!ptr) {
-                    meta.set(ck, 1ULL | (keep ? KEEP_FLAG : 0ULL));
+        auto finalize_part_prefix = [&](int p) {
+            size_t local_total = 0u;
+            meta_parts[static_cast<size_t>(p)].for_each_mut([&](uint64_t, uint64_t& val) {
+                const uint64_t c = val & COUNT_MASK;
+                if (c == OVERFLOW_CNT) {
+                    val = OVERFLOW_CNT;
                     return;
                 }
-                uint64_t c = *ptr & COUNT_MASK;
-                if (c == OVERFLOW_CNT) return;
-                if (c >= MAX_POSTINGS) {
-                    *ptr = OVERFLOW_CNT;
-                } else {
-                    *ptr = (c + 1ULL) | (*ptr & KEEP_FLAG) | (keep ? KEEP_FLAG : 0ULL);
+                if (c == 1ULL && (val & KEEP_FLAG) == 0ULL) {
+                    val = SKIP_SINGLE;
+                    return;
                 }
+                const uint64_t off = static_cast<uint64_t>(local_total);
+                local_total += static_cast<size_t>(c);
+                val = (off << 5); // low 5 bits = write cursor
             });
+            posting_parts[static_cast<size_t>(p)].resize(local_total);
+        };
+
+        if (est_all_seeds < 200000u || n_threads <= 1) {
+            for (int p = 0; p < NUM_PARTS; ++p) {
+                meta_parts[static_cast<size_t>(p)].reserve(est_per_part);
+            }
+            for (const auto& sl : slices) {
+                visit_slice(sl, [&](uint64_t ck, uint32_t, uint32_t, uint8_t, bool keep) {
+                    const uint64_t h = splitmix64(ck);
+                    const int part = part_of_hash(h);
+                    meta_parts[static_cast<size_t>(part)].upsert_seed_count_with_hash(
+                        ck, h, keep, MAX_POSTINGS, COUNT_MASK, KEEP_FLAG, OVERFLOW_CNT
+                    );
+                });
+            }
+            for (int p = 0; p < NUM_PARTS; ++p) {
+                finalize_part_prefix(p);
+            }
+            for (const auto& sl : slices) {
+                visit_slice(sl, [&](uint64_t ck, uint32_t nu, uint32_t pos, uint8_t is_rc, bool) {
+                    const uint64_t h = splitmix64(ck);
+                    const int part = part_of_hash(h);
+                    uint64_t* ptr = meta_parts[static_cast<size_t>(part)].find_by_hash(ck, h);
+                    if (!ptr) return;
+                    const uint64_t v = *ptr;
+                    const uint64_t cur = v & COUNT_MASK;
+                    if (cur == OVERFLOW_CNT || cur == SKIP_SINGLE) return;
+                    const uint64_t off = v >> 5;
+                    if (cur < MAX_POSTINGS) {
+                        posting_parts[static_cast<size_t>(part)][static_cast<size_t>(off + cur)] =
+                            SeedPosting{nu, pos, is_rc};
+                        *ptr = (off << 5) | (cur + 1ULL);
+                    }
+                });
+            }
+            return;
         }
 
-        // Compute CSR prefix sums:
-        // - OVERFLOW_CNT (> MAX_POSTINGS): keep sentinel
-        // - true single-copy only appearing at unsampled interior positions: mark SKIP_SINGLE
-        // - all retained single-copy and ALL 2..MAX_POSTINGS multi-copy k-mers: store every coordinate
-        //   so lookup() always returns the exact graph-wide frequency (zero false cnt == 1 seeds).
-        size_t total_postings = 0;
-        meta.for_each_mut([&](uint64_t, uint64_t& val) {
-            uint64_t c = val & COUNT_MASK;
-            if (c == OVERFLOW_CNT) {
-                val = OVERFLOW_CNT;
-                return;
-            }
-            if (c == 1ULL && (val & KEEP_FLAG) == 0ULL) {
-                val = SKIP_SINGLE;
-                return;
-            }
-            uint64_t off = static_cast<uint64_t>(total_postings);
-            total_postings += static_cast<size_t>(c);
-            val = (off << 5); // low 5 bits = write cursor
-        });
-        postings.resize(total_postings);
+        // Parallel 64-sharded build path (>= 200k seeds && threads > 1)
+        #pragma omp parallel for num_threads(n_threads) schedule(static)
+        for (int p = 0; p < NUM_PARTS; ++p) {
+            meta_parts[static_cast<size_t>(p)].reserve(est_per_part);
+        }
 
-        // Pass 2: fill CSR postings at step 1 for every non-overflow, non-skipped canonical 25-mer
-        for (uint32_t u = 0; u < static_cast<uint32_t>(g.nodes.size()); ++u) {
-            if (!g.nodes[u].active) continue;
-            visit_node_all(u, g.nodes[u].seq, [&](uint64_t ck, uint32_t nu, uint32_t pos, uint8_t is_rc, bool) {
-                uint64_t* ptr = meta.find(ck);
+        std::array<SpinLock, NUM_PARTS> part_locks;
+        const size_t n_slices = slices.size();
+
+        // Pass 1: thread-local 64-way batching -> SpinLock flush into meta_parts[p]
+        #pragma omp parallel num_threads(n_threads)
+        {
+            struct BufItem {
+                uint64_t ck_keep;
+                uint64_t h;
+            };
+            constexpr size_t FLUSH_THRESH = 256u;
+            std::array<std::vector<BufItem>, NUM_PARTS> tbufs;
+            for (int p = 0; p < NUM_PARTS; ++p) {
+                tbufs[static_cast<size_t>(p)].reserve(FLUSH_THRESH);
+            }
+            auto flush_part = [&](int p) {
+                auto& vec = tbufs[static_cast<size_t>(p)];
+                if (vec.empty()) return;
+                SpinLockGuard guard(part_locks[static_cast<size_t>(p)]);
+                auto& mp = meta_parts[static_cast<size_t>(p)];
+                for (const auto& item : vec) {
+                    const uint64_t ck = item.ck_keep & ~(1ULL << 63);
+                    const bool keep = (item.ck_keep >> 63) != 0ULL;
+                    mp.upsert_seed_count_with_hash(
+                        ck, item.h, keep, MAX_POSTINGS, COUNT_MASK, KEEP_FLAG, OVERFLOW_CNT
+                    );
+                }
+                vec.clear();
+            };
+
+            #pragma omp for schedule(dynamic, 1)
+            for (size_t si = 0; si < n_slices; ++si) {
+                visit_slice(slices[si], [&](uint64_t ck, uint32_t, uint32_t, uint8_t, bool keep) {
+                    const uint64_t h = splitmix64(ck);
+                    const int p = part_of_hash(h);
+                    const uint64_t ck_keep = ck | (keep ? (1ULL << 63) : 0ULL);
+                    auto& vec = tbufs[static_cast<size_t>(p)];
+                    vec.push_back(BufItem{ck_keep, h});
+                    if (vec.size() >= FLUSH_THRESH) {
+                        flush_part(p);
+                    }
+                });
+            }
+            for (int p = 0; p < NUM_PARTS; ++p) {
+                flush_part(p);
+            }
+        }
+
+        // CSR prefix sums independently per shard (lock-free)
+        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
+        for (int p = 0; p < NUM_PARTS; ++p) {
+            finalize_part_prefix(p);
+        }
+
+        // Pass 2: completely lock-free atomic cursor fill on frozen meta_parts
+        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
+        for (size_t si = 0; si < n_slices; ++si) {
+            visit_slice(slices[si], [&](uint64_t ck, uint32_t nu, uint32_t pos, uint8_t is_rc, bool) {
+                const uint64_t h = splitmix64(ck);
+                const int p = part_of_hash(h);
+                uint64_t* ptr = meta_parts[static_cast<size_t>(p)].find_by_hash(ck, h);
                 if (!ptr) return;
-                uint64_t cur = *ptr & COUNT_MASK;
-                if (cur == OVERFLOW_CNT || cur == SKIP_SINGLE) return;
-                uint64_t off = *ptr >> 5;
-                if (cur < MAX_POSTINGS) {
-                    postings[static_cast<size_t>(off + cur)] = SeedPosting{nu, pos, is_rc};
-                    *ptr = (off << 5) | (cur + 1ULL);
+                const uint64_t cur_val = atomic_load_u64_relaxed(*ptr);
+                const uint64_t cur_cnt = cur_val & COUNT_MASK;
+                if (cur_cnt == OVERFLOW_CNT || cur_cnt == SKIP_SINGLE) return;
+                const uint64_t prev = atomic_fetch_add_u64_relaxed(*ptr, 1ULL);
+                const uint64_t dst = (prev >> 5) + (prev & COUNT_MASK);
+                posting_parts[static_cast<size_t>(p)][static_cast<size_t>(dst)] =
+                    SeedPosting{nu, pos, is_rc};
+            });
+        }
+
+        // Deterministic small-segment sort (2..16 items) guarantees 1T == NT bit-exact ordering
+        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
+        for (int p = 0; p < NUM_PARTS; ++p) {
+            auto& post = posting_parts[static_cast<size_t>(p)];
+            meta_parts[static_cast<size_t>(p)].for_each([&](uint64_t, uint64_t val) {
+                const uint64_t cnt = val & COUNT_MASK;
+                if (cnt >= 2ULL && cnt <= static_cast<uint64_t>(MAX_POSTINGS)) {
+                    const size_t off = static_cast<size_t>(val >> 5);
+                    SeedPosting* beg = post.data() + off;
+                    SeedPosting* end = beg + static_cast<size_t>(cnt);
+                    std::sort(beg, end, [](const SeedPosting& a, const SeedPosting& b) noexcept {
+                        if (a.u != b.u) return a.u < b.u;
+                        if (a.pos != b.pos) return a.pos < b.pos;
+                        return a.is_rc < b.is_rc;
+                    });
                 }
             });
         }
     }
 
-    inline bool is_overflow(uint64_t ck) const noexcept {
-        const uint64_t* ptr = meta.find(ck);
-        return ptr != nullptr && *ptr == OVERFLOW_CNT;
-    }
-
-    inline size_t lookup(uint64_t ck, const SeedPosting*& out_ptr) const noexcept {
-        const uint64_t* ptr = meta.find(ck);
+    inline size_t lookup_with_overflow(uint64_t ck, const SeedPosting*& out_ptr) const noexcept {
+        const uint64_t h = splitmix64(ck);
+        const int p = part_of_hash(h);
+        const uint64_t* ptr = meta_parts[static_cast<size_t>(p)].find_by_hash(ck, h);
         if (!ptr) {
             out_ptr = nullptr;
             return 0u;
         }
-        uint64_t cnt = *ptr & COUNT_MASK;
-        if (cnt == 0ULL || cnt == SKIP_SINGLE || cnt == OVERFLOW_CNT) {
+        const uint64_t v = *ptr;
+        const uint64_t cnt = v & COUNT_MASK;
+        if (cnt == OVERFLOW_CNT) {
+            out_ptr = nullptr;
+            return SIZE_MAX;
+        }
+        if (cnt == 0ULL || cnt == SKIP_SINGLE) {
             out_ptr = nullptr;
             return 0u;
         }
-        uint64_t off = *ptr >> 5;
-        out_ptr = postings.data() + off;
+        out_ptr = posting_parts[static_cast<size_t>(p)].data() + static_cast<size_t>(v >> 5);
         return static_cast<size_t>(cnt);
     }
 
+    inline bool is_overflow(uint64_t ck) const noexcept {
+        const uint64_t h = splitmix64(ck);
+        const int p = part_of_hash(h);
+        const uint64_t* ptr = meta_parts[static_cast<size_t>(p)].find_by_hash(ck, h);
+        return ptr != nullptr && *ptr == OVERFLOW_CNT;
+    }
+
+    inline size_t lookup(uint64_t ck, const SeedPosting*& out_ptr) const noexcept {
+        const size_t c = lookup_with_overflow(ck, out_ptr);
+        return (c == SIZE_MAX) ? 0u : c;
+    }
+
     void clear() {
-        meta.clear();
-        postings.clear();
-        postings.shrink_to_fit();
+        for (int p = 0; p < NUM_PARTS; ++p) {
+            meta_parts[static_cast<size_t>(p)].clear();
+            posting_parts[static_cast<size_t>(p)].clear();
+            posting_parts[static_cast<size_t>(p)].shrink_to_fit();
+        }
     }
 };
+
+// Full-sequence + adjacency node signature for exact incremental ReadPathStore invalidation
+struct GraphNodeSig {
+    uint64_t seq_hash = 0;
+    uint64_t adj_hash = 0;
+    uint32_t seq_len = 0;
+    uint8_t flags = 0;
+    bool operator==(const GraphNodeSig&) const noexcept = default;
+};
+
+struct GraphSnapshot {
+    std::vector<GraphNodeSig> sigs;
+
+    static inline uint64_t hash_seq_full(const std::string& s) noexcept {
+        const size_t n = s.size();
+        uint64_t h = splitmix64(static_cast<uint64_t>(n) ^ 0x243f6a8885a308d3ULL);
+        const char* data = s.data();
+        size_t i = 0;
+        while (i + 8u <= n) {
+            uint64_t w = 0;
+            std::memcpy(&w, data + i, 8u);
+            h = splitmix64(h ^ w);
+            i += 8u;
+        }
+        if (i < n) {
+            uint64_t tail = 0;
+            std::memcpy(&tail, data + i, n - i);
+            h = splitmix64(h ^ tail ^ (static_cast<uint64_t>(n - i) << 56));
+        }
+        return h;
+    }
+
+    static GraphSnapshot capture(const BidirectedUnitigGraph& g) {
+        GraphSnapshot snap;
+        const size_t n = g.nodes.size();
+        snap.sigs.resize(n);
+        const bool has_adj = (g.out_adj.size() >= n * 2u);
+        for (size_t u = 0; u < n; ++u) {
+            const auto& nd = g.nodes[u];
+            GraphNodeSig sig;
+            sig.flags = static_cast<uint8_t>(
+                (nd.active ? 1u : 0u) | (nd.is_circular ? 2u : 0u)
+            );
+            if (nd.active) {
+                sig.seq_len = static_cast<uint32_t>(nd.seq.size());
+                sig.seq_hash = hash_seq_full(nd.seq);
+            }
+            uint64_t ah = 0x9e3779b97f4a7c15ULL;
+            if (has_adj) {
+                for (uint8_t d = 0; d < 2; ++d) {
+                    const auto& edges = g.outs(OrientNode{static_cast<uint32_t>(u), d});
+                    ah = splitmix64(ah ^ (static_cast<uint64_t>(d + 1u) << 48) ^ static_cast<uint64_t>(edges.size()));
+                    for (const auto& nx : edges) {
+                        const uint64_t ecode =
+                            (static_cast<uint64_t>(nx.u) << 2) |
+                            (static_cast<uint64_t>(nx.dir & 1u) << 1) |
+                            static_cast<uint64_t>(d);
+                        ah = splitmix64(ah ^ ecode);
+                    }
+                }
+            }
+            sig.adj_hash = ah;
+            snap.sigs[u] = sig;
+        }
+        return snap;
+    }
+};
+
+inline constexpr std::array<uint8_t, 256> make_rps_upper_lut() noexcept {
+    std::array<uint8_t, 256> t{};
+    for (size_t i = 0; i < 256u; ++i) {
+        t[i] = (i >= static_cast<size_t>('a') && i <= static_cast<size_t>('z'))
+            ? static_cast<uint8_t>(i - static_cast<size_t>('a') + static_cast<size_t>('A'))
+            : static_cast<uint8_t>(i);
+    }
+    return t;
+}
+
+inline constexpr std::array<uint8_t, 256> make_rps_comp_upper_lut() noexcept {
+    std::array<uint8_t, 256> t{};
+    for (size_t i = 0; i < 256u; ++i) t[i] = static_cast<uint8_t>('N');
+    t[static_cast<unsigned char>('A')] = static_cast<uint8_t>('T');
+    t[static_cast<unsigned char>('a')] = static_cast<uint8_t>('T');
+    t[static_cast<unsigned char>('C')] = static_cast<uint8_t>('G');
+    t[static_cast<unsigned char>('c')] = static_cast<uint8_t>('G');
+    t[static_cast<unsigned char>('G')] = static_cast<uint8_t>('C');
+    t[static_cast<unsigned char>('g')] = static_cast<uint8_t>('C');
+    t[static_cast<unsigned char>('T')] = static_cast<uint8_t>('A');
+    t[static_cast<unsigned char>('t')] = static_cast<uint8_t>('A');
+    return t;
+}
 
 // Compact flat read-to-graph path store (zero FASTQ re-scanning across dead-end / phasing / exSPAnder stages)
 class ReadPathStore {
@@ -289,6 +645,7 @@ public:
     std::vector<OrientNode> path_pool;
     std::vector<std::vector<uint32_t>> node_to_slots; // sparse inverted index for branching / bubble / end reads
     InsertDist ins;
+    size_t ins_sample_count = 0;
     bool has_r2 = false;
     size_t n_pairs = 0;
 
@@ -320,17 +677,17 @@ public:
         return (u < node_to_slots.size()) ? node_to_slots[u] : kEmpty;
     }
 
+    static inline constexpr std::array<uint8_t, 256> UPPER_LUT = make_rps_upper_lut();
+    static inline constexpr std::array<uint8_t, 256> COMP_UPPER_LUT = make_rps_comp_upper_lut();
+
+    static inline uint8_t fast_upper(char c) noexcept {
+        return UPPER_LUT[static_cast<unsigned char>(c)];
+    }
+
     static inline char orient_base_at(const BidirectedUnitigGraph& g, OrientNode n, size_t pos) noexcept {
         const std::string& s = g.nodes[n.u].seq;
         if (n.dir == 0) return s[pos];
-        char c = s[s.size() - 1u - pos];
-        switch (c) {
-            case 'A': case 'a': return 'T';
-            case 'C': case 'c': return 'G';
-            case 'G': case 'g': return 'C';
-            case 'T': case 't': return 'A';
-            default: return 'N';
-        }
+        return static_cast<char>(COMP_UPPER_LUT[static_cast<unsigned char>(s[s.size() - 1u - pos])]);
     }
 
     // Align one read starting from an oriented seed anchor (n, pos_on_n) where rseq[r_pos] aligns to n[pos_on_n].
@@ -348,17 +705,32 @@ public:
         int& best_mm
     ) {
         const size_t L = rseq.size();
-        const int64_t La = static_cast<int64_t>(g.nodes[anchor.u].seq.size());
+        const std::string& anchor_seq = g.nodes[anchor.u].seq;
+        const int64_t La = static_cast<int64_t>(anchor_seq.size());
         const size_t ol = static_cast<size_t>(g.overlap);
 
         // Fast path: read completely contained inside a single unitig
         if (r_start_on_anchor >= 0 && r_start_on_anchor + static_cast<int64_t>(L) <= La) {
+            const size_t base_p = static_cast<size_t>(r_start_on_anchor);
             int mm = 0;
-            size_t base_p = static_cast<size_t>(r_start_on_anchor);
-            for (size_t i = 0; i < L; ++i) {
-                if (std::toupper(static_cast<unsigned char>(rseq[i])) !=
-                    std::toupper(static_cast<unsigned char>(orient_base_at(g, anchor, base_p + i)))) {
-                    if (++mm > max_mm) return 0;
+            if (anchor.dir == 0) {
+                const char* rptr = rseq.data();
+                const char* sptr = anchor_seq.data() + base_p;
+                if (std::memcmp(rptr, sptr, L) != 0) {
+                    for (size_t i = 0; i < L; ++i) {
+                        if (fast_upper(rptr[i]) != fast_upper(sptr[i])) {
+                            if (++mm > max_mm) return 0;
+                        }
+                    }
+                }
+            } else {
+                const char* rptr = rseq.data();
+                const char* sptr = anchor_seq.data();
+                const size_t rev_top = anchor_seq.size() - 1u - base_p;
+                for (size_t i = 0; i < L; ++i) {
+                    if (fast_upper(rptr[i]) != COMP_UPPER_LUT[static_cast<unsigned char>(sptr[rev_top - i])]) {
+                        if (++mm > max_mm) return 0;
+                    }
                 }
             }
             best_path = {anchor};
@@ -374,11 +746,27 @@ public:
         if (seg_r_hi <= seg_r_lo) return 0;
 
         int anchor_mm = 0;
-        for (int64_t ri = seg_r_lo; ri < seg_r_hi; ++ri) {
-            size_t np = static_cast<size_t>(r_start_on_anchor + ri);
-            if (std::toupper(static_cast<unsigned char>(rseq[static_cast<size_t>(ri)])) !=
-                std::toupper(static_cast<unsigned char>(orient_base_at(g, anchor, np)))) {
-                if (++anchor_mm > max_mm) return 0;
+        {
+            const size_t seg_len = static_cast<size_t>(seg_r_hi - seg_r_lo);
+            const size_t np0 = static_cast<size_t>(r_start_on_anchor + seg_r_lo);
+            const char* rptr = rseq.data() + static_cast<size_t>(seg_r_lo);
+            if (anchor.dir == 0) {
+                const char* sptr = anchor_seq.data() + np0;
+                if (std::memcmp(rptr, sptr, seg_len) != 0) {
+                    for (size_t i = 0; i < seg_len; ++i) {
+                        if (fast_upper(rptr[i]) != fast_upper(sptr[i])) {
+                            if (++anchor_mm > max_mm) return 0;
+                        }
+                    }
+                }
+            } else {
+                const char* sptr = anchor_seq.data();
+                const size_t rev_top = anchor_seq.size() - 1u - np0;
+                for (size_t i = 0; i < seg_len; ++i) {
+                    if (fast_upper(rptr[i]) != COMP_UPPER_LUT[static_cast<unsigned char>(sptr[rev_top - i])]) {
+                        if (++anchor_mm > max_mm) return 0;
+                    }
+                }
             }
         }
 
@@ -423,23 +811,37 @@ public:
             if (++visits > 64 || cur_len >= 12u) return;
             for (const auto& nxt : g.outs(cur)) {
                 if (!g.nodes[nxt.u].active) continue;
-                const size_t Ln = g.nodes[nxt.u].seq.size();
+                const std::string& ns = g.nodes[nxt.u].seq;
+                const size_t Ln = ns.size();
                 if (Ln <= ol) continue;
-                size_t avail = Ln - ol;
-                size_t take = std::min(avail, L - r_pos);
+                const size_t avail = Ln - ol;
+                const size_t take = std::min(avail, L - r_pos);
                 int add_mm = 0;
-                for (size_t i = 0; i < take; ++i) {
-                    if (std::toupper(static_cast<unsigned char>(rseq[r_pos + i])) !=
-                        std::toupper(static_cast<unsigned char>(orient_base_at(g, nxt, ol + i)))) {
-                        if (cur_mm + (++add_mm) > best_found_mm) break;
+                const char* rptr = rseq.data() + r_pos;
+                if (nxt.dir == 0) {
+                    const char* sptr = ns.data() + ol;
+                    if (std::memcmp(rptr, sptr, take) != 0) {
+                        for (size_t i = 0; i < take; ++i) {
+                            if (fast_upper(rptr[i]) != fast_upper(sptr[i])) {
+                                if (cur_mm + (++add_mm) > best_found_mm) break;
+                            }
+                        }
+                    }
+                } else {
+                    const char* sptr = ns.data();
+                    const size_t rev_top = Ln - 1u - ol;
+                    for (size_t i = 0; i < take; ++i) {
+                        if (fast_upper(rptr[i]) != COMP_UPPER_LUT[static_cast<unsigned char>(sptr[rev_top - i])]) {
+                            if (cur_mm + (++add_mm) > best_found_mm) break;
+                        }
                     }
                 }
-                int tot_mm = cur_mm + add_mm;
+                const int tot_mm = cur_mm + add_mm;
                 if (tot_mm > best_found_mm) continue;
                 cur_path[cur_len] = nxt;
-                uint8_t next_len = static_cast<uint8_t>(cur_len + 1u);
+                const uint8_t next_len = static_cast<uint8_t>(cur_len + 1u);
                 if (r_pos + take >= L) {
-                    uint32_t eoff = static_cast<uint32_t>(Ln - (ol + take));
+                    const uint32_t eoff = static_cast<uint32_t>(Ln - (ol + take));
                     if (tot_mm < best_found_mm) {
                         best_found_mm = tot_mm;
                         out_cnt = 1u;
@@ -478,25 +880,39 @@ public:
             if (++visits > 64 || rev_len >= 12u) return;
             for (const auto& prv : g.ins(cur)) {
                 if (!g.nodes[prv.u].active) continue;
-                const size_t Lp = g.nodes[prv.u].seq.size();
+                const std::string& ps = g.nodes[prv.u].seq;
+                const size_t Lp = ps.size();
                 if (Lp <= ol) continue;
-                size_t avail = Lp - ol;
-                size_t take = std::min(avail, static_cast<size_t>(r_pos_end));
-                size_t r_start = static_cast<size_t>(r_pos_end) - take;
-                size_t p_start = avail - take;
+                const size_t avail = Lp - ol;
+                const size_t take = std::min(avail, static_cast<size_t>(r_pos_end));
+                const size_t r_start = static_cast<size_t>(r_pos_end) - take;
+                const size_t p_start = avail - take;
                 int add_mm = 0;
-                for (size_t i = 0; i < take; ++i) {
-                    if (std::toupper(static_cast<unsigned char>(rseq[r_start + i])) !=
-                        std::toupper(static_cast<unsigned char>(orient_base_at(g, prv, p_start + i)))) {
-                        if (cur_mm + (++add_mm) > best_found_mm) break;
+                const char* rptr = rseq.data() + r_start;
+                if (prv.dir == 0) {
+                    const char* sptr = ps.data() + p_start;
+                    if (std::memcmp(rptr, sptr, take) != 0) {
+                        for (size_t i = 0; i < take; ++i) {
+                            if (fast_upper(rptr[i]) != fast_upper(sptr[i])) {
+                                if (cur_mm + (++add_mm) > best_found_mm) break;
+                            }
+                        }
+                    }
+                } else {
+                    const char* sptr = ps.data();
+                    const size_t rev_top = Lp - 1u - p_start;
+                    for (size_t i = 0; i < take; ++i) {
+                        if (fast_upper(rptr[i]) != COMP_UPPER_LUT[static_cast<unsigned char>(sptr[rev_top - i])]) {
+                            if (cur_mm + (++add_mm) > best_found_mm) break;
+                        }
                     }
                 }
-                int tot_mm = cur_mm + add_mm;
+                const int tot_mm = cur_mm + add_mm;
                 if (tot_mm > best_found_mm) continue;
                 rev_path[rev_len] = prv;
-                uint8_t next_len = static_cast<uint8_t>(rev_len + 1u);
+                const uint8_t next_len = static_cast<uint8_t>(rev_len + 1u);
                 if (r_start == 0) {
-                    uint32_t soff = static_cast<uint32_t>(p_start);
+                    const uint32_t soff = static_cast<uint32_t>(p_start);
                     if (tot_mm < best_found_mm) {
                         best_found_mm = tot_mm;
                         out_cnt = 1u;
@@ -605,102 +1021,93 @@ public:
         }
     };
 
-    static bool align_read_with_scratch(
+private:
+    struct ProbeStats {
+        bool cands_overflow = false;
+        bool multi_copy_probe = false;
+        size_t overflow_probes = 0u;
+        size_t hit_probes = 0u;
+    };
+
+    static inline void accumulate_probe_kmer(
         const BidirectedUnitigGraph& g,
         const GraphSeedIndex& idx,
+        size_t pos,
+        uint64_t km,
+        std::vector<CandAnchor>& cands,
+        ProbeStats& st
+    ) {
+        constexpr size_t MAX_CANDS = 64u;
+        const uint64_t rc = idx.codec.rev_comp(km);
+        const uint64_t ck = (km < rc) ? km : rc;
+        const uint8_t r_is_rc = (km < rc) ? 0u : 1u;
+        const GraphSeedIndex::SeedPosting* ptr = nullptr;
+        const size_t cnt = idx.lookup_with_overflow(ck, ptr);
+        if (cnt == SIZE_MAX) {
+            st.multi_copy_probe = true;
+            st.overflow_probes++;
+            st.hit_probes++;
+            return;
+        }
+        if (cnt == 0u) return;
+        st.hit_probes++;
+        const bool is_unique_seed = (cnt == 1u);
+        if (cnt >= 2u) st.multi_copy_probe = true;
+        for (size_t j = 0; j < cnt; ++j) {
+            const auto& sp = ptr[j];
+            const bool fwd = (r_is_rc == sp.is_rc);
+            const uint8_t dir = fwd ? 0u : 1u;
+            const int64_t Lu = static_cast<int64_t>(g.nodes[sp.u].seq.size());
+            const int64_t r_start = fwd
+                ? (static_cast<int64_t>(sp.pos) - static_cast<int64_t>(pos))
+                : (Lu - static_cast<int64_t>(sp.pos + GraphSeedIndex::SK) - static_cast<int64_t>(pos));
+            bool merged = false;
+            for (auto& c : cands) {
+                if (c.u == sp.u && c.dir == dir && c.r_start == r_start) {
+                    c.votes++;
+                    if (is_unique_seed) {
+                        c.has_unique_seed = true;
+                        c.unique_votes++;
+                    }
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) {
+                if (cands.size() < MAX_CANDS) {
+                    cands.push_back({sp.u, dir, r_start, 1, is_unique_seed ? 1 : 0, is_unique_seed});
+                } else if (is_unique_seed) {
+                    // Never drop a single-copy anchor due to repeat-seed saturation
+                    bool replaced = false;
+                    for (auto& c : cands) {
+                        if (!c.has_unique_seed && c.votes == 1) {
+                            c = CandAnchor{sp.u, dir, r_start, 1, 1, true};
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) cands.push_back({sp.u, dir, r_start, 1, 1, true});
+                    st.cands_overflow = true;
+                } else {
+                    st.cands_overflow = true;
+                }
+            }
+        }
+    }
+
+    static bool finalize_candidates_alignment(
+        const BidirectedUnitigGraph& g,
         std::string_view rseq,
+        int max_mm,
         AlignScratch& scratch,
+        const ProbeStats& st,
         std::vector<OrientNode>& out_path,
         uint32_t& out_start_off,
         uint32_t& out_end_off,
         int& out_mm,
         bool& out_unique
     ) {
-        out_path.clear();
-        out_start_off = 0;
-        out_end_off = 0;
-        out_mm = 0;
-        out_unique = false;
-        const size_t L = rseq.size();
-        if (L < static_cast<size_t>(GraphSeedIndex::SK)) return false;
-        const int max_mm = std::max<int>(2, static_cast<int>(L / 40u));
-
         auto& cands = scratch.cands;
-        cands.clear();
-        bool cands_overflow = false;
-        bool multi_copy_probe = false;
-        size_t overflow_probes = 0u;
-        size_t hit_probes = 0u;
-        constexpr size_t MAX_CANDS = 64u;
-
-        const size_t max_pos = L - static_cast<size_t>(GraphSeedIndex::SK);
-        constexpr size_t N_PROBES = 10u;
-        size_t step = (max_pos > 0) ? std::max<size_t>(1u, max_pos / (N_PROBES - 1u)) : 1u;
-
-        auto probe = [&](size_t pos) {
-            uint64_t km = 0;
-            if (!idx.codec.encode(rseq, pos, km)) return;
-            uint64_t rc = idx.codec.rev_comp(km);
-            uint64_t ck = (km < rc) ? km : rc;
-            uint8_t r_is_rc = (km < rc) ? 0u : 1u;
-            if (idx.is_overflow(ck)) {
-                multi_copy_probe = true;
-                overflow_probes++;
-                hit_probes++;
-                return;
-            }
-            const GraphSeedIndex::SeedPosting* ptr = nullptr;
-            size_t cnt = idx.lookup(ck, ptr);
-            if (cnt == 0) return;
-            hit_probes++;
-            const bool is_unique_seed = (cnt == 1u);
-            if (cnt >= 2u) multi_copy_probe = true;
-            for (size_t j = 0; j < cnt; ++j) {
-                const auto& sp = ptr[j];
-                bool fwd = (r_is_rc == sp.is_rc);
-                uint8_t dir = fwd ? 0u : 1u;
-                int64_t Lu = static_cast<int64_t>(g.nodes[sp.u].seq.size());
-                int64_t r_start = fwd
-                    ? (static_cast<int64_t>(sp.pos) - static_cast<int64_t>(pos))
-                    : (Lu - static_cast<int64_t>(sp.pos + GraphSeedIndex::SK) - static_cast<int64_t>(pos));
-                bool merged = false;
-                for (auto& c : cands) {
-                    if (c.u == sp.u && c.dir == dir && c.r_start == r_start) {
-                        c.votes++;
-                        if (is_unique_seed) {
-                            c.has_unique_seed = true;
-                            c.unique_votes++;
-                        }
-                        merged = true;
-                        break;
-                    }
-                }
-                if (!merged) {
-                    if (cands.size() < MAX_CANDS) {
-                        cands.push_back({sp.u, dir, r_start, 1, is_unique_seed ? 1 : 0, is_unique_seed});
-                    } else if (is_unique_seed) {
-                        // Never drop a single-copy anchor due to repeat-seed saturation
-                        bool replaced = false;
-                        for (auto& c : cands) {
-                            if (!c.has_unique_seed && c.votes == 1) {
-                                c = CandAnchor{sp.u, dir, r_start, 1, 1, true};
-                                replaced = true;
-                                break;
-                            }
-                        }
-                        if (!replaced) cands.push_back({sp.u, dir, r_start, 1, 1, true});
-                        cands_overflow = true;
-                    } else {
-                        cands_overflow = true;
-                    }
-                }
-            }
-        };
-
-        for (size_t p = 0; p <= max_pos; p += step) probe(p);
-        if (max_pos > 0 && (max_pos % step) != 0) probe(max_pos);
-        if (cands.empty()) return false;
-
         std::sort(cands.begin(), cands.end(), [](const CandAnchor& a, const CandAnchor& b) {
             if (a.has_unique_seed != b.has_unique_seed) return a.has_unique_seed > b.has_unique_seed;
             if (a.unique_votes != b.unique_votes) return a.unique_votes > b.unique_votes;
@@ -767,28 +1174,155 @@ public:
         }
         // Strict single-copy exact-match lock: require at least 2 distinct sampled unique (cnt==1) probes
         // agreeing on the same 0-mm unique path with no overflowing repeat probes in the read.
-        // GraphSeedIndex now counts true step-1 frequencies across all active nodes, so this guard
-        // protects against rare near-repeat probes while preserving FLAG_UNIQUE on well-anchored reads.
         const bool single_copy_exact_lock = (
             have_best && best_mm == 0 && best_has_unique_seed && best_unique_votes >= 2 &&
-            best_votes >= 2 && all_priority_checked && overflow_probes == 0u
+            best_votes >= 2 && all_priority_checked && st.overflow_probes == 0u
         );
         if (!single_copy_exact_lock) {
-            // 重复区多映射截断防御：候选溢出或未全部验证且存在多拷贝探针命中时，显式清零 FLAG_UNIQUE
-            if ((cands_overflow || try_n < cands.size()) && multi_copy_probe) {
+            if ((st.cands_overflow || try_n < cands.size()) && st.multi_copy_probe) {
                 unique_best = false;
             }
-            // 高拷贝探针溢出且缺乏足够单拷贝锚点投票时，同样清零 FLAG_UNIQUE
-            if (overflow_probes > 0u && (best_votes <= 2 || overflow_probes * 2u >= hit_probes)) {
+            if (st.overflow_probes > 0u && (best_votes <= 2 || st.overflow_probes * 2u >= st.hit_probes)) {
                 unique_best = false;
             }
-            // mm==1 映射若伴随多拷贝探针且最佳锚点仅获单种子支持，降级为非唯一以保障 mm<=1 准确度
-            if (have_best && out_mm >= 1 && multi_copy_probe && best_votes < 2) {
+            if (have_best && out_mm >= 1 && st.multi_copy_probe && best_votes < 2) {
                 unique_best = false;
             }
         }
         out_unique = unique_best;
         return have_best;
+    }
+
+    void rebuild_node_to_slots(const BidirectedUnitigGraph& g) {
+        const uint32_t edge_win = static_cast<uint32_t>(std::max(1000.0, ins.p99 + 2.5 * ins.sigma));
+        const size_t n_nodes = g.nodes.size();
+        const size_t total_slots = mappings.size();
+        std::vector<uint8_t> node_active(n_nodes, 0u);
+        std::vector<uint8_t> node_keep_always(n_nodes, 0u);
+        for (size_t u = 0; u < n_nodes; ++u) {
+            if (!g.nodes[u].active) continue;
+            node_active[u] = 1u;
+            if (g.nodes[u].seq.size() <= 2500u) {
+                node_keep_always[u] = 1u;
+            } else {
+                OrientNode f{static_cast<uint32_t>(u), 0};
+                if (g.in_deg(f) >= 2 || g.out_deg(f) >= 2) {
+                    node_keep_always[u] = 1u;
+                }
+            }
+        }
+        node_to_slots.clear();
+        node_to_slots.resize(n_nodes);
+        for (size_t s = 0; s < total_slots; ++s) {
+            if (!is_mapped(s)) continue;
+            const auto& m = mappings[s];
+            const OrientNode* p = path_pool.data() + m.path_off;
+            const bool multi = (m.path_len >= 2u);
+            const bool near_edge = (m.start_off <= edge_win || m.end_off <= edge_win);
+            for (uint16_t j = 0; j < m.path_len; ++j) {
+                const uint32_t u = p[j].u;
+                if (u >= n_nodes || node_active[u] == 0u) continue;
+                const bool keep = multi || node_keep_always[u] != 0u || near_edge;
+                if (keep) {
+                    auto& lst = node_to_slots[u];
+                    if (lst.empty() || lst.back() != static_cast<uint32_t>(s)) {
+                        lst.push_back(static_cast<uint32_t>(s));
+                    }
+                }
+            }
+        }
+    }
+
+public:
+    static bool align_read_with_scratch(
+        const BidirectedUnitigGraph& g,
+        const GraphSeedIndex& idx,
+        std::string_view rseq,
+        AlignScratch& scratch,
+        std::vector<OrientNode>& out_path,
+        uint32_t& out_start_off,
+        uint32_t& out_end_off,
+        int& out_mm,
+        bool& out_unique
+    ) {
+        out_path.clear();
+        out_start_off = 0;
+        out_end_off = 0;
+        out_mm = 0;
+        out_unique = false;
+        const size_t L = rseq.size();
+        if (L < static_cast<size_t>(GraphSeedIndex::SK)) return false;
+        const int max_mm = std::max<int>(2, static_cast<int>(L / 40u));
+
+        scratch.cands.clear();
+        ProbeStats st;
+        const size_t max_pos = L - static_cast<size_t>(GraphSeedIndex::SK);
+        constexpr size_t N_PROBES = 10u;
+        const size_t step = (max_pos > 0u) ? std::max<size_t>(1u, max_pos / (N_PROBES - 1u)) : 1u;
+
+        auto probe = [&](size_t pos) {
+            uint64_t km = 0;
+            if (!idx.codec.encode(rseq, pos, km)) return;
+            accumulate_probe_kmer(g, idx, pos, km, scratch.cands, st);
+        };
+
+        for (size_t p = 0; p <= max_pos; p += step) probe(p);
+        if (max_pos > 0u && (max_pos % step) != 0u) probe(max_pos);
+        if (scratch.cands.empty()) return false;
+
+        return finalize_candidates_alignment(
+            g, rseq, max_mm, scratch, st, out_path, out_start_off, out_end_off, out_mm, out_unique
+        );
+    }
+
+    // Zero-decode 2-bit probing directly over ReadPairPool; decodes the slot string only when
+    // at least one candidate anchor survives probing. Bit-exact with decode + align_read_with_scratch.
+    static bool align_slot_with_scratch(
+        const ReadPairPool& pool,
+        size_t slot,
+        const BidirectedUnitigGraph& g,
+        const GraphSeedIndex& idx,
+        AlignScratch& scratch,
+        std::string& dec_buf,
+        std::vector<OrientNode>& out_path,
+        uint32_t& out_start_off,
+        uint32_t& out_end_off,
+        int& out_mm,
+        bool& out_unique
+    ) {
+        out_path.clear();
+        out_start_off = 0;
+        out_end_off = 0;
+        out_mm = 0;
+        out_unique = false;
+        const size_t L = pool.seq_len(slot);
+        if (L < static_cast<size_t>(GraphSeedIndex::SK)) return false;
+        const int max_mm = std::max<int>(2, static_cast<int>(L / 40u));
+
+        scratch.cands.clear();
+        ProbeStats st;
+        const size_t max_pos = L - static_cast<size_t>(GraphSeedIndex::SK);
+        constexpr size_t N_PROBES = 10u;
+        const size_t step = (max_pos > 0u) ? std::max<size_t>(1u, max_pos / (N_PROBES - 1u)) : 1u;
+
+        const uint64_t* n_lo = nullptr;
+        const uint64_t* n_hi = nullptr;
+        pool.slot_n_range(slot, n_lo, n_hi);
+
+        auto probe = [&](size_t pos) {
+            uint64_t km = 0;
+            if (!pool.encode_kmer_2bit(slot, pos, GraphSeedIndex::SK, n_lo, n_hi, km)) return;
+            accumulate_probe_kmer(g, idx, pos, km, scratch.cands, st);
+        };
+
+        for (size_t p = 0; p <= max_pos; p += step) probe(p);
+        if (max_pos > 0u && (max_pos % step) != 0u) probe(max_pos);
+        if (scratch.cands.empty()) return false;
+
+        pool.decode_slot_into(slot, dec_buf);
+        return finalize_candidates_alignment(
+            g, dec_buf, max_mm, scratch, st, out_path, out_start_off, out_end_off, out_mm, out_unique
+        );
     }
 
     static bool align_read(
@@ -817,13 +1351,14 @@ public:
         path_pool.clear();
         node_to_slots.clear();
         ins = InsertDist{};
+        ins_sample_count = 0;
 
         const int n_threads = std::max(1, threads);
         const bool use_pool = (pool != nullptr && pool->loaded && pool->pair_count() > 0);
         has_r2 = use_pool ? pool->has_r2 : (!fq2.empty() && fq2 != "-");
 
         GraphSeedIndex idx;
-        idx.build(g);
+        idx.build(g, n_threads);
 
         struct ThreadOut {
             std::vector<std::pair<uint32_t, ReadMapping>> recs;
@@ -834,14 +1369,16 @@ public:
         constexpr size_t MAX_INS = 50000u;
         const size_t max_ins_per_t = std::max<size_t>(1000u, (MAX_INS + static_cast<size_t>(n_threads) - 1u) / static_cast<size_t>(n_threads));
 
-        auto map_one_slot = [&](size_t slot, std::string_view sv, ThreadOut& to, std::vector<OrientNode>& pbuf, AlignScratch& scratch) {
-            if (sv.size() < static_cast<size_t>(GraphSeedIndex::SK)) return;
-            uint32_t soff = 0, eoff = 0;
-            int mm = 0;
-            bool uniq = false;
-            if (!align_read_with_scratch(g, idx, sv, scratch, pbuf, soff, eoff, mm, uniq)) return;
+        auto record_aligned = [](
+            size_t slot,
+            ThreadOut& to,
+            const std::vector<OrientNode>& pbuf,
+            uint32_t soff,
+            uint32_t eoff,
+            int mm,
+            bool uniq
+        ) {
             if (pbuf.empty() || pbuf.size() > 65535u) return;
-
             ReadMapping rm;
             rm.path_off = static_cast<uint32_t>(to.paths.size());
             rm.start_off = soff;
@@ -851,6 +1388,23 @@ public:
             rm.mm = static_cast<uint8_t>(std::min(255, mm));
             to.paths.insert(to.paths.end(), pbuf.begin(), pbuf.end());
             to.recs.emplace_back(static_cast<uint32_t>(slot), rm);
+        };
+
+        auto map_one_slot = [&](size_t slot, std::string_view sv, ThreadOut& to, std::vector<OrientNode>& pbuf, AlignScratch& scratch) {
+            if (sv.size() < static_cast<size_t>(GraphSeedIndex::SK)) return;
+            uint32_t soff = 0, eoff = 0;
+            int mm = 0;
+            bool uniq = false;
+            if (!align_read_with_scratch(g, idx, sv, scratch, pbuf, soff, eoff, mm, uniq)) return;
+            record_aligned(slot, to, pbuf, soff, eoff, mm, uniq);
+        };
+
+        auto map_one_pool_slot = [&](size_t slot, const ReadPairPool& p, ThreadOut& to, std::vector<OrientNode>& pbuf, AlignScratch& scratch, std::string& dec_buf) {
+            uint32_t soff = 0, eoff = 0;
+            int mm = 0;
+            bool uniq = false;
+            if (!align_slot_with_scratch(p, slot, g, idx, scratch, dec_buf, pbuf, soff, eoff, mm, uniq)) return;
+            record_aligned(slot, to, pbuf, soff, eoff, mm, uniq);
         };
 
         auto sample_pair_ins = [&](const ThreadOut& to_ref, const ReadMapping& m1, const ReadMapping& m2, size_t l1, size_t l2, std::vector<int64_t>& out_ins) {
@@ -887,32 +1441,31 @@ public:
             {
                 int tid = omp_get_thread_num();
                 auto& to = touts[static_cast<size_t>(tid)];
-                std::string b1, b2;
-                b1.reserve(256);
-                b2.reserve(256);
+                std::string dec_buf;
+                dec_buf.reserve(256);
                 std::vector<OrientNode> pbuf;
                 pbuf.reserve(12);
                 AlignScratch scratch;
                 #pragma omp for schedule(static, 512)
                 for (size_t pi = 0; pi < n_pairs; ++pi) {
                     if (has_r2) {
-                        size_t s1_idx = pi << 1;
-                        size_t s2_idx = s1_idx + 1u;
-                        pool->decode_slot_into(s1_idx, b1);
-                        pool->decode_slot_into(s2_idx, b2);
+                        const size_t s1_idx = pi << 1;
+                        const size_t s2_idx = s1_idx + 1u;
                         size_t prev_cnt = to.recs.size();
-                        map_one_slot(s1_idx, b1, to, pbuf, scratch);
-                        bool got1 = (to.recs.size() > prev_cnt);
-                        size_t idx1 = to.recs.size() - 1u;
+                        map_one_pool_slot(s1_idx, *pool, to, pbuf, scratch, dec_buf);
+                        const bool got1 = (to.recs.size() > prev_cnt);
+                        const size_t idx1 = to.recs.size() - 1u;
                         prev_cnt = to.recs.size();
-                        map_one_slot(s2_idx, b2, to, pbuf, scratch);
-                        bool got2 = (to.recs.size() > prev_cnt);
+                        map_one_pool_slot(s2_idx, *pool, to, pbuf, scratch, dec_buf);
+                        const bool got2 = (to.recs.size() > prev_cnt);
                         if (got1 && got2) {
-                            sample_pair_ins(to, to.recs[idx1].second, to.recs.back().second, b1.size(), b2.size(), to.ins_samples);
+                            sample_pair_ins(
+                                to, to.recs[idx1].second, to.recs.back().second,
+                                pool->seq_len(s1_idx), pool->seq_len(s2_idx), to.ins_samples
+                            );
                         }
                     } else {
-                        pool->decode_slot_into(pi, b1);
-                        map_one_slot(pi, b1, to, pbuf, scratch);
+                        map_one_pool_slot(pi, *pool, to, pbuf, scratch, dec_buf);
                     }
                 }
             }
@@ -983,6 +1536,7 @@ public:
             }
         }
         ins.build_from_samples(all_ins);
+        ins_sample_count = all_ins.size();
 
         mappings.assign(total_slots, ReadMapping{});
         path_pool.reserve(total_paths);
@@ -999,42 +1553,273 @@ public:
             to.ins_samples.clear();
         }
 
-        // Build sparse node_to_slots for multi-node reads, branching/short nodes, and flank windows
-        const uint32_t edge_win = static_cast<uint32_t>(std::max(1000.0, ins.p99 + 2.5 * ins.sigma));
-        const size_t n_nodes = g.nodes.size();
-        std::vector<uint8_t> node_active(n_nodes, 0u);
-        std::vector<uint8_t> node_keep_always(n_nodes, 0u);
-        for (size_t u = 0; u < n_nodes; ++u) {
-            if (!g.nodes[u].active) continue;
-            node_active[u] = 1u;
-            if (g.nodes[u].seq.size() <= 2500u) {
-                node_keep_always[u] = 1u;
-            } else {
-                OrientNode f{static_cast<uint32_t>(u), 0};
-                if (g.in_deg(f) >= 2 || g.out_deg(f) >= 2) {
-                    node_keep_always[u] = 1u;
+        rebuild_node_to_slots(g);
+    }
+
+    // Exact incremental rebuild after local graph mutations (dead-end bridge, bubble phasing, superbubble pop).
+    // Scans all mapping slots linearly (never sparse node_to_slots), remapping unmapped, non-unique,
+    // dirty-path, and cross-seed-affected slots using the exact same alignment kernel as full build().
+    void incremental_rebuild(
+        const BidirectedUnitigGraph& g,
+        const GraphSnapshot& before,
+        const std::string& fq1,
+        const std::string& fq2,
+        size_t max_pairs,
+        int threads,
+        const ReadPairPool* pool = nullptr
+    ) {
+        const size_t old_n = before.sigs.size();
+        const size_t new_n = g.nodes.size();
+        if (mappings.empty() || new_n < old_n || pool == nullptr || !pool->loaded ||
+            pool->slot_count() != mappings.size()) {
+            build(g, fq1, fq2, max_pairs, threads, pool);
+            return;
+        }
+
+        const int n_threads = std::max(1, threads);
+        GraphSnapshot after = GraphSnapshot::capture(g);
+        std::vector<uint8_t> dirty_node(new_n, 0u);
+        size_t dirty_cnt = 0u;
+        for (size_t u = 0; u < old_n; ++u) {
+            if (!(after.sigs[u] == before.sigs[u])) {
+                dirty_node[u] = 1u;
+                dirty_cnt++;
+            }
+        }
+        for (size_t u = old_n; u < new_n; ++u) {
+            dirty_node[u] = 1u;
+            dirty_cnt++;
+        }
+        if (dirty_cnt == 0u) {
+            return;
+        }
+
+        const size_t total_slots = mappings.size();
+        std::vector<uint8_t> need_remap(total_slots, 0u);
+        #pragma omp parallel for num_threads(n_threads) schedule(static, 4096)
+        for (size_t s = 0; s < total_slots; ++s) {
+            if (!is_mapped(s) || !is_unique(s)) {
+                need_remap[s] = 1u;
+                continue;
+            }
+            const auto& m = mappings[s];
+            const OrientNode* p = path_pool.data() + m.path_off;
+            for (uint16_t j = 0; j < m.path_len; ++j) {
+                const uint32_t u = p[j].u;
+                if (u >= old_n || dirty_node[u] != 0u) {
+                    need_remap[s] = 1u;
+                    break;
                 }
             }
         }
-        node_to_slots.resize(n_nodes);
+
+        std::vector<uint32_t> remap_slots;
+        remap_slots.reserve(total_slots / 4u + 64u);
         for (size_t s = 0; s < total_slots; ++s) {
-            if (!is_mapped(s)) continue;
-            const auto& m = mappings[s];
-            const OrientNode* p = path_pool.data() + m.path_off;
-            const bool multi = (m.path_len >= 2u);
-            const bool near_edge = (m.start_off <= edge_win || m.end_off <= edge_win);
-            for (uint16_t j = 0; j < m.path_len; ++j) {
-                uint32_t u = p[j].u;
-                if (u >= n_nodes || node_active[u] == 0u) continue;
-                bool keep = multi || node_keep_always[u] != 0u || near_edge;
-                if (keep) {
-                    auto& lst = node_to_slots[u];
-                    if (lst.empty() || lst.back() != static_cast<uint32_t>(s)) {
-                        lst.push_back(static_cast<uint32_t>(s));
+            if (need_remap[s] != 0u) {
+                remap_slots.push_back(static_cast<uint32_t>(s));
+            }
+        }
+        if (remap_slots.size() * 100u > total_slots * 65u) {
+            build(g, fq1, fq2, max_pairs, threads, pool);
+            return;
+        }
+
+        GraphSeedIndex idx;
+        idx.build(g, n_threads);
+
+        // Propagate dirtiness to unchanged nodes sharing non-overflow 25-mers with added/modified sequences
+        // so 1->2 copy inflation or mm=1 -> mm=0 relocation never causes drift vs full build().
+        bool any_seq_added_or_changed = false;
+        for (size_t u = 0; u < new_n; ++u) {
+            if (!g.nodes[u].active) continue;
+            if (u >= old_n || after.sigs[u].seq_hash != before.sigs[u].seq_hash) {
+                any_seq_added_or_changed = true;
+                break;
+            }
+        }
+        if (any_seq_added_or_changed) {
+            size_t extra_dirty = 0u;
+            for (size_t u = 0; u < new_n; ++u) {
+                if (!g.nodes[u].active) continue;
+                if (u < old_n && after.sigs[u].seq_hash == before.sigs[u].seq_hash) continue;
+                const std::string& s = g.nodes[u].seq;
+                const size_t L = s.size();
+                if (L < static_cast<size_t>(GraphSeedIndex::SK)) continue;
+                uint64_t fwd = 0ULL;
+                uint64_t rc = 0ULL;
+                int valid = 0;
+                for (size_t i = 0; i < L; ++i) {
+                    const uint8_t b = char_to_2bit(s[i]);
+                    if (b == 0xFFu) {
+                        fwd = 0ULL;
+                        rc = 0ULL;
+                        valid = 0;
+                        continue;
+                    }
+                    if (valid < GraphSeedIndex::SK) {
+                        fwd = idx.codec.shift_left(fwd, b);
+                        valid++;
+                        if (valid < GraphSeedIndex::SK) continue;
+                        rc = idx.codec.rev_comp(fwd);
+                    } else {
+                        idx.codec.shift_left_pair(fwd, rc, b);
+                    }
+                    const uint64_t ck = (fwd < rc) ? fwd : rc;
+                    const GraphSeedIndex::SeedPosting* ptr = nullptr;
+                    const size_t cnt = idx.lookup_with_overflow(ck, ptr);
+                    if (cnt >= 2u && cnt != SIZE_MAX) {
+                        for (size_t j = 0; j < cnt; ++j) {
+                            const uint32_t v = ptr[j].u;
+                            if (v < new_n && dirty_node[v] == 0u) {
+                                dirty_node[v] = 1u;
+                                extra_dirty++;
+                            }
+                        }
+                    }
+                }
+            }
+            if (extra_dirty > 0u) {
+                #pragma omp parallel for num_threads(n_threads) schedule(static, 4096)
+                for (size_t s = 0; s < total_slots; ++s) {
+                    if (need_remap[s] != 0u) continue;
+                    const auto& m = mappings[s];
+                    const OrientNode* p = path_pool.data() + m.path_off;
+                    for (uint16_t j = 0; j < m.path_len; ++j) {
+                        const uint32_t u = p[j].u;
+                        if (u >= old_n || dirty_node[u] != 0u) {
+                            need_remap[s] = 1u;
+                            break;
+                        }
+                    }
+                }
+                remap_slots.clear();
+                for (size_t s = 0; s < total_slots; ++s) {
+                    if (need_remap[s] != 0u) {
+                        remap_slots.push_back(static_cast<uint32_t>(s));
                     }
                 }
             }
         }
+
+        struct RemapOut {
+            std::vector<std::pair<uint32_t, ReadMapping>> recs;
+            std::vector<OrientNode> paths;
+        };
+        std::vector<RemapOut> touts(static_cast<size_t>(n_threads));
+        const size_t n_remap = remap_slots.size();
+        const size_t est_per_t = std::min<size_t>(1000000u, (n_remap / static_cast<size_t>(n_threads)) + 64u);
+        for (auto& to : touts) {
+            to.recs.reserve(est_per_t);
+            to.paths.reserve(est_per_t + est_per_t / 4u);
+        }
+
+        #pragma omp parallel num_threads(n_threads)
+        {
+            const int tid = omp_get_thread_num();
+            auto& to = touts[static_cast<size_t>(tid)];
+            std::string dec_buf;
+            dec_buf.reserve(256);
+            std::vector<OrientNode> pbuf;
+            pbuf.reserve(12);
+            AlignScratch scratch;
+            #pragma omp for schedule(static, 512)
+            for (size_t ri = 0; ri < n_remap; ++ri) {
+                const size_t s = static_cast<size_t>(remap_slots[ri]);
+                uint32_t soff = 0, eoff = 0;
+                int mm = 0;
+                bool uniq = false;
+                if (!align_slot_with_scratch(*pool, s, g, idx, scratch, dec_buf, pbuf, soff, eoff, mm, uniq)) {
+                    continue;
+                }
+                if (pbuf.empty() || pbuf.size() > 65535u) continue;
+                ReadMapping rm;
+                rm.path_off = static_cast<uint32_t>(to.paths.size());
+                rm.start_off = soff;
+                rm.end_off = eoff;
+                rm.path_len = static_cast<uint16_t>(pbuf.size());
+                rm.flags = FLAG_MAPPED | (uniq ? FLAG_UNIQUE : 0u) | (pbuf.size() >= 2u ? FLAG_MULTI : 0u);
+                rm.mm = static_cast<uint8_t>(std::min(255, mm));
+                to.paths.insert(to.paths.end(), pbuf.begin(), pbuf.end());
+                to.recs.emplace_back(static_cast<uint32_t>(s), rm);
+            }
+        }
+        idx.clear();
+
+        // Compact rebuild of path_pool: keep untouched mapped slots + append remapped slots
+        size_t new_total_paths = 0u;
+        for (size_t s = 0; s < total_slots; ++s) {
+            if (need_remap[s] != 0u) {
+                mappings[s] = ReadMapping{};
+            } else if (is_mapped(s)) {
+                new_total_paths += static_cast<size_t>(mappings[s].path_len);
+            }
+        }
+        for (const auto& to : touts) {
+            new_total_paths += to.paths.size();
+        }
+
+        std::vector<OrientNode> new_path_pool;
+        new_path_pool.reserve(new_total_paths);
+        for (size_t s = 0; s < total_slots; ++s) {
+            if (need_remap[s] == 0u && is_mapped(s)) {
+                auto& m = mappings[s];
+                const OrientNode* old_p = path_pool.data() + m.path_off;
+                const uint32_t new_off = static_cast<uint32_t>(new_path_pool.size());
+                new_path_pool.insert(new_path_pool.end(), old_p, old_p + m.path_len);
+                m.path_off = new_off;
+            }
+        }
+        for (auto& to : touts) {
+            const uint32_t base_off = static_cast<uint32_t>(new_path_pool.size());
+            new_path_pool.insert(new_path_pool.end(), to.paths.begin(), to.paths.end());
+            for (const auto& rec : to.recs) {
+                ReadMapping m = rec.second;
+                m.path_off += base_off;
+                mappings[rec.first] = m;
+            }
+            to.recs.clear();
+            to.paths.clear();
+        }
+        path_pool.swap(new_path_pool);
+
+        has_r2 = pool->has_r2;
+        n_pairs = pool->pair_count();
+
+        // Reuse InsertDist when already solidly estimated (>= 2000 samples); otherwise resample from memory mappings
+        if (!(ins.estimated && ins_sample_count >= 2000u)) {
+            constexpr size_t MAX_INS = 50000u;
+            std::vector<int64_t> all_ins;
+            if (has_r2) {
+                all_ins.reserve(std::min<size_t>(MAX_INS, n_pairs));
+                for (size_t pi = 0; pi < n_pairs && all_ins.size() < MAX_INS; ++pi) {
+                    const size_t s1 = pi << 1;
+                    const size_t s2 = s1 + 1u;
+                    if (!is_unique(s1) || !is_unique(s2)) continue;
+                    const auto& m1 = mappings[s1];
+                    const auto& m2 = mappings[s2];
+                    if (m1.path_len != 1u || m2.path_len != 1u) continue;
+                    const OrientNode n1 = path_pool[m1.path_off];
+                    const OrientNode n2 = path_pool[m2.path_off];
+                    if (n1.u != n2.u || n1.dir == n2.dir) continue;
+                    const size_t ulen = g.nodes[n1.u].seq.size();
+                    if (ulen < 1000u) continue;
+                    if (ulen < 2000u && all_ins.size() >= 400u) continue;
+                    const int64_t ins_v =
+                        static_cast<int64_t>(ulen) -
+                        static_cast<int64_t>(m1.start_off) -
+                        static_cast<int64_t>(m2.start_off);
+                    const size_t min_len = std::max(pool->seq_len(s1), pool->seq_len(s2));
+                    if (ins_v >= static_cast<int64_t>(min_len) && ins_v <= InsertDist::MAX_SAMPLE_INSERT) {
+                        all_ins.push_back(ins_v);
+                    }
+                }
+            }
+            ins.build_from_samples(all_ins);
+            ins_sample_count = all_ins.size();
+        }
+
+        rebuild_node_to_slots(g);
     }
 };
 
