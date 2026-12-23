@@ -885,6 +885,8 @@ def reconcile_freezer_occupancy(
 
     if cleared:
         now_iso = _utc_now_iso()
+        from ..cloud_db import write_hooks
+
         for fid in dirty_freezer_ids:
             freezer = freezer_by_id.get(fid)
             if freezer is None:
@@ -894,6 +896,13 @@ def reconcile_freezer_occupancy(
                 "UPDATE freezers SET structure = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(freezer.get("shelves") or [], ensure_ascii=False), now_iso, fid),
             )
+            updated_row = conn.execute(
+                "SELECT id, name, model, location, structure, updated_at, created_at "
+                "FROM freezers WHERE id = ?",
+                (fid,),
+            ).fetchone()
+            if updated_row is not None:
+                write_hooks.record_freezer_upsert_in_tx(conn, dict(updated_row))
     return {"cleared": cleared, "freezers": len(dirty_freezer_ids)}
 
 
@@ -1260,7 +1269,19 @@ def commit_claim_legacy_records(
         raise ValueError(msg)
 
     freezers = load_freezers_rows(conn)
+    old_freezer_snapshots = {
+        str(f.get("id") or ""): json.dumps(f.get("shelves") or [], ensure_ascii=False)
+        for f in freezers
+    }
     entries_with_bindings: List[Dict[str, Any]] = []
+    claimed_record_ids: List[str] = []
+    old_rows_by_id: Dict[str, Dict[str, Any]] = {}
+    for mapping in preview["box_mappings"]:
+        for rec in mapping["records"]:
+            rid = str(rec["record_id"])
+            old_row = conn.execute("SELECT * FROM records WHERE id = ?", (rid,)).fetchone()
+            if old_row is not None:
+                old_rows_by_id[rid] = dict(old_row)
     claimed_count = 0
 
     try:
@@ -1303,6 +1324,7 @@ def commit_claim_legacy_records(
                         rec["record_id"],
                     ),
                 )
+                claimed_record_ids.append(str(rec["record_id"]))
                 claimed_count += 1
                 entries_with_bindings.append(
                     {
@@ -1316,7 +1338,43 @@ def commit_claim_legacy_records(
                 )
 
         tour_stops = apply_physical_bindings_in_tx(conn, freezers, entries_with_bindings)
+        from ..cloud_db import write_hooks
+
+        touched_targets: List[str] = []
+        if claimed_record_ids:
+            placeholders = ",".join("?" for _ in claimed_record_ids)
+            new_rows = [
+                dict(row)
+                for row in conn.execute(
+                    f"SELECT * FROM records WHERE id IN ({placeholders})",
+                    tuple(claimed_record_ids),
+                ).fetchall()
+            ]
+            # 认领同时修改物理坐标与冰箱占用，需把样本与两类目标库写入 Outbox。
+            for target in write_hooks.record_samples_upsert_in_tx(
+                conn,
+                old_rows_by_id=old_rows_by_id,
+                new_rows=new_rows,
+            ):
+                if target not in touched_targets:
+                    touched_targets.append(target)
+        for freezer in freezers:
+            fid = str(freezer.get("id") or "")
+            current_json = json.dumps(freezer.get("shelves") or [], ensure_ascii=False)
+            if current_json == old_freezer_snapshots.get(fid):
+                continue
+            updated_row = conn.execute(
+                "SELECT id, name, model, location, structure, updated_at, created_at "
+                "FROM freezers WHERE id = ?",
+                (fid,),
+            ).fetchone()
+            if updated_row is not None:
+                for target in write_hooks.record_freezer_upsert_in_tx(conn, dict(updated_row)):
+                    if target not in touched_targets:
+                        touched_targets.append(target)
         conn.commit()
+        if touched_targets:
+            write_hooks.emit_after_commit(touched_targets)
     except Exception:
         conn.rollback()
         raise

@@ -36,6 +36,7 @@ const {
   presetTargetType,
   testingConnectorId,
   pushingConnectorId,
+  pushingStrainConnectorId,
   browserLoginConnectorId,
   browserLoginStatusByConnectorId,
   remoteLoginConnector,
@@ -57,6 +58,7 @@ const {
   saveConnectorAutoSync,
   checkConnectorNow,
   pushMatchingToConnector,
+  pushStrainRecordsToConnector,
   openCreateConnector,
   openEditConnector,
   closeConfigModal,
@@ -141,7 +143,10 @@ function syncStatusChipClass(status: string | null): string {
 
 function formatTime(iso: string | null): string {
   if (!iso) return '尚未同步'
-  return iso.replace('T', ' ').slice(0, 19)
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
 function formatSecretHints(masked: Record<string, string>): Array<[string, string]> {
@@ -430,6 +435,16 @@ onActivated(() => {
                 type="button" class="wb-btn-outline" :disabled="pushingConnectorId === conn.id"
                 :data-testid="`connector-push-matching-${conn.id}`" @click="pushMatchingToConnector(conn)">
                 {{ pushingConnectorId === conn.id ? '推送中...' : '推送配型到在线表' }}
+              </button>
+              <button
+                v-if="conn.target_type === 'strain_records' && conn.plugin_id === 'tencent_docs_browser'"
+                type="button"
+                class="wb-btn-outline"
+                :disabled="pushingStrainConnectorId === conn.id"
+                :data-testid="`connector-push-records-${conn.id}`"
+                @click="pushStrainRecordsToConnector(conn)"
+              >
+                {{ pushingStrainConnectorId === conn.id ? '推送中...' : '推送台账变更到在线表' }}
               </button>
               <button type="button" class="wb-btn-outline" :disabled="testingConnectorId === conn.id"
                 :data-testid="`connector-test-${conn.id}`" @click="testConnector(conn.id)">

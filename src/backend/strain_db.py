@@ -1552,6 +1552,71 @@ class StrainDBManager:
         try:
             conn = self._get_connection()
             cursor = conn.cursor()
+            from .services.cloud_db import row_mapper, write_hooks
+
+            touched_targets: set[str] = set()
+            old_records = [
+                dict(row)
+                for row in conn.execute("SELECT * FROM records").fetchall()
+            ]
+            old_freezers = [
+                dict(row)
+                for row in conn.execute("SELECT * FROM freezers").fetchall()
+            ]
+            old_assays = [
+                dict(row)
+                for row in conn.execute("SELECT * FROM phage_host_assays").fetchall()
+            ]
+            old_links = [
+                dict(row)
+                for row in conn.execute("SELECT * FROM sample_analysis_links").fetchall()
+            ]
+            old_batches = [
+                dict(row)
+                for row in conn.execute("SELECT * FROM sample_batches").fetchall()
+            ]
+            target_by_sample = {
+                str(rec.get("id") or ""): row_mapper._classify_record_target(rec)
+                for rec in old_records
+            }
+            for rec in old_records:
+                for target in write_hooks.record_samples_delete_in_tx(conn, [rec]):
+                    touched_targets.add(target)
+            for freezer in old_freezers:
+                for target in write_hooks.record_freezer_delete_in_tx(
+                    conn, str(freezer.get("id") or "")
+                ):
+                    touched_targets.add(target)
+            for assay in old_assays:
+                for target in write_hooks.record_assay_delete_in_tx(
+                    conn,
+                    str(assay.get("id") or ""),
+                    assay.get("external_row_key"),
+                    has_od_curve=False,
+                ):
+                    touched_targets.add(target)
+            for link in old_links:
+                sample_id = str(link.get("sample_id") or "")
+                target = target_by_sample.get(sample_id)
+                if target is None:
+                    continue
+                for touched in write_hooks.record_analysis_link_delete_in_tx(
+                    conn,
+                    target,
+                    sample_id,
+                    str(link.get("module") or ""),
+                    str(link.get("task_id") or ""),
+                ):
+                    touched_targets.add(touched)
+            for batch in old_batches:
+                sample_id = str(batch.get("sample_id") or "")
+                target = target_by_sample.get(sample_id)
+                if target is None:
+                    continue
+                for touched in write_hooks.record_sample_batch_delete_in_tx(
+                    conn, target, str(batch.get("id") or "")
+                ):
+                    touched_targets.add(touched)
             cursor.execute("DELETE FROM phage_host_assays")
             cursor.execute("DELETE FROM sample_analysis_links")
             cursor.execute("DELETE FROM sample_batches")
@@ -1560,6 +1625,8 @@ class StrainDBManager:
             cursor.execute("DELETE FROM records")
             cursor.execute("DELETE FROM freezers")
             conn.commit()
+            if touched_targets:
+                write_hooks.emit_after_commit(touched_targets)
             return True
         except Exception as e:
             self.logger.error(f"Error clearing data: {e}")

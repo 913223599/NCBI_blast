@@ -533,6 +533,94 @@ def test_scheduler_background_auto_pull_backoff_and_sync_disabled(tmp_path: Path
         assert scheduler.stop(timeout_sec=2.0) is True
 
 
+def test_scheduler_failed_push_retains_pending_and_reschedules(tmp_path: Path) -> None:
+    from src.backend.services.cloud_db.sync_scheduler import CloudDbSyncScheduler
+
+    db_path = tmp_path / "strain.db"
+    outbox_store.set_sync_enabled(True, db_path=db_path)
+    outbox_store.set_read_only_mode(False, db_path=db_path)
+    outbox_store.set_auto_sync_policy(
+        {
+            "auto_sync_enabled": True,
+            "push_debounce_sec": 0.2,
+            "pull_min_interval_sec": 60,
+            "pull_max_interval_sec": 300,
+        },
+        db_path=db_path,
+    )
+    state = {"fail": True}
+
+    def fake_push(profile_id: str, **kwargs: Any) -> Dict[str, Any]:
+        if state["fail"]:
+            return {"success": False, "ok": False, "error_code": "sync_in_progress"}
+        return {"success": True, "ok": True, "pushed_count": 1}
+
+    scheduler = CloudDbSyncScheduler(
+        push_fn=fake_push,
+        pull_fn=lambda pid, **kw: {"success": True, "ok": True, "pulled_count": 0},
+        outbox_db_path=db_path,
+        pull_on_start=False,
+    )
+    res_fail = scheduler.trigger_now(direction="push", profiles=["bacterial"])
+    assert res_fail["ok"] is False
+    # 失败后必须保留待推送标记，不能 pop 丢弃
+    status = scheduler.get_runtime_status()
+    assert "bacterial" in status["pending_debounce_targets"]
+
+    state["fail"] = False
+    res_ok = scheduler.trigger_now(direction="push", profiles=["bacterial"])
+    assert res_ok["ok"] is True
+    assert "bacterial" not in scheduler.get_runtime_status()["pending_debounce_targets"]
+
+
+def test_scheduler_production_pull_broadcasts_strain_modules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.backend.routes import strains as strains_route
+    from src.backend.services.cloud_db.sync_scheduler import CloudDbSyncScheduler
+
+    db_path = tmp_path / "strain.db"
+    outbox_store.set_sync_enabled(True, db_path=db_path)
+    outbox_store.set_read_only_mode(False, db_path=db_path)
+    outbox_store.set_auto_sync_policy(
+        {
+            "auto_sync_enabled": True,
+            "push_debounce_sec": 0.2,
+            "target_mode": "production",
+            "pull_min_interval_sec": 60,
+            "pull_max_interval_sec": 300,
+        },
+        db_path=db_path,
+    )
+    events: List[Tuple[str, Dict[str, Any]]] = []
+    invalidated: List[str] = []
+    monkeypatch.setattr(
+        strains_route,
+        "invalidate_cache",
+        lambda: invalidated.append("strains"),
+    )
+
+    def fake_pull(profile_id: str, **kwargs: Any) -> Dict[str, Any]:
+        return {"success": True, "ok": True, "pulled_count": 2, "deleted_count": 0}
+
+    scheduler = CloudDbSyncScheduler(
+        pull_fn=fake_pull,
+        outbox_db_path=db_path,
+        event_notifier=lambda name, payload: events.append((name, payload)),
+        pull_on_start=False,
+    )
+    res = scheduler.trigger_now(direction="pull", profiles=["bacterial", "viral"])
+    assert res["ok"] is True
+    assert invalidated == ["strains"]
+    modules = {
+        payload.get("module")
+        for name, payload in events
+        if name == "data_updated"
+    }
+    assert {"strains", "biobank_matching"} <= modules
+
+
 def test_external_storage_get_object_fallback_and_source_checks(tmp_path: Path) -> None:
     from src.backend.services.cloud_db.external_storage import ExternalStorageClient
 

@@ -3318,3 +3318,123 @@ def test_plan_preservation_caches_xlsx_and_reuses_snapshot(tmp_path: Path, monke
     assert len({it["sample_code"] for it in res["items"]}) == 5
 
 
+def test_push_strain_records_to_remote_uses_batch_writer(tmp_path: Path) -> None:
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.services.biobank.remote_sheet_writer import RemoteSheetWriter, RemoteWriteResult
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    class _BatchCaptureWriter(RemoteSheetWriter):
+        def __init__(self) -> None:
+            self.records: List[Dict[str, Any]] = []
+
+        def write_strain_items(
+            self,
+            config: Dict[str, Any],
+            secrets: Dict[str, str],
+            items: List[Dict[str, Any]],
+            *,
+            verify_after_write: bool = True,
+        ) -> RemoteWriteResult:
+            del config, secrets, items, verify_after_write
+            return RemoteWriteResult(ok=True, verified=True)
+
+        def update_strain_fields_batch_remote(
+            self,
+            config: Dict[str, Any],
+            secrets: Dict[str, str],
+            *,
+            records: List[Dict[str, Any]],
+            verify_after_write: bool = True,
+        ) -> RemoteWriteResult:
+            del config, secrets, verify_after_write
+            self.records = records
+            return RemoteWriteResult(
+                ok=True,
+                verified=True,
+                synced_codes=[str(r["sample_code"]) for r in records],
+                message="批量回写成功",
+                details={"records": {str(r["sample_code"]): {"excel_row": 2} for r in records}},
+            )
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path).cleanup()
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    xlsx_path = _build_minimal_xlsx(tmp_path / "base.xlsx", _sample_workbook_sheets())
+    connector = pipeline.create_connector(
+        {
+            "plugin_id": "local_file_sync",
+            "name": "腾讯文档-细菌入库表",
+            "target_type": "strain_records",
+            "config": {"path": str(xlsx_path)},
+        }
+    )
+    writer = _BatchCaptureWriter()
+    svc = PreservationService(
+        db_path=db_path,
+        pipeline=pipeline,
+        sequence_db=SequenceDBManager(tmp_path / "sequences.db"),
+        remote_writer=writer,
+    )
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            INSERT INTO records (
+                id, name, species, strain, sample_type, source, host, country,
+                metadata, added_at, sample_code, code_source, code_category,
+                code_genus, code_serial, code_passage
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "rec-batch-push",
+                "QDBA0001",
+                "Vibrio",
+                "ORIG-1",
+                "Bacteria",
+                "seawater",
+                "Vibrio host",
+                "China",
+                json.dumps(
+                    {
+                        "speciesCn": "弧菌",
+                        "storageDate": "2026-12-01",
+                        "originalCode": "ORIG-1",
+                        "growthTemp": "28",
+                        "isVerified": "是",
+                    },
+                    ensure_ascii=False,
+                ),
+                "2026-12-01T00:00:00Z",
+                "QDBA0001",
+                "-",
+                "B",
+                "QDBA",
+                1,
+                1,
+            ),
+        )
+        conn.commit()
+
+    res = svc.push_strain_records_to_remote(
+        {"connector_id": connector["id"], "sample_codes": ["QDBA0001"]}
+    )
+    assert res["ok"] is True
+    assert res["pushed_count"] == 1
+    assert len(writer.records) == 1
+    sent = writer.records[0]
+    assert sent["sample_code"] == "QDBA0001"
+    assert sent["sheet_name"] == "QDBA"
+    assert sent["updates"]["species"] == "弧菌"
+    assert sent["updates"]["growthTemp"] == "28"
+    assert sent["updates"]["is_verified"] == "是"
+    assert sent["updates"]["storage_date"] == "2026-12-01"
+

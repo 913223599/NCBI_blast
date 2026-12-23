@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import html
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -206,6 +206,10 @@ class PushMatchingRequest(BaseModel):
     split_by_species: bool = True
     export_mode: str = "compact_matrix"
     include_negatives: bool = False
+
+
+class PushStrainRecordsRequest(BaseModel):
+    sample_codes: Optional[List[str]] = None
 
 
 # ─── 插件市场与生命周期端点 ───────────────────────────────────
@@ -851,6 +855,30 @@ async def push_matching_to_connector(
         if res.get("ok"):
             await notify_biobank_sync_updated(
                 {"target_type": "matching_assays", "exclude_client_id": x_client_id}
+            )
+        return res
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/connectors/{connector_id}/push-strain-records")
+async def push_strain_records_to_connector(
+    connector_id: str,
+    req: Optional[PushStrainRecordsRequest] = None,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    """将本地菌株/噬菌体台账字段差量回写到指定在线表格连接器。"""
+    from .biobank_preservation import _get_preservation_service
+
+    payload = req.model_dump() if req else {}
+    payload["connector_id"] = connector_id
+    try:
+        svc = _get_preservation_service()
+        res = await run_in_threadpool(svc.push_strain_records_to_remote, payload)
+        if res.get("ok"):
+            await notify_biobank_sync_updated(
+                {"target_type": "strain_records", "exclude_client_id": x_client_id}
             )
         return res
     except Exception as exc:

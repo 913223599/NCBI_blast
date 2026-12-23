@@ -19,7 +19,7 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union, cast
 
 from src.backend.sequence_db import SequenceDBManager, get_sequence_db_manager
 from src.backend.strain_db import StrainDBManager
@@ -68,6 +68,7 @@ from .remote_sheet_writer import RemoteSheetWriter, RemoteWriteResult, TencentDo
 from .schema import ensure_biobank_schema
 from .strain_sheet_normalizer import (
     ALL_STRAIN_SHEETS_ID,
+    _extract_origin_and_host_semantics,
     merge_strain_metadata,
 )
 from .sync_pipeline import DEFAULT_DB_PATH, BiobankSyncPipeline
@@ -905,6 +906,118 @@ def _prepare_items_for_binding(raw_items: Sequence[Dict[str, Any]]) -> List[Dict
     return prepared
 
 
+_REMOTE_HEADER_TO_META: Dict[str, str] = {
+    "毒力基因": "virulenceGenes",
+    "最适培养温度": "growthTemp",
+    "最适扩增温度": "growthTemp",
+    "选择性平板1菌落特征": "selectivePlate1",
+    "选择性平板2菌落特征": "selectivePlate2",
+    "氧化酶实验": "oxidaseTest",
+    "触媒实验": "catalaseTest",
+    "是否验证": "isVerified",
+    "是否测序": "isSequenced",
+    "是否为扩增宿主": "isAmplificationHost",
+    "原编号（其他来源需填）": "originalCode",
+    "能否被裂解": "canBeLysed",
+    "裂解phage编号": "lyticPhageIds",
+    "市面产品裂解测试（XXX产品+可裂解/不裂解）": "commercialProductLysisTest",
+    "噬菌体原始编号": "phageOriginalCode",
+    "初始宿主菌编号": "initialHostCode",
+    "最适宿主菌编号": "optimalHostCode",
+    "最高扩增效价": "maxTiter",
+    "入库效价": "storageTiter",
+    "最适培养基条件": "optimalMedium",
+    "生活习性": "lifestyle",
+    "是否有解聚环": "hasDepolymeraseHalo",
+    "是否为基础方": "isBaseFormula",
+    "标识": "sourceFlag",
+    "入库时间": "storageDate",
+}
+
+_REMOTE_LIFESTYLE_TO_LOCAL: Dict[str, str] = {
+    "烈性": "Lytic",
+    "溶原": "Temperate",
+    "温和": "Temperate",
+    "未知": "Unknown",
+}
+
+
+def _merge_remote_headers_into_record(
+    meta: Dict[str, Any],
+    updated_fields: Dict[str, Any],
+    *,
+    is_phage: bool,
+) -> Dict[str, str]:
+    """把在线表格回读列合并进 records 标量列与 metadata，保持双向字段对称。"""
+    col_updates: Dict[str, str] = {}
+    origin_raw = ""
+    host_raw = ""
+    for hdr, val in updated_fields.items():
+        text = "" if val is None else str(val).strip()
+        meta_key = _REMOTE_HEADER_TO_META.get(hdr)
+        if meta_key:
+            meta[meta_key] = text
+        if hdr == "种名":
+            col_updates["species"] = text
+            meta["speciesCn"] = text
+        elif hdr in {"菌株来源", "毒株来源"}:
+            origin_raw = text
+            meta["rawOrigin"] = text
+        elif hdr == "宿主样本":
+            host_raw = text
+            col_updates["host"] = text
+            meta["hostStrain"] = text
+            meta["hostSample"] = text
+        elif hdr == "最适宿主菌编号":
+            host_raw = host_raw or text
+            col_updates["host"] = text
+            meta["optimalHostCode"] = text
+            meta["hostStrain"] = text
+        elif hdr == "初始宿主菌编号":
+            meta["initialHostCode"] = text
+            if not host_raw:
+                host_raw = text
+            if not col_updates.get("host"):
+                col_updates["host"] = text
+        elif hdr == "入库时间":
+            col_updates["collection_date"] = text
+            meta["storageDate"] = text
+        elif hdr == "保存位置":
+            col_updates["position"] = text
+        elif hdr == "原编号（其他来源需填）":
+            col_updates["strain"] = text
+            meta["originalCode"] = text
+        elif hdr == "噬菌体原始编号":
+            col_updates["strain"] = text
+            meta["phageOriginalCode"] = text
+            if not str(meta.get("originalCode") or "").strip():
+                meta["originalCode"] = text
+        elif hdr == "生活习性":
+            meta["lifestyle"] = _REMOTE_LIFESTYLE_TO_LOCAL.get(text, text)
+
+    country_val, source_out, host_val, origin_meta = _extract_origin_and_host_semantics(
+        origin_raw,
+        host_raw,
+        "",
+        fallback_host_to_source=not is_phage,
+    )
+    for extra_key, extra_val in origin_meta.items():
+        if extra_val:
+            meta[extra_key] = extra_val
+    if country_val:
+        col_updates["country"] = country_val
+    if origin_raw:
+        # 在线表来源列原文优先保留，避免地区型文本被拆解后丢失来源内容
+        col_updates["source"] = origin_raw
+    elif source_out:
+        col_updates["source"] = source_out
+    if host_val and not col_updates.get("host"):
+        col_updates["host"] = host_val
+    if host_val and host_val == str(meta.get("optimalHostCode") or ""):
+        meta["hostStrain"] = host_val
+    return col_updates
+
+
 class PreservationService:
     """新规则菌株批量保藏服务。"""
 
@@ -991,6 +1104,70 @@ class PreservationService:
         ensure_biobank_schema(conn.cursor())
         conn.commit()
         return conn
+
+    def _record_preservation_changes_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        record_ids: Sequence[str] = (),
+        record_codes: Sequence[str] = (),
+        item_ids: Sequence[str] = (),
+        batch_id: Optional[str] = None,
+    ) -> List[str]:
+        """为保藏批次/明细与关联记录的本地改写补写 Outbox，返回受影响目标库。"""
+        from ..cloud_db import write_hooks
+
+        targets: List[str] = []
+        ids = [str(x).strip() for x in record_ids if str(x).strip()]
+        codes = [str(x).strip().upper() for x in record_codes if str(x).strip()]
+        if ids or codes:
+            clauses: List[str] = []
+            params: List[Any] = []
+            if ids:
+                clauses.append(f"id IN ({','.join('?' for _ in ids)})")
+                params.extend(ids)
+            if codes:
+                clauses.append(f"UPPER(sample_code) IN ({','.join('?' for _ in codes)})")
+                params.extend(codes)
+            rows = conn.execute(
+                f"SELECT * FROM records WHERE {' OR '.join(clauses)}",
+                params,
+            ).fetchall()
+            new_rows = [dict(row) for row in rows]
+            old_rows = {str(row["id"]): dict(row) for row in rows}
+            for target in write_hooks.record_samples_upsert_in_tx(
+                conn,
+                old_rows_by_id=old_rows,
+                new_rows=new_rows,
+            ):
+                if target not in targets:
+                    targets.append(target)
+        item_id_list = [str(x).strip() for x in item_ids if str(x).strip()]
+        if item_id_list:
+            item_rows = conn.execute(
+                f"SELECT * FROM preservation_batch_items WHERE id IN ({','.join('?' for _ in item_id_list)})",
+                item_id_list,
+            ).fetchall()
+            for item_row in item_rows:
+                for target in write_hooks.record_preservation_batch_item_upsert_in_tx(
+                    conn, dict(item_row)
+                ):
+                    if target not in targets:
+                        targets.append(target)
+        if batch_id:
+            batch_row = conn.execute(
+                "SELECT * FROM preservation_batches WHERE id = ?",
+                (batch_id,),
+            ).fetchone()
+            if batch_row is not None:
+                for target in write_hooks.record_preservation_batch_upsert_in_tx(
+                    conn,
+                    dict(batch_row),
+                    targets=targets or None,
+                ):
+                    if target not in targets:
+                        targets.append(target)
+        return targets
 
     def _resolve_strain_connector(
         self,
@@ -1165,7 +1342,20 @@ class PreservationService:
                 """,
                 (code, genus_cn, genus_latin, sheet_name, is_builtin, notes, created_at, now),
             )
+            from ..cloud_db import write_hooks
+
+            saved_rule = conn.execute(
+                "SELECT * FROM biobank_genus_rules WHERE genus_code = ?",
+                (code,),
+            ).fetchone()
+            touched_targets = (
+                write_hooks.record_genus_rule_upsert_in_tx(conn, dict(saved_rule))
+                if saved_rule is not None
+                else []
+            )
             conn.commit()
+            if touched_targets:
+                write_hooks.emit_after_commit(touched_targets)
         finally:
             conn.close()
         rule = next(r for r in self.list_genus_rules_with_stats() if r["genus_code"] == code)
@@ -1282,6 +1472,7 @@ class PreservationService:
         resolver = self._get_genus_resolver()
         conn = self._connect()
         try:
+            changed_codes: set[str] = set()
             for row in dataset.rows:
                 for code, cn_name in self._extract_summary_code_pairs(row):
                     genus_latin = ""
@@ -1302,8 +1493,10 @@ class PreservationService:
                         (code, cn_name, genus_latin, "杂菌" if code == "ZJ" else code, now, now),
                     )
                     added += int(cur.rowcount or 0)
+                    if cur.rowcount:
+                        changed_codes.add(code)
                     if cur.rowcount == 0 and genus_latin:
-                        conn.execute(
+                        upd_cur = conn.execute(
                             """
                             UPDATE biobank_genus_rules
                             SET genus_latin = ?, updated_at = ?
@@ -1311,7 +1504,26 @@ class PreservationService:
                             """,
                             (genus_latin, now, code),
                         )
+                        if upd_cur.rowcount:
+                            changed_codes.add(code)
+            from ..cloud_db import write_hooks
+
+            touched_targets: List[str] = []
+            if changed_codes:
+                code_list = sorted(changed_codes)
+                rule_rows = conn.execute(
+                    f"SELECT * FROM biobank_genus_rules WHERE genus_code IN ({','.join('?' for _ in code_list)})",
+                    code_list,
+                ).fetchall()
+                for rule_row in rule_rows:
+                    for target in write_hooks.record_genus_rule_upsert_in_tx(
+                        conn, dict(rule_row)
+                    ):
+                        if target not in touched_targets:
+                            touched_targets.append(target)
             conn.commit()
+            if touched_targets:
+                write_hooks.emit_after_commit(touched_targets)
         finally:
             conn.close()
         return {"ok": True, "added_count": added, "rules": self.list_genus_rules_with_stats()}
@@ -1582,8 +1794,12 @@ class PreservationService:
             rules = self._build_genus_rules_with_stats(conn, used_map, box_sets)
             freezers = load_freezers_rows(conn)
             # 先按本次已读取的 records 快照清理陈旧孔位占用，避免重复全表扫描
-            if reconcile_freezer_occupancy(conn, freezers, record_slots=record_slots)["cleared"]:
+            reconcile_res = reconcile_freezer_occupancy(conn, freezers, record_slots=record_slots)
+            if reconcile_res["cleared"]:
                 conn.commit()
+                from ..cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(("bacterial", "viral"))
         finally:
             conn.close()
 
@@ -1716,8 +1932,12 @@ class PreservationService:
 
         freezers = load_freezers_rows(conn)
         # 提交前再次校准，防止预检与提交之间记录迁移/删除留下陈旧占用
-        if reconcile_freezer_occupancy(conn, freezers)["cleared"]:
+        reconcile_res = reconcile_freezer_occupancy(conn, freezers)
+        if reconcile_res["cleared"]:
             conn.commit()
+            from ..cloud_db import write_hooks
+
+            write_hooks.emit_after_commit(("bacterial", "viral"))
         binding_plan = resolve_physical_bindings_for_plan(
             freezers,
             prepared_items,
@@ -2034,6 +2254,27 @@ class PreservationService:
                 old_rows_by_id={},
                 new_rows=inserted_rows,
             )
+        if committed_items:
+            from ..cloud_db import write_hooks
+
+            item_ids = [str(entry["id"]) for entry in committed_items]
+            item_rows = conn.execute(
+                f"SELECT * FROM preservation_batch_items WHERE id IN ({','.join('?' for _ in item_ids)})",
+                item_ids,
+            ).fetchall()
+            for item_row in item_rows:
+                write_hooks.record_preservation_batch_item_upsert_in_tx(
+                    conn, dict(item_row)
+                )
+            batch_row = conn.execute(
+                "SELECT * FROM preservation_batches WHERE id = ?",
+                (batch_id,),
+            ).fetchone()
+            if batch_row is not None:
+                write_hooks.record_preservation_batch_upsert_in_tx(
+                    conn,
+                    dict(batch_row),
+                )
         return committed_items, tour_stops
 
     def _prune_preservation_batches_with_conn(
@@ -2054,6 +2295,17 @@ class PreservationService:
         stale_ids = [str(row["id"]) for row in stale_rows]
         if not stale_ids:
             return 0
+        from ..cloud_db import write_hooks
+
+        for stale_id in stale_ids:
+            for item_row in conn.execute(
+                "SELECT id, batch_id FROM preservation_batch_items WHERE batch_id = ?",
+                (stale_id,),
+            ).fetchall():
+                write_hooks.record_preservation_batch_item_delete_in_tx(
+                    conn, str(item_row["id"])
+                )
+            write_hooks.record_preservation_batch_delete_in_tx(conn, stale_id)
         pairs = [(batch_id,) for batch_id in stale_ids]
         conn.executemany("DELETE FROM preservation_batch_items WHERE batch_id = ?", pairs)
         conn.executemany("DELETE FROM preservation_batches WHERE id = ?", pairs)
@@ -2410,6 +2662,9 @@ class PreservationService:
         try:
             synced_cnt = 0
             failed_cnt = 0
+            changed_item_ids: List[str] = []
+            changed_record_ids: List[str] = []
+            changed_record_codes: List[str] = []
             for item in items:
                 code = str(item["sample_code"]).strip().upper()
                 if result.ok or code in synced_set:
@@ -2434,6 +2689,12 @@ class PreservationService:
                 )
                 if item_status == "synced" and excel_row is not None:
                     self._update_record_remote_excel_row(conn, item, code, excel_row)
+                if item_status == "synced":
+                    changed_item_ids.append(str(item.get("id") or ""))
+                    rec_id = str(item.get("record_id") or "").strip()
+                    if rec_id:
+                        changed_record_ids.append(rec_id)
+                    changed_record_codes.append(code)
             batch_status = "remote_synced" if failed_cnt == 0 else "remote_failed"
             conn.execute(
                 """
@@ -2450,7 +2711,18 @@ class PreservationService:
                     batch_id,
                 ),
             )
+            touched_targets = self._record_preservation_changes_in_tx(
+                conn,
+                record_ids=changed_record_ids,
+                record_codes=changed_record_codes,
+                item_ids=changed_item_ids,
+                batch_id=batch_id,
+            )
             conn.commit()
+            if touched_targets:
+                from ..cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(touched_targets)
         finally:
             conn.close()
 
@@ -2715,6 +2987,9 @@ class PreservationService:
         now_utc = _utc_now_iso()
         updated_items = 0
         updated_records = 0
+        changed_item_ids: List[str] = []
+        changed_record_ids: List[str] = []
+        changed_record_codes: List[str] = []
         conn = self._connect()
         try:
             batch_row = conn.execute(
@@ -2743,6 +3018,7 @@ class PreservationService:
                     now_utc=now_utc,
                 ):
                     updated_items += 1
+                    changed_item_ids.append(str(it["id"]))
                 if _update_record_passage_in_tx(
                     conn,
                     record_id=rec_id or None,
@@ -2752,12 +3028,27 @@ class PreservationService:
                     only_missing=row_only_missing,
                 ):
                     updated_records += 1
+                    if rec_id:
+                        changed_record_ids.append(rec_id)
+                    else:
+                        changed_record_codes.append(code)
             if updated_items > 0:
                 conn.execute(
                     "UPDATE preservation_batches SET updated_at = ? WHERE id = ?",
                     (now_utc, batch_id),
                 )
+            touched_targets = self._record_preservation_changes_in_tx(
+                conn,
+                record_ids=changed_record_ids,
+                record_codes=changed_record_codes,
+                item_ids=changed_item_ids,
+                batch_id=batch_id if (updated_items > 0 or updated_records > 0) else None,
+            )
             conn.commit()
+            if touched_targets:
+                from ..cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(touched_targets)
         finally:
             conn.close()
         return {
@@ -2826,6 +3117,9 @@ class PreservationService:
         now_utc = _utc_now_iso()
         updated_records = 0
         updated_items = 0
+        changed_record_ids: List[str] = []
+        changed_item_ids: List[str] = []
+        changed_batch_ids: set[str] = set()
         conn = self._connect()
         try:
             rec_rows = self._collect_target_records_for_backfill(
@@ -2852,6 +3146,7 @@ class PreservationService:
                     only_missing=row_only_missing,
                 ):
                     updated_records += 1
+                    changed_record_ids.append(rid)
 
             pbi_rows = conn.execute(
                 "SELECT * FROM preservation_batch_items ORDER BY created_at ASC, rowid ASC"
@@ -2876,7 +3171,37 @@ class PreservationService:
                     now_utc=now_utc,
                 ):
                     updated_items += 1
+                    changed_item_ids.append(str(it["id"]))
+                    changed_batch_ids.add(str(it["batch_id"]))
+            touched_targets: List[str] = []
+            if changed_batch_ids:
+                for bid in sorted(changed_batch_ids):
+                    conn.execute(
+                        "UPDATE preservation_batches SET updated_at = ? WHERE id = ?",
+                        (now_utc, bid),
+                    )
+            if changed_record_ids or changed_item_ids:
+                targets = self._record_preservation_changes_in_tx(
+                    conn,
+                    record_ids=changed_record_ids,
+                    item_ids=changed_item_ids,
+                )
+                for target in targets:
+                    if target not in touched_targets:
+                        touched_targets.append(target)
+            for bid in sorted(changed_batch_ids):
+                targets = self._record_preservation_changes_in_tx(
+                    conn,
+                    batch_id=bid,
+                )
+                for target in targets:
+                    if target not in touched_targets:
+                        touched_targets.append(target)
             conn.commit()
+            if touched_targets:
+                from ..cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(touched_targets)
         finally:
             conn.close()
         return {
@@ -2893,12 +3218,18 @@ class PreservationService:
         fields: Optional[Dict[str, str]] = None,
         only_missing: bool = True,
         item_updates: Optional[Dict[str, Dict[str, str]]] = None,
+        sync_to_remote: bool = False,
+        connector_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """为历史保藏批次统一或按株补填/修正打印标签核心字段，同步写回批次明细与 records。"""
         default_patch, explicit_map = _resolve_label_info_patches(fields, item_updates)
         now_utc = _utc_now_iso()
         updated_items = 0
         updated_records = 0
+        changed_item_ids: List[str] = []
+        changed_record_ids: List[str] = []
+        changed_record_codes: List[str] = []
+        changed_sample_codes: set[str] = set()
         conn = self._connect()
         try:
             batch_row = conn.execute(
@@ -2922,6 +3253,8 @@ class PreservationService:
                     conn, it, combined_patch, only_missing=False, now_utc=now_utc
                 ):
                     updated_items += 1
+                    changed_item_ids.append(str(it["id"]))
+                    changed_sample_codes.add(code)
                 rec_changed = False
                 if default_patch and _apply_label_info_to_record_in_tx(
                     conn, record_id=rec_id or None, sample_code=code, patch=default_patch, only_missing=only_missing
@@ -2933,20 +3266,48 @@ class PreservationService:
                     rec_changed = True
                 if rec_changed:
                     updated_records += 1
+                    changed_sample_codes.add(code)
+                    if rec_id:
+                        changed_record_ids.append(rec_id)
+                    else:
+                        changed_record_codes.append(code)
             if updated_items > 0:
                 conn.execute(
                     "UPDATE preservation_batches SET updated_at = ? WHERE id = ?",
                     (now_utc, batch_id),
                 )
+            touched_targets = self._record_preservation_changes_in_tx(
+                conn,
+                record_ids=changed_record_ids,
+                record_codes=changed_record_codes,
+                item_ids=changed_item_ids,
+                batch_id=batch_id if (updated_items > 0 or updated_records > 0) else None,
+            )
             conn.commit()
+            if touched_targets:
+                from ..cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(touched_targets)
         finally:
             conn.close()
+        remote_push: Optional[Dict[str, Any]] = None
+        if sync_to_remote and changed_sample_codes:
+            try:
+                remote_push = self.push_strain_records_to_remote(
+                    {
+                        "connector_id": connector_id,
+                        "sample_codes": sorted(changed_sample_codes),
+                    }
+                )
+            except Exception as exc:
+                remote_push = {"ok": False, "message": str(exc)}
         return {
             "ok": True,
             "batch_id": batch_id,
             "updated_items": updated_items,
             "updated_records": updated_records,
             "label_print_payload": self.get_batch_print_payload(batch_id),
+            "remote_push": remote_push,
         }
 
     def backfill_records_label_info(
@@ -2958,6 +3319,8 @@ class PreservationService:
         sample_codes: Optional[Sequence[str]] = None,
         record_ids: Optional[Sequence[str]] = None,
         item_updates: Optional[Dict[str, Dict[str, str]]] = None,
+        sync_to_remote: bool = False,
+        connector_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """批量或按选定记录补填打印标签所需核心字段，同步写回 records 与关联历史保藏批次。"""
         clean_scope = str(scope or "selected").strip().lower()
@@ -2967,6 +3330,10 @@ class PreservationService:
         now_utc = _utc_now_iso()
         updated_records = 0
         updated_items = 0
+        changed_record_ids: List[str] = []
+        changed_item_ids: List[str] = []
+        changed_batch_ids: set[str] = set()
+        changed_sample_codes: set[str] = set()
         conn = self._connect()
         try:
             rec_rows = self._collect_target_records_for_backfill(
@@ -2991,6 +3358,8 @@ class PreservationService:
                     rec_changed = True
                 if rec_changed:
                     updated_records += 1
+                    changed_record_ids.append(rid)
+                    changed_sample_codes.add(code)
 
             pbi_rows = conn.execute(
                 "SELECT * FROM preservation_batch_items ORDER BY created_at ASC, rowid ASC"
@@ -3010,14 +3379,56 @@ class PreservationService:
                     conn, it, combined_patch, only_missing=False, now_utc=now_utc
                 ):
                     updated_items += 1
+                    changed_item_ids.append(str(it["id"]))
+                    changed_batch_ids.add(str(it["batch_id"]))
+                    changed_sample_codes.add(code)
+            touched_targets: List[str] = []
+            for bid in sorted(changed_batch_ids):
+                conn.execute(
+                    "UPDATE preservation_batches SET updated_at = ? WHERE id = ?",
+                    (now_utc, bid),
+                )
+            for bid in sorted(changed_batch_ids) or [None]:
+                targets = self._record_preservation_changes_in_tx(
+                    conn,
+                    batch_id=bid,
+                )
+                for target in targets:
+                    if target not in touched_targets:
+                        touched_targets.append(target)
+            if changed_record_ids or changed_item_ids:
+                targets = self._record_preservation_changes_in_tx(
+                    conn,
+                    record_ids=changed_record_ids,
+                    item_ids=changed_item_ids,
+                )
+                for target in targets:
+                    if target not in touched_targets:
+                        touched_targets.append(target)
             conn.commit()
+            if touched_targets:
+                from ..cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(touched_targets)
         finally:
             conn.close()
+        remote_push: Optional[Dict[str, Any]] = None
+        if sync_to_remote and changed_sample_codes:
+            try:
+                remote_push = self.push_strain_records_to_remote(
+                    {
+                        "connector_id": connector_id,
+                        "sample_codes": sorted(changed_sample_codes),
+                    }
+                )
+            except Exception as exc:
+                remote_push = {"ok": False, "message": str(exc)}
         return {
             "ok": True,
             "scope": clean_scope,
             "updated_records": updated_records,
             "updated_items": updated_items,
+            "remote_push": remote_push,
         }
 
     def preview_claim_legacy_to_freezer(
@@ -3122,9 +3533,14 @@ class PreservationService:
                 )
                 default_sheet = "杂菌" if genus_code == "ZJ" else genus_code
                 sheet_name = str(
-                    payload.get("sheet_name") or meta.get("remoteSheet") or default_sheet
+                    payload.get("sheet_name")
+                    or meta.get("remoteSheet")
+                    or meta.get("sourceSheet")
+                    or default_sheet
                 ).strip()
                 raw_row = meta.get("remoteExcelRow")
+                if raw_row in (None, ""):
+                    raw_row = meta.get("remoteRow")
                 expected_row = int(raw_row) if isinstance(raw_row, (int, float)) or (
                     isinstance(raw_row, str) and raw_row.isdigit()
                 ) else None
@@ -3166,6 +3582,171 @@ class PreservationService:
                 "message": remote_res.message,
             }
 
+    def push_strain_records_to_remote(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """按主键批量比对并回写本地菌株/噬菌体台账字段到在线表格（仅差量写回非空字段）。"""
+        connector_id = payload.get("connector_id")
+        connector = self._resolve_strain_connector(connector_id)
+        if connector is None:
+            raise KeyError("未找到可用的菌毒株库在线连接器")
+        writer = self._build_remote_writer(connector)
+        if writer is None:
+            raise ValueError(f"连接器 {connector.get('plugin_id')} 不支持台账批量回写")
+        batch_writer = getattr(writer, "update_strain_fields_batch_remote", None)
+        if not callable(batch_writer):
+            raise ValueError("当前连接器写入器不支持批量回写")
+
+        requested_codes = {
+            str(code).strip().upper()
+            for code in (payload.get("sample_codes") or [])
+            if str(code).strip()
+        }
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM records WHERE sample_code IS NOT NULL AND TRIM(sample_code) <> ''"
+            ).fetchall()
+            rule_rows = conn.execute(
+                "SELECT genus_code, sheet_name FROM biobank_genus_rules"
+            ).fetchall()
+        finally:
+            conn.close()
+        genus_sheet_map = {
+            str(r["genus_code"] or "").strip().upper(): str(r["sheet_name"] or "").strip()
+            for r in rule_rows
+            if str(r["genus_code"] or "").strip() and str(r["sheet_name"] or "").strip()
+        }
+
+        batch_records: List[Dict[str, Any]] = []
+        skipped_codes: List[str] = []
+        for row in rows:
+            record = dict(row)
+            code = str(record.get("sample_code") or "").strip().upper()
+            if not code:
+                continue
+            if requested_codes and code not in requested_codes:
+                continue
+            meta = _parse_record_meta_dict(record.get("metadata"))
+            sample_type = str(record.get("sample_type") or "").strip().lower()
+            genus_code = str(record.get("code_genus") or "").strip().upper()
+            is_phage = sample_type in {"phage", "bacteriophage", "噬菌体"} or is_phage_genus_code(
+                genus_code
+            )
+            sheet_name = str(
+                meta.get("remoteSheet")
+                or meta.get("sourceSheet")
+                or genus_sheet_map.get(genus_code)
+                or ("杂菌" if genus_code == "ZJ" else genus_code)
+            ).strip()
+            if not sheet_name:
+                skipped_codes.append(code)
+                continue
+            updates: Dict[str, str] = {}
+            species_text = str(meta.get("speciesCn") or record.get("species") or "").strip()
+            origin_text = str(
+                meta.get("rawOrigin") or record.get("country") or record.get("source") or ""
+            ).strip()
+            common_updates = {
+                "species": species_text,
+                "position": str(record.get("position") or "").strip(),
+                "storage_date": str(meta.get("storageDate") or record.get("collection_date") or "").strip(),
+                "source_flag": str(meta.get("sourceFlag") or "").strip(),
+                "is_verified": str(meta.get("isVerified") or "").strip(),
+                "is_sequenced": str(meta.get("isSequenced") or "").strip(),
+                "originalCode": str(meta.get("originalCode") or record.get("strain") or "").strip(),
+            }
+            if is_phage:
+                common_updates.update(
+                    {
+                        "source": origin_text,
+                        "phageOriginalCode": str(
+                            meta.get("phageOriginalCode") or record.get("strain") or ""
+                        ).strip(),
+                        "initialHostCode": str(meta.get("initialHostCode") or "").strip(),
+                        "optimalHostCode": str(
+                            meta.get("optimalHostCode")
+                            or meta.get("hostStrain")
+                            or record.get("host")
+                            or ""
+                        ).strip(),
+                        "growthTemp": str(meta.get("growthTemp") or "").strip(),
+                        "maxTiter": str(meta.get("maxTiter") or "").strip(),
+                        "storageTiter": str(meta.get("storageTiter") or "").strip(),
+                        "optimalMedium": str(meta.get("optimalMedium") or "").strip(),
+                        "lifestyle": str(meta.get("lifestyle") or "").strip(),
+                        "hasDepolymeraseHalo": str(meta.get("hasDepolymeraseHalo") or "").strip(),
+                        "isBaseFormula": str(meta.get("isBaseFormula") or "").strip(),
+                    }
+                )
+            else:
+                common_updates.update(
+                    {
+                        "source": origin_text,
+                        "hostSample": str(
+                            meta.get("hostSample") or meta.get("hostStrain") or record.get("host") or ""
+                        ).strip(),
+                        "virulenceGenes": str(meta.get("virulenceGenes") or "").strip(),
+                        "growthTemp": str(meta.get("growthTemp") or "").strip(),
+                        "selectivePlate1": str(meta.get("selectivePlate1") or "").strip(),
+                        "selectivePlate2": str(meta.get("selectivePlate2") or "").strip(),
+                        "oxidaseTest": str(meta.get("oxidaseTest") or "").strip(),
+                        "catalaseTest": str(meta.get("catalaseTest") or "").strip(),
+                        "isAmplificationHost": str(meta.get("isAmplificationHost") or "").strip(),
+                        "canBeLysed": str(meta.get("canBeLysed") or "").strip(),
+                        "lyticPhageIds": str(meta.get("lyticPhageIds") or "").strip(),
+                        "commercialProductLysisTest": str(
+                            meta.get("commercialProductLysisTest") or ""
+                        ).strip(),
+                    }
+                )
+            for key, value in common_updates.items():
+                if value:
+                    updates[key] = value
+            raw_expected_row = meta.get("remoteExcelRow") or meta.get("remoteRow")
+            expected_row = (
+                int(raw_expected_row)
+                if isinstance(raw_expected_row, int)
+                or (isinstance(raw_expected_row, str) and raw_expected_row.isdigit())
+                else None
+            )
+            batch_records.append(
+                {
+                    "sample_code": code,
+                    "sheet_name": sheet_name,
+                    "updates": updates,
+                    "expected_excel_row": expected_row,
+                }
+            )
+
+        if not batch_records:
+            return {
+                "ok": True,
+                "pushed_count": 0,
+                "failed_count": 0,
+                "skipped_codes": skipped_codes,
+                "message": "没有可回写的本地台账记录。",
+            }
+        secrets = self.pipeline.secret_store.get_secrets(connector["id"])
+        remote_res = cast(RemoteWriteResult, batch_writer(
+            connector.get("config") or {},
+            secrets,
+            records=batch_records,
+            verify_after_write=True,
+        ))
+        if remote_res.ok:
+            self._refresh_connector_fingerprint_after_write(connector)
+        details = remote_res.details or {}
+        return {
+            "ok": bool(remote_res.ok),
+            "verified": bool(remote_res.verified),
+            "pushed_count": len(remote_res.synced_codes),
+            "failed_count": len(remote_res.failed_codes),
+            "skipped_codes": skipped_codes,
+            "failed_codes": list(remote_res.failed_codes),
+            "remote_result": remote_res.model_dump(),
+            "message": remote_res.message,
+            "records": details.get("records") or {},
+        }
+
     def _apply_remote_field_updates_locally(
         self,
         sample_code: str,
@@ -3175,82 +3756,47 @@ class PreservationService:
         if not isinstance(updated_fields, dict):
             updated_fields = {}
         excel_row = details.get("excel_row")
-        header_to_meta = {
-            "毒力基因": "virulenceGenes",
-            "最适培养温度": "growthTemp",
-            "最适扩增温度": "growthTemp",
-            "选择性平板1菌落特征": "selectivePlate1",
-            "选择性平板2菌落特征": "selectivePlate2",
-            "氧化酶实验": "oxidaseTest",
-            "触媒实验": "catalaseTest",
-            "是否验证": "isVerified",
-            "是否测序": "isSequenced",
-            "是否为扩增宿主": "isAmplificationHost",
-            "原编号（其他来源需填）": "originalCode",
-            "能否被裂解": "canBeLysed",
-            "裂解phage编号": "lyticPhageIds",
-            "市面产品裂解测试（XXX产品+可裂解/不裂解）": "commercialProductLysisTest",
-            "噬菌体原始编号": "phageOriginalCode",
-            "初始宿主菌编号": "initialHostCode",
-            "最适宿主菌编号": "optimalHostCode",
-            "最高扩增效价": "maxTiter",
-            "入库效价": "storageTiter",
-            "最适培养基条件": "optimalMedium",
-            "生活习性": "lifestyle",
-            "是否有解聚环": "hasDepolymeraseHalo",
-            "是否为基础方": "isBaseFormula",
-            "标识": "sourceFlag",
-            "入库时间": "storageDate",
-        }
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT id, species, source, host, collection_date, position, strain, metadata FROM records "
-                "WHERE UPPER(sample_code) = ?",
+                "SELECT * FROM records WHERE UPPER(sample_code) = ?",
                 (sample_code,),
             ).fetchone()
             if row is None:
                 return
-            meta = json.loads(row["metadata"] or "{}") if row["metadata"] else {}
+            record = dict(row)
+            meta = json.loads(record["metadata"] or "{}") if record["metadata"] else {}
             if excel_row:
                 meta["remoteExcelRow"] = int(excel_row)
-            col_updates: Dict[str, str] = {}
-            for hdr, val in updated_fields.items():
-                meta_key = header_to_meta.get(hdr)
-                if meta_key:
-                    meta[meta_key] = val
-                if hdr == "种名":
-                    col_updates["species"] = val
-                elif hdr in {"菌株来源", "毒株来源"}:
-                    col_updates["source"] = val
-                    if hdr == "毒株来源":
-                        meta["rawOrigin"] = val
-                elif hdr in {"宿主样本", "最适宿主菌编号"} or (
-                    hdr == "初始宿主菌编号" and not col_updates.get("host")
-                ):
-                    col_updates["host"] = val
-                elif hdr == "入库时间":
-                    col_updates["collection_date"] = val
-                elif hdr == "保存位置":
-                    col_updates["position"] = val
-                elif hdr in {"原编号（其他来源需填）", "噬菌体原始编号"}:
-                    col_updates["strain"] = val
-            old_map = {str(row["id"]): dict(row)}
+                meta["remoteRow"] = int(excel_row)
+            sample_type = str(record.get("sample_type") or "").strip().lower()
+            is_phage = sample_type in {"phage", "bacteriophage", "噬菌体"} or is_phage_genus_code(
+                str(record.get("code_genus") or "")
+            )
+            col_updates = _merge_remote_headers_into_record(
+                meta,
+                updated_fields,
+                is_phage=is_phage,
+            )
+
+            old_map = {str(record["id"]): record}
             conn.execute(
                 """
                 UPDATE records
-                SET species = ?, source = ?, host = ?, collection_date = ?, position = ?, strain = ?, metadata = ?
+                SET species = ?, source = ?, host = ?, country = ?, collection_date = ?,
+                    position = ?, strain = ?, metadata = ?
                 WHERE id = ?
                 """,
                 (
-                    col_updates.get("species", row["species"]),
-                    col_updates.get("source", row["source"]),
-                    col_updates.get("host", row["host"]),
-                    col_updates.get("collection_date", row["collection_date"]),
-                    col_updates.get("position", row["position"]),
-                    col_updates.get("strain", row["strain"]),
+                    col_updates.get("species", record["species"]),
+                    col_updates.get("source", record["source"]),
+                    col_updates.get("host", record["host"]),
+                    col_updates.get("country", record["country"]),
+                    col_updates.get("collection_date", record["collection_date"]),
+                    col_updates.get("position", record["position"]),
+                    col_updates.get("strain", record["strain"]),
                     json.dumps(meta, ensure_ascii=False),
-                    row["id"],
+                    record["id"],
                 ),
             )
             new_row = conn.execute("SELECT * FROM records WHERE id = ?", (row["id"],)).fetchone()

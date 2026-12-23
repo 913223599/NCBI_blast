@@ -386,12 +386,50 @@ export function useRecordsActions(state: StrainState) {
     })
   }
 
-  function updateRecord(id: string, updates: Partial<StrainRecord>): number {
+  function resolveSaveSuccess(
+    result: unknown,
+    callbackOk: boolean | undefined,
+  ): boolean {
+    if (result && typeof result === 'object' && 'success' in result) {
+      return Boolean((result as { success?: unknown }).success)
+    }
+    if (typeof result === 'boolean') return result
+    if (typeof callbackOk === 'boolean') return callbackOk
+    return true
+  }
+
+  async function updateRecord(id: string, updates: Partial<StrainRecord>): Promise<number> {
     // 查找当前记录的 sampleCode
     const targetRecord = records.value.find((r: StrainRecord) => r.id === id)
     if (!targetRecord) return 0
 
     const sampleCode = targetRecord.sampleCode || targetRecord.accession
+    const perRecordMetaKeys = [
+      'physicalBoxId',
+      'tubeSlots',
+      'remoteExcelRow',
+      'remoteRow',
+      'remoteRowIndex',
+    ] as const
+    const mergeRecord = (record: StrainRecord): StrainRecord => {
+      const mergedMeta: Record<string, unknown> = {
+        ...(record.metadata || {}),
+        ...(updates.metadata || {}),
+      }
+      for (const key of perRecordMetaKeys) {
+        const ownValue = record.metadata?.[key]
+        if (ownValue !== undefined) {
+          mergedMeta[key] = ownValue
+        } else {
+          delete mergedMeta[key]
+        }
+      }
+      return {
+        ...record,
+        ...updates,
+        metadata: mergedMeta,
+      }
+    }
 
     // 如果有 sampleCode，则同步更新所有同号备份菌株
     if (sampleCode && sampleCode.trim()) {
@@ -399,43 +437,64 @@ export function useRecordsActions(state: StrainState) {
         (r: StrainRecord) => (r.sampleCode || r.accession) === sampleCode
       )
 
-      // 批量更新所有同号记录
-      records.value = records.value.map((r: StrainRecord) => {
+      // 批量更新所有同号记录，同时保留各备份管独有的物理位置与远端行号
+      const nextRecords = records.value.map((r: StrainRecord) => {
         if ((r.sampleCode || r.accession) === sampleCode) {
-          return { ...r, ...updates }
+          return r.id === id
+            ? { ...r, ...updates, metadata: { ...(updates.metadata || {}) } }
+            : mergeRecord(r)
         }
         return r
       })
-      if (activeRecord.value && (activeRecord.value.sampleCode || activeRecord.value.accession) === sampleCode) {
-        activeRecord.value = { ...activeRecord.value, ...updates }
-      }
-      invalidateLookupMaps()
 
       // 将所有更新的记录保存到数据库
       try {
-        getBridge().db_save_records_batch(backupRecords.map((r: StrainRecord) => ({ ...r, ...updates })))
+        const bridge = getBridge()
+        const payload = nextRecords.filter(
+          (r: StrainRecord) => (r.sampleCode || r.accession) === sampleCode
+        )
+        const result = await bridge.db_save_records_batch(payload)
+        if (!resolveSaveSuccess(result, undefined)) {
+          logger.error('同步更新备份菌株失败')
+          return 0
+        }
       } catch (e) {
         logger.error('同步更新备份菌株失败:', e)
+        return 0
       }
 
+      records.value = nextRecords
+      if (activeRecord.value && (activeRecord.value.sampleCode || activeRecord.value.accession) === sampleCode) {
+        const updatedActive = nextRecords.find((r: StrainRecord) => r.id === activeRecord.value?.id)
+        activeRecord.value = updatedActive || { ...activeRecord.value, ...updates }
+      }
+      invalidateLookupMaps()
       applyFilters()
       return backupRecords.length
     } else {
       // 没有 sampleCode，只更新单条记录
-      records.value = records.value.map((r: StrainRecord) => r.id === id ? { ...r, ...updates } : r)
-      invalidateLookupMaps()
-      const record = records.value.find((r: StrainRecord) => r.id === id)
+      const nextRecords = records.value.map((r: StrainRecord) =>
+        r.id === id ? { ...r, ...updates, metadata: { ...(updates.metadata || {}) } } : r
+      )
+      const record = nextRecords.find((r: StrainRecord) => r.id === id)
       if (record) {
-        if (activeRecord.value?.id === id) {
-          activeRecord.value = record
-        }
         try {
-          getBridge().db_save_record(record)
+          const result = await getBridge().db_save_record(record)
+          if (!resolveSaveSuccess(result, undefined)) {
+            logger.error('保存菌株记录到后端失败')
+            return 0
+          }
         } catch (e) {
           logger.error('保存菌株记录到后端失败:', e)
+          return 0
         }
       }
 
+      records.value = nextRecords
+      if (record && activeRecord.value?.id === id) {
+        activeRecord.value = record
+      }
+      invalidateLookupMaps()
       applyFilters()
       return 1
     }

@@ -136,6 +136,30 @@ _UPDATE_FIELD_FALLBACK_CANDIDATES: Dict[str, Tuple[str, ...]] = {
     "growthTemp": ("最适培养温度", "最适扩增温度"),
 }
 
+_LIFESTYLE_REMOTE_MAP: Dict[str, str] = {
+    "lytic": "烈性",
+    "virulent": "烈性",
+    "烈性": "烈性",
+    "temperate": "溶原",
+    "lysogenic": "溶原",
+    "溶原": "溶原",
+    "温和": "溶原",
+    "uncertain": "未知",
+    "unknown": "未知",
+    "未知": "未知",
+}
+
+
+def _normalize_update_values(updates: Dict[str, str]) -> Dict[str, str]:
+    """将本地标准枚举转换为在线表格接受的中文文本。"""
+    normalized = dict(updates)
+    for raw_key in list(normalized.keys()):
+        if str(raw_key).strip() in {"生活习性", "lifestyle"}:
+            raw_val = str(normalized[raw_key] or "").strip()
+            mapped = _LIFESTYLE_REMOTE_MAP.get(raw_val.lower(), _LIFESTYLE_REMOTE_MAP.get(raw_val))
+            normalized[raw_key] = mapped or raw_val
+    return normalized
+
 
 class RemoteWriteResult(BaseModel):
     """远端写回结果契约。"""
@@ -1561,6 +1585,9 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                 details={"error_code": "format_invalid"},
             )
 
+        updates = _normalize_update_values(
+            {str(k).strip(): ("" if v is None else str(v).strip()) for k, v in updates.items() if str(k).strip()}
+        )
         code_prefix_match = re.match(r"^([A-Z]{4}|ZJ)", clean_code)
         derived_genus = code_prefix_match.group(1) if code_prefix_match else ""
         fmt_res = validate_preservation_field_updates(updates, genus_code=derived_genus)
@@ -1738,6 +1765,303 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                 "updated_fields": updated_headers,
                 "sheet_name": target_sheet,
                 "verify_channel": "export_verify",
+            },
+        )
+
+    def _plan_batch_field_updates(
+        self,
+        db: Any,
+        records_by_sheet: Dict[str, List[Dict[str, Any]]],
+        failed_codes: List[str],
+        failure_messages: List[str],
+    ) -> Tuple[
+        Dict[str, List[CellUpdate]],
+        Dict[str, Dict[str, Any]],
+        Dict[str, Dict[str, Any]],
+    ]:
+        available = {s["title"] for s in db.list_sheets_live()}
+        planned_cells: Dict[str, List[CellUpdate]] = {}
+        details_by_code: Dict[str, Dict[str, Any]] = {}
+        verification_plan: Dict[str, Dict[str, Any]] = {}
+        for sheet_name, sheet_records in records_by_sheet.items():
+            if sheet_name not in available:
+                for item in sheet_records:
+                    failed_codes.append(item["sample_code"])
+                    failure_messages.append(f"远端缺少工作表「{sheet_name}」")
+                continue
+            live = db.read_sheet_live(sheet_name)
+            if live.get("truncated"):
+                for item in sheet_records:
+                    failed_codes.append(item["sample_code"])
+                    failure_messages.append(f"工作表「{sheet_name}」超过扫描上限")
+                continue
+            headers = list(live.get("headers") or [])
+            fmt_grid = list(live.get("formatted_grid") or [])
+            code_col = _find_header_index(headers, ("编号", "菌株编号", "sample_code"))
+            if code_col is None:
+                for item in sheet_records:
+                    failed_codes.append(item["sample_code"])
+                    failure_messages.append(f"工作表「{sheet_name}」缺少编号列")
+                continue
+            sheet_cells: List[CellUpdate] = []
+            for item in sheet_records:
+                clean_code = item["sample_code"]
+                col_specs, unknown_cols = _resolve_update_column_indexes(headers, item["updates"])
+                if unknown_cols:
+                    failed_codes.append(clean_code)
+                    failure_messages.append(
+                        f"{clean_code}: 远端未包含列 {', '.join(unknown_cols[:3])}"
+                    )
+                    continue
+                row_idx, delta_updates, updated_headers = self._locate_row_and_build_deltas(
+                    fmt_grid,
+                    code_col,
+                    clean_code,
+                    col_specs,
+                    item["expected_excel_row"],
+                )
+                if row_idx is None:
+                    failed_codes.append(clean_code)
+                    failure_messages.append(f"{clean_code}: 未找到远端行")
+                    continue
+                entry = {
+                    "sample_code": clean_code,
+                    "sheet_name": sheet_name,
+                    "excel_row": row_idx + 1,
+                    "updated_fields": updated_headers,
+                }
+                details_by_code[clean_code] = entry
+                if updated_headers:
+                    verification_plan[clean_code] = entry
+                sheet_cells.extend(delta_updates)
+            if sheet_cells:
+                planned_cells[sheet_name] = sheet_cells
+        return planned_cells, details_by_code, verification_plan
+
+    def _verify_batch_live(
+        self,
+        db: Any,
+        verification_plan: Dict[str, Dict[str, Any]],
+    ) -> bool:
+        verifies_by_sheet: Dict[str, Dict[str, Any]] = {}
+        for entry in verification_plan.values():
+            sheet_name = entry["sheet_name"]
+            if sheet_name not in verifies_by_sheet:
+                verifies_by_sheet[sheet_name] = db.read_sheet_live(sheet_name)
+            live = verifies_by_sheet[sheet_name]
+            headers = list(live.get("headers") or [])
+            fmt_grid = list(live.get("formatted_grid") or [])
+            code_col = _find_header_index(headers, ("编号", "菌株编号", "sample_code"))
+            matched = next(
+                (
+                    row
+                    for row in fmt_grid[1:]
+                    if code_col is not None
+                    and code_col < len(row)
+                    and str(row[code_col]).strip().upper() == entry["sample_code"]
+                ),
+                None,
+            )
+            if matched is None:
+                return False
+            for hdr_name, expected in entry["updated_fields"].items():
+                h_idx = _find_header_index(headers, (hdr_name,))
+                got = (
+                    str(matched[h_idx]).strip()
+                    if h_idx is not None and h_idx < len(matched)
+                    else ""
+                )
+                if got != expected:
+                    return False
+        return True
+
+    def _verify_batch_export(
+        self,
+        config: Dict[str, Any],
+        verification_plan: Dict[str, Dict[str, Any]],
+    ) -> bool:
+        post_sheets = self.connector._export_sheets_with_browser(config, force_refresh=True)
+        sheet_map = {meta.title.strip(): ds for meta, ds in post_sheets}
+        for entry in verification_plan.values():
+            ds = sheet_map.get(entry["sheet_name"])
+            if ds is None:
+                return False
+            c_idx = _find_header_index(ds.headers, ("编号", "菌株编号", "sample_code"))
+            matched = next(
+                (
+                    row
+                    for row in ds.rows
+                    if c_idx is not None
+                    and c_idx < len(row)
+                    and str(row[c_idx]).strip().upper() == entry["sample_code"]
+                ),
+                None,
+            )
+            if matched is None:
+                return False
+            for hdr_name, expected in entry["updated_fields"].items():
+                h_idx = _find_header_index(ds.headers, (hdr_name,))
+                got = (
+                    str(matched[h_idx]).strip()
+                    if h_idx is not None and h_idx < len(matched)
+                    else ""
+                )
+                if got != expected:
+                    return False
+        return True
+
+    def update_strain_fields_batch_remote(
+        self,
+        config: Dict[str, Any],
+        secrets: Dict[str, str],
+        *,
+        records: List[Dict[str, Any]],
+        verify_after_write: bool = True,
+    ) -> RemoteWriteResult:
+        """在同一浏览器会话内批量差量回写多条台账记录，并统一回读核验。"""
+        del secrets
+        if not records:
+            return RemoteWriteResult(ok=True, verified=True, message="没有需要回写远端的台账变更。")
+
+        failed_codes: List[str] = []
+        failure_messages: List[str] = []
+        prepared: List[Dict[str, Any]] = []
+        for raw_item in records:
+            clean_code = str(raw_item.get("sample_code") or "").strip().upper()
+            base_sheet = str(raw_item.get("sheet_name") or "").strip()
+            target_sheet = self.sheet_name_overrides.get(base_sheet, base_sheet)
+            if not clean_code or not target_sheet:
+                failed_codes.append(clean_code)
+                failure_messages.append("目标分表或菌株编号为空")
+                continue
+            raw_updates = raw_item.get("updates") or {}
+            if not isinstance(raw_updates, dict):
+                failed_codes.append(clean_code)
+                failure_messages.append("字段载荷格式错误")
+                continue
+            updates = _normalize_update_values(
+                {
+                    str(k).strip(): ("" if v is None else str(v).strip())
+                    for k, v in raw_updates.items()
+                    if str(k).strip()
+                }
+            )
+            code_prefix_match = re.match(r"^([A-Z]{4}|ZJ)", clean_code)
+            derived_genus = code_prefix_match.group(1) if code_prefix_match else ""
+            fmt_res = validate_preservation_field_updates(updates, genus_code=derived_genus)
+            if not fmt_res["ok"]:
+                failed_codes.append(clean_code)
+                failure_messages.append(f"{clean_code}: {'; '.join(fmt_res['errors'][:2])}")
+                continue
+            expected_row = raw_item.get("expected_excel_row")
+            prepared.append(
+                {
+                    "sample_code": clean_code,
+                    "sheet_name": target_sheet,
+                    "updates": updates,
+                    "expected_excel_row": int(expected_row) if expected_row else None,
+                }
+            )
+
+        if not prepared:
+            return RemoteWriteResult(
+                ok=False,
+                failed_codes=failed_codes,
+                message="; ".join(failure_messages[:3]) or "没有可写回的有效记录。",
+                details={"records": {}},
+            )
+        login_err = self._check_login_if_live(config)
+        if login_err:
+            return RemoteWriteResult(
+                ok=False,
+                failed_codes=[p["sample_code"] for p in prepared],
+                message=login_err,
+                details={"error_code": "login_required"},
+            )
+
+        records_by_sheet: Dict[str, List[Dict[str, Any]]] = {}
+        for item in prepared:
+            records_by_sheet.setdefault(item["sheet_name"], []).append(item)
+        details_by_code: Dict[str, Dict[str, Any]] = {}
+        verification_plan: Dict[str, Dict[str, Any]] = {}
+        any_write = False
+        live_verified_ok = False
+        try:
+            with self._open_session(config, scoped_sheets=set(records_by_sheet)) as db:
+                planned_cells, details_by_code, verification_plan = (
+                    self._plan_batch_field_updates(
+                        db, records_by_sheet, failed_codes, failure_messages
+                    )
+                )
+                if planned_cells:
+                    any_write = True
+                    if hasattr(db, "mark_pre_mutation_state"):
+                        db.mark_pre_mutation_state()
+                    for sheet_name, cell_updates in planned_cells.items():
+                        write_res = db.batch_set_cells(sheet_name, cell_updates)
+                        if not write_res.ok:
+                            raise RuntimeError(write_res.error or "批量更新远端单元格失败")
+                    save_state = db.wait_until_saved(timeout_sec=12.0)
+                    if (
+                        save_state.get("saved")
+                        and not save_state.get("network_error")
+                        and verify_after_write
+                        and verification_plan
+                    ):
+                        live_verified_ok = self._verify_batch_live(db, verification_plan)
+        except Exception as exc:
+            logger.error("远端批量字段更新失败: %s", exc)
+            return RemoteWriteResult(
+                ok=False,
+                failed_codes=[p["sample_code"] for p in prepared],
+                message=f"远端批量字段更新失败: {exc}",
+                details={"error_code": "write_failed", "records": details_by_code},
+            )
+
+        synced_codes = [
+            code for code in details_by_code if code not in set(failed_codes)
+        ]
+        verified = False
+        verify_channel = "skipped"
+        if verify_after_write and verification_plan:
+            if live_verified_ok:
+                verified = True
+                verify_channel = "live_session"
+            else:
+                try:
+                    cross_ok = self._verify_batch_export(config, verification_plan)
+                    verified = cross_ok
+                    verify_channel = "export_verify" if cross_ok else "failed"
+                except Exception as exc:
+                    failure_messages.append(f"跨会话回读核验失败: {exc}")
+        elif verify_after_write and not verification_plan:
+            verified = True
+            verify_channel = "noop"
+
+        ok = not failed_codes
+        if ok and verify_after_write and not verified:
+            failure_messages.append("远端写入后回读核验未通过，请检查在线表保存状态")
+        if ok:
+            self._invalidate_cache_quietly(config)
+        message = (
+            f"已回写 {len(synced_codes)} 条台账记录"
+            f"（{len(verification_plan)} 条发生字段变更，{len(failed_codes)} 条失败）"
+        )
+        if failure_messages:
+            message += f"：{'; '.join(failure_messages[:3])}"
+        return RemoteWriteResult(
+            ok=ok,
+            verified=verified,
+            synced_codes=synced_codes,
+            failed_codes=failed_codes,
+            message=message,
+            details={
+                "records": details_by_code,
+                "excel_rows": {c: e["excel_row"] for c, e in details_by_code.items()},
+                "updated_fields": {c: e["updated_fields"] for c, e in details_by_code.items()},
+                "verify_channel": verify_channel,
+                "any_write": any_write,
+                "failure_messages": failure_messages,
             },
         )
 

@@ -2362,6 +2362,7 @@ class MatchingStore:
             unresolved_phages_map: Dict[str, Dict[str, Any]] = {}
             unresolved_hosts_map: Dict[str, Dict[str, Any]] = {}
             refreshed_pairs: List[Tuple[str, str]] = []
+            modified_assay_ids: set[str] = set()
             now = datetime.now().isoformat()
 
             for row in assay_rows:
@@ -2385,6 +2386,7 @@ class MatchingStore:
                             """,
                             (effective_pid, str(matched["name"]), now, assay_id),
                         )
+                        modified_assay_ids.add(assay_id)
                         refreshed_pairs.extend([(pid, h_name), (effective_pid, h_name)])
                         auto_linked_count += 1
                     else:
@@ -2422,6 +2424,7 @@ class MatchingStore:
                             """,
                             (str(matched_h["id"]), matched_h["species"], now, assay_id),
                         )
+                        modified_assay_ids.add(assay_id)
                         refreshed_pairs.append((effective_pid, h_name))
                         auto_linked_count += 1
                     else:
@@ -2441,7 +2444,26 @@ class MatchingStore:
 
             if refreshed_pairs:
                 self._refresh_profiles_for_pairs_in_tx(conn, refreshed_pairs)
+            touched_targets: List[str] = []
+            if modified_assay_ids:
+                placeholders = ",".join("?" for _ in modified_assay_ids)
+                assay_rows_after = conn.execute(
+                    f"SELECT * FROM phage_host_assays WHERE id IN ({placeholders})",
+                    tuple(modified_assay_ids),
+                ).fetchall()
+                from ..cloud_db import write_hooks
+
+                for assay_row_after in assay_rows_after:
+                    for target in write_hooks.record_assay_upsert_in_tx(
+                        conn, dict(assay_row_after)
+                    ):
+                        if target not in touched_targets:
+                            touched_targets.append(target)
             conn.commit()
+            if touched_targets:
+                from ..cloud_db import write_hooks
+
+                write_hooks.emit_after_commit(touched_targets)
 
         return {
             "auto_linked_count": auto_linked_count,

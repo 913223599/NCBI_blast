@@ -571,8 +571,51 @@ def _sync_sample_meta(target: str, row: Dict[str, Any]) -> str:
     source_sheet = str(meta.get("sourceSheet") or "").strip()
     if "remoteSheet" in meta or (remote_sheet and remote_sheet != source_sheet):
         meta["remoteSheet"] = remote_sheet
-    if row.get("remote_excel_row") is not None or "remoteRow" in meta:
-        meta["remoteRow"] = row.get("remote_excel_row")
+    if row.get("remote_excel_row") is not None or "remoteRow" in meta or "remoteExcelRow" in meta:
+        row_no = row.get("remote_excel_row")
+        if row_no is None:
+            row_no = meta.get("remoteExcelRow", meta.get("remoteRow"))
+        meta["remoteRow"] = row_no
+        meta["remoteExcelRow"] = row_no
+    raw_passage_label = str(row.get("passage_label") or "").strip()
+    if not raw_passage_label and row.get("code_passage") is not None:
+        raw_passage_label = f"P{row.get('code_passage')}"
+    if raw_passage_label:
+        meta["passageNumber"] = raw_passage_label
+        meta["passageLabel"] = raw_passage_label
+    for cloud_col, meta_key in (
+        ("is_verified_flag", "isVerified"),
+        ("is_sequenced_flag", "isSequenced"),
+        ("notes", "notes"),
+        ("storage_date", "storageDate"),
+    ):
+        raw_v = row.get(cloud_col)
+        if raw_v not in (None, ""):
+            meta[meta_key] = str(raw_v)
+    if row.get("remote_sync_json") not in (None, ""):
+        raw_sync = row.get("remote_sync_json")
+        try:
+            meta["remoteSync"] = (
+                _parse_json_dict(raw_sync) if isinstance(raw_sync, str) else raw_sync
+            )
+        except Exception:
+            meta["remoteSync"] = raw_sync
+    if target == "bacterial":
+        for cloud_col, meta_key in (
+            ("virulence_genes", "virulenceGenes"),
+            ("growth_temp", "growthTemp"),
+            ("selective_plate_1", "selectivePlate1"),
+            ("selective_plate_2", "selectivePlate2"),
+            ("oxidase_test", "oxidaseTest"),
+            ("catalase_test", "catalaseTest"),
+            ("is_amplification_host", "isAmplificationHost"),
+            ("can_be_lysed", "canBeLysed"),
+            ("lytic_phage_ids", "lyticPhageIds"),
+            ("commercial_product_lysis_test", "commercialProductLysisTest"),
+        ):
+            raw_v = row.get(cloud_col)
+            if raw_v not in (None, ""):
+                meta[meta_key] = str(raw_v)
     if target == "viral":
         for cloud_col, meta_key in (
             ("phage_original_code", "phageOriginalCode"),
@@ -628,7 +671,11 @@ def _apply_sample_row(
             str(row.get("name") or ""),
             str(row.get("accession") or ""),
             str(row.get("species") or ""),
-            str(row.get("original_code") or ""),
+            str(
+                row.get("original_code")
+                or (row.get("phage_original_code") if target == "viral" else "")
+                or ""
+            ),
             str(row.get("sample_type") or ("Bacteria" if target == "bacterial" else "Phage")),
             str(row.get("sequence_type") or ""),
             str(row.get("source") or ""),

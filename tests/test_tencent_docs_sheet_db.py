@@ -1179,6 +1179,74 @@ def test_update_strain_fields_remote_rechecks_row_by_key_and_updates_delta_only(
     assert fake_page.sheets["s_sbx"]["cells"][(3, 7)] == "tdh+, trh-"
 
 
+def test_update_strain_fields_batch_remote_writes_deltas_and_verifies_live() -> None:
+    from src.backend.services.biobank.preservation_allocator import STANDARD_PRESERVATION_HEADERS
+    from src.backend.services.biobank.remote_sheet_writer import TencentDocsBrowserWriter
+
+    headers_20 = list(STANDARD_PRESERVATION_HEADERS) + ["市面产品裂解测试（XXX产品+可裂解/不裂解）"]
+    cells: Dict[tuple[int, int], Any] = {(0, idx): h for idx, h in enumerate(headers_20)}
+    cells.update(
+        {
+            (2, 0): "HJBV0001",
+            (2, 2): "溶藻弧菌",
+            (2, 7): "old1",
+            (3, 0): "HJBV0002",
+            (3, 2): "副溶血弧菌",
+            (3, 7): "tdh-",
+        }
+    )
+    fake_page = _FakeExtendedWriterPage(
+        {
+            "s_sbx": {
+                "sheet_id": "s_sbx",
+                "title": "BioStation_HJBV_Sandbox",
+                "index": 0,
+                "row_count": 100,
+                "col_count": 20,
+                "cells": cells,
+            }
+        }
+    )
+
+    class _NoExportConn:
+        def _export_sheets_with_browser(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("同会话回读已通过时不应触发跨会话导出")
+
+    writer = TencentDocsBrowserWriter(
+        browser_connector=_NoExportConn(),  # type: ignore[arg-type]
+        allowed_sheet_names={"BioStation_HJBV_Sandbox"},
+        sheet_name_overrides={"HJBV": "BioStation_HJBV_Sandbox"},
+        session_factory=lambda cfg, **kw: TencentDocsSheetDBSession(
+            cfg,
+            allowed_sheet_names=kw.get("allowed_sheet_names"),
+            page=fake_page,
+        ),
+    )
+    res = writer.update_strain_fields_batch_remote(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        records=[
+            {
+                "sample_code": "HJBV0001",
+                "sheet_name": "HJBV",
+                "updates": {"virulenceGenes": "aerA", "growthTemp": "28℃"},
+            },
+            {
+                "sample_code": "HJBV0002",
+                "sheet_name": "HJBV",
+                "expected_excel_row": 99,
+                "updates": {"编号": "FORBIDDEN_RENAME", "virulenceGenes": "tdh+, trh-"},
+            },
+        ],
+    )
+    assert res.ok is True
+    assert res.verified is True
+    assert res.details["verify_channel"] == "live_session"
+    assert res.details["records"]["HJBV0002"]["updated_fields"] == {"毒力基因": "tdh+, trh-"}
+    assert fake_page.sheets["s_sbx"]["cells"][(3, 7)] == "tdh+, trh-"
+    assert fake_page.sheets["s_sbx"]["cells"][(2, 7)] == "aerA"
+
+
 def test_plan_detects_missing_remote_sheets_and_format_errors_and_creates_remote_sheet(
     tmp_path: Path,
 ) -> None:
@@ -4209,7 +4277,6 @@ def test_clear_range_large_fallback_chunks_by_200_and_incomplete_lazy_load_marks
     fake_page.sheets["s_big"]["cells"] = {(0, 0): "H1", (1, 0): "V1"}
     live = sess.read_sheet_live("HJBV-汇总", max_rows=800, max_cols=20)
     assert live["truncated"] is True
-
 
 
 

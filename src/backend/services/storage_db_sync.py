@@ -213,10 +213,16 @@ class StorageDatabaseSyncer:
             if not _table_exists(conn, "sample_analysis_links"):
                 return 0
             rows = conn.execute(
-                "SELECT id, module, task_id, result_path FROM sample_analysis_links"
+                """
+                SELECT l.id, l.module, l.task_id, l.result_path, l.sample_id,
+                       r.code_category, r.sample_type
+                FROM sample_analysis_links l
+                LEFT JOIN records r ON r.id = l.sample_id
+                """
             ).fetchall()
             to_delete: List[str] = []
-            for link_id, mod_name, link_tid, res_path in rows:
+            hook_rows: List[Tuple[str, str, str, str, str]] = []
+            for link_id, mod_name, link_tid, res_path, sample_id, _code_cat, _sample_type in rows:
                 mod_match = bool(
                     task_id
                     and str(mod_name or "").strip().lower() in aliases
@@ -225,14 +231,48 @@ class StorageDatabaseSyncer:
                 path_match = _path_matches_deleted(res_path, deleted_rel_path, deleted_abs)
                 if mod_match or path_match:
                     to_delete.append(str(link_id))
+                    hook_rows.append(
+                        (str(link_id), str(sample_id or ""), str(mod_name or ""), str(link_tid or ""), "")
+                    )
             if not to_delete:
                 return 0
             placeholders = ",".join("?" for _ in to_delete)
+            from .cloud_db import row_mapper, write_hooks
+
+            targets: List[str] = []
+            target_by_sample: Dict[str, Optional[str]] = {}
+            if _table_exists(conn, "records"):
+                target_by_sample = {
+                    str(row[0]): row_mapper._classify_record_target(
+                        {
+                            "code_category": row[1],
+                            "sample_type": row[2],
+                        }
+                    )
+                    for row in conn.execute(
+                        "SELECT id, code_category, sample_type FROM records"
+                    ).fetchall()
+                }
+            for _link_id, sample_id, module_name, task_key, _unused in hook_rows:
+                target = target_by_sample.get(sample_id)
+                if target is None:
+                    continue
+                for touched in write_hooks.record_analysis_link_delete_in_tx(
+                    conn,
+                    target,
+                    sample_id,
+                    module_name,
+                    task_key,
+                ):
+                    if touched not in targets:
+                        targets.append(touched)
             cur = conn.execute(
                 f"DELETE FROM sample_analysis_links WHERE id IN ({placeholders})",
                 to_delete,
             )
             conn.commit()
+            if targets:
+                write_hooks.emit_after_commit(targets)
             return max(0, cur.rowcount)
 
     def _evict_blast_and_analysis_caches(self, module: str, task_id: str) -> None:

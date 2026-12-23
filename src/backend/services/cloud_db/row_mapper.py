@@ -635,7 +635,17 @@ def _map_sample_row(
 ) -> Dict[str, Any]:
     added_at = rec.get("added_at") or ""
     passage = rec.get("code_passage")
-    passage_label = str(meta.get("passageLabel") or (f"P{passage}" if passage is not None else ""))
+    raw_passage_label = (
+        meta.get("passageLabel")
+        or meta.get("passageNumber")
+        or meta.get("passage")
+        or ""
+    )
+    passage_label = str(raw_passage_label).strip()
+    if passage_label.isdigit():
+        passage_label = f"P{passage_label}"
+    if not passage_label and passage is not None:
+        passage_label = f"P{passage}"
     storage_date = _normalize_date_str(meta.get("storageDate") or rec.get("collection_date"))
     tube_slots_json = json.dumps([str(n) for n in slots], ensure_ascii=False) if slots else None
 
@@ -682,7 +692,11 @@ def _map_sample_row(
         "remote_record_id": str(meta.get("remoteRecordId") or ""),
         "source_sheet": str(meta.get("sourceSheet") or ""),
         "remote_sheet": str(meta.get("remoteSheet") or meta.get("sourceSheet") or ""),
-        "remote_excel_row": int(meta["remoteRow"]) if meta.get("remoteRow") else None,
+        "remote_excel_row": (
+            int(meta["remoteRow"])
+            if meta.get("remoteRow")
+            else (int(meta["remoteExcelRow"]) if meta.get("remoteExcelRow") else None)
+        ),
         "remote_sync_json": _to_json_str(meta.get("remoteSync")),
         "extra_meta_json": _to_json_str(meta) if meta else None,
         "added_at": added_at,

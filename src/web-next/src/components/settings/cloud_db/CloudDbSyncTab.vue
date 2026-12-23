@@ -61,6 +61,13 @@ function handleHealLastPullDiff(): void {
   if (!pid) return
   void props.ctx.reconcileHashes(pid)
 }
+
+function enableBidirectionalAutoSync(): void {
+  policyDraft.auto_sync_enabled = true
+  policyDraft.target_mode = 'production'
+  policyDraft.daily_reconcile_enabled = true
+  void props.ctx.saveSyncPolicy()
+}
 </script>
 
 <template>
@@ -818,6 +825,20 @@ function handleHealLastPullDiff(): void {
             class="p-input"
           />
         </div>
+      </div>
+
+      <div class="cloud-explain-box" data-testid="sync-auto-guidance">
+        <div class="cloud-explain-title">{{ t('cloud_db.auto_sync_guidance_title') }}</div>
+        <p class="cloud-sync-desc">{{ t('cloud_db.auto_sync_guidance_desc') }}</p>
+        <button
+          type="button"
+          class="p-btn p-btn-outline cloud-btn-sm"
+          data-testid="sync-enable-bidirectional-btn"
+          :disabled="ctx.policySaving.value"
+          @click="enableBidirectionalAutoSync"
+        >
+          {{ t('cloud_db.auto_sync_enable_btn') }}
+        </button>
       </div>
 
       <div class="cloud-card-actions">

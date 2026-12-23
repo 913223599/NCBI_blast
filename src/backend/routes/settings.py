@@ -545,6 +545,8 @@ async def pull_cloud_db_to_local(
 
             invalidate_strain_cache()
             await broadcaster.broadcast("data_updated", {"module": "cloud_db_sync"})
+            await broadcaster.broadcast("data_updated", {"module": "strains"})
+            await broadcaster.broadcast("data_updated", {"module": "biobank_matching"})
         return res
     except Exception as exc:
         logger.warning("执行云端数据库拉取失败 (profile=%s): %s", profile_id, exc)

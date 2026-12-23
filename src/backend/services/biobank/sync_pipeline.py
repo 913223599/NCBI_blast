@@ -2748,7 +2748,9 @@ class BiobankSyncPipeline:
                 if deleted_count > 0 or pruned_empty > 0:
                     freezers_rows = load_freezers_rows(conn)
                     if freezers_rows:
-                        reconcile_freezer_occupancy(conn, freezers_rows)
+                        reconcile_res = reconcile_freezer_occupancy(conn, freezers_rows)
+                        if reconcile_res.get("cleared"):
+                            touched_cloud_targets.update(("bacterial", "viral"))
             else:
                 is_matrix_pull = clean_stats.get("layout_detected") == "matrix_workbook"
                 diff_items, diff_counts, changed_assay_ids = self._classify_assay_diff_detailed(

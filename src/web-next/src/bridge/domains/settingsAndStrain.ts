@@ -461,11 +461,13 @@ export const settingsAndStrainDomain = {
   async db_save_record(record: unknown, callback?: (res: boolean) => void) {
     const result = await apiPost<{ success: boolean }>('/api/strain/record', { data: record })
     callback?.(result.success)
+    return result
   },
 
   async db_save_records_batch(records: unknown[], callback?: (res: boolean) => void) {
     const result = await apiPost<{ success: boolean }>('/api/strain/records/batch', { data: records })
     callback?.(result.success)
+    return result
   },
 
   async db_delete_record(

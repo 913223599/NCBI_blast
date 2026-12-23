@@ -476,6 +476,26 @@ export const biobankPreservationDomain = {
     })
   },
 
+  async pushStrainRecordsToRemote(payload: {
+    connector_id?: string | null
+    sample_codes?: string[]
+  }): Promise<{
+    ok?: boolean
+    verified?: boolean
+    pushed_count?: number
+    failed_count?: number
+    failed_codes?: string[]
+    skipped_codes?: string[]
+    message?: string
+    remote_result?: PreservationRemoteResult
+    success?: boolean
+    error?: string
+  }> {
+    return await apiPost('/api/biobank/preservation/push-strain-records', payload, {
+      timeoutMs: 180_000,
+    })
+  },
+
   async suggestGenusCode(payload: {
     genus_cn?: string
     genus_latin?: string
@@ -619,6 +639,8 @@ export const biobankPreservationDomain = {
       fields?: LabelInfoPatchFields
       only_missing?: boolean
       item_updates?: Record<string, LabelInfoPatchFields>
+      sync_to_remote?: boolean
+      connector_id?: string | null
     }
   ): Promise<BatchPassageUpdateResponse> {
     return await apiPost<BatchPassageUpdateResponse>(
@@ -634,6 +656,8 @@ export const biobankPreservationDomain = {
     sample_codes?: string[]
     record_ids?: string[]
     item_updates?: Record<string, LabelInfoPatchFields>
+    sync_to_remote?: boolean
+    connector_id?: string | null
   }): Promise<RecordsPassageBackfillResponse> {
     return await apiPost<RecordsPassageBackfillResponse>(
       '/api/biobank/preservation/records/backfill-label-info',

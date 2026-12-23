@@ -68,6 +68,11 @@ class RemoteUpdateFieldsRequest(BaseModel):
     connector_id: Optional[str] = None
 
 
+class PushStrainRecordsRequest(BaseModel):
+    connector_id: Optional[str] = None
+    sample_codes: Optional[List[str]] = None
+
+
 class GenusCodeSuggestRequest(BaseModel):
     genus_cn: str = ""
     genus_latin: str = ""
@@ -115,6 +120,8 @@ class BatchLabelInfoUpdateRequest(BaseModel):
     fields: Dict[str, str] = Field(default_factory=dict)
     only_missing: bool = True
     item_updates: Optional[Dict[str, Dict[str, str]]] = None
+    sync_to_remote: bool = False
+    connector_id: Optional[str] = None
 
 
 class RecordsLabelInfoBackfillRequest(BaseModel):
@@ -124,6 +131,8 @@ class RecordsLabelInfoBackfillRequest(BaseModel):
     sample_codes: Optional[List[str]] = None
     record_ids: Optional[List[str]] = None
     item_updates: Optional[Dict[str, Dict[str, str]]] = None
+    sync_to_remote: bool = False
+    connector_id: Optional[str] = None
 
 
 class ClaimLegacyRequest(BaseModel):
@@ -336,6 +345,8 @@ async def update_preservation_batch_label_info(
             fields=req.fields,
             only_missing=req.only_missing,
             item_updates=req.item_updates,
+            sync_to_remote=req.sync_to_remote,
+            connector_id=req.connector_id,
         )
         from .strains import invalidate_cache
 
@@ -362,6 +373,8 @@ async def backfill_records_label_info(
             sample_codes=req.sample_codes,
             record_ids=req.record_ids,
             item_updates=req.item_updates,
+            sync_to_remote=req.sync_to_remote,
+            connector_id=req.connector_id,
         )
         from .strains import invalidate_cache
 
@@ -479,6 +492,26 @@ async def update_remote_strain_fields(
     svc = _get_preservation_service()
     try:
         res = await run_in_threadpool(svc.update_remote_strain_fields, req.model_dump())
+        if res.get("ok"):
+            from .strains import invalidate_cache
+
+            invalidate_cache()
+            await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
+        return res
+    except Exception as exc:
+        _raise_mapped_http(exc)
+    return {}
+
+
+@router.post("/push-strain-records")
+async def push_strain_records(
+    req: PushStrainRecordsRequest,
+    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
+) -> Dict[str, Any]:
+    """将本地台账已编辑字段按主键差量回写到在线表格并回读核验。"""
+    svc = _get_preservation_service()
+    try:
+        res = await run_in_threadpool(svc.push_strain_records_to_remote, req.model_dump())
         if res.get("ok"):
             from .strains import invalidate_cache
 

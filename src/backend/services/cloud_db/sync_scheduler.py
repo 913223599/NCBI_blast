@@ -150,6 +150,7 @@ def _default_pull_fn(
 
 
 def _default_reconcile_fn(
+    profile_id: str,
     *,
     target_mode: str = "shadow",
     outbox_db_path: Optional[Union[str, Path]] = None,
@@ -177,6 +178,7 @@ def _default_reconcile_fn(
         }
     return _invoke_sync_callable(
         fn,
+        profile_id,
         target_mode=target_mode,
         outbox_db_path=outbox_db_path,
         strain_db_path=strain_db_path,
@@ -219,6 +221,7 @@ class CloudDbSyncScheduler:
         self._running = False
         self._paused = False
         self._pending_debounce: Dict[str, float] = {}
+        self._push_attempts: Dict[str, int] = {}
         self._current_pull_interval_sec = float(
             outbox_store.get_auto_sync_policy(db_path=self._outbox_db_path)["pull_min_interval_sec"]
         )
@@ -335,17 +338,21 @@ class CloudDbSyncScheduler:
             msg = "云端同步总开关未开启，已跳过推送"
             with self._lock:
                 self._last_error = msg
+            self._defer_push_targets(targets)
             return {"ok": False, "skipped_reason": "sync_disabled", "results": {}, "pushed": 0}
         if read_only_mode:
             msg = "当前处于只读保护模式，已阻断云端推送"
             with self._lock:
                 self._last_error = msg
+            self._defer_push_targets(targets)
             return {"ok": False, "skipped_reason": "read_only_mode", "results": {}, "pushed": 0}
 
         results: Dict[str, Any] = {}
         total_pushed = 0
         all_ok = True
         last_err = ""
+        policy = outbox_store.get_auto_sync_policy(db_path=self._outbox_db_path)
+        base_debounce = max(0.2, float(policy.get("push_debounce_sec") or 1.0))
         for pid in targets:
             try:
                 res = _invoke_sync_callable(
@@ -360,11 +367,20 @@ class CloudDbSyncScheduler:
                 res = {"success": False, "ok": False, "profile_id": pid, "error": str(exc)}
             results[pid] = res
             total_pushed += int(res.get("pushed_count") or 0)
-            if not bool(res.get("ok", res.get("success", False))):
+            target_ok = bool(res.get("ok", res.get("success", False)))
+            if not target_ok:
                 all_ok = False
                 last_err = str(res.get("error") or res.get("error_code") or f"{pid} push failed")
             with self._lock:
-                self._pending_debounce.pop(pid, None)
+                if target_ok:
+                    self._pending_debounce.pop(pid, None)
+                    self._push_attempts.pop(pid, None)
+                else:
+                    attempts = int(self._push_attempts.get(pid, 0)) + 1
+                    self._push_attempts[pid] = attempts
+                    # 失败或并发锁冲突时保留待推送标记，按指数退避自动重推
+                    delay = min(60.0, base_debounce * (2.0 ** min(attempts - 1, 8)))
+                    self._pending_debounce[pid] = time.monotonic() + delay
 
         with self._lock:
             self._last_push_at = _utc_now_iso()
@@ -377,6 +393,20 @@ class CloudDbSyncScheduler:
                 {"targets": list(targets), "pushed_count": total_pushed},
             )
         return {"ok": all_ok, "skipped_reason": "", "results": results, "pushed": total_pushed}
+
+    def _defer_push_targets(self, targets: Sequence[str]) -> None:
+        """总开关关闭或只读保护时保留待推送标记，延后检查避免空转。"""
+        try:
+            policy = outbox_store.get_auto_sync_policy(db_path=self._outbox_db_path)
+            base_debounce = max(0.2, float(policy.get("push_debounce_sec") or 1.0))
+        except Exception:
+            base_debounce = 1.0
+        delay = max(5.0, base_debounce)
+        with self._lock:
+            deadline = time.monotonic() + delay
+            for pid in targets:
+                if pid in self._pending_debounce:
+                    self._pending_debounce[pid] = deadline
 
     def _update_backoff_after_pull(
         self,
@@ -448,16 +478,31 @@ class CloudDbSyncScheduler:
             policy=policy,
         )
         if total_pulled > 0 or total_deleted > 0:
+            if target_mode == "production":
+                self._invalidate_strain_cache()
             _emit_event(
                 self._event_notifier,
                 "data_updated",
                 {
+                    "module": "strains" if target_mode == "production" else "cloud_db_sync",
                     "profiles": list(targets),
                     "target_mode": target_mode,
                     "pulled_count": total_pulled,
                     "deleted_count": total_deleted,
                 },
             )
+            if target_mode == "production":
+                _emit_event(
+                    self._event_notifier,
+                    "data_updated",
+                    {
+                        "module": "biobank_matching",
+                        "profiles": list(targets),
+                        "target_mode": target_mode,
+                        "pulled_count": total_pulled,
+                        "deleted_count": total_deleted,
+                    },
+                )
         return {
             "ok": all_ok,
             "skipped_reason": "",
@@ -476,16 +521,23 @@ class CloudDbSyncScheduler:
         if not due:
             return
         try:
-            res = _invoke_sync_callable(
-                self._reconcile_fn,
-                target_mode=str(policy.get("target_mode") or "shadow"),
-                outbox_db_path=self._outbox_db_path,
-                strain_db_path=self._strain_db_path,
-                sequences_db_path=self._sequences_db_path,
+            results: Dict[str, Any] = {}
+            for pid in self._profiles:
+                results[pid] = _invoke_sync_callable(
+                    self._reconcile_fn,
+                    pid,
+                    target_mode=str(policy.get("target_mode") or "shadow"),
+                    outbox_db_path=self._outbox_db_path,
+                    strain_db_path=self._strain_db_path,
+                    sequences_db_path=self._sequences_db_path,
+                )
+            reconcile_ok = all(
+                bool(item.get("ok", item.get("success", False)))
+                for item in results.values()
             )
             with self._lock:
                 self._next_reconcile_monotonic = time.monotonic() + _RECONCILE_INTERVAL_SEC
-                if bool(res.get("ok", res.get("success", False))):
+                if reconcile_ok:
                     self._last_reconcile_at = _utc_now_iso()
         except Exception as exc:
             logger.warning("每日哈希对账执行异常: %s", exc)
@@ -496,10 +548,16 @@ class CloudDbSyncScheduler:
     def _collect_due_debounce_targets(self, now: float) -> List[str]:
         with self._lock:
             due = [target for target, deadline in self._pending_debounce.items() if deadline <= now]
-            for target in due:
-                self._pending_debounce.pop(target, None)
             due.sort()
             return due
+
+    def _invalidate_strain_cache(self) -> None:
+        try:
+            from src.backend.routes.strains import invalidate_cache
+
+            invalidate_cache()
+        except Exception as exc:
+            logger.debug("云端拉取后刷新台账缓存失败（忽略）: %s", exc)
 
     def _compute_wait_seconds(self, policy: Dict[str, Any]) -> float:
         now = time.monotonic()

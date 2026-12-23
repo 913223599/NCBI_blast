@@ -95,6 +95,7 @@ export function useConnectorsWorkspace() {
   const presetTargetType = ref<'matching_assays' | 'strain_records' | ''>('')
   const testingConnectorId = ref<string>('')
   const pushingConnectorId = ref<string>('')
+  const pushingStrainConnectorId = ref<string>('')
   const browserLoginConnectorId = ref<string>('')
   const browserLoginStatusByConnectorId = ref<Record<string, BrowserLoginStatusResult>>({})
   const remoteLoginConnector = ref<{ id: string; name: string; docUrl?: string } | null>(null)
@@ -418,6 +419,48 @@ export function useConnectorsWorkspace() {
     }
   }
 
+  async function pushStrainRecordsToConnector(
+    connector: BiobankConnectorRecord
+  ): Promise<void> {
+    pushingStrainConnectorId.value = connector.id
+    try {
+      const res = await getBridge().pushStrainRecordsToRemote({
+        connector_id: connector.id,
+      })
+      const err = hasBridgeError(res)
+      if (err || res.ok === false) {
+        appStore.showNotification(
+          `推送台账变更失败: ${res.message || err || '未知错误'}`,
+          'error'
+        )
+        return
+      }
+      await Promise.all([loadConnectors(), loadSyncRuns()])
+      if (res.failed_count && res.failed_count > 0) {
+        appStore.showNotification(
+          `已同步 ${res.pushed_count ?? 0} 条，仍有 ${res.failed_count} 条失败: ${res.message || ''}`,
+          'warning'
+        )
+        return
+      }
+      if (res.verified === false) {
+        appStore.showNotification(
+          `写入已完成但回读核验未通过: ${res.message || '请刷新在线表确认'}`,
+          'warning'
+        )
+        return
+      }
+      appStore.showNotification(
+        res.pushed_count && res.pushed_count > 0
+          ? `已将 ${res.pushed_count} 条台账记录同步到在线表格并完成回读核验`
+          : res.message || '本地台账与在线表格已一致',
+        'success'
+      )
+    } finally {
+      pushingStrainConnectorId.value = ''
+    }
+  }
+
   async function openSyncWizard(connector: BiobankConnectorRecord): Promise<void> {
     await loadMatchingPanels()
     syncTargetConnector.value = connector
@@ -678,6 +721,7 @@ export function useConnectorsWorkspace() {
     presetTargetType,
     testingConnectorId,
     pushingConnectorId,
+    pushingStrainConnectorId,
     browserLoginConnectorId,
     browserLoginStatusByConnectorId,
     remoteLoginConnector,
@@ -703,6 +747,7 @@ export function useConnectorsWorkspace() {
     saveConnectorAutoSync,
     checkConnectorNow,
     pushMatchingToConnector,
+    pushStrainRecordsToConnector,
     openCreateConnector,
     openEditConnector,
     closeConfigModal,

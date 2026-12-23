@@ -1604,4 +1604,46 @@ def test_viral_sample_storage_titer_roundtrip_mapper_and_applier() -> None:
     assert synced_meta["maxTiter"] == "5.00E+11"
 
 
+def test_sample_mapper_supports_remote_excel_row_and_passage_number_aliases() -> None:
+    """本地只写 remoteExcelRow/passageNumber 时，上云映射仍须输出行号与传代标签。"""
+    from src.backend.services.cloud_db import local_applier, row_mapper
+
+    rec = {
+        "id": "bac-alias-1",
+        "sample_code": "QDBA0009",
+        "name": "QDBA0009",
+        "sample_type": "Bacteria",
+        "code_category": "B",
+        "code_genus": "QDBA",
+        "code_serial": 9,
+        "code_passage": 2,
+        "added_at": "2026-12-20T00:00:00Z",
+    }
+    meta = {
+        "remoteExcelRow": 18,
+        "passageNumber": "P2",
+        "virulenceGenes": "aerA",
+        "growthTemp": "37",
+        "isVerified": "是",
+    }
+    cloud_row = row_mapper._map_sample_row("bacterial", rec, meta, "QDBA-AA", [1, 2, 3])
+    assert cloud_row["remote_excel_row"] == 18
+    assert cloud_row["passage_label"] == "P2"
+    assert cloud_row["virulence_genes"] == "aerA"
+    assert cloud_row["growth_temp"] == "37"
+    assert cloud_row["is_verified_flag"] == "是"
+
+    cloud_row["remote_excel_row"] = 21
+    cloud_row["passage_label"] = "P3"
+    cloud_row["virulence_genes"] = "hlyA"
+    cloud_row["growth_temp"] = "28"
+    cloud_row["is_verified_flag"] = "否"
+    synced_meta = json.loads(local_applier._sync_sample_meta("bacterial", cloud_row))
+    assert synced_meta["remoteExcelRow"] == 21
+    assert synced_meta["remoteRow"] == 21
+    assert synced_meta["passageNumber"] == "P3"
+    assert synced_meta["virulenceGenes"] == "hlyA"
+    assert synced_meta["growthTemp"] == "28"
+    assert synced_meta["isVerified"] == "否"
+
 

@@ -314,6 +314,272 @@ def record_freezer_delete_in_tx(
         return []
 
 
+def record_genus_rule_upsert_in_tx(
+    conn: sqlite3.Connection,
+    rule_row: Mapping[str, Any],
+) -> List[str]:
+    """在同事务内写入细菌/噬菌体属码规则 upsert 事件。"""
+    try:
+        code = str(rule_row.get("genus_code") or "").strip().upper()
+        if not code:
+            return []
+        is_viral = row_mapper._is_viral_genus_rule(dict(rule_row))
+        target = "viral" if is_viral else "bacterial"
+        table_name = "viral_genus_rules" if is_viral else "bacterial_genus_rules"
+        now = _utc_now_iso()
+        created_at = str(rule_row.get("created_at") or now)
+        updated_at = str(rule_row.get("updated_at") or created_at)
+        base_ver = _safe_get_remote_version(conn, target, table_name, code)
+        payload = {
+            "genus_code": code,
+            "genus_cn": str(rule_row.get("genus_cn") or ""),
+            "genus_latin": str(rule_row.get("genus_latin") or ""),
+            "sheet_name": str(rule_row.get("sheet_name") or ""),
+            "is_builtin": int(rule_row.get("is_builtin") or 0),
+            "notes": str(rule_row.get("notes") or ""),
+            "sync_version": base_ver,
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "deleted_at": None,
+        }
+        outbox_store.enqueue_outbox_event(
+            target,
+            table_name,
+            code,
+            "upsert",
+            base_sync_version=base_ver,
+            payload=payload,
+            conn=conn,
+        )
+        return [target]
+    except Exception as exc:
+        logger.warning("写入 genus_rules upsert Outbox 钩子失败 (已忽略): %s", exc)
+        return []
+
+
+def _infer_batch_targets(conn: sqlite3.Connection, batch_id: str) -> List[str]:
+    targets: List[str] = []
+    try:
+        rows = conn.execute(
+            "SELECT sample_code, record_id, genus_code FROM preservation_batch_items WHERE batch_id = ?",
+            (batch_id,),
+        ).fetchall()
+    except Exception:
+        rows = []
+    sample_targets, _, _, _ = _fetch_sample_lookup_maps(conn)
+    for row in rows:
+        scode = str(row[0] or "").strip().upper()
+        target = sample_targets.get(str(row[1] or ""))
+        if target is None:
+            target = "viral" if _SAMPLE_CODE_PHAGE_PREFIX_RE.match(scode) else None
+            if target is None:
+                try:
+                    target = (
+                        "viral"
+                        if row_mapper._is_viral_genus_rule(
+                            {"genus_code": row[2], "sheet_name": "", "notes": "", "genus_cn": "", "genus_latin": ""}
+                        )
+                        else "bacterial"
+                    )
+                except Exception:
+                    target = "bacterial"
+        if target and target not in targets:
+            targets.append(target)
+    return targets
+
+
+def record_preservation_batch_upsert_in_tx(
+    conn: sqlite3.Connection,
+    batch_row: Mapping[str, Any],
+    *,
+    targets: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """在本地事务内写入保藏批次主表 upsert 事件。"""
+    try:
+        batch_id = str(batch_row.get("id") or "").strip()
+        if not batch_id:
+            return []
+        resolved_targets = list(targets or _infer_batch_targets(conn, batch_id))
+        if not resolved_targets:
+            resolved_targets = ["bacterial", "viral"]
+        now = _utc_now_iso()
+        created_at = str(batch_row.get("created_at") or now)
+        updated_at = str(batch_row.get("updated_at") or created_at)
+        touched: List[str] = []
+        for target in resolved_targets:
+            norm_target = _normalize_target(target)
+            if norm_target is None:
+                continue
+            base_ver = _safe_get_remote_version(conn, norm_target, "preservation_batches", batch_id)
+            outbox_store.enqueue_outbox_event(
+                norm_target,
+                "preservation_batches",
+                batch_id,
+                "upsert",
+                base_sync_version=base_ver,
+                payload={
+                    "id": batch_id,
+                    "device_id": str(batch_row.get("device_id") or ""),
+                    "connector_id": batch_row.get("connector_id"),
+                    "source_module": str(batch_row.get("source_module") or ""),
+                    "status": str(batch_row.get("status") or ""),
+                    "total_items": int(batch_row.get("total_items") or 0),
+                    "synced_items": int(batch_row.get("synced_items") or 0),
+                    "failed_items": int(batch_row.get("failed_items") or 0),
+                    "print_status": str(batch_row.get("print_status") or "pending"),
+                    "remote_error": batch_row.get("remote_error"),
+                    "tsv_by_sheet_json": batch_row.get("tsv_by_sheet_json"),
+                    "sync_version": base_ver,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "deleted_at": None,
+                },
+                conn=conn,
+            )
+            if norm_target not in touched:
+                touched.append(norm_target)
+        return touched
+    except Exception as exc:
+        logger.warning("写入 preservation_batches upsert Outbox 钩子失败 (已忽略): %s", exc)
+        return []
+
+
+def record_preservation_batch_delete_in_tx(
+    conn: sqlite3.Connection,
+    batch_id: str,
+    *,
+    targets: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """在本地事务内写入保藏批次主表软删墓碑。"""
+    try:
+        batch_id = str(batch_id or "").strip()
+        if not batch_id:
+            return []
+        resolved_targets = list(targets or _infer_batch_targets(conn, batch_id))
+        if not resolved_targets:
+            resolved_targets = ["bacterial", "viral"]
+        touched: List[str] = []
+        for target in resolved_targets:
+            norm_target = _normalize_target(target)
+            if norm_target is None:
+                continue
+            now = _utc_now_iso()
+            base_ver = _safe_get_remote_version(conn, norm_target, "preservation_batches", batch_id)
+            outbox_store.enqueue_outbox_event(
+                norm_target,
+                "preservation_batches",
+                batch_id,
+                "delete",
+                base_sync_version=base_ver,
+                payload={"id": batch_id, "deleted_at": now, "updated_at": now},
+                conn=conn,
+            )
+            if norm_target not in touched:
+                touched.append(norm_target)
+        return touched
+    except Exception as exc:
+        logger.warning("写入 preservation_batches delete Outbox 钩子失败 (已忽略): %s", exc)
+        return []
+
+
+def record_preservation_batch_item_upsert_in_tx(
+    conn: sqlite3.Connection,
+    item_row: Mapping[str, Any],
+) -> List[str]:
+    """在本地事务内写入保藏批次明细 upsert 事件。"""
+    try:
+        item_id = str(item_row.get("id") or "").strip()
+        if not item_id:
+            return []
+        scode = str(item_row.get("sample_code") or "").strip().upper()
+        sample_targets, _, _, _ = _fetch_sample_lookup_maps(conn)
+        target = sample_targets.get(str(item_row.get("record_id") or ""))
+        if target is None:
+            target = "viral" if _SAMPLE_CODE_PHAGE_PREFIX_RE.match(scode) else "bacterial"
+        now = _utc_now_iso()
+        created_at = str(item_row.get("created_at") or now)
+        updated_at = str(item_row.get("updated_at") or created_at)
+        base_ver = _safe_get_remote_version(conn, target, "preservation_batch_items", item_id)
+        outbox_store.enqueue_outbox_event(
+            target,
+            "preservation_batch_items",
+            item_id,
+            "upsert",
+            base_sync_version=base_ver,
+            payload={
+                "id": item_id,
+                "batch_id": str(item_row.get("batch_id") or ""),
+                "record_id": item_row.get("record_id"),
+                "sample_code": scode,
+                "source_flag": str(item_row.get("source_flag") or "-"),
+                "genus_code": str(item_row.get("genus_code") or ""),
+                "sheet_name": str(item_row.get("sheet_name") or ""),
+                "serial_number": int(item_row.get("serial_number") or 0),
+                "species_cn": str(item_row.get("species_cn") or ""),
+                "species_latin": str(item_row.get("species_latin") or ""),
+                "box_id": str(item_row.get("box_id") or ""),
+                "position": str(item_row.get("position") or ""),
+                "target_excel_row": item_row.get("target_excel_row"),
+                "is_gap_fill": int(item_row.get("is_gap_fill") or 0),
+                "storage_date": str(item_row.get("storage_date") or ""),
+                "original_code": str(item_row.get("original_code") or ""),
+                "country": str(item_row.get("country") or ""),
+                "source": str(item_row.get("source") or ""),
+                "host": str(item_row.get("host") or ""),
+                "metadata_json": item_row.get("metadata_json"),
+                "local_status": str(item_row.get("local_status") or "pending"),
+                "remote_status": str(item_row.get("remote_status") or "pending"),
+                "print_status": str(item_row.get("print_status") or "pending"),
+                "error_message": item_row.get("error_message"),
+                "sync_version": base_ver,
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "deleted_at": None,
+            },
+            conn=conn,
+        )
+        return [target]
+    except Exception as exc:
+        logger.warning("写入 preservation_batch_items upsert Outbox 钩子失败 (已忽略): %s", exc)
+        return []
+
+
+def record_preservation_batch_item_delete_in_tx(
+    conn: sqlite3.Connection,
+    item_id: str,
+) -> List[str]:
+    """在本地事务内写入保藏批次明细软删墓碑。"""
+    try:
+        item_id = str(item_id or "").strip()
+        if not item_id:
+            return []
+        sample_targets, _, _, _ = _fetch_sample_lookup_maps(conn)
+        row = conn.execute(
+            "SELECT record_id, sample_code FROM preservation_batch_items WHERE id = ?",
+            (item_id,),
+        ).fetchone()
+        target = sample_targets.get(str(row[0] or "")) if row is not None else None
+        if target is None and row is not None:
+            target = "viral" if _SAMPLE_CODE_PHAGE_PREFIX_RE.match(str(row[1] or "").upper()) else "bacterial"
+        if target is None:
+            target = "bacterial"
+        now = _utc_now_iso()
+        base_ver = _safe_get_remote_version(conn, target, "preservation_batch_items", item_id)
+        outbox_store.enqueue_outbox_event(
+            target,
+            "preservation_batch_items",
+            item_id,
+            "delete",
+            base_sync_version=base_ver,
+            payload={"id": item_id, "deleted_at": now, "updated_at": now},
+            conn=conn,
+        )
+        return [target]
+    except Exception as exc:
+        logger.warning("写入 preservation_batch_items delete Outbox 钩子失败 (已忽略): %s", exc)
+        return []
+
+
 def record_samples_upsert_in_tx(
     conn: sqlite3.Connection,
     *,

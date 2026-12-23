@@ -153,6 +153,119 @@ function defaultTiterUnitForType(sampleType: string): string {
   return sampleType === 'Virus' ? 'TCID50/mL' : 'PFU/mL'
 }
 
+const LIFESTYLE_LOCAL_MAP: Record<string, string> = {
+  virulent: 'Lytic',
+  lytic: 'Lytic',
+  烈性: 'Lytic',
+  temperate: 'Temperate',
+  lysogenic: 'Temperate',
+  溶原: 'Temperate',
+  温和: 'Temperate',
+  uncertain: 'Uncertain',
+  unknown: 'Unknown',
+  未知: 'Unknown',
+}
+
+function normalizeLifestyleLocal(value: unknown): string {
+  const text = String(value ?? '').trim()
+  if (!text) return ''
+  return LIFESTYLE_LOCAL_MAP[text.toLowerCase()] || LIFESTYLE_LOCAL_MAP[text] || text
+}
+
+function parsePassageNumber(value: string): number {
+  const match = String(value || '').trim().match(/(\d+)/)
+  if (!match) return 0
+  const parsed = Number(match[1])
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0
+}
+
+function toFieldText(value: unknown): string {
+  if (value === undefined || value === null) return ''
+  return String(value).trim()
+}
+
+function buildRemoteFieldUpdates(
+  oldRecord: StrainRecord,
+  newRecord: StrainRecord,
+  oldMeta: Record<string, unknown>,
+  newMeta: Record<string, unknown>,
+): Record<string, string> {
+  const updates: Record<string, string> = {}
+  const push = (key: string, before: string, after: string): void => {
+    if (after && after !== before) updates[key] = after
+  }
+  const oldSpecies = toFieldText(oldMeta.speciesCn) || toFieldText(oldRecord.species)
+  const newSpecies = toFieldText(newMeta.speciesCn) || toFieldText(newRecord.species)
+  push('species', oldSpecies, newSpecies)
+  push('position', toFieldText(oldRecord.position), toFieldText(newRecord.position))
+  const oldStorageDate = toFieldText(oldMeta.storageDate) || toFieldText(oldRecord.collectionDate)
+  const newStorageDate = toFieldText(newMeta.storageDate) || toFieldText(newRecord.collectionDate)
+  push('storage_date', oldStorageDate, newStorageDate)
+  push('source_flag', toFieldText(oldMeta.sourceFlag), toFieldText(newMeta.sourceFlag))
+  push('is_verified', toFieldText(oldMeta.isVerified), toFieldText(newMeta.isVerified))
+  push('is_sequenced', toFieldText(oldMeta.isSequenced), toFieldText(newMeta.isSequenced))
+  push(
+    'originalCode',
+    toFieldText(oldMeta.originalCode) || toFieldText(oldRecord.strain),
+    toFieldText(newMeta.originalCode) || toFieldText(newRecord.strain),
+  )
+  const oldOrigin =
+    toFieldText(oldMeta.rawOrigin) || toFieldText(oldRecord.country) || toFieldText(oldRecord.source)
+  const newOrigin =
+    toFieldText(newMeta.rawOrigin) || toFieldText(newRecord.country) || toFieldText(newRecord.source)
+  push('source', oldOrigin, newOrigin)
+  const isPhage = normalizeSampleType(newRecord.sampleType) === 'Phage'
+  if (isPhage) {
+    push(
+      'phageOriginalCode',
+      toFieldText(oldMeta.phageOriginalCode),
+      toFieldText(newMeta.phageOriginalCode),
+    )
+    push('initialHostCode', toFieldText(oldMeta.initialHostCode), toFieldText(newMeta.initialHostCode))
+    push(
+      'optimalHostCode',
+      toFieldText(oldMeta.optimalHostCode) || toFieldText(oldMeta.hostStrain),
+      toFieldText(newMeta.optimalHostCode) || toFieldText(newMeta.hostStrain),
+    )
+    push('growthTemp', toFieldText(oldMeta.growthTemp), toFieldText(newMeta.growthTemp))
+    push('maxTiter', toFieldText(oldMeta.maxTiter), toFieldText(newMeta.maxTiter))
+    push('storageTiter', toFieldText(oldMeta.storageTiter), toFieldText(newMeta.storageTiter))
+    push('optimalMedium', toFieldText(oldMeta.optimalMedium), toFieldText(newMeta.optimalMedium))
+    push('lifestyle', toFieldText(oldMeta.lifestyle), toFieldText(newMeta.lifestyle))
+    push(
+      'hasDepolymeraseHalo',
+      toFieldText(oldMeta.hasDepolymeraseHalo),
+      toFieldText(newMeta.hasDepolymeraseHalo),
+    )
+    push('isBaseFormula', toFieldText(oldMeta.isBaseFormula), toFieldText(newMeta.isBaseFormula))
+  } else {
+    push(
+      'hostSample',
+      toFieldText(oldMeta.hostSample) || toFieldText(oldMeta.hostStrain) || toFieldText(oldRecord.host),
+      toFieldText(newMeta.hostSample) || toFieldText(newMeta.hostStrain) || toFieldText(newRecord.host),
+    )
+    push('virulenceGenes', toFieldText(oldMeta.virulenceGenes), toFieldText(newMeta.virulenceGenes))
+    push('growthTemp', toFieldText(oldMeta.growthTemp), toFieldText(newMeta.growthTemp))
+    push('selectivePlate1', toFieldText(oldMeta.selectivePlate1), toFieldText(newMeta.selectivePlate1))
+    push('selectivePlate2', toFieldText(oldMeta.selectivePlate2), toFieldText(newMeta.selectivePlate2))
+    push('oxidaseTest', toFieldText(oldMeta.oxidaseTest), toFieldText(newMeta.oxidaseTest))
+    push('catalaseTest', toFieldText(oldMeta.catalaseTest), toFieldText(newMeta.catalaseTest))
+    push(
+      'isAmplificationHost',
+      toFieldText(oldMeta.isAmplificationHost),
+      toFieldText(newMeta.isAmplificationHost),
+    )
+    push('canBeLysed', toFieldText(oldMeta.canBeLysed), toFieldText(newMeta.canBeLysed))
+    push('lyticPhageIds', toFieldText(oldMeta.lyticPhageIds), toFieldText(newMeta.lyticPhageIds))
+    push(
+      'commercialProductLysisTest',
+      toFieldText(oldMeta.commercialProductLysisTest),
+      toFieldText(newMeta.commercialProductLysisTest),
+    )
+  }
+  return updates
+}
+
 export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmits) {
   const { t } = useI18n()
   const strain = useStrainStore()
@@ -396,11 +509,14 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     isEditing.value = true
   }
 
-  function handleSave(): void {
+  async function handleSave(): Promise<void> {
     if (!editForm.name.trim()) {
       appStore.showNotification('样本名称不能为空', 'error')
       return
     }
+    const bridge = getBridge()
+    const priorRecord = effectiveRecord.value
+    const priorMeta = { ...(priorRecord.metadata || {}) }
     const nextMetadata: Record<string, unknown> = { ...editForm.metadata }
     nextMetadata.originalCode = editForm.strain.trim()
     const cleanPassage = String(nextMetadata.passageNumber ?? '').trim()
@@ -429,62 +545,153 @@ export function useSampleDetail(props: SampleDetailProps, emit: SampleDetailEmit
     const saveType = normalizeSampleType(editForm.sampleType)
     editForm.sampleType = saveType
     if (saveType === 'Phage') {
-      const resolvedHost = String(nextMetadata.hostStrain || editForm.host || '').trim()
+      const priorHost = String(priorRecord.host || priorMeta.hostStrain || priorMeta.optimalHostCode || '').trim()
+      const metaHost = String(nextMetadata.hostStrain || '').trim()
+      const formHost = String(editForm.host || '').trim()
+      let resolvedHost = metaHost || formHost
+      if (formHost && formHost !== priorHost) {
+        resolvedHost = formHost
+      }
       nextHost = resolvedHost
       nextMetadata.hostStrain = resolvedHost
       nextMetadata.titerUnit = 'PFU/mL'
-      if (nextMetadata.lifestyle === 'Virulent') {
-        nextMetadata.lifestyle = 'Lytic'
-      }
+      nextMetadata.lifestyle = normalizeLifestyleLocal(nextMetadata.lifestyle)
+      nextMetadata.optimalHostCode = resolvedHost
     } else if (saveType === 'Virus') {
       nextMetadata.titerUnit = nextMetadata.titerUnit || 'TCID50/mL'
     }
 
-    const updatedCount = strain.updateRecord(props.record.id, {
-      ...editForm,
-      collectionDate: syncedDate,
-      host: nextHost,
-      metadata: nextMetadata,
-    })
-    savedRecordOverride.value = {
-      ...effectiveRecord.value,
+    const nextCodePassage = cleanPassage
+      ? parsePassageNumber(cleanPassage) || priorRecord.codePassage || 0
+      : 0
+    const sequenceDetailLoaded = detailRecord.value !== null
+    const updatePayload: Partial<StrainRecord> = {
       name: editForm.name,
       accession: editForm.accession,
       species: editForm.species,
       strain: editForm.strain,
       sampleType: editForm.sampleType,
       sequenceType: editForm.sequenceType,
-      sequence: editForm.sequence,
       source: editForm.source,
+      collectionDate: syncedDate,
       host: nextHost,
       country: editForm.country,
-      collectionDate: syncedDate,
+      codePassage: nextCodePassage,
       metadata: nextMetadata,
+    }
+    // 列表接口返回的脱水记录不含sequence；详情未加载完成时禁止用空串覆盖已有序列。
+    if (sequenceDetailLoaded) {
+      updatePayload.sequence = editForm.sequence
+    }
+    const updatedCount = await strain.updateRecord(props.record.id, updatePayload)
+    if (!updatedCount) {
+      appStore.showNotification('保存样本信息失败，请检查后端状态后重试', 'error')
+      return
+    }
+    const savedRecord: StrainRecord = {
+      ...priorRecord,
+      ...updatePayload,
+      metadata: nextMetadata,
+    }
+    savedRecordOverride.value = {
+      ...savedRecord,
     }
     if (detailRecord.value) {
       detailRecord.value = {
         ...detailRecord.value,
-        name: editForm.name,
-        accession: editForm.accession,
-        species: editForm.species,
-        strain: editForm.strain,
-        sampleType: editForm.sampleType,
-        sequenceType: editForm.sequenceType,
-        sequence: editForm.sequence,
-        source: editForm.source,
-        host: nextHost,
-        country: editForm.country,
-        collectionDate: syncedDate,
+        ...savedRecord,
         metadata: nextMetadata,
       }
     }
-    if (updatedCount > 1) {
-      const sampleCode = props.record.sampleCode || props.record.accession
-      appStore.showNotification(`已同步更新 ${updatedCount} 条编号为「${sampleCode}」的备份菌株`, 'success')
-    } else {
-      appStore.showNotification('样本信息已更新', 'success')
-    }
     isEditing.value = false
+
+    let remoteStatus = ''
+    const remoteUpdates = buildRemoteFieldUpdates(
+      priorRecord,
+      savedRecord,
+      priorMeta,
+      nextMetadata,
+    )
+    const sampleCode = savedRecord.sampleCode || savedRecord.accession
+    if (sampleCode && Object.keys(remoteUpdates).length > 0) {
+      try {
+        const remoteSyncRaw = nextMetadata.remoteSync ?? priorMeta.remoteSync
+        let remoteSyncConnectorId = ''
+        if (remoteSyncRaw && typeof remoteSyncRaw === 'object') {
+          remoteSyncConnectorId = String(
+            (remoteSyncRaw as { connectorId?: unknown }).connectorId || '',
+          )
+        } else if (typeof remoteSyncRaw === 'string' && remoteSyncRaw.trim()) {
+          try {
+            remoteSyncConnectorId = String(
+              (JSON.parse(remoteSyncRaw) as { connectorId?: unknown }).connectorId || '',
+            )
+          } catch {
+            remoteSyncConnectorId = ''
+          }
+        }
+        let sourceConnectorId = String(
+          nextMetadata.sourceConnectorId ||
+            priorMeta.sourceConnectorId ||
+            remoteSyncConnectorId ||
+            '',
+        ).trim()
+        if (!sourceConnectorId) {
+          const connectorsRes =
+            typeof bridge.listBiobankConnectors === 'function'
+              ? await bridge.listBiobankConnectors()
+              : { connectors: [] }
+          const connectors = Array.isArray(connectorsRes?.connectors)
+            ? connectorsRes.connectors
+            : []
+          const isPhageRecord = normalizeSampleType(savedRecord.sampleType) === 'Phage'
+          const looksLikePhage = (name?: string): boolean => /phage|噬菌体/i.test(String(name || ''))
+          const remoteWritable = (c: (typeof connectors)[number]): boolean =>
+            Boolean(
+              c.enabled &&
+                c.target_type === 'strain_records' &&
+                c.plugin_id === 'tencent_docs_browser',
+            )
+          const connector =
+            connectors.find(
+              (c) =>
+                remoteWritable(c) &&
+                (isPhageRecord ? looksLikePhage(c.name) : !looksLikePhage(c.name)),
+            ) || connectors.find((c) => remoteWritable(c))
+          sourceConnectorId = connector?.id || ''
+        }
+        if (sourceConnectorId && typeof bridge.updateRemoteStrainFields === 'function') {
+          const remoteRes = await bridge.updateRemoteStrainFields({
+            connector_id: sourceConnectorId,
+            sample_code: sampleCode,
+            sheet_name: String(nextMetadata.remoteSheet || nextMetadata.sourceSheet || '') || undefined,
+            updates: remoteUpdates,
+          })
+          if (remoteRes?.ok) {
+            remoteStatus = '，远端在线表格已同步'
+          } else {
+            remoteStatus = `，本地已保存但远端未同步：${remoteRes?.message || '请检查在线表格登录状态'}`
+          }
+        } else if (sourceConnectorId) {
+          remoteStatus = '，本地已保存（未配置可写的在线表格连接器，远端尚未同步）'
+        }
+      } catch (err) {
+        logger.warn('台账保存后远端回写失败:', err)
+        remoteStatus = '，本地已保存（远端回写失败，请稍后到连接器页同步）'
+      }
+    }
+
+    const notificationType: 'success' | 'warning' = remoteStatus.includes('未同步') || remoteStatus.includes('失败')
+      ? 'warning'
+      : 'success'
+    if (updatedCount > 1) {
+      appStore.showNotification(
+        `已同步更新 ${updatedCount} 条编号为「${sampleCode}」的备份菌株${remoteStatus}`,
+        notificationType,
+      )
+    } else {
+      appStore.showNotification(`样本信息已更新${remoteStatus}`, notificationType)
+    }
   }
 
   function formatRemoteFailureDetail(res: StrainDeleteResult): string {

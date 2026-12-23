@@ -223,7 +223,11 @@ def test_pull_cloud_db_route_shadow_compare_progress_and_error(
         "page_size": 50,
         "reset_cursors": True,
     }
-    assert broadcast_calls == [("data_updated", {"module": "cloud_db_sync"})]
+    assert broadcast_calls == [
+        ("data_updated", {"module": "cloud_db_sync"}),
+        ("data_updated", {"module": "strains"}),
+        ("data_updated", {"module": "biobank_matching"}),
+    ]
 
     # 异常兜底（shadow 对比异常）
     def _raise_hash(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
@@ -233,4 +237,3 @@ def test_pull_cloud_db_route_shadow_compare_progress_and_error(
     resp_err = client.post("/api/settings/cloud_databases/bacterial/pull", json={})
     assert resp_err.status_code == 200
     assert resp_err.json() == {"success": False, "ok": False, "error": "pull_network_down"}
-
