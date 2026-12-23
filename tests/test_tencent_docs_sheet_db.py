@@ -4129,6 +4129,62 @@ def test_wait_until_saved_waits_for_ws_quiet_and_beforeunload_on_silent_ui(
     assert clock[0] >= 104.0
 
 
+def test_wait_until_saved_accepts_explicit_saved_status_despite_background_ws(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """状态条明确显示已保存时，持续协作风暴不得让保存确认永远超时。"""
+    import time as time_mod
+
+    clock = [100.0]
+    monkeypatch.setattr(time_mod, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time_mod, "sleep", lambda s: clock.__setitem__(0, clock[0] + float(s)))
+
+    class _FakeWS:
+        def __init__(self) -> None:
+            self.handlers: Dict[str, List[Any]] = {}
+
+        def on(self, event: str, fn: Any) -> None:
+            self.handlers.setdefault(event, []).append(fn)
+
+        def emit_sent(self) -> None:
+            for fn in self.handlers.get("framesent", []):
+                fn(b'{"op":"set"}')
+
+    class _BusyCollaborationPage:
+        def __init__(self) -> None:
+            self.handlers: Dict[str, List[Any]] = {}
+            self.ws = _FakeWS()
+
+        def on(self, event: str, fn: Any) -> None:
+            self.handlers.setdefault(event, []).append(fn)
+
+        def emit_ws(self) -> None:
+            for fn in self.handlers.get("websocket", []):
+                fn(self.ws)
+
+        def evaluate(self, js: str, arg: Any = None) -> Any:
+            del arg
+            if "onbeforeunload" in js or "__probeDirtyBeforeUnload" in js:
+                return False
+            # 持续上报协作者光标/心跳帧，模拟企业版后台 WebSocket 永不静默
+            self.ws.emit_sent()
+            return "Recently saved 13:01"
+
+    fake_page = _BusyCollaborationPage()
+    sess = TencentDocsSheetDBSession({"doc_url": "https://docs.qq.com/sheet/DExampleBusy01"})
+    sess._page = fake_page
+    sess._attach_network_monitors(fake_page)
+    fake_page.emit_ws()
+    sess._pre_mutation_tip = "Recently saved 13:00"
+    sess._mutation_dispatched_at = 100.0
+    clock[0] = 102.0
+
+    res = sess.wait_until_saved(timeout_sec=15.0)
+    assert res["saved"] is True
+    assert res.get("status_authoritative") is True
+    assert clock[0] >= 106.5
+
+
 def test_lazy_load_fallback_to_js_scroll_and_batch_set_activates_target_sheet(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4292,7 +4348,6 @@ def test_clear_range_large_fallback_chunks_by_200_and_incomplete_lazy_load_marks
     fake_page.sheets["s_big"]["cells"] = {(0, 0): "H1", (1, 0): "V1"}
     live = sess.read_sheet_live("HJBV-汇总", max_rows=800, max_cols=20)
     assert live["truncated"] is True
-
 
 
 

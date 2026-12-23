@@ -2104,7 +2104,14 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                         write_res = db.batch_set_cells(sheet_name, cell_updates)
                         if not write_res.ok:
                             raise RuntimeError(write_res.error or "批量更新远端单元格失败")
-                    save_state = db.wait_until_saved(timeout_sec=30.0)
+                    mutated_cells = sum(len(updates) for updates in planned_cells.values())
+                    save_timeout = max(
+                        20.0,
+                        min(90.0, 15.0 + float(mutated_cells) / 60.0),
+                    )
+                    save_state = db.wait_until_saved(timeout_sec=save_timeout)
+                    if not save_state.get("saved"):
+                        logger.warning("批量字段写入等待保存确认未通过: %s", save_state)
                     if (
                         save_state.get("saved")
                         and not save_state.get("network_error")

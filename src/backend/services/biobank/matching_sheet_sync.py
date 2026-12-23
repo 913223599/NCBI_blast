@@ -2220,7 +2220,8 @@ def _sync_remote_groups_and_verify(
     )
     save_error = ""
     if total_mutated > 0 and hasattr(db, "wait_until_saved"):
-        save_timeout = max(25.0, min(180.0, 20.0 + float(total_mutated) / 250.0))
+        # 大批量写入时腾讯文档落盘可能明显慢于小批量，且页面上报状态存在延迟。
+        save_timeout = max(40.0, min(120.0, 25.0 + float(total_mutated) / 40.0))
         save_res = db.wait_until_saved(timeout_sec=save_timeout)
         logger.info("配型推送等待远端保存结果: mutated=%d, save_res=%s", total_mutated, save_res)
         if isinstance(save_res, Mapping) and (

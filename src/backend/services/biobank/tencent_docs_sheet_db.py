@@ -2301,18 +2301,42 @@ class TencentDocsSheetDBSession:
                     self._pre_mutation_tip is not None and last_tip != self._pre_mutation_tip
                 )
                 ready_by_tip = bool(saw_saving or tip_changed or now >= settle_min_at)
-                if ready_by_tip and (
-                    not has_net_monitor
-                    or (
-                        not self._probe_beforeunload_dirty(page)
-                        and self._is_network_and_ws_settled(now, min_ws_quiet_sec=0.8, min_net_quiet_sec=0.6)
+                if ready_by_tip:
+                    dirty = (
+                        self._probe_beforeunload_dirty(page)
+                        if has_net_monitor
+                        else False
                     )
-                ):
-                    return {
-                        "saved": True,
-                        "transitioned": bool(saw_saving or tip_changed),
-                        "status_text": last_tip,
-                    }
+                    network_settled = (
+                        not has_net_monitor
+                        or self._is_network_and_ws_settled(
+                            now,
+                            min_ws_quiet_sec=0.8,
+                            min_net_quiet_sec=0.6,
+                        )
+                    )
+                    if not dirty and network_settled:
+                        return {
+                            "saved": True,
+                            "transitioned": bool(saw_saving or tip_changed),
+                            "status_text": last_tip,
+                        }
+                    # 企业版协作页面可能持续存在心跳/光标 WebSocket 流量，
+                    # 或 beforeunload 标记延迟清理；状态条已明确显示已保存时，
+                    # 给网络与脏标记留出短暂回落窗口后按状态文本确认。
+                    grace_deadline = settle_min_at + 4.0
+                    if not dirty and now >= grace_deadline:
+                        logger.warning(
+                            "保存状态已显示已保存但网络未静默，按状态文本确认: status=%s, dirty=%s",
+                            last_tip,
+                            dirty,
+                        )
+                        return {
+                            "saved": True,
+                            "transitioned": bool(saw_saving or tip_changed),
+                            "status_text": last_tip,
+                            "status_authoritative": True,
+                        }
             elif not last_tip and now >= settle_min_at:
                 dirty_pending = has_net_monitor and self._probe_beforeunload_dirty(page)
                 net_settled = self._is_network_and_ws_settled(now, min_ws_quiet_sec=2.0, min_net_quiet_sec=1.5)
@@ -2330,7 +2354,20 @@ class TencentDocsSheetDBSession:
                         "network_settled": True,
                     }
             time.sleep(0.25)
-        return {"saved": False, "network_error": False, "status_text": last_tip or "等待远端协同保存静默超时"}
+        final_now = time.monotonic()
+        last_ws = float(getattr(self, "_last_ws_activity_ts", 0.0) or 0.0)
+        last_net = float(getattr(self, "_last_net_activity_ts", 0.0) or 0.0)
+        return {
+            "saved": False,
+            "network_error": False,
+            "status_text": last_tip or "等待远端协同保存静默超时",
+            "beforeunload_dirty": (
+                self._probe_beforeunload_dirty(page) if has_net_monitor else False
+            ),
+            "inflight_requests": int(getattr(self, "_inflight_requests", 0) or 0),
+            "ws_idle_sec": round(final_now - last_ws, 2) if last_ws > 0.0 else None,
+            "net_idle_sec": round(final_now - last_net, 2) if last_net > 0.0 else None,
+        }
 
     def reload_for_server_verification(self, timeout_ms: int = 35000) -> bool:
         """重新加载页面以丢弃未落盘的本地内存模型，确保后续读回校验真正反映远端服务端持久化状态。"""
