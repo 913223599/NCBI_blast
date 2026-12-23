@@ -3456,9 +3456,8 @@ def test_push_strain_records_to_remote_uses_batch_writer(tmp_path: Path) -> None
     )
     assert res["ok"] is True
     assert res["pushed_count"] == 1
-    assert res["skipped_codes"] == ["HJPV0001"]
-    assert "已跳过 1 条不属于该连接器的记录" in res["message"]
     assert len(writer.records) == 1
+    assert [r["sample_code"] for r in writer.records] == ["HJBV0001"]
     sent = writer.records[0]
     assert sent["sample_code"] == "HJBV0001"
     assert sent["sheet_name"] == "HJBV"

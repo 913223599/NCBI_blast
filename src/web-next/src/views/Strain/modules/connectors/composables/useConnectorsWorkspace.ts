@@ -448,18 +448,13 @@ export function useConnectorsWorkspace() {
         )
         return
       }
-      const skippedCount = Array.isArray(res.skipped_codes) ? res.skipped_codes.length : 0
       const baseMessage =
         res.pushed_count && res.pushed_count > 0
           ? `已将 ${res.pushed_count} 条台账记录同步到在线表格并完成回读核验${
               res.checked_count ? `（核对 ${res.checked_count} 条）` : ''
             }`
           : res.message || '本地台账与在线表格已一致'
-      const skippedNote =
-        skippedCount > 0 && !baseMessage.includes('已跳过')
-          ? `（已跳过 ${skippedCount} 条不属于该连接器的记录）`
-          : ''
-      appStore.showNotification(`${baseMessage}${skippedNote}`, 'success')
+      appStore.showNotification(baseMessage, 'success')
     } finally {
       pushingStrainConnectorId.value = ''
     }

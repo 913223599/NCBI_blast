@@ -294,8 +294,6 @@ export interface PushStrainRecordsResult {
   checked_count?: number
   failed_count?: number
   failed_codes?: string[]
-  skipped_codes?: string[]
-  skipped_reasons?: Record<string, string>
   message?: string
   remote_result?: Record<string, unknown>
   success?: boolean
