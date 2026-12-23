@@ -52,6 +52,8 @@ export interface AssemblyRunParams {
   min_containment_identity?: number | null;
   max_reads?: number | null;
   enable_qc?: boolean;
+  scaffold_gaps?: boolean;
+  enable_polypolish?: boolean;
   enable_host_filter?: boolean;
   host_fasta?: string;
   host_fasta_name?: string;

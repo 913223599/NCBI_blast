@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import bisect
 import logging
+import math
 import os
 import re
 import subprocess
@@ -38,10 +39,17 @@ from src.assembly.ngcs.runtime import (
 logger = logging.getLogger("Assembly.NGCS.ShortRead.PolypolishLite")
 
 _CIGAR_RE = re.compile(r"(\d+)([MIDNSHP=X])")
+_NON_ACGT_RE = re.compile(r"[^ACGT]")
 _DEFAULT_MAX_INSERT = 1500
+_MAX_SAMPLE_INSERT = 20000
+_MAX_AUTO_INSERT = 25000
+_AUTO_INSERT_MAX_GROUPS = 2000
+_AUTO_INSERT_TARGET_SAMPLES = 200
+_AUTO_INSERT_MIN_SAMPLES = 20
 _FR_OVERLAP_TOLERANCE = 10
 _END_TRIM_BP = 3
 _MIN_BASE_QUAL = 15
+_MIN_BASE_QUAL_CHR = chr(_MIN_BASE_QUAL + 33)
 _MAX_INDEL_LEN = 15
 _WSL_COPY_FASTQ_LIMIT_BYTES = 1_000_000_000
 _VALID_BASES = frozenset("ACGT")
@@ -59,19 +67,55 @@ class _SamHit:
     cigar: str
     seq: str
     qual: str
+    nm: Optional[int] = None
+    ops: Optional[Tuple[Tuple[int, str], ...]] = None
+    has_indel: bool = False
 
 
 class _ScaffoldPileup:
     """单条 scaffold 的内存紧凑稀疏统计器（array('f') 深度 + 稀疏变异字典）。"""
 
-    __slots__ = ("ref_seq", "length", "eff_depth", "snp_votes", "indel_votes")
+    __slots__ = ("ref_seq", "length", "has_non_acgt", "eff_depth", "_depth_diff", "snp_votes", "indel_votes")
 
     def __init__(self, ref_seq: str) -> None:
         self.ref_seq = ref_seq.upper()
         self.length = len(self.ref_seq)
+        self.has_non_acgt = bool(_NON_ACGT_RE.search(self.ref_seq))
         self.eff_depth = array("f", [0.0]) * self.length
+        self._depth_diff: Optional[array[float]] = None
         self.snp_votes: Dict[int, Dict[str, float]] = {}
         self.indel_votes: Dict[Tuple[int, int, str], float] = defaultdict(float)
+
+    def begin_diff(self) -> None:
+        """启用 O(1) 区间差分覆盖度累加，需配合 finalize_depth() 归并。"""
+        if self._depth_diff is None:
+            self._depth_diff = array("f", [0.0]) * (self.length + 1)
+
+    def finalize_depth(self) -> None:
+        """将差分覆盖度数组前缀和归并至 eff_depth 并释放临时缓冲。"""
+        diff = self._depth_diff
+        if diff is None:
+            return
+        eff_depth = self.eff_depth
+        acc = 0.0
+        for i in range(self.length):
+            acc += diff[i]
+            if acc != 0.0:
+                eff_depth[i] += acc
+        self._depth_diff = None
+
+    def add_depth_range(self, start: int, end: int, weight: float) -> None:
+        """在半开区间 [start, end) 上累加覆盖度权重。"""
+        if start >= end or weight == 0.0:
+            return
+        diff = self._depth_diff
+        if diff is not None:
+            diff[start] += weight
+            diff[end] -= weight
+        else:
+            eff_depth = self.eff_depth
+            for idx in range(start, end):
+                eff_depth[idx] += weight
 
 
 def _parse_cigar_ops(cigar: str) -> List[Tuple[int, str]]:
@@ -81,7 +125,25 @@ def _parse_cigar_ops(cigar: str) -> List[Tuple[int, str]]:
     return [(int(length), op) for length, op in _CIGAR_RE.findall(cigar)]
 
 
-def _cigar_ref_span(ops: List[Tuple[int, str]]) -> int:
+def _get_hit_ops(hit: _SamHit) -> Tuple[Tuple[int, str], ...]:
+    """返回命中记录缓存的 CIGAR 操作元组，缺失时按需解析。"""
+    if hit.ops is not None:
+        return hit.ops
+    return tuple(_parse_cigar_ops(hit.cigar))
+
+
+def _parse_sam_nm_tag(extra_fields: List[str]) -> Optional[int]:
+    """从 SAM 可选字段列表中解析 NM:i:<n> 编辑距离标签。"""
+    for field in extra_fields:
+        if field.startswith("NM:i:"):
+            try:
+                return int(field[5:])
+            except ValueError:
+                return None
+    return None
+
+
+def _cigar_ref_span(ops: Iterable[Tuple[int, str]]) -> int:
     """计算 CIGAR 消耗参考序列的跨度。"""
     return sum(length for length, op in ops if op in ("M", "=", "X", "D", "N"))
 
@@ -188,50 +250,196 @@ def _has_sufficient_qual(qual: str, start: int, end: int, min_qual: int = _MIN_B
     return True
 
 
+def _add_depth_interval(
+    eff_depth: "array[float]",
+    depth_diff: "Optional[array[float]]",
+    start: int,
+    end: int,
+    weight: float,
+) -> None:
+    """在半开区间 [start, end) 上累加覆盖度权重（优先走 O(1) 差分数组）。"""
+    if depth_diff is not None:
+        depth_diff[start] += weight
+        depth_diff[end] -= weight
+    else:
+        for idx in range(start, end):
+            eff_depth[idx] += weight
+
+
+def _add_uncovered_depth(
+    eff_depth: "array[float]",
+    depth_diff: "Optional[array[float]]",
+    covered: List[Tuple[int, int]],
+    start: int,
+    end: int,
+    weight: float,
+) -> None:
+    """仅对 [start, end) 中尚未被本条读段计入深度的子区间补记权重，避免双倍计入。"""
+    if start >= end:
+        return
+    # 收集与目标区间重叠的已覆盖片段并按起点排序求差集
+    overlaps = [(max(start, cs), min(end, ce)) for cs, ce in covered if cs < end and ce > start]
+    if not overlaps:
+        _add_depth_interval(eff_depth, depth_diff, start, end, weight)
+        covered.append((start, end))
+        return
+    overlaps.sort()
+    cursor = start
+    for os_, oe_ in overlaps:
+        if os_ > cursor:
+            _add_depth_interval(eff_depth, depth_diff, cursor, os_, weight)
+            covered.append((cursor, os_))
+        if oe_ > cursor:
+            cursor = oe_
+    if cursor < end:
+        _add_depth_interval(eff_depth, depth_diff, cursor, end, weight)
+        covered.append((cursor, end))
+
+
+def _accumulate_match_block(
+    ref_seq: str,
+    ref_len: int,
+    ref_has_non_acgt: bool,
+    eff_depth: "array[float]",
+    depth_diff: "Optional[array[float]]",
+    snp_votes: Dict[int, Dict[str, float]],
+    q_seq: str,
+    q_len: int,
+    qual: str,
+    has_qual: bool,
+    min_q_pos: int,
+    max_q_pos: int,
+    r_pos: int,
+    q_pos: int,
+    op_len: int,
+    weight: float,
+    covered_del: Optional[List[Tuple[int, int]]] = None,
+) -> None:
+    """处理单个 M/=/X 操作块，含裁剪边界、C 级切片相等快路径与低质慢路径。"""
+    q_start = q_pos if q_pos >= min_q_pos else min_q_pos
+    q_end = min(q_pos + op_len, max_q_pos, q_len)
+    if q_start >= q_end:
+        return
+    r_start = r_pos + (q_start - q_pos)
+    r_end = r_pos + (q_end - q_pos)
+    if r_start < 0:
+        q_start += -r_start
+        r_start = 0
+    if r_end > ref_len:
+        q_end -= r_end - ref_len
+        r_end = ref_len
+    if r_start >= r_end:
+        return
+
+    span = r_end - r_start
+    qual_ok = (not has_qual) or (min(qual[q_start:q_end]) >= _MIN_BASE_QUAL_CHR)
+    q_sub = q_seq[q_start:q_end]
+    r_sub = ref_seq[r_start:r_end]
+    valid_bases = _VALID_BASES
+
+    if qual_ok and not ref_has_non_acgt and ("N" not in q_sub):
+        _add_depth_interval(eff_depth, depth_diff, r_start, r_end, weight)
+        if q_sub == r_sub:
+            if covered_del is not None:
+                covered_del.append((r_start, r_end))
+            return
+        if covered_del is not None:
+            seg_start = r_start
+        for i in range(span):
+            qb = q_sub[i]
+            if qb == r_sub[i]:
+                continue
+            rp = r_start + i
+            if qb not in valid_bases:
+                _add_depth_interval(eff_depth, depth_diff, rp, rp + 1, -weight)
+                if covered_del is not None:
+                    if rp > seg_start:
+                        covered_del.append((seg_start, rp))
+                    seg_start = rp + 1
+            else:
+                entry = snp_votes.get(rp)
+                if entry is None:
+                    snp_votes[rp] = {qb: weight}
+                else:
+                    entry[qb] = entry.get(qb, 0.0) + weight
+        if covered_del is not None and r_end > seg_start:
+            covered_del.append((seg_start, r_end))
+        return
+
+    qual_thr = _MIN_BASE_QUAL + 33
+    qual_sub = qual[q_start:q_end] if has_qual else ""
+    run_start = -1
+    for i in range(span):
+        if (has_qual and ord(qual_sub[i]) < qual_thr) or (q_sub[i] not in valid_bases):
+            if covered_del is not None and run_start >= 0:
+                covered_del.append((run_start, r_start + i))
+                run_start = -1
+            continue
+        qb = q_sub[i]
+        rp = r_start + i
+        if covered_del is not None and run_start < 0:
+            run_start = rp
+        _add_depth_interval(eff_depth, depth_diff, rp, rp + 1, weight)
+        if qb != r_sub[i]:
+            entry = snp_votes.get(rp)
+            if entry is None:
+                snp_votes[rp] = {qb: weight}
+            else:
+                entry[qb] = entry.get(qb, 0.0) + weight
+    if covered_del is not None and run_start >= 0:
+        covered_del.append((run_start, r_end))
+
+
 def _accumulate_hit(pileup: _ScaffoldPileup, hit: _SamHit, weight: float) -> None:
-    """解析单条比对 CIGAR 并按等权 weight 累加高质量碱基深度、SNP 与 1–15 bp Indel。"""
+    """解析单条比对 CIGAR 并按权重累加高质量碱基深度、SNP 与 1–15 bp Indel。"""
     if weight <= 0.0:
         return
-    ops = _parse_cigar_ops(hit.cigar)
+    ops = _get_hit_ops(hit)
     if not ops:
         return
 
     ref_seq = pileup.ref_seq
     ref_len = pileup.length
+    ref_has_non_acgt = pileup.has_non_acgt
     eff_depth = pileup.eff_depth
-    q_seq = hit.seq.upper()
+    depth_diff = pileup._depth_diff
+    snp_votes = pileup.snp_votes
+    indel_votes = pileup.indel_votes
+    q_seq = hit.seq if hit.seq.isupper() else hit.seq.upper()
     q_len = len(q_seq)
     qual = hit.qual
     has_qual = bool(qual) and qual != "*" and len(qual) == q_len
-    qual_thr = _MIN_BASE_QUAL + 33
     min_q_pos = _END_TRIM_BP
     max_q_pos = q_len - _END_TRIM_BP
+    # 仅对含缺失操作的读段跟踪已覆盖参考区间，避免左对齐后双倍计入深度
+    covered_del: Optional[List[Tuple[int, int]]] = (
+        [] if any(op == "D" for _, op in ops) else None
+    )
 
     r_pos = hit.pos
     q_pos = 0
 
     for op_len, op in ops:
         if op in ("M", "=", "X"):
-            for i in range(op_len):
-                rp = r_pos + i
-                qp = q_pos + i
-                if rp < 0 or rp >= ref_len or qp >= q_len:
-                    continue
-                if qp < min_q_pos or qp >= max_q_pos:
-                    continue
-                if has_qual and ord(qual[qp]) < qual_thr:
-                    continue
-                qb = q_seq[qp]
-                if qb not in _VALID_BASES:
-                    continue
-                eff_depth[rp] += weight
-                rb = ref_seq[rp]
-                if qb != rb:
-                    entry = pileup.snp_votes.get(rp)
-                    if entry is None:
-                        pileup.snp_votes[rp] = {qb: weight}
-                    else:
-                        entry[qb] = entry.get(qb, 0.0) + weight
+            _accumulate_match_block(
+                ref_seq,
+                ref_len,
+                ref_has_non_acgt,
+                eff_depth,
+                depth_diff,
+                snp_votes,
+                q_seq,
+                q_len,
+                qual,
+                has_qual,
+                min_q_pos,
+                max_q_pos,
+                r_pos,
+                q_pos,
+                op_len,
+                weight,
+                covered_del=covered_del,
+            )
             r_pos += op_len
             q_pos += op_len
         elif op == "I":
@@ -240,22 +448,143 @@ def _accumulate_hit(pileup: _ScaffoldPileup, hit: _SamHit, weight: float) -> Non
                     ins_seq = q_seq[q_pos : q_pos + op_len]
                     if "N" not in ins_seq and 0 <= r_pos <= ref_len:
                         n_pos, n_del, n_alt = _left_normalize_indel(ref_seq, r_pos, 0, ins_seq)
-                        pileup.indel_votes[(n_pos, n_pos + n_del, n_alt)] += weight
+                        indel_votes[(n_pos, n_pos + n_del, n_alt)] += weight
             q_pos += op_len
         elif op == "D":
             if 1 <= op_len <= _MAX_INDEL_LEN and q_pos >= min_q_pos and q_pos <= max_q_pos:
                 if r_pos >= 0 and r_pos + op_len <= ref_len:
-                    # 原始缺失坐标补记跨越深度，避免同聚物左对齐后双倍计入
-                    for dp in range(r_pos, r_pos + op_len):
-                        eff_depth[dp] += weight
                     n_pos, n_del, n_alt = _left_normalize_indel(ref_seq, r_pos, op_len, "")
-                    pileup.indel_votes[(n_pos, n_pos + n_del, n_alt)] += weight
+                    assert covered_del is not None
+                    # 补记原始缺失跨越深度，并仅对左对齐坐标中未覆盖的位点补记，确保分子分母对齐且不双计
+                    _add_uncovered_depth(eff_depth, depth_diff, covered_del, r_pos, r_pos + op_len, weight)
+                    if 0 <= n_pos and n_pos + n_del <= ref_len and n_pos != r_pos:
+                        _add_uncovered_depth(eff_depth, depth_diff, covered_del, n_pos, n_pos + n_del, weight)
+                    indel_votes[(n_pos, n_pos + n_del, n_alt)] += weight
             r_pos += op_len
         elif op == "N":
             r_pos += op_len
         elif op == "S":
             q_pos += op_len
         # H 与 P 不消耗参考或 SEQ 坐标
+
+
+def _compute_hit_nm(pileup: _ScaffoldPileup, hit: _SamHit) -> int:
+    """返回命中记录缓存的 NM 编辑距离，缺失时按参考序列与 CIGAR 快速计算。"""
+    if hit.nm is not None:
+        return hit.nm
+    ops = _get_hit_ops(hit)
+    if not ops:
+        return 0
+    ref_seq = pileup.ref_seq
+    ref_len = pileup.length
+    q_seq = hit.seq if hit.seq.isupper() else hit.seq.upper()
+    q_len = len(q_seq)
+    valid_bases = _VALID_BASES
+    r_pos = hit.pos
+    q_pos = 0
+    nm = 0
+    for op_len, op in ops:
+        if op in ("M", "=", "X"):
+            r_start = r_pos
+            r_end = r_pos + op_len
+            q_start = q_pos
+            q_end = q_pos + op_len
+            if r_start >= 0 and r_end <= ref_len and q_end <= q_len:
+                q_sub = q_seq[q_start:q_end]
+                r_sub = ref_seq[r_start:r_end]
+                if q_sub != r_sub:
+                    for i in range(op_len):
+                        qb = q_sub[i]
+                        if qb != r_sub[i] and qb in valid_bases:
+                            nm += 1
+            else:
+                for i in range(op_len):
+                    rp = r_pos + i
+                    qp = q_pos + i
+                    if 0 <= rp < ref_len and qp < q_len:
+                        qb = q_seq[qp]
+                        if qb in valid_bases and qb != ref_seq[rp]:
+                            nm += 1
+            r_pos += op_len
+            q_pos += op_len
+        elif op == "I":
+            nm += max(1, op_len)
+            q_pos += op_len
+        elif op == "D":
+            nm += max(1, op_len)
+            r_pos += op_len
+        elif op == "N":
+            r_pos += op_len
+        elif op == "S":
+            q_pos += op_len
+    return nm
+
+
+def _compute_hit_weights(
+    pileups: Dict[str, _ScaffoldPileup],
+    hits: List[_SamHit],
+    *,
+    use_nm_weighting: bool,
+) -> List[float]:
+    """
+    计算多映射候选权重：
+    - 候选组含短 Indel (I/D) 时回退精确 1/n 等权分摊，防止参考偏差指数惩罚导致 Indel 自举悖论；
+    - 仅纯错配候选组（无 I/D）且开启 use_nm_weighting 时按 exp(-2 * (nm - min_nm)) 归一化；
+    - 多拷贝错配数全等时严格退化为精确 1/n 等权分摊。
+    """
+    n = len(hits)
+    if n == 0:
+        return []
+    if n == 1 or not use_nm_weighting:
+        return [1.0 / float(n)] * n
+
+    # 任一候选含 I/D 操作时不使用 NM 指数衰减，避免正确 Indel 等位基因权重被压低
+    for h in hits:
+        if h.has_indel:
+            return [1.0 / float(n)] * n
+        if h.ops is None and ("I" in h.cigar or "D" in h.cigar):
+            return [1.0 / float(n)] * n
+
+    nms: List[int] = []
+    for h in hits:
+        pileup = pileups.get(h.rname)
+        nms.append(_compute_hit_nm(pileup, h) if pileup is not None else 0)
+    min_nm = min(nms)
+    if all(v == min_nm for v in nms):
+        return [1.0 / float(n)] * n
+
+    raw = [math.exp(-2.0 * float(v - min_nm)) for v in nms]
+    total = sum(raw)
+    if total <= 0.0:
+        return [1.0 / float(n)] * n
+    return [r / total for r in raw]
+
+
+def _estimate_auto_max_insert(samples: List[int]) -> int:
+    """从唯一 FR 配对插入长度样本估算自适应上限（不足 20 对回退默认值）。"""
+    if len(samples) < _AUTO_INSERT_MIN_SAMPLES:
+        return _DEFAULT_MAX_INSERT
+    ordered = sorted(samples)
+    n = len(ordered)
+    med = float(ordered[n // 2])
+    devs = sorted(abs(float(x) - med) for x in ordered)
+    mad = devs[n // 2]
+    sigma = max(25.0, 1.4826 * mad)
+    p99 = float(ordered[min(n - 1, int(0.99 * float(n - 1)))])
+    est = int(p99 + 4.0 * sigma)
+    return min(_MAX_AUTO_INSERT, max(_DEFAULT_MAX_INSERT, est))
+
+
+def _sample_unique_fr_insert(r1_hits: List[_SamHit], r2_hits: List[_SamHit]) -> Optional[int]:
+    """若双端各仅一条去重命中且构成合法 FR 配对（<= 20 kb），返回片段长度。"""
+    u1 = _dedup_hits(r1_hits)
+    u2 = _dedup_hits(r2_hits)
+    if len(u1) != 1 or len(u2) != 1:
+        return None
+    h1, h2 = u1[0], u2[0]
+    if _is_valid_fr_pair(h1, h2, _MAX_SAMPLE_INSERT):
+        return max(h1.ref_end, h2.ref_end) - min(h1.pos, h2.pos)
+    return None
 
 
 def _flush_read_group(
@@ -265,8 +594,9 @@ def _flush_read_group(
     *,
     is_paired: bool,
     max_insert_size: int,
+    use_nm_weighting: bool = True,
 ) -> None:
-    """对当前读段（或读段对）执行 FR 过滤与 1/n 等权分摊后累加至 pileup。"""
+    """对当前读段（或读段对）执行 FR 过滤与加权/等权分摊后累加至 pileup。"""
     if is_paired:
         kept_r1, kept_r2 = _filter_pair_alignments_fr(r1_hits, r2_hits, max_insert_size=max_insert_size)
     else:
@@ -274,15 +604,15 @@ def _flush_read_group(
         kept_r2 = []
 
     if kept_r1:
-        w1 = 1.0 / float(len(kept_r1))
-        for h in kept_r1:
+        weights1 = _compute_hit_weights(pileups, kept_r1, use_nm_weighting=use_nm_weighting)
+        for h, w1 in zip(kept_r1, weights1):
             pileup = pileups.get(h.rname)
             if pileup is not None:
                 _accumulate_hit(pileup, h, w1)
 
     if kept_r2:
-        w2 = 1.0 / float(len(kept_r2))
-        for h in kept_r2:
+        weights2 = _compute_hit_weights(pileups, kept_r2, use_nm_weighting=use_nm_weighting)
+        for h, w2 in zip(kept_r2, weights2):
             pileup = pileups.get(h.rname)
             if pileup is not None:
                 _accumulate_hit(pileup, h, w2)
@@ -293,7 +623,9 @@ def _ingest_sam_stream(
     pileups: Dict[str, _ScaffoldPileup],
     *,
     is_paired: bool,
-    max_insert_size: int = _DEFAULT_MAX_INSERT,
+    max_insert_size: Optional[int] = None,
+    use_nm_weighting: bool = True,
+    resolved_out: Optional[Dict[str, int]] = None,
 ) -> int:
     """流式解析 SAM 行迭代器并按读段名即时聚合 flush，返回处理读段对/组数。"""
     cur_key: Optional[str] = None
@@ -301,68 +633,133 @@ def _ingest_sam_stream(
     cur_r2: List[_SamHit] = []
     groups_processed = 0
 
-    for raw_line in sam_lines:
-        if not raw_line or raw_line[0] == "@":
-            continue
-        parts = raw_line.rstrip("\r\n").split("\t")
-        if len(parts) < 11:
-            continue
+    auto_ins = is_paired and (max_insert_size is None)
+    eff_max_ins: int = _DEFAULT_MAX_INSERT if max_insert_size is None else max(1, int(max_insert_size))
+    pending_groups: List[Tuple[List[_SamHit], List[_SamHit]]] = []
+    ins_samples: List[int] = []
+    ins_ready = not auto_ins
 
-        try:
-            flag = int(parts[1])
-        except ValueError:
-            continue
-        # 排除 unmapped (0x4) 与 supplementary (0x800)
-        if flag & (4 | 2048):
-            continue
-
-        qname = parts[0]
-        rname = parts[2]
-        cigar = parts[5]
-        seq = parts[9]
-        qual = parts[10]
-        if qname == "*" or rname == "*" or cigar == "*" or seq == "*":
-            continue
-        if rname not in pileups:
-            continue
-
-        ops = _parse_cigar_ops(cigar)
-        if not ops:
-            continue
-        try:
-            pos0 = int(parts[3]) - 1
-        except ValueError:
-            continue
-        ref_end = pos0 + _cigar_ref_span(ops)
-        is_rev = bool(flag & 16)
-        is_read2 = is_paired and bool(flag & 128)
-        key = _normalize_qname(qname, is_paired)
-
-        if cur_key is not None and key != cur_key:
-            _flush_read_group(pileups, cur_r1, cur_r2, is_paired=is_paired, max_insert_size=max_insert_size)
-            groups_processed += 1
-            cur_r1.clear()
-            cur_r2.clear()
-        cur_key = key
-
-        hit = _SamHit(
-            rname=rname,
-            pos=pos0,
-            ref_end=ref_end,
-            is_rev=is_rev,
-            is_read1=not is_read2,
-            cigar=cigar,
-            seq=seq,
-            qual=qual,
+    def _emit_group(g1: List[_SamHit], g2: List[_SamHit]) -> None:
+        nonlocal ins_ready, eff_max_ins
+        if not ins_ready:
+            sample = _sample_unique_fr_insert(g1, g2)
+            if sample is not None:
+                ins_samples.append(sample)
+            pending_groups.append((list(g1), list(g2)))
+            if len(ins_samples) >= _AUTO_INSERT_TARGET_SAMPLES or len(pending_groups) >= _AUTO_INSERT_MAX_GROUPS:
+                eff_max_ins = _estimate_auto_max_insert(ins_samples)
+                ins_ready = True
+                for pg1, pg2 in pending_groups:
+                    _flush_read_group(
+                        pileups,
+                        pg1,
+                        pg2,
+                        is_paired=is_paired,
+                        max_insert_size=eff_max_ins,
+                        use_nm_weighting=use_nm_weighting,
+                    )
+                pending_groups.clear()
+            return
+        _flush_read_group(
+            pileups,
+            g1,
+            g2,
+            is_paired=is_paired,
+            max_insert_size=eff_max_ins,
+            use_nm_weighting=use_nm_weighting,
         )
-        if is_read2:
-            cur_r2.append(hit)
-        else:
-            cur_r1.append(hit)
 
-    if cur_key is not None and (cur_r1 or cur_r2):
-        _flush_read_group(pileups, cur_r1, cur_r2, is_paired=is_paired, max_insert_size=max_insert_size)
-        groups_processed += 1
+    for pileup in pileups.values():
+        pileup.begin_diff()
+
+    try:
+        for raw_line in sam_lines:
+            if not raw_line or raw_line[0] == "@":
+                continue
+            parts = raw_line.rstrip("\r\n").split("\t")
+            if len(parts) < 11:
+                continue
+
+            try:
+                flag = int(parts[1])
+            except ValueError:
+                continue
+            # 排除 unmapped (0x4) 与 supplementary (0x800)
+            if flag & (4 | 2048):
+                continue
+
+            qname = parts[0]
+            rname = parts[2]
+            cigar = parts[5]
+            seq = parts[9]
+            qual = parts[10]
+            if qname == "*" or rname == "*" or cigar == "*" or seq == "*":
+                continue
+            if rname not in pileups:
+                continue
+
+            ops = tuple(_parse_cigar_ops(cigar))
+            if not ops:
+                continue
+            try:
+                pos0 = int(parts[3]) - 1
+            except ValueError:
+                continue
+            ref_end = pos0 + _cigar_ref_span(ops)
+            has_indel = any(op in ("I", "D") for _, op in ops)
+            nm_tag = _parse_sam_nm_tag(parts[11:]) if len(parts) > 11 else None
+            is_rev = bool(flag & 16)
+            is_read2 = is_paired and bool(flag & 128)
+            key = _normalize_qname(qname, is_paired)
+
+            if cur_key is not None and key != cur_key:
+                _emit_group(cur_r1, cur_r2)
+                groups_processed += 1
+                cur_r1.clear()
+                cur_r2.clear()
+            cur_key = key
+
+            hit = _SamHit(
+                rname=rname,
+                pos=pos0,
+                ref_end=ref_end,
+                is_rev=is_rev,
+                is_read1=not is_read2,
+                cigar=cigar,
+                seq=seq.upper(),
+                qual=qual,
+                nm=nm_tag,
+                ops=ops,
+                has_indel=has_indel,
+            )
+            if is_read2:
+                cur_r2.append(hit)
+            else:
+                cur_r1.append(hit)
+
+        if cur_key is not None and (cur_r1 or cur_r2):
+            _emit_group(cur_r1, cur_r2)
+            groups_processed += 1
+
+        if not ins_ready:
+            eff_max_ins = _estimate_auto_max_insert(ins_samples)
+            ins_ready = True
+            for pg1, pg2 in pending_groups:
+                _flush_read_group(
+                    pileups,
+                    pg1,
+                    pg2,
+                    is_paired=is_paired,
+                    max_insert_size=eff_max_ins,
+                    use_nm_weighting=use_nm_weighting,
+                )
+            pending_groups.clear()
+    finally:
+        for pileup in pileups.values():
+            pileup.finalize_depth()
+
+    if resolved_out is not None:
+        resolved_out["max_insert_size"] = eff_max_ins
 
     return groups_processed
 
@@ -590,6 +987,8 @@ def polish_scaffolds_polypolish(
     min_depth: int = 5,
     min_alt_frac: float = 0.65,
     max_rounds: int = 2,
+    max_insert_size: Optional[int] = None,
+    use_nm_weighting: bool = True,
     logger_fn: Optional[Callable[[str], None]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
@@ -663,6 +1062,7 @@ def polish_scaffolds_polypolish(
     rounds_run = 0
     total_snps = 0
     total_indels = 0
+    resolved_max_ins = _DEFAULT_MAX_INSERT if max_insert_size is None else max(1, int(max_insert_size))
     effective_rounds = max(1, int(max_rounds))
     n_threads = max(1, int(threads))
     n_secondary = max(1, int(max_secondary))
@@ -710,22 +1110,41 @@ def polish_scaffolds_polypolish(
                 bufsize=1048576,
             )
             rc = -1
+            stream_finished = False
             try:
                 stdout_stream = proc.stdout if proc.stdout is not None else ()
+                res_meta: Dict[str, int] = {}
                 _ingest_sam_stream(
                     stdout_stream,
                     pileups,
                     is_paired=is_paired,
-                    max_insert_size=_DEFAULT_MAX_INSERT,
+                    max_insert_size=max_insert_size,
+                    use_nm_weighting=use_nm_weighting,
+                    resolved_out=res_meta,
                 )
+                stream_finished = True
+                if "max_insert_size" in res_meta:
+                    resolved_max_ins = res_meta["max_insert_size"]
             finally:
                 if proc.stdout is not None:
                     proc.stdout.close()
-                try:
-                    rc = proc.wait(timeout=300)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    rc = proc.wait()
+                if not stream_finished and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        rc = proc.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        rc = proc.wait()
+                else:
+                    try:
+                        rc = proc.wait(timeout=300)
+                    except subprocess.TimeoutExpired:
+                        proc.terminate()
+                        try:
+                            rc = proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            rc = proc.wait()
 
             if rc != 0:
                 if round_idx == 1 and (total_snps + total_indels) == 0:
@@ -792,6 +1211,7 @@ def polish_scaffolds_polypolish(
         "snps_fixed": total_snps,
         "indels_fixed": total_indels,
         "total_edits": total_snps + total_indels,
+        "resolved_max_insert_size": resolved_max_ins,
         "fallback_used": False,
         "elapsed_s": round(time.time() - t0, 3),
     }

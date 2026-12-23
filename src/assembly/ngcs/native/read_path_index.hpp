@@ -17,12 +17,14 @@
 
 namespace ngcs_v2 {
 
-// Empirical FR insert-size distribution (5 bp bins covering [0, 2000) bp)
+// Empirical FR insert-size distribution (adaptive bin width covering [0, 20000+) bp)
 struct InsertDist {
-    static constexpr int BIN_W = 5;
+    static constexpr int DEFAULT_BIN_W = 5;
     static constexpr int NUM_BINS = 400;
+    static constexpr int64_t MAX_SAMPLE_INSERT = 20000;
 
     bool estimated = false;
+    int bin_w = DEFAULT_BIN_W;
     double mu = 400.0;
     double sigma = 100.0;
     double p01 = 150.0;
@@ -33,8 +35,13 @@ struct InsertDist {
         prob.fill(0.0f);
     }
 
+    inline double max_span() const noexcept {
+        return static_cast<double>(NUM_BINS * bin_w);
+    }
+
     void build_from_samples(std::vector<int64_t>& samples) {
         prob.fill(0.0f);
+        bin_w = DEFAULT_BIN_W;
         if (samples.size() < 20) {
             estimated = false;
             mu = 400.0;
@@ -57,12 +64,14 @@ struct InsertDist {
         p01 = static_cast<double>(samples[static_cast<size_t>(0.01 * static_cast<double>(n - 1))]);
         p99 = static_cast<double>(samples[static_cast<size_t>(0.99 * static_cast<double>(n - 1))]);
         if (p01 > mu - sigma) p01 = std::max(0.0, mu - sigma);
-        if (p99 < mu + sigma) p99 = std::min(1999.0, mu + sigma);
+        const double span_cap = std::max(2000.0, p99 + 3.5 * sigma);
+        bin_w = std::max(DEFAULT_BIN_W, static_cast<int>(std::ceil(span_cap / static_cast<double>(NUM_BINS))));
+        if (p99 < mu + sigma) p99 = std::min(static_cast<double>(NUM_BINS * bin_w - 1), mu + sigma);
 
         std::array<double, NUM_BINS> raw{};
         for (int64_t x : samples) {
             if (x < 0) continue;
-            int b = static_cast<int>(x / BIN_W);
+            int b = static_cast<int>(x / bin_w);
             if (b >= NUM_BINS) b = NUM_BINS - 1;
             raw[static_cast<size_t>(b)] += 1.0;
         }
@@ -93,7 +102,7 @@ struct InsertDist {
 
     inline bool in_range(double d) const noexcept {
         double lo = std::max(0.0, p01 - 2.5 * sigma);
-        double hi = std::min(static_cast<double>(NUM_BINS * BIN_W), p99 + 2.5 * sigma);
+        double hi = std::min(static_cast<double>(NUM_BINS * bin_w), p99 + 2.5 * sigma);
         return d >= lo && d <= hi;
     }
 
@@ -103,7 +112,7 @@ struct InsertDist {
             double z = (d - mu) / std::max(25.0, sigma);
             return static_cast<float>(std::clamp(std::exp(-0.5 * z * z), 0.05, 1.0));
         }
-        int b = static_cast<int>(d / static_cast<double>(BIN_W));
+        int b = static_cast<int>(d / static_cast<double>(bin_w));
         b = std::clamp(b, 0, NUM_BINS - 1);
         float p = prob[static_cast<size_t>(b)];
         if (p <= 0.0f) {
@@ -115,12 +124,18 @@ struct InsertDist {
 };
 
 // Temporary compact CSR multi-value 25-mer seed index over all active graph nodes.
-// Short nodes (<= 500 bp) use step 1; long nodes use step 1 on both 250 bp flanks and step 3 inside.
+// Pass 1 counts true graph-wide frequency at step 1 across all active nodes so
+// short-node k-mers that also occur inside long nodes at p % 3 != 0 are never
+// misclassified as unique (cnt == 1). Only interior single-copy k-mers on long
+// nodes (> 500 bp, outside 250 bp flanks and p % 3 != 0) are omitted from postings.
 class GraphSeedIndex {
 public:
     static constexpr int SK = 25;
-    static constexpr uint32_t MAX_POSTINGS = 8u;
-    static constexpr uint64_t OVERFLOW_CNT = 15ULL;
+    static constexpr uint32_t MAX_POSTINGS = 16u;
+    static constexpr uint64_t COUNT_MASK = 0x1FULL;
+    static constexpr uint64_t KEEP_FLAG = 0x20ULL;
+    static constexpr uint64_t SKIP_SINGLE = 30ULL;
+    static constexpr uint64_t OVERFLOW_CNT = 31ULL;
 
     struct SeedPosting {
         uint32_t u = 0;
@@ -135,16 +150,16 @@ public:
     void build(const BidirectedUnitigGraph& g) {
         meta.clear();
         postings.clear();
-        size_t est_seeds = 0;
+        // Pass 1: count true graph-wide frequencies at step=1 while flagging whether any sampled position exists.
+        // To avoid inflating 25-mer table overhead on multi-Mb genomes, reserve moderately based on total node bases.
+        size_t est_all_seeds = 0u;
         for (const auto& nd : g.nodes) {
             if (!nd.active || nd.seq.size() < static_cast<size_t>(SK)) continue;
-            size_t m = nd.seq.size() - static_cast<size_t>(SK) + 1u;
-            if (nd.seq.size() <= 500u) est_seeds += m;
-            else est_seeds += std::min<size_t>(m, 500u) + (m > 500u ? (m - 500u) / 3u : 0u);
+            est_all_seeds += nd.seq.size() - static_cast<size_t>(SK) + 1u;
         }
-        meta.reserve(std::max<size_t>(4096u, est_seeds + 64u));
+        meta.reserve(std::max<size_t>(4096u, est_all_seeds + 64u));
 
-        auto visit_node = [&](uint32_t u, const std::string& s, auto&& fn) {
+        auto visit_node_all = [&](uint32_t u, const std::string& s, auto&& fn) {
             const size_t L = s.size();
             if (L < static_cast<size_t>(SK)) return;
             const size_t max_p = L - static_cast<size_t>(SK);
@@ -159,50 +174,68 @@ public:
                 if (valid >= SK) {
                     size_t p = i + 1 - static_cast<size_t>(SK);
                     bool keep = is_short || p < 250u || p + 250u > max_p || ((p % 3u) == 0u);
-                    if (!keep) continue;
                     uint64_t rc = codec.rev_comp(curr);
                     uint64_t ck = (curr < rc) ? curr : rc;
                     uint8_t is_rc = (curr < rc) ? 0u : 1u;
-                    fn(ck, u, static_cast<uint32_t>(p), is_rc);
+                    fn(ck, u, static_cast<uint32_t>(p), is_rc, keep);
                 }
             }
         };
 
-        // Pass 1: count occurrences per canonical 25-mer (skip high-copy > MAX_POSTINGS)
+        // Pass 1: count true step-1 occurrences per canonical 25-mer (cap at MAX_POSTINGS)
+        // and track whether at least one occurrence satisfies the sampling rule.
         for (uint32_t u = 0; u < static_cast<uint32_t>(g.nodes.size()); ++u) {
             if (!g.nodes[u].active) continue;
-            visit_node(u, g.nodes[u].seq, [&](uint64_t ck, uint32_t, uint32_t, uint8_t) {
+            visit_node_all(u, g.nodes[u].seq, [&](uint64_t ck, uint32_t, uint32_t, uint8_t, bool keep) {
                 uint64_t* ptr = meta.find(ck);
                 if (!ptr) {
-                    meta.set(ck, 1ULL);
-                } else if (*ptr != OVERFLOW_CNT) {
-                    if (*ptr >= MAX_POSTINGS) *ptr = OVERFLOW_CNT;
-                    else (*ptr)++;
+                    meta.set(ck, 1ULL | (keep ? KEEP_FLAG : 0ULL));
+                    return;
+                }
+                uint64_t c = *ptr & COUNT_MASK;
+                if (c == OVERFLOW_CNT) return;
+                if (c >= MAX_POSTINGS) {
+                    *ptr = OVERFLOW_CNT;
+                } else {
+                    *ptr = (c + 1ULL) | (*ptr & KEEP_FLAG) | (keep ? KEEP_FLAG : 0ULL);
                 }
             });
         }
 
-        // Compute CSR prefix sums
+        // Compute CSR prefix sums:
+        // - OVERFLOW_CNT (> MAX_POSTINGS): keep sentinel
+        // - true single-copy only appearing at unsampled interior positions: mark SKIP_SINGLE
+        // - all retained single-copy and ALL 2..MAX_POSTINGS multi-copy k-mers: store every coordinate
+        //   so lookup() always returns the exact graph-wide frequency (zero false cnt == 1 seeds).
         size_t total_postings = 0;
         meta.for_each_mut([&](uint64_t, uint64_t& val) {
-            if (val == OVERFLOW_CNT) return;
+            uint64_t c = val & COUNT_MASK;
+            if (c == OVERFLOW_CNT) {
+                val = OVERFLOW_CNT;
+                return;
+            }
+            if (c == 1ULL && (val & KEEP_FLAG) == 0ULL) {
+                val = SKIP_SINGLE;
+                return;
+            }
             uint64_t off = static_cast<uint64_t>(total_postings);
-            total_postings += static_cast<size_t>(val);
-            val = (off << 4); // low 4 bits = write cursor
+            total_postings += static_cast<size_t>(c);
+            val = (off << 5); // low 5 bits = write cursor
         });
         postings.resize(total_postings);
 
-        // Pass 2: fill CSR postings
+        // Pass 2: fill CSR postings at step 1 for every non-overflow, non-skipped canonical 25-mer
         for (uint32_t u = 0; u < static_cast<uint32_t>(g.nodes.size()); ++u) {
             if (!g.nodes[u].active) continue;
-            visit_node(u, g.nodes[u].seq, [&](uint64_t ck, uint32_t nu, uint32_t pos, uint8_t is_rc) {
+            visit_node_all(u, g.nodes[u].seq, [&](uint64_t ck, uint32_t nu, uint32_t pos, uint8_t is_rc, bool) {
                 uint64_t* ptr = meta.find(ck);
-                if (!ptr || *ptr == OVERFLOW_CNT) return;
-                uint64_t off = *ptr >> 4;
-                uint64_t cur = *ptr & 0xFULL;
+                if (!ptr) return;
+                uint64_t cur = *ptr & COUNT_MASK;
+                if (cur == OVERFLOW_CNT || cur == SKIP_SINGLE) return;
+                uint64_t off = *ptr >> 5;
                 if (cur < MAX_POSTINGS) {
                     postings[static_cast<size_t>(off + cur)] = SeedPosting{nu, pos, is_rc};
-                    *ptr = (off << 4) | (cur + 1ULL);
+                    *ptr = (off << 5) | (cur + 1ULL);
                 }
             });
         }
@@ -215,12 +248,16 @@ public:
 
     inline size_t lookup(uint64_t ck, const SeedPosting*& out_ptr) const noexcept {
         const uint64_t* ptr = meta.find(ck);
-        if (!ptr || *ptr == OVERFLOW_CNT) {
+        if (!ptr) {
             out_ptr = nullptr;
             return 0u;
         }
-        uint64_t off = *ptr >> 4;
-        uint64_t cnt = *ptr & 0xFULL;
+        uint64_t cnt = *ptr & COUNT_MASK;
+        if (cnt == 0ULL || cnt == SKIP_SINGLE || cnt == OVERFLOW_CNT) {
+            out_ptr = nullptr;
+            return 0u;
+        }
+        uint64_t off = *ptr >> 5;
         out_ptr = postings.data() + off;
         return static_cast<size_t>(cnt);
     }
@@ -554,6 +591,8 @@ public:
         uint8_t dir = 0;
         int64_t r_start = 0;
         int votes = 0;
+        int unique_votes = 0;
+        bool has_unique_seed = false;
     };
 
     // Per-thread reusable scratch buffers to eliminate high-frequency small heap allocations
@@ -561,7 +600,7 @@ public:
         std::vector<CandAnchor> cands;
         std::vector<OrientNode> cur_path;
         AlignScratch() {
-            cands.reserve(24);
+            cands.reserve(32);
             cur_path.reserve(12);
         }
     };
@@ -592,6 +631,7 @@ public:
         bool multi_copy_probe = false;
         size_t overflow_probes = 0u;
         size_t hit_probes = 0u;
+        constexpr size_t MAX_CANDS = 64u;
 
         const size_t max_pos = L - static_cast<size_t>(GraphSeedIndex::SK);
         constexpr size_t N_PROBES = 10u;
@@ -613,6 +653,7 @@ public:
             size_t cnt = idx.lookup(ck, ptr);
             if (cnt == 0) return;
             hit_probes++;
+            const bool is_unique_seed = (cnt == 1u);
             if (cnt >= 2u) multi_copy_probe = true;
             for (size_t j = 0; j < cnt; ++j) {
                 const auto& sp = ptr[j];
@@ -626,13 +667,29 @@ public:
                 for (auto& c : cands) {
                     if (c.u == sp.u && c.dir == dir && c.r_start == r_start) {
                         c.votes++;
+                        if (is_unique_seed) {
+                            c.has_unique_seed = true;
+                            c.unique_votes++;
+                        }
                         merged = true;
                         break;
                     }
                 }
                 if (!merged) {
-                    if (cands.size() < 24u) {
-                        cands.push_back({sp.u, dir, r_start, 1});
+                    if (cands.size() < MAX_CANDS) {
+                        cands.push_back({sp.u, dir, r_start, 1, is_unique_seed ? 1 : 0, is_unique_seed});
+                    } else if (is_unique_seed) {
+                        // Never drop a single-copy anchor due to repeat-seed saturation
+                        bool replaced = false;
+                        for (auto& c : cands) {
+                            if (!c.has_unique_seed && c.votes == 1) {
+                                c = CandAnchor{sp.u, dir, r_start, 1, 1, true};
+                                replaced = true;
+                                break;
+                            }
+                        }
+                        if (!replaced) cands.push_back({sp.u, dir, r_start, 1, 1, true});
+                        cands_overflow = true;
                     } else {
                         cands_overflow = true;
                     }
@@ -645,19 +702,30 @@ public:
         if (cands.empty()) return false;
 
         std::sort(cands.begin(), cands.end(), [](const CandAnchor& a, const CandAnchor& b) {
+            if (a.has_unique_seed != b.has_unique_seed) return a.has_unique_seed > b.has_unique_seed;
+            if (a.unique_votes != b.unique_votes) return a.unique_votes > b.unique_votes;
             if (a.votes != b.votes) return a.votes > b.votes;
             return a.u < b.u;
         });
 
+        // Verify all priority candidates (single-copy anchored or multi-vote), and at least min(size, 10) total
+        size_t priority_n = 0u;
+        for (const auto& c : cands) {
+            if (c.has_unique_seed || c.votes >= 2) priority_n++;
+        }
+        const size_t try_n = std::min<size_t>(cands.size(), std::max<size_t>(10u, priority_n));
+        const bool all_priority_checked = (try_n >= priority_n);
+
         int best_mm = max_mm + 1;
         int best_votes = 0;
+        int best_unique_votes = 0;
+        bool best_has_unique_seed = false;
         bool have_best = false;
         bool unique_best = false;
         auto& cur_path = scratch.cur_path;
         uint32_t cur_soff = 0, cur_eoff = 0;
         int cur_mm = 0;
 
-        size_t try_n = std::min<size_t>(cands.size(), 10u);
         for (size_t i = 0; i < try_n; ++i) {
             const auto& c = cands[i];
             int n_sol = extend_from_anchor(
@@ -672,9 +740,13 @@ public:
                     best_mm = cur_mm;
                     out_mm = cur_mm;
                     best_votes = c.votes;
+                    best_has_unique_seed = c.has_unique_seed;
+                    best_unique_votes = c.unique_votes;
                     unique_best = (n_sol == 1);
-                } else if (cur_mm == best_mm && c.votes > best_votes) {
-                    best_votes = c.votes;
+                } else if (cur_mm == best_mm) {
+                    if (c.votes > best_votes) best_votes = c.votes;
+                    if (c.has_unique_seed) best_has_unique_seed = true;
+                    if (c.unique_votes > best_unique_votes) best_unique_votes = c.unique_votes;
                 }
                 continue;
             }
@@ -682,6 +754,8 @@ public:
                 have_best = true;
                 best_mm = cur_mm;
                 best_votes = c.votes;
+                best_has_unique_seed = c.has_unique_seed;
+                best_unique_votes = c.unique_votes;
                 out_path = cur_path;
                 out_start_off = cur_soff;
                 out_end_off = cur_eoff;
@@ -691,17 +765,27 @@ public:
                 unique_best = false;
             }
         }
-        // 重复区多映射截断防御：候选溢出或未全部验证且存在多拷贝探针命中时，显式清零 FLAG_UNIQUE
-        if ((cands_overflow || try_n < cands.size()) && multi_copy_probe) {
-            unique_best = false;
-        }
-        // 高拷贝探针溢出且缺乏足够单拷贝锚点投票时，同样清零 FLAG_UNIQUE
-        if (overflow_probes > 0u && (best_votes <= 2 || overflow_probes * 2u >= hit_probes)) {
-            unique_best = false;
-        }
-        // mm==1 映射若伴随多拷贝探针且最佳锚点仅获单种子支持，降级为非唯一以保障 mm<=1 准确度
-        if (have_best && out_mm >= 1 && multi_copy_probe && best_votes < 2) {
-            unique_best = false;
+        // Strict single-copy exact-match lock: require at least 2 distinct sampled unique (cnt==1) probes
+        // agreeing on the same 0-mm unique path with no overflowing repeat probes in the read.
+        // GraphSeedIndex now counts true step-1 frequencies across all active nodes, so this guard
+        // protects against rare near-repeat probes while preserving FLAG_UNIQUE on well-anchored reads.
+        const bool single_copy_exact_lock = (
+            have_best && best_mm == 0 && best_has_unique_seed && best_unique_votes >= 2 &&
+            best_votes >= 2 && all_priority_checked && overflow_probes == 0u
+        );
+        if (!single_copy_exact_lock) {
+            // 重复区多映射截断防御：候选溢出或未全部验证且存在多拷贝探针命中时，显式清零 FLAG_UNIQUE
+            if ((cands_overflow || try_n < cands.size()) && multi_copy_probe) {
+                unique_best = false;
+            }
+            // 高拷贝探针溢出且缺乏足够单拷贝锚点投票时，同样清零 FLAG_UNIQUE
+            if (overflow_probes > 0u && (best_votes <= 2 || overflow_probes * 2u >= hit_probes)) {
+                unique_best = false;
+            }
+            // mm==1 映射若伴随多拷贝探针且最佳锚点仅获单种子支持，降级为非唯一以保障 mm<=1 准确度
+            if (have_best && out_mm >= 1 && multi_copy_probe && best_votes < 2) {
+                unique_best = false;
+            }
         }
         out_unique = unique_best;
         return have_best;
@@ -781,7 +865,7 @@ public:
             if (ulen < 2000u && out_ins.size() >= 400u) return;
             // FR distance on n1 orientation: d1 = len - m1.start_off; d2 = len - m2.start_off; frag = d1 + d2 - ulen
             int64_t ins_v = static_cast<int64_t>(ulen) - static_cast<int64_t>(m1.start_off) - static_cast<int64_t>(m2.start_off);
-            if (ins_v >= static_cast<int64_t>(std::max(l1, l2)) && ins_v <= 2000) {
+            if (ins_v >= static_cast<int64_t>(std::max(l1, l2)) && ins_v <= InsertDist::MAX_SAMPLE_INSERT) {
                 out_ins.push_back(ins_v);
             }
         };
@@ -791,7 +875,7 @@ public:
             n_pairs = pool->pair_count();
             total_slots = pool->slot_count();
             const size_t est_slots_per_t = std::min<size_t>(
-                200000u,
+                1000000u,
                 (total_slots / static_cast<size_t>(n_threads)) + 64u
             );
             for (auto& to : touts) {
@@ -917,23 +1001,32 @@ public:
 
         // Build sparse node_to_slots for multi-node reads, branching/short nodes, and flank windows
         const uint32_t edge_win = static_cast<uint32_t>(std::max(1000.0, ins.p99 + 2.5 * ins.sigma));
-        node_to_slots.resize(g.nodes.size());
+        const size_t n_nodes = g.nodes.size();
+        std::vector<uint8_t> node_active(n_nodes, 0u);
+        std::vector<uint8_t> node_keep_always(n_nodes, 0u);
+        for (size_t u = 0; u < n_nodes; ++u) {
+            if (!g.nodes[u].active) continue;
+            node_active[u] = 1u;
+            if (g.nodes[u].seq.size() <= 2500u) {
+                node_keep_always[u] = 1u;
+            } else {
+                OrientNode f{static_cast<uint32_t>(u), 0};
+                if (g.in_deg(f) >= 2 || g.out_deg(f) >= 2) {
+                    node_keep_always[u] = 1u;
+                }
+            }
+        }
+        node_to_slots.resize(n_nodes);
         for (size_t s = 0; s < total_slots; ++s) {
             if (!is_mapped(s)) continue;
             const auto& m = mappings[s];
             const OrientNode* p = path_pool.data() + m.path_off;
-            bool multi = (m.path_len >= 2u);
+            const bool multi = (m.path_len >= 2u);
+            const bool near_edge = (m.start_off <= edge_win || m.end_off <= edge_win);
             for (uint16_t j = 0; j < m.path_len; ++j) {
                 uint32_t u = p[j].u;
-                if (u >= node_to_slots.size() || !g.nodes[u].active) continue;
-                bool keep = multi || g.nodes[u].seq.size() <= 2500u;
-                if (!keep) {
-                    OrientNode f{u, 0};
-                    if (g.in_deg(f) >= 2 || g.out_deg(f) >= 2) keep = true;
-                }
-                if (!keep) {
-                    if (m.start_off <= edge_win || m.end_off <= edge_win) keep = true;
-                }
+                if (u >= n_nodes || node_active[u] == 0u) continue;
+                bool keep = multi || node_keep_always[u] != 0u || near_edge;
                 if (keep) {
                     auto& lst = node_to_slots[u];
                     if (lst.empty() || lst.back() != static_cast<uint32_t>(s)) {

@@ -143,6 +143,12 @@ class BidirectedOverlapGraph:
         db_path = getattr(read_store, "path", None)
         if not db_path and hasattr(read_store, "_backend"):
             db_path = getattr(read_store._backend, "db_path", None)
+        if not db_path or not isinstance(db_path, (str, os.PathLike)) or not os.path.exists(db_path):
+            logger.warning(
+                "build_from_read_store: read_store has no valid db_path (%r); returning empty graph",
+                db_path,
+            )
+            return self.graph
             
         id_tuples = [(i, r) for i, r in enumerate(read_ids)]
         chunk_sz = max(1, (len(id_tuples) // max_workers) + 1)
@@ -560,17 +566,24 @@ class DirectedStringGraphAssembler:
                 merged.append([st, en])
         return [(a, b) for a, b in merged]
 
-    def _detect_chimeras(self, read_lens, cov_intervals, margin: int = 500, min_internal_len: int = 2500):
+    def _detect_chimeras(
+        self,
+        read_lens,
+        cov_intervals,
+        margin: int = 500,
+        min_internal_len: int = 2500,
+        min_side_support: int = 2,
+    ):
         """
         检测中部断崖嵌合读段：
-        若读段内部 [margin, L - margin] 存在覆盖度为 0 的内部断点，但两侧各自有 >= 1 条高质量长重叠覆盖，
-        则认为该读段是未跨越的嵌合体。为保护低丰度分子（如 6x 伴生菌），要求双侧覆盖区段均 >= 800 bp 且
-        断点处确实无任何完整跨越读段。
+        若读段内部 [margin, L - margin] 存在无跨越支撑的覆盖空洞，且断口两侧各自有
+        >= min_side_support 条独立长重叠比对在断口附近终止/起始，则判定为嵌合体。
+        在低深度区（单侧仅 1 条读段）避免因偶发未衔接空洞误杀唯一桥接读段。
         """
         chimeras = set()
         for r_id, ivs in cov_intervals.items():
             r_len = read_lens.get(r_id, 0)
-            if r_len < min_internal_len or len(ivs) < 2:
+            if r_len < min_internal_len or len(ivs) < max(2, 2 * min_side_support):
                 continue
             merged = self._merge_intervals(list(ivs))
             if len(merged) < 2:
@@ -578,18 +591,29 @@ class DirectedStringGraphAssembler:
             for idx in range(len(merged) - 1):
                 left_st, left_en = merged[idx]
                 right_st, right_en = merged[idx + 1]
-                # 断点必须在内部且两侧均有足够长支撑片段，且存在覆盖断崖
-                if (
+                # _merge_intervals 保证 right_st > left_en，即空洞处无任何原始比对跨越
+                if not (
                     left_en >= margin
                     and right_st <= r_len - margin
                     and (left_en - left_st) >= 800
                     and (right_en - right_st) >= 800
-                    and (right_st - left_en) >= -150
+                    and right_st > left_en
                 ):
-                    # 只有存在完全无跨越支撑的真实间隙/尖锐断崖时标记嵌合
-                    if right_st >= left_en - 50:
+                    continue
+                left_support = 0
+                right_support = 0
+                for st, en in ivs:
+                    if (en - st) < 600:
+                        continue
+                    if en <= left_en and en >= left_en - 300:
+                        left_support += 1
+                    elif st >= right_st and st <= right_st + 300:
+                        right_support += 1
+                    if left_support >= min_side_support and right_support >= min_side_support:
                         chimeras.add(r_id)
                         break
+                if r_id in chimeras:
+                    break
         return chimeras
 
     @staticmethod
@@ -1252,6 +1276,87 @@ class DirectedStringGraphAssembler:
         self._run_ava_paf_stream(mm2_cmd, use_wsl, active_fq_name, ["-g", "5000", "-N", "200"], _handle_pass2)
         return out_edges, in_edges, raw_dovetail_edges, filtered_short_or_dv, pass2_cont_removed
 
+    @staticmethod
+    def _load_read_lens_and_cache(fastq_path: str, read_store):
+        """若 read_store 可用且命中样本读段则按需代理读取，否则回退至 FASTQ 字典缓存。"""
+        read_lens = {}
+        use_rs = (
+            read_store is not None
+            and hasattr(read_store, "get")
+            and hasattr(read_store, "get_many")
+        )
+        if use_rs:
+            with open(fastq_path, "r", encoding="utf-8", errors="ignore") as f_in:
+                cur_id = ""
+                for idx, line in enumerate(f_in):
+                    m = idx % 4
+                    if m == 0:
+                        tok = line.strip().split()
+                        cur_id = tok[0][1:] if tok and tok[0].startswith("@") else (tok[0] if tok else "")
+                    elif m == 1 and cur_id:
+                        read_lens[cur_id] = len(line.strip())
+            if read_lens and not read_store.get_many(list(read_lens.keys())[:1]):
+                use_rs = False
+
+        if use_rs:
+            class _ReadStoreSeqView:
+                def __init__(self, store):
+                    self._store = store
+
+                def __bool__(self):
+                    return True
+
+                def get(self, rid: str, default: str = "") -> str:
+                    val = self._store.get(rid)
+                    return val.upper() if isinstance(val, str) else default
+
+                def __getitem__(self, rid: str) -> str:
+                    val = self._store.get(rid)
+                    if val is None:
+                        raise KeyError(rid)
+                    return val.upper()
+
+            return read_lens, _ReadStoreSeqView(read_store), True
+
+        seq_cache = {}
+        read_lens = {}
+        with open(fastq_path, "r", encoding="utf-8", errors="ignore") as f_in:
+            cur_id = ""
+            for idx, line in enumerate(f_in):
+                m = idx % 4
+                if m == 0:
+                    tok = line.strip().split()
+                    cur_id = tok[0][1:] if tok and tok[0].startswith("@") else (tok[0] if tok else "")
+                elif m == 1 and cur_id:
+                    seq = line.strip().upper()
+                    read_lens[cur_id] = len(seq)
+                    seq_cache[cur_id] = seq
+        return read_lens, seq_cache, False
+
+    @staticmethod
+    def _write_active_reads_fastq(active_ids, active_fq_name: str, seq_cache, read_store, use_rs: bool, use_wsl: bool) -> None:
+        """分批写出活跃读段 FASTQ，避免双份全量内存拼接。"""
+        def _iter_records(batch_sz: int = 1000):
+            for start_i in range(0, len(active_ids), batch_sz):
+                b_ids = active_ids[start_i : start_i + batch_sz]
+                if use_rs:
+                    b_map = read_store.get_many(b_ids)
+                    for rid in b_ids:
+                        s_val = (b_map.get(rid) or "").upper()
+                        if s_val:
+                            yield f"@{rid}\n{s_val}\n+\n{'?' * len(s_val)}\n"
+                else:
+                    for rid in b_ids:
+                        s_val = seq_cache[rid]
+                        yield f"@{rid}\n{s_val}\n+\n{'?' * len(s_val)}\n"
+
+        if use_wsl:
+            write_text_to_wsl("".join(_iter_records()), active_fq_name)
+        else:
+            with open(active_fq_name, "w", encoding="utf-8") as f_act:
+                for rec in _iter_records():
+                    f_act.write(rec)
+
     def assemble_from_fastq(self, fastq_path: str, output_dir: str, read_store=None):
         """
         端到端运行有向双链弦图组装，返回 (scaffolds_list, report_dict)。
@@ -1273,19 +1378,7 @@ class DirectedStringGraphAssembler:
             shutil.copy2(fastq_path, pass1_fq)
 
         try:
-            read_lens = {}
-            seq_cache = {}
-            with open(fastq_path, "r", encoding="utf-8", errors="ignore") as f_in:
-                cur_id = ""
-                for idx, line in enumerate(f_in):
-                    m = idx % 4
-                    if m == 0:
-                        tok = line.strip().split()
-                        cur_id = tok[0][1:] if tok and tok[0].startswith("@") else (tok[0] if tok else "")
-                    elif m == 1 and cur_id:
-                        seq = line.strip().upper()
-                        read_lens[cur_id] = len(seq)
-                        seq_cache[cur_id] = seq
+            read_lens, seq_cache, use_rs = self._load_read_lens_and_cache(fastq_path, read_store)
             if not read_lens:
                 return [], {"engine": "directed_string_graph", "status": "empty_input"}
 
@@ -1297,12 +1390,7 @@ class DirectedStringGraphAssembler:
             ) or sorted([rid for rid in read_lens.keys() if rid not in self_palindromes], key=lambda r: (-read_lens[r], r))
 
             active_fq_name = f"{slot}/active_reads.fastq" if use_wsl else os.path.join(slot, "active_reads.fastq")
-            active_payload = "".join(f"@{rid}\n{seq_cache[rid]}\n+\n{'?' * len(seq_cache[rid])}\n" for rid in active_ids)
-            if use_wsl:
-                write_text_to_wsl(active_payload, active_fq_name)
-            else:
-                with open(active_fq_name, "w", encoding="utf-8") as f_act:
-                    f_act.write(active_payload)
+            self._write_active_reads_fastq(active_ids, active_fq_name, seq_cache, read_store, use_rs, use_wsl)
 
             out_edges, in_edges, raw_dovetail_edges, filtered_short_or_dv, pass2_cont_removed = self._run_pass2_dovetails(
                 mm2_cmd,

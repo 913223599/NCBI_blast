@@ -17,6 +17,7 @@ NGCS 统一组装后处理引擎 (Assembly Post-Processing Engine v3.0)
 
 import os
 import gzip
+import logging
 import zlib
 import math
 from typing import Any, Dict, Iterator, List, Optional, Tuple, cast
@@ -26,6 +27,8 @@ from concurrent.futures import ThreadPoolExecutor
 from src.assembly.ngcs.utils.edlib_compat import edlib
 from src.assembly.ngcs.spectral.backbone import reverse_complement
 from src.assembly.ngcs.spectral.circular_trimmer import trim_circular_wrap
+
+logger = logging.getLogger(__name__)
 
 
 def _safe_get_locations(aln_res: Any) -> List[Tuple[int, int]]:
@@ -140,19 +143,47 @@ class AssemblyPostProcessor:
         return False
 
     @staticmethod
-    def scrub_internal_repeat_artifacts(seq: str, max_poly: int = 50, max_dinuc_bp: int = 100) -> str:
+    def scrub_internal_repeat_artifacts(
+        seq: str,
+        max_poly: int = 50,
+        max_dinuc_bp: int = 100,
+        conservative: bool = False,
+    ) -> str:
         """
-        仅清洗极端的单核苷酸电信号滑移长均聚物 (>=max_poly bp) 与超长纯二核苷酸串联假象 (>=max_dinuc_bp bp)。
-        严格禁止破坏真实高 GC / 高 AT 非重复编码区（已移除误杀真实基因的 mixed_microsat 正则）。
+        清洗极端的单核苷酸电信号滑移长均聚物 (>=max_poly bp) 与超长纯二核苷酸串联假象 (>=max_dinuc_bp bp)。
+        严格禁止破坏真实高 GC / 高 AT 非重复编码区与启动子区。
+        当 conservative=True 时（如自动后处理流水线），仅在整段序列本身为单碱基主导人工伪影
+        (单碱基占比 >= 0.80) 时才压缩均聚物，避免误压真实高 AT 启动子区；每次压缩均记录安全日志。
         """
         import re
         s = seq
 
         # 1. 仅在出现极端超长单核苷酸均聚物 (默认 >=50 bp 连续相同碱基) 时收敛
         if max_poly >= 40:
-            for base in "ACGT":
-                pat = re.compile(f"{base}{{{max_poly},}}")
-                s = pat.sub(base * 5, s)
+            allow_hp_collapse = True
+            if conservative and s:
+                s_up = s.upper()
+                max_base_ratio = max(s_up.count(b) for b in "ACGT") / float(len(s_up))
+                allow_hp_collapse = max_base_ratio >= 0.80
+                if not allow_hp_collapse:
+                    for base in "ACGT":
+                        if re.search(f"{base}{{{max_poly},}}", s_up):
+                            logger.warning(
+                                "Preserving homopolymer >= %d bp of %s in conservative mode (len=%d, max_base_ratio=%.3f)",
+                                max_poly, base, len(s), max_base_ratio,
+                            )
+                            break
+            if allow_hp_collapse:
+                for base in "ACGT":
+                    pat = re.compile(f"{base}{{{max_poly},}}")
+                    def _shrink_hp(match: Any, _b: str = base) -> str:
+                        chunk = match.group(0)
+                        logger.warning(
+                            "Collapsing homopolymer artifact %s x %d at pos=%d -> %d bp",
+                            _b, len(chunk), match.start(), 5,
+                        )
+                        return _b * 5
+                    s = pat.sub(_shrink_hp, s)
 
         # 2. 仅在出现极端纯二核苷酸微卫星串联假象 (如 (AC)50+, >=100 bp) 时收敛
         min_reps = max(30, (max_dinuc_bp // 2) - 1)
@@ -161,6 +192,10 @@ class AssemblyPostProcessor:
             repeat_chunk = match.group(0)
             if len(repeat_chunk) >= max_dinuc_bp:
                 unit = repeat_chunk[:2]
+                logger.warning(
+                    "Collapsing dinucleotide artifact (%s) len=%d at pos=%d -> %d bp",
+                    unit, len(repeat_chunk), match.start(), 8,
+                )
                 return unit * 4
             return repeat_chunk
 
@@ -525,27 +560,39 @@ class AssemblyPostProcessor:
 
         n_probes = len(probes)
         collinear_tol = max(1000, int(LQ * 0.02))
+        max_hits_per_probe = 16
         for t_cand in (target, reverse_complement(target)):
-            matched_offsets: List[int] = []
-            for q_pos, p_seq in probes:
+            offset_events: List[Tuple[int, int]] = []  # (t_pos - q_pos, probe_idx)
+            matched_probe_indices: set = set()
+            for probe_idx, (q_pos, p_seq) in enumerate(probes):
                 aln = edlib.align(p_seq, t_cand, mode="HW", task="locations", k=k_err)
                 locs = _safe_get_locations(aln)
                 if _safe_get_ed(aln) != -1 and locs:
-                    # 选取全部合法命中位置，避免局部重复优先遮蔽真正共线偏移
-                    t_pos = locs[0][0]
-                    matched_offsets.append(t_pos - q_pos)
+                    # 保留最多前 16 个合法命中位置，避免串联重复遮蔽真正共线偏移
+                    matched_probe_indices.add(probe_idx)
+                    for loc in locs[:max_hits_per_probe]:
+                        offset_events.append((loc[0] - q_pos, probe_idx))
 
-            if len(matched_offsets) / float(n_probes) < min_coverage_ratio:
+            if len(matched_probe_indices) / float(n_probes) < min_coverage_ratio:
                 continue
-            matched_offsets.sort()
-            # 滑动窗口统计共线偏移主簇，避免固定分箱边界将连续共线点拆半
+            offset_events.sort(key=lambda item: item[0])
+            # 滑动窗口统计共线偏移主簇（同一 probe 仅计 1 次支持），避免固定分箱边界将连续共线点拆半
             left = 0
             best_cluster = 0
-            for right in range(len(matched_offsets)):
-                while matched_offsets[right] - matched_offsets[left] > collinear_tol:
+            win_counts: Dict[int, int] = {}
+            for right in range(len(offset_events)):
+                r_pidx = offset_events[right][1]
+                win_counts[r_pidx] = win_counts.get(r_pidx, 0) + 1
+                while offset_events[right][0] - offset_events[left][0] > collinear_tol:
+                    l_pidx = offset_events[left][1]
+                    rem = win_counts[l_pidx] - 1
+                    if rem <= 0:
+                        del win_counts[l_pidx]
+                    else:
+                        win_counts[l_pidx] = rem
                     left += 1
-                if right - left + 1 > best_cluster:
-                    best_cluster = right - left + 1
+                if len(win_counts) > best_cluster:
+                    best_cluster = len(win_counts)
             if best_cluster / float(n_probes) >= min_coverage_ratio:
                 return True
         return False
@@ -1023,8 +1070,8 @@ class AssemblyPostProcessor:
         for name, seq, is_c in final_results:
             if len(seq) < self.min_length and not is_c:
                 continue
-            # 仅在低复杂度极端人工伪影时触发内部重复清洗，避免截断合法基因组的真实短串联重复
-            clean_s = self.scrub_internal_repeat_artifacts(seq) if self.is_low_complexity(seq) else seq
+            # 仅在低复杂度极端人工伪影时保守触发内部重复清洗，避免误压高 AT 启动子区与合法短串联重复
+            clean_s = self.scrub_internal_repeat_artifacts(seq, conservative=True) if self.is_low_complexity(seq) else seq
             if self.verbose and len(clean_s) < len(seq):
                 print(f"[Repeat Scrubber] 成功清洗 {name} 内部异常伪重复: {len(seq):,} bp -> {len(clean_s):,} bp (消除假插入 {len(seq) - len(clean_s):,} bp).", flush=True)
             scrubbed_results.append((name, clean_s, is_c))

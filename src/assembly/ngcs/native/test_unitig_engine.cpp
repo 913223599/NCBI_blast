@@ -151,9 +151,10 @@ void simulate_pe_reads(
     };
 
     std::string qual(static_cast<size_t>(read_len), 'I');
+    const size_t max_ins_cap = std::max<size_t>(1500u, static_cast<size_t>(std::ceil(insert_mean + 5.0 * insert_std)));
     for (size_t i = 0; i < n_pairs; ++i) {
         int ins = static_cast<int>(std::round(ins_dist(rng)));
-        ins = std::clamp(ins, read_len + 10, static_cast<int>(circular ? std::min<size_t>(L - 10, 1500) : std::min<size_t>(L, 1500)));
+        ins = std::clamp(ins, read_len + 10, static_cast<int>(circular ? std::min<size_t>(L - 10, max_ins_cap) : std::min<size_t>(L, max_ins_cap)));
         size_t start = 0;
         if (circular) {
             start = pos_dist(rng);
@@ -2695,7 +2696,39 @@ void test_36_unified_ml_circularization_0_3_9_and_linear() {
         assert(!units[0].is_circular);
         assert(units[0].seq.size() == seq.size());
     }
-    std::cout << "  PASS (0bp/3bp/9bp closed; 9G+30% slippage closed ov=9; 50/50 tie & linear rejected)\n";
+
+    // Subcase C: Linear chromosomal segment flanked by 185 bp identical direct repeats MUST NOT pseudo-circularize
+    {
+        std::mt19937_64 rng(36555);
+        std::string ext_l = make_random_dna(4000, rng);
+        std::string rep185 = make_random_dna(185, rng);
+        std::string mid = make_random_dna(10000, rng);
+        std::string ext_r = make_random_dna(4000, rng);
+        std::string chrom = ext_l + rep185 + mid + rep185 + ext_r;
+        std::string excised = rep185 + mid + rep185;
+        std::string r1p = TMP_DIR + "/t36_dr_r1.fq";
+        std::string r2p = TMP_DIR + "/t36_dr_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(chrom, false, 60.0, 150, 450.0, 40.0, 0.0, rng, f1, f2, "t36dr", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        InsertDist dr_ins;
+        dr_ins.estimated = true;
+        dr_ins.mu = 450.0;
+        dr_ins.sigma = 40.0;
+        dr_ins.p01 = 350.0;
+        dr_ins.p99 = 550.0;
+        std::vector<Unitig> units;
+        units.push_back(Unitig{0, excised, 60.0, false, true});
+        size_t closed = verify_and_close_circular_contigs(units, 119, &pool, r1p, r2p, 0, 4, dr_ins);
+        std::cout << "  direct_rep_185 closed=" << closed << " circ=" << (units[0].is_circular ? 1 : 0) << "\n";
+        assert(closed == 0u);
+        assert(!units[0].is_circular);
+        assert(units[0].seq.size() == excised.size());
+    }
+    std::cout << "  PASS (0bp/3bp/9bp closed; 9G+30% slippage closed ov=9; 50/50 tie, linear & 185bp DR rejected)\n";
 }
 
 // TEST 37: Cross-scale spectral valley + Poisson 3-sigma extrapolation
@@ -3109,6 +3142,693 @@ void test_42_repeat_report_diagnostics_populated() {
     std::cout << "  PASS (repeat.json nodes and n_spanning_pairs populated accurately)\n";
 }
 
+// TEST 43: Adaptive InsertDist (5 kb Mate-Pair across 3 kb repeat) & GraphSeedIndex 16 postings
+void test_43_matepair_insert_dist_and_16_postings() {
+    std::cout << "[TEST 43] Adaptive InsertDist (5 kb Mate-Pair) & GraphSeedIndex 16 postings...\n";
+    constexpr int k = 119;
+    const size_t ol = static_cast<size_t>(k - 1);
+    std::mt19937_64 rng(43043);
+
+    // 1) GraphSeedIndex: 12 copies of the same 25-mer retained; 17 copies overflow
+    {
+        std::string shared_motif = make_random_dna(80, rng);
+        BidirectedUnitigGraph g12(31);
+        for (int i = 0; i < 12; ++i) {
+            std::string seq = make_random_dna(40, rng) + shared_motif + make_random_dna(40, rng);
+            g12.nodes.push_back(Unitig{static_cast<uint32_t>(i), std::move(seq), 20.0, false, true});
+        }
+        g12.out_adj.assign(24, {});
+        GraphSeedIndex idx12;
+        idx12.build(g12);
+        uint64_t km = 0;
+        assert(idx12.codec.encode(shared_motif, 10, km));
+        uint64_t rc = idx12.codec.rev_comp(km);
+        uint64_t ck = (km < rc) ? km : rc;
+        const GraphSeedIndex::SeedPosting* ptr = nullptr;
+        size_t cnt12 = idx12.lookup(ck, ptr);
+        assert(cnt12 == 12u && ptr != nullptr && !idx12.is_overflow(ck));
+
+        BidirectedUnitigGraph g17(31);
+        for (int i = 0; i < 17; ++i) {
+            std::string seq = make_random_dna(40, rng) + shared_motif + make_random_dna(40, rng);
+            g17.nodes.push_back(Unitig{static_cast<uint32_t>(i), std::move(seq), 20.0, false, true});
+        }
+        g17.out_adj.assign(34, {});
+        GraphSeedIndex idx17;
+        idx17.build(g17);
+        size_t cnt17 = idx17.lookup(ck, ptr);
+        assert(cnt17 == 0u && idx17.is_overflow(ck));
+
+        // 1b) Single-copy flank + 12-copy shared repeat 25-mer (cands.size()==12 > 10):
+        //     0-mm read with unique 25-mer anchor MUST stay FLAG_UNIQUE;
+        //     1-mm read hitting the same 12-copy repeat with unverified candidates MUST drop FLAG_UNIQUE.
+        {
+            std::string rep_tail = make_random_dna(105, rng);
+            BidirectedUnitigGraph g12u(31);
+            std::vector<std::string> seqs;
+            for (int i = 0; i < 12; ++i) {
+                std::string s = make_random_dna(45, rng) + rep_tail;
+                seqs.push_back(s);
+                g12u.nodes.push_back(Unitig{static_cast<uint32_t>(i), s, 20.0, false, true});
+            }
+            g12u.out_adj.assign(24, {});
+            GraphSeedIndex idx12u;
+            idx12u.build(g12u);
+
+            std::vector<OrientNode> path;
+            uint32_t soff = 0, eoff = 0;
+            int mm = -1;
+            bool uniq = false;
+            bool ok = ReadPathStore::align_read(g12u, idx12u, seqs[0], path, soff, eoff, mm, uniq);
+            assert(ok && mm == 0 && path.size() == 1u && path[0].u == 0u);
+            assert(uniq);
+
+            // 1-mm read hitting a 17-copy overflowing repeat 25-mer with weak anchor support MUST drop FLAG_UNIQUE
+            std::string rep_tail17 = make_random_dna(105, rng);
+            BidirectedUnitigGraph g17u(31);
+            std::vector<std::string> seqs17;
+            for (int i = 0; i < 17; ++i) {
+                std::string s = make_random_dna(45, rng) + rep_tail17;
+                seqs17.push_back(s);
+                g17u.nodes.push_back(Unitig{static_cast<uint32_t>(i), s, 20.0, false, true});
+            }
+            g17u.out_adj.assign(34, {});
+            GraphSeedIndex idx17u;
+            idx17u.build(g17u);
+
+            std::string mm1_read = seqs17[0];
+            mm1_read[10] = mutate_base(mm1_read[10], rng);
+            bool ok_mm = ReadPathStore::align_read(g17u, idx17u, mm1_read, path, soff, eoff, mm, uniq);
+            assert(ok_mm && mm == 1);
+            assert(!uniq);
+
+            // Also verify cross-flank read with only 1 unique seed (short flank) + 12-copy repeat
+            std::string r_short = rep_tail.substr(0, 105);
+            BidirectedUnitigGraph g_xf(31);
+            std::vector<std::string> xf_seqs;
+            for (int i = 0; i < 12; ++i) {
+                std::string s = make_random_dna(40, rng) + r_short;
+                xf_seqs.push_back(s);
+                g_xf.nodes.push_back(Unitig{static_cast<uint32_t>(i), s, 20.0, false, true});
+            }
+            g_xf.out_adj.assign(24, {});
+            GraphSeedIndex idx_xf;
+            idx_xf.build(g_xf);
+            ok = ReadPathStore::align_read(g_xf, idx_xf, xf_seqs[0], path, soff, eoff, mm, uniq);
+            assert(ok && mm == 0 && path.size() == 1u && path[0].u == 0u);
+            assert(uniq);
+        }
+    }
+
+    // 2) Mate-Pair 5,000 bp insert resolves a 3,000 bp exact repeat
+    // Flanks must exceed insert_mean (8,000 bp > 5,000 bp) so single-contig FR pairs sample InsertDist.
+    std::string a = make_random_dna(8000, rng);
+    std::string b = make_random_dna(8000, rng);
+    std::string rep_mid = make_random_dna(3000, rng);
+    std::string c = make_random_dna(8000, rng);
+    std::string d = make_random_dna(8000, rng);
+    std::string r_node = a.substr(a.size() - ol) + rep_mid + c.substr(0, ol);
+    b.replace(b.size() - ol, ol, r_node.substr(0, ol));
+    d.replace(0, ol, r_node.substr(r_node.size() - ol));
+
+    std::string m1 = a.substr(0, a.size() - ol) + r_node.substr(0, r_node.size() - ol) + c;
+    std::string m2 = b.substr(0, b.size() - ol) + r_node.substr(0, r_node.size() - ol) + d;
+
+    std::string r1p = TMP_DIR + "/t43_r1.fq";
+    std::string r2p = TMP_DIR + "/t43_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(m1, false, 35.0, 150, 5000.0, 250.0, 0.0, rng, f1, f2, "t43a", id);
+        simulate_pe_reads(m2, false, 35.0, 150, 5000.0, 250.0, 0.0, rng, f1, f2, "t43b", id);
+    }
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+
+    BidirectedUnitigGraph g(k);
+    g.nodes.push_back(Unitig{0, a, 35.0, false, true});
+    g.nodes.push_back(Unitig{1, b, 35.0, false, true});
+    g.nodes.push_back(Unitig{2, r_node, 70.0, false, true});
+    g.nodes.push_back(Unitig{3, c, 35.0, false, true});
+    g.nodes.push_back(Unitig{4, d, 35.0, false, true});
+    g.out_adj.assign(10, {});
+    g.add_edge({0, 0}, {2, 0}); g.add_edge({1, 0}, {2, 0});
+    g.add_edge({2, 0}, {3, 0}); g.add_edge({2, 0}, {4, 0});
+
+    ReadPathStore rps;
+    rps.build(g, r1p, r2p, 0, 4, &pool);
+    std::cout << "  ins_est=" << rps.ins.estimated
+              << " mu=" << rps.ins.mu
+              << " sigma=" << rps.ins.sigma
+              << " bin_w=" << rps.ins.bin_w << "\n";
+    assert(rps.ins.estimated);
+    assert(std::fabs(rps.ins.mu - 5000.0) < 400.0);
+    assert(rps.ins.bin_w > 5);
+
+    RepeatReport rep = ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+    auto active = g.collect_active_unitigs();
+    size_t max_len = 0;
+    for (const auto& u : active) max_len = std::max(max_len, u.seq.size());
+    std::cout << "  resolved=" << rep.n_resolved_repeats
+              << "/" << rep.n_repeat_nodes
+              << " active=" << active.size()
+              << " max_len=" << max_len << "\n";
+    assert(rep.n_resolved_repeats == 1);
+    assert(max_len >= m1.size() - 200u);
+    std::cout << "  PASS (12 postings retained, 17 overflow, 5kb Mate-Pair resolved 3kb repeat)\n";
+}
+
+// TEST 44: ContigPolisher blocks high-depth single-strand bias & fixes 1-5 bp short indels
+void test_44_contig_polisher_strand_bias_and_short_indel() {
+    std::cout << "[TEST 44] ContigPolisher strand-bias guard & short indel polishing...\n";
+    std::mt19937_64 rng(44044);
+    std::string truth = make_random_dna(5000, rng);
+
+    // 1) Pure single-strand 30x fake SNP in PE pool (has_r2=true) MUST be blocked
+    {
+        std::string r1p = TMP_DIR + "/t44_ss_r1.fq";
+        std::string r2p = TMP_DIR + "/t44_ss_r2.fq";
+        std::string fake = truth;
+        fake[2000] = mutate_base(fake[2000], rng);
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            std::string q150(150, 'I');
+            for (int i = 0; i < 30; ++i) {
+                size_t st = 1930u + static_cast<size_t>(i % 10);
+                f1 << "@ss" << i << "/1\n" << fake.substr(st, 150) << "\n+\n" << q150 << "\n";
+                f2 << "@ss" << i << "/2\n" << rev_comp_str(truth.substr(3000, 150)) << "\n+\n" << q150 << "\n";
+            }
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        assert(pool.has_r2);
+        std::vector<Unitig> u = {Unitig{0, truth, 30.0, false, true}};
+        auto rep = ContigPolisher::polish_contigs(u, pool, 4, 25);
+        assert(rep.snps_corrected == 0u);
+        assert(u[0].seq == truth);
+    }
+
+    // 2) Double-strand 20x true SNP (10 fwd / 10 rev) MUST be fixed
+    {
+        std::string r1p = TMP_DIR + "/t44_ds_r1.fq";
+        std::string r2p = TMP_DIR + "/t44_ds_r2.fq";
+        std::string dirty = truth;
+        dirty[2000] = mutate_base(dirty[2000], rng);
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            std::string q150(150, 'I');
+            for (int i = 0; i < 10; ++i) {
+                size_t st = 1930u + static_cast<size_t>(i % 5);
+                f1 << "@ds" << i << "/1\n" << truth.substr(st, 150) << "\n+\n" << q150 << "\n";
+                f2 << "@ds" << i << "/2\n" << rev_comp_str(truth.substr(st + 10u, 150)) << "\n+\n" << q150 << "\n";
+            }
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        std::vector<Unitig> u = {Unitig{0, dirty, 20.0, false, true}};
+        auto rep = ContigPolisher::polish_contigs(u, pool, 4, 25);
+        assert(rep.snps_corrected == 1u);
+        assert(u[0].seq == truth);
+    }
+
+    // 3) Double-strand reads fix a 2 bp deletion and a 3 bp spurious insertion in the contig
+    {
+        std::string dirty = truth;
+        // Inject 3 bp spurious insertion at pos 3500 first (higher index)
+        dirty.insert(3500, "ACG");
+        // Inject 2 bp deletion at pos 1500
+        dirty.erase(1500, 2);
+
+        std::string r1p = TMP_DIR + "/t44_id_r1.fq";
+        std::string r2p = TMP_DIR + "/t44_id_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(truth, false, 40.0, 150, 350.0, 25.0, 0.0, rng, f1, f2, "t44id", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        std::vector<Unitig> u = {Unitig{0, dirty, 40.0, false, true}};
+        auto rep = ContigPolisher::polish_contigs(u, pool, 4, 25);
+        std::cout << "  indel_fixed=" << rep.indels_corrected
+                  << " len=" << u[0].seq.size()
+                  << " truth=" << truth.size() << "\n";
+        assert(rep.indels_corrected == 2u);
+        assert(u[0].seq == truth);
+    }
+    std::cout << "  PASS (strand-bias blocked, double-strand SNP & 2 short indels restored)\n";
+}
+
+// TEST 45: EC adjacent 2-bp error, isolate systematic high-Q error vs meta guard, and 1-bp indel PE merge
+void test_45_ec_double_error_sys_error_and_indel_merge() {
+    std::cout << "[TEST 45] EC double/sys error & PeOverlapMerger 1-bp indel...\n";
+    std::mt19937_64 rng(45045);
+    std::string ref = make_random_dna(3000, rng);
+
+    // 1) Adjacent 2-bp low-Q error in EC
+    {
+        std::string r1p = TMP_DIR + "/t45_d_r1.fq";
+        std::string r2p = TMP_DIR + "/t45_d_r2.fq";
+        std::string q_hi(150, 'I'); // Q40 (tier 3)
+        std::string q_err = q_hi;
+        q_err[75] = '!'; // Q0 (tier 1)
+        q_err[76] = '!'; // Q0 (tier 1)
+        std::string err_read = ref.substr(1000, 150);
+        err_read[75] = mutate_base(err_read[75], rng);
+        err_read[76] = mutate_base(err_read[76], rng);
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            for (int i = 0; i < 30; ++i) {
+                size_t st = 960u + static_cast<size_t>((i * 3) % 60);
+                f1 << "@bg" << i << "/1\n" << ref.substr(st, 150) << "\n+\n" << q_hi << "\n";
+                f2 << "@bg" << i << "/2\n" << rev_comp_str(ref.substr(st + 200u, 150)) << "\n+\n" << q_hi << "\n";
+            }
+            f1 << "@target/1\n" << err_read << "\n+\n" << q_err << "\n";
+            f2 << "@target/2\n" << rev_comp_str(ref.substr(1200, 150)) << "\n+\n" << q_hi << "\n";
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        auto ec_rep = LightweightReadCorrector::correct_pool(pool, 4, 256ULL * 1024 * 1024, "isolate");
+        std::string fixed_read;
+        pool.decode_slot_into(60u, fixed_read);
+        std::cout << "  adj2_fixed_bases=" << ec_rep.bases_corrected << "\n";
+        assert(ec_rep.bases_corrected >= 2u);
+        assert(fixed_read == ref.substr(1000, 150));
+    }
+
+    // 2) High-Q (tier 3) systematic single-base error: fixed in isolate, protected in metagenome
+    {
+        std::string r1p = TMP_DIR + "/t45_s_r1.fq";
+        std::string r2p = TMP_DIR + "/t45_s_r2.fq";
+        std::string q_hi(150, 'I');
+        std::string err_read = ref.substr(1000, 150);
+        err_read[75] = mutate_base(err_read[75], rng);
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            for (int i = 0; i < 30; ++i) {
+                size_t st = 960u + static_cast<size_t>((i * 3) % 60);
+                f1 << "@sbg" << i << "/1\n" << ref.substr(st, 150) << "\n+\n" << q_hi << "\n";
+                f2 << "@sbg" << i << "/2\n" << rev_comp_str(ref.substr(st + 200u, 150)) << "\n+\n" << q_hi << "\n";
+            }
+            f1 << "@stgt/1\n" << err_read << "\n+\n" << q_hi << "\n";
+            f2 << "@stgt/2\n" << rev_comp_str(ref.substr(1200, 150)) << "\n+\n" << q_hi << "\n";
+        }
+        ReadPairPool pool_iso = ReadPairPool::try_load(r1p, r2p);
+        auto rep_iso = LightweightReadCorrector::correct_pool(pool_iso, 4, 256ULL * 1024 * 1024, "isolate");
+        std::string out_iso;
+        pool_iso.decode_slot_into(60u, out_iso);
+        assert(rep_iso.bases_corrected == 1u);
+        assert(out_iso == ref.substr(1000, 150));
+
+        ReadPairPool pool_meta = ReadPairPool::try_load(r1p, r2p);
+        auto rep_meta = LightweightReadCorrector::correct_pool(pool_meta, 4, 256ULL * 1024 * 1024, "metagenome");
+        std::string out_meta;
+        pool_meta.decode_slot_into(60u, out_meta);
+        assert(rep_meta.bases_corrected == 0u);
+        assert(out_meta == err_read);
+    }
+
+    // 3) PeOverlapMerger 1-bp low-Q insertion merge vs equal-Q conservative skip
+    {
+        std::string frag = ref.substr(500, 220); // R1=[0..150), rc(R2)=[70..220), true overlap=80 bp
+        std::string r1_seq = frag.substr(0, 150);
+        // Inject a 1-bp low-Q insertion inside the overlap of R1 at offset 110
+        r1_seq.insert(110, 1, mutate_base(r1_seq[110], rng));
+        std::string q_r1(r1_seq.size(), 'I');
+        q_r1[110] = '!'; // tier 1
+        std::string q_r2(150, 'I'); // tier 3
+        std::string r2_seq = rev_comp_str(frag.substr(70, 150));
+
+        std::string r1p = TMP_DIR + "/t45_m_r1.fq";
+        std::string r2p = TMP_DIR + "/t45_m_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            f1 << "@ind/1\n" << r1_seq << "\n+\n" << q_r1 << "\n";
+            f2 << "@ind/2\n" << r2_seq << "\n+\n" << q_r2 << "\n";
+            // Equal-quality pair with same 1-bp insertion must be skipped conservatively
+            f1 << "@eq/1\n" << r1_seq << "\n+\n" << std::string(r1_seq.size(), 'I') << "\n";
+            f2 << "@eq/2\n" << r2_seq << "\n+\n" << q_r2 << "\n";
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        auto mrep = PeOverlapMerger::merge_overlapping_pairs(pool, 4, 20, 0.015, 64ULL * 1024 * 1024);
+        std::cout << "  indel_merged=" << mrep.pairs_merged << "/" << mrep.pairs_scanned << "\n";
+        assert(mrep.pairs_merged == 1u);
+        std::string merged_seq;
+        mrep.decode_into(0u, merged_seq);
+        assert(merged_seq == frag);
+    }
+    std::cout << "  PASS (adjacent 2-bp EC, isolate sys-error vs meta guard, 1-bp indel PE merge)\n";
+}
+
+// TEST 46: Global integer copy-number flow & 3-copy exact repeat bijection unfolding
+void test_46_integer_copy_flow_and_3copy_repeat() {
+    std::cout << "[TEST 46] Integer copy-number flow & 3-copy repeat unfolding...\n";
+    constexpr int k = 119;
+    const size_t ol = static_cast<size_t>(k - 1);
+    std::mt19937_64 rng(46046);
+
+    std::string a[3], c[3];
+    for (int i = 0; i < 3; ++i) {
+        a[i] = make_random_dna(3000, rng);
+        c[i] = make_random_dna(3000, rng);
+    }
+    std::string r_core = make_random_dna(220, rng);
+    std::string r_node = a[0].substr(a[0].size() - ol) + r_core + c[0].substr(0, ol);
+    for (int i = 1; i < 3; ++i) {
+        a[i].replace(a[i].size() - ol, ol, r_node.substr(0, ol));
+        c[i].replace(0, ol, r_node.substr(r_node.size() - ol));
+    }
+
+    std::string r1p = TMP_DIR + "/t46_r1.fq";
+    std::string r2p = TMP_DIR + "/t46_r2.fq";
+    std::vector<std::string> truths;
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        for (int i = 0; i < 3; ++i) {
+            std::string m = a[i].substr(0, a[i].size() - ol) + r_node.substr(0, r_node.size() - ol) + c[i];
+            truths.push_back(m);
+            simulate_pe_reads(m, false, 40.0, 150, 560.0, 35.0, 0.0, rng, f1, f2, "t46_" + std::to_string(i), id);
+        }
+    }
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+
+    BidirectedUnitigGraph g(k);
+    // Deliberately noisy coverages (36/44/38 for flanks, 105 for 3-copy repeat) to test flow-constrained integer copy solver
+    g.nodes.push_back(Unitig{0, a[0], 36.0, false, true});
+    g.nodes.push_back(Unitig{1, a[1], 44.0, false, true});
+    g.nodes.push_back(Unitig{2, a[2], 38.0, false, true});
+    g.nodes.push_back(Unitig{3, r_node, 105.0, false, true});
+    g.nodes.push_back(Unitig{4, c[0], 37.0, false, true});
+    g.nodes.push_back(Unitig{5, c[1], 42.0, false, true});
+    g.nodes.push_back(Unitig{6, c[2], 39.0, false, true});
+    g.out_adj.assign(14, {});
+    for (uint32_t i = 0; i < 3; ++i) {
+        g.add_edge({i, 0}, {3, 0});
+        g.add_edge({3, 0}, {4u + i, 0});
+    }
+
+    ReadPathStore rps;
+    rps.build(g, r1p, r2p, 0, 4, &pool);
+    RepeatReport rep = ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+    auto active = g.collect_active_unitigs();
+    std::cout << "  resolved=" << rep.n_resolved_repeats << "/" << rep.n_repeat_nodes
+              << " active=" << active.size() << "\n";
+    assert(rep.n_resolved_repeats == 1);
+    assert(active.size() == 3u);
+    for (const auto& t : truths) {
+        bool found = false;
+        std::string trc = rev_comp_str(t);
+        for (const auto& u : active) {
+            if (u.seq == t || u.seq == trc) { found = true; break; }
+        }
+        assert(found);
+    }
+    std::cout << "  PASS (3-copy repeat solved via integer copy flow bijection, 3/3 exact)\n";
+}
+
+// TEST 47: Optional N-gap PE scaffolding (default 0-N vs --scaffold-gaps joined)
+void test_47_optional_pe_gap_scaffolding() {
+    std::cout << "[TEST 47] Optional N-gap PE scaffolding...\n";
+    std::mt19937_64 rng(47047);
+    std::string left = make_random_dna(4000, rng);
+    std::string gap = make_random_dna(250, rng);
+    std::string right = make_random_dna(4000, rng);
+    std::string circ = make_random_dna(5000, rng);
+    std::string mol = left + gap + right;
+
+    std::string r1p = TMP_DIR + "/t47_r1.fq";
+    std::string r2p = TMP_DIR + "/t47_r2.fq";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(mol, false, 45.0, 150, 700.0, 40.0, 0.0, rng, f1, f2, "t47m", id);
+        simulate_pe_reads(circ, true, 45.0, 150, 700.0, 40.0, 0.0, rng, f1, f2, "t47c", id);
+    }
+    ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+    InsertDist ins;
+    ins.estimated = true;
+    ins.mu = 700.0;
+    ins.sigma = 40.0;
+    ins.p01 = 590.0;
+    ins.p99 = 810.0;
+
+    std::vector<Unitig> contigs;
+    contigs.push_back(Unitig{0, left, 45.0, false, true});
+    contigs.push_back(Unitig{1, right, 45.0, false, true});
+    contigs.push_back(Unitig{2, circ, 45.0, true, true});
+
+    std::vector<Unitig> scaffolds;
+    GapScaffoldReport srep = scaffold_contigs_with_pe_gaps(
+        contigs, &pool, r1p, r2p, 0, 4, ins, "isolate", scaffolds
+    );
+    std::cout << "  joins=" << srep.joins
+              << " total_n=" << srep.total_n_bases
+              << " before=" << srep.contigs_before
+              << " after=" << srep.scaffolds_after << "\n";
+    assert(srep.joins == 1u);
+    assert(srep.scaffolds_after == 2u);
+    assert(srep.total_n_bases >= 50u && srep.total_n_bases <= 450u);
+    bool circ_intact = false;
+    bool joined_ok = false;
+    for (const auto& s : scaffolds) {
+        if (s.is_circular && s.seq.size() == circ.size()) circ_intact = true;
+        if (!s.is_circular && s.seq.find('N') != std::string::npos && s.seq.size() > 8000u) joined_ok = true;
+    }
+    assert(circ_intact && joined_ok);
+    std::cout << "  PASS (N-gap scaffold joined with estimated N; circular contig untouched)\n";
+}
+
+// TEST 48: Merged PE pseudo-long reads trigger dynamic k=127/141 and close a 130 bp repeat
+void test_48_merged_pe_k127_k141_repeat_resolution() {
+    std::cout << "[TEST 48] Dynamic k=127/141 via merged PE pseudo-long reads (130 bp repeat)...\n";
+    std::mt19937_64 rng(48048);
+    std::string rep130 = make_random_dna(130, rng);
+    std::string seg1 = make_random_dna(9870, rng);
+    std::string seg2 = make_random_dna(9870, rng);
+    std::string genome = seg1 + rep130 + seg2 + rep130; // 20,000 bp circular with two 130 bp exact repeats
+
+    std::string r1p = TMP_DIR + "/t48_r1.fq";
+    std::string r2p = TMP_DIR + "/t48_r2.fq";
+    std::string out_fa = TMP_DIR + "/t48_out.fa";
+    std::string out_mf = TMP_DIR + "/t48_manifest.json";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        // Short insert mu=210 -> PE150 pairs merge heavily into ~210 bp pseudo-long reads enabling k=141
+        simulate_pe_reads(genome, true, 80.0, 150, 210.0, 20.0, 0.001, rng, f1, f2, "t48", id);
+    }
+
+    std::string cmd = "\"" + ENGINE_BIN + "\" \"" + r1p + "\" \"" + r2p + "\" \"" + out_fa
+        + "\" 4 0 auto isolate \"" + out_mf + "\"";
+    int rc = std::system(cmd.c_str());
+    assert(rc == 0);
+    auto recs = read_fasta(out_fa);
+    std::string mf_text;
+    {
+        std::ifstream ifs(out_mf);
+        std::stringstream ss;
+        ss << ifs.rdbuf();
+        mf_text = ss.str();
+    }
+    bool saw_141 = (mf_text.find("\"k\": 141") != std::string::npos);
+    std::cout << "  contigs=" << recs.size()
+              << " top_len=" << (recs.empty() ? 0 : recs[0].length)
+              << " circ=" << (recs.empty() ? 0 : (recs[0].circular ? 1 : 0))
+              << " saw_k141=" << (saw_141 ? 1 : 0) << "\n";
+    assert(saw_141);
+    assert(recs.size() == 1u);
+    assert(recs[0].circular);
+    assert(recs[0].length == genome.size());
+    std::cout << "  PASS (dynamic k=141 resolved 130 bp repeat into 1 circular 20 kb genome)\n";
+}
+
+// TEST 49: Standard PE150 (low merge fraction, ins=450) does NOT force dynamic k=127/141
+void test_49_low_merge_pe150_skips_dynamic_k127_k141() {
+    std::cout << "[TEST 49] Low-merge PE150 (ins=450) skips dynamic k=127/141...\n";
+    std::mt19937_64 rng(49049);
+    std::string rep130 = make_random_dna(130, rng);
+    std::string seg1 = make_random_dna(9870, rng);
+    std::string seg2 = make_random_dna(9870, rng);
+    std::string genome = seg1 + rep130 + seg2 + rep130;
+
+    std::string r1p = TMP_DIR + "/t49_r1.fq";
+    std::string r2p = TMP_DIR + "/t49_r2.fq";
+    std::string out_fa = TMP_DIR + "/t49_out.fa";
+    std::string out_mf = TMP_DIR + "/t49_manifest.json";
+    {
+        std::ofstream f1(r1p), f2(r2p);
+        size_t id = 0;
+        simulate_pe_reads(genome, true, 80.0, 150, 450.0, 35.0, 0.001, rng, f1, f2, "t49", id);
+    }
+
+    std::string cmd = "\"" + ENGINE_BIN + "\" \"" + r1p + "\" \"" + r2p + "\" \"" + out_fa
+        + "\" 4 0 auto isolate \"" + out_mf + "\"";
+    int rc = std::system(cmd.c_str());
+    assert(rc == 0);
+    std::string mf_text;
+    {
+        std::ifstream ifs(out_mf);
+        std::stringstream ss;
+        ss << ifs.rdbuf();
+        mf_text = ss.str();
+    }
+    bool saw_127 = (mf_text.find("\"k\": 127") != std::string::npos);
+    bool saw_141 = (mf_text.find("\"k\": 141") != std::string::npos);
+    std::cout << "  saw_k127=" << (saw_127 ? 1 : 0)
+              << " saw_k141=" << (saw_141 ? 1 : 0) << "\n";
+    assert(!saw_127 && !saw_141);
+    std::cout << "  PASS (low-merge PE150 skipped dynamic k=127/141 via Lander-Waterman gate)\n";
+}
+
+// TEST 50: Wave 7 tandem self-loop ML unfolding (133 bp m=2/m=3) & GraphSeedIndex step=1 truth
+void test_50_tandem_self_loop_ml_and_step1_seed_index() {
+    std::cout << "[TEST 50] Tandem self-loop ML (133bp m=2/m=3) & step=1 GraphSeedIndex...\n";
+    std::mt19937_64 rng(50050);
+
+    // 1) GraphSeedIndex step=1 exact count eliminates p%3!=0 false unique collision
+    {
+        std::string motif = make_random_dna(30, rng);
+        std::string short_n = make_random_dna(40, rng) + motif + make_random_dna(40, rng);
+        // Place identical motif at position 301 inside a >500 bp node (301 % 3 == 1)
+        std::string long_n = make_random_dna(301, rng) + motif + make_random_dna(400, rng);
+        BidirectedUnitigGraph g(31);
+        g.nodes.push_back(Unitig{0, short_n, 20.0, false, true});
+        g.nodes.push_back(Unitig{1, long_n, 20.0, false, true});
+        g.out_adj.assign(4, {});
+        GraphSeedIndex idx;
+        idx.build(g);
+        uint64_t km = 0;
+        assert(idx.codec.encode(motif, 0, km));
+        uint64_t rc = idx.codec.rev_comp(km);
+        uint64_t ck = (km < rc) ? km : rc;
+        const GraphSeedIndex::SeedPosting* ptr = nullptr;
+        size_t cnt = idx.lookup(ck, ptr);
+        assert(cnt == 2u && ptr != nullptr && !idx.is_overflow(ck));
+    }
+
+    // 2) Tandem repeat 133 bp m=2 and m=3 unfolded exactly by ML + ReadPathStore
+    constexpr int k = 119;
+    const size_t ol = static_cast<size_t>(k - 1);
+    for (int copies : {2, 3}) {
+        std::string flank_a = make_random_dna(4000, rng);
+        std::string rep_core = make_random_dna(133, rng);
+        std::string flank_b = make_random_dna(4000, rng);
+        // Exact DBG representation of A + R^m + B with k=119 (ol=118), R=133 bp:
+        // R_node is rep_core[0..133) + rep_core[0..ol) -> len = 133 + 118 = 251, step_R = 133!
+        // A ends with R_node[0..ol), B starts with R_node[len-ol..len) = rep_core[0..ol).
+        std::string a_seq = flank_a + rep_core.substr(0, ol);
+        std::string r_seq = rep_core + rep_core.substr(0, ol);
+        std::string b_seq = rep_core.substr(0, ol) + flank_b;
+        std::string truth = flank_a;
+        for (int c = 0; c < copies; ++c) truth += rep_core;
+        truth += rep_core.substr(0, ol) + flank_b;
+
+        std::string r1p = TMP_DIR + "/t50_m" + std::to_string(copies) + "_r1.fq";
+        std::string r2p = TMP_DIR + "/t50_m" + std::to_string(copies) + "_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            // For m=3, total repeat block is 3*133+118 = 517 bp; use ins=650 so both m=2 and m=3 are FR-identifiable.
+            simulate_pe_reads(truth, false, 60.0, 150, 650.0, 40.0, 0.0, rng, f1, f2, "t50", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        BidirectedUnitigGraph g(k);
+        g.nodes.push_back(Unitig{0, a_seq, 60.0, false, true});
+        g.nodes.push_back(Unitig{1, r_seq, 60.0 * static_cast<double>(copies), false, true});
+        g.nodes.push_back(Unitig{2, b_seq, 60.0, false, true});
+        g.out_adj.assign(6, {});
+        g.add_edge({0, 0}, {1, 0});
+        g.add_edge({1, 0}, {1, 0});
+        g.add_edge({1, 0}, {2, 0});
+
+        ReadPathStore rps;
+        rps.build(g, r1p, r2p, 0, 4, &pool);
+        RepeatReport rep = ExSpanderPathResolver::resolve(g, rps, "isolate", 4);
+        auto active = g.collect_active_unitigs();
+        std::cout << "  m=" << copies << " active=" << active.size()
+                  << " len=" << (active.empty() ? 0 : active[0].seq.size())
+                  << " expect=" << truth.size()
+                  << " res=" << rep.n_resolved_repeats << "/" << rep.n_repeat_nodes << "\n";
+        assert(active.size() == 1u);
+        assert(active[0].seq.size() == truth.size());
+        assert(active[0].seq == truth || active[0].seq == rev_comp_str(truth));
+    }
+    std::cout << "  PASS (step=1 eliminated false unique; 133bp tandem m=2 and m=3 exact)\n";
+}
+
+// TEST 51: Wave 7 ContigPolisher LCP/LCS handles 8 bp indel near read end & PeOverlapMerger LLR beats short dup
+void test_51_polisher_8bp_indel_and_merger_llr() {
+    std::cout << "[TEST 51] ContigPolisher 8bp indel + PeOverlapMerger LLR + 20bp zero-span circ reject...\n";
+    std::mt19937_64 rng(51051);
+
+    // 1) 8 bp deletion restored by LCP/LCS polisher
+    {
+        std::string truth = make_random_dna(4000, rng);
+        std::string dirty = truth;
+        dirty.erase(2000, 8);
+        std::string r1p = TMP_DIR + "/t51_r1.fq";
+        std::string r2p = TMP_DIR + "/t51_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(truth, false, 45.0, 150, 350.0, 25.0, 0.0, rng, f1, f2, "t51", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        std::vector<Unitig> u = {Unitig{0, dirty, 45.0, false, true}};
+        auto rep = ContigPolisher::polish_contigs(u, pool, 4, 25);
+        std::cout << "  8bp_del_fixed=" << rep.indels_corrected << " len=" << u[0].seq.size() << "\n";
+        assert(rep.indels_corrected == 1u);
+        assert(u[0].seq == truth);
+    }
+
+    // 2) PeOverlapMerger LLR: ov=120 mm=0 MUST NOT be rejected by a 20 bp terminal repeat (ov=20 mm=0)
+    {
+        std::string rep20 = make_random_dna(20, rng);
+        std::string mid80 = make_random_dna(80, rng);
+        std::string frag = make_random_dna(30, rng) + rep20 + mid80 + rep20 + make_random_dna(30, rng); // 180 bp
+        std::string r1 = frag.substr(0, 150);
+        std::string r2 = rev_comp_str(frag.substr(30, 150)); // true ov=120; also tail20 matches head20!
+        std::string r1p = TMP_DIR + "/t51m_r1.fq";
+        std::string r2p = TMP_DIR + "/t51m_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            f1 << "@llr/1\n" << r1 << "\n+\n" << std::string(150, 'I') << "\n";
+            f2 << "@llr/2\n" << r2 << "\n+\n" << std::string(150, 'I') << "\n";
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        auto mrep = PeOverlapMerger::merge_overlapping_pairs(pool, 2, 20, 0.015, 64ULL * 1024 * 1024);
+        std::cout << "  llr_merged=" << mrep.pairs_merged << "\n";
+        assert(mrep.pairs_merged == 1u);
+        std::string mseq;
+        mrep.decode_into(0u, mseq);
+        assert(mseq == frag);
+    }
+
+    // 3) 20 bp terminal micro-homology with ZERO direct spanning reads MUST NOT circularize
+    {
+        std::string ext_l = make_random_dna(4000, rng);
+        std::string ov20 = make_random_dna(20, rng);
+        std::string mid = make_random_dna(6000, rng);
+        std::string ext_r = make_random_dna(4000, rng);
+        std::string chrom = ext_l + ov20 + mid + ov20 + ext_r;
+        std::string excised = ov20 + mid + ov20;
+        std::string r1p = TMP_DIR + "/t51c_r1.fq";
+        std::string r2p = TMP_DIR + "/t51c_r2.fq";
+        {
+            std::ofstream f1(r1p), f2(r2p);
+            size_t id = 0;
+            simulate_pe_reads(chrom, false, 40.0, 150, 400.0, 30.0, 0.0, rng, f1, f2, "t51c", id);
+        }
+        ReadPairPool pool = ReadPairPool::try_load(r1p, r2p);
+        InsertDist ins;
+        ins.estimated = true;
+        ins.mu = 400.0;
+        ins.sigma = 30.0;
+        ins.p01 = 310.0;
+        ins.p99 = 490.0;
+        std::vector<Unitig> units = {Unitig{0, excised, 40.0, false, true}};
+        size_t closed = verify_and_close_circular_contigs(units, 119, &pool, r1p, r2p, 0, 4, ins);
+        assert(closed == 0u && !units[0].is_circular);
+    }
+    std::cout << "  PASS (8bp indel restored, LLR merged ov=120 over ov=20 dup, 20bp zero-span rejected)\n";
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -3157,6 +3877,15 @@ int main(int argc, char* argv[]) {
     test_40_superbubble_large_indel_error_and_guards();
     test_41_long_single_copy_backbone_and_direct_vote();
     test_42_repeat_report_diagnostics_populated();
-    std::cout << "\n[ALL 43 TEST SUITES PASSED]\n";
+    test_43_matepair_insert_dist_and_16_postings();
+    test_44_contig_polisher_strand_bias_and_short_indel();
+    test_45_ec_double_error_sys_error_and_indel_merge();
+    test_46_integer_copy_flow_and_3copy_repeat();
+    test_47_optional_pe_gap_scaffolding();
+    test_48_merged_pe_k127_k141_repeat_resolution();
+    test_49_low_merge_pe150_skips_dynamic_k127_k141();
+    test_50_tandem_self_loop_ml_and_step1_seed_index();
+    test_51_polisher_8bp_indel_and_merger_llr();
+    std::cout << "\n[ALL 52 TEST SUITES PASSED]\n";
     return 0;
 }

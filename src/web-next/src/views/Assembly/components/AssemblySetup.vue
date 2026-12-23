@@ -42,6 +42,8 @@ const minReadLength = ref<number>(1000);
 const minContainmentIdentity = ref<number | null>(null);
 const maxReads = ref<number | null>(null);
 const enableQC = ref<boolean>(true);
+const scaffoldGaps = ref<boolean>(false);
+const enablePolypolish = ref<boolean>(false);
 const enableHostFilter = ref<boolean>(false);
 const hostFastaFile = ref<FileSlotItem | null>(null);
 const enableDepthDownsample = ref<boolean>(false);
@@ -343,6 +345,8 @@ function resetForm() {
   longReadsFile.value = null;
   hostFastaFile.value = null;
   enableHostFilter.value = false;
+  scaffoldGaps.value = false;
+  enablePolypolish.value = false;
   enableDepthDownsample.value = false;
   targetDepth.value = 300;
   estimatedGenomeBp.value = 50000;
@@ -412,6 +416,8 @@ async function onStartAssembly() {
     min_containment_identity: minContainmentIdentity.value ?? undefined,
     max_reads: maxReads.value || undefined,
     enable_qc: enableQC.value,
+    scaffold_gaps: tech.value === 'ILLUMINA' ? scaffoldGaps.value : false,
+    enable_polypolish: tech.value === 'ILLUMINA' ? enablePolypolish.value : false,
     enable_host_filter: enableHostFilter.value && Boolean(hostFastaFile.value?.path),
     host_fasta: hostFastaFile.value?.path || undefined,
     host_fasta_name: hostFastaFile.value?.name || undefined,
@@ -633,6 +639,24 @@ async function onStartAssembly() {
             <span>{{ t('assembly.setup.enable_qc') }}</span>
           </label>
           <span class="field-hint">如已在上游完成严格质控可取消勾选以提升速度</span>
+        </div>
+
+        <!-- 双端短读间隙脚手架开关 -->
+        <div v-if="tech === 'ILLUMINA'" class="form-group checkbox-group">
+          <label class="checkbox-label">
+            <input v-model="scaffoldGaps" type="checkbox" class="form-checkbox" data-testid="toggle-scaffold-gaps" />
+            <span>启用双端间隙连接（输出含 N 支架）</span>
+          </label>
+          <span class="field-hint">利用唯一双端配对连接无法跨过长重复的片段并插入估算长度的 N，同时保留无 N 原始片段</span>
+        </div>
+
+        <!-- 短读多映射精细抛光开关 -->
+        <div v-if="tech === 'ILLUMINA'" class="form-group checkbox-group">
+          <label class="checkbox-label">
+            <input v-model="enablePolypolish" type="checkbox" class="form-checkbox" data-testid="toggle-polypolish" />
+            <span>启用短读精细抛光（需 minimap2）</span>
+          </label>
+          <span class="field-hint">回贴短读修正重复区与短插入缺失（耗时明显增加；未安装 minimap2 时自动跳过）</span>
         </div>
       </div>
     </div>

@@ -261,6 +261,8 @@ export function useAssembly() {
           min_containment_identity: params.min_containment_identity ?? null,
           max_reads: params.max_reads || null,
           enable_qc: params.enable_qc ?? true,
+          scaffold_gaps: params.scaffold_gaps ?? false,
+          enable_polypolish: params.enable_polypolish ?? false,
           enable_host_filter: params.enable_host_filter ?? false,
           host_fasta: params.host_fasta || null,
           enable_depth_downsample: params.enable_depth_downsample ?? false,

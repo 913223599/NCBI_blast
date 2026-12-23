@@ -65,6 +65,38 @@ describe('W4.1 噬菌体组装前后处理前端组件测试', () => {
     wrapper.unmount()
   })
 
+  it('AssemblySetup 仅在短读模式展示双端间隙连接与短读精细抛光开关并正确透传默认值与勾选态', async () => {
+    const wrapper = mount(AssemblySetup, {
+      props: { isRunning: false, isBusy: false },
+    })
+
+    // 打开高级参数折叠区
+    await wrapper.find('.advanced-toggle').trigger('click')
+    const gapToggle = wrapper.find('[data-testid="toggle-scaffold-gaps"]')
+    const polToggle = wrapper.find('[data-testid="toggle-polypolish"]')
+    expect(gapToggle.exists()).toBe(true)
+    expect(polToggle.exists()).toBe(true)
+    expect((gapToggle.element as HTMLInputElement).checked).toBe(false)
+    expect((polToggle.element as HTMLInputElement).checked).toBe(false)
+
+    await gapToggle.setValue(true)
+    await polToggle.setValue(true)
+    expect((gapToggle.element as HTMLInputElement).checked).toBe(true)
+    expect((polToggle.element as HTMLInputElement).checked).toBe(true)
+
+    // 切换至三代长读长模式时应隐藏这两个短读长选项
+    const selects = wrapper.findAll('select')
+    await selects[0]?.setValue('NANOPORE')
+    expect(wrapper.find('[data-testid="toggle-scaffold-gaps"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="toggle-polypolish"]').exists()).toBe(false)
+
+    // 切换回短读模式后仍保留状态
+    await selects[0]?.setValue('ILLUMINA')
+    expect(wrapper.find('[data-testid="toggle-scaffold-gaps"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="toggle-polypolish"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('AssemblyResults 渲染噬菌体精修卡片并支持下载起点标准化 FASTA', async () => {
     const task: AssemblyTaskItem = {
       id: 'ASM_PHAGE_1',

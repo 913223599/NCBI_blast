@@ -471,6 +471,7 @@ public:
         OrientNode entry;
         OrientNode exit;
         OrientNode b[2];
+        OrientNode b_exit[2]; // last internal node connecting directly into exit (equals b[i] for 1-node arms)
         double cov[2] = {0.0, 0.0};
         double pos_bp = 0.0; // approximate start coordinate along chain
         size_t span_bp = 0;  // average net interior length
@@ -513,6 +514,7 @@ public:
             // 沿单入单出节点追踪最多 2-节点内部链直到汇合点
             struct Arm {
                 OrientNode first{};
+                OrientNode last{};
                 OrientNode exit{};
                 double cov = 0.0;
                 size_t total_len = 0;
@@ -522,6 +524,7 @@ public:
             auto trace_arm = [&](OrientNode start) -> Arm {
                 Arm a;
                 a.first = start;
+                a.last = start;
                 if (start.u == entry.u || !g.nodes[start.u].active || g.nodes[start.u].is_circular) return a;
                 if (g.in_deg(start) != 1 || g.out_deg(start) != 1) return a;
                 size_t l0 = g.nodes[start.u].seq.size();
@@ -549,6 +552,7 @@ public:
                 }
                 if (!g.nodes[nxt.u].active || g.nodes[nxt.u].is_circular) return a;
                 if (nxt.u == entry.u || nxt.u == start.u || nxt.u == cur.u) return a;
+                a.last = cur;
                 a.exit = nxt;
                 a.cov = cwsum / std::max(1.0, wsum);
                 a.total_len = tlen;
@@ -588,9 +592,10 @@ public:
                 });
                 const Arm& a0 = arms[idxs[0]];
                 const Arm& a1 = arms[idxs[1]];
-                if (a0.first.u == a1.first.u) continue;
-                    // 严格遵循 2-节点内部链与单节点直接相邻的克隆解开
-                    if (g.outs(a0.first)[0] != ex || g.outs(a1.first)[0] != ex) continue;
+                if (a0.first.u == a1.first.u || a0.last.u == a1.last.u) continue;
+                // Verify both 1-node and 2-node internal arm chains terminate at ex via their last node
+                if (a0.exit != ex || a1.exit != ex) continue;
+                if (!g.has_edge(a0.last, ex) || !g.has_edge(a1.last, ex)) continue;
                 if (idxs.size() == 2u && (od_entry != 2 || id_ex != 2)) {
                     // 多亚株情况下若第三分支仅是低深噪点，仍允许分相前两条最强分支
                     if (g.in_deg(ex) != 2 && id_ex > 6) continue;
@@ -635,6 +640,8 @@ public:
             out_s.exit = chosen_ex;
             out_s.b[0] = b0;
             out_s.b[1] = b1;
+            out_s.b_exit[0] = arm0.last;
+            out_s.b_exit[1] = arm1.last;
             out_s.cov[0] = c0;
             out_s.cov[1] = c1;
             out_s.span_bp = (l0 + l1) / 2u - std::min((l0 + l1) / 2u, ol);
@@ -645,8 +652,10 @@ public:
             Site r;
             r.entry = s.exit.rc();
             r.exit = s.entry.rc();
-            r.b[0] = s.b[0].rc();
-            r.b[1] = s.b[1].rc();
+            r.b[0] = s.b_exit[0].rc();
+            r.b[1] = s.b_exit[1].rc();
+            r.b_exit[0] = s.b[0].rc();
+            r.b_exit[1] = s.b[1].rc();
             r.cov[0] = s.cov[0];
             r.cov[1] = s.cov[1];
             r.pos_bp = s.pos_bp;
@@ -670,9 +679,12 @@ public:
                 if (od_en < 2 || od_en > 6) continue;
                 Site s;
                 if (!try_make_site(en, s)) continue;
-                if (used_node[s.b[0].u] || used_node[s.b[1].u]) continue;
+                if (used_node[s.b[0].u] || used_node[s.b[1].u] ||
+                    used_node[s.b_exit[0].u] || used_node[s.b_exit[1].u]) continue;
                 used_node[s.b[0].u] = 1u;
                 used_node[s.b[1].u] = 1u;
+                used_node[s.b_exit[0].u] = 1u;
+                used_node[s.b_exit[1].u] = 1u;
                 size_t si = all_sites.size();
                 by_entry[pkey(s.entry)] = {si, false};
                 by_exit[pkey(s.exit)] = {si, false};
@@ -760,6 +772,12 @@ public:
                 st.pos_bp = acc;
                 bmap[st.b[0].u] = {static_cast<uint32_t>(ci), static_cast<uint32_t>(li), 0u, st.b[0].dir};
                 bmap[st.b[1].u] = {static_cast<uint32_t>(ci), static_cast<uint32_t>(li), 1u, st.b[1].dir};
+                if (st.b_exit[0].u != st.b[0].u) {
+                    bmap[st.b_exit[0].u] = {static_cast<uint32_t>(ci), static_cast<uint32_t>(li), 0u, st.b_exit[0].dir};
+                }
+                if (st.b_exit[1].u != st.b[1].u) {
+                    bmap[st.b_exit[1].u] = {static_cast<uint32_t>(ci), static_cast<uint32_t>(li), 1u, st.b_exit[1].dir};
+                }
                 size_t mid_l = g.nodes[st.exit.u].seq.size();
                 acc += static_cast<double>(st.span_bp + (mid_l > ol ? (mid_l - ol) : 0u));
             }
@@ -791,7 +809,10 @@ public:
             for (size_t li = 0; li < S; ++li) {
                 const Site& st = all_sites[ch[li]];
                 for (int ab = 0; ab < 2; ++ab) {
-                    for (uint32_t slot : rps.slots_for_node(st.b[ab].u)) {
+                    const uint32_t arm_nodes[2] = {st.b[ab].u, st.b_exit[ab].u};
+                    const int n_arm_nodes = (arm_nodes[1] != arm_nodes[0]) ? 2 : 1;
+                    for (int ai = 0; ai < n_arm_nodes; ++ai) {
+                    for (uint32_t slot : rps.slots_for_node(arm_nodes[ai])) {
                         if (!rps.is_unique(slot) || rps.mappings[slot].mm > 1u) continue;
                         if (visited_slots.insert(slot).second) {
                             // Single-read multi-site evidence (mm==0: 1.0, mm==1: 0.4)
@@ -802,7 +823,11 @@ public:
                             for (size_t j = 0; j < plen; ++j) {
                                 auto it = bmap.find(p[j].u);
                                 if (it != bmap.end() && it->second.cidx == ci) {
-                                    hits.emplace_back(it->second.sidx, it->second.allele);
+                                    // Deduplicate consecutive nodes belonging to the same 2-node arm
+                                    if (hits.empty() || hits.back().first != it->second.sidx ||
+                                        hits.back().second != it->second.allele) {
+                                        hits.emplace_back(it->second.sidx, it->second.allele);
+                                    }
                                 }
                             }
                             for (size_t i1 = 0; i1 < hits.size(); ++i1) {
@@ -830,7 +855,11 @@ public:
                                 auto it = bmap.find(p[j].u);
                                 if (it != bmap.end() && it->second.cidx == ci) {
                                     uint8_t fwd = (p[j].dir == it->second.ori_dir) ? 1u : 0u;
-                                    out.emplace_back(it->second.sidx, it->second.allele, fwd);
+                                    // Deduplicate consecutive nodes belonging to the same 2-node arm
+                                    if (out.empty() || std::get<0>(out.back()) != it->second.sidx ||
+                                        std::get<1>(out.back()) != it->second.allele) {
+                                        out.emplace_back(it->second.sidx, it->second.allele, fwd);
+                                    }
                                 }
                             }
                         };
@@ -867,6 +896,7 @@ public:
                                 add_link(t1, a1, t2, a2, w);
                             }
                         }
+                    }
                     }
                 }
             }
@@ -1167,8 +1197,9 @@ public:
                 }
                 (void)c_x01;
                 (void)c_x10;
-                OrientNode L0 = sL.b[pL];
-                OrientNode L1 = sL.b[1 - pL];
+                // For 2-node left arms, disconnect/reconnect at b_exit[pL] which directly enters M
+                OrientNode L0 = sL.b_exit[pL];
+                OrientNode L1 = sL.b_exit[1 - pL];
                 OrientNode R0 = sR.b[pR];
                 OrientNode R1 = sR.b[1 - pR];
                 if (!g.has_edge(L0, M) || !g.has_edge(L1, M) || !g.has_edge(M, R0) || !g.has_edge(M, R1)) continue;
@@ -1228,12 +1259,12 @@ public:
         }
     };
     struct PeEdgeStats {
-        static constexpr int BW = 32;
-        static constexpr int NB = 64; // covers [0, 2048) bp
+        static constexpr int NB = 64; // adaptive bin width covers up to p99 + 4*sigma
         uint32_t total = 0;
         std::array<uint32_t, NB> hist{};
-        inline void add(double d) noexcept {
-            int b = std::clamp(static_cast<int>(d / static_cast<double>(BW)), 0, NB - 1);
+        inline void add(double d, int bw) noexcept {
+            int eff_bw = std::max(1, bw);
+            int b = std::clamp(static_cast<int>(d / static_cast<double>(eff_bw)), 0, NB - 1);
             hist[static_cast<size_t>(b)]++;
             total++;
         }
@@ -1251,6 +1282,10 @@ public:
         const double cov_lo = is_meta ? 0.45 : 0.30;
         const double cov_hi = is_meta ? 2.20 : 3.30;
         const size_t ol = static_cast<size_t>(g.overlap);
+        const int pe_bw = std::max(
+            32,
+            static_cast<int>(std::ceil((rps.ins.p99 + 4.0 * rps.ins.sigma) / static_cast<double>(PeEdgeStats::NB)))
+        );
         rep.insert_estimated = rps.ins.estimated;
         rep.insert_mean = rps.ins.mu;
         rep.insert_std = rps.ins.sigma;
@@ -1287,8 +1322,8 @@ public:
             double d2 = static_cast<double>(g.nodes[n2.u].seq.size() - m2.start_off);
             double d_sum = d1 + d2;
             if (d_sum >= 0.0 && d_sum <= rps.ins.p99 + 3.5 * rps.ins.sigma) {
-                pe_links[pkey(n1)][pkey(n2)].add(d_sum);
-                pe_links[pkey(n2.rc())][pkey(n1.rc())].add(d_sum);
+                pe_links[pkey(n1)][pkey(n2)].add(d_sum, pe_bw);
+                pe_links[pkey(n2.rc())][pkey(n1.rc())].add(d_sum, pe_bw);
             }
         }
 
@@ -1308,18 +1343,21 @@ public:
             return r >= cov_lo && r <= cov_hi;
         };
 
-        // 局部拷贝数估计 + 无向连通分量基线深度 C_base + 3 轮流守恒平滑
+        // 局部拷贝数估计 + 无向连通分量流守恒约束整数拷贝数规划
         std::vector<double> comp_base_cov(g.nodes.size(), 1.0);
         std::vector<double> copy_est(g.nodes.size(), 1.0);
+        std::vector<int> int_copy(g.nodes.size(), 1);
         std::vector<uint8_t> is_multi_copy(g.nodes.size(), 0u);
 
         auto recompute_copy_and_multi = [&]() {
             const size_t N = g.nodes.size();
             comp_base_cov.assign(N, 1.0);
             copy_est.assign(N, 1.0);
+            int_copy.assign(N, 1);
             is_multi_copy.assign(N, 0u);
 
-            // 全局长度加权中位数回退值
+            const size_t long_sc_len = static_cast<size_t>(std::max(1000.0, 2.0 * rps.ins.p99));
+
             auto weighted_median = [](std::vector<std::pair<double, double>>& cw) -> double {
                 if (cw.empty()) return 1.0;
                 std::sort(cw.begin(), cw.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -1339,10 +1377,21 @@ public:
             }
             const double global_base = weighted_median(global_cw);
 
-            // 按无向邻接 BFS 划分连通分量，取较长单入单出节点（回退分量全集）的长度加权中位数为 C_base
+            // 按无向邻接 BFS 划分连通分量，并在每个分量内求解流守恒约束的整数拷贝数规划
             std::vector<uint8_t> visited(N, 0u);
             std::vector<uint32_t> comp;
             std::queue<uint32_t> q;
+            std::unordered_map<uint32_t, size_t> local_idx;
+
+            struct FlowEdge {
+                size_t u = 0;
+                uint8_t u_dir = 0;
+                size_t v = 0;
+                uint8_t v_dir = 0;
+                double f = 1.0;
+                int fi = 1;
+            };
+
             for (uint32_t start = 0; start < static_cast<uint32_t>(N); ++start) {
                 if (!g.nodes[start].active || visited[start]) continue;
                 comp.clear();
@@ -1374,60 +1423,249 @@ public:
                 double c_base = !long_cw.empty()
                     ? weighted_median(long_cw)
                     : (!all_cw.empty() ? weighted_median(all_cw) : global_base);
-                for (uint32_t u : comp) comp_base_cov[u] = std::max(0.5, c_base);
-            }
+                c_base = std::max(0.5, c_base);
+                for (uint32_t u : comp) comp_base_cov[u] = c_base;
 
-            // 初始相对拷贝数估计
-            for (uint32_t u = 0; u < static_cast<uint32_t>(N); ++u) {
-                if (!g.nodes[u].active) continue;
-                double raw_m = g.nodes[u].cov / comp_base_cov[u];
-                copy_est[u] = std::clamp(raw_m, 0.25, 16.0);
-            }
-
-            // 3 轮流守恒迭代平滑（入流和/出流和约束）
-            std::vector<double> next_m(N, 1.0);
-            for (int it = 0; it < 3; ++it) {
-                for (uint32_t u = 0; u < static_cast<uint32_t>(N); ++u) {
-                    if (!g.nodes[u].active || g.nodes[u].is_circular) {
-                        next_m[u] = copy_est[u];
-                        continue;
-                    }
+                const size_t nc = comp.size();
+                bool has_branch_comp = false;
+                for (uint32_t u : comp) {
                     OrientNode f{u, 0};
-                    double in_sum = 0.0, out_sum = 0.0;
-                    int id = 0, od = 0;
-                    for (const auto& p : g.ins(f)) {
-                        if (p.u < N && g.nodes[p.u].active && p.u != u) { in_sum += copy_est[p.u]; id++; }
+                    if (!g.nodes[u].is_circular && (g.in_deg(f) >= 2 || g.out_deg(f) >= 2)) {
+                        has_branch_comp = true;
+                        break;
                     }
-                    for (const auto& nx : g.outs(f)) {
-                        if (nx.u < N && g.nodes[nx.u].active && nx.u != u) { out_sum += copy_est[nx.u]; od++; }
-                    }
-                    double flow_est = copy_est[u];
-                    if (id > 0 && od > 0) flow_est = 0.5 * (in_sum + out_sum);
-                    else if (id > 0) flow_est = in_sum;
-                    else if (od > 0) flow_est = out_sum;
-                    double raw_m = std::clamp(g.nodes[u].cov / comp_base_cov[u], 0.25, 16.0);
-                    next_m[u] = std::clamp(0.5 * raw_m + 0.5 * flow_est, 0.25, 16.0);
                 }
-                copy_est.swap(next_m);
+
+                // Fallback for trivial or giant components
+                if (!has_branch_comp || nc <= 1u || nc > 4000u) {
+                    for (uint32_t u : comp) {
+                        double raw_m = std::clamp(g.nodes[u].cov / c_base, 0.25, 16.0);
+                        bool is_lsc = (g.nodes[u].seq.size() >= long_sc_len && g.nodes[u].cov < 1.45 * c_base);
+                        copy_est[u] = is_lsc ? 1.0 : raw_m;
+                        int_copy[u] = is_lsc ? 1 : std::clamp(static_cast<int>(std::llround(raw_m)), 1, 16);
+                    }
+                    continue;
+                }
+
+                local_idx.clear();
+                local_idx.reserve(nc * 2u);
+                std::vector<double> m0(nc, 1.0), nw(nc, 1.0);
+                std::vector<uint8_t> is_lsc(nc, 0u);
+                double avg_w = 0.0;
+                for (size_t i = 0; i < nc; ++i) {
+                    uint32_t u = comp[i];
+                    local_idx[u] = i;
+                    double raw_m = std::clamp(g.nodes[u].cov / c_base, 0.5, 16.0);
+                    double eff_len = std::max(1.0, static_cast<double>(g.nodes[u].seq.size()) - static_cast<double>(ol));
+                    if (g.nodes[u].seq.size() >= long_sc_len && g.nodes[u].cov < 1.45 * c_base) {
+                        is_lsc[i] = 1u;
+                        m0[i] = 1.0;
+                        nw[i] = 10.0 * std::sqrt(static_cast<double>(g.nodes[u].seq.size()));
+                    } else {
+                        m0[i] = raw_m;
+                        nw[i] = std::sqrt(eff_len);
+                    }
+                    avg_w += nw[i];
+                }
+                avg_w = (nc > 0u) ? (avg_w / static_cast<double>(nc)) : 1.0;
+                const double lam_bal = 4.0 * avg_w;
+
+                // Collect canonical bidirected edges (dedup (a -> b) with (b.rc -> a.rc))
+                std::vector<FlowEdge> edges;
+                std::vector<std::vector<size_t>> in_e(nc), out_e(nc);
+                for (size_t i = 0; i < nc; ++i) {
+                    uint32_t u = comp[i];
+                    for (uint8_t ud = 0; ud < 2; ++ud) {
+                        OrientNode src{u, ud};
+                        uint64_t ks = pkey(src);
+                        for (const auto& dst : g.outs(src)) {
+                            if (dst.u >= N || !g.nodes[dst.u].active) continue;
+                            auto it = local_idx.find(dst.u);
+                            if (it == local_idx.end()) continue;
+                            uint64_t kr = pkey(dst.rc());
+                            uint64_t kt = pkey(dst);
+                            uint64_t ksr = pkey(src.rc());
+                            // Keep canonical representative among {(src, dst), (dst.rc, src.rc)}
+                            if (ks > kr || (ks == kr && kt > ksr)) continue;
+                            size_t ei = edges.size();
+                            size_t j = it->second;
+                            FlowEdge fe;
+                            fe.u = i;
+                            fe.u_dir = ud;
+                            fe.v = j;
+                            fe.v_dir = dst.dir;
+                            double init_f = std::max(0.5, std::min(m0[i], m0[j]));
+                            if (g.out_deg(src) == 1) init_f = m0[i];
+                            else if (g.in_deg(dst) == 1) init_f = m0[j];
+                            fe.f = std::clamp(init_f, 0.25, 16.0);
+                            edges.push_back(fe);
+                            // On forward orientation (dir=0): src.dir==0 => out of i; src.dir==1 => in to i
+                            if (ud == 0) out_e[i].push_back(ei);
+                            else in_e[i].push_back(ei);
+                            // dst enters j's tail if dst.dir==0 (in to j), or head if dst.dir==1 (out of j)
+                            if (dst.dir == 0) in_e[j].push_back(ei);
+                            else out_e[j].push_back(ei);
+                        }
+                    }
+                }
+
+                if (edges.empty()) {
+                    for (size_t i = 0; i < nc; ++i) {
+                        uint32_t u = comp[i];
+                        copy_est[u] = m0[i];
+                        int_copy[u] = is_lsc[i] ? 1 : std::clamp(static_cast<int>(std::llround(m0[i])), 1, 16);
+                    }
+                    continue;
+                }
+
+                std::vector<double> in_f(nc, 0.0), out_f(nc, 0.0);
+                auto recompute_node_flows = [&]() {
+                    std::fill(in_f.begin(), in_f.end(), 0.0);
+                    std::fill(out_f.begin(), out_f.end(), 0.0);
+                    for (size_t ei = 0; ei < edges.size(); ++ei) {
+                        const auto& e = edges[ei];
+                        if (e.u_dir == 0) out_f[e.u] += e.f; else in_f[e.u] += e.f;
+                        if (e.v_dir == 0) in_f[e.v] += e.f; else out_f[e.v] += e.f;
+                    }
+                };
+                auto is_internal = [&](size_t i) noexcept -> bool {
+                    return !in_e[i].empty() && !out_e[i].empty();
+                };
+
+                // Stage 1: continuous coordinate descent minimizing weighted fidelity + balance penalty
+                recompute_node_flows();
+                for (int it = 0; it < 24; ++it) {
+                    double max_delta = 0.0;
+                    for (size_t ei = 0; ei < edges.size(); ++ei) {
+                        auto& e = edges[ei];
+                        double old_f = e.f;
+                        // Remove old_f contribution from incident sums
+                        if (e.u_dir == 0) out_f[e.u] -= old_f; else in_f[e.u] -= old_f;
+                        if (e.v_dir == 0) in_f[e.v] -= old_f; else out_f[e.v] -= old_f;
+
+                        double num = 0.0, den = 0.0;
+                        auto add_node_term = [&](size_t ni, bool is_out_side) {
+                            double cur_s = is_out_side ? out_f[ni] : in_f[ni];
+                            double oth_s = is_out_side ? in_f[ni] : out_f[ni];
+                            // Node flow fidelity: w * (cur_s + f - m0)^2 (if internal, average or side)
+                            bool intern = is_internal(ni);
+                            double w_side = intern ? (0.5 * nw[ni]) : nw[ni];
+                            num += w_side * (m0[ni] - cur_s);
+                            den += w_side;
+                            if (intern) {
+                                // Balance penalty: lam * (cur_s + f - oth_s)^2
+                                num += lam_bal * (oth_s - cur_s);
+                                den += lam_bal;
+                            }
+                        };
+                        if (e.u == e.v && e.u_dir == 0 && e.v_dir == 0) {
+                            // Self-loop contributes equally to both in and out (cancels balance term)
+                            num += nw[e.u] * (m0[e.u] - 0.5 * (in_f[e.u] + out_f[e.u]));
+                            den += nw[e.u];
+                        } else {
+                            add_node_term(e.u, e.u_dir == 0);
+                            add_node_term(e.v, e.v_dir != 0);
+                        }
+                        double new_f = (den > 0.0) ? std::clamp(num / den, 0.0, 16.0) : old_f;
+                        e.f = new_f;
+                        if (e.u_dir == 0) out_f[e.u] += new_f; else in_f[e.u] += new_f;
+                        if (e.v_dir == 0) in_f[e.v] += new_f; else out_f[e.v] += new_f;
+                        max_delta = std::max(max_delta, std::fabs(new_f - old_f));
+                    }
+                    if (max_delta < 1e-3) break;
+                }
+
+                // Stage 2: integer rounding + discrete coordinate descent (allow 0 flow on weak bubble edges)
+                std::vector<int> in_fi(nc, 0), out_fi(nc, 0);
+                for (size_t ei = 0; ei < edges.size(); ++ei) {
+                    auto& e = edges[ei];
+                    e.fi = std::clamp(static_cast<int>(std::llround(e.f)), 0, 16);
+                    if (e.u_dir == 0) out_fi[e.u] += e.fi; else in_fi[e.u] += e.fi;
+                    if (e.v_dir == 0) in_fi[e.v] += e.fi; else out_fi[e.v] += e.fi;
+                }
+                auto node_cost = [&](size_t i, int inf, int outf) -> double {
+                    double df = 0.0;
+                    if (is_internal(i)) {
+                        double fc = 0.5 * static_cast<double>(inf + outf);
+                        double d1 = fc - m0[i];
+                        double db = static_cast<double>(inf - outf);
+                        df = nw[i] * d1 * d1 + lam_bal * db * db;
+                    } else {
+                        int s = in_e[i].empty() ? outf : inf;
+                        double d1 = static_cast<double>(s) - m0[i];
+                        df = nw[i] * d1 * d1;
+                    }
+                    return df;
+                };
+                for (int it = 0; it < 16; ++it) {
+                    bool improved = false;
+                    for (size_t ei = 0; ei < edges.size(); ++ei) {
+                        auto& e = edges[ei];
+                        double base_c = (e.u == e.v)
+                            ? node_cost(e.u, in_fi[e.u], out_fi[e.u])
+                            : (node_cost(e.u, in_fi[e.u], out_fi[e.u]) + node_cost(e.v, in_fi[e.v], out_fi[e.v]));
+                        int best_step = 0;
+                        double best_c = base_c - 1e-6;
+                        for (int step : {-1, 1}) {
+                            int nf = e.fi + step;
+                            if (nf < 0 || nf > 16) continue;
+                            int iu = in_fi[e.u] + ((e.u_dir == 0) ? 0 : step);
+                            int ou = out_fi[e.u] + ((e.u_dir == 0) ? step : 0);
+                            int iv = in_fi[e.v] + ((e.v_dir == 0) ? step : 0);
+                            int ov = out_fi[e.v] + ((e.v_dir == 0) ? 0 : step);
+                            if (e.u == e.v) {
+                                int i_both = in_fi[e.u] + ((e.u_dir == 0) ? 0 : step) + ((e.v_dir == 0) ? step : 0);
+                                int o_both = out_fi[e.u] + ((e.u_dir == 0) ? step : 0) + ((e.v_dir == 0) ? 0 : step);
+                                double nc_val = node_cost(e.u, i_both, o_both);
+                                if (nc_val < best_c) { best_c = nc_val; best_step = step; }
+                            } else {
+                                double nc_val = node_cost(e.u, iu, ou) + node_cost(e.v, iv, ov);
+                                if (nc_val < best_c) { best_c = nc_val; best_step = step; }
+                            }
+                        }
+                        if (best_step != 0) {
+                            e.fi += best_step;
+                            if (e.u_dir == 0) out_fi[e.u] += best_step; else in_fi[e.u] += best_step;
+                            if (e.v_dir == 0) in_fi[e.v] += best_step; else out_fi[e.v] += best_step;
+                            improved = true;
+                        }
+                    }
+                    if (!improved) break;
+                }
+
+                for (size_t i = 0; i < nc; ++i) {
+                    uint32_t u = comp[i];
+                    double est_v = is_internal(i)
+                        ? (0.5 * static_cast<double>(in_fi[i] + out_fi[i]))
+                        : static_cast<double>(in_e[i].empty() ? out_fi[i] : in_fi[i]);
+                    est_v = std::max(1.0, est_v);
+                    if (is_lsc[i]) {
+                        copy_est[u] = 1.0;
+                        int_copy[u] = 1;
+                    } else {
+                        copy_est[u] = std::clamp(est_v, 0.25, 16.0);
+                        int_copy[u] = std::clamp(static_cast<int>(std::llround(est_v)), 1, 16);
+                    }
+                }
             }
 
-            // Multi-copy classification:
-            //   1) Coverage-confirmed multi-copy: cov >= 1.65*C_base with branching
-            //   2) Topological (in>=2 && out>=2), excluding long single-copy backbones
-            //      (len >= max(1000, 2*p99) whose directly measured cov < 1.45*C_base;
-            //       naive neighbor-sum flow_est must not override low-variance long-node depth)
-            const size_t long_sc_len = static_cast<size_t>(std::max(1000.0, 2.0 * rps.ins.p99));
+            // Multi-copy classification anchored by integer copy-number flow + long single-copy backbone guard
             for (uint32_t u = 0; u < static_cast<uint32_t>(N); ++u) {
                 if (!g.nodes[u].active || g.nodes[u].is_circular) continue;
                 OrientNode f{u, 0};
                 int id = g.in_deg(f);
                 int od = g.out_deg(f);
-                bool cov_rep = (g.nodes[u].cov >= 1.65 * comp_base_cov[u] && (id >= 2 || od >= 2));
                 bool is_long_sc = (g.nodes[u].seq.size() >= long_sc_len &&
                                    g.nodes[u].cov < 1.45 * comp_base_cov[u]);
-                bool topo_rep = (id >= 2 && od >= 2 && !is_long_sc);
-                if (topo_rep || cov_rep) {
+                if (is_long_sc) continue;
+                bool cov_rep = (g.nodes[u].cov >= 1.65 * comp_base_cov[u] && (id >= 2 || od >= 2));
+                bool flow_rep = (int_copy[u] >= 2 && g.nodes[u].cov >= 1.50 * comp_base_cov[u] && (id >= 2 || od >= 2));
+                bool topo_rep = (id >= 2 && od >= 2);
+                if (topo_rep || cov_rep || flow_rep) {
                     is_multi_copy[u] = 1u;
+                    if (topo_rep && int_copy[u] < 2) {
+                        int_copy[u] = 2;
+                    }
                 }
             }
         };
@@ -1490,7 +1728,7 @@ public:
                 for (int bin = 0; bin < PeEdgeStats::NB; ++bin) {
                     uint32_t cnt = pst.hist[static_cast<size_t>(bin)];
                     if (cnt == 0u) continue;
-                    double est_span = (static_cast<double>(bin) + 0.5) * static_cast<double>(PeEdgeStats::BW) + mid_dist;
+                    double est_span = (static_cast<double>(bin) + 0.5) * static_cast<double>(pe_bw) + mid_dist;
                     float w = rps.ins.weight(est_span);
                     if (w > 0.0f) {
                         sw += static_cast<double>(cnt) * static_cast<double>(w);
@@ -1520,6 +1758,7 @@ public:
                 is_multi_copy.push_back(0u);
                 comp_base_cov.push_back(comp_base_cov[chain[0].u]);
                 copy_est.push_back(1.0);
+                int_copy.push_back(1);
                 return nid;
             };
 
@@ -1530,81 +1769,101 @@ public:
                 for (uint32_t r = 0; r < n_cur; ++r) {
                     if (!g.nodes[r].active || g.nodes[r].is_circular || touched[r]) continue;
                     OrientNode R{r, 0};
-                    if (g.in_deg(R) != 2 || g.out_deg(R) != 2) continue;
+                    const int id_r = g.in_deg(R);
+                    const int od_r = g.out_deg(R);
+                    if (id_r < 2 || od_r < 2 || id_r != od_r || id_r > 6) continue;
+                    if (int_copy[r] < id_r && id_r >= 3) continue;
+                    const size_t d = static_cast<size_t>(id_r);
                     const size_t r_len = g.nodes[r].seq.size();
                     if (r_len > static_cast<size_t>(rps.ins.p99)) continue;
                     auto ins_r = g.ins(R);
                     auto outs_r = g.outs(R);
-                    if (ins_r.size() != 2u || outs_r.size() != 2u) continue;
-                    if (is_multi_copy[ins_r[0].u] || is_multi_copy[ins_r[1].u] ||
-                        is_multi_copy[outs_r[0].u] || is_multi_copy[outs_r[1].u]) continue;
-                    if (ins_r[0].u == ins_r[1].u || outs_r[0].u == outs_r[1].u) continue;
-                    if (ins_r[0].u == r || ins_r[1].u == r || outs_r[0].u == r || outs_r[1].u == r) continue;
-                    if (ins_r[0].u == outs_r[0].u || ins_r[0].u == outs_r[1].u ||
-                        ins_r[1].u == outs_r[0].u || ins_r[1].u == outs_r[1].u) continue;
-                    if (touched[ins_r[0].u] || touched[ins_r[1].u] || touched[outs_r[0].u] || touched[outs_r[1].u]) continue;
+                    if (ins_r.size() != d || outs_r.size() != d) continue;
+
+                    bool ok_nodes = true;
+                    for (size_t i = 0; i < d && ok_nodes; ++i) {
+                        uint32_t iu = ins_r[i].u, ou = outs_r[i].u;
+                        if (iu == r || ou == r || touched[iu] || touched[ou]) ok_nodes = false;
+                        if (is_multi_copy[iu] || is_multi_copy[ou]) ok_nodes = false;
+                        for (size_t j = 0; j < d && ok_nodes; ++j) {
+                            if (i != j && (ins_r[i].u == ins_r[j].u || outs_r[i].u == outs_r[j].u)) ok_nodes = false;
+                            if (ins_r[i].u == outs_r[j].u) ok_nodes = false;
+                        }
+                    }
+                    if (!ok_nodes) continue;
 
                     double mid_d = static_cast<double>(r_len > ol ? r_len - ol : 0u) - static_cast<double>(ol);
-                    double w00 = 0.0, w01 = 0.0, w10 = 0.0, w11 = 0.0;
-                    int c00 = 0, c01 = 0, c10 = 0, c11 = 0;
-                    w00 = pe_pair_score(ins_r[0], outs_r[0], mid_d, c00);
-                    w01 = pe_pair_score(ins_r[0], outs_r[1], mid_d, c01);
-                    w10 = pe_pair_score(ins_r[1], outs_r[0], mid_d, c10);
-                    w11 = pe_pair_score(ins_r[1], outs_r[1], mid_d, c11);
-                    // 计入 3-节点精确跨越读段
-                    auto add_sub3 = [&](OrientNode a, OrientNode b, double& w, int& c) {
-                        auto it = sub3.find(Sub3Key{pkey(a), pkey(R), pkey(b)});
-                        if (it != sub3.end()) {
-                            w += 3.0 * static_cast<double>(it->second);
-                            c += static_cast<int>(it->second);
+                    std::vector<double> W(d * d, 0.0);
+                    std::vector<int> C(d * d, 0);
+                    for (size_t i = 0; i < d; ++i) {
+                        for (size_t j = 0; j < d; ++j) {
+                            int c_ij = 0;
+                            double w_ij = pe_pair_score(ins_r[i], outs_r[j], mid_d, c_ij);
+                            auto it3 = sub3.find(Sub3Key{pkey(ins_r[i]), pkey(R), pkey(outs_r[j])});
+                            if (it3 != sub3.end()) {
+                                w_ij += 3.0 * static_cast<double>(it3->second);
+                                c_ij += static_cast<int>(it3->second);
+                            }
+                            W[i * d + j] = w_ij;
+                            C[i * d + j] = c_ij;
                         }
-                    };
-                    add_sub3(ins_r[0], outs_r[0], w00, c00);
-                    add_sub3(ins_r[0], outs_r[1], w01, c01);
-                    add_sub3(ins_r[1], outs_r[0], w10, c10);
-                    add_sub3(ins_r[1], outs_r[1], w11, c11);
-
-                    double diag_w = w00 + w11;
-                    double cross_w = w01 + w10;
-                    int best_pair = -1;
-                    if (c00 >= 4 && c11 >= 4 && diag_w >= 5.0 * cross_w &&
-                        w00 >= 3.0 * w01 && w11 >= 3.0 * w10 &&
-                        cov_compat(g.nodes[ins_r[0].u].cov, g.nodes[outs_r[0].u].cov) &&
-                        cov_compat(g.nodes[ins_r[1].u].cov, g.nodes[outs_r[1].u].cov)) {
-                        best_pair = 0;
-                    } else if (c01 >= 4 && c10 >= 4 && cross_w >= 5.0 * diag_w &&
-                               w01 >= 3.0 * w00 && w10 >= 3.0 * w11 &&
-                               cov_compat(g.nodes[ins_r[0].u].cov, g.nodes[outs_r[1].u].cov) &&
-                               cov_compat(g.nodes[ins_r[1].u].cov, g.nodes[outs_r[0].u].cov)) {
-                        best_pair = 1;
                     }
-                    if (best_pair < 0) continue;
-                    repeat_support_pairs[r] = std::max(
-                        repeat_support_pairs[r],
-                        (best_pair == 0) ? (c00 + c11) : (c01 + c10)
-                    );
 
-                    OrientNode o0 = (best_pair == 0) ? outs_r[0] : outs_r[1];
-                    OrientNode o1 = (best_pair == 0) ? outs_r[1] : outs_r[0];
-                    // 按拷贝数配额扣减后收缩：分别生成两条唯一克隆节点替换 r
-                    double cov0 = 0.5 * (g.nodes[ins_r[0].u].cov + g.nodes[o0.u].cov);
-                    double cov1 = 0.5 * (g.nodes[ins_r[1].u].cov + g.nodes[o1.u].cov);
-                    uint32_t c_id0 = append_unitig({R}, cov0);
-                    uint32_t c_id1 = append_unitig({R}, cov1);
-                    g.remove_edge(ins_r[0], R);
-                    g.remove_edge(ins_r[1], R);
-                    g.remove_edge(R, outs_r[0]);
-                    g.remove_edge(R, outs_r[1]);
+                    // Require every row to have a unique dominant column forming a clean d -> d bijection
+                    std::vector<size_t> assign(d, SIZE_MAX);
+                    std::vector<uint8_t> col_used(d, 0u);
+                    bool bijection_ok = true;
+                    int sup_sum = 0;
+                    for (size_t i = 0; i < d; ++i) {
+                        size_t best_j = 0;
+                        double best_w = -1.0, second_w = 0.0;
+                        for (size_t j = 0; j < d; ++j) {
+                            double w = W[i * d + j];
+                            if (w > best_w) { second_w = best_w > 0.0 ? best_w : 0.0; best_w = w; best_j = j; }
+                            else if (w > second_w) { second_w = w; }
+                        }
+                        if (C[i * d + best_j] < 4 || best_w < 3.0 * second_w || best_w <= 0.0 ||
+                            col_used[best_j] ||
+                            !cov_compat(g.nodes[ins_r[i].u].cov, g.nodes[outs_r[best_j].u].cov)) {
+                            bijection_ok = false;
+                            break;
+                        }
+                        // For d == 2 keep strict diagonal/cross ratio check as well
+                        assign[i] = best_j;
+                        col_used[best_j] = 1u;
+                        sup_sum += C[i * d + best_j];
+                    }
+                    if (!bijection_ok) continue;
+                    if (d == 2u) {
+                        double diag_w = W[0] + W[3];
+                        double cross_w = W[1] + W[2];
+                        double chosen_w = (assign[0] == 0u) ? diag_w : cross_w;
+                        double alt_w = (assign[0] == 0u) ? cross_w : diag_w;
+                        if (chosen_w < 5.0 * alt_w) continue;
+                    }
+
+                    repeat_support_pairs[r] = std::max(repeat_support_pairs[r], sup_sum);
+                    // Clone repeat copies BEFORE deactivate_node(r), which clears g.nodes[r].seq
+                    std::vector<uint32_t> clone_ids;
+                    clone_ids.reserve(d);
+                    for (size_t i = 0; i < d; ++i) {
+                        OrientNode oi = outs_r[assign[i]];
+                        double cov_i = 0.5 * (g.nodes[ins_r[i].u].cov + g.nodes[oi.u].cov);
+                        clone_ids.push_back(append_unitig({R}, cov_i));
+                    }
+                    for (size_t i = 0; i < d; ++i) {
+                        g.remove_edge(ins_r[i], R);
+                        g.remove_edge(R, outs_r[i]);
+                    }
                     g.deactivate_node(r);
-                    g.add_edge(ins_r[0], OrientNode{c_id0, 0});
-                    g.add_edge(OrientNode{c_id0, 0}, o0);
-                    g.add_edge(ins_r[1], OrientNode{c_id1, 0});
-                    g.add_edge(OrientNode{c_id1, 0}, o1);
                     touched[r] = 1u;
-                    touched[ins_r[0].u] = 1u;
-                    touched[ins_r[1].u] = 1u;
-                    touched[o0.u] = 1u;
-                    touched[o1.u] = 1u;
+                    for (size_t i = 0; i < d; ++i) {
+                        OrientNode oi = outs_r[assign[i]];
+                        g.add_edge(ins_r[i], OrientNode{clone_ids[i], 0});
+                        g.add_edge(OrientNode{clone_ids[i], 0}, oi);
+                        touched[ins_r[i].u] = 1u;
+                        touched[oi.u] = 1u;
+                    }
                     changed = true;
                 }
                 if (!changed) break;
@@ -1612,6 +1871,356 @@ public:
             }
         };
         resolve_local_multi_repeats(2);
+
+        // Joint maximum-likelihood tandem self-loop unrolling (A -> R^m -> B)
+        // Combines exact FR insert-size density, Lander-Waterman coverage Poisson likelihood,
+        // and 0-mm unique read-threading (sub3 / exact spanning reads) with LLR significance gating.
+        auto resolve_tandem_self_loops = [&](int rounds) {
+            if (!rps.has_r2) return;
+
+            // Estimate empirical mean single-node read length from mapped reads
+            double rl_sum = 0.0;
+            size_t rl_cnt = 0u;
+            const size_t rl_step = std::max<size_t>(1u, rps.mappings.size() / 4000u);
+            for (size_t s = 0; s < rps.mappings.size() && rl_cnt < 2000u; s += rl_step) {
+                if (!rps.is_unique(s)) continue;
+                const auto& m = rps.mappings[s];
+                if (m.path_len != 1u) continue;
+                uint32_t u = rps.path_data(s)[0].u;
+                if (u >= g.nodes.size() || !g.nodes[u].active) continue;
+                size_t Lu = g.nodes[u].seq.size();
+                if (Lu > static_cast<size_t>(m.start_off) + static_cast<size_t>(m.end_off)) {
+                    double rlen = static_cast<double>(Lu - static_cast<size_t>(m.start_off) - static_cast<size_t>(m.end_off));
+                    if (rlen >= 50.0 && rlen <= 1000.0) {
+                        rl_sum += rlen;
+                        rl_cnt++;
+                    }
+                }
+            }
+            const double avg_read_len = (rl_cnt >= 20u) ? std::clamp(rl_sum / static_cast<double>(rl_cnt), 50.0, 500.0) : 150.0;
+
+            // Normalize empirical insert distribution to a proper probability density
+            double ins_norm = 0.0;
+            if (rps.ins.estimated) {
+                for (int b = 0; b < InsertDist::NUM_BINS; ++b) {
+                    ins_norm += static_cast<double>(rps.ins.prob[static_cast<size_t>(b)]);
+                }
+                ins_norm *= static_cast<double>(rps.ins.bin_w);
+            }
+            const double eff_sigma = std::max(25.0, rps.ins.sigma);
+            constexpr double kInvSqrt2Pi = 0.39894228040143267794;
+            const double bg_density = 1.0 / std::max(1000.0, rps.ins.max_span());
+            constexpr double kBgMix = 1e-3;
+            auto frag_log_pdf = [&](double frag) -> double {
+                double p = 0.0;
+                if (frag >= 0.0) {
+                    if (rps.ins.estimated && ins_norm > 0.0 && frag < rps.ins.max_span()) {
+                        int b = std::clamp(static_cast<int>(frag / static_cast<double>(rps.ins.bin_w)), 0, InsertDist::NUM_BINS - 1);
+                        double pe = static_cast<double>(rps.ins.prob[static_cast<size_t>(b)]);
+                        if (pe > 0.0) {
+                            p = pe / ins_norm;
+                        } else {
+                            double z = (frag - rps.ins.mu) / eff_sigma;
+                            p = (kInvSqrt2Pi / eff_sigma) * std::exp(-0.5 * z * z);
+                        }
+                    } else {
+                        double z = (frag - rps.ins.mu) / eff_sigma;
+                        p = (kInvSqrt2Pi / eff_sigma) * std::exp(-0.5 * z * z);
+                    }
+                }
+                return std::log((1.0 - kBgMix) * p + kBgMix * bg_density);
+            };
+
+            auto dist_to_node_end = [&](size_t slot, OrientNode target, double& out_d) -> bool {
+                const auto& m = rps.mappings[slot];
+                const OrientNode* p = rps.path_data(slot);
+                const size_t plen = static_cast<size_t>(m.path_len);
+                for (size_t j = 0; j < plen; ++j) {
+                    if (p[j] == target) {
+                        uint32_t u0 = p[0].u;
+                        if (u0 >= g.nodes.size() || !g.nodes[u0].active) return false;
+                        double d = static_cast<double>(g.nodes[u0].seq.size()) - static_cast<double>(m.start_off);
+                        for (size_t q = 1; q <= j; ++q) {
+                            uint32_t uq = p[q].u;
+                            if (uq >= g.nodes.size() || !g.nodes[uq].active) return false;
+                            size_t lq = g.nodes[uq].seq.size();
+                            d += static_cast<double>(lq > ol ? lq - ol : 0u);
+                        }
+                        if (d < 0.0) return false;
+                        out_d = d;
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            auto append_copy_unitig = [&](OrientNode src, double cov_alloc) -> uint32_t {
+                std::string seq = g.orient_seq(src);
+                uint32_t nid = static_cast<uint32_t>(g.nodes.size());
+                Unitig nu;
+                nu.id = nid;
+                nu.seq = std::move(seq);
+                nu.cov = cov_alloc;
+                nu.is_circular = false;
+                nu.active = true;
+                g.nodes.push_back(std::move(nu));
+                g.out_adj.emplace_back();
+                g.out_adj.emplace_back();
+                is_multi_copy.push_back(0u);
+                comp_base_cov.push_back(comp_base_cov[src.u]);
+                copy_est.push_back(1.0);
+                int_copy.push_back(1);
+                return nid;
+            };
+
+            const int64_t max_tandem_step = static_cast<int64_t>(std::max(200.0, rps.ins.p99));
+            for (int rd = 0; rd < rounds; ++rd) {
+                bool changed = false;
+                const uint32_t n_cur = static_cast<uint32_t>(g.nodes.size());
+                std::vector<uint8_t> touched(n_cur, 0u);
+                for (uint32_t r = 0; r < n_cur; ++r) {
+                    if (!g.nodes[r].active || g.nodes[r].is_circular || touched[r]) continue;
+                    OrientNode Rn{r, 0};
+                    if (!g.has_edge(Rn, Rn)) continue;
+                    if (g.in_deg(Rn) != 2 || g.out_deg(Rn) != 2) continue;
+
+                    auto ins_r = g.ins(Rn);
+                    auto outs_r = g.outs(Rn);
+                    OrientNode A{UINT32_MAX, 0}, B{UINT32_MAX, 0};
+                    int non_self_in = 0, non_self_out = 0;
+                    for (const auto& p : ins_r) {
+                        if (p == Rn) continue;
+                        A = p;
+                        non_self_in++;
+                    }
+                    for (const auto& nx : outs_r) {
+                        if (nx == Rn) continue;
+                        B = nx;
+                        non_self_out++;
+                    }
+                    if (non_self_in != 1 || non_self_out != 1) continue;
+                    if (A.u == r || B.u == r || A.u == B.u) continue;
+                    if (A.u >= n_cur || B.u >= n_cur || touched[A.u] || touched[B.u]) continue;
+                    if (!g.nodes[A.u].active || !g.nodes[B.u].active) continue;
+                    if (g.nodes[A.u].is_circular || g.nodes[B.u].is_circular) continue;
+
+                    const int64_t step_R = static_cast<int64_t>(g.nodes[r].seq.size()) - static_cast<int64_t>(ol);
+                    if (step_R < 1 || step_R >= max_tandem_step) continue;
+
+                    // Flank baseline coverage (require compatible flanking copy-number)
+                    double cA = g.nodes[A.u].cov;
+                    double cB = g.nodes[B.u].cov;
+                    if (cA > 0.0 && cB > 0.0 && !cov_compat(cA, cB)) continue;
+                    double wA = static_cast<double>(std::max<size_t>(1u, g.nodes[A.u].seq.size()));
+                    double wB = static_cast<double>(std::max<size_t>(1u, g.nodes[B.u].seq.size()));
+                    double c_base = (cA > 0.0 && cB > 0.0)
+                        ? ((cA * wA + cB * wB) / (wA + wB))
+                        : comp_base_cov[r];
+                    if (c_base <= 0.0) continue;
+
+                    // Inspect 0-mm unique reads spanning R for lower bounds and exact A -> R^k -> B counts
+                    int m_obs_min = 1;
+                    std::unordered_map<int, uint32_t> exact_span_cnt;
+                    const OrientNode Rrc = Rn.rc();
+                    const OrientNode Arc = A.rc();
+                    const OrientNode Brc = B.rc();
+                    for (uint32_t slot : rps.slots_for_node(r)) {
+                        if (!rps.is_unique(slot) || rps.mappings[slot].mm > 0u) continue;
+                        const OrientNode* p = rps.path_data(slot);
+                        const size_t plen = rps.path_size(slot);
+                        int cur_run = 0;
+                        int max_run = 0;
+                        for (size_t j = 0; j < plen; ++j) {
+                            if (p[j] == Rn || p[j] == Rrc) {
+                                cur_run++;
+                                if (cur_run > max_run) max_run = cur_run;
+                            } else {
+                                cur_run = 0;
+                            }
+                        }
+                        if (max_run > m_obs_min) m_obs_min = max_run;
+                        // Exact full-span read A -> R^k -> B (or reverse complement B.rc -> R.rc^k -> A.rc)
+                        if (plen >= 3u) {
+                            for (size_t j = 0; j + 2u < plen; ++j) {
+                                bool fwd_match = (p[j] == A && p[j + 1u] == Rn);
+                                bool rev_match = (p[j] == Brc && p[j + 1u] == Rrc);
+                                if (!fwd_match && !rev_match) continue;
+                                OrientNode mid_n = fwd_match ? Rn : Rrc;
+                                OrientNode end_n = fwd_match ? B : Arc;
+                                size_t q = j + 1u;
+                                int k_run = 0;
+                                while (q < plen && p[q] == mid_n) {
+                                    k_run++;
+                                    q++;
+                                }
+                                if (q < plen && p[q] == end_n && k_run >= 1) {
+                                    exact_span_cnt[k_run]++;
+                                    if (k_run > m_obs_min) m_obs_min = k_run;
+                                }
+                            }
+                        }
+                    }
+
+                    const double m_cov_ratio = (g.nodes[r].cov > 0.0) ? (g.nodes[r].cov / c_base) : 1.0;
+                    int m_max = std::clamp(
+                        static_cast<int>(std::ceil(std::max(2.0, m_cov_ratio * 2.0))),
+                        4,
+                        24
+                    );
+                    if (m_obs_min + 2 > m_max) m_max = std::min(32, m_obs_min + 2);
+
+                    // Collect exact unbinned FR d_sum observations spanning A -> ... -> B
+                    std::vector<double> d_sums;
+                    std::unordered_set<uint32_t> seen_pairs;
+                    const double max_d_hi = rps.ins.p99 + 3.5 * eff_sigma;
+                    for (uint32_t slot : rps.slots_for_node(A.u)) {
+                        uint32_t pid = slot >> 1;
+                        if (!seen_pairs.insert(pid).second) continue;
+                        size_t s1 = static_cast<size_t>(pid << 1);
+                        size_t s2 = s1 + 1u;
+                        if (!rps.is_unique(s1) || !rps.is_unique(s2)) continue;
+                        if (rps.mappings[s1].mm > 0u || rps.mappings[s2].mm > 0u) continue;
+                        double d1 = 0.0, d2 = 0.0;
+                        bool ok_pair = false;
+                        if (dist_to_node_end(s1, A, d1) && dist_to_node_end(s2, Brc, d2)) {
+                            ok_pair = true;
+                        } else if (dist_to_node_end(s2, A, d1) && dist_to_node_end(s1, Brc, d2)) {
+                            ok_pair = true;
+                        }
+                        if (!ok_pair) continue;
+                        double d_sum = d1 + d2;
+                        if (d_sum < 0.0 || d_sum > max_d_hi) continue;
+                        bool any_in_range = false;
+                        for (int m = 1; m <= m_max; ++m) {
+                            double frag = d_sum + static_cast<double>(m * step_R) - static_cast<double>(ol);
+                            if (rps.ins.in_range(frag)) {
+                                any_in_range = true;
+                                break;
+                            }
+                        }
+                        if (any_in_range) d_sums.push_back(d_sum);
+                    }
+
+                    // Gather exact single-direction 3-node read-threading counts
+                    uint32_t sub3_self = 0u;
+                    auto it_arr = sub3.find(Sub3Key{pkey(A), pkey(Rn), pkey(Rn)});
+                    if (it_arr != sub3.end()) sub3_self += it_arr->second;
+                    auto it_rrb = sub3.find(Sub3Key{pkey(Rn), pkey(Rn), pkey(B)});
+                    if (it_rrb != sub3.end()) sub3_self += it_rrb->second;
+                    uint32_t sub3_single = 0u;
+                    auto it_arb = sub3.find(Sub3Key{pkey(A), pkey(Rn), pkey(B)});
+                    if (it_arb != sub3.end()) sub3_single += it_arb->second;
+
+                    // Determine exact_span dominance if direct spanning reads exist
+                    int exact_best_m = 0;
+                    uint32_t exact_best_cnt = 0u, exact_sec_cnt = 0u, exact_total = 0u;
+                    for (const auto& kv : exact_span_cnt) {
+                        exact_total += kv.second;
+                        if (kv.second > exact_best_cnt) {
+                            exact_sec_cnt = exact_best_cnt;
+                            exact_best_cnt = kv.second;
+                            exact_best_m = kv.first;
+                        } else if (kv.second > exact_sec_cnt) {
+                            exact_sec_cnt = kv.second;
+                        }
+                    }
+                    const bool exact_span_ok = (exact_best_cnt >= 3u && exact_best_cnt >= 3u * exact_sec_cnt);
+                    const size_t min_span_pairs = std::max<size_t>(
+                        4u,
+                        static_cast<size_t>(std::ceil(0.05 * c_base))
+                    );
+                    if (!exact_span_ok && d_sums.size() < min_span_pairs) continue;
+
+                    // Evaluate joint log-likelihood across candidate copy numbers m in [1, m_max]
+                    // Effective independent read count covering R follows Lander-Waterman window length
+                    const double eff_read_factor = std::max(
+                        0.5,
+                        (static_cast<double>(step_R) + std::max(0.0, avg_read_len - static_cast<double>(g.k))) / avg_read_len
+                    );
+                    const double k_obs_R = std::max(0.0, g.nodes[r].cov * eff_read_factor);
+                    constexpr double kSub3Err = 0.01;
+                    const double log_hit = std::log(1.0 - kSub3Err);
+                    const double log_err = std::log(kSub3Err);
+
+                    std::vector<double> ll_total(static_cast<size_t>(m_max + 1), -1e30);
+                    std::vector<double> ll_pe_vec(static_cast<size_t>(m_max + 1), 0.0);
+                    std::vector<uint8_t> has_in_range(static_cast<size_t>(m_max + 1), 0u);
+                    int best_m = 1;
+                    int sec_m = 1;
+                    double best_ll = -1e30;
+                    double sec_ll = -1e30;
+                    for (int m = 1; m <= m_max; ++m) {
+                        double ll_pe = 0.0;
+                        uint8_t any_ok = 0u;
+                        for (double d_sum : d_sums) {
+                            double frag = d_sum + static_cast<double>(m * step_R) - static_cast<double>(ol);
+                            if (rps.ins.in_range(frag)) any_ok = 1u;
+                            ll_pe += frag_log_pdf(frag);
+                        }
+                        double lambda_m = std::max(1e-3, static_cast<double>(m) * c_base * eff_read_factor);
+                        double ll_cov = k_obs_R * std::log(lambda_m) - lambda_m;
+                        double ll_s3 = (m == 1)
+                            ? (static_cast<double>(sub3_single) * log_hit + static_cast<double>(sub3_self) * log_err)
+                            : (static_cast<double>(sub3_self) * log_hit + static_cast<double>(sub3_single) * log_err);
+                        double ll = ll_pe + ll_cov + ll_s3;
+                        ll_pe_vec[static_cast<size_t>(m)] = ll_pe;
+                        ll_total[static_cast<size_t>(m)] = ll;
+                        has_in_range[static_cast<size_t>(m)] = any_ok;
+                        if (ll > best_ll) {
+                            sec_ll = best_ll;
+                            sec_m = best_m;
+                            best_ll = ll;
+                            best_m = m;
+                        } else if (ll > sec_ll) {
+                            sec_ll = ll;
+                            sec_m = m;
+                        }
+                    }
+
+                    int chosen_m = 0;
+                    if (exact_span_ok) {
+                        if (exact_best_m >= m_obs_min) chosen_m = exact_best_m;
+                    } else {
+                        double delta_ll = best_ll - sec_ll;
+                        if (delta_ll < 4.0) continue;
+                        if (best_m < m_obs_min) continue;
+                        if (!has_in_range[static_cast<size_t>(best_m)]) continue;
+                        if (ll_pe_vec[static_cast<size_t>(best_m)] < ll_pe_vec[static_cast<size_t>(sec_m)] - 1.0) continue;
+                        // Prevent collapsing an obviously multi-copy repeat to m == 1 without exact spanning reads
+                        if (best_m == 1 && g.nodes[r].cov >= 1.65 * c_base) continue;
+                        chosen_m = best_m;
+                    }
+                    if (chosen_m < 1 || chosen_m > m_max) continue;
+
+                    // Materialize chosen_m sequential copies before deactivating r
+                    int sup = static_cast<int>(d_sums.size() + exact_total);
+                    repeat_support_pairs[r] = std::max(repeat_support_pairs[r], sup);
+                    std::vector<uint32_t> chain_ids;
+                    chain_ids.reserve(static_cast<size_t>(chosen_m));
+                    for (int ci = 0; ci < chosen_m; ++ci) {
+                        chain_ids.push_back(append_copy_unitig(Rn, c_base));
+                    }
+                    g.remove_edge(Rn, Rn);
+                    g.remove_edge(A, Rn);
+                    g.remove_edge(Rn, B);
+                    g.deactivate_node(r);
+                    touched[r] = 1u;
+                    touched[A.u] = 1u;
+                    touched[B.u] = 1u;
+                    g.add_edge(A, OrientNode{chain_ids.front(), 0});
+                    for (size_t ci = 0; ci + 1u < chain_ids.size(); ++ci) {
+                        g.add_edge(OrientNode{chain_ids[ci], 0}, OrientNode{chain_ids[ci + 1u], 0});
+                    }
+                    g.add_edge(OrientNode{chain_ids.back(), 0}, B);
+                    changed = true;
+                }
+                if (!changed) break;
+                recompute_copy_and_multi();
+            }
+        };
+        resolve_tandem_self_loops(2);
+        resolve_local_multi_repeats(2);
+        resolve_tandem_self_loops(2);
 
         const double max_back_win = rps.ins.p99 + 3.0 * rps.ins.sigma;
         const double max_fwd_win = rps.ins.p99 + 2.5 * rps.ins.sigma;
@@ -1726,7 +2335,7 @@ public:
                         for (int b = 0; b < PeEdgeStats::NB; ++b) {
                             uint32_t cnt = pst.hist[static_cast<size_t>(b)];
                             if (cnt == 0u) continue;
-                            double est_span = (static_cast<double>(b) + 0.5) * static_cast<double>(PeEdgeStats::BW) + mid_dist;
+                            double est_span = (static_cast<double>(b) + 0.5) * static_cast<double>(pe_bw) + mid_dist;
                             float w = rps.ins.weight(est_span);
                             if (w > 0.0f) {
                                 pair_w += static_cast<double>(cnt) * static_cast<double>(w);
@@ -1760,18 +2369,25 @@ public:
                 cross_evs[ci] = cev;
             }
 
+            bool have_best_c = false;
             size_t best_i = 0;
+            size_t second_i = SIZE_MAX;
             double best_s = 0.0, second_s = 0.0;
             for (size_t ci = 0; ci < nc; ++ci) {
                 if (scores[ci] > best_s) {
-                    second_s = best_s;
+                    if (have_best_c) {
+                        second_s = best_s;
+                        second_i = best_i;
+                    }
                     best_s = scores[ci];
                     best_i = ci;
-                } else if (scores[ci] > second_s) {
+                    have_best_c = true;
+                } else if (have_best_c && ci != best_i && scores[ci] > second_s) {
                     second_s = scores[ci];
+                    second_i = ci;
                 }
             }
-            if (best_s <= 0.0) return OrientNode{UINT32_MAX, 0};
+            if (!have_best_c || best_s <= 0.0) return OrientNode{UINT32_MAX, 0};
 
             double local_cov = std::min(anchor_cov, cand_covs[best_i] > 0.0 ? cand_covs[best_i] : anchor_cov);
             double eff_frac = std::clamp(
@@ -1780,11 +2396,25 @@ public:
                 1.0
             );
             double min_sup = std::clamp(0.05 * local_cov * eff_frac, 3.0, 12.0);
-            // Compare integer in-range pair/threading count against min_sup; use likelihood score for SNR ratio
-            if (cross_evs[best_i] < static_cast<int>(std::ceil(min_sup)) || best_s < 3.0 * second_s || cross_evs[best_i] < 2) {
+            const int best_ev = cross_evs[best_i];
+            const int sec_ev = (second_i != SIZE_MAX) ? cross_evs[second_i] : 0;
+            // Compare integer in-range pair/threading count against min_sup.
+            // For high-support branches (>= 12 independent events), supplement the 3.0x ratio gate
+            // with a one-tailed binomial z-test (H0: p = 0.5) on both raw event counts and likelihood scores
+            // to avoid breaking genuine high-depth phage branches (e.g. 180 vs 65, z = 7.35).
+            const double z_ev = (best_ev + sec_ev > 0)
+                ? (static_cast<double>(best_ev - sec_ev) / std::sqrt(static_cast<double>(best_ev + sec_ev)))
+                : 0.0;
+            const double z_s = (best_s + second_s > 0.0)
+                ? ((best_s - second_s) / std::sqrt(best_s + second_s))
+                : 0.0;
+            const bool snr_ok = (second_s <= 0.0) ||
+                                (best_s >= 3.0 * second_s) ||
+                                (best_ev >= 12 && z_ev >= 3.0 && z_s >= 3.0 && best_s >= 1.8 * second_s);
+            if (best_ev < static_cast<int>(std::ceil(min_sup)) || !snr_ok || best_ev < 2) {
                 return OrientNode{UINT32_MAX, 0};
             }
-            out_cross_ev = cross_evs[best_i];
+            out_cross_ev = best_ev;
             if (curr_is_rep) {
                 int& sp_slot = repeat_support_pairs[curr.u];
                 if (out_cross_ev > sp_slot) sp_slot = out_cross_ev;
@@ -1889,8 +2519,9 @@ public:
                 uint64_t nk = pkey(nxt);
                 int vc = visit_cnt[nk];
                 // Allow directed inverted repeats (R and rc(R)) freely; cap tandem self-loops at < 4 copies
-                // Allow repeat nodes up to 3 visits along one path (needed for 2-copy circular genomes: A->R->B->R)
-                int max_v = (nxt == curr) ? 3 : (is_repeat_node(nxt.u) ? 4 : 2);
+                // Drive repeat visit budget from the solved integer copy-number flow
+                int r_cap = (nxt.u < int_copy.size()) ? std::max(2, int_copy[nxt.u] + 1) : 4;
+                int max_v = (nxt == curr) ? std::max(3, r_cap) : (is_repeat_node(nxt.u) ? r_cap : 2);
                 if (vc >= max_v) {
                     while (P.size() > 1u && is_repeat_node(P.back().u)) {
                         P.pop_back();
@@ -2070,7 +2701,8 @@ public:
                 if (!is_repeat_node(nd.u)) {
                     if (++nr_cnt[nd.u] >= 2) return false;
                 } else {
-                    if (++rep_cnt[pkey(nd)] > 4) return false;
+                    int r_cap = (nd.u < int_copy.size()) ? std::max(3, int_copy[nd.u] + 1) : 4;
+                    if (++rep_cnt[pkey(nd)] > r_cap) return false;
                 }
                 return true;
             };
@@ -2275,15 +2907,18 @@ public:
             if (is_res) n_res_init++;
             int sup = 0;
             auto it_sp = repeat_support_pairs.find(ir.u);
-            if (it_sp != repeat_support_pairs.end()) sup = it_sp->second;
-            // Fallback: count exact 3-node spanning subpaths through this repeat
-            if (sup == 0) {
+            if (it_sp != repeat_support_pairs.end()) {
+                sup = it_sp->second;
+            } else if (is_res) {
+                // Only fall back to dominant single-path 3-node read threading on resolved repeats;
+                // never report conflicting bidirectional sub3 traffic as single-path support on unresolved nodes.
+                uint32_t best_sub3 = 0u;
                 for (const auto& kv : sub3) {
-                    if (static_cast<uint32_t>(kv.first.b >> 1) == ir.u) {
-                        sup += static_cast<int>(kv.second);
+                    if (static_cast<uint32_t>(kv.first.b >> 1) == ir.u && kv.second > best_sub3) {
+                        best_sub3 = kv.second;
                     }
                 }
-                sup /= 2; // undo forward+RC double counting
+                sup = static_cast<int>(best_sub3);
             }
             total_span_pairs += sup;
             RepeatNodeReport nd;
@@ -2388,6 +3023,7 @@ inline size_t verify_and_close_circular_contigs(
         size_t uidx = 0;
         size_t ovlp = 0;       // >= 15 for long self-overlap path; 0 for Stage 2 ML over [0, 14]
         size_t jslot = NO_JSLOT;
+        bool ov_shared_other = false;
         std::string head_win;
         std::string tail_win;
         std::string jseq;
@@ -2397,8 +3033,13 @@ inline size_t verify_and_close_circular_contigs(
     size_t long_ov_cnt = 0u;
     size_t short_cand_cnt = 0u;
     const size_t min_long_ov = 15u;
-    const size_t max_ov_cap = 1000u;
-    const size_t win_len = static_cast<size_t>(std::clamp(ins.mu + 2.0 * ins.sigma, 400.0, 1200.0));
+    const size_t max_ov_cap = 3000u;
+    const size_t win_len = std::clamp<size_t>(
+        static_cast<size_t>(std::ceil(ins.p99 + 2.5 * ins.sigma)), 1200u, 8000u
+    );
+    const int64_t max_circ_span = std::max<int64_t>(
+        2000, static_cast<int64_t>(std::ceil(ins.p99 + 4.0 * ins.sigma))
+    );
     (void)k;
 
     for (size_t i = 0; i < unitigs.size(); ++i) {
@@ -2446,22 +3087,76 @@ inline size_t verify_and_close_circular_contigs(
         } else {
             jslot = short_cand_cnt++;
         }
-        cands.push_back({i, long_ov, jslot, std::move(head_win), std::move(tail_win), std::move(jseq), j_break});
+        cands.push_back({i, long_ov, jslot, false, std::move(head_win), std::move(tail_win), std::move(jseq), j_break});
     }
     if (cands.empty()) return 0;
 
-    // Build light 25-mer index over candidate head/tail windows (excluding >=15 bp overlap region on tail_win)
+    // Detect whether a >=25 bp terminal self-overlap is also present in any other active contig
+    // (e.g. a chromosomal segment flanked by two copies of a shared repeat such as IS elements).
     constexpr int CK = 25;
     KmerCodec<uint64_t> codec(CK);
+    if (long_ov_cnt > 0u && unitigs.size() > 1u) {
+        FlatRobinHoodMap<uint64_t, uint32_t> ov_kmer_owner(4096, 0.72f);
+        for (size_t ci = 0; ci < cands.size(); ++ci) {
+            const auto& cc = cands[ci];
+            if (cc.ovlp < static_cast<size_t>(CK)) continue;
+            const std::string& s = cc.head_win;
+            size_t lim = std::min(cc.ovlp, s.size());
+            size_t max_p = lim - static_cast<size_t>(CK);
+            size_t step = std::max<size_t>(1u, max_p / 8u);
+            for (size_t p = 0; p <= max_p; p += step) {
+                uint64_t km = 0;
+                if (!codec.encode(s, p, km)) continue;
+                uint64_t rc = codec.rev_comp(km);
+                uint64_t ck = (km < rc) ? km : rc;
+                const uint32_t* prev = ov_kmer_owner.find(ck);
+                if (!prev) {
+                    ov_kmer_owner.set(ck, static_cast<uint32_t>(ci));
+                } else if (*prev != static_cast<uint32_t>(ci)) {
+                    cands[*prev].ov_shared_other = true;
+                    cands[ci].ov_shared_other = true;
+                }
+            }
+        }
+        if (ov_kmer_owner.size() > 0u) {
+            std::vector<uint32_t> cand_of_uidx(unitigs.size(), std::numeric_limits<uint32_t>::max());
+            for (size_t ci = 0; ci < cands.size(); ++ci) cand_of_uidx[cands[ci].uidx] = static_cast<uint32_t>(ci);
+            for (size_t ui = 0; ui < unitigs.size(); ++ui) {
+                const auto& u = unitigs[ui];
+                if (!u.active || u.seq.size() < static_cast<size_t>(CK)) continue;
+                uint32_t self_ci = cand_of_uidx[ui];
+                uint64_t curr = 0;
+                int valid = 0;
+                for (size_t i = 0; i < u.seq.size(); ++i) {
+                    uint8_t b = char_to_2bit(u.seq[i]);
+                    if (b == 0xFF) { curr = 0; valid = 0; continue; }
+                    curr = codec.shift_left(curr, b);
+                    valid++;
+                    if (valid >= CK) {
+                        uint64_t rc = codec.rev_comp(curr);
+                        uint64_t ck = (curr < rc) ? curr : rc;
+                        const uint32_t* owner = ov_kmer_owner.find(ck);
+                        if (owner && *owner != self_ci) {
+                            cands[*owner].ov_shared_other = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build light 25-mer index over candidate head/tail windows (excluding >=15 bp overlap region on tail_win,
+    // and excluding head[0..ovlp) only when ovlp is shared with other contigs).
     struct WinLoc { uint32_t cidx; uint32_t pos; uint8_t is_tail; uint8_t is_rc; };
     FlatRobinHoodMap<uint64_t, WinLoc> widx(4096, 0.72f);
     widx.reserve(std::min<size_t>(cands.size() * 2500u, 2000000u));
 
-    auto index_win = [&](uint32_t ci, const std::string& w, uint8_t is_tail, size_t max_len) {
+    auto index_win = [&](uint32_t ci, const std::string& w, uint8_t is_tail, size_t start_off, size_t max_len) {
         size_t lim = std::min(w.size(), max_len);
+        if (start_off >= lim) return;
         uint64_t curr = 0;
         int valid = 0;
-        for (size_t i = 0; i < lim; ++i) {
+        for (size_t i = start_off; i < lim; ++i) {
             uint8_t b = char_to_2bit(w[i]);
             if (b == 0xFF) { curr = 0; valid = 0; continue; }
             curr = codec.shift_left(curr, b);
@@ -2476,11 +3171,15 @@ inline size_t verify_and_close_circular_contigs(
         }
     };
     for (size_t ci = 0; ci < cands.size(); ++ci) {
-        size_t tail_non_ov = (cands[ci].tail_win.size() > cands[ci].ovlp)
-            ? (cands[ci].tail_win.size() - cands[ci].ovlp)
+        const size_t ov = cands[ci].ovlp;
+        size_t tail_non_ov = (cands[ci].tail_win.size() > ov)
+            ? (cands[ci].tail_win.size() - ov)
             : 0u;
-        index_win(static_cast<uint32_t>(ci), cands[ci].head_win, 0u, cands[ci].head_win.size());
-        index_win(static_cast<uint32_t>(ci), cands[ci].tail_win, 1u, tail_non_ov);
+        size_t head_start = (ov >= min_long_ov && cands[ci].ov_shared_other)
+            ? std::min(ov, cands[ci].head_win.size())
+            : 0u;
+        index_win(static_cast<uint32_t>(ci), cands[ci].head_win, 0u, head_start, cands[ci].head_win.size());
+        index_win(static_cast<uint32_t>(ci), cands[ci].tail_win, 1u, 0u, tail_non_ov);
     }
 
     // Build junction 25-mer seed index ONLY for long_ov >= 15 candidates to avoid bloating fragmented metagenomes
@@ -2558,7 +3257,10 @@ inline size_t verify_and_close_circular_contigs(
 
     const int n_threads = std::max(1, threads);
     std::vector<std::vector<std::vector<int64_t>>> t_spans(static_cast<size_t>(n_threads), std::vector<std::vector<int64_t>>(cands.size()));
+    std::vector<std::vector<std::vector<int64_t>>> t_uniq_spans(static_cast<size_t>(n_threads), std::vector<std::vector<int64_t>>(cands.size()));
     std::vector<std::vector<size_t>> t_direct(static_cast<size_t>(n_threads), std::vector<size_t>(cands.size(), 0u));
+    std::vector<std::vector<size_t>> t_full_span(static_cast<size_t>(n_threads), std::vector<size_t>(cands.size(), 0u));
+    std::vector<std::vector<size_t>> t_ext_fork(static_cast<size_t>(n_threads), std::vector<size_t>(cands.size(), 0u));
     // Compact per-thread junction candidate read buffers exclusively for long_ov == 0 contigs
     static constexpr size_t MAX_JREADS_PER_CONTIG = 400u;
     const size_t per_thread_jr_cap = std::min<size_t>(
@@ -2620,19 +3322,45 @@ inline size_t verify_and_close_circular_contigs(
             size_t ur_st = static_cast<size_t>(r_st);
             size_t ur_en = ur_st + sv.size();
             if (ur_en > cc.jseq.size()) continue;
-            if (ur_st + 20u > jb || ur_en < jb + 20u) continue;
+            if (ur_st + 20u > jb || ur_en < jb + 20u) {
+                // Detect divergent external flank reads entering/leaving the self-overlap region
+                // (proves the terminal overlap is a multi-copy direct repeat, e.g. chromosomal IS flanks).
+                if (cc.ovlp >= min_long_ov && ur_st + 20u <= jb && ur_en >= jb - cc.ovlp + 20u) {
+                    int mm_ext = 0;
+                    if (fwd) {
+                        for (size_t i = 0; i < sv.size(); ++i) {
+                            if (sv[i] != cc.jseq[ur_st + i]) mm_ext++;
+                        }
+                    } else {
+                        for (size_t i = 0; i < sv.size(); ++i) {
+                            if (BidirectedUnitigGraph::comp_base_char(sv[sv.size() - 1u - i]) != cc.jseq[ur_st + i]) mm_ext++;
+                        }
+                    }
+                    if (mm_ext >= 6) {
+                        t_ext_fork[static_cast<size_t>(tid)][ci]++;
+                        if (seen_n < seen_ci.size()) seen_ci[seen_n++] = ci;
+                    }
+                }
+                continue;
+            }
             int mm = 0;
             if (fwd) {
                 for (size_t i = 0; i < sv.size(); ++i) {
-                    if (sv[i] != cc.jseq[ur_st + i] && ++mm > 1) break;
+                    if (sv[i] != cc.jseq[ur_st + i]) mm++;
                 }
             } else {
                 for (size_t i = 0; i < sv.size(); ++i) {
-                    if (BidirectedUnitigGraph::comp_base_char(sv[sv.size() - 1u - i]) != cc.jseq[ur_st + i] && ++mm > 1) break;
+                    if (BidirectedUnitigGraph::comp_base_char(sv[sv.size() - 1u - i]) != cc.jseq[ur_st + i]) mm++;
                 }
             }
             if (mm <= 1) {
                 t_direct[static_cast<size_t>(tid)][ci]++;
+                if (ur_st + cc.ovlp + 20u <= jb) {
+                    t_full_span[static_cast<size_t>(tid)][ci]++;
+                }
+                if (seen_n < seen_ci.size()) seen_ci[seen_n++] = ci;
+            } else if (mm >= 6 && cc.ovlp >= min_long_ov) {
+                t_ext_fork[static_cast<size_t>(tid)][ci]++;
                 if (seen_n < seen_ci.size()) seen_ci[seen_n++] = ci;
             }
         }
@@ -2650,14 +3378,43 @@ inline size_t verify_and_close_circular_contigs(
         if (ok2 && short_cand_cnt > 0u) maybe_collect_jread(s2, l2, f2, st2, en2, tid);
         if (!ok1 || !ok2) return;
         if (l1.cidx != l2.cidx || l1.is_tail == l2.is_tail) return;
+        auto matches_unique_flank = [&](std::string_view sv, bool is_tail, bool fwd, int64_t r_st, const CandCirc& cand) -> bool {
+            const std::string& w = is_tail ? cand.tail_win : cand.head_win;
+            const int64_t uniq_lo = is_tail ? 0 : static_cast<int64_t>(cand.ovlp);
+            const int64_t uniq_hi = is_tail ? (static_cast<int64_t>(w.size()) - static_cast<int64_t>(cand.ovlp)) : static_cast<int64_t>(w.size());
+            const int64_t ov_lo = std::max(r_st, uniq_lo);
+            const int64_t ov_hi = std::min(r_st + static_cast<int64_t>(sv.size()), uniq_hi);
+            if (ov_hi - ov_lo < 25) return false;
+            int mm = 0;
+            for (int64_t wp = ov_lo; wp < ov_hi; ++wp) {
+                size_t si = static_cast<size_t>(wp - r_st);
+                char cb = fwd ? sv[si] : BidirectedUnitigGraph::comp_base_char(sv[sv.size() - 1u - si]);
+                if (cb != w[static_cast<size_t>(wp)] && ++mm > 1) return false;
+            }
+            return true;
+        };
+
         const auto& cc = cands[l1.cidx];
         // Outward FR: forward read on tail, reverse read on head (raw_span when cc.ovlp == 0)
+        // Separately track pairs verified to match >=25 bp of unique flank outside self-overlap on both ends.
         if (l1.is_tail && f1 && !l2.is_tail && !f2) {
             int64_t span = (static_cast<int64_t>(cc.tail_win.size()) - st1) + en2 - static_cast<int64_t>(cc.ovlp);
-            if (span >= 50 && span <= 2000) t_spans[static_cast<size_t>(tid)][l1.cidx].push_back(span);
+            if (span >= 50 && span <= max_circ_span) {
+                t_spans[static_cast<size_t>(tid)][l1.cidx].push_back(span);
+                if (cc.ovlp < min_long_ov ||
+                    (matches_unique_flank(s1, true, f1, st1, cc) && matches_unique_flank(s2, false, f2, st2, cc))) {
+                    t_uniq_spans[static_cast<size_t>(tid)][l1.cidx].push_back(span);
+                }
+            }
         } else if (l2.is_tail && f2 && !l1.is_tail && !f1) {
             int64_t span = (static_cast<int64_t>(cc.tail_win.size()) - st2) + en1 - static_cast<int64_t>(cc.ovlp);
-            if (span >= 50 && span <= 2000) t_spans[static_cast<size_t>(tid)][l1.cidx].push_back(span);
+            if (span >= 50 && span <= max_circ_span) {
+                t_spans[static_cast<size_t>(tid)][l1.cidx].push_back(span);
+                if (cc.ovlp < min_long_ov ||
+                    (matches_unique_flank(s2, true, f2, st2, cc) && matches_unique_flank(s1, false, f1, st1, cc))) {
+                    t_uniq_spans[static_cast<size_t>(tid)][l1.cidx].push_back(span);
+                }
+            }
         }
     };
 
@@ -2750,10 +3507,19 @@ inline size_t verify_and_close_circular_contigs(
         const auto& cc = cands[ci];
         std::vector<int64_t> all;
         size_t direct_span = 0u;
+        size_t ext_fork = 0u;
         for (int t = 0; t < n_threads; ++t) {
-            const auto& v = t_spans[static_cast<size_t>(t)][ci];
+            ext_fork += t_ext_fork[static_cast<size_t>(t)][ci];
+        }
+        const bool strict_repeat_guard = (cc.ovlp >= min_long_ov) && (cc.ov_shared_other || ext_fork >= 3u);
+        for (int t = 0; t < n_threads; ++t) {
+            const auto& v = strict_repeat_guard
+                ? t_uniq_spans[static_cast<size_t>(t)][ci]
+                : t_spans[static_cast<size_t>(t)][ci];
             all.insert(all.end(), v.begin(), v.end());
-            direct_span += t_direct[static_cast<size_t>(t)][ci];
+            direct_span += strict_repeat_guard
+                ? t_full_span[static_cast<size_t>(t)][ci]
+                : t_direct[static_cast<size_t>(t)][ci];
         }
         auto& u = unitigs[cc.uidx];
         size_t min_req = std::clamp(static_cast<size_t>(std::floor(0.05 * u.cov)), size_t(5), size_t(50));
@@ -2770,7 +3536,10 @@ inline size_t verify_and_close_circular_contigs(
 
         if (cc.ovlp >= min_long_ov) {
             bool pe_ok = (med >= ins.p01 - ins.sigma && med <= ins.p99 + ins.sigma);
-            if (pe_ok || direct_span >= 5u) {
+            // Short terminal self-overlaps (< 60 bp) risk microhomology false-positive closure;
+            // require direct junction-spanning reads rather than broad PE insert range alone.
+            bool close_ok = (cc.ovlp >= 60u) ? (pe_ok || direct_span >= 5u) : (pe_ok && direct_span >= 3u);
+            if (close_ok) {
                 u.seq.resize(u.seq.size() - cc.ovlp);
                 u.is_circular = true;
                 closed++;
@@ -2825,6 +3594,411 @@ inline size_t verify_and_close_circular_contigs(
         }
     }
     return closed;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Optional N-gap PE scaffolding across unresolvable repeats or coverage gaps
+// ---------------------------------------------------------------------------
+struct GapScaffoldReport {
+    size_t joins = 0;
+    size_t total_n_bases = 0;
+    size_t contigs_before = 0;
+    size_t scaffolds_after = 0;
+};
+
+inline GapScaffoldReport scaffold_contigs_with_pe_gaps(
+    const std::vector<Unitig>& contigs,
+    const ReadPairPool* pool,
+    const std::string& fq1,
+    const std::string& fq2,
+    size_t max_pairs,
+    int threads,
+    const InsertDist& ins,
+    const std::string& mode,
+    std::vector<Unitig>& out_scaffolds
+) {
+    GapScaffoldReport rep;
+    rep.contigs_before = contigs.size();
+    out_scaffolds.clear();
+    out_scaffolds.reserve(contigs.size());
+    if (contigs.empty()) return rep;
+
+    const bool use_pool = (pool != nullptr && pool->loaded && pool->has_r2 && pool->pair_count() > 0);
+    const bool has_r2 = use_pool || (!fq2.empty() && fq2 != "-");
+    if (!has_r2) {
+        out_scaffolds = contigs;
+        rep.scaffolds_after = out_scaffolds.size();
+        return rep;
+    }
+
+    const bool is_meta = (mode == "metagenome" || mode == "meta");
+    const double cov_lo = is_meta ? 0.50 : 0.33;
+    const double cov_hi = is_meta ? 2.00 : 3.00;
+    constexpr size_t MIN_SCAF_CONTIG = 500u;
+    constexpr int SK = 25;
+    const size_t win_len = std::clamp<size_t>(
+        static_cast<size_t>(std::ceil(ins.p99 + 2.5 * ins.sigma)), 1000u, 8000u
+    );
+    const double max_gap_cap = std::max(2000.0, ins.p99);
+    const double min_gap_cap = -std::max(200.0, 2.0 * ins.sigma);
+    const double max_mad = std::max(150.0, 2.0 * ins.sigma);
+
+    // Select eligible linear contigs (>= 500 bp); pass circular & short contigs straight through
+    std::vector<size_t> elig;
+    std::vector<uint8_t> is_elig(contigs.size(), 0u);
+    for (size_t i = 0; i < contigs.size(); ++i) {
+        if (contigs[i].active && !contigs[i].is_circular && contigs[i].seq.size() >= MIN_SCAF_CONTIG) {
+            is_elig[i] = 1u;
+            elig.push_back(i);
+        }
+    }
+    if (elig.size() < 2u) {
+        out_scaffolds = contigs;
+        rep.scaffolds_after = out_scaffolds.size();
+        return rep;
+    }
+
+    // Build unique 25-mer end index (head & tail windows of eligible contigs)
+    KmerCodec<uint64_t> codec(SK);
+    struct EndSeed {
+        uint32_t eidx = 0;
+        uint32_t pos = 0;
+        uint8_t is_tail = 0;
+        uint8_t is_rc = 0;
+    };
+    static constexpr uint32_t DUP_MARK = UINT32_MAX;
+    FlatRobinHoodMap<uint64_t, EndSeed> eidx_map(8192, 0.72f);
+    std::vector<size_t> win_sz(elig.size(), 0u);
+
+    auto index_win = [&](uint32_t ei, const std::string& s, size_t off, size_t len, uint8_t is_tail) {
+        if (len < static_cast<size_t>(SK)) return;
+        uint64_t curr = 0;
+        int valid = 0;
+        for (size_t i = 0; i < len; ++i) {
+            uint8_t b = char_to_2bit(s[off + i]);
+            if (b == 0xFF) { curr = 0; valid = 0; continue; }
+            curr = codec.shift_left(curr, b);
+            valid++;
+            if (valid >= SK) {
+                uint64_t rc = codec.rev_comp(curr);
+                uint64_t ck = (curr < rc) ? curr : rc;
+                uint8_t irc = (curr < rc) ? 0u : 1u;
+                uint32_t p = static_cast<uint32_t>(i + 1u - static_cast<size_t>(SK));
+                EndSeed* ptr = eidx_map.find(ck);
+                if (!ptr) eidx_map.set(ck, EndSeed{ei, p, is_tail, irc});
+                else ptr->eidx = DUP_MARK;
+            }
+        }
+    };
+    for (uint32_t ei = 0; ei < static_cast<uint32_t>(elig.size()); ++ei) {
+        const std::string& s = contigs[elig[ei]].seq;
+        size_t w = std::min(s.size(), win_len);
+        win_sz[ei] = w;
+        if (w * 2u <= s.size()) {
+            index_win(ei, s, 0u, w, 0u);
+            index_win(ei, s, s.size() - w, w, 1u);
+        } else {
+            // Contig shorter than 2*win_len: index full sequence once with nearest-end tag per seed
+            size_t mid = s.size() / 2u;
+            uint64_t curr = 0;
+            int valid = 0;
+            for (size_t i = 0; i < s.size(); ++i) {
+                uint8_t b = char_to_2bit(s[i]);
+                if (b == 0xFF) { curr = 0; valid = 0; continue; }
+                curr = codec.shift_left(curr, b);
+                valid++;
+                if (valid >= SK) {
+                    size_t p = i + 1u - static_cast<size_t>(SK);
+                    uint8_t is_tail = (p >= mid) ? 1u : 0u;
+                    uint32_t loc_p = is_tail ? static_cast<uint32_t>(p - (s.size() - w)) : static_cast<uint32_t>(p);
+                    uint64_t rc = codec.rev_comp(curr);
+                    uint64_t ck = (curr < rc) ? curr : rc;
+                    uint8_t irc = (curr < rc) ? 0u : 1u;
+                    EndSeed* ptr = eidx_map.find(ck);
+                    if (!ptr) eidx_map.set(ck, EndSeed{ei, loc_p, is_tail, irc});
+                    else ptr->eidx = DUP_MARK;
+                }
+            }
+        }
+    }
+
+    auto map_end = [&](std::string_view sv, uint32_t& out_ei, bool& out_fwd, double& out_dist_to_end) -> bool {
+        if (sv.size() < static_cast<size_t>(SK) + 8u) return false;
+        struct Vote { uint32_t ei; uint8_t fwd; uint8_t is_tail; int64_t r_st; int hits; };
+        Vote vs[4]{};
+        size_t nv = 0u;
+        const size_t max_p = sv.size() - static_cast<size_t>(SK);
+        const size_t step = (max_p > 0u) ? std::max<size_t>(1u, max_p / 7u) : 1u;
+        auto probe = [&](size_t p) {
+            uint64_t km = 0;
+            if (!codec.encode(sv, p, km)) return;
+            uint64_t rc = codec.rev_comp(km);
+            uint64_t ck = (km < rc) ? km : rc;
+            uint8_t r_rc = (km < rc) ? 0u : 1u;
+            const EndSeed* sp = eidx_map.find(ck);
+            if (!sp || sp->eidx == DUP_MARK) return;
+            bool fwd = (r_rc == sp->is_rc);
+            int64_t r_st = fwd
+                ? (static_cast<int64_t>(sp->pos) - static_cast<int64_t>(p))
+                : (static_cast<int64_t>(sp->pos + static_cast<uint32_t>(SK) + p) - static_cast<int64_t>(sv.size()));
+            for (size_t i = 0; i < nv; ++i) {
+                if (vs[i].ei == sp->eidx && vs[i].fwd == (fwd ? 1u : 0u) && vs[i].is_tail == sp->is_tail && vs[i].r_st == r_st) {
+                    vs[i].hits++;
+                    return;
+                }
+            }
+            if (nv < 4u) vs[nv++] = Vote{sp->eidx, static_cast<uint8_t>(fwd ? 1u : 0u), sp->is_tail, r_st, 1};
+        };
+        for (size_t p = 0; p <= max_p; p += step) probe(p);
+        if (max_p > 0u && (max_p % step) != 0u) probe(max_p);
+        if (nv != 1u || vs[0].hits < 2) return false;
+        const auto& v = vs[0];
+        const std::string& cseq = contigs[elig[v.ei]].seq;
+        const size_t w = win_sz[v.ei];
+        const int64_t c_off = v.is_tail ? static_cast<int64_t>(cseq.size() - w) : 0;
+        const int64_t g_st = c_off + v.r_st;
+        if (g_st < 0 || static_cast<size_t>(g_st) + sv.size() > cseq.size()) return false;
+        int mm = 0;
+        bool fwd = (v.fwd != 0u);
+        for (size_t i = 0; i < sv.size(); ++i) {
+            char rb = fwd ? sv[i] : BidirectedUnitigGraph::comp_base_char(sv[sv.size() - 1u - i]);
+            if (rb != cseq[static_cast<size_t>(g_st) + i] && ++mm > 1) return false;
+        }
+        out_ei = v.ei;
+        out_fwd = fwd;
+        // Outward distance from read's 5' end to the contig exit end it faces
+        out_dist_to_end = fwd
+            ? static_cast<double>(cseq.size() - static_cast<size_t>(g_st))
+            : static_cast<double>(static_cast<size_t>(g_st) + sv.size());
+        return true;
+    };
+
+    const int n_threads = std::max(1, threads);
+    auto okey = [](uint32_t ei, uint8_t dir) noexcept -> uint64_t {
+        return (static_cast<uint64_t>(ei) << 1) | static_cast<uint64_t>(dir);
+    };
+    auto make_lkey = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+        return (a << 32) | b;
+    };
+    std::vector<std::unordered_map<uint64_t, std::vector<double>>> t_gaps(static_cast<size_t>(n_threads));
+
+    auto record_pair = [&](std::string_view s1, std::string_view s2, int tid) {
+        uint32_t e1 = 0, e2 = 0;
+        bool f1 = true, f2 = true;
+        double d1 = 0.0, d2 = 0.0;
+        if (!map_end(s1, e1, f1, d1) || !map_end(s2, e2, f2, d2)) return;
+        if (e1 == e2) return;
+        // Orient read1 facing outward (dir1 = f1 ? 0 : 1) and rc(read2) entering B (dir2 = f2 ? 1 : 0)
+        uint8_t dir1 = f1 ? 0u : 1u;
+        uint8_t dir2 = f2 ? 1u : 0u;
+        double gap = ins.mu - (d1 + d2);
+        if (gap < min_gap_cap || gap > max_gap_cap) return;
+        auto& mp = t_gaps[static_cast<size_t>(tid)];
+        uint64_t k1 = okey(e1, dir1);
+        uint64_t k2 = okey(e2, dir2);
+        uint64_t k1r = okey(e1, dir1 ^ 1u);
+        uint64_t k2r = okey(e2, dir2 ^ 1u);
+        mp[make_lkey(k1, k2)].push_back(gap);
+        mp[make_lkey(k2r, k1r)].push_back(gap);
+    };
+
+    if (use_pool) {
+        const size_t np = pool->pair_count();
+        #pragma omp parallel num_threads(n_threads)
+        {
+            int tid = omp_get_thread_num();
+            std::string b1, b2;
+            #pragma omp for schedule(static, 1024)
+            for (size_t i = 0; i < np; ++i) {
+                pool->decode_r1_into(i, b1);
+                pool->decode_r2_into(i, b2);
+                record_pair(b1, b2, tid);
+            }
+        }
+    } else {
+        FastqFileReader r1(fq1), r2(fq2);
+        std::string s1, s2;
+        size_t cnt = 0;
+        while (r1.is_open() && r2.is_open()) {
+            if (max_pairs > 0 && cnt >= max_pairs) break;
+            if (!r1.next_seq(s1) || !r2.next_seq(s2)) break;
+            record_pair(s1, s2, 0);
+            cnt++;
+        }
+    }
+
+    // Aggregate directed links
+    std::unordered_map<uint64_t, std::vector<double>> all_gaps;
+    for (auto& mp : t_gaps) {
+        for (auto& kv : mp) {
+            auto& dst = all_gaps[kv.first];
+            dst.insert(dst.end(), kv.second.begin(), kv.second.end());
+        }
+    }
+
+    struct ScafLink {
+        uint64_t src = 0;
+        uint64_t dst = 0;
+        size_t support = 0;
+        double med_gap = 0.0;
+    };
+    std::unordered_map<uint64_t, std::vector<ScafLink>> out_links;
+    for (auto& kv : all_gaps) {
+        uint64_t src = kv.first >> 32;
+        uint64_t dst = kv.first & 0xFFFFFFFFULL;
+        uint32_t e_a = static_cast<uint32_t>(src >> 1);
+        uint32_t e_b = static_cast<uint32_t>(dst >> 1);
+        auto& gv = kv.second;
+        double cov_a = contigs[elig[e_a]].cov;
+        double cov_b = contigs[elig[e_b]].cov;
+        if (cov_a > 0.0 && cov_b > 0.0) {
+            double r = cov_a / cov_b;
+            if (r < cov_lo || r > cov_hi) continue;
+        }
+        size_t min_sup = static_cast<size_t>(std::clamp(
+            static_cast<int>(std::ceil(0.08 * std::min(cov_a, cov_b))), 5, 15
+        ));
+        if (gv.size() < min_sup) continue;
+        std::sort(gv.begin(), gv.end());
+        double med = gv[gv.size() / 2u];
+        std::vector<double> devs;
+        devs.reserve(gv.size());
+        for (double x : gv) devs.push_back(std::fabs(x - med));
+        std::sort(devs.begin(), devs.end());
+        double mad = devs[devs.size() / 2u];
+        if (mad > max_mad) continue;
+        out_links[src].push_back(ScafLink{src, dst, gv.size(), med});
+    }
+
+    // Keep only reciprocal unique best links (best >= 3 * second on both ends)
+    auto find_unique_best = [&](uint64_t node, uint64_t& out_dst, ScafLink& out_lk) -> bool {
+        auto it = out_links.find(node);
+        if (it == out_links.end() || it->second.empty()) return false;
+        const auto& v = it->second;
+        size_t best_i = 0, best_s = 0, sec_s = 0;
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (v[i].support > best_s) { sec_s = best_s; best_s = v[i].support; best_i = i; }
+            else if (v[i].support > sec_s) { sec_s = v[i].support; }
+        }
+        if (best_s < 3u * sec_s) return false;
+        out_dst = v[best_i].dst;
+        out_lk = v[best_i];
+        return true;
+    };
+
+    std::vector<ScafLink> recip;
+    for (const auto& kv : out_links) {
+        uint64_t src = kv.first;
+        uint64_t dst = 0, back_dst = 0;
+        ScafLink lk{}, blk{};
+        if (!find_unique_best(src, dst, lk)) continue;
+        if (!find_unique_best(dst ^ 1ULL, back_dst, blk)) continue;
+        if (back_dst != (src ^ 1ULL)) continue;
+        if (src < (dst ^ 1ULL)) recip.push_back(lk);
+    }
+    std::sort(recip.begin(), recip.end(), [](const ScafLink& a, const ScafLink& b) {
+        if (a.support != b.support) return a.support > b.support;
+        return a.src < b.src;
+    });
+
+    // Acyclic chain linking using union-find on eligible contig indices
+    const size_t ne = elig.size();
+    std::vector<uint32_t> uf(ne);
+    for (size_t i = 0; i < ne; ++i) uf[i] = static_cast<uint32_t>(i);
+    std::function<uint32_t(uint32_t)> find_uf = [&](uint32_t x) -> uint32_t {
+        while (uf[x] != x) { uf[x] = uf[uf[x]]; x = uf[x]; }
+        return x;
+    };
+
+    std::unordered_map<uint64_t, std::pair<uint64_t, double>> next_edge;
+    std::unordered_map<uint64_t, std::pair<uint64_t, double>> prev_edge;
+    for (const auto& lk : recip) {
+        if (next_edge.count(lk.src) || prev_edge.count(lk.dst)) continue;
+        if (prev_edge.count(lk.src ^ 1ULL) || next_edge.count(lk.dst ^ 1ULL)) continue;
+        uint32_t ea = static_cast<uint32_t>(lk.src >> 1);
+        uint32_t eb = static_cast<uint32_t>(lk.dst >> 1);
+        uint32_t ra = find_uf(ea), rb = find_uf(eb);
+        if (ra == rb) continue;
+        uf[ra] = rb;
+        next_edge[lk.src] = {lk.dst, lk.med_gap};
+        prev_edge[lk.dst] = {lk.src, lk.med_gap};
+        next_edge[lk.dst ^ 1ULL] = {lk.src ^ 1ULL, lk.med_gap};
+        prev_edge[lk.src ^ 1ULL] = {lk.dst ^ 1ULL, lk.med_gap};
+        rep.joins++;
+    }
+
+    auto orient_contig = [&](uint32_t ei, uint8_t dir) -> std::string {
+        const std::string& s = contigs[elig[ei]].seq;
+        return (dir == 0u) ? s : rev_comp_str(s);
+    };
+
+    std::vector<uint8_t> emitted(ne, 0u);
+    for (uint32_t ei = 0; ei < static_cast<uint32_t>(ne); ++ei) {
+        if (emitted[ei]) continue;
+        // Pick start end with no predecessor (try dir=0 then dir=1)
+        uint64_t cur = okey(ei, 0u);
+        if (prev_edge.count(cur)) {
+            uint64_t alt = okey(ei, 1u);
+            if (!prev_edge.count(alt)) cur = alt;
+            else continue; // interior node; will be emitted from its chain head
+        }
+        std::string seq = orient_contig(static_cast<uint32_t>(cur >> 1), static_cast<uint8_t>(cur & 1ULL));
+        double wsum = static_cast<double>(seq.size());
+        double cwsum = contigs[elig[cur >> 1]].cov * wsum;
+        emitted[cur >> 1] = 1u;
+
+        while (true) {
+            auto it = next_edge.find(cur);
+            if (it == next_edge.end()) break;
+            uint64_t nxt = it->second.first;
+            double mgap = it->second.second;
+            uint32_t n_ei = static_cast<uint32_t>(nxt >> 1);
+            if (emitted[n_ei]) break;
+            std::string nseq = orient_contig(n_ei, static_cast<uint8_t>(nxt & 1ULL));
+            size_t ov = 0u;
+            if (mgap <= 10.0) {
+                size_t max_ov = std::min<size_t>({static_cast<size_t>(200), seq.size(), nseq.size()});
+                for (size_t cand = max_ov; cand >= 15u; --cand) {
+                    if (std::memcmp(seq.data() + seq.size() - cand, nseq.data(), cand) == 0) {
+                        ov = cand;
+                        break;
+                    }
+                }
+            }
+            if (ov >= 15u) {
+                seq.append(nseq.data() + ov, nseq.size() - ov);
+            } else {
+                size_t n_len = ins.estimated
+                    ? static_cast<size_t>(std::clamp(std::llround(mgap), 10LL, static_cast<long long>(max_gap_cap)))
+                    : 100u;
+                seq.append(n_len, 'N');
+                rep.total_n_bases += n_len;
+                seq.append(nseq);
+            }
+            double nw = static_cast<double>(nseq.size());
+            wsum += nw;
+            cwsum += contigs[elig[n_ei]].cov * nw;
+            emitted[n_ei] = 1u;
+            cur = nxt;
+        }
+        Unitig su;
+        su.id = static_cast<uint32_t>(out_scaffolds.size());
+        su.seq = std::move(seq);
+        su.cov = (wsum > 0.0) ? (cwsum / wsum) : contigs[elig[ei]].cov;
+        su.is_circular = false;
+        su.active = true;
+        out_scaffolds.push_back(std::move(su));
+    }
+
+    // Preserve all non-eligible (circular or short) contigs unchanged
+    for (size_t i = 0; i < contigs.size(); ++i) {
+        if (is_elig[i]) continue;
+        Unitig u = contigs[i];
+        u.id = static_cast<uint32_t>(out_scaffolds.size());
+        out_scaffolds.push_back(std::move(u));
+    }
+    rep.scaffolds_after = out_scaffolds.size();
+    return rep;
 }
 
 } // namespace ngcs_v2

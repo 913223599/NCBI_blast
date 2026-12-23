@@ -133,6 +133,8 @@ def main():
     p_asm.add_argument("--gold", default=None, help="Optional gold standard reference directory for auto-evaluation")
     p_asm.add_argument("--no-qc", action="store_true", help="Disable fastp quality control and process raw reads directly")
     p_asm.add_argument("--no-error-correction", action="store_true", help="Disable SPAdes BayesHammer read error correction")
+    p_asm.add_argument("--scaffold-gaps", action="store_true", help="Enable optional PE N-gap scaffolding (keeps gap-free contigs separately)")
+    p_asm.add_argument("--polypolish", action="store_true", help="Enable optional Polypolish-lite short-read polishing when minimap2 is available")
     p_asm.add_argument("--quiet", action="store_true", help="Suppress verbose logging")
     
     # Subcommand: evaluate
@@ -154,6 +156,8 @@ def main():
         max_backbone_reads = getattr(args, "max_backbone_reads", None)
         enable_qc = not getattr(args, "no_qc", False)
         enable_ec = not getattr(args, "no_error_correction", False)
+        scaffold_gaps = bool(getattr(args, "scaffold_gaps", False))
+        enable_polypolish = bool(getattr(args, "polypolish", False))
         min_identity = getattr(args, "min_containment_identity", None)
         min_contig_len = getattr(args, "min_contig_len", None)
         gold_target = getattr(args, "gold", None)
@@ -330,6 +334,8 @@ def main():
                 max_reads=max_reads,
                 enable_qc=enable_qc,
                 enable_error_correction=enable_ec,
+                enable_polypolish=enable_polypolish,
+                allow_gap_n=scaffold_gaps,
                 min_containment_identity=min_identity,
                 min_contig_len=min_contig_len,
                 verbose=verbose,

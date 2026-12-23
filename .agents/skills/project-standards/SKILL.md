@@ -15,6 +15,7 @@ description: >-
 - **静态与复杂度**：Ruff 圈复杂度 `C901 <= 25`；`pyrightconfig.ci.json` 与 `pyrightconfig.json` 均须 `0 errors`。
 - **依赖与复用**：第三方 Python 导入须同步至 `requirements.txt`（或 `requirements-optional.txt`）与 [dependency_manifest.py](../../../src/utils/dependency_manifest.py)；禁用手写静态字典绕过已有词典服务。
 - **可扩展 CSV 兼容**：读取业务 CSV（如 `16S鉴定结果.csv`）须按表头列名映射字段并兼容历史旧列自动补齐，禁硬编码列下标；写回须经同目录临时文件 + `os.replace` 原子写 `utf-8-sig`，重跑流水线时自动保留人工补充列。
+- **禁止调参修复**：算法缺陷与回归须从机制、数据结构或 Bug 根因修复，禁止针对单样本/评测集硬凑魔数、经验倍率或特例分支掩盖问题；自适应门控须基于实测分布统计量（如谱谷、MAD、泊松/二项检验、Lander-Waterman 期望覆盖）推导，并在多分布/跨样本下验证无回归。
 
 ## 2. 前端 (`src/web-next`) 与 Electron 契约
 - **模板与 A11y（`phase3UiAndA11y.test.ts` + `test_repo_hygiene.py`）**：非提交 `<button>` 显式 `type="button"`；原生 `<dialog>` 禁加 `role="dialog"` 或 `aria-modal`；禁原生 `alert`/`confirm`/`prompt`，统一用 `useConfirmDialog()`；回车提交须经 `shouldSubmitOnEnter(event)`（`src/utils/ime.ts`）过滤 IME 组字态。

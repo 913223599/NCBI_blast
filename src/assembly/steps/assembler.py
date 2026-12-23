@@ -30,6 +30,20 @@ from ..utils.path_resolver import (
 logger = logging.getLogger("Assembly.AssemblerStep")
 
 _VALID_MODES = frozenset({"isolate", "metagenome", "metagenome_deep", "unconstrained", "hybrid"})
+_SHORT_READ_TECHS = frozenset({
+    "ILLUMINA", "MGI", "BGI", "DNBSEQ", "ELEMENT", "IONTORRENT", "SHORT", "SHORT_READ", "SR", "NGS",
+})
+_LONG_READ_TECHS = frozenset({
+    "NANOPORE", "ONT", "PACBIO", "PACBIO_HIFI", "PACBIO_CLR", "HIFI", "CLR", "LONG", "LONG_READ", "LR", "TGS",
+})
+
+_CIRCULAR_NEG_RE = re.compile(
+    r"(?:^|[\s;|,])(?:circular\s*=\s*(?:false|no?|0)|non[_-]?circular|not[_-]?circular|un[_-]?circular|topology\s*=\s*linear|linear)(?=$|[\s;|,])"
+)
+_CIRCULAR_POS_RE = re.compile(
+    r"(?:^|[\s;|,])(?:circular\s*=\s*(?:true|yes?|1)|topology\s*=\s*circular|circular)(?=$|[\s;|,])"
+)
+_CIRCULAR_SUFFIX_RE = re.compile(r"(?<!non)(?<!not)(?<!un)_circular(?=$|[\s;|,])")
 
 _LONG_READ_BANNER_KEYS: Tuple[str, ...] = (
     "Scaffolding :",
@@ -40,11 +54,18 @@ _LONG_READ_BANNER_KEYS: Tuple[str, ...] = (
 
 # 表驱动进度遥测规则：(任意命中关键词元组, 进度百分比, 中文阶段描述)
 _HYBRID_PROGRESS_RULES: Tuple[Tuple[Tuple[str, ...], int, str], ...] = (
-    (("[NGCS PRODUCTION HYBRID ENGINE]", "NGCS Hybrid Engine v4", "[Phase 00a]", "Fastp Quality Control"), 20, "二代短读长质控与接头过滤 (fastp)..."),
-    (("Short-Read High-Fidelity Unitig Assembly", "NGCS COMPACT UNITIG", "[Phase 00b]", "Residual Eulerian"), 35, "二代短读长 0-Indel Unitig 图构建..."),
-    (("[Phase 01]", "[Phase 02]", "De Bruijn"), 50, "紧凑 Unitig 图化简与提取..."),
+    (("[NGCS PRODUCTION HYBRID ENGINE]", "NGCS Hybrid Engine v4", "[Phase 00a]", "Fastp Quality Control"), 10, "二代短读长质控与接头过滤 (fastp)..."),
+    (("[Stage] Loading reads",), 18, "载入二代测序读段到压缩内存池..."),
+    (("[Stage] Quality-aware read error correction", "[Stage] Read EC"), 20, "二代短读长质量感知纠错中..."),
+    (("[Stage] PE overlap read merging", "[Stage] PE merge", "[Stage] Loaded reads"), 22, "双端重叠配对合并完成，准备多阶 K-mer 建图..."),
+    (("Short-Read High-Fidelity Unitig Assembly", "NGCS COMPACT UNITIG", "[Phase 00b]", "Residual Eulerian"), 46, "二代短读长 0-Indel Unitig 图构建..."),
+    (("[Stage] Read path mapping", "[Stage] Dead-end local", "[Stage] Multi-bubble haplotype"), 48, "构建读段图路径并执行局部缺口桥接..."),
+    (("[Stage] Repeat resolution", "[Stage] Circularization", "[Phase 01]", "[Phase 02]", "De Bruijn"), 50, "紧凑 Unitig 图化简、重复解析与环化校验..."),
+    (("[Stage] Final contig pileup polishing", "[Stage] Polishing"), 54, "短读 Unitig 双链校验抛光中..."),
+    (("[Stage] PE gap scaffolding", "[Phase 03]"), 58, "短读阶段产物整理与衔接..."),
     (("Long-Read Physical Bridging", "Iterative Repeat Promotion", "[Phase 02] Ingested", "minimap2"), 70, "三代长读长跨越与重复区桥接..."),
-    (("Synthesizing Chromosome Scaffolds", "Zero-N", "[Phase 03]", "Circular closure"), 88, "骨架合成与环化闭环 (Loop Closure)..."),
+    (("Synthesizing Chromosome Scaffolds", "Zero-N", "Circular closure"), 84, "骨架合成与环化闭环 (Loop Closure)..."),
+    (("[PolypolishLite]", "BayesianConsensusPolisher"), 92, "短读多映射防嵌合抛光中..."),
     (("Hybrid Assembly complete", "[SUCCESS]"), 98, "混合组装完成，生成组装报告与指标..."),
 )
 
@@ -79,15 +100,20 @@ _SHORT_READ_PROGRESS_RULES: Tuple[Tuple[Tuple[str, ...], int, str], ...] = (
     (("[Phase 00c] Executing SPAdes",), 16, "SPAdes BayesHammer 读段纠错中..."),
     (("[Phase 00b] Dispatching to Native", "[Phase 00b] Dispatching to paired-end"), 18, "启动紧凑双向图组装引擎..."),
     (("[Stage] Loading reads",), 20, "载入双端测序读段到压缩内存池..."),
+    (("[Stage] Quality-aware read error correction",), 21, "质量感知读段纠错中..."),
+    (("[Stage] PE overlap read merging",), 22, "双端重叠配对合并中..."),
     (("[Stage] Loaded reads",), 22, "读段载入完成，准备多阶 K-mer 建图..."),
     (("[Stage] Read path mapping",), 66, "构建全读段图路径索引..."),
     (("[Stage] Dead-end local",), 72, "高 GC 死端缺口局部微重拼..."),
     (("[Stage] Multi-bubble haplotype",), 76, "多气泡单倍型解相..."),
     (("[Stage] Repeat resolution",), 82, "配对末端与路径展开重复解析..."),
     (("[Stage] Circularization",), 90, "末端重叠与配对闭环校验..."),
+    (("[Stage] Final contig pileup polishing",), 92, "重叠群双链校验抛光中..."),
     (("[Phase 01]",), 30, "读长流式载入与构建..."),
     (("[Phase 02]",), 45, "Unitig 图化简与欧拉路径求解..."),
     (("[Phase 03]", "Dovetail Merging", "Multi-Hop FR"), 94, "短碎片过滤与重叠群整理..."),
+    (("[Stage] PE gap scaffolding",), 95, "双端配对间隙脚手架构建中..."),
+    (("[PolypolishLite]",), 96, "短读多映射防嵌合抛光中..."),
     (("[Phase 04]",), 96, "配对末端支架构建 (PE Scaffolding)..."),
     (("Scaffolding Complete",), 97, "支架构建完成，导出重叠群..."),
     (("NGCS SR NATIVE V2 SUCCESS", "NGCS SR PAIRED GRAPH SUCCESS", "Assembly complete", "[SUCCESS]"), 98, "组装完成，生成组装报告与指标..."),
@@ -104,6 +130,19 @@ def _match_ngcs_progress(
 ) -> Optional[Tuple[int, str]]:
     """根据测序平台与表驱动规则解析单行 NGCS 进度遥测。"""
     if is_hybrid:
+        if any(kw in line_str for kw in _SHORT_READ_BANNER_KEYS):
+            return None
+        tier_match = _KMER_TIER_RE.search(line_str)
+        if tier_match:
+            cur_idx = int(tier_match.group(1))
+            total_tiers = max(1, int(tier_match.group(2)))
+            k_val = tier_match.group(3)
+            phase_word = tier_match.group(4)
+            span_start, span_end = 24.0, 44.0
+            frac = (cur_idx - 1 + (0.9 if phase_word == "done" else 0.15)) / float(total_tiers)
+            pct = round(span_start + (span_end - span_start) * min(1.0, max(0.0, frac)))
+            action = "构建完成" if phase_word == "done" else "构建中"
+            return (pct, f"短读 K-mer 频数统计与紧凑图{action} (k={k_val}, {cur_idx}/{total_tiers})...")
         rules = _HYBRID_PROGRESS_RULES
     elif is_long_read:
         if ":" in line_str and any(kw in line_str for kw in _LONG_READ_BANNER_KEYS):
@@ -265,13 +304,21 @@ class AssemblerStep(BaseAssemblyStep):
             mode = "metagenome" if sample_type == "METAGENOME" else "isolate"
 
         is_hybrid = (tech == "HYBRID") or (mode == "hybrid") or (bool(active_lr) and bool(active_r1))
-        is_long_read = (not is_hybrid) and (tech in ("NANOPORE", "PACBIO_HIFI") or not active_r2)
+        is_long_read = (not is_hybrid) and (
+            tech in _LONG_READ_TECHS or (tech not in _SHORT_READ_TECHS and not active_r2)
+        )
 
         cmd_list = [sys.executable, str(ngcs_cli), "assemble"]
         if is_hybrid:
             min_len = str(params.get("min_read_length") or params.get("min_len") or 1000)
+            cmd_list.extend(["-1", active_r1])
+            if active_r2:
+                cmd_list.extend(["-2", active_r2])
+            if active_lr:
+                cmd_list.extend(["-i", active_lr])
+            else:
+                self.logger.warning("混合组装模式未提供长读长文件 (long_reads)，仅传入短读长参数交由下游校验")
             cmd_list.extend([
-                "-1", active_r1, "-2", active_r2 or active_r1, "-i", active_lr or active_r1,
                 "-o", str(safe_work_dir), "-t", threads_str, "--mode", "hybrid", "--min-len", min_len,
             ])
             if mode in ("metagenome", "metagenome_deep", "unconstrained") or sample_type in ("PHAGE", "VIRUS", "METAGENOME"):
@@ -286,18 +333,27 @@ class AssemblerStep(BaseAssemblyStep):
             ])
             self.logger.info(f"NGCS 长读长单分子组装模式: 输入={active_r1}, mode={mode}, min_len={min_len}")
         else:
-            assert active_r2 is not None
+            cmd_list.extend(["-1", active_r1])
+            if active_r2:
+                cmd_list.extend(["-2", active_r2])
+                self.logger.info(f"NGCS 短读长双端欧拉流组装模式: R1={active_r1}, R2={active_r2}, mode={mode}")
+            else:
+                self.logger.info(f"NGCS 短读长单端组装模式: R1={active_r1}, tech={tech}, mode={mode}")
             cmd_list.extend([
-                "-1", active_r1, "-2", active_r2, "-o", str(safe_work_dir),
-                "-t", threads_str, "--mode", mode,
+                "-o", str(safe_work_dir), "-t", threads_str, "--mode", mode,
             ])
-            self.logger.info(f"NGCS 短读长双端欧拉流组装模式: R1={active_r1}, R2={active_r2}, mode={mode}")
 
-        self._append_optional_flags(cmd_list, params, is_long_read=is_long_read)
+        self._append_optional_flags(cmd_list, params, is_long_read=is_long_read, is_hybrid=is_hybrid)
         return cmd_list, is_hybrid, is_long_read
 
     @staticmethod
-    def _append_optional_flags(cmd_list: List[str], params: Dict[str, Any], *, is_long_read: bool) -> None:
+    def _append_optional_flags(
+        cmd_list: List[str],
+        params: Dict[str, Any],
+        *,
+        is_long_read: bool,
+        is_hybrid: bool = False,
+    ) -> None:
         min_contig_len = params.get("min_contig_length") or params.get("min_contig_len")
         if min_contig_len:
             cmd_list.extend(["--min-contig-len", str(min_contig_len)])
@@ -311,6 +367,11 @@ class AssemblerStep(BaseAssemblyStep):
             cmd_list.append("--no-qc")
         if not params.get("enable_error_correction", True):
             cmd_list.append("--no-error-correction")
+        if not is_long_read and not is_hybrid:
+            if params.get("scaffold_gaps") or params.get("allow_gap_n"):
+                cmd_list.append("--scaffold-gaps")
+            if params.get("enable_polypolish"):
+                cmd_list.append("--polypolish")
 
     @staticmethod
     def _build_ngcs_env(ngcs_cli: Path) -> Dict[str, str]:
@@ -368,6 +429,8 @@ class AssemblerStep(BaseAssemblyStep):
         out_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(safe_fasta, assembly_fasta)
         for extra_name in (
+            "assembly.gfa",
+            "assembly.scaffolds.fasta",
             "assembly_manifest.json",
             "assembly_stats.json",
             "repeat_resolvability.json",
@@ -585,8 +648,8 @@ class AssemblerStep(BaseAssemblyStep):
                             has_explicit_depth = True
                         else:
                             current_depth = 0.0
-                        if not any(tok in header for tok in ("circular=false", "circular=n", "linear")):
-                            if any(tok in header for tok in ("circular=true", "circular=y", "topology=circular", "_circular")):
+                        if not _CIRCULAR_NEG_RE.search(header):
+                            if _CIRCULAR_POS_RE.search(header) or _CIRCULAR_SUFFIX_RE.search(header):
                                 stats["is_circular"] = True
                     else:
                         seq_upper = line_str.upper()

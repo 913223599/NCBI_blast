@@ -116,6 +116,97 @@ inline double kmer_cov_to_phys_depth(double kmer_cov, double mean_read_len, int 
     return kmer_cov * mean_read_len / denom;
 }
 
+// Poisson lower-tail P(X < c_min) for X ~ Poisson(lambda), computed stably in log space when lambda is large.
+inline double poisson_lower_tail(double lambda, int c_min) noexcept {
+    if (c_min <= 0) return 0.0;
+    if (lambda <= 0.0) return 1.0;
+    if (lambda > 500.0 && static_cast<double>(c_min) < lambda - 8.0 * std::sqrt(lambda)) {
+        return 0.0;
+    }
+    double sum = 0.0;
+    const double log_lam = std::log(lambda);
+    double log_fact = 0.0;
+    for (int r = 0; r < c_min; ++r) {
+        if (r > 0) log_fact += std::log(static_cast<double>(r));
+        double log_p = static_cast<double>(r) * log_lam - lambda - log_fact;
+        if (log_p > -745.0) sum += std::exp(log_p);
+    }
+    return std::clamp(sum, 0.0, 1.0);
+}
+
+struct NextKStats {
+    double lambda_merged = 0.0;
+    double lambda_unmerged = 0.0;
+    double lambda_eff = 0.0;
+    double expected_gaps = 0.0;
+    size_t branch_cnt = 0;
+    bool has_repeat_node = false;
+    bool ok = false;
+};
+
+// Lander-Waterman / Poisson gap criterion for advancing to next_k using exact k'-mer counts.
+NextKStats evaluate_next_k_support(
+    int next_k,
+    const BidirectedUnitigGraph& cur_graph,
+    const ReadPairPool* pool,
+    const MergeReport& merged_pool,
+    double merged_frac,
+    int c_min,
+    bool require_merged_dominant
+) {
+    NextKStats res;
+    if (next_k <= 0) return res;
+    uint64_t g_total_bp = 0u;
+    for (const auto& nd : cur_graph.nodes) {
+        if (!nd.active) continue;
+        g_total_bp += nd.seq.size();
+        if (!nd.is_circular) {
+            int id = cur_graph.in_deg(OrientNode{nd.id, 0});
+            int od = cur_graph.out_deg(OrientNode{nd.id, 0});
+            if (id >= 2 || od >= 2) res.branch_cnt++;
+            if (id >= 2 && od >= 2) res.has_repeat_node = true;
+        }
+    }
+    if (g_total_bp == 0u) return res;
+
+    uint64_t merged_kmers = 0u;
+    for (size_t i = 0; i < merged_pool.size(); ++i) {
+        uint64_t mlen = merged_pool.base_offsets[i + 1] - merged_pool.base_offsets[i];
+        if (mlen >= static_cast<uint64_t>(next_k)) {
+            merged_kmers += mlen - static_cast<uint64_t>(next_k) + 1u;
+        }
+    }
+
+    double unmerged_kmers = 0.0;
+    if (pool && pool->loaded) {
+        uint64_t raw_kmers = 0u;
+        const size_t n_slots = pool->slot_count();
+        for (size_t i = 0; i < n_slots; ++i) {
+            uint64_t rlen = pool->base_offsets[i + 1] - pool->base_offsets[i];
+            if (rlen >= static_cast<uint64_t>(next_k)) {
+                raw_kmers += rlen - static_cast<uint64_t>(next_k) + 1u;
+            }
+        }
+        const double unmerged_frac = std::clamp(1.0 - merged_frac, 0.0, 1.0);
+        unmerged_kmers = unmerged_frac * static_cast<double>(raw_kmers);
+    }
+
+    const double g_bp = static_cast<double>(g_total_bp);
+    res.lambda_merged = static_cast<double>(merged_kmers) / g_bp;
+    res.lambda_unmerged = unmerged_kmers / g_bp;
+    res.lambda_eff = res.lambda_merged + res.lambda_unmerged;
+
+    const int eff_cmin = std::max(2, c_min);
+    const double p_drop = poisson_lower_tail(res.lambda_eff, eff_cmin);
+    res.expected_gaps = g_bp * p_drop;
+
+    const bool source_ok = !require_merged_dominant || (res.lambda_merged > 0.0 && res.lambda_merged >= res.lambda_unmerged);
+    const bool sep_ok = (res.lambda_eff - 3.0 * std::sqrt(std::max(0.0, res.lambda_eff))) >= static_cast<double>(eff_cmin);
+    const bool gap_ok = res.expected_gaps < std::max(1.0, static_cast<double>(res.branch_cnt));
+    res.ok = source_ok && sep_ok && gap_ok;
+    return res;
+}
+
 template <typename IntType>
 BidirectedUnitigGraph run_single_tier(
     int k,
@@ -132,6 +223,7 @@ BidirectedUnitigGraph run_single_tier(
     bool is_final_tier,
     const ReadPairPool* pool,
     const MergeReport* merged_pool,
+    size_t est_unique_hint,
     TierStats& stats
 ) {
     auto t0 = std::chrono::steady_clock::now();
@@ -147,7 +239,7 @@ BidirectedUnitigGraph run_single_tier(
                 512ULL * 1024 * 1024
             );
         }
-        CanonicalKmerTable<IntType> table(k, threads, 8192, bloom_bytes);
+        CanonicalKmerTable<IntType> table(k, threads, 8192, bloom_bytes, /*enable_bloom=*/true, est_unique_hint);
         if (pool && pool->loaded) {
             table.ingest_pool(*pool);
         } else {
@@ -188,7 +280,7 @@ BidirectedUnitigGraph run_single_tier(
     BidirectedUnitigGraph graph(k);
     graph.build_from_unitigs(std::move(raw_unitigs));
     // Defer aggressive bubble popping until after repeat resolution
-    graph.simplify_until_converged(mode, 16, /*post_pe=*/false);
+    graph.simplify_until_converged(mode, 16, /*post_pe=*/false, mean_read_len);
     if (is_final_tier) {
         graph.clean_short_isolated_noise(mode);
     }
@@ -223,23 +315,24 @@ BidirectedUnitigGraph dispatch_tier(
     bool is_final_tier,
     const ReadPairPool* pool,
     const MergeReport* merged_pool,
+    size_t est_unique_hint,
     TierStats& stats
 ) {
     if (k <= 32) {
         return run_single_tier<uint64_t>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, stats
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, stats
         );
     } else if (k <= 64) {
         return run_single_tier<uint128_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, stats
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, stats
         );
     } else if (k <= 128) {
         return run_single_tier<uint256_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, stats
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, stats
         );
     } else {
         return run_single_tier<uint512_kmer>(
-            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, stats
+            k, fq1, fq2, max_pairs, threads, mode, prev_graph, prev_k, prior_min_cov, mean_read_len, expected_peak, is_final_tier, pool, merged_pool, est_unique_hint, stats
         );
     }
 }
@@ -348,6 +441,10 @@ void write_manifest_json(
     size_t ec_bases_corrected,
     size_t pe_pairs_merged,
     size_t snps_polished,
+    size_t indels_polished,
+    bool scaffold_gaps_enabled,
+    size_t gap_scaffolds_joined,
+    size_t total_n_bases,
     double total_sec
 ) {
     if (path.empty()) return;
@@ -400,6 +497,10 @@ void write_manifest_json(
     ofs << "  \"ec_bases_corrected\": " << ec_bases_corrected << ",\n";
     ofs << "  \"pe_pairs_merged\": " << pe_pairs_merged << ",\n";
     ofs << "  \"snps_polished\": " << snps_polished << ",\n";
+    ofs << "  \"indels_polished\": " << indels_polished << ",\n";
+    ofs << "  \"scaffold_gaps_enabled\": " << (scaffold_gaps_enabled ? "true" : "false") << ",\n";
+    ofs << "  \"gap_scaffolds_joined\": " << gap_scaffolds_joined << ",\n";
+    ofs << "  \"total_n_bases\": " << total_n_bases << ",\n";
     ofs << "  \"repeat_status\": \"" << json_escape(rep.status) << "\",\n";
     ofs << "  \"duration_seconds\": " << std::fixed << std::setprecision(3) << total_sec << ",\n";
     ofs << "  \"tiers\": [\n";
@@ -440,27 +541,46 @@ void write_manifest_json(
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 4) {
+    bool scaffold_gaps = false;
+    std::string out_scaffolds;
+    std::vector<std::string> pos_args;
+    pos_args.reserve(static_cast<size_t>(argc));
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--scaffold-gaps") {
+            scaffold_gaps = true;
+        } else if (a == "--out-scaffolds" && i + 1 < argc) {
+            out_scaffolds = argv[++i];
+            scaffold_gaps = true;
+        } else {
+            pos_args.push_back(std::move(a));
+        }
+    }
+    if (pos_args.size() < 3u) {
         std::cerr << "Usage: " << argv[0]
                   << " <r1.fq[.gz]> <r2.fq[.gz]> <output.fasta>"
                   << " [threads] [max_pairs] [k_tiers] [mode]"
-                  << " [out_manifest_json] [out_repeat_json] [out_gfa]\n";
+                  << " [out_manifest_json] [out_repeat_json] [out_gfa]"
+                  << " [--scaffold-gaps] [--out-scaffolds <path>]\n";
         return 1;
     }
 
     auto t_start = std::chrono::steady_clock::now();
 
-    std::string fq1 = argv[1];
-    std::string fq2 = argv[2];
+    std::string fq1 = pos_args[0];
+    std::string fq2 = pos_args[1];
     if (fq2 == "-") fq2.clear();
-    std::string out_fasta = argv[3];
-    int user_threads = (argc > 4) ? std::stoi(argv[4]) : 0;
-    size_t max_pairs = (argc > 5) ? static_cast<size_t>(std::stoull(argv[5])) : 0;
-    std::string k_spec = (argc > 6 && std::string(argv[6]).size() > 0) ? argv[6] : "21,31,55,77,99,119";
-    std::string mode = (argc > 7 && std::string(argv[7]).size() > 0) ? argv[7] : "isolate";
-    std::string out_manifest = (argc > 8) ? argv[8] : "";
-    std::string out_repeat = (argc > 9) ? argv[9] : "";
-    std::string out_gfa = (argc > 10) ? argv[10] : "";
+    std::string out_fasta = pos_args[2];
+    int user_threads = (pos_args.size() > 3u) ? std::stoi(pos_args[3]) : 0;
+    size_t max_pairs = (pos_args.size() > 4u) ? static_cast<size_t>(std::stoull(pos_args[4])) : 0;
+    std::string arg_k = (pos_args.size() > 5u) ? pos_args[5] : "";
+    bool user_custom_k = (!arg_k.empty() && arg_k != "auto" &&
+                          arg_k != "21,31,55,77,99,119");
+    std::string k_spec = (arg_k.empty() || arg_k == "auto") ? "21,31,55,77,99,119" : arg_k;
+    std::string mode = (pos_args.size() > 6u && !pos_args[6].empty()) ? pos_args[6] : "isolate";
+    std::string out_manifest = (pos_args.size() > 7u) ? pos_args[7] : "";
+    std::string out_repeat = (pos_args.size() > 8u) ? pos_args[8] : "";
+    std::string out_gfa = (pos_args.size() > 9u) ? pos_args[9] : "";
 
     int threads = resolve_threads(user_threads);
     omp_set_num_threads(threads);
@@ -479,6 +599,8 @@ int main(int argc, char** argv) {
     // Wave 5B: Lightweight quality-aware read error correction + non-destructive FR PE overlap merging
     size_t ec_bases_corrected = 0;
     size_t pe_pairs_merged = 0;
+    double merged_frac = 0.0;
+    int p75_merged_len = 0;
     int max_merged_len = 0;
     MergeReport merged_pool;
     if (pool.loaded) {
@@ -494,17 +616,36 @@ int main(int argc, char** argv) {
             std::cout << "[Stage] PE overlap read merging...\n" << std::flush;
             merged_pool = PeOverlapMerger::merge_overlapping_pairs(pool, threads, 20, 0.015, 512ULL * 1024 * 1024);
             pe_pairs_merged = merged_pool.pairs_merged;
+            merged_frac = (merged_pool.pairs_scanned > 0u)
+                ? (static_cast<double>(merged_pool.pairs_merged) / static_cast<double>(merged_pool.pairs_scanned))
+                : 0.0;
             if (merged_pool.size() > 0u) {
+                std::vector<int> sample_mlens;
                 size_t sample_n = std::min<size_t>(merged_pool.size(), 10000u);
-                for (size_t i = 0; i < sample_n; ++i) {
+                sample_mlens.reserve(sample_n);
+                for (size_t i = 0; i < merged_pool.size(); ++i) {
                     int mlen = static_cast<int>(merged_pool.base_offsets[i + 1] - merged_pool.base_offsets[i]);
                     if (mlen > max_merged_len) max_merged_len = mlen;
+                    if (i < sample_n) sample_mlens.push_back(mlen);
+                }
+                if (!sample_mlens.empty()) {
+                    std::sort(sample_mlens.begin(), sample_mlens.end());
+                    p75_merged_len = sample_mlens[static_cast<size_t>(0.75 * static_cast<double>(sample_mlens.size() - 1u))];
                 }
             }
             std::cout << "[Stage] PE merge done: merged=" << merged_pool.pairs_merged
                       << "/" << merged_pool.pairs_scanned
+                      << " p75_len=" << p75_merged_len
                       << " skipped=" << (merged_pool.skipped ? 1 : 0)
                       << " time=" << std::fixed << std::setprecision(2) << merged_pool.elapsed_sec << "s\n" << std::flush;
+        }
+        // Quality tiers are no longer needed after EC & PE merging; pack pool to 2-bit + sparse N list to halve resident RAM.
+        size_t bytes_saved = pool.shrink_to_2bit_after_ec();
+        if (bytes_saved > 0u) {
+            std::cout << "[Stage] Compacted read pool to 2-bit: saved="
+                      << std::fixed << std::setprecision(1)
+                      << (static_cast<double>(bytes_saved) / (1024.0 * 1024.0))
+                      << " MB\n" << std::flush;
         }
     }
 
@@ -530,22 +671,41 @@ int main(int argc, char** argv) {
     BidirectedUnitigGraph prev_graph(ks.front());
     BidirectedUnitigGraph final_graph(ks.back());
 
+    bool added_k127 = false;
+    bool added_k141 = false;
     for (size_t ti = 0; ti < ks.size(); ++ti) {
         int k = ks[ti];
-        // Note: Do not early-stop k=119 based on global main_peak; in multi-strain metagenomes
-        // abundant strains still rely on k=119 to merge <500 bp fragments into >=500 bp contigs.
-        bool is_final_tier = (ti + 1 == ks.size());
         double expected_peak = (has_prev_graph && prev_main_peak > 0)
             ? predict_next_tier_depth(prev_k, k, prev_main_peak, rstats.mean_len)
             : 0.0;
+        // Skip k=127 on auto ladder if exact k'-mer Poisson continuity / 3-sigma separation fails
+        if (!user_custom_k && k == 127 && has_prev_graph) {
+            int c_min = std::max(2, static_cast<int>(prev_min_cov));
+            auto nk = evaluate_next_k_support(
+                127, prev_graph, pool.loaded ? &pool : nullptr, merged_pool, merged_frac, c_min, /*require_merged_dominant=*/false
+            );
+            if (!nk.ok) {
+                std::cout << "[Stage] Skipping k=127 (lambda_eff=" << std::fixed << std::setprecision(2)
+                          << nk.lambda_eff << ", lambda_merged=" << nk.lambda_merged
+                          << ", lambda_unmerged=" << nk.lambda_unmerged
+                          << ", E_gaps=" << nk.expected_gaps << ", c_min=" << c_min << ")\n" << std::flush;
+                final_graph = std::move(prev_graph);
+                final_graph.clean_short_isolated_noise(mode);
+                break;
+            }
+        }
+        bool is_final_tier = (ti + 1 == ks.size());
         std::cout << "[Stage] K-mer tier " << (ti + 1) << "/" << ks.size()
                   << " (k=" << k << ") start...\n" << std::flush;
         TierStats ts;
+        // Pass measured unique k-mer count from previous tier (capped inside CanonicalKmerTable) to avoid repeated rehashes
+        size_t est_unique_hint = all_stats.empty() ? 0u : all_stats.back().unique_canon_kmers;
         BidirectedUnitigGraph g = dispatch_tier(
             k, fq1, fq2, max_pairs, threads, mode,
             has_prev_graph ? &prev_graph : nullptr, prev_k, prev_min_cov, rstats.mean_len, expected_peak, is_final_tier,
             pool.loaded ? &pool : nullptr,
             (merged_pool.size() > 0u) ? &merged_pool : nullptr,
+            est_unique_hint,
             ts
         );
         // Metagenome mid-tier phasing (k=77) before projecting longer haplotype priors into k=99/119
@@ -572,6 +732,33 @@ int main(int argc, char** argv) {
         prior_to_final_unitigs = prev_unitigs;
         prior_to_final_k = prev_k;
         prior_to_final_min_cov = prev_min_cov;
+
+        // Dynamically append k=127 then k=141 (uint512_kmer) on auto ladder via exact k'-mer Poisson
+        // gap expectation and merged-read dominance (zero hard-coded merge fraction or depth thresholds).
+        if (is_final_tier && !user_custom_k && merged_pool.size() > 0u) {
+            int next_k = 0;
+            if (!added_k127 && k == 119) next_k = 127;
+            else if (!added_k141 && k == 127) next_k = 141;
+            if (next_k > 0) {
+                int c_min = std::max(2, static_cast<int>(ts.snr.min_cov));
+                auto nk = evaluate_next_k_support(
+                    next_k, g, pool.loaded ? &pool : nullptr, merged_pool, merged_frac, c_min, /*require_merged_dominant=*/true
+                );
+                if (nk.ok && (nk.branch_cnt >= 2u || nk.has_repeat_node)) {
+                    ks.push_back(next_k);
+                    if (next_k == 127) added_k127 = true;
+                    else added_k141 = true;
+                    is_final_tier = false;
+                    std::cout << "[Stage] Enabling dynamic k=" << next_k
+                              << " (lambda_merged=" << std::fixed << std::setprecision(2) << nk.lambda_merged
+                              << ", lambda_unmerged=" << nk.lambda_unmerged
+                              << ", lambda_eff=" << nk.lambda_eff
+                              << ", E_gaps=" << nk.expected_gaps
+                              << ", c_min=" << c_min
+                              << ", branches=" << nk.branch_cnt << ")\n" << std::flush;
+                }
+            }
+        }
 
         if (!is_final_tier) {
             prev_unitigs = g.collect_active_unitigs();
@@ -632,7 +819,7 @@ int main(int argc, char** argv) {
         // Post-phasing bounded superbubble cleanup (preserves >=0.55 paralog anchors & physical-depth substrains)
         size_t sb_popped = final_graph.pop_superbubbles(mode, /*post_pe=*/true, rstats.mean_len);
         if (sb_popped > 0u) {
-            final_graph.simplify_until_converged(mode, 8, /*post_pe=*/false);
+            final_graph.simplify_until_converged(mode, 8, /*post_pe=*/false, rstats.mean_len);
             rps.build(final_graph, fq1, fq2, max_pairs, threads, pool.loaded ? &pool : nullptr);
             final_ins = rps.ins;
         }
@@ -694,13 +881,16 @@ int main(int argc, char** argv) {
         final_unitigs = dedup_strict_containment(std::move(final_unitigs), 0.9995);
     }
 
-    // Wave 5B: Lightweight double-strand unique pileup SNP polishing
+    // Wave 5B/6A: Lightweight double-strand unique pileup SNP + short Indel polishing
     size_t snps_polished = 0;
+    size_t indels_polished = 0;
     if (pool.loaded && !final_unitigs.empty()) {
         std::cout << "[Stage] Final contig pileup polishing...\n" << std::flush;
         auto pol_rep = ContigPolisher::polish_contigs(final_unitigs, pool, threads, 25);
         snps_polished = pol_rep.snps_corrected;
+        indels_polished = pol_rep.indels_corrected;
         std::cout << "[Stage] Polishing done: snps_fixed=" << pol_rep.snps_corrected
+                  << " indels_fixed=" << pol_rep.indels_corrected
                   << " mapped_reads=" << pol_rep.mapped_reads
                   << " time=" << std::fixed << std::setprecision(2) << pol_rep.elapsed_sec << "s\n" << std::flush;
     }
@@ -722,31 +912,56 @@ int main(int argc, char** argv) {
         return a.cov > b.cov;
     });
 
+    // Optional N-gap PE scaffolding (disabled by default to keep strict 0-N contigs)
+    GapScaffoldReport scaf_rep;
+    std::vector<Unitig> scaffold_unitigs;
+    if (scaffold_gaps && final_unitigs.size() > 1u) {
+        std::cout << "[Stage] PE gap scaffolding...\n" << std::flush;
+        scaf_rep = scaffold_contigs_with_pe_gaps(
+            final_unitigs, pool.loaded ? &pool : nullptr, fq1, fq2, max_pairs, threads, final_ins, mode, scaffold_unitigs
+        );
+        std::sort(scaffold_unitigs.begin(), scaffold_unitigs.end(), [](const Unitig& a, const Unitig& b) {
+            if (a.seq.size() != b.seq.size()) return a.seq.size() > b.seq.size();
+            return a.cov > b.cov;
+        });
+        std::cout << "[Stage] PE gap scaffolding done: joins=" << scaf_rep.joins
+                  << " total_n=" << scaf_rep.total_n_bases
+                  << " contigs=" << scaf_rep.contigs_before
+                  << " -> " << scaf_rep.scaffolds_after << "\n" << std::flush;
+    }
+
     const int final_k = last_executed_k;
-    write_fasta(out_fasta, final_unitigs, rstats.mean_len, final_k);
+    const auto& primary_out = (scaffold_gaps && !scaffold_unitigs.empty() && out_scaffolds.empty())
+        ? scaffold_unitigs
+        : final_unitigs;
+    write_fasta(out_fasta, primary_out, rstats.mean_len, final_k);
+    if (scaffold_gaps && !out_scaffolds.empty()) {
+        write_fasta(out_scaffolds, scaffold_unitigs.empty() ? final_unitigs : scaffold_unitigs, rstats.mean_len, final_k);
+    }
     write_repeat_json(out_repeat, rep);
 
     auto t_end = std::chrono::steady_clock::now();
     double total_sec = std::chrono::duration<double>(t_end - t_start).count();
     write_manifest_json(
         out_manifest, fq1, fq2, out_fasta, mode, threads, max_pairs,
-        rstats, all_stats, rep, final_unitigs, final_k, rescued_count,
+        rstats, all_stats, rep, primary_out, final_k, rescued_count,
         deadend_bridges, phased_bubble_sites, pe_circularized,
-        ec_bases_corrected, pe_pairs_merged, snps_polished, total_sec
+        ec_bases_corrected, pe_pairs_merged, snps_polished, indels_polished,
+        scaffold_gaps, scaf_rep.joins, scaf_rep.total_n_bases, total_sec
     );
 
     uint64_t total_bp = 0;
     size_t n_circ = 0;
-    for (const auto& u : final_unitigs) {
+    for (const auto& u : primary_out) {
         total_bp += u.seq.size();
         if (u.is_circular) n_circ++;
     }
     std::cout << "[NGCS v2] mode=" << mode
               << " threads=" << threads
               << " read_p90=" << rstats.p90_len
-              << " contigs=" << final_unitigs.size()
+              << " contigs=" << primary_out.size()
               << " total_bp=" << total_bp
-              << " n50=" << compute_n50(final_unitigs)
+              << " n50=" << compute_n50(primary_out)
               << " circular=" << n_circ
               << " repeat_status=" << rep.status
               << " time=" << std::fixed << std::setprecision(3) << total_sec << "s\n";

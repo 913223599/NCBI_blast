@@ -1,6 +1,6 @@
 # 项目文档总索引 (`docs/INDEX.md`)
 
-本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 86 份文档，含发布清单与 85 份分类子文档）。
+本索引用于快速检索 `docs/` 目录下经过分类归档的设计规范、升级计划、研发留档、故障排错与历史记录文档（共收录全部 87 份文档，含发布清单与 86 份分类子文档）。
 
 ## 目录结构
 
@@ -107,6 +107,8 @@ docs/
 - [records/engineering/ngcs_realdata_optimization_report.md](records/engineering/ngcs_realdata_optimization_report.md) — NGCS 真实测序数据瓶颈重构与 8 样本验证报告（超高深度频谱修复、O(N) 图简化、内存减半、高 k/迭代 PE 重构与合成回归）
 - [records/engineering/ngcs_v3_accuracy_phasing_report.md](records/engineering/ngcs_v3_accuracy_phasing_report.md) — NGCS v3 精度、分离度与解相重构验证报告（Wave 4A/4B/4C：全读段路径池、多气泡解相、exSPAnder、宽桶谱峰修复、26 套单测与 7 真实样本验收）
 - [records/engineering/ngcs_v4_wave5_report.md](records/engineering/ngcs_v4_wave5_report.md) — NGCS v4 全线拼接算法升级与验收报告（Wave 5A–5F：读段纠错/PE合并/`uint512_kmer`/GFA v1/ONT 双链校准/Polypolish-lite/去调参统计重构/`aer_1` 解剖与通用图算法修复，43 套单测与多样本实测验收）
+- [records/engineering/ngcs_v4_wave6_sr_report.md](records/engineering/ngcs_v4_wave6_sr_report.md) — NGCS v4 短读长核心引擎 7 项优先优化与实测验收报告（Wave 6：Mate-Pair 自适应插入分布/16 postings、`ContigPolisher` 双链加固与短 Indel、EC 双错/系统错与 1-bp Indel 合并、全局整数拷贝数流、`build_from_unitigs` `uint512_kmer` 修复、动态 `k=127/141`、可选 `--scaffold-gaps` 与 `--polypolish`，50 套单测与 8 样本实测验收）
+- [records/engineering/ngcs_v4_wave7_full_report.md](records/engineering/ngcs_v4_wave7_full_report.md) — NGCS v4 全线根因修复、内存瘦身与跨模态验收报告（Wave 7：根治 `67M` 槽位预分配/2-bit 读池瘦身、`EC` Bloom+SoA+XOR、`PeOverlapMerger` LLR、`ContigPolisher` LCP/LCS 1–10 bp Indel、`GraphSeedIndex` step=1、`resolve_tandem_self_loops` ML 串联展开、`PolypolishLite` 提速与自举悖论修复、SE/Hybrid/ONT 正确性修复，52 套单测与全模态实测验收）
 
 ## 4. 专题排错与修复记录 (`troubleshooting/`)
 

@@ -344,6 +344,7 @@ def resolve_scaffold_circularity(
 ) -> Tuple[str, bool, int]:
     """
     结合三代长读长物理跨越证据与序列级自重叠，判定染色体环化并执行无损闭环修剪。
+    仅在存在兼容自重叠或明确首尾微重叠验证时标闭环，避免无自重叠证据时强标闭环。
     返回: (trimmed_seq, is_circular, span_count)
     """
     if not seq or len(seq) < min_period:
@@ -356,11 +357,16 @@ def resolve_scaffold_circularity(
         ovlp, _ed = find_overlap_edlib(tail_probe, head_probe, min_overlap=40, max_divergence=0.03)
         if ovlp > 0:
             return seq[:-ovlp], True, circ_span_reads
-        return seq, True, circ_span_reads
 
     trimmed_seq, is_circ, _period = trim_circular_wrap(seq, min_period=min_period, min_overhang=40)
     if is_circ:
         return trimmed_seq, True, circ_span_reads
+
+    if circ_span_reads >= min_support:
+        logger.info(
+            "Scaffold (len=%d) has circ_span_reads=%d >= %d but lacks compatible self-overlap/DTR; keeping linear.",
+            len(seq), circ_span_reads, min_support,
+        )
 
     return seq, False, circ_span_reads
 
@@ -1242,16 +1248,27 @@ def _map_and_parse_unitig_paf(
         if use_wsl and mm_res.returncode == 0 and not os.path.exists(paf_local):
             copy_from_wsl(paf_out, paf_local)
         if mm_res.returncode != 0:
-            logger.warning("minimap2 exited with rc=%s stderr=%s", mm_res.returncode, mm_res.stderr[-400:])
+            logger.error("minimap2 exited with rc=%s stderr=%s; aborting PAF parse", mm_res.returncode, mm_res.stderr[-400:])
+            return read_bridges, unitig_stats
         if os.path.exists(paf_local):
+            malformed_rows = 0
             with open(paf_local, "r", encoding="utf-8", errors="ignore") as f:
                 for line in f:
                     parts = line.rstrip("\r\n").split("\t")
                     if len(parts) < 12 or parts[5] not in unitig_dict:
                         continue
                     t_name = parts[5]
-                    q_len, q_st, q_en, strand = int(parts[1]), int(parts[2]), int(parts[3]), parts[4]
-                    t_len, t_st, t_en, nmatch, aln_len, mapq = int(parts[6]), int(parts[7]), int(parts[8]), int(parts[9]), int(parts[10]), int(parts[11])
+                    try:
+                        q_len, q_st, q_en, strand = int(parts[1]), int(parts[2]), int(parts[3]), parts[4]
+                        t_len, t_st, t_en, nmatch, aln_len, mapq = (
+                            int(parts[6]), int(parts[7]), int(parts[8]),
+                            int(parts[9]), int(parts[10]), int(parts[11]),
+                        )
+                    except ValueError as exc:
+                        malformed_rows += 1
+                        if malformed_rows <= 5:
+                            logger.warning("Skipping malformed PAF line for target=%s: %s", t_name, exc)
+                        continue
                     unitig_stats[t_name]["mapped_bases"] += aln_len
                     unitig_stats[t_name]["read_count"] += 1
                     unitig_stats[t_name]["length"] = t_len
@@ -1470,7 +1487,17 @@ def _walk_hybrid_scaffold(
         if nxt == start_node and (len(members) >= 2 or _has_self_loop_mid(end_node, start_node)):
             mid_seq, reused, head_trim = next_step_fn(end_node, start_node)
             circ_edge_support = transitions.get(end_node, {}).get(start_node, 0)
-            cur_seq = (cur_seq + mid_seq)[:-head_trim] if head_trim > 0 and head_trim <= len(cur_seq + mid_seq) else (cur_seq + mid_seq)
+            joined_seq = cur_seq + mid_seq
+            start_node_len = len(unitig_dict[start_node[0]])
+            if 0 < head_trim < len(joined_seq) and head_trim <= start_node_len:
+                cur_seq = joined_seq[:-head_trim]
+            else:
+                if head_trim > 0:
+                    logger.warning(
+                        "Skipping invalid circular head_trim=%d for %s->%s (joined=%d, start_len=%d)",
+                        head_trim, end_node, start_node, len(joined_seq), start_node_len,
+                    )
+                cur_seq = joined_seq
             for rn in reused:
                 members.append(rn[0])
                 mapped_bases_acc += unitig_stats[rn[0]]["mapped_bases"]
@@ -1500,7 +1527,17 @@ def _walk_hybrid_scaffold(
             if prev == end_node and (len(members) >= 2 or _has_self_loop_mid(end_node, start_node)):
                 mid_seq, reused, head_trim = next_step_fn(end_node, start_node)
                 circ_edge_support = transitions.get(end_node, {}).get(start_node, 0)
-                cur_seq = (cur_seq + mid_seq)[:-head_trim] if head_trim > 0 and head_trim <= len(cur_seq + mid_seq) else (cur_seq + mid_seq)
+                joined_seq = cur_seq + mid_seq
+                start_node_len = len(unitig_dict[start_node[0]])
+                if 0 < head_trim < len(joined_seq) and head_trim <= start_node_len:
+                    cur_seq = joined_seq[:-head_trim]
+                else:
+                    if head_trim > 0:
+                        logger.warning(
+                            "Skipping invalid circular head_trim=%d for %s->%s (joined=%d, start_len=%d)",
+                            head_trim, end_node, start_node, len(joined_seq), start_node_len,
+                        )
+                    cur_seq = joined_seq
                 for rn in reused:
                     members.append(rn[0])
                     mapped_bases_acc += unitig_stats[rn[0]]["mapped_bases"]
@@ -1544,6 +1581,53 @@ def _walk_hybrid_scaffold(
     }
 
 
+def _is_collinear_probe_contained(
+    probe_items: List[Tuple[int, str]],
+    target_seq: str,
+    query_len: int,
+    probe_k: int,
+    need: int,
+    max_hits_per_probe: int = 16,
+) -> bool:
+    """检查探针在目标长序列上是否满足单调共线偏移与总跨度覆盖，避免分散重复子串误删独立短片段。"""
+    events: List[Tuple[int, int, int]] = []  # (offset, q_pos, probe_idx)
+    for idx, (q_pos, pr) in enumerate(probe_items):
+        start = 0
+        hits = 0
+        while hits < max_hits_per_probe:
+            pos = target_seq.find(pr, start)
+            if pos == -1:
+                break
+            events.append((pos - q_pos, q_pos, idx))
+            start = pos + 1
+            hits += 1
+    if not events:
+        return False
+    events.sort(key=lambda x: x[0])
+    tol = max(50, int(query_len * 0.05))
+    min_span = int(query_len * 0.85)
+    left = 0
+    probe_counts: Dict[int, int] = {}
+    for right in range(len(events)):
+        _, _, r_idx = events[right]
+        probe_counts[r_idx] = probe_counts.get(r_idx, 0) + 1
+        while events[right][0] - events[left][0] > tol:
+            _, _, l_idx = events[left]
+            rem = probe_counts[l_idx] - 1
+            if rem <= 0:
+                del probe_counts[l_idx]
+            else:
+                probe_counts[l_idx] = rem
+            left += 1
+        if len(probe_counts) >= need:
+            win = events[left : right + 1]
+            min_q = min(item[1] for item in win)
+            max_q = max(item[1] for item in win)
+            if (max_q + probe_k) - min_q >= min_span:
+                return True
+    return False
+
+
 def _dedup_contained_short_scaffolds(final_scaffolds: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     large_seqs = [s["sequence"] for s in final_scaffolds if s["length"] >= 20000]
     if not (large_seqs and any(s["length"] < 1000 and not s["circular"] for s in final_scaffolds)):
@@ -1556,10 +1640,17 @@ def _dedup_contained_short_scaffolds(final_scaffolds: List[Dict[str, Any]]) -> L
             rc_s = reverse_complement(seq_s)
             span = len(seq_s) - probe_k
             step = max(1, span // (n_probes - 1))
-            probes_f = [seq_s[i : i + probe_k] for i in range(0, span + 1, step)][:n_probes]
-            probes_r = [rc_s[i : i + probe_k] for i in range(0, span + 1, step)][:n_probes]
+            starts = list(range(0, span + 1, step))[:n_probes]
+            if starts[-1] != span:
+                starts[-1] = span
+            probes_f = [(i, seq_s[i : i + probe_k]) for i in starts]
+            probes_r = [(i, rc_s[i : i + probe_k]) for i in starts]
             need = max(len(probes_f) - 1, int(len(probes_f) * 0.90))
-            if any(sum(1 for pr in probes_f if pr in lseq) >= need or sum(1 for pr in probes_r if pr in lseq) >= need for lseq in large_seqs):
+            if any(
+                _is_collinear_probe_contained(probes_f, lseq, len(seq_s), probe_k, need)
+                or _is_collinear_probe_contained(probes_r, lseq, len(seq_s), probe_k, need)
+                for lseq in large_seqs
+            ):
                 continue
         deduped.append(s)
     return deduped or final_scaffolds
@@ -1764,6 +1855,38 @@ def _load_hybrid_unitigs(unitigs_fa: str, prefer_full_unitigs: bool):
     return orig_records, orig_names, unitigs_fa, False
 
 
+def _resolve_gfa_orig_names(unitigs_fa: str, gfa_records: List[Dict[str, Any]]) -> Set[str]:
+    """为 GFA 真图保留非空 orig_names，至少保护 GFA 中的主长节点或环化节点。"""
+    gfa_names = {r["name"] for r in gfa_records}
+    orig_recs = _read_fasta_with_meta(unitigs_fa)
+    orig_names = {r["name"] for r in orig_recs} & gfa_names
+    if orig_names:
+        return orig_names
+    return {r["name"] for r in gfa_records if r["length"] >= 500 or r["sr_circular"]} or gfa_names
+
+
+def _try_load_gfa_graph(unitigs_fa: str, prefer_full_unitigs: bool):
+    """尝试加载同目录含真实 L 边的 assembly.gfa；无 L 边时记录日志并交由调用方回退。"""
+    if not prefer_full_unitigs:
+        return None
+    gfa_path = os.path.join(os.path.dirname(os.path.abspath(unitigs_fa)), "assembly.gfa")
+    if not os.path.exists(gfa_path):
+        return None
+    gfa_records, gfa_out, gfa_in, gfa_k = _load_hybrid_gfa(gfa_path)
+    if gfa_records and (gfa_out or gfa_in):
+        orig_names = _resolve_gfa_orig_names(unitigs_fa, gfa_records)
+        gfa_tmp_dir = tempfile.mkdtemp(prefix="ngcs_gfa_fa_")
+        active_fa = os.path.join(gfa_tmp_dir, "gfa_nodes.fasta")
+        _write_gfa_nodes_fasta(active_fa, gfa_records)
+        return gfa_records, gfa_out, gfa_in, gfa_k, orig_names, gfa_tmp_dir, active_fa
+    if gfa_records:
+        logger.info(
+            "assembly.gfa (%s) contains %d nodes but no L edges; falling back to unitigs FASTA + exact overlap graph",
+            gfa_path, len(gfa_records),
+        )
+    return None
+
+
 def assemble_hybrid_from_unitigs(
     unitigs_fa: str,
     ont_fq: str,
@@ -1795,20 +1918,11 @@ def assemble_hybrid_from_unitigs(
     used_full_unitigs = False
 
     t_dbg = time.time()
-    if prefer_full_unitigs:
-        gfa_path = os.path.join(os.path.dirname(os.path.abspath(unitigs_fa)), "assembly.gfa")
-        if os.path.exists(gfa_path):
-            gfa_records, gfa_out, gfa_in, gfa_k = _load_hybrid_gfa(gfa_path)
-            if gfa_records and (gfa_out or gfa_in or len(gfa_records) > 0):
-                records = gfa_records
-                out_edges = gfa_out
-                in_edges = gfa_in
-                dominant_k = gfa_k
-                used_gfa_graph = True
-                used_full_unitigs = True
-                gfa_tmp_dir = tempfile.mkdtemp(prefix="ngcs_gfa_fa_")
-                active_unitigs_fa = os.path.join(gfa_tmp_dir, "gfa_nodes.fasta")
-                _write_gfa_nodes_fasta(active_unitigs_fa, records)
+    gfa_loaded = _try_load_gfa_graph(unitigs_fa, prefer_full_unitigs)
+    if gfa_loaded is not None:
+        records, out_edges, in_edges, dominant_k, orig_names, gfa_tmp_dir, active_unitigs_fa = gfa_loaded
+        used_gfa_graph = True
+        used_full_unitigs = True
 
     if not used_gfa_graph:
         records, orig_names, active_unitigs_fa, used_full_unitigs = _load_hybrid_unitigs(unitigs_fa, prefer_full_unitigs)
@@ -1945,12 +2059,23 @@ def assemble_hybrid_from_unitigs(
             for s in final_scaffolds:
                 if "sequence" in s:
                     s["length"] = len(s["sequence"])
+            if isinstance(polypolish_stats, dict):
+                polypolish_stats.setdefault("status", "ok")
         except ImportError as exc:
-            logger.warning("polypolish_lite 不可用，跳过短读抛光: %s", exc)
-            polypolish_stats = {"status": "skipped", "reason": f"import_error: {exc}"}
+            logger.warning("polypolish_lite 不可用，跳过短读抛光 (r1=%s, scaffolds=%d): %s", sr_r1, len(final_scaffolds), exc)
+            polypolish_stats = {"status": "skipped", "fallback_used": True, "reason": f"import_error: {exc}"}
         except Exception as exc:
-            logger.warning("polypolish_lite 抛光失败，保留原 scaffold: %s", exc)
-            polypolish_stats = {"status": "failed", "error": str(exc)}
+            logger.warning(
+                "polypolish_lite 抛光失败，保留原 scaffold (r1=%s, r2=%s, scaffolds=%d, type=%s): %s",
+                sr_r1, sr_r2, len(final_scaffolds), type(exc).__name__, exc,
+                exc_info=True,
+            )
+            polypolish_stats = {
+                "status": "failed",
+                "fallback_used": True,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+            }
         stage_timings["polypolish_s"] = round(time.time() - t_pol, 3)
 
     _write_hybrid_fasta(output_fasta, final_scaffolds, "Contig")

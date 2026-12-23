@@ -82,11 +82,31 @@ def _write_fasta_records(path: str, records: List[Tuple[str, str, bool, float]])
 
 
 def load_paired_reads(fq1: str, fq2: str, max_pairs: Optional[int] = None) -> List[Tuple[str, str]]:
-    """Load synchronized paired FASTQ sequences, applying limits per pair."""
+    """Load synchronized paired FASTQ sequences (or single-end when fq2 is empty/'-'), applying limits per pair/read."""
     open1 = gzip.open if fq1.endswith(".gz") else open
-    open2 = gzip.open if fq2.endswith(".gz") else open
     pairs: List[Tuple[str, str]] = []
-    with open1(fq1, "rt", errors="ignore") as f1, open2(fq2, "rt", errors="ignore") as f2:
+    if not fq2 or fq2 == "-":
+        with open1(fq1, "rt", encoding="utf-8", errors="ignore") as f1:
+            while max_pairs is None or max_pairs <= 0 or len(pairs) < max_pairs:
+                rec1 = [f1.readline() for _ in range(4)]
+                if not rec1[0]:
+                    break
+                if any(not line for line in rec1):
+                    raise ValueError("Truncated FASTQ record in single-end input")
+                if not rec1[0].startswith("@"):
+                    raise ValueError("Malformed FASTQ record: header must start with '@'")
+                if not rec1[2].startswith("+"):
+                    raise ValueError("Malformed FASTQ record: separator must start with '+'")
+                s1 = rec1[1].strip().upper()
+                if s1 and "N" not in s1:
+                    pairs.append((s1, ""))
+        return pairs
+
+    open2 = gzip.open if fq2.endswith(".gz") else open
+    with (
+        open1(fq1, "rt", encoding="utf-8", errors="ignore") as f1,
+        open2(fq2, "rt", encoding="utf-8", errors="ignore") as f2,
+    ):
         while max_pairs is None or max_pairs <= 0 or len(pairs) < max_pairs:
             rec1 = [f1.readline() for _ in range(4)]
             rec2 = [f2.readline() for _ in range(4)]
@@ -234,7 +254,7 @@ def select_adaptive_k_tiers(fq1: str, fallback: str = DEFAULT_K_TIERS, sample_re
     if p90 >= 180:
         return "21,31,55,77,99,127,155"
     if p90 >= 140:
-        return "21,31,55,77,99,119,127"
+        return "21,31,55,77,99,119"
     if p90 >= 95:
         return "21,33,55,77,85"
     return "21,33,55,67"
@@ -253,13 +273,14 @@ class NGCSSrAssembler:
         cpu_ratio: float = 0.90,
         mode: str = "isolate",
         enable_qc: bool = True,
-        k_tiers: str = "21,31,55,77,99,119",
+        k_tiers: str = DEFAULT_K_TIERS,
         min_containment_identity: Optional[float] = None,
         min_contig_len: Optional[int] = None,
         verbose: bool = True,
         allow_gap_n: bool = False,
         enable_error_correction: bool = False,
         enable_scaffolding: Optional[bool] = None,
+        enable_polypolish: bool = False,
         pe_max_pairs: int = 100000,
         pe_win_size: int = 600,
         engine: str = "native",
@@ -271,6 +292,7 @@ class NGCSSrAssembler:
         self.enable_qc = enable_qc
         self.enable_error_correction = enable_error_correction
         self.enable_scaffolding = enable_scaffolding
+        self.enable_polypolish = enable_polypolish
         self.k_tiers = k_tiers
         self.allow_gap_n = allow_gap_n
         self.pe_max_pairs = pe_max_pairs
@@ -298,6 +320,8 @@ class NGCSSrAssembler:
             self.min_contig_len = 500
 
         self.verbose = verbose
+        self._last_native_pool_mode: str = "unknown"
+        self._last_native_streaming_note: str = ""
 
     def _log(self, msg: str) -> None:
         if self.verbose:
@@ -313,6 +337,7 @@ class NGCSSrAssembler:
         out_manifest_json: str,
         out_repeat_json: str,
         max_reads: Optional[int],
+        out_scaffolds_fasta: Optional[str] = None,
     ) -> Tuple[int, float, str]:
         has_r2 = bool(fq2 and fq2 != "-")
         max_pairs = (max(1, max_reads // 2) if has_r2 else max_reads) if (max_reads and max_reads > 0) else 0
@@ -337,10 +362,16 @@ class NGCSSrAssembler:
             to_exec_path(out_repeat_json, use_wsl=use_wsl),
             to_exec_path(out_gfa, use_wsl=use_wsl),
         ]
+        if self.allow_gap_n:
+            cmd.append("--scaffold-gaps")
+            if out_scaffolds_fasta:
+                cmd.extend(["--out-scaffolds", to_exec_path(out_scaffolds_fasta, use_wsl=use_wsl)])
 
         import subprocess
         import threading
 
+        self._last_native_pool_mode = "unknown"
+        self._last_native_streaming_note = ""
         t0 = time.time()
         stderr_chunks: List[str] = []
         proc = popen_process(
@@ -364,7 +395,17 @@ class NGCSSrAssembler:
         if proc.stdout is not None:
             for out_line in proc.stdout:
                 cleaned = out_line.rstrip("\r\n")
-                if cleaned and self.verbose:
+                if not cleaned:
+                    continue
+                if "pool=streaming" in cleaned:
+                    self._last_native_pool_mode = "streaming"
+                    if not self._last_native_streaming_note:
+                        self._last_native_streaming_note = cleaned
+                elif "pool=memory" in cleaned:
+                    self._last_native_pool_mode = "memory"
+                elif ("4 Gbp" in cleaned or "4Gbp" in cleaned or "streaming" in cleaned.lower()) and not self._last_native_streaming_note:
+                    self._last_native_streaming_note = cleaned
+                if self.verbose:
                     self._log(cleaned)
         rc = proc.wait()
         err_thread.join(timeout=2.0)
@@ -403,6 +444,7 @@ class NGCSSrAssembler:
             run_ec = env_ec.strip() in ("1", "true", "True", "yes") if env_ec is not None else False
         if not run_ec:
             if self.enable_error_correction and self.engine == "native" and has_native_bin:
+                self._log("[Phase 00c] Native C++20 engine uses built-in quality-aware error correction (external SPAdes BayesHammer skipped).")
                 return active_fq1, active_fq2, {"status": "SKIPPED_BUILTIN_SPECTRAL_DENOISE"}
             return active_fq1, active_fq2, {}
         from src.assembly.ngcs.qc.bayes_hammer import BayesHammerFilter
@@ -441,6 +483,7 @@ class NGCSSrAssembler:
         t_start: float,
     ) -> Optional[dict]:
         self._log("[Phase 00b] Dispatching to Native C++20 v2 Compact Bidirected Unitig Engine...")
+        scaffolds_path = os.path.join(output_dir, "assembly.scaffolds.fasta")
         rc, cxx_dur, cxx_err = self._run_native_cxx(
             cmd_prefix=cmd_prefix,
             use_wsl=use_wsl,
@@ -450,6 +493,7 @@ class NGCSSrAssembler:
             out_manifest_json=cxx_manifest_path,
             out_repeat_json=repeat_json_path,
             max_reads=max_reads,
+            out_scaffolds_fasta=scaffolds_path if self.allow_gap_n else None,
         )
         if rc != 0 or not os.path.exists(unitigs_path) or os.path.getsize(unitigs_path) == 0:
             self._log(f"[!] Native binary returned rc={rc} ({cxx_err}), falling back to Python engine...")
@@ -470,8 +514,10 @@ class NGCSSrAssembler:
             if (isinstance(tiers, list) and tiers and isinstance(tiers[-1], dict) and tiers[-1].get("k"))
             else 0
         )
+        use_native_scaf = bool(self.allow_gap_n and os.path.exists(scaffolds_path) and os.path.getsize(scaffolds_path) > 0)
+        primary_source_fa = scaffolds_path if use_native_scaf else unitigs_path
         raw_contigs, cxx_circ_map, cxx_cov_map = _parse_fasta_with_meta(
-            unitigs_path, read_len_mean=read_len_mean, kmer_size=final_k
+            primary_source_fa, read_len_mean=read_len_mean, kmer_size=final_k
         )
         min_len_filter = self.min_contig_len if self.min_contig_len else 500
         filtered_contigs = [c for c in raw_contigs if len(c[1]) >= min_len_filter or cxx_circ_map.get(c[0], False)] or raw_contigs
@@ -490,9 +536,44 @@ class NGCSSrAssembler:
             if env_scaf is not None
             else (self.enable_scaffolding if self.enable_scaffolding is not None else False)
         )
+        if use_native_scaf:
+            do_scaffold = False
         final_results, scaf_depths_list, scaf_dur = self._maybe_scaffold_native(
             do_scaffold, filtered_contigs, filtered_fa, active_fq1, active_fq2, output_dir, cxx_circ_map, cxx_cov_map
         )
+        polypolish_stats: Dict[str, Any] = {}
+        env_pp = os.environ.get("NGCS_SR_ENABLE_POLYPOLISH", "").strip().lower()
+        do_polypolish = self.enable_polypolish or (env_pp in ("1", "true", "yes"))
+        if do_polypolish and final_results:
+            from src.assembly.ngcs.runtime import resolve_tool_runner
+
+            mm2_cmd, _mm2_wsl = resolve_tool_runner("minimap2")
+            if not mm2_cmd:
+                self._log("[PolypolishLite] 未检测到 minimap2，跳过可选短读抛光。")
+                polypolish_stats = {"status": "SKIPPED_NO_MINIMAP2"}
+            else:
+                from src.assembly.ngcs.shortread.polypolish_lite import polish_scaffolds_polypolish
+
+                pp_in = [
+                    {
+                        "name": f"ngcs_scaffold_{i + 1}",
+                        "sequence": seq,
+                        "length": len(seq),
+                        "circular": circ,
+                        "depth": float(scaf_depths_list[i]) if i < len(scaf_depths_list) else 0.0,
+                    }
+                    for i, (_n, seq, circ) in enumerate(final_results)
+                ]
+                pp_out, polypolish_stats = polish_scaffolds_polypolish(
+                    pp_in,
+                    active_fq1,
+                    active_fq2 if (active_fq2 and active_fq2 != "-") else None,
+                    threads=self.threads,
+                    max_rounds=2,
+                    logger_fn=self._log,
+                )
+                final_results = [(item["name"], item["sequence"], bool(item.get("circular", False))) for item in pp_out]
+                scaf_depths_list = [float(item.get("depth", 0.0)) for item in pp_out]
         depth_source = "pe_scaffolder" if (do_scaffold and scaf_depths_list) else ("cxx_kmer_coverage" if any(d > 0 for d in scaf_depths_list) else "none")
         _write_fasta_records(
             fasta_path,
@@ -526,6 +607,15 @@ class NGCSSrAssembler:
             "input_fastq1": fq1, "input_fastq2": fq2, "clean_fastq1": active_fq1, "clean_fastq2": active_fq2,
             "qc_metrics": qc_result_dict, "error_correction": ec_result_dict,
             "output_fasta": fasta_path, "unitigs_fasta": unitigs_path,
+            "contigs_fasta": unitigs_path,
+            "scaffolds_fasta": scaffolds_path if use_native_scaf else "",
+            "scaffold_gaps_enabled": bool(self.allow_gap_n),
+            "gap_scaffolds_joined": int(cxx_manifest_data.get("gap_scaffolds_joined", 0)),
+            "total_n_bases": int(cxx_manifest_data.get("total_n_bases", 0)),
+            "polypolish_stats": polypolish_stats,
+            "read_pool_mode": self._last_native_pool_mode,
+            "streaming_mode": self._last_native_pool_mode == "streaming",
+            "streaming_note": self._last_native_streaming_note,
             "repeat_resolvability_path": repeat_json_path if os.path.exists(repeat_json_path) else "",
             "repeat_status": cxx_manifest_data.get("repeat_status", ""),
             "total_contigs": summary["total_contigs"], "total_length_bp": summary["total_length_bp"],
@@ -602,8 +692,9 @@ class NGCSSrAssembler:
 
             self._log("[Phase 00b] Dispatching to paired-end multi-k DBG + physical-link solver...")
             t_pair_start = time.time()
+            fq2_arg = active_fq2 if (active_fq2 and active_fq2 != "-") else None
             paired_result = assemble_paired_end(
-                fq1_path=active_fq1, fq2_path=active_fq2, output_fasta=fasta_path, output_contigs_fasta=unitigs_path,
+                fq1_path=active_fq1, fq2_path=fq2_arg, output_fasta=fasta_path, output_contigs_fasta=unitigs_path,
                 max_reads=max_reads, threads=self.threads, mode=self.mode,
                 k_schedule=k_schedule, min_cov_schedule=min_cov_schedule, min_contig_len=self.min_contig_len,
             )
@@ -749,8 +840,11 @@ class NGCSSrAssembler:
     ) -> dict:
         self._log("[Phase 01] Stream Ingestion of Paired-End Reads (Pure Python Fallback)...")
         paired_reads = load_paired_reads(active_fq1, active_fq2, max_pairs=max_reads)
-        cached_reads = [sequence for pair in paired_reads for sequence in pair]
-        self._log(f"      -> Loaded {len(paired_reads):,} clean read pairs ({len(cached_reads):,} reads).")
+        cached_reads = [sequence for pair in paired_reads for sequence in pair if sequence]
+        if active_fq2 and active_fq2 != "-":
+            self._log(f"      -> Loaded {len(paired_reads):,} clean read pairs ({len(cached_reads):,} reads).")
+        else:
+            self._log(f"      -> Loaded {len(cached_reads):,} clean single-end reads.")
 
         if self.mode in ["metagenome_deep", "unconstrained"]:
             tier_configs = list(zip([21, 27, 35, 55, 77, 95, 115], [1, 1, 1, 1, 1, 1, 1]))
@@ -864,11 +958,12 @@ def assemble_short_reads(
     threads: int = 0,
     cpu_ratio: float = 0.90,
     mode: str = "isolate",
-    k_tiers: str = "21,31,55,77,99,119",
+    k_tiers: str = DEFAULT_K_TIERS,
     max_reads: Optional[int] = None,
     enable_qc: bool = True,
     enable_error_correction: bool = False,
     enable_scaffolding: Optional[bool] = None,
+    enable_polypolish: bool = False,
     min_containment_identity: Optional[float] = None,
     min_contig_len: Optional[int] = None,
     verbose: bool = True,
@@ -884,6 +979,7 @@ def assemble_short_reads(
         enable_qc=enable_qc,
         enable_error_correction=enable_error_correction,
         enable_scaffolding=enable_scaffolding,
+        enable_polypolish=enable_polypolish,
         k_tiers=k_tiers,
         min_containment_identity=min_containment_identity,
         min_contig_len=min_contig_len,
