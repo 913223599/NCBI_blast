@@ -3396,7 +3396,7 @@ def test_push_strain_records_to_remote_uses_batch_writer(tmp_path: Path) -> None
             """,
             (
                 "rec-batch-push",
-                "QDBA0001",
+                "HJBV0001",
                 "Vibrio",
                 "ORIG-1",
                 "Bacteria",
@@ -3414,10 +3414,37 @@ def test_push_strain_records_to_remote_uses_batch_writer(tmp_path: Path) -> None
                     ensure_ascii=False,
                 ),
                 "2026-12-01T00:00:00Z",
-                "QDBA0001",
+                "HJBV0001",
                 "-",
                 "B",
-                "QDBA",
+                "HJBV",
+                1,
+                1,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO records (
+                id, name, species, strain, sample_type, source, host, country,
+                metadata, added_at, sample_code, code_source, code_category,
+                code_genus, code_serial, code_passage
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "rec-batch-push-phage",
+                "HJPV0001",
+                "Vibrio phage",
+                "HP-1",
+                "Phage",
+                "seawater",
+                "HJBV0001",
+                "China",
+                json.dumps({"speciesCn": "弧菌噬菌体", "storageDate": "2026-12-01"}, ensure_ascii=False),
+                "2026-12-01T00:00:00Z",
+                "HJPV0001",
+                "-",
+                "P",
+                "HJPV",
                 1,
                 1,
             ),
@@ -3425,16 +3452,17 @@ def test_push_strain_records_to_remote_uses_batch_writer(tmp_path: Path) -> None
         conn.commit()
 
     res = svc.push_strain_records_to_remote(
-        {"connector_id": connector["id"], "sample_codes": ["QDBA0001"]}
+        {"connector_id": connector["id"], "sample_codes": ["HJBV0001", "HJPV0001"]}
     )
     assert res["ok"] is True
     assert res["pushed_count"] == 1
+    assert res["skipped_codes"] == ["HJPV0001"]
+    assert "已跳过 1 条不属于该连接器的记录" in res["message"]
     assert len(writer.records) == 1
     sent = writer.records[0]
-    assert sent["sample_code"] == "QDBA0001"
-    assert sent["sheet_name"] == "QDBA"
+    assert sent["sample_code"] == "HJBV0001"
+    assert sent["sheet_name"] == "HJBV"
     assert sent["updates"]["species"] == "弧菌"
     assert sent["updates"]["growthTemp"] == "28"
     assert sent["updates"]["is_verified"] == "是"
     assert sent["updates"]["storage_date"] == "2026-12-01"
-

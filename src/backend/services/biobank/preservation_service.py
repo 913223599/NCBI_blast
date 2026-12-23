@@ -3615,9 +3615,23 @@ class PreservationService:
             for r in rule_rows
             if str(r["genus_code"] or "").strip() and str(r["sheet_name"] or "").strip()
         }
+        # 连接器只负责自己工作簿内的分表，避免把另一类台账的记录误推给缺少分表的连接器。
+        known_sheet_names = {
+            str(name).strip()
+            for name in self._load_known_remote_sheet_names(connector)
+            if str(name).strip()
+        }
+        connector_name = str(connector.get("name") or "")
+        connector_name_lower = connector_name.lower()
+        connector_scope = ""
+        if "噬菌体" in connector_name or "phage" in connector_name_lower:
+            connector_scope = "viral"
+        elif "细菌" in connector_name or "菌株" in connector_name or "bacteria" in connector_name_lower:
+            connector_scope = "bacterial"
 
         batch_records: List[Dict[str, Any]] = []
         skipped_codes: List[str] = []
+        skipped_reasons: Dict[str, str] = {}
         for row in rows:
             record = dict(row)
             code = str(record.get("sample_code") or "").strip().upper()
@@ -3626,6 +3640,14 @@ class PreservationService:
             if requested_codes and code not in requested_codes:
                 continue
             meta = _parse_record_meta_dict(record.get("metadata"))
+            remote_sync_raw = meta.get("remoteSync")
+            remote_sync = remote_sync_raw if isinstance(remote_sync_raw, dict) else {}
+            linked_connector_id = str(
+                remote_sync.get("connectorId")
+                or meta.get("sourceConnectorId")
+                or meta.get("connectorId")
+                or ""
+            ).strip()
             sample_type = str(record.get("sample_type") or "").strip().lower()
             genus_code = str(record.get("code_genus") or "").strip().upper()
             is_phage = sample_type in {"phage", "bacteriophage", "噬菌体"} or is_phage_genus_code(
@@ -3639,7 +3661,21 @@ class PreservationService:
             ).strip()
             if not sheet_name:
                 skipped_codes.append(code)
+                skipped_reasons[code] = "缺少目标工作表名"
                 continue
+            if linked_connector_id and linked_connector_id != str(connector.get("id") or ""):
+                skipped_codes.append(code)
+                skipped_reasons[code] = f"记录属于其他连接器 {linked_connector_id}"
+                continue
+            if known_sheet_names and sheet_name not in known_sheet_names:
+                skipped_codes.append(code)
+                skipped_reasons[code] = f"工作表「{sheet_name}」不在当前连接器工作簿内"
+                continue
+            if not linked_connector_id and connector_scope:
+                if (connector_scope == "viral") != is_phage:
+                    skipped_codes.append(code)
+                    skipped_reasons[code] = "记录类型不在当前连接器范围内"
+                    continue
             updates: Dict[str, str] = {}
             species_text = str(meta.get("speciesCn") or record.get("species") or "").strip()
             origin_text = str(
@@ -3723,7 +3759,8 @@ class PreservationService:
                 "pushed_count": 0,
                 "failed_count": 0,
                 "skipped_codes": skipped_codes,
-                "message": "没有可回写的本地台账记录。",
+                "skipped_reasons": skipped_reasons,
+                "message": "没有属于该连接器的可回写台账记录。",
             }
         secrets = self.pipeline.secret_store.get_secrets(connector["id"])
         remote_res = cast(RemoteWriteResult, batch_writer(
@@ -3735,15 +3772,19 @@ class PreservationService:
         if remote_res.ok:
             self._refresh_connector_fingerprint_after_write(connector)
         details = remote_res.details or {}
+        skipped_note = (
+            f"；已跳过 {len(skipped_codes)} 条不属于该连接器的记录" if skipped_codes else ""
+        )
         return {
             "ok": bool(remote_res.ok),
             "verified": bool(remote_res.verified),
             "pushed_count": len(remote_res.synced_codes),
             "failed_count": len(remote_res.failed_codes),
             "skipped_codes": skipped_codes,
+            "skipped_reasons": skipped_reasons,
             "failed_codes": list(remote_res.failed_codes),
             "remote_result": remote_res.model_dump(),
-            "message": remote_res.message,
+            "message": f"{remote_res.message}{skipped_note}",
             "records": details.get("records") or {},
         }
 

@@ -486,6 +486,7 @@ export const biobankPreservationDomain = {
     failed_count?: number
     failed_codes?: string[]
     skipped_codes?: string[]
+    skipped_reasons?: Record<string, string>
     message?: string
     remote_result?: PreservationRemoteResult
     success?: boolean
