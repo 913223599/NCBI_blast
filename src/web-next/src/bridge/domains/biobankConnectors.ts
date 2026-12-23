@@ -285,6 +285,23 @@ export interface PushMatchingResult {
   error?: string
 }
 
+export interface PushStrainRecordsResult {
+  ok?: boolean
+  verified?: boolean
+  pushed_count?: number
+  changed_count?: number
+  unchanged_count?: number
+  checked_count?: number
+  failed_count?: number
+  failed_codes?: string[]
+  skipped_codes?: string[]
+  skipped_reasons?: Record<string, string>
+  message?: string
+  remote_result?: Record<string, unknown>
+  success?: boolean
+  error?: string
+}
+
 export const biobankConnectorsDomain = {
   async listBiobankPlugins(): Promise<{ plugins?: BiobankPluginItem[]; success?: boolean; error?: string }> {
     return await apiGet('/api/biobank/plugins')
@@ -608,6 +625,17 @@ export const biobankConnectorsDomain = {
     return await apiPost<PushMatchingResult>(
       `/api/biobank/connectors/${encodeURIComponent(connectorId)}/push-matching`,
       payload ?? {}
+    )
+  },
+
+  async pushStrainRecordsToConnector(
+    connectorId: string,
+    payload?: { sample_codes?: string[] }
+  ): Promise<PushStrainRecordsResult> {
+    return await apiPost<PushStrainRecordsResult>(
+      `/api/biobank/connectors/${encodeURIComponent(connectorId)}/push-strain-records`,
+      payload ?? {},
+      { timeoutMs: 180_000 }
     )
   },
 

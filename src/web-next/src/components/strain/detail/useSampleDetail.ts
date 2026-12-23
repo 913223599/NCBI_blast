@@ -227,9 +227,27 @@ function buildRemoteFieldUpdates(
       toFieldText(oldMeta.optimalHostCode) || toFieldText(oldMeta.hostStrain),
       toFieldText(newMeta.optimalHostCode) || toFieldText(newMeta.hostStrain),
     )
-    push('growthTemp', toFieldText(oldMeta.growthTemp), toFieldText(newMeta.growthTemp))
-    push('maxTiter', toFieldText(oldMeta.maxTiter), toFieldText(newMeta.maxTiter))
-    push('storageTiter', toFieldText(oldMeta.storageTiter), toFieldText(newMeta.storageTiter))
+    push(
+      'growthTemp',
+      toFieldText(oldMeta.growthTemp) || toFieldText(oldMeta.growth_temp),
+      toFieldText(newMeta.growthTemp) || toFieldText(newMeta.growth_temp),
+    )
+    push(
+      'maxTiter',
+      toFieldText(oldMeta.maxTiter) || toFieldText(oldMeta.max_titer),
+      toFieldText(newMeta.maxTiter) || toFieldText(newMeta.max_titer),
+    )
+    push(
+      'storageTiter',
+      toFieldText(oldMeta.storageTiter) ||
+        toFieldText(oldMeta.storage_titer) ||
+        toFieldText(oldMeta.titer) ||
+        toFieldText(oldMeta.potency),
+      toFieldText(newMeta.storageTiter) ||
+        toFieldText(newMeta.storage_titer) ||
+        toFieldText(newMeta.titer) ||
+        toFieldText(newMeta.potency),
+    )
     push('optimalMedium', toFieldText(oldMeta.optimalMedium), toFieldText(newMeta.optimalMedium))
     push('lifestyle', toFieldText(oldMeta.lifestyle), toFieldText(newMeta.lifestyle))
     push(

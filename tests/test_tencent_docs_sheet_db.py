@@ -1246,6 +1246,27 @@ def test_update_strain_fields_batch_remote_writes_deltas_and_verifies_live() -> 
     assert fake_page.sheets["s_sbx"]["cells"][(3, 7)] == "tdh+, trh-"
     assert fake_page.sheets["s_sbx"]["cells"][(2, 7)] == "aerA"
 
+    res_noop = writer.update_strain_fields_batch_remote(
+        {"doc_url": "https://docs.qq.com/sheet/DExampleSheetId0001"},
+        {},
+        records=[
+            {
+                "sample_code": "HJBV0001",
+                "sheet_name": "HJBV",
+                "updates": {"virulenceGenes": "aerA", "growthTemp": "28℃"},
+            },
+            {
+                "sample_code": "HJBV0002",
+                "sheet_name": "HJBV",
+                "updates": {"virulenceGenes": "tdh+, trh-"},
+            },
+        ],
+    )
+    assert res_noop.ok is True
+    assert res_noop.verified is True
+    assert res_noop.details["changed_count"] == 0
+    assert "未发现需要回写的字段变更" in res_noop.message
+
 
 def test_roundtrip_verification_accepts_equivalent_numeric_and_date_formats() -> None:
     from datetime import datetime
@@ -4348,7 +4369,6 @@ def test_clear_range_large_fallback_chunks_by_200_and_incomplete_lazy_load_marks
     fake_page.sheets["s_big"]["cells"] = {(0, 0): "H1", (1, 0): "V1"}
     live = sess.read_sheet_live("HJBV-汇总", max_rows=800, max_cols=20)
     assert live["truncated"] is True
-
 
 
 

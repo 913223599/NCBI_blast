@@ -942,6 +942,18 @@ _REMOTE_LIFESTYLE_TO_LOCAL: Dict[str, str] = {
 }
 
 
+def _meta_text(meta: Dict[str, Any], *keys: str) -> str:
+    """按候选键读取 metadata 文本，兼容历史驼峰/下划线及效价键差异。"""
+    for key in keys:
+        raw = meta.get(key)
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if text:
+            return text
+    return ""
+
+
 def _merge_remote_headers_into_record(
     meta: Dict[str, Any],
     updated_fields: Dict[str, Any],
@@ -994,6 +1006,9 @@ def _merge_remote_headers_into_record(
                 meta["originalCode"] = text
         elif hdr == "生活习性":
             meta["lifestyle"] = _REMOTE_LIFESTYLE_TO_LOCAL.get(text, text)
+        elif hdr == "入库效价":
+            meta["storageTiter"] = text
+            meta["titer"] = text
 
     country_val, source_out, host_val, origin_meta = _extract_origin_and_host_semantics(
         origin_raw,
@@ -3654,8 +3669,7 @@ class PreservationService:
                 genus_code
             )
             sheet_name = str(
-                meta.get("remoteSheet")
-                or meta.get("sourceSheet")
+                _meta_text(meta, "remoteSheet", "sourceSheet")
                 or genus_sheet_map.get(genus_code)
                 or ("杂菌" if genus_code == "ZJ" else genus_code)
             ).strip()
@@ -3681,67 +3695,116 @@ class PreservationService:
                     skipped_reasons[code] = "记录类型不在当前连接器范围内"
                     continue
             updates: Dict[str, str] = {}
-            species_text = str(meta.get("speciesCn") or record.get("species") or "").strip()
-            origin_text = str(
-                meta.get("rawOrigin") or record.get("country") or record.get("source") or ""
+            species_text = _meta_text(meta, "speciesCn", "species_cn") or str(
+                record.get("species") or ""
             ).strip()
+            origin_text = (
+                _meta_text(meta, "rawOrigin", "raw_origin")
+                or str(record.get("country") or record.get("source") or "").strip()
+            )
             common_updates = {
                 "species": species_text,
                 "position": str(record.get("position") or "").strip(),
-                "storage_date": str(meta.get("storageDate") or record.get("collection_date") or "").strip(),
-                "source_flag": str(meta.get("sourceFlag") or "").strip(),
-                "is_verified": str(meta.get("isVerified") or "").strip(),
-                "is_sequenced": str(meta.get("isSequenced") or "").strip(),
-                "originalCode": str(meta.get("originalCode") or record.get("strain") or "").strip(),
+                "storage_date": _meta_text(meta, "storageDate", "storage_date")
+                or str(record.get("collection_date") or "").strip(),
+                "source_flag": _meta_text(meta, "sourceFlag", "source_flag"),
+                "is_verified": _meta_text(
+                    meta, "isVerified", "is_verified", "is_verified_flag"
+                ),
+                "is_sequenced": _meta_text(
+                    meta, "isSequenced", "is_sequenced", "is_sequenced_flag"
+                ),
+                "originalCode": _meta_text(meta, "originalCode", "original_code")
+                or str(record.get("strain") or "").strip(),
             }
             if is_phage:
                 common_updates.update(
                     {
                         "source": origin_text,
-                        "phageOriginalCode": str(
-                            meta.get("phageOriginalCode") or record.get("strain") or ""
-                        ).strip(),
-                        "initialHostCode": str(meta.get("initialHostCode") or "").strip(),
-                        "optimalHostCode": str(
-                            meta.get("optimalHostCode")
-                            or meta.get("hostStrain")
-                            or record.get("host")
-                            or ""
-                        ).strip(),
-                        "growthTemp": str(meta.get("growthTemp") or "").strip(),
-                        "maxTiter": str(meta.get("maxTiter") or "").strip(),
-                        "storageTiter": str(meta.get("storageTiter") or "").strip(),
-                        "optimalMedium": str(meta.get("optimalMedium") or "").strip(),
-                        "lifestyle": str(meta.get("lifestyle") or "").strip(),
-                        "hasDepolymeraseHalo": str(meta.get("hasDepolymeraseHalo") or "").strip(),
-                        "isBaseFormula": str(meta.get("isBaseFormula") or "").strip(),
+                        "phageOriginalCode": _meta_text(
+                            meta, "phageOriginalCode", "phage_original_code"
+                        )
+                        or str(record.get("strain") or "").strip(),
+                        "initialHostCode": _meta_text(
+                            meta, "initialHostCode", "initial_host_code"
+                        ),
+                        "optimalHostCode": _meta_text(
+                            meta,
+                            "optimalHostCode",
+                            "optimal_host_code",
+                            "hostStrain",
+                            "host_strain",
+                        )
+                        or str(record.get("host") or "").strip(),
+                        "growthTemp": _meta_text(meta, "growthTemp", "growth_temp"),
+                        "maxTiter": _meta_text(meta, "maxTiter", "max_titer"),
+                        "storageTiter": _meta_text(
+                            meta,
+                            "storageTiter",
+                            "storage_titer",
+                            "stockTiter",
+                            "stock_titer",
+                            "titer",
+                            "potency",
+                        ),
+                        "optimalMedium": _meta_text(
+                            meta, "optimalMedium", "optimal_medium"
+                        ),
+                        "lifestyle": _meta_text(meta, "lifestyle"),
+                        "hasDepolymeraseHalo": _meta_text(
+                            meta, "hasDepolymeraseHalo", "has_depolymerase_halo"
+                        ),
+                        "isBaseFormula": _meta_text(
+                            meta, "isBaseFormula", "is_base_formula"
+                        ),
                     }
                 )
             else:
                 common_updates.update(
                     {
                         "source": origin_text,
-                        "hostSample": str(
-                            meta.get("hostSample") or meta.get("hostStrain") or record.get("host") or ""
-                        ).strip(),
-                        "virulenceGenes": str(meta.get("virulenceGenes") or "").strip(),
-                        "growthTemp": str(meta.get("growthTemp") or "").strip(),
-                        "selectivePlate1": str(meta.get("selectivePlate1") or "").strip(),
-                        "selectivePlate2": str(meta.get("selectivePlate2") or "").strip(),
-                        "oxidaseTest": str(meta.get("oxidaseTest") or "").strip(),
-                        "catalaseTest": str(meta.get("catalaseTest") or "").strip(),
-                        "isAmplificationHost": str(meta.get("isAmplificationHost") or "").strip(),
-                        "canBeLysed": str(meta.get("canBeLysed") or "").strip(),
-                        "lyticPhageIds": str(meta.get("lyticPhageIds") or "").strip(),
-                        "commercialProductLysisTest": str(
-                            meta.get("commercialProductLysisTest") or ""
-                        ).strip(),
+                        "hostSample": _meta_text(
+                            meta,
+                            "hostSample",
+                            "host_sample",
+                            "hostStrain",
+                            "host_strain",
+                        )
+                        or str(record.get("host") or "").strip(),
+                        "virulenceGenes": _meta_text(
+                            meta, "virulenceGenes", "virulence_genes"
+                        ),
+                        "growthTemp": _meta_text(meta, "growthTemp", "growth_temp"),
+                        "selectivePlate1": _meta_text(
+                            meta, "selectivePlate1", "selective_plate_1"
+                        ),
+                        "selectivePlate2": _meta_text(
+                            meta, "selectivePlate2", "selective_plate_2"
+                        ),
+                        "oxidaseTest": _meta_text(meta, "oxidaseTest", "oxidase_test"),
+                        "catalaseTest": _meta_text(
+                            meta, "catalaseTest", "catalase_test"
+                        ),
+                        "isAmplificationHost": _meta_text(
+                            meta, "isAmplificationHost", "is_amplification_host"
+                        ),
+                        "canBeLysed": _meta_text(meta, "canBeLysed", "can_be_lysed"),
+                        "lyticPhageIds": _meta_text(
+                            meta, "lyticPhageIds", "lytic_phage_ids"
+                        ),
+                        "commercialProductLysisTest": _meta_text(
+                            meta,
+                            "commercialProductLysisTest",
+                            "commercial_product_lysis_test",
+                        ),
                     }
                 )
             for key, value in common_updates.items():
                 if value:
                     updates[key] = value
-            raw_expected_row = meta.get("remoteExcelRow") or meta.get("remoteRow")
+            raw_expected_row = _meta_text(
+                meta, "remoteExcelRow", "remoteRow", "remote_row"
+            )
             expected_row = (
                 int(raw_expected_row)
                 if isinstance(raw_expected_row, int)
@@ -3776,13 +3839,19 @@ class PreservationService:
         if remote_res.ok:
             self._refresh_connector_fingerprint_after_write(connector)
         details = remote_res.details or {}
+        changed_count = int(details.get("changed_count", len(remote_res.synced_codes)) or 0)
+        unchanged_count = int(details.get("unchanged_count", 0) or 0)
+        checked_count = int(details.get("checked_count", len(remote_res.synced_codes)) or 0)
         skipped_note = (
             f"；已跳过 {len(skipped_codes)} 条不属于该连接器的记录" if skipped_codes else ""
         )
         return {
             "ok": bool(remote_res.ok),
             "verified": bool(remote_res.verified),
-            "pushed_count": len(remote_res.synced_codes),
+            "pushed_count": changed_count,
+            "changed_count": changed_count,
+            "unchanged_count": unchanged_count,
+            "checked_count": checked_count,
             "failed_count": len(remote_res.failed_codes),
             "skipped_codes": skipped_codes,
             "skipped_reasons": skipped_reasons,

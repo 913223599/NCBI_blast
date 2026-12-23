@@ -3466,3 +3466,136 @@ def test_push_strain_records_to_remote_uses_batch_writer(tmp_path: Path) -> None
     assert sent["updates"]["growthTemp"] == "28"
     assert sent["updates"]["is_verified"] == "是"
     assert sent["updates"]["storage_date"] == "2026-12-01"
+
+
+def test_push_strain_records_reads_legacy_titer_alias_for_phage(tmp_path: Path) -> None:
+    from src.backend.sequence_db import SequenceDBManager
+    from src.backend.services.biobank.connectors.plugin_manager import ConnectorPluginManager
+    from src.backend.services.biobank.preservation_allocator import STANDARD_PHAGE_PRESERVATION_HEADERS
+    from src.backend.services.biobank.preservation_service import PreservationService
+    from src.backend.services.biobank.remote_sheet_writer import RemoteSheetWriter, RemoteWriteResult
+    from src.backend.services.biobank.secret_store import BiobankSecretStore
+    from src.backend.services.biobank.sync_pipeline import BiobankSyncPipeline
+    from src.backend.strain_db import StrainDBManager
+
+    class _CaptureWriter(RemoteSheetWriter):
+        def __init__(self) -> None:
+            self.records: List[Dict[str, Any]] = []
+
+        def write_strain_items(
+            self,
+            config: Dict[str, Any],
+            secrets: Dict[str, str],
+            items: List[Dict[str, Any]],
+            *,
+            verify_after_write: bool = True,
+        ) -> RemoteWriteResult:
+            del config, secrets, items, verify_after_write
+            return RemoteWriteResult(ok=True, verified=True)
+
+        def update_strain_fields_batch_remote(
+            self,
+            config: Dict[str, Any],
+            secrets: Dict[str, str],
+            *,
+            records: List[Dict[str, Any]],
+            verify_after_write: bool = True,
+        ) -> RemoteWriteResult:
+            del config, secrets, verify_after_write
+            self.records = records
+            return RemoteWriteResult(
+                ok=True,
+                verified=True,
+                synced_codes=[str(r["sample_code"]) for r in records],
+                message="批量回写成功",
+                details={
+                    "changed_count": 1,
+                    "unchanged_count": 0,
+                    "checked_count": 1,
+                    "records": {str(r["sample_code"]): {"excel_row": 2} for r in records},
+                },
+            )
+
+    db_path = tmp_path / "strain.db"
+    StrainDBManager(db_path).cleanup()
+    plugin_mgr = ConnectorPluginManager(db_path=db_path, plugins_dir=tmp_path / "plugins")
+    pipeline = BiobankSyncPipeline(
+        db_path=db_path,
+        secret_store=BiobankSecretStore(store_path=tmp_path / "secrets.json"),
+        plugin_manager=plugin_mgr,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    xlsx_path = _build_minimal_xlsx(
+        tmp_path / "phage.xlsx",
+        [
+            (
+                "SMPS",
+                [
+                    list(STANDARD_PHAGE_PRESERVATION_HEADERS),
+                    ["示例：SMPS0000", "-", "SMPS-AA-00~00"],
+                ],
+            )
+        ],
+    )
+    connector = pipeline.create_connector(
+        {
+            "plugin_id": "local_file_sync",
+            "name": "腾讯文档企业版-噬菌体入库表",
+            "target_type": "strain_records",
+            "config": {"path": str(xlsx_path)},
+        }
+    )
+    writer = _CaptureWriter()
+    svc = PreservationService(
+        db_path=db_path,
+        pipeline=pipeline,
+        sequence_db=SequenceDBManager(tmp_path / "sequences.db"),
+        remote_writer=writer,
+    )
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            INSERT INTO records (
+                id, name, species, strain, sample_type, source, host, country,
+                metadata, added_at, sample_code, code_source, code_category,
+                code_genus, code_serial, code_passage, position
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "rec-phage-titer-alias",
+                "SMPS0009",
+                "沙门氏菌噬菌体",
+                "S16 AZ 12/2026",
+                "Phage",
+                "未知",
+                "SMBS0016",
+                "未知",
+                json.dumps(
+                    {
+                        "storageDate": "2026-12-08",
+                        "phageOriginalCode": "S16 AZ 12/2026",
+                        "optimalHostCode": "SMBS0016",
+                        "titer": "60000000000",
+                    },
+                    ensure_ascii=False,
+                ),
+                "2026-12-08T00:00:00Z",
+                "SMPS0009",
+                "-",
+                "P",
+                "SMPS",
+                9,
+                1,
+                "SMPS-AA-25~27",
+            ),
+        )
+        conn.commit()
+
+    res = svc.push_strain_records_to_remote(
+        {"connector_id": connector["id"], "sample_codes": ["SMPS0009"]}
+    )
+    assert res["ok"] is True
+    assert res["pushed_count"] == 1
+    assert res["checked_count"] == 1
+    assert len(writer.records) == 1
+    assert writer.records[0]["updates"]["storageTiter"] == "60000000000"

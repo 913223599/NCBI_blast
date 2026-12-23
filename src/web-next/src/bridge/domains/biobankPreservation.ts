@@ -476,27 +476,6 @@ export const biobankPreservationDomain = {
     })
   },
 
-  async pushStrainRecordsToRemote(payload: {
-    connector_id?: string | null
-    sample_codes?: string[]
-  }): Promise<{
-    ok?: boolean
-    verified?: boolean
-    pushed_count?: number
-    failed_count?: number
-    failed_codes?: string[]
-    skipped_codes?: string[]
-    skipped_reasons?: Record<string, string>
-    message?: string
-    remote_result?: PreservationRemoteResult
-    success?: boolean
-    error?: string
-  }> {
-    return await apiPost('/api/biobank/preservation/push-strain-records', payload, {
-      timeoutMs: 180_000,
-    })
-  },
-
   async suggestGenusCode(payload: {
     genus_cn?: string
     genus_latin?: string

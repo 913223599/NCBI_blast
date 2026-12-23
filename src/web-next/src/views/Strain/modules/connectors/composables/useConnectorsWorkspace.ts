@@ -424,9 +424,7 @@ export function useConnectorsWorkspace() {
   ): Promise<void> {
     pushingStrainConnectorId.value = connector.id
     try {
-      const res = await getBridge().pushStrainRecordsToRemote({
-        connector_id: connector.id,
-      })
+      const res = await getBridge().pushStrainRecordsToConnector(connector.id)
       const err = hasBridgeError(res)
       if (err || res.ok === false) {
         appStore.showNotification(
@@ -453,7 +451,9 @@ export function useConnectorsWorkspace() {
       const skippedCount = Array.isArray(res.skipped_codes) ? res.skipped_codes.length : 0
       const baseMessage =
         res.pushed_count && res.pushed_count > 0
-          ? `已将 ${res.pushed_count} 条台账记录同步到在线表格并完成回读核验`
+          ? `已将 ${res.pushed_count} 条台账记录同步到在线表格并完成回读核验${
+              res.checked_count ? `（核对 ${res.checked_count} 条）` : ''
+            }`
           : res.message || '本地台账与在线表格已一致'
       const skippedNote =
         skippedCount > 0 && !baseMessage.includes('已跳过')

@@ -2133,6 +2133,8 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
         synced_codes = [
             code for code in details_by_code if code not in set(failed_codes)
         ]
+        changed_count = len(verification_plan)
+        unchanged_count = max(0, len(synced_codes) - changed_count)
         verified = False
         verify_channel = "skipped"
         if verify_after_write and verification_plan:
@@ -2163,10 +2165,21 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
             failure_messages.append(f"远端写入后回读核验未通过{detail}")
         if ok:
             self._invalidate_cache_quietly(config)
-        message = (
-            f"已回写 {len(synced_codes)} 条台账记录"
-            f"（{len(verification_plan)} 条发生字段变更，{len(failed_codes)} 条失败）"
-        )
+        if failed_codes:
+            message = (
+                f"已处理 {len(synced_codes)} 条台账记录"
+                f"（{changed_count} 条发生字段变更，{len(failed_codes)} 条失败）"
+            )
+        elif changed_count == 0:
+            message = (
+                f"在线表格已与本地一致，未发现需要回写的字段变更"
+                f"（核对 {len(synced_codes)} 条）"
+            )
+        else:
+            message = (
+                f"已回写 {changed_count} 条台账记录"
+                f"（核对 {len(synced_codes)} 条，{len(failed_codes)} 条失败）"
+            )
         if failure_messages:
             message += f"：{'; '.join(failure_messages[:3])}"
         return RemoteWriteResult(
@@ -2182,6 +2195,9 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                 "verify_channel": verify_channel,
                 "verify_mismatches": export_mismatches or live_mismatches,
                 "any_write": any_write,
+                "changed_count": changed_count,
+                "unchanged_count": unchanged_count,
+                "checked_count": len(synced_codes),
                 "failure_messages": failure_messages,
             },
         )

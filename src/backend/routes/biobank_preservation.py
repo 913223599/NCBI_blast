@@ -68,11 +68,6 @@ class RemoteUpdateFieldsRequest(BaseModel):
     connector_id: Optional[str] = None
 
 
-class PushStrainRecordsRequest(BaseModel):
-    connector_id: Optional[str] = None
-    sample_codes: Optional[List[str]] = None
-
-
 class GenusCodeSuggestRequest(BaseModel):
     genus_cn: str = ""
     genus_latin: str = ""
@@ -502,22 +497,3 @@ async def update_remote_strain_fields(
         _raise_mapped_http(exc)
     return {}
 
-
-@router.post("/push-strain-records")
-async def push_strain_records(
-    req: PushStrainRecordsRequest,
-    x_client_id: Optional[str] = Header(None, alias="X-Client-ID"),
-) -> Dict[str, Any]:
-    """将本地台账已编辑字段按主键差量回写到在线表格并回读核验。"""
-    svc = _get_preservation_service()
-    try:
-        res = await run_in_threadpool(svc.push_strain_records_to_remote, req.model_dump())
-        if res.get("ok"):
-            from .strains import invalidate_cache
-
-            invalidate_cache()
-            await broadcaster.broadcast("data_updated", {"module": "strains"}, exclude_id=x_client_id)
-        return res
-    except Exception as exc:
-        _raise_mapped_http(exc)
-    return {}
