@@ -3667,7 +3667,11 @@ class PreservationService:
                 skipped_codes.append(code)
                 skipped_reasons[code] = f"记录属于其他连接器 {linked_connector_id}"
                 continue
-            if known_sheet_names and sheet_name not in known_sheet_names:
+            if (
+                not linked_connector_id
+                and known_sheet_names
+                and sheet_name not in known_sheet_names
+            ):
                 skipped_codes.append(code)
                 skipped_reasons[code] = f"工作表「{sheet_name}」不在当前连接器工作簿内"
                 continue

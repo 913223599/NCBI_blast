@@ -16,6 +16,8 @@ import logging
 import re
 import time
 from abc import ABC, abstractmethod
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from pydantic import BaseModel, Field
@@ -148,6 +150,80 @@ _LIFESTYLE_REMOTE_MAP: Dict[str, str] = {
     "unknown": "未知",
     "未知": "未知",
 }
+
+_TITER_HEADERS: frozenset[str] = frozenset(
+    {"入库效价", "登记效价", "最高扩增效价", "最高效价", "storageTiter", "maxTiter"}
+)
+_TEMPERATURE_HEADERS: frozenset[str] = frozenset(
+    {"最适培养温度", "最适扩增温度", "growthTemp"}
+)
+_DATE_HEADERS: frozenset[str] = frozenset({"入库时间", "采集日期", "日期"})
+_CASE_INSENSITIVE_HEADERS: frozenset[str] = frozenset({"保存位置"})
+
+
+def _parse_verification_number(text: str) -> Optional[Decimal]:
+    cleaned = (
+        str(text or "")
+        .strip()
+        .replace(",", "")
+        .replace(" ", "")
+        .replace("℃", "")
+        .replace("°C", "")
+        .replace("°c", "")
+    )
+    cleaned = re.sub(r"(?i)(pfu/ml|pfu/cell|pfu|tcid50/ml)\s*$", "", cleaned).strip()
+    if not cleaned:
+        return None
+    try:
+        return Decimal(cleaned)
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _parse_verification_date(text: str) -> Optional[datetime]:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    match = re.match(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", raw)
+    if match is None:
+        match = re.match(r"^(\d{4})年(\d{1,2})月(\d{1,2})日", raw)
+    if match:
+        try:
+            return datetime(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        except ValueError:
+            return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", raw):
+        try:
+            serial = float(raw)
+        except ValueError:
+            return None
+        if 20000 <= serial <= 80000:
+            return datetime(1899, 12, 30) + timedelta(days=serial)
+    return None
+
+
+def _values_match_after_roundtrip(header: str, expected: Any, got: Any) -> bool:
+    """回读校验允许表格对数值与日期的等价显示格式，但要求语义值一致。"""
+    exp = str("" if expected is None else expected).strip()
+    actual = str("" if got is None else got).strip()
+    if exp == actual:
+        return True
+    if header in _DATE_HEADERS:
+        parsed_exp = _parse_verification_date(exp)
+        parsed_got = _parse_verification_date(actual)
+        return parsed_exp is not None and parsed_got is not None and parsed_exp.date() == parsed_got.date()
+    if header in _TITER_HEADERS or header in _TEMPERATURE_HEADERS:
+        num_exp = _parse_verification_number(exp)
+        num_got = _parse_verification_number(actual)
+        if num_exp is None or num_got is None:
+            return False
+        if num_exp == num_got:
+            return True
+        scale = max(abs(num_exp), abs(num_got), Decimal(1))
+        return abs(num_exp - num_got) <= scale * Decimal("1e-9")
+    if header in _CASE_INSENSITIVE_HEADERS:
+        return exp.upper() == actual.upper()
+    return False
 
 
 def _normalize_update_values(updates: Dict[str, str]) -> Dict[str, str]:
@@ -1702,7 +1778,7 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                                 if h_idx is not None and h_idx < len(matched_live)
                                 else ""
                             )
-                            if got_val != exp_val:
+                            if not _values_match_after_roundtrip(hdr_name, exp_val, got_val):
                                 live_verified_ok = False
                                 break
         except Exception as exc:
@@ -1744,7 +1820,7 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
             for hdr_name, exp_val in updated_headers.items():
                 h_idx = _find_header_index(ds.headers, (hdr_name,))
                 got_val = str(matched[h_idx]).strip() if h_idx is not None and h_idx < len(matched) else ""
-                if got_val != exp_val:
+                if not _values_match_after_roundtrip(hdr_name, exp_val, got_val):
                     raise RuntimeError(f"列「{hdr_name}」回读值 {got_val!r} 与预期 {exp_val!r} 不一致")
         except Exception as exc:
             return RemoteWriteResult(
@@ -1842,7 +1918,10 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
         self,
         db: Any,
         verification_plan: Dict[str, Dict[str, Any]],
+        mismatches: Optional[List[str]] = None,
     ) -> bool:
+        issues = mismatches if mismatches is not None else []
+        all_ok = True
         verifies_by_sheet: Dict[str, Dict[str, Any]] = {}
         for entry in verification_plan.values():
             sheet_name = entry["sheet_name"]
@@ -1863,7 +1942,10 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                 None,
             )
             if matched is None:
-                return False
+                all_ok = False
+                if len(issues) < 20:
+                    issues.append(f"{entry['sample_code']}: 远端未找到对应行")
+                continue
             for hdr_name, expected in entry["updated_fields"].items():
                 h_idx = _find_header_index(headers, (hdr_name,))
                 got = (
@@ -1871,21 +1953,32 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                     if h_idx is not None and h_idx < len(matched)
                     else ""
                 )
-                if got != expected:
-                    return False
-        return True
+                if not _values_match_after_roundtrip(hdr_name, expected, got):
+                    all_ok = False
+                    if len(issues) < 20:
+                        issues.append(
+                            f"{entry['sample_code']} 列「{hdr_name}」: 期望 {expected!r}，实际 {got!r}"
+                        )
+                    break
+        return all_ok
 
     def _verify_batch_export(
         self,
         config: Dict[str, Any],
         verification_plan: Dict[str, Dict[str, Any]],
+        mismatches: Optional[List[str]] = None,
     ) -> bool:
+        issues = mismatches if mismatches is not None else []
+        all_ok = True
         post_sheets = self.connector._export_sheets_with_browser(config, force_refresh=True)
         sheet_map = {meta.title.strip(): ds for meta, ds in post_sheets}
         for entry in verification_plan.values():
             ds = sheet_map.get(entry["sheet_name"])
             if ds is None:
-                return False
+                all_ok = False
+                if len(issues) < 20:
+                    issues.append(f"{entry['sheet_name']}: 导出结果缺少该工作表")
+                continue
             c_idx = _find_header_index(ds.headers, ("编号", "菌株编号", "sample_code"))
             matched = next(
                 (
@@ -1898,7 +1991,10 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                 None,
             )
             if matched is None:
-                return False
+                all_ok = False
+                if len(issues) < 20:
+                    issues.append(f"{entry['sample_code']}: 导出结果未找到对应行")
+                continue
             for hdr_name, expected in entry["updated_fields"].items():
                 h_idx = _find_header_index(ds.headers, (hdr_name,))
                 got = (
@@ -1906,9 +2002,14 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                     if h_idx is not None and h_idx < len(matched)
                     else ""
                 )
-                if got != expected:
-                    return False
-        return True
+                if not _values_match_after_roundtrip(hdr_name, expected, got):
+                    all_ok = False
+                    if len(issues) < 20:
+                        issues.append(
+                            f"{entry['sample_code']} 列「{hdr_name}」: 期望 {expected!r}，实际 {got!r}"
+                        )
+                    break
+        return all_ok
 
     def update_strain_fields_batch_remote(
         self,
@@ -1986,6 +2087,8 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
         verification_plan: Dict[str, Dict[str, Any]] = {}
         any_write = False
         live_verified_ok = False
+        live_mismatches: List[str] = []
+        export_mismatches: List[str] = []
         try:
             with self._open_session(config, scoped_sheets=set(records_by_sheet)) as db:
                 planned_cells, details_by_code, verification_plan = (
@@ -2001,14 +2104,16 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                         write_res = db.batch_set_cells(sheet_name, cell_updates)
                         if not write_res.ok:
                             raise RuntimeError(write_res.error or "批量更新远端单元格失败")
-                    save_state = db.wait_until_saved(timeout_sec=12.0)
+                    save_state = db.wait_until_saved(timeout_sec=30.0)
                     if (
                         save_state.get("saved")
                         and not save_state.get("network_error")
                         and verify_after_write
                         and verification_plan
                     ):
-                        live_verified_ok = self._verify_batch_live(db, verification_plan)
+                        live_verified_ok = self._verify_batch_live(
+                            db, verification_plan, live_mismatches
+                        )
         except Exception as exc:
             logger.error("远端批量字段更新失败: %s", exc)
             return RemoteWriteResult(
@@ -2029,7 +2134,9 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                 verify_channel = "live_session"
             else:
                 try:
-                    cross_ok = self._verify_batch_export(config, verification_plan)
+                    cross_ok = self._verify_batch_export(
+                        config, verification_plan, export_mismatches
+                    )
                     verified = cross_ok
                     verify_channel = "export_verify" if cross_ok else "failed"
                 except Exception as exc:
@@ -2040,7 +2147,13 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
 
         ok = not failed_codes
         if ok and verify_after_write and not verified:
-            failure_messages.append("远端写入后回读核验未通过，请检查在线表保存状态")
+            mismatch_lines = export_mismatches or live_mismatches
+            detail = (
+                f"：{'; '.join(mismatch_lines[:2])}"
+                if mismatch_lines
+                else "，请检查在线表保存状态"
+            )
+            failure_messages.append(f"远端写入后回读核验未通过{detail}")
         if ok:
             self._invalidate_cache_quietly(config)
         message = (
@@ -2060,6 +2173,7 @@ class TencentDocsBrowserWriter(RemoteSheetWriter):
                 "excel_rows": {c: e["excel_row"] for c, e in details_by_code.items()},
                 "updated_fields": {c: e["updated_fields"] for c, e in details_by_code.items()},
                 "verify_channel": verify_channel,
+                "verify_mismatches": export_mismatches or live_mismatches,
                 "any_write": any_write,
                 "failure_messages": failure_messages,
             },

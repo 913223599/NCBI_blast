@@ -1247,6 +1247,21 @@ def test_update_strain_fields_batch_remote_writes_deltas_and_verifies_live() -> 
     assert fake_page.sheets["s_sbx"]["cells"][(2, 7)] == "aerA"
 
 
+def test_roundtrip_verification_accepts_equivalent_numeric_and_date_formats() -> None:
+    from datetime import datetime
+
+    from src.backend.services.biobank.remote_sheet_writer import _values_match_after_roundtrip
+
+    excel_serial = (datetime(2026, 9, 15) - datetime(1899, 12, 30)).days
+    assert _values_match_after_roundtrip("入库时间", "2026-09-15", "2026/9/15")
+    assert _values_match_after_roundtrip("入库时间", "2026-09-15", str(excel_serial))
+    assert _values_match_after_roundtrip("入库效价", "240000000000", "2.4E+11")
+    assert _values_match_after_roundtrip("最适培养温度", "37", "37℃")
+    assert _values_match_after_roundtrip("保存位置", "HJBV-AA-01~03", "hjbv-aa-01~03")
+    assert _values_match_after_roundtrip("是否验证", "是", "是")
+    assert not _values_match_after_roundtrip("种名", "弧菌", "副溶血弧菌")
+
+
 def test_plan_detects_missing_remote_sheets_and_format_errors_and_creates_remote_sheet(
     tmp_path: Path,
 ) -> None:
@@ -4277,7 +4292,6 @@ def test_clear_range_large_fallback_chunks_by_200_and_incomplete_lazy_load_marks
     fake_page.sheets["s_big"]["cells"] = {(0, 0): "H1", (1, 0): "V1"}
     live = sess.read_sheet_live("HJBV-汇总", max_rows=800, max_cols=20)
     assert live["truncated"] is True
-
 
 
 
