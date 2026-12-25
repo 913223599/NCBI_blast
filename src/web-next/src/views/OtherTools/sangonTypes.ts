@@ -11,6 +11,7 @@ export interface SangonFailedSampleItem {
   status: string
   status_text: string
   reason: string
+  original_code?: string
 }
 
 export interface IgnoredOrderRule {

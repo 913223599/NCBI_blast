@@ -18,7 +18,12 @@ from src.utils.headless_browser_manager import get_launch_options, repair_headle
 
 from .sangon_ignore_rules import list_ignored_orders, normalize_order_key
 from .sangon_mail_scanner import SangonMailIndex, create_sangon_subdirs
-from .sangon_order_manifest import parse_order_sample_rows, save_order_manifest
+from .sangon_order_manifest import (
+    load_manifest_original_codes,
+    merge_manifest_original_codes,
+    parse_order_sample_rows,
+    save_order_manifest,
+)
 from .sangon_zip_importer import import_order_zips_from_downloads
 
 logger = logging.getLogger("api.other_tools.sangon_downloader")
@@ -149,7 +154,13 @@ def _try_capture_order_manifest(
     if manifest is None:
         return None
     try:
+        merge_manifest_original_codes(manifest, load_manifest_original_codes(order_path))
         save_order_manifest(order_path, manifest)
+        existing_csv = order_path / "BLAST结果" / "16S鉴定结果.csv"
+        if existing_csv.is_file():
+            from .sangon_order_inspector import merge_manifest_failed_rows_into_csv
+
+            merge_manifest_failed_rows_into_csv(existing_csv, order_path)
     except OSError as exc:
         logger.warning("保存生工订单样本明细失败 (%s): %s", dir_name, exc)
         return None

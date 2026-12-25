@@ -29,7 +29,8 @@ const {
   openLocalPath, sangonRoot, downloadsDir, rootExists, db16sReady,
   ignoredDownloadCount, ignoredOrdersMap, ignoreKeywords, showIgnoreModal, mailAccount, mailDisplayName,
   orderFilter, orderPage, orderPageSize, checkedOrderNames, selectedOrder, resultHeaders,
-  resultRows, searchKeyword, resultPage, resultPageSize, forceReblast, scannedMails,
+  resultRows, failedRowMetaMap, failedResultRowCount, isFailedOrPendingRow,
+  searchKeyword, resultPage, resultPageSize, forceReblast, scannedMails,
   hasScannedMails, scanningMail, mailFilter, mailSummary, busy, actionMessage, errorMessage,
   showCleanup, cleanupTargetOrders, showAuthModal, mailConfigForm, mailAuthInfo, mailConfigHint, mailConfigSubmitLabel,
   sangonAuth, browserEnv, repairingBrowser, showSangonAuthModal, sangonAuthHint, autoConfirmFee,
@@ -74,8 +75,14 @@ function getRowQueryKey(row: Record<string, string>): string {
 }
 
 function getPreservedForRow(row: Record<string, string>): StrainRecord | null {
+  if (isFailedOrPendingRow(row)) return null
   const key = getRowQueryKey(row)
   return key ? preservedRowMap.value[key] ?? null : null
+}
+
+function getFailedMetaForRow(row: Record<string, string>) {
+  const key = getRowQueryKey(row)
+  return key ? failedRowMetaMap.value[key] ?? null : null
 }
 
 function handleOriginalCodeInput(row: Record<string, string>, ev: Event): void {
@@ -764,7 +771,9 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
       <div class="panel-box-header preview-header">
         <h4>
           {{ selectedOrder.dir_name }} 鉴定结果
-          <span class="sub-count">（{{ filteredResultRows.length }} / {{ resultRows.length }}）</span>
+          <span class="sub-count">
+            （{{ filteredResultRows.length }} / {{ resultRows.length }}<template v-if="failedResultRowCount > 0"> · 含失败/处理中 {{ failedResultRowCount }}</template>）
+          </span>
           <span
             v-if="originalCodesSaveState === 'saving'"
             class="save-state-tag saving"
@@ -930,10 +939,18 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
             </tr>
           </thead>
           <tbody ref="resultTableBodyRef" @keydown="handleResultTableKeydown">
-            <tr v-for="(row, rIdx) in pagedResultRows" :key="rIdx">
+            <tr
+              v-for="(row, rIdx) in pagedResultRows"
+              :key="getRowQueryKey(row) || rIdx"
+              :class="{
+                'result-row-failed': getFailedMetaForRow(row)?.status === 'failed',
+                'result-row-pending': getFailedMetaForRow(row)?.status === 'pending',
+              }"
+            >
               <td @click.stop="toggleResultRowSelection(getRowQueryKey(row), $event)">
                 <input
                   type="checkbox"
+                  :disabled="isFailedOrPendingRow(row)"
                   :checked="checkedResultQueries.includes(getRowQueryKey(row))"
                   :data-testid="`sangon-result-check-${rIdx}`"
                   @click.stop="handleResultCheckClick(getRowQueryKey(row), $event)"
@@ -941,7 +958,17 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
                 />
               </td>
               <td class="preserved-status-cell">
-                <template v-if="getPreservedForRow(row)">
+                <template v-if="getFailedMetaForRow(row)">
+                  <span
+                    :class="[
+                      'sample-row-status-badge',
+                      getFailedMetaForRow(row)?.status === 'pending' ? 'pending' : 'failed',
+                    ]"
+                  >
+                    {{ getFailedMetaForRow(row)?.status === 'pending' ? '处理中' : '测序失败' }}
+                  </span>
+                </template>
+                <template v-else-if="getPreservedForRow(row)">
                   <span
                     class="preserved-badge"
                     :data-testid="`sangon-preserved-badge-${rIdx}`"
@@ -964,7 +991,8 @@ function handleResultTableKeydown(ev: KeyboardEvent): void {
                 v-for="h in resultHeaders"
                 :key="h"
                 :class="{
-                  'highlight-species': h === '鉴定物种(中文翻译)',
+                  'highlight-species': h === '鉴定物种(中文翻译)' && !isFailedOrPendingRow(row),
+                  'failed-reason-cell': h === '鉴定物种(中文翻译)' && isFailedOrPendingRow(row),
                   'original-code-cell': h === ORIGINAL_CODE_HEADER,
                 }"
               >

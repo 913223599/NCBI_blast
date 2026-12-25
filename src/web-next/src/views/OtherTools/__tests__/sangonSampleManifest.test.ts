@@ -4,11 +4,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
 
 const mockShowNotification = vi.fn()
+const mockSaveFile = vi.fn()
 
 vi.mock('../../../bridge', () => ({
   getBridge: () => ({
     extractSangonSequences: vi.fn(),
-    save_file: vi.fn(),
+    save_file: mockSaveFile,
     open_external_url: vi.fn(),
     translate_text: vi.fn(),
     db_load_all: vi.fn((cb: (res: unknown) => void) => cb(null)),
@@ -236,7 +237,7 @@ describe('生工 16S 失败与缺失样本展示与明细同步契约', () => {
       expect(syncCalls).toHaveLength(1)
       expect(syncCalls[0]?.order_names).toEqual(['20261106_2140619871'])
 
-      // 切换选中第 2 行，预览上方应显示真实失败明细与原因
+      // 切换选中第 2 行，预览上方应显示真实失败明细与原因，且失败样本混排进结果表格
       await row1!.trigger('click')
       await flushPromises()
       const banner1 = wrapper.find('[data-testid="sangon-sample-gap-banner"]')
@@ -245,6 +246,98 @@ describe('生工 16S 失败与缺失样本展示与明细同步契约', () => {
       expect(banner1.text()).toContain('失败 11')
       expect(banner1.text()).toContain('-4')
       expect(banner1.text()).toContain('无信号')
+
+      // 结果表格应按 -3, -4, -6 顺序包含 2 个失败占位行
+      const resultRowsEls = wrapper.findAll('.csv-table tbody tr')
+      expect(resultRowsEls).toHaveLength(3)
+      expect(resultRowsEls[0]!.text()).toContain('-3')
+      expect(resultRowsEls[1]!.text()).toContain('-4')
+      expect(resultRowsEls[1]!.text()).toContain('无信号')
+      expect(resultRowsEls[2]!.text()).toContain('-6')
+      expect(resultRowsEls[2]!.text()).toContain('套峰')
+
+      // 失败行禁用送去保藏勾选，选未保藏时跳过失败行
+      const check0 = wrapper.find('[data-testid="sangon-result-check-0"]').element as HTMLInputElement
+      const check1 = wrapper.find('[data-testid="sangon-result-check-1"]').element as HTMLInputElement
+      const check2 = wrapper.find('[data-testid="sangon-result-check-2"]').element as HTMLInputElement
+      expect(check0.disabled).toBe(false)
+      expect(check1.disabled).toBe(true)
+      expect(check2.disabled).toBe(true)
+      await wrapper.find('[data-testid="sangon-quick-unpreserved-btn"]').trigger('click')
+      expect(check0.checked).toBe(true)
+      expect(check1.checked).toBe(false)
+      expect(check2.checked).toBe(false)
+
+      // 失败行支持从 Excel 连续粘贴原编号并保存至后端（含 -4/-6）
+      const savedOriginalPayloads: Array<Record<string, string>> = []
+      const prevImpl = fetchSpy.getMockImplementation()!
+      fetchSpy.mockImplementation((input, init) => {
+        const url = String(input)
+        if (url.includes('/original_codes')) {
+          const body = JSON.parse(String(init?.body || '{}')) as { original_codes?: Record<string, string> }
+          savedOriginalPayloads.push(body.original_codes || {})
+          return Promise.resolve(
+            new Response(JSON.stringify({ status: 'success', updated_count: 3 }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+          )
+        }
+        return prevImpl(input, init)
+      })
+      const origInput0 = wrapper.find('[data-testid="sangon-original-code-input-0"]')
+      await origInput0.trigger('paste', {
+        clipboardData: { getData: () => 'S003\r\nS004\r\nS006\r\n' },
+      })
+      await flushPromises()
+      expect((wrapper.find('[data-testid="sangon-original-code-input-1"]').element as HTMLInputElement).value).toBe('S004')
+      expect(savedOriginalPayloads[savedOriginalPayloads.length - 1]).toEqual({
+        '-3': 'S003',
+        '-4': 'S004',
+        '-6': 'S006',
+      })
+
+      // 导出 CSV 应包含失败行与原因
+      await wrapper.find('[data-testid="sangon-export-csv-btn"]').trigger('click')
+      await flushPromises()
+      expect(mockSaveFile).toHaveBeenCalledTimes(1)
+      const [exportedCsv] = mockSaveFile.mock.calls[0] ?? []
+      expect(String(exportedCsv)).toContain('"S004","-4","无信号"')
+      expect(String(exportedCsv)).toContain('"S006","-6","套峰"')
+
+      // 当后端自动化 CSV 已自带失败行时，前端不得重复插入且仍应识别失败行并禁用勾选
+      const prevImpl2 = fetchSpy.getMockImplementation()!
+      fetchSpy.mockImplementation((input, init) => {
+        const url = String(input)
+        if (url.includes('/order/20261104_2140618818/results')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                headers: ['原始编号', '查询序列', '鉴定物种(中文翻译)', '原始鉴定物种(拉丁文)', '访问号'],
+                rows: [
+                  { 原始编号: 'S003', 查询序列: '-3', '鉴定物种(中文翻译)': '特耶恩贝格不动杆菌', '原始鉴定物种(拉丁文)': 'Acinetobacter tjernbergiae', 访问号: 'NR_1' },
+                  { 原始编号: 'S004', 查询序列: '-4', '鉴定物种(中文翻译)': '无信号', '原始鉴定物种(拉丁文)': '测序失败', 访问号: '-' },
+                  { 原始编号: 'S006', 查询序列: '-6', '鉴定物种(中文翻译)': '套峰', '原始鉴定物种(拉丁文)': '测序失败', 访问号: '-' },
+                ],
+                sample_manifest_source: 'order_page',
+                failed_samples: [
+                  { sample_no: '-4', status: 'failed', status_text: '测序失败', reason: '无信号', original_code: 'S004' },
+                  { sample_no: '-6', status: 'failed', status_text: '反应中止', reason: '套峰', original_code: 'S006' },
+                ],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          )
+        }
+        return prevImpl2(input, init)
+      })
+      await row0!.trigger('click')
+      await flushPromises()
+      await row1!.trigger('click')
+      await flushPromises()
+      expect(wrapper.findAll('.csv-table tbody tr')).toHaveLength(3)
+      expect((wrapper.find('[data-testid="sangon-result-check-1"]').element as HTMLInputElement).disabled).toBe(true)
+      expect((wrapper.find('[data-testid="sangon-result-check-2"]').element as HTMLInputElement).disabled).toBe(true)
 
       wrapper.unmount()
     } finally {

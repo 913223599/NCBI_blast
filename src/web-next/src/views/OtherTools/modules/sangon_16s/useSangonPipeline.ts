@@ -22,8 +22,10 @@ import type {
   MailScanSummary,
   OrderFilterKey,
   SangonAuthMeta,
+  SangonFailedSampleItem,
   SangonOrderItem,
   SangonRuntimeState,
+  SangonSampleManifestSource,
   SangonSettingsMeta,
   ScannedMailItem,
 } from '../../sangonTypes'
@@ -56,6 +58,8 @@ interface OrderResultsResponse {
   headers?: string[]
   rows?: Array<Record<string, string>>
   updated_count?: number
+  sample_manifest_source?: SangonSampleManifestSource
+  failed_samples?: SangonFailedSampleItem[]
 }
 
 interface OverviewResponse {
@@ -109,6 +113,7 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
   const selectedOrder = ref<SangonOrderItem | null>(null)
   const resultHeaders = ref<string[]>([])
   const resultRows = ref<Array<Record<string, string>>>([])
+  const failedRowMetaMap = ref<Record<string, SangonFailedSampleItem>>({})
   const checkedResultQueries = ref<string[]>([])
   const resultAnchorQuery = ref<string | null>(null)
   let suppressNextChangeKey: string | null = null
@@ -576,6 +581,83 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     await openLocalPath(csvPath)
   }
 
+  function _sampleSortNum(qKey: string): number {
+    const m = String(qKey || '').trim().match(/^-(\d+)$/)
+    return m && m[1] ? Number(m[1]) : Number.MAX_SAFE_INTEGER
+  }
+
+  function mergeFailedSampleRows(
+    headers: string[],
+    rows: Array<Record<string, string>>,
+    manifestSource: SangonSampleManifestSource | undefined,
+    failedSamples: SangonFailedSampleItem[] | undefined,
+  ): { rows: Array<Record<string, string>>; metaMap: Record<string, SangonFailedSampleItem> } {
+    const metaMap: Record<string, SangonFailedSampleItem> = {}
+    const rowByKey = new Map<string, Record<string, string>>()
+    for (const r of rows) {
+      const k = _rowQueryKey(r)
+      if (k) rowByKey.set(k, r)
+    }
+    const merged = [...rows]
+    if (manifestSource === 'order_page' && failedSamples && failedSamples.length > 0) {
+      for (const fs of failedSamples) {
+        const sno = String(fs.sample_no || '').trim()
+        if (!sno) continue
+        metaMap[sno] = fs
+        const existingRow = rowByKey.get(sno)
+        if (existingRow) {
+          if (!String(existingRow[ORIGINAL_CODE_HEADER] || '').trim() && fs.original_code) {
+            existingRow[ORIGINAL_CODE_HEADER] = String(fs.original_code)
+          }
+          continue
+        }
+        const isPending = fs.status === 'pending'
+        const statusLabelText = isPending ? '处理中' : '测序失败'
+        const detailText = String(fs.reason || fs.status_text || statusLabelText).trim()
+        const placeholder: Record<string, string> = {}
+        for (const h of headers) {
+          if (h === ORIGINAL_CODE_HEADER) placeholder[h] = String(fs.original_code || '')
+          else if (h === '查询序列') placeholder[h] = sno
+          else if (h === '鉴定物种(中文翻译)') placeholder[h] = detailText
+          else if (h === '原始鉴定物种(拉丁文)') placeholder[h] = statusLabelText
+          else if (h === '分类/菌株信息' || h === '基因/序列库' || h === '详细标题') placeholder[h] = ''
+          else placeholder[h] = '-'
+        }
+        merged.push(placeholder)
+        rowByKey.set(sno, placeholder)
+      }
+    }
+    // 兜底识别后端 CSV 中已自带的“测序失败”/“处理中”占位行
+    for (const r of merged) {
+      const sno = _rowQueryKey(r)
+      if (!sno || metaMap[sno]) continue
+      const latin = String(r['原始鉴定物种(拉丁文)'] || '').trim()
+      if (latin === '测序失败' || latin === '处理中') {
+        metaMap[sno] = {
+          sample_no: sno,
+          status: latin === '处理中' ? 'pending' : 'failed',
+          status_text: latin,
+          reason: String(r['鉴定物种(中文翻译)'] || '').trim(),
+          original_code: String(r[ORIGINAL_CODE_HEADER] || '').trim(),
+        }
+      }
+    }
+    merged.sort((a, b) => {
+      const na = _sampleSortNum(_rowQueryKey(a))
+      const nb = _sampleSortNum(_rowQueryKey(b))
+      if (na !== nb) return na - nb
+      return 0
+    })
+    return { rows: merged, metaMap }
+  }
+
+  function isFailedOrPendingRow(row: Record<string, string>): boolean {
+    const key = _rowQueryKey(row)
+    return Boolean(key && failedRowMetaMap.value[key])
+  }
+
+  const failedResultRowCount = computed(() => Object.keys(failedRowMetaMap.value).length)
+
   async function selectOrderAndLoadResults(order: SangonOrderItem): Promise<void> {
     if (selectedOrder.value && selectedOrder.value.dir_name !== order.dir_name) {
       await flushOriginalCodesSave(true)
@@ -590,13 +672,23 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     if (!order.has_result_csv) {
       resultHeaders.value = []
       resultRows.value = []
+      failedRowMetaMap.value = {}
       return
     }
     try {
       const data = await getJson<OrderResultsResponse>(`${API}/order/${encodeURIComponent(order.dir_name)}/results`)
       const normalized = normalizeResultPayload(data.headers || [], data.rows || [])
+      const effectiveSource = data.sample_manifest_source ?? order.sample_manifest_source
+      const effectiveFailed =
+        data.sample_manifest_source === 'order_page'
+          ? data.failed_samples
+          : order.sample_manifest_source === 'order_page'
+            ? order.failed_samples
+            : undefined
+      const merged = mergeFailedSampleRows(normalized.headers, normalized.rows, effectiveSource, effectiveFailed)
       resultHeaders.value = normalized.headers
-      resultRows.value = normalized.rows
+      resultRows.value = merged.rows
+      failedRowMetaMap.value = merged.metaMap
     } catch (err: unknown) {
       setError(err)
     }
@@ -896,14 +988,20 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
   })
 
   const unpreservedFilteredRows = computed(() =>
-    filteredResultRows.value.filter((row) => !preservedRowMap.value[_rowQueryKey(row)])
+    filteredResultRows.value.filter(
+      (row) => !isFailedOrPendingRow(row) && !preservedRowMap.value[_rowQueryKey(row)]
+    )
+  )
+
+  const selectableFilteredRows = computed(() =>
+    filteredResultRows.value.filter((row) => !isFailedOrPendingRow(row))
   )
 
   const allResultRowsChecked = computed(() => {
     const pool =
       unpreservedFilteredRows.value.length > 0
         ? unpreservedFilteredRows.value
-        : filteredResultRows.value
+        : selectableFilteredRows.value
     if (pool.length === 0) return false
     const selected = new Set(checkedResultQueries.value)
     return pool.every((r) => selected.has(_rowQueryKey(r)))
@@ -914,7 +1012,7 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     if (checked) {
       const targetRows = unpreservedFilteredRows.value
       checkedResultQueries.value = targetRows.map((r) => _rowQueryKey(r)).filter(Boolean)
-      if (filteredResultRows.value.length > 0 && targetRows.length === 0) {
+      if (selectableFilteredRows.value.length > 0 && targetRows.length === 0) {
         appStore.showNotification('当前鉴定结果均已保藏，如需复查可手动单选勾选', 'info')
       }
     } else {
@@ -924,10 +1022,10 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
   }
 
   function applyResultRowToggle(queryKey: string, useShift: boolean): void {
-    if (!queryKey) return
+    if (!queryKey || failedRowMetaMap.value[queryKey]) return
     const next = new Set(checkedResultQueries.value)
     if (useShift && resultAnchorQuery.value) {
-      const allKeys = filteredResultRows.value.map((r) => _rowQueryKey(r)).filter(Boolean)
+      const allKeys = selectableFilteredRows.value.map((r) => _rowQueryKey(r)).filter(Boolean)
       const fromIdx = allKeys.indexOf(resultAnchorQuery.value)
       const toIdx = allKeys.indexOf(queryKey)
       if (fromIdx !== -1 && toIdx !== -1) {
@@ -952,6 +1050,7 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
   }
 
   function handleResultCheckClick(queryKey: string, ev: MouseEvent): void {
+    if (!queryKey || failedRowMetaMap.value[queryKey]) return
     suppressNextChangeKey = queryKey
     queueMicrotask(() => {
       if (suppressNextChangeKey === queryKey) {
@@ -966,7 +1065,7 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
       suppressNextChangeKey = null
       return
     }
-    if (!queryKey) return
+    if (!queryKey || failedRowMetaMap.value[queryKey]) return
     const checked = (ev.target as HTMLInputElement).checked
     const next = new Set(checkedResultQueries.value)
     if (checked) {
@@ -991,7 +1090,7 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
 
   function invertResultSelection(): void {
     const current = new Set(checkedResultQueries.value)
-    const next = filteredResultRows.value
+    const next = selectableFilteredRows.value
       .map((r) => _rowQueryKey(r))
       .filter((k) => Boolean(k) && !current.has(k))
     checkedResultQueries.value = next
@@ -1127,6 +1226,9 @@ export function useSangonPipeline(mailRecordsRef?: Ref<{ expand?: () => void } |
     selectedOrder,
     resultHeaders,
     resultRows,
+    failedRowMetaMap,
+    failedResultRowCount,
+    isFailedOrPendingRow,
     searchKeyword,
     resultPage,
     resultPageSize,

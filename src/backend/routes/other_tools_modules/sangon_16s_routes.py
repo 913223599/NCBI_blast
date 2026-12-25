@@ -28,7 +28,15 @@ from ...services.other_tools.sangon_ignore_rules import (
     unignore_orders,
 )
 from ...services.other_tools.sangon_mail_scanner import init_sangon_order_dir
-from ...services.other_tools.sangon_order_inspector import update_sangon_csv_original_codes
+from ...services.other_tools.sangon_order_inspector import (
+    merge_manifest_failed_rows_into_csv,
+    update_sangon_csv_original_codes,
+)
+from ...services.other_tools.sangon_order_manifest import (
+    load_manifest_original_codes,
+    summarize_order_sample_manifest,
+    update_manifest_original_codes,
+)
 from ...services.other_tools.sangon_pipeline_runner import (
     collect_sangon_overview,
     execute_sangon_dirs_pipeline,
@@ -154,12 +162,20 @@ async def get_sangon_order_results(order_dir_name: str, sangon_root: Optional[st
         headers, rows = read_sangon_csv_rows(csv_path)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"读取 CSV 失败: {e}") from e
+    order_dir = csv_path.parent.parent
+    manifest_summary = summarize_order_sample_manifest(
+        order_dir,
+        retrieved_identifiers=[str(r.get("查询序列") or "").strip() for r in rows],
+        fallback_succeeded_count=len(rows),
+    )
     return {
         "status": "success",
         "order_dir_name": clean_name,
         "csv_path": str(csv_path),
         "headers": headers,
         "rows": rows,
+        "sample_manifest_source": manifest_summary["sample_manifest_source"],
+        "failed_samples": manifest_summary["failed_samples"],
     }
 
 
@@ -168,12 +184,26 @@ async def update_sangon_order_original_codes(
     order_dir_name: str,
     req: SangonOriginalCodesUpdateRequest,
 ):
-    """保存用户填写的原始编号（样本编号）并写回该订单的 16S鉴定结果.csv。"""
+    """保存用户填写的原始编号（样本编号）并写回 CSV 与订单样本明细 manifest。"""
     clean_name, csv_path = _resolve_sangon_order_csv_path(order_dir_name, req.sangon_root)
+    order_dir = csv_path.parent.parent
     try:
-        headers, rows, updated_count = await asyncio.to_thread(
+        headers, rows, csv_updated = await asyncio.to_thread(
             update_sangon_csv_original_codes, csv_path, req.original_codes
         )
+        csv_qkeys = {str(r.get("查询序列") or "").strip() for r in rows if str(r.get("查询序列") or "").strip()}
+        prev_manifest_codes = await asyncio.to_thread(load_manifest_original_codes, order_dir)
+        await asyncio.to_thread(update_manifest_original_codes, order_dir, req.original_codes)
+        await asyncio.to_thread(merge_manifest_failed_rows_into_csv, csv_path, order_dir)
+        # 按样本去重统计实际变更数，避免成功样本同时存在于 CSV 与 manifest 时被重复计数
+        manifest_extra_updated = sum(
+            1
+            for k, v in (req.original_codes or {}).items()
+            if (ck := str(k or "").strip())
+            and ck not in csv_qkeys
+            and prev_manifest_codes.get(ck, "") != str(v or "").strip()
+        )
+        updated_count = csv_updated + manifest_extra_updated
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"保存原始编号失败: {e}") from e
     return {

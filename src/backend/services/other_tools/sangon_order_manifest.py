@@ -19,6 +19,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 logger = logging.getLogger(__name__)
 
 SANGON_ORDER_MANIFEST_NAME = ".sangon_order_manifest.json"
+MANIFEST_STATUS_LABELS = ("测序失败", "处理中")
 
 _FILE_SAMPLE_NO_RE = re.compile(r"_-(\d+)(?:\.\d+)?(?:\.(?:ab1|abi|fasta|fa|fas|fna|seq|csv))?$", re.IGNORECASE)
 _QUERY_SAMPLE_NO_RE = re.compile(r"^-(\d+)$")
@@ -224,6 +225,50 @@ def _sample_item_sort_key(item: Dict[str, str]) -> tuple[int, int, str]:
     return (1, 0, item.get("sample_no", ""))
 
 
+def sort_sangon_query_key(query_title: str) -> tuple[int, int, str]:
+    """按查询序列 -<序号> 数字升序排序，无数字序号的排在末尾保持字典序。"""
+    text = str(query_title or "").strip()
+    no = _extract_sample_int(text)
+    if no is not None:
+        return (0, no, text)
+    return (1, 0, text)
+
+
+def is_manifest_status_row(latin_val: str) -> bool:
+    """判断 CSV 行是否为来自生工原始明细的测序失败/处理中占位行。"""
+    return str(latin_val or "").strip() in MANIFEST_STATUS_LABELS
+
+
+def build_manifest_failed_csv_row(
+    sample: Dict[str, Any],
+    headers: Sequence[str],
+    *,
+    original_code: str = "",
+) -> Dict[str, str]:
+    """将 manifest 中的失败/处理中样本格式化为与前端表格一致的 CSV 行字典。"""
+    status = str(sample.get("status") or "failed").strip()
+    status_label = "处理中" if status == "pending" else "测序失败"
+    detail_text = str(sample.get("reason") or sample.get("status_text") or status_label).strip()
+    sno = str(sample.get("sample_no") or "").strip()
+    ocode = str(original_code or sample.get("original_code") or "").strip()
+    row: Dict[str, str] = {}
+    for h in headers:
+        col = str(h or "").strip()
+        if col == "原始编号":
+            row[col] = ocode
+        elif col == "查询序列":
+            row[col] = sno
+        elif col == "鉴定物种(中文翻译)":
+            row[col] = detail_text
+        elif col == "原始鉴定物种(拉丁文)":
+            row[col] = status_label
+        elif col in ("分类/菌株信息", "基因/序列库", "详细标题"):
+            row[col] = ""
+        else:
+            row[col] = "-"
+    return row
+
+
 def save_order_manifest(order_dir: Path, manifest: Dict[str, Any]) -> Path:
     """将订单样本明细原子写入 <order_dir>/.sangon_order_manifest.json（UTF-8）。"""
     target = manifest_path_for(order_dir)
@@ -281,6 +326,73 @@ def infer_missing_sample_nos(identifiers: Iterable[str]) -> Dict[str, Any]:
     }
 
 
+def load_manifest_original_codes(order_dir: Path) -> Dict[str, str]:
+    """从订单 manifest 读取非空的 {sample_no: original_code} 映射，便于重新同步时保留。"""
+    manifest = load_order_manifest(order_dir)
+    if manifest is None:
+        return {}
+    mapping: Dict[str, str] = {}
+    for sample in manifest.get("samples") or []:
+        if not isinstance(sample, dict):
+            continue
+        sno = str(sample.get("sample_no") or "").strip()
+        ocode = str(sample.get("original_code") or "").strip()
+        if sno and ocode:
+            mapping[sno] = ocode
+    return mapping
+
+
+def merge_manifest_original_codes(
+    manifest: Dict[str, Any],
+    original_codes: Dict[str, str],
+) -> Dict[str, Any]:
+    """将既有的 {sample_no: original_code} 合并回新抓取的 manifest（不覆盖已有新值）。"""
+    clean_map = {
+        str(k or "").strip(): str(v or "").strip()
+        for k, v in (original_codes or {}).items()
+        if str(k or "").strip() and str(v or "").strip()
+    }
+    if not clean_map:
+        return manifest
+    for sample in manifest.get("samples") or []:
+        if not isinstance(sample, dict):
+            continue
+        sno = str(sample.get("sample_no") or "").strip()
+        if sno and not str(sample.get("original_code") or "").strip() and sno in clean_map:
+            sample["original_code"] = clean_map[sno]
+    return manifest
+
+
+def update_manifest_original_codes(
+    order_dir: Path,
+    original_codes: Dict[str, str],
+) -> int:
+    """将用户编辑的原始编号持久化到订单 manifest 对应样本记录中。"""
+    manifest = load_order_manifest(order_dir)
+    if manifest is None:
+        return 0
+    clean_updates = {
+        str(k or "").strip(): str(v or "").strip()
+        for k, v in (original_codes or {}).items()
+        if str(k or "").strip()
+    }
+    if not clean_updates:
+        return 0
+    updated = 0
+    for sample in manifest.get("samples") or []:
+        if not isinstance(sample, dict):
+            continue
+        sno = str(sample.get("sample_no") or "").strip()
+        if sno and sno in clean_updates:
+            new_val = clean_updates[sno]
+            if str(sample.get("original_code") or "") != new_val:
+                sample["original_code"] = new_val
+                updated += 1
+    if updated > 0:
+        save_order_manifest(order_dir, manifest)
+    return updated
+
+
 def summarize_order_sample_manifest(
     order_dir: Path,
     *,
@@ -297,6 +409,7 @@ def summarize_order_sample_manifest(
                 "status": str(s.get("status") or "failed"),
                 "status_text": str(s.get("status_text") or ""),
                 "reason": str(s.get("reason") or ""),
+                "original_code": str(s.get("original_code") or ""),
             }
             for s in raw_samples
             if str(s.get("status") or "") in ("failed", "pending")

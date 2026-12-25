@@ -11,7 +11,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-from .sangon_order_manifest import summarize_order_sample_manifest
+from .sangon_order_manifest import (
+    build_manifest_failed_csv_row,
+    is_manifest_status_row,
+    sort_sangon_query_key,
+    summarize_order_sample_manifest,
+)
 from .schemas import SANGON_CSV_HEADERS, SANGON_ORIGINAL_CODE_HEADER
 from ....core.blast_utils import parse_blast_csv, select_consensus_hit
 from ....utils.translation.biology_translator import get_global_biology_translator
@@ -81,6 +86,22 @@ def load_existing_original_codes(csv_path: Path) -> Dict[str, str]:
     return mapping
 
 
+def _write_csv_atomic(csv_path: Path, headers: List[str], rows: List[Dict[str, str]]) -> None:
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".sangon_csv_", suffix=".tmp", dir=str(csv_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(headers)
+            for row in rows:
+                writer.writerow([row.get(h, "") for h in headers])
+        os.replace(tmp_path, csv_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
 def update_sangon_csv_original_codes(
     csv_path: Path,
     original_codes: Dict[str, str],
@@ -103,20 +124,42 @@ def update_sangon_csv_original_codes(
                 updated_count += 1
             row[SANGON_ORIGINAL_CODE_HEADER] = new_val
 
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".sangon_csv_", suffix=".tmp", dir=str(csv_path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow(headers)
-            for row in rows:
-                writer.writerow([row.get(h, "") for h in headers])
-        os.replace(tmp_path, csv_path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+    _write_csv_atomic(csv_path, headers, rows)
     return headers, rows, updated_count
+
+
+def merge_manifest_failed_rows_into_csv(csv_path: Path, order_dir: Path) -> int:
+    """将已同步的真实失败/处理中样本按 -序号 补齐进既有 16S鉴定结果.csv（保留原编号）。"""
+    if not csv_path.is_file():
+        return 0
+    manifest_summary = summarize_order_sample_manifest(
+        order_dir, retrieved_identifiers=[], fallback_succeeded_count=0
+    )
+    if manifest_summary["sample_manifest_source"] != "order_page":
+        return 0
+    failed_samples = manifest_summary["failed_samples"]
+    if not failed_samples:
+        return 0
+
+    with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
+        raw_rows = list(csv.reader(f))
+    headers, rows = normalize_sangon_csv_table(raw_rows)
+    existing_keys = {str(r.get("查询序列") or "").strip() for r in rows if str(r.get("查询序列") or "").strip()}
+    added = 0
+    for fs in failed_samples:
+        sno = str(fs.get("sample_no") or "").strip()
+        if not sno or sno in existing_keys:
+            continue
+        rows.append(
+            build_manifest_failed_csv_row(fs, headers, original_code=str(fs.get("original_code") or ""))
+        )
+        existing_keys.add(sno)
+        added += 1
+    if added == 0:
+        return 0
+    rows.sort(key=lambda r: sort_sangon_query_key(str(r.get("查询序列") or "")))
+    _write_csv_atomic(csv_path, headers, rows)
+    return added
 
 
 def _resolve_query_col_idx(headers: List[str]) -> int:
@@ -169,10 +212,12 @@ def inspect_sangon_order_dir(order_dir: Path, project_root: Path = PROJECT_ROOT)
                     for row in reader[1:]:
                         if not row:
                             continue
+                        sp = row[latin_idx] if len(row) > latin_idx else ""
+                        if is_manifest_status_row(sp):
+                            continue
                         total_rows += 1
                         if len(row) > query_idx and str(row[query_idx] or "").strip():
                             csv_query_titles.append(str(row[query_idx]).strip())
-                        sp = row[latin_idx] if len(row) > latin_idx else ""
                         if "No Hits" in sp or "未找到匹配项" in sp:
                             no_hits += 1
                         else:
@@ -336,11 +381,31 @@ def export_sangon_order_csv(
     for r in results:
         r["translatedName"] = translated_map.get(r["speciesName"])
 
-    with open(out_path, "w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(SANGON_CSV_HEADERS)
-        for r in results:
-            writer.writerow(_format_row(r))
+    row_dicts: List[Dict[str, str]] = []
+    seen_qkeys: set[str] = set()
+    for r in results:
+        formatted = _format_row(r)
+        row_dict = {SANGON_CSV_HEADERS[idx]: formatted[idx] for idx in range(len(SANGON_CSV_HEADERS))}
+        row_dicts.append(row_dict)
+        seen_qkeys.add(str(r["queryTitle"]).strip())
+
+    # 若订单已同步真实生工明细，将失败/处理中样本按 -序号 混排写入自动化导出的 CSV
+    manifest_summary = summarize_order_sample_manifest(
+        out_dir.parent,
+        retrieved_identifiers=[str(r["queryTitle"]) for r in results],
+        fallback_succeeded_count=len(results),
+    )
+    if manifest_summary["sample_manifest_source"] == "order_page":
+        for fs in manifest_summary["failed_samples"]:
+            sno = str(fs.get("sample_no") or "").strip()
+            if not sno or sno in seen_qkeys:
+                continue
+            ocode = existing_original_codes.get(sno) or str(fs.get("original_code") or "")
+            row_dicts.append(build_manifest_failed_csv_row(fs, SANGON_CSV_HEADERS, original_code=ocode))
+            seen_qkeys.add(sno)
+
+    row_dicts.sort(key=lambda r: sort_sangon_query_key(str(r.get("查询序列") or "")))
+    _write_csv_atomic(out_path, list(SANGON_CSV_HEADERS), row_dicts)
 
     with_hits = sum(1 for r in results if "No Hits" not in r["speciesName"])
     no_hits = sum(1 for r in results if "No Hits" in r["speciesName"])

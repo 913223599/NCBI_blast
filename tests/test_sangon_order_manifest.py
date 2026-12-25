@@ -353,3 +353,180 @@ def test_force_redownload_replaces_existing_zip_and_reextracts():
             "31426110500252_-4.1.fasta",
         ]
         assert fastas[0].read_text(encoding="utf-8").strip().endswith("TTTT")
+
+
+def test_manifest_original_codes_persist_and_survive_resync():
+    """验证失败样本原编号可持久化到 manifest，并在重新同步明细与调用接口时保留。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import src.backend.routes.other_tools as ot_routes
+    from src.backend.services.other_tools.sangon_order_manifest import (
+        load_manifest_original_codes,
+        merge_manifest_original_codes,
+        summarize_order_sample_manifest,
+        update_manifest_original_codes,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "sangon"
+        order_dir = root / "20261224_2140641796"
+        res_dir = order_dir / "BLAST结果"
+        res_dir.mkdir(parents=True)
+        (res_dir / "16S鉴定结果.csv").write_text(
+            "原始编号,查询序列,鉴定物种(中文翻译),鉴定概率分布(中文翻译),原始鉴定物种(拉丁文),"
+            "原始鉴定概率分布(拉丁文),分类/菌株信息,基因/序列库,相似度 (Identity),E值,访问号,详细标题\n"
+            ",-1,维氏气单胞菌,-,Aeromonas veronii,-,,,99.9%,0.0,NR_1,t\n",
+            encoding="utf-8-sig",
+        )
+        manifest = parse_order_sample_rows(
+            "2140641796",
+            [
+                {"cells": ["1", "31426110500251", "-1", "已完成", ""], "disabled": False},
+                {"cells": ["2", "31426110500255", "-5", "测序失败 浓度低", ""], "disabled": True},
+            ],
+        )
+        save_order_manifest(order_dir, manifest)
+
+        updated = update_manifest_original_codes(order_dir, {"-1": "A001", "-5": "A005"})
+        assert updated == 2
+        assert load_manifest_original_codes(order_dir) == {"-1": "A001", "-5": "A005"}
+
+        summary = summarize_order_sample_manifest(
+            order_dir, retrieved_identifiers=["-1"], fallback_succeeded_count=1
+        )
+        assert summary["failed_samples"][0]["sample_no"] == "-5"
+        assert summary["failed_samples"][0]["original_code"] == "A005"
+
+        # 模拟重新同步明细时保留既有原编号
+        fresh_manifest = parse_order_sample_rows(
+            "2140641796",
+            [
+                {"cells": ["1", "31426110500251", "-1", "已完成", ""], "disabled": False},
+                {"cells": ["2", "31426110500255", "-5", "测序失败 浓度低", ""], "disabled": True},
+            ],
+        )
+        merged = merge_manifest_original_codes(fresh_manifest, load_manifest_original_codes(order_dir))
+        assert [s.get("original_code") for s in merged["samples"]] == ["A001", "A005"]
+
+        # 验证 POST /original_codes 与 GET /results 同时覆盖 CSV 与失败样本
+        app = FastAPI()
+        app.include_router(ot_routes.router)
+        client = TestClient(app)
+        r_save = client.post(
+            f"/other_tools/sangon_16s/order/{order_dir.name}/original_codes",
+            json={"sangon_root": str(root), "original_codes": {"-1": "B001", "-5": "B005"}},
+        )
+        assert r_save.status_code == 200
+        assert r_save.json()["updated_count"] == 2
+
+        r_res = client.get(
+            f"/other_tools/sangon_16s/order/{order_dir.name}/results",
+            params={"sangon_root": str(root)},
+        )
+        assert r_res.status_code == 200
+        data = r_res.json()
+        assert data["rows"][0]["原始编号"] == "B001"
+        assert data["sample_manifest_source"] == "order_page"
+        assert data["failed_samples"][0]["sample_no"] == "-5"
+        assert data["failed_samples"][0]["original_code"] == "B005"
+
+
+def test_export_and_merge_csv_include_failed_rows_without_skewing_stats():
+    """验证自动化导出 CSV 与补齐合并均写入失败行（按序且保留原编号），且不污染命中统计。"""
+    import csv
+
+    from src.backend.services.other_tools.mail_composer import build_sangon_result_draft
+    from src.backend.services.other_tools.sangon_order_inspector import (
+        export_sangon_order_csv,
+        merge_manifest_failed_rows_into_csv,
+    )
+    from src.mail_download.config import MailConfig
+
+    with tempfile.TemporaryDirectory() as tmp:
+        fake_root = Path(tmp)
+        order_dir = fake_root / "20261224_2140641796"
+        out_dir = order_dir / "BLAST结果"
+        task_id = f"{order_dir.name}_16s"
+        reports_dir = fake_root / "results" / "blast" / task_id / "reports"
+        reports_dir.mkdir(parents=True)
+        out_dir.mkdir(parents=True)
+
+        # 构造 2 条 BLAST 报告：-1 命中、-6 未命中
+        csv_header = (
+            "Query,Title,Accession,E-value,Identity,Align_Len,Mismatch,Gap,BitScore,"
+            "Species,Genus,Strain,Gene_Source,Seq_Type\n"
+        )
+        (reports_dir / "31426110500251_-1_1.csv").write_text(
+            csv_header
+            + "1,Aeromonas veronii 16S,NR_118947.1,0.0,99.9,1400,1,0,2500,"
+            "Aeromonas veronii,Aeromonas,strain ATCC,16S,rRNA\n",
+            encoding="utf-8-sig",
+        )
+        (reports_dir / "31426110500256_-6_1.csv").write_text(csv_header, encoding="utf-8-sig")
+
+        # 同步真实 manifest：含失败样本 -5（带原编号）与处理中样本 -9
+        manifest = parse_order_sample_rows(
+            "2140641796",
+            [
+                {"cells": ["1", "31426110500251", "-1", "已完成", ""], "disabled": False},
+                {"cells": ["2", "31426110500255", "-5", "测序失败 浓度低", ""], "disabled": True},
+                {"cells": ["3", "31426110500256", "-6", "已完成", ""], "disabled": False},
+                {"cells": ["4", "31426110500259", "-9", "重测中", ""], "disabled": True},
+            ],
+        )
+        manifest["samples"][1]["original_code"] = "S005"
+        save_order_manifest(order_dir, manifest)
+
+        # 1. 自动导出 16S鉴定结果.csv
+        stats = export_sangon_order_csv(
+            task_id,
+            out_dir,
+            project_root=fake_root,
+            translator_factory=lambda: type(
+                "T",
+                (),
+                {"translate_batch": lambda self, sp, category="species": {s: "维氏气单胞菌" for s in sp}},
+            )(),
+        )
+        assert stats["total"] == 2
+        assert stats["with_hits"] == 1
+        assert stats["no_hits"] == 1
+
+        csv_path = out_dir / "16S鉴定结果.csv"
+        with open(csv_path, "r", encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
+        assert [r["查询序列"] for r in rows] == ["-1", "-5", "-6", "-9"]
+        assert rows[1]["原始编号"] == "S005"
+        assert rows[1]["原始鉴定物种(拉丁文)"] == "测序失败"
+        assert "浓度低" in rows[1]["鉴定物种(中文翻译)"]
+        assert rows[3]["原始鉴定物种(拉丁文)"] == "处理中"
+
+        # 2. inspect_sangon_order_dir 与邮件草稿均不把失败/处理中行误算为命中
+        inspected = inspect_sangon_order_dir(order_dir, project_root=fake_root)
+        assert inspected["total_samples"] == 2
+        assert inspected["with_hits"] == 1
+        assert inspected["no_hits"] == 1
+
+        draft = build_sangon_result_draft(order_dir.name, csv_path, MailConfig(account="u@qq.com"))
+        assert draft["total_samples"] == 2
+        assert draft["with_hits"] == 1
+        assert draft["no_hits"] == 1
+        assert "生工测序失败/处理中：2" in draft["body"]
+
+        # 3. 历史 CSV 缺失失败行时，merge_manifest_failed_rows_into_csv 自动补齐并保持既有原编号
+        csv_path.write_text(
+            "原始编号,查询序列,鉴定物种(中文翻译),鉴定概率分布(中文翻译),原始鉴定物种(拉丁文),"
+            "原始鉴定概率分布(拉丁文),分类/菌株信息,基因/序列库,相似度 (Identity),E值,访问号,详细标题\n"
+            "S001,-1,维氏气单胞菌,-,Aeromonas veronii,-,,,99.9%,0.0,NR_1,t\n"
+            "S006,-6,,-,未找到匹配项 (No Hits),-,,,0.0%,-,-,\n",
+            encoding="utf-8-sig",
+        )
+        added = merge_manifest_failed_rows_into_csv(csv_path, order_dir)
+        assert added == 2
+        with open(csv_path, "r", encoding="utf-8-sig") as f:
+            merged_rows = list(csv.DictReader(f))
+        assert [r["查询序列"] for r in merged_rows] == ["-1", "-5", "-6", "-9"]
+        assert merged_rows[0]["原始编号"] == "S001"
+        assert merged_rows[1]["原始编号"] == "S005"
+        assert merged_rows[2]["原始编号"] == "S006"

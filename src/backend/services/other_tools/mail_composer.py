@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from ....mail_download.sender import sanitize_zip_filename
 from .sangon_order_inspector import normalize_sangon_csv_table
+from .sangon_order_manifest import is_manifest_status_row
 from .schemas import SANGON_ORIGINAL_CODE_HEADER
 import logging
 logger = logging.getLogger(__name__)
@@ -79,10 +80,16 @@ def build_sangon_result_draft(
     with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
         raw_rows = list(csv.reader(f))
     _, data_rows = normalize_sangon_csv_table(raw_rows)
-    total = len(data_rows)
+    failed_or_pending = sum(
+        1 for r in data_rows if is_manifest_status_row(r.get("原始鉴定物种(拉丁文)", ""))
+    )
+    blast_rows = [
+        r for r in data_rows if not is_manifest_status_row(r.get("原始鉴定物种(拉丁文)", ""))
+    ]
+    total = len(blast_rows)
     no_hits = sum(
         1
-        for r in data_rows
+        for r in blast_rows
         if (
             "No Hits" in r.get("原始鉴定物种(拉丁文)", "")
             or "未找到匹配项" in r.get("原始鉴定物种(拉丁文)", "")
@@ -115,6 +122,8 @@ def build_sangon_result_draft(
         f"  成功命中：{with_hits}",
         f"  未命中：{no_hits}",
     ]
+    if failed_or_pending > 0:
+        body_lines.append(f"  生工测序失败/处理中：{failed_or_pending}")
     if extra_note and extra_note.strip():
         body_lines.append(f"  备注信息：{extra_note.strip()}")
     if preview_lines:
