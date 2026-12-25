@@ -610,6 +610,119 @@ class ViridicAniCalculator:
 
         return labels, wgani_mat, af_mat, pair_details, desc.version, " ".join(cmd)
 
+    @staticmethod
+    def _infer_query_primary_taxonomy(
+        query_ids: List[str],
+        pair_details: Dict[Tuple[str, str], Tuple[float, float, float, float]],
+        per_query_hits: Optional[Dict[str, List[Tuple[str, float, float, Optional[InpharedRecord]]]]],
+        hit_map: Dict[str, AniHitRecord],
+    ) -> Tuple[Dict[str, str], List[str], List[str], List[str], set[str]]:
+        """
+        为每条查询株通过其近邻属多数投票确定主属，并返回：
+        (query_primary_genera, primary_genera_ordered, primary_families_ordered, primary_orders_ordered, anchor_accs)
+        """
+        query_primary_genera: Dict[str, str] = {}
+        primary_genera: List[str] = []
+        primary_families: List[str] = []
+        primary_orders: List[str] = []
+        anchor_accs: set[str] = set()
+
+        for q in query_ids:
+            # 1) 优先使用该查询在 per_query_hits 中的独立近邻投票；无则回退至 pair_details 精算结果
+            ranked_items: List[Tuple[str, float, Optional[InpharedRecord]]] = []
+            if per_query_hits and q in per_query_hits:
+                for acc, _d, mani, meta in per_query_hits[q]:
+                    if acc in query_ids:
+                        continue
+                    wg = pair_details.get((q, acc), (0.0, 0.0, 0.0, 0.0))[0]
+                    score = wg if wg > 0 else float(mani or 0.0)
+                    ranked_items.append((acc, score, meta))
+            else:
+                for (pq, ref_acc), vals in pair_details.items():
+                    if pq == q and ref_acc not in query_ids and vals[0] > 0:
+                        ranked_items.append((ref_acc, vals[0], None))
+
+            if not ranked_items:
+                continue
+
+            # 若该查询已有 wgANI 精算结果，锚点优先选 wgANI 最高者；否则选 Mash 最高者
+            wg_scored = [
+                (acc, pair_details[(q, acc)][0], meta)
+                for acc, _s, meta in ranked_items
+                if pair_details.get((q, acc), (0.0, 0.0, 0.0, 0.0))[0] > 0
+            ]
+            if wg_scored:
+                wg_scored.sort(key=lambda x: (-x[1], x[0]))
+                anchor_accs.add(wg_scored[0][0])
+            else:
+                ranked_by_score = sorted(ranked_items, key=lambda x: (-x[1], x[0]))
+                anchor_accs.add(ranked_by_score[0][0])
+
+            # 多数投票：统计每个查询自身近邻属票数（平票时按最高相似分与属名确定性决胜）
+            votes: Dict[str, List[float]] = {}
+            fam_by_genus: Dict[str, str] = {}
+            ord_by_genus: Dict[str, str] = {}
+            for acc, score, meta in ranked_items:
+                h_rec = hit_map.get(acc)
+                genus = (meta.genus if meta else (h_rec.genus if h_rec else "")).strip()
+                family = (meta.family if meta else (h_rec.family if h_rec else "")).strip()
+                order = (meta.order_name if meta else (h_rec.order if h_rec else "")).strip()
+                if not genus:
+                    continue
+                bucket = votes.setdefault(genus, [0.0, 0.0])
+                bucket[0] += 1.0
+                if score > bucket[1]:
+                    bucket[1] = score
+                if family and genus not in fam_by_genus:
+                    fam_by_genus[genus] = family
+                if order and genus not in ord_by_genus:
+                    ord_by_genus[genus] = order
+
+            if not votes:
+                continue
+            winner_genus = max(votes.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[0]))[0]
+            query_primary_genera[q] = winner_genus
+            if winner_genus not in primary_genera:
+                primary_genera.append(winner_genus)
+            win_fam = fam_by_genus.get(winner_genus, "")
+            if win_fam and win_fam not in primary_families:
+                primary_families.append(win_fam)
+            win_ord = ord_by_genus.get(winner_genus, "")
+            if win_ord and win_ord not in primary_orders:
+                primary_orders.append(win_ord)
+
+        return query_primary_genera, primary_genera, primary_families, primary_orders, anchor_accs
+
+    @staticmethod
+    def _index_best_query_by_ref(
+        per_query_hits: Optional[Dict[str, List[Tuple[str, float, float, Optional[InpharedRecord]]]]],
+    ) -> Dict[str, Tuple[str, float]]:
+        best_query_by_ref: Dict[str, Tuple[str, float]] = {}
+        if not per_query_hits:
+            return best_query_by_ref
+        for qid, q_rows in per_query_hits.items():
+            for acc, _d, mani, _meta in q_rows:
+                sc = float(mani or 0.0)
+                prev = best_query_by_ref.get(acc)
+                if prev is None or sc > prev[1]:
+                    best_query_by_ref[acc] = (qid, sc)
+        return best_query_by_ref
+
+    @staticmethod
+    def _pick_best_pair_for_ref(
+        ref_label: str,
+        query_ids: List[str],
+        pair_details: Dict[Tuple[str, str], Tuple[float, float, float, float]],
+    ) -> Tuple[Tuple[float, float, float, float], str]:
+        best_tuple = (0.0, 0.0, 0.0, 0.0)
+        best_q = ""
+        for q in query_ids:
+            cand = pair_details.get((q, ref_label), (0.0, 0.0, 0.0, 0.0))
+            if cand[0] > best_tuple[0] or (cand[0] == best_tuple[0] and not best_q):
+                best_tuple = cand
+                best_q = q
+        return best_tuple, best_q
+
     def build_screen_result(
         self,
         query_ids: List[str],
@@ -622,6 +735,7 @@ class ViridicAniCalculator:
         engine_used: str,
         engine_version: str,
         command_preview: str,
+        per_query_hits: Optional[Dict[str, List[Tuple[str, float, float, Optional[InpharedRecord]]]]] = None,
     ) -> AniScreenResult:
         """汇总第 1 步预判结果、ICTV 阈值分级、模糊带警告与推荐外群。"""
         hits: List[AniHitRecord] = []
@@ -631,17 +745,15 @@ class ViridicAniCalculator:
         extra_meta: Dict[str, InpharedRecord] = (
             self.index.get_by_accessions(missing_accs) if missing_accs and self.index.is_available() else {}
         )
+        best_query_by_ref = self._index_best_query_by_ref(per_query_hits)
 
         for lbl in matrix_labels:
             if lbl in query_ids:
                 continue
-            # 取对所有查询株的最大 wgANI
-            best_tuple = (0.0, 0.0, 0.0, 0.0)
-            for q in query_ids:
-                cand = pair_details.get((q, lbl), (0.0, 0.0, 0.0, 0.0))
-                if cand[0] >= best_tuple[0]:
-                    best_tuple = cand
+            best_tuple, best_q = self._pick_best_pair_for_ref(lbl, query_ids, pair_details)
             wg_ani, aln_ani, af_q, af_r = best_tuple
+            if wg_ani == 0.0 and lbl in best_query_by_ref:
+                best_q = best_query_by_ref[lbl][0]
             mash_d, mash_ani, meta = mash_hits_map.get(lbl, (None, None, extra_meta.get(lbl)))
             if wg_ani == 0.0 and mash_ani is not None:
                 # 若尚未下载真实序列跑 BLASTn，保留 Mash 粗估仅作排序提示但标注 AF=0
@@ -675,6 +787,7 @@ class ViridicAniCalculator:
                     realm=meta.realm if meta else "",
                     classification_call=call,  # type: ignore[arg-type]
                     mosaic_warning=mosaic,
+                    best_query_id=best_q,
                 )
             )
 
@@ -714,6 +827,7 @@ class ViridicAniCalculator:
                     realm=meta.realm if meta else "",
                     classification_call=call,  # type: ignore[arg-type]
                     mosaic_warning=False,
+                    best_query_id=best_query_by_ref.get(acc, ("", 0.0))[0],
                 )
             )
 
@@ -726,9 +840,28 @@ class ViridicAniCalculator:
             reverse=True,
         )
 
-        candidate_genera: List[str] = []
-        candidate_families: List[str] = []
-        candidate_orders: List[str] = []
+        hit_map = {h.accession: h for h in hits}
+        (
+            query_primary_genera,
+            primary_genera,
+            primary_families,
+            primary_orders,
+            anchor_accs,
+        ) = self._infer_query_primary_taxonomy(
+            query_ids=query_ids,
+            pair_details=pair_details,
+            per_query_hits=per_query_hits,
+            hit_map=hit_map,
+        )
+        if not anchor_accs and hits:
+            anchor_accs.add(hits[0].accession)
+        for h in hits:
+            if h.accession in anchor_accs:
+                h.is_query_anchor = True
+
+        candidate_genera: List[str] = list(primary_genera)
+        candidate_families: List[str] = list(primary_families)
+        candidate_orders: List[str] = list(primary_orders)
         host_hint = ""
         for h in hits[:30]:
             if h.genus and h.genus not in candidate_genera:
@@ -805,6 +938,7 @@ class ViridicAniCalculator:
             af_matrix=af_matrix,
             candidate_genera=candidate_genera,
             candidate_families=candidate_families,
+            query_primary_genera=query_primary_genera,
             summary_call=summary_call,
             ambiguous_zone=ambiguous_zone,
             warnings=warnings,

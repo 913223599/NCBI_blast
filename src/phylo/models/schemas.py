@@ -72,6 +72,8 @@ class AniHitRecord(BaseModel):
         "novel_genus_candidate",
     ] = "novel_genus_candidate"
     mosaic_warning: bool = False
+    best_query_id: str = ""
+    is_query_anchor: bool = False
 
 
 class AniScreenResult(BaseModel):
@@ -87,6 +89,7 @@ class AniScreenResult(BaseModel):
     af_matrix: List[List[float]] = Field(default_factory=list)
     candidate_genera: List[str] = Field(default_factory=list)
     candidate_families: List[str] = Field(default_factory=list)
+    query_primary_genera: Dict[str, str] = Field(default_factory=dict)
     summary_call: str = ""
     ambiguous_zone: bool = False
     warnings: List[str] = Field(default_factory=list)
@@ -112,6 +115,7 @@ class ReferenceCandidate(BaseModel):
     completeness: Optional[float] = None
     local_path: Optional[str] = None
     is_ictv_classified: bool = False
+    is_query_anchor: bool = False
 
 
 class MarkerHitItem(BaseModel):

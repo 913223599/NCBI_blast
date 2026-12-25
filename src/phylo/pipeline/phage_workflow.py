@@ -28,7 +28,7 @@ from ..delivery.label_formatter import clean_phage_description, enrich_node_meta
 from ..delivery.publication_renderer import PublicationTreeRenderer
 from ..delivery.qc_auditor import PhageDeliveryQcAuditor
 from ..engines.ani.inphared_index import InpharedRecord
-from ..engines.ani.mash_screener import MashScreener
+from ..engines.ani.mash_screener import MashScreener, merge_hits_round_robin
 from ..engines.ani.viridic_ani import ViridicAniCalculator
 from ..engines.marker.proteome_tree import ProteomeTreeEngine
 from ..engines.marker.terl_extractor import TerlExtractor
@@ -131,17 +131,37 @@ def run_ani_screening(
         top_k=scope.mash_top_k,
         threads=threads,
     )
+    raw_per_query_top = getattr(screener, "last_per_query_top", None) or {}
     if set_runner:
         set_runner(None)
 
     mash_map: Dict[str, Tuple[float, float, Optional[InpharedRecord]]] = {
         h.ref_accession: (round(h.distance, 4), h.mash_ani, h.meta) for h in mash_hits
     }
+    for q_list in raw_per_query_top.values():
+        for h in q_list:
+            prev = mash_map.get(h.ref_accession)
+            if prev is None or h.distance < prev[0]:
+                mash_map[h.ref_accession] = (round(h.distance, 4), h.mash_ani, h.meta)
+
+    per_query_hits_tuple: Optional[
+        Dict[str, List[Tuple[str, float, float, Optional[InpharedRecord]]]]
+    ] = None
+    if raw_per_query_top:
+        per_query_hits_tuple = {
+            qid: [(h.ref_accession, round(h.distance, 4), h.mash_ani, h.meta) for h in q_list]
+            for qid, q_list in raw_per_query_top.items()
+        }
 
     # 精算矩阵条目数由第 0 步 ani_matrix_max 控制（含查询株，默认 16 = 1 查询 + 15 近邻）；
-    # 避免预判阶段一次性下载过多序列耗时过长，同时允许出图需要时按需扩展条目
+    # 多查询时按查询轮询分配近邻槽位，避免单一高丰度属垄断矩阵名额
     matrix_cap = max(2, scope.ani_matrix_max)
     neighbor_slots = max(0, matrix_cap - len(dedup_ids))
+    ordered_matrix_hits = (
+        merge_hits_round_robin(raw_per_query_top, top_k=neighbor_slots)
+        if len(raw_per_query_top) > 1 and neighbor_slots > 0
+        else mash_hits[:neighbor_slots]
+    )
     curator = PhageReferenceCurator(cancel_event=cancel_ev, on_log=on_log)
     screen_cands: List[ReferenceCandidate] = []
     for qid, qseq in norm_queries:
@@ -176,7 +196,7 @@ def run_ani_screening(
                             )
                         )
 
-    for h in mash_hits[:neighbor_slots]:
+    for h in ordered_matrix_hits:
         if h.ref_accession in {c.accession for c in screen_cands}:
             continue
         meta = h.meta
@@ -256,6 +276,7 @@ def run_ani_screening(
         engine_used=actual_eng,
         engine_version=eng_ver,
         command_preview=cmd_preview,
+        per_query_hits=per_query_hits_tuple,
     )
     if fetch_warnings:
         result.warnings.extend(fetch_warnings)
@@ -418,6 +439,8 @@ class PhageTaxonomyWorkflow:
                 c.genus = c.genus or h.genus
                 c.family = c.family or h.family
                 c.host = c.host or h.host
+                if h.is_query_anchor:
+                    c.is_query_anchor = True
 
         ps_filled = PhageTaxonomyWorkflow._enrich_candidates_from_phagescope(candidates)
         if ps_filled > 0:

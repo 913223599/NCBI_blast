@@ -217,8 +217,11 @@ class PhageReferenceCurator:
         scope: DeliveryScopeConfig,
         candidates: List[ReferenceCandidate],
         seen_acc: set[str],
+        anchors_only: bool = False,
     ) -> None:
         for hit in ani_result.top_hits:
+            if anchors_only and not hit.is_query_anchor:
+                continue
             if len(candidates) >= scope.ref_max_count:
                 break
             if hit.accession in seen_acc:
@@ -241,6 +244,7 @@ class PhageReferenceCurator:
                     order=hit.order,
                     wg_ani=hit.wg_ani if hit.wg_ani > 0 else hit.mash_ani,
                     is_ictv_classified=is_rep,
+                    is_query_anchor=bool(hit.is_query_anchor),
                 )
             )
 
@@ -277,17 +281,28 @@ class PhageReferenceCurator:
         target_genera: List[str] = []
         target_families: List[str] = []
         if ani_result:
-            base_genera = max(1, scope.max_target_genera)
-            target_genera = list(ani_result.candidate_genera[:base_genera])
-            target_families = list(ani_result.candidate_families[:2])
+            primary_unique = list(dict.fromkeys(g for g in ani_result.query_primary_genera.values() if g))
+            base_genera = max(1, scope.max_target_genera, len(primary_unique))
+            target_genera = list(
+                dict.fromkeys(primary_unique + list(ani_result.candidate_genera[:base_genera]))
+            )[: max(base_genera, len(primary_unique))]
+            fam_cap = max(2, len(target_genera))
+            target_families = list(ani_result.candidate_families[:fam_cap])
             if ani_result.ambiguous_zone:
-                target_genera = list(ani_result.candidate_genera[: min(200, max(base_genera, base_genera * 2))])
+                target_genera = list(
+                    dict.fromkeys(
+                        primary_unique
+                        + list(ani_result.candidate_genera[: min(200, max(base_genera, base_genera * 2))])
+                    )
+                )
 
         self._collect_outgroup_candidates(
             ani_result, scope, manual_og, target_genera, target_families, candidates, seen_acc
         )
 
         if ani_result:
+            # 优先保底每个查询株的最优直系近邻锚点，避免被大量属代表株挤出名额
+            self._append_ani_top_hits(ani_result, scope, candidates, seen_acc, anchors_only=True)
             if scope.target_rank == "species":
                 anchor_cap = max(2, int(scope.ref_max_count * 0.25))
                 self._append_ictv_reps(

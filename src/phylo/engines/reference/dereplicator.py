@@ -64,6 +64,60 @@ class PhageDereplicator:
             except Exception as _exc:
                 logger.debug("PhageDereplicator 日志回调执行失败: %s", _exc)
 
+    @staticmethod
+    def _normalize_host_genus(host: str) -> str:
+        tokens = (host or "").strip().split()
+        if not tokens:
+            return ""
+        h = tokens[0].lower()
+        if h in ("unspecified", "unknown", "na", "none", "nan", "-"):
+            return ""
+        return h
+
+    @classmethod
+    def _build_protected_set(
+        cls,
+        genome_paths: Dict[str, Path],
+        cand_map: Dict[str, ReferenceCandidate],
+    ) -> Set[str]:
+        """构建去冗余保护集合：查询株、外群、查询直系锚点、每属代表及同属跨宿主最优代表。"""
+        protected: Set[str] = {
+            acc
+            for acc, c in cand_map.items()
+            if c.role in ("query", "outgroup") or c.is_query_anchor
+        }
+        # 保留每个候选属至少 1 条正式 ICTV 代表防止去冗余误杀唯一属代表
+        seen_genus_rep: Set[str] = set()
+        for acc in genome_paths:
+            c = cand_map.get(acc)
+            if c and c.is_ictv_classified and c.genus and c.genus not in seen_genus_rep:
+                seen_genus_rep.add(c.genus)
+                protected.add(acc)
+
+        # 同属内存在多个明确宿主属时，每个 (genus, host_genus) 保留最优 1 条代表，防止少数宿主被高冗余宿主吞并
+        best_by_genus_host: Dict[Tuple[str, str], str] = {}
+
+        def _rep_score(acc: str) -> Tuple[int, float, int]:
+            c = cand_map.get(acc)
+            if not c:
+                return (0, 0.0, 0)
+            return (1 if c.is_ictv_classified else 0, float(c.wg_ani or 0.0), int(c.genome_length or 0))
+
+        for acc in genome_paths:
+            c = cand_map.get(acc)
+            if not c or not c.genus or not c.is_ictv_classified:
+                continue
+            host_g = cls._normalize_host_genus(c.host)
+            if not host_g:
+                continue
+            key = (c.genus, host_g)
+            prev = best_by_genus_host.get(key)
+            if prev is None or _rep_score(acc) > _rep_score(prev):
+                best_by_genus_host[key] = acc
+
+        protected.update(best_by_genus_host.values())
+        return protected
+
     def dereplicate(
         self,
         genome_paths: Dict[str, Path],
@@ -91,17 +145,7 @@ class PhageDereplicator:
             }
 
         cand_map = {c.accession: c for c in candidates}
-        # 查询株和指定外群受到硬性保护，绝不作为冗余被删除
-        protected: Set[str] = {
-            acc for acc, c in cand_map.items() if c.role in ("query", "outgroup")
-        }
-        # 保留每个候选属至少 1 条正式 ICTV 代表防止去冗余误杀唯一属代表
-        seen_genus_rep: Set[str] = set()
-        for acc in genome_paths:
-            c = cand_map.get(acc)
-            if c and c.is_ictv_classified and c.genus and c.genus not in seen_genus_rep:
-                seen_genus_rep.add(c.genus)
-                protected.add(acc)
+        protected = self._build_protected_set(genome_paths=genome_paths, cand_map=cand_map)
 
         initial_count = len(genome_paths)
         unprotected = [acc for acc in genome_paths if acc not in protected]

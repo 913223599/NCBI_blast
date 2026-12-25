@@ -298,6 +298,29 @@ class InpharedIndex:
                         out[base_map[rec.accession]] = rec
         return out
 
+    @staticmethod
+    def _interleave_by_host(records: List[InpharedRecord]) -> List[InpharedRecord]:
+        """同一属内按宿主属轮询交错排列（组内保留 RefSeq 与长度降序），避免高提交量宿主垄断名额。"""
+        by_host: Dict[str, List[InpharedRecord]] = {}
+        for rec in records:
+            host_key = (rec.host or "").strip().split()[0].lower() if (rec.host or "").strip() else ""
+            if not host_key or host_key in ("unspecified", "unknown", "na", "none", "-"):
+                host_key = f"__unspecified_{rec.accession}"
+            by_host.setdefault(host_key, []).append(rec)
+        ordered: List[InpharedRecord] = []
+        bucket_list = list(by_host.values())
+        idx = 0
+        while True:
+            progressed = False
+            for group in bucket_list:
+                if idx < len(group):
+                    ordered.append(group[idx])
+                    progressed = True
+            if not progressed:
+                break
+            idx += 1
+        return ordered
+
     def find_ictv_representatives(
         self,
         genera: Sequence[str],
@@ -306,7 +329,7 @@ class InpharedIndex:
         per_genus: int = 3,
         max_total: int = 60,
     ) -> List[InpharedRecord]:
-        """为目标属及同科邻近属抽样正式 ICTV 分类代表株。"""
+        """为目标属及同科邻近属抽样正式 ICTV 分类代表株（属内按宿主多样性轮询）。"""
         if not self.is_available():
             return []
         self.ensure_built()
@@ -315,7 +338,7 @@ class InpharedIndex:
         seen: set[str] = set()
 
         with sqlite3.connect(str(self.db_path), timeout=15) as conn:
-            # 1. 目标属代表株
+            # 1. 目标属代表株：拉取全属候选后按宿主轮询，确保少数宿主非 NC_ 代表不会被截断
             for genus in genera:
                 g = _clean_tax(genus)
                 if not g:
@@ -327,11 +350,13 @@ class InpharedIndex:
                     ORDER BY CASE WHEN accession LIKE 'NC_%' THEN 0 ELSE 1 END, genome_length DESC
                     LIMIT ?
                     """,
-                    (g, per_genus * 3),
+                    (g, max(per_genus * 6, 120)),
                 ).fetchall()
+                pool = [self._row_to_record(row) for row in rows]
+                pool = [rec for rec in pool if rec.accession not in excl and rec.accession not in seen]
+                diversified = self._interleave_by_host(pool)
                 added_g = 0
-                for row in rows:
-                    rec = self._row_to_record(row)
+                for rec in diversified:
                     if rec.accession in excl or rec.accession in seen:
                         continue
                     seen.add(rec.accession)
